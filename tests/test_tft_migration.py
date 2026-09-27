@@ -1,0 +1,38 @@
+from __future__ import annotations
+
+import subprocess
+from pathlib import Path
+
+
+REPO_ROOT = Path(__file__).parents[1]
+MIGRATION = REPO_ROOT / "deploy" / "migrate-legacy-tft.sh"
+
+
+def test_legacy_tft_migration_script_parses_without_running_hardware() -> None:
+    subprocess.run(["bash", "-n", str(MIGRATION)], check=True)
+
+
+def test_legacy_tft_migration_is_scoped_and_has_recovery_guards() -> None:
+    script = MIGRATION.read_text(encoding="utf-8")
+
+    assert 'expected_target="chenliangyu@100.99.30.38"' in script
+    assert "Refusing to deploy uncommitted TFT artifact" in script
+    assert "/usr/local/sbin/p900-tft-display:b2a80f23fc1aa97d7ab1a772fbf87bffe4813aab84a2b34b0b4e7cb1d1bf3a6a" in script
+    assert "include p900-st7789.txt" in script
+    assert "include gimbal-st7789.txt" in script
+    assert "ROLLBACK_ERROR: could not restore the known P900 overlay" in script
+    assert "TFT_MIGRATION_ROLLED_BACK" in script
+    assert 'release.get("release_id") == sys.argv[2]' in script
+    assert 'release.get("artifact_sha256") == sys.argv[3]' in script
+    assert 'second_count" -gt "$first_count"' in script
+
+    # The one-time renderer/overlay migration must not reset or control motion,
+    # the CAN core, GPIO17 motor power, or unrelated services.
+    assert "systemctl restart" not in script
+    assert "systemctl reboot" not in script
+    assert "pinctrl set 17" not in script
+    assert "pinctrl get 17" in script and "| hi" in script
+    assert "curl " not in script
+    assert "systemctl restart pan-tilt-gimbal-api.service" not in script
+    assert "systemctl restart pan-tilt-gimbal-imu-observer.service" not in script
+    assert "systemctl restart p900-fan-api.service" not in script

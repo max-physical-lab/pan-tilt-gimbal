@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import ctypes
 import fcntl
+import hashlib
 import json
 import logging
 import math
@@ -804,6 +805,23 @@ def write_status_snapshot(path: Path, payload: dict[str, Any]) -> None:
         temporary.unlink(missing_ok=True)
 
 
+def runtime_release_identity() -> dict[str, Any]:
+    """Describe the version this process started with, not a disk-only probe."""
+    source_path = Path(__file__)
+    try:
+        with source_path.open("rb") as source_file:
+            source_hash = hashlib.file_digest(source_file, "sha256").hexdigest()
+    except OSError as error:
+        source_hash = None
+        LOG.warning("cannot hash the running TFT entrypoint: %s", error)
+    return {
+        "release_id": os.environ.get("GIMBAL_RELEASE_ID") or None,
+        "artifact": source_path.name,
+        "artifact_sha256": source_hash,
+        "process_started_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+    }
+
+
 def run_monitor(
     interval: float,
     device_hint: str,
@@ -819,10 +837,12 @@ def run_monitor(
         old_handlers[signum] = signal.signal(signum, lambda *_: stop_event.set())
     last_error = None
     render_count = 0
+    runtime_release = runtime_release_identity()
     try:
         while not stop_event.is_set():
             started = time.monotonic()
             snapshot = collector.collect()
+            snapshot["runtime_release"] = runtime_release
             try:
                 framebuffer = find_tft_framebuffer(device_hint=device_hint)
                 width, height, name = render_framebuffer(framebuffer, draw_status_frame(snapshot))

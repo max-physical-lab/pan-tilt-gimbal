@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import struct
 import importlib.util
+import hashlib
 import os
 from pathlib import Path
 import sys
@@ -64,6 +65,17 @@ def test_status_frame_is_centered_and_uses_only_expected_colors() -> None:
     assert display.ACCENT in colors
     assert display.ERROR in colors
     assert tuple(frame[0:3]) == display.PANEL
+
+
+def test_runtime_release_identity_is_computed_by_the_running_process(monkeypatch) -> None:
+    monkeypatch.setenv("GIMBAL_RELEASE_ID", "release-test-123")
+
+    identity = display.runtime_release_identity()
+
+    assert identity["release_id"] == "release-test-123"
+    assert identity["artifact"] == Path(display.__file__).name
+    assert identity["artifact_sha256"] == hashlib.sha256(Path(display.__file__).read_bytes()).hexdigest()
+    assert isinstance(identity["process_started_at"], str)
 
 
 def test_offline_axis_values_are_unavailable_not_zero() -> None:
