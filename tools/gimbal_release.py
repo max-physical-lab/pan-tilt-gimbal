@@ -8,6 +8,7 @@ import ast
 from datetime import datetime, timedelta, timezone
 import fcntl
 import hashlib
+import inspect
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -1102,8 +1103,72 @@ def _release_id(component: dict[str, Any], commit: str) -> str:
     return digest.hexdigest()
 
 
+def _migration_backup_status(
+    backup_value: object,
+    receipt: object,
+    expected_release: str,
+    inspect_path: Any,
+    *,
+    backup_root: str = "/var/backups/pan-tilt-gimbal-tft-migrations",
+) -> dict[str, Any]:
+    """Verify every TFT migration snapshot required for rollback and recovery.
+
+    ``inspect_path`` returns ``{"kind": "directory"}`` for a real directory,
+    or ``{"kind": "file", "nlink": 1, "sha256": ...}`` for a regular,
+    single-link file. It is injected so the same decision logic is tested on
+    local fixtures and executed remotely with privileged read-only inspection.
+    """
+    checks: dict[str, bool] = {"backup_directory": False}
+    if (
+        not isinstance(backup_value, str)
+        or not isinstance(receipt, dict)
+        or not isinstance(expected_release, str)
+        or re.fullmatch(r"[0-9a-f]{64}", expected_release) is None
+    ):
+        return {"passed": False, "checks": checks}
+    match = re.fullmatch(
+        re.escape(backup_root) + r"/([0-9]{8}T[0-9]{6}Z)-" + re.escape(expected_release[:12]),
+        backup_value,
+    )
+    if not match:
+        return {"passed": False, "checks": checks}
+
+    backup_path = Path(backup_value)
+    directory_info = inspect_path(backup_path, False)
+    checks["backup_directory"] = isinstance(directory_info, dict) and directory_info.get("kind") == "directory"
+
+    expected_files = {
+        "config.txt": receipt.get("boot_config_before_sha256"),
+        "cmdline.txt": receipt.get("cmdline_before_sha256"),
+        "rollback-gimbal-config.txt": receipt.get("boot_config_runtime_sha256"),
+        "rollback-gimbal-cmdline.txt": receipt.get("cmdline_runtime_sha256"),
+        "p900-tft-display": "b2a80f23fc1aa97d7ab1a772fbf87bffe4813aab84a2b34b0b4e7cb1d1bf3a6a",
+        "p900-tft-backlight-on": "e4f6d43851c2be9982b401c8d92f3856de72dde165ff693da79dad535c1c63b1",
+        "p900-tft-display.service": "05933c82c2c075b01d39040e5a69b3bbf8bbcfc676b8e6e7d29ebb6fcbd2cb7d",
+        "p900-tft-backlight.service": "e9d421a5aa4d89bf623dea4d25df1f453ed3eb22dabc35979accf1c734219a4b",
+        "p900-st7789.bin": "faf4ba533f3ca481ee95e20e7074a0724399d662948191cc1815f044fb0b5255",
+        "p900-st7789.txt": "4489e646e7d6d4df9fb0d57176d052c2bb1513d1356f2063e2d5bd7f52ae7052",
+    }
+    for name, expected_hash in expected_files.items():
+        valid_expected_hash = (
+            isinstance(expected_hash, str) and re.fullmatch(r"[0-9a-f]{64}", expected_hash) is not None
+        )
+        info = inspect_path(backup_path / name, True) if checks["backup_directory"] and valid_expected_hash else None
+        checks[name] = (
+            isinstance(info, dict)
+            and info.get("kind") == "file"
+            and info.get("nlink") == 1
+            and info.get("sha256") == expected_hash
+        )
+    return {
+        "passed": all(checks.values()),
+        "checks": checks,
+        "backup_dir": backup_value if all(checks.values()) else None,
+    }
+
+
 def _remote_script() -> bytes:
-    return b"""#!/bin/bash
+    script = b"""#!/bin/bash
 set -euo pipefail
 mode=$1
 expected_release=$2
@@ -1117,6 +1182,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+from typing import Any
 
 mode, expected_release, *units = sys.argv[1:]
 TARGET_MODEL = \"Raspberry Pi 4 Model B\"
@@ -1126,6 +1192,39 @@ RECEIPT = Path(\"/var/lib/pan-tilt-gimbal/releases/tft-migration-\" + expected_r
 
 def command(args):
     return subprocess.run(args, capture_output=True, text=True, check=False)
+
+BACKUP_PATH_INSPECTOR = r'''import hashlib, json, os, stat, sys
+path = sys.argv[1]
+try:
+    info = os.lstat(path)
+except OSError:
+    print(json.dumps({\"kind\": \"missing\"}))
+    raise SystemExit(0)
+if stat.S_ISDIR(info.st_mode):
+    result = {\"kind\": \"directory\"}
+elif stat.S_ISREG(info.st_mode):
+    result = {\"kind\": \"file\", \"nlink\": info.st_nlink}
+    if sys.argv[2] == \"hash\":
+        with open(path, \"rb\") as stream:
+            result[\"sha256\"] = hashlib.file_digest(stream, \"sha256\").hexdigest()
+else:
+    result = {\"kind\": \"other\"}
+print(json.dumps(result, separators=(\",\", \":\")))'''
+
+def inspect_backup_path(path, include_hash):
+    result = command([
+        \"sudo\", \"-n\", \"/usr/bin/python3\", \"-c\", BACKUP_PATH_INSPECTOR,
+        str(path), \"hash\" if include_hash else \"metadata\",
+    ])
+    if result.returncode != 0:
+        return None
+    try:
+        value = json.loads(result.stdout)
+    except (TypeError, json.JSONDecodeError):
+        return None
+    return value if isinstance(value, dict) else None
+
+# MIGRATION_BACKUP_STATUS_SOURCE
 
 def value(args):
     result = command(args)
@@ -1295,14 +1394,10 @@ def migration_verify():
         receipt_value = {}
     receipt = receipt_value if isinstance(receipt_value, dict) else {}
     backup_dir = receipt.get(\"backup_dir\")
-    backup_path = Path(backup_dir) if isinstance(backup_dir, str) else Path(\"/\")
-    backup_path_is_release_scoped = re.fullmatch(
-        r\"/var/backups/pan-tilt-gimbal-tft-migrations/[0-9]{8}T[0-9]{6}Z-\" + expected_release[:12],
-        backup_dir if isinstance(backup_dir, str) else \"\",
-    ) is not None
-    backup_dir_exists = backup_path_is_release_scoped and command(
-        [\"sudo\", \"-n\", \"test\", \"-d\", str(backup_path)]
-    ).returncode == 0
+    backup_status = _migration_backup_status(
+        backup_dir, receipt, expected_release, inspect_backup_path
+    )
+    backup_dir_exists = backup_status.get(\"passed\") is True
     try:
         panel_uevent = Path(\"/sys/bus/spi/devices/spi0.0/uevent\").read_text(encoding=\"utf-8\")
     except OSError:
@@ -1355,7 +1450,8 @@ def migration_verify():
         \"status_release_id_cross_check\": reported_status_id or \"unknown\",
         \"runtime_panel_compatible\": panel_compatible,
         \"boot_persistence_verified\": panel_compatible == \"gimbal-st7789\" and boot_overlay_configured,
-        \"backup_dir\": str(backup_path) if backup_dir_exists else None,
+        \"rollback_backup_checks\": backup_status.get(\"checks\", {}),
+        \"backup_dir\": backup_dir if backup_dir_exists else None,
         \"rollback_supported\": receipt.get(\"release_id\") == expected_release
             and receipt.get(\"runtime_verified\") is True
             and receipt.get(\"migration_state\") == \"runtime_verified\"
@@ -1383,6 +1479,10 @@ else:
 print(json.dumps(result, sort_keys=True, separators=(\",\", \":\")))
 PY
 """
+    marker = b"# MIGRATION_BACKUP_STATUS_SOURCE"
+    if script.count(marker) != 1:
+        raise ReleaseError("Remote verifier is missing its tested backup-validation hook.")
+    return script.replace(marker, inspect.getsource(_migration_backup_status).encode("utf-8"))
 
 
 def _run_remote(target: str, mode: str, expected_release: str, units: list[str] | None = None) -> dict[str, Any]:

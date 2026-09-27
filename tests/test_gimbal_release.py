@@ -424,8 +424,98 @@ def test_verify_reports_process_identity_only_and_preserves_unknown(migration_re
     remote_source = release._remote_script().decode()
     assert 'Path("/proc", pid, "environ").read_bytes()' in remote_source
     assert 'command(["sudo", "-n", "cat", str(RECEIPT)])' in remote_source
-    assert '["sudo", "-n", "test", "-d", str(backup_path)]' in remote_source
+    assert "_migration_backup_status(" in remote_source
+    assert '\"rollback_backup_checks\": backup_status.get(\"checks\", {})' in remote_source
+    assert "os.lstat(path)" in remote_source
+    assert "hashlib.file_digest(stream, \"sha256\")" in remote_source
     assert "sha256sum" not in remote_source
+
+
+def test_tft_rollback_support_requires_every_real_backup_snapshot():
+    release_id = "a" * 64
+    backup_root = "/fixture/backups"
+    backup = f"{backup_root}/20260928T010203Z-{release_id[:12]}"
+    receipt = {
+        "boot_config_before_sha256": "1" * 64,
+        "cmdline_before_sha256": "2" * 64,
+        "boot_config_runtime_sha256": "3" * 64,
+        "cmdline_runtime_sha256": "4" * 64,
+    }
+    files = {
+        "config.txt": "1" * 64,
+        "cmdline.txt": "2" * 64,
+        "rollback-gimbal-config.txt": "3" * 64,
+        "rollback-gimbal-cmdline.txt": "4" * 64,
+        "p900-tft-display": "b2a80f23fc1aa97d7ab1a772fbf87bffe4813aab84a2b34b0b4e7cb1d1bf3a6a",
+        "p900-tft-backlight-on": "e4f6d43851c2be9982b401c8d92f3856de72dde165ff693da79dad535c1c63b1",
+        "p900-tft-display.service": "05933c82c2c075b01d39040e5a69b3bbf8bbcfc676b8e6e7d29ebb6fcbd2cb7d",
+        "p900-tft-backlight.service": "e9d421a5aa4d89bf623dea4d25df1f453ed3eb22dabc35979accf1c734219a4b",
+        "p900-st7789.bin": "faf4ba533f3ca481ee95e20e7074a0724399d662948191cc1815f044fb0b5255",
+        "p900-st7789.txt": "4489e646e7d6d4df9fb0d57176d052c2bb1513d1356f2063e2d5bd7f52ae7052",
+    }
+
+    def inspect(path: Path, include_hash: bool):
+        if str(path) == backup:
+            return {"kind": "directory"}
+        digest = files.get(path.name)
+        if digest is None or not include_hash:
+            return {"kind": "missing"}
+        return {"kind": "file", "nlink": 1, "sha256": digest}
+
+    verified = release._migration_backup_status(
+        backup, receipt, release_id, inspect, backup_root=backup_root
+    )
+    assert verified["passed"] is True
+    assert len(verified["checks"]) == 11
+    assert verified["backup_dir"] == backup
+
+    del files["p900-st7789.bin"]
+    missing_snapshot = release._migration_backup_status(
+        backup, receipt, release_id, inspect, backup_root=backup_root
+    )
+    assert missing_snapshot["passed"] is False
+    assert missing_snapshot["checks"]["p900-st7789.bin"] is False
+    assert missing_snapshot["backup_dir"] is None
+
+    files["p900-st7789.bin"] = "f" * 64
+    corrupt_snapshot = release._migration_backup_status(
+        backup, receipt, release_id, inspect, backup_root=backup_root
+    )
+    assert corrupt_snapshot["passed"] is False
+    assert corrupt_snapshot["checks"]["p900-st7789.bin"] is False
+
+
+def test_tft_rollback_backup_rejects_symlinked_directory_and_unscoped_path():
+    release_id = "b" * 64
+    root = "/fixture/backups"
+    backup = f"{root}/20260928T010203Z-{release_id[:12]}"
+    receipt = {}
+
+    symlink = release._migration_backup_status(
+        backup,
+        receipt,
+        release_id,
+        lambda _path, _include_hash: {"kind": "other"},
+        backup_root=root,
+    )
+    assert symlink["passed"] is False
+    assert symlink["checks"]["backup_directory"] is False
+
+    calls: list[Path] = []
+
+    def should_not_inspect(path: Path, _include_hash: bool):
+        calls.append(path)
+        return {"kind": "directory"}
+
+    unscoped = release._migration_backup_status(
+        f"{root}/../outside",
+        receipt,
+        release_id,
+        should_not_inspect,
+        backup_root=root,
+    )
+    assert unscoped["passed"] is False
+    assert calls == []
 
 
 def test_remote_query_rejects_unknown_units_before_ssh():
@@ -468,7 +558,7 @@ def test_embedded_remote_python_is_syntactically_valid_and_reads_pid_environment
     assert '"boot_persistence_verified"' in remote_python
     assert '"legacy_runtime_panel_and_driver_present"' in remote_python
     assert '"rollback_backup_present"' in remote_python
-    assert '"backup_dir": str(backup_path) if backup_dir_exists else None' in remote_python
+    assert '\"backup_dir\": backup_dir if backup_dir_exists else None' in remote_python
     assert 'value(["dtoverlay", "-l"])' not in remote_python
     assert "sha256sum" not in remote_python
 
