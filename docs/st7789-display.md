@@ -48,6 +48,27 @@ TFT 也會被 Pi 的 `tty1` framebuffer console 使用；其閃爍游標可能�
 採 ST7789 通用命令序列；若日後換面板或出現顏色順序／方向不同，應調整初始化或
 面板旋轉設定，不要手摸 BL、短接 GPIO 或把 MISO 當資料線。
 
+## 從舊 P900 螢幕服務遷移
+
+`deploy/migrate-legacy-tft.sh` 是一次性的舊服務遷移器，不是一般畫面更新工具。
+正式執行應透過 `deploy/release-gimbal.sh` 的 `plan` → `verify --preflight` → `apply`
+→ `verify` 流程，讓來源 commit、五個部署檔及產生的面板初始化韌體都被固定與核對；
+直接呼叫底層遷移器只用於受控維護／除錯，不代表完成正式發布。
+
+遷移前會確認 Lyra、Pi 4B、舊顯示與背光服務、舊 overlay、開機設定、TFT API／IMU
+服務及 GPIO17 狀態，並再次於目標鎖內核對可變條件。它只停用舊 TFT 寫入者，設定
+新版 overlay、韌體、顯示與背光服務；不重啟 API、IMU、風扇或 CAN 控制核心，不改
+GPIO17、不送馬達命令，也不重開機。切換失敗時會嘗試恢復舊服務與 overlay，並且只在
+確認回復完成時輸出 `TFT_MIGRATION_ROLLED_BACK`；否則明確輸出
+`TFT_MIGRATION_RECOVERY_INCOMPLETE`，不能把它當作成功。
+
+成功收據會保存檔案雜湊、服務 PID、GPIO17 前後狀態、韌體／overlay、framebuffer 擷取
+路徑與雜湊，並標示 `runtime_verified=true`。framebuffer PPM 可證明核心 framebuffer
+中已有畫面像素，但不等於光學量測；實體亮屏仍須由現場照片／目視確認。開機設定
+切換後尚未重開機時只算「目前運行已驗證／開機持久性待驗證」，不得宣稱冷開機也已驗證。
+舊程式、unit、overlay 與原開機設定保存在 `/var/backups/pan-tilt-gimbal-tft-migrations/`，
+供明確回復程序使用。
+
 ## 驗證方式
 
 1. `uv run pytest -q tests/test_tft_display.py` 驗證初始化韌體格式、ST7789 基本命令、

@@ -125,6 +125,7 @@ exec 9>"$lock"
 flock -n 9 || { echo 'Another TFT migration owns the release lock' >&2; exit 3; }
 backup_root=/var/backups/pan-tilt-gimbal-tft-migrations
 backup_dir="$backup_root/$(date -u +%Y%m%dT%H%M%SZ)-${release_id:0:12}"
+receipt="/var/lib/pan-tilt-gimbal/releases/tft-migration-$release_id.json"
 boot_config=/boot/firmware/config.txt
 display=/usr/local/sbin/pan-tilt-gimbal-tft-display
 display_unit=/etc/systemd/system/pan-tilt-gimbal-tft-display.service
@@ -234,6 +235,40 @@ PY
     if [ "$old_units_disabled" -eq 1 ]; then
       echo 'Legacy P900 TFT units were re-enabled during rollback' >&2
     fi
+    if sudo -n test -s "$receipt"; then
+      if [ "$rollback_failed" -eq 0 ]; then recovery_state=rolled_back; else recovery_state=recovery_incomplete; fi
+      if ! sudo -n /usr/bin/python3 - "$receipt" "$recovery_state" <<'PY'
+import json
+import os
+import sys
+import tempfile
+from pathlib import Path
+
+target = Path(sys.argv[1])
+payload = json.loads(target.read_text(encoding="utf-8"))
+payload["runtime_verified"] = False
+payload["migration_state"] = sys.argv[2]
+fd, temporary = tempfile.mkstemp(prefix=f".{target.name}.", dir=target.parent)
+try:
+    with os.fdopen(fd, "w", encoding="utf-8") as stream:
+        json.dump(payload, stream, separators=(",", ":"))
+        stream.write("\n")
+        stream.flush()
+        os.fsync(stream.fileno())
+    os.chmod(temporary, 0o640)
+    os.replace(temporary, target)
+except BaseException:
+    try:
+        os.unlink(temporary)
+    except FileNotFoundError:
+        pass
+    raise
+PY
+      then
+        echo 'ROLLBACK_ERROR: could not mark release receipt as not runtime-verified' >&2
+        rollback_failed=1
+      fi
+    fi
     if [ "$rollback_failed" -eq 0 ]; then
       echo "TFT_MIGRATION_ROLLED_BACK backup=$backup_dir old_renderer=active old_overlay=restored reboot_performed=no" >&2
     else
@@ -299,7 +334,7 @@ done
 gpio17_before="$gpio17_at_apply"
 api_pid_before="$(systemctl show pan-tilt-gimbal-api.service -p MainPID --value)"
 imu_pid_before="$(systemctl show pan-tilt-gimbal-imu-observer.service -p MainPID --value)"
-fan_pid_before="$(systemctl show p900-fan-api.service -p MainPID --value)"
+fan_pid_before="$(systemctl show pan-tilt-gimbal-fan-api.service -p MainPID --value)"
 experiment_state_before="$(systemctl show pan-tilt-sine-exp-api.service -p ActiveState --value 2>/dev/null || true)"
 experiment_pid_before="$(systemctl show pan-tilt-sine-exp-api.service -p MainPID --value 2>/dev/null || true)"
 overlay_before="$(sudo -n dtoverlay -l)"
@@ -451,14 +486,13 @@ test "$(systemctl is-active pan-tilt-gimbal-tft-display.service)" = active
 test "$(systemctl is-active pan-tilt-gimbal-tft-backlight.service)" = active
 test "$(systemctl show pan-tilt-gimbal-api.service -p MainPID --value)" = "$api_pid_before"
 test "$(systemctl show pan-tilt-gimbal-imu-observer.service -p MainPID --value)" = "$imu_pid_before"
-test "$(systemctl show p900-fan-api.service -p MainPID --value)" = "$fan_pid_before"
+test "$(systemctl show pan-tilt-gimbal-fan-api.service -p MainPID --value)" = "$fan_pid_before"
 test "$(systemctl show pan-tilt-sine-exp-api.service -p ActiveState --value 2>/dev/null || true)" = "$experiment_state_before"
 test "$(systemctl show pan-tilt-sine-exp-api.service -p MainPID --value 2>/dev/null || true)" = "$experiment_pid_before"
 test "$(sudo -n pinctrl get 17)" = "$gpio17_before"
 sudo -n dtoverlay -l | grep -Fq 'compatible=gimbal-st7789'
 test "$(grep -Fxc 'include gimbal-st7789.txt' "$boot_config")" -eq 1
 
-receipt="/var/lib/pan-tilt-gimbal/releases/tft-migration-$release_id.json"
 sudo -n install -d -o root -g root -m 0750 "${receipt%/*}"
 sudo -n /usr/bin/python3 - "$receipt" "$release_id" "$source_commit" "$display_hash" "$display_unit_hash" "$backlight_hash" "$backlight_unit_hash" "$config_hash" "$firmware_hash" "$backup_dir" "$driver_path" "$api_pid_before" "$imu_pid_before" "$fan_pid_before" "$framebuffer_capture" "$framebuffer_capture_hash" <<'PY'
 import json
@@ -476,7 +510,8 @@ payload = {
     "backup_dir": sys.argv[10], "driver": sys.argv[11],
     "unaffected_pids": {"api": sys.argv[12], "imu": sys.argv[13], "fan": sys.argv[14]},
     "framebuffer_capture": sys.argv[15], "framebuffer_capture_sha256": sys.argv[16],
-    "runtime_verified": True, "boot_persistence_verified": False,
+    "runtime_verified": False, "migration_state": "verification_in_progress",
+    "boot_persistence_verified": False,
     "reboot_performed": False,
 }
 fd, temp_name = tempfile.mkstemp(prefix=f".{target.name}.", dir=target.parent)
@@ -489,14 +524,49 @@ PY
 
 printf 'TFT_MIGRATION_RUNTIME_OK release_id=%s driver=%s render_count=%s\n' \
   "$release_id" "$driver_path" "$second_count"
+sudo -n cat "$status"
+
+# Mark the receipt verified only after every runtime check has succeeded. Ignore
+# termination signals for the tiny atomic receipt+completion critical section.
+trap '' INT TERM
+sudo -n /usr/bin/python3 - "$receipt" "$release_id" <<'PY'
+import json
+import os
+import sys
+import tempfile
+from pathlib import Path
+
+target = Path(sys.argv[1])
+payload = json.loads(target.read_text(encoding="utf-8"))
+assert payload.get("release_id") == sys.argv[2]
+assert payload.get("migration_state") == "verification_in_progress"
+payload["runtime_verified"] = True
+payload["migration_state"] = "runtime_verified"
+fd, temporary = tempfile.mkstemp(prefix=f".{target.name}.", dir=target.parent)
+try:
+    with os.fdopen(fd, "w", encoding="utf-8") as stream:
+        json.dump(payload, stream, separators=(",", ":"))
+        stream.write("\n")
+        stream.flush()
+        os.fsync(stream.fileno())
+    os.chmod(temporary, 0o640)
+    os.replace(temporary, target)
+except BaseException:
+    try:
+        os.unlink(temporary)
+    except FileNotFoundError:
+        pass
+    raise
+PY
+completed=1
+mutating=0
+trap 'exit 130' INT
+trap 'exit 143' TERM
 printf 'PERSISTENCE_PENDING reboot_required=yes reboot_performed=no backup=%s\n' "$backup_dir"
 printf 'UNTOUCHED api_pid=%s imu_pid=%s fan_pid=%s experiment_state=%s GPIO17=unchanged\n' \
   "$api_pid_before" "$imu_pid_before" "$fan_pid_before" "$experiment_state_before"
-sudo -n cat "$status"
 sudo -n cat "$receipt"
 printf 'FRAMEBUFFER_CAPTURE path=%s sha256=%s\n' "$framebuffer_capture" "$framebuffer_capture_hash"
-completed=1
-mutating=0
 rm -rf -- "$verify_dir" || true
 verify_dir=''
 rm -f -- "$display_src" "$display_unit_src" "$backlight_src" "$backlight_unit_src" "$config_src" "$firmware_src" || true

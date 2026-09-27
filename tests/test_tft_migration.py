@@ -30,6 +30,11 @@ def test_legacy_tft_migration_is_scoped_and_has_recovery_guards() -> None:
     assert 'second_count" -gt "$first_count"' in script
     assert "framebuffer_capture=\"$backup_dir/gimbal-st7789-frame.ppm\"" in script
     assert "framebuffer_capture_sha256" in script
+    assert 'fan_pid_before="$(systemctl show pan-tilt-gimbal-fan-api.service' in script
+    assert '"migration_state": "verification_in_progress"' in script
+    assert 'payload["migration_state"] = "runtime_verified"' in script
+    assert 'payload["migration_state"] = sys.argv[2]' in script
+    assert 'payload["runtime_verified"] = False' in script
 
     # Mutable target facts are checked again only after acquiring the target
     # migration lock, preventing a stale preflight from authorizing writes.
