@@ -427,7 +427,9 @@ def test_verify_reports_process_identity_only_and_preserves_unknown(migration_re
     assert "_migration_backup_status(" in remote_source
     assert '\"rollback_backup_checks\": backup_status.get(\"checks\", {})' in remote_source
     assert "os.lstat(path)" in remote_source
-    assert "hashlib.file_digest(stream, \"sha256\")" in remote_source
+    assert "O_NOFOLLOW" in remote_source
+    assert "while chunk := os.read(descriptor, 1024 * 1024)" in remote_source
+    assert "hashlib.file_digest" not in remote_source
     assert "sha256sum" not in remote_source
 
 
@@ -485,7 +487,7 @@ def test_tft_rollback_support_requires_every_real_backup_snapshot():
     assert corrupt_snapshot["checks"]["p900-st7789.bin"] is False
 
 
-def test_tft_rollback_backup_rejects_symlinked_directory_and_unscoped_path():
+def test_tft_rollback_backup_rejects_symlinked_directory_and_unscoped_path(tmp_path):
     release_id = "b" * 64
     root = "/fixture/backups"
     backup = f"{root}/20260928T010203Z-{release_id[:12]}"
@@ -500,6 +502,20 @@ def test_tft_rollback_backup_rejects_symlinked_directory_and_unscoped_path():
     )
     assert symlink["passed"] is False
     assert symlink["checks"]["backup_directory"] is False
+
+    real_directory = tmp_path / "real-backup"
+    real_directory.mkdir()
+    symlinked_backup = tmp_path / f"20260928T010203Z-{release_id[:12]}"
+    symlinked_backup.symlink_to(real_directory, target_is_directory=True)
+    actual_symlink = release._migration_backup_status(
+        str(symlinked_backup),
+        receipt,
+        release_id,
+        release._inspect_migration_backup_path,
+        backup_root=str(tmp_path),
+    )
+    assert actual_symlink["passed"] is False
+    assert actual_symlink["checks"]["backup_directory"] is False
 
     calls: list[Path] = []
 
@@ -516,6 +532,34 @@ def test_tft_rollback_backup_rejects_symlinked_directory_and_unscoped_path():
     )
     assert unscoped["passed"] is False
     assert calls == []
+
+
+def test_migration_backup_inspector_hashes_regular_file_and_rejects_links(tmp_path):
+    source = tmp_path / "snapshot"
+    source.write_bytes(b"original boot config\n")
+    symlink = tmp_path / "snapshot-link"
+    symlink.symlink_to(source)
+    hardlink = tmp_path / "snapshot-hardlink"
+    hardlink.hardlink_to(source)
+
+    inspected = release._inspect_migration_backup_path(source, True)
+    assert inspected == {
+        "kind": "file",
+        "nlink": 2,
+    }
+    assert "sha256" not in inspected
+    assert release._inspect_migration_backup_path(symlink, True) == {"kind": "other"}
+    assert release._inspect_migration_backup_path(hardlink, True) == {
+        "kind": "file",
+        "nlink": 2,
+    }
+
+    hardlink.unlink()
+    inspected = release._inspect_migration_backup_path(source, True)
+    assert inspected["kind"] == "file"
+    assert inspected["nlink"] == 1
+    assert inspected["sha256"] == hashlib.sha256(source.read_bytes()).hexdigest()
+    assert release._inspect_migration_backup_path(tmp_path / "missing", True) == {"kind": "missing"}
 
 
 def test_remote_query_rejects_unknown_units_before_ssh():

@@ -1167,6 +1167,44 @@ def _migration_backup_status(
     }
 
 
+def _inspect_migration_backup_path(path: Path, include_hash: bool) -> dict[str, Any]:
+    """Inspect a migration snapshot without following or trusting its leaf path."""
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return {"kind": "missing"}
+    if stat.S_ISDIR(info.st_mode):
+        return {"kind": "directory"}
+    if not stat.S_ISREG(info.st_mode):
+        return {"kind": "other"}
+
+    result: dict[str, Any] = {"kind": "file", "nlink": info.st_nlink}
+    if not include_hash or info.st_nlink != 1:
+        return result
+
+    flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        descriptor = os.open(path, flags)
+    except OSError:
+        return {"kind": "other"}
+    try:
+        opened = os.fstat(descriptor)
+        if (
+            not stat.S_ISREG(opened.st_mode)
+            or opened.st_nlink != 1
+            or opened.st_dev != info.st_dev
+            or opened.st_ino != info.st_ino
+        ):
+            return {"kind": "other"}
+        digest = hashlib.sha256()
+        while chunk := os.read(descriptor, 1024 * 1024):
+            digest.update(chunk)
+        result["sha256"] = digest.hexdigest()
+    finally:
+        os.close(descriptor)
+    return result
+
+
 def _remote_script() -> bytes:
     script = b"""#!/bin/bash
 set -euo pipefail
@@ -1181,6 +1219,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import stat
 import sys
 from typing import Any
 
@@ -1194,21 +1233,11 @@ def command(args):
     return subprocess.run(args, capture_output=True, text=True, check=False)
 
 BACKUP_PATH_INSPECTOR = r'''import hashlib, json, os, stat, sys
-path = sys.argv[1]
-try:
-    info = os.lstat(path)
-except OSError:
-    print(json.dumps({\"kind\": \"missing\"}))
-    raise SystemExit(0)
-if stat.S_ISDIR(info.st_mode):
-    result = {\"kind\": \"directory\"}
-elif stat.S_ISREG(info.st_mode):
-    result = {\"kind\": \"file\", \"nlink\": info.st_nlink}
-    if sys.argv[2] == \"hash\":
-        with open(path, \"rb\") as stream:
-            result[\"sha256\"] = hashlib.file_digest(stream, \"sha256\").hexdigest()
-else:
-    result = {\"kind\": \"other\"}
+from pathlib import Path
+from typing import Any
+# MIGRATION_BACKUP_INSPECTOR_SOURCE
+path = Path(sys.argv[1])
+result = _inspect_migration_backup_path(path, sys.argv[2] == \"hash\")
 print(json.dumps(result, separators=(\",\", \":\")))'''
 
 def inspect_backup_path(path, include_hash):
@@ -1479,10 +1508,15 @@ else:
 print(json.dumps(result, sort_keys=True, separators=(\",\", \":\")))
 PY
 """
-    marker = b"# MIGRATION_BACKUP_STATUS_SOURCE"
-    if script.count(marker) != 1:
-        raise ReleaseError("Remote verifier is missing its tested backup-validation hook.")
-    return script.replace(marker, inspect.getsource(_migration_backup_status).encode("utf-8"))
+    inspector_marker = b"# MIGRATION_BACKUP_INSPECTOR_SOURCE"
+    status_marker = b"# MIGRATION_BACKUP_STATUS_SOURCE"
+    if script.count(inspector_marker) != 1 or script.count(status_marker) != 1:
+        raise ReleaseError("Remote verifier is missing its tested backup-validation hooks.")
+    script = script.replace(
+        inspector_marker,
+        inspect.getsource(_inspect_migration_backup_path).encode("utf-8"),
+    )
+    return script.replace(status_marker, inspect.getsource(_migration_backup_status).encode("utf-8"))
 
 
 def _run_remote(target: str, mode: str, expected_release: str, units: list[str] | None = None) -> dict[str, Any]:
