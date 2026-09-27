@@ -1605,6 +1605,7 @@ def verify_release(root: Path, manifest: dict[str, Any], *, preflight: bool = Fa
                 "runtime_panel_compatible": remote.get("runtime_panel_compatible", "unknown"),
                 "boot_persistence_verified": remote.get("boot_persistence_verified") is True,
                 "backup_dir": remote.get("backup_dir"),
+                "rollback_backup_checks": remote.get("rollback_backup_checks", {}),
                 "rollback_supported": remote.get("rollback_supported") is True,
             }
         else:
