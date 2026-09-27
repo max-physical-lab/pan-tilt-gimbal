@@ -6,7 +6,12 @@
   <string>com.chenliangyu.pan-tilt-gimbal-panel</string>
   <key>ProgramArguments</key>
   <array>
-    <string>/usr/bin/python3</string>
+    <string>/Users/chenliangyu/.local/bin/uv</string>
+    <string>run</string>
+    <string>--no-project</string>
+    <string>--python</string>
+    <string>3.13</string>
+    <string>python</string>
     <string>/Users/chenliangyu/project/pan-tilt-gimbal/tools/gimbal_panel.py</string>
     <string>--host</string>
     <string>127.0.0.1</string>

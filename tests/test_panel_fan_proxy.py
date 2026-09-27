@@ -29,11 +29,13 @@ class UpstreamHandler(BaseHTTPRequestHandler):
             "method": self.command,
             "path": self.path,
             "body": body.decode("utf-8"),
+            "idempotency_key": self.headers.get("Idempotency-Key"),
         }
         encoded = json.dumps(payload).encode("utf-8")
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(encoded)))
+        self.send_header("X-Request-ID", self.headers.get("Idempotency-Key", "upstream-read-id"))
         self.end_headers()
         self.wfile.write(encoded)
 
@@ -69,14 +71,14 @@ def test_panel_routes_fan_api_separately_from_motor_api() -> None:
         with urlopen(f"{base_url}/api/fan/status", timeout=2) as response:
             fan_payload = json.load(response)
         fan_commands = []
-        for path, body in (
-            ("/api/fan/mode", b'{"mode":"auto"}'),
-            ("/api/fan/settings", b'{"target_temperature_c":50}'),
+        for path, body, key in (
+            ("/api/fan/mode", b'{"mode":"auto"}', "fan-mode-key-0001"),
+            ("/api/fan/settings", b'{"target_temperature_c":50}', "fan-settings-key-01"),
         ):
             request = Request(
                 f"{base_url}{path}",
                 data=body,
-                headers={"Content-Type": "application/json"},
+                headers={"Content-Type": "application/json", "Idempotency-Key": key},
                 method="POST",
             )
             with urlopen(request, timeout=2) as response:
@@ -90,11 +92,66 @@ def test_panel_routes_fan_api_separately_from_motor_api() -> None:
             "method": "POST",
             "path": "/api/fan/mode",
             "body": '{"mode":"auto"}',
+            "idempotency_key": "fan-mode-key-0001",
         },
         {
             "upstream": "fan",
             "method": "POST",
             "path": "/api/fan/settings",
             "body": '{"target_temperature_c":50}',
+            "idempotency_key": "fan-settings-key-01",
         },
     ]
+
+
+def test_panel_preserves_motor_idempotency_key_through_proxy() -> None:
+    with running_server(UpstreamHandler, "motor") as motor, running_server(PanelHandler) as panel:
+        panel.pi_url = f"http://127.0.0.1:{motor.server_port}"  # type: ignore[attr-defined]
+        request = Request(
+            f"http://127.0.0.1:{panel.server_port}/api/motor/stop",
+            data=b'{"node_id":1}',
+            headers={"Content-Type": "application/json", "Idempotency-Key": "stop-action-key-1"},
+            method="POST",
+        )
+        with urlopen(request, timeout=2) as response:
+            payload = json.load(response)
+            request_id = response.headers.get("X-Request-ID")
+
+    assert payload["upstream"] == "motor"
+    assert payload["idempotency_key"] == "stop-action-key-1"
+    assert request_id == "stop-action-key-1"
+
+
+def test_panel_exposes_the_identity_loaded_by_its_current_process() -> None:
+    with running_server(PanelHandler) as panel:
+        with urlopen(f"http://127.0.0.1:{panel.server_port}/api/diagnostics/local-release", timeout=2) as response:
+            payload = json.load(response)
+
+    assert payload["status"] == "ok"
+    identity = payload["release"]
+    assert identity["component"] == "local-panel"
+    assert identity["process_id"] > 0
+    assert identity["artifacts"][str((Path(__file__).parents[1] / "web" / "gimbal_panel.html").resolve())]
+
+
+def test_panel_marks_mutation_proxy_disconnect_as_unknown_and_returns_the_key() -> None:
+    with running_server(PanelHandler) as panel:
+        panel.pi_url = "http://127.0.0.1:1"  # closed port: no upstream can acknowledge the result
+        request = Request(
+            f"http://127.0.0.1:{panel.server_port}/api/motor/stop",
+            data=b'{"node_id":1}',
+            headers={"Content-Type": "application/json", "Idempotency-Key": "stop-unknown-key-01"},
+            method="POST",
+        )
+        try:
+            urlopen(request, timeout=2)
+        except Exception as error:
+            from urllib.error import HTTPError
+
+            assert isinstance(error, HTTPError)
+            payload = json.load(error)
+        else:
+            raise AssertionError("closed upstream unexpectedly acknowledged the command")
+
+    assert payload["outcome_unknown"] is True
+    assert payload["request_id"] == "stop-unknown-key-01"

@@ -18,8 +18,10 @@ def test_pi_cooling_panel_reports_cpu_temperature_and_three_modes() -> None:
     assert "['auto', 'on', 'off']" in render_fan
     assert "settings.target_temperature_c" in render_fan
     assert "GPIO26 風扇" not in page
-    assert "只替 Pi 主機板散熱" in page
-    assert "不是風扇轉速" in page
+    assert 'id="fan-output-note"' not in page
+    assert "只替 Pi 主機板散熱" not in page
+    assert "PWM 變速待確認風扇接法" not in page
+    assert "50°C 是警戒點，不是硬上限" not in page
 
 
 def test_fan_panel_has_user_adjustable_curve_and_50_degree_default() -> None:
@@ -32,6 +34,71 @@ def test_fan_panel_has_user_adjustable_curve_and_50_degree_default() -> None:
     assert "'/api/fan/settings'" in page
 
 
+def test_panel_mutations_use_idempotency_and_reconcile_ambiguous_responses() -> None:
+    page = (Path(__file__).parents[1] / "web" / "gimbal_panel.html").read_text()
+    assert "headers.set('Idempotency-Key', idempotencyKey)" in page
+    assert "pending?.owner === ownerAtSubmit" in page
+    assert "controlOwnerInstanceId" in page
+    assert "retry_requires_new_key" in page
+    assert "control_owner_instance_id" in page
+    assert "重做相同操作會沿用" in page
+    assert "keepalive: true" in page
+    assert "navigator.sendBeacon('/api/motor/speed'" not in page
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="Node.js is needed to exercise the inline browser logic")
+def test_non_motor_controls_do_not_depend_on_can_core_identity() -> None:
+    page = (Path(__file__).parents[1] / "web" / "gimbal_panel.html").read_text()
+    runtime = r"""
+const fs = require('node:fs');
+const assert = require('node:assert/strict');
+const page = fs.readFileSync(0, 'utf8');
+const start = page.indexOf('    const pendingMutationKeys = new Map();');
+const end = page.indexOf('    const fmt =', start);
+assert.ok(start >= 0 && end > start);
+const requestCode = page.slice(start, end);
+const createClient = new Function('fetchImpl', `
+  const fetch = fetchImpl;
+  ${requestCode}
+  return {
+    call,
+    setOwner: (id, offset) => {
+      controlOwnerInstanceId = id;
+      controlOwnerServerClockOffsetMs = offset;
+    },
+  };
+`);
+const requests = [];
+const client = createClient(async (path, options) => {
+  requests.push({path, options});
+  return {ok: true, status: 200, headers: new Headers(), json: async () => ({status: 'ok'})};
+});
+
+(async () => {
+  await client.call('/api/fan/mode', {method: 'POST', body: JSON.stringify({mode: 'on'})});
+  await client.call('/api/camera/power', {method: 'POST', body: JSON.stringify({enabled: true})});
+  assert.equal(requests[0].options.headers.get('Idempotency-Key'), null);
+  assert.equal(requests[1].options.headers.get('Idempotency-Key'), null);
+  await assert.rejects(
+    client.call('/api/motor/stop', {method: 'POST', body: JSON.stringify({node_id: 1})}),
+    /控制服務狀態尚未就緒/,
+  );
+  assert.equal(requests.length, 2); // fail closed before any CAN mutation request
+
+  client.setOwner('a'.repeat(32), 0);
+  await client.call('/api/motor/stop', {method: 'POST', body: JSON.stringify({node_id: 1})});
+  assert.match(requests[2].options.headers.get('Idempotency-Key'), /^a{32}\.[0-9a-z]+\.[a-f0-9-]{36}$/);
+})().catch(error => { console.error(error); process.exitCode = 1; });
+"""
+    subprocess.run(
+        [shutil.which("node") or "node", "-e", runtime],
+        input=page,
+        text=True,
+        check=True,
+        timeout=5,
+    )
+
+
 def test_digital_fan_mode_keeps_auto_controls_but_never_offers_pwm_duty() -> None:
     page = (Path(__file__).parents[1] / "web" / "gimbal_panel.html").read_text()
     render_fan = page.split("function renderFan(fan, hostTemperature = null) {", 1)[1].split(
@@ -41,7 +108,6 @@ def test_digital_fan_mode_keeps_auto_controls_but_never_offers_pwm_duty() -> Non
     assert "fan.driver === 'gpio_on_off'" in render_fan
     assert "const pwmOutput = connected && fan.driver === 'linux_pwm_sysfs'" in render_fan
     assert "fan-minimum-duty').disabled = !pwmOutput" in render_fan
-    assert "自動模式依 CPU 溫度開／關" in render_fan
     assert "fan.enabled ? '開' : '關'" in render_fan
 
 

@@ -31,6 +31,11 @@ from urllib.error import URLError
 from urllib.request import Request, urlopen
 
 
+SOURCE_ROOT = Path(__file__).resolve().parents[1] / "src"
+sys.path.insert(0, str(SOURCE_ROOT))
+from gimbalctl.release_identity import runtime_release_identity  # noqa: E402
+
+
 I2C_RDWR = 0x0707
 I2C_M_RD = 0x0001
 I2C_ADDRESS = 0x6B
@@ -703,12 +708,14 @@ class Observer:
         runtime_dir: Path,
         status_path: Path,
         experiment_root: Path | None = None,
+        runtime_identity: dict[str, Any] | None = None,
     ) -> None:
         self.api_url = api_url
         self.journal = EventJournal(journal_path)
         self.runtime_dir = runtime_dir
         self.status_path = status_path
         self.experiment_root = experiment_root or Path("/var/lib/pan-tilt-gimbal-imu-observer/experiments")
+        self.runtime_identity = dict(runtime_identity or {})
         self.capture_request_path = runtime_dir / "experiment-capture-request.json"
         self.capture_status_path = runtime_dir / "experiment-capture-status.json"
         self._capture_request_id: str | None = None
@@ -750,7 +757,11 @@ class Observer:
     def _write_status(self, details: dict[str, Any]) -> None:
         self.status_path.parent.mkdir(parents=True, exist_ok=True)
         temporary = self.status_path.with_suffix(".tmp")
-        payload = {**details, "status_monotonic": time.monotonic()}
+        payload = {
+            **details,
+            "status_monotonic": time.monotonic(),
+            "runtime_release": self.runtime_identity,
+        }
         temporary.write_text(json.dumps(payload, ensure_ascii=False) + "\n", encoding="utf-8")
         temporary.replace(self.status_path)
 
@@ -1436,12 +1447,22 @@ def main() -> int:
     parser.add_argument("--status-file", type=Path, default=Path("/run/pan-tilt-gimbal-imu-observer/status.json"))
     parser.add_argument("--experiment-root", type=Path, default=Path("/var/lib/pan-tilt-gimbal-imu-observer/experiments"))
     args = parser.parse_args()
+    package_files = sorted((SOURCE_ROOT / "gimbalctl").glob("*.py"))
+    runtime_identity = runtime_release_identity(
+        Path(__file__), component="imu-observer", artifact_paths=package_files
+    )
+    print(
+        "Pan-Tilt Gimbal IMU observer "
+        f"runtime={json.dumps(runtime_identity, sort_keys=True, separators=(',', ':'))}",
+        flush=True,
+    )
     observer = Observer(
         api_url=args.api_url,
         journal_path=args.journal,
         runtime_dir=args.runtime_dir,
         status_path=args.status_file,
         experiment_root=args.experiment_root,
+        runtime_identity=runtime_identity,
     )
     signal.signal(signal.SIGTERM, observer.request_stop)
     signal.signal(signal.SIGINT, observer.request_stop)

@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 from pathlib import Path
+import re
 import sys
+import time
 
 import pytest
 
@@ -127,6 +130,47 @@ def test_speed_heartbeat_rejects_unexpected_can_resend(monkeypatch) -> None:
 
     with pytest.raises(RuntimeError, match="no-CAN renewal"):
         api.heartbeat(5, 12)
+
+
+def test_motion_test_mutations_use_live_owner_epoch_and_server_time(monkeypatch) -> None:
+    api = GimbalApi("http://example.invalid")
+    requests = []
+
+    class FakeResponse:
+        def __init__(self, payload):
+            self.payload = payload
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def read(self):
+            return json.dumps(self.payload).encode()
+
+    def fake_urlopen(request, timeout):
+        requests.append(request)
+        if request.full_url.endswith("/api/status"):
+            return FakeResponse({
+                "gimbal": {
+                    "control_owner_instance_id": "a" * 32,
+                    "control_owner_time_unix_ms": time.time_ns() // 1_000_000,
+                }
+            })
+        return FakeResponse({"status": "ok", "verification": "verified"})
+
+    monkeypatch.setattr(_MODULE, "urlopen", fake_urlopen)
+
+    assert api.speed(125)["status"] == "ok"
+
+    assert [request.full_url for request in requests] == [
+        "http://example.invalid/api/status",
+        "http://example.invalid/api/motor/speed",
+    ]
+    key = requests[1].get_header("Idempotency-key")
+    assert key is not None
+    assert re.fullmatch(r"[a-f0-9]{32}\.[0-9a-z]{8,12}\.[a-f0-9]{32}", key)
 
 
 def test_one_rpm_signed_encoder_readback_counts_as_near_zero_only_with_encoder_quiet_check() -> None:

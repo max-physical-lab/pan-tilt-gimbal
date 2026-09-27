@@ -21,6 +21,7 @@ import statistics
 import subprocess
 import sys
 import time
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -34,6 +35,17 @@ from gimbalctl.axis_calibration import motor_rpm_to_platform_degrees_per_second 
 
 
 NODE_ID = 1
+MUTATING_API_PATHS = frozenset(
+    {
+        "/api/motor/speed",
+        "/api/motor/speed/heartbeat",
+        "/api/motor/stop",
+        "/api/motor/zero",
+        "/api/motor/enable",
+        "/api/power/motor",
+        "/api/experiment/sine-matrix",
+    }
+)
 IMU_ADDRESS = "0x6b"
 GYRO_SENSITIVITY_DPS_PER_LSB = 0.00875
 ACCEL_SENSITIVITY_G_PER_LSB = 0.000061
@@ -88,13 +100,57 @@ class GimbalApi:
     def __init__(self, base_url: str, timeout: float = 2.0) -> None:
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
+        self.control_owner_id: str | None = None
+        self.control_owner_server_clock_offset_ms: float | None = None
+
+    @staticmethod
+    def _base36(value: int) -> str:
+        digits = "0123456789abcdefghijklmnopqrstuvwxyz"
+        encoded = ""
+        while value:
+            value, remainder = divmod(value, 36)
+            encoded = digits[remainder] + encoded
+        return encoded or "0"
+
+    def _new_mutation_key(self) -> str:
+        if self.control_owner_id is None or self.control_owner_server_clock_offset_ms is None:
+            self.status()
+        if self.control_owner_id is None or self.control_owner_server_clock_offset_ms is None:
+            raise RuntimeError("control owner identity/time is unavailable; refusing mutation")
+        timestamp_ms = round(time.time_ns() / 1_000_000 + self.control_owner_server_clock_offset_ms)
+        return f"{self.control_owner_id}.{self._base36(timestamp_ms)}.{uuid.uuid4().hex}"
+
+    def _record_status_clock(self, result: dict[str, Any], elapsed_ms: float) -> None:
+        gimbal = result.get("gimbal")
+        if not isinstance(gimbal, dict):
+            self.control_owner_id = None
+            self.control_owner_server_clock_offset_ms = None
+            return
+        owner_id = gimbal.get("control_owner_instance_id")
+        server_time_ms = gimbal.get("control_owner_time_unix_ms")
+        if (
+            not isinstance(owner_id, str)
+            or re.fullmatch(r"[a-f0-9]{32}", owner_id) is None
+            or isinstance(server_time_ms, bool)
+            or not isinstance(server_time_ms, (int, float))
+        ):
+            self.control_owner_id = None
+            self.control_owner_server_clock_offset_ms = None
+            return
+        self.control_owner_id = owner_id
+        self.control_owner_server_clock_offset_ms = server_time_ms - (
+            time.time_ns() / 1_000_000 - max(0.0, elapsed_ms) / 2
+        )
 
     def _request(self, path: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
         body = None if payload is None else json.dumps(payload).encode()
+        headers = {"Content-Type": "application/json"} if body is not None else {}
+        if body is not None and path in MUTATING_API_PATHS:
+            headers["Idempotency-Key"] = self._new_mutation_key()
         request = Request(
             self.base_url + path,
             data=body,
-            headers={"Content-Type": "application/json"} if body is not None else {},
+            headers=headers,
             method="POST" if body is not None else "GET",
         )
         started = time.monotonic()
@@ -103,7 +159,10 @@ class GimbalApi:
                 result = json.loads(response.read())
         except (OSError, URLError, TimeoutError) as exc:
             raise RuntimeError(f"gimbal API {path} failed: {exc}") from exc
-        result["_client_elapsed_ms"] = (time.monotonic() - started) * 1000.0
+        elapsed_ms = (time.monotonic() - started) * 1000.0
+        result["_client_elapsed_ms"] = elapsed_ms
+        if path == "/api/status":
+            self._record_status_clock(result, elapsed_ms)
         return result
 
     def status(self) -> dict[str, Any]:

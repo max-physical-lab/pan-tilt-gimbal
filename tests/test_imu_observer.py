@@ -73,6 +73,29 @@ def _api_sample(
     }
 
 
+def test_observer_status_includes_the_process_release_identity(tmp_path: Path) -> None:
+    runtime_dir = tmp_path / "runtime"
+    identity = {
+        "release_id": "a" * 64,
+        "component": "imu-observer",
+        "artifact_sha256": "b" * 64,
+        "process_started_at": "2026-09-28T00:00:00Z",
+    }
+    instance = observer.Observer(
+        api_url="http://unused.invalid",
+        journal_path=tmp_path / "events.jsonl",
+        runtime_dir=runtime_dir,
+        status_path=runtime_dir / "status.json",
+        runtime_identity=identity,
+    )
+
+    instance._write_status({"state": "sampling_52hz"})
+
+    payload = json.loads((runtime_dir / "status.json").read_text(encoding="utf-8"))
+    assert payload["runtime_release"] == identity
+    assert payload["state"] == "sampling_52hz"
+
+
 def test_decode_ready_sample_keeps_gyro_and_accel_data_independent() -> None:
     sample = observer.decode_ready_sample(
         0x02,
@@ -428,14 +451,14 @@ def test_deployment_isolated_from_motor_api_and_gpio() -> None:
     service = (repo_root / "deploy" / "pan-tilt-gimbal-imu-observer.service").read_text(encoding="utf-8")
     deploy = (repo_root / "deploy" / "deploy-gimbal-imu-observer.sh").read_text(encoding="utf-8")
 
-    assert "pan-tilt-gimbal-imu-observer.py" in service
+    assert "/home/chenliangyu/pan-tilt-gimbal/current/tools/gimbal_imu_observer.py" in service
     assert "/dev/i2c-1" in service
     assert "GPIO" not in service.upper()
     assert "CAN" not in service.upper()
-    assert "systemctl restart pan-tilt-gimbal-api.service" not in deploy
-    assert "/api/motor/" not in deploy
+    assert "Refusing legacy observer deployment" in deploy
+    assert "exit 64" in deploy
+    assert "systemctl" not in deploy
     assert "pinctrl set" not in deploy
-    assert "GPIO17_UNCHANGED=yes FAN_API_UNCHANGED=yes" in deploy
 
 
 def test_constant_large_gyro_offset_is_not_itself_motion() -> None:
@@ -749,15 +772,11 @@ def test_journal_retention_is_bounded_by_bytes_and_record_count(tmp_path: Path, 
     )
 
 
-def test_observer_deployment_is_rollback_safe_and_never_touches_motor_controls() -> None:
+def test_observer_deployment_uses_atomic_runtime_and_never_cuts_gpio17() -> None:
     repo_root = Path(__file__).parents[1]
     deploy = (repo_root / "deploy" / "deploy-gimbal-imu-observer.sh").read_text(encoding="utf-8")
 
-    assert "/var/backups/pan-tilt-gimbal-imu-observer/" in deploy
-    assert "restoring the previous observer and unit" in deploy
-    assert '"gyro_tilt_change_peak_dps"' in deploy
-    assert '"gravity_direction_change_peak_degrees"' in deploy
-    assert 'pinctrl get 17' in deploy and 'pinctrl get 26' not in deploy
-    assert "systemctl restart pan-tilt-gimbal-api.service" not in deploy
-    assert "systemctl restart pan-tilt-gimbal-fan-api.service" not in deploy
-    assert "gpio write" not in deploy and "CAN" not in deploy
+    assert "Refusing legacy observer deployment" in deploy
+    assert "exit 64" in deploy
+    assert "systemctl" not in deploy
+    assert "pinctrl" not in deploy
