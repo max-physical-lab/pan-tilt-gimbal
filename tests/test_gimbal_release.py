@@ -431,6 +431,17 @@ def test_verify_reports_process_identity_only_and_preserves_unknown(migration_re
     assert "while chunk := os.read(descriptor, 1024 * 1024)" in remote_source
     assert "hashlib.file_digest" not in remote_source
     assert "sha256sum" not in remote_source
+    remote_python = remote_source.split("<<'PY'\n", 1)[1].rsplit("\nPY\n", 1)[0]
+    parsed_remote = ast.parse(remote_python)
+    inspector_assignment = next(
+        node
+        for node in parsed_remote.body
+        if isinstance(node, ast.Assign)
+        and any(isinstance(target, ast.Name) and target.id == "BACKUP_PATH_INSPECTOR" for target in node.targets)
+    )
+    assert isinstance(inspector_assignment.value, ast.Constant)
+    assert isinstance(inspector_assignment.value.value, str)
+    compile(inspector_assignment.value.value, "<remote-backup-inspector>", "exec")
 
 
 def test_tft_rollback_support_requires_every_real_backup_snapshot():
