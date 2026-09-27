@@ -790,6 +790,18 @@ for path in "$display" "$display_unit" "$backlight" "$backlight_unit" /lib/firmw
   fi
 done
 
+# The new renderer must not already be running. Capture its baseline PID before
+# installing or starting the service; later checks require a fresh process.
+if ! gimbal_pid="$(systemctl show pan-tilt-gimbal-tft-display.service -p MainPID --value)" \
+  || [[ ! "$gimbal_pid" =~ ^[0-9]+$ ]]; then
+  echo 'Cannot establish the Pan-Tilt TFT renderer baseline PID' >&2
+  exit 1
+fi
+if [[ "$gimbal_pid" != 0 ]]; then
+  echo "Refusing TFT migration while a Pan-Tilt renderer is already running (PID $gimbal_pid)" >&2
+  exit 1
+fi
+
 gpio17_before="$gpio17_at_apply"
 api_pid_before="$(systemctl show pan-tilt-gimbal-api.service -p MainPID --value)"
 imu_pid_before="$(systemctl show pan-tilt-gimbal-imu-observer.service -p MainPID --value)"

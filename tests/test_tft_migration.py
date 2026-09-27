@@ -56,6 +56,9 @@ def test_legacy_tft_migration_is_scoped_and_has_recovery_guards() -> None:
     assert '"$verify_root/usr/local/sbin/pan-tilt-gimbal-tft-backlight-on"' in script
     assert 'systemd-analyze verify --root="$verify_root"' in script
     assert script.index('systemd-analyze verify --root="$verify_root"') < script.rindex('mutating=1')
+    assert 'gimbal_pid="$(systemctl show pan-tilt-gimbal-tft-display.service -p MainPID --value)"' in script
+    assert '[[ "$gimbal_pid" != 0 ]]' in script
+    assert script.index('Cannot establish the Pan-Tilt TFT renderer baseline PID') < script.rindex('mutating=1')
     assert 'systemctl disable --now p900-tft-display.service p900-tft-backlight.service' in script
     assert script.index('systemctl disable --now p900-tft-display.service p900-tft-backlight.service') < script.index(
         'systemctl enable --now pan-tilt-gimbal-tft-backlight.service'
