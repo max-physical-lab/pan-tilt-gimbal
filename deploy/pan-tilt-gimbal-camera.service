@@ -1,0 +1,24 @@
+[Unit]
+Description=Raspberry Pi Camera Module live WebRTC stream (no recording)
+After=network-online.target tailscaled.service
+Wants=network-online.target
+ConditionPathExists=/etc/pan-tilt-gimbal/mediamtx-camera.yml
+
+[Service]
+Type=simple
+User=mediamtx
+Group=video
+ExecStart=/usr/local/bin/mediamtx /etc/pan-tilt-gimbal/mediamtx-camera.yml
+Restart=on-failure
+RestartSec=2s
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+
+[Install]
+WantedBy=multi-user.target

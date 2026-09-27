@@ -1,0 +1,96 @@
+# Raspberry Pi 4B ST7789 螢幕
+
+## 接線（以 Raspberry Pi 實體排針編號）
+
+| TFT 腳位 | Pi 實體 Pin | Pi 訊號 | 用途 |
+|---|---:|---|---|
+| GND | 25 | GND | 共地 |
+| VCC | 1 | 3.3 V | 螢幕供電 |
+| SCL | 23 | GPIO11 / SPI0 SCLK | SPI 時鐘 |
+| SDA | 19 | GPIO10 / SPI0 MOSI | SPI 顯示資料 |
+| RES | 22 | GPIO25 | 面板重置 |
+| DC | 18 | GPIO24 | 命令／像素資料選擇 |
+| CS | 24 | GPIO8 / SPI0 CE0 | SPI 晶片選擇 |
+| BL | 21 | GPIO9 / SPI0 MISO | 背光控制；螢幕不使用 MISO 回讀 |
+
+注意：實體 Pin 25 是 GND；BCM GPIO25 是另一腳、實體 Pin 22。GPIO9 是
+BCM 編號，實體 Pin 21。不要把 BCM 編號當成實體排針編號。
+
+IMU 使用另一條匯流排：SDA=實體 Pin 3 / GPIO2、SCL=Pin 5 / GPIO3、INT1=Pin 13 /
+GPIO27、供電 3.3 V=Pin 17、GND=Pin 20。GPIO27 的中斷目前沒有接入 observer，
+但已被硬體接線使用，不能拿來控制螢幕或馬達。
+
+## 軟體路徑
+
+Pi 4B 使用核心 DRM `panel-mipi-dbi` 驅動 ST7789，而不是只把背光腳拉高，也不靠
+持續執行的使用者空間 SPI 迴圈。DRM 驅動負責面板重置、初始化、背光與畫面傳輸；
+`tools/gimbal_tft_display.py` 產生核心所需的初始化韌體，並透過該 SPI 裝置自己的
+Linux framebuffer 寫入簡單的 `active` 狀態畫面。面板的 reset、初始化與像素傳輸
+交給核心 DRM；既有的背光服務只負責讓 GPIO9 維持高電位。
+
+SPI 必須標明面板唯寫、釋放 GPIO9 的 MISO 功能；否則同一隻腳同時被 SPI pinmux
+當作 MISO、又被面板當作背光，會互相搶用。部署設定使用 `spi0-2cs,no_miso` 與
+`mipi-dbi-spi,spi0-0,write-only`。GPIO9 仍由既有的
+`pan-tilt-gimbal-tft-backlight.service` 拉高；顯示服務依賴它先完成，因此不會和 SPI MISO 或
+面板驅動重複控制背光。
+這會讓 SPI0 上的其他裝置也無法使用 GPIO9 做 MISO 回讀；目前螢幕是 SPI0 唯一裝置，
+IMU 則走獨立 I²C1，不受影響。若未來新增需要回讀的 SPI0 裝置，必須重新分配背光腳位。
+
+Device Tree 將 `gimbal-st7789` 設為第一個相容名稱，因此核心會載入
+`/lib/firmware/gimbal-st7789.bin`；韌體檔名必須和該名稱完全一致。第二個相容名稱
+`panel-mipi-dbi-spi` 才是綁定核心通用面板驅動的名稱。
+
+TFT 也會被 Pi 的 `tty1` framebuffer console 使用；其閃爍游標可能覆蓋狀態畫面。
+部署會在 `cmdline.txt` 安全追加 `vt.global_cursor_default=0`，讓下次開機不顯示游標；
+現場目前不因這項設定自動重開機。
+
+面板型號、240×320 解析度與四線 SPI 依照螢幕 PCB 標示，不依照賣場圖片。初始化
+採 ST7789 通用命令序列；若日後換面板或出現顏色順序／方向不同，應調整初始化或
+面板旋轉設定，不要手摸 BL、短接 GPIO 或把 MISO 當資料線。
+
+## 驗證方式
+
+1. `uv run pytest -q tests/test_tft_display.py` 驗證初始化韌體格式、ST7789 基本命令、
+   文字畫面與 RGB565／XRGB 像素轉換。
+2. 部署後確認 SPI 面板綁到 `panel-mipi-dbi`，核心沒有 firmware／probe 錯誤，
+   背光由面板驅動控制，並找到屬於 `spi0.0` 的 240×320 framebuffer。
+3. Pi 開機設定只在下一次開機讀取。部署不會自動重開 Pi；重開前須先安排好
+   GPIO17 馬達電源會由既有開機安全服務關閉這件事。
+
+## 即時狀態畫面
+
+`pan-tilt-gimbal-tft-display.service` 是常駐的一秒更新服務。它只寫入螢幕 framebuffer，不開
+CAN、I²C，也不操作 GPIO。畫面資料分別讀取：
+
+- 馬達電源、CAN 傳輸、兩軸多圈 encoder 角度、單圈絕對 encoder 值與圈數，以及
+  驅動器回報的 hold/free：從既有 gimbal API 讀取。角度是馬達 encoder 座標，不保證
+  等於鏡頭實際朝向；畫面 G17 是 GPIO17 輸出狀態，不是馬達端實際電壓或保持力矩量測。
+- Pi 主機板散熱：從獨立 fan API 讀取自動／全速／關閉模式及 PWM 輸出百分比；
+  Pi CPU 溫度按 thermal zone 的 `type` 名稱尋找，不假設編號固定為 `thermal_zone0`。
+  畫面顯示的是輸出設定，不代表量到風扇轉速或實際氣流；此功能不控制馬達。`FAN ERR`
+  表示 PWM 輸出無法讀回，`FAN AUTO !100%` 表示 CPU 溫度感測失效、控制器要求全速保護。
+- IMU：只讀取唯一 I²C observer 寫出的 `/run/pan-tilt-gimbal-imu-observer/status.json`，不會
+  再開啟 I²C。observer 建立靜止參考前，要求 Pan、Tilt 都在線、近乎靜止且沒有
+  速度租約。
+- Pi CPU 使用率以 `/proc/stat` 前後差值計算；溫度、RAM、load average 和 uptime
+  取自 Pi 本機。load average 是系統平均負載，與 CPU 使用百分比分開呈現。
+
+IMU 的畫面數值限於「相對靜止參考的傾斜角速度、重力方向變化峰值、加速度大小
+偏差」。傾斜角速度先扣除靜止參考，再移除沿重力方向的陀螺分量，藉此抑制 Pan
+水平旋轉造成的主要 yaw 分量；畫面以 `TILT REL* PAN~VERT` 標示這項幾何近似，分類也使用
+這個補償後指標與重力方向峰值，避免只看
+陀螺原始值或視窗平均而漏掉往復傾斜。靜止參考要求 Pan、Tilt 兩軸的速度及 encoder
+計數都穩定。這仰賴 Pan 軸近似垂直於重力。它不是絕對姿態或完整
+底座運動估計：LSM6DS3 沒有絕對航向基準，重力方向不能觀察 yaw，而加速度計也無法
+單靠自身分辨重力與線性加速度。
+
+gimbal 快照超過 2.5 秒、IMU 狀態或樣本超過 2.5 秒、fan 狀態超過 3 秒時，對應值
+會顯示為不可用，不沿用舊數字。Pi 健康 API 超過 10 秒不會顯示為目前健康狀態。
+IMU 新鮮度用同次原子狀態檔中的 monotonic 時戳計算，不依賴可能校時跳動的系統時鐘。
+每次渲染結果另以原子方式寫到 `/run/pan-tilt-gimbal-tft-display/status.json`，供 systemd、
+部署程序與測試確認來源新鮮度及實際更新次數。
+
+更新畫面使用 `deploy/deploy-gimbal-tft-status.sh`：只替換顯示程式與該 systemd unit，
+備份舊檔，驗證 framebuffer、服務、GPIO17 及 fan API 程序不變；不把 PWM 方波的瞬時
+GPIO26 電位當成靜態設定、不改開機 overlay、不重開機，
+也不重啟 gimbal API、IMU observer 或 fan API。

@@ -1,0 +1,40 @@
+# Camera-module live view for pan-tilt-gimbal.
+# Deliberately contains no record/recordPath/recordDeleteAfter settings and no
+# MediaMTX API.  The only exposed product is the WebRTC live path `cam`.
+
+logLevel: warn
+logDestinations: [stdout]
+
+rtsp: false
+rtmp: false
+hls: false
+srt: false
+moq: false
+api: false
+metrics: false
+pprof: false
+playback: false
+
+webrtc: true
+webrtcAddress: 0.0.0.0:8889
+webrtcLocalUDPAddress: 100.99.30.38:8189
+webrtcLocalTCPAddress: 100.99.30.38:8189
+webrtcIPsFromInterfaces: false
+webrtcAdditionalHosts: [100.99.30.38]
+
+paths:
+  cam:
+    source: rpiCamera
+    rpiCameraCamID: 0
+    # Full 16:9 sensor crop preserves the Wide lens FOV; the smaller mode and
+    # 10 FPS keep Pi 4 camera power and thermal transients conservative.
+    rpiCameraMode: "2304:1296"
+    rpiCameraWidth: 960
+    rpiCameraHeight: 540
+    rpiCameraFPS: 10
+    rpiCameraCodec: auto
+    rpiCameraBitrate: 1000000
+    rpiCameraAfMode: continuous
+    rpiCameraAfRange: full
+    rpiCameraAfSpeed: normal
+    rpiCameraIDRPeriod: 20

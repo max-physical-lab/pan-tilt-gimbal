@@ -1,0 +1,11 @@
+[Unit]
+Description=Check Tailscale health periodically for Pan-Tilt Gimbal control
+
+[Timer]
+OnBootSec=60s
+OnUnitActiveSec=30s
+AccuracySec=10s
+Unit=pan-tilt-gimbal-tailscale-watchdog.service
+
+[Install]
+WantedBy=timers.target

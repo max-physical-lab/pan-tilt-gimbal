@@ -1,0 +1,6 @@
+# Pan-Tilt Gimbal 2.4-inch ST7789, 240x320, four-wire SPI on Raspberry Pi 4B.
+# GPIO9 is BL; MISO is intentionally unused and released from SPI0.
+dtoverlay=spi0-2cs,no_miso
+dtoverlay=mipi-dbi-spi,spi0-0,write-only,speed=24000000
+dtparam=compatible=gimbal-st7789\0panel-mipi-dbi-spi
+dtparam=width=240,height=320,reset-gpio=25,dc-gpio=24

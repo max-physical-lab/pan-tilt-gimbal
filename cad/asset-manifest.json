@@ -1,0 +1,35 @@
+{
+  "schema": "pan-tilt-gimbal.cad-assets.v1",
+  "layer": "cad",
+  "runtime_dependency": false,
+  "status": "mechanical-assets-only",
+  "tracked_roots": [
+    {
+      "path": "cad/assets/pan-tilt-step",
+      "kind": "step-assets",
+      "purpose": "Pan/Tilt mount, bearing, gear, spacer and assembly geometry",
+      "file_count": 18
+    },
+    {
+      "path": "cad/herringbone_gear_generator",
+      "kind": "independent-uv-project",
+      "purpose": "Parameterized herringbone gear and catalog fastener STEP generation",
+      "python": ">=3.13,<3.14",
+      "version": "0.3.0"
+    }
+  ],
+  "local_generated_roots": [
+    {
+      "path": "cad/herringbone_gear_generator/output",
+      "tracked": false,
+      "ignore_rule": "cad/herringbone_gear_generator/.gitignore"
+    }
+  ],
+  "integration_gates": [
+    "camera-module mounting coordinate system",
+    "Pan/Tilt zero and limit feedback",
+    "motor/driver/encoder selection",
+    "load, torque, backlash and tolerance validation",
+    "verified actuator interface"
+  ]
+}

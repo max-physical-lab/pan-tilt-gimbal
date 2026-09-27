@@ -1,0 +1,8 @@
+[Unit]
+Description=Keep the saved Pan-Tilt Gimbal Wi-Fi connection active
+After=NetworkManager.service
+Wants=NetworkManager.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/pan-tilt-gimbal-network-watchdog

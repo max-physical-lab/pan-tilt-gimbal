@@ -1,0 +1,11 @@
+[Unit]
+Description=Check Pan-Tilt Gimbal Wi-Fi reconnection periodically
+
+[Timer]
+OnBootSec=45s
+OnUnitActiveSec=30s
+AccuracySec=10s
+Unit=pan-tilt-gimbal-network-watchdog.service
+
+[Install]
+WantedBy=timers.target

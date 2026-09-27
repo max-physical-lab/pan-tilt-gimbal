@@ -1,0 +1,15 @@
+.venv/
+__pycache__/
+.pytest_cache/
+.ruff_cache/
+.DS_Store
+/var/
+/captures/
+/experiments/
+/dist/
+/build/
+/cad/herringbone_gear_generator/output/
+/cad/herringbone_gear_generator/.venv/
+/cad/local-work/
+# Local third-party Pan/Tilt CAD source package; keep locally, do not redistribute.
+/cad/DSLR Camera Pan Tilt Mount (Stepper Motor Driven) - 4316563/

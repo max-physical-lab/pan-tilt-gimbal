@@ -1,0 +1,883 @@
+"""Safe, dependency-free CAN control for MKS SERVO42D_CAN.
+
+The Raspberry Pi uses a CANable in SLCAN mode.  This module deliberately
+keeps the transport small and explicit so the gimbal probe can run on the Pi
+without installing a Python CAN stack.  Motion is never implicit: callers must
+first prove that a node ID produces one unambiguous encoder response.
+
+The wire format follows the MKS SERVO42D/57D_CAN manual:
+
+    CAN ID, DLC, function/data bytes, checksum
+    checksum = (CAN ID + sum(all bytes before checksum)) & 0xff
+
+The ``0x31`` encoder command returns a signed 48-bit encoder axis.  Relative
+position motion uses ``0xF4`` with a signed 24-bit axis delta.
+"""
+
+from __future__ import annotations
+
+import glob
+import errno
+import fcntl
+import math
+import os
+import select
+import termios
+import time
+from dataclasses import dataclass
+from typing import Iterable
+
+
+DEFAULT_SERIAL_BAUD = 460800
+DEFAULT_CAN_BITRATE = 500_000
+DEFAULT_ENCODER_COUNTS_PER_REVOLUTION = 0x4000
+DEFAULT_CAN_CHANNEL = "/dev/serial/by-id/usb-Openlight_Labs_CANable2_b158aa7_github.com_normaldotcom_canable2.git_2064337C3630-if00"
+
+CAN_BITRATE_COMMANDS = {
+    125_000: "S4",
+    250_000: "S5",
+    500_000: "S6",
+    1_000_000: "S8",
+}
+
+
+class GimbalCanError(RuntimeError):
+    """Base class for expected gimbal CAN failures."""
+
+
+class CanTimeout(GimbalCanError):
+    """No matching CAN response arrived before the deadline."""
+
+
+class CanCollision(GimbalCanError):
+    """More than one distinct device answered the same CAN ID."""
+
+
+class CanProtocolError(GimbalCanError):
+    """A frame was malformed or failed its MKS checksum."""
+
+
+@dataclass(frozen=True)
+class CanFrame:
+    arbitration_id: int
+    data: bytes
+
+
+@dataclass(frozen=True)
+class EncoderReading:
+    node_id: int
+    axis: int
+    raw_frame: CanFrame
+    observed_at: float
+
+    @property
+    def motor_degrees(self) -> float:
+        return self.axis * 360.0 / DEFAULT_ENCODER_COUNTS_PER_REVOLUTION
+
+
+@dataclass(frozen=True)
+class MultiTurnEncoderReading:
+    """The 0x30 single-turn absolute value plus MCU-maintained turn carry."""
+
+    node_id: int
+    carry: int
+    value: int
+    raw_frame: CanFrame
+    observed_at: float
+
+    @property
+    def cumulative_counts(self) -> int:
+        return self.carry * DEFAULT_ENCODER_COUNTS_PER_REVOLUTION + self.value
+
+    @property
+    def single_turn_degrees(self) -> float:
+        return self.value * 360.0 / DEFAULT_ENCODER_COUNTS_PER_REVOLUTION
+
+    @property
+    def cumulative_degrees(self) -> float:
+        return self.cumulative_counts * 360.0 / DEFAULT_ENCODER_COUNTS_PER_REVOLUTION
+
+
+@dataclass(frozen=True)
+class SpeedReading:
+    node_id: int
+    rpm: int
+    raw_frame: CanFrame
+    observed_at: float
+
+
+def find_canable_channel() -> str:
+    """Return an identified CANable path; never guess a generic tty."""
+
+    configured = os.environ.get("GIMBAL_CAN_CHANNEL", "").strip()
+    if configured:
+        if os.path.exists(configured):
+            return configured
+        raise GimbalCanError(f"configured CANable channel is missing: {configured}")
+
+    if os.path.exists(DEFAULT_CAN_CHANNEL):
+        return DEFAULT_CAN_CHANNEL
+
+    candidates = sorted(glob.glob("/dev/serial/by-id/*CANable*"))
+    if len(candidates) == 1:
+        return candidates[0]
+    if len(candidates) > 1:
+        raise GimbalCanError(
+            "multiple CANable serial devices found; configure GIMBAL_CAN_CHANNEL explicitly: "
+            + ", ".join(candidates)
+        )
+    raise GimbalCanError(
+        "no identified CANable serial device found; refusing generic /dev/ttyACM0 fallback"
+    )
+
+
+def checksum(can_id: int, payload_without_checksum: bytes) -> int:
+    _validate_can_id(can_id)
+    return (can_id + sum(payload_without_checksum)) & 0xFF
+
+
+def mks_command(can_id: int, *body: int) -> bytes:
+    payload = bytes(body)
+    if not payload:
+        raise ValueError("MKS command body must not be empty")
+    return payload + bytes([checksum(can_id, payload)])
+
+
+def encode_slcan(frame: CanFrame) -> bytes:
+    """Encode one standard (11-bit) CAN frame for SLCAN firmware."""
+
+    _validate_can_id(frame.arbitration_id)
+    if len(frame.data) > 8:
+        raise ValueError("classic CAN payload must be at most 8 bytes")
+    return (
+        f"t{frame.arbitration_id:03X}{len(frame.data):X}{frame.data.hex().upper()}\r"
+    ).encode("ascii")
+
+
+def parse_slcan(line: bytes | str) -> CanFrame:
+    """Parse one standard SLCAN frame, rejecting malformed input."""
+
+    if isinstance(line, bytes):
+        try:
+            text = line.decode("ascii")
+        except UnicodeDecodeError as error:
+            raise CanProtocolError("SLCAN line is not ASCII") from error
+    else:
+        text = line
+    text = text.strip()
+    if not text or text[0] != "t":
+        raise CanProtocolError(f"unsupported SLCAN line: {text!r}")
+    if len(text) < 5:
+        raise CanProtocolError(f"short SLCAN frame: {text!r}")
+    try:
+        arbitration_id = int(text[1:4], 16)
+        dlc = int(text[4], 16)
+    except ValueError as error:
+        raise CanProtocolError(f"invalid SLCAN header: {text!r}") from error
+    payload_hex = text[5:]
+    if len(payload_hex) != dlc * 2:
+        raise CanProtocolError(f"SLCAN DLC mismatch: {text!r}")
+    try:
+        data = bytes.fromhex(payload_hex)
+    except ValueError as error:
+        raise CanProtocolError(f"invalid SLCAN payload: {text!r}") from error
+    return CanFrame(arbitration_id=arbitration_id, data=data)
+
+
+def _validate_can_id(can_id: int) -> None:
+    if not 0 <= can_id <= 0x7FF:
+        raise ValueError(f"standard CAN ID out of range: {can_id}")
+
+
+def _signed(value: int, bits: int) -> int:
+    sign = 1 << (bits - 1)
+    return value - (1 << bits) if value & sign else value
+
+
+def _validate_reply(frame: CanFrame, expected_code: int) -> None:
+    if len(frame.data) < 2 or frame.data[0] != expected_code:
+        raise CanProtocolError(
+            f"unexpected MKS response: id=0x{frame.arbitration_id:03x} "
+            f"data={frame.data.hex()} expected=0x{expected_code:02x}"
+        )
+    expected = checksum(frame.arbitration_id, frame.data[:-1])
+    if frame.data[-1] != expected:
+        raise CanProtocolError(
+            f"MKS checksum mismatch: id=0x{frame.arbitration_id:03x} "
+            f"data={frame.data.hex()} expected=0x{expected:02x}"
+        )
+
+
+def decode_encoder(frame: CanFrame) -> int:
+    """Decode the MKS 0x31 signed 48-bit cumulative encoder response."""
+
+    return _decode_signed_48(frame, expected_code=0x31)
+
+
+def decode_raw_encoder(frame: CanFrame) -> int:
+    """Decode the 0x35 signed 48-bit raw cumulative encoder response."""
+
+    return _decode_signed_48(frame, expected_code=0x35)
+
+
+def _decode_signed_48(frame: CanFrame, *, expected_code: int) -> int:
+    _validate_reply(frame, expected_code)
+    if len(frame.data) != 8:
+        raise CanProtocolError(
+            f"encoder response must be 8 bytes, got {len(frame.data)}"
+        )
+    return int.from_bytes(frame.data[1:7], byteorder="big", signed=True)
+
+
+def decode_multi_turn_encoder(frame: CanFrame) -> tuple[int, int]:
+    """Decode 0x30 as (signed turn carry, unsigned single-turn value)."""
+
+    _validate_reply(frame, 0x30)
+    if len(frame.data) != 8:
+        raise CanProtocolError(
+            f"multi-turn encoder response must be 8 bytes, got {len(frame.data)}"
+        )
+    carry = int.from_bytes(frame.data[1:5], byteorder="big", signed=True)
+    value = int.from_bytes(frame.data[5:7], byteorder="big", signed=False)
+    if value > DEFAULT_ENCODER_COUNTS_PER_REVOLUTION - 1:
+        raise CanProtocolError(f"single-turn encoder value out of range: {value}")
+    return carry, value
+
+
+def decode_speed(frame: CanFrame) -> int:
+    """Decode 0x32; positive is CCW and negative is CW per the manual."""
+
+    _validate_reply(frame, 0x32)
+    if len(frame.data) != 4:
+        raise CanProtocolError(f"speed response must be 4 bytes, got {len(frame.data)}")
+    return int.from_bytes(frame.data[1:3], byteorder="big", signed=True)
+
+
+def decode_enable(frame: CanFrame) -> bool:
+    """Decode 0x3A motor-enable status (1=holding torque, 0=relaxed)."""
+
+    _validate_reply(frame, 0x3A)
+    if len(frame.data) != 3:
+        raise CanProtocolError(f"enable response must be 3 bytes, got {len(frame.data)}")
+    if frame.data[1] not in {0, 1}:
+        raise CanProtocolError(f"invalid motor enable value: {frame.data[1]}")
+    return bool(frame.data[1])
+
+
+def decode_angle_error(frame: CanFrame) -> int:
+    """Decode the MKS 0x39 signed 32-bit position error."""
+
+    _validate_reply(frame, 0x39)
+    if len(frame.data) != 6:
+        raise CanProtocolError(
+            f"angle-error response must be 6 bytes, got {len(frame.data)}"
+        )
+    return int.from_bytes(frame.data[1:5], byteorder="big", signed=True)
+
+
+def relative_motion_command(
+    can_id: int, *, speed_rpm: int, acceleration: int, counts: int
+) -> CanFrame:
+    """Build, but do not send, an MKS relative-position command."""
+
+    if not 0 <= speed_rpm <= 3000:
+        raise ValueError("speed_rpm must be between 0 and 3000")
+    if not 0 <= acceleration <= 255:
+        raise ValueError("acceleration must be between 0 and 255")
+    if not -(1 << 23) < counts < (1 << 23):
+        raise ValueError("counts must fit the MKS signed 24-bit axis")
+    axis = counts & 0xFFFFFF
+    body = bytes(
+        (
+            0xF4,
+            (speed_rpm >> 8) & 0xFF,
+            speed_rpm & 0xFF,
+            acceleration,
+            (axis >> 16) & 0xFF,
+            (axis >> 8) & 0xFF,
+            axis & 0xFF,
+        )
+    )
+    return CanFrame(can_id, mks_command(can_id, *body))
+
+
+def absolute_motion_command(
+    can_id: int, *, speed_rpm: int, acceleration: int, counts: int
+) -> CanFrame:
+    """Build, but do not send, an MKS absolute-coordinate motion command.
+
+    The SERVO42D must already have a valid coordinate zero before this command
+    is used. ``counts`` is the signed 24-bit target coordinate, not a relative
+    delta. Keeping this builder separate from the API makes protocol encoding
+    independently testable before any position-control UI can issue motion.
+    """
+
+    _validate_can_id(can_id)
+    if not 0 <= speed_rpm <= 3000:
+        raise ValueError("speed_rpm must be between 0 and 3000")
+    if not 0 <= acceleration <= 255:
+        raise ValueError("acceleration must be between 0 and 255")
+    if not -(1 << 23) < counts < (1 << 23):
+        raise ValueError("counts must fit the MKS signed 24-bit axis")
+    axis = counts & 0xFFFFFF
+    body = bytes(
+        (
+            0xF5,
+            (speed_rpm >> 8) & 0xFF,
+            speed_rpm & 0xFF,
+            acceleration,
+            (axis >> 16) & 0xFF,
+            (axis >> 8) & 0xFF,
+            axis & 0xFF,
+        )
+    )
+    return CanFrame(can_id, mks_command(can_id, *body))
+
+
+def stop_command(can_id: int, *, acceleration: int = 0) -> CanFrame:
+    """Build an immediate (acceleration=0) or decelerated stop command."""
+
+    return relative_motion_command(
+        can_id, speed_rpm=0, acceleration=acceleration, counts=0
+    )
+
+
+def set_can_id_command(can_id: int, new_can_id: int) -> CanFrame:
+    """Build the MKS 0x8B CAN-ID setting command.
+
+    This is intentionally a builder only.  Changing an ID is a persistent
+    configuration write and must never be performed by a discovery scan.
+    """
+
+    _validate_can_id(can_id)
+    _validate_can_id(new_can_id)
+    body = (0x8B, (new_can_id >> 8) & 0xFF, new_can_id & 0xFF)
+    return CanFrame(can_id, mks_command(can_id, *body))
+
+
+def set_mode_command(can_id: int, mode: int = 5) -> CanFrame:
+    """Build the MKS work-mode command; mode 5 is serial closed-loop vFOC."""
+
+    if not 0 <= mode <= 5:
+        raise ValueError("mode must be between 0 and 5")
+    return CanFrame(can_id, mks_command(can_id, 0x82, mode))
+
+
+def speed_command(
+    can_id: int,
+    *,
+    speed_rpm: int,
+    clockwise: bool = False,
+    acceleration: int = 32,
+) -> CanFrame:
+    """Build the continuous 0xF6 speed command from the 42D manual."""
+
+    _validate_can_id(can_id)
+    if not 0 <= speed_rpm <= 3000:
+        raise ValueError("speed_rpm must be between 0 and 3000")
+    if not 0 <= acceleration <= 255:
+        raise ValueError("acceleration must be between 0 and 255")
+    direction_and_high_speed = ((0x80 if clockwise else 0) | ((speed_rpm >> 8) & 0x0F))
+    body = (0xF6, direction_and_high_speed, speed_rpm & 0xFF, acceleration)
+    return CanFrame(can_id, mks_command(can_id, *body))
+
+
+def motor_enable_command(can_id: int, *, enabled: bool = True) -> CanFrame:
+    """Build 0xF3 motor enable/disable command."""
+
+    return CanFrame(can_id, mks_command(can_id, 0xF3, 0x01 if enabled else 0x00))
+
+
+def set_current_position_zero_command(can_id: int) -> CanFrame:
+    """Build 0x92: set the present position as the coordinate zero."""
+
+    return CanFrame(can_id, mks_command(can_id, 0x92))
+
+
+class SlcanBus:
+    """Minimal SLCAN transport for a CANable in serial-line mode."""
+
+    def __init__(
+        self,
+        channel: str | os.PathLike[str] | None = None,
+        *,
+        serial_baud: int = DEFAULT_SERIAL_BAUD,
+        can_bitrate: int = DEFAULT_CAN_BITRATE,
+    ) -> None:
+        self.channel = str(channel or find_canable_channel())
+        self.serial_baud = serial_baud
+        self.can_bitrate = can_bitrate
+        self._fd: int | None = None
+        self._rx = bytearray()
+        self._exclusive_claimed = False
+
+    def __enter__(self) -> "SlcanBus":
+        if self.can_bitrate not in CAN_BITRATE_COMMANDS:
+            raise ValueError(f"unsupported CAN bitrate: {self.can_bitrate}")
+        flags = os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK
+        try:
+            self._fd = os.open(self.channel, flags)
+        except OSError as exc:
+            if exc.errno == errno.EBUSY:
+                raise GimbalCanError(
+                    f"CANable channel is busy (another process owns {self.channel})"
+                ) from exc
+            raise
+        try:
+            self._claim_exclusive()
+            self._configure_serial()
+            self._flush_input()
+            self._slcan_command("C")
+            self._slcan_command(CAN_BITRATE_COMMANDS[self.can_bitrate])
+            self._slcan_command("O")
+            self._flush_input()
+        except Exception:
+            self.close()
+            raise
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.close()
+
+    def close(self) -> None:
+        if self._fd is None:
+            return
+        try:
+            self._slcan_command("C")
+        except OSError:
+            pass
+        os.close(self._fd)
+        self._fd = None
+        self._exclusive_claimed = False
+
+    @property
+    def exclusive_claimed(self) -> bool:
+        """Whether this session has claimed the tty against later openers."""
+
+        return self._exclusive_claimed
+
+    def _claim_exclusive(self) -> None:
+        """Prevent a second process from opening this serial CAN adapter.
+
+        TIOCEXCL is a kernel-level tty guard.  It is intentionally applied
+        before SLCAN configuration so a competing opener cannot change the
+        line discipline or inject text between our setup commands.
+        """
+
+        request = getattr(termios, "TIOCEXCL", None)
+        if request is None:
+            raise GimbalCanError("platform does not expose tty exclusive-open support")
+        try:
+            fcntl.ioctl(self._fd, request)
+        except OSError as exc:
+            raise GimbalCanError(
+                f"failed to claim exclusive CANable channel {self.channel}: {exc}"
+            ) from exc
+        self._exclusive_claimed = True
+
+    def send(self, frame: CanFrame, *, timeout: float = 1.0) -> None:
+        self._require_open()
+        if not math.isfinite(timeout) or timeout <= 0:
+            raise ValueError("SLCAN write timeout must be positive and finite")
+        payload = memoryview(encode_slcan(frame))
+        deadline = time.monotonic() + timeout
+        while payload:
+            remaining = max(0.0, deadline - time.monotonic())
+            if not remaining:
+                raise TimeoutError("SLCAN write timed out")
+            _, writable, _ = select.select([], [self._fd], [], remaining)
+            if not writable:
+                raise TimeoutError("SLCAN write timed out")
+            try:
+                written = os.write(self._fd, payload)
+            except BlockingIOError:
+                continue
+            if written <= 0:
+                raise OSError("SLCAN write returned no progress")
+            payload = payload[written:]
+
+    def receive(self, timeout: float) -> CanFrame | None:
+        """Read one complete CAN frame, ignoring adapter feedback lines."""
+
+        self._require_open()
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            while b"\r" in self._rx:
+                line, _, remainder = self._rx.partition(b"\r")
+                self._rx = bytearray(remainder)
+                line = bytes(line)
+                if not line:
+                    continue
+                if line[:1] not in {b"t", b"T"}:
+                    continue
+                if line[:1] == b"T":
+                    continue
+                try:
+                    return parse_slcan(line)
+                except CanProtocolError:
+                    continue
+            remaining = max(0.0, deadline - time.monotonic())
+            readable, _, _ = select.select([self._fd], [], [], remaining)
+            if not readable:
+                break
+            try:
+                chunk = os.read(self._fd, 4096)
+            except BlockingIOError:
+                # A non-blocking serial fd can report readable from select()
+                # and still return EAGAIN if the adapter consumed the byte
+                # between the two syscalls. Treat this as a retryable race,
+                # not as evidence that the CAN bus or motor power failed.
+                continue
+            if chunk:
+                self._rx.extend(chunk)
+        return None
+
+    def request_many(
+        self,
+        frame: CanFrame,
+        *,
+        expected_code: int,
+        timeout: float = 0.25,
+        collect_window: float = 0.0,
+    ) -> list[CanFrame]:
+        """Send one request and collect matching replies.
+
+        Normal control/status traffic is latest-oriented: once the first
+        valid reply arrives there is no benefit in holding the serial bus for
+        the rest of the timeout.  ``collect_window`` is available for the
+        explicit collision/discovery paths that need to observe duplicate
+        responders.
+        """
+
+        self._flush_input()
+        self.send(frame)
+        deadline = time.monotonic() + timeout
+        replies: list[CanFrame] = []
+        first_reply_at: float | None = None
+        while time.monotonic() < deadline:
+            wait_until = deadline
+            if first_reply_at is not None:
+                wait_until = min(deadline, first_reply_at + max(0.0, collect_window))
+            reply = self.receive(max(0.0, wait_until - time.monotonic()))
+            if reply is None:
+                break
+            if reply.arbitration_id != frame.arbitration_id:
+                continue
+            if not reply.data or reply.data[0] != expected_code:
+                continue
+            _validate_reply(reply, expected_code)
+            replies.append(reply)
+            if first_reply_at is None:
+                first_reply_at = time.monotonic()
+                if collect_window <= 0:
+                    break
+        return replies
+
+    def read_encoder(self, node_id: int, *, timeout: float = 0.6) -> EncoderReading:
+        frame = CanFrame(node_id, mks_command(node_id, 0x31))
+        replies = self.request_many(frame, expected_code=0x31, timeout=timeout, collect_window=0.012)
+        unique = {reply.data for reply in replies}
+        if not replies:
+            raise CanTimeout(f"no encoder response from CAN ID 0x{node_id:03x}")
+        if len(unique) > 1:
+            values = ", ".join(f"0x{decode_encoder(CanFrame(node_id, data)):012x}" for data in unique)
+            raise CanCollision(
+                f"CAN ID 0x{node_id:03x} has {len(unique)} distinct encoder responders: {values}"
+            )
+        reply = replies[0]
+        return EncoderReading(
+            node_id=node_id,
+            axis=decode_encoder(reply),
+            raw_frame=reply,
+            observed_at=time.time(),
+        )
+
+    def read_multi_turn_encoder(
+        self, node_id: int, *, timeout: float = 0.6
+    ) -> MultiTurnEncoderReading:
+        """Read 0x30: single-turn absolute value plus signed turn carry."""
+
+        frame = CanFrame(node_id, mks_command(node_id, 0x30))
+        replies = self.request_many(frame, expected_code=0x30, timeout=timeout, collect_window=0.012)
+        unique = {reply.data for reply in replies}
+        if not replies:
+            raise CanTimeout(f"no multi-turn encoder response from CAN ID 0x{node_id:03x}")
+        if len(unique) > 1:
+            raise CanCollision(
+                f"CAN ID 0x{node_id:03x} has {len(unique)} distinct 0x30 encoder responders"
+            )
+        reply = replies[0]
+        carry, value = decode_multi_turn_encoder(reply)
+        return MultiTurnEncoderReading(
+            node_id=node_id,
+            carry=carry,
+            value=value,
+            raw_frame=reply,
+            observed_at=time.time(),
+        )
+
+    def read_raw_encoder(self, node_id: int, *, timeout: float = 0.6) -> EncoderReading:
+        """Read 0x35: cumulative encoder value unaffected by 0x92 zeroing."""
+
+        frame = CanFrame(node_id, mks_command(node_id, 0x35))
+        replies = self.request_many(frame, expected_code=0x35, timeout=timeout, collect_window=0.012)
+        unique = {reply.data for reply in replies}
+        if not replies:
+            raise CanTimeout(f"no raw encoder response from CAN ID 0x{node_id:03x}")
+        if len(unique) > 1:
+            raise CanCollision(
+                f"CAN ID 0x{node_id:03x} has {len(unique)} distinct 0x35 encoder responders"
+            )
+        reply = replies[0]
+        return EncoderReading(
+            node_id=node_id,
+            axis=decode_raw_encoder(reply),
+            raw_frame=reply,
+            observed_at=time.time(),
+        )
+
+    def read_speed(self, node_id: int, *, timeout: float = 0.6) -> SpeedReading:
+        """Read 0x32 real-time speed in signed RPM."""
+
+        frame = CanFrame(node_id, mks_command(node_id, 0x32))
+        replies = self.request_many(frame, expected_code=0x32, timeout=timeout, collect_window=0.012)
+        unique = {reply.data for reply in replies}
+        if not replies:
+            raise CanTimeout(f"no speed response from CAN ID 0x{node_id:03x}")
+        if len(unique) > 1:
+            raise CanCollision(
+                f"CAN ID 0x{node_id:03x} has {len(unique)} distinct speed responders"
+            )
+        reply = replies[0]
+        return SpeedReading(
+            node_id=node_id,
+            rpm=decode_speed(reply),
+            raw_frame=reply,
+            observed_at=time.time(),
+        )
+
+    def read_enable(self, node_id: int, *, timeout: float = 0.6) -> bool:
+        """Read 0x3A motor enable state without changing it."""
+
+        frame = CanFrame(node_id, mks_command(node_id, 0x3A))
+        replies = self.request_many(frame, expected_code=0x3A, timeout=timeout, collect_window=0.012)
+        unique = {reply.data for reply in replies}
+        if not replies:
+            raise CanTimeout(f"no enable-status response from CAN ID 0x{node_id:03x}")
+        if len(unique) > 1:
+            raise CanCollision(
+                f"CAN ID 0x{node_id:03x} has {len(unique)} distinct enable responders"
+            )
+        return decode_enable(replies[0])
+
+    def read_angle_error(self, node_id: int, *, timeout: float = 0.6) -> float:
+        frame = CanFrame(node_id, mks_command(node_id, 0x39))
+        replies = self.request_many(frame, expected_code=0x39, timeout=timeout, collect_window=0.012)
+        unique = {reply.data for reply in replies}
+        if not replies:
+            raise CanTimeout(f"no angle-error response from CAN ID 0x{node_id:03x}")
+        if len(unique) > 1:
+            raise CanCollision(
+                f"CAN ID 0x{node_id:03x} has {len(unique)} distinct angle-error responders"
+            )
+        return decode_angle_error(replies[0]) * 360.0 / 51200.0
+
+    def scan_encoder(self, node_id: int, *, timeout: float = 0.25) -> list[EncoderReading]:
+        """Return every distinct encoder value observed for one node ID."""
+
+        frame = CanFrame(node_id, mks_command(node_id, 0x31))
+        replies = self.request_many(frame, expected_code=0x31, timeout=timeout, collect_window=max(0.012, timeout))
+        seen: set[bytes] = set()
+        readings: list[EncoderReading] = []
+        for reply in replies:
+            if reply.data in seen:
+                continue
+            seen.add(reply.data)
+            readings.append(
+                EncoderReading(
+                    node_id=node_id,
+                    axis=decode_encoder(reply),
+                    raw_frame=reply,
+                    observed_at=time.time(),
+                )
+            )
+        return readings
+
+    def move_relative(
+        self,
+        node_id: int,
+        *,
+        counts: int,
+        speed_rpm: int = 30,
+        acceleration: int = 32,
+        timeout: float = 5.0,
+    ) -> list[int]:
+        """Move only after proving that the target ID is unambiguous."""
+
+        # This read is an intentional safety interlock.  Two drivers sharing an
+        # ID would both receive the motion frame.
+        self.read_encoder(node_id, timeout=0.6)
+        command = relative_motion_command(
+            node_id,
+            speed_rpm=speed_rpm,
+            acceleration=acceleration,
+            counts=counts,
+        )
+        replies = self.request_many(command, expected_code=0xF4, timeout=timeout)
+        statuses = [reply.data[1] for reply in replies if len(reply.data) >= 3]
+        if not statuses:
+            raise CanTimeout(f"no motion acknowledgement from CAN ID 0x{node_id:03x}")
+        return statuses
+
+    def stop(self, node_id: int, *, acceleration: int = 0) -> list[int]:
+        command = stop_command(node_id, acceleration=acceleration)
+        replies = self.request_many(command, expected_code=0xF4, timeout=1.0)
+        return [reply.data[1] for reply in replies if len(reply.data) >= 3]
+
+    def set_speed(
+        self,
+        node_id: int,
+        *,
+        speed_rpm: int,
+        clockwise: bool = False,
+        acceleration: int = 64,
+        timeout: float = 1.0,
+    ) -> list[int]:
+        """Run continuously at a signed direction and RPM using 0xF6."""
+
+        command = speed_command(
+            node_id,
+            speed_rpm=speed_rpm,
+            clockwise=clockwise,
+            acceleration=acceleration,
+        )
+        replies = self.request_many(command, expected_code=0xF6, timeout=timeout)
+        return [reply.data[1] for reply in replies if len(reply.data) >= 3]
+
+    def send_speed(
+        self,
+        node_id: int,
+        *,
+        speed_rpm: int,
+        clockwise: bool = False,
+        acceleration: int = 64,
+        write_timeout: float = 1.0,
+    ) -> None:
+        """Send a continuous-speed command without waiting for its ACK.
+
+        SERVO42D can emit a response with the same CAN ID as the next 0xF6
+        command.  High-rate speed streams therefore use a one-way command and
+        verify liveness through a separate 0x32 speed readback, matching the
+        reference ESP32 implementation.
+        """
+
+        command = speed_command(
+            node_id,
+            speed_rpm=speed_rpm,
+            clockwise=clockwise,
+            acceleration=acceleration,
+        )
+        self._flush_input()
+        self.send(command, timeout=write_timeout)
+
+    def send_absolute_position(
+        self,
+        node_id: int,
+        *,
+        speed_rpm: int,
+        acceleration: int,
+        counts: int,
+    ) -> None:
+        """Send one 0xF5 absolute target without waiting for its same-ID ACK.
+
+        High-rate command streams must not synchronously consume 0xF5 ACKs:
+        replies share the motor's CAN ID and can be mistaken for the following
+        transaction. Callers should verify motion independently from encoder
+        and speed readback. The caller is responsible for confirming that the
+        motor's coordinate zero is valid and the target is mechanically safe.
+        """
+
+        command = absolute_motion_command(
+            node_id,
+            speed_rpm=speed_rpm,
+            acceleration=acceleration,
+            counts=counts,
+        )
+        self._flush_input()
+        self.send(command)
+
+    def enable(
+        self, node_id: int, *, enabled: bool = True, timeout: float = 1.0
+    ) -> list[int]:
+        command = motor_enable_command(node_id, enabled=enabled)
+        replies = self.request_many(command, expected_code=0xF3, timeout=timeout)
+        return [reply.data[1] for reply in replies if len(reply.data) >= 3]
+
+    def set_current_position_zero(self, node_id: int) -> list[int]:
+        command = set_current_position_zero_command(node_id)
+        replies = self.request_many(command, expected_code=0x92, timeout=1.0)
+        return [reply.data[1] for reply in replies if len(reply.data) >= 3]
+
+    def set_can_id(self, node_id: int, new_can_id: int) -> list[int]:
+        """Persist a new CAN ID and return the driver's acknowledgement status."""
+
+        command = set_can_id_command(node_id, new_can_id)
+        replies = self.request_many(command, expected_code=0x8B, timeout=1.0)
+        return [reply.data[1] for reply in replies if len(reply.data) >= 3]
+
+    def set_mode(self, node_id: int, mode: int = 5) -> list[int]:
+        command = set_mode_command(node_id, mode=mode)
+        replies = self.request_many(command, expected_code=0x82, timeout=1.0)
+        return [reply.data[1] for reply in replies if len(reply.data) >= 3]
+
+    def _configure_serial(self) -> None:
+        self._require_open()
+        attrs = termios.tcgetattr(self._fd)
+        baud = getattr(termios, f"B{self.serial_baud}", None)
+        if baud is None:
+            raise ValueError(f"unsupported host serial baud: {self.serial_baud}")
+        attrs[0] = 0
+        attrs[1] = 0
+        attrs[2] = termios.CS8 | termios.CREAD | termios.CLOCAL
+        attrs[3] = 0
+        attrs[4] = baud
+        attrs[5] = baud
+        attrs[6][termios.VMIN] = 0
+        attrs[6][termios.VTIME] = 1
+        termios.tcsetattr(self._fd, termios.TCSANOW, attrs)
+
+    def _slcan_command(self, command: str) -> None:
+        self._require_open()
+        os.write(self._fd, (command + "\r").encode("ascii"))
+        time.sleep(0.02)
+
+    def _flush_input(self) -> None:
+        self._require_open()
+        termios.tcflush(self._fd, termios.TCIFLUSH)
+        self._rx.clear()
+
+    def _require_open(self) -> None:
+        if self._fd is None:
+            raise GimbalCanError("SLCAN bus is not open")
+
+
+def encoder_delta(before: EncoderReading, after: EncoderReading) -> int:
+    if before.node_id != after.node_id:
+        raise ValueError("encoder readings belong to different CAN IDs")
+    return after.axis - before.axis
+
+
+def counts_for_degrees(
+    degrees: float, *, counts_per_revolution: int = DEFAULT_ENCODER_COUNTS_PER_REVOLUTION
+) -> int:
+    return round(degrees * counts_per_revolution / 360.0)
+
+
+def unique_readings(readings: Iterable[EncoderReading]) -> list[EncoderReading]:
+    result: list[EncoderReading] = []
+    seen: set[int] = set()
+    for reading in readings:
+        if reading.axis not in seen:
+            seen.add(reading.axis)
+            result.append(reading)
+    return result

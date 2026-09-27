@@ -1,0 +1,12 @@
+[Unit]
+Description=Keep the Pan-Tilt Gimbal TFT backlight enabled
+After=systemd-modules-load.service
+Before=multi-user.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/pan-tilt-gimbal-tft-backlight-on
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

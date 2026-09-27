@@ -1,0 +1,8 @@
+[Unit]
+Description=Keep the existing Tailscale session available for Pan-Tilt Gimbal control
+After=tailscaled.service NetworkManager.service
+Wants=tailscaled.service NetworkManager.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/pan-tilt-gimbal-tailscale-watchdog

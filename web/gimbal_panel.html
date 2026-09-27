@@ -1,0 +1,1785 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>SERVO42D 雲台控制</title>
+  <style>
+    :root { color-scheme: dark; font-family: system-ui, sans-serif; }
+    body { max-width: 980px; margin: 24px auto; padding: 0 16px 28px; background: #101522; color: #eef3ff; }
+    h1, h2, h3, p { margin-top: 0; }
+    h1 { margin-bottom: 5px; font-size: clamp(30px, 5vw, 42px); letter-spacing: -.03em; }
+    h2 { margin-bottom: 0; font-size: 22px; }
+    h3 { margin-bottom: 12px; font-size: 17px; }
+    .sub, .hint { color: #9eabc6; }
+    .page-header { display: flex; align-items: end; justify-content: space-between; gap: 16px; margin-bottom: 18px; }
+    .eyebrow, .kicker { margin-bottom: 5px; color: #62d8ba; font-size: 12px; font-weight: 800; letter-spacing: .12em; text-transform: uppercase; }
+    .sub { margin-bottom: 0; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(360px, 1fr)); gap: 12px; }
+    section { padding: 17px; border: 1px solid #303b55; border-radius: 12px; background: #171f31; }
+    .section-heading, .axis-heading, .camera-head, .diagnostic-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+    .section-heading { margin-bottom: 14px; }
+    .axis-heading { align-items: start; }
+    .axis-id { padding: 4px 8px; border: 1px solid #3d4a68; border-radius: 999px; color: #9eabc6; font: 12px ui-monospace, monospace; }
+    .state { margin: 9px 0 12px; line-height: 1.5; }
+    .readout { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin: 12px 0; }
+    .metric { padding: 10px; border-radius: 8px; background: #202a40; }
+    .metric label { display: block; color: #9eabc6; font-size: 13px; }
+    .metric span { display: block; margin-top: 2px; }
+    .value { font-family: ui-monospace, monospace; color: #7fe0c1; }
+    .speed-control { margin-top: 15px; }
+    .speed-control > label { display: block; margin-bottom: 8px; }
+    .speed-control .rate-hint { margin: 7px 0 0; font-size: 13px; }
+    .power-row, .can-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+    .power-row + .power-row { margin-top: 8px; }
+    .fan-panel { margin: 0 0 12px; }
+    .fan-readout { display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: 8px; margin: 12px 0; }
+    .fan-settings { display: grid; grid-template-columns: repeat(auto-fit, minmax(155px, 1fr)); gap: 8px; margin-top: 12px; }
+    .fan-settings label { display: grid; gap: 5px; color: #9eabc6; font-size: 13px; }
+    .fan-settings input { width: 100%; box-sizing: border-box; padding: 8px; border: 1px solid #384661; border-radius: 6px; color: #eef3ff; background: #202a40; font: inherit; }
+    .fan-settings-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 8px; }
+    .fan-settings-actions p { flex: 1 1 240px; margin: 4px 0; font-size: 13px; }
+    .fan-settings-status[data-state="ok"] { color: #7fe0c1; }
+    .fan-settings-status[data-state="draft"], .fan-settings-status[data-state="conflict"] { color: #ffd38a; }
+    .fan-settings-status[data-state="error"] { color: #ff9e9e; }
+    .fan-mode-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+    .fan-mode-row button[aria-pressed="true"] { outline: 2px solid #7fe0c1; outline-offset: 1px; }
+    .fan-note { margin: 10px 0 0; color: #9eabc6; font-size: 13px; }
+    .fan-warning { margin: 8px 0 0; color: #ffd38a; font-size: 13px; }
+    .power-status { display: flex; flex-wrap: wrap; align-items: center; gap: 18px; color: #c4cee3; }
+    .power-status span { white-space: nowrap; }
+    .status-pill { padding: 7px 11px; border-radius: 999px; background: #25334b; color: #9eabc6; font-size: 14px; font-weight: 700; }
+    .status-pill.on, .camera-status { color: #7fe0c1; }
+    .status-pill.off, .camera-status.off { color: #d9b56a; }
+    input[type=range] { width: 100%; accent-color: #62d8ba; }
+    .range-labels { display: flex; justify-content: space-between; color: #9eabc6; font-size: 13px; }
+    button { border: 0; border-radius: 8px; padding: 10px 14px; margin: 5px 5px 0 0; color: white; background: #2d65d4; font-size: 15px; cursor: pointer; }
+    button.stop { background: #a93645; } button.zero { background: #88652d; }
+    button.secondary { background: #34415f; }
+    button:disabled { opacity: .55; cursor: wait; }
+    .ok { color: #7fe0c1; } .bad { color: #ff9e9e; }
+    .message { min-height: 22px; margin-top: 12px; padding: 10px 12px; border-radius: 8px; background: #151c2b; color: #c4cee3; }
+    .note { color: #d9b56a; font-size: 14px; line-height: 1.45; }
+    .camera-panel { margin: 12px 0; }
+    .camera-head { margin-bottom: 12px; }
+    .camera-head h2 { margin-bottom: 0; }
+    .camera-view { position: relative; overflow: hidden; background: #080b12; border: 1px solid #303b55; border-radius: 10px; aspect-ratio: 16 / 9; }
+    .camera-view iframe { width: 100%; height: 100%; border: 0; display: block; background: #080b12; }
+    .camera-off { position: absolute; inset: 0; display: grid; place-items: center; color: #9eabc6; font-size: 18px; background: #080b12; }
+    .camera-view.is-on .camera-off { display: none; }
+    .camera-error { position: absolute; inset: 0; display: none; place-items: center; text-align: center; padding: 24px; box-sizing: border-box; color: #ffd38a; background: rgba(8, 11, 18, .92); font-weight: 700; }
+    .camera-view.has-error .camera-error { display: grid; }
+    .camera-status { font-weight: 700; }
+    .camera-panel > button { margin-top: 12px; }
+    details { border: 1px solid #303b55; border-radius: 12px; background: #141c2d; }
+    summary { cursor: pointer; padding: 15px 17px; color: #eef3ff; font-weight: 700; list-style-position: inside; }
+    summary::marker { color: #62d8ba; }
+    .diagnostics-content { display: grid; gap: 12px; padding: 0 12px 12px; }
+    .diagnostic-block { padding: 14px; border: 1px solid #303b55; border-radius: 9px; background: #171f31; }
+    .axis-details { margin-top: 10px; border: 0; border-radius: 8px; background: #141c2d; }
+    .axis-details summary { padding: 9px 10px; color: #9eabc6; font-size: 13px; font-weight: 500; }
+    .axis-details .readout, .axis-details .motion-observation { margin: 0 10px 10px; }
+    .axis-details .readout { margin-top: 0; }
+    .axis-details .metric { padding: 8px; }
+    .axis-details .motion-observation { padding-top: 8px; }
+    .health-chart-wrap { margin-top: 12px; padding: 10px; border-radius: 8px; background: #202a40; }
+    .health-chart-head { display: flex; justify-content: space-between; gap: 12px; color: #9eabc6; font-size: 13px; }
+    .health-chart-controls { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 8px; }
+    .health-chart-controls button { margin: 0; padding: 5px 9px; font-size: 12px; background: #303d5a; }
+    .health-chart-controls button.active { background: #2d8f7a; color: #fff; }
+    #health-chart { width: 100%; height: auto; display: block; margin-top: 6px; overflow: visible; }
+    #health-chart text { fill: #9eabc6; font: 12px system-ui, sans-serif; }
+    #health-chart .grid-line { stroke: #384661; stroke-width: 1; }
+    #health-chart .temp-line { fill: none; stroke: #62d8ba; stroke-width: 2.5; }
+    #health-chart .load-line { fill: none; stroke: #79a7ff; stroke-width: 2.5; }
+    #health-chart .undervoltage-mark { stroke: #ff6b6b; stroke-width: 3; opacity: .9; }
+    #health-chart .throttle-mark { stroke: #e5b85c; stroke-width: 3; opacity: .9; }
+    #health-chart .latest-dot { stroke: #101522; stroke-width: 2; }
+    .motion-trace-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 4px 0 8px; color: #9eabc6; font-size: 13px; }
+    .motion-trace-controls select { padding: 5px 8px; border: 1px solid #384661; border-radius: 6px; color: #eef3ff; background: #202a40; }
+    #motion-trace-chart { width: 100%; height: auto; display: block; overflow: visible; }
+    #motion-trace-chart text { fill: #9eabc6; font: 12px system-ui, sans-serif; }
+    #motion-trace-chart .trace-grid { stroke: #384661; stroke-width: 1; }
+    #motion-trace-chart .trace-target { fill: none; stroke: #62d8ba; stroke-width: 2; stroke-dasharray: 7 5; }
+    #motion-trace-chart .trace-encoder { fill: none; stroke: #79a7ff; stroke-width: 2.5; }
+    #motion-trace-chart .trace-driver { fill: #ffd38a; stroke: #101522; stroke-width: 1.5; }
+    .motion-trace-legend { display: flex; flex-wrap: wrap; gap: 14px; color: #9eabc6; font-size: 12px; }
+    .motion-trace-legend span::before { display: inline-block; width: 16px; margin-right: 5px; border-top: 2px solid currentColor; vertical-align: middle; content: ''; }
+    .motion-trace-legend .target { color: #62d8ba; }
+    .motion-trace-legend .encoder { color: #79a7ff; }
+    .motion-trace-legend .driver { color: #ffd38a; }
+    .motion-trace-readout { margin: 6px 0 0; color: #b7c5df; font-size: 13px; font-variant-numeric: tabular-nums; }
+    .motion-trace-note { margin: 8px 0 0; color: #9eabc6; font-size: 12px; line-height: 1.45; }
+    .event-summary { margin: 8px 0 12px; color: #c4cee3; }
+    .event-summary strong { color: #eef3ff; }
+    .event-summary .event-time { display: block; margin-top: 2px; }
+    .event-list { display: grid; gap: 5px; max-height: 280px; overflow: auto; }
+    .event-item { padding: 7px 9px; border-radius: 7px; background: #202a40; color: #c4cee3; }
+    .event-item strong { display: block; color: #eef3ff; font-size: 13px; }
+    .event-reason { display: block; margin-top: 2px; color: #c4cee3; font-size: 12px; }
+    .event-raw { margin-top: 6px; border: 0; background: transparent; }
+    .event-raw summary { padding: 0; color: #7f8dab; font-size: 11px; font-weight: 500; }
+    .event-raw pre { max-height: 160px; overflow: auto; margin: 6px 0 0; color: #9eabc6; font: 11px ui-monospace, monospace; white-space: pre-wrap; }
+    .event-item.power-cut { border-left: 3px solid #ff6b6b; }
+    .event-item.power-on { border-left: 3px solid #62d8ba; }
+    .event-item.degraded { border-left: 3px solid #ffd38a; }
+    .event-time { color: #9eabc6; }
+    .motion-observation { margin: 8px 0; color: #9eabc6; font-size: 13px; }
+    .motion-observation.degraded { color: #ffd38a; }
+  </style>
+</head>
+<body>
+  <header class="page-header">
+    <div>
+      <p class="eyebrow">LYRA / GIMBAL</p>
+      <h1>雲台控制</h1>
+      <p class="sub">水平與垂直兩軸</p>
+    </div>
+  </header>
+
+  <section class="power-panel" style="margin-bottom:12px">
+    <div class="section-heading">
+      <div>
+        <p class="kicker">電源與連線</p>
+        <h2>馬達</h2>
+      </div>
+      <strong id="motor-power-state" class="status-pill">讀取中…</strong>
+    </div>
+    <div class="power-status">
+      <span>馬達連線 <strong id="can-transport-state" class="value">讀取中…</strong></span>
+      <span>控制 <strong id="motor-control-state" class="value">讀取中…</strong></span>
+      <span>資料 <strong id="status-freshness" class="value">讀取中…</strong></span>
+    </div>
+    <div class="power-row">
+      <button data-motor-power="true" disabled>開啟電源</button>
+      <button class="stop" data-motor-power="false" data-manual-cut="true" disabled>關閉電源</button>
+    </div>
+  </section>
+
+  <section class="fan-panel" aria-label="Pi 主機板散熱">
+    <div class="section-heading">
+      <div><p class="kicker">主機板散熱</p><h2>Pi 風扇</h2></div>
+      <strong id="fan-mode-state" class="status-pill">讀取中…</strong>
+    </div>
+    <div class="fan-readout">
+      <div class="metric"><label>Pi CPU 溫度</label><span id="fan-cpu-temperature" class="value">—</span></div>
+      <div class="metric"><label>風扇輸出</label><span id="fan-duty" class="value">—</span></div>
+      <div class="metric"><label id="fan-target-label">自動全速溫度</label><span id="fan-target-temperature" class="value">50°C</span></div>
+    </div>
+    <div class="fan-mode-row" aria-label="風扇模式">
+      <button type="button" data-fan-mode="auto" disabled>自動</button>
+      <button type="button" data-fan-mode="on" disabled>全速</button>
+      <button type="button" data-fan-mode="off" class="secondary" disabled>關閉</button>
+    </div>
+    <div class="fan-settings" aria-label="自動散熱設定">
+      <label>開始散熱（°C）<input id="fan-start-temperature" type="number" min="30" max="65" step="0.5" value="42" required></label>
+      <label>全速溫度（°C）<input id="fan-setting-target" type="number" min="35" max="75" step="0.5" value="50" required></label>
+      <label>最低 PWM（%）<input id="fan-minimum-duty" type="number" min="20" max="90" step="1" value="45" required></label>
+      <label>降溫回差（°C）<input id="fan-hysteresis" type="number" min="0.5" max="5" step="0.5" value="2" required></label>
+    </div>
+    <div class="fan-settings-actions">
+      <button type="button" id="fan-save-settings" disabled>儲存變更</button>
+      <button type="button" id="fan-restore-settings" class="secondary" disabled>還原控制器設定</button>
+      <p id="fan-settings-status" class="fan-settings-status" role="status" aria-live="polite" data-state="ok">讀取控制器設定中…</p>
+    </div>
+    <p id="fan-warning" class="fan-warning" hidden></p>
+    <p id="fan-output-note" class="fan-note">只替 Pi 主機板散熱。50°C 是預設溫度目標，不是硬體上限；風扇沒有轉速回授。</p>
+  </section>
+
+  <div class="grid">
+    <section class="axis" data-axis="1">
+      <div class="axis-heading">
+        <h2>水平</h2>
+        <span class="axis-id">ID 1</span>
+      </div>
+      <div class="state" id="state-1">讀取中…</div>
+      <div class="can-row"><span>馬達 <strong class="value" data-field="can">讀取中…</strong></span>
+        <button data-enable disabled>鎖定</button>
+        <button class="secondary" data-disable disabled>放鬆</button>
+      </div>
+      <div class="readout">
+        <div class="metric" title="以 Encoder 位置變化估算平台輸出角速度"><label>平台角速度</label><span data-field="angular"></span></div>
+        <div class="metric"><label>平台累計角度</label><span data-field="cumulative"></span></div>
+        <div class="metric"><label>驅動器轉速</label><span data-field="speed"></span></div>
+        <div class="metric"><label>單圈 Encoder</label><span data-field="absolute"></span></div>
+        <div class="metric"><label>累計圈數</label><span data-field="carry"></span></div>
+        <div class="metric"><label>歸零座標</label><span data-field="zero"></span></div>
+      </div>
+      <div class="speed-control">
+        <label>平台目標角速度 <strong class="value" data-field="target">0°/s</strong></label>
+        <input data-speed data-hold-to-run type="range" min="-1000" max="1000" step="1" value="0" aria-label="水平角速度" aria-describedby="rate-hint-1" disabled>
+        <div class="range-labels"><span>反轉</span><span>停止</span><span>正轉</span></div>
+        <p class="hint rate-hint" id="rate-hint-1">按住並拖動；放開後減速停下。</p>
+      </div>
+      <button class="stop" data-stop disabled>停止</button>
+      <button class="zero" data-zero disabled title="只改座標，不移動馬達">設為 0°</button>
+      <details class="axis-details">
+        <summary>詳細</summary>
+        <div class="motion-observation" data-field="motion-evidence">等待 Encoder 資料…</div>
+        <div class="motion-observation" data-field="motion-health">狀態讀取中…</div>
+        <div class="motion-observation" data-field="motion-timing">控制延遲：等待速度命令</div>
+        <div class="readout">
+          <div class="metric"><label>原始 Encoder</label><span data-field="raw"></span></div>
+          <div class="metric"><label>角度誤差</label><span data-field="angle-error"></span></div>
+        </div>
+      </details>
+    </section>
+
+    <section class="axis" data-axis="2">
+      <div class="axis-heading">
+        <h2>垂直</h2>
+        <span class="axis-id">ID 2</span>
+      </div>
+      <div class="state" id="state-2">讀取中…</div>
+      <div class="can-row"><span>馬達 <strong class="value" data-field="can">讀取中…</strong></span>
+        <button data-enable disabled>鎖定</button>
+        <button class="secondary" data-disable disabled>放鬆</button>
+      </div>
+      <div class="readout">
+        <div class="metric" title="以 Encoder 位置變化估算平台輸出角速度"><label>平台角速度</label><span data-field="angular"></span></div>
+        <div class="metric"><label>平台累計角度</label><span data-field="cumulative"></span></div>
+        <div class="metric"><label>驅動器轉速</label><span data-field="speed"></span></div>
+        <div class="metric"><label>單圈 Encoder</label><span data-field="absolute"></span></div>
+        <div class="metric"><label>累計圈數</label><span data-field="carry"></span></div>
+        <div class="metric"><label>歸零座標</label><span data-field="zero"></span></div>
+      </div>
+      <div class="speed-control">
+        <label>平台目標角速度 <strong class="value" data-field="target">0°/s</strong></label>
+        <input data-speed data-hold-to-run type="range" min="-1000" max="1000" step="1" value="0" aria-label="垂直角速度" aria-describedby="rate-hint-2" disabled>
+        <div class="range-labels"><span>反轉</span><span>停止</span><span>正轉</span></div>
+        <p class="hint rate-hint" id="rate-hint-2">按住並拖動；放開後減速停下。</p>
+      </div>
+      <button class="stop" data-stop disabled>停止</button>
+      <button class="zero" data-zero disabled title="只改座標，不移動馬達">設為 0°</button>
+      <details class="axis-details">
+        <summary>詳細</summary>
+        <div class="motion-observation" data-field="motion-evidence">等待 Encoder 資料…</div>
+        <div class="motion-observation" data-field="motion-health">狀態讀取中…</div>
+        <div class="motion-observation" data-field="motion-timing">控制延遲：等待速度命令</div>
+        <div class="readout">
+          <div class="metric"><label>原始 Encoder</label><span data-field="raw"></span></div>
+          <div class="metric"><label>角度誤差</label><span data-field="angle-error"></span></div>
+        </div>
+      </details>
+    </section>
+  </div>
+
+  <section class="camera-panel">
+    <div class="camera-head">
+      <div><p class="kicker">影像</p><h2>鏡頭</h2></div>
+      <span id="camera-state" class="camera-status off">關閉</span>
+    </div>
+    <div id="camera-view" class="camera-view">
+      <iframe id="camera-frame" title="Pi camera module live view" src="about:blank" allow="autoplay; fullscreen; picture-in-picture"></iframe>
+      <div id="camera-off" class="camera-off">鏡頭關閉</div>
+      <div id="camera-error" class="camera-error">影像暫時無法連線，正在重試…</div>
+    </div>
+    <button id="camera-toggle" type="button" class="primary" disabled>開啟鏡頭</button>
+  </section>
+
+  <details class="diagnostics">
+    <summary>診斷與歷史</summary>
+    <div class="diagnostics-content">
+      <div class="diagnostic-block">
+        <div class="diagnostic-heading"><h3>IMU</h3><span id="imu-state" class="status-pill off">等待資料…</span></div>
+        <div class="readout">
+          <div class="metric"><label>陀螺儀 X / Y / Z（°/s）</label><span id="imu-gyro" class="value">—</span></div>
+          <div class="metric"><label>加速度 X / Y / Z（g）</label><span id="imu-accel" class="value">—</span></div>
+          <div class="metric"><label>取樣率 / 新鮮度</label><span id="imu-rate" class="value">—</span></div>
+          <div class="metric"><label>靜止基準</label><span id="imu-baseline" class="value">—</span></div>
+          <div class="metric"><label>運動訊號</label><span id="imu-classification" class="value">—</span></div>
+        </div>
+        <p class="fan-note">XYZ 是感測器本體座標，尚未校準映射到雲台角度。</p>
+      </div>
+      <div class="diagnostic-block">
+        <div class="diagnostic-heading"><h3>系統</h3><span id="health-history-meta" class="hint">等待資料…</span></div>
+        <div class="readout">
+          <div class="metric"><label>Pi 溫度</label><span id="health-temperature" class="value">讀取中…</span></div>
+          <div class="metric"><label>電源狀態</label><span id="health-throttled" class="value">讀取中…</span></div>
+          <div class="metric"><label>網路</label><span id="health-tailscale" class="value">讀取中…</span></div>
+          <div class="metric"><label>運行時間</label><span id="health-uptime" class="value">讀取中…</span></div>
+        </div>
+        <p id="health-warning" class="note">正在讀取系統狀態…</p>
+        <div class="health-chart-wrap">
+          <div class="health-chart-head"><span>本機歷史</span><span>每 5 秒</span></div>
+          <div class="health-chart-controls" aria-label="時間軸範圍">
+            <button type="button" data-health-window="300">5 分鐘</button>
+            <button type="button" data-health-window="900">15 分鐘</button>
+            <button type="button" data-health-window="3600" class="active">1 小時</button>
+            <button type="button" data-health-window="21600">6 小時</button>
+          </div>
+          <svg id="health-chart" viewBox="0 0 900 300" role="img" aria-label="Pi 溫度、CPU 負載與電源事件歷史曲線">
+            <text x="450" y="150" text-anchor="middle">等待資料…</text>
+          </svg>
+        </div>
+      </div>
+      <details id="motion-trace-details" class="diagnostic-block">
+        <summary>馬達運動追蹤 <span id="motion-trace-meta" class="hint">收合時不取資料</span></summary>
+        <div class="motion-trace-content">
+          <div class="motion-trace-controls">
+            <label for="motion-trace-axis">軸</label>
+            <select id="motion-trace-axis"><option value="1">水平 ID 1</option><option value="2">垂直 ID 2</option></select>
+            <label for="motion-trace-window">時間</label>
+            <select id="motion-trace-window"><option value="10">最近 10 秒</option><option value="30" selected>最近 30 秒</option><option value="60">最近 60 秒</option></select>
+          </div>
+          <svg id="motion-trace-chart" viewBox="0 0 900 290" role="img" aria-label="目標速度、Encoder 實際速度與驅動器回報的即時歷史曲線">
+            <text x="450" y="150" text-anchor="middle">開始運動後會在此顯示追蹤曲線</text>
+          </svg>
+          <div id="motion-trace-position" class="motion-trace-readout">所選時間窗內 Encoder 位移：—</div>
+          <div class="motion-trace-legend"><span class="target">目標速度</span><span class="encoder">Encoder 推算速度</span><span class="driver">驅動器回報點</span></div>
+          <p class="motion-trace-note">速度按平台 °/s 顯示（馬達 6 圈＝平台 1 圈）。運動時每 0.2 秒讀多圈 Encoder，停止後再留 2.5 秒；命令優先，繁忙時會標記漏取。最多保留 16,384 點於記憶體，不寫 SD；API 服務重啟會清空。可看速度停頓與起伏，不是高速振動量測。</p>
+        </div>
+      </details>
+      <div class="diagnostic-block">
+        <div class="diagnostic-heading"><h3>事件</h3><span class="hint">最近紀錄</span></div>
+        <div id="power-last-event" class="event-summary">等待事件資料…</div>
+        <div id="event-history" class="event-list">等待事件資料…</div>
+      </div>
+    </div>
+  </details>
+
+  <div id="log" class="message" role="status" aria-live="polite">準備就緒</div>
+
+  <script>
+    const log = document.querySelector('#log');
+    const show = value => { log.textContent = typeof value === 'string' ? value : JSON.stringify(value, null, 2); };
+    async function call(path, options = {}, timeoutMs = 10000) {
+      const startedAt = performance.now();
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), timeoutMs);
+      try {
+        const response = await fetch(path, {
+          headers: {'Content-Type': 'application/json'},
+          signal: controller.signal,
+          ...options,
+        });
+        const data = await response.json();
+        data._client_rtt_ms = Math.round((performance.now() - startedAt) * 10) / 10;
+        if (!response.ok) throw new Error(data.message || data.error || `HTTP ${response.status}`);
+        return data;
+      } catch (error) {
+        if (error.name === 'AbortError') throw new Error('連線逾時；硬體未因此改變');
+        throw error;
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+    const fmt = (value, digits = 3) => value == null ? '—' : Number(value).toFixed(digits);
+    function axisCard(id) { return document.querySelector(`.axis[data-axis="${id}"]`); }
+    const encoderMotionHistory = new Map();
+    const MOTOR_TO_PLATFORM_GEAR_RATIO = 6;
+    const ENCODER_COUNTS_PER_MOTOR_REV = 16384;
+    const ENCODER_MOTION_WINDOW_MS = 4000;
+    const ENCODER_MOTION_STALE_SECONDS = 2.5;
+    const ENCODER_SETTLED_WINDOW_MS = 2400;
+    const ENCODER_MOVING_RATE_DEG_S = 0.6;
+    const ENCODER_MOVING_RANGE_DEG = 0.35;
+
+    function finiteNumber(value) {
+      if (value == null || value === '') return null;
+      const number = Number(value);
+      return Number.isFinite(number) ? number : null;
+    }
+
+    function encoderPositionDegrees(axis) {
+      const platformDegrees = finiteNumber(axis.platform_angle_degrees);
+      if (platformDegrees != null) return platformDegrees;
+      const rawDegrees = finiteNumber(axis.raw_encoder_degrees);
+      if (rawDegrees != null) return rawDegrees / MOTOR_TO_PLATFORM_GEAR_RATIO;
+      const cumulativeDegrees = finiteNumber(axis.encoder_cumulative_degrees);
+      if (cumulativeDegrees != null) return cumulativeDegrees / MOTOR_TO_PLATFORM_GEAR_RATIO;
+      const rawCounts = finiteNumber(axis.raw_encoder_counts);
+      const countsPerTurn = finiteNumber(axis.encoder_absolute_max);
+      if (rawCounts == null || countsPerTurn == null || countsPerTurn < 1) return null;
+      return rawCounts * 360 / (countsPerTurn + 1) / MOTOR_TO_PLATFORM_GEAR_RATIO;
+    }
+
+    function observeEncoderMotion(axis, motorPowerOn, statusAgeSeconds, commandActive) {
+      const id = Number(axis.node_id);
+      const position = encoderPositionDegrees(axis);
+      const age = finiteNumber(statusAgeSeconds);
+      if (!motorPowerOn || !axis.online || age == null || age > ENCODER_MOTION_STALE_SECONDS || position == null) {
+        encoderMotionHistory.delete(id);
+        const reason = !motorPowerOn ? '馬達電源關閉'
+          : !axis.online ? '軸離線'
+          : age == null || age > ENCODER_MOTION_STALE_SECONDS ? '位置資料過期'
+          : 'Encoder 位置不可用';
+        return {state: 'unavailable', reason, rate: null, spanMs: 0, range: 0};
+      }
+
+      // status_age_seconds lets us timestamp the Pi's cached sample rather than
+      // counting repeated reads of the same cached position as new observations.
+      const observedAt = Date.now() - Math.max(0, age) * 1000;
+      let samples = encoderMotionHistory.get(id) || [];
+      const previous = samples[samples.length - 1];
+      if (previous && (observedAt - previous.timestamp > 2500 || observedAt - previous.timestamp < -150)) samples = [];
+      if (!samples.length || observedAt - samples[samples.length - 1].timestamp > 150) {
+        samples.push({timestamp: observedAt, position});
+      }
+      samples = samples.filter(sample => observedAt - sample.timestamp <= ENCODER_MOTION_WINDOW_MS).slice(-8);
+      encoderMotionHistory.set(id, samples);
+
+      const first = samples[0];
+      const last = samples[samples.length - 1];
+      const spanMs = samples.length > 1 ? last.timestamp - first.timestamp : 0;
+      const positions = samples.map(sample => sample.position);
+      const range = positions.length ? Math.max(...positions) - Math.min(...positions) : 0;
+      let rate = null;
+      if (samples.length > 1 && spanMs > 0) {
+        const meanTime = samples.reduce((sum, sample) => sum + sample.timestamp, 0) / samples.length;
+        const meanPosition = samples.reduce((sum, sample) => sum + sample.position, 0) / samples.length;
+        const covariance = samples.reduce((sum, sample) => sum + (sample.timestamp - meanTime) * (sample.position - meanPosition), 0);
+        const variance = samples.reduce((sum, sample) => sum + (sample.timestamp - meanTime) ** 2, 0);
+        if (variance > 0) rate = covariance / variance * 1000;
+      }
+
+      if (rate != null && (Math.abs(rate) >= ENCODER_MOVING_RATE_DEG_S || range >= ENCODER_MOVING_RANGE_DEG)) {
+        return {state: 'moving', reason: null, rate, spanMs, range};
+      }
+      if (spanMs < ENCODER_SETTLED_WINDOW_MS) {
+        return {state: 'warming', reason: null, rate, spanMs, range};
+      }
+      if (rate != null && Math.abs(rate) < ENCODER_MOVING_RATE_DEG_S && range < ENCODER_MOVING_RANGE_DEG) {
+        return {state: commandActive ? 'command_without_motion' : 'settled', reason: null, rate, spanMs, range};
+      }
+      return {state: 'settling', reason: null, rate, spanMs, range};
+    }
+
+    function encoderMotionLabel(observation) {
+      const seconds = (observation.spanMs / 1000).toFixed(1);
+      if (observation.state === 'unavailable') return observation.reason;
+      if (observation.state === 'warming') return `觀測中 ${seconds}s`;
+      if (observation.state === 'moving') return `位移中 ${Math.abs(observation.rate).toFixed(1)}°/s`;
+      if (observation.state === 'settled') return `位置穩定 ≥${seconds}s`;
+      if (observation.state === 'command_without_motion') return `命令中，尚未見位移 ${seconds}s`;
+      return `低速變化 ${Math.abs(observation.rate ?? 0).toFixed(1)}°/s`;
+    }
+
+    function commandTransmissionLabel(motionHealth, commandActive, localState, localCommandRecent) {
+      if (localCommandRecent) {
+        if (localState.lastCommandStatus === 'sending') return '傳送中';
+        if (localState.lastCommandStatus === 'sent') return '已送出';
+        if (localState.lastCommandStatus === 'accepted') return 'API 已受理';
+        if (localState.lastCommandStatus === 'rejected') return '未送出';
+        if (localState.lastCommandStatus === 'unknown') return '結果不明';
+      }
+      if (!commandActive) return '待命';
+      if (motionHealth.verification_state === 'sending') return '傳送中';
+      if (Number(motionHealth.write_failure_streak || 0) > 0) return '傳送失敗';
+      if (motionHealth.verification_state === 'pending') return '已送出／等轉速回報';
+      if (motionHealth.verification_state === 'verified') return '已送出';
+      if (motionHealth.verification_state === 'unverified') return '已送出／轉速回報未取得';
+      return '狀態未知';
+    }
+
+    function updateMotionEvidence(id, axis, motorPowerOn, motionHealth, lease, statusAgeSeconds) {
+      const field = axisCard(id)?.querySelector('[data-field="motion-evidence"]');
+      if (!field) return;
+      const commandActive = lease?.active === true;
+      const localState = speedState.get(id);
+      const localCommandRecent = Boolean(localState?.lastCommandAt
+        && Date.now() - localState.lastCommandAt <= 5000
+        && (localState.commandSequence == null || motionHealth.command_sequence == null
+          || Number(motionHealth.command_sequence) <= Number(localState.commandSequence)));
+      const requestedRpm = localCommandRecent
+        ? finiteNumber(localState.desired)
+        : commandActive ? finiteNumber(motionHealth.last_requested_speed_rpm) : 0;
+      const observation = observeEncoderMotion(
+        axis,
+        motorPowerOn,
+        statusAgeSeconds,
+        commandActive && finiteNumber(motionHealth.last_requested_speed_rpm) !== 0,
+      );
+      const command = requestedRpm == null ? '—' : `${requestedRpm} RPM`;
+      const driverSpeed = axis.online && finiteNumber(axis.speed_rpm) != null
+        ? `${axis.speed_rpm} RPM` : '無讀值';
+      field.textContent = `最近命令 ${command}／CAN ${commandTransmissionLabel(motionHealth, commandActive, localState, localCommandRecent)}／驅動器 ${driverSpeed}／Encoder ${encoderMotionLabel(observation)}`;
+    }
+
+    function updateMotionTiming(id, motionHealth = {}) {
+      const field = axisCard(id)?.querySelector('[data-field="motion-timing"]');
+      if (!field) return;
+      const state = speedState.get(id);
+      const summary = motionHealth.command_timing || {};
+      const latest = state?.lastCommandTiming || {};
+      const ms = value => value == null ? '—' : `${Math.round(Number(value))}ms`;
+      if (!state?.lastCommandTiming && !summary.recent_sample_count) {
+        field.textContent = '控制延遲：等待速度命令';
+        return;
+      }
+      const queue = latest.bus_lock_wait_ms ?? summary.last_bus_lock_wait_ms;
+      const write = latest.can_write_ms ?? summary.last_can_write_ms;
+      const readback = latest.speed_readback_ms ?? summary.last_speed_readback_ms;
+      const worst = summary.recent_max_total_ms ?? latest.total_ms;
+      const clientRtt = state?.lastClientRttMs;
+      field.textContent = `網頁往返 ${ms(clientRtt)}／Pi等CAN ${ms(queue)}／CAN送令 ${ms(write)}／轉速讀取 ${ms(readback)}／最近最慢 ${ms(worst)}`;
+    }
+    const cameraFrame = document.querySelector('#camera-frame');
+    const cameraView = document.querySelector('#camera-view');
+    const healthChart = document.querySelector('#health-chart');
+    const healthHistoryMeta = document.querySelector('#health-history-meta');
+    // Keep the legacy browser key so existing local health history survives the repo rename.
+    const HEALTH_HISTORY_KEY = 'gimbal-re.health-history.v1';
+    const HEALTH_HISTORY_MAX = 4320;
+    const HEALTH_SAMPLE_INTERVAL_MS = 5000;
+    const HEALTH_WINDOW_KEY = 'gimbal-re.health-window-seconds.v1';
+    const HEALTH_WINDOWS = [300, 900, 3600, 21600];
+    let healthHistory = loadHealthHistory();
+    let healthWindowSeconds = loadHealthWindow();
+    let lastHealthSampleAt = 0;
+
+    function loadHealthHistory() {
+      try {
+        const parsed = JSON.parse(localStorage.getItem(HEALTH_HISTORY_KEY) || '[]');
+        if (!Array.isArray(parsed)) return [];
+        return parsed.filter(sample => sample && Number.isFinite(Number(sample.timestamp)))
+          .slice(-HEALTH_HISTORY_MAX);
+      } catch (_) {
+        return [];
+      }
+    }
+
+    function saveHealthHistory() {
+      try { localStorage.setItem(HEALTH_HISTORY_KEY, JSON.stringify(healthHistory)); } catch (_) {}
+    }
+
+    function loadHealthWindow() {
+      try {
+        const value = Number(localStorage.getItem(HEALTH_WINDOW_KEY));
+        return HEALTH_WINDOWS.includes(value) ? value : 3600;
+      } catch (_) {
+        return 3600;
+      }
+    }
+
+    function setHealthWindow(seconds) {
+      if (!HEALTH_WINDOWS.includes(seconds)) return;
+      healthWindowSeconds = seconds;
+      try { localStorage.setItem(HEALTH_WINDOW_KEY, String(seconds)); } catch (_) {}
+      document.querySelectorAll('[data-health-window]').forEach(button => {
+        button.classList.toggle('active', Number(button.dataset.healthWindow) === seconds);
+      });
+      renderHealthHistory();
+    }
+
+    function addHealthSample(health) {
+      const now = Date.now();
+      if (lastHealthSampleAt && now - lastHealthSampleAt < HEALTH_SAMPLE_INTERVAL_MS) return;
+      lastHealthSampleAt = now;
+      healthHistory.push({
+        timestamp: now,
+        temperature_c: Number.isFinite(Number(health.temperature_c)) ? Number(health.temperature_c) : null,
+        load_1m: Number.isFinite(Number(health.load_1m)) ? Number(health.load_1m) : null,
+        undervoltage_now: Boolean(health.undervoltage_now),
+        throttled_now: Boolean(health.throttled_now),
+      });
+      if (healthHistory.length > HEALTH_HISTORY_MAX) healthHistory = healthHistory.slice(-HEALTH_HISTORY_MAX);
+      saveHealthHistory();
+      renderHealthHistory();
+    }
+
+    function renderHealthHistory() {
+      const cutoff = Date.now() - healthWindowSeconds * 1000;
+      const samples = healthHistory.filter(sample => Number(sample.timestamp) >= cutoff);
+      if (!samples.length) {
+        healthChart.innerHTML = '<text x="450" y="150" text-anchor="middle">等待這段時間的健康資料…</text>';
+        healthHistoryMeta.textContent = '等待資料…';
+        return;
+      }
+      const width = 900;
+      const left = 66;
+      const right = 18;
+      const plotWidth = width - left - right;
+      const xFor = index => samples.length === 1
+        ? left + plotWidth / 2
+        : left + index * plotWidth / (samples.length - 1);
+      const finite = field => samples.map(sample => Number(sample[field])).filter(Number.isFinite);
+      const temperatures = finite('temperature_c');
+      const loads = finite('load_1m');
+      const tempMin = temperatures.length ? Math.min(20, Math.floor(Math.min(...temperatures) - 2)) : 20;
+      const tempMax = temperatures.length ? Math.max(80, Math.ceil(Math.max(...temperatures) + 2)) : 80;
+      const loadMin = 0;
+      const loadMax = loads.length ? Math.max(1, Math.ceil(Math.max(...loads) * 1.2 * 10) / 10) : 1;
+      const row = (field, min, max, top, bottom) => {
+        const points = samples.map((sample, index) => {
+          const value = Number(sample[field]);
+          if (!Number.isFinite(value)) return null;
+          const ratio = (value - min) / Math.max(0.0001, max - min);
+          return [xFor(index), bottom - Math.max(0, Math.min(1, ratio)) * (bottom - top), value];
+        }).filter(Boolean);
+        return {
+          path: points.map((point, index) => `${index ? 'L' : 'M'}${point[0].toFixed(1)},${point[1].toFixed(1)}`).join(' '),
+          points,
+        };
+      };
+      const temp = row('temperature_c', tempMin, tempMax, 28, 112);
+      const load = row('load_1m', loadMin, loadMax, 166, 250);
+      const grid = [28, 70, 112, 166, 208, 250]
+        .map(y => `<line class="grid-line" x1="${left}" y1="${y}" x2="${width - right}" y2="${y}"/>`)
+        .join('');
+      const eventMarks = samples.map((sample, index) => {
+        const x = xFor(index).toFixed(1);
+        const marks = [];
+        if (sample.undervoltage_now) marks.push(`<line class="undervoltage-mark" x1="${x}" y1="18" x2="${x}" y2="258"/>`);
+        else if (sample.throttled_now) marks.push(`<line class="throttle-mark" x1="${x}" y1="18" x2="${x}" y2="258"/>`);
+        return marks.join('');
+      }).join('');
+      const latest = samples[samples.length - 1];
+      const latestTemp = temp.points.length ? temp.points[temp.points.length - 1] : null;
+      const latestLoad = load.points.length ? load.points[load.points.length - 1] : null;
+      const dots = [
+        latestTemp && `<circle class="latest-dot" cx="${latestTemp[0]}" cy="${latestTemp[1]}" r="4" fill="#62d8ba"/>`,
+        latestLoad && `<circle class="latest-dot" cx="${latestLoad[0]}" cy="${latestLoad[1]}" r="4" fill="#79a7ff"/>`,
+      ].filter(Boolean).join('');
+      const firstTime = new Date(Number(samples[0].timestamp)).toLocaleTimeString([], {hour: '2-digit', minute: '2-digit'});
+      const lastTime = new Date(Number(latest.timestamp)).toLocaleTimeString([], {hour: '2-digit', minute: '2-digit'});
+      const ageMinutes = Math.max(0, Math.round((Number(latest.timestamp) - Number(samples[0].timestamp)) / 60000));
+      healthHistoryMeta.textContent = `${samples.length} 點／${ageMinutes} 分鐘（${firstTime}–${lastTime}）`;
+      healthChart.innerHTML = `${grid}${eventMarks}
+        <text x="8" y="32">${tempMax}°C</text><text x="8" y="112">${tempMin}°C</text>
+        <text x="8" y="170">load</text><text x="8" y="250">0</text>
+        <text x="${left}" y="278">${firstTime}</text><text x="${width - right}" y="278" text-anchor="end">${lastTime}</text>
+        <text x="${left}" y="18">溫度</text><text x="${left}" y="156">CPU load 1m</text>
+        <path class="temp-line" d="${temp.path}"/><path class="load-line" d="${load.path}"/>${dots}`;
+    }
+    const motionTraceDetails = document.querySelector('#motion-trace-details');
+    const motionTraceMeta = document.querySelector('#motion-trace-meta');
+    const motionTraceChart = document.querySelector('#motion-trace-chart');
+    const motionTracePosition = document.querySelector('#motion-trace-position');
+    let motionTraceInFlight = false;
+    function renderMotionTrace(trace) {
+      const axisId = Number(document.querySelector('#motion-trace-axis').value);
+      const windowSeconds = Number(document.querySelector('#motion-trace-window').value);
+      const now = Number(trace.server_monotonic);
+      const start = now - windowSeconds;
+      const samples = (Array.isArray(trace.samples) ? trace.samples : [])
+        .filter(sample => Number(sample.node_id) === axisId && Number.isFinite(Number(sample.monotonic)))
+        .sort((a, b) => Number(a.monotonic) - Number(b.monotonic));
+      const visible = samples.filter(sample => Number(sample.monotonic) >= start && Number(sample.monotonic) <= now);
+      const encoders = visible.filter(sample => sample.kind === 'encoder');
+      const encoderRate = sample => {
+        const explicit = finiteNumber(sample.platform_degrees_per_second);
+        if (explicit != null) return explicit;
+        const rpm = finiteNumber(sample.encoder_rpm);
+        return rpm == null ? null : rpm * 6 / MOTOR_TO_PLATFORM_GEAR_RATIO;
+      };
+      const targetRate = sample => {
+        const explicit = finiteNumber(sample.target_platform_degrees_per_second);
+        if (explicit != null) return explicit;
+        const rpm = finiteNumber(sample.target_rpm);
+        return rpm == null ? null : rpm * 6 / MOTOR_TO_PLATFORM_GEAR_RATIO;
+      };
+      const driverRate = sample => {
+        const explicit = finiteNumber(sample.driver_platform_degrees_per_second);
+        if (explicit != null) return explicit;
+        const rpm = finiteNumber(sample.driver_rpm);
+        return rpm == null ? null : rpm * 6 / MOTOR_TO_PLATFORM_GEAR_RATIO;
+      };
+      const validEncoders = encoders.filter(sample => sample.status === 'ok' && encoderRate(sample) != null);
+      if (!visible.length) {
+        motionTraceMeta.textContent = '尚無運動資料';
+        motionTraceChart.innerHTML = '<text x="450" y="145" text-anchor="middle">開始移動馬達後會自動留下曲線</text>';
+        motionTracePosition.textContent = '所選時間窗內 Encoder 位移：—';
+        return;
+      }
+
+      const left = 70, right = 870, top = 28, bottom = 238;
+      const xFor = value => left + Math.max(0, Math.min(1, (value - start) / windowSeconds)) * (right - left);
+      const values = [
+        ...visible.map(targetRate), ...visible.map(encoderRate), ...visible.map(driverRate),
+      ].filter(value => value != null);
+      const extent = Math.max(5, Math.min(3000, Math.ceil(Math.max(0, ...values.map(Math.abs)) / 5) * 5));
+      const yFor = value => bottom - ((value + extent) / (extent * 2)) * (bottom - top);
+      const gridValues = [-extent, -extent / 2, 0, extent / 2, extent];
+      const grid = gridValues.map(value => {
+        const y = yFor(value).toFixed(1);
+        const label = `${value > 0 ? '+' : ''}${Number(value.toFixed(1))}`;
+        return `<line class="trace-grid" x1="${left}" y1="${y}" x2="${right}" y2="${y}"/><text x="${left - 8}" y="${Number(y) + 4}" text-anchor="end">${label}</text>`;
+      }).join('');
+      const xGrid = [0, 0.5, 1].map(ratio => {
+        const x = left + ratio * (right - left);
+        return `<line class="trace-grid" x1="${x}" y1="${top}" x2="${x}" y2="${bottom}"/>`;
+      }).join('');
+
+      const targetSample = sample => sample.kind === 'encoder'
+        || (sample.kind === 'command' && sample.command_transmitted === true);
+      let targetHistory = samples.filter(sample => Number(sample.monotonic) < start
+        && targetSample(sample)).at(-1) || null;
+      const targetRows = visible.filter(targetSample);
+      if (targetHistory) targetRows.unshift({...targetHistory, monotonic: start});
+      let targetPath = '';
+      let hasTargetPoint = false;
+      for (const sample of targetRows) {
+        const value = targetRate(sample);
+        if (value == null) continue;
+        const x = xFor(Number(sample.monotonic)).toFixed(1);
+        const y = yFor(value).toFixed(1);
+        targetPath += hasTargetPoint ? `H${x}V${y}` : `M${x},${y}`;
+        hasTargetPoint = true;
+      }
+
+      const encoderSegments = [];
+      let segment = [];
+      for (const sample of encoders) {
+        const value = sample.status === 'ok' ? encoderRate(sample) : null;
+        const gap = finiteNumber(sample.sample_gap_ms);
+        if (value == null || (gap != null && gap > 800)) {
+          if (segment.length) encoderSegments.push(segment);
+          segment = [];
+          if (value == null) continue;
+        }
+        segment.push([xFor(Number(sample.monotonic)), yFor(value)]);
+      }
+      if (segment.length) encoderSegments.push(segment);
+      const encoderPath = encoderSegments.map(points => points.map(([x, y], index) =>
+        `${index ? 'L' : 'M'}${x.toFixed(1)},${y.toFixed(1)}`).join(' ')).join(' ');
+      const commandRows = visible.filter(sample => sample.kind === 'command');
+      const transmittedCommands = commandRows.filter(sample => sample.command_transmitted === true);
+      const driverDots = transmittedCommands
+        .map(sample => {
+          const value = driverRate(sample);
+          return value == null ? '' : `<circle class="trace-driver" cx="${xFor(Number(sample.monotonic)).toFixed(1)}" cy="${yFor(value).toFixed(1)}" r="4"/>`;
+        }).join('');
+      const busy = Number(trace.metrics?.busy_skips || 0);
+      const errors = Number(trace.metrics?.read_errors || 0);
+      const latestEncoder = encoders.at(-1);
+      const age = latestEncoder ? Math.max(0, now - Number(latestEncoder.monotonic)) : null;
+      const sessionAge = Number(trace.session_age_seconds);
+      const sessionLabel = Number.isFinite(sessionAge)
+        ? `服務運行 ${Math.floor(sessionAge / 60)} 分鐘` : '服務重啟會清空曲線';
+      const notTransmitted = commandRows.length - transmittedCommands.length;
+      const positions = encoders.filter(sample => sample.status === 'ok'
+        && finiteNumber(sample.encoder_counts) != null);
+      const windowDeltaCounts = positions.length >= 2
+        ? Number(positions.at(-1).encoder_counts) - Number(positions[0].encoder_counts) : null;
+      const windowDeltaDegrees = windowDeltaCounts == null
+        ? null : windowDeltaCounts * 360 / ENCODER_COUNTS_PER_MOTOR_REV / MOTOR_TO_PLATFORM_GEAR_RATIO;
+      const gaps = encoders.map(sample => finiteNumber(sample.sample_gap_ms)).filter(value => value != null);
+      const maxGap = gaps.length ? Math.max(...gaps) : null;
+      motionTracePosition.textContent = windowDeltaDegrees == null
+        ? '所選時間窗內 Encoder 位移：等待第二個位置樣本'
+        : `所選時間窗內 Encoder 位移：${windowDeltaDegrees > 0 ? '+' : ''}${fmt(windowDeltaDegrees, 3)}° 平台角度`;
+      motionTraceMeta.textContent = `${validEncoders.length} 個實測點／${age == null ? '尚無回讀' : `${age.toFixed(1)} 秒前`}／取樣間隔最大 ${maxGap == null ? '—' : `${(maxGap / 1000).toFixed(2)}s`}／命令 ${transmittedCommands.length}送出、${notTransmitted}未送／此服務漏取 ${busy}、讀取錯誤 ${errors} 次／緩衝溢出 ${trace.dropped || 0}／${sessionLabel}`;
+      const half = windowSeconds / 2;
+      motionTraceChart.innerHTML = `${grid}${xGrid}
+        <text x="${left}" y="18">平台 °/s</text>
+        <text x="${left}" y="270">-${windowSeconds}s</text>
+        <text x="${(left + right) / 2}" y="270" text-anchor="middle">-${half}s</text>
+        <text x="${right}" y="270" text-anchor="end">現在</text>
+        <path class="trace-target" d="${targetPath}"/><path class="trace-encoder" d="${encoderPath}"/>${driverDots}`;
+    }
+    async function refreshMotionTrace() {
+      if (motionTraceInFlight || !document.querySelector('.diagnostics').open || !motionTraceDetails.open) return;
+      motionTraceInFlight = true;
+      try {
+        const axisId = document.querySelector('#motion-trace-axis').value;
+        const trace = await call(`/api/motion-trace?axis=${axisId}&limit=2048`, {}, 5000);
+        renderMotionTrace(trace);
+      } catch (error) {
+        motionTraceMeta.textContent = '追蹤資料暫時無法讀取';
+        motionTraceChart.innerHTML = '<text x="450" y="145" text-anchor="middle">連線中斷；恢復後會自動重試</text>';
+        motionTracePosition.textContent = '所選時間窗內 Encoder 位移：—';
+      } finally {
+        motionTraceInFlight = false;
+      }
+    }
+    const MAX_SPEED_RPM = 1500;
+    const SPEED_SLIDER_MAX = 1000;
+    const SPEED_CURVE = 4;
+    function sliderToRpm(rawValue) {
+      const normalized = Math.max(-1, Math.min(1, Number(rawValue) / SPEED_SLIDER_MAX));
+      const magnitude = Math.abs(normalized);
+      if (magnitude < 0.0005) return 0;
+      const curved = Math.expm1(SPEED_CURVE * magnitude) / Math.expm1(SPEED_CURVE);
+      return Math.sign(normalized) * Math.max(1, Math.round(curved * MAX_SPEED_RPM));
+    }
+    function rpmToSlider(rpm) {
+      const value = Math.max(-MAX_SPEED_RPM, Math.min(MAX_SPEED_RPM, Number(rpm) || 0));
+      const magnitude = Math.abs(value) / MAX_SPEED_RPM;
+      if (magnitude < 0.0005) return 0;
+      const normalized = Math.log1p(magnitude * Math.expm1(SPEED_CURVE)) / SPEED_CURVE;
+      return Math.round(Math.sign(value) * normalized * SPEED_SLIDER_MAX);
+    }
+    function commandSpeedLabel(command) {
+      const degrees = Number(command) * 6 / MOTOR_TO_PLATFORM_GEAR_RATIO;
+      return `${degrees > 0 ? '+' : ''}${fmt(degrees, 0)}°/s`;
+    }
+    function formatUptime(seconds) {
+      if (seconds == null) return '—';
+      const total = Math.max(0, Math.round(Number(seconds)));
+      const hours = Math.floor(total / 3600);
+      const minutes = Math.floor((total % 3600) / 60);
+      return `${hours} 小時 ${minutes} 分`;
+    }
+    function formatFreshness(seconds) {
+      const age = Number(seconds);
+      if (!Number.isFinite(age)) return '—';
+      if (age < 2) return '剛剛';
+      return `${Math.round(age)} 秒前`;
+    }
+    function escapeHtml(value) {
+      return String(value).replace(/[&<>"']/g, character => ({
+        '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+      }[character]));
+    }
+    const VERIFICATION_LABELS = {
+      idle: '尚無回報', sending: '處理中', pending: '等待轉速回報', verified: '已收到轉速回報',
+      unverified: '轉速回報未取得', stopped_verified: '已收到 0 RPM 回報',
+    };
+    const EVENT_LABELS = {
+      service_started: '控制服務啟動',
+      can_transport_ready: '馬達連線恢復',
+      can_transport_degraded: '馬達連線異常',
+      can_transport_not_required: '等待馬達電源',
+      speed_command_unverified: '驅動器轉速未回報',
+      speed_command_recovered: '驅動器轉速回報恢復',
+      speed_command_blocked: '速度命令已阻擋',
+      motion_safety_stop_confirmed: '驅動器回報 0 RPM',
+      motion_safety_stop_unconfirmed: '停止後轉速未回報',
+      speed_lease_expired: '速度命令逾時',
+      status_watchdog_deferred: '狀態檢查延後',
+      startup_motion_state_unconfirmed: '啟動狀態未確認',
+      motor_power_observation_failed: '電源狀態讀取失敗',
+      motor_power_on: '馬達電源已開啟',
+      motor_power_off: '馬達電源已關閉',
+      motor_power_cut: '馬達電源已關閉',
+      motor_power_change_failed: '馬達電源切換失敗',
+      motor_power_cut_failed: '馬達電源關閉失敗',
+      motor_power_off_rejected: '電源關閉要求已拒絕',
+      can_disable_outcome_unknown: '馬達鎖定狀態未確認',
+    };
+    const REASON_LABELS = {
+      api_process_started: '服務開始提供控制',
+      axis_response_observed: '收到馬達回應',
+      no_confirmed_axis_response: '沒有收到可確認的馬達回應',
+      motor_power_off: '馬達電源目前關閉',
+      explicit_motor_power_command: '使用者操作',
+      explicit_manual_power_cut: '使用者操作',
+      manual_confirmation_required_power_unchanged: '缺少關閉確認，電源未改變',
+      speed_readback_restored: '轉速回報恢復',
+      browser_or_api_heartbeat_missing: '瀏覽器或控制服務沒有續租',
+      status_missed_but_motion_readback_not_stale: '運動回讀仍然新鮮',
+      can_status_unknown_after_sync_readback: '馬達狀態無法確認',
+    };
+    function verificationLabel(value) {
+      return VERIFICATION_LABELS[value] || '未確認';
+    }
+    function eventLabel(value) {
+      return EVENT_LABELS[value] || '系統事件';
+    }
+    function reasonLabel(value) {
+      if (REASON_LABELS[value]) return REASON_LABELS[value];
+      if (String(value || '').startsWith('speed_')) return '速度命令回讀失敗';
+      if (String(value || '').endsWith('_stop_verified')) return '驅動器回報 0 RPM';
+      if (String(value || '').endsWith('_stop_unconfirmed_power_kept_on')) return '停止未確認，馬達電源保持開啟';
+      return '詳細原因見原始資料';
+    }
+    function formatTimestamp(value) {
+      const date = new Date(value);
+      return Number.isNaN(date.valueOf()) ? String(value || '—') : date.toLocaleString();
+    }
+    function gpioOutcome(event) {
+      if (!event?.gpio17) return '';
+      return `回讀：${event.gpio17.physical_level ? '開啟' : '關閉'}`;
+    }
+    function renderObservability(observability) {
+      const last = observability?.last_power_transition;
+      const summary = document.querySelector('#power-last-event');
+      const list = document.querySelector('#event-history');
+      if (!last) summary.textContent = '尚無電源事件';
+      else {
+        const outcome = gpioOutcome(last);
+        summary.innerHTML = `<strong>最近：${escapeHtml(eventLabel(last.event))}</strong><span class="event-time">${escapeHtml(formatTimestamp(last.timestamp))}${outcome ? `／${escapeHtml(outcome)}` : ''}</span>`;
+      }
+      const events = Array.isArray(observability?.recent_events) ? [...observability.recent_events].reverse() : [];
+      if (!events.length) {
+        list.textContent = '尚無事件';
+        return;
+      }
+      list.innerHTML = events.map(event => {
+        const outcome = gpioOutcome(event);
+        const raw = JSON.stringify(event, null, 2);
+        const powerClass = event.event === 'motor_power_cut' || event.event === 'motor_power_off' ? ' power-cut'
+          : event.event === 'motor_power_on' ? ' power-on'
+          : event.event === 'motion_safety_stop_unconfirmed' || event.event === 'can_transport_degraded' ? ' degraded' : '';
+        return `<div class="event-item${powerClass}"><span class="event-time">${escapeHtml(formatTimestamp(event.timestamp))}</span><strong>${escapeHtml(eventLabel(event.event))}</strong><span class="event-reason">${escapeHtml(reasonLabel(event.reason))}${outcome ? `／${escapeHtml(outcome)}` : ''}</span><details class="event-raw"><summary>原始資料</summary><pre>${escapeHtml(raw)}</pre></details></div>`;
+      }).join('');
+    }
+    let cameraEnabled = false;
+    let cameraBusy = false;
+    let actionBusy = false;
+    let cameraFrameVersion = 0;
+    let cameraRetryTimer = null;
+    function clearCameraRetry() {
+      if (!cameraRetryTimer) return;
+      clearTimeout(cameraRetryTimer);
+      cameraRetryTimer = null;
+    }
+    function retryCameraFrame() {
+      clearCameraRetry();
+      if (!cameraEnabled || cameraFrame.dataset.live !== 'true') return;
+      cameraRetryTimer = setTimeout(() => {
+        cameraRetryTimer = null;
+        cameraFrameVersion += 1;
+        cameraFrame.src = `/cam/?v=${cameraFrameVersion}`;
+      }, 1500);
+    }
+    function inspectCameraFrame() {
+      if (!cameraEnabled) return;
+      try {
+        const body = cameraFrame.contentDocument?.body;
+        const text = body?.innerText?.trim() || '';
+        const proxyError = body?.dataset?.cameraProxyError === 'true';
+        if (proxyError || text.includes('"status": "error"') || text.includes('無法透過 Tailscale') || text.includes('無法連線')) {
+          cameraView.classList.add('has-error');
+          retryCameraFrame();
+          return;
+        }
+        cameraView.classList.remove('has-error');
+      } catch (_) {
+        // A browser security boundary should not break the live-view retry loop.
+        cameraView.classList.remove('has-error');
+      }
+    }
+    cameraFrame.addEventListener('load', inspectCameraFrame);
+    cameraFrame.addEventListener('error', () => {
+      cameraView.classList.add('has-error');
+      retryCameraFrame();
+    });
+    function renderCamera(camera) {
+      cameraEnabled = Boolean(camera && camera.enabled);
+      const state = document.querySelector('#camera-state');
+      state.textContent = cameraEnabled ? '開啟' : (camera?.state === 'failed' ? '連線失敗' : '關閉');
+      state.className = `camera-status ${cameraEnabled ? '' : 'off'}`;
+      document.querySelector('#camera-toggle').textContent = cameraEnabled ? '關閉鏡頭' : '開啟鏡頭';
+      document.querySelector('#camera-toggle').className = cameraEnabled ? 'stop' : 'primary';
+      document.querySelector('#camera-toggle').disabled = cameraBusy;
+      cameraView.classList.toggle('is-on', cameraEnabled);
+      if (cameraEnabled && cameraFrame.dataset.live !== 'true') {
+        clearCameraRetry();
+        cameraView.classList.remove('has-error');
+        cameraFrameVersion += 1;
+        cameraFrame.src = `/cam/?v=${cameraFrameVersion}`;
+        cameraFrame.dataset.live = 'true';
+      } else if (!cameraEnabled && cameraFrame.dataset.live === 'true') {
+        clearCameraRetry();
+        cameraView.classList.remove('has-error');
+        cameraFrame.src = 'about:blank';
+        delete cameraFrame.dataset.live;
+      }
+    }
+    function renderAxis(axis, motorPowerOn, motionHealth = {}, lease = {}, statusAgeSeconds = null) {
+      const card = axisCard(axis.node_id);
+      updateMotionEvidence(axis.node_id, axis, motorPowerOn, motionHealth, lease, statusAgeSeconds);
+      const pendingSpeed = speedState.get(axis.node_id);
+      if (pendingSpeed && (!motorPowerOn || !axis.can_enabled)) {
+        pendingSpeed.desired = 0;
+        stopSpeedHeartbeat(axis.node_id);
+      }
+      const state = card.querySelector('.state');
+      if (!axis.online) {
+        const loading = axis.error === 'status refresh in progress';
+        state.innerHTML = loading
+          ? '<span>讀取中…</span>'
+          : '<span class="bad">離線</span>';
+        card.querySelector('[data-field="can"]').textContent = axis.can_enabled == null ? '—' : (axis.can_enabled ? '鎖定' : '放鬆');
+        const healthField = card.querySelector('[data-field="motion-health"]');
+        const failureStreak = Number(motionHealth.verification_failure_streak || 0);
+        healthField.textContent = `驅動器轉速回報：${loading ? '更新中' : '軸離線'}${failureStreak ? `／連續讀取失敗 ${failureStreak} 次` : ''}`;
+        healthField.classList.toggle('degraded', motionHealth.verification_state === 'unverified');
+        updateMotionTiming(axis.node_id, motionHealth);
+        for (const field of ['speed', 'angular', 'absolute', 'carry', 'cumulative', 'raw', 'zero', 'angle-error']) {
+          card.querySelector(`[data-field="${field}"]`).textContent = '—';
+        }
+        card.querySelector('[data-field="target"]').textContent = commandSpeedLabel(0);
+        card.querySelector('[data-speed]').value = 0;
+        card.querySelector('[data-speed]').disabled = true;
+        card.querySelector('[data-enable]').disabled = true;
+        card.querySelector('[data-disable]').disabled = true;
+        card.querySelector('[data-stop]').disabled = true;
+        card.querySelector('[data-zero]').disabled = true;
+        return;
+      }
+      state.innerHTML = '<span class="ok">在線</span>';
+      card.querySelector('[data-field="can"]').textContent = axis.can_enabled ? '鎖定' : '放鬆';
+      const healthField = card.querySelector('[data-field="motion-health"]');
+      const verification = motionHealth.verification_state || 'idle';
+      const verificationAge = motionHealth.last_verified_age_seconds == null ? '—' : `${motionHealth.last_verified_age_seconds}s前`;
+      const verificationFailures = Number(motionHealth.verification_failure_streak || 0);
+      healthField.textContent = `驅動器轉速回報：${verificationLabel(verification)}／最近 ${motionHealth.last_verified_speed_rpm ?? '—'} RPM／${verificationAge}${verificationFailures ? `／連續失敗 ${verificationFailures} 次` : ''}`;
+      healthField.classList.toggle('degraded', verification === 'unverified');
+      updateMotionTiming(axis.node_id, motionHealth);
+      const driverSpeedRpm = finiteNumber(axis.speed_rpm);
+      card.querySelector('[data-field="speed"]').textContent = driverSpeedRpm == null ? '—' : `${driverSpeedRpm} RPM`;
+      const browserObservation = observeEncoderMotion(axis, motorPowerOn, statusAgeSeconds, false);
+      const serverAngular = axis.encoder_velocity_state === 'valid'
+        ? finiteNumber(axis.encoder_platform_angular_velocity_degrees_per_second) : null;
+      const encoderAngular = serverAngular ?? (browserObservation.spanMs >= 1000
+        ? browserObservation.rate : null);
+      card.querySelector('[data-field="angular"]').textContent = encoderAngular == null
+        ? (browserObservation.state === 'warming' ? '觀測中…' : '—')
+        : `${fmt(encoderAngular)}°/s`;
+      card.querySelector('[data-field="absolute"]').textContent = `${axis.encoder_absolute_value} / ${axis.encoder_absolute_max}`;
+      card.querySelector('[data-field="carry"]').textContent = `${axis.encoder_turn_carry}`;
+      const motorAngle = finiteNumber(axis.encoder_cumulative_degrees);
+      const platformAngle = finiteNumber(axis.platform_angle_degrees)
+        ?? (motorAngle == null ? null : motorAngle / MOTOR_TO_PLATFORM_GEAR_RATIO);
+      card.querySelector('[data-field="cumulative"]').textContent = `${fmt(platformAngle)}°`;
+      card.querySelector('[data-field="raw"]').textContent = `${axis.raw_encoder_counts} counts`;
+      const motorZero = finiteNumber(axis.zero_relative_degrees);
+      const platformZero = finiteNumber(axis.platform_zero_relative_degrees)
+        ?? (motorZero == null ? null : motorZero / MOTOR_TO_PLATFORM_GEAR_RATIO);
+      card.querySelector('[data-field="zero"]').textContent = `${fmt(platformZero)}°`;
+      card.querySelector('[data-field="angle-error"]').textContent = `${fmt(axis.angle_error_degrees)}°`;
+      const speed = card.querySelector('[data-speed]');
+      const localState = speedState.get(axis.node_id);
+      const localCommandRecent = Boolean(localState?.lastCommandAt
+        && Date.now() - localState.lastCommandAt <= 5000
+        && (localState.commandSequence == null || motionHealth.command_sequence == null
+          || Number(motionHealth.command_sequence) <= Number(localState.commandSequence)));
+      const commandRpm = localCommandRecent
+        ? finiteNumber(localState.desired) ?? 0
+        : lease.active === true ? finiteNumber(motionHealth.last_requested_speed_rpm) ?? 0 : 0;
+      if (document.activeElement !== speed) speed.value = rpmToSlider(commandRpm);
+      card.querySelector('[data-field="target"]').textContent = commandSpeedLabel(commandRpm);
+      speed.disabled = actionBusy || !motorPowerOn || !axis.can_enabled;
+      card.querySelector('[data-enable]').disabled = actionBusy || !motorPowerOn;
+      card.querySelector('[data-disable]').disabled = actionBusy || !motorPowerOn;
+      card.querySelector('[data-stop]').disabled = actionBusy || !motorPowerOn;
+      card.querySelector('[data-zero]').disabled = actionBusy || !motorPowerOn;
+    }
+    function renderUnavailable() {
+      const powerState = document.querySelector('#motor-power-state');
+      powerState.textContent = '無法連線';
+      powerState.className = 'status-pill off';
+      document.querySelector('#can-transport-state').textContent = '無法連線';
+      document.querySelector('#motor-control-state').textContent = '—';
+      document.querySelector('#status-freshness').textContent = '失聯';
+      document.querySelectorAll('.axis').forEach(card => {
+        card.querySelector('.state').innerHTML = '<span class="bad">無法連線</span>';
+        encoderMotionHistory.clear();
+        for (const field of ['can', 'speed', 'angular', 'absolute', 'carry', 'cumulative', 'raw', 'zero', 'angle-error', 'motion-health', 'motion-evidence']) {
+          card.querySelector(`[data-field="${field}"]`).textContent = '—';
+        }
+        card.querySelector('[data-field="target"]').textContent = '—';
+        card.querySelector('[data-speed]').disabled = true;
+        card.querySelector('[data-enable]').disabled = true;
+        card.querySelector('[data-disable]').disabled = true;
+        card.querySelector('[data-stop]').disabled = true;
+        card.querySelector('[data-zero]').disabled = true;
+      });
+      document.querySelectorAll('[data-motor-power]').forEach(button => { button.disabled = true; });
+      renderFan(null);
+      document.querySelector('#camera-state').textContent = '無法連線';
+      document.querySelector('#camera-state').className = 'camera-status off';
+      document.querySelector('#camera-toggle').disabled = true;
+      renderImu(null);
+    }
+    function renderImu(imu) {
+      const state = document.querySelector('#imu-state');
+      const sampling = imu?.state === 'sampling_52hz' && imu?.fresh === true;
+      const sampleFresh = sampling && imu?.imu_data_fresh === true;
+      const stateLabel = !sampling
+        ? ({starting: '啟動中', warming_up: '暖機中', stopped: '已停止', unavailable: '無法讀取'}[imu?.state] || '無資料')
+        : sampleFresh ? '即時取樣' : '樣本延遲';
+      state.textContent = stateLabel;
+      state.className = `status-pill ${sampleFresh ? 'on' : 'off'}`;
+
+      const metrics = imu?.latest?.metrics || {};
+      const formatVector = (values, digits) => Array.isArray(values) && values.length === 3
+        && values.every(value => Number.isFinite(Number(value)))
+        ? values.map(value => Number(value).toFixed(digits)).join(' / ') : '—';
+      document.querySelector('#imu-gyro').textContent = sampleFresh
+        ? formatVector(metrics.gyro_mean_dps, 2) : '—';
+      document.querySelector('#imu-accel').textContent = sampleFresh
+        ? formatVector(metrics.accel_mean_g, 3) : '—';
+
+      const rate = Number(metrics.observed_sample_rate_hz);
+      const sampleAge = Number(imu?.sample_age_seconds);
+      const statusAge = Number(imu?.status_age_seconds);
+      document.querySelector('#imu-rate').textContent = sampleFresh && Number.isFinite(rate)
+        ? `${rate.toFixed(1)} Hz／樣本 ${Number.isFinite(sampleAge) ? `${sampleAge.toFixed(2)}s` : '—'}`
+        : Number.isFinite(statusAge) ? `狀態更新 ${statusAge.toFixed(1)}s 前` : '—';
+
+      const yawConfidence = imu?.yaw_reference_confidence;
+      document.querySelector('#imu-baseline').textContent = !imu?.baseline_valid
+        ? '建立中'
+        : yawConfidence === 'ambiguous_bias_or_steady_yaw'
+          ? '已建立；Yaw 偏置未辨識' : '已建立';
+      const classificationLabels = {
+        no_motion_signal_in_window: '本秒未見明顯變化',
+        encoder_and_imu_activity: 'Encoder 與 IMU 均有變化',
+        encoder_activity_only: 'Encoder 有變化，IMU 未確認',
+        imu_activity_without_encoder_change: 'IMU 有變化，Encoder 未變',
+        imu_activity_baseline_unavailable: 'IMU 有變化，基準未建立',
+        imu_baseline_unavailable: '等待靜止基準',
+        imu_data_stale: 'IMU 資料過舊',
+        encoder_activity_imu_data_stale: 'Encoder 有變化，IMU 過舊',
+        encoder_unavailable: 'Encoder 未回報',
+        imu_and_encoder_unavailable: '感測資料未回報',
+      };
+      document.querySelector('#imu-classification').textContent =
+        classificationLabels[imu?.latest_classification] || (imu?.latest_classification ? '資料不足以判定' : '—');
+    }
+    let fanSettingsDirty = false;
+    let fanSettingsSubmissionInFlight = null;
+    let fanSettingsBaseline = null;
+    let fanSettingsLatest = null;
+    let fanSettingsLatestRaw = null;
+    let fanSettingsConflict = false;
+    let fanSettingsReadbackMismatch = false;
+    let fanSettingsReadbackMissing = false;
+    let fanSettingsSaving = false;
+    let fanSettingsSaveError = false;
+    let fanSettingsSaved = false;
+    let fanSettingsCanSave = false;
+    let fanSettingsLegacyGpio = false;
+    const FAN_SETTING_FIELDS = [
+      ['#fan-start-temperature', 'start_temperature_c'],
+      ['#fan-setting-target', 'target_temperature_c'],
+      ['#fan-minimum-duty', 'minimum_duty_percent'],
+      ['#fan-hysteresis', 'hysteresis_c'],
+    ];
+    function currentFanSettings() {
+      const values = {};
+      for (const [selector, key] of FAN_SETTING_FIELDS) {
+        const input = document.querySelector(selector);
+        if (input.disabled) continue;
+        if (!input.value.trim() || !input.validity.valid || !Number.isFinite(input.valueAsNumber)) {
+          return null;
+        }
+        values[key] = input.valueAsNumber;
+      }
+      return values;
+    }
+    function fanSettingsSnapshot(source) {
+      if (!source) return null;
+      const values = {};
+      for (const [selector, key] of FAN_SETTING_FIELDS) {
+        if (document.querySelector(selector).disabled) continue;
+        if (source[key] == null || !Number.isFinite(Number(source[key]))) return null;
+        values[key] = Number(source[key]);
+      }
+      return values;
+    }
+    function fanSettingsMatch(actual, expected) {
+      if (!actual || !expected) return false;
+      const actualKeys = Object.keys(actual).sort();
+      const expectedKeys = Object.keys(expected).sort();
+      return actualKeys.length === expectedKeys.length
+        && actualKeys.every((key, index) => key === expectedKeys[index]
+          && Number.isFinite(Number(actual[key])) && Number(actual[key]) === Number(expected[key]));
+    }
+    function syncFanSettings(settings) {
+      for (const [selector, key] of FAN_SETTING_FIELDS) {
+        const input = document.querySelector(selector);
+        if (settings[key] == null || !Number.isFinite(Number(settings[key]))) continue;
+        const nextValue = String(settings[key]);
+        if (input.value !== nextValue) input.value = nextValue;
+      }
+      validateFanSettingsRelation();
+    }
+    function applyFanSettingsReadback(response, submitted) {
+      fanSettingsSubmissionInFlight = null;
+      const returnedFan = response?.fan;
+      const returnedSettings = returnedFan?.settings || returnedFan;
+      const actual = fanSettingsSnapshot(returnedSettings);
+      fanSettingsSaveError = false;
+      fanSettingsSaved = false;
+      if (!actual) {
+        fanSettingsReadbackMismatch = true;
+        fanSettingsReadbackMissing = true;
+        fanSettingsConflict = false;
+        const current = currentFanSettings();
+        fanSettingsDirty = !current || !fanSettingsLatest || !fanSettingsMatch(current, fanSettingsLatest);
+        return;
+      }
+
+      const matchesRequest = fanSettingsMatch(actual, submitted);
+      fanSettingsReadbackMissing = false;
+      fanSettingsLatest = actual;
+      fanSettingsLatestRaw = {...returnedSettings};
+      fanSettingsBaseline = actual;
+      const current = currentFanSettings();
+      fanSettingsDirty = !current || !fanSettingsMatch(current, actual);
+      fanSettingsConflict = fanSettingsDirty && !matchesRequest;
+      fanSettingsReadbackMismatch = !matchesRequest;
+      fanSettingsSaved = matchesRequest && !fanSettingsDirty;
+      if (!fanSettingsDirty) syncFanSettings(returnedSettings);
+    }
+    function fanSettingsValidation() {
+      const settings = currentFanSettings();
+      if (!settings) return {valid: false, settings: null, message: '請填寫有效數值，並符合欄位範圍與步進。'};
+      if (settings.target_temperature_c < settings.start_temperature_c + 2) {
+        return {valid: false, settings, message: '全速溫度需至少高於開始散熱 2°C。'};
+      }
+      return {valid: true, settings, message: ''};
+    }
+    function validateFanSettingsRelation() {
+      const start = document.querySelector('#fan-start-temperature').valueAsNumber;
+      const target = document.querySelector('#fan-setting-target');
+      const invalid = Number.isFinite(start) && Number.isFinite(target.valueAsNumber)
+        && target.valueAsNumber < start + 2;
+      target.setAttribute('aria-invalid', String(invalid));
+    }
+    function updateFanSettingsControls() {
+      const validation = fanSettingsValidation();
+      const save = document.querySelector('#fan-save-settings');
+      const restore = document.querySelector('#fan-restore-settings');
+      const status = document.querySelector('#fan-settings-status');
+      save.textContent = fanSettingsConflict ? '覆蓋並儲存'
+        : fanSettingsReadbackMismatch && fanSettingsDirty ? '重試儲存' : '儲存變更';
+      save.disabled = actionBusy || fanSettingsSaving || !fanSettingsCanSave || !fanSettingsDirty
+        || !validation.valid;
+      restore.disabled = actionBusy || fanSettingsSaving || !fanSettingsLatest
+        || (!fanSettingsDirty && !fanSettingsConflict && !fanSettingsReadbackMismatch && !fanSettingsSaveError);
+
+      let message = '設定與控制器同步。';
+      let state = 'ok';
+      if (fanSettingsSaving) {
+        message = '正在儲存設定…';
+        state = 'draft';
+      } else if (fanSettingsSaveError) {
+        message = '儲存失敗；草稿已保留，可以重試。';
+        state = 'error';
+      } else if (fanSettingsDirty && !validation.valid) {
+        message = fanSettingsConflict
+          ? `${validation.message}控制器設定也已變更；草稿仍保留。`
+          : validation.message;
+        state = 'error';
+      } else if (fanSettingsReadbackMismatch) {
+        message = fanSettingsReadbackMissing
+          ? (fanSettingsDirty
+            ? '尚未取得控制器回讀；草稿已保留，可以重試或還原。'
+            : '尚未取得控制器回讀；可稍後重試或還原。')
+          : fanSettingsDirty
+            ? '控制器回讀值與送出不同；草稿已保留，可以重試或還原。'
+            : '控制器回讀值與送出不同；欄位目前顯示控制器實際設定。';
+        state = fanSettingsDirty ? 'conflict' : 'error';
+      } else if (fanSettingsConflict) {
+        message = '控制器設定已變更；草稿已保留，儲存會以草稿覆蓋目前設定。';
+        state = 'conflict';
+      } else if (fanSettingsDirty && !fanSettingsCanSave) {
+        message = fanSettingsLegacyGpio
+          ? '此控制器目前只支援開／關；草稿已保留，但不能儲存自動設定。'
+          : '控制器未連線；草稿已保留，連線恢復後可儲存。';
+        state = 'error';
+      } else if (fanSettingsDirty) {
+        message = '有尚未儲存的修改；即時更新不會覆蓋草稿。';
+        state = 'draft';
+      } else if (!fanSettingsLatest) {
+        message = '讀取控制器設定中…';
+        state = 'draft';
+      } else if (!fanSettingsCanSave && fanSettingsLegacyGpio) {
+        message = '此控制器目前只支援開／關；自動設定不能儲存。';
+        state = 'error';
+      } else if (!fanSettingsCanSave) {
+        message = '控制器未連線；設定會保留。';
+        state = 'error';
+      } else if (fanSettingsSaved) {
+        message = '設定已儲存並由控制器確認。';
+      }
+      if (status.textContent !== message) status.textContent = message;
+      if (status.dataset.state !== state) status.dataset.state = state;
+    }
+    function renderFan(fan, hostTemperature = null) {
+      const connected = fan && fan.output_configured === true;
+      const mode = connected && ['auto', 'on', 'off'].includes(fan.mode) ? fan.mode : null;
+      const legacyGpio = connected && fan.mode === 'gpio_controlled' && fan.software_controlled === true;
+      const gpioOnOff = connected && fan.driver === 'gpio_on_off';
+      const pwmOutput = connected && fan.driver === 'linux_pwm_sysfs';
+      const labels = {auto: '自動', on: '全速', off: '關閉'};
+      const state = document.querySelector('#fan-mode-state');
+      state.textContent = mode ? labels[mode] : legacyGpio
+        ? (fan.enabled ? 'GPIO 開' : 'GPIO 關') : (fan ? '未連線' : '狀態未確認');
+      state.className = `status-pill ${mode === 'off' || (legacyGpio && !fan.enabled) ? 'off' : mode || legacyGpio ? 'on' : ''}`;
+      const temperature = fan && fan.temperature_available && Number.isFinite(Number(fan.temperature_c))
+        ? Number(fan.temperature_c)
+        : hostTemperature != null && Number.isFinite(Number(hostTemperature))
+          ? Number(hostTemperature) : null;
+      document.querySelector('#fan-cpu-temperature').textContent =
+        temperature === null ? '—' : `${temperature.toFixed(1)}°C`;
+      document.querySelector('#fan-duty').textContent = legacyGpio || gpioOnOff
+        ? (fan.enabled ? '開' : '關')
+        : connected && Number.isFinite(Number(fan.duty_percent))
+          ? `${Number(fan.duty_percent).toFixed(0)}%` : '—';
+      const settings = fan?.settings || fan || {};
+      document.querySelector('#fan-minimum-duty').disabled = !pwmOutput;
+      const actualSettings = fanSettingsSnapshot(settings);
+      if (actualSettings) {
+        fanSettingsLatest = actualSettings;
+        fanSettingsLatestRaw = {...settings};
+        if (fanSettingsReadbackMissing && !fanSettingsSubmissionInFlight) {
+          fanSettingsReadbackMissing = false;
+          fanSettingsReadbackMismatch = false;
+        }
+        if (!fanSettingsSubmissionInFlight) {
+          const current = currentFanSettings();
+          if (!fanSettingsBaseline) {
+            fanSettingsBaseline = actualSettings;
+            if (!fanSettingsDirty) syncFanSettings(settings);
+          } else if ((fanSettingsDirty || fanSettingsConflict || fanSettingsReadbackMismatch)
+            && current && fanSettingsMatch(current, actualSettings)) {
+            fanSettingsBaseline = actualSettings;
+            fanSettingsDirty = false;
+            fanSettingsConflict = false;
+            fanSettingsSaveError = false;
+            fanSettingsReadbackMismatch = false;
+            fanSettingsSaved = false;
+            syncFanSettings(settings);
+          } else if (!fanSettingsDirty) {
+            if (!fanSettingsMatch(actualSettings, fanSettingsBaseline)) fanSettingsSaved = false;
+            fanSettingsBaseline = actualSettings;
+            fanSettingsConflict = false;
+            syncFanSettings(settings);
+          } else if (fanSettingsMatch(actualSettings, fanSettingsBaseline)) {
+            fanSettingsConflict = false;
+          } else {
+            fanSettingsConflict = true;
+          }
+        }
+      }
+      document.querySelector('#fan-target-temperature').textContent =
+        Number.isFinite(Number(settings.target_temperature_c))
+          ? `${Number(settings.target_temperature_c).toFixed(1).replace(/\.0$/, '')}°C` : '—';
+      document.querySelector('#fan-target-label').textContent = gpioOnOff
+        ? '高溫警戒溫度' : '自動全速溫度';
+      document.querySelector('#fan-output-note').textContent = gpioOnOff
+        ? '只替 Pi 主機板散熱。自動模式依 CPU 溫度開／關；PWM 變速待確認風扇接法。50°C 是警戒點，不是硬上限。'
+        : '只替 Pi 主機板散熱。PWM 輸出是設定讀回，不是風扇轉速；50°C 是自動全速／警戒點，不是硬上限。';
+      document.querySelectorAll('[data-fan-mode]').forEach(button => {
+        const selected = button.dataset.fanMode === mode;
+        button.disabled = actionBusy || !connected || legacyGpio || selected;
+        button.setAttribute('aria-pressed', String(selected));
+      });
+      fanSettingsCanSave = Boolean(connected && !legacyGpio);
+      fanSettingsLegacyGpio = Boolean(legacyGpio);
+      updateFanSettingsControls();
+      const warning = document.querySelector('#fan-warning');
+      const warningText = fan?.output_error
+        ? '風扇控制器連線異常'
+        : legacyGpio
+          ? '目前只有開／關控制；自動溫控與變速尚未部署'
+        : gpioOnOff && fan?.failsafe
+          ? 'CPU 溫度讀取失敗，風扇已切換為開啟保護'
+        : fan?.failsafe
+          ? 'CPU 溫度暫時讀不到，已切換全速保護'
+          : fan?.over_target
+            ? (gpioOnOff ? 'CPU 溫度已達警戒點；風扇已開啟' : 'CPU 溫度已達全速設定值')
+            : '';
+      warning.textContent = warningText;
+      warning.hidden = !warningText;
+    }
+    function render(data) {
+      const motorPowerOn = Boolean(data.gimbal.motor_power && data.gimbal.motor_power.enabled);
+      const health = data.gimbal.system_health || {};
+      addHealthSample(health);
+      const transport = data.gimbal.can_transport || {};
+      const transportLabel = {
+        ready: '正常',
+        degraded: '連線異常',
+        recovering: '重新連線中',
+        not_required: '待機',
+      }[transport.state] || '—';
+      const readiness = data.gimbal.readiness || {};
+      const motionHealth = data.gimbal.safety?.motion_health || {};
+      const readinessLabel = {
+        off: '關閉',
+        starting: '啟動中',
+        partial: '部分在線',
+        ready: '可控制',
+      }[readiness.state] || '—';
+      renderCamera(data.gimbal.camera || {});
+      renderObservability(data.gimbal.observability || {});
+      renderImu(data.gimbal.imu || null);
+      document.querySelector('#health-temperature').textContent = health.temperature_c == null ? '—' : `${health.temperature_c}°C`;
+      const currentWarnings = [health.undervoltage_now && '欠壓', health.throttled_now && '降頻'].filter(Boolean);
+      const pastWarnings = [health.undervoltage_ever && '欠壓', health.throttled_ever && '降頻'].filter(Boolean);
+      document.querySelector('#health-throttled').textContent = currentWarnings.length
+        ? `目前：${currentWarnings.join('、')}`
+        : pastWarnings.length ? `曾發生：${pastWarnings.join('、')}` : '正常';
+      const tailscaleState = String(health.tailscale_backend || '').toLowerCase();
+      const tailscaleLabel = {
+        running: '正常', stopped: '未連線', needslogin: '需登入', starting: '啟動中',
+        nostate: '未啟動', unavailable: '無法讀取',
+      }[tailscaleState] || (tailscaleState ? '異常' : '—');
+      document.querySelector('#health-tailscale').textContent = tailscaleLabel;
+      document.querySelector('#health-uptime').textContent = formatUptime(health.uptime_seconds);
+      const healthAge = formatFreshness(health.age_seconds);
+      document.querySelector('#health-warning').textContent = health.warnings?.length
+        ? `注意：${health.warnings.join('；')}／${healthAge}`
+        : `系統正常／${healthAge}`;
+      const powerState = document.querySelector('#motor-power-state');
+      powerState.textContent = motorPowerOn ? '開啟' : '關閉';
+      powerState.className = `status-pill ${motorPowerOn ? 'on' : 'off'}`;
+      document.querySelector('#can-transport-state').textContent = transportLabel;
+      document.querySelector('#motor-control-state').textContent = readinessLabel;
+      document.querySelector('#status-freshness').textContent = data.gimbal.status_refreshing
+        ? '更新中' : formatFreshness(data.gimbal.status_age_seconds);
+      renderFan(data.gimbal.fan || null, health.temperature_c);
+      const leases = data.gimbal.safety?.axes || {};
+      data.gimbal.axes.forEach(axis => renderAxis(
+        axis,
+        motorPowerOn,
+        motionHealth[String(axis.node_id)] || {},
+        leases[String(axis.node_id)] || {},
+        data.gimbal.status_age_seconds,
+      ));
+      document.querySelectorAll('[data-motor-power]').forEach(button => {
+        button.disabled = actionBusy;
+      });
+    }
+    let refreshInFlight = false;
+    async function refresh() {
+      if (refreshInFlight) return;
+      refreshInFlight = true;
+      try {
+        const [gimbalResult, fanResult] = await Promise.allSettled([
+          call('/api/status'),
+          call('/api/fan/status'),
+        ]);
+        const fan = fanResult.status === 'fulfilled' ? fanResult.value.fan : null;
+        if (gimbalResult.status === 'fulfilled') {
+          gimbalResult.value.gimbal.fan = fan;
+          render(gimbalResult.value);
+        } else {
+          console.error(gimbalResult.reason);
+          renderUnavailable();
+          renderFan(fan);
+          show('雲台狀態暫時無法更新');
+        }
+      }
+      finally { refreshInFlight = false; }
+    }
+    async function action(fn, successMessage = '完成') {
+      if (actionBusy) return;
+      actionBusy = true;
+      try {
+        await fn();
+        show(successMessage);
+      }
+      catch (error) {
+        console.error(error);
+        show('操作失敗，請再試一次');
+      }
+      finally {
+        actionBusy = false;
+        await refresh();
+      }
+    }
+    const speedState = new Map();
+    const SPEED_HEARTBEAT_MS = 500;
+    const SPEED_COMMAND_MIN_INTERVAL_MS = 50;
+    function stopSpeedHeartbeat(id) {
+      const state = speedState.get(id);
+      if (!state || !state.heartbeatTimer) return;
+      clearInterval(state.heartbeatTimer);
+      state.heartbeatTimer = null;
+    }
+    function startSpeedHeartbeat(id) {
+      const state = speedState.get(id);
+      if (!state || state.heartbeatTimer || Number(state.desired) === 0
+        || !state.leaseGeneration || !Number(state.leaseSpeed)) return;
+      state.heartbeatTimer = setInterval(() => {
+        if (Number(state.desired) === 0) {
+          stopSpeedHeartbeat(id);
+          return;
+        }
+        flushSpeed(id, true);
+      }, SPEED_HEARTBEAT_MS);
+    }
+    function scheduleSpeedFlush(id, urgent = false) {
+      const state = speedState.get(id);
+      if (!state || state.desired == null) return;
+      clearTimeout(state.timer);
+      const elapsed = state.lastCommandStartedAt == null
+        ? SPEED_COMMAND_MIN_INTERVAL_MS
+        : performance.now() - state.lastCommandStartedAt;
+      const delay = urgent ? 0 : Math.max(0, SPEED_COMMAND_MIN_INTERVAL_MS - elapsed);
+      state.timer = setTimeout(() => {
+        state.timer = null;
+        flushSpeed(id);
+      }, delay);
+    }
+    async function flushSpeed(id, heartbeat = false) {
+      const state = speedState.get(id);
+      if (!state || state.inFlight || state.desired == null) return;
+      const value = heartbeat ? state.leaseSpeed : state.desired;
+      if (value == null || (heartbeat && (!state.leaseGeneration || !Number(value)))) return;
+      state.inFlight = true;
+      if (!heartbeat) state.lastCommandStartedAt = performance.now();
+      const commandRevisionAtStart = state.commandRevision;
+      try {
+        const result = await call(heartbeat ? '/api/motor/speed/heartbeat' : '/api/motor/speed', {
+          method: 'POST', body: JSON.stringify({
+            node_id: id,
+            speed_rpm: value,
+            ...(heartbeat ? {lease_generation: state.leaseGeneration} : {})
+          })
+        }, 2500);
+        if (heartbeat) {
+          if (result.status === 'expired' && state.leaseSpeed === value) {
+            state.leaseGeneration = null;
+            state.leaseSpeed = null;
+            stopSpeedHeartbeat(id);
+            if (state.desired === value) {
+              const speedControl = axisCard(id)?.querySelector('[data-speed]');
+              if (speedControl) speedControl.value = '0';
+              sendSpeed(id, 0);
+              show('連線逾時，馬達已停止；重新操作速度滑桿可繼續');
+            }
+          } else if (result.status === 'stale' && state.leaseSpeed === value) {
+            state.leaseGeneration = null;
+            state.leaseSpeed = null;
+            stopSpeedHeartbeat(id);
+            if (state.desired === value) show('速度控制已被較新的操作取代；請重新操作滑桿');
+          } else if (result.status === 'blocked') {
+            state.leaseGeneration = null;
+            state.leaseSpeed = null;
+            stopSpeedHeartbeat(id);
+          } else if (result.lease_generation != null) {
+            state.leaseGeneration = result.lease_generation;
+          }
+        } else if (result.lease_generation != null) {
+          state.leaseGeneration = result.lease_generation;
+          state.leaseSpeed = value;
+        } else if (value === 0) {
+          state.leaseGeneration = null;
+          state.leaseSpeed = 0;
+        } else {
+          state.leaseGeneration = null;
+          state.leaseSpeed = null;
+          stopSpeedHeartbeat(id);
+        }
+        if (!heartbeat && state.commandRevision === commandRevisionAtStart && state.desired === value) {
+          state.lastCommandStatus = typeof result.command_transport === 'string'
+            && result.command_transport.startsWith('one_way_f6') ? 'sent'
+            : result.status === 'ok' ? 'accepted' : 'rejected';
+          state.commandSequence = finiteNumber(result.command_sequence);
+        }
+        state.lastClientRttMs = result._client_rtt_ms;
+        if (result.command_timing) state.lastCommandTiming = result.command_timing;
+        updateMotionTiming(id);
+        if ((!heartbeat || result.command_timing) && result.verification && result.verification !== 'verified') show('暫時取不到驅動器轉速回報，正在重試');
+      } catch (error) {
+        console.error(error);
+        if (!heartbeat && state.commandRevision === commandRevisionAtStart && state.desired === value) {
+          state.lastCommandStatus = 'unknown';
+        }
+        if (!heartbeat) show('速度控制暫時無回應，正在重試');
+      } finally {
+        state.inFlight = false;
+        if (state.desired !== value) {
+          scheduleSpeedFlush(id, Number(state.desired) === 0);
+        }
+      }
+      if (!heartbeat && Number(state.desired) !== 0) startSpeedHeartbeat(id);
+    }
+    function sendSpeed(id, value) {
+      const card = axisCard(id);
+      const rpm = sliderToRpm(value);
+      card.querySelector('[data-field="target"]').textContent = commandSpeedLabel(rpm);
+      const state = speedState.get(id) || {
+        desired: null, timer: null, inFlight: false, heartbeatTimer: null,
+        leaseGeneration: null, leaseSpeed: null, lastCommandStartedAt: null,
+      };
+      speedState.set(id, state);
+      state.desired = rpm;
+      state.lastCommandAt = Date.now();
+      state.commandRevision = (state.commandRevision || 0) + 1;
+      state.lastCommandStatus = 'sending';
+      if (state.desired === 0) {
+        state.leaseGeneration = null;
+        stopSpeedHeartbeat(id);
+      }
+      scheduleSpeedFlush(id, rpm === 0);
+      if (state.desired !== 0) startSpeedHeartbeat(id);
+    }
+    document.querySelectorAll('.axis').forEach(card => {
+      const id = Number(card.dataset.axis);
+      const speedControl = card.querySelector('[data-speed]');
+      let heldInput = null;
+      const releaseHeldInput = (kind, event) => {
+        if (!heldInput || heldInput.kind !== kind) return;
+        if (kind === 'pointer' && event?.pointerId !== heldInput.pointerId) return;
+        if (kind === 'keyboard' && event?.key !== heldInput.key) return;
+        heldInput = null;
+        speedControl.value = 0;
+        sendSpeed(id, 0);
+      };
+      const releaseAnyHeldInput = () => {
+        if (!heldInput) return;
+        heldInput = null;
+        speedControl.value = 0;
+        sendSpeed(id, 0);
+      };
+      speedControl.addEventListener('input', event => sendSpeed(id, event.target.value));
+      if (speedControl.hasAttribute('data-hold-to-run')) {
+        speedControl.addEventListener('pointerdown', event => {
+          if (event.button === 0) heldInput = {kind: 'pointer', pointerId: event.pointerId};
+        });
+        for (const eventName of ['pointerup', 'pointercancel']) {
+          window.addEventListener(eventName, event => releaseHeldInput('pointer', event), true);
+        }
+        speedControl.addEventListener('lostpointercapture', event => releaseHeldInput('pointer', event));
+        speedControl.addEventListener('keydown', event => {
+          if (['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) {
+            heldInput = {kind: 'keyboard', key: event.key};
+          }
+        });
+        window.addEventListener('keyup', event => releaseHeldInput('keyboard', event), true);
+        speedControl.addEventListener('blur', releaseAnyHeldInput);
+        window.addEventListener('blur', releaseAnyHeldInput);
+      }
+      card.querySelector('[data-stop]').addEventListener('click', () => {
+        speedControl.value = 0;
+        sendSpeed(id, 0);
+      });
+      card.querySelector('[data-zero]').addEventListener('click', () => action(() => call('/api/motor/zero', {
+        method: 'POST', body: JSON.stringify({node_id: id})
+      }), '已歸零'));
+      card.querySelector('[data-enable]').addEventListener('click', () => action(() => call('/api/motor/enable', {
+        method: 'POST', body: JSON.stringify({node_id: id, enabled: true})
+      }), '已鎖定'));
+      card.querySelector('[data-disable]').addEventListener('click', () => action(() => call('/api/motor/enable', {
+        method: 'POST', body: JSON.stringify({node_id: id, enabled: false})
+      }), '已放鬆'));
+    });
+    function emergencyStopAll() {
+      for (const id of [1, 2]) {
+        const speedControl = axisCard(id)?.querySelector('[data-speed]');
+        if (speedControl) speedControl.value = 0;
+        const state = speedState.get(id);
+        if (state) {
+          state.desired = 0;
+          clearTimeout(state.timer);
+          stopSpeedHeartbeat(id);
+        }
+        const body = new Blob([JSON.stringify({node_id: id, speed_rpm: 0})], {type: 'application/json'});
+        navigator.sendBeacon('/api/motor/speed', body);
+      }
+    }
+    window.addEventListener('pagehide', emergencyStopAll);
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'hidden') emergencyStopAll();
+    });
+    document.querySelectorAll('[data-motor-power]').forEach(button => button.addEventListener('click', () => {
+      const enabled = button.dataset.motorPower === 'true';
+      if (!enabled && !window.confirm('確定要關閉馬達電源嗎？')) return;
+      const body = {enabled};
+      if (!enabled) body.manual_confirmation = true;
+      action(() => call('/api/power/motor', {
+        method: 'POST', body: JSON.stringify(body)
+      }), enabled ? '電源已開啟' : '電源已關閉');
+    }));
+    document.querySelectorAll('[data-fan-mode]').forEach(button => button.addEventListener('click', () => {
+      const mode = button.dataset.fanMode;
+      action(() => call('/api/fan/mode', {
+        method: 'POST', body: JSON.stringify({mode})
+      }), `風扇已切換為${{auto: '自動', on: '全速', off: '關閉'}[mode]}`);
+    }));
+    FAN_SETTING_FIELDS.forEach(([selector]) => {
+      document.querySelector(selector).addEventListener('input', () => {
+        validateFanSettingsRelation();
+        fanSettingsSaveError = false;
+        fanSettingsSaved = false;
+        const current = currentFanSettings();
+        const reference = fanSettingsSubmissionInFlight || fanSettingsLatest;
+        fanSettingsDirty = !current || !reference || !fanSettingsMatch(current, reference);
+        if (!fanSettingsSubmissionInFlight && !fanSettingsDirty) {
+          fanSettingsBaseline = fanSettingsLatest;
+          fanSettingsConflict = false;
+          fanSettingsReadbackMismatch = false;
+        }
+        updateFanSettingsControls();
+      });
+    });
+    document.querySelector('#fan-restore-settings').addEventListener('click', () => {
+      if (!fanSettingsLatestRaw || fanSettingsSubmissionInFlight) return;
+      syncFanSettings(fanSettingsLatestRaw);
+      fanSettingsBaseline = fanSettingsLatest;
+      fanSettingsDirty = false;
+      fanSettingsConflict = false;
+      fanSettingsReadbackMismatch = false;
+      fanSettingsReadbackMissing = false;
+      fanSettingsSaveError = false;
+      fanSettingsSaved = false;
+      updateFanSettingsControls();
+    });
+    document.querySelector('#fan-save-settings').addEventListener('click', () => {
+      if (fanSettingsSaving || fanSettingsSubmissionInFlight) return;
+      const validation = fanSettingsValidation();
+      if (!validation.valid) {
+        updateFanSettingsControls();
+        show(validation.message);
+        return;
+      }
+      const settings = {...validation.settings};
+      fanSettingsSubmissionInFlight = settings;
+      fanSettingsSaving = true;
+      fanSettingsSaveError = false;
+      fanSettingsReadbackMismatch = false;
+      fanSettingsReadbackMissing = false;
+      fanSettingsSaved = false;
+      updateFanSettingsControls();
+      action(async () => {
+        try {
+          const response = await call('/api/fan/settings', {
+            method: 'POST', body: JSON.stringify(settings)
+          });
+          applyFanSettingsReadback(response, settings);
+        } catch (error) {
+          fanSettingsSubmissionInFlight = null;
+          fanSettingsSaveError = true;
+          const current = currentFanSettings();
+          if (current && fanSettingsLatest && fanSettingsMatch(current, fanSettingsLatest)) {
+            fanSettingsBaseline = fanSettingsLatest;
+            fanSettingsDirty = false;
+            fanSettingsConflict = false;
+            fanSettingsReadbackMismatch = false;
+            fanSettingsSaveError = false;
+          } else if (current && fanSettingsLatest) {
+            fanSettingsDirty = true;
+            fanSettingsConflict = Boolean(fanSettingsBaseline
+              && !fanSettingsMatch(fanSettingsLatest, fanSettingsBaseline));
+          }
+          throw error;
+        }
+      }, '風扇設定要求已送出').finally(() => {
+        fanSettingsSubmissionInFlight = null;
+        fanSettingsSaving = false;
+        updateFanSettingsControls();
+      });
+    });
+    document.querySelectorAll('[data-health-window]').forEach(button => button.addEventListener('click', () => {
+      setHealthWindow(Number(button.dataset.healthWindow));
+    }));
+    document.querySelector('#motion-trace-axis').addEventListener('change', refreshMotionTrace);
+    document.querySelector('#motion-trace-window').addEventListener('change', refreshMotionTrace);
+    document.querySelector('#motion-trace-details').addEventListener('toggle', refreshMotionTrace);
+    document.querySelector('.diagnostics').addEventListener('toggle', refreshMotionTrace);
+    setHealthWindow(healthWindowSeconds);
+    document.querySelector('#camera-toggle').addEventListener('click', async () => {
+      if (cameraBusy) return;
+      cameraBusy = true;
+      renderCamera({enabled: cameraEnabled, state: cameraEnabled ? 'stopping' : 'starting'});
+      document.querySelector('#camera-state').textContent = cameraEnabled ? '正在關閉…' : '正在開啟…';
+      try {
+        await call('/api/camera/power', {
+          method: 'POST', body: JSON.stringify({enabled: !cameraEnabled})
+        }, 20000);
+        await refresh();
+      } catch (error) {
+        console.error(error);
+        show('鏡頭操作失敗，請再試一次');
+      } finally {
+        cameraBusy = false;
+        await refresh();
+      }
+    });
+    refresh();
+    setInterval(refresh, 1500);
+    setInterval(refreshMotionTrace, 1000);
+  </script>
+</body>
+</html>

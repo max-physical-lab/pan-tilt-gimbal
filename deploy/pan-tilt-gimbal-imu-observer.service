@@ -1,0 +1,38 @@
+[Unit]
+Description=Non-actuating Pan-Tilt Gimbal IMU and encoder observer
+After=network-online.target tailscaled.service
+Wants=network-online.target
+ConditionPathExists=/dev/i2c-1
+
+[Service]
+Type=simple
+User=chenliangyu
+Group=chenliangyu
+SupplementaryGroups=i2c
+WorkingDirectory=/var/lib/pan-tilt-gimbal-imu-observer
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/usr/bin/python3 /usr/local/libexec/pan-tilt-gimbal-imu-observer.py --api-url http://100.99.30.38:8765/api/status --journal /var/lib/pan-tilt-gimbal-imu-observer/events.jsonl --runtime-dir /run/pan-tilt-gimbal-imu-observer --status-file /run/pan-tilt-gimbal-imu-observer/status.json
+Restart=on-failure
+RestartSec=3s
+TimeoutStopSec=12s
+RuntimeDirectory=pan-tilt-gimbal-imu-observer
+RuntimeDirectoryMode=0750
+StateDirectory=pan-tilt-gimbal-imu-observer
+StateDirectoryMode=0750
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+ProtectClock=true
+LockPersonality=true
+RestrictSUIDSGID=true
+DevicePolicy=closed
+DeviceAllow=/dev/i2c-1 rw
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+
+[Install]
+WantedBy=multi-user.target

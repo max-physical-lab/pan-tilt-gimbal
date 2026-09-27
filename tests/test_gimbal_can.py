@@ -1,0 +1,204 @@
+from __future__ import annotations
+
+import pytest
+
+from gimbalctl.gimbal_can import (
+    absolute_motion_command,
+    CanFrame,
+    CanProtocolError,
+    SlcanBus,
+    counts_for_degrees,
+    decode_encoder,
+    decode_angle_error,
+    decode_enable,
+    decode_multi_turn_encoder,
+    decode_raw_encoder,
+    decode_speed,
+    encode_slcan,
+    find_canable_channel,
+    mks_command,
+    parse_slcan,
+    relative_motion_command,
+    motor_enable_command,
+    set_can_id_command,
+    set_current_position_zero_command,
+    set_mode_command,
+    speed_command,
+)
+
+
+def test_canable_discovery_never_falls_back_to_generic_tty(monkeypatch) -> None:
+    monkeypatch.delenv("GIMBAL_CAN_CHANNEL", raising=False)
+    monkeypatch.setattr("gimbalctl.gimbal_can.os.path.exists", lambda path: path == "/dev/ttyACM0")
+    monkeypatch.setattr("gimbalctl.gimbal_can.glob.glob", lambda _pattern: [])
+
+    with pytest.raises(RuntimeError, match="refusing generic /dev/ttyACM0 fallback"):
+        find_canable_channel()
+
+
+def test_canable_discovery_honors_explicit_stable_channel(monkeypatch) -> None:
+    configured = "/dev/serial/by-id/usb-Openlight_Labs_CANable2-if00"
+    monkeypatch.setenv("GIMBAL_CAN_CHANNEL", configured)
+    monkeypatch.setattr("gimbalctl.gimbal_can.os.path.exists", lambda path: path == configured)
+
+    assert find_canable_channel() == configured
+
+
+def test_nonblocking_receive_retries_eagain(monkeypatch) -> None:
+    bus = SlcanBus(channel="/dev/fake")
+    bus._fd = 17
+    reads = iter(["eagain", b"t00123132\r"])
+
+    monkeypatch.setattr("gimbalctl.gimbal_can.select.select", lambda *_args: ([17], [], []))
+    def fake_read(*_args):
+        value = next(reads)
+        if value == "eagain":
+            raise BlockingIOError()
+        return value
+
+    monkeypatch.setattr("gimbalctl.gimbal_can.os.read", fake_read)
+
+    frame = bus.receive(timeout=0.05)
+
+    assert frame == CanFrame(0x001, bytes.fromhex("31 32"))
+
+
+def test_mks_checksum_and_encoder_request_match_manual_example() -> None:
+    assert mks_command(0x01, 0x31) == bytes.fromhex("31 32")
+    assert encode_slcan(CanFrame(0x01, bytes.fromhex("31 32"))) == b"t00123132\r"
+
+
+def test_parse_and_decode_encoder_addition_response() -> None:
+    frame = parse_slcan(b"t001831000000000B9BD8\r")
+    assert frame == CanFrame(0x01, bytes.fromhex("31 000000000B9B D8"))
+    assert decode_encoder(frame) == 0x0B9B
+
+
+def test_negative_encoder_response_is_signed() -> None:
+    frame = CanFrame(0x01, bytes.fromhex("31 FFFFFFFFFFD2 FF"))
+    assert decode_encoder(frame) == -0x2E
+
+
+def test_angle_error_response_is_decoded_in_encoder_units() -> None:
+    frame = CanFrame(0x01, bytes.fromhex("39 00 00 38 00 72"))
+    assert decode_angle_error(frame) == 0x3800
+
+
+def test_multi_turn_encoder_exposes_absolute_value_and_carry() -> None:
+    frame = CanFrame(0x01, bytes.fromhex("30 00000002 1234 79"))
+    assert decode_multi_turn_encoder(frame) == (2, 0x1234)
+
+
+def test_raw_encoder_and_speed_are_decoded_from_manual_formats() -> None:
+    raw = CanFrame(0x01, bytes.fromhex("35 000000000001 37"))
+    speed = CanFrame(0x01, bytes.fromhex("32 FFF6 28"))
+    assert decode_raw_encoder(raw) == 1
+    assert decode_speed(speed) == -10
+
+
+def test_speed_enable_and_zero_commands_match_checksum_rule() -> None:
+    assert speed_command(0x01, speed_rpm=0x140, acceleration=2).data == bytes.fromhex("F6 01 40 02 3A")
+    assert speed_command(0x01, speed_rpm=0x140, clockwise=True, acceleration=2).data == bytes.fromhex("F6 81 40 02 BA")
+    assert speed_command(0x01, speed_rpm=3000, acceleration=64).data == bytes.fromhex("F6 0B B8 40 FA")
+    assert motor_enable_command(0x01, enabled=True).data == bytes.fromhex("F3 01 F5")
+    assert set_current_position_zero_command(0x01).data == bytes.fromhex("92 93")
+
+
+def test_send_speed_is_one_way_and_does_not_wait_for_f6_ack(monkeypatch) -> None:
+    bus = SlcanBus(channel="/dev/fake")
+    bus._fd = 17
+    flushed: list[bool] = []
+    sent: list[CanFrame] = []
+    monkeypatch.setattr(bus, "_flush_input", lambda: flushed.append(True))
+    write_timeouts: list[float] = []
+    monkeypatch.setattr(bus, "send", lambda frame, *, timeout: (sent.append(frame), write_timeouts.append(timeout)))
+
+    bus.send_speed(0x01, speed_rpm=3000, acceleration=64)
+
+    assert flushed == [True]
+    assert sent == [CanFrame(0x01, bytes.fromhex("F6 0B B8 40 FA"))]
+    assert write_timeouts == [1.0]
+
+
+def test_send_absolute_position_is_one_way_and_does_not_wait_for_f5_ack(
+    monkeypatch,
+) -> None:
+    bus = SlcanBus(channel="/dev/fake")
+    bus._fd = 17
+    flushed: list[bool] = []
+    sent: list[CanFrame] = []
+    monkeypatch.setattr(bus, "_flush_input", lambda: flushed.append(True))
+    monkeypatch.setattr(bus, "send", lambda frame: sent.append(frame))
+
+    bus.send_absolute_position(
+        0x01, speed_rpm=600, acceleration=2, counts=-0x4000
+    )
+
+    assert flushed == [True]
+    assert sent == [CanFrame(0x01, bytes.fromhex("F5 02 58 02 FF C0 00 11"))]
+
+
+def test_enable_status_and_disable_command_match_manual() -> None:
+    enabled = CanFrame(0x01, bytes.fromhex("3A 01 3C"))
+    disabled = CanFrame(0x01, bytes.fromhex("3A 00 3B"))
+    assert decode_enable(enabled) is True
+    assert decode_enable(disabled) is False
+    assert motor_enable_command(0x01, enabled=False).data == bytes.fromhex("F3 00 F4")
+
+
+def test_relative_motion_command_is_signed_24_bit_and_checksummed() -> None:
+    frame = relative_motion_command(0x01, speed_rpm=600, acceleration=2, counts=0x4000)
+    assert frame.data == bytes.fromhex("F4 02 58 02 00 40 00 91")
+    negative = relative_motion_command(0x01, speed_rpm=600, acceleration=2, counts=-0x4000)
+    # The manual's worked negative example prints 0x09, but that does not
+    # satisfy its own checksum rule; the arithmetic checksum is 0x10.
+    assert negative.data == bytes.fromhex("F4 02 58 02 FF C0 00 10")
+
+
+def test_absolute_motion_command_encodes_positive_and_negative_targets() -> None:
+    positive = absolute_motion_command(
+        0x01, speed_rpm=600, acceleration=2, counts=0x4000
+    )
+    negative = absolute_motion_command(
+        0x01, speed_rpm=600, acceleration=2, counts=-0x4000
+    )
+
+    assert positive == CanFrame(0x01, bytes.fromhex("F5 02 58 02 00 40 00 92"))
+    assert negative == CanFrame(0x01, bytes.fromhex("F5 02 58 02 FF C0 00 11"))
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "message"),
+    [
+        ({"speed_rpm": 3001, "acceleration": 2, "counts": 0}, "speed_rpm"),
+        ({"speed_rpm": 1, "acceleration": 256, "counts": 0}, "acceleration"),
+        ({"speed_rpm": 1, "acceleration": 2, "counts": -(1 << 23)}, "counts"),
+        ({"speed_rpm": 1, "acceleration": 2, "counts": 1 << 23}, "counts"),
+    ],
+)
+def test_absolute_motion_command_rejects_out_of_range_values(
+    kwargs: dict[str, int], message: str
+) -> None:
+    with pytest.raises(ValueError, match=message):
+        absolute_motion_command(0x01, **kwargs)
+
+
+def test_set_id_is_a_builder_only() -> None:
+    frame = set_can_id_command(0x01, 0x02)
+    assert frame.arbitration_id == 0x01
+    assert frame.data == bytes.fromhex("8B 00 02 8E")
+
+
+def test_serial_closed_loop_mode_command() -> None:
+    frame = set_mode_command(0x01, mode=5)
+    assert frame.data == bytes.fromhex("82 05 88")
+
+
+def test_parser_rejects_bad_dlc() -> None:
+    with pytest.raises(CanProtocolError, match="DLC"):
+        parse_slcan("t001231\r")
+
+
+def test_counts_for_degrees() -> None:
+    assert counts_for_degrees(90) == 0x1000
+    assert counts_for_degrees(-1) == -46

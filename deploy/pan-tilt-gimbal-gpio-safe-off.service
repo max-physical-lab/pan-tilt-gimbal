@@ -1,0 +1,11 @@
+[Unit]
+Description=Set Pan-Tilt Gimbal motor GPIO17 to a safe off state
+Before=pan-tilt-gimbal-api.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/pan-tilt-gimbal-gpio-safe-off
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

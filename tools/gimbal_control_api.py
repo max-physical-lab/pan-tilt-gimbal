@@ -1,0 +1,3092 @@
+#!/usr/bin/env python3
+"""Pi-side control API for the two-axis SERVO42D gimbal and camera live view.
+
+The camera integration is intentionally only a live WebRTC service switch;
+there is no recording, retention, file listing, or download path here.
+"""
+
+from __future__ import annotations
+
+import argparse
+import copy
+import json
+import math
+import os
+import re
+import shutil
+import subprocess
+import sys
+import threading
+import time
+import uuid
+from collections import deque
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any, Callable
+from urllib.error import URLError
+from urllib.parse import parse_qs, urlparse
+from urllib.request import urlopen
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
+
+from gimbalctl.gimbal_can import (  # noqa: E402
+    DEFAULT_ENCODER_COUNTS_PER_REVOLUTION,
+    GimbalCanError,
+    SlcanBus,
+    find_canable_channel,
+)
+from gimbalctl.gpio import GpioError, GpioState, PinctrlLine  # noqa: E402
+from gimbalctl.gimbal_sweep_runtime import (  # noqa: E402
+    EXPERIMENT_SPEED_LEASE_SECONDS,
+    F6_ACCELERATION,
+    SineSweepRuntime,
+    SweepRuntimeError,
+)
+
+
+AXES = {
+    1: {"node_id": 1, "name": "Pan / 水平"},
+    2: {"node_id": 2, "name": "Tilt / 垂直"},
+}
+
+# Both installed SERVO42D axes are configured in SR_CLOSE, whose documented
+# command ceiling is 1500 RPM. Keep the API and panel within that active mode.
+# Non-zero motion still requires explicit motor power + CAN enable.
+# This is the drive command ceiling, not a claim that the attached mechanics
+# or load have been validated at this speed.
+MAX_SPEED_RPM = 1500
+SPEED_ACCELERATION = 64
+POWER_CUT_CAN_TIMEOUT = 0.25
+CAN_STATUS_TIMEOUT = 0.25
+CAN_COMMAND_TIMEOUT = 0.45
+SPEED_LEASE_SECONDS = 1.5
+SPEED_WATCHDOG_INTERVAL = 0.2
+MOTION_TRACE_SAMPLE_INTERVAL = 0.2
+MOTION_TRACE_STOP_TAIL_SECONDS = 2.5
+MOTION_TRACE_READ_ERROR_BACKOFF_SECONDS = 1.0
+MOTION_TRACE_MAX_SAMPLES = 16384
+# A status sweep is a best-effort observation, not proof that a motor stopped
+# responding. Require several consecutive full-sweep misses before the status
+# watchdog even considers a recovery action.
+STATUS_FAILSAFE_STREAK = 5
+CAN_RECOVERY_FAILURES = 3
+STATUS_LOCK_WAIT = 0.01
+# F6 is intentionally one-way. A separate 0x32 readback verifies the latest
+# value, but a single missed read must not cut a healthy physical supply.
+SPEED_VERIFY_ATTEMPTS = 2
+SPEED_VERIFY_FAILURE_LIMIT = 4
+SPEED_VERIFY_STALE_SECONDS = 3.0
+STOP_VERIFY_ATTEMPTS = 3
+# Physical LR7843 power is deliberately manual-only.  Automatic recovery may
+# stop/relax a drive and record an unresolved condition, but it must never
+# change GPIO17.  This is a policy constant so the contract is visible in
+# status payloads and can be asserted by tests.
+AUTOMATIC_MOTOR_POWER_CUT = False
+MANUAL_POWER_CUT_CONFIRMATION_FIELD = "manual_confirmation"
+# Current wiring: GPIO17 drives the LR7843 motor-supply switch.  The fan is
+# hardwired always-on and deliberately has no GPIO object or software switch.
+MOTOR_POWER_GPIO = 17
+GEAR_REDUCTION_RATIO = 6.0  # User-confirmed: motor turns 6x for one platform revolution.
+STATUS_REFRESH_INTERVAL = 0.8
+ENCODER_VELOCITY_WINDOW_SECONDS = 1.6
+ENCODER_VELOCITY_MIN_SPAN_SECONDS = 0.25
+ENCODER_VELOCITY_MAX_GAP_SECONDS = 2.5
+ENCODER_VELOCITY_MAX_SAMPLES = 8
+OFFLINE_AXIS_RETRY_INTERVAL = 5.0
+OFFLINE_AXIS_PROBE_TIMEOUT = 0.1
+SYSTEM_HEALTH_REFRESH_INTERVAL = 5.0
+CAMERA_SERVICE = "pan-tilt-gimbal-camera.service"
+CAMERA_STREAM_PATH = "/cam/"
+CAMERA_READY_URL = "http://127.0.0.1:8889/cam/"
+CAMERA_READY_TIMEOUT = 12.0
+CAMERA_READY_POLL_INTERVAL = 0.25
+EVENT_HISTORY_LIMIT = 256
+EVENT_STATUS_LIMIT = 16
+EVENT_JOURNAL_PATH = ROOT / "var" / "gimbal-events.jsonl"
+EVENT_JOURNAL_MAX_BYTES = 4 * 1024 * 1024
+IMU_OBSERVER_STATUS_PATH = Path("/run/pan-tilt-gimbal-imu-observer/status.json")
+IMU_OBSERVER_STATUS_MAX_BYTES = 32 * 1024
+IMU_OBSERVER_STATUS_STALE_SECONDS = 3.0
+IMU_EXPERIMENT_CAPTURE_REQUEST_PATH = Path("/run/pan-tilt-gimbal-imu-observer/experiment-capture-request.json")
+IMU_EXPERIMENT_CAPTURE_STATUS_PATH = Path("/run/pan-tilt-gimbal-imu-observer/experiment-capture-status.json")
+EXPERIMENT_DATA_ROOT = Path("/var/lib/pan-tilt-gimbal-imu-observer/experiments")
+EXPERIMENT_IO_LOCK_TIMEOUT = 0.020
+EXPERIMENT_CAN_WRITE_TIMEOUT = 0.020
+EXPERIMENT_CAN_READ_TIMEOUT = 0.020
+EXPERIMENT_CAPTURE_COMMAND_TIMEOUT = 3.0
+EXPERIMENT_CAPTURE_POLL_SECONDS = 0.010
+
+
+@dataclass
+class MotionHealth:
+    """Per-axis evidence for the latest speed stream command."""
+
+    command_sequence: int = 0
+    last_command_at: float = 0.0
+    last_command_sent_at: float = 0.0
+    last_requested_speed_rpm: int = 0
+    last_verified_speed_rpm: int | None = None
+    last_verified_at: float = 0.0
+    verification_failure_streak: int = 0
+    write_failure_streak: int = 0
+    verification_state: str = "idle"
+    last_error: str | None = None
+    last_command_latency_ms: float | None = None
+    last_bus_lock_wait_ms: float | None = None
+    last_can_write_ms: float | None = None
+    last_speed_readback_ms: float | None = None
+    command_timing_samples: deque[dict[str, Any]] = field(
+        default_factory=lambda: deque(maxlen=64), repr=False
+    )
+    last_request_id: str | None = None
+    last_client: str | None = None
+
+
+class EncoderVelocityEstimator:
+    """Estimate motor-axis speed from timestamped raw encoder positions.
+
+    The drive's 0x32 speed reply is integer RPM and loses resolution at low
+    speed. A short linear-regression window over 0x35 counts gives a finer
+    telemetry estimate without adding CAN traffic. This is display/diagnostic
+    telemetry only; it is not a hard-real-time feedback loop.
+    """
+
+    def __init__(
+        self,
+        *,
+        window_seconds: float = ENCODER_VELOCITY_WINDOW_SECONDS,
+        min_span_seconds: float = ENCODER_VELOCITY_MIN_SPAN_SECONDS,
+        max_gap_seconds: float = ENCODER_VELOCITY_MAX_GAP_SECONDS,
+        max_samples: int = ENCODER_VELOCITY_MAX_SAMPLES,
+    ) -> None:
+        if window_seconds <= 0 or min_span_seconds <= 0 or max_gap_seconds <= 0:
+            raise ValueError("encoder velocity time bounds must be positive")
+        if max_samples < 2:
+            raise ValueError("encoder velocity estimator needs at least two samples")
+        self.window_seconds = window_seconds
+        self.min_span_seconds = min_span_seconds
+        self.max_gap_seconds = max_gap_seconds
+        self._samples: deque[tuple[float, int]] = deque(maxlen=max_samples)
+
+    def reset(self) -> None:
+        self._samples.clear()
+
+    def update(self, observed_at: float, raw_counts: int) -> dict[str, Any]:
+        if not math.isfinite(observed_at):
+            raise ValueError("encoder sample time must be finite")
+        if self._samples:
+            previous_at = self._samples[-1][0]
+            if observed_at <= previous_at or observed_at - previous_at > self.max_gap_seconds:
+                self.reset()
+        self._samples.append((observed_at, int(raw_counts)))
+        cutoff = observed_at - self.window_seconds
+        while len(self._samples) > 2 and self._samples[1][0] < cutoff:
+            self._samples.popleft()
+
+        samples = list(self._samples)
+        span = samples[-1][0] - samples[0][0] if len(samples) > 1 else 0.0
+        if len(samples) < 2 or span < self.min_span_seconds:
+            return {
+                "state": "warming",
+                "sample_count": len(samples),
+                "window_seconds": round(span, 3),
+                "delta_counts": None,
+                "rpm": None,
+                "degrees_per_second": None,
+            }
+
+        mean_at = sum(sample[0] for sample in samples) / len(samples)
+        mean_counts = sum(sample[1] for sample in samples) / len(samples)
+        time_variance = sum((sample[0] - mean_at) ** 2 for sample in samples)
+        if time_variance <= 0:
+            self.reset()
+            return {
+                "state": "warming",
+                "sample_count": 0,
+                "window_seconds": 0.0,
+                "delta_counts": None,
+                "rpm": None,
+                "degrees_per_second": None,
+            }
+        counts_per_second = sum(
+            (sample[0] - mean_at) * (sample[1] - mean_counts)
+            for sample in samples
+        ) / time_variance
+        degrees_per_second = (
+            counts_per_second * 360.0 / DEFAULT_ENCODER_COUNTS_PER_REVOLUTION
+        )
+        rpm = counts_per_second * 60.0 / DEFAULT_ENCODER_COUNTS_PER_REVOLUTION
+        return {
+            "state": "valid",
+            "sample_count": len(samples),
+            "window_seconds": round(span, 3),
+            "delta_counts": samples[-1][1] - samples[0][1],
+            "rpm": round(rpm, 5),
+            "degrees_per_second": round(degrees_per_second, 4),
+        }
+
+
+class StatusBusy(RuntimeError):
+    """The CAN bus is reserved for an explicit control command."""
+
+
+def _command_text(command: list[str], *, timeout: float = 1.0) -> str | None:
+    try:
+        result = subprocess.run(
+            command,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if result.returncode != 0:
+        return None
+    return (result.stdout or "").strip()
+
+
+def _read_system_health() -> dict[str, Any]:
+    """Read cheap host-health signals without touching GPIO or CAN."""
+
+    payload: dict[str, Any] = {
+        "temperature_c": None,
+        "load_1m": None,
+        "load_5m": None,
+        "load_15m": None,
+        "uptime_seconds": None,
+        "throttled_raw": None,
+        "undervoltage_now": None,
+        "undervoltage_ever": None,
+        "throttled_now": None,
+        "throttled_ever": None,
+        "tailscale_backend": None,
+        "tailscale_ips": [],
+        "interfaces": {},
+        "warnings": [],
+    }
+    try:
+        payload["uptime_seconds"] = round(float(Path("/proc/uptime").read_text().split()[0]), 1)
+    except (OSError, IndexError, ValueError):
+        pass
+    try:
+        payload["load_1m"], payload["load_5m"], payload["load_15m"] = (
+            round(value, 2) for value in os.getloadavg()
+        )
+    except OSError:
+        pass
+
+    try:
+        milli_celsius = int(Path("/sys/class/thermal/thermal_zone0/temp").read_text())
+        payload["temperature_c"] = round(milli_celsius / 1000.0, 1)
+    except (OSError, ValueError):
+        vcgencmd = shutil.which("vcgencmd")
+        if vcgencmd:
+            match = re.search(r"([-+]?\d+(?:\.\d+)?)", _command_text([vcgencmd, "measure_temp"]) or "")
+            if match:
+                payload["temperature_c"] = float(match.group(1))
+
+    vcgencmd = shutil.which("vcgencmd")
+    if vcgencmd:
+        throttled = _command_text([vcgencmd, "get_throttled"])
+        match = re.search(r"0x([0-9a-fA-F]+)", throttled or "")
+        if match:
+            value = int(match.group(1), 16)
+            payload["throttled_raw"] = f"0x{value:x}"
+            payload["undervoltage_now"] = bool(value & 0x1)
+            payload["throttled_now"] = bool(value & 0x4)
+            payload["undervoltage_ever"] = bool(value & 0x10000)
+            payload["throttled_ever"] = bool(value & 0x40000)
+            if payload["undervoltage_now"] or payload["undervoltage_ever"]:
+                payload["warnings"].append("Pi 曾經或目前有欠壓")
+            if payload["throttled_now"] or payload["throttled_ever"]:
+                payload["warnings"].append("Pi 曾經或目前有降頻")
+
+    tailscale = _command_text(["/usr/bin/tailscale", "status", "--json"], timeout=1.5)
+    if tailscale:
+        try:
+            value = json.loads(tailscale)
+            payload["tailscale_backend"] = value.get("BackendState")
+            payload["tailscale_ips"] = value.get("TailscaleIPs", [])
+        except json.JSONDecodeError:
+            payload["tailscale_backend"] = "invalid-status"
+    else:
+        payload["tailscale_backend"] = "unavailable"
+        payload["warnings"].append("Tailscale 狀態無法讀取")
+
+    ip_command = shutil.which("ip")
+    ip_output = _command_text([ip_command, "-br", "addr"]) if ip_command else None
+    if ip_output:
+        for line in ip_output.splitlines():
+            fields = line.split(maxsplit=2)
+            if len(fields) >= 2:
+                payload["interfaces"][fields[0]] = {
+                    "state": fields[1],
+                    "addresses": fields[2].split() if len(fields) == 3 else [],
+                }
+    return payload
+
+
+def _read_imu_observer_status(
+    path: Path = IMU_OBSERVER_STATUS_PATH,
+    *,
+    now_monotonic: float | None = None,
+) -> dict[str, Any]:
+    """Expose the separate IMU observer's latest read-only sample safely.
+
+    Both Pi services run as chenliangyu; the observer owns I2C and atomically
+    publishes a small mode-0600 status file. The API only reads it and never
+    opens I2C or changes sensor configuration.
+    """
+
+    try:
+        raw = path.read_bytes()
+        if len(raw) > IMU_OBSERVER_STATUS_MAX_BYTES:
+            raise ValueError("observer status exceeds size limit")
+        source = json.loads(raw)
+    except FileNotFoundError:
+        return {"state": "unavailable", "fresh": False, "error": "status_file_missing"}
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+        return {
+            "state": "unavailable",
+            "fresh": False,
+            "error": f"status_file_unreadable:{type(exc).__name__}",
+        }
+
+    if not isinstance(source, dict):
+        return {"state": "unavailable", "fresh": False, "error": "status_payload_invalid"}
+
+    try:
+        status_monotonic = float(source["status_monotonic"])
+    except (KeyError, TypeError, ValueError):
+        return {"state": "unavailable", "fresh": False, "error": "status_timestamp_missing"}
+
+    now = time.monotonic() if now_monotonic is None else now_monotonic
+    status_age = max(0.0, now - status_monotonic)
+    state = source.get("state") if isinstance(source.get("state"), str) else "unknown"
+    fresh = state == "sampling_52hz" and status_age <= IMU_OBSERVER_STATUS_STALE_SECONDS
+    latest = source.get("latest")
+    if not isinstance(latest, dict):
+        latest = None
+    raw_sample_age = source.get("sample_age_seconds")
+    sample_age = (
+        max(0.0, float(raw_sample_age))
+        if isinstance(raw_sample_age, (int, float)) and math.isfinite(raw_sample_age)
+        else None
+    )
+    return {
+        "state": state,
+        "fresh": fresh,
+        "imu_data_fresh": fresh and source.get("imu_data_fresh") is True,
+        "gyro_data_fresh": fresh and source.get("gyro_data_fresh") is True,
+        "accel_data_fresh": fresh and source.get("accel_data_fresh") is True,
+        "status_age_seconds": round(status_age, 3),
+        "sample_age_seconds": sample_age,
+        "baseline_valid": source.get("baseline_valid") is True,
+        "yaw_reference_confidence": source.get("yaw_reference_confidence"),
+        "latest_classification": source.get("latest_classification"),
+        "latest": latest,
+        **({"error": source["error"]} if isinstance(source.get("error"), str) else {}),
+    }
+
+
+class ApiState:
+    def __init__(self, *, channel: str | None = None) -> None:
+        self.channel = channel
+        self.io_lock = threading.Lock()
+        self._bus: SlcanBus | None = None
+        self._transport_lock = threading.Lock()
+        self._can_transport_state = "not_required"
+        self._can_last_success_at = 0.0
+        self._can_last_error: str | None = None
+        self._can_failure_streak = 0
+        self._can_reopen_count = 0
+        self._speed_generation = {node_id: 0 for node_id in AXES}
+        self._speed_generation_lock = threading.Lock()
+        self._control_priority = threading.Event()
+        self._speed_lease_until = {node_id: 0.0 for node_id in AXES}
+        self._speed_lease_speed = {node_id: 0 for node_id in AXES}
+        self._speed_heartbeat_at = {node_id: 0.0 for node_id in AXES}
+        self._motion_sample_until = {node_id: 0.0 for node_id in AXES}
+        self._speed_last_command_at = {node_id: 0.0 for node_id in AXES}
+        self._can_enabled_cache: dict[int, bool | None] = {node_id: None for node_id in AXES}
+        self._axis_status_lock = threading.Lock()
+        self._axis_status_cache: dict[int, dict[str, Any]] = {}
+        self._axis_retry_after = {node_id: 0.0 for node_id in AXES}
+        self._encoder_velocity_estimators = {
+            node_id: EncoderVelocityEstimator() for node_id in AXES
+        }
+        self._motion_health_lock = threading.Lock()
+        self._motion_health = {node_id: MotionHealth() for node_id in AXES}
+        self._motion_trace_lock = threading.Lock()
+        self._motion_trace: deque[dict[str, Any]] = deque(maxlen=MOTION_TRACE_MAX_SAMPLES)
+        self._motion_trace_dropped = 0
+        self._motion_trace_previous: dict[int, tuple[float, int]] = {}
+        self._motion_trace_retry_after = {node_id: 0.0 for node_id in AXES}
+        self._motion_trace_session_id = f"{os.getpid()}-{time.time_ns():x}"
+        self._motion_trace_started_at = time.monotonic()
+        self._motion_trace_sequence = 0
+        self._motion_trace_metrics = {"encoder_samples": 0, "busy_skips": 0, "read_errors": 0}
+        self.motor_power = PinctrlLine(MOTOR_POWER_GPIO, active_high=True)
+        self._event_lock = threading.Lock()
+        self._event_sequence = 0
+        self._event_history: deque[dict[str, Any]] = deque(maxlen=EVENT_HISTORY_LIMIT)
+        self._last_power_transition: dict[str, Any] | None = None
+        self._event_journal_path = Path(
+            os.environ.get("Pan-Tilt Gimbal_EVENT_JOURNAL", str(EVENT_JOURNAL_PATH))
+        )
+        self._load_persistent_events()
+        self._status_lock = threading.Lock()
+        self._status_wakeup = threading.Event()
+        self._status_stop = threading.Event()
+        self._status_updated_at = 0.0
+        self._status_failure_streak = 0
+        self._health_lock = threading.Lock()
+        self._health_stop = threading.Event()
+        self._system_health_payload = _read_system_health()
+        self._system_health_updated_at = time.monotonic()
+        self._motor_command_gate = threading.RLock()
+        self._experiment_lock = threading.RLock()
+        self._experiment_session_id: str | None = None
+        self.experiment_runtime = SineSweepRuntime(
+            experiment_root=EXPERIMENT_DATA_ROOT,
+            preflight=self._experiment_preflight,
+            monitor=self._experiment_monitor,
+            read_encoder=self._experiment_read_encoder,
+            send_speed=self._experiment_send_speed,
+            renew_lease=self._experiment_renew_lease,
+            set_active=self._experiment_set_active,
+            imu_capture=self._experiment_imu_capture,
+        )
+        self._status_payload = self._initial_status()
+        self._record_event(
+            "service_started",
+            source="service",
+            reason="api_process_started",
+        )
+        self._safety_stop = threading.Event()
+        self._motion_trace_stop = threading.Event()
+        self._motion_trace_wakeup = threading.Event()
+        self._motion_trace_thread = threading.Thread(
+            target=self._motion_trace_loop,
+            name="gimbal-motion-trace",
+            daemon=True,
+        )
+        self._safety_thread = threading.Thread(
+            target=self._safety_loop,
+            name="gimbal-safety-watchdog",
+            daemon=True,
+        )
+        self._status_thread = threading.Thread(
+            target=self._status_loop,
+            name="gimbal-status",
+            daemon=True,
+        )
+        self._health_thread = threading.Thread(
+            target=self._health_loop,
+            name="system-health",
+            daemon=True,
+        )
+        # Startup recovery can publish a stop-tail trace; initialize its
+        # synchronization primitives and worker handles before invoking it.
+        self._safe_stop_on_start()
+        self._safety_thread.start()
+        self._motion_trace_thread.start()
+        self._status_thread.start()
+        self._health_thread.start()
+        self._status_wakeup.set()
+
+    def open_bus(self) -> SlcanBus:
+        return SlcanBus(self.channel or find_canable_channel())
+
+    def _experiment_set_active(self, session_id: str | None) -> None:
+        # The gate serializes ownership changes against each complete manual
+        # motor command, not merely against a preceding state snapshot.
+        with self._motor_command_gate, self._experiment_lock:
+            if session_id is None:
+                self._experiment_session_id = None
+                with self._speed_generation_lock:
+                    self._speed_lease_until[1] = 0.0
+                    self._speed_lease_speed[1] = 0
+                    self._speed_last_command_at[1] = 0.0
+                    self._motion_sample_until[1] = 0.0
+                self._control_priority.clear()
+                return
+            if self._experiment_session_id not in {None, session_id}:
+                raise SweepRuntimeError("another Pan experiment already owns the CAN control channel")
+            self._experiment_session_id = session_id
+            self._control_priority.set()
+
+    def dispatch_motor_command(
+        self,
+        path: str,
+        node_id: int,
+        command: Callable[[], dict[str, Any]],
+        *,
+        speed_rpm: int | None = None,
+    ) -> tuple[HTTPStatus, dict[str, Any]]:
+        """Atomically arbitrate manual CAN commands against the Pan sweep."""
+
+        with self._motor_command_gate:
+            with self._experiment_lock:
+                active = self._experiment_session_id is not None
+            if not active:
+                return HTTPStatus.OK, command()
+            pan_stop = node_id == 1 and (
+                path == "/api/motor/stop"
+                or (path == "/api/motor/speed" and speed_rpm == 0)
+            )
+            if pan_stop:
+                result = self.experiment_runtime.cancel()
+                return HTTPStatus.ACCEPTED, {
+                    "status": "cancelling_experiment",
+                    "experiment": result,
+                }
+            # A stop for the other axis remains a valid safety command; the
+            # Pan trajectory owns all other motion/configuration commands.
+            tilt_stop = node_id == 2 and (
+                path == "/api/motor/stop"
+                or (path == "/api/motor/speed" and speed_rpm == 0)
+            )
+            if tilt_stop:
+                return HTTPStatus.OK, command()
+            return HTTPStatus.CONFLICT, {
+                "status": "error",
+                "message": "Pan is reserved by the active experiment; cancel it before another CAN control command",
+            }
+
+    def _assert_experiment_owner(self, session_id: str) -> None:
+        with self._experiment_lock:
+            if not session_id or self._experiment_session_id != session_id:
+                raise SweepRuntimeError("experiment no longer owns the Pan control channel")
+
+    def _experiment_monitor(self) -> dict[str, Any]:
+        power = self.motor_power.read()
+        imu = _read_imu_observer_status()
+        health = self.system_health_snapshot()
+        return {
+            "motor_power_enabled": power.logical_on,
+            "imu_state": imu.get("state"),
+            "imu_sample_age_seconds": imu.get("sample_age_seconds"),
+            "health_age_seconds": health.get("age_seconds"),
+            "undervoltage_now": health.get("undervoltage_now"),
+            "throttled_now": health.get("throttled_now"),
+            "temperature_c": health.get("temperature_c"),
+        }
+
+    def _experiment_preflight(self) -> dict[str, Any]:
+        state = self._experiment_monitor()
+        if state["motor_power_enabled"] is not True:
+            return {**state, "pan_online": False, "pan_can_enabled": False}
+        if not self.io_lock.acquire(timeout=CAN_COMMAND_TIMEOUT):
+            return {**state, "pan_online": False, "pan_can_enabled": False, "error": "CAN control lock busy"}
+        try:
+            with self.bus_session() as bus:
+                enabled = bus.read_enable(1, timeout=EXPERIMENT_CAN_READ_TIMEOUT)
+                coordinate = bus.read_encoder(1, timeout=EXPERIMENT_CAN_READ_TIMEOUT)
+                speed = bus.read_speed(1, timeout=EXPERIMENT_CAN_READ_TIMEOUT)
+                self._can_enabled_cache[1] = enabled
+                return {
+                    **state,
+                    "pan_online": True,
+                    "pan_can_enabled": enabled,
+                    "pan_speed_rpm": speed.rpm,
+                    "pan_zero_relative_platform_degrees": (
+                        coordinate.axis * 360.0
+                        / DEFAULT_ENCODER_COUNTS_PER_REVOLUTION
+                        / GEAR_REDUCTION_RATIO
+                    ),
+                    "pan_coordinate_counts": coordinate.axis,
+                    "status_observed_at_utc": datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
+                }
+        except (GimbalCanError, OSError, TimeoutError) as exc:
+            return {
+                **state,
+                "pan_online": False,
+                "pan_can_enabled": False,
+                "error": f"{type(exc).__name__}: {exc}",
+            }
+        finally:
+            self.io_lock.release()
+
+    def _experiment_read_encoder(self, session_id: str, include_raw: bool = True) -> dict[str, Any]:
+        self._assert_experiment_owner(session_id)
+        if not self.motor_power.read().logical_on:
+            raise SweepRuntimeError("GPIO17 motor power went off during the experiment")
+        if not self.io_lock.acquire(timeout=EXPERIMENT_IO_LOCK_TIMEOUT):
+            raise TimeoutError("Pan encoder could not acquire the CAN channel within 20 ms")
+        started_ns = time.monotonic_ns()
+        try:
+            self._assert_experiment_owner(session_id)
+            if not self.motor_power.read().logical_on:
+                raise SweepRuntimeError("GPIO17 motor power went off during the experiment")
+            with self.bus_session() as bus:
+                coordinate = bus.read_encoder(1, timeout=EXPERIMENT_CAN_READ_TIMEOUT)
+                coordinate_received_ns = time.monotonic_ns()
+                speed = bus.read_speed(1, timeout=EXPERIMENT_CAN_READ_TIMEOUT)
+                speed_received_ns = time.monotonic_ns()
+                raw_counts = None
+                if include_raw:
+                    raw_counts = bus.read_raw_encoder(1, timeout=EXPERIMENT_CAN_READ_TIMEOUT).axis
+            observed_monotonic_ns = time.monotonic_ns()
+            coordinate_counts = int(coordinate.axis)
+            result = {
+                "observed_at_utc": datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
+                "observed_monotonic_ns": observed_monotonic_ns,
+                "coordinate_received_monotonic_ns": coordinate_received_ns,
+                "speed_received_monotonic_ns": speed_received_ns,
+                "read_duration_ms": (observed_monotonic_ns - started_ns) / 1e6,
+                "node_id": 1,
+                "coordinate_counts": coordinate_counts,
+                "coordinate_motor_degrees": coordinate_counts * 360.0 / DEFAULT_ENCODER_COUNTS_PER_REVOLUTION,
+                "zero_relative_platform_degrees": (
+                    coordinate_counts * 360.0
+                    / DEFAULT_ENCODER_COUNTS_PER_REVOLUTION
+                    / GEAR_REDUCTION_RATIO
+                ),
+                "speed_rpm": int(speed.rpm),
+            }
+            if include_raw:
+                result["raw_encoder_counts_0x35"] = int(raw_counts)
+                result["include_raw"] = True
+            self._mark_can_success()
+            return result
+        finally:
+            self.io_lock.release()
+
+    def _experiment_send_speed(self, session_id: str, speed_rpm: int, acceleration: int) -> dict[str, Any]:
+        self._assert_experiment_owner(session_id)
+        if isinstance(speed_rpm, bool) or not isinstance(speed_rpm, int) or abs(speed_rpm) > MAX_SPEED_RPM:
+            raise ValueError(f"experiment speed must be an integer within ±{MAX_SPEED_RPM} RPM")
+        if isinstance(acceleration, bool) or not isinstance(acceleration, int) or not 1 <= acceleration <= 255:
+            raise ValueError("experiment acceleration must be an integer from 1 to 255")
+        if not self.motor_power.read().logical_on:
+            raise SweepRuntimeError("GPIO17 motor power went off during the experiment")
+        if not self.io_lock.acquire(timeout=EXPERIMENT_IO_LOCK_TIMEOUT):
+            raise TimeoutError("CAN control channel busy for more than 20 ms")
+        started_ns = time.monotonic_ns()
+        try:
+            self._assert_experiment_owner(session_id)
+            if not self.motor_power.read().logical_on:
+                raise SweepRuntimeError("GPIO17 motor power went off during the experiment")
+            with self.bus_session() as bus:
+                bus.send_speed(
+                    1,
+                    speed_rpm=abs(speed_rpm),
+                    clockwise=speed_rpm < 0,
+                    acceleration=acceleration,
+                    write_timeout=EXPERIMENT_CAN_WRITE_TIMEOUT,
+                )
+            self._mark_can_success()
+            return {"write_done_monotonic_ns": time.monotonic_ns(), "write_duration_ms": (time.monotonic_ns() - started_ns) / 1e6}
+        except (GimbalCanError, OSError, TimeoutError) as exc:
+            self._mark_can_failure(f"{type(exc).__name__}: {exc}")
+            raise
+        finally:
+            self.io_lock.release()
+
+    def _experiment_renew_lease(self, session_id: str, speed_rpm: int | None) -> None:
+        self._assert_experiment_owner(session_id)
+        now = time.monotonic()
+        with self._speed_generation_lock:
+            self._speed_last_command_at[1] = now
+            self._speed_lease_speed[1] = int(speed_rpm or 0)
+            self._speed_lease_until[1] = (
+                now + EXPERIMENT_SPEED_LEASE_SECONDS if speed_rpm is not None else 0.0
+            )
+            self._motion_sample_until[1] = 0.0
+
+    def _experiment_imu_capture(
+        self,
+        action: str,
+        run_id: str,
+        session_id: str,
+        metadata: dict[str, Any],
+    ) -> dict[str, Any]:
+        self._assert_experiment_owner(session_id)
+        if action not in {"start", "stop"}:
+            raise ValueError("IMU capture action must be start or stop")
+        request_id = str(uuid.uuid4())
+        request = {
+            "request_id": request_id,
+            "action": action,
+            "run_id": run_id,
+            "session_id": session_id,
+            "metadata": metadata,
+        }
+        request_path = IMU_EXPERIMENT_CAPTURE_REQUEST_PATH
+        request_path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = request_path.with_name(f".{request_path.name}.{request_id}.tmp")
+        temporary.write_text(json.dumps(request, ensure_ascii=False, sort_keys=True) + "\n", encoding="utf-8")
+        temporary.replace(request_path)
+        expected_state = "capturing" if action == "start" else "complete"
+        deadline = time.monotonic() + EXPERIMENT_CAPTURE_COMMAND_TIMEOUT
+        while time.monotonic() < deadline:
+            try:
+                status = json.loads(IMU_EXPERIMENT_CAPTURE_STATUS_PATH.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                status = None
+            if isinstance(status, dict) and status.get("request_id") == request_id:
+                if status.get("state") == "error":
+                    raise SweepRuntimeError(f"IMU observer rejected capture request: {status.get('error')}")
+                if status.get("state") == expected_state and status.get("run_id") == run_id:
+                    return status
+            time.sleep(EXPERIMENT_CAPTURE_POLL_SECONDS)
+        raise SweepRuntimeError(
+            f"IMU observer did not acknowledge {action} capture for run {run_id} within {EXPERIMENT_CAPTURE_COMMAND_TIMEOUT}s"
+        )
+
+    @contextmanager
+    def bus_session(self):
+        """Keep one SLCAN session alive and recover it after transport errors.
+
+        Opening the CANable for every HTTP request resets the adapter and
+        makes a slider feel like a sequence of unrelated cold starts.  The
+        Pi owns one serialized bus session instead; ``io_lock`` remains the
+        single writer/reader gate and this context only handles lifecycle.
+        """
+
+        if self._bus is None:
+            bus = self.open_bus()
+            bus.__enter__()
+            self._bus = bus
+        try:
+            yield self._bus
+        except OSError:
+            self._drop_bus()
+            raise
+
+    def _drop_bus(self) -> None:
+        bus, self._bus = self._bus, None
+        if bus is not None:
+            bus.close()
+            with self._transport_lock:
+                self._can_reopen_count += 1
+                self._can_transport_state = "recovering"
+
+    def _can_transport_payload(self) -> dict[str, Any]:
+        now = time.monotonic()
+        with self._transport_lock:
+            channel = getattr(self, "channel", None) or os.environ.get("GIMBAL_CAN_CHANNEL") or "auto"
+            resolved_channel = None
+            if channel != "auto":
+                try:
+                    resolved_channel = os.path.realpath(channel)
+                except OSError:
+                    resolved_channel = None
+            return {
+                "state": self._can_transport_state,
+                "failure_streak": self._can_failure_streak,
+                "last_success_age_seconds": (
+                    None
+                    if not self._can_last_success_at
+                    else round(max(0.0, now - self._can_last_success_at), 3)
+                ),
+                "last_error": self._can_last_error,
+                "reopen_count": self._can_reopen_count,
+                "channel": channel,
+                "resolved_channel": resolved_channel,
+                "exclusive_claimed": bool(
+                    getattr(self, "_bus", None)
+                    and getattr(self._bus, "exclusive_claimed", False)
+                ),
+            }
+
+    def _record_event(
+        self,
+        event: str,
+        *,
+        source: str,
+        reason: str,
+        details: dict[str, Any] | None = None,
+        gpio: GpioState | None = None,
+        power_transition: bool = False,
+    ) -> dict[str, Any]:
+        """Record a causal event in memory and in the systemd journal.
+
+        The GPIO state is sampled after the operation whenever possible. This
+        deliberately records the command's observed result, not merely the
+        desired state, so a post-mortem can distinguish a requested cut from
+        a failed GPIO operation.
+        """
+
+        if gpio is None:
+            try:
+                motor_power = getattr(self, "motor_power", None)
+                if motor_power is not None:
+                    gpio = motor_power.read()
+            except GpioError as exc:
+                details = {
+                    **(details or {}),
+                    "gpio_read_error": f"{type(exc).__name__}: {exc}",
+                }
+        with self._event_lock:
+            self._event_sequence += 1
+            record: dict[str, Any] = {
+                "sequence": self._event_sequence,
+                "timestamp": datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
+                "monotonic": round(time.monotonic(), 6),
+                "event": event,
+                "source": source,
+                "reason": reason,
+                "details": copy.deepcopy(details or {}),
+            }
+            if gpio is not None:
+                record["gpio17"] = _gpio_payload(gpio)
+            self._event_history.append(record)
+            if power_transition:
+                self._last_power_transition = copy.deepcopy(record)
+        self._persist_event(record)
+        print(f"[gimbal-event] {json.dumps(record, ensure_ascii=False, sort_keys=True)}", file=sys.stderr, flush=True)
+        return record
+
+    def _load_persistent_events(self) -> None:
+        """Restore the post-mortem ring after an API restart."""
+
+        try:
+            raw = self._event_journal_path.read_bytes()
+        except OSError:
+            return
+        if len(raw) > EVENT_JOURNAL_MAX_BYTES:
+            raw = raw[-EVENT_JOURNAL_MAX_BYTES:]
+        for line in raw.splitlines():
+            try:
+                record = json.loads(line.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                continue
+            if not isinstance(record, dict) or not isinstance(record.get("sequence"), int):
+                continue
+            self._event_history.append(record)
+            self._event_sequence = max(self._event_sequence, record["sequence"])
+            if record.get("event") in {
+                "motor_power_on",
+                "motor_power_off",
+                "motor_power_cut",
+                "motor_power_change_failed",
+                "motor_power_cut_failed",
+            }:
+                self._last_power_transition = copy.deepcopy(record)
+
+    def _persist_event(self, record: dict[str, Any]) -> None:
+        journal_path = getattr(self, "_event_journal_path", None)
+        if journal_path is None:
+            return
+        try:
+            journal_path.parent.mkdir(parents=True, exist_ok=True)
+            with journal_path.open("a", encoding="utf-8") as handle:
+                handle.write(json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n")
+            if journal_path.stat().st_size <= EVENT_JOURNAL_MAX_BYTES:
+                return
+            records = journal_path.read_text(encoding="utf-8").splitlines()
+            keep = records[-EVENT_HISTORY_LIMIT:]
+            temporary = journal_path.with_suffix(".jsonl.tmp")
+            temporary.write_text("\n".join(keep) + "\n", encoding="utf-8")
+            temporary.replace(journal_path)
+        except OSError as exc:
+            # Event persistence must never break motion control. The systemd
+            # journal and stderr still receive the record below.
+            print(
+                f"[gimbal-event] persistent journal unavailable: {type(exc).__name__}: {exc}",
+                file=sys.stderr,
+                flush=True,
+            )
+
+    def observability_snapshot(self) -> dict[str, Any]:
+        with self._event_lock:
+            return {
+                "event_sequence": self._event_sequence,
+                "last_power_transition": copy.deepcopy(self._last_power_transition),
+                "recent_events": copy.deepcopy(list(self._event_history)[-EVENT_STATUS_LIMIT:]),
+                "journal": "systemd journal + persistent JSONL + in-memory ring buffer",
+                "journal_path": str(getattr(self, "_event_journal_path", "unconfigured")),
+            }
+
+    def events_snapshot(self, limit: int = EVENT_STATUS_LIMIT) -> dict[str, Any]:
+        safe_limit = max(1, min(EVENT_HISTORY_LIMIT, int(limit)))
+        with self._event_lock:
+            return {
+                "event_sequence": self._event_sequence,
+                "events": copy.deepcopy(list(self._event_history)[-safe_limit:]),
+            }
+
+    def _mark_can_success(self) -> None:
+        changed = False
+        with self._transport_lock:
+            changed = self._can_transport_state != "ready"
+            self._can_transport_state = "ready"
+            self._can_last_success_at = time.monotonic()
+            self._can_last_error = None
+            self._can_failure_streak = 0
+        if changed:
+            self._record_event(
+                "can_transport_ready",
+                source="transport",
+                reason="axis_response_observed",
+            )
+
+    def _mark_can_failure(self, error: str) -> None:
+        changed = False
+        failure_streak = 0
+        with self._transport_lock:
+            changed = self._can_transport_state != "degraded"
+            self._can_transport_state = "degraded"
+            self._can_last_error = error
+            self._can_failure_streak += 1
+            failure_streak = self._can_failure_streak
+        if changed:
+            self._record_event(
+                "can_transport_degraded",
+                source="transport",
+                reason="no_confirmed_axis_response",
+                details={"error": error, "failure_streak": failure_streak},
+            )
+
+    def _mark_can_not_required(self) -> None:
+        changed = False
+        with self._transport_lock:
+            changed = self._can_transport_state != "not_required"
+            self._can_transport_state = "not_required"
+            self._can_last_error = None
+            self._can_failure_streak = 0
+        if changed:
+            self._record_event(
+                "can_transport_not_required",
+                source="transport",
+                reason="motor_power_off",
+            )
+
+    def _refresh_can_enabled(self, node_id: int) -> bool | None:
+        """Synchronously refresh one enable bit before rejecting motion.
+
+        The background telemetry sweep is intentionally best-effort.  A
+        single missed read must not be treated as proof that an enabled motor
+        became unsafe.  Give the explicit motion command one authoritative
+        readback chance before applying the command guard.
+        """
+
+        try:
+            with self.io_lock:
+                with self.bus_session() as bus:
+                    readback = bus.read_enable(node_id, timeout=CAN_STATUS_TIMEOUT)
+        except (GimbalCanError, OSError) as exc:
+            self._mark_can_failure(f"{type(exc).__name__}: {exc}")
+            return None
+        with self._speed_generation_lock:
+            self._can_enabled_cache[node_id] = readback
+        with self._axis_status_lock:
+            self._axis_retry_after[node_id] = 0.0
+        self._mark_can_success()
+        return readback
+
+    def _recycle_bus_if_needed(self, payload: dict[str, Any]) -> None:
+        axes = payload.get("axes", [])
+        if not payload.get("motor_power", {}).get("enabled"):
+            return
+        if any(axis.get("online") for axis in axes):
+            return
+        if any(axis.get("collision") for axis in axes):
+            return
+        with self._transport_lock:
+            should_recycle = self._can_failure_streak >= CAN_RECOVERY_FAILURES
+        if not should_recycle:
+            return
+        with self.io_lock:
+            self._drop_bus()
+        with self._transport_lock:
+            self._can_transport_state = "recovering"
+            self._can_failure_streak = 0
+
+    def _claim_speed(self, node_id: int) -> int:
+        with self._speed_generation_lock:
+            self._speed_generation[node_id] += 1
+            return self._speed_generation[node_id]
+
+    def _speed_is_current(self, node_id: int, generation: int) -> bool:
+        with self._speed_generation_lock:
+            return self._speed_generation[node_id] == generation
+
+    def _set_speed_lease(self, node_id: int, speed_rpm: int) -> None:
+        now = time.monotonic()
+        with self._speed_generation_lock:
+            self._speed_last_command_at[node_id] = now
+            self._speed_lease_speed[node_id] = speed_rpm
+            self._speed_lease_until[node_id] = (
+                now + SPEED_LEASE_SECONDS if speed_rpm else 0.0
+            )
+            if speed_rpm:
+                self._motion_sample_until[node_id] = (
+                    now + SPEED_LEASE_SECONDS + MOTION_TRACE_STOP_TAIL_SECONDS
+                )
+        self._motion_trace_wakeup.set()
+
+    def _clear_speed_leases(self, *, stop_trace: bool = False) -> None:
+        with self._speed_generation_lock:
+            for node_id in AXES:
+                self._speed_lease_until[node_id] = 0.0
+                self._speed_lease_speed[node_id] = 0
+                self._speed_last_command_at[node_id] = 0.0
+                if stop_trace:
+                    self._motion_sample_until[node_id] = 0.0
+        if stop_trace:
+            self._motion_trace_wakeup.set()
+
+    def _active_speed_nodes(self, now: float | None = None) -> list[int]:
+        now = time.monotonic() if now is None else now
+        with self._speed_generation_lock:
+            return [
+                node_id
+                for node_id in AXES
+                if self._speed_lease_until[node_id] > now
+            ]
+
+    def _speed_safety_payload(self, now: float | None = None) -> dict[str, Any]:
+        now = time.monotonic() if now is None else now
+        with self._speed_generation_lock:
+            axes = {
+                str(node_id): {
+                    "active": self._speed_lease_until[node_id] > now,
+                    "remaining_seconds": round(
+                        max(0.0, self._speed_lease_until[node_id] - now), 3
+                    ),
+                    "last_command_age_seconds": (
+                        None
+                        if not self._speed_last_command_at[node_id]
+                        else round(max(0.0, now - self._speed_last_command_at[node_id]), 3)
+                    ),
+                }
+                for node_id in AXES
+            }
+        return {
+            "speed_lease_seconds": SPEED_LEASE_SECONDS,
+            "watchdog": "armed",
+            "physical_power_cut_policy": "manual_only",
+            "automatic_motor_power_cut": AUTOMATIC_MOTOR_POWER_CUT,
+            "manual_power_cut_confirmation_required": True,
+            "status_failure_streak": self._status_failure_streak,
+            "axes": axes,
+            "motion_health": self._motion_health_payload(now),
+        }
+
+    def _motion_health_payload(self, now: float | None = None) -> dict[str, Any]:
+        now = time.monotonic() if now is None else now
+        with self._motion_health_lock:
+            return {
+                str(node_id): {
+                    "command_sequence": health.command_sequence,
+                    "last_requested_speed_rpm": health.last_requested_speed_rpm,
+                    "last_verified_speed_rpm": health.last_verified_speed_rpm,
+                    "verification_state": health.verification_state,
+                    "verification_failure_streak": health.verification_failure_streak,
+                    "write_failure_streak": health.write_failure_streak,
+                    "last_error": health.last_error,
+                    "last_command_age_seconds": (
+                        None
+                        if not health.last_command_at
+                        else round(max(0.0, now - health.last_command_at), 3)
+                    ),
+                    "last_verified_age_seconds": (
+                        None
+                        if not health.last_verified_at
+                        else round(max(0.0, now - health.last_verified_at), 3)
+                    ),
+                    "last_command_latency_ms": health.last_command_latency_ms,
+                    "command_timing": self._command_timing_summary(health),
+                    "last_request_id": health.last_request_id,
+                    "last_client": health.last_client,
+                }
+                for node_id, health in self._motion_health.items()
+            }
+
+    @staticmethod
+    def _command_timing_summary(health: MotionHealth) -> dict[str, Any]:
+        samples = list(health.command_timing_samples)
+        return {
+            "last_bus_lock_wait_ms": health.last_bus_lock_wait_ms,
+            "last_can_write_ms": health.last_can_write_ms,
+            "last_speed_readback_ms": health.last_speed_readback_ms,
+            "recent_sample_count": len(samples),
+            "recent_max_total_ms": max((sample["total_ms"] for sample in samples), default=None),
+            "recent_max_bus_lock_wait_ms": max(
+                (sample["bus_lock_wait_ms"] for sample in samples if sample["bus_lock_wait_ms"] is not None),
+                default=None,
+            ),
+            "recent_slow_or_unverified_count": sum(
+                not sample["verified"] or sample["total_ms"] >= 100.0 for sample in samples
+            ),
+        }
+
+    def _record_command_timing(
+        self,
+        node_id: int,
+        *,
+        total_ms: float,
+        bus_lock_wait_ms: float | None,
+        can_write_ms: float | None,
+        speed_readback_ms: float | None,
+        verified: bool,
+    ) -> dict[str, Any]:
+        sample = {
+            "total_ms": round(total_ms, 1),
+            "bus_lock_wait_ms": None if bus_lock_wait_ms is None else round(bus_lock_wait_ms, 1),
+            "can_write_ms": None if can_write_ms is None else round(can_write_ms, 1),
+            "speed_readback_ms": None if speed_readback_ms is None else round(speed_readback_ms, 1),
+            "verified": verified,
+        }
+        with self._motion_health_lock:
+            health = self._motion_health[node_id]
+            health.last_command_latency_ms = sample["total_ms"]
+            health.last_bus_lock_wait_ms = sample["bus_lock_wait_ms"]
+            health.last_can_write_ms = sample["can_write_ms"]
+            health.last_speed_readback_ms = sample["speed_readback_ms"]
+            health.command_timing_samples.append(sample)
+        if total_ms >= 100.0 or (bus_lock_wait_ms is not None and bus_lock_wait_ms >= 80.0):
+            self._record_event(
+                "speed_command_slow",
+                source="control_timing",
+                reason="speed_command_path_exceeded_100ms",
+                details={"node_id": node_id, **sample},
+            )
+        return sample
+
+    def _append_motion_trace(self, sample: dict[str, Any]) -> None:
+        with self._motion_trace_lock:
+            self._motion_trace_sequence += 1
+            sample["trace_sequence"] = self._motion_trace_sequence
+            sample["session_id"] = self._motion_trace_session_id
+            if len(self._motion_trace) == self._motion_trace.maxlen:
+                self._motion_trace_dropped += 1
+            self._motion_trace.append(sample)
+
+    def _record_speed_command_trace(
+        self,
+        node_id: int,
+        speed_rpm: int,
+        result: dict[str, Any],
+        *,
+        request_id: str | None,
+        client: str | None,
+        started_at: float,
+        error: str | None = None,
+    ) -> None:
+        now = time.monotonic()
+        timing = result.get("command_timing")
+        sent_at = result.get("command_sent_monotonic")
+        event_at = sent_at if isinstance(sent_at, (int, float)) else now
+        self._append_motion_trace(
+            {
+                "kind": "command",
+                "timestamp": datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
+                "monotonic": round(event_at, 6),
+                "request_monotonic": round(started_at, 6),
+                "command_sent_monotonic": sent_at,
+                "response_monotonic": round(now, 6),
+                "command_transmitted": sent_at is not None,
+                "node_id": node_id,
+                "target_rpm": speed_rpm,
+                "target_platform_degrees_per_second": speed_rpm * 6.0 / GEAR_REDUCTION_RATIO,
+                "driver_rpm": result.get("speed_readback_rpm"),
+                "driver_platform_degrees_per_second": (
+                    None
+                    if result.get("speed_readback_rpm") is None
+                    else result["speed_readback_rpm"] * 6.0 / GEAR_REDUCTION_RATIO
+                ),
+                "command_sequence": result.get("command_sequence"),
+                "request_id": request_id,
+                "client": client,
+                "status": result.get("status", "error" if error else "unknown"),
+                "verification": result.get("verification"),
+                "command_transport": result.get("command_transport"),
+                "latency_ms": round((now - started_at) * 1000.0, 1),
+                "command_timing": copy.deepcopy(timing) if isinstance(timing, dict) else None,
+                "error": error or result.get("error"),
+            }
+        )
+
+    def _motion_trace_targets(self, now: float) -> list[tuple[int, int, bool, float | None]]:
+        targets: list[tuple[int, int, bool, float | None]] = []
+        with self._motion_trace_lock:
+            retry_after = dict(self._motion_trace_retry_after)
+        with self._speed_generation_lock:
+            for node_id in AXES:
+                remaining = self._speed_lease_until[node_id] - now
+                active = remaining > 0
+                if (active or self._motion_sample_until[node_id] > now) and now >= retry_after[node_id]:
+                    targets.append(
+                        (
+                            node_id,
+                            self._speed_lease_speed[node_id] if active else 0,
+                            active,
+                            round(remaining, 3) if active else 0.0,
+                        )
+                    )
+        return targets
+
+    def _sample_motion_encoder(
+        self,
+        node_id: int,
+        target_rpm: int,
+        lease_active: bool,
+        lease_remaining: float | None,
+    ) -> None:
+        started_at = time.monotonic()
+        if self._control_priority.is_set() or not self.io_lock.acquire(blocking=False):
+            with self._motion_trace_lock:
+                self._motion_trace_metrics["busy_skips"] += 1
+            self._append_motion_trace(
+                {
+                    "kind": "encoder",
+                    "timestamp": datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
+                    "monotonic": round(started_at, 6),
+                    "node_id": node_id,
+                    "target_rpm": target_rpm,
+                    "target_platform_degrees_per_second": target_rpm * 6.0 / GEAR_REDUCTION_RATIO,
+                    "lease_active": lease_active,
+                    "lease_remaining_seconds": lease_remaining,
+                    "status": "skipped_control_busy",
+                }
+            )
+            return
+
+        raw_counts: int | None = None
+        error: str | None = None
+        try:
+            if self._control_priority.is_set():
+                status = "skipped_control_busy"
+            else:
+                with self.bus_session() as bus:
+                    reading = bus.read_raw_encoder(node_id, timeout=CAN_STATUS_TIMEOUT)
+                raw_counts = int(reading.axis)
+                status = "ok"
+        except (GimbalCanError, OSError) as exc:
+            status = "read_error"
+            error = f"{type(exc).__name__}: {exc}"
+        finally:
+            self.io_lock.release()
+
+        observed_at = time.monotonic()
+        elapsed_ms = round((observed_at - started_at) * 1000.0, 1)
+        encoder_rpm: float | None = None
+        delta_counts: int | None = None
+        sample_gap_ms: float | None = None
+        if raw_counts is not None:
+            with self._motion_trace_lock:
+                self._motion_trace_retry_after[node_id] = 0.0
+            previous = self._motion_trace_previous.get(node_id)
+            self._motion_trace_previous[node_id] = (observed_at, raw_counts)
+            if previous is not None:
+                previous_at, previous_counts = previous
+                span = observed_at - previous_at
+                sample_gap_ms = round(span * 1000.0, 1)
+                if 0 < span <= 1.0:
+                    delta_counts = raw_counts - previous_counts
+                    encoder_rpm = round(
+                        delta_counts * 60.0 / DEFAULT_ENCODER_COUNTS_PER_REVOLUTION / span,
+                        3,
+                    )
+            with self._motion_trace_lock:
+                self._motion_trace_metrics["encoder_samples"] += 1
+        elif status == "read_error":
+            with self._motion_trace_lock:
+                self._motion_trace_metrics["read_errors"] += 1
+                self._motion_trace_retry_after[node_id] = (
+                    observed_at + MOTION_TRACE_READ_ERROR_BACKOFF_SECONDS
+                )
+        else:
+            with self._motion_trace_lock:
+                self._motion_trace_metrics["busy_skips"] += 1
+
+        self._append_motion_trace(
+            {
+                "kind": "encoder",
+                "timestamp": datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
+                "monotonic": round(observed_at, 6),
+                "node_id": node_id,
+                "target_rpm": target_rpm,
+                "target_platform_degrees_per_second": target_rpm * 6.0 / GEAR_REDUCTION_RATIO,
+                "lease_active": lease_active,
+                "lease_remaining_seconds": lease_remaining,
+                "status": status,
+                "encoder_counts": raw_counts,
+                "encoder_delta_counts": delta_counts,
+                "encoder_rpm": encoder_rpm,
+                "platform_degrees_per_second": (
+                    None
+                    if encoder_rpm is None
+                    else encoder_rpm * 6.0 / GEAR_REDUCTION_RATIO
+                ),
+                "sample_gap_ms": sample_gap_ms,
+                "read_ms": elapsed_ms,
+                "error": error,
+            }
+        )
+
+    def _motion_trace_loop(self) -> None:
+        while not self._motion_trace_stop.is_set():
+            self._motion_trace_wakeup.clear()
+            with self._experiment_lock:
+                experiment_active = self._experiment_session_id is not None
+            if experiment_active:
+                self._motion_trace_wakeup.wait(MOTION_TRACE_SAMPLE_INTERVAL)
+                continue
+            started_at = time.monotonic()
+            targets = self._motion_trace_targets(started_at)
+            if not targets:
+                self._motion_trace_wakeup.wait(1.0)
+                continue
+            for node_id, target_rpm, lease_active, lease_remaining in targets:
+                self._sample_motion_encoder(node_id, target_rpm, lease_active, lease_remaining)
+            elapsed = time.monotonic() - started_at
+            self._motion_trace_wakeup.wait(max(0.0, MOTION_TRACE_SAMPLE_INTERVAL - elapsed))
+
+    def motion_trace_snapshot(self, *, limit: int = 512, node_id: int | None = None) -> dict[str, Any]:
+        safe_limit = max(1, min(4096, int(limit)))
+        if node_id is not None:
+            _validate_axis(node_id)
+        with self._motion_trace_lock:
+            samples = [
+                copy.deepcopy(sample)
+                for sample in self._motion_trace
+                if node_id is None or sample.get("node_id") == node_id
+            ][-safe_limit:]
+            metrics = dict(self._motion_trace_metrics)
+            dropped = self._motion_trace_dropped
+            retained = len(self._motion_trace)
+        return {
+            "samples": samples,
+            "sample_interval_ms": round(MOTION_TRACE_SAMPLE_INTERVAL * 1000),
+            "capacity": MOTION_TRACE_MAX_SAMPLES,
+            "retained": retained,
+            "dropped": dropped,
+            "metrics": metrics,
+            "session_id": self._motion_trace_session_id,
+            "latest_sequence": self._motion_trace_sequence,
+            "session_age_seconds": round(time.monotonic() - self._motion_trace_started_at, 1),
+            "server_monotonic": round(time.monotonic(), 6),
+            "server_timestamp": datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
+            "storage": "RAM only; sampled during motion and stop tail; no SD writes",
+        }
+
+    def _begin_speed_command(
+        self,
+        node_id: int,
+        speed_rpm: int,
+        *,
+        request_id: str | None = None,
+        client: str | None = None,
+    ) -> tuple[int, float]:
+        started_at = time.monotonic()
+        with self._motion_health_lock:
+            health = self._motion_health[node_id]
+            health.command_sequence += 1
+            health.last_command_at = started_at
+            health.last_requested_speed_rpm = speed_rpm
+            health.verification_state = "sending"
+            health.last_error = None
+            health.last_request_id = request_id
+            health.last_client = client
+            return health.command_sequence, started_at
+
+    def _record_speed_sent(
+        self,
+        node_id: int,
+        *,
+        command_sequence: int,
+        started_at: float,
+    ) -> float:
+        with self._motion_health_lock:
+            health = self._motion_health[node_id]
+            if health.command_sequence != command_sequence:
+                return time.monotonic()
+            now = time.monotonic()
+            health.last_command_sent_at = now
+            health.last_command_latency_ms = round((now - started_at) * 1000.0, 1)
+            health.write_failure_streak = 0
+            health.verification_state = "pending"
+            return now
+
+    def _record_speed_failure(
+        self,
+        node_id: int,
+        *,
+        command_sequence: int,
+        error: str,
+        phase: str,
+        requested_speed_rpm: int,
+        request_id: str | None = None,
+        client: str | None = None,
+    ) -> tuple[int, int]:
+        with self._motion_health_lock:
+            health = self._motion_health[node_id]
+            if phase == "command_write":
+                health.write_failure_streak += 1
+                streak = health.write_failure_streak
+            else:
+                health.verification_failure_streak += 1
+                streak = health.verification_failure_streak
+            health.verification_state = "unverified"
+            health.last_error = error
+            write_streak = health.write_failure_streak
+            verify_streak = health.verification_failure_streak
+        self._record_event(
+            "speed_command_unverified",
+            source="command_guard",
+            reason=f"speed_{phase}_failed",
+            details={
+                "node_id": node_id,
+                "command_sequence": command_sequence,
+                "requested_speed_rpm": requested_speed_rpm,
+                "failure_phase": phase,
+                "failure_streak": streak,
+                "write_failure_streak": write_streak,
+                "verification_failure_streak": verify_streak,
+                "error": error,
+                "escalated_stop_threshold": SPEED_VERIFY_FAILURE_LIMIT,
+                "request_id": request_id,
+                "client": client,
+            },
+        )
+        return write_streak, verify_streak
+
+    def _record_speed_verified(
+        self,
+        node_id: int,
+        *,
+        command_sequence: int,
+        requested_speed_rpm: int,
+        readback_rpm: int,
+        started_at: float,
+        verification_attempts: int,
+    ) -> None:
+        with self._motion_health_lock:
+            health = self._motion_health[node_id]
+            recovered = health.verification_state == "unverified"
+            previous_failure_streak = health.verification_failure_streak
+            health.last_verified_speed_rpm = readback_rpm
+            health.last_verified_at = time.monotonic()
+            health.verification_failure_streak = 0
+            health.write_failure_streak = 0
+            health.verification_state = "verified"
+            health.last_error = None
+            health.last_command_latency_ms = round(
+                (health.last_verified_at - started_at) * 1000.0, 1
+            )
+        if recovered:
+            self._record_event(
+                "speed_command_recovered",
+                source="transport",
+                reason="speed_readback_restored",
+                details={
+                    "node_id": node_id,
+                    "command_sequence": command_sequence,
+                    "requested_speed_rpm": requested_speed_rpm,
+                    "speed_readback_rpm": readback_rpm,
+                    "verification_attempts": verification_attempts,
+                    "previous_failure_streak": previous_failure_streak,
+                },
+            )
+
+    def _motion_requires_escalated_stop(self, node_id: int) -> bool:
+        now = time.monotonic()
+        with self._motion_health_lock:
+            health = self._motion_health[node_id]
+            if health.write_failure_streak >= SPEED_VERIFY_FAILURE_LIMIT:
+                return True
+            if health.verification_failure_streak < SPEED_VERIFY_FAILURE_LIMIT:
+                return False
+            if not health.last_verified_at:
+                return True
+            return now - health.last_verified_at >= SPEED_VERIFY_STALE_SECONDS
+
+    @staticmethod
+    def _read_speed_with_retries(bus: SlcanBus, node_id: int) -> tuple[Any, int]:
+        last_error: GimbalCanError | OSError | None = None
+        for attempt in range(1, SPEED_VERIFY_ATTEMPTS + 1):
+            try:
+                return bus.read_speed(node_id, timeout=CAN_STATUS_TIMEOUT), attempt
+            except (GimbalCanError, OSError) as exc:
+                last_error = exc
+        assert last_error is not None
+        raise last_error
+
+    @contextmanager
+    def _control_command(self):
+        """Give explicit motion commands priority over background telemetry."""
+
+        self._control_priority.set()
+        try:
+            yield
+        finally:
+            self._control_priority.clear()
+
+    def _motion_evidence_is_stale(self, node_ids: set[int]) -> bool:
+        now = time.monotonic()
+        with self._motion_health_lock:
+            for node_id in node_ids:
+                health = self._motion_health[node_id]
+                if health.verification_failure_streak < SPEED_VERIFY_FAILURE_LIMIT:
+                    return False
+                if health.last_verified_at and now - health.last_verified_at < SPEED_VERIFY_STALE_SECONDS:
+                    return False
+        return bool(node_ids)
+
+    def _stop_nodes_and_verify(self, node_ids: list[int]) -> tuple[bool, dict[str, Any]]:
+        """Stop nodes with one-way F6 and verify zero through independent 0x32 reads.
+
+        The reference ESP32 implementation deliberately does not wait for an
+        F6 ACK: the response uses the same CAN ID and can collide with the
+        next speed frame.  The old Pi watchdog used the ACK path for a stop,
+        which turned a harmless missing ACK into a physical power cut.
+        """
+
+        last_error: str | None = None
+        experiment_lock = getattr(self, "_experiment_lock", None)
+        if experiment_lock is None:
+            experiment_active = bool(getattr(self, "_experiment_session_id", None))
+        else:
+            with experiment_lock:
+                experiment_active = bool(getattr(self, "_experiment_session_id", None))
+        stop_acceleration = F6_ACCELERATION if experiment_active and 1 in node_ids else SPEED_ACCELERATION
+        for attempt in range(1, STOP_VERIFY_ATTEMPTS + 1):
+            try:
+                with self.io_lock:
+                    with self.bus_session() as bus:
+                        for node_id in node_ids:
+                            bus.send_speed(
+                                node_id,
+                                speed_rpm=0,
+                                clockwise=False,
+                                acceleration=stop_acceleration,
+                            )
+                        readbacks = {
+                            node_id: self._read_speed_with_retries(bus, node_id)[0]
+                            for node_id in node_ids
+                        }
+                nonzero = {
+                    node_id: reading.rpm
+                    for node_id, reading in readbacks.items()
+                    if reading.rpm != 0
+                }
+                if not nonzero:
+                    for node_id in node_ids:
+                        self._set_speed_lease(node_id, 0)
+                        with self._motion_health_lock:
+                            health = self._motion_health[node_id]
+                            health.last_verified_speed_rpm = 0
+                            health.last_verified_at = time.monotonic()
+                            health.verification_failure_streak = 0
+                            health.write_failure_streak = 0
+                            health.verification_state = "stopped_verified"
+                            health.last_error = None
+                    self._mark_can_success()
+                    return True, {"attempts": attempt, "readbacks_rpm": {str(k): v.rpm for k, v in readbacks.items()}}
+                last_error = f"nonzero speed readback: {nonzero}"
+            except (GimbalCanError, OSError) as exc:
+                last_error = f"{type(exc).__name__}: {exc}"
+            if attempt < STOP_VERIFY_ATTEMPTS:
+                time.sleep(0.03)
+        return False, {"attempts": STOP_VERIFY_ATTEMPTS, "error": last_error or "stop verification failed"}
+
+    def _stop_and_hold_power(
+        self,
+        node_ids: list[int],
+        *,
+        source: str,
+        reason: str,
+        details: dict[str, Any],
+    ) -> tuple[bool, dict[str, Any]]:
+        """Try a verified CAN stop and never change GPIO17 automatically.
+
+        A failed CAN stop is intentionally left visible as an unresolved
+        condition.  The operator may then choose the explicit manual GPIO17
+        power cut.  Keeping this decision out of the watchdog/command paths is
+        the central protection against another surprise motor power loss.
+        """
+
+        stopped, stop_details = self._stop_nodes_and_verify(node_ids)
+        combined = {**details, "stop_recovery": stop_details}
+        if stopped:
+            self._record_event(
+                "motion_safety_stop_confirmed",
+                source=source,
+                reason=f"{reason}_stop_verified",
+                details=combined,
+            )
+            return True, combined
+        self._clear_speed_leases()
+        unresolved = {
+            **combined,
+            "physical_power_cut": "manual_only",
+            "automatic_motor_power_cut": AUTOMATIC_MOTOR_POWER_CUT,
+            "manual_action": "POST /api/power/motor with enabled=false and manual_confirmation=true",
+        }
+        self._record_event(
+            "motion_safety_stop_unconfirmed",
+            source=source,
+            reason=f"{reason}_stop_unconfirmed_power_kept_on",
+            details=unresolved,
+        )
+        return False, combined
+
+    def _safety_loop(self) -> None:
+        """Expire lost leases and try CAN stop without cutting GPIO17."""
+
+        while not self._safety_stop.wait(SPEED_WATCHDOG_INTERVAL):
+            now = time.monotonic()
+            with self._speed_generation_lock:
+                expired = [
+                    node_id
+                    for node_id in AXES
+                    if self._speed_lease_until[node_id]
+                    and self._speed_lease_until[node_id] <= now
+                ]
+            try:
+                motor_power_on = self.motor_power.read().logical_on
+            except GpioError as exc:
+                self._clear_speed_leases()
+                self._record_event(
+                    "motor_power_observation_failed",
+                    source="safety_watchdog",
+                    reason="gpio_read_failed_power_unchanged",
+                    details={"error": f"{type(exc).__name__}: {exc}"},
+                )
+                continue
+            if not expired or not motor_power_on:
+                continue
+            self._record_event(
+                "speed_lease_expired",
+                source="safety_watchdog",
+                reason="browser_or_api_heartbeat_missing",
+                details={"expired_nodes": expired},
+            )
+            self._stop_and_hold_power(
+                expired,
+                source="safety_watchdog",
+                reason="speed_lease_expired",
+                details={"expired_nodes": expired},
+            )
+
+    def _observe_status_health(self, payload: dict[str, Any]) -> None:
+        """Attempt CAN recovery after repeated silence; keep GPIO17 unchanged."""
+
+        active_nodes = set(self._active_speed_nodes())
+        if not payload.get("motor_power", {}).get("enabled") or not active_nodes:
+            self._status_failure_streak = 0
+            return
+        offline_active = {
+            int(axis["node_id"])
+            for axis in payload.get("axes", [])
+            if not axis.get("online") and int(axis["node_id"]) in active_nodes
+        }
+        if offline_active == active_nodes:
+            self._status_failure_streak += 1
+        else:
+            self._status_failure_streak = 0
+        if self._status_failure_streak >= STATUS_FAILSAFE_STREAK and self._motion_evidence_is_stale(active_nodes):
+            self._stop_and_hold_power(
+                sorted(active_nodes),
+                source="safety_watchdog",
+                reason="status_watchdog_all_axes_offline_and_motion_stale",
+                details={
+                    "active_nodes": sorted(active_nodes),
+                    "failure_streak": self._status_failure_streak,
+                },
+            )
+            self._status_failure_streak = 0
+        elif self._status_failure_streak >= STATUS_FAILSAFE_STREAK:
+            self._record_event(
+                "status_watchdog_deferred",
+                source="safety_watchdog",
+                reason="status_missed_but_motion_readback_not_stale",
+                details={
+                    "active_nodes": sorted(active_nodes),
+                    "failure_streak": self._status_failure_streak,
+                },
+            )
+            self._status_failure_streak = 0
+
+    def _update_can_transport_health(self, payload: dict[str, Any]) -> None:
+        if not payload.get("motor_power", {}).get("enabled"):
+            self._mark_can_not_required()
+            return
+        axes = payload.get("axes", [])
+        if any(axis.get("online") for axis in axes):
+            self._mark_can_success()
+            return
+        collisions = [axis.get("error") for axis in axes if axis.get("collision")]
+        detail = collisions[0] if collisions else "no CAN axis responded"
+        self._mark_can_failure(str(detail))
+
+    def _safe_stop_on_start(self) -> None:
+        """Never inherit a motion command across an API restart."""
+
+        self._clear_speed_leases()
+        if not self.motor_power.read().logical_on:
+            return
+        can_safe, stop_details = self._stop_nodes_and_verify(list(AXES))
+        try:
+            with self.io_lock:
+                with self.bus_session() as bus:
+                    for node_id in AXES:
+                        try:
+                            disable_statuses = bus.enable(
+                                node_id,
+                                enabled=False,
+                                timeout=POWER_CUT_CAN_TIMEOUT,
+                            )
+                            can_safe = can_safe and bool(disable_statuses)
+                        except GimbalCanError:
+                            can_safe = False
+        except (GimbalCanError, OSError):
+            can_safe = False
+        if not can_safe:
+            self._clear_speed_leases()
+            self._record_event(
+                "startup_motion_state_unconfirmed",
+                source="startup_guard",
+                reason="api_restart_can_stop_not_confirmed_power_unchanged",
+                details={
+                    "stop_details": stop_details,
+                    "physical_power_cut": "manual_only",
+                    "automatic_motor_power_cut": AUTOMATIC_MOTOR_POWER_CUT,
+                },
+            )
+
+    def _initial_status(self) -> dict[str, Any]:
+        motor_power = self.motor_power.read()
+        fan = _fan_payload()
+        if motor_power.logical_on:
+            axes = [_loading_axis(node_id, metadata) for node_id, metadata in AXES.items()]
+        else:
+            axes = [_power_off_axis(node_id, metadata) for node_id, metadata in AXES.items()]
+        motor_power_payload = _gpio_payload(motor_power)
+        return {
+            "channel": self.channel or "auto",
+            "max_speed_rpm": MAX_SPEED_RPM,
+            "motor_power": motor_power_payload,
+            "fan": fan,
+            "axes": axes,
+            "readiness": _readiness_payload(motor_power_payload, axes),
+            "safety": self._speed_safety_payload(),
+            "can_transport": self._can_transport_payload(),
+            "system_health": self.system_health_snapshot(),
+            "imu": _read_imu_observer_status(),
+            "status_refreshing": True,
+        }
+
+    def system_health_snapshot(self) -> dict[str, Any]:
+        with self._health_lock:
+            payload = copy.deepcopy(self._system_health_payload)
+            payload["age_seconds"] = round(
+                max(0.0, time.monotonic() - self._system_health_updated_at), 3
+            )
+            return payload
+
+    def _health_loop(self) -> None:
+        while not self._health_stop.wait(SYSTEM_HEALTH_REFRESH_INTERVAL):
+            payload = _read_system_health()
+            with self._health_lock:
+                self._system_health_payload = payload
+                self._system_health_updated_at = time.monotonic()
+
+    def request_status_refresh(self) -> None:
+        with self._status_lock:
+            self._status_payload = self._initial_status()
+            self._status_updated_at = time.monotonic()
+        self._status_wakeup.set()
+
+    def status_snapshot(self) -> dict[str, Any]:
+        with self._status_lock:
+            payload = copy.deepcopy(self._status_payload)
+            payload["status_age_seconds"] = (
+                None
+                if not self._status_updated_at
+                else round(max(0.0, time.monotonic() - self._status_updated_at), 3)
+            )
+            payload["system_health"] = self.system_health_snapshot()
+            payload["observability"] = self.observability_snapshot()
+            payload["imu"] = _read_imu_observer_status()
+            payload["experiment"] = self.experiment_runtime.snapshot()
+            return payload
+
+    def _status_loop(self) -> None:
+        while not self._status_stop.is_set():
+            self._status_wakeup.wait(timeout=STATUS_REFRESH_INTERVAL)
+            self._status_wakeup.clear()
+            if self._status_stop.is_set():
+                return
+            try:
+                payload = self.motor_status()
+            except StatusBusy:
+                # Keep the last known-good snapshot. A slider/stop/enable
+                # command must not wait behind a full telemetry sweep.
+                continue
+            except (GimbalCanError, GpioError, OSError) as exc:
+                try:
+                    motor_power_payload = _gpio_payload(self.motor_power.read())
+                except GpioError as gpio_exc:
+                    motor_power_payload = _gpio_error_payload(MOTOR_POWER_GPIO, gpio_exc)
+                fan_payload = _fan_payload()
+                payload = {
+                    "channel": self.channel or "auto",
+                    "max_speed_rpm": MAX_SPEED_RPM,
+                    "motor_power": motor_power_payload,
+                    "fan": fan_payload,
+                    "axes": [_error_axis(node_id, metadata, exc) for node_id, metadata in AXES.items()],
+                    "status_refreshing": False,
+                }
+                payload["readiness"] = _readiness_payload(payload["motor_power"], payload["axes"])
+            self._update_can_transport_health(payload)
+            self._recycle_bus_if_needed(payload)
+            self._observe_status_health(payload)
+            payload["safety"] = self._speed_safety_payload()
+            payload["can_transport"] = self._can_transport_payload()
+            payload["status_refreshing"] = False
+            with self._status_lock:
+                self._status_payload = payload
+                self._status_updated_at = time.monotonic()
+
+    def close(self) -> None:
+        self.experiment_runtime.close(timeout=15.0)
+        self._safety_stop.set()
+        self._motion_trace_stop.set()
+        self._motion_trace_wakeup.set()
+        self._status_stop.set()
+        self._health_stop.set()
+        self._status_wakeup.set()
+        self._safety_thread.join(timeout=1.0)
+        self._motion_trace_thread.join(timeout=1.0)
+        self._status_thread.join(timeout=1.0)
+        self._health_thread.join(timeout=1.0)
+        with self.io_lock:
+            self._drop_bus()
+
+    def motor_status(self) -> dict[str, Any]:
+        axes: list[dict[str, Any]] = []
+        motor_power = self.motor_power.read()
+        fan = _fan_payload()
+        if not motor_power.logical_on:
+            for estimator in self._encoder_velocity_estimators.values():
+                estimator.reset()
+            with self._speed_generation_lock:
+                for node_id in AXES:
+                    self._can_enabled_cache[node_id] = None
+            with self._axis_status_lock:
+                self._axis_status_cache.clear()
+                for node_id in AXES:
+                    self._axis_retry_after[node_id] = 0.0
+            motor_power_payload = _gpio_payload(motor_power)
+            axes = [_power_off_axis(node_id, metadata) for node_id, metadata in AXES.items()]
+            return {
+                "channel": self.channel or "auto",
+                "max_speed_rpm": MAX_SPEED_RPM,
+                "motor_power": motor_power_payload,
+                "fan": fan,
+                "axes": axes,
+                "readiness": _readiness_payload(motor_power_payload, axes),
+                "safety": self._speed_safety_payload(),
+                "can_transport": self._can_transport_payload(),
+            }
+        if self._control_priority.is_set() or not self.io_lock.acquire(timeout=STATUS_LOCK_WAIT):
+            raise StatusBusy("CAN bus is reserved for an explicit control command")
+        try:
+            with self.bus_session() as bus:
+                def read_status_value(reader, *args, **kwargs):
+                    # Do not let a best-effort telemetry sweep monopolize the
+                    # serialized SLCAN bus after motion control has arrived.
+                    # Each individual CAN transaction remains bounded by its
+                    # own timeout; yield between transactions and keep the
+                    # last complete status snapshot until the next sweep.
+                    if self._control_priority.is_set():
+                        raise StatusBusy("CAN bus yielded to an explicit control command")
+                    return reader(*args, **kwargs)
+
+                active_nodes = set(self._active_speed_nodes())
+                for node_id, metadata in AXES.items():
+                    now = time.monotonic()
+                    with self._axis_status_lock:
+                        retry_after = self._axis_retry_after[node_id]
+                        cached_axis = copy.deepcopy(self._axis_status_cache.get(node_id))
+                    if node_id not in active_nodes and retry_after > now and cached_axis is not None:
+                        axes.append(cached_axis)
+                        continue
+                    is_offline_probe = node_id not in active_nodes and retry_after > 0.0
+                    try:
+                        can_enabled = read_status_value(
+                            bus.read_enable,
+                            node_id,
+                            timeout=OFFLINE_AXIS_PROBE_TIMEOUT if is_offline_probe else CAN_STATUS_TIMEOUT,
+                        )
+                        self._can_enabled_cache[node_id] = can_enabled
+                        # 0x30: absolute single-turn encoder + MCU turn carry.
+                        absolute = read_status_value(
+                            bus.read_multi_turn_encoder, node_id, timeout=CAN_STATUS_TIMEOUT
+                        )
+                        # 0x31: coordinate value affected by 0x92 zeroing.
+                        coordinate = read_status_value(
+                            bus.read_encoder, node_id, timeout=CAN_STATUS_TIMEOUT
+                        )
+                        # 0x35: raw cumulative value unaffected by 0x92.
+                        raw = read_status_value(
+                            bus.read_raw_encoder, node_id, timeout=CAN_STATUS_TIMEOUT
+                        )
+                        encoder_velocity = self._encoder_velocity_estimators[node_id].update(
+                            time.monotonic(), raw.axis
+                        )
+                        speed = read_status_value(
+                            bus.read_speed, node_id, timeout=CAN_STATUS_TIMEOUT
+                        )
+                        try:
+                            error = read_status_value(
+                                bus.read_angle_error, node_id, timeout=CAN_STATUS_TIMEOUT
+                            )
+                        except GimbalCanError as exc:
+                            error = None
+                            error_message = f"{type(exc).__name__}: {exc}"
+                        else:
+                            error_message = None
+                        axis_payload = {
+                                "node_id": node_id,
+                                "name": metadata["name"],
+                                "online": True,
+                                "can_enabled": can_enabled,
+                                "speed_rpm": speed.rpm,
+                                "angular_velocity_degrees_per_second": speed.rpm * 6.0,
+                                "platform_angular_velocity_degrees_per_second": (
+                                    speed.rpm * 6.0 / GEAR_REDUCTION_RATIO
+                                ),
+                                "encoder_absolute_value": absolute.value,
+                                "encoder_absolute_max": DEFAULT_ENCODER_COUNTS_PER_REVOLUTION - 1,
+                                "encoder_turn_carry": absolute.carry,
+                                "encoder_cumulative_counts": absolute.cumulative_counts,
+                                "encoder_cumulative_degrees": absolute.cumulative_degrees,
+                                "platform_angle_degrees": (
+                                    absolute.cumulative_degrees / GEAR_REDUCTION_RATIO
+                                ),
+                                "raw_encoder_counts": raw.axis,
+                                "raw_encoder_degrees": raw.motor_degrees,
+                                "encoder_velocity_state": encoder_velocity["state"],
+                                "encoder_velocity_sample_count": encoder_velocity["sample_count"],
+                                "encoder_velocity_window_seconds": encoder_velocity["window_seconds"],
+                                "encoder_velocity_delta_counts": encoder_velocity["delta_counts"],
+                                "encoder_velocity_rpm": encoder_velocity["rpm"],
+                                "encoder_angular_velocity_degrees_per_second": encoder_velocity[
+                                    "degrees_per_second"
+                                ],
+                                "encoder_platform_angular_velocity_degrees_per_second": (
+                                    None
+                                    if encoder_velocity["degrees_per_second"] is None
+                                    else encoder_velocity["degrees_per_second"]
+                                    / GEAR_REDUCTION_RATIO
+                                ),
+                                "zero_relative_counts": coordinate.axis,
+                                "zero_relative_degrees": coordinate.motor_degrees,
+                                "platform_zero_relative_degrees": (
+                                    coordinate.motor_degrees / GEAR_REDUCTION_RATIO
+                                ),
+                                "angle_error_degrees": error,
+                                "angle_error_message": error_message,
+                                "collision": False,
+                            }
+                        axes.append(axis_payload)
+                        with self._axis_status_lock:
+                            self._axis_status_cache[node_id] = copy.deepcopy(axis_payload)
+                            self._axis_retry_after[node_id] = 0.0
+                    except GimbalCanError as exc:
+                        self._encoder_velocity_estimators[node_id].reset()
+                        self._can_enabled_cache[node_id] = None
+                        axis_payload = {
+                                "node_id": node_id,
+                                "name": metadata["name"],
+                                "online": False,
+                                "can_enabled": None,
+                                "speed_rpm": None,
+                                "angular_velocity_degrees_per_second": None,
+                                "platform_angular_velocity_degrees_per_second": None,
+                                "encoder_absolute_value": None,
+                                "encoder_turn_carry": None,
+                                "encoder_cumulative_counts": None,
+                                "encoder_cumulative_degrees": None,
+                                "platform_angle_degrees": None,
+                                "raw_encoder_counts": None,
+                                "raw_encoder_degrees": None,
+                                "encoder_velocity_state": "unavailable",
+                                "encoder_velocity_sample_count": 0,
+                                "encoder_velocity_window_seconds": None,
+                                "encoder_velocity_delta_counts": None,
+                                "encoder_velocity_rpm": None,
+                                "encoder_angular_velocity_degrees_per_second": None,
+                                "encoder_platform_angular_velocity_degrees_per_second": None,
+                                "zero_relative_counts": None,
+                                "zero_relative_degrees": None,
+                                "platform_zero_relative_degrees": None,
+                                "angle_error_degrees": None,
+                                "collision": type(exc).__name__ == "CanCollision",
+                                "error": f"{type(exc).__name__}: {exc}",
+                            }
+                        axes.append(axis_payload)
+                        with self._axis_status_lock:
+                            self._axis_status_cache[node_id] = copy.deepcopy(axis_payload)
+                            self._axis_retry_after[node_id] = time.monotonic() + OFFLINE_AXIS_RETRY_INTERVAL
+            motor_power_payload = _gpio_payload(motor_power)
+            return {
+                "channel": self.channel or "auto",
+                "max_speed_rpm": MAX_SPEED_RPM,
+                "motor_power": motor_power_payload,
+                "fan": fan,
+                "axes": axes,
+                "readiness": _readiness_payload(motor_power_payload, axes),
+                "safety": self._speed_safety_payload(),
+                "can_transport": self._can_transport_payload(),
+            }
+        finally:
+            self.io_lock.release()
+
+    def set_speed(
+        self,
+        node_id: int,
+        speed_rpm: int,
+        *,
+        request_id: str | None = None,
+        client: str | None = None,
+    ) -> dict[str, Any]:
+        started_at = time.monotonic()
+        try:
+            with self._control_command():
+                result = self._set_speed(node_id, speed_rpm, request_id=request_id, client=client)
+        except (GimbalCanError, GpioError, OSError, ValueError) as exc:
+            self._record_speed_command_trace(
+                node_id,
+                speed_rpm,
+                {"status": "error"},
+                request_id=request_id,
+                client=client,
+                started_at=started_at,
+                error=f"{type(exc).__name__}: {exc}",
+            )
+            raise
+        self._record_speed_command_trace(
+            node_id,
+            speed_rpm,
+            result,
+            request_id=request_id,
+            client=client,
+            started_at=started_at,
+        )
+        return result
+
+    def _set_speed(
+        self,
+        node_id: int,
+        speed_rpm: int,
+        *,
+        request_id: str | None = None,
+        client: str | None = None,
+    ) -> dict[str, Any]:
+        _validate_axis(node_id)
+        if not -MAX_SPEED_RPM <= speed_rpm <= MAX_SPEED_RPM:
+            raise ValueError(f"speed_rpm must be between {-MAX_SPEED_RPM} and {MAX_SPEED_RPM}")
+        motor_power = self.motor_power.read()
+        if not motor_power.logical_on:
+            self._clear_speed_leases()
+            return {
+                "status": "blocked",
+                "node_id": node_id,
+                "requested_speed_rpm": speed_rpm,
+                "reason": "motor_power_gpio17_is_off",
+            }
+        generation = self._claim_speed(node_id)
+        with self._speed_generation_lock:
+            can_enabled = self._can_enabled_cache[node_id]
+        if can_enabled is None and speed_rpm != 0:
+            can_enabled = self._refresh_can_enabled(node_id)
+        if can_enabled is False and speed_rpm == 0:
+            self._set_speed_lease(node_id, 0)
+            return {
+                "status": "ok",
+                "node_id": node_id,
+                "requested_speed_rpm": 0,
+                "meaning": "CAN motor already relaxed",
+            }
+        if can_enabled is not True and speed_rpm != 0:
+            if can_enabled is None:
+                self._record_event(
+                    "speed_command_blocked",
+                    source="command_guard",
+                    reason="can_status_unknown_after_sync_readback",
+                    details={"node_id": node_id, "requested_speed_rpm": speed_rpm},
+                )
+                return {
+                    "status": "can_status_unknown",
+                    "node_id": node_id,
+                    "requested_speed_rpm": speed_rpm,
+                    "reason": "can_status_not_confirmed",
+                    "recovery": "retry_after_can_transport_recovers",
+                }
+            return {
+                "status": "blocked",
+                "node_id": node_id,
+                "requested_speed_rpm": speed_rpm,
+                "reason": "can_motor_is_disabled",
+            }
+        clockwise = speed_rpm < 0
+        magnitude = abs(speed_rpm)
+        command_sequence, started_at = self._begin_speed_command(
+            node_id,
+            speed_rpm,
+            request_id=request_id,
+            client=client,
+        )
+        speed_readback: Any | None = None
+        verification_attempts = 0
+        command_error: str | None = None
+        verification_error: str | None = None
+        bus_lock_wait_ms: float | None = None
+        can_write_ms: float | None = None
+        speed_readback_ms: float | None = None
+        command_sent_monotonic: float | None = None
+        with self.io_lock:
+            lock_acquired_at = time.monotonic()
+            bus_lock_wait_ms = (lock_acquired_at - started_at) * 1000.0
+            try:
+                with self.bus_session() as bus:
+                    if not self._speed_is_current(node_id, generation):
+                        return {
+                            "status": "superseded",
+                            "node_id": node_id,
+                            "requested_speed_rpm": speed_rpm,
+                            "reason": "a newer speed command is pending",
+                        }
+                    write_started_at = time.monotonic()
+                    try:
+                        bus.send_speed(
+                            node_id,
+                            speed_rpm=magnitude,
+                            clockwise=clockwise,
+                            acceleration=SPEED_ACCELERATION,
+                        )
+                    finally:
+                        can_write_ms = (time.monotonic() - write_started_at) * 1000.0
+                    command_sent_monotonic = self._record_speed_sent(
+                        node_id,
+                        command_sequence=command_sequence,
+                        started_at=started_at,
+                    )
+                    # A successful local write is enough to renew the browser
+                    # lease.  Readback is evidence, not a prerequisite for
+                    # keeping a command stream alive during one lost frame.
+                    self._set_speed_lease(node_id, speed_rpm)
+                    readback_started_at = time.monotonic()
+                    try:
+                        speed_readback, verification_attempts = self._read_speed_with_retries(
+                            bus, node_id
+                        )
+                    except (GimbalCanError, OSError) as exc:
+                        verification_error = f"{type(exc).__name__}: {exc}"
+                    finally:
+                        speed_readback_ms = (time.monotonic() - readback_started_at) * 1000.0
+            except (GimbalCanError, OSError) as exc:
+                command_error = f"{type(exc).__name__}: {exc}"
+
+        command_timing = self._record_command_timing(
+            node_id,
+            total_ms=(time.monotonic() - started_at) * 1000.0,
+            bus_lock_wait_ms=bus_lock_wait_ms,
+            can_write_ms=can_write_ms,
+            speed_readback_ms=speed_readback_ms,
+            verified=command_error is None and verification_error is None,
+        )
+
+        if command_error is not None:
+            self._mark_can_failure(command_error)
+            write_streak, verify_streak = self._record_speed_failure(
+                node_id,
+                command_sequence=command_sequence,
+                error=command_error,
+                phase="command_write",
+                requested_speed_rpm=speed_rpm,
+                request_id=request_id,
+                client=client,
+            )
+            if self._motion_requires_escalated_stop(node_id):
+                stopped, stop_details = self._stop_and_hold_power(
+                    [node_id],
+                    source="command_guard",
+                    reason="speed_command_transport_lost",
+                    details={
+                        "node_id": node_id,
+                        "command_sequence": command_sequence,
+                        "requested_speed_rpm": speed_rpm,
+                        "write_failure_streak": write_streak,
+                        "verification_failure_streak": verify_streak,
+                        "error": command_error,
+                        "request_id": request_id,
+                        "client": client,
+                    },
+                )
+                return {
+                    "status": "speed_transport_stopped" if stopped else "speed_transport_stop_unconfirmed",
+                    "node_id": node_id,
+                    "requested_speed_rpm": speed_rpm,
+                    "command_sequence": command_sequence,
+                    "error": command_error,
+                    "command_timing": command_timing,
+                    "command_sent_monotonic": command_sent_monotonic,
+                    "stop_recovery": stop_details,
+                    "recovery": "verified_zero_motor_power_kept_on" if stopped else "can_stop_unconfirmed; motor_power_kept_on; manual_power_cut_available",
+                }
+            return {
+                "status": "speed_transport_degraded",
+                "node_id": node_id,
+                "requested_speed_rpm": speed_rpm,
+                "command_sequence": command_sequence,
+                "error": command_error,
+                "command_timing": command_timing,
+                "command_sent_monotonic": command_sent_monotonic,
+                "verification": "unverified",
+                "failure_streak": write_streak,
+                "recovery": "retry_latest_command; motor_power_kept_on",
+            }
+
+        if verification_error is not None:
+            self._mark_can_failure(verification_error)
+            write_streak, verify_streak = self._record_speed_failure(
+                node_id,
+                command_sequence=command_sequence,
+                error=verification_error,
+                phase="readback",
+                requested_speed_rpm=speed_rpm,
+                request_id=request_id,
+                client=client,
+            )
+            if self._motion_requires_escalated_stop(node_id):
+                stopped, stop_details = self._stop_and_hold_power(
+                    [node_id],
+                    source="command_guard",
+                    reason="speed_verification_lost",
+                    details={
+                        "node_id": node_id,
+                        "command_sequence": command_sequence,
+                        "requested_speed_rpm": speed_rpm,
+                        "write_failure_streak": write_streak,
+                        "verification_failure_streak": verify_streak,
+                        "error": verification_error,
+                        "last_verified_age_seconds": SPEED_VERIFY_STALE_SECONDS,
+                        "request_id": request_id,
+                        "client": client,
+                    },
+                )
+                return {
+                    "status": "speed_verification_stopped" if stopped else "speed_verification_stop_unconfirmed",
+                    "node_id": node_id,
+                    "requested_speed_rpm": speed_rpm,
+                    "command_sequence": command_sequence,
+                    "error": verification_error,
+                    "command_timing": command_timing,
+                    "command_sent_monotonic": command_sent_monotonic,
+                    "request_id": request_id,
+                    "client": client,
+                    "verification": "unverified",
+                    "stop_recovery": stop_details,
+                    "recovery": "verified_zero_motor_power_kept_on" if stopped else "can_stop_unconfirmed; motor_power_kept_on; manual_power_cut_available",
+                }
+            return {
+                "status": "degraded",
+                "node_id": node_id,
+                "requested_speed_rpm": speed_rpm,
+                "command_sequence": command_sequence,
+                "command_transport": "one_way_f6_sent",
+                "command_timing": command_timing,
+                "command_sent_monotonic": command_sent_monotonic,
+                "lease_generation": generation if speed_rpm else None,
+                "verification": "unverified",
+                "verification_failure_streak": verify_streak,
+                "error": verification_error,
+                "recovery": "command_transmitted; retrying_readback; motor_power_kept_on",
+            }
+
+        self._record_speed_verified(
+            node_id,
+            command_sequence=command_sequence,
+            requested_speed_rpm=speed_rpm,
+            readback_rpm=speed_readback.rpm,
+            started_at=started_at,
+            verification_attempts=verification_attempts,
+        )
+        self._mark_can_success()
+        return {
+            "status": "ok",
+            "node_id": node_id,
+            "requested_speed_rpm": speed_rpm,
+            "command_sequence": command_sequence,
+            "requested_angular_velocity_degrees_per_second": speed_rpm * 6.0,
+            "requested_platform_angular_velocity_degrees_per_second": (
+                speed_rpm * 6.0 / GEAR_REDUCTION_RATIO
+            ),
+            "command_transport": "one_way_f6_verified_by_0x32_readback",
+            "command_timing": command_timing,
+            "command_sent_monotonic": command_sent_monotonic,
+            "verification": "verified",
+            "verification_attempts": verification_attempts,
+            "speed_readback_rpm": speed_readback.rpm,
+            "speed_lease_seconds": SPEED_LEASE_SECONDS if speed_rpm else 0,
+            "lease_generation": generation if speed_rpm else None,
+            "request_id": request_id,
+        }
+
+    def renew_speed_lease(
+        self,
+        node_id: int,
+        speed_rpm: int,
+        lease_generation: int,
+    ) -> dict[str, Any]:
+        """Renew a live browser lease without sending another CAN command.
+
+        A lease heartbeat is accepted only for the exact latest, still-active
+        speed command.  It never resurrects an expired command or lets a stale
+        browser renew a newer target.
+        """
+
+        _validate_axis(node_id)
+        if not 0 < abs(speed_rpm) <= MAX_SPEED_RPM:
+            raise ValueError("lease heartbeat requires a nonzero in-range speed")
+        if lease_generation < 1:
+            raise ValueError("lease_generation must be positive")
+        if not self.motor_power.read().logical_on:
+            self._clear_speed_leases()
+            return {
+                "status": "blocked",
+                "node_id": node_id,
+                "reason": "motor_power_gpio17_is_off",
+            }
+
+        now = time.monotonic()
+        with self._speed_generation_lock:
+            if self._speed_generation[node_id] != lease_generation:
+                return {
+                    "status": "stale",
+                    "node_id": node_id,
+                    "reason": "a_newer_speed_command_exists",
+                }
+            if self._speed_lease_speed[node_id] != speed_rpm:
+                return {
+                    "status": "stale",
+                    "node_id": node_id,
+                    "reason": "speed_target_changed",
+                }
+            if self._speed_lease_until[node_id] <= now:
+                return {
+                    "status": "expired",
+                    "node_id": node_id,
+                    "reason": "speed_lease_expired",
+                }
+            self._speed_lease_until[node_id] = now + SPEED_LEASE_SECONDS
+            self._speed_heartbeat_at[node_id] = now
+            self._motion_sample_until[node_id] = (
+                now + SPEED_LEASE_SECONDS + MOTION_TRACE_STOP_TAIL_SECONDS
+            )
+            remaining = self._speed_lease_until[node_id] - now
+        self._motion_trace_wakeup.set()
+
+        return {
+            "status": "renewed",
+            "node_id": node_id,
+            "speed_rpm": speed_rpm,
+            "lease_generation": lease_generation,
+            "remaining_seconds": round(remaining, 3),
+            "can_command_sent": False,
+        }
+
+    def stop(self, node_id: int) -> dict[str, Any]:
+        return self.set_speed(node_id, 0)
+
+    def zero(self, node_id: int) -> dict[str, Any]:
+        _validate_axis(node_id)
+        if not self.motor_power.read().logical_on:
+            self._clear_speed_leases()
+            return {
+                "status": "blocked",
+                "node_id": node_id,
+                "reason": "motor_power_gpio17_is_off",
+            }
+        with self.io_lock:
+            with self.bus_session() as bus:
+                before = bus.read_encoder(node_id, timeout=CAN_STATUS_TIMEOUT)
+                try:
+                    ack_statuses = bus.set_current_position_zero(node_id)
+                    if not ack_statuses:
+                        return {
+                            "status": "zero_command_outcome_unknown",
+                            "node_id": node_id,
+                            "before_coordinate_counts": before.axis,
+                            "error": "zero command received no acknowledgement",
+                            "recovery": "read_status_before_any_retry",
+                        }
+                    after = bus.read_encoder(node_id, timeout=CAN_STATUS_TIMEOUT)
+                except (GimbalCanError, OSError) as exc:
+                    return {
+                        "status": "zero_command_outcome_unknown",
+                        "node_id": node_id,
+                        "before_coordinate_counts": before.axis,
+                        "error": f"{type(exc).__name__}: {exc}",
+                        "recovery": "read_status_before_any_retry",
+                    }
+        return {
+            "status": "ok",
+            "node_id": node_id,
+            "before_coordinate_counts": before.axis,
+            "after_coordinate_counts": after.axis,
+            "ack_statuses": ack_statuses,
+            "meaning": "current_position_is_now_coordinate_zero",
+        }
+
+    def set_can_enable(self, node_id: int, enabled: bool) -> dict[str, Any]:
+        _validate_axis(node_id)
+        if not self.motor_power.read().logical_on:
+            self._clear_speed_leases()
+            return {
+                "status": "blocked",
+                "node_id": node_id,
+                "enabled": enabled,
+                "reason": "motor_power_gpio17_is_off",
+            }
+        self._claim_speed(node_id)
+        if not enabled:
+            self._set_speed_lease(node_id, 0)
+        stop_readback: Any | None = None
+        with self.io_lock:
+            with self.bus_session() as bus:
+                try:
+                    if not enabled:
+                        bus.send_speed(
+                            node_id,
+                            speed_rpm=0,
+                            clockwise=False,
+                            acceleration=SPEED_ACCELERATION,
+                        )
+                        stop_readback, _ = self._read_speed_with_retries(bus, node_id)
+                    ack_statuses = bus.enable(node_id, enabled=enabled, timeout=CAN_COMMAND_TIMEOUT)
+                    readback = bus.read_enable(node_id, timeout=CAN_STATUS_TIMEOUT)
+                except (GimbalCanError, OSError) as exc:
+                    self._mark_can_failure(f"{type(exc).__name__}: {exc}")
+                    if not enabled:
+                        self._record_event(
+                            "can_disable_outcome_unknown",
+                            source="command_guard",
+                            reason="can_disable_failed_power_kept_on",
+                            details={
+                                "node_id": node_id,
+                                "error": f"{type(exc).__name__}: {exc}",
+                                "physical_power_cut": "manual_only",
+                            },
+                        )
+                    return {
+                        "status": "can_enable_outcome_unknown",
+                        "node_id": node_id,
+                        "enabled": enabled,
+                        "error": f"{type(exc).__name__}: {exc}",
+                        "recovery": "retry_can_disable_or_manual_power_cut" if not enabled else "read_status_before_any_retry",
+                    }
+                if not ack_statuses:
+                    self._mark_can_failure("CAN enable command received no acknowledgement")
+                    if not enabled:
+                        self._record_event(
+                            "can_disable_outcome_unknown",
+                            source="command_guard",
+                            reason="can_disable_no_acknowledgement_power_kept_on",
+                            details={
+                                "node_id": node_id,
+                                "physical_power_cut": "manual_only",
+                            },
+                        )
+                    return {
+                        "status": "can_enable_outcome_unknown",
+                        "node_id": node_id,
+                        "enabled": enabled,
+                        "error": "CAN enable command received no acknowledgement",
+                        "recovery": "retry_can_disable_or_manual_power_cut" if not enabled else "read_status_before_any_retry",
+                    }
+        self._can_enabled_cache[node_id] = readback
+        self._mark_can_success()
+        return {
+            "status": "ok",
+            "node_id": node_id,
+            "enabled": readback,
+            "ack_statuses": ack_statuses,
+            "stop_readback_rpm": None if stop_readback is None else stop_readback.rpm,
+        }
+
+    def set_motor_power(
+        self,
+        enabled: bool,
+        *,
+        manual_confirmation: bool = False,
+    ) -> dict[str, Any]:
+        """Control LR7843 power; physical OFF is an explicit manual action.
+
+        Automatic recovery never calls this method with ``enabled=False``.
+        The confirmation keyword is a second server-side guard against an
+        accidental client, stale UI, or background task cutting GPIO17.
+        """
+
+        if not enabled and not manual_confirmation:
+            gpio = self.motor_power.read()
+            self._record_event(
+                "motor_power_off_rejected",
+                source="api",
+                reason="manual_confirmation_required_power_unchanged",
+                details={
+                    "requested_enabled": False,
+                    "physical_power_cut": "manual_only",
+                    "confirmation_field": MANUAL_POWER_CUT_CONFIRMATION_FIELD,
+                },
+                gpio=gpio,
+            )
+            return {
+                "status": "manual_confirmation_required",
+                "enabled": gpio.logical_on,
+                "gpio": _gpio_payload(gpio),
+                "reason": "physical motor power cut requires explicit manual confirmation",
+            }
+
+        if not enabled:
+            experiment_runtime = getattr(self, "experiment_runtime", None)
+            if experiment_runtime is not None:
+                experiment_runtime.cancel()
+            self._clear_speed_leases(stop_trace=True)
+            for node_id in AXES:
+                self._claim_speed(node_id)
+        with self.io_lock:
+            can_results: list[dict[str, Any]] = []
+            if not enabled:
+                try:
+                    with self.bus_session() as bus:
+                        for node_id in AXES:
+                            try:
+                                bus.send_speed(
+                                    node_id,
+                                    speed_rpm=0,
+                                    clockwise=False,
+                                    acceleration=SPEED_ACCELERATION,
+                                )
+                                stop_readback, stop_attempts = self._read_speed_with_retries(bus, node_id)
+                                disable_statuses = bus.enable(
+                                    node_id,
+                                    enabled=False,
+                                    timeout=POWER_CUT_CAN_TIMEOUT,
+                                )
+                                self._can_enabled_cache[node_id] = False
+                                result = {
+                                    "node_id": node_id,
+                                    "stop_command": "one_way_f6",
+                                    "stop_readback_rpm": stop_readback.rpm,
+                                    "stop_verification_attempts": stop_attempts,
+                                    "disable_ack_statuses": disable_statuses,
+                                }
+                                if stop_readback.rpm != 0 or not disable_statuses:
+                                    result["status"] = "can_ack_unavailable_hardware_cut_continues"
+                                can_results.append(result)
+                            except (GimbalCanError, OSError) as exc:
+                                can_results.append(
+                                    {
+                                        "node_id": node_id,
+                                        "status": "can_relax_outcome_unknown",
+                                        "error": f"{type(exc).__name__}: {exc}",
+                                    }
+                                )
+                except (GimbalCanError, OSError) as exc:
+                    can_results.append({"status": "can_bus_unavailable", "error": str(exc)})
+            try:
+                gpio = self.motor_power.set(enabled)
+            except GpioError as exc:
+                self._record_event(
+                    "motor_power_change_failed",
+                    source="api",
+                    reason="explicit_motor_power_command",
+                    details={"enabled": enabled, "error": f"{type(exc).__name__}: {exc}"},
+                    power_transition=True,
+                )
+                raise
+            self._record_event(
+                "motor_power_on" if enabled else "motor_power_off",
+                source="api",
+                reason="explicit_motor_power_command" if enabled else "explicit_manual_power_cut",
+                details={
+                    "requested_enabled": enabled,
+                    "manual_confirmation": manual_confirmation,
+                    "automatic_motor_power_cut": AUTOMATIC_MOTOR_POWER_CUT,
+                },
+                gpio=gpio,
+                power_transition=True,
+            )
+            if enabled:
+                self._clear_speed_leases()
+            if enabled:
+                with self._speed_generation_lock:
+                    for node_id in AXES:
+                        self._can_enabled_cache[node_id] = None
+        return {
+            "status": "ok",
+            "enabled": gpio.logical_on,
+            "gpio": _gpio_payload(gpio),
+            "can_before_manual_power_cut": can_results,
+            "meaning": "LR7843 GPIO17 motor supply" if enabled else "LR7843 GPIO17 motor supply manually cut",
+        }
+
+    def set_fan(self, enabled: bool) -> dict[str, Any]:
+        # Cooling is owned by the separate pan-tilt-gimbal-fan-api service; this motor
+        # API must never pretend the fan is hardwired or accept stale controls.
+        return {
+            "status": "blocked",
+            "enabled": None,
+            "fan": _fan_payload(),
+            "reason": "fan_control_is_owned_by_gimbal_fan_api",
+            "meaning": "use the separate Pi board-cooling fan API",
+        }
+
+
+def _validate_axis(node_id: int) -> None:
+    if node_id not in AXES:
+        raise ValueError("node_id must be 1 or 2")
+
+
+def _camera_service_state() -> str:
+    try:
+        result = subprocess.run(
+            ["/usr/bin/systemctl", "is-active", CAMERA_SERVICE],
+            capture_output=True,
+            text=True,
+            timeout=2,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return f"error: {exc}"
+    return (result.stdout or result.stderr).strip() or "inactive"
+
+
+def camera_status() -> dict[str, Any]:
+    state = _camera_service_state()
+    return {
+        "enabled": state == "active",
+        "state": state,
+        "stream_path": CAMERA_STREAM_PATH,
+        "recording": False,
+    }
+
+
+def _camera_stream_ready() -> bool:
+    try:
+        with urlopen(CAMERA_READY_URL, timeout=1.0) as response:
+            response.read(32)
+            return 200 <= response.status < 400
+    except (OSError, URLError, TimeoutError):
+        return False
+
+
+def _wait_camera_stream_ready() -> None:
+    deadline = time.monotonic() + CAMERA_READY_TIMEOUT
+    while time.monotonic() < deadline:
+        if _camera_stream_ready():
+            return
+        time.sleep(CAMERA_READY_POLL_INTERVAL)
+    raise GpioError(
+        "camera service is active but MediaMTX /cam/ did not become ready "
+        f"within {CAMERA_READY_TIMEOUT:.0f}s"
+    )
+
+
+def set_camera_power(enabled: bool) -> dict[str, Any]:
+    action = "start" if enabled else "stop"
+    try:
+        result = subprocess.run(
+            ["/usr/bin/sudo", "-n", "/usr/bin/systemctl", action, CAMERA_SERVICE],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise GpioError(f"camera service {action} failed: {exc}") from exc
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout).strip()
+        raise GpioError(f"camera service {action} failed: {detail or f'exit {result.returncode}'}")
+    if enabled:
+        try:
+            _wait_camera_stream_ready()
+        except GpioError:
+            subprocess.run(
+                ["/usr/bin/sudo", "-n", "/usr/bin/systemctl", "stop", CAMERA_SERVICE],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+            )
+            raise
+    state = camera_status()
+    if state["enabled"] is not enabled:
+        raise GpioError(f"camera service did not reach the requested state: {state['state']}")
+    return {"status": "ok", "camera": state, "meaning": "live camera only; recording disabled"}
+
+
+def _gpio_payload(state: GpioState) -> dict[str, Any]:
+    return {
+        "pin": state.pin,
+        "physical_level": state.physical_level,
+        "enabled": state.logical_on,
+        "raw": state.raw,
+    }
+
+
+def _readiness_payload(motor_power: dict[str, Any], axes: list[dict[str, Any]]) -> dict[str, Any]:
+    online_nodes = [int(axis["node_id"]) for axis in axes if axis.get("online")]
+    offline_nodes = [int(axis["node_id"]) for axis in axes if not axis.get("online")]
+    power_on = bool(motor_power.get("enabled"))
+    all_online = power_on and len(online_nodes) == len(AXES)
+    if not power_on:
+        state = "off"
+        reason = "motor_power_gpio17_is_off"
+    elif all_online:
+        state = "ready"
+        reason = "all_configured_axes_online"
+    elif online_nodes:
+        state = "partial"
+        reason = "waiting_for_remaining_axes"
+    else:
+        state = "starting"
+        reason = "waiting_for_servo42d_boot_and_can_response"
+    if not power_on:
+        power_evidence = {
+            "state": "off",
+            "gpio17_high": False,
+            "can_response_seen": False,
+            "meaning": "GPIO17 is low; motor supply was explicitly cut",
+        }
+    elif online_nodes:
+        power_evidence = {
+            "state": "can_confirmed",
+            "gpio17_high": True,
+            "can_response_seen": True,
+            "meaning": "GPIO17 is high and at least one SERVO42D answers; this confirms the control path, not a voltage measurement",
+        }
+    else:
+        power_evidence = {
+            "state": "gpio_high_can_silent",
+            "gpio17_high": True,
+            "can_response_seen": False,
+            "meaning": "GPIO17 is high, but no SERVO42D answers; measure LR7843 +/LOAD and CAN wiring",
+        }
+    return {
+        "state": state,
+        "ready_for_motion": all_online,
+        "online_nodes": online_nodes,
+        "offline_nodes": offline_nodes,
+        "reason": reason,
+        "power_evidence": power_evidence,
+    }
+
+
+def _fan_payload() -> dict[str, Any]:
+    """Identify the cooling controller without inventing its live state."""
+
+    return {
+        "pin": 26,
+        "physical_level": None,
+        "enabled": None,
+        "mode": "external_controller",
+        "software_controlled": None,
+        "control_owner": "pan-tilt-gimbal-fan-api",
+        "status_path": "/api/fan/status",
+    }
+
+
+def _gpio_error_payload(pin: int, error: Exception) -> dict[str, Any]:
+    return {
+        "pin": pin,
+        "physical_level": None,
+        "enabled": False,
+        "raw": f"GPIO read failed: {type(error).__name__}: {error}",
+    }
+
+
+def _power_off_axis(node_id: int, metadata: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "node_id": node_id,
+        "name": metadata["name"],
+        "online": False,
+        "can_enabled": None,
+        "speed_rpm": 0,
+        "angular_velocity_degrees_per_second": 0.0,
+        "platform_angular_velocity_degrees_per_second": 0.0,
+        "encoder_absolute_value": None,
+        "encoder_turn_carry": None,
+        "encoder_cumulative_counts": None,
+        "encoder_cumulative_degrees": None,
+        "platform_angle_degrees": None,
+        "raw_encoder_counts": None,
+        "raw_encoder_degrees": None,
+        "encoder_velocity_state": "unavailable",
+        "encoder_velocity_sample_count": 0,
+        "encoder_velocity_window_seconds": None,
+        "encoder_velocity_delta_counts": None,
+        "encoder_velocity_rpm": None,
+        "encoder_angular_velocity_degrees_per_second": None,
+        "encoder_platform_angular_velocity_degrees_per_second": None,
+        "zero_relative_counts": None,
+        "zero_relative_degrees": None,
+        "platform_zero_relative_degrees": None,
+        "angle_error_degrees": None,
+        "collision": False,
+        "error": "motor power GPIO17 is off",
+    }
+
+
+def _loading_axis(node_id: int, metadata: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "node_id": node_id,
+        "name": metadata["name"],
+        "online": False,
+        "can_enabled": None,
+        "speed_rpm": None,
+        "angular_velocity_degrees_per_second": None,
+        "platform_angular_velocity_degrees_per_second": None,
+        "encoder_absolute_value": None,
+        "encoder_turn_carry": None,
+        "encoder_cumulative_counts": None,
+        "encoder_cumulative_degrees": None,
+        "platform_angle_degrees": None,
+        "raw_encoder_counts": None,
+        "raw_encoder_degrees": None,
+        "encoder_velocity_state": "warming",
+        "encoder_velocity_sample_count": 0,
+        "encoder_velocity_window_seconds": None,
+        "encoder_velocity_delta_counts": None,
+        "encoder_velocity_rpm": None,
+        "encoder_angular_velocity_degrees_per_second": None,
+        "encoder_platform_angular_velocity_degrees_per_second": None,
+        "zero_relative_counts": None,
+        "zero_relative_degrees": None,
+        "platform_zero_relative_degrees": None,
+        "angle_error_degrees": None,
+        "collision": False,
+        "error": "status refresh in progress",
+    }
+
+
+def _error_axis(node_id: int, metadata: dict[str, Any], error: Exception) -> dict[str, Any]:
+    axis = _loading_axis(node_id, metadata)
+    axis["error"] = f"status refresh failed: {type(error).__name__}: {error}"
+    return axis
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "SERVO42DGimbal/0.2"
+
+    @property
+    def state(self) -> ApiState:
+        return self.server.state  # type: ignore[attr-defined]
+
+    def do_GET(self) -> None:  # noqa: N802
+        self._active_request_id = f"req-{time.time_ns():x}"
+        path = urlparse(self.path).path
+        try:
+            if path == "/api/health":
+                snapshot = self.state.status_snapshot()
+                self._json(
+                    HTTPStatus.OK,
+                    {
+                        "status": "ok",
+                        "service": "servo42d-gimbal-api",
+                        "scope": "gimbal-and-camera-live-view",
+                        "motor_power": snapshot.get("motor_power"),
+                        "can_transport": snapshot.get("can_transport"),
+                        "safety": snapshot.get("safety"),
+                        "observability": snapshot.get("observability"),
+                        "system_health": snapshot.get("system_health"),
+                        "experiment": snapshot.get("experiment"),
+                        "status_age_seconds": snapshot.get("status_age_seconds"),
+                    },
+                )
+                return
+            if path == "/api/status":
+                gimbal = self.state.status_snapshot()
+                gimbal["camera"] = camera_status()
+                gimbal["recording"] = {"enabled": False, "state": "錄影功能已移除"}
+                self._json(HTTPStatus.OK, {"status": "ok", "gimbal": gimbal})
+                return
+            if path in {"/api/experiment/sine-matrix", "/api/experiment/sine-matrix/status"}:
+                self._json(HTTPStatus.OK, {"status": "ok", "experiment": self.state.experiment_runtime.snapshot()})
+                return
+            if path == "/api/motion-trace":
+                query = parse_qs(urlparse(self.path).query)
+                raw_limit = query.get("limit", ["512"])[0]
+                raw_node_id = query.get("axis", [None])[0]
+                node_id = int(raw_node_id) if raw_node_id is not None else None
+                trace = self.state.motion_trace_snapshot(
+                    limit=int(raw_limit),
+                    node_id=node_id,
+                )
+                self._json(HTTPStatus.OK, {"status": "ok", **trace})
+                return
+            if path == "/api/events":
+                query = parse_qs(urlparse(self.path).query)
+                raw_limit = query.get("limit", [str(EVENT_STATUS_LIMIT)])[0]
+                self._json(HTTPStatus.OK, {"status": "ok", **self.state.events_snapshot(int(raw_limit))})
+                return
+            self._json(HTTPStatus.NOT_FOUND, {"status": "error", "message": "not found"})
+        except (GimbalCanError, GpioError, OSError, ValueError) as exc:
+            self._json(
+                HTTPStatus.SERVICE_UNAVAILABLE,
+                {"status": "error", "error": type(exc).__name__, "message": str(exc)},
+            )
+
+    def do_POST(self) -> None:  # noqa: N802
+        self._active_request_id = f"req-{time.time_ns():x}"
+        client = self.client_address[0] if self.client_address else None
+        path = urlparse(self.path).path
+        try:
+            payload = self._read_json()
+            if path == "/api/experiment/sine-matrix":
+                action = payload.get("action")
+                with self.state._motor_command_gate:
+                    if action == "start":
+                        seed = payload.get("seed", time.time_ns() % (2**31))
+                        result = self.state.experiment_runtime.start(seed)
+                    elif action == "cancel":
+                        result = self.state.experiment_runtime.cancel()
+                    else:
+                        raise ValueError("action must be 'start' or 'cancel'")
+            elif path in {
+                "/api/motor/speed",
+                "/api/motor/speed/heartbeat",
+                "/api/motor/stop",
+                "/api/motor/zero",
+                "/api/motor/enable",
+            }:
+                node_id = int(payload.get("node_id"))
+                speed_rpm = int(payload.get("speed_rpm")) if path == "/api/motor/speed" else None
+
+                def command() -> dict[str, Any]:
+                    if path == "/api/motor/speed":
+                        return self.state.set_speed(
+                            node_id,
+                            int(payload.get("speed_rpm")),
+                            request_id=self._active_request_id,
+                            client=client,
+                        )
+                    if path == "/api/motor/speed/heartbeat":
+                        return self.state.renew_speed_lease(
+                            node_id,
+                            int(payload.get("speed_rpm")),
+                            int(payload.get("lease_generation")),
+                        )
+                    if path == "/api/motor/stop":
+                        return self.state.stop(node_id)
+                    if path == "/api/motor/zero":
+                        return self.state.zero(node_id)
+                    return self.state.set_can_enable(
+                        node_id,
+                        self._required_bool(payload, "enabled"),
+                    )
+
+                status, result = self.state.dispatch_motor_command(
+                    path,
+                    node_id,
+                    command,
+                    speed_rpm=speed_rpm,
+                )
+                if status not in {HTTPStatus.CONFLICT, HTTPStatus.ACCEPTED} and path not in {
+                    "/api/motor/speed",
+                    "/api/motor/speed/heartbeat",
+                }:
+                    self.state.request_status_refresh()
+                self._json(status, result)
+                return
+            elif path == "/api/power/motor":
+                enabled = self._required_bool(payload, "enabled")
+                manual_confirmation = (
+                    self._required_bool(payload, MANUAL_POWER_CUT_CONFIRMATION_FIELD)
+                    if not enabled
+                    else False
+                )
+                result = self.state.set_motor_power(
+                    enabled,
+                    manual_confirmation=manual_confirmation,
+                )
+            elif path == "/api/power/fan":
+                result = self.state.set_fan(self._required_bool(payload, "enabled"))
+            elif path == "/api/camera/power":
+                result = set_camera_power(self._required_bool(payload, "enabled"))
+            else:
+                self._json(HTTPStatus.NOT_FOUND, {"status": "error", "message": "not found"})
+                return
+            # Speed input is a high-rate latest-wins stream.  Waking the full
+            # encoder sweep for every slider event would contend with CAN
+            # writes; the periodic worker will publish the next readback.
+            if path not in {"/api/motor/speed", "/api/motor/speed/heartbeat"}:
+                self.state.request_status_refresh()
+            self._json(HTTPStatus.OK, result)
+        except (KeyError, TypeError, ValueError, GimbalCanError, GpioError, OSError, SweepRuntimeError) as exc:
+            self._json(
+                HTTPStatus.BAD_REQUEST,
+                {"status": "error", "error": type(exc).__name__, "message": str(exc)},
+            )
+
+    def _read_json(self) -> dict[str, Any]:
+        length = int(self.headers.get("Content-Length", "0"))
+        if length > 4096:
+            raise ValueError("request body too large")
+        raw = self.rfile.read(length) if length else b"{}"
+        value = json.loads(raw.decode("utf-8"))
+        if not isinstance(value, dict):
+            raise ValueError("request body must be a JSON object")
+        return value
+
+    @staticmethod
+    def _required_bool(payload: dict[str, Any], key: str) -> bool:
+        value = payload.get(key)
+        if not isinstance(value, bool):
+            raise ValueError(f"{key} must be a JSON boolean")
+        return value
+
+    def _json(self, status: HTTPStatus, payload: object) -> None:
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        request_id = getattr(self, "_active_request_id", None)
+        if request_id:
+            self.send_header("X-Request-ID", request_id)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, format: str, *args: object) -> None:
+        request_id = getattr(self, "_active_request_id", "-")
+        sys.stderr.write(f"[gimbal-api] {request_id} {format % args}\n")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=8765)
+    parser.add_argument("--channel", default=os.environ.get("GIMBAL_CAN_CHANNEL"))
+    args = parser.parse_args()
+    server = ThreadingHTTPServer((args.host, args.port), Handler)
+    server.state = ApiState(channel=args.channel)  # type: ignore[attr-defined]
+    print(f"SERVO42D gimbal API listening on http://{args.host}:{args.port}", flush=True)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        return 0
+    finally:
+        server.state.close()  # type: ignore[attr-defined]
+        server.server_close()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
