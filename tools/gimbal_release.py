@@ -1288,11 +1288,21 @@ def migration_verify():
     runtime_release = status.get(\"runtime_release\") if isinstance(status, dict) else None
     reported_status_id = runtime_release.get(\"release_id\") if isinstance(runtime_release, dict) else None
     identity_consistent = None if reported_status_id is None else reported_status_id == process_release
+    receipt_result = command([\"sudo\", \"-n\", \"cat\", str(RECEIPT)])
     try:
-        receipt_value = json.loads(RECEIPT.read_text(encoding=\"utf-8\"))
-    except (OSError, json.JSONDecodeError):
+        receipt_value = json.loads(receipt_result.stdout) if receipt_result.returncode == 0 else {}
+    except (UnicodeDecodeError, json.JSONDecodeError):
         receipt_value = {}
     receipt = receipt_value if isinstance(receipt_value, dict) else {}
+    backup_dir = receipt.get(\"backup_dir\")
+    backup_path = Path(backup_dir) if isinstance(backup_dir, str) else Path(\"/\")
+    backup_path_is_release_scoped = re.fullmatch(
+        r\"/var/backups/pan-tilt-gimbal-tft-migrations/[0-9]{8}T[0-9]{6}Z-\" + expected_release[:12],
+        backup_dir if isinstance(backup_dir, str) else \"\",
+    ) is not None
+    backup_dir_exists = backup_path_is_release_scoped and command(
+        [\"sudo\", \"-n\", \"test\", \"-d\", str(backup_path)]
+    ).returncode == 0
     try:
         panel_uevent = Path(\"/sys/bus/spi/devices/spi0.0/uevent\").read_text(encoding=\"utf-8\")
     except OSError:
@@ -1325,7 +1335,9 @@ def migration_verify():
         \"status_and_process_identity_agree\": identity_consistent is not False,
         \"migration_receipt_matches_release\": receipt.get(\"release_id\") == expected_release
             and receipt.get(\"runtime_verified\") is True
+            and receipt.get(\"migration_state\") == \"runtime_verified\"
             and receipt.get(\"reboot_performed\") is False,
+        \"rollback_backup_present\": backup_dir_exists,
         \"runtime_sources_healthy\": isinstance(source_errors, dict)
             and all(key in source_errors and source_errors[key] is None for key in (\"api\", \"fan\")),
         \"runtime_panel_driver_bound\": panel_compatible in {\"p900-st7789\", \"gimbal-st7789\"}
@@ -1343,15 +1355,12 @@ def migration_verify():
         \"status_release_id_cross_check\": reported_status_id or \"unknown\",
         \"runtime_panel_compatible\": panel_compatible,
         \"boot_persistence_verified\": panel_compatible == \"gimbal-st7789\" and boot_overlay_configured,
-        \"backup_dir\": receipt.get(\"backup_dir\") if receipt else None,
+        \"backup_dir\": str(backup_path) if backup_dir_exists else None,
         \"rollback_supported\": receipt.get(\"release_id\") == expected_release
             and receipt.get(\"runtime_verified\") is True
+            and receipt.get(\"migration_state\") == \"runtime_verified\"
             and receipt.get(\"reboot_performed\") is False
-            and isinstance(receipt.get(\"backup_dir\"), str)
-            and re.fullmatch(
-                r\"/var/backups/pan-tilt-gimbal-tft-migrations/[0-9]{8}T[0-9]{6}Z-\" + expected_release[:12],
-                receipt[\"backup_dir\"],
-            ) is not None,
+            and backup_dir_exists,
     }
 
 if mode == \"preflight\":
@@ -1484,7 +1493,10 @@ def verify_release(root: Path, manifest: dict[str, Any], *, preflight: bool = Fa
             report = {
                 "id": component["id"],
                 "host": component["host"],
+                "expected_release_identity": release_id,
+                "source_commit": manifest["commit"],
                 "passed": remote.get("passed") is True,
+                "checks": remote.get("checks", {}),
                 "services": remote.get("services", {}),
                 "running_release_identity": remote.get("running_release_identity", "unknown"),
                 "running_release_identity_source": remote.get("running_release_identity_source"),

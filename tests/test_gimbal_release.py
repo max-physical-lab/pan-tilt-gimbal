@@ -399,8 +399,11 @@ def test_apply_unsupported_component_never_invokes_deployer(tmp_path: Path):
 
 def test_verify_reports_process_identity_only_and_preserves_unknown(migration_release):
     root, git, manifest = migration_release
+    expected_release = release._release_id(manifest["components"][0], manifest["commit"])
+    checks = {"migration_receipt_matches_release": False, "rollback_backup_present": False}
     remote_result = {
         "passed": False,
+        "checks": checks,
         "services": {},
         "running_release_identity": "unknown",
         "running_release_identity_source": None,
@@ -414,9 +417,14 @@ def test_verify_reports_process_identity_only_and_preserves_unknown(migration_re
         result = release.verify_release(root, manifest)
     assert result["components"][0]["running_release_identity"] == "unknown"
     assert result["components"][0]["running_release_identity_source"] is None
+    assert result["components"][0]["expected_release_identity"] == expected_release
+    assert result["components"][0]["source_commit"] == manifest["commit"]
+    assert result["components"][0]["checks"] == checks
     assert remote.call_args.args[1] == "verify"
     remote_source = release._remote_script().decode()
     assert 'Path("/proc", pid, "environ").read_bytes()' in remote_source
+    assert 'command(["sudo", "-n", "cat", str(RECEIPT)])' in remote_source
+    assert '["sudo", "-n", "test", "-d", str(backup_path)]' in remote_source
     assert "sha256sum" not in remote_source
 
 
@@ -459,6 +467,8 @@ def test_embedded_remote_python_is_syntactically_valid_and_reads_pid_environment
     assert 'Path("/sys/bus/spi/devices/spi0.0/uevent")' in remote_python
     assert '"boot_persistence_verified"' in remote_python
     assert '"legacy_runtime_panel_and_driver_present"' in remote_python
+    assert '"rollback_backup_present"' in remote_python
+    assert '"backup_dir": str(backup_path) if backup_dir_exists else None' in remote_python
     assert 'value(["dtoverlay", "-l"])' not in remote_python
     assert "sha256sum" not in remote_python
 
