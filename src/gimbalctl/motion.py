@@ -71,6 +71,8 @@ class MotionIntent:
     valid_for_seconds: float
 
     def __post_init__(self) -> None:
+        if not isinstance(self.mode, MotionMode):
+            raise ValueError("mode must be a MotionMode")
         if self.axis not in (1, 2):
             raise ValueError("axis must be 1 or 2")
         if self.sequence < 1:
