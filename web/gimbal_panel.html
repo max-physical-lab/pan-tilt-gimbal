@@ -206,8 +206,8 @@
         <div class="metric"><label>歸零座標</label><span data-field="zero"></span></div>
       </div>
       <div class="speed-control">
-        <label>平台目標角速度 <strong class="value" data-field="target">0°/s</strong></label>
-        <input data-speed data-hold-to-run type="range" min="-1000" max="1000" step="1" value="0" aria-label="水平角速度" aria-describedby="rate-hint-1" disabled>
+        <label><span data-field="target-label">平台目標角速度</span> <strong class="value" data-field="target">0°/s</strong></label>
+        <input data-speed data-hold-to-run type="range" min="-1000" max="1000" step="1" value="0" aria-label="水平目標速度" aria-describedby="rate-hint-1" disabled>
         <div class="range-labels"><span>反轉</span><span>停止</span><span>正轉</span></div>
         <p class="hint rate-hint" id="rate-hint-1">按住並拖動；放開後減速停下。</p>
       </div>
@@ -220,7 +220,7 @@
         <div class="motion-observation" data-field="motion-timing">控制延遲：等待速度命令</div>
         <div class="readout">
           <div class="metric"><label>原始 Encoder</label><span data-field="raw"></span></div>
-          <div class="metric"><label>角度誤差</label><span data-field="angle-error"></span></div>
+          <div class="metric"><label title="SERVO42D 馬達軸位置誤差">馬達位置誤差</label><span data-field="angle-error"></span></div>
         </div>
       </details>
     </section>
@@ -244,8 +244,8 @@
         <div class="metric"><label>歸零座標</label><span data-field="zero"></span></div>
       </div>
       <div class="speed-control">
-        <label>平台目標角速度 <strong class="value" data-field="target">0°/s</strong></label>
-        <input data-speed data-hold-to-run type="range" min="-1000" max="1000" step="1" value="0" aria-label="垂直角速度" aria-describedby="rate-hint-2" disabled>
+        <label><span data-field="target-label">平台目標角速度</span> <strong class="value" data-field="target">0°/s</strong></label>
+        <input data-speed data-hold-to-run type="range" min="-1000" max="1000" step="1" value="0" aria-label="垂直目標速度" aria-describedby="rate-hint-2" disabled>
         <div class="range-labels"><span>反轉</span><span>停止</span><span>正轉</span></div>
         <p class="hint rate-hint" id="rate-hint-2">按住並拖動；放開後減速停下。</p>
       </div>
@@ -258,7 +258,7 @@
         <div class="motion-observation" data-field="motion-timing">控制延遲：等待速度命令</div>
         <div class="readout">
           <div class="metric"><label>原始 Encoder</label><span data-field="raw"></span></div>
-          <div class="metric"><label>角度誤差</label><span data-field="angle-error"></span></div>
+          <div class="metric"><label title="SERVO42D 馬達軸位置誤差">馬達位置誤差</label><span data-field="angle-error"></span></div>
         </div>
       </details>
     </section>
@@ -327,7 +327,7 @@
           </svg>
           <div id="motion-trace-position" class="motion-trace-readout">所選時間窗內 Encoder 位移：—</div>
           <div class="motion-trace-legend"><span class="target">目標速度</span><span class="encoder">Encoder 推算速度</span><span class="driver">驅動器回報點</span></div>
-          <p class="motion-trace-note">速度按平台 °/s 顯示（馬達 6 圈＝平台 1 圈）。運動時每 0.2 秒讀多圈 Encoder，停止後再留 2.5 秒；命令優先，繁忙時會標記漏取。最多保留 16,384 點於記憶體，不寫 SD；API 服務重啟會清空。可看速度停頓與起伏，不是高速振動量測。</p>
+          <p class="motion-trace-note">已校正軸以平台 °/s 顯示；未校正軸以馬達 RPM 顯示（水平目前為 6:1）。運動時每 0.2 秒讀 Encoder，停止後再留 2.5 秒；最多保留 16,384 點於記憶體，不寫 SD。</p>
         </div>
       </details>
       <div class="diagnostic-block">
@@ -367,7 +367,7 @@
     const fmt = (value, digits = 3) => value == null ? '—' : Number(value).toFixed(digits);
     function axisCard(id) { return document.querySelector(`.axis[data-axis="${id}"]`); }
     const encoderMotionHistory = new Map();
-    const MOTOR_TO_PLATFORM_GEAR_RATIO = 6;
+    const latestAxisStatus = new Map();
     const ENCODER_COUNTS_PER_MOTOR_REV = 16384;
     const ENCODER_MOTION_WINDOW_MS = 4000;
     const ENCODER_MOTION_STALE_SECONDS = 2.5;
@@ -381,28 +381,50 @@
       return Number.isFinite(number) ? number : null;
     }
 
+    function axisGearReductionRatio(axis) {
+      if (axis?.platform_scale_configured !== true) return null;
+      const ratio = finiteNumber(axis.gear_reduction_ratio_motor_rev_per_platform_rev);
+      return ratio != null && ratio > 0 ? ratio : null;
+    }
+
+    function motorDegreesToPlatformDegrees(axis, motorDegrees) {
+      const ratio = axisGearReductionRatio(axis);
+      const value = finiteNumber(motorDegrees);
+      return ratio == null || value == null ? null : value / ratio;
+    }
+
+    function motorRpmToPlatformDegreesPerSecond(axis, rpm) {
+      const ratio = axisGearReductionRatio(axis);
+      const value = finiteNumber(rpm);
+      return ratio == null || value == null ? null : value * 6 / ratio;
+    }
+
     function encoderPositionDegrees(axis) {
+      const ratio = axisGearReductionRatio(axis);
+      if (ratio == null) return null;
       const platformDegrees = finiteNumber(axis.platform_angle_degrees);
       if (platformDegrees != null) return platformDegrees;
       const rawDegrees = finiteNumber(axis.raw_encoder_degrees);
-      if (rawDegrees != null) return rawDegrees / MOTOR_TO_PLATFORM_GEAR_RATIO;
+      if (rawDegrees != null) return rawDegrees / ratio;
       const cumulativeDegrees = finiteNumber(axis.encoder_cumulative_degrees);
-      if (cumulativeDegrees != null) return cumulativeDegrees / MOTOR_TO_PLATFORM_GEAR_RATIO;
+      if (cumulativeDegrees != null) return cumulativeDegrees / ratio;
       const rawCounts = finiteNumber(axis.raw_encoder_counts);
       const countsPerTurn = finiteNumber(axis.encoder_absolute_max);
       if (rawCounts == null || countsPerTurn == null || countsPerTurn < 1) return null;
-      return rawCounts * 360 / (countsPerTurn + 1) / MOTOR_TO_PLATFORM_GEAR_RATIO;
+      return rawCounts * 360 / (countsPerTurn + 1) / ratio;
     }
 
     function observeEncoderMotion(axis, motorPowerOn, statusAgeSeconds, commandActive) {
       const id = Number(axis.node_id);
       const position = encoderPositionDegrees(axis);
       const age = finiteNumber(statusAgeSeconds);
-      if (!motorPowerOn || !axis.online || age == null || age > ENCODER_MOTION_STALE_SECONDS || position == null) {
+      if (!motorPowerOn || !axis.online || age == null || age > ENCODER_MOTION_STALE_SECONDS
+        || axisGearReductionRatio(axis) == null || position == null) {
         encoderMotionHistory.delete(id);
         const reason = !motorPowerOn ? '馬達電源關閉'
           : !axis.online ? '軸離線'
           : age == null || age > ENCODER_MOTION_STALE_SECONDS ? '位置資料過期'
+          : axisGearReductionRatio(axis) == null ? '平台傳動比未校正'
           : 'Encoder 位置不可用';
         return {state: 'unavailable', reason, rate: null, spanMs: 0, range: 0};
       }
@@ -650,6 +672,8 @@
     function renderMotionTrace(trace) {
       const axisId = Number(document.querySelector('#motion-trace-axis').value);
       const windowSeconds = Number(document.querySelector('#motion-trace-window').value);
+      const gearRatio = axisGearReductionRatio(trace);
+      const platformUnits = gearRatio != null;
       const now = Number(trace.server_monotonic);
       const start = now - windowSeconds;
       const samples = (Array.isArray(trace.samples) ? trace.samples : [])
@@ -657,24 +681,23 @@
         .sort((a, b) => Number(a.monotonic) - Number(b.monotonic));
       const visible = samples.filter(sample => Number(sample.monotonic) >= start && Number(sample.monotonic) <= now);
       const encoders = visible.filter(sample => sample.kind === 'encoder');
-      const encoderRate = sample => {
-        const explicit = finiteNumber(sample.platform_degrees_per_second);
-        if (explicit != null) return explicit;
-        const rpm = finiteNumber(sample.encoder_rpm);
-        return rpm == null ? null : rpm * 6 / MOTOR_TO_PLATFORM_GEAR_RATIO;
+      const traceRate = (sample, platformField, rpmField) => {
+        if (platformUnits) {
+          const explicit = finiteNumber(sample[platformField]);
+          if (explicit != null) return explicit;
+        }
+        const rpm = finiteNumber(sample[rpmField]);
+        return rpm == null ? null : platformUnits ? rpm * 6 / gearRatio : rpm;
       };
-      const targetRate = sample => {
-        const explicit = finiteNumber(sample.target_platform_degrees_per_second);
-        if (explicit != null) return explicit;
-        const rpm = finiteNumber(sample.target_rpm);
-        return rpm == null ? null : rpm * 6 / MOTOR_TO_PLATFORM_GEAR_RATIO;
-      };
-      const driverRate = sample => {
-        const explicit = finiteNumber(sample.driver_platform_degrees_per_second);
-        if (explicit != null) return explicit;
-        const rpm = finiteNumber(sample.driver_rpm);
-        return rpm == null ? null : rpm * 6 / MOTOR_TO_PLATFORM_GEAR_RATIO;
-      };
+      const encoderRate = sample => traceRate(
+        sample, 'platform_degrees_per_second', 'encoder_rpm',
+      );
+      const targetRate = sample => traceRate(
+        sample, 'target_platform_degrees_per_second', 'target_rpm',
+      );
+      const driverRate = sample => traceRate(
+        sample, 'driver_platform_degrees_per_second', 'driver_rpm',
+      );
       const validEncoders = encoders.filter(sample => sample.status === 'ok' && encoderRate(sample) != null);
       if (!visible.length) {
         motionTraceMeta.textContent = '尚無運動資料';
@@ -752,17 +775,19 @@
         && finiteNumber(sample.encoder_counts) != null);
       const windowDeltaCounts = positions.length >= 2
         ? Number(positions.at(-1).encoder_counts) - Number(positions[0].encoder_counts) : null;
-      const windowDeltaDegrees = windowDeltaCounts == null
-        ? null : windowDeltaCounts * 360 / ENCODER_COUNTS_PER_MOTOR_REV / MOTOR_TO_PLATFORM_GEAR_RATIO;
+      const windowDeltaMotorDegrees = windowDeltaCounts == null
+        ? null : windowDeltaCounts * 360 / ENCODER_COUNTS_PER_MOTOR_REV;
+      const windowDeltaAxisDegrees = windowDeltaMotorDegrees == null
+        ? null : platformUnits ? windowDeltaMotorDegrees / gearRatio : windowDeltaMotorDegrees;
       const gaps = encoders.map(sample => finiteNumber(sample.sample_gap_ms)).filter(value => value != null);
       const maxGap = gaps.length ? Math.max(...gaps) : null;
-      motionTracePosition.textContent = windowDeltaDegrees == null
+      motionTracePosition.textContent = windowDeltaAxisDegrees == null
         ? '所選時間窗內 Encoder 位移：等待第二個位置樣本'
-        : `所選時間窗內 Encoder 位移：${windowDeltaDegrees > 0 ? '+' : ''}${fmt(windowDeltaDegrees, 3)}° 平台角度`;
+        : `所選時間窗內 Encoder 位移：${windowDeltaAxisDegrees > 0 ? '+' : ''}${fmt(windowDeltaAxisDegrees, 3)}° ${platformUnits ? '平台' : '馬達軸'}`;
       motionTraceMeta.textContent = `${validEncoders.length} 個實測點／${age == null ? '尚無回讀' : `${age.toFixed(1)} 秒前`}／取樣間隔最大 ${maxGap == null ? '—' : `${(maxGap / 1000).toFixed(2)}s`}／命令 ${transmittedCommands.length}送出、${notTransmitted}未送／此服務漏取 ${busy}、讀取錯誤 ${errors} 次／緩衝溢出 ${trace.dropped || 0}／${sessionLabel}`;
       const half = windowSeconds / 2;
       motionTraceChart.innerHTML = `${grid}${xGrid}
-        <text x="${left}" y="18">平台 °/s</text>
+        <text x="${left}" y="18">${platformUnits ? '平台 °/s' : '馬達 RPM'}</text>
         <text x="${left}" y="270">-${windowSeconds}s</text>
         <text x="${(left + right) / 2}" y="270" text-anchor="middle">-${half}s</text>
         <text x="${right}" y="270" text-anchor="end">現在</text>
@@ -800,8 +825,11 @@
       const normalized = Math.log1p(magnitude * Math.expm1(SPEED_CURVE)) / SPEED_CURVE;
       return Math.round(Math.sign(value) * normalized * SPEED_SLIDER_MAX);
     }
-    function commandSpeedLabel(command) {
-      const degrees = Number(command) * 6 / MOTOR_TO_PLATFORM_GEAR_RATIO;
+    function commandSpeedLabel(command, axisOrId) {
+      const axis = typeof axisOrId === 'number' ? latestAxisStatus.get(axisOrId) : axisOrId;
+      const rpm = finiteNumber(command) ?? 0;
+      const degrees = motorRpmToPlatformDegreesPerSecond(axis, rpm);
+      if (degrees == null) return `${rpm > 0 ? '+' : ''}${fmt(rpm, 0)} RPM`;
       return `${degrees > 0 ? '+' : ''}${fmt(degrees, 0)}°/s`;
     }
     function formatUptime(seconds) {
@@ -969,7 +997,12 @@
       }
     }
     function renderAxis(axis, motorPowerOn, motionHealth = {}, lease = {}, statusAgeSeconds = null) {
-      const card = axisCard(axis.node_id);
+      const id = Number(axis.node_id);
+      const card = axisCard(id);
+      latestAxisStatus.set(id, axis);
+      const gearRatio = axisGearReductionRatio(axis);
+      card.querySelector('[data-field="target-label"]').textContent = gearRatio == null
+        ? '馬達目標轉速' : '平台目標角速度';
       updateMotionEvidence(axis.node_id, axis, motorPowerOn, motionHealth, lease, statusAgeSeconds);
       const pendingSpeed = speedState.get(axis.node_id);
       if (pendingSpeed && (!motorPowerOn || !axis.can_enabled)) {
@@ -988,10 +1021,13 @@
         healthField.textContent = `驅動器轉速回報：${loading ? '更新中' : '軸離線'}${failureStreak ? `／連續讀取失敗 ${failureStreak} 次` : ''}`;
         healthField.classList.toggle('degraded', motionHealth.verification_state === 'unverified');
         updateMotionTiming(axis.node_id, motionHealth);
-        for (const field of ['speed', 'angular', 'absolute', 'carry', 'cumulative', 'raw', 'zero', 'angle-error']) {
+        for (const field of ['speed', 'absolute', 'carry', 'raw', 'angle-error']) {
           card.querySelector(`[data-field="${field}"]`).textContent = '—';
         }
-        card.querySelector('[data-field="target"]').textContent = commandSpeedLabel(0);
+        for (const field of ['angular', 'cumulative', 'zero']) {
+          card.querySelector(`[data-field="${field}"]`).textContent = gearRatio == null ? '未校正' : '—';
+        }
+        card.querySelector('[data-field="target"]').textContent = commandSpeedLabel(0, axis);
         card.querySelector('[data-speed]').value = 0;
         card.querySelector('[data-speed]').disabled = true;
         card.querySelector('[data-enable]').disabled = true;
@@ -1016,20 +1052,24 @@
         ? finiteNumber(axis.encoder_platform_angular_velocity_degrees_per_second) : null;
       const encoderAngular = serverAngular ?? (browserObservation.spanMs >= 1000
         ? browserObservation.rate : null);
-      card.querySelector('[data-field="angular"]').textContent = encoderAngular == null
-        ? (browserObservation.state === 'warming' ? '觀測中…' : '—')
+      card.querySelector('[data-field="angular"]').textContent = gearRatio == null
+        ? '未校正'
+        : encoderAngular == null
+          ? (browserObservation.state === 'warming' ? '觀測中…' : '—')
         : `${fmt(encoderAngular)}°/s`;
       card.querySelector('[data-field="absolute"]').textContent = `${axis.encoder_absolute_value} / ${axis.encoder_absolute_max}`;
       card.querySelector('[data-field="carry"]').textContent = `${axis.encoder_turn_carry}`;
       const motorAngle = finiteNumber(axis.encoder_cumulative_degrees);
       const platformAngle = finiteNumber(axis.platform_angle_degrees)
-        ?? (motorAngle == null ? null : motorAngle / MOTOR_TO_PLATFORM_GEAR_RATIO);
-      card.querySelector('[data-field="cumulative"]').textContent = `${fmt(platformAngle)}°`;
+        ?? motorDegreesToPlatformDegrees(axis, motorAngle);
+      card.querySelector('[data-field="cumulative"]').textContent = gearRatio == null
+        ? '未校正' : `${fmt(platformAngle)}°`;
       card.querySelector('[data-field="raw"]').textContent = `${axis.raw_encoder_counts} counts`;
       const motorZero = finiteNumber(axis.zero_relative_degrees);
       const platformZero = finiteNumber(axis.platform_zero_relative_degrees)
-        ?? (motorZero == null ? null : motorZero / MOTOR_TO_PLATFORM_GEAR_RATIO);
-      card.querySelector('[data-field="zero"]').textContent = `${fmt(platformZero)}°`;
+        ?? motorDegreesToPlatformDegrees(axis, motorZero);
+      card.querySelector('[data-field="zero"]').textContent = gearRatio == null
+        ? '未校正' : `${fmt(platformZero)}°`;
       card.querySelector('[data-field="angle-error"]').textContent = `${fmt(axis.angle_error_degrees)}°`;
       const speed = card.querySelector('[data-speed]');
       const localState = speedState.get(axis.node_id);
@@ -1041,7 +1081,7 @@
         ? finiteNumber(localState.desired) ?? 0
         : lease.active === true ? finiteNumber(motionHealth.last_requested_speed_rpm) ?? 0 : 0;
       if (document.activeElement !== speed) speed.value = rpmToSlider(commandRpm);
-      card.querySelector('[data-field="target"]').textContent = commandSpeedLabel(commandRpm);
+      card.querySelector('[data-field="target"]').textContent = commandSpeedLabel(commandRpm, axis);
       speed.disabled = actionBusy || !motorPowerOn || !axis.can_enabled;
       card.querySelector('[data-enable]').disabled = actionBusy || !motorPowerOn;
       card.querySelector('[data-disable]').disabled = actionBusy || !motorPowerOn;
@@ -1049,6 +1089,7 @@
       card.querySelector('[data-zero]').disabled = actionBusy || !motorPowerOn;
     }
     function renderUnavailable() {
+      latestAxisStatus.clear();
       const powerState = document.querySelector('#motor-power-state');
       powerState.textContent = '無法連線';
       powerState.className = 'status-pill off';
@@ -1061,6 +1102,7 @@
         for (const field of ['can', 'speed', 'angular', 'absolute', 'carry', 'cumulative', 'raw', 'zero', 'angle-error', 'motion-health', 'motion-evidence']) {
           card.querySelector(`[data-field="${field}"]`).textContent = '—';
         }
+        card.querySelector('[data-field="target-label"]').textContent = '目標速度';
         card.querySelector('[data-field="target"]').textContent = '—';
         card.querySelector('[data-speed]').disabled = true;
         card.querySelector('[data-enable]').disabled = true;
@@ -1578,7 +1620,7 @@
     function sendSpeed(id, value) {
       const card = axisCard(id);
       const rpm = sliderToRpm(value);
-      card.querySelector('[data-field="target"]').textContent = commandSpeedLabel(rpm);
+      card.querySelector('[data-field="target"]').textContent = commandSpeedLabel(rpm, id);
       const state = speedState.get(id) || {
         desired: null, timer: null, inFlight: false, heartbeatTimer: null,
         leaseGeneration: null, leaseSpeed: null, lastCommandStartedAt: null,

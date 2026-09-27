@@ -28,6 +28,7 @@ def test_operator_shell_answers_the_core_questions_without_backend_jargon() -> N
         "目標角速度",
         "累計角度",
         "單圈 Encoder",
+        "馬達位置誤差",
         "鏡頭",
     ):
         assert label in shell
@@ -116,7 +117,7 @@ def test_speed_command_readback_and_encoder_motion_are_distinct_evidence() -> No
     assert "command_without_motion" in html
     assert "位置穩定 ≥" in html
     assert "lease.active === true ? finiteNumber(motionHealth.last_requested_speed_rpm)" in html
-    assert "commandSpeedLabel(commandRpm)" in html
+    assert "commandSpeedLabel(commandRpm, axis)" in html
     assert "state.lastCommandStatus = 'unknown'" in html
     assert "ENCODER_MOTION_STALE_SECONDS = 2.5" in html
     assert "ENCODER_SETTLED_WINDOW_MS = 2400" in html
@@ -140,7 +141,13 @@ def test_motion_trace_is_lazy_time_bounded_and_gear_corrected() -> None:
     assert "收合時不取資料" in html
     assert "最近 10 秒" in html and "最近 30 秒" in html and "最近 60 秒" in html
     assert "api/motion-trace?axis=" in html
-    assert "MOTOR_TO_PLATFORM_GEAR_RATIO = 6" in html
+    assert "function axisGearReductionRatio(axis)" in html
+    assert "axisGearReductionRatio(trace)" in html
+    assert "gear_reduction_ratio_motor_rev_per_platform_rev" in html
+    assert "馬達 RPM" in html
+    assert "MOTOR_TO_PLATFORM_GEAR_RATIO" not in html
+    assert "平台傳動比未校正" in html
+    assert html.count('<span data-field="target-label">') == 2
     assert "ENCODER_COUNTS_PER_MOTOR_REV = 16384" in html
     assert "platform_angle_degrees" in html
     assert "platform_degrees_per_second" in html

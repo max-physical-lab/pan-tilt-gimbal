@@ -16,7 +16,6 @@ sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
 from gimbal_control_api import (  # noqa: E402
     AXES,
     AUTOMATIC_MOTOR_POWER_CUT,
-    GEAR_REDUCTION_RATIO,
     MAX_SPEED_RPM,
     MOTOR_POWER_GPIO,
     MOTION_TRACE_MAX_SAMPLES,
@@ -32,13 +31,16 @@ from gimbal_control_api import (  # noqa: E402
     EncoderVelocityEstimator,
     StatusBusy,
     _fan_payload,
+    _loading_axis,
+    _power_off_axis,
     _readiness_payload,
 )
+from gimbalctl.axis_calibration import PAN_GEAR_REDUCTION_RATIO  # noqa: E402
 
 
 def test_web_speed_ceiling_matches_servo42d_command_ceiling() -> None:
     assert MAX_SPEED_RPM == 1500
-    assert GEAR_REDUCTION_RATIO == 6.0
+    assert PAN_GEAR_REDUCTION_RATIO == 6.0
 
 
 def test_motor_api_does_not_claim_live_fan_state_or_control_ownership() -> None:
@@ -252,16 +254,29 @@ def test_motor_status_exposes_encoder_velocity_separately_from_drive_speed() -> 
             return False
 
         def read_multi_turn_encoder(self, node_id: int, *, timeout: float) -> object:
-            return SimpleNamespace(value=0, carry=0, cumulative_counts=0, cumulative_degrees=0.0)
+            degrees = 0.0 if node_id == 1 else 360.0
+            return SimpleNamespace(
+                value=0,
+                carry=0,
+                cumulative_counts=0,
+                cumulative_degrees=degrees,
+            )
 
         def read_encoder(self, node_id: int, *, timeout: float) -> object:
-            return SimpleNamespace(axis=0, motor_degrees=0.0)
+            return SimpleNamespace(
+                axis=0 if node_id == 1 else 16384,
+                motor_degrees=0.0 if node_id == 1 else 360.0,
+            )
 
         def read_raw_encoder(self, node_id: int, *, timeout: float) -> object:
-            return SimpleNamespace(axis=16 if node_id == 1 else 0, motor_degrees=0.0)
+            counts = 16 if node_id == 1 else 32
+            return SimpleNamespace(
+                axis=counts,
+                motor_degrees=counts * 360.0 / 16384,
+            )
 
         def read_speed(self, node_id: int, *, timeout: float) -> object:
-            return SimpleNamespace(rpm=0)
+            return SimpleNamespace(rpm=0 if node_id == 1 else 5)
 
         def read_angle_error(self, node_id: int, *, timeout: float) -> float:
             return 0.0
@@ -280,8 +295,11 @@ def test_motor_status_exposes_encoder_velocity_separately_from_drive_speed() -> 
     state.bus_session = fake_session
     status = state.motor_status()
     pan = status["axes"][0]
+    tilt = status["axes"][1]
 
     assert pan["speed_rpm"] == 0
+    assert pan["platform_scale_configured"] is True
+    assert pan["gear_reduction_ratio_motor_rev_per_platform_rev"] == 6.0
     assert pan["encoder_velocity_state"] == "valid"
     assert pan["encoder_velocity_delta_counts"] == 16
     assert pan["encoder_velocity_rpm"] == pytest.approx(0.07324, abs=0.0001)
@@ -293,6 +311,24 @@ def test_motor_status_exposes_encoder_velocity_separately_from_drive_speed() -> 
     )
     assert pan["platform_angular_velocity_degrees_per_second"] == 0.0
     assert pan["platform_angle_degrees"] == 0.0
+
+    assert tilt["speed_rpm"] == 5
+    assert tilt["angular_velocity_degrees_per_second"] == 30.0
+    assert tilt["encoder_cumulative_degrees"] == 360.0
+    assert tilt["raw_encoder_counts"] == 32
+    assert tilt["platform_scale_configured"] is False
+    assert tilt["gear_reduction_ratio_motor_rev_per_platform_rev"] is None
+    assert tilt["platform_angular_velocity_degrees_per_second"] is None
+    assert tilt["platform_angle_degrees"] is None
+    assert tilt["encoder_platform_angular_velocity_degrees_per_second"] is None
+    assert tilt["platform_zero_relative_degrees"] is None
+
+
+def test_tilt_calibration_metadata_survives_power_off_and_loading_states() -> None:
+    for axis in (_power_off_axis(2, AXES[2]), _loading_axis(2, AXES[2])):
+        assert axis["platform_scale_configured"] is False
+        assert axis["gear_reduction_ratio_motor_rev_per_platform_rev"] is None
+        assert axis["platform_angular_velocity_degrees_per_second"] is None
 
 
 def test_speed_lease_expires_without_heartbeat() -> None:
@@ -497,6 +533,31 @@ def test_speed_command_trace_correlates_requested_and_driver_speed() -> None:
     assert command["trace_sequence"] == trace["latest_sequence"] == 1
 
 
+def test_tilt_speed_command_keeps_platform_conversion_unknown() -> None:
+    class TraceBus:
+        def send_speed(self, node_id: int, **kwargs: object) -> None:
+            return None
+
+        def read_speed(self, node_id: int, *, timeout: float) -> object:
+            return SimpleNamespace(rpm=42)
+
+    state = speed_state_with_fake_bus(TraceBus())
+    result = state.set_speed(2, 40, request_id="req-tilt", client="127.0.0.1")
+    trace = state.motion_trace_snapshot(node_id=2)
+    command = trace["samples"][-1]
+
+    assert result["status"] == "ok"
+    assert result["requested_speed_rpm"] == 40
+    assert result["requested_angular_velocity_degrees_per_second"] == 240.0
+    assert result["requested_platform_angular_velocity_degrees_per_second"] is None
+    assert trace["platform_scale_configured"] is False
+    assert trace["gear_reduction_ratio_motor_rev_per_platform_rev"] is None
+    assert command["target_rpm"] == 40
+    assert command["driver_rpm"] == 42
+    assert command["target_platform_degrees_per_second"] is None
+    assert command["driver_platform_degrees_per_second"] is None
+
+
 def test_motion_trace_encoder_speed_uses_real_sample_interval() -> None:
     class EncoderBus:
         value = 1000
@@ -523,6 +584,29 @@ def test_motion_trace_encoder_speed_uses_real_sample_interval() -> None:
         100 * 60 / 16384 / (measured["sample_gap_ms"] / 1000),
         rel=0.001,
     )
+
+
+def test_tilt_motion_trace_retains_motor_rpm_without_fake_platform_rate() -> None:
+    class EncoderBus:
+        value = 1000
+
+        def read_raw_encoder(self, node_id: int, *, timeout: float) -> object:
+            return SimpleNamespace(axis=self.value)
+
+    bus = EncoderBus()
+    state = speed_state_with_fake_bus(bus)
+
+    state._sample_motion_encoder(2, 6, True, 1.0)
+    time.sleep(0.05)
+    bus.value += 100
+    state._sample_motion_encoder(2, 6, True, 0.8)
+    trace = state.motion_trace_snapshot(node_id=2)
+    measured = trace["samples"][-1]
+
+    assert trace["platform_scale_configured"] is False
+    assert measured["encoder_rpm"] is not None
+    assert measured["platform_degrees_per_second"] is None
+    assert measured["target_platform_degrees_per_second"] is None
 
 
 def test_motion_trace_backs_off_after_encoder_read_error() -> None:

@@ -40,6 +40,12 @@ from gimbalctl.gimbal_can import (  # noqa: E402
     SlcanBus,
     find_canable_channel,
 )
+from gimbalctl.axis_calibration import (  # noqa: E402
+    PAN_GEAR_REDUCTION_RATIO,
+    motor_degrees_to_platform_degrees,
+    motor_rpm_to_platform_degrees_per_second,
+    platform_scale_payload,
+)
 from gimbalctl.gpio import GpioError, GpioState, PinctrlLine  # noqa: E402
 from gimbalctl.gimbal_sweep_runtime import (  # noqa: E402
     EXPERIMENT_SPEED_LEASE_SECONDS,
@@ -91,7 +97,6 @@ MANUAL_POWER_CUT_CONFIRMATION_FIELD = "manual_confirmation"
 # Current wiring: GPIO17 drives the LR7843 motor-supply switch.  The fan is
 # hardwired always-on and deliberately has no GPIO object or software switch.
 MOTOR_POWER_GPIO = 17
-GEAR_REDUCTION_RATIO = 6.0  # User-confirmed: motor turns 6x for one platform revolution.
 STATUS_REFRESH_INTERVAL = 0.8
 ENCODER_VELOCITY_WINDOW_SECONDS = 1.6
 ENCODER_VELOCITY_MIN_SPAN_SECONDS = 0.25
@@ -599,7 +604,7 @@ class ApiState:
                     "pan_zero_relative_platform_degrees": (
                         coordinate.axis * 360.0
                         / DEFAULT_ENCODER_COUNTS_PER_REVOLUTION
-                        / GEAR_REDUCTION_RATIO
+                        / PAN_GEAR_REDUCTION_RATIO
                     ),
                     "pan_coordinate_counts": coordinate.axis,
                     "status_observed_at_utc": datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
@@ -647,7 +652,7 @@ class ApiState:
                 "zero_relative_platform_degrees": (
                     coordinate_counts * 360.0
                     / DEFAULT_ENCODER_COUNTS_PER_REVOLUTION
-                    / GEAR_REDUCTION_RATIO
+                    / PAN_GEAR_REDUCTION_RATIO
                 ),
                 "speed_rpm": int(speed.rpm),
             }
@@ -1188,12 +1193,12 @@ class ApiState:
                 "command_transmitted": sent_at is not None,
                 "node_id": node_id,
                 "target_rpm": speed_rpm,
-                "target_platform_degrees_per_second": speed_rpm * 6.0 / GEAR_REDUCTION_RATIO,
+                "target_platform_degrees_per_second": motor_rpm_to_platform_degrees_per_second(
+                    node_id, speed_rpm
+                ),
                 "driver_rpm": result.get("speed_readback_rpm"),
-                "driver_platform_degrees_per_second": (
-                    None
-                    if result.get("speed_readback_rpm") is None
-                    else result["speed_readback_rpm"] * 6.0 / GEAR_REDUCTION_RATIO
+                "driver_platform_degrees_per_second": motor_rpm_to_platform_degrees_per_second(
+                    node_id, result.get("speed_readback_rpm")
                 ),
                 "command_sequence": result.get("command_sequence"),
                 "request_id": request_id,
@@ -1244,7 +1249,9 @@ class ApiState:
                     "monotonic": round(started_at, 6),
                     "node_id": node_id,
                     "target_rpm": target_rpm,
-                    "target_platform_degrees_per_second": target_rpm * 6.0 / GEAR_REDUCTION_RATIO,
+                    "target_platform_degrees_per_second": motor_rpm_to_platform_degrees_per_second(
+                        node_id, target_rpm
+                    ),
                     "lease_active": lease_active,
                     "lease_remaining_seconds": lease_remaining,
                     "status": "skipped_control_busy",
@@ -1307,17 +1314,17 @@ class ApiState:
                 "monotonic": round(observed_at, 6),
                 "node_id": node_id,
                 "target_rpm": target_rpm,
-                "target_platform_degrees_per_second": target_rpm * 6.0 / GEAR_REDUCTION_RATIO,
+                "target_platform_degrees_per_second": motor_rpm_to_platform_degrees_per_second(
+                    node_id, target_rpm
+                ),
                 "lease_active": lease_active,
                 "lease_remaining_seconds": lease_remaining,
                 "status": status,
                 "encoder_counts": raw_counts,
                 "encoder_delta_counts": delta_counts,
                 "encoder_rpm": encoder_rpm,
-                "platform_degrees_per_second": (
-                    None
-                    if encoder_rpm is None
-                    else encoder_rpm * 6.0 / GEAR_REDUCTION_RATIO
+                "platform_degrees_per_second": motor_rpm_to_platform_degrees_per_second(
+                    node_id, encoder_rpm
                 ),
                 "sample_gap_ms": sample_gap_ms,
                 "read_ms": elapsed_ms,
@@ -1347,6 +1354,7 @@ class ApiState:
         safe_limit = max(1, min(4096, int(limit)))
         if node_id is not None:
             _validate_axis(node_id)
+        calibration = platform_scale_payload(node_id) if node_id is not None else {}
         with self._motion_trace_lock:
             samples = [
                 copy.deepcopy(sample)
@@ -1357,6 +1365,7 @@ class ApiState:
             dropped = self._motion_trace_dropped
             retained = len(self._motion_trace)
         return {
+            **calibration,
             "samples": samples,
             "sample_interval_ms": round(MOTION_TRACE_SAMPLE_INTERVAL * 1000),
             "capacity": MOTION_TRACE_MAX_SAMPLES,
@@ -1907,6 +1916,7 @@ class ApiState:
 
                 active_nodes = set(self._active_speed_nodes())
                 for node_id, metadata in AXES.items():
+                    calibration = platform_scale_payload(node_id)
                     now = time.monotonic()
                     with self._axis_status_lock:
                         retry_after = self._axis_retry_after[node_id]
@@ -1952,12 +1962,13 @@ class ApiState:
                         axis_payload = {
                                 "node_id": node_id,
                                 "name": metadata["name"],
+                                **calibration,
                                 "online": True,
                                 "can_enabled": can_enabled,
                                 "speed_rpm": speed.rpm,
                                 "angular_velocity_degrees_per_second": speed.rpm * 6.0,
                                 "platform_angular_velocity_degrees_per_second": (
-                                    speed.rpm * 6.0 / GEAR_REDUCTION_RATIO
+                                    motor_rpm_to_platform_degrees_per_second(node_id, speed.rpm)
                                 ),
                                 "encoder_absolute_value": absolute.value,
                                 "encoder_absolute_max": DEFAULT_ENCODER_COUNTS_PER_REVOLUTION - 1,
@@ -1965,7 +1976,9 @@ class ApiState:
                                 "encoder_cumulative_counts": absolute.cumulative_counts,
                                 "encoder_cumulative_degrees": absolute.cumulative_degrees,
                                 "platform_angle_degrees": (
-                                    absolute.cumulative_degrees / GEAR_REDUCTION_RATIO
+                                    motor_degrees_to_platform_degrees(
+                                        node_id, absolute.cumulative_degrees
+                                    )
                                 ),
                                 "raw_encoder_counts": raw.axis,
                                 "raw_encoder_degrees": raw.motor_degrees,
@@ -1978,15 +1991,16 @@ class ApiState:
                                     "degrees_per_second"
                                 ],
                                 "encoder_platform_angular_velocity_degrees_per_second": (
-                                    None
-                                    if encoder_velocity["degrees_per_second"] is None
-                                    else encoder_velocity["degrees_per_second"]
-                                    / GEAR_REDUCTION_RATIO
+                                    motor_rpm_to_platform_degrees_per_second(
+                                        node_id, encoder_velocity["rpm"]
+                                    )
                                 ),
                                 "zero_relative_counts": coordinate.axis,
                                 "zero_relative_degrees": coordinate.motor_degrees,
                                 "platform_zero_relative_degrees": (
-                                    coordinate.motor_degrees / GEAR_REDUCTION_RATIO
+                                    motor_degrees_to_platform_degrees(
+                                        node_id, coordinate.motor_degrees
+                                    )
                                 ),
                                 "angle_error_degrees": error,
                                 "angle_error_message": error_message,
@@ -2002,6 +2016,7 @@ class ApiState:
                         axis_payload = {
                                 "node_id": node_id,
                                 "name": metadata["name"],
+                                **calibration,
                                 "online": False,
                                 "can_enabled": None,
                                 "speed_rpm": None,
@@ -2325,7 +2340,7 @@ class ApiState:
             "command_sequence": command_sequence,
             "requested_angular_velocity_degrees_per_second": speed_rpm * 6.0,
             "requested_platform_angular_velocity_degrees_per_second": (
-                speed_rpm * 6.0 / GEAR_REDUCTION_RATIO
+                motor_rpm_to_platform_degrees_per_second(node_id, speed_rpm)
             ),
             "command_transport": "one_way_f6_verified_by_0x32_readback",
             "command_timing": command_timing,
@@ -2816,11 +2831,14 @@ def _power_off_axis(node_id: int, metadata: dict[str, Any]) -> dict[str, Any]:
     return {
         "node_id": node_id,
         "name": metadata["name"],
+        **platform_scale_payload(node_id),
         "online": False,
         "can_enabled": None,
         "speed_rpm": 0,
         "angular_velocity_degrees_per_second": 0.0,
-        "platform_angular_velocity_degrees_per_second": 0.0,
+        "platform_angular_velocity_degrees_per_second": (
+            motor_rpm_to_platform_degrees_per_second(node_id, 0)
+        ),
         "encoder_absolute_value": None,
         "encoder_turn_carry": None,
         "encoder_cumulative_counts": None,
@@ -2848,6 +2866,7 @@ def _loading_axis(node_id: int, metadata: dict[str, Any]) -> dict[str, Any]:
     return {
         "node_id": node_id,
         "name": metadata["name"],
+        **platform_scale_payload(node_id),
         "online": False,
         "can_enabled": None,
         "speed_rpm": None,

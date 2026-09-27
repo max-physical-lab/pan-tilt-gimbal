@@ -22,9 +22,15 @@ import subprocess
 import sys
 import time
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 from urllib.error import URLError
 from urllib.request import Request, urlopen
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
+
+from gimbalctl.axis_calibration import motor_rpm_to_platform_degrees_per_second  # noqa: E402
 
 
 NODE_ID = 1
@@ -537,9 +543,11 @@ def steady_speed_test(
     if abs(start_angle) >= PLATFORM_TEST_SOFT_LIMIT_DEG:
         raise RuntimeError(f"test begins outside the ±{PLATFORM_TEST_SOFT_LIMIT_DEG:g}° platform guard")
 
-    # Motor RPM converts to platform degrees/second using the user-confirmed 6:1 reduction.
+    platform_rate = motor_rpm_to_platform_degrees_per_second(NODE_ID, speed_rpm)
+    if platform_rate is None:
+        raise RuntimeError("Pan platform scale is not calibrated; refusing a platform-angle safety estimate")
     # Reserve one second for acceleration/deceleration plus 5° for measurement/coast error.
-    estimated_travel = abs(speed_rpm) * (duration_seconds + 1.0) + 5.0
+    estimated_travel = abs(platform_rate) * (duration_seconds + 1.0) + 5.0
     if estimated_travel > STEADY_TEST_MAX_TRAVEL_DEG:
         raise ValueError(
             f"test would use up to {estimated_travel:.1f}° including stop reserve; "

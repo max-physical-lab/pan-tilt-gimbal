@@ -23,6 +23,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
+from .axis_calibration import PAN_GEAR_REDUCTION_RATIO
 from .gimbal_sweep import (
     MAX_SPEED_RPM,
     REPEAT_COUNT,
@@ -34,7 +35,6 @@ from .gimbal_sweep import (
 )
 
 
-GEAR_REDUCTION_RATIO = 6.0
 ENCODER_COUNTS_PER_MOTOR_REVOLUTION = 16_384
 F6_ACCELERATION = 255
 EXPERIMENT_SPEED_LEASE_SECONDS = 0.1
@@ -549,7 +549,7 @@ class SineSweepRuntime:
         if cell is not None:
             peak_velocity = _peak_profile_velocity(cell)
             stop_window_seconds = EXPERIMENT_SPEED_LEASE_SECONDS + SAFETY_WATCHDOG_INTERVAL_SECONDS
-            stop_acceleration_dps2 = 20_000.0 * 6.0 / GEAR_REDUCTION_RATIO
+            stop_acceleration_dps2 = 20_000.0 * 6.0 / PAN_GEAR_REDUCTION_RATIO
             stop_distance = peak_velocity * stop_window_seconds + peak_velocity**2 / (2.0 * stop_acceleration_dps2)
             margin = stop_distance + STOP_DISTANCE_MARGIN_DEGREES
             if cell.amplitude_deg + margin > MAX_PLATFORM_ANGLE_DEGREES:
@@ -887,7 +887,12 @@ class SineSweepRuntime:
             raise SweepRuntimeError("IMU axis pilot stopped without verified zero speed")
         final = stop_result["encoder_final"]
         coordinate_delta_counts = int(final["coordinate_counts"]) - int(initial["coordinate_counts"])
-        delta_platform_deg = coordinate_delta_counts * 360.0 / ENCODER_COUNTS_PER_MOTOR_REVOLUTION / GEAR_REDUCTION_RATIO
+        delta_platform_deg = (
+            coordinate_delta_counts
+            * 360.0
+            / ENCODER_COUNTS_PER_MOTOR_REVOLUTION
+            / PAN_GEAR_REDUCTION_RATIO
+        )
         if abs(delta_platform_deg) < MIN_PILOT_ENCODER_DELTA_DEGREES:
             raise SweepRuntimeError(
                 f"Pan axis pilot did not produce a measurable Encoder change: {delta_platform_deg:.4f} degree"
@@ -1091,14 +1096,14 @@ class SineSweepRuntime:
             "hardware_configuration": {
                 "pan_node_id": 1,
                 "tilt_node_id": 2,
-                "gear_reduction_ratio_motor_rev_per_platform_rev": GEAR_REDUCTION_RATIO,
+                "gear_reduction_ratio_motor_rev_per_platform_rev": PAN_GEAR_REDUCTION_RATIO,
                 "acceleration_parameter": F6_ACCELERATION,
                 "motor_power_enabled_at_preflight": state.get("motor_power_enabled"),
                 "imu_model_and_odr": "LSM6DS3; configured observer sampling about 52 Hz",
                 "servo_microstep_and_mode_readback": "not exposed by preflight; must remain unchanged and be recorded externally",
                 "observed_preflight": state,
             },
-            "gear_reduction_ratio_motor_rev_per_platform_rev": GEAR_REDUCTION_RATIO,
+            "gear_reduction_ratio_motor_rev_per_platform_rev": PAN_GEAR_REDUCTION_RATIO,
             "motor_direction_for_positive_platform_motion": calibration["encoder_direction_for_positive_platform_motion"],
             "imu_direction_for_positive_platform_motion": calibration["imu_direction_for_positive_platform_motion"],
             "f6_acceleration_parameter": F6_ACCELERATION,
@@ -1161,7 +1166,7 @@ class SineSweepRuntime:
                 target_position, target_velocity = sine_position_and_velocity(cell, elapsed)
                 motor_rpm = command_rpm_for_platform_velocity(
                     target_velocity,
-                    gear_reduction_ratio=GEAR_REDUCTION_RATIO,
+                    gear_reduction_ratio=PAN_GEAR_REDUCTION_RATIO,
                     motor_direction=int(calibration["encoder_direction_for_positive_platform_motion"]),
                 )
                 if abs(motor_rpm) > MAX_SPEED_RPM:
