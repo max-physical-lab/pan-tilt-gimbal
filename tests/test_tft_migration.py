@@ -38,6 +38,18 @@ def test_legacy_tft_migration_is_scoped_and_has_recovery_guards() -> None:
     assert 'unit_file="/etc/systemd/system/$unit"' in script
     assert 'driver_at_apply="$(readlink -f /sys/bus/spi/devices/spi0.0/driver' in script
     assert "capture_renderer_ready=1" in script
+    assert "--rollback <64-character-release-id>" in script
+    assert 'payload.get("migration_state")' in script
+    assert 'write_receipt_state rollback_in_progress false' in script
+    assert 'write_receipt_state rolled_back false' in script
+    assert 'TFT_MIGRATION_ROLLED_BACK release_id=%s old_renderer=active old_overlay=restored reboot_performed=no' in script
+    assert 'payload.get("cmdline_runtime_sha256")' in script
+    assert 'payload.get("cmdline_before_sha256")' in script
+    assert "vt.global_cursor_default=0" in script
+    assert 'systemctl is-active p900-tft-display.service' in script
+    assert 'systemctl is-active pan-tilt-gimbal-tft-display.service' in script
+    assert 'display["render_count"] >= 2' in script
+    assert 'pid != "$gimbal_pid_before"' in script or '[[ "$pid" != "$gimbal_pid_before" ]]' in script
     assert script.index('systemctl stop pan-tilt-gimbal-tft-display.service\n') < script.index(
         '"$display" capture --device-hint spi0.0'
     )

@@ -1,0 +1,622 @@
+from __future__ import annotations
+
+import ast
+from copy import deepcopy
+from datetime import datetime, timedelta, timezone
+import hashlib
+import json
+from pathlib import Path
+import subprocess
+import sys
+from unittest.mock import Mock, patch
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).parents[1]))
+
+from tools import gimbal_release as release
+
+
+COMMIT = release.APPROVED_MIGRATION_COMMIT
+BASE = "0" * 40
+OTHER_COMMIT = "b" * 40
+OTHER_HEAD = "c" * 40
+
+VALID_TFT_SOURCE = b"""\
+import os
+
+FIRMWARE_MAGIC = b"MG"
+FIRMWARE_VERSION = 1
+INIT_COMMANDS: tuple[tuple[int, bytes], ...] = ((1, b"\\xaa"),)
+
+def encode_firmware(commands=INIT_COMMANDS):
+    encoded = bytearray(FIRMWARE_MAGIC)
+    encoded.append(FIRMWARE_VERSION)
+    for command, parameters in commands:
+        if not 0 <= command <= 0xFF:
+            raise ValueError(f"command byte out of range: {command}")
+        if len(parameters) > 0xFF:
+            raise ValueError("a command cannot have more than 255 parameters")
+        encoded.extend((command, len(parameters)))
+        encoded.extend(parameters)
+    if len(encoded) == len(FIRMWARE_MAGIC) + 1:
+        raise ValueError("at least one panel command is required")
+    return bytes(encoded)
+
+def build_init_file(path):
+    payload = encode_firmware()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    try:
+        temporary.write_bytes(payload)
+        os.chmod(temporary, 0o644)
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+def main():
+    if args.command == "build-init":
+        build_init_file(args.output)
+        print(f"Wrote {len(encode_firmware())} bytes of ST7789 initialization firmware to {args.output}")
+        return 0
+"""
+
+
+class FakeGit:
+    def __init__(
+        self,
+        files: dict[str, tuple[str, bytes]],
+        changes: list[tuple[str, str]],
+        *,
+        commit: str = COMMIT,
+        head: str = COMMIT,
+        dirty: set[str] | None = None,
+    ) -> None:
+        self.files = files
+        self.changes = changes
+        self.commit = commit
+        self.head_value = head
+        self.dirty = dirty or set()
+
+    def resolve_commit(self, revision: str) -> str:
+        if revision in {"base", BASE}:
+            return BASE
+        if revision in {"HEAD", "candidate", self.commit}:
+            return self.commit
+        return revision
+
+    def head(self) -> str:
+        return self.head_value
+
+    def changed_paths(self, _base: str, _commit: str) -> list[tuple[str, str]]:
+        return self.changes
+
+    def dirty_paths(self) -> set[str]:
+        return set(self.dirty)
+
+    def file_at(self, _commit: str, path: str) -> tuple[str, bytes] | None:
+        return self.files.get(path)
+
+
+def make_migration_git(*, dirty: set[str] | None = None) -> tuple[FakeGit, bytes]:
+    deployer_bytes = b"#!/usr/bin/env bash\n# reviewed fixture\n"
+    files = {path: ("100644", (f"fixture artifact: {path}\n".encode())) for path in release.MIGRATION_ARTIFACTS}
+    files["tools/gimbal_tft_display.py"] = ("100644", VALID_TFT_SOURCE)
+    files[release.MIGRATION_DEPLOYER] = ("100755", deployer_bytes)
+    paths = [*release.MIGRATION_ARTIFACTS, release.MIGRATION_DEPLOYER]
+    changes = [("M", path) for path in paths]
+    return FakeGit(files, changes, dirty=dirty), deployer_bytes
+
+
+@pytest.fixture
+def migration_release(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    root = tmp_path / release.REPOSITORY_NAME
+    root.mkdir()
+    git, deployer_bytes = make_migration_git()
+    monkeypatch.setattr(
+        release,
+        "APPROVED_MIGRATION_DEPLOYER_SHA256",
+        hashlib.sha256(deployer_bytes).hexdigest(),
+    )
+    manifest = release.build_manifest(root, "base", git=git, created_at_utc="2026-09-28T00:00:00Z")
+    return root, git, manifest
+
+
+def make_preflight(manifest: dict, *, checks: dict[str, bool] | None = None, created: datetime | None = None) -> dict:
+    required = {
+        "host_is_lyra",
+        "target_is_pi4",
+        "legacy_renderer_active_and_enabled",
+        "legacy_backlight_active_and_enabled",
+        "gimbal_api_active",
+        "imu_observer_active",
+        "new_tft_paths_unowned",
+        "legacy_boot_include_exact",
+        "cmdline_cursor_setting_safe",
+        "legacy_overlay_and_driver_present",
+        "gpio17_output_high_and_readable",
+        "migration_lock_clear",
+        "privileged_read_checks_available",
+    }
+    result = {
+        "schema": release.PREFLIGHT_SCHEMA,
+        "manifest_sha256": manifest["manifest_sha256"],
+        "created_at_utc": (created or datetime.now(timezone.utc)).isoformat().replace("+00:00", "Z"),
+        "host": release.LYRA_HOST,
+        "target": release.LYRA_TARGET,
+        "component_id": "legacy-tft-migration",
+        "passed": True,
+        "checks": checks if checks is not None else {key: True for key in required},
+    }
+    result["preflight_sha256"] = release._record_digest(result, "preflight_sha256")
+    return result
+
+
+def make_success_receipt(manifest: dict) -> dict:
+    component = manifest["components"][0]
+    release_id = release._release_id(component, manifest["commit"])
+    receipt = {
+        "schema": release.RECEIPT_SCHEMA,
+        "status": "success",
+        "created_at_utc": release._now_utc(),
+        "manifest_sha256": manifest["manifest_sha256"],
+        "commit": manifest["commit"],
+        "component_ids": ["legacy-tft-migration"],
+        "release_id": release_id,
+        "target": release.LYRA_TARGET,
+        "service_actions": deepcopy(release.COMPONENTS["legacy-tft-migration"]["services"]),
+        "backup": {
+            "known": True,
+            "directory": f"/var/backups/pan-tilt-gimbal-tft-migrations/20260928T010203Z-{release_id[:12]}",
+        },
+        "rollback_supported": True,
+        "reboot_performed": False,
+        "safety_receipts": {
+            "gpio17_unchanged": True,
+            "temporary_experiments_stopped": False,
+            "can_or_motor_commands_sent": False,
+        },
+    }
+    receipt["receipt_sha256"] = release._record_digest(receipt, "receipt_sha256")
+    return receipt
+
+
+def seal_receipt(receipt: dict) -> dict:
+    receipt["receipt_sha256"] = release._record_digest(receipt, "receipt_sha256")
+    return receipt
+
+
+def test_component_map_pins_migration_and_refuses_initial_tft_deployers():
+    release.validate_component_map()
+    assert release.COMPONENTS["legacy-tft-migration"]["introduced_by"] == COMMIT
+    assert release.component_for_path("tools/gimbal_tft_display.py") == "legacy-tft-migration"
+    assert release.component_for_path("deploy/migrate-legacy-tft.sh") == "legacy-tft-migration"
+    for path, component_id in (
+        ("deploy/deploy-gimbal-tft-display.sh", "tft-display-deployer"),
+        ("deploy/deploy-gimbal-tft-status.sh", "tft-status-deployer"),
+    ):
+        assert release.component_for_path(path) == component_id
+        assert release.COMPONENTS[component_id]["supported"] is False
+
+
+def test_unknown_deploy_path_fails_closed():
+    with pytest.raises(release.ReleaseError, match="Unmapped changed path"):
+        release.component_for_path("deploy/unreviewed-helper.sh")
+
+
+def test_component_service_allowlist_rejects_unknown_unit():
+    altered = deepcopy(release.COMPONENTS["gimbal-api"])
+    altered["services"][0]["unit"] = "unknown-dangerous.service"
+    with patch.dict(release.COMPONENTS, {"gimbal-api": altered}):
+        with pytest.raises(release.ReleaseError, match="allowlist"):
+            release.validate_component_map()
+
+
+def test_plan_has_exact_artifact_hashes_and_only_migration_service_actions(migration_release):
+    _root, _git, manifest = migration_release
+    component = manifest["components"][0]
+    transfers = component["transfer_artifacts"]
+
+    assert component["id"] == "legacy-tft-migration"
+    assert component["apply_supported"] is True
+    assert component["deployer"]["path"] == release.MIGRATION_DEPLOYER
+    assert all(item["component_id"] == component["id"] for item in manifest["changed_files"])
+    assert all(item["host"] == release.LYRA_HOST for item in manifest["changed_files"])
+    assert all(item["service_actions"] == component["services"] for item in manifest["changed_files"])
+    assert [item["path"] for item in transfers] == [*release.MIGRATION_ARTIFACTS, release.GENERATED_FIRMWARE_PATH]
+    assert all(release.SHA256_RE.fullmatch(item["sha256"]) for item in transfers)
+    assert set(component["changed_paths"]) == set(release.MIGRATION_ARTIFACTS) | {release.MIGRATION_DEPLOYER}
+    assert {entry["unit"] for entry in manifest["restart_set"]} == {
+        "pan-tilt-gimbal-tft-display.service",
+        "pan-tilt-gimbal-tft-backlight.service",
+    }
+    assert not any("deploy-gimbal-tft-display.sh" in item["path"] for item in transfers)
+
+
+def test_firmware_builder_reads_static_ast_and_rejects_changed_encoder():
+    assert release.firmware_bytes_from_source(VALID_TFT_SOURCE) == b"MG\x01\x01\x01\xaa"
+    changed = VALID_TFT_SOURCE.replace(b"encoded.append(FIRMWARE_VERSION)", b"encoded.append(0)")
+    with pytest.raises(release.ReleaseError, match="encoder changed"):
+        release.firmware_bytes_from_source(changed)
+
+
+def test_git_repository_uses_mocked_shell_free_git_calls(tmp_path: Path):
+    runner = Mock(return_value=subprocess.CompletedProcess(["git"], 0, stdout=(COMMIT + "\n").encode(), stderr=b""))
+    git = release.GitRepository(tmp_path, runner=runner)
+
+    assert git.resolve_commit("HEAD") == COMMIT
+    runner.assert_called_once()
+    args = runner.call_args.args[0]
+    assert args[:2] == ["git", "rev-parse"]
+    assert "shell" not in runner.call_args.kwargs
+
+
+def test_non_head_plan_requires_explicit_read_only_override(tmp_path: Path):
+    root = tmp_path / release.REPOSITORY_NAME
+    files = {"docs/release-note.md": ("100644", b"note\n")}
+    git = FakeGit(files, [("A", "docs/release-note.md")], commit=OTHER_COMMIT, head=OTHER_HEAD)
+
+    with pytest.raises(release.ReleaseError, match="not HEAD"):
+        release.build_manifest(root, "base", "candidate", git=git)
+    plan = release.build_manifest(root, "base", "candidate", allow_non_head=True, git=git)
+    assert plan["non_head_override"] is True
+    assert plan["components"][0]["id"] == "documentation"
+
+
+def test_plan_rejects_dirty_candidate_path_but_ignores_unrelated_dirty_files(tmp_path: Path):
+    root = tmp_path / release.REPOSITORY_NAME
+    root.mkdir()
+    files = {"docs/release-note.md": ("100644", b"note\n")}
+    changed = [("A", "docs/release-note.md")]
+    dirty_candidate = FakeGit(files, changed, dirty={"docs/release-note.md"})
+    with pytest.raises(release.ReleaseError, match="Dirty candidate"):
+        release.build_manifest(root, "base", git=dirty_candidate)
+
+    unrelated_dirty = FakeGit(files, changed, dirty={"src/gimbalctl/gimbal_can.py"})
+    plan = release.build_manifest(root, "base", git=unrelated_dirty)
+    assert plan["changed_files"][0]["path"] == "docs/release-note.md"
+
+
+def test_plan_refuses_dirty_migration_artifact_closure(migration_release, monkeypatch: pytest.MonkeyPatch):
+    root, _git, _manifest = migration_release
+    dirty_git, _ = make_migration_git(dirty={"tools/gimbal_tft_display.py"})
+    monkeypatch.setattr(
+        release,
+        "APPROVED_MIGRATION_DEPLOYER_SHA256",
+        hashlib.sha256(dirty_git.files[release.MIGRATION_DEPLOYER][1]).hexdigest(),
+    )
+    with pytest.raises(release.ReleaseError, match="Dirty candidate"):
+        release.build_manifest(root, "base", git=dirty_git)
+
+
+def test_plan_refuses_dirty_artifact_even_when_not_in_candidate_diff(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    root = tmp_path / release.REPOSITORY_NAME
+    root.mkdir()
+    git, deployer_bytes = make_migration_git(dirty={release.MIGRATION_ARTIFACTS[0]})
+    git.changes = [("M", release.MIGRATION_DEPLOYER)]
+    monkeypatch.setattr(
+        release,
+        "APPROVED_MIGRATION_DEPLOYER_SHA256",
+        hashlib.sha256(deployer_bytes).hexdigest(),
+    )
+    with pytest.raises(release.ReleaseError, match="migration artifact"):
+        release.build_manifest(root, "base", git=git)
+
+
+def test_manifest_revalidation_detects_candidate_hash_change(migration_release):
+    root, git, manifest = migration_release
+    path = release.MIGRATION_ARTIFACTS[-1]
+    mode, content = git.files[path]
+    git.files[path] = (mode, content + b"changed")
+    with pytest.raises(release.ReleaseError, match="no longer match Git"):
+        release.revalidate_manifest(root, manifest, check_dirty=False, git=git)
+
+
+def test_saved_manifest_digest_detects_tampering(migration_release, tmp_path: Path):
+    _root, _git, manifest = migration_release
+    altered = dict(manifest)
+    altered["commit"] = OTHER_COMMIT
+    path = tmp_path / "release.json"
+    path.write_text(json.dumps(altered), encoding="utf-8")
+    with pytest.raises(release.ReleaseError, match="SHA-256 mismatch"):
+        release.load_manifest(path)
+
+
+def test_preflight_requires_all_checks_matching_manifest_and_fresh_timestamp(migration_release, tmp_path: Path):
+    _root, _git, manifest = migration_release
+    preflight = make_preflight(manifest)
+    path = tmp_path / "preflight.json"
+    path.write_text(json.dumps(preflight), encoding="utf-8")
+    assert release._load_preflight(path, manifest)["passed"] is True
+
+    conflicted_checks = dict(preflight["checks"], migration_lock_clear=False)
+    conflicted = make_preflight(manifest, checks=conflicted_checks)
+    path.write_text(json.dumps(conflicted), encoding="utf-8")
+    with pytest.raises(release.ReleaseError, match="passing check"):
+        release._load_preflight(path, manifest)
+
+    stale = make_preflight(manifest, created=datetime.now(timezone.utc) - timedelta(minutes=6))
+    path.write_text(json.dumps(stale), encoding="utf-8")
+    with pytest.raises(release.ReleaseError, match="stale"):
+        release._load_preflight(path, manifest)
+
+
+def test_apply_missing_preflight_never_invokes_deployer(migration_release, tmp_path: Path):
+    root, git, manifest = migration_release
+    missing_preflight = tmp_path / "missing-preflight.json"
+    receipt = tmp_path / "release-receipt.json"
+    with patch.object(release, "GitRepository", return_value=git), patch.object(release.subprocess, "run") as run:
+        with pytest.raises(release.ReleaseError, match="Cannot read preflight"):
+            release.apply_release(root, manifest, missing_preflight, receipt)
+    run.assert_not_called()
+
+
+def test_apply_invokes_only_the_pinned_migration_deployer_when_mocked(migration_release, tmp_path: Path):
+    root, git, manifest = migration_release
+    preflight_path = tmp_path / "preflight.json"
+    preflight_path.write_text(json.dumps(make_preflight(manifest)), encoding="utf-8")
+    receipt_path = tmp_path / "receipt.json"
+    component = manifest["components"][0]
+    release_id = release._release_id(component, manifest["commit"])
+    output = (
+        f"TFT_MIGRATION_RUNTIME_OK release_id={release_id} driver=panel-mipi-dbi-spi render_count=3\n"
+        f"PERSISTENCE_PENDING reboot_required=yes reboot_performed=no "
+        f"backup=/var/backups/pan-tilt-gimbal-tft-migrations/20260928T000000Z-{release_id[:12]}\n"
+        "UNTOUCHED api_pid=10 imu_pid=11 fan_pid=12 experiment_state=active GPIO17=unchanged\n"
+    ).encode()
+    completed = subprocess.CompletedProcess([], 0, stdout=output, stderr=b"")
+    with (
+        patch.object(release, "GitRepository", return_value=git),
+        patch.object(release.subprocess, "run", return_value=completed) as run,
+    ):
+        result = release.apply_release(root, manifest, preflight_path, receipt_path)
+
+    assert run.call_args.args[0] == ["bash", str(root / release.MIGRATION_DEPLOYER), release.LYRA_TARGET]
+    assert result["receipt"]["status"] == "success"
+    assert result["receipt"]["rollback_supported"] is True
+    assert result["receipt"]["safety_receipts"]["gpio17_unchanged"] is True
+    assert json.loads(receipt_path.read_text(encoding="utf-8"))["release_id"] == release_id
+
+
+def test_apply_unsupported_component_never_invokes_deployer(tmp_path: Path):
+    root = tmp_path / release.REPOSITORY_NAME
+    root.mkdir()
+    files = {"src/gimbalctl/gimbal_can.py": ("100644", b"source\n")}
+    git = FakeGit(files, [("M", "src/gimbalctl/gimbal_can.py")])
+    manifest = release.build_manifest(root, "base", git=git)
+    with patch.object(release, "GitRepository", return_value=git), patch.object(release.subprocess, "run") as run:
+        with pytest.raises(release.ReleaseError, match="legacy TFT migration component"):
+            release.apply_release(root, manifest, tmp_path / "unused", tmp_path / "receipt")
+    run.assert_not_called()
+
+
+def test_verify_reports_process_identity_only_and_preserves_unknown(migration_release):
+    root, git, manifest = migration_release
+    remote_result = {
+        "passed": False,
+        "services": {},
+        "running_release_identity": "unknown",
+        "running_release_identity_source": None,
+        "process_id": "unknown",
+        "status_release_id_cross_check": "unknown",
+    }
+    with (
+        patch.object(release, "GitRepository", return_value=git),
+        patch.object(release, "_run_remote", return_value=remote_result) as remote,
+    ):
+        result = release.verify_release(root, manifest)
+    assert result["components"][0]["running_release_identity"] == "unknown"
+    assert result["components"][0]["running_release_identity_source"] is None
+    assert remote.call_args.args[1] == "verify"
+    remote_source = release._remote_script().decode()
+    assert 'Path("/proc", pid, "environ").read_bytes()' in remote_source
+    assert "sha256sum" not in remote_source
+
+
+def test_remote_query_rejects_unknown_units_before_ssh():
+    with patch.object(release.subprocess, "run") as run:
+        with pytest.raises(release.ReleaseError, match="unknown or unsafe systemd unit"):
+            release._run_remote(release.LYRA_TARGET, "snapshot", "", ["reboot.service"])
+    run.assert_not_called()
+
+
+def test_remote_query_rejects_invalid_release_identity_before_ssh():
+    with patch.object(release.subprocess, "run") as run:
+        with pytest.raises(release.ReleaseError, match="invalid release identity"):
+            release._run_remote(release.LYRA_TARGET, "verify", "not-a-sha256")
+    run.assert_not_called()
+
+
+def test_remote_query_uses_mocked_read_only_ssh():
+    completed = subprocess.CompletedProcess([], 0, stdout=b'{"passed":true}', stderr=b"")
+    with patch.object(release.subprocess, "run", return_value=completed) as run:
+        result = release._run_remote(
+            release.LYRA_TARGET,
+            "snapshot",
+            "",
+            ["pan-tilt-gimbal-api.service"],
+        )
+    assert result == {"passed": True}
+    command = run.call_args.args[0]
+    assert command[0] == "ssh"
+    assert release.LYRA_TARGET in command
+    assert "snapshot" in command
+    assert b"systemctl" in run.call_args.kwargs["input"]
+
+
+def test_embedded_remote_python_is_syntactically_valid_and_reads_pid_environment():
+    script = release._remote_script().decode("utf-8")
+    remote_python = script.split("<<'PY'\n", maxsplit=1)[1].split("\nPY\n", maxsplit=1)[0]
+    ast.parse(remote_python)
+    assert 'Path("/proc", pid, "environ").read_bytes()' in remote_python
+    assert "sha256sum" not in remote_python
+
+
+def test_rollback_requires_explicit_receipt_and_refuses_unsupported_restore(migration_release, tmp_path: Path):
+    _root, _git, _manifest = migration_release
+    missing = tmp_path / "no-receipt.json"
+    with pytest.raises(release.ReleaseError, match="Cannot safely open release receipt"):
+        release.rollback_release(missing)
+
+    receipt = make_success_receipt(_manifest)
+    receipt["rollback_supported"] = False
+    seal_receipt(receipt)
+    path = tmp_path / "receipt.json"
+    path.write_text(json.dumps(receipt), encoding="utf-8")
+    with pytest.raises(release.ReleaseError, match="Rollback is not supported"):
+        release.rollback_release(path)
+
+
+def test_rollback_dispatches_exact_fixed_target_free_argv_and_reseals_receipt(migration_release, tmp_path: Path):
+    root, _git, manifest = migration_release
+    path = tmp_path / "receipt.json"
+    original = make_success_receipt(manifest)
+    path.write_text(json.dumps(original), encoding="utf-8")
+    success_line = (
+        f"TFT_MIGRATION_ROLLED_BACK release_id={original['release_id']} "
+        "old_renderer=active old_overlay=restored reboot_performed=no\n"
+    ).encode()
+    completed = subprocess.CompletedProcess([], 0, stdout=success_line, stderr=b"")
+
+    with patch.object(release.subprocess, "run", return_value=completed) as run:
+        result = release.rollback_release(path, root=root)
+
+    assert run.call_args.args[0] == [
+        "bash",
+        str(root / release.MIGRATION_DEPLOYER),
+        "--rollback",
+        original["release_id"],
+    ]
+    assert run.call_args.kwargs["cwd"] == root
+    assert release.LYRA_TARGET not in run.call_args.args[0]
+    saved = json.loads(path.read_text(encoding="utf-8"))
+    assert saved["status"] == "rolled_back"
+    assert saved["rollback"]["output_sha256"] == hashlib.sha256(success_line).hexdigest()
+    datetime.fromisoformat(saved["rollback"]["rolled_back_at_utc"].replace("Z", "+00:00"))
+    assert saved["receipt_sha256"] == release._record_digest(saved, "receipt_sha256")
+    assert result["receipt"] == saved
+    assert result["deployer_stdout"] == success_line.decode()
+    assert not list(tmp_path.glob(f".{path.name}.*"))
+
+
+def test_rollback_cli_does_not_accept_arbitrary_target():
+    with pytest.raises(SystemExit):
+        release.build_parser().parse_args(
+            ["rollback", "--receipt", "/tmp/receipt.json", "--target", "attacker@example.invalid"]
+        )
+
+
+@pytest.mark.parametrize(
+    ("returncode", "output_kind", "stderr", "error"),
+    [
+        (1, "failure", b"remote error\n", "deployer failed"),
+        (0, "wrong-id", b"", "ambiguous"),
+        (0, "extra-line", b"", "ambiguous"),
+        (0, "missing-newline", b"", "ambiguous"),
+    ],
+)
+def test_rollback_failure_or_ambiguous_output_never_changes_receipt(
+    migration_release,
+    tmp_path: Path,
+    returncode: int,
+    output_kind: str,
+    stderr: bytes,
+    error: str,
+):
+    _root, _git, manifest = migration_release
+    receipt = make_success_receipt(manifest)
+    success_line = (
+        f"TFT_MIGRATION_ROLLED_BACK release_id={receipt['release_id']} "
+        "old_renderer=active old_overlay=restored reboot_performed=no\n"
+    ).encode()
+    stdout = {
+        "failure": b"rollback failed\n",
+        "wrong-id": success_line.replace(receipt["release_id"].encode(), b"f" * 64),
+        "extra-line": success_line + b"extra\n",
+        "missing-newline": success_line[:-1],
+    }[output_kind]
+    path = tmp_path / "receipt.json"
+    path.write_text(json.dumps(receipt), encoding="utf-8")
+    before = path.read_bytes()
+    completed = subprocess.CompletedProcess([], returncode, stdout=stdout, stderr=stderr)
+
+    with patch.object(release.subprocess, "run", return_value=completed):
+        with pytest.raises(release.ReleaseError, match=error):
+            release.rollback_release(path, root=tmp_path)
+
+    assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize(
+    ("mutation", "error"),
+    [
+        (lambda receipt: receipt.__setitem__("release_id", "f" * 64), "integrity check failed"),
+        (lambda receipt: (receipt.__setitem__("status", "failed"), seal_receipt(receipt)), "successful, verified"),
+        (lambda receipt: (receipt.__setitem__("rollback_supported", False), seal_receipt(receipt)), "not supported"),
+        (
+            lambda receipt: (receipt.__setitem__("component_ids", ["legacy-tft-migration", "gimbal-api"]), seal_receipt(receipt)),
+            "only for component_ids",
+        ),
+        (lambda receipt: (receipt.pop("backup"), seal_receipt(receipt)), "supported receipt schema"),
+    ],
+)
+def test_rollback_refuses_tampered_unverified_or_unsupported_receipts(
+    migration_release, tmp_path: Path, mutation, error: str
+):
+    _root, _git, manifest = migration_release
+    receipt = make_success_receipt(manifest)
+    mutation(receipt)
+    path = tmp_path / "receipt.json"
+    path.write_text(json.dumps(receipt), encoding="utf-8")
+
+    with patch.object(release.subprocess, "run") as run:
+        with pytest.raises(release.ReleaseError, match=error):
+            release.rollback_release(path, root=tmp_path)
+    run.assert_not_called()
+
+
+def test_rollback_refuses_symlink_receipt_without_touching_target(migration_release, tmp_path: Path):
+    _root, _git, manifest = migration_release
+    target = tmp_path / "valid-receipt.json"
+    target.write_text(json.dumps(make_success_receipt(manifest)), encoding="utf-8")
+    link = tmp_path / "receipt.json"
+    link.symlink_to(target)
+    before = target.read_bytes()
+
+    with patch.object(release.subprocess, "run") as run:
+        with pytest.raises(release.ReleaseError, match="safely open"):
+            release.rollback_release(link, root=tmp_path)
+    run.assert_not_called()
+    assert target.read_bytes() == before
+
+
+def test_rollback_does_not_overwrite_receipt_replaced_during_deployer(migration_release, tmp_path: Path):
+    _root, _git, manifest = migration_release
+    path = tmp_path / "receipt.json"
+    original = make_success_receipt(manifest)
+    path.write_text(json.dumps(original), encoding="utf-8")
+    replacement = tmp_path / "replacement.json"
+    replacement.write_text('{"owned_by":"concurrent_writer"}\n', encoding="utf-8")
+    expected_output = (
+        f"TFT_MIGRATION_ROLLED_BACK release_id={original['release_id']} "
+        "old_renderer=active old_overlay=restored reboot_performed=no\n"
+    ).encode()
+    completed = subprocess.CompletedProcess([], 0, stdout=expected_output, stderr=b"")
+
+    def replace_receipt(*_args, **_kwargs):
+        replacement.replace(path)
+        return completed
+
+    with patch.object(release.subprocess, "run", side_effect=replace_receipt):
+        with pytest.raises(release.ReleaseError, match="replaced during rollback"):
+            release.rollback_release(path, root=tmp_path)
+
+    assert path.read_text(encoding="utf-8") == '{"owned_by":"concurrent_writer"}\n'
+    assert not replacement.exists()
+
+
+def test_read_only_plan_does_not_use_subprocess(migration_release):
+    root, git, _manifest = migration_release
+    with patch.object(release.subprocess, "run", side_effect=AssertionError("unexpected subprocess")):
+        plan = release.build_manifest(root, "base", git=git)
+    assert plan["commit"] == COMMIT

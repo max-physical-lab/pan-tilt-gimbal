@@ -4,14 +4,465 @@ set -euo pipefail
 # One-time, reversible migration from the installed P900-labelled TFT stack to
 # the Pan-Tilt stack. This never touches CAN, GPIO17, motor commands, or reboots.
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-target="${1:-chenliangyu@100.99.30.38}"
 expected_target="chenliangyu@100.99.30.38"
+mode=apply
+target="$expected_target"
+rollback_release_id=''
+if [[ "${1:-}" == --rollback ]]; then
+  if [[ $# -ne 2 || ! "${2:-}" =~ ^[0-9a-f]{64}$ ]]; then
+    printf 'Usage: %s --rollback <64-character-release-id>\n' "$0" >&2
+    exit 2
+  fi
+  mode=rollback
+  rollback_release_id="$2"
+elif [[ $# -gt 1 ]]; then
+  printf 'Usage: %s [chenliangyu@100.99.30.38]\n' "$0" >&2
+  exit 2
+elif [[ $# -eq 1 ]]; then
+  target="$1"
+fi
 if [[ "$target" != "$expected_target" ]]; then
   printf 'Refusing unexpected Lyra target: %s\n' "$target" >&2
   exit 2
 fi
 
 cd "$repo_root"
+if [[ -n "$(git status --porcelain -- deploy/migrate-legacy-tft.sh)" ]]; then
+  printf 'Refusing to execute an uncommitted TFT migration deployer.\n' >&2
+  exit 2
+fi
+git ls-files --error-unmatch deploy/migrate-legacy-tft.sh >/dev/null
+
+if [[ "$mode" == rollback ]]; then
+  ssh -o BatchMode=yes -o ConnectTimeout=8 "$target" bash -s -- "$rollback_release_id" <<'REMOTE_ROLLBACK'
+set -euo pipefail
+release_id=$1
+[[ "$release_id" =~ ^[0-9a-f]{64}$ ]]
+hostname -s | grep -Fxq Lyra
+sudo -n true
+
+backup_root=/var/backups/pan-tilt-gimbal-tft-migrations
+receipt="/var/lib/pan-tilt-gimbal/releases/tft-migration-$release_id.json"
+boot_config=/boot/firmware/config.txt
+cmdline=/boot/firmware/cmdline.txt
+display=/usr/local/sbin/pan-tilt-gimbal-tft-display
+backlight=/usr/local/sbin/pan-tilt-gimbal-tft-backlight-on
+display_unit=/etc/systemd/system/pan-tilt-gimbal-tft-display.service
+backlight_unit=/etc/systemd/system/pan-tilt-gimbal-tft-backlight.service
+release_dropin=/etc/systemd/system/pan-tilt-gimbal-tft-display.service.d/95-release.conf
+driver_link=/sys/bus/spi/devices/spi0.0/driver
+status=/run/pan-tilt-gimbal-tft-display/status.json
+legacy_status=/run/p900-tft-display/status.json
+gpio17_before=''
+backup_dir=''
+runtime_config_hash=''
+prior_config_hash=''
+cmdline_runtime_hash=''
+cmdline_prior_hash=''
+rollback_gimbal_cmdline_hash=''
+dropin_hash=''
+display_hash=''
+display_unit_hash=''
+backlight_hash=''
+backlight_unit_hash=''
+firmware_hash=''
+config_hash=''
+committed=0
+mutating=0
+recovery_failed=0
+
+write_receipt_state() {
+  sudo -n /usr/bin/python3 - "$receipt" "$release_id" "$1" "$2" <<'PY'
+import json
+import os
+import sys
+import tempfile
+from pathlib import Path
+
+target = Path(sys.argv[1])
+payload = json.loads(target.read_text(encoding="utf-8"))
+assert payload.get("release_id") == sys.argv[2]
+payload["migration_state"] = sys.argv[3]
+payload["runtime_verified"] = sys.argv[4] == "true"
+fd, temporary = tempfile.mkstemp(prefix=f".{target.name}.", dir=target.parent)
+try:
+    with os.fdopen(fd, "w", encoding="utf-8") as stream:
+        json.dump(payload, stream, separators=(",", ":"))
+        stream.write("\n")
+        stream.flush()
+        os.fsync(stream.fileno())
+    os.chmod(temporary, 0o640)
+    os.replace(temporary, target)
+except BaseException:
+    try:
+        os.unlink(temporary)
+    except FileNotFoundError:
+        pass
+    raise
+PY
+}
+
+restore_file_atomic() {
+  local source=$1 destination=$2 temporary
+  temporary="$(sudo -n mktemp "${destination}.gimbal-restore.XXXXXX")"
+  if ! sudo -n cp -a "$source" "$temporary" || ! sudo -n mv "$temporary" "$destination"; then
+    sudo -n rm -f -- "$temporary" >/dev/null 2>&1 || true
+    return 1
+  fi
+}
+
+restore_overlay() {
+  local compatible=$1
+  local current
+  current="$(sudo -n dtoverlay -l 2>/dev/null || true)"
+  if ! printf '%s\n' "$current" | grep -Fq "compatible=$compatible"; then
+    if printf '%s\n' "$current" | grep -Fq 'mipi-dbi-spi'; then
+      sudo -n dtoverlay -r mipi-dbi-spi
+    fi
+    if ! printf '%s\n' "$current" | grep -Fq 'spi0-2cs'; then
+      sudo -n dtoverlay spi0-2cs no_miso
+    fi
+    if [[ "$compatible" == gimbal-st7789 ]]; then
+      sudo -n dtoverlay mipi-dbi-spi spi0-0 write-only speed=24000000 \
+        'compatible=gimbal-st7789\0panel-mipi-dbi-spi' width=240 height=320 reset-gpio=25 dc-gpio=24
+    else
+      sudo -n dtoverlay mipi-dbi-spi spi0-0 write-only speed=24000000 \
+        'compatible=p900-st7789\0panel-mipi-dbi-spi' width=240 height=320 reset-gpio=25 dc-gpio=24
+    fi
+  fi
+  sudo -n dtoverlay -l | grep -Fq "compatible=$compatible"
+  local driver_path=''
+  for attempt in $(seq 1 20); do
+    driver_path="$(readlink -f "$driver_link" 2>/dev/null || true)"
+    [[ "$(basename "$driver_path")" == panel-mipi-dbi-spi ]] && return 0
+    sleep 1
+  done
+  return 1
+}
+
+recover_gimbal() {
+  local current_hash current_gpio
+  echo 'Post-migration TFT rollback did not finish; restoring the active Gimbal display.' >&2
+  sudo -n systemctl stop p900-tft-display.service p900-tft-backlight.service >/dev/null 2>&1 || recovery_failed=1
+  sudo -n systemctl disable p900-tft-display.service p900-tft-backlight.service >/dev/null 2>&1 || recovery_failed=1
+  if [[ -f "$backup_dir/rollback-gimbal-config.txt" ]]; then
+    current_hash="$(sudo -n sha256sum "$boot_config" 2>/dev/null | awk '{print $1}' || true)"
+    if [[ "$current_hash" == "$runtime_config_hash" || "$current_hash" == "$prior_config_hash" ]]; then
+      restore_file_atomic "$backup_dir/rollback-gimbal-config.txt" "$boot_config" || recovery_failed=1
+    else
+      echo 'Recovery preserved a concurrently changed boot config.' >&2
+      recovery_failed=1
+    fi
+  else
+    recovery_failed=1
+  fi
+  current_hash="$(sudo -n sha256sum "$cmdline" 2>/dev/null | awk '{print $1}' || true)"
+  if [[ -f "$backup_dir/rollback-gimbal-cmdline.txt" \
+    && "$(sudo -n sha256sum "$backup_dir/rollback-gimbal-cmdline.txt" 2>/dev/null | awk '{print $1}' || true)" == "$cmdline_runtime_hash" \
+    && ( "$current_hash" == "$cmdline_runtime_hash" || "$current_hash" == "$cmdline_prior_hash" ) ]]; then
+    restore_file_atomic "$backup_dir/rollback-gimbal-cmdline.txt" "$cmdline" || recovery_failed=1
+  else
+    echo 'Recovery preserved a concurrently changed kernel command line.' >&2
+    recovery_failed=1
+  fi
+  restore_overlay gimbal-st7789 || recovery_failed=1
+  sudo -n systemctl daemon-reload >/dev/null 2>&1 || recovery_failed=1
+  sudo -n systemctl enable pan-tilt-gimbal-tft-backlight.service pan-tilt-gimbal-tft-display.service \
+    >/dev/null 2>&1 || recovery_failed=1
+  sudo -n systemctl start pan-tilt-gimbal-tft-backlight.service >/dev/null 2>&1 || recovery_failed=1
+  sudo -n systemctl start pan-tilt-gimbal-tft-display.service >/dev/null 2>&1 || recovery_failed=1
+  systemctl is-active --quiet pan-tilt-gimbal-tft-backlight.service || recovery_failed=1
+  systemctl is-active --quiet pan-tilt-gimbal-tft-display.service || recovery_failed=1
+  current_hash="$(sudo -n sha256sum "$boot_config" 2>/dev/null | awk '{print $1}' || true)"
+  [[ "$current_hash" == "$runtime_config_hash" ]] || recovery_failed=1
+  current_hash="$(sudo -n sha256sum "$cmdline" 2>/dev/null | awk '{print $1}' || true)"
+  [[ "$current_hash" == "$cmdline_runtime_hash" ]] || recovery_failed=1
+  current_gpio="$(sudo -n pinctrl get 17 2>/dev/null || true)"
+  [[ "$current_gpio" == "$gpio17_before" ]] || recovery_failed=1
+  verify_gimbal_runtime || recovery_failed=1
+  if [[ "$recovery_failed" -eq 0 ]]; then
+    write_receipt_state runtime_verified true || recovery_failed=1
+  fi
+  if [[ "$recovery_failed" -ne 0 ]]; then
+    write_receipt_state recovery_incomplete false >/dev/null 2>&1 || true
+    echo "TFT_ROLLBACK_RECOVERY_INCOMPLETE release_id=$release_id reboot_performed=no" >&2
+  else
+    echo "TFT_ROLLBACK_RECOVERED_GIMBAL release_id=$release_id reboot_performed=no" >&2
+  fi
+}
+
+on_exit() {
+  local rc=$?
+  trap - EXIT HUP INT TERM
+  if [[ "$committed" -eq 1 || "$mutating" -eq 0 ]]; then
+    exit "$rc"
+  fi
+  recover_gimbal || true
+  exit "$rc"
+}
+trap on_exit EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+verify_gimbal_runtime() {
+  local pid=''
+  for attempt in $(seq 1 20); do
+    if sudo -n systemctl is-active --quiet pan-tilt-gimbal-tft-display.service \
+      && sudo -n test -s "$status"; then
+      pid="$(systemctl show pan-tilt-gimbal-tft-display.service -p MainPID --value)"
+      if [[ "$pid" =~ ^[1-9][0-9]*$ ]] && [[ "$pid" != "$gimbal_pid_before" ]] \
+        && sudo -n /usr/bin/python3 - "$status" "$release_id" "$display_hash" "$pid" <<'PY'
+import json
+import os
+import sys
+from pathlib import Path
+
+payload = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+release = payload.get("runtime_release", {})
+display = payload.get("display", {})
+assert release.get("release_id") == sys.argv[2]
+assert release.get("artifact_sha256") == sys.argv[3]
+assert display.get("state") == "rendered"
+assert isinstance(display.get("render_count"), int) and display["render_count"] >= 2
+environment = Path("/proc", sys.argv[4], "environ").read_bytes().split(b"\0")
+assert f"GIMBAL_RELEASE_ID={sys.argv[2]}".encode() in environment
+PY
+      then
+        return 0
+      fi
+    fi
+    sleep 1
+  done
+  return 1
+}
+
+sudo -n test -s "$receipt"
+mapfile -t fields < <(sudo -n /usr/bin/python3 - "$receipt" "$release_id" "$backup_root" <<'PY'
+import json
+import re
+import sys
+from pathlib import Path
+
+receipt = Path(sys.argv[1])
+release_id = sys.argv[2]
+root = Path(sys.argv[3])
+payload = json.loads(receipt.read_text(encoding="utf-8"))
+assert payload.get("release_id") == release_id
+assert payload.get("runtime_verified") is True
+assert payload.get("migration_state") == "runtime_verified"
+backup = Path(payload.get("backup_dir", ""))
+assert backup.parent == root and not backup.is_symlink() and backup.is_dir()
+assert re.fullmatch(r"[0-9]{8}T[0-9]{6}Z-[0-9a-f]{12}", backup.name)
+  fields = (
+    backup,
+    payload.get("boot_config_runtime_sha256"),
+    payload.get("boot_config_before_sha256"),
+    payload.get("cmdline_runtime_sha256"),
+    payload.get("cmdline_before_sha256"),
+    payload.get("gpio17_before"),
+    payload.get("release_dropin_sha256"),
+    payload.get("display_sha256"),
+    payload.get("display_unit_sha256"),
+    payload.get("backlight_sha256"),
+    payload.get("backlight_unit_sha256"),
+    payload.get("firmware_sha256"),
+    payload.get("boot_overlay_sha256"),
+    payload.get("migration_state"),
+)
+assert all(isinstance(value, str) and value for value in fields)
+assert (fields[13] == "runtime_verified" and payload.get("runtime_verified") is True) or (
+    fields[13] == "rolled_back" and payload.get("runtime_verified") is False
+)
+for value in fields[1:5] + fields[6:13]:
+    assert re.fullmatch(r"[0-9a-f]{64}", value)
+assert payload.get("reboot_performed") is False
+print("\n".join(str(value) for value in fields))
+PY
+)
+[[ ${#fields[@]} -eq 14 ]]
+backup_dir=${fields[0]}
+runtime_config_hash=${fields[1]}
+prior_config_hash=${fields[2]}
+cmdline_runtime_hash=${fields[3]}
+cmdline_prior_hash=${fields[4]}
+gpio17_before=${fields[5]}
+dropin_hash=${fields[6]}
+display_hash=${fields[7]}
+display_unit_hash=${fields[8]}
+backlight_hash=${fields[9]}
+backlight_unit_hash=${fields[10]}
+firmware_hash=${fields[11]}
+config_hash=${fields[12]}
+receipt_state=${fields[13]}
+
+exec 9>/run/lock/pan-tilt-gimbal-tft-migration.lock
+flock -n 9 || { echo 'Another TFT operation owns the release lock.' >&2; exit 3; }
+test "$(hostname -s)" = Lyra
+test "$(sudo -n sha256sum "$backup_dir/config.txt" | awk '{print $1}')" = "$prior_config_hash"
+test "$(sudo -n sha256sum "$backup_dir/cmdline.txt" | awk '{print $1}')" = "$cmdline_prior_hash"
+for item in \
+  "$backup_dir/p900-tft-display:b2a80f23fc1aa97d7ab1a772fbf87bffe4813aab84a2b34b0b4e7cb1d1bf3a6a" \
+  "$backup_dir/p900-tft-backlight-on:e4f6d43851c2be9982b401c8d92f3856de72dde165ff693da79dad535c1c63b1" \
+  "$backup_dir/p900-tft-display.service:05933c82c2c075b01d39040e5a69b3bbf8bbcfc676b8e6e7d29ebb6fcbd2cb7d" \
+  "$backup_dir/p900-tft-backlight.service:e9d421a5aa4d89bf623dea4d25df1f453ed3eb22dabc35979accf1c734219a4b" \
+  "$backup_dir/p900-st7789.bin:faf4ba533f3ca481ee95e20e7074a0724399d662948191cc1815f044fb0b5255" \
+  "$backup_dir/p900-st7789.txt:4489e646e7d6d4df9fb0d57176d052c2bb1513d1356f2063e2d5bd7f52ae7052"; do
+  file=${item%%:*}; expected=${item#*:}
+  test "$(sudo -n sha256sum "$file" | awk '{print $1}')" = "$expected"
+done
+if [[ "$receipt_state" == rolled_back ]]; then
+  test "$(sudo -n sha256sum "$boot_config" | awk '{print $1}')" = "$prior_config_hash"
+  test "$(sudo -n sha256sum "$cmdline" | awk '{print $1}')" = "$cmdline_prior_hash"
+  test "$(sudo -n pinctrl get 17)" = "$gpio17_before"
+  test "$(systemctl is-active p900-tft-display.service)" = active
+  test "$(systemctl is-active p900-tft-backlight.service)" = active
+  test "$(systemctl is-enabled p900-tft-display.service)" = enabled
+  test "$(systemctl is-enabled p900-tft-backlight.service)" = enabled
+  test "$(systemctl is-active pan-tilt-gimbal-tft-display.service || true)" = inactive
+  test "$(systemctl is-active pan-tilt-gimbal-tft-backlight.service || true)" = inactive
+  test "$(systemctl is-enabled pan-tilt-gimbal-tft-display.service || true)" = disabled
+  test "$(systemctl is-enabled pan-tilt-gimbal-tft-backlight.service || true)" = disabled
+  sudo -n dtoverlay -l | grep -Fq 'compatible=p900-st7789'
+  test "$(basename "$(readlink -f "$driver_link")")" = panel-mipi-dbi-spi
+  sudo -n /usr/bin/python3 - "$legacy_status" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+payload = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+display = payload.get("display", {})
+assert display.get("state") == "rendered"
+assert isinstance(display.get("render_count"), int) and display["render_count"] >= 1
+PY
+  printf 'TFT_MIGRATION_ROLLED_BACK release_id=%s old_renderer=active old_overlay=restored reboot_performed=no\n' "$release_id"
+  exit 0
+fi
+[[ "$receipt_state" == runtime_verified ]]
+test "$(sudo -n sha256sum "$cmdline" | awk '{print $1}')" = "$cmdline_runtime_hash"
+test "$(sudo -n sha256sum "$boot_config" | awk '{print $1}')" = "$runtime_config_hash"
+test "$(sudo -n pinctrl get 17)" = "$gpio17_before"
+test "$(sha256sum "$display" | awk '{print $1}')" = "$display_hash"
+test "$(sudo -n sha256sum "$display_unit" | awk '{print $1}')" = "$display_unit_hash"
+test "$(sha256sum "$backlight" | awk '{print $1}')" = "$backlight_hash"
+test "$(sudo -n sha256sum "$backlight_unit" | awk '{print $1}')" = "$backlight_unit_hash"
+test "$(sudo -n sha256sum /lib/firmware/gimbal-st7789.bin | awk '{print $1}')" = "$firmware_hash"
+test "$(sudo -n sha256sum /boot/firmware/gimbal-st7789.txt | awk '{print $1}')" = "$config_hash"
+test "$(sudo -n sha256sum "$release_dropin" | awk '{print $1}')" = "$dropin_hash"
+test "$(systemctl is-active pan-tilt-gimbal-tft-display.service)" = active
+test "$(systemctl is-active pan-tilt-gimbal-tft-backlight.service)" = active
+test "$(systemctl is-enabled pan-tilt-gimbal-tft-display.service)" = enabled
+test "$(systemctl is-enabled pan-tilt-gimbal-tft-backlight.service)" = enabled
+test "$(systemctl is-active p900-tft-display.service || true)" = inactive
+test "$(systemctl is-active p900-tft-backlight.service || true)" = inactive
+test "$(systemctl is-enabled p900-tft-display.service || true)" = disabled
+test "$(systemctl is-enabled p900-tft-backlight.service || true)" = disabled
+test "$(basename "$(readlink -f "$driver_link")")" = panel-mipi-dbi-spi
+sudo -n dtoverlay -l | grep -Fq 'compatible=gimbal-st7789'
+sudo -n grep -Fqw 'vt.global_cursor_default=0' "$cmdline"
+grep -Fxc 'include gimbal-st7789.txt' "$boot_config" | grep -Fxq 1
+! grep -Eq '^[[:space:]]*include[[:space:]].*p900-st7789' "$boot_config"
+gimbal_pid="$(systemctl show pan-tilt-gimbal-tft-display.service -p MainPID --value)"
+[[ "$gimbal_pid" =~ ^[1-9][0-9]*$ ]]
+gimbal_pid_before="$gimbal_pid"
+sudo -n /usr/bin/python3 - "$status" "$release_id" "$display_hash" "$gimbal_pid" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+status_path = Path(sys.argv[1])
+payload = json.loads(status_path.read_text(encoding="utf-8"))
+release = payload.get("runtime_release", {})
+display = payload.get("display", {})
+assert release.get("release_id") == sys.argv[2]
+assert release.get("artifact_sha256") == sys.argv[3]
+assert display.get("state") == "rendered"
+assert isinstance(display.get("render_count"), int) and display["render_count"] >= 1
+environment = Path("/proc", sys.argv[4], "environ").read_bytes().split(b"\0")
+assert f"GIMBAL_RELEASE_ID={sys.argv[2]}".encode() in environment
+PY
+
+sudo -n cp -a "$boot_config" "$backup_dir/rollback-gimbal-config.txt"
+rollback_gimbal_config_hash="$(sudo -n sha256sum "$backup_dir/rollback-gimbal-config.txt" | awk '{print $1}')"
+test "$rollback_gimbal_config_hash" = "$runtime_config_hash"
+sudo -n cp -a "$cmdline" "$backup_dir/rollback-gimbal-cmdline.txt"
+rollback_gimbal_cmdline_hash="$(sudo -n sha256sum "$backup_dir/rollback-gimbal-cmdline.txt" | awk '{print $1}')"
+test "$rollback_gimbal_cmdline_hash" = "$cmdline_runtime_hash"
+mutating=1
+write_receipt_state rollback_in_progress false
+
+# One renderer at a time. The API/CAN, IMU, fan, GPIO17 and network services
+# are intentionally outside this transaction.
+sudo -n systemctl stop pan-tilt-gimbal-tft-display.service >/dev/null
+sudo -n systemctl stop pan-tilt-gimbal-tft-backlight.service >/dev/null
+sudo -n systemctl disable pan-tilt-gimbal-tft-display.service pan-tilt-gimbal-tft-backlight.service >/dev/null
+test "$(systemctl is-active pan-tilt-gimbal-tft-display.service || true)" = inactive
+test "$(systemctl is-active pan-tilt-gimbal-tft-backlight.service || true)" = inactive
+sudo -n dtoverlay -r mipi-dbi-spi >/dev/null
+sudo -n dtoverlay -l | grep -Fq 'spi0-2cs' || sudo -n dtoverlay spi0-2cs no_miso >/dev/null
+sudo -n dtoverlay mipi-dbi-spi spi0-0 write-only speed=24000000 \
+  'compatible=p900-st7789\0panel-mipi-dbi-spi' width=240 height=320 reset-gpio=25 dc-gpio=24 >/dev/null
+restore_file_atomic "$backup_dir/config.txt" "$boot_config"
+test "$(sudo -n sha256sum "$boot_config" | awk '{print $1}')" = "$prior_config_hash"
+restore_file_atomic "$backup_dir/cmdline.txt" "$cmdline"
+test "$(sudo -n sha256sum "$cmdline" | awk '{print $1}')" = "$cmdline_prior_hash"
+sudo -n systemctl daemon-reload >/dev/null
+sudo -n systemctl enable p900-tft-display.service p900-tft-backlight.service >/dev/null
+# The legacy status file is volatile, generated telemetry. Removing a stale
+# copy proves the newly started renderer created the status we verify below.
+sudo -n rm -f -- "$legacy_status"
+sudo -n systemctl start p900-tft-backlight.service >/dev/null
+sudo -n systemctl start p900-tft-display.service >/dev/null
+
+legacy_ready=0
+for attempt in $(seq 1 30); do
+  if sudo -n systemctl is-active --quiet p900-tft-display.service \
+    && sudo -n systemctl is-active --quiet p900-tft-backlight.service \
+    && sudo -n test -s "$legacy_status" \
+    && sudo -n /usr/bin/python3 - "$legacy_status" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+payload = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+display = payload.get("display", {})
+assert display.get("state") == "rendered"
+assert isinstance(display.get("render_count"), int)
+assert display["render_count"] >= 1
+PY
+  then
+    legacy_ready=1
+    break
+  fi
+  sleep 1
+done
+test "$legacy_ready" -eq 1
+test "$(systemctl is-enabled p900-tft-display.service)" = enabled
+test "$(systemctl is-enabled p900-tft-backlight.service)" = enabled
+test "$(systemctl is-active pan-tilt-gimbal-tft-display.service || true)" = inactive
+test "$(systemctl is-active pan-tilt-gimbal-tft-backlight.service || true)" = inactive
+test "$(systemctl is-enabled pan-tilt-gimbal-tft-display.service || true)" = disabled
+test "$(systemctl is-enabled pan-tilt-gimbal-tft-backlight.service || true)" = disabled
+test "$(basename "$(readlink -f "$driver_link")")" = panel-mipi-dbi-spi
+sudo -n dtoverlay -l | grep -Fq 'compatible=p900-st7789'
+test "$(grep -Fxc 'include p900-st7789.txt' "$boot_config")" -eq 1
+! grep -Eq '^[[:space:]]*include[[:space:]].*gimbal-st7789' "$boot_config"
+test "$(sudo -n pinctrl get 17)" = "$gpio17_before"
+test "$(sudo -n sha256sum "$cmdline" | awk '{print $1}')" = "$cmdline_prior_hash"
+
+# The receipt is the commit point. Until this atomic update, the exit handler
+# restores the known Gimbal TFT state and leaves all non-display services alone.
+trap '' INT TERM
+write_receipt_state rolled_back false
+committed=1
+mutating=0
+trap 'exit 130' INT
+trap 'exit 143' TERM
+printf 'TFT_MIGRATION_ROLLED_BACK release_id=%s old_renderer=active old_overlay=restored reboot_performed=no\n' "$release_id"
+REMOTE_ROLLBACK
+  exit $?
+fi
+
 artifacts=(
   tools/gimbal_tft_display.py
   deploy/pan-tilt-gimbal-tft-display.service
@@ -127,6 +578,7 @@ backup_root=/var/backups/pan-tilt-gimbal-tft-migrations
 backup_dir="$backup_root/$(date -u +%Y%m%dT%H%M%SZ)-${release_id:0:12}"
 receipt="/var/lib/pan-tilt-gimbal/releases/tft-migration-$release_id.json"
 boot_config=/boot/firmware/config.txt
+cmdline=/boot/firmware/cmdline.txt
 display=/usr/local/sbin/pan-tilt-gimbal-tft-display
 display_unit=/etc/systemd/system/pan-tilt-gimbal-tft-display.service
 backlight=/usr/local/sbin/pan-tilt-gimbal-tft-backlight-on
@@ -135,10 +587,23 @@ release_dropin=/etc/systemd/system/pan-tilt-gimbal-tft-display.service.d/95-rele
 release_dropin_hash=''
 overlay_migration_started=0
 config_changed=0
+config_change_started=0
+cmdline_change_started=0
+new_config_hash=''
+new_cmdline_hash=''
 old_renderer_stopped=0
 old_units_disabled=0
 completed=0
 mutating=0
+
+restore_backup_atomic() {
+  local source=$1 destination=$2 temporary
+  temporary="$(sudo -n mktemp "${destination}.gimbal-rollback.XXXXXX")"
+  if ! sudo -n cp -a "$source" "$temporary" || ! sudo -n mv "$temporary" "$destination"; then
+    sudo -n rm -f -- "$temporary" >/dev/null 2>&1 || true
+    return 1
+  fi
+}
 
 rollback() {
   rc=$?
@@ -169,18 +634,31 @@ rollback() {
         fi
       fi
     fi
-    if [ "$config_changed" -eq 1 ]; then
+    if [ "$config_change_started" -eq 1 ]; then
       current_config_hash="$(sudo -n sha256sum "$boot_config" | awk '{print $1}')"
       if [ "$current_config_hash" = "$new_config_hash" ]; then
-        if sudo -n install -o root -g root -m 0644 "$backup_dir/config.txt" "$boot_config.rollback" \
-          && sudo -n mv "$boot_config.rollback" "$boot_config"; then
+        if restore_backup_atomic "$backup_dir/config.txt" "$boot_config"; then
           :
         else
           echo 'ROLLBACK_ERROR: could not atomically restore boot config' >&2
           rollback_failed=1
         fi
-      else
+      elif [ "$current_config_hash" != "$boot_config_before_hash" ]; then
         echo 'ROLLBACK_ERROR: boot config changed concurrently; preserved it for manual reconciliation' >&2
+        rollback_failed=1
+      fi
+    fi
+    if [ "$cmdline_change_started" -eq 1 ]; then
+      current_cmdline_hash="$(sudo -n sha256sum "$cmdline" 2>/dev/null | awk '{print $1}' || true)"
+      if [ "$current_cmdline_hash" = "$new_cmdline_hash" ]; then
+        if restore_backup_atomic "$backup_dir/cmdline.txt" "$cmdline"; then
+          :
+        else
+          echo 'ROLLBACK_ERROR: could not atomically restore kernel command line' >&2
+          rollback_failed=1
+        fi
+      elif [ "$current_cmdline_hash" != "$cmdline_hash" ]; then
+        echo 'ROLLBACK_ERROR: kernel command line changed concurrently; preserved it for manual reconciliation' >&2
         rollback_failed=1
       fi
     fi
@@ -216,6 +694,9 @@ rollback() {
     current_config_hash="$(sudo -n sha256sum "$boot_config" 2>/dev/null | awk '{print $1}' || true)"
     original_config_hash="$(sudo -n sha256sum "$backup_dir/config.txt" 2>/dev/null | awk '{print $1}' || true)"
     [ -n "$current_config_hash" ] && [ "$current_config_hash" = "$original_config_hash" ] || rollback_failed=1
+    current_cmdline_hash="$(sudo -n sha256sum "$cmdline" 2>/dev/null | awk '{print $1}' || true)"
+    original_cmdline_hash="$(sudo -n sha256sum "$backup_dir/cmdline.txt" 2>/dev/null | awk '{print $1}' || true)"
+    [ -n "$current_cmdline_hash" ] && [ "$current_cmdline_hash" = "$original_cmdline_hash" ] || rollback_failed=1
     legacy_status=/run/p900-tft-display/status.json
     legacy_rendered=0
     for attempt in $(seq 1 20); do
@@ -332,7 +813,7 @@ test "$(systemctl is-active p900-tft-display.service)" = active
 test "$(systemctl is-active p900-tft-backlight.service)" = active
 test "$(grep -Fxc 'include p900-st7789.txt' "$boot_config")" -eq 1
 test "$(sha256sum /boot/firmware/p900-st7789.txt | awk '{print $1}')" = 4489e646e7d6d4df9fb0d57176d052c2bb1513d1356f2063e2d5bd7f52ae7052
-for path in "$display" "$display_unit" "$backlight" "$backlight_unit" /lib/firmware/gimbal-st7789.bin /boot/firmware/gimbal-st7789.txt "$release_dropin"; do
+for path in "$display" "$display_unit" "$backlight" "$backlight_unit" /lib/firmware/gimbal-st7789.bin /boot/firmware/gimbal-st7789.txt "${release_dropin%/*}" "$release_dropin"; do
   if sudo -n test -e "$path"; then
     echo "Refusing to overwrite an existing unowned Pan-Tilt TFT artifact: $path" >&2
     exit 3
@@ -348,6 +829,38 @@ experiment_pid_before="$(systemctl show pan-tilt-sine-exp-api.service -p MainPID
 overlay_before="$(sudo -n dtoverlay -l)"
 printf '%s\n' "$overlay_before" | grep -Fq 'compatible=p900-st7789'
 printf '%s\n' "$overlay_before" | grep -Fq 'spi0-2cs'
+boot_config_before_hash="$(sudo -n sha256sum "$boot_config" | awk '{print $1}')"
+cmdline_hash="$(sudo -n sha256sum /boot/firmware/cmdline.txt | awk '{print $1}')"
+cursor_arg='vt.global_cursor_default=0'
+cmdline_line_count="$(sudo -n awk 'END { print NR }' "$cmdline")"
+if [ "$cmdline_line_count" -eq 2 ]; then
+  cmdline_first_line="$(sudo -n awk 'NR == 1 { print; exit }' "$cmdline")"
+  cmdline_second_line="$(sudo -n awk 'NR == 2 { print; exit }' "$cmdline" | awk '{$1=$1; print}')"
+  if [ -z "$cmdline_first_line" ] || [ "$cmdline_second_line" != "$cursor_arg" ]; then
+    echo 'Refusing to rewrite a multi-line cmdline.txt with unrecognized content' >&2
+    exit 1
+  fi
+  cmdline_new_content="$cmdline_first_line"
+elif [ "$cmdline_line_count" -eq 1 ]; then
+  cmdline_new_content="$(sudo -n cat "$cmdline")"
+else
+  echo 'Expected cmdline.txt to contain exactly one line (or a recognized legacy cursor line)' >&2
+  exit 1
+fi
+if [ -z "${cmdline_new_content//[[:space:]]/}" ]; then
+  echo 'Refusing to append to an empty cmdline.txt' >&2
+  exit 1
+fi
+cursor_args="$(printf '%s\n' "$cmdline_new_content" | grep -Eo 'vt[.]global_cursor_default=[^[:space:]]+' || true)"
+cursor_count="$(printf '%s\n' "$cursor_args" | awk 'NF { count++ } END { print count + 0 }')"
+cursor_value="$(printf '%s\n' "$cursor_args" | awk 'NF { print; exit }')"
+if [ "$cursor_count" -gt 1 ] || { [ -n "$cursor_value" ] && [ "$cursor_value" != "$cursor_arg" ]; }; then
+  echo 'Refusing conflicting virtual-terminal cursor settings' >&2
+  exit 1
+fi
+if [ -z "$cursor_value" ]; then cmdline_new_content="$cmdline_new_content $cursor_arg"; fi
+cmdline_requires_rewrite=0
+if [ "$cmdline_line_count" -ne 1 ] || [ -z "$cursor_value" ]; then cmdline_requires_rewrite=1; fi
 
 verify_dir="$(mktemp -d /tmp/gimbal-tft-migration-verify.XXXXXX)"
 mkdir "$verify_dir/miso" "$verify_dir/panel"
@@ -409,9 +922,25 @@ sudo -n cp -a "$boot_config" "$boot_tmp"
 sudo -n sed -i 's|^include p900-st7789.txt$|include gimbal-st7789.txt|' "$boot_tmp"
 test "$(sudo -n grep -Fxc 'include gimbal-st7789.txt' "$boot_tmp")" -eq 1
 test "$(sudo -n grep -Fxc 'include p900-st7789.txt' "$boot_tmp" || true)" -eq 0
+new_config_hash="$(sudo -n sha256sum "$boot_tmp" | awk '{print $1}')"
+config_change_started=1
 sudo -n mv "$boot_tmp" "$boot_config"
 config_changed=1
-new_config_hash="$(sudo -n sha256sum "$boot_config" | awk '{print $1}')"
+
+# Persist the cursor-off option for the next boot; this release never reboots.
+new_cmdline_hash="$cmdline_hash"
+if [ "$cmdline_requires_rewrite" -eq 1 ]; then
+  cmdline_tmp="$(sudo -n mktemp /boot/firmware/.cmdline.txt.gimbal-migration.XXXXXX)"
+  sudo -n sh -c 'printf "%s" "$1" > "$2"' sh "$cmdline_new_content" "$cmdline_tmp"
+  sudo -n chown --reference="$cmdline" "$cmdline_tmp"
+  sudo -n chmod --reference="$cmdline" "$cmdline_tmp"
+  new_cmdline_hash="$(sudo -n sha256sum "$cmdline_tmp" | awk '{print $1}')"
+  cmdline_change_started=1
+  sudo -n mv "$cmdline_tmp" "$cmdline"
+fi
+test "$(sudo -n sha256sum "$cmdline" | awk '{print $1}')" = "$new_cmdline_hash"
+test "$(sudo -n awk 'END { print NR }' "$cmdline")" -eq 1
+test "$(sudo -n grep -Eo 'vt[.]global_cursor_default=[^[:space:]]+' "$cmdline" | wc -l | tr -d ' ')" -eq 1
 
 # Stop the only legacy framebuffer writer before changing the live overlay.
 sudo -n systemctl stop p900-tft-display.service
@@ -488,10 +1017,14 @@ PY
 framebuffer_capture_hash="$(sudo -n sha256sum "$framebuffer_capture" | awk '{print $1}')"
 sudo -n systemctl start pan-tilt-gimbal-tft-display.service
 capture_renderer_ready=0
+capture_pid=''
 for attempt in $(seq 1 20); do
   if sudo -n systemctl is-active --quiet pan-tilt-gimbal-tft-display.service \
+    && capture_pid="$(systemctl show pan-tilt-gimbal-tft-display.service -p MainPID --value)" \
+    && [[ "$capture_pid" =~ ^[1-9][0-9]*$ ]] \
+    && [[ "$capture_pid" != "$gimbal_pid" ]] \
     && sudo -n test -s "$status" \
-    && sudo -n /usr/bin/python3 - "$status" "$release_id" "$display_hash" <<'PY'
+    && first_capture_count="$(sudo -n /usr/bin/python3 - "$status" "$release_id" "$display_hash" "$capture_pid" <<'PY'
 import json
 import sys
 from pathlib import Path
@@ -503,10 +1036,26 @@ assert display.get("state") == "rendered"
 assert isinstance(display.get("render_count"), int) and display["render_count"] >= 1
 assert release.get("release_id") == sys.argv[2]
 assert release.get("artifact_sha256") == sys.argv[3]
+environment = Path("/proc", sys.argv[4], "environ").read_bytes().split(b"\0")
+assert f"GIMBAL_RELEASE_ID={sys.argv[2]}".encode() in environment
+print(display["render_count"])
 PY
+    )"
   then
-    capture_renderer_ready=1
-    break
+    sleep 1
+    second_capture_count="$(sudo -n /usr/bin/python3 - "$status" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+payload = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+print(payload.get("display", {}).get("render_count", 0))
+PY
+    )"
+    if [[ "$second_capture_count" =~ ^[0-9]+$ ]] && [ "$second_capture_count" -gt "$first_capture_count" ]; then
+      capture_renderer_ready=1
+      break
+    fi
   fi
   sleep 1
 done
@@ -530,7 +1079,7 @@ sudo -n dtoverlay -l | grep -Fq 'compatible=gimbal-st7789'
 test "$(grep -Fxc 'include gimbal-st7789.txt' "$boot_config")" -eq 1
 
 sudo -n install -d -o root -g root -m 0750 "${receipt%/*}"
-sudo -n /usr/bin/python3 - "$receipt" "$release_id" "$source_commit" "$display_hash" "$display_unit_hash" "$backlight_hash" "$backlight_unit_hash" "$config_hash" "$firmware_hash" "$backup_dir" "$driver_path" "$api_pid_before" "$imu_pid_before" "$fan_pid_before" "$framebuffer_capture" "$framebuffer_capture_hash" <<'PY'
+sudo -n /usr/bin/python3 - "$receipt" "$release_id" "$source_commit" "$display_hash" "$display_unit_hash" "$backlight_hash" "$backlight_unit_hash" "$config_hash" "$firmware_hash" "$backup_dir" "$driver_path" "$api_pid_before" "$imu_pid_before" "$fan_pid_before" "$framebuffer_capture" "$framebuffer_capture_hash" "$boot_config_before_hash" "$new_config_hash" "$cmdline_hash" "$new_cmdline_hash" "$gpio17_before" "$release_dropin_hash" <<'PY'
 import json
 import os
 import sys
@@ -546,6 +1095,12 @@ payload = {
     "backup_dir": sys.argv[10], "driver": sys.argv[11],
     "unaffected_pids": {"api": sys.argv[12], "imu": sys.argv[13], "fan": sys.argv[14]},
     "framebuffer_capture": sys.argv[15], "framebuffer_capture_sha256": sys.argv[16],
+    "boot_config_before_sha256": sys.argv[17],
+    "boot_config_runtime_sha256": sys.argv[18],
+    "cmdline_before_sha256": sys.argv[19],
+    "cmdline_runtime_sha256": sys.argv[20],
+    "gpio17_before": sys.argv[21],
+    "release_dropin_sha256": sys.argv[22],
     "runtime_verified": False, "migration_state": "verification_in_progress",
     "boot_persistence_verified": False,
     "reboot_performed": False,

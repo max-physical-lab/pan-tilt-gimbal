@@ -1,0 +1,30 @@
+# Gimbal release CLI (Phase 1)
+
+The release CLI creates a commit-pinned JSON manifest, then applies only a saved manifest through a registered component adapter. It uses Python 3.13 and the standard library only.
+
+```sh
+bash deploy/release-gimbal.sh plan --base <base-commit> > /tmp/gimbal-release.json
+bash deploy/release-gimbal.sh verify --manifest /tmp/gimbal-release.json --preflight > /tmp/gimbal-preflight.json
+bash deploy/release-gimbal.sh apply \
+  --manifest /tmp/gimbal-release.json \
+  --preflight /tmp/gimbal-preflight.json \
+  --receipt /tmp/gimbal-release-receipt.json
+bash deploy/release-gimbal.sh verify --manifest /tmp/gimbal-release.json
+bash deploy/release-gimbal.sh rollback --receipt /tmp/gimbal-release-receipt.json
+```
+
+`plan` is local and read-only. It rejects candidates that are not the checked-out `HEAD` unless `--allow-non-head` is supplied; that option is for review only and never makes a manifest applicable. Dirty candidate paths are always rejected. Unrelated dirty files are not included. Save the JSON output explicitly if it is to be used by a later command.
+
+`verify --preflight` performs read-only Lyra checks and emits a short-lived receipt. `apply` requires both saved files, revalidates commit and hashes, then invokes only the exact-hash-pinned `deploy/migrate-legacy-tft.sh` adapter for the P900-labelled legacy TFT migration. That adapter transfers its fixed five-file artifact list plus deterministically generated ST7789 firmware, stages and backs up the target state, checks the running TFT release ID from `/proc/<pid>/environ`, and reports runtime health. The resulting local release receipt records `rollback_supported: true`. Apply does not restart API/observer services, stop temporary experiments, toggle GPIO17, send CAN or motor commands, or reboot.
+
+`rollback --receipt` accepts only a schema-valid, digest-valid successful receipt for exactly `legacy-tft-migration` with rollback support and a known backup. It invokes the deployer as `bash deploy/migrate-legacy-tft.sh --rollback <release-id>`; the target is fixed inside that deployer and the CLI has no host argument. The CLI accepts success only when the process exits 0 and stdout is exactly one line:
+
+```text
+TFT_MIGRATION_ROLLED_BACK release_id=<id> old_renderer=active old_overlay=restored reboot_performed=no
+```
+
+On confirmed success, the local receipt is atomically changed to `status: rolled_back`, given a UTC rollback timestamp and SHA-256 of the exact success output, then resealed. A failed deployer or any extra, missing, or mismatched output leaves the local receipt unchanged. Rollback restores the old renderer and overlay without rebooting.
+
+Initial TFT deploy helpers (`deploy-gimbal-tft-display.sh` and `deploy-gimbal-tft-status.sh`), API/observer deployers, and fan deployers are not approved by this CLI. Their components are mapped for review but `apply` refuses them. Unknown paths and services fail closed. Verification never infers a running release identity from installed-file hashes; absent process evidence is reported as `unknown`.
+
+This tooling has only been tested locally with mocked Git/SSH/subprocess behavior. Running `verify --preflight`, `apply`, `rollback`, or `verify` for a runtime component can contact Lyra; no deployment or device operation was performed while implementing this change.

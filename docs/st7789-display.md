@@ -41,8 +41,9 @@ Device Tree 將 `gimbal-st7789` 設為第一個相容名稱，因此核心會載
 `panel-mipi-dbi-spi` 才是綁定核心通用面板驅動的名稱。
 
 TFT 也會被 Pi 的 `tty1` framebuffer console 使用；其閃爍游標可能覆蓋狀態畫面。
-部署會在 `cmdline.txt` 安全追加 `vt.global_cursor_default=0`，讓下次開機不顯示游標；
-現場目前不因這項設定自動重開機。
+一次性遷移會先驗證 `cmdline.txt` 格式與既有游標參數，再安全追加
+`vt.global_cursor_default=0`，讓下次開機不顯示游標。這是開機參數，不會在目前執行階段
+立即生效，因此遷移不會自行重開機，也不會把開機持久性說成已驗證。
 
 面板型號、240×320 解析度與四線 SPI 依照螢幕 PCB 標示，不依照賣場圖片。初始化
 採 ST7789 通用命令序列；若日後換面板或出現顏色順序／方向不同，應調整初始化或
@@ -62,8 +63,17 @@ GPIO17、不送馬達命令，也不重開機。切換失敗時會嘗試恢復�
 確認回復完成時輸出 `TFT_MIGRATION_ROLLED_BACK`；否則明確輸出
 `TFT_MIGRATION_RECOVERY_INCOMPLETE`，不能把它當作成功。
 
+成功發布也有明確的人工回復入口：
+`bash deploy/release-gimbal.sh rollback --receipt <發布收據.json>`。它只接受本次成功發布
+的收據，並重新確認 Lyra 上的檔案雜湊、服務、overlay、GPIO17 與備份後，依序停止新版
+renderer／背光、還原舊 `config.txt` 和 `cmdline.txt`、套回 P900 overlay，再啟動舊 renderer。
+只有舊 renderer 寫出新的有效畫面、舊 overlay／開機設定正確、新服務已停用，且 GPIO17
+未變，才會把遠端與本機收據標為已回復。若回復中途失敗，程序會嘗試復原至新版螢幕；
+不確定時會明確回報，保留兩版檔案和備份，不重開 Pi。成功回復後重跑命令可核對既有
+回復結果並完成本機收據同步，不會重做切換。
+
 成功收據會保存檔案雜湊、服務 PID、GPIO17 前後狀態、韌體／overlay、framebuffer 擷取
-路徑與雜湊，並標示 `runtime_verified=true`。framebuffer PPM 可證明核心 framebuffer
+路徑與雜湊、原始及更新後的開機設定雜湊，並標示 `runtime_verified=true`。framebuffer PPM 可證明核心 framebuffer
 中已有畫面像素，但不等於光學量測；實體亮屏仍須由現場照片／目視確認。開機設定
 切換後尚未重開機時只算「目前運行已驗證／開機持久性待驗證」，不得宣稱冷開機也已驗證。
 舊程式、unit、overlay 與原開機設定保存在 `/var/backups/pan-tilt-gimbal-tft-migrations/`，

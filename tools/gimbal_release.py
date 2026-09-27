@@ -1,0 +1,1908 @@
+#!/usr/bin/env python3
+"""Plan and gate manifest-bound Pan-Tilt Gimbal releases."""
+
+from __future__ import annotations
+
+import argparse
+import ast
+from datetime import datetime, timedelta, timezone
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path, PurePosixPath
+import re
+import stat
+import subprocess
+import sys
+import tempfile
+from typing import Any
+
+
+REPOSITORY_NAME = "pan-tilt-gimbal"
+MANIFEST_SCHEMA = "pan-tilt-gimbal.release-manifest.v1"
+PREFLIGHT_SCHEMA = "pan-tilt-gimbal.release-preflight.v1"
+RECEIPT_SCHEMA = "pan-tilt-gimbal.release-receipt.v1"
+APPROVED_MIGRATION_COMMIT = "0da4b072d5a98b4a03a8f68528c6bd3863cfd8a7"
+APPROVED_MIGRATION_DEPLOYER_SHA256 = "0383e4b153301f02cb08b5ac7c0c5554cd25f13f119b3b822cdb99f1db6739a1"
+LYRA_HOST = "Lyra"
+LYRA_TARGET = "chenliangyu@100.99.30.38"
+MIGRATION_DEPLOYER = "deploy/migrate-legacy-tft.sh"
+MIGRATION_LOCK = "/run/lock/pan-tilt-gimbal-tft-migration.lock"
+MIGRATION_ARTIFACTS = (
+    "tools/gimbal_tft_display.py",
+    "deploy/pan-tilt-gimbal-tft-display.service",
+    "deploy/pan-tilt-gimbal-tft-backlight-on.sh",
+    "deploy/pan-tilt-gimbal-tft-backlight.service",
+    "deploy/pan-tilt-gimbal-st7789-config.txt",
+)
+GENERATED_FIRMWARE_PATH = "generated/gimbal-st7789.bin"
+MAX_PREFLIGHT_AGE = timedelta(minutes=5)
+SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+COMMIT_RE = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
+MIGRATION_PREFLIGHT_CHECKS = frozenset(
+    {
+        "host_is_lyra",
+        "target_is_pi4",
+        "legacy_renderer_active_and_enabled",
+        "legacy_backlight_active_and_enabled",
+        "gimbal_api_active",
+        "imu_observer_active",
+        "new_tft_paths_unowned",
+        "legacy_boot_include_exact",
+        "cmdline_cursor_setting_safe",
+        "legacy_overlay_and_driver_present",
+        "gpio17_output_high_and_readable",
+        "migration_lock_clear",
+        "privileged_read_checks_available",
+    }
+)
+
+
+class ReleaseError(Exception):
+    """A fail-closed release validation or execution error."""
+
+
+def _service(unit: str, action: str) -> dict[str, str]:
+    return {"host": LYRA_HOST, "unit": unit, "action": action}
+
+
+COMPONENTS: dict[str, dict[str, Any]] = {
+    "legacy-tft-migration": {
+        "description": "One-time migration from the P900-labelled TFT stack to the Pan-Tilt stack",
+        "host": LYRA_HOST,
+        "target": LYRA_TARGET,
+        "services": [
+            _service("p900-tft-display.service", "stop"),
+            _service("p900-tft-display.service", "disable"),
+            _service("p900-tft-backlight.service", "stop"),
+            _service("p900-tft-backlight.service", "disable"),
+            _service("pan-tilt-gimbal-tft-backlight.service", "enable-and-start"),
+            _service("pan-tilt-gimbal-tft-display.service", "enable-and-start"),
+        ],
+        "deployer": MIGRATION_DEPLOYER,
+        "artifact_paths": list(MIGRATION_ARTIFACTS),
+        "generated_artifacts": [GENERATED_FIRMWARE_PATH],
+        "deployer_sha256": APPROVED_MIGRATION_DEPLOYER_SHA256,
+        "supported": True,
+        "introduced_by": APPROVED_MIGRATION_COMMIT,
+        "reason": None,
+    },
+    "gimbal-api": {
+        "description": "Pan/Tilt CAN control API runtime",
+        "host": LYRA_HOST,
+        "target": LYRA_TARGET,
+        "services": [_service("pan-tilt-gimbal-api.service", "restart")],
+        "deployer": "deploy/deploy-gimbal-api-atomic.sh",
+        "artifact_paths": [],
+        "generated_artifacts": [],
+        "deployer_sha256": None,
+        "supported": False,
+        "reason": "The existing API deployer stops temporary experiment services.",
+    },
+    "imu-observer": {
+        "description": "Non-actuating IMU and encoder observer",
+        "host": LYRA_HOST,
+        "target": LYRA_TARGET,
+        "services": [_service("pan-tilt-gimbal-imu-observer.service", "restart")],
+        "deployer": "deploy/deploy-gimbal-imu-observer.sh",
+        "artifact_paths": [],
+        "generated_artifacts": [],
+        "deployer_sha256": None,
+        "supported": False,
+        "reason": "The existing observer deployer delegates to the API deployer.",
+    },
+    "fan-control": {
+        "description": "Cooling fan API and GPIO26 control",
+        "host": LYRA_HOST,
+        "target": LYRA_TARGET,
+        "services": [_service("pan-tilt-gimbal-fan-api.service", "restart")],
+        "deployer": "deploy/deploy-gimbal-fan-control.sh",
+        "artifact_paths": [],
+        "generated_artifacts": [],
+        "deployer_sha256": None,
+        "supported": False,
+        "reason": "No release adapter is approved for fan wiring and GPIO configuration.",
+    },
+    "camera-stream": {
+        "description": "Raspberry Pi Camera Module stream",
+        "host": LYRA_HOST,
+        "target": LYRA_TARGET,
+        "services": [_service("pan-tilt-gimbal-camera.service", "restart")],
+        "deployer": None,
+        "artifact_paths": [],
+        "generated_artifacts": [],
+        "deployer_sha256": None,
+        "supported": False,
+        "reason": "No compatible component deployer is registered.",
+    },
+    "gpio-safety": {
+        "description": "GPIO17 safety guard",
+        "host": LYRA_HOST,
+        "target": LYRA_TARGET,
+        "services": [_service("p900-gpio-safe-off.service", "never-restart")],
+        "deployer": None,
+        "artifact_paths": [],
+        "generated_artifacts": [],
+        "deployer_sha256": None,
+        "supported": False,
+        "reason": "The GPIO17 safety service is excluded from automatic release actions.",
+    },
+    "network-watchdog": {
+        "description": "Network watchdog service and timer",
+        "host": LYRA_HOST,
+        "target": LYRA_TARGET,
+        "services": [
+            _service("pan-tilt-gimbal-network-watchdog.service", "restart"),
+            _service("pan-tilt-gimbal-network-watchdog.timer", "restart"),
+        ],
+        "deployer": None,
+        "artifact_paths": [],
+        "generated_artifacts": [],
+        "deployer_sha256": None,
+        "supported": False,
+        "reason": "No compatible component deployer is registered.",
+    },
+    "tailscale-watchdog": {
+        "description": "Tailscale watchdog service and timer",
+        "host": LYRA_HOST,
+        "target": LYRA_TARGET,
+        "services": [
+            _service("pan-tilt-gimbal-tailscale-watchdog.service", "restart"),
+            _service("pan-tilt-gimbal-tailscale-watchdog.timer", "restart"),
+        ],
+        "deployer": None,
+        "artifact_paths": [],
+        "generated_artifacts": [],
+        "deployer_sha256": None,
+        "supported": False,
+        "reason": "No compatible component deployer is registered.",
+    },
+    "local-panel": {
+        "description": "Operator panel process",
+        "host": "caller-host",
+        "target": None,
+        "services": [{"host": "caller-host", "unit": "com.chenliangyu.pan-tilt-gimbal-panel", "action": "restart"}],
+        "deployer": None,
+        "artifact_paths": [],
+        "generated_artifacts": [],
+        "deployer_sha256": None,
+        "supported": False,
+        "reason": "The launch host is the planning machine; no remote panel deployer is registered.",
+    },
+    "python-runtime-config": {
+        "description": "Python interpreter or dependency configuration",
+        "host": LYRA_HOST,
+        "target": LYRA_TARGET,
+        "services": [
+            _service("pan-tilt-gimbal-api.service", "restart"),
+            _service("pan-tilt-gimbal-imu-observer.service", "restart"),
+            _service("pan-tilt-gimbal-fan-api.service", "restart"),
+        ],
+        "deployer": None,
+        "artifact_paths": [],
+        "generated_artifacts": [],
+        "deployer_sha256": None,
+        "supported": False,
+        "reason": "Runtime-wide configuration changes need a separately reviewed release adapter.",
+    },
+    "operator-tools": {
+        "description": "Manually invoked diagnostic or analysis tools",
+        "host": "operator-workstation",
+        "target": None,
+        "services": [],
+        "deployer": None,
+        "artifact_paths": [],
+        "generated_artifacts": [],
+        "deployer_sha256": None,
+        "supported": False,
+        "reason": "Operator tools are not installed by this service release CLI.",
+    },
+    "release-tooling": {
+        "description": "Release CLI, tests, and release documentation",
+        "host": "repository",
+        "target": None,
+        "services": [],
+        "deployer": None,
+        "artifact_paths": [],
+        "generated_artifacts": [],
+        "deployer_sha256": None,
+        "supported": False,
+        "reason": "Release-control files are not target runtime artifacts.",
+    },
+    "validation": {
+        "description": "Automated tests",
+        "host": "repository",
+        "target": None,
+        "services": [],
+        "deployer": None,
+        "artifact_paths": [],
+        "generated_artifacts": [],
+        "deployer_sha256": None,
+        "supported": False,
+        "reason": "Test files are not target runtime artifacts.",
+    },
+    "documentation": {
+        "description": "Documentation",
+        "host": "repository",
+        "target": None,
+        "services": [],
+        "deployer": None,
+        "artifact_paths": [],
+        "generated_artifacts": [],
+        "deployer_sha256": None,
+        "supported": False,
+        "reason": "Documentation is not transferred to Lyra.",
+    },
+    "cad-assets": {
+        "description": "CAD source or generated models",
+        "host": "repository",
+        "target": None,
+        "services": [],
+        "deployer": None,
+        "artifact_paths": [],
+        "generated_artifacts": [],
+        "deployer_sha256": None,
+        "supported": False,
+        "reason": "CAD assets are not target runtime artifacts.",
+    },
+    "experiment-evidence": {
+        "description": "Experiment plans, evidence, and results",
+        "host": "repository",
+        "target": None,
+        "services": [],
+        "deployer": None,
+        "artifact_paths": [],
+        "generated_artifacts": [],
+        "deployer_sha256": None,
+        "supported": False,
+        "reason": "Experiment evidence is preserved and never deployed by this CLI.",
+    },
+    "tft-display-deployer": {
+        "description": "Initial TFT display deploy helper (not approved for release apply)",
+        "host": LYRA_HOST,
+        "target": LYRA_TARGET,
+        "services": [_service("pan-tilt-gimbal-tft-display.service", "enable-and-start")],
+        "deployer": None,
+        "artifact_paths": [],
+        "generated_artifacts": [],
+        "deployer_sha256": None,
+        "supported": False,
+        "reason": "Initial TFT deployment is intentionally refused; use only the approved legacy migration component.",
+    },
+    "tft-status-deployer": {
+        "description": "Legacy TFT status deploy helper (not approved for release apply)",
+        "host": LYRA_HOST,
+        "target": LYRA_TARGET,
+        "services": [_service("pan-tilt-gimbal-tft-display.service", "restart")],
+        "deployer": None,
+        "artifact_paths": [],
+        "generated_artifacts": [],
+        "deployer_sha256": None,
+        "supported": False,
+        "reason": "The legacy TFT status deployer is not an approved release adapter.",
+    },
+    "tft-backlight-deployer": {
+        "description": "Legacy TFT backlight deploy helper (not approved for release apply)",
+        "host": LYRA_HOST,
+        "target": LYRA_TARGET,
+        "services": [_service("pan-tilt-gimbal-tft-backlight.service", "enable-and-start")],
+        "deployer": None,
+        "artifact_paths": [],
+        "generated_artifacts": [],
+        "deployer_sha256": None,
+        "supported": False,
+        "reason": "The legacy TFT backlight deployer is not an approved release adapter.",
+    },
+    "repository-metadata": {
+        "description": "Repository metadata",
+        "host": "repository",
+        "target": None,
+        "services": [],
+        "deployer": None,
+        "artifact_paths": [],
+        "generated_artifacts": [],
+        "deployer_sha256": None,
+        "supported": False,
+        "reason": "Repository metadata is not transferred to Lyra.",
+    },
+}
+
+COMPONENT_HOST_ALLOWLIST = {
+    "legacy-tft-migration": LYRA_HOST,
+    "gimbal-api": LYRA_HOST,
+    "imu-observer": LYRA_HOST,
+    "fan-control": LYRA_HOST,
+    "camera-stream": LYRA_HOST,
+    "gpio-safety": LYRA_HOST,
+    "network-watchdog": LYRA_HOST,
+    "tailscale-watchdog": LYRA_HOST,
+    "local-panel": "caller-host",
+    "python-runtime-config": LYRA_HOST,
+    "operator-tools": "operator-workstation",
+    "release-tooling": "repository",
+    "validation": "repository",
+    "documentation": "repository",
+    "cad-assets": "repository",
+    "experiment-evidence": "repository",
+    "tft-display-deployer": LYRA_HOST,
+    "tft-status-deployer": LYRA_HOST,
+    "tft-backlight-deployer": LYRA_HOST,
+    "repository-metadata": "repository",
+}
+SERVICE_ACTION_ALLOWLIST: dict[str, frozenset[tuple[str, str]]] = {
+    "legacy-tft-migration": frozenset(
+        {
+            ("p900-tft-display.service", "stop"),
+            ("p900-tft-display.service", "disable"),
+            ("p900-tft-backlight.service", "stop"),
+            ("p900-tft-backlight.service", "disable"),
+            ("pan-tilt-gimbal-tft-backlight.service", "enable-and-start"),
+            ("pan-tilt-gimbal-tft-display.service", "enable-and-start"),
+        }
+    ),
+    "gimbal-api": frozenset({("pan-tilt-gimbal-api.service", "restart")}),
+    "imu-observer": frozenset({("pan-tilt-gimbal-imu-observer.service", "restart")}),
+    "fan-control": frozenset({("pan-tilt-gimbal-fan-api.service", "restart")}),
+    "camera-stream": frozenset({("pan-tilt-gimbal-camera.service", "restart")}),
+    "gpio-safety": frozenset({("p900-gpio-safe-off.service", "never-restart")}),
+    "network-watchdog": frozenset(
+        {
+            ("pan-tilt-gimbal-network-watchdog.service", "restart"),
+            ("pan-tilt-gimbal-network-watchdog.timer", "restart"),
+        }
+    ),
+    "tailscale-watchdog": frozenset(
+        {
+            ("pan-tilt-gimbal-tailscale-watchdog.service", "restart"),
+            ("pan-tilt-gimbal-tailscale-watchdog.timer", "restart"),
+        }
+    ),
+    "local-panel": frozenset({("com.chenliangyu.pan-tilt-gimbal-panel", "restart")}),
+    "python-runtime-config": frozenset(
+        {
+            ("pan-tilt-gimbal-api.service", "restart"),
+            ("pan-tilt-gimbal-imu-observer.service", "restart"),
+            ("pan-tilt-gimbal-fan-api.service", "restart"),
+        }
+    ),
+    "operator-tools": frozenset(),
+    "release-tooling": frozenset(),
+    "validation": frozenset(),
+    "documentation": frozenset(),
+    "cad-assets": frozenset(),
+    "experiment-evidence": frozenset(),
+    "tft-display-deployer": frozenset({("pan-tilt-gimbal-tft-display.service", "enable-and-start")}),
+    "tft-status-deployer": frozenset({("pan-tilt-gimbal-tft-display.service", "restart")}),
+    "tft-backlight-deployer": frozenset({("pan-tilt-gimbal-tft-backlight.service", "enable-and-start")}),
+    "repository-metadata": frozenset(),
+}
+
+
+def validate_component_map() -> None:
+    if set(COMPONENTS) != set(COMPONENT_HOST_ALLOWLIST) or set(COMPONENTS) != set(SERVICE_ACTION_ALLOWLIST):
+        raise ReleaseError("Component map differs from its explicit host/service allowlists.")
+    for component_id, spec in COMPONENTS.items():
+        expected_host = COMPONENT_HOST_ALLOWLIST[component_id]
+        expected_target = LYRA_TARGET if expected_host == LYRA_HOST else None
+        if spec.get("host") != expected_host or spec.get("target") != expected_target:
+            raise ReleaseError(f"Unsafe host mapping for component {component_id}.")
+        services = spec.get("services")
+        if not isinstance(services, list):
+            raise ReleaseError(f"Invalid service list for component {component_id}.")
+        actual: list[tuple[str, str]] = []
+        for service in services:
+            if not isinstance(service, dict) or set(service) != {"host", "unit", "action"}:
+                raise ReleaseError(f"Malformed service action in component {component_id}.")
+            if service.get("host") != expected_host or not isinstance(service.get("unit"), str):
+                raise ReleaseError(f"Unsafe service host or unit in component {component_id}.")
+            valid_unit = (
+                service["unit"] == "com.chenliangyu.pan-tilt-gimbal-panel"
+                if expected_host == "caller-host"
+                else re.fullmatch(r"[a-z0-9][a-z0-9@_.-]*\.(?:service|timer)", service["unit"]) is not None
+            )
+            if not valid_unit:
+                raise ReleaseError(f"Unsafe systemd unit in component {component_id}: {service['unit']!r}")
+            if service.get("action") not in {
+                "restart",
+                "start",
+                "enable-and-start",
+                "stop",
+                "disable",
+                "never-restart",
+            }:
+                raise ReleaseError(f"Unsafe service action in component {component_id}.")
+            actual.append((service["unit"], service["action"]))
+        if len(actual) != len(set(actual)) or set(actual) != SERVICE_ACTION_ALLOWLIST[component_id]:
+            raise ReleaseError(f"Service/action set differs from allowlist for component {component_id}.")
+
+
+REMOTE_UNIT_ALLOWLIST = frozenset(
+    unit
+    for component_id, allowed in SERVICE_ACTION_ALLOWLIST.items()
+    if COMPONENT_HOST_ALLOWLIST[component_id] == LYRA_HOST
+    for unit, _action in allowed
+)
+
+API_SOURCE_PATHS = {
+    "src/gimbalctl/__init__.py",
+    "src/gimbalctl/axis_calibration.py",
+    "src/gimbalctl/gimbal_can.py",
+    "src/gimbalctl/gimbal_sweep.py",
+    "src/gimbalctl/gimbal_sweep_runtime.py",
+    "src/gimbalctl/gpio.py",
+    "src/gimbalctl/motion.py",
+    "src/gimbalctl/control_rpc.py",
+    "tools/gimbal_control_api.py",
+    "web/gimbal_panel.html",
+    "deploy/pan-tilt-gimbal-api.service",
+    "deploy/deploy-gimbal-api-atomic.sh",
+    "deploy/deploy-gimbal-serial-isolation.sh",
+}
+FAN_PATHS = {
+    "src/gimbalctl/fan.py",
+    "tools/gimbal_fan_api.py",
+    "tools/gimbal_fan_failsafe.py",
+    "deploy/pan-tilt-gimbal-fan-api.service",
+    "deploy/deploy-gimbal-fan-control.sh",
+}
+OBSERVER_PATHS = {
+    "tools/gimbal_imu_observer.py",
+    "deploy/pan-tilt-gimbal-imu-observer.service",
+    "deploy/deploy-gimbal-imu-observer.sh",
+}
+LOCAL_PANEL_PATHS = {
+    "tools/gimbal_panel.py",
+    "deploy/com.chenliangyu.pan-tilt-gimbal-panel.plist",
+}
+OPERATOR_TOOL_PATHS = {
+    "tools/gimbal_can_probe.py",
+    "tools/gimbal_imu_motion_test.py",
+    "tools/gimbal_sweep_report.py",
+}
+GPIO_SAFETY_PATHS = {
+    "deploy/pan-tilt-gimbal-gpio-safe-off.service",
+    "deploy/pan-tilt-gimbal-gpio-safe-off.sh",
+}
+NETWORK_WATCHDOG_PATHS = {
+    "deploy/pan-tilt-gimbal-network-watchdog.service",
+    "deploy/pan-tilt-gimbal-network-watchdog.timer",
+    "deploy/pan-tilt-gimbal-network-watchdog.sh",
+}
+TAILSCALE_WATCHDOG_PATHS = {
+    "deploy/pan-tilt-gimbal-tailscale-watchdog.service",
+    "deploy/pan-tilt-gimbal-tailscale-watchdog.timer",
+    "deploy/pan-tilt-gimbal-tailscale-watchdog.sh",
+}
+CAMERA_PATHS = {
+    "deploy/pan-tilt-gimbal-camera.service",
+    "deploy/pan-tilt-gimbal-camera-mediamtx.yml",
+}
+TFT_MIGRATION_PATHS = set(MIGRATION_ARTIFACTS) | {MIGRATION_DEPLOYER}
+RELEASE_TOOLING_PATHS = {
+    "deploy/release-gimbal.sh",
+    "tools/gimbal_release.py",
+    "tests/test_gimbal_release.py",
+    "docs/gimbal-release.md",
+}
+TFT_DISPLAY_DEPLOYER_PATHS = {"deploy/deploy-gimbal-tft-display.sh"}
+TFT_STATUS_DEPLOYER_PATHS = {"deploy/deploy-gimbal-tft-status.sh"}
+TFT_BACKLIGHT_DEPLOYER_PATHS = {"deploy/deploy-gimbal-tft-backlight.sh"}
+RUNTIME_CONFIG_PATHS = {"pyproject.toml", "uv.lock"}
+REPOSITORY_METADATA_PATHS = {
+    "AGENTS.md",
+    "README.md",
+    ".gitignore",
+    ".gitattributes",
+}
+
+
+def _validate_relative_path(path: str) -> str:
+    if not path or "\x00" in path or "\\" in path:
+        raise ReleaseError(f"Unsafe repository path: {path!r}")
+    try:
+        path.encode("utf-8")
+    except UnicodeEncodeError as error:
+        raise ReleaseError("Repository paths must be valid UTF-8.") from error
+    pure = PurePosixPath(path)
+    if pure.is_absolute() or any(part in {"", ".", ".."} for part in pure.parts):
+        raise ReleaseError(f"Unsafe repository path: {path!r}")
+    normalized = pure.as_posix()
+    if normalized != path:
+        raise ReleaseError(f"Non-canonical repository path: {path!r}")
+    return normalized
+
+
+def component_for_path(path: str) -> str:
+    path = _validate_relative_path(path)
+    if path in TFT_MIGRATION_PATHS:
+        return "legacy-tft-migration"
+    if path in TFT_DISPLAY_DEPLOYER_PATHS:
+        return "tft-display-deployer"
+    if path in TFT_STATUS_DEPLOYER_PATHS:
+        return "tft-status-deployer"
+    if path in TFT_BACKLIGHT_DEPLOYER_PATHS:
+        return "tft-backlight-deployer"
+    if path in API_SOURCE_PATHS:
+        return "gimbal-api"
+    if path in OBSERVER_PATHS:
+        return "imu-observer"
+    if path in FAN_PATHS:
+        return "fan-control"
+    if path in GPIO_SAFETY_PATHS:
+        return "gpio-safety"
+    if path in NETWORK_WATCHDOG_PATHS:
+        return "network-watchdog"
+    if path in TAILSCALE_WATCHDOG_PATHS:
+        return "tailscale-watchdog"
+    if path in CAMERA_PATHS:
+        return "camera-stream"
+    if path in LOCAL_PANEL_PATHS:
+        return "local-panel"
+    if path in OPERATOR_TOOL_PATHS:
+        return "operator-tools"
+    if path in RELEASE_TOOLING_PATHS:
+        return "release-tooling"
+    if path in RUNTIME_CONFIG_PATHS:
+        return "python-runtime-config"
+    if path in REPOSITORY_METADATA_PATHS:
+        return "repository-metadata"
+    if path.startswith("tests/"):
+        return "validation"
+    if path.startswith("docs/"):
+        return "documentation"
+    if path.startswith("cad/"):
+        return "cad-assets"
+    if path.startswith("experiments/"):
+        return "experiment-evidence"
+    raise ReleaseError(f"Unmapped changed path: {path}")
+
+
+def _canonical_json(value: Any) -> bytes:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+
+
+def _manifest_digest(manifest: dict[str, Any]) -> str:
+    unsigned = {key: value for key, value in manifest.items() if key != "manifest_sha256"}
+    return hashlib.sha256(_canonical_json(unsigned)).hexdigest()
+
+
+def _seal_manifest(manifest: dict[str, Any]) -> dict[str, Any]:
+    sealed = dict(manifest)
+    sealed["manifest_sha256"] = _manifest_digest(sealed)
+    return sealed
+
+
+def _record_digest(record: dict[str, Any], digest_key: str) -> str:
+    unsigned = {key: value for key, value in record.items() if key != digest_key}
+    return hashlib.sha256(_canonical_json(unsigned)).hexdigest()
+
+
+def _now_utc() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+def _decode(data: bytes) -> str:
+    return os.fsdecode(data)
+
+
+class GitRepository:
+    """Small, shell-free interface to the Git data used by release planning."""
+
+    def __init__(self, root: Path, runner: Any | None = None) -> None:
+        self.root = root.resolve()
+        self.runner = runner or subprocess.run
+
+    def _run(self, args: list[str]) -> bytes:
+        completed = self.runner(
+            ["git", *args],
+            cwd=self.root,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=False,
+        )
+        if completed.returncode:
+            detail = _decode(completed.stderr).strip()
+            raise ReleaseError(f"git {' '.join(args)} failed: {detail}")
+        return completed.stdout
+
+    def resolve_commit(self, revision: str) -> str:
+        if not revision or "\x00" in revision:
+            raise ReleaseError("A non-empty Git revision is required.")
+        resolved = _decode(self._run(["rev-parse", "--verify", "--end-of-options", f"{revision}^{{commit}}"])).strip()
+        if not COMMIT_RE.fullmatch(resolved):
+            raise ReleaseError(f"Git returned an invalid commit id for {revision!r}.")
+        return resolved
+
+    def head(self) -> str:
+        return self.resolve_commit("HEAD")
+
+    def changed_paths(self, base: str, commit: str) -> list[tuple[str, str]]:
+        raw = self._run(["diff", "--no-ext-diff", "--no-renames", "--name-status", "-z", base, commit, "--"])
+        fields = raw.split(b"\0")
+        if fields and fields[-1] == b"":
+            fields.pop()
+        changes: list[tuple[str, str]] = []
+        index = 0
+        while index < len(fields):
+            status = _decode(fields[index])
+            index += 1
+            if index >= len(fields) or len(status) != 1 or status not in {"A", "M", "D", "T"}:
+                raise ReleaseError("Git returned an unsupported change record.")
+            path = _validate_relative_path(_decode(fields[index]))
+            index += 1
+            changes.append((status, path))
+        return sorted(changes, key=lambda entry: entry[1])
+
+    def dirty_paths(self) -> set[str]:
+        paths: set[str] = set()
+        commands = (
+            ["diff", "--name-only", "-z"],
+            ["diff", "--cached", "--name-only", "-z"],
+            ["ls-files", "--others", "--exclude-standard", "-z"],
+        )
+        for command in commands:
+            raw = self._run(command)
+            paths.update(_validate_relative_path(_decode(item)) for item in raw.split(b"\0") if item)
+        return paths
+
+    def file_at(self, commit: str, path: str) -> tuple[str, bytes] | None:
+        path = _validate_relative_path(path)
+        raw = self._run(["ls-tree", "-r", "-z", "--full-tree", commit, "--", path])
+        for record in raw.split(b"\0"):
+            if not record:
+                continue
+            try:
+                metadata, entry_path = record.split(b"\t", 1)
+                mode, object_type, object_id = metadata.decode("ascii").split()
+            except (ValueError, UnicodeDecodeError) as error:
+                raise ReleaseError(f"Malformed Git tree entry for {path}: {error}") from error
+            if _decode(entry_path) != path:
+                continue
+            if object_type != "blob" or mode not in {"100644", "100755"}:
+                raise ReleaseError(f"Refusing non-regular Git artifact: {path} (mode {mode})")
+            contents = self._run(["cat-file", "blob", object_id])
+            return mode, contents
+        return None
+
+
+def _file_record(git: GitRepository, commit: str, path: str, change: str) -> dict[str, Any]:
+    entry = git.file_at(commit, path)
+    if change == "D":
+        if entry is not None:
+            raise ReleaseError(f"Git reports {path} deleted, but it exists at the candidate commit.")
+        return {"path": path, "change": change, "mode": None, "sha256": None}
+    if entry is None:
+        raise ReleaseError(f"Changed file is absent from candidate commit: {path}")
+    mode, contents = entry
+    return {
+        "path": path,
+        "change": change,
+        "mode": mode,
+        "sha256": hashlib.sha256(contents).hexdigest(),
+    }
+
+
+def _artifact_record(git: GitRepository, commit: str, path: str) -> dict[str, Any]:
+    entry = git.file_at(commit, path)
+    if entry is None:
+        raise ReleaseError(f"Required migration artifact is missing at {commit[:12]}: {path}")
+    mode, contents = entry
+    return {"path": path, "mode": mode, "sha256": hashlib.sha256(contents).hexdigest()}
+
+
+def _body_without_docstring(function: ast.FunctionDef | ast.AsyncFunctionDef) -> list[ast.stmt]:
+    body = function.body
+    if body and isinstance(body[0], ast.Expr) and isinstance(body[0].value, ast.Constant):
+        if isinstance(body[0].value.value, str):
+            return body[1:]
+    return body
+
+
+def _ast_dump(node: ast.AST) -> str:
+    return ast.dump(node, annotate_fields=True, include_attributes=False)
+
+
+def _expected_function_body(source: str) -> list[ast.stmt]:
+    module = ast.parse(source)
+    function = module.body[0]
+    assert isinstance(function, ast.FunctionDef)
+    return function.body
+
+
+_EXPECTED_ENCODER_BODY = _expected_function_body(
+    """
+def expected(commands=INIT_COMMANDS):
+    encoded = bytearray(FIRMWARE_MAGIC)
+    encoded.append(FIRMWARE_VERSION)
+    for command, parameters in commands:
+        if not 0 <= command <= 0xFF:
+            raise ValueError(f"command byte out of range: {command}")
+        if len(parameters) > 0xFF:
+            raise ValueError("a command cannot have more than 255 parameters")
+        encoded.extend((command, len(parameters)))
+        encoded.extend(parameters)
+    if len(encoded) == len(FIRMWARE_MAGIC) + 1:
+        raise ValueError("at least one panel command is required")
+    return bytes(encoded)
+"""
+)
+_EXPECTED_BUILD_INIT_BODY = _expected_function_body(
+    """
+def expected(path):
+    payload = encode_firmware()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    try:
+        temporary.write_bytes(payload)
+        os.chmod(temporary, 0o644)
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
+"""
+)
+_EXPECTED_BUILD_INIT_BRANCH = ast.parse(
+    """
+if args.command == "build-init":
+    build_init_file(args.output)
+    print(f"Wrote {len(encode_firmware())} bytes of ST7789 initialization firmware to {args.output}")
+    return 0
+"""
+).body[0]
+
+
+def firmware_bytes_from_source(source: bytes) -> bytes:
+    """Derive the binary without executing candidate release code."""
+    try:
+        module = ast.parse(source.decode("utf-8"))
+    except (UnicodeDecodeError, SyntaxError) as error:
+        raise ReleaseError(f"Cannot parse committed TFT source: {error}") from error
+
+    assignments: dict[str, ast.expr] = {}
+    functions: dict[str, ast.FunctionDef | ast.AsyncFunctionDef] = {}
+    for node in module.body:
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name):
+                    assignments[target.id] = node.value
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.value is not None:
+            assignments[node.target.id] = node.value
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            functions[node.name] = node
+
+    try:
+        magic = ast.literal_eval(assignments["FIRMWARE_MAGIC"])
+        version = ast.literal_eval(assignments["FIRMWARE_VERSION"])
+        commands = ast.literal_eval(assignments["INIT_COMMANDS"])
+        encoder = functions["encode_firmware"]
+        builder = functions["build_init_file"]
+    except (KeyError, ValueError, TypeError) as error:
+        raise ReleaseError("Committed TFT source does not expose the expected static firmware inputs.") from error
+
+    if not isinstance(magic, bytes) or not isinstance(version, int) or not 0 <= version <= 255:
+        raise ReleaseError("Committed TFT firmware header has an unsupported shape.")
+    if not isinstance(commands, (tuple, list)) or not commands:
+        raise ReleaseError("Committed TFT init command table is empty or malformed.")
+    if len(encoder.args.args) != 1 or encoder.args.args[0].arg != "commands":
+        raise ReleaseError("Committed TFT firmware encoder signature changed; release adapter review is required.")
+    if len(encoder.args.defaults) != 1 or not isinstance(encoder.args.defaults[0], ast.Name):
+        raise ReleaseError("Committed TFT firmware encoder default changed; release adapter review is required.")
+    if encoder.args.defaults[0].id != "INIT_COMMANDS":
+        raise ReleaseError("Committed TFT firmware encoder default changed; release adapter review is required.")
+    if _ast_dump(ast.Module(body=_body_without_docstring(encoder), type_ignores=[])) != _ast_dump(
+        ast.Module(body=_EXPECTED_ENCODER_BODY, type_ignores=[])
+    ):
+        raise ReleaseError("Committed TFT firmware encoder changed; release adapter review is required.")
+    if _ast_dump(ast.Module(body=_body_without_docstring(builder), type_ignores=[])) != _ast_dump(
+        ast.Module(body=_EXPECTED_BUILD_INIT_BODY, type_ignores=[])
+    ):
+        raise ReleaseError("Committed TFT firmware file writer changed; release adapter review is required.")
+
+    main = functions.get("main")
+    if main is None or not any(_ast_dump(node) == _ast_dump(_EXPECTED_BUILD_INIT_BRANCH) for node in ast.walk(main)):
+        raise ReleaseError("Committed TFT build-init entry point changed; release adapter review is required.")
+
+    encoded = bytearray(magic)
+    encoded.append(version)
+    for command, parameters in commands:
+        if not isinstance(command, int) or not isinstance(parameters, bytes):
+            raise ReleaseError("Committed TFT init command table contains a malformed entry.")
+        if not 0 <= command <= 0xFF or len(parameters) > 0xFF:
+            raise ReleaseError("Committed TFT init command is outside the supported byte range.")
+        encoded.extend((command, len(parameters)))
+        encoded.extend(parameters)
+    if len(encoded) == len(magic) + 1:
+        raise ReleaseError("Committed TFT init command table is empty.")
+    return bytes(encoded)
+
+
+def _component_supported(
+    component_id: str,
+    commit: str,
+    head_at_plan: str,
+    changed: list[dict[str, Any]],
+    artifacts: list[dict[str, Any]],
+    deployer: dict[str, Any] | None,
+    firmware_hash: str | None,
+) -> tuple[bool, list[str]]:
+    spec = COMPONENTS[component_id]
+    reasons: list[str] = []
+    if not spec["supported"]:
+        reasons.append(spec["reason"])
+    if component_id == "legacy-tft-migration":
+        if commit != head_at_plan:
+            reasons.append("The dedicated migration deployer reads the checked-out HEAD; candidate must be HEAD.")
+        if deployer is None:
+            reasons.append("The dedicated migration deployer is absent from the selected commit.")
+        elif deployer["sha256"] != APPROVED_MIGRATION_DEPLOYER_SHA256:
+            reasons.append("The dedicated migration deployer hash is not in the reviewed allowlist.")
+        elif deployer["mode"] != "100755":
+            reasons.append("The dedicated migration deployer is not executable in the selected commit.")
+        if any(item["change"] == "D" for item in changed):
+            reasons.append("The migration deployer does not support deleting runtime artifacts.")
+        if len(artifacts) != len(MIGRATION_ARTIFACTS) or any(item.get("sha256") is None for item in artifacts):
+            reasons.append("The complete five-file migration artifact set is unavailable.")
+        if firmware_hash is None:
+            reasons.append("A deterministic generated firmware hash could not be established.")
+    return not reasons, reasons
+
+
+def build_manifest(
+    root: Path,
+    base_revision: str,
+    commit_revision: str = "HEAD",
+    *,
+    allow_non_head: bool = False,
+    check_dirty: bool = True,
+    created_at_utc: str | None = None,
+    head_at_plan: str | None = None,
+    git: GitRepository | None = None,
+) -> dict[str, Any]:
+    root = root.resolve()
+    if root.name != REPOSITORY_NAME:
+        raise ReleaseError(f"Expected repository {REPOSITORY_NAME}, found {root.name}.")
+    validate_component_map()
+    git = git or GitRepository(root)
+    base = git.resolve_commit(base_revision)
+    commit = git.resolve_commit(commit_revision)
+    current_head = head_at_plan or git.head()
+    if not head_at_plan and commit != current_head and not allow_non_head:
+        raise ReleaseError(
+            f"Candidate {commit[:12]} is not HEAD {current_head[:12]}; use --allow-non-head for a read-only plan."
+        )
+
+    changes = sorted(git.changed_paths(base, commit), key=lambda entry: entry[1])
+    changed_records = [_file_record(git, commit, path, status) for status, path in changes]
+    path_components: dict[str, str] = {record["path"]: component_for_path(record["path"]) for record in changed_records}
+    component_ids = sorted(set(path_components.values()))
+    for record in changed_records:
+        component_id = path_components[record["path"]]
+        spec = COMPONENTS[component_id]
+        record["component_id"] = component_id
+        record["host"] = spec["host"]
+        record["service_actions"] = [dict(service) for service in spec["services"]]
+    dirty = git.dirty_paths() if check_dirty else set()
+    candidate_paths = {record["path"] for record in changed_records}
+    dirty_candidates = sorted(candidate_paths.intersection(dirty))
+    if dirty_candidates:
+        raise ReleaseError("Dirty candidate path(s): " + ", ".join(dirty_candidates))
+
+    component_records: list[dict[str, Any]] = []
+    for component_id in component_ids:
+        spec = COMPONENTS[component_id]
+        component_changes = [record for record in changed_records if path_components[record["path"]] == component_id]
+        artifact_records: list[dict[str, Any]] = []
+        deployer_record: dict[str, Any] | None = None
+        firmware_hash: str | None = None
+        refusal_reasons: list[str] = []
+
+        if component_id == "legacy-tft-migration":
+            closure = set(spec["artifact_paths"]) | {spec["deployer"]}
+            dirty_closure = sorted(dirty.intersection(candidate_paths | closure))
+            if dirty_closure:
+                rendered = ", ".join(dirty_closure)
+                raise ReleaseError(f"Dirty candidate or migration artifact path(s): {rendered}")
+            for path in MIGRATION_ARTIFACTS:
+                artifact_records.append(_artifact_record(git, commit, path))
+            deployer_file = git.file_at(commit, MIGRATION_DEPLOYER)
+            if deployer_file is not None:
+                mode, content = deployer_file
+                deployer_record = {
+                    "path": MIGRATION_DEPLOYER,
+                    "mode": mode,
+                    "sha256": hashlib.sha256(content).hexdigest(),
+                }
+            source = git.file_at(commit, "tools/gimbal_tft_display.py")
+            if source is not None:
+                firmware = firmware_bytes_from_source(source[1])
+                firmware_hash = hashlib.sha256(firmware).hexdigest()
+            if firmware_hash is not None:
+                artifact_records.append(
+                    {
+                        "path": GENERATED_FIRMWARE_PATH,
+                        "mode": "generated",
+                        "sha256": firmware_hash,
+                        "derived_from": "tools/gimbal_tft_display.py",
+                    }
+                )
+
+        supported, refusal_reasons = _component_supported(
+            component_id,
+            commit,
+            current_head,
+            component_changes,
+            artifact_records[: len(MIGRATION_ARTIFACTS)]
+            if component_id == "legacy-tft-migration"
+            else artifact_records,
+            deployer_record,
+            firmware_hash,
+        )
+        service_actions = [dict(item) for item in spec["services"]]
+        component_records.append(
+            {
+                "id": component_id,
+                "description": spec["description"],
+                "host": spec["host"],
+                "target": spec["target"],
+                "changed_paths": [item["path"] for item in component_changes],
+                "services": service_actions,
+                "restart_set": [
+                    {"host": item["host"], "unit": item["unit"]}
+                    for item in service_actions
+                    if item["action"] in {"restart", "start", "enable-and-start"}
+                ],
+                "deployer": deployer_record,
+                "transfer_artifacts": artifact_records if component_id == "legacy-tft-migration" else [],
+                "apply_supported": supported,
+                "refusal_reasons": refusal_reasons,
+                "introduced_by": spec.get("introduced_by"),
+            }
+        )
+
+    manifest = {
+        "schema": MANIFEST_SCHEMA,
+        "repository": REPOSITORY_NAME,
+        "base_commit": base,
+        "commit": commit,
+        "head_at_plan": current_head,
+        "non_head_override": commit != current_head,
+        "created_at_utc": created_at_utc or _now_utc(),
+        "changed_files": changed_records,
+        "components": component_records,
+        "restart_set": sorted(
+            {(item["host"], item["unit"]) for component in component_records for item in component["restart_set"]}
+        ),
+    }
+    manifest["restart_set"] = [{"host": host, "unit": unit} for host, unit in manifest["restart_set"]]
+    return _seal_manifest(manifest)
+
+
+def _read_json(path: Path, label: str) -> dict[str, Any]:
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as error:
+        raise ReleaseError(f"Cannot read {label} {path}: {error}") from error
+    if not isinstance(value, dict):
+        raise ReleaseError(f"{label} must contain a JSON object.")
+    return value
+
+
+def load_manifest(path: Path) -> dict[str, Any]:
+    manifest = _read_json(path, "manifest")
+    if manifest.get("schema") != MANIFEST_SCHEMA:
+        raise ReleaseError("Unsupported release manifest schema.")
+    supplied = manifest.get("manifest_sha256")
+    if not isinstance(supplied, str) or not SHA256_RE.fullmatch(supplied):
+        raise ReleaseError("Manifest has no valid SHA-256 seal.")
+    if _manifest_digest(manifest) != supplied:
+        raise ReleaseError("Manifest SHA-256 mismatch; refusing modified manifest.")
+    return manifest
+
+
+def revalidate_manifest(
+    root: Path,
+    manifest: dict[str, Any],
+    *,
+    check_dirty: bool,
+    git: GitRepository | None = None,
+) -> None:
+    if manifest.get("schema") != MANIFEST_SCHEMA or manifest.get("repository") != REPOSITORY_NAME:
+        raise ReleaseError("Manifest repository or schema is not recognized.")
+    supplied_digest = manifest.get("manifest_sha256")
+    if not isinstance(supplied_digest, str) or _manifest_digest(manifest) != supplied_digest:
+        raise ReleaseError("Manifest SHA-256 mismatch; refusing modified manifest.")
+    base = manifest.get("base_commit")
+    commit = manifest.get("commit")
+    head_at_plan = manifest.get("head_at_plan")
+    if not all(isinstance(value, str) and COMMIT_RE.fullmatch(value) for value in (base, commit, head_at_plan)):
+        raise ReleaseError("Manifest has invalid Git commit identities.")
+    created = manifest.get("created_at_utc")
+    if not isinstance(created, str):
+        raise ReleaseError("Manifest has no creation time.")
+    expected = build_manifest(
+        root,
+        base,
+        commit,
+        allow_non_head=True,
+        check_dirty=check_dirty,
+        created_at_utc=created,
+        head_at_plan=head_at_plan,
+        git=git,
+    )
+    if expected != manifest:
+        raise ReleaseError("Manifest paths, hashes, component mapping, or service set no longer match Git.")
+
+
+def _load_preflight(path: Path, manifest: dict[str, Any], *, now: datetime | None = None) -> dict[str, Any]:
+    preflight = _read_json(path, "preflight receipt")
+    if preflight.get("schema") != PREFLIGHT_SCHEMA:
+        raise ReleaseError("Unsupported preflight receipt schema.")
+    if preflight.get("manifest_sha256") != manifest["manifest_sha256"]:
+        raise ReleaseError("Preflight receipt is for a different release manifest.")
+    supplied_digest = preflight.get("preflight_sha256")
+    if not isinstance(supplied_digest, str) or _record_digest(preflight, "preflight_sha256") != supplied_digest:
+        raise ReleaseError("Preflight receipt integrity check failed.")
+    if preflight.get("host") != LYRA_HOST or preflight.get("target") != LYRA_TARGET:
+        raise ReleaseError("Preflight receipt host does not match the allowlisted Lyra target.")
+    if preflight.get("passed") is not True:
+        raise ReleaseError("Preflight did not pass.")
+    try:
+        created = datetime.fromisoformat(str(preflight["created_at_utc"]).replace("Z", "+00:00"))
+    except (KeyError, ValueError) as error:
+        raise ReleaseError("Preflight receipt has an invalid timestamp.") from error
+    current = now or datetime.now(timezone.utc)
+    if created.tzinfo is None or created > current + timedelta(seconds=30) or current - created > MAX_PREFLIGHT_AGE:
+        raise ReleaseError("Preflight receipt is stale or from the future.")
+    checks = preflight.get("checks")
+    if (
+        not isinstance(checks, dict)
+        or set(checks) != MIGRATION_PREFLIGHT_CHECKS
+        or not all(value is True for value in checks.values())
+    ):
+        raise ReleaseError("Preflight receipt is missing a required passing check.")
+    return preflight
+
+
+def _migration_component(manifest: dict[str, Any]) -> dict[str, Any]:
+    matches = [component for component in manifest["components"] if component["id"] == "legacy-tft-migration"]
+    if len(matches) != 1:
+        raise ReleaseError("This operation requires exactly one legacy TFT migration component.")
+    return matches[0]
+
+
+def _release_id(component: dict[str, Any], commit: str) -> str:
+    files = {item["path"]: item["sha256"] for item in component["transfer_artifacts"]}
+    if set(files) != set(MIGRATION_ARTIFACTS) | {GENERATED_FIRMWARE_PATH}:
+        raise ReleaseError("Migration transfer set differs from the reviewed exact artifact list.")
+    digest = hashlib.sha256()
+    digest.update(f"source_commit={commit}\n".encode())
+    for path in MIGRATION_ARTIFACTS:
+        digest.update(f"{path}={files[path]}\n".encode())
+    digest.update(f"gimbal-st7789.bin={files[GENERATED_FIRMWARE_PATH]}\n".encode())
+    return digest.hexdigest()
+
+
+def _remote_script() -> bytes:
+    return b"""#!/bin/bash
+set -euo pipefail
+mode=$1
+expected_release=$2
+shift 2
+exec /usr/bin/python3 - \"$mode\" \"$expected_release\" \"$@\" <<'PY'
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+mode, expected_release, *units = sys.argv[1:]
+TARGET_MODEL = \"Raspberry Pi 4 Model B\"
+LOCK = Path(\"/run/lock/pan-tilt-gimbal-tft-migration.lock\")
+STATUS = Path(\"/run/pan-tilt-gimbal-tft-display/status.json\")
+RECEIPT = Path(\"/var/lib/pan-tilt-gimbal/releases/tft-migration-\" + expected_release + \".json\")
+
+def command(args):
+    return subprocess.run(args, capture_output=True, text=True, check=False)
+
+def value(args):
+    result = command(args)
+    return result.stdout.strip() if result.returncode == 0 else \"\"
+
+def unit_state(unit):
+    return {
+        \"active\": value([\"systemctl\", \"show\", unit, \"-p\", \"ActiveState\", \"--value\"]),
+        \"enabled\": value([\"systemctl\", \"show\", unit, \"-p\", \"UnitFileState\", \"--value\"]),
+        \"pid\": value([\"systemctl\", \"show\", unit, \"-p\", \"MainPID\", \"--value\"]),
+    }
+
+def pid_release_identity(pid):
+    if not pid.isdigit() or pid == \"0\":
+        return None
+    try:
+        entries = Path(\"/proc\", pid, \"environ\").read_bytes().split(b\"\\0\")
+    except OSError:
+        return None
+    for entry in entries:
+        name, separator, value = entry.partition(b\"=\")
+        if separator and name == b\"GIMBAL_RELEASE_ID\":
+            decoded = value.decode(\"utf-8\", \"replace\")
+            return decoded or None
+    return None
+
+def lock_is_clear():
+    try:
+        stat = LOCK.stat()
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    candidates = {
+        f\"{os.major(stat.st_dev):02x}:{os.minor(stat.st_dev):02x}:{stat.st_ino}\",
+        f\"{os.major(stat.st_dev):02x}:{os.minor(stat.st_dev):02x}:{stat.st_ino:x}\",
+    }
+    try:
+        lines = Path(\"/proc/locks\").read_text(encoding=\"ascii\").splitlines()
+    except OSError:
+        return False
+    return not any(\"FLOCK\" in line and any(candidate in line.split() for candidate in candidates) for line in lines)
+
+def migration_preflight():
+    model_path = Path(\"/proc/device-tree/model\")
+    try:
+        model = model_path.read_bytes().decode(\"utf-8\", \"replace\").replace(\"\\0\", \"\").strip()
+    except OSError:
+        model = \"\"
+    config = Path(\"/boot/firmware/config.txt\")
+    try:
+        config_lines = config.read_text(encoding=\"utf-8\").splitlines()
+    except OSError:
+        config_lines = []
+    cmdline = Path(\"/boot/firmware/cmdline.txt\")
+    try:
+        cmdline_lines = cmdline.read_text(encoding=\"utf-8\").splitlines()
+    except OSError:
+        cmdline_lines = []
+    cursor_arg = \"vt.global_cursor_default=0\"
+    if len(cmdline_lines) == 1 and cmdline_lines[0].strip():
+        cursor_line = cmdline_lines[0]
+        cursor_legacy_shape = True
+    elif len(cmdline_lines) == 2 and cmdline_lines[0].strip() and cmdline_lines[1].strip() == cursor_arg:
+        cursor_line = cmdline_lines[0]
+        cursor_legacy_shape = True
+    else:
+        cursor_line = \"\"
+        cursor_legacy_shape = False
+    cursor_values = re.findall(r\"vt[.]global_cursor_default=\\S+\", cursor_line)
+    cmdline_cursor_setting_safe = cursor_legacy_shape and len(cursor_values) <= 1 and all(
+        value == cursor_arg for value in cursor_values
+    )
+    gpio17 = value([\"sudo\", \"-n\", \"pinctrl\", \"get\", \"17\"])
+    overlays = value([\"dtoverlay\", \"-l\"])
+    driver = os.path.basename(os.path.realpath(\"/sys/bus/spi/devices/spi0.0/driver\"))
+    services = {
+        name: unit_state(name)
+        for name in (
+            \"p900-tft-display.service\",
+            \"p900-tft-backlight.service\",
+            \"pan-tilt-gimbal-api.service\",
+            \"pan-tilt-gimbal-imu-observer.service\",
+            \"pan-tilt-gimbal-tft-display.service\",
+            \"pan-tilt-gimbal-tft-backlight.service\",
+        )
+    }
+    new_paths = (
+        Path(\"/usr/local/sbin/pan-tilt-gimbal-tft-display\"),
+        Path(\"/etc/systemd/system/pan-tilt-gimbal-tft-display.service\"),
+        Path(\"/usr/local/sbin/pan-tilt-gimbal-tft-backlight-on\"),
+        Path(\"/etc/systemd/system/pan-tilt-gimbal-tft-backlight.service\"),
+        Path(\"/lib/firmware/gimbal-st7789.bin\"),
+        Path(\"/boot/firmware/gimbal-st7789.txt\"),
+        Path(\"/etc/systemd/system/pan-tilt-gimbal-tft-display.service.d\"),
+        Path(\"/etc/systemd/system/pan-tilt-gimbal-tft-display.service.d/95-release.conf\"),
+    )
+    old_display_enabled = services[\"p900-tft-display.service\"][\"enabled\"] == \"enabled\"
+    old_backlight_enabled = services[\"p900-tft-backlight.service\"][\"enabled\"] == \"enabled\"
+    old_display_active = services[\"p900-tft-display.service\"][\"active\"] == \"active\"
+    old_backlight_active = services[\"p900-tft-backlight.service\"][\"active\"] == \"active\"
+    checks = {
+        \"host_is_lyra\": os.uname().nodename.split(\".\")[0] == \"Lyra\",
+        \"target_is_pi4\": TARGET_MODEL in model,
+        \"legacy_renderer_active_and_enabled\": old_display_active and old_display_enabled,
+        \"legacy_backlight_active_and_enabled\": old_backlight_active and old_backlight_enabled,
+        \"gimbal_api_active\": services[\"pan-tilt-gimbal-api.service\"][\"active\"] == \"active\",
+        \"imu_observer_active\": services[\"pan-tilt-gimbal-imu-observer.service\"][\"active\"] == \"active\",
+        \"new_tft_paths_unowned\": not any(path.exists() or path.is_symlink() for path in new_paths),
+        \"legacy_boot_include_exact\": config_lines.count(\"include p900-st7789.txt\") == 1
+            and not any(re.match(r\"^\\s*include\\s+.*gimbal-st7789\", line) for line in config_lines),
+        \"cmdline_cursor_setting_safe\": cmdline_cursor_setting_safe,
+        \"legacy_overlay_and_driver_present\": \"compatible=p900-st7789\" in overlays
+            and \"spi0-2cs\" in overlays and driver == \"panel-mipi-dbi-spi\",
+        \"gpio17_output_high_and_readable\": \"GPIO17 = output\" in gpio17 and \"| hi\" in gpio17,
+        \"migration_lock_clear\": lock_is_clear(),
+        \"privileged_read_checks_available\": command([\"sudo\", \"-n\", \"true\"]).returncode == 0,
+    }
+    exp_state = value([\"systemctl\", \"show\", \"pan-tilt-sine-exp-api.service\", \"-p\", \"ActiveState\", \"--value\"])
+    exp_pid = value([\"systemctl\", \"show\", \"pan-tilt-sine-exp-api.service\", \"-p\", \"MainPID\", \"--value\"])
+    return {
+        \"passed\": all(checks.values()),
+        \"checks\": checks,
+        \"services\": services,
+        \"gpio17_observed\": gpio17,
+        \"temporary_experiment_observed\": {\"state\": exp_state or \"unknown\", \"pid\": exp_pid or \"unknown\"},
+        \"release_identity\": \"unknown\",
+        \"release_identity_source\": None,
+    }
+
+def migration_verify():
+    services = {
+        name: unit_state(name)
+        for name in (
+            \"p900-tft-display.service\",
+            \"p900-tft-backlight.service\",
+            \"pan-tilt-gimbal-tft-display.service\",
+            \"pan-tilt-gimbal-tft-backlight.service\",
+        )
+    }
+    pid = services[\"pan-tilt-gimbal-tft-display.service\"][\"pid\"]
+    process_release = pid_release_identity(pid)
+    try:
+        status = json.loads(STATUS.read_text(encoding=\"utf-8\"))
+    except (OSError, json.JSONDecodeError):
+        status = {}
+    display_value = status.get(\"display\") if isinstance(status, dict) else None
+    display = display_value if isinstance(display_value, dict) else {}
+    source_errors = status.get(\"source_errors\") if isinstance(status, dict) else None
+    runtime_release = status.get(\"runtime_release\") if isinstance(status, dict) else None
+    reported_status_id = runtime_release.get(\"release_id\") if isinstance(runtime_release, dict) else None
+    identity_consistent = None if reported_status_id is None else reported_status_id == process_release
+    try:
+        receipt_value = json.loads(RECEIPT.read_text(encoding=\"utf-8\"))
+    except (OSError, json.JSONDecodeError):
+        receipt_value = {}
+    receipt = receipt_value if isinstance(receipt_value, dict) else {}
+    checks = {
+        \"new_display_active_and_enabled\": services[\"pan-tilt-gimbal-tft-display.service\"][\"active\"] == \"active\"
+            and services[\"pan-tilt-gimbal-tft-display.service\"][\"enabled\"] == \"enabled\",
+        \"new_backlight_active_and_enabled\": services[\"pan-tilt-gimbal-tft-backlight.service\"][\"active\"] == \"active\"
+            and services[\"pan-tilt-gimbal-tft-backlight.service\"][\"enabled\"] == \"enabled\",
+        \"legacy_tft_services_retired\": services[\"p900-tft-display.service\"][\"active\"] == \"inactive\"
+            and services[\"p900-tft-display.service\"][\"enabled\"] == \"disabled"
+            and services[\"p900-tft-backlight.service\"][\"active\"] == \"inactive\"
+            and services[\"p900-tft-backlight.service\"][\"enabled\"] == \"disabled\",
+        \"renderer_reports_fresh_frame\": display.get(\"state\") == \"rendered\"
+            and (display.get(\"width\"), display.get(\"height\")) == (240, 320)
+            and isinstance(display.get(\"render_count\"), int) and display[\"render_count\"] >= 1,
+        \"renderer_process_reports_expected_release\": process_release == expected_release,
+        \"status_and_process_identity_agree\": identity_consistent is not False,
+        \"migration_receipt_matches_release\": receipt.get(\"release_id\") == expected_release
+            and receipt.get(\"runtime_verified\") is True
+            and receipt.get(\"reboot_performed\") is False,
+        \"runtime_sources_healthy\": isinstance(source_errors, dict)
+            and all(key in source_errors and source_errors[key] is None for key in (\"api\", \"fan\")),
+    }
+    return {
+        \"passed\": all(checks.values()),
+        \"checks\": checks,
+        \"services\": services,
+        \"running_release_identity\": process_release or \"unknown\",
+        \"running_release_identity_source\": f\"/proc/{pid}/environ:GIMBAL_RELEASE_ID\" if process_release else None,
+        \"process_id\": pid or \"unknown\",
+        \"status_release_id_cross_check\": reported_status_id or \"unknown\",
+        \"backup_dir\": receipt.get(\"backup_dir\") if receipt else None,
+        \"rollback_supported\": receipt.get(\"release_id\") == expected_release
+            and receipt.get(\"runtime_verified\") is True
+            and receipt.get(\"reboot_performed\") is False
+            and isinstance(receipt.get(\"backup_dir\"), str)
+            and re.fullmatch(
+                r\"/var/backups/pan-tilt-gimbal-tft-migrations/[0-9]{8}T[0-9]{6}Z-\" + expected_release[:12],
+                receipt[\"backup_dir\"],
+            ) is not None,
+    }
+
+if mode == \"preflight\":
+    result = migration_preflight()
+elif mode == \"verify\":
+    result = migration_verify()
+elif mode == \"snapshot\":
+    result = {
+        \"passed\": True,
+        \"services\": {unit: unit_state(unit) for unit in units},
+        \"running_release_identity\": {
+            unit: (
+                pid_release_identity(unit_state(unit)[\"pid\"]) or \"unknown\"
+            )
+            for unit in units
+        },
+    }
+else:
+    result = {\"passed\": False, \"error\": \"unknown remote operation\"}
+print(json.dumps(result, sort_keys=True, separators=(\",\", \":\")))
+PY
+"""
+
+
+def _run_remote(target: str, mode: str, expected_release: str, units: list[str] | None = None) -> dict[str, Any]:
+    if target != LYRA_TARGET or mode not in {"preflight", "verify", "snapshot"}:
+        raise ReleaseError("Remote operation is outside the exact host or mode allowlist.")
+    if (mode in {"preflight", "verify"} and not SHA256_RE.fullmatch(expected_release)) or (
+        mode == "snapshot" and expected_release != ""
+    ):
+        raise ReleaseError("Remote operation has an invalid release identity argument.")
+    units = units or []
+    if any(
+        unit not in REMOTE_UNIT_ALLOWLIST or not re.fullmatch(r"[a-z0-9][a-z0-9@_.-]*\.(?:service|timer)", unit)
+        for unit in units
+    ):
+        raise ReleaseError("Remote request contains an unknown or unsafe systemd unit.")
+    completed = subprocess.run(
+        [
+            "ssh",
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "ConnectTimeout=8",
+            target,
+            "bash",
+            "-s",
+            "--",
+            mode,
+            expected_release,
+            *units,
+        ],
+        input=_remote_script(),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        check=False,
+    )
+    if completed.returncode:
+        detail = _decode(completed.stderr).strip()
+        raise ReleaseError(f"Read-only Lyra query failed: {detail or 'SSH returned a non-zero status'}.")
+    try:
+        result = json.loads(completed.stdout.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise ReleaseError("Lyra returned malformed release status JSON.") from error
+    if not isinstance(result, dict):
+        raise ReleaseError("Lyra release status must be a JSON object.")
+    return result
+
+
+def _preflight_receipt(manifest: dict[str, Any], remote: dict[str, Any]) -> dict[str, Any]:
+    checks = remote.get("checks")
+    if not isinstance(checks, dict):
+        raise ReleaseError("Lyra preflight returned no checks.")
+    receipt = {
+        "schema": PREFLIGHT_SCHEMA,
+        "manifest_sha256": manifest["manifest_sha256"],
+        "created_at_utc": _now_utc(),
+        "host": LYRA_HOST,
+        "target": LYRA_TARGET,
+        "component_id": "legacy-tft-migration",
+        "passed": remote.get("passed") is True
+        and set(checks) == MIGRATION_PREFLIGHT_CHECKS
+        and all(value is True for value in checks.values()),
+        "checks": checks,
+        "services": remote.get("services", {}),
+        "gpio17_observed": remote.get("gpio17_observed", "unknown"),
+        "temporary_experiment_observed": remote.get("temporary_experiment_observed", {}),
+        "running_release_identity": "unknown",
+        "running_release_identity_source": None,
+    }
+    receipt["preflight_sha256"] = _record_digest(receipt, "preflight_sha256")
+    return receipt
+
+
+def verify_release(root: Path, manifest: dict[str, Any], *, preflight: bool = False) -> dict[str, Any]:
+    revalidate_manifest(root, manifest, check_dirty=preflight)
+    runtime_components = [item for item in manifest["components"] if item["services"]]
+    if not runtime_components:
+        return {
+            "schema": "pan-tilt-gimbal.release-verification.v1",
+            "manifest_sha256": manifest["manifest_sha256"],
+            "passed": True,
+            "components": [],
+            "note": "Manifest has no runtime services.",
+        }
+
+    if preflight:
+        if len(runtime_components) != 1 or runtime_components[0]["id"] != "legacy-tft-migration":
+            raise ReleaseError("Migration preflight requires a release containing only legacy-tft-migration.")
+        if GitRepository(root).head() != manifest["commit"]:
+            raise ReleaseError("Migration preflight requires the candidate commit to remain checked-out HEAD.")
+        component = _migration_component(manifest)
+        if not component["apply_supported"]:
+            raise ReleaseError(
+                "Migration component is not eligible for preflight: " + "; ".join(component["refusal_reasons"])
+            )
+        release_id = _release_id(component, manifest["commit"])
+        remote = _run_remote(LYRA_TARGET, "preflight", release_id)
+        result = _preflight_receipt(manifest, remote)
+        result["passed"] = result["passed"] and component["apply_supported"]
+        return result
+
+    output_components: list[dict[str, Any]] = []
+    all_passed = True
+    for component in runtime_components:
+        if component["id"] == "legacy-tft-migration":
+            release_id = _release_id(component, manifest["commit"])
+            remote = _run_remote(LYRA_TARGET, "verify", release_id)
+            report = {
+                "id": component["id"],
+                "host": component["host"],
+                "passed": remote.get("passed") is True,
+                "services": remote.get("services", {}),
+                "running_release_identity": remote.get("running_release_identity", "unknown"),
+                "running_release_identity_source": remote.get("running_release_identity_source"),
+                "process_id": remote.get("process_id", "unknown"),
+                "status_release_id_cross_check": remote.get("status_release_id_cross_check", "unknown"),
+                "backup_dir": remote.get("backup_dir"),
+                "rollback_supported": remote.get("rollback_supported") is True,
+            }
+        else:
+            services = component["services"]
+            if any(service["host"] != LYRA_HOST for service in services):
+                raise ReleaseError(f"No read-only verifier is registered for host {component['host']}.")
+            units = sorted({service["unit"] for service in services})
+            remote = _run_remote(LYRA_TARGET, "snapshot", "", units)
+            states = remote.get("services", {})
+            report = {
+                "id": component["id"],
+                "host": component["host"],
+                "passed": False,
+                "services": states,
+                "running_release_identity": remote.get("running_release_identity", {}),
+                "note": "Service state is reported read-only; no component health probe is registered.",
+            }
+        all_passed = all_passed and report["passed"]
+        output_components.append(report)
+
+    return {
+        "schema": "pan-tilt-gimbal.release-verification.v1",
+        "manifest_sha256": manifest["manifest_sha256"],
+        "passed": all_passed,
+        "components": output_components,
+    }
+
+
+def _atomic_write_new(path: Path, content: bytes, mode: int = 0o600) -> None:
+    if not path.parent.is_dir():
+        raise ReleaseError(f"Receipt parent directory does not exist: {path.parent}")
+    descriptor = -1
+    temporary_path: str | None = None
+    try:
+        descriptor, temporary_path = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+        os.fchmod(descriptor, mode)
+        with os.fdopen(descriptor, "wb") as stream:
+            descriptor = -1
+            stream.write(content)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.link(temporary_path, path)
+    except OSError as error:
+        raise ReleaseError(f"Refusing to overwrite or incompletely write receipt {path}: {error}") from error
+    finally:
+        if descriptor >= 0:
+            os.close(descriptor)
+        if temporary_path is not None:
+            try:
+                os.unlink(temporary_path)
+            except FileNotFoundError:
+                pass
+
+
+def apply_release(
+    root: Path,
+    manifest: dict[str, Any],
+    preflight_path: Path,
+    receipt_path: Path,
+) -> dict[str, Any]:
+    revalidate_manifest(root, manifest, check_dirty=True)
+    git = GitRepository(root)
+    if git.head() != manifest["commit"]:
+        raise ReleaseError("Apply requires the candidate commit to be the checked-out HEAD.")
+    if manifest["non_head_override"]:
+        raise ReleaseError("A non-HEAD plan is read-only and cannot be applied.")
+    component = _migration_component(manifest)
+    if not component["apply_supported"]:
+        raise ReleaseError("Apply is not supported: " + "; ".join(component["refusal_reasons"]))
+    if any(item["id"] != "legacy-tft-migration" and item["services"] for item in manifest["components"]):
+        unsupported = [
+            item["id"] for item in manifest["components"] if item["services"] and item["id"] != "legacy-tft-migration"
+        ]
+        raise ReleaseError("Refusing mixed release with unsupported runtime component(s): " + ", ".join(unsupported))
+    if not component["transfer_artifacts"]:
+        raise ReleaseError("Manifest contains no allowlisted transfer artifacts.")
+    preflight = _load_preflight(preflight_path, manifest)
+    if preflight.get("component_id") != "legacy-tft-migration":
+        raise ReleaseError("Preflight receipt is not for the legacy TFT migration.")
+    if preflight.get("checks", {}).get("migration_lock_clear") is not True:
+        raise ReleaseError("A conflicting TFT migration lock was observed.")
+    if not receipt_path.parent.is_dir() or not os.access(receipt_path.parent, os.W_OK | os.X_OK):
+        raise ReleaseError(f"Receipt parent directory is not writable: {receipt_path.parent}")
+    if receipt_path.exists() or receipt_path.is_symlink():
+        raise ReleaseError(f"Receipt already exists; refusing to overwrite it: {receipt_path}")
+
+    deployer = component.get("deployer")
+    if not isinstance(deployer, dict) or deployer.get("path") != MIGRATION_DEPLOYER:
+        raise ReleaseError("Manifest does not name the dedicated legacy TFT migration deployer.")
+    if deployer.get("sha256") != APPROVED_MIGRATION_DEPLOYER_SHA256:
+        raise ReleaseError("Dedicated migration deployer hash is not allowlisted.")
+
+    release_id = _release_id(component, manifest["commit"])
+    completed = subprocess.run(
+        ["bash", str(root / MIGRATION_DEPLOYER), LYRA_TARGET],
+        cwd=root,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        check=False,
+    )
+    stdout = _decode(completed.stdout)
+    stderr = _decode(completed.stderr)
+    if completed.returncode:
+        raise ReleaseError(
+            "Dedicated migration deployer refused or failed; no success receipt was written.\n"
+            + (stderr.strip() or stdout.strip())
+        )
+    success = re.search(rf"^TFT_MIGRATION_RUNTIME_OK release_id={re.escape(release_id)}(?:\s|$)", stdout, re.MULTILINE)
+    backup = re.search(
+        r"^PERSISTENCE_PENDING reboot_required=yes reboot_performed=no backup=(/var/backups/pan-tilt-gimbal-tft-migrations/[0-9]{8}T[0-9]{6}Z-[0-9a-f]{12})$",
+        stdout,
+        re.MULTILINE,
+    )
+    untouched = re.search(r"^UNTOUCHED .* GPIO17=unchanged$", stdout, re.MULTILINE)
+    if not success or not backup or not backup.group(1).endswith(f"-{release_id[:12]}") or not untouched:
+        raise ReleaseError(
+            "Migration returned success without the expected release, backup, and safety receipts; "
+            "deployment state requires read-only verification.\n" + stdout.strip()
+        )
+
+    receipt = {
+        "schema": RECEIPT_SCHEMA,
+        "status": "success",
+        "created_at_utc": _now_utc(),
+        "manifest_sha256": manifest["manifest_sha256"],
+        "commit": manifest["commit"],
+        "component_ids": ["legacy-tft-migration"],
+        "release_id": release_id,
+        "target": LYRA_TARGET,
+        "service_actions": component["services"],
+        "backup": {"known": True, "directory": backup.group(1)},
+        "rollback_supported": True,
+        "reboot_performed": False,
+        "safety_receipts": {
+            "gpio17_unchanged": True,
+            "temporary_experiments_stopped": False,
+            "can_or_motor_commands_sent": False,
+        },
+    }
+    receipt["receipt_sha256"] = _record_digest(receipt, "receipt_sha256")
+    _atomic_write_new(receipt_path, (json.dumps(receipt, indent=2, sort_keys=True) + "\n").encode("utf-8"))
+    return {"receipt": receipt, "deployer_stdout": stdout, "deployer_stderr": stderr}
+
+
+def _read_rollback_snapshot(path: Path) -> tuple[int, os.stat_result, bytes]:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        descriptor = os.open(path, flags)
+    except OSError as error:
+        raise ReleaseError(f"Cannot safely open release receipt {path}: {error}") from error
+    try:
+        file_stat = os.fstat(descriptor)
+        if not stat.S_ISREG(file_stat.st_mode) or file_stat.st_nlink != 1:
+            raise ReleaseError("Release receipt must be a regular, single-link file.")
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as error:
+            raise ReleaseError("Another operation currently holds the release receipt.") from error
+        content = _read_descriptor(descriptor)
+        _ensure_receipt_path_matches(path, file_stat)
+        return descriptor, file_stat, content
+    except BaseException:
+        os.close(descriptor)
+        raise
+
+
+def _read_descriptor(descriptor: int) -> bytes:
+    os.lseek(descriptor, 0, os.SEEK_SET)
+    chunks: list[bytes] = []
+    while chunk := os.read(descriptor, 65536):
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def _ensure_receipt_path_matches(path: Path, expected_stat: os.stat_result) -> None:
+    try:
+        current = os.stat(path, follow_symlinks=False)
+    except OSError as error:
+        raise ReleaseError(f"Release receipt changed during rollback: {error}") from error
+    if (
+        not stat.S_ISREG(current.st_mode)
+        or current.st_dev != expected_stat.st_dev
+        or current.st_ino != expected_stat.st_ino
+        or current.st_nlink != 1
+    ):
+        raise ReleaseError("Release receipt was replaced during rollback; refusing to overwrite it.")
+
+
+def _validate_success_receipt(receipt: dict[str, Any]) -> None:
+    expected_keys = {
+        "schema",
+        "status",
+        "created_at_utc",
+        "manifest_sha256",
+        "commit",
+        "component_ids",
+        "release_id",
+        "target",
+        "service_actions",
+        "backup",
+        "rollback_supported",
+        "reboot_performed",
+        "safety_receipts",
+        "receipt_sha256",
+    }
+    if receipt.get("schema") != RECEIPT_SCHEMA or set(receipt) != expected_keys:
+        raise ReleaseError("Release receipt does not match the supported receipt schema.")
+    supplied = receipt.get("receipt_sha256")
+    if not isinstance(supplied, str) or not SHA256_RE.fullmatch(supplied):
+        raise ReleaseError("Release receipt integrity check failed.")
+    if _record_digest(receipt, "receipt_sha256") != supplied:
+        raise ReleaseError("Release receipt integrity check failed.")
+    if receipt.get("status") != "success":
+        raise ReleaseError("Rollback requires a successful, verified release receipt.")
+    if receipt.get("component_ids") != ["legacy-tft-migration"]:
+        raise ReleaseError('Rollback is supported only for component_ids ["legacy-tft-migration"].')
+    if receipt.get("rollback_supported") is not True:
+        raise ReleaseError("Rollback is not supported by this release receipt.")
+
+    try:
+        created = datetime.fromisoformat(str(receipt["created_at_utc"]).replace("Z", "+00:00"))
+    except (TypeError, ValueError) as error:
+        raise ReleaseError("Release receipt has an invalid creation timestamp.") from error
+    if created.tzinfo is None:
+        raise ReleaseError("Release receipt creation timestamp must include a timezone.")
+    if (
+        not isinstance(receipt.get("manifest_sha256"), str)
+        or not SHA256_RE.fullmatch(receipt["manifest_sha256"])
+        or not isinstance(receipt.get("commit"), str)
+        or not COMMIT_RE.fullmatch(receipt["commit"])
+        or not isinstance(receipt.get("release_id"), str)
+        or not SHA256_RE.fullmatch(receipt["release_id"])
+        or receipt.get("target") != LYRA_TARGET
+        or receipt.get("reboot_performed") is not False
+    ):
+        raise ReleaseError("Release receipt contains invalid or unsupported migration identity data.")
+
+    expected_services = COMPONENTS["legacy-tft-migration"]["services"]
+    if receipt.get("service_actions") != expected_services:
+        raise ReleaseError("Release receipt service actions do not match the approved migration component.")
+    backup = receipt.get("backup")
+    if (
+        not isinstance(backup, dict)
+        or set(backup) != {"known", "directory"}
+        or backup.get("known") is not True
+        or not isinstance(backup.get("directory"), str)
+        or re.fullmatch(
+            rf"/var/backups/pan-tilt-gimbal-tft-migrations/[0-9]{{8}}T[0-9]{{6}}Z-{receipt['release_id'][:12]}",
+            backup["directory"],
+        )
+        is None
+    ):
+        raise ReleaseError("Release receipt does not identify a valid known migration backup.")
+    safety = receipt.get("safety_receipts")
+    if safety != {
+        "gpio17_unchanged": True,
+        "temporary_experiments_stopped": False,
+        "can_or_motor_commands_sent": False,
+    }:
+        raise ReleaseError("Release receipt safety evidence is invalid.")
+
+
+def _atomic_replace_receipt(
+    path: Path,
+    descriptor: int,
+    original_stat: os.stat_result,
+    original_content: bytes,
+    updated_content: bytes,
+) -> None:
+    temporary_path: str | None = None
+    temporary_fd = -1
+    try:
+        temporary_fd, temporary_path = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+        os.fchmod(temporary_fd, stat.S_IMODE(original_stat.st_mode) & 0o777)
+        with os.fdopen(temporary_fd, "wb") as stream:
+            temporary_fd = -1
+            stream.write(updated_content)
+            stream.flush()
+            os.fsync(stream.fileno())
+
+        _ensure_receipt_path_matches(path, original_stat)
+        current_stat = os.fstat(descriptor)
+        if (
+            current_stat.st_dev != original_stat.st_dev
+            or current_stat.st_ino != original_stat.st_ino
+            or current_stat.st_size != original_stat.st_size
+            or current_stat.st_mtime_ns != original_stat.st_mtime_ns
+            or current_stat.st_ctime_ns != original_stat.st_ctime_ns
+            or _read_descriptor(descriptor) != original_content
+        ):
+            raise ReleaseError("Release receipt contents changed during rollback; refusing to overwrite them.")
+        _ensure_receipt_path_matches(path, original_stat)
+        os.replace(temporary_path, path)
+        temporary_path = None
+        directory_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+        directory_fd = os.open(path.parent, directory_flags)
+        try:
+            os.fsync(directory_fd)
+        finally:
+            os.close(directory_fd)
+    except ReleaseError:
+        raise
+    except OSError as error:
+        raise ReleaseError(f"Could not atomically update release receipt {path}: {error}") from error
+    finally:
+        if temporary_fd >= 0:
+            os.close(temporary_fd)
+        if temporary_path is not None:
+            try:
+                os.unlink(temporary_path)
+            except FileNotFoundError:
+                pass
+
+
+def rollback_release(receipt_path: Path, *, root: Path | None = None) -> dict[str, Any]:
+    repository_root = (root or Path(__file__).resolve().parents[1]).resolve()
+    descriptor, original_stat, original_content = _read_rollback_snapshot(receipt_path)
+    try:
+        try:
+            receipt_value = json.loads(original_content.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as error:
+            raise ReleaseError(f"Cannot read release receipt {receipt_path}: {error}") from error
+        if not isinstance(receipt_value, dict):
+            raise ReleaseError("Release receipt must contain a JSON object.")
+        _validate_success_receipt(receipt_value)
+
+        command = ["bash", str(repository_root / MIGRATION_DEPLOYER), "--rollback", receipt_value["release_id"]]
+        try:
+            completed = subprocess.run(
+                command,
+                cwd=repository_root,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                check=False,
+            )
+        except OSError as error:
+            raise ReleaseError(f"Legacy TFT rollback deployer could not be started: {error}") from error
+        if completed.returncode != 0:
+            stdout = _decode(completed.stdout) if isinstance(completed.stdout, bytes) else str(completed.stdout)
+            stderr = _decode(completed.stderr) if isinstance(completed.stderr, bytes) else str(completed.stderr)
+            raise ReleaseError(
+                "Legacy TFT rollback deployer failed; the local receipt was not changed.\n"
+                + (stderr.strip() or stdout.strip())
+            )
+
+        expected_stdout = (
+            "TFT_MIGRATION_ROLLED_BACK "
+            f"release_id={receipt_value['release_id']} "
+            "old_renderer=active old_overlay=restored reboot_performed=no\n"
+        ).encode("ascii")
+        if not isinstance(completed.stdout, bytes) or completed.stdout != expected_stdout:
+            actual_stdout = _decode(completed.stdout) if isinstance(completed.stdout, bytes) else repr(completed.stdout)
+            raise ReleaseError(
+                "Legacy TFT rollback output was ambiguous; the local receipt was not changed.\n" + actual_stdout
+            )
+
+        updated = dict(receipt_value)
+        updated["status"] = "rolled_back"
+        updated["rollback"] = {
+            "rolled_back_at_utc": _now_utc(),
+            "output_sha256": hashlib.sha256(completed.stdout).hexdigest(),
+        }
+        updated["receipt_sha256"] = _record_digest(updated, "receipt_sha256")
+        updated_content = (json.dumps(updated, indent=2, sort_keys=True) + "\n").encode("utf-8")
+        _atomic_replace_receipt(receipt_path, descriptor, original_stat, original_content, updated_content)
+        stderr = _decode(completed.stderr) if isinstance(completed.stderr, bytes) else str(completed.stderr)
+        return {"receipt": updated, "deployer_stdout": _decode(completed.stdout), "deployer_stderr": stderr}
+    finally:
+        os.close(descriptor)
+
+
+def _print_json(value: Any) -> None:
+    print(json.dumps(value, indent=2, sort_keys=True, ensure_ascii=False))
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+
+    plan = commands.add_parser("plan", help="create a read-only, commit-pinned release manifest on stdout")
+    plan.add_argument("--base", required=True, help="base commit for the candidate file diff")
+    plan.add_argument("--commit", default="HEAD", help="candidate commit; defaults to HEAD")
+    plan.add_argument(
+        "--allow-non-head",
+        action="store_true",
+        help="allow a non-HEAD candidate for read-only review; apply will still refuse it",
+    )
+
+    apply = commands.add_parser("apply", help="apply a saved, preflighted manifest through its allowlisted deployer")
+    apply.add_argument("--manifest", type=Path, required=True)
+    apply.add_argument("--preflight", type=Path, required=True)
+    apply.add_argument("--receipt", type=Path, required=True)
+
+    verify = commands.add_parser("verify", help="read-only service and running-process verification")
+    verify.add_argument("--manifest", type=Path, required=True)
+    verify.add_argument(
+        "--preflight",
+        action="store_true",
+        help="emit a fresh, read-only migration preflight receipt for a later apply",
+    )
+
+    rollback = commands.add_parser("rollback", help="request rollback using an explicit recorded release receipt")
+    rollback.add_argument("--receipt", type=Path, required=True)
+    return parser
+
+
+def main(argv: list[str] | None = None, *, root: Path | None = None) -> int:
+    if sys.version_info[:2] != (3, 13):
+        print("gimbal release CLI requires Python 3.13.", file=sys.stderr)
+        return 2
+    root = (root or Path(__file__).resolve().parents[1]).resolve()
+    args = build_parser().parse_args(argv)
+    try:
+        if args.command == "plan":
+            manifest = build_manifest(
+                root,
+                args.base,
+                args.commit,
+                allow_non_head=args.allow_non_head,
+            )
+            _print_json(manifest)
+            return 0
+        if args.command == "apply":
+            manifest = load_manifest(args.manifest)
+            result = apply_release(root, manifest, args.preflight, args.receipt)
+            _print_json(result["receipt"])
+            if result["deployer_stdout"]:
+                print(result["deployer_stdout"], end="")
+            return 0
+        if args.command == "verify":
+            manifest = load_manifest(args.manifest)
+            result = verify_release(root, manifest, preflight=args.preflight)
+            _print_json(result)
+            return 0 if result.get("passed") is True else 1
+        if args.command == "rollback":
+            result = rollback_release(args.receipt, root=root)
+            _print_json(result["receipt"])
+            if result["deployer_stdout"]:
+                print(result["deployer_stdout"], end="")
+            return 0
+    except ReleaseError as error:
+        print(f"Refusing release operation: {error}", file=sys.stderr)
+        return 2
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
