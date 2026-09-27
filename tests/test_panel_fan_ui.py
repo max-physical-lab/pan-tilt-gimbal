@@ -47,7 +47,7 @@ def test_panel_mutations_use_idempotency_and_reconcile_ambiguous_responses() -> 
 
 
 @pytest.mark.skipif(shutil.which("node") is None, reason="Node.js is needed to exercise the inline browser logic")
-def test_non_motor_controls_do_not_depend_on_can_core_identity() -> None:
+def test_non_motor_and_legacy_controls_have_scoped_idempotency() -> None:
     page = (Path(__file__).parents[1] / "web" / "gimbal_panel.html").read_text()
     runtime = r"""
 const fs = require('node:fs');
@@ -62,10 +62,7 @@ const createClient = new Function('fetchImpl', `
   ${requestCode}
   return {
     call,
-    setOwner: (id, offset) => {
-      controlOwnerInstanceId = id;
-      controlOwnerServerClockOffsetMs = offset;
-    },
+    setStatus: data => setControlOwnerFromStatus({...data, _client_rtt_ms: 2}),
   };
 `);
 const requests = [];
@@ -85,9 +82,26 @@ const client = createClient(async (path, options) => {
   );
   assert.equal(requests.length, 2); // fail closed before any CAN mutation request
 
-  client.setOwner('a'.repeat(32), 0);
+  client.setStatus({status: 'ok', gimbal: {axes: []}}); // confirmed legacy monolith response shape
   await client.call('/api/motor/stop', {method: 'POST', body: JSON.stringify({node_id: 1})});
-  assert.match(requests[2].options.headers.get('Idempotency-Key'), /^a{32}\.[0-9a-z]+\.[a-f0-9-]{36}$/);
+  assert.equal(requests[2].options.headers.get('Idempotency-Key'), null);
+
+  client.setStatus({status: 'ok', gimbal: {control_owner_instance_id: null}}); // new facade capability, incomplete identity
+  await assert.rejects(
+    client.call('/api/motor/stop', {method: 'POST', body: JSON.stringify({node_id: 1})}),
+    /控制服務狀態尚未就緒/,
+  );
+  assert.equal(requests.length, 3); // a broken new facade must not downgrade to legacy
+
+  client.setStatus({
+    status: 'ok',
+    gimbal: {
+      control_owner_instance_id: 'a'.repeat(32),
+      control_owner_time_unix_ms: Date.now(),
+    },
+  });
+  await client.call('/api/motor/stop', {method: 'POST', body: JSON.stringify({node_id: 1})});
+  assert.match(requests[3].options.headers.get('Idempotency-Key'), /^a{32}\.[0-9a-z]+\.[a-f0-9-]{36}$/);
 })().catch(error => { console.error(error); process.exitCode = 1; });
 """
     subprocess.run(

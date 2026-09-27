@@ -344,6 +344,7 @@
     const pendingMutationKeys = new Map();
     let controlOwnerInstanceId = null;
     let controlOwnerServerClockOffsetMs = null;
+    let legacyControlApiConfirmed = false;
     const CONTROL_OWNER_ID_PATTERN = /^[a-f0-9]{32}$/;
     function newIdempotencyKey(ownerInstanceId = controlOwnerInstanceId) {
       if (!CONTROL_OWNER_ID_PATTERN.test(ownerInstanceId || '')) {
@@ -372,7 +373,13 @@
         || route.startsWith('/api/experiment/');
     }
     function setControlOwnerFromStatus(data) {
-      const owner = data?.gimbal?.control_owner_instance_id;
+      const gimbal = data?.gimbal;
+      const hasOwnerIdentity = gimbal && (
+        Object.prototype.hasOwnProperty.call(gimbal, 'control_owner_instance_id')
+        || Object.prototype.hasOwnProperty.call(gimbal, 'control_owner_time_unix_ms')
+      );
+      legacyControlApiConfirmed = data?.status === 'ok' && Boolean(gimbal) && !hasOwnerIdentity;
+      const owner = gimbal?.control_owner_instance_id;
       controlOwnerInstanceId = CONTROL_OWNER_ID_PATTERN.test(owner || '') ? owner : null;
       const serverTime = Number(data?.gimbal?.control_owner_time_unix_ms);
       const roundTripMs = Number(data?._client_rtt_ms);
@@ -399,24 +406,30 @@
       let idempotencyKey = null;
       const ownerAtSubmit = controlOwnerInstanceId;
       const controlMutation = method === 'POST' && isControlMutationPath(path);
+      const legacyControlMutation = controlMutation && legacyControlApiConfirmed;
+      let protectedControlMutation = false;
       if (controlMutation) {
-        if (!CONTROL_OWNER_ID_PATTERN.test(ownerAtSubmit || '')) {
+        if (!CONTROL_OWNER_ID_PATTERN.test(ownerAtSubmit || '') && !legacyControlApiConfirmed) {
           clearTimeout(timer);
           throw new Error('控制服務狀態尚未就緒，請等狀態更新後再操作。');
         }
-        if (!Number.isFinite(controlOwnerServerClockOffsetMs)) {
+        if (!Number.isFinite(controlOwnerServerClockOffsetMs) && !legacyControlApiConfirmed) {
           clearTimeout(timer);
           throw new Error('尚未取得控制服務時間，請等狀態更新後再操作。');
         }
-        const pending = pendingMutationKeys.get(fingerprint);
-        const providedKey = headers.get('Idempotency-Key');
-        if (providedKey && !keyBelongsToOwner(providedKey, ownerAtSubmit)) {
-          clearTimeout(timer);
-          throw new Error('控制服務已重新啟動；先確認目前狀態，再重新操作。');
+        if (CONTROL_OWNER_ID_PATTERN.test(ownerAtSubmit || '')
+          && Number.isFinite(controlOwnerServerClockOffsetMs)) {
+          protectedControlMutation = true;
+          const pending = pendingMutationKeys.get(fingerprint);
+          const providedKey = headers.get('Idempotency-Key');
+          if (providedKey && !keyBelongsToOwner(providedKey, ownerAtSubmit)) {
+            clearTimeout(timer);
+            throw new Error('控制服務已重新啟動；先確認目前狀態，再重新操作。');
+          }
+          idempotencyKey = providedKey
+            || (pending?.owner === ownerAtSubmit ? pending.key : newIdempotencyKey(ownerAtSubmit));
+          headers.set('Idempotency-Key', idempotencyKey);
         }
-        idempotencyKey = providedKey
-          || (pending?.owner === ownerAtSubmit ? pending.key : newIdempotencyKey(ownerAtSubmit));
-        headers.set('Idempotency-Key', idempotencyKey);
       }
       let responseHandled = false;
       try {
@@ -430,7 +443,7 @@
         data._client_rtt_ms = Math.round((performance.now() - startedAt) * 10) / 10;
         if (!response.ok) {
           const outcomeUnknown = data.outcome_unknown === true || data.status === 'pending';
-          if (controlMutation) {
+          if (protectedControlMutation) {
             if (data.retry_requires_new_key === true) {
               pendingMutationKeys.delete(fingerprint);
               if (data.error === 'stale_control_owner'
@@ -442,21 +455,26 @@
             } else pendingMutationKeys.delete(fingerprint);
           }
           const requestId = data.request_id || response.headers.get('X-Request-ID') || idempotencyKey;
-          const explanation = controlMutation && data.retry_requires_new_key === true
+          const explanation = protectedControlMutation && data.retry_requires_new_key === true
             ? `；原操作結果未確認，先讀取目前狀態；再次操作會建立新識別碼。識別碼 ${requestId}。`
-            : controlMutation && outcomeUnknown
+            : protectedControlMutation && outcomeUnknown
               ? `；結果未確認，先讀取目前狀態。識別碼 ${requestId}；重做相同操作會沿用此識別碼。`
+              : legacyControlMutation && outcomeUnknown
+                ? '；舊版控制服務沒有防重送保護，請先讀取現況，不要盲目重送。'
               : outcomeUnknown ? '；操作結果未確認，請先讀取目前狀態，再決定是否重試。' : '';
           throw new Error(`${data.message || data.error || `HTTP ${response.status}`}${explanation}`);
         }
-        if (controlMutation) pendingMutationKeys.delete(fingerprint);
+        if (protectedControlMutation) pendingMutationKeys.delete(fingerprint);
         return data;
       } catch (error) {
-        if (controlMutation && !responseHandled) {
+        if (protectedControlMutation && !responseHandled) {
           pendingMutationKeys.set(fingerprint, {key: idempotencyKey, owner: ownerAtSubmit});
           throw new Error(`操作連線中斷或回應格式錯誤，結果未確認；先讀取狀態。重做相同操作會沿用識別碼 ${idempotencyKey}。`);
         }
         if (method === 'POST' && !responseHandled) {
+          if (legacyControlMutation) {
+            throw new Error('馬達命令回應未確認；舊版控制服務沒有防重送保護，請先讀取現況，不要盲目重送。');
+          }
           throw new Error('連線中斷，操作結果未確認；先讀取目前狀態，再決定是否重試。');
         }
         if (error.name === 'AbortError') {
@@ -1800,15 +1818,20 @@
           clearTimeout(state.timer);
           stopSpeedHeartbeat(id);
         }
-        if (!CONTROL_OWNER_ID_PATTERN.test(controlOwnerInstanceId || '')
-          || !Number.isFinite(controlOwnerServerClockOffsetMs)) continue;
-        const previousKey = emergencyStopKeys.get(id);
-        const key = keyBelongsToOwner(previousKey, controlOwnerInstanceId)
-          ? previousKey : newIdempotencyKey(controlOwnerInstanceId);
-        emergencyStopKeys.set(id, key);
+        const protectedControl = CONTROL_OWNER_ID_PATTERN.test(controlOwnerInstanceId || '')
+          && Number.isFinite(controlOwnerServerClockOffsetMs);
+        if (!protectedControl && !legacyControlApiConfirmed) continue;
+        const headers = {'Content-Type': 'application/json'};
+        if (protectedControl) {
+          const previousKey = emergencyStopKeys.get(id);
+          const key = keyBelongsToOwner(previousKey, controlOwnerInstanceId)
+            ? previousKey : newIdempotencyKey(controlOwnerInstanceId);
+          emergencyStopKeys.set(id, key);
+          headers['Idempotency-Key'] = key;
+        }
         fetch('/api/motor/speed', {
           method: 'POST',
-          headers: {'Content-Type': 'application/json', 'Idempotency-Key': key},
+          headers,
           body: JSON.stringify({node_id: id, speed_rpm: 0}),
           keepalive: true,
           credentials: 'same-origin',
