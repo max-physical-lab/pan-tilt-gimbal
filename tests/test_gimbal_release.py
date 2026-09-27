@@ -22,6 +22,12 @@ BASE = "0" * 40
 OTHER_COMMIT = "b" * 40
 OTHER_HEAD = "c" * 40
 
+
+def test_approved_tft_migration_deployer_hash_matches_repository_source() -> None:
+    deployer = Path(__file__).parents[1] / release.MIGRATION_DEPLOYER
+    assert hashlib.sha256(deployer.read_bytes()).hexdigest() == release.APPROVED_MIGRATION_DEPLOYER_SHA256
+
+
 VALID_TFT_SOURCE = b"""\
 import os
 

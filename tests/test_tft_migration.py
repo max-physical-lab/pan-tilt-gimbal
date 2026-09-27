@@ -51,6 +51,11 @@ def test_legacy_tft_migration_is_scoped_and_has_recovery_guards() -> None:
     assert 'systemctl is-active p900-tft-display.service' in script
     assert 'systemctl is-active pan-tilt-gimbal-tft-display.service' in script
     assert 'display["render_count"] >= 2' in script
+    assert 'verify_root="$verify_dir/root"' in script
+    assert '"$verify_root/usr/local/sbin/pan-tilt-gimbal-tft-display"' in script
+    assert '"$verify_root/usr/local/sbin/pan-tilt-gimbal-tft-backlight-on"' in script
+    assert 'systemd-analyze verify --root="$verify_root"' in script
+    assert script.index('systemd-analyze verify --root="$verify_root"') < script.rindex('mutating=1')
     assert 'systemctl disable --now p900-tft-display.service p900-tft-backlight.service' in script
     assert script.index('systemctl disable --now p900-tft-display.service p900-tft-backlight.service') < script.index(
         'systemctl enable --now pan-tilt-gimbal-tft-backlight.service'

@@ -833,6 +833,7 @@ cmdline_requires_rewrite=0
 if [ "$cmdline_line_count" -ne 1 ] || [ -z "$cursor_value" ]; then cmdline_requires_rewrite=1; fi
 
 verify_dir="$(mktemp -d /tmp/gimbal-tft-migration-verify.XXXXXX)"
+verify_root="$verify_dir/root"
 mkdir "$verify_dir/miso" "$verify_dir/panel"
 (cd "$verify_dir/miso" && sudo -n dtoverlay -D spi0-2cs no_miso)
 (cd "$verify_dir/panel" && sudo -n dtoverlay -D mipi-dbi-spi spi0-0 write-only speed=24000000 \
@@ -840,11 +841,38 @@ mkdir "$verify_dir/miso" "$verify_dir/panel"
 test -s "$verify_dir/miso/dry_run.dtbo"
 test -s "$verify_dir/panel/dry_run.dtbo"
 sudo -n dtc -I dtb -O dts "$verify_dir/panel/dry_run.dtbo" 2>/dev/null | grep -Fq 'gimbal-st7789'
-sudo -n install -o root -g root -m 0644 "$display_unit_src" "$verify_dir/pan-tilt-gimbal-tft-display.service"
-sudo -n install -o root -g root -m 0644 "$backlight_unit_src" "$verify_dir/pan-tilt-gimbal-tft-backlight.service"
-sudo -n systemd-analyze verify \
-  "$verify_dir/pan-tilt-gimbal-tft-display.service" \
-  "$verify_dir/pan-tilt-gimbal-tft-backlight.service"
+
+# Verify the new units against an isolated temporary root. Without --root,
+# systemd-analyze checks ExecStart paths on Lyra itself, before this release
+# has installed them; this caused a false failure on the backlight helper.
+install -d -m 0755 \
+  "$verify_root/etc/systemd/system" "$verify_root/usr/local/sbin" "$verify_root/usr/bin"
+install -m 0755 "$display_src" \
+  "$verify_root/usr/local/sbin/pan-tilt-gimbal-tft-display"
+install -m 0755 "$backlight_src" \
+  "$verify_root/usr/local/sbin/pan-tilt-gimbal-tft-backlight-on"
+# systemd-analyze verifies the executable path, not its runtime; the copied
+# harmless executable satisfies the interpreter/dependency path in this root.
+install -m 0755 /bin/true "$verify_root/usr/bin/python3"
+install -m 0755 /bin/true "$verify_root/usr/bin/true"
+install -m 0644 "$display_unit_src" \
+  "$verify_root/etc/systemd/system/pan-tilt-gimbal-tft-display.service"
+install -m 0644 "$backlight_unit_src" \
+  "$verify_root/etc/systemd/system/pan-tilt-gimbal-tft-backlight.service"
+for unit in sysinit.target local-fs.target basic.target multi-user.target; do
+  printf '%s\n' '[Unit]' "Description=Isolated TFT verifier stub for $unit" 'DefaultDependencies=no' \
+    > "$verify_root/etc/systemd/system/$unit"
+done
+printf '%s\n' '[Unit]' 'Description=Isolated TFT verifier stub for systemd-modules-load' \
+  'DefaultDependencies=no' 'Before=basic.target' '[Service]' 'Type=oneshot' 'ExecStart=/usr/bin/true' \
+  > "$verify_root/etc/systemd/system/systemd-modules-load.service"
+printf '%s\n' 'root:x:0:0:root:/root:/bin/sh' 'chenliangyu:x:1000:1000:Lyra:/home/chenliangyu:/bin/sh' \
+  > "$verify_root/etc/passwd"
+printf '%s\n' 'root:x:0:' 'video:x:44:chenliangyu' \
+  > "$verify_root/etc/group"
+sudo -n systemd-analyze verify --root="$verify_root" \
+  "$verify_root/etc/systemd/system/pan-tilt-gimbal-tft-display.service" \
+  "$verify_root/etc/systemd/system/pan-tilt-gimbal-tft-backlight.service"
 
 sudo -n install -d -o root -g root -m 0700 "$backup_root" "$backup_dir"
 for pair in \
