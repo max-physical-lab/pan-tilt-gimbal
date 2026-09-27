@@ -111,6 +111,17 @@ IMU 新鮮度用同次原子狀態檔中的 monotonic 時戳計算，不依賴�
 每次渲染結果另以原子方式寫到 `/run/pan-tilt-gimbal-tft-display/status.json`，供 systemd、
 部署程序與測試確認來源新鮮度及實際更新次數。
 
+狀態檔的 `runtime_release` 會回報程序啟動時讀到的 `release_id`、實際載入入口檔
+`artifact_sha256`、服務啟動時間 `process_started_at`，以及若有設定時的
+`expected_artifact_sha256`。systemd 可用 `GIMBAL_RELEASE_ID` 與
+`GIMBAL_RELEASE_ARTIFACT_SHA256` 固定並驗證版本；雜湊不符時顯示服務拒絕啟動，不能只看
+磁碟上的版本標籤就宣稱執行中版本正確。
+
+`tools/gimbal_tft_display.py capture --device-hint spi0.0 --output <檔案.ppm>` 以唯讀方式
+擷取該 SPI framebuffer。為取得完整單一畫格，遷移器會先等 renderer 正常停止，再讀取
+framebuffer，最後重新啟動 renderer 並確認它繼續更新。PPM 仍只代表 framebuffer 內容，
+不是對 LCD 實際發光狀態的光學量測。
+
 更新畫面使用 `deploy/deploy-gimbal-tft-status.sh`：只替換顯示程式與該 systemd unit，
 備份舊檔，驗證 framebuffer、服務、GPIO17 及 fan API 程序不變；不把 PWM 方波的瞬時
 GPIO26 電位當成靜態設定、不改開機 overlay、不重開機，

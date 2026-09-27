@@ -35,6 +35,15 @@ def test_legacy_tft_migration_is_scoped_and_has_recovery_guards() -> None:
     assert 'payload["migration_state"] = "runtime_verified"' in script
     assert 'payload["migration_state"] = sys.argv[2]' in script
     assert 'payload["runtime_verified"] = False' in script
+    assert 'unit_file="/etc/systemd/system/$unit"' in script
+    assert 'driver_at_apply="$(readlink -f /sys/bus/spi/devices/spi0.0/driver' in script
+    assert "capture_renderer_ready=1" in script
+    assert script.index('systemctl stop pan-tilt-gimbal-tft-display.service\n') < script.index(
+        '"$display" capture --device-hint spi0.0'
+    )
+    assert script.index('"$display" capture --device-hint spi0.0') < script.index(
+        'systemctl start pan-tilt-gimbal-tft-display.service\ncapture_renderer_ready=0'
+    )
 
     # Mutable target facts are checked again only after acquiring the target
     # migration lock, preventing a stale preflight from authorizing writes.

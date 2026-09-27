@@ -147,9 +147,15 @@ rollback() {
   if [ "$completed" -eq 1 ]; then return "$rc"; fi
   if [ "$mutating" -eq 1 ]; then
     echo 'TFT migration failed; restoring the previous P900 display path' >&2
-    sudo -n systemctl stop pan-tilt-gimbal-tft-display.service >/dev/null 2>&1 || rollback_failed=1
-    sudo -n systemctl stop pan-tilt-gimbal-tft-backlight.service >/dev/null 2>&1 || rollback_failed=1
-    sudo -n systemctl disable pan-tilt-gimbal-tft-display.service pan-tilt-gimbal-tft-backlight.service >/dev/null 2>&1 || rollback_failed=1
+    for unit in pan-tilt-gimbal-tft-display.service pan-tilt-gimbal-tft-backlight.service; do
+      unit_file="/etc/systemd/system/$unit"
+      if sudo -n test -f "$unit_file"; then
+        if systemctl is-active --quiet "$unit"; then
+          sudo -n systemctl stop "$unit" >/dev/null 2>&1 || rollback_failed=1
+        fi
+        sudo -n systemctl disable "$unit" >/dev/null 2>&1 || rollback_failed=1
+      fi
+    done
     if [ "$overlay_migration_started" -eq 1 ]; then
       current_overlays="$(sudo -n dtoverlay -l 2>/dev/null || true)"
       if ! printf '%s\n' "$current_overlays" | grep -Fq 'compatible=p900-st7789'; then
@@ -312,6 +318,8 @@ printf '%s\n' "$overlay_at_apply" | grep -Fq 'spi0-2cs'
 gpio17_at_apply="$(sudo -n pinctrl get 17)"
 printf '%s\n' "$gpio17_at_apply" | grep -Fq 'GPIO17 = output'
 printf '%s\n' "$gpio17_at_apply" | grep -Fq '| hi'
+driver_at_apply="$(readlink -f /sys/bus/spi/devices/spi0.0/driver 2>/dev/null || true)"
+test "$(basename "$driver_at_apply")" = panel-mipi-dbi-spi
 for item in \
   "$display_src:$display_hash" "$display_unit_src:$display_unit_hash" \
   "$backlight_src:$backlight_hash" "$backlight_unit_src:$backlight_unit_hash" \
@@ -461,8 +469,11 @@ done
 test "$verified" -eq 1
 test "$(systemctl is-active p900-tft-display.service)" = inactive
 
-# Capture pixels while the Pan-Tilt renderer is the only framebuffer writer.
+# Let the renderer finish its current frame and stop it before reading the
+# framebuffer. This avoids saving a torn image while the mmap writer is active.
 framebuffer_capture="$backup_dir/gimbal-st7789-frame.ppm"
+sudo -n systemctl stop pan-tilt-gimbal-tft-display.service
+test "$(systemctl is-active pan-tilt-gimbal-tft-display.service || true)" = inactive
 sudo -n /usr/bin/python3 "$display" capture --device-hint spi0.0 --output "$framebuffer_capture"
 sudo -n /usr/bin/python3 - "$framebuffer_capture" <<'PY'
 import sys
@@ -475,6 +486,31 @@ assert len(image) == len(header) + 240 * 320 * 3
 assert len(set(image[len(header):])) > 2
 PY
 framebuffer_capture_hash="$(sudo -n sha256sum "$framebuffer_capture" | awk '{print $1}')"
+sudo -n systemctl start pan-tilt-gimbal-tft-display.service
+capture_renderer_ready=0
+for attempt in $(seq 1 20); do
+  if sudo -n systemctl is-active --quiet pan-tilt-gimbal-tft-display.service \
+    && sudo -n test -s "$status" \
+    && sudo -n /usr/bin/python3 - "$status" "$release_id" "$display_hash" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+payload = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+display = payload.get("display", {})
+release = payload.get("runtime_release", {})
+assert display.get("state") == "rendered"
+assert isinstance(display.get("render_count"), int) and display["render_count"] >= 1
+assert release.get("release_id") == sys.argv[2]
+assert release.get("artifact_sha256") == sys.argv[3]
+PY
+  then
+    capture_renderer_ready=1
+    break
+  fi
+  sleep 1
+done
+test "$capture_renderer_ready" -eq 1
 
 # Retire old names only after the new renderer has produced multiple fresh
 # frames and its process-reported source hash matches this release.
