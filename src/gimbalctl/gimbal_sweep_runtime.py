@@ -25,26 +25,27 @@ from typing import Any, Callable
 
 from .axis_calibration import PAN_GEAR_REDUCTION_RATIO
 from .gimbal_sweep import (
-    MAX_SPEED_RPM,
     REPEAT_COUNT,
     SweepCell,
-    command_rpm_for_platform_velocity,
     fit_gyro_sine,
     make_sweep_plan,
+    platform_position_offset_to_encoder_counts,
+    position_speed_limit_for_cell,
     sine_position_and_velocity,
 )
 
 
 ENCODER_COUNTS_PER_MOTOR_REVOLUTION = 16_384
 F6_ACCELERATION = 255
+F5_ACCELERATION = 255
+F5_REFERENCE_SPEED_RPM = 1
 EXPERIMENT_SPEED_LEASE_SECONDS = 0.1
 PILOT_LEASE_RENEW_INTERVAL_SECONDS = EXPERIMENT_SPEED_LEASE_SECONDS / 3.0
-SAFETY_WATCHDOG_INTERVAL_SECONDS = 0.2
 MAX_PLATFORM_ANGLE_DEGREES = 90.0
 STOP_DISTANCE_MARGIN_DEGREES = 5.0
 RUN_BASELINE_SECONDS = 2.0
 RUN_TAIL_SECONDS = 0.25
-ENCODER_SAMPLE_INTERVAL_SECONDS = 0.5
+ENCODER_SAMPLE_INTERVAL_SECONDS = 0.1
 MONITOR_INTERVAL_SECONDS = 0.1
 MAX_SENSOR_SAMPLE_AGE_SECONDS = 0.15
 MAX_CPU_TEMPERATURE_C = 75.0
@@ -176,6 +177,26 @@ def _write_new_json(path: Path, payload: dict[str, Any]) -> None:
         os.fsync(output.fileno())
 
 
+def _write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        with temporary.open("xb") as output:
+            output.write(
+                (json.dumps(payload, ensure_ascii=False, sort_keys=True, indent=2, allow_nan=False) + "\n").encode("utf-8")
+            )
+            output.flush()
+            os.fsync(output.fileno())
+        os.replace(temporary, path)
+        directory_fd = os.open(path.parent, os.O_RDONLY)
+        try:
+            os.fsync(directory_fd)
+        finally:
+            os.close(directory_fd)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
 def _archive_capture(source: Path, destination: Path, capture_status: dict[str, Any]) -> dict[str, Any]:
     """Copy the observer's closed raw capture into the self-contained session."""
     expected = capture_status.get("sha256")
@@ -302,8 +323,10 @@ class SineSweepRuntime:
         monitor: Callable[[], dict[str, Any]],
         read_encoder: Callable[[str], dict[str, Any]],
         send_speed: Callable[[str, int, int], dict[str, Any]],
+        send_position: Callable[[str, int, int, int], dict[str, Any]],
         renew_lease: Callable[[str, int | None], None],
         set_active: Callable[[str | None], None],
+        relax_after_use: Callable[[str, dict[str, Any]], dict[str, Any]],
         imu_capture: Callable[[str, str, str, dict[str, Any]], dict[str, Any]],
     ) -> None:
         self.experiment_root = experiment_root
@@ -311,8 +334,10 @@ class SineSweepRuntime:
         self.monitor = monitor
         self.read_encoder = read_encoder
         self.send_speed = send_speed
+        self.send_position = send_position
         self.renew_lease = renew_lease
         self.set_active = set_active
+        self.relax_after_use = relax_after_use
         self.imu_capture = imu_capture
         repo_root = Path(__file__).resolve().parents[2]
         source_files = {
@@ -336,11 +361,15 @@ class SineSweepRuntime:
         self._planned_count = 0
         self._finished_count = 0
         self._valid_count = 0
+        self._invalid_count = 0
         self._failed_count = 0
         self._cancelled_run_count = 0
         self._current: dict[str, Any] | None = None
         self._error: str | None = None
+        self._post_use_release: dict[str, Any] | None = None
+        self._last_stop_result: dict[str, Any] | None = None
         self._cancel = threading.Event()
+        self._active_motion_mode: str | None = None
         self._thread: threading.Thread | None = None
         self._events = None
 
@@ -356,12 +385,14 @@ class SineSweepRuntime:
                 "completed_runs": self._finished_count,
                 "finished_runs": self._finished_count,
                 "valid_runs": self._valid_count,
+                "invalid_runs": self._invalid_count,
                 "failed_runs": self._failed_count,
                 "cancelled_runs": self._cancelled_run_count,
                 "current_run": dict(self._current) if self._current else None,
                 "error": self._error,
                 "session_path": str(self._session_dir) if self._session_dir else None,
                 "physical_power_controlled_by_experiment": False,
+                "post_use_release": dict(self._post_use_release) if self._post_use_release else None,
             }
 
     def start(self, seed: int) -> dict[str, Any]:
@@ -382,10 +413,13 @@ class SineSweepRuntime:
             self._planned_count = 96
             self._finished_count = 0
             self._valid_count = 0
+            self._invalid_count = 0
             self._failed_count = 0
             self._cancelled_run_count = 0
             self._current = None
             self._error = None
+            self._post_use_release = {"state": "pending"}
+            self._last_stop_result = None
             self._cancel = threading.Event()
             plan = make_sweep_plan(seed)
             run_ids = [str(uuid.uuid4()) for _ in plan]
@@ -547,15 +581,14 @@ class SineSweepRuntime:
         if not isinstance(angle, (int, float)) or isinstance(angle, bool) or not math.isfinite(angle):
             raise SweepRuntimeError("Pan 0x31 encoder coordinate is unavailable")
         if cell is not None:
-            peak_velocity = _peak_profile_velocity(cell)
-            stop_window_seconds = EXPERIMENT_SPEED_LEASE_SECONDS + SAFETY_WATCHDOG_INTERVAL_SECONDS
-            stop_acceleration_dps2 = 20_000.0 * 6.0 / PAN_GEAR_REDUCTION_RATIO
-            stop_distance = peak_velocity * stop_window_seconds + peak_velocity**2 / (2.0 * stop_acceleration_dps2)
-            margin = stop_distance + STOP_DISTANCE_MARGIN_DEGREES
-            if cell.amplitude_deg + margin > MAX_PLATFORM_ANGLE_DEGREES:
+            # F5 holds a bounded absolute position target; a lost host stream
+            # does not leave an unbounded velocity command running. Reserve
+            # room for the measured tracking envelope and mechanical margin.
+            margin = MAX_ENCODER_DEVIATION_DEGREES + STOP_DISTANCE_MARGIN_DEGREES
+            if abs(float(angle)) + cell.amplitude_deg + margin > MAX_PLATFORM_ANGLE_DEGREES:
                 raise SweepRuntimeError(
                     f"run would exceed ±90 degree travel from its measured starting pose: "
-                    f"A={cell.amplitude_deg:.1f}, watchdog/stop/margin={margin:.3f}"
+                    f"center={float(angle):.3f}, A={cell.amplitude_deg:.1f}, reserve={margin:.1f}"
                 )
         return state
 
@@ -565,9 +598,11 @@ class SineSweepRuntime:
         seed = self._seed
         assert session_dir is not None and session_id is not None and seed is not None
         session_started = time.monotonic()
+        self._last_stop_result = None
         active_run_id: str | None = None
         final_state = "failed"
         failure: str | None = None
+        post_use_release: dict[str, Any] | None = None
         try:
             self._set_state("preflight")
             self._check_preflight()
@@ -577,6 +612,7 @@ class SineSweepRuntime:
             self._set_state("calibrating")
             calibration = self._calibrate_sensor_axis(session_dir, session_id)
             self._append_event("imu_pan_axis_calibrated", calibration)
+            self._verify_f5_coordinate_reference(session_dir, session_id)
             self._set_state("running")
             for plan_row in plan_rows:
                 if self._cancel.is_set():
@@ -612,12 +648,14 @@ class SineSweepRuntime:
                     self._finished_count += 1
                     if run_result.get("outcome") == "valid":
                         self._valid_count += 1
+                    elif run_result.get("outcome") == "invalid_imu_fit":
+                        self._invalid_count += 1
                     elif run_result.get("outcome") == "cancelled":
                         self._cancelled_run_count += 1
                     else:
                         self._failed_count += 1
                 self._append_event("run_finished", run_result)
-                if run_result.get("outcome") not in {"valid", "cancelled"}:
+                if run_result.get("outcome") not in {"valid", "invalid_imu_fit", "cancelled"}:
                     raise SweepRuntimeError(
                         f"run {plan_row['index']} ended as {run_result.get('outcome')}: {run_result.get('error')}"
                     )
@@ -626,7 +664,7 @@ class SineSweepRuntime:
                     break
             if self._cancel.is_set():
                 final_state = "cancelled"
-            elif self._valid_count == self._planned_count:
+            elif self._finished_count == self._planned_count:
                 final_state = "completed"
             else:
                 final_state = "failed"
@@ -650,6 +688,38 @@ class SineSweepRuntime:
                 failure = _append_failure(failure, f"lease clear failed: {type(exc).__name__}: {exc}")
                 final_state = "failed"
                 self._best_effort_event("lease_clear_failed", {"error": f"{type(exc).__name__}: {exc}"})
+            stop_result = self._last_stop_result
+            if isinstance(stop_result, dict) and stop_result.get("confirmed") is True:
+                try:
+                    post_use_release = self.relax_after_use(session_id, dict(stop_result))
+                    release_confirmed = (
+                        post_use_release.get("state") == "relaxed"
+                        and post_use_release.get("can_enabled") is False
+                        and post_use_release.get("gpio17_enabled") is True
+                        and post_use_release.get("gpio17_changed") is False
+                    )
+                    self._best_effort_event("post_use_relaxation", post_use_release)
+                    if not release_confirmed:
+                        failure = _append_failure(failure, "Pan CAN relaxation after use was not confirmed; GPIO17 was not changed")
+                        final_state = "failed"
+                except Exception as exc:  # noqa: BLE001
+                    post_use_release = {
+                        "state": "unconfirmed",
+                        "error": f"{type(exc).__name__}: {exc}",
+                        "gpio17_changed": False,
+                    }
+                    failure = _append_failure(failure, f"post-use Pan CAN relaxation failed: {type(exc).__name__}: {exc}")
+                    final_state = "failed"
+                    self._best_effort_event("post_use_relaxation_failed", post_use_release)
+            else:
+                post_use_release = {
+                    "state": "skipped",
+                    "reason": "no_confirmed_stop",
+                    "gpio17_changed": False,
+                }
+                self._best_effort_event("post_use_relaxation_skipped", post_use_release)
+            with self._lock:
+                self._post_use_release = dict(post_use_release)
             try:
                 self.set_active(None)
             except Exception as exc:  # noqa: BLE001
@@ -663,7 +733,13 @@ class SineSweepRuntime:
                 failure = _append_failure(failure, f"event journal close failed: {type(exc).__name__}: {exc}")
                 final_state = "failed"
             try:
-                self._finalize_session(session_dir, final_state, session_started, error=failure)
+                self._finalize_session(
+                    session_dir,
+                    final_state,
+                    session_started,
+                    error=failure,
+                    post_use_release=post_use_release,
+                )
             except Exception as exc:  # noqa: BLE001
                 failure = _append_failure(failure, f"archive finalization failed: {type(exc).__name__}: {exc}")
                 final_state = "failed"
@@ -852,6 +928,7 @@ class SineSweepRuntime:
         raise SweepRuntimeError(error)
 
     def _calibrate_sensor_axis(self, session_dir: Path, session_id: str) -> dict[str, Any]:
+        self._active_motion_mode = "speed"
         pilot_id = str(uuid.uuid4())
         pilot_dir = session_dir / "pilot"
         pilot_dir.mkdir(mode=0o700, exist_ok=False)
@@ -878,9 +955,10 @@ class SineSweepRuntime:
                     f"Pan position {center:.3f} degree leaves insufficient room for the axis-direction pilot"
                 )
             pulse_start = time.monotonic()
+            self._last_stop_result = None
             self._hold_pilot_speed(session_id, 0.35)
         finally:
-            stop_result = self._stop_and_verify(session_id)
+            stop_result = self._stop_and_verify(session_id, motion_mode="speed")
             capture_end = self._capture("stop", pilot_id, session_id, metadata)
         archive_info = _archive_capture(capture_path, pilot_dir / "imu.jsonl", capture_end)
         if not stop_result["confirmed"]:
@@ -943,6 +1021,205 @@ class SineSweepRuntime:
         }
         _write_new_json(pilot_dir / "calibration.json", result)
         return result
+
+    def _verify_f5_coordinate_reference(self, session_dir: Path, session_id: str) -> None:
+        """Verify F5's coordinate basis, then make a small out-and-back move."""
+
+        self._active_motion_mode = "position"
+        pilot_dir = session_dir / "pilot"
+        started = self.read_encoder(session_id)
+        start_counts = int(started["coordinate_counts"])
+        start_angle = float(started["zero_relative_platform_degrees"])
+        movement_offset_deg = 1.5
+        if abs(start_angle) + movement_offset_deg + STOP_DISTANCE_MARGIN_DEGREES >= MAX_PLATFORM_ANGLE_DEGREES:
+            raise SweepRuntimeError("F5 position pilot would enter the reserved ±90 degree boundary")
+        target_counts = start_counts + platform_position_offset_to_encoder_counts(
+            movement_offset_deg,
+            gear_reduction_ratio=PAN_GEAR_REDUCTION_RATIO,
+        )
+        if not -(1 << 23) < target_counts < (1 << 23):
+            raise SweepRuntimeError("F5 position pilot target is outside the signed 24-bit coordinate range")
+        pilot_id = str(uuid.uuid4())
+        metadata = {
+            "kind": "f5-position-mode-coordinate-and-motion-pilot",
+            "target_platform_offset_degrees": movement_offset_deg,
+            "speed_limit_rpm": 5,
+            "acceleration_parameter": F5_ACCELERATION,
+        }
+        capture = self._capture("start", pilot_id, session_id, metadata)
+        capture_path = Path(str(capture["path"]))
+        result: dict[str, Any] = {
+            "schema": "pan-tilt-gimbal.f5-position-pilot.v1",
+            "started_at_utc": _utc_now(),
+            "start_encoder": started,
+            "hold_coordinate_counts": start_counts,
+            "target_coordinate_counts": target_counts,
+            "target_platform_offset_degrees": movement_offset_deg,
+            "speed_limit_rpm": 5,
+            "acceleration_parameter": F5_ACCELERATION,
+            "observer_capture_path": str(capture_path),
+            "gpio17_changed": False,
+            "state": "running",
+        }
+        _write_new_json(pilot_dir / "f5-position-pilot.json", result)
+        error: str | None = None
+        outbound: dict[str, Any] | None = None
+        returned: dict[str, Any] | None = None
+        stop_result: dict[str, Any] | None = None
+        capture_end: dict[str, Any] | None = None
+        archive: dict[str, Any] | None = None
+        try:
+            # First prove that the 0x31 coordinate is a no-op F5 target.
+            self._last_stop_result = None
+            self.send_position(session_id, start_counts, F5_REFERENCE_SPEED_RPM, F5_ACCELERATION)
+            self.renew_lease(session_id, F5_REFERENCE_SPEED_RPM)
+            hold_deadline = time.monotonic() + 0.25
+            while time.monotonic() < hold_deadline:
+                if self._cancel.wait(
+                    min(PILOT_LEASE_RENEW_INTERVAL_SECONDS, max(0.0, hold_deadline - time.monotonic()))
+                ):
+                    raise SweepRuntimeError("cancelled during F5 coordinate hold check")
+                held = self.read_encoder(session_id)
+                # This lease is deliberately short (100 ms); keep the no-op
+                # coordinate check alive while the independent CAN read runs.
+                self.renew_lease(session_id, F5_REFERENCE_SPEED_RPM)
+                hold_delta = int(held["coordinate_counts"]) - start_counts
+                if abs(hold_delta) > MAX_ENCODER_STOP_DELTA_COUNTS:
+                    raise SweepRuntimeError(
+                        "F5 target at the measured live coordinate moved the Pan axis "
+                        f"by {hold_delta * 360.0 / ENCODER_COUNTS_PER_MOTOR_REVOLUTION / PAN_GEAR_REDUCTION_RATIO:.3f} degree"
+                    )
+                hold_speed_rpm = int(held["speed_rpm"])
+                if abs(hold_speed_rpm) > 1:
+                    raise SweepRuntimeError(
+                        "F5 target at the measured live coordinate did not settle: "
+                        f"speed readback is {hold_speed_rpm} RPM"
+                    )
+            self.renew_lease(session_id, None)
+
+            # Then prove that F5 can move to a known, small target and return.
+            move_started = time.monotonic()
+            self.send_position(session_id, target_counts, 5, F5_ACCELERATION)
+            self.renew_lease(session_id, 5)
+            outbound = self._wait_for_f5_target(
+                session_id,
+                target_counts=target_counts,
+                center_angle_degrees=start_angle,
+                max_excursion_degrees=movement_offset_deg + 0.75,
+                timeout_seconds=3.0,
+                lease_speed_rpm=5,
+            )
+            move_peak = max(
+                abs(float(outbound["zero_relative_platform_degrees"]) - start_angle),
+                0.0,
+            )
+            return_started = time.monotonic()
+            self.send_position(session_id, start_counts, 5, F5_ACCELERATION)
+            self.renew_lease(session_id, 5)
+            returned = self._wait_for_f5_target(
+                session_id,
+                target_counts=start_counts,
+                center_angle_degrees=start_angle,
+                max_excursion_degrees=movement_offset_deg + 0.75,
+                timeout_seconds=3.0,
+                lease_speed_rpm=5,
+            )
+            stop_result = self._stop_and_verify(session_id, motion_mode="position")
+            self.renew_lease(session_id, None)
+            if not stop_result["confirmed"]:
+                raise SweepRuntimeError("F5 pilot returned to its start coordinate but stop was not confirmed")
+            result.update(
+                {
+                    "state": "passed",
+                    "outbound_encoder": outbound,
+                    "return_encoder": returned,
+                    "outbound_delta_counts": int(outbound["coordinate_counts"]) - start_counts,
+                    "outbound_delta_platform_degrees": (
+                        (int(outbound["coordinate_counts"]) - start_counts)
+                        * 360.0
+                        / ENCODER_COUNTS_PER_MOTOR_REVOLUTION
+                        / PAN_GEAR_REDUCTION_RATIO
+                    ),
+                    "outbound_final_readback_excursion_degrees": move_peak,
+                    "outbound_duration_seconds": return_started - move_started,
+                    "return_duration_seconds": time.monotonic() - return_started,
+                    "stop": stop_result,
+                }
+            )
+        except Exception as exc:
+            error = f"{type(exc).__name__}: {exc}"
+            try:
+                stop_result = self._stop_and_verify(session_id, motion_mode="position")
+            except Exception as stop_exc:  # noqa: BLE001
+                stop_result = {
+                    "confirmed": False,
+                    "error": f"{type(stop_exc).__name__}: {stop_exc}",
+                    "gpio17_changed": False,
+                }
+        finally:
+            try:
+                self.renew_lease(session_id, None)
+            except Exception as exc:  # noqa: BLE001
+                error = _append_failure(error, f"clear pilot lease failed: {type(exc).__name__}: {exc}")
+            try:
+                capture_end = self._capture("stop", pilot_id, session_id, metadata)
+                archive = _archive_capture(capture_path, pilot_dir / "f5-position-pilot-imu.jsonl", capture_end)
+            except Exception as exc:  # noqa: BLE001
+                error = _append_failure(error, f"archive F5 pilot IMU failed: {type(exc).__name__}: {exc}")
+        result.update(
+            {
+                "state": "failed" if error else "passed",
+                "error": error,
+                "stop": stop_result,
+                "imu_capture_status": capture_end,
+                "imu_archive": archive,
+            }
+        )
+        _write_json_atomic(pilot_dir / "f5-position-pilot.json", result)
+        if error:
+            raise SweepRuntimeError(error)
+
+    def _wait_for_f5_target(
+        self,
+        session_id: str,
+        *,
+        target_counts: int,
+        center_angle_degrees: float,
+        max_excursion_degrees: float,
+        timeout_seconds: float,
+        lease_speed_rpm: int,
+    ) -> dict[str, Any]:
+        deadline = time.monotonic() + timeout_seconds
+        settled_samples = 0
+        last: dict[str, Any] | None = None
+        while time.monotonic() < deadline:
+            if self._cancel.is_set():
+                raise SweepRuntimeError("cancelled while waiting for the F5 position target")
+            last = self.read_encoder(session_id)
+            # CAN readback is independent of the F5 command stream and takes
+            # tens of milliseconds. Refresh after each read so the 100 ms
+            # watchdog lease does not stop a healthy, still-settling move.
+            self.renew_lease(session_id, lease_speed_rpm)
+            actual_angle = float(last["zero_relative_platform_degrees"])
+            if abs(actual_angle - center_angle_degrees) > max_excursion_degrees:
+                raise SweepRuntimeError(
+                    "F5 pilot exceeded its ±1.5 degree bounded movement envelope: "
+                    f"center={center_angle_degrees:.3f}, actual={actual_angle:.3f}"
+                )
+            position_error = abs(int(last["coordinate_counts"]) - target_counts)
+            if position_error <= MAX_ENCODER_STOP_DELTA_COUNTS and abs(int(last["speed_rpm"])) <= 1:
+                settled_samples += 1
+                if settled_samples >= 2:
+                    return last
+            else:
+                settled_samples = 0
+            self._cancel.wait(PILOT_LEASE_RENEW_INTERVAL_SECONDS)
+        if last is None:
+            raise SweepRuntimeError("F5 position pilot produced no encoder readback")
+        raise SweepRuntimeError(
+            "F5 position target did not settle within 3 seconds: "
+            f"target={target_counts}, actual={last['coordinate_counts']}, speed={last['speed_rpm']} RPM"
+        )
 
     def _hold_pilot_speed(self, session_id: str, duration_seconds: float) -> None:
         """Hold a short pilot command only while continuously renewing its lease."""
@@ -1075,8 +1352,14 @@ class SineSweepRuntime:
         peak_queue_depth = 0
         run_started_at = time.monotonic()
         run_started_ns = time.monotonic_ns()
+        self._last_stop_result = None
         run_deadline_ns = run_started_ns + round(cell.duration_seconds * 1e9)
         period_ns = round(1e9 / cell.update_rate_hz)
+        position_speed_limit_rpm = position_speed_limit_for_cell(
+            cell,
+            gear_reduction_ratio=PAN_GEAR_REDUCTION_RATIO,
+        )
+        start_coordinate_counts = int(raw_start["coordinate_counts"])
         tick_index = 0
         next_encoder_at = run_started_at
         next_monitor_at = run_started_at
@@ -1097,16 +1380,24 @@ class SineSweepRuntime:
                 "pan_node_id": 1,
                 "tilt_node_id": 2,
                 "gear_reduction_ratio_motor_rev_per_platform_rev": PAN_GEAR_REDUCTION_RATIO,
-                "acceleration_parameter": F6_ACCELERATION,
+                "motion_protocol": "SERVO42D 0xF5 absolute coordinate targets; internal position loop",
+                "f5_speed_limit_rpm": position_speed_limit_rpm,
+                "f5_acceleration_parameter": F5_ACCELERATION,
                 "motor_power_enabled_at_preflight": state.get("motor_power_enabled"),
                 "imu_model_and_odr": "LSM6DS3; configured observer sampling about 52 Hz",
                 "servo_microstep_and_mode_readback": "not exposed by preflight; must remain unchanged and be recorded externally",
                 "observed_preflight": state,
             },
             "gear_reduction_ratio_motor_rev_per_platform_rev": PAN_GEAR_REDUCTION_RATIO,
-            "motor_direction_for_positive_platform_motion": calibration["encoder_direction_for_positive_platform_motion"],
             "imu_direction_for_positive_platform_motion": calibration["imu_direction_for_positive_platform_motion"],
-            "f6_acceleration_parameter": F6_ACCELERATION,
+            "position_coordinate_start_counts": start_coordinate_counts,
+            "position_counts_per_platform_degree": (
+                ENCODER_COUNTS_PER_MOTOR_REVOLUTION
+                * PAN_GEAR_REDUCTION_RATIO
+                / 360.0
+            ),
+            "f5_speed_limit_rpm": position_speed_limit_rpm,
+            "f5_acceleration_parameter": F5_ACCELERATION,
             "theta_center_platform_degrees": raw_start["zero_relative_platform_degrees"],
             "encoder_start": raw_start,
             "imu_raw_path": str(imu_path),
@@ -1164,13 +1455,20 @@ class SineSweepRuntime:
                 now_ns = time.monotonic_ns()
                 elapsed = (now_ns - run_started_ns) / 1e9
                 target_position, target_velocity = sine_position_and_velocity(cell, elapsed)
-                motor_rpm = command_rpm_for_platform_velocity(
-                    target_velocity,
+                target_coordinate_counts = start_coordinate_counts + platform_position_offset_to_encoder_counts(
+                    target_position,
                     gear_reduction_ratio=PAN_GEAR_REDUCTION_RATIO,
-                    motor_direction=int(calibration["encoder_direction_for_positive_platform_motion"]),
                 )
-                if abs(motor_rpm) > MAX_SPEED_RPM:
-                    raise SweepRuntimeError(f"computed F6 command exceeds {MAX_SPEED_RPM} RPM: {motor_rpm}")
+                target_absolute_platform_degrees = (
+                    float(run_meta["theta_center_platform_degrees"]) + target_position
+                )
+                if abs(target_absolute_platform_degrees) > (
+                    MAX_PLATFORM_ANGLE_DEGREES - STOP_DISTANCE_MARGIN_DEGREES
+                ):
+                    raise SweepRuntimeError(
+                        "F5 target would cross the reserved ±90 degree boundary: "
+                        f"{target_absolute_platform_degrees:.3f} degree"
+                    )
                 if time.monotonic() >= next_monitor_at:
                     health = self.monitor()
                     self._check_runtime_health(health)
@@ -1184,15 +1482,24 @@ class SineSweepRuntime:
                         raise SweepRuntimeError(
                             f"Pan encoder left run envelope: center={expected_center:.3f}, actual={actual_angle:.3f}, A={cell.amplitude_deg:.1f}"
                         )
+                    if abs(actual_angle) > MAX_PLATFORM_ANGLE_DEGREES - STOP_DISTANCE_MARGIN_DEGREES:
+                        raise SweepRuntimeError(
+                            f"Pan Encoder reached the reserved ±90 degree boundary: {actual_angle:.3f} degree"
+                        )
                     _ = health
                 if self._cancel.is_set():
                     run_outcome = "cancelled"
                     break
                 write_started_ns = time.monotonic_ns()
                 try:
-                    response = self.send_speed(session_id, motor_rpm, F6_ACCELERATION)
+                    response = self.send_position(
+                        session_id,
+                        target_coordinate_counts,
+                        position_speed_limit_rpm,
+                        F5_ACCELERATION,
+                    )
                     write_done_ns = int(response.get("write_done_monotonic_ns", time.monotonic_ns()))
-                    self.renew_lease(session_id, motor_rpm)
+                    self.renew_lease(session_id, position_speed_limit_rpm)
                 except Exception as exc:  # noqa: BLE001
                     write_done_ns = time.monotonic_ns()
                     failed_count += 1
@@ -1204,7 +1511,8 @@ class SineSweepRuntime:
                         "write_done_monotonic_ns": write_done_ns,
                         "target_platform_position_offset_degrees": target_position,
                         "target_platform_velocity_dps": target_velocity,
-                        "motor_rpm": motor_rpm,
+                        "target_coordinate_counts": target_coordinate_counts,
+                        "f5_speed_limit_rpm": position_speed_limit_rpm,
                         "error": f"{type(exc).__name__}: {exc}",
                     })
                     raise SweepRuntimeError(f"CAN write failed; no retry: {type(exc).__name__}: {exc}") from exc
@@ -1247,10 +1555,12 @@ class SineSweepRuntime:
                     "call_returned_monotonic_ns": time.monotonic_ns(),
                     "deadline_lateness_ms": lateness,
                     "target_platform_center_degrees": run_meta["theta_center_platform_degrees"],
+                    "target_absolute_platform_degrees": target_absolute_platform_degrees,
                     "target_platform_position_offset_degrees": target_position,
                     "target_platform_velocity_dps": target_velocity,
-                    "motor_rpm": motor_rpm,
-                    "f6_acceleration_parameter": F6_ACCELERATION,
+                    "target_coordinate_counts": target_coordinate_counts,
+                    "f5_speed_limit_rpm": position_speed_limit_rpm,
+                    "f5_acceleration_parameter": F5_ACCELERATION,
                     "write_result": response,
                 })
                 command_count += 1
@@ -1272,7 +1582,7 @@ class SineSweepRuntime:
             except Exception as exc:  # noqa: BLE001
                 cleanup_errors.append(f"publish stopping state failed: {type(exc).__name__}: {exc}")
             try:
-                stop_result = self._stop_and_verify(session_id)
+                stop_result = self._stop_and_verify(session_id, motion_mode="position")
             except Exception as exc:  # noqa: BLE001
                 cleanup_errors.append(f"CAN stop verification failed: {type(exc).__name__}: {exc}")
             cleanup["stop_confirmed"] = bool(stop_result.get("confirmed"))
@@ -1407,20 +1717,32 @@ class SineSweepRuntime:
         _write_new_json(run_dir / "summary.json", summary)
         return summary
 
-    def _stop_and_verify(self, session_id: str) -> dict[str, Any]:
+    def _stop_and_verify(
+        self,
+        session_id: str,
+        *,
+        motion_mode: str | None = None,
+    ) -> dict[str, Any]:
+        self._last_stop_result = None
+        selected_mode = motion_mode or self._active_motion_mode or "speed"
         stable_delta: int | None = None
         last_error: str | None = None
         before: dict[str, Any] | None = None
         for attempt in range(1, 4):
             try:
-                self.send_speed(session_id, 0, F6_ACCELERATION)
+                if selected_mode == "position":
+                    self.send_position(session_id, 0, 0, F5_ACCELERATION)
+                elif selected_mode == "speed":
+                    self.send_speed(session_id, 0, F6_ACCELERATION)
+                else:
+                    raise SweepRuntimeError(f"unknown motion mode for stop: {selected_mode}")
                 self.renew_lease(session_id, 0)
                 first = self.read_encoder(session_id)
                 time.sleep(MIN_STOP_STABLE_INTERVAL_SECONDS)
                 second = self.read_encoder(session_id)
                 stable_delta = int(second["coordinate_counts"]) - int(first["coordinate_counts"])
                 if abs(int(second["speed_rpm"])) <= 1 and abs(stable_delta) <= MAX_ENCODER_STOP_DELTA_COUNTS:
-                    return {
+                    result = {
                         "confirmed": True,
                         "attempts": attempt,
                         "speed_readback_rpm": second["speed_rpm"],
@@ -1429,13 +1751,15 @@ class SineSweepRuntime:
                         "encoder_final": second,
                         "gpio17_changed": False,
                     }
+                    self._last_stop_result = dict(result)
+                    return result
                 before = second
                 last_error = f"speed={second['speed_rpm']} rpm, encoder_delta={stable_delta} counts"
             except Exception as exc:  # noqa: BLE001
                 last_error = f"{type(exc).__name__}: {exc}"
             if attempt < 3:
                 self._cancel.wait(0.05)
-        return {
+        result = {
             "confirmed": False,
             "attempts": 3,
             "speed_readback_rpm": before.get("speed_rpm") if before else None,
@@ -1443,10 +1767,12 @@ class SineSweepRuntime:
             "error": last_error or "stop verification failed",
             "gpio17_changed": False,
         }
+        self._last_stop_result = dict(result)
+        return result
 
     def _try_emergency_stop(self, run_id: str, reason: str) -> dict[str, Any] | None:
         try:
-            result = self._stop_and_verify(run_id)
+            result = self._stop_and_verify(run_id, motion_mode=self._active_motion_mode)
             self._best_effort_event("emergency_can_stop_attempted", {"reason": reason, **result})
             return result
         except Exception as exc:  # noqa: BLE001
@@ -1460,6 +1786,7 @@ class SineSweepRuntime:
         started_at: float,
         *,
         error: str | None = None,
+        post_use_release: dict[str, Any] | None = None,
     ) -> None:
         session_path = session_dir / "session-final.json"
         if session_path.exists():
@@ -1490,11 +1817,13 @@ class SineSweepRuntime:
             "completed_runs": self._finished_count,
             "finished_runs": self._finished_count,
             "valid_runs": self._valid_count,
+            "invalid_runs": self._invalid_count,
             "failed_runs": self._failed_count,
             "cancelled_runs": self._cancelled_run_count,
             "planned_runs": self._planned_count,
             "files": files,
             "sha256sums_sha256": sha256_file(sums_path),
+            "post_use_release": post_use_release,
         })
         (session_dir / "manifest.sha256").write_text(
             f"{sha256_file(session_path)}  session-final.json\n",

@@ -128,14 +128,20 @@ def test_send_absolute_position_is_one_way_and_does_not_wait_for_f5_ack(
     flushed: list[bool] = []
     sent: list[CanFrame] = []
     monkeypatch.setattr(bus, "_flush_input", lambda: flushed.append(True))
-    monkeypatch.setattr(bus, "send", lambda frame: sent.append(frame))
+    write_timeouts: list[float] = []
+    monkeypatch.setattr(
+        bus,
+        "send",
+        lambda frame, *, timeout: (sent.append(frame), write_timeouts.append(timeout)),
+    )
 
     bus.send_absolute_position(
-        0x01, speed_rpm=600, acceleration=2, counts=-0x4000
+        0x01, speed_rpm=600, acceleration=2, counts=-0x4000, write_timeout=0.02
     )
 
     assert flushed == [True]
     assert sent == [CanFrame(0x01, bytes.fromhex("F5 02 58 02 FF C0 00 11"))]
+    assert write_timeouts == [0.02]
 
 
 def test_enable_status_and_disable_command_match_manual() -> None:

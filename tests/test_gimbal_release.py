@@ -205,6 +205,19 @@ def test_component_map_pins_migration_and_refuses_initial_tft_deployers():
         assert release.COMPONENTS[component_id]["supported"] is False
 
 
+def test_control_runtime_api_facade_and_local_panel_paths_have_explicit_owners() -> None:
+    release.validate_component_map()
+    assert release.component_for_path("tools/gimbal_control_core.py") == "gimbal-control-runtime"
+    assert release.component_for_path("tools/gimbal_control_start_guard.py") == "gimbal-control-runtime"
+    assert release.component_for_path("src/gimbalctl/control_rpc.py") == "gimbal-control-runtime"
+    assert release.component_for_path("tools/gimbal_control_api_facade.py") == "gimbal-api"
+    assert release.component_for_path("deploy/pan-tilt-gimbal-api.service.d/90-control-facade.conf") == "gimbal-api"
+    assert release.component_for_path("web/gimbal_panel.html") == "local-panel"
+    assert release.COMPONENTS["gimbal-control-runtime"]["supported"] is False
+    assert release.COMPONENTS["gimbal-api"]["supported"] is False
+    assert release.COMPONENTS["local-panel"]["supported"] is False
+
+
 def test_unknown_deploy_path_fails_closed():
     with pytest.raises(release.ReleaseError, match="Unmapped changed path"):
         release.component_for_path("deploy/unreviewed-helper.sh")
@@ -564,6 +577,34 @@ def test_migration_backup_inspector_hashes_regular_file_and_rejects_links(tmp_pa
         "kind": "file",
         "nlink": 2,
     }
+
+    release_id = "b" * 64
+    backup_root = str(tmp_path)
+    backup = f"{backup_root}/20260928T010203Z-{release_id[:12]}"
+    backup_path = Path(backup)
+    backup_path.mkdir()
+    linked_snapshot = backup_path / "config.txt"
+    linked_snapshot.write_bytes(b"boot config\n")
+    (backup_path / "config-hardlink.txt").hardlink_to(linked_snapshot)
+    def inspect_backup(path: Path, include_hash: bool):
+        if path == backup_path:
+            return {"kind": "directory"}
+        return release._inspect_migration_backup_path(path, include_hash)
+
+    full_snapshot = release._migration_backup_status(
+        backup,
+        {
+            "boot_config_before_sha256": hashlib.sha256(b"boot config\n").hexdigest(),
+            "cmdline_before_sha256": "2" * 64,
+            "boot_config_runtime_sha256": "3" * 64,
+            "cmdline_runtime_sha256": "4" * 64,
+        },
+        release_id,
+        inspect_backup,
+        backup_root=backup_root,
+    )
+    assert full_snapshot["passed"] is False
+    assert full_snapshot["checks"]["config.txt"] is False
 
     hardlink.unlink()
     inspected = release._inspect_migration_backup_path(source, True)

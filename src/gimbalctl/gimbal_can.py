@@ -787,6 +787,7 @@ class SlcanBus:
         speed_rpm: int,
         acceleration: int,
         counts: int,
+        write_timeout: float = 1.0,
     ) -> None:
         """Send one 0xF5 absolute target without waiting for its same-ID ACK.
 
@@ -804,7 +805,7 @@ class SlcanBus:
             counts=counts,
         )
         self._flush_input()
-        self.send(command)
+        self.send(command, timeout=write_timeout)
 
     def enable(
         self, node_id: int, *, enabled: bool = True, timeout: float = 1.0

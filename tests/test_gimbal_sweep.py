@@ -12,6 +12,8 @@ from gimbalctl.gimbal_sweep import (
     command_rpm_for_platform_velocity,
     fit_gyro_sine,
     make_sweep_plan,
+    platform_position_offset_to_encoder_counts,
+    position_speed_limit_for_cell,
     sine_position_and_velocity,
 )
 
@@ -71,6 +73,26 @@ def test_speed_conversion_uses_platform_to_motor_gear_ratio() -> None:
         command_rpm_for_platform_velocity(1.0, gear_reduction_ratio=0)
     with pytest.raises(ValueError, match="direction"):
         command_rpm_for_platform_velocity(1.0, motor_direction=0)
+
+
+def test_f5_position_conversion_preserves_signed_platform_angle_resolution() -> None:
+    assert platform_position_offset_to_encoder_counts(1.0) == 273
+    assert platform_position_offset_to_encoder_counts(-1.0) == -273
+    assert platform_position_offset_to_encoder_counts(90.0) == 24_576
+    assert platform_position_offset_to_encoder_counts(-90.0) == -24_576
+
+    with pytest.raises(ValueError, match="finite"):
+        platform_position_offset_to_encoder_counts(math.inf)
+
+
+def test_f5_speed_cap_covers_enveloped_sine_without_approaching_drive_limit() -> None:
+    slow = position_speed_limit_for_cell(SweepCell(5.0, 0.5, 50, 1))
+    fast = position_speed_limit_for_cell(SweepCell(30.0, 4.0, 500, 1))
+
+    assert slow == 7
+    assert fast == 236
+    assert slow > 5.0 * 0.5
+    assert fast < 1500
 
 
 def test_gyro_fit_recovers_tracking_gain_phase_and_residual() -> None:

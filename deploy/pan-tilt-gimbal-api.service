@@ -1,28 +1,38 @@
 [Unit]
-Description=SERVO42D gimbal and Pi camera control API
-Requires=pan-tilt-gimbal-gpio-safe-off.service
-After=network-online.target tailscaled.service pan-tilt-gimbal-gpio-safe-off.service dev-ttyACM0.device
+Description=Pan-Tilt Gimbal HTTP API facade
+Requires=pan-tilt-gimbal-control.service
+After=network-online.target tailscaled.service pan-tilt-gimbal-control.service
 Wants=network-online.target
-ConditionPathExists=/dev/serial/by-id/usb-Openlight_Labs_CANable2_b158aa7_github.com_normaldotcom_canable2.git_2064337C3630-if00
 StartLimitIntervalSec=60
 StartLimitBurst=5
 
 [Service]
 Type=simple
 User=chenliangyu
-SupplementaryGroups=dialout
-WorkingDirectory=/home/chenliangyu/pan-tilt-gimbal
-Environment=GIMBAL_CAN_CHANNEL=/dev/serial/by-id/usb-Openlight_Labs_CANable2_b158aa7_github.com_normaldotcom_canable2.git_2064337C3630-if00
-ExecStartPre=/usr/bin/test -s /home/chenliangyu/pan-tilt-gimbal/tools/gimbal_control_api.py
-ExecStartPre=/usr/bin/test -c /dev/serial/by-id/usb-Openlight_Labs_CANable2_b158aa7_github.com_normaldotcom_canable2.git_2064337C3630-if00
-ExecStart=/usr/bin/python3 /home/chenliangyu/pan-tilt-gimbal/tools/gimbal_control_api.py --host 100.99.30.38 --port 8765 --channel /dev/serial/by-id/usb-Openlight_Labs_CANable2_b158aa7_github.com_normaldotcom_canable2.git_2064337C3630-if00
+WorkingDirectory=/home/chenliangyu/pan-tilt-gimbal/current
+Environment=PYTHONUNBUFFERED=1
+Environment=GIMBAL_CONTROL_RPC_SOCKET=/run/pan-tilt-gimbal-control/control.sock
+EnvironmentFile=-/etc/pan-tilt-gimbal/control-facade-release.env
+ExecStartPre=/usr/bin/test -s /home/chenliangyu/pan-tilt-gimbal/current/tools/gimbal_control_api_facade.py
+ExecStart=/usr/bin/python3 /home/chenliangyu/pan-tilt-gimbal/current/tools/gimbal_control_api_facade.py --host 100.99.30.38 --port 8765 --socket /run/pan-tilt-gimbal-control/control.sock
 Restart=on-failure
 RestartSec=3
 TimeoutStartSec=15
-# The API remains an ordinary user process. It needs to invoke only the
-# already-authorized systemctl action for pan-tilt-gimbal-camera.service; keeping
-# NoNewPrivileges here would make that explicit operator authorization inert.
+TimeoutStopSec=20
 PrivateTmp=true
+PrivateDevices=yes
+DevicePolicy=closed
+ProtectSystem=strict
+ProtectHome=read-only
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+ProtectClock=true
+RestrictSUIDSGID=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+UMask=0027
 
 [Install]
 WantedBy=multi-user.target

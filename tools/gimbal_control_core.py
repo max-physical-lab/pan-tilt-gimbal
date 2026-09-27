@@ -1,0 +1,271 @@
+#!/usr/bin/env python3
+"""Single-owner CAN control process for the Pan-Tilt Gimbal."""
+
+from __future__ import annotations
+
+import argparse
+from http import HTTPStatus
+import json
+import os
+from pathlib import Path
+import signal
+import stat
+import sys
+import threading
+import time
+from typing import Any
+
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
+sys.path.insert(0, str(ROOT / "tools"))
+
+from gimbalctl.control_rpc import RpcReply, UnixJsonRpcServer  # noqa: E402
+from gimbalctl.release_identity import runtime_release_identity  # noqa: E402
+import gimbal_control_api as api  # noqa: E402
+
+
+HANDOFF_TOKEN = b"preflighted-one-time-control-owner-handoff-v1\n"
+RPC_SOCKET_DEFAULT = Path("/run/pan-tilt-gimbal-control/control.sock")
+
+
+def _required_int(payload: dict[str, Any], key: str) -> int:
+    value = payload.get(key)
+    if isinstance(value, bool):
+        raise ValueError(f"{key} must be an integer")
+    try:
+        result = int(value)
+    except (TypeError, ValueError) as error:
+        raise ValueError(f"{key} must be an integer") from error
+    return result
+
+
+def _required_bool(payload: dict[str, Any], key: str) -> bool:
+    value = payload.get(key)
+    if not isinstance(value, bool):
+        raise ValueError(f"{key} must be a JSON boolean")
+    return value
+
+
+def _read_systemd_credential(credential_path: Path | None, label: str) -> bytes | None:
+    if credential_path is None:
+        return None
+    try:
+        path_info = os.lstat(credential_path)
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(path_info.st_mode) or path_info.st_mode & 0o222:
+        raise RuntimeError(f"{label} credential must be a read-only regular file")
+    parent_info = os.stat(credential_path.parent)
+    if not stat.S_ISDIR(parent_info.st_mode) or parent_info.st_mode & 0o022:
+        raise RuntimeError(f"{label} credential directory must not be group/world writable")
+
+    flags = os.O_RDONLY | os.O_CLOEXEC | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        descriptor = os.open(credential_path, flags)
+    except OSError as error:
+        raise RuntimeError(f"cannot safely open {label} credential: {error}") from error
+    try:
+        info = os.fstat(descriptor)
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_mode & 0o222
+            or info.st_dev != path_info.st_dev
+            or info.st_ino != path_info.st_ino
+            or info.st_size > 256
+        ):
+            raise RuntimeError(f"{label} credential changed or has unsafe metadata")
+        credential = os.read(descriptor, 257)
+        return credential
+    finally:
+        os.close(descriptor)
+
+
+def consume_control_handoff(
+    credential_path: Path | None,
+    required_path: Path | None = None,
+) -> bool:
+    """Validate a restart-persistent, one-time no-actuation handoff mode.
+
+    The separate required credential prevents a missing token during systemd
+    restart from silently falling back to ordinary safe-start commands.
+    """
+    required_value = _read_systemd_credential(required_path, "handoff requirement")
+    handoff_value = _read_systemd_credential(credential_path, "control handoff")
+    if required_value in (None, b"disabled\n"):
+        if handoff_value not in (None, b"disabled\n"):
+            raise RuntimeError("control handoff token exists without an enabled handoff requirement")
+        return False
+    if required_value != b"enabled\n":
+        raise RuntimeError("handoff requirement credential contents are invalid")
+    if handoff_value != HANDOFF_TOKEN:
+        raise RuntimeError("required control handoff token is missing or invalid")
+    return True
+
+
+class ControlOperations:
+    """Translate the RPC allowlist into the existing, safety-gated control methods."""
+
+    def __init__(self, state: Any, runtime_identity: dict[str, Any]) -> None:
+        self.state = state
+        self.runtime_identity = dict(runtime_identity)
+
+    def __call__(self, operation: str, payload: dict[str, Any], request_id: str) -> RpcReply:
+        try:
+            status, body = self._dispatch(operation, payload, request_id)
+            return RpcReply(int(status), body)
+        except (KeyError, TypeError, ValueError, api.GimbalCanError, api.GpioError, OSError, api.SweepRuntimeError) as error:
+            return RpcReply(
+                int(HTTPStatus.BAD_REQUEST),
+                {"status": "error", "error": type(error).__name__, "message": str(error)},
+            )
+
+    def _dispatch(
+        self,
+        operation: str,
+        payload: dict[str, Any],
+        request_id: str,
+    ) -> tuple[HTTPStatus, dict[str, Any]]:
+        state = self.state
+        if operation == "health.snapshot":
+            return HTTPStatus.OK, {
+                **state.status_snapshot(),
+                "control_owner_instance_id": self.runtime_identity.get("process_instance_id"),
+                "control_owner_time_unix_ms": time.time_ns() // 1_000_000,
+            }
+        if operation == "health.refresh":
+            state.request_status_refresh()
+            return HTTPStatus.OK, state.status_snapshot()
+        if operation == "events.snapshot":
+            limit = _required_int(payload, "limit") if "limit" in payload else api.EVENT_STATUS_LIMIT
+            return HTTPStatus.OK, {"status": "ok", **state.events_snapshot(limit)}
+        if operation == "motion_trace.snapshot":
+            limit = _required_int(payload, "limit") if "limit" in payload else 512
+            node_id = _required_int(payload, "axis") if payload.get("axis") is not None else None
+            return HTTPStatus.OK, {"status": "ok", **state.motion_trace_snapshot(limit=limit, node_id=node_id)}
+        if operation == "experiment.snapshot":
+            return HTTPStatus.OK, {"status": "ok", "experiment": state.experiment_runtime.snapshot()}
+        if operation == "release.snapshot":
+            return HTTPStatus.OK, {"status": "ok", "release": self.runtime_identity}
+        if operation == "experiment.start":
+            seed = _required_int(payload, "seed") if "seed" in payload else None
+            with state._motor_command_gate:
+                result = state.experiment_runtime.start(seed)
+            state.request_status_refresh()
+            return HTTPStatus.OK, result
+        if operation == "experiment.cancel":
+            with state._motor_command_gate:
+                result = state.experiment_runtime.cancel()
+            state.request_status_refresh()
+            return HTTPStatus.OK, result
+
+        if operation == "motor.speed":
+            node_id = _required_int(payload, "node_id")
+            speed_rpm = _required_int(payload, "speed_rpm")
+            client = payload.get("client")
+            client_name = client[:128] if isinstance(client, str) else None
+
+            def command() -> dict[str, Any]:
+                return state.set_speed(node_id, speed_rpm, request_id=request_id, client=client_name)
+
+            status, result = state.dispatch_motor_command(
+                "/api/motor/speed", node_id, command, speed_rpm=speed_rpm
+            )
+            return status, result
+        if operation == "motor.speed_heartbeat":
+            node_id = _required_int(payload, "node_id")
+            speed_rpm = _required_int(payload, "speed_rpm")
+            generation = _required_int(payload, "lease_generation")
+
+            def heartbeat() -> dict[str, Any]:
+                return state.renew_speed_lease(node_id, speed_rpm, generation)
+
+            status, result = state.dispatch_motor_command(
+                "/api/motor/speed/heartbeat", node_id, heartbeat
+            )
+            return status, result
+        if operation in {"motor.stop", "motor.zero", "motor.enable"}:
+            node_id = _required_int(payload, "node_id")
+            if operation == "motor.stop":
+                path = "/api/motor/stop"
+
+                def action() -> dict[str, Any]:
+                    return state.stop(node_id)
+
+            elif operation == "motor.zero":
+                path = "/api/motor/zero"
+
+                def action() -> dict[str, Any]:
+                    return state.zero(node_id)
+
+            else:
+                path = "/api/motor/enable"
+                enabled = _required_bool(payload, "enabled")
+
+                def action() -> dict[str, Any]:
+                    return state.set_can_enable(node_id, enabled)
+
+            status, result = state.dispatch_motor_command(path, node_id, action)
+            if status not in {HTTPStatus.CONFLICT, HTTPStatus.ACCEPTED}:
+                state.request_status_refresh()
+            return status, result
+        if operation == "motor.power":
+            enabled = _required_bool(payload, "enabled")
+            confirmed = _required_bool(payload, api.MANUAL_POWER_CUT_CONFIRMATION_FIELD) if not enabled else False
+            result = state.set_motor_power(enabled, manual_confirmation=confirmed)
+            state.request_status_refresh()
+            return HTTPStatus.OK, result
+        raise ValueError(f"unsupported control operation: {operation}")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--channel", default=os.environ.get("GIMBAL_CAN_CHANNEL"))
+    parser.add_argument("--socket", type=Path, default=Path(os.environ.get("GIMBAL_CONTROL_RPC_SOCKET", str(RPC_SOCKET_DEFAULT))))
+    credential_directory = os.environ.get("CREDENTIALS_DIRECTORY")
+    default_credential = Path(credential_directory) / "control-owner-handoff" if credential_directory else None
+    default_required_credential = (
+        Path(credential_directory) / "control-owner-handoff-required"
+        if credential_directory
+        else None
+    )
+    parser.add_argument("--handoff-credential", type=Path, default=default_credential)
+    parser.add_argument("--handoff-required-credential", type=Path, default=default_required_credential)
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    package_files = sorted((ROOT / "src" / "gimbalctl").glob("*.py"))
+    runtime_identity = runtime_release_identity(
+        Path(__file__),
+        component="gimbal-control-core",
+        artifact_paths=[Path(api.__file__), *package_files, Path(__file__).with_name("gimbal_control_start_guard.py")],
+    )
+    handoff = consume_control_handoff(args.handoff_credential, args.handoff_required_credential)
+    state = api.ApiState(channel=args.channel, safe_start=not handoff)
+    operations = ControlOperations(state, runtime_identity)
+    server = UnixJsonRpcServer(args.socket, operations, runtime_identity=runtime_identity)
+    stop_requested = threading.Event()
+
+    def request_shutdown(_signum: int, _frame: object) -> None:
+        if not stop_requested.is_set():
+            stop_requested.set()
+            threading.Thread(target=server.shutdown, name="control-rpc-shutdown", daemon=True).start()
+
+    signal.signal(signal.SIGTERM, request_shutdown)
+    signal.signal(signal.SIGINT, request_shutdown)
+    print(
+        "Pan-Tilt Gimbal control core listening on "
+        f"{args.socket} handoff={handoff} runtime={json.dumps(runtime_identity, sort_keys=True, separators=(',', ':'))}",
+        flush=True,
+    )
+    try:
+        server.serve_forever()
+    finally:
+        state.close()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

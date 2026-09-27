@@ -49,6 +49,7 @@ from gimbalctl.axis_calibration import (  # noqa: E402
 from gimbalctl.gpio import GpioError, GpioState, PinctrlLine  # noqa: E402
 from gimbalctl.gimbal_sweep_runtime import (  # noqa: E402
     EXPERIMENT_SPEED_LEASE_SECONDS,
+    F5_ACCELERATION,
     F6_ACCELERATION,
     SineSweepRuntime,
     SweepRuntimeError,
@@ -393,6 +394,9 @@ def _read_imu_observer_status(
         "status_age_seconds": round(status_age, 3),
         "sample_age_seconds": sample_age,
         "baseline_valid": source.get("baseline_valid") is True,
+        "runtime_release": source.get("runtime_release")
+        if isinstance(source.get("runtime_release"), dict)
+        else None,
         "yaw_reference_confidence": source.get("yaw_reference_confidence"),
         "latest_classification": source.get("latest_classification"),
         "latest": latest,
@@ -401,7 +405,7 @@ def _read_imu_observer_status(
 
 
 class ApiState:
-    def __init__(self, *, channel: str | None = None) -> None:
+    def __init__(self, *, channel: str | None = None, safe_start: bool = True) -> None:
         self.channel = channel
         self.io_lock = threading.Lock()
         self._bus: SlcanBus | None = None
@@ -443,7 +447,10 @@ class ApiState:
         self._event_history: deque[dict[str, Any]] = deque(maxlen=EVENT_HISTORY_LIMIT)
         self._last_power_transition: dict[str, Any] | None = None
         self._event_journal_path = Path(
-            os.environ.get("Pan-Tilt Gimbal_EVENT_JOURNAL", str(EVENT_JOURNAL_PATH))
+            os.environ.get(
+                "GIMBAL_EVENT_JOURNAL",
+                os.environ.get("Pan-Tilt Gimbal_EVENT_JOURNAL", str(EVENT_JOURNAL_PATH)),
+            )
         )
         self._load_persistent_events()
         self._status_lock = threading.Lock()
@@ -458,14 +465,17 @@ class ApiState:
         self._motor_command_gate = threading.RLock()
         self._experiment_lock = threading.RLock()
         self._experiment_session_id: str | None = None
+        self._experiment_motion_mode: str | None = None
         self.experiment_runtime = SineSweepRuntime(
             experiment_root=EXPERIMENT_DATA_ROOT,
             preflight=self._experiment_preflight,
             monitor=self._experiment_monitor,
             read_encoder=self._experiment_read_encoder,
             send_speed=self._experiment_send_speed,
+            send_position=self._experiment_send_position,
             renew_lease=self._experiment_renew_lease,
             set_active=self._experiment_set_active,
+            relax_after_use=self._experiment_relax_after_use,
             imu_capture=self._experiment_imu_capture,
         )
         self._status_payload = self._initial_status()
@@ -499,7 +509,15 @@ class ApiState:
         )
         # Startup recovery can publish a stop-tail trace; initialize its
         # synchronization primitives and worker handles before invoking it.
-        self._safe_stop_on_start()
+        if safe_start:
+            self._safe_stop_on_start()
+        else:
+            self._record_event(
+                "control_owner_handoff_started",
+                source="startup_guard",
+                reason="preflighted_one_time_handoff_without_motor_commands",
+                details={"gpio17_changed": False, "can_command_sent": False},
+            )
         self._safety_thread.start()
         self._motion_trace_thread.start()
         self._status_thread.start()
@@ -515,6 +533,7 @@ class ApiState:
         with self._motor_command_gate, self._experiment_lock:
             if session_id is None:
                 self._experiment_session_id = None
+                self._experiment_motion_mode = None
                 with self._speed_generation_lock:
                     self._speed_lease_until[1] = 0.0
                     self._speed_lease_speed[1] = 0
@@ -526,6 +545,72 @@ class ApiState:
                 raise SweepRuntimeError("another Pan experiment already owns the CAN control channel")
             self._experiment_session_id = session_id
             self._control_priority.set()
+
+    def _experiment_relax_after_use(
+        self,
+        session_id: str,
+        stop_result: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Release Pan holding torque only after a confirmed stop; never cut GPIO17."""
+        with self._motor_command_gate, self._experiment_lock:
+            self._assert_experiment_owner(session_id)
+            gpio_before = self.motor_power.read()
+            if stop_result.get("confirmed") is not True:
+                return {
+                    "state": "skipped",
+                    "reason": "stop_not_confirmed",
+                    "can_enabled": None,
+                    "gpio17_enabled": gpio_before.logical_on,
+                    "gpio17_changed": False,
+                    "physical_power_cut": False,
+                }
+            if not gpio_before.logical_on:
+                result = {
+                    "state": "unconfirmed",
+                    "reason": "motor_power_was_already_off",
+                    "can_enabled": None,
+                    "gpio17_enabled": False,
+                    "gpio17_changed": False,
+                    "physical_power_cut": False,
+                }
+                self._record_event(
+                    "pan_relax_after_experiment_unconfirmed",
+                    source="experiment_runner",
+                    reason="gpio17_not_on_before_relaxation",
+                    details={"stop": stop_result, **result},
+                    gpio=gpio_before,
+                )
+                return result
+
+            can_result = self.set_can_enable(1, False)
+            gpio_after = self.motor_power.read()
+            relaxed = (
+                can_result.get("status") == "ok"
+                and can_result.get("enabled") is False
+                and gpio_after.logical_on is True
+            )
+            result = {
+                "state": "relaxed" if relaxed else "unconfirmed",
+                "reason": "experiment_terminal_stop_verified",
+                "can_enabled": can_result.get("enabled"),
+                "can_result": can_result,
+                "gpio17_enabled": gpio_after.logical_on,
+                "gpio17_changed": False,
+                "physical_power_cut": False,
+                "stop_verification": {
+                    "confirmed": stop_result.get("confirmed"),
+                    "speed_readback_rpm": stop_result.get("speed_readback_rpm"),
+                    "stable_delta_counts": stop_result.get("stable_delta_counts"),
+                },
+            }
+            self._record_event(
+                "pan_relaxed_after_experiment" if relaxed else "pan_relax_after_experiment_unconfirmed",
+                source="experiment_runner",
+                reason="experiment_terminal_stop_verified",
+                details=result,
+                gpio=gpio_after,
+            )
+            return result
 
     def dispatch_motor_command(
         self,
@@ -672,6 +757,8 @@ class ApiState:
             raise ValueError("experiment acceleration must be an integer from 1 to 255")
         if not self.motor_power.read().logical_on:
             raise SweepRuntimeError("GPIO17 motor power went off during the experiment")
+        with self._experiment_lock:
+            self._experiment_motion_mode = "speed"
         if not self.io_lock.acquire(timeout=EXPERIMENT_IO_LOCK_TIMEOUT):
             raise TimeoutError("CAN control channel busy for more than 20 ms")
         started_ns = time.monotonic_ns()
@@ -695,6 +782,52 @@ class ApiState:
         finally:
             self.io_lock.release()
 
+    def _experiment_send_position(
+        self,
+        session_id: str,
+        coordinate_counts: int,
+        speed_rpm: int,
+        acceleration: int,
+    ) -> dict[str, Any]:
+        self._assert_experiment_owner(session_id)
+        if isinstance(coordinate_counts, bool) or not isinstance(coordinate_counts, int):
+            raise ValueError("experiment position must be an integer encoder coordinate")
+        if not -(1 << 23) < coordinate_counts < (1 << 23):
+            raise ValueError("experiment position is outside the signed 24-bit F5 range")
+        if isinstance(speed_rpm, bool) or not isinstance(speed_rpm, int) or not 0 <= speed_rpm <= MAX_SPEED_RPM:
+            raise ValueError(f"F5 speed limit must be an integer from 0 to {MAX_SPEED_RPM} RPM")
+        if isinstance(acceleration, bool) or not isinstance(acceleration, int) or not 1 <= acceleration <= 255:
+            raise ValueError("F5 acceleration must be an integer from 1 to 255")
+        if not self.motor_power.read().logical_on:
+            raise SweepRuntimeError("GPIO17 motor power went off during the experiment")
+        with self._experiment_lock:
+            self._experiment_motion_mode = "position"
+        if not self.io_lock.acquire(timeout=EXPERIMENT_IO_LOCK_TIMEOUT):
+            raise TimeoutError("CAN control channel busy for more than 20 ms")
+        started_ns = time.monotonic_ns()
+        try:
+            self._assert_experiment_owner(session_id)
+            if not self.motor_power.read().logical_on:
+                raise SweepRuntimeError("GPIO17 motor power went off during the experiment")
+            with self.bus_session() as bus:
+                bus.send_absolute_position(
+                    1,
+                    speed_rpm=speed_rpm,
+                    acceleration=acceleration,
+                    counts=coordinate_counts,
+                    write_timeout=EXPERIMENT_CAN_WRITE_TIMEOUT,
+                )
+            self._mark_can_success()
+            return {
+                "write_done_monotonic_ns": time.monotonic_ns(),
+                "write_duration_ms": (time.monotonic_ns() - started_ns) / 1e6,
+            }
+        except (GimbalCanError, OSError, TimeoutError) as exc:
+            self._mark_can_failure(f"{type(exc).__name__}: {exc}")
+            raise
+        finally:
+            self.io_lock.release()
+
     def _experiment_renew_lease(self, session_id: str, speed_rpm: int | None) -> None:
         self._assert_experiment_owner(session_id)
         now = time.monotonic()
@@ -702,7 +835,7 @@ class ApiState:
             self._speed_last_command_at[1] = now
             self._speed_lease_speed[1] = int(speed_rpm or 0)
             self._speed_lease_until[1] = (
-                now + EXPERIMENT_SPEED_LEASE_SECONDS if speed_rpm is not None else 0.0
+                now + EXPERIMENT_SPEED_LEASE_SECONDS if speed_rpm else 0.0
             )
             self._motion_sample_until[1] = 0.0
 
@@ -1559,18 +1692,33 @@ class ApiState:
         else:
             with experiment_lock:
                 experiment_active = bool(getattr(self, "_experiment_session_id", None))
+        if experiment_lock is None:
+            experiment_motion_mode = getattr(self, "_experiment_motion_mode", None)
+        else:
+            with experiment_lock:
+                experiment_motion_mode = getattr(self, "_experiment_motion_mode", None)
+        position_experiment_active = experiment_active and experiment_motion_mode == "position"
         stop_acceleration = F6_ACCELERATION if experiment_active and 1 in node_ids else SPEED_ACCELERATION
         for attempt in range(1, STOP_VERIFY_ATTEMPTS + 1):
             try:
                 with self.io_lock:
                     with self.bus_session() as bus:
                         for node_id in node_ids:
-                            bus.send_speed(
-                                node_id,
-                                speed_rpm=0,
-                                clockwise=False,
-                                acceleration=stop_acceleration,
-                            )
+                            if position_experiment_active and node_id == 1:
+                                bus.send_absolute_position(
+                                    node_id,
+                                    speed_rpm=0,
+                                    acceleration=F5_ACCELERATION,
+                                    counts=0,
+                                    write_timeout=EXPERIMENT_CAN_WRITE_TIMEOUT,
+                                )
+                            else:
+                                bus.send_speed(
+                                    node_id,
+                                    speed_rpm=0,
+                                    clockwise=False,
+                                    acceleration=stop_acceleration,
+                                )
                         readbacks = {
                             node_id: self._read_speed_with_retries(bus, node_id)[0]
                             for node_id in node_ids
@@ -2484,6 +2632,25 @@ class ApiState:
                             acceleration=SPEED_ACCELERATION,
                         )
                         stop_readback, _ = self._read_speed_with_retries(bus, node_id)
+                        if abs(int(stop_readback.rpm)) > 1:
+                            self._record_event(
+                                "can_disable_blocked_motion",
+                                source="command_guard",
+                                reason="can_release_requires_verified_near_zero_speed",
+                                details={
+                                    "node_id": node_id,
+                                    "stop_readback_rpm": int(stop_readback.rpm),
+                                    "motor_power_cut": False,
+                                },
+                            )
+                            return {
+                                "status": "blocked",
+                                "node_id": node_id,
+                                "enabled": self._can_enabled_cache.get(node_id),
+                                "stop_readback_rpm": int(stop_readback.rpm),
+                                "reason": "motor_is_still_moving",
+                                "recovery": "keep_can_enabled_and_retry_after_verified_stop",
+                            }
                     ack_statuses = bus.enable(node_id, enabled=enabled, timeout=CAN_COMMAND_TIMEOUT)
                     readback = bus.read_enable(node_id, timeout=CAN_STATUS_TIMEOUT)
                 except (GimbalCanError, OSError) as exc:

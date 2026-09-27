@@ -43,8 +43,15 @@ def _runtime(
         monitor=lambda: dict(status),
         read_encoder=lambda _session_id: pytest.fail("preflight failure must not read encoder"),
         send_speed=lambda session_id, rpm, accel: sent.append((session_id, rpm, accel)) or {},
+        send_position=lambda *_args: {},
         renew_lease=lambda _session_id, _speed: None,
         set_active=owner,
+        relax_after_use=lambda _session_id, _stop: {
+            "state": "relaxed",
+            "can_enabled": False,
+            "gpio17_enabled": True,
+            "gpio17_changed": False,
+        },
         imu_capture=lambda *_args: pytest.fail("preflight failure must not start IMU capture"),
     )
     return runtime, sent, active
@@ -77,6 +84,125 @@ def test_runtime_archives_preflight_failure_without_sending_motor_commands(tmp_p
     assert manifest == hashlib.sha256((session_dir / "session-final.json").read_bytes()).hexdigest()
 
 
+def test_invalid_imu_fit_is_archived_without_aborting_matrix_and_terminal_run_relaxes_can(
+    tmp_path: Path,
+) -> None:
+    runtime, _sent, _active = _runtime(tmp_path)
+    session_dir = tmp_path / "session"
+    session_dir.mkdir()
+    runtime._session_dir = session_dir
+    runtime._session_id = "session-invalid-fit"
+    runtime._seed = 17
+    runtime._planned_count = 2
+    runtime._check_preflight = lambda **_kwargs: {
+        "motor_power_enabled": True,
+        "pan_online": True,
+        "pan_can_enabled": True,
+        "pan_speed_rpm": 0,
+        "pan_zero_relative_platform_degrees": 0.0,
+    }
+    runtime._calibrate_sensor_axis = lambda *_args: {}
+    runtime._verify_f5_coordinate_reference = lambda *_args: setattr(
+        runtime, "_last_stop_result", {"confirmed": True, "speed_readback_rpm": 0, "stable_delta_counts": 0}
+    )
+    results = iter(("invalid_imu_fit", "valid"))
+    run_calls: list[str] = []
+
+    def run_cell(**kwargs: object) -> dict[str, object]:
+        run_calls.append(str(kwargs["row"]["run_id"]))
+        runtime._last_stop_result = {
+            "confirmed": True,
+            "speed_readback_rpm": 0,
+            "stable_delta_counts": 0,
+        }
+        return {"outcome": next(results), "error": "low IMU signal"}
+
+    runtime._run_cell = run_cell
+    relax_calls: list[tuple[str, dict[str, object]]] = []
+
+    def relax(session_id: str, stop: dict[str, object]) -> dict[str, object]:
+        relax_calls.append((session_id, stop))
+        return {
+            "state": "relaxed",
+            "can_enabled": False,
+            "gpio17_enabled": True,
+            "gpio17_changed": False,
+        }
+
+    runtime.relax_after_use = relax
+    rows = [
+        {
+            "index": index,
+            "run_id": f"run-{index}",
+            "amplitude_deg": 5.0,
+            "omega_rad_s": 0.5,
+            "update_rate_hz": 50,
+            "repeat": index,
+        }
+        for index in (1, 2)
+    ]
+
+    runtime._run_session(rows)
+
+    final = runtime.snapshot()
+    assert final["state"] == "completed"
+    assert final["finished_runs"] == 2
+    assert final["valid_runs"] == 1
+    assert final["invalid_runs"] == 1
+    assert final["failed_runs"] == 0
+    assert run_calls == ["run-1", "run-2"]
+    assert len(relax_calls) == 1
+    assert relax_calls[0][0] == "session-invalid-fit"
+    archive = json.loads((session_dir / "session-final.json").read_text())
+    assert archive["invalid_runs"] == 1
+    assert archive["post_use_release"]["state"] == "relaxed"
+
+
+def test_runtime_does_not_relax_can_when_stop_is_unconfirmed(tmp_path: Path) -> None:
+    runtime, _sent, _active = _runtime(tmp_path)
+    session_dir = tmp_path / "session"
+    session_dir.mkdir()
+    runtime._session_dir = session_dir
+    runtime._session_id = "session-stop-uncertain"
+    runtime._seed = 18
+    runtime._planned_count = 1
+    runtime._check_preflight = lambda **_kwargs: {
+        "motor_power_enabled": True,
+        "pan_online": True,
+        "pan_can_enabled": True,
+        "pan_speed_rpm": 0,
+        "pan_zero_relative_platform_degrees": 0.0,
+    }
+    runtime._calibrate_sensor_axis = lambda *_args: {}
+    runtime._verify_f5_coordinate_reference = lambda *_args: setattr(
+        runtime, "_last_stop_result", {"confirmed": True}
+    )
+    runtime._run_cell = lambda **_kwargs: (
+        setattr(runtime, "_last_stop_result", {"confirmed": False})
+        or {"outcome": "failed", "error": "stop was not confirmed"}
+    )
+    relax_calls: list[str] = []
+    runtime.relax_after_use = lambda session_id, _stop: relax_calls.append(session_id) or {}
+
+    runtime._run_session(
+        [{
+            "index": 1,
+            "run_id": "run-stop-uncertain",
+            "amplitude_deg": 5.0,
+            "omega_rad_s": 0.5,
+            "update_rate_hz": 50,
+            "repeat": 1,
+        }]
+    )
+
+    final = runtime.snapshot()
+    assert final["state"] == "failed"
+    assert relax_calls == []
+    assert final["post_use_release"]["state"] == "skipped"
+    archive = json.loads((session_dir / "session-final.json").read_text())
+    assert archive["post_use_release"]["reason"] == "no_confirmed_stop"
+
+
 def test_runtime_exception_is_counted_and_archived_as_failed_run(tmp_path: Path) -> None:
     runtime, _sent, _active = _runtime(tmp_path)
     session_dir = tmp_path / "session"
@@ -89,6 +215,7 @@ def test_runtime_exception_is_counted_and_archived_as_failed_run(tmp_path: Path)
     runtime._planned_count = 1
     runtime._check_preflight = lambda **_kwargs: {"motor_power_enabled": True}
     runtime._calibrate_sensor_axis = lambda *_args: {}
+    runtime._verify_f5_coordinate_reference = lambda *_args: None
     def fail_after_partial_capture(**kwargs: object) -> None:
         run_dir = Path(str(kwargs["session_dir"])) / "runs" / f"001-{run_id}"
         run_dir.mkdir(parents=True)
@@ -427,3 +554,71 @@ def test_pilot_speed_lease_is_renewed_throughout_pulse(tmp_path: Path, monkeypat
     assert sent == [("session-test", 2, sweep_runtime.F6_ACCELERATION)]
     assert len(renewals) >= 4
     assert set(renewals) == {2}
+
+
+def test_f5_position_pilot_renews_short_lease_while_waiting_for_encoder(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import time
+
+    import gimbalctl.gimbal_sweep_runtime as sweep_runtime
+
+    runtime, _sent, _active = _runtime(tmp_path)
+    monkeypatch.setattr(sweep_runtime, "PILOT_LEASE_RENEW_INTERVAL_SECONDS", 0.01)
+    session_dir = tmp_path / "session"
+    session_dir.mkdir()
+    (session_dir / "pilot").mkdir()
+    runtime._session_dir = session_dir
+    current = {"counts": 0}
+    renewals: list[tuple[int | None, float]] = []
+    position_commands: list[tuple[int, int]] = []
+
+    def read_encoder(_session_id: str) -> dict[str, int | float]:
+        # Model the real CAN encoder read, which takes tens of milliseconds.
+        time.sleep(0.015)
+        counts = current["counts"]
+        return {
+            "coordinate_counts": counts,
+            "zero_relative_platform_degrees": counts * 360.0 / (16_384 * 6),
+            "speed_rpm": 0,
+        }
+
+    def send_position(_session_id: str, counts: int, speed_rpm: int, _acceleration: int) -> dict[str, int]:
+        current["counts"] = counts
+        position_commands.append((counts, speed_rpm))
+        return {"write_done_monotonic_ns": time.monotonic_ns()}
+
+    runtime.read_encoder = read_encoder
+    runtime.send_position = send_position
+    runtime.renew_lease = lambda _session_id, speed: renewals.append((speed, time.monotonic()))
+    runtime._capture = lambda action, run_id, _session_id, _metadata: {
+        "state": "capturing" if action == "start" else "complete",
+        "run_id": run_id,
+        "path": str(tmp_path / "observer.jsonl"),
+        "status_monotonic": time.monotonic(),
+    }
+    runtime._stop_and_verify = lambda _session_id, *, motion_mode: {
+        "confirmed": True,
+        "attempts": 1,
+        "stable_delta_counts": 0,
+        "encoder_final": read_encoder(_session_id),
+    }
+    monkeypatch.setattr(
+        sweep_runtime,
+        "_archive_capture",
+        lambda _source, destination, _capture_end: {
+            "path": str(destination),
+            "bytes": 0,
+            "sha256": "0" * 64,
+        },
+    )
+
+    runtime._verify_f5_coordinate_reference(session_dir, "session-test")
+
+    assert position_commands == [(0, 1), (410, 5), (0, 5)]
+    assert sum(speed == 1 for speed, _when in renewals) >= 2
+    assert sum(speed == 5 for speed, _when in renewals) >= 4
+    active_renewals = [when for speed, when in renewals if speed is not None]
+    assert max(right - left for left, right in zip(active_renewals, active_renewals[1:])) < 0.1
+    pilot = json.loads((session_dir / "pilot" / "f5-position-pilot.json").read_text())
+    assert pilot["state"] == "passed"

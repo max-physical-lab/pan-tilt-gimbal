@@ -1,0 +1,414 @@
+from __future__ import annotations
+
+import importlib.util
+import hashlib
+import json
+from contextlib import contextmanager
+from http import HTTPStatus
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+import sys
+import tempfile
+import threading
+import time
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
+
+import pytest
+
+from gimbalctl.control_rpc import (
+    ControlRpcNotSent,
+    ControlRpcOutcomeUnknown,
+    ControlRpcTimeout,
+    RpcReply,
+    UnixJsonRpcClient,
+    UnixJsonRpcServer,
+)
+
+
+TEST_OWNER_ID = "d" * 32
+
+
+def control_key(value: str) -> str:
+    timestamp_ms = time.time_ns() // 1_000_000
+    timestamp = ""
+    digits = "0123456789abcdefghijklmnopqrstuvwxyz"
+    while timestamp_ms:
+        timestamp_ms, remainder = divmod(timestamp_ms, 36)
+        timestamp = digits[remainder] + timestamp
+    nonce = hashlib.sha256(value.encode()).hexdigest()[:32]
+    return f"{TEST_OWNER_ID}.{timestamp}.{nonce}"
+
+
+FACADE_PATH = Path(__file__).parents[1] / "tools" / "gimbal_control_api_facade.py"
+SPEC = importlib.util.spec_from_file_location("gimbal_control_api_facade_test", FACADE_PATH)
+assert SPEC is not None and SPEC.loader is not None
+facade_module = importlib.util.module_from_spec(SPEC)
+sys.modules[SPEC.name] = facade_module
+SPEC.loader.exec_module(facade_module)
+
+
+@contextmanager
+def running_rpc_server(handler):
+    # The OS temp root keeps the Unix socket path below AF_UNIX limits.
+    run_dir = Path(tempfile.mkdtemp(prefix="g-rpc-", dir="/tmp"))
+    run_dir.chmod(0o750)
+    socket_path = run_dir / "control.sock"
+    server = UnixJsonRpcServer(
+        socket_path,
+        handler,
+        runtime_identity={"process_instance_id": TEST_OWNER_ID},
+    )
+    errors = []
+
+    def serve():
+        try:
+            server.serve_forever()
+        except BaseException as error:  # surfaced in the main test thread below
+            errors.append(error)
+
+    try:
+        thread = threading.Thread(target=serve, daemon=True)
+        thread.start()
+        deadline = time.monotonic() + 2
+        while not socket_path.exists() and not errors and time.monotonic() < deadline:
+            time.sleep(0.005)
+        assert socket_path.exists(), f"RPC socket did not start: {errors}"
+        yield socket_path
+    finally:
+        server.shutdown()
+        thread.join(timeout=2)
+        assert not thread.is_alive()
+        run_dir.rmdir()
+
+
+class FakeRpcClient:
+    def __init__(self, response=None, error=None):
+        self.response = response or {
+            "http_status": 200,
+            "body": {"status": "ok", "axes": [], "motor_power": {"enabled": True}},
+            "runtime": {"release_id": "core-release"},
+        }
+        self.error = error
+        self.calls = []
+
+    def call(self, operation, payload, *, request_id):
+        self.calls.append((operation, payload, request_id))
+        if self.error:
+            raise self.error
+        return self.response
+
+
+def test_status_route_keeps_public_shape_and_adds_camera_without_recording(monkeypatch) -> None:
+    client = FakeRpcClient({
+        "http_status": 200,
+        "body": {"status": "ok", "axes": [], "motor_power": {"enabled": True}, "control_owner_instance_id": TEST_OWNER_ID},
+        "runtime": {"process_instance_id": TEST_OWNER_ID},
+    })
+    monkeypatch.setattr(facade_module.api, "camera_status", lambda: {"enabled": False, "state": "inactive"})
+    facade = facade_module.GimbalFacade(client, {"release_id": "api-release"})
+
+    reply = facade.get("/api/status", {}, "status-req-001")
+
+    assert reply.status == HTTPStatus.OK
+    assert reply.body["status"] == "ok"
+    assert reply.body["gimbal"]["camera"]["state"] == "inactive"
+    assert reply.body["gimbal"]["control_owner_instance_id"] == TEST_OWNER_ID
+    assert reply.body["gimbal"]["recording"] == {"enabled": False, "state": "錄影功能已移除"}
+    assert client.calls == [("health.snapshot", {}, "status-req-001")]
+
+
+def test_motor_speed_route_passes_exact_request_identity_once() -> None:
+    client = FakeRpcClient({"http_status": 200, "body": {"status": "ok"}, "runtime": {}})
+    facade = facade_module.GimbalFacade(client, {})
+
+    reply = facade.post(
+        "/api/motor/speed",
+        {"node_id": "1", "speed_rpm": "125"},
+        "speed-req-abc",
+        "100.64.0.8",
+    )
+
+    assert reply.status == HTTPStatus.OK
+    assert client.calls == [
+        (
+            "motor.speed",
+            {"node_id": 1, "speed_rpm": 125, "client": "100.64.0.8"},
+            "speed-req-abc",
+        )
+    ]
+
+
+def test_timeout_after_submit_is_reported_as_unknown_and_not_retried() -> None:
+    timeout = ControlRpcTimeout("motor-req-001", may_have_run=True)
+    client = FakeRpcClient(error=timeout)
+    facade = facade_module.GimbalFacade(client, {})
+
+    reply = facade.post(
+        "/api/motor/enable",
+        {"node_id": 1, "enabled": True},
+        "motor-req-001",
+        "100.64.0.8",
+    )
+
+    assert reply.status == HTTPStatus.GATEWAY_TIMEOUT
+    assert reply.body["outcome_unknown"] is True
+    assert reply.body["request_id"] == "motor-req-001"
+    assert "read /api/status" in reply.body["recovery"]
+    assert len(client.calls) == 1
+
+
+def test_transport_reset_after_submit_is_reported_as_unknown() -> None:
+    failure = ControlRpcOutcomeUnknown("motor-reset-001", "connection reset after submission")
+    client = FakeRpcClient(error=failure)
+    facade = facade_module.GimbalFacade(client, {})
+
+    reply = facade.post(
+        "/api/motor/stop",
+        {"node_id": 1},
+        "motor-reset-001",
+        "100.64.0.8",
+    )
+
+    assert reply.status == HTTPStatus.BAD_GATEWAY
+    assert reply.body["request_id"] == "motor-reset-001"
+    assert reply.body["outcome_unknown"] is True
+    assert reply.body["not_sent"] is False
+    assert len(client.calls) == 1
+
+
+def test_connect_failure_is_reported_as_not_sent() -> None:
+    failure = ControlRpcNotSent("motor-connect-001", "connection refused")
+    client = FakeRpcClient(error=failure)
+    facade = facade_module.GimbalFacade(client, {})
+
+    reply = facade.post(
+        "/api/motor/stop",
+        {"node_id": 1},
+        "motor-connect-001",
+        "100.64.0.8",
+    )
+
+    assert reply.status == HTTPStatus.SERVICE_UNAVAILABLE
+    assert reply.body["request_id"] == "motor-connect-001"
+    assert reply.body["not_sent"] is True
+    assert reply.body["outcome_unknown"] is False
+
+
+def test_manual_motor_power_cut_field_is_preserved() -> None:
+    client = FakeRpcClient()
+    facade = facade_module.GimbalFacade(client, {})
+    field = facade_module.api.MANUAL_POWER_CUT_CONFIRMATION_FIELD
+
+    reply = facade.post(
+        "/api/power/motor",
+        {"enabled": False, field: True},
+        "power-req-001",
+        "100.64.0.8",
+    )
+
+    assert reply.status == HTTPStatus.OK
+    assert client.calls == [("motor.power", {"enabled": False, field: True}, "power-req-001")]
+
+
+def test_camera_power_remains_local_and_never_crosses_can_socket() -> None:
+    client = FakeRpcClient()
+    facade = facade_module.GimbalFacade(
+        client,
+        {},
+        camera_controller=lambda enabled: {"status": "ok", "camera": {"enabled": enabled}},
+    )
+
+    reply = facade.post("/api/camera/power", {"enabled": True}, "camera-req-1", None)
+
+    assert reply.body == {"status": "ok", "camera": {"enabled": True}}
+    assert client.calls == []
+
+
+def test_fan_route_remains_owned_by_separate_fan_service(monkeypatch) -> None:
+    client = FakeRpcClient()
+    monkeypatch.setattr(facade_module.api, "_fan_payload", lambda: {"mode": "auto"})
+    facade = facade_module.GimbalFacade(client, {})
+
+    reply = facade.post("/api/power/fan", {"enabled": True}, "fan-req-001", None)
+
+    assert reply.body["status"] == "blocked"
+    assert reply.body["fan"] == {"mode": "auto"}
+    assert client.calls == []
+
+
+def test_release_diagnostics_returns_both_running_process_identities() -> None:
+    client = FakeRpcClient(
+        {
+            "http_status": 200,
+            "body": {"status": "ok", "release": {"release_id": "core-123", "artifact_sha256": "abc"}},
+            "runtime": {"release_id": "core-123"},
+        }
+    )
+    facade = facade_module.GimbalFacade(client, {"release_id": "facade-456", "artifact_sha256": "def"})
+
+    reply = facade.get("/api/diagnostics/release", {}, "diagnostic-req-1")
+
+    assert reply.body["facade"]["release_id"] == "facade-456"
+    assert reply.body["control_core"]["release_id"] == "core-123"
+    assert client.calls[0][0] == "release.snapshot"
+
+
+def test_real_http_handler_preserves_json_status_and_request_id_header() -> None:
+    client = FakeRpcClient()
+    identity = {"release_id": "api-release"}
+    server = ThreadingHTTPServer(("127.0.0.1", 0), facade_module.Handler)
+    server.facade = facade_module.GimbalFacade(client, identity)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        with urlopen(f"http://127.0.0.1:{server.server_port}/api/status", timeout=2) as response:
+            payload = json.loads(response.read())
+            assert response.status == 200
+            assert response.headers["Content-Type"] == "application/json; charset=utf-8"
+            assert response.headers["X-Request-ID"].startswith("req-")
+            assert payload["status"] == "ok"
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+        assert not thread.is_alive()
+
+
+def test_real_http_handler_forwards_idempotency_key_unchanged_to_rpc() -> None:
+    client = FakeRpcClient()
+    server = ThreadingHTTPServer(("127.0.0.1", 0), facade_module.Handler)
+    server.facade = facade_module.GimbalFacade(client, {})
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    key = "motor-stop:retry-0001"
+    request = Request(
+        f"http://127.0.0.1:{server.server_port}/api/motor/stop",
+        data=b'{"node_id":1}',
+        headers={"Content-Type": "application/json", "Idempotency-Key": key},
+        method="POST",
+    )
+    try:
+        with urlopen(request, timeout=2) as response:
+            body = json.loads(response.read())
+            assert response.status == 200
+            assert response.headers["X-Request-ID"] == key
+            assert body["status"] == "ok"
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+        assert not thread.is_alive()
+
+    assert client.calls == [("motor.stop", {"node_id": 1}, key)]
+
+
+def test_real_http_handler_rejects_invalid_idempotency_key_before_rpc() -> None:
+    client = FakeRpcClient()
+    server = ThreadingHTTPServer(("127.0.0.1", 0), facade_module.Handler)
+    server.facade = facade_module.GimbalFacade(client, {})
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    request = Request(
+        f"http://127.0.0.1:{server.server_port}/api/motor/stop",
+        data=b'{"node_id":1}',
+        headers={"Content-Type": "application/json", "Idempotency-Key": "bad key"},
+        method="POST",
+    )
+    try:
+        with pytest.raises(HTTPError) as error:
+            urlopen(request, timeout=2)
+        assert error.value.code == HTTPStatus.BAD_REQUEST
+        body = json.loads(error.value.read())
+        assert "Idempotency-Key" in body["message"]
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+        assert not thread.is_alive()
+
+    assert client.calls == []
+
+
+def test_real_http_handler_rejects_multiple_idempotency_keys() -> None:
+    from email.message import Message
+
+    headers = Message()
+    headers["Idempotency-Key"] = "motor-key-0001"
+    headers["Idempotency-Key"] = "motor-key-0002"
+
+    with pytest.raises(ValueError, match="exactly one Idempotency-Key"):
+        facade_module.Handler._resolve_idempotency_key(headers)
+
+
+def test_real_http_handler_requires_idempotency_key_before_mutation() -> None:
+    client = FakeRpcClient()
+    server = ThreadingHTTPServer(("127.0.0.1", 0), facade_module.Handler)
+    server.facade = facade_module.GimbalFacade(client, {})
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    request = Request(
+        f"http://127.0.0.1:{server.server_port}/api/motor/stop",
+        data=b'{"node_id":1}',
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with pytest.raises(HTTPError) as error:
+            urlopen(request, timeout=2)
+        assert error.value.code == HTTPStatus.PRECONDITION_REQUIRED
+        body = json.loads(error.value.read())
+        assert "Idempotency-Key" in body["message"]
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+        assert not thread.is_alive()
+    assert client.calls == []
+
+
+def test_http_retry_returns_first_rpc_result_and_conflicting_payload_never_replays() -> None:
+    control_actions = []
+
+    def control_handler(operation, payload, request_id):
+        control_actions.append((operation, payload, request_id))
+        return RpcReply(202, {"status": "accepted", "sequence": len(control_actions)})
+
+    with running_rpc_server(control_handler) as socket_path:
+        http_server = ThreadingHTTPServer(("127.0.0.1", 0), facade_module.Handler)
+        http_server.facade = facade_module.GimbalFacade(UnixJsonRpcClient(socket_path), {})
+        http_thread = threading.Thread(target=http_server.serve_forever, daemon=True)
+        http_thread.start()
+        key = control_key("speed-retry-integration-01")
+        url = f"http://127.0.0.1:{http_server.server_port}/api/motor/speed"
+
+        def post_speed(speed_rpm: int):
+            request = Request(
+                url,
+                data=json.dumps({"node_id": 1, "speed_rpm": speed_rpm}).encode(),
+                headers={"Content-Type": "application/json", "Idempotency-Key": key},
+                method="POST",
+            )
+            try:
+                with urlopen(request, timeout=3) as response:
+                    return response.status, json.loads(response.read())
+            except HTTPError as error:
+                return error.code, json.loads(error.read())
+
+        try:
+            first_status, first_body = post_speed(125)
+            replay_status, replay_body = post_speed(125)
+            conflict_status, conflict_body = post_speed(250)
+        finally:
+            http_server.shutdown()
+            http_server.server_close()
+            http_thread.join(timeout=2)
+            assert not http_thread.is_alive()
+
+    assert first_status == replay_status == HTTPStatus.ACCEPTED
+    assert replay_body == first_body
+    assert first_body["sequence"] == 1
+    assert conflict_status == HTTPStatus.CONFLICT
+    assert "different operation or payload" in conflict_body["message"]
+    assert len(control_actions) == 1
+    assert control_actions[0][2] == key

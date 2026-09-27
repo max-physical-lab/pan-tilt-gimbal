@@ -89,17 +89,32 @@ COMPONENTS: dict[str, dict[str, Any]] = {
         "introduced_by": APPROVED_MIGRATION_COMMIT,
         "reason": None,
     },
-    "gimbal-api": {
-        "description": "Pan/Tilt CAN control API runtime",
+    "gimbal-control-runtime": {
+        "description": "Shared CAN control owner, protocol, and runtime dependencies",
         "host": LYRA_HOST,
         "target": LYRA_TARGET,
-        "services": [_service("pan-tilt-gimbal-api.service", "restart")],
-        "deployer": "deploy/deploy-gimbal-api-atomic.sh",
+        "services": [
+            _service("pan-tilt-gimbal-control.service", "restart"),
+            _service("pan-tilt-gimbal-api.service", "restart"),
+        ],
+        "deployer": None,
         "artifact_paths": [],
         "generated_artifacts": [],
         "deployer_sha256": None,
         "supported": False,
-        "reason": "The existing API deployer stops temporary experiment services.",
+        "reason": "The CAN owner needs an explicit, quiescent maintenance-window handoff adapter.",
+    },
+    "gimbal-api": {
+        "description": "HTTP API facade without CAN-device ownership",
+        "host": LYRA_HOST,
+        "target": LYRA_TARGET,
+        "services": [_service("pan-tilt-gimbal-api.service", "restart")],
+        "deployer": None,
+        "artifact_paths": [],
+        "generated_artifacts": [],
+        "deployer_sha256": None,
+        "supported": False,
+        "reason": "A facade-only release adapter must first verify the split runtime and process identities.",
     },
     "imu-observer": {
         "description": "Non-actuating IMU and encoder observer",
@@ -331,6 +346,7 @@ COMPONENTS: dict[str, dict[str, Any]] = {
 
 COMPONENT_HOST_ALLOWLIST = {
     "legacy-tft-migration": LYRA_HOST,
+    "gimbal-control-runtime": LYRA_HOST,
     "gimbal-api": LYRA_HOST,
     "imu-observer": LYRA_HOST,
     "fan-control": LYRA_HOST,
@@ -360,6 +376,12 @@ SERVICE_ACTION_ALLOWLIST: dict[str, frozenset[tuple[str, str]]] = {
             ("p900-tft-backlight.service", "disable"),
             ("pan-tilt-gimbal-tft-backlight.service", "enable-and-start"),
             ("pan-tilt-gimbal-tft-display.service", "enable-and-start"),
+        }
+    ),
+    "gimbal-control-runtime": frozenset(
+        {
+            ("pan-tilt-gimbal-control.service", "restart"),
+            ("pan-tilt-gimbal-api.service", "restart"),
         }
     ),
     "gimbal-api": frozenset({("pan-tilt-gimbal-api.service", "restart")}),
@@ -445,7 +467,7 @@ REMOTE_UNIT_ALLOWLIST = frozenset(
     for unit, _action in allowed
 )
 
-API_SOURCE_PATHS = {
+CONTROL_RUNTIME_PATHS = {
     "src/gimbalctl/__init__.py",
     "src/gimbalctl/axis_calibration.py",
     "src/gimbalctl/gimbal_can.py",
@@ -454,11 +476,16 @@ API_SOURCE_PATHS = {
     "src/gimbalctl/gpio.py",
     "src/gimbalctl/motion.py",
     "src/gimbalctl/control_rpc.py",
+    "src/gimbalctl/release_identity.py",
+    "tools/gimbal_control_core.py",
+    "tools/gimbal_control_start_guard.py",
     "tools/gimbal_control_api.py",
-    "web/gimbal_panel.html",
+    "deploy/pan-tilt-gimbal-control.service",
+}
+API_FACADE_PATHS = {
+    "tools/gimbal_control_api_facade.py",
     "deploy/pan-tilt-gimbal-api.service",
-    "deploy/deploy-gimbal-api-atomic.sh",
-    "deploy/deploy-gimbal-serial-isolation.sh",
+    "deploy/pan-tilt-gimbal-api.service.d/90-control-facade.conf",
 }
 FAN_PATHS = {
     "src/gimbalctl/fan.py",
@@ -475,6 +502,7 @@ OBSERVER_PATHS = {
 LOCAL_PANEL_PATHS = {
     "tools/gimbal_panel.py",
     "deploy/com.chenliangyu.pan-tilt-gimbal-panel.plist",
+    "web/gimbal_panel.html",
 }
 OPERATOR_TOOL_PATHS = {
     "tools/gimbal_can_probe.py",
@@ -502,6 +530,9 @@ CAMERA_PATHS = {
 TFT_MIGRATION_PATHS = set(MIGRATION_ARTIFACTS) | {MIGRATION_DEPLOYER}
 RELEASE_TOOLING_PATHS = {
     "deploy/release-gimbal.sh",
+    "deploy/deploy-gimbal-api-atomic.sh",
+    "deploy/deploy-gimbal-imu-observer.sh",
+    "deploy/deploy-gimbal-serial-isolation.sh",
     "tools/gimbal_release.py",
     "tests/test_gimbal_release.py",
     "docs/gimbal-release.md",
@@ -544,7 +575,9 @@ def component_for_path(path: str) -> str:
         return "tft-status-deployer"
     if path in TFT_BACKLIGHT_DEPLOYER_PATHS:
         return "tft-backlight-deployer"
-    if path in API_SOURCE_PATHS:
+    if path in CONTROL_RUNTIME_PATHS:
+        return "gimbal-control-runtime"
+    if path in API_FACADE_PATHS:
         return "gimbal-api"
     if path in OBSERVER_PATHS:
         return "imu-observer"

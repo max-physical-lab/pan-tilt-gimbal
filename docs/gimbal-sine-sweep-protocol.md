@@ -20,30 +20,32 @@
 
 - 只測 Pan / Motor 1。Motor 2 不納入本次控制，不向其送任何命令。
 - `A` 是平台端角度，不是馬達角度。Pan 減速比使用已確認的 6:1。
-- 位置參考為 `θ_ref(t)=θ_center+A sin(ωt)`；`θ_center` 是該 run 開始時由 SERVO42D 0x31 座標讀值除以 6 得到的平台端座標，不執行歸零、不改動使用者座標。速度命令取 `v_ref=dθ_ref/dt`，經 6:1 換算後送給 SERVO42D `0xF6`。
+- 位置參考為 `θ_ref(t)=θ_center+A sin(ωt)`；`θ_center` 是該 run 開始時由 SERVO42D 0x31 座標換算的平台端座標，不執行歸零、不改動使用者座標。每個控制 tick 都把位置目標換算成累計 encoder 座標並送 `0xF5`；`v_ref=dθ_ref/dt` 用來計算 F5 速度上限，不直接轉成 F6 速度命令。
 - 每格都採相同的五週期平滑包絡：一週期漸入、三週期穩態、末一週期漸出；結束位置與速度回到中心／零速。漸入漸出作用於位置參考後再求導，避免用速度階躍啟動或停止。追蹤幅值／相位及穩態殘差只用中間三週期；漸入／漸出另列瞬態結果。
-- 最高組合的穩態需求為平台端峰值速度 120°/s、峰值加速度 480°/s²；全矩陣固定用同一個 F6 加速度參數 255，對應手冊定義約 20,000 RPM/s 的最快斜率。每格仍由程式計算包絡期間實際峰值，超出 SERVO42D 1500 RPM 軟體上限就拒絕運行，不裁切波形。
+- 最高組合的穩態需求為平台端峰值速度 120°/s、峰值加速度 480°/s²；全矩陣固定使用 F5 加速度參數 255。每格由程式計算包絡期間所需的 F5 速度上限，超出 SERVO42D 1500 RPM 軟體上限就拒絕運行，不裁切波形。
 - SERVO42D 加速參數、方向、微步細分、供電、平台負載與 IMU 固定方式在全矩陣中維持一致，並逐格記錄。若設備設定變更，舊 session 不與新設定混在同一統計結果。
 - Pi 不依賴瀏覽器排程產生高頻命令。所有命令由 Lyra 上唯一持有 CANable 的 API 進程以單調時鐘排程；不另外開啟序列埠或 CAN 程序。所謂「成功更新」只代表完整 SLCAN 命令已寫入 CANable 的 tty，不等於 CAN 線上傳送或驅動器已確認；低頻 Encoder／速度回讀會獨立記錄實際反應。
-- 不執行零位重設，不使用 Tilt 軸，不因測試失敗自動切 GPIO17 馬達電源。正常結束／中止都讓速度命令回零並保留馬達電源；不可達停止時清楚標記故障，不偽稱停止成功。
+- 不執行零位重設，不使用 Tilt 軸，不因測試失敗自動切 GPIO17 馬達電源。矩陣與 F5 pilot 的停止使用 F5 停止格式，IMU 方向校準的短暫 F6 速度脈衝則以 F6 零速停止；兩者都要以速度回讀及穩定 Encoder 確認，不可達停止時清楚標記故障。
+- 整個 session 正常完成、量測無效或取消後，只有在最後一次停止已由速度與穩定 Encoder 確認時，才自動向 Pan / ID 1 發 CAN 放鬆，並讀回確認 CAN disabled；GPIO17 馬達供電保持原狀且不得由實驗改變。若停止或放鬆無法確認，保留供電並記錄未確認狀態；不為了省電而在仍可能運動時釋放保持力。
 
 ## 先決條件與停測條件
 
 每格開始前記錄並判定：API 與 CAN 通道新鮮、GPIO17 馬達電源狀態可讀且已開、Pan CAN ID 1 線上並已使能、Pan Encoder 讀值有效且速度近零、IMU 陀螺儀與加速度資料新鮮、IMU 安裝能量到 Pan 的轉動軸、零速基線已取樣、其他 CAN 輪詢來源已列出。Motor 2 可離線，因本實驗不使用 Tilt 軸。
 
-每格開始時，以 0x31 讀值建立當次靜止中心 `θ_center`；所有振幅、回授偏差與停止距離均以這個實測起點為基準，不假設 encoder 原點等於機械中心，也不執行 0x92 歸零。每格必須滿足 `A + 120°/s × (0.1s 命令租約 + 0.2s watchdog 週期) + 0.36°（F6 加速度 255 的理論減速距離）+ 5° 餘量 ≤ 90°`；否則拒絕執行。這表示測試最多偏離當次起點 ±90°，不是已校正絕對機械角度或限位開關的證明。這把實驗執行緒意外中止後、watchdog 發出停命令前最多約 0.3 秒的運動也計入。
+每格開始時，以 0x31 讀值建立當次靜止中心 `θ_center`；所有振幅與偏差均以這個實測起點為基準，不假設 encoder 原點等於機械中心，也不執行 0x92 歸零。執行前必須滿足 `|θ_center| + A + MAX_ENCODER_DEVIATION_DEGREES + 5° ≤ 90°`；否則拒絕運行。每個 tick 都另外檢查絕對座標及相對當次中心的偏差；這是軟體保留範圍，不代表已校正機械限位。
 
 明確中止門檻：任一 CAN 寫入錯誤即中止；連續 100 ms 沒有成功寫入即中止；IMU 最新有效樣本年齡大於 150 ms 且連續兩次檢查成立即中止；Encoder 當前座標超出中心 ±(A+5°) 即中止；GPIO17 意外變為關閉、Pan CAN ID 1 離線／未使能、欠壓或 throttling 旗標出現、Pi 溫度達 75°C 即中止。一般 deadline miss 只記錄、不立即中止，以免預先排除 500 Hz 條件；超過上述 100 ms 命令缺口才中止。
 
-結束／中止時，runner 送 F6 零速、加速度 255，最多三次以速度回讀及兩筆間隔至少 100 ms 的穩定 Encoder 讀值確認停止；同一實驗租約逾時時，API watchdog 也用相同加速度做受控停止。API watchdog 是不同執行緒，但仍共用 Pi、CANable 與 CAN 線，不是假裝成獨立硬體急停。若 CAN 停止無法確認，保留 GPIO17 電源並記錄 `stop_unconfirmed`；由現場人員判斷是否使用最後手段的人工實體斷電。測試絕不自動切 GPIO17。
+結束／中止時，runner 最多送三次符合目前控制模式的 CAN 停止命令，並以速度回讀及兩筆間隔至少 100 ms 的穩定 Encoder 讀值確認停止；租約逾時時，API watchdog 也嘗試相同模式的 CAN 停止。watchdog 與 runner 共用 Pi、CANable 及 CAN 線，不是假裝成獨立硬體急停。若停止獲確認，session 收尾會放鬆 Pan 馬達並讀回確認；若停止未確認則不放鬆。兩種路徑都保持 GPIO17 馬達供電，不自動切電。
 
 ## API 控制與資料擷取生命週期
 
-- `GET /api/experiment/sine-matrix/status` 回報目前 session、狀態、計畫／完成／有效／失敗數與資料目錄。`POST /api/experiment/sine-matrix` 接受 `{"action":"start","seed":<0..2147483647>}` 或 `{"action":"cancel"}`。Start 僅在先決條件全通過後控制 Pan / ID 1；不會自動開 GPIO17、使能 CAN 或操作 Tilt。
+- `GET /api/experiment/sine-matrix/status` 回報目前 session、狀態、計畫／完成／有效／無效／失敗數、收尾放鬆結果與資料目錄。`POST /api/experiment/sine-matrix` 接受 `{"action":"start","seed":<0..2147483647>}` 或 `{"action":"cancel"}`。Start 僅在先決條件全通過後控制 Pan / ID 1；不會自動開 GPIO17、使能 CAN 或操作 Tilt。
 - session 活躍時，API 以同一把命令閘鎖序列化手動 CAN 命令與實驗所有權：一般手動命令回 HTTP 409；Pan 的停止／零速請求轉為取消實驗；Tilt / ID 2 的停止仍可執行。這避免「檢查 ownership 後、真正送命令前」的競態。
 - IMU observer 只接受固定 runtime 路徑 `/run/pan-tilt-gimbal-imu-observer/experiment-capture-request.json` 的受限 JSON 請求；請求必須有 UUID 格式的 `request_id`、`run_id`、`session_id`。開始擷取前，observer 必須從新鮮的 API 狀態確認相同 session 正處於 `preflight`、`calibrating`、`running` 或 `stopping`；尚未取得狀態時回報 `waiting_for_api_status` 並等待，不先建立資料檔。API 輪詢失聯或 session 結束時，既有 capture 以 `orphaned` 狀態 flush、fsync、計算雜湊後收尾，保留部分原始資料與原因。
-- 每個已排程 run 即使在 setup／執行中拋出例外，也會盡力留下 `summary.json`（`outcome=failed` 或已確認停止後的 `cancelled`），並增加完成與失敗計數；若資料儲存本身也失敗，session error 會包含封存失敗，不把它算成已封存的 run。
+- 每個已排程 run 即使在 setup／執行中拋出例外，也會盡力留下 `summary.json`（`outcome=failed`、量測品質無效 `invalid_imu_fit`，或已確認停止後的 `cancelled`）。量測品質無效但 CAN 寫入、健康檢查及停止都正常時，保留該格並繼續矩陣；CAN／感測器中止條件、寫入錯誤或停止未確認仍會中止 session。有效、無效、失敗分開計數；若資料儲存本身也失敗，session error 會包含封存失敗，不把它算成已封存的 run。
 - 每個 `run.json` 記錄 Python 版本、可取得的程式檔 SHA-256、可選的 `PAN_TILT_GIMBAL_BUILD_REVISION`，以及當時 preflight 的硬體狀態和已知控制設定。SERVO42D 微步／模式目前沒有軟體讀回值，所以不會捏造讀值；整個矩陣必須維持不變，並在外部實驗紀錄註明。
+- 移動租約為 100 ms；F5 pilot 在每次 encoder 輪詢後續租，輪詢間隔約為租約的三分之一。0 RPM 或清除租約代表已要求停止，不保留一個會在停止確認期間再觸發的移動租約。若主執行緒或 CAN 輪詢真的停滯超過租約，watchdog 仍會嘗試停止並保留 GPIO17 供電。
 
 單一 pilot 通過前不跑完整矩陣。Pilot 依序使用最小振幅、最低角頻率、最低更新率；確認平台方向、角度界限、IMU Pan 軸響應、命令負載與可復原停止後，再逐級提高單一因素。校準以靜止平均重力向量估算 Pan 軸在 IMU 座標中的方向，再用最低速 pilot 驗證正負方向及陀螺儀反應；每 run 記錄向量、符號、基線均值與標準差。若 IMU 不在旋轉負載上或無法辨認 Pan 軸投影，該量測不可用，不啟動矩陣。
 

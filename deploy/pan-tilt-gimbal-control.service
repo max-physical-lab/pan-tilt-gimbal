@@ -1,0 +1,51 @@
+[Unit]
+Description=Single-owner Pan-Tilt Gimbal CAN and safety control core
+After=network-online.target tailscaled.service dev-ttyACM0.device
+Wants=network-online.target
+ConditionPathExists=/dev/serial/by-id/usb-Openlight_Labs_CANable2_b158aa7_github.com_normaldotcom_canable2.git_2064337C3630-if00
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=chenliangyu
+SupplementaryGroups=dialout gpio
+WorkingDirectory=/home/chenliangyu/pan-tilt-gimbal/current
+Environment=PYTHONUNBUFFERED=1
+Environment=GIMBAL_CAN_CHANNEL=/dev/serial/by-id/usb-Openlight_Labs_CANable2_b158aa7_github.com_normaldotcom_canable2.git_2064337C3630-if00
+Environment=GIMBAL_CONTROL_RPC_SOCKET=/run/pan-tilt-gimbal-control/control.sock
+Environment=GIMBAL_EVENT_JOURNAL=/var/lib/pan-tilt-gimbal-control/gimbal-events.jsonl
+EnvironmentFile=-/etc/pan-tilt-gimbal/control-core-release.env
+ExecStartPre=/usr/bin/test -s /home/chenliangyu/pan-tilt-gimbal/current/tools/gimbal_control_core.py
+ExecStartPre=/usr/bin/test -s /home/chenliangyu/pan-tilt-gimbal/current/tools/gimbal_control_api.py
+ExecStartPre=/usr/bin/test -c /dev/serial/by-id/usb-Openlight_Labs_CANable2_b158aa7_github.com_normaldotcom_canable2.git_2064337C3630-if00
+ExecStartPre=/usr/bin/test -r /dev/gpiochip0 -a -w /dev/gpiochip0
+ExecStartPre=+/usr/bin/python3 /home/chenliangyu/pan-tilt-gimbal/current/tools/gimbal_control_start_guard.py --channel /dev/serial/by-id/usb-Openlight_Labs_CANable2_b158aa7_github.com_normaldotcom_canable2.git_2064337C3630-if00
+LoadCredential=control-owner-handoff:/run/pan-tilt-gimbal-handoff/control-owner-handoff
+LoadCredential=control-owner-handoff-required:/run/pan-tilt-gimbal-handoff/required
+SetCredential=control-owner-handoff:disabled
+SetCredential=control-owner-handoff-required:disabled
+ExecStart=/usr/bin/python3 /home/chenliangyu/pan-tilt-gimbal/current/tools/gimbal_control_core.py --channel /dev/serial/by-id/usb-Openlight_Labs_CANable2_b158aa7_github.com_normaldotcom_canable2.git_2064337C3630-if00 --socket /run/pan-tilt-gimbal-control/control.sock --handoff-credential=%d/control-owner-handoff --handoff-required-credential=%d/control-owner-handoff-required
+Restart=on-failure
+RestartSec=3
+TimeoutStartSec=15
+TimeoutStopSec=20
+RuntimeDirectory=pan-tilt-gimbal-control
+RuntimeDirectoryMode=0750
+StateDirectory=pan-tilt-gimbal-control
+StateDirectoryMode=0750
+DevicePolicy=closed
+DeviceAllow=/dev/serial/by-id/usb-Openlight_Labs_CANable2_b158aa7_github.com_normaldotcom_canable2.git_2064337C3630-if00 rw
+DeviceAllow=/dev/gpiochip0 rw
+ReadWritePaths=-/run/pan-tilt-gimbal-handoff
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+ProtectClock=true
+RestrictSUIDSGID=true
+LockPersonality=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+UMask=0027

@@ -19,6 +19,7 @@ ANGULAR_FREQUENCIES_RAD_S = (0.5, 1.0, 2.0, 4.0)
 COMMAND_UPDATE_RATES_HZ = (50, 100, 200, 500)
 REPEAT_COUNT = 2
 MAX_SPEED_RPM = 1500
+ENCODER_COUNTS_PER_MOTOR_REVOLUTION = 16_384
 RAMP_CYCLES = 1.0
 STEADY_CYCLES = 3.0
 TOTAL_CYCLES = 2 * RAMP_CYCLES + STEADY_CYCLES
@@ -135,6 +136,55 @@ def command_rpm_for_platform_velocity(
         raise ValueError("motor direction must be -1 or 1")
     motor_rpm = platform_degrees_per_second * gear_reduction_ratio / 6.0
     return motor_direction * round(motor_rpm)
+
+
+def platform_position_offset_to_encoder_counts(
+    platform_degrees: float,
+    *,
+    gear_reduction_ratio: float = 6.0,
+) -> int:
+    """Convert a platform-angle offset to signed SERVO42D axis counts."""
+
+    if not math.isfinite(platform_degrees):
+        raise ValueError("platform position must be finite")
+    if not math.isfinite(gear_reduction_ratio) or gear_reduction_ratio <= 0:
+        raise ValueError("gear ratio must be positive and finite")
+    counts_per_platform_degree = (
+        ENCODER_COUNTS_PER_MOTOR_REVOLUTION * gear_reduction_ratio / 360.0
+    )
+    return round(platform_degrees * counts_per_platform_degree)
+
+
+def position_speed_limit_for_cell(
+    cell: SweepCell,
+    *,
+    gear_reduction_ratio: float = 6.0,
+    headroom_ratio: float = 1.5,
+    minimum_rpm: int = 5,
+) -> int:
+    """Bound F5's maximum speed above the full enveloped sine's peak rate.
+
+    The one-cycle quintic envelope can briefly add up to 1.875/T to the sine
+    derivative.  Its conservative vector-sum bound is used here, then padded
+    for tracking error.  Unlike F6, F5 carries position in encoder counts, so
+    the requested trajectory is not reduced to whole-RPM steps.
+    """
+
+    if not math.isfinite(gear_reduction_ratio) or gear_reduction_ratio <= 0:
+        raise ValueError("gear ratio must be positive and finite")
+    if not math.isfinite(headroom_ratio) or headroom_ratio < 1.0:
+        raise ValueError("headroom ratio must be finite and at least 1")
+    if isinstance(minimum_rpm, bool) or not isinstance(minimum_rpm, int) or minimum_rpm < 1:
+        raise ValueError("minimum RPM must be a positive integer")
+    envelope_velocity_factor = 1.0 + 1.875 / (2.0 * math.pi)
+    peak_platform_dps_bound = (
+        cell.amplitude_deg * cell.omega_rad_s * envelope_velocity_factor
+    )
+    peak_motor_rpm_bound = peak_platform_dps_bound * gear_reduction_ratio / 6.0
+    return min(
+        MAX_SPEED_RPM,
+        max(minimum_rpm, math.ceil(peak_motor_rpm_bound * headroom_ratio + 2.0)),
+    )
 
 
 def _solve_linear_system(matrix: list[list[float]], vector: list[float]) -> list[float]:

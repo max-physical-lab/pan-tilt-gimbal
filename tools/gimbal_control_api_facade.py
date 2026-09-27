@@ -1,0 +1,325 @@
+#!/usr/bin/env python3
+"""HTTP-compatible facade that has no CAN-device access."""
+
+from __future__ import annotations
+
+import argparse
+from dataclasses import dataclass
+from http import HTTPStatus
+from http.server import ThreadingHTTPServer
+import json
+import os
+import sys
+import time
+from pathlib import Path
+from typing import Any
+from urllib.parse import parse_qs, urlparse
+import uuid
+
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
+sys.path.insert(0, str(ROOT / "tools"))
+
+from gimbalctl.control_rpc import (  # noqa: E402
+    ControlRpcError,
+    ControlRpcNotSent,
+    ControlRpcOutcomeUnknown,
+    ControlRpcTimeout,
+    UnixJsonRpcClient,
+    validate_idempotency_key,
+)
+from gimbalctl.release_identity import runtime_release_identity  # noqa: E402
+import gimbal_control_api as api  # noqa: E402
+
+
+@dataclass(frozen=True)
+class HttpReply:
+    status: HTTPStatus
+    body: dict[str, Any]
+
+
+class MissingIdempotencyKey(ValueError):
+    """A mutating HTTP request must carry an operator-visible stable ID."""
+
+
+class GimbalFacade:
+    """Preserve established routes and payloads while proxying CAN to one owner."""
+
+    def __init__(self, rpc_client: Any, runtime_identity: dict[str, Any], camera_controller=None) -> None:
+        self.rpc_client = rpc_client
+        self.runtime_identity = dict(runtime_identity)
+        self.camera_controller = camera_controller or api.set_camera_power
+
+    def _call(self, operation: str, payload: dict[str, Any], request_id: str) -> HttpReply:
+        try:
+            response = self.rpc_client.call(operation, payload, request_id=request_id)
+        except ControlRpcNotSent as error:
+            return HttpReply(
+                HTTPStatus.SERVICE_UNAVAILABLE,
+                {
+                    "status": "error",
+                    "error": type(error).__name__,
+                    "message": str(error),
+                    "request_id": error.request_id or request_id,
+                    "not_sent": True,
+                    "outcome_unknown": False,
+                },
+            )
+        except ControlRpcOutcomeUnknown as error:
+            return HttpReply(
+                HTTPStatus.GATEWAY_TIMEOUT if isinstance(error, ControlRpcTimeout) else HTTPStatus.BAD_GATEWAY,
+                {
+                    "status": "error",
+                    "error": type(error).__name__,
+                    "message": str(error),
+                    "request_id": error.request_id or request_id,
+                    "not_sent": False,
+                    "outcome_unknown": True,
+                    "recovery": "read /api/status before retrying; reuse this Idempotency-Key to reconcile",
+                },
+            )
+        except ControlRpcError as error:
+            return HttpReply(
+                HTTPStatus.BAD_GATEWAY,
+                {
+                    "status": "error",
+                    "error": type(error).__name__,
+                    "message": str(error),
+                    "request_id": error.request_id or request_id,
+                    "not_sent": False,
+                    "outcome_unknown": True,
+                    "recovery": "read /api/status before retrying; reuse this Idempotency-Key to reconcile",
+                },
+            )
+        try:
+            status = HTTPStatus(response["http_status"])
+        except (KeyError, ValueError, TypeError):
+            return HttpReply(
+                HTTPStatus.BAD_GATEWAY,
+                {"status": "error", "message": "control core returned an invalid HTTP status"},
+            )
+        body = response.get("body")
+        if not isinstance(body, dict):
+            return HttpReply(HTTPStatus.BAD_GATEWAY, {"status": "error", "message": "invalid control core response"})
+        return HttpReply(status, body)
+
+    @staticmethod
+    def _error(status: HTTPStatus, error: Exception | str) -> HttpReply:
+        if isinstance(error, Exception):
+            return HttpReply(
+                status,
+                {"status": "error", "error": type(error).__name__, "message": str(error)},
+            )
+        return HttpReply(status, {"status": "error", "message": error})
+
+    def get(self, path: str, query: dict[str, list[str]], request_id: str) -> HttpReply:
+        if path == "/api/health":
+            response = self._call("health.snapshot", {}, request_id)
+            if response.status != HTTPStatus.OK:
+                return response
+            snapshot = response.body
+            return HttpReply(
+                HTTPStatus.OK,
+                {
+                    "status": "ok",
+                    "service": "servo42d-gimbal-api",
+                    "scope": "gimbal-and-camera-live-view",
+                    "motor_power": snapshot.get("motor_power"),
+                    "can_transport": snapshot.get("can_transport"),
+                    "safety": snapshot.get("safety"),
+                    "observability": snapshot.get("observability"),
+                    "system_health": snapshot.get("system_health"),
+                    "experiment": snapshot.get("experiment"),
+                    "status_age_seconds": snapshot.get("status_age_seconds"),
+                },
+            )
+        if path == "/api/status":
+            response = self._call("health.snapshot", {}, request_id)
+            if response.status != HTTPStatus.OK:
+                return response
+            gimbal = dict(response.body)
+            gimbal["camera"] = api.camera_status()
+            gimbal["recording"] = {"enabled": False, "state": "錄影功能已移除"}
+            return HttpReply(HTTPStatus.OK, {"status": "ok", "gimbal": gimbal})
+        if path in {"/api/experiment/sine-matrix", "/api/experiment/sine-matrix/status"}:
+            response = self._call("experiment.snapshot", {}, request_id)
+            return response
+        if path == "/api/motion-trace":
+            try:
+                raw_limit = query.get("limit", ["512"])[0]
+                payload: dict[str, Any] = {"limit": int(raw_limit)}
+                if (axis := query.get("axis", [None])[0]) is not None:
+                    payload["axis"] = int(axis)
+            except (TypeError, ValueError) as error:
+                return self._error(HTTPStatus.BAD_REQUEST, error)
+            return self._call("motion_trace.snapshot", payload, request_id)
+        if path == "/api/events":
+            try:
+                limit = int(query.get("limit", [str(api.EVENT_STATUS_LIMIT)])[0])
+            except (TypeError, ValueError) as error:
+                return self._error(HTTPStatus.BAD_REQUEST, error)
+            return self._call("events.snapshot", {"limit": limit}, request_id)
+        if path == "/api/diagnostics/release":
+            response = self._call("release.snapshot", {}, request_id)
+            if response.status != HTTPStatus.OK:
+                return response
+            return HttpReply(
+                HTTPStatus.OK,
+                {
+                    "status": "ok",
+                    "facade": self.runtime_identity,
+                    "control_core": response.body.get("release"),
+                },
+            )
+        return HttpReply(HTTPStatus.NOT_FOUND, {"status": "error", "message": "not found"})
+
+    def post(self, path: str, payload: dict[str, Any], request_id: str, client: str | None) -> HttpReply:
+        try:
+            if path == "/api/experiment/sine-matrix":
+                action = payload.get("action")
+                if action == "start":
+                    seed = payload.get("seed", time.time_ns() % (2**31))
+                    if isinstance(seed, bool):
+                        raise ValueError("seed must be an integer")
+                    operation = "experiment.start"
+                    control_payload = {"seed": int(seed)}
+                elif action == "cancel":
+                    operation = "experiment.cancel"
+                    control_payload = {}
+                else:
+                    raise ValueError("action must be 'start' or 'cancel'")
+                return self._call(operation, control_payload, request_id)
+
+            if path == "/api/motor/speed":
+                control_payload = {
+                    "node_id": int(payload.get("node_id")),
+                    "speed_rpm": int(payload.get("speed_rpm")),
+                    "client": client,
+                }
+                operation = "motor.speed"
+            elif path == "/api/motor/speed/heartbeat":
+                control_payload = {
+                    "node_id": int(payload.get("node_id")),
+                    "speed_rpm": int(payload.get("speed_rpm")),
+                    "lease_generation": int(payload.get("lease_generation")),
+                    "client": client,
+                }
+                operation = "motor.speed_heartbeat"
+            elif path == "/api/motor/stop":
+                control_payload = {"node_id": int(payload.get("node_id"))}
+                operation = "motor.stop"
+            elif path == "/api/motor/zero":
+                control_payload = {"node_id": int(payload.get("node_id"))}
+                operation = "motor.zero"
+            elif path == "/api/motor/enable":
+                control_payload = {
+                    "node_id": int(payload.get("node_id")),
+                    "enabled": self._required_bool(payload, "enabled"),
+                }
+                operation = "motor.enable"
+            elif path == "/api/power/motor":
+                enabled = self._required_bool(payload, "enabled")
+                control_payload = {"enabled": enabled}
+                if not enabled:
+                    control_payload[api.MANUAL_POWER_CUT_CONFIRMATION_FIELD] = self._required_bool(
+                        payload, api.MANUAL_POWER_CUT_CONFIRMATION_FIELD
+                    )
+                operation = "motor.power"
+            elif path == "/api/power/fan":
+                return HttpReply(
+                    HTTPStatus.OK,
+                    {
+                        "status": "blocked",
+                        "enabled": None,
+                        "fan": api._fan_payload(),
+                        "reason": "fan_control_is_owned_by_gimbal_fan_api",
+                        "meaning": "use the separate Pi board-cooling fan API",
+                    },
+                )
+            elif path == "/api/camera/power":
+                enabled = self._required_bool(payload, "enabled")
+                return HttpReply(HTTPStatus.OK, self.camera_controller(enabled))
+            else:
+                return HttpReply(HTTPStatus.NOT_FOUND, {"status": "error", "message": "not found"})
+        except (KeyError, TypeError, ValueError, api.GpioError) as error:
+            return self._error(HTTPStatus.BAD_REQUEST, error)
+        return self._call(operation, control_payload, request_id)
+
+    @staticmethod
+    def _required_bool(payload: dict[str, Any], key: str) -> bool:
+        return api.Handler._required_bool(payload, key)
+
+
+class Handler(api.Handler):
+    @property
+    def facade(self) -> GimbalFacade:
+        return self.server.facade  # type: ignore[attr-defined]
+
+    def do_GET(self) -> None:  # noqa: N802
+        self._active_request_id = f"req-{time.time_ns():x}-{uuid.uuid4().hex[:8]}"
+        parsed = urlparse(self.path)
+        reply = self.facade.get(parsed.path, parse_qs(parsed.query), self._active_request_id)
+        self._json(reply.status, reply.body)
+
+    def do_POST(self) -> None:  # noqa: N802
+        self._active_request_id = f"req-{time.time_ns():x}-{uuid.uuid4().hex[:8]}"
+        try:
+            self._active_request_id = self._resolve_idempotency_key(self.headers)
+            payload = self._read_json()
+        except (KeyError, TypeError, ValueError, UnicodeDecodeError) as error:
+            status = HTTPStatus.PRECONDITION_REQUIRED if isinstance(error, MissingIdempotencyKey) else HTTPStatus.BAD_REQUEST
+            self._json(
+                status,
+                {"status": "error", "error": type(error).__name__, "message": str(error)},
+            )
+            return
+        parsed = urlparse(self.path)
+        client = self.client_address[0] if self.client_address else None
+        reply = self.facade.post(parsed.path, payload, self._active_request_id, client)
+        self._json(reply.status, reply.body)
+
+    @staticmethod
+    def _resolve_idempotency_key(headers: Any) -> str:
+        values = headers.get_all("Idempotency-Key", [])
+        if not values:
+            raise MissingIdempotencyKey("mutating requests require an Idempotency-Key header")
+        if len(values) != 1:
+            raise ValueError("provide exactly one Idempotency-Key header")
+        return validate_idempotency_key(values[0])
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=8765)
+    parser.add_argument("--socket", type=Path, default=Path(os.environ.get("GIMBAL_CONTROL_RPC_SOCKET", str("/run/pan-tilt-gimbal-control/control.sock"))))
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    package_files = sorted((ROOT / "src" / "gimbalctl").glob("*.py"))
+    runtime_identity = runtime_release_identity(
+        Path(__file__),
+        component="gimbal-api-facade",
+        artifact_paths=[Path(api.__file__), *package_files],
+    )
+    server = ThreadingHTTPServer((args.host, args.port), Handler)
+    server.facade = GimbalFacade(UnixJsonRpcClient(args.socket), runtime_identity)  # type: ignore[attr-defined]
+    print(
+        f"Pan-Tilt Gimbal API facade listening on http://{args.host}:{args.port} "
+        f"runtime={json.dumps(runtime_identity, sort_keys=True, separators=(',', ':'))}",
+        flush=True,
+    )
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        return 0
+    finally:
+        server.server_close()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
