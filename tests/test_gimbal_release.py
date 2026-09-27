@@ -133,7 +133,7 @@ def make_preflight(manifest: dict, *, checks: dict[str, bool] | None = None, cre
         "new_tft_paths_unowned",
         "legacy_boot_include_exact",
         "cmdline_cursor_setting_safe",
-        "legacy_overlay_and_driver_present",
+        "legacy_runtime_panel_and_driver_present",
         "gpio17_output_high_and_readable",
         "migration_lock_clear",
         "privileged_read_checks_available",
@@ -375,6 +375,7 @@ def test_apply_invokes_only_the_pinned_migration_deployer_when_mocked(migration_
     assert result["receipt"]["status"] == "success"
     assert result["receipt"]["rollback_supported"] is True
     assert result["receipt"]["safety_receipts"]["gpio17_unchanged"] is True
+    assert result["receipt"]["boot_persistence_verified"] is False
     assert json.loads(receipt_path.read_text(encoding="utf-8"))["release_id"] == release_id
 
 
@@ -449,6 +450,10 @@ def test_embedded_remote_python_is_syntactically_valid_and_reads_pid_environment
     remote_python = script.split("<<'PY'\n", maxsplit=1)[1].split("\nPY\n", maxsplit=1)[0]
     ast.parse(remote_python)
     assert 'Path("/proc", pid, "environ").read_bytes()' in remote_python
+    assert 'Path("/sys/bus/spi/devices/spi0.0/uevent")' in remote_python
+    assert '"boot_persistence_verified"' in remote_python
+    assert '"legacy_runtime_panel_and_driver_present"' in remote_python
+    assert 'value(["dtoverlay", "-l"])' not in remote_python
     assert "sha256sum" not in remote_python
 
 
@@ -474,7 +479,7 @@ def test_rollback_dispatches_exact_fixed_target_free_argv_and_reseals_receipt(mi
     path.write_text(json.dumps(original), encoding="utf-8")
     success_line = (
         f"TFT_MIGRATION_ROLLED_BACK release_id={original['release_id']} "
-        "old_renderer=active old_overlay=restored reboot_performed=no\n"
+        "old_renderer=active runtime_panel=unchanged reboot_performed=no\n"
     ).encode()
     completed = subprocess.CompletedProcess([], 0, stdout=success_line, stderr=b"")
 
@@ -527,7 +532,7 @@ def test_rollback_failure_or_ambiguous_output_never_changes_receipt(
     receipt = make_success_receipt(manifest)
     success_line = (
         f"TFT_MIGRATION_ROLLED_BACK release_id={receipt['release_id']} "
-        "old_renderer=active old_overlay=restored reboot_performed=no\n"
+        "old_renderer=active runtime_panel=unchanged reboot_performed=no\n"
     ).encode()
     stdout = {
         "failure": b"rollback failed\n",
@@ -599,7 +604,7 @@ def test_rollback_does_not_overwrite_receipt_replaced_during_deployer(migration_
     replacement.write_text('{"owned_by":"concurrent_writer"}\n', encoding="utf-8")
     expected_output = (
         f"TFT_MIGRATION_ROLLED_BACK release_id={original['release_id']} "
-        "old_renderer=active old_overlay=restored reboot_performed=no\n"
+        "old_renderer=active runtime_panel=unchanged reboot_performed=no\n"
     ).encode()
     completed = subprocess.CompletedProcess([], 0, stdout=expected_output, stderr=b"")
 

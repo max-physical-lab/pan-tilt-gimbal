@@ -111,33 +111,13 @@ restore_file_atomic() {
   fi
 }
 
-restore_overlay() {
-  local compatible=$1
-  local current
-  current="$(sudo -n dtoverlay -l 2>/dev/null || true)"
-  if ! printf '%s\n' "$current" | grep -Fq "compatible=$compatible"; then
-    if printf '%s\n' "$current" | grep -Fq 'mipi-dbi-spi'; then
-      sudo -n dtoverlay -r mipi-dbi-spi
-    fi
-    if ! printf '%s\n' "$current" | grep -Fq 'spi0-2cs'; then
-      sudo -n dtoverlay spi0-2cs no_miso
-    fi
-    if [[ "$compatible" == gimbal-st7789 ]]; then
-      sudo -n dtoverlay mipi-dbi-spi spi0-0 write-only speed=24000000 \
-        'compatible=gimbal-st7789\0panel-mipi-dbi-spi' width=240 height=320 reset-gpio=25 dc-gpio=24
-    else
-      sudo -n dtoverlay mipi-dbi-spi spi0-0 write-only speed=24000000 \
-        'compatible=p900-st7789\0panel-mipi-dbi-spi' width=240 height=320 reset-gpio=25 dc-gpio=24
-    fi
-  fi
-  sudo -n dtoverlay -l | grep -Fq "compatible=$compatible"
-  local driver_path=''
-  for attempt in $(seq 1 20); do
-    driver_path="$(readlink -f "$driver_link" 2>/dev/null || true)"
-    [[ "$(basename "$driver_path")" == panel-mipi-dbi-spi ]] && return 0
-    sleep 1
-  done
-  return 1
+runtime_panel_bound() {
+  local compatible
+  compatible="$(sudo -n cat /sys/bus/spi/devices/spi0.0/uevent 2>/dev/null || true)"
+  [[ "$(basename "$(readlink -f "$driver_link" 2>/dev/null || true)")" == panel-mipi-dbi-spi ]] \
+    && printf '%s\n' "$compatible" | grep -Fxq 'OF_COMPATIBLE_1=panel-mipi-dbi-spi' \
+    && { printf '%s\n' "$compatible" | grep -Fxq 'OF_COMPATIBLE_0=p900-st7789' \
+      || printf '%s\n' "$compatible" | grep -Fxq 'OF_COMPATIBLE_0=gimbal-st7789'; }
 }
 
 recover_gimbal() {
@@ -165,7 +145,9 @@ recover_gimbal() {
     echo 'Recovery preserved a concurrently changed kernel command line.' >&2
     recovery_failed=1
   fi
-  restore_overlay gimbal-st7789 || recovery_failed=1
+  runtime_panel_bound || recovery_failed=1
+  [[ "$(sudo -n cat /sys/bus/spi/devices/spi0.0/uevent 2>/dev/null || true)" == "$runtime_panel_before" ]] \
+    || recovery_failed=1
   sudo -n systemctl daemon-reload >/dev/null 2>&1 || recovery_failed=1
   sudo -n systemctl enable pan-tilt-gimbal-tft-backlight.service pan-tilt-gimbal-tft-display.service \
     >/dev/null 2>&1 || recovery_failed=1
@@ -311,6 +293,8 @@ for item in \
   file=${item%%:*}; expected=${item#*:}
   test "$(sudo -n sha256sum "$file" | awk '{print $1}')" = "$expected"
 done
+runtime_panel_before="$(sudo -n cat /sys/bus/spi/devices/spi0.0/uevent)"
+runtime_panel_bound
 if [[ "$receipt_state" == rolled_back ]]; then
   test "$(sudo -n sha256sum "$boot_config" | awk '{print $1}')" = "$prior_config_hash"
   test "$(sudo -n sha256sum "$cmdline" | awk '{print $1}')" = "$cmdline_prior_hash"
@@ -323,8 +307,8 @@ if [[ "$receipt_state" == rolled_back ]]; then
   test "$(systemctl is-active pan-tilt-gimbal-tft-backlight.service || true)" = inactive
   test "$(systemctl is-enabled pan-tilt-gimbal-tft-display.service || true)" = disabled
   test "$(systemctl is-enabled pan-tilt-gimbal-tft-backlight.service || true)" = disabled
-  sudo -n dtoverlay -l | grep -Fq 'compatible=p900-st7789'
-  test "$(basename "$(readlink -f "$driver_link")")" = panel-mipi-dbi-spi
+  runtime_panel_bound
+  test "$(sudo -n cat /sys/bus/spi/devices/spi0.0/uevent)" = "$runtime_panel_before"
   sudo -n /usr/bin/python3 - "$legacy_status" <<'PY'
 import json
 import sys
@@ -335,7 +319,7 @@ display = payload.get("display", {})
 assert display.get("state") == "rendered"
 assert isinstance(display.get("render_count"), int) and display["render_count"] >= 1
 PY
-  printf 'TFT_MIGRATION_ROLLED_BACK release_id=%s old_renderer=active old_overlay=restored reboot_performed=no\n' "$release_id"
+  printf 'TFT_MIGRATION_ROLLED_BACK release_id=%s old_renderer=active runtime_panel=unchanged reboot_performed=no\n' "$release_id"
   exit 0
 fi
 [[ "$receipt_state" == runtime_verified ]]
@@ -358,7 +342,8 @@ test "$(systemctl is-active p900-tft-backlight.service || true)" = inactive
 test "$(systemctl is-enabled p900-tft-display.service || true)" = disabled
 test "$(systemctl is-enabled p900-tft-backlight.service || true)" = disabled
 test "$(basename "$(readlink -f "$driver_link")")" = panel-mipi-dbi-spi
-sudo -n dtoverlay -l | grep -Fq 'compatible=gimbal-st7789'
+runtime_panel_bound
+test "$(sudo -n cat /sys/bus/spi/devices/spi0.0/uevent)" = "$runtime_panel_before"
 sudo -n grep -Fqw 'vt.global_cursor_default=0' "$cmdline"
 grep -Fxc 'include gimbal-st7789.txt' "$boot_config" | grep -Fxq 1
 ! grep -Eq '^[[:space:]]*include[[:space:]].*p900-st7789' "$boot_config"
@@ -398,10 +383,7 @@ sudo -n systemctl stop pan-tilt-gimbal-tft-backlight.service >/dev/null
 sudo -n systemctl disable pan-tilt-gimbal-tft-display.service pan-tilt-gimbal-tft-backlight.service >/dev/null
 test "$(systemctl is-active pan-tilt-gimbal-tft-display.service || true)" = inactive
 test "$(systemctl is-active pan-tilt-gimbal-tft-backlight.service || true)" = inactive
-sudo -n dtoverlay -r mipi-dbi-spi >/dev/null
-sudo -n dtoverlay -l | grep -Fq 'spi0-2cs' || sudo -n dtoverlay spi0-2cs no_miso >/dev/null
-sudo -n dtoverlay mipi-dbi-spi spi0-0 write-only speed=24000000 \
-  'compatible=p900-st7789\0panel-mipi-dbi-spi' width=240 height=320 reset-gpio=25 dc-gpio=24 >/dev/null
+runtime_panel_bound
 restore_file_atomic "$backup_dir/config.txt" "$boot_config"
 test "$(sudo -n sha256sum "$boot_config" | awk '{print $1}')" = "$prior_config_hash"
 restore_file_atomic "$backup_dir/cmdline.txt" "$cmdline"
@@ -444,7 +426,7 @@ test "$(systemctl is-active pan-tilt-gimbal-tft-backlight.service || true)" = in
 test "$(systemctl is-enabled pan-tilt-gimbal-tft-display.service || true)" = disabled
 test "$(systemctl is-enabled pan-tilt-gimbal-tft-backlight.service || true)" = disabled
 test "$(basename "$(readlink -f "$driver_link")")" = panel-mipi-dbi-spi
-sudo -n dtoverlay -l | grep -Fq 'compatible=p900-st7789'
+runtime_panel_bound
 test "$(grep -Fxc 'include p900-st7789.txt' "$boot_config")" -eq 1
 ! grep -Eq '^[[:space:]]*include[[:space:]].*gimbal-st7789' "$boot_config"
 test "$(sudo -n pinctrl get 17)" = "$gpio17_before"
@@ -458,7 +440,7 @@ committed=1
 mutating=0
 trap 'exit 130' INT
 trap 'exit 143' TERM
-printf 'TFT_MIGRATION_ROLLED_BACK release_id=%s old_renderer=active old_overlay=restored reboot_performed=no\n' "$release_id"
+printf 'TFT_MIGRATION_ROLLED_BACK release_id=%s old_renderer=active runtime_panel=unchanged reboot_performed=no\n' "$release_id"
 REMOTE_ROLLBACK
   exit $?
 fi
@@ -543,7 +525,8 @@ test "$(grep -Fxc 'include p900-st7789.txt' /boot/firmware/config.txt)" -eq 1
 gpio17="$(pinctrl get 17)"
 printf '%s\n' "$gpio17" | grep -Fq 'GPIO17 = output'
 printf '%s\n' "$gpio17" | grep -Fq '| hi'
-dtoverlay -l | grep -F 'mipi-dbi-spi' | grep -Fq 'compatible=p900-st7789'
+grep -Fxq 'OF_COMPATIBLE_0=p900-st7789' /sys/bus/spi/devices/spi0.0/uevent
+grep -Fxq 'OF_COMPATIBLE_1=panel-mipi-dbi-spi' /sys/bus/spi/devices/spi0.0/uevent
 test "$(basename "$(readlink -f /sys/bus/spi/devices/spi0.0/driver)")" = panel-mipi-dbi-spi
 printf '%s\n' 'TFT_LEGACY_PREFLIGHT_OK; no files or services changed'
 PREFLIGHT
@@ -585,7 +568,6 @@ backlight=/usr/local/sbin/pan-tilt-gimbal-tft-backlight-on
 backlight_unit=/etc/systemd/system/pan-tilt-gimbal-tft-backlight.service
 release_dropin=/etc/systemd/system/pan-tilt-gimbal-tft-display.service.d/95-release.conf
 release_dropin_hash=''
-overlay_migration_started=0
 config_changed=0
 config_change_started=0
 cmdline_change_started=0
@@ -621,19 +603,6 @@ rollback() {
         sudo -n systemctl disable "$unit" >/dev/null 2>&1 || rollback_failed=1
       fi
     done
-    if [ "$overlay_migration_started" -eq 1 ]; then
-      current_overlays="$(sudo -n dtoverlay -l 2>/dev/null || true)"
-      if ! printf '%s\n' "$current_overlays" | grep -Fq 'compatible=p900-st7789'; then
-        if printf '%s\n' "$current_overlays" | grep -Fq 'mipi-dbi-spi'; then
-          sudo -n dtoverlay -r mipi-dbi-spi >/dev/null 2>&1 || rollback_failed=1
-        fi
-        if ! sudo -n dtoverlay mipi-dbi-spi spi0-0 write-only speed=24000000 \
-          'compatible=p900-st7789\0panel-mipi-dbi-spi' width=240 height=320 reset-gpio=25 dc-gpio=24; then
-          echo 'ROLLBACK_ERROR: could not restore the known P900 overlay; do not reboot' >&2
-          rollback_failed=1
-        fi
-      fi
-    fi
     if [ "$config_change_started" -eq 1 ]; then
       current_config_hash="$(sudo -n sha256sum "$boot_config" | awk '{print $1}')"
       if [ "$current_config_hash" = "$new_config_hash" ]; then
@@ -689,8 +658,9 @@ rollback() {
     systemctl is-enabled --quiet p900-tft-backlight.service || rollback_failed=1
     systemctl is-active --quiet p900-tft-display.service || rollback_failed=1
     systemctl is-active --quiet p900-tft-backlight.service || rollback_failed=1
-    restored_overlays="$(sudo -n dtoverlay -l 2>/dev/null || true)"
-    printf '%s\n' "$restored_overlays" | grep -Fq 'compatible=p900-st7789' || rollback_failed=1
+    grep -Fxq 'OF_COMPATIBLE_1=panel-mipi-dbi-spi' /sys/bus/spi/devices/spi0.0/uevent || rollback_failed=1
+    [ "$(cat /sys/bus/spi/devices/spi0.0/uevent 2>/dev/null || true)" = "$runtime_panel_before" ] || rollback_failed=1
+    test "$(basename "$(readlink -f /sys/bus/spi/devices/spi0.0/driver 2>/dev/null || true)")" = panel-mipi-dbi-spi || rollback_failed=1
     current_config_hash="$(sudo -n sha256sum "$boot_config" 2>/dev/null | awk '{print $1}' || true)"
     original_config_hash="$(sudo -n sha256sum "$backup_dir/config.txt" 2>/dev/null | awk '{print $1}' || true)"
     [ -n "$current_config_hash" ] && [ "$current_config_hash" = "$original_config_hash" ] || rollback_failed=1
@@ -757,7 +727,7 @@ PY
       fi
     fi
     if [ "$rollback_failed" -eq 0 ]; then
-      echo "TFT_MIGRATION_ROLLED_BACK backup=$backup_dir old_renderer=active old_overlay=restored reboot_performed=no" >&2
+      echo "TFT_MIGRATION_ROLLED_BACK backup=$backup_dir old_renderer=active runtime_panel=unchanged reboot_performed=no" >&2
     else
       echo "TFT_MIGRATION_RECOVERY_INCOMPLETE backup=$backup_dir manual_attention_required=yes reboot_performed=no" >&2
       rc=91
@@ -793,9 +763,9 @@ test "$(systemctl is-enabled p900-tft-backlight.service)" = enabled
 test "$(systemctl is-active pan-tilt-gimbal-api.service)" = active
 test "$(systemctl is-active pan-tilt-gimbal-imu-observer.service)" = active
 test "$(grep -Fxc 'include p900-st7789.txt' "$boot_config")" -eq 1
-overlay_at_apply="$(sudo -n dtoverlay -l)"
-printf '%s\n' "$overlay_at_apply" | grep -Fq 'compatible=p900-st7789'
-printf '%s\n' "$overlay_at_apply" | grep -Fq 'spi0-2cs'
+runtime_panel_before="$(sudo -n cat /sys/bus/spi/devices/spi0.0/uevent)"
+printf '%s\n' "$runtime_panel_before" | grep -Fxq 'OF_COMPATIBLE_0=p900-st7789'
+printf '%s\n' "$runtime_panel_before" | grep -Fxq 'OF_COMPATIBLE_1=panel-mipi-dbi-spi'
 gpio17_at_apply="$(sudo -n pinctrl get 17)"
 printf '%s\n' "$gpio17_at_apply" | grep -Fq 'GPIO17 = output'
 printf '%s\n' "$gpio17_at_apply" | grep -Fq '| hi'
@@ -826,9 +796,9 @@ imu_pid_before="$(systemctl show pan-tilt-gimbal-imu-observer.service -p MainPID
 fan_pid_before="$(systemctl show pan-tilt-gimbal-fan-api.service -p MainPID --value)"
 experiment_state_before="$(systemctl show pan-tilt-sine-exp-api.service -p ActiveState --value 2>/dev/null || true)"
 experiment_pid_before="$(systemctl show pan-tilt-sine-exp-api.service -p MainPID --value 2>/dev/null || true)"
-overlay_before="$(sudo -n dtoverlay -l)"
-printf '%s\n' "$overlay_before" | grep -Fq 'compatible=p900-st7789'
-printf '%s\n' "$overlay_before" | grep -Fq 'spi0-2cs'
+runtime_panel_before="$(sudo -n cat /sys/bus/spi/devices/spi0.0/uevent)"
+printf '%s\n' "$runtime_panel_before" | grep -Fxq 'OF_COMPATIBLE_0=p900-st7789'
+printf '%s\n' "$runtime_panel_before" | grep -Fxq 'OF_COMPATIBLE_1=panel-mipi-dbi-spi'
 boot_config_before_hash="$(sudo -n sha256sum "$boot_config" | awk '{print $1}')"
 cmdline_hash="$(sudo -n sha256sum /boot/firmware/cmdline.txt | awk '{print $1}')"
 cursor_arg='vt.global_cursor_default=0'
@@ -942,14 +912,11 @@ test "$(sudo -n sha256sum "$cmdline" | awk '{print $1}')" = "$new_cmdline_hash"
 test "$(sudo -n awk 'END { print NR }' "$cmdline")" -eq 1
 test "$(sudo -n grep -Eo 'vt[.]global_cursor_default=[^[:space:]]+' "$cmdline" | wc -l | tr -d ' ')" -eq 1
 
-# Stop the only legacy framebuffer writer before changing the live overlay.
-sudo -n systemctl stop p900-tft-display.service
+# The panel/overlay is boot-loaded. Do not detach or reload its SPI device live;
+# the new renderer uses the already-bound 240x320 framebuffer. The renamed
+# overlay is persisted for the next boot and remains explicitly unverified here.
+sudo -n systemctl disable --now p900-tft-display.service p900-tft-backlight.service
 old_renderer_stopped=1
-overlay_migration_started=1
-sudo -n dtoverlay -r mipi-dbi-spi
-if ! sudo -n dtoverlay -l | grep -Fq 'spi0-2cs'; then sudo -n dtoverlay spi0-2cs no_miso; fi
-sudo -n dtoverlay mipi-dbi-spi spi0-0 write-only speed=24000000 \
-  'compatible=gimbal-st7789\0panel-mipi-dbi-spi' width=240 height=320 reset-gpio=25 dc-gpio=24
 driver_path=''
 for attempt in $(seq 1 30); do
   driver_path="$(readlink -f /sys/bus/spi/devices/spi0.0/driver 2>/dev/null || true)"
@@ -957,6 +924,7 @@ for attempt in $(seq 1 30); do
   sleep 1
 done
 test "$(basename "$driver_path")" = panel-mipi-dbi-spi
+grep -Fxq 'OF_COMPATIBLE_0=p900-st7789' /sys/bus/spi/devices/spi0.0/uevent
 sudo -n systemctl daemon-reload
 sudo -n systemctl enable --now pan-tilt-gimbal-tft-backlight.service
 test "$(systemctl is-active pan-tilt-gimbal-tft-backlight.service)" = active
@@ -1061,9 +1029,8 @@ PY
 done
 test "$capture_renderer_ready" -eq 1
 
-# Retire old names only after the new renderer has produced multiple fresh
-# frames and its process-reported source hash matches this release.
-sudo -n systemctl disable --now p900-tft-display.service p900-tft-backlight.service
+# Both legacy units were stopped and disabled before either new TFT unit was
+# started; do not issue a second control operation after frame verification.
 old_units_disabled=1
 test "$(systemctl is-enabled pan-tilt-gimbal-tft-display.service)" = enabled
 test "$(systemctl is-enabled pan-tilt-gimbal-tft-backlight.service)" = enabled
@@ -1075,11 +1042,12 @@ test "$(systemctl show pan-tilt-gimbal-fan-api.service -p MainPID --value)" = "$
 test "$(systemctl show pan-tilt-sine-exp-api.service -p ActiveState --value 2>/dev/null || true)" = "$experiment_state_before"
 test "$(systemctl show pan-tilt-sine-exp-api.service -p MainPID --value 2>/dev/null || true)" = "$experiment_pid_before"
 test "$(sudo -n pinctrl get 17)" = "$gpio17_before"
-sudo -n dtoverlay -l | grep -Fq 'compatible=gimbal-st7789'
+grep -Fxq 'OF_COMPATIBLE_0=p900-st7789' /sys/bus/spi/devices/spi0.0/uevent
+grep -Fxq 'OF_COMPATIBLE_1=panel-mipi-dbi-spi' /sys/bus/spi/devices/spi0.0/uevent
 test "$(grep -Fxc 'include gimbal-st7789.txt' "$boot_config")" -eq 1
 
 sudo -n install -d -o root -g root -m 0750 "${receipt%/*}"
-sudo -n /usr/bin/python3 - "$receipt" "$release_id" "$source_commit" "$display_hash" "$display_unit_hash" "$backlight_hash" "$backlight_unit_hash" "$config_hash" "$firmware_hash" "$backup_dir" "$driver_path" "$api_pid_before" "$imu_pid_before" "$fan_pid_before" "$framebuffer_capture" "$framebuffer_capture_hash" "$boot_config_before_hash" "$new_config_hash" "$cmdline_hash" "$new_cmdline_hash" "$gpio17_before" "$release_dropin_hash" <<'PY'
+sudo -n /usr/bin/python3 - "$receipt" "$release_id" "$source_commit" "$display_hash" "$display_unit_hash" "$backlight_hash" "$backlight_unit_hash" "$config_hash" "$firmware_hash" "$backup_dir" "$driver_path" "$api_pid_before" "$imu_pid_before" "$fan_pid_before" "$framebuffer_capture" "$framebuffer_capture_hash" "$boot_config_before_hash" "$new_config_hash" "$cmdline_hash" "$new_cmdline_hash" "$gpio17_before" "$release_dropin_hash" "$runtime_panel_before" <<'PY'
 import json
 import os
 import sys
@@ -1101,6 +1069,8 @@ payload = {
     "cmdline_runtime_sha256": sys.argv[20],
     "gpio17_before": sys.argv[21],
     "release_dropin_sha256": sys.argv[22],
+    "runtime_panel_uevent_before": sys.argv[23],
+    "runtime_panel_uevent_after": sys.argv[23],
     "runtime_verified": False, "migration_state": "verification_in_progress",
     "boot_persistence_verified": False,
     "reboot_performed": False,

@@ -20,7 +20,9 @@ def test_legacy_tft_migration_is_scoped_and_has_recovery_guards() -> None:
     assert "/usr/local/sbin/p900-tft-display:b2a80f23fc1aa97d7ab1a772fbf87bffe4813aab84a2b34b0b4e7cb1d1bf3a6a" in script
     assert "include p900-st7789.txt" in script
     assert "include gimbal-st7789.txt" in script
-    assert "ROLLBACK_ERROR: could not restore the known P900 overlay" in script
+    assert "runtime_panel_bound()" in script
+    assert "OF_COMPATIBLE_0=p900-st7789" in script
+    assert "dtoverlay -r mipi-dbi-spi" not in script
     assert "TFT_MIGRATION_ROLLED_BACK" in script
     assert "TFT_MIGRATION_RECOVERY_INCOMPLETE" in script
     assert "rollback_failed=0" in script
@@ -42,13 +44,20 @@ def test_legacy_tft_migration_is_scoped_and_has_recovery_guards() -> None:
     assert 'payload.get("migration_state")' in script
     assert 'write_receipt_state rollback_in_progress false' in script
     assert 'write_receipt_state rolled_back false' in script
-    assert 'TFT_MIGRATION_ROLLED_BACK release_id=%s old_renderer=active old_overlay=restored reboot_performed=no' in script
+    assert 'TFT_MIGRATION_ROLLED_BACK release_id=%s old_renderer=active runtime_panel=unchanged reboot_performed=no' in script
     assert 'payload.get("cmdline_runtime_sha256")' in script
     assert 'payload.get("cmdline_before_sha256")' in script
     assert "vt.global_cursor_default=0" in script
     assert 'systemctl is-active p900-tft-display.service' in script
     assert 'systemctl is-active pan-tilt-gimbal-tft-display.service' in script
     assert 'display["render_count"] >= 2' in script
+    assert 'systemctl disable --now p900-tft-display.service p900-tft-backlight.service' in script
+    assert script.index('systemctl disable --now p900-tft-display.service p900-tft-backlight.service') < script.index(
+        'systemctl enable --now pan-tilt-gimbal-tft-backlight.service'
+    )
+    assert '"boot_persistence_verified": False' in script
+    assert '"runtime_panel_uevent_before": sys.argv[23]' in script
+    assert '"runtime_panel_uevent_after": sys.argv[23]' in script
     assert 'pid != "$gimbal_pid_before"' in script or '[[ "$pid" != "$gimbal_pid_before" ]]' in script
     assert script.index('systemctl stop pan-tilt-gimbal-tft-display.service\n') < script.index(
         '"$display" capture --device-hint spi0.0'

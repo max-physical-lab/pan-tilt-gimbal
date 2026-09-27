@@ -20,11 +20,13 @@ bash deploy/release-gimbal.sh rollback --receipt /tmp/gimbal-release-receipt.jso
 `rollback --receipt` accepts only a schema-valid, digest-valid successful receipt for exactly `legacy-tft-migration` with rollback support and a known backup. It invokes the deployer as `bash deploy/migrate-legacy-tft.sh --rollback <release-id>`; the target is fixed inside that deployer and the CLI has no host argument. The CLI accepts success only when the process exits 0 and stdout is exactly one line:
 
 ```text
-TFT_MIGRATION_ROLLED_BACK release_id=<id> old_renderer=active old_overlay=restored reboot_performed=no
+TFT_MIGRATION_ROLLED_BACK release_id=<id> old_renderer=active runtime_panel=unchanged reboot_performed=no
 ```
 
-On confirmed success, the local receipt is atomically changed to `status: rolled_back`, given a UTC rollback timestamp and SHA-256 of the exact success output, then resealed. A failed deployer or any extra, missing, or mismatched output leaves the local receipt unchanged. Rollback restores the old renderer and overlay without rebooting.
+On confirmed success, the local receipt is atomically changed to `status: rolled_back`, given a UTC rollback timestamp and SHA-256 of the exact success output, then resealed. A failed deployer or any extra, missing, or mismatched output leaves the local receipt unchanged. Rollback restores the old renderer and boot configuration without changing the panel device tree during the current boot.
+
+The Pi's panel is created from the boot device tree and is not listed by `dtoverlay -l` (which reports runtime-loaded overlays only). Migration validates `/sys/bus/spi/devices/spi0.0/uevent` and its bound driver, never unloads/reloads the live SPI panel, and writes the renamed overlay include for the next boot. `verify` reports current renderer/process identity, the observed runtime panel compatible, and `boot_persistence_verified` separately. If the current kernel still reports `p900-st7789`, the renderer can be runtime-verified while boot persistence remains pending; only a later authorized reboot can verify the renamed compatible on a cold start.
 
 Initial TFT deploy helpers (`deploy-gimbal-tft-display.sh` and `deploy-gimbal-tft-status.sh`), API/observer deployers, and fan deployers are not approved by this CLI. Their components are mapped for review but `apply` refuses them. Unknown paths and services fail closed. Verification never infers a running release identity from installed-file hashes; absent process evidence is reported as `unknown`.
 
-This tooling has only been tested locally with mocked Git/SSH/subprocess behavior. Running `verify --preflight`, `apply`, `rollback`, or `verify` for a runtime component can contact Lyra; no deployment or device operation was performed while implementing this change.
+Repository tests validate manifest gates, mocked transport, service-state parsing, identity checks, and rollback receipts. A green unit-test run is not deployment proof: use the saved preflight and release receipts plus a fresh read-only `verify` result to distinguish deployed state from confirmed runtime state. TFT boot persistence is reported independently and requires a later authorized cold boot to verify.

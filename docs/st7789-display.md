@@ -56,23 +56,31 @@ TFT 也會被 Pi 的 `tty1` framebuffer console 使用；其閃爍游標可能�
 → `verify` 流程，讓來源 commit、五個部署檔及產生的面板初始化韌體都被固定與核對；
 直接呼叫底層遷移器只用於受控維護／除錯，不代表完成正式發布。
 
-遷移前會確認 Lyra、Pi 4B、舊顯示與背光服務、舊 overlay、開機設定、TFT API／IMU
-服務及 GPIO17 狀態，並再次於目標鎖內核對可變條件。它只停用舊 TFT 寫入者，設定
-新版 overlay、韌體、顯示與背光服務；不重啟 API、IMU、風扇或 CAN 控制核心，不改
-GPIO17、不送馬達命令，也不重開機。切換失敗時會嘗試恢復舊服務與 overlay，並且只在
+遷移前會確認 Lyra、Pi 4B、舊顯示與背光服務、核心目前實際綁定的 SPI 面板、開機設定、
+TFT API／IMU 服務及 GPIO17 狀態，並再次於目標鎖內核對可變條件。`dtoverlay -l` 只列出
+執行期動態載入的 overlay；Pi 開機時載入的面板要以 SPI 裝置的 device-tree `uevent`
+與實際 driver 核對，不能因為 overlay 清單為空就誤判面板不存在。
+
+這次遷移只停用舊 TFT 顯示／背光服務，設定新版開機 overlay、韌體、顯示與背光服務；
+因面板由開機 device tree 建立，遷移不會嘗試即時卸載／重載 SPI 面板，避免裝置消失、
+核心仍持有舊面板或重複建立 `panel@0`。新版 renderer 使用目前已綁定的 240×320 framebuffer；
+執行期的 panel compatible 可能仍顯示舊 `p900-st7789`，直到下一次授權重開機。此時能驗證
+的是正在執行的畫面服務與下次開機設定已準備好，不能宣稱新 overlay 已在本次開機生效。
+遷移不重啟 API、IMU、風扇或 CAN 控制核心，不改 GPIO17、不送馬達命令，也不重開機。
+切換失敗時會嘗試恢復舊服務與開機設定，不觸碰執行期面板；並且只在
 確認回復完成時輸出 `TFT_MIGRATION_ROLLED_BACK`；否則明確輸出
 `TFT_MIGRATION_RECOVERY_INCOMPLETE`，不能把它當作成功。
 
 成功發布也有明確的人工回復入口：
 `bash deploy/release-gimbal.sh rollback --receipt <發布收據.json>`。它只接受本次成功發布
-的收據，並重新確認 Lyra 上的檔案雜湊、服務、overlay、GPIO17 與備份後，依序停止新版
-renderer／背光、還原舊 `config.txt` 和 `cmdline.txt`、套回 P900 overlay，再啟動舊 renderer。
-只有舊 renderer 寫出新的有效畫面、舊 overlay／開機設定正確、新服務已停用，且 GPIO17
+的收據，並重新確認 Lyra 上的檔案雜湊、服務、目前面板 driver、GPIO17 與備份後，依序停止新版
+renderer／背光、還原舊 `config.txt` 和 `cmdline.txt`，再啟動舊 renderer。回復不會在線上
+改動 device tree；目前綁定的 ST7789 面板保持不變。只有舊 renderer 寫出新的有效畫面、舊開機設定正確、新服務已停用，且 GPIO17
 未變，才會把遠端與本機收據標為已回復。若回復中途失敗，程序會嘗試復原至新版螢幕；
 不確定時會明確回報，保留兩版檔案和備份，不重開 Pi。成功回復後重跑命令可核對既有
 回復結果並完成本機收據同步，不會重做切換。
 
-成功收據會保存檔案雜湊、服務 PID、GPIO17 前後狀態、韌體／overlay、framebuffer 擷取
+成功收據會保存檔案雜湊、服務 PID、GPIO17 前後狀態、韌體／開機 overlay、framebuffer 擷取
 路徑與雜湊、原始及更新後的開機設定雜湊，並標示 `runtime_verified=true`。framebuffer PPM 可證明核心 framebuffer
 中已有畫面像素，但不等於光學量測；實體亮屏仍須由現場照片／目視確認。開機設定
 切換後尚未重開機時只算「目前運行已驗證／開機持久性待驗證」，不得宣稱冷開機也已驗證。

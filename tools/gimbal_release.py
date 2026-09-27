@@ -24,7 +24,7 @@ MANIFEST_SCHEMA = "pan-tilt-gimbal.release-manifest.v1"
 PREFLIGHT_SCHEMA = "pan-tilt-gimbal.release-preflight.v1"
 RECEIPT_SCHEMA = "pan-tilt-gimbal.release-receipt.v1"
 APPROVED_MIGRATION_COMMIT = "0da4b072d5a98b4a03a8f68528c6bd3863cfd8a7"
-APPROVED_MIGRATION_DEPLOYER_SHA256 = "0383e4b153301f02cb08b5ac7c0c5554cd25f13f119b3b822cdb99f1db6739a1"
+APPROVED_MIGRATION_DEPLOYER_SHA256 = "a4e7f83fdf0cf0e3cdc53fca320793564ab704376bb2a3e8e9c3fe878f5190eb"
 LYRA_HOST = "Lyra"
 LYRA_TARGET = "chenliangyu@100.99.30.38"
 MIGRATION_DEPLOYER = "deploy/migrate-legacy-tft.sh"
@@ -51,7 +51,7 @@ MIGRATION_PREFLIGHT_CHECKS = frozenset(
         "new_tft_paths_unowned",
         "legacy_boot_include_exact",
         "cmdline_cursor_setting_safe",
-        "legacy_overlay_and_driver_present",
+        "legacy_runtime_panel_and_driver_present",
         "gpio17_output_high_and_readable",
         "migration_lock_clear",
         "privileged_read_checks_available",
@@ -1200,7 +1200,14 @@ def migration_preflight():
         value == cursor_arg for value in cursor_values
     )
     gpio17 = value([\"sudo\", \"-n\", \"pinctrl\", \"get\", \"17\"])
-    overlays = value([\"dtoverlay\", \"-l\"])
+    try:
+        panel_uevent = Path(\"/sys/bus/spi/devices/spi0.0/uevent\").read_text(encoding=\"utf-8\")
+    except OSError:
+        panel_uevent = \"\"
+    panel_values = dict(
+        line.split(\"=\", 1) for line in panel_uevent.splitlines() if \"=\" in line
+    )
+    panel_compatible = panel_values.get(\"OF_COMPATIBLE_0\", \"unknown\")
     driver = os.path.basename(os.path.realpath(\"/sys/bus/spi/devices/spi0.0/driver\"))
     services = {
         name: unit_state(name)
@@ -1238,8 +1245,9 @@ def migration_preflight():
         \"legacy_boot_include_exact\": config_lines.count(\"include p900-st7789.txt\") == 1
             and not any(re.match(r\"^\\s*include\\s+.*gimbal-st7789\", line) for line in config_lines),
         \"cmdline_cursor_setting_safe\": cmdline_cursor_setting_safe,
-        \"legacy_overlay_and_driver_present\": \"compatible=p900-st7789\" in overlays
-            and \"spi0-2cs\" in overlays and driver == \"panel-mipi-dbi-spi\",
+        \"legacy_runtime_panel_and_driver_present\": panel_compatible == \"p900-st7789\"
+            and panel_values.get(\"OF_COMPATIBLE_1\") == \"panel-mipi-dbi-spi\"
+            and driver == \"panel-mipi-dbi-spi\",
         \"gpio17_output_high_and_readable\": \"GPIO17 = output\" in gpio17 and \"| hi\" in gpio17,
         \"migration_lock_clear\": lock_is_clear(),
         \"privileged_read_checks_available\": command([\"sudo\", \"-n\", \"true\"]).returncode == 0,
@@ -1251,6 +1259,7 @@ def migration_preflight():
         \"checks\": checks,
         \"services\": services,
         \"gpio17_observed\": gpio17,
+        \"runtime_panel_compatible\": panel_compatible,
         \"temporary_experiment_observed\": {\"state\": exp_state or \"unknown\", \"pid\": exp_pid or \"unknown\"},
         \"release_identity\": \"unknown\",
         \"release_identity_source\": None,
@@ -1283,6 +1292,22 @@ def migration_verify():
     except (OSError, json.JSONDecodeError):
         receipt_value = {}
     receipt = receipt_value if isinstance(receipt_value, dict) else {}
+    try:
+        panel_uevent = Path(\"/sys/bus/spi/devices/spi0.0/uevent\").read_text(encoding=\"utf-8\")
+    except OSError:
+        panel_uevent = \"\"
+    panel_values = dict(
+        line.split(\"=\", 1) for line in panel_uevent.splitlines() if \"=\" in line
+    )
+    panel_compatible = panel_values.get(\"OF_COMPATIBLE_0\", \"unknown\")
+    panel_driver = os.path.basename(os.path.realpath(\"/sys/bus/spi/devices/spi0.0/driver\"))
+    try:
+        boot_config_lines = Path(\"/boot/firmware/config.txt\").read_text(encoding=\"utf-8\").splitlines()
+    except OSError:
+        boot_config_lines = []
+    boot_overlay_configured = boot_config_lines.count(\"include gimbal-st7789.txt\") == 1 and not any(
+        re.match(r\"^\\s*include\\s+.*p900-st7789\", line) for line in boot_config_lines
+    )
     checks = {
         \"new_display_active_and_enabled\": services[\"pan-tilt-gimbal-tft-display.service\"][\"active\"] == \"active\"
             and services[\"pan-tilt-gimbal-tft-display.service\"][\"enabled\"] == \"enabled\",
@@ -1302,6 +1327,10 @@ def migration_verify():
             and receipt.get(\"reboot_performed\") is False,
         \"runtime_sources_healthy\": isinstance(source_errors, dict)
             and all(key in source_errors and source_errors[key] is None for key in (\"api\", \"fan\")),
+        \"runtime_panel_driver_bound\": panel_compatible in {\"p900-st7789\", \"gimbal-st7789\"}
+            and panel_values.get(\"OF_COMPATIBLE_1\") == \"panel-mipi-dbi-spi\"
+            and panel_driver == \"panel-mipi-dbi-spi\",
+        \"boot_overlay_configured\": boot_overlay_configured,
     }
     return {
         \"passed\": all(checks.values()),
@@ -1311,6 +1340,8 @@ def migration_verify():
         \"running_release_identity_source\": f\"/proc/{pid}/environ:GIMBAL_RELEASE_ID\" if process_release else None,
         \"process_id\": pid or \"unknown\",
         \"status_release_id_cross_check\": reported_status_id or \"unknown\",
+        \"runtime_panel_compatible\": panel_compatible,
+        \"boot_persistence_verified\": panel_compatible == \"gimbal-st7789\" and boot_overlay_configured,
         \"backup_dir\": receipt.get(\"backup_dir\") if receipt else None,
         \"rollback_supported\": receipt.get(\"release_id\") == expected_release
             and receipt.get(\"runtime_verified\") is True
@@ -1406,6 +1437,7 @@ def _preflight_receipt(manifest: dict[str, Any], remote: dict[str, Any]) -> dict
         "checks": checks,
         "services": remote.get("services", {}),
         "gpio17_observed": remote.get("gpio17_observed", "unknown"),
+        "runtime_panel_compatible": remote.get("runtime_panel_compatible", "unknown"),
         "temporary_experiment_observed": remote.get("temporary_experiment_observed", {}),
         "running_release_identity": "unknown",
         "running_release_identity_source": None,
@@ -1457,6 +1489,8 @@ def verify_release(root: Path, manifest: dict[str, Any], *, preflight: bool = Fa
                 "running_release_identity_source": remote.get("running_release_identity_source"),
                 "process_id": remote.get("process_id", "unknown"),
                 "status_release_id_cross_check": remote.get("status_release_id_cross_check", "unknown"),
+                "runtime_panel_compatible": remote.get("runtime_panel_compatible", "unknown"),
+                "boot_persistence_verified": remote.get("boot_persistence_verified") is True,
                 "backup_dir": remote.get("backup_dir"),
                 "rollback_supported": remote.get("rollback_supported") is True,
             }
@@ -1591,6 +1625,7 @@ def apply_release(
         "backup": {"known": True, "directory": backup.group(1)},
         "rollback_supported": True,
         "reboot_performed": False,
+        "boot_persistence_verified": False,
         "safety_receipts": {
             "gpio17_unchanged": True,
             "temporary_experiments_stopped": False,
@@ -1806,7 +1841,7 @@ def rollback_release(receipt_path: Path, *, root: Path | None = None) -> dict[st
         expected_stdout = (
             "TFT_MIGRATION_ROLLED_BACK "
             f"release_id={receipt_value['release_id']} "
-            "old_renderer=active old_overlay=restored reboot_performed=no\n"
+            "old_renderer=active runtime_panel=unchanged reboot_performed=no\n"
         ).encode("ascii")
         if not isinstance(completed.stdout, bytes) or completed.stdout != expected_stdout:
             actual_stdout = _decode(completed.stdout) if isinstance(completed.stdout, bytes) else repr(completed.stdout)
