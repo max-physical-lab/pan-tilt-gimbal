@@ -89,3 +89,81 @@ def test_api_and_observer_complete_request_id_bound_capture_handshake(
     stopped = roundtrip("stop")
     assert stopped["state"] == "complete"
     assert Path(str(stopped["path"])).is_file()
+
+
+def test_capture_waits_for_api_snapshot_to_observe_new_session(tmp_path: Path) -> None:
+    runtime_dir = tmp_path / "runtime"
+    experiment_root = tmp_path / "captures"
+    observer = Observer(
+        api_url="http://unused.invalid",
+        journal_path=tmp_path / "observer-events.jsonl",
+        runtime_dir=runtime_dir,
+        status_path=runtime_dir / "status.json",
+        experiment_root=experiment_root,
+    )
+    request_id = str(uuid.uuid4())
+    run_id = str(uuid.uuid4())
+    session_id = str(uuid.uuid4())
+    observer.api.latest = {
+        "received_monotonic": time.monotonic(),
+        "gimbal": {"experiment": {"session_id": str(uuid.uuid4()), "state": "failed"}},
+    }
+    observer.capture_request_path.parent.mkdir(parents=True)
+    observer.capture_request_path.write_text(json.dumps({
+        "request_id": request_id,
+        "action": "start",
+        "run_id": run_id,
+        "session_id": session_id,
+    }), encoding="utf-8")
+
+    observer._handle_capture_request()
+    status_path = runtime_dir / "experiment-capture-status.json"
+    assert json.loads(status_path.read_text())["state"] == "waiting_for_api_status"
+    assert not experiment_root.exists()
+
+    observer.api.latest = {
+        "received_monotonic": time.monotonic(),
+        "gimbal": {},
+    }
+    observer._handle_capture_request()
+    assert json.loads(status_path.read_text())["state"] == "waiting_for_api_status"
+    assert not experiment_root.exists()
+
+    observer.api.latest = {
+        "received_monotonic": time.monotonic(),
+        "gimbal": {"experiment": {"session_id": session_id, "state": "calibrating"}},
+    }
+    observer._handle_capture_request()
+    assert json.loads(status_path.read_text())["state"] == "capturing"
+    assert (experiment_root / run_id / "imu.jsonl").is_file()
+
+
+def test_capture_rejects_a_different_active_api_session(tmp_path: Path) -> None:
+    runtime_dir = tmp_path / "runtime"
+    experiment_root = tmp_path / "captures"
+    observer = Observer(
+        api_url="http://unused.invalid",
+        journal_path=tmp_path / "observer-events.jsonl",
+        runtime_dir=runtime_dir,
+        status_path=runtime_dir / "status.json",
+        experiment_root=experiment_root,
+    )
+    request_id = str(uuid.uuid4())
+    observer.capture_request_path.parent.mkdir(parents=True)
+    observer.capture_request_path.write_text(json.dumps({
+        "request_id": request_id,
+        "action": "start",
+        "run_id": str(uuid.uuid4()),
+        "session_id": str(uuid.uuid4()),
+    }), encoding="utf-8")
+    observer.api.latest = {
+        "received_monotonic": time.monotonic(),
+        "gimbal": {"experiment": {"session_id": str(uuid.uuid4()), "state": "running"}},
+    }
+
+    observer._handle_capture_request()
+
+    status = json.loads((runtime_dir / "experiment-capture-status.json").read_text())
+    assert status["state"] == "error"
+    assert "another experiment session" in status["error"]
+    assert not experiment_root.exists()

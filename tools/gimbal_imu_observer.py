@@ -791,9 +791,11 @@ class Observer:
         gimbal = latest.get("gimbal")
         experiment = gimbal.get("experiment") if isinstance(gimbal, dict) else None
         if not isinstance(experiment, dict):
-            return "inactive", "gimbal API status has no active experiment"
+            return "unknown", "gimbal API has not yet published experiment ownership"
         if experiment.get("session_id") != session_id:
-            return "inactive", "capture request session does not own the active experiment"
+            if experiment.get("state") in {"preflight", "calibrating", "running", "stopping"}:
+                return "inactive", "another experiment session owns the active capture channel"
+            return "unknown", "gimbal API has not yet observed the requested experiment session"
         if experiment.get("state") not in {"preflight", "calibrating", "running", "stopping"}:
             return "inactive", f"experiment is not active: {experiment.get('state')}"
         return "active", ""
