@@ -22,9 +22,19 @@ def test_legacy_tft_migration_is_scoped_and_has_recovery_guards() -> None:
     assert "include gimbal-st7789.txt" in script
     assert "ROLLBACK_ERROR: could not restore the known P900 overlay" in script
     assert "TFT_MIGRATION_ROLLED_BACK" in script
+    assert "TFT_MIGRATION_RECOVERY_INCOMPLETE" in script
+    assert "rollback_failed=0" in script
+    assert '"$release_dropin:$release_dropin_hash"' in script
     assert 'release.get("release_id") == sys.argv[2]' in script
     assert 'release.get("artifact_sha256") == sys.argv[3]' in script
     assert 'second_count" -gt "$first_count"' in script
+    assert "framebuffer_capture=\"$backup_dir/gimbal-st7789-frame.ppm\"" in script
+    assert "framebuffer_capture_sha256" in script
+
+    # Mutable target facts are checked again only after acquiring the target
+    # migration lock, preventing a stale preflight from authorizing writes.
+    assert script.index("flock -n 9") < script.index("gpio17_at_apply=\"$(sudo -n pinctrl get 17)\"")
+    assert "current_config_hash=\"$(sudo -n sha256sum \"$boot_config\" 2>/dev/null" in script
 
     # The one-time renderer/overlay migration must not reset or control motion,
     # the CAN core, GPIO17 motor power, or unrelated services.

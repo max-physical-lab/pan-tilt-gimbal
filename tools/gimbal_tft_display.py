@@ -408,6 +408,28 @@ def pack_pixel(rgb: tuple[int, int, int], var: _FbVarInfo) -> bytes:
     return packed.to_bytes(size, byteorder="little")
 
 
+def unpack_pixel(pixel: bytes, var: _FbVarInfo) -> tuple[int, int, int]:
+    """Decode one native little-endian framebuffer pixel to RGB888."""
+    packed = int.from_bytes(pixel, byteorder="little")
+    channels = []
+    for field in (var.red, var.green, var.blue):
+        if field.length == 0:
+            channels.append(0)
+            continue
+        maximum = (1 << field.length) - 1
+        value = (packed >> field.offset) & maximum
+        channels.append((value * 255 + maximum // 2) // maximum)
+    return channels[0], channels[1], channels[2]
+
+
+def validate_framebuffer_pixel_layout(var: _FbVarInfo) -> None:
+    """Reject bit layouts the evidence reader/writer cannot faithfully decode."""
+    for name in ("red", "green", "blue"):
+        field = getattr(var, name)
+        if field.length <= 0 or field.offset + field.length > var.bits_per_pixel or field.msb_right:
+            raise RuntimeError(f"unsupported framebuffer {name} channel layout")
+
+
 def find_tft_framebuffer(
     graphics_root: Path = Path("/sys/class/graphics"),
     device_root: Path = Path("/dev"),
@@ -446,6 +468,7 @@ def render_framebuffer(framebuffer: Path, frame: bytes | bytearray | None = None
         pixel_size = (var.bits_per_pixel + 7) // 8
         if pixel_size not in (2, 3, 4):
             raise RuntimeError(f"unsupported framebuffer pixel depth: {var.bits_per_pixel}")
+        validate_framebuffer_pixel_layout(var)
         if fixed.line_length < (var.xoffset + var.xres) * pixel_size:
             raise RuntimeError("framebuffer line stride is smaller than the visible display width")
         last_byte = (var.yoffset + var.yres - 1) * fixed.line_length + (var.xoffset + var.xres) * pixel_size
@@ -479,6 +502,54 @@ def render_framebuffer(framebuffer: Path, frame: bytes | bytearray | None = None
         return var.xres, var.yres, fixed.id.decode(errors="replace").rstrip("\0")
     finally:
         os.close(fd)
+
+
+def capture_framebuffer_ppm(framebuffer: Path) -> bytes:
+    """Read the visible TFT framebuffer into an uncompressed PPM evidence image."""
+    fd = os.open(framebuffer, os.O_RDONLY | os.O_CLOEXEC)
+    try:
+        var = _FbVarInfo()
+        fixed = _FbFixInfo()
+        fcntl.ioctl(fd, FBIOGET_VSCREENINFO, var, True)
+        fcntl.ioctl(fd, FBIOGET_FSCREENINFO, fixed, True)
+        if (var.xres, var.yres) != (WIDTH, HEIGHT):
+            raise RuntimeError(
+                f"unexpected TFT framebuffer mode {var.xres}x{var.yres}; expected {WIDTH}x{HEIGHT}"
+            )
+        pixel_size = (var.bits_per_pixel + 7) // 8
+        if pixel_size not in (2, 3, 4):
+            raise RuntimeError(f"unsupported framebuffer pixel depth: {var.bits_per_pixel}")
+        validate_framebuffer_pixel_layout(var)
+        if fixed.line_length < (var.xoffset + var.xres) * pixel_size:
+            raise RuntimeError("framebuffer line stride is smaller than the visible display width")
+        last_byte = (var.yoffset + var.yres - 1) * fixed.line_length + (var.xoffset + var.xres) * pixel_size
+        if fixed.smem_len < last_byte or fixed.smem_len > 64 * 1024 * 1024:
+            raise RuntimeError("framebuffer memory length is invalid for its reported mode")
+        with mmap.mmap(fd, fixed.smem_len, access=mmap.ACCESS_READ) as mapped:
+            rgb = bytearray(var.xres * var.yres * 3)
+            for y in range(var.yres):
+                source_row = (y + var.yoffset) * fixed.line_length + var.xoffset * pixel_size
+                output_row = y * var.xres * 3
+                for x in range(var.xres):
+                    start = source_row + x * pixel_size
+                    red, green, blue = unpack_pixel(mapped[start : start + pixel_size], var)
+                    target = output_row + x * 3
+                    rgb[target : target + 3] = bytes((red, green, blue))
+        return f"P6\n{var.xres} {var.yres}\n255\n".encode("ascii") + bytes(rgb)
+    finally:
+        os.close(fd)
+
+
+def write_framebuffer_capture(framebuffer: Path, output: Path) -> None:
+    payload = capture_framebuffer_ppm(framebuffer)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    temporary = output.with_name(f".{output.name}.{os.getpid()}.tmp")
+    try:
+        temporary.write_bytes(payload)
+        os.chmod(temporary, 0o640)
+        os.replace(temporary, output)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 class JsonPoller:
@@ -806,7 +877,7 @@ def write_status_snapshot(path: Path, payload: dict[str, Any]) -> None:
 
 
 def runtime_release_identity() -> dict[str, Any]:
-    """Describe the version this process started with, not a disk-only probe."""
+    """Capture a checked source identity and the kernel's process start time."""
     source_path = Path(__file__)
     try:
         with source_path.open("rb") as source_file:
@@ -814,11 +885,30 @@ def runtime_release_identity() -> dict[str, Any]:
     except OSError as error:
         source_hash = None
         LOG.warning("cannot hash the running TFT entrypoint: %s", error)
+    expected_hash = os.environ.get("GIMBAL_RELEASE_ARTIFACT_SHA256") or None
+    if expected_hash and source_hash != expected_hash:
+        raise RuntimeError(
+            "TFT release artifact hash mismatch: "
+            f"expected {expected_hash}, loaded entrypoint is {source_hash}"
+        )
+    process_started_at = datetime.now().astimezone().isoformat(timespec="seconds")
+    try:
+        # /proc/self/stat field 22 is the process start tick count since boot.
+        # Use it instead of the time this helper happens to be called.
+        stat_fields = Path("/proc/self/stat").read_text(encoding="ascii").rsplit(")", 1)[1].split()
+        start_ticks = int(stat_fields[19])
+        uptime_seconds = float(Path("/proc/uptime").read_text(encoding="ascii").split()[0])
+        clock_ticks = os.sysconf("SC_CLK_TCK")
+        started_epoch = time.time() - uptime_seconds + start_ticks / clock_ticks
+        process_started_at = datetime.fromtimestamp(started_epoch).astimezone().isoformat(timespec="seconds")
+    except (OSError, IndexError, ValueError, ZeroDivisionError):
+        LOG.warning("cannot read the kernel process start time; using identity capture time")
     return {
         "release_id": os.environ.get("GIMBAL_RELEASE_ID") or None,
         "artifact": source_path.name,
         "artifact_sha256": source_hash,
-        "process_started_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+        "expected_artifact_sha256": expected_hash,
+        "process_started_at": process_started_at,
     }
 
 
@@ -910,6 +1000,9 @@ def main(argv: list[str] | None = None) -> int:
     subparsers = parser.add_subparsers(dest="command", required=True)
     build = subparsers.add_parser("build-init", help="write kernel MIPI DBI panel init firmware")
     build.add_argument("output", type=Path)
+    capture = subparsers.add_parser("capture", help="capture the current TFT framebuffer as a PPM image")
+    capture.add_argument("--output", type=Path, required=True)
+    capture.add_argument("--device-hint", default="spi0.0")
     render = subparsers.add_parser("render", help="paint one offline-safe frame on the ST7789 framebuffer")
     render.add_argument("--timeout", type=float, default=45.0)
     render.add_argument("--interval", type=float, default=1.0)
@@ -928,6 +1021,12 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "build-init":
         build_init_file(args.output)
         print(f"Wrote {len(encode_firmware())} bytes of ST7789 initialization firmware to {args.output}")
+        return 0
+
+    if args.command == "capture":
+        framebuffer = find_tft_framebuffer(device_hint=args.device_hint)
+        write_framebuffer_capture(framebuffer, args.output)
+        print(f"Captured {framebuffer} to {args.output}")
         return 0
 
     logging.basicConfig(level=getattr(logging, args.log_level), format="%(levelname)s: %(message)s")

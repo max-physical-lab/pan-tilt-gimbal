@@ -5,6 +5,7 @@ import struct
 import importlib.util
 import hashlib
 import os
+from types import SimpleNamespace
 from pathlib import Path
 import sys
 import time
@@ -69,13 +70,23 @@ def test_status_frame_is_centered_and_uses_only_expected_colors() -> None:
 
 def test_runtime_release_identity_is_computed_by_the_running_process(monkeypatch) -> None:
     monkeypatch.setenv("GIMBAL_RELEASE_ID", "release-test-123")
+    expected_hash = hashlib.sha256(Path(display.__file__).read_bytes()).hexdigest()
+    monkeypatch.setenv("GIMBAL_RELEASE_ARTIFACT_SHA256", expected_hash)
 
     identity = display.runtime_release_identity()
 
     assert identity["release_id"] == "release-test-123"
     assert identity["artifact"] == Path(display.__file__).name
-    assert identity["artifact_sha256"] == hashlib.sha256(Path(display.__file__).read_bytes()).hexdigest()
+    assert identity["artifact_sha256"] == expected_hash
+    assert identity["expected_artifact_sha256"] == expected_hash
     assert isinstance(identity["process_started_at"], str)
+
+
+def test_runtime_release_identity_fails_closed_on_artifact_hash_mismatch(monkeypatch) -> None:
+    monkeypatch.setenv("GIMBAL_RELEASE_ARTIFACT_SHA256", "0" * 64)
+
+    with pytest.raises(RuntimeError, match="TFT release artifact hash mismatch"):
+        display.runtime_release_identity()
 
 
 def test_offline_axis_values_are_unavailable_not_zero() -> None:
@@ -420,6 +431,90 @@ def test_rgb565_channel_packing() -> None:
     assert display.pack_pixel((255, 0, 0), var) == struct.pack("<H", 0xF800)
     assert display.pack_pixel((0, 255, 0), var) == struct.pack("<H", 0x07E0)
     assert display.pack_pixel((0, 0, 255), var) == struct.pack("<H", 0x001F)
+    assert display.unpack_pixel(struct.pack("<H", 0xF800), var) == (255, 0, 0)
+    assert display.unpack_pixel(struct.pack("<H", 0x07E0), var) == (0, 255, 0)
+    assert display.unpack_pixel(struct.pack("<H", 0x001F), var) == (0, 0, 255)
+
+
+def test_framebuffer_capture_reads_rgb565_visible_area_without_writing(tmp_path, monkeypatch) -> None:
+    framebuffer = tmp_path / "fb0"
+    framebuffer.write_bytes(b"fake framebuffer")
+    pixel_values = (0xF800, 0x07E0, 0x001F)
+    pixels = b"".join(struct.pack("<H", pixel_values[x % 3]) for y in range(display.HEIGHT) for x in range(display.WIDTH))
+    observed = {"access": None}
+    access_read = display.mmap.ACCESS_READ
+
+    class FakeMapping:
+        def __init__(self, content):
+            self.content = content
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return None
+
+        def __getitem__(self, key):
+            return self.content[key]
+
+    def fake_ioctl(_fd, request, info, _mutate):
+        if request == display.FBIOGET_VSCREENINFO:
+            info.xres = display.WIDTH
+            info.yres = display.HEIGHT
+            info.bits_per_pixel = 16
+            for name, offset, length in (("red", 11, 5), ("green", 5, 6), ("blue", 0, 5)):
+                field = getattr(info, name)
+                field.offset = offset
+                field.length = length
+                field.msb_right = 0
+        elif request == display.FBIOGET_FSCREENINFO:
+            info.line_length = display.WIDTH * 2
+            info.smem_len = len(pixels)
+
+    def fake_mmap(_fd, _length, *, access):
+        observed["access"] = access
+        return FakeMapping(pixels)
+
+    monkeypatch.setattr(display.fcntl, "ioctl", fake_ioctl)
+    monkeypatch.setattr(
+        display,
+        "mmap",
+        SimpleNamespace(mmap=fake_mmap, ACCESS_READ=access_read),
+    )
+
+    image = display.capture_framebuffer_ppm(framebuffer)
+
+    header = b"P6\n240 320\n255\n"
+    assert image.startswith(header)
+    assert image[len(header) : len(header) + 9] == bytes((255, 0, 0, 0, 255, 0, 0, 0, 255))
+    assert observed["access"] == access_read
+    assert framebuffer.read_bytes() == b"fake framebuffer"
+
+
+def test_framebuffer_capture_rejects_unsupported_channel_layout(tmp_path, monkeypatch) -> None:
+    framebuffer = tmp_path / "fb0"
+    framebuffer.write_bytes(b"fake framebuffer")
+
+    def fake_ioctl(_fd, request, info, _mutate):
+        if request == display.FBIOGET_VSCREENINFO:
+            info.xres = display.WIDTH
+            info.yres = display.HEIGHT
+            info.bits_per_pixel = 16
+            for name, offset, length, msb_right in (
+                ("red", 11, 5, 0), ("green", 5, 6, 0), ("blue", 0, 5, 1)
+            ):
+                field = getattr(info, name)
+                field.offset = offset
+                field.length = length
+                field.msb_right = msb_right
+        elif request == display.FBIOGET_FSCREENINFO:
+            info.line_length = display.WIDTH * 2
+            info.smem_len = display.WIDTH * display.HEIGHT * 2
+
+    monkeypatch.setattr(display.fcntl, "ioctl", fake_ioctl)
+
+    with pytest.raises(RuntimeError, match="unsupported framebuffer blue channel layout"):
+        display.capture_framebuffer_ppm(framebuffer)
 
 
 def test_xrgb8888_channel_packing() -> None:
