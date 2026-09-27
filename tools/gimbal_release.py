@@ -24,7 +24,7 @@ MANIFEST_SCHEMA = "pan-tilt-gimbal.release-manifest.v1"
 PREFLIGHT_SCHEMA = "pan-tilt-gimbal.release-preflight.v1"
 RECEIPT_SCHEMA = "pan-tilt-gimbal.release-receipt.v1"
 APPROVED_MIGRATION_COMMIT = "0da4b072d5a98b4a03a8f68528c6bd3863cfd8a7"
-APPROVED_MIGRATION_DEPLOYER_SHA256 = "a4e7f83fdf0cf0e3cdc53fca320793564ab704376bb2a3e8e9c3fe878f5190eb"
+APPROVED_MIGRATION_DEPLOYER_SHA256 = "cb3870027b14c34c84ab28ec41362249f6fff6ea3c83db4a7efc011a588cb756"
 LYRA_HOST = "Lyra"
 LYRA_TARGET = "chenliangyu@100.99.30.38"
 MIGRATION_DEPLOYER = "deploy/migrate-legacy-tft.sh"
@@ -52,7 +52,7 @@ MIGRATION_PREFLIGHT_CHECKS = frozenset(
         "legacy_boot_include_exact",
         "cmdline_cursor_setting_safe",
         "legacy_runtime_panel_and_driver_present",
-        "gpio17_output_high_and_readable",
+        "gpio17_output_state_readable",
         "migration_lock_clear",
         "privileged_read_checks_available",
     }
@@ -1248,7 +1248,8 @@ def migration_preflight():
         \"legacy_runtime_panel_and_driver_present\": panel_compatible == \"p900-st7789\"
             and panel_values.get(\"OF_COMPATIBLE_1\") == \"panel-mipi-dbi-spi\"
             and driver == \"panel-mipi-dbi-spi\",
-        \"gpio17_output_high_and_readable\": \"GPIO17 = output\" in gpio17 and \"| hi\" in gpio17,
+        \"gpio17_output_state_readable\": \"GPIO17 = output\" in gpio17
+            and (\"| hi\" in gpio17 or \"| lo\" in gpio17),
         \"migration_lock_clear\": lock_is_clear(),
         \"privileged_read_checks_available\": command([\"sudo\", \"-n\", \"true\"]).returncode == 0,
     }

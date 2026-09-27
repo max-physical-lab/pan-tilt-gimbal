@@ -524,7 +524,7 @@ test "$(grep -Fxc 'include p900-st7789.txt' /boot/firmware/config.txt)" -eq 1
 ! grep -Eq '^[[:space:]]*include[[:space:]].*gimbal-st7789' /boot/firmware/config.txt
 gpio17="$(pinctrl get 17)"
 printf '%s\n' "$gpio17" | grep -Fq 'GPIO17 = output'
-printf '%s\n' "$gpio17" | grep -Fq '| hi'
+printf '%s\n' "$gpio17" | grep -Eq '\| (hi|lo)([[:space:]]|$)'
 grep -Fxq 'OF_COMPATIBLE_0=p900-st7789' /sys/bus/spi/devices/spi0.0/uevent
 grep -Fxq 'OF_COMPATIBLE_1=panel-mipi-dbi-spi' /sys/bus/spi/devices/spi0.0/uevent
 test "$(basename "$(readlink -f /sys/bus/spi/devices/spi0.0/driver)")" = panel-mipi-dbi-spi
@@ -768,7 +768,7 @@ printf '%s\n' "$runtime_panel_before" | grep -Fxq 'OF_COMPATIBLE_0=p900-st7789'
 printf '%s\n' "$runtime_panel_before" | grep -Fxq 'OF_COMPATIBLE_1=panel-mipi-dbi-spi'
 gpio17_at_apply="$(sudo -n pinctrl get 17)"
 printf '%s\n' "$gpio17_at_apply" | grep -Fq 'GPIO17 = output'
-printf '%s\n' "$gpio17_at_apply" | grep -Fq '| hi'
+printf '%s\n' "$gpio17_at_apply" | grep -Eq '\| (hi|lo)([[:space:]]|$)'
 driver_at_apply="$(readlink -f /sys/bus/spi/devices/spi0.0/driver 2>/dev/null || true)"
 test "$(basename "$driver_at_apply")" = panel-mipi-dbi-spi
 for item in \

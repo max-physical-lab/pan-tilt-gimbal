@@ -76,7 +76,7 @@ def test_legacy_tft_migration_is_scoped_and_has_recovery_guards() -> None:
     assert "systemctl restart" not in script
     assert "systemctl reboot" not in script
     assert "pinctrl set 17" not in script
-    assert "pinctrl get 17" in script and "| hi" in script
+    assert "pinctrl get 17" in script and r"\| (hi|lo)" in script
     assert "curl " not in script
     assert "systemctl restart pan-tilt-gimbal-api.service" not in script
     assert "systemctl restart pan-tilt-gimbal-imu-observer.service" not in script

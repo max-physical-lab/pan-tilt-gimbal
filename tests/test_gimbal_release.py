@@ -134,7 +134,7 @@ def make_preflight(manifest: dict, *, checks: dict[str, bool] | None = None, cre
         "legacy_boot_include_exact",
         "cmdline_cursor_setting_safe",
         "legacy_runtime_panel_and_driver_present",
-        "gpio17_output_high_and_readable",
+        "gpio17_output_state_readable",
         "migration_lock_clear",
         "privileged_read_checks_available",
     }

@@ -67,6 +67,7 @@ TFT API／IMU 服務及 GPIO17 狀態，並再次於目標鎖內核對可變條�
 執行期的 panel compatible 可能仍顯示舊 `p900-st7789`，直到下一次授權重開機。此時能驗證
 的是正在執行的畫面服務與下次開機設定已準備好，不能宣稱新 overlay 已在本次開機生效。
 遷移不重啟 API、IMU、風扇或 CAN 控制核心，不改 GPIO17、不送馬達命令，也不重開機。
+GPIO17 無論原本為 HIGH 或 LOW 都會原樣保留；TFT 更新不要求馬達上電。
 切換失敗時會嘗試恢復舊服務與開機設定，不觸碰執行期面板；並且只在
 確認回復完成時輸出 `TFT_MIGRATION_ROLLED_BACK`；否則明確輸出
 `TFT_MIGRATION_RECOVERY_INCOMPLETE`，不能把它當作成功。
