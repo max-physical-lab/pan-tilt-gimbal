@@ -1,11 +1,16 @@
 from __future__ import annotations
 
+import os
+import pty
+
 import pytest
 
 from gimbalctl.gimbal_can import (
     absolute_motion_command,
+    CAN_BITRATE_COMMANDS,
     CanFrame,
     CanProtocolError,
+    GimbalCanError,
     SlcanBus,
     counts_for_degrees,
     decode_encoder,
@@ -42,6 +47,57 @@ def test_canable_discovery_honors_explicit_stable_channel(monkeypatch) -> None:
     monkeypatch.setattr("gimbalctl.gimbal_can.os.path.exists", lambda path: path == configured)
 
     assert find_canable_channel() == configured
+
+
+def test_slcan_clients_take_exclusive_lock_before_tty_configuration(monkeypatch) -> None:
+    master_fd, slave_fd = pty.openpty()
+    channel = os.ttyname(slave_fd)
+    configured: list[tuple[int, str]] = []
+    monkeypatch.setattr(SlcanBus, "_claim_exclusive", lambda self: setattr(self, "_exclusive_claimed", True))
+    monkeypatch.setattr(SlcanBus, "_configure_serial", lambda _self: None)
+    monkeypatch.setattr(SlcanBus, "_flush_input", lambda _self: None)
+    monkeypatch.setattr(
+        SlcanBus,
+        "_slcan_command",
+        lambda self, command: configured.append((id(self), command)),
+    )
+    first = SlcanBus(channel)
+    second = SlcanBus(channel)
+    try:
+        first.__enter__()
+        first_commands = [command for owner, command in configured if owner == id(first)]
+        assert first_commands == ["C", CAN_BITRATE_COMMANDS[first.can_bitrate], "O"]
+
+        with pytest.raises(GimbalCanError, match="locked by another gimbal process"):
+            second.__enter__()
+        assert second._fd is None
+        assert not [command for owner, command in configured if owner == id(second)]
+    finally:
+        first.close()
+        second.close()
+        os.close(master_fd)
+        os.close(slave_fd)
+
+
+def test_failed_tty_exclusive_claim_never_sends_slcan_commands(monkeypatch) -> None:
+    master_fd, slave_fd = pty.openpty()
+    commands: list[str] = []
+
+    def fail_claim(_self: SlcanBus) -> None:
+        raise GimbalCanError("tty owner conflict")
+
+    monkeypatch.setattr(SlcanBus, "_claim_exclusive", fail_claim)
+    monkeypatch.setattr(SlcanBus, "_slcan_command", lambda _self, command: commands.append(command))
+    bus = SlcanBus(os.ttyname(slave_fd))
+    try:
+        with pytest.raises(GimbalCanError, match="tty owner conflict"):
+            bus.__enter__()
+        assert bus._fd is None
+        assert commands == []
+    finally:
+        bus.close()
+        os.close(master_fd)
+        os.close(slave_fd)
 
 
 def test_nonblocking_receive_retries_eagain(monkeypatch) -> None:

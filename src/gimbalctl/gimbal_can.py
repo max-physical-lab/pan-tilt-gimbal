@@ -410,6 +410,7 @@ class SlcanBus:
         self._fd: int | None = None
         self._rx = bytearray()
         self._exclusive_claimed = False
+        self._protocol_access_claimed = False
 
     def __enter__(self) -> "SlcanBus":
         if self.can_bitrate not in CAN_BITRATE_COMMANDS:
@@ -424,7 +425,19 @@ class SlcanBus:
                 ) from exc
             raise
         try:
+            try:
+                # All project SLCAN clients cooperate on the device inode lock.
+                # Acquire it before any TTY/CAN configuration to close the
+                # startup-check-to-open race between old and new API processes.
+                fcntl.flock(self._fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError as exc:
+                fd, self._fd = self._fd, None
+                os.close(fd)
+                raise GimbalCanError(
+                    f"CANable channel is locked by another gimbal process: {self.channel}"
+                ) from exc
             self._claim_exclusive()
+            self._protocol_access_claimed = True
             self._configure_serial()
             self._flush_input()
             self._slcan_command("C")
@@ -442,13 +455,15 @@ class SlcanBus:
     def close(self) -> None:
         if self._fd is None:
             return
-        try:
-            self._slcan_command("C")
-        except OSError:
-            pass
+        if self._protocol_access_claimed:
+            try:
+                self._slcan_command("C")
+            except OSError:
+                pass
         os.close(self._fd)
         self._fd = None
         self._exclusive_claimed = False
+        self._protocol_access_claimed = False
 
     @property
     def exclusive_claimed(self) -> bool:

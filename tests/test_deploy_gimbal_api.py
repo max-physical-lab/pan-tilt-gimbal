@@ -37,7 +37,11 @@ def test_split_api_and_observer_units_have_scoped_runtime_dependencies() -> None
     assert "ExecStart=/usr/bin/python3 /home/chenliangyu/pan-tilt-gimbal/current/tools/gimbal_control_api_facade.py" in api_unit
     assert "/home/chenliangyu/pan-tilt-gimbal/current/tools/gimbal_imu_observer.py" in observer_unit
     assert "Requires=pan-tilt-gimbal-api.service" in observer_unit
-    assert "StateDirectory=pan-tilt-gimbal-imu-observer" in observer_unit
+    assert "RuntimeDirectory=pan-tilt-gimbal-control pan-tilt-gimbal-imu-observer" in control
+    assert "StateDirectory=pan-tilt-gimbal-control pan-tilt-gimbal-imu-observer" in control
+    assert "RuntimeDirectory=pan-tilt-gimbal-imu-observer" not in observer_unit
+    assert "StateDirectory=pan-tilt-gimbal-imu-observer" not in observer_unit
+    assert "ReadWritePaths=/run/pan-tilt-gimbal-imu-observer /var/lib/pan-tilt-gimbal-imu-observer" in observer_unit
 
 
 def test_runtime_deployment_script_has_valid_bash_syntax() -> None:

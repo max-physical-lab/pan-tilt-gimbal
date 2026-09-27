@@ -363,6 +363,16 @@
       const timestamp = Math.max(0, Math.round(Date.now() + controlOwnerServerClockOffsetMs)).toString(36);
       return `${ownerInstanceId}.${timestamp}.${randomId}`;
     }
+    function newIndependentIdempotencyKey(scope) {
+      let randomId;
+      if (globalThis.crypto?.randomUUID) randomId = globalThis.crypto.randomUUID();
+      else {
+        const random = new Uint8Array(16);
+        globalThis.crypto.getRandomValues(random);
+        randomId = Array.from(random, byte => byte.toString(16).padStart(2, '0')).join('');
+      }
+      return `${scope}.${Date.now().toString(36)}.${randomId}`;
+    }
     function keyBelongsToOwner(key, ownerInstanceId) {
       return typeof key === 'string' && key.startsWith(`${ownerInstanceId}.`);
     }
@@ -407,7 +417,14 @@
       const ownerAtSubmit = controlOwnerInstanceId;
       const controlMutation = method === 'POST' && isControlMutationPath(path);
       const legacyControlMutation = controlMutation && legacyControlApiConfirmed;
+      const independentFacadeMutation = method === 'POST'
+        && String(path).split(/[?#]/, 1)[0] === '/api/camera/power';
       let protectedControlMutation = false;
+      if (independentFacadeMutation && !headers.has('Idempotency-Key')) {
+        // Camera power is handled by the HTTP facade, not the CAN control core.
+        // Give it a request token without coupling availability to CAN ownership.
+        headers.set('Idempotency-Key', newIndependentIdempotencyKey('camera'));
+      }
       if (controlMutation) {
         if (!CONTROL_OWNER_ID_PATTERN.test(ownerAtSubmit || '') && !legacyControlApiConfirmed) {
           clearTimeout(timer);

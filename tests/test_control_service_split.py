@@ -7,6 +7,7 @@ import sys
 
 ROOT = Path(__file__).parents[1]
 CORE_UNIT = ROOT / "deploy" / "pan-tilt-gimbal-control.service"
+OBSERVER_UNIT = ROOT / "deploy" / "pan-tilt-gimbal-imu-observer.service"
 FACADE_DROPIN = ROOT / "deploy" / "pan-tilt-gimbal-api.service.d" / "90-control-facade.conf"
 GUARD_PATH = ROOT / "tools" / "gimbal_control_start_guard.py"
 GUARD_SPEC = importlib.util.spec_from_file_location("gimbal_control_start_guard_test", GUARD_PATH)
@@ -30,6 +31,7 @@ def _section_values(text: str, section: str, key: str) -> list[str]:
 
 def test_control_core_is_only_service_granted_the_can_serial_device() -> None:
     core = CORE_UNIT.read_text(encoding="utf-8")
+    observer = OBSERVER_UNIT.read_text(encoding="utf-8")
     api_base = (ROOT / "deploy" / "pan-tilt-gimbal-api.service").read_text(encoding="utf-8")
     facade = FACADE_DROPIN.read_text(encoding="utf-8")
 
@@ -50,8 +52,15 @@ def test_control_core_is_only_service_granted_the_can_serial_device() -> None:
     assert "WantedBy=multi-user.target" not in core
     assert "gimbal_control_start_guard.py" in core
     assert "ReadWritePaths=-/run/pan-tilt-gimbal-handoff" in core
+    assert "RuntimeDirectory=pan-tilt-gimbal-control pan-tilt-gimbal-imu-observer" in core
+    assert "RuntimeDirectoryPreserve=restart" in core
+    assert "StateDirectory=pan-tilt-gimbal-control pan-tilt-gimbal-imu-observer" in core
     assert "gimbal_control_core.py" in "\n".join(_section_values(core, "Service", "ExecStart"))
     assert "ConditionPathExists=/dev/serial/by-id/" in core
+
+    assert "RuntimeDirectory=pan-tilt-gimbal-imu-observer" not in observer
+    assert "StateDirectory=pan-tilt-gimbal-imu-observer" not in observer
+    assert "ReadWritePaths=/run/pan-tilt-gimbal-imu-observer /var/lib/pan-tilt-gimbal-imu-observer" in observer
 
     assert "SupplementaryGroups=dialout" not in api_base
     assert "Requires=pan-tilt-gimbal-control.service" in api_base

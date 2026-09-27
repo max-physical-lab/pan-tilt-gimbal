@@ -75,7 +75,7 @@ const client = createClient(async (path, options) => {
   await client.call('/api/fan/mode', {method: 'POST', body: JSON.stringify({mode: 'on'})});
   await client.call('/api/camera/power', {method: 'POST', body: JSON.stringify({enabled: true})});
   assert.equal(requests[0].options.headers.get('Idempotency-Key'), null);
-  assert.equal(requests[1].options.headers.get('Idempotency-Key'), null);
+  assert.match(requests[1].options.headers.get('Idempotency-Key'), /^camera\.[0-9a-z]+\.[a-f0-9-]{36}$/);
   await assert.rejects(
     client.call('/api/motor/stop', {method: 'POST', body: JSON.stringify({node_id: 1})}),
     /控制服務狀態尚未就緒/,
