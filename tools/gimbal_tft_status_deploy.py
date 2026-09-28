@@ -8,9 +8,11 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 import fcntl
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
+import pwd
 import re
 import shutil
 import stat
@@ -438,11 +440,41 @@ def remote_preflight(expected_unit_hash: str, expected_previous_hash: str) -> di
 
 def _extract_archive(archive_path: str, release_path: Path, hashes: dict[str, str]) -> dict[str, bytes]:
     archive = Path(archive_path)
-    info = archive.lstat()
-    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_size > MAX_ARCHIVE_BYTES:
+    try:
+        descriptor = os.open(
+            archive,
+            os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0),
+        )
+    except OSError as error:
+        raise DeployError("TFT bundle is not a safely readable regular file") from error
+    try:
+        info = os.fstat(descriptor)
+        try:
+            upload_uid = pwd.getpwnam(TARGET.partition("@")[0]).pw_uid
+        except KeyError:
+            upload_uid = -1
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_nlink != 1
+            or info.st_uid not in {os.geteuid(), upload_uid}
+            or info.st_size < 1
+            or info.st_size > MAX_ARCHIVE_BYTES
+        ):
+            raise DeployError("TFT bundle is unsafe or exceeds its size limit")
+        archive_bytes = bytearray()
+        while len(archive_bytes) <= MAX_ARCHIVE_BYTES:
+            chunk = os.read(descriptor, min(65536, MAX_ARCHIVE_BYTES + 1 - len(archive_bytes)))
+            if not chunk:
+                break
+            archive_bytes.extend(chunk)
+        if len(archive_bytes) != info.st_size or len(archive_bytes) > MAX_ARCHIVE_BYTES:
+            raise DeployError("TFT bundle changed while being read")
+    finally:
+        os.close(descriptor)
+    if len(archive_bytes) < 1:
         raise DeployError("TFT bundle is unsafe or exceeds its size limit")
     extracted: dict[str, bytes] = {}
-    with tarfile.open(archive, "r:") as bundle:
+    with tarfile.open(fileobj=io.BytesIO(archive_bytes), mode="r:") as bundle:
         for member in bundle.getmembers():
             name = member.name.removeprefix("./")
             if not member.isfile() or name not in ARTIFACT_PATHS or name in extracted or member.size > MAX_ARTIFACT_BYTES:
