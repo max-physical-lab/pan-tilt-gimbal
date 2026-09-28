@@ -34,6 +34,73 @@ TAILNET_PANEL_DEPLOYER = "deploy/deploy-gimbal-tailnet-panel.sh"
 APPROVED_TAILNET_PANEL_DEPLOYER_SHA256 = "6702cbd1b2b50fbd312f69b7b1f1fbe2e3ecb894cae52f646d336a8878fac30a"
 IMU_OBSERVER_DEPLOYER = "deploy/deploy-gimbal-imu-observer-release.sh"
 APPROVED_IMU_OBSERVER_DEPLOYER_SHA256 = "99ad2e50e0ec53405f15bf5d0788a92d0c80c2ecdc7bf0693cf27994ecfbd7d2"
+CAMERA_STREAM_DEPLOYER = "deploy/deploy-gimbal-camera-stream-release.sh"
+APPROVED_CAMERA_STREAM_DEPLOYER_SHA256 = "3b589df5c9d92e25924183ad24973a5852d74fb0be5e349559d5d9616b2f8aa7"
+CAMERA_STREAM_ENGINE = "tools/gimbal_camera_stream_deploy.py"
+APPROVED_CAMERA_STREAM_ENGINE_SHA256 = "1f9d8ac55b72a1eb3bf66c91e194d569e80796ee24958c44eb26aff30ff3aa1f"
+CAMERA_STREAM_ARTIFACTS = (
+    "deploy/pan-tilt-gimbal-camera.service",
+    "deploy/pan-tilt-gimbal-camera-mediamtx.yml",
+    "tools/gimbal_camera_stream_supervisor.py",
+)
+CAMERA_STREAM_PREFLIGHT_CHECKS = frozenset(
+    {
+        "host_is_lyra",
+        "target_is_pi4",
+        "tailscale_running",
+        "tailnet_ipv4_matches",
+        "camera_detected",
+        "mediamtx_version_supported",
+        "service_account_ready",
+        "unit_owned_or_absent",
+        "unit_dropins_absent",
+        "config_parent_safe",
+        "config_owned_or_absent",
+        "supervisor_parent_safe",
+        "supervisor_owned_or_absent",
+        "backup_root_safe",
+        "release_lock_path_safe",
+        "camera_ports_available",
+        "tailnet_serve_route_ready",
+        "candidate_config_is_tailnet_only",
+        "candidate_supervisor_is_loopback_probe_only",
+        "candidate_unit_is_off_at_boot",
+        "privileged_execution_available",
+    }
+)
+CAMERA_STREAM_RUNTIME_CHECKS = frozenset(
+    {
+        "unit_installed",
+        "config_installed",
+        "supervisor_installed",
+        "service_inactive",
+        "service_disabled",
+        "unit_dropins_absent",
+        "unit_hash_matches",
+        "config_hash_matches",
+        "supervisor_hash_matches",
+        "runtime_file_ownership_and_modes",
+        "tailnet_bindings_exact",
+        "readiness_probe_loopback_only",
+        "recording_disabled",
+        "mediamtx_version_supported",
+        "camera_detected",
+        "tailnet_serve_route_preserved",
+        "preserved_services_unchanged",
+        "camera_ports_unbound",
+    }
+)
+CAMERA_STREAM_PRESERVED_SERVICES = frozenset(
+    {
+        "pan-tilt-gimbal-api.service",
+        "pan-tilt-gimbal-control.service",
+        "pan-tilt-gimbal-panel.service",
+        "pan-tilt-gimbal-imu-observer.service",
+        "pan-tilt-gimbal-fan-api.service",
+        "pan-tilt-gimbal-tft-display.service",
+        "p900-gpio-safe-off.service",
+    }
+)
 IMU_OBSERVER_ARTIFACTS = (
     "src/gimbalctl/__init__.py",
     "src/gimbalctl/imu.py",
@@ -261,13 +328,15 @@ COMPONENTS: dict[str, dict[str, Any]] = {
         "description": "Raspberry Pi Camera Module stream",
         "host": LYRA_HOST,
         "target": LYRA_TARGET,
-        "services": [_service("pan-tilt-gimbal-camera.service", "restart")],
-        "deployer": None,
-        "artifact_paths": [],
+        "services": [_service("pan-tilt-gimbal-camera.service", "install-disabled")],
+        "deployer": CAMERA_STREAM_DEPLOYER,
+        "artifact_paths": list(CAMERA_STREAM_ARTIFACTS),
         "generated_artifacts": [],
-        "deployer_sha256": None,
-        "supported": False,
-        "reason": "No compatible component deployer is registered.",
+        "deployer_sha256": APPROVED_CAMERA_STREAM_DEPLOYER_SHA256,
+        "adapter_engine": CAMERA_STREAM_ENGINE,
+        "adapter_engine_sha256": APPROVED_CAMERA_STREAM_ENGINE_SHA256,
+        "supported": True,
+        "reason": None,
     },
     "gpio-safety": {
         "description": "GPIO17 safety guard",
@@ -517,7 +586,7 @@ SERVICE_ACTION_ALLOWLIST: dict[str, frozenset[tuple[str, str]]] = {
     "gimbal-api": frozenset({("pan-tilt-gimbal-api.service", "restart")}),
     "imu-observer": frozenset({("pan-tilt-gimbal-imu-observer.service", "restart")}),
     "fan-control": frozenset({("pan-tilt-gimbal-fan-api.service", "restart")}),
-    "camera-stream": frozenset({("pan-tilt-gimbal-camera.service", "restart")}),
+    "camera-stream": frozenset({("pan-tilt-gimbal-camera.service", "install-disabled")}),
     "gpio-safety": frozenset({("p900-gpio-safe-off.service", "never-restart")}),
     "network-watchdog": frozenset(
         {
@@ -584,6 +653,7 @@ def validate_component_map() -> None:
                 "stop",
                 "disable",
                 "never-restart",
+                "install-disabled",
             }:
                 raise ReleaseError(f"Unsafe service action in component {component_id}.")
             actual.append((service["unit"], service["action"]))
@@ -656,10 +726,7 @@ TAILSCALE_WATCHDOG_PATHS = {
     "deploy/pan-tilt-gimbal-tailscale-watchdog.timer",
     "deploy/pan-tilt-gimbal-tailscale-watchdog.sh",
 }
-CAMERA_PATHS = {
-    "deploy/pan-tilt-gimbal-camera.service",
-    "deploy/pan-tilt-gimbal-camera-mediamtx.yml",
-}
+CAMERA_PATHS = set(CAMERA_STREAM_ARTIFACTS) | {CAMERA_STREAM_DEPLOYER, CAMERA_STREAM_ENGINE}
 TFT_MIGRATION_PATHS = set(MIGRATION_ARTIFACTS) | {MIGRATION_DEPLOYER}
 RELEASE_TOOLING_PATHS = {
     "deploy/release-gimbal.sh",
@@ -1013,6 +1080,7 @@ def _component_supported(
     artifacts: list[dict[str, Any]],
     deployer: dict[str, Any] | None,
     firmware_hash: str | None,
+    adapter_engine_record: dict[str, Any] | None = None,
 ) -> tuple[bool, list[str]]:
     spec = COMPONENTS[component_id]
     reasons: list[str] = []
@@ -1062,6 +1130,33 @@ def _component_supported(
         changed_paths = {item["path"] for item in changed}
         if not changed_paths.issubset(set(IMU_OBSERVER_ARTIFACTS) | {IMU_OBSERVER_DEPLOYER}):
             reasons.append("The IMU observer release contains paths outside its reviewed runtime closure.")
+    elif component_id == "camera-stream":
+        if commit != head_at_plan:
+            reasons.append("The camera-stream adapter reads the checked-out HEAD; candidate must be HEAD.")
+        if (
+            deployer is None
+            or deployer.get("path") != CAMERA_STREAM_DEPLOYER
+            or deployer.get("sha256") != APPROVED_CAMERA_STREAM_DEPLOYER_SHA256
+            or deployer.get("mode") != "100755"
+        ):
+            reasons.append("The camera-stream release wrapper is absent or does not match its pinned hash.")
+        if (
+            adapter_engine_record is None
+            or adapter_engine_record.get("path") != CAMERA_STREAM_ENGINE
+            or adapter_engine_record.get("sha256") != APPROVED_CAMERA_STREAM_ENGINE_SHA256
+            or adapter_engine_record.get("mode") != "100644"
+        ):
+            reasons.append("The camera-stream release engine is absent or does not match its pinned hash.")
+        if any(item["change"] == "D" for item in changed):
+            reasons.append("The camera-stream adapter does not support deleting runtime artifacts.")
+        if [item.get("path") for item in artifacts] != list(CAMERA_STREAM_ARTIFACTS) or any(
+            item.get("sha256") is None for item in artifacts
+        ):
+            reasons.append("The exact camera unit and MediaMTX configuration artifact set is unavailable.")
+        changed_paths = {item["path"] for item in changed}
+        allowed_paths = set(CAMERA_STREAM_ARTIFACTS) | {CAMERA_STREAM_DEPLOYER, CAMERA_STREAM_ENGINE}
+        if not changed_paths.issubset(allowed_paths):
+            reasons.append("The camera-stream release contains paths outside its reviewed runtime closure.")
     return not reasons, reasons
 
 
@@ -1111,6 +1206,7 @@ def build_manifest(
         component_changes = [record for record in changed_records if path_components[record["path"]] == component_id]
         artifact_records: list[dict[str, Any]] = []
         deployer_record: dict[str, Any] | None = None
+        adapter_engine_record: dict[str, Any] | None = None
         firmware_hash: str | None = None
         refusal_reasons: list[str] = []
 
@@ -1174,6 +1270,29 @@ def build_manifest(
                     "mode": mode,
                     "sha256": hashlib.sha256(content).hexdigest(),
                 }
+        elif component_id == "camera-stream":
+            closure = set(CAMERA_STREAM_ARTIFACTS) | {CAMERA_STREAM_DEPLOYER, CAMERA_STREAM_ENGINE}
+            dirty_closure = sorted(dirty.intersection(candidate_paths | closure))
+            if dirty_closure:
+                raise ReleaseError("Dirty candidate or camera-stream artifact path(s): " + ", ".join(dirty_closure))
+            for path in CAMERA_STREAM_ARTIFACTS:
+                artifact_records.append(_artifact_record(git, commit, path))
+            deployer_file = git.file_at(commit, CAMERA_STREAM_DEPLOYER)
+            if deployer_file is not None:
+                mode, content = deployer_file
+                deployer_record = {
+                    "path": CAMERA_STREAM_DEPLOYER,
+                    "mode": mode,
+                    "sha256": hashlib.sha256(content).hexdigest(),
+                }
+            engine_file = git.file_at(commit, CAMERA_STREAM_ENGINE)
+            if engine_file is not None:
+                mode, content = engine_file
+                adapter_engine_record = {
+                    "path": CAMERA_STREAM_ENGINE,
+                    "mode": mode,
+                    "sha256": hashlib.sha256(content).hexdigest(),
+                }
 
         supported, refusal_reasons = _component_supported(
             component_id,
@@ -1185,10 +1304,10 @@ def build_manifest(
             else artifact_records,
             deployer_record,
             firmware_hash,
+            adapter_engine_record,
         )
         service_actions = [dict(item) for item in spec["services"]]
-        component_records.append(
-            {
+        component_record = {
                 "id": component_id,
                 "description": spec["description"],
                 "host": spec["host"],
@@ -1202,13 +1321,15 @@ def build_manifest(
                 ],
                 "deployer": deployer_record,
                 "transfer_artifacts": artifact_records
-                if component_id in {"legacy-tft-migration", "tailnet-panel", "imu-observer"}
+                if component_id in {"legacy-tft-migration", "tailnet-panel", "imu-observer", "camera-stream"}
                 else [],
                 "apply_supported": supported,
                 "refusal_reasons": refusal_reasons,
                 "introduced_by": spec.get("introduced_by"),
             }
-        )
+        if component_id == "camera-stream":
+            component_record["adapter_engine"] = adapter_engine_record
+        component_records.append(component_record)
 
     manifest = {
         "schema": MANIFEST_SCHEMA,
@@ -1310,6 +1431,7 @@ def _load_preflight(path: Path, manifest: dict[str, Any], *, now: datetime | Non
         "legacy-tft-migration": MIGRATION_PREFLIGHT_CHECKS,
         "tailnet-panel": TAILNET_PANEL_PREFLIGHT_CHECKS,
         "imu-observer": IMU_OBSERVER_PREFLIGHT_CHECKS,
+        "camera-stream": CAMERA_STREAM_PREFLIGHT_CHECKS,
     }.get(component_id)
     if (
         expected_checks is None
@@ -1342,6 +1464,13 @@ def _imu_observer_component(manifest: dict[str, Any]) -> dict[str, Any]:
     return matches[0]
 
 
+def _camera_stream_component(manifest: dict[str, Any]) -> dict[str, Any]:
+    matches = [component for component in manifest["components"] if component["id"] == "camera-stream"]
+    if len(matches) != 1:
+        raise ReleaseError("This operation requires exactly one camera-stream component.")
+    return matches[0]
+
+
 def _release_id(component: dict[str, Any], commit: str) -> str:
     files = {item["path"]: item["sha256"] for item in component["transfer_artifacts"]}
     digest = hashlib.sha256()
@@ -1358,6 +1487,10 @@ def _release_id(component: dict[str, Any], commit: str) -> str:
         if set(files) != set(IMU_OBSERVER_ARTIFACTS):
             raise ReleaseError("IMU observer transfer set differs from the reviewed exact artifact list.")
         paths = IMU_OBSERVER_ARTIFACTS
+    elif component.get("id") == "camera-stream":
+        if set(files) != set(CAMERA_STREAM_ARTIFACTS):
+            raise ReleaseError("Camera-stream transfer set differs from the reviewed exact artifact list.")
+        paths = CAMERA_STREAM_ARTIFACTS
     else:
         raise ReleaseError("No release identity algorithm is registered for this component.")
     for path in paths:
@@ -1895,6 +2028,27 @@ def _imu_observer_preflight_receipt(manifest: dict[str, Any], remote: dict[str, 
     return receipt
 
 
+def _camera_stream_preflight_receipt(manifest: dict[str, Any], remote: dict[str, Any]) -> dict[str, Any]:
+    checks = remote.get("checks")
+    if not isinstance(checks, dict):
+        raise ReleaseError("Lyra camera-stream preflight returned no checks.")
+    receipt = {
+        "schema": PREFLIGHT_SCHEMA,
+        "manifest_sha256": manifest["manifest_sha256"],
+        "created_at_utc": _now_utc(),
+        "host": LYRA_HOST,
+        "target": LYRA_TARGET,
+        "component_id": "camera-stream",
+        "passed": remote.get("passed") is True
+        and set(checks) == CAMERA_STREAM_PREFLIGHT_CHECKS
+        and all(value is True for value in checks.values()),
+        "checks": checks,
+        "state": remote.get("state", {}),
+    }
+    receipt["preflight_sha256"] = _record_digest(receipt, "preflight_sha256")
+    return receipt
+
+
 def _run_tailnet_panel_adapter(
     root: Path,
     mode: str,
@@ -1983,6 +2137,70 @@ def _run_imu_observer_adapter(
     return payload
 
 
+def _run_camera_stream_adapter(
+    root: Path,
+    mode: str,
+    component: dict[str, Any],
+    commit: str,
+    *,
+    backup: str | None = None,
+) -> dict[str, Any]:
+    if mode not in {"preflight", "apply", "verify", "rollback"}:
+        raise ReleaseError("Unsupported camera-stream adapter operation.")
+    deployer = component.get("deployer")
+    engine = component.get("adapter_engine")
+    if (
+        not isinstance(deployer, dict)
+        or deployer.get("path") != CAMERA_STREAM_DEPLOYER
+        or deployer.get("sha256") != APPROVED_CAMERA_STREAM_DEPLOYER_SHA256
+        or deployer.get("mode") != "100755"
+    ):
+        raise ReleaseError("Manifest does not name the pinned camera-stream release wrapper.")
+    if (
+        not isinstance(engine, dict)
+        or engine.get("path") != CAMERA_STREAM_ENGINE
+        or engine.get("sha256") != APPROVED_CAMERA_STREAM_ENGINE_SHA256
+        or engine.get("mode") != "100644"
+    ):
+        raise ReleaseError("Manifest does not name the pinned camera-stream release engine.")
+    wrapper_path = root / CAMERA_STREAM_DEPLOYER
+    engine_path = root / CAMERA_STREAM_ENGINE
+    if (
+        hashlib.sha256(wrapper_path.read_bytes()).hexdigest() != APPROVED_CAMERA_STREAM_DEPLOYER_SHA256
+        or hashlib.sha256(engine_path.read_bytes()).hexdigest() != APPROVED_CAMERA_STREAM_ENGINE_SHA256
+    ):
+        raise ReleaseError("Local camera-stream release adapter files differ from their reviewed hashes.")
+    release_id = _release_id(component, commit)
+    if mode == "rollback":
+        if not backup:
+            raise ReleaseError("Camera-stream rollback requires its recorded backup directory.")
+        command = ["bash", str(wrapper_path), mode, release_id, "--backup", backup]
+    else:
+        pairs = [f"{item['path']}={item['sha256']}" for item in component["transfer_artifacts"]]
+        command = ["bash", str(wrapper_path), mode, release_id, commit, *pairs]
+    completed = subprocess.run(
+        command,
+        cwd=root,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        check=False,
+    )
+    stdout = _decode(completed.stdout)
+    stderr = _decode(completed.stderr)
+    try:
+        payload = json.loads(stdout)
+    except json.JSONDecodeError as error:
+        raise ReleaseError(
+            f"Camera-stream adapter returned malformed JSON: {stderr.strip() or stdout.strip()}"
+        ) from error
+    if not isinstance(payload, dict):
+        raise ReleaseError("Camera-stream adapter result must be a JSON object.")
+    allowed_exit_codes = {0, 1} if mode in {"preflight", "verify"} else {0}
+    if completed.returncode not in allowed_exit_codes:
+        raise ReleaseError("Camera-stream adapter failed: " + str(payload.get("error") or stderr.strip()))
+    return payload
+
+
 def verify_release(root: Path, manifest: dict[str, Any], *, preflight: bool = False) -> dict[str, Any]:
     revalidate_manifest(root, manifest, check_dirty=preflight)
     runtime_components = [item for item in manifest["components"] if item["services"]]
@@ -2000,6 +2218,7 @@ def verify_release(root: Path, manifest: dict[str, Any], *, preflight: bool = Fa
             "legacy-tft-migration",
             "tailnet-panel",
             "imu-observer",
+            "camera-stream",
         }:
             raise ReleaseError("Preflight requires exactly one supported Lyra runtime component.")
         if GitRepository(root).head() != manifest["commit"]:
@@ -2009,6 +2228,8 @@ def verify_release(root: Path, manifest: dict[str, Any], *, preflight: bool = Fa
             if runtime_components[0]["id"] == "legacy-tft-migration"
             else _tailnet_panel_component(manifest)
             if runtime_components[0]["id"] == "tailnet-panel"
+            else _camera_stream_component(manifest)
+            if runtime_components[0]["id"] == "camera-stream"
             else _imu_observer_component(manifest)
         )
         if not component["apply_supported"]:
@@ -2019,6 +2240,9 @@ def verify_release(root: Path, manifest: dict[str, Any], *, preflight: bool = Fa
         if component["id"] == "legacy-tft-migration":
             remote = _run_remote(LYRA_TARGET, "preflight", release_id)
             result = _preflight_receipt(manifest, remote)
+        elif component["id"] == "camera-stream":
+            remote = _run_camera_stream_adapter(root, "preflight", component, manifest["commit"])
+            result = _camera_stream_preflight_receipt(manifest, remote)
         else:
             if component["id"] == "tailnet-panel":
                 remote = _run_tailnet_panel_adapter(root, "preflight", component, manifest["commit"])
@@ -2078,6 +2302,19 @@ def verify_release(root: Path, manifest: dict[str, Any], *, preflight: bool = Fa
                 "running_release_identity": remote.get("evidence", {}).get("runtime_status", {}).get("runtime_release", {}),
                 "sample_stream": remote.get("evidence", {}).get("sse_probe", {}),
                 "preserved_services": remote.get("evidence", {}).get("preserved_services", {}),
+            }
+        elif component["id"] == "camera-stream":
+            remote = _run_camera_stream_adapter(root, "verify", component, manifest["commit"])
+            report = {
+                "id": component["id"],
+                "host": component["host"],
+                "expected_release_identity": _release_id(component, manifest["commit"]),
+                "source_commit": manifest["commit"],
+                "passed": remote.get("passed") is True,
+                "checks": remote.get("checks", {}),
+                "state": remote.get("state", {}),
+                "backup_directory": remote.get("backup_directory"),
+                "rollback_supported": remote.get("rollback_supported") is True,
             }
         else:
             services = component["services"]
@@ -2293,6 +2530,87 @@ def _apply_imu_observer_release(
     return {"receipt": receipt, "deployer_result": payload}
 
 
+def _apply_camera_stream_release(
+    root: Path,
+    manifest: dict[str, Any],
+    preflight_path: Path,
+    receipt_path: Path,
+) -> dict[str, Any]:
+    component = _camera_stream_component(manifest)
+    if not component["apply_supported"]:
+        raise ReleaseError("Camera-stream apply is not supported: " + "; ".join(component["refusal_reasons"]))
+    runtime_components = [item for item in manifest["components"] if item["services"]]
+    if len(runtime_components) != 1 or runtime_components[0]["id"] != "camera-stream":
+        raise ReleaseError("Camera-stream apply requires exactly one runtime component and no mixed service release.")
+    if [item.get("path") for item in component["transfer_artifacts"]] != list(CAMERA_STREAM_ARTIFACTS):
+        raise ReleaseError("Manifest does not contain the exact camera unit and configuration artifact set.")
+    preflight = _load_preflight(preflight_path, manifest)
+    if preflight.get("component_id") != "camera-stream":
+        raise ReleaseError("Preflight receipt is not for the camera-stream component.")
+    if not receipt_path.parent.is_dir() or not os.access(receipt_path.parent, os.W_OK | os.X_OK):
+        raise ReleaseError(f"Receipt parent directory is not writable: {receipt_path.parent}")
+    if receipt_path.exists() or receipt_path.is_symlink():
+        raise ReleaseError(f"Receipt already exists; refusing to overwrite it: {receipt_path}")
+
+    payload = _run_camera_stream_adapter(root, "apply", component, manifest["commit"])
+    checks = payload.get("checks")
+    release_id = _release_id(component, manifest["commit"])
+    if (
+        payload.get("status") != "success"
+        or payload.get("release_id") != release_id
+        or payload.get("rollback_supported") is not True
+        or payload.get("reboot_performed") is not False
+        or payload.get("recording_enabled") is not False
+        or payload.get("can_or_motor_commands_sent") is not False
+        or not isinstance(checks, dict)
+        or set(checks) != CAMERA_STREAM_RUNTIME_CHECKS
+        or not all(value is True for value in checks.values())
+    ):
+        raise ReleaseError(
+            "Camera-stream adapter returned success without the exact disabled-service, Tailnet-only, "
+            "recording-off, and non-interference receipt; deployment state requires read-only verification."
+        )
+    backup_directory = payload.get("backup_directory")
+    if (
+        not isinstance(backup_directory, str)
+        or re.fullmatch(
+            rf"/var/backups/pan-tilt-gimbal-camera-stream/[0-9]{{8}}T[0-9]{{6}}Z-{release_id[:12]}",
+            backup_directory,
+        ) is None
+    ):
+        raise ReleaseError("Camera-stream adapter returned no valid rollback backup directory.")
+    preserved = payload.get("preserved_services")
+    if not isinstance(preserved, dict) or set(preserved) != CAMERA_STREAM_PRESERVED_SERVICES:
+        raise ReleaseError("Camera-stream adapter returned an incomplete preserved-service snapshot.")
+
+    receipt = {
+        "schema": RECEIPT_SCHEMA,
+        "status": "success",
+        "created_at_utc": _now_utc(),
+        "manifest_sha256": manifest["manifest_sha256"],
+        "commit": manifest["commit"],
+        "component_ids": ["camera-stream"],
+        "release_id": release_id,
+        "target": LYRA_TARGET,
+        "service_actions": component["services"],
+        "backup": {"known": True, "directory": backup_directory},
+        "rollback_supported": True,
+        "reboot_performed": False,
+        "boot_persistence_verified": False,
+        "safety_receipts": {
+            "api_service_unchanged": True,
+            "control_service_unchanged": True,
+            "other_services_unchanged": True,
+            "camera_service_left_disabled": True,
+            "recording_enabled": False,
+            "can_or_motor_commands_sent": False,
+        },
+    }
+    receipt["receipt_sha256"] = _record_digest(receipt, "receipt_sha256")
+    _atomic_write_new(receipt_path, (json.dumps(receipt, indent=2, sort_keys=True) + "\n").encode("utf-8"))
+    return {"receipt": receipt, "deployer_result": payload}
+
+
 def apply_release(
     root: Path,
     manifest: dict[str, Any],
@@ -2310,6 +2628,8 @@ def apply_release(
         return _apply_tailnet_panel_release(root, manifest, preflight_path, receipt_path)
     if len(runtime_components) == 1 and runtime_components[0]["id"] == "imu-observer":
         return _apply_imu_observer_release(root, manifest, preflight_path, receipt_path)
+    if len(runtime_components) == 1 and runtime_components[0]["id"] == "camera-stream":
+        return _apply_camera_stream_release(root, manifest, preflight_path, receipt_path)
     component = _migration_component(manifest)
     if not component["apply_supported"]:
         raise ReleaseError("Apply is not supported: " + "; ".join(component["refusal_reasons"]))
@@ -2461,7 +2781,7 @@ def _validate_success_receipt(receipt: dict[str, Any]) -> None:
     if receipt.get("status") != "success":
         raise ReleaseError("Rollback requires a successful, verified release receipt.")
     component_ids = receipt.get("component_ids")
-    if component_ids not in (["legacy-tft-migration"], ["tailnet-panel"], ["imu-observer"]):
+    if component_ids not in (["legacy-tft-migration"], ["tailnet-panel"], ["imu-observer"], ["camera-stream"]):
         raise ReleaseError("Rollback is supported only for component_ids naming one approved Lyra runtime component.")
     component_id = component_ids[0]
     if receipt.get("rollback_supported") is not True:
@@ -2496,6 +2816,8 @@ def _validate_success_receipt(receipt: dict[str, Any]) -> None:
         if component_id == "legacy-tft-migration"
         else "/var/backups/pan-tilt-gimbal-imu-observer"
         if component_id == "imu-observer"
+        else "/var/backups/pan-tilt-gimbal-camera-stream"
+        if component_id == "camera-stream"
         else "/var/backups/pan-tilt-gimbal-panel"
     )
     if (
@@ -2511,11 +2833,19 @@ def _validate_success_receipt(receipt: dict[str, Any]) -> None:
     ):
         raise ReleaseError("Release receipt does not identify a valid known migration backup.")
     safety = receipt.get("safety_receipts")
-    if safety != {
+    expected_safety = {
+        "api_service_unchanged": True,
+        "control_service_unchanged": True,
+        "other_services_unchanged": True,
+        "camera_service_left_disabled": True,
+        "recording_enabled": False,
+        "can_or_motor_commands_sent": False,
+    } if component_id == "camera-stream" else {
         "gpio17_unchanged": True,
         "temporary_experiments_stopped": False,
         "can_or_motor_commands_sent": False,
-    }:
+    }
+    if safety != expected_safety:
         raise ReleaseError("Release receipt safety evidence is invalid.")
 
 
@@ -2586,6 +2916,15 @@ def rollback_release(receipt_path: Path, *, root: Path | None = None) -> dict[st
         component_id = receipt_value["component_ids"][0]
         if component_id == "legacy-tft-migration":
             command = ["bash", str(repository_root / MIGRATION_DEPLOYER), "--rollback", receipt_value["release_id"]]
+        elif component_id == "camera-stream":
+            command = [
+                "bash",
+                str(repository_root / CAMERA_STREAM_DEPLOYER),
+                "rollback",
+                receipt_value["release_id"],
+                "--backup",
+                receipt_value["backup"]["directory"],
+            ]
         elif component_id == "imu-observer":
             backup = receipt_value["backup"]["directory"]
             command = [
@@ -2625,12 +2964,12 @@ def rollback_release(receipt_path: Path, *, root: Path | None = None) -> dict[st
                 check=False,
             )
         except OSError as error:
-            label = "Legacy TFT" if component_id == "legacy-tft-migration" else "IMU observer" if component_id == "imu-observer" else "Lyra panel"
+            label = "Legacy TFT" if component_id == "legacy-tft-migration" else "Camera stream" if component_id == "camera-stream" else "IMU observer" if component_id == "imu-observer" else "Lyra panel"
             raise ReleaseError(f"{label} rollback deployer could not be started: {error}") from error
         if completed.returncode != 0:
             stdout = _decode(completed.stdout) if isinstance(completed.stdout, bytes) else str(completed.stdout)
             stderr = _decode(completed.stderr) if isinstance(completed.stderr, bytes) else str(completed.stderr)
-            label = "Legacy TFT" if component_id == "legacy-tft-migration" else "IMU observer" if component_id == "imu-observer" else "Lyra panel"
+            label = "Legacy TFT" if component_id == "legacy-tft-migration" else "Camera stream" if component_id == "camera-stream" else "IMU observer" if component_id == "imu-observer" else "Lyra panel"
             raise ReleaseError(
                 f"{label} rollback deployer failed; the local receipt was not changed.\n"
                 + (stderr.strip() or stdout.strip())
@@ -2659,6 +2998,20 @@ def rollback_release(receipt_path: Path, *, root: Path | None = None) -> dict[st
                 or rollback_result.get("serve_restored") is not True
             ):
                 raise ReleaseError("Lyra panel rollback output was ambiguous; receipt was not changed.")
+        elif component_id == "camera-stream":
+            try:
+                rollback_result = json.loads(_decode(completed.stdout))
+            except json.JSONDecodeError as error:
+                raise ReleaseError("Camera-stream rollback output was malformed; receipt was not changed.") from error
+            if (
+                not isinstance(rollback_result, dict)
+                or rollback_result.get("status") != "rolled_back"
+                or rollback_result.get("release_id") != receipt_value["release_id"]
+                or rollback_result.get("camera_files_restored") is not True
+                or rollback_result.get("camera_service_state_restored") is not True
+                or rollback_result.get("can_or_motor_commands_sent") is not False
+            ):
+                raise ReleaseError("Camera-stream rollback output was ambiguous; receipt was not changed.")
         else:
             try:
                 rollback_result = json.loads(_decode(completed.stdout))
