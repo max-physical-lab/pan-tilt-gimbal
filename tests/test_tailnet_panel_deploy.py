@@ -4,10 +4,13 @@ import hashlib
 import io
 import os
 from pathlib import Path, PurePosixPath
+import sys
 import tarfile
 import time
 
 import pytest
+
+sys.path.insert(0, str(Path(__file__).parents[1]))
 
 from tools import gimbal_tailnet_panel_deploy as deploy
 
@@ -74,6 +77,16 @@ def test_archive_extraction_checks_all_hashes_before_accepting_artifacts(tmp_pat
     archive_path = Path("/tmp") / f"pan-tilt-gimbal-panel-{release_id}-{os.getpid()}{time.time_ns()}.tar"
     try:
         with tarfile.open(archive_path, "w") as archive:
+            directories = {
+                parent.as_posix()
+                for path in deploy.ARTIFACT_PATHS
+                for parent in PurePosixPath(path).parents
+                if parent.as_posix() != "."
+            }
+            for directory in sorted(directories, key=lambda item: (item.count("/"), item)):
+                info = tarfile.TarInfo(directory + "/")
+                info.type = tarfile.DIRTYPE
+                archive.addfile(info)
             for path in deploy.ARTIFACT_PATHS:
                 content = f"artifact:{path}".encode()
                 info = tarfile.TarInfo(PurePosixPath(path).as_posix())
@@ -88,5 +101,11 @@ def test_archive_extraction_checks_all_hashes_before_accepting_artifacts(tmp_pat
             deploy._extract_archive(
                 str(archive_path), tmp_path / "second", hashes | {deploy.RUNTIME_PATHS[0]: "f" * 64}
             )
+        with tarfile.open(archive_path, "a") as archive:
+            extra_directory = tarfile.TarInfo("unapproved/")
+            extra_directory.type = tarfile.DIRTYPE
+            archive.addfile(extra_directory)
+        with pytest.raises(deploy.DeployError, match="unapproved directory"):
+            deploy._extract_archive(str(archive_path), tmp_path / "third", hashes)
     finally:
         archive_path.unlink(missing_ok=True)

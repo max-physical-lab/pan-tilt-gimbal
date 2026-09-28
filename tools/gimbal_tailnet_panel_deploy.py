@@ -554,24 +554,52 @@ def _extract_archive(archive_path: str, destination: Path, hashes: dict[str, str
     archive = Path(archive_path)
     if not archive.is_file() or archive.is_symlink():
         raise DeployError("release archive is missing or unsafe")
-    destination.mkdir(mode=0o700, parents=True)
     with tarfile.open(archive, "r:") as tar:
         members = tar.getmembers()
-        if {member.name for member in members} != set(ARTIFACT_PATHS) or len(members) != len(ARTIFACT_PATHS):
-            raise DeployError("release archive paths differ from the exact allowlist")
+        allowed_directories = {
+            parent.as_posix()
+            for relative in ARTIFACT_PATHS
+            for parent in PurePosixPath(relative).parents
+            if parent.as_posix() != "."
+        }
+        seen_names: set[str] = set()
+        file_members: dict[str, tarfile.TarInfo] = {}
         for member in members:
-            pure = PurePosixPath(member.name)
-            if pure.is_absolute() or any(part in {"", ".", ".."} for part in pure.parts) or not member.isfile():
-                raise DeployError("release archive contains a non-regular or unsafe path")
+            name = member.name.rstrip("/") if member.isdir() else member.name
+            pure = PurePosixPath(name)
+            if (
+                pure.is_absolute()
+                or pure.as_posix() != name
+                or any(part in {"", ".", ".."} for part in pure.parts)
+                or name in seen_names
+            ):
+                raise DeployError("release archive contains a duplicate or unsafe path")
+            seen_names.add(name)
+            if member.isdir():
+                if name not in allowed_directories:
+                    raise DeployError("release archive contains an unapproved directory")
+                continue
+            if not member.isfile() or name not in ARTIFACT_PATHS:
+                raise DeployError("release archive contains a non-regular or unapproved path")
+            file_members[name] = member
+        if set(file_members) != set(ARTIFACT_PATHS):
+            raise DeployError("release archive files differ from the exact allowlist")
+
+        verified_files: dict[str, bytes] = {}
+        for name, member in file_members.items():
             source = tar.extractfile(member)
             if source is None:
                 raise DeployError("release archive contains an unreadable file")
             content = source.read()
-            if hashlib.sha256(content).hexdigest() != hashes[member.name]:
-                raise DeployError(f"transferred artifact hash mismatch: {member.name}")
-            target = destination.joinpath(*pure.parts)
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_bytes(content)
+            if hashlib.sha256(content).hexdigest() != hashes[name]:
+                raise DeployError(f"transferred artifact hash mismatch: {name}")
+            verified_files[name] = content
+
+    destination.mkdir(mode=0o700, parents=True)
+    for name, content in verified_files.items():
+        target = destination.joinpath(*PurePosixPath(name).parts)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(content)
 
 
 def _json_health(url: str) -> dict[str, Any]:
