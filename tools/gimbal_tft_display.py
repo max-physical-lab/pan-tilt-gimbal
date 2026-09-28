@@ -14,6 +14,7 @@ import math
 import mmap
 import os
 from pathlib import Path
+import pwd
 import re
 import signal
 import stat
@@ -56,10 +57,12 @@ IMU_STATUS_PATH = Path("/run/pan-tilt-gimbal-imu-observer/status.json")
 IMU_STREAM_URL = "http://127.0.0.1:8767/stream"
 DISPLAY_STATUS_PATH = Path("/run/pan-tilt-gimbal-tft-display/status.json")
 DISPLAY_FRAME_PATH = Path("/run/pan-tilt-gimbal-tft-display/frame.png")
-# systemd creates this RuntimeDirectory before startup and preserves it across
-# service stops, so every cooperative writer reuses the same lock inode. /run
-# remains volatile across reboot, while the lock itself never touches the SD card.
-FRAMEBUFFER_LOCK_PATH = DISPLAY_STATUS_PATH.parent / "framebuffer-writer.lock"
+# Keep the cooperative writer lock outside systemd's service-owned RuntimeDirectory:
+# one-shot renderers must work before the monitor service has ever started, and a
+# service stop must not unlink a lock inode that another renderer still holds.
+# /run/lock is volatile across reboot and does not add SD-card writes.
+FRAMEBUFFER_SERVICE_USER = "chenliangyu"
+FRAMEBUFFER_LOCK_PATH = Path("/run/lock/pan-tilt-gimbal-tft-display-framebuffer.lock")
 SOURCE_MAX_AGE_SECONDS = 2.5
 DISPLAY_PACKAGE_MODULES = (
     ("gimbalctl", "src/gimbalctl/__init__.py"),
@@ -332,6 +335,16 @@ def changed_rectangles(
 
 def acquire_framebuffer_writer_lock(lock_path: Path = FRAMEBUFFER_LOCK_PATH) -> int:
     """Acquire the process-wide cooperative lock shared by every TFT writer entry point."""
+    if not lock_path.parent.is_dir() or lock_path.parent.is_symlink():
+        raise RuntimeError(f"TFT renderer lock directory is unavailable: {lock_path.parent}")
+    if lock_path == FRAMEBUFFER_LOCK_PATH:
+        try:
+            service_account = pwd.getpwnam(FRAMEBUFFER_SERVICE_USER)
+        except KeyError as error:
+            raise RuntimeError(f"TFT renderer service account does not exist: {FRAMEBUFFER_SERVICE_USER}") from error
+        expected_uid, expected_gid = service_account.pw_uid, service_account.pw_gid
+    else:
+        expected_uid, expected_gid = os.geteuid(), os.getegid()
     flags = os.O_RDWR | os.O_CREAT | os.O_CLOEXEC | getattr(os, "O_NOFOLLOW", 0)
     try:
         descriptor = os.open(lock_path, flags, 0o600)
@@ -342,14 +355,26 @@ def acquire_framebuffer_writer_lock(lock_path: Path = FRAMEBUFFER_LOCK_PATH) -> 
         if (
             not stat.S_ISREG(info.st_mode)
             or info.st_nlink != 1
-            or info.st_uid != os.geteuid()
-            or stat.S_IMODE(info.st_mode) != 0o600
+            or info.st_uid not in {expected_uid, 0}
+            or info.st_gid not in {expected_gid, 0}
         ):
-            raise RuntimeError("TFT renderer lock is not a private regular file owned by this service user")
+            raise RuntimeError("TFT renderer lock is not a private regular file owned by the service account")
         try:
             fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as error:
             raise RuntimeError("another TFT renderer already owns the framebuffer") from error
+        if os.geteuid() == 0:
+            # A root-run one-shot render must leave a lock the unprivileged
+            # systemd service can reopen after the command exits.
+            os.fchown(descriptor, expected_uid, expected_gid)
+            os.fchmod(descriptor, 0o600)
+        info = os.fstat(descriptor)
+        if (
+            info.st_uid != expected_uid
+            or info.st_gid != expected_gid
+            or stat.S_IMODE(info.st_mode) != 0o600
+        ):
+            raise RuntimeError("TFT renderer lock ownership or permissions do not match the service account")
         return descriptor
     except BaseException:
         os.close(descriptor)

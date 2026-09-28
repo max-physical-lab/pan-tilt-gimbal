@@ -10,7 +10,7 @@
 
 **網頁顯示的是「顯示程式輸出預覽」，不是 LCD 實際畫素回讀。** 它能回答「Pi 的顯示程式準備送出哪一張畫面」，不能回答「SPI 傳輸已完成、背光已亮或 LCD 玻璃上每個像素都正確」。目前面板唯寫，無法從面板取回實際顯示像素；要驗證實體畫面仍需目視或外部相機。Linux framebuffer 的擷取仍可作為人工診斷工具，但不拿它當網站預覽的真相來源。
 
-單一 renderer 是應用程式層的唯一畫面作者。所有本專案 renderer 入口共用 `/run/pan-tilt-gimbal-tft-display/framebuffer-writer.lock`；systemd 會在服務停止時保留這個 `/run` 目錄，避免重啟時刪除舊鎖檔、重建出不同 inode，讓仍持有舊鎖的程序與新程序各自誤以為已獨佔。主機重開時 `/run` 會重新建立，無須把鎖狀態寫到 SD 卡。這是合作式 advisory lock，不會阻止不遵守協議的其他程式直接開啟 framebuffer；因此部署仍須檢查當下可寫程序，並解除 framebuffer console 綁定。若其他程式可能覆蓋畫面，應修正裝置權限／服務擁有權，而不是額外輪詢 `/dev/fb*` 假裝讀到了 LCD 實際輸出。
+單一 renderer 是應用程式層的唯一畫面作者。所有本專案 renderer 入口共用 `/run/lock/pan-tilt-gimbal-tft-display-framebuffer.lock`，不依賴監控服務先啟動或其 RuntimeDirectory 尚存在；因此單次診斷繪圖也能使用同一把鎖。鎖檔位於 volatile `/run`，主機重開後自然消失，不寫入 SD 卡。服務的 status／PNG 仍放在自己的 RuntimeDirectory，僅在 systemd restart 期間保留。這是合作式 advisory lock，不會阻止不遵守協議的其他程式直接開啟 framebuffer；因此部署仍須檢查當下可寫程序，並解除 framebuffer console 綁定。若其他程式可能覆蓋畫面，應修正裝置權限／服務擁有權，而不是額外輪詢 `/dev/fb*` 假裝讀到了 LCD 實際輸出。
 
 發布前會確認 framebuffer console 已解除綁定，並掃描 `/proc/*/fd`，要求當下唯一以可寫模式開啟面板 framebuffer 的程序就是 TFT renderer；這是發布時點的檢查，不是核心層永久獨佔保證。`fbcon=map:1` 只在 `/proc/fb` 證明 ST7789 是唯一的 `fb0` 時才安全；否則發布拒絕，避免核心把 console 導向另一個 framebuffer 或 TFT。部署會安全備份並原子加入此參數，讓下次開機不把唯一的 `fb0` 交給 framebuffer console；這不會令目前這次開機即時改變，也不會自動重開機。收據分開標示目前 console 綁定、開機參數是否已保存，以及是否仍待重開驗證。若出現另一個 framebuffer writer、console 綁定或設定衝突，部署會拒絕套用。
 
@@ -44,10 +44,11 @@
 
 ## 網頁預覽協定
 
-1. renderer 的 RGB 畫布改變時，顯示程序最多每 250ms 發布一次 PNG；連續多個 100ms 畫格合併成最新一張。`rendered_at` 與 `heartbeat_at` 是供人理解的日曆時間；是否新鮮改用同一部 Pi 的 `heartbeat_monotonic_ns`，避免 NTP 校時讓有效預覽被誤判。畫面靜止時每秒只刷新心跳中繼資料，不重複壓縮或寫入相同 PNG。
-2. PNG 與狀態檔位於 `/run/pan-tilt-gimbal-tft-display/`，各自原子替換並帶序號、單調心跳與 SHA-256；消費端讀完 PNG 後再次讀狀態，確認序號與雜湊仍一致，以處理兩個檔案更新間的競態。不寫入 SD 卡。
-3. `GET /api/display/frame` 只讀取顯示程序已產生的 PNG，檢查來源標記、尺寸、雜湊、狀態與 renderer 單調心跳新鮮度，再回應 PNG。帶相同 `If-None-Match` 時回 304；過期／不一致時回 503，不把舊圖冒充即時。回應同時帶畫面生成時間和服務心跳時間，兩者僅供閱讀，不拿來計算存活時間。
-4. 瀏覽器前景每 250ms 條件檢查，最多約 4 次／秒下載；未變的回應不重新解碼圖片。背景分頁降到每秒檢查；中斷時保留最後畫面並標示狀態。
+1. framebuffer writer 完成該輪畫布寫入後，顯示程序以**同一份 `composition.rgb` 畫布**發布網站 PNG；兩者不會各自排版。RGB565 面板與 RGB PNG 的顏色量化可能略有不同，但尺寸、文字、位置和資料一致。畫布改變時最多每 250ms 發布一次 PNG，所以網站是最多約 4Hz 的狀態畫面鏡像，不是逐個面板更新週期同步的影片；這個頻率針對 240×320 儀表畫面，在延遲、網路負載與 Pi 編碼成本間取平衡。若產品需求要看快速運動影像，應重新量測後提升更新率，而不是把 52Hz IMU 資料速率直接等同於畫面更新率。
+2. `rendered_at` 與 `heartbeat_at` 是供人理解的日曆時間；是否新鮮改用同一部 Pi 的 `heartbeat_monotonic_ns`，避免 NTP 校時讓有效預覽被誤判。畫面靜止時每秒只刷新心跳中繼資料，不重複壓縮或寫入相同 PNG。
+3. PNG 與狀態檔位於 `/run/pan-tilt-gimbal-tft-display/`，各自原子替換並帶序號、單調心跳與 SHA-256；消費端讀完 PNG 後再次讀狀態，確認序號與雜湊仍一致，以處理兩個檔案更新間的競態。不寫入 SD 卡。
+4. `GET /api/display/frame` 只讀取顯示程序已產生的 PNG，檢查來源標記、尺寸、雜湊、狀態與 renderer 單調心跳新鮮度，再回應 PNG。帶相同 `If-None-Match` 時回 304；過期／不一致時回 503，不把舊圖冒充即時。回應同時帶畫面生成時間和服務心跳時間，兩者僅供閱讀，不拿來計算存活時間。
+5. 瀏覽器前景每 250ms 條件檢查，最多約 4 次／秒下載；未變的回應不重新解碼圖片。背景分頁降到每秒檢查；中斷時保留最後畫面並標示狀態。
 
 預覽只經面板既有的同源服務提供；面板不取得 `/dev/fb*` 權限、不開第二個 listener，也不直接暴露 Lyra 本機服務到 LAN 或公網。
 

@@ -60,6 +60,18 @@ def test_tft_writer_lock_prevents_a_second_concurrent_writer(tmp_path: Path) -> 
     os.close(second)
 
 
+def test_tft_writer_lock_is_outside_service_runtime_directory() -> None:
+    unit = (Path(__file__).parents[1] / "deploy" / "pan-tilt-gimbal-tft-display.service").read_text(
+        encoding="utf-8"
+    )
+
+    assert display.FRAMEBUFFER_LOCK_PATH == Path(
+        "/run/lock/pan-tilt-gimbal-tft-display-framebuffer.lock"
+    )
+    assert "RuntimeDirectoryPreserve=restart" in unit
+    assert "ReadWritePaths=/run/lock" in unit
+
+
 def test_tft_writer_releases_process_lock_if_framebuffer_close_fails(tmp_path: Path) -> None:
     class BrokenMapping:
         def close(self) -> None:
@@ -498,7 +510,8 @@ def test_service_is_continuous_and_deployment_isolated_to_display(tmp_path) -> N
 
     assert "Type=simple" in service
     assert "Restart=always" in service
-    assert "RuntimeDirectoryPreserve=yes" in service
+    assert "RuntimeDirectoryPreserve=restart" in service
+    assert "ReadWritePaths=/run/lock" in service
     assert "monitor --interval 0.1" in service
     assert "RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6" in service
     assert "systemd-analyze verify \"$unit_verify\"" in deploy
