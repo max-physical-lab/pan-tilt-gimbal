@@ -14,6 +14,7 @@ from pathlib import Path, PurePosixPath
 import pwd
 import grp
 import re
+import shlex
 import shutil
 import socket
 import stat
@@ -30,6 +31,11 @@ UNIT_ARTIFACT = "deploy/pan-tilt-gimbal-camera.service"
 CONFIG_ARTIFACT = "deploy/pan-tilt-gimbal-camera-mediamtx.yml"
 SUPERVISOR_ARTIFACT = "tools/gimbal_camera_stream_supervisor.py"
 ARTIFACT_PATHS = (UNIT_ARTIFACT, CONFIG_ARTIFACT, SUPERVISOR_ARTIFACT)
+APPROVED_ARTIFACT_SHA256 = {
+    UNIT_ARTIFACT: "75067761645fdbb8d8bb98a9e1f7585d07673329cf8513554bfd6a9fed33cf9d",
+    CONFIG_ARTIFACT: "11883365060f6c073555a60f3e0cc531a37dd3701d2d4946353ec9743c7de1af",
+    SUPERVISOR_ARTIFACT: "40a33ea992e738e29f4095035e338cafc141efee500f567e8147fadd589f5e9d",
+}
 UNIT_PATH = Path("/etc/systemd/system") / UNIT
 UNIT_DROPIN_DIR = Path("/etc/systemd/system") / f"{UNIT}.d"
 CONFIG_DIR = Path("/etc/pan-tilt-gimbal")
@@ -108,6 +114,9 @@ RUNTIME_SCHEMA = "pan-tilt-gimbal-camera-stream-backup.v1"
 RECORD_SHA_RE = re.compile(r"^[0-9a-f]{64}$")
 COMMIT_RE = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
 PORT_RE = re.compile(r":(8889|8189)(?:\s|$)")
+BACKUP_DIRECTORY_RE = re.compile(
+    r"^/var/backups/pan-tilt-gimbal-camera-stream/[0-9]{8}T[0-9]{6}Z-[0-9a-f]{12}$"
+)
 
 
 class DeployError(RuntimeError):
@@ -173,6 +182,8 @@ def release_identity(commit: str, hashes: dict[str, str]) -> str:
 
 
 def _candidate_config_valid(config: bytes) -> bool:
+    if hashlib.sha256(config).hexdigest() != APPROVED_ARTIFACT_SHA256[CONFIG_ARTIFACT]:
+        return False
     text = config.decode("utf-8", "replace")
     expected = {
         "webrtcAddress": f"{TAILSCALE_IPV4}:8889",
@@ -211,6 +222,8 @@ def _candidate_config_valid(config: bytes) -> bool:
 
 
 def _candidate_supervisor_valid(supervisor: bytes) -> bool:
+    if hashlib.sha256(supervisor).hexdigest() != APPROVED_ARTIFACT_SHA256[SUPERVISOR_ARTIFACT]:
+        return False
     text = supervisor.decode("utf-8", "replace")
     required = (
         MANAGED_MARKER.decode(),
@@ -224,6 +237,8 @@ def _candidate_supervisor_valid(supervisor: bytes) -> bool:
 
 
 def _candidate_unit_valid(unit: bytes) -> bool:
+    if hashlib.sha256(unit).hexdigest() != APPROVED_ARTIFACT_SHA256[UNIT_ARTIFACT]:
+        return False
     text = unit.decode("utf-8", "replace")
     required_settings = {
         "Type": "simple",
@@ -323,9 +338,18 @@ def _apply_local(rid: str, commit: str, hashes: dict[str, str]) -> dict[str, Any
 
 
 def _ssh_rollback(rid: str, backup: str) -> dict[str, Any]:
+    if (
+        not RECORD_SHA_RE.fullmatch(rid)
+        or not BACKUP_DIRECTORY_RE.fullmatch(backup)
+        or not Path(backup).name.endswith(rid[:12])
+    ):
+        raise DeployError("rollback requires the exact release-scoped camera backup path")
+    remote_arguments = [
+        "sudo", "-n", "/usr/bin/python3", "-", "--remote", "rollback", rid, "--backup", backup,
+    ]
     command = [
         "ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", TARGET,
-        "sudo", "-n", "/usr/bin/python3", "-", "--remote", "rollback", rid, "--backup", backup,
+        shlex.join(remote_arguments),
     ]
     result = _run(command, timeout=90, input_bytes=Path(__file__).read_bytes())
     return _decode_result(result, "rollback")
@@ -363,11 +387,11 @@ def _command(args: argparse.Namespace) -> int:
 
 
 def _remote_service_state(unit: str) -> dict[str, str]:
-    props = ("LoadState", "ActiveState", "MainPID", "UnitFileState")
+    props = ("LoadState", "ActiveState", "MainPID", "UnitFileState", "FragmentPath")
     result = _run(["/usr/bin/systemctl", "show", unit, *(part for name in props for part in ("-p", name)), "--no-pager"])
     values: dict[str, str] = {}
     if result.returncode:
-        return {"load": "not-found", "active": "inactive", "pid": "0", "enabled": "not-found"}
+        return {"load": "not-found", "active": "inactive", "pid": "0", "enabled": "not-found", "fragment": ""}
     for line in result.stdout.decode("utf-8", "replace").splitlines():
         key, separator, value = line.partition("=")
         if separator:
@@ -377,6 +401,7 @@ def _remote_service_state(unit: str) -> dict[str, str]:
         "active": values.get("ActiveState", "unknown"),
         "pid": values.get("MainPID", "unknown"),
         "enabled": values.get("UnitFileState", "unknown"),
+        "fragment": values.get("FragmentPath", ""),
     }
 
 
@@ -395,6 +420,28 @@ def _camera_unit_status() -> dict[str, str]:
     return state
 
 
+def _unit_source_is_managed_or_absent(state: dict[str, str]) -> bool:
+    if state.get("load") == "not-found":
+        return True
+    return state.get("load") == "loaded" and state.get("fragment") == str(UNIT_PATH)
+
+
+def _unit_state_restorable(state: dict[str, str]) -> bool:
+    if not _unit_source_is_managed_or_absent(state):
+        return False
+    if state.get("load") == "not-found":
+        return state.get("active") == "inactive" and state.get("pid") == "0" and state.get("enabled") == "not-found"
+    if state.get("load") != "loaded" or state.get("active") not in {"active", "inactive"}:
+        return False
+    if state.get("enabled") not in {"enabled", "enabled-runtime", "linked", "linked-runtime", "alias", "disabled", "static", "indirect"}:
+        return False
+    try:
+        pid = int(state.get("pid", "unknown"))
+    except ValueError:
+        return False
+    return pid > 0 if state.get("active") == "active" else pid == 0
+
+
 def _mediamtx_version() -> str:
     if not MEDIAMTX.is_file():
         return "missing"
@@ -410,34 +457,93 @@ def _safe_directory(path: Path, *, mode_mask: int = 0) -> bool:
     return stat.S_ISDIR(info.st_mode) and info.st_uid == 0 and stat.S_IMODE(info.st_mode) & mode_mask == 0
 
 
-def _config_parent_safe() -> bool:
+def _runtime_directory_safe(path: Path, *, may_create: bool = False) -> bool:
     try:
-        info = CONFIG_DIR.lstat()
+        info = path.lstat()
     except FileNotFoundError:
-        return True
+        return may_create and _runtime_directory_safe(path.parent)
     return (
         stat.S_ISDIR(info.st_mode)
-        and info.st_uid == 0
-        and stat.S_IMODE(info.st_mode) & 0o022 == 0
         and not stat.S_ISLNK(info.st_mode)
+        and info.st_uid == 0
+        and stat.S_IMODE(info.st_mode) == 0o755
     )
 
 
+def _unit_parent_safe() -> bool:
+    return _runtime_directory_safe(UNIT_PATH.parent)
+
+
+def _config_parent_safe() -> bool:
+    return _runtime_directory_safe(CONFIG_DIR, may_create=True)
+
+
 def _supervisor_parent_safe() -> bool:
-    return _safe_directory(SUPERVISOR_DIR, mode_mask=0o022)
+    return _runtime_directory_safe(SUPERVISOR_DIR, may_create=True)
+
+
+def _systemd_unit_search_paths() -> list[Path] | None:
+    if os.environ.get("SYSTEMD_UNIT_PATH"):
+        return None
+    result = _run(["/usr/bin/systemd-analyze", "unit-paths"], timeout=5)
+    if result.returncode:
+        return None
+    paths = [
+        Path(line.strip())
+        for line in result.stdout.decode("utf-8", "replace").splitlines()
+        if line.strip().startswith("/")
+    ]
+    return list(dict.fromkeys(paths)) or None
+
+
+def _unit_dropin_directory_names() -> set[str]:
+    stem, unit_type = UNIT.rsplit(".", 1)
+    parts = stem.split("-")
+    names = {f"{UNIT}.d", f"{unit_type}.d", f"-.{unit_type}.d"}
+    names.update(f"{'-'.join(parts[:end])}-.{unit_type}.d" for end in range(1, len(parts)))
+    return names
 
 
 def _unit_dropins_absent() -> bool:
-    try:
-        info = UNIT_DROPIN_DIR.lstat()
-    except FileNotFoundError:
-        return True
-    if not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or stat.S_IMODE(info.st_mode) & 0o022:
+    search_paths = _systemd_unit_search_paths()
+    if search_paths is None:
         return False
-    try:
-        return not any(UNIT_DROPIN_DIR.iterdir())
-    except OSError:
-        return False
+    service = _camera_unit_status()
+    if service["load"] == "loaded":
+        result = _run(["/usr/bin/systemctl", "show", UNIT, "-p", "DropInPaths", "--no-pager"], timeout=5)
+        if result.returncode:
+            return False
+        values = {
+            key: value
+            for line in result.stdout.decode("utf-8", "replace").splitlines()
+            for key, separator, value in [line.partition("=")]
+            if separator
+        }
+        if "DropInPaths" not in values or values["DropInPaths"].strip():
+            return False
+    names = _unit_dropin_directory_names()
+    for root in search_paths:
+        for name in names:
+            path = root / name
+            try:
+                info = path.lstat()
+            except FileNotFoundError:
+                continue
+            except OSError:
+                return False
+            if (
+                not stat.S_ISDIR(info.st_mode)
+                or stat.S_ISLNK(info.st_mode)
+                or info.st_uid != 0
+                or stat.S_IMODE(info.st_mode) & 0o022
+            ):
+                return False
+            try:
+                if any(path.iterdir()):
+                    return False
+            except OSError:
+                return False
+    return True
 
 
 def _backup_root_safe() -> bool:
@@ -557,7 +663,9 @@ def _preflight_checks(
         "camera_detected": _camera_detected(),
         "mediamtx_version_supported": _mediamtx_version() == MEDIA_VERSION,
         "service_account_ready": service_account_ready,
-        "unit_owned_or_absent": _managed_or_absent(UNIT_PATH),
+        "unit_owned_or_absent": _unit_parent_safe()
+        and _managed_or_absent(UNIT_PATH)
+        and _unit_state_restorable(_camera_unit_status()),
         "unit_dropins_absent": _unit_dropins_absent(),
         "config_parent_safe": _config_parent_safe(),
         "config_owned_or_absent": _managed_or_absent(CONFIG_PATH),
@@ -616,7 +724,17 @@ def _find_archive(archive_path: str, expected: dict[str, str]) -> dict[str, byte
 
 
 def _atomic_install(path: Path, content: bytes, mode: int = 0o644) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        parent_info = path.parent.lstat()
+    except OSError as error:
+        raise DeployError(f"destination parent directory is unavailable: {path.parent}") from error
+    if (
+        not stat.S_ISDIR(parent_info.st_mode)
+        or stat.S_ISLNK(parent_info.st_mode)
+        or parent_info.st_uid != os.geteuid()
+        or stat.S_IMODE(parent_info.st_mode) & 0o022
+    ):
+        raise DeployError(f"destination parent directory is unsafe: {path.parent}")
     descriptor, temporary = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
     try:
         os.fchmod(descriptor, mode)
@@ -642,6 +760,24 @@ def _atomic_install(path: Path, content: bytes, mode: int = 0o644) -> None:
                 os.unlink(temporary)
             except FileNotFoundError:
                 pass
+
+
+def _ensure_runtime_parent(path: Path) -> None:
+    parent = path.parent
+    try:
+        parent.lstat()
+    except FileNotFoundError:
+        if not _runtime_directory_safe(parent.parent):
+            raise DeployError(f"parent of runtime directory is unsafe: {parent.parent}")
+        try:
+            parent.mkdir(mode=0o755)
+        except FileExistsError:
+            pass
+        if os.geteuid() == 0:
+            os.chown(parent, 0, 0)
+        os.chmod(parent, 0o755)
+    if not _runtime_directory_safe(parent):
+        raise DeployError(f"runtime directory has unsafe ownership or mode: {parent}")
 
 
 def _backup_file(path: Path, directory: Path) -> dict[str, Any]:
@@ -767,7 +903,7 @@ def _systemctl(action: str, unit: str, *, required: bool = True) -> None:
 def _restore_service_state(before: dict[str, str]) -> None:
     current = _camera_unit_status()
     if current["load"] == "loaded":
-        _systemctl("stop", UNIT, required=False)
+        _stop_camera_service()
         if before.get("enabled") in {"enabled", "enabled-runtime", "linked", "linked-runtime", "alias"}:
             _systemctl("enable", UNIT)
         else:
@@ -778,15 +914,25 @@ def _restore_service_state(before: dict[str, str]) -> None:
             _systemctl("start", UNIT)
 
 
-def _restore_files(directory: Path, state: dict[str, Any]) -> None:
-    for raw_path, snapshot in state["files"].items():
+def _validated_restore_entries(directory: Path, state: dict[str, Any]) -> list[tuple[Path, dict[str, Any], bytes | None]]:
+    snapshots = state.get("files")
+    expected_paths = {path.as_posix() for path in RUNTIME_PATHS}
+    if not isinstance(snapshots, dict) or set(snapshots) != expected_paths:
+        raise DeployError("camera rollback backup does not contain the exact previous file set")
+    entries: list[tuple[Path, dict[str, Any], bytes | None]] = []
+    for raw_path, snapshot in snapshots.items():
         path = Path(raw_path)
         if path not in set(RUNTIME_PATHS):
             raise DeployError("camera backup names an unapproved restore path")
+        if not isinstance(snapshot, dict) or type(snapshot.get("present")) is not bool:
+            raise DeployError("camera backup metadata is invalid")
         if snapshot.get("present") is not True:
-            path.unlink(missing_ok=True)
+            entries.append((path, snapshot, None))
             continue
-        backup_path = Path(snapshot.get("backup_path", ""))
+        raw_backup_path = snapshot.get("backup_path")
+        if not isinstance(raw_backup_path, str):
+            raise DeployError("camera backup file is missing")
+        backup_path = Path(raw_backup_path)
         expected_backup_path = directory / "files" / raw_path.lstrip("/")
         try:
             backup_info = backup_path.lstat()
@@ -801,8 +947,32 @@ def _restore_files(directory: Path, state: dict[str, Any]) -> None:
         ):
             raise DeployError("camera backup file is missing")
         content = backup_path.read_bytes()
-        if hashlib.sha256(content).hexdigest() != snapshot.get("sha256"):
+        if (
+            not isinstance(snapshot.get("sha256"), str)
+            or not RECORD_SHA_RE.fullmatch(snapshot["sha256"])
+            or hashlib.sha256(content).hexdigest() != snapshot.get("sha256")
+        ):
             raise DeployError("camera backup file hash mismatch")
+        if (
+            type(snapshot.get("mode")) is not int
+            or not 0 <= snapshot["mode"] <= 0o7777
+            or type(snapshot.get("uid")) is not int
+            or snapshot["uid"] < 0
+            or type(snapshot.get("gid")) is not int
+            or snapshot["gid"] < 0
+        ):
+            raise DeployError("camera backup metadata is invalid")
+        entries.append((path, snapshot, content))
+    return entries
+
+
+def _restore_files(directory: Path, state: dict[str, Any]) -> None:
+    # Check the complete backup before touching any live file.
+    entries = _validated_restore_entries(directory, state)
+    for path, snapshot, content in entries:
+        if content is None:
+            path.unlink(missing_ok=True)
+            continue
         _atomic_install(path, content, int(snapshot["mode"]))
         os.chown(path, int(snapshot["uid"]), int(snapshot["gid"]))
     if state.get("config_directory_existed") is False:
@@ -817,11 +987,27 @@ def _restore_files(directory: Path, state: dict[str, Any]) -> None:
             pass
 
 
+def _stop_camera_service() -> None:
+    current = _camera_unit_status()
+    if current["load"] == "not-found":
+        if current["active"] != "inactive" or current["pid"] != "0":
+            raise DeployError("camera service state is unknown; refusing to modify managed files")
+        return
+    if current["load"] != "loaded":
+        raise DeployError("camera service is not loaded safely; refusing to modify managed files")
+    if current["active"] != "inactive":
+        _systemctl("stop", UNIT)
+    after = _camera_unit_status()
+    if after["load"] != "loaded" or after["active"] != "inactive" or after["pid"] != "0":
+        raise DeployError("camera service did not stop; refusing to modify managed files")
+
+
 def _files_still_belong_to_release(state: dict[str, Any]) -> bool:
     deployed_hashes = state.get("deployed_hashes")
     snapshots = state.get("files")
     if not isinstance(deployed_hashes, dict) or not isinstance(snapshots, dict):
         return False
+    expected_modes = {UNIT_PATH: 0o644, CONFIG_PATH: 0o644, SUPERVISOR_PATH: 0o755}
     for path in RUNTIME_PATHS:
         raw_path = path.as_posix()
         snapshot = snapshots.get(raw_path)
@@ -833,7 +1019,12 @@ def _files_still_belong_to_release(state: dict[str, Any]) -> bool:
             if snapshot.get("present") is True:
                 return False
             continue
-        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_nlink != 1:
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_uid != os.geteuid()
+            or info.st_nlink != 1
+            or stat.S_IMODE(info.st_mode) != expected_modes[path]
+        ):
             return False
         try:
             current_hash = hashlib.sha256(path.read_bytes()).hexdigest()
@@ -843,6 +1034,71 @@ def _files_still_belong_to_release(state: dict[str, Any]) -> bool:
         if current_hash not in {deployed_hashes.get(raw_path), original_hash}:
             return False
     return True
+
+
+def _files_match_backup_state(state: dict[str, Any]) -> bool:
+    snapshots = state.get("files")
+    if not isinstance(snapshots, dict):
+        return False
+    for path in RUNTIME_PATHS:
+        snapshot = snapshots.get(path.as_posix())
+        if not isinstance(snapshot, dict):
+            return False
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            if snapshot.get("present") is True:
+                return False
+            continue
+        if snapshot.get("present") is not True:
+            return False
+        try:
+            digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        except OSError:
+            return False
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_uid != snapshot.get("uid")
+            or info.st_gid != snapshot.get("gid")
+            or info.st_nlink != 1
+            or stat.S_IMODE(info.st_mode) != snapshot.get("mode")
+            or digest != snapshot.get("sha256")
+        ):
+            return False
+    return True
+
+
+def _runtime_directories_match_backup(state: dict[str, Any]) -> bool:
+    for key, path in (
+        ("config_directory_existed", CONFIG_DIR),
+        ("supervisor_directory_existed", SUPERVISOR_DIR),
+    ):
+        expected = state.get(key)
+        if type(expected) is not bool:
+            return False
+        try:
+            path.lstat()
+        except FileNotFoundError:
+            if expected:
+                return False
+            continue
+        except OSError:
+            return False
+        if not expected or not _runtime_directory_safe(path):
+            return False
+    return True
+
+
+def _camera_service_matches_backup(expected: dict[str, str]) -> bool:
+    current = _camera_unit_status()
+    for key in ("load", "active", "enabled", "fragment"):
+        if current.get(key) != expected.get(key):
+            return False
+    try:
+        pid = int(current.get("pid", "unknown"))
+    except ValueError:
+        return False
+    return pid > 0 if expected.get("active") == "active" else pid == 0
 
 
 def _ports_unbound() -> bool:
@@ -891,8 +1147,18 @@ def _runtime_checks(rid: str, hashes: dict[str, str]) -> tuple[dict[str, bool], 
             and info.st_nlink == 1
             and stat.S_IMODE(info.st_mode) == mode
         )
+    file_modes_safe = (
+        file_modes_safe
+        and _unit_parent_safe()
+        and _config_parent_safe()
+        and _supervisor_parent_safe()
+    )
     check = {
-        "unit_installed": unit_state["load"] == "loaded" and UNIT_PATH.is_file(),
+        "unit_installed": (
+            unit_state["load"] == "loaded"
+            and UNIT_PATH.is_file()
+            and _unit_source_is_managed_or_absent(unit_state)
+        ),
         "config_installed": CONFIG_PATH.is_file(),
         "supervisor_installed": SUPERVISOR_PATH.is_file(),
         "service_inactive": unit_state["active"] == "inactive",
@@ -956,17 +1222,19 @@ def _run_apply(rid: str, hashes: dict[str, str], archive_path: str) -> dict[str,
         original_camera_state = backup_state["camera_service_before"]
         try:
             if original_camera_state["load"] == "loaded":
-                _systemctl("stop", UNIT, required=False)
+                _stop_camera_service()
                 result = _run(["/usr/bin/systemctl", "disable", UNIT], timeout=20)
                 if result.returncode and _is_enabled(UNIT) not in {"disabled", "static", "indirect", "generated", "not-found"}:
                     raise DeployError("could not disable the previous camera service")
+            for path in RUNTIME_PATHS:
+                _ensure_runtime_parent(path)
             _atomic_install(UNIT_PATH, candidate_unit)
             _atomic_install(CONFIG_PATH, candidate_config)
             _atomic_install(SUPERVISOR_PATH, candidate_supervisor, 0o755)
             result = _run(["/usr/bin/systemctl", "daemon-reload"], timeout=20)
             if result.returncode:
                 raise DeployError("systemd daemon-reload failed")
-            _systemctl("stop", UNIT, required=False)
+            _stop_camera_service()
             result = _run(["/usr/bin/systemctl", "disable", UNIT], timeout=20)
             if result.returncode and _is_enabled(UNIT) not in {"disabled", "static", "indirect", "generated", "not-found"}:
                 raise DeployError("camera service could not be left disabled")
@@ -987,12 +1255,21 @@ def _run_apply(rid: str, hashes: dict[str, str], archive_path: str) -> dict[str,
                 "preserved_services": state["preserved_services"],
             }
         except Exception as error:
+            if (
+                _files_match_backup_state(backup_state)
+                and _runtime_directories_match_backup(backup_state)
+                and _camera_unit_status() == original_camera_state
+                and before_services == _preserved_snapshot()
+            ):
+                raise DeployError(
+                    f"camera install failed before changing managed state; previous files and service state remain: {error}"
+                ) from error
             try:
                 if not _files_still_belong_to_release(backup_state):
                     raise DeployError("managed camera files changed concurrently; automatic restore refused")
                 current = _camera_unit_status()
                 if current["load"] == "loaded":
-                    _systemctl("stop", UNIT, required=False)
+                    _stop_camera_service()
                     result = _run(["/usr/bin/systemctl", "disable", UNIT], timeout=20)
                     if result.returncode and _is_enabled(UNIT) not in {"disabled", "static", "indirect", "generated", "not-found"}:
                         raise DeployError("failed to disable camera service during automatic recovery")
@@ -1003,6 +1280,12 @@ def _run_apply(rid: str, hashes: dict[str, str], archive_path: str) -> dict[str,
                 _restore_service_state(original_camera_state)
                 if before_services != _preserved_snapshot():
                     raise DeployError("preserved service state changed during automatic recovery")
+                if (
+                    not _files_match_backup_state(backup_state)
+                    or not _runtime_directories_match_backup(backup_state)
+                    or not _camera_service_matches_backup(original_camera_state)
+                ):
+                    raise DeployError("automatic recovery did not restore the previous camera state")
             except Exception as rollback_error:
                 raise DeployError(f"camera install failed ({error}); automatic rollback incomplete ({rollback_error})") from error
             raise DeployError(f"camera install failed and previous files/service state were restored: {error}") from error
@@ -1019,15 +1302,26 @@ def _run_rollback(rid: str, backup_path: str) -> dict[str, Any]:
     if not isinstance(snapshots, dict) or set(snapshots) != expected_paths:
         raise DeployError("camera backup does not contain the exact previous file set")
     with _release_lock():
+        preserved_before_rollback = _preserved_snapshot()
+        if not _unit_dropins_absent():
+            raise DeployError("camera systemd drop-ins changed after deployment; refusing rollback")
+        _validated_restore_entries(directory, state)
         for path, expected in expected_hashes.items():
             try:
                 info = Path(path).lstat()
                 content = Path(path).read_bytes()
             except OSError as error:
                 raise DeployError(f"active camera release file is unavailable: {path}") from error
-            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or hashlib.sha256(content).hexdigest() != expected:
+            expected_modes = {UNIT_PATH: 0o644, CONFIG_PATH: 0o644, SUPERVISOR_PATH: 0o755}
+            if (
+                not stat.S_ISREG(info.st_mode)
+                or info.st_uid != os.geteuid()
+                or info.st_nlink != 1
+                or stat.S_IMODE(info.st_mode) != expected_modes[Path(path)]
+                or hashlib.sha256(content).hexdigest() != expected
+            ):
                 raise DeployError("active camera files changed after deployment; refusing rollback")
-        _systemctl("stop", UNIT, required=False)
+        _stop_camera_service()
         result = _run(["/usr/bin/systemctl", "disable", UNIT], timeout=20)
         if result.returncode and _is_enabled(UNIT) not in {"disabled", "static", "indirect", "generated", "not-found"}:
             raise DeployError("camera service could not be stopped before rollback")
@@ -1036,12 +1330,22 @@ def _run_rollback(rid: str, backup_path: str) -> dict[str, Any]:
         if result.returncode:
             raise DeployError("systemd daemon-reload failed during camera rollback")
         _restore_service_state(state["camera_service_before"])
+        checks = {
+            "restored_files_match_backup": _files_match_backup_state(state),
+            "runtime_directories_match_backup": _runtime_directories_match_backup(state),
+            "camera_service_state_matches_backup": _camera_service_matches_backup(state["camera_service_before"]),
+            "preserved_services_unchanged": preserved_before_rollback == _preserved_snapshot(),
+        }
+        if not all(checks.values()):
+            failed = ", ".join(key for key, value in checks.items() if not value)
+            raise DeployError(f"camera rollback post-restore verification failed: {failed}")
         return {
             "status": "rolled_back",
             "release_id": rid,
             "backup_directory": str(directory),
-            "camera_files_restored": True,
-            "camera_service_state_restored": True,
+            "camera_files_restored": checks["restored_files_match_backup"],
+            "camera_service_state_restored": checks["camera_service_state_matches_backup"],
+            "checks": checks,
             "can_or_motor_commands_sent": False,
         }
 

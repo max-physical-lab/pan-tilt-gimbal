@@ -6,22 +6,25 @@ The gimbal dashboard is hosted on Lyra so it does not depend on Oscar being awak
 
 ```text
 Tailscale device browser
-  └─ HTTPS: https://lyra-monitor.tail8c391d.ts.net
-       └─ Tailscale Serve on Lyra
-            └─ 127.0.0.1:8787  pan-tilt-gimbal-panel.service
-                 ├─ Lyra Tailscale IP:8765  existing gimbal API
-                 ├─ Lyra Tailscale IP:8766  existing Pi-fan API
-                 └─ Lyra Tailscale IP:8889  camera API, when installed
+  ├─ HTTPS: https://lyra-monitor.tail8c391d.ts.net
+  │    └─ Tailscale Serve on Lyra → 127.0.0.1:8787  pan-tilt-gimbal-panel.service
+  │         ├─ Lyra Tailscale IP:8765  existing gimbal API
+  │         └─ Lyra Tailscale IP:8766  existing Pi-fan API
+  └─ WebRTC live video to Lyra
+       ├─ Lyra Tailscale IP:8889  MediaMTX signaling
+       └─ Lyra Tailscale IP:8189  ICE over UDP/TCP
 ```
 
 The panel listener must remain on loopback. Tailscale Serve is the only web entry point; do not use Funnel, a public reverse proxy, or a LAN-wide listener. Access is limited to tailnet devices allowed by the tailnet ACL. Browser writes are same-origin and the panel checks the configured HTTPS origin and host.
+
+Camera power is controlled through `POST /api/camera/power` on the existing gimbal API. The browser receives live video directly from MediaMTX over WebRTC; MediaMTX signaling and ICE bind only to Lyra's Tailnet IPv4 address. The camera systemd component remains disabled at boot and starts only when the panel requests it.
 
 ## Services and ownership
 
 - `pan-tilt-gimbal-panel.service` serves the page and proxies its API requests. It has no CAN, GPIO, or motor-device access.
 - `pan-tilt-gimbal-api.service` remains the existing CAN-owning API. Do not restart it for a panel-only release: its startup path can clear control state and issue CAN stop/disable operations.
 - `p900-fan-api.service`, the IMU observer, and TFT display are not changed by panel deployment.
-- The camera module is currently absent and no camera service is installed. The page can load, but camera controls/stream are unavailable until that hardware and service return.
+- The camera stream is an isolated, on-demand systemd component. Camera status is surfaced by the panel, and its media endpoints do not replace or expose the gimbal control API.
 
 ## Deploy, verify, and recover
 

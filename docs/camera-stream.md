@@ -20,7 +20,7 @@ bash deploy/release-gimbal.sh apply \
 bash deploy/release-gimbal.sh verify --manifest /tmp/camera-release.json
 ```
 
-Preflight confirms Lyra identity and Pi model, the IMX708 is detected, MediaMTX is version v1.21.0, the service account belongs to video, Tailscale address and Serve route match, camera ports are free, and the candidate unit, configuration, and supervisor are safe. Apply backs up the previous unit and configuration, installs them atomically, reloads systemd, and leaves the camera stopped and disabled. It does not restart the gimbal API, control, panel, IMU observer, fan, TFT, or GPIO safety services. A failed install attempts to restore the previous files and camera service state automatically.
+Preflight confirms Lyra identity and Pi model, the IMX708 is detected, MediaMTX is version v1.21.0, the service account belongs to video, Tailscale address and Serve route match, camera ports are free, and all three candidate artifacts match their reviewed hashes. It rejects a same-name systemd unit owned outside this release and checks exact, prefix, type-wide, and runtime drop-ins across systemd's unit search paths. Runtime parent directories must be root-owned with mode 0755; a missing directory is created with that exact mode regardless of umask. Apply validates the full backup, confirms the camera service stopped before changing files, installs atomically, reloads systemd, and leaves the camera stopped and disabled. It does not restart the gimbal API, control, panel, IMU observer, fan, TFT, or GPIO safety services. A failed install attempts to restore and read back the previous files and camera service state automatically.
 
 The panel deployment is a separate release. It adds camera readiness to GET /api/status, validates POST /api/camera/power requests, and maps start or stream readiness errors to safe 503 responses. It restarts only the panel service.
 
@@ -51,7 +51,7 @@ A start error is returned as 503 with a safe message. A message that the stream 
 
 ## Rollback
 
-Use the receipt created by apply. Rollback stops the camera service, verifies that the deployed unit, configuration, and supervisor still match the recorded hashes, restores the prior files and camera service state, then reloads systemd. It never removes or changes the existing MediaMTX binary and does not touch the gimbal API or other services.
+Use the receipt created by apply. Rollback validates every backup before changing anything, confirms the deployed unit, configuration, and supervisor still match their recorded hashes and modes, and refuses if systemd drop-ins appeared after deployment. It then stops the camera service, restores the prior files and camera service state, reloads systemd, and reads the restored files and service state back before it reports success. It never removes or changes the existing MediaMTX binary and does not touch the gimbal API or other services.
 
 ```sh
 bash deploy/release-gimbal.sh rollback --receipt /tmp/camera-release-receipt.json
