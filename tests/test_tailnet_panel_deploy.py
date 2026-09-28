@@ -2,13 +2,16 @@ from __future__ import annotations
 
 import hashlib
 import io
+import json
 import os
 import stat
+import struct
 from pathlib import Path, PurePosixPath
 import subprocess
 import sys
 import tarfile
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -198,6 +201,103 @@ def test_release_identity_is_commit_and_ordered_artifact_bound() -> None:
     assert release_id != deploy.release_identity("b" * 40, hashes)
     with pytest.raises(deploy.DeployError, match="exact reviewed file set"):
         deploy.release_identity("a" * 40, {key: value for key, value in hashes.items() if key != deploy.UNIT_RELATIVE_PATH})
+
+
+def test_panel_preflight_requires_a_fresh_consistent_renderer_preview(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    status_path = tmp_path / "status.json"
+    frame_path = tmp_path / "frame.png"
+    heartbeat = time.monotonic_ns()
+    frame = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR" + struct.pack(">II", 240, 320) + bytes(8)
+    digest = hashlib.sha256(frame).hexdigest()
+    status = {
+        "runtime_release": {"release_id": "tft-release"},
+        "display": {
+            "state": "rendered",
+            "width": 240,
+            "height": 320,
+            "mirror": {
+                "source": "renderer-output",
+                "sequence": 7,
+                "sha256": digest,
+                "heartbeat_monotonic_ns": heartbeat,
+            },
+        },
+    }
+    status_path.write_text(json.dumps(status), encoding="utf-8")
+    frame_path.write_bytes(frame)
+    monkeypatch.setattr(deploy, "DISPLAY_STATUS_PATH", status_path)
+    monkeypatch.setattr(deploy, "DISPLAY_FRAME_PATH", frame_path)
+    monkeypatch.setattr(deploy.time, "monotonic_ns", lambda: heartbeat + 1_000_000)
+
+    assert deploy._tft_renderer_preview_ready()
+
+    status["display"]["mirror"]["source"] = "framebuffer"
+    status_path.write_text(json.dumps(status), encoding="utf-8")
+    assert not deploy._tft_renderer_preview_ready()
+
+
+def test_panel_preflight_rejects_stale_renderer_preview(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    status_path = tmp_path / "status.json"
+    frame_path = tmp_path / "frame.png"
+    heartbeat = time.monotonic_ns() - deploy.DISPLAY_FRAME_MAX_AGE_NS - 1
+    frame = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR" + struct.pack(">II", 240, 320) + bytes(8)
+    status = {
+        "runtime_release": {"release_id": "tft-release"},
+        "display": {
+            "state": "rendered",
+            "width": 240,
+            "height": 320,
+            "mirror": {
+                "source": "renderer-output",
+                "sequence": 7,
+                "sha256": hashlib.sha256(frame).hexdigest(),
+                "heartbeat_monotonic_ns": heartbeat,
+            },
+        },
+    }
+    status_path.write_text(json.dumps(status), encoding="utf-8")
+    frame_path.write_bytes(frame)
+    monkeypatch.setattr(deploy, "DISPLAY_STATUS_PATH", status_path)
+    monkeypatch.setattr(deploy, "DISPLAY_FRAME_PATH", frame_path)
+
+    assert not deploy._tft_renderer_preview_ready()
+
+
+def test_panel_runtime_check_validates_the_served_display_png(monkeypatch: pytest.MonkeyPatch) -> None:
+    image = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR" + struct.pack(">II", 240, 320) + bytes(8)
+    headers = {
+        "content_type": "image/png",
+        "X-Display-Source": "renderer-output",
+        "ETag": f'"{hashlib.sha256(image).hexdigest()}"',
+    }
+
+    class Response:
+        status = 200
+
+        def __enter__(self) -> Response:
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            return None
+
+        def read(self, _maximum: int) -> bytes:
+            return image
+
+    response = Response()
+    response.headers = SimpleNamespace(
+        get_content_type=lambda: headers["content_type"],
+        get=lambda name: headers.get(name),
+    )
+    monkeypatch.setattr(deploy, "urlopen", lambda *_args, **_kwargs: response)
+
+    assert deploy._display_preview_endpoint_healthy()
+
+    headers["X-Display-Source"] = "framebuffer"
+    assert not deploy._display_preview_endpoint_healthy()
 
 
 def test_in_progress_current_release_does_not_need_receipt_but_normal_read_does(

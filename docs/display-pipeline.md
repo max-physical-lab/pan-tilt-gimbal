@@ -35,8 +35,8 @@
 - 風扇模式與輸出命令：讀既有風扇 API；沒有 RPM 回授就不顯示實際 RPM。
 - IMU：讀既有 observer 的本機 SSE 串流（52Hz），不另開 I²C。估計器消化新樣本，但畫布採最新狀態，不排隊重播舊畫格。
 - CPU、溫度、記憶體與 load：從 Pi 本機 `/proc`／thermal sysfs 取樣，約 1Hz。
-- 主程序以 100ms 週期處理狀態；馬達／風扇與頁首最多約 10Hz，姿態圖最多約 10Hz，系統歷史區約 1Hz。
-- TFT framebuffer 寫入只提交改變像素的區域。狀態中的「changed pixels／framebuffer bytes」是使用者空間寫入統計，不是 SPI trace 或 LCD 實際傳輸量。
+- 主程序以 100ms 週期處理狀態；IMU SSE 樣本照來源速率持續送入估計器，但姿態區最多約 10Hz 檢查並且只在畫面可見資料改變時重畫。馬達／風扇與頁首只在畫面資料改變時重畫；系統歷史圖約 1Hz 更新。
+- renderer 會回報每區最後更新時間與單調時鐘年齡。framebuffer writer 只比較 renderer 標記的畫布損傷區域，再提交有變化的像素；`pixels_compared` 是使用者空間實際比較量，`changed_pixels`／`framebuffer_bytes_written` 是使用者空間寫入統計，都不是 SPI trace 或 LCD 實際傳輸量。沒有畫布損傷時不掃描畫面。
 
 姿態只報相對靜止基準的 Roll／Pitch：陀螺儀負責短期變化，加速度計在接近 1g 且時間對齊時修正漂移。Pan 速度接近零時不需方向補償；Pan 移動且方向未經實機驗證時必須標成降級。只有明確配置 `GIMBAL_PAN_DIRECTION_SIGN`（`1` 或 `-1`）並同時設定 `GIMBAL_PAN_DIRECTION_VERIFIED=1` 才允許補償。不可只因 encoder 有數字就自行猜正負。LSM6DS3 沒有磁力計，不能提供無漂移絕對 yaw；線性加速度也可能污染重力傾角。
 
@@ -49,10 +49,12 @@
 
 預覽只經面板既有的同源服務提供；面板不取得 `/dev/fb*` 權限、不開第二個 listener，也不直接暴露 Lyra 本機服務到 LAN 或公網。
 
+發布依賴順序是先部署並驗證 TFT renderer，再部署網站面板。面板預檢要求 Lyra 上已有新鮮、雜湊一致的 renderer-output；面板部署後再以實際 HTTP endpoint 驗證 PNG。任一階段不通過，就不宣告網站鏡像完成。
+
 ## 修改與驗收
 
 - 純邏輯測試：`uv run pytest -q tests/test_display_attitude.py tests/test_tft_display.py tests/test_tft_web_mirror.py`。
 - 全專案品質檢查：`uv run pytest -q`、`uv run ruff check .`、`git diff --check`。
 - 預覽測試要涵蓋：只接受 renderer-output 來源、PNG 雜湊／尺寸、原子一致性、ETag 304、新畫面合併節流、靜止畫面的 1 秒心跳不重寫 PNG、過期拒絕、瀏覽器前景／背景輪詢。人工 framebuffer 擷取另行測試，不作為網站預覽來源。
-- 實機發布另確認正在跑的 renderer 入口與所有 display module 雜湊、framebuffer 仍屬於 `spi0.0` 且為 240×320、renderer-output 的 frame sequence 持續前進、其他服務與 GPIO 狀態不變。
+- 實機發布另確認正在跑的 renderer 入口與所有 display module 雜湊、framebuffer 仍屬於 `spi0.0` 且為 240×320、renderer-output 的 frame sequence 持續前進、靜止時 `pixels_compared` 接近零且姿態更新時僅比較姿態損傷區、其他服務與 GPIO 狀態不變。
 - 程序健康、framebuffer 擷取、預覽 PNG 都不能單獨證明 LCD 實際發光；實體畫面仍要另外目視確認。若現場結果與預覽不同，先比對 framebuffer 擷取，再檢查核心／SPI／面板／背光路徑，不要把網頁預覽標成「硬體回讀」。

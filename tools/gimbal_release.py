@@ -33,7 +33,7 @@ MIGRATION_DEPLOYER = "deploy/migrate-legacy-tft.sh"
 MIGRATION_LOCK = "/run/lock/pan-tilt-gimbal-tft-migration.lock"
 TAILNET_PANEL_DEPLOYER = "deploy/deploy-gimbal-tailnet-panel.sh"
 APPROVED_TAILNET_PANEL_DEPLOYER_SHA256 = "6702cbd1b2b50fbd312f69b7b1f1fbe2e3ecb894cae52f646d336a8878fac30a"
-APPROVED_TFT_STATUS_DEPLOYER_SHA256 = "5ffb06b4301a70685e8d6651e9a039dd69ffa3728968f810e3ece534b413dae6"
+APPROVED_TFT_STATUS_DEPLOYER_SHA256 = "4eec9e8f4120d4fb993f3324f2f97f5fe46ee36451a54a0fac805f0b14d0d6ef"
 IMU_OBSERVER_DEPLOYER = "deploy/deploy-gimbal-imu-observer-release.sh"
 APPROVED_IMU_OBSERVER_DEPLOYER_SHA256 = "99ad2e50e0ec53405f15bf5d0788a92d0c80c2ecdc7bf0693cf27994ecfbd7d2"
 CAMERA_STREAM_DEPLOYER = "deploy/deploy-gimbal-camera-stream-release.sh"
@@ -186,6 +186,7 @@ TAILNET_PANEL_PREFLIGHT_CHECKS = frozenset(
         "tailnet_https_ready",
         "motor_api_healthy",
         "fan_api_healthy",
+        "tft_renderer_preview_ready",
         "panel_port_available_or_managed",
         "serve_config_empty_or_managed",
         "managed_unit_or_absent",
@@ -201,6 +202,7 @@ TAILNET_PANEL_RUNTIME_CHECKS = frozenset(
         "process_release_matches",
         "loaded_artifact_hashes_match",
         "page_served",
+        "display_preview_endpoint_healthy",
         "motor_api_proxy_healthy",
         "fan_api_proxy_healthy",
         "tailscale_https_route_ready",

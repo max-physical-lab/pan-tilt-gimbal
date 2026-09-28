@@ -385,6 +385,33 @@ def _frame_is_fresh(display: dict[str, Any]) -> bool:
     return 0 <= age_ns <= 5_000_000_000
 
 
+def _frame_is_advancing(display: dict[str, Any], *, polls: int = 5, interval: float = 0.2) -> bool:
+    """Prove the installed renderer is producing frames without wall-clock assumptions."""
+    previous = display.get("render_count")
+    if (
+        display.get("state") != "rendered"
+        or (display.get("width"), display.get("height")) != (240, 320)
+        or type(previous) is not int
+        or previous < 1
+    ):
+        return False
+    for _ in range(polls):
+        time.sleep(interval)
+        status = _status_snapshot()
+        current = status.get("display") if isinstance(status.get("display"), dict) else {}
+        render_count = current.get("render_count")
+        if (
+            current.get("state") != "rendered"
+            or (current.get("width"), current.get("height")) != (240, 320)
+            or type(render_count) is not int
+        ):
+            return False
+        if render_count > previous:
+            return True
+        previous = render_count
+    return False
+
+
 def _display_frame_snapshot(*, attempts: int = 4) -> tuple[dict[str, Any], bytes]:
     """Read one consistent status/PNG pair despite atomic replacement races."""
     last_error = "TFT frame and status metadata do not match"
@@ -526,11 +553,7 @@ def _preflight_snapshot(expected_unit_hash: str, expected_previous_hash: str) ->
         dropin_entries = {item.name for item in DROPIN_PATH.parent.iterdir() if item.name.endswith(".conf")}
     except OSError:
         dropin_entries = set()
-    try:
-        rendered_at = datetime.fromisoformat(str(display.get("last_rendered_at")))
-        frame_age = (datetime.now().astimezone() - rendered_at.astimezone()).total_seconds()
-    except (TypeError, ValueError):
-        frame_age = float("inf")
+    frame_advancing = _frame_is_advancing(display)
     checks = {
         "host_is_lyra": hostname == HOST,
         "target_is_pi4": "Raspberry Pi 4" in model,
@@ -556,9 +579,7 @@ def _preflight_snapshot(expected_unit_hash: str, expected_previous_hash: str) ->
             and (dropin_pythonpath is None or environment.get("PYTHONPATH") == dropin_pythonpath)
         ),
         "current_screen_frame_is_fresh": (
-            display.get("state") == "rendered"
-            and (display.get("width"), display.get("height")) == (240, 320)
-            and -2 <= frame_age <= 5
+            frame_advancing
         ),
         "release_dropin_is_managed": dropin_valid and dropin_entries == {DROPIN_PATH.name},
         "preserved_services_readable": len(preserved) == len(PRESERVED_UNITS),
@@ -839,10 +860,9 @@ def remote_apply(
         _wait_runtime(rid, release_hash, package_hash, previous_sequence)
         preserved_ok = _verify_preserved(before["state"]["preserved_units"])
         gpio_unchanged = _gpio17() == before["state"]["gpio17"]
-        post_status = _status_snapshot()
+        post_status, frame_bytes = _display_frame_snapshot()
         post_display = post_status.get("display") if isinstance(post_status.get("display"), dict) else {}
         post_mirror = post_display.get("mirror") if isinstance(post_display.get("mirror"), dict) else {}
-        frame_bytes = _read_runtime_file(FRAME_PATH, MAX_FRAME_BYTES)
         fresh_frame = _frame_is_fresh(post_display)
         checks = {
             "service_active": _unit_state(DISPLAY_UNIT)["active"] == "active",

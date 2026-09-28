@@ -168,6 +168,26 @@ def test_release_adapter_uses_monotonic_heartbeat_not_wall_clock_for_liveness() 
     assert not deploy._frame_is_fresh(current)
 
 
+def test_tft_preflight_proves_frame_progress_without_wall_clock(monkeypatch: pytest.MonkeyPatch) -> None:
+    baseline = {"state": "rendered", "width": 240, "height": 320, "render_count": 10}
+    monkeypatch.setattr(deploy.time, "sleep", lambda _seconds: None)
+    monkeypatch.setattr(
+        deploy,
+        "_status_snapshot",
+        lambda: {"display": {**baseline, "render_count": 11, "last_rendered_at": "clock moved backwards"}},
+    )
+
+    assert deploy._frame_is_advancing(baseline)
+
+
+def test_tft_preflight_rejects_a_stalled_frame_counter(monkeypatch: pytest.MonkeyPatch) -> None:
+    baseline = {"state": "rendered", "width": 240, "height": 320, "render_count": 10}
+    monkeypatch.setattr(deploy.time, "sleep", lambda _seconds: None)
+    monkeypatch.setattr(deploy, "_status_snapshot", lambda: {"display": baseline})
+
+    assert not deploy._frame_is_advancing(baseline, polls=2)
+
+
 def test_release_adapter_retries_atomic_status_frame_replacement_race(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
