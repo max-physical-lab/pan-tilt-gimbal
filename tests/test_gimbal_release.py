@@ -11,6 +11,7 @@ from unittest.mock import Mock, patch
 
 import pytest
 
+from tools import gimbal_imu_observer_deploy as imu_observer_deploy
 from tools import gimbal_release as release
 
 
@@ -33,6 +34,10 @@ def test_approved_tailnet_panel_deployer_hash_matches_repository_source() -> Non
 def test_approved_imu_observer_release_wrapper_hash_matches_repository_source() -> None:
     deployer = Path(__file__).parents[1] / release.IMU_OBSERVER_DEPLOYER
     assert hashlib.sha256(deployer.read_bytes()).hexdigest() == release.APPROVED_IMU_OBSERVER_DEPLOYER_SHA256
+
+
+def test_imu_observer_release_gate_matches_all_adapter_runtime_checks() -> None:
+    assert release.IMU_OBSERVER_RUNTIME_CHECKS == imu_observer_deploy.RUNTIME_CHECKS
 
 
 VALID_TFT_SOURCE = b"""\

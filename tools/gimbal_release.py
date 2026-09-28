@@ -78,6 +78,7 @@ IMU_OBSERVER_RUNTIME_CHECKS = frozenset(
         "accel_sse_arrival_is_52hz",
         "sse_stream_has_no_drops",
         "stream_listener_is_loopback_only",
+        "i2c_device_owned_only_by_observer",
         "no_active_imu_capture",
         "other_service_processes_unchanged",
         "motor_power_state_unchanged",
