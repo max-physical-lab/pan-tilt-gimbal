@@ -32,6 +32,68 @@ MIGRATION_DEPLOYER = "deploy/migrate-legacy-tft.sh"
 MIGRATION_LOCK = "/run/lock/pan-tilt-gimbal-tft-migration.lock"
 TAILNET_PANEL_DEPLOYER = "deploy/deploy-gimbal-tailnet-panel.sh"
 APPROVED_TAILNET_PANEL_DEPLOYER_SHA256 = "6702cbd1b2b50fbd312f69b7b1f1fbe2e3ecb894cae52f646d336a8878fac30a"
+IMU_OBSERVER_DEPLOYER = "deploy/deploy-gimbal-imu-observer-release.sh"
+APPROVED_IMU_OBSERVER_DEPLOYER_SHA256 = "99ad2e50e0ec53405f15bf5d0788a92d0c80c2ecdc7bf0693cf27994ecfbd7d2"
+IMU_OBSERVER_ARTIFACTS = (
+    "src/gimbalctl/__init__.py",
+    "src/gimbalctl/imu.py",
+    "src/gimbalctl/imu_stream.py",
+    "src/gimbalctl/release_identity.py",
+    "tools/gimbal_imu_observer.py",
+    "tools/gimbal_imu_observer_deploy.py",
+    "deploy/pan-tilt-gimbal-imu-observer-release.conf",
+)
+IMU_OBSERVER_PREFLIGHT_CHECKS = frozenset(
+    {
+        "host_is_lyra",
+        "target_is_pi4",
+        "tailscale_running",
+        "observer_active_and_enabled",
+        "sensor_is_fresh_at_52hz",
+        "i2c_device_owned_only_by_observer",
+        "motor_api_healthy",
+        "motor_power_state_readable",
+        "no_active_imu_capture",
+        "release_root_and_current_managed",
+        "dropin_is_absent_or_managed",
+        "stream_port_free_or_owned_by_observer",
+        "release_destination_unused",
+        "privileged_execution_available",
+    }
+)
+IMU_OBSERVER_RUNTIME_CHECKS = frozenset(
+    {
+        "service_active",
+        "service_enabled",
+        "current_release_matches",
+        "process_release_matches",
+        "loaded_artifact_hashes_match",
+        "sensor_state_ready",
+        "gyro_sample_rate_is_52hz",
+        "accel_sample_rate_is_52hz",
+        "sensor_gap_within_one_period_tolerance",
+        "gyro_sse_stream_is_52hz",
+        "accel_sse_stream_is_52hz",
+        "gyro_sse_arrival_is_52hz",
+        "accel_sse_arrival_is_52hz",
+        "sse_stream_has_no_drops",
+        "stream_listener_is_loopback_only",
+        "no_active_imu_capture",
+        "other_service_processes_unchanged",
+        "motor_power_state_unchanged",
+    }
+)
+IMU_OBSERVER_PRESERVED_SERVICES = frozenset(
+    {
+        "pan-tilt-gimbal-api.service",
+        "pan-tilt-gimbal-control.service",
+        "p900-fan-api.service",
+        "pan-tilt-gimbal-panel.service",
+        "pan-tilt-gimbal-tft-display.service",
+        "p900-gpio-safe-off.service",
+        "p900-imu-observer.service",
+    }
+)
 TAILNET_PANEL_RUNTIME_ARTIFACTS = (
     "tools/gimbal_panel.py",
     "web/gimbal_panel.html",
@@ -169,12 +231,13 @@ COMPONENTS: dict[str, dict[str, Any]] = {
         "host": LYRA_HOST,
         "target": LYRA_TARGET,
         "services": [_service("pan-tilt-gimbal-imu-observer.service", "restart")],
-        "deployer": "deploy/deploy-gimbal-imu-observer.sh",
-        "artifact_paths": [],
+        "deployer": IMU_OBSERVER_DEPLOYER,
+        "artifact_paths": list(IMU_OBSERVER_ARTIFACTS),
         "generated_artifacts": [],
-        "deployer_sha256": None,
-        "supported": False,
-        "reason": "The existing observer deployer delegates to the API deployer.",
+        "deployer_sha256": APPROVED_IMU_OBSERVER_DEPLOYER_SHA256,
+        "supported": True,
+        "introduced_by": None,
+        "reason": None,
     },
     "fan-control": {
         "description": "Cooling fan API and GPIO26 control",
@@ -557,8 +620,13 @@ FAN_PATHS = {
     "deploy/deploy-gimbal-fan-control.sh",
 }
 OBSERVER_PATHS = {
+    "src/gimbalctl/imu.py",
+    "src/gimbalctl/imu_stream.py",
     "tools/gimbal_imu_observer.py",
+    "tools/gimbal_imu_observer_deploy.py",
     "deploy/pan-tilt-gimbal-imu-observer.service",
+    "deploy/pan-tilt-gimbal-imu-observer-release.conf",
+    IMU_OBSERVER_DEPLOYER,
     "deploy/deploy-gimbal-imu-observer.sh",
 }
 LOCAL_PANEL_PATHS = {"deploy/com.chenliangyu.pan-tilt-gimbal-panel.plist"}
@@ -972,6 +1040,22 @@ def _component_supported(
             reasons.append("The Lyra panel deployer does not support deleting runtime artifacts.")
         if len(artifacts) != len(TAILNET_PANEL_ARTIFACTS) or any(item.get("sha256") is None for item in artifacts):
             reasons.append("The complete Lyra panel artifact set is unavailable.")
+    elif component_id == "imu-observer":
+        if commit != head_at_plan:
+            reasons.append("The IMU observer deploy adapter reads the checked-out HEAD; candidate must be HEAD.")
+        if deployer is None:
+            reasons.append("The dedicated IMU observer release wrapper is absent from the selected commit.")
+        elif deployer["path"] != IMU_OBSERVER_DEPLOYER or deployer["sha256"] != APPROVED_IMU_OBSERVER_DEPLOYER_SHA256:
+            reasons.append("The dedicated IMU observer release wrapper hash is not in the reviewed allowlist.")
+        elif deployer["mode"] != "100755":
+            reasons.append("The dedicated IMU observer release wrapper is not executable in the selected commit.")
+        if any(item["change"] == "D" for item in changed):
+            reasons.append("The IMU observer release adapter does not support deleting runtime artifacts.")
+        if len(artifacts) != len(IMU_OBSERVER_ARTIFACTS) or any(item.get("sha256") is None for item in artifacts):
+            reasons.append("The complete seven-file IMU observer artifact set is unavailable.")
+        changed_paths = {item["path"] for item in changed}
+        if not changed_paths.issubset(set(IMU_OBSERVER_ARTIFACTS) | {IMU_OBSERVER_DEPLOYER}):
+            reasons.append("The IMU observer release contains paths outside its reviewed runtime closure.")
     return not reasons, reasons
 
 
@@ -1069,6 +1153,21 @@ def build_manifest(
                     "mode": mode,
                     "sha256": hashlib.sha256(content).hexdigest(),
                 }
+        elif component_id == "imu-observer":
+            closure = set(IMU_OBSERVER_ARTIFACTS) | {IMU_OBSERVER_DEPLOYER}
+            dirty_closure = sorted(dirty.intersection(candidate_paths | closure))
+            if dirty_closure:
+                raise ReleaseError("Dirty candidate or IMU observer artifact path(s): " + ", ".join(dirty_closure))
+            for path in IMU_OBSERVER_ARTIFACTS:
+                artifact_records.append(_artifact_record(git, commit, path))
+            deployer_file = git.file_at(commit, IMU_OBSERVER_DEPLOYER)
+            if deployer_file is not None:
+                mode, content = deployer_file
+                deployer_record = {
+                    "path": IMU_OBSERVER_DEPLOYER,
+                    "mode": mode,
+                    "sha256": hashlib.sha256(content).hexdigest(),
+                }
 
         supported, refusal_reasons = _component_supported(
             component_id,
@@ -1097,7 +1196,7 @@ def build_manifest(
                 ],
                 "deployer": deployer_record,
                 "transfer_artifacts": artifact_records
-                if component_id in {"legacy-tft-migration", "tailnet-panel"}
+                if component_id in {"legacy-tft-migration", "tailnet-panel", "imu-observer"}
                 else [],
                 "apply_supported": supported,
                 "refusal_reasons": refusal_reasons,
@@ -1204,6 +1303,7 @@ def _load_preflight(path: Path, manifest: dict[str, Any], *, now: datetime | Non
     expected_checks = {
         "legacy-tft-migration": MIGRATION_PREFLIGHT_CHECKS,
         "tailnet-panel": TAILNET_PANEL_PREFLIGHT_CHECKS,
+        "imu-observer": IMU_OBSERVER_PREFLIGHT_CHECKS,
     }.get(component_id)
     if (
         expected_checks is None
@@ -1229,6 +1329,13 @@ def _tailnet_panel_component(manifest: dict[str, Any]) -> dict[str, Any]:
     return matches[0]
 
 
+def _imu_observer_component(manifest: dict[str, Any]) -> dict[str, Any]:
+    matches = [component for component in manifest["components"] if component["id"] == "imu-observer"]
+    if len(matches) != 1:
+        raise ReleaseError("This operation requires exactly one IMU observer component.")
+    return matches[0]
+
+
 def _release_id(component: dict[str, Any], commit: str) -> str:
     files = {item["path"]: item["sha256"] for item in component["transfer_artifacts"]}
     digest = hashlib.sha256()
@@ -1241,6 +1348,10 @@ def _release_id(component: dict[str, Any], commit: str) -> str:
         if set(files) != set(TAILNET_PANEL_ARTIFACTS):
             raise ReleaseError("Lyra panel transfer set differs from the reviewed exact artifact list.")
         paths = TAILNET_PANEL_ARTIFACTS
+    elif component.get("id") == "imu-observer":
+        if set(files) != set(IMU_OBSERVER_ARTIFACTS):
+            raise ReleaseError("IMU observer transfer set differs from the reviewed exact artifact list.")
+        paths = IMU_OBSERVER_ARTIFACTS
     else:
         raise ReleaseError("No release identity algorithm is registered for this component.")
     for path in paths:
@@ -1757,6 +1868,27 @@ def _tailnet_panel_preflight_receipt(manifest: dict[str, Any], remote: dict[str,
     return receipt
 
 
+def _imu_observer_preflight_receipt(manifest: dict[str, Any], remote: dict[str, Any]) -> dict[str, Any]:
+    checks = remote.get("checks")
+    if not isinstance(checks, dict):
+        raise ReleaseError("Lyra IMU observer preflight returned no checks.")
+    receipt = {
+        "schema": PREFLIGHT_SCHEMA,
+        "manifest_sha256": manifest["manifest_sha256"],
+        "created_at_utc": _now_utc(),
+        "host": LYRA_HOST,
+        "target": LYRA_TARGET,
+        "component_id": "imu-observer",
+        "passed": remote.get("passed") is True
+        and set(checks) == IMU_OBSERVER_PREFLIGHT_CHECKS
+        and all(value is True for value in checks.values()),
+        "checks": checks,
+        "state": remote.get("state", {}),
+    }
+    receipt["preflight_sha256"] = _record_digest(receipt, "preflight_sha256")
+    return receipt
+
+
 def _run_tailnet_panel_adapter(
     root: Path,
     mode: str,
@@ -1796,6 +1928,55 @@ def _run_tailnet_panel_adapter(
     return payload
 
 
+def _run_imu_observer_adapter(
+    root: Path,
+    mode: str,
+    component: dict[str, Any],
+    commit: str,
+    *,
+    backup: str | None = None,
+) -> dict[str, Any]:
+    if mode not in {"preflight", "apply", "verify", "rollback"}:
+        raise ReleaseError("Unsupported Lyra IMU observer adapter operation.")
+    deployer = component.get("deployer")
+    if (
+        not isinstance(deployer, dict)
+        or deployer.get("path") != IMU_OBSERVER_DEPLOYER
+        or deployer.get("sha256") != APPROVED_IMU_OBSERVER_DEPLOYER_SHA256
+        or deployer.get("mode") != "100755"
+    ):
+        raise ReleaseError("Manifest does not name the pinned IMU observer release wrapper.")
+    release_id = _release_id(component, commit)
+    if mode == "rollback":
+        if not backup:
+            raise ReleaseError("IMU observer rollback requires its recorded backup directory.")
+        command = ["bash", str(root / IMU_OBSERVER_DEPLOYER), mode, release_id, "--backup", backup]
+    else:
+        pairs = [f"{item['path']}={item['sha256']}" for item in component["transfer_artifacts"]]
+        command = ["bash", str(root / IMU_OBSERVER_DEPLOYER), mode, release_id, commit, *pairs]
+    completed = subprocess.run(
+        command,
+        cwd=root,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        check=False,
+    )
+    stdout = _decode(completed.stdout)
+    stderr = _decode(completed.stderr)
+    try:
+        payload = json.loads(stdout)
+    except json.JSONDecodeError as error:
+        raise ReleaseError(
+            f"Lyra IMU observer adapter returned malformed JSON: {stderr.strip() or stdout.strip()}"
+        ) from error
+    if not isinstance(payload, dict):
+        raise ReleaseError("Lyra IMU observer adapter result must be a JSON object.")
+    allowed_exit_codes = {0, 1} if mode in {"preflight", "verify"} else {0}
+    if completed.returncode not in allowed_exit_codes:
+        raise ReleaseError("Lyra IMU observer adapter failed: " + str(payload.get("error") or stderr.strip()))
+    return payload
+
+
 def verify_release(root: Path, manifest: dict[str, Any], *, preflight: bool = False) -> dict[str, Any]:
     revalidate_manifest(root, manifest, check_dirty=preflight)
     runtime_components = [item for item in manifest["components"] if item["services"]]
@@ -1812,6 +1993,7 @@ def verify_release(root: Path, manifest: dict[str, Any], *, preflight: bool = Fa
         if len(runtime_components) != 1 or runtime_components[0]["id"] not in {
             "legacy-tft-migration",
             "tailnet-panel",
+            "imu-observer",
         }:
             raise ReleaseError("Preflight requires exactly one supported Lyra runtime component.")
         if GitRepository(root).head() != manifest["commit"]:
@@ -1820,6 +2002,8 @@ def verify_release(root: Path, manifest: dict[str, Any], *, preflight: bool = Fa
             _migration_component(manifest)
             if runtime_components[0]["id"] == "legacy-tft-migration"
             else _tailnet_panel_component(manifest)
+            if runtime_components[0]["id"] == "tailnet-panel"
+            else _imu_observer_component(manifest)
         )
         if not component["apply_supported"]:
             raise ReleaseError(
@@ -1830,8 +2014,12 @@ def verify_release(root: Path, manifest: dict[str, Any], *, preflight: bool = Fa
             remote = _run_remote(LYRA_TARGET, "preflight", release_id)
             result = _preflight_receipt(manifest, remote)
         else:
-            remote = _run_tailnet_panel_adapter(root, "preflight", component, manifest["commit"])
-            result = _tailnet_panel_preflight_receipt(manifest, remote)
+            if component["id"] == "tailnet-panel":
+                remote = _run_tailnet_panel_adapter(root, "preflight", component, manifest["commit"])
+                result = _tailnet_panel_preflight_receipt(manifest, remote)
+            else:
+                remote = _run_imu_observer_adapter(root, "preflight", component, manifest["commit"])
+                result = _imu_observer_preflight_receipt(manifest, remote)
         result["passed"] = result["passed"] and component["apply_supported"]
         return result
 
@@ -1871,6 +2059,19 @@ def verify_release(root: Path, manifest: dict[str, Any], *, preflight: bool = Fa
                 "running_release_identity": remote.get("process", {}),
                 "tailnet_url": remote.get("tailnet_url"),
                 "rollback_supported": remote.get("rollback_supported") is True,
+            }
+        elif component["id"] == "imu-observer":
+            remote = _run_imu_observer_adapter(root, "verify", component, manifest["commit"])
+            report = {
+                "id": component["id"],
+                "host": component["host"],
+                "expected_release_identity": _release_id(component, manifest["commit"]),
+                "source_commit": manifest["commit"],
+                "passed": remote.get("passed") is True,
+                "checks": remote.get("checks", {}),
+                "running_release_identity": remote.get("evidence", {}).get("runtime_status", {}).get("runtime_release", {}),
+                "sample_stream": remote.get("evidence", {}).get("sse_probe", {}),
+                "preserved_services": remote.get("evidence", {}).get("preserved_services", {}),
             }
         else:
             services = component["services"]
@@ -2010,6 +2211,82 @@ def _apply_tailnet_panel_release(
     return {"receipt": receipt, "deployer_result": payload}
 
 
+def _apply_imu_observer_release(
+    root: Path,
+    manifest: dict[str, Any],
+    preflight_path: Path,
+    receipt_path: Path,
+) -> dict[str, Any]:
+    component = _imu_observer_component(manifest)
+    if not component["apply_supported"]:
+        raise ReleaseError("IMU observer apply is not supported: " + "; ".join(component["refusal_reasons"]))
+    runtime_components = [item for item in manifest["components"] if item["services"]]
+    if len(runtime_components) != 1 or runtime_components[0]["id"] != "imu-observer":
+        raise ReleaseError("IMU observer apply requires exactly one runtime component and no mixed service release.")
+    if len(component["transfer_artifacts"]) != len(IMU_OBSERVER_ARTIFACTS):
+        raise ReleaseError("Manifest does not contain the complete IMU observer release artifact set.")
+    preflight = _load_preflight(preflight_path, manifest)
+    if preflight.get("component_id") != "imu-observer":
+        raise ReleaseError("Preflight receipt is not for the IMU observer.")
+    if not receipt_path.parent.is_dir() or not os.access(receipt_path.parent, os.W_OK | os.X_OK):
+        raise ReleaseError(f"Receipt parent directory is not writable: {receipt_path.parent}")
+    if receipt_path.exists() or receipt_path.is_symlink():
+        raise ReleaseError(f"Receipt already exists; refusing to overwrite it: {receipt_path}")
+
+    payload = _run_imu_observer_adapter(root, "apply", component, manifest["commit"])
+    checks = payload.get("checks")
+    release_id = _release_id(component, manifest["commit"])
+    if (
+        payload.get("status") != "success"
+        or payload.get("release_id") != release_id
+        or payload.get("rollback_supported") is not True
+        or not isinstance(checks, dict)
+        or set(checks) != IMU_OBSERVER_RUNTIME_CHECKS
+        or not all(value is True for value in checks.values())
+        or payload.get("gpio17_or_can_commands_sent") is not False
+    ):
+        raise ReleaseError(
+            "Lyra observer adapter returned success without the exact 52 Hz stream and non-interference receipt; "
+            "deployment state requires read-only verification."
+        )
+    backup_directory = payload.get("backup_directory")
+    if (
+        not isinstance(backup_directory, str)
+        or re.fullmatch(
+            rf"/var/backups/pan-tilt-gimbal-imu-observer/[0-9]{{8}}T[0-9]{{6}}Z-{release_id[:12]}",
+            backup_directory,
+        ) is None
+    ):
+        raise ReleaseError("Lyra IMU observer adapter returned no valid rollback backup directory.")
+    preserved_services = payload.get("preserved_services")
+    if not isinstance(preserved_services, dict) or set(preserved_services) != IMU_OBSERVER_PRESERVED_SERVICES:
+        raise ReleaseError("Lyra IMU observer adapter returned an incomplete preserved-service snapshot.")
+
+    receipt = {
+        "schema": RECEIPT_SCHEMA,
+        "status": "success",
+        "created_at_utc": _now_utc(),
+        "manifest_sha256": manifest["manifest_sha256"],
+        "commit": manifest["commit"],
+        "component_ids": ["imu-observer"],
+        "release_id": release_id,
+        "target": LYRA_TARGET,
+        "service_actions": component["services"],
+        "backup": {"known": True, "directory": backup_directory},
+        "rollback_supported": True,
+        "reboot_performed": False,
+        "boot_persistence_verified": False,
+        "safety_receipts": {
+            "gpio17_unchanged": True,
+            "temporary_experiments_stopped": False,
+            "can_or_motor_commands_sent": False,
+        },
+    }
+    receipt["receipt_sha256"] = _record_digest(receipt, "receipt_sha256")
+    _atomic_write_new(receipt_path, (json.dumps(receipt, indent=2, sort_keys=True) + "\n").encode("utf-8"))
+    return {"receipt": receipt, "deployer_result": payload}
+
+
 def apply_release(
     root: Path,
     manifest: dict[str, Any],
@@ -2025,6 +2302,8 @@ def apply_release(
     runtime_components = [item for item in manifest["components"] if item["services"]]
     if len(runtime_components) == 1 and runtime_components[0]["id"] == "tailnet-panel":
         return _apply_tailnet_panel_release(root, manifest, preflight_path, receipt_path)
+    if len(runtime_components) == 1 and runtime_components[0]["id"] == "imu-observer":
+        return _apply_imu_observer_release(root, manifest, preflight_path, receipt_path)
     component = _migration_component(manifest)
     if not component["apply_supported"]:
         raise ReleaseError("Apply is not supported: " + "; ".join(component["refusal_reasons"]))
@@ -2176,7 +2455,7 @@ def _validate_success_receipt(receipt: dict[str, Any]) -> None:
     if receipt.get("status") != "success":
         raise ReleaseError("Rollback requires a successful, verified release receipt.")
     component_ids = receipt.get("component_ids")
-    if component_ids not in (["legacy-tft-migration"], ["tailnet-panel"]):
+    if component_ids not in (["legacy-tft-migration"], ["tailnet-panel"], ["imu-observer"]):
         raise ReleaseError("Rollback is supported only for component_ids naming one approved Lyra runtime component.")
     component_id = component_ids[0]
     if receipt.get("rollback_supported") is not True:
@@ -2209,6 +2488,8 @@ def _validate_success_receipt(receipt: dict[str, Any]) -> None:
     backup_root = (
         "/var/backups/pan-tilt-gimbal-tft-migrations"
         if component_id == "legacy-tft-migration"
+        else "/var/backups/pan-tilt-gimbal-imu-observer"
+        if component_id == "imu-observer"
         else "/var/backups/pan-tilt-gimbal-panel"
     )
     if (
@@ -2299,6 +2580,16 @@ def rollback_release(receipt_path: Path, *, root: Path | None = None) -> dict[st
         component_id = receipt_value["component_ids"][0]
         if component_id == "legacy-tft-migration":
             command = ["bash", str(repository_root / MIGRATION_DEPLOYER), "--rollback", receipt_value["release_id"]]
+        elif component_id == "imu-observer":
+            backup = receipt_value["backup"]["directory"]
+            command = [
+                "bash",
+                str(repository_root / IMU_OBSERVER_DEPLOYER),
+                "rollback",
+                receipt_value["release_id"],
+                "--backup",
+                backup,
+            ]
         else:
             remote_script = (
                 "/opt/pan-tilt-gimbal-panel/releases/"
@@ -2328,12 +2619,12 @@ def rollback_release(receipt_path: Path, *, root: Path | None = None) -> dict[st
                 check=False,
             )
         except OSError as error:
-            label = "Legacy TFT" if component_id == "legacy-tft-migration" else "Lyra panel"
+            label = "Legacy TFT" if component_id == "legacy-tft-migration" else "IMU observer" if component_id == "imu-observer" else "Lyra panel"
             raise ReleaseError(f"{label} rollback deployer could not be started: {error}") from error
         if completed.returncode != 0:
             stdout = _decode(completed.stdout) if isinstance(completed.stdout, bytes) else str(completed.stdout)
             stderr = _decode(completed.stderr) if isinstance(completed.stderr, bytes) else str(completed.stderr)
-            label = "Legacy TFT" if component_id == "legacy-tft-migration" else "Lyra panel"
+            label = "Legacy TFT" if component_id == "legacy-tft-migration" else "IMU observer" if component_id == "imu-observer" else "Lyra panel"
             raise ReleaseError(
                 f"{label} rollback deployer failed; the local receipt was not changed.\n"
                 + (stderr.strip() or stdout.strip())
@@ -2350,7 +2641,7 @@ def rollback_release(receipt_path: Path, *, root: Path | None = None) -> dict[st
                 raise ReleaseError(
                     "Legacy TFT rollback output was ambiguous; the local receipt was not changed.\n" + actual_stdout
                 )
-        else:
+        elif component_id == "tailnet-panel":
             try:
                 rollback_result = json.loads(_decode(completed.stdout))
             except json.JSONDecodeError as error:
@@ -2362,6 +2653,19 @@ def rollback_release(receipt_path: Path, *, root: Path | None = None) -> dict[st
                 or rollback_result.get("serve_restored") is not True
             ):
                 raise ReleaseError("Lyra panel rollback output was ambiguous; receipt was not changed.")
+        else:
+            try:
+                rollback_result = json.loads(_decode(completed.stdout))
+            except json.JSONDecodeError as error:
+                raise ReleaseError("Lyra IMU observer rollback output was malformed; receipt was not changed.") from error
+            if (
+                not isinstance(rollback_result, dict)
+                or rollback_result.get("status") != "rolled_back"
+                or rollback_result.get("release_id") != receipt_value["release_id"]
+                or rollback_result.get("observer_restored") is not True
+                or rollback_result.get("gpio17_or_can_commands_sent") is not False
+            ):
+                raise ReleaseError("Lyra IMU observer rollback output was ambiguous; receipt was not changed.")
 
         updated = dict(receipt_value)
         updated["status"] = "rolled_back"

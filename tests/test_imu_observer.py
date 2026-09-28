@@ -412,6 +412,50 @@ def test_sensor_reads_only_channels_whose_data_ready_flags_are_set(status, expec
     assert (result is not None) == bool(status & 0x03)
 
 
+def test_observer_broadcasts_each_52hz_sensor_sample_without_five_second_aggregation(tmp_path: Path) -> None:
+    assert observer.SAMPLE_POLL_SECONDS == pytest.approx(1 / 104)
+    instance = observer.Observer(
+        api_url="http://unused.invalid",
+        journal_path=tmp_path / "events.jsonl",
+        runtime_dir=tmp_path / "runtime",
+        status_path=tmp_path / "runtime" / "status.json",
+    )
+    instance._handle_capture_request = lambda: None
+    instance._close_orphaned_capture_if_needed = lambda: None
+    instance._capture_imu_sample = lambda _sample: None
+    instance._observe_window = lambda *_args: None
+    instance._write_status = lambda _details: None
+
+    class TimedSensor:
+        def __init__(self) -> None:
+            self.sample_count = 0
+            self.next_ready_at = time.monotonic()
+
+        def read_sample(self) -> observer.ImuSample | None:
+            now = time.monotonic()
+            if now < self.next_ready_at:
+                return None
+            self.sample_count += 1
+            self.next_ready_at += 1 / 52
+            if self.sample_count >= 52:
+                instance.stop_event.set()
+            return observer.ImuSample(
+                monotonic=now,
+                gyro_dps=(1.0, 2.0, 3.0),
+                accel_g=(0.0, 0.0, 1.0),
+                gyro_monotonic=now,
+                accel_monotonic=now,
+            )
+
+    subscriber = instance.sample_stream.subscribe()
+    instance._sample_loop(TimedSensor())
+    received = [subscriber.get_nowait()[0] for _ in range(subscriber.qsize())]
+
+    assert len(received) == 52
+    assert [sample["sequence"] for sample in received] == list(range(1, 53))
+    assert 48 <= received[-1]["observed_rate_hz"] <= 56
+
+
 def test_sensor_configuration_is_restored_on_clean_exit(tmp_path: Path) -> None:
     class FakeI2C:
         def __init__(self) -> None:

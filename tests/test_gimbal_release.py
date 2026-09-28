@@ -7,12 +7,9 @@ import hashlib
 import json
 from pathlib import Path
 import subprocess
-import sys
 from unittest.mock import Mock, patch
 
 import pytest
-
-sys.path.insert(0, str(Path(__file__).parents[1]))
 
 from tools import gimbal_release as release
 
@@ -31,6 +28,11 @@ def test_approved_tft_migration_deployer_hash_matches_repository_source() -> Non
 def test_approved_tailnet_panel_deployer_hash_matches_repository_source() -> None:
     deployer = Path(__file__).parents[1] / release.TAILNET_PANEL_DEPLOYER
     assert hashlib.sha256(deployer.read_bytes()).hexdigest() == release.APPROVED_TAILNET_PANEL_DEPLOYER_SHA256
+
+
+def test_approved_imu_observer_release_wrapper_hash_matches_repository_source() -> None:
+    deployer = Path(__file__).parents[1] / release.IMU_OBSERVER_DEPLOYER
+    assert hashlib.sha256(deployer.read_bytes()).hexdigest() == release.APPROVED_IMU_OBSERVER_DEPLOYER_SHA256
 
 
 VALID_TFT_SOURCE = b"""\
@@ -134,6 +136,22 @@ def make_tailnet_panel_git(*, dirty: set[str] | None = None) -> tuple[FakeGit, b
         )
     ]
     return FakeGit(files, changes, dirty=dirty), deployer_bytes
+
+
+def make_imu_observer_git(*, dirty: set[str] | None = None) -> tuple[FakeGit, bytes]:
+    repository = Path(__file__).parents[1]
+    files = {path: ("100644", (repository / path).read_bytes()) for path in release.IMU_OBSERVER_ARTIFACTS}
+    deployer_bytes = (repository / release.IMU_OBSERVER_DEPLOYER).read_bytes()
+    files[release.IMU_OBSERVER_DEPLOYER] = ("100755", deployer_bytes)
+    changed_paths = {
+        "src/gimbalctl/imu.py",
+        "src/gimbalctl/imu_stream.py",
+        "tools/gimbal_imu_observer.py",
+        "tools/gimbal_imu_observer_deploy.py",
+        "deploy/pan-tilt-gimbal-imu-observer-release.conf",
+        release.IMU_OBSERVER_DEPLOYER,
+    }
+    return FakeGit(files, [("M", path) for path in sorted(changed_paths)], dirty=dirty), deployer_bytes
 
 
 @pytest.fixture
@@ -291,6 +309,73 @@ def test_tailnet_panel_release_plan_pins_exact_runtime_artifacts(tmp_path: Path,
     assert component["deployer"]["path"] == release.TAILNET_PANEL_DEPLOYER
     assert all(release.SHA256_RE.fullmatch(item["sha256"]) for item in component["transfer_artifacts"])
     assert component["services"] == [release._service("pan-tilt-gimbal-panel.service", "restart")]
+
+
+def _make_imu_observer_preflight(manifest: dict) -> dict:
+    receipt = {
+        "schema": release.PREFLIGHT_SCHEMA,
+        "manifest_sha256": manifest["manifest_sha256"],
+        "created_at_utc": release._now_utc(),
+        "host": release.LYRA_HOST,
+        "target": release.LYRA_TARGET,
+        "component_id": "imu-observer",
+        "passed": True,
+        "checks": {key: True for key in release.IMU_OBSERVER_PREFLIGHT_CHECKS},
+        "state": {},
+    }
+    receipt["preflight_sha256"] = release._record_digest(receipt, "preflight_sha256")
+    return receipt
+
+
+def test_imu_observer_plan_pins_only_observer_artifacts_and_exact_service(tmp_path: Path) -> None:
+    root = tmp_path / release.REPOSITORY_NAME
+    root.mkdir()
+    git, _deployer = make_imu_observer_git()
+    manifest = release.build_manifest(root, "base", git=git, created_at_utc="2026-09-28T00:00:00Z")
+    component = release._imu_observer_component(manifest)
+
+    assert component["apply_supported"] is True
+    assert component["deployer"]["path"] == release.IMU_OBSERVER_DEPLOYER
+    assert [item["path"] for item in component["transfer_artifacts"]] == list(release.IMU_OBSERVER_ARTIFACTS)
+    assert component["services"] == [release._service("pan-tilt-gimbal-imu-observer.service", "restart")]
+    assert release.component_for_path("tools/gimbal_imu_observer_deploy.py") == "imu-observer"
+
+
+def test_imu_observer_apply_requires_52hz_stream_receipt_and_writes_rollback_receipt(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / release.REPOSITORY_NAME
+    root.mkdir()
+    git, _deployer = make_imu_observer_git()
+    manifest = release.build_manifest(root, "base", git=git, created_at_utc="2026-09-28T00:00:00Z")
+    component = release._imu_observer_component(manifest)
+    release_id = release._release_id(component, manifest["commit"])
+    preflight_path = tmp_path / "preflight.json"
+    preflight_path.write_text(json.dumps(_make_imu_observer_preflight(manifest)), encoding="utf-8")
+    receipt_path = tmp_path / "release.json"
+    deployment_result = {
+        "status": "success",
+        "release_id": release_id,
+        "backup_directory": f"/var/backups/pan-tilt-gimbal-imu-observer/20260928T010203Z-{release_id[:12]}",
+        "rollback_supported": True,
+        "checks": {key: True for key in release.IMU_OBSERVER_RUNTIME_CHECKS},
+        "preserved_services": {
+            name: {"active": "inactive" if name == "p900-imu-observer.service" else "active", "pid": "123"}
+            for name in release.IMU_OBSERVER_PRESERVED_SERVICES
+        },
+        "gpio17_or_can_commands_sent": False,
+    }
+    with (
+        patch.object(release, "GitRepository", return_value=git),
+        patch.object(release, "_run_imu_observer_adapter", return_value=deployment_result) as adapter,
+    ):
+        result = release.apply_release(root, manifest, preflight_path, receipt_path)
+
+    adapter.assert_called_once_with(root, "apply", component, manifest["commit"])
+    assert result["receipt"]["component_ids"] == ["imu-observer"]
+    assert result["receipt"]["service_actions"] == component["services"]
+    release._validate_success_receipt(result["receipt"])
+    assert json.loads(receipt_path.read_text(encoding="utf-8"))["release_id"] == release_id
 
 
 def _make_tailnet_preflight(manifest: dict) -> dict:
