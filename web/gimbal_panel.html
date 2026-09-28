@@ -279,9 +279,9 @@
   <details class="diagnostics">
     <summary>診斷與歷史</summary>
     <div class="diagnostics-content">
-      <p class="fan-note">數值即時更新；連線時曲線每 5 秒記錄一筆，時間範圍與追隨狀態同步。</p>
+      <p class="fan-note">IMU 曲線保留約 52 Hz 原始樣本；超過 1 分鐘以峰值保留方式降採樣。系統曲線約每 5 秒記錄一次。</p>
       <div class="diagnostic-block telemetry-panel" data-telemetry-panel="imu">
-        <div class="diagnostic-heading"><h3>IMU</h3><span id="imu-state" class="status-pill off" data-telemetry-state>等待資料…</span></div>
+        <div class="diagnostic-heading"><h3>IMU</h3><span id="imu-state" class="status-pill off" data-telemetry-state>等待資料…</span><span id="imu-stream-state" class="status-pill off">串流等待</span></div>
         <div class="readout">
           <div class="metric"><label>陀螺儀 X / Y / Z（°/s）</label><span id="imu-gyro" class="value">—</span></div>
           <div class="metric"><label>加速度 X / Y / Z（g）</label><span id="imu-accel" class="value">—</span></div>
@@ -294,9 +294,11 @@
           <div class="telemetry-chart-head"><span>歷史曲線</span><span data-telemetry-meta>等待資料…</span></div>
           <div class="telemetry-chart-controls" aria-label="IMU 曲線時間控制">
             <span>時間範圍</span>
+            <button type="button" data-telemetry-window="10" aria-pressed="false">10 秒</button>
+            <button type="button" data-telemetry-window="60" aria-pressed="true">1 分鐘</button>
             <button type="button" data-telemetry-window="300" aria-pressed="false">5 分鐘</button>
             <button type="button" data-telemetry-window="900" aria-pressed="false">15 分鐘</button>
-            <button type="button" data-telemetry-window="3600" aria-pressed="true">1 小時</button>
+            <button type="button" data-telemetry-window="3600" aria-pressed="false">1 小時</button>
             <button type="button" data-telemetry-window="21600" aria-pressed="false">6 小時</button>
             <button type="button" class="secondary" data-telemetry-follow aria-pressed="true">暫停追隨</button>
           </div>
@@ -319,9 +321,11 @@
           <div class="telemetry-chart-head"><span>歷史曲線</span><span data-telemetry-meta>等待資料…</span></div>
           <div class="telemetry-chart-controls" aria-label="系統曲線時間控制">
             <span>時間範圍</span>
+            <button type="button" data-telemetry-window="10" aria-pressed="false">10 秒</button>
+            <button type="button" data-telemetry-window="60" aria-pressed="true">1 分鐘</button>
             <button type="button" data-telemetry-window="300" aria-pressed="false">5 分鐘</button>
             <button type="button" data-telemetry-window="900" aria-pressed="false">15 分鐘</button>
-            <button type="button" data-telemetry-window="3600" aria-pressed="true">1 小時</button>
+            <button type="button" data-telemetry-window="3600" aria-pressed="false">1 小時</button>
             <button type="button" data-telemetry-window="21600" aria-pressed="false">6 小時</button>
             <button type="button" class="secondary" data-telemetry-follow aria-pressed="true">暫停追隨</button>
           </div>
@@ -696,16 +700,28 @@
     }
     const cameraFrame = document.querySelector('#camera-frame');
     const cameraView = document.querySelector('#camera-view');
-    // One browser-local time series backs both diagnostic panels. Keep the legacy
-    // key as a migration source so existing System history is not discarded.
+    // System history is low-rate/browser-local. IMU raw samples use a separate
+    // IndexedDB store and arrive over the sensor owner's 52 Hz SSE stream.
     const LEGACY_HEALTH_HISTORY_KEY = 'gimbal-re.health-history.v1';
     const TELEMETRY_HISTORY_KEY = 'pan-tilt-gimbal.telemetry-history.v1';
     const TELEMETRY_HISTORY_MAX = 4320;
     const TELEMETRY_HISTORY_RETENTION_MS = 6 * 60 * 60 * 1000;
     const TELEMETRY_SAMPLE_INTERVAL_MS = 5000;
+    const IMU_SAMPLE_PERIOD_MS = 1000 / 52;
+    const IMU_CHART_RENDER_INTERVAL_MS = 100;
+    const IMU_READOUT_REFRESH_INTERVAL_MS = 250;
+    const IMU_HISTORY_FLUSH_INTERVAL_MS = 1000;
+    const IMU_HISTORY_RETENTION_MS = 6 * 60 * 60 * 1000;
+    const IMU_MEMORY_RETENTION_MS = 60 * 1000;
+    const IMU_HISTORY_DATABASE = 'pan-tilt-gimbal-telemetry';
+    const IMU_HISTORY_DATABASE_VERSION = 1;
+    const IMU_HISTORY_STORE = 'imu_chunks';
+    const IMU_MAX_CHART_POINTS = 3600;
+    const IMU_CHART_BIN_COUNT = Math.floor(IMU_MAX_CHART_POINTS / 12);
+    const IMU_STREAM_URL = '/api/imu/stream';
     const TELEMETRY_STALE_SECONDS = 15;
     const TELEMETRY_WINDOW_KEY = 'gimbal-re.health-window-seconds.v1';
-    const TELEMETRY_WINDOWS = [300, 900, 3600, 21600];
+    const TELEMETRY_WINDOWS = [10, 60, 300, 900, 3600, 21600];
     const TELEMETRY_COLORS = ['#62d8ba', '#79a7ff', '#ffd38a'];
     const SYSTEM_LANES = [
       {label: 'Pi 溫度', unit: '°C', path: 'system.temperature_c', kind: 'temperature', series: [{label: 'CPU', path: 'system.temperature_c', color: TELEMETRY_COLORS[0]}]},
@@ -723,12 +739,48 @@
         {label: 'Z', path: 'imu.accel_z_g', color: TELEMETRY_COLORS[2]},
       ]},
     ];
+    const IMU_SERIES_KEYS = [
+      'gyro_x_dps', 'gyro_y_dps', 'gyro_z_dps', 'accel_x_g', 'accel_y_g', 'accel_z_g',
+    ];
     let telemetryHistory = loadTelemetryHistory();
+    let imuTelemetryHistory = [];
+    let imuChartHistory = [];
+    let imuHistoryDatabasePromise = null;
+    let imuHistoryWriteChain = Promise.resolve();
+    let imuHistoryStorageError = null;
+    let imuCurrentChunk = null;
+    let imuLastPruneAt = 0;
+    let imuLastMemoryPruneAt = 0;
+    let imuLastHistoryQueryAt = 0;
+    let imuHistoryQueryInFlight = false;
+    let imuHistoryQueryVersion = 0;
+    let imuChartQueryVersion = 0;
+    let imuChartQueryEndMs = 0;
+    let imuStreamSource = null;
+    let imuStreamLastSampleAt = 0;
+    let imuStreamGyroReceiveTimes = [];
+    let imuStreamAccelReceiveTimes = [];
+    let imuStreamReceivedGyroRateHz = null;
+    let imuStreamReceivedAccelRateHz = null;
+    let imuStreamLatestGyro = null;
+    let imuStreamLatestAccel = null;
+    let imuStreamLastSourceId = null;
+    let imuStreamLastSequence = null;
+    let imuStreamLastDropCount = 0;
+    let imuStreamDroppedSamples = 0;
+    let imuStreamObservedGyroRateHz = null;
+    let imuStreamObservedAccelRateHz = null;
+    let imuStreamGyroGapEstimate = 0;
+    let imuStreamAccelGapEstimate = 0;
+    let imuLastChartRenderAt = 0;
+    let imuPruneTimer = null;
+    const imuBrowserSessionId = globalThis.crypto?.randomUUID?.()
+      || `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
     let telemetryWindowSeconds = loadTelemetryWindow();
     let telemetryFollowLive = true;
     let telemetryFrozenAt = Date.now();
-    let lastTelemetrySampleAt = 0;
     let telemetryGapRecorded = false;
+    let lastSystemTelemetrySampleAt = 0;
 
     function normalizeTelemetrySample(sample) {
       const timestamp = finiteNumber(sample?.timestamp);
@@ -742,9 +794,8 @@
           undervoltage_now: sourceSystem.undervoltage_now === true,
           throttled_now: sourceSystem.throttled_now === true,
         },
-        imu: Object.fromEntries([
-          'gyro_x_dps', 'gyro_y_dps', 'gyro_z_dps', 'accel_x_g', 'accel_y_g', 'accel_z_g',
-        ].map(key => [key, finiteNumber(sample.imu?.[key])])),
+        // Ignore v1's five-second IMU means. They are not raw vibration data.
+        imu: Object.fromEntries(IMU_SERIES_KEYS.map(key => [key, null])),
       };
     }
 
@@ -784,7 +835,7 @@
     function loadTelemetryWindow() {
       try {
         const value = Number(localStorage.getItem(TELEMETRY_WINDOW_KEY));
-        return TELEMETRY_WINDOWS.includes(value) ? value : 3600;
+        return TELEMETRY_WINDOWS.includes(value) ? value : 60;
       } catch (_) {
         return 3600;
       }
@@ -807,6 +858,8 @@
     function setTelemetryWindow(seconds) {
       if (!TELEMETRY_WINDOWS.includes(seconds)) return;
       telemetryWindowSeconds = seconds;
+      imuLastHistoryQueryAt = 0;
+      imuHistoryQueryVersion += 1;
       try { localStorage.setItem(TELEMETRY_WINDOW_KEY, String(seconds)); } catch (_) {}
       syncTelemetryControls();
       renderTelemetryHistory();
@@ -816,8 +869,270 @@
       if (telemetryFollowLive === follow) return;
       telemetryFollowLive = follow;
       telemetryFrozenAt = Date.now();
+      imuLastHistoryQueryAt = 0;
+      imuHistoryQueryVersion += 1;
       syncTelemetryControls();
       renderTelemetryHistory();
+    }
+
+    function openImuHistoryDatabase() {
+      if (imuHistoryDatabasePromise) return imuHistoryDatabasePromise;
+      imuHistoryDatabasePromise = new Promise((resolve, reject) => {
+        if (!globalThis.indexedDB) {
+          reject(new Error('此瀏覽器不支援 IMU 歷史儲存'));
+          return;
+        }
+        const request = indexedDB.open(IMU_HISTORY_DATABASE, IMU_HISTORY_DATABASE_VERSION);
+        request.onupgradeneeded = () => {
+          const database = request.result;
+          if (!database.objectStoreNames.contains(IMU_HISTORY_STORE)) {
+            const store = database.createObjectStore(IMU_HISTORY_STORE, {keyPath: 'id'});
+            store.createIndex('second', 'second', {unique: false});
+          }
+        };
+        request.onsuccess = () => {
+          request.result.onversionchange = () => request.result.close();
+          resolve(request.result);
+        };
+        request.onerror = () => reject(request.error || new Error('IMU 歷史資料庫無法開啟'));
+      }).catch(error => {
+        imuHistoryDatabasePromise = null;
+        throw error;
+      });
+      return imuHistoryDatabasePromise;
+    }
+
+    function flushImuHistoryChunk() {
+      const chunk = imuCurrentChunk;
+      if (!chunk || !chunk.samples.length) return imuHistoryWriteChain;
+      imuCurrentChunk = null;
+      const count = chunk.samples.length;
+      const record = {
+        id: `${imuBrowserSessionId}:${chunk.second}:${chunk.sourceId}:${chunk.samples[0].sequence}`,
+        second: chunk.second,
+        sourceId: chunk.sourceId,
+        firstSequence: chunk.samples[0].sequence,
+        lastSequence: chunk.samples.at(-1).sequence,
+        count,
+        timestamps: new Float64Array(count),
+        sequences: new Uint32Array(count),
+        values: new Float32Array(count * 6),
+        dropped: new Uint32Array(count),
+      };
+      chunk.samples.forEach((sample, index) => {
+        record.timestamps[index] = sample.timestamp;
+        record.sequences[index] = sample.sequence;
+        record.dropped[index] = sample.droppedBefore;
+        const values = [
+          sample.imu.gyro_x_dps, sample.imu.gyro_y_dps, sample.imu.gyro_z_dps,
+          sample.imu.accel_x_g, sample.imu.accel_y_g, sample.imu.accel_z_g,
+        ];
+        values.forEach((value, axis) => {
+          record.values[index * 6 + axis] = value == null ? NaN : value;
+        });
+      });
+      imuHistoryWriteChain = imuHistoryWriteChain.then(async () => {
+        const database = await openImuHistoryDatabase();
+        await new Promise((resolve, reject) => {
+          const transaction = database.transaction(IMU_HISTORY_STORE, 'readwrite');
+          transaction.objectStore(IMU_HISTORY_STORE).put(record);
+          transaction.oncomplete = resolve;
+          transaction.onerror = () => reject(transaction.error || new Error('IMU 歷史寫入失敗'));
+          transaction.onabort = () => reject(transaction.error || new Error('IMU 歷史寫入中止'));
+        });
+        imuHistoryStorageError = null;
+      }).catch(error => {
+        imuHistoryStorageError = error?.message || 'IMU 歷史無法保存';
+      });
+      return imuHistoryWriteChain;
+    }
+
+    function pruneImuHistory() {
+      const cutoffSecond = Math.floor((Date.now() - IMU_HISTORY_RETENTION_MS) / 1000);
+      return openImuHistoryDatabase().then(database => new Promise((resolve, reject) => {
+        const transaction = database.transaction(IMU_HISTORY_STORE, 'readwrite');
+        const request = transaction.objectStore(IMU_HISTORY_STORE).index('second')
+          .openCursor(IDBKeyRange.upperBound(cutoffSecond));
+        request.onsuccess = () => {
+          const cursor = request.result;
+          if (!cursor) return;
+          cursor.delete();
+          cursor.continue();
+        };
+        transaction.oncomplete = resolve;
+        transaction.onerror = () => reject(transaction.error || new Error('IMU 歷史清理失敗'));
+        transaction.onabort = () => reject(transaction.error || new Error('IMU 歷史清理中止'));
+      })).catch(error => {
+        imuHistoryStorageError = error?.message || 'IMU 歷史清理失敗';
+      });
+    }
+
+    function addImuSampleToHistory(payload) {
+      const timestamp = finiteNumber(payload?.timestamp_ms);
+      const sequence = finiteNumber(payload?.sequence);
+      const sourceId = typeof payload?.source_id === 'string' ? payload.source_id : null;
+      if (timestamp == null || sequence == null || !sourceId) return;
+      const gyro = vectorValues(payload.gyro_dps);
+      const accel = vectorValues(payload.accel_g);
+      const droppedBefore = Math.max(0, Math.floor(finiteNumber(payload.dropped_before) || 0));
+      const sameSource = sourceId === imuStreamLastSourceId;
+      const previousDropCount = sameSource ? imuStreamLastDropCount : 0;
+      const sequenceGap = sameSource && imuStreamLastSequence != null
+        ? Math.max(0, sequence - imuStreamLastSequence - 1) : 0;
+      const gapBefore = Boolean(imuStreamLastSourceId && (
+        !sameSource || (imuStreamLastSequence != null && sequence !== imuStreamLastSequence + 1)
+        || droppedBefore > previousDropCount
+      ));
+      const sample = {
+        timestamp,
+        sourceId,
+        sequence,
+        droppedBefore,
+        gapBefore,
+        imu: {
+          gyro_x_dps: gyro[0], gyro_y_dps: gyro[1], gyro_z_dps: gyro[2],
+          accel_x_g: accel[0], accel_y_g: accel[1], accel_z_g: accel[2],
+        },
+      };
+      imuStreamLastSourceId = sourceId;
+      imuStreamLastSequence = sequence;
+      const droppedDelta = Math.max(0, droppedBefore - previousDropCount);
+      imuStreamLastDropCount = droppedBefore;
+      imuStreamDroppedSamples += Math.max(sequenceGap, droppedDelta);
+      imuStreamLastSampleAt = Date.now();
+      imuStreamObservedGyroRateHz = finiteNumber(payload.gyro_rate_hz);
+      imuStreamObservedAccelRateHz = finiteNumber(payload.accel_rate_hz);
+      imuStreamGyroGapEstimate = Math.max(0, Math.floor(finiteNumber(payload.gyro_gap_estimate) || 0));
+      imuStreamAccelGapEstimate = Math.max(0, Math.floor(finiteNumber(payload.accel_gap_estimate) || 0));
+      if (gyro.some(value => value != null)) imuStreamLatestGyro = gyro;
+      if (accel.some(value => value != null)) imuStreamLatestAccel = accel;
+      const receivedAt = performance.now();
+      if (!sameSource) {
+        imuStreamGyroReceiveTimes = [];
+        imuStreamAccelReceiveTimes = [];
+      }
+      imuStreamReceivedGyroRateHz = updateReceiveRateWindow(
+        imuStreamGyroReceiveTimes, receivedAt, gyro.some(value => value != null),
+      );
+      imuStreamReceivedAccelRateHz = updateReceiveRateWindow(
+        imuStreamAccelReceiveTimes, receivedAt, accel.some(value => value != null),
+      );
+      imuTelemetryHistory.push(sample);
+      if (Date.now() - imuLastMemoryPruneAt >= 1000) {
+        imuLastMemoryPruneAt = Date.now();
+        const memoryCutoff = timestamp - IMU_MEMORY_RETENTION_MS;
+        imuTelemetryHistory = imuTelemetryHistory.filter(item => item.timestamp >= memoryCutoff);
+      }
+
+      const second = Math.floor(timestamp / 1000);
+      if (!imuCurrentChunk || imuCurrentChunk.second !== second || imuCurrentChunk.sourceId !== sourceId) {
+        flushImuHistoryChunk();
+        imuCurrentChunk = {second, sourceId, samples: []};
+      }
+      imuCurrentChunk.samples.push(sample);
+      if (Date.now() - imuLastPruneAt >= 60_000) {
+        imuLastPruneAt = Date.now();
+        pruneImuHistory();
+      }
+      updateImuStreamReadout(payload);
+      if (Date.now() - imuLastChartRenderAt >= IMU_CHART_RENDER_INTERVAL_MS) {
+        imuLastChartRenderAt = Date.now();
+        renderTelemetryHistory();
+      }
+    }
+
+    function composeImuChartSamples(baseSamples, liveSamples, startMs, endMs, baseThroughMs) {
+      const merged = new Map();
+      for (const sample of baseSamples) {
+        if (sample.timestamp >= startMs && sample.timestamp <= endMs) {
+          merged.set(sourceIdAndSequence(sample), sample);
+        }
+      }
+      for (const sample of liveSamples) {
+        if (sample.timestamp < baseThroughMs || sample.timestamp < startMs || sample.timestamp > endMs) continue;
+        merged.set(sourceIdAndSequence(sample), sample);
+      }
+      return [...merged.values()].sort((left, right) => left.timestamp - right.timestamp);
+    }
+
+    function queryImuHistory(startMs, endMs) {
+      const compress = endMs - startMs > 60_000;
+      const bins = compress ? Array.from({length: IMU_CHART_BIN_COUNT}, () => new Map()) : null;
+      const raw = compress ? null : [];
+      let lastBySource = new Map();
+      const startSecond = Math.floor(startMs / 1000);
+      const endSecond = Math.floor(endMs / 1000);
+      return flushImuHistoryChunk().then(() => openImuHistoryDatabase()).then(database => new Promise((resolve, reject) => {
+        const transaction = database.transaction(IMU_HISTORY_STORE, 'readonly');
+        const request = transaction.objectStore(IMU_HISTORY_STORE).index('second')
+          .openCursor(IDBKeyRange.bound(startSecond, endSecond));
+        request.onerror = () => reject(request.error || new Error('IMU 歷史讀取失敗'));
+        request.onsuccess = () => {
+          const cursor = request.result;
+          if (!cursor) {
+            const samples = compress
+              ? bins.flatMap(bucket => [...bucket.values()])
+              : raw;
+            if (compress) samples.forEach(sample => { sample.downsampled = true; });
+            const unique = new Map();
+            for (const sample of samples) unique.set(`${sample.sourceId}:${sample.sequence}`, sample);
+            resolve([...unique.values()].sort((left, right) => left.timestamp - right.timestamp));
+            return;
+          }
+          const chunk = cursor.value;
+          for (let index = 0; index < chunk.count; index += 1) {
+            const timestamp = chunk.timestamps[index];
+            if (timestamp < startMs || timestamp > endMs) continue;
+            const sequence = chunk.sequences[index];
+            const prior = lastBySource.get(chunk.sourceId);
+            if (prior && sequence <= prior.sequence) continue;
+            const droppedBefore = chunk.dropped[index];
+            const gapBefore = Boolean(prior && (
+              sequence !== prior.sequence + 1 || droppedBefore > prior.droppedBefore
+            ));
+            lastBySource.set(chunk.sourceId, {sequence, droppedBefore});
+            const values = Array.from(chunk.values.subarray(index * 6, index * 6 + 6), value =>
+              Number.isFinite(value) ? value : null
+            );
+            const sample = {
+              timestamp,
+              sourceId: chunk.sourceId,
+              sequence,
+              droppedBefore,
+              gapBefore,
+              imu: {
+                gyro_x_dps: values[0], gyro_y_dps: values[1], gyro_z_dps: values[2],
+                accel_x_g: values[3], accel_y_g: values[4], accel_z_g: values[5],
+              },
+            };
+            if (!compress) {
+              raw.push(sample);
+              continue;
+            }
+            const binIndex = Math.min(
+              IMU_CHART_BIN_COUNT - 1,
+              Math.floor(((timestamp - startMs) / Math.max(1, endMs - startMs)) * IMU_CHART_BIN_COUNT),
+            );
+            const bin = bins[binIndex];
+            if (gapBefore) bin.set(`${sourceIdAndSequence(sample)}:gap`, sample);
+            for (const key of IMU_SERIES_KEYS) {
+              const value = finiteNumber(sample.imu[key]);
+              if (value == null) continue;
+              const minimumKey = `${key}:min`;
+              const maximumKey = `${key}:max`;
+              const minimum = bin.get(minimumKey);
+              const maximum = bin.get(maximumKey);
+              if (!minimum || value < minimum.imu[key]) bin.set(minimumKey, sample);
+              if (!maximum || value > maximum.imu[key]) bin.set(maximumKey, sample);
+            }
+          }
+          cursor.continue();
+        };
+      }));
+    }
+
+    function sourceIdAndSequence(sample) {
+      return `${sample.sourceId}:${sample.sequence}`;
     }
 
     function vectorValues(value) {
@@ -825,17 +1140,19 @@
         ? value.map(Number) : [null, null, null];
     }
 
-    function addTelemetrySample(health, imu, force = false) {
+    function updateReceiveRateWindow(timestamps, receivedAt, hasSample) {
+      if (hasSample) timestamps.push(receivedAt);
+      while (timestamps.length && receivedAt - timestamps[0] > 1000) timestamps.shift();
+      const span = timestamps.length > 1 ? timestamps.at(-1) - timestamps[0] : 0;
+      return span > 0 ? (timestamps.length - 1) * 1000 / span : null;
+    }
+
+    function addTelemetrySample(health, force = false) {
       const now = Date.now();
-      if (!force && lastTelemetrySampleAt && now - lastTelemetrySampleAt < TELEMETRY_SAMPLE_INTERVAL_MS) return;
-      lastTelemetrySampleAt = now;
+      if (!force && lastSystemTelemetrySampleAt && now - lastSystemTelemetrySampleAt < TELEMETRY_SAMPLE_INTERVAL_MS) return;
+      lastSystemTelemetrySampleAt = now;
       const healthAge = finiteNumber(health?.age_seconds);
       const systemFresh = health != null && healthAge != null && healthAge <= TELEMETRY_STALE_SECONDS;
-      const metrics = imu?.latest?.metrics || {};
-      const gyro = imu?.fresh === true && imu?.gyro_data_fresh === true
-        ? vectorValues(metrics.gyro_mean_dps) : [null, null, null];
-      const accel = imu?.fresh === true && imu?.accel_data_fresh === true
-        ? vectorValues(metrics.accel_mean_g) : [null, null, null];
       telemetryHistory.push({
         timestamp: now,
         system: {
@@ -844,10 +1161,7 @@
           undervoltage_now: systemFresh ? health.undervoltage_now === true : null,
           throttled_now: systemFresh ? health.throttled_now === true : null,
         },
-        imu: {
-          gyro_x_dps: gyro[0], gyro_y_dps: gyro[1], gyro_z_dps: gyro[2],
-          accel_x_g: accel[0], accel_y_g: accel[1], accel_z_g: accel[2],
-        },
+        imu: Object.fromEntries(IMU_SERIES_KEYS.map(key => [key, null])),
       });
       telemetryHistory = pruneTelemetryHistory(telemetryHistory, now);
       saveTelemetryHistory();
@@ -857,7 +1171,7 @@
     function recordTelemetryGap() {
       if (telemetryGapRecorded) return;
       telemetryGapRecorded = true;
-      addTelemetrySample(null, null, true);
+      addTelemetrySample(null, true);
     }
 
     function telemetryValue(sample, path) {
@@ -900,6 +1214,8 @@
       const plotWidth = width - left - right;
       const windowMs = telemetryWindowSeconds * 1000;
       const cutoff = referenceTime - windowMs;
+      const isImu = panel.dataset.telemetryPanel === 'imu';
+      const expectedSamplePeriod = isImu ? IMU_SAMPLE_PERIOD_MS : TELEMETRY_SAMPLE_INTERVAL_MS;
       const visible = samples.filter(sample => sample.timestamp >= cutoff && sample.timestamp <= referenceTime);
       const firstWithData = visible.find(sample => lanes.some(lane => lane.series.some(series => finiteNumber(telemetryValue(sample, series.path)) != null)));
       const lastWithData = [...visible].reverse().find(sample => lanes.some(lane => lane.series.some(series => finiteNumber(telemetryValue(sample, series.path)) != null)));
@@ -925,26 +1241,17 @@
         elements.push(`<text x="6" y="${(laneBottom + 4).toFixed(1)}">${scale.min.toFixed(1)}${lane.unit}</text>`);
         elements.push(`<text x="${left}" y="${(laneTop - 8).toFixed(1)}">${lane.label}</text>`);
         for (const series of lane.series) {
-          const segments = [];
-          let current = [];
-          let previousTimestamp = null;
-          for (const sample of visible) {
-            const value = finiteNumber(telemetryValue(sample, series.path));
-            const hasGap = previousTimestamp != null
-              && sample.timestamp - previousTimestamp > TELEMETRY_SAMPLE_INTERVAL_MS * 2.5;
-            if (value == null || hasGap) {
-              if (current.length) segments.push(current);
-              current = [];
-            }
-            if (value != null) current.push([xFor(sample.timestamp), yFor(value), sample.timestamp]);
-            previousTimestamp = sample.timestamp;
-          }
-          if (current.length) segments.push(current);
+          const sampleSegments = telemetrySeriesSegments(
+            visible, series.path, expectedSamplePeriod, isImu,
+          );
+          const segments = sampleSegments.map(segment => segment.map(({sample, value}) => [
+            xFor(sample.timestamp), yFor(value), sample.timestamp,
+          ]));
           const path = segments.map(points => points.map((point, index) =>
             `${index ? 'L' : 'M'}${point[0].toFixed(1)},${point[1].toFixed(1)}`).join(' ')).join(' ');
           if (path) elements.push(`<path d="${path}" fill="none" stroke="${series.color}" stroke-width="2.2"/>`);
           const latest = segments.length ? segments[segments.length - 1].at(-1) : null;
-          if (latest && latest[2] === lastWithData.timestamp) {
+          if (latest) {
             elements.push(`<circle class="latest-dot" cx="${latest[0].toFixed(1)}" cy="${latest[1].toFixed(1)}" r="4" fill="${series.color}"/>`);
           }
         }
@@ -962,11 +1269,13 @@
       }
       const firstTime = new Date(firstWithData.timestamp).toLocaleTimeString([], {hour: '2-digit', minute: '2-digit'});
       const lastTime = new Date(lastWithData.timestamp).toLocaleTimeString([], {hour: '2-digit', minute: '2-digit'});
-      const spanMinutes = Math.max(0, Math.round((lastWithData.timestamp - firstWithData.timestamp) / 60000));
+      const spanSeconds = Math.max(0, (lastWithData.timestamp - firstWithData.timestamp) / 1000);
+      const spanLabel = spanSeconds < 60 ? `${spanSeconds.toFixed(1)} 秒` : `${Math.round(spanSeconds / 60)} 分鐘`;
       const dataCount = visible.filter(sample => lanes.some(lane => lane.series.some(series => finiteNumber(telemetryValue(sample, series.path)) != null))).length;
       const ageSeconds = Math.max(0, (referenceTime - lastWithData.timestamp) / 1000);
       const ageLabel = ageSeconds < 10 ? `${ageSeconds.toFixed(1)} 秒前` : `${Math.round(ageSeconds)} 秒前`;
-      meta.textContent = `${telemetryFollowLive ? '' : '已暫停 · '}${dataCount} 點／${spanMinutes} 分鐘 · 最新 ${ageLabel}`;
+      const storageLabel = isImu && imuHistoryStorageError ? ` · 歷史未保存：${imuHistoryStorageError}` : '';
+      meta.textContent = `${telemetryFollowLive ? '' : '已暫停 · '}${dataCount} 點／${spanLabel} · 最新 ${ageLabel}${storageLabel}`;
       const startLabel = new Date(cutoff).toLocaleTimeString([], {hour: '2-digit', minute: '2-digit'});
       const endLabel = new Date(referenceTime).toLocaleTimeString([], {hour: '2-digit', minute: '2-digit'});
       elements.push(`<text x="${left}" y="294">${startLabel}</text>`);
@@ -977,10 +1286,75 @@
       )).join('');
     }
 
+    function telemetrySeriesSegments(samples, valuePath, expectedSamplePeriod, isImu) {
+      const segments = [];
+      let current = [];
+      let previousTimestamp = null;
+      let previousWasDownsampled = false;
+      for (const sample of samples) {
+        const value = finiteNumber(telemetryValue(sample, valuePath));
+        if (value == null) {
+          // Gyro and accelerometer data-ready flags can arrive on separate
+          // events. A null for the other channel is not a gap in this series.
+          if (!isImu) {
+            if (current.length) segments.push(current);
+            current = [];
+            previousTimestamp = null;
+            previousWasDownsampled = false;
+          }
+          continue;
+        }
+        const hasGap = previousTimestamp != null
+          && !sample.downsampled && !previousWasDownsampled
+          && sample.timestamp - previousTimestamp > expectedSamplePeriod * (isImu ? 1.5 : 2.5);
+        if (hasGap || sample.gapBefore === true) {
+          if (current.length) segments.push(current);
+          current = [];
+        }
+        current.push({sample, value});
+        previousTimestamp = sample.timestamp;
+        previousWasDownsampled = sample.downsampled === true;
+      }
+      if (current.length) segments.push(current);
+      return segments;
+    }
+
     function renderTelemetryHistory() {
       const referenceTime = telemetryReferenceTime();
-      document.querySelectorAll('[data-telemetry-panel]').forEach(panel => {
-        renderTelemetryPanel(panel, telemetryHistory, referenceTime);
+      const cutoff = referenceTime - telemetryWindowSeconds * 1000;
+      const systemPanel = document.querySelector('[data-telemetry-panel="system"]');
+      const imuPanel = document.querySelector('[data-telemetry-panel="imu"]');
+      if (systemPanel) renderTelemetryPanel(systemPanel, telemetryHistory, referenceTime);
+      if (imuPanel) {
+        const samples = composeImuChartSamples(
+          imuChartHistory,
+          imuTelemetryHistory,
+          cutoff,
+          referenceTime,
+          imuChartQueryEndMs,
+        );
+        renderTelemetryPanel(imuPanel, samples, referenceTime);
+      }
+      const now = Date.now();
+      const queryIntervalMs = telemetryWindowSeconds > 900 ? 15_000 : 5_000;
+      if (imuHistoryQueryInFlight || now - imuLastHistoryQueryAt < queryIntervalMs) return;
+      imuHistoryQueryInFlight = true;
+      imuLastHistoryQueryAt = now;
+      const queryVersion = ++imuHistoryQueryVersion;
+      queryImuHistory(cutoff, referenceTime).then(samples => {
+        if (queryVersion !== imuHistoryQueryVersion) return;
+        const seen = new Set(samples.map(sourceIdAndSequence));
+        const recent = imuTelemetryHistory.filter(sample =>
+          sample.timestamp >= cutoff && sample.timestamp <= referenceTime && !seen.has(sourceIdAndSequence(sample))
+        );
+        imuChartHistory = [...samples, ...recent].sort((left, right) => left.timestamp - right.timestamp);
+        imuChartQueryEndMs = referenceTime;
+        renderTelemetryHistory();
+      }).catch(error => {
+        imuHistoryStorageError = error?.message || 'IMU 歷史讀取失敗';
+        renderTelemetryHistory();
+      }).finally(() => {
+        imuHistoryQueryInFlight = false;
       });
     }
     const motionTraceDetails = document.querySelector('#motion-trace-details');
@@ -1461,16 +1835,20 @@
       const formatVector = (values, digits) => Array.isArray(values) && values.length === 3
         && values.every(value => Number.isFinite(Number(value)))
         ? values.map(value => Number(value).toFixed(digits)).join(' / ') : '—';
-      document.querySelector('#imu-gyro').textContent = gyroFresh
-        ? formatVector(metrics.gyro_mean_dps, 2) : '—';
-      document.querySelector('#imu-accel').textContent = accelFresh
-        ? formatVector(metrics.accel_mean_g, 3) : '—';
+      if (!imuStreamLastSampleAt) {
+        // Never substitute the low-rate health summary for a missing live
+        // sample. Until the 52 Hz stream has delivered data, show no reading.
+        document.querySelector('#imu-gyro').textContent = '—';
+        document.querySelector('#imu-accel').textContent = '—';
+      }
 
       const rate = Number(metrics.observed_sample_rate_hz);
       const statusAge = Number(imu?.status_age_seconds);
-      document.querySelector('#imu-rate').textContent = sampleFresh && Number.isFinite(rate)
-        ? `${rate.toFixed(1)} Hz／樣本 ${Number.isFinite(sampleAge) ? `${sampleAge.toFixed(2)}s` : '—'}`
-        : Number.isFinite(statusAge) ? `狀態更新 ${statusAge.toFixed(1)}s 前` : '—';
+      if (!imuStreamLastSampleAt) {
+        document.querySelector('#imu-rate').textContent = sampleFresh && Number.isFinite(rate)
+          ? `${rate.toFixed(1)} Hz／樣本 ${Number.isFinite(sampleAge) ? `${sampleAge.toFixed(2)}s` : '—'}`
+          : Number.isFinite(statusAge) ? `狀態更新 ${statusAge.toFixed(1)}s 前` : '—';
+      }
 
       const yawConfidence = imu?.yaw_reference_confidence;
       document.querySelector('#imu-baseline').textContent = !imu?.baseline_valid
@@ -1491,6 +1869,62 @@
       };
       document.querySelector('#imu-classification').textContent =
         classificationLabels[imu?.latest_classification] || (imu?.latest_classification ? '資料不足以判定' : '—');
+    }
+
+    function updateImuStreamReadout(payload = null) {
+      const streamState = document.querySelector('#imu-stream-state');
+      const now = Date.now();
+      const ageMs = imuStreamLastSampleAt ? Math.max(0, now - imuStreamLastSampleAt) : null;
+      const connected = Boolean(globalThis.EventSource && imuStreamSource?.readyState === EventSource.OPEN);
+      if (payload) {
+        const formatVector = (values, digits) => Array.isArray(values) && values.length === 3
+          && values.every(value => Number.isFinite(Number(value)))
+          ? values.map(value => Number(value).toFixed(digits)).join(' / ') : '—';
+        document.querySelector('#imu-gyro').textContent = formatVector(imuStreamLatestGyro, 2);
+        document.querySelector('#imu-accel').textContent = formatVector(imuStreamLatestAccel, 3);
+      }
+      if (ageMs != null && ageMs < 1000) {
+        const rate = value => value == null ? '—' : value.toFixed(1);
+        const receivedRate = value => value == null ? '測量中' : value.toFixed(1);
+        streamState.textContent = `取樣 G/A ${rate(imuStreamObservedGyroRateHz)}/${rate(imuStreamObservedAccelRateHz)} Hz · 網頁收到 ${receivedRate(imuStreamReceivedGyroRateHz)}/${receivedRate(imuStreamReceivedAccelRateHz)} Hz · 缺口估計 ${imuStreamGyroGapEstimate}/${imuStreamAccelGapEstimate} · 傳輸漏點 ${imuStreamDroppedSamples}`;
+        streamState.className = 'status-pill on';
+        document.querySelector('#imu-rate').textContent = `取樣 G/A ${rate(imuStreamObservedGyroRateHz)}/${rate(imuStreamObservedAccelRateHz)} Hz`;
+      } else if (connected && ageMs == null) {
+        streamState.textContent = '串流已連線，等待樣本';
+        streamState.className = 'status-pill off';
+      } else if (connected && ageMs != null) {
+        streamState.textContent = `樣本延遲 ${(ageMs / 1000).toFixed(1)} 秒`;
+        streamState.className = 'status-pill off';
+      } else {
+        streamState.textContent = '串流重新連線中';
+        streamState.className = 'status-pill off';
+      }
+    }
+
+    function startImuSampleStream() {
+      if (!globalThis.EventSource) {
+        document.querySelector('#imu-stream-state').textContent = '瀏覽器不支援即時串流';
+        return;
+      }
+      imuStreamSource = new EventSource(IMU_STREAM_URL);
+      imuStreamSource.onopen = () => {
+        imuStreamLastDropCount = 0;
+        imuStreamGyroReceiveTimes = [];
+        imuStreamAccelReceiveTimes = [];
+        imuStreamReceivedGyroRateHz = null;
+        imuStreamReceivedAccelRateHz = null;
+        updateImuStreamReadout();
+      };
+      imuStreamSource.onmessage = event => {
+        try {
+          const payload = JSON.parse(event.data);
+          addImuSampleToHistory(payload);
+        } catch (error) {
+          console.error('Invalid IMU stream event', error);
+        }
+      };
+      imuStreamSource.onerror = () => updateImuStreamReadout();
+      updateImuStreamReadout();
     }
     let fanSettingsDirty = false;
     let fanSettingsSubmissionInFlight = null;
@@ -1750,7 +2184,7 @@
       healthState.textContent = !healthAvailable ? '無資料'
         : healthFresh ? `即時 · ${healthAge.toFixed(1)} 秒` : `延遲 · ${healthAge == null ? '—' : `${healthAge.toFixed(1)} 秒`}`;
       healthState.className = `status-pill ${healthAvailable && healthFresh ? 'on' : 'off'}`;
-      addTelemetrySample(health, data.gimbal.imu || null);
+      addTelemetrySample(health);
       const transport = data.gimbal.can_transport || {};
       const transportLabel = {
         ready: '正常',
@@ -2160,6 +2594,10 @@
     document.querySelector('.diagnostics').addEventListener('toggle', refreshMotionTrace);
     syncTelemetryControls();
     renderTelemetryHistory();
+    startImuSampleStream();
+    imuPruneTimer = setInterval(pruneImuHistory, 60 * 60 * 1000);
+    setInterval(() => { void flushImuHistoryChunk(); }, IMU_HISTORY_FLUSH_INTERVAL_MS);
+    setInterval(updateImuStreamReadout, IMU_READOUT_REFRESH_INTERVAL_MS);
     document.querySelector('#camera-toggle').addEventListener('click', async () => {
       if (cameraBusy) return;
       cameraBusy = true;
@@ -2179,6 +2617,7 @@
       }
     });
     refresh();
+    setInterval(updateImuStreamReadout, 250);
     setInterval(refresh, 1500);
     setInterval(refreshMotionTrace, 1000);
   </script>

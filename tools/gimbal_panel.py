@@ -41,6 +41,7 @@ def _runtime_identity(component: str) -> dict[str, object]:
 
 class Handler(BaseHTTPRequestHandler):
     server_version = "Pan-Tilt GimbalPanel/0.1"
+    protocol_version = "HTTP/1.1"
 
     @property
     def pi_url(self) -> str:
@@ -58,6 +59,9 @@ class Handler(BaseHTTPRequestHandler):
             if identity is None:
                 identity = _runtime_identity("local-panel")
             self._json(HTTPStatus.OK, {"status": "ok", "release": identity})
+            return
+        if path == "/api/imu/stream":
+            self._proxy_event_stream(self.server.imu_url)  # type: ignore[attr-defined]
             return
         if path.startswith("/api/fan/"):
             self._proxy("GET", self.server.fan_url)  # type: ignore[attr-defined]
@@ -187,6 +191,39 @@ class Handler(BaseHTTPRequestHandler):
                 )
             self._json(HTTPStatus.BAD_GATEWAY, payload)
 
+    def _proxy_event_stream(self, base_url: str) -> None:
+        """Pipe SSE bytes immediately; buffering until EOF would freeze the UI."""
+        parts = urlsplit(self.path)
+        target = urlunsplit((urlsplit(base_url).scheme, urlsplit(base_url).netloc, "/stream", parts.query, ""))
+        request = Request(target, method="GET", headers={"Accept": "text/event-stream"})
+        headers_sent = False
+        try:
+            with urlopen(request, timeout=15) as response:
+                content_type = response.headers.get("Content-Type", "application/octet-stream")
+                if "text/event-stream" not in content_type.lower():
+                    self._bytes(HTTPStatus(response.status), content_type, response.read())
+                    return
+                self.send_response(HTTPStatus(response.status))
+                self.send_header("Content-Type", content_type)
+                self.send_header("Cache-Control", "no-cache, no-transform")
+                self.send_header("Connection", "close")
+                self.send_header("X-Accel-Buffering", "no")
+                self.end_headers()
+                headers_sent = True
+                while True:
+                    chunk = response.read1(4096)
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+                    self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, TimeoutError, OSError, URLError):
+            if headers_sent:
+                return
+            self._json(
+                HTTPStatus.BAD_GATEWAY,
+                {"status": "error", "message": "IMU 即時串流暫時無法連線"},
+            )
+
     def _camera_unavailable(self) -> None:
         body = """<!doctype html>
 <html lang="zh-Hant">
@@ -232,6 +269,7 @@ def main() -> int:
     parser.add_argument("--pi-url", default="http://100.99.30.38:8765")
     parser.add_argument("--fan-url", default="http://100.99.30.38:8766")
     parser.add_argument("--camera-url", default="http://100.99.30.38:8889")
+    parser.add_argument("--imu-url", default="http://127.0.0.1:8767")
     parser.add_argument("--component", choices=("local-panel", "tailnet-panel"), default=os.environ.get("GIMBAL_PANEL_COMPONENT", "local-panel"))
     parser.add_argument("--expected-origin", default=None)
     parser.add_argument("--expected-host", action="append", default=[])
@@ -240,11 +278,12 @@ def main() -> int:
     server.pi_url = args.pi_url.rstrip("/")  # type: ignore[attr-defined]
     server.fan_url = args.fan_url.rstrip("/")  # type: ignore[attr-defined]
     server.camera_url = args.camera_url.rstrip("/")  # type: ignore[attr-defined]
+    server.imu_url = args.imu_url.rstrip("/")  # type: ignore[attr-defined]
     server.expected_origin = args.expected_origin  # type: ignore[attr-defined]
     server.allowed_hosts = {value.lower() for value in args.expected_host}  # type: ignore[attr-defined]
     server.runtime_identity = _runtime_identity(args.component)  # type: ignore[attr-defined]
     print(
-        f"gimbal panel: http://{args.host}:{args.port} -> {server.pi_url}; fan {server.fan_url}; camera {server.camera_url} "
+        f"gimbal panel: http://{args.host}:{args.port} -> {server.pi_url}; fan {server.fan_url}; camera {server.camera_url}; imu {server.imu_url} "
         f"runtime={json.dumps(server.runtime_identity, sort_keys=True, separators=(',', ':'))}",
         flush=True,
     )
