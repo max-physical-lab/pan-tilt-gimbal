@@ -711,6 +711,7 @@
     const IMU_CHART_RENDER_INTERVAL_MS = 100;
     const IMU_READOUT_REFRESH_INTERVAL_MS = 250;
     const IMU_HISTORY_FLUSH_INTERVAL_MS = 1000;
+    const IMU_RECEIVE_RATE_WINDOW_MS = 5000;
     const IMU_HISTORY_RETENTION_MS = 6 * 60 * 60 * 1000;
     const IMU_MEMORY_RETENTION_MS = 60 * 1000;
     const IMU_HISTORY_DATABASE = 'pan-tilt-gimbal-telemetry';
@@ -1142,7 +1143,7 @@
 
     function updateReceiveRateWindow(timestamps, receivedAt, hasSample) {
       if (hasSample) timestamps.push(receivedAt);
-      while (timestamps.length && receivedAt - timestamps[0] > 1000) timestamps.shift();
+      while (timestamps.length && receivedAt - timestamps[0] > IMU_RECEIVE_RATE_WINDOW_MS) timestamps.shift();
       const span = timestamps.length > 1 ? timestamps.at(-1) - timestamps[0] : 0;
       return span > 0 ? (timestamps.length - 1) * 1000 / span : null;
     }
