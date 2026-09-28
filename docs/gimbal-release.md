@@ -48,7 +48,7 @@ The manifest assigns each runtime path to one owner:
 | `local-panel` | Oscar LaunchAgent, panel server, and its embedded HTML | Apply refused until a local staged/atomic adapter and rollback are registered. |
 | `imu-observer` | `pan-tilt-gimbal-imu-observer.service` | Supported as an isolated release; verifies live sensor and SSE rates and restarts only the observer. |
 | `fan-control`, watchdogs | Their named Lyra services | Apply refused until each has a scoped release/health/rollback adapter. |
-| `camera-stream` | `pan-tilt-gimbal-camera.service` and its MediaMTX configuration | Supported isolated install; leaves the service disabled and verifies Tailnet-only binds, no recording, and unchanged services. |
+| `camera-stream` | `pan-tilt-gimbal-camera.service`, MediaMTX configuration, and the installed readiness supervisor | Supported isolated install; leaves the service disabled and verifies Tailnet-only binds, no recording, and unchanged services. |
 | `legacy-tft-migration` | TFT renderer/backlight and boot overlay migration | Supported one-time migration; verifies runtime separately from cold-boot persistence. |
 | `tft-status-deployer` | Live TFT renderer and its read-only frame snapshot | Supported renderer-only update; verifies a fresh, hash-matched screen snapshot and preserves unrelated services. |
 | `tailnet-panel` | Lyra operator panel, reverse proxy, systemd unit, and Tailscale Serve route | Supported panel-only release; restarts only `pan-tilt-gimbal-panel.service` and verifies the exact running release. |

@@ -104,7 +104,7 @@ def test_camera_status_proxy_creates_unavailable_camera_when_api_field_is_missin
     assert payload["gimbal"]["camera"]["reason"] == "service_not_installed"
 
 
-def test_camera_request_is_400_for_malformed_body_and_503_when_unavailable(
+def test_camera_start_is_rejected_when_unavailable_but_malformed_requests_are_400(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     class Upstream(BaseHTTPRequestHandler):
@@ -145,6 +145,44 @@ def test_camera_request_is_400_for_malformed_body_and_503_when_unavailable(
         assert Upstream.requests == 0
 
 
+def test_camera_stop_is_forwarded_even_when_camera_readiness_is_unavailable(monkeypatch: pytest.MonkeyPatch) -> None:
+    class Upstream(BaseHTTPRequestHandler):
+        requests = 0
+        body = b""
+
+        def do_POST(self) -> None:
+            type(self).requests += 1
+            length = int(self.headers.get("Content-Length", "0"))
+            type(self).body = self.rfile.read(length)
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(b'{"status":"ok","camera":{"enabled":false}}')
+
+        def log_message(self, *_args) -> None:
+            pass
+
+    monkeypatch.setattr(
+        gimbal_panel,
+        "_camera_runtime_status",
+        lambda: {"available": False, "enabled": False, "state": "unavailable", "reason": "configuration_invalid"},
+    )
+    with running_panel(Upstream) as (panel, _upstream):
+        request = Request(
+            f"http://127.0.0.1:{panel.server_port}/api/camera/power",
+            data=b'{"enabled":false}',
+            method="POST",
+            headers={"Content-Type": "application/json"},
+        )
+        with urlopen(request, timeout=2) as response:
+            payload = json.load(response)
+
+    assert response.status == 200
+    assert payload["status"] == "ok"
+    assert Upstream.requests == 1
+    assert Upstream.body == b'{"enabled":false}'
+
+
 def test_camera_start_failure_is_translated_to_safe_503_message(monkeypatch: pytest.MonkeyPatch) -> None:
     class Upstream(BaseHTTPRequestHandler):
         def do_POST(self) -> None:
@@ -179,11 +217,14 @@ def test_camera_start_failure_is_translated_to_safe_503_message(monkeypatch: pyt
     assert "private path" not in payload["message"]
 
 
-def test_panel_disables_camera_button_until_service_is_available() -> None:
+def test_panel_keeps_safe_stop_available_until_camera_can_start() -> None:
     page = (Path(__file__).parents[1] / "web" / "gimbal_panel.html").read_text(encoding="utf-8")
     render = page.split("function renderCamera(camera) {", 1)[1].split("function renderAxis(", 1)[0]
     assert "cameraAvailable = camera?.available !== false" in render
-    assert "toggle.disabled = cameraBusy || !cameraAvailable" in render
+    assert "cameraEnabled = Boolean(camera && camera.enabled)" in render
+    assert "toggle.disabled = cameraBusy" in render
+    assert "cameraAvailable ? '開啟鏡頭' : '嘗試關閉鏡頭'" in render
+    assert "const desiredEnabled = cameraAvailable && !cameraEnabled" in page
     assert "service_not_installed: '尚未部署'" in render
     assert "supervisor_missing: '就緒探針不存在'" in render
 

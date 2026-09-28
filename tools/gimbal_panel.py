@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import argparse
-from datetime import datetime, timezone
+from datetime import datetime
 import hashlib
 import json
 import os
@@ -14,6 +14,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -232,9 +233,9 @@ def load_display_mirror(
     status_path: Path,
     frame_path: Path,
     *,
-    now: datetime | None = None,
+    now_monotonic_ns: int | None = None,
 ) -> tuple[bytes, dict[str, str]]:
-    """Read a matching, recent TFT snapshot without opening or exposing its framebuffer."""
+    """Read a matching, recent renderer-output preview without TFT device access."""
     for _attempt in range(3):
         try:
             status = json.loads(_read_regular_file(status_path, 256 * 1024))
@@ -243,6 +244,7 @@ def load_display_mirror(
             sequence = mirror.get("sequence") if isinstance(mirror, dict) else None
             expected_hash = mirror.get("sha256") if isinstance(mirror, dict) else None
             rendered_at = mirror.get("rendered_at") if isinstance(mirror, dict) else None
+            heartbeat_at = mirror.get("heartbeat_at") if isinstance(mirror, dict) else None
             source = mirror.get("source") if isinstance(mirror, dict) else None
             if (
                 not isinstance(display, dict)
@@ -253,15 +255,14 @@ def load_display_mirror(
                 or not isinstance(expected_hash, str)
                 or len(expected_hash) != 64
                 or not isinstance(rendered_at, str)
-                or source != "framebuffer"
+                or not isinstance(heartbeat_at, str)
+                or source != "renderer-output"
             ):
                 raise ValueError("TFT mirror metadata is unavailable")
-            timestamp = datetime.fromisoformat(rendered_at)
-            if timestamp.tzinfo is None:
+            frame_timestamp = datetime.fromisoformat(rendered_at)
+            heartbeat_timestamp = datetime.fromisoformat(heartbeat_at)
+            if frame_timestamp.tzinfo is None or heartbeat_timestamp.tzinfo is None:
                 raise ValueError("TFT mirror timestamp has no timezone")
-            age = ((now or datetime.now(timezone.utc)) - timestamp.astimezone(timezone.utc)).total_seconds()
-            if age < -2.0 or age > DISPLAY_FRAME_MAX_AGE_SECONDS:
-                raise TimeoutError("TFT screen image is stale")
             image = _read_regular_file(frame_path, DISPLAY_FRAME_MAX_BYTES)
             if (
                 len(image) < 24
@@ -274,24 +275,49 @@ def load_display_mirror(
             confirmed = json.loads(_read_regular_file(status_path, 256 * 1024))
             confirmed_display = confirmed.get("display") if isinstance(confirmed, dict) else None
             confirmed_mirror = confirmed_display.get("mirror") if isinstance(confirmed_display, dict) else None
+            confirmed_rendered_at = confirmed_mirror.get("rendered_at") if isinstance(confirmed_mirror, dict) else None
+            confirmed_heartbeat_at = confirmed_mirror.get("heartbeat_at") if isinstance(confirmed_mirror, dict) else None
+            confirmed_runtime = confirmed.get("runtime_release") if isinstance(confirmed, dict) else None
+            confirmed_release_id = confirmed_runtime.get("release_id") if isinstance(confirmed_runtime, dict) else None
+            initial_runtime = status.get("runtime_release") if isinstance(status, dict) else None
+            initial_release_id = initial_runtime.get("release_id") if isinstance(initial_runtime, dict) else None
+            if isinstance(confirmed_rendered_at, str) and isinstance(confirmed_heartbeat_at, str):
+                confirmed_frame_time = datetime.fromisoformat(confirmed_rendered_at)
+                confirmed_heartbeat_time = datetime.fromisoformat(confirmed_heartbeat_at)
+                if confirmed_frame_time.tzinfo is None or confirmed_heartbeat_time.tzinfo is None:
+                    raise ValueError("TFT mirror timestamp has no timezone")
+            else:
+                continue
             if (
                 isinstance(confirmed_mirror, dict)
                 and confirmed_mirror.get("sequence") == sequence
                 and confirmed_mirror.get("sha256") == expected_hash
                 and confirmed_mirror.get("source") == source
+                and confirmed_release_id == initial_release_id
+                and _display_mirror_is_fresh(confirmed_mirror, now_monotonic_ns=now_monotonic_ns)
             ):
-                runtime_release = status.get("runtime_release")
-                release_id = runtime_release.get("release_id") if isinstance(runtime_release, dict) else None
                 return image, {
                     "sequence": str(sequence),
-                    "rendered_at": rendered_at,
+                    "rendered_at": confirmed_rendered_at,
+                    "heartbeat_at": confirmed_heartbeat_at,
                     "sha256": expected_hash,
                     "source": source,
-                    "release_id": release_id if isinstance(release_id, str) else "unknown",
+                    "release_id": confirmed_release_id if isinstance(confirmed_release_id, str) else "unknown",
                 }
         except (OSError, ValueError, TypeError, json.JSONDecodeError):
             break
     raise RuntimeError("螢幕影像尚未就緒或同步中")
+
+
+def _display_mirror_is_fresh(
+    mirror: dict[str, object], *, now_monotonic_ns: int | None = None
+) -> bool:
+    heartbeat_monotonic_ns = mirror.get("heartbeat_monotonic_ns")
+    if type(heartbeat_monotonic_ns) is not int or heartbeat_monotonic_ns < 0:
+        return False
+    current = time.monotonic_ns() if now_monotonic_ns is None else now_monotonic_ns
+    age_ns = current - heartbeat_monotonic_ns
+    return 0 <= age_ns <= int(DISPLAY_FRAME_MAX_AGE_SECONDS * 1_000_000_000)
 
 
 def _if_none_match_matches(header: str, etag: str) -> bool:
@@ -385,6 +411,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_header("ETag", etag)
                 self.send_header("X-Display-Sequence", metadata["sequence"])
                 self.send_header("X-Display-Rendered-At", metadata["rendered_at"])
+                self.send_header("X-Display-Heartbeat-At", metadata["heartbeat_at"])
                 self.send_header("X-Display-Source", metadata["source"])
                 self.send_header("X-Display-Release-ID", metadata["release_id"])
                 self.end_headers()
@@ -396,6 +423,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("ETag", etag)
             self.send_header("X-Display-Sequence", metadata["sequence"])
             self.send_header("X-Display-Rendered-At", metadata["rendered_at"])
+            self.send_header("X-Display-Heartbeat-At", metadata["heartbeat_at"])
             self.send_header("X-Display-Source", metadata["source"])
             self.send_header("X-Display-Release-ID", metadata["release_id"])
             self.end_headers()
@@ -517,7 +545,7 @@ class Handler(BaseHTTPRequestHandler):
                 return
             camera_enabled = payload["enabled"]
             camera_state = _camera_runtime_status()
-            if camera_state.get("available") is not True:
+            if camera_enabled and camera_state.get("available") is not True:
                 reason = str(camera_state.get("reason", "camera_unavailable"))
                 self._json(
                     HTTPStatus.SERVICE_UNAVAILABLE,

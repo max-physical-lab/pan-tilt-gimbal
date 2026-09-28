@@ -9,6 +9,7 @@ import struct
 import sys
 import tarfile
 import threading
+import time
 import zlib
 from datetime import datetime, timedelta, timezone
 from http.server import ThreadingHTTPServer
@@ -55,6 +56,7 @@ def _write_pair(
     *,
     rendered_at: datetime | None = None,
     heartbeat_at: datetime | None = None,
+    heartbeat_monotonic_ns: int | None = None,
 ) -> tuple[Path, Path, bytes]:
     status_path = directory / "status.json"
     frame_path = directory / "frame.png"
@@ -71,6 +73,11 @@ def _write_pair(
                 **frame_metadata,
                 "rendered_at": (rendered_at or datetime.now().astimezone()).isoformat(),
                 "heartbeat_at": (heartbeat_at or datetime.now().astimezone()).isoformat(),
+                **(
+                    {"heartbeat_monotonic_ns": heartbeat_monotonic_ns}
+                    if heartbeat_monotonic_ns is not None
+                    else {}
+                ),
             },
         },
     }
@@ -105,6 +112,7 @@ def test_display_frame_is_published_atomically_with_digest_and_sequence(tmp_path
     assert metadata["bytes"] == len(payload)
     assert metadata["rendered_at"]
     assert metadata["heartbeat_at"] == metadata["rendered_at"]
+    assert isinstance(metadata["heartbeat_monotonic_ns"], int)
     assert not list(frame_path.parent.glob("*.tmp"))
 
 
@@ -127,19 +135,77 @@ def test_unchanged_preview_refreshes_liveness_without_changing_image_identity() 
         "source": "renderer-output",
         "rendered_at": "2026-09-28T00:00:00+00:00",
         "heartbeat_at": "2026-09-28T00:00:00+00:00",
+        "heartbeat_monotonic_ns": 10,
     }
 
     refreshed = display.refresh_display_frame_liveness(
         original,
         now=datetime(2026, 9, 28, 1, 2, 3, 456000, tzinfo=timezone.utc),
+        now_monotonic_ns=20,
     )
 
-    assert refreshed == {**original, "heartbeat_at": "2026-09-28T01:02:03.456+00:00"}
+    assert refreshed == {
+        **original,
+        "heartbeat_at": "2026-09-28T01:02:03.456+00:00",
+        "heartbeat_monotonic_ns": 20,
+    }
     assert refreshed["rendered_at"] == "2026-09-28T00:00:00+00:00"
     assert original["heartbeat_at"] == "2026-09-28T00:00:00+00:00"
 
 
-def test_release_adapter_only_accepts_fresh_renderer_output_preview() -> None:
+def test_release_adapter_uses_monotonic_heartbeat_not_wall_clock_for_liveness() -> None:
+    current = {
+        "mirror": {
+            "source": "renderer-output",
+            "rendered_at": (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat(),
+            "heartbeat_at": (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat(),
+            "heartbeat_monotonic_ns": time.monotonic_ns(),
+        }
+    }
+
+    assert deploy._frame_is_fresh(current)
+    current["mirror"]["source"] = "framebuffer"
+    assert not deploy._frame_is_fresh(current)
+
+
+def test_release_adapter_retries_atomic_status_frame_replacement_race(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    old_frame = display.encode_rgb_png(240, 320, bytes((1, 2, 3)) * (240 * 320))
+    new_frame = display.encode_rgb_png(240, 320, bytes((4, 5, 6)) * (240 * 320))
+
+    def snapshot(frame: bytes, sequence: int) -> dict[str, object]:
+        timestamp = datetime.now(timezone.utc).isoformat()
+        return {
+            "display": {
+                "state": "rendered",
+                "width": 240,
+                "height": 320,
+                "mirror": {
+                    "sequence": sequence,
+                    "sha256": hashlib.sha256(frame).hexdigest(),
+                    "source": "renderer-output",
+                    "rendered_at": timestamp,
+                    "heartbeat_at": timestamp,
+                    "heartbeat_monotonic_ns": time.monotonic_ns(),
+                },
+            }
+        }
+
+    old_status = snapshot(old_frame, 17)
+    new_status = snapshot(new_frame, 18)
+    statuses = iter((old_status, new_status, new_status, new_status))
+    monkeypatch.setattr(deploy, "_status_snapshot", lambda: next(statuses))
+    monkeypatch.setattr(deploy, "_read_runtime_file", lambda _path, _maximum: new_frame)
+    monkeypatch.setattr(deploy.time, "sleep", lambda _seconds: None)
+
+    result, frame = deploy._display_frame_snapshot()
+
+    assert frame == new_frame
+    assert result["display"]["mirror"]["sequence"] == 18
+
+
+def test_release_adapter_rejects_missing_monotonic_heartbeat() -> None:
     current = {
         "mirror": {
             "source": "renderer-output",
@@ -148,8 +214,6 @@ def test_release_adapter_only_accepts_fresh_renderer_output_preview() -> None:
         }
     }
 
-    assert deploy._frame_is_fresh(current)
-    current["mirror"]["source"] = "framebuffer"
     assert not deploy._frame_is_fresh(current)
 
 
@@ -169,9 +233,23 @@ def test_panel_mirror_rejects_stale_or_mismatched_frame(tmp_path: Path) -> None:
         tmp_path,
         rendered_at=datetime.now(timezone.utc) - timedelta(seconds=30),
         heartbeat_at=datetime.now(timezone.utc) - timedelta(seconds=30),
+        heartbeat_monotonic_ns=time.monotonic_ns() - 30_000_000_000,
     )
     with pytest.raises(RuntimeError, match="螢幕影像"):
         __import__("gimbal_panel").load_display_mirror(status_path, frame_path)
+
+
+def test_panel_accepts_fresh_renderer_after_wall_clock_steps_forward(tmp_path: Path) -> None:
+    future = datetime.now(timezone.utc) + timedelta(hours=1)
+    status_path, frame_path, expected = _write_pair(
+        tmp_path,
+        rendered_at=future,
+        heartbeat_at=future,
+    )
+
+    image, _metadata = __import__("gimbal_panel").load_display_mirror(status_path, frame_path)
+
+    assert image == expected
 
 
 def test_panel_rejects_preview_with_unrecognized_source_metadata(tmp_path: Path) -> None:
@@ -529,6 +607,7 @@ def test_panel_mirror_is_truthfully_labeled_and_polled_four_times_per_second() -
     assert "已同步" not in html
     assert "If-None-Match" in html
     assert "setTimeout(refreshTftMirror, 250)" in html
+    assert "performance.now() - tftMirrorLastUpdate <= 5000" in html
 
 
 def test_panel_refuses_to_serve_stale_framebuffer_snapshot(panel_server) -> None:
@@ -537,6 +616,7 @@ def test_panel_refuses_to_serve_stale_framebuffer_snapshot(panel_server) -> None
     payload["display"]["mirror"]["heartbeat_at"] = (
         datetime.now(timezone.utc) - timedelta(seconds=30)
     ).isoformat()
+    payload["display"]["mirror"]["heartbeat_monotonic_ns"] = time.monotonic_ns() - 30_000_000_000
     status_path.write_text(json.dumps(payload), encoding="utf-8")
 
     with pytest.raises(HTTPError) as error:

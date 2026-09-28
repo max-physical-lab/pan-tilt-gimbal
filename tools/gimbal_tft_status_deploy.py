@@ -378,12 +378,65 @@ def _frame_is_fresh(display: dict[str, Any]) -> bool:
     mirror = display.get("mirror") if isinstance(display.get("mirror"), dict) else {}
     if mirror.get("source") != "renderer-output":
         return False
-    try:
-        heartbeat_at = datetime.fromisoformat(str(mirror.get("heartbeat_at")))
-        age = (datetime.now().astimezone() - heartbeat_at.astimezone()).total_seconds()
-    except (TypeError, ValueError):
+    heartbeat_monotonic_ns = mirror.get("heartbeat_monotonic_ns")
+    if type(heartbeat_monotonic_ns) is not int or heartbeat_monotonic_ns < 0:
         return False
-    return -2 <= age <= 5
+    age_ns = time.monotonic_ns() - heartbeat_monotonic_ns
+    return 0 <= age_ns <= 5_000_000_000
+
+
+def _display_frame_snapshot(*, attempts: int = 4) -> tuple[dict[str, Any], bytes]:
+    """Read one consistent status/PNG pair despite atomic replacement races."""
+    last_error = "TFT frame and status metadata do not match"
+    for attempt in range(attempts):
+        try:
+            initial = _status_snapshot()
+            display = initial.get("display") if isinstance(initial.get("display"), dict) else {}
+            mirror = display.get("mirror") if isinstance(display.get("mirror"), dict) else {}
+            sequence = mirror.get("sequence")
+            digest = mirror.get("sha256")
+            if (
+                display.get("state") != "rendered"
+                or (display.get("width"), display.get("height")) != (240, 320)
+                or type(sequence) is not int
+                or sequence < 1
+                or not isinstance(digest, str)
+                or not SHA256_RE.fullmatch(digest)
+                or not _frame_is_fresh(display)
+            ):
+                raise DeployError("TFT frame metadata is missing, stale, or invalid")
+
+            frame = _read_runtime_file(FRAME_PATH, MAX_FRAME_BYTES)
+            if (
+                len(frame) < 24
+                or not frame.startswith(b"\x89PNG\r\n\x1a\n")
+                or frame[12:16] != b"IHDR"
+                or (int.from_bytes(frame[16:20], "big"), int.from_bytes(frame[20:24], "big")) != (240, 320)
+                or hashlib.sha256(frame).hexdigest() != digest
+            ):
+                raise DeployError("TFT PNG no longer matches its status metadata")
+
+            confirmed = _status_snapshot()
+            confirmed_display = confirmed.get("display") if isinstance(confirmed.get("display"), dict) else {}
+            confirmed_mirror = (
+                confirmed_display.get("mirror")
+                if isinstance(confirmed_display.get("mirror"), dict)
+                else {}
+            )
+            if (
+                confirmed_display.get("state") != "rendered"
+                or (confirmed_display.get("width"), confirmed_display.get("height")) != (240, 320)
+                or confirmed_mirror.get("sequence") != sequence
+                or confirmed_mirror.get("sha256") != digest
+                or not _frame_is_fresh(confirmed_display)
+            ):
+                raise DeployError("TFT frame changed while its status metadata was being read")
+            return confirmed, frame
+        except (DeployError, OSError, TypeError, ValueError) as error:
+            last_error = str(error)
+            if attempt + 1 < attempts:
+                time.sleep(0.025)
+    raise DeployError(f"Could not read a consistent TFT frame/status pair: {last_error}")
 
 
 def _process_environment(pid: str) -> dict[str, str]:
@@ -713,11 +766,11 @@ def _wait_runtime(
         try:
             if _unit_state(DISPLAY_UNIT)["active"] != "active":
                 raise DeployError("TFT display service is not active")
-            payload = _status_snapshot()
+            payload, frame_bytes = _display_frame_snapshot()
             runtime = payload.get("runtime_release") if isinstance(payload.get("runtime_release"), dict) else {}
             display = payload.get("display") if isinstance(payload.get("display"), dict) else {}
             mirror = display.get("mirror") if isinstance(display.get("mirror"), dict) else {}
-            frame_hash = hashlib.sha256(_read_runtime_file(FRAME_PATH, MAX_FRAME_BYTES)).hexdigest()
+            frame_hash = hashlib.sha256(frame_bytes).hexdigest()
             if (
                 runtime.get("release_id") == rid
                 and runtime.get("artifact_sha256") == expected_hash
@@ -726,10 +779,9 @@ def _wait_runtime(
                 and runtime.get("expected_package_artifact_sha256") == expected_package_hash
                 and display.get("state") == "rendered"
                 and (display.get("width"), display.get("height")) == (240, 320)
-                and isinstance(mirror.get("sequence"), int)
+                and type(mirror.get("sequence")) is int
                 and mirror.get("sequence", 0) > previous_sequence
                 and mirror.get("sha256") == frame_hash
-                and _frame_is_fresh(display)
             ):
                 return payload
         except (DeployError, OSError, ValueError) as error:
@@ -879,13 +931,18 @@ def remote_verify(
     if release_identity(commit, hashes, expected_previous_hash, expected_previous_unit_hash) != rid:
         raise DeployError("TFT verify identity mismatch")
     record = _load_record(rid)
-    display_state = _status_snapshot()
+    frame_snapshot_valid = True
+    try:
+        display_state, frame_bytes = _display_frame_snapshot()
+    except DeployError:
+        frame_snapshot_valid = False
+        display_state = _status_snapshot()
+        frame_bytes = b""
     runtime = display_state.get("runtime_release") if isinstance(display_state.get("runtime_release"), dict) else {}
     display = display_state.get("display") if isinstance(display_state.get("display"), dict) else {}
     mirror = display.get("mirror") if isinstance(display.get("mirror"), dict) else {}
     pid = _unit_state(DISPLAY_UNIT)["pid"]
     environment = _process_environment(pid)
-    frame_bytes = _read_runtime_file(FRAME_PATH, MAX_FRAME_BYTES)
     recorded_checks = record.get("checks") if isinstance(record.get("checks"), dict) else {}
     checks = {
         "service_active": _unit_state(DISPLAY_UNIT)["active"] == "active",
@@ -909,8 +966,7 @@ def remote_verify(
             == display_package_sha256(hashes)
         ),
         "frame_is_fresh_and_hashed": (
-            display.get("state") == "rendered"
-            and _frame_is_fresh(display)
+            frame_snapshot_valid
             and mirror.get("sha256") == hashlib.sha256(frame_bytes).hexdigest()
         ),
         "frame_mode_is_240x320": (display.get("width"), display.get("height")) == (240, 320),

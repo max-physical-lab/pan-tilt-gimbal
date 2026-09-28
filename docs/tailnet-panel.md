@@ -10,14 +10,13 @@ Tailscale device browser
   │    └─ Tailscale Serve on Lyra → 127.0.0.1:8787  pan-tilt-gimbal-panel.service
   │         ├─ Lyra Tailscale IP:8765  existing gimbal API
   │         └─ Lyra Tailscale IP:8766  existing Pi-fan API
-  └─ WebRTC live video to Lyra
-       ├─ Lyra Tailscale IP:8889  MediaMTX signaling
-       └─ Lyra Tailscale IP:8189  ICE over UDP/TCP
+  │              └─ /cam/* proxy → Lyra Tailscale IP:8889  MediaMTX WebRTC/WHEP signaling
+  └─ WebRTC media: ICE UDP/TCP → Lyra Tailscale IP:8189
 ```
 
 The panel listener must remain on loopback. Tailscale Serve is the only web entry point; do not use Funnel, a public reverse proxy, or a LAN-wide listener. Access is limited to tailnet devices allowed by the tailnet ACL. Browser writes are same-origin and the panel checks the configured HTTPS origin and host.
 
-Camera power is controlled through `POST /api/camera/power` on the existing gimbal API. The browser receives live video directly from MediaMTX over WebRTC; MediaMTX signaling and ICE bind only to Lyra's Tailnet IPv4 address. The camera systemd component remains disabled at boot and starts only when the panel requests it.
+Camera power is controlled through `POST /api/camera/power` on the existing gimbal API. The browser reaches MediaMTX's WebRTC/WHEP signaling through the panel's same-origin `/cam/*` proxy; ICE media flows directly over UDP/TCP to Lyra's Tailnet address. MediaMTX signaling and ICE bind only to Lyra's Tailnet IPv4 address. The camera systemd component remains disabled at boot and starts only when the panel requests it.
 
 ## Services and ownership
 

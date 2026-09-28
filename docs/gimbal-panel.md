@@ -41,7 +41,7 @@
 
 鏡頭只有開啟／關閉與即時畫面。此整合不提供錄影，也不把 Nikon Pan-Tilt Gimbal 混進來。串流錯誤只顯示「影像暫時無法連線，正在重試」，不把 proxy、Tailscale 或 HTTP 錯誤直接展示給操作者。
 
-面板另以唯讀方式顯示 Pi TFT 的「顯示輸出預覽」。來源是 renderer 準備寫入 framebuffer 的同一份 RGB 畫布，不是光學回讀，因此只能證明程式產生了這張圖，不能證明 LCD 實際發光或 SPI 傳輸已抵達面板。畫面檔只存在 `/run`；每 250ms 條件檢查、畫面未變時以 ETag 回 304，renderer 每秒以心跳維持新鮮度。面板不直接開啟 framebuffer、不控制 TFT，也不需要知道底層 SPI／DRM 驅動型號。
+面板另以唯讀方式顯示 Pi TFT 顯示程式的輸出預覽：renderer 把同一份 RGB 畫布送往 TFT writer，並提供給網頁。這適用目前 240×320、`panel-mipi-dbi-spi` 唯寫面板；網站不讀 framebuffer、SPI 或 MISO。它能同步程式打算顯示的 UI，但不代表 LCD 實際像素回讀，也不能證明 SPI 傳輸或背光正常。PNG 只存在 `/run`；變更時至少間隔 250ms 發布，靜止時每秒只更新服務心跳、不重壓縮圖片。畫面生成／心跳日曆時間只供閱讀，資料新鮮度使用 Pi 同機單調時鐘判斷，瀏覽器則用 `performance.now()` 判斷中斷時長；面板用 ETag 回 304，並在讀取 PNG 後重讀狀態確認序號與雜湊一致。若有 framebuffer console 等第二個 writer，應修正顯示所有權，不以網頁輪詢緩衝區掩蓋。
 
 ### 第四層：診斷與歷史
 

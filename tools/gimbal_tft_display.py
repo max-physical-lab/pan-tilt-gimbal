@@ -537,6 +537,7 @@ def write_display_frame(path: Path, width: int, height: int, rgb: bytes | bytear
         "source": "renderer-output",
         "rendered_at": published_at,
         "heartbeat_at": published_at,
+        "heartbeat_monotonic_ns": time.monotonic_ns(),
     }
 
 
@@ -563,11 +564,15 @@ def refresh_display_frame_liveness(
     metadata: dict[str, Any],
     *,
     now: datetime | None = None,
+    now_monotonic_ns: int | None = None,
 ) -> dict[str, Any]:
     """Refresh renderer liveness without rewriting an unchanged PNG."""
     return {
         **metadata,
         "heartbeat_at": (now or datetime.now().astimezone()).isoformat(timespec="milliseconds"),
+        "heartbeat_monotonic_ns": (
+            time.monotonic_ns() if now_monotonic_ns is None else now_monotonic_ns
+        ),
     }
 
 

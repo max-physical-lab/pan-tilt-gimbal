@@ -298,7 +298,7 @@
         <div id="tft-mirror-empty" class="screen-mirror-empty">等待 Lyra 螢幕更新</div>
       </div>
       <div class="screen-mirror-caption">
-        <p>顯示程式輸出（非面板回讀）</p>
+        <p>這是顯示程式送出的畫面；螢幕本身不會回傳畫面。</p>
         <p id="tft-mirror-updated">尚未收到畫面</p>
       </div>
     </div>
@@ -742,6 +742,20 @@
       tftMirrorState.textContent = text;
     }
 
+    function updateTftMirrorTimes(response) {
+      const renderedAt = response.headers.get('X-Display-Rendered-At');
+      const heartbeatAt = response.headers.get('X-Display-Heartbeat-At');
+      if (!renderedAt || !heartbeatAt) {
+        throw new Error('display mirror timestamps are unavailable');
+      }
+      const frameTime = new Date(renderedAt).toLocaleTimeString();
+      const liveTime = new Date(heartbeatAt).toLocaleTimeString();
+      if (Number.isNaN(Date.parse(renderedAt)) || Number.isNaN(Date.parse(heartbeatAt))) {
+        throw new Error('display mirror timestamps are invalid');
+      }
+      tftMirrorUpdated.textContent = `畫面 ${frameTime} · 程式在線 ${liveTime}`;
+    }
+
     async function refreshTftMirror() {
       if (tftMirrorInFlight) return;
       if (document.hidden) {
@@ -760,11 +774,18 @@
           signal: controller.signal,
         });
         if (response.status === 304) {
-          tftMirrorLastUpdate = Date.now();
-          setTftMirrorState('live', '已同步');
+          if (response.headers.get('X-Display-Source') !== 'renderer-output') {
+            throw new Error('display mirror source is not the renderer output');
+          }
+          updateTftMirrorTimes(response);
+          tftMirrorLastUpdate = performance.now();
+          setTftMirrorState('live', '即時預覽');
           return;
         }
         if (!response.ok) throw new Error(`display mirror HTTP ${response.status}`);
+        if (response.headers.get('X-Display-Source') !== 'renderer-output') {
+          throw new Error('display mirror source is not the renderer output');
+        }
         const blob = await response.blob();
         const nextUrl = URL.createObjectURL(blob);
         const decoded = new Image();
@@ -780,15 +801,13 @@
         tftMirrorImage.hidden = false;
         tftMirrorEmpty.hidden = true;
         if (previousUrl.startsWith('blob:')) URL.revokeObjectURL(previousUrl);
-        const renderedAt = response.headers.get('X-Display-Rendered-At');
         tftMirrorEtag = response.headers.get('ETag');
-        const timeText = renderedAt ? new Date(renderedAt).toLocaleTimeString() : '時間未知';
-        tftMirrorUpdated.textContent = `畫面更新於 ${timeText}`;
-        tftMirrorLastUpdate = Date.now();
-        setTftMirrorState('live', '已同步');
+        updateTftMirrorTimes(response);
+        tftMirrorLastUpdate = performance.now();
+        setTftMirrorState('live', '即時預覽');
       } catch (error) {
         console.warn('TFT screen mirror unavailable:', error);
-        if (tftMirrorLastUpdate && Date.now() - tftMirrorLastUpdate <= 5000) {
+        if (tftMirrorLastUpdate && performance.now() - tftMirrorLastUpdate <= 5000) {
           setTftMirrorState('stale', '暫時中斷');
         } else {
           setTftMirrorState('error', tftMirrorImage.hidden ? '畫面暫不可用' : '畫面未更新');
@@ -1782,7 +1801,7 @@
       cameraReason = typeof camera?.reason === 'string'
         ? camera.reason
         : camera?.enabled ? 'camera_running' : 'camera_stopped';
-      cameraEnabled = cameraAvailable && Boolean(camera && camera.enabled);
+      cameraEnabled = Boolean(camera && camera.enabled);
       const state = document.querySelector('#camera-state');
       const unavailableLabel = {
         service_not_installed: '尚未部署',
@@ -1800,9 +1819,9 @@
         : (camera?.state === 'failed' ? '啟動失敗' : '關閉');
       state.className = `camera-status ${cameraEnabled ? '' : 'off'}`;
       const toggle = document.querySelector('#camera-toggle');
-      toggle.textContent = cameraEnabled ? '關閉鏡頭' : cameraAvailable ? '開啟鏡頭' : unavailableLabel;
-      toggle.className = cameraEnabled ? 'stop' : 'primary';
-      toggle.disabled = cameraBusy || !cameraAvailable;
+      toggle.textContent = cameraEnabled ? '關閉鏡頭' : cameraAvailable ? '開啟鏡頭' : '嘗試關閉鏡頭';
+      toggle.className = cameraEnabled || !cameraAvailable ? 'stop' : 'primary';
+      toggle.disabled = cameraBusy;
       cameraView.classList.toggle('is-on', cameraEnabled);
       if (cameraEnabled && cameraFrame.dataset.live !== 'true') {
         clearCameraRetry();
@@ -2727,13 +2746,14 @@
     setInterval(() => { void flushImuHistoryChunk(); }, IMU_HISTORY_FLUSH_INTERVAL_MS);
     setInterval(updateImuStreamReadout, IMU_READOUT_REFRESH_INTERVAL_MS);
     document.querySelector('#camera-toggle').addEventListener('click', async () => {
-      if (cameraBusy || !cameraAvailable) return;
+      if (cameraBusy) return;
+      const desiredEnabled = cameraAvailable && !cameraEnabled;
       cameraBusy = true;
-      renderCamera({enabled: cameraEnabled, available: cameraAvailable, reason: cameraReason, state: cameraEnabled ? 'stopping' : 'starting'});
-      document.querySelector('#camera-state').textContent = cameraEnabled ? '正在關閉…' : '正在開啟…';
+      renderCamera({enabled: cameraEnabled, available: cameraAvailable, reason: cameraReason, state: desiredEnabled ? 'starting' : 'stopping'});
+      document.querySelector('#camera-state').textContent = desiredEnabled ? '正在開啟…' : '正在關閉…';
       try {
         await call('/api/camera/power', {
-          method: 'POST', body: JSON.stringify({enabled: !cameraEnabled})
+          method: 'POST', body: JSON.stringify({enabled: desiredEnabled})
         }, 30000);
         await refresh();
       } catch (error) {
