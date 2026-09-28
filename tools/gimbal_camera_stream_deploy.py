@@ -1166,6 +1166,20 @@ def _capture_active_release_files(expected_hashes: dict[str, str]) -> dict[Path,
     return snapshot
 
 
+def _preserved_services_operational_state_matches(
+    expected: dict[str, dict[str, str]], actual: dict[str, dict[str, str]]
+) -> bool:
+    if set(expected) != set(actual):
+        return False
+    stable_fields = ("load", "active", "enabled", "fragment")
+    for name in expected:
+        if not isinstance(expected[name], dict) or not isinstance(actual[name], dict):
+            return False
+        if any(expected[name].get(field) != actual[name].get(field) for field in stable_fields):
+            return False
+    return True
+
+
 def _active_release_matches_snapshot(snapshot: dict[Path, dict[str, Any]]) -> bool:
     if set(snapshot) != set(RUNTIME_PATHS):
         return False
@@ -1238,7 +1252,10 @@ def _runtime_checks(rid: str, hashes: dict[str, str]) -> tuple[dict[str, bool], 
     if backup_dir:
         try:
             baseline = _load_backup(Path(backup_dir), rid).get("preserved_services_before")
-            preserved_ok = isinstance(baseline, dict) and baseline == preserved
+            preserved_ok = (
+                isinstance(baseline, dict)
+                and _preserved_services_operational_state_matches(baseline, preserved)
+            )
         except DeployError:
             preserved_ok = False
     candidate_config = _candidate_config_valid(config_bytes)

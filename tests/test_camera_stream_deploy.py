@@ -350,6 +350,37 @@ def test_restore_validates_all_backups_before_replacing_any_live_file(
     assert [path.read_bytes() for path in paths] == [b"deployed"] * len(paths)
 
 
+def test_preserved_service_verification_allows_later_pid_changes_but_checks_state() -> None:
+    before = {
+        "pan-tilt-gimbal-panel.service": {
+            "load": "loaded",
+            "active": "active",
+            "enabled": "enabled",
+            "fragment": "/etc/systemd/system/pan-tilt-gimbal-panel.service",
+            "pid": "946",
+        }
+    }
+    after_panel_release = {
+        "pan-tilt-gimbal-panel.service": {
+            **before["pan-tilt-gimbal-panel.service"],
+            "pid": "14290",
+        }
+    }
+    stopped_later = {
+        "pan-tilt-gimbal-panel.service": {
+            **after_panel_release["pan-tilt-gimbal-panel.service"],
+            "active": "inactive",
+        }
+    }
+
+    assert deploy._preserved_services_operational_state_matches(before, after_panel_release)
+    assert not deploy._preserved_services_operational_state_matches(before, stopped_later)
+    assert not deploy._preserved_services_operational_state_matches(
+        {"pan-tilt-gimbal-panel.service": {"load": "loaded"}},
+        {"pan-tilt-gimbal-panel.service": "invalid"},  # type: ignore[dict-item]
+    )
+
+
 def test_readiness_supervisor_binds_only_loopback_and_probes_tailnet_media() -> None:
     assert deploy._candidate_supervisor_valid(SUPERVISOR_BYTES)
     assert b'LoopbackReadinessServer(("127.0.0.1", READINESS_PORT)' in SUPERVISOR_BYTES

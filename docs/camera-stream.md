@@ -28,7 +28,7 @@ The panel deployment is a separate release. It adds camera readiness to GET /api
 
 1. Open the Lyra panel over its existing Tailnet HTTPS address. Before the camera component is installed, the panel names the missing service or configuration and disables the camera button.
 2. After camera and panel releases pass, confirm the button is enabled while the service is installed but inactive. Start the camera from the panel and wait for a live WebRTC frame. GET /api/status should report available=true, enabled=true, and reason=camera_running.
-3. Stop it from the panel. Confirm GET /api/status reports enabled=false and reason=camera_stopped, systemd reports inactive and disabled, and no process listens on 8889 or 8189.
+3. Stop it from the panel. Confirm GET /api/status reports enabled=false and reason=camera_stopped, systemd reports inactive and disabled, and no process listens on the Tailnet address at 8889 or 8189.
 4. While active, inspect listeners with ss -lntupe and ss -lnupe. MediaMTX signaling must bind to 100.99.30.38:8889, and ICE must bind to 100.99.30.38:8189. The only other allowed socket is the readiness supervisor on 127.0.0.1:8889; it accepts only GET /cam/ and never relays WebRTC signaling. No wildcard or other interface bind is accepted. The service must remain disabled at boot.
 
 ## Status and troubleshooting
@@ -59,3 +59,5 @@ bash deploy/release-gimbal.sh verify --manifest /tmp/camera-release.json
 ```
 
 If a file changed after deployment, rollback stops and reports that conflict rather than overwriting the change. Review the active file and the saved backup under /var/backups/pan-tilt-gimbal-camera-stream before deciding the next recovery step.
+
+The apply receipt compares preserved service snapshots exactly, including process IDs, to prove the camera release itself did not restart them. Later verification compares their load, active, enabled, and unit-file states so an intentional panel-only release can restart the panel without invalidating the camera release check.
