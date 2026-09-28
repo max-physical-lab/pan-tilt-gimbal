@@ -95,6 +95,23 @@ def test_release_archive_accepts_only_hash_verified_regular_artifacts() -> None:
         approved.unlink(missing_ok=True)
 
 
+def test_staged_release_directories_are_traversable_by_unprivileged_service(tmp_path: Path) -> None:
+    staging = tmp_path / ".staging"
+    nested = staging / "tools" / "gimbalctl"
+    nested.mkdir(parents=True)
+    (nested / "entry.py").write_text("pass\n", encoding="utf-8")
+    staging.chmod(0o700)
+    (staging / "tools").chmod(0o700)
+    nested.chmod(0o700)
+
+    deploy._make_release_tree_traversable(staging)
+
+    assert (staging.stat().st_mode & 0o777) == 0o755
+    assert ((staging / "tools").stat().st_mode & 0o777) == 0o755
+    assert (nested.stat().st_mode & 0o777) == 0o755
+    assert (nested / "entry.py").read_text(encoding="utf-8") == "pass\n"
+
+
 def test_local_and_remote_cli_parse_rollback_as_an_explicit_backup_operation() -> None:
     release_id = "a" * 64
     backup = "/var/backups/pan-tilt-gimbal-imu-observer/20260928T010203Z-aaaaaaaaaaaa"

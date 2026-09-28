@@ -482,6 +482,20 @@ def _parse_archive(archive_path: str, hashes: dict[str, str]) -> dict[str, bytes
     return result
 
 
+def _make_release_tree_traversable(root: Path) -> None:
+    """Allow the unprivileged systemd service to read the staged release."""
+    if root.is_symlink() or not root.is_dir():
+        raise DeployError("observer release staging path is not a real directory")
+    directories = [root]
+    for path in root.rglob("*"):
+        if path.is_symlink():
+            raise DeployError("observer release staging tree contains a symlink")
+        if path.is_dir():
+            directories.append(path)
+    for directory in directories:
+        directory.chmod(0o755)
+
+
 def _atomic_current(release_id: str | None) -> None:
     if release_id is None:
         try:
@@ -773,6 +787,10 @@ def remote_apply(rid: str, commit: str, hashes: dict[str, str], archive_path: st
                 f"GIMBAL_RELEASE_ARTIFACTS_FILE={RELEASES_ROOT / rid / 'runtime-artifacts.json'}\n"
             ).encode("ascii")
             _write_atomic(staging / "release.env", release_env)
+            # mkdtemp creates the top-level directory as 0700. Publish only
+            # after each directory is traversable by the service account, or
+            # systemd fails at WorkingDirectory= with EACCES.
+            _make_release_tree_traversable(staging)
             if release_path.exists() or release_path.is_symlink():
                 raise DeployError("observer release destination appeared during apply")
             os.replace(staging, release_path)
