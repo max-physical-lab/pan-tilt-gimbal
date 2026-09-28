@@ -476,7 +476,11 @@ def _extract_archive(archive_path: str, release_path: Path, hashes: dict[str, st
     extracted: dict[str, bytes] = {}
     with tarfile.open(fileobj=io.BytesIO(archive_bytes), mode="r:") as bundle:
         for member in bundle.getmembers():
-            name = member.name.removeprefix("./")
+            name = member.name.removeprefix("./").rstrip("/")
+            if member.isdir():
+                if name not in {"deploy", "tools"} or member.size != 0:
+                    raise DeployError("TFT bundle contains an unapproved or unsafe directory")
+                continue
             if not member.isfile() or name not in ARTIFACT_PATHS or name in extracted or member.size > MAX_ARTIFACT_BYTES:
                 raise DeployError("TFT bundle contains an unapproved or unsafe member")
             source = bundle.extractfile(member)
