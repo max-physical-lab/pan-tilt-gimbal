@@ -25,6 +25,8 @@ from collections.abc import Iterable
 from typing import Any
 from urllib.request import Request, urlopen
 
+from gimbalctl.display.canvas import Canvas
+
 LOG = logging.getLogger("gimbal_tft_display")
 CPU_THERMAL_TYPES = {"cpu-thermal", "cpu_thermal"}
 FIRMWARE_MAGIC = b"MIPI DBI\0\0\0\0\0\0\0"
@@ -67,54 +69,6 @@ INIT_COMMANDS: tuple[tuple[int, bytes], ...] = (
     (0x00, b"\x14"),
 )
 
-# 5x7 uppercase glyphs; the renderer stays dependency-free on the Pi.
-FONT_5X7: dict[str, tuple[str, ...]] = {
-    "A": ("01110", "10001", "10001", "11111", "10001", "10001", "10001"),
-    "B": ("11110", "10001", "10001", "11110", "10001", "10001", "11110"),
-    "C": ("01111", "10000", "10000", "10000", "10000", "10000", "01111"),
-    "D": ("11110", "10001", "10001", "10001", "10001", "10001", "11110"),
-    "E": ("11111", "10000", "10000", "11110", "10000", "10000", "11111"),
-    "F": ("11111", "10000", "10000", "11110", "10000", "10000", "10000"),
-    "G": ("01111", "10000", "10000", "10111", "10001", "10001", "01111"),
-    "H": ("10001", "10001", "10001", "11111", "10001", "10001", "10001"),
-    "I": ("01110", "00100", "00100", "00100", "00100", "00100", "01110"),
-    "J": ("00111", "00010", "00010", "00010", "10010", "10010", "01100"),
-    "K": ("10001", "10010", "10100", "11000", "10100", "10010", "10001"),
-    "L": ("10000", "10000", "10000", "10000", "10000", "10000", "11111"),
-    "M": ("10001", "11011", "10101", "10101", "10001", "10001", "10001"),
-    "N": ("10001", "11001", "10101", "10011", "10001", "10001", "10001"),
-    "O": ("01110", "10001", "10001", "10001", "10001", "10001", "01110"),
-    "P": ("11110", "10001", "10001", "11110", "10000", "10000", "10000"),
-    "Q": ("01110", "10001", "10001", "10001", "10101", "10010", "01101"),
-    "R": ("11110", "10001", "10001", "11110", "10100", "10010", "10001"),
-    "S": ("01111", "10000", "10000", "01110", "00001", "00001", "11110"),
-    "T": ("11111", "00100", "00100", "00100", "00100", "00100", "00100"),
-    "U": ("10001", "10001", "10001", "10001", "10001", "10001", "01110"),
-    "V": ("10001", "10001", "10001", "10001", "10001", "01010", "00100"),
-    "W": ("10001", "10001", "10001", "10101", "10101", "10101", "01010"),
-    "X": ("10001", "10001", "01010", "00100", "01010", "10001", "10001"),
-    "Y": ("10001", "10001", "01010", "00100", "00100", "00100", "00100"),
-    "Z": ("11111", "00001", "00010", "00100", "01000", "10000", "11111"),
-    "0": ("01110", "10001", "10011", "10101", "11001", "10001", "01110"),
-    "1": ("00100", "01100", "00100", "00100", "00100", "00100", "01110"),
-    "2": ("01110", "10001", "00001", "00010", "00100", "01000", "11111"),
-    "3": ("11110", "00001", "00001", "01110", "00001", "00001", "11110"),
-    "4": ("00010", "00110", "01010", "10010", "11111", "00010", "00010"),
-    "5": ("11111", "10000", "10000", "11110", "00001", "00001", "11110"),
-    "6": ("01110", "10000", "10000", "11110", "10001", "10001", "01110"),
-    "7": ("11111", "00001", "00010", "00100", "01000", "01000", "01000"),
-    "8": ("01110", "10001", "10001", "01110", "10001", "10001", "01110"),
-    "9": ("01110", "10001", "10001", "01111", "00001", "00001", "01110"),
-    "-": ("00000", "00000", "00000", "11111", "00000", "00000", "00000"),
-    "+": ("00000", "00100", "00100", "11111", "00100", "00100", "00000"),
-    ".": ("00000", "00000", "00000", "00000", "00000", "00110", "00110"),
-    ":": ("00000", "00110", "00110", "00000", "00110", "00110", "00000"),
-    "/": ("00001", "00010", "00010", "00100", "01000", "01000", "10000"),
-    "%": ("11001", "11010", "00100", "01000", "10110", "00110", "00000"),
-    "?": ("01110", "10001", "00001", "00010", "00100", "00000", "00100"),
-}
-
-
 def encode_firmware(commands: Iterable[tuple[int, bytes]] = INIT_COMMANDS) -> bytes:
     """Encode the kernel panel-mipi-dbi firmware container (format v1)."""
     encoded = bytearray(FIRMWARE_MAGIC)
@@ -129,41 +83,6 @@ def encode_firmware(commands: Iterable[tuple[int, bytes]] = INIT_COMMANDS) -> by
     if len(encoded) == len(FIRMWARE_MAGIC) + 1:
         raise ValueError("at least one panel command is required")
     return bytes(encoded)
-
-
-class Canvas:
-    def __init__(self, width: int, height: int) -> None:
-        self.width = width
-        self.height = height
-        self.rgb = bytearray(BACKGROUND * (width * height))
-
-    def rectangle(self, x: int, y: int, width: int, height: int, color: tuple[int, int, int]) -> None:
-        left, right = max(0, x), min(self.width, x + width)
-        top, bottom = max(0, y), min(self.height, y + height)
-        row = bytes(color) * max(0, right - left)
-        for current_y in range(top, bottom):
-            start = (current_y * self.width + left) * 3
-            self.rgb[start : start + len(row)] = row
-
-    def text(self, x: int, y: int, value: str, color: tuple[int, int, int], scale: int = 1) -> None:
-        cursor = x
-        for char in value.upper():
-            glyph = FONT_5X7.get(char)
-            if glyph is not None:
-                for row_index, row in enumerate(glyph):
-                    for column_index, on in enumerate(row):
-                        if on == "1":
-                            self.rectangle(
-                                cursor + column_index * scale,
-                                y + row_index * scale,
-                                scale,
-                                scale,
-                                color,
-                            )
-            cursor += 6 * scale
-
-    def rule(self, y: int) -> None:
-        self.rectangle(8, y, self.width - 16, 1, RULE)
 
 
 def _display_number(value: Any, digits: int = 1, signed: bool = False) -> str:
