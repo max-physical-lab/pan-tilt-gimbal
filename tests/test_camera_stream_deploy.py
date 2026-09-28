@@ -183,9 +183,12 @@ def test_rollback_does_not_report_success_when_restored_files_fail_readback(
         deploy._run_rollback("a" * 64, "/var/backups/pan-tilt-gimbal-camera-stream/20260928T010203Z-aaaaaaaaaaaa")
 
 
-def test_failed_rollback_restores_active_release_and_pre_rollback_service_state(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def _prepare_rollback_scenario(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    fail_first_daemon_reload: bool = True,
+) -> tuple[tuple[Path, ...], tuple[bytes, ...], tuple[int, ...], object, dict[str, str], dict[str, int]]:
     unit_path = tmp_path / "etc/systemd/system" / deploy.UNIT
     config_path = tmp_path / "etc/pan-tilt-gimbal/mediamtx-camera.yml"
     supervisor_path = tmp_path / "usr/local/libexec/pan-tilt-gimbal-camera-stream-supervisor.py"
@@ -206,7 +209,10 @@ def test_failed_rollback_restores_active_release_and_pre_rollback_service_state(
     monkeypatch.setattr(deploy, "LOCK_PATH", tmp_path / "run/lock/camera.lock")
     monkeypatch.setattr(deploy, "_runtime_directory_safe", lambda *_args, **_kwargs: True)
 
-    expected_hashes = {path.as_posix(): hashlib.sha256(content).hexdigest() for path, content in zip(paths, active_contents)}
+    expected_hashes = {
+        path.as_posix(): hashlib.sha256(content).hexdigest()
+        for path, content in zip(paths, active_contents)
+    }
     service_absent = {"load": "not-found", "active": "inactive", "pid": "0", "enabled": "not-found", "fragment": ""}
     service_installed = {
         "load": "loaded",
@@ -230,17 +236,25 @@ def test_failed_rollback_restores_active_release_and_pre_rollback_service_state(
         return service_installed if unit_path.exists() else service_absent
 
     monkeypatch.setattr(deploy, "_camera_unit_status", camera_status)
-    daemon_reload_calls = 0
+    daemon_reload_calls = {"count": 0}
 
     def run(args: list[str], **_kwargs: object) -> subprocess.CompletedProcess[bytes]:
-        nonlocal daemon_reload_calls
         if args[:2] == ["/usr/bin/systemctl", "daemon-reload"]:
-            daemon_reload_calls += 1
-            code = 1 if daemon_reload_calls == 1 else 0
+            daemon_reload_calls["count"] += 1
+            code = int(fail_first_daemon_reload and daemon_reload_calls["count"] == 1)
             return subprocess.CompletedProcess(args, code, stdout=b"", stderr=b"reload failed")
         return subprocess.CompletedProcess(args, 0, stdout=b"", stderr=b"")
 
     monkeypatch.setattr(deploy, "_run", run)
+    return paths, active_contents, modes, camera_status, service_installed, daemon_reload_calls
+
+
+def test_failed_rollback_restores_active_release_and_pre_rollback_service_state(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paths, active_contents, modes, camera_status, service_installed, daemon_reload_calls = (
+        _prepare_rollback_scenario(tmp_path, monkeypatch)
+    )
 
     with pytest.raises(deploy.DeployError, match="active release and pre-rollback service state were restored"):
         deploy._run_rollback("a" * 64, "/var/backups/pan-tilt-gimbal-camera-stream/20260928T010203Z-aaaaaaaaaaaa")
@@ -248,7 +262,48 @@ def test_failed_rollback_restores_active_release_and_pre_rollback_service_state(
     assert [path.read_bytes() for path in paths] == list(active_contents)
     assert [path.stat().st_mode & 0o777 for path in paths] == list(modes)
     assert camera_status() == service_installed
-    assert daemon_reload_calls == 2
+    assert daemon_reload_calls["count"] == 2
+
+
+def test_partial_rollback_restore_recovers_active_release(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paths, active_contents, modes, camera_status, service_installed, daemon_reload_calls = (
+        _prepare_rollback_scenario(tmp_path, monkeypatch, fail_first_daemon_reload=False)
+    )
+
+    def partial_restore(*_args: object) -> None:
+        paths[1].write_bytes(b"partially restored config")
+        raise deploy.DeployError("restore interrupted")
+
+    monkeypatch.setattr(deploy, "_restore_files", partial_restore)
+    with pytest.raises(deploy.DeployError, match="active release and pre-rollback service state were restored"):
+        deploy._run_rollback("a" * 64, "/var/backups/pan-tilt-gimbal-camera-stream/20260928T010203Z-aaaaaaaaaaaa")
+
+    assert [path.read_bytes() for path in paths] == list(active_contents)
+    assert [path.stat().st_mode & 0o777 for path in paths] == list(modes)
+    assert camera_status() == service_installed
+    assert daemon_reload_calls["count"] == 1
+
+
+def test_failed_active_release_recovery_is_reported_as_incomplete(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paths, _active_contents, _modes, _camera_status, _service_installed, _daemon_reload_calls = (
+        _prepare_rollback_scenario(tmp_path, monkeypatch, fail_first_daemon_reload=False)
+    )
+
+    def partial_restore(*_args: object) -> None:
+        paths[1].write_bytes(b"partially restored config")
+        raise deploy.DeployError("restore interrupted")
+
+    def failed_recovery_write(*_args: object, **_kwargs: object) -> None:
+        raise deploy.DeployError("recovery write blocked")
+
+    monkeypatch.setattr(deploy, "_restore_files", partial_restore)
+    monkeypatch.setattr(deploy, "_atomic_install", failed_recovery_write)
+    with pytest.raises(deploy.DeployError, match="recovery to the active release was incomplete.*recovery write blocked"):
+        deploy._run_rollback("a" * 64, "/var/backups/pan-tilt-gimbal-camera-stream/20260928T010203Z-aaaaaaaaaaaa")
 
 
 def test_restore_validates_all_backups_before_replacing_any_live_file(
