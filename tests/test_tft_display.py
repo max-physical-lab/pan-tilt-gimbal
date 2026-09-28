@@ -471,6 +471,29 @@ def test_rgb565_channel_packing() -> None:
     assert display.unpack_pixel(struct.pack("<H", 0x001F), var) == (0, 0, 255)
 
 
+def test_framebuffer_capture_decoder_reads_rgb565_visible_area_with_offsets() -> None:
+    var = display._FbVarInfo()
+    var.xres, var.yres = display.WIDTH, display.HEIGHT
+    var.xoffset, var.yoffset = 1, 1
+    var.bits_per_pixel = 16
+    for name, offset, length in (("red", 11, 5), ("green", 5, 6), ("blue", 0, 5)):
+        field = getattr(var, name)
+        field.offset, field.length, field.msb_right = offset, length, 0
+    fixed = display._FbFixInfo()
+    fixed.line_length = (display.WIDTH + 2) * 2
+    fixed.smem_len = (display.HEIGHT + 2) * fixed.line_length
+    framebuffer = bytearray(struct.pack("<H", 0xF800) * (fixed.smem_len // 2))
+    first_visible = fixed.line_length + var.xoffset * 2
+    last_visible = (var.yoffset + var.yres - 1) * fixed.line_length + (var.xoffset + var.xres - 1) * 2
+    framebuffer[first_visible : first_visible + 2] = struct.pack("<H", 0x07E0)
+    framebuffer[last_visible : last_visible + 2] = struct.pack("<H", 0x001F)
+
+    pixels = display._read_visible_framebuffer_rgb(framebuffer, var, fixed)
+
+    assert pixels[:3] == bytes((0, 255, 0))
+    assert pixels[-3:] == bytes((0, 0, 255))
+
+
 def test_framebuffer_capture_reads_rgb565_visible_area_without_writing(tmp_path, monkeypatch) -> None:
     framebuffer = tmp_path / "fb0"
     framebuffer.write_bytes(b"fake framebuffer")

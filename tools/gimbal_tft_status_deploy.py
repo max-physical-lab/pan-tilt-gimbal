@@ -376,6 +376,8 @@ def _status_snapshot() -> dict[str, Any]:
 
 def _frame_is_fresh(display: dict[str, Any]) -> bool:
     mirror = display.get("mirror") if isinstance(display.get("mirror"), dict) else {}
+    if mirror.get("source") != "renderer-output":
+        return False
     try:
         rendered_at = datetime.fromisoformat(str(mirror.get("rendered_at")))
         age = (datetime.now().astimezone() - rendered_at.astimezone()).total_seconds()

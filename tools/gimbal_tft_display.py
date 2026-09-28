@@ -403,7 +403,6 @@ class FramebufferWriter:
             elapsed_ms=round((time.monotonic() - started) * 1000, 3),
         )
 
-
 def find_tft_framebuffer(
     graphics_root: Path = Path("/sys/class/graphics"),
     device_root: Path = Path("/dev"),
@@ -434,6 +433,42 @@ def render_framebuffer(framebuffer: Path, frame: bytes | bytearray | None = None
     return result.width, result.height, result.name
 
 
+def _validate_visible_framebuffer(var: _FbVarInfo, fixed: _FbFixInfo) -> int:
+    if (var.xres, var.yres) != (WIDTH, HEIGHT):
+        raise RuntimeError(
+            f"unexpected TFT framebuffer mode {var.xres}x{var.yres}; expected {WIDTH}x{HEIGHT}"
+        )
+    pixel_size = (var.bits_per_pixel + 7) // 8
+    if pixel_size not in (2, 3, 4):
+        raise RuntimeError(f"unsupported framebuffer pixel depth: {var.bits_per_pixel}")
+    validate_framebuffer_pixel_layout(var)
+    if fixed.line_length < (var.xoffset + var.xres) * pixel_size:
+        raise RuntimeError("framebuffer line stride is smaller than the visible display width")
+    last_byte = (var.yoffset + var.yres - 1) * fixed.line_length + (var.xoffset + var.xres) * pixel_size
+    if fixed.smem_len < last_byte or fixed.smem_len > 64 * 1024 * 1024:
+        raise RuntimeError("framebuffer memory length is invalid for its reported mode")
+    return pixel_size
+
+
+def _read_visible_framebuffer_rgb(
+    mapped: mmap.mmap,
+    var: _FbVarInfo,
+    fixed: _FbFixInfo,
+) -> bytearray:
+    """Decode the visible fbdev memory, respecting offsets, stride, and native channels."""
+    pixel_size = _validate_visible_framebuffer(var, fixed)
+    rgb = bytearray(var.xres * var.yres * 3)
+    for y in range(var.yres):
+        source_row = (y + var.yoffset) * fixed.line_length + var.xoffset * pixel_size
+        output_row = y * var.xres * 3
+        for x in range(var.xres):
+            start = source_row + x * pixel_size
+            red, green, blue = unpack_pixel(mapped[start : start + pixel_size], var)
+            target = output_row + x * 3
+            rgb[target : target + 3] = bytes((red, green, blue))
+    return rgb
+
+
 def capture_framebuffer_ppm(framebuffer: Path) -> bytes:
     """Read the visible TFT framebuffer into an uncompressed PPM evidence image."""
     fd = os.open(framebuffer, os.O_RDONLY | os.O_CLOEXEC)
@@ -442,29 +477,9 @@ def capture_framebuffer_ppm(framebuffer: Path) -> bytes:
         fixed = _FbFixInfo()
         fcntl.ioctl(fd, FBIOGET_VSCREENINFO, var, True)
         fcntl.ioctl(fd, FBIOGET_FSCREENINFO, fixed, True)
-        if (var.xres, var.yres) != (WIDTH, HEIGHT):
-            raise RuntimeError(
-                f"unexpected TFT framebuffer mode {var.xres}x{var.yres}; expected {WIDTH}x{HEIGHT}"
-            )
-        pixel_size = (var.bits_per_pixel + 7) // 8
-        if pixel_size not in (2, 3, 4):
-            raise RuntimeError(f"unsupported framebuffer pixel depth: {var.bits_per_pixel}")
-        validate_framebuffer_pixel_layout(var)
-        if fixed.line_length < (var.xoffset + var.xres) * pixel_size:
-            raise RuntimeError("framebuffer line stride is smaller than the visible display width")
-        last_byte = (var.yoffset + var.yres - 1) * fixed.line_length + (var.xoffset + var.xres) * pixel_size
-        if fixed.smem_len < last_byte or fixed.smem_len > 64 * 1024 * 1024:
-            raise RuntimeError("framebuffer memory length is invalid for its reported mode")
+        _validate_visible_framebuffer(var, fixed)
         with mmap.mmap(fd, fixed.smem_len, access=mmap.ACCESS_READ) as mapped:
-            rgb = bytearray(var.xres * var.yres * 3)
-            for y in range(var.yres):
-                source_row = (y + var.yoffset) * fixed.line_length + var.xoffset * pixel_size
-                output_row = y * var.xres * 3
-                for x in range(var.xres):
-                    start = source_row + x * pixel_size
-                    red, green, blue = unpack_pixel(mapped[start : start + pixel_size], var)
-                    target = output_row + x * 3
-                    rgb[target : target + 3] = bytes((red, green, blue))
+            rgb = _read_visible_framebuffer_rgb(mapped, var, fixed)
         return f"P6\n{var.xres} {var.yres}\n255\n".encode("ascii") + bytes(rgb)
     finally:
         os.close(fd)
@@ -491,7 +506,7 @@ def _png_chunk(kind: bytes, payload: bytes) -> bytes:
 
 
 def encode_rgb_png(width: int, height: int, rgb: bytes | bytearray) -> bytes:
-    """Encode the exact RGB raster supplied to the TFT writer as a dependency-free PNG."""
+    """Encode an RGB raster as a dependency-free PNG."""
     if width <= 0 or height <= 0 or len(rgb) != width * height * 3:
         raise ValueError("RGB image dimensions do not match its pixel data")
     stride = width * 3
@@ -518,27 +533,40 @@ def write_display_frame(path: Path, width: int, height: int, rgb: bytes | bytear
         "sequence": sequence,
         "sha256": digest,
         "bytes": len(payload),
+        "source": "renderer-output",
         "rendered_at": datetime.now().astimezone().isoformat(timespec="milliseconds"),
     }
 
 
 def should_publish_display_mirror(
     has_unpublished_changes: bool,
-    last_publish_monotonic: float | None,
+    last_attempt_monotonic: float | None,
     now_monotonic: float,
     *,
     minimum_interval_seconds: float = 0.25,
     heartbeat_seconds: float = 1.0,
 ) -> bool:
-    """Throttle read-only preview generation while bounding staleness."""
+    """Throttle preview writes while bounding liveness staleness."""
     if not isinstance(has_unpublished_changes, bool) or minimum_interval_seconds <= 0 or heartbeat_seconds <= 0:
         raise ValueError("invalid mirror publish state or interval")
-    if last_publish_monotonic is None:
+    if last_attempt_monotonic is None:
         return True
-    elapsed = now_monotonic - last_publish_monotonic
+    elapsed = now_monotonic - last_attempt_monotonic
     if elapsed < 0:
         return False
     return (has_unpublished_changes and elapsed >= minimum_interval_seconds) or elapsed >= heartbeat_seconds
+
+
+def refresh_display_frame_liveness(
+    metadata: dict[str, Any],
+    *,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Refresh renderer liveness without rewriting an unchanged PNG."""
+    return {
+        **metadata,
+        "rendered_at": (now or datetime.now().astimezone()).isoformat(timespec="milliseconds"),
+    }
 
 
 def imu_source_error(stream_status: Any, observer_fresh: bool, attitude_quality: object) -> str | None:
@@ -1124,7 +1152,7 @@ def run_monitor(
     last_error = None
     render_count = 0
     full_frame_write_count = 0
-    last_mirror_publish_monotonic: float | None = None
+    last_mirror_attempt_monotonic: float | None = None
     mirror_has_unpublished_changes = True
     mirror_metadata: dict[str, Any] | None = None
     compositor = DisplayCompositor()
@@ -1185,20 +1213,23 @@ def run_monitor(
                 mirror_now = time.monotonic()
                 if should_publish_display_mirror(
                     mirror_has_unpublished_changes,
-                    last_mirror_publish_monotonic,
+                    last_mirror_attempt_monotonic,
                     mirror_now,
                 ):
+                    last_mirror_attempt_monotonic = mirror_now
                     try:
-                        mirror_metadata = write_display_frame(
-                            DISPLAY_FRAME_PATH,
-                            width,
-                            height,
-                            rgb_frame,
-                            time.monotonic_ns() // 1_000_000,
-                        )
-                        last_mirror_publish_monotonic = time.monotonic()
-                        mirror_has_unpublished_changes = False
-                    except OSError as error:
+                        if mirror_has_unpublished_changes:
+                            mirror_metadata = write_display_frame(
+                                DISPLAY_FRAME_PATH,
+                                width,
+                                height,
+                                rgb_frame,
+                                time.monotonic_ns() // 1_000_000,
+                            )
+                            mirror_has_unpublished_changes = False
+                        elif mirror_metadata is not None:
+                            mirror_metadata = refresh_display_frame_liveness(mirror_metadata)
+                    except (OSError, RuntimeError) as error:
                         display["mirror_error"] = f"{type(error).__name__}: {error}"
                         LOG.warning("could not publish TFT mirror frame: %s", error)
                 if mirror_metadata is not None:

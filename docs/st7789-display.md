@@ -40,10 +40,12 @@ Device Tree 將 `gimbal-st7789` 設為第一個相容名稱，因此核心會載
 `/lib/firmware/gimbal-st7789.bin`；韌體檔名必須和該名稱完全一致。第二個相容名稱
 `panel-mipi-dbi-spi` 才是綁定核心通用面板驅動的名稱。
 
-TFT 也會被 Pi 的 `tty1` framebuffer console 使用；其閃爍游標可能覆蓋狀態畫面。
-一次性遷移會先驗證 `cmdline.txt` 格式與既有游標參數，再安全追加
-`vt.global_cursor_default=0`，讓下次開機不顯示游標。這是開機參數，不會在目前執行階段
-立即生效，因此遷移不會自行重開機，也不會把開機持久性說成已驗證。
+這是專用狀態螢幕，Linux framebuffer console 不應同時把 `tty1` 文字寫到 TFT；只加
+`vt.global_cursor_default=0` 只會隱藏游標，不會停掉主控台文字。當 `/proc/fb` 只有 `fb0`
+時，核心參數 `fbcon=map:1` 可讓 framebuffer console 不接管 `fb0`。設定需備份並安全修改
+`cmdline.txt`，重開機後確認 `con2fbmap 1` 不再指向 `fb0`、framebuffer `vtconsole` 未綁定，
+再宣稱 renderer 是唯一畫面 writer。此開機設定不會即時生效；修改後需標記「目前運行／下次
+開機待驗證」，不能只靠游標消失當作已完成。
 
 面板型號、240×320 解析度與四線 SPI 依照螢幕 PCB 標示，不依照賣場圖片。初始化
 採 ST7789 通用命令序列；若日後換面板或出現顏色順序／方向不同，應調整初始化或
@@ -146,10 +148,12 @@ framebuffer，最後重新啟動 renderer 並確認它繼續更新。PPM 仍只�
 `rollback --receipt <收據檔>`。此發布只更新 TFT renderer，確認新的 240×320 畫面持續產生後才算完成；
 只重啟 `pan-tilt-gimbal-tft-display.service`，不改 overlay、不重開機，也不重啟馬達、IMU、風扇或網頁服務。
 
-renderer 寫入 framebuffer 後，會把同一份 RGB 畫布原子更新為
-`/run/pan-tilt-gimbal-tft-display/frame.png`，並在同目錄 `status.json` 登記序號、時間與 SHA-256。
-這是 renderer 輸出的唯讀預覽，不是 framebuffer 回讀，更不是 LCD 光學量測；它不增加
-SD 卡寫入，也不由網頁自行重畫。Lyra 面板以 `GET /api/display/frame` 讀取通過雜湊與
-新鮮度檢查的畫格，每 250ms 條件檢查，未變的畫面只傳回 304；renderer 每秒更新心跳。
+renderer 產生 RGB 畫布後，會將同一份畫布寫入 framebuffer 並原子更新為
+`/run/pan-tilt-gimbal-tft-display/frame.png`，在 `status.json` 登記序號、時間、來源與 SHA-256。
+網站顯示的是顯示程式輸出預覽，不是 LCD 光學回讀或 SPI 完成回報；它不增加 SD 卡寫入，
+也不由網頁自行重畫或開啟第二個硬體讀取者。這符合目前唯寫的 `panel-mipi-dbi-spi` 模組；
+LCD 像素不能透過 GPIO9/MISO 回讀。Lyra 面板以 `GET /api/display/frame` 讀取通過雜湊與
+新鮮度檢查的畫格；畫面變更時至少間隔 250ms 發布，靜止時每秒只刷新新鮮度中繼資料，
+不重複壓縮 PNG。此預覽代表 renderer 的 UI 輸出，不保證實體 LCD 已正確發光。
 若顯示服務停止更新，服務端拒絕提供過期畫格，面板保留最後一張並標示中斷。網頁服務
 不開啟 `/dev/fb0`，也不取得 TFT 裝置權限。
