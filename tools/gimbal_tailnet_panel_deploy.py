@@ -379,7 +379,7 @@ def _read_release_record(release_id: str) -> dict[str, Any] | None:
     return value
 
 
-def _current_release() -> tuple[str | None, Path | None]:
+def _current_release(*, require_receipt: bool = True) -> tuple[str | None, Path | None]:
     current = RELEASE_ROOT / "current"
     try:
         info = current.lstat()
@@ -391,7 +391,7 @@ def _current_release() -> tuple[str | None, Path | None]:
     releases = (RELEASE_ROOT / "releases").resolve()
     if target.parent != releases or not RID_RE.fullmatch(target.name):
         raise DeployError("current panel symlink escapes the managed release directory")
-    if _read_release_record(target.name) is None:
+    if require_receipt and _read_release_record(target.name) is None:
         raise DeployError("current panel release has no valid deployment receipt")
     return target.name, target
 
@@ -701,7 +701,7 @@ def _runtime_checks(rid: str, hashes: dict[str, str]) -> dict[str, bool]:
     except DeployError:
         bind_ok = False
     try:
-        current_id, _current_path = _current_release()
+        current_id, _current_path = _current_release(require_receipt=False)
     except DeployError:
         current_id = None
     return {
@@ -831,6 +831,12 @@ def _tailscale_serve_enable() -> None:
         raise DeployError("Tailscale Serve could not publish the local panel: " + result.stderr.decode("utf-8", "replace"))
 
 
+def _tailscale_serve_disable() -> None:
+    result = _run(["tailscale", "serve", "--bg", "8787", "off"], timeout=20)
+    if result.returncode:
+        raise DeployError("Tailscale Serve could not remove the panel endpoint")
+
+
 def _restore_serve_after_failed_apply(
     observed_after: dict[str, Any] | None,
     previous_config: dict[str, Any],
@@ -843,9 +849,7 @@ def _restore_serve_after_failed_apply(
     current_serve, _ = _serve_status()
     if current_serve != observed_after or _serve_kind(current_serve) != "managed":
         raise DeployError("Tailscale Serve changed during recovery; refusing to reset an unverified route")
-    reset = _run(["tailscale", "serve", "reset"], timeout=20)
-    if reset.returncode:
-        raise DeployError("could not restore Tailscale Serve during automatic recovery")
+    _tailscale_serve_disable()
     restored_serve, _ = _serve_status()
     if restored_serve != previous_config:
         raise DeployError("Tailscale Serve did not return to its pre-deployment configuration")
@@ -950,7 +954,8 @@ def remote_apply(rid: str, commit: str, hashes: dict[str, str], archive_path: st
         checks_now = _runtime_checks(rid, hashes)
         local_checks = {key: value for key, value in checks_now.items() if key != "tailscale_https_route_ready"}
         if not all(local_checks.values()):
-            raise DeployError("local panel health check failed before Tailscale publication")
+            failures = ", ".join(sorted(key for key, passed in local_checks.items() if not passed))
+            raise DeployError(f"local panel health check failed before Tailscale publication: {failures}")
         if serve_added:
             serve_attempted = True
             _tailscale_serve_enable()
@@ -1105,7 +1110,7 @@ def remote_rollback(rid: str) -> dict[str, Any]:
             raise DeployError("saved previous panel enablement is invalid")
         if record.get("previous_unit_present") is True and previous_active not in {"active", "inactive", "failed"}:
             raise DeployError("saved previous panel active state is invalid")
-        serve_reset_attempted = False
+        serve_disable_attempted = False
         try:
             _restore_panel_runtime(
                 previous_path,
@@ -1118,10 +1123,8 @@ def remote_rollback(rid: str) -> dict[str, Any]:
                 serve_before_reset, _ = _serve_status()
                 if serve_before_reset != expected_serve or _serve_kind(serve_before_reset) != "managed":
                     raise DeployError("Tailscale Serve changed during rollback; refusing to reset it")
-                serve_reset_attempted = True
-                result = _run(["tailscale", "serve", "reset"], timeout=20)
-                if result.returncode:
-                    raise DeployError("could not restore the previous Tailscale Serve configuration")
+                serve_disable_attempted = True
+                _tailscale_serve_disable()
             restored_serve, _ = _serve_status()
             if restored_serve != previous_serve:
                 raise DeployError("Tailscale Serve did not return to its recorded previous configuration")
@@ -1140,7 +1143,7 @@ def remote_rollback(rid: str) -> dict[str, Any]:
                 )
                 serve_after_error, _ = _serve_status()
                 if serve_after_error != expected_serve:
-                    if serve_reset_attempted and not serve_after_error and _serve_kind(expected_serve) == "managed":
+                    if serve_disable_attempted and not serve_after_error and _serve_kind(expected_serve) == "managed":
                         _tailscale_serve_enable()
                         serve_after_error, _ = _serve_status()
                     if serve_after_error != expected_serve:

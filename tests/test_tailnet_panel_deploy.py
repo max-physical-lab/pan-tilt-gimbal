@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tarfile
 import time
+import stat
 
 import pytest
 
@@ -168,6 +169,66 @@ def test_release_identity_is_commit_and_ordered_artifact_bound() -> None:
     assert release_id != deploy.release_identity("b" * 40, hashes)
     with pytest.raises(deploy.DeployError, match="exact reviewed file set"):
         deploy.release_identity("a" * 40, {key: value for key, value in hashes.items() if key != deploy.UNIT_RELATIVE_PATH})
+
+
+def test_in_progress_current_release_does_not_need_receipt_but_normal_read_does(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    release_id = "a" * 64
+    release_root = tmp_path / "opt" / "pan-tilt-gimbal-panel"
+    release_path = release_root / "releases" / release_id
+    release_path.mkdir(parents=True)
+    current = release_root / "current"
+    current.symlink_to(release_path)
+    original_lstat = Path.lstat
+
+    def root_owned_lstat(path: Path) -> os.stat_result:
+        result = original_lstat(path)
+        if path != current:
+            return result
+        return os.stat_result(
+            (
+                stat.S_IFLNK | 0o777,
+                result.st_ino,
+                result.st_dev,
+                result.st_nlink,
+                0,
+                result.st_gid,
+                result.st_size,
+                result.st_atime,
+                result.st_mtime,
+                result.st_ctime,
+            )
+        )
+
+    monkeypatch.setattr(deploy, "RELEASE_ROOT", release_root)
+    monkeypatch.setattr(deploy, "_read_release_record", lambda _release_id: None)
+    monkeypatch.setattr(Path, "lstat", root_owned_lstat)
+
+    assert deploy._current_release(require_receipt=False) == (release_id, release_path)
+    with pytest.raises(deploy.DeployError, match="no valid deployment receipt"):
+        deploy._current_release()
+
+
+def test_remote_verify_still_requires_a_valid_success_receipt(monkeypatch: pytest.MonkeyPatch) -> None:
+    route = {
+        "Web": {
+            f"{deploy.TAILNET_DOMAIN}:443": {
+                "Handlers": {"/": {"Proxy": "http://127.0.0.1:8787"}}
+            }
+        }
+    }
+    monkeypatch.setattr(deploy, "_runtime_checks", lambda _rid, _hashes: {"runtime_ok": True})
+    monkeypatch.setattr(deploy, "_read_release_record", lambda _rid: None)
+    monkeypatch.setattr(deploy, "_serve_status", lambda: (route, f"{deploy.TAILNET_DOMAIN} 127.0.0.1:8787"))
+    monkeypatch.setattr(deploy, "_active_panel_identity", lambda: {"release_id": "a" * 64})
+
+    result = deploy.remote_verify("a" * 64, "b" * 40, _hashes())
+
+    assert result["status"] == "mismatch"
+    assert result["checks"]["runtime_ok"] is True
+    assert result["checks"]["deployment_receipt_valid"] is False
+    assert result["checks"]["tailnet_acl_scope"] is True
 
 
 def test_deployer_only_accepts_exact_release_artifact_set() -> None:
@@ -340,16 +401,16 @@ def test_rollback_failure_restores_current_release_and_tailnet_route(
         runtime["enabled"] = enabled_state
         runtime["active"] = active_state
 
-    def fail_after_serve_reset(command: list[str], **_kwargs: object) -> subprocess.CompletedProcess[bytes]:
-        assert command == ["tailscale", "serve", "reset"]
+    def fail_after_serve_disable(command: list[str], **_kwargs: object) -> subprocess.CompletedProcess[bytes]:
+        assert command == ["tailscale", "serve", "--bg", "8787", "off"]
         runtime["serve"] = {}
-        return subprocess.CompletedProcess(command, 1, b"", b"simulated reset error")
+        return subprocess.CompletedProcess(command, 1, b"", b"simulated endpoint disable error")
 
     def restore_route() -> None:
         runtime["serve"] = fixture["managed_route"]
 
     monkeypatch.setattr(deploy, "_restore_panel_runtime", restore_release)
-    monkeypatch.setattr(deploy, "_run", fail_after_serve_reset)
+    monkeypatch.setattr(deploy, "_run", fail_after_serve_disable)
     monkeypatch.setattr(deploy, "_tailscale_serve_enable", restore_route)
 
     with pytest.raises(deploy.DeployError, match="current release restored and rollback remains retryable"):
@@ -379,7 +440,7 @@ def test_failed_apply_leaves_serve_untouched_when_post_publish_state_is_unknown(
         deploy._restore_serve_after_failed_apply(None, {})
 
 
-def test_failed_apply_resets_only_the_exact_verified_route(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_failed_apply_disables_only_its_exact_verified_endpoint(monkeypatch: pytest.MonkeyPatch) -> None:
     route = {
         "Web": {
             f"{deploy.TAILNET_DOMAIN}:443": {
@@ -390,7 +451,7 @@ def test_failed_apply_resets_only_the_exact_verified_route(monkeypatch: pytest.M
     state = {"serve": route}
 
     def run(command: list[str], **_kwargs: object) -> subprocess.CompletedProcess[bytes]:
-        assert command == ["tailscale", "serve", "reset"]
+        assert command == ["tailscale", "serve", "--bg", "8787", "off"]
         assert state["serve"] == route
         state["serve"] = {}
         return subprocess.CompletedProcess(command, 0, b"", b"")
@@ -401,6 +462,42 @@ def test_failed_apply_resets_only_the_exact_verified_route(monkeypatch: pytest.M
     deploy._restore_serve_after_failed_apply(route, {})
 
     assert state["serve"] == {}
+
+
+def test_failed_apply_endpoint_removal_preserves_concurrent_other_serve_route(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    route = {
+        "Web": {
+            f"{deploy.TAILNET_DOMAIN}:443": {
+                "Handlers": {"/": {"Proxy": "http://127.0.0.1:8787"}}
+            }
+        }
+    }
+    state = {"serve": route}
+
+    def run(command: list[str], **_kwargs: object) -> subprocess.CompletedProcess[bytes]:
+        assert command == ["tailscale", "serve", "--bg", "8787", "off"]
+        assert state["serve"] == route
+        state["serve"] = {
+            "Web": {
+                f"{deploy.TAILNET_DOMAIN}:443": {
+                    "Handlers": {"/other": {"Proxy": "http://127.0.0.1:9000"}}
+                }
+            }
+        }
+        return subprocess.CompletedProcess(command, 0, b"", b"")
+
+    monkeypatch.setattr(deploy, "_serve_status", lambda: (state["serve"], "live status"))
+    monkeypatch.setattr(deploy, "_run", run)
+
+    with pytest.raises(deploy.DeployError, match="did not return to its pre-deployment configuration"):
+        deploy._restore_serve_after_failed_apply(route, {})
+
+    assert state["serve"] != {}
+    assert state["serve"]["Web"][f"{deploy.TAILNET_DOMAIN}:443"]["Handlers"] == {
+        "/other": {"Proxy": "http://127.0.0.1:9000"}
+    }
 
 
 def test_restoring_absent_panel_unit_stops_service_and_confirms_port_closed(
