@@ -8,6 +8,7 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 import fcntl
 import hashlib
+import io
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -321,12 +322,13 @@ def _decode_result(result: subprocess.CompletedProcess[bytes], mode: str) -> dic
 
 
 def _apply_local(rid: str, commit: str, hashes: dict[str, str]) -> dict[str, Any]:
-    _assert_candidate_source(commit, hashes)
+    candidate_unit, candidate_config, candidate_supervisor = _assert_candidate_source(commit, hashes)
     with tempfile.TemporaryDirectory(prefix="gimbal-camera-release-") as temporary:
         archive = Path(temporary) / "camera.tar"
-        result = _run(["git", "archive", "--format=tar", "-o", str(archive), commit, *ARTIFACT_PATHS])
-        if result.returncode:
-            raise DeployError("could not create the commit-pinned camera bundle")
+        _write_artifact_archive(
+            archive,
+            dict(zip(ARTIFACT_PATHS, (candidate_unit, candidate_config, candidate_supervisor), strict=True)),
+        )
         remote_archive = f"/tmp/pan-tilt-gimbal-camera-{rid}-{os.getpid()}.tar"
         try:
             copied = _run(["scp", "-q", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", str(archive), f"{TARGET}:{remote_archive}"])
@@ -714,7 +716,7 @@ def _find_archive(archive_path: str, expected: dict[str, str]) -> dict[str, byte
                 or set(file_names) != set(ARTIFACT_PATHS)
                 or len(file_names) != len(set(file_names))
                 or len(directories) + len(files) != len(members)
-                or set(directory_names) != expected_directories
+                or (directory_names and set(directory_names) != expected_directories)
                 or len(directory_names) != len(set(directory_names))
                 or any(item.name not in expected_directory_entries for item in directories)
             ):
@@ -736,6 +738,23 @@ def _find_archive(archive_path: str, expected: dict[str, str]) -> dict[str, byte
     except (OSError, tarfile.TarError) as error:
         raise DeployError("camera artifact archive could not be read") from error
     return result
+
+
+def _write_artifact_archive(path: Path, files: dict[str, bytes]) -> None:
+    if set(files) != set(ARTIFACT_PATHS):
+        raise DeployError("camera bundle differs from the exact reviewed file set")
+    with tarfile.open(path, "w:") as archive:
+        for name in ARTIFACT_PATHS:
+            content = files[name]
+            info = tarfile.TarInfo(name)
+            info.size = len(content)
+            info.mode = 0o644
+            info.uid = 0
+            info.gid = 0
+            info.uname = "root"
+            info.gname = "root"
+            info.mtime = 0
+            archive.addfile(info, io.BytesIO(content))
 
 
 def _atomic_install(path: Path, content: bytes, mode: int = 0o644) -> None:

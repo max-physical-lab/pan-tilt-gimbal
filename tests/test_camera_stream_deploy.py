@@ -446,6 +446,22 @@ def test_archive_accepts_the_parent_directory_entries_from_git_archive(tmp_path:
     }
 
 
+def test_release_archive_builder_emits_only_exact_files_with_fixed_modes(tmp_path: Path) -> None:
+    archive_path = tmp_path / "camera.tar"
+    files = {
+        deploy.UNIT_ARTIFACT: UNIT_BYTES,
+        deploy.CONFIG_ARTIFACT: CONFIG_BYTES,
+        deploy.SUPERVISOR_ARTIFACT: SUPERVISOR_BYTES,
+    }
+    deploy._write_artifact_archive(archive_path, files)
+
+    with tarfile.open(archive_path, "r:") as archive:
+        members = archive.getmembers()
+    assert {member.name for member in members} == set(deploy.ARTIFACT_PATHS)
+    assert all(member.isfile() and member.mode == 0o644 for member in members)
+    assert deploy._find_archive(str(archive_path), HASHES) == files
+
+
 def test_apply_failure_restores_absent_files_without_starting_other_services(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
