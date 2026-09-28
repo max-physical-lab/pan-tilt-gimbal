@@ -2328,12 +2328,14 @@ def rollback_release(receipt_path: Path, *, root: Path | None = None) -> dict[st
                 check=False,
             )
         except OSError as error:
-            raise ReleaseError(f"Legacy TFT rollback deployer could not be started: {error}") from error
+            label = "Legacy TFT" if component_id == "legacy-tft-migration" else "Lyra panel"
+            raise ReleaseError(f"{label} rollback deployer could not be started: {error}") from error
         if completed.returncode != 0:
             stdout = _decode(completed.stdout) if isinstance(completed.stdout, bytes) else str(completed.stdout)
             stderr = _decode(completed.stderr) if isinstance(completed.stderr, bytes) else str(completed.stderr)
+            label = "Legacy TFT" if component_id == "legacy-tft-migration" else "Lyra panel"
             raise ReleaseError(
-                "Legacy TFT rollback deployer failed; the local receipt was not changed.\n"
+                f"{label} rollback deployer failed; the local receipt was not changed.\n"
                 + (stderr.strip() or stdout.strip())
             )
 

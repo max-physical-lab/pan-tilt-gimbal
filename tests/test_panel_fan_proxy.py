@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import os
+import subprocess
 import sys
 import threading
 from collections.abc import Iterator
@@ -146,6 +148,34 @@ def test_tailnet_runtime_identity_covers_the_exact_deployed_source_set() -> None
         Path(__file__).parents[1] / "web" / "gimbal_panel.html",
     }
     assert set(identity["artifacts"]) == {str(path.resolve()) for path in expected_paths}
+
+
+def test_tailnet_release_environment_can_import_panel_without_local_identity_check(tmp_path: Path) -> None:
+    artifact_manifest = tmp_path / "runtime-artifacts.json"
+    artifact_manifest.write_text(
+        json.dumps(
+            {
+                "schema": "pan-tilt-gimbal.runtime-artifacts.v1",
+                "component": "tailnet-panel",
+                "release_id": "a" * 64,
+                "artifacts": {},
+            }
+        ),
+        encoding="utf-8",
+    )
+    environment = os.environ.copy()
+    environment["GIMBAL_RELEASE_ID"] = "a" * 64
+    environment["GIMBAL_RELEASE_ARTIFACTS_FILE"] = str(artifact_manifest)
+    result = subprocess.run(
+        [sys.executable, "-c", "import gimbal_panel"],
+        cwd=Path(__file__).parents[1] / "tools",
+        env=environment,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+
+    assert result.returncode == 0, result.stderr
 
 
 def test_panel_marks_mutation_proxy_disconnect_as_unknown_and_returns_the_key() -> None:

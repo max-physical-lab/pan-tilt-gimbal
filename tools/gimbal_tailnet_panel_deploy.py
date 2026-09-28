@@ -13,6 +13,7 @@ from pathlib import Path, PurePosixPath
 import re
 import shutil
 import socket
+import stat
 import subprocess
 import sys
 import tarfile
@@ -347,7 +348,14 @@ def _managed_directory_chain_safe(path: Path) -> bool:
             continue
         except OSError:
             return False
-        if not candidate.is_dir() or candidate.is_symlink() or info.st_uid != 0:
+        mode = stat.S_IMODE(info.st_mode)
+        if (
+            not candidate.is_dir()
+            or candidate.is_symlink()
+            or info.st_uid != 0
+            or not mode & 0o200
+            or mode & 0o022
+        ):
             return False
     return True
 
@@ -428,17 +436,23 @@ def _base_preflight() -> tuple[dict[str, bool], dict[str, Any]]:
 
     managed_paths_safe = all(
         _managed_directory_chain_safe(path)
-        for path in (RELEASE_ROOT, STATE_ROOT, BACKUP_ROOT, UNIT_PATH.parent)
+        for path in (RELEASE_ROOT, RELEASE_ROOT / "releases", STATE_ROOT, BACKUP_ROOT, UNIT_PATH.parent)
     )
 
     try:
         unit_state = _unit_value("pan-tilt-gimbal-panel.service", "LoadState")
+        previous_enable_state = _unit_value("pan-tilt-gimbal-panel.service", "UnitFileState")
+        previous_active_state = _unit_value("pan-tilt-gimbal-panel.service", "ActiveState")
         previous_id, previous_path = _current_release()
         installed_unit_hash = _systemd_installed_unit_hash()
         record = _read_release_record(previous_id) if previous_id else None
         unit_managed = unit_state == "not-found" and previous_id is None and installed_unit_hash is None
         if unit_state != "not-found" and record is not None:
-            unit_managed = installed_unit_hash == record.get("installed_unit_sha256")
+            unit_managed = (
+                installed_unit_hash == record.get("installed_unit_sha256")
+                and previous_enable_state in {"enabled", "disabled"}
+                and previous_active_state in {"active", "inactive", "failed"}
+            )
             identity = _active_panel_identity()
             if _unit_value("pan-tilt-gimbal-panel.service", "ActiveState") == "active":
                 unit_managed = unit_managed and identity is not None and identity.get("component") == "tailnet-panel"
@@ -570,6 +584,7 @@ def _extract_archive(archive_path: str, destination: Path, hashes: dict[str, str
             if (
                 pure.is_absolute()
                 or pure.as_posix() != name
+                or (member.isdir() and member.name not in {name, name + "/"})
                 or any(part in {"", ".", ".."} for part in pure.parts)
                 or name in seen_names
             ):
@@ -697,6 +712,81 @@ def _atomic_current(release_path: Path | None) -> None:
     os.replace(temporary, current)
 
 
+def _restore_panel_runtime(
+    release_path: Path | None,
+    unit_bytes: bytes | None,
+    enabled_state: str,
+    active_state: str,
+    *,
+    restore_service_state: bool,
+) -> None:
+    errors: list[str] = []
+    _atomic_current(release_path)
+    if unit_bytes is None:
+        try:
+            UNIT_PATH.unlink()
+        except FileNotFoundError:
+            pass
+    else:
+        _write_atomic(UNIT_PATH, unit_bytes)
+
+    result = _run(["systemctl", "daemon-reload"], timeout=30)
+    if result.returncode:
+        errors.append("systemd daemon-reload failed")
+
+    if restore_service_state:
+        if unit_bytes is None:
+            result = _run(["systemctl", "disable", "--now", "pan-tilt-gimbal-panel.service"], timeout=30)
+            if result.returncode and _safe_unit_property("LoadState") != "not-found":
+                errors.append("new panel unit could not be disabled and stopped")
+        else:
+            if enabled_state == "enabled":
+                command = ["systemctl", "enable", "pan-tilt-gimbal-panel.service"]
+            elif enabled_state == "disabled":
+                command = ["systemctl", "disable", "pan-tilt-gimbal-panel.service"]
+            else:
+                errors.append(f"unsupported previous unit enablement state: {enabled_state!r}")
+                command = []
+            if command:
+                result = _run(command, timeout=30)
+                if result.returncode:
+                    errors.append("previous panel unit enablement could not be restored")
+
+            if active_state == "active":
+                command = ["systemctl", "restart", "pan-tilt-gimbal-panel.service"]
+            elif active_state in {"inactive", "failed", "deactivating"}:
+                command = ["systemctl", "stop", "pan-tilt-gimbal-panel.service"]
+            else:
+                errors.append(f"unsupported previous panel active state: {active_state!r}")
+                command = []
+            if command:
+                result = _run(command, timeout=30)
+                if result.returncode:
+                    errors.append("previous panel service state could not be restored")
+
+    try:
+        actual_id, _ = _current_release()
+        expected_id = release_path.name if release_path is not None else None
+        if actual_id != expected_id:
+            errors.append("previous panel release link was not restored")
+        if unit_bytes is None:
+            if _safe_unit_property("LoadState") != "not-found":
+                errors.append("panel unit remains installed unexpectedly")
+        elif _systemd_installed_unit_hash() != hashlib.sha256(unit_bytes).hexdigest():
+            errors.append("previous panel unit bytes were not restored")
+        if restore_service_state and unit_bytes is not None:
+            if _safe_unit_property("UnitFileState") != enabled_state:
+                errors.append("previous panel unit enablement does not match its snapshot")
+            actual_active = _safe_unit_property("ActiveState")
+            if (active_state == "active") != (actual_active == "active"):
+                errors.append("previous panel active state does not match its snapshot")
+    except DeployError as error:
+        errors.append(str(error))
+
+    if errors:
+        raise DeployError("panel runtime recovery incomplete: " + "; ".join(errors))
+
+
 def _tailscale_serve_enable() -> None:
     result = _run(["tailscale", "serve", "--bg", "8787"], timeout=20)
     if result.returncode:
@@ -710,6 +800,10 @@ def remote_apply(rid: str, commit: str, hashes: dict[str, str], archive_path: st
     serve_added = False
     serve_attempted = False
     serve_config_after: dict[str, Any] | None = None
+    transaction_started = False
+    release_created = False
+    runtime_state_changed = False
+    activation_started = False
     unit_was_present = UNIT_PATH.exists()
     previous_path: Path | None = None
     previous_unit: bytes | None = None
@@ -751,10 +845,12 @@ def remote_apply(rid: str, commit: str, hashes: dict[str, str], archive_path: st
             + "\n",
             encoding="utf-8",
         )
+        transaction_started = True
         with tempfile.TemporaryDirectory(prefix=f"panel-{rid[:12]}-") as temporary:
             staged = Path(temporary) / "payload"
             _extract_archive(archive_path, staged, hashes)
             release_path.mkdir(mode=0o755, parents=True)
+            release_created = True
             for relative in ARTIFACT_PATHS:
                 source = staged / relative
                 destination = release_path / relative
@@ -781,8 +877,10 @@ def remote_apply(rid: str, commit: str, hashes: dict[str, str], archive_path: st
         os.chmod(release_path / "runtime-artifacts.json", 0o644)
         os.chmod(release_path / "release.env", 0o644)
         unit_source = release_path / UNIT_RELATIVE_PATH
+        runtime_state_changed = True
         _write_atomic(UNIT_PATH, unit_source.read_bytes())
         _atomic_current(release_path)
+        activation_started = True
         for command in (
             ["systemctl", "daemon-reload"],
             ["systemctl", "enable", "pan-tilt-gimbal-panel.service"],
@@ -841,45 +939,39 @@ def remote_apply(rid: str, commit: str, hashes: dict[str, str], archive_path: st
             "tailnet_url": TAILNET_ORIGIN,
         }
     except BaseException as error:
+        if not transaction_started:
+            raise DeployError(f"deployment rejected before changing panel runtime state: {error}") from error
         try:
-            expected_serve: dict[str, Any] | None = None
-            if serve_attempted and serve_config_after is not None:
+            if runtime_state_changed:
+                _restore_panel_runtime(
+                    previous_path,
+                    previous_unit,
+                    previous_enabled,
+                    previous_active,
+                    restore_service_state=activation_started,
+                )
+            if serve_attempted:
                 current_serve, _ = _serve_status()
-                if current_serve != serve_config_after or _serve_kind(current_serve) != "managed":
-                    raise DeployError("Tailscale Serve changed during recovery; refusing to reset it")
-                expected_serve = serve_config_after
-            if previous_path is not None:
-                _atomic_current(previous_path)
-            else:
-                _atomic_current(None)
-            if previous_unit is not None:
-                _write_atomic(UNIT_PATH, previous_unit)
-            else:
-                try:
-                    UNIT_PATH.unlink()
-                except FileNotFoundError:
-                    pass
-            _run(["systemctl", "daemon-reload"], timeout=30)
-            if previous_unit is not None and previous_active == "active":
-                _run(["systemctl", "restart", "pan-tilt-gimbal-panel.service"], timeout=30)
-            else:
-                result = _run(["systemctl", "disable", "--now", "pan-tilt-gimbal-panel.service"], timeout=30)
-                if result.returncode and _unit_value("pan-tilt-gimbal-panel.service", "LoadState") != "not-found":
-                    raise DeployError("new panel service could not be stopped during automatic recovery")
-            if expected_serve is not None:
-                current_serve, _ = _serve_status()
-                if current_serve != expected_serve:
-                    raise DeployError("Tailscale Serve changed during recovery; refusing to reset it")
-                reset = _run(["tailscale", "serve", "reset"], timeout=20)
-                if reset.returncode:
-                    raise DeployError("could not restore Tailscale Serve during recovery")
+                if current_serve:
+                    if _serve_kind(current_serve) != "managed" or (
+                        serve_config_after is not None and current_serve != serve_config_after
+                    ):
+                        raise DeployError("Tailscale Serve changed during recovery; refusing to reset it")
+                    reset = _run(["tailscale", "serve", "reset"], timeout=20)
+                    if reset.returncode:
+                        raise DeployError("could not restore Tailscale Serve during automatic recovery")
                 restored_serve, _ = _serve_status()
-                if restored_serve:
-                    raise DeployError("Tailscale Serve reset did not restore the previous empty configuration")
+                if restored_serve != state["serve_config"]:
+                    raise DeployError("Tailscale Serve did not return to its pre-deployment configuration")
+            if release_created:
+                current_id, _ = _current_release()
+                if current_id == rid:
+                    raise DeployError("failed release is still the current panel release; preserving its files")
+                shutil.rmtree(release_path)
         except BaseException as recovery_error:
             raise DeployError(f"deployment failed and automatic rollback was incomplete: {error}; {recovery_error}") from error
         if isinstance(error, DeployError):
-            raise
+            raise DeployError(f"deployment rejected; previous panel state restored: {error}") from error
         raise DeployError(f"deployment failed; previous panel state restored: {error}") from error
     finally:
         os.close(lock_fd)
@@ -913,6 +1005,7 @@ def remote_rollback(rid: str) -> dict[str, Any]:
         if record is None or record.get("status") != "success":
             raise DeployError("deployment receipt integrity check failed")
         record_path = STATE_ROOT / f"{rid}.json"
+        record_bytes = record_path.read_bytes()
         current_id, _ = _current_release()
         if current_id != rid:
             raise DeployError("current panel release changed; refusing stale rollback")
@@ -928,11 +1021,16 @@ def remote_rollback(rid: str) -> dict[str, Any]:
             raise DeployError("rollback adapter is not the exact script from this release")
         if _systemd_installed_unit_hash() != record.get("installed_unit_sha256"):
             raise DeployError("installed panel unit changed since release; refusing rollback")
-        serve_now: dict[str, Any] | None = None
-        if record.get("serve_added_by_release") is True:
-            serve_now, _ = _serve_status()
-            if serve_now != record.get("serve_config_after") or _serve_kind(serve_now) != "managed":
-                raise DeployError("Tailscale Serve configuration changed; refusing to reset it during rollback")
+        serve_now, _ = _serve_status()
+        expected_serve = record.get("serve_config_after")
+        previous_serve = record.get("previous_serve_config")
+        if not isinstance(expected_serve, dict) or serve_now != expected_serve:
+            raise DeployError("Tailscale Serve configuration changed; refusing to alter it during rollback")
+        expected_serve_kind = "managed" if expected_serve else "empty"
+        if _serve_kind(serve_now) != expected_serve_kind:
+            raise DeployError("Tailscale Serve is not the exact tailnet-only route recorded by this release")
+        if not isinstance(previous_serve, dict) or _serve_kind(previous_serve) not in {"empty", "managed"}:
+            raise DeployError("saved previous Tailscale Serve configuration is invalid")
         previous_path_text = record.get("previous_release_path")
         previous_path = Path(previous_path_text) if isinstance(previous_path_text, str) else None
         if previous_path is not None:
@@ -941,57 +1039,69 @@ def remote_rollback(rid: str) -> dict[str, Any]:
         backup_dir = Path(record["backup_directory"])
         if backup_dir.parent != BACKUP_ROOT or not backup_dir.is_dir():
             raise DeployError("rollback backup is unavailable")
+        current_path = RELEASE_ROOT / "releases" / rid
+        current_unit = UNIT_PATH.read_bytes()
+        current_enabled = _unit_value("pan-tilt-gimbal-panel.service", "UnitFileState")
+        current_active = _unit_value("pan-tilt-gimbal-panel.service", "ActiveState")
+        if current_enabled not in {"enabled", "disabled"} or current_active not in {"active", "inactive", "failed"}:
+            raise DeployError("current panel service state is not safe to snapshot for rollback")
         if record.get("previous_unit_present") is True:
             previous_unit_file = backup_dir / "pan-tilt-gimbal-panel.service"
             previous_bytes = previous_unit_file.read_bytes()
             if hashlib.sha256(previous_bytes).hexdigest() != record.get("previous_unit_sha256"):
                 raise DeployError("saved previous panel unit failed its hash check")
-            _write_atomic(UNIT_PATH, previous_bytes)
         else:
-            try:
-                UNIT_PATH.unlink()
-            except FileNotFoundError:
-                pass
-        _atomic_current(previous_path)
-        result = _run(["systemctl", "daemon-reload"], timeout=30)
-        if result.returncode:
-            raise DeployError("systemd daemon-reload failed during rollback")
-        if record.get("previous_unit_present") is True:
-            if record.get("previous_unit_enabled") == "enabled":
-                result = _run(["systemctl", "enable", "pan-tilt-gimbal-panel.service"], timeout=30)
-            else:
-                result = _run(["systemctl", "disable", "pan-tilt-gimbal-panel.service"], timeout=30)
-            if result.returncode:
-                raise DeployError("previous panel service enablement could not be restored")
-            if record.get("previous_unit_active") == "active":
-                result = _run(["systemctl", "restart", "pan-tilt-gimbal-panel.service"], timeout=30)
+            previous_bytes = None
+        previous_enabled = record.get("previous_unit_enabled", "disabled")
+        previous_active = record.get("previous_unit_active", "inactive")
+        if record.get("previous_unit_present") is True and previous_enabled not in {"enabled", "disabled"}:
+            raise DeployError("saved previous panel enablement is invalid")
+        if record.get("previous_unit_present") is True and previous_active not in {"active", "inactive", "failed"}:
+            raise DeployError("saved previous panel active state is invalid")
+        serve_reset_attempted = False
+        try:
+            _restore_panel_runtime(
+                previous_path,
+                previous_bytes,
+                previous_enabled,
+                previous_active,
+                restore_service_state=True,
+            )
+            if record.get("serve_added_by_release") is True:
+                serve_before_reset, _ = _serve_status()
+                if serve_before_reset != expected_serve or _serve_kind(serve_before_reset) != "managed":
+                    raise DeployError("Tailscale Serve changed during rollback; refusing to reset it")
+                serve_reset_attempted = True
+                result = _run(["tailscale", "serve", "reset"], timeout=20)
                 if result.returncode:
-                    raise DeployError("previous panel service could not be restored")
-            else:
-                result = _run(["systemctl", "stop", "pan-tilt-gimbal-panel.service"], timeout=30)
-                if result.returncode:
-                    raise DeployError("previous inactive panel service state could not be restored")
-        else:
-            result = _run(["systemctl", "disable", "--now", "pan-tilt-gimbal-panel.service"], timeout=30)
-            if result.returncode and _unit_value("pan-tilt-gimbal-panel.service", "LoadState") != "not-found":
-                raise DeployError("new panel service could not be stopped during rollback")
-        if record.get("serve_added_by_release") is True:
-            # Unit restoration can take several seconds. Re-read the live config
-            # immediately before reset so a concurrent Serve change is never
-            # silently erased by this rollback.
-            serve_before_reset, _ = _serve_status()
-            if serve_before_reset != serve_now or _serve_kind(serve_before_reset) != "managed":
-                raise DeployError("Tailscale Serve changed during rollback; refusing to reset it")
-            result = _run(["tailscale", "serve", "reset"], timeout=20)
-            if result.returncode:
-                raise DeployError("could not restore the previous Tailscale Serve configuration")
+                    raise DeployError("could not restore the previous Tailscale Serve configuration")
             restored_serve, _ = _serve_status()
-            if restored_serve:
-                raise DeployError("Tailscale Serve reset did not restore the previous empty configuration")
-        record["status"] = "rolled_back"
-        record["rolled_back_at_utc"] = datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
-        updated = _seal_record({key: value for key, value in record.items() if key != "record_sha256"})
-        _write_atomic(record_path, (json.dumps(updated, indent=2, sort_keys=True) + "\n").encode(), 0o600)
+            if restored_serve != previous_serve:
+                raise DeployError("Tailscale Serve did not return to its recorded previous configuration")
+            record["status"] = "rolled_back"
+            record["rolled_back_at_utc"] = datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+            updated = _seal_record({key: value for key, value in record.items() if key != "record_sha256"})
+            _write_atomic(record_path, (json.dumps(updated, indent=2, sort_keys=True) + "\n").encode(), 0o600)
+        except BaseException as error:
+            try:
+                _restore_panel_runtime(
+                    current_path,
+                    current_unit,
+                    current_enabled,
+                    current_active,
+                    restore_service_state=True,
+                )
+                serve_after_error, _ = _serve_status()
+                if serve_after_error != expected_serve:
+                    if serve_reset_attempted and not serve_after_error and _serve_kind(expected_serve) == "managed":
+                        _tailscale_serve_enable()
+                        serve_after_error, _ = _serve_status()
+                    if serve_after_error != expected_serve:
+                        raise DeployError("Tailscale Serve could not be restored to the current release route")
+                _write_atomic(record_path, record_bytes, 0o600)
+            except BaseException as recovery_error:
+                raise DeployError(f"rollback failed and current release recovery was incomplete: {error}; {recovery_error}") from error
+            raise DeployError(f"rollback failed; current release restored and rollback remains retryable: {error}") from error
         return {
             "status": "rolled_back",
             "release_id": rid,

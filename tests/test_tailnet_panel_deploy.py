@@ -4,6 +4,7 @@ import hashlib
 import io
 import os
 from pathlib import Path, PurePosixPath
+import subprocess
 import sys
 import tarfile
 import time
@@ -17,6 +18,144 @@ from tools import gimbal_tailnet_panel_deploy as deploy
 
 def _hashes() -> dict[str, str]:
     return {path: hashlib.sha256(f"artifact:{path}".encode()).hexdigest() for path in deploy.ARTIFACT_PATHS}
+
+
+def _write_test_archive(
+    archive_path: Path,
+    *,
+    omitted: set[str] | None = None,
+    extra_member: tuple[str, bytes, bytes | None] | None = None,
+    duplicate_path: str | None = None,
+) -> None:
+    omitted = omitted or set()
+    with tarfile.open(archive_path, "w") as archive:
+        directories = {
+            parent.as_posix()
+            for path in deploy.ARTIFACT_PATHS
+            for parent in PurePosixPath(path).parents
+            if parent.as_posix() != "."
+        }
+        for directory in sorted(directories, key=lambda item: (item.count("/"), item)):
+            info = tarfile.TarInfo(directory + "/")
+            info.type = tarfile.DIRTYPE
+            archive.addfile(info)
+        for path in deploy.ARTIFACT_PATHS:
+            if path in omitted:
+                continue
+            content = f"artifact:{path}".encode()
+            info = tarfile.TarInfo(PurePosixPath(path).as_posix())
+            info.size = len(content)
+            archive.addfile(info, io.BytesIO(content))
+        if duplicate_path is not None:
+            content = f"duplicate:{duplicate_path}".encode()
+            info = tarfile.TarInfo(duplicate_path)
+            info.size = len(content)
+            archive.addfile(info, io.BytesIO(content))
+        if extra_member is not None:
+            name, member_type, linkname = extra_member
+            info = tarfile.TarInfo(name)
+            info.type = member_type
+            info.linkname = linkname or ""
+            if member_type == tarfile.REGTYPE:
+                content = b"unapproved"
+                info.size = len(content)
+                archive.addfile(info, io.BytesIO(content))
+            else:
+                archive.addfile(info)
+
+
+def _rollback_fixture(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, object]:
+    release_id = "c" * 64
+    release_root = tmp_path / "opt" / "pan-tilt-gimbal-panel"
+    current_release = release_root / "releases" / release_id
+    previous_release = release_root / "releases" / ("d" * 64)
+    current_release.mkdir(parents=True)
+    previous_release.mkdir()
+    current_script = current_release / "tools" / "gimbal_tailnet_panel_deploy.py"
+    current_script.parent.mkdir()
+    current_script.write_bytes(b"pinned rollback adapter")
+    previous_unit = b"[Service]\nExecStart=/previous\n"
+    current_unit = b"[Service]\nExecStart=/current\n"
+    unit_path = tmp_path / "etc" / "systemd" / "pan-tilt-gimbal-panel.service"
+    unit_path.parent.mkdir(parents=True)
+    unit_path.write_bytes(current_unit)
+    backup_root = tmp_path / "backups"
+    backup_dir = backup_root / release_id
+    backup_dir.mkdir(parents=True)
+    (backup_dir / "pan-tilt-gimbal-panel.service").write_bytes(previous_unit)
+    state_root = tmp_path / "state"
+    state_root.mkdir()
+    record_path = state_root / f"{release_id}.json"
+    managed_route = {
+        "Web": {
+            f"{deploy.TAILNET_DOMAIN}:443": {
+                "Handlers": {"/": {"Proxy": "http://127.0.0.1:8787"}}
+            }
+        }
+    }
+    record = {
+        "release_id": release_id,
+        "status": "success",
+        "artifact_hashes": {
+            "tools/gimbal_tailnet_panel_deploy.py": hashlib.sha256(current_script.read_bytes()).hexdigest()
+        },
+        "installed_unit_sha256": hashlib.sha256(current_unit).hexdigest(),
+        "backup_directory": str(backup_dir),
+        "previous_release_path": str(previous_release),
+        "previous_unit_present": True,
+        "previous_unit_sha256": hashlib.sha256(previous_unit).hexdigest(),
+        "previous_unit_active": "active",
+        "previous_unit_enabled": "enabled",
+        "previous_serve_config": {},
+        "serve_added_by_release": True,
+        "serve_config_after": managed_route,
+    }
+    record_path.write_text("{}\n", encoding="utf-8")
+    runtime: dict[str, object] = {
+        "release_id": release_id,
+        "unit": current_unit,
+        "enabled": "enabled",
+        "active": "active",
+        "serve": managed_route,
+    }
+    lock_path = tmp_path / "lock" / "panel.lock"
+    monkeypatch.setattr(deploy, "RELEASE_ROOT", release_root)
+    monkeypatch.setattr(deploy, "UNIT_PATH", unit_path)
+    monkeypatch.setattr(deploy, "BACKUP_ROOT", backup_root)
+    monkeypatch.setattr(deploy, "STATE_ROOT", state_root)
+    monkeypatch.setattr(deploy, "LOCK_PATH", lock_path)
+    monkeypatch.setattr(deploy, "__file__", str(current_script))
+    monkeypatch.setattr(deploy, "_read_release_record", lambda candidate: record if candidate == release_id else None)
+    monkeypatch.setattr(
+        deploy,
+        "_current_release",
+        lambda: (
+            runtime["release_id"],
+            release_root / "releases" / str(runtime["release_id"]) if runtime["release_id"] else None,
+        ),
+    )
+    monkeypatch.setattr(deploy, "_systemd_installed_unit_hash", lambda: hashlib.sha256(current_unit).hexdigest())
+    monkeypatch.setattr(
+        deploy,
+        "_unit_value",
+        lambda _unit, property_name: {
+            "UnitFileState": runtime["enabled"],
+            "ActiveState": runtime["active"],
+        }.get(property_name, ""),
+    )
+    monkeypatch.setattr(deploy, "_serve_status", lambda: (runtime["serve"], "live status"))
+    return {
+        "release_id": release_id,
+        "current_release": current_release,
+        "previous_release": previous_release,
+        "current_unit": current_unit,
+        "previous_unit": previous_unit,
+        "record_path": record_path,
+        "record_bytes": record_path.read_bytes(),
+        "record": record,
+        "runtime": runtime,
+        "managed_route": managed_route,
+    }
 
 
 def test_release_identity_is_commit_and_ordered_artifact_bound() -> None:
@@ -76,22 +215,7 @@ def test_archive_extraction_checks_all_hashes_before_accepting_artifacts(tmp_pat
     release_id = "a" * 64
     archive_path = Path("/tmp") / f"pan-tilt-gimbal-panel-{release_id}-{os.getpid()}{time.time_ns()}.tar"
     try:
-        with tarfile.open(archive_path, "w") as archive:
-            directories = {
-                parent.as_posix()
-                for path in deploy.ARTIFACT_PATHS
-                for parent in PurePosixPath(path).parents
-                if parent.as_posix() != "."
-            }
-            for directory in sorted(directories, key=lambda item: (item.count("/"), item)):
-                info = tarfile.TarInfo(directory + "/")
-                info.type = tarfile.DIRTYPE
-                archive.addfile(info)
-            for path in deploy.ARTIFACT_PATHS:
-                content = f"artifact:{path}".encode()
-                info = tarfile.TarInfo(PurePosixPath(path).as_posix())
-                info.size = len(content)
-                archive.addfile(info, io.BytesIO(content))
+        _write_test_archive(archive_path, duplicate_path=None)
 
         destination = tmp_path / "payload"
         deploy._extract_archive(str(archive_path), destination, hashes)
@@ -101,6 +225,7 @@ def test_archive_extraction_checks_all_hashes_before_accepting_artifacts(tmp_pat
             deploy._extract_archive(
                 str(archive_path), tmp_path / "second", hashes | {deploy.RUNTIME_PATHS[0]: "f" * 64}
             )
+        assert not (tmp_path / "second").exists()
         with tarfile.open(archive_path, "a") as archive:
             extra_directory = tarfile.TarInfo("unapproved/")
             extra_directory.type = tarfile.DIRTYPE
@@ -109,3 +234,112 @@ def test_archive_extraction_checks_all_hashes_before_accepting_artifacts(tmp_pat
             deploy._extract_archive(str(archive_path), tmp_path / "third", hashes)
     finally:
         archive_path.unlink(missing_ok=True)
+
+
+@pytest.mark.parametrize(
+    ("case", "omitted", "extra_member", "duplicate_path"),
+    [
+        ("traversal", set(), ("tools/../etc/passwd", tarfile.REGTYPE, None), None),
+        ("absolute", set(), ("/etc/passwd", tarfile.REGTYPE, None), None),
+        ("symlink", set(), ("tools/gimbal_panel.py", tarfile.SYMTYPE, "../../etc/passwd"), None),
+        ("special", set(), ("tools/unapproved-device", tarfile.CHRTYPE, None), None),
+        ("duplicate", set(), None, "tools/gimbal_panel.py"),
+        ("missing", {deploy.RUNTIME_PATHS[0]}, None, None),
+    ],
+)
+def test_archive_rejects_unsafe_or_incomplete_members_without_writing(
+    tmp_path: Path,
+    case: str,
+    omitted: set[str],
+    extra_member: tuple[str, bytes, bytes | None] | None,
+    duplicate_path: str | None,
+) -> None:
+    release_id = "b" * 64
+    archive_path = Path("/tmp") / f"pan-tilt-gimbal-panel-{release_id}-{os.getpid()}{time.time_ns()}.tar"
+    destination = tmp_path / case
+    try:
+        _write_test_archive(
+            archive_path,
+            omitted=omitted,
+            extra_member=extra_member,
+            duplicate_path=duplicate_path,
+        )
+        with pytest.raises(deploy.DeployError):
+            deploy._extract_archive(str(archive_path), destination, _hashes())
+        assert not destination.exists()
+    finally:
+        archive_path.unlink(missing_ok=True)
+
+
+def test_rollback_refuses_any_serve_change_even_when_release_did_not_add_route(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fixture = _rollback_fixture(tmp_path, monkeypatch)
+    record = fixture["record"]
+    runtime = fixture["runtime"]
+    assert isinstance(record, dict)
+    assert isinstance(runtime, dict)
+    record["serve_added_by_release"] = False
+    record["previous_serve_config"] = fixture["managed_route"]
+    conflict = {
+        "Web": {
+            f"{deploy.TAILNET_DOMAIN}:443": {
+                "Handlers": {"/": {"Proxy": "http://127.0.0.1:9999"}}
+            }
+        }
+    }
+    runtime["serve"] = conflict
+    monkeypatch.setattr(deploy, "_run", lambda *_args, **_kwargs: pytest.fail("rollback must not mutate runtime"))
+
+    with pytest.raises(deploy.DeployError, match="Tailscale Serve configuration changed"):
+        deploy.remote_rollback(str(fixture["release_id"]))
+
+    assert runtime["release_id"] == fixture["release_id"]
+    assert runtime["serve"] == conflict
+    assert deploy.UNIT_PATH.read_bytes() == fixture["current_unit"]
+    assert deploy.STATE_ROOT.joinpath(f"{fixture['release_id']}.json").read_bytes() == fixture["record_bytes"]
+
+
+def test_rollback_failure_restores_current_release_and_tailnet_route(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fixture = _rollback_fixture(tmp_path, monkeypatch)
+    runtime = fixture["runtime"]
+    assert isinstance(runtime, dict)
+    restore_calls: list[str | None] = []
+
+    def restore_release(
+        release_path: Path | None,
+        unit_bytes: bytes | None,
+        enabled_state: str,
+        active_state: str,
+        *,
+        restore_service_state: bool,
+    ) -> None:
+        assert restore_service_state is True
+        restore_calls.append(release_path.name if release_path else None)
+        runtime["release_id"] = release_path.name if release_path else None
+        runtime["unit"] = unit_bytes
+        runtime["enabled"] = enabled_state
+        runtime["active"] = active_state
+
+    def fail_after_serve_reset(command: list[str], **_kwargs: object) -> subprocess.CompletedProcess[bytes]:
+        assert command == ["tailscale", "serve", "reset"]
+        runtime["serve"] = {}
+        return subprocess.CompletedProcess(command, 1, b"", b"simulated reset error")
+
+    def restore_route() -> None:
+        runtime["serve"] = fixture["managed_route"]
+
+    monkeypatch.setattr(deploy, "_restore_panel_runtime", restore_release)
+    monkeypatch.setattr(deploy, "_run", fail_after_serve_reset)
+    monkeypatch.setattr(deploy, "_tailscale_serve_enable", restore_route)
+
+    with pytest.raises(deploy.DeployError, match="current release restored and rollback remains retryable"):
+        deploy.remote_rollback(str(fixture["release_id"]))
+
+    assert restore_calls == [fixture["previous_release"].name, fixture["release_id"]]
+    assert runtime["release_id"] == fixture["release_id"]
+    assert runtime["unit"] == fixture["current_unit"]
+    assert runtime["serve"] == fixture["managed_route"]
+    assert deploy.STATE_ROOT.joinpath(f"{fixture['release_id']}.json").read_bytes() == fixture["record_bytes"]

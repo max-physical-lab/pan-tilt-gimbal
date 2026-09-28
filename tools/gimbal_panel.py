@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Oscar-side web panel that proxies its API calls to Lyra over Tailscale."""
+"""Shared gimbal panel server for Oscar preview and Lyra tailnet hosting."""
 
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ from urllib.parse import urlsplit, urlunsplit
 from urllib.request import Request, urlopen
 
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).absolute().parents[1]
 SOURCE_ROOT = ROOT / "src"
 sys.path.insert(0, str(SOURCE_ROOT))
 from gimbalctl.release_identity import runtime_release_identity  # noqa: E402
@@ -39,9 +39,6 @@ def _runtime_identity(component: str) -> dict[str, object]:
     )
 
 
-RUNTIME_IDENTITY = _runtime_identity("local-panel")
-
-
 class Handler(BaseHTTPRequestHandler):
     server_version = "Pan-Tilt GimbalPanel/0.1"
 
@@ -57,7 +54,9 @@ class Handler(BaseHTTPRequestHandler):
             self._bytes(HTTPStatus.OK, "text/html; charset=utf-8", HTML)
             return
         if path == "/api/diagnostics/local-release":
-            identity = getattr(self.server, "runtime_identity", RUNTIME_IDENTITY)
+            identity = getattr(self.server, "runtime_identity", None)
+            if identity is None:
+                identity = _runtime_identity("local-panel")
             self._json(HTTPStatus.OK, {"status": "ok", "release": identity})
             return
         if path.startswith("/api/fan/"):
