@@ -2433,8 +2433,9 @@ def main(argv: list[str] | None = None, *, root: Path | None = None) -> int:
             manifest = load_manifest(args.manifest)
             result = apply_release(root, manifest, args.preflight, args.receipt)
             _print_json(result["receipt"])
-            if result["deployer_stdout"]:
-                print(result["deployer_stdout"], end="")
+            deployer_stdout = result.get("deployer_stdout", "")
+            if deployer_stdout:
+                print(deployer_stdout, end="")
             return 0
         if args.command == "verify":
             manifest = load_manifest(args.manifest)
@@ -2444,8 +2445,9 @@ def main(argv: list[str] | None = None, *, root: Path | None = None) -> int:
         if args.command == "rollback":
             result = rollback_release(args.receipt, root=root)
             _print_json(result["receipt"])
-            if result["deployer_stdout"]:
-                print(result["deployer_stdout"], end="")
+            deployer_stdout = result.get("deployer_stdout", "")
+            if deployer_stdout:
+                print(deployer_stdout, end="")
             return 0
     except ReleaseError as error:
         print(f"Refusing release operation: {error}", file=sys.stderr)

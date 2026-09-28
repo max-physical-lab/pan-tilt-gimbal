@@ -361,6 +361,36 @@ def test_tailnet_panel_apply_requires_full_runtime_receipt_and_creates_rollback_
     assert rolled_back["receipt"]["status"] == "rolled_back"
 
 
+def test_apply_cli_accepts_component_result_without_legacy_deployer_stdout(tmp_path: Path) -> None:
+    receipt = {"status": "success", "component_ids": ["tailnet-panel"]}
+    with (
+        patch.object(release, "load_manifest", return_value={"manifest": "fixture"}),
+        patch.object(release, "apply_release", return_value={"receipt": receipt}) as apply,
+        patch.object(release, "_print_json") as print_json,
+    ):
+        result = release.main(
+            [
+                "apply",
+                "--manifest",
+                str(tmp_path / "manifest.json"),
+                "--preflight",
+                str(tmp_path / "preflight.json"),
+                "--receipt",
+                str(tmp_path / "receipt.json"),
+            ],
+            root=tmp_path,
+        )
+
+    assert result == 0
+    apply.assert_called_once_with(
+        tmp_path.resolve(),
+        {"manifest": "fixture"},
+        tmp_path / "preflight.json",
+        tmp_path / "receipt.json",
+    )
+    print_json.assert_called_once_with(receipt)
+
+
 def test_firmware_builder_reads_static_ast_and_rejects_changed_encoder():
     assert release.firmware_bytes_from_source(VALID_TFT_SOURCE) == b"MG\x01\x01\x01\xaa"
     changed = VALID_TFT_SOURCE.replace(b"encoded.append(FIRMWARE_VERSION)", b"encoded.append(0)")
