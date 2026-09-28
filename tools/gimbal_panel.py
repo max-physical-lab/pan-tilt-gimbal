@@ -37,6 +37,8 @@ DISPLAY_STATUS_PATH = Path("/run/pan-tilt-gimbal-tft-display/status.json")
 DISPLAY_FRAME_PATH = Path("/run/pan-tilt-gimbal-tft-display/frame.png")
 DISPLAY_FRAME_MAX_AGE_SECONDS = 5.0
 DISPLAY_FRAME_MAX_BYTES = 512 * 1024
+DISPLAY_MIRROR_READ_ATTEMPTS = 3
+DISPLAY_MIRROR_RETRY_DELAY_SECONDS = 0.002
 CAMERA_UNIT = "pan-tilt-gimbal-camera.service"
 CAMERA_UNIT_PATH = Path("/etc/systemd/system") / CAMERA_UNIT
 CAMERA_CONFIG_PATH = Path("/etc/pan-tilt-gimbal/mediamtx-camera.yml")
@@ -236,7 +238,7 @@ def load_display_mirror(
     now_monotonic_ns: int | None = None,
 ) -> tuple[bytes, dict[str, str]]:
     """Read a matching, recent renderer-output preview without TFT device access."""
-    for _attempt in range(3):
+    for attempt in range(DISPLAY_MIRROR_READ_ATTEMPTS):
         try:
             status = json.loads(_read_regular_file(status_path, 256 * 1024))
             display = status.get("display") if isinstance(status, dict) else None
@@ -271,6 +273,8 @@ def load_display_mirror(
                 or struct.unpack(">II", image[16:24]) != (240, 320)
                 or hashlib.sha256(image).hexdigest() != expected_hash
             ):
+                if attempt + 1 < DISPLAY_MIRROR_READ_ATTEMPTS:
+                    time.sleep(DISPLAY_MIRROR_RETRY_DELAY_SECONDS)
                 continue
             confirmed = json.loads(_read_regular_file(status_path, 256 * 1024))
             confirmed_display = confirmed.get("display") if isinstance(confirmed, dict) else None
@@ -287,6 +291,8 @@ def load_display_mirror(
                 if confirmed_frame_time.tzinfo is None or confirmed_heartbeat_time.tzinfo is None:
                     raise ValueError("TFT mirror timestamp has no timezone")
             else:
+                if attempt + 1 < DISPLAY_MIRROR_READ_ATTEMPTS:
+                    time.sleep(DISPLAY_MIRROR_RETRY_DELAY_SECONDS)
                 continue
             if (
                 isinstance(confirmed_mirror, dict)
@@ -304,6 +310,8 @@ def load_display_mirror(
                     "source": source,
                     "release_id": confirmed_release_id if isinstance(confirmed_release_id, str) else "unknown",
                 }
+            if attempt + 1 < DISPLAY_MIRROR_READ_ATTEMPTS:
+                time.sleep(DISPLAY_MIRROR_RETRY_DELAY_SECONDS)
         except (OSError, ValueError, TypeError, json.JSONDecodeError):
             break
     raise RuntimeError("螢幕影像尚未就緒或同步中")
