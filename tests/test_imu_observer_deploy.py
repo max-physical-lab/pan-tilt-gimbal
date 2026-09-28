@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import io
+import json
 import os
 from pathlib import Path
 import tarfile
@@ -51,6 +52,90 @@ def test_sensor_preflight_rejects_stale_or_missing_samples(monkeypatch: pytest.M
     }
     assert not deploy._sensor_is_fresh_at_52hz(stale)
     assert not deploy._sensor_is_fresh_at_52hz({"state": "stopped"})
+
+
+def test_sensor_gap_gate_requires_zero_hardware_gap_estimates_and_sse_intervals() -> None:
+    assert deploy._sensor_gap_estimates_are_zero(
+        {"gyro_gap_estimate": 0, "accel_gap_estimate": 0},
+        {"gyro_gap_estimate": 0, "accel_gap_estimate": 0},
+    )
+    assert not deploy._sensor_gap_estimates_are_zero(
+        {"gyro_gap_estimate": 1, "accel_gap_estimate": 0},
+        {"gyro_gap_estimate": 0, "accel_gap_estimate": 0},
+    )
+    assert not deploy._sensor_gap_estimates_are_zero(
+        {"gyro_gap_estimate": 0},
+        {"gyro_gap_estimate": 0, "accel_gap_estimate": 0},
+    )
+    assert not deploy._sensor_gap_estimates_are_zero(
+        {"gyro_gap_estimate": True, "accel_gap_estimate": 0},
+        {"gyro_gap_estimate": 0, "accel_gap_estimate": 0},
+    )
+    assert not deploy._sensor_gap_estimates_are_zero(
+        {"gyro_gap_estimate": 0, "accel_gap_estimate": 0.0},
+        {"gyro_gap_estimate": 0, "accel_gap_estimate": 0},
+    )
+
+
+def test_capture_idle_gate_accepts_acknowledged_terminal_request_but_not_pending_or_open_capture(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    request_path = tmp_path / "request.json"
+    status_path = tmp_path / "status.json"
+    monkeypatch.setattr(deploy, "CAPTURE_REQUEST_PATH", request_path)
+    monkeypatch.setattr(deploy, "CAPTURE_STATUS_PATH", status_path)
+    request_id = "e17dbaf5-b5bc-46a2-bb95-806e862eaa31"
+    request_path.write_text(json.dumps({"request_id": request_id, "action": "stop"}), encoding="utf-8")
+    status_path.write_text(json.dumps({
+        "request_id": request_id,
+        "state": "complete",
+        "ended_at_utc": "2026-09-28T06:00:00Z",
+    }), encoding="utf-8")
+    assert deploy._capture_is_idle()
+
+    status_path.write_text(json.dumps({
+        "request_id": request_id,
+        "state": "waiting_for_api_status",
+    }), encoding="utf-8")
+    assert not deploy._capture_is_idle()
+
+    status_path.write_text(json.dumps({
+        "request_id": request_id,
+        "state": "error",
+        "run_id": "active-run",
+        "path": "/captures/active-run/imu.jsonl",
+    }), encoding="utf-8")
+    assert not deploy._capture_is_idle()
+
+
+def test_observer_policy_rejects_unrestricted_device_access() -> None:
+    policy = {
+        "User": "chenliangyu",
+        "Group": "chenliangyu",
+        "SupplementaryGroups": "i2c",
+        "DevicePolicy": "closed",
+        "DeviceAllow": "/dev/i2c-1 rw",
+        "NoNewPrivileges": "yes",
+        "ProtectSystem": "strict",
+        "WorkingDirectory": "/opt/pan-tilt-gimbal-imu-observer/current",
+    }
+    assert deploy._observer_runtime_policy_is_expected(policy)
+    policy["DevicePolicy"] = "auto"
+    assert not deploy._observer_runtime_policy_is_expected(policy)
+
+
+def test_release_tree_access_check_runs_as_the_service_account(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    root = tmp_path / "release"
+    root.mkdir()
+    for relative in (*deploy.ARTIFACT_PATHS, "runtime-artifacts.json", "release.env"):
+        path = root.joinpath(*relative.split("/"))
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"readable")
+    monkeypatch.setattr(deploy, "_run", lambda *_args, **_kwargs: __import__("subprocess").CompletedProcess([], 0))
+
+    assert deploy._release_tree_accessible_by_service(root, "chenliangyu")
+    assert not deploy._release_tree_accessible_by_service(root, "root")
 
 
 def test_i2c_owner_check_fails_closed_when_proc_cannot_be_read(monkeypatch: pytest.MonkeyPatch) -> None:

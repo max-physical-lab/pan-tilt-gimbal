@@ -38,6 +38,7 @@ def test_approved_imu_observer_release_wrapper_hash_matches_repository_source() 
 
 def test_imu_observer_release_gate_matches_all_adapter_runtime_checks() -> None:
     assert release.IMU_OBSERVER_RUNTIME_CHECKS == imu_observer_deploy.RUNTIME_CHECKS
+    assert release.IMU_OBSERVER_PREFLIGHT_CHECKS == imu_observer_deploy.PREFLIGHT_CHECKS
 
 
 VALID_TFT_SOURCE = b"""\

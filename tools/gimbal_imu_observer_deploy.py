@@ -91,6 +91,9 @@ PREFLIGHT_CHECKS = frozenset(
         "motor_api_healthy",
         "motor_power_state_readable",
         "no_active_imu_capture",
+        "experiment_runtime_is_idle",
+        "observer_runtime_policy_is_expected",
+        "release_tree_accessible_by_service",
         "release_root_and_current_managed",
         "dropin_is_absent_or_managed",
         "stream_port_free_or_owned_by_observer",
@@ -110,6 +113,7 @@ RUNTIME_CHECKS = frozenset(
         "gyro_sample_rate_is_52hz",
         "accel_sample_rate_is_52hz",
         "sensor_gap_within_one_period_tolerance",
+        "sensor_gap_estimates_are_zero",
         "gyro_sse_stream_is_52hz",
         "accel_sse_stream_is_52hz",
         "gyro_sse_arrival_is_52hz",
@@ -117,7 +121,8 @@ RUNTIME_CHECKS = frozenset(
         "sse_stream_has_no_drops",
         "stream_listener_is_loopback_only",
         "i2c_device_owned_only_by_observer",
-        "no_active_imu_capture",
+        "observer_runtime_policy_is_expected",
+        "release_tree_accessible_by_service",
         "other_service_processes_unchanged",
         "motor_power_state_unchanged",
     }
@@ -187,7 +192,12 @@ def _command_text(args: list[str], *, timeout: float = 10.0, required: bool = Tr
 
 
 def _unit_properties(unit: str) -> dict[str, str]:
-    result = _run(["systemctl", "show", unit, "-p", "LoadState", "-p", "ActiveState", "-p", "MainPID", "-p", "UnitFileState", "-p", "ExecStart"])
+    properties = (
+        "LoadState", "ActiveState", "MainPID", "UnitFileState", "ExecStart",
+        "User", "Group", "SupplementaryGroups", "DevicePolicy", "DeviceAllow",
+        "NoNewPrivileges", "ProtectSystem", "WorkingDirectory",
+    )
+    result = _run(["systemctl", "show", unit, *(part for name in properties for part in ("-p", name))])
     if result.returncode:
         return {"LoadState": "not-found", "ActiveState": "inactive", "MainPID": "0", "UnitFileState": "not-found", "ExecStart": ""}
     values: dict[str, str] = {}
@@ -225,6 +235,62 @@ def _api_motor_power_state() -> Any:
     gimbal = payload.get("gimbal")
     motor_power = gimbal.get("motor_power") if isinstance(gimbal, dict) else None
     return motor_power.get("enabled") if isinstance(motor_power, dict) else None
+
+
+def _experiment_runtime_state(api: dict[str, Any]) -> str | None:
+    gimbal = api.get("gimbal")
+    experiment = gimbal.get("experiment") if isinstance(gimbal, dict) else None
+    state = experiment.get("state") if isinstance(experiment, dict) else None
+    return state if isinstance(state, str) else None
+
+
+def _experiment_runtime_is_idle(api: dict[str, Any]) -> bool:
+    # A capture can only be requested by an active experiment owner. Fail
+    # closed when the API state is missing or unknown.
+    return _experiment_runtime_state(api) in {"idle", "completed", "cancelled", "failed"}
+
+
+def _observer_runtime_policy_is_expected(observer: dict[str, str]) -> bool:
+    device_allow = observer.get("DeviceAllow", "").split()
+    device_path_allowed = False
+    for index, token in enumerate(device_allow):
+        if token == "/dev/i2c-1" and "rw" in device_allow[index + 1:]:
+            device_path_allowed = True
+            break
+    return (
+        observer.get("User") == "chenliangyu"
+        and observer.get("Group") == "chenliangyu"
+        and "i2c" in observer.get("SupplementaryGroups", "").split()
+        and observer.get("DevicePolicy") == "closed"
+        and device_path_allowed
+        and observer.get("NoNewPrivileges") == "yes"
+        and observer.get("ProtectSystem") == "strict"
+        and observer.get("WorkingDirectory") in {
+            "/home/chenliangyu/pan-tilt-gimbal/current",
+            "/opt/pan-tilt-gimbal-imu-observer/current",
+        }
+    )
+
+
+def _run_as_observer_user(user: str, flag: str, path: Path) -> bool:
+    if user != "chenliangyu" or flag not in {"-r", "-x"}:
+        return False
+    result = _run(["runuser", "--user", user, "--", "test", flag, str(path)], timeout=3.0)
+    return result.returncode == 0
+
+
+def _release_tree_accessible_by_service(root: Path, user: str) -> bool:
+    """Check real DAC access as the systemd account, including ancestors."""
+    if user != "chenliangyu" or root.is_symlink() or not root.is_dir():
+        return False
+    directories = [Path("/opt"), RELEASE_ROOT, RELEASES_ROOT, root]
+    directories.extend(path for path in root.rglob("*") if path.is_dir())
+    files = [root.joinpath(*PurePosixPath(path).parts) for path in ARTIFACT_PATHS]
+    files.extend((root / "runtime-artifacts.json", root / "release.env"))
+    return (
+        all(_run_as_observer_user(user, "-x", directory) for directory in directories)
+        and all(_run_as_observer_user(user, "-r", path) for path in files)
+    )
 
 
 def _sensor_status() -> dict[str, Any]:
@@ -290,15 +356,41 @@ def _i2c_device_owners() -> set[int] | None:
 
 
 def _capture_is_idle() -> bool:
-    if CAPTURE_REQUEST_PATH.exists() or CAPTURE_REQUEST_PATH.is_symlink():
+    try:
+        request = json.loads(CAPTURE_REQUEST_PATH.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        request = None
+    except (OSError, json.JSONDecodeError):
+        return False
+    if request is not None and (
+        not isinstance(request, dict)
+        or not isinstance(request.get("request_id"), str)
+        or request.get("action") not in {"start", "stop"}
+    ):
         return False
     try:
         status = json.loads(CAPTURE_STATUS_PATH.read_text(encoding="utf-8"))
     except FileNotFoundError:
-        return True
+        return request is None
     except (OSError, json.JSONDecodeError):
         return False
-    return isinstance(status, dict) and status.get("state") not in {"starting", "capturing", "finalizing"}
+    if not isinstance(status, dict):
+        return False
+    state = status.get("state")
+    if state in {"starting", "capturing", "finalizing", "waiting_for_api_status"}:
+        return False
+    if request is not None and status.get("request_id") != request.get("request_id"):
+        return False
+    if state in {"complete", "interrupted", "orphaned"}:
+        return True
+    if state == "error":
+        # A rejected second request can report an error while an earlier
+        # capture still owns an open file. Such a status has no end marker.
+        return (
+            isinstance(status.get("ended_at_utc"), str)
+            or (status.get("run_id") is None and status.get("path") is None)
+        )
+    return request is None and state is None
 
 
 def _current_target() -> Path | None:
@@ -359,7 +451,15 @@ def _base_preflight(release_id: str) -> tuple[dict[str, bool], dict[str, Any]]:
     i2c_owners = _i2c_device_owners()
     listener_ok, listener_state = _stream_listener_state(observer_pid)
     api = _http_json(API_STATUS_URL)
-    motor_power_enabled = _api_motor_power_state()
+    gimbal = api.get("gimbal")
+    motor_power = gimbal.get("motor_power") if isinstance(gimbal, dict) else None
+    motor_power_enabled = motor_power.get("enabled") if isinstance(motor_power, dict) else None
+    experiment_state = _experiment_runtime_state(api)
+    observer_policy_ok = _observer_runtime_policy_is_expected(observer)
+    tree_accessible = target is None or _release_tree_accessible_by_service(
+        target,
+        observer.get("User", ""),
+    )
     target_release = RELEASES_ROOT / release_id
     checks = {
         "host_is_lyra": host == "lyra" and TAILSCALE_IPV4 in tailscale_ip,
@@ -373,6 +473,9 @@ def _base_preflight(release_id: str) -> tuple[dict[str, bool], dict[str, Any]]:
         "motor_api_healthy": api.get("status") == "ok",
         "motor_power_state_readable": isinstance(motor_power_enabled, bool),
         "no_active_imu_capture": _capture_is_idle(),
+        "experiment_runtime_is_idle": _experiment_runtime_is_idle(api),
+        "observer_runtime_policy_is_expected": observer_policy_ok,
+        "release_tree_accessible_by_service": tree_accessible,
         "release_root_and_current_managed": managed_current,
         "dropin_is_absent_or_managed": managed_dropin and not DROPIN_PATH.is_symlink(),
         "stream_port_free_or_owned_by_observer": listener_ok,
@@ -389,6 +492,7 @@ def _base_preflight(release_id: str) -> tuple[dict[str, bool], dict[str, Any]]:
         "i2c_device_owners": sorted(i2c_owners) if i2c_owners is not None else None,
         "preserved_services": _service_snapshot(),
         "motor_power_enabled": motor_power_enabled,
+        "experiment_runtime_state": experiment_state,
         "capture_idle": checks["no_active_imu_capture"],
     }
     return checks, state
@@ -496,6 +600,23 @@ def _make_release_tree_traversable(root: Path) -> None:
         directory.chmod(0o755)
 
 
+def _active_dropin_matches_release(current: Path) -> bool:
+    """Verify the active managed unit drop-in is byte-identical to its release."""
+    dropin = current / "deploy" / "pan-tilt-gimbal-imu-observer-release.conf"
+    try:
+        content = dropin.read_bytes()
+        manifest = json.loads((current / "runtime-artifacts.json").read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return False
+    artifacts = manifest.get("artifacts") if isinstance(manifest, dict) else None
+    expected_digest = artifacts.get(str(dropin.resolve())) if isinstance(artifacts, dict) else None
+    return (
+        isinstance(expected_digest, str)
+        and SHA256_RE.fullmatch(expected_digest) is not None
+        and hashlib.sha256(content).hexdigest() == expected_digest
+    )
+
+
 def _atomic_current(release_id: str | None) -> None:
     if release_id is None:
         try:
@@ -537,6 +658,8 @@ def _probe_sse_rates() -> dict[str, Any]:
     accel_arrivals: list[float] = []
     sequences: list[int] = []
     dropped = 0
+    gyro_gap_estimate: int | None = None
+    accel_gap_estimate: int | None = None
     try:
         connection.request("GET", "/stream", headers={"Accept": "text/event-stream"})
         response = connection.getresponse()
@@ -548,6 +671,10 @@ def _probe_sse_rates() -> dict[str, Any]:
                 "accel_arrival_rate_hz": None,
                 "sequences_contiguous": False,
                 "dropped": None,
+                "gyro_gap_estimate": None,
+                "accel_gap_estimate": None,
+                "gyro_max_gap_seconds": None,
+                "accel_max_gap_seconds": None,
             }
         deadline = time.monotonic() + SSE_PROBE_TIMEOUT_SECONDS
         while time.monotonic() < deadline and (
@@ -570,6 +697,12 @@ def _probe_sse_rates() -> dict[str, Any]:
                 sequences.append(sequence)
             if isinstance(event.get("dropped_before"), int):
                 dropped = max(dropped, event["dropped_before"])
+            event_gyro_gap = event.get("gyro_gap_estimate")
+            event_accel_gap = event.get("accel_gap_estimate")
+            if isinstance(event_gyro_gap, int) and not isinstance(event_gyro_gap, bool):
+                gyro_gap_estimate = max(gyro_gap_estimate or 0, event_gyro_gap)
+            if isinstance(event_accel_gap, int) and not isinstance(event_accel_gap, bool):
+                accel_gap_estimate = max(accel_gap_estimate or 0, event_accel_gap)
             received_at = time.monotonic()
             gyro_at = event.get("gyro_monotonic")
             accel_at = event.get("accel_monotonic")
@@ -582,6 +715,9 @@ def _probe_sse_rates() -> dict[str, Any]:
         def rate(values: list[float]) -> float | None:
             span = values[-1] - values[0] if len(values) > 1 else 0.0
             return round((len(values) - 1) / span, 2) if span > 0 else None
+        def max_gap(values: list[float]) -> float | None:
+            intervals = [values[index] - values[index - 1] for index in range(1, len(values))]
+            return round(max(intervals), 6) if intervals else None
         return {
             "gyro_rate_hz": rate(gyro_times),
             "accel_rate_hz": rate(accel_times),
@@ -593,6 +729,10 @@ def _probe_sse_rates() -> dict[str, Any]:
                 sequences[index] == sequences[index - 1] + 1 for index in range(1, len(sequences))
             ),
             "dropped": dropped,
+            "gyro_gap_estimate": gyro_gap_estimate,
+            "accel_gap_estimate": accel_gap_estimate,
+            "gyro_max_gap_seconds": max_gap(gyro_times),
+            "accel_max_gap_seconds": max_gap(accel_times),
         }
     except (OSError, TimeoutError, json.JSONDecodeError):
         return {
@@ -602,9 +742,27 @@ def _probe_sse_rates() -> dict[str, Any]:
             "accel_arrival_rate_hz": None,
             "sequences_contiguous": False,
             "dropped": None,
+            "gyro_gap_estimate": None,
+            "accel_gap_estimate": None,
+            "gyro_max_gap_seconds": None,
+            "accel_max_gap_seconds": None,
         }
     finally:
         connection.close()
+
+
+def _sensor_gap_estimates_are_zero(
+    stream_health: dict[str, Any],
+    sse_probe: dict[str, Any],
+) -> bool:
+    """Require timing-derived sensor gap counters to be present and zero."""
+    return all(
+        isinstance(source.get(channel), int)
+        and not isinstance(source.get(channel), bool)
+        and source.get(channel) == 0
+        for source in (stream_health, sse_probe)
+        for channel in ("gyro_gap_estimate", "accel_gap_estimate")
+    )
 
 
 def _runtime_checks(
@@ -646,6 +804,7 @@ def _runtime_checks(
     metrics = latest.get("metrics") if isinstance(latest.get("metrics"), dict) else {}
     gyro_max_gap = metrics.get("gyro_max_sample_gap_seconds")
     accel_max_gap = metrics.get("accel_max_sample_gap_seconds")
+    sensor_gap_estimates_zero = _sensor_gap_estimates_are_zero(stream_health, sse)
     checks = {
         "service_active": observer.get("ActiveState") == "active",
         "service_enabled": observer.get("UnitFileState") == "enabled",
@@ -660,7 +819,12 @@ def _runtime_checks(
             and isinstance(accel_max_gap, (int, float))
             and 0 < gyro_max_gap <= MAX_ALLOWED_SAMPLE_GAP_SECONDS
             and 0 < accel_max_gap <= MAX_ALLOWED_SAMPLE_GAP_SECONDS
+            and isinstance(sse.get("gyro_max_gap_seconds"), (int, float))
+            and 0 < sse["gyro_max_gap_seconds"] <= MAX_ALLOWED_SAMPLE_GAP_SECONDS
+            and isinstance(sse.get("accel_max_gap_seconds"), (int, float))
+            and 0 < sse["accel_max_gap_seconds"] <= MAX_ALLOWED_SAMPLE_GAP_SECONDS
         ),
+        "sensor_gap_estimates_are_zero": sensor_gap_estimates_zero,
         "gyro_sse_stream_is_52hz": sse.get("gyro_rate_hz") is not None and MIN_SAMPLE_RATE_HZ <= sse["gyro_rate_hz"] <= MAX_SAMPLE_RATE_HZ and sse.get("gyro_samples", 0) >= MIN_SSE_SAMPLES_PER_CHANNEL,
         "accel_sse_stream_is_52hz": sse.get("accel_rate_hz") is not None and MIN_SAMPLE_RATE_HZ <= sse["accel_rate_hz"] <= MAX_SAMPLE_RATE_HZ and sse.get("accel_samples", 0) >= MIN_SSE_SAMPLES_PER_CHANNEL,
         "gyro_sse_arrival_is_52hz": sse.get("gyro_arrival_rate_hz") is not None and MIN_SAMPLE_RATE_HZ <= sse["gyro_arrival_rate_hz"] <= MAX_SAMPLE_RATE_HZ,
@@ -670,7 +834,11 @@ def _runtime_checks(
         "i2c_device_owned_only_by_observer": (
             main_pid.isdecimal() and i2c_owners == {int(main_pid)}
         ),
-        "no_active_imu_capture": _capture_is_idle(),
+        "observer_runtime_policy_is_expected": _observer_runtime_policy_is_expected(observer),
+        "release_tree_accessible_by_service": (
+            current is not None
+            and _release_tree_accessible_by_service(current, observer.get("User", ""))
+        ),
         "other_service_processes_unchanged": preserved_before is not None and preserved_after == preserved_before,
         "motor_power_state_unchanged": isinstance(motor_power_before, bool) and motor_power_after == motor_power_before,
     }
@@ -730,6 +898,16 @@ def _restore_runtime(previous_id: str | None, previous_dropin: bytes | None) -> 
     result = _run(["systemctl", "restart", OBSERVER_UNIT], timeout=35.0)
     if result.returncode:
         raise DeployError("previous IMU observer could not be restarted during recovery")
+    deadline = time.monotonic() + HEALTH_TIMEOUT_SECONDS
+    while time.monotonic() < deadline:
+        restored = _unit_properties(OBSERVER_UNIT)
+        status = _sensor_status()
+        identity = status.get("runtime_release") if isinstance(status.get("runtime_release"), dict) else {}
+        identity_matches = previous_id is None or identity.get("release_id") == previous_id
+        if restored.get("ActiveState") == "active" and identity_matches and _sensor_is_fresh_at_52hz(status):
+            return
+        time.sleep(HEALTH_POLL_SECONDS)
+    raise DeployError("previous IMU observer restart returned but 52 Hz sampling did not recover")
 
 
 def remote_apply(rid: str, commit: str, hashes: dict[str, str], archive_path: str) -> dict[str, Any]:
@@ -791,6 +969,8 @@ def remote_apply(rid: str, commit: str, hashes: dict[str, str], archive_path: st
             # after each directory is traversable by the service account, or
             # systemd fails at WorkingDirectory= with EACCES.
             _make_release_tree_traversable(staging)
+            if not _release_tree_accessible_by_service(staging, "chenliangyu"):
+                raise DeployError("staged observer release is not readable by the systemd account")
             if release_path.exists() or release_path.is_symlink():
                 raise DeployError("observer release destination appeared during apply")
             os.replace(staging, release_path)
@@ -802,6 +982,13 @@ def remote_apply(rid: str, commit: str, hashes: dict[str, str], archive_path: st
         dropin_content = artifacts["deploy/pan-tilt-gimbal-imu-observer-release.conf"]
         if DROPIN_MARKER not in dropin_content:
             raise DeployError("release drop-in lacks the reviewed ownership marker")
+        # Capture requests require an active experiment owner. Recheck after
+        # staging and immediately before switching the observer. The API does
+        # not share this deployer's lock, so a narrow check-to-restart race
+        # remains until an API-side maintenance lease is implemented.
+        live_api = _http_json(API_STATUS_URL)
+        if not _capture_is_idle() or not _experiment_runtime_is_idle(live_api):
+            raise DeployError("an IMU capture or experiment became active while the release was staged")
         activation_started = True
         _atomic_current(rid)
         _write_atomic(DROPIN_PATH, dropin_content)
@@ -887,7 +1074,14 @@ def remote_rollback(rid: str, backup_path: str) -> dict[str, Any]:
         current = _current_target()
         if current is None or current.name != rid:
             raise DeployError("active observer release does not match the requested rollback")
-        if DROPIN_PATH.is_symlink() or not DROPIN_PATH.is_file() or DROPIN_MARKER not in DROPIN_PATH.read_bytes():
+        active_dropin = current / "deploy" / "pan-tilt-gimbal-imu-observer-release.conf"
+        if (
+            DROPIN_PATH.is_symlink()
+            or not DROPIN_PATH.is_file()
+            or DROPIN_MARKER not in DROPIN_PATH.read_bytes()
+            or not _active_dropin_matches_release(current)
+            or DROPIN_PATH.read_bytes() != active_dropin.read_bytes()
+        ):
             raise DeployError("managed observer drop-in changed; refusing rollback")
         previous_id = record.get("previous_release_id")
         if previous_id is not None and not isinstance(previous_id, str):
