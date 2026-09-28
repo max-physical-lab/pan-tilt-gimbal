@@ -29,7 +29,7 @@ class ScreenLayout:
 
     @property
     def system(self) -> Rect:
-        return Rect(self.margin, 183, self.width - 2 * self.margin, 129)
+        return Rect(self.margin, 183, self.width - 2 * self.margin, 118)
 
     @property
     def footer(self) -> Rect:
@@ -39,7 +39,7 @@ class ScreenLayout:
     def charts(self) -> tuple[Rect, Rect, Rect, Rect]:
         chart_x = self.margin + 46
         chart_width = self.width - self.margin - chart_x
-        return tuple(Rect(chart_x, y, chart_width, 22) for y in (187, 216, 245, 274))  # type: ignore[return-value]
+        return tuple(Rect(chart_x, y, chart_width, 22) for y in (195, 222, 249, 276))  # type: ignore[return-value]
 
 
 DEFAULT_LAYOUT = ScreenLayout()

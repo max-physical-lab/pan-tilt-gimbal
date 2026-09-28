@@ -82,6 +82,7 @@ FONT_5X7: dict[str, tuple[str, ...]] = {
     "/": ("00001", "00010", "00010", "00100", "01000", "01000", "10000"),
     "%": ("11001", "11010", "00100", "01000", "10110", "00110", "00000"),
     "?": ("01110", "10001", "00001", "00010", "00100", "00000", "00100"),
+    "!": ("00100", "00100", "00100", "00100", "00100", "00000", "00100"),
 }
 
 
@@ -212,3 +213,8 @@ class Canvas:
 
     def rule(self, y: int, color: Color = (41, 54, 76)) -> None:
         self.rectangle(8, y, self.width - 16, 1, color)
+
+    def take_damage(self) -> tuple[Rect, ...]:
+        damage = tuple(self.damage)
+        self.damage.clear()
+        return damage

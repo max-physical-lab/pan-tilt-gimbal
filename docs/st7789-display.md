@@ -99,8 +99,11 @@ renderer／背光、還原舊 `config.txt` 和 `cmdline.txt`，再啟動舊 rend
 
 ## 即時狀態畫面
 
-`pan-tilt-gimbal-tft-display.service` 是常駐的一秒更新服務。它只寫入螢幕 framebuffer，不開
-CAN、I²C，也不操作 GPIO。畫面資料分別讀取：
+`pan-tilt-gimbal-tft-display.service` 是常駐顯示服務，約每 100ms 合成一次控制區、最多
+每 100ms 更新姿態區、每秒重畫系統歷史區。它只讀取現有服務與 Pi 主機指標，只寫入
+與 `spi0.0` 綁定的 240×320 framebuffer；不開 CAN、不直接讀 I²C，也不操作 GPIO。
+資料來源、姿態算法、刷新節奏與畫面鏡像界線見 [`display-pipeline.md`](./display-pipeline.md)。
+畫面資料分別讀取：
 
 - 馬達電源、CAN 傳輸、兩軸多圈 encoder 角度、單圈絕對 encoder 值與圈數，以及
   驅動器回報的 hold/free：從既有 gimbal API 讀取。角度是馬達 encoder 座標，不保證
@@ -115,14 +118,11 @@ CAN、I²C，也不操作 GPIO。畫面資料分別讀取：
 - Pi CPU 使用率以 `/proc/stat` 前後差值計算；溫度、RAM、load average 和 uptime
   取自 Pi 本機。load average 是系統平均負載，與 CPU 使用百分比分開呈現。
 
-IMU 的畫面數值限於「相對靜止參考的傾斜角速度、重力方向變化峰值、加速度大小
-偏差」。傾斜角速度先扣除靜止參考，再移除沿重力方向的陀螺分量，藉此抑制 Pan
-水平旋轉造成的主要 yaw 分量；畫面以 `TILT REL* PAN~VERT` 標示這項幾何近似，分類也使用
-這個補償後指標與重力方向峰值，避免只看
-陀螺原始值或視窗平均而漏掉往復傾斜。靜止參考要求 Pan、Tilt 兩軸的速度及 encoder
-計數都穩定。這仰賴 Pan 軸近似垂直於重力。它不是絕對姿態或完整
-底座運動估計：LSM6DS3 沒有絕對航向基準，重力方向不能觀察 yaw，而加速度計也無法
-單靠自身分辨重力與線性加速度。
+畫面姿態是相對靜止參考的 Roll／Pitch，不是絕對航向或完整底座運動估計。陀螺儀追蹤
+短期變化，加速度計在重力大小與時間品質合格時修正長期漂移。只有提供經實機驗證的
+Pan 方向設定後，才會扣除 Pan 旋轉分量；預設不假定方向，Pan 正在移動但補償未驗證時
+明確降級。Pan 靜止時不需要方向補償。LSM6DS3 沒有磁力計，且加速度計無法單靠自身
+分辨重力與線性加速度，因此劇烈加速期間姿態可信度會降低。
 
 gimbal 快照超過 2.5 秒、IMU 狀態或樣本超過 2.5 秒、fan 狀態超過 3 秒時，對應值
 會顯示為不可用，不沿用舊數字。Pi 健康 API 超過 10 秒不會顯示為目前健康狀態。
@@ -146,8 +146,10 @@ framebuffer，最後重新啟動 renderer 並確認它繼續更新。PPM 仍只�
 `rollback --receipt <收據檔>`。此發布只更新 TFT renderer，確認新的 240×320 畫面持續產生後才算完成；
 只重啟 `pan-tilt-gimbal-tft-display.service`，不改 overlay、不重開機，也不重啟馬達、IMU、風扇或網頁服務。
 
-renderer 在每次寫入 framebuffer 後，會把同一份 RGB 像素原子更新為
+renderer 寫入 framebuffer 後，會把同一份 RGB 畫布原子更新為
 `/run/pan-tilt-gimbal-tft-display/frame.png`，並在同目錄 `status.json` 登記序號、時間與 SHA-256。
-這是暫存於記憶體的唯讀鏡像，不增加 SD 卡寫入，也不由網頁自行重畫。Lyra 面板以
-`GET /api/display/frame` 讀取通過雜湊與新鮮度檢查的畫格，每秒同步一次；畫面停止更新時，
-面板保留最後一張並標示中斷，不把舊畫面冒充即時畫面。網頁服務不開啟 `/dev/fb0`，也不取得 TFT 裝置權限。
+這是 renderer 輸出的唯讀預覽，不是 framebuffer 回讀，更不是 LCD 光學量測；它不增加
+SD 卡寫入，也不由網頁自行重畫。Lyra 面板以 `GET /api/display/frame` 讀取通過雜湊與
+新鮮度檢查的畫格，每 250ms 條件檢查，未變的畫面只傳回 304；renderer 每秒更新心跳。
+若顯示服務停止更新，服務端拒絕提供過期畫格，面板保留最後一張並標示中斷。網頁服務
+不開啟 `/dev/fb0`，也不取得 TFT 裝置權限。

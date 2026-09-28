@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+from dataclasses import dataclass
 import fcntl
 import hashlib
 import json
@@ -26,6 +27,12 @@ from typing import Any
 from urllib.request import Request, urlopen
 
 from gimbalctl.display.canvas import Canvas
+from gimbalctl.display.attitude import RelativeAttitudeEstimator
+from gimbalctl.display.history import HistoryBuffer
+from gimbalctl.display.layout import ScreenLayout
+from gimbalctl.display.runtime import DisplayCompositor, default_snapshot
+from gimbalctl.display.sources import ImuSseClient, PanRateTracker
+from gimbalctl.display.widgets import draw_dashboard
 
 LOG = logging.getLogger("gimbal_tft_display")
 CPU_THERMAL_TYPES = {"cpu-thermal", "cpu_thermal"}
@@ -45,9 +52,22 @@ RULE = (41, 54, 76)
 GIMBAL_URL = "http://100.99.30.38:8765/api/status"
 FAN_URL = "http://100.99.30.38:8766/api/fan/status"
 IMU_STATUS_PATH = Path("/run/pan-tilt-gimbal-imu-observer/status.json")
+IMU_STREAM_URL = "http://127.0.0.1:8767/stream"
 DISPLAY_STATUS_PATH = Path("/run/pan-tilt-gimbal-tft-display/status.json")
 DISPLAY_FRAME_PATH = Path("/run/pan-tilt-gimbal-tft-display/frame.png")
 SOURCE_MAX_AGE_SECONDS = 2.5
+DISPLAY_PACKAGE_MODULES = (
+    ("gimbalctl", "src/gimbalctl/__init__.py"),
+    ("gimbalctl.display", "src/gimbalctl/display/__init__.py"),
+    ("gimbalctl.display.attitude", "src/gimbalctl/display/attitude.py"),
+    ("gimbalctl.display.canvas", "src/gimbalctl/display/canvas.py"),
+    ("gimbalctl.display.history", "src/gimbalctl/display/history.py"),
+    ("gimbalctl.display.layout", "src/gimbalctl/display/layout.py"),
+    ("gimbalctl.display.model", "src/gimbalctl/display/model.py"),
+    ("gimbalctl.display.runtime", "src/gimbalctl/display/runtime.py"),
+    ("gimbalctl.display.sources", "src/gimbalctl/display/sources.py"),
+    ("gimbalctl.display.widgets", "src/gimbalctl/display/widgets.py"),
+)
 
 # The generic ST7789 init sequence used by Adafruit's 240x320 driver.
 # The display board is identified as ST7789, 240x320, 4-line SPI.
@@ -110,165 +130,17 @@ def _axis_data(snapshot: dict[str, Any], node_id: int) -> dict[str, Any] | None:
 
 
 def draw_status_frame(snapshot: dict[str, Any], width: int = WIDTH, height: int = HEIGHT) -> bytearray:
-    """Compose a dense portrait screen from normalized read-only telemetry."""
+    """Compose one display frame from normalized, read-only telemetry."""
     if width <= 0 or height <= 0:
         raise ValueError("frame dimensions must be positive")
     canvas = Canvas(width, height)
-    clock = str(snapshot.get("clock", datetime.now().strftime("%H:%M:%S")))[:8]
-    canvas.rectangle(0, 0, width, 24, PANEL)
-    canvas.text(8, 4, "Pan-Tilt Gimbal", ACCENT, scale=2)
-    canvas.text(74, 7, "LIVE", SECONDARY)
-    canvas.text(width - 58, 7, clock, FOREGROUND)
-    canvas.rule(23)
-
-    power = snapshot.get("motor_power")
-    can_state = snapshot.get("can_state")
-    fan_mode = snapshot.get("fan_mode")
-    fan_driver = snapshot.get("fan_driver")
-    fan_duty = snapshot.get("fan_duty_percent")
-    fan_failsafe = snapshot.get("fan_failsafe") is True
-    fan_output_error = snapshot.get("fan_output_error") is True
-    fan_over_target = snapshot.get("fan_over_target") is True
-    if fan_output_error:
-        fan_label = "FAN ERR"
-    elif fan_mode == "gpio":
-        fan_label = "FAN GPIO ON" if fan_duty == 100 else "FAN GPIO OFF" if fan_duty == 0 else "FAN GPIO --"
-    elif fan_driver == "gpio_on_off" and fan_mode in {"auto", "on", "off"}:
-        fan_state = "ON" if isinstance(fan_duty, (int, float)) and fan_duty > 0 else "OFF"
-        fan_label = f"FAN { {'auto': 'AUTO', 'on': 'FULL', 'off': 'OFF'}[fan_mode] } {fan_state}"
-    elif fan_mode in {"auto", "on", "off"} and isinstance(fan_duty, (int, float)):
-        fan_label = (
-            f"FAN { {'auto': 'AUTO', 'on': 'FULL', 'off': 'OFF'}[fan_mode] } "
-            f"{'!' if fan_failsafe else ''}{fan_duty:.0f}%"
-        )
-    else:
-        fan_label = "FAN --"
-    can_failed = isinstance(can_state, str) and can_state not in {"ready", "not_required"}
-    state_color = (
-        ERROR if power is False or can_failed or fan_failsafe or fan_output_error
-        else WARNING if fan_over_target
-        else ACCENT
-    )
-    can_label = (
-        "OK" if can_state == "ready"
-        else "NA" if can_state == "not_required"
-        else "ERR" if isinstance(can_state, str)
-        else "--"
-    )
-    state_line = (
-        f"G17 {'ON' if power is True else 'OFF' if power is False else '--'} "
-        f"CAN {can_label} {fan_label}"
-    )
-    canvas.text(8, 29, state_line, state_color)
-    canvas.rule(42)
-
-    for node_id, label, y in ((1, "PAN", 49), (2, "TILT", 79)):
-        axis = _axis_data(snapshot, node_id)
-        if axis is None:
-            angle, rpm, hold, encoder = "--", "--", "--", None
-        else:
-            angle = _motor_angle(axis.get("encoder_cumulative_degrees"))
-            rpm_value = axis.get("speed_rpm")
-            rpm = f"{rpm_value:d}RPM" if isinstance(rpm_value, int) else "--RPM"
-            hold = "HLD" if axis.get("can_enabled") is True else "FREE" if axis.get("can_enabled") is False else "--"
-            encoder = axis
-        canvas.text(8, y, f"{label if axis is not None else label + '?'} {angle}D", ACCENT, scale=2)
-        canvas.text(151, y + 4, f"{rpm} {hold}", FOREGROUND)
-        if encoder is None:
-            encoder_line = "ENC -- T--"
-        else:
-            absolute = encoder.get("encoder_absolute_value")
-            carry = encoder.get("encoder_turn_carry")
-            encoder_line = (
-                f"ENC {absolute:d} T{carry:+d}"
-                if isinstance(absolute, int) and isinstance(carry, int)
-                else "ENC -- T--"
-            )
-        canvas.text(8, y + 16, encoder_line, SECONDARY)
-    canvas.rule(109)
-
-    imu = snapshot.get("imu", {})
-    if imu.get("fresh"):
-        metrics = imu.get("metrics", {})
-        rate = _display_number(metrics.get("gyro_sample_rate_hz"), 0)
-        reference = "REF" if imu.get("baseline_valid") else "WAIT"
-        canvas.text(8, 116, f"IMU {rate}HZ {reference}", ACCENT if imu.get("baseline_valid") else WARNING)
-        tilt_rate = _display_number(metrics.get("gyro_tilt_change_peak_dps"), 1)
-        gravity_angle = _display_number(metrics.get("gravity_direction_change_peak_degrees"), 1)
-        accel_delta = _display_number(metrics.get("accel_deviation_from_baseline_g"), 3)
-        canvas.text(8, 128, f"TILT REL {tilt_rate}D/S {gravity_angle}D", FOREGROUND)
-        canvas.text(8, 140, f"ACCD {accel_delta}G", SECONDARY)
-    else:
-        canvas.text(8, 116, "IMU STALE / OFF", ERROR)
-        canvas.text(8, 128, "TILT REL --/--", SECONDARY)
-        canvas.text(8, 140, "ACCD --G", SECONDARY)
-    canvas.rule(153)
-
-    host = snapshot.get("host", {})
-    cpu = _display_number(host.get("cpu_percent"), 0)
-    temp = _display_number(host.get("temperature_c"), 0)
-    memory = _display_number(host.get("memory_percent"), 0)
-    canvas.text(8, 161, f"CPU {cpu}%  TEMP {temp}C", FOREGROUND)
-    canvas.text(8, 173, f"RAM {memory}%  LOAD {_display_number(host.get('load_1m'), 1)}", FOREGROUND)
-    uptime = host.get("uptime_text", "--")
-    network = snapshot.get("tailscale")
-    uv = snapshot.get("undervoltage")
-    throttle = snapshot.get("throttled_raw")
-    canvas.text(
-        8,
-        185,
-        f"UP {uptime} TS {'UP' if network is True else 'DOWN' if network is False else '--'}",
-        ACCENT if network is True else WARNING if network is False else SECONDARY,
-    )
-    canvas.text(
-        8,
-        197,
-        f"UV {'1' if uv is True else '0' if uv is False else '-'} TH {throttle or '--'}",
-        ERROR if uv is True else SECONDARY,
-    )
-    canvas.rule(210)
-    ages = snapshot.get("ages", {})
-    canvas.text(
-        8,
-        218,
-        f"API {_display_number(ages.get('api_seconds'), 1)}S "
-        f"IMU {_display_number(ages.get('imu_seconds'), 1)}S "
-        f"FAN {_display_number(ages.get('fan_seconds'), 1)}S",
-        SECONDARY,
-    )
-    canvas.text(8, 232, "TILT REL* PAN~VERT", SECONDARY)
-    if snapshot.get("display_error"):
-        canvas.text(8, height - 16, "DISPLAY ERR", ERROR)
-    else:
-        canvas.text(8, height - 16, "LYRA / Pan-Tilt Gimbal", SECONDARY)
-        canvas.text(width - 68, height - 16, "1S LIVE", ACCENT)
+    draw_dashboard(canvas, snapshot, layout=ScreenLayout(width, height))
     return canvas.rgb
 
 
 def make_rgb_frame(width: int = WIDTH, height: int = HEIGHT) -> bytearray:
     """Create an offline-safe status frame for boot and diagnostics."""
-    return draw_status_frame(
-        {
-            "clock": "--:--:--",
-            "motor_power": None,
-            "can_state": None,
-            "fan_mode": None,
-            "fan_driver": None,
-            "fan_duty_percent": None,
-            "fan_failsafe": False,
-            "fan_output_error": False,
-            "fan_over_target": False,
-            "axes": {},
-            "imu": {"fresh": False},
-            "host": {},
-            "ages": {},
-            "tailscale": None,
-            "undervoltage": None,
-            "throttled_raw": None,
-        },
-        width,
-        height,
-    )
+    return draw_status_frame(default_snapshot(), width, height)
 
 
 class _BitField(ctypes.Structure):
@@ -352,6 +224,186 @@ def validate_framebuffer_pixel_layout(var: _FbVarInfo) -> None:
             raise RuntimeError(f"unsupported framebuffer {name} channel layout")
 
 
+@dataclass(frozen=True, slots=True)
+class FramebufferWriteResult:
+    width: int
+    height: int
+    name: str
+    dirty_rects: tuple[tuple[int, int, int, int], ...]
+    changed_pixels: int
+    pixels_written: int
+    bytes_written: int
+    unique_pages_touched: int
+    full_frame: bool
+    elapsed_ms: float
+
+
+def changed_rectangles(
+    previous: bytes | bytearray,
+    current: bytes | bytearray,
+    width: int,
+    height: int,
+) -> tuple[tuple[tuple[int, int, int, int], ...], int]:
+    """Return exact RGB pixel runs merged vertically when their bounds match."""
+    expected = width * height * 3
+    if width <= 0 or height <= 0 or len(previous) != expected or len(current) != expected:
+        raise ValueError("RGB frame dimensions do not match the supplied buffers")
+    prior = memoryview(previous)
+    latest = memoryview(current)
+    active: dict[tuple[int, int], list[int]] = {}
+    completed: list[tuple[int, int, int, int]] = []
+    changed_pixels = 0
+    row_bytes = width * 3
+    for y in range(height):
+        row_start = y * row_bytes
+        runs: list[tuple[int, int]] = []
+        x = 0
+        while x < width:
+            offset = row_start + x * 3
+            if prior[offset : offset + 3] == latest[offset : offset + 3]:
+                x += 1
+                continue
+            start = x
+            x += 1
+            while x < width:
+                offset = row_start + x * 3
+                if prior[offset : offset + 3] == latest[offset : offset + 3]:
+                    break
+                x += 1
+            runs.append((start, x))
+            changed_pixels += x - start
+        current_runs = set(runs)
+        for bounds in tuple(active):
+            if bounds not in current_runs:
+                x1, x2, y1, y2 = active.pop(bounds)
+                completed.append((x1, y1, x2 - x1, y2 - y1))
+        for x1, x2 in runs:
+            bounds = (x1, x2)
+            if bounds in active:
+                active[bounds][3] = y + 1
+            else:
+                active[bounds] = [x1, x2, y, y + 1]
+    for x1, x2, y1, y2 in active.values():
+        completed.append((x1, y1, x2 - x1, y2 - y1))
+    return tuple(sorted(completed, key=lambda rect: (rect[1], rect[0]))), changed_pixels
+
+
+class FramebufferWriter:
+    """Keep one fbdev mapping and write only changed pixel rectangles."""
+
+    MAX_DIRTY_RECTS = 48
+    FULL_FRAME_THRESHOLD = 0.32
+
+    def __init__(self, framebuffer: Path) -> None:
+        self.path = framebuffer
+        self.device_id = os.stat(framebuffer).st_rdev
+        self.fd = os.open(framebuffer, os.O_RDWR | os.O_CLOEXEC)
+        try:
+            self.var = _FbVarInfo()
+            self.fixed = _FbFixInfo()
+            fcntl.ioctl(self.fd, FBIOGET_VSCREENINFO, self.var, True)
+            fcntl.ioctl(self.fd, FBIOGET_FSCREENINFO, self.fixed, True)
+            if (self.var.xres, self.var.yres) != (WIDTH, HEIGHT):
+                raise RuntimeError(
+                    f"unexpected TFT framebuffer mode {self.var.xres}x{self.var.yres}; expected {WIDTH}x{HEIGHT}"
+                )
+            self.pixel_size = (self.var.bits_per_pixel + 7) // 8
+            if self.pixel_size not in (2, 3, 4):
+                raise RuntimeError(f"unsupported framebuffer pixel depth: {self.var.bits_per_pixel}")
+            validate_framebuffer_pixel_layout(self.var)
+            if self.fixed.line_length < (self.var.xoffset + self.var.xres) * self.pixel_size:
+                raise RuntimeError("framebuffer line stride is smaller than the visible display width")
+            last_byte = (
+                (self.var.yoffset + self.var.yres - 1) * self.fixed.line_length
+                + (self.var.xoffset + self.var.xres) * self.pixel_size
+            )
+            if self.fixed.smem_len < last_byte:
+                raise RuntimeError("framebuffer memory is smaller than its reported visible mode")
+            if self.fixed.smem_len > 64 * 1024 * 1024:
+                raise RuntimeError("framebuffer memory exceeds the supported mapping limit")
+            self.mapping = mmap.mmap(self.fd, self.fixed.smem_len, access=mmap.ACCESS_WRITE)
+            self.previous: bytearray | None = None
+            self._closed = False
+        except BaseException:
+            os.close(self.fd)
+            raise
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        self.mapping.close()
+        os.close(self.fd)
+
+    def __enter__(self) -> FramebufferWriter:
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.close()
+
+    def write(self, frame: bytes | bytearray | None = None) -> FramebufferWriteResult:
+        started = time.monotonic()
+        rgb = make_rgb_frame(self.var.xres, self.var.yres) if frame is None else bytearray(frame)
+        if len(rgb) != self.var.xres * self.var.yres * 3:
+            raise RuntimeError("RGB frame length does not match the visible framebuffer mode")
+        if self.previous is None:
+            rectangles = ((0, 0, self.var.xres, self.var.yres),)
+            changed_pixels = self.var.xres * self.var.yres
+            full_frame = True
+        else:
+            rectangles, changed_pixels = changed_rectangles(
+                self.previous, rgb, self.var.xres, self.var.yres
+            )
+            full_frame = (
+                changed_pixels >= self.var.xres * self.var.yres * self.FULL_FRAME_THRESHOLD
+                or len(rectangles) > self.MAX_DIRTY_RECTS
+            )
+            if full_frame:
+                rectangles = ((0, 0, self.var.xres, self.var.yres),)
+        palette: dict[tuple[int, int, int], bytes] = {}
+        pixels_written = 0
+        touched_pages: set[int] = set()
+        page_size = int(os.sysconf("SC_PAGE_SIZE"))
+        for x, y, rect_width, rect_height in rectangles:
+            pixels_written += rect_width * rect_height
+            destination_x = (x + self.var.xoffset) * self.pixel_size
+            for row_index in range(y, y + rect_height):
+                source = (row_index * self.var.xres + x) * 3
+                encoded = bytearray(rect_width * self.pixel_size)
+                for pixel_index in range(rect_width):
+                    color_start = source + pixel_index * 3
+                    color = (rgb[color_start], rgb[color_start + 1], rgb[color_start + 2])
+                    packed = palette.get(color)
+                    if packed is None:
+                        packed = pack_pixel(color, self.var)
+                        palette[color] = packed
+                    start = pixel_index * self.pixel_size
+                    encoded[start : start + self.pixel_size] = packed
+                destination = (row_index + self.var.yoffset) * self.fixed.line_length + destination_x
+                self.mapping[destination : destination + len(encoded)] = encoded
+                if encoded:
+                    first_page = destination // page_size
+                    last_page = (destination + len(encoded) - 1) // page_size
+                    touched_pages.update(range(first_page, last_page + 1))
+        for page in sorted(touched_pages):
+            offset = page * page_size
+            length = min(page_size, self.fixed.smem_len - offset)
+            self.mapping.flush(offset, length)
+        self.previous = rgb
+        return FramebufferWriteResult(
+            width=self.var.xres,
+            height=self.var.yres,
+            name=self.fixed.id.decode(errors="replace").rstrip("\0"),
+            dirty_rects=rectangles,
+            changed_pixels=changed_pixels,
+            pixels_written=pixels_written,
+            bytes_written=pixels_written * self.pixel_size,
+            unique_pages_touched=len(touched_pages),
+            full_frame=full_frame,
+            elapsed_ms=round((time.monotonic() - started) * 1000, 3),
+        )
+
+
 def find_tft_framebuffer(
     graphics_root: Path = Path("/sys/class/graphics"),
     device_root: Path = Path("/dev"),
@@ -376,54 +428,10 @@ def find_tft_framebuffer(
 
 
 def render_framebuffer(framebuffer: Path, frame: bytes | bytearray | None = None) -> tuple[int, int, str]:
-    """Write one status frame to an already initialized Linux framebuffer."""
-    fd = os.open(framebuffer, os.O_RDWR | os.O_CLOEXEC)
-    try:
-        var = _FbVarInfo()
-        fixed = _FbFixInfo()
-        fcntl.ioctl(fd, FBIOGET_VSCREENINFO, var, True)
-        fcntl.ioctl(fd, FBIOGET_FSCREENINFO, fixed, True)
-        if (var.xres, var.yres) != (WIDTH, HEIGHT):
-            raise RuntimeError(
-                f"unexpected TFT framebuffer mode {var.xres}x{var.yres}; expected {WIDTH}x{HEIGHT}"
-            )
-        pixel_size = (var.bits_per_pixel + 7) // 8
-        if pixel_size not in (2, 3, 4):
-            raise RuntimeError(f"unsupported framebuffer pixel depth: {var.bits_per_pixel}")
-        validate_framebuffer_pixel_layout(var)
-        if fixed.line_length < (var.xoffset + var.xres) * pixel_size:
-            raise RuntimeError("framebuffer line stride is smaller than the visible display width")
-        last_byte = (var.yoffset + var.yres - 1) * fixed.line_length + (var.xoffset + var.xres) * pixel_size
-        if fixed.smem_len < last_byte:
-            raise RuntimeError("framebuffer memory is smaller than its reported visible mode")
-
-        rgb_frame = make_rgb_frame(var.xres, var.yres) if frame is None else frame
-        if len(rgb_frame) != var.xres * var.yres * 3:
-            raise RuntimeError("RGB frame length does not match the visible framebuffer mode")
-        colors = {
-            tuple(rgb_frame[offset : offset + 3])
-            for offset in range(0, len(rgb_frame), 3)
-        }
-        palette = {color: pack_pixel(color, var) for color in colors}
-        row = bytearray(var.xres * pixel_size)
-        with mmap.mmap(fd, fixed.smem_len, access=mmap.ACCESS_WRITE) as mapped:
-            for y in range(var.yres):
-                source_row = y * var.xres * 3
-                for x in range(var.xres):
-                    source = source_row + x * 3
-                    color = tuple(rgb_frame[source : source + 3])
-                    pixel_bytes = palette.get(color)
-                    if pixel_bytes is None:
-                        pixel_bytes = pack_pixel(color, var)
-                        palette[color] = pixel_bytes
-                    start = x * pixel_size
-                    row[start : start + pixel_size] = pixel_bytes
-                destination = (y + var.yoffset) * fixed.line_length + var.xoffset * pixel_size
-                mapped[destination : destination + len(row)] = row
-            mapped.flush()
-        return var.xres, var.yres, fixed.id.decode(errors="replace").rstrip("\0")
-    finally:
-        os.close(fd)
+    """Write one status frame using the same bounded dirty-region path as live mode."""
+    with FramebufferWriter(framebuffer) as writer:
+        result = writer.write(frame)
+    return result.width, result.height, result.name
 
 
 def capture_framebuffer_ppm(framebuffer: Path) -> bytes:
@@ -514,6 +522,37 @@ def write_display_frame(path: Path, width: int, height: int, rgb: bytes | bytear
     }
 
 
+def should_publish_display_mirror(
+    has_unpublished_changes: bool,
+    last_publish_monotonic: float | None,
+    now_monotonic: float,
+    *,
+    minimum_interval_seconds: float = 0.25,
+    heartbeat_seconds: float = 1.0,
+) -> bool:
+    """Throttle read-only preview generation while bounding staleness."""
+    if not isinstance(has_unpublished_changes, bool) or minimum_interval_seconds <= 0 or heartbeat_seconds <= 0:
+        raise ValueError("invalid mirror publish state or interval")
+    if last_publish_monotonic is None:
+        return True
+    elapsed = now_monotonic - last_publish_monotonic
+    if elapsed < 0:
+        return False
+    return (has_unpublished_changes and elapsed >= minimum_interval_seconds) or elapsed >= heartbeat_seconds
+
+
+def imu_source_error(stream_status: Any, observer_fresh: bool, attitude_quality: object) -> str | None:
+    if stream_status is None:
+        return "stream_not_started"
+    if not stream_status.connected:
+        return stream_status.error or "stream_disconnected"
+    if not observer_fresh:
+        return "observer_stale"
+    if attitude_quality == "stale":
+        return "stream_stale"
+    return None
+
+
 class JsonPoller:
     """Isolated read-only HTTP poller; a slow endpoint never stalls the display loop."""
 
@@ -558,6 +597,10 @@ class JsonPoller:
         with self.lock:
             age = max(0.0, time.monotonic() - self.received) if self.received is not None else None
             return self.payload, age, self.error
+
+    def sampled_monotonic(self) -> float | None:
+        with self.lock:
+            return self.received
 
     def close(self) -> None:
         self.stop_event.set()
@@ -671,19 +714,40 @@ class TelemetryCollector:
         gimbal_url: str = GIMBAL_URL,
         fan_url: str = FAN_URL,
         imu_status_path: Path = IMU_STATUS_PATH,
+        imu_stream_url: str = IMU_STREAM_URL,
     ) -> None:
         self.gimbal = JsonPoller(gimbal_url)
         self.fan = JsonPoller(fan_url)
         self.imu_status_path = imu_status_path
         self.host = LocalHostSampler()
+        self.imu_stream = ImuSseClient(imu_stream_url)
+        self.imu_stream.start()
+        configured_pan_sign = os.environ.get("GIMBAL_PAN_DIRECTION_SIGN")
+        pan_sign = int(configured_pan_sign) if configured_pan_sign in {"-1", "1"} else None
+        pan_direction_verified = os.environ.get("GIMBAL_PAN_DIRECTION_VERIFIED") == "1"
+        self.attitude_estimator = RelativeAttitudeEstimator(pan_direction_sign=pan_sign)
+        self.pan_direction_verified = pan_direction_verified
+        self.pan_rate_tracker = PanRateTracker()
+        self._imu_reference_source: str | None = None
+        self._last_pan_sample_monotonic: float | None = None
+        self._host_sample_monotonic: float | None = None
+        self._host_sample: dict[str, Any] = {}
+        self.histories = {
+            "cpu_percent": HistoryBuffer(120, 180),
+            "temperature_c": HistoryBuffer(120, 180),
+            "memory_percent": HistoryBuffer(120, 180),
+            "load_1m": HistoryBuffer(120, 180),
+        }
         self.gimbal.start()
         self.fan.start()
 
     def close(self) -> None:
         self.gimbal.close()
         self.fan.close()
+        self.imu_stream.close()
 
     def collect(self) -> dict[str, Any]:
+        now = time.monotonic()
         payload, receive_age, api_error = self.gimbal.snapshot()
         gimbal = payload.get("gimbal") if isinstance(payload, dict) else None
         service_age = gimbal.get("status_age_seconds") if isinstance(gimbal, dict) else None
@@ -697,6 +761,11 @@ class TelemetryCollector:
             and isinstance(api_age, (int, float))
             and api_age <= SOURCE_MAX_AGE_SECONDS
             and gimbal.get("status_refreshing") is not True
+        )
+        api_sample_monotonic = (
+            now - receive_age - service_age
+            if isinstance(receive_age, (int, float)) and isinstance(service_age, (int, float))
+            else None
         )
         health = gimbal.get("system_health") if isinstance(gimbal, dict) else None
         health_age = health.get("age_seconds") if isinstance(health, dict) else None
@@ -718,6 +787,18 @@ class TelemetryCollector:
             }
             can = gimbal.get("can_transport")
             can_state = can.get("state") if isinstance(can, dict) else None
+            pan_axis = next((axis for axis in axes.values() if axis.get("node_id") == 1), None)
+            pan_tracker = getattr(self, "pan_rate_tracker", None)
+            if pan_tracker is not None and isinstance(pan_axis, dict) and isinstance(api_sample_monotonic, (int, float)):
+                last_pan_sample = getattr(self, "_last_pan_sample_monotonic", None)
+                if (
+                    last_pan_sample is None
+                    or api_sample_monotonic - last_pan_sample >= 0.05
+                ):
+                    pan_tracker.update(
+                        pan_axis.get("platform_angle_degrees"), api_sample_monotonic
+                    )
+                    self._last_pan_sample_monotonic = api_sample_monotonic
 
         fan_doc, fan_age, fan_error = self.fan.snapshot()
         fan_data = fan_doc.get("fan") if isinstance(fan_doc, dict) else None
@@ -783,9 +864,127 @@ class TelemetryCollector:
             and isinstance(imu_age, (int, float))
             and imu_age <= SOURCE_MAX_AGE_SECONDS
         )
+        imu_error = "unavailable"
+        observer_fresh = (
+            isinstance(latest, dict)
+            and imu_doc.get("state") == "sampling_52hz"
+            and isinstance(imu_age, (int, float))
+            and imu_age <= SOURCE_MAX_AGE_SECONDS
+        )
         metrics = latest.get("metrics", {}) if isinstance(latest, dict) else {}
         system = health if health_fresh else {}
-        host = self.host.sample()
+        if not hasattr(self, "_host_sample_monotonic"):
+            self._host_sample_monotonic = None
+            self._host_sample = {}
+        if self._host_sample_monotonic is None or now - self._host_sample_monotonic >= 1.0:
+            self._host_sample = self.host.sample()
+            self._host_sample_monotonic = now
+            history_store = getattr(self, "histories", None)
+            if history_store is None:
+                self.histories = history_store = {
+                    key: HistoryBuffer(120, 180)
+                    for key in ("cpu_percent", "temperature_c", "memory_percent", "load_1m")
+                }
+            for key, history in history_store.items():
+                history.append(now, self._host_sample.get(key))
+        host = self._host_sample
+
+        stream = getattr(self, "imu_stream", None)
+        estimator = getattr(self, "attitude_estimator", None)
+        tracker = getattr(self, "pan_rate_tracker", None)
+        stream_status = stream.status() if stream is not None else None
+        if estimator is not None and stream is not None:
+            observer_stream = imu_doc.get("stream") if isinstance(imu_doc.get("stream"), dict) else {}
+            baseline_valid = imu_doc.get("baseline_valid") is True and observer_fresh
+            reference_source = stream_status.source_id if stream_status else None
+            reference_value = imu_doc.get("baseline_gravity_g") if baseline_valid else None
+            reference_key = tuple(reference_value) if isinstance(reference_value, list) else None
+            reference_changed = reference_key != getattr(self, "_imu_reference_value", None)
+            if not baseline_valid:
+                if estimator.gravity_reference is not None:
+                    estimator.set_reference(None, None)
+                self._imu_reference_source = None
+                self._imu_reference_value = None
+            elif reference_source and (
+                reference_source != getattr(self, "_imu_reference_source", None)
+                or estimator.gravity_reference is None
+                or reference_changed
+            ):
+                estimator.set_reference(
+                    reference_value,
+                    None,
+                )
+                self._imu_reference_source = reference_source
+                self._imu_reference_value = reference_key
+            configured = estimator.pan_direction_sign in (-1, 1)
+            for imu_sample, received in stream.drain():
+                gyro_timestamp = imu_sample.get("gyro_monotonic")
+                rate, rate_fresh = tracker.current(float(gyro_timestamp)) if (
+                    tracker is not None and isinstance(gyro_timestamp, (int, float))
+                ) else (None, False)
+                estimator.process(
+                    imu_sample,
+                    received_monotonic=received,
+                    pan_rate_dps=rate,
+                    pan_direction_verified=(
+                        configured and getattr(self, "pan_direction_verified", False) and rate_fresh
+                    ),
+                )
+            attitude = estimator.snapshot(now)
+            imu_error = imu_source_error(stream_status, observer_fresh, attitude.quality)
+            imu_result = {
+                "fresh": attitude.quality in {"fresh", "degraded"},
+                "observer_fresh": observer_fresh,
+                "baseline_valid": baseline_valid,
+                "metrics": metrics if imu_fresh else {},
+                "classification": latest.get("classification") if observer_fresh and isinstance(latest, dict) else None,
+                "attitude": {
+                    "roll_degrees": attitude.roll_degrees,
+                    "pitch_degrees": attitude.pitch_degrees,
+                    "quality": attitude.quality,
+                    "reason": attitude.reason,
+                    "age_seconds": attitude.age_seconds,
+                    "sample_rate_hz": attitude.rate_hz,
+                    "sequence": attitude.sequence,
+                    "dropped_samples": attitude.dropped_samples,
+                    "local_queue_drops": stream_status.dropped_local_samples if stream_status else 0,
+                    "received_samples": stream_status.received_samples if stream_status else 0,
+                    "queue_depth": stream.samples.qsize(),
+                    "stream_connected": stream_status.connected if stream_status else False,
+                    "stream_reconnects": stream_status.reconnects if stream_status else 0,
+                    "stream_error": stream_status.error if stream_status else "unavailable",
+                    "observer_stream_sequence": observer_stream.get("sequence"),
+                    "observer_stream_gyro_rate_hz": observer_stream.get("gyro_rate_hz"),
+                    "observer_stream_accel_rate_hz": observer_stream.get("accel_rate_hz"),
+                    "observer_stream_gyro_gap_estimate": observer_stream.get("gyro_gap_estimate"),
+                    "observer_stream_accel_gap_estimate": observer_stream.get("accel_gap_estimate"),
+                    "pan_compensated": attitude.pan_compensated,
+                    "gyro_bias_applied": False,
+                },
+            }
+        else:
+            imu_error = imu_source_error(None, observer_fresh, "unavailable")
+            imu_result = {
+                "fresh": imu_fresh,
+                "observer_fresh": imu_fresh,
+                "baseline_valid": bool(imu_doc.get("baseline_valid")) if imu_fresh else False,
+                "metrics": metrics if imu_fresh else {},
+                "classification": latest.get("classification") if imu_fresh and isinstance(latest, dict) else None,
+                "attitude": {
+                    "roll_degrees": None,
+                    "pitch_degrees": None,
+                    "quality": "unavailable",
+                    "reason": "stream_not_started",
+                },
+            }
+        history_width = 166
+        history_output = {
+            key: [
+                {"minimum": bucket.minimum, "maximum": bucket.maximum, "gap": bucket.gap}
+                for bucket in history.buckets(history_width, end_monotonic=now)
+            ]
+            for key, history in getattr(self, "histories", {}).items()
+        }
         return {
             "captured_at": datetime.now().astimezone().isoformat(timespec="seconds"),
             "clock": datetime.now().strftime("%H:%M:%S"),
@@ -798,13 +997,9 @@ class TelemetryCollector:
             "fan_failsafe": fan_failsafe,
             "fan_output_error": fan_output_error,
             "fan_over_target": fan_over_target,
-            "imu": {
-                "fresh": imu_fresh,
-                "baseline_valid": bool(imu_doc.get("baseline_valid")) if imu_fresh else False,
-                "metrics": metrics if imu_fresh else {},
-                "classification": latest.get("classification") if imu_fresh else None,
-            },
+            "imu": imu_result,
             "host": host,
+            "history": history_output,
             "tailscale": (
                 system.get("tailscale_backend") == "Running"
                 if health_fresh and isinstance(system.get("tailscale_backend"), str)
@@ -821,7 +1016,11 @@ class TelemetryCollector:
                 "imu_seconds": round(imu_age, 2) if isinstance(imu_age, (int, float)) else None,
                 "fan_seconds": round(fan_age, 2) if isinstance(fan_age, (int, float)) else None,
             },
-            "source_errors": {"api": api_error, "fan": fan_error, "imu": None if imu_fresh else "stale"},
+            "source_errors": {
+                "api": api_error,
+                "fan": fan_error,
+                "imu": imu_error,
+            },
         }
 
 
@@ -853,6 +1052,37 @@ def runtime_release_identity() -> dict[str, Any]:
             "TFT release artifact hash mismatch: "
             f"expected {expected_hash}, loaded entrypoint is {source_hash}"
         )
+    package = sys.modules.get("gimbalctl")
+    package_path = getattr(package, "__file__", None)
+    if not isinstance(package_path, str):
+        raise RuntimeError("TFT display package origin is unavailable")
+    package_root = Path(package_path).resolve().parent.parent
+    package_digest = hashlib.sha256()
+    for module_name, artifact_path in DISPLAY_PACKAGE_MODULES:
+        module = sys.modules.get(module_name)
+        module_path = getattr(module, "__file__", None)
+        if not isinstance(module_path, str):
+            raise RuntimeError(f"TFT display package module is not loaded: {module_name}")
+        resolved_path = Path(module_path).resolve()
+        expected_path = (package_root / Path(artifact_path).relative_to("src")).resolve()
+        if resolved_path != expected_path:
+            raise RuntimeError(f"TFT display package module came from an unexpected path: {module_name}")
+        try:
+            with resolved_path.open("rb") as source_file:
+                module_hash = hashlib.file_digest(source_file, "sha256").hexdigest()
+        except OSError as error:
+            raise RuntimeError(f"cannot hash TFT display package module: {module_name}") from error
+        package_digest.update(f"{artifact_path}={module_hash}\n".encode("ascii"))
+    package_hash = package_digest.hexdigest()
+    expected_package_hash = os.environ.get("GIMBAL_RELEASE_PACKAGE_SHA256") or None
+    if expected_package_hash and (
+        not re.fullmatch(r"[0-9a-f]{64}", expected_package_hash)
+        or package_hash != expected_package_hash
+    ):
+        raise RuntimeError(
+            "TFT display package hash mismatch: "
+            f"expected {expected_package_hash}, loaded package is {package_hash}"
+        )
     process_started_at = datetime.now().astimezone().isoformat(timespec="seconds")
     try:
         # /proc/self/stat field 22 is the process start tick count since boot.
@@ -870,6 +1100,8 @@ def runtime_release_identity() -> dict[str, Any]:
         "artifact": source_path.name,
         "artifact_sha256": source_hash,
         "expected_artifact_sha256": expected_hash,
+        "package_artifact_sha256": package_hash,
+        "expected_package_artifact_sha256": expected_package_hash,
         "process_started_at": process_started_at,
     }
 
@@ -881,15 +1113,22 @@ def run_monitor(
     fan_url: str,
     imu_status_path: Path,
     display_status_path: Path,
+    imu_stream_url: str = IMU_STREAM_URL,
 ) -> int:
-    collector = TelemetryCollector(gimbal_url, fan_url, imu_status_path)
+    collector = TelemetryCollector(gimbal_url, fan_url, imu_status_path, imu_stream_url)
     stop_event = threading.Event()
     old_handlers = {}
     for signum in (signal.SIGTERM, signal.SIGINT):
         old_handlers[signum] = signal.signal(signum, lambda *_: stop_event.set())
     last_error = None
     render_count = 0
+    full_frame_write_count = 0
+    last_mirror_publish_monotonic: float | None = None
+    mirror_has_unpublished_changes = True
+    mirror_metadata: dict[str, Any] | None = None
+    compositor = DisplayCompositor()
     runtime_release = runtime_release_identity()
+    writer: FramebufferWriter | None = None
     try:
         while not stop_event.is_set():
             started = time.monotonic()
@@ -897,10 +1136,18 @@ def run_monitor(
             snapshot["runtime_release"] = runtime_release
             try:
                 framebuffer = find_tft_framebuffer(device_hint=device_hint)
-                rgb_frame = draw_status_frame(snapshot)
-                width, height, name = render_framebuffer(framebuffer, rgb_frame)
+                if writer is None or writer.path != framebuffer or writer.device_id != os.stat(framebuffer).st_rdev:
+                    if writer is not None:
+                        writer.close()
+                    writer = FramebufferWriter(framebuffer)
+                composition = compositor.update(snapshot, now_monotonic=time.monotonic())
+                rgb_frame = composition.rgb
+                framebuffer_write = writer.write(rgb_frame)
+                width, height, name = framebuffer_write.width, framebuffer_write.height, framebuffer_write.name
                 last_error = None
                 render_count += 1
+                full_frame_write_count += int(framebuffer_write.full_frame)
+                mirror_has_unpublished_changes |= framebuffer_write.changed_pixels > 0
                 display = {
                     "state": "rendered",
                     "framebuffer": str(framebuffer),
@@ -908,22 +1155,59 @@ def run_monitor(
                     "width": width,
                     "height": height,
                     "render_count": render_count,
+                    "full_refresh_hz": composition.full_refresh_hz,
+                    "attitude_refresh_hz": composition.attitude_refresh_hz,
+                    "control_refresh_hz": composition.control_refresh_hz,
+                    "full_refresh_count": composition.full_refresh_count,
+                    "attitude_refresh_count": composition.attitude_refresh_count,
+                    "control_refresh_count": composition.control_refresh_count,
+                    "full_frame_write_count": full_frame_write_count,
+                    "attitude_refresh": composition.attitude_refresh,
+                    "dirty_rect_count": len(framebuffer_write.dirty_rects),
+                    "dirty_rects": framebuffer_write.dirty_rects,
+                    "changed_pixels": framebuffer_write.changed_pixels,
+                    "pixels_written": framebuffer_write.pixels_written,
+                    "framebuffer_bytes_written": framebuffer_write.bytes_written,
+                    "unique_pages_touched": framebuffer_write.unique_pages_touched,
+                    "full_frame_write": framebuffer_write.full_frame,
+                    "framebuffer_write_ms": framebuffer_write.elapsed_ms,
+                    "dirty_pixel_percent": round(100.0 * framebuffer_write.changed_pixels / (width * height), 2),
+                    "regions_updated_at": {
+                        "control": datetime.now().astimezone().isoformat(timespec="milliseconds"),
+                        "attitude": datetime.now().astimezone().isoformat(timespec="milliseconds")
+                        if composition.attitude_refresh else None,
+                        "system": datetime.now().astimezone().isoformat(timespec="milliseconds")
+                        if composition.full_refresh else None,
+                    },
                     "last_rendered_at": datetime.now().astimezone().isoformat(timespec="seconds"),
                 }
-                try:
-                    display["mirror"] = write_display_frame(
-                        DISPLAY_FRAME_PATH,
-                        width,
-                        height,
-                        rgb_frame,
-                        time.monotonic_ns() // 1_000_000,
-                    )
-                except OSError as error:
-                    display["mirror_error"] = f"{type(error).__name__}: {error}"
-                    LOG.warning("could not publish TFT mirror frame: %s", error)
+                mirror_now = time.monotonic()
+                if should_publish_display_mirror(
+                    mirror_has_unpublished_changes,
+                    last_mirror_publish_monotonic,
+                    mirror_now,
+                ):
+                    try:
+                        mirror_metadata = write_display_frame(
+                            DISPLAY_FRAME_PATH,
+                            width,
+                            height,
+                            rgb_frame,
+                            time.monotonic_ns() // 1_000_000,
+                        )
+                        last_mirror_publish_monotonic = time.monotonic()
+                        mirror_has_unpublished_changes = False
+                    except OSError as error:
+                        display["mirror_error"] = f"{type(error).__name__}: {error}"
+                        LOG.warning("could not publish TFT mirror frame: %s", error)
+                if mirror_metadata is not None:
+                    display["mirror"] = mirror_metadata
                 if render_count == 1 or render_count % 60 == 0:
                     LOG.info("TFT frame %d updated (%s, %dx%d)", render_count, name or "DRM fbdev", width, height)
             except (OSError, RuntimeError) as error:
+                if writer is not None:
+                    writer.close()
+                    writer = None
                 message = f"{type(error).__name__}: {error}"
                 display = {"state": "waiting", "error": message, "render_count": render_count}
                 if message != last_error:
@@ -936,6 +1220,8 @@ def run_monitor(
                 LOG.error("cannot write display snapshot: %s", error)
             stop_event.wait(max(0.0, interval - (time.monotonic() - started)))
     finally:
+        if writer is not None:
+            writer.close()
         collector.close()
         for signum, previous in old_handlers.items():
             signal.signal(signum, previous)
@@ -988,6 +1274,7 @@ def main(argv: list[str] | None = None) -> int:
     monitor.add_argument("--gimbal-url", default=GIMBAL_URL)
     monitor.add_argument("--fan-url", default=FAN_URL)
     monitor.add_argument("--imu-status", type=Path, default=IMU_STATUS_PATH)
+    monitor.add_argument("--imu-stream-url", default=IMU_STREAM_URL)
     monitor.add_argument("--display-status", type=Path, default=DISPLAY_STATUS_PATH)
     monitor.add_argument("--log-level", choices=("DEBUG", "INFO", "WARNING", "ERROR"), default="INFO")
     args = parser.parse_args(argv)
@@ -1005,8 +1292,8 @@ def main(argv: list[str] | None = None) -> int:
 
     logging.basicConfig(level=getattr(logging, args.log_level), format="%(levelname)s: %(message)s")
     if args.command == "monitor":
-        if args.interval < 0.25:
-            parser.error("--interval must be at least 0.25 seconds")
+        if args.interval < 0.05:
+            parser.error("--interval must be at least 0.05 seconds")
         return run_monitor(
             args.interval,
             args.device_hint,
@@ -1014,6 +1301,7 @@ def main(argv: list[str] | None = None) -> int:
             args.fan_url,
             args.imu_status,
             args.display_status,
+            args.imu_stream_url,
         )
     try:
         wait_and_render(args.timeout, args.interval, args.device_hint)

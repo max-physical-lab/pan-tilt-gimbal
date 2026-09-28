@@ -64,7 +64,7 @@ def test_status_frame_is_centered_and_uses_only_expected_colors() -> None:
     assert display.PANEL in colors
     assert display.FOREGROUND in colors
     assert display.ACCENT in colors
-    assert display.ERROR in colors
+    assert display.WARNING in colors
     assert tuple(frame[0:3]) == display.PANEL
 
 
@@ -79,6 +79,8 @@ def test_runtime_release_identity_is_computed_by_the_running_process(monkeypatch
     assert identity["artifact"] == Path(display.__file__).name
     assert identity["artifact_sha256"] == expected_hash
     assert identity["expected_artifact_sha256"] == expected_hash
+    assert len(identity["package_artifact_sha256"]) == 64
+    assert identity["expected_package_artifact_sha256"] is None
     assert isinstance(identity["process_started_at"], str)
 
 
@@ -133,9 +135,10 @@ def test_status_labels_gpio_outputs_and_unavailable_axes_explicitly(monkeypatch)
         "ages": {},
     })
 
-    assert "G17 ON CAN OK FAN AUTO !45%" in captured
-    assert any(line.startswith("TILT?") for line in captured)
-    assert "TILT REL* PAN~VERT" in captured
+    assert "P+" in captured and "C+" in captured
+    assert "FAN AUTO ON 45% FS" in captured
+    assert "TILT?" in captured
+    assert any(line.startswith("IMU / REL") for line in captured)
 
 
 def test_multi_turn_angle_format_stays_compact_and_rejects_nonfinite_values() -> None:
@@ -189,7 +192,7 @@ def test_fan_failsafe_is_carried_to_tft_as_a_warning(tmp_path, monkeypatch) -> N
         "ages": {},
     })
 
-    assert any("FAN AUTO !100%" in text and color == display.ERROR for text, color in captured)
+    assert any("FAN AUTO ON 100% FS" in text and color == display.ERROR for text, color in captured)
 
 
 def test_fan_output_failure_is_not_rendered_as_a_valid_duty(tmp_path, monkeypatch) -> None:
@@ -216,6 +219,37 @@ def test_fan_output_failure_is_not_rendered_as_a_valid_duty(tmp_path, monkeypatc
     })
 
     assert any("FAN ERR" in text and color == display.ERROR for text, color in captured)
+
+
+def test_runtime_release_identity_fails_closed_on_package_hash_mismatch(monkeypatch) -> None:
+    monkeypatch.setenv("GIMBAL_RELEASE_PACKAGE_SHA256", "0" * 64)
+
+    with pytest.raises(RuntimeError, match="TFT display package hash mismatch"):
+        display.runtime_release_identity()
+
+
+def test_imu_error_reports_stream_failure_even_when_observer_status_is_fresh() -> None:
+    disconnected = SimpleNamespace(connected=False, error="connection reset")
+    connected = SimpleNamespace(connected=True, error=None)
+
+    assert display.imu_source_error(disconnected, True, "fresh") == "connection reset"
+    assert display.imu_source_error(connected, False, "fresh") == "observer_stale"
+    assert display.imu_source_error(connected, True, "stale") == "stream_stale"
+    assert display.imu_source_error(connected, True, "fresh") is None
+
+
+def test_display_layout_keeps_system_title_separate_from_charts() -> None:
+    from gimbalctl.display.layout import DEFAULT_LAYOUT
+
+    title_bottom = DEFAULT_LAYOUT.system.y + 7
+    assert title_bottom < DEFAULT_LAYOUT.charts[0].y
+    assert DEFAULT_LAYOUT.charts[-1].bottom <= DEFAULT_LAYOUT.system.bottom
+
+
+def test_warning_glyph_is_supported() -> None:
+    from gimbalctl.display.canvas import FONT_5X7
+
+    assert "!" in FONT_5X7
 
 
 def test_live_snapshot_uses_fresh_motor_fan_imu_and_health_data(tmp_path) -> None:
@@ -346,8 +380,9 @@ def test_digital_auto_fan_is_shown_as_gpio_state_not_pwm_percent(monkeypatch) ->
         "ages": {},
     })
 
-    assert "G17 ON CAN OK FAN AUTO ON" in captured
-    assert not any("FAN AUTO 100%" in line for line in captured)
+    assert "P+" in captured and "C+" in captured
+    assert "FAN AUTO ON" in captured
+    assert not any("100%" in line for line in captured)
 
 
 def test_stale_sources_do_not_present_old_values_as_live(tmp_path) -> None:
@@ -409,7 +444,7 @@ def test_service_is_continuous_and_deployment_isolated_to_display(tmp_path) -> N
 
     assert "Type=simple" in service
     assert "Restart=always" in service
-    assert "monitor --interval 1" in service
+    assert "monitor --interval 0.1" in service
     assert "RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6" in service
     assert "systemd-analyze verify \"$unit_verify\"" in deploy
     assert 'unit_verify="${unit_tmp%/*}/pan-tilt-gimbal-tft-display-verify-$$.service"' in deploy

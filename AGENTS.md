@@ -11,6 +11,7 @@
 - 實驗資料是不可覆寫證據：失敗與無效結果也要封存；報表不得把軟體生成圖冒充實機測量。
 - `cad/local-work/` 是遷移保留的本機 Pan/Tilt STEP／STL 迭代檔；除非使用者明確要求，否則保留不刪。
 - 專案分界／命名或 runtime contract 改動時，同步維護 README、部署文件、狀態／錯誤文案與測試。
+- TFT 顯示資料流、唯一 framebuffer writer、網頁輸出預覽與姿態可信度邊界，以 `docs/display-pipeline.md` 為交接正本；新顯示功能應接在既有 renderer，不新增平行硬體讀取者。
 
 ## 驗證
 

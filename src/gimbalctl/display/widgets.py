@@ -3,9 +3,21 @@
 from __future__ import annotations
 
 import math
+import os
 
 from .canvas import Canvas, Rect
 from .history import HistoryBucket
+from .layout import DEFAULT_LAYOUT, ScreenLayout
+
+
+BACKGROUND = (7, 11, 20)
+PANEL = (16, 24, 39)
+FOREGROUND = (224, 233, 248)
+SECONDARY = (139, 154, 180)
+ACCENT = (105, 225, 194)
+WARNING = (255, 190, 86)
+ERROR = (255, 111, 124)
+RULE = (41, 54, 76)
 
 
 def draw_sparkline(
@@ -76,3 +88,183 @@ def draw_horizon(
         color,
     )
     canvas.circle(center_x, center_y, 2, color)
+
+
+def draw_dashboard(
+    canvas: Canvas,
+    snapshot: dict[str, object],
+    *,
+    layout: ScreenLayout = DEFAULT_LAYOUT,
+    include_attitude: bool = True,
+) -> None:
+    """Draw the information hierarchy: power/axes, relative motion, fan, host."""
+    canvas.rectangle(0, 0, layout.width, layout.height, BACKGROUND)
+    draw_header(canvas, snapshot, layout)
+    draw_motors(canvas, snapshot, layout)
+    if include_attitude:
+        draw_attitude(canvas, snapshot, layout)
+    draw_fan(canvas, snapshot, layout)
+    draw_system_charts(canvas, snapshot, layout)
+    draw_footer(canvas, snapshot, layout)
+
+
+def draw_attitude(canvas: Canvas, snapshot: dict[str, object], layout: ScreenLayout = DEFAULT_LAYOUT) -> None:
+    region = layout.attitude
+    canvas.rectangle(region.x, region.y, region.width, region.height, BACKGROUND)
+    canvas.text(region.x, region.y, "IMU / REL", ACCENT)
+    imu = _mapping(snapshot.get("imu"))
+    attitude = _mapping(imu.get("attitude"))
+    quality = attitude.get("quality")
+    roll = _number(attitude.get("roll_degrees"))
+    pitch = _number(attitude.get("pitch_degrees"))
+    quality_label, quality_color = {
+        "fresh": ("LIVE", ACCENT),
+        "degraded": ("DEG", WARNING),
+        "stale": ("STALE", ERROR),
+        "uncalibrated": ("CAL", WARNING),
+        "unavailable": ("N/A", SECONDARY),
+    }.get(quality, ("N/A", SECONDARY))
+    horizon_color = ACCENT if quality == "fresh" else WARNING if quality == "degraded" else SECONDARY
+    draw_horizon(canvas, Rect(region.x, region.y + 14, 78, region.height - 16), roll, pitch,
+                 color=horizon_color, unavailable_color=SECONDARY)
+    value_x = region.x + 92
+    canvas.text(value_x, region.y + 19, f"R {_fmt(roll, 1)}D", FOREGROUND, scale=2)
+    canvas.text(value_x, region.y + 40, f"P {_fmt(pitch, 1)}D", FOREGROUND, scale=2)
+    rate = _number(attitude.get("sample_rate_hz"))
+    canvas.text(value_x, region.y + 63, f"{quality_label} {_fmt(rate, 0)}HZ", quality_color)
+
+
+def draw_header(canvas: Canvas, snapshot: dict[str, object], layout: ScreenLayout = DEFAULT_LAYOUT) -> None:
+    region = layout.header
+    canvas.rectangle(region.x, region.y, region.width, region.height, PANEL)
+    clock = str(snapshot.get("clock", "--:--:--"))[:8]
+    power = snapshot.get("motor_power")
+    can_state = snapshot.get("can_state")
+    power_label = "P+" if power is True else "P-" if power is False else "P?"
+    can_label = "C+" if can_state == "ready" else "C-" if can_state == "not_required" else "C!" if can_state else "C?"
+    canvas.text(8, 8, clock, FOREGROUND)
+    canvas.text(80, 8, power_label, ERROR if power is False else ACCENT if power is True else SECONDARY)
+    canvas.text(111, 8, can_label, ACCENT if can_state == "ready" else WARNING if can_state else SECONDARY)
+    canvas.text(layout.width - 55, 8, "LYRA", SECONDARY)
+    canvas.rule(region.bottom - 1, RULE)
+
+
+def draw_motors(canvas: Canvas, snapshot: dict[str, object], layout: ScreenLayout = DEFAULT_LAYOUT) -> None:
+    region = layout.motors
+    canvas.rectangle(region.x, region.y, region.width, region.height, BACKGROUND)
+    axes = _mapping(snapshot.get("axes"))
+    for y, node_id, label in ((region.y + 1, "1", "PAN"), (region.y + 14, "2", "TILT")):
+        axis = _mapping(axes.get(node_id))
+        online = axis.get("online") is True
+        angle = _number(axis.get("encoder_cumulative_degrees")) if online else None
+        hold = "HLD" if axis.get("can_enabled") is True else "FREE" if axis.get("can_enabled") is False else "--"
+        color = ACCENT if online else SECONDARY
+        canvas.text(region.x, y, f"{label} ENC" if online else f"{label}?", color)
+        canvas.text(region.x + 54, y, f"{_compact_angle(angle)}D", FOREGROUND if online else SECONDARY)
+        canvas.text(region.right - 28, y, hold, color)
+    canvas.rule(region.bottom, RULE)
+
+
+def draw_fan(canvas: Canvas, snapshot: dict[str, object], layout: ScreenLayout = DEFAULT_LAYOUT) -> None:
+    region = layout.fan
+    canvas.rectangle(region.x, region.y, region.width, region.height, BACKGROUND)
+    mode = snapshot.get("fan_mode")
+    driver = snapshot.get("fan_driver")
+    duty = _number(snapshot.get("fan_duty_percent"))
+    failsafe = snapshot.get("fan_failsafe") is True
+    error = snapshot.get("fan_output_error") is True
+    over_target = snapshot.get("fan_over_target") is True
+    if error:
+        label = "FAN ERR"
+    elif mode == "gpio":
+        label = "FAN GPIO ON" if duty == 100 else "FAN GPIO OFF" if duty == 0 else "FAN GPIO --"
+    elif mode in {"auto", "on", "off"}:
+        name = {"auto": "AUTO", "on": "FORCE ON", "off": "OFF"}[str(mode)]
+        output = "ON" if duty is not None and duty > 0 else "OFF" if duty == 0 else "--"
+        label = f"FAN {name} {output}"
+        if driver != "gpio_on_off" and duty is not None:
+            label += f" {duty:.0f}%"
+        if failsafe:
+            label += " FS"
+    else:
+        label = "FAN --"
+    color = ERROR if error or failsafe else WARNING if over_target else ACCENT
+    canvas.text(region.x, region.y + 7, label, color)
+    canvas.rule(region.bottom, RULE)
+
+
+def draw_system_charts(canvas: Canvas, snapshot: dict[str, object], layout: ScreenLayout = DEFAULT_LAYOUT) -> None:
+    region = layout.system
+    canvas.rectangle(region.x, region.y, region.width, region.height, BACKGROUND)
+    canvas.text(region.x, region.y, "SYSTEM / 120S", ACCENT)
+    host = _mapping(snapshot.get("host"))
+    histories = _mapping(snapshot.get("history"))
+    chart_width = layout.charts[0].width
+    specs = (
+        ("CPU", "cpu_percent", "%", 0.0, 100.0, _number(host.get("cpu_percent"))),
+        ("TEMP", "temperature_c", "C", 20.0, 80.0, _number(host.get("temperature_c"))),
+        ("RAM", "memory_percent", "%", 0.0, 100.0, _number(host.get("memory_percent"))),
+        ("LOAD1", "load_1m", "", 0.0, float(max(1, os.cpu_count() or 1)), _number(host.get("load_1m"))),
+    )
+    for rect, (label, key, unit, low, high, current) in zip(layout.charts, specs, strict=True):
+        canvas.text(region.x, rect.y + 1, label, SECONDARY)
+        canvas.text(region.x, rect.y + 11, f"{_fmt(current, 0 if key != 'load_1m' else 1)}{unit}", FOREGROUND)
+        raw = histories.get(key)
+        buckets = tuple(
+            HistoryBucket(
+                _number(_mapping(item).get("minimum")),
+                _number(_mapping(item).get("maximum")),
+                _mapping(item).get("gap") is True,
+            )
+            for item in raw
+        ) if isinstance(raw, list) else ()
+        draw_sparkline(canvas, Rect(rect.x, rect.y, min(rect.width, chart_width), rect.height), buckets,
+                       minimum=low, maximum=high, color=ACCENT)
+    canvas.rule(region.bottom - 1, RULE)
+
+
+def draw_footer(canvas: Canvas, snapshot: dict[str, object], layout: ScreenLayout = DEFAULT_LAYOUT) -> None:
+    region = layout.footer
+    canvas.rectangle(region.x, region.y, region.width, region.height, BACKGROUND)
+    imu = _mapping(snapshot.get("imu"))
+    attitude = _mapping(imu.get("attitude"))
+    quality = attitude.get("quality")
+    warnings = []
+    if snapshot.get("undervoltage") is True:
+        warnings.append("UV")
+    if snapshot.get("fan_failsafe") is True or snapshot.get("fan_output_error") is True:
+        warnings.append("FAN!")
+    if quality in {"stale", "uncalibrated", "unavailable"}:
+        warnings.append(str(quality).upper())
+    if quality == "degraded":
+        warnings.append("IMU DEG")
+    canvas.text(region.x, region.y + 3, " ".join(warnings) if warnings else "LIVE", ERROR if "UV" in warnings or "FAN!" in warnings else WARNING if warnings else SECONDARY)
+
+
+def _mapping(value: object) -> dict[str, object]:
+    return value if isinstance(value, dict) else {}
+
+
+def _number(value: object) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        return None
+    return float(value)
+
+
+def _fmt(value: float | None, digits: int, *, signed: bool = False) -> str:
+    if value is None:
+        return "--"
+    return f"{value:+.{digits}f}" if signed else f"{value:.{digits}f}"
+
+
+def _compact_angle(value: float | None) -> str:
+    if value is None:
+        return "--"
+    magnitude = abs(value)
+    if magnitude < 1000:
+        return f"{value:+.1f}"
+    if magnitude < 100_000:
+        return f"{value:+.0f}"
+    if magnitude < 1_000_000:
+        return f"{value / 1000:+.1f}K"
+    return f"{value / 1_000_000:+.1f}M"

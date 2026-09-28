@@ -17,6 +17,7 @@ Raspberry Pi 上的兩軸雲台控制專案：Pan / Tilt 兩顆 SERVO42D、CAN �
 - `web/`：控制面板；雲台操作與 camera-module 即時畫面同頁。
 - `deploy/`：Pi systemd／部署工具與 Oscar 面板 launchd 範例。
 - `docs/servo42d/`：SERVO42D 手冊摘錄；`docs/gimbal-*.md`：控制、觀測與實驗規格。
+- `docs/display-pipeline.md`：TFT 資料來源、刷新、網頁預覽與實機驗證界線。
 - `cad/`：Pan/Tilt 機構 STEP 資產與人字齒輪產生器；與 runtime 無依賴。
 
 ## 本機驗證

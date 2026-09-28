@@ -11,7 +11,7 @@ import hashlib
 import io
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import pwd
 import re
 import shutil
@@ -38,10 +38,23 @@ UNIT_PATH = Path("/etc/systemd/system/pan-tilt-gimbal-tft-display.service")
 STATUS_PATH = Path("/run/pan-tilt-gimbal-tft-display/status.json")
 FRAME_PATH = Path("/run/pan-tilt-gimbal-tft-display/frame.png")
 LOCK_PATH = Path("/run/lock/pan-tilt-gimbal-tft-status-release.lock")
+DISPLAY_PACKAGE_ARTIFACTS = (
+    "src/gimbalctl/__init__.py",
+    "src/gimbalctl/display/__init__.py",
+    "src/gimbalctl/display/attitude.py",
+    "src/gimbalctl/display/canvas.py",
+    "src/gimbalctl/display/history.py",
+    "src/gimbalctl/display/layout.py",
+    "src/gimbalctl/display/model.py",
+    "src/gimbalctl/display/runtime.py",
+    "src/gimbalctl/display/sources.py",
+    "src/gimbalctl/display/widgets.py",
+)
 ARTIFACT_PATHS = (
     "tools/gimbal_tft_display.py",
     "tools/gimbal_tft_status_deploy.py",
     "deploy/pan-tilt-gimbal-tft-display.service",
+    *DISPLAY_PACKAGE_ARTIFACTS,
 )
 PRESERVED_UNITS = (
     "pan-tilt-gimbal-api.service",
@@ -55,6 +68,12 @@ PRESERVED_UNITS = (
 MAX_ARCHIVE_BYTES = 4 * 1024 * 1024
 MAX_ARTIFACT_BYTES = 2 * 1024 * 1024
 MAX_FRAME_BYTES = 512 * 1024
+APPROVED_ARCHIVE_DIRECTORIES = frozenset(
+    str(parent)
+    for artifact in ARTIFACT_PATHS
+    for parent in PurePosixPath(artifact).parents
+    if str(parent) != "."
+)
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 COMMIT_RE = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
 RELEASE_RE = SHA256_RE
@@ -120,6 +139,15 @@ def _parse_artifacts(values: list[str]) -> dict[str, str]:
     if set(result) != set(ARTIFACT_PATHS):
         raise DeployError("TFT artifact list differs from the exact reviewed file set")
     return result
+
+
+def display_package_sha256(hashes: dict[str, str]) -> str:
+    if not set(DISPLAY_PACKAGE_ARTIFACTS).issubset(hashes):
+        raise DeployError("TFT display package artifact hashes are incomplete")
+    digest = hashlib.sha256()
+    for path in DISPLAY_PACKAGE_ARTIFACTS:
+        digest.update(f"{path}={hashes[path]}\n".encode("ascii"))
+    return digest.hexdigest()
 
 
 def release_identity(commit: str, hashes: dict[str, str], expected_previous_hash: str) -> str:
@@ -329,28 +357,51 @@ def _process_environment(pid: str) -> dict[str, str]:
     return dict(item.split("=", 1) for entry in raw.split(b"\0") if b"=" in entry for item in [entry.decode("utf-8", "replace")])
 
 
-def _dropin_identity(payload: bytes | None) -> tuple[str | None, str | None, bool]:
+def _dropin_identity(
+    payload: bytes | None,
+) -> tuple[str | None, str | None, str | None, str | None, bool]:
     if payload is None:
-        return None, None, False
+        return None, None, None, None, False
     try:
         lines = [line.strip() for line in payload.decode("ascii").splitlines() if line.strip() and not line.lstrip().startswith("#")]
     except UnicodeDecodeError:
-        return None, None, False
-    if len(lines) != 3 or lines[0] != "[Service]":
-        return None, None, False
+        return None, None, None, None, False
+    if len(lines) not in {3, 5} or lines[0] != "[Service]":
+        return None, None, None, None, False
     values: dict[str, str] = {}
     for line in lines[1:]:
         key, separator, value = line.partition("=")
         if not separator or key != "Environment" or "=" not in value:
-            return None, None, False
+            return None, None, None, None, False
         name, item = value.split("=", 1)
-        if name not in {"GIMBAL_RELEASE_ID", "GIMBAL_RELEASE_ARTIFACT_SHA256"} or name in values:
-            return None, None, False
+        if name not in {
+            "GIMBAL_RELEASE_ID",
+            "GIMBAL_RELEASE_ARTIFACT_SHA256",
+            "GIMBAL_RELEASE_PACKAGE_SHA256",
+            "PYTHONPATH",
+        } or name in values:
+            return None, None, None, None, False
         values[name] = item
     release_id = values.get("GIMBAL_RELEASE_ID")
     artifact_hash = values.get("GIMBAL_RELEASE_ARTIFACT_SHA256")
-    valid = bool(release_id and RELEASE_RE.fullmatch(release_id) and artifact_hash and SHA256_RE.fullmatch(artifact_hash))
-    return release_id, artifact_hash, valid
+    package_hash = values.get("GIMBAL_RELEASE_PACKAGE_SHA256")
+    pythonpath = values.get("PYTHONPATH")
+    valid = bool(
+        release_id
+        and RELEASE_RE.fullmatch(release_id)
+        and artifact_hash
+        and SHA256_RE.fullmatch(artifact_hash)
+        and (
+            (package_hash is None and pythonpath is None and len(lines) == 3)
+            or (
+                package_hash is not None
+                and SHA256_RE.fullmatch(package_hash)
+                and pythonpath == str(RELEASES_ROOT / release_id / "src")
+                and len(lines) == 5
+            )
+        )
+    )
+    return release_id, artifact_hash, package_hash, pythonpath, valid
 
 
 def _preflight_snapshot(expected_unit_hash: str, expected_previous_hash: str) -> dict[str, Any]:
@@ -374,7 +425,13 @@ def _preflight_snapshot(expected_unit_hash: str, expected_previous_hash: str) ->
     pid = display_unit["pid"]
     environment = _process_environment(pid) if pid not in {"", "0"} else {}
     dropin = _read_root_file(DROPIN_PATH)
-    dropin_release_id, dropin_artifact_hash, dropin_valid = _dropin_identity(dropin)
+    (
+        dropin_release_id,
+        dropin_artifact_hash,
+        dropin_package_hash,
+        dropin_pythonpath,
+        dropin_valid,
+    ) = _dropin_identity(dropin)
     try:
         dropin_entries = {item.name for item in DROPIN_PATH.parent.iterdir() if item.name.endswith(".conf")}
     except OSError:
@@ -403,6 +460,10 @@ def _preflight_snapshot(expected_unit_hash: str, expected_previous_hash: str) ->
             and environment.get("GIMBAL_RELEASE_ID") == runtime.get("release_id")
             and dropin_release_id == runtime.get("release_id")
             and dropin_artifact_hash == current_program_hash
+            and runtime.get("package_artifact_sha256") == dropin_package_hash
+            and runtime.get("expected_package_artifact_sha256") == dropin_package_hash
+            and environment.get("GIMBAL_RELEASE_PACKAGE_SHA256") == dropin_package_hash
+            and (dropin_pythonpath is None or environment.get("PYTHONPATH") == dropin_pythonpath)
         ),
         "current_screen_frame_is_fresh": (
             display.get("state") == "rendered"
@@ -422,12 +483,14 @@ def _preflight_snapshot(expected_unit_hash: str, expected_previous_hash: str) ->
             "gpio17": gpio,
             "renderer_sha256": current_program_hash,
             "renderer_release_id": runtime.get("release_id"),
+            "renderer_package_sha256": runtime.get("package_artifact_sha256"),
             "display_pid": pid,
             "display_unit_sha256": hashlib.sha256(installed_unit).hexdigest(),
             "preserved_units": preserved,
             "dropin_sha256": hashlib.sha256(dropin or b"").hexdigest(),
             "dropin_release_id": dropin_release_id,
             "dropin_artifact_sha256": dropin_artifact_hash,
+            "dropin_package_sha256": dropin_package_hash,
         },
     }
 
@@ -478,7 +541,7 @@ def _extract_archive(archive_path: str, release_path: Path, hashes: dict[str, st
         for member in bundle.getmembers():
             name = member.name.removeprefix("./").rstrip("/")
             if member.isdir():
-                if name not in {"deploy", "tools"} or member.size != 0:
+                if name not in APPROVED_ARCHIVE_DIRECTORIES or member.size != 0:
                     raise DeployError("TFT bundle contains an unapproved or unsafe directory")
                 continue
             if not member.isfile() or name not in ARTIFACT_PATHS or name in extracted or member.size > MAX_ARTIFACT_BYTES:
@@ -501,6 +564,9 @@ def _extract_archive(archive_path: str, release_path: Path, hashes: dict[str, st
             destination = staging / name
             mode = 0o755 if name.endswith(".py") else 0o644
             _atomic_write(destination, payload, mode)
+        for directory in sorted((item for item in staging.rglob("*") if item.is_dir()), reverse=True):
+            os.chmod(directory, 0o755)
+        os.chmod(staging, 0o755)
         os.rename(staging, release_path)
         directory_fd = os.open(RELEASES_ROOT, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
         try:
@@ -560,6 +626,7 @@ def _backup_current(rid: str, state: dict[str, Any]) -> tuple[Path, dict[str, An
         "unit_sha256": hashlib.sha256(old_unit).hexdigest(),
         "dropin_sha256": hashlib.sha256(old_dropin or b"").hexdigest(),
         "previous_release_id": state.get("renderer_release_id"),
+        "previous_package_sha256": state.get("renderer_package_sha256"),
     }
     _atomic_write(backup / "metadata.json", json.dumps(metadata, sort_keys=True, indent=2).encode() + b"\n", 0o600)
     return backup, metadata
@@ -591,7 +658,12 @@ def _restore_backup(metadata: dict[str, Any]) -> None:
     _run_checked(["systemctl", "restart", DISPLAY_UNIT], timeout=15)
 
 
-def _wait_runtime(rid: str, expected_hash: str, previous_sequence: int) -> dict[str, Any]:
+def _wait_runtime(
+    rid: str,
+    expected_hash: str,
+    expected_package_hash: str,
+    previous_sequence: int,
+) -> dict[str, Any]:
     deadline = time.monotonic() + 15
     last_error = "TFT renderer has not published a new frame"
     while time.monotonic() < deadline:
@@ -607,6 +679,8 @@ def _wait_runtime(rid: str, expected_hash: str, previous_sequence: int) -> dict[
                 runtime.get("release_id") == rid
                 and runtime.get("artifact_sha256") == expected_hash
                 and runtime.get("expected_artifact_sha256") == expected_hash
+                and runtime.get("package_artifact_sha256") == expected_package_hash
+                and runtime.get("expected_package_artifact_sha256") == expected_package_hash
                 and display.get("state") == "rendered"
                 and (display.get("width"), display.get("height")) == (240, 320)
                 and isinstance(mirror.get("sequence"), int)
@@ -640,6 +714,7 @@ def remote_apply(
     release_path = RELEASES_ROOT / rid
     extracted = _extract_archive(archive_path, release_path, hashes)
     release_hash = hashes["tools/gimbal_tft_display.py"]
+    package_hash = display_package_sha256(hashes)
     before_display = _status_snapshot().get("display")
     before_display = before_display if isinstance(before_display, dict) else {}
     before_mirror = before_display.get("mirror") if isinstance(before_display.get("mirror"), dict) else {}
@@ -656,11 +731,13 @@ def remote_apply(
             "# Managed by the manifest-bound TFT status release adapter.\n"
             f"[Service]\nEnvironment=GIMBAL_RELEASE_ID={rid}\n"
             f"Environment=GIMBAL_RELEASE_ARTIFACT_SHA256={release_hash}\n"
+            f"Environment=GIMBAL_RELEASE_PACKAGE_SHA256={package_hash}\n"
+            f"Environment=PYTHONPATH={release_path / 'src'}\n"
         ).encode("ascii")
         _atomic_write(DROPIN_PATH, dropin, 0o644)
         _run_checked(["systemctl", "daemon-reload"])
         _run_checked(["systemctl", "restart", DISPLAY_UNIT], timeout=20)
-        _wait_runtime(rid, release_hash, previous_sequence)
+        _wait_runtime(rid, release_hash, package_hash, previous_sequence)
         preserved_ok = _verify_preserved(before["state"]["preserved_units"])
         gpio_unchanged = _gpio17() == before["state"]["gpio17"]
         post_status = _status_snapshot()
@@ -675,6 +752,12 @@ def remote_apply(
             "loaded_renderer_hash_matches": (
                 hashlib.sha256(PROGRAM_PATH.read_bytes()).hexdigest() == release_hash
                 and post_status.get("runtime_release", {}).get("artifact_sha256") == release_hash
+            ),
+            "loaded_display_package_hash_matches": (
+                post_status.get("runtime_release", {}).get("package_artifact_sha256") == package_hash
+                and post_status.get("runtime_release", {}).get("expected_package_artifact_sha256") == package_hash
+                and _process_environment(_unit_state(DISPLAY_UNIT)["pid"]).get("GIMBAL_RELEASE_PACKAGE_SHA256")
+                == package_hash
             ),
             "status_release_matches": (
                 post_status.get("runtime_release", {}).get("release_id") == rid
@@ -699,6 +782,7 @@ def remote_apply(
             "release_id": rid,
             "commit": commit,
             "artifact_hashes": hashes,
+            "display_package_sha256": package_hash,
             "backup": backup_metadata,
             "checks": checks,
             "preserved_services": before["state"]["preserved_units"],
@@ -757,6 +841,12 @@ def remote_verify(
             and runtime.get("artifact_sha256") == hashes["tools/gimbal_tft_display.py"]
             == hashlib.sha256(PROGRAM_PATH.read_bytes()).hexdigest()
         ),
+        "loaded_display_package_hash_matches": (
+            record.get("display_package_sha256") == runtime.get("package_artifact_sha256")
+            == runtime.get("expected_package_artifact_sha256")
+            == environment.get("GIMBAL_RELEASE_PACKAGE_SHA256")
+            == display_package_sha256(hashes)
+        ),
         "frame_is_fresh_and_hashed": (
             display.get("state") == "rendered"
             and _frame_is_fresh(display)
@@ -803,6 +893,7 @@ def remote_rollback(rid: str) -> dict[str, Any]:
     identity_restored = (
         restored_runtime.get("release_id") == backup_metadata.get("previous_release_id")
         and restored_runtime.get("artifact_sha256") == backup_metadata.get("renderer_sha256")
+        and restored_runtime.get("package_artifact_sha256") == backup_metadata.get("previous_package_sha256")
     )
     return {
         "status": "rolled_back" if all((renderer_restored, service_active, identity_restored, preserved_unchanged, gpio_unchanged)) else "rollback_incomplete",

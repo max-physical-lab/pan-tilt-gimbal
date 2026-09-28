@@ -33,7 +33,7 @@ MIGRATION_DEPLOYER = "deploy/migrate-legacy-tft.sh"
 MIGRATION_LOCK = "/run/lock/pan-tilt-gimbal-tft-migration.lock"
 TAILNET_PANEL_DEPLOYER = "deploy/deploy-gimbal-tailnet-panel.sh"
 APPROVED_TAILNET_PANEL_DEPLOYER_SHA256 = "6702cbd1b2b50fbd312f69b7b1f1fbe2e3ecb894cae52f646d336a8878fac30a"
-APPROVED_TFT_STATUS_DEPLOYER_SHA256 = "29b7b7db0d3ac1c2ff1c8a00efb75ff4594c5eb6eac929c35faefda22be8a3a2"
+APPROVED_TFT_STATUS_DEPLOYER_SHA256 = "6089ad0cdef11982091b6d4a81a89718d20d0dc827f262f3fe8ff12b0d38f122"
 IMU_OBSERVER_DEPLOYER = "deploy/deploy-gimbal-imu-observer-release.sh"
 APPROVED_IMU_OBSERVER_DEPLOYER_SHA256 = "99ad2e50e0ec53405f15bf5d0788a92d0c80c2ecdc7bf0693cf27994ecfbd7d2"
 IMU_OBSERVER_ARTIFACTS = (
@@ -156,10 +156,23 @@ MIGRATION_ARTIFACTS = (
     "deploy/pan-tilt-gimbal-st7789-config.txt",
 )
 TFT_STATUS_DEPLOYER = "tools/gimbal_tft_status_deploy.py"
+TFT_DISPLAY_PACKAGE_ARTIFACTS = (
+    "src/gimbalctl/__init__.py",
+    "src/gimbalctl/display/__init__.py",
+    "src/gimbalctl/display/attitude.py",
+    "src/gimbalctl/display/canvas.py",
+    "src/gimbalctl/display/history.py",
+    "src/gimbalctl/display/layout.py",
+    "src/gimbalctl/display/model.py",
+    "src/gimbalctl/display/runtime.py",
+    "src/gimbalctl/display/sources.py",
+    "src/gimbalctl/display/widgets.py",
+)
 TFT_STATUS_ARTIFACTS = (
     "tools/gimbal_tft_display.py",
     TFT_STATUS_DEPLOYER,
     "deploy/pan-tilt-gimbal-tft-display.service",
+    *TFT_DISPLAY_PACKAGE_ARTIFACTS,
 )
 TFT_STATUS_PREFLIGHT_CHECKS = frozenset(
     {
@@ -184,6 +197,7 @@ TFT_STATUS_RUNTIME_CHECKS = frozenset(
         "service_enabled",
         "process_release_matches",
         "loaded_renderer_hash_matches",
+        "loaded_display_package_hash_matches",
         "status_release_matches",
         "frame_is_fresh_and_hashed",
         "frame_mode_is_240x320",
@@ -486,7 +500,7 @@ COMPONENTS: dict[str, dict[str, Any]] = {
         "reason": "Initial TFT deployment is intentionally refused; use only the approved legacy migration component.",
     },
     "tft-status-deployer": {
-        "description": "Manifest-bound TFT status renderer and physical-screen mirror",
+        "description": "Manifest-bound TFT renderer and rendered-output preview",
         "host": LYRA_HOST,
         "target": LYRA_TARGET,
         "services": [_service("pan-tilt-gimbal-tft-display.service", "restart")],
