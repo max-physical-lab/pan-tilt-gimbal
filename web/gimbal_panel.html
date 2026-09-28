@@ -289,16 +289,16 @@
 
   <section class="screen-mirror-panel" aria-labelledby="screen-mirror-title">
     <div class="section-heading">
-      <div><p class="kicker">實體螢幕</p><h2 id="screen-mirror-title">Pi 螢幕畫面</h2></div>
+      <div><p class="kicker">Pi TFT</p><h2 id="screen-mirror-title">螢幕輸出預覽</h2></div>
       <span id="tft-mirror-state" class="status-pill off" data-state="waiting" aria-live="polite">等待畫面…</span>
     </div>
     <div class="screen-mirror-layout">
       <div class="screen-mirror-frame">
-        <img id="tft-mirror-image" alt="Raspberry Pi 上實體 TFT 螢幕目前顯示的畫面" width="240" height="320" hidden>
+        <img id="tft-mirror-image" alt="Pi TFT 顯示程式輸出的畫面預覽" width="240" height="320" hidden>
         <div id="tft-mirror-empty" class="screen-mirror-empty">等待 Lyra 螢幕更新</div>
       </div>
       <div class="screen-mirror-caption">
-        <p>同步顯示 Pi 上實體 TFT 的目前畫面。</p>
+        <p>顯示程式輸出（非面板回讀）</p>
         <p id="tft-mirror-updated">尚未收到畫面</p>
       </div>
     </div>
@@ -735,6 +735,7 @@
     let tftMirrorTimer = null;
     let tftMirrorLastUpdate = 0;
     let tftMirrorInFlight = false;
+    let tftMirrorEtag = null;
 
     function setTftMirrorState(state, text) {
       tftMirrorState.dataset.state = state;
@@ -751,11 +752,18 @@
       const controller = new AbortController();
       const timeout = setTimeout(() => controller.abort(), 4000);
       try {
+        const headers = {Accept: 'image/png'};
+        if (tftMirrorEtag) headers['If-None-Match'] = tftMirrorEtag;
         const response = await fetch('/api/display/frame', {
           cache: 'no-store',
-          headers: {Accept: 'image/png'},
+          headers,
           signal: controller.signal,
         });
+        if (response.status === 304) {
+          tftMirrorLastUpdate = Date.now();
+          setTftMirrorState('live', '已同步');
+          return;
+        }
         if (!response.ok) throw new Error(`display mirror HTTP ${response.status}`);
         const blob = await response.blob();
         const nextUrl = URL.createObjectURL(blob);
@@ -773,10 +781,11 @@
         tftMirrorEmpty.hidden = true;
         if (previousUrl.startsWith('blob:')) URL.revokeObjectURL(previousUrl);
         const renderedAt = response.headers.get('X-Display-Rendered-At');
+        tftMirrorEtag = response.headers.get('ETag');
         const timeText = renderedAt ? new Date(renderedAt).toLocaleTimeString() : '時間未知';
         tftMirrorUpdated.textContent = `畫面更新於 ${timeText}`;
         tftMirrorLastUpdate = Date.now();
-        setTftMirrorState('live', '同步中');
+        setTftMirrorState('live', '已同步');
       } catch (error) {
         console.warn('TFT screen mirror unavailable:', error);
         if (tftMirrorLastUpdate && Date.now() - tftMirrorLastUpdate <= 5000) {
@@ -788,7 +797,7 @@
       } finally {
         clearTimeout(timeout);
         tftMirrorInFlight = false;
-        tftMirrorTimer = setTimeout(refreshTftMirror, 1000);
+        tftMirrorTimer = setTimeout(refreshTftMirror, 250);
       }
     }
 

@@ -160,11 +160,21 @@ class Handler(BaseHTTPRequestHandler):
                 message = str(error) if isinstance(error, RuntimeError) else "螢幕影像暫時無法讀取"
                 self._json(HTTPStatus.SERVICE_UNAVAILABLE, {"status": "unavailable", "message": message})
                 return
+            etag = f'"{metadata["sha256"]}"'
+            if any(tag.strip() in ("*", etag) for tag in self.headers.get("If-None-Match", "").split(",")):
+                self.send_response(HTTPStatus.NOT_MODIFIED)
+                self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
+                self.send_header("ETag", etag)
+                self.send_header("X-Display-Sequence", metadata["sequence"])
+                self.send_header("X-Display-Rendered-At", metadata["rendered_at"])
+                self.send_header("X-Display-Release-ID", metadata["release_id"])
+                self.end_headers()
+                return
             self.send_response(HTTPStatus.OK)
             self.send_header("Content-Type", "image/png")
             self.send_header("Content-Length", str(len(image)))
             self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
-            self.send_header("ETag", f'"{metadata["sha256"]}"')
+            self.send_header("ETag", etag)
             self.send_header("X-Display-Sequence", metadata["sequence"])
             self.send_header("X-Display-Rendered-At", metadata["rendered_at"])
             self.send_header("X-Display-Release-ID", metadata["release_id"])
