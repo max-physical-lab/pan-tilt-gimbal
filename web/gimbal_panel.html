@@ -70,6 +70,17 @@
     .camera-view.has-error .camera-error { display: grid; }
     .camera-status { font-weight: 700; }
     .camera-panel > button { margin-top: 12px; }
+    .screen-mirror-panel { margin: 12px 0; }
+    .screen-mirror-layout { display: grid; grid-template-columns: minmax(140px, 280px) minmax(0, 1fr); align-items: center; gap: 18px; }
+    .screen-mirror-frame { position: relative; width: 100%; aspect-ratio: 3 / 4; overflow: hidden; border: 1px solid #303b55; border-radius: 10px; background: #080b12; }
+    .screen-mirror-frame img { display: block; width: 100%; height: 100%; object-fit: contain; image-rendering: pixelated; }
+    .screen-mirror-empty { position: absolute; inset: 0; display: grid; place-items: center; padding: 14px; box-sizing: border-box; color: #9eabc6; text-align: center; }
+    .screen-mirror-caption { color: #9eabc6; line-height: 1.5; }
+    .screen-mirror-caption p { margin: 8px 0; }
+    [hidden] { display: none !important; }
+    #tft-mirror-state[data-state="live"] { color: #7fe0c1; }
+    #tft-mirror-state[data-state="stale"], #tft-mirror-state[data-state="error"] { color: #ffd38a; }
+    @media (max-width: 560px) { .screen-mirror-layout { grid-template-columns: minmax(0, 1fr); } .screen-mirror-frame { width: min(100%, 240px); margin: auto; } }
     details { border: 1px solid #303b55; border-radius: 12px; background: #141c2d; }
     summary { cursor: pointer; padding: 15px 17px; color: #eef3ff; font-weight: 700; list-style-position: inside; }
     summary::marker { color: #62d8ba; }
@@ -274,6 +285,23 @@
       <div id="camera-error" class="camera-error">影像暫時無法連線，正在重試…</div>
     </div>
     <button id="camera-toggle" type="button" class="primary" disabled>開啟鏡頭</button>
+  </section>
+
+  <section class="screen-mirror-panel" aria-labelledby="screen-mirror-title">
+    <div class="section-heading">
+      <div><p class="kicker">實體螢幕</p><h2 id="screen-mirror-title">Pi 螢幕畫面</h2></div>
+      <span id="tft-mirror-state" class="status-pill off" data-state="waiting" aria-live="polite">等待畫面…</span>
+    </div>
+    <div class="screen-mirror-layout">
+      <div class="screen-mirror-frame">
+        <img id="tft-mirror-image" alt="Raspberry Pi 上實體 TFT 螢幕目前顯示的畫面" width="240" height="320" hidden>
+        <div id="tft-mirror-empty" class="screen-mirror-empty">等待 Lyra 螢幕更新</div>
+      </div>
+      <div class="screen-mirror-caption">
+        <p>同步顯示 Pi 上實體 TFT 的目前畫面。</p>
+        <p id="tft-mirror-updated">尚未收到畫面</p>
+      </div>
+    </div>
   </section>
 
   <details class="diagnostics">
@@ -700,6 +728,76 @@
     }
     const cameraFrame = document.querySelector('#camera-frame');
     const cameraView = document.querySelector('#camera-view');
+    const tftMirrorImage = document.querySelector('#tft-mirror-image');
+    const tftMirrorState = document.querySelector('#tft-mirror-state');
+    const tftMirrorEmpty = document.querySelector('#tft-mirror-empty');
+    const tftMirrorUpdated = document.querySelector('#tft-mirror-updated');
+    let tftMirrorTimer = null;
+    let tftMirrorLastUpdate = 0;
+    let tftMirrorInFlight = false;
+
+    function setTftMirrorState(state, text) {
+      tftMirrorState.dataset.state = state;
+      tftMirrorState.textContent = text;
+    }
+
+    async function refreshTftMirror() {
+      if (tftMirrorInFlight) return;
+      if (document.hidden) {
+        tftMirrorTimer = setTimeout(refreshTftMirror, 1000);
+        return;
+      }
+      tftMirrorInFlight = true;
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 4000);
+      try {
+        const response = await fetch('/api/display/frame', {
+          cache: 'no-store',
+          headers: {Accept: 'image/png'},
+          signal: controller.signal,
+        });
+        if (!response.ok) throw new Error(`display mirror HTTP ${response.status}`);
+        const blob = await response.blob();
+        const nextUrl = URL.createObjectURL(blob);
+        const decoded = new Image();
+        decoded.src = nextUrl;
+        try {
+          await decoded.decode();
+        } catch (error) {
+          URL.revokeObjectURL(nextUrl);
+          throw error;
+        }
+        const previousUrl = tftMirrorImage.src;
+        tftMirrorImage.src = nextUrl;
+        tftMirrorImage.hidden = false;
+        tftMirrorEmpty.hidden = true;
+        if (previousUrl.startsWith('blob:')) URL.revokeObjectURL(previousUrl);
+        const renderedAt = response.headers.get('X-Display-Rendered-At');
+        const timeText = renderedAt ? new Date(renderedAt).toLocaleTimeString() : '時間未知';
+        tftMirrorUpdated.textContent = `畫面更新於 ${timeText}`;
+        tftMirrorLastUpdate = Date.now();
+        setTftMirrorState('live', '同步中');
+      } catch (error) {
+        console.warn('TFT screen mirror unavailable:', error);
+        if (tftMirrorLastUpdate && Date.now() - tftMirrorLastUpdate <= 5000) {
+          setTftMirrorState('stale', '暫時中斷');
+        } else {
+          setTftMirrorState('error', tftMirrorImage.hidden ? '畫面暫不可用' : '畫面未更新');
+          if (tftMirrorImage.hidden) tftMirrorEmpty.textContent = '螢幕尚未更新，網頁會自動重試';
+        }
+      } finally {
+        clearTimeout(timeout);
+        tftMirrorInFlight = false;
+        tftMirrorTimer = setTimeout(refreshTftMirror, 1000);
+      }
+    }
+
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden) {
+        clearTimeout(tftMirrorTimer);
+        void refreshTftMirror();
+      }
+    });
     // System history is low-rate/browser-local. IMU raw samples use a separate
     // IndexedDB store and arrive over the sensor owner's 52 Hz SSE stream.
     const LEGACY_HEALTH_HISTORY_KEY = 'gimbal-re.health-history.v1';
@@ -2618,6 +2716,7 @@
       }
     });
     refresh();
+    void refreshTftMirror();
     setInterval(updateImuStreamReadout, 250);
     setInterval(refresh, 1500);
     setInterval(refreshMotionTrace, 1000);

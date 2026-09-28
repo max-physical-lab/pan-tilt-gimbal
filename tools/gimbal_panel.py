@@ -4,8 +4,12 @@
 from __future__ import annotations
 
 import argparse
+from datetime import datetime, timezone
+import hashlib
 import json
 import os
+import stat
+import struct
 import sys
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -25,6 +29,10 @@ HTML = HTML_PATH.read_bytes()
 RELEASE_IDENTITY_PATH = SOURCE_ROOT / "gimbalctl" / "release_identity.py"
 PACKAGE_INIT_PATH = SOURCE_ROOT / "gimbalctl" / "__init__.py"
 TAILNET_DEPLOYMENT_HELPER_PATH = ROOT / "tools" / "gimbal_tailnet_panel_deploy.py"
+DISPLAY_STATUS_PATH = Path("/run/pan-tilt-gimbal-tft-display/status.json")
+DISPLAY_FRAME_PATH = Path("/run/pan-tilt-gimbal-tft-display/frame.png")
+DISPLAY_FRAME_MAX_AGE_SECONDS = 5.0
+DISPLAY_FRAME_MAX_BYTES = 512 * 1024
 
 
 def _runtime_identity(component: str) -> dict[str, object]:
@@ -37,6 +45,88 @@ def _runtime_identity(component: str) -> dict[str, object]:
         artifact_paths=artifacts,
         loaded_artifacts={HTML_PATH: HTML},
     )
+
+
+def _read_regular_file(path: Path, maximum_bytes: int) -> bytes:
+    flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+    descriptor = os.open(path, flags)
+    try:
+        info = os.fstat(descriptor)
+        if not stat.S_ISREG(info.st_mode) or info.st_size < 1 or info.st_size > maximum_bytes:
+            raise ValueError("file is not a bounded regular file")
+        chunks = bytearray()
+        while len(chunks) <= maximum_bytes:
+            chunk = os.read(descriptor, min(65536, maximum_bytes + 1 - len(chunks)))
+            if not chunk:
+                break
+            chunks.extend(chunk)
+        if len(chunks) != info.st_size or len(chunks) > maximum_bytes:
+            raise ValueError("file changed while being read")
+        return bytes(chunks)
+    finally:
+        os.close(descriptor)
+
+
+def load_display_mirror(
+    status_path: Path,
+    frame_path: Path,
+    *,
+    now: datetime | None = None,
+) -> tuple[bytes, dict[str, str]]:
+    """Read a matching, recent TFT snapshot without opening or exposing its framebuffer."""
+    for _attempt in range(3):
+        try:
+            status = json.loads(_read_regular_file(status_path, 256 * 1024))
+            display = status.get("display") if isinstance(status, dict) else None
+            mirror = display.get("mirror") if isinstance(display, dict) else None
+            sequence = mirror.get("sequence") if isinstance(mirror, dict) else None
+            expected_hash = mirror.get("sha256") if isinstance(mirror, dict) else None
+            rendered_at = mirror.get("rendered_at") if isinstance(mirror, dict) else None
+            if (
+                not isinstance(display, dict)
+                or display.get("state") != "rendered"
+                or (display.get("width"), display.get("height")) != (240, 320)
+                or not isinstance(sequence, int)
+                or sequence < 1
+                or not isinstance(expected_hash, str)
+                or len(expected_hash) != 64
+                or not isinstance(rendered_at, str)
+            ):
+                raise ValueError("TFT mirror metadata is unavailable")
+            timestamp = datetime.fromisoformat(rendered_at)
+            if timestamp.tzinfo is None:
+                raise ValueError("TFT mirror timestamp has no timezone")
+            age = ((now or datetime.now(timezone.utc)) - timestamp.astimezone(timezone.utc)).total_seconds()
+            if age < -2.0 or age > DISPLAY_FRAME_MAX_AGE_SECONDS:
+                raise TimeoutError("TFT screen image is stale")
+            image = _read_regular_file(frame_path, DISPLAY_FRAME_MAX_BYTES)
+            if (
+                len(image) < 24
+                or not image.startswith(b"\x89PNG\r\n\x1a\n")
+                or image[12:16] != b"IHDR"
+                or struct.unpack(">II", image[16:24]) != (240, 320)
+                or hashlib.sha256(image).hexdigest() != expected_hash
+            ):
+                continue
+            confirmed = json.loads(_read_regular_file(status_path, 256 * 1024))
+            confirmed_display = confirmed.get("display") if isinstance(confirmed, dict) else None
+            confirmed_mirror = confirmed_display.get("mirror") if isinstance(confirmed_display, dict) else None
+            if (
+                isinstance(confirmed_mirror, dict)
+                and confirmed_mirror.get("sequence") == sequence
+                and confirmed_mirror.get("sha256") == expected_hash
+            ):
+                runtime_release = status.get("runtime_release")
+                release_id = runtime_release.get("release_id") if isinstance(runtime_release, dict) else None
+                return image, {
+                    "sequence": str(sequence),
+                    "rendered_at": rendered_at,
+                    "sha256": expected_hash,
+                    "release_id": release_id if isinstance(release_id, str) else "unknown",
+                }
+        except (OSError, ValueError, TypeError, json.JSONDecodeError):
+            break
+    raise RuntimeError("螢幕影像尚未就緒或同步中")
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -60,6 +150,27 @@ class Handler(BaseHTTPRequestHandler):
                 identity = _runtime_identity("local-panel")
             self._json(HTTPStatus.OK, {"status": "ok", "release": identity})
             return
+        if path == "/api/display/frame":
+            try:
+                image, metadata = load_display_mirror(
+                    getattr(self.server, "display_status_path", DISPLAY_STATUS_PATH),
+                    getattr(self.server, "display_frame_path", DISPLAY_FRAME_PATH),
+                )
+            except (OSError, RuntimeError, TimeoutError, ValueError, json.JSONDecodeError) as error:
+                message = str(error) if isinstance(error, RuntimeError) else "螢幕影像暫時無法讀取"
+                self._json(HTTPStatus.SERVICE_UNAVAILABLE, {"status": "unavailable", "message": message})
+                return
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", "image/png")
+            self.send_header("Content-Length", str(len(image)))
+            self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
+            self.send_header("ETag", f'"{metadata["sha256"]}"')
+            self.send_header("X-Display-Sequence", metadata["sequence"])
+            self.send_header("X-Display-Rendered-At", metadata["rendered_at"])
+            self.send_header("X-Display-Release-ID", metadata["release_id"])
+            self.end_headers()
+            self.wfile.write(image)
+            return
         if path == "/api/imu/stream":
             self._proxy_event_stream(self.server.imu_url)  # type: ignore[attr-defined]
             return
@@ -78,6 +189,14 @@ class Handler(BaseHTTPRequestHandler):
         if not self._request_allowed(mutation=True):
             return
         path = urlsplit(self.path).path
+        if path.startswith("/api/display/"):
+            self.send_response(HTTPStatus.METHOD_NOT_ALLOWED)
+            self.send_header("Allow", "GET")
+            self.send_header("Connection", "close")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            self.close_connection = True
+            return
         if path.startswith("/api/fan/"):
             self._proxy("POST", self.server.fan_url)  # type: ignore[attr-defined]
             return
@@ -279,6 +398,8 @@ def main() -> int:
     server.fan_url = args.fan_url.rstrip("/")  # type: ignore[attr-defined]
     server.camera_url = args.camera_url.rstrip("/")  # type: ignore[attr-defined]
     server.imu_url = args.imu_url.rstrip("/")  # type: ignore[attr-defined]
+    server.display_status_path = DISPLAY_STATUS_PATH  # type: ignore[attr-defined]
+    server.display_frame_path = DISPLAY_FRAME_PATH  # type: ignore[attr-defined]
     server.expected_origin = args.expected_origin  # type: ignore[attr-defined]
     server.allowed_hosts = {value.lower() for value in args.expected_host}  # type: ignore[attr-defined]
     server.runtime_identity = _runtime_identity(args.component)  # type: ignore[attr-defined]

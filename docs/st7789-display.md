@@ -141,7 +141,13 @@ IMU 新鮮度用同次原子狀態檔中的 monotonic 時戳計算，不依賴�
 framebuffer，最後重新啟動 renderer 並確認它繼續更新。PPM 仍只代表 framebuffer 內容，
 不是對 LCD 實際發光狀態的光學量測。
 
-更新畫面使用 `deploy/deploy-gimbal-tft-status.sh`：只替換顯示程式與該 systemd unit，
-備份舊檔，驗證 framebuffer、服務、GPIO17 及 fan API 程序不變；不把 PWM 方波的瞬時
-GPIO26 電位當成靜態設定、不改開機 overlay、不重開機，
-也不重啟 gimbal API、IMU observer 或 fan API。
+一般更新使用正式發布 CLI：先執行 `bash deploy/release-gimbal.sh plan --base <目前已部署的基準提交>`，
+再依序保存並執行 `verify --preflight`、`apply`、`verify`；若需復原，使用成功發布收據執行
+`rollback --receipt <收據檔>`。此發布只更新 TFT renderer，確認新的 240×320 畫面持續產生後才算完成；
+只重啟 `pan-tilt-gimbal-tft-display.service`，不改 overlay、不重開機，也不重啟馬達、IMU、風扇或網頁服務。
+
+renderer 在每次寫入 framebuffer 後，會把同一份 RGB 像素原子更新為
+`/run/pan-tilt-gimbal-tft-display/frame.png`，並在同目錄 `status.json` 登記序號、時間與 SHA-256。
+這是暫存於記憶體的唯讀鏡像，不增加 SD 卡寫入，也不由網頁自行重畫。Lyra 面板以
+`GET /api/display/frame` 讀取通過雜湊與新鮮度檢查的畫格，每秒同步一次；畫面停止更新時，
+面板保留最後一張並標示中斷，不把舊畫面冒充即時畫面。網頁服務不開啟 `/dev/fb0`，也不取得 TFT 裝置權限。
