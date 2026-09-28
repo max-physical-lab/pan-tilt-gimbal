@@ -248,6 +248,29 @@ def test_panel_mirror_reads_only_fresh_matching_frame(tmp_path: Path) -> None:
     assert metadata["source"] == "renderer-output"
 
 
+def test_panel_retries_brief_atomic_frame_status_skew(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    status_path, frame_path, _old_frame = _write_pair(tmp_path)
+    status = json.loads(status_path.read_text(encoding="utf-8"))
+    new_rgb = bytes((90, 80, 70)) * (display.WIDTH * display.HEIGHT)
+    new_mirror = display.write_display_frame(frame_path, display.WIDTH, display.HEIGHT, new_rgb, 18)
+    status["display"]["mirror"].update(new_mirror)
+    matching_status = json.dumps(status)
+    sleep_calls: list[float] = []
+
+    def finish_atomic_publish(delay: float) -> None:
+        sleep_calls.append(delay)
+        status_path.write_text(matching_status, encoding="utf-8")
+
+    panel = sys.modules["gimbal_panel"]
+    monkeypatch.setattr(panel.time, "sleep", finish_atomic_publish)
+
+    image, metadata = panel.load_display_mirror(status_path, frame_path)
+
+    assert image == frame_path.read_bytes()
+    assert metadata["sequence"] == "18"
+    assert sleep_calls == [panel.DISPLAY_MIRROR_RETRY_DELAY_SECONDS]
+
+
 def test_panel_mirror_rejects_stale_or_mismatched_frame(tmp_path: Path) -> None:
     status_path, frame_path, _expected = _write_pair(
         tmp_path,
@@ -292,6 +315,108 @@ def test_panel_mirror_rejects_png_dimensions_that_do_not_match_tft(tmp_path: Pat
 
     with pytest.raises(RuntimeError, match="螢幕影像"):
         __import__("gimbal_panel").load_display_mirror(status_path, frame_path)
+
+
+def test_fbcon_boot_argument_is_added_idempotently_without_changing_other_options() -> None:
+    assert deploy._cmdline_with_fbcon_map(b"console=tty1 rootwait\n") == b"console=tty1 rootwait fbcon=map:1\n"
+    assert deploy._cmdline_with_fbcon_map(b"console=tty1 fbcon=map:1\n") == b"console=tty1 fbcon=map:1\n"
+    assert deploy._cmdline_with_fbcon_map(b"console=tty1 rootwait") == b"console=tty1 rootwait fbcon=map:1"
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        b"",
+        b"console=tty1\nrootwait\n",
+        b"console=tty1 fbcon=map:0\n",
+        b"console=tty1 fbcon=map:1 fbcon=map:1\n",
+        b"console=tty1 \xff\n",
+    ],
+)
+def test_fbcon_boot_argument_rejects_ambiguous_or_conflicting_cmdline(payload: bytes) -> None:
+    with pytest.raises(deploy.DeployError):
+        deploy._cmdline_with_fbcon_map(payload)
+
+
+def test_fbcon_map_one_requires_the_tft_to_be_the_only_registered_fb0(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    proc_fb = tmp_path / "fb"
+    monkeypatch.setattr(deploy, "PROC_FB_PATH", proc_fb)
+    proc_fb.write_text("0 panel-mipi-dbi-spi\n", encoding="ascii")
+    assert deploy._fbcon_map_is_safe_for_tft("/dev/fb0") is True
+    assert deploy._fbcon_map_is_safe_for_tft("/dev/fb1") is False
+
+    proc_fb.write_text("0 vc4drmfb\n1 panel-mipi-dbi-spi\n", encoding="ascii")
+    assert deploy._fbcon_map_is_safe_for_tft("/dev/fb1") is False
+
+
+def test_cmdline_boot_state_distinguishes_persisted_from_effective_this_boot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cmdline_path = tmp_path / "cmdline.txt"
+    active_cmdline = tmp_path / "proc-cmdline"
+    cmdline_path.write_bytes(b"console=tty1 rootwait\n")
+    active_cmdline.write_text("console=tty1 rootwait\n", encoding="ascii")
+    monkeypatch.setattr(deploy, "CMDLINE_PATH", cmdline_path)
+    monkeypatch.setattr(deploy, "PROC_CMDLINE_PATH", active_cmdline)
+    monkeypatch.setattr(
+        deploy,
+        "_read_root_file",
+        lambda path, maximum_bytes=deploy.MAX_CMDLINE_BYTES: path.read_bytes()
+        if path == cmdline_path and path.stat().st_size <= maximum_bytes
+        else None,
+    )
+
+    state = deploy._cmdline_boot_state()
+
+    assert state["parameter_persisted"] is False
+    assert state["parameter_effective"] is False
+    assert state["reboot_required"] is True
+    assert state["before_sha256"] != state["after_sha256"]
+
+
+def test_framebuffer_console_state_reads_only_the_framebuffer_vt_binding(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "vtconsole"
+    dummy = root / "vtcon0"
+    fb = root / "vtcon1"
+    dummy.mkdir(parents=True)
+    fb.mkdir()
+    (dummy / "name").write_text("(S) dummy device\n", encoding="ascii")
+    (dummy / "bind").write_text("1\n", encoding="ascii")
+    (fb / "name").write_text("(M) frame buffer device\n", encoding="ascii")
+    (fb / "bind").write_text("0\n", encoding="ascii")
+    monkeypatch.setattr(deploy, "VTCONSOLE_ROOT", root)
+
+    assert deploy._framebuffer_console_state() == {"path": str(fb), "bound": False}
+    (fb / "bind").write_text("1\n", encoding="ascii")
+    assert deploy._framebuffer_console_state()["bound"] is True
+
+
+@pytest.mark.parametrize(
+    ("flags", "writable"),
+    [("0100000", False), ("0100001", True), ("0100002", True)],
+)
+def test_framebuffer_fd_access_mode_is_parsed_as_octal(flags: str, writable: bool) -> None:
+    assert deploy._fd_flags_are_writable(flags) is writable
+
+
+def test_framebuffer_writer_scan_finds_only_writable_descriptors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "proc"
+    process = root / "4242"
+    (process / "fd").mkdir(parents=True)
+    (process / "fdinfo").mkdir()
+    (process / "fd" / "7").symlink_to("/dev/null")
+    (process / "fdinfo" / "7").write_text("pos:\t0\nflags:\t0100002\n", encoding="ascii")
+    monkeypatch.setattr(deploy, "PROC_ROOT", root)
+
+    assert deploy._framebuffer_writer_pids("/dev/null") == ["4242"]
+    (process / "fdinfo" / "7").write_text("pos:\t0\nflags:\t0100000\n", encoding="ascii")
+    assert deploy._framebuffer_writer_pids("/dev/null") == []
 
 
 def _write_tft_archive(path: Path, files: dict[str, bytes]) -> dict[str, str]:
@@ -406,8 +531,22 @@ def test_failed_tft_apply_restores_runtime_and_allows_same_release_retry(
     program_path = tmp_path / "usr" / "local" / "sbin" / "renderer"
     unit_path = tmp_path / "etc" / "systemd" / "display.service"
     dropin_path = tmp_path / "etc" / "systemd" / "display.service.d" / "95-release.conf"
+    cmdline_path = tmp_path / "boot" / "firmware" / "cmdline.txt"
+    proc_cmdline_path = tmp_path / "proc-cmdline"
+    vtconsole_root = tmp_path / "sys" / "class" / "vtconsole"
     program_path.parent.mkdir(parents=True)
     unit_path.parent.mkdir(parents=True)
+    cmdline_path.parent.mkdir(parents=True)
+    cmdline_path.write_bytes(b"console=tty1 vt.global_cursor_default=0\n")
+    proc_cmdline_path.write_text("console=tty1 vt.global_cursor_default=0\n", encoding="ascii")
+    dummy_vt = vtconsole_root / "vtcon0"
+    framebuffer_vt = vtconsole_root / "vtcon1"
+    dummy_vt.mkdir(parents=True)
+    framebuffer_vt.mkdir()
+    (dummy_vt / "name").write_text("(S) dummy device\n", encoding="ascii")
+    (dummy_vt / "bind").write_text("1\n", encoding="ascii")
+    (framebuffer_vt / "name").write_text("(M) frame buffer device\n", encoding="ascii")
+    (framebuffer_vt / "bind").write_text("0\n", encoding="ascii")
     old_program = b"old renderer"
     old_unit = b"old unit"
     program_path.write_bytes(old_program)
@@ -418,6 +557,10 @@ def test_failed_tft_apply_restores_runtime_and_allows_same_release_retry(
     monkeypatch.setattr(deploy, "PROGRAM_PATH", program_path)
     monkeypatch.setattr(deploy, "UNIT_PATH", unit_path)
     monkeypatch.setattr(deploy, "DROPIN_PATH", dropin_path)
+    monkeypatch.setattr(deploy, "CMDLINE_PATH", cmdline_path)
+    monkeypatch.setattr(deploy, "PROC_CMDLINE_PATH", proc_cmdline_path)
+    monkeypatch.setattr(deploy, "VTCONSOLE_ROOT", vtconsole_root)
+    monkeypatch.setattr(deploy, "_fbcon_map_is_safe_for_tft", lambda _framebuffer: True)
     monkeypatch.setattr(
         deploy,
         "_read_root_file",
@@ -428,7 +571,12 @@ def test_failed_tft_apply_restores_runtime_and_allows_same_release_retry(
         "_preflight_snapshot",
         lambda _unit_hash, _renderer_hash: {
             "checks": {"ready": True},
-            "state": {"preserved_units": {}, "gpio17": "gpio unchanged"},
+            "state": {
+                "preserved_units": {},
+                "gpio17": "gpio unchanged",
+                "framebuffer": "/dev/fb0",
+                "cmdline_sha256": hashlib.sha256(cmdline_path.read_bytes()).hexdigest(),
+            },
         },
     )
     monkeypatch.setattr(
@@ -461,6 +609,7 @@ def test_failed_tft_apply_restores_runtime_and_allows_same_release_retry(
     assert candidate_restart_failed
     assert program_path.read_bytes() == old_program
     assert unit_path.read_bytes() == old_unit
+    assert cmdline_path.read_bytes() == b"console=tty1 vt.global_cursor_default=0\n"
     assert not (release_root / release_id).exists()
 
     retry_path = release_root / release_id
@@ -619,7 +768,8 @@ def test_panel_mirror_is_truthfully_labeled_and_polled_four_times_per_second() -
     html = (ROOT / "web" / "gimbal_panel.html").read_text(encoding="utf-8")
 
     assert "螢幕輸出預覽" in html
-    assert "這是顯示程式送出的畫面；螢幕本身不會回傳畫面。" in html
+    assert 'alt="Pi TFT 顯示程式輸出的畫面預覽"' in html
+    assert "螢幕本身不會回傳畫面" not in html
     assert "X-Display-Source" in html
     assert "response.headers.get('X-Display-Source') !== 'renderer-output'" in html
     assert "X-Display-Heartbeat-At" in html

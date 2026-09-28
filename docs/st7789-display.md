@@ -42,10 +42,11 @@ Device Tree 將 `gimbal-st7789` 設為第一個相容名稱，因此核心會載
 
 這是專用狀態螢幕，Linux framebuffer console 不應同時把 `tty1` 文字寫到 TFT；只加
 `vt.global_cursor_default=0` 只會隱藏游標，不會停掉主控台文字。當 `/proc/fb` 只有 `fb0`
-時，核心參數 `fbcon=map:1` 可讓 framebuffer console 不接管 `fb0`。設定需備份並安全修改
-`cmdline.txt`，重開機後確認 `con2fbmap 1` 不再指向 `fb0`、framebuffer `vtconsole` 未綁定，
-再宣稱 renderer 是唯一畫面 writer。此開機設定不會即時生效；修改後需標記「目前運行／下次
-開機待驗證」，不能只靠游標消失當作已完成。
+時，只有在 ST7789 是唯一註冊的 framebuffer（`/proc/fb` 僅有 `fb0`）時，核心參數 `fbcon=map:1` 才可讓 framebuffer console 不接管 `fb0`。設定需備份並安全修改
+`cmdline.txt`，並確認目前 framebuffer `vtconsole` 已解除綁定、唯一可寫開啟 `fb0` 的程序是
+TFT renderer。正式遷移與一般 TFT 發布會備份並原子寫入此參數，不會自動重開機。下次重開機後
+才確認 `/proc/cmdline` 含有該參數、`con2fbmap 1` 不再指向 `fb0` 且 framebuffer `vtconsole`
+仍未綁定；在此之前只能標記「目前運行已驗證／下次開機待驗證」，不能只靠游標消失當作完成。
 
 面板型號、240×320 解析度與四線 SPI 依照螢幕 PCB 標示，不依照賣場圖片。初始化
 採 ST7789 通用命令序列；若日後換面板或出現顏色順序／方向不同，應調整初始化或

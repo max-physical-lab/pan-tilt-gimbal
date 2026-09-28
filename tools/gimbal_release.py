@@ -26,14 +26,14 @@ MANIFEST_SCHEMA = "pan-tilt-gimbal.release-manifest.v1"
 PREFLIGHT_SCHEMA = "pan-tilt-gimbal.release-preflight.v1"
 RECEIPT_SCHEMA = "pan-tilt-gimbal.release-receipt.v1"
 APPROVED_MIGRATION_COMMIT = "0da4b072d5a98b4a03a8f68528c6bd3863cfd8a7"
-APPROVED_MIGRATION_DEPLOYER_SHA256 = "fd0952b82a17c9ee013527a726bd8f2fa6b39c7b7e0e037cf366bb3edb8a676b"
+APPROVED_MIGRATION_DEPLOYER_SHA256 = "a0982b9926b1675035434c0b8923afadfca6b41881f5ec7cae3bae0091f5d603"
 LYRA_HOST = "Lyra"
 LYRA_TARGET = "chenliangyu@100.99.30.38"
 MIGRATION_DEPLOYER = "deploy/migrate-legacy-tft.sh"
-MIGRATION_LOCK = "/run/lock/pan-tilt-gimbal-tft-migration.lock"
+TFT_OPERATION_LOCK = "/run/lock/pan-tilt-gimbal-tft-operation.lock"
 TAILNET_PANEL_DEPLOYER = "deploy/deploy-gimbal-tailnet-panel.sh"
 APPROVED_TAILNET_PANEL_DEPLOYER_SHA256 = "6702cbd1b2b50fbd312f69b7b1f1fbe2e3ecb894cae52f646d336a8878fac30a"
-APPROVED_TFT_STATUS_DEPLOYER_SHA256 = "4eec9e8f4120d4fb993f3324f2f97f5fe46ee36451a54a0fac805f0b14d0d6ef"
+APPROVED_TFT_STATUS_DEPLOYER_SHA256 = "9a918f359839de4242e52fbbe94f2ffc2fa354c35dba0f9a5deac406f5a28197"
 IMU_OBSERVER_DEPLOYER = "deploy/deploy-gimbal-imu-observer-release.sh"
 APPROVED_IMU_OBSERVER_DEPLOYER_SHA256 = "99ad2e50e0ec53405f15bf5d0788a92d0c80c2ecdc7bf0693cf27994ecfbd7d2"
 CAMERA_STREAM_DEPLOYER = "deploy/deploy-gimbal-camera-stream-release.sh"
@@ -258,6 +258,9 @@ TFT_STATUS_PREFLIGHT_CHECKS = frozenset(
         "release_dropin_is_managed",
         "preserved_services_readable",
         "gpio17_readable",
+        "framebuffer_console_unbound",
+        "framebuffer_writer_is_renderer",
+        "kernel_fbcon_boot_argument_is_safe",
     }
 )
 TFT_STATUS_RUNTIME_CHECKS = frozenset(
@@ -274,6 +277,10 @@ TFT_STATUS_RUNTIME_CHECKS = frozenset(
         "frame_sequence_advanced",
         "preserved_services_unchanged_at_apply",
         "gpio17_unchanged_at_apply",
+        "fbcon_boot_argument_persisted",
+        "fbcon_mapping_is_safe",
+        "framebuffer_console_unbound",
+        "framebuffer_writer_is_renderer",
     }
 )
 TFT_STATUS_PRESERVED_SERVICES = frozenset(
@@ -302,6 +309,10 @@ MIGRATION_PREFLIGHT_CHECKS = frozenset(
         "new_tft_paths_unowned",
         "legacy_boot_include_exact",
         "cmdline_cursor_setting_safe",
+        "cmdline_fbcon_setting_safe",
+        "framebuffer_console_identified",
+        "framebuffer_console_bind_sysfs_writable",
+        "framebuffer_topology_single_tft_fb0",
         "legacy_runtime_panel_and_driver_present",
         "gpio17_output_state_readable",
         "migration_lock_clear",
@@ -1260,6 +1271,7 @@ def build_manifest(
     check_dirty: bool = True,
     created_at_utc: str | None = None,
     head_at_plan: str | None = None,
+    selected_component: str | None = None,
     git: GitRepository | None = None,
 ) -> dict[str, Any]:
     root = root.resolve()
@@ -1272,6 +1284,10 @@ def build_manifest(
             actual = project.get("name") if isinstance(project, dict) else None
             raise ReleaseError(f"Expected project {REPOSITORY_NAME}, found {actual or root.name}.")
     validate_component_map()
+    if selected_component is not None and (
+        not isinstance(selected_component, str) or selected_component not in COMPONENTS
+    ):
+        raise ReleaseError(f"Unknown component selection: {selected_component!r}.")
     git = git or GitRepository(root)
     base = git.resolve_commit(base_revision)
     commit = git.resolve_commit(commit_revision)
@@ -1282,8 +1298,23 @@ def build_manifest(
         )
 
     changes = sorted(git.changed_paths(base, commit), key=lambda entry: entry[1])
-    changed_records = [_file_record(git, commit, path, status) for status, path in changes]
-    path_components: dict[str, str] = {record["path"]: component_for_path(record["path"]) for record in changed_records}
+    all_changed_records = [_file_record(git, commit, path, status) for status, path in changes]
+    all_path_components: dict[str, str] = {
+        record["path"]: component_for_path(record["path"]) for record in all_changed_records
+    }
+    if selected_component is not None:
+        changed_records = [
+            record
+            for record in all_changed_records
+            if all_path_components[record["path"]] == selected_component
+        ]
+        if not changed_records:
+            raise ReleaseError(f"Candidate has no changed files for component {selected_component!r}.")
+    else:
+        changed_records = all_changed_records
+    path_components: dict[str, str] = {
+        record["path"]: all_path_components[record["path"]] for record in changed_records
+    }
     component_ids = sorted(set(path_components.values()))
     for record in changed_records:
         component_id = path_components[record["path"]]
@@ -1471,6 +1502,8 @@ def build_manifest(
             {(item["host"], item["unit"]) for component in component_records for item in component["restart_set"]}
         ),
     }
+    if selected_component is not None:
+        manifest["selected_component"] = selected_component
     manifest["restart_set"] = [{"host": host, "unit": unit} for host, unit in manifest["restart_set"]]
     return _seal_manifest(manifest)
 
@@ -1525,6 +1558,7 @@ def revalidate_manifest(
         check_dirty=check_dirty,
         created_at_utc=created,
         head_at_plan=head_at_plan,
+        selected_component=manifest.get("selected_component"),
         git=git,
     )
     if expected != manifest:
@@ -1689,6 +1723,7 @@ def _migration_backup_status(
         "p900-tft-backlight.service": "e9d421a5aa4d89bf623dea4d25df1f453ed3eb22dabc35979accf1c734219a4b",
         "p900-st7789.bin": "faf4ba533f3ca481ee95e20e7074a0724399d662948191cc1815f044fb0b5255",
         "p900-st7789.txt": "4489e646e7d6d4df9fb0d57176d052c2bb1513d1356f2063e2d5bd7f52ae7052",
+        "framebuffer-console.txt": receipt.get("framebuffer_console_backup_sha256"),
     }
     for name, expected_hash in expected_files.items():
         valid_expected_hash = (
@@ -1766,7 +1801,7 @@ from typing import Any
 
 mode, expected_release, *units = sys.argv[1:]
 TARGET_MODEL = \"Raspberry Pi 4 Model B\"
-LOCK = Path(\"/run/lock/pan-tilt-gimbal-tft-migration.lock\")
+LOCK = Path(\"/run/lock/pan-tilt-gimbal-tft-operation.lock\")
 STATUS = Path(\"/run/pan-tilt-gimbal-tft-display/status.json\")
 RECEIPT = Path(\"/var/lib/pan-tilt-gimbal/releases/tft-migration-\" + expected_release + \".json\")
 
@@ -1868,6 +1903,43 @@ def migration_preflight():
     cmdline_cursor_setting_safe = cursor_legacy_shape and len(cursor_values) <= 1 and all(
         value == cursor_arg for value in cursor_values
     )
+    fbcon_arg = \"fbcon=map:1\"
+    fbcon_values = re.findall(r\"fbcon=\\S+\", cursor_line)
+    cmdline_fbcon_setting_safe = cursor_legacy_shape and len(fbcon_values) <= 1 and all(
+        value == fbcon_arg for value in fbcon_values
+    )
+    framebuffer_vtcons = []
+    try:
+        for vtcon in sorted(Path(\"/sys/class/vtconsole\").glob(\"vtcon*\")):
+            try:
+                if \"frame buffer device\" in (vtcon / \"name\").read_text(encoding=\"ascii\").lower():
+                    framebuffer_vtcons.append(vtcon)
+            except OSError:
+                framebuffer_vtcons.append(vtcon)
+    except OSError:
+        framebuffer_vtcons = []
+    framebuffer_console_binding = None
+    framebuffer_console_path = None
+    try:
+        if len(framebuffer_vtcons) == 1:
+            framebuffer_console_path = framebuffer_vtcons[0]
+            binding = (framebuffer_console_path / \"bind\").read_text(encoding=\"ascii\").strip()
+            if binding in {\"0\", \"1\"}:
+                framebuffer_console_binding = binding
+    except (OSError, UnicodeDecodeError):
+        framebuffer_console_binding = None
+    try:
+        framebuffer_entries = [
+            line.strip() for line in Path("/proc/fb").read_text(encoding="ascii").splitlines() if line.strip()
+        ]
+        framebuffer_device = os.path.realpath("/sys/class/graphics/fb0/device")
+        framebuffer_topology_single_tft_fb0 = (
+            len(framebuffer_entries) == 1
+            and re.fullmatch(r"0\\s+.+", framebuffer_entries[0]) is not None
+            and "/spi0.0/" in f"{framebuffer_device.rstrip('/')}/"
+        )
+    except (OSError, UnicodeDecodeError):
+        framebuffer_topology_single_tft_fb0 = False
     gpio17 = value([\"sudo\", \"-n\", \"pinctrl\", \"get\", \"17\"])
     try:
         panel_uevent = Path(\"/sys/bus/spi/devices/spi0.0/uevent\").read_text(encoding=\"utf-8\")
@@ -1914,6 +1986,13 @@ def migration_preflight():
         \"legacy_boot_include_exact\": config_lines.count(\"include p900-st7789.txt\") == 1
             and not any(re.match(r\"^\\s*include\\s+.*gimbal-st7789\", line) for line in config_lines),
         \"cmdline_cursor_setting_safe\": cmdline_cursor_setting_safe,
+        \"cmdline_fbcon_setting_safe\": cmdline_fbcon_setting_safe,
+        \"framebuffer_console_identified\": framebuffer_console_binding in {\"0\", \"1\"},
+        \"framebuffer_console_bind_sysfs_writable\": (
+            framebuffer_console_path is not None
+            and command([\"sudo\", \"-n\", \"/usr/bin/test\", \"-w\", str(framebuffer_console_path / \"bind\")]).returncode == 0
+        ),
+        \"framebuffer_topology_single_tft_fb0\": framebuffer_topology_single_tft_fb0,
         \"legacy_runtime_panel_and_driver_present\": panel_compatible == \"p900-st7789\"
             and panel_values.get(\"OF_COMPATIBLE_1\") == \"panel-mipi-dbi-spi\"
             and driver == \"panel-mipi-dbi-spi\",
@@ -1929,6 +2008,11 @@ def migration_preflight():
         \"checks\": checks,
         \"services\": services,
         \"gpio17_observed\": gpio17,
+        \"framebuffer_console\": {
+            \"path\": str(framebuffer_console_path) if framebuffer_console_path is not None else \"unknown\",
+            \"bound_before\": framebuffer_console_binding,
+            \"will_unbind_during_apply\": framebuffer_console_binding == \"1\",
+        },
         \"runtime_panel_compatible\": panel_compatible,
         \"temporary_experiment_observed\": {\"state\": exp_state or \"unknown\", \"pid\": exp_pid or \"unknown\"},
         \"release_identity\": \"unknown\",
@@ -1984,6 +2068,18 @@ def migration_verify():
     boot_overlay_configured = boot_config_lines.count(\"include gimbal-st7789.txt\") == 1 and not any(
         re.match(r\"^\\s*include\\s+.*p900-st7789\", line) for line in boot_config_lines
     )
+    framebuffer_vtcons = []
+    try:
+        framebuffer_vtcons = [
+            path for path in sorted(Path(\"/sys/class/vtconsole\").glob(\"vtcon*\"))
+            if \"frame buffer device\" in (path / \"name\").read_text(encoding=\"ascii\").lower()
+        ]
+        framebuffer_console_binding = (
+            (framebuffer_vtcons[0] / \"bind\").read_text(encoding=\"ascii\").strip()
+            if len(framebuffer_vtcons) == 1 else \"unknown\"
+        )
+    except (OSError, UnicodeDecodeError):
+        framebuffer_console_binding = \"unknown\"
     checks = {
         \"new_display_active_and_enabled\": services[\"pan-tilt-gimbal-tft-display.service\"][\"active\"] == \"active\"
             and services[\"pan-tilt-gimbal-tft-display.service\"][\"enabled\"] == \"enabled\",
@@ -2001,7 +2097,11 @@ def migration_verify():
         \"migration_receipt_matches_release\": receipt.get(\"release_id\") == expected_release
             and receipt.get(\"runtime_verified\") is True
             and receipt.get(\"migration_state\") == \"runtime_verified\"
+            and receipt.get(\"framebuffer_console_binding_after\") == \"0\"
+            and receipt.get(\"framebuffer_console_backup_sha256\") is not None
             and receipt.get(\"reboot_performed\") is False,
+        \"framebuffer_console_unbound\": len(framebuffer_vtcons) == 1
+            and framebuffer_console_binding == \"0\",
         \"rollback_backup_present\": backup_dir_exists,
         \"runtime_sources_healthy\": isinstance(source_errors, dict)
             and all(key in source_errors and source_errors[key] is None for key in (\"api\", \"fan\")),
@@ -2019,6 +2119,10 @@ def migration_verify():
         \"process_id\": pid or \"unknown\",
         \"status_release_id_cross_check\": reported_status_id or \"unknown\",
         \"runtime_panel_compatible\": panel_compatible,
+        \"framebuffer_console\": {
+            \"binding\": framebuffer_console_binding,
+            \"path\": str(framebuffer_vtcons[0]) if len(framebuffer_vtcons) == 1 else \"unknown\",
+        },
         \"boot_persistence_verified\": panel_compatible == \"gimbal-st7789\" and boot_overlay_configured,
         \"rollback_backup_checks\": backup_status.get(\"checks\", {}),
         \"backup_dir\": backup_dir if backup_dir_exists else None,
@@ -2546,6 +2650,9 @@ def verify_release(root: Path, manifest: dict[str, Any], *, preflight: bool = Fa
                 "running_release_identity": remote.get("runtime_release", {}),
                 "preserved_services": remote.get("preserved_services", {}),
                 "gpio17_unchanged": remote.get("gpio17_unchanged"),
+                "framebuffer_writer_pids": remote.get("framebuffer_writer_pids", []),
+                "fbcon_parameter_effective": remote.get("fbcon_parameter_effective"),
+                "reboot_required": remote.get("reboot_required"),
                 "backup_directory": remote.get("backup_directory"),
                 "rollback_supported": remote.get("rollback_supported") is True,
             }
@@ -2816,6 +2923,29 @@ def _apply_tft_status_release(
             "TFT status adapter returned success without the exact screen-frame and non-interference receipt; "
             "deployment state requires read-only verification."
         )
+    boot_console_isolation = payload.get("boot_console_isolation")
+    if not isinstance(boot_console_isolation, dict) or set(boot_console_isolation) != {
+        "parameter",
+        "persisted",
+        "effective_this_boot",
+        "reboot_required",
+        "cmdline_before_sha256",
+        "cmdline_after_sha256",
+    }:
+        raise ReleaseError("TFT status adapter returned no valid boot-console isolation receipt.")
+    if (
+        boot_console_isolation.get("parameter") != "fbcon=map:1"
+        or boot_console_isolation.get("persisted") is not True
+        or type(boot_console_isolation.get("effective_this_boot")) is not bool
+        or type(boot_console_isolation.get("reboot_required")) is not bool
+        or boot_console_isolation["reboot_required"] != (not boot_console_isolation["effective_this_boot"])
+        or any(
+            not isinstance(boot_console_isolation.get(key), str)
+            or not SHA256_RE.fullmatch(boot_console_isolation[key])
+            for key in ("cmdline_before_sha256", "cmdline_after_sha256")
+        )
+    ):
+        raise ReleaseError("TFT status adapter returned an inconsistent boot-console isolation receipt.")
     backup_directory = payload.get("backup_directory")
     if (
         not isinstance(backup_directory, str)
@@ -2843,6 +2973,7 @@ def _apply_tft_status_release(
         "rollback_supported": True,
         "reboot_performed": False,
         "boot_persistence_verified": False,
+        "boot_console_isolation": boot_console_isolation,
         "safety_receipts": {
             "gpio17_unchanged": True,
             "temporary_experiments_stopped": False,
@@ -3096,7 +3227,12 @@ def _validate_success_receipt(receipt: dict[str, Any]) -> None:
         "safety_receipts",
         "receipt_sha256",
     }
-    allowed_key_sets = {frozenset(expected_keys), frozenset(expected_keys | {"boot_persistence_verified"})}
+    allowed_key_sets = {
+        frozenset(expected_keys),
+        frozenset(expected_keys | {"boot_persistence_verified"}),
+        frozenset(expected_keys | {"boot_console_isolation"}),
+        frozenset(expected_keys | {"boot_persistence_verified", "boot_console_isolation"}),
+    }
     if receipt.get("schema") != RECEIPT_SCHEMA or frozenset(receipt) not in allowed_key_sets:
         raise ReleaseError("Release receipt does not match the supported receipt schema.")
     supplied = receipt.get("receipt_sha256")
@@ -3116,6 +3252,28 @@ def _validate_success_receipt(receipt: dict[str, Any]) -> None:
     ):
         raise ReleaseError("Rollback is supported only for component_ids naming one approved Lyra runtime component.")
     component_id = component_ids[0]
+    if "boot_console_isolation" in receipt:
+        isolation = receipt["boot_console_isolation"]
+        if component_id != "tft-status-deployer" or not isinstance(isolation, dict) or set(isolation) != {
+            "parameter",
+            "persisted",
+            "effective_this_boot",
+            "reboot_required",
+            "cmdline_before_sha256",
+            "cmdline_after_sha256",
+        }:
+            raise ReleaseError("Release receipt has an invalid TFT boot-console isolation record.")
+        if (
+            isolation.get("parameter") != "fbcon=map:1"
+            or isolation.get("persisted") is not True
+            or type(isolation.get("effective_this_boot")) is not bool
+            or isolation.get("reboot_required") is not (not isolation.get("effective_this_boot"))
+            or not isinstance(isolation.get("cmdline_before_sha256"), str)
+            or not SHA256_RE.fullmatch(isolation["cmdline_before_sha256"])
+            or not isinstance(isolation.get("cmdline_after_sha256"), str)
+            or not SHA256_RE.fullmatch(isolation["cmdline_after_sha256"])
+        ):
+            raise ReleaseError("Release receipt has an invalid TFT boot-console isolation record.")
     if receipt.get("rollback_supported") is not True:
         raise ReleaseError("Rollback is not supported by this release receipt.")
     if "boot_persistence_verified" in receipt and receipt["boot_persistence_verified"] is not False:
@@ -3433,6 +3591,11 @@ def build_parser() -> argparse.ArgumentParser:
     plan.add_argument("--base", required=True, help="base commit for the candidate file diff")
     plan.add_argument("--commit", default="HEAD", help="candidate commit; defaults to HEAD")
     plan.add_argument(
+        "--component",
+        choices=sorted(COMPONENTS),
+        help="create a hash-sealed plan for exactly one component from a multi-component commit",
+    )
+    plan.add_argument(
         "--allow-non-head",
         action="store_true",
         help="allow a non-HEAD candidate for read-only review; apply will still refuse it",
@@ -3469,6 +3632,7 @@ def main(argv: list[str] | None = None, *, root: Path | None = None) -> int:
                 args.base,
                 args.commit,
                 allow_non_head=args.allow_non_head,
+                selected_component=args.component,
             )
             _print_json(manifest)
             return 0

@@ -70,9 +70,11 @@ config_hash=''
 committed=0
 mutating=0
 recovery_failed=0
+framebuffer_console_path=''
+framebuffer_console_binding_before=''
 
 write_receipt_state() {
-  sudo -n /usr/bin/python3 - "$receipt" "$release_id" "$1" "$2" <<'PY'
+  sudo -n /usr/bin/python3 - "$receipt" "$release_id" "$1" "$2" "${3:-}" <<'PY'
 import json
 import os
 import sys
@@ -84,6 +86,9 @@ payload = json.loads(target.read_text(encoding="utf-8"))
 assert payload.get("release_id") == sys.argv[2]
 payload["migration_state"] = sys.argv[3]
 payload["runtime_verified"] = sys.argv[4] == "true"
+if sys.argv[5]:
+    assert sys.argv[5] in {"0", "1"}
+    payload["framebuffer_console_binding_after"] = sys.argv[5]
 fd, temporary = tempfile.mkstemp(prefix=f".{target.name}.", dir=target.parent)
 try:
     with os.fdopen(fd, "w", encoding="utf-8") as stream:
@@ -120,6 +125,42 @@ runtime_panel_bound() {
       || printf '%s\n' "$compatible" | grep -Fxq 'OF_COMPATIBLE_0=gimbal-st7789'; }
 }
 
+get_framebuffer_console_state() {
+  local path name binding matches=0 found_path='' found_binding=''
+  for path in /sys/class/vtconsole/vtcon*; do
+    [[ -r "$path/name" && -r "$path/bind" ]] || continue
+    name="$(cat "$path/name" 2>/dev/null || true)"
+    if [[ "${name,,}" == *"frame buffer device"* ]]; then
+      matches=$((matches + 1))
+      found_path="$path"
+      found_binding="$(cat "$path/bind" 2>/dev/null || true)"
+    fi
+  done
+  [[ "$matches" -eq 1 && ( "$found_binding" == 0 || "$found_binding" == 1 ) ]] || return 1
+  printf '%s %s\n' "$found_path" "$found_binding"
+}
+
+set_framebuffer_console_binding() {
+  local desired=$1 state path binding
+  [[ "$desired" == 0 || "$desired" == 1 ]] || return 1
+  state="$(get_framebuffer_console_state)" || return 1
+  read -r path binding <<< "$state"
+  [[ "$path" == "$framebuffer_console_path" ]] || return 1
+  if [[ "$binding" != "$desired" ]]; then
+    printf '%s\n' "$desired" | sudo -n tee "$path/bind" >/dev/null || return 1
+  fi
+  [[ "$(sudo -n cat "$path/bind")" == "$desired" ]]
+}
+
+framebuffer_topology_single_tft_fb0() {
+  local count device
+  count="$(awk 'NF { count++ } END { print count + 0 }' /proc/fb 2>/dev/null || true)"
+  [[ "$count" == 1 ]] || return 1
+  grep -Eq '^0[[:space:]]+[^[:space:]]' /proc/fb || return 1
+  device="$(readlink -f /sys/class/graphics/fb0/device 2>/dev/null || true)"
+  [[ "/${device#/}/" == */spi0.0/* ]]
+}
+
 recover_gimbal() {
   local current_hash current_gpio
   echo 'Post-migration TFT rollback did not finish; restoring the active Gimbal display.' >&2
@@ -144,6 +185,10 @@ recover_gimbal() {
   else
     echo 'Recovery preserved a concurrently changed kernel command line.' >&2
     recovery_failed=1
+  fi
+  if [[ -n "$framebuffer_console_path" ]]; then
+    set_framebuffer_console_binding 0 || recovery_failed=1
+    framebuffer_console_unbound || recovery_failed=1
   fi
   runtime_panel_bound || recovery_failed=1
   [[ "$(sudo -n cat /sys/bus/spi/devices/spi0.0/uevent 2>/dev/null || true)" == "$runtime_panel_before" ]] \
@@ -231,12 +276,13 @@ release_id = sys.argv[2]
 root = Path(sys.argv[3])
 payload = json.loads(receipt.read_text(encoding="utf-8"))
 assert payload.get("release_id") == release_id
-assert payload.get("runtime_verified") is True
-assert payload.get("migration_state") == "runtime_verified"
+receipt_state = payload.get("migration_state")
+assert receipt_state in {"runtime_verified", "rolled_back"}
+assert payload.get("runtime_verified") is (receipt_state == "runtime_verified")
 backup = Path(payload.get("backup_dir", ""))
 assert backup.parent == root and not backup.is_symlink() and backup.is_dir()
 assert re.fullmatch(r"[0-9]{8}T[0-9]{6}Z-[0-9a-f]{12}", backup.name)
-  fields = (
+fields = (
     backup,
     payload.get("boot_config_runtime_sha256"),
     payload.get("boot_config_before_sha256"),
@@ -251,18 +297,28 @@ assert re.fullmatch(r"[0-9]{8}T[0-9]{6}Z-[0-9a-f]{12}", backup.name)
     payload.get("firmware_sha256"),
     payload.get("boot_overlay_sha256"),
     payload.get("migration_state"),
+    payload.get("framebuffer_console_binding_before"),
+    payload.get("framebuffer_console_backup_sha256"),
+    payload.get("framebuffer_console_path"),
+    payload.get("framebuffer_console_binding_after"),
 )
 assert all(isinstance(value, str) and value for value in fields)
 assert (fields[13] == "runtime_verified" and payload.get("runtime_verified") is True) or (
     fields[13] == "rolled_back" and payload.get("runtime_verified") is False
 )
-for value in fields[1:5] + fields[6:13]:
+assert fields[14] in {"0", "1"}
+assert re.fullmatch(r"/sys/class/vtconsole/vtcon[0-9]+", fields[16])
+assert fields[17] in {"0", "1"}
+assert (fields[17] == "0" and fields[13] == "runtime_verified") or (
+    fields[17] == fields[14] and fields[13] == "rolled_back"
+)
+for value in fields[1:5] + fields[6:13] + fields[15:16]:
     assert re.fullmatch(r"[0-9a-f]{64}", value)
 assert payload.get("reboot_performed") is False
 print("\n".join(str(value) for value in fields))
 PY
 )
-[[ ${#fields[@]} -eq 14 ]]
+[[ ${#fields[@]} -eq 18 ]]
 backup_dir=${fields[0]}
 runtime_config_hash=${fields[1]}
 prior_config_hash=${fields[2]}
@@ -277,19 +333,29 @@ backlight_unit_hash=${fields[10]}
 firmware_hash=${fields[11]}
 config_hash=${fields[12]}
 receipt_state=${fields[13]}
+framebuffer_console_binding_before=${fields[14]}
+framebuffer_console_backup_hash=${fields[15]}
+framebuffer_console_path=${fields[16]}
+framebuffer_console_binding_after=${fields[17]}
 
-exec 9>/run/lock/pan-tilt-gimbal-tft-migration.lock
+exec 9>/run/lock/pan-tilt-gimbal-tft-operation.lock
 flock -n 9 || { echo 'Another TFT operation owns the release lock.' >&2; exit 3; }
 test "$(hostname -s)" = Lyra
 test "$(sudo -n sha256sum "$backup_dir/config.txt" | awk '{print $1}')" = "$prior_config_hash"
 test "$(sudo -n sha256sum "$backup_dir/cmdline.txt" | awk '{print $1}')" = "$cmdline_prior_hash"
+framebuffer_console_state_now="$(get_framebuffer_console_state)"
+[[ "$framebuffer_console_state_now" == "$framebuffer_console_path $framebuffer_console_binding_after" ]] || {
+  echo 'Framebuffer-console state differs from the migration receipt; refusing rollback.' >&2
+  exit 1
+}
 for item in \
   "$backup_dir/p900-tft-display:b2a80f23fc1aa97d7ab1a772fbf87bffe4813aab84a2b34b0b4e7cb1d1bf3a6a" \
   "$backup_dir/p900-tft-backlight-on:e4f6d43851c2be9982b401c8d92f3856de72dde165ff693da79dad535c1c63b1" \
   "$backup_dir/p900-tft-display.service:05933c82c2c075b01d39040e5a69b3bbf8bbcfc676b8e6e7d29ebb6fcbd2cb7d" \
   "$backup_dir/p900-tft-backlight.service:e9d421a5aa4d89bf623dea4d25df1f453ed3eb22dabc35979accf1c734219a4b" \
   "$backup_dir/p900-st7789.bin:faf4ba533f3ca481ee95e20e7074a0724399d662948191cc1815f044fb0b5255" \
-  "$backup_dir/p900-st7789.txt:4489e646e7d6d4df9fb0d57176d052c2bb1513d1356f2063e2d5bd7f52ae7052"; do
+  "$backup_dir/p900-st7789.txt:4489e646e7d6d4df9fb0d57176d052c2bb1513d1356f2063e2d5bd7f52ae7052" \
+  "$backup_dir/framebuffer-console.txt:$framebuffer_console_backup_hash"; do
   file=${item%%:*}; expected=${item#*:}
   test "$(sudo -n sha256sum "$file" | awk '{print $1}')" = "$expected"
 done
@@ -309,6 +375,7 @@ if [[ "$receipt_state" == rolled_back ]]; then
   test "$(systemctl is-enabled pan-tilt-gimbal-tft-backlight.service || true)" = disabled
   runtime_panel_bound
   test "$(sudo -n cat /sys/bus/spi/devices/spi0.0/uevent)" = "$runtime_panel_before"
+  [[ "$(get_framebuffer_console_state)" == "$framebuffer_console_path $framebuffer_console_binding_before" ]]
   sudo -n /usr/bin/python3 - "$legacy_status" <<'PY'
 import json
 import sys
@@ -319,6 +386,8 @@ display = payload.get("display", {})
 assert display.get("state") == "rendered"
 assert isinstance(display.get("render_count"), int) and display["render_count"] >= 1
 PY
+  set_framebuffer_console_binding "$framebuffer_console_binding_before"
+  write_receipt_state rolled_back false "$framebuffer_console_binding_before"
   printf 'TFT_MIGRATION_ROLLED_BACK release_id=%s old_renderer=active runtime_panel=unchanged reboot_performed=no\n' "$release_id"
   exit 0
 fi
@@ -388,6 +457,9 @@ restore_file_atomic "$backup_dir/config.txt" "$boot_config"
 test "$(sudo -n sha256sum "$boot_config" | awk '{print $1}')" = "$prior_config_hash"
 restore_file_atomic "$backup_dir/cmdline.txt" "$cmdline"
 test "$(sudo -n sha256sum "$cmdline" | awk '{print $1}')" = "$cmdline_prior_hash"
+set_framebuffer_console_binding "$framebuffer_console_binding_before"
+[[ "$(get_framebuffer_console_state)" == \
+  "$framebuffer_console_path $framebuffer_console_binding_before" ]]
 sudo -n systemctl daemon-reload >/dev/null
 sudo -n systemctl enable p900-tft-display.service p900-tft-backlight.service >/dev/null
 # The legacy status file is volatile, generated telemetry. Removing a stale
@@ -435,7 +507,7 @@ test "$(sudo -n sha256sum "$cmdline" | awk '{print $1}')" = "$cmdline_prior_hash
 # The receipt is the commit point. Until this atomic update, the exit handler
 # restores the known Gimbal TFT state and leaves all non-display services alone.
 trap '' INT TERM
-write_receipt_state rolled_back false
+write_receipt_state rolled_back false "$framebuffer_console_binding_before"
 committed=1
 mutating=0
 trap 'exit 130' INT
@@ -554,7 +626,7 @@ firmware_hash=${12}
 release_id=${13}
 source_commit=${14}
 
-lock=/run/lock/pan-tilt-gimbal-tft-migration.lock
+lock=/run/lock/pan-tilt-gimbal-tft-operation.lock
 exec 9>"$lock"
 flock -n 9 || { echo 'Another TFT migration owns the release lock' >&2; exit 3; }
 backup_root=/var/backups/pan-tilt-gimbal-tft-migrations
@@ -577,6 +649,9 @@ old_renderer_stopped=0
 old_units_disabled=0
 completed=0
 mutating=0
+framebuffer_console_path=''
+framebuffer_console_binding_before=''
+framebuffer_console_unbind_started=0
 
 restore_backup_atomic() {
   local source=$1 destination=$2 temporary
@@ -585,6 +660,39 @@ restore_backup_atomic() {
     sudo -n rm -f -- "$temporary" >/dev/null 2>&1 || true
     return 1
   fi
+}
+
+get_framebuffer_console_state() {
+  local path name binding matches=0 found_path='' found_binding=''
+  for path in /sys/class/vtconsole/vtcon*; do
+    [[ -r "$path/name" && -r "$path/bind" ]] || continue
+    name="$(cat "$path/name" 2>/dev/null || true)"
+    if [[ "${name,,}" == *"frame buffer device"* ]]; then
+      matches=$((matches + 1))
+      found_path="$path"
+      found_binding="$(cat "$path/bind" 2>/dev/null || true)"
+    fi
+  done
+  [[ "$matches" -eq 1 && ( "$found_binding" == 0 || "$found_binding" == 1 ) ]] || return 1
+  printf '%s %s\n' "$found_path" "$found_binding"
+}
+
+framebuffer_console_unbound() {
+  local state path binding
+  state="$(get_framebuffer_console_state)" || return 1
+  read -r path binding <<< "$state"
+  [[ "$path" == "$framebuffer_console_path" && "$binding" == 0 ]]
+}
+
+set_framebuffer_console_binding() {
+  local desired=$1 state path binding
+  [[ "$desired" == 0 || "$desired" == 1 ]] || return 1
+  state="$(get_framebuffer_console_state)" || return 1
+  read -r path binding <<< "$state"
+  if [[ "$binding" != "$desired" ]]; then
+    printf '%s\n' "$desired" | sudo -n tee "$path/bind" >/dev/null || return 1
+  fi
+  [[ "$(sudo -n cat "$path/bind")" == "$desired" ]]
 }
 
 rollback() {
@@ -689,12 +797,18 @@ PY
       sleep 1
     done
     [ "$legacy_rendered" -eq 1 ] || rollback_failed=1
+    if [ "$framebuffer_console_unbind_started" -eq 1 ]; then
+      set_framebuffer_console_binding "$framebuffer_console_binding_before" || rollback_failed=1
+    fi
+    framebuffer_console_state_after_rollback="$(get_framebuffer_console_state 2>/dev/null || true)"
+    [[ "$framebuffer_console_state_after_rollback" == \
+      "$framebuffer_console_path $framebuffer_console_binding_before" ]] || rollback_failed=1
     if [ "$old_units_disabled" -eq 1 ]; then
       echo 'Legacy P900 TFT units were re-enabled during rollback' >&2
     fi
     if sudo -n test -s "$receipt"; then
       if [ "$rollback_failed" -eq 0 ]; then recovery_state=rolled_back; else recovery_state=recovery_incomplete; fi
-      if ! sudo -n /usr/bin/python3 - "$receipt" "$recovery_state" <<'PY'
+      if ! sudo -n /usr/bin/python3 - "$receipt" "$recovery_state" "$framebuffer_console_binding_before" <<'PY'
 import json
 import os
 import sys
@@ -705,6 +819,9 @@ target = Path(sys.argv[1])
 payload = json.loads(target.read_text(encoding="utf-8"))
 payload["runtime_verified"] = False
 payload["migration_state"] = sys.argv[2]
+if sys.argv[2] == "rolled_back":
+    assert sys.argv[3] in {"0", "1"}
+    payload["framebuffer_console_binding_after"] = sys.argv[3]
 fd, temporary = tempfile.mkstemp(prefix=f".{target.name}.", dir=target.parent)
 try:
     with os.fdopen(fd, "w", encoding="utf-8") as stream:
@@ -771,6 +888,15 @@ printf '%s\n' "$gpio17_at_apply" | grep -Fq 'GPIO17 = output'
 printf '%s\n' "$gpio17_at_apply" | grep -Eq '\| (hi|lo)([[:space:]]|$)'
 driver_at_apply="$(readlink -f /sys/bus/spi/devices/spi0.0/driver 2>/dev/null || true)"
 test "$(basename "$driver_at_apply")" = panel-mipi-dbi-spi
+framebuffer_console_state_before="$(get_framebuffer_console_state)" || {
+  echo 'Refusing TFT migration because the Linux framebuffer console cannot be identified uniquely.' >&2
+  exit 1
+}
+read -r framebuffer_console_path framebuffer_console_binding_before <<< "$framebuffer_console_state_before"
+framebuffer_topology_single_tft_fb0 || {
+  echo 'Refusing fbcon=map:1 unless the ST7789 is the only registered framebuffer (fb0).' >&2
+  exit 1
+}
 for item in \
   "$display_src:$display_hash" "$display_unit_src:$display_unit_hash" \
   "$backlight_src:$backlight_hash" "$backlight_unit_src:$backlight_unit_hash" \
@@ -814,6 +940,7 @@ printf '%s\n' "$runtime_panel_before" | grep -Fxq 'OF_COMPATIBLE_1=panel-mipi-db
 boot_config_before_hash="$(sudo -n sha256sum "$boot_config" | awk '{print $1}')"
 cmdline_hash="$(sudo -n sha256sum /boot/firmware/cmdline.txt | awk '{print $1}')"
 cursor_arg='vt.global_cursor_default=0'
+fbcon_arg='fbcon=map:1'
 cmdline_line_count="$(sudo -n awk 'END { print NR }' "$cmdline")"
 if [ "$cmdline_line_count" -eq 2 ]; then
   cmdline_first_line="$(sudo -n awk 'NR == 1 { print; exit }' "$cmdline")"
@@ -841,8 +968,18 @@ if [ "$cursor_count" -gt 1 ] || { [ -n "$cursor_value" ] && [ "$cursor_value" !=
   exit 1
 fi
 if [ -z "$cursor_value" ]; then cmdline_new_content="$cmdline_new_content $cursor_arg"; fi
+fbcon_args="$(printf '%s\n' "$cmdline_new_content" | grep -Eo 'fbcon=[^[:space:]]+' || true)"
+fbcon_count="$(printf '%s\n' "$fbcon_args" | awk 'NF { count++ } END { print count + 0 }')"
+fbcon_value="$(printf '%s\n' "$fbcon_args" | awk 'NF { print; exit }')"
+if [ "$fbcon_count" -gt 1 ] || { [ -n "$fbcon_value" ] && [ "$fbcon_value" != "$fbcon_arg" ]; }; then
+  echo 'Refusing conflicting framebuffer-console mapping in cmdline.txt' >&2
+  exit 1
+fi
+if [ -z "$fbcon_value" ]; then cmdline_new_content="$cmdline_new_content $fbcon_arg"; fi
 cmdline_requires_rewrite=0
-if [ "$cmdline_line_count" -ne 1 ] || [ -z "$cursor_value" ]; then cmdline_requires_rewrite=1; fi
+if [ "$cmdline_line_count" -ne 1 ] || [ -z "$cursor_value" ] || [ -z "$fbcon_value" ]; then
+  cmdline_requires_rewrite=1
+fi
 
 verify_dir="$(mktemp -d /tmp/gimbal-tft-migration-verify.XXXXXX)"
 verify_root="$verify_dir/root"
@@ -899,14 +1036,33 @@ for pair in \
   source=${pair%%:*}; destination=${pair#*:}
   sudo -n cp -a "$source" "$destination"
 done
+[[ "$framebuffer_console_path" =~ ^/sys/class/vtconsole/vtcon[0-9]+$ ]] \
+  && [[ "$framebuffer_console_binding_before" == 0 || "$framebuffer_console_binding_before" == 1 ]]
+framebuffer_console_state_now="$(get_framebuffer_console_state)"
+[[ "$framebuffer_console_state_now" == "$framebuffer_console_path $framebuffer_console_binding_before" ]] || {
+  echo 'Framebuffer console ownership changed after preflight; refusing TFT migration.' >&2
+  exit 1
+}
+printf 'path=%s\nbinding_before=%s\n' \
+  "$framebuffer_console_path" "$framebuffer_console_binding_before" \
+  | sudo -n tee "$backup_dir/framebuffer-console.txt" >/dev/null
+sudo -n chmod 0600 "$backup_dir/framebuffer-console.txt"
+framebuffer_console_backup_hash="$(sudo -n sha256sum "$backup_dir/framebuffer-console.txt" | awk '{print $1}')"
 printf '%s\n' \
   "release_id=$release_id" "source_commit=$source_commit" \
   "display_sha256=$display_hash" "display_unit_sha256=$display_unit_hash" \
   "backlight_sha256=$backlight_hash" "backlight_unit_sha256=$backlight_unit_hash" \
   "config_sha256=$config_hash" "firmware_sha256=$firmware_hash" \
+  "framebuffer_console_before=$framebuffer_console_binding_before" \
+  "framebuffer_console_backup_sha256=$framebuffer_console_backup_hash" \
   | sudo -n tee "$backup_dir/manifest.txt" >/dev/null
 
 mutating=1
+if [[ "$framebuffer_console_binding_before" == 1 ]]; then
+  framebuffer_console_unbind_started=1
+  printf '0\n' | sudo -n tee "$framebuffer_console_path/bind" >/dev/null
+fi
+test "$(sudo -n cat "$framebuffer_console_path/bind")" = 0
 for item in \
   "$display_src:$display:root:root:0755" \
   "$display_unit_src:$display_unit:root:root:0644" \
@@ -951,6 +1107,8 @@ fi
 test "$(sudo -n sha256sum "$cmdline" | awk '{print $1}')" = "$new_cmdline_hash"
 test "$(sudo -n awk 'END { print NR }' "$cmdline")" -eq 1
 test "$(sudo -n grep -Eo 'vt[.]global_cursor_default=[^[:space:]]+' "$cmdline" | wc -l | tr -d ' ')" -eq 1
+test "$(sudo -n grep -Eo 'fbcon=[^[:space:]]+' "$cmdline" | wc -l | tr -d ' ')" -eq 1
+sudo -n grep -Fqw "$fbcon_arg" "$cmdline"
 
 # The panel/overlay is boot-loaded. Do not detach or reload its SPI device live;
 # the new renderer uses the already-bound 240x320 framebuffer. The renamed
@@ -1076,6 +1234,7 @@ test "$(systemctl is-enabled pan-tilt-gimbal-tft-display.service)" = enabled
 test "$(systemctl is-enabled pan-tilt-gimbal-tft-backlight.service)" = enabled
 test "$(systemctl is-active pan-tilt-gimbal-tft-display.service)" = active
 test "$(systemctl is-active pan-tilt-gimbal-tft-backlight.service)" = active
+framebuffer_console_unbound
 test "$(systemctl show pan-tilt-gimbal-api.service -p MainPID --value)" = "$api_pid_before"
 test "$(systemctl show pan-tilt-gimbal-imu-observer.service -p MainPID --value)" = "$imu_pid_before"
 test "$(systemctl show pan-tilt-gimbal-fan-api.service -p MainPID --value)" = "$fan_pid_before"
@@ -1087,7 +1246,7 @@ grep -Fxq 'OF_COMPATIBLE_1=panel-mipi-dbi-spi' /sys/bus/spi/devices/spi0.0/ueven
 test "$(grep -Fxc 'include gimbal-st7789.txt' "$boot_config")" -eq 1
 
 sudo -n install -d -o root -g root -m 0750 "${receipt%/*}"
-sudo -n /usr/bin/python3 - "$receipt" "$release_id" "$source_commit" "$display_hash" "$display_unit_hash" "$backlight_hash" "$backlight_unit_hash" "$config_hash" "$firmware_hash" "$backup_dir" "$driver_path" "$api_pid_before" "$imu_pid_before" "$fan_pid_before" "$framebuffer_capture" "$framebuffer_capture_hash" "$boot_config_before_hash" "$new_config_hash" "$cmdline_hash" "$new_cmdline_hash" "$gpio17_before" "$release_dropin_hash" "$runtime_panel_before" <<'PY'
+sudo -n /usr/bin/python3 - "$receipt" "$release_id" "$source_commit" "$display_hash" "$display_unit_hash" "$backlight_hash" "$backlight_unit_hash" "$config_hash" "$firmware_hash" "$backup_dir" "$driver_path" "$api_pid_before" "$imu_pid_before" "$fan_pid_before" "$framebuffer_capture" "$framebuffer_capture_hash" "$boot_config_before_hash" "$new_config_hash" "$cmdline_hash" "$new_cmdline_hash" "$gpio17_before" "$release_dropin_hash" "$runtime_panel_before" "$framebuffer_console_path" "$framebuffer_console_binding_before" "$framebuffer_console_backup_hash" <<'PY'
 import json
 import os
 import sys
@@ -1111,6 +1270,10 @@ payload = {
     "release_dropin_sha256": sys.argv[22],
     "runtime_panel_uevent_before": sys.argv[23],
     "runtime_panel_uevent_after": sys.argv[23],
+    "framebuffer_console_path": sys.argv[24],
+    "framebuffer_console_binding_before": sys.argv[25],
+    "framebuffer_console_binding_after": "0",
+    "framebuffer_console_backup_sha256": sys.argv[26],
     "runtime_verified": False, "migration_state": "verification_in_progress",
     "boot_persistence_verified": False,
     "reboot_performed": False,
@@ -1125,6 +1288,9 @@ PY
 
 printf 'TFT_MIGRATION_RUNTIME_OK release_id=%s driver=%s render_count=%s\n' \
   "$release_id" "$driver_path" "$second_count"
+printf 'TFT_MIGRATION_BOOT_CONFIG fbcon=map:1 persisted=yes cold_boot_verified=no reboot_performed=no\n'
+printf 'TFT_MIGRATION_FRAMEBUFFER_CONSOLE path=%s bound_before=%s bound_after=0\n' \
+  "$framebuffer_console_path" "$framebuffer_console_binding_before"
 sudo -n cat "$status"
 
 # Mark the receipt verified only after every runtime check has succeeded. Ignore

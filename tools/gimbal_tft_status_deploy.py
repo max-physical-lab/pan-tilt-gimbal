@@ -37,7 +37,13 @@ PROGRAM_PATH = Path("/usr/local/sbin/pan-tilt-gimbal-tft-display")
 UNIT_PATH = Path("/etc/systemd/system/pan-tilt-gimbal-tft-display.service")
 STATUS_PATH = Path("/run/pan-tilt-gimbal-tft-display/status.json")
 FRAME_PATH = Path("/run/pan-tilt-gimbal-tft-display/frame.png")
-LOCK_PATH = Path("/run/lock/pan-tilt-gimbal-tft-status-release.lock")
+LOCK_PATH = Path("/run/lock/pan-tilt-gimbal-tft-operation.lock")
+CMDLINE_PATH = Path("/boot/firmware/cmdline.txt")
+PROC_CMDLINE_PATH = Path("/proc/cmdline")
+PROC_FB_PATH = Path("/proc/fb")
+PROC_ROOT = Path("/proc")
+VTCONSOLE_ROOT = Path("/sys/class/vtconsole")
+FBCON_MAP_ARGUMENT = "fbcon=map:1"
 DISPLAY_PACKAGE_ARTIFACTS = (
     "src/gimbalctl/__init__.py",
     "src/gimbalctl/display/__init__.py",
@@ -68,6 +74,7 @@ PRESERVED_UNITS = (
 MAX_ARCHIVE_BYTES = 4 * 1024 * 1024
 MAX_ARTIFACT_BYTES = 2 * 1024 * 1024
 MAX_FRAME_BYTES = 512 * 1024
+MAX_CMDLINE_BYTES = 16 * 1024
 APPROVED_ARCHIVE_DIRECTORIES = frozenset(
     str(parent)
     for artifact in ARTIFACT_PATHS
@@ -364,6 +371,154 @@ def _framebuffer() -> tuple[str, str]:
     raise DeployError("no framebuffer is connected to the TFT SPI device")
 
 
+def _fbcon_map_is_safe_for_tft(framebuffer: str) -> bool:
+    """fbcon=map:1 is safe only while the TFT is the sole registered fb0."""
+    try:
+        lines = [line.strip() for line in PROC_FB_PATH.read_text(encoding="ascii").splitlines() if line.strip()]
+    except (OSError, UnicodeDecodeError) as error:
+        raise DeployError("cannot inspect registered framebuffer devices") from error
+    entries = [re.fullmatch(r"([0-9]+)\s+(.+)", line) for line in lines]
+    return (
+        Path(framebuffer).name == "fb0"
+        and len(entries) == 1
+        and entries[0] is not None
+        and entries[0].group(1) == "0"
+    )
+
+
+def _cmdline_with_fbcon_map(payload: bytes) -> bytes:
+    """Add the persistent no-framebuffer-console mapping without touching other boot options."""
+    try:
+        text = payload.decode("ascii")
+    except UnicodeDecodeError as error:
+        raise DeployError("kernel command line is not plain ASCII") from error
+    lines = text.splitlines()
+    if len(lines) != 1 or not lines[0].strip():
+        raise DeployError("kernel command line must contain exactly one non-empty line")
+    tokens = lines[0].split()
+    fbcon_tokens = [token for token in tokens if token.startswith("fbcon=")]
+    if len(fbcon_tokens) > 1 or any(token != FBCON_MAP_ARGUMENT for token in fbcon_tokens):
+        raise DeployError("kernel command line has an unexpected or conflicting fbcon option")
+    if fbcon_tokens:
+        return payload
+    newline = "\n" if text.endswith("\n") else ""
+    return f"{lines[0]} {FBCON_MAP_ARGUMENT}{newline}".encode("ascii")
+
+
+def _cmdline_boot_state() -> dict[str, Any]:
+    payload = _read_root_file(CMDLINE_PATH, MAX_CMDLINE_BYTES)
+    if payload is None:
+        raise DeployError("kernel command line file is missing")
+    updated = _cmdline_with_fbcon_map(payload)
+    try:
+        info = CMDLINE_PATH.lstat()
+        mode = stat.S_IMODE(info.st_mode)
+        active_tokens = PROC_CMDLINE_PATH.read_text(encoding="ascii").split()
+    except (OSError, UnicodeDecodeError) as error:
+        raise DeployError("cannot inspect persistent and active kernel command lines") from error
+    active_fbcon_tokens = [token for token in active_tokens if token.startswith("fbcon=")]
+    persistent_tokens = payload.decode("ascii").splitlines()[0].split()
+    return {
+        "before_sha256": hashlib.sha256(payload).hexdigest(),
+        "after_sha256": hashlib.sha256(updated).hexdigest(),
+        "mode": mode,
+        "parameter_persisted": persistent_tokens.count(FBCON_MAP_ARGUMENT) == 1,
+        "parameter_effective": active_fbcon_tokens == [FBCON_MAP_ARGUMENT],
+        "reboot_required": active_fbcon_tokens != [FBCON_MAP_ARGUMENT],
+        "payload": payload,
+        "updated_payload": updated,
+    }
+
+
+def _framebuffer_console_state() -> dict[str, Any]:
+    try:
+        candidates = [
+            path for path in sorted(VTCONSOLE_ROOT.glob("vtcon*"))
+            if "frame buffer device" in (path / "name").read_text(encoding="ascii").lower()
+        ]
+    except OSError as error:
+        raise DeployError("cannot identify the framebuffer console") from error
+    if len(candidates) != 1:
+        raise DeployError("expected exactly one framebuffer virtual console")
+    try:
+        binding = (candidates[0] / "bind").read_text(encoding="ascii").strip()
+    except OSError as error:
+        raise DeployError("cannot read framebuffer console binding") from error
+    if binding not in {"0", "1"}:
+        raise DeployError("framebuffer console binding has an unknown value")
+    return {"path": str(candidates[0]), "bound": binding == "1"}
+
+
+def _fd_flags_are_writable(value: str) -> bool:
+    try:
+        flags = int(value, 8)
+    except ValueError as error:
+        raise DeployError("framebuffer file descriptor has invalid access flags") from error
+    return flags & os.O_ACCMODE != os.O_RDONLY
+
+
+def _framebuffer_writer_pids(framebuffer: str) -> list[str]:
+    try:
+        device = os.stat(framebuffer)
+        if not stat.S_ISCHR(device.st_mode):
+            raise DeployError("TFT framebuffer is not a character device")
+        processes = tuple(PROC_ROOT.iterdir())
+    except OSError as error:
+        raise DeployError("cannot inspect framebuffer writers") from error
+
+    writers: set[str] = set()
+    for process in processes:
+        if not process.name.isdecimal():
+            continue
+        fd_directory = process / "fd"
+        try:
+            descriptors = tuple(fd_directory.iterdir())
+        except FileNotFoundError:
+            continue
+        except OSError as error:
+            raise DeployError("cannot inspect a process framebuffer descriptor table") from error
+        for descriptor in descriptors:
+            try:
+                target = descriptor.stat()
+            except FileNotFoundError:
+                continue
+            except OSError as error:
+                raise DeployError("cannot identify a process framebuffer descriptor") from error
+            if not stat.S_ISCHR(target.st_mode) or target.st_rdev != device.st_rdev:
+                continue
+            try:
+                fdinfo = (process / "fdinfo" / descriptor.name).read_text(encoding="ascii")
+            except FileNotFoundError:
+                continue
+            except OSError as error:
+                raise DeployError("cannot read framebuffer descriptor access mode") from error
+            flags = next((line.partition(":")[2].strip() for line in fdinfo.splitlines() if line.startswith("flags:")), None)
+            if flags is None:
+                raise DeployError("framebuffer descriptor is missing its access mode")
+            if _fd_flags_are_writable(flags):
+                writers.add(process.name)
+    return sorted(writers, key=int)
+
+
+def _persist_fbcon_map(expected_current_sha256: str, framebuffer: str) -> dict[str, Any]:
+    if not _fbcon_map_is_safe_for_tft(framebuffer):
+        raise DeployError("fbcon=map:1 is unsafe unless the TFT is the only registered fb0")
+    state = _cmdline_boot_state()
+    if state["before_sha256"] != expected_current_sha256:
+        raise DeployError("kernel command line changed after TFT preflight")
+    original = state["payload"]
+    updated = state["updated_payload"]
+    if original != updated:
+        _atomic_write(CMDLINE_PATH, updated, state["mode"])
+    return {
+        "before_sha256": state["before_sha256"],
+        "after_sha256": state["after_sha256"],
+        "parameter_persisted": True,
+        "parameter_effective": state["parameter_effective"],
+        "reboot_required": state["reboot_required"],
+    }
+
+
 def _status_snapshot() -> dict[str, Any]:
     try:
         payload = json.loads(_read_runtime_file(STATUS_PATH, 256 * 1024).decode("utf-8"))
@@ -530,6 +685,8 @@ def _preflight_snapshot(expected_unit_hash: str, expected_previous_hash: str) ->
     backlight_enabled = _run_checked(["systemctl", "show", BACKLIGHT_UNIT, "-p", "UnitFileState", "--value"])
     framebuffer, driver = _framebuffer()
     gpio = _gpio17()
+    cmdline = _cmdline_boot_state()
+    framebuffer_console = _framebuffer_console_state()
     preserved = {unit: _unit_state(unit) for unit in PRESERVED_UNITS}
     installed_program = _read_root_file(PROGRAM_PATH)
     installed_unit = _read_root_file(UNIT_PATH)
@@ -540,6 +697,7 @@ def _preflight_snapshot(expected_unit_hash: str, expected_previous_hash: str) ->
     display = status.get("display") if isinstance(status.get("display"), dict) else {}
     runtime = status.get("runtime_release") if isinstance(status.get("runtime_release"), dict) else {}
     pid = display_unit["pid"]
+    framebuffer_writer_pids = _framebuffer_writer_pids(framebuffer)
     environment = _process_environment(pid) if pid not in {"", "0"} else {}
     dropin = _read_root_file(DROPIN_PATH)
     (
@@ -565,6 +723,9 @@ def _preflight_snapshot(expected_unit_hash: str, expected_previous_hash: str) ->
         "backlight_service_active": backlight_unit["active"] == "active",
         "backlight_service_enabled": backlight_enabled == "enabled",
         "tft_driver_and_framebuffer_ready": Path(framebuffer).is_char_device() and Path(driver).exists(),
+        "framebuffer_console_unbound": framebuffer_console["bound"] is False,
+        "framebuffer_writer_is_renderer": framebuffer_writer_pids == [pid],
+        "kernel_fbcon_boot_argument_is_safe": _fbcon_map_is_safe_for_tft(framebuffer),
         "installed_unit_matches_source_base": hashlib.sha256(installed_unit).hexdigest() == expected_unit_hash,
         "installed_renderer_matches_source_base": current_program_hash == expected_previous_hash,
         "current_process_matches_installed_renderer": (
@@ -591,6 +752,12 @@ def _preflight_snapshot(expected_unit_hash: str, expected_previous_hash: str) ->
             "model": model,
             "framebuffer": framebuffer,
             "driver": driver,
+            "framebuffer_console": framebuffer_console,
+            "framebuffer_writer_pids": framebuffer_writer_pids,
+            "cmdline_sha256": cmdline["before_sha256"],
+            "fbcon_parameter_persisted": cmdline["parameter_persisted"],
+            "fbcon_parameter_effective": cmdline["parameter_effective"],
+            "fbcon_reboot_required": cmdline["reboot_required"],
             "gpio17": gpio,
             "renderer_sha256": current_program_hash,
             "renderer_release_id": runtime.get("release_id"),
@@ -731,9 +898,11 @@ def _backup_current(rid: str, state: dict[str, Any]) -> tuple[Path, dict[str, An
     old_program = _read_root_file(PROGRAM_PATH)
     old_unit = _read_root_file(UNIT_PATH)
     old_dropin = _read_root_file(DROPIN_PATH)
-    assert old_program is not None and old_unit is not None
+    old_cmdline = _read_root_file(CMDLINE_PATH, MAX_CMDLINE_BYTES)
+    assert old_program is not None and old_unit is not None and old_cmdline is not None
     _atomic_write(backup / "renderer", old_program, 0o700)
     _atomic_write(backup / "unit", old_unit, 0o600)
+    _atomic_write(backup / "cmdline.txt", old_cmdline, 0o600)
     if old_dropin is not None:
         _atomic_write(backup / "dropin", old_dropin, 0o600)
     metadata = {
@@ -741,6 +910,9 @@ def _backup_current(rid: str, state: dict[str, Any]) -> tuple[Path, dict[str, An
         "had_dropin": old_dropin is not None,
         "renderer_sha256": hashlib.sha256(old_program).hexdigest(),
         "unit_sha256": hashlib.sha256(old_unit).hexdigest(),
+        "cmdline_before_sha256": hashlib.sha256(old_cmdline).hexdigest(),
+        "cmdline_after_sha256": hashlib.sha256(old_cmdline).hexdigest(),
+        "cmdline_mode": stat.S_IMODE(CMDLINE_PATH.stat().st_mode),
         "dropin_sha256": hashlib.sha256(old_dropin or b"").hexdigest(),
         "previous_release_id": state.get("renderer_release_id"),
         "previous_package_sha256": state.get("renderer_package_sha256"),
@@ -749,7 +921,7 @@ def _backup_current(rid: str, state: dict[str, Any]) -> tuple[Path, dict[str, An
     return backup, metadata
 
 
-def _restore_backup(metadata: dict[str, Any]) -> None:
+def _restore_backup(metadata: dict[str, Any], *, restore_boot_config: bool = False) -> None:
     backup = Path(str(metadata.get("backup_directory", "")))
     expected_prefix = f"{BACKUP_ROOT}/"
     if not str(backup).startswith(expected_prefix) or backup.is_symlink() or not backup.is_dir():
@@ -771,8 +943,24 @@ def _restore_backup(metadata: dict[str, Any]) -> None:
         if DROPIN_PATH.is_symlink() or not DROPIN_PATH.is_file():
             raise DeployError("TFT release drop-in is not a regular managed file")
         DROPIN_PATH.unlink()
+    boot_restore_error: str | None = None
+    if restore_boot_config:
+        try:
+            current_cmdline = _read_root_file(CMDLINE_PATH, MAX_CMDLINE_BYTES)
+            backup_cmdline = _read_root_file(backup / "cmdline.txt", MAX_CMDLINE_BYTES)
+            if backup_cmdline is None or hashlib.sha256(backup_cmdline).hexdigest() != metadata.get("cmdline_before_sha256"):
+                raise DeployError("TFT rollback kernel command-line backup hash mismatch")
+            current_hash = hashlib.sha256(current_cmdline or b"").hexdigest()
+            if current_hash == metadata.get("cmdline_after_sha256"):
+                _atomic_write(CMDLINE_PATH, backup_cmdline, int(metadata.get("cmdline_mode", 0o644)))
+            elif current_hash != metadata.get("cmdline_before_sha256"):
+                raise DeployError("kernel command line changed after TFT release; preserving concurrent settings")
+        except (DeployError, OSError, ValueError) as error:
+            boot_restore_error = str(error)
     _run_checked(["systemctl", "daemon-reload"])
     _run_checked(["systemctl", "restart", DISPLAY_UNIT], timeout=15)
+    if boot_restore_error is not None:
+        raise DeployError(boot_restore_error)
 
 
 def _wait_runtime(
@@ -844,7 +1032,19 @@ def remote_apply(
         if not isinstance(previous_sequence, int):
             previous_sequence = int(before_display.get("render_count") or 0)
         backup, backup_metadata = _backup_current(rid, before["state"])
+        cmdline_plan = _cmdline_boot_state()
+        if cmdline_plan["before_sha256"] != before["state"].get("cmdline_sha256"):
+            raise DeployError("kernel command line changed after TFT preflight")
+        backup_metadata["cmdline_after_sha256"] = cmdline_plan["after_sha256"]
+        _atomic_write(
+            backup / "metadata.json",
+            json.dumps(backup_metadata, sort_keys=True, indent=2).encode() + b"\n",
+            0o600,
+        )
         installed = True
+        cmdline_result = _persist_fbcon_map(
+            before["state"]["cmdline_sha256"], before["state"]["framebuffer"]
+        )
         _atomic_write(PROGRAM_PATH, extracted["tools/gimbal_tft_display.py"], 0o755)
         _atomic_write(UNIT_PATH, extracted["deploy/pan-tilt-gimbal-tft-display.service"], 0o644)
         dropin = (
@@ -863,6 +1063,10 @@ def remote_apply(
         post_status, frame_bytes = _display_frame_snapshot()
         post_display = post_status.get("display") if isinstance(post_status.get("display"), dict) else {}
         post_mirror = post_display.get("mirror") if isinstance(post_display.get("mirror"), dict) else {}
+        post_console = _framebuffer_console_state()
+        post_cmdline = _cmdline_boot_state()
+        post_display_pid = _unit_state(DISPLAY_UNIT)["pid"]
+        post_framebuffer_writer_pids = _framebuffer_writer_pids(before["state"]["framebuffer"])
         fresh_frame = _frame_is_fresh(post_display)
         checks = {
             "service_active": _unit_state(DISPLAY_UNIT)["active"] == "active",
@@ -895,6 +1099,13 @@ def remote_apply(
             ),
             "preserved_services_unchanged_at_apply": preserved_ok,
             "gpio17_unchanged_at_apply": gpio_unchanged,
+            "fbcon_boot_argument_persisted": (
+                post_cmdline["parameter_persisted"] is True
+                and post_cmdline["before_sha256"] == cmdline_result["after_sha256"]
+            ),
+            "fbcon_mapping_is_safe": _fbcon_map_is_safe_for_tft(before["state"]["framebuffer"]),
+            "framebuffer_console_unbound": post_console["bound"] is False,
+            "framebuffer_writer_is_renderer": post_framebuffer_writer_pids == [post_display_pid],
         }
         if not all(checks.values()):
             raise DeployError("TFT post-deploy verification failed")
@@ -905,6 +1116,11 @@ def remote_apply(
             "artifact_hashes": hashes,
             "display_package_sha256": package_hash,
             "backup": backup_metadata,
+            "fbcon_parameter": FBCON_MAP_ARGUMENT,
+            "fbcon_parameter_persisted": True,
+            "fbcon_parameter_effective": cmdline_result["parameter_effective"],
+            "reboot_required": cmdline_result["reboot_required"],
+            "framebuffer_writer_pids": post_framebuffer_writer_pids,
             "checks": checks,
             "preserved_services": before["state"]["preserved_units"],
             "gpio17_before": before["state"]["gpio17"],
@@ -921,13 +1137,25 @@ def remote_apply(
             "checks": checks,
             "preserved_services": before["state"]["preserved_units"],
             "gpio17_unchanged": gpio_unchanged,
+            "framebuffer_writer_pids": post_framebuffer_writer_pids,
+            "fbcon_parameter_persisted": True,
+            "fbcon_parameter_effective": cmdline_result["parameter_effective"],
+            "reboot_required": cmdline_result["reboot_required"],
+            "boot_console_isolation": {
+                "parameter": FBCON_MAP_ARGUMENT,
+                "persisted": True,
+                "effective_this_boot": cmdline_result["parameter_effective"],
+                "reboot_required": cmdline_result["reboot_required"],
+                "cmdline_before_sha256": cmdline_result["before_sha256"],
+                "cmdline_after_sha256": cmdline_result["after_sha256"],
+            },
             "can_or_motor_commands_sent": False,
             "restart_set": [DISPLAY_UNIT],
         }
     except BaseException as error:
         if installed and backup_metadata is not None:
             try:
-                _restore_backup(backup_metadata)
+                _restore_backup(backup_metadata, restore_boot_config=True)
             except BaseException as rollback_error:
                 raise DeployError(f"TFT publish failed and automatic recovery was incomplete: {error}; {rollback_error}") from error
         if release_created and not _record_path(rid).exists():
@@ -964,6 +1192,11 @@ def remote_verify(
     pid = _unit_state(DISPLAY_UNIT)["pid"]
     environment = _process_environment(pid)
     recorded_checks = record.get("checks") if isinstance(record.get("checks"), dict) else {}
+    cmdline = _cmdline_boot_state()
+    framebuffer_console = _framebuffer_console_state()
+    framebuffer, _driver = _framebuffer()
+    display_pid = _unit_state(DISPLAY_UNIT)["pid"]
+    framebuffer_writer_pids = _framebuffer_writer_pids(framebuffer)
     checks = {
         "service_active": _unit_state(DISPLAY_UNIT)["active"] == "active",
         "service_enabled": _run_checked(["systemctl", "show", DISPLAY_UNIT, "-p", "UnitFileState", "--value"]) == "enabled",
@@ -993,6 +1226,23 @@ def remote_verify(
         "frame_sequence_advanced": recorded_checks.get("frame_sequence_advanced") is True,
         "preserved_services_unchanged_at_apply": recorded_checks.get("preserved_services_unchanged_at_apply") is True,
         "gpio17_unchanged_at_apply": recorded_checks.get("gpio17_unchanged_at_apply") is True,
+        "fbcon_boot_argument_persisted": (
+            cmdline["parameter_persisted"] is True
+            and record.get("fbcon_parameter") == FBCON_MAP_ARGUMENT
+            and recorded_checks.get("fbcon_boot_argument_persisted") is True
+        ),
+        "fbcon_mapping_is_safe": (
+            _fbcon_map_is_safe_for_tft(framebuffer)
+            and recorded_checks.get("fbcon_mapping_is_safe") is True
+        ),
+        "framebuffer_console_unbound": (
+            framebuffer_console["bound"] is False
+            and recorded_checks.get("framebuffer_console_unbound") is True
+        ),
+        "framebuffer_writer_is_renderer": (
+            framebuffer_writer_pids == [display_pid]
+            and recorded_checks.get("framebuffer_writer_is_renderer") is True
+        ),
     }
     return {
         "status": "verified" if all(checks.values()) else "mismatch",
@@ -1004,6 +1254,9 @@ def remote_verify(
         "backup_directory": record.get("backup", {}).get("backup_directory"),
         "rollback_supported": True,
         "gpio17_unchanged": recorded_checks.get("gpio17_unchanged_at_apply") is True,
+        "framebuffer_writer_pids": framebuffer_writer_pids,
+        "fbcon_parameter_effective": cmdline["parameter_effective"],
+        "reboot_required": cmdline["reboot_required"],
     }
 
 
@@ -1017,6 +1270,7 @@ def remote_rollback(rid: str) -> dict[str, Any]:
         raise DeployError("TFT installed renderer changed; refusing stale rollback")
     preserved_before = {unit: _unit_state(unit) for unit in PRESERVED_UNITS}
     gpio_before = _gpio17()
+    cmdline_before_rollback = _cmdline_boot_state()
     backup_metadata = record.get("backup")
     if not isinstance(backup_metadata, dict):
         raise DeployError("TFT release has no valid rollback backup")
@@ -1025,6 +1279,12 @@ def remote_rollback(rid: str) -> dict[str, Any]:
     restored_runtime = restored_status.get("runtime_release", {})
     preserved_unchanged = _verify_preserved(preserved_before)
     gpio_unchanged = _gpio17() == gpio_before
+    cmdline_after_rollback = _cmdline_boot_state()
+    framebuffer_console_after_rollback = _framebuffer_console_state()
+    framebuffer, _driver = _framebuffer()
+    fbcon_mapping_is_safe = _fbcon_map_is_safe_for_tft(framebuffer)
+    framebuffer_writer_pids = _framebuffer_writer_pids(framebuffer)
+    display_pid = _unit_state(DISPLAY_UNIT)["pid"]
     renderer_restored = hashlib.sha256(PROGRAM_PATH.read_bytes()).hexdigest() == backup_metadata.get("renderer_sha256")
     service_active = _unit_state(DISPLAY_UNIT)["active"] == "active"
     identity_restored = (
@@ -1033,14 +1293,30 @@ def remote_rollback(rid: str) -> dict[str, Any]:
         and restored_runtime.get("package_artifact_sha256") == backup_metadata.get("previous_package_sha256")
     )
     return {
-        "status": "rolled_back" if all((renderer_restored, service_active, identity_restored, preserved_unchanged, gpio_unchanged)) else "rollback_incomplete",
-        "passed": all((renderer_restored, service_active, identity_restored, preserved_unchanged, gpio_unchanged)),
+        "status": "rolled_back" if all((renderer_restored, service_active, identity_restored, preserved_unchanged,
+                                           gpio_unchanged, cmdline_after_rollback["parameter_persisted"],
+                                           fbcon_mapping_is_safe,
+                                           framebuffer_console_after_rollback["bound"] is False,
+                                           framebuffer_writer_pids == [display_pid])) else "rollback_incomplete",
+        "passed": all((renderer_restored, service_active, identity_restored, preserved_unchanged,
+                       gpio_unchanged, cmdline_after_rollback["parameter_persisted"],
+                       fbcon_mapping_is_safe,
+                       framebuffer_console_after_rollback["bound"] is False,
+                       framebuffer_writer_pids == [display_pid])),
         "release_id": rid,
         "renderer_restored": renderer_restored,
         "identity_restored": identity_restored,
         "service_active": service_active,
         "preserved_services_unchanged": preserved_unchanged,
         "gpio17_unchanged": gpio_unchanged,
+        "fbcon_boot_argument_preserved": (
+            cmdline_after_rollback["parameter_persisted"] is True
+            and cmdline_after_rollback["before_sha256"] == cmdline_before_rollback["before_sha256"]
+        ),
+        "fbcon_mapping_is_safe": fbcon_mapping_is_safe,
+        "framebuffer_console_unbound": framebuffer_console_after_rollback["bound"] is False,
+        "framebuffer_writer_is_renderer": framebuffer_writer_pids == [display_pid],
+        "framebuffer_writer_pids": framebuffer_writer_pids,
         "previous_release_id": restored_runtime.get("release_id"),
         "gpio17_or_can_commands_sent": False,
         "restart_set": [DISPLAY_UNIT],
