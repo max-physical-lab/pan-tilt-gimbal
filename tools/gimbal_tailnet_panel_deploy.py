@@ -33,6 +33,9 @@ STATE_ROOT = Path("/var/lib/pan-tilt-gimbal-panel/releases")
 BACKUP_ROOT = Path("/var/backups/pan-tilt-gimbal-panel")
 LOCK_PATH = Path("/run/lock/pan-tilt-gimbal-panel.lock")
 UNIT_RELATIVE_PATH = "deploy/pan-tilt-gimbal-panel.service"
+MAX_ARCHIVE_BYTES = 8 * 1024 * 1024
+MAX_ARTIFACT_BYTES = 2 * 1024 * 1024
+MAX_ARTIFACT_BUNDLE_BYTES = 4 * 1024 * 1024
 RUNTIME_PATHS = (
     "tools/gimbal_panel.py",
     "web/gimbal_panel.html",
@@ -510,6 +513,13 @@ def _safe_unit_property(name: str) -> str:
         return "not-found"
 
 
+def _panel_listener_released() -> bool:
+    result = _run(["ss", "-H", "-ltn", "sport", "=", ":8787"], timeout=5)
+    if result.returncode:
+        raise DeployError("could not verify that the panel listener has stopped")
+    return not result.stdout.strip()
+
+
 def _service_snapshot_safe() -> dict[str, dict[str, str]]:
     try:
         return _service_snapshot()
@@ -568,16 +578,24 @@ def _extract_archive(archive_path: str, destination: Path, hashes: dict[str, str
     archive = Path(archive_path)
     if not archive.is_file() or archive.is_symlink():
         raise DeployError("release archive is missing or unsafe")
+    if archive.stat().st_size > MAX_ARCHIVE_BYTES:
+        raise DeployError("release archive exceeds the transfer-size limit")
     with tarfile.open(archive, "r:") as tar:
-        members = tar.getmembers()
         allowed_directories = {
             parent.as_posix()
             for relative in ARTIFACT_PATHS
             for parent in PurePosixPath(relative).parents
             if parent.as_posix() != "."
         }
+        maximum_member_count = len(ARTIFACT_PATHS) + len(allowed_directories)
+        members = []
+        for member in tar:
+            members.append(member)
+            if len(members) > maximum_member_count:
+                raise DeployError("release archive contains too many members")
         seen_names: set[str] = set()
         file_members: dict[str, tarfile.TarInfo] = {}
+        declared_bundle_bytes = 0
         for member in members:
             name = member.name.rstrip("/") if member.isdir() else member.name
             pure = PurePosixPath(name)
@@ -591,11 +609,16 @@ def _extract_archive(archive_path: str, destination: Path, hashes: dict[str, str
                 raise DeployError("release archive contains a duplicate or unsafe path")
             seen_names.add(name)
             if member.isdir():
-                if name not in allowed_directories:
+                if name not in allowed_directories or member.size != 0:
                     raise DeployError("release archive contains an unapproved directory")
                 continue
             if not member.isfile() or name not in ARTIFACT_PATHS:
                 raise DeployError("release archive contains a non-regular or unapproved path")
+            if member.size < 0 or member.size > MAX_ARTIFACT_BYTES:
+                raise DeployError("release archive contains an artifact over the per-file size limit")
+            declared_bundle_bytes += member.size
+            if declared_bundle_bytes > MAX_ARTIFACT_BUNDLE_BYTES:
+                raise DeployError("release archive exceeds the artifact bundle size limit")
             file_members[name] = member
         if set(file_members) != set(ARTIFACT_PATHS):
             raise DeployError("release archive files differ from the exact allowlist")
@@ -721,6 +744,23 @@ def _restore_panel_runtime(
     restore_service_state: bool,
 ) -> None:
     errors: list[str] = []
+    if unit_bytes is None and restore_service_state:
+        result = _run(["systemctl", "disable", "--now", "pan-tilt-gimbal-panel.service"], timeout=30)
+        load_state = _safe_unit_property("LoadState")
+        main_pid = _safe_unit_property("MainPID")
+        active_state_now = _safe_unit_property("ActiveState")
+        if result.returncode and load_state != "not-found":
+            errors.append("new panel service could not be stopped")
+        if active_state_now == "active" or main_pid not in {"0", "", "not-found"}:
+            errors.append("new panel service still has a running process")
+        try:
+            if not _panel_listener_released():
+                errors.append("new panel listener is still open")
+        except DeployError as error:
+            errors.append(str(error))
+        if errors:
+            raise DeployError("panel stop was not confirmed: " + "; ".join(errors))
+
     _atomic_current(release_path)
     if unit_bytes is None:
         try:
@@ -735,11 +775,7 @@ def _restore_panel_runtime(
         errors.append("systemd daemon-reload failed")
 
     if restore_service_state:
-        if unit_bytes is None:
-            result = _run(["systemctl", "disable", "--now", "pan-tilt-gimbal-panel.service"], timeout=30)
-            if result.returncode and _safe_unit_property("LoadState") != "not-found":
-                errors.append("new panel unit could not be disabled and stopped")
-        else:
+        if unit_bytes is not None:
             if enabled_state == "enabled":
                 command = ["systemctl", "enable", "pan-tilt-gimbal-panel.service"]
             elif enabled_state == "disabled":
@@ -772,6 +808,8 @@ def _restore_panel_runtime(
         if unit_bytes is None:
             if _safe_unit_property("LoadState") != "not-found":
                 errors.append("panel unit remains installed unexpectedly")
+            if restore_service_state and not _panel_listener_released():
+                errors.append("panel listener remains open after unit removal")
         elif _systemd_installed_unit_hash() != hashlib.sha256(unit_bytes).hexdigest():
             errors.append("previous panel unit bytes were not restored")
         if restore_service_state and unit_bytes is not None:
@@ -791,6 +829,26 @@ def _tailscale_serve_enable() -> None:
     result = _run(["tailscale", "serve", "--bg", "8787"], timeout=20)
     if result.returncode:
         raise DeployError("Tailscale Serve could not publish the local panel: " + result.stderr.decode("utf-8", "replace"))
+
+
+def _restore_serve_after_failed_apply(
+    observed_after: dict[str, Any] | None,
+    previous_config: dict[str, Any],
+) -> None:
+    if observed_after is None:
+        raise DeployError(
+            "Tailscale Serve publication was attempted but its exact result was not verified; "
+            "leaving the route untouched for manual reconciliation"
+        )
+    current_serve, _ = _serve_status()
+    if current_serve != observed_after or _serve_kind(current_serve) != "managed":
+        raise DeployError("Tailscale Serve changed during recovery; refusing to reset an unverified route")
+    reset = _run(["tailscale", "serve", "reset"], timeout=20)
+    if reset.returncode:
+        raise DeployError("could not restore Tailscale Serve during automatic recovery")
+    restored_serve, _ = _serve_status()
+    if restored_serve != previous_config:
+        raise DeployError("Tailscale Serve did not return to its pre-deployment configuration")
 
 
 def remote_apply(rid: str, commit: str, hashes: dict[str, str], archive_path: str) -> dict[str, Any]:
@@ -949,20 +1007,9 @@ def remote_apply(rid: str, commit: str, hashes: dict[str, str], archive_path: st
                     previous_enabled,
                     previous_active,
                     restore_service_state=activation_started,
-                )
+            )
             if serve_attempted:
-                current_serve, _ = _serve_status()
-                if current_serve:
-                    if _serve_kind(current_serve) != "managed" or (
-                        serve_config_after is not None and current_serve != serve_config_after
-                    ):
-                        raise DeployError("Tailscale Serve changed during recovery; refusing to reset it")
-                    reset = _run(["tailscale", "serve", "reset"], timeout=20)
-                    if reset.returncode:
-                        raise DeployError("could not restore Tailscale Serve during automatic recovery")
-                restored_serve, _ = _serve_status()
-                if restored_serve != state["serve_config"]:
-                    raise DeployError("Tailscale Serve did not return to its pre-deployment configuration")
+                _restore_serve_after_failed_apply(serve_config_after, state["serve_config"])
             if release_created:
                 current_id, _ = _current_release()
                 if current_id == rid:

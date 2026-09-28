@@ -26,6 +26,7 @@ def _write_test_archive(
     omitted: set[str] | None = None,
     extra_member: tuple[str, bytes, bytes | None] | None = None,
     duplicate_path: str | None = None,
+    include_directories: bool = True,
 ) -> None:
     omitted = omitted or set()
     with tarfile.open(archive_path, "w") as archive:
@@ -35,10 +36,11 @@ def _write_test_archive(
             for parent in PurePosixPath(path).parents
             if parent.as_posix() != "."
         }
-        for directory in sorted(directories, key=lambda item: (item.count("/"), item)):
-            info = tarfile.TarInfo(directory + "/")
-            info.type = tarfile.DIRTYPE
-            archive.addfile(info)
+        if include_directories:
+            for directory in sorted(directories, key=lambda item: (item.count("/"), item)):
+                info = tarfile.TarInfo(directory + "/")
+                info.type = tarfile.DIRTYPE
+                archive.addfile(info)
         for path in deploy.ARTIFACT_PATHS:
             if path in omitted:
                 continue
@@ -226,6 +228,7 @@ def test_archive_extraction_checks_all_hashes_before_accepting_artifacts(tmp_pat
                 str(archive_path), tmp_path / "second", hashes | {deploy.RUNTIME_PATHS[0]: "f" * 64}
             )
         assert not (tmp_path / "second").exists()
+        _write_test_archive(archive_path, include_directories=False)
         with tarfile.open(archive_path, "a") as archive:
             extra_directory = tarfile.TarInfo("unapproved/")
             extra_directory.type = tarfile.DIRTYPE
@@ -265,6 +268,20 @@ def test_archive_rejects_unsafe_or_incomplete_members_without_writing(
             duplicate_path=duplicate_path,
         )
         with pytest.raises(deploy.DeployError):
+            deploy._extract_archive(str(archive_path), destination, _hashes())
+        assert not destination.exists()
+    finally:
+        archive_path.unlink(missing_ok=True)
+
+
+def test_archive_size_limit_is_checked_before_parsing(tmp_path: Path) -> None:
+    release_id = "9" * 64
+    archive_path = Path("/tmp") / f"pan-tilt-gimbal-panel-{release_id}-{os.getpid()}{time.time_ns()}.tar"
+    destination = tmp_path / "oversized"
+    try:
+        with archive_path.open("wb") as archive:
+            archive.truncate(deploy.MAX_ARCHIVE_BYTES + 1)
+        with pytest.raises(deploy.DeployError, match="transfer-size limit"):
             deploy._extract_archive(str(archive_path), destination, _hashes())
         assert not destination.exists()
     finally:
@@ -343,3 +360,132 @@ def test_rollback_failure_restores_current_release_and_tailnet_route(
     assert runtime["unit"] == fixture["current_unit"]
     assert runtime["serve"] == fixture["managed_route"]
     assert deploy.STATE_ROOT.joinpath(f"{fixture['release_id']}.json").read_bytes() == fixture["record_bytes"]
+
+
+def test_failed_apply_leaves_serve_untouched_when_post_publish_state_is_unknown(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    route = {
+        "Web": {
+            f"{deploy.TAILNET_DOMAIN}:443": {
+                "Handlers": {"/": {"Proxy": "http://127.0.0.1:8787"}}
+            }
+        }
+    }
+    monkeypatch.setattr(deploy, "_serve_status", lambda: (route, "managed tailnet route"))
+    monkeypatch.setattr(deploy, "_run", lambda *_args, **_kwargs: pytest.fail("unknown route must not be reset"))
+
+    with pytest.raises(deploy.DeployError, match="exact result was not verified"):
+        deploy._restore_serve_after_failed_apply(None, {})
+
+
+def test_failed_apply_resets_only_the_exact_verified_route(monkeypatch: pytest.MonkeyPatch) -> None:
+    route = {
+        "Web": {
+            f"{deploy.TAILNET_DOMAIN}:443": {
+                "Handlers": {"/": {"Proxy": "http://127.0.0.1:8787"}}
+            }
+        }
+    }
+    state = {"serve": route}
+
+    def run(command: list[str], **_kwargs: object) -> subprocess.CompletedProcess[bytes]:
+        assert command == ["tailscale", "serve", "reset"]
+        assert state["serve"] == route
+        state["serve"] = {}
+        return subprocess.CompletedProcess(command, 0, b"", b"")
+
+    monkeypatch.setattr(deploy, "_serve_status", lambda: (state["serve"], "live status"))
+    monkeypatch.setattr(deploy, "_run", run)
+
+    deploy._restore_serve_after_failed_apply(route, {})
+
+    assert state["serve"] == {}
+
+
+def test_restoring_absent_panel_unit_stops_service_and_confirms_port_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    release_root = tmp_path / "opt" / "panel"
+    release_root.mkdir(parents=True)
+    unit_path = tmp_path / "etc" / "systemd" / "panel.service"
+    unit_path.parent.mkdir(parents=True)
+    unit_path.write_bytes(b"new panel unit")
+    monkeypatch.setattr(deploy, "RELEASE_ROOT", release_root)
+    monkeypatch.setattr(deploy, "UNIT_PATH", unit_path)
+    monkeypatch.setattr(deploy, "_current_release", lambda: (None, None))
+    monkeypatch.setattr(deploy, "_safe_unit_property", lambda _name: "not-found")
+    events: list[str] = []
+
+    def run(command: list[str], **_kwargs: object) -> subprocess.CompletedProcess[bytes]:
+        if command[:2] == ["systemctl", "disable"]:
+            assert unit_path.exists()
+            events.append("stop-service")
+        elif command[:2] == ["systemctl", "daemon-reload"]:
+            assert not unit_path.exists()
+            events.append("reload-without-unit")
+        elif command[0] == "ss":
+            events.append("listener-check")
+        else:
+            pytest.fail(f"unexpected command: {command}")
+        return subprocess.CompletedProcess(command, 0, b"", b"")
+
+    monkeypatch.setattr(deploy, "_run", run)
+
+    deploy._restore_panel_runtime(None, None, "not-found", "failed", restore_service_state=True)
+
+    assert not unit_path.exists()
+    assert events.index("stop-service") < events.index("reload-without-unit")
+    assert events.count("listener-check") == 2
+
+
+def test_restoring_absent_panel_unit_refuses_to_uninstall_while_port_is_open(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    release_root = tmp_path / "opt" / "panel"
+    release_root.mkdir(parents=True)
+    current_release = release_root / "releases" / ("f" * 64)
+    current_release.mkdir(parents=True)
+    current_link = release_root / "current"
+    current_link.symlink_to(current_release)
+    unit_path = tmp_path / "etc" / "systemd" / "panel.service"
+    unit_path.parent.mkdir(parents=True)
+    unit_path.write_bytes(b"new panel unit")
+    monkeypatch.setattr(deploy, "RELEASE_ROOT", release_root)
+    monkeypatch.setattr(deploy, "UNIT_PATH", unit_path)
+    monkeypatch.setattr(deploy, "_safe_unit_property", lambda _name: "not-found")
+
+    def run(command: list[str], **_kwargs: object) -> subprocess.CompletedProcess[bytes]:
+        if command[0] == "ss":
+            return subprocess.CompletedProcess(command, 0, b"LISTEN 127.0.0.1:8787", b"")
+        if command[:2] == ["systemctl", "disable"]:
+            return subprocess.CompletedProcess(command, 0, b"", b"")
+        pytest.fail(f"unit/link must not be changed while the listener is open: {command}")
+
+    monkeypatch.setattr(deploy, "_run", run)
+
+    with pytest.raises(deploy.DeployError, match="panel stop was not confirmed.*listener is still open"):
+        deploy._restore_panel_runtime(None, None, "not-found", "failed", restore_service_state=True)
+
+    assert unit_path.read_bytes() == b"new panel unit"
+    assert current_link.resolve() == current_release
+
+
+def test_apply_preflight_refusal_never_runs_panel_recovery(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    lock_path = tmp_path / "lock" / "panel.lock"
+    lock_path.parent.mkdir(parents=True)
+    monkeypatch.setattr(deploy, "_acquire_lock", lambda: os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600))
+    monkeypatch.setattr(deploy, "_base_preflight", lambda: ({"tailnet_ready": False}, {}))
+    monkeypatch.setattr(
+        deploy,
+        "_restore_panel_runtime",
+        lambda *_args, **_kwargs: pytest.fail("preflight refusal must not restore or alter runtime"),
+    )
+    monkeypatch.setattr(
+        deploy,
+        "_atomic_current",
+        lambda *_args, **_kwargs: pytest.fail("preflight refusal must not switch the release link"),
+    )
+
+    with pytest.raises(deploy.DeployError, match="deployment rejected before changing panel runtime state"):
+        deploy.remote_apply("8" * 64, "a" * 40, _hashes(), "/tmp/unread-archive.tar")

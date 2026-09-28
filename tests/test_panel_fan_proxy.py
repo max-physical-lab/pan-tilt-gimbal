@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 import json
+import hashlib
 import os
+import socket
 import subprocess
 import sys
 import threading
+import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -150,32 +153,101 @@ def test_tailnet_runtime_identity_covers_the_exact_deployed_source_set() -> None
     assert set(identity["artifacts"]) == {str(path.resolve()) for path in expected_paths}
 
 
-def test_tailnet_release_environment_can_import_panel_without_local_identity_check(tmp_path: Path) -> None:
-    artifact_manifest = tmp_path / "runtime-artifacts.json"
-    artifact_manifest.write_text(
+def test_tailnet_service_starts_from_current_symlink_and_reports_verified_release(tmp_path: Path) -> None:
+    repository = Path(__file__).parents[1]
+    release_id = "e" * 64
+    release_root = tmp_path / "opt" / "pan-tilt-gimbal-panel"
+    release = release_root / "releases" / release_id
+    source_paths = (
+        "tools/gimbal_panel.py",
+        "web/gimbal_panel.html",
+        "src/gimbalctl/release_identity.py",
+        "src/gimbalctl/__init__.py",
+        "tools/gimbal_tailnet_panel_deploy.py",
+    )
+    artifact_hashes = {}
+    for relative in source_paths:
+        content = (repository / relative).read_bytes()
+        target = release / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(content)
+        artifact_hashes[str(target.resolve())] = hashlib.sha256(content).hexdigest()
+
+    manifest_path = release / "runtime-artifacts.json"
+    manifest_path.write_text(
         json.dumps(
             {
                 "schema": "pan-tilt-gimbal.runtime-artifacts.v1",
                 "component": "tailnet-panel",
-                "release_id": "a" * 64,
-                "artifacts": {},
+                "release_id": release_id,
+                "artifacts": artifact_hashes,
             }
         ),
         encoding="utf-8",
     )
-    environment = os.environ.copy()
-    environment["GIMBAL_RELEASE_ID"] = "a" * 64
-    environment["GIMBAL_RELEASE_ARTIFACTS_FILE"] = str(artifact_manifest)
-    result = subprocess.run(
-        [sys.executable, "-c", "import gimbal_panel"],
-        cwd=Path(__file__).parents[1] / "tools",
-        env=environment,
-        check=False,
-        capture_output=True,
-        text=True,
-    )
+    current = release_root / "current"
+    current.symlink_to(release)
+    with socket.socket() as port_reservation:
+        port_reservation.bind(("127.0.0.1", 0))
+        port = port_reservation.getsockname()[1]
 
-    assert result.returncode == 0, result.stderr
+    environment = os.environ.copy()
+    environment.update(
+        {
+            "GIMBAL_RELEASE_ID": release_id,
+            "GIMBAL_RELEASE_ARTIFACTS_FILE": str(manifest_path),
+            "PYTHONPATH": str(current / "src"),
+            "PYTHONUNBUFFERED": "1",
+        }
+    )
+    process = subprocess.Popen(
+        [
+            sys.executable,
+            str(current / "tools" / "gimbal_panel.py"),
+            "--host",
+            "127.0.0.1",
+            "--port",
+            str(port),
+            "--component",
+            "tailnet-panel",
+            "--expected-origin",
+            "https://lyra-monitor.tail8c391d.ts.net",
+            "--expected-host",
+            f"127.0.0.1:{port}",
+        ],
+        cwd=tmp_path,
+        env=environment,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    try:
+        deadline = time.monotonic() + 5
+        payload = None
+        while time.monotonic() < deadline:
+            if process.poll() is not None:
+                stdout, stderr = process.communicate(timeout=1)
+                raise AssertionError(f"panel exited during startup: {stdout!r} {stderr!r}")
+            try:
+                request = Request(f"http://127.0.0.1:{port}/api/diagnostics/local-release")
+                with urlopen(request, timeout=0.5) as response:
+                    payload = json.load(response)
+                break
+            except OSError:
+                time.sleep(0.05)
+        assert payload is not None, "panel failed to serve its release diagnostics"
+        assert payload["status"] == "ok"
+        identity = payload["release"]
+        assert identity["component"] == "tailnet-panel"
+        assert identity["release_id"] == release_id
+        assert identity["process_id"] == process.pid
+        assert identity["artifacts"] == artifact_hashes
+        with urlopen(f"http://127.0.0.1:{port}/", timeout=2) as response:
+            assert response.status == 200
+            assert "雲台控制".encode() in response.read()
+    finally:
+        process.terminate()
+        process.communicate(timeout=3)
+
 
 
 def test_panel_marks_mutation_proxy_disconnect_as_unknown_and_returns_the_key() -> None:
