@@ -51,7 +51,7 @@ A start error is returned as 503 with a safe message. A message that the stream 
 
 ## Rollback
 
-Use the receipt created by apply. Rollback validates every backup before changing anything, confirms the deployed unit, configuration, and supervisor still match their recorded hashes and modes, and refuses if systemd drop-ins appeared after deployment. It then stops the camera service, restores the prior files and camera service state, reloads systemd, and reads the restored files and service state back before it reports success. It never removes or changes the existing MediaMTX binary and does not touch the gimbal API or other services.
+Use the receipt created by apply. Rollback validates every backup before changing anything, confirms the deployed unit, configuration, and supervisor still match their recorded hashes and modes, and refuses if systemd drop-ins appeared after deployment. It then stops the camera service, restores the prior files and camera service state, reloads systemd, and reads the restored files and service state back before it reports success. If rollback fails after changing state, it restores and verifies the active release and the service state from before rollback, then reports that the rollback did not complete. It never removes or changes the existing MediaMTX binary and does not touch the gimbal API or other services.
 
 ```sh
 bash deploy/release-gimbal.sh rollback --receipt /tmp/camera-release-receipt.json

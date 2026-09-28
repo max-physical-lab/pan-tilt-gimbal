@@ -702,13 +702,28 @@ def _find_archive(archive_path: str, expected: dict[str, str]) -> dict[str, byte
         with tarfile.open(path, "r:") as archive:
             members = archive.getmembers()
             files = [item for item in members if item.isfile()]
-            names = {item.name for item in files}
-            if len(members) != len(ARTIFACT_PATHS) or len(files) != len(members) or names != set(ARTIFACT_PATHS):
+            directories = [item for item in members if item.isdir()]
+            file_names = [item.name for item in files]
+            directory_names = [item.name.rstrip("/") for item in directories]
+            expected_directories = {PurePosixPath(name).parent.as_posix() for name in ARTIFACT_PATHS}
+            expected_directory_entries = {
+                entry for name in expected_directories for entry in (name, name + "/")
+            }
+            if (
+                len(files) != len(ARTIFACT_PATHS)
+                or set(file_names) != set(ARTIFACT_PATHS)
+                or len(file_names) != len(set(file_names))
+                or len(directories) + len(files) != len(members)
+                or set(directory_names) != expected_directories
+                or len(directory_names) != len(set(directory_names))
+                or any(item.name not in expected_directory_entries for item in directories)
+            ):
                 raise DeployError("camera archive member list differs from the exact reviewed file set")
-            for member in files:
+            for member in members:
                 pure = PurePosixPath(member.name)
                 if pure.is_absolute() or any(part in {"", ".", ".."} for part in pure.parts):
                     raise DeployError("unsafe camera archive path")
+            for member in files:
                 if stat.S_IMODE(member.mode) != 0o644:
                     raise DeployError(f"camera archive file mode is not approved: {member.name}")
                 stream = archive.extractfile(member)
@@ -1101,6 +1116,83 @@ def _camera_service_matches_backup(expected: dict[str, str]) -> bool:
     return pid > 0 if expected.get("active") == "active" else pid == 0
 
 
+def _capture_active_release_files(expected_hashes: dict[str, str]) -> dict[Path, dict[str, Any]]:
+    expected_paths = {path.as_posix() for path in RUNTIME_PATHS}
+    if set(expected_hashes) != expected_paths:
+        raise DeployError("active camera release does not name the exact managed file set")
+    expected_modes = {UNIT_PATH: 0o644, CONFIG_PATH: 0o644, SUPERVISOR_PATH: 0o755}
+    snapshot: dict[Path, dict[str, Any]] = {}
+    for path in RUNTIME_PATHS:
+        try:
+            info = path.lstat()
+            content = path.read_bytes()
+        except OSError as error:
+            raise DeployError(f"active camera release file is unavailable: {path}") from error
+        digest = hashlib.sha256(content).hexdigest()
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_uid != os.geteuid()
+            or info.st_nlink != 1
+            or stat.S_IMODE(info.st_mode) != expected_modes[path]
+            or digest != expected_hashes[path.as_posix()]
+        ):
+            raise DeployError("active camera files changed after deployment; refusing rollback")
+        snapshot[path] = {
+            "content": content,
+            "sha256": digest,
+            "mode": stat.S_IMODE(info.st_mode),
+            "uid": info.st_uid,
+            "gid": info.st_gid,
+        }
+    return snapshot
+
+
+def _active_release_matches_snapshot(snapshot: dict[Path, dict[str, Any]]) -> bool:
+    if set(snapshot) != set(RUNTIME_PATHS):
+        return False
+    for path, expected in snapshot.items():
+        try:
+            info = path.lstat()
+            digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        except OSError:
+            return False
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_uid != expected["uid"]
+            or info.st_gid != expected["gid"]
+            or info.st_nlink != 1
+            or stat.S_IMODE(info.st_mode) != expected["mode"]
+            or digest != expected["sha256"]
+        ):
+            return False
+    return True
+
+
+def _recover_active_release(
+    snapshot: dict[Path, dict[str, Any]],
+    service_before: dict[str, str],
+    preserved_before: dict[str, dict[str, str]],
+) -> None:
+    if not _active_release_matches_snapshot(snapshot):
+        _stop_camera_service()
+        for path in RUNTIME_PATHS:
+            entry = snapshot[path]
+            _ensure_runtime_parent(path)
+            _atomic_install(path, entry["content"], int(entry["mode"]))
+            os.chown(path, int(entry["uid"]), int(entry["gid"]))
+        result = _run(["/usr/bin/systemctl", "daemon-reload"], timeout=20)
+        if result.returncode:
+            raise DeployError("systemd daemon-reload failed while restoring the active camera release")
+    if not _camera_service_matches_backup(service_before):
+        _restore_service_state(service_before)
+    if not _active_release_matches_snapshot(snapshot):
+        raise DeployError("active camera files did not pass recovery read-back")
+    if not _camera_service_matches_backup(service_before):
+        raise DeployError("camera service did not return to its pre-rollback state")
+    if preserved_before != _preserved_snapshot():
+        raise DeployError("another service changed during camera rollback recovery")
+
+
 def _ports_unbound() -> bool:
     lines, free = _camera_ports()
     return free and not lines
@@ -1306,48 +1398,48 @@ def _run_rollback(rid: str, backup_path: str) -> dict[str, Any]:
         if not _unit_dropins_absent():
             raise DeployError("camera systemd drop-ins changed after deployment; refusing rollback")
         _validated_restore_entries(directory, state)
-        for path, expected in expected_hashes.items():
+        active_snapshot = _capture_active_release_files(expected_hashes)
+        service_before_rollback = _camera_unit_status()
+        if not _unit_state_restorable(service_before_rollback):
+            raise DeployError("camera service state is not safe to preserve across rollback")
+        try:
+            _stop_camera_service()
+            result = _run(["/usr/bin/systemctl", "disable", UNIT], timeout=20)
+            if result.returncode and _is_enabled(UNIT) not in {"disabled", "static", "indirect", "generated", "not-found"}:
+                raise DeployError("camera service could not be stopped before rollback")
+            _restore_files(directory, state)
+            result = _run(["/usr/bin/systemctl", "daemon-reload"], timeout=20)
+            if result.returncode:
+                raise DeployError("systemd daemon-reload failed during camera rollback")
+            _restore_service_state(state["camera_service_before"])
+            checks = {
+                "restored_files_match_backup": _files_match_backup_state(state),
+                "runtime_directories_match_backup": _runtime_directories_match_backup(state),
+                "camera_service_state_matches_backup": _camera_service_matches_backup(state["camera_service_before"]),
+                "preserved_services_unchanged": preserved_before_rollback == _preserved_snapshot(),
+            }
+            if not all(checks.values()):
+                failed = ", ".join(key for key, value in checks.items() if not value)
+                raise DeployError(f"camera rollback post-restore verification failed: {failed}")
+            return {
+                "status": "rolled_back",
+                "release_id": rid,
+                "backup_directory": str(directory),
+                "camera_files_restored": checks["restored_files_match_backup"],
+                "camera_service_state_restored": checks["camera_service_state_matches_backup"],
+                "checks": checks,
+                "can_or_motor_commands_sent": False,
+            }
+        except Exception as error:
             try:
-                info = Path(path).lstat()
-                content = Path(path).read_bytes()
-            except OSError as error:
-                raise DeployError(f"active camera release file is unavailable: {path}") from error
-            expected_modes = {UNIT_PATH: 0o644, CONFIG_PATH: 0o644, SUPERVISOR_PATH: 0o755}
-            if (
-                not stat.S_ISREG(info.st_mode)
-                or info.st_uid != os.geteuid()
-                or info.st_nlink != 1
-                or stat.S_IMODE(info.st_mode) != expected_modes[Path(path)]
-                or hashlib.sha256(content).hexdigest() != expected
-            ):
-                raise DeployError("active camera files changed after deployment; refusing rollback")
-        _stop_camera_service()
-        result = _run(["/usr/bin/systemctl", "disable", UNIT], timeout=20)
-        if result.returncode and _is_enabled(UNIT) not in {"disabled", "static", "indirect", "generated", "not-found"}:
-            raise DeployError("camera service could not be stopped before rollback")
-        _restore_files(directory, state)
-        result = _run(["/usr/bin/systemctl", "daemon-reload"], timeout=20)
-        if result.returncode:
-            raise DeployError("systemd daemon-reload failed during camera rollback")
-        _restore_service_state(state["camera_service_before"])
-        checks = {
-            "restored_files_match_backup": _files_match_backup_state(state),
-            "runtime_directories_match_backup": _runtime_directories_match_backup(state),
-            "camera_service_state_matches_backup": _camera_service_matches_backup(state["camera_service_before"]),
-            "preserved_services_unchanged": preserved_before_rollback == _preserved_snapshot(),
-        }
-        if not all(checks.values()):
-            failed = ", ".join(key for key, value in checks.items() if not value)
-            raise DeployError(f"camera rollback post-restore verification failed: {failed}")
-        return {
-            "status": "rolled_back",
-            "release_id": rid,
-            "backup_directory": str(directory),
-            "camera_files_restored": checks["restored_files_match_backup"],
-            "camera_service_state_restored": checks["camera_service_state_matches_backup"],
-            "checks": checks,
-            "can_or_motor_commands_sent": False,
-        }
+                _recover_active_release(active_snapshot, service_before_rollback, preserved_before_rollback)
+            except Exception as recovery_error:
+                raise DeployError(
+                    f"camera rollback failed ({error}); recovery to the active release was incomplete ({recovery_error})"
+                ) from error
+            raise DeployError(
+                f"camera rollback did not complete; the active release and pre-rollback service state were restored: {error}"
+            ) from error
 
 
 def _remote_command(args: argparse.Namespace) -> int:

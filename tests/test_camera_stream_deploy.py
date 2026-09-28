@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import subprocess
 import tarfile
 
@@ -24,10 +25,15 @@ HASHES = {
 
 def _make_archive(path: Path, files: dict[str, bytes]) -> None:
     with tarfile.open(path, "w") as archive:
+        parents = {PurePosixPath(name).parent.as_posix() for name in files}
+        for parent in sorted(parents - {"."}):
+            directory = tarfile.TarInfo(parent + "/")
+            directory.type = tarfile.DIRTYPE
+            archive.addfile(directory)
         for name, content in files.items():
             info = tarfile.TarInfo(name)
             info.size = len(content)
-            archive.addfile(info, __import__("io").BytesIO(content))
+            archive.addfile(info, io.BytesIO(content))
 
 
 def test_camera_config_only_binds_webrtc_to_the_allowlisted_tailnet_address() -> None:
@@ -144,12 +150,20 @@ def test_rollback_does_not_report_success_when_restored_files_fail_readback(
     monkeypatch.setattr(deploy, "RUNTIME_PATHS", paths)
     monkeypatch.setattr(deploy, "LOCK_PATH", tmp_path / "run/lock/camera.lock")
     expected_hashes = {path.as_posix(): hashlib.sha256(path.read_bytes()).hexdigest() for path in paths}
+    current_service = {
+        "load": "loaded",
+        "active": "inactive",
+        "pid": "0",
+        "enabled": "disabled",
+        "fragment": str(unit_path),
+    }
     state = {
         "deployed_hashes": expected_hashes,
         "files": {path.as_posix(): {"present": False} for path in paths},
         "camera_service_before": {"load": "not-found", "active": "inactive", "pid": "0", "enabled": "not-found", "fragment": ""},
     }
     monkeypatch.setattr(deploy, "_load_backup", lambda *_args: state)
+    monkeypatch.setattr(deploy, "_camera_unit_status", lambda: current_service)
     monkeypatch.setattr(deploy, "_unit_dropins_absent", lambda: True)
     monkeypatch.setattr(deploy, "_validated_restore_entries", lambda *_args: [])
     monkeypatch.setattr(deploy, "_stop_camera_service", lambda: None)
@@ -167,6 +181,74 @@ def test_rollback_does_not_report_success_when_restored_files_fail_readback(
 
     with pytest.raises(deploy.DeployError, match="post-restore verification failed: restored_files_match_backup"):
         deploy._run_rollback("a" * 64, "/var/backups/pan-tilt-gimbal-camera-stream/20260928T010203Z-aaaaaaaaaaaa")
+
+
+def test_failed_rollback_restores_active_release_and_pre_rollback_service_state(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    unit_path = tmp_path / "etc/systemd/system" / deploy.UNIT
+    config_path = tmp_path / "etc/pan-tilt-gimbal/mediamtx-camera.yml"
+    supervisor_path = tmp_path / "usr/local/libexec/pan-tilt-gimbal-camera-stream-supervisor.py"
+    paths = (unit_path, config_path, supervisor_path)
+    active_contents = (b"active unit", b"active config", b"active supervisor")
+    modes = (0o644, 0o644, 0o755)
+    for path, content, mode in zip(paths, active_contents, modes):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(content)
+        path.chmod(mode)
+
+    monkeypatch.setattr(deploy, "UNIT_PATH", unit_path)
+    monkeypatch.setattr(deploy, "CONFIG_PATH", config_path)
+    monkeypatch.setattr(deploy, "CONFIG_DIR", config_path.parent)
+    monkeypatch.setattr(deploy, "SUPERVISOR_PATH", supervisor_path)
+    monkeypatch.setattr(deploy, "SUPERVISOR_DIR", supervisor_path.parent)
+    monkeypatch.setattr(deploy, "RUNTIME_PATHS", paths)
+    monkeypatch.setattr(deploy, "LOCK_PATH", tmp_path / "run/lock/camera.lock")
+    monkeypatch.setattr(deploy, "_runtime_directory_safe", lambda *_args, **_kwargs: True)
+
+    expected_hashes = {path.as_posix(): hashlib.sha256(content).hexdigest() for path, content in zip(paths, active_contents)}
+    service_absent = {"load": "not-found", "active": "inactive", "pid": "0", "enabled": "not-found", "fragment": ""}
+    service_installed = {
+        "load": "loaded",
+        "active": "inactive",
+        "pid": "0",
+        "enabled": "disabled",
+        "fragment": str(unit_path),
+    }
+    state = {
+        "deployed_hashes": expected_hashes,
+        "files": {path.as_posix(): {"present": False} for path in paths},
+        "camera_service_before": service_absent,
+        "config_directory_existed": False,
+        "supervisor_directory_existed": False,
+    }
+    monkeypatch.setattr(deploy, "_load_backup", lambda *_args: state)
+    monkeypatch.setattr(deploy, "_unit_dropins_absent", lambda: True)
+    monkeypatch.setattr(deploy, "_preserved_snapshot", lambda: {})
+
+    def camera_status() -> dict[str, str]:
+        return service_installed if unit_path.exists() else service_absent
+
+    monkeypatch.setattr(deploy, "_camera_unit_status", camera_status)
+    daemon_reload_calls = 0
+
+    def run(args: list[str], **_kwargs: object) -> subprocess.CompletedProcess[bytes]:
+        nonlocal daemon_reload_calls
+        if args[:2] == ["/usr/bin/systemctl", "daemon-reload"]:
+            daemon_reload_calls += 1
+            code = 1 if daemon_reload_calls == 1 else 0
+            return subprocess.CompletedProcess(args, code, stdout=b"", stderr=b"reload failed")
+        return subprocess.CompletedProcess(args, 0, stdout=b"", stderr=b"")
+
+    monkeypatch.setattr(deploy, "_run", run)
+
+    with pytest.raises(deploy.DeployError, match="active release and pre-rollback service state were restored"):
+        deploy._run_rollback("a" * 64, "/var/backups/pan-tilt-gimbal-camera-stream/20260928T010203Z-aaaaaaaaaaaa")
+
+    assert [path.read_bytes() for path in paths] == list(active_contents)
+    assert [path.stat().st_mode & 0o777 for path in paths] == list(modes)
+    assert camera_status() == service_installed
+    assert daemon_reload_calls == 2
 
 
 def test_restore_validates_all_backups_before_replacing_any_live_file(
@@ -281,9 +363,32 @@ def test_archive_rejects_extra_or_hash_mismatched_artifacts(tmp_path: Path) -> N
         }.items():
             info = tarfile.TarInfo(name)
             info.size = len(content)
-            archive.addfile(info, __import__("io").BytesIO(content))
+            archive.addfile(info, io.BytesIO(content))
     with pytest.raises(deploy.DeployError, match="exact reviewed file set"):
         deploy._find_archive(str(archive_path), HASHES)
+
+
+def test_archive_accepts_the_parent_directory_entries_from_git_archive(tmp_path: Path) -> None:
+    archive_path = tmp_path / "camera.tar"
+    with tarfile.open(archive_path, "w") as archive:
+        for name in ("deploy/", "tools/"):
+            directory = tarfile.TarInfo(name)
+            directory.type = tarfile.DIRTYPE
+            archive.addfile(directory)
+        for name, content in {
+            deploy.UNIT_ARTIFACT: UNIT_BYTES,
+            deploy.CONFIG_ARTIFACT: CONFIG_BYTES,
+            deploy.SUPERVISOR_ARTIFACT: SUPERVISOR_BYTES,
+        }.items():
+            info = tarfile.TarInfo(name)
+            info.size = len(content)
+            archive.addfile(info, io.BytesIO(content))
+
+    assert deploy._find_archive(str(archive_path), HASHES) == {
+        deploy.UNIT_ARTIFACT: UNIT_BYTES,
+        deploy.CONFIG_ARTIFACT: CONFIG_BYTES,
+        deploy.SUPERVISOR_ARTIFACT: SUPERVISOR_BYTES,
+    }
 
 
 def test_apply_failure_restores_absent_files_without_starting_other_services(
