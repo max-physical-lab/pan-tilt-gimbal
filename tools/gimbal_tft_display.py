@@ -16,6 +16,7 @@ import os
 from pathlib import Path
 import re
 import signal
+import stat
 import sys
 import threading
 import time
@@ -55,6 +56,10 @@ IMU_STATUS_PATH = Path("/run/pan-tilt-gimbal-imu-observer/status.json")
 IMU_STREAM_URL = "http://127.0.0.1:8767/stream"
 DISPLAY_STATUS_PATH = Path("/run/pan-tilt-gimbal-tft-display/status.json")
 DISPLAY_FRAME_PATH = Path("/run/pan-tilt-gimbal-tft-display/frame.png")
+# systemd creates this RuntimeDirectory before startup and preserves it across
+# service stops, so every cooperative writer reuses the same lock inode. /run
+# remains volatile across reboot, while the lock itself never touches the SD card.
+FRAMEBUFFER_LOCK_PATH = DISPLAY_STATUS_PATH.parent / "framebuffer-writer.lock"
 SOURCE_MAX_AGE_SECONDS = 2.5
 DISPLAY_PACKAGE_MODULES = (
     ("gimbalctl", "src/gimbalctl/__init__.py"),
@@ -325,17 +330,45 @@ def changed_rectangles(
     return tuple(sorted(completed, key=lambda rect: (rect[1], rect[0]))), changed_pixels, compared_pixels
 
 
+def acquire_framebuffer_writer_lock(lock_path: Path = FRAMEBUFFER_LOCK_PATH) -> int:
+    """Acquire the process-wide cooperative lock shared by every TFT writer entry point."""
+    flags = os.O_RDWR | os.O_CREAT | os.O_CLOEXEC | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        descriptor = os.open(lock_path, flags, 0o600)
+    except OSError as error:
+        raise RuntimeError(f"cannot open the TFT renderer lock: {error}") from error
+    try:
+        info = os.fstat(descriptor)
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_nlink != 1
+            or info.st_uid != os.geteuid()
+            or stat.S_IMODE(info.st_mode) != 0o600
+        ):
+            raise RuntimeError("TFT renderer lock is not a private regular file owned by this service user")
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise RuntimeError("another TFT renderer already owns the framebuffer") from error
+        return descriptor
+    except BaseException:
+        os.close(descriptor)
+        raise
+
+
 class FramebufferWriter:
     """Keep one fbdev mapping and write only changed pixel rectangles."""
 
     MAX_DIRTY_RECTS = 48
     FULL_FRAME_THRESHOLD = 0.32
 
-    def __init__(self, framebuffer: Path) -> None:
+    def __init__(self, framebuffer: Path, *, lock_path: Path = FRAMEBUFFER_LOCK_PATH) -> None:
         self.path = framebuffer
         self.device_id = os.stat(framebuffer).st_rdev
-        self.fd = os.open(framebuffer, os.O_RDWR | os.O_CLOEXEC)
+        self.lock_fd = acquire_framebuffer_writer_lock(lock_path)
+        self.fd = -1
         try:
+            self.fd = os.open(framebuffer, os.O_RDWR | os.O_CLOEXEC)
             self.var = _FbVarInfo()
             self.fixed = _FbFixInfo()
             fcntl.ioctl(self.fd, FBIOGET_VSCREENINFO, self.var, True)
@@ -362,15 +395,22 @@ class FramebufferWriter:
             self.previous: bytearray | None = None
             self._closed = False
         except BaseException:
-            os.close(self.fd)
+            if self.fd >= 0:
+                os.close(self.fd)
+            os.close(self.lock_fd)
             raise
 
     def close(self) -> None:
         if self._closed:
             return
         self._closed = True
-        self.mapping.close()
-        os.close(self.fd)
+        try:
+            self.mapping.close()
+        finally:
+            try:
+                os.close(self.fd)
+            finally:
+                os.close(self.lock_fd)
 
     def __enter__(self) -> FramebufferWriter:
         return self

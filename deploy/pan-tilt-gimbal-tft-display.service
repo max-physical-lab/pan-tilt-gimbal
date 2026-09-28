@@ -10,6 +10,7 @@ SupplementaryGroups=video
 ExecStart=/usr/bin/python3 /usr/local/sbin/pan-tilt-gimbal-tft-display monitor --interval 0.1 --device-hint spi0.0
 RuntimeDirectory=pan-tilt-gimbal-tft-display
 RuntimeDirectoryMode=0750
+RuntimeDirectoryPreserve=yes
 Restart=always
 RestartSec=2
 TimeoutStopSec=5

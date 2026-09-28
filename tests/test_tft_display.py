@@ -47,6 +47,38 @@ def test_init_firmware_has_valid_container_and_st7789_setup() -> None:
     assert commands[-2:] == [(0x29, b""), (0x00, b"\x14")]
 
 
+def test_tft_writer_lock_prevents_a_second_concurrent_writer(tmp_path: Path) -> None:
+    lock_path = tmp_path / "renderer.lock"
+    first = display.acquire_framebuffer_writer_lock(lock_path)
+    try:
+        with pytest.raises(RuntimeError, match="another TFT renderer"):
+            display.acquire_framebuffer_writer_lock(lock_path)
+    finally:
+        os.close(first)
+
+    second = display.acquire_framebuffer_writer_lock(lock_path)
+    os.close(second)
+
+
+def test_tft_writer_releases_process_lock_if_framebuffer_close_fails(tmp_path: Path) -> None:
+    class BrokenMapping:
+        def close(self) -> None:
+            raise OSError("simulated mmap close failure")
+
+    lock_path = tmp_path / "renderer.lock"
+    writer = display.FramebufferWriter.__new__(display.FramebufferWriter)
+    writer.lock_fd = display.acquire_framebuffer_writer_lock(lock_path)
+    writer.fd = os.open(os.devnull, os.O_RDONLY)
+    writer.mapping = BrokenMapping()
+    writer._closed = False
+
+    with pytest.raises(OSError, match="simulated mmap close failure"):
+        writer.close()
+
+    retry = display.acquire_framebuffer_writer_lock(lock_path)
+    os.close(retry)
+
+
 def test_init_encoder_rejects_invalid_commands() -> None:
     with pytest.raises(ValueError, match="command byte"):
         display.encode_firmware(((256, b""),))
@@ -466,6 +498,7 @@ def test_service_is_continuous_and_deployment_isolated_to_display(tmp_path) -> N
 
     assert "Type=simple" in service
     assert "Restart=always" in service
+    assert "RuntimeDirectoryPreserve=yes" in service
     assert "monitor --interval 0.1" in service
     assert "RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6" in service
     assert "systemd-analyze verify \"$unit_verify\"" in deploy

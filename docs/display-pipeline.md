@@ -4,13 +4,15 @@
 
 ## 第一性原理與證據邊界
 
-系統只有一個畫面模型：Pi 上的 renderer 把唯讀遙測排版成 240×320 RGB 畫布；同一份畫布一方面交給 framebuffer writer 顯示在 TFT，另一方面以 PNG 提供給網站。網站不讀 framebuffer，也不另畫一套相似介面，因此兩邊共享同一個應用程式輸出。
+系統只有一個畫面模型：Pi 上的 renderer 把唯讀遙測排版成 240×320 RGB 畫布；同一份畫布一方面交給 framebuffer writer 顯示在 TFT，另一方面以 PNG 提供給網站。TFT writer 會轉成面板 framebuffer 的原生像素格式，瀏覽器則使用 RGB PNG；文字、位置與狀態內容保持同步，顏色可能因面板位元深度的量化有些微差異。網站不另畫一套相似介面，因此兩邊共享同一個應用程式輸出。
 
 目前 Lyra 的螢幕由 `panel-mipi-dbi-spi` 驅動，使用 240×320 framebuffer；Device Tree 將面板設為 `write-only`，GPIO9 作背光且不提供 MISO 面板回讀。因此 renderer-output 預覽適配這個模組，而且不依賴 SPI 速度、MISO 或特定 framebuffer 像素打包。換成同尺寸螢幕時，網頁 API 不必知道底層驅動；解析度或方向改變時，renderer 和預覽尺寸則必須一起更新。
 
 **網頁顯示的是「顯示程式輸出預覽」，不是 LCD 實際畫素回讀。** 它能回答「Pi 的顯示程式準備送出哪一張畫面」，不能回答「SPI 傳輸已完成、背光已亮或 LCD 玻璃上每個像素都正確」。目前面板唯寫，無法從面板取回實際顯示像素；要驗證實體畫面仍需目視或外部相機。Linux framebuffer 的擷取仍可作為人工診斷工具，但不拿它當網站預覽的真相來源。
 
-單一 renderer 是應用程式層的唯一畫面作者。若 framebuffer console 或其他程序可能覆蓋畫面，應從 console/device ownership 設定排除第二個 writer，而不是額外輪詢 `/dev/fb*` 假裝讀到了 LCD 實際輸出。
+單一 renderer 是應用程式層的唯一畫面作者。所有本專案 renderer 入口共用 `/run/pan-tilt-gimbal-tft-display/framebuffer-writer.lock`；systemd 會在服務停止時保留這個 `/run` 目錄，避免重啟時刪除舊鎖檔、重建出不同 inode，讓仍持有舊鎖的程序與新程序各自誤以為已獨佔。主機重開時 `/run` 會重新建立，無須把鎖狀態寫到 SD 卡。這是合作式 advisory lock，不會阻止不遵守協議的其他程式直接開啟 framebuffer；因此部署仍須檢查當下可寫程序，並解除 framebuffer console 綁定。若其他程式可能覆蓋畫面，應修正裝置權限／服務擁有權，而不是額外輪詢 `/dev/fb*` 假裝讀到了 LCD 實際輸出。
+
+發布前會確認 framebuffer console 已解除綁定，並掃描 `/proc/*/fd`，要求當下唯一以可寫模式開啟面板 framebuffer 的程序就是 TFT renderer；這是發布時點的檢查，不是核心層永久獨佔保證。`fbcon=map:1` 只在 `/proc/fb` 證明 ST7789 是唯一的 `fb0` 時才安全；否則發布拒絕，避免核心把 console 導向另一個 framebuffer 或 TFT。部署會安全備份並原子加入此參數，讓下次開機不把唯一的 `fb0` 交給 framebuffer console；這不會令目前這次開機即時改變，也不會自動重開機。收據分開標示目前 console 綁定、開機參數是否已保存，以及是否仍待重開驗證。若出現另一個 framebuffer writer、console 綁定或設定衝突，部署會拒絕套用。
 
 網頁用途是遠端快速看同一套狀態畫面，不是影片。4Hz 條件輪詢足以看狀態與低頻曲線；沒有證據顯示 WebSocket／WebRTC 或 52Hz 畫面推送能改善操作判斷，因此不引入額外常駐連線、播放器或新服務。
 
