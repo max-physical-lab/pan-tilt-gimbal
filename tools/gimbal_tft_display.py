@@ -519,6 +519,7 @@ def write_display_frame(path: Path, width: int, height: int, rgb: bytes | bytear
     """Publish a complete mirror frame atomically; the runtime directory is volatile (/run)."""
     payload = encode_rgb_png(width, height, rgb)
     digest = hashlib.sha256(payload).hexdigest()
+    published_at = datetime.now().astimezone().isoformat(timespec="milliseconds")
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
     try:
@@ -534,7 +535,8 @@ def write_display_frame(path: Path, width: int, height: int, rgb: bytes | bytear
         "sha256": digest,
         "bytes": len(payload),
         "source": "renderer-output",
-        "rendered_at": datetime.now().astimezone().isoformat(timespec="milliseconds"),
+        "rendered_at": published_at,
+        "heartbeat_at": published_at,
     }
 
 
@@ -565,7 +567,7 @@ def refresh_display_frame_liveness(
     """Refresh renderer liveness without rewriting an unchanged PNG."""
     return {
         **metadata,
-        "rendered_at": (now or datetime.now().astimezone()).isoformat(timespec="milliseconds"),
+        "heartbeat_at": (now or datetime.now().astimezone()).isoformat(timespec="milliseconds"),
     }
 
 

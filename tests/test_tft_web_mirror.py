@@ -50,7 +50,12 @@ def _png_chunks(payload: bytes) -> list[tuple[bytes, bytes]]:
     return chunks
 
 
-def _write_pair(directory: Path, *, rendered_at: datetime | None = None) -> tuple[Path, Path, bytes]:
+def _write_pair(
+    directory: Path,
+    *,
+    rendered_at: datetime | None = None,
+    heartbeat_at: datetime | None = None,
+) -> tuple[Path, Path, bytes]:
     status_path = directory / "status.json"
     frame_path = directory / "frame.png"
     rgb = bytes((12, 34, 56)) * (display.WIDTH * display.HEIGHT)
@@ -62,7 +67,11 @@ def _write_pair(directory: Path, *, rendered_at: datetime | None = None) -> tupl
             "width": display.WIDTH,
             "height": display.HEIGHT,
             "render_count": 17,
-            "mirror": {**frame_metadata, "rendered_at": (rendered_at or datetime.now().astimezone()).isoformat()},
+            "mirror": {
+                **frame_metadata,
+                "rendered_at": (rendered_at or datetime.now().astimezone()).isoformat(),
+                "heartbeat_at": (heartbeat_at or datetime.now().astimezone()).isoformat(),
+            },
         },
     }
     status_path.write_text(json.dumps(status), encoding="utf-8")
@@ -95,6 +104,7 @@ def test_display_frame_is_published_atomically_with_digest_and_sequence(tmp_path
     assert metadata["sha256"] == hashlib.sha256(payload).hexdigest()
     assert metadata["bytes"] == len(payload)
     assert metadata["rendered_at"]
+    assert metadata["heartbeat_at"] == metadata["rendered_at"]
     assert not list(frame_path.parent.glob("*.tmp"))
 
 
@@ -109,6 +119,40 @@ def test_mirror_caps_preview_work_at_four_hz_and_keeps_one_second_heartbeat() ->
     assert should_publish(False, 1.25, 2.25)
 
 
+def test_unchanged_preview_refreshes_liveness_without_changing_image_identity() -> None:
+    original = {
+        "sequence": 17,
+        "sha256": "a" * 64,
+        "bytes": 123,
+        "source": "renderer-output",
+        "rendered_at": "2026-09-28T00:00:00+00:00",
+        "heartbeat_at": "2026-09-28T00:00:00+00:00",
+    }
+
+    refreshed = display.refresh_display_frame_liveness(
+        original,
+        now=datetime(2026, 9, 28, 1, 2, 3, 456000, tzinfo=timezone.utc),
+    )
+
+    assert refreshed == {**original, "heartbeat_at": "2026-09-28T01:02:03.456+00:00"}
+    assert refreshed["rendered_at"] == "2026-09-28T00:00:00+00:00"
+    assert original["heartbeat_at"] == "2026-09-28T00:00:00+00:00"
+
+
+def test_release_adapter_only_accepts_fresh_renderer_output_preview() -> None:
+    current = {
+        "mirror": {
+            "source": "renderer-output",
+            "rendered_at": datetime.now(timezone.utc).isoformat(),
+            "heartbeat_at": datetime.now(timezone.utc).isoformat(),
+        }
+    }
+
+    assert deploy._frame_is_fresh(current)
+    current["mirror"]["source"] = "framebuffer"
+    assert not deploy._frame_is_fresh(current)
+
+
 def test_panel_mirror_reads_only_fresh_matching_frame(tmp_path: Path) -> None:
     status_path, frame_path, expected = _write_pair(tmp_path)
 
@@ -117,12 +161,25 @@ def test_panel_mirror_reads_only_fresh_matching_frame(tmp_path: Path) -> None:
     assert image == expected
     assert metadata["sequence"] == "17"
     assert metadata["release_id"] == "release-for-test"
+    assert metadata["source"] == "renderer-output"
 
 
 def test_panel_mirror_rejects_stale_or_mismatched_frame(tmp_path: Path) -> None:
     status_path, frame_path, _expected = _write_pair(
-        tmp_path, rendered_at=datetime.now(timezone.utc) - timedelta(seconds=30)
+        tmp_path,
+        rendered_at=datetime.now(timezone.utc) - timedelta(seconds=30),
+        heartbeat_at=datetime.now(timezone.utc) - timedelta(seconds=30),
     )
+    with pytest.raises(RuntimeError, match="螢幕影像"):
+        __import__("gimbal_panel").load_display_mirror(status_path, frame_path)
+
+
+def test_panel_rejects_preview_with_unrecognized_source_metadata(tmp_path: Path) -> None:
+    status_path, frame_path, _expected = _write_pair(tmp_path)
+    status = json.loads(status_path.read_text(encoding="utf-8"))
+    status["display"]["mirror"]["source"] = "framebuffer"
+    status_path.write_text(json.dumps(status), encoding="utf-8")
+
     with pytest.raises(RuntimeError, match="螢幕影像"):
         __import__("gimbal_panel").load_display_mirror(status_path, frame_path)
 
@@ -414,6 +471,9 @@ def test_panel_serves_frame_with_cache_busting_and_runtime_headers(panel_server)
         assert response.headers["Content-Type"] == "image/png"
         assert response.headers["Cache-Control"] == "no-store, no-cache, must-revalidate"
         assert response.headers["X-Display-Sequence"] == "17"
+        assert response.headers["X-Display-Source"] == "renderer-output"
+        assert response.headers["X-Display-Rendered-At"]
+        assert response.headers["X-Display-Heartbeat-At"]
         assert response.headers["X-Display-Release-ID"] == "release-for-test"
         assert response.headers["ETag"] == f'"{hashlib.sha256(expected).hexdigest()}"'
         assert response.read() == expected
@@ -435,6 +495,9 @@ def test_panel_returns_not_modified_for_a_matching_frame_etag(panel_server) -> N
         assert unchanged.status == 304
         assert unchanged.getheader("ETag") == etag
         assert unchanged.getheader("X-Display-Sequence") == "17"
+        assert unchanged.getheader("X-Display-Source") == "renderer-output"
+        assert unchanged.getheader("X-Display-Rendered-At")
+        assert unchanged.getheader("X-Display-Heartbeat-At")
         assert unchanged.read() == b""
     finally:
         connection.close()
@@ -458,15 +521,22 @@ def test_panel_mirror_is_truthfully_labeled_and_polled_four_times_per_second() -
     html = (ROOT / "web" / "gimbal_panel.html").read_text(encoding="utf-8")
 
     assert "螢幕輸出預覽" in html
-    assert "顯示程式輸出（非面板回讀）" in html
+    assert "這是顯示程式送出的畫面；螢幕本身不會回傳畫面。" in html
+    assert "X-Display-Source" in html
+    assert "response.headers.get('X-Display-Source') !== 'renderer-output'" in html
+    assert "X-Display-Heartbeat-At" in html
+    assert "即時預覽" in html
+    assert "已同步" not in html
     assert "If-None-Match" in html
     assert "setTimeout(refreshTftMirror, 250)" in html
 
 
-def test_panel_refuses_to_serve_stale_physical_screen_image(panel_server) -> None:
+def test_panel_refuses_to_serve_stale_framebuffer_snapshot(panel_server) -> None:
     server, _expected, status_path = panel_server
     payload = json.loads(status_path.read_text(encoding="utf-8"))
-    payload["display"]["mirror"]["rendered_at"] = (datetime.now(timezone.utc) - timedelta(seconds=30)).isoformat()
+    payload["display"]["mirror"]["heartbeat_at"] = (
+        datetime.now(timezone.utc) - timedelta(seconds=30)
+    ).isoformat()
     status_path.write_text(json.dumps(payload), encoding="utf-8")
 
     with pytest.raises(HTTPError) as error:

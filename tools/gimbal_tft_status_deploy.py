@@ -379,8 +379,8 @@ def _frame_is_fresh(display: dict[str, Any]) -> bool:
     if mirror.get("source") != "renderer-output":
         return False
     try:
-        rendered_at = datetime.fromisoformat(str(mirror.get("rendered_at")))
-        age = (datetime.now().astimezone() - rendered_at.astimezone()).total_seconds()
+        heartbeat_at = datetime.fromisoformat(str(mirror.get("heartbeat_at")))
+        age = (datetime.now().astimezone() - heartbeat_at.astimezone()).total_seconds()
     except (TypeError, ValueError):
         return False
     return -2 <= age <= 5
