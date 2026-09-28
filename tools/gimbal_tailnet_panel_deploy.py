@@ -881,13 +881,10 @@ def remote_rollback(rid: str) -> dict[str, Any]:
         raise DeployError("invalid release id")
     lock_fd = _acquire_lock()
     try:
-        record_path = STATE_ROOT / f"{rid}.json"
-        try:
-            record = json.loads(record_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as error:
-            raise DeployError("deployment receipt is missing or unreadable") from error
-        if not isinstance(record, dict) or not _verify_record(record) or record.get("status") != "success":
+        record = _read_release_record(rid)
+        if record is None or record.get("status") != "success":
             raise DeployError("deployment receipt integrity check failed")
+        record_path = STATE_ROOT / f"{rid}.json"
         current_id, _ = _current_release()
         if current_id != rid:
             raise DeployError("current panel release changed; refusing stale rollback")

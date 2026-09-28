@@ -28,6 +28,11 @@ def test_approved_tft_migration_deployer_hash_matches_repository_source() -> Non
     assert hashlib.sha256(deployer.read_bytes()).hexdigest() == release.APPROVED_MIGRATION_DEPLOYER_SHA256
 
 
+def test_approved_tailnet_panel_deployer_hash_matches_repository_source() -> None:
+    deployer = Path(__file__).parents[1] / release.TAILNET_PANEL_DEPLOYER
+    assert hashlib.sha256(deployer.read_bytes()).hexdigest() == release.APPROVED_TAILNET_PANEL_DEPLOYER_SHA256
+
+
 VALID_TFT_SOURCE = b"""\
 import os
 
@@ -111,6 +116,23 @@ def make_migration_git(*, dirty: set[str] | None = None) -> tuple[FakeGit, bytes
     files[release.MIGRATION_DEPLOYER] = ("100755", deployer_bytes)
     paths = [*release.MIGRATION_ARTIFACTS, release.MIGRATION_DEPLOYER]
     changes = [("M", path) for path in paths]
+    return FakeGit(files, changes, dirty=dirty), deployer_bytes
+
+
+def make_tailnet_panel_git(*, dirty: set[str] | None = None) -> tuple[FakeGit, bytes]:
+    repository = Path(__file__).parents[1]
+    files = {path: ("100644", (repository / path).read_bytes()) for path in release.TAILNET_PANEL_ARTIFACTS}
+    deployer_bytes = (repository / release.TAILNET_PANEL_DEPLOYER).read_bytes()
+    files[release.TAILNET_PANEL_DEPLOYER] = ("100755", deployer_bytes)
+    changes = [
+        ("M", path)
+        for path in (
+            "tools/gimbal_panel.py",
+            "tools/gimbal_tailnet_panel_deploy.py",
+            release.TAILNET_PANEL_UNIT,
+            release.TAILNET_PANEL_DEPLOYER,
+        )
+    ]
     return FakeGit(files, changes, dirty=dirty), deployer_bytes
 
 
@@ -212,10 +234,12 @@ def test_control_runtime_api_facade_and_local_panel_paths_have_explicit_owners()
     assert release.component_for_path("src/gimbalctl/control_rpc.py") == "gimbal-control-runtime"
     assert release.component_for_path("tools/gimbal_control_api_facade.py") == "gimbal-api"
     assert release.component_for_path("deploy/pan-tilt-gimbal-api.service.d/90-control-facade.conf") == "gimbal-api"
-    assert release.component_for_path("web/gimbal_panel.html") == "local-panel"
+    assert release.component_for_path("deploy/com.chenliangyu.pan-tilt-gimbal-panel.plist") == "local-panel"
+    assert release.component_for_path("web/gimbal_panel.html") == "tailnet-panel"
     assert release.COMPONENTS["gimbal-control-runtime"]["supported"] is False
     assert release.COMPONENTS["gimbal-api"]["supported"] is False
     assert release.COMPONENTS["local-panel"]["supported"] is False
+    assert release.COMPONENTS["tailnet-panel"]["supported"] is True
 
 
 def test_unknown_deploy_path_fails_closed():
@@ -250,6 +274,91 @@ def test_plan_has_exact_artifact_hashes_and_only_migration_service_actions(migra
         "pan-tilt-gimbal-tft-backlight.service",
     }
     assert not any("deploy-gimbal-tft-display.sh" in item["path"] for item in transfers)
+
+
+def test_tailnet_panel_release_plan_pins_exact_runtime_artifacts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    root = tmp_path / release.REPOSITORY_NAME
+    root.mkdir()
+    git, deployer = make_tailnet_panel_git()
+    monkeypatch.setattr(release, "APPROVED_TAILNET_PANEL_DEPLOYER_SHA256", hashlib.sha256(deployer).hexdigest())
+
+    manifest = release.build_manifest(root, "base", git=git, created_at_utc="2026-09-28T00:00:00Z")
+    component = manifest["components"][0]
+
+    assert component["id"] == "tailnet-panel"
+    assert component["apply_supported"] is True
+    assert [item["path"] for item in component["transfer_artifacts"]] == list(release.TAILNET_PANEL_ARTIFACTS)
+    assert component["deployer"]["path"] == release.TAILNET_PANEL_DEPLOYER
+    assert all(release.SHA256_RE.fullmatch(item["sha256"]) for item in component["transfer_artifacts"])
+    assert component["services"] == [release._service("pan-tilt-gimbal-panel.service", "restart")]
+
+
+def _make_tailnet_preflight(manifest: dict) -> dict:
+    receipt = {
+        "schema": release.PREFLIGHT_SCHEMA,
+        "manifest_sha256": manifest["manifest_sha256"],
+        "created_at_utc": release._now_utc(),
+        "host": release.LYRA_HOST,
+        "target": release.LYRA_TARGET,
+        "component_id": "tailnet-panel",
+        "passed": True,
+        "checks": {key: True for key in release.TAILNET_PANEL_PREFLIGHT_CHECKS},
+        "state": {},
+        "tailnet_url": "https://lyra-monitor.tail8c391d.ts.net",
+    }
+    receipt["preflight_sha256"] = release._record_digest(receipt, "preflight_sha256")
+    return receipt
+
+
+def test_tailnet_panel_apply_requires_full_runtime_receipt_and_creates_rollback_receipt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / release.REPOSITORY_NAME
+    root.mkdir()
+    git, deployer = make_tailnet_panel_git()
+    monkeypatch.setattr(release, "APPROVED_TAILNET_PANEL_DEPLOYER_SHA256", hashlib.sha256(deployer).hexdigest())
+    manifest = release.build_manifest(root, "base", git=git, created_at_utc="2026-09-28T00:00:00Z")
+    component = manifest["components"][0]
+    release_id = release._release_id(component, manifest["commit"])
+    preflight_path = tmp_path / "preflight.json"
+    preflight_path.write_text(json.dumps(_make_tailnet_preflight(manifest)), encoding="utf-8")
+    receipt_path = tmp_path / "release.json"
+    preserved = {name: {"active": "active", "pid": "123"} for name in release.TAILNET_PANEL_PRESERVED_SERVICES}
+    deployment_result = {
+        "status": "success",
+        "release_id": release_id,
+        "backup_directory": f"/var/backups/pan-tilt-gimbal-panel/20260928T010203Z-{release_id[:12]}",
+        "rollback_supported": True,
+        "tailnet_url": "https://lyra-monitor.tail8c391d.ts.net",
+        "checks": {key: True for key in release.TAILNET_PANEL_RUNTIME_CHECKS},
+        "preserved_services": preserved,
+    }
+    with (
+        patch.object(release, "GitRepository", return_value=git),
+        patch.object(release, "_run_tailnet_panel_adapter", return_value=deployment_result) as adapter,
+    ):
+        result = release.apply_release(root, manifest, preflight_path, receipt_path)
+
+    adapter.assert_called_once_with(root, "apply", component, manifest["commit"])
+    assert result["receipt"]["component_ids"] == ["tailnet-panel"]
+    assert result["receipt"]["boot_persistence_verified"] is False
+    release._validate_success_receipt(result["receipt"])
+    assert json.loads(receipt_path.read_text(encoding="utf-8"))["release_id"] == release_id
+
+    rollback_stdout = json.dumps(
+        {"status": "rolled_back", "release_id": release_id, "serve_restored": True}
+    ).encode() + b"\n"
+    with patch.object(
+        release.subprocess,
+        "run",
+        return_value=subprocess.CompletedProcess([], 0, stdout=rollback_stdout, stderr=b""),
+    ) as run:
+        rolled_back = release.rollback_release(receipt_path, root=root)
+    command = run.call_args.args[0]
+    assert command[0] == "ssh"
+    assert command[-3:] == ["--remote", "rollback", release_id]
+    assert str(Path("/opt/pan-tilt-gimbal-panel/releases") / release_id / "tools/gimbal_tailnet_panel_deploy.py") in command
+    assert rolled_back["receipt"]["status"] == "rolled_back"
 
 
 def test_firmware_builder_reads_static_ast_and_rejects_changed_encoder():

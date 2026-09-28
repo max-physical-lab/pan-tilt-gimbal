@@ -30,6 +30,54 @@ LYRA_HOST = "Lyra"
 LYRA_TARGET = "chenliangyu@100.99.30.38"
 MIGRATION_DEPLOYER = "deploy/migrate-legacy-tft.sh"
 MIGRATION_LOCK = "/run/lock/pan-tilt-gimbal-tft-migration.lock"
+TAILNET_PANEL_DEPLOYER = "deploy/deploy-gimbal-tailnet-panel.sh"
+APPROVED_TAILNET_PANEL_DEPLOYER_SHA256 = "6702cbd1b2b50fbd312f69b7b1f1fbe2e3ecb894cae52f646d336a8878fac30a"
+TAILNET_PANEL_RUNTIME_ARTIFACTS = (
+    "tools/gimbal_panel.py",
+    "web/gimbal_panel.html",
+    "src/gimbalctl/release_identity.py",
+    "src/gimbalctl/__init__.py",
+    "tools/gimbal_tailnet_panel_deploy.py",
+)
+TAILNET_PANEL_UNIT = "deploy/pan-tilt-gimbal-panel.service"
+TAILNET_PANEL_ARTIFACTS = (*TAILNET_PANEL_RUNTIME_ARTIFACTS, TAILNET_PANEL_UNIT)
+TAILNET_PANEL_PREFLIGHT_CHECKS = frozenset(
+    {
+        "host_is_lyra",
+        "target_is_pi4",
+        "tailscale_running",
+        "tailnet_https_ready",
+        "motor_api_healthy",
+        "fan_api_healthy",
+        "panel_port_available_or_managed",
+        "serve_config_empty_or_managed",
+        "managed_unit_or_absent",
+        "managed_paths_safe",
+        "sudo_noninteractive_available",
+    }
+)
+TAILNET_PANEL_RUNTIME_CHECKS = frozenset(
+    {
+        "service_active",
+        "service_enabled",
+        "current_release_matches",
+        "process_release_matches",
+        "loaded_artifact_hashes_match",
+        "page_served",
+        "motor_api_proxy_healthy",
+        "fan_api_proxy_healthy",
+        "tailscale_https_route_ready",
+        "listener_is_loopback_only",
+    }
+)
+TAILNET_PANEL_PRESERVED_SERVICES = frozenset(
+    {
+        "pan-tilt-gimbal-api.service",
+        "p900-fan-api.service",
+        "pan-tilt-gimbal-imu-observer.service",
+        "pan-tilt-gimbal-tft-display.service",
+    }
+)
 MIGRATION_ARTIFACTS = (
     "tools/gimbal_tft_display.py",
     "deploy/pan-tilt-gimbal-tft-display.service",
@@ -206,6 +254,18 @@ COMPONENTS: dict[str, dict[str, Any]] = {
         "supported": False,
         "reason": "The launch host is the planning machine; no remote panel deployer is registered.",
     },
+    "tailnet-panel": {
+        "description": "Lyra-hosted, tailnet-only HTTPS operator panel",
+        "host": LYRA_HOST,
+        "target": LYRA_TARGET,
+        "services": [_service("pan-tilt-gimbal-panel.service", "restart")],
+        "deployer": TAILNET_PANEL_DEPLOYER,
+        "artifact_paths": list(TAILNET_PANEL_ARTIFACTS),
+        "generated_artifacts": [],
+        "deployer_sha256": APPROVED_TAILNET_PANEL_DEPLOYER_SHA256,
+        "supported": True,
+        "reason": None,
+    },
     "python-runtime-config": {
         "description": "Python interpreter or dependency configuration",
         "host": LYRA_HOST,
@@ -355,6 +415,7 @@ COMPONENT_HOST_ALLOWLIST = {
     "network-watchdog": LYRA_HOST,
     "tailscale-watchdog": LYRA_HOST,
     "local-panel": "caller-host",
+    "tailnet-panel": LYRA_HOST,
     "python-runtime-config": LYRA_HOST,
     "operator-tools": "operator-workstation",
     "release-tooling": "repository",
@@ -402,6 +463,7 @@ SERVICE_ACTION_ALLOWLIST: dict[str, frozenset[tuple[str, str]]] = {
         }
     ),
     "local-panel": frozenset({("com.chenliangyu.pan-tilt-gimbal-panel", "restart")}),
+    "tailnet-panel": frozenset({("pan-tilt-gimbal-panel.service", "restart")}),
     "python-runtime-config": frozenset(
         {
             ("pan-tilt-gimbal-api.service", "restart"),
@@ -499,11 +561,8 @@ OBSERVER_PATHS = {
     "deploy/pan-tilt-gimbal-imu-observer.service",
     "deploy/deploy-gimbal-imu-observer.sh",
 }
-LOCAL_PANEL_PATHS = {
-    "tools/gimbal_panel.py",
-    "deploy/com.chenliangyu.pan-tilt-gimbal-panel.plist",
-    "web/gimbal_panel.html",
-}
+LOCAL_PANEL_PATHS = {"deploy/com.chenliangyu.pan-tilt-gimbal-panel.plist"}
+TAILNET_PANEL_PATHS = set(TAILNET_PANEL_ARTIFACTS) | {TAILNET_PANEL_DEPLOYER}
 OPERATOR_TOOL_PATHS = {
     "tools/gimbal_can_probe.py",
     "tools/gimbal_imu_motion_test.py",
@@ -591,6 +650,8 @@ def component_for_path(path: str) -> str:
         return "tailscale-watchdog"
     if path in CAMERA_PATHS:
         return "camera-stream"
+    if path in TAILNET_PANEL_PATHS:
+        return "tailnet-panel"
     if path in LOCAL_PANEL_PATHS:
         return "local-panel"
     if path in OPERATOR_TOOL_PATHS:
@@ -898,6 +959,19 @@ def _component_supported(
             reasons.append("The complete five-file migration artifact set is unavailable.")
         if firmware_hash is None:
             reasons.append("A deterministic generated firmware hash could not be established.")
+    elif component_id == "tailnet-panel":
+        if commit != head_at_plan:
+            reasons.append("The tailnet panel deployer reads the checked-out HEAD; candidate must be HEAD.")
+        if deployer is None:
+            reasons.append("The dedicated Lyra panel deployer is absent from the selected commit.")
+        elif deployer["sha256"] != APPROVED_TAILNET_PANEL_DEPLOYER_SHA256:
+            reasons.append("The Lyra panel deployer hash is not in the reviewed allowlist.")
+        elif deployer["mode"] != "100755":
+            reasons.append("The Lyra panel deployer is not executable in the selected commit.")
+        if any(item["change"] == "D" for item in changed):
+            reasons.append("The Lyra panel deployer does not support deleting runtime artifacts.")
+        if len(artifacts) != len(TAILNET_PANEL_ARTIFACTS) or any(item.get("sha256") is None for item in artifacts):
+            reasons.append("The complete Lyra panel artifact set is unavailable.")
     return not reasons, reasons
 
 
@@ -979,6 +1053,22 @@ def build_manifest(
                         "derived_from": "tools/gimbal_tft_display.py",
                     }
                 )
+        elif component_id == "tailnet-panel":
+            closure = set(TAILNET_PANEL_ARTIFACTS) | {TAILNET_PANEL_DEPLOYER}
+            dirty_closure = sorted(dirty.intersection(candidate_paths | closure))
+            if dirty_closure:
+                rendered = ", ".join(dirty_closure)
+                raise ReleaseError(f"Dirty candidate or Lyra panel artifact path(s): {rendered}")
+            for path in TAILNET_PANEL_ARTIFACTS:
+                artifact_records.append(_artifact_record(git, commit, path))
+            deployer_file = git.file_at(commit, TAILNET_PANEL_DEPLOYER)
+            if deployer_file is not None:
+                mode, content = deployer_file
+                deployer_record = {
+                    "path": TAILNET_PANEL_DEPLOYER,
+                    "mode": mode,
+                    "sha256": hashlib.sha256(content).hexdigest(),
+                }
 
         supported, refusal_reasons = _component_supported(
             component_id,
@@ -1006,7 +1096,9 @@ def build_manifest(
                     if item["action"] in {"restart", "start", "enable-and-start"}
                 ],
                 "deployer": deployer_record,
-                "transfer_artifacts": artifact_records if component_id == "legacy-tft-migration" else [],
+                "transfer_artifacts": artifact_records
+                if component_id in {"legacy-tft-migration", "tailnet-panel"}
+                else [],
                 "apply_supported": supported,
                 "refusal_reasons": refusal_reasons,
                 "introduced_by": spec.get("introduced_by"),
@@ -1108,9 +1200,15 @@ def _load_preflight(path: Path, manifest: dict[str, Any], *, now: datetime | Non
     if created.tzinfo is None or created > current + timedelta(seconds=30) or current - created > MAX_PREFLIGHT_AGE:
         raise ReleaseError("Preflight receipt is stale or from the future.")
     checks = preflight.get("checks")
+    component_id = preflight.get("component_id")
+    expected_checks = {
+        "legacy-tft-migration": MIGRATION_PREFLIGHT_CHECKS,
+        "tailnet-panel": TAILNET_PANEL_PREFLIGHT_CHECKS,
+    }.get(component_id)
     if (
-        not isinstance(checks, dict)
-        or set(checks) != MIGRATION_PREFLIGHT_CHECKS
+        expected_checks is None
+        or not isinstance(checks, dict)
+        or set(checks) != expected_checks
         or not all(value is True for value in checks.values())
     ):
         raise ReleaseError("Preflight receipt is missing a required passing check.")
@@ -1124,15 +1222,29 @@ def _migration_component(manifest: dict[str, Any]) -> dict[str, Any]:
     return matches[0]
 
 
+def _tailnet_panel_component(manifest: dict[str, Any]) -> dict[str, Any]:
+    matches = [component for component in manifest["components"] if component["id"] == "tailnet-panel"]
+    if len(matches) != 1:
+        raise ReleaseError("This operation requires exactly one Lyra tailnet-panel component.")
+    return matches[0]
+
+
 def _release_id(component: dict[str, Any], commit: str) -> str:
     files = {item["path"]: item["sha256"] for item in component["transfer_artifacts"]}
-    if set(files) != set(MIGRATION_ARTIFACTS) | {GENERATED_FIRMWARE_PATH}:
-        raise ReleaseError("Migration transfer set differs from the reviewed exact artifact list.")
     digest = hashlib.sha256()
     digest.update(f"source_commit={commit}\n".encode())
-    for path in MIGRATION_ARTIFACTS:
+    if component.get("id") == "legacy-tft-migration":
+        if set(files) != set(MIGRATION_ARTIFACTS) | {GENERATED_FIRMWARE_PATH}:
+            raise ReleaseError("Migration transfer set differs from the reviewed exact artifact list.")
+        paths = (*MIGRATION_ARTIFACTS, GENERATED_FIRMWARE_PATH)
+    elif component.get("id") == "tailnet-panel":
+        if set(files) != set(TAILNET_PANEL_ARTIFACTS):
+            raise ReleaseError("Lyra panel transfer set differs from the reviewed exact artifact list.")
+        paths = TAILNET_PANEL_ARTIFACTS
+    else:
+        raise ReleaseError("No release identity algorithm is registered for this component.")
+    for path in paths:
         digest.update(f"{path}={files[path]}\n".encode())
-    digest.update(f"gimbal-st7789.bin={files[GENERATED_FIRMWARE_PATH]}\n".encode())
     return digest.hexdigest()
 
 
@@ -1623,6 +1735,67 @@ def _preflight_receipt(manifest: dict[str, Any], remote: dict[str, Any]) -> dict
     return receipt
 
 
+def _tailnet_panel_preflight_receipt(manifest: dict[str, Any], remote: dict[str, Any]) -> dict[str, Any]:
+    checks = remote.get("checks")
+    if not isinstance(checks, dict):
+        raise ReleaseError("Lyra panel preflight returned no checks.")
+    receipt = {
+        "schema": PREFLIGHT_SCHEMA,
+        "manifest_sha256": manifest["manifest_sha256"],
+        "created_at_utc": _now_utc(),
+        "host": LYRA_HOST,
+        "target": LYRA_TARGET,
+        "component_id": "tailnet-panel",
+        "passed": remote.get("passed") is True
+        and set(checks) == TAILNET_PANEL_PREFLIGHT_CHECKS
+        and all(value is True for value in checks.values()),
+        "checks": checks,
+        "state": remote.get("state", {}),
+        "tailnet_url": remote.get("tailnet_url"),
+    }
+    receipt["preflight_sha256"] = _record_digest(receipt, "preflight_sha256")
+    return receipt
+
+
+def _run_tailnet_panel_adapter(
+    root: Path,
+    mode: str,
+    component: dict[str, Any],
+    commit: str,
+) -> dict[str, Any]:
+    if mode not in {"preflight", "apply", "verify"}:
+        raise ReleaseError("Unsupported Lyra panel adapter operation.")
+    deployer = component.get("deployer")
+    if (
+        not isinstance(deployer, dict)
+        or deployer.get("path") != TAILNET_PANEL_DEPLOYER
+        or deployer.get("sha256") != APPROVED_TAILNET_PANEL_DEPLOYER_SHA256
+    ):
+        raise ReleaseError("Manifest does not name the pinned Lyra tailnet-panel deployer.")
+    release_id = _release_id(component, commit)
+    pairs = [f"{item['path']}={item['sha256']}" for item in component["transfer_artifacts"]]
+    completed = subprocess.run(
+        ["bash", str(root / TAILNET_PANEL_DEPLOYER), mode, release_id, commit, *pairs],
+        cwd=root,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        check=False,
+    )
+    stdout = _decode(completed.stdout)
+    stderr = _decode(completed.stderr)
+    try:
+        payload = json.loads(stdout)
+    except json.JSONDecodeError as error:
+        raise ReleaseError(
+            f"Lyra panel adapter returned malformed JSON: {stderr.strip() or stdout.strip()}"
+        ) from error
+    if not isinstance(payload, dict):
+        raise ReleaseError("Lyra panel adapter result must be a JSON object.")
+    if completed.returncode not in ({0, 1} if mode in {"preflight", "verify"} else {0}):
+        raise ReleaseError("Lyra panel adapter failed: " + str(payload.get("error") or stderr.strip()))
+    return payload
+
+
 def verify_release(root: Path, manifest: dict[str, Any], *, preflight: bool = False) -> dict[str, Any]:
     revalidate_manifest(root, manifest, check_dirty=preflight)
     runtime_components = [item for item in manifest["components"] if item["services"]]
@@ -1636,18 +1809,29 @@ def verify_release(root: Path, manifest: dict[str, Any], *, preflight: bool = Fa
         }
 
     if preflight:
-        if len(runtime_components) != 1 or runtime_components[0]["id"] != "legacy-tft-migration":
-            raise ReleaseError("Migration preflight requires a release containing only legacy-tft-migration.")
+        if len(runtime_components) != 1 or runtime_components[0]["id"] not in {
+            "legacy-tft-migration",
+            "tailnet-panel",
+        }:
+            raise ReleaseError("Preflight requires exactly one supported Lyra runtime component.")
         if GitRepository(root).head() != manifest["commit"]:
-            raise ReleaseError("Migration preflight requires the candidate commit to remain checked-out HEAD.")
-        component = _migration_component(manifest)
+            raise ReleaseError("Preflight requires the candidate commit to remain checked-out HEAD.")
+        component = (
+            _migration_component(manifest)
+            if runtime_components[0]["id"] == "legacy-tft-migration"
+            else _tailnet_panel_component(manifest)
+        )
         if not component["apply_supported"]:
             raise ReleaseError(
-                "Migration component is not eligible for preflight: " + "; ".join(component["refusal_reasons"])
+                "Runtime component is not eligible for preflight: " + "; ".join(component["refusal_reasons"])
             )
         release_id = _release_id(component, manifest["commit"])
-        remote = _run_remote(LYRA_TARGET, "preflight", release_id)
-        result = _preflight_receipt(manifest, remote)
+        if component["id"] == "legacy-tft-migration":
+            remote = _run_remote(LYRA_TARGET, "preflight", release_id)
+            result = _preflight_receipt(manifest, remote)
+        else:
+            remote = _run_tailnet_panel_adapter(root, "preflight", component, manifest["commit"])
+            result = _tailnet_panel_preflight_receipt(manifest, remote)
         result["passed"] = result["passed"] and component["apply_supported"]
         return result
 
@@ -1673,6 +1857,19 @@ def verify_release(root: Path, manifest: dict[str, Any], *, preflight: bool = Fa
                 "boot_persistence_verified": remote.get("boot_persistence_verified") is True,
                 "backup_dir": remote.get("backup_dir"),
                 "rollback_backup_checks": remote.get("rollback_backup_checks", {}),
+                "rollback_supported": remote.get("rollback_supported") is True,
+            }
+        elif component["id"] == "tailnet-panel":
+            remote = _run_tailnet_panel_adapter(root, "verify", component, manifest["commit"])
+            report = {
+                "id": component["id"],
+                "host": component["host"],
+                "expected_release_identity": _release_id(component, manifest["commit"]),
+                "source_commit": manifest["commit"],
+                "passed": remote.get("passed") is True,
+                "checks": remote.get("checks", {}),
+                "running_release_identity": remote.get("process", {}),
+                "tailnet_url": remote.get("tailnet_url"),
                 "rollback_supported": remote.get("rollback_supported") is True,
             }
         else:
@@ -1727,6 +1924,92 @@ def _atomic_write_new(path: Path, content: bytes, mode: int = 0o600) -> None:
                 pass
 
 
+def _apply_tailnet_panel_release(
+    root: Path,
+    manifest: dict[str, Any],
+    preflight_path: Path,
+    receipt_path: Path,
+) -> dict[str, Any]:
+    component = _tailnet_panel_component(manifest)
+    if not component["apply_supported"]:
+        raise ReleaseError("Lyra panel apply is not supported: " + "; ".join(component["refusal_reasons"]))
+    runtime_components = [item for item in manifest["components"] if item["services"]]
+    if len(runtime_components) != 1 or runtime_components[0]["id"] != "tailnet-panel":
+        raise ReleaseError("Lyra panel apply requires exactly one runtime component and no mixed service release.")
+    if not component["transfer_artifacts"]:
+        raise ReleaseError("Manifest contains no allowlisted Lyra panel artifacts.")
+    preflight = _load_preflight(preflight_path, manifest)
+    if preflight.get("component_id") != "tailnet-panel":
+        raise ReleaseError("Preflight receipt is not for the Lyra tailnet panel.")
+    if preflight.get("tailnet_url") != "https://lyra-monitor.tail8c391d.ts.net":
+        raise ReleaseError("Preflight receipt does not identify the approved tailnet URL.")
+    if not receipt_path.parent.is_dir() or not os.access(receipt_path.parent, os.W_OK | os.X_OK):
+        raise ReleaseError(f"Receipt parent directory is not writable: {receipt_path.parent}")
+    if receipt_path.exists() or receipt_path.is_symlink():
+        raise ReleaseError(f"Receipt already exists; refusing to overwrite it: {receipt_path}")
+
+    deployer = component.get("deployer")
+    if (
+        not isinstance(deployer, dict)
+        or deployer.get("path") != TAILNET_PANEL_DEPLOYER
+        or deployer.get("sha256") != APPROVED_TAILNET_PANEL_DEPLOYER_SHA256
+    ):
+        raise ReleaseError("Lyra panel deployer is absent or does not match the reviewed hash.")
+    payload = _run_tailnet_panel_adapter(root, "apply", component, manifest["commit"])
+    checks = payload.get("checks")
+    release_id = _release_id(component, manifest["commit"])
+    if (
+        payload.get("status") != "success"
+        or payload.get("release_id") != release_id
+        or payload.get("rollback_supported") is not True
+        or payload.get("tailnet_url") != "https://lyra-monitor.tail8c391d.ts.net"
+        or not isinstance(checks, dict)
+        or set(checks) != TAILNET_PANEL_RUNTIME_CHECKS
+        or not all(value is True for value in checks.values())
+    ):
+        raise ReleaseError(
+            "Lyra panel deployer returned success without the exact verified runtime receipt; "
+            "deployment state requires read-only verification."
+        )
+    backup_directory = payload.get("backup_directory")
+    if (
+        not isinstance(backup_directory, str)
+        or re.fullmatch(
+            rf"/var/backups/pan-tilt-gimbal-panel/[0-9]{{8}}T[0-9]{{6}}Z-{release_id[:12]}",
+            backup_directory,
+        )
+        is None
+    ):
+        raise ReleaseError("Lyra panel deployer returned no valid rollback backup directory.")
+    preserved_services = payload.get("preserved_services")
+    if not isinstance(preserved_services, dict) or set(preserved_services) != TAILNET_PANEL_PRESERVED_SERVICES:
+        raise ReleaseError("Lyra panel deployer returned an incomplete unaffected-service snapshot.")
+
+    receipt = {
+        "schema": RECEIPT_SCHEMA,
+        "status": "success",
+        "created_at_utc": _now_utc(),
+        "manifest_sha256": manifest["manifest_sha256"],
+        "commit": manifest["commit"],
+        "component_ids": ["tailnet-panel"],
+        "release_id": release_id,
+        "target": LYRA_TARGET,
+        "service_actions": component["services"],
+        "backup": {"known": True, "directory": backup_directory},
+        "rollback_supported": True,
+        "reboot_performed": False,
+        "boot_persistence_verified": False,
+        "safety_receipts": {
+            "gpio17_unchanged": True,
+            "temporary_experiments_stopped": False,
+            "can_or_motor_commands_sent": False,
+        },
+    }
+    receipt["receipt_sha256"] = _record_digest(receipt, "receipt_sha256")
+    _atomic_write_new(receipt_path, (json.dumps(receipt, indent=2, sort_keys=True) + "\n").encode("utf-8"))
+    return {"receipt": receipt, "deployer_result": payload}
+
+
 def apply_release(
     root: Path,
     manifest: dict[str, Any],
@@ -1739,6 +2022,9 @@ def apply_release(
         raise ReleaseError("Apply requires the candidate commit to be the checked-out HEAD.")
     if manifest["non_head_override"]:
         raise ReleaseError("A non-HEAD plan is read-only and cannot be applied.")
+    runtime_components = [item for item in manifest["components"] if item["services"]]
+    if len(runtime_components) == 1 and runtime_components[0]["id"] == "tailnet-panel":
+        return _apply_tailnet_panel_release(root, manifest, preflight_path, receipt_path)
     component = _migration_component(manifest)
     if not component["apply_supported"]:
         raise ReleaseError("Apply is not supported: " + "; ".join(component["refusal_reasons"]))
@@ -1879,7 +2165,8 @@ def _validate_success_receipt(receipt: dict[str, Any]) -> None:
         "safety_receipts",
         "receipt_sha256",
     }
-    if receipt.get("schema") != RECEIPT_SCHEMA or set(receipt) != expected_keys:
+    allowed_key_sets = {frozenset(expected_keys), frozenset(expected_keys | {"boot_persistence_verified"})}
+    if receipt.get("schema") != RECEIPT_SCHEMA or frozenset(receipt) not in allowed_key_sets:
         raise ReleaseError("Release receipt does not match the supported receipt schema.")
     supplied = receipt.get("receipt_sha256")
     if not isinstance(supplied, str) or not SHA256_RE.fullmatch(supplied):
@@ -1888,10 +2175,14 @@ def _validate_success_receipt(receipt: dict[str, Any]) -> None:
         raise ReleaseError("Release receipt integrity check failed.")
     if receipt.get("status") != "success":
         raise ReleaseError("Rollback requires a successful, verified release receipt.")
-    if receipt.get("component_ids") != ["legacy-tft-migration"]:
-        raise ReleaseError('Rollback is supported only for component_ids ["legacy-tft-migration"].')
+    component_ids = receipt.get("component_ids")
+    if component_ids not in (["legacy-tft-migration"], ["tailnet-panel"]):
+        raise ReleaseError("Rollback is supported only for component_ids naming one approved Lyra runtime component.")
+    component_id = component_ids[0]
     if receipt.get("rollback_supported") is not True:
         raise ReleaseError("Rollback is not supported by this release receipt.")
+    if "boot_persistence_verified" in receipt and receipt["boot_persistence_verified"] is not False:
+        raise ReleaseError("Rollback receipt cannot claim an unverified cold-boot state.")
 
     try:
         created = datetime.fromisoformat(str(receipt["created_at_utc"]).replace("Z", "+00:00"))
@@ -1909,19 +2200,24 @@ def _validate_success_receipt(receipt: dict[str, Any]) -> None:
         or receipt.get("target") != LYRA_TARGET
         or receipt.get("reboot_performed") is not False
     ):
-        raise ReleaseError("Release receipt contains invalid or unsupported migration identity data.")
+        raise ReleaseError("Release receipt contains invalid or unsupported runtime identity data.")
 
-    expected_services = COMPONENTS["legacy-tft-migration"]["services"]
+    expected_services = COMPONENTS[component_id]["services"]
     if receipt.get("service_actions") != expected_services:
-        raise ReleaseError("Release receipt service actions do not match the approved migration component.")
+        raise ReleaseError("Release receipt service actions do not match the approved runtime component.")
     backup = receipt.get("backup")
+    backup_root = (
+        "/var/backups/pan-tilt-gimbal-tft-migrations"
+        if component_id == "legacy-tft-migration"
+        else "/var/backups/pan-tilt-gimbal-panel"
+    )
     if (
         not isinstance(backup, dict)
         or set(backup) != {"known", "directory"}
         or backup.get("known") is not True
         or not isinstance(backup.get("directory"), str)
         or re.fullmatch(
-            rf"/var/backups/pan-tilt-gimbal-tft-migrations/[0-9]{{8}}T[0-9]{{6}}Z-{receipt['release_id'][:12]}",
+            rf"{re.escape(backup_root)}/[0-9]{{8}}T[0-9]{{6}}Z-{receipt['release_id'][:12]}",
             backup["directory"],
         )
         is None
@@ -2000,7 +2296,29 @@ def rollback_release(receipt_path: Path, *, root: Path | None = None) -> dict[st
             raise ReleaseError("Release receipt must contain a JSON object.")
         _validate_success_receipt(receipt_value)
 
-        command = ["bash", str(repository_root / MIGRATION_DEPLOYER), "--rollback", receipt_value["release_id"]]
+        component_id = receipt_value["component_ids"][0]
+        if component_id == "legacy-tft-migration":
+            command = ["bash", str(repository_root / MIGRATION_DEPLOYER), "--rollback", receipt_value["release_id"]]
+        else:
+            remote_script = (
+                "/opt/pan-tilt-gimbal-panel/releases/"
+                f"{receipt_value['release_id']}/tools/gimbal_tailnet_panel_deploy.py"
+            )
+            command = [
+                "ssh",
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "ConnectTimeout=8",
+                LYRA_TARGET,
+                "sudo",
+                "-n",
+                "/usr/bin/python3",
+                remote_script,
+                "--remote",
+                "rollback",
+                receipt_value["release_id"],
+            ]
         try:
             completed = subprocess.run(
                 command,
@@ -2019,16 +2337,29 @@ def rollback_release(receipt_path: Path, *, root: Path | None = None) -> dict[st
                 + (stderr.strip() or stdout.strip())
             )
 
-        expected_stdout = (
-            "TFT_MIGRATION_ROLLED_BACK "
-            f"release_id={receipt_value['release_id']} "
-            "old_renderer=active runtime_panel=unchanged reboot_performed=no\n"
-        ).encode("ascii")
-        if not isinstance(completed.stdout, bytes) or completed.stdout != expected_stdout:
-            actual_stdout = _decode(completed.stdout) if isinstance(completed.stdout, bytes) else repr(completed.stdout)
-            raise ReleaseError(
-                "Legacy TFT rollback output was ambiguous; the local receipt was not changed.\n" + actual_stdout
-            )
+        if component_id == "legacy-tft-migration":
+            expected_stdout = (
+                "TFT_MIGRATION_ROLLED_BACK "
+                f"release_id={receipt_value['release_id']} "
+                "old_renderer=active runtime_panel=unchanged reboot_performed=no\n"
+            ).encode("ascii")
+            if not isinstance(completed.stdout, bytes) or completed.stdout != expected_stdout:
+                actual_stdout = _decode(completed.stdout) if isinstance(completed.stdout, bytes) else repr(completed.stdout)
+                raise ReleaseError(
+                    "Legacy TFT rollback output was ambiguous; the local receipt was not changed.\n" + actual_stdout
+                )
+        else:
+            try:
+                rollback_result = json.loads(_decode(completed.stdout))
+            except json.JSONDecodeError as error:
+                raise ReleaseError("Lyra panel rollback output was malformed; receipt was not changed.") from error
+            if (
+                not isinstance(rollback_result, dict)
+                or rollback_result.get("status") != "rolled_back"
+                or rollback_result.get("release_id") != receipt_value["release_id"]
+                or rollback_result.get("serve_restored") is not True
+            ):
+                raise ReleaseError("Lyra panel rollback output was ambiguous; receipt was not changed.")
 
         updated = dict(receipt_value)
         updated["status"] = "rolled_back"
@@ -2072,7 +2403,7 @@ def build_parser() -> argparse.ArgumentParser:
     verify.add_argument(
         "--preflight",
         action="store_true",
-        help="emit a fresh, read-only migration preflight receipt for a later apply",
+        help="emit a fresh, read-only preflight receipt for a later apply",
     )
 
     rollback = commands.add_parser("rollback", help="request rollback using an explicit recorded release receipt")
