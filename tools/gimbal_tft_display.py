@@ -30,7 +30,7 @@ from gimbalctl.display.canvas import Canvas
 from gimbalctl.display.attitude import RelativeAttitudeEstimator
 from gimbalctl.display.history import HistoryBuffer
 from gimbalctl.display.layout import ScreenLayout
-from gimbalctl.display.runtime import DisplayCompositor, default_snapshot
+from gimbalctl.display.runtime import DisplayCompositor, RegionUpdateTracker, default_snapshot
 from gimbalctl.display.sources import ImuSseClient, PanRateTracker
 from gimbalctl.display.widgets import draw_dashboard
 
@@ -231,6 +231,7 @@ class FramebufferWriteResult:
     name: str
     dirty_rects: tuple[tuple[int, int, int, int], ...]
     changed_pixels: int
+    compared_pixels: int
     pixels_written: int
     bytes_written: int
     unique_pages_touched: int
@@ -243,35 +244,71 @@ def changed_rectangles(
     current: bytes | bytearray,
     width: int,
     height: int,
-) -> tuple[tuple[tuple[int, int, int, int], ...], int]:
-    """Return exact RGB pixel runs merged vertically when their bounds match."""
+    scan_regions: Iterable[tuple[int, int, int, int]] | None = None,
+) -> tuple[tuple[tuple[int, int, int, int], ...], int, int]:
+    """Compare declared canvas damage and merge exact changed pixel runs."""
     expected = width * height * 3
     if width <= 0 or height <= 0 or len(previous) != expected or len(current) != expected:
         raise ValueError("RGB frame dimensions do not match the supplied buffers")
+    if scan_regions is not None:
+        regions = tuple(scan_regions)
+        if not regions:
+            return (), 0, 0
+    else:
+        regions = ((0, 0, width, height),)
     prior = memoryview(previous)
     latest = memoryview(current)
+    spans_by_row: list[list[tuple[int, int]]] = [[] for _ in range(height)]
+    for region in regions:
+        if len(region) != 4:
+            raise ValueError("scan regions must be x, y, width, height tuples")
+        x, y, region_width, region_height = region
+        left, top = max(0, x), max(0, y)
+        right, bottom = min(width, x + region_width), min(height, y + region_height)
+        if left >= right or top >= bottom:
+            continue
+        for row_index in range(top, bottom):
+            spans_by_row[row_index].append((left, right))
+
     active: dict[tuple[int, int], list[int]] = {}
     completed: list[tuple[int, int, int, int]] = []
     changed_pixels = 0
-    row_bytes = width * 3
+    compared_pixels = 0
     for y in range(height):
-        row_start = y * row_bytes
+        spans = sorted(spans_by_row[y])
+        merged_spans: list[list[int]] = []
+        for left, right in spans:
+            if merged_spans and left <= merged_spans[-1][1]:
+                merged_spans[-1][1] = max(merged_spans[-1][1], right)
+            else:
+                merged_spans.append([left, right])
+        row_start = y * width * 3
         runs: list[tuple[int, int]] = []
-        x = 0
-        while x < width:
-            offset = row_start + x * 3
-            if prior[offset : offset + 3] == latest[offset : offset + 3]:
-                x += 1
-                continue
-            start = x
-            x += 1
-            while x < width:
+        for span_start, span_end in merged_spans:
+            compared_pixels += span_end - span_start
+            x = span_start
+            while x < span_end:
                 offset = row_start + x * 3
-                if prior[offset : offset + 3] == latest[offset : offset + 3]:
-                    break
+                if (
+                    prior[offset] == latest[offset]
+                    and prior[offset + 1] == latest[offset + 1]
+                    and prior[offset + 2] == latest[offset + 2]
+                ):
+                    x += 1
+                    continue
+                start = x
                 x += 1
-            runs.append((start, x))
-            changed_pixels += x - start
+                while x < span_end:
+                    offset = row_start + x * 3
+                    if (
+                        prior[offset] == latest[offset]
+                        and prior[offset + 1] == latest[offset + 1]
+                        and prior[offset + 2] == latest[offset + 2]
+                    ):
+                        break
+                    x += 1
+                runs.append((start, x))
+                changed_pixels += x - start
         current_runs = set(runs)
         for bounds in tuple(active):
             if bounds not in current_runs:
@@ -285,7 +322,7 @@ def changed_rectangles(
                 active[bounds] = [x1, x2, y, y + 1]
     for x1, x2, y1, y2 in active.values():
         completed.append((x1, y1, x2 - x1, y2 - y1))
-    return tuple(sorted(completed, key=lambda rect: (rect[1], rect[0]))), changed_pixels
+    return tuple(sorted(completed, key=lambda rect: (rect[1], rect[0]))), changed_pixels, compared_pixels
 
 
 class FramebufferWriter:
@@ -341,7 +378,12 @@ class FramebufferWriter:
     def __exit__(self, *_: object) -> None:
         self.close()
 
-    def write(self, frame: bytes | bytearray | None = None) -> FramebufferWriteResult:
+    def write(
+        self,
+        frame: bytes | bytearray | None = None,
+        *,
+        scan_regions: Iterable[tuple[int, int, int, int]] | None = None,
+    ) -> FramebufferWriteResult:
         started = time.monotonic()
         rgb = make_rgb_frame(self.var.xres, self.var.yres) if frame is None else bytearray(frame)
         if len(rgb) != self.var.xres * self.var.yres * 3:
@@ -349,10 +391,11 @@ class FramebufferWriter:
         if self.previous is None:
             rectangles = ((0, 0, self.var.xres, self.var.yres),)
             changed_pixels = self.var.xres * self.var.yres
+            compared_pixels = 0
             full_frame = True
         else:
-            rectangles, changed_pixels = changed_rectangles(
-                self.previous, rgb, self.var.xres, self.var.yres
+            rectangles, changed_pixels, compared_pixels = changed_rectangles(
+                self.previous, rgb, self.var.xres, self.var.yres, scan_regions
             )
             full_frame = (
                 changed_pixels >= self.var.xres * self.var.yres * self.FULL_FRAME_THRESHOLD
@@ -396,6 +439,7 @@ class FramebufferWriter:
             name=self.fixed.id.decode(errors="replace").rstrip("\0"),
             dirty_rects=rectangles,
             changed_pixels=changed_pixels,
+            compared_pixels=compared_pixels,
             pixels_written=pixels_written,
             bytes_written=pixels_written * self.pixel_size,
             unique_pages_touched=len(touched_pages),
@@ -1163,6 +1207,7 @@ def run_monitor(
     mirror_has_unpublished_changes = True
     mirror_metadata: dict[str, Any] | None = None
     compositor = DisplayCompositor()
+    region_updates = RegionUpdateTracker()
     runtime_release = runtime_release_identity()
     writer: FramebufferWriter | None = None
     try:
@@ -1178,7 +1223,13 @@ def run_monitor(
                     writer = FramebufferWriter(framebuffer)
                 composition = compositor.update(snapshot, now_monotonic=time.monotonic())
                 rgb_frame = composition.rgb
-                framebuffer_write = writer.write(rgb_frame)
+                framebuffer_write = writer.write(
+                    rgb_frame,
+                    scan_regions=tuple(
+                        (rect.x, rect.y, rect.width, rect.height)
+                        for rect in composition.damage
+                    ),
+                )
                 width, height, name = framebuffer_write.width, framebuffer_write.height, framebuffer_write.name
                 last_error = None
                 render_count += 1
@@ -1191,32 +1242,34 @@ def run_monitor(
                     "width": width,
                     "height": height,
                     "render_count": render_count,
-                    "full_refresh_hz": composition.full_refresh_hz,
-                    "attitude_refresh_hz": composition.attitude_refresh_hz,
-                    "control_refresh_hz": composition.control_refresh_hz,
-                    "full_refresh_count": composition.full_refresh_count,
-                    "attitude_refresh_count": composition.attitude_refresh_count,
-                    "control_refresh_count": composition.control_refresh_count,
+                    "system_refresh_hz": composition.system_refresh_hz,
+                    "attitude_render_hz": composition.attitude_refresh_hz,
+                    "control_render_hz": composition.control_refresh_hz,
+                    "system_refresh_count": composition.system_refresh_count,
+                    "attitude_render_count": composition.attitude_refresh_count,
+                    "control_render_count": composition.control_refresh_count,
                     "full_frame_write_count": full_frame_write_count,
                     "attitude_refresh": composition.attitude_refresh,
+                    "control_refresh": composition.control_refresh,
+                    "drawn_regions": composition.drawn_regions,
                     "dirty_rect_count": len(framebuffer_write.dirty_rects),
                     "dirty_rects": framebuffer_write.dirty_rects,
                     "changed_pixels": framebuffer_write.changed_pixels,
+                    "pixels_compared": framebuffer_write.compared_pixels,
                     "pixels_written": framebuffer_write.pixels_written,
                     "framebuffer_bytes_written": framebuffer_write.bytes_written,
                     "unique_pages_touched": framebuffer_write.unique_pages_touched,
                     "full_frame_write": framebuffer_write.full_frame,
                     "framebuffer_write_ms": framebuffer_write.elapsed_ms,
                     "dirty_pixel_percent": round(100.0 * framebuffer_write.changed_pixels / (width * height), 2),
-                    "regions_updated_at": {
-                        "control": datetime.now().astimezone().isoformat(timespec="milliseconds"),
-                        "attitude": datetime.now().astimezone().isoformat(timespec="milliseconds")
-                        if composition.attitude_refresh else None,
-                        "system": datetime.now().astimezone().isoformat(timespec="milliseconds")
-                        if composition.full_refresh else None,
-                    },
+                    "compared_pixel_percent": round(100.0 * framebuffer_write.compared_pixels / (width * height), 2),
                     "last_rendered_at": datetime.now().astimezone().isoformat(timespec="seconds"),
                 }
+                display.update(region_updates.record(
+                    composition.drawn_regions,
+                    wall_time=datetime.now().astimezone().isoformat(timespec="milliseconds"),
+                    monotonic_ns=time.monotonic_ns(),
+                ))
                 mirror_now = time.monotonic()
                 if should_publish_display_mirror(
                     mirror_has_unpublished_changes,

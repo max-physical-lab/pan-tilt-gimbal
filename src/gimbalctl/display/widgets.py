@@ -108,10 +108,25 @@ def draw_dashboard(
     draw_footer(canvas, snapshot, layout)
 
 
-def draw_attitude(canvas: Canvas, snapshot: dict[str, object], layout: ScreenLayout = DEFAULT_LAYOUT) -> None:
+def draw_attitude(
+    canvas: Canvas,
+    snapshot: dict[str, object],
+    layout: ScreenLayout = DEFAULT_LAYOUT,
+    *,
+    incremental: bool = False,
+) -> None:
     region = layout.attitude
-    canvas.rectangle(region.x, region.y, region.width, region.height, BACKGROUND)
-    canvas.text(region.x, region.y, "IMU / REL", ACCENT)
+    value_x = region.x + 92
+    if incremental:
+        # The title is static. Clear only the moving horizon and three value
+        # rows, so the framebuffer writer need not scan the entire IMU panel.
+        canvas.rectangle(region.x, region.y + 14, 78, region.height - 14, BACKGROUND)
+        canvas.rectangle(value_x, region.y + 18, region.right - value_x, 16, BACKGROUND)
+        canvas.rectangle(value_x, region.y + 39, region.right - value_x, 16, BACKGROUND)
+        canvas.rectangle(value_x, region.y + 62, region.right - value_x, 8, BACKGROUND)
+    else:
+        canvas.rectangle(region.x, region.y, region.width, region.height, BACKGROUND)
+        canvas.text(region.x, region.y, "IMU / REL", ACCENT)
     imu = _mapping(snapshot.get("imu"))
     attitude = _mapping(imu.get("attitude"))
     quality = attitude.get("quality")
@@ -127,7 +142,6 @@ def draw_attitude(canvas: Canvas, snapshot: dict[str, object], layout: ScreenLay
     horizon_color = ACCENT if quality == "fresh" else WARNING if quality == "degraded" else SECONDARY
     draw_horizon(canvas, Rect(region.x, region.y + 14, 78, region.height - 16), roll, pitch,
                  color=horizon_color, unavailable_color=SECONDARY)
-    value_x = region.x + 92
     canvas.text(value_x, region.y + 19, f"R {_fmt(roll, 1)}D", FOREGROUND, scale=2)
     canvas.text(value_x, region.y + 40, f"P {_fmt(pitch, 1)}D", FOREGROUND, scale=2)
     rate = _number(attitude.get("sample_rate_hz"))

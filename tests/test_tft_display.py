@@ -148,6 +148,28 @@ def test_multi_turn_angle_format_stays_compact_and_rejects_nonfinite_values() ->
     assert display._motor_angle(float("nan")) == "--"
 
 
+def test_frame_diff_scans_only_merged_canvas_damage_regions() -> None:
+    width, height = 8, 4
+    previous = bytearray(width * height * 3)
+    current = bytearray(previous)
+    offset = (1 * width + 2) * 3
+    current[offset : offset + 3] = bytes((10, 20, 30))
+
+    rectangles, changed, compared = display.changed_rectangles(
+        previous, current, width, height, ((1, 0, 4, 3), (3, 0, 3, 3))
+    )
+    empty_rectangles, empty_changed, empty_compared = display.changed_rectangles(
+        previous, current, width, height, ()
+    )
+
+    assert rectangles == ((2, 1, 1, 1),)
+    assert changed == 1
+    assert compared == 15
+    assert empty_rectangles == ()
+    assert empty_changed == 0
+    assert empty_compared == 0
+
+
 def test_cpu_usage_uses_counter_deltas_and_handles_first_sample() -> None:
     assert display.cpu_usage_percent(None, (100, 50)) is None
     assert display.cpu_usage_percent((100, 50), (200, 100)) == 50.0

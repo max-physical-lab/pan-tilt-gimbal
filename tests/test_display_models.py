@@ -8,6 +8,7 @@ from gimbalctl.display.canvas import Canvas, Rect
 from gimbalctl.display.history import HistoryBuffer, HistoryBucket
 from gimbalctl.display.layout import DEFAULT_LAYOUT
 from gimbalctl.display.model import DataQuality, Metric, finite_number
+from gimbalctl.display.runtime import DisplayCompositor, RegionUpdateTracker, default_snapshot
 from gimbalctl.display.widgets import draw_horizon, draw_sparkline
 
 
@@ -89,6 +90,56 @@ def test_default_portrait_layout_fits_screen_and_preserves_safe_margin() -> None
     assert all(chart.clipped(layout.width, layout.height) == chart for chart in layout.charts)
     assert layout.system.x == layout.margin
     assert layout.system.right == layout.width - layout.margin
+
+
+def test_compositor_redraws_changed_regions_only_and_keeps_refresh_rates_separate() -> None:
+    compositor = DisplayCompositor()
+    snapshot = default_snapshot()
+
+    initial = compositor.update(snapshot, now_monotonic=10.0)
+    idle = compositor.update(snapshot, now_monotonic=10.1)
+    system = compositor.update(snapshot, now_monotonic=11.01)
+    snapshot["imu"] = {"attitude": {
+        "quality": "fresh", "roll_degrees": 1.2, "pitch_degrees": -0.3, "sample_rate_hz": 52.0
+    }}
+    attitude = compositor.update(snapshot, now_monotonic=11.12)
+
+    assert set(initial.drawn_regions) == {"header", "motors", "attitude", "fan", "system", "footer"}
+    assert idle.drawn_regions == ()
+    assert idle.damage == ()
+    assert idle.system_refresh is False
+    assert idle.attitude_refresh is False
+    assert system.drawn_regions == ("system",)
+    assert all(rect.clipped(DEFAULT_LAYOUT.width, DEFAULT_LAYOUT.height) == rect for rect in system.damage)
+    assert system.damage_area_pixels <= DEFAULT_LAYOUT.system.area
+    assert set(attitude.drawn_regions) == {"attitude", "footer"}
+    assert attitude.damage_area_pixels <= DEFAULT_LAYOUT.attitude.area + DEFAULT_LAYOUT.footer.area
+    assert attitude.attitude_refresh is True
+    assert attitude.system_refresh is False
+
+    snapshot["axes"] = {"1": {
+        "online": True, "encoder_cumulative_degrees": 7.5, "can_enabled": True
+    }}
+    motor = compositor.update(snapshot, now_monotonic=11.23)
+    assert motor.drawn_regions == ("motors",)
+    assert motor.control_refresh is True
+    assert motor.system_refresh is False
+
+
+def test_region_update_tracker_persists_last_update_and_uses_monotonic_ages() -> None:
+    tracker = RegionUpdateTracker()
+    first = tracker.record(
+        ("header", "attitude", "system"), wall_time="12:00:00", monotonic_ns=1_000_000_000
+    )
+    later = tracker.record(("fan",), wall_time="12:00:01", monotonic_ns=1_400_000_000)
+
+    assert first["regions_updated_at"] == {
+        "control": "12:00:00", "attitude": "12:00:00", "system": "12:00:00"
+    }
+    assert later["regions_updated_at"] == {
+        "control": "12:00:01", "attitude": "12:00:00", "system": "12:00:00"
+    }
+    assert later["region_ages_ms"] == {"control": 0.0, "attitude": 400.0, "system": 400.0}
 
 
 def test_widgets_render_bounded_values_and_break_sparkline_across_gaps() -> None:
