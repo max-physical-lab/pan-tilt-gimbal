@@ -18,6 +18,8 @@ import signal
 import sys
 import threading
 import time
+import struct
+import zlib
 from datetime import datetime
 from collections.abc import Iterable
 from typing import Any
@@ -42,6 +44,7 @@ GIMBAL_URL = "http://100.99.30.38:8765/api/status"
 FAN_URL = "http://100.99.30.38:8766/api/fan/status"
 IMU_STATUS_PATH = Path("/run/pan-tilt-gimbal-imu-observer/status.json")
 DISPLAY_STATUS_PATH = Path("/run/pan-tilt-gimbal-tft-display/status.json")
+DISPLAY_FRAME_PATH = Path("/run/pan-tilt-gimbal-tft-display/frame.png")
 SOURCE_MAX_AGE_SECONDS = 2.5
 
 # The generic ST7789 init sequence used by Adafruit's 240x320 driver.
@@ -552,6 +555,46 @@ def write_framebuffer_capture(framebuffer: Path, output: Path) -> None:
         temporary.unlink(missing_ok=True)
 
 
+PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+
+
+def _png_chunk(kind: bytes, payload: bytes) -> bytes:
+    body = kind + payload
+    return struct.pack(">I", len(payload)) + body + struct.pack(">I", zlib.crc32(body) & 0xFFFFFFFF)
+
+
+def encode_rgb_png(width: int, height: int, rgb: bytes | bytearray) -> bytes:
+    """Encode the exact RGB raster supplied to the TFT writer as a dependency-free PNG."""
+    if width <= 0 or height <= 0 or len(rgb) != width * height * 3:
+        raise ValueError("RGB image dimensions do not match its pixel data")
+    stride = width * 3
+    scanlines = b"".join(b"\x00" + bytes(rgb[row * stride : (row + 1) * stride]) for row in range(height))
+    header = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    return PNG_SIGNATURE + _png_chunk(b"IHDR", header) + _png_chunk(b"IDAT", zlib.compress(scanlines, 6)) + _png_chunk(b"IEND", b"")
+
+
+def write_display_frame(path: Path, width: int, height: int, rgb: bytes | bytearray, sequence: int) -> dict[str, Any]:
+    """Publish a complete mirror frame atomically; the runtime directory is volatile (/run)."""
+    payload = encode_rgb_png(width, height, rgb)
+    digest = hashlib.sha256(payload).hexdigest()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    try:
+        with temporary.open("xb") as image_file:
+            image_file.write(payload)
+            image_file.flush()
+        os.chmod(temporary, 0o640)
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
+    return {
+        "sequence": sequence,
+        "sha256": digest,
+        "bytes": len(payload),
+        "rendered_at": datetime.now().astimezone().isoformat(timespec="milliseconds"),
+    }
+
+
 class JsonPoller:
     """Isolated read-only HTTP poller; a slow endpoint never stalls the display loop."""
 
@@ -935,7 +978,8 @@ def run_monitor(
             snapshot["runtime_release"] = runtime_release
             try:
                 framebuffer = find_tft_framebuffer(device_hint=device_hint)
-                width, height, name = render_framebuffer(framebuffer, draw_status_frame(snapshot))
+                rgb_frame = draw_status_frame(snapshot)
+                width, height, name = render_framebuffer(framebuffer, rgb_frame)
                 last_error = None
                 render_count += 1
                 display = {
@@ -947,6 +991,17 @@ def run_monitor(
                     "render_count": render_count,
                     "last_rendered_at": datetime.now().astimezone().isoformat(timespec="seconds"),
                 }
+                try:
+                    display["mirror"] = write_display_frame(
+                        DISPLAY_FRAME_PATH,
+                        width,
+                        height,
+                        rgb_frame,
+                        time.monotonic_ns() // 1_000_000,
+                    )
+                except OSError as error:
+                    display["mirror_error"] = f"{type(error).__name__}: {error}"
+                    LOG.warning("could not publish TFT mirror frame: %s", error)
                 if render_count == 1 or render_count % 60 == 0:
                     LOG.info("TFT frame %d updated (%s, %dx%d)", render_count, name or "DRM fbdev", width, height)
             except (OSError, RuntimeError) as error:

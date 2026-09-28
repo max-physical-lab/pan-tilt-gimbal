@@ -36,6 +36,11 @@ def test_approved_imu_observer_release_wrapper_hash_matches_repository_source() 
     assert hashlib.sha256(deployer.read_bytes()).hexdigest() == release.APPROVED_IMU_OBSERVER_DEPLOYER_SHA256
 
 
+def test_approved_tft_status_adapter_hash_matches_repository_source() -> None:
+    deployer = Path(__file__).parents[1] / release.TFT_STATUS_DEPLOYER
+    assert hashlib.sha256(deployer.read_bytes()).hexdigest() == release.APPROVED_TFT_STATUS_DEPLOYER_SHA256
+
+
 def test_imu_observer_release_gate_matches_all_adapter_runtime_checks() -> None:
     assert release.IMU_OBSERVER_RUNTIME_CHECKS == imu_observer_deploy.RUNTIME_CHECKS
     assert release.IMU_OBSERVER_PREFLIGHT_CHECKS == imu_observer_deploy.PREFLIGHT_CHECKS
@@ -90,8 +95,10 @@ class FakeGit:
         commit: str = COMMIT,
         head: str = COMMIT,
         dirty: set[str] | None = None,
+        base_files: dict[str, tuple[str, bytes]] | None = None,
     ) -> None:
         self.files = files
+        self.base_files = base_files if base_files is not None else files
         self.changes = changes
         self.commit = commit
         self.head_value = head
@@ -113,8 +120,8 @@ class FakeGit:
     def dirty_paths(self) -> set[str]:
         return set(self.dirty)
 
-    def file_at(self, _commit: str, path: str) -> tuple[str, bytes] | None:
-        return self.files.get(path)
+    def file_at(self, commit: str, path: str) -> tuple[str, bytes] | None:
+        return (self.base_files if commit == BASE else self.files).get(path)
 
 
 def make_migration_git(*, dirty: set[str] | None = None) -> tuple[FakeGit, bytes]:
@@ -122,9 +129,19 @@ def make_migration_git(*, dirty: set[str] | None = None) -> tuple[FakeGit, bytes
     files = {path: ("100644", (f"fixture artifact: {path}\n".encode())) for path in release.MIGRATION_ARTIFACTS}
     files["tools/gimbal_tft_display.py"] = ("100644", VALID_TFT_SOURCE)
     files[release.MIGRATION_DEPLOYER] = ("100755", deployer_bytes)
-    paths = [*release.MIGRATION_ARTIFACTS, release.MIGRATION_DEPLOYER]
+    paths = [path for path in release.MIGRATION_ARTIFACTS if path not in release.TFT_STATUS_PATHS]
+    paths.append(release.MIGRATION_DEPLOYER)
     changes = [("M", path) for path in paths]
     return FakeGit(files, changes, dirty=dirty), deployer_bytes
+
+
+def make_tft_status_git(*, dirty: set[str] | None = None) -> tuple[FakeGit, bytes]:
+    repository = Path(__file__).parents[1]
+    files = {path: ("100644", (repository / path).read_bytes()) for path in release.TFT_STATUS_ARTIFACTS}
+    base_files = {"tools/gimbal_tft_display.py": ("100644", b"previous committed TFT renderer\n")}
+    changes = [("M", path) for path in release.TFT_STATUS_ARTIFACTS]
+    adapter = files[release.TFT_STATUS_DEPLOYER][1]
+    return FakeGit(files, changes, dirty=dirty, base_files=base_files), adapter
 
 
 def make_tailnet_panel_git(*, dirty: set[str] | None = None) -> tuple[FakeGit, bytes]:
@@ -241,14 +258,16 @@ def seal_receipt(receipt: dict) -> dict:
 def test_component_map_pins_migration_and_refuses_initial_tft_deployers():
     release.validate_component_map()
     assert release.COMPONENTS["legacy-tft-migration"]["introduced_by"] == COMMIT
-    assert release.component_for_path("tools/gimbal_tft_display.py") == "legacy-tft-migration"
+    assert release.component_for_path("tools/gimbal_tft_display.py") == "tft-status-deployer"
     assert release.component_for_path("deploy/migrate-legacy-tft.sh") == "legacy-tft-migration"
+    assert release.component_for_path(release.TFT_STATUS_DEPLOYER) == "tft-status-deployer"
+    assert release.COMPONENTS["tft-status-deployer"]["supported"] is True
     for path, component_id in (
         ("deploy/deploy-gimbal-tft-display.sh", "tft-display-deployer"),
         ("deploy/deploy-gimbal-tft-status.sh", "tft-status-deployer"),
     ):
         assert release.component_for_path(path) == component_id
-        assert release.COMPONENTS[component_id]["supported"] is False
+    assert release.COMPONENTS["tft-display-deployer"]["supported"] is False
 
 
 def test_control_runtime_api_facade_and_local_panel_paths_have_explicit_owners() -> None:
@@ -292,12 +311,95 @@ def test_plan_has_exact_artifact_hashes_and_only_migration_service_actions(migra
     assert all(item["service_actions"] == component["services"] for item in manifest["changed_files"])
     assert [item["path"] for item in transfers] == [*release.MIGRATION_ARTIFACTS, release.GENERATED_FIRMWARE_PATH]
     assert all(release.SHA256_RE.fullmatch(item["sha256"]) for item in transfers)
-    assert set(component["changed_paths"]) == set(release.MIGRATION_ARTIFACTS) | {release.MIGRATION_DEPLOYER}
+    assert set(component["changed_paths"]) == (set(release.MIGRATION_ARTIFACTS) - release.TFT_STATUS_PATHS) | {release.MIGRATION_DEPLOYER}
     assert {entry["unit"] for entry in manifest["restart_set"]} == {
         "pan-tilt-gimbal-tft-display.service",
         "pan-tilt-gimbal-tft-backlight.service",
     }
     assert not any("deploy-gimbal-tft-display.sh" in item["path"] for item in transfers)
+
+
+def test_tft_status_plan_pins_exact_files_and_preexisting_renderer_identity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / release.REPOSITORY_NAME
+    root.mkdir()
+    git, adapter = make_tft_status_git()
+    monkeypatch.setattr(release, "APPROVED_TFT_STATUS_DEPLOYER_SHA256", hashlib.sha256(adapter).hexdigest())
+
+    manifest = release.build_manifest(root, "base", git=git, created_at_utc="2026-09-28T00:00:00Z")
+    component = release._tft_status_component(manifest)
+
+    assert component["apply_supported"] is True
+    assert component["deployer"]["path"] == release.TFT_STATUS_DEPLOYER
+    assert component["expected_current_renderer_sha256"] == hashlib.sha256(b"previous committed TFT renderer\n").hexdigest()
+    assert [item["path"] for item in component["transfer_artifacts"]] == list(release.TFT_STATUS_ARTIFACTS)
+    assert component["services"] == [release._service("pan-tilt-gimbal-tft-display.service", "restart")]
+    assert release._release_id(component, manifest["commit"])
+
+
+def test_release_plan_accepts_worktree_directory_using_project_identity(tmp_path: Path) -> None:
+    root = tmp_path / "codex-generated-worktree-name"
+    root.mkdir()
+    (root / "pyproject.toml").write_text('[project]\nname = "pan-tilt-gimbal"\n', encoding="utf-8")
+    git = FakeGit({}, [])
+
+    manifest = release.build_manifest(root, "base", git=git, created_at_utc="2026-09-28T00:00:00Z")
+
+    assert manifest["repository"] == release.REPOSITORY_NAME
+
+
+def _make_tft_status_preflight(manifest: dict) -> dict:
+    receipt = {
+        "schema": release.PREFLIGHT_SCHEMA,
+        "manifest_sha256": manifest["manifest_sha256"],
+        "created_at_utc": release._now_utc(),
+        "host": release.LYRA_HOST,
+        "target": release.LYRA_TARGET,
+        "component_id": "tft-status-deployer",
+        "passed": True,
+        "checks": {key: True for key in release.TFT_STATUS_PREFLIGHT_CHECKS},
+        "state": {},
+    }
+    receipt["preflight_sha256"] = release._record_digest(receipt, "preflight_sha256")
+    return receipt
+
+
+def test_tft_status_apply_requires_live_frame_and_noninterference_receipt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / release.REPOSITORY_NAME
+    root.mkdir()
+    git, adapter = make_tft_status_git()
+    monkeypatch.setattr(release, "APPROVED_TFT_STATUS_DEPLOYER_SHA256", hashlib.sha256(adapter).hexdigest())
+    manifest = release.build_manifest(root, "base", git=git, created_at_utc="2026-09-28T00:00:00Z")
+    component = release._tft_status_component(manifest)
+    release_id = release._release_id(component, manifest["commit"])
+    preflight_path = tmp_path / "preflight.json"
+    preflight_path.write_text(json.dumps(_make_tft_status_preflight(manifest)), encoding="utf-8")
+    receipt_path = tmp_path / "release.json"
+    preserved = {name: {"active": "active", "pid": "123"} for name in release.TFT_STATUS_PRESERVED_SERVICES}
+    deployment_result = {
+        "status": "success",
+        "release_id": release_id,
+        "backup_directory": f"/var/backups/pan-tilt-gimbal-tft-status/20260928T010203Z-{release_id[:12]}",
+        "rollback_supported": True,
+        "checks": {key: True for key in release.TFT_STATUS_RUNTIME_CHECKS},
+        "preserved_services": preserved,
+        "gpio17_unchanged": True,
+        "can_or_motor_commands_sent": False,
+    }
+    with (
+        patch.object(release, "GitRepository", return_value=git),
+        patch.object(release, "_run_tft_status_adapter", return_value=deployment_result) as adapter_call,
+    ):
+        result = release.apply_release(root, manifest, preflight_path, receipt_path)
+
+    adapter_call.assert_called_once_with(root, "apply", component, manifest["commit"])
+    assert result["receipt"]["component_ids"] == ["tft-status-deployer"]
+    assert result["receipt"]["service_actions"] == component["services"]
+    release._validate_success_receipt(result["receipt"])
+    assert json.loads(receipt_path.read_text(encoding="utf-8"))["release_id"] == release_id
 
 
 def test_tailnet_panel_release_plan_pins_exact_runtime_artifacts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
