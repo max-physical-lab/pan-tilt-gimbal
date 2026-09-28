@@ -3,12 +3,12 @@ from __future__ import annotations
 import hashlib
 import io
 import os
+import stat
 from pathlib import Path, PurePosixPath
 import subprocess
 import sys
 import tarfile
 import time
-import stat
 
 import pytest
 
@@ -229,6 +229,31 @@ def test_remote_verify_still_requires_a_valid_success_receipt(monkeypatch: pytes
     assert result["checks"]["runtime_ok"] is True
     assert result["checks"]["deployment_receipt_valid"] is False
     assert result["checks"]["tailnet_acl_scope"] is True
+
+
+def test_panel_readiness_waits_for_loopback_listener_before_page_probe(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    listener_responses = iter(("", "", "LISTEN 0 5 127.0.0.1:8787 0.0.0.0:*"))
+    page_probe_count = 0
+
+    def command_text(_args: list[str], *, timeout: float = 10) -> str:
+        assert timeout == 2
+        return next(listener_responses)
+
+    def page_health(*, timeout: float = 4) -> bool:
+        nonlocal page_probe_count
+        assert timeout == 1
+        page_probe_count += 1
+        return True
+
+    monkeypatch.setattr(deploy, "_command_text", command_text)
+    monkeypatch.setattr(deploy, "_page_health", page_health)
+    monkeypatch.setattr(deploy.time, "sleep", lambda _seconds: None)
+
+    deploy._wait_for_local_panel_ready(timeout=2)
+
+    assert page_probe_count == 1
 
 
 def test_deployer_only_accepts_exact_release_artifact_set() -> None:

@@ -18,6 +18,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 from typing import Any
 from urllib.error import URLError
 from urllib.request import Request, urlopen
@@ -36,6 +37,8 @@ UNIT_RELATIVE_PATH = "deploy/pan-tilt-gimbal-panel.service"
 MAX_ARCHIVE_BYTES = 8 * 1024 * 1024
 MAX_ARTIFACT_BYTES = 2 * 1024 * 1024
 MAX_ARTIFACT_BUNDLE_BYTES = 4 * 1024 * 1024
+PANEL_READY_TIMEOUT_SECONDS = 15.0
+PANEL_READY_POLL_SECONDS = 0.2
 RUNTIME_PATHS = (
     "tools/gimbal_panel.py",
     "web/gimbal_panel.html",
@@ -652,10 +655,10 @@ def _json_health(url: str) -> dict[str, Any]:
         return {}
 
 
-def _page_health() -> bool:
+def _page_health(*, timeout: float = 4) -> bool:
     request = Request("http://127.0.0.1:8787/", headers={"Host": "127.0.0.1:8787"})
     try:
-        with urlopen(request, timeout=4) as response:
+        with urlopen(request, timeout=timeout) as response:
             body = response.read(1_048_576)
             return (
                 response.status == 200
@@ -664,6 +667,26 @@ def _page_health() -> bool:
             )
     except (OSError, URLError, TimeoutError):
         return False
+
+
+def _loopback_listener_ready() -> bool:
+    try:
+        listeners = _command_text(["ss", "-H", "-ltn", "sport", "=", ":8787"], timeout=2)
+    except DeployError:
+        return False
+    return bool(listeners) and all(
+        "127.0.0.1:8787" in line or "[::1]:8787" in line for line in listeners.splitlines()
+    )
+
+
+def _wait_for_local_panel_ready(timeout: float = PANEL_READY_TIMEOUT_SECONDS) -> None:
+    deadline = time.monotonic() + timeout
+    while True:
+        if _loopback_listener_ready() and _page_health(timeout=1):
+            return
+        if time.monotonic() >= deadline:
+            raise DeployError(f"panel loopback page did not become ready within {timeout:g} seconds")
+        time.sleep(PANEL_READY_POLL_SECONDS)
 
 
 def _runtime_checks(rid: str, hashes: dict[str, str]) -> dict[str, bool]:
@@ -693,13 +716,7 @@ def _runtime_checks(rid: str, hashes: dict[str, str]) -> dict[str, bool]:
         serve_ok = _serve_kind(serve_json) == "managed" and TAILNET_DOMAIN in serve_text and "127.0.0.1:8787" in serve_text
     except DeployError:
         serve_ok = False
-    try:
-        listeners = _command_text(["ss", "-H", "-ltn", "sport", "=", ":8787"])
-        bind_ok = bool(listeners) and all(
-            "127.0.0.1:8787" in line or "[::1]:8787" in line for line in listeners.splitlines()
-        )
-    except DeployError:
-        bind_ok = False
+    bind_ok = _loopback_listener_ready()
     try:
         current_id, _current_path = _current_release(require_receipt=False)
     except DeployError:
@@ -951,6 +968,7 @@ def remote_apply(rid: str, commit: str, hashes: dict[str, str], archive_path: st
             result = _run(command, timeout=30)
             if result.returncode:
                 raise DeployError(f"service activation failed: {' '.join(command)}")
+        _wait_for_local_panel_ready()
         checks_now = _runtime_checks(rid, hashes)
         local_checks = {key: value for key, value in checks_now.items() if key != "tailscale_https_route_ready"}
         if not all(local_checks.values()):
