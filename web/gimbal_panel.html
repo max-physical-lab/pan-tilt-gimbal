@@ -1735,6 +1735,8 @@
       }).join('');
     }
     let cameraEnabled = false;
+    let cameraAvailable = false;
+    let cameraReason = 'service_not_installed';
     let cameraBusy = false;
     let actionBusy = false;
     let cameraFrameVersion = 0;
@@ -1776,13 +1778,31 @@
       retryCameraFrame();
     });
     function renderCamera(camera) {
-      cameraEnabled = Boolean(camera && camera.enabled);
+      cameraAvailable = camera?.available !== false;
+      cameraReason = typeof camera?.reason === 'string'
+        ? camera.reason
+        : camera?.enabled ? 'camera_running' : 'camera_stopped';
+      cameraEnabled = cameraAvailable && Boolean(camera && camera.enabled);
       const state = document.querySelector('#camera-state');
-      state.textContent = cameraEnabled ? '開啟' : (camera?.state === 'failed' ? '連線失敗' : '關閉');
+      const unavailableLabel = {
+        service_not_installed: '尚未部署',
+        config_missing: '缺少設定',
+        supervisor_missing: '就緒探針不存在',
+        mediamtx_missing: '串流程式不存在',
+        mediamtx_version_unsupported: '串流版本不相容',
+        tailnet_address_mismatch: 'Tailnet 位址不符',
+        configuration_invalid: '設定不完整',
+        service_not_loaded: '服務未載入',
+        service_state_unknown: '狀態無法確認',
+      }[cameraReason] || '目前無法使用';
+      state.textContent = cameraEnabled ? '開啟' : !cameraAvailable
+        ? unavailableLabel
+        : (camera?.state === 'failed' ? '啟動失敗' : '關閉');
       state.className = `camera-status ${cameraEnabled ? '' : 'off'}`;
-      document.querySelector('#camera-toggle').textContent = cameraEnabled ? '關閉鏡頭' : '開啟鏡頭';
-      document.querySelector('#camera-toggle').className = cameraEnabled ? 'stop' : 'primary';
-      document.querySelector('#camera-toggle').disabled = cameraBusy;
+      const toggle = document.querySelector('#camera-toggle');
+      toggle.textContent = cameraEnabled ? '關閉鏡頭' : cameraAvailable ? '開啟鏡頭' : unavailableLabel;
+      toggle.className = cameraEnabled ? 'stop' : 'primary';
+      toggle.disabled = cameraBusy || !cameraAvailable;
       cameraView.classList.toggle('is-on', cameraEnabled);
       if (cameraEnabled && cameraFrame.dataset.live !== 'true') {
         clearCameraRetry();
@@ -2707,18 +2727,18 @@
     setInterval(() => { void flushImuHistoryChunk(); }, IMU_HISTORY_FLUSH_INTERVAL_MS);
     setInterval(updateImuStreamReadout, IMU_READOUT_REFRESH_INTERVAL_MS);
     document.querySelector('#camera-toggle').addEventListener('click', async () => {
-      if (cameraBusy) return;
+      if (cameraBusy || !cameraAvailable) return;
       cameraBusy = true;
-      renderCamera({enabled: cameraEnabled, state: cameraEnabled ? 'stopping' : 'starting'});
+      renderCamera({enabled: cameraEnabled, available: cameraAvailable, reason: cameraReason, state: cameraEnabled ? 'stopping' : 'starting'});
       document.querySelector('#camera-state').textContent = cameraEnabled ? '正在關閉…' : '正在開啟…';
       try {
         await call('/api/camera/power', {
           method: 'POST', body: JSON.stringify({enabled: !cameraEnabled})
-        }, 20000);
+        }, 30000);
         await refresh();
       } catch (error) {
         console.error(error);
-        show('鏡頭操作失敗，請再試一次');
+        show(error instanceof Error && error.message ? error.message : '鏡頭操作失敗，請查看診斷與歷史。');
       } finally {
         cameraBusy = false;
         await refresh();

@@ -12,6 +12,7 @@ from unittest.mock import Mock, patch
 import pytest
 
 from tools import gimbal_imu_observer_deploy as imu_observer_deploy
+from tools import gimbal_camera_stream_deploy as camera_stream_deploy
 from tools import gimbal_release as release
 
 
@@ -39,6 +40,16 @@ def test_approved_imu_observer_release_wrapper_hash_matches_repository_source() 
 def test_approved_tft_status_adapter_hash_matches_repository_source() -> None:
     deployer = Path(__file__).parents[1] / release.TFT_STATUS_DEPLOYER
     assert hashlib.sha256(deployer.read_bytes()).hexdigest() == release.APPROVED_TFT_STATUS_DEPLOYER_SHA256
+
+
+def test_approved_camera_stream_adapter_hashes_match_repository_source() -> None:
+    root = Path(__file__).parents[1]
+    wrapper = root / release.CAMERA_STREAM_DEPLOYER
+    engine = root / release.CAMERA_STREAM_ENGINE
+    assert hashlib.sha256(wrapper.read_bytes()).hexdigest() == release.APPROVED_CAMERA_STREAM_DEPLOYER_SHA256
+    assert hashlib.sha256(engine.read_bytes()).hexdigest() == release.APPROVED_CAMERA_STREAM_ENGINE_SHA256
+    assert release.CAMERA_STREAM_RUNTIME_CHECKS == camera_stream_deploy.RUNTIME_CHECKS
+    assert release.CAMERA_STREAM_PREFLIGHT_CHECKS == camera_stream_deploy.PREFLIGHT_CHECKS
 
 
 def test_imu_observer_release_gate_matches_all_adapter_runtime_checks() -> None:
@@ -178,6 +189,20 @@ def make_imu_observer_git(*, dirty: set[str] | None = None) -> tuple[FakeGit, by
         release.IMU_OBSERVER_DEPLOYER,
     }
     return FakeGit(files, [("M", path) for path in sorted(changed_paths)], dirty=dirty), deployer_bytes
+
+
+def make_camera_stream_git(*, dirty: set[str] | None = None) -> tuple[FakeGit, bytes]:
+    repository = Path(__file__).parents[1]
+    files = {
+        path: ("100644", (repository / path).read_bytes())
+        for path in release.CAMERA_STREAM_ARTIFACTS
+    }
+    wrapper = (repository / release.CAMERA_STREAM_DEPLOYER).read_bytes()
+    engine = (repository / release.CAMERA_STREAM_ENGINE).read_bytes()
+    files[release.CAMERA_STREAM_DEPLOYER] = ("100755", wrapper)
+    files[release.CAMERA_STREAM_ENGINE] = ("100644", engine)
+    paths = (*release.CAMERA_STREAM_ARTIFACTS, release.CAMERA_STREAM_DEPLOYER, release.CAMERA_STREAM_ENGINE)
+    return FakeGit(files, [("M", path) for path in paths], dirty=dirty), wrapper
 
 
 @pytest.fixture
@@ -493,6 +518,104 @@ def test_imu_observer_apply_requires_52hz_stream_receipt_and_writes_rollback_rec
     assert result["receipt"]["service_actions"] == component["services"]
     release._validate_success_receipt(result["receipt"])
     assert json.loads(receipt_path.read_text(encoding="utf-8"))["release_id"] == release_id
+
+
+def _make_camera_preflight(manifest: dict) -> dict:
+    receipt = {
+        "schema": release.PREFLIGHT_SCHEMA,
+        "manifest_sha256": manifest["manifest_sha256"],
+        "created_at_utc": release._now_utc(),
+        "host": release.LYRA_HOST,
+        "target": release.LYRA_TARGET,
+        "component_id": "camera-stream",
+        "passed": True,
+        "checks": {key: True for key in release.CAMERA_STREAM_PREFLIGHT_CHECKS},
+        "state": {},
+    }
+    receipt["preflight_sha256"] = release._record_digest(receipt, "preflight_sha256")
+    return receipt
+
+
+def test_camera_stream_plan_registers_exact_files_and_leaves_camera_disabled(tmp_path: Path) -> None:
+    root = tmp_path / release.REPOSITORY_NAME
+    root.mkdir()
+    git, _wrapper = make_camera_stream_git()
+    manifest = release.build_manifest(root, "base", git=git, created_at_utc="2026-09-28T00:00:00Z")
+    component = release._camera_stream_component(manifest)
+
+    assert component["apply_supported"] is True
+    assert [item["path"] for item in component["transfer_artifacts"]] == list(release.CAMERA_STREAM_ARTIFACTS)
+    assert component["services"] == [release._service("pan-tilt-gimbal-camera.service", "install-disabled")]
+    assert component["restart_set"] == []
+    assert release.component_for_path(release.CAMERA_STREAM_ENGINE) == "camera-stream"
+
+
+def test_camera_stream_apply_receipt_and_rollback_are_pinned_to_the_camera_adapter(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / release.REPOSITORY_NAME
+    root.mkdir()
+    git, _wrapper = make_camera_stream_git()
+    manifest = release.build_manifest(root, "base", git=git, created_at_utc="2026-09-28T00:00:00Z")
+    component = release._camera_stream_component(manifest)
+    release_id = release._release_id(component, manifest["commit"])
+    preflight_path = tmp_path / "preflight.json"
+    preflight_path.write_text(json.dumps(_make_camera_preflight(manifest)), encoding="utf-8")
+    receipt_path = tmp_path / "camera-release.json"
+    preserved = {
+        name: {"load": "loaded", "active": "active", "pid": "123", "enabled": "enabled"}
+        for name in release.CAMERA_STREAM_PRESERVED_SERVICES
+    }
+    deployment_result = {
+        "status": "success",
+        "release_id": release_id,
+        "backup_directory": (
+            f"/var/backups/pan-tilt-gimbal-camera-stream/20260928T010203Z-{release_id[:12]}"
+        ),
+        "rollback_supported": True,
+        "reboot_performed": False,
+        "recording_enabled": False,
+        "can_or_motor_commands_sent": False,
+        "checks": {key: True for key in release.CAMERA_STREAM_RUNTIME_CHECKS},
+        "preserved_services": preserved,
+    }
+    with (
+        patch.object(release, "GitRepository", return_value=git),
+        patch.object(release, "_run_camera_stream_adapter", return_value=deployment_result) as adapter,
+    ):
+        result = release.apply_release(root, manifest, preflight_path, receipt_path)
+
+    adapter.assert_called_once_with(root, "apply", component, manifest["commit"])
+    assert result["receipt"]["component_ids"] == ["camera-stream"]
+    assert result["receipt"]["service_actions"] == component["services"]
+    release._validate_success_receipt(result["receipt"])
+
+    rollback_stdout = json.dumps(
+        {
+            "status": "rolled_back",
+            "release_id": release_id,
+            "camera_files_restored": True,
+            "camera_service_state_restored": True,
+            "can_or_motor_commands_sent": False,
+        }
+    ).encode() + b"\n"
+    with patch.object(
+        release.subprocess,
+        "run",
+        return_value=subprocess.CompletedProcess([], 0, stdout=rollback_stdout, stderr=b""),
+    ) as run:
+        rolled_back = release.rollback_release(receipt_path, root=root)
+
+    command = run.call_args.args[0]
+    assert command == [
+        "bash",
+        str(root / release.CAMERA_STREAM_DEPLOYER),
+        "rollback",
+        release_id,
+        "--backup",
+        deployment_result["backup_directory"],
+    ]
+    assert rolled_back["receipt"]["status"] == "rolled_back"
 
 
 def _make_tailnet_preflight(manifest: dict) -> dict:

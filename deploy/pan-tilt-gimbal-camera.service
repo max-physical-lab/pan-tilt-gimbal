@@ -1,4 +1,5 @@
 [Unit]
+# Managed by the manifest-bound camera-stream release adapter.
 Description=Raspberry Pi Camera Module live WebRTC stream (no recording)
 After=network-online.target tailscaled.service
 Wants=network-online.target
@@ -8,7 +9,7 @@ ConditionPathExists=/etc/pan-tilt-gimbal/mediamtx-camera.yml
 Type=simple
 User=mediamtx
 Group=video
-ExecStart=/usr/local/bin/mediamtx /etc/pan-tilt-gimbal/mediamtx-camera.yml
+ExecStart=/usr/bin/python3 /usr/local/libexec/pan-tilt-gimbal-camera-stream-supervisor.py
 Restart=on-failure
 RestartSec=2s
 NoNewPrivileges=true
