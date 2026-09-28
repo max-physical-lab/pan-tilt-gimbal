@@ -732,6 +732,7 @@ RELEASE_TOOLING_PATHS = {
     "deploy/deploy-gimbal-api-atomic.sh",
     "deploy/deploy-gimbal-imu-observer.sh",
     "deploy/deploy-gimbal-serial-isolation.sh",
+    "tools/__init__.py",
     "tools/gimbal_release.py",
     "tests/test_gimbal_release.py",
     "docs/gimbal-release.md",

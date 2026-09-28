@@ -282,6 +282,7 @@ def test_control_runtime_api_facade_and_local_panel_paths_have_explicit_owners()
     assert release.component_for_path("deploy/pan-tilt-gimbal-api.service.d/90-control-facade.conf") == "gimbal-api"
     assert release.component_for_path("deploy/com.chenliangyu.pan-tilt-gimbal-panel.plist") == "local-panel"
     assert release.component_for_path("web/gimbal_panel.html") == "tailnet-panel"
+    assert release.component_for_path("tools/__init__.py") == "release-tooling"
     assert release.COMPONENTS["gimbal-control-runtime"]["supported"] is False
     assert release.COMPONENTS["gimbal-api"]["supported"] is False
     assert release.COMPONENTS["local-panel"]["supported"] is False
