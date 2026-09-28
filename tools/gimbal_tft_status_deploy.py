@@ -295,6 +295,23 @@ def _atomic_write(path: Path, payload: bytes, mode: int) -> None:
         temporary.unlink(missing_ok=True)
 
 
+def _remove_failed_release_tree(release_path: Path) -> None:
+    """Remove only a release directory created by this adapter after rollback."""
+    if release_path.parent != RELEASES_ROOT or not RELEASE_RE.fullmatch(release_path.name):
+        raise DeployError("refusing to remove a release directory outside the managed release root")
+    try:
+        info = release_path.lstat()
+    except FileNotFoundError:
+        return
+    if not stat.S_ISDIR(info.st_mode):
+        raise DeployError("failed TFT release path is not a regular managed directory")
+    for item in release_path.rglob("*"):
+        item_info = item.lstat()
+        if not (stat.S_ISREG(item_info.st_mode) or stat.S_ISDIR(item_info.st_mode)):
+            raise DeployError("failed TFT release contains an unsafe path; preserving it for inspection")
+    shutil.rmtree(release_path)
+
+
 def _run_checked(args: list[str], *, timeout: float = 10) -> str:
     return _command_text(args, timeout=timeout)
 
@@ -577,6 +594,7 @@ def _extract_archive(archive_path: str, release_path: Path, hashes: dict[str, st
         raise DeployError("TFT release destination already exists")
     RELEASES_ROOT.mkdir(parents=True, exist_ok=True, mode=0o755)
     staging = Path(tempfile.mkdtemp(prefix=f".{release_path.name}.", dir=RELEASES_ROOT))
+    published = False
     try:
         for name, payload in extracted.items():
             destination = staging / name
@@ -586,11 +604,16 @@ def _extract_archive(archive_path: str, release_path: Path, hashes: dict[str, st
             os.chmod(directory, 0o755)
         os.chmod(staging, 0o755)
         os.rename(staging, release_path)
+        published = True
         directory_fd = os.open(RELEASES_ROOT, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
         try:
             os.fsync(directory_fd)
         finally:
             os.close(directory_fd)
+    except BaseException:
+        if published:
+            _remove_failed_release_tree(release_path)
+        raise
     finally:
         if staging.exists():
             shutil.rmtree(staging)
@@ -731,18 +754,21 @@ def remote_apply(
     if not all(before["checks"].values()):
         raise DeployError("TFT preflight failed; no runtime files were changed")
     release_path = RELEASES_ROOT / rid
-    extracted = _extract_archive(archive_path, release_path, hashes)
-    release_hash = hashes["tools/gimbal_tft_display.py"]
-    package_hash = display_package_sha256(hashes)
-    before_display = _status_snapshot().get("display")
-    before_display = before_display if isinstance(before_display, dict) else {}
-    before_mirror = before_display.get("mirror") if isinstance(before_display.get("mirror"), dict) else {}
-    previous_sequence = before_mirror.get("sequence")
-    if not isinstance(previous_sequence, int):
-        previous_sequence = int(before_display.get("render_count") or 0)
-    backup, backup_metadata = _backup_current(rid, before["state"])
+    release_created = False
+    backup_metadata: dict[str, Any] | None = None
     installed = False
     try:
+        extracted = _extract_archive(archive_path, release_path, hashes)
+        release_created = True
+        release_hash = hashes["tools/gimbal_tft_display.py"]
+        package_hash = display_package_sha256(hashes)
+        before_display = _status_snapshot().get("display")
+        before_display = before_display if isinstance(before_display, dict) else {}
+        before_mirror = before_display.get("mirror") if isinstance(before_display.get("mirror"), dict) else {}
+        previous_sequence = before_mirror.get("sequence")
+        if not isinstance(previous_sequence, int):
+            previous_sequence = int(before_display.get("render_count") or 0)
+        backup, backup_metadata = _backup_current(rid, before["state"])
         installed = True
         _atomic_write(PROGRAM_PATH, extracted["tools/gimbal_tft_display.py"], 0o755)
         _atomic_write(UNIT_PATH, extracted["deploy/pan-tilt-gimbal-tft-display.service"], 0o644)
@@ -825,11 +851,19 @@ def remote_apply(
             "restart_set": [DISPLAY_UNIT],
         }
     except BaseException as error:
-        if installed:
+        if installed and backup_metadata is not None:
             try:
                 _restore_backup(backup_metadata)
             except BaseException as rollback_error:
                 raise DeployError(f"TFT publish failed and automatic recovery was incomplete: {error}; {rollback_error}") from error
+        if release_created and not _record_path(rid).exists():
+            try:
+                _remove_failed_release_tree(release_path)
+            except BaseException as cleanup_error:
+                raise DeployError(
+                    f"TFT publish failed; runtime was restored but failed release cleanup was incomplete: "
+                    f"{error}; {cleanup_error}"
+                ) from error
         raise
 
 

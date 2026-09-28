@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 import math
+import threading
 
 import pytest
 
 from gimbalctl.display.attitude import RelativeAttitudeEstimator
-from gimbalctl.display.sources import PanRateTracker, _valid_sample
+from gimbalctl.display.sources import ImuSseClient, PanRateTracker, _valid_sample
 
 
 def _sample(
@@ -121,6 +122,68 @@ def test_dropped_imu_sample_reanchors_from_gravity_without_integrating_across_ga
     assert abs(result.pitch_degrees or 0) < 1e-6
 
 
+def test_delayed_imu_event_does_not_refresh_sample_age_or_rewind_attitude() -> None:
+    estimator = RelativeAttitudeEstimator(pan_direction_sign=1, correction_rate=0)
+    estimator.set_reference((0.0, 0.0, 1.0))
+    estimator.process(
+        _sample(1, 1.0), received_monotonic=1.0, pan_rate_dps=0, pan_direction_verified=True
+    )
+    fresh = estimator.process(
+        _sample(2, 1.02), received_monotonic=1.02, pan_rate_dps=0, pan_direction_verified=True
+    )
+    delayed = estimator.process(
+        _sample(3, 0.5, gyro=(0.0, 90.0, 0.0)),
+        received_monotonic=1.04,
+        pan_rate_dps=0,
+        pan_direction_verified=True,
+    )
+
+    assert fresh.quality == "fresh"
+    assert delayed.quality == "fresh"
+    assert delayed.age_seconds == pytest.approx(0.02)
+    assert estimator.last_sequence == 3
+    assert estimator.last_received_monotonic == pytest.approx(1.02)
+    assert estimator.last_sample_monotonic == pytest.approx(1.02)
+    assert delayed.roll_degrees == pytest.approx(fresh.roll_degrees)
+    assert delayed.pitch_degrees == pytest.approx(fresh.pitch_degrees)
+
+    newest = estimator.process(
+        _sample(4, 1.06), received_monotonic=1.06, pan_rate_dps=0, pan_direction_verified=True
+    )
+    assert newest.quality == "fresh"
+    assert estimator.last_sequence == 4
+
+
+def test_initial_imu_drop_total_is_counted_and_stale_sample_is_not_integrated() -> None:
+    estimator = RelativeAttitudeEstimator(pan_direction_sign=1)
+    estimator.set_reference((0.0, 0.0, 1.0))
+
+    stale = estimator.process(
+        _sample(1, 1.0, dropped=3),
+        received_monotonic=1.5,
+        pan_rate_dps=0,
+        pan_direction_verified=True,
+    )
+
+    assert stale.quality == "stale"
+    assert stale.reason == "imu_sample_stale"
+    assert stale.dropped_samples == 3
+    assert estimator.last_sample_monotonic is None
+
+
+def test_future_imu_timestamp_is_degraded() -> None:
+    estimator = RelativeAttitudeEstimator()
+    estimator.set_reference((0.0, 0.0, 1.0))
+
+    result = estimator.process(
+        _sample(1, 2.0), received_monotonic=1.0, pan_rate_dps=0, pan_direction_verified=True
+    )
+
+    assert result.quality == "degraded"
+    assert result.reason == "imu_timestamp_in_future"
+    assert estimator.last_sample_monotonic is None
+
+
 def test_stream_reconnect_resets_integration_and_counts_missing_sequences() -> None:
     estimator = RelativeAttitudeEstimator(pan_direction_sign=1)
     estimator.set_reference((0.0, 0.0, 1.0))
@@ -131,7 +194,7 @@ def test_stream_reconnect_resets_integration_and_counts_missing_sequences() -> N
     result = estimator.process(_sample(4, 1.04, dropped=3), received_monotonic=1.04,
                                pan_rate_dps=0, pan_direction_verified=True)
     assert result.dropped_samples == 3
-    result = estimator.process(_sample(1, 0.01, source="imu-b"), received_monotonic=2.0,
+    result = estimator.process(_sample(1, 2.0, source="imu-b"), received_monotonic=2.0,
                                pan_rate_dps=None, pan_direction_verified=False)
     assert result.reason == "awaiting_second_sample"
     assert estimator.stream_resets == 1
@@ -195,6 +258,15 @@ def test_sse_sample_contract_accepts_missing_accelerometer_channel() -> None:
     assert _valid_sample(event)
     event["gyro_dps"] = [float("nan"), 0, 0]
     assert not _valid_sample(event)
+
+
+def test_imu_stream_close_waits_for_reader_exit() -> None:
+    client = ImuSseClient()
+    client._thread = threading.Thread(target=client.stop_event.wait, name="test-imu-reader")
+    client._thread.start()
+
+    assert client.close() is True
+    assert not client._thread.is_alive()
 
 
 def test_known_static_tilt_converges_without_reporting_heading() -> None:

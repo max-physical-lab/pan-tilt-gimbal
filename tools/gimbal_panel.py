@@ -129,6 +129,19 @@ def load_display_mirror(
     raise RuntimeError("螢幕影像尚未就緒或同步中")
 
 
+def _if_none_match_matches(header: str, etag: str) -> bool:
+    """Apply RFC weak comparison semantics for GET's If-None-Match header."""
+    for value in header.split(","):
+        candidate = value.strip()
+        if candidate == "*":
+            return True
+        if candidate.startswith("W/"):
+            candidate = candidate[2:].strip()
+        if candidate == etag:
+            return True
+    return False
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "Pan-Tilt GimbalPanel/0.1"
     protocol_version = "HTTP/1.1"
@@ -161,7 +174,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(HTTPStatus.SERVICE_UNAVAILABLE, {"status": "unavailable", "message": message})
                 return
             etag = f'"{metadata["sha256"]}"'
-            if any(tag.strip() in ("*", etag) for tag in self.headers.get("If-None-Match", "").split(",")):
+            if _if_none_match_matches(self.headers.get("If-None-Match", ""), etag):
                 self.send_response(HTTPStatus.NOT_MODIFIED)
                 self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
                 self.send_header("ETag", etag)

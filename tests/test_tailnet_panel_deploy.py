@@ -161,6 +161,35 @@ def _rollback_fixture(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[s
     }
 
 
+def test_panel_apply_cleans_exact_remote_bundle_even_when_scp_times_out(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(deploy, "_assert_candidate_source", lambda _commit, _hashes: None)
+    calls: list[tuple[str, list[str], float]] = []
+
+    def fake_run(args: list[str], *, timeout: float = 10, input_bytes: bytes | None = None):
+        del input_bytes
+        calls.append((args[0], args, timeout))
+        if args[0] == "git":
+            Path(args[4]).write_bytes(b"fake commit-pinned archive")
+            return subprocess.CompletedProcess(args, 0, b"", b"")
+        if args[0] == "scp":
+            assert timeout == 60
+            # Model a timed-out client after Lyra has received the complete file.
+            raise deploy.DeployError("simulated SCP timeout")
+        return subprocess.CompletedProcess(args, 0, b"", b"")
+
+    monkeypatch.setattr(deploy, "_run", fake_run)
+
+    with pytest.raises(deploy.DeployError, match="simulated SCP timeout"):
+        deploy._apply_local("a" * 64, "b" * 40, _hashes())
+
+    scp_call = next(args for command, args, _timeout in calls if command == "scp")
+    cleanup_call = next(args for command, args, _timeout in calls if command == "ssh")
+    assert cleanup_call[-4:-1] == ["rm", "-f", "--"]
+    assert cleanup_call[-1] == scp_call[-1].split(":", 1)[1]
+
+
 def test_release_identity_is_commit_and_ordered_artifact_bound() -> None:
     hashes = _hashes()
     release_id = deploy.release_identity("a" * 40, hashes)

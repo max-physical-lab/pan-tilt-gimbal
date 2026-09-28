@@ -14,6 +14,8 @@ from urllib.request import Request, urlopen
 DEFAULT_IMU_STREAM_URL = "http://127.0.0.1:8767/stream"
 MAX_QUEUED_IMU_SAMPLES = 512
 MAX_SSE_EVENT_BYTES = 16 * 1024
+IMU_STREAM_READ_TIMEOUT_SECONDS = 3.0
+CLOSE_JOIN_TIMEOUT_SECONDS = 4.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -51,10 +53,13 @@ class ImuSseClient:
     def start(self) -> None:
         self._thread.start()
 
-    def close(self) -> None:
+    def close(self) -> bool:
         self.stop_event.set()
         if self._thread.is_alive():
-            self._thread.join(timeout=2.5)
+            # Exceed urlopen's read timeout so a blocked SSE readline gets a
+            # chance to raise and observe stop_event before we return.
+            self._thread.join(timeout=CLOSE_JOIN_TIMEOUT_SECONDS)
+        return not self._thread.is_alive()
 
     def drain(self, limit: int = MAX_QUEUED_IMU_SAMPLES) -> list[tuple[dict[str, object], float]]:
         output = []
@@ -83,7 +88,7 @@ class ImuSseClient:
         while not self.stop_event.is_set():
             try:
                 request = Request(self.url, headers={"Accept": "text/event-stream", "Cache-Control": "no-cache"})
-                with urlopen(request, timeout=3.0) as response:
+                with urlopen(request, timeout=IMU_STREAM_READ_TIMEOUT_SECONDS) as response:
                     if response.status != 200:
                         raise OSError(f"IMU stream returned HTTP {response.status}")
                     self._set_connection(True, None)

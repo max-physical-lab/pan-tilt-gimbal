@@ -136,6 +136,7 @@ class RelativeAttitudeEstimator:
         self.source_id: str | None = None
         self.previous_monotonic: float | None = None
         self.last_received_monotonic: float | None = None
+        self.last_sample_monotonic: float | None = None
         self.last_rate_hz: float | None = None
         self.last_sequence: int | None = None
         self.dropped_samples = 0
@@ -172,6 +173,7 @@ class RelativeAttitudeEstimator:
         self.rotation = IDENTITY
         self.previous_monotonic = None
         self.last_received_monotonic = None
+        self.last_sample_monotonic = None
         self.last_sequence = None
         self._last_server_drop_total = None
         self._rate_times.clear()
@@ -194,7 +196,15 @@ class RelativeAttitudeEstimator:
         gyro = _vector(sample.get("gyro_dps"))
         accel = _vector(sample.get("accel_g"))
         accel_timestamp = _finite(sample.get("accel_monotonic"))
-        if not isinstance(source_id, str) or not isinstance(sequence, int) or gyro is None or timestamp is None:
+        if (
+            not isinstance(source_id, str)
+            or not source_id
+            or not isinstance(sequence, int)
+            or isinstance(sequence, bool)
+            or sequence < 1
+            or gyro is None
+            or timestamp is None
+        ):
             self._last_quality, self._last_reason = "degraded", "invalid_imu_sample"
             return self.snapshot(received_monotonic)
         if self.source_id is not None and source_id != self.source_id:
@@ -208,7 +218,12 @@ class RelativeAttitudeEstimator:
         server_drops = sample.get("dropped_before")
         server_drop_delta = 0
         if isinstance(server_drops, int) and not isinstance(server_drops, bool) and server_drops >= 0:
-            if self._last_server_drop_total is not None:
+            if self._last_server_drop_total is None or server_drops < self._last_server_drop_total:
+                # The SSE subscriber counter starts at zero for a new connection.
+                # Sequence gaps cover any overlap, so count the current counter
+                # and then de-duplicate against sequence evidence below.
+                server_drop_delta = server_drops
+            else:
                 server_drop_delta = max(0, server_drops - self._last_server_drop_total)
             self._last_server_drop_total = server_drops
         sequence_gap = previous_sequence is not None and sequence > previous_sequence + 1
@@ -220,7 +235,20 @@ class RelativeAttitudeEstimator:
         observed_drops = max(server_drop_delta, sequence_gap_count)
         self.dropped_samples += observed_drops
         self.last_sequence = sequence
+
+        # Both timestamps use Lyra's monotonic clock. A delayed SSE queue must
+        # not renew freshness merely because an old measurement arrived now.
+        sample_age = received_monotonic - timestamp
+        if sample_age > MAX_SAMPLE_AGE_SECONDS:
+            self._pan_compensated = False
+            return self.snapshot(received_monotonic)
+        if sample_age < -0.050:
+            self._last_quality, self._last_reason = "degraded", "imu_timestamp_in_future"
+            self._pan_compensated = False
+            return self.snapshot(received_monotonic)
+
         self.last_received_monotonic = received_monotonic
+        self.last_sample_monotonic = timestamp
         self._rate_times.append(timestamp)
         self._rate_times = self._rate_times[-53:]
         if len(self._rate_times) >= 2:
@@ -299,10 +327,13 @@ class RelativeAttitudeEstimator:
 
     def snapshot(self, now_monotonic: float) -> AttitudeResult:
         age = (
-            max(0.0, now_monotonic - self.last_received_monotonic)
-            if self.last_received_monotonic is not None
+            max(0.0, now_monotonic - self.last_sample_monotonic)
+            if self.last_sample_monotonic is not None
             else None
         )
+        if age is None and self._last_reason == "imu_timestamp_in_future":
+            return AttitudeResult(None, None, "degraded", self._last_reason, age, self.last_rate_hz,
+                                  self.last_sequence, self.dropped_samples, False)
         if age is None or age > MAX_SAMPLE_AGE_SECONDS:
             return AttitudeResult(None, None, "stale", "imu_sample_stale", age, self.last_rate_hz,
                                   self.last_sequence, self.dropped_samples, False)

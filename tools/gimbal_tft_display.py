@@ -744,7 +744,8 @@ class TelemetryCollector:
     def close(self) -> None:
         self.gimbal.close()
         self.fan.close()
-        self.imu_stream.close()
+        if not self.imu_stream.close():
+            LOG.warning("IMU SSE reader did not stop before shutdown timeout")
 
     def collect(self) -> dict[str, Any]:
         now = time.monotonic()

@@ -237,6 +237,82 @@ def test_tft_release_archive_is_staged_atomically(tmp_path: Path, monkeypatch: p
     assert (release_path / "src/gimbalctl/display").stat().st_mode & 0o777 == 0o755
 
 
+def test_failed_tft_apply_restores_runtime_and_allows_same_release_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    files = {name: f"source:{name}".encode() for name in deploy.ARTIFACT_PATHS}
+    archive = tmp_path / "bundle.tar"
+    hashes = _write_tft_archive(archive, files)
+    previous_renderer_hash = "b" * 64
+    previous_unit_hash = "c" * 64
+    commit = "a" * 40
+    release_id = deploy.release_identity(commit, hashes, previous_renderer_hash, previous_unit_hash)
+    release_root = tmp_path / "opt" / "releases"
+    program_path = tmp_path / "usr" / "local" / "sbin" / "renderer"
+    unit_path = tmp_path / "etc" / "systemd" / "display.service"
+    dropin_path = tmp_path / "etc" / "systemd" / "display.service.d" / "95-release.conf"
+    program_path.parent.mkdir(parents=True)
+    unit_path.parent.mkdir(parents=True)
+    old_program = b"old renderer"
+    old_unit = b"old unit"
+    program_path.write_bytes(old_program)
+    unit_path.write_bytes(old_unit)
+    monkeypatch.setattr(deploy, "RELEASES_ROOT", release_root)
+    monkeypatch.setattr(deploy, "BACKUP_ROOT", tmp_path / "backups")
+    monkeypatch.setattr(deploy, "STATE_ROOT", tmp_path / "state")
+    monkeypatch.setattr(deploy, "PROGRAM_PATH", program_path)
+    monkeypatch.setattr(deploy, "UNIT_PATH", unit_path)
+    monkeypatch.setattr(deploy, "DROPIN_PATH", dropin_path)
+    monkeypatch.setattr(
+        deploy,
+        "_read_root_file",
+        lambda path, maximum_bytes=deploy.MAX_ARTIFACT_BYTES: path.read_bytes() if path.is_file() else None,
+    )
+    monkeypatch.setattr(
+        deploy,
+        "_preflight_snapshot",
+        lambda _unit_hash, _renderer_hash: {
+            "checks": {"ready": True},
+            "state": {"preserved_units": {}, "gpio17": "gpio unchanged"},
+        },
+    )
+    monkeypatch.setattr(
+        deploy,
+        "_status_snapshot",
+        lambda: {"display": {"state": "rendered", "mirror": {"sequence": 7}}},
+    )
+    candidate_restart_failed = False
+
+    def fail_candidate_restart(args: list[str], *, timeout: float = 10) -> str:
+        nonlocal candidate_restart_failed
+        del timeout
+        if args == ["systemctl", "restart", deploy.DISPLAY_UNIT] and not candidate_restart_failed:
+            candidate_restart_failed = True
+            raise deploy.DeployError("simulated candidate restart failure")
+        return ""
+
+    monkeypatch.setattr(deploy, "_run_checked", fail_candidate_restart)
+
+    with pytest.raises(deploy.DeployError, match="simulated candidate restart failure"):
+        deploy.remote_apply(
+            release_id,
+            commit,
+            previous_renderer_hash,
+            previous_unit_hash,
+            hashes,
+            str(archive),
+        )
+
+    assert candidate_restart_failed
+    assert program_path.read_bytes() == old_program
+    assert unit_path.read_bytes() == old_unit
+    assert not (release_root / release_id).exists()
+
+    retry_path = release_root / release_id
+    deploy._extract_archive(str(archive), retry_path, hashes)
+    assert retry_path.is_dir()
+
+
 def test_tft_release_archive_accepts_the_named_ssh_upload_owner(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     files = {name: f"source:{name}".encode() for name in deploy.ARTIFACT_PATHS}
     archive = tmp_path / "bundle.tar"
@@ -360,6 +436,20 @@ def test_panel_returns_not_modified_for_a_matching_frame_etag(panel_server) -> N
         assert unchanged.getheader("ETag") == etag
         assert unchanged.getheader("X-Display-Sequence") == "17"
         assert unchanged.read() == b""
+    finally:
+        connection.close()
+
+
+def test_panel_uses_weak_comparison_for_get_if_none_match(panel_server) -> None:
+    server, expected, _status_path = panel_server
+    etag = f'"{hashlib.sha256(expected).hexdigest()}"'
+    connection = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=2)
+
+    connection.request("GET", "/api/display/frame", headers={"If-None-Match": f'"other", W/{etag}'})
+    response = connection.getresponse()
+    try:
+        assert response.status == 304
+        assert response.read() == b""
     finally:
         connection.close()
 

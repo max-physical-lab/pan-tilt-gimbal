@@ -173,13 +173,24 @@ def _apply_local(rid: str, commit: str, hashes: dict[str, str]) -> dict[str, Any
         if result.returncode:
             raise DeployError("could not create commit-pinned panel bundle")
         remote_archive = f"/tmp/pan-tilt-gimbal-panel-{rid}-{os.getpid()}.tar"
-        copied = _run(["scp", "-q", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", str(archive), f"{TARGET}:{remote_archive}"])
-        if copied.returncode:
-            raise DeployError("could not transfer the panel release bundle to Lyra")
         try:
+            copied = _run(
+                ["scp", "-q", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", str(archive), f"{TARGET}:{remote_archive}"],
+                timeout=60,
+            )
+            if copied.returncode:
+                raise DeployError("could not transfer the panel release bundle to Lyra")
             return _ssh_remote("apply", rid, commit, hashes, remote_archive)
         finally:
-            _run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", TARGET, "rm", "-f", "--", remote_archive])
+            try:
+                _run(
+                    ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", TARGET, "rm", "-f", "--", remote_archive],
+                    timeout=20,
+                )
+            except DeployError:
+                # Preserve the primary transfer/deploy outcome. The destination
+                # is a unique, exact /tmp filename and is harmless to retry.
+                pass
 
 
 def _output_json(value: dict[str, Any]) -> None:
