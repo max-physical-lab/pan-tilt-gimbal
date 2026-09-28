@@ -81,19 +81,20 @@
     .axis-details .readout { margin-top: 0; }
     .axis-details .metric { padding: 8px; }
     .axis-details .motion-observation { padding-top: 8px; }
-    .health-chart-wrap { margin-top: 12px; padding: 10px; border-radius: 8px; background: #202a40; }
-    .health-chart-head { display: flex; justify-content: space-between; gap: 12px; color: #9eabc6; font-size: 13px; }
-    .health-chart-controls { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 8px; }
-    .health-chart-controls button { margin: 0; padding: 5px 9px; font-size: 12px; background: #303d5a; }
-    .health-chart-controls button.active { background: #2d8f7a; color: #fff; }
-    #health-chart { width: 100%; height: auto; display: block; margin-top: 6px; overflow: visible; }
-    #health-chart text { fill: #9eabc6; font: 12px system-ui, sans-serif; }
-    #health-chart .grid-line { stroke: #384661; stroke-width: 1; }
-    #health-chart .temp-line { fill: none; stroke: #62d8ba; stroke-width: 2.5; }
-    #health-chart .load-line { fill: none; stroke: #79a7ff; stroke-width: 2.5; }
-    #health-chart .undervoltage-mark { stroke: #ff6b6b; stroke-width: 3; opacity: .9; }
-    #health-chart .throttle-mark { stroke: #e5b85c; stroke-width: 3; opacity: .9; }
-    #health-chart .latest-dot { stroke: #101522; stroke-width: 2; }
+    .telemetry-chart-wrap { margin-top: 12px; padding: 10px; border-radius: 8px; background: #202a40; }
+    .telemetry-chart-head { display: flex; justify-content: space-between; gap: 12px; color: #9eabc6; font-size: 13px; }
+    .telemetry-chart-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; margin-top: 8px; }
+    .telemetry-chart-controls span { margin-right: 3px; color: #9eabc6; font-size: 12px; }
+    .telemetry-chart-controls button { margin: 0; padding: 5px 9px; font-size: 12px; background: #303d5a; }
+    .telemetry-chart-controls button[aria-pressed="true"] { background: #2d8f7a; color: #fff; }
+    .telemetry-chart-svg { width: 100%; height: auto; display: block; margin-top: 6px; overflow: visible; }
+    .telemetry-chart-svg text { fill: #9eabc6; font: 12px system-ui, sans-serif; }
+    .telemetry-chart-svg .grid-line { stroke: #384661; stroke-width: 1; }
+    .telemetry-chart-svg .event-mark { stroke: #ff6b6b; stroke-width: 3; opacity: .85; }
+    .telemetry-chart-svg .throttle-mark { stroke: #e5b85c; stroke-width: 3; opacity: .9; }
+    .telemetry-chart-svg .latest-dot { stroke: #101522; stroke-width: 2; }
+    .telemetry-chart-legend { display: flex; flex-wrap: wrap; gap: 8px 14px; color: #9eabc6; font-size: 12px; }
+    .telemetry-chart-legend span::before { display: inline-block; width: 14px; margin-right: 5px; border-top: 2px solid var(--series-color); vertical-align: middle; content: ''; }
     .motion-trace-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 4px 0 8px; color: #9eabc6; font-size: 13px; }
     .motion-trace-controls select { padding: 5px 8px; border: 1px solid #384661; border-radius: 6px; color: #eef3ff; background: #202a40; }
     #motion-trace-chart { width: 100%; height: auto; display: block; overflow: visible; }
@@ -278,8 +279,9 @@
   <details class="diagnostics">
     <summary>診斷與歷史</summary>
     <div class="diagnostics-content">
-      <div class="diagnostic-block">
-        <div class="diagnostic-heading"><h3>IMU</h3><span id="imu-state" class="status-pill off">等待資料…</span></div>
+      <p class="fan-note">數值即時更新；連線時曲線每 5 秒記錄一筆，時間範圍與追隨狀態同步。</p>
+      <div class="diagnostic-block telemetry-panel" data-telemetry-panel="imu">
+        <div class="diagnostic-heading"><h3>IMU</h3><span id="imu-state" class="status-pill off" data-telemetry-state>等待資料…</span></div>
         <div class="readout">
           <div class="metric"><label>陀螺儀 X / Y / Z（°/s）</label><span id="imu-gyro" class="value">—</span></div>
           <div class="metric"><label>加速度 X / Y / Z（g）</label><span id="imu-accel" class="value">—</span></div>
@@ -288,9 +290,24 @@
           <div class="metric"><label>運動訊號</label><span id="imu-classification" class="value">—</span></div>
         </div>
         <p class="fan-note">XYZ 是感測器本體座標，尚未校準映射到雲台角度。</p>
+        <div class="telemetry-chart-wrap">
+          <div class="telemetry-chart-head"><span>歷史曲線</span><span data-telemetry-meta>等待資料…</span></div>
+          <div class="telemetry-chart-controls" aria-label="IMU 曲線時間控制">
+            <span>時間範圍</span>
+            <button type="button" data-telemetry-window="300" aria-pressed="false">5 分鐘</button>
+            <button type="button" data-telemetry-window="900" aria-pressed="false">15 分鐘</button>
+            <button type="button" data-telemetry-window="3600" aria-pressed="true">1 小時</button>
+            <button type="button" data-telemetry-window="21600" aria-pressed="false">6 小時</button>
+            <button type="button" class="secondary" data-telemetry-follow aria-pressed="true">暫停追隨</button>
+          </div>
+          <svg class="telemetry-chart-svg" data-telemetry-chart viewBox="0 0 900 300" role="img" aria-label="IMU 陀螺儀與加速度歷史曲線">
+            <text x="450" y="150" text-anchor="middle">等待資料…</text>
+          </svg>
+          <div class="telemetry-chart-legend" data-telemetry-legend></div>
+        </div>
       </div>
-      <div class="diagnostic-block">
-        <div class="diagnostic-heading"><h3>系統</h3><span id="health-history-meta" class="hint">等待資料…</span></div>
+      <div class="diagnostic-block telemetry-panel" data-telemetry-panel="system">
+        <div class="diagnostic-heading"><h3>系統</h3><span class="status-pill off" data-telemetry-state>等待資料…</span></div>
         <div class="readout">
           <div class="metric"><label>Pi 溫度</label><span id="health-temperature" class="value">讀取中…</span></div>
           <div class="metric"><label>電源狀態</label><span id="health-throttled" class="value">讀取中…</span></div>
@@ -298,17 +315,20 @@
           <div class="metric"><label>運行時間</label><span id="health-uptime" class="value">讀取中…</span></div>
         </div>
         <p id="health-warning" class="note">正在讀取系統狀態…</p>
-        <div class="health-chart-wrap">
-          <div class="health-chart-head"><span>本機歷史</span><span>每 5 秒</span></div>
-          <div class="health-chart-controls" aria-label="時間軸範圍">
-            <button type="button" data-health-window="300">5 分鐘</button>
-            <button type="button" data-health-window="900">15 分鐘</button>
-            <button type="button" data-health-window="3600" class="active">1 小時</button>
-            <button type="button" data-health-window="21600">6 小時</button>
+        <div class="telemetry-chart-wrap">
+          <div class="telemetry-chart-head"><span>歷史曲線</span><span data-telemetry-meta>等待資料…</span></div>
+          <div class="telemetry-chart-controls" aria-label="系統曲線時間控制">
+            <span>時間範圍</span>
+            <button type="button" data-telemetry-window="300" aria-pressed="false">5 分鐘</button>
+            <button type="button" data-telemetry-window="900" aria-pressed="false">15 分鐘</button>
+            <button type="button" data-telemetry-window="3600" aria-pressed="true">1 小時</button>
+            <button type="button" data-telemetry-window="21600" aria-pressed="false">6 小時</button>
+            <button type="button" class="secondary" data-telemetry-follow aria-pressed="true">暫停追隨</button>
           </div>
-          <svg id="health-chart" viewBox="0 0 900 300" role="img" aria-label="Pi 溫度、CPU 負載與電源事件歷史曲線">
+          <svg class="telemetry-chart-svg" data-telemetry-chart viewBox="0 0 900 300" role="img" aria-label="Pi 溫度、CPU 負載與電源事件歷史曲線">
             <text x="450" y="150" text-anchor="middle">等待資料…</text>
           </svg>
+          <div class="telemetry-chart-legend" data-telemetry-legend></div>
         </div>
       </div>
       <details id="motion-trace-details" class="diagnostic-block">
@@ -676,131 +696,292 @@
     }
     const cameraFrame = document.querySelector('#camera-frame');
     const cameraView = document.querySelector('#camera-view');
-    const healthChart = document.querySelector('#health-chart');
-    const healthHistoryMeta = document.querySelector('#health-history-meta');
-    // Keep the legacy browser key so existing local health history survives the repo rename.
-    const HEALTH_HISTORY_KEY = 'gimbal-re.health-history.v1';
-    const HEALTH_HISTORY_MAX = 4320;
-    const HEALTH_SAMPLE_INTERVAL_MS = 5000;
-    const HEALTH_WINDOW_KEY = 'gimbal-re.health-window-seconds.v1';
-    const HEALTH_WINDOWS = [300, 900, 3600, 21600];
-    let healthHistory = loadHealthHistory();
-    let healthWindowSeconds = loadHealthWindow();
-    let lastHealthSampleAt = 0;
+    // One browser-local time series backs both diagnostic panels. Keep the legacy
+    // key as a migration source so existing System history is not discarded.
+    const LEGACY_HEALTH_HISTORY_KEY = 'gimbal-re.health-history.v1';
+    const TELEMETRY_HISTORY_KEY = 'pan-tilt-gimbal.telemetry-history.v1';
+    const TELEMETRY_HISTORY_MAX = 4320;
+    const TELEMETRY_HISTORY_RETENTION_MS = 6 * 60 * 60 * 1000;
+    const TELEMETRY_SAMPLE_INTERVAL_MS = 5000;
+    const TELEMETRY_STALE_SECONDS = 15;
+    const TELEMETRY_WINDOW_KEY = 'gimbal-re.health-window-seconds.v1';
+    const TELEMETRY_WINDOWS = [300, 900, 3600, 21600];
+    const TELEMETRY_COLORS = ['#62d8ba', '#79a7ff', '#ffd38a'];
+    const SYSTEM_LANES = [
+      {label: 'Pi 溫度', unit: '°C', path: 'system.temperature_c', kind: 'temperature', series: [{label: 'CPU', path: 'system.temperature_c', color: TELEMETRY_COLORS[0]}]},
+      {label: 'CPU 負載（1 分鐘）', unit: '', path: 'system.load_1m', kind: 'load', series: [{label: 'Load', path: 'system.load_1m', color: TELEMETRY_COLORS[1]}]},
+    ];
+    const IMU_LANES = [
+      {label: '陀螺儀', unit: '°/s', symmetric: true, series: [
+        {label: 'X', path: 'imu.gyro_x_dps', color: TELEMETRY_COLORS[0]},
+        {label: 'Y', path: 'imu.gyro_y_dps', color: TELEMETRY_COLORS[1]},
+        {label: 'Z', path: 'imu.gyro_z_dps', color: TELEMETRY_COLORS[2]},
+      ]},
+      {label: '加速度', unit: 'g', symmetric: true, series: [
+        {label: 'X', path: 'imu.accel_x_g', color: TELEMETRY_COLORS[0]},
+        {label: 'Y', path: 'imu.accel_y_g', color: TELEMETRY_COLORS[1]},
+        {label: 'Z', path: 'imu.accel_z_g', color: TELEMETRY_COLORS[2]},
+      ]},
+    ];
+    let telemetryHistory = loadTelemetryHistory();
+    let telemetryWindowSeconds = loadTelemetryWindow();
+    let telemetryFollowLive = true;
+    let telemetryFrozenAt = Date.now();
+    let lastTelemetrySampleAt = 0;
+    let telemetryGapRecorded = false;
 
-    function loadHealthHistory() {
+    function normalizeTelemetrySample(sample) {
+      const timestamp = finiteNumber(sample?.timestamp);
+      if (timestamp == null) return null;
+      const sourceSystem = sample.system || sample;
+      return {
+        timestamp,
+        system: {
+          temperature_c: finiteNumber(sourceSystem.temperature_c),
+          load_1m: finiteNumber(sourceSystem.load_1m),
+          undervoltage_now: sourceSystem.undervoltage_now === true,
+          throttled_now: sourceSystem.throttled_now === true,
+        },
+        imu: Object.fromEntries([
+          'gyro_x_dps', 'gyro_y_dps', 'gyro_z_dps', 'accel_x_g', 'accel_y_g', 'accel_z_g',
+        ].map(key => [key, finiteNumber(sample.imu?.[key])])),
+      };
+    }
+
+    function loadTelemetryHistory() {
       try {
-        const parsed = JSON.parse(localStorage.getItem(HEALTH_HISTORY_KEY) || '[]');
-        if (!Array.isArray(parsed)) return [];
-        return parsed.filter(sample => sample && Number.isFinite(Number(sample.timestamp)))
-          .slice(-HEALTH_HISTORY_MAX);
+        const current = JSON.parse(localStorage.getItem(TELEMETRY_HISTORY_KEY) || 'null');
+        if (Array.isArray(current)) {
+          const retained = pruneTelemetryHistory(current.map(normalizeTelemetrySample).filter(Boolean));
+          if (JSON.stringify(retained) !== JSON.stringify(current)) {
+            try { localStorage.setItem(TELEMETRY_HISTORY_KEY, JSON.stringify(retained)); } catch (_) {}
+          }
+          return retained;
+        }
+        const legacy = JSON.parse(localStorage.getItem(LEGACY_HEALTH_HISTORY_KEY) || '[]');
+        if (!Array.isArray(legacy)) return [];
+        const retained = pruneTelemetryHistory(legacy.map(normalizeTelemetrySample).filter(Boolean));
+        if (retained.length) {
+          try { localStorage.setItem(TELEMETRY_HISTORY_KEY, JSON.stringify(retained)); } catch (_) {}
+        }
+        return retained;
       } catch (_) {
         return [];
       }
     }
 
-    function saveHealthHistory() {
-      try { localStorage.setItem(HEALTH_HISTORY_KEY, JSON.stringify(healthHistory)); } catch (_) {}
+    function pruneTelemetryHistory(samples, referenceTime = Date.now()) {
+      const cutoff = referenceTime - TELEMETRY_HISTORY_RETENTION_MS;
+      return samples.filter(sample => sample.timestamp >= cutoff && sample.timestamp <= referenceTime)
+        .sort((left, right) => left.timestamp - right.timestamp)
+        .slice(-TELEMETRY_HISTORY_MAX);
     }
 
-    function loadHealthWindow() {
+    function saveTelemetryHistory() {
+      try { localStorage.setItem(TELEMETRY_HISTORY_KEY, JSON.stringify(telemetryHistory)); } catch (_) {}
+    }
+
+    function loadTelemetryWindow() {
       try {
-        const value = Number(localStorage.getItem(HEALTH_WINDOW_KEY));
-        return HEALTH_WINDOWS.includes(value) ? value : 3600;
+        const value = Number(localStorage.getItem(TELEMETRY_WINDOW_KEY));
+        return TELEMETRY_WINDOWS.includes(value) ? value : 3600;
       } catch (_) {
         return 3600;
       }
     }
 
-    function setHealthWindow(seconds) {
-      if (!HEALTH_WINDOWS.includes(seconds)) return;
-      healthWindowSeconds = seconds;
-      try { localStorage.setItem(HEALTH_WINDOW_KEY, String(seconds)); } catch (_) {}
-      document.querySelectorAll('[data-health-window]').forEach(button => {
-        button.classList.toggle('active', Number(button.dataset.healthWindow) === seconds);
-      });
-      renderHealthHistory();
+    function telemetryReferenceTime() {
+      return telemetryFollowLive ? Date.now() : telemetryFrozenAt;
     }
 
-    function addHealthSample(health) {
+    function syncTelemetryControls() {
+      document.querySelectorAll('[data-telemetry-window]').forEach(button => {
+        button.setAttribute('aria-pressed', String(Number(button.dataset.telemetryWindow) === telemetryWindowSeconds));
+      });
+      document.querySelectorAll('[data-telemetry-follow]').forEach(button => {
+        button.setAttribute('aria-pressed', String(telemetryFollowLive));
+        button.textContent = telemetryFollowLive ? '暫停追隨' : '恢復追隨';
+      });
+    }
+
+    function setTelemetryWindow(seconds) {
+      if (!TELEMETRY_WINDOWS.includes(seconds)) return;
+      telemetryWindowSeconds = seconds;
+      try { localStorage.setItem(TELEMETRY_WINDOW_KEY, String(seconds)); } catch (_) {}
+      syncTelemetryControls();
+      renderTelemetryHistory();
+    }
+
+    function setTelemetryFollow(follow) {
+      if (telemetryFollowLive === follow) return;
+      telemetryFollowLive = follow;
+      telemetryFrozenAt = Date.now();
+      syncTelemetryControls();
+      renderTelemetryHistory();
+    }
+
+    function vectorValues(value) {
+      return Array.isArray(value) && value.length === 3 && value.every(item => finiteNumber(item) != null)
+        ? value.map(Number) : [null, null, null];
+    }
+
+    function addTelemetrySample(health, imu, force = false) {
       const now = Date.now();
-      if (lastHealthSampleAt && now - lastHealthSampleAt < HEALTH_SAMPLE_INTERVAL_MS) return;
-      lastHealthSampleAt = now;
-      healthHistory.push({
+      if (!force && lastTelemetrySampleAt && now - lastTelemetrySampleAt < TELEMETRY_SAMPLE_INTERVAL_MS) return;
+      lastTelemetrySampleAt = now;
+      const healthAge = finiteNumber(health?.age_seconds);
+      const systemFresh = health != null && healthAge != null && healthAge <= TELEMETRY_STALE_SECONDS;
+      const metrics = imu?.latest?.metrics || {};
+      const gyro = imu?.fresh === true && imu?.gyro_data_fresh === true
+        ? vectorValues(metrics.gyro_mean_dps) : [null, null, null];
+      const accel = imu?.fresh === true && imu?.accel_data_fresh === true
+        ? vectorValues(metrics.accel_mean_g) : [null, null, null];
+      telemetryHistory.push({
         timestamp: now,
-        temperature_c: Number.isFinite(Number(health.temperature_c)) ? Number(health.temperature_c) : null,
-        load_1m: Number.isFinite(Number(health.load_1m)) ? Number(health.load_1m) : null,
-        undervoltage_now: Boolean(health.undervoltage_now),
-        throttled_now: Boolean(health.throttled_now),
+        system: {
+          temperature_c: systemFresh ? finiteNumber(health.temperature_c) : null,
+          load_1m: systemFresh ? finiteNumber(health.load_1m) : null,
+          undervoltage_now: systemFresh ? health.undervoltage_now === true : null,
+          throttled_now: systemFresh ? health.throttled_now === true : null,
+        },
+        imu: {
+          gyro_x_dps: gyro[0], gyro_y_dps: gyro[1], gyro_z_dps: gyro[2],
+          accel_x_g: accel[0], accel_y_g: accel[1], accel_z_g: accel[2],
+        },
       });
-      if (healthHistory.length > HEALTH_HISTORY_MAX) healthHistory = healthHistory.slice(-HEALTH_HISTORY_MAX);
-      saveHealthHistory();
-      renderHealthHistory();
+      telemetryHistory = pruneTelemetryHistory(telemetryHistory, now);
+      saveTelemetryHistory();
+      renderTelemetryHistory();
     }
 
-    function renderHealthHistory() {
-      const cutoff = Date.now() - healthWindowSeconds * 1000;
-      const samples = healthHistory.filter(sample => Number(sample.timestamp) >= cutoff);
-      if (!samples.length) {
-        healthChart.innerHTML = '<text x="450" y="150" text-anchor="middle">等待這段時間的健康資料…</text>';
-        healthHistoryMeta.textContent = '等待資料…';
+    function recordTelemetryGap() {
+      if (telemetryGapRecorded) return;
+      telemetryGapRecorded = true;
+      addTelemetrySample(null, null, true);
+    }
+
+    function telemetryValue(sample, path) {
+      return path.split('.').reduce((value, part) => value?.[part], sample);
+    }
+
+    function telemetryScale(lane, samples) {
+      const values = samples.flatMap(sample => lane.series.map(series => finiteNumber(telemetryValue(sample, series.path))))
+        .filter(value => value != null);
+      if (lane.symmetric) {
+        const extent = values.length ? Math.max(...values.map(Math.abs)) : 1;
+        const bound = Math.max(0.1, extent * 1.15);
+        return {min: -bound, max: bound};
+      }
+      if (lane.kind === 'temperature') {
+        return values.length
+          ? {min: Math.min(20, Math.floor(Math.min(...values) - 2)), max: Math.max(80, Math.ceil(Math.max(...values) + 2))}
+          : {min: 20, max: 80};
+      }
+      if (lane.kind === 'load') {
+        return {min: 0, max: values.length ? Math.max(1, Math.ceil(Math.max(...values) * 1.2 * 10) / 10) : 1};
+      }
+      const min = values.length ? Math.min(...values) : -1;
+      const max = values.length ? Math.max(...values) : 1;
+      const padding = Math.max(0.1, (max - min) * 0.12);
+      return {min: min - padding, max: max + padding};
+    }
+
+    function renderTelemetryPanel(panel, samples, referenceTime) {
+      const chart = panel.querySelector('[data-telemetry-chart]');
+      const meta = panel.querySelector('[data-telemetry-meta]');
+      const legend = panel.querySelector('[data-telemetry-legend]');
+      const lanes = panel.dataset.telemetryPanel === 'imu' ? IMU_LANES : SYSTEM_LANES;
+      const width = 900;
+      const left = 76;
+      const right = 22;
+      const top = 26;
+      const laneHeight = 110;
+      const gap = 18;
+      const plotWidth = width - left - right;
+      const windowMs = telemetryWindowSeconds * 1000;
+      const cutoff = referenceTime - windowMs;
+      const visible = samples.filter(sample => sample.timestamp >= cutoff && sample.timestamp <= referenceTime);
+      const firstWithData = visible.find(sample => lanes.some(lane => lane.series.some(series => finiteNumber(telemetryValue(sample, series.path)) != null)));
+      const lastWithData = [...visible].reverse().find(sample => lanes.some(lane => lane.series.some(series => finiteNumber(telemetryValue(sample, series.path)) != null)));
+      if (!firstWithData || !lastWithData) {
+        chart.innerHTML = '<text x="450" y="150" text-anchor="middle">這段時間沒有可用資料</text>';
+        meta.textContent = '無資料';
+        legend.replaceChildren();
         return;
       }
-      const width = 900;
-      const left = 66;
-      const right = 18;
-      const plotWidth = width - left - right;
-      const xFor = index => samples.length === 1
-        ? left + plotWidth / 2
-        : left + index * plotWidth / (samples.length - 1);
-      const finite = field => samples.map(sample => Number(sample[field])).filter(Number.isFinite);
-      const temperatures = finite('temperature_c');
-      const loads = finite('load_1m');
-      const tempMin = temperatures.length ? Math.min(20, Math.floor(Math.min(...temperatures) - 2)) : 20;
-      const tempMax = temperatures.length ? Math.max(80, Math.ceil(Math.max(...temperatures) + 2)) : 80;
-      const loadMin = 0;
-      const loadMax = loads.length ? Math.max(1, Math.ceil(Math.max(...loads) * 1.2 * 10) / 10) : 1;
-      const row = (field, min, max, top, bottom) => {
-        const points = samples.map((sample, index) => {
-          const value = Number(sample[field]);
-          if (!Number.isFinite(value)) return null;
-          const ratio = (value - min) / Math.max(0.0001, max - min);
-          return [xFor(index), bottom - Math.max(0, Math.min(1, ratio)) * (bottom - top), value];
-        }).filter(Boolean);
-        return {
-          path: points.map((point, index) => `${index ? 'L' : 'M'}${point[0].toFixed(1)},${point[1].toFixed(1)}`).join(' '),
-          points,
-        };
-      };
-      const temp = row('temperature_c', tempMin, tempMax, 28, 112);
-      const load = row('load_1m', loadMin, loadMax, 166, 250);
-      const grid = [28, 70, 112, 166, 208, 250]
-        .map(y => `<line class="grid-line" x1="${left}" y1="${y}" x2="${width - right}" y2="${y}"/>`)
-        .join('');
-      const eventMarks = samples.map((sample, index) => {
-        const x = xFor(index).toFixed(1);
-        const marks = [];
-        if (sample.undervoltage_now) marks.push(`<line class="undervoltage-mark" x1="${x}" y1="18" x2="${x}" y2="258"/>`);
-        else if (sample.throttled_now) marks.push(`<line class="throttle-mark" x1="${x}" y1="18" x2="${x}" y2="258"/>`);
-        return marks.join('');
-      }).join('');
-      const latest = samples[samples.length - 1];
-      const latestTemp = temp.points.length ? temp.points[temp.points.length - 1] : null;
-      const latestLoad = load.points.length ? load.points[load.points.length - 1] : null;
-      const dots = [
-        latestTemp && `<circle class="latest-dot" cx="${latestTemp[0]}" cy="${latestTemp[1]}" r="4" fill="#62d8ba"/>`,
-        latestLoad && `<circle class="latest-dot" cx="${latestLoad[0]}" cy="${latestLoad[1]}" r="4" fill="#79a7ff"/>`,
-      ].filter(Boolean).join('');
-      const firstTime = new Date(Number(samples[0].timestamp)).toLocaleTimeString([], {hour: '2-digit', minute: '2-digit'});
-      const lastTime = new Date(Number(latest.timestamp)).toLocaleTimeString([], {hour: '2-digit', minute: '2-digit'});
-      const ageMinutes = Math.max(0, Math.round((Number(latest.timestamp) - Number(samples[0].timestamp)) / 60000));
-      healthHistoryMeta.textContent = `${samples.length} 點／${ageMinutes} 分鐘（${firstTime}–${lastTime}）`;
-      healthChart.innerHTML = `${grid}${eventMarks}
-        <text x="8" y="32">${tempMax}°C</text><text x="8" y="112">${tempMin}°C</text>
-        <text x="8" y="170">load</text><text x="8" y="250">0</text>
-        <text x="${left}" y="278">${firstTime}</text><text x="${width - right}" y="278" text-anchor="end">${lastTime}</text>
-        <text x="${left}" y="18">溫度</text><text x="${left}" y="156">CPU load 1m</text>
-        <path class="temp-line" d="${temp.path}"/><path class="load-line" d="${load.path}"/>${dots}`;
+
+      const xFor = timestamp => left + Math.max(0, Math.min(1, (timestamp - cutoff) / windowMs)) * plotWidth;
+      const elements = [];
+      for (let laneIndex = 0; laneIndex < lanes.length; laneIndex += 1) {
+        const lane = lanes[laneIndex];
+        const laneTop = top + laneIndex * (laneHeight + gap);
+        const laneBottom = laneTop + 76;
+        const scale = telemetryScale(lane, visible);
+        const yFor = value => laneBottom - Math.max(0, Math.min(1, (value - scale.min) / (scale.max - scale.min))) * (laneBottom - laneTop);
+        for (const y of [laneTop, (laneTop + laneBottom) / 2, laneBottom]) {
+          elements.push(`<line class="grid-line" x1="${left}" y1="${y.toFixed(1)}" x2="${width - right}" y2="${y.toFixed(1)}"/>`);
+        }
+        elements.push(`<text x="6" y="${(laneTop + 5).toFixed(1)}">${scale.max.toFixed(1)}${lane.unit}</text>`);
+        elements.push(`<text x="6" y="${(laneBottom + 4).toFixed(1)}">${scale.min.toFixed(1)}${lane.unit}</text>`);
+        elements.push(`<text x="${left}" y="${(laneTop - 8).toFixed(1)}">${lane.label}</text>`);
+        for (const series of lane.series) {
+          const segments = [];
+          let current = [];
+          let previousTimestamp = null;
+          for (const sample of visible) {
+            const value = finiteNumber(telemetryValue(sample, series.path));
+            const hasGap = previousTimestamp != null
+              && sample.timestamp - previousTimestamp > TELEMETRY_SAMPLE_INTERVAL_MS * 2.5;
+            if (value == null || hasGap) {
+              if (current.length) segments.push(current);
+              current = [];
+            }
+            if (value != null) current.push([xFor(sample.timestamp), yFor(value), sample.timestamp]);
+            previousTimestamp = sample.timestamp;
+          }
+          if (current.length) segments.push(current);
+          const path = segments.map(points => points.map((point, index) =>
+            `${index ? 'L' : 'M'}${point[0].toFixed(1)},${point[1].toFixed(1)}`).join(' ')).join(' ');
+          if (path) elements.push(`<path d="${path}" fill="none" stroke="${series.color}" stroke-width="2.2"/>`);
+          const latest = segments.length ? segments[segments.length - 1].at(-1) : null;
+          if (latest && latest[2] === lastWithData.timestamp) {
+            elements.push(`<circle class="latest-dot" cx="${latest[0].toFixed(1)}" cy="${latest[1].toFixed(1)}" r="4" fill="${series.color}"/>`);
+          }
+        }
+      }
+      if (panel.dataset.telemetryPanel === 'system') {
+        for (const sample of visible) {
+          const system = sample.system || {};
+          const className = system.undervoltage_now === true ? 'event-mark'
+            : system.throttled_now === true ? 'throttle-mark' : null;
+          if (className) {
+            const x = xFor(sample.timestamp).toFixed(1);
+            elements.push(`<line class="${className}" x1="${x}" y1="18" x2="${x}" y2="274"/>`);
+          }
+        }
+      }
+      const firstTime = new Date(firstWithData.timestamp).toLocaleTimeString([], {hour: '2-digit', minute: '2-digit'});
+      const lastTime = new Date(lastWithData.timestamp).toLocaleTimeString([], {hour: '2-digit', minute: '2-digit'});
+      const spanMinutes = Math.max(0, Math.round((lastWithData.timestamp - firstWithData.timestamp) / 60000));
+      const dataCount = visible.filter(sample => lanes.some(lane => lane.series.some(series => finiteNumber(telemetryValue(sample, series.path)) != null))).length;
+      const ageSeconds = Math.max(0, (referenceTime - lastWithData.timestamp) / 1000);
+      const ageLabel = ageSeconds < 10 ? `${ageSeconds.toFixed(1)} 秒前` : `${Math.round(ageSeconds)} 秒前`;
+      meta.textContent = `${telemetryFollowLive ? '' : '已暫停 · '}${dataCount} 點／${spanMinutes} 分鐘 · 最新 ${ageLabel}`;
+      const startLabel = new Date(cutoff).toLocaleTimeString([], {hour: '2-digit', minute: '2-digit'});
+      const endLabel = new Date(referenceTime).toLocaleTimeString([], {hour: '2-digit', minute: '2-digit'});
+      elements.push(`<text x="${left}" y="294">${startLabel}</text>`);
+      elements.push(`<text x="${width - right}" y="294" text-anchor="end">${endLabel}</text>`);
+      chart.innerHTML = elements.join('');
+      legend.innerHTML = lanes.flatMap(lane => lane.series.map(series =>
+        `<span style="--series-color:${series.color}">${lane.series.length > 1 ? `${lane.label} ${series.label}` : series.label}</span>`
+      )).join('');
+    }
+
+    function renderTelemetryHistory() {
+      const referenceTime = telemetryReferenceTime();
+      document.querySelectorAll('[data-telemetry-panel]').forEach(panel => {
+        renderTelemetryPanel(panel, telemetryHistory, referenceTime);
+      });
     }
     const motionTraceDetails = document.querySelector('#motion-trace-details');
     const motionTraceMeta = document.querySelector('#motion-trace-meta');
@@ -1228,6 +1409,14 @@
     }
     function renderUnavailable() {
       latestAxisStatus.clear();
+      recordTelemetryGap();
+      const systemState = document.querySelector('[data-telemetry-panel="system"] [data-telemetry-state]');
+      systemState.textContent = '無資料';
+      systemState.className = 'status-pill off';
+      for (const selector of ['#health-temperature', '#health-throttled', '#health-tailscale', '#health-uptime']) {
+        document.querySelector(selector).textContent = '—';
+      }
+      document.querySelector('#health-warning').textContent = '系統狀態無法讀取';
       const powerState = document.querySelector('#motor-power-state');
       powerState.textContent = '無法連線';
       powerState.className = 'status-pill off';
@@ -1257,25 +1446,27 @@
     }
     function renderImu(imu) {
       const state = document.querySelector('#imu-state');
-      const sampling = imu?.state === 'sampling_52hz' && imu?.fresh === true;
-      const sampleFresh = sampling && imu?.imu_data_fresh === true;
-      const stateLabel = !sampling
-        ? ({starting: '啟動中', warming_up: '暖機中', stopped: '已停止', unavailable: '無法讀取'}[imu?.state] || '無資料')
-        : sampleFresh ? '即時取樣' : '樣本延遲';
-      state.textContent = stateLabel;
+      const gyroFresh = imu?.fresh === true && imu?.gyro_data_fresh === true;
+      const accelFresh = imu?.fresh === true && imu?.accel_data_fresh === true;
+      const sampleFresh = gyroFresh && accelFresh;
+      const sampleAge = finiteNumber(imu?.sample_age_seconds);
+      const imuState = String(imu?.state || '');
+      const imuStateLabels = {starting: '啟動中', warming_up: '暖機中', stopped: '已停止', unavailable: '無資料'};
+      const imuUnavailable = !imu || imuState === 'unavailable' || imuState === 'stopped'
+        || (!imu.latest && !['sampling_52hz', 'starting', 'warming_up'].includes(imuState));
+      state.textContent = imuStateLabels[imuState] || (imuUnavailable ? '無資料'
+        : `${sampleFresh ? '即時' : '延遲'} · ${sampleAge == null ? '—' : `${sampleAge.toFixed(1)} 秒`}`);
       state.className = `status-pill ${sampleFresh ? 'on' : 'off'}`;
-
       const metrics = imu?.latest?.metrics || {};
       const formatVector = (values, digits) => Array.isArray(values) && values.length === 3
         && values.every(value => Number.isFinite(Number(value)))
         ? values.map(value => Number(value).toFixed(digits)).join(' / ') : '—';
-      document.querySelector('#imu-gyro').textContent = sampleFresh
+      document.querySelector('#imu-gyro').textContent = gyroFresh
         ? formatVector(metrics.gyro_mean_dps, 2) : '—';
-      document.querySelector('#imu-accel').textContent = sampleFresh
+      document.querySelector('#imu-accel').textContent = accelFresh
         ? formatVector(metrics.accel_mean_g, 3) : '—';
 
       const rate = Number(metrics.observed_sample_rate_hz);
-      const sampleAge = Number(imu?.sample_age_seconds);
       const statusAge = Number(imu?.status_age_seconds);
       document.querySelector('#imu-rate').textContent = sampleFresh && Number.isFinite(rate)
         ? `${rate.toFixed(1)} Hz／樣本 ${Number.isFinite(sampleAge) ? `${sampleAge.toFixed(2)}s` : '—'}`
@@ -1550,7 +1741,16 @@
     function render(data) {
       const motorPowerOn = Boolean(data.gimbal.motor_power && data.gimbal.motor_power.enabled);
       const health = data.gimbal.system_health || {};
-      addHealthSample(health);
+      telemetryGapRecorded = false;
+      const healthAge = finiteNumber(health.age_seconds);
+      const healthFresh = healthAge != null && healthAge <= TELEMETRY_STALE_SECONDS;
+      const healthAvailable = health.temperature_c != null || health.load_1m != null
+        || health.tailscale_backend != null || health.uptime_seconds != null;
+      const healthState = document.querySelector('[data-telemetry-panel="system"] [data-telemetry-state]');
+      healthState.textContent = !healthAvailable ? '無資料'
+        : healthFresh ? `即時 · ${healthAge.toFixed(1)} 秒` : `延遲 · ${healthAge == null ? '—' : `${healthAge.toFixed(1)} 秒`}`;
+      healthState.className = `status-pill ${healthAvailable && healthFresh ? 'on' : 'off'}`;
+      addTelemetrySample(health, data.gimbal.imu || null);
       const transport = data.gimbal.can_transport || {};
       const transportLabel = {
         ready: '正常',
@@ -1569,10 +1769,10 @@
       renderCamera(data.gimbal.camera || {});
       renderObservability(data.gimbal.observability || {});
       renderImu(data.gimbal.imu || null);
-      document.querySelector('#health-temperature').textContent = health.temperature_c == null ? '—' : `${health.temperature_c}°C`;
-      const currentWarnings = [health.undervoltage_now && '欠壓', health.throttled_now && '降頻'].filter(Boolean);
-      const pastWarnings = [health.undervoltage_ever && '欠壓', health.throttled_ever && '降頻'].filter(Boolean);
-      document.querySelector('#health-throttled').textContent = currentWarnings.length
+      document.querySelector('#health-temperature').textContent = !healthFresh || health.temperature_c == null ? '—' : `${health.temperature_c}°C`;
+      const currentWarnings = healthFresh ? [health.undervoltage_now && '欠壓', health.throttled_now && '降頻'].filter(Boolean) : [];
+      const pastWarnings = healthFresh ? [health.undervoltage_ever && '欠壓', health.throttled_ever && '降頻'].filter(Boolean) : [];
+      document.querySelector('#health-throttled').textContent = !healthFresh ? '—' : currentWarnings.length
         ? `目前：${currentWarnings.join('、')}`
         : pastWarnings.length ? `曾發生：${pastWarnings.join('、')}` : '正常';
       const tailscaleState = String(health.tailscale_backend || '').toLowerCase();
@@ -1580,12 +1780,13 @@
         running: '正常', stopped: '未連線', needslogin: '需登入', starting: '啟動中',
         nostate: '未啟動', unavailable: '無法讀取',
       }[tailscaleState] || (tailscaleState ? '異常' : '—');
-      document.querySelector('#health-tailscale').textContent = tailscaleLabel;
-      document.querySelector('#health-uptime').textContent = formatUptime(health.uptime_seconds);
-      const healthAge = formatFreshness(health.age_seconds);
-      document.querySelector('#health-warning').textContent = health.warnings?.length
-        ? `注意：${health.warnings.join('；')}／${healthAge}`
-        : `系統正常／${healthAge}`;
+      document.querySelector('#health-tailscale').textContent = healthFresh ? tailscaleLabel : '—';
+      document.querySelector('#health-uptime').textContent = healthFresh ? formatUptime(health.uptime_seconds) : '—';
+      const healthAgeLabel = formatFreshness(health.age_seconds);
+      document.querySelector('#health-warning').textContent = !healthFresh
+        ? `資料延遲／${healthAgeLabel}`
+        : health.warnings?.length ? `注意：${health.warnings.join('；')}／${healthAgeLabel}`
+          : `系統正常／${healthAgeLabel}`;
       const powerState = document.querySelector('#motor-power-state');
       powerState.textContent = motorPowerOn ? '開啟' : '關閉';
       powerState.className = `status-pill ${motorPowerOn ? 'on' : 'off'}`;
@@ -1947,14 +2148,18 @@
         updateFanSettingsControls();
       });
     });
-    document.querySelectorAll('[data-health-window]').forEach(button => button.addEventListener('click', () => {
-      setHealthWindow(Number(button.dataset.healthWindow));
+    document.querySelectorAll('[data-telemetry-window]').forEach(button => button.addEventListener('click', () => {
+      setTelemetryWindow(Number(button.dataset.telemetryWindow));
+    }));
+    document.querySelectorAll('[data-telemetry-follow]').forEach(button => button.addEventListener('click', () => {
+      setTelemetryFollow(!telemetryFollowLive);
     }));
     document.querySelector('#motion-trace-axis').addEventListener('change', refreshMotionTrace);
     document.querySelector('#motion-trace-window').addEventListener('change', refreshMotionTrace);
     document.querySelector('#motion-trace-details').addEventListener('toggle', refreshMotionTrace);
     document.querySelector('.diagnostics').addEventListener('toggle', refreshMotionTrace);
-    setHealthWindow(healthWindowSeconds);
+    syncTelemetryControls();
+    renderTelemetryHistory();
     document.querySelector('#camera-toggle').addEventListener('click', async () => {
       if (cameraBusy) return;
       cameraBusy = true;

@@ -146,7 +146,7 @@ def test_live_fan_refresh_preserves_unsaved_values_until_server_confirms_save() 
         "function render(data) {", 1
     )[0]
     save_handler = page.split("document.querySelector('#fan-save-settings').addEventListener('click', () => {", 1)[1].split(
-        "document.querySelectorAll('[data-health-window]')", 1
+        "document.querySelectorAll('[data-telemetry-window]')", 1
     )[0]
 
     assert "let fanSettingsDirty = false" in page
@@ -173,7 +173,7 @@ const page = fs.readFileSync(0, 'utf8');
 const helpersStart = page.indexOf('    let fanSettingsDirty = false;');
 const helpersEnd = page.indexOf('    function render(data) {', helpersStart);
 const handlersStart = page.indexOf('    FAN_SETTING_FIELDS.forEach(([selector]) => {', helpersEnd);
-const handlersEnd = page.indexOf("    document.querySelectorAll('[data-health-window]')", handlersStart);
+const handlersEnd = page.indexOf("    document.querySelectorAll('[data-telemetry-window]')", handlersStart);
 assert.ok(helpersStart >= 0 && helpersEnd > helpersStart && handlersStart > helpersEnd && handlersEnd > handlersStart);
 
 class Element {
