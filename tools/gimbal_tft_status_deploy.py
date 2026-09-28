@@ -150,13 +150,21 @@ def display_package_sha256(hashes: dict[str, str]) -> str:
     return digest.hexdigest()
 
 
-def release_identity(commit: str, hashes: dict[str, str], expected_previous_hash: str) -> str:
+def release_identity(
+    commit: str,
+    hashes: dict[str, str],
+    expected_previous_hash: str,
+    expected_previous_unit_hash: str,
+) -> str:
     if not COMMIT_RE.fullmatch(commit) or set(hashes) != set(ARTIFACT_PATHS):
         raise DeployError("invalid TFT source commit or artifact set")
     if not SHA256_RE.fullmatch(expected_previous_hash):
         raise DeployError("invalid source-base TFT renderer hash")
+    if not SHA256_RE.fullmatch(expected_previous_unit_hash):
+        raise DeployError("invalid source-base TFT unit hash")
     digest = hashlib.sha256(f"source_commit={commit}\n".encode())
     digest.update(f"expected_current_renderer_sha256={expected_previous_hash}\n".encode())
+    digest.update(f"expected_current_unit_sha256={expected_previous_unit_hash}\n".encode())
     for path in ARTIFACT_PATHS:
         digest.update(f"{path}={hashes[path]}\n".encode())
     return digest.hexdigest()
@@ -183,13 +191,15 @@ def _ssh_remote(
     rid: str,
     commit: str,
     expected_previous_hash: str,
+    expected_previous_unit_hash: str,
     hashes: dict[str, str],
     archive: str = "-",
 ) -> dict[str, Any]:
     pairs = [f"{path}={hashes[path]}" for path in ARTIFACT_PATHS]
     result = _run(
         ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", TARGET,
-         "sudo", "-n", "/usr/bin/python3", "-", "--remote", mode, rid, commit, expected_previous_hash, archive, *pairs],
+         "sudo", "-n", "/usr/bin/python3", "-", "--remote", mode, rid, commit,
+         expected_previous_hash, expected_previous_unit_hash, archive, *pairs],
         timeout=90,
         input_bytes=Path(__file__).read_bytes(),
     )
@@ -226,7 +236,13 @@ def _json_result(
     return payload
 
 
-def _apply_local(rid: str, commit: str, expected_previous_hash: str, hashes: dict[str, str]) -> dict[str, Any]:
+def _apply_local(
+    rid: str,
+    commit: str,
+    expected_previous_hash: str,
+    expected_previous_unit_hash: str,
+    hashes: dict[str, str],
+) -> dict[str, Any]:
     _assert_candidate_source(commit, hashes)
     with tempfile.TemporaryDirectory(prefix="gimbal-tft-release-") as temporary:
         archive = Path(temporary) / "tft.tar"
@@ -238,7 +254,9 @@ def _apply_local(rid: str, commit: str, expected_previous_hash: str, hashes: dic
         if copied.returncode:
             raise DeployError("could not transfer the TFT release bundle to Lyra")
         try:
-            return _ssh_remote("apply", rid, commit, expected_previous_hash, hashes, remote_archive)
+            return _ssh_remote(
+                "apply", rid, commit, expected_previous_hash, expected_previous_unit_hash, hashes, remote_archive
+            )
         finally:
             _run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", TARGET, "rm", "-f", "--", remote_archive])
 
@@ -452,7 +470,7 @@ def _preflight_snapshot(expected_unit_hash: str, expected_previous_hash: str) ->
         "backlight_service_active": backlight_unit["active"] == "active",
         "backlight_service_enabled": backlight_enabled == "enabled",
         "tft_driver_and_framebuffer_ready": Path(framebuffer).is_char_device() and Path(driver).exists(),
-        "installed_unit_matches_candidate": hashlib.sha256(installed_unit).hexdigest() == expected_unit_hash,
+        "installed_unit_matches_source_base": hashlib.sha256(installed_unit).hexdigest() == expected_unit_hash,
         "installed_renderer_matches_source_base": current_program_hash == expected_previous_hash,
         "current_process_matches_installed_renderer": (
             runtime.get("artifact_sha256") == current_program_hash
@@ -495,8 +513,8 @@ def _preflight_snapshot(expected_unit_hash: str, expected_previous_hash: str) ->
     }
 
 
-def remote_preflight(expected_unit_hash: str, expected_previous_hash: str) -> dict[str, Any]:
-    snapshot = _preflight_snapshot(expected_unit_hash, expected_previous_hash)
+def remote_preflight(expected_previous_hash: str, expected_previous_unit_hash: str) -> dict[str, Any]:
+    snapshot = _preflight_snapshot(expected_previous_unit_hash, expected_previous_hash)
     checks = snapshot["checks"]
     return {"status": "ready" if all(checks.values()) else "refused", "passed": all(checks.values()), "checks": checks, "state": snapshot["state"]}
 
@@ -703,12 +721,13 @@ def remote_apply(
     rid: str,
     commit: str,
     expected_previous_hash: str,
+    expected_previous_unit_hash: str,
     hashes: dict[str, str],
     archive_path: str,
 ) -> dict[str, Any]:
-    if release_identity(commit, hashes, expected_previous_hash) != rid:
+    if release_identity(commit, hashes, expected_previous_hash, expected_previous_unit_hash) != rid:
         raise DeployError("TFT release identity mismatch")
-    before = _preflight_snapshot(hashes["deploy/pan-tilt-gimbal-tft-display.service"], expected_previous_hash)
+    before = _preflight_snapshot(expected_previous_unit_hash, expected_previous_hash)
     if not all(before["checks"].values()):
         raise DeployError("TFT preflight failed; no runtime files were changed")
     release_path = RELEASES_ROOT / rid
@@ -753,6 +772,8 @@ def remote_apply(
                 hashlib.sha256(PROGRAM_PATH.read_bytes()).hexdigest() == release_hash
                 and post_status.get("runtime_release", {}).get("artifact_sha256") == release_hash
             ),
+            "unit_matches_candidate": hashlib.sha256(UNIT_PATH.read_bytes()).hexdigest()
+            == hashes["deploy/pan-tilt-gimbal-tft-display.service"],
             "loaded_display_package_hash_matches": (
                 post_status.get("runtime_release", {}).get("package_artifact_sha256") == package_hash
                 and post_status.get("runtime_release", {}).get("expected_package_artifact_sha256") == package_hash
@@ -816,9 +837,10 @@ def remote_verify(
     rid: str,
     commit: str,
     expected_previous_hash: str,
+    expected_previous_unit_hash: str,
     hashes: dict[str, str],
 ) -> dict[str, Any]:
-    if release_identity(commit, hashes, expected_previous_hash) != rid:
+    if release_identity(commit, hashes, expected_previous_hash, expected_previous_unit_hash) != rid:
         raise DeployError("TFT verify identity mismatch")
     record = _load_record(rid)
     display_state = _status_snapshot()
@@ -840,6 +862,9 @@ def remote_verify(
             and environment.get("GIMBAL_RELEASE_ARTIFACT_SHA256") == hashes["tools/gimbal_tft_display.py"]
             and runtime.get("artifact_sha256") == hashes["tools/gimbal_tft_display.py"]
             == hashlib.sha256(PROGRAM_PATH.read_bytes()).hexdigest()
+        ),
+        "unit_matches_candidate": (
+            hashlib.sha256(UNIT_PATH.read_bytes()).hexdigest() == hashes["deploy/pan-tilt-gimbal-tft-display.service"]
         ),
         "loaded_display_package_hash_matches": (
             record.get("display_package_sha256") == runtime.get("package_artifact_sha256")
@@ -919,12 +944,17 @@ def _remote_command(args: argparse.Namespace) -> int:
                 payload = remote_rollback(args.release_id)
         else:
             hashes = _parse_artifacts(args.artifacts)
-            if release_identity(args.commit, hashes, args.expected_previous_hash) != args.release_id:
+            if release_identity(
+                args.commit,
+                hashes,
+                args.expected_previous_hash,
+                args.expected_previous_unit_hash,
+            ) != args.release_id:
                 raise DeployError("TFT remote request has a mismatched release id")
             if args.mode == "preflight":
                 payload = remote_preflight(
-                    hashes["deploy/pan-tilt-gimbal-tft-display.service"],
                     args.expected_previous_hash,
+                    args.expected_previous_unit_hash,
                 )
             elif args.mode == "apply":
                 if args.archive == "-":
@@ -934,11 +964,18 @@ def _remote_command(args: argparse.Namespace) -> int:
                         args.release_id,
                         args.commit,
                         args.expected_previous_hash,
+                        args.expected_previous_unit_hash,
                         hashes,
                         args.archive,
                     )
             else:
-                payload = remote_verify(args.release_id, args.commit, args.expected_previous_hash, hashes)
+                payload = remote_verify(
+                    args.release_id,
+                    args.commit,
+                    args.expected_previous_hash,
+                    args.expected_previous_unit_hash,
+                    hashes,
+                )
     except (DeployError, OSError, ValueError, KeyError, TypeError) as error:
         _output_json({"status": "error", "passed": False, "error": str(error)})
         return 2
@@ -954,6 +991,7 @@ def main(argv: list[str] | None = None) -> int:
         parser.add_argument("release_id")
         parser.add_argument("commit", nargs="?")
         parser.add_argument("expected_previous_hash", nargs="?")
+        parser.add_argument("expected_previous_unit_hash", nargs="?")
         parser.add_argument("archive", nargs="?", default="-")
         parser.add_argument("artifacts", nargs="*")
         return _remote_command(parser.parse_args(values))
@@ -962,11 +1000,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("release_id")
     parser.add_argument("commit", nargs="?")
     parser.add_argument("expected_previous_hash", nargs="?")
+    parser.add_argument("expected_previous_unit_hash", nargs="?")
     parser.add_argument("artifacts", nargs="*")
     args = parser.parse_args(values)
     try:
         if args.mode == "rollback":
-            if args.commit or args.expected_previous_hash or args.artifacts:
+            if args.commit or args.expected_previous_hash or args.expected_previous_unit_hash or args.artifacts:
                 raise DeployError("rollback takes only a release id")
             payload = _ssh_rollback(args.release_id)
         else:
@@ -974,14 +1013,34 @@ def main(argv: list[str] | None = None) -> int:
                 raise DeployError("TFT release operation requires a source commit")
             if not args.expected_previous_hash:
                 raise DeployError("TFT release operation requires the source-base renderer hash")
+            if not args.expected_previous_unit_hash:
+                raise DeployError("TFT release operation requires the source-base unit hash")
             hashes = _parse_artifacts(args.artifacts)
-            if release_identity(args.commit, hashes, args.expected_previous_hash) != args.release_id:
+            if release_identity(
+                args.commit,
+                hashes,
+                args.expected_previous_hash,
+                args.expected_previous_unit_hash,
+            ) != args.release_id:
                 raise DeployError("TFT release id does not match the committed artifacts")
             _assert_candidate_source(args.commit, hashes)
             if args.mode == "apply":
-                payload = _apply_local(args.release_id, args.commit, args.expected_previous_hash, hashes)
+                payload = _apply_local(
+                    args.release_id,
+                    args.commit,
+                    args.expected_previous_hash,
+                    args.expected_previous_unit_hash,
+                    hashes,
+                )
             else:
-                payload = _ssh_remote(args.mode, args.release_id, args.commit, args.expected_previous_hash, hashes)
+                payload = _ssh_remote(
+                    args.mode,
+                    args.release_id,
+                    args.commit,
+                    args.expected_previous_hash,
+                    args.expected_previous_unit_hash,
+                    hashes,
+                )
         _output_json(payload)
         return 0 if payload.get("passed", payload.get("status") in {"success", "rolled_back"}) else 1
     except DeployError as error:

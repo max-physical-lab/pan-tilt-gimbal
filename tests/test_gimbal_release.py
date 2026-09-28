@@ -138,7 +138,10 @@ def make_migration_git(*, dirty: set[str] | None = None) -> tuple[FakeGit, bytes
 def make_tft_status_git(*, dirty: set[str] | None = None) -> tuple[FakeGit, bytes]:
     repository = Path(__file__).parents[1]
     files = {path: ("100644", (repository / path).read_bytes()) for path in release.TFT_STATUS_ARTIFACTS}
-    base_files = {"tools/gimbal_tft_display.py": ("100644", b"previous committed TFT renderer\n")}
+    base_files = {
+        "tools/gimbal_tft_display.py": ("100644", b"previous committed TFT renderer\n"),
+        "deploy/pan-tilt-gimbal-tft-display.service": ("100644", b"previous committed TFT unit\n"),
+    }
     changes = [("M", path) for path in release.TFT_STATUS_ARTIFACTS]
     adapter = files[release.TFT_STATUS_DEPLOYER][1]
     return FakeGit(files, changes, dirty=dirty, base_files=base_files), adapter
@@ -333,9 +336,14 @@ def test_tft_status_plan_pins_exact_files_and_preexisting_renderer_identity(
     assert component["apply_supported"] is True
     assert component["deployer"]["path"] == release.TFT_STATUS_DEPLOYER
     assert component["expected_current_renderer_sha256"] == hashlib.sha256(b"previous committed TFT renderer\n").hexdigest()
+    assert component["expected_current_unit_sha256"] == hashlib.sha256(b"previous committed TFT unit\n").hexdigest()
     assert [item["path"] for item in component["transfer_artifacts"]] == list(release.TFT_STATUS_ARTIFACTS)
     assert component["services"] == [release._service("pan-tilt-gimbal-tft-display.service", "restart")]
-    assert release._release_id(component, manifest["commit"])
+    release_id = release._release_id(component, manifest["commit"])
+    assert release_id
+    altered_baseline = deepcopy(component)
+    altered_baseline["expected_current_unit_sha256"] = "f" * 64
+    assert release._release_id(altered_baseline, manifest["commit"]) != release_id
 
 
 def test_release_plan_accepts_worktree_directory_using_project_identity(tmp_path: Path) -> None:

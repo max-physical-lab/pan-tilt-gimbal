@@ -33,7 +33,7 @@ MIGRATION_DEPLOYER = "deploy/migrate-legacy-tft.sh"
 MIGRATION_LOCK = "/run/lock/pan-tilt-gimbal-tft-migration.lock"
 TAILNET_PANEL_DEPLOYER = "deploy/deploy-gimbal-tailnet-panel.sh"
 APPROVED_TAILNET_PANEL_DEPLOYER_SHA256 = "6702cbd1b2b50fbd312f69b7b1f1fbe2e3ecb894cae52f646d336a8878fac30a"
-APPROVED_TFT_STATUS_DEPLOYER_SHA256 = "6089ad0cdef11982091b6d4a81a89718d20d0dc827f262f3fe8ff12b0d38f122"
+APPROVED_TFT_STATUS_DEPLOYER_SHA256 = "160ac54e94b4650ca3ed7dcd54ff9c5c88561fd74c1ec3c533ac3aaa083a3665"
 IMU_OBSERVER_DEPLOYER = "deploy/deploy-gimbal-imu-observer-release.sh"
 APPROVED_IMU_OBSERVER_DEPLOYER_SHA256 = "99ad2e50e0ec53405f15bf5d0788a92d0c80c2ecdc7bf0693cf27994ecfbd7d2"
 IMU_OBSERVER_ARTIFACTS = (
@@ -182,7 +182,7 @@ TFT_STATUS_PREFLIGHT_CHECKS = frozenset(
         "backlight_service_active",
         "backlight_service_enabled",
         "tft_driver_and_framebuffer_ready",
-        "installed_unit_matches_candidate",
+        "installed_unit_matches_source_base",
         "installed_renderer_matches_source_base",
         "current_process_matches_installed_renderer",
         "current_screen_frame_is_fresh",
@@ -197,6 +197,7 @@ TFT_STATUS_RUNTIME_CHECKS = frozenset(
         "service_enabled",
         "process_release_matches",
         "loaded_renderer_hash_matches",
+        "unit_matches_candidate",
         "loaded_display_package_hash_matches",
         "status_release_matches",
         "frame_is_fresh_and_hashed",
@@ -1081,6 +1082,7 @@ def _component_supported(
     deployer: dict[str, Any] | None,
     firmware_hash: str | None,
     expected_current_renderer_sha256: str | None = None,
+    expected_current_unit_sha256: str | None = None,
 ) -> tuple[bool, list[str]]:
     spec = COMPONENTS[component_id]
     reasons: list[str] = []
@@ -1146,6 +1148,8 @@ def _component_supported(
             reasons.append("The TFT status release contains paths outside its reviewed runtime closure.")
         if expected_current_renderer_sha256 is None:
             reasons.append("The source-base renderer hash required for a safe in-place update is unavailable.")
+        if expected_current_unit_sha256 is None:
+            reasons.append("The source-base TFT unit hash required for a safe in-place update is unavailable.")
     return not reasons, reasons
 
 
@@ -1203,6 +1207,7 @@ def build_manifest(
         deployer_record: dict[str, Any] | None = None
         firmware_hash: str | None = None
         expected_current_renderer_sha256: str | None = None
+        expected_current_unit_sha256: str | None = None
         refusal_reasons: list[str] = []
 
         if component_id == "legacy-tft-migration":
@@ -1283,6 +1288,9 @@ def build_manifest(
             base_renderer = git.file_at(base, "tools/gimbal_tft_display.py")
             if base_renderer is not None:
                 expected_current_renderer_sha256 = hashlib.sha256(base_renderer[1]).hexdigest()
+            base_unit = git.file_at(base, "deploy/pan-tilt-gimbal-tft-display.service")
+            if base_unit is not None:
+                expected_current_unit_sha256 = hashlib.sha256(base_unit[1]).hexdigest()
 
         supported, refusal_reasons = _component_supported(
             component_id,
@@ -1295,6 +1303,7 @@ def build_manifest(
             deployer_record,
             firmware_hash,
             expected_current_renderer_sha256,
+            expected_current_unit_sha256,
         )
         service_actions = [dict(item) for item in spec["services"]]
         component_records.append(
@@ -1312,6 +1321,7 @@ def build_manifest(
                 ],
                 "deployer": deployer_record,
                 "expected_current_renderer_sha256": expected_current_renderer_sha256,
+                "expected_current_unit_sha256": expected_current_unit_sha256,
                 "transfer_artifacts": artifact_records
                 if component_id in {"legacy-tft-migration", "tailnet-panel", "imu-observer", "tft-status-deployer"}
                 else [],
@@ -1483,8 +1493,12 @@ def _release_id(component: dict[str, Any], commit: str) -> str:
         previous_hash = component.get("expected_current_renderer_sha256")
         if not isinstance(previous_hash, str) or not SHA256_RE.fullmatch(previous_hash):
             raise ReleaseError("TFT status manifest has no valid source-base renderer hash.")
+        previous_unit_hash = component.get("expected_current_unit_sha256")
+        if not isinstance(previous_unit_hash, str) or not SHA256_RE.fullmatch(previous_unit_hash):
+            raise ReleaseError("TFT status manifest has no valid source-base unit hash.")
         paths = TFT_STATUS_ARTIFACTS
         digest.update(f"expected_current_renderer_sha256={previous_hash}\n".encode())
+        digest.update(f"expected_current_unit_sha256={previous_unit_hash}\n".encode())
     else:
         raise ReleaseError("No release identity algorithm is registered for this component.")
     for path in paths:
@@ -2149,6 +2163,9 @@ def _run_tft_status_adapter(
     previous_hash = component.get("expected_current_renderer_sha256")
     if not isinstance(previous_hash, str) or not SHA256_RE.fullmatch(previous_hash):
         raise ReleaseError("TFT status manifest has no valid source-base renderer hash.")
+    previous_unit_hash = component.get("expected_current_unit_sha256")
+    if not isinstance(previous_unit_hash, str) or not SHA256_RE.fullmatch(previous_unit_hash):
+        raise ReleaseError("TFT status manifest has no valid source-base unit hash.")
     release_id = _release_id(component, commit)
     pairs = [f"{item['path']}={item['sha256']}" for item in component["transfer_artifacts"]]
     completed = subprocess.run(
@@ -2163,6 +2180,7 @@ def _run_tft_status_adapter(
             release_id,
             commit,
             previous_hash,
+            previous_unit_hash,
             *pairs,
         ],
         cwd=root,

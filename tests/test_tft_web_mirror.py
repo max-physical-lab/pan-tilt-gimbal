@@ -12,7 +12,7 @@ import threading
 import zlib
 from datetime import datetime, timedelta, timezone
 from http.server import ThreadingHTTPServer
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from urllib.error import HTTPError
 from urllib.request import urlopen
 
@@ -22,6 +22,7 @@ ROOT = Path(__file__).parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 from gimbal_panel import Handler  # noqa: E402
 from tools import gimbal_tft_status_deploy as deploy  # noqa: E402
+from tools import gimbal_release as release  # noqa: E402
 
 
 _SPEC = importlib.util.spec_from_file_location("gimbal_tft_display_mirror_test", ROOT / "tools" / "gimbal_tft_display.py")
@@ -97,6 +98,17 @@ def test_display_frame_is_published_atomically_with_digest_and_sequence(tmp_path
     assert not list(frame_path.parent.glob("*.tmp"))
 
 
+def test_mirror_caps_preview_work_at_four_hz_and_keeps_one_second_heartbeat() -> None:
+    should_publish = display.should_publish_display_mirror
+
+    assert should_publish(False, None, 1.0)
+    assert not should_publish(True, 1.0, 1.1)
+    assert not should_publish(True, 1.0, 1.24)
+    assert should_publish(True, 1.0, 1.25)
+    assert not should_publish(False, 1.25, 2.24)
+    assert should_publish(False, 1.25, 2.25)
+
+
 def test_panel_mirror_reads_only_fresh_matching_frame(tmp_path: Path) -> None:
     status_path, frame_path, expected = _write_pair(tmp_path)
 
@@ -129,7 +141,13 @@ def test_panel_mirror_rejects_png_dimensions_that_do_not_match_tft(tmp_path: Pat
 
 def _write_tft_archive(path: Path, files: dict[str, bytes]) -> dict[str, str]:
     with tarfile.open(path, "w") as archive:
-        for directory in sorted({Path(name).parts[0] for name in files}):
+        directories = {
+            str(parent)
+            for name in files
+            for parent in PurePosixPath(name).parents
+            if str(parent) != "."
+        }
+        for directory in sorted(directories):
             member = tarfile.TarInfo(f"{directory}/")
             member.type = tarfile.DIRTYPE
             member.mode = 0o755
@@ -144,12 +162,62 @@ def _write_tft_archive(path: Path, files: dict[str, bytes]) -> dict[str, str]:
 
 def test_tft_release_identity_and_artifact_allowlist_are_exact() -> None:
     hashes = {name: hashlib.sha256(name.encode()).hexdigest() for name in deploy.ARTIFACT_PATHS}
-    release_id = deploy.release_identity("a" * 40, hashes, "b" * 64)
+    release_id = deploy.release_identity("a" * 40, hashes, "b" * 64, "c" * 64)
 
-    assert release_id == deploy.release_identity("a" * 40, hashes, "b" * 64)
+    assert release_id == deploy.release_identity("a" * 40, hashes, "b" * 64, "c" * 64)
+    assert release_id != deploy.release_identity("a" * 40, hashes, "b" * 64, "d" * 64)
     assert deploy._parse_artifacts([f"{name}={hashes[name]}" for name in deploy.ARTIFACT_PATHS]) == hashes
     with pytest.raises(deploy.DeployError, match="exact reviewed file set"):
         deploy._parse_artifacts([f"{name}={hashes[name]}" for name in deploy.ARTIFACT_PATHS[:-1]])
+
+
+def test_tft_package_hash_covers_every_runtime_module() -> None:
+    hashes = {name: hashlib.sha256(name.encode()).hexdigest() for name in deploy.ARTIFACT_PATHS}
+
+    package_hash = deploy.display_package_sha256(hashes)
+
+    expected = hashlib.sha256("".join(
+        f"{path}={hashes[path]}\n" for path in deploy.DISPLAY_PACKAGE_ARTIFACTS
+    ).encode("ascii")).hexdigest()
+    assert package_hash == expected
+    assert set(deploy.DISPLAY_PACKAGE_ARTIFACTS).issubset(deploy.ARTIFACT_PATHS)
+    assert release.TFT_DISPLAY_PACKAGE_ARTIFACTS == deploy.DISPLAY_PACKAGE_ARTIFACTS
+
+
+def test_renderer_reports_the_same_package_hash_as_the_release_adapter() -> None:
+    root = ROOT
+    hashes = {
+        path: hashlib.sha256((root / path).read_bytes()).hexdigest()
+        for path in deploy.DISPLAY_PACKAGE_ARTIFACTS
+    }
+
+    identity = display.runtime_release_identity()
+
+    assert identity["package_artifact_sha256"] == deploy.display_package_sha256(hashes)
+
+
+def test_tft_dropin_accepts_legacy_and_pins_package_import_path(monkeypatch: pytest.MonkeyPatch) -> None:
+    rid = "a" * 64
+    entry_hash = "b" * 64
+    package_hash = "c" * 64
+    monkeypatch.setattr(deploy, "RELEASES_ROOT", Path("/opt/gimbal/releases"))
+    legacy = (
+        f"[Service]\nEnvironment=GIMBAL_RELEASE_ID={rid}\n"
+        f"Environment=GIMBAL_RELEASE_ARTIFACT_SHA256={entry_hash}\n"
+    ).encode("ascii")
+    current = (
+        f"[Service]\nEnvironment=GIMBAL_RELEASE_ID={rid}\n"
+        f"Environment=GIMBAL_RELEASE_ARTIFACT_SHA256={entry_hash}\n"
+        f"Environment=GIMBAL_RELEASE_PACKAGE_SHA256={package_hash}\n"
+        f"Environment=PYTHONPATH=/opt/gimbal/releases/{rid}/src\n"
+    ).encode("ascii")
+
+    assert deploy._dropin_identity(legacy) == (rid, entry_hash, None, None, True)
+    assert deploy._dropin_identity(current) == (
+        rid, entry_hash, package_hash, f"/opt/gimbal/releases/{rid}/src", True
+    )
+    assert not deploy._dropin_identity(current.replace(b"/src", b"/tmp"))[-1]
+    assert not deploy._dropin_identity(current.replace(package_hash.encode(), b"bad"))[-1]
 
 
 def test_tft_release_archive_is_staged_atomically(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -165,6 +233,8 @@ def test_tft_release_archive_is_staged_atomically(tmp_path: Path, monkeypatch: p
     assert extracted == files
     assert {name: (release_path / name).read_bytes() for name in files} == files
     assert not list(release_root.glob(".*"))
+    assert (release_path / "src").stat().st_mode & 0o777 == 0o755
+    assert (release_path / "src/gimbalctl/display").stat().st_mode & 0o777 == 0o755
 
 
 def test_tft_release_archive_accepts_the_named_ssh_upload_owner(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -192,6 +262,27 @@ def test_tft_release_archive_rejects_symlinks(tmp_path: Path, monkeypatch: pytes
 
     with pytest.raises(deploy.DeployError, match="safely readable"):
         deploy._extract_archive(str(archive_link), release_root / ("f" * 64), {})
+
+    assert not release_root.exists()
+
+
+def test_tft_release_archive_rejects_unapproved_directories(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    archive = tmp_path / "bundle.tar"
+    files = {name: f"source:{name}".encode() for name in deploy.ARTIFACT_PATHS}
+    _write_tft_archive(archive, files)
+    with tarfile.open(archive, "a") as bundle:
+        extra = tarfile.TarInfo("src/attacker/")
+        extra.type = tarfile.DIRTYPE
+        extra.mode = 0o755
+        bundle.addfile(extra)
+    release_root = tmp_path / "releases"
+    monkeypatch.setattr(deploy, "RELEASES_ROOT", release_root)
+
+    with pytest.raises(deploy.DeployError, match="unapproved or unsafe directory"):
+        deploy._extract_archive(
+            str(archive), release_root / ("a" * 64),
+            {name: hashlib.sha256(payload).hexdigest() for name, payload in files.items()},
+        )
 
     assert not release_root.exists()
 
@@ -250,6 +341,36 @@ def test_panel_serves_frame_with_cache_busting_and_runtime_headers(panel_server)
         assert response.headers["X-Display-Release-ID"] == "release-for-test"
         assert response.headers["ETag"] == f'"{hashlib.sha256(expected).hexdigest()}"'
         assert response.read() == expected
+
+
+def test_panel_returns_not_modified_for_a_matching_frame_etag(panel_server) -> None:
+    server, expected, _status_path = panel_server
+    connection = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=2)
+    connection.request("GET", "/api/display/frame")
+    first = connection.getresponse()
+    etag = first.getheader("ETag")
+    first.read()
+    assert first.status == 200
+    assert etag == f'"{hashlib.sha256(expected).hexdigest()}"'
+
+    connection.request("GET", "/api/display/frame", headers={"If-None-Match": etag})
+    unchanged = connection.getresponse()
+    try:
+        assert unchanged.status == 304
+        assert unchanged.getheader("ETag") == etag
+        assert unchanged.getheader("X-Display-Sequence") == "17"
+        assert unchanged.read() == b""
+    finally:
+        connection.close()
+
+
+def test_panel_mirror_is_truthfully_labeled_and_polled_four_times_per_second() -> None:
+    html = (ROOT / "web" / "gimbal_panel.html").read_text(encoding="utf-8")
+
+    assert "螢幕輸出預覽" in html
+    assert "顯示程式輸出（非面板回讀）" in html
+    assert "If-None-Match" in html
+    assert "setTimeout(refreshTftMirror, 250)" in html
 
 
 def test_panel_refuses_to_serve_stale_physical_screen_image(panel_server) -> None:
