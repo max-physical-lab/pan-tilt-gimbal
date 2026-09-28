@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -21,11 +22,24 @@ from gimbalctl.release_identity import runtime_release_identity  # noqa: E402
 
 HTML_PATH = ROOT / "web" / "gimbal_panel.html"
 HTML = HTML_PATH.read_bytes()
-RUNTIME_IDENTITY = runtime_release_identity(
-    Path(__file__),
-    component="local-panel",
-    loaded_artifacts={HTML_PATH: HTML},
-)
+RELEASE_IDENTITY_PATH = SOURCE_ROOT / "gimbalctl" / "release_identity.py"
+PACKAGE_INIT_PATH = SOURCE_ROOT / "gimbalctl" / "__init__.py"
+TAILNET_DEPLOYMENT_HELPER_PATH = ROOT / "tools" / "gimbal_tailnet_panel_deploy.py"
+
+
+def _runtime_identity(component: str) -> dict[str, object]:
+    artifacts = [RELEASE_IDENTITY_PATH, PACKAGE_INIT_PATH]
+    if component == "tailnet-panel":
+        artifacts.append(TAILNET_DEPLOYMENT_HELPER_PATH)
+    return runtime_release_identity(
+        Path(__file__),
+        component=component,
+        artifact_paths=artifacts,
+        loaded_artifacts={HTML_PATH: HTML},
+    )
+
+
+RUNTIME_IDENTITY = _runtime_identity("local-panel")
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -36,12 +50,15 @@ class Handler(BaseHTTPRequestHandler):
         return self.server.pi_url  # type: ignore[attr-defined]
 
     def do_GET(self) -> None:  # noqa: N802
+        if not self._request_allowed(mutation=False):
+            return
         path = urlsplit(self.path).path
         if path == "/" or path == "/index.html":
             self._bytes(HTTPStatus.OK, "text/html; charset=utf-8", HTML)
             return
         if path == "/api/diagnostics/local-release":
-            self._json(HTTPStatus.OK, {"status": "ok", "release": RUNTIME_IDENTITY})
+            identity = getattr(self.server, "runtime_identity", RUNTIME_IDENTITY)
+            self._json(HTTPStatus.OK, {"status": "ok", "release": identity})
             return
         if path.startswith("/api/fan/"):
             self._proxy("GET", self.server.fan_url)  # type: ignore[attr-defined]
@@ -55,6 +72,8 @@ class Handler(BaseHTTPRequestHandler):
         self._json(HTTPStatus.NOT_FOUND, {"status": "error", "message": "not found"})
 
     def do_POST(self) -> None:  # noqa: N802
+        if not self._request_allowed(mutation=True):
+            return
         path = urlsplit(self.path).path
         if path.startswith("/api/fan/"):
             self._proxy("POST", self.server.fan_url)  # type: ignore[attr-defined]
@@ -68,31 +87,64 @@ class Handler(BaseHTTPRequestHandler):
         self._json(HTTPStatus.NOT_FOUND, {"status": "error", "message": "not found"})
 
     def do_DELETE(self) -> None:  # noqa: N802
+        if not self._request_allowed(mutation=True):
+            return
         if urlsplit(self.path).path.startswith("/cam"):
             self._proxy("DELETE", self.server.camera_url)  # type: ignore[attr-defined]
             return
         self._json(HTTPStatus.NOT_FOUND, {"status": "error", "message": "not found"})
 
     def do_PATCH(self) -> None:  # noqa: N802
+        if not self._request_allowed(mutation=True):
+            return
         if urlsplit(self.path).path.startswith("/cam"):
             self._proxy("PATCH", self.server.camera_url)  # type: ignore[attr-defined]
             return
         self._json(HTTPStatus.NOT_FOUND, {"status": "error", "message": "not found"})
 
     def do_OPTIONS(self) -> None:  # noqa: N802
+        if not self._request_allowed(mutation=True):
+            return
         if urlsplit(self.path).path.startswith("/cam"):
             self.send_response(HTTPStatus.NO_CONTENT)
-            self.send_header("Access-Control-Allow-Origin", "*")
+            origin = self.headers.get("Origin")
+            allowed_origin = getattr(self.server, "expected_origin", None) or "*"
+            self.send_header("Access-Control-Allow-Origin", origin if allowed_origin == "*" and origin else allowed_origin)
             self.send_header("Access-Control-Allow-Methods", "GET,POST,PATCH,DELETE,OPTIONS")
             self.send_header("Access-Control-Allow-Headers", "Content-Type,Accept,Idempotency-Key")
             self.end_headers()
             return
         self._json(HTTPStatus.NOT_FOUND, {"status": "error", "message": "not found"})
 
+    def _request_allowed(self, *, mutation: bool) -> bool:
+        allowed_hosts = getattr(self.server, "allowed_hosts", None)
+        if allowed_hosts:
+            host = self.headers.get("Host", "").lower()
+            if host not in allowed_hosts:
+                self._json(HTTPStatus.MISDIRECTED_REQUEST, {"status": "error", "message": "invalid host"})
+                return False
+
+        origin = self.headers.get("Origin")
+        expected_origin = getattr(self.server, "expected_origin", None)
+        if origin and expected_origin and origin.rstrip("/") != expected_origin.rstrip("/"):
+            self._json(HTTPStatus.FORBIDDEN, {"status": "error", "message": "invalid origin"})
+            return False
+        if mutation and origin and not expected_origin:
+            # The local Oscar panel has no fixed public origin. Its browser
+            # requests remain same-origin; reject accidental cross-origin writes.
+            host = self.headers.get("Host", "")
+            if origin not in {f"http://{host}", f"https://{host}"}:
+                self._json(HTTPStatus.FORBIDDEN, {"status": "error", "message": "cross-origin request denied"})
+                return False
+        return True
+
     def _proxy(self, method: str, base_url: str) -> None:
         parts = urlsplit(self.path)
         target = urlunsplit((urlsplit(base_url).scheme, urlsplit(base_url).netloc, parts.path, parts.query, ""))
         length = int(self.headers.get("Content-Length", "0"))
+        if length > 1_048_576:
+            self._json(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {"status": "error", "message": "request too large"})
+            return
         body = self.rfile.read(length) if length else None
         request_headers = {}
         for header in ("Content-Type", "Accept", "User-Agent", "If-None-Match", "Idempotency-Key"):
@@ -181,14 +233,20 @@ def main() -> int:
     parser.add_argument("--pi-url", default="http://100.99.30.38:8765")
     parser.add_argument("--fan-url", default="http://100.99.30.38:8766")
     parser.add_argument("--camera-url", default="http://100.99.30.38:8889")
+    parser.add_argument("--component", choices=("local-panel", "tailnet-panel"), default=os.environ.get("GIMBAL_PANEL_COMPONENT", "local-panel"))
+    parser.add_argument("--expected-origin", default=None)
+    parser.add_argument("--expected-host", action="append", default=[])
     args = parser.parse_args()
     server = ThreadingHTTPServer((args.host, args.port), Handler)
     server.pi_url = args.pi_url.rstrip("/")  # type: ignore[attr-defined]
     server.fan_url = args.fan_url.rstrip("/")  # type: ignore[attr-defined]
     server.camera_url = args.camera_url.rstrip("/")  # type: ignore[attr-defined]
+    server.expected_origin = args.expected_origin  # type: ignore[attr-defined]
+    server.allowed_hosts = {value.lower() for value in args.expected_host}  # type: ignore[attr-defined]
+    server.runtime_identity = _runtime_identity(args.component)  # type: ignore[attr-defined]
     print(
         f"gimbal panel: http://{args.host}:{args.port} -> {server.pi_url}; fan {server.fan_url}; camera {server.camera_url} "
-        f"runtime={json.dumps(RUNTIME_IDENTITY, sort_keys=True, separators=(',', ':'))}",
+        f"runtime={json.dumps(server.runtime_identity, sort_keys=True, separators=(',', ':'))}",
         flush=True,
     )
     try:

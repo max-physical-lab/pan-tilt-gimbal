@@ -1,0 +1,35 @@
+[Unit]
+Description=Pan-Tilt Gimbal tailnet operator panel
+After=network-online.target tailscaled.service pan-tilt-gimbal-api.service p900-fan-api.service
+Wants=network-online.target
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=chenliangyu
+WorkingDirectory=/opt/pan-tilt-gimbal-panel/current
+Environment=PYTHONUNBUFFERED=1
+EnvironmentFile=/opt/pan-tilt-gimbal-panel/current/release.env
+ExecStart=/usr/bin/python3 /opt/pan-tilt-gimbal-panel/current/tools/gimbal_panel.py --host 127.0.0.1 --port 8787 --pi-url http://100.99.30.38:8765 --fan-url http://100.99.30.38:8766 --camera-url http://100.99.30.38:8889 --component tailnet-panel --expected-origin https://lyra-monitor.tail8c391d.ts.net --expected-host lyra-monitor.tail8c391d.ts.net --expected-host lyra-monitor.tail8c391d.ts.net:443 --expected-host 127.0.0.1:8787 --expected-host localhost:8787
+Restart=on-failure
+RestartSec=2
+TimeoutStartSec=15
+TimeoutStopSec=5
+PrivateTmp=true
+PrivateDevices=true
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+ProtectClock=true
+RestrictSUIDSGID=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+UMask=0027
+
+[Install]
+WantedBy=multi-user.target

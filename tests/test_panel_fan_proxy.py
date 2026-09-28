@@ -11,7 +11,7 @@ from urllib.request import Request, urlopen
 
 sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
 
-from gimbal_panel import Handler as PanelHandler
+from gimbal_panel import Handler as PanelHandler, _runtime_identity
 
 
 class UpstreamHandler(BaseHTTPRequestHandler):
@@ -134,6 +134,20 @@ def test_panel_exposes_the_identity_loaded_by_its_current_process() -> None:
     assert identity["artifacts"][str((Path(__file__).parents[1] / "web" / "gimbal_panel.html").resolve())]
 
 
+def test_tailnet_runtime_identity_covers_the_exact_deployed_source_set() -> None:
+    identity = _runtime_identity("tailnet-panel")
+
+    assert identity["component"] == "tailnet-panel"
+    expected_paths = {
+        Path(__file__).parents[1] / "tools" / "gimbal_panel.py",
+        Path(__file__).parents[1] / "tools" / "gimbal_tailnet_panel_deploy.py",
+        Path(__file__).parents[1] / "src" / "gimbalctl" / "release_identity.py",
+        Path(__file__).parents[1] / "src" / "gimbalctl" / "__init__.py",
+        Path(__file__).parents[1] / "web" / "gimbal_panel.html",
+    }
+    assert set(identity["artifacts"]) == {str(path.resolve()) for path in expected_paths}
+
+
 def test_panel_marks_mutation_proxy_disconnect_as_unknown_and_returns_the_key() -> None:
     with running_server(PanelHandler) as panel:
         panel.pi_url = "http://127.0.0.1:1"  # closed port: no upstream can acknowledge the result
@@ -155,3 +169,72 @@ def test_panel_marks_mutation_proxy_disconnect_as_unknown_and_returns_the_key() 
 
     assert payload["outcome_unknown"] is True
     assert payload["request_id"] == "stop-unknown-key-01"
+
+
+def test_tailnet_panel_accepts_its_https_origin_and_rejects_cross_origin_mutations() -> None:
+    with running_server(UpstreamHandler, "motor") as motor, running_server(PanelHandler) as panel:
+        panel.pi_url = f"http://127.0.0.1:{motor.server_port}"  # type: ignore[attr-defined]
+        panel.expected_origin = "https://lyra-monitor.tail8c391d.ts.net"  # type: ignore[attr-defined]
+        panel.allowed_hosts = {  # type: ignore[attr-defined]
+            "lyra-monitor.tail8c391d.ts.net",
+            "lyra-monitor.tail8c391d.ts.net:443",
+            f"127.0.0.1:{panel.server_port}",
+        }
+        base_url = f"http://127.0.0.1:{panel.server_port}/api/motor/stop"
+        accepted = Request(
+            base_url,
+            data=b'{"node_id":1}',
+            headers={
+                "Host": "lyra-monitor.tail8c391d.ts.net",
+                "Origin": "https://lyra-monitor.tail8c391d.ts.net",
+                "Content-Type": "application/json",
+                "Idempotency-Key": "tailnet-stop-key-0001",
+            },
+            method="POST",
+        )
+        with urlopen(accepted, timeout=2) as response:
+            payload = json.load(response)
+        rejected = Request(
+            base_url,
+            data=b'{"node_id":1}',
+            headers={
+                "Host": "lyra-monitor.tail8c391d.ts.net",
+                "Origin": "https://attacker.example",
+                "Content-Type": "application/json",
+                "Idempotency-Key": "tailnet-stop-key-0002",
+            },
+            method="POST",
+        )
+        try:
+            urlopen(rejected, timeout=2)
+        except Exception as error:
+            from urllib.error import HTTPError
+
+            assert isinstance(error, HTTPError)
+            assert error.code == 403
+            rejection = json.load(error)
+        else:
+            raise AssertionError("cross-origin mutation was not rejected")
+
+    assert payload["upstream"] == "motor"
+    assert payload["idempotency_key"] == "tailnet-stop-key-0001"
+    assert rejection["message"] == "invalid origin"
+
+
+def test_tailnet_panel_rejects_unexpected_host_headers() -> None:
+    with running_server(PanelHandler) as panel:
+        panel.expected_origin = "https://lyra-monitor.tail8c391d.ts.net"  # type: ignore[attr-defined]
+        panel.allowed_hosts = {"lyra-monitor.tail8c391d.ts.net"}  # type: ignore[attr-defined]
+        request = Request(f"http://127.0.0.1:{panel.server_port}/", headers={"Host": "untrusted.example"})
+        try:
+            urlopen(request, timeout=2)
+        except Exception as error:
+            from urllib.error import HTTPError
+
+            assert isinstance(error, HTTPError)
+            assert error.code == 421
+            payload = json.load(error)
+        else:
+            raise AssertionError("unexpected Host header was not rejected")
+
+    assert payload["message"] == "invalid host"
