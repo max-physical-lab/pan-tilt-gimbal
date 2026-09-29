@@ -236,7 +236,19 @@ def test_load_average_format_stays_compact(value: float | None, expected: str) -
 
 @pytest.mark.parametrize(
     ("value", "unit", "expected"),
-    ((None, "%", "--"), (27.1, "%", "27%"), (45.2, "°C", "45°C"), (1_234.0, "°C", "1.2K°C"), (1e12, "%", "999M+%")),
+    (
+        (None, "%", "--"),
+        (27.1, "%", "27%"),
+        (45.2, "°C", "45°C"),
+        (1_234.0, "°C", "1.2K°C"),
+        (999_999.9, "°C", "1.0M°C"),
+        (-999_999.9, "°C", "-1.0M°C"),
+        (999_999_999.9, "°C", "999M+°C"),
+        (-1e12, "°C", "-999M+°C"),
+        (1e12, "%", "999M+%"),
+    ),
 )
 def test_host_metric_format_stays_inside_a_half_width_tile(value: float | None, unit: str, expected: str) -> None:
-    assert _compact_metric(value, unit) == expected
+    actual = _compact_metric(value, unit, max_chars=DEFAULT_LAYOUT.charts[0].width // 12)
+    assert actual == expected
+    assert len(actual) <= DEFAULT_LAYOUT.charts[0].width // 12

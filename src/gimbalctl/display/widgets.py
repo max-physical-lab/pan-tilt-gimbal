@@ -222,7 +222,11 @@ def draw_system_charts(canvas: Canvas, snapshot: dict[str, object], layout: Scre
     )
     for rect, (label, key, unit, low, high, current) in zip(layout.charts, specs, strict=True):
         canvas.text(rect.x, rect.y + 1, label, SECONDARY)
-        value = _compact_load(current) if key == "load_1m" else _compact_metric(current, unit)
+        value = (
+            _compact_load(current)
+            if key == "load_1m"
+            else _compact_metric(current, unit, max_chars=rect.width // 12)
+        )
         canvas.text(rect.x, rect.y + 10, value, FOREGROUND, scale=2)
         raw = histories.get(key)
         buckets = tuple(
@@ -306,7 +310,7 @@ def _compact_load(value: float | None) -> str:
     return f"{sign}999M+"
 
 
-def _compact_metric(value: float | None, unit: str) -> str:
+def _compact_metric(value: float | None, unit: str, *, max_chars: int = 9) -> str:
     """Bound abnormal host values to a metric tile without hiding saturation."""
     if value is None:
         return "--"
@@ -314,8 +318,12 @@ def _compact_metric(value: float | None, unit: str) -> str:
     if magnitude < 1_000:
         return f"{value:.0f}{unit}"
     sign = "-" if value < 0 else ""
-    if magnitude < 1_000_000:
-        return f"{sign}{magnitude / 1_000:.1f}K{unit}"
-    if magnitude < 1_000_000_000:
-        return f"{sign}{magnitude / 1_000_000:.1f}M{unit}"
-    return f"{sign}999M+{unit}"
+    for divisor, suffix in ((1_000, "K"), (1_000_000, "M")):
+        scaled = magnitude / divisor
+        # Advance the unit when rounding would display 1000.0 of the old unit.
+        if scaled < 1_000 and round(scaled, 1) < 1_000:
+            compact = f"{sign}{scaled:.1f}{suffix}{unit}"
+            if len(compact) <= max_chars:
+                return compact
+    saturated = f"{sign}999M+{unit}"
+    return saturated if len(saturated) <= max_chars else "!"
