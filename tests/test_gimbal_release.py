@@ -806,6 +806,34 @@ def test_tailnet_panel_apply_requires_full_runtime_receipt_and_creates_rollback_
     assert rolled_back["receipt"]["status"] == "rolled_back"
 
 
+@pytest.mark.parametrize(
+    ("reported_rollback_support", "expected_rollback_support"),
+    [(None, None), (False, False), (True, True)],
+)
+def test_tailnet_panel_verify_preserves_rollback_support_evidence(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    reported_rollback_support: bool | None,
+    expected_rollback_support: bool | None,
+) -> None:
+    root = tmp_path / release.REPOSITORY_NAME
+    root.mkdir()
+    git, deployer = make_tailnet_panel_git()
+    monkeypatch.setattr(release, "APPROVED_TAILNET_PANEL_DEPLOYER_SHA256", hashlib.sha256(deployer).hexdigest())
+    manifest = release.build_manifest(root, "base", git=git, created_at_utc="2026-09-28T00:00:00Z")
+    remote_result: dict[str, object] = {"passed": True, "checks": {}, "process": {}}
+    if reported_rollback_support is not None:
+        remote_result["rollback_supported"] = reported_rollback_support
+
+    with (
+        patch.object(release, "GitRepository", return_value=git),
+        patch.object(release, "_run_tailnet_panel_adapter", return_value=remote_result),
+    ):
+        result = release.verify_release(root, manifest)
+
+    assert result["components"][0]["rollback_supported"] is expected_rollback_support
+
+
 def test_apply_cli_accepts_component_result_without_legacy_deployer_stdout(tmp_path: Path) -> None:
     receipt = {"status": "success", "component_ids": ["tailnet-panel"]}
     with (

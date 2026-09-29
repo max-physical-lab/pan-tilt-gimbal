@@ -2662,6 +2662,7 @@ def verify_release(root: Path, manifest: dict[str, Any], *, preflight: bool = Fa
             }
         elif component["id"] == "tailnet-panel":
             remote = _run_tailnet_panel_adapter(root, "verify", component, manifest["commit"])
+            remote_rollback_supported = remote.get("rollback_supported")
             report = {
                 "id": component["id"],
                 "host": component["host"],
@@ -2671,7 +2672,7 @@ def verify_release(root: Path, manifest: dict[str, Any], *, preflight: bool = Fa
                 "checks": remote.get("checks", {}),
                 "running_release_identity": remote.get("process", {}),
                 "tailnet_url": remote.get("tailnet_url"),
-                "rollback_supported": remote.get("rollback_supported") is True,
+                "rollback_supported": remote_rollback_supported if type(remote_rollback_supported) is bool else None,
             }
         elif component["id"] == "imu-observer":
             remote = _run_imu_observer_adapter(root, "verify", component, manifest["commit"])
