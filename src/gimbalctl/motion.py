@@ -162,6 +162,11 @@ class _SCurveSegment:
     elapsed: float = 0.0
 
     def sample(self, elapsed: float) -> tuple[float, float, float, float]:
+        if self.duration <= 0.0 or elapsed >= self.duration:
+            # Summing phase durations can differ from the total by a few ULPs.
+            # Clamp the exact endpoint so the terminal jerk cannot remain at
+            # the last phase value and prevent encoder-feedback settling.
+            return self.target_position_deg, 0.0, 0.0, 0.0
         t = min(self.duration, max(0.0, elapsed))
         position = self.start_position_deg
         velocity = 0.0

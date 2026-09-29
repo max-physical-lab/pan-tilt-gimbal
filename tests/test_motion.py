@@ -120,6 +120,38 @@ def test_long_rest_to_rest_s_curve_uses_velocity_limit_without_polynomial_slowdo
     assert reference.trajectory_duration_seconds == pytest.approx(24.3333333333)
 
 
+def test_rest_to_rest_s_curve_phase_rounding_finishes_with_zero_jerk() -> None:
+    trajectory_limits = limits(
+        max_velocity_dps=15.0,
+        max_acceleration_dps2=20.0,
+        max_jerk_dps3=80.0,
+        minimum_angle_deg=-60.0,
+        maximum_angle_deg=60.0,
+    )
+    dt = 0.01
+    planner = JerkLimitedAxisPlanner(trajectory_limits, initial_position_deg=30.8)
+    planner.apply(
+        MotionIntent(1, 1, "manual", MotionMode.ANGLE, 39.2, 1.0),
+        received_at=0.0,
+    )
+    segment = planner._segment
+    assert segment is not None
+    sample_count = math.ceil(segment.duration / dt) + 2
+
+    references = [
+        planner.step(dt, now=(index + 1) * dt)
+        for index in range(sample_count)
+    ]
+    endpoint = next(
+        sample for sample in references if sample.trajectory_remaining_seconds == 0.0
+    )
+
+    assert endpoint.position_deg == pytest.approx(39.2)
+    assert endpoint.velocity_dps == 0.0
+    assert endpoint.acceleration_dps2 == 0.0
+    assert endpoint.jerk_dps3 == 0.0
+
+
 def test_s_curve_phase_boundaries_keep_position_velocity_and_acceleration_continuous() -> None:
     planner = JerkLimitedAxisPlanner(
         limits(

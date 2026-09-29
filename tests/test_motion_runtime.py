@@ -128,6 +128,45 @@ def test_target_path_is_jerk_limited_and_requires_encoder_confirmation() -> None
     assert released["mode"] == "speed"
 
 
+def test_short_pan_s_curve_after_long_move_reaches_encoder_settling() -> None:
+    runtime = PlannedMotionRuntime()
+    runtime.capture_reference(
+        1,
+        coordinate_counts=100_000,
+        speed_rpm=0,
+        minimum_angle_deg=-60,
+        maximum_angle_deg=60,
+        now=0.0,
+    )
+
+    def complete_move(target_deg: float, now: float) -> float:
+        runtime.set_target(1, target_deg, now=now)
+        setpoint = None
+        for index in range(5_000):
+            now += POSITION_UPDATE_PERIOD_SECONDS
+            setpoints = runtime.step(POSITION_UPDATE_PERIOD_SECONDS, now=now)
+            if setpoints:
+                setpoint = setpoints[-1]
+            if runtime.state_for_axis(1) == "settling":
+                break
+        assert runtime.state_for_axis(1) == "settling"
+        assert setpoint is not None
+        for index in range(3):
+            state = runtime.update_feedback(
+                1,
+                coordinate_counts=setpoint.target_coordinate_counts,
+                speed_rpm=0,
+                now=now + 0.1 * (index + 1),
+            )
+        assert state["state"] == "settled"
+        return now + 0.3
+
+    now = complete_move(30.8, 0.0)
+    now = complete_move(39.2, now)
+
+    assert runtime.state_for_axis(1) == "settled"
+
+
 def test_encoder_feedback_window_waits_until_all_axis_trajectories_finish() -> None:
     runtime = PlannedMotionRuntime()
     runtime.capture_reference(
