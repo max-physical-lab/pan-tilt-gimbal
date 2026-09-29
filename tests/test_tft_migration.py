@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import ast
+import json
 import re
 import subprocess
+import sys
 from pathlib import Path
 
 
@@ -12,6 +14,67 @@ MIGRATION = REPO_ROOT / "deploy" / "migrate-legacy-tft.sh"
 
 def test_legacy_tft_migration_script_parses_without_running_hardware() -> None:
     subprocess.run(["bash", "-n", str(MIGRATION)], check=True)
+
+
+def test_rollback_receipt_reader_accepts_both_supported_schemas(tmp_path: Path) -> None:
+    script = MIGRATION.read_text(encoding="utf-8")
+    blocks = re.findall(r"<<'PY'\n(.*?)^[ \t]*PY[ \t]*$", script, flags=re.MULTILINE | re.DOTALL)
+    validator = next(block for block in blocks if "legacy_fields = (" in block)
+    release_id = "a" * 64
+    backup_root = tmp_path / "backups"
+    backup = backup_root / f"20260928T010203Z-{release_id[:12]}"
+    backup.mkdir(parents=True)
+    receipt_path = tmp_path / "receipt.json"
+    receipt = {
+        "release_id": release_id,
+        "migration_state": "runtime_verified",
+        "runtime_verified": True,
+        "reboot_performed": False,
+        "backup_dir": str(backup),
+        "boot_config_runtime_sha256": "1" * 64,
+        "boot_config_before_sha256": "2" * 64,
+        "cmdline_runtime_sha256": "3" * 64,
+        "cmdline_before_sha256": "4" * 64,
+        "gpio17_before": "GPIO17=lo",
+        "release_dropin_sha256": "5" * 64,
+        "display_sha256": "6" * 64,
+        "display_unit_sha256": "7" * 64,
+        "backlight_sha256": "8" * 64,
+        "backlight_unit_sha256": "9" * 64,
+        "firmware_sha256": "a" * 64,
+        "boot_overlay_sha256": "b" * 64,
+    }
+
+    def validate(value: dict) -> list[str]:
+        receipt_path.write_text(json.dumps(value), encoding="utf-8")
+        result = subprocess.run(
+            [sys.executable, "-c", validator, str(receipt_path), release_id, str(backup_root)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert result.returncode == 0, result.stderr
+        return result.stdout.splitlines()
+
+    assert len(validate(receipt)) == 14
+    version_two = {
+        **receipt,
+        "framebuffer_console_binding_before": "1",
+        "framebuffer_console_backup_sha256": "c" * 64,
+        "framebuffer_console_path": "/sys/class/vtconsole/vtcon1",
+        "framebuffer_console_binding_after": "0",
+    }
+    assert len(validate(version_two)) == 18
+
+    partial = {**receipt, "framebuffer_console_binding_after": "0"}
+    receipt_path.write_text(json.dumps(partial), encoding="utf-8")
+    result = subprocess.run(
+        [sys.executable, "-c", validator, str(receipt_path), release_id, str(backup_root)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode != 0
 
 
 def test_embedded_python_blocks_in_migration_script_parse() -> None:

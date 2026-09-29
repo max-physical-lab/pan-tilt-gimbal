@@ -445,8 +445,12 @@ def test_tft_migration_and_renderer_releases_share_one_target_transaction_lock()
     lock = release.TFT_OPERATION_LOCK
 
     assert str(gimbal_tft_status_deploy.LOCK_PATH) == lock
-    assert f"exec 9>{lock}" in script
+    assert "exec 9>>\"$operation_lock\"" in script
+    assert "exec 9>>\"$lock\"" in script
     assert f"lock={lock}" in script
+    assert "def lock_is_clear():" in release._remote_script().decode()
+    assert "stat.S_IMODE(lock_stat.st_mode) != 0o660" in release._remote_script().decode()
+    assert "pwd.getpwnam(\"chenliangyu\").pw_gid" in release._remote_script().decode()
     assert "pan-tilt-gimbal-tft-migration.lock" not in script
 
 
@@ -1024,7 +1028,10 @@ def test_tft_rollback_support_requires_every_real_backup_snapshot():
         "cmdline_before_sha256": "2" * 64,
         "boot_config_runtime_sha256": "3" * 64,
         "cmdline_runtime_sha256": "4" * 64,
+        "framebuffer_console_binding_before": "1",
         "framebuffer_console_backup_sha256": "5" * 64,
+        "framebuffer_console_path": "/sys/class/vtconsole/vtcon1",
+        "framebuffer_console_binding_after": "0",
     }
     files = {
         "config.txt": "1" * 64,
@@ -1054,6 +1061,33 @@ def test_tft_rollback_support_requires_every_real_backup_snapshot():
     assert verified["passed"] is True
     assert len(verified["checks"]) == 12
     assert verified["backup_dir"] == backup
+
+    legacy_receipt = {
+        key: value for key, value in receipt.items() if not key.startswith("framebuffer_console_")
+    }
+    legacy_files = {name: digest for name, digest in files.items() if name != "framebuffer-console.txt"}
+
+    def inspect_legacy(path: Path, include_hash: bool):
+        if str(path) == backup:
+            return {"kind": "directory"}
+        digest = legacy_files.get(path.name)
+        if digest is None or not include_hash:
+            return {"kind": "missing"}
+        return {"kind": "file", "nlink": 1, "sha256": digest}
+
+    legacy_verified = release._migration_backup_status(
+        backup, legacy_receipt, release_id, inspect_legacy, backup_root=backup_root
+    )
+    assert legacy_verified["passed"] is True
+    assert len(legacy_verified["checks"]) == 11
+    assert "framebuffer-console.txt" not in legacy_verified["checks"]
+
+    partial_receipt = {**legacy_receipt, "framebuffer_console_binding_after": "0"}
+    partial = release._migration_backup_status(
+        backup, partial_receipt, release_id, inspect_legacy, backup_root=backup_root
+    )
+    assert partial["passed"] is False
+    assert partial["checks"]["framebuffer_console_receipt_schema"] is False
 
     del files["p900-st7789.bin"]
     missing_snapshot = release._migration_backup_status(
@@ -1158,7 +1192,10 @@ def test_migration_backup_inspector_hashes_regular_file_and_rejects_links(tmp_pa
             "cmdline_before_sha256": "2" * 64,
             "boot_config_runtime_sha256": "3" * 64,
             "cmdline_runtime_sha256": "4" * 64,
+            "framebuffer_console_binding_before": "1",
             "framebuffer_console_backup_sha256": "5" * 64,
+            "framebuffer_console_path": "/sys/class/vtconsole/vtcon1",
+            "framebuffer_console_binding_after": "0",
         },
         release_id,
         inspect_backup,

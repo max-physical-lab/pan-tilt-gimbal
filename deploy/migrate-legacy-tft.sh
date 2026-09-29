@@ -51,6 +51,7 @@ display_unit=/etc/systemd/system/pan-tilt-gimbal-tft-display.service
 backlight_unit=/etc/systemd/system/pan-tilt-gimbal-tft-backlight.service
 release_dropin=/etc/systemd/system/pan-tilt-gimbal-tft-display.service.d/95-release.conf
 driver_link=/sys/bus/spi/devices/spi0.0/driver
+operation_lock=/run/lock/pan-tilt-gimbal-tft-operation.lock
 status=/run/pan-tilt-gimbal-tft-display/status.json
 legacy_status=/run/p900-tft-display/status.json
 gpio17_before=''
@@ -72,6 +73,30 @@ mutating=0
 recovery_failed=0
 framebuffer_console_path=''
 framebuffer_console_binding_before=''
+
+prepare_operation_lock() {
+  sudo -n /usr/bin/python3 - "$operation_lock" <<'PY'
+import os
+import pwd
+import stat
+import sys
+
+path = "/run/lock/pan-tilt-gimbal-tft-operation.lock"
+assert sys.argv[1] == path
+operator_gid = pwd.getpwnam("chenliangyu").pw_gid
+flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+descriptor = os.open(path, flags, 0o660)
+try:
+    info = os.fstat(descriptor)
+    assert stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+    os.fchown(descriptor, 0, operator_gid)
+    os.fchmod(descriptor, 0o660)
+    info = os.fstat(descriptor)
+    assert info.st_uid == 0 and info.st_gid == operator_gid and stat.S_IMODE(info.st_mode) == 0o660
+finally:
+    os.close(descriptor)
+PY
+}
 
 write_receipt_state() {
   sudo -n /usr/bin/python3 - "$receipt" "$release_id" "$1" "$2" "${3:-}" <<'PY'
@@ -282,8 +307,8 @@ assert payload.get("runtime_verified") is (receipt_state == "runtime_verified")
 backup = Path(payload.get("backup_dir", ""))
 assert backup.parent == root and not backup.is_symlink() and backup.is_dir()
 assert re.fullmatch(r"[0-9]{8}T[0-9]{6}Z-[0-9a-f]{12}", backup.name)
-fields = (
-    backup,
+legacy_fields = (
+    str(backup),
     payload.get("boot_config_runtime_sha256"),
     payload.get("boot_config_before_sha256"),
     payload.get("cmdline_runtime_sha256"),
@@ -297,28 +322,38 @@ fields = (
     payload.get("firmware_sha256"),
     payload.get("boot_overlay_sha256"),
     payload.get("migration_state"),
-    payload.get("framebuffer_console_binding_before"),
-    payload.get("framebuffer_console_backup_sha256"),
-    payload.get("framebuffer_console_path"),
-    payload.get("framebuffer_console_binding_after"),
 )
-assert all(isinstance(value, str) and value for value in fields)
+console_keys = (
+    "framebuffer_console_binding_before",
+    "framebuffer_console_backup_sha256",
+    "framebuffer_console_path",
+    "framebuffer_console_binding_after",
+)
+console_values = tuple(payload.get(key) for key in console_keys)
+if all(key not in payload for key in console_keys):
+    fields = legacy_fields
+elif all(key in payload for key in console_keys):
+    fields = legacy_fields + console_values
+else:
+    raise AssertionError("migration receipt has an incomplete framebuffer-console extension")
+assert all(isinstance(value, str) and value for value in fields), f"invalid migration receipt fields: {fields!r}"
 assert (fields[13] == "runtime_verified" and payload.get("runtime_verified") is True) or (
     fields[13] == "rolled_back" and payload.get("runtime_verified") is False
 )
-assert fields[14] in {"0", "1"}
-assert re.fullmatch(r"/sys/class/vtconsole/vtcon[0-9]+", fields[16])
-assert fields[17] in {"0", "1"}
-assert (fields[17] == "0" and fields[13] == "runtime_verified") or (
-    fields[17] == fields[14] and fields[13] == "rolled_back"
-)
-for value in fields[1:5] + fields[6:13] + fields[15:16]:
+if len(fields) == 18:
+    assert fields[14] in {"0", "1"}
+    assert re.fullmatch(r"/sys/class/vtconsole/vtcon[0-9]+", fields[16])
+    assert fields[17] in {"0", "1"}
+    assert (fields[17] == "0" and fields[13] == "runtime_verified") or (
+        fields[17] == fields[14] and fields[13] == "rolled_back"
+    )
+for value in fields[1:5] + fields[6:13] + (fields[15:16] if len(fields) == 18 else ()):
     assert re.fullmatch(r"[0-9a-f]{64}", value)
 assert payload.get("reboot_performed") is False
 print("\n".join(str(value) for value in fields))
 PY
 )
-[[ ${#fields[@]} -eq 18 ]]
+[[ ${#fields[@]} -eq 14 || ${#fields[@]} -eq 18 ]]
 backup_dir=${fields[0]}
 runtime_config_hash=${fields[1]}
 prior_config_hash=${fields[2]}
@@ -333,29 +368,40 @@ backlight_unit_hash=${fields[10]}
 firmware_hash=${fields[11]}
 config_hash=${fields[12]}
 receipt_state=${fields[13]}
-framebuffer_console_binding_before=${fields[14]}
-framebuffer_console_backup_hash=${fields[15]}
-framebuffer_console_path=${fields[16]}
-framebuffer_console_binding_after=${fields[17]}
+migration_receipt_schema=legacy
+if [[ ${#fields[@]} -eq 18 ]]; then
+  migration_receipt_schema=framebuffer-console-v2
+  framebuffer_console_binding_before=${fields[14]}
+  framebuffer_console_backup_hash=${fields[15]}
+  framebuffer_console_path=${fields[16]}
+  framebuffer_console_binding_after=${fields[17]}
+fi
 
-exec 9>/run/lock/pan-tilt-gimbal-tft-operation.lock
+prepare_operation_lock
+exec 9>>"$operation_lock"
 flock -n 9 || { echo 'Another TFT operation owns the release lock.' >&2; exit 3; }
 test "$(hostname -s)" = Lyra
 test "$(sudo -n sha256sum "$backup_dir/config.txt" | awk '{print $1}')" = "$prior_config_hash"
 test "$(sudo -n sha256sum "$backup_dir/cmdline.txt" | awk '{print $1}')" = "$cmdline_prior_hash"
-framebuffer_console_state_now="$(get_framebuffer_console_state)"
-[[ "$framebuffer_console_state_now" == "$framebuffer_console_path $framebuffer_console_binding_after" ]] || {
-  echo 'Framebuffer-console state differs from the migration receipt; refusing rollback.' >&2
-  exit 1
-}
-for item in \
+if [[ "$migration_receipt_schema" == framebuffer-console-v2 ]]; then
+  framebuffer_console_state_now="$(get_framebuffer_console_state)"
+  [[ "$framebuffer_console_state_now" == "$framebuffer_console_path $framebuffer_console_binding_after" ]] || {
+    echo 'Framebuffer-console state differs from the migration receipt; refusing rollback.' >&2
+    exit 1
+  }
+fi
+backup_items=(
   "$backup_dir/p900-tft-display:b2a80f23fc1aa97d7ab1a772fbf87bffe4813aab84a2b34b0b4e7cb1d1bf3a6a" \
   "$backup_dir/p900-tft-backlight-on:e4f6d43851c2be9982b401c8d92f3856de72dde165ff693da79dad535c1c63b1" \
   "$backup_dir/p900-tft-display.service:05933c82c2c075b01d39040e5a69b3bbf8bbcfc676b8e6e7d29ebb6fcbd2cb7d" \
   "$backup_dir/p900-tft-backlight.service:e9d421a5aa4d89bf623dea4d25df1f453ed3eb22dabc35979accf1c734219a4b" \
   "$backup_dir/p900-st7789.bin:faf4ba533f3ca481ee95e20e7074a0724399d662948191cc1815f044fb0b5255" \
-  "$backup_dir/p900-st7789.txt:4489e646e7d6d4df9fb0d57176d052c2bb1513d1356f2063e2d5bd7f52ae7052" \
-  "$backup_dir/framebuffer-console.txt:$framebuffer_console_backup_hash"; do
+  "$backup_dir/p900-st7789.txt:4489e646e7d6d4df9fb0d57176d052c2bb1513d1356f2063e2d5bd7f52ae7052"
+)
+if [[ "$migration_receipt_schema" == framebuffer-console-v2 ]]; then
+  backup_items+=("$backup_dir/framebuffer-console.txt:$framebuffer_console_backup_hash")
+fi
+for item in "${backup_items[@]}"; do
   file=${item%%:*}; expected=${item#*:}
   test "$(sudo -n sha256sum "$file" | awk '{print $1}')" = "$expected"
 done
@@ -375,7 +421,9 @@ if [[ "$receipt_state" == rolled_back ]]; then
   test "$(systemctl is-enabled pan-tilt-gimbal-tft-backlight.service || true)" = disabled
   runtime_panel_bound
   test "$(sudo -n cat /sys/bus/spi/devices/spi0.0/uevent)" = "$runtime_panel_before"
-  [[ "$(get_framebuffer_console_state)" == "$framebuffer_console_path $framebuffer_console_binding_before" ]]
+  if [[ "$migration_receipt_schema" == framebuffer-console-v2 ]]; then
+    [[ "$(get_framebuffer_console_state)" == "$framebuffer_console_path $framebuffer_console_binding_before" ]]
+  fi
   sudo -n /usr/bin/python3 - "$legacy_status" <<'PY'
 import json
 import sys
@@ -386,7 +434,9 @@ display = payload.get("display", {})
 assert display.get("state") == "rendered"
 assert isinstance(display.get("render_count"), int) and display["render_count"] >= 1
 PY
-  set_framebuffer_console_binding "$framebuffer_console_binding_before"
+  if [[ "$migration_receipt_schema" == framebuffer-console-v2 ]]; then
+    set_framebuffer_console_binding "$framebuffer_console_binding_before"
+  fi
   write_receipt_state rolled_back false "$framebuffer_console_binding_before"
   printf 'TFT_MIGRATION_ROLLED_BACK release_id=%s old_renderer=active runtime_panel=unchanged reboot_performed=no\n' "$release_id"
   exit 0
@@ -457,9 +507,11 @@ restore_file_atomic "$backup_dir/config.txt" "$boot_config"
 test "$(sudo -n sha256sum "$boot_config" | awk '{print $1}')" = "$prior_config_hash"
 restore_file_atomic "$backup_dir/cmdline.txt" "$cmdline"
 test "$(sudo -n sha256sum "$cmdline" | awk '{print $1}')" = "$cmdline_prior_hash"
-set_framebuffer_console_binding "$framebuffer_console_binding_before"
-[[ "$(get_framebuffer_console_state)" == \
-  "$framebuffer_console_path $framebuffer_console_binding_before" ]]
+if [[ "$migration_receipt_schema" == framebuffer-console-v2 ]]; then
+  set_framebuffer_console_binding "$framebuffer_console_binding_before"
+  [[ "$(get_framebuffer_console_state)" == \
+    "$framebuffer_console_path $framebuffer_console_binding_before" ]]
+fi
 sudo -n systemctl daemon-reload >/dev/null
 sudo -n systemctl enable p900-tft-display.service p900-tft-backlight.service >/dev/null
 # The legacy status file is volatile, generated telemetry. Removing a stale
@@ -627,7 +679,28 @@ release_id=${13}
 source_commit=${14}
 
 lock=/run/lock/pan-tilt-gimbal-tft-operation.lock
-exec 9>"$lock"
+sudo -n /usr/bin/python3 - "$lock" <<'PY'
+import os
+import pwd
+import stat
+import sys
+
+path = "/run/lock/pan-tilt-gimbal-tft-operation.lock"
+assert sys.argv[1] == path
+operator_gid = pwd.getpwnam("chenliangyu").pw_gid
+flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+descriptor = os.open(path, flags, 0o660)
+try:
+    info = os.fstat(descriptor)
+    assert stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+    os.fchown(descriptor, 0, operator_gid)
+    os.fchmod(descriptor, 0o660)
+    info = os.fstat(descriptor)
+    assert info.st_uid == 0 and info.st_gid == operator_gid and stat.S_IMODE(info.st_mode) == 0o660
+finally:
+    os.close(descriptor)
+PY
+exec 9>>"$lock"
 flock -n 9 || { echo 'Another TFT migration owns the release lock' >&2; exit 3; }
 backup_root=/var/backups/pan-tilt-gimbal-tft-migrations
 backup_dir="$backup_root/$(date -u +%Y%m%dT%H%M%SZ)-${release_id:0:12}"

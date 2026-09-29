@@ -91,10 +91,38 @@ class DeployError(RuntimeError):
     """A fail-closed TFT release operation error."""
 
 
+def _prepare_operation_lock_file(path: Path, *, owner_uid: int, operator_gid: int) -> int:
+    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+    descriptor = os.open(path, flags, 0o660)
+    try:
+        info = os.fstat(descriptor)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise DeployError("TFT shared operation lock is not a safe regular file")
+        os.fchown(descriptor, owner_uid, operator_gid)
+        os.fchmod(descriptor, 0o660)
+        info = os.fstat(descriptor)
+        if (
+            info.st_uid != owner_uid
+            or info.st_gid != operator_gid
+            or stat.S_IMODE(info.st_mode) != 0o660
+        ):
+            raise DeployError("TFT shared operation lock permissions could not be normalized")
+        return descriptor
+    except BaseException:
+        os.close(descriptor)
+        raise
+
+
 @contextmanager
 def _release_lock() -> Iterator[None]:
+    if os.geteuid() != 0:
+        raise DeployError("TFT release adapter must run as root to prepare the shared lock")
     LOCK_PATH.parent.mkdir(parents=True, exist_ok=True)
-    descriptor = os.open(LOCK_PATH, os.O_CREAT | os.O_RDWR | getattr(os, "O_CLOEXEC", 0), 0o600)
+    try:
+        operator_gid = pwd.getpwnam(TARGET.partition("@")[0]).pw_gid
+    except KeyError as error:
+        raise DeployError("TFT release operator account is missing") from error
+    descriptor = _prepare_operation_lock_file(LOCK_PATH, owner_uid=0, operator_gid=operator_gid)
     try:
         try:
             fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)

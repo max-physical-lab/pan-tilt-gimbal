@@ -26,14 +26,14 @@ MANIFEST_SCHEMA = "pan-tilt-gimbal.release-manifest.v1"
 PREFLIGHT_SCHEMA = "pan-tilt-gimbal.release-preflight.v1"
 RECEIPT_SCHEMA = "pan-tilt-gimbal.release-receipt.v1"
 APPROVED_MIGRATION_COMMIT = "0da4b072d5a98b4a03a8f68528c6bd3863cfd8a7"
-APPROVED_MIGRATION_DEPLOYER_SHA256 = "a0982b9926b1675035434c0b8923afadfca6b41881f5ec7cae3bae0091f5d603"
+APPROVED_MIGRATION_DEPLOYER_SHA256 = "5ec27399de71919f8c0c9b53311f8801830aa182c5b5c7b1d8e471244beae009"
 LYRA_HOST = "Lyra"
 LYRA_TARGET = "chenliangyu@100.99.30.38"
 MIGRATION_DEPLOYER = "deploy/migrate-legacy-tft.sh"
 TFT_OPERATION_LOCK = "/run/lock/pan-tilt-gimbal-tft-operation.lock"
 TAILNET_PANEL_DEPLOYER = "deploy/deploy-gimbal-tailnet-panel.sh"
 APPROVED_TAILNET_PANEL_DEPLOYER_SHA256 = "6702cbd1b2b50fbd312f69b7b1f1fbe2e3ecb894cae52f646d336a8878fac30a"
-APPROVED_TFT_STATUS_DEPLOYER_SHA256 = "9a918f359839de4242e52fbbe94f2ffc2fa354c35dba0f9a5deac406f5a28197"
+APPROVED_TFT_STATUS_DEPLOYER_SHA256 = "5a75a5932f0550fa44104a080f00c6dfb409d20d93de677a9a66a73311e838a2"
 IMU_OBSERVER_DEPLOYER = "deploy/deploy-gimbal-imu-observer-release.sh"
 APPROVED_IMU_OBSERVER_DEPLOYER_SHA256 = "99ad2e50e0ec53405f15bf5d0788a92d0c80c2ecdc7bf0693cf27994ecfbd7d2"
 CAMERA_STREAM_DEPLOYER = "deploy/deploy-gimbal-camera-stream-release.sh"
@@ -1723,8 +1723,29 @@ def _migration_backup_status(
         "p900-tft-backlight.service": "e9d421a5aa4d89bf623dea4d25df1f453ed3eb22dabc35979accf1c734219a4b",
         "p900-st7789.bin": "faf4ba533f3ca481ee95e20e7074a0724399d662948191cc1815f044fb0b5255",
         "p900-st7789.txt": "4489e646e7d6d4df9fb0d57176d052c2bb1513d1356f2063e2d5bd7f52ae7052",
-        "framebuffer-console.txt": receipt.get("framebuffer_console_backup_sha256"),
     }
+    console_keys = (
+        "framebuffer_console_binding_before",
+        "framebuffer_console_backup_sha256",
+        "framebuffer_console_path",
+        "framebuffer_console_binding_after",
+    )
+    console_present = tuple(key in receipt for key in console_keys)
+    if any(console_present) and not all(console_present):
+        checks["framebuffer_console_receipt_schema"] = False
+        return {"passed": False, "checks": checks, "backup_dir": None}
+    if all(console_present):
+        if (
+            not isinstance(receipt["framebuffer_console_binding_before"], str)
+            or receipt["framebuffer_console_binding_before"] not in {"0", "1"}
+            or not isinstance(receipt["framebuffer_console_binding_after"], str)
+            or receipt["framebuffer_console_binding_after"] not in {"0", "1"}
+            or not isinstance(receipt["framebuffer_console_path"], str)
+            or re.fullmatch(r"/sys/class/vtconsole/vtcon[0-9]+", receipt["framebuffer_console_path"]) is None
+        ):
+            checks["framebuffer_console_receipt_schema"] = False
+            return {"passed": False, "checks": checks, "backup_dir": None}
+        expected_files["framebuffer-console.txt"] = receipt["framebuffer_console_backup_sha256"]
     for name, expected_hash in expected_files.items():
         valid_expected_hash = (
             isinstance(expected_hash, str) and re.fullmatch(r"[0-9a-f]{64}", expected_hash) is not None
@@ -1793,6 +1814,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import pwd
 import re
 import subprocess
 import stat
@@ -1858,14 +1880,26 @@ def pid_release_identity(pid):
 
 def lock_is_clear():
     try:
-        stat = LOCK.stat()
+        lock_stat = LOCK.stat()
     except FileNotFoundError:
         return True
     except OSError:
         return False
+    try:
+        operator_gid = pwd.getpwnam("chenliangyu").pw_gid
+    except KeyError:
+        return False
+    if (
+        not stat.S_ISREG(lock_stat.st_mode)
+        or lock_stat.st_nlink != 1
+        or lock_stat.st_uid != 0
+        or lock_stat.st_gid != operator_gid
+        or stat.S_IMODE(lock_stat.st_mode) != 0o660
+    ):
+        return False
     candidates = {
-        f\"{os.major(stat.st_dev):02x}:{os.minor(stat.st_dev):02x}:{stat.st_ino}\",
-        f\"{os.major(stat.st_dev):02x}:{os.minor(stat.st_dev):02x}:{stat.st_ino:x}\",
+        f\"{os.major(lock_stat.st_dev):02x}:{os.minor(lock_stat.st_dev):02x}:{lock_stat.st_ino}\",
+        f\"{os.major(lock_stat.st_dev):02x}:{os.minor(lock_stat.st_dev):02x}:{lock_stat.st_ino:x}\",
     }
     try:
         lines = Path(\"/proc/locks\").read_text(encoding=\"ascii\").splitlines()
@@ -2080,6 +2114,21 @@ def migration_verify():
         )
     except (OSError, UnicodeDecodeError):
         framebuffer_console_binding = \"unknown\"
+    console_receipt_keys = (
+        \"framebuffer_console_binding_before\",
+        \"framebuffer_console_backup_sha256\",
+        \"framebuffer_console_path\",
+        \"framebuffer_console_binding_after\",
+    )
+    console_receipt_presence = tuple(key in receipt for key in console_receipt_keys)
+    console_receipt_compatible = (
+        not any(console_receipt_presence)
+        or (
+            all(console_receipt_presence)
+            and receipt.get(\"framebuffer_console_binding_after\") == \"0\"
+            and backup_status.get(\"checks\", {}).get(\"framebuffer-console.txt\") is True
+        )
+    )
     checks = {
         \"new_display_active_and_enabled\": services[\"pan-tilt-gimbal-tft-display.service\"][\"active\"] == \"active\"
             and services[\"pan-tilt-gimbal-tft-display.service\"][\"enabled\"] == \"enabled\",
@@ -2097,8 +2146,7 @@ def migration_verify():
         \"migration_receipt_matches_release\": receipt.get(\"release_id\") == expected_release
             and receipt.get(\"runtime_verified\") is True
             and receipt.get(\"migration_state\") == \"runtime_verified\"
-            and receipt.get(\"framebuffer_console_binding_after\") == \"0\"
-            and receipt.get(\"framebuffer_console_backup_sha256\") is not None
+            and console_receipt_compatible
             and receipt.get(\"reboot_performed\") is False,
         \"framebuffer_console_unbound\": len(framebuffer_vtcons) == 1
             and framebuffer_console_binding == \"0\",
@@ -2130,7 +2178,7 @@ def migration_verify():
             and receipt.get(\"runtime_verified\") is True
             and receipt.get(\"migration_state\") == \"runtime_verified\"
             and receipt.get(\"reboot_performed\") is False
-            and backup_dir_exists,
+            and backup_status.get(\"passed\") is True,
     }
 
 if mode == \"preflight\":
