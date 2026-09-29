@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import math
+
 import pytest
 
 from gimbalctl.motion import (
@@ -52,6 +54,100 @@ def test_angle_trajectory_obeys_dynamic_limits_at_supported_update_rates(update_
     assert max(sample.position_deg for sample in references) < 31.0
     assert references[-1].position_deg == pytest.approx(30.0)
     assert references[-1].velocity_dps == 0.0
+
+
+@pytest.mark.parametrize("update_hz", (50, 100, 200, 500))
+@pytest.mark.parametrize("target_deg", (-350.0, 0.5, 5.0, 350.0))
+def test_rest_to_rest_s_curve_obeys_limits_and_finishes_without_overshoot(
+    update_hz: int,
+    target_deg: float,
+) -> None:
+    trajectory_limits = limits(
+        max_velocity_dps=15.0,
+        max_acceleration_dps2=20.0,
+        max_jerk_dps3=80.0,
+        minimum_angle_deg=-400.0,
+        maximum_angle_deg=400.0,
+    )
+    dt = 1.0 / update_hz
+    planner = JerkLimitedAxisPlanner(trajectory_limits, initial_position_deg=0.0)
+    planner.apply(
+        MotionIntent(1, 1, "manual", MotionMode.ANGLE, target_deg, 1.0),
+        received_at=0.0,
+    )
+
+    first = planner.step(dt, now=dt)
+    duration = first.trajectory_duration_seconds
+    sample_count = math.ceil(duration / dt) + 2
+    references = [first]
+    references.extend(
+        planner.step(dt, now=(index + 2) * dt)
+        for index in range(sample_count - 1)
+    )
+
+    assert max(abs(sample.velocity_dps) for sample in references) <= 15.0 * 1.001
+    assert max(abs(sample.acceleration_dps2) for sample in references) <= 20.0 * 1.001
+    assert max(abs(sample.jerk_dps3) for sample in references) <= 80.0
+    assert all(
+        min(0.0, target_deg) - 1e-9
+        <= sample.position_deg
+        <= max(0.0, target_deg) + 1e-9
+        for sample in references
+    )
+    assert references[-1].position_deg == pytest.approx(target_deg)
+    assert references[-1].velocity_dps == 0.0
+    assert references[-1].acceleration_dps2 == 0.0
+    assert references[-1].jerk_dps3 == 0.0
+
+
+def test_long_rest_to_rest_s_curve_uses_velocity_limit_without_polynomial_slowdown() -> None:
+    trajectory_limits = limits(
+        max_velocity_dps=15.0,
+        max_acceleration_dps2=20.0,
+        max_jerk_dps3=80.0,
+        minimum_angle_deg=-400.0,
+        maximum_angle_deg=400.0,
+    )
+    planner = JerkLimitedAxisPlanner(trajectory_limits, initial_position_deg=0.0)
+    planner.apply(
+        MotionIntent(1, 1, "manual", MotionMode.ANGLE, 350.0, 1.0),
+        received_at=0.0,
+    )
+
+    reference = planner.step(0.01, now=0.01)
+
+    # 1 s acceleration + 1 s deceleration, with 335 degrees at 15 deg/s.
+    assert reference.trajectory_duration_seconds == pytest.approx(24.3333333333)
+
+
+def test_s_curve_phase_boundaries_keep_position_velocity_and_acceleration_continuous() -> None:
+    planner = JerkLimitedAxisPlanner(
+        limits(
+            max_velocity_dps=15.0,
+            max_acceleration_dps2=20.0,
+            max_jerk_dps3=80.0,
+            minimum_angle_deg=-20.0,
+            maximum_angle_deg=20.0,
+        ),
+        initial_position_deg=0.0,
+    )
+    planner.apply(
+        MotionIntent(1, 1, "manual", MotionMode.ANGLE, 5.0, 1.0),
+        received_at=0.0,
+    )
+    segment = planner._segment
+    assert segment is not None
+    phases = getattr(segment, "phases")
+    boundary = 0.0
+    for phase in phases[:-1]:
+        boundary += phase.duration
+        before = segment.sample(boundary - 1e-7)
+        after = segment.sample(boundary + 1e-7)
+        assert after[0] == pytest.approx(before[0], abs=1e-5)
+        assert after[1] == pytest.approx(before[1], abs=1e-5)
+        assert after[2] == pytest.approx(before[2], abs=3e-5)
+        assert abs(before[3]) <= 80.0
+        assert abs(after[3]) <= 80.0
 
 
 @pytest.mark.parametrize("update_hz", (50, 100, 200, 500))

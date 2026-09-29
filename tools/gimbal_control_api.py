@@ -3274,14 +3274,82 @@ def _camera_service_state() -> str:
     return (result.stdout or result.stderr).strip() or "inactive"
 
 
+class CameraStatusCache:
+    """Keep a bounded systemd probe off the high-frequency status request path."""
+
+    def __init__(self, *, refresh_interval: float = 1.0) -> None:
+        self._refresh_interval = refresh_interval
+        self._lock = threading.Lock()
+        self._refresh_lock = threading.Lock()
+        self._stop = threading.Event()
+        self._state = "checking"
+        self._updated_at: float | None = None
+        self._refreshing = False
+        self._thread: threading.Thread | None = None
+
+    def refresh(self) -> dict[str, Any]:
+        with self._refresh_lock:
+            with self._lock:
+                self._refreshing = True
+            try:
+                state = _camera_service_state()
+            except Exception as exc:  # keep status requests available on probe failures
+                state = f"error: {type(exc).__name__}: {exc}"
+            with self._lock:
+                self._state = state
+                self._updated_at = time.monotonic()
+                self._refreshing = False
+                return self._payload_locked()
+
+    def snapshot(self) -> dict[str, Any]:
+        now = time.monotonic()
+        with self._lock:
+            return self._payload_locked(now)
+
+    def start(self) -> None:
+        self.refresh()
+        if self._thread is not None and self._thread.is_alive():
+            return
+        self._stop.clear()
+        self._thread = threading.Thread(
+            target=self._refresh_loop,
+            name="gimbal-camera-status",
+            daemon=True,
+        )
+        self._thread.start()
+
+    def close(self) -> None:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=2.5)
+            self._thread = None
+
+    def _refresh_loop(self) -> None:
+        while not self._stop.wait(self._refresh_interval):
+            self.refresh()
+
+    def _payload_locked(self, now: float | None = None) -> dict[str, Any]:
+        current = time.monotonic() if now is None else now
+        age = (
+            None
+            if self._updated_at is None
+            else round(max(0.0, current - self._updated_at), 3)
+        )
+        return {
+            "enabled": self._state == "active",
+            "state": self._state,
+            "stream_path": CAMERA_STREAM_PATH,
+            "recording": False,
+            "status_age_seconds": age,
+            "status_refreshing": self._refreshing,
+        }
+
+
+_CAMERA_STATUS_CACHE = CameraStatusCache()
+
+
 def camera_status() -> dict[str, Any]:
-    state = _camera_service_state()
-    return {
-        "enabled": state == "active",
-        "state": state,
-        "stream_path": CAMERA_STREAM_PATH,
-        "recording": False,
-    }
+    return _CAMERA_STATUS_CACHE.snapshot()
 
 
 def _camera_stream_ready() -> bool:
@@ -3332,7 +3400,7 @@ def set_camera_power(enabled: bool) -> dict[str, Any]:
                 check=False,
             )
             raise
-    state = camera_status()
+    state = _CAMERA_STATUS_CACHE.refresh()
     if state["enabled"] is not enabled:
         raise GpioError(f"camera service did not reach the requested state: {state['state']}")
     return {"status": "ok", "camera": state, "meaning": "live camera only; recording disabled"}
@@ -3738,6 +3806,7 @@ def main() -> int:
     args = parser.parse_args()
     server = ThreadingHTTPServer((args.host, args.port), Handler)
     server.state = ApiState(channel=args.channel)  # type: ignore[attr-defined]
+    _CAMERA_STATUS_CACHE.start()
     print(f"SERVO42D gimbal API listening on http://{args.host}:{args.port}", flush=True)
     try:
         server.serve_forever()
@@ -3746,6 +3815,7 @@ def main() -> int:
     finally:
         server.state.close()  # type: ignore[attr-defined]
         server.server_close()
+        _CAMERA_STATUS_CACHE.close()
     return 0
 
 

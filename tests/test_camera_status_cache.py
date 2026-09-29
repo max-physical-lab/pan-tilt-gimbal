@@ -1,0 +1,70 @@
+from __future__ import annotations
+
+import threading
+
+import gimbal_control_api as api
+
+
+def test_camera_status_snapshot_uses_the_cached_service_state(monkeypatch) -> None:
+    calls = 0
+
+    def read_service_state() -> str:
+        nonlocal calls
+        calls += 1
+        return "inactive"
+
+    monkeypatch.setattr(api, "_camera_service_state", read_service_state)
+    cache = api.CameraStatusCache()
+    cache.start()
+    try:
+        assert calls == 1
+
+        snapshot = cache.snapshot()
+
+        assert calls == 1
+        assert snapshot["state"] == "inactive"
+        assert snapshot["enabled"] is False
+        assert snapshot["status_refreshing"] is False
+    finally:
+        cache.close()
+
+
+def test_camera_status_snapshot_does_not_wait_for_a_slow_refresh(monkeypatch) -> None:
+    monkeypatch.setattr(api, "_camera_service_state", lambda: "inactive")
+    cache = api.CameraStatusCache()
+    cache.refresh()
+
+    refresh_started = threading.Event()
+    allow_refresh_to_finish = threading.Event()
+
+    def slow_service_state() -> str:
+        refresh_started.set()
+        allow_refresh_to_finish.wait(timeout=2.0)
+        return "active"
+
+    monkeypatch.setattr(api, "_camera_service_state", slow_service_state)
+    worker = threading.Thread(target=cache.refresh)
+    worker.start()
+    snapshot_result: dict[str, object] = {}
+    snapshot_finished = threading.Event()
+
+    def read_snapshot() -> None:
+        snapshot_result.update(cache.snapshot())
+        snapshot_finished.set()
+
+    snapshot_worker = threading.Thread(target=read_snapshot)
+    snapshot_worker.start()
+    try:
+        assert refresh_started.wait(timeout=1.0)
+        assert snapshot_finished.wait(timeout=0.5)
+        snapshot = snapshot_result
+        assert snapshot["state"] == "inactive"
+        assert snapshot["status_refreshing"] is True
+    finally:
+        allow_refresh_to_finish.set()
+        worker.join(timeout=1.0)
+        snapshot_worker.join(timeout=1.0)
+
+    assert not worker.is_alive()
+    assert not snapshot_worker.is_alive()
+    assert cache.snapshot()["state"] == "active"
