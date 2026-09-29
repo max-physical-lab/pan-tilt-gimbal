@@ -89,6 +89,7 @@ SPEED_ACCELERATION = 64
 POWER_CUT_CAN_TIMEOUT = 0.25
 CAN_STATUS_TIMEOUT = 0.25
 CAN_COMMAND_TIMEOUT = 0.45
+POSITION_ENCODER_TIMEOUT_RETRIES = 1
 SPEED_LEASE_SECONDS = 1.5
 SPEED_WATCHDOG_INTERVAL = 0.2
 MOTION_TRACE_SAMPLE_INTERVAL = 0.2
@@ -1172,7 +1173,21 @@ class ApiState:
                                 )
                                 self.motion_runtime.mark_sent(hold)
                         if feedback_due:
-                            coordinate = bus.read_encoder(node_id, timeout=CAN_STATUS_TIMEOUT)
+                            coordinate = bus.read_encoder(
+                                node_id,
+                                timeout=CAN_STATUS_TIMEOUT,
+                                retry_timeouts=POSITION_ENCODER_TIMEOUT_RETRIES,
+                            )
+                            if coordinate.request_attempts > 1:
+                                self._record_event(
+                                    "planned_position_encoder_feedback_retry_succeeded",
+                                    source="position_controller",
+                                    reason="first_encoder_feedback_request_had_no_reply",
+                                    details={
+                                        "node_id": node_id,
+                                        "request_attempts": coordinate.request_attempts,
+                                    },
+                                )
                             speed = bus.read_speed(node_id, timeout=CAN_STATUS_TIMEOUT)
                             last_feedback_at[node_id] = time.monotonic()
                             self.motion_runtime.update_feedback(
