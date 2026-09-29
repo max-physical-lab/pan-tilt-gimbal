@@ -41,7 +41,7 @@ APPROVED_CAMERA_STREAM_ENGINE_SHA256 = "fc82af9b31caf07a2b6fab984eb0fe890c828784
 CONTROL_RUNTIME_DEPLOYER = "deploy/deploy-gimbal-control-runtime-release.sh"
 APPROVED_CONTROL_RUNTIME_DEPLOYER_SHA256 = "54f0ef9e665c717163405b1039d454c9af60901badb80cb45a4ab10f93c52e10"
 CONTROL_RUNTIME_ENGINE = "tools/gimbal_control_runtime_deploy.py"
-APPROVED_CONTROL_RUNTIME_ENGINE_SHA256 = "10833f534a581502632a4faa24fe7852a560c206212e27ba2832392629b44e2a"
+APPROVED_CONTROL_RUNTIME_ENGINE_SHA256 = "7339c28dcfb9c8d2731cee7baf38182a6c4d85e576da2942a0fe0c6f1562b494"
 CONTROL_RUNTIME_ARTIFACTS = (
     "src/gimbalctl/__init__.py",
     "src/gimbalctl/axis_calibration.py",
@@ -91,6 +91,7 @@ CONTROL_RUNTIME_RUNTIME_CHECKS = frozenset(
         "gpio17_pin_readback_low",
         "panel_service_restored",
         "imu_observer_unchanged",
+        "imu_observer_ready",
         "other_services_unchanged",
         "can_device_has_no_foreign_owner",
         "systemd_state_is_readable",
@@ -2718,9 +2719,21 @@ def _apply_control_runtime_release(
         or set(checks) != CONTROL_RUNTIME_RUNTIME_CHECKS
         or not all(value is True for value in checks.values())
     ):
+        failed_checks = (
+            sorted(key for key, value in checks.items() if value is not True)
+            if isinstance(checks, dict)
+            else None
+        )
+        adapter_diagnostic = {
+            "status": payload.get("status"),
+            "error": str(payload.get("error", ""))[:500],
+            "failed_checks": failed_checks,
+            "recovery": payload.get("recovery") if isinstance(payload.get("recovery"), dict) else None,
+        }
         raise ReleaseError(
             "Lyra control-runtime adapter returned success without the exact process, GPIO17, CAN-owner, "
-            "and service-preservation receipt; deployment state requires read-only verification."
+            "and service-preservation receipt; deployment state requires read-only verification. "
+            + json.dumps(adapter_diagnostic, sort_keys=True)
         )
     backup_directory = payload.get("backup_directory")
     if (
@@ -3350,6 +3363,7 @@ def rollback_release(receipt_path: Path, *, root: Path | None = None) -> dict[st
                 or rollback_result.get("status") != "rolled_back"
                 or rollback_result.get("release_id") != receipt_value["release_id"]
                 or rollback_result.get("gpio17_unchanged") is not True
+                or rollback_result.get("imu_observer_restored") is not True
                 or rollback_result.get("gpio17_or_can_commands_sent") is not False
             ):
                 raise ReleaseError("Control-runtime rollback output was ambiguous; receipt was not changed.")

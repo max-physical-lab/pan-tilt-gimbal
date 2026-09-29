@@ -6,6 +6,7 @@ from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 from pathlib import Path
+import re
 import subprocess
 from unittest.mock import Mock, patch
 
@@ -21,6 +22,20 @@ COMMIT = release.APPROVED_MIGRATION_COMMIT
 BASE = "0" * 40
 OTHER_COMMIT = "b" * 40
 OTHER_HEAD = "c" * 40
+
+
+def _load_control_runtime_remote_helpers(*names: str) -> dict:
+    tree = ast.parse(control_runtime_deploy.REMOTE_SOURCE)
+    selected = [
+        node
+        for node in tree.body
+        if isinstance(node, ast.FunctionDef) and node.name in names
+    ]
+    assert {node.name for node in selected} == set(names)
+    namespace = {"re": re}
+    module = ast.Module(body=selected, type_ignores=[])
+    exec(compile(module, "<control-runtime-remote-helpers>", "exec"), namespace)
+    return namespace
 
 
 def test_approved_tft_migration_deployer_hash_matches_repository_source() -> None:
@@ -75,6 +90,36 @@ def test_approved_control_runtime_adapter_hashes_and_remote_source_match() -> No
     remote_runtime = ast.literal_eval(constants["RUNTIME_CHECKS"])
     assert release.CONTROL_RUNTIME_PREFLIGHT_CHECKS == frozenset(remote_prefight)
     assert release.CONTROL_RUNTIME_RUNTIME_CHECKS == frozenset(remote_runtime)
+
+
+def test_control_runtime_execstart_normalization_ignores_only_runtime_fields() -> None:
+    first = (
+        "{ path=/usr/bin/python3 ; argv[]=/usr/bin/python3 /opt/gimbal/api.py ; "
+        "ignore_errors=no ; start_time=[1.2s] ; stop_time=[n/a] ; pid=321 ; code=(null) ; status=0/0 }"
+    )
+    restarted = first.replace("start_time=[1.2s]", "start_time=[2.4s]").replace("pid=321", "pid=654")
+    changed_command = restarted.replace("/opt/gimbal/api.py", "/tmp/other-api.py")
+    normalize = _load_control_runtime_remote_helpers("normalized_exec_start")["normalized_exec_start"]
+
+    assert normalize(first) == normalize(restarted)
+    assert normalize(first) != normalize(changed_command)
+
+
+def test_control_runtime_requires_fresh_52hz_imu_after_service_restart() -> None:
+    payload = {
+        "gimbal": {
+            "imu": {
+                "state": "sampling_52hz",
+                "fresh": True,
+                "latest": {"metrics": {"gyro_sample_rate_hz": 53.0, "accel_sample_rate_hz": 52.5}},
+            }
+        }
+    }
+
+    remote = _load_control_runtime_remote_helpers("api_gimbal", "imu_observer_ready")
+    assert remote["imu_observer_ready"](payload)
+    payload["gimbal"]["imu"]["latest"]["metrics"]["gyro_sample_rate_hz"] = True
+    assert not remote["imu_observer_ready"](payload)
 
 
 def test_imu_observer_release_gate_matches_all_adapter_runtime_checks() -> None:

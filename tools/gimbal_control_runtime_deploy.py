@@ -60,6 +60,7 @@ DROPIN = Path("/etc/systemd/system/pan-tilt-gimbal-api.service.d/90-control-runt
 LOCK = Path("/tmp/pan-tilt-gimbal-control-runtime-release.lock")
 API_UNIT = "pan-tilt-gimbal-api.service"
 PANEL_UNIT = "pan-tilt-gimbal-panel.service"
+IMU_UNIT = "pan-tilt-gimbal-imu-observer.service"
 CONTROL_UNIT = "pan-tilt-gimbal-control.service"
 OLD_API_UNITS = ("p900-gimbal-api.service",)
 OTHER_UNITS = ("pan-tilt-gimbal-fan-api.service", "pan-tilt-gimbal-imu-observer.service", "pan-tilt-gimbal-tft-display.service", "p900-gpio-safe-off.service")
@@ -93,7 +94,7 @@ RUNTIME_CHECKS = (
     "api_service_active", "current_release_matches", "process_release_matches",
     "loaded_artifact_hashes_match", "api_status_ready", "tilt_ratio_is_four_to_one",
     "planned_position_mode_is_200hz", "motor_power_gpio17_unchanged", "gpio17_pin_readback_low",
-    "panel_service_restored", "imu_observer_unchanged", "other_services_unchanged",
+    "panel_service_restored", "imu_observer_unchanged", "imu_observer_ready", "other_services_unchanged",
     "can_device_has_no_foreign_owner", "systemd_state_is_readable", "tailnet_api_listener_is_expected",
 )
 
@@ -122,8 +123,12 @@ def systemd(unit):
         if sep: values[key] = value
     return values
 
+def normalized_exec_start(value):
+    if not isinstance(value, str): return value
+    return re.sub(r"; start_time=.*?; stop_time=.*?; pid=.*?; code=.*?; status=.*? }$", " }", value)
+
 def service_snapshot():
-    return {unit: {"load": state.get("LoadState"), "active": state.get("ActiveState"), "sub": state.get("SubState"), "pid": state.get("MainPID"), "enabled": state.get("UnitFileState"), "exec": state.get("ExecStart")} for unit in ALL_UNITS for state in [systemd(unit)]}
+    return {unit: {"load": state.get("LoadState"), "active": state.get("ActiveState"), "sub": state.get("SubState"), "pid": state.get("MainPID"), "enabled": state.get("UnitFileState"), "exec": normalized_exec_start(state.get("ExecStart"))} for unit in ALL_UNITS for state in [systemd(unit)]}
 
 def api_status():
     try:
@@ -137,6 +142,35 @@ def api_status():
 def api_gimbal(payload=None):
     payload = api_status() if payload is None else payload
     return payload.get("gimbal") if isinstance(payload.get("gimbal"), dict) else {}
+
+def imu_observer_ready(payload):
+    imu = api_gimbal(payload).get("imu")
+    if not isinstance(imu, dict) or imu.get("state") != "sampling_52hz" or imu.get("fresh") is not True:
+        return False
+    latest = imu.get("latest") if isinstance(imu.get("latest"), dict) else {}
+    metrics = latest.get("metrics") if isinstance(latest.get("metrics"), dict) else {}
+    return all(
+        isinstance(metrics.get(key), (int, float))
+        and not isinstance(metrics.get(key), bool)
+        and 45.0 <= metrics[key] <= 60.0
+        for key in ("gyro_sample_rate_hz", "accel_sample_rate_hz")
+    )
+
+def wait_imu_observer(timeout=15):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if imu_observer_ready(api_status()): return True
+        time.sleep(0.2)
+    return False
+
+def same_service_state(actual, expected, *, process_may_restart=False):
+    if not isinstance(actual, dict) or not isinstance(expected, dict): return False
+    actual = dict(actual)
+    expected = dict(expected)
+    if process_may_restart:
+        actual.pop("pid", None)
+        expected.pop("pid", None)
+    return actual == expected
 
 def gpio17_is_low(payload=None):
     g = api_gimbal(payload) if payload else {}
@@ -342,12 +376,18 @@ def check_release_runtime(rid, commit, hashes, *, baseline=None):
     if not isinstance(baseline, dict):
         checks["panel_service_restored"] = False
         checks["imu_observer_unchanged"] = False
+        checks["imu_observer_ready"] = False
         checks["other_services_unchanged"] = False
     else:
         old_panel_active = baseline.get(PANEL_UNIT, {}).get("active")
         checks["panel_service_restored"] = now[PANEL_UNIT]["active"] == old_panel_active
-        checks["imu_observer_unchanged"] = now["pan-tilt-gimbal-imu-observer.service"] == baseline.get("pan-tilt-gimbal-imu-observer.service")
-        ignored = {API_UNIT, PANEL_UNIT}
+        checks["imu_observer_unchanged"] = same_service_state(
+            now[IMU_UNIT], baseline.get(IMU_UNIT), process_may_restart=True
+        )
+        checks["imu_observer_ready"] = (
+            baseline.get(IMU_UNIT, {}).get("active") != "active" or imu_observer_ready(status)
+        )
+        ignored = {API_UNIT, PANEL_UNIT, IMU_UNIT}
         checks["other_services_unchanged"] = all(now[key] == value for key, value in baseline.items() if key not in ignored)
     return {"status": "success" if all(checks.values()) else "failed", "passed": all(checks.values()), "release_id": rid, "source_commit": commit, "checks": checks, "process": identity, "services": now, "api_status": g, "rollback_supported": True}
 
@@ -474,10 +514,14 @@ def restore_previous(backup, rid):
         raise RuntimeError("rollback requires an idle API, speed lease, planned controller, and IMU capture")
     old = Path(record["previous_release"]).resolve(strict=True)
     if not old.is_relative_to(RELEASES.resolve(strict=True)): raise RuntimeError("saved prior release escaped the managed release root")
+    services_before = service_snapshot()
     panel_before = systemd(PANEL_UNIT)
     if panel_before.get("LoadState") != "loaded" or panel_before.get("ActiveState") not in {"active", "inactive"}:
         raise RuntimeError("panel service state cannot be confirmed for rollback")
+    if services_before.get(IMU_UNIT, {}).get("load") != "loaded" or services_before.get(IMU_UNIT, {}).get("active") not in {"active", "inactive"}:
+        raise RuntimeError("IMU observer service state cannot be confirmed for rollback")
     panel_was_active = panel_before.get("ActiveState") == "active"
+    imu_was_active = services_before[IMU_UNIT]["active"] == "active"
     gated = False
     try:
         gate_tailnet(True); gated = True
@@ -501,14 +545,28 @@ def restore_previous(backup, rid):
         sudo("systemctl", "daemon-reload")
         sudo("systemctl", "start", API_UNIT, timeout=30)
         if not wait_unit(API_UNIT, True, 20) or not wait_api(): raise RuntimeError("previous API did not recover after rollback")
+        if imu_was_active:
+            sudo("systemctl", "start", IMU_UNIT, timeout=30)
+            if not wait_unit(IMU_UNIT, True, 20) or not wait_imu_observer(): raise RuntimeError("IMU observer did not recover after rollback")
         if panel_was_active:
             sudo("systemctl", "start", PANEL_UNIT, timeout=30)
             if not wait_unit(PANEL_UNIT, True, 20): raise RuntimeError("operator panel did not recover after rollback")
         if not gpio17_is_low(api_status()): raise RuntimeError("GPIO17 changed during rollback")
         gate_tailnet(False); gated = False
-        return {"status":"rolled_back", "release_id":rid, "previous_release":str(old), "rollback_supported":True, "gpio17_unchanged":True, "gpio17_or_can_commands_sent":False}
+        return {"status":"rolled_back", "release_id":rid, "previous_release":str(old), "rollback_supported":True, "gpio17_unchanged":True, "gpio17_or_can_commands_sent":False, "imu_observer_restored":True}
     except Exception:
-        if gated and wait_unit(API_UNIT, True, 5) and api_status().get("status") == "ok" and ((not panel_was_active) or wait_unit(PANEL_UNIT, True, 5)):
+        if imu_was_active and systemd(IMU_UNIT).get("ActiveState") != "active" and wait_unit(API_UNIT, True, 5):
+            sudo("systemctl", "start", IMU_UNIT, timeout=30, required=False)
+        imu_restored = (not imu_was_active) or (
+            wait_unit(IMU_UNIT, True, 10) and wait_imu_observer(timeout=10)
+        )
+        if (
+            gated
+            and wait_unit(API_UNIT, True, 5)
+            and api_status().get("status") == "ok"
+            and ((not panel_was_active) or wait_unit(PANEL_UNIT, True, 5))
+            and imu_restored
+        ):
             gate_tailnet(False)
         raise
 
@@ -610,6 +668,9 @@ def apply(rid, commit, hashes, data):
         sudo("systemctl", "daemon-reload")
         sudo("systemctl", "start", API_UNIT, timeout=30)
         if not wait_unit(API_UNIT, True, 20) or not wait_api(): raise RuntimeError("new monolithic API did not become healthy")
+        if before_services[IMU_UNIT]["active"] == "active":
+            sudo("systemctl", "start", IMU_UNIT, timeout=30)
+            if not wait_unit(IMU_UNIT, True, 20) or not wait_imu_observer(): raise RuntimeError("IMU observer did not recover after the API restart")
         new_api = systemd(API_UNIT)
         if panel_stopped and record["panel_was_active"]:
             sudo("systemctl", "start", PANEL_UNIT, timeout=30)
@@ -621,7 +682,7 @@ def apply(rid, commit, hashes, data):
         if not checks["passed"]: raise RuntimeError("post-gate runtime verification failed: " + json.dumps(checks["checks"], sort_keys=True))
         return {"status":"success", "release_id":rid, "source_commit":commit, "checks":checks["checks"], "process":checks["process"], "services_before":before_services, "services_after":checks["services"], "backup_directory":str(backup_path), "rollback_supported":True, "gpio17_or_can_commands_sent":False, "api_pid":new_api.get("MainPID"), "panel_restored":True}
     except Exception as exc:
-        recovery = {"api_restored":False, "panel_restored":False, "firewall_gate_removed":False}
+        recovery = {"api_restored":False, "panel_restored":False, "imu_observer_restored":False, "firewall_gate_removed":False}
         try:
             if switched and not gated:
                 gate_tailnet(True)
@@ -653,10 +714,16 @@ def apply(rid, commit, hashes, data):
             elif api_state != "active":
                 raise RuntimeError("API service state is unknown during recovery; leaving Tailnet ingress gated")
             recovery["api_restored"] = wait_unit(API_UNIT, True, 20) and bool(wait_api())
+            if record["services_before"][IMU_UNIT]["active"] == "active" and recovery["api_restored"]:
+                if systemd(IMU_UNIT).get("ActiveState") != "active":
+                    sudo("systemctl", "start", IMU_UNIT, timeout=30, required=False)
+                recovery["imu_observer_restored"] = wait_unit(IMU_UNIT, True, 20) and wait_imu_observer()
+            else:
+                recovery["imu_observer_restored"] = systemd(IMU_UNIT).get("ActiveState") == record["services_before"][IMU_UNIT]["active"]
             if panel_stopped and record["panel_was_active"]:
                 sudo("systemctl", "start", PANEL_UNIT, timeout=30, required=False)
             recovery["panel_restored"] = (not record["panel_was_active"]) or wait_unit(PANEL_UNIT, True, 20)
-            if recovery["api_restored"] and recovery["panel_restored"] and gated:
+            if recovery["api_restored"] and recovery["panel_restored"] and recovery["imu_observer_restored"] and gated:
                 gate_tailnet(False); gated = False
                 recovery["firewall_gate_removed"] = True
         except Exception as recovery_exc:
