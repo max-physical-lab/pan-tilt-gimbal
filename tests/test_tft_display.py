@@ -179,10 +179,11 @@ def test_status_labels_gpio_outputs_and_unavailable_axes_explicitly(monkeypatch)
         "ages": {},
     })
 
-    assert "P+" in captured and "C+" in captured
+    assert "PWR ON" in captured and "CAN OK" in captured
     assert "FAN AUTO ON 45% FS" in captured
-    assert "TILT?" in captured
-    assert any(line.startswith("IMU / REL") for line in captured)
+    assert "TILT" in captured
+    assert "BASE TILT" in captured
+    assert "12:34" in captured
 
 
 def test_multi_turn_angle_format_stays_compact_and_rejects_nonfinite_values() -> None:
@@ -446,7 +447,7 @@ def test_digital_auto_fan_is_shown_as_gpio_state_not_pwm_percent(monkeypatch) ->
         "ages": {},
     })
 
-    assert "P+" in captured and "C+" in captured
+    assert "PWR ON" in captured and "CAN OK" in captured
     assert "FAN AUTO ON" in captured
     assert not any("100%" in line for line in captured)
 

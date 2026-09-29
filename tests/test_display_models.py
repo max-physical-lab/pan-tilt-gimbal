@@ -4,12 +4,12 @@ import math
 
 import pytest
 
-from gimbalctl.display.canvas import Canvas, Rect
+from gimbalctl.display.canvas import FONT_5X7, Canvas, Rect
 from gimbalctl.display.history import HistoryBuffer, HistoryBucket
 from gimbalctl.display.layout import DEFAULT_LAYOUT
 from gimbalctl.display.model import DataQuality, Metric, finite_number
 from gimbalctl.display.runtime import DisplayCompositor, RegionUpdateTracker, default_snapshot
-from gimbalctl.display.widgets import draw_horizon, draw_sparkline
+from gimbalctl.display.widgets import draw_dashboard, draw_horizon, draw_sparkline
 
 
 def test_metric_never_treats_missing_or_non_finite_data_as_zero() -> None:
@@ -90,6 +90,9 @@ def test_default_portrait_layout_fits_screen_and_preserves_safe_margin() -> None
     assert all(chart.clipped(layout.width, layout.height) == chart for chart in layout.charts)
     assert layout.system.x == layout.margin
     assert layout.system.right == layout.width - layout.margin
+    assert layout.motors.height > 40
+    assert layout.charts[0].x >= layout.margin + 90
+    assert layout.charts[-1].bottom < layout.footer.y
 
 
 def test_compositor_redraws_changed_regions_only_and_keeps_refresh_rates_separate() -> None:
@@ -126,6 +129,19 @@ def test_compositor_redraws_changed_regions_only_and_keeps_refresh_rates_separat
     assert motor.system_refresh is False
 
 
+def test_clock_seconds_do_not_force_a_visible_header_redraw() -> None:
+    compositor = DisplayCompositor()
+    snapshot = default_snapshot()
+    snapshot["clock"] = "12:34:00"
+    compositor.update(snapshot, now_monotonic=10.0)
+
+    snapshot["clock"] = "12:34:01"
+    result = compositor.update(snapshot, now_monotonic=10.1)
+
+    assert result.drawn_regions == ()
+    assert result.damage == ()
+
+
 def test_region_update_tracker_persists_last_update_and_uses_monotonic_ages() -> None:
     tracker = RegionUpdateTracker()
     first = tracker.record(
@@ -155,3 +171,41 @@ def test_widgets_render_bounded_values_and_break_sparkline_across_gaps() -> None
     assert bytes(canvas.rgb) != before_horizon
     with pytest.raises(ValueError, match="greater"):
         draw_sparkline(canvas, Rect(0, 0, 10, 10), buckets, minimum=1, maximum=1, color=(1, 2, 3))
+
+
+def test_dashboard_text_hierarchy_fits_worst_case_values_and_labels() -> None:
+    class TextBoundsCanvas(Canvas):
+        def __init__(self, width: int, height: int) -> None:
+            super().__init__(width, height)
+            self.text_bounds: list[tuple[int, int, int, int, str]] = []
+
+        def text(self, x: int, y: int, value: str, color: tuple[int, int, int], scale: int = 1) -> None:
+            self.text_bounds.append((x, y, x + len(value) * 6 * scale, y + 7 * scale, value))
+            super().text(x, y, value, color, scale)
+
+    layout = DEFAULT_LAYOUT
+    canvas = TextBoundsCanvas(layout.width, layout.height)
+    snapshot = default_snapshot()
+    snapshot.update({"clock": "23:59:59", "motor_power": False, "can_state": "error"})
+    snapshot["axes"] = {
+        "1": {"online": True, "encoder_cumulative_degrees": 123456.0, "can_enabled": True},
+        "2": {"online": True, "encoder_cumulative_degrees": -999.9, "can_enabled": False},
+    }
+    snapshot["imu"] = {"attitude": {
+        "quality": "fresh", "roll_degrees": 123.4, "pitch_degrees": -123.4, "sample_rate_hz": 52.0
+    }}
+    snapshot.update({
+        "fan_mode": "on", "fan_driver": "pwm", "fan_duty_percent": 100,
+        "host": {"cpu_percent": 100, "temperature_c": 80, "memory_percent": 100, "load_1m": 16},
+    })
+
+    draw_dashboard(canvas, snapshot, layout=layout)
+
+    assert "°" in FONT_5X7
+    assert "ENCODER / ANGLE" in [text[4] for text in canvas.text_bounds]
+    assert "BASE TILT" in [text[4] for text in canvas.text_bounds]
+    assert "FAN FORCE ON 100%" in [text[4] for text in canvas.text_bounds]
+    assert all(
+        x >= 0 and y >= 0 and right <= layout.width and bottom <= layout.height
+        for x, y, right, bottom, _ in canvas.text_bounds
+    )

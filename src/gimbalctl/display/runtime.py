@@ -196,7 +196,7 @@ def _region_signatures(snapshot: dict[str, object]) -> dict[str, object]:
     host = snapshot.get("host") if isinstance(snapshot.get("host"), dict) else {}
     history = snapshot.get("history") if isinstance(snapshot.get("history"), dict) else {}
     return {
-        "header": _freeze((snapshot.get("clock"), snapshot.get("motor_power"), snapshot.get("can_state"))),
+        "header": _freeze((str(snapshot.get("clock", "--:--"))[:5], snapshot.get("motor_power"), snapshot.get("can_state"))),
         "motors": _freeze(displayed_axes),
         "attitude": _freeze(tuple(attitude.get(key) for key in ("roll_degrees", "pitch_degrees", "quality", "sample_rate_hz"))),
         "fan": _freeze(tuple(snapshot.get(key) for key in (
