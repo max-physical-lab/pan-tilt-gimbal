@@ -155,7 +155,7 @@ renderer 產生 RGB 畫布後，會將同一份畫布寫入 framebuffer 並原�
 也不由網頁自行重畫或開啟第二個硬體讀取者。這符合目前唯寫的 `panel-mipi-dbi-spi` 模組；
 LCD 像素不能透過 GPIO9/MISO 回讀。Lyra 面板以 `GET /api/display/frame` 讀取通過雜湊與
 新鮮度檢查的畫格；`rendered_at` 表示畫面生成時間，`heartbeat_at` 是閱讀用時間，renderer 存活則用同機的單調時鐘 `heartbeat_monotonic_ns` 判斷，避免系統校時造成假離線。
-畫面變更時至少間隔 250ms 發布，靜止時每秒只刷新心跳中繼資料，
+畫面變更時最多每 100ms 發布一次（約 10Hz），靜止時每秒只刷新心跳中繼資料，
 不重複壓縮 PNG。此預覽代表 renderer 的 UI 輸出，不保證實體 LCD 已正確發光。
 若顯示服務停止更新，服務端拒絕提供過期畫格，面板保留最後一張並標示中斷。網頁服務
 不開啟 `/dev/fb0`，也不取得 TFT 裝置權限。
