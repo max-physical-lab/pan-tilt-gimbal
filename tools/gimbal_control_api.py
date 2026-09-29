@@ -147,6 +147,21 @@ EXPERIMENT_CAPTURE_COMMAND_TIMEOUT = 3.0
 EXPERIMENT_CAPTURE_POLL_SECONDS = 0.010
 
 
+def _status_refreshing_snapshot(
+    cached_refreshing: object,
+    age_seconds: float | None,
+    motion_active: bool,
+) -> bool:
+    """Do not present cached CAN axes as current while they cannot be refreshed."""
+
+    return (
+        cached_refreshing is True
+        or motion_active
+        or age_seconds is None
+        or age_seconds > STATUS_REFRESH_INTERVAL
+    )
+
+
 @dataclass
 class MotionHealth:
     """Per-axis evidence for the latest speed stream command."""
@@ -2316,10 +2331,16 @@ class ApiState:
     def status_snapshot(self) -> dict[str, Any]:
         with self._status_lock:
             payload = copy.deepcopy(self._status_payload)
-            payload["status_age_seconds"] = (
+            age_seconds = (
                 None
                 if not self._status_updated_at
                 else round(max(0.0, time.monotonic() - self._status_updated_at), 3)
+            )
+            payload["status_age_seconds"] = age_seconds
+            payload["status_refreshing"] = _status_refreshing_snapshot(
+                payload.get("status_refreshing"),
+                age_seconds,
+                self.motion_runtime.has_active_motion(),
             )
             payload["system_health"] = self.system_health_snapshot()
             payload["observability"] = self.observability_snapshot()
