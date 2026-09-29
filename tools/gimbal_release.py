@@ -1880,7 +1880,7 @@ def pid_release_identity(pid):
 
 def lock_is_clear():
     try:
-        lock_stat = LOCK.stat()
+        lock_stat = LOCK.lstat()
     except FileNotFoundError:
         return True
     except OSError:

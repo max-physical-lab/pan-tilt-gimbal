@@ -5,8 +5,11 @@ from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
+import os
 from pathlib import Path
+import pwd
 import subprocess
+import stat
 from unittest.mock import Mock, patch
 
 import pytest
@@ -452,6 +455,25 @@ def test_tft_migration_and_renderer_releases_share_one_target_transaction_lock()
     assert "stat.S_IMODE(lock_stat.st_mode) != 0o660" in release._remote_script().decode()
     assert "pwd.getpwnam(\"chenliangyu\").pw_gid" in release._remote_script().decode()
     assert "pan-tilt-gimbal-tft-migration.lock" not in script
+
+
+def test_migration_preflight_rejects_dangling_operation_lock_symlink(tmp_path: Path) -> None:
+    remote_source = release._remote_script().decode("utf-8")
+    start = remote_source.index("def lock_is_clear():")
+    end = remote_source.index("\ndef migration_preflight():", start)
+    namespace = {
+        "LOCK": tmp_path / "operation.lock",
+        "Path": Path,
+        "pwd": pwd,
+        "stat": stat,
+        "os": os,
+    }
+    exec(remote_source[start:end], namespace)
+    lock_is_clear = namespace["lock_is_clear"]
+
+    assert lock_is_clear() is True
+    namespace["LOCK"].symlink_to(tmp_path / "missing-target")
+    assert lock_is_clear() is False
 
 
 def test_migration_preflight_checks_framebuffer_bind_writability_as_root_without_mutating_it() -> None:

@@ -79,6 +79,15 @@ def test_shared_tft_operation_lock_is_normalized_and_rejects_symlinks(tmp_path: 
             operator_gid=os.getegid(),
         )
 
+    hard_link = tmp_path / "linked.lock"
+    os.link(lock_path, hard_link)
+    with pytest.raises(deploy.DeployError, match="safe regular file"):
+        deploy._prepare_operation_lock_file(
+            lock_path,
+            owner_uid=os.geteuid(),
+            operator_gid=os.getegid(),
+        )
+
 
 def _write_pair(
     directory: Path,
