@@ -123,6 +123,38 @@ def test_target_path_is_jerk_limited_and_requires_encoder_confirmation() -> None
     assert released["mode"] == "speed"
 
 
+def test_encoder_feedback_window_waits_until_all_axis_trajectories_finish() -> None:
+    runtime = PlannedMotionRuntime()
+    runtime.capture_reference(
+        1,
+        coordinate_counts=0,
+        speed_rpm=0,
+        minimum_angle_deg=-60,
+        maximum_angle_deg=60,
+        now=0.0,
+    )
+    runtime.capture_reference(2, coordinate_counts=0, speed_rpm=0, now=0.0)
+    runtime.set_target(1, 1.0, now=0.0)
+    runtime.set_target(2, 20.0, now=0.0)
+
+    pan_waiting_for_feedback = False
+    now = 0.0
+    for _ in range(2_000):
+        now += 0.01
+        runtime.step(0.01, now=now)
+        states = runtime.snapshot(now=now)["axes"]
+        if states["1"]["state"] == "settling" and states["2"]["state"] == "moving":
+            pan_waiting_for_feedback = True
+            assert runtime.has_trajectory_in_progress()
+        if not runtime.has_trajectory_in_progress():
+            break
+
+    assert pan_waiting_for_feedback
+    assert states["1"]["state"] == "settling"
+    assert states["2"]["state"] == "settling"
+    assert not runtime.has_trajectory_in_progress()
+
+
 def test_f5_trace_preserves_command_timing_and_detects_cursor_gaps() -> None:
     runtime = PlannedMotionRuntime()
     runtime.capture_reference(

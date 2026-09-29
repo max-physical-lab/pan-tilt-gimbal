@@ -647,6 +647,15 @@ class PlannedMotionRuntime:
                 for state in selected
             )
 
+    def has_trajectory_in_progress(self) -> bool:
+        """Return whether any axis still needs time-critical trajectory setpoints."""
+
+        with self._lock:
+            return any(
+                state.state in {"moving", "stopping"}
+                for state in self._axes.values()
+            )
+
     def axes_awaiting_feedback(self) -> list[int]:
         with self._lock:
             return [

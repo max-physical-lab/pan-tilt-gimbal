@@ -1154,6 +1154,10 @@ class ApiState:
                 setpoints = self.motion_runtime.step(dt, now=now)
                 last_step_at = now
                 awaiting_feedback = self.motion_runtime.axes_awaiting_feedback()
+                # 0x31/0x32 reads share the serialized SLCAN channel with F5.
+                # Defer feedback until both trajectories finish so a read timeout
+                # or its bounded retry cannot starve the other axis' setpoint stream.
+                feedback_reads_allowed = not self.motion_runtime.has_trajectory_in_progress()
                 with self.bus_session() as bus:
                     for setpoint in setpoints:
                         if not self.motion_runtime.is_current(setpoint):
@@ -1187,7 +1191,7 @@ class ApiState:
                                     write_timeout=EXPERIMENT_CAN_WRITE_TIMEOUT,
                                 )
                                 self.motion_runtime.mark_sent(hold)
-                        if feedback_due:
+                        if feedback_due and feedback_reads_allowed:
                             coordinate = bus.read_encoder(
                                 node_id,
                                 timeout=CAN_STATUS_TIMEOUT,
