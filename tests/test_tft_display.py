@@ -181,7 +181,7 @@ def test_status_labels_gpio_outputs_and_unavailable_axes_explicitly(monkeypatch)
     })
 
     assert "MOT EN ON" in captured and "CAN OK" in captured
-    assert "FAN AUTO 45% FS" in captured
+    assert "FAN AUTO PWM 45%!" in captured
     assert "TILT" in captured
     assert "BASE TILT" in captured
     assert "12:34" in captured
@@ -261,7 +261,7 @@ def test_fan_failsafe_is_carried_to_tft_as_a_warning(tmp_path, monkeypatch) -> N
         "ages": {},
     })
 
-    assert any("FAN AUTO 100% FS" in text and color == display.ERROR for text, color in captured)
+    assert any("FAN AUTO PWM 100%!" in text and color == display.ERROR for text, color in captured)
 
 
 def test_fan_output_failure_is_not_rendered_as_a_valid_duty(tmp_path, monkeypatch) -> None:

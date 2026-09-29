@@ -9,7 +9,7 @@ from gimbalctl.display.history import HistoryBuffer, HistoryBucket
 from gimbalctl.display.layout import DEFAULT_LAYOUT
 from gimbalctl.display.model import DataQuality, Metric, finite_number
 from gimbalctl.display.runtime import DisplayCompositor, RegionUpdateTracker, default_snapshot
-from gimbalctl.display.widgets import draw_dashboard, draw_horizon, draw_sparkline
+from gimbalctl.display.widgets import _compact_load, _compact_metric, draw_dashboard, draw_horizon, draw_sparkline
 
 
 def test_metric_never_treats_missing_or_non_finite_data_as_zero() -> None:
@@ -201,7 +201,7 @@ def test_dashboard_text_hierarchy_fits_worst_case_values_and_labels() -> None:
     }}
     snapshot.update({
         "fan_mode": "on", "fan_driver": "linux_pwm_sysfs", "fan_duty_percent": 100,
-        "host": {"cpu_percent": 100, "temperature_c": 80, "memory_percent": 100, "load_1m": 1e12},
+        "host": {"cpu_percent": 1e12, "temperature_c": 1e308, "memory_percent": -1e308, "load_1m": 1e12},
     })
 
     draw_dashboard(canvas, snapshot, layout=layout)
@@ -209,18 +209,21 @@ def test_dashboard_text_hierarchy_fits_worst_case_values_and_labels() -> None:
     assert "°" in FONT_5X7
     assert "ENCODER / ANGLE" in [text[4] for text in canvas.text_bounds]
     assert "BASE TILT" in [text[4] for text in canvas.text_bounds]
-    assert "FAN ON 100%" in [text[4] for text in canvas.text_bounds]
-    assert "80°C" in [text[4] for text in canvas.text_bounds]
+    assert "FAN ON PWM 100%" in [text[4] for text in canvas.text_bounds]
+    assert "999M+°C" in [text[4] for text in canvas.text_bounds]
+    assert "999M+%" in [text[4] for text in canvas.text_bounds]
     assert "999M+" in [text[4] for text in canvas.text_bounds]
     assert all(
         x >= 0 and y >= 0 and right <= layout.width and bottom <= layout.height
         for x, y, right, bottom, _ in canvas.text_bounds
     )
-    load_tile = layout.charts[3]
-    load_value = next(bounds for bounds in canvas.text_bounds if bounds[4] == "999M+")
-    load_graph = Rect(load_tile.x, load_tile.y + 31, load_tile.width, 13)
-    assert load_value[2] <= load_tile.right
-    assert load_graph.y >= load_value[3]
+    metric_values = ("999M+%", "999M+°C", "-999M+%", "999M+")
+    for tile, expected in zip(layout.charts, metric_values, strict=True):
+        value_bounds = next(bounds for bounds in canvas.text_bounds if bounds[4] == expected)
+        graph = Rect(tile.x, tile.y + 31, tile.width, 13)
+        assert value_bounds[0] == tile.x
+        assert value_bounds[2] <= tile.right
+        assert graph.y >= value_bounds[3]
 
 
 @pytest.mark.parametrize(
@@ -228,6 +231,12 @@ def test_dashboard_text_hierarchy_fits_worst_case_values_and_labels() -> None:
     ((None, "--"), (16.0, "16.0"), (123.4, "123"), (1234.0, "1.2K"), (1_234_567.0, "1.2M"), (1e12, "999M+")),
 )
 def test_load_average_format_stays_compact(value: float | None, expected: str) -> None:
-    from gimbalctl.display.widgets import _compact_load
-
     assert _compact_load(value) == expected
+
+
+@pytest.mark.parametrize(
+    ("value", "unit", "expected"),
+    ((None, "%", "--"), (27.1, "%", "27%"), (45.2, "°C", "45°C"), (1_234.0, "°C", "1.2K°C"), (1e12, "%", "999M+%")),
+)
+def test_host_metric_format_stays_inside_a_half_width_tile(value: float | None, unit: str, expected: str) -> None:
+    assert _compact_metric(value, unit) == expected

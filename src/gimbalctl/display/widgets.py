@@ -196,13 +196,13 @@ def draw_fan(canvas: Canvas, snapshot: dict[str, object], layout: ScreenLayout =
         output_known = driver in {"gpio_on_off", "linux_pwm_sysfs"}
         output = "ON" if output_known and duty is not None and duty > 0 else "OFF" if output_known and duty == 0 else "--"
         if driver == "linux_pwm_sysfs" and duty is not None:
-            label = f"FAN AUTO {duty:.0f}%" if mode == "auto" else f"FAN ON {duty:.0f}%" if mode == "on" else f"FAN OFF {duty:.0f}%"
+            label = f"FAN AUTO PWM {duty:.0f}%" if mode == "auto" else f"FAN ON PWM {duty:.0f}%" if mode == "on" else f"FAN OFF PWM {duty:.0f}%"
         else:
             label = "FAN ON" if mode == "on" else "FAN OFF" if mode == "off" else f"FAN AUTO {output}"
-        if failsafe:
-            label += " FS"
     else:
         label = "FAN --"
+    if failsafe:
+        label += "!"
     color = ERROR if error or failsafe else WARNING if over_target else ACCENT
     canvas.text(region.x, region.y + 3, label, color, scale=2)
     canvas.rule(region.bottom, RULE)
@@ -222,7 +222,7 @@ def draw_system_charts(canvas: Canvas, snapshot: dict[str, object], layout: Scre
     )
     for rect, (label, key, unit, low, high, current) in zip(layout.charts, specs, strict=True):
         canvas.text(rect.x, rect.y + 1, label, SECONDARY)
-        value = _compact_load(current) if key == "load_1m" else f"{_fmt(current, 0)}{unit}"
+        value = _compact_load(current) if key == "load_1m" else _compact_metric(current, unit)
         canvas.text(rect.x, rect.y + 10, value, FOREGROUND, scale=2)
         raw = histories.get(key)
         buckets = tuple(
@@ -304,3 +304,18 @@ def _compact_load(value: float | None) -> str:
     if magnitude < 1_000_000_000:
         return f"{sign}{magnitude / 1_000_000:.1f}M"
     return f"{sign}999M+"
+
+
+def _compact_metric(value: float | None, unit: str) -> str:
+    """Bound abnormal host values to a metric tile without hiding saturation."""
+    if value is None:
+        return "--"
+    magnitude = abs(value)
+    if magnitude < 1_000:
+        return f"{value:.0f}{unit}"
+    sign = "-" if value < 0 else ""
+    if magnitude < 1_000_000:
+        return f"{sign}{magnitude / 1_000:.1f}K{unit}"
+    if magnitude < 1_000_000_000:
+        return f"{sign}{magnitude / 1_000_000:.1f}M{unit}"
+    return f"{sign}999M+{unit}"
