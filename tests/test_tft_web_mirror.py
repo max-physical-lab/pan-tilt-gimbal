@@ -5,6 +5,8 @@ import http.client
 import io
 import importlib.util
 import json
+import os
+import stat
 import struct
 import sys
 import tarfile
@@ -49,6 +51,33 @@ def _png_chunks(payload: bytes) -> list[tuple[bytes, bytes]]:
             break
     assert offset == len(payload)
     return chunks
+
+
+def test_shared_tft_operation_lock_is_normalized_and_rejects_symlinks(tmp_path: Path) -> None:
+    lock_path = tmp_path / "operation.lock"
+    descriptor = deploy._prepare_operation_lock_file(
+        lock_path,
+        owner_uid=os.geteuid(),
+        operator_gid=os.getegid(),
+    )
+    try:
+        info = os.fstat(descriptor)
+        assert stat.S_ISREG(info.st_mode)
+        assert info.st_nlink == 1
+        assert stat.S_IMODE(info.st_mode) == 0o660
+        assert info.st_uid == os.geteuid()
+        assert info.st_gid == os.getegid()
+    finally:
+        os.close(descriptor)
+
+    symlink = tmp_path / "unsafe.lock"
+    symlink.symlink_to(lock_path)
+    with pytest.raises(OSError):
+        deploy._prepare_operation_lock_file(
+            symlink,
+            owner_uid=os.geteuid(),
+            operator_gid=os.getegid(),
+        )
 
 
 def _write_pair(
@@ -116,15 +145,15 @@ def test_display_frame_is_published_atomically_with_digest_and_sequence(tmp_path
     assert not list(frame_path.parent.glob("*.tmp"))
 
 
-def test_mirror_caps_preview_work_at_four_hz_and_keeps_one_second_heartbeat() -> None:
+def test_mirror_caps_preview_work_at_ten_hz_and_keeps_one_second_heartbeat() -> None:
     should_publish = display.should_publish_display_mirror
 
     assert should_publish(False, None, 1.0)
-    assert not should_publish(True, 1.0, 1.1)
-    assert not should_publish(True, 1.0, 1.24)
-    assert should_publish(True, 1.0, 1.25)
-    assert not should_publish(False, 1.25, 2.24)
-    assert should_publish(False, 1.25, 2.25)
+    assert not should_publish(True, 1.0, 1.05)
+    assert not should_publish(True, 1.0, 1.099)
+    assert should_publish(True, 1.0, 1.1)
+    assert not should_publish(False, 1.1, 2.099)
+    assert should_publish(False, 1.1, 2.1)
 
 
 def test_unchanged_preview_refreshes_liveness_without_changing_image_identity() -> None:
@@ -764,7 +793,7 @@ def test_panel_uses_weak_comparison_for_get_if_none_match(panel_server) -> None:
         connection.close()
 
 
-def test_panel_mirror_is_truthfully_labeled_and_polled_four_times_per_second() -> None:
+def test_panel_mirror_is_truthfully_labeled_and_polled_ten_times_per_second() -> None:
     html = (ROOT / "web" / "gimbal_panel.html").read_text(encoding="utf-8")
 
     assert "螢幕輸出預覽" in html
@@ -776,7 +805,7 @@ def test_panel_mirror_is_truthfully_labeled_and_polled_four_times_per_second() -
     assert "即時預覽" in html
     assert "已同步" not in html
     assert "If-None-Match" in html
-    assert "setTimeout(refreshTftMirror, 250)" in html
+    assert "setTimeout(refreshTftMirror, 100)" in html
     assert "performance.now() - tftMirrorLastUpdate <= 5000" in html
 
 

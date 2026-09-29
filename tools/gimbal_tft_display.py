@@ -655,7 +655,7 @@ def should_publish_display_mirror(
     last_attempt_monotonic: float | None,
     now_monotonic: float,
     *,
-    minimum_interval_seconds: float = 0.25,
+    minimum_interval_seconds: float = 0.1,
     heartbeat_seconds: float = 1.0,
 ) -> bool:
     """Throttle preview writes while bounding liveness staleness."""
