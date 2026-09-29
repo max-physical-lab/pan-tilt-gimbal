@@ -6,13 +6,10 @@ import os
 import stat
 from pathlib import Path, PurePosixPath
 import subprocess
-import sys
 import tarfile
 import time
 
 import pytest
-
-sys.path.insert(0, str(Path(__file__).parents[1]))
 
 from tools import gimbal_tailnet_panel_deploy as deploy
 
@@ -265,6 +262,32 @@ def test_deployer_only_accepts_exact_release_artifact_set() -> None:
         deploy._parse_artifacts(pairs[:-1])
     with pytest.raises(deploy.DeployError, match="unapproved panel artifact"):
         deploy._parse_artifacts([*pairs[:-1], f"../unsafe={hashes[deploy.UNIT_RELATIVE_PATH]}"])
+
+
+def test_historical_panel_source_is_accepted_only_for_read_only_verification(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    commit = "a" * 40
+    hashes = _hashes()
+    monkeypatch.setattr(
+        deploy,
+        "_run",
+        lambda args, **_kwargs: subprocess.CompletedProcess(
+            args,
+            0,
+            stdout=("b" * 40).encode(),
+            stderr=b"",
+        ),
+    )
+    monkeypatch.setattr(deploy, "_git_blob", lambda _commit, path: f"artifact:{path}".encode())
+
+    with pytest.raises(deploy.DeployError, match="not the checked-out commit"):
+        deploy._assert_candidate_source(commit, hashes)
+    deploy._assert_candidate_source(commit, hashes, require_head=False)
+
+    monkeypatch.setattr(deploy, "_git_blob", lambda _commit, path: f"changed:{path}".encode())
+    with pytest.raises(deploy.DeployError, match="committed artifact hash mismatch"):
+        deploy._assert_candidate_source(commit, hashes, require_head=False)
 
 
 def test_tailscale_serve_ownership_is_exact_and_never_accepts_funnel() -> None:

@@ -30,6 +30,14 @@
     .speed-control { margin-top: 15px; }
     .speed-control > label { display: block; margin-bottom: 8px; }
     .speed-control .rate-hint { margin: 7px 0 0; font-size: 13px; }
+    .axis-mode { margin: 12px 0; }
+    .axis-mode label, .planned-position-control label { display: grid; gap: 5px; color: #9eabc6; font-size: 13px; }
+    .axis-mode select, .planned-position-control input[type=number] { padding: 8px; border: 1px solid #384661; border-radius: 6px; color: #eef3ff; background: #202a40; font: inherit; }
+    .planned-position-control { margin: 12px 0; padding: 12px; border: 1px solid #384661; border-radius: 9px; background: #141c2d; }
+    .planned-range { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+    .planned-position-control .full-f5-range { display: flex; align-items: center; gap: 7px; margin: 8px 0; }
+    .planned-position-control .full-f5-range input { width: auto; margin: 0; }
+    .planned-position-status { min-height: 20px; margin: 8px 0 0; color: #9eabc6; font-size: 13px; }
     .power-row, .can-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
     .power-row + .power-row { margin-top: 8px; }
     .fan-panel { margin: 0 0 12px; }
@@ -192,6 +200,7 @@
         <span class="axis-id">ID 1</span>
       </div>
       <div class="state" id="state-1">讀取中…</div>
+      <div class="axis-mode"><label>控制模式<select data-control-mode><option value="speed">單軸速度控制</option><option value="position">平滑位置規劃</option></select></label></div>
       <div class="can-row"><span>馬達 <strong class="value" data-field="can">讀取中…</strong></span>
         <button data-enable disabled>鎖定</button>
         <button class="secondary" data-disable disabled>放鬆</button>
@@ -209,6 +218,20 @@
         <input data-speed data-hold-to-run type="range" min="-1000" max="1000" step="1" value="0" aria-label="水平目標速度" aria-describedby="rate-hint-1" disabled>
         <div class="range-labels"><span>反轉</span><span>停止</span><span>正轉</span></div>
         <p class="hint rate-hint" id="rate-hint-1">按住並拖動；放開後減速停下。</p>
+      </div>
+      <div class="planned-position-control" data-position-controls hidden>
+        <div class="planned-range">
+          <label>最小角度（相對參考點）<input data-range-min type="number" min="-90" max="90" step="1" value="-60"></label>
+          <label>最大角度（相對參考點）<input data-range-max type="number" min="-90" max="90" step="1" value="60"></label>
+        </div>
+        <p class="hint">先在安全位置擷取目前 Encoder 作為 0°。這是軟體行程範圍，不是實體止擋；移動前請確認機構有足夠空間。</p>
+        <button type="button" data-position-capture disabled>擷取目前位置作為參考點</button>
+        <label>移動目標 <strong class="value" data-position-target-label>0°</strong>
+          <input data-position-target type="number" min="-60" max="60" step="0.1" value="0" disabled>
+        </label>
+        <button type="button" data-position-move disabled>規劃移動</button>
+        <button type="button" class="secondary" data-position-release disabled>回到速度控制</button>
+        <p class="planned-position-status" data-position-status>尚未建立 Encoder 參考點</p>
       </div>
       <button class="stop" data-stop disabled>停止</button>
       <button class="zero" data-zero disabled title="只改座標，不移動馬達">設為 0°</button>
@@ -230,6 +253,7 @@
         <span class="axis-id">ID 2</span>
       </div>
       <div class="state" id="state-2">讀取中…</div>
+      <div class="axis-mode"><label>控制模式<select data-control-mode><option value="speed">單軸速度控制</option><option value="position">平滑位置規劃</option></select></label></div>
       <div class="can-row"><span>馬達 <strong class="value" data-field="can">讀取中…</strong></span>
         <button data-enable disabled>鎖定</button>
         <button class="secondary" data-disable disabled>放鬆</button>
@@ -247,6 +271,21 @@
         <input data-speed data-hold-to-run type="range" min="-1000" max="1000" step="1" value="0" aria-label="垂直目標速度" aria-describedby="rate-hint-2" disabled>
         <div class="range-labels"><span>反轉</span><span>停止</span><span>正轉</span></div>
         <p class="hint rate-hint" id="rate-hint-2">按住並拖動；放開後減速停下。</p>
+      </div>
+      <div class="planned-position-control" data-position-controls hidden>
+        <div class="planned-range">
+          <label>最小角度（相對參考點）<input data-range-min type="number" min="-46080" max="0" step="1" value="-360"></label>
+          <label>最大角度（相對參考點）<input data-range-max type="number" min="0" max="46080" step="1" value="360"></label>
+        </div>
+        <label class="full-f5-range"><input data-full-f5-range type="checkbox" checked> 使用 Tilt 全部可用行程（由 SERVO42D 24 位元位置座標限制）</label>
+        <p class="hint">先在安全位置擷取目前 Encoder 作為 0°。Tilt 不設固定圈數上限；其軟體範圍依目前座標計算，仍須確認機構周圍有足夠空間。</p>
+        <button type="button" data-position-capture disabled>擷取目前位置作為參考點</button>
+        <label>移動目標 <strong class="value" data-position-target-label>0°</strong>
+          <input data-position-target type="number" min="-360" max="360" step="0.1" value="0" disabled>
+        </label>
+        <button type="button" data-position-move disabled>規劃移動</button>
+        <button type="button" class="secondary" data-position-release disabled>回到速度控制</button>
+        <p class="planned-position-status" data-position-status>尚未建立 Encoder 參考點</p>
       </div>
       <button class="stop" data-stop disabled>停止</button>
       <button class="zero" data-zero disabled title="只改座標，不移動馬達">設為 0°</button>
@@ -404,6 +443,7 @@
       const route = String(path).split(/[?#]/, 1)[0];
       return route === '/api/power/motor'
         || route.startsWith('/api/motor/')
+        || route.startsWith('/api/motion/')
         || route.startsWith('/api/experiment/');
     }
     function setControlOwnerFromStatus(data) {
@@ -530,6 +570,8 @@
     function axisCard(id) { return document.querySelector(`.axis[data-axis="${id}"]`); }
     const encoderMotionHistory = new Map();
     const latestAxisStatus = new Map();
+    const latestMotionStatus = new Map();
+    const positionUiMode = new Map();
     const ENCODER_COUNTS_PER_MOTOR_REV = 16384;
     const ENCODER_MOTION_WINDOW_MS = 4000;
     const ENCODER_MOTION_STALE_SECONDS = 2.5;
@@ -1710,10 +1752,46 @@
         delete cameraFrame.dataset.live;
       }
     }
-    function renderAxis(axis, motorPowerOn, motionHealth = {}, lease = {}, statusAgeSeconds = null) {
+    function renderAxis(axis, motorPowerOn, motionHealth = {}, lease = {}, statusAgeSeconds = null, motionAxis = {}) {
       const id = Number(axis.node_id);
       const card = axisCard(id);
       latestAxisStatus.set(id, axis);
+      const hasPositionReference = motionAxis.reference_captured === true;
+      latestMotionStatus.set(id, motionAxis);
+      const positionState = String(motionAxis.state || (hasPositionReference ? 'ready' : 'speed'));
+      const positionMode = hasPositionReference || positionUiMode.get(id) === 'position';
+      if (hasPositionReference) positionUiMode.set(id, 'position');
+      const modeSelect = card.querySelector('[data-control-mode]');
+      modeSelect.value = positionMode ? 'position' : 'speed';
+      card.querySelector('.speed-control').hidden = positionMode;
+      card.querySelector('[data-position-controls]').hidden = !positionMode;
+      const configuredRange = motionAxis.position_range_degrees || {};
+      const rangeMin = card.querySelector('[data-range-min]');
+      const rangeMax = card.querySelector('[data-range-max]');
+      if (hasPositionReference) {
+        if (Number.isFinite(Number(configuredRange.minimum)) && document.activeElement !== rangeMin) rangeMin.value = configuredRange.minimum;
+        if (Number.isFinite(Number(configuredRange.maximum)) && document.activeElement !== rangeMax) rangeMax.value = configuredRange.maximum;
+      }
+      const positionTarget = card.querySelector('[data-position-target]');
+      const minimum = Number(rangeMin.value);
+      const maximum = Number(rangeMax.value);
+      if (Number.isFinite(minimum) && Number.isFinite(maximum) && minimum < maximum) {
+        positionTarget.min = String(minimum);
+        positionTarget.max = String(maximum);
+        const selectedTarget = Math.max(minimum, Math.min(maximum, Number(positionTarget.value)));
+        if (document.activeElement !== positionTarget) positionTarget.value = String(selectedTarget);
+        card.querySelector('[data-position-target-label]').textContent = `${Number(positionTarget.value).toFixed(1)}°`;
+      }
+      const positionStateLabels = {
+        speed: '速度控制模式', ready: '參考點已建立，可規劃移動', moving: '平滑路徑執行中',
+        stopping: '正在平滑減速', settling: '等待 Encoder 到位回讀', settled: '已到位並由 Encoder 確認',
+        fault: `控制故障：${motionAxis.write_error || '請檢查 CAN 與馬達狀態'}`,
+      };
+      const measuredRate = finiteNumber(motionAxis.measured_update_rate_hz);
+      const trackingError = finiteNumber(motionAxis.tracking_error_degrees);
+      card.querySelector('[data-position-status]').textContent = hasPositionReference
+        ? `${positionStateLabels[positionState] || positionState}${trackingError == null ? '' : `／位置誤差 ${fmt(trackingError, 3)}°`}${measuredRate == null ? '' : `／F5 ${fmt(measuredRate, 1)} Hz`}`
+        : '範圍以擷取當下 Encoder 位置為 0°；尚未歸零或尋找原點。';
       const gearRatio = axisGearReductionRatio(axis);
       card.querySelector('[data-field="target-label"]').textContent = gearRatio == null
         ? '馬達目標轉速' : '平台目標角速度';
@@ -1748,6 +1826,11 @@
         card.querySelector('[data-disable]').disabled = true;
         card.querySelector('[data-stop]').disabled = true;
         card.querySelector('[data-zero]').disabled = true;
+        modeSelect.disabled = true;
+        card.querySelector('[data-position-capture]').disabled = true;
+        positionTarget.disabled = true;
+        card.querySelector('[data-position-move]').disabled = true;
+        card.querySelector('[data-position-release]').disabled = true;
         return;
       }
       state.innerHTML = '<span class="ok">在線</span>';
@@ -1796,14 +1879,28 @@
         : lease.active === true ? finiteNumber(motionHealth.last_requested_speed_rpm) ?? 0 : 0;
       if (document.activeElement !== speed) speed.value = rpmToSlider(commandRpm);
       card.querySelector('[data-field="target"]').textContent = commandSpeedLabel(commandRpm, axis);
-      speed.disabled = actionBusy || !motorPowerOn || !axis.can_enabled;
+      speed.disabled = positionMode || actionBusy || !motorPowerOn || !axis.can_enabled;
       card.querySelector('[data-enable]').disabled = actionBusy || !motorPowerOn;
       card.querySelector('[data-disable]').disabled = actionBusy || !motorPowerOn;
       card.querySelector('[data-stop]').disabled = actionBusy || !motorPowerOn;
-      card.querySelector('[data-zero]').disabled = actionBusy || !motorPowerOn;
+      card.querySelector('[data-zero]').disabled = actionBusy || !motorPowerOn || hasPositionReference;
+      modeSelect.disabled = actionBusy;
+      rangeMin.disabled = actionBusy || hasPositionReference;
+      rangeMax.disabled = actionBusy || hasPositionReference;
+      const positionReady = ['ready', 'settled'].includes(positionState);
+      card.querySelector('[data-position-capture]').disabled = actionBusy || !motorPowerOn
+        || !axis.can_enabled || hasPositionReference;
+      positionTarget.disabled = actionBusy || !motorPowerOn || !axis.can_enabled
+        || !hasPositionReference || !positionReady;
+      card.querySelector('[data-position-move]').disabled = positionTarget.disabled;
+      card.querySelector('[data-position-release]').disabled = actionBusy
+        || !hasPositionReference || !positionReady;
+      card.querySelector('[data-enable]').disabled ||= hasPositionReference;
+      card.querySelector('[data-disable]').disabled ||= hasPositionReference;
     }
     function renderUnavailable() {
       latestAxisStatus.clear();
+      latestMotionStatus.clear();
       recordTelemetryGap();
       const systemState = document.querySelector('[data-telemetry-panel="system"] [data-telemetry-state]');
       systemState.textContent = '無資料';
@@ -1831,6 +1928,11 @@
         card.querySelector('[data-disable]').disabled = true;
         card.querySelector('[data-stop]').disabled = true;
         card.querySelector('[data-zero]').disabled = true;
+        card.querySelector('[data-control-mode]').disabled = true;
+        card.querySelector('[data-position-capture]').disabled = true;
+        card.querySelector('[data-position-target]').disabled = true;
+        card.querySelector('[data-position-move]').disabled = true;
+        card.querySelector('[data-position-release]').disabled = true;
       });
       document.querySelectorAll('[data-motor-power]').forEach(button => { button.disabled = true; });
       renderFan(null);
@@ -2257,6 +2359,7 @@
         motionHealth[String(axis.node_id)] || {},
         leases[String(axis.node_id)] || {},
         data.gimbal.status_age_seconds,
+        data.gimbal.motion_control?.axes?.[String(axis.node_id)] || {},
       ));
       document.querySelectorAll('[data-motor-power]').forEach(button => {
         button.disabled = actionBusy;
@@ -2434,6 +2537,81 @@
     document.querySelectorAll('.axis').forEach(card => {
       const id = Number(card.dataset.axis);
       const speedControl = card.querySelector('[data-speed]');
+      const modeSelect = card.querySelector('[data-control-mode]');
+      const positionControls = card.querySelector('[data-position-controls]');
+      const positionTarget = card.querySelector('[data-position-target]');
+      const fullF5Range = card.querySelector('[data-full-f5-range]');
+      const rangeMin = card.querySelector('[data-range-min]');
+      const rangeMax = card.querySelector('[data-range-max]');
+      if (fullF5Range) {
+        rangeMin.disabled = fullF5Range.checked;
+        rangeMax.disabled = fullF5Range.checked;
+        fullF5Range.addEventListener('change', () => {
+          rangeMin.disabled = fullF5Range.checked;
+          rangeMax.disabled = fullF5Range.checked;
+        });
+      }
+      modeSelect.addEventListener('change', () => {
+        const hasReference = latestMotionStatus.get(id)?.reference_captured === true;
+        if (modeSelect.value === 'speed' && hasReference) {
+          modeSelect.value = 'position';
+          show('完成目前路徑並按「回到速度控制」後，才能切換控制模式。');
+          return;
+        }
+        positionUiMode.set(id, modeSelect.value);
+        card.querySelector('.speed-control').hidden = modeSelect.value === 'position';
+        positionControls.hidden = modeSelect.value !== 'position';
+      });
+      for (const input of [card.querySelector('[data-range-min]'), card.querySelector('[data-range-max]')]) {
+        input.addEventListener('input', () => {
+          if (fullF5Range?.checked) return;
+          const minimum = Number(card.querySelector('[data-range-min]').value);
+          const maximum = Number(card.querySelector('[data-range-max]').value);
+          if (!Number.isFinite(minimum) || !Number.isFinite(maximum) || minimum >= maximum) return;
+          positionTarget.min = String(minimum);
+          positionTarget.max = String(maximum);
+          const value = Math.max(minimum, Math.min(maximum, Number(positionTarget.value)));
+          positionTarget.value = String(value);
+          card.querySelector('[data-position-target-label]').textContent = `${value.toFixed(1)}°`;
+        });
+      }
+      positionTarget.addEventListener('input', () => {
+        const value = Number(positionTarget.value);
+        if (Number.isFinite(value)) card.querySelector('[data-position-target-label]').textContent = `${value.toFixed(1)}°`;
+      });
+      card.querySelector('[data-position-capture]').addEventListener('click', () => action(async () => {
+        const minimum = Number(rangeMin.value);
+        const maximum = Number(rangeMax.value);
+        const useFullF5Range = fullF5Range?.checked === true;
+        if (!useFullF5Range && (!Number.isFinite(minimum) || !Number.isFinite(maximum) || minimum >= maximum)) {
+          throw new Error('請設定有效的最小與最大角度。');
+        }
+        await call('/api/motion/position/reference', {
+          method: 'POST',
+          body: JSON.stringify({
+            node_id: id,
+            minimum_angle_deg: useFullF5Range ? null : minimum,
+            maximum_angle_deg: useFullF5Range ? null : maximum,
+          }),
+        });
+        positionUiMode.set(id, 'position');
+        const localSpeed = speedState.get(id);
+        if (localSpeed) {
+          localSpeed.desired = 0;
+          localSpeed.leaseGeneration = null;
+          stopSpeedHeartbeat(id);
+        }
+      }, '已擷取位置參考點'));
+      card.querySelector('[data-position-move]').addEventListener('click', () => action(() => call(
+        '/api/motion/position/target',
+        {method: 'POST', body: JSON.stringify({node_id: id, target_degrees: Number(positionTarget.value)})},
+      ), '平滑路徑已送至 Pi 執行'));
+      card.querySelector('[data-position-release]').addEventListener('click', () => action(async () => {
+        await call('/api/motion/position/release', {
+          method: 'POST', body: JSON.stringify({node_id: id}),
+        });
+        positionUiMode.set(id, 'speed');
+      }, '已回到速度控制模式'));
       let heldInput = null;
       const releaseHeldInput = (kind, event) => {
         if (!heldInput || heldInput.kind !== kind) return;
@@ -2468,6 +2646,12 @@
         window.addEventListener('blur', releaseAnyHeldInput);
       }
       card.querySelector('[data-stop]').addEventListener('click', () => {
+        if (latestMotionStatus.get(id)?.reference_captured === true) {
+          action(() => call('/api/motion/position/stop', {
+            method: 'POST', body: JSON.stringify({node_id: id}),
+          }), '已要求平滑停止');
+          return;
+        }
         speedControl.value = 0;
         sendSpeed(id, 0);
       });

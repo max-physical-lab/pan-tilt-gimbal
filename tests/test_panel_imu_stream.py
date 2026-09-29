@@ -1,0 +1,123 @@
+from __future__ import annotations
+
+import http.client
+import json
+import threading
+import time
+
+from http.server import ThreadingHTTPServer
+
+from gimbal_panel import Handler
+from gimbalctl.imu import ImuSample
+from gimbalctl.imu_stream import ImuSampleBroadcaster, create_imu_stream_server
+
+
+def test_panel_proxies_imu_sse_without_buffering_until_stream_end() -> None:
+    broadcaster = ImuSampleBroadcaster(source_id="proxy-test")
+    imu_server = create_imu_stream_server(broadcaster, host="127.0.0.1", port=0)
+    panel_server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    panel_server.imu_url = f"http://127.0.0.1:{imu_server.server_port}"
+    imu_thread = threading.Thread(target=imu_server.serve_forever, daemon=True)
+    panel_thread = threading.Thread(target=panel_server.serve_forever, daemon=True)
+    imu_thread.start()
+    panel_thread.start()
+    try:
+        connection = http.client.HTTPConnection(*panel_server.server_address, timeout=2)
+        connection.request("GET", "/api/imu/stream", headers={"Accept": "text/event-stream"})
+        response = connection.getresponse()
+        assert response.status == 200
+        assert response.getheader("Content-Type").startswith("text/event-stream")
+        assert response.readline() == b": connected\n"
+        assert response.readline() == b"\n"
+
+        broadcaster.publish(
+            ImuSample(
+                monotonic=1.0,
+                gyro_dps=(0.5, 0.0, -0.5),
+                accel_g=(0.0, 0.0, 1.0),
+                gyro_monotonic=1.0,
+                accel_monotonic=1.0,
+            ),
+            timestamp_ms=1_700_000_000_000,
+        )
+        assert response.readline().startswith(b"id: proxy-test:1\n")
+        event_line = response.readline()
+        assert event_line.startswith(b"data: ")
+        event = json.loads(event_line.removeprefix(b"data: "))
+        assert event["gyro_dps"] == [0.5, 0.0, -0.5]
+        assert event["gyro_rate_hz"] is None
+        assert event["gyro_gap_estimate"] == 0
+        assert event["accel_gap_estimate"] == 0
+        assert response.readline() == b"\n"
+        connection.close()
+    finally:
+        panel_server.shutdown()
+        panel_server.server_close()
+        imu_server.shutdown()
+        imu_server.server_close()
+        panel_thread.join(timeout=2)
+        imu_thread.join(timeout=2)
+
+
+def test_panel_delivers_a_52hz_imu_stream_without_five_second_batching() -> None:
+    broadcaster = ImuSampleBroadcaster(source_id="proxy-rate-test")
+    imu_server = create_imu_stream_server(broadcaster, host="127.0.0.1", port=0)
+    panel_server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    panel_server.imu_url = f"http://127.0.0.1:{imu_server.server_port}"
+    imu_thread = threading.Thread(target=imu_server.serve_forever, daemon=True)
+    panel_thread = threading.Thread(target=panel_server.serve_forever, daemon=True)
+    imu_thread.start()
+    panel_thread.start()
+    try:
+        connection = http.client.HTTPConnection(*panel_server.server_address, timeout=2)
+        connection.request("GET", "/api/imu/stream", headers={"Accept": "text/event-stream"})
+        response = connection.getresponse()
+        assert response.status == 200
+        assert response.readline() == b": connected\n"
+        assert response.readline() == b"\n"
+
+        sample_count = 20
+        arrivals: list[float] = []
+
+        def publish_samples() -> None:
+            start_at = time.monotonic()
+            for index in range(sample_count):
+                sampled_at = start_at + index / 52
+                delay = sampled_at - time.monotonic()
+                if delay > 0:
+                    time.sleep(delay)
+                broadcaster.publish(
+                    ImuSample(
+                        monotonic=sampled_at,
+                        gyro_dps=(float(index), 0.0, 0.0),
+                        accel_g=(0.0, 0.0, 1.0),
+                        gyro_monotonic=sampled_at,
+                        accel_monotonic=sampled_at,
+                    ),
+                    timestamp_ms=time.time_ns() / 1_000_000,
+                )
+
+        publisher = threading.Thread(target=publish_samples, daemon=True)
+        publisher.start()
+        events = []
+        while len(events) < sample_count:
+            line = response.readline()
+            if line.startswith(b"data: "):
+                events.append(json.loads(line.removeprefix(b"data: ")))
+                arrivals.append(time.monotonic())
+        publisher.join(timeout=1)
+
+        assert len(events) == sample_count
+        assert [event["sequence"] for event in events] == list(range(1, sample_count + 1))
+        assert arrivals[-1] - arrivals[0] < 1.0
+        assert max(b - a for a, b in zip(arrivals, arrivals[1:])) < 0.25
+        assert events[-1]["gyro_rate_hz"] is not None
+        assert 45 <= events[-1]["gyro_rate_hz"] <= 58
+    finally:
+        connection.close()
+        panel_server.shutdown()
+        panel_server.server_close()
+        imu_server.shutdown()
+        imu_server.server_close()
+        panel_thread.join(timeout=2)
+        imu_thread.join(timeout=2)

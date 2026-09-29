@@ -121,10 +121,11 @@ def _git_blob(commit: str, path: str) -> bytes:
     return result.stdout
 
 
-def _assert_candidate_source(commit: str, hashes: dict[str, str]) -> None:
-    head = _run(["git", "rev-parse", "HEAD"])
-    if head.returncode or head.stdout.decode().strip() != commit:
-        raise DeployError("deployment source is not the checked-out commit")
+def _assert_candidate_source(commit: str, hashes: dict[str, str], *, require_head: bool = True) -> None:
+    if require_head:
+        head = _run(["git", "rev-parse", "HEAD"])
+        if head.returncode or head.stdout.decode().strip() != commit:
+            raise DeployError("deployment source is not the checked-out commit")
     for path, expected in hashes.items():
         if hashlib.sha256(_git_blob(commit, path)).hexdigest() != expected:
             raise DeployError(f"committed artifact hash mismatch: {path}")
@@ -198,7 +199,7 @@ def _command(args: argparse.Namespace) -> int:
     hashes = _parse_artifacts(args.artifacts)
     if not COMMIT_RE.fullmatch(args.commit or "") or release_identity(args.commit, hashes) != rid:
         raise DeployError("release id does not match the supplied commit and artifact hashes")
-    _assert_candidate_source(args.commit, hashes)
+    _assert_candidate_source(args.commit, hashes, require_head=args.mode != "verify")
     if args.mode == "apply":
         payload = _apply_local(rid, args.commit, hashes)
     else:
