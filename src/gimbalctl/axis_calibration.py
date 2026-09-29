@@ -1,8 +1,7 @@
 """Per-axis mechanical calibration used to convert motor readings to platform units.
 
-Only Pan (CAN ID 1) has a physically confirmed 6:1 reduction ratio. Tilt stays
-unscaled until its own mechanism is measured; motor-space control and telemetry
-remain available in the meantime.
+Pan (CAN ID 1) has a physically confirmed 6:1 reduction ratio. Tilt (CAN ID 2)
+has a measured 15:60 gear pair, or 4:1 motor-to-platform reduction.
 """
 
 from __future__ import annotations
@@ -14,11 +13,12 @@ from typing import Mapping
 PAN_NODE_ID = 1
 TILT_NODE_ID = 2
 PAN_GEAR_REDUCTION_RATIO = 6.0
+TILT_GEAR_REDUCTION_RATIO = 4.0
 
 AXIS_GEAR_REDUCTION_RATIOS: Mapping[int, float | None] = MappingProxyType(
     {
         PAN_NODE_ID: PAN_GEAR_REDUCTION_RATIO,
-        TILT_NODE_ID: None,
+        TILT_NODE_ID: TILT_GEAR_REDUCTION_RATIO,
     }
 )
 

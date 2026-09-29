@@ -54,12 +54,30 @@ from gimbalctl.gimbal_sweep_runtime import (  # noqa: E402
     SineSweepRuntime,
     SweepRuntimeError,
 )
+from gimbalctl.motion_runtime import (  # noqa: E402
+    POSITION_FEEDBACK_INTERVAL_SECONDS,
+    POSITION_KEEPALIVE_SECONDS,
+    POSITION_UPDATE_PERIOD_SECONDS,
+    PlannedMotionRuntime,
+)
+from gimbalctl.release_identity import runtime_release_identity  # noqa: E402
 
 
 AXES = {
     1: {"node_id": 1, "name": "Pan / 水平"},
     2: {"node_id": 2, "name": "Tilt / 垂直"},
 }
+CONTROL_RUNTIME_ARTIFACT_PATHS = (
+    ROOT / "src" / "gimbalctl" / "__init__.py",
+    ROOT / "src" / "gimbalctl" / "axis_calibration.py",
+    ROOT / "src" / "gimbalctl" / "gimbal_can.py",
+    ROOT / "src" / "gimbalctl" / "gimbal_sweep.py",
+    ROOT / "src" / "gimbalctl" / "gimbal_sweep_runtime.py",
+    ROOT / "src" / "gimbalctl" / "gpio.py",
+    ROOT / "src" / "gimbalctl" / "motion.py",
+    ROOT / "src" / "gimbalctl" / "motion_runtime.py",
+    ROOT / "src" / "gimbalctl" / "release_identity.py",
+)
 
 # Both installed SERVO42D axes are configured in SR_CLOSE, whose documented
 # command ceiling is 1500 RPM. Keep the API and panel within that active mode.
@@ -406,6 +424,11 @@ def _read_imu_observer_status(
 
 class ApiState:
     def __init__(self, *, channel: str | None = None, safe_start: bool = True) -> None:
+        self.runtime_identity = runtime_release_identity(
+            Path(__file__),
+            component="gimbal-control-runtime",
+            artifact_paths=CONTROL_RUNTIME_ARTIFACT_PATHS,
+        )
         self.channel = channel
         self.io_lock = threading.Lock()
         self._bus: SlcanBus | None = None
@@ -418,6 +441,7 @@ class ApiState:
         self._speed_generation = {node_id: 0 for node_id in AXES}
         self._speed_generation_lock = threading.Lock()
         self._control_priority = threading.Event()
+        self.motion_runtime = PlannedMotionRuntime()
         self._speed_lease_until = {node_id: 0.0 for node_id in AXES}
         self._speed_lease_speed = {node_id: 0 for node_id in AXES}
         self._speed_heartbeat_at = {node_id: 0.0 for node_id in AXES}
@@ -485,6 +509,7 @@ class ApiState:
             reason="api_process_started",
         )
         self._safety_stop = threading.Event()
+        self._motion_control_stop = threading.Event()
         self._motion_trace_stop = threading.Event()
         self._motion_trace_wakeup = threading.Event()
         self._motion_trace_thread = threading.Thread(
@@ -495,6 +520,11 @@ class ApiState:
         self._safety_thread = threading.Thread(
             target=self._safety_loop,
             name="gimbal-safety-watchdog",
+            daemon=True,
+        )
+        self._motion_control_thread = threading.Thread(
+            target=self._motion_control_loop,
+            name="gimbal-planned-position",
             daemon=True,
         )
         self._status_thread = threading.Thread(
@@ -519,6 +549,7 @@ class ApiState:
                 details={"gpio17_changed": False, "can_command_sent": False},
             )
         self._safety_thread.start()
+        self._motion_control_thread.start()
         self._motion_trace_thread.start()
         self._status_thread.start()
         self._health_thread.start()
@@ -623,6 +654,17 @@ class ApiState:
         """Atomically arbitrate manual CAN commands against the Pan sweep."""
 
         with self._motor_command_gate:
+            if self.motion_runtime.has_reference(node_id):
+                position_stop = path == "/api/motor/stop" or (
+                    path == "/api/motor/speed" and speed_rpm == 0
+                )
+                if position_stop:
+                    return HTTPStatus.ACCEPTED, self.stop_planned_position(node_id)
+                return HTTPStatus.CONFLICT, {
+                    "status": "error",
+                    "message": "axis is in planned-position mode; release its position reference before using speed, zero, or CAN-enable controls",
+                    "motion": self.motion_runtime.snapshot()["axes"][str(node_id)],
+                }
             with self._experiment_lock:
                 active = self._experiment_session_id is not None
             if not active:
@@ -650,6 +692,134 @@ class ApiState:
                 "message": "Pan is reserved by the active experiment; cancel it before another CAN control command",
             }
 
+    def dispatch_motion_command(
+        self,
+        path: str,
+        node_id: int,
+        command: Callable[[], dict[str, Any]],
+    ) -> tuple[HTTPStatus, dict[str, Any]]:
+        """Serialize planned-mode state changes against experiments and manual commands."""
+
+        _validate_axis(node_id)
+        with self._motor_command_gate:
+            with self._experiment_lock:
+                if self._experiment_session_id is not None:
+                    return HTTPStatus.CONFLICT, {
+                        "status": "error",
+                        "message": "a CAN experiment owns the control channel; cancel it before planned-position control",
+                    }
+            result = command()
+            if path != "/api/motion/stop":
+                self.request_status_refresh()
+            motion = result.get("motion") if isinstance(result, dict) else None
+            if (
+                isinstance(result, dict)
+                and result.get("status") in {"blocked", "busy"}
+            ) or (isinstance(motion, dict) and motion.get("released") is False):
+                return HTTPStatus.CONFLICT, result
+            return HTTPStatus.OK, result
+
+    def capture_position_reference(
+        self,
+        node_id: int,
+        *,
+        minimum_angle_deg: float | None = None,
+        maximum_angle_deg: float | None = None,
+    ) -> dict[str, Any]:
+        """Capture 0x31 as a temporary reference without homing or zeroing."""
+
+        _validate_axis(node_id)
+        if not self.motor_power.read().logical_on:
+            return {"status": "blocked", "node_id": node_id, "reason": "motor_power_gpio17_is_off"}
+        with self._speed_generation_lock:
+            can_enabled = self._can_enabled_cache.get(node_id)
+        if can_enabled is not True:
+            return {
+                "status": "blocked",
+                "node_id": node_id,
+                "reason": "CAN enable must be confirmed before capturing a planned-position reference",
+            }
+        with self._control_command():
+            if not self.io_lock.acquire(timeout=CAN_COMMAND_TIMEOUT):
+                return {"status": "busy", "node_id": node_id, "reason": "CAN control channel is busy"}
+            try:
+                if not self.motor_power.read().logical_on:
+                    return {"status": "blocked", "node_id": node_id, "reason": "motor_power_gpio17_is_off"}
+                with self.bus_session() as bus:
+                    enabled = bus.read_enable(node_id, timeout=CAN_STATUS_TIMEOUT)
+                    if enabled is not True:
+                        self._can_enabled_cache[node_id] = enabled
+                        return {
+                            "status": "blocked",
+                            "node_id": node_id,
+                            "can_enabled": enabled,
+                            "reason": "CAN enable could not be confirmed",
+                        }
+                    coordinate = bus.read_encoder(node_id, timeout=CAN_STATUS_TIMEOUT)
+                    speed = bus.read_speed(node_id, timeout=CAN_STATUS_TIMEOUT)
+                self._can_enabled_cache[node_id] = True
+                result = self.motion_runtime.capture_reference(
+                    node_id,
+                    coordinate_counts=int(coordinate.axis),
+                    speed_rpm=int(speed.rpm),
+                    minimum_angle_deg=minimum_angle_deg,
+                    maximum_angle_deg=maximum_angle_deg,
+                )
+                self._claim_speed(node_id)
+                self._set_speed_lease(node_id, 0)
+            finally:
+                self.io_lock.release()
+        self._record_event(
+            "planned_position_reference_captured",
+            source="operator_panel",
+            reason="captured_current_encoder_coordinate_without_homing_or_zeroing",
+            details={"node_id": node_id, **result},
+        )
+        return {"status": "ok", "motion": result}
+
+    def set_planned_position_target(self, node_id: int, target_degrees: float) -> dict[str, Any]:
+        _validate_axis(node_id)
+        if not self.motor_power.read().logical_on:
+            return {"status": "blocked", "node_id": node_id, "reason": "motor_power_gpio17_is_off"}
+        with self._speed_generation_lock:
+            can_enabled = self._can_enabled_cache.get(node_id)
+        if can_enabled is not True:
+            return {
+                "status": "blocked",
+                "node_id": node_id,
+                "reason": "CAN enable is not confirmed",
+            }
+        result = self.motion_runtime.set_target(node_id, target_degrees)
+        self._record_event(
+            "planned_position_target_accepted",
+            source="operator_panel",
+            reason="jerk_limited_absolute_target_accepted",
+            details={"node_id": node_id, **result},
+        )
+        return {"status": "accepted", "motion": result}
+
+    def stop_planned_position(self, node_id: int) -> dict[str, Any]:
+        _validate_axis(node_id)
+        result = self.motion_runtime.request_stop(node_id)
+        self._record_event(
+            "planned_position_stop_requested",
+            source="operator_panel",
+            reason="jerk_limited_stop_requested",
+            details={"node_id": node_id, **result},
+        )
+        return {"status": "stopping", "motion": result}
+
+    def release_position_reference(self, node_id: int) -> dict[str, Any]:
+        _validate_axis(node_id)
+        result = self.motion_runtime.release_reference(node_id)
+        self._record_event(
+            "planned_position_reference_released",
+            source="operator_panel",
+            reason="returned_axis_to_speed_control_mode",
+            details={"node_id": node_id, **result},
+        )
+        return {"status": "ok", "motion": result}
+
     def _assert_experiment_owner(self, session_id: str) -> None:
         with self._experiment_lock:
             if not session_id or self._experiment_session_id != session_id:
@@ -671,6 +841,13 @@ class ApiState:
 
     def _experiment_preflight(self) -> dict[str, Any]:
         state = self._experiment_monitor()
+        if self.motion_runtime.has_reference(1) or self.motion_runtime.has_reference(2):
+            return {
+                **state,
+                "pan_online": False,
+                "pan_can_enabled": False,
+                "error": "release planned-position mode on both axes before starting an experiment",
+            }
         if state["motor_power_enabled"] is not True:
             return {**state, "pan_online": False, "pan_can_enabled": False}
         if not self.io_lock.acquire(timeout=CAN_COMMAND_TIMEOUT):
@@ -906,6 +1083,138 @@ class ApiState:
             with self._transport_lock:
                 self._can_reopen_count += 1
                 self._can_transport_state = "recovering"
+
+    def _motion_control_loop(self) -> None:
+        """Stream jerk-limited F5 targets from the Pi, never from the browser."""
+
+        last_step_at: float | None = None
+        next_deadline = time.monotonic()
+        last_feedback_at = {node_id: 0.0 for node_id in AXES}
+        while not self._motion_control_stop.is_set():
+            if not self.motion_runtime.has_active_motion():
+                last_step_at = None
+                self._motion_control_stop.wait(0.01)
+                next_deadline = time.monotonic()
+                continue
+
+            now = time.monotonic()
+            if now < next_deadline:
+                self._motion_control_stop.wait(next_deadline - now)
+                continue
+            lateness = now - next_deadline
+            if lateness >= POSITION_UPDATE_PERIOD_SECONDS:
+                missed = int(lateness / POSITION_UPDATE_PERIOD_SECONDS)
+                self.motion_runtime.note_missed_deadline(max(1, missed))
+                next_deadline += missed * POSITION_UPDATE_PERIOD_SECONDS
+
+            if self._control_priority.is_set():
+                self.motion_runtime.note_busy_tick()
+                next_deadline = time.monotonic() + POSITION_UPDATE_PERIOD_SECONDS
+                continue
+            if not self.io_lock.acquire(blocking=False):
+                self.motion_runtime.note_busy_tick()
+                next_deadline = time.monotonic() + POSITION_UPDATE_PERIOD_SECONDS
+                continue
+
+            setpoints = []
+            try:
+                if not self.motor_power.read().logical_on:
+                    for node_id in AXES:
+                        if self.motion_runtime.has_active_motion(node_id):
+                            self.motion_runtime.fail(node_id, "GPIO17 motor power became unavailable")
+                    self._record_event(
+                        "planned_position_fault",
+                        source="position_controller",
+                        reason="motor_power_unavailable_during_motion",
+                    )
+                    continue
+
+                now = time.monotonic()
+                dt = (
+                    POSITION_UPDATE_PERIOD_SECONDS
+                    if last_step_at is None
+                    else min(0.05, max(POSITION_UPDATE_PERIOD_SECONDS, now - last_step_at))
+                )
+                setpoints = self.motion_runtime.step(dt, now=now)
+                last_step_at = now
+                awaiting_feedback = self.motion_runtime.axes_awaiting_feedback()
+                with self.bus_session() as bus:
+                    for setpoint in setpoints:
+                        if not self.motion_runtime.is_current(setpoint):
+                            continue
+                        bus.send_absolute_position(
+                            setpoint.node_id,
+                            speed_rpm=setpoint.speed_limit_rpm,
+                            acceleration=setpoint.acceleration,
+                            counts=setpoint.target_coordinate_counts,
+                            write_timeout=EXPERIMENT_CAN_WRITE_TIMEOUT,
+                        )
+                        self.motion_runtime.mark_sent(setpoint)
+
+                    for node_id in awaiting_feedback:
+                        if not self.motion_runtime.has_active_motion(node_id):
+                            continue
+                        axis_snapshot = self.motion_runtime.snapshot()["axes"][str(node_id)]
+                        feedback_due = now - last_feedback_at[node_id] >= POSITION_FEEDBACK_INTERVAL_SECONDS
+                        keepalive_due = (
+                            axis_snapshot["last_send_age_seconds"] is None
+                            or axis_snapshot["last_send_age_seconds"] >= POSITION_KEEPALIVE_SECONDS
+                        )
+                        if keepalive_due:
+                            hold = self.motion_runtime.hold_setpoint(node_id)
+                            if hold is not None and self.motion_runtime.is_current(hold):
+                                bus.send_absolute_position(
+                                    hold.node_id,
+                                    speed_rpm=hold.speed_limit_rpm,
+                                    acceleration=hold.acceleration,
+                                    counts=hold.target_coordinate_counts,
+                                    write_timeout=EXPERIMENT_CAN_WRITE_TIMEOUT,
+                                )
+                                self.motion_runtime.mark_sent(hold)
+                        if feedback_due:
+                            coordinate = bus.read_encoder(node_id, timeout=CAN_STATUS_TIMEOUT)
+                            speed = bus.read_speed(node_id, timeout=CAN_STATUS_TIMEOUT)
+                            last_feedback_at[node_id] = time.monotonic()
+                            self.motion_runtime.update_feedback(
+                                node_id,
+                                coordinate_counts=coordinate.axis,
+                                speed_rpm=int(speed.rpm),
+                                now=last_feedback_at[node_id],
+                            )
+            except (GimbalCanError, GpioError, OSError, TimeoutError, ValueError) as exc:
+                error = f"{type(exc).__name__}: {exc}"
+                failed_nodes = [point.node_id for point in setpoints]
+                if not failed_nodes:
+                    failed_nodes = self.motion_runtime.axes_awaiting_feedback()
+                for node_id in set(failed_nodes):
+                    self.motion_runtime.fail(node_id, error)
+                    try:
+                        with self.bus_session() as bus:
+                            bus.send_speed(
+                                node_id,
+                                speed_rpm=0,
+                                clockwise=False,
+                                acceleration=SPEED_ACCELERATION,
+                                write_timeout=EXPERIMENT_CAN_WRITE_TIMEOUT,
+                            )
+                    except (GimbalCanError, OSError, TimeoutError, ValueError):
+                        self._drop_bus()
+                self._mark_can_failure(error)
+                self._record_event(
+                    "planned_position_fault",
+                    source="position_controller",
+                    reason="can_position_update_failed",
+                    details={"nodes": sorted(set(failed_nodes)), "error": error},
+                )
+            finally:
+                self.io_lock.release()
+
+            next_deadline += POSITION_UPDATE_PERIOD_SECONDS
+            now = time.monotonic()
+            if next_deadline <= now:
+                skipped = int((now - next_deadline) / POSITION_UPDATE_PERIOD_SECONDS) + 1
+                self.motion_runtime.note_missed_deadline(skipped)
+                next_deadline += skipped * POSITION_UPDATE_PERIOD_SECONDS
 
     def _can_transport_payload(self) -> dict[str, Any]:
         now = time.monotonic()
@@ -1372,7 +1681,11 @@ class ApiState:
         lease_remaining: float | None,
     ) -> None:
         started_at = time.monotonic()
-        if self._control_priority.is_set() or not self.io_lock.acquire(blocking=False):
+        if (
+            self._control_priority.is_set()
+            or self.motion_runtime.has_active_motion()
+            or not self.io_lock.acquire(blocking=False)
+        ):
             with self._motion_trace_lock:
                 self._motion_trace_metrics["busy_skips"] += 1
             self._append_motion_trace(
@@ -1470,7 +1783,7 @@ class ApiState:
             self._motion_trace_wakeup.clear()
             with self._experiment_lock:
                 experiment_active = self._experiment_session_id is not None
-            if experiment_active:
+            if experiment_active or self.motion_runtime.has_active_motion():
                 self._motion_trace_wakeup.wait(MOTION_TRACE_SAMPLE_INTERVAL)
                 continue
             started_at = time.monotonic()
@@ -1756,6 +2069,35 @@ class ApiState:
         reason: str,
         details: dict[str, Any],
     ) -> tuple[bool, dict[str, Any]]:
+        """Serialize watchdog stop actions against operator mode handoffs."""
+
+        with self._motor_command_gate:
+            eligible = [
+                node_id
+                for node_id in node_ids
+                if not self.motion_runtime.has_reference(node_id)
+            ]
+            if not eligible:
+                return True, {
+                    **details,
+                    "skipped_nodes": list(node_ids),
+                    "reason": "planned_position_controller_owns_the_axis",
+                }
+            return self._stop_and_hold_power_locked(
+                eligible,
+                source=source,
+                reason=reason,
+                details=details,
+            )
+
+    def _stop_and_hold_power_locked(
+        self,
+        node_ids: list[int],
+        *,
+        source: str,
+        reason: str,
+        details: dict[str, Any],
+    ) -> tuple[bool, dict[str, Any]]:
         """Try a verified CAN stop and never change GPIO17 automatically.
 
         A failed CAN stop is intentionally left visible as an unresolved
@@ -1968,6 +2310,8 @@ class ApiState:
             payload["observability"] = self.observability_snapshot()
             payload["imu"] = _read_imu_observer_status()
             payload["experiment"] = self.experiment_runtime.snapshot()
+            payload["motion_control"] = self.motion_runtime.snapshot()
+            payload["runtime_release"] = copy.deepcopy(getattr(self, "runtime_identity", None))
             return payload
 
     def _status_loop(self) -> None:
@@ -2009,13 +2353,28 @@ class ApiState:
 
     def close(self) -> None:
         self.experiment_runtime.close(timeout=15.0)
+        for node_id in AXES:
+            if self.motion_runtime.has_active_motion(node_id):
+                self.motion_runtime.request_stop(node_id)
+        settle_deadline = time.monotonic() + 15.0
+        while self.motion_runtime.has_active_motion() and time.monotonic() < settle_deadline:
+            time.sleep(0.01)
+        if self.motion_runtime.has_active_motion():
+            self._record_event(
+                "planned_position_shutdown_stop_unconfirmed",
+                source="service_shutdown",
+                reason="planned_stop_did_not_reach_encoder_confirmed_settle_before_timeout",
+                details={"timeout_seconds": 15.0, "motor_power_cut": False},
+            )
         self._safety_stop.set()
+        self._motion_control_stop.set()
         self._motion_trace_stop.set()
         self._motion_trace_wakeup.set()
         self._status_stop.set()
         self._health_stop.set()
         self._status_wakeup.set()
         self._safety_thread.join(timeout=1.0)
+        self._motion_control_thread.join(timeout=1.0)
         self._motion_trace_thread.join(timeout=1.0)
         self._status_thread.join(timeout=1.0)
         self._health_thread.join(timeout=1.0)
@@ -2048,7 +2407,11 @@ class ApiState:
                 "safety": self._speed_safety_payload(),
                 "can_transport": self._can_transport_payload(),
             }
-        if self._control_priority.is_set() or not self.io_lock.acquire(timeout=STATUS_LOCK_WAIT):
+        if (
+            self._control_priority.is_set()
+            or self.motion_runtime.has_active_motion()
+            or not self.io_lock.acquire(timeout=STATUS_LOCK_WAIT)
+        ):
             raise StatusBusy("CAN bus is reserved for an explicit control command")
         try:
             with self.bus_session() as bus:
@@ -2251,6 +2614,9 @@ class ApiState:
         client: str | None = None,
     ) -> dict[str, Any]:
         _validate_axis(node_id)
+        motion_runtime = getattr(self, "motion_runtime", None)
+        if motion_runtime is not None and motion_runtime.has_reference(node_id):
+            raise ValueError("release planned-position mode before issuing a speed command")
         if not -MAX_SPEED_RPM <= speed_rpm <= MAX_SPEED_RPM:
             raise ValueError(f"speed_rpm must be between {-MAX_SPEED_RPM} and {MAX_SPEED_RPM}")
         motor_power = self.motor_power.read()
@@ -2569,6 +2935,13 @@ class ApiState:
 
     def zero(self, node_id: int) -> dict[str, Any]:
         _validate_axis(node_id)
+        motion_runtime = getattr(self, "motion_runtime", None)
+        if motion_runtime is not None and motion_runtime.has_reference(node_id):
+            return {
+                "status": "blocked",
+                "node_id": node_id,
+                "reason": "release planned-position mode before changing the encoder zero",
+            }
         if not self.motor_power.read().logical_on:
             self._clear_speed_leases()
             return {
@@ -2609,6 +2982,14 @@ class ApiState:
 
     def set_can_enable(self, node_id: int, enabled: bool) -> dict[str, Any]:
         _validate_axis(node_id)
+        motion_runtime = getattr(self, "motion_runtime", None)
+        if motion_runtime is not None and motion_runtime.has_reference(node_id):
+            return {
+                "status": "blocked",
+                "node_id": node_id,
+                "enabled": enabled,
+                "reason": "release planned-position mode before changing CAN enable state",
+            }
         if not self.motor_power.read().logical_on:
             self._clear_speed_leases()
             return {
@@ -2739,6 +3120,9 @@ class ApiState:
             experiment_runtime = getattr(self, "experiment_runtime", None)
             if experiment_runtime is not None:
                 experiment_runtime.cancel()
+            motion_runtime = getattr(self, "motion_runtime", None)
+            if motion_runtime is not None:
+                motion_runtime.deactivate_all()
             self._clear_speed_leases(stop_trace=True)
             for node_id in AXES:
                 self._claim_speed(node_id)
@@ -3117,6 +3501,18 @@ class Handler(BaseHTTPRequestHandler):
                 )
                 self._json(HTTPStatus.OK, {"status": "ok", **trace})
                 return
+            if path == "/api/motion/position/trace":
+                query = parse_qs(urlparse(self.path).query)
+                raw_node_id = query.get("axis", [None])[0]
+                if raw_node_id is None:
+                    raise ValueError("axis is required")
+                trace = self.state.motion_runtime.trace_snapshot(
+                    int(raw_node_id),
+                    after_sequence=int(query.get("after_sequence", ["0"])[0]),
+                    limit=int(query.get("limit", ["512"])[0]),
+                )
+                self._json(HTTPStatus.OK, {"status": "ok", **trace})
+                return
             if path == "/api/events":
                 query = parse_qs(urlparse(self.path).query)
                 raw_limit = query.get("limit", [str(EVENT_STATUS_LIMIT)])[0]
@@ -3189,6 +3585,45 @@ class Handler(BaseHTTPRequestHandler):
                     "/api/motor/speed/heartbeat",
                 }:
                     self.state.request_status_refresh()
+                self._json(status, result)
+                return
+            elif path in {
+                "/api/motion/position/reference",
+                "/api/motion/position/target",
+                "/api/motion/position/stop",
+                "/api/motion/position/release",
+            }:
+                node_id = int(payload.get("node_id"))
+                if path == "/api/motion/position/reference":
+                    minimum_value = payload.get("minimum_angle_deg")
+                    maximum_value = payload.get("maximum_angle_deg")
+                    if isinstance(minimum_value, bool) or (
+                        minimum_value is not None and not isinstance(minimum_value, (int, float))
+                    ):
+                        raise ValueError("minimum_angle_deg must be a number")
+                    if isinstance(maximum_value, bool) or (
+                        maximum_value is not None and not isinstance(maximum_value, (int, float))
+                    ):
+                        raise ValueError("maximum_angle_deg must be a number")
+                    def action() -> dict[str, Any]:
+                        return self.state.capture_position_reference(
+                            node_id,
+                            minimum_angle_deg=None if minimum_value is None else float(minimum_value),
+                            maximum_angle_deg=None if maximum_value is None else float(maximum_value),
+                        )
+                elif path == "/api/motion/position/target":
+                    target_value = payload.get("target_degrees")
+                    if isinstance(target_value, bool) or not isinstance(target_value, (int, float)):
+                        raise ValueError("target_degrees must be a number")
+                    def action() -> dict[str, Any]:
+                        return self.state.set_planned_position_target(node_id, float(target_value))
+                elif path == "/api/motion/position/stop":
+                    def action() -> dict[str, Any]:
+                        return self.state.stop_planned_position(node_id)
+                else:
+                    def action() -> dict[str, Any]:
+                        return self.state.release_position_reference(node_id)
+                status, result = self.state.dispatch_motion_command(path, node_id, action)
                 self._json(status, result)
                 return
             elif path == "/api/power/motor":

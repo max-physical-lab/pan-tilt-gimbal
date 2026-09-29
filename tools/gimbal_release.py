@@ -38,6 +38,65 @@ CAMERA_STREAM_DEPLOYER = "deploy/deploy-gimbal-camera-stream-release.sh"
 APPROVED_CAMERA_STREAM_DEPLOYER_SHA256 = "3b589df5c9d92e25924183ad24973a5852d74fb0be5e349559d5d9616b2f8aa7"
 CAMERA_STREAM_ENGINE = "tools/gimbal_camera_stream_deploy.py"
 APPROVED_CAMERA_STREAM_ENGINE_SHA256 = "fc82af9b31caf07a2b6fab984eb0fe890c828784213aa72e970c3c5f1960af95"
+CONTROL_RUNTIME_DEPLOYER = "deploy/deploy-gimbal-control-runtime-release.sh"
+APPROVED_CONTROL_RUNTIME_DEPLOYER_SHA256 = "54f0ef9e665c717163405b1039d454c9af60901badb80cb45a4ab10f93c52e10"
+CONTROL_RUNTIME_ENGINE = "tools/gimbal_control_runtime_deploy.py"
+APPROVED_CONTROL_RUNTIME_ENGINE_SHA256 = "10833f534a581502632a4faa24fe7852a560c206212e27ba2832392629b44e2a"
+CONTROL_RUNTIME_ARTIFACTS = (
+    "src/gimbalctl/__init__.py",
+    "src/gimbalctl/axis_calibration.py",
+    "src/gimbalctl/gimbal_can.py",
+    "src/gimbalctl/gimbal_sweep.py",
+    "src/gimbalctl/gimbal_sweep_runtime.py",
+    "src/gimbalctl/gpio.py",
+    "src/gimbalctl/motion.py",
+    "src/gimbalctl/motion_runtime.py",
+    "src/gimbalctl/release_identity.py",
+    "tools/gimbal_control_api.py",
+)
+CONTROL_RUNTIME_PREFLIGHT_CHECKS = frozenset(
+    {
+        "host_is_lyra",
+        "legacy_monolith_is_active",
+        "control_api_healthy",
+        "motor_power_gpio17_is_low",
+        "gpio17_pin_readback_low",
+        "speed_leases_idle",
+        "experiment_runtime_idle",
+        "planned_motion_is_idle",
+        "no_imu_capture_active",
+        "fixed_can_device_is_present",
+        "can_device_has_no_foreign_owner",
+        "split_control_core_is_inactive",
+        "release_root_is_managed",
+        "release_destination_is_unused",
+        "runtime_dropin_is_absent_or_managed",
+        "tailnet_api_listener_is_expected",
+        "tailnet_gate_is_available",
+        "panel_state_is_readable",
+        "systemd_state_is_readable",
+        "privileged_execution_available",
+    }
+)
+CONTROL_RUNTIME_RUNTIME_CHECKS = frozenset(
+    {
+        "api_service_active",
+        "current_release_matches",
+        "process_release_matches",
+        "loaded_artifact_hashes_match",
+        "api_status_ready",
+        "tilt_ratio_is_four_to_one",
+        "planned_position_mode_is_200hz",
+        "motor_power_gpio17_unchanged",
+        "gpio17_pin_readback_low",
+        "panel_service_restored",
+        "imu_observer_unchanged",
+        "other_services_unchanged",
+        "can_device_has_no_foreign_owner",
+        "systemd_state_is_readable",
+        "tailnet_api_listener_is_expected",
+    }
+)
 CAMERA_STREAM_ARTIFACTS = (
     "deploy/pan-tilt-gimbal-camera.service",
     "deploy/pan-tilt-gimbal-camera-mediamtx.yml",
@@ -273,19 +332,18 @@ COMPONENTS: dict[str, dict[str, Any]] = {
         "reason": None,
     },
     "gimbal-control-runtime": {
-        "description": "Shared CAN control owner, protocol, and runtime dependencies",
+        "description": "Existing monolithic CAN owner, planned-position controller, and shared runtime dependencies",
         "host": LYRA_HOST,
         "target": LYRA_TARGET,
-        "services": [
-            _service("pan-tilt-gimbal-control.service", "restart"),
-            _service("pan-tilt-gimbal-api.service", "restart"),
-        ],
-        "deployer": None,
-        "artifact_paths": [],
+        "services": [_service("pan-tilt-gimbal-api.service", "restart")],
+        "deployer": CONTROL_RUNTIME_DEPLOYER,
+        "artifact_paths": list(CONTROL_RUNTIME_ARTIFACTS),
         "generated_artifacts": [],
-        "deployer_sha256": None,
-        "supported": False,
-        "reason": "The CAN owner needs an explicit, quiescent maintenance-window handoff adapter.",
+        "deployer_sha256": APPROVED_CONTROL_RUNTIME_DEPLOYER_SHA256,
+        "adapter_engine": CONTROL_RUNTIME_ENGINE,
+        "adapter_engine_sha256": APPROVED_CONTROL_RUNTIME_ENGINE_SHA256,
+        "supported": True,
+        "reason": None,
     },
     "gimbal-api": {
         "description": "HTTP API facade without CAN-device ownership",
@@ -579,7 +637,6 @@ SERVICE_ACTION_ALLOWLIST: dict[str, frozenset[tuple[str, str]]] = {
     ),
     "gimbal-control-runtime": frozenset(
         {
-            ("pan-tilt-gimbal-control.service", "restart"),
             ("pan-tilt-gimbal-api.service", "restart"),
         }
     ),
@@ -676,6 +733,7 @@ CONTROL_RUNTIME_PATHS = {
     "src/gimbalctl/gimbal_sweep_runtime.py",
     "src/gimbalctl/gpio.py",
     "src/gimbalctl/motion.py",
+    "src/gimbalctl/motion_runtime.py",
     "src/gimbalctl/control_rpc.py",
     "src/gimbalctl/release_identity.py",
     "tools/gimbal_control_core.py",
@@ -733,6 +791,8 @@ RELEASE_TOOLING_PATHS = {
     "deploy/deploy-gimbal-api-atomic.sh",
     "deploy/deploy-gimbal-imu-observer.sh",
     "deploy/deploy-gimbal-serial-isolation.sh",
+    CONTROL_RUNTIME_DEPLOYER,
+    CONTROL_RUNTIME_ENGINE,
     "tools/gimbal_release.py",
     "tests/test_gimbal_release.py",
     "docs/gimbal-release.md",
@@ -1081,6 +1141,8 @@ def _component_supported(
     deployer: dict[str, Any] | None,
     firmware_hash: str | None,
     adapter_engine_record: dict[str, Any] | None = None,
+    *,
+    allow_historical_camera_engine: bool = False,
 ) -> tuple[bool, list[str]]:
     spec = COMPONENTS[component_id]
     reasons: list[str] = []
@@ -1130,6 +1192,32 @@ def _component_supported(
         changed_paths = {item["path"] for item in changed}
         if not changed_paths.issubset(set(IMU_OBSERVER_ARTIFACTS) | {IMU_OBSERVER_DEPLOYER}):
             reasons.append("The IMU observer release contains paths outside its reviewed runtime closure.")
+    elif component_id == "gimbal-control-runtime":
+        if commit != head_at_plan:
+            reasons.append("The control-runtime release adapter reads the checked-out HEAD; candidate must be HEAD.")
+        if (
+            deployer is None
+            or deployer.get("path") != CONTROL_RUNTIME_DEPLOYER
+            or deployer.get("sha256") != APPROVED_CONTROL_RUNTIME_DEPLOYER_SHA256
+            or deployer.get("mode") != "100755"
+        ):
+            reasons.append("The control-runtime release wrapper is absent or does not match its pinned hash.")
+        if (
+            adapter_engine_record is None
+            or adapter_engine_record.get("path") != CONTROL_RUNTIME_ENGINE
+            or adapter_engine_record.get("sha256") != APPROVED_CONTROL_RUNTIME_ENGINE_SHA256
+            or adapter_engine_record.get("mode") != "100644"
+        ):
+            reasons.append("The control-runtime release engine is absent or does not match its pinned hash.")
+        if any(item["change"] == "D" for item in changed):
+            reasons.append("The control-runtime release adapter does not support deleting runtime artifacts.")
+        if [item.get("path") for item in artifacts] != list(CONTROL_RUNTIME_ARTIFACTS) or any(
+            item.get("sha256") is None for item in artifacts
+        ):
+            reasons.append("The exact monolithic control-runtime artifact set is unavailable.")
+        changed_paths = {item["path"] for item in changed}
+        if not changed_paths.issubset(set(CONTROL_RUNTIME_ARTIFACTS)):
+            reasons.append("The control-runtime release contains paths outside its reviewed monolithic runtime closure.")
     elif component_id == "camera-stream":
         if commit != head_at_plan:
             reasons.append("The camera-stream adapter reads the checked-out HEAD; candidate must be HEAD.")
@@ -1143,10 +1231,13 @@ def _component_supported(
         if (
             adapter_engine_record is None
             or adapter_engine_record.get("path") != CAMERA_STREAM_ENGINE
-            or adapter_engine_record.get("sha256") != APPROVED_CAMERA_STREAM_ENGINE_SHA256
+            or (
+                not allow_historical_camera_engine
+                and adapter_engine_record.get("sha256") != APPROVED_CAMERA_STREAM_ENGINE_SHA256
+            )
             or adapter_engine_record.get("mode") != "100644"
         ):
-            reasons.append("The camera-stream release engine is absent or does not match its pinned hash.")
+            reasons.append("The camera-stream release engine is absent or does not match its approved source.")
         if any(item["change"] == "D" for item in changed):
             reasons.append("The camera-stream adapter does not support deleting runtime artifacts.")
         if [item.get("path") for item in artifacts] != list(CAMERA_STREAM_ARTIFACTS) or any(
@@ -1170,6 +1261,7 @@ def build_manifest(
     created_at_utc: str | None = None,
     head_at_plan: str | None = None,
     git: GitRepository | None = None,
+    allow_historical_camera_engine: bool = False,
 ) -> dict[str, Any]:
     root = root.resolve()
     if root.name != REPOSITORY_NAME:
@@ -1270,6 +1362,29 @@ def build_manifest(
                     "mode": mode,
                     "sha256": hashlib.sha256(content).hexdigest(),
                 }
+        elif component_id == "gimbal-control-runtime":
+            closure = set(CONTROL_RUNTIME_ARTIFACTS)
+            dirty_closure = sorted(dirty.intersection(candidate_paths | closure))
+            if dirty_closure:
+                raise ReleaseError("Dirty candidate or control-runtime artifact path(s): " + ", ".join(dirty_closure))
+            for path in CONTROL_RUNTIME_ARTIFACTS:
+                artifact_records.append(_artifact_record(git, commit, path))
+            deployer_file = git.file_at(commit, CONTROL_RUNTIME_DEPLOYER)
+            if deployer_file is not None:
+                mode, content = deployer_file
+                deployer_record = {
+                    "path": CONTROL_RUNTIME_DEPLOYER,
+                    "mode": mode,
+                    "sha256": hashlib.sha256(content).hexdigest(),
+                }
+            engine_file = git.file_at(commit, CONTROL_RUNTIME_ENGINE)
+            if engine_file is not None:
+                mode, content = engine_file
+                adapter_engine_record = {
+                    "path": CONTROL_RUNTIME_ENGINE,
+                    "mode": mode,
+                    "sha256": hashlib.sha256(content).hexdigest(),
+                }
         elif component_id == "camera-stream":
             closure = set(CAMERA_STREAM_ARTIFACTS) | {CAMERA_STREAM_DEPLOYER, CAMERA_STREAM_ENGINE}
             dirty_closure = sorted(dirty.intersection(candidate_paths | closure))
@@ -1305,6 +1420,7 @@ def build_manifest(
             deployer_record,
             firmware_hash,
             adapter_engine_record,
+            allow_historical_camera_engine=allow_historical_camera_engine,
         )
         service_actions = [dict(item) for item in spec["services"]]
         component_record = {
@@ -1321,13 +1437,13 @@ def build_manifest(
                 ],
                 "deployer": deployer_record,
                 "transfer_artifacts": artifact_records
-                if component_id in {"legacy-tft-migration", "tailnet-panel", "imu-observer", "camera-stream"}
+                if component_id in {"legacy-tft-migration", "gimbal-control-runtime", "tailnet-panel", "imu-observer", "camera-stream"}
                 else [],
                 "apply_supported": supported,
                 "refusal_reasons": refusal_reasons,
                 "introduced_by": spec.get("introduced_by"),
             }
-        if component_id == "camera-stream":
+        if component_id in {"gimbal-control-runtime", "camera-stream"}:
             component_record["adapter_engine"] = adapter_engine_record
         component_records.append(component_record)
 
@@ -1377,6 +1493,7 @@ def revalidate_manifest(
     *,
     check_dirty: bool,
     git: GitRepository | None = None,
+    for_verify: bool = False,
 ) -> None:
     if manifest.get("schema") != MANIFEST_SCHEMA or manifest.get("repository") != REPOSITORY_NAME:
         raise ReleaseError("Manifest repository or schema is not recognized.")
@@ -1400,6 +1517,7 @@ def revalidate_manifest(
         created_at_utc=created,
         head_at_plan=head_at_plan,
         git=git,
+        allow_historical_camera_engine=for_verify,
     )
     if expected != manifest:
         raise ReleaseError("Manifest paths, hashes, component mapping, or service set no longer match Git.")
@@ -1429,6 +1547,7 @@ def _load_preflight(path: Path, manifest: dict[str, Any], *, now: datetime | Non
     component_id = preflight.get("component_id")
     expected_checks = {
         "legacy-tft-migration": MIGRATION_PREFLIGHT_CHECKS,
+        "gimbal-control-runtime": CONTROL_RUNTIME_PREFLIGHT_CHECKS,
         "tailnet-panel": TAILNET_PANEL_PREFLIGHT_CHECKS,
         "imu-observer": IMU_OBSERVER_PREFLIGHT_CHECKS,
         "camera-stream": CAMERA_STREAM_PREFLIGHT_CHECKS,
@@ -1471,6 +1590,13 @@ def _camera_stream_component(manifest: dict[str, Any]) -> dict[str, Any]:
     return matches[0]
 
 
+def _control_runtime_component(manifest: dict[str, Any]) -> dict[str, Any]:
+    matches = [item for item in manifest["components"] if item["id"] == "gimbal-control-runtime"]
+    if len(matches) != 1:
+        raise ReleaseError("This operation requires exactly one gimbal-control-runtime component.")
+    return matches[0]
+
+
 def _release_id(component: dict[str, Any], commit: str) -> str:
     files = {item["path"]: item["sha256"] for item in component["transfer_artifacts"]}
     digest = hashlib.sha256()
@@ -1487,6 +1613,10 @@ def _release_id(component: dict[str, Any], commit: str) -> str:
         if set(files) != set(IMU_OBSERVER_ARTIFACTS):
             raise ReleaseError("IMU observer transfer set differs from the reviewed exact artifact list.")
         paths = IMU_OBSERVER_ARTIFACTS
+    elif component.get("id") == "gimbal-control-runtime":
+        if set(files) != set(CONTROL_RUNTIME_ARTIFACTS):
+            raise ReleaseError("Control-runtime transfer set differs from the reviewed exact artifact list.")
+        paths = CONTROL_RUNTIME_ARTIFACTS
     elif component.get("id") == "camera-stream":
         if set(files) != set(CAMERA_STREAM_ARTIFACTS):
             raise ReleaseError("Camera-stream transfer set differs from the reviewed exact artifact list.")
@@ -2049,6 +2179,27 @@ def _camera_stream_preflight_receipt(manifest: dict[str, Any], remote: dict[str,
     return receipt
 
 
+def _control_runtime_preflight_receipt(manifest: dict[str, Any], remote: dict[str, Any]) -> dict[str, Any]:
+    checks = remote.get("checks")
+    if not isinstance(checks, dict):
+        raise ReleaseError("Lyra control-runtime preflight returned no checks.")
+    receipt = {
+        "schema": PREFLIGHT_SCHEMA,
+        "manifest_sha256": manifest["manifest_sha256"],
+        "created_at_utc": _now_utc(),
+        "host": LYRA_HOST,
+        "target": LYRA_TARGET,
+        "component_id": "gimbal-control-runtime",
+        "passed": remote.get("passed") is True
+        and set(checks) == CONTROL_RUNTIME_PREFLIGHT_CHECKS
+        and all(value is True for value in checks.values()),
+        "checks": checks,
+        "evidence": remote.get("evidence", {}),
+    }
+    receipt["preflight_sha256"] = _record_digest(receipt, "preflight_sha256")
+    return receipt
+
+
 def _run_tailnet_panel_adapter(
     root: Path,
     mode: str,
@@ -2149,20 +2300,27 @@ def _run_camera_stream_adapter(
         raise ReleaseError("Unsupported camera-stream adapter operation.")
     deployer = component.get("deployer")
     engine = component.get("adapter_engine")
-    if (
-        not isinstance(deployer, dict)
-        or deployer.get("path") != CAMERA_STREAM_DEPLOYER
-        or deployer.get("sha256") != APPROVED_CAMERA_STREAM_DEPLOYER_SHA256
-        or deployer.get("mode") != "100755"
+    for artifact, path, expected_mode, current_hash, label in (
+        (deployer, CAMERA_STREAM_DEPLOYER, "100755", APPROVED_CAMERA_STREAM_DEPLOYER_SHA256, "wrapper"),
+        (engine, CAMERA_STREAM_ENGINE, "100644", APPROVED_CAMERA_STREAM_ENGINE_SHA256, "engine"),
     ):
-        raise ReleaseError("Manifest does not name the pinned camera-stream release wrapper.")
-    if (
-        not isinstance(engine, dict)
-        or engine.get("path") != CAMERA_STREAM_ENGINE
-        or engine.get("sha256") != APPROVED_CAMERA_STREAM_ENGINE_SHA256
-        or engine.get("mode") != "100644"
-    ):
-        raise ReleaseError("Manifest does not name the pinned camera-stream release engine.")
+        if (
+            not isinstance(artifact, dict)
+            or artifact.get("path") != path
+            or artifact.get("mode") != expected_mode
+            or not isinstance(artifact.get("sha256"), str)
+        ):
+            raise ReleaseError(f"Manifest does not name a valid camera-stream release {label}.")
+        if artifact["sha256"] != current_hash:
+            if mode != "verify":
+                raise ReleaseError(f"Manifest does not name the pinned camera-stream release {label}.")
+            historical = GitRepository(root).file_at(commit, path)
+            if (
+                historical is None
+                or historical[0] != expected_mode
+                or hashlib.sha256(historical[1]).hexdigest() != artifact["sha256"]
+            ):
+                raise ReleaseError(f"Manifest camera-stream release {label} does not match its source commit.")
     wrapper_path = root / CAMERA_STREAM_DEPLOYER
     engine_path = root / CAMERA_STREAM_ENGINE
     if (
@@ -2201,8 +2359,60 @@ def _run_camera_stream_adapter(
     return payload
 
 
+def _run_control_runtime_adapter(
+    root: Path,
+    mode: str,
+    component: dict[str, Any],
+    commit: str,
+) -> dict[str, Any]:
+    if mode not in {"preflight", "apply", "verify"}:
+        raise ReleaseError("Unsupported gimbal control-runtime adapter operation.")
+    deployer = component.get("deployer")
+    engine = component.get("adapter_engine")
+    for artifact, path, expected_mode, expected_hash, label in (
+        (deployer, CONTROL_RUNTIME_DEPLOYER, "100755", APPROVED_CONTROL_RUNTIME_DEPLOYER_SHA256, "wrapper"),
+        (engine, CONTROL_RUNTIME_ENGINE, "100644", APPROVED_CONTROL_RUNTIME_ENGINE_SHA256, "engine"),
+    ):
+        if (
+            not isinstance(artifact, dict)
+            or artifact.get("path") != path
+            or artifact.get("mode") != expected_mode
+            or artifact.get("sha256") != expected_hash
+        ):
+            raise ReleaseError(f"Manifest does not name the pinned control-runtime release {label}.")
+    wrapper_path = root / CONTROL_RUNTIME_DEPLOYER
+    engine_path = root / CONTROL_RUNTIME_ENGINE
+    if (
+        hashlib.sha256(wrapper_path.read_bytes()).hexdigest() != APPROVED_CONTROL_RUNTIME_DEPLOYER_SHA256
+        or hashlib.sha256(engine_path.read_bytes()).hexdigest() != APPROVED_CONTROL_RUNTIME_ENGINE_SHA256
+    ):
+        raise ReleaseError("Local control-runtime adapter files differ from their reviewed hashes.")
+    release_id = _release_id(component, commit)
+    pairs = [f"{item['path']}={item['sha256']}" for item in component["transfer_artifacts"]]
+    completed = subprocess.run(
+        ["bash", str(wrapper_path), mode, release_id, commit, *pairs],
+        cwd=root,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        check=False,
+    )
+    stdout = _decode(completed.stdout)
+    stderr = _decode(completed.stderr)
+    try:
+        payload = json.loads(stdout)
+    except json.JSONDecodeError as error:
+        raise ReleaseError(
+            f"Lyra control-runtime adapter returned malformed JSON: {stderr.strip() or stdout.strip()}"
+        ) from error
+    if not isinstance(payload, dict):
+        raise ReleaseError("Lyra control-runtime adapter result must be a JSON object.")
+    if completed.returncode not in {0, 1}:
+        raise ReleaseError("Lyra control-runtime adapter failed: " + str(payload.get("error") or stderr.strip()))
+    return payload
+
+
 def verify_release(root: Path, manifest: dict[str, Any], *, preflight: bool = False) -> dict[str, Any]:
-    revalidate_manifest(root, manifest, check_dirty=preflight)
+    revalidate_manifest(root, manifest, check_dirty=preflight, for_verify=not preflight)
     runtime_components = [item for item in manifest["components"] if item["services"]]
     if not runtime_components:
         return {
@@ -2216,6 +2426,7 @@ def verify_release(root: Path, manifest: dict[str, Any], *, preflight: bool = Fa
     if preflight:
         if len(runtime_components) != 1 or runtime_components[0]["id"] not in {
             "legacy-tft-migration",
+            "gimbal-control-runtime",
             "tailnet-panel",
             "imu-observer",
             "camera-stream",
@@ -2226,6 +2437,8 @@ def verify_release(root: Path, manifest: dict[str, Any], *, preflight: bool = Fa
         component = (
             _migration_component(manifest)
             if runtime_components[0]["id"] == "legacy-tft-migration"
+            else _control_runtime_component(manifest)
+            if runtime_components[0]["id"] == "gimbal-control-runtime"
             else _tailnet_panel_component(manifest)
             if runtime_components[0]["id"] == "tailnet-panel"
             else _camera_stream_component(manifest)
@@ -2240,6 +2453,9 @@ def verify_release(root: Path, manifest: dict[str, Any], *, preflight: bool = Fa
         if component["id"] == "legacy-tft-migration":
             remote = _run_remote(LYRA_TARGET, "preflight", release_id)
             result = _preflight_receipt(manifest, remote)
+        elif component["id"] == "gimbal-control-runtime":
+            remote = _run_control_runtime_adapter(root, "preflight", component, manifest["commit"])
+            result = _control_runtime_preflight_receipt(manifest, remote)
         elif component["id"] == "camera-stream":
             remote = _run_camera_stream_adapter(root, "preflight", component, manifest["commit"])
             result = _camera_stream_preflight_receipt(manifest, remote)
@@ -2275,6 +2491,20 @@ def verify_release(root: Path, manifest: dict[str, Any], *, preflight: bool = Fa
                 "boot_persistence_verified": remote.get("boot_persistence_verified") is True,
                 "backup_dir": remote.get("backup_dir"),
                 "rollback_backup_checks": remote.get("rollback_backup_checks", {}),
+                "rollback_supported": remote.get("rollback_supported") is True,
+            }
+        elif component["id"] == "gimbal-control-runtime":
+            remote = _run_control_runtime_adapter(root, "verify", component, manifest["commit"])
+            report = {
+                "id": component["id"],
+                "host": component["host"],
+                "expected_release_identity": _release_id(component, manifest["commit"]),
+                "source_commit": manifest["commit"],
+                "passed": remote.get("passed") is True,
+                "checks": remote.get("checks", {}),
+                "running_release_identity": remote.get("process", {}),
+                "api_status": remote.get("api_status", {}),
+                "services": remote.get("services", {}),
                 "rollback_supported": remote.get("rollback_supported") is True,
             }
         elif component["id"] == "tailnet-panel":
@@ -2436,6 +2666,79 @@ def _apply_tailnet_panel_release(
         "manifest_sha256": manifest["manifest_sha256"],
         "commit": manifest["commit"],
         "component_ids": ["tailnet-panel"],
+        "release_id": release_id,
+        "target": LYRA_TARGET,
+        "service_actions": component["services"],
+        "backup": {"known": True, "directory": backup_directory},
+        "rollback_supported": True,
+        "reboot_performed": False,
+        "boot_persistence_verified": False,
+        "safety_receipts": {
+            "gpio17_unchanged": True,
+            "temporary_experiments_stopped": False,
+            "can_or_motor_commands_sent": False,
+        },
+    }
+    receipt["receipt_sha256"] = _record_digest(receipt, "receipt_sha256")
+    _atomic_write_new(receipt_path, (json.dumps(receipt, indent=2, sort_keys=True) + "\n").encode("utf-8"))
+    return {"receipt": receipt, "deployer_result": payload}
+
+
+def _apply_control_runtime_release(
+    root: Path,
+    manifest: dict[str, Any],
+    preflight_path: Path,
+    receipt_path: Path,
+) -> dict[str, Any]:
+    component = _control_runtime_component(manifest)
+    if not component["apply_supported"]:
+        raise ReleaseError("Gimbal control-runtime apply is not supported: " + "; ".join(component["refusal_reasons"]))
+    runtime_components = [item for item in manifest["components"] if item["services"]]
+    if len(runtime_components) != 1 or runtime_components[0]["id"] != "gimbal-control-runtime":
+        raise ReleaseError("Control-runtime apply requires exactly one runtime component and no mixed service release.")
+    if [item.get("path") for item in component["transfer_artifacts"]] != list(CONTROL_RUNTIME_ARTIFACTS):
+        raise ReleaseError("Manifest does not contain the exact monolithic control-runtime artifact set.")
+    preflight = _load_preflight(preflight_path, manifest)
+    if preflight.get("component_id") != "gimbal-control-runtime":
+        raise ReleaseError("Preflight receipt is not for the gimbal control-runtime component.")
+    if not receipt_path.parent.is_dir() or not os.access(receipt_path.parent, os.W_OK | os.X_OK):
+        raise ReleaseError(f"Receipt parent directory is not writable: {receipt_path.parent}")
+    if receipt_path.exists() or receipt_path.is_symlink():
+        raise ReleaseError(f"Receipt already exists; refusing to overwrite it: {receipt_path}")
+
+    payload = _run_control_runtime_adapter(root, "apply", component, manifest["commit"])
+    checks = payload.get("checks")
+    release_id = _release_id(component, manifest["commit"])
+    if (
+        payload.get("status") != "success"
+        or payload.get("release_id") != release_id
+        or payload.get("rollback_supported") is not True
+        or payload.get("gpio17_or_can_commands_sent") is not False
+        or not isinstance(checks, dict)
+        or set(checks) != CONTROL_RUNTIME_RUNTIME_CHECKS
+        or not all(value is True for value in checks.values())
+    ):
+        raise ReleaseError(
+            "Lyra control-runtime adapter returned success without the exact process, GPIO17, CAN-owner, "
+            "and service-preservation receipt; deployment state requires read-only verification."
+        )
+    backup_directory = payload.get("backup_directory")
+    if (
+        not isinstance(backup_directory, str)
+        or re.fullmatch(
+            rf"/home/chenliangyu/pan-tilt-gimbal/releases/control-runtime-backups/[0-9]{{8}}T[0-9]{{6}}Z-{release_id[:12]}\.json",
+            backup_directory,
+        ) is None
+    ):
+        raise ReleaseError("Lyra control-runtime adapter returned no valid rollback backup path.")
+
+    receipt = {
+        "schema": RECEIPT_SCHEMA,
+        "status": "success",
+        "created_at_utc": _now_utc(),
+        "manifest_sha256": manifest["manifest_sha256"],
+        "commit": manifest["commit"],
+        "component_ids": ["gimbal-control-runtime"],
         "release_id": release_id,
         "target": LYRA_TARGET,
         "service_actions": component["services"],
@@ -2624,6 +2927,8 @@ def apply_release(
     if manifest["non_head_override"]:
         raise ReleaseError("A non-HEAD plan is read-only and cannot be applied.")
     runtime_components = [item for item in manifest["components"] if item["services"]]
+    if len(runtime_components) == 1 and runtime_components[0]["id"] == "gimbal-control-runtime":
+        return _apply_control_runtime_release(root, manifest, preflight_path, receipt_path)
     if len(runtime_components) == 1 and runtime_components[0]["id"] == "tailnet-panel":
         return _apply_tailnet_panel_release(root, manifest, preflight_path, receipt_path)
     if len(runtime_components) == 1 and runtime_components[0]["id"] == "imu-observer":
@@ -2781,7 +3086,7 @@ def _validate_success_receipt(receipt: dict[str, Any]) -> None:
     if receipt.get("status") != "success":
         raise ReleaseError("Rollback requires a successful, verified release receipt.")
     component_ids = receipt.get("component_ids")
-    if component_ids not in (["legacy-tft-migration"], ["tailnet-panel"], ["imu-observer"], ["camera-stream"]):
+    if component_ids not in (["legacy-tft-migration"], ["gimbal-control-runtime"], ["tailnet-panel"], ["imu-observer"], ["camera-stream"]):
         raise ReleaseError("Rollback is supported only for component_ids naming one approved Lyra runtime component.")
     component_id = component_ids[0]
     if receipt.get("rollback_supported") is not True:
@@ -2814,19 +3119,22 @@ def _validate_success_receipt(receipt: dict[str, Any]) -> None:
     backup_root = (
         "/var/backups/pan-tilt-gimbal-tft-migrations"
         if component_id == "legacy-tft-migration"
+        else "/home/chenliangyu/pan-tilt-gimbal/releases/control-runtime-backups"
+        if component_id == "gimbal-control-runtime"
         else "/var/backups/pan-tilt-gimbal-imu-observer"
         if component_id == "imu-observer"
         else "/var/backups/pan-tilt-gimbal-camera-stream"
         if component_id == "camera-stream"
         else "/var/backups/pan-tilt-gimbal-panel"
     )
+    backup_suffix = r"\.json" if component_id == "gimbal-control-runtime" else ""
     if (
         not isinstance(backup, dict)
         or set(backup) != {"known", "directory"}
         or backup.get("known") is not True
         or not isinstance(backup.get("directory"), str)
         or re.fullmatch(
-            rf"{re.escape(backup_root)}/[0-9]{{8}}T[0-9]{{6}}Z-{receipt['release_id'][:12]}",
+            rf"{re.escape(backup_root)}/[0-9]{{8}}T[0-9]{{6}}Z-{receipt['release_id'][:12]}{backup_suffix}",
             backup["directory"],
         )
         is None
@@ -2916,6 +3224,26 @@ def rollback_release(receipt_path: Path, *, root: Path | None = None) -> dict[st
         component_id = receipt_value["component_ids"][0]
         if component_id == "legacy-tft-migration":
             command = ["bash", str(repository_root / MIGRATION_DEPLOYER), "--rollback", receipt_value["release_id"]]
+        elif component_id == "gimbal-control-runtime":
+            wrapper_path = repository_root / CONTROL_RUNTIME_DEPLOYER
+            engine_path = repository_root / CONTROL_RUNTIME_ENGINE
+            if (
+                not wrapper_path.is_file()
+                or not os.access(wrapper_path, os.X_OK)
+                or hashlib.sha256(wrapper_path.read_bytes()).hexdigest() != APPROVED_CONTROL_RUNTIME_DEPLOYER_SHA256
+                or not engine_path.is_file()
+                or hashlib.sha256(engine_path.read_bytes()).hexdigest() != APPROVED_CONTROL_RUNTIME_ENGINE_SHA256
+            ):
+                raise ReleaseError("Control-runtime rollback adapter files differ from their reviewed hashes.")
+            command = [
+                "bash",
+                str(wrapper_path),
+                "rollback",
+                receipt_value["release_id"],
+                receipt_value["commit"],
+                "--backup",
+                receipt_value["backup"]["directory"],
+            ]
         elif component_id == "camera-stream":
             command = [
                 "bash",
@@ -2964,12 +3292,12 @@ def rollback_release(receipt_path: Path, *, root: Path | None = None) -> dict[st
                 check=False,
             )
         except OSError as error:
-            label = "Legacy TFT" if component_id == "legacy-tft-migration" else "Camera stream" if component_id == "camera-stream" else "IMU observer" if component_id == "imu-observer" else "Lyra panel"
+            label = "Legacy TFT" if component_id == "legacy-tft-migration" else "Gimbal control runtime" if component_id == "gimbal-control-runtime" else "Camera stream" if component_id == "camera-stream" else "IMU observer" if component_id == "imu-observer" else "Lyra panel"
             raise ReleaseError(f"{label} rollback deployer could not be started: {error}") from error
         if completed.returncode != 0:
             stdout = _decode(completed.stdout) if isinstance(completed.stdout, bytes) else str(completed.stdout)
             stderr = _decode(completed.stderr) if isinstance(completed.stderr, bytes) else str(completed.stderr)
-            label = "Legacy TFT" if component_id == "legacy-tft-migration" else "Camera stream" if component_id == "camera-stream" else "IMU observer" if component_id == "imu-observer" else "Lyra panel"
+            label = "Legacy TFT" if component_id == "legacy-tft-migration" else "Gimbal control runtime" if component_id == "gimbal-control-runtime" else "Camera stream" if component_id == "camera-stream" else "IMU observer" if component_id == "imu-observer" else "Lyra panel"
             raise ReleaseError(
                 f"{label} rollback deployer failed; the local receipt was not changed.\n"
                 + (stderr.strip() or stdout.strip())
@@ -3012,6 +3340,19 @@ def rollback_release(receipt_path: Path, *, root: Path | None = None) -> dict[st
                 or rollback_result.get("can_or_motor_commands_sent") is not False
             ):
                 raise ReleaseError("Camera-stream rollback output was ambiguous; receipt was not changed.")
+        elif component_id == "gimbal-control-runtime":
+            try:
+                rollback_result = json.loads(_decode(completed.stdout))
+            except json.JSONDecodeError as error:
+                raise ReleaseError("Control-runtime rollback output was malformed; receipt was not changed.") from error
+            if (
+                not isinstance(rollback_result, dict)
+                or rollback_result.get("status") != "rolled_back"
+                or rollback_result.get("release_id") != receipt_value["release_id"]
+                or rollback_result.get("gpio17_unchanged") is not True
+                or rollback_result.get("gpio17_or_can_commands_sent") is not False
+            ):
+                raise ReleaseError("Control-runtime rollback output was ambiguous; receipt was not changed.")
         else:
             try:
                 rollback_result = json.loads(_decode(completed.stdout))
