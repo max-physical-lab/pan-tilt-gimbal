@@ -91,7 +91,12 @@ def test_default_portrait_layout_fits_screen_and_preserves_safe_margin() -> None
     assert layout.system.x == layout.margin
     assert layout.system.right == layout.width - layout.margin
     assert layout.motors.height > 40
-    assert layout.charts[0].x >= layout.margin + 90
+    assert layout.charts[0].x == layout.margin
+    assert layout.charts[1].x > layout.charts[0].x
+    assert layout.charts[0].y == layout.charts[1].y
+    assert layout.charts[2].y == layout.charts[3].y
+    assert layout.charts[0].width == layout.charts[1].width
+    assert layout.charts[2].y == layout.charts[0].y + layout.charts[0].height + 8
     assert layout.charts[-1].bottom < layout.footer.y
 
 
@@ -195,8 +200,8 @@ def test_dashboard_text_hierarchy_fits_worst_case_values_and_labels() -> None:
         "quality": "fresh", "roll_degrees": 123.4, "pitch_degrees": -123.4, "sample_rate_hz": 52.0
     }}
     snapshot.update({
-        "fan_mode": "on", "fan_driver": "pwm", "fan_duty_percent": 100,
-        "host": {"cpu_percent": 100, "temperature_c": 80, "memory_percent": 100, "load_1m": 16},
+        "fan_mode": "on", "fan_driver": "linux_pwm_sysfs", "fan_duty_percent": 100,
+        "host": {"cpu_percent": 100, "temperature_c": 80, "memory_percent": 100, "load_1m": 1e12},
     })
 
     draw_dashboard(canvas, snapshot, layout=layout)
@@ -204,8 +209,25 @@ def test_dashboard_text_hierarchy_fits_worst_case_values_and_labels() -> None:
     assert "°" in FONT_5X7
     assert "ENCODER / ANGLE" in [text[4] for text in canvas.text_bounds]
     assert "BASE TILT" in [text[4] for text in canvas.text_bounds]
-    assert "FAN FORCE ON 100%" in [text[4] for text in canvas.text_bounds]
+    assert "FAN ON 100%" in [text[4] for text in canvas.text_bounds]
+    assert "80°C" in [text[4] for text in canvas.text_bounds]
+    assert "999M+" in [text[4] for text in canvas.text_bounds]
     assert all(
         x >= 0 and y >= 0 and right <= layout.width and bottom <= layout.height
         for x, y, right, bottom, _ in canvas.text_bounds
     )
+    load_tile = layout.charts[3]
+    load_value = next(bounds for bounds in canvas.text_bounds if bounds[4] == "999M+")
+    load_graph = Rect(load_tile.x, load_tile.y + 31, load_tile.width, 13)
+    assert load_value[2] <= load_tile.right
+    assert load_graph.y >= load_value[3]
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    ((None, "--"), (16.0, "16.0"), (123.4, "123"), (1234.0, "1.2K"), (1_234_567.0, "1.2M"), (1e12, "999M+")),
+)
+def test_load_average_format_stays_compact(value: float | None, expected: str) -> None:
+    from gimbalctl.display.widgets import _compact_load
+
+    assert _compact_load(value) == expected

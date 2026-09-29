@@ -37,9 +37,19 @@ class ScreenLayout:
 
     @property
     def charts(self) -> tuple[Rect, Rect, Rect, Rect]:
-        chart_x = self.margin + 92
-        chart_width = self.width - self.margin - chart_x
-        return tuple(Rect(chart_x, y, chart_width, 16) for y in (196, 221, 246, 271))  # type: ignore[return-value]
+        gap_x, gap_y = 8, 8
+        column_width = (self.width - 2 * self.margin - gap_x) // 2
+        row_height = 47
+        left = self.margin
+        right = self.width - self.margin - column_width
+        top = self.system.y + 13
+        bottom = top + row_height + gap_y
+        return (
+            Rect(left, top, column_width, row_height),
+            Rect(right, top, column_width, row_height),
+            Rect(left, bottom, column_width, row_height),
+            Rect(right, bottom, column_width, row_height),
+        )
 
 
 DEFAULT_LAYOUT = ScreenLayout()

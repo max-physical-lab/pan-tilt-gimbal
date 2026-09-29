@@ -169,6 +169,7 @@ def test_status_labels_gpio_outputs_and_unavailable_axes_explicitly(monkeypatch)
         "motor_power": True,
         "can_state": "ready",
         "fan_mode": "auto",
+        "fan_driver": "linux_pwm_sysfs",
         "fan_duty_percent": 45.0,
         "fan_failsafe": True,
         "fan_output_error": False,
@@ -179,8 +180,8 @@ def test_status_labels_gpio_outputs_and_unavailable_axes_explicitly(monkeypatch)
         "ages": {},
     })
 
-    assert "PWR ON" in captured and "CAN OK" in captured
-    assert "FAN AUTO ON 45% FS" in captured
+    assert "MOT EN ON" in captured and "CAN OK" in captured
+    assert "FAN AUTO 45% FS" in captured
     assert "TILT" in captured
     assert "BASE TILT" in captured
     assert "12:34" in captured
@@ -251,6 +252,7 @@ def test_fan_failsafe_is_carried_to_tft_as_a_warning(tmp_path, monkeypatch) -> N
         "motor_power": None,
         "can_state": None,
         "fan_mode": "auto",
+        "fan_driver": "linux_pwm_sysfs",
         "fan_duty_percent": 100.0,
         "fan_failsafe": True,
         "axes": {},
@@ -259,7 +261,7 @@ def test_fan_failsafe_is_carried_to_tft_as_a_warning(tmp_path, monkeypatch) -> N
         "ages": {},
     })
 
-    assert any("FAN AUTO ON 100% FS" in text and color == display.ERROR for text, color in captured)
+    assert any("FAN AUTO 100% FS" in text and color == display.ERROR for text, color in captured)
 
 
 def test_fan_output_failure_is_not_rendered_as_a_valid_duty(tmp_path, monkeypatch) -> None:
@@ -447,9 +449,45 @@ def test_digital_auto_fan_is_shown_as_gpio_state_not_pwm_percent(monkeypatch) ->
         "ages": {},
     })
 
-    assert "PWR ON" in captured and "CAN OK" in captured
+    assert "MOT EN ON" in captured and "CAN OK" in captured
     assert "FAN AUTO ON" in captured
     assert not any("100%" in line for line in captured)
+
+
+def test_fan_manual_modes_are_not_rendered_with_duplicate_state_words(monkeypatch) -> None:
+    captured = []
+
+    class RecordingCanvas(display.Canvas):
+        def text(self, x, y, text, color, scale=1):
+            captured.append(text)
+            super().text(x, y, text, color, scale)
+
+    monkeypatch.setattr(display, "Canvas", RecordingCanvas)
+    display.draw_status_frame({
+        "fan_mode": "off", "fan_driver": "gpio_on_off", "fan_duty_percent": 0,
+        "axes": {}, "imu": {"attitude": {"quality": "fresh"}}, "host": {},
+    })
+
+    assert "FAN OFF" in captured
+    assert "FAN OFF OFF" not in captured
+
+
+def test_fan_percent_requires_a_verified_pwm_driver(monkeypatch) -> None:
+    captured = []
+
+    class RecordingCanvas(display.Canvas):
+        def text(self, x, y, text, color, scale=1):
+            captured.append(text)
+            super().text(x, y, text, color, scale)
+
+    monkeypatch.setattr(display, "Canvas", RecordingCanvas)
+    display.draw_status_frame({
+        "fan_mode": "auto", "fan_driver": "unknown", "fan_duty_percent": 45,
+        "axes": {}, "imu": {"attitude": {"quality": "fresh"}}, "host": {},
+    })
+
+    assert "FAN AUTO --" in captured
+    assert not any("45%" in line for line in captured)
 
 
 def test_stale_sources_do_not_present_old_values_as_live(tmp_path) -> None:

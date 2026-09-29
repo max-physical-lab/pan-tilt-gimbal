@@ -153,7 +153,7 @@ def draw_header(canvas: Canvas, snapshot: dict[str, object], layout: ScreenLayou
     clock = str(snapshot.get("clock", "--:--"))[:5]
     power = snapshot.get("motor_power")
     can_state = snapshot.get("can_state")
-    power_label = "PWR ON" if power is True else "PWR OFF" if power is False else "PWR ?"
+    power_label = "MOT EN ON" if power is True else "MOT EN OFF" if power is False else "MOT EN ?"
     can_label = "CAN OK" if can_state == "ready" else "CAN --" if can_state == "not_required" else "CAN ERR" if can_state else "CAN ?"
     canvas.text(8, 5, clock, FOREGROUND, scale=2)
     canvas.text(79, 9, power_label, ERROR if power is False else ACCENT if power is True else SECONDARY)
@@ -193,11 +193,12 @@ def draw_fan(canvas: Canvas, snapshot: dict[str, object], layout: ScreenLayout =
     elif mode == "gpio":
         label = "FAN GPIO ON" if duty == 100 else "FAN GPIO OFF" if duty == 0 else "FAN GPIO --"
     elif mode in {"auto", "on", "off"}:
-        name = {"auto": "AUTO", "on": "FORCE ON", "off": "OFF"}[str(mode)]
-        output = "ON" if duty is not None and duty > 0 else "OFF" if duty == 0 else "--"
-        label = f"FAN {name}" if mode == "on" else f"FAN {name} {output}"
-        if driver != "gpio_on_off" and duty is not None:
-            label += f" {duty:.0f}%"
+        output_known = driver in {"gpio_on_off", "linux_pwm_sysfs"}
+        output = "ON" if output_known and duty is not None and duty > 0 else "OFF" if output_known and duty == 0 else "--"
+        if driver == "linux_pwm_sysfs" and duty is not None:
+            label = f"FAN AUTO {duty:.0f}%" if mode == "auto" else f"FAN ON {duty:.0f}%" if mode == "on" else f"FAN OFF {duty:.0f}%"
+        else:
+            label = "FAN ON" if mode == "on" else "FAN OFF" if mode == "off" else f"FAN AUTO {output}"
         if failsafe:
             label += " FS"
     else:
@@ -213,16 +214,16 @@ def draw_system_charts(canvas: Canvas, snapshot: dict[str, object], layout: Scre
     canvas.text(region.x, region.y, "HOST / 120S", ACCENT)
     host = _mapping(snapshot.get("host"))
     histories = _mapping(snapshot.get("history"))
-    chart_width = layout.charts[0].width
     specs = (
         ("CPU", "cpu_percent", "%", 0.0, 100.0, _number(host.get("cpu_percent"))),
-        ("TEMP", "temperature_c", "C", 20.0, 80.0, _number(host.get("temperature_c"))),
+        ("TEMP", "temperature_c", "°C", 20.0, 80.0, _number(host.get("temperature_c"))),
         ("RAM", "memory_percent", "%", 0.0, 100.0, _number(host.get("memory_percent"))),
-        ("LOAD", "load_1m", "", 0.0, float(max(1, os.cpu_count() or 1)), _number(host.get("load_1m"))),
+        ("LOAD1", "load_1m", "", 0.0, float(max(1, os.cpu_count() or 1)), _number(host.get("load_1m"))),
     )
     for rect, (label, key, unit, low, high, current) in zip(layout.charts, specs, strict=True):
-        canvas.text(region.x, rect.y + 1, label, SECONDARY)
-        canvas.text(region.x + 28, rect.y + 9, f"{_fmt(current, 0 if key != 'load_1m' else 1)}{unit}", FOREGROUND, scale=2)
+        canvas.text(rect.x, rect.y + 1, label, SECONDARY)
+        value = _compact_load(current) if key == "load_1m" else f"{_fmt(current, 0)}{unit}"
+        canvas.text(rect.x, rect.y + 10, value, FOREGROUND, scale=2)
         raw = histories.get(key)
         buckets = tuple(
             HistoryBucket(
@@ -232,9 +233,11 @@ def draw_system_charts(canvas: Canvas, snapshot: dict[str, object], layout: Scre
             )
             for item in raw
         ) if isinstance(raw, list) else ()
-        draw_sparkline(canvas, Rect(rect.x, rect.y, min(rect.width, chart_width), rect.height), buckets,
+        draw_sparkline(canvas, Rect(rect.x, rect.y + 31, rect.width, 13), buckets,
                        minimum=low, maximum=high, color=ACCENT)
-    canvas.rule(region.bottom - 1, RULE)
+    left, right, lower_left, _ = layout.charts
+    canvas.line(right.x - 4, left.y, right.x - 4, lower_left.bottom, RULE)
+    canvas.line(region.x, lower_left.y - 4, region.right - 1, lower_left.y - 4, RULE)
 
 
 def draw_footer(canvas: Canvas, snapshot: dict[str, object], layout: ScreenLayout = DEFAULT_LAYOUT) -> None:
@@ -284,3 +287,20 @@ def _compact_angle(value: float | None) -> str:
     if magnitude < 1_000_000:
         return f"{value / 1000:+.1f}K"
     return f"{value / 1_000_000:+.1f}M"
+
+
+def _compact_load(value: float | None) -> str:
+    """Keep a load-average reading legible inside a half-width metric tile."""
+    if value is None:
+        return "--"
+    sign = "-" if value < 0 else ""
+    magnitude = abs(value)
+    if magnitude < 100:
+        return f"{value:.1f}"
+    if magnitude < 1_000:
+        return f"{value:.0f}"
+    if magnitude < 1_000_000:
+        return f"{sign}{magnitude / 1000:.1f}K"
+    if magnitude < 1_000_000_000:
+        return f"{sign}{magnitude / 1_000_000:.1f}M"
+    return f"{sign}999M+"
