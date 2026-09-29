@@ -2,7 +2,12 @@ from __future__ import annotations
 
 import pytest
 
-from gimbalctl.motion_runtime import POSITION_UPDATE_PERIOD_SECONDS, POSITION_UPDATE_RATE_HZ, PlannedMotionRuntime
+from gimbalctl.motion_runtime import (
+    POSITION_TRACKING_TOLERANCE_DEGREES,
+    POSITION_UPDATE_PERIOD_SECONDS,
+    POSITION_UPDATE_RATE_HZ,
+    PlannedMotionRuntime,
+)
 
 
 def test_position_control_uses_can_verified_update_target() -> None:
@@ -153,6 +158,48 @@ def test_encoder_feedback_window_waits_until_all_axis_trajectories_finish() -> N
     assert states["1"]["state"] == "settling"
     assert states["2"]["state"] == "settling"
     assert not runtime.has_trajectory_in_progress()
+
+
+@pytest.mark.parametrize(
+    ("encoder_residual_counts", "expected_state"),
+    [(46, "settled"), (55, "settling")],
+)
+def test_settling_tolerance_accepts_only_bounded_static_encoder_residual(
+    encoder_residual_counts: int,
+    expected_state: str,
+) -> None:
+    runtime = PlannedMotionRuntime()
+    runtime.capture_reference(
+        1,
+        coordinate_counts=30,
+        speed_rpm=0,
+        minimum_angle_deg=-60,
+        maximum_angle_deg=60,
+        now=0.0,
+    )
+    runtime.set_target(1, -4.5, now=0.0)
+
+    now = 0.0
+    for _ in range(2_000):
+        now += 0.01
+        runtime.step(0.01, now=now)
+        if runtime.state_for_axis(1) == "settling":
+            break
+    assert runtime.state_for_axis(1) == "settling"
+    target_counts = runtime.hold_setpoint(1).target_coordinate_counts
+
+    for index in range(3):
+        state = runtime.update_feedback(
+            1,
+            coordinate_counts=target_counts + encoder_residual_counts,
+            speed_rpm=0,
+            now=now + 0.1 * (index + 1),
+        )
+
+    expected_error = -encoder_residual_counts / runtime._axes[1].profile.position_counts_per_platform_degree
+    assert POSITION_TRACKING_TOLERANCE_DEGREES == 0.20
+    assert state["tracking_error_degrees"] == pytest.approx(expected_error)
+    assert state["state"] == expected_state
 
 
 def test_f5_trace_preserves_command_timing_and_detects_cursor_gaps() -> None:
