@@ -93,7 +93,7 @@ PREFLIGHT_CHECKS = (
 RUNTIME_CHECKS = (
     "api_service_active", "current_release_matches", "process_release_matches",
     "loaded_artifact_hashes_match", "api_status_ready", "tilt_ratio_is_four_to_one",
-    "planned_position_mode_is_200hz", "motor_power_gpio17_unchanged", "gpio17_pin_readback_low",
+    "planned_position_mode_is_100hz", "motor_power_gpio17_unchanged", "gpio17_pin_readback_low",
     "panel_service_restored", "imu_observer_unchanged", "imu_observer_ready", "other_services_unchanged",
     "can_device_has_no_foreign_owner", "systemd_state_is_readable", "tailnet_api_listener_is_expected",
 )
@@ -352,7 +352,7 @@ def check_release_runtime(rid, commit, hashes, *, baseline=None):
         "loaded_artifact_hashes_match": identity.get("release_id") == rid and identity.get("process_id") == (int(pid) if pid.isdigit() else None) and reported_artifacts == expected_artifacts,
         "api_status_ready": status.get("status") == "ok" and fresh and experiment.get("state") in {"idle", "completed", "cancelled", "failed"} and power.get("enabled") is False,
         "tilt_ratio_is_four_to_one": tilt.get("platform_scale_configured") is True and tilt.get("gear_reduction_ratio_motor_rev_per_platform_rev") == 4.0,
-        "planned_position_mode_is_200hz": motion.get("requested_update_rate_hz") == 200 and set(axes) == {"1", "2"} and axes.get("2", {}).get("gear_reduction_ratio_motor_rev_per_platform_rev") == 4.0,
+        "planned_position_mode_is_100hz": motion.get("requested_update_rate_hz") == 100 and set(axes) == {"1", "2"} and axes.get("2", {}).get("gear_reduction_ratio_motor_rev_per_platform_rev") == 4.0,
         "motor_power_gpio17_unchanged": power.get("physical_level") == 0 and power.get("enabled") is False,
         "gpio17_pin_readback_low": gpio17_is_low(status),
         "can_device_has_no_foreign_owner": holders_known and not (holders - {pid}),

@@ -2,7 +2,12 @@ from __future__ import annotations
 
 import pytest
 
-from gimbalctl.motion_runtime import PlannedMotionRuntime
+from gimbalctl.motion_runtime import POSITION_UPDATE_PERIOD_SECONDS, POSITION_UPDATE_RATE_HZ, PlannedMotionRuntime
+
+
+def test_position_control_uses_can_verified_update_target() -> None:
+    assert POSITION_UPDATE_RATE_HZ == 100
+    assert POSITION_UPDATE_PERIOD_SECONDS == pytest.approx(0.01)
 
 
 def test_capture_uses_axis_specific_scales_and_bounded_relative_limits() -> None:

@@ -41,7 +41,7 @@ APPROVED_CAMERA_STREAM_ENGINE_SHA256 = "fc82af9b31caf07a2b6fab984eb0fe890c828784
 CONTROL_RUNTIME_DEPLOYER = "deploy/deploy-gimbal-control-runtime-release.sh"
 APPROVED_CONTROL_RUNTIME_DEPLOYER_SHA256 = "54f0ef9e665c717163405b1039d454c9af60901badb80cb45a4ab10f93c52e10"
 CONTROL_RUNTIME_ENGINE = "tools/gimbal_control_runtime_deploy.py"
-APPROVED_CONTROL_RUNTIME_ENGINE_SHA256 = "7339c28dcfb9c8d2731cee7baf38182a6c4d85e576da2942a0fe0c6f1562b494"
+APPROVED_CONTROL_RUNTIME_ENGINE_SHA256 = "e235d169529cbe8d2a62feaec507d1da6c2f0d9f01872034d91db39d1cc9569e"
 CONTROL_RUNTIME_ARTIFACTS = (
     "src/gimbalctl/__init__.py",
     "src/gimbalctl/axis_calibration.py",
@@ -86,7 +86,7 @@ CONTROL_RUNTIME_RUNTIME_CHECKS = frozenset(
         "loaded_artifact_hashes_match",
         "api_status_ready",
         "tilt_ratio_is_four_to_one",
-        "planned_position_mode_is_200hz",
+        "planned_position_mode_is_100hz",
         "motor_power_gpio17_unchanged",
         "gpio17_pin_readback_low",
         "panel_service_restored",
