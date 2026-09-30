@@ -310,6 +310,16 @@ class MotionSpeedLadderRuntime:
                 raise SweepRuntimeError(f"qualification summary is invalid: {relative_path}") from exc
             if not isinstance(summary, dict):
                 raise SweepRuntimeError(f"qualification summary is invalid: {relative_path}")
+            metrics = summary.get("metrics")
+            metric_rate = (
+                metrics.get("requested_update_rate_hz")
+                if isinstance(metrics, dict)
+                else None
+            )
+            summary_rate = summary.get("requested_update_rate_hz")
+            if summary_rate is not None and metric_rate is not None and summary_rate != metric_rate:
+                raise SweepRuntimeError(f"qualification rate evidence conflicts: {relative_path}")
+            requested_rate = summary_rate if summary_rate is not None else metric_rate
             verdict = summary.get("rate_verdict") if isinstance(summary, dict) else None
             checks = verdict.get("checks_by_axis") if isinstance(verdict, dict) else None
             axes_are_valid = (
@@ -325,7 +335,7 @@ class MotionSpeedLadderRuntime:
             if (
                 summary.get("group_id") == f"update-rate-{rate}hz"
                 and summary.get("stage") == "update_rate_qualification"
-                and summary.get("requested_update_rate_hz") == rate
+                and requested_rate == rate
                 and summary.get("error") is None
                 and isinstance(verdict, dict)
                 and verdict.get("passed") is True
@@ -1135,6 +1145,7 @@ class MotionSpeedLadderRuntime:
         return {
             "schema": "pan-tilt-gimbal.motion-speed-ladder.group.v1",
             "group_id": group["group_id"],
+            "requested_update_rate_hz": group["metrics"].get("requested_update_rate_hz"),
             "label": group["label"],
             "started_at_utc": group["started_at_utc"],
             "started_monotonic": group["started_monotonic"],

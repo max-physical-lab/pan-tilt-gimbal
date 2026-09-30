@@ -325,7 +325,7 @@ def test_ladder_reuses_only_checksummed_passing_rate_from_failed_qualification_s
             "schema": "pan-tilt-gimbal.motion-speed-ladder.group.v1",
             "group_id": f"update-rate-{rate}hz",
             "stage": "update_rate_qualification",
-            "requested_update_rate_hz": rate,
+            "metrics": {"requested_update_rate_hz": rate},
             "rate_verdict": {
                 "passed": passed,
                 "checks_by_axis": all_passed_checks if passed else [
