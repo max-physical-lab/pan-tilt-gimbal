@@ -29,6 +29,7 @@ class _FakeMotionPlant:
         self.active_session: str | None = None
         self.clock = time.monotonic()
         self.caps = {1: 15.0, 2: 15.0}
+        self.waypoint_duration_seconds = 1.0
         self.axes = {
             str(axis): {
                 "state": "speed",
@@ -90,7 +91,7 @@ class _FakeMotionPlant:
 
     def move_waypoints(self, session_id: str, points: list[dict[int, float]]) -> dict:
         self._emit_motion((1, 2))
-        return {"status": "accepted", "path": {"duration_seconds": 1.0}}
+        return {"status": "accepted", "path": {"duration_seconds": self.waypoint_duration_seconds}}
 
     def _emit_motion(self, axes: tuple[int, ...]) -> None:
         with self.lock:
@@ -225,6 +226,7 @@ def test_ladder_session_runs_fully_offline_and_seals_manifest(tmp_path: Path) ->
     evidence_root.mkdir()
     archive_root = tmp_path / "experiments"
     plant = _FakeMotionPlant(evidence_root)
+    plant.waypoint_duration_seconds = 240.895345
     runtime = plant.runtime(archive_root)
 
     started = runtime.start(seed=4321)
@@ -272,6 +274,15 @@ def test_ladder_session_runs_fully_offline_and_seals_manifest(tmp_path: Path) ->
     first_summary = json.loads(first_group.read_text(encoding="utf-8"))
     assert first_summary["metrics"]["axes"]["1"]["planned_peak_acceleration_dps2"] == 3.0
     assert first_summary["metrics"]["axes"]["1"]["planned_peak_jerk_dps3"] == 4.0
+    first_commands = first_group.parent / "commands.jsonl"
+    waypoint_start = next(
+        json.loads(line)
+        for line in first_commands.read_text(encoding="utf-8").splitlines()
+        if '"record_type": "move_started"' in line and '"kind": "waypoints"' in line
+    )
+    assert waypoint_start["planned_duration_seconds"] == pytest.approx(240.895345)
+    assert waypoint_start["settle_timeout_seconds"] == pytest.approx(300.895345)
+    assert waypoint_start["planner"]["duration_seconds"] == pytest.approx(240.895345)
 
 
 def test_group_metrics_separate_speed_read_errors_from_valid_samples(tmp_path: Path) -> None:

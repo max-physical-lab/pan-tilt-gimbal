@@ -98,6 +98,23 @@ POSITION_SPEED_FEEDBACK_TIMEOUT_SECONDS = 0.25
 SPEED_LEASE_SECONDS = 1.5
 SPEED_WATCHDOG_INTERVAL = 0.2
 MOTION_TRACE_SAMPLE_INTERVAL = 0.2
+
+
+def _next_due_position_speed_axis(
+    due_axes: list[int],
+    last_selected_axis: int | None,
+) -> int | None:
+    """Choose a due axis after the previous poll, wrapping at the end."""
+
+    ordered_axes = sorted(set(due_axes))
+    if not ordered_axes:
+        return None
+    if last_selected_axis is None:
+        return ordered_axes[0]
+    return next(
+        (node_id for node_id in ordered_axes if node_id > last_selected_axis),
+        ordered_axes[0],
+    )
 MOTION_TRACE_STOP_TAIL_SECONDS = 2.5
 MOTION_TRACE_READ_ERROR_BACKOFF_SECONDS = 1.0
 MOTION_TRACE_MAX_SAMPLES = 16384
@@ -464,6 +481,7 @@ class ApiState:
         self._control_priority = threading.Event()
         self.motion_runtime = PlannedMotionRuntime()
         self._position_speed_feedback_at = {node_id: 0.0 for node_id in AXES}
+        self._last_position_speed_feedback_axis: int | None = None
         self._speed_lease_until = {node_id: 0.0 for node_id in AXES}
         self._speed_lease_speed = {node_id: 0 for node_id in AXES}
         self._speed_heartbeat_at = {node_id: 0.0 for node_id in AXES}
@@ -1500,6 +1518,7 @@ class ApiState:
                         try:
                             speed = bus.poll_speed_readback(node_id)
                         except (GimbalCanError, OSError, TimeoutError, ValueError) as exc:
+                            self._position_speed_feedback_at[node_id] = sampled_at
                             self.motion_runtime.record_speed_readback_error(
                                 node_id,
                                 error=f"{type(exc).__name__}: {exc}",
@@ -1518,6 +1537,7 @@ class ApiState:
                                 )
                                 pending_speed_feedback = None
                             elif sampled_at - requested_at >= POSITION_SPEED_FEEDBACK_TIMEOUT_SECONDS:
+                                self._position_speed_feedback_at[node_id] = sampled_at
                                 self.motion_runtime.record_speed_readback_error(
                                     node_id,
                                     error=(
@@ -1596,8 +1616,12 @@ class ApiState:
                             if feedback_now - self._position_speed_feedback_at[node_id]
                             >= POSITION_SPEED_FEEDBACK_INTERVAL_SECONDS
                         ]
-                        if due_axes:
-                            node_id = due_axes[0]
+                        node_id = _next_due_position_speed_axis(
+                            due_axes,
+                            self._last_position_speed_feedback_axis,
+                        )
+                        if node_id is not None:
+                            self._last_position_speed_feedback_axis = node_id
                             try:
                                 requested_at = bus.start_speed_readback(
                                     node_id,

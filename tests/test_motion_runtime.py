@@ -453,6 +453,76 @@ def test_coordinated_waypoint_runtime_stops_at_end_and_requires_both_encoder_set
     assert runtime.snapshot()["coordinated_path"]["state"] == "complete"
 
 
+def test_single_axis_waypoint_path_does_not_write_or_count_static_axis() -> None:
+    runtime = PlannedMotionRuntime(update_rate_hz=200)
+    for node_id in (1, 2):
+        runtime.capture_reference(
+            node_id,
+            coordinate_counts=10_000,
+            speed_rpm=0,
+            minimum_angle_deg=-60,
+            maximum_angle_deg=60,
+            now=0.0,
+        )
+
+    accepted = runtime.set_waypoints([{1: 15.0, 2: 0.0}], now=0.0)
+    assert accepted["status"] == "accepted"
+    assert runtime.state_for_axis(1) == "moving"
+    assert runtime.state_for_axis(2) == "settled"
+
+    now = 0.0
+    last_pan_setpoint = None
+    for _ in range(20_000):
+        now += runtime.update_period_seconds
+        runtime.note_scheduled_tick()
+        setpoints = runtime.step(runtime.update_period_seconds, now=now)
+        assert {setpoint.node_id for setpoint in setpoints} == {1}
+        if setpoints:
+            last_pan_setpoint = setpoints[-1]
+        if runtime.state_for_axis(1) == "settling":
+            break
+
+    assert last_pan_setpoint is not None
+    assert last_pan_setpoint.position_deg == pytest.approx(15.0)
+    assert runtime.snapshot()["coordinated_path"]["state"] == "awaiting_encoder_settle"
+    assert runtime.snapshot()["axes"]["1"]["due_tick_count"] > 0
+    assert runtime.snapshot()["axes"]["2"]["due_tick_count"] == 0
+    assert runtime.axes_awaiting_feedback() == [1]
+
+    for index in range(3):
+        runtime.update_feedback(
+            1,
+            coordinate_counts=last_pan_setpoint.target_coordinate_counts,
+            speed_rpm=0,
+            now=now + 0.1 * (index + 1),
+        )
+    assert runtime.state_for_axis(1) == "settled"
+    assert runtime.state_for_axis(2) == "settled"
+    assert runtime.snapshot()["coordinated_path"]["state"] == "complete"
+
+
+def test_stopping_single_axis_path_keeps_stationary_axis_settled() -> None:
+    runtime = PlannedMotionRuntime()
+    for node_id in (1, 2):
+        runtime.capture_reference(
+            node_id,
+            coordinate_counts=0,
+            speed_rpm=0,
+            minimum_angle_deg=-60,
+            maximum_angle_deg=60,
+            now=0.0,
+        )
+    runtime.set_waypoints([{1: 40.0, 2: 0.0}], now=0.0)
+    for index in range(20):
+        runtime.step(0.01, now=(index + 1) * 0.01)
+
+    result = runtime.request_stop(2, now=0.21)
+    assert result["coordinated_stop"] is True
+    assert runtime.state_for_axis(1) == "stopping"
+    assert runtime.state_for_axis(2) == "settled"
+    assert {setpoint.node_id for setpoint in runtime.step(0.01, now=0.22)} == {1}
+
+
 def test_stopping_one_axis_during_coordinated_route_stops_both_axes() -> None:
     runtime = PlannedMotionRuntime()
     for node_id in (1, 2):

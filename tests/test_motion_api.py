@@ -14,7 +14,13 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
 
-from gimbal_control_api import ApiState, Handler, SweepRuntimeError, _parse_motion_waypoints
+from gimbal_control_api import (
+    ApiState,
+    Handler,
+    SweepRuntimeError,
+    _next_due_position_speed_axis,
+    _parse_motion_waypoints,
+)
 from gimbalctl.motion_runtime import PlannedMotionRuntime
 
 
@@ -57,6 +63,14 @@ def bare_api() -> ApiState:
     api._record_event = lambda *args, **kwargs: None
     api.request_status_refresh = lambda: None
     return api
+
+
+def test_position_speed_feedback_due_axis_selection_is_round_robin() -> None:
+    assert _next_due_position_speed_axis([1, 2], None) == 1
+    assert _next_due_position_speed_axis([1, 2], 1) == 2
+    assert _next_due_position_speed_axis([1, 2], 2) == 1
+    assert _next_due_position_speed_axis([2], 1) == 2
+    assert _next_due_position_speed_axis([], 1) is None
 
 
 def test_api_starts_path_under_one_owner_and_clears_both_speed_leases() -> None:

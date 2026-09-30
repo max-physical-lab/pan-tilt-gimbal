@@ -242,6 +242,7 @@ class PlannedMotionRuntime:
         }
         self._waypoint_planner: CoordinatedWaypointPlanner | None = None
         self._coordinated_path_axes: tuple[int, ...] | None = None
+        self._coordinated_path_moving_axes: tuple[int, ...] | None = None
         self._waypoint_elapsed_seconds = 0.0
         self._waypoint_summary: dict[str, Any] | None = None
         self._waypoint_terminal_state = "complete"
@@ -607,13 +608,27 @@ class PlannedMotionRuntime:
             self._waypoint_summary = planner.snapshot()
             self._waypoint_terminal_state = "complete"
             self._coordinated_path_axes = selected_axes
+            moving_axes = tuple(
+                node_id
+                for node_id in selected_axes
+                if any(
+                    not math.isclose(
+                        point[node_id],
+                        start_positions[node_id],
+                        rel_tol=0.0,
+                        abs_tol=1e-12,
+                    )
+                    for point in planner.points
+                )
+            )
+            self._coordinated_path_moving_axes = moving_axes
             first_sample = planner.sample(0.0)
             for node_id in selected_axes:
                 state = self._axes[node_id]
                 state.generation += 1
                 state.intent_sequence += 1
                 state.target_deg = planner.points[-1][node_id]
-                state.state = "moving"
+                state.state = "moving" if node_id in moving_axes else "settled"
                 state.write_error = None
                 state.tracking_error_degrees = None
                 state.tracking_speed_dps = None
@@ -655,7 +670,8 @@ class PlannedMotionRuntime:
         with self._lock:
             if self._waypoint_planner is not None and node_id in (self._coordinated_path_axes or ()):
                 path_axes = self._coordinated_path_axes or ()
-                for path_axis in path_axes:
+                moving_axes = self._coordinated_path_moving_axes or ()
+                for path_axis in moving_axes:
                     state = self._axes[path_axis]
                     if state.planner is None or state.limits is None or state.last_reference is None:
                         state.state = "fault"
@@ -765,7 +781,7 @@ class PlannedMotionRuntime:
                 path_sample = planner.sample(self._waypoint_elapsed_seconds)
                 remaining = max(0.0, planner.duration_seconds - self._waypoint_elapsed_seconds)
                 finished = remaining <= 1e-9
-                for node_id in self._coordinated_path_axes or ():
+                for node_id in self._coordinated_path_moving_axes or ():
                     state = self._axes[node_id]
                     reference_values = path_sample[node_id]
                     reference = MotionReference(
@@ -976,6 +992,7 @@ class PlannedMotionRuntime:
                 )
             ):
                 self._coordinated_path_axes = None
+                self._coordinated_path_moving_axes = None
             return self._snapshot_axis(state, now)
 
     def record_speed_readback(
@@ -1292,6 +1309,7 @@ class PlannedMotionRuntime:
         with self._lock:
             self._waypoint_planner = None
             self._coordinated_path_axes = None
+            self._coordinated_path_moving_axes = None
             self._waypoint_elapsed_seconds = 0.0
             self._waypoint_terminal_state = "complete"
             for state in self._axes.values():

@@ -37,6 +37,7 @@ SINGLE_POINT_TARGET_COUNT = 10
 CONTINUOUS_WAYPOINT_COUNT = 12
 MIN_FREE_BYTES = 1_073_741_824
 MOTION_SETTLE_TIMEOUT_SECONDS = 90.0
+MOTION_SETTLE_TIMEOUT_MARGIN_SECONDS = 60.0
 UPDATE_RATE_BENCHMARK_EXCURSION_DEGREES = 3.0
 RESEARCH_EXCURSION_DEGREES = {1: 60.0, 2: 180.0}
 TRACE_POLL_INTERVAL_SECONDS = 0.02
@@ -811,6 +812,10 @@ class MotionSpeedLadderRuntime:
                 if result.get("status") not in {"accepted", "ok"}:
                     raise SweepRuntimeError(f"move {index} was rejected: {result}")
                 path = result.get("path") or result.get("motion", {}).get("coordinated_path")
+                if path is None and isinstance(result.get("motion"), dict):
+                    path = result["motion"].get("planned_profile")
+                planned_duration_seconds = self._planned_duration_seconds(path)
+                settle_timeout_seconds = self._settle_timeout_seconds(planned_duration_seconds)
                 move_row = {
                     "move_index": index,
                     "kind": kind,
@@ -818,8 +823,19 @@ class MotionSpeedLadderRuntime:
                     "started_monotonic": round(before, 6),
                     **move_data,
                     "planner": path,
+                    "planned_duration_seconds": planned_duration_seconds,
+                    "settle_timeout_seconds": settle_timeout_seconds,
                 }
-                self._wait_for_settled(moving_axes, command_sink, speed_sink, encoder_sink, group_started_utc, group_started_monotonic)
+                command_sink.write({"record_type": "move_started", "group_id": group_id, **move_row})
+                self._wait_for_settled(
+                    moving_axes,
+                    command_sink,
+                    speed_sink,
+                    encoder_sink,
+                    group_started_utc,
+                    group_started_monotonic,
+                    timeout_seconds=settle_timeout_seconds,
+                )
                 move_row["ended_at_utc"] = _utc_now()
                 move_row["ended_monotonic"] = round(time.monotonic(), 6)
                 move_row["elapsed_seconds"] = round(time.monotonic() - before, 6)
@@ -897,6 +913,29 @@ class MotionSpeedLadderRuntime:
             **extra,
         }
 
+    @staticmethod
+    def _planned_duration_seconds(planner: Any) -> float | None:
+        if not isinstance(planner, dict):
+            return None
+        duration = planner.get("duration_seconds")
+        if (
+            isinstance(duration, bool)
+            or not isinstance(duration, (int, float))
+            or not math.isfinite(duration)
+            or duration <= 0.0
+        ):
+            return None
+        return float(duration)
+
+    @staticmethod
+    def _settle_timeout_seconds(planned_duration_seconds: float | None) -> float:
+        if planned_duration_seconds is None:
+            return MOTION_SETTLE_TIMEOUT_SECONDS
+        return max(
+            MOTION_SETTLE_TIMEOUT_SECONDS,
+            planned_duration_seconds + MOTION_SETTLE_TIMEOUT_MARGIN_SECONDS,
+        )
+
     def _wait_for_settled(
         self,
         axes: Iterable[int],
@@ -905,8 +944,10 @@ class MotionSpeedLadderRuntime:
         encoder_sink: "_JsonlSink",
         wall_origin: datetime,
         monotonic_origin: float,
+        *,
+        timeout_seconds: float = MOTION_SETTLE_TIMEOUT_SECONDS,
     ) -> None:
-        deadline = time.monotonic() + MOTION_SETTLE_TIMEOUT_SECONDS
+        deadline = time.monotonic() + timeout_seconds
         next_health_check = 0.0
         expected_axes = tuple(axes)
         while time.monotonic() < deadline:
@@ -926,7 +967,7 @@ class MotionSpeedLadderRuntime:
                 return
             if self._cancel.wait(TRACE_POLL_INTERVAL_SECONDS):
                 raise _Cancelled()
-        raise SweepRuntimeError(f"axis motion did not reach encoder-settled state within {MOTION_SETTLE_TIMEOUT_SECONDS:g}s")
+        raise SweepRuntimeError(f"axis motion did not reach encoder-settled state within {timeout_seconds:g}s")
 
     def _collect_traces(
         self,
