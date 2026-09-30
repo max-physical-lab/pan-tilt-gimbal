@@ -754,7 +754,11 @@ class ApiState:
             or health["temperature_c"] >= 75.0
         ):
             return {"ready": False, "reason": "system_health_interlock_not_clear", "health": health}
-        status = self.motor_status()
+        # The ladder owns the control channel before preflight starts, so the
+        # background telemetry guard is already set. Treat this one fresh
+        # status sweep as an explicit owner read; ordinary telemetry must
+        # still yield while the owner is active.
+        status = self.motor_status(allow_experiment_preflight=True)
         axis_states = {int(axis["node_id"]): axis for axis in status.get("axes", [])}
         for node_id in AXES:
             axis = axis_states.get(node_id, {})
@@ -2924,7 +2928,7 @@ class ApiState:
         with self.io_lock:
             self._drop_bus()
 
-    def motor_status(self) -> dict[str, Any]:
+    def motor_status(self, *, allow_experiment_preflight: bool = False) -> dict[str, Any]:
         axes: list[dict[str, Any]] = []
         motor_power = self.motor_power.read()
         fan = _fan_payload()
@@ -2950,10 +2954,20 @@ class ApiState:
                 "safety": self._speed_safety_payload(),
                 "can_transport": self._can_transport_payload(),
             }
+        if allow_experiment_preflight and not (
+            self._experiment_session_id is not None
+            and self._experiment_motion_mode == "motion_speed_ladder"
+            and self._control_priority.is_set()
+            and not self.motion_runtime.has_active_motion()
+        ):
+            raise RuntimeError("fresh preflight status is only allowed to the idle motion speed-ladder owner")
+        control_owner_preflight = allow_experiment_preflight
         if (
-            self._control_priority.is_set()
+            (self._control_priority.is_set() and not control_owner_preflight)
             or self.motion_runtime.has_active_motion()
-            or not self.io_lock.acquire(timeout=STATUS_LOCK_WAIT)
+            or not self.io_lock.acquire(
+                timeout=CAN_COMMAND_TIMEOUT if control_owner_preflight else STATUS_LOCK_WAIT
+            )
         ):
             raise StatusBusy("CAN bus is reserved for an explicit control command")
         try:
@@ -2964,7 +2978,7 @@ class ApiState:
                     # Each individual CAN transaction remains bounded by its
                     # own timeout; yield between transactions and keep the
                     # last complete status snapshot until the next sweep.
-                    if self._control_priority.is_set():
+                    if self._control_priority.is_set() and not control_owner_preflight:
                         raise StatusBusy("CAN bus yielded to an explicit control command")
                     return reader(*args, **kwargs)
 
@@ -2975,10 +2989,19 @@ class ApiState:
                     with self._axis_status_lock:
                         retry_after = self._axis_retry_after[node_id]
                         cached_axis = copy.deepcopy(self._axis_status_cache.get(node_id))
-                    if node_id not in active_nodes and retry_after > now and cached_axis is not None:
+                    if (
+                        not control_owner_preflight
+                        and node_id not in active_nodes
+                        and retry_after > now
+                        and cached_axis is not None
+                    ):
                         axes.append(cached_axis)
                         continue
-                    is_offline_probe = node_id not in active_nodes and retry_after > 0.0
+                    is_offline_probe = (
+                        not control_owner_preflight
+                        and node_id not in active_nodes
+                        and retry_after > 0.0
+                    )
                     try:
                         can_enabled = read_status_value(
                             bus.read_enable,

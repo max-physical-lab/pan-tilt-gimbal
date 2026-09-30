@@ -932,6 +932,80 @@ def test_status_sweep_yields_between_can_reads_when_control_arrives() -> None:
     assert not state.io_lock.locked()
 
 
+def test_speed_ladder_preflight_can_read_status_after_claiming_control_owner(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class ReadyStatusBus:
+        def __init__(self) -> None:
+            self.reads: list[tuple[str, int]] = []
+
+        def read_enable(self, node_id: int, *, timeout: float) -> bool:
+            self.reads.append(("read_enable", node_id))
+            return True
+
+        def read_multi_turn_encoder(self, node_id: int, *, timeout: float) -> object:
+            self.reads.append(("read_multi_turn_encoder", node_id))
+            return SimpleNamespace(value=0, carry=0, cumulative_counts=0, cumulative_degrees=0.0)
+
+        def read_encoder(self, node_id: int, *, timeout: float) -> object:
+            self.reads.append(("read_encoder", node_id))
+            return SimpleNamespace(axis=0, motor_degrees=0.0)
+
+        def read_raw_encoder(self, node_id: int, *, timeout: float) -> object:
+            self.reads.append(("read_raw_encoder", node_id))
+            return SimpleNamespace(axis=0, motor_degrees=0.0)
+
+        def read_speed(self, node_id: int, *, timeout: float) -> object:
+            self.reads.append(("read_speed", node_id))
+            return SimpleNamespace(rpm=0)
+
+        def read_angle_error(self, node_id: int, *, timeout: float) -> float:
+            self.reads.append(("read_angle_error", node_id))
+            return 0.0
+
+    state = bare_state()
+    state.channel = "fake"
+    state._can_enabled_cache = {node_id: None for node_id in AXES}
+    state._experiment_session_id = "speed-ladder-session"
+    state._experiment_motion_mode = "motion_speed_ladder"
+    state._control_priority.set()
+    state.experiment_runtime = SimpleNamespace(snapshot=lambda: {"state": "idle"})
+    state.system_health_snapshot = lambda: {
+        "age_seconds": 0.1,
+        "undervoltage_now": False,
+        "throttled_now": False,
+        "temperature_c": 58.0,
+    }
+    from importlib import import_module
+
+    monkeypatch.setattr(
+        import_module("gimbal_control_api"),
+        "_read_imu_observer_status",
+        lambda: {"fresh": True, "gyro_data_fresh": True, "accel_data_fresh": True},
+    )
+    bus = ReadyStatusBus()
+
+    @contextmanager
+    def fake_session():
+        yield bus
+
+    state.bus_session = fake_session
+
+    with pytest.raises(StatusBusy, match="reserved"):
+        state.motor_status()
+
+    result = state._motion_speed_ladder_preflight()
+
+    assert result["ready"] is True
+    assert all(axis["online"] and axis["can_enabled"] for axis in result["axes"].values())
+    assert all(axis["speed_rpm"] == 0 for axis in result["axes"].values())
+    assert {node_id for _, node_id in bus.reads} == set(AXES)
+    assert state._control_priority.is_set()
+    assert not state.io_lock.locked()
+    with pytest.raises(StatusBusy, match="reserved"):
+        state.motor_status()
+
+
 def test_repeated_speed_readback_loss_attempts_stop_but_keeps_power_on() -> None:
     class AlwaysFails:
         def send_speed(self, node_id: int, **kwargs: object) -> None:
