@@ -284,8 +284,8 @@ def test_group_metrics_separate_speed_read_errors_from_valid_samples(tmp_path: P
     (group_dir / "commands.jsonl").write_text("", encoding="utf-8")
     (group_dir / "encoder-readbacks.jsonl").write_text("", encoding="utf-8")
     (group_dir / "drive-speed-readbacks.jsonl").write_text(
-        '{"axis":1,"status":"read_error","velocity_degrees_per_second":null}\n'
-        '{"axis":1,"status":"ok","velocity_degrees_per_second":2.0}\n',
+        '{"axis":1,"status":"read_error","request_round_trip_seconds":0.25,"velocity_degrees_per_second":null}\n'
+        '{"axis":1,"status":"ok","request_round_trip_seconds":0.04,"velocity_degrees_per_second":2.0}\n',
         encoding="utf-8",
     )
     zero_baseline = {
@@ -309,6 +309,9 @@ def test_group_metrics_separate_speed_read_errors_from_valid_samples(tmp_path: P
     assert metrics["drive_speed_readback_count"] == 1
     assert metrics["drive_speed_readback_error_count"] == 1
     assert metrics["axes"]["1"]["drive_readback_peak_velocity_dps"] == 2.0
+    assert metrics["axes"]["1"]["drive_speed_readback_error_ratio"] == 0.5
+    assert metrics["axes"]["1"]["drive_speed_readback_round_trip_ms"]["mean"] == 40.0
+    assert metrics["axes"]["1"]["drive_speed_readback_error_round_trip_ms"]["mean"] == 250.0
 
 
 def test_motion_fault_uses_verified_emergency_stop_before_releasing_owner(tmp_path: Path) -> None:

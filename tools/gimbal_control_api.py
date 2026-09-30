@@ -94,7 +94,7 @@ CAN_STATUS_TIMEOUT = 0.25
 CAN_COMMAND_TIMEOUT = 0.45
 POSITION_ENCODER_TIMEOUT_RETRIES = 1
 POSITION_SPEED_FEEDBACK_INTERVAL_SECONDS = 0.1
-POSITION_SPEED_FEEDBACK_TIMEOUT_SECONDS = 0.05
+POSITION_SPEED_FEEDBACK_TIMEOUT_SECONDS = 0.25
 SPEED_LEASE_SECONDS = 1.5
 SPEED_WATCHDOG_INTERVAL = 0.2
 MOTION_TRACE_SAMPLE_INTERVAL = 0.2
@@ -1504,6 +1504,7 @@ class ApiState:
                                 node_id,
                                 error=f"{type(exc).__name__}: {exc}",
                                 now=sampled_at,
+                                request_started_at=requested_at,
                             )
                             pending_speed_feedback = None
                         else:
@@ -1513,6 +1514,7 @@ class ApiState:
                                     node_id,
                                     speed_rpm=int(speed.rpm),
                                     now=sampled_at,
+                                    request_started_at=requested_at,
                                 )
                                 pending_speed_feedback = None
                             elif sampled_at - requested_at >= POSITION_SPEED_FEEDBACK_TIMEOUT_SECONDS:
@@ -1524,6 +1526,7 @@ class ApiState:
                                         f"{POSITION_SPEED_FEEDBACK_TIMEOUT_SECONDS:g}s"
                                     ),
                                     now=sampled_at,
+                                    request_started_at=requested_at,
                                 )
                                 pending_speed_feedback = None
 

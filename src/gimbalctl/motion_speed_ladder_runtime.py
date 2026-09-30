@@ -1010,6 +1010,7 @@ class MotionSpeedLadderRuntime:
             if row.get("sequence") is not None and row.get("can_write_duration_ms") is not None
         ]
         axis_metrics = {}
+        all_speed_round_trip_ms: list[float] = []
         motion = self.motion_snapshot()
         for axis in (1, 2):
             state = motion["axes"][str(axis)]
@@ -1028,6 +1029,20 @@ class MotionSpeedLadderRuntime:
             axis_speed_errors = [
                 row for row in axis_speed_samples if row.get("status") == "read_error"
             ]
+            speed_round_trip_ms = [
+                1000.0 * float(row["request_round_trip_seconds"])
+                for row in axis_speed_samples
+                if isinstance(row.get("request_round_trip_seconds"), (int, float))
+                and math.isfinite(float(row["request_round_trip_seconds"]))
+                and row.get("status") != "read_error"
+            ]
+            speed_error_round_trip_ms = [
+                1000.0 * float(row["request_round_trip_seconds"])
+                for row in axis_speed_errors
+                if isinstance(row.get("request_round_trip_seconds"), (int, float))
+                and math.isfinite(float(row["request_round_trip_seconds"]))
+            ]
+            all_speed_round_trip_ms.extend(speed_round_trip_ms)
             axis_encoders = [row for row in encoder_rows if row.get("axis") == axis]
             velocities = [abs(float(row["velocity_degrees_per_second"])) for row in axis_speeds]
             axis_intervals = _command_intervals(axis_commands)
@@ -1067,6 +1082,13 @@ class MotionSpeedLadderRuntime:
                 "f5_command_count": len(axis_commands),
                 "drive_speed_readback_count": len(axis_speeds),
                 "drive_speed_readback_error_count": len(axis_speed_errors),
+                "drive_speed_readback_error_ratio": (
+                    None
+                    if not axis_speed_samples
+                    else len(axis_speed_errors) / len(axis_speed_samples)
+                ),
+                "drive_speed_readback_round_trip_ms": _distribution(speed_round_trip_ms),
+                "drive_speed_readback_error_round_trip_ms": _distribution(speed_error_round_trip_ms),
                 "encoder_settling_readback_count": len(axis_encoders),
                 "measured_update_rate_hz": self._rate_hz(axis_commands),
                 "update_interval_ms": _distribution(axis_intervals),
@@ -1105,6 +1127,7 @@ class MotionSpeedLadderRuntime:
             "drive_speed_readback_error_count": sum(
                 axis_metrics[str(axis)]["drive_speed_readback_error_count"] for axis in (1, 2)
             ),
+            "drive_speed_readback_round_trip_ms": _distribution(all_speed_round_trip_ms),
             "encoder_settling_readback_count": len(encoder_rows),
             "update_interval_ms": _distribution(intervals),
             "can_write_duration_ms": _distribution(write_ms),

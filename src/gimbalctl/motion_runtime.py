@@ -984,6 +984,7 @@ class PlannedMotionRuntime:
         *,
         speed_rpm: int,
         now: float | None = None,
+        request_started_at: float | None = None,
     ) -> None:
         """Record a drive-reported speed sample during an active trajectory."""
 
@@ -993,6 +994,10 @@ class PlannedMotionRuntime:
         now = time.monotonic() if now is None else now
         if not math.isfinite(now):
             raise ValueError("motion time must be finite monotonic time")
+        if request_started_at is not None and (
+            not math.isfinite(request_started_at) or request_started_at > now
+        ):
+            raise ValueError("speed request time must be finite and no later than its response")
         with self._lock:
             state = self._axes[node_id]
             speed_dps = (
@@ -1001,7 +1006,13 @@ class PlannedMotionRuntime:
                 * 6.0
                 / state.profile.gear_reduction_ratio
             )
-            self._record_speed_readback_locked(state, speed_rpm, speed_dps, now)
+            self._record_speed_readback_locked(
+                state,
+                speed_rpm,
+                speed_dps,
+                now,
+                request_started_at=request_started_at,
+            )
 
     def record_speed_readback_error(
         self,
@@ -1009,6 +1020,7 @@ class PlannedMotionRuntime:
         *,
         error: str,
         now: float | None = None,
+        request_started_at: float | None = None,
     ) -> None:
         """Preserve a missed asynchronous telemetry sample in the speed trace."""
 
@@ -1018,6 +1030,10 @@ class PlannedMotionRuntime:
         now = time.monotonic() if now is None else now
         if not math.isfinite(now):
             raise ValueError("motion time must be finite monotonic time")
+        if request_started_at is not None and (
+            not math.isfinite(request_started_at) or request_started_at > now
+        ):
+            raise ValueError("speed request time must be finite and no later than its response")
         with self._lock:
             state = self._axes[node_id]
             if len(state.observed_velocity_samples) == state.observed_velocity_samples.maxlen:
@@ -1029,6 +1045,12 @@ class PlannedMotionRuntime:
                     "monotonic": now,
                     "status": "read_error",
                     "error": error,
+                    "request_started_monotonic": request_started_at,
+                    "request_round_trip_seconds": (
+                        None
+                        if request_started_at is None
+                        else round(now - request_started_at, 6)
+                    ),
                     "velocity_degrees_per_second": None,
                 }
             )
@@ -1039,6 +1061,8 @@ class PlannedMotionRuntime:
         speed_rpm: int,
         speed_dps: float,
         now: float,
+        *,
+        request_started_at: float | None = None,
     ) -> None:
         if len(state.observed_velocity_samples) == state.observed_velocity_samples.maxlen:
             state.observed_speed_dropped += 1
@@ -1053,6 +1077,12 @@ class PlannedMotionRuntime:
                 "monotonic": now,
                 "status": "ok",
                 "speed_rpm": speed_rpm,
+                "request_started_monotonic": request_started_at,
+                "request_round_trip_seconds": (
+                    None
+                    if request_started_at is None
+                    else round(now - request_started_at, 6)
+                ),
                 "velocity_degrees_per_second": speed_dps,
             }
         )

@@ -550,14 +550,26 @@ def test_target_outside_captured_range_is_rejected() -> None:
 
 def test_speed_trace_preserves_read_errors_without_counting_them_as_motion() -> None:
     runtime = PlannedMotionRuntime()
-    runtime.record_speed_readback_error(1, error="CanTimeout: no response", now=1.0)
-    runtime.record_speed_readback(1, speed_rpm=-4, now=1.1)
+    runtime.record_speed_readback_error(
+        1,
+        error="CanTimeout: no response",
+        now=1.0,
+        request_started_at=0.9,
+    )
+    runtime.record_speed_readback(
+        1,
+        speed_rpm=-4,
+        now=1.1,
+        request_started_at=1.05,
+    )
 
     trace = runtime.speed_trace_snapshot(1)
 
     assert trace["latest_sequence"] == 2
     assert trace["samples"][0]["status"] == "read_error"
     assert trace["samples"][0]["velocity_degrees_per_second"] is None
+    assert trace["samples"][0]["request_round_trip_seconds"] == pytest.approx(0.1)
     assert trace["samples"][1]["status"] == "ok"
+    assert trace["samples"][1]["request_round_trip_seconds"] == pytest.approx(0.05)
     assert trace["samples"][1]["velocity_degrees_per_second"] == pytest.approx(4.0)
     assert runtime.snapshot()["axes"]["1"]["observed_peak_velocity_degrees_per_second"] == pytest.approx(4.0)
