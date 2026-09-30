@@ -471,7 +471,15 @@ class MotionSpeedLadderRuntime:
                 )
                 final_state = "failed"
             try:
-                if self._any_motion_active():
+                faulted_axes = self._faulted_axes()
+                if faulted_axes:
+                    emergency = self.emergency_stop(session_id)
+                    self._append_event("emergency_stop_after_motion_fault", {
+                        "faulted_axes": faulted_axes,
+                        "result": emergency,
+                    })
+                    safe_to_release_owner = emergency.get("all_axes_stopped") is True
+                elif self._any_motion_active():
                     stopped = self._stop_and_wait(session_id)
                     if not stopped:
                         emergency = self.emergency_stop(session_id)
@@ -1034,6 +1042,14 @@ class MotionSpeedLadderRuntime:
         return any(
             state.get("state") in {"moving", "stopping", "settling"}
             for state in snapshot.get("axes", {}).values()
+        )
+
+    def _faulted_axes(self) -> list[int]:
+        axes = self.motion_snapshot().get("axes", {})
+        return sorted(
+            int(node_id)
+            for node_id, state in axes.items()
+            if isinstance(state, dict) and state.get("state") == "fault"
         )
 
     def _stop_and_wait(self, session_id: str) -> bool:

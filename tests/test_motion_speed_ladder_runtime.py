@@ -50,6 +50,8 @@ class _FakeMotionPlant:
         self.capture_files: dict[str, Path] = {}
         self.runtime_health = {"ready": True, "reason": None}
         self.fail_health_after_first_move = False
+        self.fault_axis_on_move: int | None = None
+        self.emergency_stop_count = 0
         self.stop_count = 0
 
     def snapshot(self) -> dict:
@@ -76,6 +78,10 @@ class _FakeMotionPlant:
 
     def move_target(self, session_id: str, axis: int, target: float) -> dict:
         self._emit_motion((axis,))
+        if self.fault_axis_on_move == axis:
+            self.axes[str(axis)]["state"] = "fault"
+            self.axes[str(axis)]["write_error"] = "CanTimeout: no speed response"
+            self.fault_axis_on_move = None
         if self.fail_health_after_first_move:
             self.runtime_health = {"ready": False, "reason": "test interlock"}
             self.axes[str(axis)]["state"] = "moving"
@@ -163,6 +169,10 @@ class _FakeMotionPlant:
         return {"status": "stopping"}
 
     def emergency_stop(self, session_id: str) -> dict:
+        self.emergency_stop_count += 1
+        for state in self.axes.values():
+            state["state"] = "speed"
+            state["reference_captured"] = False
         return {"all_axes_stopped": True}
 
     def release_references(self, session_id: str) -> dict:
@@ -261,6 +271,29 @@ def test_ladder_session_runs_fully_offline_and_seals_manifest(tmp_path: Path) ->
     first_summary = json.loads(first_group.read_text(encoding="utf-8"))
     assert first_summary["metrics"]["axes"]["1"]["planned_peak_acceleration_dps2"] == 3.0
     assert first_summary["metrics"]["axes"]["1"]["planned_peak_jerk_dps3"] == 4.0
+
+
+def test_motion_fault_uses_verified_emergency_stop_before_releasing_owner(tmp_path: Path) -> None:
+    evidence_root = tmp_path / "observer-captures"
+    evidence_root.mkdir()
+    archive_root = tmp_path / "experiments"
+    plant = _FakeMotionPlant(evidence_root)
+    plant.fault_axis_on_move = 2
+    runtime = plant.runtime(archive_root)
+
+    started = runtime.start(seed=4321)
+    runtime._thread.join(timeout=10.0)
+    assert runtime._thread is not None and not runtime._thread.is_alive()
+
+    status = runtime.snapshot()
+    assert status["state"] == "failed"
+    assert "motion fault" in status["error"]
+    assert plant.emergency_stop_count == 1
+    assert plant.active_session is None
+    assert status["control_owner_retained"] is False
+    assert all(axis["reference_captured"] is False for axis in plant.axes.values())
+    events = (runtime.find_session_dir(started["session_id"]) / "events.jsonl").read_text()
+    assert '"event": "emergency_stop_after_motion_fault"' in events
 
 
 def test_failed_owner_claim_is_archived_and_retained_owner_blocks_restarts(tmp_path: Path) -> None:
