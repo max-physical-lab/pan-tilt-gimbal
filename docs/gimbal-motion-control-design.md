@@ -115,6 +115,7 @@ IMU 本身不會讓雲台變順。它必須剛性固定在實際旋轉的負載�
 - 更新率與速度上限分開控制。變更 100／200／500 Hz 不會改變 Pan／Tilt 的速度 cap；提高速度 cap 也不會自動提高命令更新率。
 - `tools/gimbal_position_experiment_report.py` 會先驗證 `SHA256SUMS-FINAL`，再從位置 trace、segment 與 IMU JSONL 重算摘要。它唯讀來源目錄；校驗失敗時不輸出報告。
 - 新增 session 型速度階梯 API：`POST /api/experiment/motion-speed-ladder` 開始／取消；`GET .../status` 讀進度；`GET .../manifest` 與 `GET .../artifact` 讀取封存清單、資料及 checksum sidecar。每次 session 先量 100／200／500 Hz，再固定通過門檻的最高頻率測兩軸相等 cap 階梯。每組保留 F5 位置／速度／加速度／jerk 命令、0x32 驅動器速度、Encoder 到位讀回、IMU JSONL、時間戳與 SHA-256；取消或失敗也保留已取得資料。
+- 若更新率資格 session 在較高速級發生故障，API client 可在新請求帶入 `qualification_session_id`。Runner 會驗證來源封存 manifest sidecar、通過級別的摘要 SHA-256、雙軸門檻與 owner 已安全釋放，只沿用其中最高通過頻率；沒有可驗證的通過級別時拒絕開始。省略此欄位仍會完整執行 100／200／500 Hz 資格測試。
 - `uv run python tools/gimbal_motion_speed_ladder_fetch.py <session-id>` 會從 Lyra API 下載完整封存，逐檔驗證 manifest、`SHA256SUMS` 與 SHA-256，然後放進忽略的 `experiments/research/<session-id>/`。不覆寫既有資料，下載中斷時留下 partial 資料夾供檢視。
 - 依本專案邊界，Pi Camera Module 仍只有即時監看，不由研究流程錄影；影片端點與 sidecar 因此不在此 worktree 實作內。
 - 本次沒有部署此 worktree，也沒有讓馬達跑 200／500 Hz；程式測試不等於 Lyra 運行版本或硬體驗收。

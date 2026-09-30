@@ -8,6 +8,7 @@ it never opens CAN, changes GPIO, or sends motor frames itself.
 from __future__ import annotations
 
 import json
+import hashlib
 import math
 import os
 import random
@@ -97,6 +98,8 @@ class MotionSpeedLadderRuntime:
         self._last_group_result: dict[str, Any] | None = None
         self._error: str | None = None
         self._selected_update_rate_hz: int | None = None
+        self._qualification_session_id: str | None = None
+        self._reused_qualification: dict[str, Any] | None = None
         self._control_owner_retained = False
         self._cancel = threading.Event()
         self._thread: threading.Thread | None = None
@@ -117,6 +120,7 @@ class MotionSpeedLadderRuntime:
                 "current_group": None if self._current is None else dict(self._current),
                 "last_group_result": None if self._last_group_result is None else dict(self._last_group_result),
                 "selected_update_rate_hz": self._selected_update_rate_hz,
+                "qualification_session_id": self._qualification_session_id,
                 "error": self._error,
                 "session_path": str(self._session_dir) if self._session_dir else None,
                 "control_owner_retained": self._control_owner_retained,
@@ -124,7 +128,12 @@ class MotionSpeedLadderRuntime:
                 "video_recording": False,
             }
 
-    def start(self, seed: int = 20260930) -> dict[str, Any]:
+    def start(
+        self,
+        seed: int = 20260930,
+        *,
+        qualification_session_id: str | None = None,
+    ) -> dict[str, Any]:
         if isinstance(seed, bool) or not isinstance(seed, int) or not 0 <= seed <= 2**31 - 1:
             raise ValueError("seed must be an integer from 0 to 2^31-1")
         with self._lock:
@@ -140,6 +149,11 @@ class MotionSpeedLadderRuntime:
                 raise SweepRuntimeError(
                     "a previous session retained the motion owner after an unconfirmed stop; recover it before restarting"
                 )
+            qualification = (
+                None
+                if qualification_session_id is None
+                else self._load_reusable_qualification(qualification_session_id)
+            )
             self.experiment_root.mkdir(parents=True, exist_ok=True)
             if shutil.disk_usage(self.experiment_root).free < MIN_FREE_BYTES:
                 raise SweepRuntimeError("less than 1 GiB is free in the experiment data volume")
@@ -154,8 +168,16 @@ class MotionSpeedLadderRuntime:
             self._current = None
             self._groups_finished = 0
             self._last_group_result = None
-            self._groups_planned = len(UPDATE_RATE_CANDIDATES_HZ) + 2 * len(SPEED_CAP_LADDER_DPS) + 1
-            self._selected_update_rate_hz = None
+            self._groups_planned = (
+                (0 if qualification is not None else len(UPDATE_RATE_CANDIDATES_HZ))
+                + 2 * len(SPEED_CAP_LADDER_DPS)
+                + 1
+            )
+            self._qualification_session_id = qualification_session_id
+            self._reused_qualification = qualification
+            self._selected_update_rate_hz = (
+                None if qualification is None else int(qualification["selected_rate_hz"])
+            )
             self._control_owner_retained = False
             self._error = None
             self._cancel = threading.Event()
@@ -169,6 +191,9 @@ class MotionSpeedLadderRuntime:
                 "state": "preflight",
                 "speed_caps_degrees_per_second": list(SPEED_CAP_LADDER_DPS),
                 "update_rate_candidates_hz": list(UPDATE_RATE_CANDIDATES_HZ),
+                "qualification_session_id": qualification_session_id,
+                "reused_qualification": qualification,
+                "selected_update_rate_hz": self._selected_update_rate_hz,
                 "single_point_targets_per_axis_and_cap": SINGLE_POINT_TARGET_COUNT,
                 "continuous_waypoint_count": CONTINUOUS_WAYPOINT_COUNT,
                 "dual_axis_sync_cap_degrees_per_second": SPEED_CAP_LADDER_DPS[-1],
@@ -220,6 +245,104 @@ class MotionSpeedLadderRuntime:
                 self._control_owner_retained = not safe_to_release_owner
                 raise
             return self.snapshot()
+
+    def _load_reusable_qualification(self, session_id: str) -> dict[str, Any]:
+        try:
+            canonical_id = str(uuid.UUID(session_id))
+        except (ValueError, TypeError, AttributeError) as exc:
+            raise ValueError("qualification_session_id must be a canonical UUID") from exc
+        if canonical_id != session_id:
+            raise ValueError("qualification_session_id must be a canonical UUID")
+
+        directory = self.find_session_dir(canonical_id)
+        manifest_path = directory / "manifest.json"
+        checksum_path = directory / "manifest.sha256"
+        if any(path.is_symlink() or not path.is_file() for path in (manifest_path, checksum_path)):
+            raise SweepRuntimeError("qualification archive manifest is unavailable or unsafe")
+        manifest_bytes = manifest_path.read_bytes()
+        manifest_digest = hashlib.sha256(manifest_bytes).hexdigest()
+        expected_sidecar = f"{manifest_digest}  manifest.json\n"
+        if checksum_path.read_text(encoding="ascii") != expected_sidecar:
+            raise SweepRuntimeError("qualification archive manifest checksum does not match")
+        try:
+            manifest = json.loads(manifest_bytes.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise SweepRuntimeError("qualification archive manifest is invalid") from exc
+        if (
+            not isinstance(manifest, dict)
+            or manifest.get("schema") != "pan-tilt-gimbal.motion-speed-ladder.archive.v1"
+            or manifest.get("session_id") != canonical_id
+            or manifest.get("state") not in {"completed", "failed", "cancelled"}
+            or manifest.get("control_owner_retained") is not False
+        ):
+            raise SweepRuntimeError("qualification archive is not a finalized motion speed-ladder session")
+
+        files = manifest.get("files")
+        if not isinstance(files, list):
+            raise SweepRuntimeError("qualification archive has no file manifest")
+        file_entries: dict[str, list[dict[str, Any]]] = {}
+        for item in files:
+            if isinstance(item, dict) and isinstance(item.get("path"), str):
+                file_entries.setdefault(item["path"], []).append(item)
+
+        qualified_rates: list[int] = []
+        summary_digests: dict[str, str] = {}
+        for rate in UPDATE_RATE_CANDIDATES_HZ:
+            relative_path = f"groups/update-rate-{rate}hz/summary.json"
+            entries = file_entries.get(relative_path, [])
+            if not entries:
+                continue
+            if len(entries) != 1:
+                raise SweepRuntimeError(f"qualification archive has duplicate entries for {relative_path}")
+            entry = entries[0]
+            expected_digest = entry.get("sha256")
+            summary_path = self.artifact_path(canonical_id, relative_path)
+            actual_digest = sha256_file(summary_path)
+            if (
+                not isinstance(expected_digest, str)
+                or actual_digest != expected_digest
+                or entry.get("bytes") != summary_path.stat().st_size
+            ):
+                raise SweepRuntimeError(f"qualification summary checksum does not match: {relative_path}")
+            try:
+                summary = json.loads(summary_path.read_text(encoding="utf-8"))
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+                raise SweepRuntimeError(f"qualification summary is invalid: {relative_path}") from exc
+            if not isinstance(summary, dict):
+                raise SweepRuntimeError(f"qualification summary is invalid: {relative_path}")
+            verdict = summary.get("rate_verdict") if isinstance(summary, dict) else None
+            checks = verdict.get("checks_by_axis") if isinstance(verdict, dict) else None
+            axes_are_valid = (
+                isinstance(checks, list)
+                and len(checks) == 2
+                and {check.get("axis") for check in checks if isinstance(check, dict)} == {1, 2}
+                and all(
+                    all(value is True for key, value in check.items() if key != "axis")
+                    for check in checks
+                    if isinstance(check, dict)
+                )
+            )
+            if (
+                summary.get("group_id") == f"update-rate-{rate}hz"
+                and summary.get("stage") == "update_rate_qualification"
+                and summary.get("requested_update_rate_hz") == rate
+                and summary.get("error") is None
+                and isinstance(verdict, dict)
+                and verdict.get("passed") is True
+                and axes_are_valid
+            ):
+                qualified_rates.append(rate)
+                summary_digests[str(rate)] = actual_digest
+
+        if not qualified_rates:
+            raise SweepRuntimeError("qualification archive contains no checksummed update rate that passed all axis gates")
+        return {
+            "source_session_id": canonical_id,
+            "source_manifest_sha256": manifest_digest,
+            "qualified_rates_hz": qualified_rates,
+            "selected_rate_hz": max(qualified_rates),
+            "summary_sha256_by_rate": summary_digests,
+        }
 
     def cancel(self) -> dict[str, Any]:
         with self._lock:
@@ -347,6 +470,8 @@ class MotionSpeedLadderRuntime:
                 "session_id": session_id,
                 "seed": seed,
                 "created_at_utc": _utc_now(),
+                "qualification_session_id": self._qualification_session_id,
+                "reused_qualification": self._reused_qualification,
                 "bounds_degrees": {str(axis): list(bounds[axis]) for axis in (1, 2)},
                 "targets_by_axis": {str(axis): plans[axis]["targets"] for axis in (1, 2)},
                 "continuous_waypoints_by_axis": {
@@ -356,43 +481,55 @@ class MotionSpeedLadderRuntime:
             })
             self._initialize_trace_cursors()
             self.set_velocity_caps(session_id, {1: 15.0, 2: 15.0})
-            self._set_state("qualifying_update_rate")
             rate_results = []
             rate_passes = []
-            for rate in UPDATE_RATE_CANDIDATES_HZ:
-                if self._cancel.is_set():
-                    raise SweepRuntimeError("cancelled during update-rate qualification")
-                self._check_runtime_interlocks()
-                self.set_update_rate(session_id, rate)
-                group = self._run_group(
-                    group_id=f"update-rate-{rate}hz",
-                    label=f"{rate} Hz update-rate qualification",
-                    run_dir=session_dir / "groups" / f"update-rate-{rate}hz",
-                    moves=[
-                        ("target", 1, UPDATE_RATE_BENCHMARK_EXCURSION_DEGREES),
-                        ("target", 1, 0.0),
-                        ("target", 2, UPDATE_RATE_BENCHMARK_EXCURSION_DEGREES),
-                        ("target", 2, 0.0),
-                    ],
-                    rate_hz=rate,
-                    extra={"stage": "update_rate_qualification"},
-                )
-                verdict = self._rate_verdict(group, rate)
-                group["rate_verdict"] = verdict
-                _write_new_json(group["run_dir"] / "summary.json", self._summary_for_archive(group))
-                rate_results.append({"requested_rate_hz": rate, **verdict})
-                if verdict["passed"]:
-                    rate_passes.append(rate)
-                self._group_finished(group)
-            if not rate_passes:
-                raise SweepRuntimeError("none of the 100/200/500 Hz rates met the timing and command-delivery gates")
-            selected_rate = max(rate_passes)
+            qualification = self._reused_qualification
+            if qualification is None:
+                self._set_state("qualifying_update_rate")
+                for rate in UPDATE_RATE_CANDIDATES_HZ:
+                    if self._cancel.is_set():
+                        raise SweepRuntimeError("cancelled during update-rate qualification")
+                    self._check_runtime_interlocks()
+                    self.set_update_rate(session_id, rate)
+                    group = self._run_group(
+                        group_id=f"update-rate-{rate}hz",
+                        label=f"{rate} Hz update-rate qualification",
+                        run_dir=session_dir / "groups" / f"update-rate-{rate}hz",
+                        moves=[
+                            ("target", 1, UPDATE_RATE_BENCHMARK_EXCURSION_DEGREES),
+                            ("target", 1, 0.0),
+                            ("target", 2, UPDATE_RATE_BENCHMARK_EXCURSION_DEGREES),
+                            ("target", 2, 0.0),
+                        ],
+                        rate_hz=rate,
+                        extra={"stage": "update_rate_qualification"},
+                    )
+                    verdict = self._rate_verdict(group, rate)
+                    group["rate_verdict"] = verdict
+                    _write_new_json(group["run_dir"] / "summary.json", self._summary_for_archive(group))
+                    rate_results.append({"requested_rate_hz": rate, **verdict})
+                    if verdict["passed"]:
+                        rate_passes.append(rate)
+                    self._group_finished(group)
+                if not rate_passes:
+                    raise SweepRuntimeError("none of the 100/200/500 Hz rates met the timing and command-delivery gates")
+                selected_rate = max(rate_passes)
+                selection_evidence = {"results": rate_results}
+            else:
+                selected_rate = int(qualification["selected_rate_hz"])
+                selection_evidence = {
+                    "qualification_session_id": qualification["source_session_id"],
+                    "qualification_manifest_sha256": qualification["source_manifest_sha256"],
+                    "qualified_rates_hz": qualification["qualified_rates_hz"],
+                    "summary_sha256_by_rate": qualification["summary_sha256_by_rate"],
+                    "reused_qualification": True,
+                }
             with self._lock:
                 self._selected_update_rate_hz = selected_rate
             self.set_update_rate(session_id, selected_rate)
             self._append_event("update_rate_selected", {
                 "selected_rate_hz": selected_rate,
-                "results": rate_results,
+                **selection_evidence,
             })
 
             self._set_state("running")
@@ -1134,6 +1271,7 @@ class MotionSpeedLadderRuntime:
             "planned_groups": self._groups_planned,
             "finished_groups": self._groups_finished,
             "selected_update_rate_hz": self._selected_update_rate_hz,
+            "qualification_session_id": self._qualification_session_id,
             "control_owner_retained": self._control_owner_retained,
             "files": files,
             "sha256sums_sha256": sha256_file(sums),

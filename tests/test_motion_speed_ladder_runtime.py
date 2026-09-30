@@ -7,6 +7,7 @@ import sys
 import threading
 import time
 from datetime import datetime, timezone
+import uuid
 
 import pytest
 
@@ -294,6 +295,96 @@ def test_motion_fault_uses_verified_emergency_stop_before_releasing_owner(tmp_pa
     assert all(axis["reference_captured"] is False for axis in plant.axes.values())
     events = (runtime.find_session_dir(started["session_id"]) / "events.jsonl").read_text()
     assert '"event": "emergency_stop_after_motion_fault"' in events
+
+
+def test_ladder_reuses_only_checksummed_passing_rate_from_failed_qualification_session(tmp_path: Path) -> None:
+    evidence_root = tmp_path / "observer-captures"
+    evidence_root.mkdir()
+    archive_root = tmp_path / "experiments"
+    archive_root.mkdir()
+    plant = _FakeMotionPlant(evidence_root)
+    runtime = plant.runtime(archive_root)
+
+    source_session_id = str(uuid.uuid4())
+    source_dir = archive_root / f"motion-speed-ladder-20260930T000000Z-{source_session_id}"
+    source_dir.mkdir()
+    all_passed_checks = [
+        {
+            "axis": axis,
+            "rate_at_least_90_percent": True,
+            "p95_interval_within_1_5_periods": True,
+            "command_loss_at_most_5_percent": True,
+            "deadline_misses_at_most_1_percent": True,
+            "no_f5_write_errors": True,
+            "encoder_settled": True,
+        }
+        for axis in (1, 2)
+    ]
+    for rate, passed in ((100, True), (200, False)):
+        summary = {
+            "schema": "pan-tilt-gimbal.motion-speed-ladder.group.v1",
+            "group_id": f"update-rate-{rate}hz",
+            "stage": "update_rate_qualification",
+            "requested_update_rate_hz": rate,
+            "rate_verdict": {
+                "passed": passed,
+                "checks_by_axis": all_passed_checks if passed else [
+                    {**check, "p95_interval_within_1_5_periods": False}
+                    for check in all_passed_checks
+                ],
+            },
+        }
+        group_dir = source_dir / "groups" / f"update-rate-{rate}hz"
+        group_dir.mkdir(parents=True)
+        (group_dir / "summary.json").write_text(json.dumps(summary), encoding="utf-8")
+
+    runtime._session_id = source_session_id
+    runtime._seed = 20260930
+    runtime._started_utc = datetime.now(timezone.utc).isoformat()
+    runtime._groups_planned = 18
+    runtime._groups_finished = 2
+    runtime._finalize_archive(source_dir, "failed", time.monotonic(), "500 Hz qualification fault")
+
+    started = runtime.start(seed=20260930, qualification_session_id=source_session_id)
+    assert started["selected_update_rate_hz"] == 100
+    assert started["qualification_session_id"] == source_session_id
+    assert started["planned_groups"] == 15
+    runtime._thread.join(timeout=10.0)
+    assert runtime._thread is not None and not runtime._thread.is_alive()
+
+    status = runtime.snapshot()
+    assert status["state"] == "completed"
+    assert status["selected_update_rate_hz"] == 100
+    assert status["finished_groups"] == 15
+    manifest = runtime.read_manifest(status["session_id"])
+    assert manifest["qualification_session_id"] == source_session_id
+    plan = json.loads(runtime.artifact_path(status["session_id"], "plan.json").read_text(encoding="utf-8"))
+    assert plan["reused_qualification"]["qualified_rates_hz"] == [100]
+    assert not (runtime.find_session_dir(status["session_id"]) / "groups" / "update-rate-500hz").exists()
+
+
+def test_ladder_rejects_modified_qualification_summary(tmp_path: Path) -> None:
+    evidence_root = tmp_path / "observer-captures"
+    evidence_root.mkdir()
+    archive_root = tmp_path / "experiments"
+    archive_root.mkdir()
+    runtime = _FakeMotionPlant(evidence_root).runtime(archive_root)
+    source_session_id = str(uuid.uuid4())
+    source_dir = archive_root / f"motion-speed-ladder-20260930T000000Z-{source_session_id}"
+    source_dir.mkdir()
+    summary_path = source_dir / "groups" / "update-rate-100hz" / "summary.json"
+    summary_path.parent.mkdir(parents=True)
+    summary_path.write_text("{}", encoding="utf-8")
+    runtime._session_id = source_session_id
+    runtime._seed = 20260930
+    runtime._started_utc = datetime.now(timezone.utc).isoformat()
+    runtime._finalize_archive(source_dir, "failed", time.monotonic(), "test source")
+    summary_path.write_text('{"group_id":"update-rate-100hz"}', encoding="utf-8")
+
+    with pytest.raises(SweepRuntimeError, match="summary checksum does not match"):
+        runtime.start(seed=1, qualification_session_id=source_session_id)
+    assert runtime.snapshot()["state"] == "idle"
+    assert len(list(archive_root.glob("motion-speed-ladder-*"))) == 1
 
 
 def test_failed_owner_claim_is_archived_and_retained_owner_blocks_restarts(tmp_path: Path) -> None:

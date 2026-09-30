@@ -4108,8 +4108,12 @@ class Handler(BaseHTTPRequestHandler):
                 with self.state._motor_command_gate:
                     if action == "start":
                         try:
+                            qualification_session_id = payload.get("qualification_session_id")
+                            if qualification_session_id is not None and not isinstance(qualification_session_id, str):
+                                raise ValueError("qualification_session_id must be a session UUID string")
                             result = self.state.motion_speed_ladder_runtime.start(
-                                payload.get("seed", 20260930)
+                                payload.get("seed", 20260930),
+                                qualification_session_id=qualification_session_id,
                             )
                         except SweepRuntimeError as exc:
                             self._json(
