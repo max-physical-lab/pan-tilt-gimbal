@@ -2,21 +2,27 @@ from __future__ import annotations
 
 import http.client
 import json
+from pathlib import Path
+import sys
 import threading
 import time
 
 from http.server import ThreadingHTTPServer
 
-from gimbal_panel import Handler
-from gimbalctl.imu import ImuSample
-from gimbalctl.imu_stream import ImuSampleBroadcaster, create_imu_stream_server
+ROOT = Path(__file__).parents[1]
+sys.path.insert(0, str(ROOT / "src"))
+sys.path.insert(0, str(ROOT / "tools"))
+
+from gimbal_panel import Handler  # noqa: E402
+from gimbalctl.imu import ImuSample  # noqa: E402
+from gimbalctl.imu_stream import ImuSampleBroadcaster, create_imu_stream_server  # noqa: E402
 
 
 def test_panel_proxies_imu_sse_without_buffering_until_stream_end() -> None:
     broadcaster = ImuSampleBroadcaster(source_id="proxy-test")
     imu_server = create_imu_stream_server(broadcaster, host="127.0.0.1", port=0)
     panel_server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    panel_server.imu_url = f"http://127.0.0.1:{imu_server.server_port}"
+    panel_server.imu_stream_url = f"http://127.0.0.1:{imu_server.server_port}/stream"
     imu_thread = threading.Thread(target=imu_server.serve_forever, daemon=True)
     panel_thread = threading.Thread(target=panel_server.serve_forever, daemon=True)
     imu_thread.start()
@@ -63,7 +69,7 @@ def test_panel_delivers_a_52hz_imu_stream_without_five_second_batching() -> None
     broadcaster = ImuSampleBroadcaster(source_id="proxy-rate-test")
     imu_server = create_imu_stream_server(broadcaster, host="127.0.0.1", port=0)
     panel_server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    panel_server.imu_url = f"http://127.0.0.1:{imu_server.server_port}"
+    panel_server.imu_stream_url = f"http://127.0.0.1:{imu_server.server_port}/stream"
     imu_thread = threading.Thread(target=imu_server.serve_forever, daemon=True)
     panel_thread = threading.Thread(target=panel_server.serve_forever, daemon=True)
     imu_thread.start()

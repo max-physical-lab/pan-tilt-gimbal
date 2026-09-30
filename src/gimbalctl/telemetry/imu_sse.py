@@ -21,6 +21,19 @@ IMU_STREAM_READ_TIMEOUT_SECONDS = 15.0
 CLOSE_JOIN_TIMEOUT_SECONDS = 4.0
 
 
+def resolve_imu_stream_url(observer_url: str) -> str:
+    """Resolve an observer origin or stream endpoint to its SSE stream URL."""
+    parts = urlsplit(observer_url)
+    if parts.scheme not in {"http", "https"} or not parts.hostname:
+        raise ValueError("IMU stream URL must use HTTP or HTTPS and include a host")
+    path = parts.path.rstrip("/")
+    if not path:
+        path = "/stream"
+    elif not path.endswith("/stream"):
+        path = f"{path}/stream"
+    return urlunsplit((parts.scheme, parts.netloc, path, parts.query, ""))
+
+
 @dataclass(frozen=True, slots=True)
 class ImuStreamStatus:
     connected: bool
@@ -112,7 +125,7 @@ class ImuSseClient:
                     self._active_socket = connection.sock
                 response = connection.getresponse()
                 if response.status != 200:
-                    raise OSError(f"IMU stream returned HTTP {response.status}")
+                    raise OSError(f"IMU stream path {parts.path or '/'} returned HTTP {response.status}")
                 self._set_connection(True, None)
                 reconnect_delay = 0.25
                 event_lines: list[bytes] = []

@@ -30,6 +30,7 @@ sys.path.insert(0, str(SOURCE_ROOT))
 from gimbalctl.release_identity import runtime_release_identity  # noqa: E402
 from gimbalctl.telemetry import TelemetryHistory  # noqa: E402
 from gimbalctl.telemetry.collector import TelemetryCollector  # noqa: E402
+from gimbalctl.telemetry.imu_sse import resolve_imu_stream_url  # noqa: E402
 
 HTML_PATH = ROOT / "web" / "gimbal_panel.html"
 HTML = HTML_PATH.read_bytes()
@@ -496,7 +497,7 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(image)
             return
         if path == "/api/imu/stream":
-            self._proxy_event_stream(self.server.imu_url)  # type: ignore[attr-defined]
+            self._proxy_event_stream(self.server.imu_stream_url)  # type: ignore[attr-defined]
             return
         if path.startswith("/api/fan/"):
             self._proxy("GET", self.server.fan_url)  # type: ignore[attr-defined]
@@ -685,10 +686,13 @@ class Handler(BaseHTTPRequestHandler):
                 )
             self._json(HTTPStatus.BAD_GATEWAY, payload)
 
-    def _proxy_event_stream(self, base_url: str) -> None:
+    def _proxy_event_stream(self, stream_url: str) -> None:
         """Pipe SSE bytes immediately; buffering until EOF would freeze the UI."""
-        parts = urlsplit(self.path)
-        target = urlunsplit((urlsplit(base_url).scheme, urlsplit(base_url).netloc, "/stream", parts.query, ""))
+        endpoint = urlsplit(stream_url)
+        request_parts = urlsplit(self.path)
+        target = urlunsplit(
+            (endpoint.scheme, endpoint.netloc, endpoint.path or "/stream", request_parts.query or endpoint.query, "")
+        )
         request = Request(target, method="GET", headers={"Accept": "text/event-stream"})
         headers_sent = False
         try:
@@ -828,7 +832,11 @@ def main() -> int:
     parser.add_argument("--pi-url", default="http://100.99.30.38:8765")
     parser.add_argument("--fan-url", default="http://100.99.30.38:8766")
     parser.add_argument("--camera-url", default="http://100.99.30.38:8889")
-    parser.add_argument("--imu-url", default="http://127.0.0.1:8767")
+    parser.add_argument(
+        "--imu-url",
+        default="http://127.0.0.1:8767",
+        help="IMU observer origin or explicit SSE endpoint (defaults to the loopback observer on port 8767)",
+    )
     parser.add_argument("--component", choices=("local-panel", "tailnet-panel"), default=os.environ.get("GIMBAL_PANEL_COMPONENT", "local-panel"))
     parser.add_argument("--expected-origin", default=None)
     parser.add_argument("--expected-host", action="append", default=[])
@@ -837,7 +845,7 @@ def main() -> int:
     server.pi_url = args.pi_url.rstrip("/")  # type: ignore[attr-defined]
     server.fan_url = args.fan_url.rstrip("/")  # type: ignore[attr-defined]
     server.camera_url = args.camera_url.rstrip("/")  # type: ignore[attr-defined]
-    server.imu_url = args.imu_url.rstrip("/")  # type: ignore[attr-defined]
+    server.imu_stream_url = resolve_imu_stream_url(args.imu_url)  # type: ignore[attr-defined]
     server.display_status_path = DISPLAY_STATUS_PATH  # type: ignore[attr-defined]
     server.display_frame_path = DISPLAY_FRAME_PATH  # type: ignore[attr-defined]
     server.camera_contract_enabled = args.component == "tailnet-panel"  # type: ignore[attr-defined]
@@ -847,13 +855,14 @@ def main() -> int:
     telemetry_history = TelemetryHistory()
     telemetry_collector = TelemetryCollector(
         telemetry_history,
-        imu_url=server.imu_url + "/stream" if server.imu_url.endswith("/8767") else server.imu_url,
+        imu_url=server.imu_stream_url,
         api_url=server.pi_url,
     )
     server.telemetry_history = telemetry_history  # type: ignore[attr-defined]
     telemetry_collector.start()
     print(
-        f"gimbal panel: http://{args.host}:{args.port} -> {server.pi_url}; fan {server.fan_url}; camera {server.camera_url}; imu {server.imu_url} "
+        f"gimbal panel: http://{args.host}:{args.port} -> {server.pi_url}; fan {server.fan_url}; camera {server.camera_url}; "
+        f"imu {server.imu_stream_url} "
         f"runtime={json.dumps(server.runtime_identity, sort_keys=True, separators=(',', ':'))}",
         flush=True,
     )
