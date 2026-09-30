@@ -773,6 +773,8 @@ TAILNET_PANEL_PATHS = set(TAILNET_PANEL_ARTIFACTS) | {TAILNET_PANEL_DEPLOYER}
 OPERATOR_TOOL_PATHS = {
     "tools/gimbal_can_probe.py",
     "tools/gimbal_imu_motion_test.py",
+    "tools/gimbal_motion_speed_ladder_fetch.py",
+    "tools/gimbal_position_experiment_report.py",
     "tools/gimbal_sweep_report.py",
 }
 GPIO_SAFETY_PATHS = {
