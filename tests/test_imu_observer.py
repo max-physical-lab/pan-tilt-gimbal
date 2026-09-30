@@ -200,7 +200,7 @@ def test_experiment_capture_preserves_raw_counts_and_finalizes_with_hash(tmp_pat
     assert capture_status["sha256"] == observer.hashlib.sha256((run_dir / "imu.jsonl").read_bytes()).hexdigest()
 
 
-def test_experiment_capture_waits_for_live_api_owner_and_closes_orphan(tmp_path: Path) -> None:
+def test_experiment_capture_waits_for_live_api_owner_and_closes_confirmed_orphan(tmp_path: Path) -> None:
     runtime_dir = tmp_path / "runtime"
     experiment_root = tmp_path / "experiments"
     instance = observer.Observer(
@@ -232,6 +232,15 @@ def test_experiment_capture_waits_for_live_api_owner_and_closes_orphan(tmp_path:
         "gimbal": {"experiment": {"session_id": session_id, "state": "running"}},
     }
     instance._handle_capture_request()
+    assert json.loads(status_path.read_text())["state"] == "capturing"
+
+    # A single stale API sample is unknown, not evidence that ownership ended.
+    instance.api.latest = {
+        "received_monotonic": time.monotonic() - observer.CAPTURE_OWNER_MAX_AGE_SECONDS - 1.0,
+        "gimbal": {"experiment": {"session_id": session_id, "state": "running"}},
+    }
+    instance._close_orphaned_capture_if_needed()
+    assert instance._capture_file is not None
     assert json.loads(status_path.read_text())["state"] == "capturing"
 
     instance.api.latest = {

@@ -695,7 +695,10 @@ class Observer:
         if self._capture_file is None or self._capture_session_id is None:
             return
         owner_state, reason = self._capture_owner_state(self._capture_session_id)
-        if owner_state != "active":
+        # A transiently stale/unavailable API snapshot is not proof that the
+        # experiment ended. Keep collecting until the owner is explicitly
+        # observed as inactive; the runner's stop request finalizes normally.
+        if owner_state == "inactive":
             self._finalize_capture("orphaned", error=f"capture owner is no longer live: {reason}")
 
     def _capture_imu_sample(self, sample: ImuSample) -> None:
