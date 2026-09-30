@@ -2957,7 +2957,6 @@ class ApiState:
         if allow_experiment_preflight and not (
             self._experiment_session_id is not None
             and self._experiment_motion_mode == "motion_speed_ladder"
-            and self._control_priority.is_set()
             and not self.motion_runtime.has_active_motion()
         ):
             raise RuntimeError("fresh preflight status is only allowed to the idle motion speed-ladder owner")

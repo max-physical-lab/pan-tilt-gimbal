@@ -932,7 +932,7 @@ def test_status_sweep_yields_between_can_reads_when_control_arrives() -> None:
     assert not state.io_lock.locked()
 
 
-def test_speed_ladder_preflight_can_read_status_after_claiming_control_owner(
+def test_speed_ladder_preflight_reads_status_without_blocking_position_ticks(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     class ReadyStatusBus:
@@ -968,7 +968,6 @@ def test_speed_ladder_preflight_can_read_status_after_claiming_control_owner(
     state._can_enabled_cache = {node_id: None for node_id in AXES}
     state._experiment_session_id = "speed-ladder-session"
     state._experiment_motion_mode = "motion_speed_ladder"
-    state._control_priority.set()
     state.experiment_runtime = SimpleNamespace(snapshot=lambda: {"state": "idle"})
     state.system_health_snapshot = lambda: {
         "age_seconds": 0.1,
@@ -991,19 +990,20 @@ def test_speed_ladder_preflight_can_read_status_after_claiming_control_owner(
 
     state.bus_session = fake_session
 
-    with pytest.raises(StatusBusy, match="reserved"):
-        state.motor_status()
-
-    result = state._motion_speed_ladder_preflight()
+    assert state.io_lock.acquire(blocking=False)
+    release_lock = threading.Timer(0.05, state.io_lock.release)
+    release_lock.start()
+    try:
+        result = state._motion_speed_ladder_preflight()
+    finally:
+        release_lock.join(timeout=1.0)
 
     assert result["ready"] is True
     assert all(axis["online"] and axis["can_enabled"] for axis in result["axes"].values())
     assert all(axis["speed_rpm"] == 0 for axis in result["axes"].values())
     assert {node_id for _, node_id in bus.reads} == set(AXES)
-    assert state._control_priority.is_set()
+    assert not state._control_priority.is_set()
     assert not state.io_lock.locked()
-    with pytest.raises(StatusBusy, match="reserved"):
-        state.motor_status()
 
 
 def test_repeated_speed_readback_loss_attempts_stop_but_keeps_power_on() -> None:
