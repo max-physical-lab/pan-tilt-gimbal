@@ -1,0 +1,391 @@
+from __future__ import annotations
+
+import hashlib
+import json
+from pathlib import Path
+import sys
+import threading
+import time
+from datetime import datetime, timezone
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).parents[1] / "src"))
+
+from gimbalctl.motion_speed_ladder_runtime import (  # noqa: E402
+    MotionSpeedLadderRuntime,
+    SPEED_CAP_LADDER_DPS,
+    UPDATE_RATE_CANDIDATES_HZ,
+    SweepRuntimeError,
+)
+
+
+class _FakeMotionPlant:
+    def __init__(self, root: Path) -> None:
+        self.root = root
+        self.lock = threading.RLock()
+        self.rate = 100
+        self.active_session: str | None = None
+        self.clock = time.monotonic()
+        self.caps = {1: 15.0, 2: 15.0}
+        self.axes = {
+            str(axis): {
+                "state": "speed",
+                "reference_captured": False,
+                "position_range_degrees": {"minimum": -360.0, "maximum": 360.0},
+                "trace_sequence": 0,
+                "observed_speed_sequence": 0,
+                "encoder_feedback_sequence": 0,
+                "due_tick_count": 0,
+                "successful_f5_write_count": 0,
+                "missed_deadline_count": 0,
+                "command_loss_ratio": 0.0,
+                "deadline_miss_ratio": 0.0,
+                "f5_write_error_count": 0,
+                "busy_tick_count": 0,
+            }
+            for axis in (1, 2)
+        }
+        self.traces = {axis: {kind: [] for kind in ("command", "speed", "encoder")} for axis in (1, 2)}
+        self.capture_files: dict[str, Path] = {}
+        self.runtime_health = {"ready": True, "reason": None}
+        self.fail_health_after_first_move = False
+        self.stop_count = 0
+
+    def snapshot(self) -> dict:
+        with self.lock:
+            return {"requested_update_rate_hz": self.rate, "axes": json.loads(json.dumps(self.axes))}
+
+    def capture_reference(self, session_id: str, axis: int) -> dict:
+        with self.lock:
+            state = self.axes[str(axis)]
+            state["state"] = "ready"
+            state["reference_captured"] = True
+            return {"status": "ok", "motion": {"reference_captured": True, "position_range_degrees": state["position_range_degrees"]}}
+
+    def set_active(self, session_id: str | None) -> None:
+        self.active_session = session_id
+
+    def set_caps(self, session_id: str, caps: dict[int, float]) -> dict:
+        self.caps = dict(caps)
+        return {"status": "ok"}
+
+    def set_rate(self, session_id: str, rate: int) -> dict:
+        self.rate = rate
+        return {"status": "ok", "requested_update_rate_hz": rate}
+
+    def move_target(self, session_id: str, axis: int, target: float) -> dict:
+        self._emit_motion((axis,))
+        if self.fail_health_after_first_move:
+            self.runtime_health = {"ready": False, "reason": "test interlock"}
+            self.axes[str(axis)]["state"] = "moving"
+        return {"status": "accepted", "motion": {"planned_peak_velocity_degrees_per_second": 2.0}}
+
+    def move_waypoints(self, session_id: str, points: list[dict[int, float]]) -> dict:
+        self._emit_motion((1, 2))
+        return {"status": "accepted", "path": {"duration_seconds": 1.0}}
+
+    def _emit_motion(self, axes: tuple[int, ...]) -> None:
+        with self.lock:
+            for axis in axes:
+                state = self.axes[str(axis)]
+                state["state"] = "moving"
+                command_rows = []
+                for _ in range(12):
+                    self.clock += 1.0 / self.rate
+                    state["trace_sequence"] += 1
+                    row = {
+                        "sequence": state["trace_sequence"],
+                        "monotonic": round(self.clock, 6),
+                        "can_write_duration_ms": 0.4,
+                        "position_degrees": 1.0,
+                        "velocity_degrees_per_second": 2.0,
+                        "target_coordinate_counts": 10,
+                        "speed_limit_rpm": 20,
+                        "planned_acceleration_degrees_per_second_squared": 3.0,
+                        "planned_jerk_degrees_per_second_cubed": 4.0,
+                    }
+                    command_rows.append(row)
+                self.traces[axis]["command"].extend(command_rows)
+                state["due_tick_count"] += len(command_rows)
+                state["successful_f5_write_count"] += len(command_rows)
+                for _ in range(2):
+                    self.clock += 0.1
+                    state["observed_speed_sequence"] += 1
+                    self.traces[axis]["speed"].append({
+                        "sequence": state["observed_speed_sequence"],
+                        "monotonic": round(self.clock, 6),
+                        "speed_rpm": -2,
+                        "velocity_degrees_per_second": 2.0,
+                    })
+                    state["encoder_feedback_sequence"] += 1
+                    self.traces[axis]["encoder"].append({
+                        "sequence": state["encoder_feedback_sequence"],
+                        "monotonic": round(self.clock, 6),
+                        "coordinate_counts": 10,
+                        "relative_position_degrees": 1.0,
+                        "speed_rpm": 0,
+                        "speed_degrees_per_second": 0.0,
+                        "target_degrees": 1.0,
+                        "tracking_error_degrees": 0.01,
+                    })
+                state["state"] = "settled"
+
+    def trace_reader(self, axis: int, after: int, limit: int, kind: str) -> dict:
+        rows = self.traces[axis][kind]
+        selected = [row for row in rows if row["sequence"] > after][:limit]
+        return {
+            "first_available_sequence": rows[0]["sequence"] if rows else None,
+            "latest_sequence": rows[-1]["sequence"] if rows else 0,
+            "dropped_samples": 0,
+            "samples": selected,
+        }
+
+    def imu_capture(self, action: str, run_id: str, session_id: str, metadata: dict) -> dict:
+        path = self.root / f"{run_id}.source.jsonl"
+        if action == "start":
+            path.write_text('{"gyro_dps":[0,0,0]}\n', encoding="utf-8")
+            self.capture_files[run_id] = path
+            return {"state": "capturing", "run_id": run_id, "path": str(path)}
+        raw = path.read_bytes()
+        return {
+            "state": "complete",
+            "run_id": run_id,
+            "path": str(path),
+            "sha256": hashlib.sha256(raw).hexdigest(),
+        }
+
+    def stop_motion(self, session_id: str) -> dict:
+        self.stop_count += 1
+        for state in self.axes.values():
+            if state["reference_captured"]:
+                state["state"] = "settled"
+        return {"status": "stopping"}
+
+    def emergency_stop(self, session_id: str) -> dict:
+        return {"all_axes_stopped": True}
+
+    def release_references(self, session_id: str) -> dict:
+        for state in self.axes.values():
+            state["state"] = "speed"
+            state["reference_captured"] = False
+        return {"released": True}
+
+    def runtime(self, root: Path) -> MotionSpeedLadderRuntime:
+        return MotionSpeedLadderRuntime(
+            experiment_root=root,
+            preflight=lambda: {"ready": True},
+            monitor=lambda session_id: dict(self.runtime_health),
+            set_active=self.set_active,
+            capture_reference=self.capture_reference,
+            set_velocity_caps=self.set_caps,
+            set_update_rate=self.set_rate,
+            move_target=self.move_target,
+            move_waypoints=self.move_waypoints,
+            stop_motion=self.stop_motion,
+            emergency_stop=self.emergency_stop,
+            release_references=self.release_references,
+            motion_snapshot=self.snapshot,
+            command_trace=lambda axis, after, limit: self.trace_reader(axis, after, limit, "command"),
+            speed_trace=lambda axis, after, limit: self.trace_reader(axis, after, limit, "speed"),
+            encoder_trace=lambda axis, after, limit: self.trace_reader(axis, after, limit, "encoder"),
+            imu_capture=self.imu_capture,
+        )
+
+
+def test_ladder_plan_is_fixed_seed_bounded_and_contains_return_waypoint() -> None:
+    bounds = {1: (-60.0, 60.0), 2: (-180.0, 180.0)}
+    first = MotionSpeedLadderRuntime._build_targets(1234, bounds)
+    second = MotionSpeedLadderRuntime._build_targets(1234, bounds)
+    assert first == second
+    for axis, (low, high) in bounds.items():
+        assert len(first[axis]["targets"]) == 10
+        assert all(low <= target <= high for target in first[axis]["targets"])
+        points = first[axis]["waypoints"]
+        assert len(points) == 13
+        assert points[-1] == {1: 0.0, 2: 0.0}
+        assert all(low <= point[axis] <= high for point in points)
+    assert SPEED_CAP_LADDER_DPS == (15, 30, 60, 120, 240, 480, 960)
+    assert UPDATE_RATE_CANDIDATES_HZ == (100, 200, 500)
+
+
+def test_ladder_session_runs_fully_offline_and_seals_manifest(tmp_path: Path) -> None:
+    evidence_root = tmp_path / "observer-captures"
+    evidence_root.mkdir()
+    archive_root = tmp_path / "experiments"
+    plant = _FakeMotionPlant(evidence_root)
+    runtime = plant.runtime(archive_root)
+
+    started = runtime.start(seed=4321)
+    assert started["state"] == "preflight"
+    runtime._thread.join(timeout=10.0)
+    assert runtime._thread is not None and not runtime._thread.is_alive()
+
+    status = runtime.snapshot()
+    assert status["state"] == "completed"
+    assert status["finished_groups"] == 18
+    assert status["selected_update_rate_hz"] == 500
+    assert plant.active_session is None
+    assert plant.rate == 100
+
+    manifest = runtime.read_manifest(status["session_id"])
+    assert manifest["state"] == "completed"
+    assert manifest["planned_groups"] == manifest["finished_groups"] == 18
+    assert {"plan.json", "events.jsonl", "SHA256SUMS"}.issubset(
+        {item["path"] for item in manifest["files"]} | {"SHA256SUMS"}
+    )
+    for item in manifest["files"]:
+        artifact = runtime.artifact_path(status["session_id"], item["path"])
+        assert artifact.stat().st_size == item["bytes"]
+        assert hashlib.sha256(artifact.read_bytes()).hexdigest() == item["sha256"]
+    manifest_file = runtime.artifact_path(status["session_id"], "manifest.json")
+    manifest_digest = hashlib.sha256(manifest_file.read_bytes()).hexdigest()
+    assert runtime.artifact_path(status["session_id"], "manifest.sha256").read_text().startswith(
+        f"{manifest_digest}  manifest.json"
+    )
+    sums = runtime.artifact_path(status["session_id"], "SHA256SUMS").read_text(encoding="utf-8")
+    assert hashlib.sha256(sums.encode("utf-8")).hexdigest() == manifest["sha256sums_sha256"]
+    with pytest.raises(ValueError, match="stay within"):
+        runtime.artifact_path(status["session_id"], "../outside")
+    with pytest.raises(FileNotFoundError, match="not listed"):
+        runtime.artifact_path(status["session_id"], "unlisted.txt")
+
+    plan_path = runtime.artifact_path(status["session_id"], "plan.json")
+    plan = json.loads(plan_path.read_text(encoding="utf-8"))
+    assert len(plan["targets_by_axis"]["1"]) == 10
+    assert len(plan["continuous_waypoints_by_axis"]["2"]) == 13
+    assert (runtime.find_session_dir(status["session_id"]) / "groups" / "dual-axis-960dps" / "imu.jsonl").is_file()
+    first_group = next(
+        path for path in runtime.find_session_dir(status["session_id"]).glob("groups/*/summary.json")
+    )
+    first_summary = json.loads(first_group.read_text(encoding="utf-8"))
+    assert first_summary["metrics"]["axes"]["1"]["planned_peak_acceleration_dps2"] == 3.0
+    assert first_summary["metrics"]["axes"]["1"]["planned_peak_jerk_dps3"] == 4.0
+
+
+def test_failed_owner_claim_is_archived_and_retained_owner_blocks_restarts(tmp_path: Path) -> None:
+    evidence_root = tmp_path / "observer-captures"
+    evidence_root.mkdir()
+    archive_root = tmp_path / "experiments"
+    plant = _FakeMotionPlant(evidence_root)
+    plant.active_session = "preexisting-owner"
+
+    def reject_owner(session_id: str | None) -> None:
+        if session_id is not None:
+            raise SweepRuntimeError("another experiment already owns the control channel")
+        plant.active_session = None
+
+    plant.set_active = reject_owner  # type: ignore[method-assign]
+    runtime = plant.runtime(archive_root)
+
+    with pytest.raises(SweepRuntimeError, match="another experiment"):
+        runtime.start(seed=8)
+    failed = runtime.snapshot()
+    assert failed["state"] == "failed"
+    manifest = runtime.read_manifest(failed["session_id"])
+    assert manifest["state"] == "failed"
+    assert "another experiment" in manifest["error"]
+
+    runtime._control_owner_retained = True
+    with pytest.raises(SweepRuntimeError, match="previous session retained"):
+        runtime.start(seed=9)
+
+
+def test_finalizing_session_rejects_cancel_and_new_start(tmp_path: Path) -> None:
+    evidence_root = tmp_path / "observer-captures"
+    evidence_root.mkdir()
+    archive_root = tmp_path / "experiments"
+    runtime = _FakeMotionPlant(evidence_root).runtime(archive_root)
+    runtime._state = "finalizing"
+
+    assert runtime.cancel()["state"] == "finalizing"
+    with pytest.raises(SweepRuntimeError, match="already active"):
+        runtime.start(seed=10)
+    assert not archive_root.exists()
+
+
+class _MemorySink:
+    def __init__(self) -> None:
+        self.rows: list[dict] = []
+
+    def write(self, row: dict) -> None:
+        self.rows.append(row)
+
+
+def _trace_row(sequence: int) -> dict:
+    return {"sequence": sequence, "monotonic": float(sequence), "velocity_degrees_per_second": 0.0}
+
+
+def test_ring_eviction_of_already_collected_samples_does_not_fail_trace_collection(tmp_path: Path) -> None:
+    evidence_root = tmp_path / "observer-captures"
+    evidence_root.mkdir()
+    runtime = _FakeMotionPlant(evidence_root).runtime(tmp_path / "experiments")
+    runtime._trace_cursors[(1, "command")] = 8192
+    runtime._trace_drops[(1, "command")] = 0
+
+    def command_trace(axis: int, after: int, limit: int) -> dict:
+        if axis == 1:
+            return {
+                "first_available_sequence": 3,
+                "latest_sequence": 8194,
+                "dropped_samples": 12,
+                "samples": [_trace_row(8193), _trace_row(8194)],
+            }
+        return {"first_available_sequence": None, "latest_sequence": 0, "dropped_samples": 0, "samples": []}
+
+    runtime.command_trace = command_trace
+    sinks = (_MemorySink(), _MemorySink(), _MemorySink())
+    now = time.monotonic()
+    runtime._collect_traces(
+        *sinks,
+        "ring-wrap",
+        datetime.now(timezone.utc),
+        now,
+    )
+
+    assert [row["sequence"] for row in sinks[0].rows] == [8193, 8194]
+    assert runtime._trace_cursors[(1, "command")] == 8194
+
+
+def test_ring_eviction_of_uncollected_samples_fails_trace_collection(tmp_path: Path) -> None:
+    evidence_root = tmp_path / "observer-captures"
+    evidence_root.mkdir()
+    runtime = _FakeMotionPlant(evidence_root).runtime(tmp_path / "experiments")
+    runtime._trace_cursors[(1, "command")] = 1
+    runtime.command_trace = lambda axis, after, limit: {
+        "first_available_sequence": 3,
+        "latest_sequence": 3,
+        "dropped_samples": 1,
+        "samples": [_trace_row(3)],
+    }
+
+    with pytest.raises(SweepRuntimeError, match="evidence gap.*oldest retained 3"):
+        runtime._collect_traces(
+            _MemorySink(),
+            _MemorySink(),
+            _MemorySink(),
+            "missed-wrap",
+            datetime.now(timezone.utc),
+            time.monotonic(),
+        )
+
+
+def test_runtime_interlock_failure_stops_current_group_and_archives_failed_session(tmp_path: Path) -> None:
+    evidence_root = tmp_path / "observer-captures"
+    evidence_root.mkdir()
+    archive_root = tmp_path / "experiments"
+    plant = _FakeMotionPlant(evidence_root)
+    plant.fail_health_after_first_move = True
+    runtime = plant.runtime(archive_root)
+
+    runtime.start(seed=4321)
+    assert runtime._thread is not None
+    runtime._thread.join(timeout=10.0)
+
+    status = runtime.snapshot()
+    assert status["state"] == "failed"
+    assert "runtime interlock failed" in status["error"]
+    assert plant.stop_count >= 1
+    assert max(plant.caps.values()) == 15.0
+    manifest = runtime.read_manifest(status["session_id"])
+    assert manifest["state"] == "failed"

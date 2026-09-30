@@ -6,6 +6,7 @@ import pytest
 
 from gimbalctl.motion import (
     AxisLimits,
+    CoordinatedWaypointPlanner,
     IntentMailbox,
     JerkLimitedAxisPlanner,
     MotionIntent,
@@ -203,6 +204,22 @@ def test_cruise_ramps_then_stale_lease_decelerates_at_supported_rates(update_hz:
     assert max(abs(sample.jerk_dps3) for sample in samples) <= 200.0 * 1.01
 
 
+def test_profile_summary_reports_velocity_segment_dynamics_not_position() -> None:
+    planner = JerkLimitedAxisPlanner(limits(), initial_position_deg=25.0)
+    planner.apply(
+        MotionIntent(1, 1, "manual", MotionMode.CRUISE, 12.0, 1.2),
+        received_at=0.0,
+    )
+
+    summary = planner.profile_summary()
+
+    assert summary is not None
+    assert summary["peak_velocity_dps"] == pytest.approx(12.0, abs=0.03)
+    assert 0.0 < summary["peak_acceleration_dps2"] <= 50.0
+    assert 0.0 < summary["peak_jerk_dps3"] <= 200.0
+    assert summary["velocity_cap_reached"] is False
+
+
 def test_tracking_timeout_drops_stale_target_and_uses_smooth_stop() -> None:
     planner = JerkLimitedAxisPlanner(limits(), initial_position_deg=0.0)
     planner.apply(
@@ -285,3 +302,71 @@ def test_intent_rejects_invalid_mode_nonfinite_target_and_invalid_ttl() -> None:
         MotionIntent(1, 1, "manual", MotionMode.ANGLE, float("nan"), 1.0)
     with pytest.raises(ValueError, match="valid_for_seconds"):
         MotionIntent(1, 1, "tracker", MotionMode.TRACK, 0.0, 0.01)
+
+
+def test_coordinated_waypoints_pass_through_with_shared_time_and_independent_limits() -> None:
+    axis_limits = {
+        1: limits(max_velocity_dps=18.0, max_acceleration_dps2=24.0, max_jerk_dps3=96.0),
+        2: limits(
+            max_velocity_dps=28.0,
+            max_acceleration_dps2=32.0,
+            max_jerk_dps3=128.0,
+            minimum_angle_deg=-360.0,
+            maximum_angle_deg=360.0,
+        ),
+    }
+    planner = CoordinatedWaypointPlanner(
+        axis_limits,
+        {1: 0.0, 2: 0.0},
+        [
+            {1: 20.0, 2: 100.0},
+            {1: 10.0, 2: 200.0},
+            {1: 5.0, 2: 250.0},
+        ],
+    )
+
+    assert planner.duration_seconds > 0
+    assert planner.full_stop_waypoint_indices == ()
+    assert planner.snapshot()["axis_stop_waypoint_indices"] == {"1": [1], "2": []}
+    assert planner.snapshot()["endpoints_stopped"] is True
+    elapsed_at_waypoint = 0.0
+    for waypoint_index, duration in enumerate(planner.segment_durations[:-1], start=1):
+        elapsed_at_waypoint += duration
+        at_waypoint = planner.sample(elapsed_at_waypoint)
+        before = planner.sample(elapsed_at_waypoint - 1e-6)
+        after = planner.sample(elapsed_at_waypoint + 1e-6)
+        expected = planner.points[waypoint_index]
+        for axis in (1, 2):
+            assert at_waypoint[axis][0] == pytest.approx(expected[axis], abs=1e-8)
+            assert after[axis][0] == pytest.approx(before[axis][0], abs=1e-4)
+            assert after[axis][1] == pytest.approx(before[axis][1], abs=2e-4)
+            assert after[axis][2] == pytest.approx(before[axis][2], abs=5e-3)
+            assert abs(at_waypoint[axis][1]) <= axis_limits[axis].max_velocity_dps
+        if waypoint_index == 1:
+            assert at_waypoint[1][1] == pytest.approx(0.0)
+            assert abs(at_waypoint[2][1]) > 1e-5
+        else:
+            assert abs(at_waypoint[1][1]) > 1e-5
+            assert abs(at_waypoint[2][1]) > 1e-5
+        assert math.hypot(at_waypoint[1][1], at_waypoint[2][1]) > 1e-5
+
+    for sample_index in range(5001):
+        sample = planner.sample(planner.duration_seconds * sample_index / 5000)
+        for axis, (position, velocity, acceleration, jerk) in sample.items():
+            limits_for_axis = axis_limits[axis]
+            assert abs(velocity) <= limits_for_axis.max_velocity_dps
+            assert abs(acceleration) <= limits_for_axis.max_acceleration_dps2
+            assert abs(jerk) <= limits_for_axis.max_jerk_dps3
+            limits_for_axis.validate_angle(position)
+
+    endpoint = planner.sample(planner.duration_seconds)
+    assert endpoint[1] == (5.0, 0.0, 0.0, 0.0)
+    assert endpoint[2] == (250.0, 0.0, 0.0, 0.0)
+
+
+def test_coordinated_path_rejects_duplicate_or_out_of_range_waypoints() -> None:
+    axis_limits = {1: limits(), 2: limits(minimum_angle_deg=-180.0, maximum_angle_deg=180.0)}
+    with pytest.raises(ValueError, match="duplicates"):
+        CoordinatedWaypointPlanner(axis_limits, {1: 0.0, 2: 0.0}, [{1: 0.0, 2: 0.0}])
+    with pytest.raises(ValueError, match="soft limits"):
+        CoordinatedWaypointPlanner(axis_limits, {1: 0.0, 2: 0.0}, [{1: 91.0, 2: 0.0}])

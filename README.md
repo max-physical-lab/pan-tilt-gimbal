@@ -12,8 +12,8 @@ Raspberry Pi 上的兩軸雲台控制專案：Pan / Tilt 兩顆 SERVO42D、CAN �
                                       └───────> Pi Camera Module 即時串流
 ```
 
-- `src/gimbalctl/`：CAN、GPIO、風扇、運動參考與正弦實驗核心。
-- `tools/`：Pi API、IMU observer、面板代理、診斷與實驗報表。
+- `src/gimbalctl/`：CAN、GPIO、風扇、運動參考與實驗核心；位置規劃支援每軸獨立限制與雙軸 waypoint 路徑，`motion_speed_ladder_runtime.py` 管理可復盤的研究 session。
+- `tools/`：Pi API、IMU observer、面板代理、診斷與實驗報表；位置實驗可用 `gimbal_position_experiment_report.py` 重算，速度階梯 session 可用 `gimbal_motion_speed_ladder_fetch.py` 驗證後匯入本機忽略的研究資料夾。
 - `web/`：控制面板；雲台操作與 camera-module 即時畫面同頁。
 - `deploy/`：Pi systemd／部署工具與 Oscar 面板 launchd 範例。
 - `docs/servo42d/`：SERVO42D 手冊摘錄；`docs/gimbal-*.md`：控制、觀測與實驗規格。

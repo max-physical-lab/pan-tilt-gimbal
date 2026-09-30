@@ -3,16 +3,142 @@ from __future__ import annotations
 import pytest
 
 from gimbalctl.motion_runtime import (
+    MAX_CONFIGURABLE_POSITION_SPEED_DPS,
     POSITION_TRACKING_TOLERANCE_DEGREES,
     POSITION_UPDATE_PERIOD_SECONDS,
     POSITION_UPDATE_RATE_HZ,
     PlannedMotionRuntime,
+    _positive_limit_from_environment,
 )
 
 
 def test_position_control_uses_can_verified_update_target() -> None:
     assert POSITION_UPDATE_RATE_HZ == 100
     assert POSITION_UPDATE_PERIOD_SECONDS == pytest.approx(0.01)
+
+
+def test_environment_velocity_caps_share_the_api_960_degree_per_second_ceiling(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("GIMBAL_PAN_MAX_VELOCITY_DPS", "960")
+    assert _positive_limit_from_environment(
+        "GIMBAL_PAN_MAX_VELOCITY_DPS",
+        15.0,
+        maximum=MAX_CONFIGURABLE_POSITION_SPEED_DPS,
+    ) == MAX_CONFIGURABLE_POSITION_SPEED_DPS
+
+    monkeypatch.setenv("GIMBAL_PAN_MAX_VELOCITY_DPS", "1000")
+    with pytest.raises(ValueError, match="must not exceed 960"):
+        _positive_limit_from_environment(
+            "GIMBAL_PAN_MAX_VELOCITY_DPS",
+            15.0,
+            maximum=MAX_CONFIGURABLE_POSITION_SPEED_DPS,
+        )
+
+
+def test_position_update_rate_is_selectable_only_while_idle() -> None:
+    runtime = PlannedMotionRuntime()
+    assert runtime.snapshot()["requested_update_rate_hz"] == 100
+    changed = runtime.set_update_rate(500)
+    assert changed["requested_update_rate_hz"] == 500
+    assert runtime.update_period_seconds == pytest.approx(0.002)
+    with pytest.raises(ValueError, match="one of 100, 200, 500"):
+        runtime.set_update_rate(250)
+
+    for node_id in (1, 2):
+        runtime.capture_reference(
+            node_id,
+            coordinate_counts=0,
+            speed_rpm=0,
+            minimum_angle_deg=-30,
+            maximum_angle_deg=30,
+            now=0.0,
+        )
+    runtime.set_waypoints([{1: 5.0, 2: 10.0}])
+    with pytest.raises(ValueError, match="both axes are idle"):
+        runtime.set_update_rate(100)
+
+
+def test_velocity_cap_changes_per_axis_and_release_restores_configured_baseline() -> None:
+    runtime = PlannedMotionRuntime()
+    runtime.capture_reference(
+        1,
+        coordinate_counts=0,
+        speed_rpm=0,
+        minimum_angle_deg=-60,
+        maximum_angle_deg=60,
+        now=0.0,
+    )
+
+    updated = runtime.set_velocity_cap(1, 120.0)
+    assert updated["previous_max_velocity_dps"] == 15.0
+    assert updated["max_velocity_dps"] == 120.0
+    assert runtime.snapshot()["axes"]["1"]["max_velocity_degrees_per_second"] == 120.0
+    assert runtime.snapshot()["axes"]["1"]["f5_speed_limit_rpm"] == 144
+    assert runtime.snapshot()["axes"]["2"]["max_velocity_degrees_per_second"] == 15.0
+
+    released = runtime.release_reference(1, now=0.1)
+    assert released["released"] is True
+    assert runtime.snapshot()["axes"]["1"]["max_velocity_degrees_per_second"] == 15.0
+
+
+def test_busy_ticks_count_as_deadline_misses_without_double_counting_due_slots() -> None:
+    runtime = PlannedMotionRuntime()
+    runtime.capture_reference(
+        1,
+        coordinate_counts=0,
+        speed_rpm=0,
+        minimum_angle_deg=-30,
+        maximum_angle_deg=30,
+        now=0.0,
+    )
+    runtime.set_target(1, 10.0, now=0.0)
+
+    runtime.note_scheduled_tick()
+    runtime.note_busy_tick()
+    runtime.note_missed_deadline(2)
+    setpoint = runtime.step(0.01, now=0.01)[0]
+    runtime.mark_sent(setpoint, sent_at=0.01, write_duration_ms=0.3)
+    runtime.note_scheduled_tick()
+    runtime.note_write_error(1)
+
+    axis = runtime.snapshot(now=0.02)["axes"]["1"]
+    assert axis["due_tick_count"] == 4
+    assert axis["scheduled_tick_count"] == 2
+    assert axis["busy_tick_count"] == 1
+    assert axis["missed_deadline_count"] == 3
+    assert axis["successful_f5_write_count"] == 1
+    assert axis["deadline_miss_ratio"] == pytest.approx(0.75)
+    assert axis["command_loss_ratio"] == pytest.approx(0.75)
+    assert axis["f5_write_error_count"] == 1
+
+
+def test_encoder_trace_returns_settling_readbacks_with_sequences() -> None:
+    runtime = PlannedMotionRuntime()
+    runtime.capture_reference(
+        1,
+        coordinate_counts=10_000,
+        speed_rpm=0,
+        minimum_angle_deg=-30,
+        maximum_angle_deg=30,
+        now=0.0,
+    )
+    runtime.set_target(1, 0.0, now=0.0)
+    setpoint = runtime.step(0.01, now=0.01)[0]
+    runtime.mark_sent(setpoint, sent_at=0.01)
+    for index in range(3):
+        runtime.update_feedback(
+            1,
+            coordinate_counts=setpoint.target_coordinate_counts,
+            speed_rpm=0,
+            now=0.1 + index * 0.1,
+        )
+
+    trace = runtime.encoder_trace_snapshot(1, limit=2)
+    assert trace["sample_source"] == "SERVO42D 0x31 encoder and 0x32 speed settling readback"
+    assert trace["latest_sequence"] == 3
+    assert [sample["sequence"] for sample in trace["samples"]] == [1, 2]
+    assert trace["samples"][0]["tracking_error_degrees"] == pytest.approx(0.0)
 
 
 def test_capture_uses_axis_specific_scales_and_bounded_relative_limits() -> None:
@@ -262,16 +388,132 @@ def test_f5_trace_preserves_command_timing_and_detects_cursor_gaps() -> None:
         {
             "sequence": 1,
             "monotonic": 1.005,
+            "can_write_duration_ms": None,
             "generation": setpoint.generation,
             "target_coordinate_counts": setpoint.target_coordinate_counts,
             "speed_limit_rpm": setpoint.speed_limit_rpm,
             "acceleration": setpoint.acceleration,
             "position_degrees": round(setpoint.position_deg, 6),
             "velocity_degrees_per_second": round(setpoint.velocity_dps, 6),
+            "planned_acceleration_degrees_per_second_squared": round(setpoint.acceleration_dps2, 6),
+            "planned_jerk_degrees_per_second_cubed": round(setpoint.jerk_dps3, 6),
             "mode": "angle",
         }
     ]
     assert runtime.trace_snapshot(1, after_sequence=1)["samples"] == []
+
+
+def test_coordinated_waypoint_runtime_stops_at_end_and_requires_both_encoder_settles() -> None:
+    runtime = PlannedMotionRuntime(update_rate_hz=200)
+    for node_id in (1, 2):
+        runtime.capture_reference(
+            node_id,
+            coordinate_counts=10_000,
+            speed_rpm=0,
+            minimum_angle_deg=-60,
+            maximum_angle_deg=60,
+            now=0.0,
+        )
+
+    accepted = runtime.set_waypoints(
+        [{1: 12.0, 2: 15.0}, {1: 20.0, 2: 10.0}, {1: 25.0, 2: 20.0}],
+        now=0.0,
+    )
+    assert accepted["status"] == "accepted"
+    assert accepted["path"]["waypoint_count"] == 3
+    assert accepted["path"]["endpoints_stopped"] is True
+    assert runtime.snapshot()["requested_update_rate_hz"] == 200
+
+    now = 0.0
+    last_setpoints = {}
+    for _ in range(20_000):
+        now += runtime.update_period_seconds
+        setpoints = runtime.step(runtime.update_period_seconds, now=now)
+        for point in setpoints:
+            last_setpoints[point.node_id] = point
+        if all(runtime.state_for_axis(axis) == "settling" for axis in (1, 2)):
+            break
+
+    assert set(last_setpoints) == {1, 2}
+    assert last_setpoints[1].position_deg == pytest.approx(25.0)
+    assert last_setpoints[2].position_deg == pytest.approx(20.0)
+    assert last_setpoints[1].velocity_dps == 0.0
+    assert last_setpoints[2].velocity_dps == 0.0
+    assert runtime.snapshot()["coordinated_path"]["state"] == "awaiting_encoder_settle"
+
+    for index in range(3):
+        for node_id in (1, 2):
+            runtime.update_feedback(
+                node_id,
+                coordinate_counts=last_setpoints[node_id].target_coordinate_counts,
+                speed_rpm=0,
+                now=now + 0.1 * (index + 1),
+            )
+    assert all(runtime.state_for_axis(axis) == "settled" for axis in (1, 2))
+    assert runtime.snapshot()["coordinated_path"]["state"] == "complete"
+
+
+def test_stopping_one_axis_during_coordinated_route_stops_both_axes() -> None:
+    runtime = PlannedMotionRuntime()
+    for node_id in (1, 2):
+        runtime.capture_reference(
+            node_id,
+            coordinate_counts=0,
+            speed_rpm=0,
+            minimum_angle_deg=-60,
+            maximum_angle_deg=60,
+            now=0.0,
+        )
+    runtime.set_waypoints([{1: 40.0, 2: 30.0}])
+    for index in range(20):
+        runtime.step(0.01, now=(index + 1) * 0.01)
+
+    result = runtime.request_stop(2, now=0.21)
+    assert result["coordinated_stop"] is True
+    assert runtime.state_for_axis(1) == "stopping"
+    assert runtime.state_for_axis(2) == "stopping"
+    setpoints = runtime.step(0.01, now=0.22)
+    assert {point.node_id for point in setpoints} == {1, 2}
+
+
+def test_cancelled_waypoint_path_stays_nonterminal_until_both_axes_settle() -> None:
+    runtime = PlannedMotionRuntime(update_rate_hz=200)
+    for node_id in (1, 2):
+        runtime.capture_reference(
+            node_id,
+            coordinate_counts=0,
+            speed_rpm=0,
+            minimum_angle_deg=-60,
+            maximum_angle_deg=60,
+            now=0.0,
+        )
+    runtime.set_waypoints([{1: 40.0, 2: 30.0}])
+    now = 0.0
+    for _ in range(20):
+        now += runtime.update_period_seconds
+        runtime.step(runtime.update_period_seconds, now=now)
+
+    runtime.request_stop(1, now=now)
+    assert runtime.snapshot()["coordinated_path"]["state"] == "stopping"
+    final_setpoints = {}
+    for _ in range(20_000):
+        now += runtime.update_period_seconds
+        for setpoint in runtime.step(runtime.update_period_seconds, now=now):
+            final_setpoints[setpoint.node_id] = setpoint
+        if all(runtime.state_for_axis(axis) == "settling" for axis in (1, 2)):
+            break
+    assert set(final_setpoints) == {1, 2}
+    assert runtime.snapshot()["coordinated_path"]["state"] == "awaiting_encoder_settle"
+
+    for index in range(3):
+        for node_id in (1, 2):
+            runtime.update_feedback(
+                node_id,
+                coordinate_counts=final_setpoints[node_id].target_coordinate_counts,
+                speed_rpm=0,
+                now=now + 0.1 * (index + 1),
+            )
+    assert runtime.snapshot()["coordinated_path"]["state"] == "cancelled"
 
 
 def test_speed_handoff_uses_measured_motor_direction_and_planned_stop() -> None:

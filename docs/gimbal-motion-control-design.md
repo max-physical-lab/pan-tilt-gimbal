@@ -1,6 +1,6 @@
 # Pan-Tilt Gimbal 雲台運動控制重構設計
 
-狀態：第一版位置控制已接到現有單體 API；實機更新率、機械安全行程、震動與噪音仍須以本次實驗資料驗收。
+狀態：Phase 1 工具與研究 session API 已在 `codex/gimbal-phase1` worktree 實作；預設仍為 100 Hz，尚未部署或用本分支做實機驗證。9:31 原始資料重算見 [`gimbal-motion-phase1-report.md`](./gimbal-motion-phase1-report.md)。
 
 ## 結論
 
@@ -39,6 +39,14 @@
 滑桿只是「等速巡航」意圖的操作介面：按住時送目前速度目標，放開時送零速度。後續相機追蹤器呼叫同一個意圖介面，不得複製一份 CAN 控制流程。
 
 每軸只允許一個有效控制來源。建議手動命令可暫時接管自動追蹤；停止高於所有來源；來源失聯或期限到期後由 Pi 本地收尾。伺服器回覆需區分「意圖已接受」、「規劃值」、「CAN 實際已寫入」和「感測器實際量到」，不可把其中一個冒充另一個。
+
+## A→B 單自由度時空規劃
+
+對固定的起點 `A`、終點 `B` 與曲線形狀 `p`，位置參考寫成 `q(t) = A + (B − A) p(t/T)`。速度、加速度與 jerk 上限決定所需時間尺度 `T`；短距離動作可能在到達終點前就必須減速，因此不能把速度 cap 當成實際峰值。每次研究需同時列出路徑時間、規劃峰值、cap 是否達到，以及可取得的馬達或 Encoder 讀回。
+
+單軸 rest-to-rest 沿用七段式 jerk-limited S 曲線。雙軸多點路徑固定使用 waypoint 位置幾何，以共用時間軸穿過每個目標點；Pan、Tilt 各自的速度、加速度、jerk 和位置包絡共同決定時間縮放。中間點若某軸反向，該軸速度會降至零；只有路徑起點與終點要求兩軸都停穩。此法針對已選定的路徑形狀做時間縮放，不宣稱對所有可能路徑幾何作全域最短時間最佳化。
+
+規劃峰值由軌跡離散取樣計算；雙軸路徑再留 0.2% 時間尺度餘裕。這些數字是規劃器輸出，不是機械量測值。面板的「cap 已達」表示規劃峰值至少為 cap 的 90%，不代表硬體已實際達到該速度。
 
 ## SERVO42D 指令策略
 
@@ -98,3 +106,15 @@ IMU 本身不會讓雲台變順。它必須剛性固定在實際旋轉的負載�
 - 目前 API 每個速度請求同步送 `0xF6` 並讀 `0x32`；已量過的一次低速命令 CAN 寫入約 0.2 ms、回讀約 13.8 ms、總計約 14.1 ms。回讀證明不是馬達控制頻率，應與控制寫入分離排程。
 - 目前診斷 Encoder 歷史約 5 Hz、IMU observer 52 Hz；這足以暴露慢速掉樣／漂移，不能證明高頻振動已被控制。
 - 第一版位置控制尚未完成實機 A/B：需逐步量測實際更新率、位置跟隨誤差、停止距離、CAN 忙碌／晚到 tick、IMU 或平台加速度、震動與噪音。Lyra 使用同一個舊單體 API 持有 CAN；支援的發布 adapter 會在 GPIO17 低且控制閒置時更新該 owner，並保留舊版本回復資料。本地程式測試與部署讀回仍不能取代實際運動驗收。
+
+### Phase 1 工具實作狀態
+
+- Pan、Tilt 各有獨立 velocity／acceleration／jerk 與角度包絡設定；透過 `GIMBAL_PAN_*`、`GIMBAL_TILT_*` 程序環境變數設定。速度上限不能超過 960°/s；未設定時沿用原有 15°/s、20°/s²、80°/s³；Pan 包絡仍預設 ±90°，Tilt 預設由 F5 signed 24-bit 座標推導。此設定不改變既有 F6 單軸速度模式。
+- 位置迴圈保留 100 Hz 預設，閒置時可選 100／200／500 Hz；它量測每軸 F5 寫入間隔、F5 CAN 寫入耗時、排程 tick、忙碌 tick、missed deadline，另以 10 Hz 的 `0x32` 讀回紀錄驅動器速度。200／500 Hz 是可選的排程目標，尚無本分支實機結果。
+- `POST /api/motion/position/path` 可開始最多 64 點的雙軸路徑或要求同步平滑停止；`GET /api/motion/position/path/status` 取得規劃與進度；`POST /api/motion/position/update-rate` 設閒置更新率；`GET /api/motion/position/speed-trace?axis=1|2` 讀回 `0x32` 速度樣本。面板沿用同一 API，F6 單軸操作保持原樣。
+- 更新率與速度上限分開控制。變更 100／200／500 Hz 不會改變 Pan／Tilt 的速度 cap；提高速度 cap 也不會自動提高命令更新率。
+- `tools/gimbal_position_experiment_report.py` 會先驗證 `SHA256SUMS-FINAL`，再從位置 trace、segment 與 IMU JSONL 重算摘要。它唯讀來源目錄；校驗失敗時不輸出報告。
+- 新增 session 型速度階梯 API：`POST /api/experiment/motion-speed-ladder` 開始／取消；`GET .../status` 讀進度；`GET .../manifest` 與 `GET .../artifact` 讀取封存清單、資料及 checksum sidecar。每次 session 先量 100／200／500 Hz，再固定通過門檻的最高頻率測兩軸相等 cap 階梯。每組保留 F5 位置／速度／加速度／jerk 命令、0x32 驅動器速度、Encoder 到位讀回、IMU JSONL、時間戳與 SHA-256；取消或失敗也保留已取得資料。
+- `uv run python tools/gimbal_motion_speed_ladder_fetch.py <session-id>` 會從 Lyra API 下載完整封存，逐檔驗證 manifest、`SHA256SUMS` 與 SHA-256，然後放進忽略的 `experiments/research/<session-id>/`。不覆寫既有資料，下載中斷時留下 partial 資料夾供檢視。
+- 依本專案邊界，Pi Camera Module 仍只有即時監看，不由研究流程錄影；影片端點與 sidecar 因此不在此 worktree 實作內。
+- 本次沒有部署此 worktree，也沒有讓馬達跑 200／500 Hz；程式測試不等於 Lyra 運行版本或硬體驗收。

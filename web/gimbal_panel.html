@@ -38,6 +38,13 @@
     .planned-position-control .full-f5-range { display: flex; align-items: center; gap: 7px; margin: 8px 0; }
     .planned-position-control .full-f5-range input { width: auto; margin: 0; }
     .planned-position-status { min-height: 20px; margin: 8px 0 0; color: #9eabc6; font-size: 13px; }
+    .motion-path-panel { margin: 12px 0; padding: 14px; border: 1px solid #384661; border-radius: 10px; background: #141c2d; }
+    .motion-path-panel h2 { margin: 0 0 6px; }
+    .motion-path-panel label { display: grid; gap: 5px; color: #9eabc6; font-size: 13px; }
+    .motion-path-panel select, .motion-path-panel textarea { box-sizing: border-box; width: 100%; padding: 8px; border: 1px solid #384661; border-radius: 6px; color: #eef3ff; background: #202a40; font: inherit; }
+    .motion-path-panel textarea { min-height: 130px; font-family: ui-monospace, monospace; font-size: 12px; }
+    .motion-path-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 8px; }
+    .motion-path-status { min-height: 24px; margin: 8px 0 0; color: #c4cee3; font-size: 13px; white-space: pre-wrap; }
     .power-row, .can-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
     .power-row + .power-row { margin-top: 8px; }
     .fan-panel { margin: 0 0 12px; }
@@ -301,6 +308,44 @@
       </details>
     </section>
   </div>
+
+  <section class="motion-path-panel" aria-labelledby="motion-path-title">
+    <h2 id="motion-path-title">雙軸連續姿態路徑</h2>
+    <p class="note">先在兩軸各自擷取目前 Encoder 作為參考。路徑使用相對參考點的 Pan／Tilt 角度；起點和終點停穩，中間點連續通過。每軸依自己的速度、加速度、jerk 與位置範圍規劃。F6 單軸速度模式仍保留。</p>
+    <label for="motion-update-rate">位置命令更新目標
+      <select id="motion-update-rate">
+        <option value="100">100 Hz（目前實機基線）</option>
+        <option value="200">200 Hz（研究檔位）</option>
+        <option value="500">500 Hz（研究檔位）</option>
+      </select>
+    </label>
+    <p class="hint">更新率只影響 Pi 的 F5 位置命令迴圈，不改變 F6 速度控制。200／500 Hz 尚未實機驗證；實際 CAN 寫入間隔、寫入耗時及 deadline miss 會另行回報。</p>
+    <label for="motion-path-waypoints">路徑目標（JSON 陣列，角度相對擷取參考點）
+      <textarea id="motion-path-waypoints" spellcheck="false" aria-describedby="motion-path-example">[
+  {"pan_degrees": -10, "tilt_degrees": 45},
+  {"pan_degrees": 15, "tilt_degrees": 90},
+  {"pan_degrees": 0, "tilt_degrees": 0}
+]</textarea>
+    </label>
+    <p class="hint" id="motion-path-example">先確認機構周圍留有足夠空間；每次最多 64 個點。輸入僅指定路徑目標，速度、加速度與 jerk 上限由 Pi 設定。</p>
+    <div class="motion-path-actions">
+      <button type="button" id="motion-path-start" disabled>開始連續路徑</button>
+      <button type="button" id="motion-path-cancel" class="stop" disabled>兩軸平滑停止</button>
+    </div>
+    <p class="motion-path-status" id="motion-path-status" role="status">等待兩軸擷取位置參考。</p>
+  </section>
+
+  <section class="motion-path-panel" aria-labelledby="motion-research-title">
+    <h2 id="motion-research-title">平滑運動研究</h2>
+    <p class="note">研究工具會先比較 100／200／500 Hz 位置命令，再依序測試 Pan、Tilt 等值速度上限 15 至 960°/s，最後做雙軸同步路徑。單點會往返並確認到位；每組使用固定隨機種子，保留命令、速度讀回、Encoder、IMU 與雜湊清單。Tilt 測試範圍為參考點 ±180°，Pan 為 ±60°。</p>
+    <p class="hint">研究期間一般移動指令會被鎖住；停止會要求平滑減速。資料寫入實驗資料夾，Pi Camera 只提供即時畫面、不錄影。開始前請確認兩軸周圍空間安全、電源與 CAN 狀態正常。</p>
+    <div class="motion-path-actions">
+      <button type="button" id="motion-speed-ladder-start" disabled>開始速度階梯研究</button>
+      <button type="button" id="motion-speed-ladder-cancel" class="stop" disabled>停止研究</button>
+    </div>
+    <p class="motion-path-status" id="motion-speed-ladder-status" role="status">等待啟動研究 session。</p>
+    <p><a id="motion-speed-ladder-manifest" hidden>查看研究 manifest 與資料清單</a></p>
+  </section>
 
   <section class="camera-panel">
     <div class="camera-head">
@@ -1789,8 +1834,15 @@
       };
       const measuredRate = finiteNumber(motionAxis.measured_update_rate_hz);
       const trackingError = finiteNumber(motionAxis.tracking_error_degrees);
+      const plannedPeakRate = finiteNumber(motionAxis.planned_peak_velocity_degrees_per_second);
+      const observedPeakRate = finiteNumber(motionAxis.observed_peak_velocity_degrees_per_second);
+      const peakSummary = plannedPeakRate == null ? ''
+        : `／規劃峰值 ${fmt(plannedPeakRate, 2)}°/s${motionAxis.velocity_cap_reached ? '（已達 cap）' : '（cap 未達）'}`;
+      const observedSummary = observedPeakRate == null || !motionAxis.observed_speed_sample_count
+        ? ''
+        : `／0x32 觀測峰值 ${fmt(observedPeakRate, 2)}°/s（${motionAxis.observed_speed_sample_count} 筆）`;
       card.querySelector('[data-position-status]').textContent = hasPositionReference
-        ? `${positionStateLabels[positionState] || positionState}${trackingError == null ? '' : `／位置誤差 ${fmt(trackingError, 3)}°`}${measuredRate == null ? '' : `／F5 ${fmt(measuredRate, 1)} Hz`}`
+        ? `${positionStateLabels[positionState] || positionState}${trackingError == null ? '' : `／位置誤差 ${fmt(trackingError, 3)}°`}${measuredRate == null ? '' : `／F5 ${fmt(measuredRate, 1)} Hz`}${peakSummary}${observedSummary}`
         : '範圍以擷取當下 Encoder 位置為 0°；尚未歸零或尋找原點。';
       const gearRatio = axisGearReductionRatio(axis);
       card.querySelector('[data-field="target-label"]').textContent = gearRatio == null
@@ -2295,6 +2347,91 @@
       warning.textContent = warningText;
       warning.hidden = !warningText;
     }
+    function renderMotionPath(gimbal) {
+      const control = gimbal.motion_control || {};
+      const path = control.coordinated_path || null;
+      const axes = control.axes || {};
+      const hardwareAxes = new Map((gimbal.axes || []).map(axis => [Number(axis.node_id), axis]));
+      const refsReady = [1, 2].every(id => axes[String(id)]?.reference_captured === true);
+      const canReady = [1, 2].every(id => hardwareAxes.get(id)?.can_enabled === true);
+      const pathRunning = ['running', 'stopping', 'awaiting_encoder_settle'].includes(path?.state);
+      const active = [1, 2].some(id => ['moving', 'stopping', 'settling'].includes(axes[String(id)]?.state));
+      const rate = document.querySelector('#motion-update-rate');
+      if (document.activeElement !== rate && Number.isFinite(Number(control.requested_update_rate_hz))) {
+        rate.value = String(control.requested_update_rate_hz);
+      }
+      rate.disabled = actionBusy || active;
+      document.querySelector('#motion-path-start').disabled = actionBusy || !gimbal.motor_power?.enabled
+        || !refsReady || !canReady || active;
+      document.querySelector('#motion-path-cancel').disabled = actionBusy || !pathRunning;
+      const status = document.querySelector('#motion-path-status');
+      if (!path) {
+        status.textContent = refsReady
+          ? `兩軸參考點已就緒。更新目標 ${control.requested_update_rate_hz || 100} Hz。`
+          : '等待兩軸擷取位置參考。';
+        return;
+      }
+      const summarizeAxis = id => {
+        const peak = path.planned_peaks_by_axis?.[String(id)] || {};
+        const observed = axes[String(id)]?.observed_peak_velocity_degrees_per_second;
+        const capState = peak.velocity_cap_reached ? '已達速度 cap' : '此路徑未達速度 cap';
+        return `${id === 1 ? 'Pan' : 'Tilt'}：規劃峰值 ${fmt(peak.velocity_degrees_per_second, 2)}°/s，${capState}；驅動器 0x32 回讀峰值 ${fmt(observed, 2)}°/s（約 10 Hz）`;
+      };
+      const axisStops = [1, 2].map(id => {
+        const indices = path.axis_stop_waypoint_indices?.[String(id)] || [];
+        return indices.length ? `${id === 1 ? 'Pan' : 'Tilt'} 第 ${indices.join('、')} 點` : null;
+      }).filter(Boolean);
+      const stopSummary = axisStops.length
+        ? `\n中間點速度降至零：${axisStops.join('；')}${path.full_stop_waypoint_indices?.length ? '（列出的點上兩軸都停）' : ''}`
+        : '';
+      status.textContent = `路徑狀態：${path.state}；${path.waypoint_count} 個點；規劃總時間 ${fmt(path.duration_seconds, 2)} 秒；更新 ${control.requested_update_rate_hz || 100} Hz\n${summarizeAxis(1)}\n${summarizeAxis(2)}${stopSummary}`;
+    }
+    function renderMotionSpeedLadder(gimbal) {
+      const experiment = gimbal.motion_speed_ladder || {};
+      const status = document.querySelector('#motion-speed-ladder-status');
+      const active = ['preflight', 'qualifying_update_rate', 'running', 'cancelling', 'finalizing'].includes(experiment.state);
+      const current = experiment.current_group || {};
+      const start = document.querySelector('#motion-speed-ladder-start');
+      const cancel = document.querySelector('#motion-speed-ladder-cancel');
+      const motorReady = gimbal.motor_power?.enabled === true
+        && [1, 2].every(id => gimbal.axes?.find(axis => Number(axis.node_id) === id)?.can_enabled === true);
+      start.disabled = actionBusy || active || !motorReady;
+      cancel.disabled = actionBusy || !active || experiment.state === 'finalizing';
+      if (!experiment.state || experiment.state === 'idle') {
+        status.textContent = '等待啟動研究 session。';
+        return;
+      }
+      const stateLabels = {
+        preflight: '檢查啟動條件',
+        qualifying_update_rate: '比較位置更新率',
+        running: '速度階梯進行中',
+        cancelling: '正在平滑停止',
+        finalizing: '正在確認停止並封存資料',
+        completed: '完成',
+        cancelled: '已取消',
+        failed: '失敗',
+      };
+      const group = current.group_id || '準備中';
+      const progress = `${experiment.finished_groups || 0}/${experiment.planned_groups || 0} 組`;
+      const selectedRate = experiment.selected_update_rate_hz == null
+        ? '尚未選定更新率' : `固定更新率 ${experiment.selected_update_rate_hz} Hz`;
+      const archive = experiment.session_id ? `\nSession ${experiment.session_id}` : '';
+      const error = experiment.error ? `\n錯誤：${experiment.error}` : '';
+      const owner = experiment.control_owner_retained ? '\n安全停止未確認，控制鎖仍保留' : '';
+      const latest = experiment.last_group_result;
+      let result = '';
+      if (latest?.metrics) {
+        const axis = latest.axis || 1;
+        const measured = latest.metrics.axes?.[String(axis)] || {};
+        result = `\n最近一組：實際命令率 ${fmt(measured.measured_update_rate_hz, 1)} Hz；規劃峰值 ${fmt(measured.planned_peak_velocity_dps, 2)}°/s；驅動器讀回峰值 ${fmt(measured.drive_readback_peak_velocity_dps, 2)}°/s；到位誤差 ${fmt(measured.encoder_endpoint_error_degrees, 3)}°`;
+      }
+      status.textContent = `${stateLabels[experiment.state] || experiment.state} · ${progress} · ${group}\n${selectedRate}${result}${archive}${error}${owner}`;
+      const manifest = document.querySelector('#motion-speed-ladder-manifest');
+      manifest.hidden = !experiment.session_id;
+      if (experiment.session_id) {
+        manifest.href = `/api/experiment/motion-speed-ladder/manifest?session_id=${encodeURIComponent(experiment.session_id)}`;
+      }
+    }
     function render(data) {
       const motorPowerOn = Boolean(data.gimbal.motor_power && data.gimbal.motor_power.enabled);
       const health = data.gimbal.system_health || {};
@@ -2361,6 +2498,8 @@
         data.gimbal.status_age_seconds,
         data.gimbal.motion_control?.axes?.[String(axis.node_id)] || {},
       ));
+      renderMotionPath(data.gimbal);
+      renderMotionSpeedLadder(data.gimbal);
       document.querySelectorAll('[data-motor-power]').forEach(button => {
         button.disabled = actionBusy;
       });
@@ -2665,6 +2804,54 @@
         method: 'POST', body: JSON.stringify({node_id: id, enabled: false})
       }), '已放鬆'));
     });
+    document.querySelector('#motion-update-rate').addEventListener('change', event => action(async () => {
+      const result = await call('/api/motion/position/update-rate', {
+        method: 'POST', body: JSON.stringify({update_rate_hz: Number(event.target.value)}),
+      });
+      document.querySelector('#motion-path-status').textContent =
+        `位置更新目標已設為 ${result.requested_update_rate_hz} Hz。此設定只影響平滑位置模式。`;
+    }, '已更新位置命令率'));
+    document.querySelector('#motion-path-start').addEventListener('click', () => action(async () => {
+      let waypoints;
+      try {
+        waypoints = JSON.parse(document.querySelector('#motion-path-waypoints').value);
+      } catch (error) {
+        throw new Error(`路徑 JSON 格式錯誤：${error.message}`);
+      }
+      if (!Array.isArray(waypoints) || !waypoints.length || waypoints.length > 64) {
+        throw new Error('路徑必須是 1 至 64 個目標點的 JSON 陣列。');
+      }
+      const result = await call('/api/motion/position/path', {
+        method: 'POST', body: JSON.stringify({action: 'start', waypoints}),
+      });
+      const path = result.path || result.motion?.coordinated_path;
+      if (path) {
+        document.querySelector('#motion-path-status').textContent =
+          `路徑已接受，規劃總時間 ${fmt(path.duration_seconds, 2)} 秒。開始／結束停穩，中間點連續通過。`;
+      }
+    }, '已開始雙軸連續路徑'));
+    document.querySelector('#motion-path-cancel').addEventListener('click', () => action(async () => {
+      await call('/api/motion/position/path', {
+        method: 'POST', body: JSON.stringify({action: 'cancel'}),
+      });
+    }, '已要求兩軸平滑停止'));
+    document.querySelector('#motion-speed-ladder-start').addEventListener('click', () => action(async () => {
+      const confirmed = window.confirm(
+        '速度階梯研究會讓雲台往返移動，依序測試 15、30、60、120、240、480、960°/s，並保留 IMU／Encoder／命令資料。研究期間手動移動會被鎖住。確認開始？'
+      );
+      if (!confirmed) return;
+      const result = await call('/api/experiment/motion-speed-ladder', {
+        method: 'POST', body: JSON.stringify({action: 'start', seed: 20260930}),
+      });
+      const experiment = result.experiment || {};
+      document.querySelector('#motion-speed-ladder-status').textContent =
+        `研究 session 已受理：${experiment.session_id || '啟動中'}`;
+    }, '已啟動速度階梯研究'));
+    document.querySelector('#motion-speed-ladder-cancel').addEventListener('click', () => action(async () => {
+      await call('/api/experiment/motion-speed-ladder', {
+        method: 'POST', body: JSON.stringify({action: 'cancel'}),
+      });
+    }, '已要求研究平滑停止'));
     function emergencyStopAll() {
       for (const id of [1, 2]) {
         const speedControl = axisCard(id)?.querySelector('[data-speed]');

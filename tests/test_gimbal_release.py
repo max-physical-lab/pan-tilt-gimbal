@@ -84,12 +84,40 @@ def test_approved_control_runtime_adapter_hashes_and_remote_source_match() -> No
         if isinstance(node, ast.Assign)
         and len(node.targets) == 1
         and isinstance(node.targets[0], ast.Name)
-        and node.targets[0].id in {"PREFLIGHT_CHECKS", "RUNTIME_CHECKS"}
+        and node.targets[0].id in {"ARTIFACTS", "PREFLIGHT_CHECKS", "RUNTIME_CHECKS"}
     }
+    assert tuple(ast.literal_eval(constants["ARTIFACTS"])) == release.CONTROL_RUNTIME_ARTIFACTS
     remote_prefight = ast.literal_eval(constants["PREFLIGHT_CHECKS"])
     remote_runtime = ast.literal_eval(constants["RUNTIME_CHECKS"])
     assert release.CONTROL_RUNTIME_PREFLIGHT_CHECKS == frozenset(remote_prefight)
     assert release.CONTROL_RUNTIME_RUNTIME_CHECKS == frozenset(remote_runtime)
+    assert release.CONTROL_RUNTIME_ARTIFACTS == control_runtime_deploy.ARTIFACT_PATHS
+
+
+def test_control_runtime_preflight_treats_absent_ladder_as_legacy_idle_only() -> None:
+    payload = {
+        "status": "ok",
+        "gimbal": {
+            "status_age_seconds": 0.1,
+            "motor_power": {"enabled": False, "physical_level": 0},
+            "safety": {"axes": {"1": {"active": False}, "2": {"active": False}}},
+            "experiment": {"state": "idle"},
+            "motion_control": {
+                "axes": {
+                    "1": {"state": "speed", "reference_captured": False},
+                    "2": {"state": "speed", "reference_captured": False},
+                }
+            },
+        },
+    }
+
+    remote_helpers = _load_control_runtime_remote_helpers("api_gimbal", "api_safety_checks")
+    checks = remote_helpers["api_safety_checks"]
+    assert checks(payload)["motion_speed_ladder_idle"] is True
+    payload["gimbal"]["motion_speed_ladder"] = {"state": "running"}
+    assert checks(payload)["motion_speed_ladder_idle"] is False
+    payload["gimbal"]["motion_speed_ladder"] = {"state": "idle"}
+    assert checks(payload)["motion_speed_ladder_idle"] is True
 
 
 def test_control_runtime_execstart_normalization_ignores_only_runtime_fields() -> None:

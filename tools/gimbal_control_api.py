@@ -54,10 +54,12 @@ from gimbalctl.gimbal_sweep_runtime import (  # noqa: E402
     SineSweepRuntime,
     SweepRuntimeError,
 )
+from gimbalctl.motion_speed_ladder_runtime import (  # noqa: E402
+    MotionSpeedLadderRuntime,
+)
 from gimbalctl.motion_runtime import (  # noqa: E402
     POSITION_FEEDBACK_INTERVAL_SECONDS,
     POSITION_KEEPALIVE_SECONDS,
-    POSITION_UPDATE_PERIOD_SECONDS,
     PlannedMotionRuntime,
 )
 from gimbalctl.release_identity import runtime_release_identity  # noqa: E402
@@ -76,6 +78,7 @@ CONTROL_RUNTIME_ARTIFACT_PATHS = (
     ROOT / "src" / "gimbalctl" / "gpio.py",
     ROOT / "src" / "gimbalctl" / "motion.py",
     ROOT / "src" / "gimbalctl" / "motion_runtime.py",
+    ROOT / "src" / "gimbalctl" / "motion_speed_ladder_runtime.py",
     ROOT / "src" / "gimbalctl" / "release_identity.py",
 )
 
@@ -90,6 +93,8 @@ POWER_CUT_CAN_TIMEOUT = 0.25
 CAN_STATUS_TIMEOUT = 0.25
 CAN_COMMAND_TIMEOUT = 0.45
 POSITION_ENCODER_TIMEOUT_RETRIES = 1
+POSITION_SPEED_FEEDBACK_INTERVAL_SECONDS = 0.1
+POSITION_SPEED_FEEDBACK_TIMEOUT_SECONDS = 0.05
 SPEED_LEASE_SECONDS = 1.5
 SPEED_WATCHDOG_INTERVAL = 0.2
 MOTION_TRACE_SAMPLE_INTERVAL = 0.2
@@ -458,6 +463,7 @@ class ApiState:
         self._speed_generation_lock = threading.Lock()
         self._control_priority = threading.Event()
         self.motion_runtime = PlannedMotionRuntime()
+        self._position_speed_feedback_at = {node_id: 0.0 for node_id in AXES}
         self._speed_lease_until = {node_id: 0.0 for node_id in AXES}
         self._speed_lease_speed = {node_id: 0 for node_id in AXES}
         self._speed_heartbeat_at = {node_id: 0.0 for node_id in AXES}
@@ -516,6 +522,31 @@ class ApiState:
             renew_lease=self._experiment_renew_lease,
             set_active=self._experiment_set_active,
             relax_after_use=self._experiment_relax_after_use,
+            imu_capture=self._experiment_imu_capture,
+        )
+        self.motion_speed_ladder_runtime = MotionSpeedLadderRuntime(
+            experiment_root=EXPERIMENT_DATA_ROOT,
+            preflight=self._motion_speed_ladder_preflight,
+            monitor=self._motion_speed_ladder_monitor,
+            set_active=self._motion_speed_ladder_set_active,
+            capture_reference=self._motion_speed_ladder_capture_reference,
+            set_velocity_caps=self._motion_speed_ladder_set_velocity_caps,
+            set_update_rate=self._motion_speed_ladder_set_update_rate,
+            move_target=self._motion_speed_ladder_move_target,
+            move_waypoints=self._motion_speed_ladder_move_waypoints,
+            stop_motion=self._motion_speed_ladder_stop_motion,
+            emergency_stop=self._motion_speed_ladder_emergency_stop,
+            release_references=self._motion_speed_ladder_release_references,
+            motion_snapshot=self.motion_runtime.snapshot,
+            command_trace=lambda axis, after, limit: self.motion_runtime.trace_snapshot(
+                axis, after_sequence=after, limit=limit
+            ),
+            speed_trace=lambda axis, after, limit: self.motion_runtime.speed_trace_snapshot(
+                axis, after_sequence=after, limit=limit
+            ),
+            encoder_trace=lambda axis, after, limit: self.motion_runtime.encoder_trace_snapshot(
+                axis, after_sequence=after, limit=limit
+            ),
             imu_capture=self._experiment_imu_capture,
         )
         self._status_payload = self._initial_status()
@@ -592,6 +623,214 @@ class ApiState:
                 raise SweepRuntimeError("another Pan experiment already owns the CAN control channel")
             self._experiment_session_id = session_id
             self._control_priority.set()
+
+    def _motion_speed_ladder_set_active(self, session_id: str | None) -> None:
+        """Claim the shared CAN owner without pausing planned-position ticks."""
+
+        with self._motor_command_gate, self._experiment_lock:
+            if session_id is None:
+                if self._experiment_motion_mode != "motion_speed_ladder":
+                    raise SweepRuntimeError("motion speed-ladder session no longer owns the control channel")
+                self._experiment_session_id = None
+                self._experiment_motion_mode = None
+                with self._speed_generation_lock:
+                    for node_id in AXES:
+                        self._speed_lease_until[node_id] = 0.0
+                        self._speed_lease_speed[node_id] = 0
+                        self._speed_last_command_at[node_id] = 0.0
+                        self._motion_sample_until[node_id] = 0.0
+                return
+            if self._experiment_session_id not in {None, session_id}:
+                raise SweepRuntimeError("another experiment already owns the CAN control channel")
+            self._experiment_session_id = session_id
+            self._experiment_motion_mode = "motion_speed_ladder"
+
+    def _motion_speed_ladder_preflight(self) -> dict[str, Any]:
+        """Check fresh interlocks and both drive states before the runner moves."""
+
+        owner = self._experiment_session_id
+        if owner is None or self._experiment_motion_mode != "motion_speed_ladder":
+            return {"ready": False, "reason": "motion speed-ladder does not own the CAN control channel"}
+        if not self.motor_power.read().logical_on:
+            return {"ready": False, "reason": "motor_power_gpio17_is_off"}
+        if self.motion_runtime.has_active_motion() or any(
+            self.motion_runtime.has_reference(node_id) for node_id in AXES
+        ):
+            return {"ready": False, "reason": "planned_position_mode_or_motion_is_already_active"}
+        if self.experiment_runtime.snapshot().get("state") in {"preflight", "calibrating", "running", "stopping"}:
+            return {"ready": False, "reason": "sine_matrix_session_is_active"}
+        imu = _read_imu_observer_status()
+        if not imu.get("fresh") or not imu.get("gyro_data_fresh") or not imu.get("accel_data_fresh"):
+            return {"ready": False, "reason": "imu_observer_is_not_fresh", "imu": imu}
+        health = self.system_health_snapshot()
+        if (
+            health.get("age_seconds", math.inf) > 6.0
+            or health.get("undervoltage_now") is not False
+            or health.get("throttled_now") is not False
+            or not isinstance(health.get("temperature_c"), (int, float))
+            or health["temperature_c"] >= 75.0
+        ):
+            return {"ready": False, "reason": "system_health_interlock_not_clear", "health": health}
+        status = self.motor_status()
+        axis_states = {int(axis["node_id"]): axis for axis in status.get("axes", [])}
+        for node_id in AXES:
+            axis = axis_states.get(node_id, {})
+            if (
+                axis.get("online") is not True
+                or axis.get("can_enabled") is not True
+                or axis.get("collision") is True
+                or axis.get("speed_rpm") not in (0, None)
+            ):
+                return {"ready": False, "reason": f"axis_{node_id}_is_not_idle_and_enabled", "axes": axis_states}
+        return {
+            "ready": True,
+            "motor_power_gpio17_enabled": True,
+            "axes": axis_states,
+            "imu_state": imu.get("state"),
+            "health": health,
+            "update_rate_hz": self.motion_runtime.update_rate_hz,
+            "gpio17_changed": False,
+            "encoder_zero_changed": False,
+        }
+
+    def _motion_speed_ladder_monitor(self, session_id: str) -> dict[str, Any]:
+        """Recheck environmental interlocks throughout every research group."""
+
+        try:
+            self._assert_experiment_owner(session_id)
+        except SweepRuntimeError as exc:
+            return {"ready": False, "reason": str(exc)}
+        power_enabled = self.motor_power.read().logical_on
+        if not power_enabled:
+            return {"ready": False, "reason": "motor_power_gpio17_is_off"}
+        imu = _read_imu_observer_status()
+        if not imu.get("fresh") or not imu.get("gyro_data_fresh") or not imu.get("accel_data_fresh"):
+            return {"ready": False, "reason": "imu_observer_is_not_fresh", "imu": imu}
+        health = self.system_health_snapshot()
+        age = health.get("age_seconds")
+        temperature = health.get("temperature_c")
+        if (
+            not isinstance(age, (int, float))
+            or isinstance(age, bool)
+            or not math.isfinite(age)
+            or age < 0
+            or age > 6.0
+            or health.get("undervoltage_now") is not False
+            or health.get("throttled_now") is not False
+            or not isinstance(temperature, (int, float))
+            or isinstance(temperature, bool)
+            or not math.isfinite(temperature)
+            or temperature >= 75.0
+        ):
+            return {"ready": False, "reason": "system_health_interlock_not_clear", "health": health}
+        return {
+            "ready": True,
+            "motor_power_gpio17_enabled": power_enabled,
+            "imu_state": imu.get("state"),
+            "imu_sample_age_seconds": imu.get("sample_age_seconds"),
+            "health": health,
+        }
+
+    def _motion_speed_ladder_capture_reference(self, session_id: str, node_id: int) -> dict[str, Any]:
+        self._assert_experiment_owner(session_id)
+        if self._experiment_motion_mode != "motion_speed_ladder":
+            raise SweepRuntimeError("motion speed-ladder no longer owns position control")
+        return self.capture_position_reference(node_id)
+
+    def _motion_speed_ladder_set_velocity_caps(
+        self,
+        session_id: str,
+        caps_by_axis: dict[int, float],
+    ) -> dict[str, Any]:
+        self._assert_experiment_owner(session_id)
+        if set(caps_by_axis) != set(AXES):
+            raise ValueError("speed-ladder cap update must specify both axes")
+        with self._motor_command_gate:
+            axes = {
+                str(node_id): self.motion_runtime.set_velocity_cap(node_id, caps_by_axis[node_id])
+                for node_id in AXES
+            }
+        return {"status": "ok", "axes": axes}
+
+    def _motion_speed_ladder_set_update_rate(self, session_id: str, update_rate_hz: int) -> dict[str, Any]:
+        self._assert_experiment_owner(session_id)
+        with self._motor_command_gate:
+            return {"status": "ok", **self.motion_runtime.set_update_rate(update_rate_hz)}
+
+    def _motion_speed_ladder_move_target(
+        self,
+        session_id: str,
+        node_id: int,
+        target_degrees: float,
+    ) -> dict[str, Any]:
+        self._assert_experiment_owner(session_id)
+        return self.set_planned_position_target(node_id, target_degrees)
+
+    def _motion_speed_ladder_move_waypoints(
+        self,
+        session_id: str,
+        waypoints: list[dict[int, float]],
+    ) -> dict[str, Any]:
+        self._assert_experiment_owner(session_id)
+        return self.set_planned_waypoints(waypoints, experiment_session_id=session_id)
+
+    def _motion_speed_ladder_stop_motion(self, session_id: str) -> dict[str, Any]:
+        self._assert_experiment_owner(session_id)
+        snapshot = self.motion_runtime.snapshot()
+        path = snapshot.get("coordinated_path") or {}
+        axes = snapshot.get("axes", {})
+        if path.get("state") in {"running", "stopping"} and any(
+            axis.get("state") in {"moving", "stopping"}
+            for axis in axes.values()
+        ):
+            return self.stop_planned_position(1)
+        if path.get("state") == "awaiting_encoder_settle" and all(
+            axes.get(str(node_id), {}).get("state") in {"settling", "settled", "ready"}
+            for node_id in AXES
+            if axes.get(str(node_id), {}).get("reference_captured") is True
+        ):
+            return {"status": "already_at_endpoint_awaiting_encoder_settle"}
+        return {
+            "axes": {
+                str(node_id): self.stop_planned_position(node_id)
+                for node_id in AXES
+                if self.motion_runtime.has_active_motion(node_id)
+            },
+        }
+
+    def _motion_speed_ladder_emergency_stop(self, session_id: str) -> dict[str, Any]:
+        """Invalidate stale F5 targets, then verify F6 zero through the CAN owner."""
+
+        self._assert_experiment_owner(session_id)
+        with self._motor_command_gate:
+            self.motion_runtime.deactivate_all()
+            results = {str(node_id): self.set_speed(node_id, 0) for node_id in AXES}
+        all_stopped = all(
+            result.get("requested_speed_rpm") == 0
+            and result.get("verification") == "verified"
+            for result in results.values()
+        )
+        return {
+            "all_axes_stopped": all_stopped,
+            "axes": results,
+            "gpio17_changed": False,
+            "fallback": "existing F6 zero command with 0x32 verification",
+        }
+
+    def _motion_speed_ladder_release_references(self, session_id: str) -> dict[str, Any]:
+        self._assert_experiment_owner(session_id)
+        with self._motor_command_gate:
+            results = {
+                str(node_id): self.release_position_reference(node_id)
+                for node_id in AXES
+            }
+        return {
+            "released": all(
+                result.get("motion", {}).get("released") is True
+                for result in results.values()
+            ),
+            "axes": results,
+        }
 
     def _experiment_relax_after_use(
         self,
@@ -670,11 +909,19 @@ class ApiState:
         """Atomically arbitrate manual CAN commands against the Pan sweep."""
 
         with self._motor_command_gate:
+            is_stop = path == "/api/motor/stop" or (
+                path == "/api/motor/speed" and speed_rpm == 0
+            )
+            with self._experiment_lock:
+                active_mode = self._experiment_motion_mode
+            if active_mode == "motion_speed_ladder" and is_stop:
+                result = self.motion_speed_ladder_runtime.cancel()
+                return HTTPStatus.ACCEPTED, {
+                    "status": "cancelling_experiment",
+                    "experiment": result,
+                }
             if self.motion_runtime.has_reference(node_id):
-                position_stop = path == "/api/motor/stop" or (
-                    path == "/api/motor/speed" and speed_rpm == 0
-                )
-                if position_stop:
+                if is_stop:
                     return HTTPStatus.ACCEPTED, self.stop_planned_position(node_id)
                 return HTTPStatus.CONFLICT, {
                     "status": "error",
@@ -813,6 +1060,71 @@ class ApiState:
             details={"node_id": node_id, **result},
         )
         return {"status": "accepted", "motion": result}
+
+    def set_planned_waypoints(
+        self,
+        waypoints: list[dict[int, float]],
+        *,
+        experiment_session_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Start a synchronized, endpoint-stopped path through Pan/Tilt targets."""
+
+        with self._motor_command_gate:
+            with self._experiment_lock:
+                owner_matches = (
+                    experiment_session_id is not None
+                    and self._experiment_session_id == experiment_session_id
+                    and self._experiment_motion_mode == "motion_speed_ladder"
+                )
+                if self._experiment_session_id is not None and not owner_matches:
+                    return {
+                        "status": "blocked",
+                        "reason": "a CAN experiment owns the control channel",
+                    }
+            if experiment_session_id is not None:
+                self._assert_experiment_owner(experiment_session_id)
+            if not self.motor_power.read().logical_on:
+                return {"status": "blocked", "reason": "motor_power_gpio17_is_off"}
+            with self._speed_generation_lock:
+                can_enabled = dict(self._can_enabled_cache)
+            if any(can_enabled.get(node_id) is not True for node_id in AXES):
+                return {
+                    "status": "blocked",
+                    "reason": "CAN enable must be confirmed for both axes",
+                }
+            result = self.motion_runtime.set_waypoints(waypoints)
+            for node_id in AXES:
+                self._claim_speed(node_id)
+                self._set_speed_lease(node_id, 0)
+        self._record_event(
+            "planned_waypoint_path_accepted",
+            source="operator_panel",
+            reason="coordinated_jerk_limited_path_accepted",
+            details=result.get("path", {}),
+        )
+        self.request_status_refresh()
+        return result
+
+    def set_planned_position_update_rate(self, update_rate_hz: int) -> dict[str, Any]:
+        with self._motor_command_gate:
+            with self._experiment_lock:
+                if self._experiment_session_id is not None:
+                    return {
+                        "status": "blocked",
+                        "reason": "a CAN experiment owns the control channel",
+                    }
+            try:
+                result = self.motion_runtime.set_update_rate(update_rate_hz)
+            except ValueError as exc:
+                return {"status": "blocked", "reason": str(exc)}
+        self._record_event(
+            "planned_position_update_rate_changed",
+            source="operator_panel",
+            reason="idle_update_rate_selected_for_measurement",
+            details=result,
+        )
+        self.request_status_refresh()
+        return {"status": "ok", **result}
 
     def stop_planned_position(self, node_id: int) -> dict[str, Any]:
         _validate_axis(node_id)
@@ -1107,6 +1419,7 @@ class ApiState:
         next_deadline = time.monotonic()
         last_feedback_at = {node_id: 0.0 for node_id in AXES}
         while not self._motion_control_stop.is_set():
+            period_seconds = self.motion_runtime.update_period_seconds
             if not self.motion_runtime.has_active_motion():
                 last_step_at = None
                 self._motion_control_stop.wait(0.01)
@@ -1118,21 +1431,24 @@ class ApiState:
                 self._motion_control_stop.wait(next_deadline - now)
                 continue
             lateness = now - next_deadline
-            if lateness >= POSITION_UPDATE_PERIOD_SECONDS:
-                missed = int(lateness / POSITION_UPDATE_PERIOD_SECONDS)
+            if lateness >= period_seconds:
+                missed = int(lateness / period_seconds)
                 self.motion_runtime.note_missed_deadline(max(1, missed))
-                next_deadline += missed * POSITION_UPDATE_PERIOD_SECONDS
+                next_deadline += missed * period_seconds
+
+            self.motion_runtime.note_scheduled_tick()
 
             if self._control_priority.is_set():
                 self.motion_runtime.note_busy_tick()
-                next_deadline = time.monotonic() + POSITION_UPDATE_PERIOD_SECONDS
+                next_deadline = time.monotonic() + period_seconds
                 continue
             if not self.io_lock.acquire(blocking=False):
                 self.motion_runtime.note_busy_tick()
-                next_deadline = time.monotonic() + POSITION_UPDATE_PERIOD_SECONDS
+                next_deadline = time.monotonic() + period_seconds
                 continue
 
             setpoints = []
+            successfully_sent_nodes: set[int] = set()
             try:
                 if not self.motor_power.read().logical_on:
                     for node_id in AXES:
@@ -1147,9 +1463,9 @@ class ApiState:
 
                 now = time.monotonic()
                 dt = (
-                    POSITION_UPDATE_PERIOD_SECONDS
+                    period_seconds
                     if last_step_at is None
-                    else min(0.05, max(POSITION_UPDATE_PERIOD_SECONDS, now - last_step_at))
+                    else min(0.05, max(period_seconds, now - last_step_at))
                 )
                 setpoints = self.motion_runtime.step(dt, now=now)
                 last_step_at = now
@@ -1162,6 +1478,7 @@ class ApiState:
                     for setpoint in setpoints:
                         if not self.motion_runtime.is_current(setpoint):
                             continue
+                        write_started = time.monotonic_ns()
                         bus.send_absolute_position(
                             setpoint.node_id,
                             speed_rpm=setpoint.speed_limit_rpm,
@@ -1169,7 +1486,36 @@ class ApiState:
                             counts=setpoint.target_coordinate_counts,
                             write_timeout=EXPERIMENT_CAN_WRITE_TIMEOUT,
                         )
-                        self.motion_runtime.mark_sent(setpoint)
+                        write_duration_ms = (time.monotonic_ns() - write_started) / 1e6
+                        self.motion_runtime.mark_sent(
+                            setpoint,
+                            write_duration_ms=write_duration_ms,
+                        )
+                        successfully_sent_nodes.add(setpoint.node_id)
+
+                    # A low-rate 0x32 sample gives a drive-reported speed
+                    # observation without turning every F5 tick into a
+                    # read/modify/write transaction. Its bus cost is measured
+                    # alongside F5 intervals and therefore appears in the
+                    # 100/200/500 Hz timing results.
+                    for node_id in self.motion_runtime.axes_in_trajectory():
+                        feedback_now = time.monotonic()
+                        if (
+                            feedback_now - self._position_speed_feedback_at[node_id]
+                            < POSITION_SPEED_FEEDBACK_INTERVAL_SECONDS
+                        ):
+                            continue
+                        speed = bus.read_speed(
+                            node_id,
+                            timeout=POSITION_SPEED_FEEDBACK_TIMEOUT_SECONDS,
+                        )
+                        sampled_at = time.monotonic()
+                        self._position_speed_feedback_at[node_id] = sampled_at
+                        self.motion_runtime.record_speed_readback(
+                            node_id,
+                            speed_rpm=int(speed.rpm),
+                            now=sampled_at,
+                        )
 
                     for node_id in awaiting_feedback:
                         if not self.motion_runtime.has_active_motion(node_id):
@@ -1183,6 +1529,7 @@ class ApiState:
                         if keepalive_due:
                             hold = self.motion_runtime.hold_setpoint(node_id)
                             if hold is not None and self.motion_runtime.is_current(hold):
+                                write_started = time.monotonic_ns()
                                 bus.send_absolute_position(
                                     hold.node_id,
                                     speed_rpm=hold.speed_limit_rpm,
@@ -1190,7 +1537,11 @@ class ApiState:
                                     counts=hold.target_coordinate_counts,
                                     write_timeout=EXPERIMENT_CAN_WRITE_TIMEOUT,
                                 )
-                                self.motion_runtime.mark_sent(hold)
+                                write_duration_ms = (time.monotonic_ns() - write_started) / 1e6
+                                self.motion_runtime.mark_sent(
+                                    hold,
+                                    write_duration_ms=write_duration_ms,
+                                )
                         if feedback_due and feedback_reads_allowed:
                             coordinate = bus.read_encoder(
                                 node_id,
@@ -1220,6 +1571,8 @@ class ApiState:
                 failed_nodes = [point.node_id for point in setpoints]
                 if not failed_nodes:
                     failed_nodes = self.motion_runtime.axes_awaiting_feedback()
+                for node_id in set(failed_nodes) - successfully_sent_nodes:
+                    self.motion_runtime.note_write_error(node_id)
                 for node_id in set(failed_nodes):
                     self.motion_runtime.fail(node_id, error)
                     try:
@@ -1243,12 +1596,12 @@ class ApiState:
             finally:
                 self.io_lock.release()
 
-            next_deadline += POSITION_UPDATE_PERIOD_SECONDS
+            next_deadline += period_seconds
             now = time.monotonic()
             if next_deadline <= now:
-                skipped = int((now - next_deadline) / POSITION_UPDATE_PERIOD_SECONDS) + 1
+                skipped = int((now - next_deadline) / period_seconds) + 1
                 self.motion_runtime.note_missed_deadline(skipped)
-                next_deadline += skipped * POSITION_UPDATE_PERIOD_SECONDS
+                next_deadline += skipped * period_seconds
 
     def _can_transport_payload(self) -> dict[str, Any]:
         now = time.monotonic()
@@ -2350,6 +2703,7 @@ class ApiState:
             payload["observability"] = self.observability_snapshot()
             payload["imu"] = _read_imu_observer_status()
             payload["experiment"] = self.experiment_runtime.snapshot()
+            payload["motion_speed_ladder"] = self.motion_speed_ladder_runtime.snapshot()
             payload["motion_control"] = self.motion_runtime.snapshot()
             payload["runtime_release"] = copy.deepcopy(getattr(self, "runtime_identity", None))
             return payload
@@ -2392,6 +2746,7 @@ class ApiState:
                 self._status_updated_at = time.monotonic()
 
     def close(self) -> None:
+        self.motion_speed_ladder_runtime.close(timeout=15.0)
         self.experiment_runtime.close(timeout=15.0)
         for node_id in AXES:
             if self.motion_runtime.has_active_motion(node_id):
@@ -3160,6 +3515,9 @@ class ApiState:
             experiment_runtime = getattr(self, "experiment_runtime", None)
             if experiment_runtime is not None:
                 experiment_runtime.cancel()
+            speed_ladder_runtime = getattr(self, "motion_speed_ladder_runtime", None)
+            if speed_ladder_runtime is not None:
+                speed_ladder_runtime.cancel()
             motion_runtime = getattr(self, "motion_runtime", None)
             if motion_runtime is not None:
                 motion_runtime.deactivate_all()
@@ -3258,6 +3616,35 @@ class ApiState:
 def _validate_axis(node_id: int) -> None:
     if node_id not in AXES:
         raise ValueError("node_id must be 1 or 2")
+
+
+def _parse_motion_waypoints(raw_waypoints: object) -> list[dict[int, float]]:
+    if not isinstance(raw_waypoints, list) or not 1 <= len(raw_waypoints) <= 64:
+        raise ValueError("waypoints must be an array containing 1 to 64 targets")
+    waypoints: list[dict[int, float]] = []
+    for index, waypoint in enumerate(raw_waypoints):
+        if not isinstance(waypoint, dict) or set(waypoint) != {"pan_degrees", "tilt_degrees"}:
+            raise ValueError(
+                f"waypoint {index + 1} must contain exactly pan_degrees and tilt_degrees"
+            )
+        pan = waypoint["pan_degrees"]
+        tilt = waypoint["tilt_degrees"]
+        if (
+            isinstance(pan, bool)
+            or not isinstance(pan, (int, float))
+            or isinstance(tilt, bool)
+            or not isinstance(tilt, (int, float))
+        ):
+            raise ValueError(f"waypoint {index + 1} coordinates must be finite numbers")
+        try:
+            pan_degrees = float(pan)
+            tilt_degrees = float(tilt)
+        except OverflowError as exc:
+            raise ValueError(f"waypoint {index + 1} coordinates must be finite numbers") from exc
+        if not math.isfinite(pan_degrees) or not math.isfinite(tilt_degrees):
+            raise ValueError(f"waypoint {index + 1} coordinates must be finite numbers")
+        waypoints.append({1: pan_degrees, 2: tilt_degrees})
+    return waypoints
 
 
 def _camera_service_state() -> str:
@@ -3585,6 +3972,7 @@ class Handler(BaseHTTPRequestHandler):
                         "observability": snapshot.get("observability"),
                         "system_health": snapshot.get("system_health"),
                         "experiment": snapshot.get("experiment"),
+                        "motion_speed_ladder": snapshot.get("motion_speed_ladder"),
                         "status_age_seconds": snapshot.get("status_age_seconds"),
                     },
                 )
@@ -3597,6 +3985,41 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if path in {"/api/experiment/sine-matrix", "/api/experiment/sine-matrix/status"}:
                 self._json(HTTPStatus.OK, {"status": "ok", "experiment": self.state.experiment_runtime.snapshot()})
+                return
+            if path in {
+                "/api/experiment/motion-speed-ladder",
+                "/api/experiment/motion-speed-ladder/status",
+            }:
+                self._json(
+                    HTTPStatus.OK,
+                    {"status": "ok", "experiment": self.state.motion_speed_ladder_runtime.snapshot()},
+                )
+                return
+            if path == "/api/experiment/motion-speed-ladder/manifest":
+                query = parse_qs(urlparse(self.path).query, keep_blank_values=True)
+                raw_session_id = query.get("session_id", [None])[0]
+                try:
+                    manifest = self.state.motion_speed_ladder_runtime.read_manifest(raw_session_id)
+                except FileNotFoundError as exc:
+                    self._json(HTTPStatus.NOT_FOUND, {"status": "error", "message": str(exc)})
+                    return
+                self._json(HTTPStatus.OK, {"status": "ok", "manifest": manifest})
+                return
+            if path == "/api/experiment/motion-speed-ladder/artifact":
+                query = parse_qs(urlparse(self.path).query, keep_blank_values=True)
+                session_id = query.get("session_id", [None])[0]
+                artifact = query.get("path", [None])[0]
+                if not isinstance(session_id, str) or not isinstance(artifact, str):
+                    raise ValueError("session_id and path are required")
+                try:
+                    artifact_path = self.state.motion_speed_ladder_runtime.artifact_path(
+                        session_id,
+                        artifact,
+                    )
+                except FileNotFoundError as exc:
+                    self._json(HTTPStatus.NOT_FOUND, {"status": "error", "message": str(exc)})
+                    return
+                self._file(artifact_path)
                 return
             if path == "/api/motion-trace":
                 query = parse_qs(urlparse(self.path).query)
@@ -3621,13 +4044,49 @@ class Handler(BaseHTTPRequestHandler):
                 )
                 self._json(HTTPStatus.OK, {"status": "ok", **trace})
                 return
+            if path == "/api/motion/position/speed-trace":
+                query = parse_qs(urlparse(self.path).query)
+                raw_node_id = query.get("axis", [None])[0]
+                if raw_node_id is None:
+                    raise ValueError("axis is required")
+                trace = self.state.motion_runtime.speed_trace_snapshot(
+                    int(raw_node_id),
+                    after_sequence=int(query.get("after_sequence", ["0"])[0]),
+                    limit=int(query.get("limit", ["2048"])[0]),
+                )
+                self._json(HTTPStatus.OK, {"status": "ok", **trace})
+                return
+            if path == "/api/motion/position/encoder-trace":
+                query = parse_qs(urlparse(self.path).query)
+                raw_node_id = query.get("axis", [None])[0]
+                if raw_node_id is None:
+                    raise ValueError("axis is required")
+                trace = self.state.motion_runtime.encoder_trace_snapshot(
+                    int(raw_node_id),
+                    after_sequence=int(query.get("after_sequence", ["0"])[0]),
+                    limit=int(query.get("limit", ["2048"])[0]),
+                )
+                self._json(HTTPStatus.OK, {"status": "ok", **trace})
+                return
+            if path == "/api/motion/position/path/status":
+                motion = self.state.motion_runtime.snapshot()
+                self._json(
+                    HTTPStatus.OK,
+                    {"status": "ok", "path": motion["coordinated_path"], "motion": motion},
+                )
+                return
             if path == "/api/events":
                 query = parse_qs(urlparse(self.path).query)
                 raw_limit = query.get("limit", [str(EVENT_STATUS_LIMIT)])[0]
                 self._json(HTTPStatus.OK, {"status": "ok", **self.state.events_snapshot(int(raw_limit))})
                 return
             self._json(HTTPStatus.NOT_FOUND, {"status": "error", "message": "not found"})
-        except (GimbalCanError, GpioError, OSError, ValueError) as exc:
+        except ValueError as exc:
+            self._json(
+                HTTPStatus.BAD_REQUEST,
+                {"status": "error", "error": type(exc).__name__, "message": str(exc)},
+            )
+        except (GimbalCanError, GpioError, OSError) as exc:
             self._json(
                 HTTPStatus.SERVICE_UNAVAILABLE,
                 {"status": "error", "error": type(exc).__name__, "message": str(exc)},
@@ -3639,6 +4098,39 @@ class Handler(BaseHTTPRequestHandler):
         path = urlparse(self.path).path
         try:
             payload = self._read_json()
+            if path == "/api/experiment/motion-speed-ladder":
+                action = payload.get("action")
+                with self.state._motor_command_gate:
+                    if action == "start":
+                        try:
+                            result = self.state.motion_speed_ladder_runtime.start(
+                                payload.get("seed", 20260930)
+                            )
+                        except SweepRuntimeError as exc:
+                            self._json(
+                                HTTPStatus.CONFLICT,
+                                {"status": "error", "error": type(exc).__name__, "message": str(exc)},
+                            )
+                            return
+                        status = HTTPStatus.ACCEPTED
+                    elif action == "cancel":
+                        result = self.state.motion_speed_ladder_runtime.cancel()
+                        if result.get("state") != "cancelling":
+                            self._json(
+                                HTTPStatus.CONFLICT,
+                                {
+                                    "status": "conflict",
+                                    "error": "session_not_cancellable",
+                                    "message": "the motion speed-ladder session is no longer cancellable",
+                                    "experiment": result,
+                                },
+                            )
+                            return
+                        status = HTTPStatus.ACCEPTED
+                    else:
+                        raise ValueError("action must be 'start' or 'cancel'")
+                self._json(status, {"status": "accepted", "experiment": result})
+                return
             if path == "/api/experiment/sine-matrix":
                 action = payload.get("action")
                 with self.state._motor_command_gate:
@@ -3734,6 +4226,40 @@ class Handler(BaseHTTPRequestHandler):
                 status, result = self.state.dispatch_motion_command(path, node_id, action)
                 self._json(status, result)
                 return
+            elif path == "/api/motion/position/update-rate":
+                value = payload.get("update_rate_hz")
+                if isinstance(value, bool) or not isinstance(value, int):
+                    raise ValueError("update_rate_hz must be an integer")
+                result = self.state.set_planned_position_update_rate(value)
+                status = (
+                    HTTPStatus.OK
+                    if result.get("status") == "ok"
+                    else HTTPStatus.CONFLICT
+                )
+                self._json(status, result)
+                return
+            elif path == "/api/motion/position/path":
+                action_name = payload.get("action")
+                if action_name == "start":
+                    waypoints = _parse_motion_waypoints(payload.get("waypoints"))
+
+                    def command() -> dict[str, Any]:
+                        return self.state.set_planned_waypoints(waypoints)
+
+                elif action_name == "cancel":
+
+                    def command() -> dict[str, Any]:
+                        return self.state.stop_planned_position(1)
+
+                else:
+                    raise ValueError("action must be 'start' or 'cancel'")
+                status, result = self.state.dispatch_motion_command(
+                    path,
+                    1,
+                    command,
+                )
+                self._json(status, result)
+                return
             elif path == "/api/power/motor":
                 enabled = self._required_bool(payload, "enabled")
                 manual_confirmation = (
@@ -3792,6 +4318,24 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
         self.wfile.write(body)
+
+    def _file(self, path: Path) -> None:
+        size = path.stat().st_size
+        content_type = {
+            ".json": "application/json; charset=utf-8",
+            ".jsonl": "application/x-ndjson; charset=utf-8",
+            ".sha256": "text/plain; charset=utf-8",
+        }.get(path.suffix, "application/octet-stream")
+        self.send_response(HTTPStatus.OK)
+        request_id = getattr(self, "_active_request_id", None)
+        if request_id:
+            self.send_header("X-Request-ID", request_id)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(size))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        with path.open("rb") as source:
+            shutil.copyfileobj(source, self.wfile, length=1024 * 1024)
 
     def log_message(self, format: str, *args: object) -> None:
         request_id = getattr(self, "_active_request_id", "-")

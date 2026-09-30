@@ -41,7 +41,7 @@ APPROVED_CAMERA_STREAM_ENGINE_SHA256 = "fc82af9b31caf07a2b6fab984eb0fe890c828784
 CONTROL_RUNTIME_DEPLOYER = "deploy/deploy-gimbal-control-runtime-release.sh"
 APPROVED_CONTROL_RUNTIME_DEPLOYER_SHA256 = "54f0ef9e665c717163405b1039d454c9af60901badb80cb45a4ab10f93c52e10"
 CONTROL_RUNTIME_ENGINE = "tools/gimbal_control_runtime_deploy.py"
-APPROVED_CONTROL_RUNTIME_ENGINE_SHA256 = "e235d169529cbe8d2a62feaec507d1da6c2f0d9f01872034d91db39d1cc9569e"
+APPROVED_CONTROL_RUNTIME_ENGINE_SHA256 = "45a1bba2f1856ee98b22f1726088a981dd191f7a9e8f6be62065d30d3598983d"
 CONTROL_RUNTIME_ARTIFACTS = (
     "src/gimbalctl/__init__.py",
     "src/gimbalctl/axis_calibration.py",
@@ -51,6 +51,7 @@ CONTROL_RUNTIME_ARTIFACTS = (
     "src/gimbalctl/gpio.py",
     "src/gimbalctl/motion.py",
     "src/gimbalctl/motion_runtime.py",
+    "src/gimbalctl/motion_speed_ladder_runtime.py",
     "src/gimbalctl/release_identity.py",
     "tools/gimbal_control_api.py",
 )
@@ -63,6 +64,7 @@ CONTROL_RUNTIME_PREFLIGHT_CHECKS = frozenset(
         "gpio17_pin_readback_low",
         "speed_leases_idle",
         "experiment_runtime_idle",
+        "motion_speed_ladder_idle",
         "planned_motion_is_idle",
         "no_imu_capture_active",
         "fixed_can_device_is_present",
@@ -85,6 +87,7 @@ CONTROL_RUNTIME_RUNTIME_CHECKS = frozenset(
         "process_release_matches",
         "loaded_artifact_hashes_match",
         "api_status_ready",
+        "motion_speed_ladder_idle",
         "tilt_ratio_is_four_to_one",
         "planned_position_mode_is_100hz",
         "motor_power_gpio17_unchanged",
@@ -735,6 +738,7 @@ CONTROL_RUNTIME_PATHS = {
     "src/gimbalctl/gpio.py",
     "src/gimbalctl/motion.py",
     "src/gimbalctl/motion_runtime.py",
+    "src/gimbalctl/motion_speed_ladder_runtime.py",
     "src/gimbalctl/control_rpc.py",
     "src/gimbalctl/release_identity.py",
     "tools/gimbal_control_core.py",

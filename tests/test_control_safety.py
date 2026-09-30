@@ -35,7 +35,11 @@ from gimbal_control_api import (  # noqa: E402
     _power_off_axis,
     _readiness_payload,
 )
-from gimbalctl.axis_calibration import PAN_GEAR_REDUCTION_RATIO  # noqa: E402
+from gimbalctl.axis_calibration import (  # noqa: E402
+    PAN_GEAR_REDUCTION_RATIO,
+    TILT_GEAR_REDUCTION_RATIO,
+)
+from gimbalctl.motion_runtime import PlannedMotionRuntime  # noqa: E402
 
 
 def test_web_speed_ceiling_matches_servo42d_command_ceiling() -> None:
@@ -153,6 +157,7 @@ def test_gpio_high_without_can_reply_is_not_reported_as_confirmed_supply() -> No
 
 def bare_state() -> ApiState:
     state = object.__new__(ApiState)
+    state.motion_runtime = PlannedMotionRuntime()
     state.io_lock = threading.Lock()
     state._speed_generation = {node_id: 0 for node_id in AXES}
     state._speed_generation_lock = threading.Lock()
@@ -173,6 +178,7 @@ def bare_state() -> ApiState:
     state._motor_command_gate = threading.RLock()
     state._experiment_lock = threading.RLock()
     state._experiment_session_id = None
+    state._experiment_motion_mode = None
     state._axis_status_lock = threading.Lock()
     state._axis_status_cache = {}
     state._axis_retry_after = {node_id: 0.0 for node_id in AXES}
@@ -331,19 +337,22 @@ def test_motor_status_exposes_encoder_velocity_separately_from_drive_speed() -> 
     assert tilt["angular_velocity_degrees_per_second"] == 30.0
     assert tilt["encoder_cumulative_degrees"] == 360.0
     assert tilt["raw_encoder_counts"] == 32
-    assert tilt["platform_scale_configured"] is False
-    assert tilt["gear_reduction_ratio_motor_rev_per_platform_rev"] is None
-    assert tilt["platform_angular_velocity_degrees_per_second"] is None
-    assert tilt["platform_angle_degrees"] is None
-    assert tilt["encoder_platform_angular_velocity_degrees_per_second"] is None
-    assert tilt["platform_zero_relative_degrees"] is None
+    assert tilt["platform_scale_configured"] is True
+    assert tilt["gear_reduction_ratio_motor_rev_per_platform_rev"] == TILT_GEAR_REDUCTION_RATIO
+    assert tilt["platform_angular_velocity_degrees_per_second"] == pytest.approx(7.5)
+    assert tilt["platform_angle_degrees"] == pytest.approx(90.0)
+    assert tilt["encoder_platform_angular_velocity_degrees_per_second"] == pytest.approx(0.2197, abs=0.001)
+    assert tilt["platform_zero_relative_degrees"] == pytest.approx(90.0)
 
 
 def test_tilt_calibration_metadata_survives_power_off_and_loading_states() -> None:
-    for axis in (_power_off_axis(2, AXES[2]), _loading_axis(2, AXES[2])):
-        assert axis["platform_scale_configured"] is False
-        assert axis["gear_reduction_ratio_motor_rev_per_platform_rev"] is None
-        assert axis["platform_angular_velocity_degrees_per_second"] is None
+    power_off = _power_off_axis(2, AXES[2])
+    loading = _loading_axis(2, AXES[2])
+    for axis in (power_off, loading):
+        assert axis["platform_scale_configured"] is True
+        assert axis["gear_reduction_ratio_motor_rev_per_platform_rev"] == TILT_GEAR_REDUCTION_RATIO
+    assert power_off["platform_angular_velocity_degrees_per_second"] == 0.0
+    assert loading["platform_angular_velocity_degrees_per_second"] is None
 
 
 def test_speed_lease_expires_without_heartbeat() -> None:
@@ -707,7 +716,7 @@ def test_speed_command_trace_correlates_requested_and_driver_speed() -> None:
     assert command["trace_sequence"] == trace["latest_sequence"] == 1
 
 
-def test_tilt_speed_command_keeps_platform_conversion_unknown() -> None:
+def test_tilt_speed_command_reports_platform_conversion() -> None:
     class TraceBus:
         def send_speed(self, node_id: int, **kwargs: object) -> None:
             return None
@@ -723,13 +732,13 @@ def test_tilt_speed_command_keeps_platform_conversion_unknown() -> None:
     assert result["status"] == "ok"
     assert result["requested_speed_rpm"] == 40
     assert result["requested_angular_velocity_degrees_per_second"] == 240.0
-    assert result["requested_platform_angular_velocity_degrees_per_second"] is None
-    assert trace["platform_scale_configured"] is False
-    assert trace["gear_reduction_ratio_motor_rev_per_platform_rev"] is None
+    assert result["requested_platform_angular_velocity_degrees_per_second"] == pytest.approx(60.0)
+    assert trace["platform_scale_configured"] is True
+    assert trace["gear_reduction_ratio_motor_rev_per_platform_rev"] == TILT_GEAR_REDUCTION_RATIO
     assert command["target_rpm"] == 40
     assert command["driver_rpm"] == 42
-    assert command["target_platform_degrees_per_second"] is None
-    assert command["driver_platform_degrees_per_second"] is None
+    assert command["target_platform_degrees_per_second"] == pytest.approx(60.0)
+    assert command["driver_platform_degrees_per_second"] == pytest.approx(63.0)
 
 
 def test_motion_trace_encoder_speed_uses_real_sample_interval() -> None:
@@ -760,7 +769,7 @@ def test_motion_trace_encoder_speed_uses_real_sample_interval() -> None:
     )
 
 
-def test_tilt_motion_trace_retains_motor_rpm_without_fake_platform_rate() -> None:
+def test_tilt_motion_trace_converts_encoder_rpm_to_platform_rate() -> None:
     class EncoderBus:
         value = 1000
 
@@ -777,10 +786,13 @@ def test_tilt_motion_trace_retains_motor_rpm_without_fake_platform_rate() -> Non
     trace = state.motion_trace_snapshot(node_id=2)
     measured = trace["samples"][-1]
 
-    assert trace["platform_scale_configured"] is False
+    assert trace["platform_scale_configured"] is True
+    assert trace["gear_reduction_ratio_motor_rev_per_platform_rev"] == TILT_GEAR_REDUCTION_RATIO
     assert measured["encoder_rpm"] is not None
-    assert measured["platform_degrees_per_second"] is None
-    assert measured["target_platform_degrees_per_second"] is None
+    assert measured["platform_degrees_per_second"] == pytest.approx(
+        measured["encoder_rpm"] * 6 / TILT_GEAR_REDUCTION_RATIO
+    )
+    assert measured["target_platform_degrees_per_second"] == pytest.approx(9.0)
 
 
 def test_motion_trace_backs_off_after_encoder_read_error() -> None:

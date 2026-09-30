@@ -1,0 +1,1208 @@
+"""Session runner for planned-position speed-cap research.
+
+All motion is delegated to the process's existing planned-position loop. This
+module owns sequencing, evidence capture, cancellation, and archive integrity;
+it never opens CAN, changes GPIO, or sends motor frames itself.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+import random
+import shutil
+import statistics
+import stat
+import threading
+import time
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path, PurePosixPath
+from typing import Any, Callable, Iterable
+
+from .gimbal_sweep_runtime import (
+    SweepRuntimeError,
+    _archive_capture,
+    _utc_now,
+    _write_new_json,
+    sha256_file,
+)
+
+
+SPEED_CAP_LADDER_DPS = (15, 30, 60, 120, 240, 480, 960)
+UPDATE_RATE_CANDIDATES_HZ = (100, 200, 500)
+SINGLE_POINT_TARGET_COUNT = 10
+CONTINUOUS_WAYPOINT_COUNT = 12
+MIN_FREE_BYTES = 1_073_741_824
+MOTION_SETTLE_TIMEOUT_SECONDS = 90.0
+UPDATE_RATE_BENCHMARK_EXCURSION_DEGREES = 3.0
+RESEARCH_EXCURSION_DEGREES = {1: 60.0, 2: 180.0}
+TRACE_POLL_INTERVAL_SECONDS = 0.02
+HEALTH_MONITOR_INTERVAL_SECONDS = 0.5
+
+
+class MotionSpeedLadderRuntime:
+    """Run fixed-seed rate qualification and the equal-cap research ladder."""
+
+    def __init__(
+        self,
+        *,
+        experiment_root: Path,
+        preflight: Callable[[], dict[str, Any]],
+        monitor: Callable[[str], dict[str, Any]],
+        set_active: Callable[[str | None], None],
+        capture_reference: Callable[[str, int], dict[str, Any]],
+        set_velocity_caps: Callable[[str, dict[int, float]], dict[str, Any]],
+        set_update_rate: Callable[[str, int], dict[str, Any]],
+        move_target: Callable[[str, int, float], dict[str, Any]],
+        move_waypoints: Callable[[str, list[dict[int, float]]], dict[str, Any]],
+        stop_motion: Callable[[str], dict[str, Any]],
+        emergency_stop: Callable[[str], dict[str, Any]],
+        release_references: Callable[[str], dict[str, Any]],
+        motion_snapshot: Callable[[], dict[str, Any]],
+        command_trace: Callable[[int, int, int], dict[str, Any]],
+        speed_trace: Callable[[int, int, int], dict[str, Any]],
+        encoder_trace: Callable[[int, int, int], dict[str, Any]],
+        imu_capture: Callable[[str, str, str, dict[str, Any]], dict[str, Any]],
+    ) -> None:
+        self.experiment_root = Path(experiment_root)
+        self.preflight = preflight
+        self.monitor = monitor
+        self.set_active = set_active
+        self.capture_reference = capture_reference
+        self.set_velocity_caps = set_velocity_caps
+        self.set_update_rate = set_update_rate
+        self.move_target = move_target
+        self.move_waypoints = move_waypoints
+        self.stop_motion = stop_motion
+        self.emergency_stop = emergency_stop
+        self.release_references = release_references
+        self.motion_snapshot = motion_snapshot
+        self.command_trace = command_trace
+        self.speed_trace = speed_trace
+        self.encoder_trace = encoder_trace
+        self.imu_capture = imu_capture
+
+        self._lock = threading.RLock()
+        self._events_lock = threading.RLock()
+        self._state = "idle"
+        self._session_id: str | None = None
+        self._session_dir: Path | None = None
+        self._seed: int | None = None
+        self._started_utc: str | None = None
+        self._current: dict[str, Any] | None = None
+        self._groups_finished = 0
+        self._groups_planned = 0
+        self._last_group_result: dict[str, Any] | None = None
+        self._error: str | None = None
+        self._selected_update_rate_hz: int | None = None
+        self._control_owner_retained = False
+        self._cancel = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._events: Any | None = None
+        self._trace_cursors: dict[tuple[int, str], int] = {}
+        self._trace_drops: dict[tuple[int, str], int] = {}
+        self._active_capture: tuple[str, dict[str, Any], Path, dict[str, Any]] | None = None
+        self._current_move_index: int | None = None
+
+    def snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "state": self._state,
+                "session_id": self._session_id,
+                "seed": self._seed,
+                "planned_groups": self._groups_planned,
+                "finished_groups": self._groups_finished,
+                "current_group": None if self._current is None else dict(self._current),
+                "last_group_result": None if self._last_group_result is None else dict(self._last_group_result),
+                "selected_update_rate_hz": self._selected_update_rate_hz,
+                "error": self._error,
+                "session_path": str(self._session_dir) if self._session_dir else None,
+                "control_owner_retained": self._control_owner_retained,
+                "physical_power_controlled_by_experiment": False,
+                "video_recording": False,
+            }
+
+    def start(self, seed: int = 20260930) -> dict[str, Any]:
+        if isinstance(seed, bool) or not isinstance(seed, int) or not 0 <= seed <= 2**31 - 1:
+            raise ValueError("seed must be an integer from 0 to 2^31-1")
+        with self._lock:
+            if self._state in {
+                "preflight",
+                "qualifying_update_rate",
+                "running",
+                "cancelling",
+                "finalizing",
+            }:
+                raise SweepRuntimeError("a motion speed-ladder session is already active")
+            if self._control_owner_retained:
+                raise SweepRuntimeError(
+                    "a previous session retained the motion owner after an unconfirmed stop; recover it before restarting"
+                )
+            self.experiment_root.mkdir(parents=True, exist_ok=True)
+            if shutil.disk_usage(self.experiment_root).free < MIN_FREE_BYTES:
+                raise SweepRuntimeError("less than 1 GiB is free in the experiment data volume")
+            session_id = str(uuid.uuid4())
+            stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+            session_dir = self.experiment_root / f"motion-speed-ladder-{stamp}-{session_id}"
+            session_dir.mkdir(mode=0o700, parents=False, exist_ok=False)
+            self._session_id = session_id
+            self._session_dir = session_dir
+            self._seed = seed
+            self._started_utc = _utc_now()
+            self._current = None
+            self._groups_finished = 0
+            self._last_group_result = None
+            self._groups_planned = len(UPDATE_RATE_CANDIDATES_HZ) + 2 * len(SPEED_CAP_LADDER_DPS) + 1
+            self._selected_update_rate_hz = None
+            self._control_owner_retained = False
+            self._error = None
+            self._cancel = threading.Event()
+            self._trace_cursors.clear()
+            self._trace_drops.clear()
+            _write_new_json(session_dir / "session.json", {
+                "schema": "pan-tilt-gimbal.motion-speed-ladder.session.v1",
+                "session_id": session_id,
+                "seed": seed,
+                "created_at_utc": self._started_utc,
+                "state": "preflight",
+                "speed_caps_degrees_per_second": list(SPEED_CAP_LADDER_DPS),
+                "update_rate_candidates_hz": list(UPDATE_RATE_CANDIDATES_HZ),
+                "single_point_targets_per_axis_and_cap": SINGLE_POINT_TARGET_COUNT,
+                "continuous_waypoint_count": CONTINUOUS_WAYPOINT_COUNT,
+                "dual_axis_sync_cap_degrees_per_second": SPEED_CAP_LADDER_DPS[-1],
+                "video_recording": False,
+            })
+            self._events = (session_dir / "events.jsonl").open("x", encoding="utf-8", buffering=1)
+            self._append_event("session_created", {"seed": seed, "planned_groups": self._groups_planned})
+            self._state = "preflight"
+            owner_acquired = False
+            try:
+                self.set_active(session_id)
+                owner_acquired = True
+                self._thread = threading.Thread(
+                    target=self._run_session,
+                    name="gimbal-motion-speed-ladder",
+                    daemon=True,
+                )
+                self._thread.start()
+            except BaseException as exc:
+                failure = f"{type(exc).__name__}: {exc}"
+                safe_to_release_owner = True
+                if owner_acquired:
+                    try:
+                        self.set_active(None)
+                    except Exception as cleanup_exc:  # noqa: BLE001
+                        safe_to_release_owner = False
+                        failure = self._append_failure(
+                            failure,
+                            f"motion owner release failed: {type(cleanup_exc).__name__}: {cleanup_exc}",
+                        )
+                try:
+                    self._append_event("session_start_failed", {"error": failure})
+                except OSError as cleanup_exc:
+                    failure = self._append_failure(failure, f"failure event could not be written: {cleanup_exc}")
+                try:
+                    self._close_events()
+                except (OSError, ValueError) as cleanup_exc:
+                    failure = self._append_failure(failure, f"event archive close failed: {cleanup_exc}")
+                try:
+                    self._finalize_archive(session_dir, "failed", time.monotonic(), failure)
+                except Exception as cleanup_exc:  # noqa: BLE001
+                    failure = self._append_failure(
+                        failure,
+                        f"archive finalization failed: {type(cleanup_exc).__name__}: {cleanup_exc}",
+                    )
+                self._state = "failed"
+                self._error = failure
+                self._current = None
+                self._control_owner_retained = not safe_to_release_owner
+                raise
+            return self.snapshot()
+
+    def cancel(self) -> dict[str, Any]:
+        with self._lock:
+            if self._state not in {"preflight", "qualifying_update_rate", "running"}:
+                return self.snapshot()
+            self._cancel.set()
+            self._state = "cancelling"
+            try:
+                self._append_event("cancel_requested", {})
+            except (OSError, ValueError):
+                # Cancellation must still reach the motion loop if the event
+                # volume has a write failure.
+                pass
+            return self.snapshot()
+
+    def close(self, timeout: float = 5.0) -> None:
+        self.cancel()
+        thread = self._thread
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=timeout)
+
+    def find_session_dir(self, session_id: str) -> Path:
+        try:
+            canonical_id = str(uuid.UUID(session_id))
+        except (ValueError, TypeError, AttributeError) as exc:
+            raise ValueError("session_id must be a UUID") from exc
+        if canonical_id != session_id:
+            raise ValueError("session_id must be a canonical UUID")
+        matches = list(self.experiment_root.glob(f"motion-speed-ladder-*-{canonical_id}"))
+        if len(matches) != 1 or matches[0].is_symlink():
+            raise FileNotFoundError("motion speed-ladder session was not found")
+        resolved_root = self.experiment_root.resolve(strict=True)
+        resolved = matches[0].resolve(strict=True)
+        if resolved.parent != resolved_root or not resolved.is_dir():
+            raise FileNotFoundError("motion speed-ladder session path is unsafe")
+        return resolved
+
+    def read_manifest(self, session_id: str | None = None) -> dict[str, Any]:
+        selected_id = session_id or self.snapshot().get("session_id")
+        if not isinstance(selected_id, str):
+            raise FileNotFoundError("no motion speed-ladder session is available")
+        directory = self.find_session_dir(selected_id)
+        manifest_path = directory / "manifest.json"
+        if not manifest_path.is_file() or manifest_path.is_symlink():
+            raise FileNotFoundError("session manifest is not finalized yet")
+        return json.loads(manifest_path.read_text(encoding="utf-8"))
+
+    def artifact_path(self, session_id: str, relative_path: str) -> Path:
+        if not isinstance(relative_path, str) or not relative_path or "\\" in relative_path:
+            raise ValueError("artifact path must be a non-empty relative POSIX path")
+        rel = PurePosixPath(relative_path)
+        if rel.is_absolute() or any(part in {"", ".", ".."} for part in rel.parts):
+            raise ValueError("artifact path must stay within its session")
+        directory = self.find_session_dir(session_id)
+        manifest_path = directory / "manifest.json"
+        if not manifest_path.is_file() or manifest_path.is_symlink():
+            raise FileNotFoundError("session manifest is not finalized yet")
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        allowed = {
+            item.get("path")
+            for item in manifest.get("files", [])
+            if isinstance(item, dict)
+        }
+        if relative_path not in allowed and relative_path not in {
+            "manifest.json",
+            "manifest.sha256",
+            "SHA256SUMS",
+        }:
+            raise FileNotFoundError("artifact is not listed in the session manifest")
+        candidate = directory.joinpath(*rel.parts)
+        try:
+            info = candidate.lstat()
+        except OSError as exc:
+            raise FileNotFoundError("session artifact is not a regular file") from exc
+        if candidate.is_symlink() or not stat.S_ISREG(info.st_mode):
+            raise FileNotFoundError("session artifact is not a regular file")
+        if info.st_nlink != 1:
+            raise FileNotFoundError("hard-linked session artifacts are not allowed")
+        resolved = candidate.resolve(strict=True)
+        if resolved.parent != directory and directory not in resolved.parents:
+            raise FileNotFoundError("artifact path escaped its session")
+        return resolved
+
+    def _append_event(self, event: str, details: dict[str, Any]) -> None:
+        with self._events_lock:
+            if self._events is None:
+                return
+            self._events.write(json.dumps({
+                "timestamp_utc": _utc_now(),
+                "monotonic": round(time.monotonic(), 6),
+                "event": event,
+                "details": details,
+            }, ensure_ascii=False, sort_keys=True, allow_nan=False) + "\n")
+            self._events.flush()
+
+    def _run_session(self) -> None:
+        session_id = self._session_id
+        session_dir = self._session_dir
+        seed = self._seed
+        assert session_id and session_dir is not None and seed is not None
+        start_monotonic = time.monotonic()
+        final_state = "failed"
+        failure: str | None = None
+        initial_rate = 100
+        references_captured = False
+        safe_to_release_owner = True
+        try:
+            state = self.preflight()
+            self._validate_preflight(state)
+            before_motion = self.motion_snapshot()
+            initial_rate = int(before_motion["requested_update_rate_hz"])
+            captured = {}
+            for node_id in (1, 2):
+                if self._cancel.is_set():
+                    raise SweepRuntimeError("cancelled before position references were captured")
+                result = self.capture_reference(session_id, node_id)
+                if result.get("status") != "ok":
+                    raise SweepRuntimeError(f"axis {node_id} reference capture failed: {result}")
+                captured[node_id] = result.get("motion", result)
+                references_captured = True
+            bounds = self._motion_bounds(captured)
+            plans = self._build_targets(seed, bounds)
+            _write_new_json(session_dir / "plan.json", {
+                "schema": "pan-tilt-gimbal.motion-speed-ladder.plan.v1",
+                "session_id": session_id,
+                "seed": seed,
+                "created_at_utc": _utc_now(),
+                "bounds_degrees": {str(axis): list(bounds[axis]) for axis in (1, 2)},
+                "targets_by_axis": {str(axis): plans[axis]["targets"] for axis in (1, 2)},
+                "continuous_waypoints_by_axis": {
+                    str(axis): plans[axis]["waypoints"] for axis in (1, 2)
+                },
+                "synchronized_waypoints": plans["synchronized_waypoints"],
+            })
+            self._initialize_trace_cursors()
+            self.set_velocity_caps(session_id, {1: 15.0, 2: 15.0})
+            self._set_state("qualifying_update_rate")
+            rate_results = []
+            rate_passes = []
+            for rate in UPDATE_RATE_CANDIDATES_HZ:
+                if self._cancel.is_set():
+                    raise SweepRuntimeError("cancelled during update-rate qualification")
+                self._check_runtime_interlocks()
+                self.set_update_rate(session_id, rate)
+                group = self._run_group(
+                    group_id=f"update-rate-{rate}hz",
+                    label=f"{rate} Hz update-rate qualification",
+                    run_dir=session_dir / "groups" / f"update-rate-{rate}hz",
+                    moves=[
+                        ("target", 1, UPDATE_RATE_BENCHMARK_EXCURSION_DEGREES),
+                        ("target", 1, 0.0),
+                        ("target", 2, UPDATE_RATE_BENCHMARK_EXCURSION_DEGREES),
+                        ("target", 2, 0.0),
+                    ],
+                    rate_hz=rate,
+                    extra={"stage": "update_rate_qualification"},
+                )
+                verdict = self._rate_verdict(group, rate)
+                group["rate_verdict"] = verdict
+                _write_new_json(group["run_dir"] / "summary.json", self._summary_for_archive(group))
+                rate_results.append({"requested_rate_hz": rate, **verdict})
+                if verdict["passed"]:
+                    rate_passes.append(rate)
+                self._group_finished(group)
+            if not rate_passes:
+                raise SweepRuntimeError("none of the 100/200/500 Hz rates met the timing and command-delivery gates")
+            selected_rate = max(rate_passes)
+            with self._lock:
+                self._selected_update_rate_hz = selected_rate
+            self.set_update_rate(session_id, selected_rate)
+            self._append_event("update_rate_selected", {
+                "selected_rate_hz": selected_rate,
+                "results": rate_results,
+            })
+
+            self._set_state("running")
+            self._check_runtime_interlocks()
+            self.set_velocity_caps(session_id, {1: 15.0, 2: 15.0})
+            for cap in SPEED_CAP_LADDER_DPS:
+                if self._cancel.is_set():
+                    raise SweepRuntimeError("cancelled before the next speed-cap rung")
+                self._check_runtime_interlocks()
+                self.set_velocity_caps(session_id, {1: float(cap), 2: float(cap)})
+                for axis in (1, 2):
+                    group_id = f"axis-{axis}-{cap}dps"
+                    values = plans[axis]["targets"]
+                    moves: list[tuple[str, int, Any]] = []
+                    for target in values:
+                        moves.extend((("target", axis, target), ("target", axis, 0.0)))
+                    moves.append(("waypoints", axis, plans[axis]["waypoints"]))
+                    group = self._run_group(
+                        group_id=group_id,
+                        label=f"{'Pan' if axis == 1 else 'Tilt'} at {cap} degrees/second cap",
+                        run_dir=session_dir / "groups" / group_id,
+                        moves=moves,
+                        rate_hz=selected_rate,
+                        extra={
+                            "stage": "speed_cap_ladder",
+                            "axis": axis,
+                            "velocity_cap_dps": cap,
+                            "random_target_count": len(values),
+                            "continuous_waypoint_count": CONTINUOUS_WAYPOINT_COUNT,
+                        },
+                    )
+                    group["rate_verdict"] = self._rate_verdict(group, selected_rate)
+                    _write_new_json(group["run_dir"] / "summary.json", self._summary_for_archive(group))
+                    self._group_finished(group)
+                    if not group["rate_verdict"]["passed"]:
+                        raise SweepRuntimeError(
+                            f"timing/data gate failed at axis {axis}, {cap} degrees/second; no higher rung was started"
+                        )
+
+            cap = SPEED_CAP_LADDER_DPS[-1]
+            self._check_runtime_interlocks()
+            self.set_velocity_caps(session_id, {1: float(cap), 2: float(cap)})
+            sync_group = self._run_group(
+                group_id="dual-axis-960dps",
+                label="dual-axis synchronized route at 960 degrees/second cap",
+                run_dir=session_dir / "groups" / "dual-axis-960dps",
+                moves=[("waypoints", 0, plans["synchronized_waypoints"])],
+                rate_hz=selected_rate,
+                extra={
+                    "stage": "dual_axis_sync",
+                    "velocity_cap_dps": cap,
+                    "waypoint_count": CONTINUOUS_WAYPOINT_COUNT,
+                },
+            )
+            sync_group["rate_verdict"] = self._rate_verdict(sync_group, selected_rate)
+            _write_new_json(sync_group["run_dir"] / "summary.json", self._summary_for_archive(sync_group))
+            self._group_finished(sync_group)
+            if not sync_group["rate_verdict"]["passed"]:
+                raise SweepRuntimeError("dual-axis 960 degree/second data gate failed")
+            final_state = "completed"
+        except _Cancelled:
+            final_state = "cancelled"
+        except Exception as exc:  # noqa: BLE001
+            failure = f"{type(exc).__name__}: {exc}"
+            final_state = "cancelled" if self._cancel.is_set() else "failed"
+            self._append_event("session_failed_or_cancelled", {"state": final_state, "error": failure})
+        finally:
+            with self._lock:
+                self._state = "finalizing"
+            try:
+                self._append_event("state_changed", {"state": "finalizing"})
+            except (OSError, ValueError) as exc:
+                failure = self._append_failure(
+                    failure,
+                    f"finalizing event could not be written: {type(exc).__name__}: {exc}",
+                )
+                final_state = "failed"
+            try:
+                if self._any_motion_active():
+                    stopped = self._stop_and_wait(session_id)
+                    if not stopped:
+                        emergency = self.emergency_stop(session_id)
+                        self._append_event("emergency_stop_after_motion_timeout", emergency)
+                        safe_to_release_owner = emergency.get("all_axes_stopped") is True
+                if references_captured:
+                    if safe_to_release_owner:
+                        self.set_update_rate(session_id, initial_rate)
+                        release_result = self.release_references(session_id)
+                        if release_result.get("released") is not True:
+                            safe_to_release_owner = False
+                            failure = self._append_failure(
+                                failure,
+                                f"planned-position references could not be released: {release_result}",
+                            )
+                    else:
+                        failure = self._append_failure(failure, "control owner retained because stop could not be confirmed")
+                        with self._lock:
+                            self._control_owner_retained = True
+                if safe_to_release_owner:
+                    self.set_active(None)
+            except Exception as exc:  # noqa: BLE001
+                safe_to_release_owner = False
+                failure = self._append_failure(failure, f"safe cleanup failed: {type(exc).__name__}: {exc}")
+                with self._lock:
+                    self._control_owner_retained = True
+                self._append_event("session_cleanup_failed", {"error": failure})
+            self._close_active_capture()
+            try:
+                self._close_events()
+            except (OSError, ValueError) as exc:
+                failure = self._append_failure(
+                    failure,
+                    f"event archive could not be flushed: {type(exc).__name__}: {exc}",
+                )
+                final_state = "failed"
+            if failure and final_state == "completed":
+                final_state = "failed"
+            if not safe_to_release_owner:
+                final_state = "failed"
+            try:
+                self._finalize_archive(session_dir, final_state, start_monotonic, failure)
+            except Exception as exc:  # noqa: BLE001
+                failure = self._append_failure(failure, f"archive finalization failed: {type(exc).__name__}: {exc}")
+                final_state = "failed"
+            with self._lock:
+                self._state = final_state
+                self._error = failure if final_state == "failed" else None
+                self._current = None
+
+    @staticmethod
+    def _validate_preflight(state: dict[str, Any]) -> None:
+        if state.get("ready") is not True:
+            raise SweepRuntimeError(f"motion speed-ladder preflight failed: {state}")
+
+    def _check_runtime_interlocks(self) -> None:
+        session_id = self._session_id
+        if not session_id:
+            raise SweepRuntimeError("motion speed-ladder session identity is unavailable")
+        state = self.monitor(session_id)
+        if not isinstance(state, dict) or state.get("ready") is not True:
+            raise SweepRuntimeError(f"motion speed-ladder runtime interlock failed: {state}")
+        self._append_event("runtime_interlock_check", state)
+
+    @staticmethod
+    def _motion_bounds(captured: dict[int, dict[str, Any]]) -> dict[int, tuple[float, float]]:
+        bounds = {}
+        for axis, radius in RESEARCH_EXCURSION_DEGREES.items():
+            motion = captured[axis]
+            range_info = motion.get("position_range_degrees")
+            if not isinstance(range_info, dict):
+                raise SweepRuntimeError(f"axis {axis} has no captured soft range")
+            minimum = max(-radius, float(range_info.get("minimum", -radius)))
+            maximum = min(radius, float(range_info.get("maximum", radius)))
+            if not minimum < 0 < maximum:
+                raise SweepRuntimeError(f"axis {axis} safe range does not include the captured reference: {minimum}..{maximum}")
+            bounds[axis] = (minimum, maximum)
+        return bounds
+
+    @staticmethod
+    def _build_targets(seed: int, bounds: dict[int, tuple[float, float]]) -> dict[Any, Any]:
+        plans: dict[Any, Any] = {}
+        for axis in (1, 2):
+            rng = random.Random(seed + axis * 104729)
+            low, high = bounds[axis]
+            targets = [round(rng.uniform(low, high), 3) for _ in range(SINGLE_POINT_TARGET_COUNT)]
+            waypoints = [
+                {1: value if axis == 1 else 0.0, 2: value if axis == 2 else 0.0}
+                for value in (round(rng.uniform(low, high), 3) for _ in range(CONTINUOUS_WAYPOINT_COUNT))
+            ]
+            waypoints.append({1: 0.0, 2: 0.0})
+            plans[axis] = {"targets": targets, "waypoints": waypoints}
+        rng = random.Random(seed ^ 0x5A17C0DE)
+        synchronized = [
+            {
+                1: round(rng.uniform(*bounds[1]), 3),
+                2: round(rng.uniform(*bounds[2]), 3),
+            }
+            for _ in range(CONTINUOUS_WAYPOINT_COUNT)
+        ]
+        synchronized.append({1: 0.0, 2: 0.0})
+        plans["synchronized_waypoints"] = synchronized
+        return plans
+
+    def _initialize_trace_cursors(self) -> None:
+        for axis in (1, 2):
+            state = self.motion_snapshot()["axes"][str(axis)]
+            for kind, key in (
+                ("command", "trace_sequence"),
+                ("speed", "observed_speed_sequence"),
+                ("encoder", "encoder_feedback_sequence"),
+            ):
+                token = (axis, kind)
+                self._trace_cursors[token] = int(state.get(key, 0))
+                self._trace_drops[token] = 0
+
+    def _run_group(
+        self,
+        *,
+        group_id: str,
+        label: str,
+        run_dir: Path,
+        moves: list[tuple[str, int, Any]],
+        rate_hz: int,
+        extra: dict[str, Any],
+    ) -> dict[str, Any]:
+        if self._cancel.is_set():
+            raise _Cancelled()
+        run_dir.mkdir(mode=0o700, parents=True, exist_ok=False)
+        with self._lock:
+            self._current = {"group_id": group_id, "label": label, "state": "running", **extra}
+        group_started_utc = datetime.now(timezone.utc)
+        group_started_monotonic = time.monotonic()
+        capture_run_id = str(uuid.uuid4())
+        capture_metadata = {
+            "kind": "planned-position-motion-speed-ladder",
+            "session_id": self._session_id,
+            "group_id": group_id,
+            "label": label,
+            "requested_update_rate_hz": rate_hz,
+            **extra,
+        }
+        capture_started = False
+        capture_start: dict[str, Any] | None = None
+        command_sink = _JsonlSink(run_dir / "commands.jsonl")
+        speed_sink = _JsonlSink(run_dir / "drive-speed-readbacks.jsonl")
+        encoder_sink = _JsonlSink(run_dir / "encoder-readbacks.jsonl")
+        move_results: list[dict[str, Any]] = []
+        run_error: str | None = None
+        counter_baseline = self.motion_snapshot()["axes"]
+        try:
+            capture_start = self.imu_capture("start", capture_run_id, self._session_id or "", capture_metadata)
+            capture_started = capture_start.get("state") == "capturing"
+            if capture_started:
+                with self._lock:
+                    self._active_capture = (capture_run_id, capture_metadata, run_dir, capture_start)
+            if (
+                not capture_started
+                or capture_start.get("run_id") != capture_run_id
+                or not isinstance(capture_start.get("path"), str)
+                or not capture_start["path"]
+            ):
+                raise SweepRuntimeError(f"IMU capture start was not confirmed: {capture_start}")
+            self._append_event("group_started", {"group_id": group_id, "run_dir": str(run_dir), **extra})
+            for index, (kind, axis, target) in enumerate(moves, start=1):
+                if self._cancel.is_set():
+                    raise _Cancelled()
+                self._check_runtime_interlocks()
+                self._current_move_index = index
+                before = time.monotonic()
+                if kind == "target":
+                    result = self.move_target(self._session_id or "", axis, float(target))
+                    moving_axes = (axis,)
+                    move_data = {"axis": axis, "target_degrees": float(target)}
+                elif kind == "waypoints":
+                    points = target
+                    result = self.move_waypoints(self._session_id or "", points)
+                    moving_axes = (1, 2)
+                    move_data = {"waypoints": points}
+                else:
+                    raise SweepRuntimeError(f"unknown experiment move kind: {kind}")
+                if result.get("status") not in {"accepted", "ok"}:
+                    raise SweepRuntimeError(f"move {index} was rejected: {result}")
+                path = result.get("path") or result.get("motion", {}).get("coordinated_path")
+                move_row = {
+                    "move_index": index,
+                    "kind": kind,
+                    "started_at_utc": self._monotonic_to_utc(before, group_started_utc, group_started_monotonic),
+                    "started_monotonic": round(before, 6),
+                    **move_data,
+                    "planner": path,
+                }
+                self._wait_for_settled(moving_axes, command_sink, speed_sink, encoder_sink, group_started_utc, group_started_monotonic)
+                move_row["ended_at_utc"] = _utc_now()
+                move_row["ended_monotonic"] = round(time.monotonic(), 6)
+                move_row["elapsed_seconds"] = round(time.monotonic() - before, 6)
+                move_results.append(move_row)
+                command_sink.write({"record_type": "move_complete", "group_id": group_id, **move_row})
+            self._collect_traces(command_sink, speed_sink, encoder_sink, group_id, group_started_utc, group_started_monotonic)
+        except BaseException as exc:
+            run_error = f"{type(exc).__name__}: {exc}"
+            self._append_event("group_failed_or_cancelled", {
+                "group_id": group_id,
+                "error": run_error,
+                "cancelled": isinstance(exc, _Cancelled),
+                "completed_moves": len(move_results),
+            })
+            if self._any_motion_active():
+                self._stop_and_wait(self._session_id or "")
+            self._collect_traces(command_sink, speed_sink, encoder_sink, group_id, group_started_utc, group_started_monotonic)
+            for sink in (command_sink, speed_sink, encoder_sink):
+                sink.close()
+            _write_new_json(run_dir / "summary.json", {
+                "schema": "pan-tilt-gimbal.motion-speed-ladder.group.v1",
+                "group_id": group_id,
+                "label": label,
+                "state": "cancelled" if isinstance(exc, _Cancelled) else "failed",
+                "error": run_error,
+                "completed_moves": move_results,
+                "started_at_utc": group_started_utc.isoformat(timespec="milliseconds"),
+                "started_monotonic": round(group_started_monotonic, 6),
+                "partial_artifacts": ["commands.jsonl", "drive-speed-readbacks.jsonl", "encoder-readbacks.jsonl"],
+                **extra,
+            })
+            if isinstance(exc, _Cancelled):
+                raise
+            raise
+        finally:
+            for sink in (command_sink, speed_sink, encoder_sink):
+                sink.close()
+            if capture_started:
+                try:
+                    capture_end = self.imu_capture("stop", capture_run_id, self._session_id or "", capture_metadata)
+                    if (
+                        capture_end.get("state") != "complete"
+                        or capture_end.get("run_id") != capture_run_id
+                    ):
+                        raise SweepRuntimeError(f"IMU capture stop was not confirmed: {capture_end}")
+                    capture_path = Path(str(capture_start.get("path", ""))) if capture_start else Path()
+                    if not capture_path.is_file():
+                        raise SweepRuntimeError("IMU capture path is unavailable after the observer closed it")
+                    archive = _archive_capture(capture_path, run_dir / "imu.jsonl", capture_end)
+                    self._append_event("imu_capture_archived", {"group_id": group_id, **archive})
+                except Exception as exc:  # noqa: BLE001
+                    self._append_event("imu_capture_archive_failed", {
+                        "group_id": group_id,
+                        "error": f"{type(exc).__name__}: {exc}",
+                        "partial_group_error": run_error,
+                    })
+                    if run_error is None and not self._cancel.is_set():
+                        raise
+                finally:
+                    with self._lock:
+                        self._active_capture = None
+        metrics = self._group_metrics(run_dir, rate_hz, extra, counter_baseline)
+        return {
+            "group_id": group_id,
+            "label": label,
+            "run_dir": run_dir,
+            "started_at_utc": group_started_utc.isoformat(timespec="milliseconds"),
+            "started_monotonic": round(group_started_monotonic, 6),
+            "ended_at_utc": _utc_now(),
+            "ended_monotonic": round(time.monotonic(), 6),
+            "elapsed_seconds": round(time.monotonic() - group_started_monotonic, 6),
+            "moves": move_results,
+            "metrics": metrics,
+            "error": run_error,
+            **extra,
+        }
+
+    def _wait_for_settled(
+        self,
+        axes: Iterable[int],
+        command_sink: "_JsonlSink",
+        speed_sink: "_JsonlSink",
+        encoder_sink: "_JsonlSink",
+        wall_origin: datetime,
+        monotonic_origin: float,
+    ) -> None:
+        deadline = time.monotonic() + MOTION_SETTLE_TIMEOUT_SECONDS
+        next_health_check = 0.0
+        expected_axes = tuple(axes)
+        while time.monotonic() < deadline:
+            now = time.monotonic()
+            if now >= next_health_check:
+                self._check_runtime_interlocks()
+                next_health_check = now + HEALTH_MONITOR_INTERVAL_SECONDS
+            self._collect_traces(command_sink, speed_sink, encoder_sink, "", wall_origin, monotonic_origin)
+            if self._cancel.is_set():
+                raise _Cancelled()
+            snapshot = self.motion_snapshot()
+            states = {axis: snapshot["axes"][str(axis)]["state"] for axis in expected_axes}
+            if any(state == "fault" for state in states.values()):
+                raise SweepRuntimeError(f"planned move ended with a motion fault: {states}")
+            if all(state in {"ready", "settled"} for state in states.values()):
+                self._collect_traces(command_sink, speed_sink, encoder_sink, "", wall_origin, monotonic_origin)
+                return
+            if self._cancel.wait(TRACE_POLL_INTERVAL_SECONDS):
+                raise _Cancelled()
+        raise SweepRuntimeError(f"axis motion did not reach encoder-settled state within {MOTION_SETTLE_TIMEOUT_SECONDS:g}s")
+
+    def _collect_traces(
+        self,
+        command_sink: "_JsonlSink",
+        speed_sink: "_JsonlSink",
+        encoder_sink: "_JsonlSink",
+        group_id: str,
+        wall_origin: datetime,
+        monotonic_origin: float,
+    ) -> None:
+        readers = (
+            ("command", self.command_trace, command_sink),
+            ("speed", self.speed_trace, speed_sink),
+            ("encoder", self.encoder_trace, encoder_sink),
+        )
+        for axis in (1, 2):
+            for kind, reader, sink in readers:
+                token = (axis, kind)
+                cursor = self._trace_cursors.get(token, 0)
+                while True:
+                    result = reader(axis, cursor, 2048)
+                    oldest = result.get("first_available_sequence")
+                    if oldest is not None and cursor + 1 < int(oldest):
+                        raise SweepRuntimeError(
+                            f"{kind} evidence gap on axis {axis}: cursor {cursor}, oldest retained {oldest}"
+                        )
+                    dropped = int(result.get("dropped_samples", 0))
+                    samples = result.get("samples")
+                    if not isinstance(samples, list):
+                        raise SweepRuntimeError(f"{kind} trace endpoint returned invalid samples for axis {axis}")
+                    expected = cursor + 1
+                    for sample in samples:
+                        sequence = int(sample["sequence"])
+                        if sequence != expected:
+                            raise SweepRuntimeError(
+                                f"{kind} evidence sequence gap on axis {axis}: expected {expected}, got {sequence}"
+                            )
+                        monotonic = float(sample["monotonic"])
+                        sink.write({
+                            "group_id": group_id or None,
+                            "axis": axis,
+                            "move_index": self._current_move_index,
+                            "sequence": sequence,
+                            "timestamp_utc": self._monotonic_to_utc(monotonic, wall_origin, monotonic_origin),
+                            **sample,
+                        })
+                        cursor = sequence
+                        expected += 1
+                    self._trace_cursors[token] = cursor
+                    self._trace_drops[token] = dropped
+                    if cursor >= int(result.get("latest_sequence", cursor)) or not samples:
+                        break
+
+    @staticmethod
+    def _monotonic_to_utc(value: float, wall_origin: datetime, monotonic_origin: float) -> str:
+        return datetime.fromtimestamp(
+            wall_origin.timestamp() + value - monotonic_origin,
+            tz=timezone.utc,
+        ).isoformat(timespec="milliseconds")
+
+    def _group_metrics(
+        self,
+        run_dir: Path,
+        requested_rate_hz: int,
+        extra: dict[str, Any],
+        counter_baseline: dict[str, dict[str, Any]],
+    ) -> dict[str, Any]:
+        command_rows = _read_jsonl_objects(run_dir / "commands.jsonl")
+        speed_rows = _read_jsonl_objects(run_dir / "drive-speed-readbacks.jsonl")
+        encoder_rows = _read_jsonl_objects(run_dir / "encoder-readbacks.jsonl")
+        intervals = []
+        for axis in (1, 2):
+            intervals.extend(_command_intervals([
+                row for row in command_rows
+                if row.get("axis") == axis and row.get("sequence") is not None and row.get("hold") is not True
+            ]))
+        requested_period_ms = 1000.0 / requested_rate_hz
+        write_ms = [
+            float(row["can_write_duration_ms"])
+            for row in command_rows
+            if row.get("sequence") is not None and row.get("can_write_duration_ms") is not None
+        ]
+        axis_metrics = {}
+        motion = self.motion_snapshot()
+        for axis in (1, 2):
+            state = motion["axes"][str(axis)]
+            axis_commands = [
+                row for row in command_rows
+                if row.get("axis") == axis and row.get("sequence") is not None and row.get("hold") is not True
+            ]
+            axis_speeds = [row for row in speed_rows if row.get("axis") == axis]
+            axis_encoders = [row for row in encoder_rows if row.get("axis") == axis]
+            velocities = [abs(float(row["velocity_degrees_per_second"])) for row in axis_speeds]
+            axis_intervals = _command_intervals(axis_commands)
+            planned_peaks = [
+                abs(float(row["velocity_degrees_per_second"]))
+                for row in axis_commands
+                if row.get("velocity_degrees_per_second") is not None
+            ]
+            planned_accelerations = [
+                abs(float(row["planned_acceleration_degrees_per_second_squared"]))
+                for row in axis_commands
+                if row.get("planned_acceleration_degrees_per_second_squared") is not None
+            ]
+            planned_jerks = [
+                abs(float(row["planned_jerk_degrees_per_second_cubed"]))
+                for row in axis_commands
+                if row.get("planned_jerk_degrees_per_second_cubed") is not None
+            ]
+            baseline = counter_baseline[str(axis)]
+            due_delta = max(0, int(state.get("due_tick_count", 0)) - int(baseline.get("due_tick_count", 0)))
+            writes_delta = max(
+                0,
+                int(state.get("successful_f5_write_count", 0))
+                - int(baseline.get("successful_f5_write_count", 0)),
+            )
+            missed_delta = max(
+                0,
+                int(state.get("missed_deadline_count", 0))
+                - int(baseline.get("missed_deadline_count", 0)),
+            )
+            write_errors_delta = max(
+                0,
+                int(state.get("f5_write_error_count", 0))
+                - int(baseline.get("f5_write_error_count", 0)),
+            )
+            axis_metrics[str(axis)] = {
+                "f5_command_count": len(axis_commands),
+                "drive_speed_readback_count": len(axis_speeds),
+                "encoder_settling_readback_count": len(axis_encoders),
+                "measured_update_rate_hz": self._rate_hz(axis_commands),
+                "update_interval_ms": _distribution(axis_intervals),
+                "planned_peak_velocity_dps": max(planned_peaks, default=0.0),
+                "planned_peak_acceleration_dps2": max(planned_accelerations, default=0.0),
+                "planned_peak_jerk_dps3": max(planned_jerks, default=0.0),
+                "velocity_cap_dps": extra.get("velocity_cap_dps"),
+                "velocity_cap_reached": (
+                    None
+                    if extra.get("velocity_cap_dps") is None
+                    else max(planned_peaks, default=0.0) >= 0.9 * float(extra["velocity_cap_dps"])
+                ),
+                "drive_readback_peak_velocity_dps": max(velocities, default=0.0),
+                "encoder_endpoint_error_degrees": max(
+                    (abs(float(row["tracking_error_degrees"])) for row in axis_encoders),
+                    default=None,
+                ),
+                "due_tick_count": due_delta,
+                "successful_f5_write_count": writes_delta,
+                "command_loss_ratio": None if due_delta == 0 else max(0.0, due_delta - writes_delta) / due_delta,
+                "deadline_miss_ratio": None if due_delta == 0 else missed_delta / due_delta,
+                "f5_write_error_count": write_errors_delta,
+                "busy_tick_count": max(
+                    0,
+                    int(state.get("busy_tick_count", 0)) - int(baseline.get("busy_tick_count", 0)),
+                ),
+                "missed_deadline_count": missed_delta,
+            }
+        return {
+            "requested_update_rate_hz": requested_rate_hz,
+            "requested_period_ms": requested_period_ms,
+            "f5_command_count": len(command_rows),
+            "drive_speed_readback_count": len(speed_rows),
+            "encoder_settling_readback_count": len(encoder_rows),
+            "update_interval_ms": _distribution(intervals),
+            "can_write_duration_ms": _distribution(write_ms),
+            "measured_update_rate_hz": min(
+                (
+                    axis_metrics[str(axis)]["measured_update_rate_hz"]
+                    for axis in (1, 2)
+                    if axis_metrics[str(axis)]["measured_update_rate_hz"] is not None
+                ),
+                default=None,
+            ),
+            "axes": axis_metrics,
+            "video_recording": False,
+            **extra,
+        }
+
+    @staticmethod
+    def _rate_hz(rows: list[dict[str, Any]]) -> float | None:
+        rates = []
+        grouped: dict[Any, list[float]] = {}
+        for row in rows:
+            if row.get("monotonic") is None or row.get("sequence") is None or row.get("hold") is True:
+                continue
+            grouped.setdefault(row.get("move_index"), []).append(float(row["monotonic"]))
+        for times in grouped.values():
+            ordered = sorted(times)
+            if len(ordered) >= 2 and ordered[-1] > ordered[0]:
+                rates.append((len(ordered) - 1) / (ordered[-1] - ordered[0]))
+        return statistics.fmean(rates) if rates else None
+
+    @staticmethod
+    def _rate_verdict(group: dict[str, Any], rate_hz: int) -> dict[str, Any]:
+        metrics = group["metrics"]
+        period_ms = 1000.0 / rate_hz
+        checked_axes = (int(group["axis"]),) if group.get("axis") in (1, 2) else (1, 2)
+        checks = []
+        for axis in checked_axes:
+            data = metrics["axes"][str(axis)]
+            distribution = data["update_interval_ms"] or {}
+            measured = data["measured_update_rate_hz"]
+            checks.append({
+                "axis": axis,
+                "rate_at_least_90_percent": measured is not None and measured >= 0.9 * rate_hz,
+                "p95_interval_within_1_5_periods": distribution.get("p95") is not None and distribution["p95"] <= 1.5 * period_ms,
+                "command_loss_at_most_5_percent": data["command_loss_ratio"] is not None and data["command_loss_ratio"] <= 0.05,
+                "deadline_misses_at_most_1_percent": data["deadline_miss_ratio"] is not None and data["deadline_miss_ratio"] <= 0.01,
+                "no_f5_write_errors": data["f5_write_error_count"] == 0,
+                "encoder_settled": data["encoder_settling_readback_count"] >= 2 and data["encoder_endpoint_error_degrees"] is not None and data["encoder_endpoint_error_degrees"] <= 0.20,
+            })
+        return {"passed": all(all(value for key, value in check.items() if key != "axis") for check in checks), "checks_by_axis": checks}
+
+    @staticmethod
+    def _summary_for_archive(group: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "schema": "pan-tilt-gimbal.motion-speed-ladder.group.v1",
+            "group_id": group["group_id"],
+            "label": group["label"],
+            "started_at_utc": group["started_at_utc"],
+            "started_monotonic": group["started_monotonic"],
+            "ended_at_utc": group["ended_at_utc"],
+            "ended_monotonic": group["ended_monotonic"],
+            "elapsed_seconds": group["elapsed_seconds"],
+            "moves": group["moves"],
+            "metrics": group["metrics"],
+            "rate_verdict": group.get("rate_verdict"),
+            "error": group.get("error"),
+            **{key: value for key, value in group.items() if key not in {
+                "run_dir", "group_id", "label", "started_at_utc", "started_monotonic",
+                "ended_at_utc", "ended_monotonic", "elapsed_seconds", "moves", "metrics",
+                "rate_verdict", "error",
+            }},
+        }
+
+    def _group_finished(self, group: dict[str, Any]) -> None:
+        metrics = group["metrics"]
+        latest = {
+            "group_id": group["group_id"],
+            "label": group["label"],
+            "passed": group["rate_verdict"]["passed"],
+            "rate_verdict": group["rate_verdict"],
+            "metrics": metrics,
+            "velocity_cap_dps": group.get("velocity_cap_dps"),
+            "axis": group.get("axis"),
+        }
+        with self._lock:
+            self._groups_finished += 1
+            self._last_group_result = latest
+            self._current = {"group_id": group["group_id"], "state": "complete", "passed": latest["passed"]}
+        self._append_event("group_finished", {"group_id": group["group_id"], "result": latest})
+
+    def _set_state(self, state: str) -> None:
+        with self._lock:
+            self._state = state
+        self._append_event("state_changed", {"state": state})
+
+    def _any_motion_active(self) -> bool:
+        snapshot = self.motion_snapshot()
+        return any(
+            state.get("state") in {"moving", "stopping", "settling"}
+            for state in snapshot.get("axes", {}).values()
+        )
+
+    def _stop_and_wait(self, session_id: str) -> bool:
+        try:
+            self.stop_motion(session_id)
+        except Exception as exc:  # noqa: BLE001
+            self._append_event("smooth_stop_request_failed", {"error": f"{type(exc).__name__}: {exc}"})
+            return False
+        deadline = time.monotonic() + MOTION_SETTLE_TIMEOUT_SECONDS
+        while time.monotonic() < deadline:
+            states = [
+                state.get("state")
+                for state in self.motion_snapshot().get("axes", {}).values()
+                if state.get("reference_captured")
+            ]
+            if states and all(value in {"ready", "settled"} for value in states):
+                return True
+            if any(value == "fault" for value in states):
+                return False
+            time.sleep(TRACE_POLL_INTERVAL_SECONDS)
+        return False
+
+    def _close_active_capture(self) -> None:
+        active = self._active_capture
+        if active is None:
+            return
+        run_id, metadata, run_dir, capture_start = active
+        try:
+            end = self.imu_capture("stop", run_id, self._session_id or "", metadata)
+            if end.get("state") != "complete" or end.get("run_id") != run_id:
+                raise SweepRuntimeError(f"active IMU capture close was not confirmed: {end}")
+            start_path = run_dir / "imu.jsonl"
+            if not start_path.exists():
+                source = Path(str(capture_start.get("path", "")))
+                if source.is_file():
+                    _archive_capture(source, start_path, end)
+                else:
+                    raise SweepRuntimeError("active IMU capture source is unavailable")
+        except Exception as exc:  # noqa: BLE001
+            self._append_event("active_imu_capture_close_failed", {"error": f"{type(exc).__name__}: {exc}"})
+        finally:
+            self._active_capture = None
+
+    def _close_events(self) -> None:
+        with self._events_lock:
+            events = self._events
+            self._events = None
+            if events is not None:
+                try:
+                    events.flush()
+                    os.fsync(events.fileno())
+                finally:
+                    events.close()
+
+    def _finalize_archive(self, session_dir: Path, state: str, started_at: float, error: str | None) -> None:
+        files = []
+        for path in sorted(session_dir.rglob("*")):
+            if path.is_symlink():
+                raise SweepRuntimeError(f"symlink is not allowed in research archive: {path}")
+            if not path.is_file() or path.name in {"manifest.json", "SHA256SUMS", "manifest.sha256"}:
+                continue
+            files.append({
+                "path": path.relative_to(session_dir).as_posix(),
+                "bytes": path.stat().st_size,
+                "sha256": sha256_file(path),
+            })
+        sums = session_dir / "SHA256SUMS"
+        with sums.open("x", encoding="utf-8") as output:
+            for item in files:
+                output.write(f"{item['sha256']}  {item['path']}  {item['bytes']} bytes\n")
+            output.flush()
+            os.fsync(output.fileno())
+        manifest = {
+            "schema": "pan-tilt-gimbal.motion-speed-ladder.archive.v1",
+            "session_id": self._session_id,
+            "seed": self._seed,
+            "state": state,
+            "error": error,
+            "created_at_utc": self._started_utc,
+            "finalized_at_utc": _utc_now(),
+            "elapsed_seconds": round(time.monotonic() - started_at, 6),
+            "planned_groups": self._groups_planned,
+            "finished_groups": self._groups_finished,
+            "selected_update_rate_hz": self._selected_update_rate_hz,
+            "control_owner_retained": self._control_owner_retained,
+            "files": files,
+            "sha256sums_sha256": sha256_file(sums),
+        }
+        _write_new_json(session_dir / "manifest.json", manifest)
+        checksum = session_dir / "manifest.sha256"
+        with checksum.open("x", encoding="utf-8") as output:
+            output.write(f"{sha256_file(session_dir / 'manifest.json')}  manifest.json\n")
+            output.flush()
+            os.fsync(output.fileno())
+
+    @staticmethod
+    def _append_failure(current: str | None, message: str) -> str:
+        return f"{current}; {message}" if current else message
+
+
+class _Cancelled(Exception):
+    pass
+
+
+class _JsonlSink:
+    def __init__(self, path: Path) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        self._file = path.open("x", encoding="utf-8", buffering=1)
+
+    def write(self, row: dict[str, Any]) -> None:
+        self._file.write(json.dumps(row, ensure_ascii=False, sort_keys=True, allow_nan=False) + "\n")
+        self._file.flush()
+
+    def close(self) -> None:
+        if self._file.closed:
+            return
+        self._file.flush()
+        os.fsync(self._file.fileno())
+        self._file.close()
+
+
+def _read_jsonl_objects(path: Path) -> list[dict[str, Any]]:
+    rows = []
+    if not path.is_file():
+        return rows
+    with path.open("r", encoding="utf-8") as source:
+        for line_number, line in enumerate(source, start=1):
+            try:
+                value = json.loads(line)
+            except json.JSONDecodeError as exc:
+                raise SweepRuntimeError(f"invalid JSONL in {path.name} line {line_number}: {exc}") from exc
+            if isinstance(value, dict):
+                rows.append(value)
+            else:
+                raise SweepRuntimeError(f"non-object JSONL row in {path.name} line {line_number}")
+    return rows
+
+
+def _distribution(values: list[float]) -> dict[str, float | int] | None:
+    if not values:
+        return None
+    ordered = sorted(values)
+
+    def percentile(fraction: float) -> float:
+        index = min(len(ordered) - 1, max(0, math.ceil(fraction * len(ordered)) - 1))
+        return ordered[index]
+
+    return {
+        "count": len(ordered),
+        "min": round(ordered[0], 4),
+        "mean": round(statistics.fmean(ordered), 4),
+        "p50": round(percentile(0.50), 4),
+        "p95": round(percentile(0.95), 4),
+        "max": round(ordered[-1], 4),
+    }
+
+
+def _command_intervals(rows: list[dict[str, Any]]) -> list[float]:
+    by_move: dict[Any, list[float]] = {}
+    for row in rows:
+        if row.get("monotonic") is None:
+            continue
+        by_move.setdefault(row.get("move_index"), []).append(float(row["monotonic"]))
+    intervals = []
+    for times in by_move.values():
+        ordered = sorted(times)
+        intervals.extend(
+            (right - left) * 1000.0
+            for left, right in zip(ordered, ordered[1:])
+            if right > left
+        )
+    return intervals

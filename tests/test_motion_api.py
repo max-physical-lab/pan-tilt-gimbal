@@ -1,0 +1,280 @@
+from __future__ import annotations
+
+import threading
+import sys
+import json
+from types import SimpleNamespace
+from pathlib import Path
+from http.server import ThreadingHTTPServer
+from threading import Thread
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+
+from gimbal_control_api import ApiState, Handler, SweepRuntimeError, _parse_motion_waypoints
+from gimbalctl.motion_runtime import PlannedMotionRuntime
+
+
+def test_motion_waypoint_payload_requires_finite_pan_and_tilt_pairs() -> None:
+    assert _parse_motion_waypoints(
+        [{"pan_degrees": -10, "tilt_degrees": 45}, {"pan_degrees": 0.5, "tilt_degrees": -1.25}]
+    ) == [{1: -10.0, 2: 45.0}, {1: 0.5, 2: -1.25}]
+
+    for invalid in (
+        None,
+        [],
+        [True],
+        [{"pan_degrees": True, "tilt_degrees": 1}],
+        [{"pan_degrees": 1, "tilt_degrees": float("nan")}],
+        [{"pan_degrees": 10**10000, "tilt_degrees": 1}],
+        [{"pan_degrees": 1, "tilt_degrees": 2, "speed": 20}],
+    ):
+        with pytest.raises(ValueError):
+            _parse_motion_waypoints(invalid)
+    with pytest.raises(ValueError, match="1 to 64"):
+        _parse_motion_waypoints(
+            [{"pan_degrees": index, "tilt_degrees": index} for index in range(65)]
+        )
+
+
+def bare_api() -> ApiState:
+    api = object.__new__(ApiState)
+    api._motor_command_gate = threading.RLock()
+    api._experiment_lock = threading.RLock()
+    api._experiment_session_id = None
+    api._experiment_motion_mode = None
+    api._speed_generation_lock = threading.Lock()
+    api._can_enabled_cache = {1: True, 2: True}
+    api.motion_runtime = PlannedMotionRuntime()
+    api.motor_power = SimpleNamespace(read=lambda: SimpleNamespace(logical_on=True))
+    api.speed_claims = []
+    api.speed_leases = []
+    api._claim_speed = lambda node_id: api.speed_claims.append(node_id)
+    api._set_speed_lease = lambda node_id, value: api.speed_leases.append((node_id, value))
+    api._record_event = lambda *args, **kwargs: None
+    api.request_status_refresh = lambda: None
+    return api
+
+
+def test_api_starts_path_under_one_owner_and_clears_both_speed_leases() -> None:
+    api = bare_api()
+    for node_id in (1, 2):
+        api.motion_runtime.capture_reference(
+            node_id,
+            coordinate_counts=0,
+            speed_rpm=0,
+            minimum_angle_deg=-60,
+            maximum_angle_deg=60,
+            now=0.0,
+        )
+
+    result = api.set_planned_waypoints([{1: 10.0, 2: 20.0}])
+    assert result["status"] == "accepted"
+    assert api.speed_claims == [1, 2]
+    assert api.speed_leases == [(1, 0), (2, 0)]
+    assert api.motion_runtime.has_active_motion()
+
+
+def test_api_refuses_new_waypoint_path_while_another_experiment_owns_can() -> None:
+    api = bare_api()
+    api._experiment_session_id = "active-session"
+    result = api.set_planned_waypoints([{1: 10.0, 2: 20.0}])
+    assert result == {"status": "blocked", "reason": "a CAN experiment owns the control channel"}
+    assert not api.motion_runtime.has_active_motion()
+
+
+def test_api_selects_update_rate_without_changing_f6_speed_path() -> None:
+    api = bare_api()
+    result = api.set_planned_position_update_rate(200)
+    assert result["status"] == "ok"
+    assert result["requested_update_rate_hz"] == 200
+    assert result["applies_to"] == "planned-position F5 update loop only"
+
+
+@pytest.mark.parametrize(
+    ("path_state", "axis_states", "expected_stops", "expected_status"),
+    (
+        (
+            "complete",
+            {"1": {"state": "settled", "reference_captured": True},
+             "2": {"state": "moving", "reference_captured": True}},
+            [2],
+            None,
+        ),
+        (
+            "running",
+            {"1": {"state": "moving", "reference_captured": True},
+             "2": {"state": "moving", "reference_captured": True}},
+            [1],
+            None,
+        ),
+        (
+            "awaiting_encoder_settle",
+            {"1": {"state": "settling", "reference_captured": True},
+             "2": {"state": "settling", "reference_captured": True}},
+            [],
+            "already_at_endpoint_awaiting_encoder_settle",
+        ),
+    ),
+)
+def test_experiment_stop_uses_live_path_state_not_stale_path_summary(
+    path_state: str,
+    axis_states: dict[str, dict[str, object]],
+    expected_stops: list[int],
+    expected_status: str | None,
+) -> None:
+    api = bare_api()
+    api._experiment_session_id = "session"
+    api._experiment_motion_mode = "motion_speed_ladder"
+    api.motion_runtime = SimpleNamespace(
+        snapshot=lambda: {
+            "coordinated_path": {"state": path_state},
+            "axes": axis_states,
+        },
+        has_active_motion=lambda node_id: (
+            axis_states[str(node_id)]["state"] in {"moving", "stopping", "settling"}
+        ),
+    )
+    calls: list[int] = []
+    api.stop_planned_position = lambda node_id: calls.append(node_id) or {"node_id": node_id}
+
+    result = api._motion_speed_ladder_stop_motion("session")
+
+    assert calls == expected_stops
+    if expected_status is not None:
+        assert result["status"] == expected_status
+
+
+def test_motion_speed_ladder_runtime_monitor_rechecks_power_imu_and_system_health(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    api = bare_api()
+    api._experiment_session_id = "session"
+    api._experiment_motion_mode = "motion_speed_ladder"
+    api.system_health_snapshot = lambda: {
+        "age_seconds": 1.0,
+        "undervoltage_now": False,
+        "throttled_now": False,
+        "temperature_c": 50.0,
+    }
+    monkeypatch.setattr(
+        "gimbal_control_api._read_imu_observer_status",
+        lambda: {"fresh": True, "gyro_data_fresh": True, "accel_data_fresh": True},
+    )
+
+    assert api._motion_speed_ladder_monitor("session")["ready"] is True
+
+    api.system_health_snapshot = lambda: {
+        "age_seconds": 1.0,
+        "undervoltage_now": True,
+        "throttled_now": False,
+        "temperature_c": 50.0,
+    }
+    result = api._motion_speed_ladder_monitor("session")
+    assert result["ready"] is False
+    assert result["reason"] == "system_health_interlock_not_clear"
+
+
+class _QuietHandler(Handler):
+    def log_message(self, format: str, *args: object) -> None:
+        pass
+
+
+def _serve_api(state: object) -> tuple[ThreadingHTTPServer, Thread, str]:
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _QuietHandler)
+    server.state = state  # type: ignore[attr-defined]
+    thread = Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    return server, thread, f"http://127.0.0.1:{server.server_port}"
+
+
+def test_invalid_trace_query_returns_400_instead_of_service_unavailable() -> None:
+    state = SimpleNamespace(motion_runtime=PlannedMotionRuntime())
+    server, thread, base_url = _serve_api(state)
+    try:
+        with pytest.raises(HTTPError) as error:
+            urlopen(f"{base_url}/api/motion/position/speed-trace?axis=not-an-axis", timeout=2)
+        assert error.value.code == 400
+        payload = json.loads(error.value.read())
+        assert payload["error"] == "ValueError"
+        assert "invalid literal" in payload["message"]
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+
+def test_speed_ladder_session_api_starts_cancels_and_reports_status() -> None:
+    calls: list[tuple[str, object]] = []
+
+    class FakeRuntime:
+        fail_start = False
+        cancel_state = "cancelling"
+
+        def snapshot(self) -> dict[str, str]:
+            return {"state": "running"}
+
+        def start(self, seed: int) -> dict[str, object]:
+            if self.fail_start:
+                raise SweepRuntimeError("a motion speed-ladder session is already active")
+            calls.append(("start", seed))
+            return {"state": "preflight", "seed": seed}
+
+        def cancel(self) -> dict[str, str]:
+            calls.append(("cancel", None))
+            return {"state": self.cancel_state}
+
+    state = SimpleNamespace(
+        _motor_command_gate=threading.RLock(),
+        motion_speed_ladder_runtime=FakeRuntime(),
+    )
+    server, thread, base_url = _serve_api(state)
+    try:
+        request = Request(
+            f"{base_url}/api/experiment/motion-speed-ladder",
+            data=json.dumps({"action": "start", "seed": 123}).encode(),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urlopen(request, timeout=2) as response:
+            started = json.load(response)
+            assert response.status == 202
+        assert started["experiment"]["state"] == "preflight"
+        assert calls == [("start", 123)]
+
+        state.motion_speed_ladder_runtime.fail_start = True
+        with pytest.raises(HTTPError) as error:
+            urlopen(request, timeout=2)
+        assert error.value.code == 409
+        assert json.loads(error.value.read())["message"] == "a motion speed-ladder session is already active"
+
+        status_url = f"{base_url}/api/experiment/motion-speed-ladder/status"
+        with urlopen(status_url, timeout=2) as response:
+            assert json.load(response)["experiment"]["state"] == "running"
+
+        request = Request(
+            f"{base_url}/api/experiment/motion-speed-ladder",
+            data=json.dumps({"action": "cancel"}).encode(),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urlopen(request, timeout=2) as response:
+            cancelled = json.load(response)
+            assert response.status == 202
+        assert cancelled["experiment"]["state"] == "cancelling"
+        assert calls[-1] == ("cancel", None)
+
+        state.motion_speed_ladder_runtime.cancel_state = "finalizing"
+        with pytest.raises(HTTPError) as error:
+            urlopen(request, timeout=2)
+        assert error.value.code == 409
+        rejected = json.loads(error.value.read())
+        assert rejected["error"] == "session_not_cancellable"
+        assert rejected["experiment"]["state"] == "finalizing"
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)

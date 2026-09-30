@@ -9,6 +9,8 @@ allowed to consume its references.
 from __future__ import annotations
 
 import math
+from bisect import bisect_right
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 
@@ -252,6 +254,7 @@ class JerkLimitedAxisPlanner:
         self._intent_received_at: float | None = None
         self._expires_at: float | None = None
         self._segment: _Segment | None = None
+        self._profile_summary: dict[str, float | bool] | None = None
 
     def apply(self, intent: MotionIntent, *, received_at: float) -> None:
         if not math.isfinite(received_at):
@@ -279,6 +282,37 @@ class JerkLimitedAxisPlanner:
             else None
         )
         self._segment = segment
+        self._profile_summary = self._measure_profile(segment)
+
+    def profile_summary(self) -> dict[str, float | bool] | None:
+        """Return planned peaks for the active/latest segment, separate from telemetry."""
+
+        return None if self._profile_summary is None else dict(self._profile_summary)
+
+    def _measure_profile(
+        self, segment: _Segment | _SCurveSegment
+    ) -> dict[str, float | bool]:
+        peaks = [0.0, 0.0, 0.0]
+        if segment.duration > 0.0:
+            for sample_index in range(1001):
+                sample = segment.sample(segment.duration * sample_index / 1000)
+                if isinstance(segment, _SCurveSegment):
+                    values = (abs(sample[1]), abs(sample[2]), abs(sample[3]))
+                elif segment.state_kind == "velocity":
+                    # Velocity segments store the velocity profile in sample[0];
+                    # its derivatives are acceleration and jerk.
+                    values = (abs(sample[0]), abs(sample[1]), abs(sample[2]))
+                else:
+                    values = (abs(sample[1]), abs(sample[2]), abs(sample[3]))
+                peaks = [max(previous, value) for previous, value in zip(peaks, values)]
+        return {
+            "duration_seconds": segment.duration,
+            "peak_velocity_dps": peaks[0],
+            "peak_acceleration_dps2": peaks[1],
+            "peak_jerk_dps3": peaks[2],
+            "velocity_cap_dps": self.limits.max_velocity_dps,
+            "velocity_cap_reached": peaks[0] >= 0.9 * self.limits.max_velocity_dps,
+        }
 
     def step(self, dt_seconds: float, *, now: float) -> MotionReference:
         if not math.isfinite(dt_seconds) or dt_seconds <= 0:
@@ -503,6 +537,269 @@ class JerkLimitedAxisPlanner:
             self.velocity_dps = min(0.0, self.velocity_dps)
             self.acceleration_dps2 = min(0.0, self.acceleration_dps2)
             self.jerk_dps3 = min(0.0, self.jerk_dps3)
+
+
+class CoordinatedWaypointPlanner:
+    """Time-scale an interpolating two-axis path through exact waypoints.
+
+    Each axis uses a seventh-order polynomial between route points. Shared
+    waypoint derivatives make position, velocity, acceleration, and jerk
+    continuous across segments. A single time scale is then chosen from the
+    most restrictive axis velocity, acceleration, or jerk limit. This keeps
+    both axes on one clock while preserving their independent limits.
+
+    This is a fixed-path time-scaling planner: it minimizes duration for the
+    selected polynomial path shape; it does not optimize an acceleration
+    variance objective or claim that the selected geometric path is globally
+    time-optimal.
+    """
+
+    MAX_DESTINATIONS = 64
+    PROFILE_SAMPLES_PER_SEGMENT = 1000
+    TIME_SCALE_MARGIN = 1.002
+
+    def __init__(
+        self,
+        limits_by_axis: Mapping[int, AxisLimits],
+        start_position_by_axis: Mapping[int, float],
+        destinations: Sequence[Mapping[int, float]],
+    ) -> None:
+        if not limits_by_axis:
+            raise ValueError("at least one axis limit is required")
+        self.axes = tuple(sorted(limits_by_axis))
+        if set(start_position_by_axis) != set(self.axes):
+            raise ValueError("start positions must be provided for every planned axis")
+        if not isinstance(destinations, Sequence) or isinstance(destinations, (str, bytes)):
+            raise ValueError("destinations must be a sequence of waypoint maps")
+        if not 1 <= len(destinations) <= self.MAX_DESTINATIONS:
+            raise ValueError(f"destination count must be between 1 and {self.MAX_DESTINATIONS}")
+
+        self.limits_by_axis = dict(limits_by_axis)
+        points: list[dict[int, float]] = []
+        start: dict[int, float] = {}
+        for axis in self.axes:
+            value = self._finite_position(start_position_by_axis[axis], f"start axis {axis}")
+            self.limits_by_axis[axis].validate_angle(value)
+            start[axis] = value
+        points.append(start)
+
+        for index, destination in enumerate(destinations):
+            if not isinstance(destination, Mapping) or set(destination) != set(self.axes):
+                raise ValueError(f"waypoint {index + 1} must contain exactly the planned axes")
+            point = {}
+            for axis in self.axes:
+                value = self._finite_position(destination[axis], f"waypoint {index + 1} axis {axis}")
+                self.limits_by_axis[axis].validate_angle(value)
+                point[axis] = value
+            if all(abs(point[axis] - points[-1][axis]) <= 1e-12 for axis in self.axes):
+                raise ValueError(f"waypoint {index + 1} duplicates the previous position")
+            points.append(point)
+        self.points = tuple(points)
+
+        base_durations = []
+        for first, second in zip(self.points, self.points[1:]):
+            duration = max(
+                abs(second[axis] - first[axis])
+                / self.limits_by_axis[axis].max_velocity_dps
+                for axis in self.axes
+            )
+            base_durations.append(max(0.05, duration))
+        self._base_durations = tuple(base_durations)
+        self._base_knot_velocities = {
+            axis: self._waypoint_velocities(axis) for axis in self.axes
+        }
+        self._coefficients: dict[int, tuple[tuple[float, ...], ...]] = {}
+        for axis in self.axes:
+            axis_coefficients = []
+            for index, duration in enumerate(self._base_durations):
+                axis_coefficients.append(
+                    _polynomial_from_boundary(
+                        (
+                            self.points[index][axis],
+                            self._base_knot_velocities[axis][index] * duration,
+                            0.0,
+                            0.0,
+                        ),
+                        (
+                            self.points[index + 1][axis],
+                            self._base_knot_velocities[axis][index + 1] * duration,
+                            0.0,
+                            0.0,
+                        ),
+                        1.0,
+                    )
+                )
+            self._coefficients[axis] = tuple(axis_coefficients)
+
+        base_peaks = self._measure_peaks()
+        required_scale = 1.0
+        for axis in self.axes:
+            limits = self.limits_by_axis[axis]
+            peak_velocity, peak_acceleration, peak_jerk = base_peaks[axis]
+            required_scale = max(
+                required_scale,
+                peak_velocity / limits.max_velocity_dps,
+                math.sqrt(peak_acceleration / limits.max_acceleration_dps2),
+                (peak_jerk / limits.max_jerk_dps3) ** (1.0 / 3.0),
+            )
+        self.time_scale = required_scale * self.TIME_SCALE_MARGIN
+        self.segment_durations = tuple(
+            duration * self.time_scale for duration in self._base_durations
+        )
+        self._cumulative_times = []
+        total = 0.0
+        for duration in self.segment_durations:
+            total += duration
+            self._cumulative_times.append(total)
+        self.duration_seconds = total
+        self.planned_peaks = self._measure_peaks(scale=self.time_scale)
+        self.full_stop_waypoint_indices = tuple(
+            index
+            for index in range(1, len(self.points) - 1)
+            if all(
+                abs(self._base_knot_velocities[axis][index]) <= 1e-9
+                for axis in self.axes
+            )
+        )
+        self.axis_stop_waypoint_indices = {
+            axis: tuple(
+                index
+                for index in range(1, len(self.points) - 1)
+                if abs(self._base_knot_velocities[axis][index]) <= 1e-9
+            )
+            for axis in self.axes
+        }
+        self._validate_path_envelope()
+
+    @staticmethod
+    def _finite_position(value: float, name: str) -> float:
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError(f"{name} must be a number")
+        try:
+            result = float(value)
+        except OverflowError as exc:
+            raise ValueError(f"{name} must be finite") from exc
+        if not math.isfinite(result):
+            raise ValueError(f"{name} must be finite")
+        return result
+
+    def _waypoint_velocities(self, axis: int) -> tuple[float, ...]:
+        velocities = [0.0] * len(self.points)
+        for index in range(1, len(self.points) - 1):
+            before_duration = self._base_durations[index - 1]
+            after_duration = self._base_durations[index]
+            before = (
+                self.points[index][axis] - self.points[index - 1][axis]
+            ) / before_duration
+            after = (
+                self.points[index + 1][axis] - self.points[index][axis]
+            ) / after_duration
+            if abs(before) <= 1e-12 or abs(after) <= 1e-12 or before * after < 0:
+                # Stop this axis at a waypoint if it reverses or has no motion
+                # on either adjacent leg; assigning a tangent there would
+                # pull it away from the requested path and make it turn back.
+                velocities[index] = 0.0
+            else:
+                weight_before = 2.0 * after_duration + before_duration
+                weight_after = after_duration + 2.0 * before_duration
+                velocities[index] = (weight_before + weight_after) / (
+                    weight_before / before + weight_after / after
+                )
+        return tuple(velocities)
+
+    def _measure_peaks(
+        self, *, scale: float = 1.0
+    ) -> dict[int, tuple[float, float, float]]:
+        peaks = {axis: [0.0, 0.0, 0.0] for axis in self.axes}
+        sample_count = self.PROFILE_SAMPLES_PER_SEGMENT
+        for segment_index, base_duration in enumerate(self._base_durations):
+            duration = base_duration * scale
+            for axis in self.axes:
+                coefficients = self._coefficients[axis][segment_index]
+                for sample_index in range(sample_count + 1):
+                    normalized_time = sample_index / sample_count
+                    for derivative in range(1, 4):
+                        value = abs(
+                            _polynomial_derivative(coefficients, normalized_time, derivative)
+                            / duration**derivative
+                        )
+                        peaks[axis][derivative - 1] = max(
+                            peaks[axis][derivative - 1], value
+                        )
+        return {axis: tuple(values) for axis, values in peaks.items()}
+
+    def _validate_path_envelope(self) -> None:
+        for segment_index, duration in enumerate(self.segment_durations):
+            coefficients_by_axis = {
+                axis: self._coefficients[axis][segment_index]
+                for axis in self.axes
+            }
+            for sample_index in range(self.PROFILE_SAMPLES_PER_SEGMENT + 1):
+                normalized_time = sample_index / self.PROFILE_SAMPLES_PER_SEGMENT
+                for axis in self.axes:
+                    position = _polynomial_derivative(
+                        coefficients_by_axis[axis], normalized_time, 0
+                    )
+                    self.limits_by_axis[axis].validate_angle(position)
+
+    def sample(self, elapsed_seconds: float) -> dict[int, tuple[float, float, float, float]]:
+        """Return (position, velocity, acceleration, jerk) for every axis."""
+
+        if not math.isfinite(elapsed_seconds):
+            raise ValueError("elapsed time must be finite")
+        if elapsed_seconds <= 0.0:
+            return {
+                axis: (self.points[0][axis], 0.0, 0.0, 0.0)
+                for axis in self.axes
+            }
+        if elapsed_seconds >= self.duration_seconds:
+            return {
+                axis: (self.points[-1][axis], 0.0, 0.0, 0.0)
+                for axis in self.axes
+            }
+
+        segment_index = bisect_right(self._cumulative_times, elapsed_seconds)
+        segment_start = (
+            0.0 if segment_index == 0 else self._cumulative_times[segment_index - 1]
+        )
+        duration = self.segment_durations[segment_index]
+        normalized_time = (elapsed_seconds - segment_start) / duration
+        return {
+            axis: tuple(
+                _polynomial_derivative(
+                    self._coefficients[axis][segment_index],
+                    normalized_time,
+                    derivative,
+                )
+                / duration**derivative
+                for derivative in range(4)
+            )
+            for axis in self.axes
+        }
+
+    def snapshot(self) -> dict[str, object]:
+        return {
+            "duration_seconds": self.duration_seconds,
+            "time_scale": self.time_scale,
+            "waypoint_count": len(self.points) - 1,
+            "waypoints": [dict(point) for point in self.points[1:]],
+            "planned_peaks_by_axis": {
+                str(axis): {
+                    "velocity_degrees_per_second": peaks[0],
+                    "acceleration_degrees_per_second_squared": peaks[1],
+                    "jerk_degrees_per_second_cubed": peaks[2],
+                    "velocity_cap_degrees_per_second": self.limits_by_axis[axis].max_velocity_dps,
+                    "velocity_cap_reached": peaks[0] >= 0.9 * self.limits_by_axis[axis].max_velocity_dps,
+                }
+                for axis, peaks in self.planned_peaks.items()
+            },
+            "full_stop_waypoint_indices": list(self.full_stop_waypoint_indices),
+            "axis_stop_waypoint_indices": {
+                str(axis): list(indices)
+                for axis, indices in self.axis_stop_waypoint_indices.items()
+            },
+            "endpoints_stopped": True,
+        }
 
 
 def _duration_candidates(*, initial: float):
