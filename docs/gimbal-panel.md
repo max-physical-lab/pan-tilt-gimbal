@@ -33,7 +33,7 @@
 - 馬達鎖定／放鬆。
 - Encoder 估算角速度、驅動器回報轉速。
 - 單圈 Encoder、累計圈數、累計角度、歸零座標。
-- 控制模式選擇：既有按住才轉的速度滑桿，或新的平滑位置規劃；停止與座標歸零仍各自保留。
+- 馬達操作保留既有按住才轉的單軸速度滑桿；平滑位置規劃與研究功能由 API／研究工具使用，不顯示在面板。
 
 「目標」與「目前」必須永遠使用不同文字，不能用同一個「角速度」同時代表命令和回讀。`設為 0°` 是座標操作，不得暗示它會尋找限位或移動馬達；完整語義放在按鈕的輔助說明與文件，不在主畫面塞段落。
 
@@ -69,14 +69,14 @@
 - 每次速度命令分別記錄 Pi 等待 CAN 通道、CAN 寫入、轉速讀取與網頁往返時間；最近 64 次的慢命令／未取得轉速讀值供診斷使用。
 - 未回應且目前未運轉的軸採 5 秒退避探測（單次 100 ms）；正在運轉的軸仍每輪完整讀取，避免失去運動觀測與安全處置。
 
-### 平滑位置規劃
+### 位置規劃與研究 API（不顯示在面板）
 
 - 速度滑桿保留原有單軸 F6「按住才轉」操作。單軸角度模式與雙軸路徑都由 Pi 本機規劃器執行；瀏覽器送目標，不當控制時鐘。
 - 操作者先為兩軸分別擷取目前 `0x31` Encoder 位置作為相對 0° 參考；不尋找原點、不送 `0x92`。Pan／Tilt 的動態限制可各自設定，未設定時沿用 15°/s、20°/s²、80°/s³；Pan 包絡預設 ±90°，Tilt 包絡依目前 F5 signed 24-bit 座標計算。位置範圍是軟體限制，不是實體限位或碰撞感測器。
-- 新的「雙軸連續姿態路徑」接受 1 至 64 個 Pan/Tilt waypoint。起點與終點停穩；中間點共用時間軸連續通過，僅在某軸反向時該軸會於該點停一下。規劃總時間及每軸規劃峰值會在執行前回報。到路徑終點後，Pi 仍以 Encoder 與轉速回讀確認到位。
-- Pi 預設以 100 Hz 產生 F5 絕對位置更新；閒置時可選 100、200、500 Hz。其他兩檔是研究排程目標，尚未實機驗證。API 記錄實際 F5 寫入間隔、CAN 寫入耗時、忙碌 tick 與 missed deadline；運動期間另以 10 Hz 讀 `0x32` 速度，該樣本代表驅動器回讀，不是 Encoder 速度的連續高頻量測。
-- 路徑 API：`POST /api/motion/position/path` 開始路徑或要求同步平滑停止，`GET /api/motion/position/path/status` 讀進度；`POST /api/motion/position/update-rate` 設定閒置更新率；`GET /api/motion/position/speed-trace?axis=1|2` 取得速度回讀 trace。
-- 研究面板會呼叫 `POST /api/experiment/motion-speed-ladder` 開始或取消 session，並以 status、manifest、artifact 端點查看進度和封存資料。它先比較 100／200／500 Hz，再用相同 Pan/Tilt cap 執行 15→960°/s 階梯；完整封存可用 `uv run python tools/gimbal_motion_speed_ladder_fetch.py <session-id>` 校驗並下載到忽略的 `experiments/research/<session-id>/`。Tilt 的硬體／位置座標仍可多圈旋轉；本研究固定使用參考點 ±180° 的抽樣範圍，Pan 使用 ±60°。
+- 位置規劃 API 接受單軸絕對目標與雙軸連續路徑。路徑最多 64 個 Pan/Tilt waypoint；起點與終點停穩，中間點共用時間軸連續通過，只有軸反向時該軸會在該點停下。Pi 依每軸速度、加速度、jerk 與位置範圍規劃，並用 Encoder 與轉速回讀確認到位。
+- Pi 預設以 100 Hz 產生 F5 絕對位置更新；閒置時可透過 API 設定 100、200、500 Hz。其他兩檔是研究排程目標，尚未實機驗證。API 記錄實際 F5 寫入間隔、CAN 寫入耗時、忙碌 tick 與 missed deadline；運動期間另以 10 Hz 讀 `0x32` 速度，該樣本代表驅動器回讀，不是 Encoder 速度的連續高頻量測。
+- 路徑 API：`POST /api/motion/position/path` 開始路徑或要求同步平滑停止，`GET /api/motion/position/path/status` 讀進度；`POST /api/motion/position/update-rate` 設定閒置更新率；`GET /api/motion/position/speed-trace?axis=1|2` 取得速度回讀 trace。這些操作不出現在控制面板。
+- 研究 runner 直接呼叫 `POST /api/experiment/motion-speed-ladder` 開始或取消 session，並用 status、manifest、artifact 端點讀取封存資料。它先比較 100／200／500 Hz，再用相同 Pan/Tilt cap 執行 15→960°/s 階梯；完整封存可用 `uv run python tools/gimbal_motion_speed_ladder_fetch.py <session-id>` 校驗並下載到忽略的 `experiments/research/<session-id>/`。Tilt 的硬體／位置座標仍可多圈旋轉；本研究固定使用參考點 ±180° 的抽樣範圍，Pan 使用 ±60°。
 - 馬達內部位置迴路依 F5 追蹤軌跡，Encoder 到位讀值是馬達軸量測再依齒輪比換算；它不量測影像穩定，也不能消除齒隙。IMU 約 52 Hz，取樣率不足以評估高於 26 Hz 的振動。
 - 位置參考建立後，速度命令、歸零、CAN 使能切換會被擋下，直到動作結束並明確「回到速度控制」。兩模式不會同時向同一軸送命令；停止按鈕在路徑執行時要求雙軸一起平滑減速。
 
