@@ -546,3 +546,18 @@ def test_target_outside_captured_range_is_rejected() -> None:
     )
     with pytest.raises(ValueError, match="outside the configured soft limits"):
         runtime.set_target(1, 21.0, now=1.1)
+
+
+def test_speed_trace_preserves_read_errors_without_counting_them_as_motion() -> None:
+    runtime = PlannedMotionRuntime()
+    runtime.record_speed_readback_error(1, error="CanTimeout: no response", now=1.0)
+    runtime.record_speed_readback(1, speed_rpm=-4, now=1.1)
+
+    trace = runtime.speed_trace_snapshot(1)
+
+    assert trace["latest_sequence"] == 2
+    assert trace["samples"][0]["status"] == "read_error"
+    assert trace["samples"][0]["velocity_degrees_per_second"] is None
+    assert trace["samples"][1]["status"] == "ok"
+    assert trace["samples"][1]["velocity_degrees_per_second"] == pytest.approx(4.0)
+    assert runtime.snapshot()["axes"]["1"]["observed_peak_velocity_degrees_per_second"] == pytest.approx(4.0)

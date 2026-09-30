@@ -516,8 +516,10 @@ class SlcanBus:
         """Read one complete CAN frame, ignoring adapter feedback lines."""
 
         self._require_open()
+        if not math.isfinite(timeout) or timeout < 0:
+            raise ValueError("SLCAN receive timeout must be finite and non-negative")
         deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
+        while True:
             while b"\r" in self._rx:
                 line, _, remainder = self._rx.partition(b"\r")
                 self._rx = bytearray(remainder)
@@ -543,10 +545,43 @@ class SlcanBus:
                 # and still return EAGAIN if the adapter consumed the byte
                 # between the two syscalls. Treat this as a retryable race,
                 # not as evidence that the CAN bus or motor power failed.
+                if time.monotonic() >= deadline:
+                    return None
                 continue
             if chunk:
                 self._rx.extend(chunk)
+            elif time.monotonic() >= deadline:
+                return None
         return None
+
+    def start_speed_readback(self, node_id: int, *, write_timeout: float = 0.02) -> float:
+        """Start a 0x32 speed request without waiting for the drive response.
+
+        This is for time-sensitive control loops that must keep writing their
+        setpoints while telemetry is in flight. The caller must serialize
+        access to the bus and allow only one outstanding request at a time.
+        Returns the monotonic request time used for its response deadline.
+        """
+
+        self._flush_input()
+        self.send(CanFrame(node_id, mks_command(node_id, 0x32)), timeout=write_timeout)
+        return time.monotonic()
+
+    def poll_speed_readback(self, node_id: int) -> SpeedReading | None:
+        """Return an already-arrived 0x32 response, never waiting for CAN."""
+
+        while True:
+            reply = self.receive(0.0)
+            if reply is None:
+                return None
+            if reply.arbitration_id != node_id or not reply.data or reply.data[0] != 0x32:
+                continue
+            return SpeedReading(
+                node_id=node_id,
+                rpm=decode_speed(reply),
+                raw_frame=reply,
+                observed_at=time.time(),
+            )
 
     def request_many(
         self,

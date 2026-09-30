@@ -119,6 +119,33 @@ def test_nonblocking_receive_retries_eagain(monkeypatch) -> None:
     assert frame == CanFrame(0x001, bytes.fromhex("31 32"))
 
 
+def test_zero_timeout_receive_polls_buffered_can_frame(monkeypatch) -> None:
+    bus = SlcanBus(channel="/dev/fake")
+    bus._fd = 17
+    monkeypatch.setattr("gimbalctl.gimbal_can.select.select", lambda *_args: ([17], [], []))
+    monkeypatch.setattr(
+        "gimbalctl.gimbal_can.os.read",
+        lambda *_args: b"t001432FFF628\r",
+    )
+
+    frame = bus.receive(timeout=0.0)
+
+    assert frame == CanFrame(0x01, bytes.fromhex("32 FFF6 28"))
+
+
+def test_zero_timeout_receive_returns_on_spurious_readiness(monkeypatch) -> None:
+    bus = SlcanBus(channel="/dev/fake")
+    bus._fd = 17
+    monkeypatch.setattr("gimbalctl.gimbal_can.select.select", lambda *_args: ([17], [], []))
+
+    def no_data(_fd, _size):
+        raise BlockingIOError()
+
+    monkeypatch.setattr("gimbalctl.gimbal_can.os.read", no_data)
+
+    assert bus.receive(timeout=0.0) is None
+
+
 def test_mks_checksum_and_encoder_request_match_manual_example() -> None:
     assert mks_command(0x01, 0x31) == bytes.fromhex("31 32")
     assert encode_slcan(CanFrame(0x01, bytes.fromhex("31 32"))) == b"t00123132\r"
@@ -218,6 +245,24 @@ def test_speed_read_can_skip_duplicate_collection_after_node_qualification(monke
         (0x32, 0.25, 0.012),
         (0x32, 0.05, 0.0),
     ]
+
+
+def test_asynchronous_speed_feedback_polls_without_waiting(monkeypatch) -> None:
+    bus = SlcanBus(channel="/dev/fake")
+    sent = []
+    replies = iter([None, CanFrame(0x01, bytes.fromhex("32 FFF6 28"))])
+    monkeypatch.setattr(bus, "_flush_input", lambda: None)
+    monkeypatch.setattr(bus, "send", lambda frame, *, timeout: sent.append((frame, timeout)))
+    monkeypatch.setattr(bus, "receive", lambda timeout: next(replies))
+
+    requested_at = bus.start_speed_readback(0x01, write_timeout=0.02)
+
+    assert requested_at > 0
+    assert sent == [(CanFrame(0x01, bytes.fromhex("32 33")), 0.02)]
+    assert bus.poll_speed_readback(0x01) is None
+    response = bus.poll_speed_readback(0x01)
+    assert response is not None
+    assert response.rpm == -10
 
 
 def test_speed_enable_and_zero_commands_match_checksum_rule() -> None:

@@ -274,6 +274,43 @@ def test_ladder_session_runs_fully_offline_and_seals_manifest(tmp_path: Path) ->
     assert first_summary["metrics"]["axes"]["1"]["planned_peak_jerk_dps3"] == 4.0
 
 
+def test_group_metrics_separate_speed_read_errors_from_valid_samples(tmp_path: Path) -> None:
+    evidence_root = tmp_path / "observer-captures"
+    evidence_root.mkdir()
+    plant = _FakeMotionPlant(evidence_root)
+    runtime = plant.runtime(tmp_path / "experiments")
+    group_dir = tmp_path / "group"
+    group_dir.mkdir()
+    (group_dir / "commands.jsonl").write_text("", encoding="utf-8")
+    (group_dir / "encoder-readbacks.jsonl").write_text("", encoding="utf-8")
+    (group_dir / "drive-speed-readbacks.jsonl").write_text(
+        '{"axis":1,"status":"read_error","velocity_degrees_per_second":null}\n'
+        '{"axis":1,"status":"ok","velocity_degrees_per_second":2.0}\n',
+        encoding="utf-8",
+    )
+    zero_baseline = {
+        key: 0
+        for key in (
+            "due_tick_count",
+            "successful_f5_write_count",
+            "missed_deadline_count",
+            "f5_write_error_count",
+            "busy_tick_count",
+        )
+    }
+
+    metrics = runtime._group_metrics(
+        group_dir,
+        100,
+        {"velocity_cap_dps": 15},
+        {"1": zero_baseline, "2": zero_baseline},
+    )
+
+    assert metrics["drive_speed_readback_count"] == 1
+    assert metrics["drive_speed_readback_error_count"] == 1
+    assert metrics["axes"]["1"]["drive_readback_peak_velocity_dps"] == 2.0
+
+
 def test_motion_fault_uses_verified_emergency_stop_before_releasing_owner(tmp_path: Path) -> None:
     evidence_root = tmp_path / "observer-captures"
     evidence_root.mkdir()

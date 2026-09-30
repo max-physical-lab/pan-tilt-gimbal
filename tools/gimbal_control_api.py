@@ -1418,10 +1418,12 @@ class ApiState:
         last_step_at: float | None = None
         next_deadline = time.monotonic()
         last_feedback_at = {node_id: 0.0 for node_id in AXES}
+        pending_speed_feedback: tuple[int, float] | None = None
         while not self._motion_control_stop.is_set():
             period_seconds = self.motion_runtime.update_period_seconds
             if not self.motion_runtime.has_active_motion():
                 last_step_at = None
+                pending_speed_feedback = None
                 self._motion_control_stop.wait(0.01)
                 next_deadline = time.monotonic()
                 continue
@@ -1470,10 +1472,6 @@ class ApiState:
                 setpoints = self.motion_runtime.step(dt, now=now)
                 last_step_at = now
                 awaiting_feedback = self.motion_runtime.axes_awaiting_feedback()
-                # 0x31/0x32 reads share the serialized SLCAN channel with F5.
-                # Defer feedback until both trajectories finish so a read timeout
-                # or its bounded retry cannot starve the other axis' setpoint stream.
-                feedback_reads_allowed = not self.motion_runtime.has_trajectory_in_progress()
                 with self.bus_session() as bus:
                     for setpoint in setpoints:
                         if not self.motion_runtime.is_current(setpoint):
@@ -1493,34 +1491,46 @@ class ApiState:
                         )
                         successfully_sent_nodes.add(setpoint.node_id)
 
-                    # A low-rate 0x32 sample gives a drive-reported speed
-                    # observation without turning every F5 tick into a
-                    # read/modify/write transaction. Its bus cost is measured
-                    # alongside F5 intervals and therefore appears in the
-                    # 100/200/500 Hz timing results.
-                    for node_id in self.motion_runtime.axes_in_trajectory():
-                        feedback_now = time.monotonic()
-                        if (
-                            feedback_now - self._position_speed_feedback_at[node_id]
-                            < POSITION_SPEED_FEEDBACK_INTERVAL_SECONDS
-                        ):
-                            continue
-                        speed = bus.read_speed(
-                            node_id,
-                            timeout=POSITION_SPEED_FEEDBACK_TIMEOUT_SECONDS,
-                            # capture_position_reference() performs the full
-                            # duplicate-responder check before motion starts.
-                            # This in-motion telemetry sample must not hold up
-                            # the trajectory loop for the 12 ms collection window.
-                            collect_window=0.0,
-                        )
+                    # Service the previous 0x32 request without waiting. The
+                    # trajectory writer must never spend a 50 ms response
+                    # timeout inside its 10 ms F5 update loop.
+                    if pending_speed_feedback is not None:
+                        node_id, requested_at = pending_speed_feedback
                         sampled_at = time.monotonic()
-                        self._position_speed_feedback_at[node_id] = sampled_at
-                        self.motion_runtime.record_speed_readback(
-                            node_id,
-                            speed_rpm=int(speed.rpm),
-                            now=sampled_at,
-                        )
+                        try:
+                            speed = bus.poll_speed_readback(node_id)
+                        except (GimbalCanError, OSError, TimeoutError, ValueError) as exc:
+                            self.motion_runtime.record_speed_readback_error(
+                                node_id,
+                                error=f"{type(exc).__name__}: {exc}",
+                                now=sampled_at,
+                            )
+                            pending_speed_feedback = None
+                        else:
+                            if speed is not None:
+                                self._position_speed_feedback_at[node_id] = sampled_at
+                                self.motion_runtime.record_speed_readback(
+                                    node_id,
+                                    speed_rpm=int(speed.rpm),
+                                    now=sampled_at,
+                                )
+                                pending_speed_feedback = None
+                            elif sampled_at - requested_at >= POSITION_SPEED_FEEDBACK_TIMEOUT_SECONDS:
+                                self.motion_runtime.record_speed_readback_error(
+                                    node_id,
+                                    error=(
+                                        "CanTimeout: no speed response from CAN "
+                                        f"ID 0x{node_id:03x} within "
+                                        f"{POSITION_SPEED_FEEDBACK_TIMEOUT_SECONDS:g}s"
+                                    ),
+                                    now=sampled_at,
+                                )
+                                pending_speed_feedback = None
+
+                    feedback_reads_allowed = (
+                        not self.motion_runtime.has_trajectory_in_progress()
+                        and pending_speed_feedback is None
+                    )
 
                     for node_id in awaiting_feedback:
                         if not self.motion_runtime.has_active_motion(node_id):
@@ -1571,6 +1581,35 @@ class ApiState:
                                 speed_rpm=int(speed.rpm),
                                 now=last_feedback_at[node_id],
                             )
+
+                    # Poll drive speed at 10 Hz per active axis, but do not
+                    # wait in this loop for its reply. Other synchronous
+                    # endpoint feedback starts only after this request resolves.
+                    if pending_speed_feedback is None:
+                        feedback_now = time.monotonic()
+                        due_axes = [
+                            node_id
+                            for node_id in self.motion_runtime.axes_in_trajectory()
+                            if feedback_now - self._position_speed_feedback_at[node_id]
+                            >= POSITION_SPEED_FEEDBACK_INTERVAL_SECONDS
+                        ]
+                        if due_axes:
+                            node_id = due_axes[0]
+                            try:
+                                requested_at = bus.start_speed_readback(
+                                    node_id,
+                                    write_timeout=EXPERIMENT_CAN_WRITE_TIMEOUT,
+                                )
+                            except (GimbalCanError, OSError, TimeoutError, ValueError) as exc:
+                                self._position_speed_feedback_at[node_id] = feedback_now
+                                self.motion_runtime.record_speed_readback_error(
+                                    node_id,
+                                    error=f"{type(exc).__name__}: {exc}",
+                                    now=feedback_now,
+                                )
+                            else:
+                                self._position_speed_feedback_at[node_id] = requested_at
+                                pending_speed_feedback = (node_id, requested_at)
             except (GimbalCanError, GpioError, OSError, TimeoutError, ValueError) as exc:
                 error = f"{type(exc).__name__}: {exc}"
                 failed_nodes = [point.node_id for point in setpoints]

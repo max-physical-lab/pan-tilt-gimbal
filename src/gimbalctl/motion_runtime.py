@@ -199,7 +199,7 @@ class _AxisMotionState:
     last_sent_at: float = 0.0
     send_times: deque[float] = field(default_factory=lambda: deque(maxlen=256))
     write_durations_ms: deque[float] = field(default_factory=lambda: deque(maxlen=256))
-    observed_velocity_samples: deque[dict[str, float | int]] = field(
+    observed_velocity_samples: deque[dict[str, Any]] = field(
         default_factory=lambda: deque(maxlen=8192)
     )
     encoder_feedback_samples: deque[dict[str, Any]] = field(
@@ -1003,6 +1003,36 @@ class PlannedMotionRuntime:
             )
             self._record_speed_readback_locked(state, speed_rpm, speed_dps, now)
 
+    def record_speed_readback_error(
+        self,
+        node_id: int,
+        *,
+        error: str,
+        now: float | None = None,
+    ) -> None:
+        """Preserve a missed asynchronous telemetry sample in the speed trace."""
+
+        self._axis(node_id)
+        if not isinstance(error, str) or not error.strip():
+            raise ValueError("speed readback error must be a non-empty string")
+        now = time.monotonic() if now is None else now
+        if not math.isfinite(now):
+            raise ValueError("motion time must be finite monotonic time")
+        with self._lock:
+            state = self._axes[node_id]
+            if len(state.observed_velocity_samples) == state.observed_velocity_samples.maxlen:
+                state.observed_speed_dropped += 1
+            state.observed_speed_sequence += 1
+            state.observed_velocity_samples.append(
+                {
+                    "sequence": state.observed_speed_sequence,
+                    "monotonic": now,
+                    "status": "read_error",
+                    "error": error,
+                    "velocity_degrees_per_second": None,
+                }
+            )
+
     @staticmethod
     def _record_speed_readback_locked(
         state: _AxisMotionState,
@@ -1021,6 +1051,7 @@ class PlannedMotionRuntime:
             {
                 "sequence": state.observed_speed_sequence,
                 "monotonic": now,
+                "status": "ok",
                 "speed_rpm": speed_rpm,
                 "velocity_degrees_per_second": speed_dps,
             }

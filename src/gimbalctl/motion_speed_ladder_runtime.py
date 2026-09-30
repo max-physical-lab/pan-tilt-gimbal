@@ -1017,7 +1017,17 @@ class MotionSpeedLadderRuntime:
                 row for row in command_rows
                 if row.get("axis") == axis and row.get("sequence") is not None and row.get("hold") is not True
             ]
-            axis_speeds = [row for row in speed_rows if row.get("axis") == axis]
+            axis_speed_samples = [row for row in speed_rows if row.get("axis") == axis]
+            axis_speeds = [
+                row
+                for row in axis_speed_samples
+                if row.get("status") != "read_error"
+                and isinstance(row.get("velocity_degrees_per_second"), (int, float))
+                and math.isfinite(float(row["velocity_degrees_per_second"]))
+            ]
+            axis_speed_errors = [
+                row for row in axis_speed_samples if row.get("status") == "read_error"
+            ]
             axis_encoders = [row for row in encoder_rows if row.get("axis") == axis]
             velocities = [abs(float(row["velocity_degrees_per_second"])) for row in axis_speeds]
             axis_intervals = _command_intervals(axis_commands)
@@ -1056,6 +1066,7 @@ class MotionSpeedLadderRuntime:
             axis_metrics[str(axis)] = {
                 "f5_command_count": len(axis_commands),
                 "drive_speed_readback_count": len(axis_speeds),
+                "drive_speed_readback_error_count": len(axis_speed_errors),
                 "encoder_settling_readback_count": len(axis_encoders),
                 "measured_update_rate_hz": self._rate_hz(axis_commands),
                 "update_interval_ms": _distribution(axis_intervals),
@@ -1088,7 +1099,12 @@ class MotionSpeedLadderRuntime:
             "requested_update_rate_hz": requested_rate_hz,
             "requested_period_ms": requested_period_ms,
             "f5_command_count": len(command_rows),
-            "drive_speed_readback_count": len(speed_rows),
+            "drive_speed_readback_count": sum(
+                axis_metrics[str(axis)]["drive_speed_readback_count"] for axis in (1, 2)
+            ),
+            "drive_speed_readback_error_count": sum(
+                axis_metrics[str(axis)]["drive_speed_readback_error_count"] for axis in (1, 2)
+            ),
             "encoder_settling_readback_count": len(encoder_rows),
             "update_interval_ms": _distribution(intervals),
             "can_write_duration_ms": _distribution(write_ms),
