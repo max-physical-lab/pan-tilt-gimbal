@@ -6,6 +6,7 @@ import io
 import importlib.util
 import json
 import os
+import subprocess
 import stat
 import struct
 import sys
@@ -51,6 +52,25 @@ def _png_chunks(payload: bytes) -> list[tuple[bytes, bytes]]:
             break
     assert offset == len(payload)
     return chunks
+
+
+def test_tft_runtime_package_closure_imports_all_transitive_renderer_modules(tmp_path: Path) -> None:
+    assert release.TFT_DISPLAY_PACKAGE_ARTIFACTS == deploy.DISPLAY_PACKAGE_ARTIFACTS
+    for artifact in deploy.DISPLAY_PACKAGE_ARTIFACTS:
+        relative_path = PurePosixPath(artifact).relative_to("src")
+        destination = tmp_path / relative_path
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.write_bytes((ROOT / artifact).read_bytes())
+
+    environment = {"PYTHONPATH": str(tmp_path), "PYTHONNOUSERSITE": "1"}
+    subprocess.run(
+        [sys.executable, "-c", "from gimbalctl.display.sources import ImuSseClient, PanRateTracker"],
+        check=True,
+        cwd=tmp_path,
+        env=environment,
+        capture_output=True,
+        text=True,
+    )
 
 
 def test_shared_tft_operation_lock_is_normalized_and_rejects_symlinks(tmp_path: Path) -> None:

@@ -7,6 +7,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import sys
 import threading
 import time
+from types import SimpleNamespace
+from unittest.mock import Mock
 from urllib.request import urlopen
 
 import pytest
@@ -19,6 +21,7 @@ sys.path.insert(0, str(ROOT / "tools"))
 from gimbalctl.telemetry import TelemetryHistory  # noqa: E402
 from gimbalctl.telemetry.history import MAX_EVENT_DETAILS_BYTES  # noqa: E402
 from gimbalctl.telemetry.collector import TelemetryCollector  # noqa: E402
+from gimbal_panel import Handler  # noqa: E402
 
 
 def imu(sequence: int, timestamp_ms: int, *, x: float = 0.0, source: str = "sensor-a") -> dict[str, object]:
@@ -328,3 +331,18 @@ def test_sse_reconnect_from_an_old_panel_session_requests_a_clean_history_reset(
     assert b"event: reset" in body
     assert b'"reason":"service_session_changed"' in body
     assert panel_server.telemetry_history.snapshot()["subscriber_count"] == 0
+
+
+def test_sse_header_disconnect_releases_the_reserved_subscriber_slot() -> None:
+    history = TelemetryHistory(raw_imu_seconds=2, retention_seconds=20, imu_rate_hz=2)
+    handler = Handler.__new__(Handler)
+    handler.server = SimpleNamespace(telemetry_history=history)
+    handler.path = "/api/telemetry/stream?after=0"
+    handler.headers = {}
+    handler.connection = Mock()
+    handler.send_response = Mock(side_effect=BrokenPipeError("client disconnected before headers"))
+
+    handler._telemetry_event_stream()
+
+    assert handler.send_response.call_count == 1
+    assert history.snapshot()["subscriber_count"] == 0

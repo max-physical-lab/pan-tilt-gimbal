@@ -46,6 +46,8 @@ VTCONSOLE_ROOT = Path("/sys/class/vtconsole")
 FBCON_MAP_ARGUMENT = "fbcon=map:1"
 DISPLAY_PACKAGE_ARTIFACTS = (
     "src/gimbalctl/__init__.py",
+    "src/gimbalctl/telemetry/__init__.py",
+    "src/gimbalctl/telemetry/imu_sse.py",
     "src/gimbalctl/display/__init__.py",
     "src/gimbalctl/display/attitude.py",
     "src/gimbalctl/display/canvas.py",

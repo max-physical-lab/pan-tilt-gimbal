@@ -33,7 +33,7 @@ MIGRATION_DEPLOYER = "deploy/migrate-legacy-tft.sh"
 TFT_OPERATION_LOCK = "/run/lock/pan-tilt-gimbal-tft-operation.lock"
 TAILNET_PANEL_DEPLOYER = "deploy/deploy-gimbal-tailnet-panel.sh"
 APPROVED_TAILNET_PANEL_DEPLOYER_SHA256 = "6702cbd1b2b50fbd312f69b7b1f1fbe2e3ecb894cae52f646d336a8878fac30a"
-APPROVED_TFT_STATUS_DEPLOYER_SHA256 = "2b536e4ad1430e82b17e916d2c4b6845f95d69ccb100e7b5b4acdf23196bfe0c"
+APPROVED_TFT_STATUS_DEPLOYER_SHA256 = "bea9e9b9d619d7c0b0b6bd828a22505975b63717eeeaccef4cd34f87dcb5bcdd"
 IMU_OBSERVER_DEPLOYER = "deploy/deploy-gimbal-imu-observer-release.sh"
 APPROVED_IMU_OBSERVER_DEPLOYER_SHA256 = "99ad2e50e0ec53405f15bf5d0788a92d0c80c2ecdc7bf0693cf27994ecfbd7d2"
 CAMERA_STREAM_DEPLOYER = "deploy/deploy-gimbal-camera-stream-release.sh"
@@ -307,6 +307,8 @@ MIGRATION_ARTIFACTS = (
 TFT_STATUS_DEPLOYER = "tools/gimbal_tft_status_deploy.py"
 TFT_DISPLAY_PACKAGE_ARTIFACTS = (
     "src/gimbalctl/__init__.py",
+    "src/gimbalctl/telemetry/__init__.py",
+    "src/gimbalctl/telemetry/imu_sse.py",
     "src/gimbalctl/display/__init__.py",
     "src/gimbalctl/display/attitude.py",
     "src/gimbalctl/display/canvas.py",

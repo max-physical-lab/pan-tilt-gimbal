@@ -66,6 +66,8 @@ FRAMEBUFFER_LOCK_PATH = Path("/run/lock/pan-tilt-gimbal-tft-display-framebuffer.
 SOURCE_MAX_AGE_SECONDS = 2.5
 DISPLAY_PACKAGE_MODULES = (
     ("gimbalctl", "src/gimbalctl/__init__.py"),
+    ("gimbalctl.telemetry", "src/gimbalctl/telemetry/__init__.py"),
+    ("gimbalctl.telemetry.imu_sse", "src/gimbalctl/telemetry/imu_sse.py"),
     ("gimbalctl.display", "src/gimbalctl/display/__init__.py"),
     ("gimbalctl.display.attitude", "src/gimbalctl/display/attitude.py"),
     ("gimbalctl.display.canvas", "src/gimbalctl/display/canvas.py"),

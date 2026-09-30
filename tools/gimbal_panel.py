@@ -746,15 +746,15 @@ class Handler(BaseHTTPRequestHandler):
         except (RuntimeError, ValueError):
             self._json(HTTPStatus.SERVICE_UNAVAILABLE, {"status": "unavailable", "message": "即時資料訂閱已滿，請稍後重試"})
             return
-        self.close_connection = True
-        self.connection.settimeout(20)
-        self.send_response(HTTPStatus.OK)
-        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
-        self.send_header("Cache-Control", "no-cache, no-transform")
-        self.send_header("Connection", "close")
-        self.send_header("X-Accel-Buffering", "no")
-        self.end_headers()
         try:
+            self.close_connection = True
+            self.connection.settimeout(20)
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-cache, no-transform")
+            self.send_header("Connection", "close")
+            self.send_header("X-Accel-Buffering", "no")
+            self.end_headers()
             if replay_lost:
                 reason = "service_session_changed" if session_changed else "replay_window_expired"
                 payload = json.dumps({"reason": reason}, separators=(",", ":")).encode("ascii")
