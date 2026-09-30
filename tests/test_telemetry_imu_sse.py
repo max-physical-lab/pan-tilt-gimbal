@@ -15,8 +15,9 @@ from gimbalctl.telemetry.imu_sse import DEFAULT_IMU_STREAM_URL, ImuSseClient, re
         ("http://127.0.0.1:8767", DEFAULT_IMU_STREAM_URL),
         ("http://127.0.0.1:8767/", DEFAULT_IMU_STREAM_URL),
         ("http://127.0.0.1:8767/stream", DEFAULT_IMU_STREAM_URL),
-        ("http://127.0.0.1:8767/stream/", DEFAULT_IMU_STREAM_URL),
-        ("https://example.test/observer", "https://example.test/observer/stream"),
+        ("http://127.0.0.1:8767/stream/", "http://127.0.0.1:8767/stream/"),
+        ("https://example.test/observer", "https://example.test/observer"),
+        ("https://example.test/events", "https://example.test/events"),
         ("https://example.test/stream?token=local", "https://example.test/stream?token=local"),
     ),
 )
@@ -24,9 +25,11 @@ def test_resolve_imu_stream_url_handles_observer_origin_and_endpoint(observer_ur
     assert resolve_imu_stream_url(observer_url) == expected
 
 
-@pytest.mark.parametrize("observer_url", ("", "/stream", "ftp://localhost:8767", "http:///stream"))
+@pytest.mark.parametrize(
+    "observer_url", ("", "/stream", "ftp://localhost:8767", "http:///stream", "http://localhost:invalid/stream")
+)
 def test_resolve_imu_stream_url_rejects_invalid_observer_urls(observer_url: str) -> None:
-    with pytest.raises(ValueError, match="HTTP or HTTPS"):
+    with pytest.raises(ValueError, match="IMU stream URL"):
         resolve_imu_stream_url(observer_url)
 
 

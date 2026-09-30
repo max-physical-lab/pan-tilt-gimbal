@@ -20,7 +20,7 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.error import HTTPError, URLError
-from urllib.parse import parse_qs, urlsplit, urlunsplit
+from urllib.parse import parse_qs, parse_qsl, urlencode, urlsplit, urlunsplit
 from urllib.request import Request, urlopen
 
 
@@ -240,6 +240,30 @@ def _runtime_identity(component: str) -> dict[str, object]:
         artifact_paths=artifacts,
         loaded_artifacts=loaded_artifacts,
     )
+
+
+def _merge_stream_query(configured_query: str, request_query: str) -> str:
+    """Keep configured endpoint parameters authoritative and add non-conflicting request options."""
+    configured_pairs = parse_qsl(configured_query, keep_blank_values=True)
+    configured_keys = {key for key, _value in configured_pairs}
+    request_pairs = [
+        (key, value) for key, value in parse_qsl(request_query, keep_blank_values=True)
+        if key not in configured_keys
+    ]
+    return urlencode([*configured_pairs, *request_pairs])
+
+
+def _safe_endpoint_label(value: str) -> str:
+    """Return an endpoint label without userinfo or query credentials."""
+    parts = urlsplit(value)
+    hostname = parts.hostname or ""
+    if ":" in hostname:
+        hostname = f"[{hostname}]"
+    try:
+        port = f":{parts.port}" if parts.port is not None else ""
+    except ValueError:
+        port = ""
+    return urlunsplit((parts.scheme, f"{hostname}{port}", parts.path, "", ""))
 
 
 TELEMETRY_RUNTIME_PATHS = (
@@ -690,9 +714,8 @@ class Handler(BaseHTTPRequestHandler):
         """Pipe SSE bytes immediately; buffering until EOF would freeze the UI."""
         endpoint = urlsplit(stream_url)
         request_parts = urlsplit(self.path)
-        target = urlunsplit(
-            (endpoint.scheme, endpoint.netloc, endpoint.path or "/stream", request_parts.query or endpoint.query, "")
-        )
+        query = _merge_stream_query(endpoint.query, request_parts.query)
+        target = urlunsplit((endpoint.scheme, endpoint.netloc, endpoint.path or "/stream", query, ""))
         request = Request(target, method="GET", headers={"Accept": "text/event-stream"})
         headers_sent = False
         try:
@@ -862,7 +885,7 @@ def main() -> int:
     telemetry_collector.start()
     print(
         f"gimbal panel: http://{args.host}:{args.port} -> {server.pi_url}; fan {server.fan_url}; camera {server.camera_url}; "
-        f"imu {server.imu_stream_url} "
+        f"imu {_safe_endpoint_label(server.imu_stream_url)} "
         f"runtime={json.dumps(server.runtime_identity, sort_keys=True, separators=(',', ':'))}",
         flush=True,
     )

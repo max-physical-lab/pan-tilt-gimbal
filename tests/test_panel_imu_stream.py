@@ -13,9 +13,22 @@ ROOT = Path(__file__).parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT / "tools"))
 
-from gimbal_panel import Handler  # noqa: E402
+from gimbal_panel import Handler, _merge_stream_query, _safe_endpoint_label  # noqa: E402
 from gimbalctl.imu import ImuSample  # noqa: E402
 from gimbalctl.imu_stream import ImuSampleBroadcaster, create_imu_stream_server  # noqa: E402
+
+
+def test_stream_proxy_preserves_configured_auth_query_and_adds_safe_options() -> None:
+    assert _merge_stream_query("access=secret&mode=observer", "access=browser&window=60") == (
+        "access=secret&mode=observer&window=60"
+    )
+    assert _merge_stream_query("", "window=60&signal=gyro") == "window=60&signal=gyro"
+
+
+def test_stream_endpoint_log_hides_credentials() -> None:
+    assert _safe_endpoint_label("https://user:secret@example.test/stream?token=private") == (
+        "https://example.test/stream"
+    )
 
 
 def test_panel_proxies_imu_sse_without_buffering_until_stream_end() -> None:

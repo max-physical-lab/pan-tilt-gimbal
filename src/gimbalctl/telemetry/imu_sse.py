@@ -22,15 +22,17 @@ CLOSE_JOIN_TIMEOUT_SECONDS = 4.0
 
 
 def resolve_imu_stream_url(observer_url: str) -> str:
-    """Resolve an observer origin or stream endpoint to its SSE stream URL."""
+    """Resolve an observer origin or preserve an explicit SSE endpoint URL."""
     parts = urlsplit(observer_url)
     if parts.scheme not in {"http", "https"} or not parts.hostname:
         raise ValueError("IMU stream URL must use HTTP or HTTPS and include a host")
-    path = parts.path.rstrip("/")
-    if not path:
+    try:
+        parts.port
+    except ValueError as error:
+        raise ValueError("IMU stream URL must include a valid port") from error
+    path = parts.path
+    if path in {"", "/"}:
         path = "/stream"
-    elif not path.endswith("/stream"):
-        path = f"{path}/stream"
     return urlunsplit((parts.scheme, parts.netloc, path, parts.query, ""))
 
 
