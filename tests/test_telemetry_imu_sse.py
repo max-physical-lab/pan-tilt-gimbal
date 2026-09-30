@@ -56,7 +56,7 @@ def test_origin_url_resolves_to_live_observer_stream() -> None:
         thread.join(timeout=2)
 
 
-def test_http_error_reports_the_requested_observer_path() -> None:
+def test_http_error_reports_endpoint_class_without_echoing_custom_path() -> None:
     broadcaster = ImuSampleBroadcaster(source_id="wrong-path-regression")
     server = create_imu_stream_server(broadcaster, host="127.0.0.1", port=0)
     server.daemon_threads = True

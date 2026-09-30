@@ -7,22 +7,80 @@ import sys
 import threading
 import time
 
-from http.server import ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import pytest
 
 ROOT = Path(__file__).parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT / "tools"))
 
-from gimbal_panel import Handler, _merge_stream_query, _safe_endpoint_label  # noqa: E402
+from gimbal_panel import Handler, _safe_endpoint_label  # noqa: E402
 from gimbalctl.imu import ImuSample  # noqa: E402
 from gimbalctl.imu_stream import ImuSampleBroadcaster, create_imu_stream_server  # noqa: E402
 
 
-def test_stream_proxy_preserves_configured_auth_query_and_adds_safe_options() -> None:
-    assert _merge_stream_query("access=secret&signature=a%20b", "access=browser&window=60") == (
-        "access=secret&signature=a%20b"
-    )
-    assert _merge_stream_query("", "window=60&signal=gyro") == "window=60&signal=gyro"
+@pytest.mark.parametrize(
+    ("configured_query", "request_query", "expected_query"),
+    (
+        (
+            "access=secret&signature=a%20b&empty=&plus=a+b",
+            "access=browser&window=60",
+            "access=secret&signature=a%20b&empty=&plus=a+b",
+        ),
+        ("", "window=60&signal=gyro%2Fx", "window=60&signal=gyro%2Fx"),
+    ),
+)
+def test_imu_stream_proxy_forwards_the_selected_query_bytes(
+    configured_query: str,
+    request_query: str,
+    expected_query: str,
+) -> None:
+    received_paths: list[str] = []
+    release_upstream = threading.Event()
+
+    class UpstreamHandler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802
+            received_paths.append(self.path)
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            self.wfile.write(b": connected\n\n")
+            self.wfile.flush()
+            release_upstream.wait(timeout=2)
+
+        def log_message(self, format: str, *args: object) -> None:
+            return
+
+    upstream_server = ThreadingHTTPServer(("127.0.0.1", 0), UpstreamHandler)
+    panel_server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    stream_url = f"http://127.0.0.1:{upstream_server.server_port}/stream"
+    if configured_query:
+        stream_url = f"{stream_url}?{configured_query}"
+    panel_server.imu_stream_url = stream_url
+    upstream_thread = threading.Thread(target=upstream_server.serve_forever, daemon=True)
+    panel_thread = threading.Thread(target=panel_server.serve_forever, daemon=True)
+    upstream_thread.start()
+    panel_thread.start()
+    connection: http.client.HTTPConnection | None = None
+    try:
+        connection = http.client.HTTPConnection(*panel_server.server_address, timeout=2)
+        connection.request("GET", f"/api/imu/stream?{request_query}", headers={"Accept": "text/event-stream"})
+        response = connection.getresponse()
+        assert response.status == 200
+        assert response.readline() == b": connected\n"
+        assert response.readline() == b"\n"
+        assert received_paths == [f"/stream?{expected_query}"]
+    finally:
+        if connection is not None:
+            connection.close()
+        release_upstream.set()
+        panel_server.shutdown()
+        panel_server.server_close()
+        upstream_server.shutdown()
+        upstream_server.server_close()
+        panel_thread.join(timeout=2)
+        upstream_thread.join(timeout=2)
 
 
 def test_stream_endpoint_log_hides_credentials() -> None:
