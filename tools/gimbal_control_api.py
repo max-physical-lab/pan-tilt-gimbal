@@ -1508,6 +1508,11 @@ class ApiState:
                         speed = bus.read_speed(
                             node_id,
                             timeout=POSITION_SPEED_FEEDBACK_TIMEOUT_SECONDS,
+                            # capture_position_reference() performs the full
+                            # duplicate-responder check before motion starts.
+                            # This in-motion telemetry sample must not hold up
+                            # the trajectory loop for the 12 ms collection window.
+                            collect_window=0.0,
                         )
                         sampled_at = time.monotonic()
                         self._position_speed_feedback_at[node_id] = sampled_at

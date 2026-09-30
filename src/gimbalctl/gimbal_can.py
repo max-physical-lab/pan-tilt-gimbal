@@ -665,11 +665,27 @@ class SlcanBus:
             observed_at=time.time(),
         )
 
-    def read_speed(self, node_id: int, *, timeout: float = 0.6) -> SpeedReading:
-        """Read 0x32 real-time speed in signed RPM."""
+    def read_speed(
+        self,
+        node_id: int,
+        *,
+        timeout: float = 0.6,
+        collect_window: float = 0.012,
+    ) -> SpeedReading:
+        """Read 0x32 real-time speed in signed RPM.
+
+        The default collection window checks for duplicate CAN responders.
+        A caller that has already qualified the node can set this to zero for
+        a latest-oriented sample without blocking on duplicate collection.
+        """
 
         frame = CanFrame(node_id, mks_command(node_id, 0x32))
-        replies = self.request_many(frame, expected_code=0x32, timeout=timeout, collect_window=0.012)
+        replies = self.request_many(
+            frame,
+            expected_code=0x32,
+            timeout=timeout,
+            collect_window=collect_window,
+        )
         unique = {reply.data for reply in replies}
         if not replies:
             raise CanTimeout(f"no speed response from CAN ID 0x{node_id:03x}")

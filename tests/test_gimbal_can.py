@@ -199,6 +199,27 @@ def test_raw_encoder_and_speed_are_decoded_from_manual_formats() -> None:
     assert decode_speed(speed) == -10
 
 
+def test_speed_read_can_skip_duplicate_collection_after_node_qualification(monkeypatch) -> None:
+    bus = SlcanBus(channel="/dev/fake")
+    calls = []
+
+    def read_reply(frame, *, expected_code, timeout, collect_window):
+        calls.append((frame, expected_code, timeout, collect_window))
+        return [CanFrame(frame.arbitration_id, bytes.fromhex("32 FFF6 28"))]
+
+    monkeypatch.setattr(bus, "request_many", read_reply)
+
+    default_reading = bus.read_speed(0x01, timeout=0.25)
+    fast_reading = bus.read_speed(0x01, timeout=0.05, collect_window=0.0)
+
+    assert default_reading.rpm == -10
+    assert fast_reading.rpm == -10
+    assert [call[1:] for call in calls] == [
+        (0x32, 0.25, 0.012),
+        (0x32, 0.05, 0.0),
+    ]
+
+
 def test_speed_enable_and_zero_commands_match_checksum_rule() -> None:
     assert speed_command(0x01, speed_rpm=0x140, acceleration=2).data == bytes.fromhex("F6 01 40 02 3A")
     assert speed_command(0x01, speed_rpm=0x140, clockwise=True, acceleration=2).data == bytes.fromhex("F6 81 40 02 BA")
