@@ -48,6 +48,19 @@ def test_operator_shell_answers_the_core_questions_without_backend_jargon() -> N
         assert leaked_term not in shell
 
 
+def test_experiment_research_controls_are_not_exposed_in_the_panel() -> None:
+    html = _panel()
+
+    for removed_control in (
+        "雙軸連續姿態路徑",
+        "平滑運動研究",
+        "開始連續路徑",
+        "開始速度階梯研究",
+        "/api/experiment/motion-speed-ladder",
+    ):
+        assert removed_control not in html
+
+
 def test_hardware_controls_start_locked_until_a_fresh_status_arrives() -> None:
     html = _panel()
     selectors = (

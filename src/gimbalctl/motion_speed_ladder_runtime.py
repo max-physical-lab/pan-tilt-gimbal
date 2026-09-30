@@ -40,7 +40,8 @@ MOTION_SETTLE_TIMEOUT_SECONDS = 90.0
 MOTION_SETTLE_TIMEOUT_MARGIN_SECONDS = 60.0
 UPDATE_RATE_BENCHMARK_EXCURSION_DEGREES = 3.0
 RESEARCH_EXCURSION_DEGREES = {1: 60.0, 2: 180.0}
-TRACE_POLL_INTERVAL_SECONDS = 0.02
+TRACE_COLLECTION_INTERVAL_SECONDS = 0.1
+MOTION_STATUS_POLL_INTERVAL_SECONDS = 0.02
 HEALTH_MONITOR_INTERVAL_SECONDS = 0.5
 
 
@@ -949,13 +950,20 @@ class MotionSpeedLadderRuntime:
     ) -> None:
         deadline = time.monotonic() + timeout_seconds
         next_health_check = 0.0
+        next_trace_collection = 0.0
         expected_axes = tuple(axes)
         while time.monotonic() < deadline:
             now = time.monotonic()
             if now >= next_health_check:
                 self._check_runtime_interlocks()
                 next_health_check = now + HEALTH_MONITOR_INTERVAL_SECONDS
-            self._collect_traces(command_sink, speed_sink, encoder_sink, "", wall_origin, monotonic_origin)
+            if now >= next_trace_collection:
+                # At the maximum 500 Hz command rate this fetches at most 50
+                # samples per axis, well below the 2,048-row RPC limit and
+                # 8,192-row ring buffer, while avoiding hundreds of local RPCs
+                # per second in the same process as the CAN control loop.
+                self._collect_traces(command_sink, speed_sink, encoder_sink, "", wall_origin, monotonic_origin)
+                next_trace_collection = now + TRACE_COLLECTION_INTERVAL_SECONDS
             if self._cancel.is_set():
                 raise _Cancelled()
             snapshot = self.motion_snapshot()
@@ -965,7 +973,7 @@ class MotionSpeedLadderRuntime:
             if all(state in {"ready", "settled"} for state in states.values()):
                 self._collect_traces(command_sink, speed_sink, encoder_sink, "", wall_origin, monotonic_origin)
                 return
-            if self._cancel.wait(TRACE_POLL_INTERVAL_SECONDS):
+            if self._cancel.wait(MOTION_STATUS_POLL_INTERVAL_SECONDS):
                 raise _Cancelled()
         raise SweepRuntimeError(f"axis motion did not reach encoder-settled state within {timeout_seconds:g}s")
 
@@ -1297,7 +1305,7 @@ class MotionSpeedLadderRuntime:
                 return True
             if any(value == "fault" for value in states):
                 return False
-            time.sleep(TRACE_POLL_INTERVAL_SECONDS)
+            time.sleep(MOTION_STATUS_POLL_INTERVAL_SECONDS)
         return False
 
     def _close_active_capture(self) -> None:
