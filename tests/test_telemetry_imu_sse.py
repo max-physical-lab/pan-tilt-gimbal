@@ -68,7 +68,7 @@ def test_http_error_reports_the_requested_observer_path() -> None:
         deadline = time.monotonic() + 2
         while client.status().error is None and time.monotonic() < deadline:
             time.sleep(0.01)
-        assert client.status().error == "OSError: IMU stream path / returned HTTP 404"
+        assert client.status().error == "OSError: IMU observer root path returned HTTP 404"
     finally:
         assert client.close()
         server.shutdown()

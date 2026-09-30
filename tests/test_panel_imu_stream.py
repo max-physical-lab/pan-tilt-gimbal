@@ -19,15 +19,15 @@ from gimbalctl.imu_stream import ImuSampleBroadcaster, create_imu_stream_server 
 
 
 def test_stream_proxy_preserves_configured_auth_query_and_adds_safe_options() -> None:
-    assert _merge_stream_query("access=secret&mode=observer", "access=browser&window=60") == (
-        "access=secret&mode=observer&window=60"
+    assert _merge_stream_query("access=secret&signature=a%20b", "access=browser&window=60") == (
+        "access=secret&signature=a%20b"
     )
     assert _merge_stream_query("", "window=60&signal=gyro") == "window=60&signal=gyro"
 
 
 def test_stream_endpoint_log_hides_credentials() -> None:
     assert _safe_endpoint_label("https://user:secret@example.test/stream?token=private") == (
-        "https://example.test/stream"
+        "https://example.test"
     )
 
 

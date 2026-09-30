@@ -20,7 +20,7 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.error import HTTPError, URLError
-from urllib.parse import parse_qs, parse_qsl, urlencode, urlsplit, urlunsplit
+from urllib.parse import parse_qs, urlsplit, urlunsplit
 from urllib.request import Request, urlopen
 
 
@@ -243,18 +243,12 @@ def _runtime_identity(component: str) -> dict[str, object]:
 
 
 def _merge_stream_query(configured_query: str, request_query: str) -> str:
-    """Keep configured endpoint parameters authoritative and add non-conflicting request options."""
-    configured_pairs = parse_qsl(configured_query, keep_blank_values=True)
-    configured_keys = {key for key, _value in configured_pairs}
-    request_pairs = [
-        (key, value) for key, value in parse_qsl(request_query, keep_blank_values=True)
-        if key not in configured_keys
-    ]
-    return urlencode([*configured_pairs, *request_pairs])
+    """Preserve configured query bytes exactly; otherwise forward browser options unchanged."""
+    return configured_query or request_query
 
 
 def _safe_endpoint_label(value: str) -> str:
-    """Return an endpoint label without userinfo or query credentials."""
+    """Return an endpoint authority without userinfo, path, or query credentials."""
     parts = urlsplit(value)
     hostname = parts.hostname or ""
     if ":" in hostname:
@@ -263,7 +257,7 @@ def _safe_endpoint_label(value: str) -> str:
         port = f":{parts.port}" if parts.port is not None else ""
     except ValueError:
         port = ""
-    return urlunsplit((parts.scheme, f"{hostname}{port}", parts.path, "", ""))
+    return urlunsplit((parts.scheme, f"{hostname}{port}", "", "", ""))
 
 
 TELEMETRY_RUNTIME_PATHS = (

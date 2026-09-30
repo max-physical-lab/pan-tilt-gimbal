@@ -127,7 +127,13 @@ class ImuSseClient:
                     self._active_socket = connection.sock
                 response = connection.getresponse()
                 if response.status != 200:
-                    raise OSError(f"IMU stream path {parts.path or '/'} returned HTTP {response.status}")
+                    if parts.path in {"", "/"}:
+                        endpoint_label = "observer root path"
+                    elif parts.path == "/stream":
+                        endpoint_label = "standard stream path"
+                    else:
+                        endpoint_label = "configured custom path"
+                    raise OSError(f"IMU {endpoint_label} returned HTTP {response.status}")
                 self._set_connection(True, None)
                 reconnect_delay = 0.25
                 event_lines: list[bytes] = []
