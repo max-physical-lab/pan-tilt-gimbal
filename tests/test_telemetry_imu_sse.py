@@ -62,13 +62,15 @@ def test_http_error_reports_endpoint_class_without_echoing_custom_path() -> None
     server.daemon_threads = True
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
-    client = ImuSseClient(f"http://127.0.0.1:{server.server_port}/")
+    custom_path = "/private-token-regression"
+    client = ImuSseClient(f"http://127.0.0.1:{server.server_port}{custom_path}")
     try:
         client.start()
         deadline = time.monotonic() + 2
         while client.status().error is None and time.monotonic() < deadline:
             time.sleep(0.01)
-        assert client.status().error == "OSError: IMU observer root path returned HTTP 404"
+        assert client.status().error == "OSError: IMU configured custom path returned HTTP 404"
+        assert custom_path not in client.status().error
     finally:
         assert client.close()
         server.shutdown()

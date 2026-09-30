@@ -52,18 +52,29 @@ def test_imu_stream_proxy_forwards_the_selected_query_bytes(
         def log_message(self, format: str, *args: object) -> None:
             return
 
-    upstream_server = ThreadingHTTPServer(("127.0.0.1", 0), UpstreamHandler)
-    panel_server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    stream_url = f"http://127.0.0.1:{upstream_server.server_port}/stream"
-    if configured_query:
-        stream_url = f"{stream_url}?{configured_query}"
-    panel_server.imu_stream_url = stream_url
-    upstream_thread = threading.Thread(target=upstream_server.serve_forever, daemon=True)
-    panel_thread = threading.Thread(target=panel_server.serve_forever, daemon=True)
-    upstream_thread.start()
-    panel_thread.start()
+    servers: list[ThreadingHTTPServer] = []
+    serving_servers: list[ThreadingHTTPServer] = []
+    threads: list[threading.Thread] = []
     connection: http.client.HTTPConnection | None = None
     try:
+        upstream_server = ThreadingHTTPServer(("127.0.0.1", 0), UpstreamHandler)
+        servers.append(upstream_server)
+        panel_server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        servers.append(panel_server)
+        stream_url = f"http://127.0.0.1:{upstream_server.server_port}/stream"
+        if configured_query:
+            stream_url = f"{stream_url}?{configured_query}"
+        panel_server.imu_stream_url = stream_url
+
+        upstream_thread = threading.Thread(target=upstream_server.serve_forever, daemon=True)
+        upstream_thread.start()
+        threads.append(upstream_thread)
+        serving_servers.append(upstream_server)
+        panel_thread = threading.Thread(target=panel_server.serve_forever, daemon=True)
+        panel_thread.start()
+        threads.append(panel_thread)
+        serving_servers.append(panel_server)
+
         connection = http.client.HTTPConnection(*panel_server.server_address, timeout=2)
         connection.request("GET", f"/api/imu/stream?{request_query}", headers={"Accept": "text/event-stream"})
         response = connection.getresponse()
@@ -75,12 +86,12 @@ def test_imu_stream_proxy_forwards_the_selected_query_bytes(
         if connection is not None:
             connection.close()
         release_upstream.set()
-        panel_server.shutdown()
-        panel_server.server_close()
-        upstream_server.shutdown()
-        upstream_server.server_close()
-        panel_thread.join(timeout=2)
-        upstream_thread.join(timeout=2)
+        for server in reversed(serving_servers):
+            server.shutdown()
+        for server in reversed(servers):
+            server.server_close()
+        for thread in reversed(threads):
+            thread.join(timeout=2)
 
 
 def test_stream_endpoint_log_hides_credentials() -> None:
