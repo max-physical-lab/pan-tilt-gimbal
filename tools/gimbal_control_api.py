@@ -95,6 +95,8 @@ CAN_COMMAND_TIMEOUT = 0.45
 POSITION_ENCODER_TIMEOUT_RETRIES = 1
 POSITION_SPEED_FEEDBACK_INTERVAL_SECONDS = 0.1
 POSITION_SPEED_FEEDBACK_TIMEOUT_SECONDS = 0.25
+MOTOR_POWER_OBSERVATION_INTERVAL_SECONDS = 0.05
+MOTION_POWER_OBSERVATION_MAX_AGE_SECONDS = 0.15
 SPEED_LEASE_SECONDS = 1.5
 SPEED_WATCHDOG_INTERVAL = 0.2
 MOTION_TRACE_SAMPLE_INTERVAL = 0.2
@@ -506,6 +508,10 @@ class ApiState:
         self._motion_trace_sequence = 0
         self._motion_trace_metrics = {"encoder_samples": 0, "busy_skips": 0, "read_errors": 0}
         self.motor_power = PinctrlLine(MOTOR_POWER_GPIO, active_high=True)
+        self._motor_power_observation_lock = threading.Lock()
+        self._motor_power_observation: GpioState | None = self.motor_power.read()
+        self._motor_power_observed_at = time.monotonic()
+        self._motor_power_observation_error: str | None = None
         self._event_lock = threading.Lock()
         self._event_sequence = 0
         self._event_history: deque[dict[str, Any]] = deque(maxlen=EVENT_HISTORY_LIMIT)
@@ -574,6 +580,7 @@ class ApiState:
             reason="api_process_started",
         )
         self._safety_stop = threading.Event()
+        self._motor_power_stop = threading.Event()
         self._motion_control_stop = threading.Event()
         self._motion_trace_stop = threading.Event()
         self._motion_trace_wakeup = threading.Event()
@@ -585,6 +592,11 @@ class ApiState:
         self._safety_thread = threading.Thread(
             target=self._safety_loop,
             name="gimbal-safety-watchdog",
+            daemon=True,
+        )
+        self._motor_power_thread = threading.Thread(
+            target=self._motor_power_observation_loop,
+            name="gimbal-motor-power-readback",
             daemon=True,
         )
         self._motion_control_thread = threading.Thread(
@@ -614,6 +626,7 @@ class ApiState:
                 details={"gpio17_changed": False, "can_command_sent": False},
             )
         self._safety_thread.start()
+        self._motor_power_thread.start()
         self._motion_control_thread.start()
         self._motion_trace_thread.start()
         self._status_thread.start()
@@ -622,6 +635,58 @@ class ApiState:
 
     def open_bus(self) -> SlcanBus:
         return SlcanBus(self.channel or find_canable_channel())
+
+    def _publish_motor_power_observation(
+        self,
+        state: GpioState | None,
+        *,
+        error: str | None = None,
+        observed_at: float | None = None,
+    ) -> None:
+        sample_time = time.monotonic() if observed_at is None else observed_at
+        lock = getattr(self, "_motor_power_observation_lock", None)
+        if lock is None:
+            self._motor_power_observation = state
+            self._motor_power_observed_at = sample_time
+            self._motor_power_observation_error = error
+            return
+        with lock:
+            if sample_time < self._motor_power_observed_at:
+                return
+            self._motor_power_observation = state
+            self._motor_power_observed_at = sample_time
+            self._motor_power_observation_error = error
+
+    def _motion_motor_power_state(
+        self,
+        *,
+        now: float | None = None,
+    ) -> tuple[bool | None, str | None]:
+        now = time.monotonic() if now is None else now
+        with self._motor_power_observation_lock:
+            state = self._motor_power_observation
+            observed_at = self._motor_power_observed_at
+            error = self._motor_power_observation_error
+        if state is None:
+            return None, error or "GPIO17 power state is unavailable"
+        age = now - observed_at
+        if age < 0.0 or age > MOTION_POWER_OBSERVATION_MAX_AGE_SECONDS:
+            return None, "GPIO17 power observation is stale"
+        return state.logical_on, None
+
+    def _motor_power_observation_loop(self) -> None:
+        while not self._motor_power_stop.wait(MOTOR_POWER_OBSERVATION_INTERVAL_SECONDS):
+            sampled_at = time.monotonic()
+            try:
+                state = self.motor_power.read()
+            except GpioError as exc:
+                self._publish_motor_power_observation(
+                    None,
+                    error=f"{type(exc).__name__}: {exc}",
+                    observed_at=sampled_at,
+                )
+            else:
+                self._publish_motor_power_observation(state, observed_at=sampled_at)
 
     def _experiment_set_active(self, session_id: str | None) -> None:
         # The gate serializes ownership changes against each complete manual
@@ -1470,14 +1535,23 @@ class ApiState:
             setpoints = []
             successfully_sent_nodes: set[int] = set()
             try:
-                if not self.motor_power.read().logical_on:
+                motor_power_on, motor_power_error = self._motion_motor_power_state()
+                if motor_power_on is not True:
                     for node_id in AXES:
                         if self.motion_runtime.has_active_motion(node_id):
-                            self.motion_runtime.fail(node_id, "GPIO17 motor power became unavailable")
+                            self.motion_runtime.fail(
+                                node_id,
+                                motor_power_error or "GPIO17 motor power became unavailable",
+                            )
                     self._record_event(
                         "planned_position_fault",
                         source="position_controller",
-                        reason="motor_power_unavailable_during_motion",
+                        reason=(
+                            "motor_power_unavailable_during_motion"
+                            if motor_power_on is False
+                            else "motor_power_observation_unavailable_during_motion"
+                        ),
+                        details={"error": motor_power_error},
                     )
                     continue
 
@@ -2715,6 +2789,7 @@ class ApiState:
 
     def _initial_status(self) -> dict[str, Any]:
         motor_power = self.motor_power.read()
+        self._publish_motor_power_observation(motor_power)
         fan = _fan_payload()
         if motor_power.logical_on:
             axes = [_loading_axis(node_id, metadata) for node_id, metadata in AXES.items()]
@@ -2833,6 +2908,7 @@ class ApiState:
                 details={"timeout_seconds": 15.0, "motor_power_cut": False},
             )
         self._safety_stop.set()
+        self._motor_power_stop.set()
         self._motion_control_stop.set()
         self._motion_trace_stop.set()
         self._motion_trace_wakeup.set()
@@ -2840,6 +2916,7 @@ class ApiState:
         self._health_stop.set()
         self._status_wakeup.set()
         self._safety_thread.join(timeout=1.0)
+        self._motor_power_thread.join(timeout=2.5)
         self._motion_control_thread.join(timeout=1.0)
         self._motion_trace_thread.join(timeout=1.0)
         self._status_thread.join(timeout=1.0)
@@ -3646,6 +3723,7 @@ class ApiState:
                     power_transition=True,
                 )
                 raise
+            self._publish_motor_power_observation(gpio)
             self._record_event(
                 "motor_power_on" if enabled else "motor_power_off",
                 source="api",

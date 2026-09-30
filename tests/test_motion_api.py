@@ -14,6 +14,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
 
+from gimbalctl.gpio import GpioState
 from gimbal_control_api import (
     ApiState,
     Handler,
@@ -71,6 +72,51 @@ def test_position_speed_feedback_due_axis_selection_is_round_robin() -> None:
     assert _next_due_position_speed_axis([1, 2], 2) == 1
     assert _next_due_position_speed_axis([2], 1) == 2
     assert _next_due_position_speed_axis([], 1) is None
+
+
+def test_motion_power_guard_uses_fresh_cache_and_fails_closed_when_stale() -> None:
+    api = object.__new__(ApiState)
+    api._motor_power_observation_lock = threading.Lock()
+    api._motor_power_observation = GpioState(
+        pin=17,
+        physical_level=1,
+        logical_on=True,
+        raw="GPIO17 high",
+    )
+    api._motor_power_observed_at = 10.0
+    api._motor_power_observation_error = None
+
+    class _UnexpectedGpioRead:
+        @staticmethod
+        def read() -> None:
+            raise AssertionError("motion loop must not spawn a GPIO read subprocess")
+
+    api.motor_power = _UnexpectedGpioRead()
+    assert api._motion_motor_power_state(now=10.05) == (True, None)
+    assert api._motion_motor_power_state(now=10.2) == (
+        None,
+        "GPIO17 power observation is stale",
+    )
+
+    api._publish_motor_power_observation(
+        GpioState(pin=17, physical_level=0, logical_on=False, raw="GPIO17 low"),
+        observed_at=10.2,
+    )
+    api._publish_motor_power_observation(
+        GpioState(pin=17, physical_level=1, logical_on=True, raw="GPIO17 high"),
+        observed_at=10.19,
+    )
+    assert api._motion_motor_power_state(now=10.21) == (False, None)
+
+    api._publish_motor_power_observation(
+        None,
+        error="GpioError: pinctrl failed",
+        observed_at=10.22,
+    )
+    assert api._motion_motor_power_state(now=10.23) == (
+        None,
+        "GpioError: pinctrl failed",
+    )
 
 
 def test_api_starts_path_under_one_owner_and_clears_both_speed_leases() -> None:
