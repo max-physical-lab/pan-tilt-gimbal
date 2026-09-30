@@ -539,16 +539,36 @@ class Observer:
         if not math.isfinite(age) or age < 0 or age > CAPTURE_OWNER_MAX_AGE_SECONDS:
             return "unknown", "gimbal API session status is stale"
         gimbal = latest.get("gimbal")
-        experiment = gimbal.get("experiment") if isinstance(gimbal, dict) else None
-        if not isinstance(experiment, dict):
+        if not isinstance(gimbal, dict):
             return "unknown", "gimbal API has not yet published experiment ownership"
-        if experiment.get("session_id") != session_id:
-            if experiment.get("state") in {"preflight", "calibrating", "running", "stopping"}:
+
+        owners = (
+            (
+                "experiment",
+                {"preflight", "calibrating", "running", "stopping"},
+            ),
+            (
+                "motion_speed_ladder",
+                {"preflight", "qualifying_update_rate", "running", "cancelling", "finalizing"},
+            ),
+        )
+        matching_owner: tuple[str, str] | None = None
+        for owner_key, active_states in owners:
+            owner = gimbal.get(owner_key)
+            if not isinstance(owner, dict):
+                continue
+            owner_session_id = owner.get("session_id")
+            owner_state = owner.get("state")
+            if owner_session_id == session_id:
+                if owner_state not in active_states:
+                    return "inactive", f"{owner_key} is not active: {owner_state}"
+                matching_owner = (owner_key, str(owner_state))
+            elif owner_state in active_states:
                 return "inactive", "another experiment session owns the active capture channel"
-            return "unknown", "gimbal API has not yet observed the requested experiment session"
-        if experiment.get("state") not in {"preflight", "calibrating", "running", "stopping"}:
-            return "inactive", f"experiment is not active: {experiment.get('state')}"
-        return "active", ""
+
+        if matching_owner is not None:
+            return "active", ""
+        return "unknown", "gimbal API has not yet observed the requested experiment session"
 
     def _read_capture_request(self) -> dict[str, Any] | None:
         try:

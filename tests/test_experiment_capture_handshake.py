@@ -7,15 +7,26 @@ import time
 import uuid
 from pathlib import Path
 
+import pytest
+
 sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
 
 from gimbal_control_api import ApiState
 from gimbal_imu_observer import ImuSample, Observer
 
 
+@pytest.mark.parametrize(
+    ("owner_key", "owner_state"),
+    [
+        ("experiment", "running"),
+        ("motion_speed_ladder", "qualifying_update_rate"),
+    ],
+)
 def test_api_and_observer_complete_request_id_bound_capture_handshake(
     tmp_path: Path,
     monkeypatch,
+    owner_key: str,
+    owner_state: str,
 ) -> None:
     runtime_dir = tmp_path / "runtime"
     capture_root = tmp_path / "captures"
@@ -40,7 +51,11 @@ def test_api_and_observer_complete_request_id_bound_capture_handshake(
     run_id = str(uuid.uuid4())
     observer.api.latest = {
         "received_monotonic": time.monotonic(),
-        "gimbal": {"experiment": {"session_id": session_id, "state": "running"}},
+        "gimbal": {
+            "experiment": {"session_id": None, "state": "idle"},
+            "motion_speed_ladder": {"session_id": None, "state": "idle"},
+            owner_key: {"session_id": session_id, "state": owner_state},
+        },
     }
     metadata = {"purpose": "capture-handshake-test"}
 
