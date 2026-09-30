@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import pwd
+import re
 import subprocess
 import stat
 from unittest.mock import Mock, patch
@@ -16,6 +17,7 @@ import pytest
 
 from tools import gimbal_imu_observer_deploy as imu_observer_deploy
 from tools import gimbal_camera_stream_deploy as camera_stream_deploy
+from tools import gimbal_control_runtime_deploy as control_runtime_deploy
 from tools import gimbal_release as release
 from tools import gimbal_tft_status_deploy
 
@@ -24,6 +26,20 @@ COMMIT = release.APPROVED_MIGRATION_COMMIT
 BASE = "0" * 40
 OTHER_COMMIT = "b" * 40
 OTHER_HEAD = "c" * 40
+
+
+def _load_control_runtime_remote_helpers(*names: str) -> dict:
+    tree = ast.parse(control_runtime_deploy.REMOTE_SOURCE)
+    selected = [
+        node
+        for node in tree.body
+        if isinstance(node, ast.FunctionDef) and node.name in names
+    ]
+    assert {node.name for node in selected} == set(names)
+    namespace = {"re": re}
+    module = ast.Module(body=selected, type_ignores=[])
+    exec(compile(module, "<control-runtime-remote-helpers>", "exec"), namespace)
+    return namespace
 
 
 def test_approved_tft_migration_deployer_hash_matches_repository_source() -> None:
@@ -49,11 +65,70 @@ def test_approved_tft_status_adapter_hash_matches_repository_source() -> None:
 def test_approved_camera_stream_adapter_hashes_match_repository_source() -> None:
     root = Path(__file__).parents[1]
     wrapper = root / release.CAMERA_STREAM_DEPLOYER
-    engine = root / release.CAMERA_STREAM_ENGINE
+    # Release adapters are commit-pinned; an unrelated unstaged edit to the
+    # camera adapter must not redefine the hash accepted by the release CLI.
+    engine = subprocess.run(
+        ["git", "show", f"HEAD:{release.CAMERA_STREAM_ENGINE}"],
+        cwd=root,
+        check=True,
+        stdout=subprocess.PIPE,
+    ).stdout
     assert hashlib.sha256(wrapper.read_bytes()).hexdigest() == release.APPROVED_CAMERA_STREAM_DEPLOYER_SHA256
-    assert hashlib.sha256(engine.read_bytes()).hexdigest() == release.APPROVED_CAMERA_STREAM_ENGINE_SHA256
+    assert hashlib.sha256(engine).hexdigest() == release.APPROVED_CAMERA_STREAM_ENGINE_SHA256
     assert release.CAMERA_STREAM_RUNTIME_CHECKS == camera_stream_deploy.RUNTIME_CHECKS
     assert release.CAMERA_STREAM_PREFLIGHT_CHECKS == camera_stream_deploy.PREFLIGHT_CHECKS
+
+
+def test_approved_control_runtime_adapter_hashes_and_remote_source_match() -> None:
+    root = Path(__file__).parents[1]
+    wrapper = root / release.CONTROL_RUNTIME_DEPLOYER
+    engine = root / release.CONTROL_RUNTIME_ENGINE
+    assert hashlib.sha256(wrapper.read_bytes()).hexdigest() == release.APPROVED_CONTROL_RUNTIME_DEPLOYER_SHA256
+    assert hashlib.sha256(engine.read_bytes()).hexdigest() == release.APPROVED_CONTROL_RUNTIME_ENGINE_SHA256
+    compile(control_runtime_deploy.REMOTE_SOURCE, "<control-runtime-remote>", "exec")
+    remote_checks = ast.parse(control_runtime_deploy.REMOTE_SOURCE)
+    constants = {
+        node.targets[0].id: node.value
+        for node in remote_checks.body
+        if isinstance(node, ast.Assign)
+        and len(node.targets) == 1
+        and isinstance(node.targets[0], ast.Name)
+        and node.targets[0].id in {"PREFLIGHT_CHECKS", "RUNTIME_CHECKS"}
+    }
+    remote_prefight = ast.literal_eval(constants["PREFLIGHT_CHECKS"])
+    remote_runtime = ast.literal_eval(constants["RUNTIME_CHECKS"])
+    assert release.CONTROL_RUNTIME_PREFLIGHT_CHECKS == frozenset(remote_prefight)
+    assert release.CONTROL_RUNTIME_RUNTIME_CHECKS == frozenset(remote_runtime)
+
+
+def test_control_runtime_execstart_normalization_ignores_only_runtime_fields() -> None:
+    first = (
+        "{ path=/usr/bin/python3 ; argv[]=/usr/bin/python3 /opt/gimbal/api.py ; "
+        "ignore_errors=no ; start_time=[1.2s] ; stop_time=[n/a] ; pid=321 ; code=(null) ; status=0/0 }"
+    )
+    restarted = first.replace("start_time=[1.2s]", "start_time=[2.4s]").replace("pid=321", "pid=654")
+    changed_command = restarted.replace("/opt/gimbal/api.py", "/tmp/other-api.py")
+    normalize = _load_control_runtime_remote_helpers("normalized_exec_start")["normalized_exec_start"]
+
+    assert normalize(first) == normalize(restarted)
+    assert normalize(first) != normalize(changed_command)
+
+
+def test_control_runtime_requires_fresh_52hz_imu_after_service_restart() -> None:
+    payload = {
+        "gimbal": {
+            "imu": {
+                "state": "sampling_52hz",
+                "fresh": True,
+                "latest": {"metrics": {"gyro_sample_rate_hz": 53.0, "accel_sample_rate_hz": 52.5}},
+            }
+        }
+    }
+
+    remote = _load_control_runtime_remote_helpers("api_gimbal", "imu_observer_ready")
+    assert remote["imu_observer_ready"](payload)
+    payload["gimbal"]["imu"]["latest"]["metrics"]["gyro_sample_rate_hz"] = True
+    assert not remote["imu_observer_ready"](payload)
 
 
 def test_imu_observer_release_gate_matches_all_adapter_runtime_checks() -> None:
@@ -202,11 +277,36 @@ def make_camera_stream_git(*, dirty: set[str] | None = None) -> tuple[FakeGit, b
         for path in release.CAMERA_STREAM_ARTIFACTS
     }
     wrapper = (repository / release.CAMERA_STREAM_DEPLOYER).read_bytes()
-    engine = (repository / release.CAMERA_STREAM_ENGINE).read_bytes()
+    engine = subprocess.run(
+        ["git", "show", f"HEAD:{release.CAMERA_STREAM_ENGINE}"],
+        cwd=repository,
+        check=True,
+        stdout=subprocess.PIPE,
+    ).stdout
     files[release.CAMERA_STREAM_DEPLOYER] = ("100755", wrapper)
     files[release.CAMERA_STREAM_ENGINE] = ("100644", engine)
     paths = (*release.CAMERA_STREAM_ARTIFACTS, release.CAMERA_STREAM_DEPLOYER, release.CAMERA_STREAM_ENGINE)
     return FakeGit(files, [("M", path) for path in paths], dirty=dirty), wrapper
+
+
+def make_control_runtime_git(*, dirty: set[str] | None = None) -> tuple[FakeGit, bytes, bytes]:
+    repository = Path(__file__).parents[1]
+    files = {
+        path: ("100644", (repository / path).read_bytes())
+        for path in release.CONTROL_RUNTIME_ARTIFACTS
+    }
+    wrapper = (repository / release.CONTROL_RUNTIME_DEPLOYER).read_bytes()
+    engine = (repository / release.CONTROL_RUNTIME_ENGINE).read_bytes()
+    files[release.CONTROL_RUNTIME_DEPLOYER] = ("100755", wrapper)
+    files[release.CONTROL_RUNTIME_ENGINE] = ("100644", engine)
+    changed = (
+        "src/gimbalctl/axis_calibration.py",
+        "src/gimbalctl/motion_runtime.py",
+        "tools/gimbal_control_api.py",
+        release.CONTROL_RUNTIME_DEPLOYER,
+        release.CONTROL_RUNTIME_ENGINE,
+    )
+    return FakeGit(files, [("M", path) for path in changed], dirty=dirty), wrapper, engine
 
 
 @pytest.fixture
@@ -316,10 +416,101 @@ def test_control_runtime_api_facade_and_local_panel_paths_have_explicit_owners()
     assert release.component_for_path("deploy/com.chenliangyu.pan-tilt-gimbal-panel.plist") == "local-panel"
     assert release.component_for_path("web/gimbal_panel.html") == "tailnet-panel"
     assert release.component_for_path("tools/__init__.py") == "release-tooling"
-    assert release.COMPONENTS["gimbal-control-runtime"]["supported"] is False
+    assert release.COMPONENTS["gimbal-control-runtime"]["supported"] is True
     assert release.COMPONENTS["gimbal-api"]["supported"] is False
     assert release.COMPONENTS["local-panel"]["supported"] is False
     assert release.COMPONENTS["tailnet-panel"]["supported"] is True
+
+
+def test_control_runtime_manifest_pins_exact_monolithic_artifacts_and_service(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / release.REPOSITORY_NAME
+    root.mkdir()
+    git, wrapper, engine = make_control_runtime_git()
+    monkeypatch.setattr(release, "APPROVED_CONTROL_RUNTIME_DEPLOYER_SHA256", hashlib.sha256(wrapper).hexdigest())
+    monkeypatch.setattr(release, "APPROVED_CONTROL_RUNTIME_ENGINE_SHA256", hashlib.sha256(engine).hexdigest())
+
+    manifest = release.build_manifest(root, "base", git=git, created_at_utc="2026-09-30T00:00:00Z")
+    component = next(item for item in manifest["components"] if item["id"] == "gimbal-control-runtime")
+
+    assert component["apply_supported"] is True
+    assert [item["path"] for item in component["transfer_artifacts"]] == list(release.CONTROL_RUNTIME_ARTIFACTS)
+    assert component["deployer"] == {
+        "path": release.CONTROL_RUNTIME_DEPLOYER,
+        "mode": "100755",
+        "sha256": hashlib.sha256(wrapper).hexdigest(),
+    }
+    assert component["adapter_engine"] == {
+        "path": release.CONTROL_RUNTIME_ENGINE,
+        "mode": "100644",
+        "sha256": hashlib.sha256(engine).hexdigest(),
+    }
+    assert component["services"] == [release._service("pan-tilt-gimbal-api.service", "restart")]
+    assert set(component["changed_paths"]) == {
+        "src/gimbalctl/axis_calibration.py",
+        "src/gimbalctl/motion_runtime.py",
+        "tools/gimbal_control_api.py",
+    }
+
+
+def make_control_runtime_preflight(manifest: dict) -> dict:
+    receipt = {
+        "schema": release.PREFLIGHT_SCHEMA,
+        "manifest_sha256": manifest["manifest_sha256"],
+        "created_at_utc": release._now_utc(),
+        "host": release.LYRA_HOST,
+        "target": release.LYRA_TARGET,
+        "component_id": "gimbal-control-runtime",
+        "passed": True,
+        "checks": {key: True for key in release.CONTROL_RUNTIME_PREFLIGHT_CHECKS},
+        "evidence": {"gpio17": {"physical_level": 0, "enabled": False}},
+    }
+    receipt["preflight_sha256"] = release._record_digest(receipt, "preflight_sha256")
+    return receipt
+
+
+def test_control_runtime_apply_requires_full_receipt_and_records_rollback_backup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / release.REPOSITORY_NAME
+    root.mkdir()
+    git, wrapper, engine = make_control_runtime_git()
+    monkeypatch.setattr(release, "APPROVED_CONTROL_RUNTIME_DEPLOYER_SHA256", hashlib.sha256(wrapper).hexdigest())
+    monkeypatch.setattr(release, "APPROVED_CONTROL_RUNTIME_ENGINE_SHA256", hashlib.sha256(engine).hexdigest())
+    manifest = release.build_manifest(root, "base", git=git, created_at_utc="2026-09-30T00:00:00Z")
+    component = next(item for item in manifest["components"] if item["id"] == "gimbal-control-runtime")
+    release_id = release._release_id(component, manifest["commit"])
+    preflight_path = tmp_path / "preflight.json"
+    preflight_path.write_text(json.dumps(make_control_runtime_preflight(manifest)), encoding="utf-8")
+    receipt_path = tmp_path / "release.json"
+    deployment = {
+        "status": "success",
+        "release_id": release_id,
+        "rollback_supported": True,
+        "gpio17_or_can_commands_sent": False,
+        "backup_directory": (
+            "/home/chenliangyu/pan-tilt-gimbal/releases/control-runtime-backups/"
+            f"20260930T010203Z-{release_id[:12]}.json"
+        ),
+        "checks": {key: True for key in release.CONTROL_RUNTIME_RUNTIME_CHECKS},
+    }
+    with (
+        patch.object(release, "GitRepository", return_value=git),
+        patch.object(release, "_run_control_runtime_adapter", return_value=deployment) as adapter,
+    ):
+        result = release.apply_release(root, manifest, preflight_path, receipt_path)
+
+    adapter.assert_called_once_with(root, "apply", component, manifest["commit"])
+    assert result["receipt"]["component_ids"] == ["gimbal-control-runtime"]
+    assert result["receipt"]["backup"]["directory"] == deployment["backup_directory"]
+    release._validate_success_receipt(result["receipt"])
+
+    invalid_receipt = deepcopy(result["receipt"])
+    invalid_receipt["safety_receipts"]["gpio17_unchanged"] = False
+    seal_receipt(invalid_receipt)
+    with pytest.raises(release.ReleaseError, match="safety evidence"):
+        release._validate_success_receipt(invalid_receipt)
 
 
 def test_unknown_deploy_path_fails_closed():
@@ -670,6 +861,72 @@ def test_camera_stream_plan_registers_exact_files_and_leaves_camera_disabled(tmp
     assert release.component_for_path(release.CAMERA_STREAM_ENGINE) == "camera-stream"
 
 
+def test_camera_verify_accepts_pinned_historical_adapter_from_source_commit(tmp_path: Path) -> None:
+    repository = Path(__file__).parents[1]
+    root = tmp_path
+    for path in (release.CAMERA_STREAM_DEPLOYER, release.CAMERA_STREAM_ENGINE):
+        committed = subprocess.run(
+            ["git", "show", f"HEAD:{path}"],
+            cwd=repository,
+            check=True,
+            stdout=subprocess.PIPE,
+        ).stdout
+        destination = root / path
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.write_bytes(committed)
+    old_wrapper = b"historical camera wrapper"
+    old_engine = b"historical camera engine"
+    old_artifacts = {
+        release.CAMERA_STREAM_DEPLOYER: ("100755", old_wrapper),
+        release.CAMERA_STREAM_ENGINE: ("100644", old_engine),
+    }
+
+    class HistoricalGit:
+        def __init__(self, _root: Path) -> None:
+            pass
+
+        def file_at(self, _commit: str, path: str) -> tuple[str, bytes] | None:
+            return old_artifacts.get(path)
+
+    transfer_artifacts = []
+    for path in release.CAMERA_STREAM_ARTIFACTS:
+        source = repository / path
+        transfer_artifacts.append(
+            {"path": path, "mode": "100644", "sha256": hashlib.sha256(source.read_bytes()).hexdigest()}
+        )
+    component = {
+        "id": "camera-stream",
+        "deployer": {
+            "path": release.CAMERA_STREAM_DEPLOYER,
+            "mode": "100755",
+            "sha256": hashlib.sha256(old_wrapper).hexdigest(),
+        },
+        "adapter_engine": {
+            "path": release.CAMERA_STREAM_ENGINE,
+            "mode": "100644",
+            "sha256": hashlib.sha256(old_engine).hexdigest(),
+        },
+        "transfer_artifacts": transfer_artifacts,
+    }
+    stdout = b'{"passed":true,"status":"verified"}'
+    with (
+        patch.object(release, "GitRepository", HistoricalGit),
+        patch.object(
+            release.subprocess,
+            "run",
+            return_value=subprocess.CompletedProcess([], 0, stdout=stdout, stderr=b""),
+        ) as run,
+    ):
+        result = release._run_camera_stream_adapter(root, "verify", component, "a" * 40)
+
+    assert result["passed"] is True
+    assert run.call_count == 1
+    component["deployer"]["sha256"] = release.APPROVED_CAMERA_STREAM_DEPLOYER_SHA256
+    with patch.object(release, "GitRepository", HistoricalGit):
+        with pytest.raises(release.ReleaseError, match="pinned camera-stream release engine"):
+            release._run_camera_stream_adapter(root, "apply", component, "a" * 40)
+
+
 def test_camera_stream_apply_receipt_and_rollback_are_pinned_to_the_camera_adapter(
     tmp_path: Path,
 ) -> None:
@@ -943,6 +1200,25 @@ def test_manifest_revalidation_detects_candidate_hash_change(migration_release):
         release.revalidate_manifest(root, manifest, check_dirty=False, git=git)
 
 
+def test_camera_historical_engine_manifest_is_read_only_verifiable(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    root = tmp_path / release.REPOSITORY_NAME
+    root.mkdir()
+    git, _wrapper = make_camera_stream_git()
+    historical_engine = b"historical, reviewed camera verifier engine\n"
+    git.files[release.CAMERA_STREAM_ENGINE] = ("100644", historical_engine)
+    historical_hash = hashlib.sha256(historical_engine).hexdigest()
+    current_hash = release.APPROVED_CAMERA_STREAM_ENGINE_SHA256
+    monkeypatch.setattr(release, "APPROVED_CAMERA_STREAM_ENGINE_SHA256", historical_hash)
+    manifest = release.build_manifest(root, "base", git=git, created_at_utc="2026-09-28T00:00:00Z")
+    assert manifest["components"][0]["apply_supported"] is True
+
+    monkeypatch.setattr(release, "APPROVED_CAMERA_STREAM_ENGINE_SHA256", current_hash)
+    with pytest.raises(release.ReleaseError, match="no longer match Git"):
+        release.revalidate_manifest(root, manifest, check_dirty=False, git=git)
+
+    release.revalidate_manifest(root, manifest, check_dirty=False, git=git, for_verify=True)
+
+
 def test_saved_manifest_digest_detects_tampering(migration_release, tmp_path: Path):
     _root, _git, manifest = migration_release
     altered = dict(manifest)
@@ -1013,8 +1289,8 @@ def test_apply_invokes_only_the_pinned_migration_deployer_when_mocked(migration_
 def test_apply_unsupported_component_never_invokes_deployer(tmp_path: Path):
     root = tmp_path / release.REPOSITORY_NAME
     root.mkdir()
-    files = {"src/gimbalctl/gimbal_can.py": ("100644", b"source\n")}
-    git = FakeGit(files, [("M", "src/gimbalctl/gimbal_can.py")])
+    files = {"tools/gimbal_control_api_facade.py": ("100644", b"source\n")}
+    git = FakeGit(files, [("M", "tools/gimbal_control_api_facade.py")])
     manifest = release.build_manifest(root, "base", git=git)
     with patch.object(release, "GitRepository", return_value=git), patch.object(release.subprocess, "run") as run:
         with pytest.raises(release.ReleaseError, match="legacy TFT migration component"):

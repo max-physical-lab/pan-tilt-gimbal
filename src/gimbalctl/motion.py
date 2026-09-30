@@ -144,17 +144,72 @@ class _Segment:
         return values
 
 
-class JerkLimitedAxisPlanner:
-    """Online polynomial trajectory generator for angle, cruise, and tracking.
+@dataclass(frozen=True)
+class _JerkPhase:
+    duration: float
+    jerk_dps3: float
 
-    Discrete angle and continuously refreshed tracking targets use a seventh-
+
+@dataclass
+class _SCurveSegment:
+    """Symmetric rest-to-rest profile with bounded, piecewise-constant jerk."""
+
+    start_position_deg: float
+    target_position_deg: float
+    phases: tuple[_JerkPhase, ...]
+    duration: float
+    state_kind: str = "position"
+    elapsed: float = 0.0
+
+    def sample(self, elapsed: float) -> tuple[float, float, float, float]:
+        if self.duration <= 0.0 or elapsed >= self.duration:
+            # Summing phase durations can differ from the total by a few ULPs.
+            # Clamp the exact endpoint so the terminal jerk cannot remain at
+            # the last phase value and prevent encoder-feedback settling.
+            return self.target_position_deg, 0.0, 0.0, 0.0
+        t = min(self.duration, max(0.0, elapsed))
+        position = self.start_position_deg
+        velocity = 0.0
+        acceleration = 0.0
+        phase_start = 0.0
+        for phase in self.phases:
+            phase_end = phase_start + phase.duration
+            if t < phase_end:
+                dt = max(0.0, t - phase_start)
+                position += (
+                    velocity * dt
+                    + 0.5 * acceleration * dt**2
+                    + phase.jerk_dps3 * dt**3 / 6.0
+                )
+                velocity += acceleration * dt + 0.5 * phase.jerk_dps3 * dt**2
+                acceleration += phase.jerk_dps3 * dt
+                return position, velocity, acceleration, phase.jerk_dps3
+
+            dt = phase.duration
+            position += (
+                velocity * dt
+                + 0.5 * acceleration * dt**2
+                + phase.jerk_dps3 * dt**3 / 6.0
+            )
+            velocity += acceleration * dt + 0.5 * phase.jerk_dps3 * dt**2
+            acceleration += phase.jerk_dps3 * dt
+            phase_start = phase_end
+
+        return self.target_position_deg, 0.0, 0.0, 0.0
+
+
+class JerkLimitedAxisPlanner:
+    """Online bounded-dynamics trajectory generator for angle, cruise, and tracking.
+
+    Rest-to-rest angle moves use a symmetric seven-phase S-curve with bounded
+    jerk. Its position, velocity, and acceleration stay continuous at phase
+    boundaries; jerk changes between bounded phase values. Replans from a
+    nonzero state and continuously refreshed tracking targets use a seventh-
     order polynomial, matching angle/rate/acceleration/jerk at the replan
-    boundary and ending at the requested angle with zero terminal dynamics.
-    Cruise uses a fifth-order velocity profile with acceleration and jerk
-    continuity, then integrates that rate into the same position reference.
-    Duration is increased until sampled velocity, acceleration, jerk, and soft
-    limits fit. New targets replan from the current reference state; old targets
-    are replaced, never queued.
+    boundary. Cruise uses a fifth-order velocity profile with acceleration and
+    jerk continuity, then integrates that rate into the same position reference.
+    New targets replan from the current reference state; old targets are
+    replaced, never queued.
 
     This is the reference generator only. It intentionally does not claim
     closed-loop accuracy: the Pi actuator adapter must align fresh encoder/IMU
@@ -203,7 +258,10 @@ class JerkLimitedAxisPlanner:
             raise ValueError("received_at must be finite monotonic time")
         if intent.mode in (MotionMode.ANGLE, MotionMode.TRACK):
             self.limits.validate_angle(intent.target)
-            segment = self._plan_position(intent.target)
+            segment = self._plan_position(
+                intent.target,
+                allow_rest_to_rest_s_curve=intent.mode is MotionMode.ANGLE,
+            )
         elif intent.mode is MotionMode.CRUISE:
             if abs(intent.target) > self.limits.max_velocity_dps:
                 raise ValueError("cruise target exceeds the configured axis speed limit")
@@ -286,13 +344,22 @@ class JerkLimitedAxisPlanner:
             ),
         )
 
-    def _plan_position(self, target_deg: float) -> _Segment:
+    def _plan_position(
+        self,
+        target_deg: float,
+        *,
+        allow_rest_to_rest_s_curve: bool = True,
+    ) -> _Segment | _SCurveSegment:
         start = (
             self.position_deg,
             self.velocity_dps,
             self.acceleration_dps2,
             self.jerk_dps3,
         )
+        if allow_rest_to_rest_s_curve and all(
+            abs(value) <= 1e-9 for value in start[1:]
+        ):
+            return self._plan_rest_to_rest_position(target_deg)
         end = (target_deg, 0.0, 0.0, 0.0)
         for duration in _duration_candidates(initial=0.05):
             coefficients = _polynomial_from_boundary(start, end, duration)
@@ -300,6 +367,71 @@ class JerkLimitedAxisPlanner:
             if self._segment_fits(segment, position=True):
                 return segment
         raise ValueError("could not fit a smooth angle trajectory within configured limits")
+
+    def _plan_rest_to_rest_position(self, target_deg: float) -> _SCurveSegment:
+        distance = abs(target_deg - self.position_deg)
+        if distance <= 1e-12:
+            return _SCurveSegment(self.position_deg, target_deg, (), 0.0)
+
+        direction = math.copysign(1.0, target_deg - self.position_deg)
+        velocity_limit = self.limits.max_velocity_dps
+        acceleration_limit = self.limits.max_acceleration_dps2
+        jerk_limit = self.limits.max_jerk_dps3
+
+        def acceleration_profile(peak_velocity: float) -> tuple[float, float, float]:
+            jerk_time = min(
+                acceleration_limit / jerk_limit,
+                math.sqrt(peak_velocity / jerk_limit),
+            )
+            acceleration_time = max(
+                0.0,
+                peak_velocity / (jerk_limit * jerk_time) - jerk_time,
+            )
+            acceleration_duration = 2.0 * jerk_time + acceleration_time
+            return jerk_time, acceleration_time, acceleration_duration
+
+        jerk_time, acceleration_time, acceleration_duration = acceleration_profile(
+            velocity_limit
+        )
+        distance_at_velocity_limit = velocity_limit * acceleration_duration
+        if distance >= distance_at_velocity_limit:
+            peak_velocity = velocity_limit
+            cruise_time = (distance - distance_at_velocity_limit) / peak_velocity
+        else:
+            lower_velocity = 0.0
+            upper_velocity = velocity_limit
+            for _ in range(64):
+                candidate_velocity = (lower_velocity + upper_velocity) / 2.0
+                _candidate_jerk, _candidate_accel, candidate_duration = (
+                    acceleration_profile(candidate_velocity)
+                )
+                if candidate_velocity * candidate_duration < distance:
+                    lower_velocity = candidate_velocity
+                else:
+                    upper_velocity = candidate_velocity
+            peak_velocity = (lower_velocity + upper_velocity) / 2.0
+            jerk_time, acceleration_time, acceleration_duration = acceleration_profile(
+                peak_velocity
+            )
+            cruise_time = 0.0
+
+        signed_jerk = direction * jerk_limit
+        phases = (
+            _JerkPhase(jerk_time, signed_jerk),
+            _JerkPhase(acceleration_time, 0.0),
+            _JerkPhase(jerk_time, -signed_jerk),
+            _JerkPhase(cruise_time, 0.0),
+            _JerkPhase(jerk_time, -signed_jerk),
+            _JerkPhase(acceleration_time, 0.0),
+            _JerkPhase(jerk_time, signed_jerk),
+        )
+        duration = 2.0 * acceleration_duration + cruise_time
+        return _SCurveSegment(
+            self.position_deg,
+            target_deg,
+            phases,
+            duration,
+        )
 
     def _plan_velocity(self, target_dps: float) -> _Segment:
         start = (self.velocity_dps, self.acceleration_dps2, self.jerk_dps3)

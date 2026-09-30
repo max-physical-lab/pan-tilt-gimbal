@@ -11,24 +11,24 @@ from gimbalctl.axis_calibration import (
 )
 
 
-def test_only_the_physically_confirmed_pan_ratio_is_configured() -> None:
-    assert dict(AXIS_GEAR_REDUCTION_RATIOS) == {1: 6.0, 2: None}
+def test_each_physically_confirmed_axis_ratio_is_configured() -> None:
+    assert dict(AXIS_GEAR_REDUCTION_RATIOS) == {1: 6.0, 2: 4.0}
     assert PAN_GEAR_REDUCTION_RATIO == 6.0
     assert platform_scale_payload(1) == {
         "platform_scale_configured": True,
         "gear_reduction_ratio_motor_rev_per_platform_rev": 6.0,
     }
     assert platform_scale_payload(2) == {
-        "platform_scale_configured": False,
-        "gear_reduction_ratio_motor_rev_per_platform_rev": None,
+        "platform_scale_configured": True,
+        "gear_reduction_ratio_motor_rev_per_platform_rev": 4.0,
     }
 
 
-def test_platform_conversion_is_explicitly_unavailable_for_uncalibrated_tilt() -> None:
+def test_platform_conversion_uses_confirmed_tilt_ratio() -> None:
     assert motor_rpm_to_platform_degrees_per_second(1, 60) == pytest.approx(60.0)
     assert motor_degrees_to_platform_degrees(1, 360) == pytest.approx(60.0)
-    assert motor_rpm_to_platform_degrees_per_second(2, 60) is None
-    assert motor_degrees_to_platform_degrees(2, 360) is None
+    assert motor_rpm_to_platform_degrees_per_second(2, 60) == pytest.approx(90.0)
+    assert motor_degrees_to_platform_degrees(2, 360) == pytest.approx(90.0)
 
 
 def test_unknown_axis_id_is_not_silently_assigned_a_scale() -> None:

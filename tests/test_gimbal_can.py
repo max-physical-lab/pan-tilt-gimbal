@@ -130,6 +130,53 @@ def test_parse_and_decode_encoder_addition_response() -> None:
     assert decode_encoder(frame) == 0x0B9B
 
 
+def test_position_encoder_read_can_retry_one_missing_reply(monkeypatch) -> None:
+    bus = SlcanBus(channel="/dev/fake")
+    replies = [[], [CanFrame(0x01, bytes.fromhex("31 000000000B9B D8"))]]
+    calls = []
+
+    def request_many(frame, *, expected_code, timeout, collect_window):
+        calls.append((frame, expected_code, timeout, collect_window))
+        return replies.pop(0)
+
+    monkeypatch.setattr(bus, "request_many", request_many)
+
+    reading = bus.read_encoder(0x01, timeout=0.25, retry_timeouts=1)
+
+    assert reading.axis == 0x0B9B
+    assert reading.request_attempts == 2
+    assert len(calls) == 2
+    assert all(call[1:] == (0x31, 0.25, 0.012) for call in calls)
+
+
+def test_position_encoder_read_retry_is_bounded_and_opt_in(monkeypatch) -> None:
+    bus = SlcanBus(channel="/dev/fake")
+    calls = []
+
+    def no_reply(frame, *, expected_code, timeout, collect_window):
+        calls.append(frame)
+        return []
+
+    monkeypatch.setattr(bus, "request_many", no_reply)
+
+    with pytest.raises(GimbalCanError, match="no encoder response from CAN ID 0x001"):
+        bus.read_encoder(0x01, timeout=0.25)
+    assert len(calls) == 1
+
+    calls.clear()
+    with pytest.raises(GimbalCanError, match="no encoder response from CAN ID 0x001"):
+        bus.read_encoder(0x01, timeout=0.25, retry_timeouts=1)
+    assert len(calls) == 2
+
+
+@pytest.mark.parametrize("retry_timeouts", [-1, True, 1.5])
+def test_encoder_read_rejects_invalid_retry_count(retry_timeouts) -> None:
+    bus = SlcanBus(channel="/dev/fake")
+
+    with pytest.raises(ValueError, match="non-negative integer"):
+        bus.read_encoder(0x01, retry_timeouts=retry_timeouts)
+
+
 def test_negative_encoder_response_is_signed() -> None:
     frame = CanFrame(0x01, bytes.fromhex("31 FFFFFFFFFFD2 FF"))
     assert decode_encoder(frame) == -0x2E

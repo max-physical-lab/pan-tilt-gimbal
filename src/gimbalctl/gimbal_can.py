@@ -69,6 +69,7 @@ class EncoderReading:
     axis: int
     raw_frame: CanFrame
     observed_at: float
+    request_attempts: int = 1
 
     @property
     def motor_degrees(self) -> float:
@@ -588,24 +589,37 @@ class SlcanBus:
                     break
         return replies
 
-    def read_encoder(self, node_id: int, *, timeout: float = 0.6) -> EncoderReading:
+    def read_encoder(
+        self,
+        node_id: int,
+        *,
+        timeout: float = 0.6,
+        retry_timeouts: int = 0,
+    ) -> EncoderReading:
+        if isinstance(retry_timeouts, bool) or not isinstance(retry_timeouts, int) or retry_timeouts < 0:
+            raise ValueError("encoder timeout retries must be a non-negative integer")
         frame = CanFrame(node_id, mks_command(node_id, 0x31))
-        replies = self.request_many(frame, expected_code=0x31, timeout=timeout, collect_window=0.012)
-        unique = {reply.data for reply in replies}
-        if not replies:
-            raise CanTimeout(f"no encoder response from CAN ID 0x{node_id:03x}")
-        if len(unique) > 1:
-            values = ", ".join(f"0x{decode_encoder(CanFrame(node_id, data)):012x}" for data in unique)
-            raise CanCollision(
-                f"CAN ID 0x{node_id:03x} has {len(unique)} distinct encoder responders: {values}"
+        for attempt in range(1, retry_timeouts + 2):
+            replies = self.request_many(frame, expected_code=0x31, timeout=timeout, collect_window=0.012)
+            unique = {reply.data for reply in replies}
+            if not replies:
+                if attempt <= retry_timeouts:
+                    continue
+                raise CanTimeout(f"no encoder response from CAN ID 0x{node_id:03x}")
+            if len(unique) > 1:
+                values = ", ".join(f"0x{decode_encoder(CanFrame(node_id, data)):012x}" for data in unique)
+                raise CanCollision(
+                    f"CAN ID 0x{node_id:03x} has {len(unique)} distinct encoder responders: {values}"
+                )
+            reply = replies[0]
+            return EncoderReading(
+                node_id=node_id,
+                axis=decode_encoder(reply),
+                raw_frame=reply,
+                observed_at=time.time(),
+                request_attempts=attempt,
             )
-        reply = replies[0]
-        return EncoderReading(
-            node_id=node_id,
-            axis=decode_encoder(reply),
-            raw_frame=reply,
-            observed_at=time.time(),
-        )
+        raise AssertionError("unreachable encoder retry state")
 
     def read_multi_turn_encoder(
         self, node_id: int, *, timeout: float = 0.6
