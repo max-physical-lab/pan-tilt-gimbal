@@ -2,7 +2,7 @@
 
 ## Purpose and layout
 
-The gimbal dashboard is hosted on Lyra so it does not depend on Oscar being awake. It uses the existing Python standard-library HTTP panel and HTML; no separate frontend build, database, or container is required.
+The gimbal dashboard is hosted on Lyra so it does not depend on Oscar being awake. The Python standard-library service owns HTTP, same-origin proxying, and the read-only shared telemetry collector. The page is semantic HTML plus standalone CSS and native ES modules; no frontend build system, database, or container is required.
 
 ```text
 Tailscale device browser
@@ -18,11 +18,22 @@ The panel listener must remain on loopback. Tailscale Serve is the only web entr
 
 Camera power is controlled through `POST /api/camera/power` on the existing gimbal API. The browser reaches MediaMTX's WebRTC/WHEP signaling through the panel's same-origin `/cam/*` proxy; ICE media flows directly over UDP/TCP to Lyra's Tailnet address. MediaMTX signaling and ICE bind only to Lyra's Tailnet IPv4 address. The camera systemd component remains disabled at boot and starts only when the panel requests it.
 
+## Code ownership and shared telemetry
+
+- `web/gimbal_panel.html` owns page structure and control labels; `web/assets/panel.css` owns presentation. `web/assets/js/app.js` only composes feature modules and owns page-level polling/cleanup.
+- `web/assets/js/{motor,telemetry}/*.mjs` and the camera, fan, system, readiness, and display-mirror modules each own one UI domain. Modules use the shared API client; they do not embed server-side data collection or device access.
+- `src/gimbalctl/telemetry/history.py` owns bounded in-memory history, downsampling, event/gap retention, and session cursors. `collector.py` reads only the existing gimbal HTTP GET endpoints; `imu_sse.py` consumes only the existing loopback observer SSE stream. None opens I²C, CAN, GPIO, or the TFT.
+- One panel process is the shared source for all Tailnet browsers. It retains raw 52 Hz IMU samples for 60 seconds, then one-second per-signal extrema through a six-hour window; system health is sampled about every five seconds and plotted at the source update time estimated from `age_seconds` (while retaining receive time separately). Events are rehydrated from the API's retained event list; skipped sequence ranges are kept and shown as gap markers instead of implying a complete log. History is RAM-only and starts a new session when the panel process restarts.
+- Telemetry source responses are capped at 4 MiB; retained event count and each event's detail payload are separately bounded, so malformed or unusually large source data cannot grow panel history without limit.
+- `/api/telemetry/history` returns a bounded snapshot; `/api/telemetry/stream` fans the same samples and events out over SSE. The IMU reader waits longer than the source keepalive interval and explicitly closes its active response during shutdown. Session-bound cursors force browsers to reload the snapshot after a service restart or missed stream window instead of joining histories from different process lifetimes. Slow subscribers receive a reset signal and recover from the snapshot endpoint. Subscriber count, queues, event details, raw IMU duration, and chart points are all bounded.
+- The one dashboard timeline uses a shared time window and follow/pause control for IMU, host health, power-state flags, and events. Each numeric signal has its own robust display scale; clipping markers do not replace its reported real extrema. Pausing freezes only the viewport, not collection. Motor traces are an optional short-lived overlay from the control API, not six-hour history.
+- GPIO on/off fan hardware exposes only Auto/Full/Off and its supported start-temperature/hysteresis settings. PWM-only controls stay hidden unless the live fan driver confirms PWM capability; the panel does not infer variable speed from a GPIO switch.
+
 ## Services and ownership
 
 - `pan-tilt-gimbal-panel.service` serves the page and proxies its API requests. It has no CAN, GPIO, or motor-device access.
 - `pan-tilt-gimbal-api.service` remains the existing CAN-owning API. Do not restart it for a panel-only release: its startup path can clear control state and issue CAN stop/disable operations.
-- `p900-fan-api.service`, the IMU observer, and TFT display are not changed by panel deployment.
+- `p900-fan-api.service`, the IMU observer, and TFT display are not changed by panel deployment. Restarting the panel intentionally clears only its RAM history; it does not restart the IMU observer or hardware services.
 - The camera stream is an isolated, on-demand systemd component. Camera status is surfaced by the panel, and its media endpoints do not replace or expose the gimbal control API.
 
 ## Deploy, verify, and recover

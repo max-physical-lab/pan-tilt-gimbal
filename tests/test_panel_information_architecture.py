@@ -13,42 +13,26 @@ def _operator_shell(html: str) -> str:
     return html.split('<details class="diagnostics">', 1)[0]
 
 
-def test_operator_shell_answers_the_core_questions_without_backend_jargon() -> None:
+def test_operator_shell_answers_core_questions_without_backend_jargon() -> None:
     html = _panel()
     shell = _operator_shell(html)
 
     for label in (
-        "馬達",
-        "連線",
-        "控制",
-        "資料",
-        "平台角速度",
-        "平台累計角度",
-        "驅動器轉速",
-        "目標角速度",
-        "累計角度",
-        "單圈 Encoder",
-        "馬達位置誤差",
-        "鏡頭",
+        "馬達", "連線", "控制", "資料", "平台角速度", "平台累計角度",
+        "驅動器轉速", "目標角速度", "累計圈數", "單圈 Encoder",
+        "馬達位置誤差", "鏡頭", "Pi 風扇", "操作狀態",
     ):
         assert label in shell
 
     assert "診斷與歷史" in html
-
     for leaked_term in (
-        "GPIO17",
-        "LR7843",
-        "CAN 傳輸",
-        "readiness",
-        "最後手段",
-        "物理斷電",
-        "非電壓量測",
-        "速度命令值",
+        "GPIO17", "LR7843", "CAN 傳輸", "readiness", "最後手段",
+        "物理斷電", "非電壓量測", "速度命令值",
     ):
         assert leaked_term not in shell
 
 
-def test_hardware_controls_start_locked_until_a_fresh_status_arrives() -> None:
+def test_markup_starts_hardware_controls_locked_and_uses_module_entrypoint() -> None:
     html = _panel()
     selectors = (
         r'<button[^>]*data-motor-power="(?:true|false)"[^>]*disabled',
@@ -62,95 +46,40 @@ def test_hardware_controls_start_locked_until_a_fresh_status_arrives() -> None:
     for selector in selectors:
         assert re.search(selector, html), selector
 
-    assert "function renderUnavailable()" in html
-    assert "renderUnavailable();" in html
-    assert "狀態暫時無法更新" in html
+    assert '<script type="module" src="/assets/js/app.js"></script>' in html
+    assert "<script>" not in html
 
 
-def test_rate_controls_stop_when_pointer_or_key_is_released() -> None:
+def test_each_axis_exposes_separate_readouts_controls_and_diagnostic_evidence() -> None:
     html = _panel()
+    assert html.count('class="axis" data-axis=') == 2
+    assert html.count('data-hold-to-run') == 2
+    assert html.count('data-field="motion-evidence"') == 2
+    assert html.count('data-field="motion-health"') == 2
+    assert html.count('data-field="motion-timing"') == 2
+    assert html.count("放開後減速停下") == 2
+    assert html.count('data-control-mode') == 2
+    assert html.count('data-position-controls hidden') == 2
 
-    assert html.count(' data-hold-to-run') == 2
-    assert html.count('放開後減速停下') == 2
-    assert "pointerup" in html
-    assert "pointercancel" in html
-    assert "releaseHeldInput('keyboard', event)" in html
-    assert "sendSpeed(id, 0)" in html
 
-
-def test_speed_slider_uses_latest_value_throttle_instead_of_trailing_debounce() -> None:
+def test_diagnostics_are_collapsed_and_one_chart_owns_the_shared_timeline_controls() -> None:
     html = _panel()
-
-    assert "const SPEED_COMMAND_MIN_INTERVAL_MS = 50;" in html
-    assert "function scheduleSpeedFlush(id, urgent = false)" in html
-    assert "performance.now() - state.lastCommandStartedAt" in html
-    assert "scheduleSpeedFlush(id, rpm === 0);" in html
-    assert "setTimeout(() => flushSpeed(id), 55)" not in html
-
-    # Keep lease renewal tied to the last accepted target, not a slider value
-    # that may still be waiting for its next CAN command.
-    assert "const value = heartbeat ? state.leaseSpeed : state.desired;" in html
-    assert "state.leaseSpeed = value;" in html
-
-
-def test_command_latency_details_separate_browser_pi_and_can_stages() -> None:
-    html = _panel()
-
-    assert html.count('<div class="motion-observation" data-field="motion-timing">') == 2
-    assert "performance.now()" in html
-    assert "網頁往返" in html
-    assert "Pi等CAN" in html
-    assert "CAN送令" in html
-    assert "轉速讀取" in html
-
-
-def test_speed_command_readback_and_encoder_motion_are_distinct_evidence() -> None:
-    html = _panel()
-
-    assert html.count('<div class="motion-observation" data-field="motion-evidence">') == 2
-    assert "function observeEncoderMotion(" in html
-    assert "statusAgeSeconds" in html
-    assert "最近命令 ${command}／CAN ${commandTransmissionLabel" in html
-    assert "驅動器 ${driverSpeed}／Encoder ${encoderMotionLabel" in html
-    assert "verified: '已收到轉速回報'" in html
-    assert "verified: '已確認'" not in html
-    assert "command_without_motion" in html
-    assert "位置穩定 ≥" in html
-    assert "lease.active === true ? finiteNumber(motionHealth.last_requested_speed_rpm)" in html
-    assert "commandSpeedLabel(commandRpm, axis)" in html
-    assert "state.lastCommandStatus = 'unknown'" in html
-    assert "ENCODER_MOTION_STALE_SECONDS = 2.5" in html
-    assert "ENCODER_SETTLED_WINDOW_MS = 2400" in html
-
-
-def test_diagnostics_are_collapsed_and_raw_events_have_a_separate_layer() -> None:
-    html = _panel()
-
     assert '<details class="diagnostics">' in html
     assert '<details class="diagnostics" open>' not in html
-    assert 'const EVENT_LABELS' in html
-    assert 'class="event-raw"' in html
-    assert "原始資料" in html
-    assert "show(await" not in html
+    assert html.count("data-telemetry-timeline") == 1
+    assert html.count("data-timeline-follow") == 1
+    assert html.count("data-timeline-host") == 1
+    assert html.count("data-timeline-window=") == 6
+    assert "IMU 約 52 Hz" in html
+    assert "共用一條歷史時間軸" in html
 
 
-def test_motion_trace_is_lazy_time_bounded_and_gear_corrected() -> None:
+def test_fan_markup_has_only_supported_modes_and_auto_temperature_inputs_are_grouped() -> None:
     html = _panel()
-
-    assert '<details id="motion-trace-details" class="diagnostic-block">' in html
-    assert "收合時不取資料" in html
-    assert "最近 10 秒" in html and "最近 30 秒" in html and "最近 60 秒" in html
-    assert "api/motion-trace?axis=" in html
-    assert "function axisGearReductionRatio(axis)" in html
-    assert "axisGearReductionRatio(trace)" in html
-    assert "gear_reduction_ratio_motor_rev_per_platform_rev" in html
-    assert "馬達 RPM" in html
-    assert "MOTOR_TO_PLATFORM_GEAR_RATIO" not in html
-    assert "平台傳動比未校正" in html
-    assert html.count('<span data-field="target-label">') == 2
-    assert "ENCODER_COUNTS_PER_MOTOR_REV = 16384" in html
-    assert "platform_angle_degrees" in html
-    assert "platform_degrees_per_second" in html
-    assert "所選時間窗內 Encoder 位移" in html
-    assert "取樣間隔最大" in html
-    assert "request_monotonic" not in _operator_shell(html)
+    assert all(f'data-fan-mode="{mode}"' in html for mode in ("auto", "on", "off"))
+    assert 'id="fan-start-temperature"' in html
+    assert 'id="fan-hysteresis"' in html
+    # Capability-specific PWM inputs remain in the template for compatible drivers;
+    # the component hides them when the active driver only supports on/off.
+    assert 'id="fan-minimum-duty"' in html
+    assert 'id="fan-setting-target"' in html

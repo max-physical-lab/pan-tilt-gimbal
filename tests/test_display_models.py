@@ -96,7 +96,7 @@ def test_default_portrait_layout_fits_screen_and_preserves_safe_margin() -> None
     assert layout.charts[0].y == layout.charts[1].y
     assert layout.charts[2].y == layout.charts[3].y
     assert layout.charts[0].width == layout.charts[1].width
-    assert layout.charts[2].y == layout.charts[0].y + layout.charts[0].height + 8
+    assert layout.charts[2].y == layout.charts[0].y + layout.charts[0].height + 5
     assert layout.charts[-1].bottom < layout.footer.y
 
 
@@ -220,10 +220,12 @@ def test_dashboard_text_hierarchy_fits_worst_case_values_and_labels() -> None:
     metric_values = ("999M+%", "999M+°C", "-999M+%", "999M+")
     for tile, expected in zip(layout.charts, metric_values, strict=True):
         value_bounds = next(bounds for bounds in canvas.text_bounds if bounds[4] == expected)
-        graph = Rect(tile.x, tile.y + 31, tile.width, 13)
+        graph = Rect(tile.x, tile.y + 30, tile.width, 18)
         assert value_bounds[0] == tile.x
         assert value_bounds[2] <= tile.right
         assert graph.y >= value_bounds[3]
+        extrema_label = next(bounds for bounds in canvas.text_bounds if bounds[4].startswith("L") and bounds[1] == tile.y + 23)
+        assert extrema_label[2] <= tile.right
 
 
 @pytest.mark.parametrize(

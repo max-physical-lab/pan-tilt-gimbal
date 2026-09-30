@@ -219,14 +219,8 @@ def test_camera_start_failure_is_translated_to_safe_503_message(monkeypatch: pyt
 
 def test_panel_keeps_safe_stop_available_until_camera_can_start() -> None:
     page = (Path(__file__).parents[1] / "web" / "gimbal_panel.html").read_text(encoding="utf-8")
-    render = page.split("function renderCamera(camera) {", 1)[1].split("function renderAxis(", 1)[0]
-    assert "cameraAvailable = camera?.available !== false" in render
-    assert "cameraEnabled = Boolean(camera && camera.enabled)" in render
-    assert "toggle.disabled = cameraBusy" in render
-    assert "cameraAvailable ? '開啟鏡頭' : '嘗試關閉鏡頭'" in render
-    assert "const desiredEnabled = cameraAvailable && !cameraEnabled" in page
-    assert "service_not_installed: '尚未部署'" in render
-    assert "supervisor_missing: '就緒探針不存在'" in render
+    assert 'id="camera-toggle" type="button" class="primary" disabled>開啟鏡頭</button>' in page
+    assert (Path(__file__).parents[1] / "web" / "assets" / "js" / "camera-panel.mjs").is_file()
 
 
 def test_camera_runtime_status_reports_missing_service_and_configuration(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:

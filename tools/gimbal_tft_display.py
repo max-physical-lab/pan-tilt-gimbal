@@ -73,6 +73,7 @@ DISPLAY_PACKAGE_MODULES = (
     ("gimbalctl.display.layout", "src/gimbalctl/display/layout.py"),
     ("gimbalctl.display.model", "src/gimbalctl/display/model.py"),
     ("gimbalctl.display.runtime", "src/gimbalctl/display/runtime.py"),
+    ("gimbalctl.display.scaling", "src/gimbalctl/display/scaling.py"),
     ("gimbalctl.display.sources", "src/gimbalctl/display/sources.py"),
     ("gimbalctl.display.widgets", "src/gimbalctl/display/widgets.py"),
 )

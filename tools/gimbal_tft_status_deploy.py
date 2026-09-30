@@ -53,6 +53,7 @@ DISPLAY_PACKAGE_ARTIFACTS = (
     "src/gimbalctl/display/layout.py",
     "src/gimbalctl/display/model.py",
     "src/gimbalctl/display/runtime.py",
+    "src/gimbalctl/display/scaling.py",
     "src/gimbalctl/display/sources.py",
     "src/gimbalctl/display/widgets.py",
 )

@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 import math
-import os
 
 from .canvas import Canvas, Rect
 from .history import HistoryBucket
 from .layout import DEFAULT_LAYOUT, ScreenLayout
+from .scaling import DisplayRange, robust_display_range
 
 
 BACKGROUND = (7, 11, 20)
@@ -215,12 +215,12 @@ def draw_system_charts(canvas: Canvas, snapshot: dict[str, object], layout: Scre
     host = _mapping(snapshot.get("host"))
     histories = _mapping(snapshot.get("history"))
     specs = (
-        ("CPU", "cpu_percent", "%", 0.0, 100.0, _number(host.get("cpu_percent"))),
-        ("TEMP", "temperature_c", "°C", 20.0, 80.0, _number(host.get("temperature_c"))),
-        ("RAM", "memory_percent", "%", 0.0, 100.0, _number(host.get("memory_percent"))),
-        ("LOAD1", "load_1m", "", 0.0, float(max(1, os.cpu_count() or 1)), _number(host.get("load_1m"))),
+        ("CPU", "cpu_percent", "%", 2.0, _number(host.get("cpu_percent"))),
+        ("TEMP", "temperature_c", "°C", 0.5, _number(host.get("temperature_c"))),
+        ("RAM", "memory_percent", "%", 2.0, _number(host.get("memory_percent"))),
+        ("LOAD1", "load_1m", "", 0.2, _number(host.get("load_1m"))),
     )
-    for rect, (label, key, unit, low, high, current) in zip(layout.charts, specs, strict=True):
+    for rect, (label, key, unit, minimum_span, current) in zip(layout.charts, specs, strict=True):
         canvas.text(rect.x, rect.y + 1, label, SECONDARY)
         value = (
             _compact_load(current)
@@ -237,8 +237,16 @@ def draw_system_charts(canvas: Canvas, snapshot: dict[str, object], layout: Scre
             )
             for item in raw
         ) if isinstance(raw, list) else ()
-        draw_sparkline(canvas, Rect(rect.x, rect.y + 31, rect.width, 13), buckets,
-                       minimum=low, maximum=high, color=ACCENT)
+        values = [value for bucket in buckets for value in (bucket.minimum, bucket.maximum) if value is not None]
+        if current is not None:
+            values.append(current)
+        display_range = robust_display_range(values, minimum_span=minimum_span)
+        low_high = _extrema_label(display_range, decimals=2 if key == "load_1m" else 1)
+        canvas.text(rect.x, rect.y + 23, low_high, SECONDARY)
+        graph = Rect(rect.x, rect.y + 30, rect.width, 18)
+        draw_sparkline(canvas, graph, buckets, minimum=display_range.minimum,
+                       maximum=display_range.maximum, color=ACCENT)
+        _draw_clipped_extrema(canvas, graph, display_range)
     left, right, lower_left, _ = layout.charts
     canvas.line(right.x - 4, left.y, right.x - 4, lower_left.bottom, RULE)
     canvas.line(region.x, lower_left.y - 4, region.right - 1, lower_left.y - 4, RULE)
@@ -266,6 +274,29 @@ def draw_footer(canvas: Canvas, snapshot: dict[str, object], layout: ScreenLayou
 
 def _mapping(value: object) -> dict[str, object]:
     return value if isinstance(value, dict) else {}
+
+
+def _extrema_label(display_range: DisplayRange, *, decimals: int) -> str:
+    if display_range.actual_minimum is None or display_range.actual_maximum is None:
+        return "L-- H--"
+    return f"L{_compact_extreme(display_range.actual_minimum, decimals)} H{_compact_extreme(display_range.actual_maximum, decimals)}"
+
+
+def _compact_extreme(value: float, decimals: int) -> str:
+    if abs(value) >= 100_000:
+        return _compact_load(value)
+    return f"{value:.{decimals}f}"
+
+
+def _draw_clipped_extrema(canvas: Canvas, rect: Rect, display_range: DisplayRange) -> None:
+    """Show small edge chevrons when real extrema sit beyond the robust scale."""
+    marker_x = rect.right - 3
+    if display_range.clipped_high:
+        canvas.line(marker_x - 2, rect.y + 3, marker_x, rect.y, WARNING)
+        canvas.line(marker_x, rect.y, marker_x + 2, rect.y + 3, WARNING)
+    if display_range.clipped_low:
+        canvas.line(marker_x - 2, rect.bottom - 4, marker_x, rect.bottom - 1, WARNING)
+        canvas.line(marker_x, rect.bottom - 1, marker_x + 2, rect.bottom - 4, WARNING)
 
 
 def _number(value: object) -> float | None:

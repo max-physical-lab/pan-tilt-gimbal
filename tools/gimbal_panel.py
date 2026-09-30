@@ -8,6 +8,7 @@ from datetime import datetime
 import hashlib
 import json
 import os
+import queue
 import stat
 import struct
 import re
@@ -19,7 +20,7 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import parse_qs, urlsplit, urlunsplit
 from urllib.request import Request, urlopen
 
 
@@ -27,9 +28,33 @@ ROOT = Path(__file__).absolute().parents[1]
 SOURCE_ROOT = ROOT / "src"
 sys.path.insert(0, str(SOURCE_ROOT))
 from gimbalctl.release_identity import runtime_release_identity  # noqa: E402
+from gimbalctl.telemetry import TelemetryHistory  # noqa: E402
+from gimbalctl.telemetry.collector import TelemetryCollector  # noqa: E402
 
 HTML_PATH = ROOT / "web" / "gimbal_panel.html"
 HTML = HTML_PATH.read_bytes()
+STATIC_ASSET_SPECS = {
+    "/assets/panel.css": (ROOT / "web" / "assets" / "panel.css", "text/css; charset=utf-8"),
+    "/assets/js/app.js": (ROOT / "web" / "assets" / "js" / "app.js", "text/javascript; charset=utf-8"),
+    "/assets/js/api-client.mjs": (ROOT / "web" / "assets" / "js" / "api-client.mjs", "text/javascript; charset=utf-8"),
+    "/assets/js/camera-panel.mjs": (ROOT / "web" / "assets" / "js" / "camera-panel.mjs", "text/javascript; charset=utf-8"),
+    "/assets/js/display-mirror.mjs": (ROOT / "web" / "assets" / "js" / "display-mirror.mjs", "text/javascript; charset=utf-8"),
+    "/assets/js/fan-panel.mjs": (ROOT / "web" / "assets" / "js" / "fan-panel.mjs", "text/javascript; charset=utf-8"),
+    "/assets/js/motor/model.mjs": (ROOT / "web" / "assets" / "js" / "motor" / "model.mjs", "text/javascript; charset=utf-8"),
+    "/assets/js/motor/panel.mjs": (ROOT / "web" / "assets" / "js" / "motor" / "panel.mjs", "text/javascript; charset=utf-8"),
+    "/assets/js/motor/speed-control.mjs": (ROOT / "web" / "assets" / "js" / "motor" / "speed-control.mjs", "text/javascript; charset=utf-8"),
+    "/assets/js/readiness.mjs": (ROOT / "web" / "assets" / "js" / "readiness.mjs", "text/javascript; charset=utf-8"),
+    "/assets/js/system-panel.mjs": (ROOT / "web" / "assets" / "js" / "system-panel.mjs", "text/javascript; charset=utf-8"),
+    "/assets/js/telemetry/imu-panel.mjs": (ROOT / "web" / "assets" / "js" / "telemetry" / "imu-panel.mjs", "text/javascript; charset=utf-8"),
+    "/assets/js/telemetry/scale.mjs": (ROOT / "web" / "assets" / "js" / "telemetry" / "scale.mjs", "text/javascript; charset=utf-8"),
+    "/assets/js/telemetry/timeline.mjs": (ROOT / "web" / "assets" / "js" / "telemetry" / "timeline.mjs", "text/javascript; charset=utf-8"),
+    "/assets/js/telemetry/timeline-renderer.mjs": (ROOT / "web" / "assets" / "js" / "telemetry" / "timeline-renderer.mjs", "text/javascript; charset=utf-8"),
+    "/assets/js/telemetry/imu-readout.mjs": (ROOT / "web" / "assets" / "js" / "telemetry" / "imu-readout.mjs", "text/javascript; charset=utf-8"),
+}
+STATIC_ASSETS = {
+    url_path: (file_path, content_type, file_path.read_bytes())
+    for url_path, (file_path, content_type) in STATIC_ASSET_SPECS.items()
+}
 RELEASE_IDENTITY_PATH = SOURCE_ROOT / "gimbalctl" / "release_identity.py"
 PACKAGE_INIT_PATH = SOURCE_ROOT / "gimbalctl" / "__init__.py"
 TAILNET_DEPLOYMENT_HELPER_PATH = ROOT / "tools" / "gimbal_tailnet_panel_deploy.py"
@@ -201,14 +226,27 @@ def _camera_runtime_status() -> dict[str, object]:
 
 def _runtime_identity(component: str) -> dict[str, object]:
     artifacts = [RELEASE_IDENTITY_PATH, PACKAGE_INIT_PATH]
+    artifacts.extend(file_path for file_path, _content_type, _content in STATIC_ASSETS.values())
+    artifacts.extend(TELEMETRY_RUNTIME_PATHS)
     if component == "tailnet-panel":
         artifacts.append(TAILNET_DEPLOYMENT_HELPER_PATH)
+    loaded_artifacts = {HTML_PATH: HTML}
+    loaded_artifacts.update({path: content for path, _content_type, content in STATIC_ASSETS.values()})
+    loaded_artifacts.update({path: path.read_bytes() for path in TELEMETRY_RUNTIME_PATHS})
     return runtime_release_identity(
         Path(__file__),
         component=component,
         artifact_paths=artifacts,
-        loaded_artifacts={HTML_PATH: HTML},
+        loaded_artifacts=loaded_artifacts,
     )
+
+
+TELEMETRY_RUNTIME_PATHS = (
+    SOURCE_ROOT / "gimbalctl" / "telemetry" / "__init__.py",
+    SOURCE_ROOT / "gimbalctl" / "telemetry" / "history.py",
+    SOURCE_ROOT / "gimbalctl" / "telemetry" / "collector.py",
+    SOURCE_ROOT / "gimbalctl" / "telemetry" / "imu_sse.py",
+)
 
 
 def _read_regular_file(path: Path, maximum_bytes: int) -> bytes:
@@ -396,11 +434,31 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/" or path == "/index.html":
             self._bytes(HTTPStatus.OK, "text/html; charset=utf-8", HTML)
             return
+        if path in STATIC_ASSETS:
+            _asset_path, content_type, content = STATIC_ASSETS[path]
+            self._bytes(HTTPStatus.OK, content_type, content)
+            return
         if path == "/api/diagnostics/local-release":
             identity = getattr(self.server, "runtime_identity", None)
             if identity is None:
                 identity = _runtime_identity("local-panel")
             self._json(HTTPStatus.OK, {"status": "ok", "release": identity})
+            return
+        if path == "/api/telemetry/history":
+            history = getattr(self.server, "telemetry_history", None)
+            if not isinstance(history, TelemetryHistory):
+                self._json(HTTPStatus.SERVICE_UNAVAILABLE, {"status": "unavailable", "message": "共享歷史服務尚未就緒"})
+                return
+            query = parse_qs(urlsplit(self.path).query)
+            try:
+                window = int(query.get("window", ["60"])[0])
+                limit = int(query.get("limit", ["900"])[0])
+                self._json(HTTPStatus.OK, history.query(window_seconds=window, limit=limit))
+            except (TypeError, ValueError) as error:
+                self._json(HTTPStatus.BAD_REQUEST, {"status": "error", "message": str(error)})
+            return
+        if path == "/api/telemetry/stream":
+            self._telemetry_event_stream()
             return
         if path == "/api/display/frame":
             try:
@@ -660,6 +718,71 @@ class Handler(BaseHTTPRequestHandler):
                 {"status": "error", "message": "IMU 即時串流暫時無法連線"},
             )
 
+    def _telemetry_event_stream(self) -> None:
+        history = getattr(self.server, "telemetry_history", None)
+        if not isinstance(history, TelemetryHistory):
+            self._json(HTTPStatus.SERVICE_UNAVAILABLE, {"status": "unavailable", "message": "共享歷史服務尚未就緒"})
+            return
+        query = parse_qs(urlsplit(self.path).query)
+        try:
+            cursor = max(0, int(query.get("after", ["0"])[0]))
+            expected_session = query.get("session", [""])[0]
+            last_event_id = self.headers.get("Last-Event-ID", "").strip()
+            session_changed = bool(expected_session and expected_session != history.session_id)
+            if last_event_id:
+                if ":" in last_event_id:
+                    last_session, last_cursor = last_event_id.rsplit(":", 1)
+                    session_changed = session_changed or last_session != history.session_id
+                    if last_session == history.session_id:
+                        cursor = max(cursor, int(last_cursor))
+                else:
+                    # Accept numeric IDs from clients predating session-bound cursors.
+                    cursor = max(cursor, int(last_event_id))
+                    session_changed = True
+            elif not expected_session and cursor > 0:
+                session_changed = True
+            subscriber, replay_lost = history.subscribe(cursor)
+            replay_lost = replay_lost or session_changed
+        except (RuntimeError, ValueError):
+            self._json(HTTPStatus.SERVICE_UNAVAILABLE, {"status": "unavailable", "message": "即時資料訂閱已滿，請稍後重試"})
+            return
+        self.close_connection = True
+        self.connection.settimeout(20)
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-cache, no-transform")
+        self.send_header("Connection", "close")
+        self.send_header("X-Accel-Buffering", "no")
+        self.end_headers()
+        try:
+            if replay_lost:
+                reason = "service_session_changed" if session_changed else "replay_window_expired"
+                payload = json.dumps({"reason": reason}, separators=(",", ":")).encode("ascii")
+                self.wfile.write(b"event: reset\ndata: " + payload + b"\n\n")
+                self.wfile.flush()
+                return
+            self.wfile.write(b": connected\n\n")
+            self.wfile.flush()
+            while True:
+                try:
+                    event = subscriber.get(timeout=15)
+                except queue.Empty:
+                    self.wfile.write(b": keepalive\n\n")
+                    self.wfile.flush()
+                    continue
+                dropped = getattr(subscriber, "dropped_events", 0)
+                if dropped:
+                    subscriber.dropped_events = 0  # type: ignore[attr-defined]
+                    self.wfile.write(b"event: reset\ndata: {\"reason\":\"subscriber_queue_overflow\"}\n\n")
+                payload = json.dumps(event, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+                self.wfile.write(f"id: {event['session_id']}:{event['cursor']}\n".encode("ascii"))
+                self.wfile.write(b"data: " + payload + b"\n\n")
+                self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, TimeoutError, OSError):
+            return
+        finally:
+            history.unsubscribe(subscriber)
+
     def _camera_unavailable(self) -> None:
         body = """<!doctype html>
 <html lang="zh-Hant">
@@ -721,6 +844,14 @@ def main() -> int:
     server.expected_origin = args.expected_origin  # type: ignore[attr-defined]
     server.allowed_hosts = {value.lower() for value in args.expected_host}  # type: ignore[attr-defined]
     server.runtime_identity = _runtime_identity(args.component)  # type: ignore[attr-defined]
+    telemetry_history = TelemetryHistory()
+    telemetry_collector = TelemetryCollector(
+        telemetry_history,
+        imu_url=server.imu_url + "/stream" if server.imu_url.endswith("/8767") else server.imu_url,
+        api_url=server.pi_url,
+    )
+    server.telemetry_history = telemetry_history  # type: ignore[attr-defined]
+    telemetry_collector.start()
     print(
         f"gimbal panel: http://{args.host}:{args.port} -> {server.pi_url}; fan {server.fan_url}; camera {server.camera_url}; imu {server.imu_url} "
         f"runtime={json.dumps(server.runtime_identity, sort_keys=True, separators=(',', ':'))}",
@@ -731,6 +862,8 @@ def main() -> int:
     except KeyboardInterrupt:
         return 0
     finally:
+        if not telemetry_collector.close():
+            print("gimbal panel: telemetry collector did not stop cleanly", file=sys.stderr, flush=True)
         server.server_close()
     return 0
 

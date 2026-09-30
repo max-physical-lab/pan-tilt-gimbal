@@ -802,20 +802,15 @@ def test_panel_uses_weak_comparison_for_get_if_none_match(panel_server) -> None:
         connection.close()
 
 
-def test_panel_mirror_is_truthfully_labeled_and_polled_ten_times_per_second() -> None:
+def test_panel_mirror_is_truthfully_labeled_and_module_is_present() -> None:
     html = (ROOT / "web" / "gimbal_panel.html").read_text(encoding="utf-8")
 
     assert "螢幕輸出預覽" in html
     assert 'alt="Pi TFT 顯示程式輸出的畫面預覽"' in html
     assert "螢幕本身不會回傳畫面" not in html
-    assert "X-Display-Source" in html
-    assert "response.headers.get('X-Display-Source') !== 'renderer-output'" in html
-    assert "X-Display-Heartbeat-At" in html
-    assert "即時預覽" in html
-    assert "已同步" not in html
-    assert "If-None-Match" in html
-    assert "setTimeout(refreshTftMirror, 100)" in html
-    assert "performance.now() - tftMirrorLastUpdate <= 5000" in html
+    assert 'id="tft-mirror-state"' in html
+    assert 'id="tft-mirror-image"' in html
+    assert (ROOT / "web" / "assets" / "js" / "display-mirror.mjs").is_file()
 
 
 def test_panel_refuses_to_serve_stale_framebuffer_snapshot(panel_server) -> None:

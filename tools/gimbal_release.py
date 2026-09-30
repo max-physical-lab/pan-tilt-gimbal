@@ -33,7 +33,7 @@ MIGRATION_DEPLOYER = "deploy/migrate-legacy-tft.sh"
 TFT_OPERATION_LOCK = "/run/lock/pan-tilt-gimbal-tft-operation.lock"
 TAILNET_PANEL_DEPLOYER = "deploy/deploy-gimbal-tailnet-panel.sh"
 APPROVED_TAILNET_PANEL_DEPLOYER_SHA256 = "6702cbd1b2b50fbd312f69b7b1f1fbe2e3ecb894cae52f646d336a8878fac30a"
-APPROVED_TFT_STATUS_DEPLOYER_SHA256 = "5a75a5932f0550fa44104a080f00c6dfb409d20d93de677a9a66a73311e838a2"
+APPROVED_TFT_STATUS_DEPLOYER_SHA256 = "2b536e4ad1430e82b17e916d2c4b6845f95d69ccb100e7b5b4acdf23196bfe0c"
 IMU_OBSERVER_DEPLOYER = "deploy/deploy-gimbal-imu-observer-release.sh"
 APPROVED_IMU_OBSERVER_DEPLOYER_SHA256 = "99ad2e50e0ec53405f15bf5d0788a92d0c80c2ecdc7bf0693cf27994ecfbd7d2"
 CAMERA_STREAM_DEPLOYER = "deploy/deploy-gimbal-camera-stream-release.sh"
@@ -232,6 +232,26 @@ IMU_OBSERVER_PRESERVED_SERVICES = frozenset(
 TAILNET_PANEL_RUNTIME_ARTIFACTS = (
     "tools/gimbal_panel.py",
     "web/gimbal_panel.html",
+    "web/assets/panel.css",
+    "web/assets/js/app.js",
+    "web/assets/js/api-client.mjs",
+    "web/assets/js/camera-panel.mjs",
+    "web/assets/js/display-mirror.mjs",
+    "web/assets/js/fan-panel.mjs",
+    "web/assets/js/motor/model.mjs",
+    "web/assets/js/motor/panel.mjs",
+    "web/assets/js/motor/speed-control.mjs",
+    "web/assets/js/readiness.mjs",
+    "web/assets/js/system-panel.mjs",
+    "web/assets/js/telemetry/imu-panel.mjs",
+    "web/assets/js/telemetry/scale.mjs",
+    "web/assets/js/telemetry/timeline.mjs",
+    "web/assets/js/telemetry/timeline-renderer.mjs",
+    "web/assets/js/telemetry/imu-readout.mjs",
+    "src/gimbalctl/telemetry/__init__.py",
+    "src/gimbalctl/telemetry/history.py",
+    "src/gimbalctl/telemetry/collector.py",
+    "src/gimbalctl/telemetry/imu_sse.py",
     "src/gimbalctl/release_identity.py",
     "src/gimbalctl/__init__.py",
     "tools/gimbal_tailnet_panel_deploy.py",
@@ -294,6 +314,7 @@ TFT_DISPLAY_PACKAGE_ARTIFACTS = (
     "src/gimbalctl/display/layout.py",
     "src/gimbalctl/display/model.py",
     "src/gimbalctl/display/runtime.py",
+    "src/gimbalctl/display/scaling.py",
     "src/gimbalctl/display/sources.py",
     "src/gimbalctl/display/widgets.py",
 )

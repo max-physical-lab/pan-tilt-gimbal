@@ -14,10 +14,12 @@ Raspberry Pi 上的兩軸雲台控制專案：Pan / Tilt 兩顆 SERVO42D、CAN �
 
 - `src/gimbalctl/`：CAN、GPIO、風扇、運動參考與正弦實驗核心。
 - `tools/`：Pi API、IMU observer、面板代理、診斷與實驗報表。
-- `web/`：控制面板；雲台操作與 camera-module 即時畫面同頁。
+- `web/`：語意 HTML、獨立 CSS 與原生 ES modules；雲台操作、共享即時歷史與 camera-module 即時畫面同頁。
+- `src/gimbalctl/telemetry/`：面板唯讀收集器、有界共享歷史與 SSE 扇出；不擁有感測器、CAN 或 GPIO。
 - `deploy/`：Pi systemd／部署工具與 Oscar 面板 launchd 範例。
 - `docs/servo42d/`：SERVO42D 手冊摘錄；`docs/gimbal-*.md`：控制、觀測與實驗規格。
 - `docs/display-pipeline.md`：TFT 資料來源、刷新、網頁預覽與實機驗證界線。
+- `docs/tailnet-panel.md`、`docs/gimbal-panel.md`：面板元件責任、共享歷史與發佈界線。
 - `cad/`：Pan/Tilt 機構 STEP 資產與人字齒輪產生器；與 runtime 無依賴。
 
 ## 本機驗證

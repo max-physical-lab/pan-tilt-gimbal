@@ -25,9 +25,9 @@
 | `src/gimbalctl/display/sources.py` | IMU 串流解析、Pan encoder 速度追蹤 | 不建立第二個 I²C 擁有者 |
 | `src/gimbalctl/display/attitude.py` | 相對 Roll／Pitch 估計與明確降級 | 不輸出絕對航向；不把未驗證 Pan 方向當成校正 |
 | `src/gimbalctl/display/history.py` | 有界、記憶體內歷史與缺樣標記 | 不持續寫 SD 卡 |
-| `src/gimbalctl/display/layout.py`, `canvas.py`, `widgets.py` | 240×320 幾何、像素繪圖與畫面區塊 | 不讀來源或做硬體控制 |
+| `src/gimbalctl/display/layout.py`, `canvas.py`, `widgets.py`, `scaling.py` | 240×320 幾何、純函式穩健縮放、像素繪圖與畫面區塊 | 不讀來源或做硬體控制 |
 | `src/gimbalctl/display/runtime.py` | 分區更新排程、共用畫布與重畫區診斷 | 不擁有外部設備 |
-| `tools/gimbal_panel.py` + `web/gimbal_panel.html` | 驗證 renderer-output PNG、同源 HTTP 與瀏覽器呈現 | 不開 framebuffer／SPI，不回寫 Pi 顯示器 |
+| `tools/gimbal_panel.py`, `web/assets/js/display-mirror.mjs`, `web/gimbal_panel.html` | 面板驗證 renderer-output PNG、同源 HTTP；瀏覽器模組管理預覽資源，HTML 僅提供頁面結構 | 不開 framebuffer／SPI，不回寫 Pi 顯示器 |
 
 一般變更要同步維護對應模組、測試與本文件；部署時 TFT release 必須包含 renderer 直接匯入的完整 `src/gimbalctl/display/` 模組集合，並由執行程序回報模組來源與整體雜湊。
 
@@ -39,7 +39,7 @@
 2. **兩軸：Encoder 累計角度與保持狀態**。角度來自既有馬達 encoder 累計值；`HLD` 表示驅動器回報保持，`FREE` 表示放鬆，`--` 表示目前不可用。大字只強調數值，不改變資料精度或控制方式。
 3. **BASE TILT：相對 Roll／Pitch**。數字和小型水平儀同源於既有姿態估計器，不是絕對航向，也不是相機畫面或馬達角度。`LIVE`、`DEG`、`STALE`、`CAL`、`N/A` 說明資料品質；`52HZ` 是 IMU 樣本率，不是螢幕刷新率。
 4. **風扇：模式與輸出**。顯示 AUTO、ON 或 OFF；只有確認為 PWM 驅動且取得輸出讀值時才顯示 `PWM xx%`。GPIO 數位開關不會被假裝成可調速 PWM；百分比是輸出讀值，不是轉速回授。`!` 表示 failsafe。
-5. **HOST / 120S：主機指標與趨勢**。底部用四宮格固定排列 CPU、CPU 溫度、記憶體、1 分鐘 load average；每格把名稱、放大的目前值和最近 120 秒小趨勢放在一起，單位分別是 `%`、`°C`、`%`、load。歷史缺樣保留斷點，不連成虛構曲線。
+5. **HOST / 120S：主機指標與趨勢**。底部用四宮格固定排列 CPU、CPU 溫度、記憶體、1 分鐘 load average；每格把名稱、放大的目前值和最近 120 秒小趨勢放在一起，單位分別是 `%`、`°C`、`%`、load。`scaling.py` 對每格目前可見資料獨立使用穩健分位範圍，低振幅變化不會被固定全域刻度壓扁；真實極值以 L/H 數值和邊界標記保留。這只改變圖形比例，不改寫量測值。歷史缺樣保留斷點，不連成虛構曲線。
 
 底部只在有 undervoltage、風扇故障／failsafe 或 IMU 品質異常時列警告；正常時留白，不用泛稱「OK」掩蓋其他區塊的狀態。畫面秒數雖由來源提供，但不可見的秒數變化不觸發重畫；可見的分鐘、電源或 CAN 狀態變更仍會更新頁首。
 
