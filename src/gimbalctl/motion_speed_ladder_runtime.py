@@ -99,7 +99,7 @@ def motion_speed_ladder_f5_command_scale(
     if calibrated_field < 1:
         return EXPERIMENT_F5_SPEED_COMMAND_SCALE
     return calibrated_field / nominal_field
-UPDATE_RATE_CANDIDATES_HZ = (100, 200, 500)
+UPDATE_RATE_CANDIDATES_HZ = (100, 200, 500, 750, 1000)
 SINGLE_POINT_TARGET_COUNT = 10
 CONTINUOUS_WAYPOINT_COUNT = 12
 MIN_FREE_BYTES = 1_073_741_824
@@ -1282,7 +1282,9 @@ class MotionSpeedLadderRuntime:
                     references_captured = False
                 if not safe_data_rates:
                     raise SweepRuntimeError(
-                        "none of the 100/200/500 Hz rates produced safety/data-complete motion evidence"
+                        "none of the "
+                        + "/".join(str(rate) for rate in UPDATE_RATE_CANDIDATES_HZ)
+                        + " Hz rates produced safety/data-complete motion evidence"
                     )
                 selected_rate = max(safe_data_rates)
                 selection_evidence = {
@@ -2230,7 +2232,7 @@ class MotionSpeedLadderRuntime:
                 self._check_runtime_interlocks()
                 next_health_check = now + HEALTH_MONITOR_INTERVAL_SECONDS
             if now >= next_trace_collection:
-                # At the maximum 500 Hz command rate this fetches at most 50
+                # At the maximum 1,000 Hz command rate this fetches at most 100
                 # samples per axis, well below the 2,048-row RPC limit and
                 # 8,192-row ring buffer, while avoiding hundreds of local RPCs
                 # per second in the same process as the CAN control loop.

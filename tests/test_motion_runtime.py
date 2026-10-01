@@ -45,7 +45,11 @@ def test_position_update_rate_is_selectable_only_while_idle() -> None:
     changed = runtime.set_update_rate(500)
     assert changed["requested_update_rate_hz"] == 500
     assert runtime.update_period_seconds == pytest.approx(0.002)
-    with pytest.raises(ValueError, match="one of 100, 200, 500"):
+    for rate in (750, 1000):
+        changed = runtime.set_update_rate(rate)
+        assert changed["requested_update_rate_hz"] == rate
+        assert runtime.update_period_seconds == pytest.approx(1.0 / rate)
+    with pytest.raises(ValueError, match="one of 100, 200, 500, 750, 1000"):
         runtime.set_update_rate(250)
 
     for node_id in (1, 2):

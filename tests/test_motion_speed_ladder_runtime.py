@@ -408,7 +408,7 @@ def test_ladder_plan_is_fixed_seed_bounded_and_contains_return_waypoint() -> Non
         assert points[-1] == {1: 0.0, 2: 0.0}
         assert all(low <= point[axis] <= high for point in points)
     assert SPEED_CAP_LADDER_DPS == (15, 30, 60, 120, 240, 480, 960)
-    assert UPDATE_RATE_CANDIDATES_HZ == (100, 200, 500)
+    assert UPDATE_RATE_CANDIDATES_HZ == (100, 200, 500, 750, 1000)
 
 
 def test_axis_rungs_plan_to_cap_and_scale_canary_for_a_measurable_cruise_window() -> None:
@@ -489,22 +489,22 @@ def test_ladder_session_runs_fully_offline_and_seals_manifest(tmp_path: Path) ->
 
     status = runtime.snapshot()
     assert status["state"] == "completed"
-    assert status["finished_groups"] == 18
-    assert status["selected_update_rate_hz"] == 500
+    assert status["finished_groups"] == 20
+    assert status["selected_update_rate_hz"] == 1000
     assert plant.active_session is None
     assert plant.rate == 100
     assert plant.can_enabled == {1: False, 2: False}
-    assert sum(enabled is False for _, enabled in plant.can_enable_changes) == 2 * 18
-    assert sum(enabled is True for _, enabled in plant.can_enable_changes) == 2 * 18
+    assert sum(enabled is False for _, enabled in plant.can_enable_changes) == 2 * 20
+    assert sum(enabled is True for _, enabled in plant.can_enable_changes) == 2 * 20
     events = (runtime.find_session_dir(status["session_id"]) / "events.jsonl").read_text()
-    assert events.count('"event": "holding_torque_released_between_groups"') == 17
-    assert events.count('"event": "holding_torque_restored_for_group"') == 18
+    assert events.count('"event": "holding_torque_released_between_groups"') == 19
+    assert events.count('"event": "holding_torque_restored_for_group"') == 20
     assert events.count('"event": "holding_torque_released_after_session"') == 1
     assert events.count('"event": "velocity_cap_not_reached"') == 15
 
     manifest = runtime.read_manifest(status["session_id"])
     assert manifest["state"] == "completed"
-    assert manifest["planned_groups"] == manifest["finished_groups"] == 18
+    assert manifest["planned_groups"] == manifest["finished_groups"] == 20
     assert {"plan.json", "events.jsonl", "SHA256SUMS"}.issubset(
         {item["path"] for item in manifest["files"]} | {"SHA256SUMS"}
     )
@@ -546,9 +546,13 @@ def test_ladder_session_runs_fully_offline_and_seals_manifest(tmp_path: Path) ->
         for row in event_rows
         if row.get("event") == "update_rate_selected"
     )
-    assert selection_event["selected_rate_hz"] == 500
+    assert selection_event["selected_rate_hz"] == 1000
     assert selection_event["selection_policy"] == "highest_rate_with_safe_complete_motion_evidence"
-    assert selection_event["results"][-1]["timing_quality_passed"] is False
+    rate_500 = next(
+        result for result in selection_event["results"] if result["requested_rate_hz"] == 500
+    )
+    assert rate_500["timing_quality_passed"] is False
+    assert selection_event["results"][-1]["requested_rate_hz"] == 1000
     assert selection_event["results"][-1]["safety_data_passed"] is True
     assert plan["f5_speed_command_policy_by_axis"] == {
         "1": "nominal_cap",
@@ -623,11 +627,11 @@ def test_timing_quality_misses_are_recorded_without_blocking_the_ladder(tmp_path
 
     status = runtime.snapshot()
     assert status["state"] == "completed"
-    assert status["finished_groups"] == 18
-    assert status["planned_groups"] == 18
-    assert status["selected_update_rate_hz"] == 500
+    assert status["finished_groups"] == 20
+    assert status["planned_groups"] == 20
+    assert status["selected_update_rate_hz"] == 1000
     events = (runtime.find_session_dir(started["session_id"]) / "events.jsonl").read_text()
-    assert events.count('"event": "timing_quality_miss_recorded"') == 18
+    assert events.count('"event": "timing_quality_miss_recorded"') == 20
     assert '"group_id": "axis-1-15dps"' in events
 
 

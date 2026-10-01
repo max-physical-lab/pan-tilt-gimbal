@@ -34,9 +34,9 @@ from .motion import (
 
 POSITION_UPDATE_RATE_HZ = 100
 POSITION_UPDATE_PERIOD_SECONDS = 1.0 / POSITION_UPDATE_RATE_HZ
-SUPPORTED_POSITION_UPDATE_RATES_HZ = (100, 200, 500)
+SUPPORTED_POSITION_UPDATE_RATES_HZ = (100, 200, 500, 750, 1000)
 POSITION_KEEPALIVE_SECONDS = 0.5
-# The Pi sends a jerk-limited reference at up to 500 Hz, so the drive's own
+# The Pi sends a jerk-limited reference at up to 1,000 Hz, so the drive's own
 # speed ramp must respond quickly enough to track those already-smoothed
 # setpoints. With F5 acc=2, a 30 dps Pan canary reached only 26 dps and the
 # 0x32 speed readback lagged the planner by about a second. Stewart's F5 path
