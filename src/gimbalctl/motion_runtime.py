@@ -58,14 +58,16 @@ POSITION_SETTLE_VELOCITY_EPSILON_DPS = 0.01
 POSITION_SETTLE_ACCELERATION_EPSILON_DPS2 = 0.05
 POSITION_SETTLE_JERK_EPSILON_DPS3 = 0.5
 # The experiment keeps a strict 0.20-degree accuracy verdict. The controller
-# may advance after three stationary samples within 0.25 degrees so a small
-# residual is recorded as a quality miss instead of blocking the whole run.
+# settles within 0.25 degrees; a stationary residual above that threshold gets
+# at most two encoder-based corrections, each bounded to a 1-degree error.
 POSITION_TRACKING_TOLERANCE_DEGREES = 0.20
 POSITION_TRACKING_SETTLE_TOLERANCE_DEGREES = 0.25
 POSITION_TRACKING_SPEED_TOLERANCE_DPS = 0.25
 POSITION_TRACKING_REQUIRED_SAMPLES = 3
 POSITION_FEEDBACK_INTERVAL_SECONDS = 0.1
 POSITION_STOPPED_FEEDBACK_MAX_AGE_SECONDS = 0.5
+MAX_ENDPOINT_CORRECTION_DEGREES = 1.0
+MAX_ENDPOINT_CORRECTION_ATTEMPTS = 2
 
 # Angle is expressed in the increasing SERVO42D 0x31 coordinate direction.
 # The drive reports positive F6 RPM for CCW while its accumulated encoder count
@@ -288,6 +290,9 @@ class _AxisMotionState:
     tracking_samples: int = 0
     stationary_feedback_samples: int = 0
     last_feedback_at: float = 0.0
+    endpoint_correction_count: int = 0
+    endpoint_correction_attempts: int = 0
+    endpoint_correction_last_error_degrees: float | None = None
 
     def __post_init__(self) -> None:
         self.f5_speed_command_scale = self.profile.f5_speed_command_scale
@@ -576,6 +581,9 @@ class PlannedMotionRuntime:
             state.tracking_samples = 0
             state.stationary_feedback_samples = 0
             state.last_feedback_at = 0.0
+            state.endpoint_correction_count = 0
+            state.endpoint_correction_attempts = 0
+            state.endpoint_correction_last_error_degrees = None
             state.observed_peak_velocity_dps = 0.0
             state.observed_speed_sequence = 0
             state.observed_speed_dropped = 0
@@ -669,6 +677,7 @@ class PlannedMotionRuntime:
             state.tracking_speed_dps = None
             state.tracking_samples = 0
             state.stationary_feedback_samples = 0
+            state.endpoint_correction_attempts = 0
             state.observed_peak_velocity_dps = 0.0
             return self._snapshot_axis(state, now)
 
@@ -752,6 +761,7 @@ class PlannedMotionRuntime:
                 state.tracking_speed_dps = None
                 state.tracking_samples = 0
                 state.stationary_feedback_samples = 0
+                state.endpoint_correction_attempts = 0
                 state.observed_peak_velocity_dps = 0.0
                 state.planned_profile = {
                     "duration_seconds": planner.duration_seconds,
@@ -1199,22 +1209,22 @@ class PlannedMotionRuntime:
             state.encoder_feedback_sequence += 1
             if len(state.encoder_feedback_samples) == state.encoder_feedback_samples.maxlen:
                 state.encoder_feedback_dropped += 1
-            state.encoder_feedback_samples.append(
-                {
-                    "sequence": state.encoder_feedback_sequence,
-                    "monotonic": round(now, 6),
-                    "coordinate_counts": coordinate_counts,
-                    "relative_position_degrees": round(
-                        (coordinate_counts - state.reference_coordinate_counts)
-                        / state.profile.position_counts_per_platform_degree,
-                        6,
-                    ),
-                    "speed_rpm": speed_rpm,
-                    "speed_degrees_per_second": round(speed_dps, 6),
-                    "target_degrees": round(state.last_reference.position_deg, 6),
-                    "tracking_error_degrees": round(error_degrees, 6),
-                }
-            )
+            feedback_sample = {
+                "sequence": state.encoder_feedback_sequence,
+                "monotonic": round(now, 6),
+                "coordinate_counts": coordinate_counts,
+                "relative_position_degrees": round(
+                    (coordinate_counts - state.reference_coordinate_counts)
+                    / state.profile.position_counts_per_platform_degree,
+                    6,
+                ),
+                "speed_rpm": speed_rpm,
+                "speed_degrees_per_second": round(speed_dps, 6),
+                "target_degrees": round(state.last_reference.position_deg, 6),
+                "tracking_error_degrees": round(error_degrees, 6),
+                "endpoint_correction_count": state.endpoint_correction_count,
+            }
+            state.encoder_feedback_samples.append(feedback_sample)
             state.last_feedback_at = now
             if (
                 abs(error_degrees) <= POSITION_TRACKING_SETTLE_TOLERANCE_DEGREES
@@ -1229,6 +1239,20 @@ class PlannedMotionRuntime:
             else:
                 state.tracking_samples = 0
                 state.state = "settling"
+                corrected = self._start_endpoint_correction_locked(
+                    node_id,
+                    state,
+                    coordinate_counts=coordinate_counts,
+                    speed_dps=speed_dps,
+                    error_degrees=error_degrees,
+                    now=now,
+                )
+                if corrected:
+                    feedback_sample["endpoint_correction_count"] = state.endpoint_correction_count
+                    feedback_sample["endpoint_correction_applied"] = True
+                    feedback_sample["endpoint_correction_error_degrees"] = round(
+                        error_degrees, 6
+                    )
             if (
                 self._coordinated_path_axes is not None
             ):
@@ -1244,6 +1268,66 @@ class PlannedMotionRuntime:
                     self._coordinated_path_axes = None
                     self._coordinated_path_moving_axes = None
             return self._snapshot_axis(state, now)
+
+    def _start_endpoint_correction_locked(
+        self,
+        node_id: int,
+        state: _AxisMotionState,
+        *,
+        coordinate_counts: int,
+        speed_dps: float,
+        error_degrees: float,
+        now: float,
+    ) -> bool:
+        """Replan a small stationary endpoint residual from the live encoder."""
+
+        if (
+            state.stationary_feedback_samples < POSITION_TRACKING_REQUIRED_SAMPLES
+            or state.endpoint_correction_attempts >= MAX_ENDPOINT_CORRECTION_ATTEMPTS
+            or abs(error_degrees) <= POSITION_TRACKING_SETTLE_TOLERANCE_DEGREES
+            or abs(error_degrees) > MAX_ENDPOINT_CORRECTION_DEGREES
+            or state.limits is None
+            or state.target_deg is None
+            or state.reference_coordinate_counts is None
+        ):
+            return False
+
+        measured_position = (
+            coordinate_counts - state.reference_coordinate_counts
+        ) / state.profile.position_counts_per_platform_degree
+        try:
+            state.limits.validate_angle(measured_position)
+            state.limits.validate_angle(state.target_deg)
+            planner = JerkLimitedAxisPlanner(
+                state.limits,
+                initial_position_deg=measured_position,
+                initial_velocity_dps=speed_dps,
+            )
+            state.intent_sequence += 1
+            planner.apply(
+                MotionIntent(
+                    axis=node_id,
+                    sequence=state.intent_sequence,
+                    source="position-endpoint-correction",
+                    mode=MotionMode.ANGLE,
+                    target=state.target_deg,
+                    valid_for_seconds=10.0,
+                ),
+                received_at=now,
+            )
+        except ValueError:
+            return False
+
+        state.generation += 1
+        state.planner = planner
+        state.state = "moving"
+        state.planned_profile = planner.profile_summary()
+        state.tracking_samples = 0
+        state.stationary_feedback_samples = 0
+        state.endpoint_correction_count += 1
+        state.endpoint_correction_attempts += 1
+        state.endpoint_correction_last_error_degrees = round(error_degrees, 6)
+        return True
 
     def record_speed_readback(
         self,
@@ -1735,6 +1819,11 @@ class PlannedMotionRuntime:
             "tracking_speed_degrees_per_second": state.tracking_speed_dps,
             "tracking_samples": state.tracking_samples,
             "stationary_feedback_samples": state.stationary_feedback_samples,
+            "endpoint_correction_count": state.endpoint_correction_count,
+            "endpoint_correction_attempts": state.endpoint_correction_attempts,
+            "endpoint_correction_last_error_degrees": (
+                state.endpoint_correction_last_error_degrees
+            ),
             "feedback_age_seconds": (
                 None
                 if not state.last_feedback_at

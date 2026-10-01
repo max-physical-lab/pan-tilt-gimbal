@@ -466,9 +466,14 @@ def test_encoder_feedback_window_waits_until_all_axis_trajectories_finish() -> N
 
 @pytest.mark.parametrize(
     ("encoder_residual_counts", "expected_state", "accuracy_within_tolerance"),
-    [(46, "settled", True), (59, "settled", False), (70, "settling", False)],
+    [
+        (46, "settled", True),
+        (59, "settled", False),
+        (70, "moving", False),
+        (4_000, "settling", False),
+    ],
 )
-def test_settling_tolerance_accepts_only_bounded_static_encoder_residual(
+def test_settling_tolerance_accepts_or_corrects_static_encoder_residual(
     encoder_residual_counts: int,
     expected_state: str,
     accuracy_within_tolerance: bool,
@@ -493,7 +498,7 @@ def test_settling_tolerance_accepts_only_bounded_static_encoder_residual(
     assert runtime.state_for_axis(1) == "settling"
     target_counts = runtime.hold_setpoint(1).target_coordinate_counts
 
-    for index in range(3):
+    for index in range(4):
         state = runtime.update_feedback(
             1,
             coordinate_counts=target_counts + encoder_residual_counts,
@@ -507,9 +512,74 @@ def test_settling_tolerance_accepts_only_bounded_static_encoder_residual(
     assert state["tracking_error_degrees"] == pytest.approx(expected_error)
     assert state["state"] == expected_state
     assert state["position_accuracy_within_tolerance"] is accuracy_within_tolerance
+    if encoder_residual_counts == 70:
+        assert state["endpoint_correction_count"] == 1
+        assert state["endpoint_correction_last_error_degrees"] == pytest.approx(
+            expected_error, abs=1e-6
+        )
 
 
-def test_stationary_out_of_tolerance_axis_can_release_reference_after_stop() -> None:
+def test_endpoint_correction_replans_from_encoder_and_settles_on_target() -> None:
+    runtime = PlannedMotionRuntime()
+    runtime.capture_reference(
+        1,
+        coordinate_counts=30,
+        speed_rpm=0,
+        minimum_angle_deg=-60,
+        maximum_angle_deg=60,
+        now=0.0,
+    )
+    runtime.set_target(1, -4.5, now=0.0)
+
+    now = 0.0
+    for _ in range(2_000):
+        now += 0.01
+        runtime.step(0.01, now=now)
+        if runtime.state_for_axis(1) == "settling":
+            break
+    assert runtime.state_for_axis(1) == "settling"
+    target_counts = runtime.hold_setpoint(1).target_coordinate_counts
+    residual_counts = target_counts + 70
+
+    for index in range(4):
+        state = runtime.update_feedback(
+            1,
+            coordinate_counts=residual_counts,
+            speed_rpm=0,
+            now=now + 0.1 * (index + 1),
+        )
+    assert state["state"] == "moving"
+    assert state["endpoint_correction_count"] == 1
+    correction_sample = runtime.encoder_trace_snapshot(1, after_sequence=3, limit=1)[
+        "samples"
+    ][0]
+    assert correction_sample["endpoint_correction_applied"] is True
+
+    final_setpoint = None
+    for _ in range(2_000):
+        now += 0.01
+        setpoints = runtime.step(0.01, now=now)
+        if setpoints:
+            final_setpoint = setpoints[-1]
+        if runtime.state_for_axis(1) == "settling":
+            break
+    assert runtime.state_for_axis(1) == "settling"
+    assert final_setpoint is not None
+    assert final_setpoint.target_coordinate_counts == target_counts
+
+    for index in range(3):
+        state = runtime.update_feedback(
+            1,
+            coordinate_counts=target_counts,
+            speed_rpm=0,
+            now=now + 0.1 * (index + 1),
+        )
+    assert state["state"] == "settled"
+    assert state["tracking_error_degrees"] == pytest.approx(0.0)
+    assert state["endpoint_correction_count"] == 1
+
+
+def test_stationary_out_of_tolerance_axis_corrects_before_reference_release() -> None:
     runtime = PlannedMotionRuntime()
     runtime.capture_reference(
         1,
@@ -547,13 +617,13 @@ def test_stationary_out_of_tolerance_axis_can_release_reference_after_stop() -> 
             now=now + 0.2 + 0.1 * (index + 1),
         )
 
-    assert state["state"] == "settling"
+    assert state["state"] == "moving"
     assert state["position_accuracy_within_tolerance"] is False
     assert state["tracking_speed_degrees_per_second"] == 0.0
-    assert state["stationary_feedback_samples"] == 3
+    assert state["endpoint_correction_count"] == 1
     released = runtime.release_reference(1, now=now + 0.61)
-    assert released["released"] is True
-    assert released["mode"] == "speed"
+    assert released["released"] is False
+    assert released["state"] == "moving"
 
 
 def test_f5_trace_preserves_command_timing_and_detects_cursor_gaps() -> None:

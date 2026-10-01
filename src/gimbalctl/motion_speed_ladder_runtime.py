@@ -2643,6 +2643,10 @@ class MotionSpeedLadderRuntime:
                     "f5_effective_speed_limit_degrees_per_second"
                 ),
                 "f5_acceleration_parameter": state.get("f5_acceleration_parameter"),
+                "endpoint_correction_count": state.get("endpoint_correction_count", 0),
+                "endpoint_correction_last_error_degrees": state.get(
+                    "endpoint_correction_last_error_degrees"
+                ),
                 "planned_velocity_cap_reached": (
                     None
                     if extra.get("velocity_cap_dps") is None
