@@ -41,11 +41,12 @@ MAX_CONFIGURABLE_POSITION_SPEED_DPS = 960.0
 F5_SPEED_PARAMETER_BASE_SUBDIVISION = 16
 # Empirical F5 command-to-speed calibration for the installed gimbal. Pan's
 # 15 dps reference group used field 14 and stayed at or below 15 dps. Tilt's
-# 15 dps group used field 9 but briefly read 12 motor RPM (18 platform dps),
-# so its F5 field is derated by 25% while the software trajectory cap remains
-# the requested research cap. The live drive-speed guard remains authoritative.
+# 15 dps group with field 7 later read 14 motor RPM (21 platform dps), so the
+# Tilt field is derated to 45% of its nominal value for the next canary. This
+# is a conservative empirical guard, not a model of the drive firmware; the
+# live drive-speed guard remains authoritative.
 PAN_F5_SPEED_COMMAND_SCALE = 0.95
-TILT_F5_SPEED_COMMAND_SCALE = 0.75
+TILT_F5_SPEED_COMMAND_SCALE = 0.45
 POSITION_STOP_SPEED_EPSILON_DPS = 0.05
 POSITION_SETTLE_VELOCITY_EPSILON_DPS = 0.01
 POSITION_SETTLE_ACCELERATION_EPSILON_DPS2 = 0.05
