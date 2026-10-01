@@ -16,6 +16,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
 
 from gimbalctl.gpio import GpioState
+import gimbal_control_api as control_api_module
 from gimbal_control_api import (
     ApiState,
     Handler,
@@ -180,6 +181,45 @@ def test_motion_power_guard_uses_fresh_cache_and_fails_closed_when_stale() -> No
         None,
         "GpioError: pinctrl failed",
     )
+
+
+def test_motor_power_observation_time_starts_after_gpio_read(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    api = object.__new__(ApiState)
+    api._motor_power_observation_lock = threading.Lock()
+    api._motor_power_observation = None
+    api._motor_power_observed_at = 0.0
+    api._motor_power_observation_error = None
+
+    class _Clock:
+        now = 10.0
+
+        @classmethod
+        def monotonic(cls) -> float:
+            return cls.now
+
+    class _StopAfterOneRead:
+        waits = 0
+
+        def wait(self, _timeout: float) -> bool:
+            self.waits += 1
+            return self.waits > 1
+
+    class _SlowGpio:
+        @staticmethod
+        def read() -> GpioState:
+            _Clock.now += 0.2
+            return GpioState(pin=17, physical_level=1, logical_on=True, raw="GPIO17 high")
+
+    monkeypatch.setattr(control_api_module, "time", _Clock)
+    api._motor_power_stop = _StopAfterOneRead()
+    api.motor_power = _SlowGpio()
+
+    api._motor_power_observation_loop()
+
+    assert api._motor_power_observed_at == 10.2
+    assert api._motion_motor_power_state(now=10.2) == (True, None)
 
 
 @pytest.mark.parametrize(

@@ -678,17 +678,21 @@ class ApiState:
 
     def _motor_power_observation_loop(self) -> None:
         while not self._motor_power_stop.wait(MOTOR_POWER_OBSERVATION_INTERVAL_SECONDS):
-            sampled_at = time.monotonic()
             try:
                 state = self.motor_power.read()
+                error = None
             except GpioError as exc:
-                self._publish_motor_power_observation(
-                    None,
-                    error=f"{type(exc).__name__}: {exc}",
-                    observed_at=sampled_at,
-                )
-            else:
-                self._publish_motor_power_observation(state, observed_at=sampled_at)
+                state = None
+                error = f"{type(exc).__name__}: {exc}"
+            # `pinctrl` runs as a subprocess and may be delayed by the OS.
+            # Timestamp the completed observation, not the start of that
+            # subprocess, or a valid read can already exceed the freshness
+            # limit before it is published.
+            self._publish_motor_power_observation(
+                state,
+                error=error,
+                observed_at=time.monotonic(),
+            )
 
     def _experiment_set_active(self, session_id: str | None) -> None:
         # The gate serializes ownership changes against each complete manual
