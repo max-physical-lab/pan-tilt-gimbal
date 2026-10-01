@@ -355,8 +355,22 @@ def test_api_selects_update_rate_without_changing_f6_speed_path() -> None:
         ),
         (
             "awaiting_encoder_settle",
-            {"1": {"state": "settling", "reference_captured": True},
-             "2": {"state": "settling", "reference_captured": True}},
+            {
+                "1": {
+                    "state": "settling",
+                    "reference_captured": True,
+                    "tracking_error_degrees": 8.0,
+                    "tracking_speed_degrees_per_second": 30.0,
+                },
+                "2": {"state": "settling", "reference_captured": True},
+            },
+            [1, 2],
+            None,
+        ),
+        (
+            "awaiting_encoder_settle",
+            {"1": {"state": "settled", "reference_captured": True},
+             "2": {"state": "ready", "reference_captured": True}},
             [],
             "already_at_endpoint_awaiting_encoder_settle",
         ),

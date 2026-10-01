@@ -916,12 +916,24 @@ class ApiState:
             for axis in axes.values()
         ):
             return self.stop_planned_position(1)
-        if path.get("state") == "awaiting_encoder_settle" and all(
-            axes.get(str(node_id), {}).get("state") in {"settling", "settled", "ready"}
-            for node_id in AXES
-            if axes.get(str(node_id), {}).get("reference_captured") is True
-        ):
-            return {"status": "already_at_endpoint_awaiting_encoder_settle"}
+        if path.get("state") == "awaiting_encoder_settle":
+            captured_axes = [
+                node_id
+                for node_id in AXES
+                if axes.get(str(node_id), {}).get("reference_captured") is True
+            ]
+            if captured_axes and all(
+                axes.get(str(node_id), {}).get("state") in {"settled", "ready"}
+                for node_id in captured_axes
+            ):
+                return {"status": "already_at_endpoint_awaiting_encoder_settle"}
+            settling_stops = {
+                str(node_id): self.stop_planned_position(node_id)
+                for node_id in captured_axes
+                if axes.get(str(node_id), {}).get("state") not in {"settled", "ready"}
+            }
+            if settling_stops:
+                return {"status": "stopping", "axes": settling_stops}
         return {
             "axes": {
                 str(node_id): self.stop_planned_position(node_id)
