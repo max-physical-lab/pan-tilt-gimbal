@@ -87,6 +87,7 @@ def test_velocity_cap_changes_per_axis_and_release_restores_configured_baseline(
     released = runtime.release_reference(1, now=0.1)
     assert released["released"] is True
     assert runtime.snapshot()["axes"]["1"]["max_velocity_degrees_per_second"] == 15.0
+    assert runtime.snapshot()["axes"]["1"]["f5_speed_command_scale"] == PAN_F5_SPEED_COMMAND_SCALE
 
 
 @pytest.mark.parametrize(
@@ -137,7 +138,7 @@ def test_f5_integer_speed_limit_accounts_for_drive_subdivision(
             assert platform_limit_dps == 28.0
 
 
-def test_tilt_30_dps_cap_maps_to_one_rpm_below_nominal_field() -> None:
+def test_tilt_30_dps_cap_maps_to_exact_drive_speed_field() -> None:
     runtime = PlannedMotionRuntime()
     runtime.capture_reference(
         2,
@@ -149,14 +150,14 @@ def test_tilt_30_dps_cap_maps_to_one_rpm_below_nominal_field() -> None:
         now=0.0,
     )
 
-    result = runtime.set_velocity_cap(2, 30.0)
+    result = runtime.set_velocity_cap(2, 30.0, f5_speed_command_scale=1.0)
 
-    assert result["f5_speed_command_scale"] == 0.97
-    assert result["f5_speed_limit_rpm"] == 19
-    assert result["f5_effective_speed_limit_degrees_per_second"] == 28.5
+    assert result["f5_speed_command_scale"] == 1.0
+    assert result["f5_speed_limit_rpm"] == 20
+    assert result["f5_effective_speed_limit_degrees_per_second"] == 30.0
 
 
-def test_pan_30_dps_cap_maps_to_one_rpm_below_nominal_field() -> None:
+def test_pan_30_dps_cap_maps_to_exact_drive_speed_field() -> None:
     runtime = PlannedMotionRuntime()
     runtime.capture_reference(
         1,
@@ -168,11 +169,31 @@ def test_pan_30_dps_cap_maps_to_one_rpm_below_nominal_field() -> None:
         now=0.0,
     )
 
-    result = runtime.set_velocity_cap(1, 30.0)
+    result = runtime.set_velocity_cap(1, 30.0, f5_speed_command_scale=1.0)
 
-    assert result["f5_speed_command_scale"] == 0.97
-    assert result["f5_speed_limit_rpm"] == 29
-    assert result["f5_effective_speed_limit_degrees_per_second"] == 29.0
+    assert result["f5_speed_command_scale"] == 1.0
+    assert result["f5_speed_limit_rpm"] == 30
+    assert result["f5_effective_speed_limit_degrees_per_second"] == 30.0
+
+
+def test_experiment_f5_scale_is_explicit_and_reference_release_restores_panel_default() -> None:
+    runtime = PlannedMotionRuntime()
+    runtime.capture_reference(
+        1,
+        coordinate_counts=0,
+        speed_rpm=0,
+        minimum_angle_deg=-60,
+        maximum_angle_deg=60,
+        now=0.0,
+    )
+
+    result = runtime.set_velocity_cap(1, 30.0, f5_speed_command_scale=1.0)
+    assert result["f5_speed_limit_rpm"] == 30
+    assert runtime.snapshot()["axes"]["1"]["f5_speed_command_scale"] == 1.0
+
+    released = runtime.release_reference(1, now=0.1)
+    assert released["released"] is True
+    assert runtime.snapshot()["axes"]["1"]["f5_speed_command_scale"] == PAN_F5_SPEED_COMMAND_SCALE
 
 
 def test_velocity_cap_below_drive_speed_resolution_is_rejected_without_mutation() -> None:
@@ -635,10 +656,12 @@ def test_single_axis_waypoint_path_does_not_write_or_count_static_axis() -> None
 
     assert last_pan_setpoint is not None
     assert last_pan_setpoint.position_deg == pytest.approx(15.0)
+    assert runtime.state_for_axis(2) == "settling"
+    assert runtime.snapshot()["axes"]["2"]["trajectory_remaining_seconds"] == 0.0
     assert runtime.snapshot()["coordinated_path"]["state"] == "awaiting_encoder_settle"
     assert runtime.snapshot()["axes"]["1"]["due_tick_count"] > 0
     assert runtime.snapshot()["axes"]["2"]["due_tick_count"] == 0
-    assert runtime.axes_awaiting_feedback() == [1]
+    assert runtime.axes_awaiting_feedback() == [1, 2]
 
     for index in range(3):
         runtime.update_feedback(
@@ -647,12 +670,18 @@ def test_single_axis_waypoint_path_does_not_write_or_count_static_axis() -> None
             speed_rpm=0,
             now=now + 0.1 * (index + 1),
         )
+        runtime.update_feedback(
+            2,
+            coordinate_counts=10_000,
+            speed_rpm=0,
+            now=now + 0.1 * (index + 1),
+        )
     assert runtime.state_for_axis(1) == "settled"
     assert runtime.state_for_axis(2) == "settled"
     assert runtime.snapshot()["coordinated_path"]["state"] == "complete"
 
 
-def test_stopping_single_axis_path_keeps_stationary_axis_settled() -> None:
+def test_stopping_single_axis_path_requires_stationary_axis_feedback() -> None:
     runtime = PlannedMotionRuntime()
     for node_id in (1, 2):
         runtime.capture_reference(
@@ -670,7 +699,7 @@ def test_stopping_single_axis_path_keeps_stationary_axis_settled() -> None:
     result = runtime.request_stop(2, now=0.21)
     assert result["coordinated_stop"] is True
     assert runtime.state_for_axis(1) == "stopping"
-    assert runtime.state_for_axis(2) == "settled"
+    assert runtime.state_for_axis(2) == "settling"
     assert {setpoint.node_id for setpoint in runtime.step(0.01, now=0.22)} == {1}
 
 

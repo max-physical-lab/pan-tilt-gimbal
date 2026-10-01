@@ -32,6 +32,7 @@ from .gimbal_sweep_runtime import (
     sha256_file,
 )
 from .motion_runtime import (
+    EXPERIMENT_F5_SPEED_COMMAND_SCALE,
     POSITION_SETTLE_ACCELERATION_EPSILON_DPS2,
     POSITION_SETTLE_JERK_EPSILON_DPS3,
     POSITION_SETTLE_VELOCITY_EPSILON_DPS,
@@ -62,9 +63,8 @@ CAN_DISABLE_RETRY_INTERVAL_SECONDS = 0.1
 STOP_FEEDBACK_MAX_AGE_SECONDS = 0.5
 STOP_FEEDBACK_REQUIRED_SAMPLES = 3
 STOPPED_RESIDUAL_REQUIRED_SAMPLES = 8
-# A measured peak must be within 3% below the requested cap to count as reached.
-VELOCITY_CAP_ATTAINMENT_RATIO = 0.97
-TILT_CAP_CANARY_TARGET_DEGREES = 150.0
+# Drive speed readback is quantized; count a cap as attained only within 1 degree/second.
+VELOCITY_CAP_READBACK_TOLERANCE_DPS = 1.0
 
 
 class MotionSpeedLadderRuntime:
@@ -816,7 +816,9 @@ class MotionSpeedLadderRuntime:
                     safe = False
                     break
                 configured = configured_axes.get(str(axis), {})
-                configured_scale = configured.get("f5_speed_command_scale")
+                # Experiments opt into an exact F5 cap even though ordinary
+                # panel motion keeps its conservative one-step bias.
+                configured_scale = EXPERIMENT_F5_SPEED_COMMAND_SCALE
                 recorded_scale = data.get("f5_speed_command_scale")
                 scale_is_valid = (
                     isinstance(configured_scale, (int, float))
@@ -869,7 +871,7 @@ class MotionSpeedLadderRuntime:
                 ]
                 if (
                     not valid_speeds
-                    or max(valid_speeds) > expected_cap
+                    or max(valid_speeds) > expected_cap + VELOCITY_CAP_READBACK_TOLERANCE_DPS
                     or not isinstance(data.get("drive_readback_peak_velocity_dps"), (int, float))
                     or isinstance(data.get("drive_readback_peak_velocity_dps"), bool)
                     or not math.isfinite(float(data["drive_readback_peak_velocity_dps"]))
@@ -1103,6 +1105,10 @@ class MotionSpeedLadderRuntime:
                 "group_execution_order": remaining_group_ids,
                 "bounds_degrees": {str(axis): list(bounds[axis]) for axis in (1, 2)},
                 "f5_speed_command_scale_by_axis": {
+                    str(axis): EXPERIMENT_F5_SPEED_COMMAND_SCALE
+                    for axis in (1, 2)
+                },
+                "panel_default_f5_speed_command_scale_by_axis": {
                     str(axis): captured[axis].get("f5_speed_command_scale")
                     for axis in (1, 2)
                 },
@@ -1209,7 +1215,18 @@ class MotionSpeedLadderRuntime:
                 caps_by_axis[axis] = planner_cap
                 self.set_velocity_caps(session_id, caps_by_axis)
                 values = plans[axis]["targets"]
-                canary_moves = self._cap_canary_moves(axis, cap)
+                motion_limits = captured[axis]
+                canary_moves = self._cap_canary_moves(
+                    axis,
+                    cap,
+                    bounds[axis],
+                    max_acceleration_dps2=float(
+                        motion_limits["max_acceleration_degrees_per_second_squared"]
+                    ),
+                    max_jerk_dps3=float(
+                        motion_limits["max_jerk_degrees_per_second_cubed"]
+                    ),
+                )
                 moves: list[tuple[str, int, Any]] = list(canary_moves)
                 for target in values:
                     moves.extend((("target", axis, target), ("target", axis, 0.0)))
@@ -1434,11 +1451,44 @@ class MotionSpeedLadderRuntime:
         return float(requested_cap_dps)
 
     @staticmethod
-    def _cap_canary_moves(axis: int, requested_cap_dps: float) -> list[tuple[str, int, float]]:
-        if axis != 2 or requested_cap_dps < 30:
+    def _cap_canary_moves(
+        axis: int,
+        requested_cap_dps: float,
+        bounds: tuple[float, float],
+        *,
+        max_acceleration_dps2: float,
+        max_jerk_dps3: float,
+    ) -> list[tuple[str, int, float]]:
+        if requested_cap_dps < 30:
             return []
+        if axis not in (1, 2):
+            return []
+        low, high = bounds
+        positive_excursion = max(0.0, high)
+        negative_excursion = max(0.0, -low)
+        direction, available_excursion = (
+            (1.0, positive_excursion)
+            if positive_excursion >= negative_excursion
+            else (-1.0, negative_excursion)
+        )
+        jerk_time = min(
+            max_acceleration_dps2 / max_jerk_dps3,
+            math.sqrt(requested_cap_dps / max_jerk_dps3),
+        )
+        constant_acceleration_time = max(
+            0.0,
+            requested_cap_dps / max_acceleration_dps2 - jerk_time,
+        )
+        rest_to_rest_distance = requested_cap_dps * (
+            2.0 * jerk_time + constant_acceleration_time
+        )
+        target_excursion = min(
+            available_excursion,
+            math.ceil(rest_to_rest_distance + max(2.0, rest_to_rest_distance * 0.025)),
+        )
+        target = direction * target_excursion
         return [
-            ("target", axis, TILT_CAP_CANARY_TARGET_DEGREES),
+            ("target", axis, target),
             ("target", axis, 0.0),
         ]
 
@@ -2250,7 +2300,7 @@ class MotionSpeedLadderRuntime:
                 not isinstance(cap, (int, float))
                 or isinstance(cap, bool)
                 or not math.isfinite(float(cap))
-                or abs(float(velocity)) <= float(cap)
+                or abs(float(velocity)) <= float(cap) + VELOCITY_CAP_READBACK_TOLERANCE_DPS
             ):
                 continue
 
@@ -2261,6 +2311,7 @@ class MotionSpeedLadderRuntime:
                 "timestamp_utc": sample.get("timestamp_utc"),
                 "measured_velocity_degrees_per_second": float(velocity),
                 "configured_velocity_cap_degrees_per_second": float(cap),
+                "readback_tolerance_degrees_per_second": VELOCITY_CAP_READBACK_TOLERANCE_DPS,
                 "planner_velocity_cap_degrees_per_second": axis_state.get("max_velocity_degrees_per_second"),
                 "speed_rpm": sample.get("speed_rpm"),
             }
@@ -2283,7 +2334,10 @@ class MotionSpeedLadderRuntime:
             })
             raise SweepRuntimeError(
                 f"live drive-speed safety cap exceeded on axis {axis}: "
-                f"{abs(float(velocity)):.3f} > {float(cap):.3f} degrees/second"
+                f"{abs(float(velocity)):.3f} > "
+                f"{float(cap) + VELOCITY_CAP_READBACK_TOLERANCE_DPS:.3f} degrees/second "
+                f"(requested cap {float(cap):.3f}, readback tolerance "
+                f"{VELOCITY_CAP_READBACK_TOLERANCE_DPS:.3f})"
             )
 
     @staticmethod
@@ -2403,6 +2457,26 @@ class MotionSpeedLadderRuntime:
                 "planned_peak_acceleration_dps2": max(planned_accelerations, default=0.0),
                 "planned_peak_jerk_dps3": max(planned_jerks, default=0.0),
                 "velocity_cap_dps": extra.get("velocity_cap_dps"),
+                "velocity_cap_readback_tolerance_dps": (
+                    None
+                    if extra.get("velocity_cap_dps") is None
+                    else VELOCITY_CAP_READBACK_TOLERANCE_DPS
+                ),
+                "velocity_cap_minimum_attainment_dps": (
+                    None
+                    if extra.get("velocity_cap_dps") is None
+                    else max(
+                        0.0,
+                        float(extra["velocity_cap_dps"])
+                        - VELOCITY_CAP_READBACK_TOLERANCE_DPS,
+                    )
+                ),
+                "velocity_cap_maximum_accepted_readback_dps": (
+                    None
+                    if extra.get("velocity_cap_dps") is None
+                    else float(extra["velocity_cap_dps"])
+                    + VELOCITY_CAP_READBACK_TOLERANCE_DPS
+                ),
                 "configured_max_velocity_dps": state.get("max_velocity_degrees_per_second"),
                 "configured_max_acceleration_dps2": state.get("max_acceleration_degrees_per_second_squared"),
                 "configured_max_jerk_dps3": state.get("max_jerk_degrees_per_second_cubed"),
@@ -2419,14 +2493,17 @@ class MotionSpeedLadderRuntime:
                     None
                     if extra.get("velocity_cap_dps") is None
                     else max(planned_peaks, default=0.0)
-                    >= VELOCITY_CAP_ATTAINMENT_RATIO * float(extra["velocity_cap_dps"])
+                    >= float(extra["velocity_cap_dps"])
                 ),
                 "velocity_cap_reached": (
                     None
                     if extra.get("velocity_cap_dps") is None
                     else (
-                        max(velocities, default=0.0)
-                        >= VELOCITY_CAP_ATTAINMENT_RATIO * float(extra["velocity_cap_dps"])
+                        abs(
+                            max(velocities, default=0.0)
+                            - float(extra["velocity_cap_dps"])
+                        )
+                        <= VELOCITY_CAP_READBACK_TOLERANCE_DPS
                         if velocities
                         else None
                     )
@@ -2497,16 +2574,25 @@ class MotionSpeedLadderRuntime:
             measured = data["measured_update_rate_hz"]
             velocity_cap = group.get("velocity_cap_dps")
             drive_peak = data.get("drive_readback_peak_velocity_dps")
+            endpoint_error = data.get("encoder_endpoint_error_degrees")
+            endpoint_data_complete = (
+                data.get("encoder_endpoint_coverage_complete") is True
+                and data.get("encoder_endpoint_move_count", 0) >= 1
+                and isinstance(endpoint_error, (int, float))
+                and not isinstance(endpoint_error, bool)
+                and math.isfinite(float(endpoint_error))
+            )
             checks.append({
                 "axis": axis,
-                "drive_peak_within_3_percent_of_velocity_cap": (
+                "drive_peak_within_1_dps_of_velocity_cap": (
                     True
                     if velocity_cap is None
                     else (
                         isinstance(drive_peak, (int, float))
                         and not isinstance(drive_peak, bool)
                         and math.isfinite(float(drive_peak))
-                        and float(drive_peak) >= VELOCITY_CAP_ATTAINMENT_RATIO * float(velocity_cap)
+                        and abs(float(drive_peak) - float(velocity_cap))
+                        <= VELOCITY_CAP_READBACK_TOLERANCE_DPS
                     )
                 ),
                 "rate_at_least_90_percent": measured is not None and measured >= 0.9 * rate_hz,
@@ -2515,21 +2601,21 @@ class MotionSpeedLadderRuntime:
                 "deadline_misses_at_most_1_percent": data["deadline_miss_ratio"] is not None and data["deadline_miss_ratio"] <= 0.01,
                 "f5_position_commands_present": data["f5_command_count"] >= 1,
                 "drive_speed_readback_present": data["drive_speed_readback_count"] >= 1,
-                "drive_readback_not_above_velocity_cap": (
+                "drive_readback_within_cap_plus_1_dps": (
                     True
                     if velocity_cap is None
                     else (
                         isinstance(drive_peak, (int, float))
+                        and not isinstance(drive_peak, bool)
                         and math.isfinite(float(drive_peak))
-                        and float(drive_peak) <= float(velocity_cap)
+                        and float(drive_peak)
+                        <= float(velocity_cap) + VELOCITY_CAP_READBACK_TOLERANCE_DPS
                     )
                 ),
                 "no_f5_write_errors": data["f5_write_error_count"] == 0,
-                "encoder_settled": (
-                    data["encoder_endpoint_coverage_complete"]
-                    and data["encoder_endpoint_move_count"] >= 1
-                    and data["encoder_endpoint_error_degrees"] is not None
-                    and data["encoder_endpoint_error_degrees"] <= 0.20
+                "encoder_endpoint_data_complete": endpoint_data_complete,
+                "position_accuracy_within_0_20_degrees": (
+                    endpoint_data_complete and float(endpoint_error) <= 0.20
                 ),
             })
         quality_checks = (
@@ -2541,9 +2627,9 @@ class MotionSpeedLadderRuntime:
         safety_data_checks = (
             "f5_position_commands_present",
             "drive_speed_readback_present",
-            "drive_readback_not_above_velocity_cap",
+            "drive_readback_within_cap_plus_1_dps",
             "no_f5_write_errors",
-            "encoder_settled",
+            "encoder_endpoint_data_complete",
         )
         timing_quality_passed = all(
             check[key] for check in checks for key in quality_checks
@@ -2552,13 +2638,22 @@ class MotionSpeedLadderRuntime:
             check[key] for check in checks for key in safety_data_checks
         )
         cap_attainment_passed = all(
-            check["drive_peak_within_3_percent_of_velocity_cap"] for check in checks
+            check["drive_peak_within_1_dps_of_velocity_cap"] for check in checks
+        )
+        position_accuracy_passed = all(
+            check["position_accuracy_within_0_20_degrees"] for check in checks
         )
         return {
-            "passed": timing_quality_passed and safety_data_passed and cap_attainment_passed,
+            "passed": (
+                timing_quality_passed
+                and safety_data_passed
+                and cap_attainment_passed
+                and position_accuracy_passed
+            ),
             "timing_quality_passed": timing_quality_passed,
             "safety_data_passed": safety_data_passed,
             "cap_attainment_passed": cap_attainment_passed,
+            "position_accuracy_passed": position_accuracy_passed,
             "checks_by_axis": checks,
         }
 
@@ -2580,9 +2675,9 @@ class MotionSpeedLadderRuntime:
                 for key in (
                     "f5_position_commands_present",
                     "drive_speed_readback_present",
-                    "drive_readback_not_above_velocity_cap",
+                    "drive_readback_within_cap_plus_1_dps",
                     "no_f5_write_errors",
-                    "encoder_settled",
+                    "encoder_endpoint_data_complete",
                 )
                 if check.get(key) is not True
             ]
@@ -2604,7 +2699,11 @@ class MotionSpeedLadderRuntime:
                     "required_peak_dps": (
                         None
                         if group.get("velocity_cap_dps") is None
-                        else VELOCITY_CAP_ATTAINMENT_RATIO * float(group["velocity_cap_dps"])
+                        else max(
+                            0.0,
+                            float(group["velocity_cap_dps"])
+                            - VELOCITY_CAP_READBACK_TOLERANCE_DPS,
+                        )
                     ),
                     "measured_peak_dps": group.get("metrics", {}).get("axes", {}).get(
                         str(check.get("axis")), {}
@@ -2612,14 +2711,49 @@ class MotionSpeedLadderRuntime:
                 }
                 for check in verdict.get("checks_by_axis", [])
                 if isinstance(check, dict)
-                and check.get("drive_peak_within_3_percent_of_velocity_cap") is not True
+                and check.get("drive_peak_within_1_dps_of_velocity_cap") is not True
             ]
             self._append_event("velocity_cap_not_reached", {
                 "group_id": group.get("group_id"),
                 "phase": phase,
                 "continued_to_next_group": has_following_group,
-                "required_fraction": VELOCITY_CAP_ATTAINMENT_RATIO,
+                "minimum_peak_dps": (
+                    None
+                    if group.get("velocity_cap_dps") is None
+                    else max(
+                        0.0,
+                        float(group["velocity_cap_dps"])
+                        - VELOCITY_CAP_READBACK_TOLERANCE_DPS,
+                    )
+                ),
+                "maximum_peak_dps": (
+                    None
+                    if group.get("velocity_cap_dps") is None
+                    else float(group["velocity_cap_dps"])
+                    + VELOCITY_CAP_READBACK_TOLERANCE_DPS
+                ),
                 "misses": misses,
+                "rate_verdict": verdict,
+            })
+        if verdict.get("position_accuracy_passed") is not True:
+            accuracy_misses = [
+                {
+                    "axis": check.get("axis"),
+                    "maximum_endpoint_error_degrees": group.get("metrics", {})
+                    .get("axes", {})
+                    .get(str(check.get("axis")), {})
+                    .get("encoder_endpoint_error_degrees"),
+                    "required_maximum_error_degrees": 0.20,
+                }
+                for check in verdict.get("checks_by_axis", [])
+                if isinstance(check, dict)
+                and check.get("position_accuracy_within_0_20_degrees") is not True
+            ]
+            self._append_event("position_accuracy_miss_recorded", {
+                "group_id": group.get("group_id"),
+                "phase": phase,
+                "continued_to_next_group": has_following_group,
+                "misses": accuracy_misses,
                 "rate_verdict": verdict,
             })
         if verdict.get("timing_quality_passed") is not True:
@@ -2664,6 +2798,8 @@ class MotionSpeedLadderRuntime:
             "passed": group["rate_verdict"]["passed"],
             "timing_quality_passed": group["rate_verdict"]["timing_quality_passed"],
             "safety_data_passed": group["rate_verdict"]["safety_data_passed"],
+            "cap_attainment_passed": group["rate_verdict"].get("cap_attainment_passed"),
+            "position_accuracy_passed": group["rate_verdict"].get("position_accuracy_passed"),
             "rate_verdict": group["rate_verdict"],
             "metrics": metrics,
             "velocity_cap_dps": group.get("velocity_cap_dps"),
@@ -2698,45 +2834,54 @@ class MotionSpeedLadderRuntime:
     def _stop_and_wait(self, session_id: str) -> bool:
         try:
             before_stop = self.motion_snapshot()
-            previous_sequences = {
-                int(node_id): int(state.get("encoder_feedback_sequence", 0))
-                for node_id, state in before_stop.get("axes", {}).items()
-                if isinstance(state, dict)
-                and state.get("reference_captured") is True
-                and isinstance(state.get("encoder_feedback_sequence", 0), int)
-                and not isinstance(state.get("encoder_feedback_sequence", 0), bool)
-            }
+            path_state = (before_stop.get("coordinated_path") or {}).get("state")
             self.stop_motion(session_id)
+            after_stop = self.motion_snapshot()
         except Exception as exc:  # noqa: BLE001
             self._append_event("smooth_stop_request_failed", {"error": f"{type(exc).__name__}: {exc}"})
             return False
+        tracked_axes = {
+            int(node_id)
+            for node_id, state in after_stop.get("axes", {}).items()
+            if isinstance(state, dict)
+            and state.get("reference_captured") is True
+            and state.get("state") in {"moving", "stopping", "settling"}
+        }
+        if path_state in {"running", "stopping", "awaiting_encoder_settle"}:
+            tracked_axes.update(
+                int(node_id)
+                for node_id, state in after_stop.get("axes", {}).items()
+                if isinstance(state, dict) and state.get("reference_captured") is True
+            )
+        if not tracked_axes:
+            return not any(
+                state.get("state") in {"moving", "stopping", "settling"}
+                for state in after_stop.get("axes", {}).values()
+                if isinstance(state, dict)
+            )
         deadline = time.monotonic() + MOTION_SETTLE_TIMEOUT_SECONDS
-        stopped_feedback_counts = {axis: 0 for axis in previous_sequences}
         while time.monotonic() < deadline:
             axis_snapshots = {
                 int(node_id): state
                 for node_id, state in self.motion_snapshot().get("axes", {}).items()
-                if state.get("reference_captured") is True
+                if int(node_id) in tracked_axes
+                and state.get("reference_captured") is True
             }
             states = [state.get("state") for state in axis_snapshots.values()]
-            if states and all(value in {"ready", "settled"} for value in states):
-                return True
             if any(value == "fault" for value in states):
                 return False
-            stationary = bool(axis_snapshots)
-            for axis, state in axis_snapshots.items():
-                sequence = state.get("encoder_feedback_sequence")
+            stationary = set(axis_snapshots) == tracked_axes
+            for state in axis_snapshots.values():
                 speed = state.get("tracking_speed_degrees_per_second")
                 age = state.get("feedback_age_seconds")
+                feedback_samples = state.get("stationary_feedback_samples")
                 remaining = state.get("trajectory_remaining_seconds")
                 velocity = state.get("planned_velocity_degrees_per_second")
                 acceleration = state.get("planned_acceleration_degrees_per_second_squared")
                 jerk = state.get("planned_jerk_degrees_per_second_cubed")
-                values = (speed, age, remaining, velocity, acceleration, jerk)
+                values = (speed, age, feedback_samples, remaining, velocity, acceleration, jerk)
                 if (
-                    state.get("state") != "settling"
-                    or not isinstance(sequence, int)
-                    or isinstance(sequence, bool)
+                    state.get("state") not in {"settling", "settled"}
                     or any(
                         not isinstance(value, (int, float))
                         or isinstance(value, bool)
@@ -2746,30 +2891,16 @@ class MotionSpeedLadderRuntime:
                     or abs(float(speed)) > POSITION_SETTLE_VELOCITY_EPSILON_DPS
                     or float(age) < 0.0
                     or float(age) > STOP_FEEDBACK_MAX_AGE_SECONDS
+                    or float(feedback_samples) < STOP_FEEDBACK_REQUIRED_SAMPLES
                     or float(remaining) > 1e-3
                     or abs(float(velocity)) > POSITION_SETTLE_VELOCITY_EPSILON_DPS
                     or abs(float(acceleration)) > POSITION_SETTLE_ACCELERATION_EPSILON_DPS2
                     or abs(float(jerk)) > POSITION_SETTLE_JERK_EPSILON_DPS3
-                    or sequence <= previous_sequences.get(axis, sequence)
                 ):
                     stationary = False
                     break
             if stationary:
-                for axis, state in axis_snapshots.items():
-                    sequence = int(state["encoder_feedback_sequence"])
-                    previous_sequences[axis] = sequence
-                    stopped_feedback_counts[axis] = stopped_feedback_counts.get(axis, 0) + 1
-                if all(
-                    stopped_feedback_counts.get(axis, 0) >= STOP_FEEDBACK_REQUIRED_SAMPLES
-                    for axis in axis_snapshots
-                ):
-                    return True
-            else:
-                stopped_feedback_counts = {axis: 0 for axis in axis_snapshots}
-                for axis, state in axis_snapshots.items():
-                    sequence = state.get("encoder_feedback_sequence")
-                    if isinstance(sequence, int) and not isinstance(sequence, bool):
-                        previous_sequences[axis] = sequence
+                return True
             time.sleep(MOTION_STATUS_POLL_INTERVAL_SECONDS)
         return False
 

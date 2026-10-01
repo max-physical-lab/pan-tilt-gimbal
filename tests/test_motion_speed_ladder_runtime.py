@@ -38,6 +38,8 @@ class _FakeMotionPlant:
                 "reference_captured": False,
                 "position_range_degrees": {"minimum": -360.0, "maximum": 360.0},
                 "max_velocity_degrees_per_second": 15.0,
+                "max_acceleration_degrees_per_second_squared": 20.0,
+                "max_jerk_degrees_per_second_cubed": 80.0,
                 "gear_reduction_ratio_motor_rev_per_platform_rev": 6.0 if axis == 1 else 4.0,
                 "motor_subdivision": 16,
                 "f5_speed_command_scale": 0.97,
@@ -80,8 +82,14 @@ class _FakeMotionPlant:
                 "motion": {
                     "reference_captured": True,
                     "reference_coordinate_counts": 0,
-                    "position_range_degrees": state["position_range_degrees"],
-                    "f5_speed_command_scale": state["f5_speed_command_scale"],
+                "position_range_degrees": state["position_range_degrees"],
+                "f5_speed_command_scale": state["f5_speed_command_scale"],
+                "max_acceleration_degrees_per_second_squared": state[
+                    "max_acceleration_degrees_per_second_squared"
+                ],
+                "max_jerk_degrees_per_second_cubed": state[
+                    "max_jerk_degrees_per_second_cubed"
+                ],
                 },
             }
 
@@ -92,6 +100,7 @@ class _FakeMotionPlant:
         self.caps = dict(caps)
         for axis, cap in caps.items():
             self.axes[str(axis)]["max_velocity_degrees_per_second"] = cap
+            self.axes[str(axis)]["f5_speed_command_scale"] = 1.0
         return {"status": "ok"}
 
     def set_can_enabled(self, session_id: str, axis: int, enabled: bool) -> dict:
@@ -316,7 +325,7 @@ def _make_resumable_source(
     (group_dir / "imu.jsonl").write_text('{"gyro_dps":[0,0,0]}\n', encoding="utf-8")
     axis_metrics = {
         **({} if speed_scale is None else {"f5_speed_command_scale": speed_scale}),
-        "f5_speed_limit_rpm": int(15.0 * (0.97 if speed_scale is None else speed_scale)),
+        "f5_speed_limit_rpm": int(15.0 * (1.0 if speed_scale is None else speed_scale)),
         "motor_subdivision": 16,
         "f5_command_count": 2,
         "drive_speed_readback_count": 2,
@@ -372,17 +381,32 @@ def test_ladder_plan_is_fixed_seed_bounded_and_contains_return_waypoint() -> Non
     assert UPDATE_RATE_CANDIDATES_HZ == (100, 200, 500)
 
 
-def test_tilt_rungs_plan_to_cap_and_use_bidirectional_canary() -> None:
+def test_axis_rungs_plan_to_cap_and_scale_canary_to_limits_and_available_range() -> None:
     assert MotionSpeedLadderRuntime._planner_velocity_cap_dps(1, 30) == 30
     assert MotionSpeedLadderRuntime._planner_velocity_cap_dps(2, 15) == 15
     assert MotionSpeedLadderRuntime._planner_velocity_cap_dps(2, 30) == 30
     assert MotionSpeedLadderRuntime._planner_velocity_cap_dps(2, 60) == 60
-    assert MotionSpeedLadderRuntime._cap_canary_moves(1, 30) == []
-    assert MotionSpeedLadderRuntime._cap_canary_moves(2, 15) == []
-    assert MotionSpeedLadderRuntime._cap_canary_moves(2, 30) == [
-        ("target", 2, 150.0),
+    assert MotionSpeedLadderRuntime._cap_canary_moves(
+        1, 30, (-60.0, 60.0), max_acceleration_dps2=20.0, max_jerk_dps3=80.0
+    ) == [
+        ("target", 1, 55.0),
+        ("target", 1, 0.0),
+    ]
+    assert MotionSpeedLadderRuntime._cap_canary_moves(
+        2, 15, (-180.0, 180.0), max_acceleration_dps2=20.0, max_jerk_dps3=80.0
+    ) == []
+    assert MotionSpeedLadderRuntime._cap_canary_moves(
+        2, 30, (-180.0, 180.0), max_acceleration_dps2=20.0, max_jerk_dps3=80.0
+    ) == [
+        ("target", 2, 55.0),
         ("target", 2, 0.0),
     ]
+    assert MotionSpeedLadderRuntime._cap_canary_moves(
+        1, 60, (-60.0, 60.0), max_acceleration_dps2=20.0, max_jerk_dps3=80.0
+    )[0] == ("target", 1, 60.0)
+    assert MotionSpeedLadderRuntime._cap_canary_moves(
+        1, 30, (-20.0, 20.0), max_acceleration_dps2=10.0, max_jerk_dps3=40.0
+    )[0] == ("target", 1, 20.0)
 
 
 def test_ladder_session_runs_fully_offline_and_seals_manifest(tmp_path: Path) -> None:
@@ -451,7 +475,8 @@ def test_ladder_session_runs_fully_offline_and_seals_manifest(tmp_path: Path) ->
         and row.get("details", {}).get("group_id") in expected_group_order
     ]
     assert started_group_ids == expected_group_order
-    assert plan["f5_speed_command_scale_by_axis"] == {"1": 0.97, "2": 0.97}
+    assert plan["f5_speed_command_scale_by_axis"] == {"1": 1.0, "2": 1.0}
+    assert plan["panel_default_f5_speed_command_scale_by_axis"] == {"1": 0.97, "2": 0.97}
     assert len(plan["targets_by_axis"]["1"]) == 10
     assert len(plan["continuous_waypoints_by_axis"]["2"]) == 13
     assert (runtime.find_session_dir(status["session_id"]) / "groups" / "dual-axis-960dps" / "imu.jsonl").is_file()
@@ -467,8 +492,8 @@ def test_ladder_session_runs_fully_offline_and_seals_manifest(tmp_path: Path) ->
     )
     assert tilt_30_summary["velocity_cap_dps"] == 30
     assert tilt_30_summary["planner_velocity_cap_dps"] == 30
-    assert tilt_30_summary["preflight_canary"]["targets_degrees"] == [150.0, 0.0]
-    assert [move["target_degrees"] for move in tilt_30_summary["moves"][:2]] == [150.0, 0.0]
+    assert tilt_30_summary["preflight_canary"]["targets_degrees"] == [55.0, 0.0]
+    assert [move["target_degrees"] for move in tilt_30_summary["moves"][:2]] == [55.0, 0.0]
     first_commands = first_group.parent / "commands.jsonl"
     waypoint_start = next(
         json.loads(line)
@@ -776,7 +801,7 @@ def test_rate_verdict_separates_timing_quality_from_safety_data() -> None:
     assert cap_miss["safety_data_passed"] is True
     assert cap_miss["cap_attainment_passed"] is False
     assert cap_miss["passed"] is False
-    assert cap_miss["checks_by_axis"][0]["drive_peak_within_3_percent_of_velocity_cap"] is False
+    assert cap_miss["checks_by_axis"][0]["drive_peak_within_1_dps_of_velocity_cap"] is False
 
     cap_30_under_target = MotionSpeedLadderRuntime._rate_verdict({
         "axis": 2,
@@ -794,11 +819,58 @@ def test_rate_verdict_separates_timing_quality_from_safety_data() -> None:
         "velocity_cap_dps": 30.0,
         "metrics": {"axes": {"2": {
             **cap_miss_axis_metrics,
-            "drive_readback_peak_velocity_dps": 29.5,
+            "drive_readback_peak_velocity_dps": 30.0,
         }}},
     }, 100)
     assert cap_30_near_target["cap_attainment_passed"] is True
     assert cap_30_near_target["passed"] is True
+
+    for measured_peak in (29.0, 30.0, 31.0):
+        cap_30_boundary = MotionSpeedLadderRuntime._rate_verdict({
+            "axis": 2,
+            "velocity_cap_dps": 30.0,
+            "metrics": {"axes": {"2": {
+                **cap_miss_axis_metrics,
+                "drive_readback_peak_velocity_dps": measured_peak,
+            }}},
+        }, 100)
+        assert cap_30_boundary["cap_attainment_passed"] is True
+        assert cap_30_boundary["safety_data_passed"] is True
+
+    # Tilt readback advances in 1.5 dps steps at the installed 4:1 ratio.
+    # Therefore 30.0 is attainable inside 29–31; the adjacent values are not.
+    tilt_28_5 = MotionSpeedLadderRuntime._rate_verdict({
+        "axis": 2,
+        "velocity_cap_dps": 30.0,
+        "metrics": {"axes": {"2": {
+            **cap_miss_axis_metrics,
+            "drive_readback_peak_velocity_dps": 28.5,
+        }}},
+    }, 100)
+    assert tilt_28_5["cap_attainment_passed"] is False
+    assert tilt_28_5["safety_data_passed"] is True
+
+    tilt_31_5 = MotionSpeedLadderRuntime._rate_verdict({
+        "axis": 2,
+        "velocity_cap_dps": 30.0,
+        "metrics": {"axes": {"2": {
+            **cap_miss_axis_metrics,
+            "drive_readback_peak_velocity_dps": 31.5,
+        }}},
+    }, 100)
+    assert tilt_31_5["cap_attainment_passed"] is False
+    assert tilt_31_5["safety_data_passed"] is False
+
+    cap_30_over_readback = MotionSpeedLadderRuntime._rate_verdict({
+        "axis": 2,
+        "velocity_cap_dps": 30.0,
+        "metrics": {"axes": {"2": {
+            **cap_miss_axis_metrics,
+            "drive_readback_peak_velocity_dps": 31.01,
+        }}},
+    }, 100)
+    assert cap_30_over_readback["cap_attainment_passed"] is False
+    assert cap_30_over_readback["safety_data_passed"] is False
 
     over_cap_group = {
         "axis": 2,
@@ -815,7 +887,7 @@ def test_rate_verdict_separates_timing_quality_from_safety_data() -> None:
     over_cap = MotionSpeedLadderRuntime._rate_verdict(over_cap_group, 200)
     assert over_cap["passed"] is False
     assert over_cap["safety_data_passed"] is False
-    assert over_cap["checks_by_axis"][0]["drive_readback_not_above_velocity_cap"] is False
+    assert over_cap["checks_by_axis"][0]["drive_readback_within_cap_plus_1_dps"] is False
 
 
 def test_motor_torque_release_requires_a_near_zero_speed_readback() -> None:
@@ -848,16 +920,24 @@ def test_stop_wait_accepts_fresh_zero_speed_feedback_with_static_position_residu
     evidence_root.mkdir()
     runtime = _FakeMotionPlant(evidence_root).runtime(tmp_path / "experiments")
     sequence = 10
+    snapshot_count = 0
+    stationary_samples = 0
 
     def snapshot() -> dict:
-        nonlocal sequence
-        sequence += 1
+        nonlocal sequence, snapshot_count, stationary_samples
+        snapshot_count += 1
+        # Polls repeat the previous encoder sample; only each third snapshot
+        # represents a genuinely new, stationary feedback sample.
+        if snapshot_count >= 4 and (snapshot_count - 4) % 2 == 0:
+            sequence += 1
+            stationary_samples += 1
         return {
             "axes": {
                 "1": {
                     "state": "settling",
                     "reference_captured": True,
                     "encoder_feedback_sequence": sequence,
+                    "stationary_feedback_samples": stationary_samples,
                     "feedback_age_seconds": 0.01,
                     "tracking_error_degrees": 0.3,
                     "tracking_speed_degrees_per_second": 0.0,
@@ -875,6 +955,45 @@ def test_stop_wait_accepts_fresh_zero_speed_feedback_with_static_position_residu
 
     assert runtime._stop_and_wait("test-session") is True
     assert time.monotonic() - started < 1.0
+
+
+def test_stop_wait_does_not_count_repeated_snapshots_as_encoder_feedback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    evidence_root = tmp_path / "observer-captures"
+    evidence_root.mkdir()
+    runtime = _FakeMotionPlant(evidence_root).runtime(tmp_path / "experiments")
+    monkeypatch.setattr(
+        "gimbalctl.motion_speed_ladder_runtime.MOTION_SETTLE_TIMEOUT_SECONDS",
+        0.06,
+    )
+    sequence = 5
+
+    def snapshot() -> dict:
+        nonlocal sequence
+        sequence += 1
+        return {
+            "axes": {
+                "1": {
+                    "state": "settling",
+                    "reference_captured": True,
+                    "encoder_feedback_sequence": sequence,
+                    "stationary_feedback_samples": 0,
+                    "feedback_age_seconds": 0.01,
+                    "tracking_speed_degrees_per_second": 0.0,
+                    "trajectory_remaining_seconds": 0.0,
+                    "planned_velocity_degrees_per_second": 0.0,
+                    "planned_acceleration_degrees_per_second_squared": 0.0,
+                    "planned_jerk_degrees_per_second_cubed": 0.0,
+                },
+            },
+        }
+
+    runtime.motion_snapshot = snapshot  # type: ignore[method-assign]
+    runtime.stop_motion = lambda _session_id: {"status": "ok"}  # type: ignore[method-assign]
+
+    assert runtime._stop_and_wait("test-session") is False
 
 
 def test_move_fails_fast_when_encoder_is_stationary_outside_operational_tolerance(
@@ -974,11 +1093,16 @@ def test_live_speed_guard_uses_requested_cap_without_planner_headroom(tmp_path: 
         (2,),
         safety_velocity_caps_by_axis={2: 30.0},
     )
-    with pytest.raises(SweepRuntimeError, match="29.000 > 28.000"):
+    runtime._enforce_measured_speed_caps(
+        [{"axis": 2, "velocity_degrees_per_second": 31.0}],
+        (2,),
+        safety_velocity_caps_by_axis={2: 30.0},
+    )
+    with pytest.raises(SweepRuntimeError, match="31.100 > 31.000"):
         runtime._enforce_measured_speed_caps(
-            [{"axis": 2, "velocity_degrees_per_second": 29.0}],
+            [{"axis": 2, "velocity_degrees_per_second": 31.1}],
             (2,),
-            safety_velocity_caps_by_axis={2: 28.0},
+            safety_velocity_caps_by_axis={2: 30.0},
         )
 
 
@@ -1093,7 +1217,48 @@ def test_rate_verdict_requires_encoder_endpoint_for_every_commanded_move() -> No
     verdict = MotionSpeedLadderRuntime._rate_verdict(group, 100)
 
     assert verdict["safety_data_passed"] is False
-    assert verdict["checks_by_axis"][0]["encoder_settled"] is False
+    assert verdict["checks_by_axis"][0]["encoder_endpoint_data_complete"] is False
+
+
+def test_position_accuracy_miss_is_recorded_without_blocking_next_safe_group(tmp_path: Path) -> None:
+    evidence_root = tmp_path / "observer-captures"
+    evidence_root.mkdir()
+    runtime = _FakeMotionPlant(evidence_root).runtime(tmp_path / "experiments")
+    events: list[tuple[str, dict]] = []
+    runtime._append_event = lambda event, details: events.append((event, details))  # type: ignore[method-assign]
+    axis_metrics = {
+        "measured_update_rate_hz": 100.0,
+        "update_interval_ms": {"p95": 10.0},
+        "command_loss_ratio": 0.0,
+        "deadline_miss_ratio": 0.0,
+        "f5_command_count": 4,
+        "drive_speed_readback_count": 4,
+        "drive_readback_peak_velocity_dps": 29.0,
+        "f5_write_error_count": 0,
+        "encoder_endpoint_error_degrees": 0.216,
+        "encoder_endpoint_move_count": 2,
+        "encoder_endpoint_coverage_complete": True,
+    }
+    group = {
+        "group_id": "axis-1-30dps",
+        "axis": 1,
+        "velocity_cap_dps": 30.0,
+        "metrics": {"axes": {"1": axis_metrics}},
+    }
+    group["rate_verdict"] = MotionSpeedLadderRuntime._rate_verdict(group, 100)
+
+    runtime._record_group_gate_outcome(
+        group,
+        phase="speed_cap_ladder",
+        has_following_group=True,
+    )
+
+    assert group["rate_verdict"]["safety_data_passed"] is True
+    assert group["rate_verdict"]["cap_attainment_passed"] is True
+    assert group["rate_verdict"]["position_accuracy_passed"] is False
+    accuracy_event = next(details for event, details in events if event == "position_accuracy_miss_recorded")
+    assert accuracy_event["continued_to_next_group"] is True
+    assert accuracy_event["misses"][0]["maximum_endpoint_error_degrees"] == pytest.approx(0.216)
 
 
 def test_motion_fault_uses_verified_emergency_stop_before_releasing_owner(tmp_path: Path) -> None:

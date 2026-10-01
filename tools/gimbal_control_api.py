@@ -58,6 +58,7 @@ from gimbalctl.motion_speed_ladder_runtime import (  # noqa: E402
     MotionSpeedLadderRuntime,
 )
 from gimbalctl.motion_runtime import (  # noqa: E402
+    EXPERIMENT_F5_SPEED_COMMAND_SCALE,
     POSITION_FEEDBACK_INTERVAL_SECONDS,
     POSITION_KEEPALIVE_SECONDS,
     PlannedMotionRuntime,
@@ -854,7 +855,11 @@ class ApiState:
             raise ValueError("speed-ladder cap update must specify both axes")
         with self._motor_command_gate:
             axes = {
-                str(node_id): self.motion_runtime.set_velocity_cap(node_id, caps_by_axis[node_id])
+                str(node_id): self.motion_runtime.set_velocity_cap(
+                    node_id,
+                    caps_by_axis[node_id],
+                    f5_speed_command_scale=EXPERIMENT_F5_SPEED_COMMAND_SCALE,
+                )
                 for node_id in AXES
             }
         return {"status": "ok", "axes": axes}

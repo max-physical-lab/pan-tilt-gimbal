@@ -42,8 +42,11 @@ F5_SPEED_PARAMETER_BASE_SUBDIVISION = 16
 # On this gimbal, an F5 limit at the nominal RPM can read back one RPM high
 # under motion (observed 15 commanded -> 16 read back). Bias the integer F5
 # field down by one representable step; live 0x32 readback remains authoritative.
+# Keep ordinary panel motion one representable F5 step below the nominal cap;
+# the speed-ladder experiment opts into an exact F5 scale and verifies readback.
 PAN_F5_SPEED_COMMAND_SCALE = 0.97
 TILT_F5_SPEED_COMMAND_SCALE = 0.97
+EXPERIMENT_F5_SPEED_COMMAND_SCALE = 1.0
 POSITION_STOP_SPEED_EPSILON_DPS = 0.05
 POSITION_SETTLE_VELOCITY_EPSILON_DPS = 0.01
 POSITION_SETTLE_ACCELERATION_EPSILON_DPS2 = 0.05
@@ -236,6 +239,7 @@ class PositionSetpoint:
 @dataclass
 class _AxisMotionState:
     profile: MotionAxisProfile
+    f5_speed_command_scale: float = field(init=False)
     motor_subdivision: int = F5_SPEED_PARAMETER_BASE_SUBDIVISION
     limits: AxisLimits | None = None
     planner: JerkLimitedAxisPlanner | None = None
@@ -278,6 +282,9 @@ class _AxisMotionState:
     tracking_samples: int = 0
     stationary_feedback_samples: int = 0
     last_feedback_at: float = 0.0
+
+    def __post_init__(self) -> None:
+        self.f5_speed_command_scale = self.profile.f5_speed_command_scale
 
 
 class PlannedMotionRuntime:
@@ -334,7 +341,13 @@ class PlannedMotionRuntime:
                 "applies_to": "planned-position F5 update loop only",
             }
 
-    def set_velocity_cap(self, node_id: int, max_velocity_dps: float) -> dict[str, Any]:
+    def set_velocity_cap(
+        self,
+        node_id: int,
+        max_velocity_dps: float,
+        *,
+        f5_speed_command_scale: float | None = None,
+    ) -> dict[str, Any]:
         """Change one referenced axis velocity cap while it is safely idle."""
 
         self._axis(node_id)
@@ -347,6 +360,19 @@ class PlannedMotionRuntime:
             )
         with self._lock:
             state = self._axes[node_id]
+            scale = (
+                state.f5_speed_command_scale
+                if f5_speed_command_scale is None
+                else f5_speed_command_scale
+            )
+            if (
+                isinstance(scale, bool)
+                or not isinstance(scale, (int, float))
+                or not math.isfinite(float(scale))
+                or not 0.0 < float(scale) <= 1.0
+            ):
+                raise ValueError("f5_speed_command_scale must be finite and in (0, 1]")
+            scale = float(scale)
             if state.reference_coordinate_counts is None or state.planner is None:
                 raise ValueError("capture the position reference before changing its velocity cap")
             if state.state not in {"ready", "settled"} or self._waypoint_planner is not None:
@@ -370,9 +396,10 @@ class PlannedMotionRuntime:
                 value,
                 state.profile.gear_reduction_ratio,
                 motor_subdivision=state.motor_subdivision,
-                speed_command_scale=state.profile.f5_speed_command_scale,
+                speed_command_scale=scale,
             )
             state.limits = limits
+            state.f5_speed_command_scale = scale
             state.planner = JerkLimitedAxisPlanner(limits, initial_position_deg=current_position)
             state.target_deg = current_position
             state.planned_profile = None
@@ -384,7 +411,7 @@ class PlannedMotionRuntime:
                 "max_jerk_dps3": limits.max_jerk_dps3,
                 "f5_speed_limit_rpm": speed_command_value,
                 "f5_speed_command_value": speed_command_value,
-                "f5_speed_command_scale": state.profile.f5_speed_command_scale,
+                "f5_speed_command_scale": state.f5_speed_command_scale,
                 "motor_subdivision": state.motor_subdivision,
                 "f5_effective_speed_limit_motor_rpm": (
                     speed_command_value
@@ -407,7 +434,7 @@ class PlannedMotionRuntime:
             limits.max_velocity_dps,
             state.profile.gear_reduction_ratio,
             motor_subdivision=state.motor_subdivision,
-            speed_command_scale=state.profile.f5_speed_command_scale,
+            speed_command_scale=state.f5_speed_command_scale,
         )
 
     @staticmethod
@@ -455,7 +482,7 @@ class PlannedMotionRuntime:
                 base_limits.max_velocity_dps,
                 profile.gear_reduction_ratio,
                 motor_subdivision=motor_subdivision,
-                speed_command_scale=profile.f5_speed_command_scale,
+                speed_command_scale=state.f5_speed_command_scale,
             )
             if minimum_angle_deg is None and maximum_angle_deg is None:
                 if base_limits.minimum_angle_deg is not None:
@@ -786,6 +813,33 @@ class PlannedMotionRuntime:
                     state.state = "stopping"
                     state.planned_profile = state.planner.profile_summary()
                     state.stationary_feedback_samples = 0
+                    state.tracking_samples = 0
+                for path_axis in path_axes:
+                    if path_axis in moving_axes:
+                        continue
+                    state = self._axes[path_axis]
+                    position = (
+                        state.last_reference.position_deg
+                        if state.last_reference is not None
+                        else state.target_deg or 0.0
+                    )
+                    state.target_deg = position
+                    state.last_reference = MotionReference(
+                        position_deg=position,
+                        velocity_dps=0.0,
+                        acceleration_dps2=0.0,
+                        jerk_dps3=0.0,
+                        active_mode=MotionMode.ANGLE,
+                        target=position,
+                        intent_sequence=state.intent_sequence,
+                        intent_age_seconds=0.0,
+                        stale_transition=False,
+                        trajectory_duration_seconds=0.0,
+                        trajectory_remaining_seconds=0.0,
+                    )
+                    state.state = "settling"
+                    state.tracking_samples = 0
+                    state.stationary_feedback_samples = 0
                 self._waypoint_planner = None
                 self._waypoint_elapsed_seconds = 0.0
                 self._waypoint_terminal_state = "cancelled"
@@ -802,8 +856,24 @@ class PlannedMotionRuntime:
             if state.state == "stopping":
                 return self._snapshot_axis(state, now)
             if state.state in {"ready", "settled"}:
-                state.state = "settled"
-                state.target_deg = state.last_reference.position_deg if state.last_reference else 0.0
+                position = state.last_reference.position_deg if state.last_reference else 0.0
+                state.state = "settling"
+                state.target_deg = position
+                state.last_reference = MotionReference(
+                    position_deg=position,
+                    velocity_dps=0.0,
+                    acceleration_dps2=0.0,
+                    jerk_dps3=0.0,
+                    active_mode=MotionMode.ANGLE,
+                    target=position,
+                    intent_sequence=state.intent_sequence,
+                    intent_age_seconds=0.0,
+                    stale_transition=False,
+                    trajectory_duration_seconds=0.0,
+                    trajectory_remaining_seconds=0.0,
+                )
+                state.tracking_samples = 0
+                state.stationary_feedback_samples = 0
                 return self._snapshot_axis(state, now)
             state.intent_sequence += 1
             state.generation += 1
@@ -821,6 +891,7 @@ class PlannedMotionRuntime:
             )
             state.state = "stopping"
             state.target_deg = position
+            state.tracking_samples = 0
             state.stationary_feedback_samples = 0
             return self._snapshot_axis(state, now)
 
@@ -875,6 +946,7 @@ class PlannedMotionRuntime:
             state.planner = None
             state.reference_coordinate_counts = None
             state.limits = state.profile.limits
+            state.f5_speed_command_scale = state.profile.f5_speed_command_scale
             state.state = "speed"
             state.target_deg = None
             state.last_reference = None
@@ -946,12 +1018,40 @@ class PlannedMotionRuntime:
                     )
                     if finished:
                         state.state = "settling"
+                        state.tracking_samples = 0
+                        state.stationary_feedback_samples = 0
                         state.planner = JerkLimitedAxisPlanner(
                             state.limits or state.profile.limits,
                             initial_position_deg=reference.position_deg,
                         )
                         state.target_deg = reference.position_deg
                 if finished:
+                    for node_id in self._coordinated_path_axes or ():
+                        if node_id in (self._coordinated_path_moving_axes or ()):
+                            continue
+                        state = self._axes[node_id]
+                        values = path_sample[node_id]
+                        state.last_reference = MotionReference(
+                            position_deg=values[0],
+                            velocity_dps=values[1],
+                            acceleration_dps2=values[2],
+                            jerk_dps3=values[3],
+                            active_mode=MotionMode.ANGLE,
+                            target=planner.points[-1][node_id],
+                            intent_sequence=state.intent_sequence,
+                            intent_age_seconds=0.0,
+                            stale_transition=False,
+                            trajectory_duration_seconds=planner.duration_seconds,
+                            trajectory_remaining_seconds=0.0,
+                        )
+                        state.target_deg = planner.points[-1][node_id]
+                        state.state = "settling"
+                        state.tracking_samples = 0
+                        state.stationary_feedback_samples = 0
+                        state.planner = JerkLimitedAxisPlanner(
+                            state.limits or state.profile.limits,
+                            initial_position_deg=values[0],
+                        )
                     self._waypoint_planner = None
                 return outputs
 
@@ -1102,20 +1202,28 @@ class PlannedMotionRuntime:
                 and abs(speed_dps) <= POSITION_TRACKING_SPEED_TOLERANCE_DPS
             ):
                 state.tracking_samples += 1
-                if state.tracking_samples >= POSITION_TRACKING_REQUIRED_SAMPLES:
+                if (
+                    state.tracking_samples >= POSITION_TRACKING_REQUIRED_SAMPLES
+                    and self._coordinated_path_axes is None
+                ):
                     state.state = "settled"
             else:
                 state.tracking_samples = 0
                 state.state = "settling"
             if (
                 self._coordinated_path_axes is not None
-                and all(
-                    self._axes[path_axis].state == "settled"
-                    for path_axis in self._coordinated_path_axes
-                )
             ):
-                self._coordinated_path_axes = None
-                self._coordinated_path_moving_axes = None
+                path_axes = self._coordinated_path_axes
+                if all(
+                    self._axes[path_axis].tracking_samples >= POSITION_TRACKING_REQUIRED_SAMPLES
+                    and self._axes[path_axis].stationary_feedback_samples
+                    >= POSITION_TRACKING_REQUIRED_SAMPLES
+                    for path_axis in path_axes
+                ):
+                    for path_axis in path_axes:
+                        self._axes[path_axis].state = "settled"
+                    self._coordinated_path_axes = None
+                    self._coordinated_path_moving_axes = None
             return self._snapshot_axis(state, now)
 
     def record_speed_readback(
@@ -1440,6 +1548,7 @@ class PlannedMotionRuntime:
                 state.planner = None
                 state.reference_coordinate_counts = None
                 state.limits = state.profile.limits
+                state.f5_speed_command_scale = state.profile.f5_speed_command_scale
                 state.state = "speed"
                 state.target_deg = None
                 state.last_reference = None
@@ -1572,7 +1681,7 @@ class PlannedMotionRuntime:
             },
             "gear_reduction_ratio_motor_rev_per_platform_rev": state.profile.gear_reduction_ratio,
             "motor_subdivision": state.motor_subdivision,
-            "f5_speed_command_scale": state.profile.f5_speed_command_scale,
+            "f5_speed_command_scale": state.f5_speed_command_scale,
             "max_velocity_degrees_per_second": (
                 state.limits or state.profile.limits
             ).max_velocity_dps,
