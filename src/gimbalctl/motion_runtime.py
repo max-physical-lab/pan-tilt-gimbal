@@ -36,9 +36,9 @@ POSITION_UPDATE_RATE_HZ = 100
 POSITION_UPDATE_PERIOD_SECONDS = 1.0 / POSITION_UPDATE_RATE_HZ
 SUPPORTED_POSITION_UPDATE_RATES_HZ = (100, 200, 500)
 POSITION_KEEPALIVE_SECONDS = 0.5
-POSITION_F5_ACCELERATION = 255
+POSITION_F5_ACCELERATION = 2
 MAX_CONFIGURABLE_POSITION_SPEED_DPS = 960.0
-F5_SPEED_LIMIT_HEADROOM_RPM = 1
+F5_SPEED_LIMIT_HEADROOM_RPM = 0
 POSITION_STOP_SPEED_EPSILON_DPS = 0.05
 POSITION_SETTLE_VELOCITY_EPSILON_DPS = 0.01
 POSITION_SETTLE_ACCELERATION_EPSILON_DPS2 = 0.05
@@ -63,12 +63,11 @@ def _f5_speed_limit_rpm(
     *,
     headroom_rpm: int = F5_SPEED_LIMIT_HEADROOM_RPM,
 ) -> int:
-    """Convert the platform speed cap to a conservative integer motor RPM.
+    """Convert the platform speed cap to a safe whole motor-RPM F5 ceiling.
 
-    SERVO42D's F5 speed field and 0x32 speed readback use whole motor RPM. A
-    Per-axis whole-RPM headroom is reserved below the converted cap to absorb
-    measured drive readback overshoot. Pan needs one RPM; Tilt's 4:1 reduction
-    produced an 11 RPM readback with a 9 RPM F5 limit, so it reserves two RPM.
+    The integer conversion rounds down so the drive-level ceiling cannot
+    exceed the platform-space cap. The planner's output is independently
+    measured and checked by the research runner's live speed guard.
     """
 
     motor_rpm = max_velocity_dps * gear_reduction_ratio / 6.0
@@ -168,7 +167,7 @@ MOTION_AXIS_PROFILES = {
         node_id=2,
         name="Tilt / 垂直",
         gear_reduction_ratio=TILT_GEAR_REDUCTION_RATIO,
-        f5_speed_limit_headroom_rpm=2,
+        f5_speed_limit_headroom_rpm=0,
         limits=AxisLimits(
             max_velocity_dps=_positive_limit_from_environment(
                 "GIMBAL_TILT_MAX_VELOCITY_DPS",

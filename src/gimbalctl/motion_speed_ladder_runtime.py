@@ -22,6 +22,8 @@ from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Iterable
 
+from .axis_calibration import PAN_GEAR_REDUCTION_RATIO, TILT_GEAR_REDUCTION_RATIO
+from .gimbal_can import DEFAULT_ENCODER_COUNTS_PER_REVOLUTION
 from .gimbal_sweep_runtime import (
     SweepRuntimeError,
     _archive_capture,
@@ -105,6 +107,8 @@ class MotionSpeedLadderRuntime:
         self._selected_update_rate_hz: int | None = None
         self._qualification_session_id: str | None = None
         self._reused_qualification: dict[str, Any] | None = None
+        self._resume_context: dict[str, Any] | None = None
+        self._reused_group_ids: list[str] = []
         self._control_owner_retained = False
         self._cancel = threading.Event()
         self._thread: threading.Thread | None = None
@@ -126,6 +130,10 @@ class MotionSpeedLadderRuntime:
                 "last_group_result": None if self._last_group_result is None else dict(self._last_group_result),
                 "selected_update_rate_hz": self._selected_update_rate_hz,
                 "qualification_session_id": self._qualification_session_id,
+                "resumed_from_session_id": (
+                    None if self._resume_context is None else self._resume_context["source_session_id"]
+                ),
+                "reused_group_ids": list(self._reused_group_ids),
                 "error": self._error,
                 "session_path": str(self._session_dir) if self._session_dir else None,
                 "control_owner_retained": self._control_owner_retained,
@@ -135,10 +143,25 @@ class MotionSpeedLadderRuntime:
 
     def start(
         self,
-        seed: int = 20260930,
+        seed: int | None = None,
         *,
         qualification_session_id: str | None = None,
+        resume_session_id: str | None = None,
     ) -> dict[str, Any]:
+        resume_context = (
+            None if resume_session_id is None else self._load_resumable_prefix(resume_session_id)
+        )
+        if resume_context is not None:
+            source_seed = resume_context["seed"]
+            if seed is not None and seed != source_seed:
+                raise ValueError("seed must match the source session when resuming")
+            seed = source_seed
+            source_qualification_id = resume_context.get("qualification_session_id")
+            if qualification_session_id is not None and qualification_session_id != source_qualification_id:
+                raise ValueError("qualification_session_id must match the source session when resuming")
+            qualification_session_id = source_qualification_id
+        elif seed is None:
+            seed = 20260930
         if isinstance(seed, bool) or not isinstance(seed, int) or not 0 <= seed <= 2**31 - 1:
             raise ValueError("seed must be an integer from 0 to 2^31-1")
         with self._lock:
@@ -159,6 +182,12 @@ class MotionSpeedLadderRuntime:
                 if qualification_session_id is None
                 else self._load_reusable_qualification(qualification_session_id)
             )
+            if (
+                resume_context is not None
+                and qualification is not None
+                and qualification["selected_rate_hz"] != resume_context["selected_update_rate_hz"]
+            ):
+                raise SweepRuntimeError("resume source update rate does not match its reusable qualification")
             self.experiment_root.mkdir(parents=True, exist_ok=True)
             if shutil.disk_usage(self.experiment_root).free < MIN_FREE_BYTES:
                 raise SweepRuntimeError("less than 1 GiB is free in the experiment data volume")
@@ -180,6 +209,10 @@ class MotionSpeedLadderRuntime:
             )
             self._qualification_session_id = qualification_session_id
             self._reused_qualification = qualification
+            self._resume_context = resume_context
+            self._reused_group_ids = (
+                [] if resume_context is None else list(resume_context["reused_group_ids"])
+            )
             self._selected_update_rate_hz = (
                 None if qualification is None else int(qualification["selected_rate_hz"])
             )
@@ -198,6 +231,13 @@ class MotionSpeedLadderRuntime:
                 "update_rate_candidates_hz": list(UPDATE_RATE_CANDIDATES_HZ),
                 "qualification_session_id": qualification_session_id,
                 "reused_qualification": qualification,
+                "resumed_from_session_id": (
+                    None if resume_context is None else resume_context["source_session_id"]
+                ),
+                "reused_group_ids": self._reused_group_ids,
+                "resume_source_manifest_sha256": (
+                    None if resume_context is None else resume_context["source_manifest_sha256"]
+                ),
                 "selected_update_rate_hz": self._selected_update_rate_hz,
                 "holding_torque_policy": "release-between-completed-groups-and-after-session",
                 "single_point_targets_per_axis_and_cap": SINGLE_POINT_TARGET_COUNT,
@@ -454,6 +494,250 @@ class MotionSpeedLadderRuntime:
             "summary_sha256_by_rate": summary_digests,
         }
 
+    def _load_resumable_prefix(self, session_id: str) -> dict[str, Any]:
+        try:
+            canonical_id = str(uuid.UUID(session_id))
+        except (ValueError, TypeError, AttributeError) as exc:
+            raise ValueError("resume_session_id must be a canonical UUID") from exc
+        if canonical_id != session_id:
+            raise ValueError("resume_session_id must be a canonical UUID")
+
+        directory = self.find_session_dir(canonical_id)
+        manifest_path = directory / "manifest.json"
+        checksum_path = directory / "manifest.sha256"
+        if any(path.is_symlink() or not path.is_file() for path in (manifest_path, checksum_path)):
+            raise SweepRuntimeError("resume archive manifest is unavailable or unsafe")
+        manifest_bytes = manifest_path.read_bytes()
+        manifest_digest = hashlib.sha256(manifest_bytes).hexdigest()
+        if checksum_path.read_text(encoding="ascii") != f"{manifest_digest}  manifest.json\n":
+            raise SweepRuntimeError("resume archive manifest checksum does not match")
+        try:
+            manifest = json.loads(manifest_bytes.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise SweepRuntimeError("resume archive manifest is invalid") from exc
+        if (
+            not isinstance(manifest, dict)
+            or manifest.get("schema") != "pan-tilt-gimbal.motion-speed-ladder.archive.v1"
+            or manifest.get("session_id") != canonical_id
+            or manifest.get("state") not in {"failed", "cancelled"}
+            or manifest.get("control_owner_retained") is not False
+        ):
+            raise SweepRuntimeError("resume source must be a finalized, safely released failed or cancelled session")
+
+        seed = manifest.get("seed")
+        rate_hz = manifest.get("selected_update_rate_hz")
+        qualification_id = manifest.get("qualification_session_id")
+        if (
+            isinstance(seed, bool)
+            or not isinstance(seed, int)
+            or not 0 <= seed <= 2**31 - 1
+            or rate_hz not in UPDATE_RATE_CANDIDATES_HZ
+            or not isinstance(qualification_id, str)
+        ):
+            raise SweepRuntimeError("resume source is missing its seed, qualified rate, or qualification session")
+
+        files = manifest.get("files")
+        if not isinstance(files, list):
+            raise SweepRuntimeError("resume source has no file manifest")
+        entries: dict[str, list[dict[str, Any]]] = {}
+        for item in files:
+            if isinstance(item, dict) and isinstance(item.get("path"), str):
+                entries.setdefault(item["path"], []).append(item)
+
+        verified: dict[str, Path] = {}
+
+        def verified_file(relative_path: str) -> Path | None:
+            if relative_path in verified:
+                return verified[relative_path]
+            matches = entries.get(relative_path, [])
+            if len(matches) != 1:
+                return None
+            item = matches[0]
+            artifact = self.artifact_path(canonical_id, relative_path)
+            if (
+                artifact.is_symlink()
+                or not artifact.is_file()
+                or item.get("bytes") != artifact.stat().st_size
+                or not isinstance(item.get("sha256"), str)
+                or sha256_file(artifact) != item["sha256"]
+            ):
+                return None
+            verified[relative_path] = artifact
+            return artifact
+
+        plan_path = verified_file("plan.json")
+        events_path = verified_file("events.jsonl")
+        session_path = verified_file("session.json")
+        if plan_path is None or events_path is None or session_path is None:
+            raise SweepRuntimeError("resume source session, plan, or event evidence is missing or has a checksum mismatch")
+        try:
+            source_session = json.loads(session_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise SweepRuntimeError("resume source session metadata is invalid") from exc
+        if (
+            not isinstance(source_session, dict)
+            or source_session.get("session_id") != canonical_id
+            or source_session.get("seed") != seed
+            or source_session.get("qualification_session_id") != qualification_id
+            or source_session.get("video_recording") is not False
+        ):
+            raise SweepRuntimeError("resume source session must identify itself and confirm recording was disabled")
+        try:
+            source_plan = json.loads(plan_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise SweepRuntimeError("resume source plan is invalid") from exc
+        if (
+            not isinstance(source_plan, dict)
+            or source_plan.get("schema") != "pan-tilt-gimbal.motion-speed-ladder.plan.v1"
+            or source_plan.get("session_id") != canonical_id
+            or source_plan.get("seed") != seed
+        ):
+            raise SweepRuntimeError("resume source plan identity does not match its archive")
+
+        source_references: dict[int, int] | None = None
+        for event in _read_jsonl_objects(events_path):
+            if event.get("event") != "holding_torque_restored_for_group":
+                continue
+            details = event.get("details")
+            references = details.get("references") if isinstance(details, dict) else None
+            if not isinstance(references, dict):
+                continue
+            candidate: dict[int, int] = {}
+            for axis in (1, 2):
+                raw = references.get(str(axis), {}).get("reference_coordinate_counts")
+                if isinstance(raw, int) and not isinstance(raw, bool):
+                    candidate[axis] = raw
+            if set(candidate) == {1, 2}:
+                source_references = candidate
+                break
+        if source_references is None:
+            raise SweepRuntimeError("resume source has no complete initial position-reference evidence")
+
+        reused_group_ids: list[str] = []
+        last_group_result: dict[str, Any] | None = None
+        ordered_groups = [
+            f"axis-{axis}-{cap}dps"
+            for cap in SPEED_CAP_LADDER_DPS
+            for axis in (1, 2)
+        ] + ["dual-axis-960dps"]
+        for group_id in ordered_groups:
+            prefix = f"groups/{group_id}/"
+            required = (
+                "summary.json",
+                "commands.jsonl",
+                "drive-speed-readbacks.jsonl",
+                "encoder-readbacks.jsonl",
+                "imu.jsonl",
+            )
+            artifact_paths = {name: verified_file(prefix + name) for name in required}
+            if any(path is None for path in artifact_paths.values()):
+                break
+            assert all(path is not None for path in artifact_paths.values())
+            group_files = {name: path for name, path in artifact_paths.items() if path is not None}
+            try:
+                summary = json.loads(group_files["summary.json"].read_text(encoding="utf-8"))
+                command_rows = _read_jsonl_objects(group_files["commands.jsonl"])
+                speed_rows = _read_jsonl_objects(group_files["drive-speed-readbacks.jsonl"])
+                encoder_rows = _read_jsonl_objects(group_files["encoder-readbacks.jsonl"])
+                _read_jsonl_objects(group_files["imu.jsonl"])
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError, SweepRuntimeError):
+                break
+            if not isinstance(summary, dict) or summary.get("error") is not None:
+                break
+            expected_axis = int(group_id.split("-")[1]) if group_id.startswith("axis-") else 0
+            expected_cap = (
+                int(group_id.split("-")[2].removesuffix("dps"))
+                if expected_axis
+                else SPEED_CAP_LADDER_DPS[-1]
+            )
+            if (
+                summary.get("schema") != "pan-tilt-gimbal.motion-speed-ladder.group.v1"
+                or summary.get("group_id") != group_id
+                or summary.get("stage") != ("speed_cap_ladder" if expected_axis else "dual_axis_sync")
+                or summary.get("axis", 0) != expected_axis
+                or summary.get("velocity_cap_dps") != expected_cap
+            ):
+                break
+            metrics = summary.get("metrics")
+            axis_metrics = metrics.get("axes") if isinstance(metrics, dict) else None
+            if not isinstance(axis_metrics, dict):
+                break
+            checked_axes = (expected_axis,) if expected_axis else (1, 2)
+            safe = True
+            for axis in checked_axes:
+                data = axis_metrics.get(str(axis))
+                if not isinstance(data, dict):
+                    safe = False
+                    break
+                axis_speed_rows = [row for row in speed_rows if row.get("axis") == axis]
+                valid_speeds = [
+                    abs(float(row["velocity_degrees_per_second"]))
+                    for row in axis_speed_rows
+                    if row.get("status") != "read_error"
+                    and isinstance(row.get("velocity_degrees_per_second"), (int, float))
+                    and not isinstance(row.get("velocity_degrees_per_second"), bool)
+                    and math.isfinite(float(row["velocity_degrees_per_second"]))
+                ]
+                if (
+                    not valid_speeds
+                    or max(valid_speeds) > expected_cap
+                    or not isinstance(data.get("drive_readback_peak_velocity_dps"), (int, float))
+                    or isinstance(data.get("drive_readback_peak_velocity_dps"), bool)
+                    or not math.isfinite(float(data["drive_readback_peak_velocity_dps"]))
+                    or abs(float(data["drive_readback_peak_velocity_dps"]) - max(valid_speeds)) > 1e-9
+                ):
+                    safe = False
+                    break
+                axis_commands = [
+                    row for row in command_rows
+                    if row.get("axis") == axis and row.get("sequence") is not None and row.get("hold") is not True
+                ]
+                endpoint_metrics = self._encoder_endpoint_metrics(
+                    axis_commands,
+                    [row for row in encoder_rows if row.get("axis") == axis],
+                )
+                if (
+                    data.get("f5_command_count") != len(axis_commands)
+                    or not endpoint_metrics["encoder_endpoint_coverage_complete"]
+                    or endpoint_metrics["encoder_endpoint_error_degrees"] is None
+                    or endpoint_metrics["encoder_endpoint_error_degrees"] > 0.20
+                ):
+                    safe = False
+                    break
+                data.update(endpoint_metrics)
+                data["drive_speed_readback_count"] = len(valid_speeds)
+            if not safe:
+                break
+            verdict = self._rate_verdict(summary, int(rate_hz))
+            if verdict.get("safety_data_passed") is not True:
+                break
+            reused_group_ids.append(group_id)
+            last_group_result = {
+                "group_id": group_id,
+                "label": summary.get("label"),
+                "passed": verdict["passed"],
+                "timing_quality_passed": verdict["timing_quality_passed"],
+                "safety_data_passed": verdict["safety_data_passed"],
+                "rate_verdict": verdict,
+                "metrics": metrics,
+                "velocity_cap_dps": expected_cap,
+                "axis": expected_axis or None,
+            }
+
+        if not reused_group_ids:
+            raise SweepRuntimeError("resume source contains no contiguous checksummed group with safe motion data")
+        return {
+            "source_session_id": canonical_id,
+            "source_manifest_sha256": manifest_digest,
+            "source_plan": source_plan,
+            "source_references": source_references,
+            "seed": seed,
+            "qualification_session_id": qualification_id,
+            "selected_update_rate_hz": int(rate_hz),
+            "reused_group_ids": reused_group_ids,
+            "last_group_result": last_group_result,
+        }
+
     def cancel(self) -> dict[str, Any]:
         with self._lock:
             if self._state not in {"preflight", "qualifying_update_rate", "running"}:
@@ -568,15 +852,39 @@ class MotionSpeedLadderRuntime:
             initial_rate = int(before_motion["requested_update_rate_hz"])
             if self._cancel.is_set():
                 raise SweepRuntimeError("cancelled before position references were captured")
+            remaining_group_ids = [
+                f"axis-{axis}-{cap}dps"
+                for cap in SPEED_CAP_LADDER_DPS
+                for axis in (1, 2)
+            ] + ["dual-axis-960dps"]
+            first_pending_group = next(
+                (group_id for group_id in remaining_group_ids if group_id not in self._reused_group_ids),
+                "dual-axis-960dps",
+            )
             first_group_id = (
-                f"axis-1-{SPEED_CAP_LADDER_DPS[0]}dps"
-                if self._reused_qualification is not None
-                else f"update-rate-{UPDATE_RATE_CANDIDATES_HZ[0]}hz"
+                f"update-rate-{UPDATE_RATE_CANDIDATES_HZ[0]}hz"
+                if self._reused_qualification is None
+                else first_pending_group
             )
             captured = self._restore_drive_torque_for_group(session_id, first_group_id)
             references_captured = True
             bounds = self._motion_bounds(captured)
-            plans = self._build_targets(seed, bounds)
+            resume_offsets: dict[int, float] = {}
+            if self._resume_context is None:
+                plans = self._build_targets(seed, bounds)
+            else:
+                plans, resume_offsets = self._resume_plans(captured, bounds)
+                with self._lock:
+                    self._groups_finished = len(self._reused_group_ids)
+                    self._last_group_result = self._resume_context["last_group_result"]
+                self._append_event("resume_safe_prefix_reused", {
+                    "source_session_id": self._resume_context["source_session_id"],
+                    "source_manifest_sha256": self._resume_context["source_manifest_sha256"],
+                    "reused_group_ids": self._reused_group_ids,
+                    "reference_adjustments_degrees": {
+                        str(axis): value for axis, value in resume_offsets.items()
+                    },
+                })
             _write_new_json(session_dir / "plan.json", {
                 "schema": "pan-tilt-gimbal.motion-speed-ladder.plan.v1",
                 "session_id": session_id,
@@ -584,6 +892,16 @@ class MotionSpeedLadderRuntime:
                 "created_at_utc": _utc_now(),
                 "qualification_session_id": self._qualification_session_id,
                 "reused_qualification": self._reused_qualification,
+                "resumed_from_session_id": (
+                    None if self._resume_context is None else self._resume_context["source_session_id"]
+                ),
+                "resume_source_manifest_sha256": (
+                    None if self._resume_context is None else self._resume_context["source_manifest_sha256"]
+                ),
+                "reused_group_ids": self._reused_group_ids,
+                "reference_adjustments_degrees": {
+                    str(axis): value for axis, value in resume_offsets.items()
+                },
                 "holding_torque_policy": "release-between-completed-groups-and-after-session",
                 "bounds_degrees": {str(axis): list(bounds[axis]) for axis in (1, 2)},
                 "targets_by_axis": {str(axis): plans[axis]["targets"] for axis in (1, 2)},
@@ -677,6 +995,8 @@ class MotionSpeedLadderRuntime:
                     raise SweepRuntimeError("cancelled before the next speed-cap rung")
                 for axis in (1, 2):
                     group_id = f"axis-{axis}-{cap}dps"
+                    if group_id in self._reused_group_ids:
+                        continue
                     if not references_captured:
                         self._restore_drive_torque_for_group(session_id, group_id)
                         references_captured = True
@@ -724,6 +1044,9 @@ class MotionSpeedLadderRuntime:
                     references_captured = False
 
             cap = SPEED_CAP_LADDER_DPS[-1]
+            if "dual-axis-960dps" in self._reused_group_ids:
+                final_state = "completed"
+                return
             if not references_captured:
                 self._restore_drive_torque_for_group(session_id, "dual-axis-960dps")
                 references_captured = True
@@ -1157,6 +1480,95 @@ class MotionSpeedLadderRuntime:
         plans["synchronized_waypoints"] = synchronized
         return plans
 
+    def _resume_plans(
+        self,
+        captured: dict[int, dict[str, Any]],
+        bounds: dict[int, tuple[float, float]],
+    ) -> tuple[dict[Any, Any], dict[int, float]]:
+        context = self._resume_context
+        if context is None:
+            raise SweepRuntimeError("resume plan requested without a verified resume source")
+        ratios = {1: PAN_GEAR_REDUCTION_RATIO, 2: TILT_GEAR_REDUCTION_RATIO}
+        offsets: dict[int, float] = {}
+        for axis in (1, 2):
+            current_reference = captured[axis].get("reference_coordinate_counts")
+            source_reference = context["source_references"].get(axis)
+            if (
+                not isinstance(current_reference, int)
+                or isinstance(current_reference, bool)
+                or not isinstance(source_reference, int)
+            ):
+                raise SweepRuntimeError(f"axis {axis} position reference is unavailable for experiment resume")
+            counts_per_degree = DEFAULT_ENCODER_COUNTS_PER_REVOLUTION * ratios[axis] / 360.0
+            offsets[axis] = (source_reference - current_reference) / counts_per_degree
+
+        source_plan = context["source_plan"]
+        source_targets = source_plan.get("targets_by_axis")
+        source_waypoints = source_plan.get("continuous_waypoints_by_axis")
+        source_sync = source_plan.get("synchronized_waypoints")
+        if not all(isinstance(value, dict) for value in (source_targets, source_waypoints)) or not isinstance(source_sync, list):
+            raise SweepRuntimeError("resume source does not contain a complete position plan")
+        plans: dict[Any, Any] = {}
+
+        def finite_number(value: Any, label: str) -> float:
+            if (
+                not isinstance(value, (int, float))
+                or isinstance(value, bool)
+                or not math.isfinite(float(value))
+            ):
+                raise SweepRuntimeError(f"resume source contains a non-finite {label}")
+            return float(value)
+
+        for axis in (1, 2):
+            targets = source_targets.get(str(axis))
+            waypoints = source_waypoints.get(str(axis))
+            if not isinstance(targets, list) or len(targets) != SINGLE_POINT_TARGET_COUNT:
+                raise SweepRuntimeError(f"resume source has an invalid target list for axis {axis}")
+            if not isinstance(waypoints, list) or len(waypoints) != CONTINUOUS_WAYPOINT_COUNT + 1:
+                raise SweepRuntimeError(f"resume source has an invalid waypoint list for axis {axis}")
+            shifted_targets = [
+                finite_number(value, f"target for axis {axis}") + offsets[axis]
+                for value in targets
+            ]
+            shifted_waypoints: list[dict[int, float]] = []
+            for point in waypoints:
+                if not isinstance(point, dict) or str(axis) not in point:
+                    raise SweepRuntimeError(f"resume source has an invalid waypoint for axis {axis}")
+                shifted_waypoints.append({
+                    1: finite_number(point.get("1", 0.0), f"Pan waypoint for axis {axis}")
+                    + (offsets[1] if axis == 1 else 0.0),
+                    2: finite_number(point.get("2", 0.0), f"Tilt waypoint for axis {axis}")
+                    + (offsets[2] if axis == 2 else 0.0),
+                })
+                shifted_waypoints[-1][axis] = finite_number(
+                    point[str(axis)], f"waypoint for axis {axis}"
+                ) + offsets[axis]
+            low, high = bounds[axis]
+            if any(value < low or value > high for value in shifted_targets):
+                raise SweepRuntimeError(f"resumed target list for axis {axis} exceeds the current safe range")
+            if any(point[axis] < low or point[axis] > high for point in shifted_waypoints):
+                raise SweepRuntimeError(f"resumed waypoint list for axis {axis} exceeds the current safe range")
+            plans[axis] = {"targets": shifted_targets, "waypoints": shifted_waypoints}
+
+        synchronized: list[dict[int, float]] = []
+        if len(source_sync) != CONTINUOUS_WAYPOINT_COUNT + 1:
+            raise SweepRuntimeError("resume source has an invalid synchronized waypoint list")
+        for point in source_sync:
+            if not isinstance(point, dict):
+                raise SweepRuntimeError("resume source has an invalid synchronized waypoint")
+            if not all(str(axis) in point for axis in (1, 2)):
+                raise SweepRuntimeError("resume source has an incomplete synchronized waypoint")
+            shifted = {
+                axis: finite_number(point[str(axis)], f"synchronized waypoint for axis {axis}")
+                + offsets[axis]
+                for axis in (1, 2)
+            }
+            if any(not bounds[axis][0] <= shifted[axis] <= bounds[axis][1] for axis in (1, 2)):
+                raise SweepRuntimeError("resumed synchronized waypoint exceeds the current safe range")
+            synchronized.append(shifted)
+        plans["synchronized_waypoints"] = synchronized
+        return plans, offsets
+
     def _initialize_trace_cursors(self) -> None:
         for axis in (1, 2):
             state = self.motion_snapshot()["axes"][str(axis)]
@@ -1386,7 +1798,15 @@ class MotionSpeedLadderRuntime:
                 # samples per axis, well below the 2,048-row RPC limit and
                 # 8,192-row ring buffer, while avoiding hundreds of local RPCs
                 # per second in the same process as the CAN control loop.
-                self._collect_traces(command_sink, speed_sink, encoder_sink, "", wall_origin, monotonic_origin)
+                speed_samples = self._collect_traces(
+                    command_sink,
+                    speed_sink,
+                    encoder_sink,
+                    "",
+                    wall_origin,
+                    monotonic_origin,
+                )
+                self._enforce_measured_speed_caps(speed_samples, expected_axes)
                 next_trace_collection = now + TRACE_COLLECTION_INTERVAL_SECONDS
             if self._cancel.is_set():
                 raise _Cancelled()
@@ -1403,7 +1823,15 @@ class MotionSpeedLadderRuntime:
                 }
                 raise SweepRuntimeError(f"planned move ended with a motion fault: {faults}")
             if all(state in {"ready", "settled"} for state in states.values()):
-                self._collect_traces(command_sink, speed_sink, encoder_sink, "", wall_origin, monotonic_origin)
+                final_speed_samples = self._collect_traces(
+                    command_sink,
+                    speed_sink,
+                    encoder_sink,
+                    "",
+                    wall_origin,
+                    monotonic_origin,
+                )
+                self._enforce_measured_speed_caps(final_speed_samples, expected_axes)
                 return
             if self._cancel.wait(MOTION_STATUS_POLL_INTERVAL_SECONDS):
                 raise _Cancelled()
@@ -1417,7 +1845,8 @@ class MotionSpeedLadderRuntime:
         group_id: str,
         wall_origin: datetime,
         monotonic_origin: float,
-    ) -> None:
+    ) -> list[dict[str, Any]]:
+        collected_speed_samples: list[dict[str, Any]] = []
         readers = (
             ("command", self.command_trace, command_sink),
             ("speed", self.speed_trace, speed_sink),
@@ -1446,20 +1875,85 @@ class MotionSpeedLadderRuntime:
                                 f"{kind} evidence sequence gap on axis {axis}: expected {expected}, got {sequence}"
                             )
                         monotonic = float(sample["monotonic"])
-                        sink.write({
+                        row = {
                             "group_id": group_id or None,
                             "axis": axis,
                             "move_index": self._current_move_index,
                             "sequence": sequence,
                             "timestamp_utc": self._monotonic_to_utc(monotonic, wall_origin, monotonic_origin),
                             **sample,
-                        })
+                        }
+                        sink.write(row)
+                        if kind == "speed":
+                            collected_speed_samples.append(row)
                         cursor = sequence
                         expected += 1
                     self._trace_cursors[token] = cursor
                     self._trace_drops[token] = dropped
                     if cursor >= int(result.get("latest_sequence", cursor)) or not samples:
                         break
+        return collected_speed_samples
+
+    def _enforce_measured_speed_caps(
+        self,
+        samples: list[dict[str, Any]],
+        moving_axes: Iterable[int],
+    ) -> None:
+        expected_axes = set(moving_axes)
+        if not expected_axes:
+            return
+        axes = self.motion_snapshot().get("axes", {})
+        for sample in samples:
+            axis = sample.get("axis")
+            velocity = sample.get("velocity_degrees_per_second")
+            if (
+                axis not in expected_axes
+                or sample.get("status") == "read_error"
+                or not isinstance(velocity, (int, float))
+                or isinstance(velocity, bool)
+                or not math.isfinite(float(velocity))
+            ):
+                continue
+            axis_state = axes.get(str(axis), {})
+            cap = axis_state.get("max_velocity_degrees_per_second")
+            if (
+                not isinstance(cap, (int, float))
+                or isinstance(cap, bool)
+                or not math.isfinite(float(cap))
+                or abs(float(velocity)) <= float(cap)
+            ):
+                continue
+
+            details = {
+                "axis": axis,
+                "move_index": sample.get("move_index"),
+                "sequence": sample.get("sequence"),
+                "timestamp_utc": sample.get("timestamp_utc"),
+                "measured_velocity_degrees_per_second": float(velocity),
+                "configured_velocity_cap_degrees_per_second": float(cap),
+                "speed_rpm": sample.get("speed_rpm"),
+            }
+            self._append_event("live_speed_cap_exceeded", details)
+            stop_confirmed = self._stop_and_wait(self._session_id or "")
+            emergency: dict[str, Any] | None = None
+            if not stop_confirmed:
+                try:
+                    emergency = self.emergency_stop(self._session_id or "")
+                    stop_confirmed = emergency.get("all_axes_stopped") is True
+                except Exception as exc:  # noqa: BLE001
+                    emergency = {"all_axes_stopped": False, "error": f"{type(exc).__name__}: {exc}"}
+                if not stop_confirmed:
+                    with self._lock:
+                        self._control_owner_retained = True
+            self._append_event("live_speed_cap_stop", {
+                **details,
+                "stop_confirmed": stop_confirmed,
+                "emergency_stop": emergency,
+            })
+            raise SweepRuntimeError(
+                f"live drive-speed safety cap exceeded on axis {axis}: "
+                f"{abs(float(velocity)):.3f} > {float(cap):.3f} degrees/second"
+            )
 
     @staticmethod
     def _monotonic_to_utc(value: float, wall_origin: datetime, monotonic_origin: float) -> str:
@@ -1578,12 +2072,25 @@ class MotionSpeedLadderRuntime:
                 "planned_peak_acceleration_dps2": max(planned_accelerations, default=0.0),
                 "planned_peak_jerk_dps3": max(planned_jerks, default=0.0),
                 "velocity_cap_dps": extra.get("velocity_cap_dps"),
+                "configured_max_velocity_dps": state.get("max_velocity_degrees_per_second"),
+                "configured_max_acceleration_dps2": state.get("max_acceleration_degrees_per_second_squared"),
+                "configured_max_jerk_dps3": state.get("max_jerk_degrees_per_second_cubed"),
                 "f5_speed_limit_headroom_rpm": state.get("f5_speed_limit_headroom_rpm"),
                 "f5_speed_limit_rpm": state.get("f5_speed_limit_rpm"),
-                "velocity_cap_reached": (
+                "f5_acceleration_parameter": state.get("f5_acceleration_parameter"),
+                "planned_velocity_cap_reached": (
                     None
                     if extra.get("velocity_cap_dps") is None
                     else max(planned_peaks, default=0.0) >= 0.9 * float(extra["velocity_cap_dps"])
+                ),
+                "velocity_cap_reached": (
+                    None
+                    if extra.get("velocity_cap_dps") is None
+                    else (
+                        max(velocities, default=0.0) >= 0.9 * float(extra["velocity_cap_dps"])
+                        if velocities
+                        else None
+                    )
                 ),
                 "drive_readback_peak_velocity_dps": max(velocities, default=0.0),
                 **encoder_metrics,
