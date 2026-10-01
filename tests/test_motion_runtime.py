@@ -76,8 +76,8 @@ def test_velocity_cap_changes_per_axis_and_release_restores_configured_baseline(
     assert runtime.snapshot()["axes"]["1"]["max_velocity_degrees_per_second"] == 120.0
     assert runtime.snapshot()["axes"]["1"]["f5_speed_limit_rpm"] == 120
     assert runtime.snapshot()["axes"]["2"]["max_velocity_degrees_per_second"] == 15.0
-    assert runtime.snapshot()["axes"]["2"]["f5_speed_limit_headroom_rpm"] == 1
-    assert runtime.snapshot()["axes"]["2"]["f5_speed_limit_rpm"] == 9
+    assert runtime.snapshot()["axes"]["2"]["motor_subdivision"] == 16
+    assert runtime.snapshot()["axes"]["2"]["f5_speed_limit_rpm"] == 10
 
     released = runtime.release_reference(1, now=0.1)
     assert released["released"] is True
@@ -85,19 +85,20 @@ def test_velocity_cap_changes_per_axis_and_release_restores_configured_baseline(
 
 
 @pytest.mark.parametrize(
-    ("node_id", "gear_ratio", "headroom_rpm"),
-    [(1, 6.0, 0), (2, 4.0, 1)],
+    ("node_id", "gear_ratio", "motor_subdivision"),
+    [(1, 6.0, 16), (2, 4.0, 12)],
 )
-def test_f5_integer_speed_limit_rounds_down_in_platform_space(
+def test_f5_integer_speed_limit_accounts_for_drive_subdivision(
     node_id: int,
     gear_ratio: float,
-    headroom_rpm: int,
+    motor_subdivision: int,
 ) -> None:
     runtime = PlannedMotionRuntime()
     runtime.capture_reference(
         node_id,
         coordinate_counts=0,
         speed_rpm=0,
+        motor_subdivision=motor_subdivision,
         minimum_angle_deg=-60,
         maximum_angle_deg=60,
         now=0.0,
@@ -105,17 +106,36 @@ def test_f5_integer_speed_limit_rounds_down_in_platform_space(
 
     for cap_dps in (15.0, 30.0, 60.0, 120.0, 240.0, 480.0, 960.0, 17.6):
         result = runtime.set_velocity_cap(node_id, cap_dps)
-        motor_rpm_limit = result["f5_speed_limit_rpm"]
-        platform_limit_dps = motor_rpm_limit * 6.0 / gear_ratio
-        expected_rpm = max(1, int(cap_dps * gear_ratio / 6.0 + 1e-9) - headroom_rpm)
+        speed_command_value = result["f5_speed_command_value"]
+        platform_limit_dps = speed_command_value * 16 / motor_subdivision * 6.0 / gear_ratio
+        expected_command_value = int(cap_dps * gear_ratio * motor_subdivision / 96.0 + 1e-9)
 
-        assert motor_rpm_limit == expected_rpm
+        assert result["motor_subdivision"] == motor_subdivision
+        assert speed_command_value == expected_command_value
+        assert result["f5_speed_limit_rpm"] == speed_command_value
         assert platform_limit_dps <= cap_dps + 1e-9
         if cap_dps in (15.0, 30.0, 60.0, 120.0, 240.0, 480.0, 960.0):
             assert platform_limit_dps >= 0.9 * cap_dps
         if node_id == 2 and cap_dps == 15.0:
-            assert motor_rpm_limit == 9
-            assert platform_limit_dps == 13.5
+            assert speed_command_value == 7
+            assert platform_limit_dps == 14.0
+
+
+def test_velocity_cap_below_drive_speed_resolution_is_rejected_without_mutation() -> None:
+    runtime = PlannedMotionRuntime()
+    runtime.capture_reference(
+        2,
+        coordinate_counts=0,
+        speed_rpm=0,
+        motor_subdivision=12,
+        minimum_angle_deg=-30,
+        maximum_angle_deg=30,
+    )
+
+    with pytest.raises(ValueError, match="minimum safe F5 speed-field resolution"):
+        runtime.set_velocity_cap(2, 1.0)
+
+    assert runtime.snapshot()["axes"]["2"]["max_velocity_degrees_per_second"] == 15.0
 
 
 def test_busy_ticks_count_as_deadline_misses_without_double_counting_due_slots() -> None:

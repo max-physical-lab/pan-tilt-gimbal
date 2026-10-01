@@ -1127,11 +1127,13 @@ class ApiState:
                         }
                     coordinate = bus.read_encoder(node_id, timeout=CAN_STATUS_TIMEOUT)
                     speed = bus.read_speed(node_id, timeout=CAN_STATUS_TIMEOUT)
+                    subdivision = bus.read_subdivision(node_id, timeout=CAN_STATUS_TIMEOUT)
                 self._can_enabled_cache[node_id] = True
                 result = self.motion_runtime.capture_reference(
                     node_id,
                     coordinate_counts=int(coordinate.axis),
                     speed_rpm=int(speed.rpm),
+                    motor_subdivision=subdivision,
                     minimum_angle_deg=minimum_angle_deg,
                     maximum_angle_deg=maximum_angle_deg,
                 )
@@ -1147,6 +1149,48 @@ class ApiState:
             details={"node_id": node_id, **result},
         )
         return {"status": "ok", "motion": result}
+
+    def read_motor_subdivision(self, node_id: int) -> dict[str, Any]:
+        """Read subdivision through the monolithic CAN owner while the drive is relaxed."""
+
+        _validate_axis(node_id)
+        if not self.motor_power.read().logical_on:
+            return {"status": "blocked", "node_id": node_id, "reason": "motor_power_gpio17_is_off"}
+        with self._motor_command_gate:
+            with self._experiment_lock:
+                if self._experiment_session_id is not None:
+                    return {"status": "busy", "node_id": node_id, "reason": "experiment_owns_can"}
+            if self.motion_runtime.has_active_motion() or self._active_speed_nodes():
+                return {"status": "busy", "node_id": node_id, "reason": "motion_or_speed_lease_active"}
+            if not self.io_lock.acquire(timeout=CAN_COMMAND_TIMEOUT):
+                return {"status": "busy", "node_id": node_id, "reason": "can_control_channel_busy"}
+            try:
+                with self.bus_session() as bus:
+                    enabled = bus.read_enable(node_id, timeout=CAN_STATUS_TIMEOUT)
+                    speed = bus.read_speed(
+                        node_id,
+                        timeout=CAN_STATUS_TIMEOUT,
+                        collect_window=0.0,
+                    )
+                    if enabled or speed.rpm != 0:
+                        return {
+                            "status": "blocked",
+                            "node_id": node_id,
+                            "can_enabled": enabled,
+                            "speed_rpm": speed.rpm,
+                            "reason": "driver_must_be_disabled_and_stopped_for_diagnostic",
+                        }
+                    subdivision = bus.read_subdivision(node_id, timeout=CAN_STATUS_TIMEOUT)
+                return {
+                    "status": "ok",
+                    "node_id": node_id,
+                    "motor_subdivision": subdivision,
+                    "can_enabled": False,
+                    "speed_rpm": 0,
+                    "motion": self.motion_runtime.snapshot()["axes"][str(node_id)],
+                }
+            finally:
+                self.io_lock.release()
 
     def set_planned_position_target(self, node_id: int, target_degrees: float) -> dict[str, Any]:
         _validate_axis(node_id)
@@ -4174,6 +4218,15 @@ class Handler(BaseHTTPRequestHandler):
                 gimbal["camera"] = camera_status()
                 gimbal["recording"] = {"enabled": False, "state": "錄影功能已移除"}
                 self._json(HTTPStatus.OK, {"status": "ok", "gimbal": gimbal})
+                return
+            if path == "/api/diagnostics/motor-subdivision":
+                query = parse_qs(urlparse(self.path).query, keep_blank_values=True)
+                raw_axis = query.get("axis", [None])[0]
+                if raw_axis is None:
+                    raise ValueError("axis is required")
+                result = self.state.read_motor_subdivision(int(raw_axis))
+                status = HTTPStatus.OK if result.get("status") == "ok" else HTTPStatus.CONFLICT
+                self._json(status, result)
                 return
             if path in {"/api/experiment/sine-matrix", "/api/experiment/sine-matrix/status"}:
                 self._json(HTTPStatus.OK, {"status": "ok", "experiment": self.state.experiment_runtime.snapshot()})

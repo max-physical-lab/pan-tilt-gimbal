@@ -24,6 +24,7 @@ from gimbalctl.gimbal_can import (
     mks_command,
     parse_slcan,
     relative_motion_command,
+    read_system_parameter_command,
     motor_enable_command,
     set_can_id_command,
     set_current_position_zero_command,
@@ -149,6 +150,58 @@ def test_zero_timeout_receive_returns_on_spurious_readiness(monkeypatch) -> None
 def test_mks_checksum_and_encoder_request_match_manual_example() -> None:
     assert mks_command(0x01, 0x31) == bytes.fromhex("31 32")
     assert encode_slcan(CanFrame(0x01, bytes.fromhex("31 32"))) == b"t00123132\r"
+
+
+def test_read_system_parameter_command_uses_vendor_read_opcode_and_checksum() -> None:
+    assert read_system_parameter_command(0x01, 0x84) == CanFrame(
+        0x01,
+        bytes.fromhex("00 84 85"),
+    )
+
+
+@pytest.mark.parametrize(
+    ("response", "expected"),
+    [
+        (bytes.fromhex("84 0C 92"), 12),
+        (bytes.fromhex("84 00 0C 91"), 12),
+    ],
+)
+def test_read_subdivision_accepts_one_or_two_byte_parameter_values(
+    monkeypatch: pytest.MonkeyPatch,
+    response: bytes,
+    expected: int,
+) -> None:
+    bus = SlcanBus(channel="/dev/fake")
+    calls: list[tuple[CanFrame, int]] = []
+
+    def request_many(frame, *, expected_code, timeout, collect_window):
+        calls.append((frame, expected_code))
+        return [CanFrame(frame.arbitration_id, response)]
+
+    monkeypatch.setattr(bus, "request_many", request_many)
+
+    assert bus.read_subdivision(0x01) == expected
+    assert calls == [(CanFrame(0x01, bytes.fromhex("00 84 85")), 0x84)]
+
+
+def test_read_subdivision_rejects_unsupported_or_out_of_range_values(monkeypatch) -> None:
+    bus = SlcanBus(channel="/dev/fake")
+    responses = iter(
+        [
+            CanFrame(0x01, bytes.fromhex("84 FF FF 83")),
+            CanFrame(0x01, bytes.fromhex("84 00 00 85")),
+        ]
+    )
+    monkeypatch.setattr(
+        bus,
+        "request_many",
+        lambda *_args, **_kwargs: [next(responses)],
+    )
+
+    with pytest.raises(CanProtocolError, match="unsupported"):
+        bus.read_subdivision(0x01)
+    with pytest.raises(CanProtocolError, match="invalid subdivision"):
+        bus.read_subdivision(0x01)
 
 
 def test_parse_and_decode_encoder_addition_response() -> None:

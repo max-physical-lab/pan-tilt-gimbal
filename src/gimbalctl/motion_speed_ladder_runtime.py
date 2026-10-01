@@ -134,6 +134,11 @@ class MotionSpeedLadderRuntime:
                     None if self._resume_context is None else self._resume_context["source_session_id"]
                 ),
                 "reused_group_ids": list(self._reused_group_ids),
+                "reused_group_source_session_ids": (
+                    {}
+                    if self._resume_context is None
+                    else dict(self._resume_context["reused_group_source_session_ids"])
+                ),
                 "error": self._error,
                 "session_path": str(self._session_dir) if self._session_dir else None,
                 "control_owner_retained": self._control_owner_retained,
@@ -235,6 +240,11 @@ class MotionSpeedLadderRuntime:
                     None if resume_context is None else resume_context["source_session_id"]
                 ),
                 "reused_group_ids": self._reused_group_ids,
+                "reused_group_source_session_ids": (
+                    {}
+                    if resume_context is None
+                    else resume_context["reused_group_source_session_ids"]
+                ),
                 "resume_source_manifest_sha256": (
                     None if resume_context is None else resume_context["source_manifest_sha256"]
                 ),
@@ -539,31 +549,54 @@ class MotionSpeedLadderRuntime:
         files = manifest.get("files")
         if not isinstance(files, list):
             raise SweepRuntimeError("resume source has no file manifest")
-        entries: dict[str, list[dict[str, Any]]] = {}
-        for item in files:
-            if isinstance(item, dict) and isinstance(item.get("path"), str):
-                entries.setdefault(item["path"], []).append(item)
+        def index_files(items: list[Any]) -> dict[str, list[dict[str, Any]]]:
+            indexed: dict[str, list[dict[str, Any]]] = {}
+            for item in items:
+                if isinstance(item, dict) and isinstance(item.get("path"), str):
+                    indexed.setdefault(item["path"], []).append(item)
+            return indexed
 
-        verified: dict[str, Path] = {}
+        archive_sources: list[tuple[str, dict[str, list[dict[str, Any]]]]] = [
+            (canonical_id, index_files(files))
+        ]
+        verified: dict[tuple[str, str], Path] = {}
+        verified_source: dict[str, str] = {}
 
-        def verified_file(relative_path: str) -> Path | None:
-            if relative_path in verified:
-                return verified[relative_path]
-            matches = entries.get(relative_path, [])
+        def verified_in_archive(
+            archive_id: str,
+            indexed_files: dict[str, list[dict[str, Any]]],
+            relative_path: str,
+        ) -> Path | None:
+            cache_key = (archive_id, relative_path)
+            if cache_key in verified:
+                return verified[cache_key]
+            matches = indexed_files.get(relative_path, [])
             if len(matches) != 1:
                 return None
             item = matches[0]
-            artifact = self.artifact_path(canonical_id, relative_path)
-            if (
-                artifact.is_symlink()
-                or not artifact.is_file()
-                or item.get("bytes") != artifact.stat().st_size
-                or not isinstance(item.get("sha256"), str)
-                or sha256_file(artifact) != item["sha256"]
-            ):
+            try:
+                artifact = self.artifact_path(archive_id, relative_path)
+                valid = (
+                    not artifact.is_symlink()
+                    and artifact.is_file()
+                    and item.get("bytes") == artifact.stat().st_size
+                    and isinstance(item.get("sha256"), str)
+                    and sha256_file(artifact) == item["sha256"]
+                )
+            except (FileNotFoundError, OSError, ValueError):
                 return None
-            verified[relative_path] = artifact
+            if not valid:
+                return None
+            verified[cache_key] = artifact
             return artifact
+
+        def verified_file(relative_path: str) -> Path | None:
+            for archive_id, indexed_files in archive_sources:
+                artifact = verified_in_archive(archive_id, indexed_files, relative_path)
+                if artifact is not None:
+                    verified_source[relative_path] = archive_id
+                    return artifact
+            return None
 
         plan_path = verified_file("plan.json")
         events_path = verified_file("events.jsonl")
@@ -594,6 +627,73 @@ class MotionSpeedLadderRuntime:
         ):
             raise SweepRuntimeError("resume source plan identity does not match its archive")
 
+        # Resumed archives intentionally reference earlier immutable evidence
+        # instead of duplicating large JSONL files. Follow the checksummed
+        # session lineage so a later resume can still reuse the full safe
+        # prefix without rerunning already-completed groups.
+        lineage_session = source_session
+        visited_ids = {canonical_id}
+        for _ in range(16):
+            parent_id = lineage_session.get("resumed_from_session_id")
+            if parent_id is None:
+                break
+            try:
+                canonical_parent_id = str(uuid.UUID(parent_id))
+            except (ValueError, TypeError, AttributeError):
+                break
+            if canonical_parent_id != parent_id or canonical_parent_id in visited_ids:
+                break
+            try:
+                parent_dir = self.find_session_dir(canonical_parent_id)
+                parent_manifest_path = parent_dir / "manifest.json"
+                parent_checksum_path = parent_dir / "manifest.sha256"
+                if any(
+                    path.is_symlink() or not path.is_file()
+                    for path in (parent_manifest_path, parent_checksum_path)
+                ):
+                    break
+                parent_manifest_bytes = parent_manifest_path.read_bytes()
+                parent_manifest_digest = hashlib.sha256(parent_manifest_bytes).hexdigest()
+                if parent_checksum_path.read_text(encoding="ascii") != (
+                    f"{parent_manifest_digest}  manifest.json\n"
+                ):
+                    break
+                parent_manifest = json.loads(parent_manifest_bytes.decode("utf-8"))
+                if (
+                    not isinstance(parent_manifest, dict)
+                    or parent_manifest.get("schema") != "pan-tilt-gimbal.motion-speed-ladder.archive.v1"
+                    or parent_manifest.get("session_id") != canonical_parent_id
+                    or parent_manifest.get("state") not in {"failed", "cancelled"}
+                    or parent_manifest.get("control_owner_retained") is not False
+                    or parent_manifest.get("seed") != seed
+                    or parent_manifest.get("selected_update_rate_hz") != rate_hz
+                    or parent_manifest.get("qualification_session_id") != qualification_id
+                    or not isinstance(parent_manifest.get("files"), list)
+                ):
+                    break
+                parent_index = index_files(parent_manifest["files"])
+                parent_session_path = verified_in_archive(
+                    canonical_parent_id,
+                    parent_index,
+                    "session.json",
+                )
+                if parent_session_path is None:
+                    break
+                parent_session = json.loads(parent_session_path.read_text(encoding="utf-8"))
+                if (
+                    not isinstance(parent_session, dict)
+                    or parent_session.get("session_id") != canonical_parent_id
+                    or parent_session.get("seed") != seed
+                    or parent_session.get("qualification_session_id") != qualification_id
+                    or parent_session.get("video_recording") is not False
+                ):
+                    break
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError):
+                break
+            archive_sources.append((canonical_parent_id, parent_index))
+            visited_ids.add(canonical_parent_id)
+            lineage_session = parent_session
+
         source_references: dict[int, int] | None = None
         for event in _read_jsonl_objects(events_path):
             if event.get("event") != "holding_torque_restored_for_group":
@@ -614,6 +714,7 @@ class MotionSpeedLadderRuntime:
             raise SweepRuntimeError("resume source has no complete initial position-reference evidence")
 
         reused_group_ids: list[str] = []
+        reused_group_source_session_ids: dict[str, str] = {}
         last_group_result: dict[str, Any] | None = None
         ordered_groups = [
             f"axis-{axis}-{cap}dps"
@@ -631,6 +732,13 @@ class MotionSpeedLadderRuntime:
             )
             artifact_paths = {name: verified_file(prefix + name) for name in required}
             if any(path is None for path in artifact_paths.values()):
+                break
+            group_source_ids = {
+                verified_source[prefix + name]
+                for name in required
+                if prefix + name in verified_source
+            }
+            if len(group_source_ids) != 1:
                 break
             assert all(path is not None for path in artifact_paths.values())
             group_files = {name: path for name, path in artifact_paths.items() if path is not None}
@@ -712,6 +820,7 @@ class MotionSpeedLadderRuntime:
             if verdict.get("safety_data_passed") is not True:
                 break
             reused_group_ids.append(group_id)
+            reused_group_source_session_ids[group_id] = next(iter(group_source_ids))
             last_group_result = {
                 "group_id": group_id,
                 "label": summary.get("label"),
@@ -735,6 +844,7 @@ class MotionSpeedLadderRuntime:
             "qualification_session_id": qualification_id,
             "selected_update_rate_hz": int(rate_hz),
             "reused_group_ids": reused_group_ids,
+            "reused_group_source_session_ids": reused_group_source_session_ids,
             "last_group_result": last_group_result,
         }
 
@@ -881,6 +991,9 @@ class MotionSpeedLadderRuntime:
                     "source_session_id": self._resume_context["source_session_id"],
                     "source_manifest_sha256": self._resume_context["source_manifest_sha256"],
                     "reused_group_ids": self._reused_group_ids,
+                    "reused_group_source_session_ids": self._resume_context[
+                        "reused_group_source_session_ids"
+                    ],
                     "reference_adjustments_degrees": {
                         str(axis): value for axis, value in resume_offsets.items()
                     },
@@ -899,6 +1012,11 @@ class MotionSpeedLadderRuntime:
                     None if self._resume_context is None else self._resume_context["source_manifest_sha256"]
                 ),
                 "reused_group_ids": self._reused_group_ids,
+                "reused_group_source_session_ids": (
+                    {}
+                    if self._resume_context is None
+                    else self._resume_context["reused_group_source_session_ids"]
+                ),
                 "reference_adjustments_degrees": {
                     str(axis): value for axis, value in resume_offsets.items()
                 },
@@ -2075,8 +2193,13 @@ class MotionSpeedLadderRuntime:
                 "configured_max_velocity_dps": state.get("max_velocity_degrees_per_second"),
                 "configured_max_acceleration_dps2": state.get("max_acceleration_degrees_per_second_squared"),
                 "configured_max_jerk_dps3": state.get("max_jerk_degrees_per_second_cubed"),
-                "f5_speed_limit_headroom_rpm": state.get("f5_speed_limit_headroom_rpm"),
+                "motor_subdivision": state.get("motor_subdivision"),
                 "f5_speed_limit_rpm": state.get("f5_speed_limit_rpm"),
+                "f5_speed_command_value": state.get("f5_speed_command_value"),
+                "f5_effective_speed_limit_motor_rpm": state.get("f5_effective_speed_limit_motor_rpm"),
+                "f5_effective_speed_limit_degrees_per_second": state.get(
+                    "f5_effective_speed_limit_degrees_per_second"
+                ),
                 "f5_acceleration_parameter": state.get("f5_acceleration_parameter"),
                 "planned_velocity_cap_reached": (
                     None

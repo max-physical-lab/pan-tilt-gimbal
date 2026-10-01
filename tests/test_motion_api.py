@@ -3,6 +3,7 @@ from __future__ import annotations
 import threading
 import sys
 import json
+from contextlib import nullcontext
 from types import SimpleNamespace
 from pathlib import Path
 from http.server import ThreadingHTTPServer
@@ -72,6 +73,67 @@ def test_position_speed_feedback_due_axis_selection_is_round_robin() -> None:
     assert _next_due_position_speed_axis([1, 2], 2) == 1
     assert _next_due_position_speed_axis([2], 1) == 2
     assert _next_due_position_speed_axis([], 1) is None
+
+
+def test_motor_subdivision_diagnostic_uses_api_bus_and_requires_relaxed_drive() -> None:
+    api = bare_api()
+    api.io_lock = threading.Lock()
+    api._active_speed_nodes = lambda: []
+    api._experiment_session_id = None
+    api._control_priority = threading.Event()
+    calls: list[str] = []
+
+    class FakeBus:
+        def read_enable(self, node_id: int, *, timeout: float) -> bool:
+            calls.append(f"enable:{node_id}")
+            return False
+
+        def read_speed(self, node_id: int, *, timeout: float, collect_window: float) -> SimpleNamespace:
+            calls.append(f"speed:{node_id}")
+            return SimpleNamespace(rpm=0)
+
+        def read_subdivision(self, node_id: int, *, timeout: float) -> int:
+            calls.append(f"subdivision:{node_id}")
+            return 12
+
+    api.bus_session = lambda: nullcontext(FakeBus())
+
+    result = api.read_motor_subdivision(2)
+
+    assert result["status"] == "ok"
+    assert result["motor_subdivision"] == 12
+    assert result["can_enabled"] is False
+    assert result["speed_rpm"] == 0
+    assert calls == ["enable:2", "speed:2", "subdivision:2"]
+
+
+def test_position_reference_captures_motor_subdivision_for_f5_scaling() -> None:
+    api = bare_api()
+    api.io_lock = threading.Lock()
+    api._control_priority = threading.Event()
+    api._experiment_session_id = None
+
+    class FakeBus:
+        def read_enable(self, node_id: int, *, timeout: float) -> bool:
+            return True
+
+        def read_encoder(self, node_id: int, *, timeout: float) -> SimpleNamespace:
+            return SimpleNamespace(axis=0)
+
+        def read_speed(self, node_id: int, *, timeout: float) -> SimpleNamespace:
+            return SimpleNamespace(rpm=0)
+
+        def read_subdivision(self, node_id: int, *, timeout: float) -> int:
+            return 12
+
+    api.bus_session = lambda: nullcontext(FakeBus())
+
+    result = api.capture_position_reference(2)
+
+    assert result["status"] == "ok"
+    assert result["motion"]["motor_subdivision"] == 12
+    assert result["motion"]["f5_speed_limit_rpm"] == 7
+    assert result["motion"]["f5_effective_speed_limit_degrees_per_second"] == 14.0
 
 
 def test_motion_power_guard_uses_fresh_cache_and_fails_closed_when_stale() -> None:
@@ -306,6 +368,26 @@ def test_invalid_trace_query_returns_400_instead_of_service_unavailable() -> Non
         payload = json.loads(error.value.read())
         assert payload["error"] == "ValueError"
         assert "invalid literal" in payload["message"]
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+
+def test_motor_subdivision_diagnostic_route_returns_axis_readback() -> None:
+    state = SimpleNamespace(
+        read_motor_subdivision=lambda axis: {
+            "status": "ok",
+            "node_id": axis,
+            "motor_subdivision": 12,
+        }
+    )
+    server, thread, base_url = _serve_api(state)
+    try:
+        with urlopen(f"{base_url}/api/diagnostics/motor-subdivision?axis=2", timeout=2) as response:
+            payload = json.loads(response.read())
+        assert payload["node_id"] == 2
+        assert payload["motor_subdivision"] == 12
     finally:
         server.shutdown()
         server.server_close()

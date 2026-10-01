@@ -509,6 +509,68 @@ def test_resume_reuses_only_the_checksummed_safe_prefix_and_continues_ladder(tmp
     assert manifest["finished_groups"] == 15
 
 
+def test_resume_follows_checksums_to_reuse_groups_from_prior_resume_session(tmp_path: Path) -> None:
+    evidence_root = tmp_path / "observer-captures"
+    evidence_root.mkdir()
+    archive_root = tmp_path / "experiments"
+    archive_root.mkdir()
+    runtime = _FakeMotionPlant(evidence_root).runtime(archive_root)
+    source_session_id = str(uuid.uuid4())
+    qualification_session_id = str(uuid.uuid4())
+    seed = 20261003
+    _make_resumable_source(
+        runtime,
+        archive_root,
+        session_id=source_session_id,
+        qualification_session_id=qualification_session_id,
+        seed=seed,
+    )
+
+    resumed_session_id = str(uuid.uuid4())
+    resumed_dir = archive_root / f"motion-speed-ladder-20261001T000001Z-{resumed_session_id}"
+    resumed_dir.mkdir()
+    (resumed_dir / "session.json").write_text(json.dumps({
+        "schema": "pan-tilt-gimbal.motion-speed-ladder.session.v1",
+        "session_id": resumed_session_id,
+        "seed": seed,
+        "qualification_session_id": qualification_session_id,
+        "resumed_from_session_id": source_session_id,
+        "video_recording": False,
+    }), encoding="utf-8")
+    (resumed_dir / "plan.json").write_text(json.dumps({
+        "schema": "pan-tilt-gimbal.motion-speed-ladder.plan.v1",
+        "session_id": resumed_session_id,
+        "seed": seed,
+        "resumed_from_session_id": source_session_id,
+    }), encoding="utf-8")
+    (resumed_dir / "events.jsonl").write_text(json.dumps({
+        "event": "holding_torque_restored_for_group",
+        "details": {
+            "references": {
+                "1": {"reference_coordinate_counts": 0},
+                "2": {"reference_coordinate_counts": 0},
+            },
+        },
+    }) + "\n", encoding="utf-8")
+    runtime._session_id = resumed_session_id
+    runtime._session_dir = resumed_dir
+    runtime._seed = seed
+    runtime._started_utc = datetime.now(timezone.utc).isoformat()
+    runtime._groups_planned = 15
+    runtime._groups_finished = 0
+    runtime._selected_update_rate_hz = 100
+    runtime._qualification_session_id = qualification_session_id
+    runtime._control_owner_retained = False
+    runtime._finalize_archive(resumed_dir, "failed", time.monotonic(), "simulated repeated failure")
+
+    resumed = runtime._load_resumable_prefix(resumed_session_id)
+
+    assert resumed["reused_group_ids"] == ["axis-1-15dps"]
+    assert resumed["reused_group_source_session_ids"] == {
+        "axis-1-15dps": source_session_id,
+    }
+
+
 def test_safety_data_gate_still_stops_before_next_rung(tmp_path: Path) -> None:
     evidence_root = tmp_path / "observer-captures"
     evidence_root.mkdir()

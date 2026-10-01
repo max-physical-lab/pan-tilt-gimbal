@@ -389,6 +389,14 @@ def motor_enable_command(can_id: int, *, enabled: bool = True) -> CanFrame:
     return CanFrame(can_id, mks_command(can_id, 0xF3, 0x01 if enabled else 0x00))
 
 
+def read_system_parameter_command(can_id: int, parameter_code: int) -> CanFrame:
+    """Build the read-only 0x00 + parameter-code request."""
+
+    if isinstance(parameter_code, bool) or not isinstance(parameter_code, int) or not 0 <= parameter_code <= 0xFF:
+        raise ValueError("system parameter code must be an unsigned byte")
+    return CanFrame(can_id, mks_command(can_id, 0x00, parameter_code))
+
+
 def set_current_position_zero_command(can_id: int) -> CanFrame:
     """Build 0x92: set the present position as the coordinate zero."""
 
@@ -735,6 +743,53 @@ class SlcanBus:
             raw_frame=reply,
             observed_at=time.time(),
         )
+
+    def read_system_parameter(
+        self,
+        node_id: int,
+        parameter_code: int,
+        *,
+        timeout: float = 0.25,
+    ) -> int:
+        """Read one unsigned driver parameter through the existing CAN owner.
+
+        MKS system-parameter replies encode their value in one or two bytes.
+        An all-0xFF payload denotes an unsupported parameter on older firmware.
+        """
+
+        frame = read_system_parameter_command(node_id, parameter_code)
+        replies = self.request_many(
+            frame,
+            expected_code=parameter_code,
+            timeout=timeout,
+            collect_window=0.012,
+        )
+        if not replies:
+            raise CanTimeout(
+                f"no response reading system parameter 0x{parameter_code:02x} "
+                f"from CAN ID 0x{node_id:03x}"
+            )
+        reply = replies[0]
+        payload = reply.data[1:-1]
+        if len(payload) not in {1, 2}:
+            raise CanProtocolError(
+                f"system parameter 0x{parameter_code:02x} response must contain one or two value bytes"
+            )
+        if all(value == 0xFF for value in payload):
+            raise CanProtocolError(
+                f"system parameter 0x{parameter_code:02x} is unsupported by the driver"
+            )
+        return int.from_bytes(payload, byteorder="big", signed=False)
+
+    def read_subdivision(self, node_id: int, *, timeout: float = 0.25) -> int:
+        """Read and validate the driver's active microstep subdivision."""
+
+        subdivision = self.read_system_parameter(node_id, 0x84, timeout=timeout)
+        if not 1 <= subdivision <= 256:
+            raise CanProtocolError(
+                f"driver returned an invalid subdivision for CAN ID 0x{node_id:03x}: {subdivision}"
+            )
+        return subdivision
 
     def read_enable(self, node_id: int, *, timeout: float = 0.6) -> bool:
         """Read 0x3A motor enable state without changing it."""
