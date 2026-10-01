@@ -24,15 +24,26 @@ from gimbalctl.motion_speed_ladder_runtime import (  # noqa: E402
 
 
 @pytest.mark.parametrize(
-    ("cap_dps", "expected_tilt_field"),
-    [(15.0, 10), (30.0, 20), (60.0, 40), (120.0, 80)],
+    ("cap_dps", "expected_tilt_field", "expected_tilt_scale"),
+    [
+        (15.0, 9, 0.9),
+        (30.0, 19, 0.95),
+        (60.0, 39, 0.975),
+        (120.0, 79, 0.9875),
+        (240.0, 159, 0.99375),
+        (480.0, 319, 0.996875),
+        (960.0, 639, 0.9984375),
+    ],
 )
-def test_speed_ladder_does_not_derate_requested_cap(
+def test_speed_ladder_compensates_tilt_one_rpm_readback_bias(
     cap_dps: float,
     expected_tilt_field: int,
+    expected_tilt_scale: float,
 ) -> None:
-    assert motion_speed_ladder_f5_command_scale(2, cap_dps, 16) == 1.0
-    assert int(cap_dps * 4 / 6) == expected_tilt_field
+    assert motion_speed_ladder_f5_command_scale(2, cap_dps, 16) == pytest.approx(
+        expected_tilt_scale
+    )
+    assert int(cap_dps * 4 / 6 * expected_tilt_scale + 1e-9) == expected_tilt_field
     assert motion_speed_ladder_f5_command_scale(1, cap_dps, 16) == 1.0
 
 
@@ -541,9 +552,20 @@ def test_ladder_session_runs_fully_offline_and_seals_manifest(tmp_path: Path) ->
     assert selection_event["results"][-1]["safety_data_passed"] is True
     assert plan["f5_speed_command_policy_by_axis"] == {
         "1": "nominal_cap",
-        "2": "nominal_cap",
+        "2": "nominal_cap_minus_empirical_one_motor_rpm_bias",
     }
-    assert plan["f5_speed_command_scale_by_axis"] == {"1": 1.0, "2": 1.0}
+    assert plan["f5_speed_command_scale_by_cap_dps_by_axis"]["1"] == {
+        str(cap): 1.0 for cap in SPEED_CAP_LADDER_DPS
+    }
+    assert plan["f5_speed_command_scale_by_cap_dps_by_axis"]["2"] == {
+        "15": 0.9,
+        "30": 0.95,
+        "60": 0.975,
+        "120": 0.9875,
+        "240": 0.99375,
+        "480": 0.996875,
+        "960": 0.9984375,
+    }
     assert plan["panel_default_f5_speed_command_scale_by_axis"] == {"1": 0.97, "2": 0.97}
     assert len(plan["targets_by_axis"]["1"]) == 10
     assert len(plan["continuous_waypoints_by_axis"]["2"]) == 13
@@ -778,7 +800,7 @@ def test_measured_peak_above_live_safety_envelope_stops_before_next_rung(tmp_pat
     status = runtime.snapshot()
     assert status["state"] == "failed"
     assert status["finished_groups"] == 0
-    assert "33.000 > 32.000" in (status["error"] or "")
+    assert "33.000 > 31.000" in (status["error"] or "")
     assert plant.stop_count >= 1
     assert plant.can_enabled == {1: False, 2: False}
     session_dir = runtime.find_session_dir(started["session_id"])
@@ -1273,6 +1295,45 @@ def test_live_speed_guard_uses_requested_cap_without_planner_headroom(tmp_path: 
             (2,),
             safety_velocity_caps_by_axis={2: 30.0},
         )
+
+
+def test_live_speed_guard_applies_ladder_readback_margin_only_once(tmp_path: Path) -> None:
+    evidence_root = tmp_path / "observer-captures"
+    evidence_root.mkdir()
+    plant = _FakeMotionPlant(evidence_root)
+    runtime = plant.runtime(tmp_path / "experiments")
+    runtime._stop_and_wait = lambda _session_id: True  # type: ignore[method-assign]
+
+    # A cap-30 group records its inclusive live boundary as 31.0. The guard
+    # itself adds the one-degree readback margin, so its base cap must be 30.
+    base_cap = runtime._readback_guard_base_cap_dps({
+        "velocity_cap_dps": 30.0,
+        "live_safety_cap_dps": 31.0,
+    })
+    assert base_cap == 30.0
+    runtime._enforce_measured_speed_caps(
+        [{"axis": 2, "velocity_degrees_per_second": 31.0}],
+        (2,),
+        safety_velocity_caps_by_axis={2: base_cap},
+    )
+    with pytest.raises(SweepRuntimeError, match="31.500 > 31.000"):
+        runtime._enforce_measured_speed_caps(
+            [{"axis": 2, "velocity_degrees_per_second": 31.5}],
+            (2,),
+            safety_velocity_caps_by_axis={2: base_cap},
+        )
+
+    # A 15-degree rung can safely record a 16.5-degree peak as a cap miss;
+    # it is far below the same 31-degree operational boundary.
+    low_cap_base = runtime._readback_guard_base_cap_dps({
+        "velocity_cap_dps": 15.0,
+        "live_safety_cap_dps": 31.0,
+    })
+    runtime._enforce_measured_speed_caps(
+        [{"axis": 2, "velocity_degrees_per_second": 16.5}],
+        (2,),
+        safety_velocity_caps_by_axis={2: low_cap_base},
+    )
 
 
 def test_group_metrics_separate_speed_read_errors_from_valid_samples(tmp_path: Path) -> None:

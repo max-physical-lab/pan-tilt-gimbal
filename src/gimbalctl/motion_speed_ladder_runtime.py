@@ -58,11 +58,12 @@ def motion_speed_ladder_f5_command_scale(
     velocity_cap_dps: float,
     motor_subdivision: int,
 ) -> float:
-    """Command the requested speed cap without silently derating the ladder.
+    """Map the requested cap to an empirical integer F5 field.
 
-    The measured drive speed remains the authority for attainment and safety.
-    In particular, applying extra RPM headroom to Tilt made the experiment
-    mathematically unable to reach its requested cap at several rungs.
+    Pan reached its requested speed at the nominal field. Tilt's 15 and 30 dps
+    trials both read one motor RPM above nominal, so subtract one representable
+    motor-RPM field step for Tilt. The planner cap stays nominal; measured
+    0x32 speed remains the authority for attainment and safety.
     """
 
     if axis not in (1, 2):
@@ -80,7 +81,24 @@ def motion_speed_ladder_f5_command_scale(
         or not 1 <= motor_subdivision <= 256
     ):
         raise ValueError("motor_subdivision must be an integer from 1 to 256")
-    return EXPERIMENT_F5_SPEED_COMMAND_SCALE
+    if axis == 1:
+        return EXPERIMENT_F5_SPEED_COMMAND_SCALE
+
+    nominal_field = (
+        float(velocity_cap_dps)
+        * TILT_GEAR_REDUCTION_RATIO
+        * motor_subdivision
+        / (6.0 * F5_SPEED_PARAMETER_BASE_SUBDIVISION)
+    )
+    nominal_integer_field = math.floor(nominal_field + 1e-9)
+    one_motor_rpm_in_fields = max(
+        1,
+        math.ceil(motor_subdivision / F5_SPEED_PARAMETER_BASE_SUBDIVISION - 1e-9),
+    )
+    calibrated_field = nominal_integer_field - one_motor_rpm_in_fields
+    if calibrated_field < 1:
+        return EXPERIMENT_F5_SPEED_COMMAND_SCALE
+    return calibrated_field / nominal_field
 UPDATE_RATE_CANDIDATES_HZ = (100, 200, 500)
 SINGLE_POINT_TARGET_COUNT = 10
 CONTINUOUS_WAYPOINT_COUNT = 12
@@ -1176,10 +1194,20 @@ class MotionSpeedLadderRuntime:
                 "cap_canary_profile": CAP_CANARY_PROFILE,
                 "f5_speed_command_policy_by_axis": {
                     "1": "nominal_cap",
-                    "2": "nominal_cap",
+                    "2": "nominal_cap_minus_empirical_one_motor_rpm_bias",
                 },
-                "f5_speed_command_scale_by_axis": {
-                    str(axis): EXPERIMENT_F5_SPEED_COMMAND_SCALE
+                "f5_speed_command_scale_by_cap_dps_by_axis": {
+                    str(axis): {
+                        str(cap): motion_speed_ladder_f5_command_scale(
+                            axis,
+                            float(cap),
+                            int(
+                                captured[axis].get("motor_subdivision")
+                                or F5_SPEED_PARAMETER_BASE_SUBDIVISION
+                            ),
+                        )
+                        for cap in SPEED_CAP_LADDER_DPS
+                    }
                     for axis in (1, 2)
                 },
                 "panel_default_f5_speed_command_scale_by_axis": {
@@ -2060,6 +2088,7 @@ class MotionSpeedLadderRuntime:
                     "settle_timeout_seconds": settle_timeout_seconds,
                 }
                 command_sink.write({"record_type": "move_started", "group_id": group_id, **move_row})
+                readback_guard_base_cap_dps = self._readback_guard_base_cap_dps(extra)
                 self._wait_for_settled(
                     moving_axes,
                     command_sink,
@@ -2069,22 +2098,10 @@ class MotionSpeedLadderRuntime:
                     group_started_monotonic,
                     safety_velocity_caps_by_axis=(
                         {
-                            moving_axis: float(
-                                extra.get(
-                                    "live_safety_cap_dps",
-                                    extra.get("velocity_cap_dps"),
-                                )
-                            )
+                            moving_axis: readback_guard_base_cap_dps
                             for moving_axis in moving_axes
                         }
-                        if isinstance(
-                            extra.get("live_safety_cap_dps", extra.get("velocity_cap_dps")),
-                            (int, float),
-                        )
-                        and not isinstance(
-                            extra.get("live_safety_cap_dps", extra.get("velocity_cap_dps")),
-                            bool,
-                        )
+                        if readback_guard_base_cap_dps is not None
                         else None
                     ),
                     timeout_seconds=settle_timeout_seconds,
@@ -2449,6 +2466,31 @@ class MotionSpeedLadderRuntime:
                 f"(requested cap {float(cap):.3f}, readback tolerance "
                 f"{VELOCITY_CAP_READBACK_TOLERANCE_DPS:.3f})"
             )
+
+    @staticmethod
+    def _readback_guard_base_cap_dps(extra: dict[str, Any]) -> float | None:
+        """Return the base cap before the readback guard applies its one-count margin."""
+        live_safety_cap = extra.get("live_safety_cap_dps")
+        if (
+            isinstance(live_safety_cap, (int, float))
+            and not isinstance(live_safety_cap, bool)
+            and math.isfinite(float(live_safety_cap))
+        ):
+            # Group metadata already includes the allowed readback margin; the
+            # live guard adds that margin itself, so pass the base boundary.
+            return max(
+                0.0,
+                float(live_safety_cap) - VELOCITY_CAP_READBACK_TOLERANCE_DPS,
+            )
+
+        velocity_cap = extra.get("velocity_cap_dps")
+        if (
+            isinstance(velocity_cap, (int, float))
+            and not isinstance(velocity_cap, bool)
+            and math.isfinite(float(velocity_cap))
+        ):
+            return float(velocity_cap)
+        return None
 
     @staticmethod
     def _monotonic_to_utc(value: float, wall_origin: datetime, monotonic_origin: float) -> str:
