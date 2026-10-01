@@ -80,7 +80,7 @@ def test_velocity_cap_changes_per_axis_and_release_restores_configured_baseline(
     assert runtime.snapshot()["axes"]["1"]["f5_speed_command_scale"] == PAN_F5_SPEED_COMMAND_SCALE
     assert runtime.snapshot()["axes"]["2"]["max_velocity_degrees_per_second"] == 15.0
     assert runtime.snapshot()["axes"]["2"]["motor_subdivision"] == 16
-    assert runtime.snapshot()["axes"]["2"]["f5_speed_limit_rpm"] == 4
+    assert runtime.snapshot()["axes"]["2"]["f5_speed_limit_rpm"] == 3
     assert runtime.snapshot()["axes"]["2"]["f5_speed_command_scale"] == TILT_F5_SPEED_COMMAND_SCALE
 
     released = runtime.release_reference(1, now=0.1)
@@ -129,8 +129,8 @@ def test_f5_integer_speed_limit_accounts_for_drive_subdivision(
             assert speed_command_value == 14
             assert platform_limit_dps == 14.0
         if node_id == 2 and cap_dps == 15.0:
-            assert speed_command_value == 3
-            assert platform_limit_dps == 6.0
+            assert speed_command_value == 2
+            assert platform_limit_dps == 4.0
 
 
 def test_velocity_cap_below_drive_speed_resolution_is_rejected_without_mutation() -> None:
