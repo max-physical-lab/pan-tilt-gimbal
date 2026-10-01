@@ -66,8 +66,10 @@ def _f5_speed_limit_rpm(
     """Convert the platform speed cap to a safe whole motor-RPM F5 ceiling.
 
     The integer conversion rounds down so the drive-level ceiling cannot
-    exceed the platform-space cap. The planner's output is independently
-    measured and checked by the research runner's live speed guard.
+    exceed the platform-space cap. Tilt reserves one additional motor RPM:
+    its 4:1 reduction turns one RPM of readback quantization into 1.5 degrees
+    per second, and the 10 RPM ceiling produced an 11 RPM live readback at a
+    15 degrees/second cap. The research runner still checks measured speed.
     """
 
     motor_rpm = max_velocity_dps * gear_reduction_ratio / 6.0
@@ -167,7 +169,7 @@ MOTION_AXIS_PROFILES = {
         node_id=2,
         name="Tilt / 垂直",
         gear_reduction_ratio=TILT_GEAR_REDUCTION_RATIO,
-        f5_speed_limit_headroom_rpm=0,
+        f5_speed_limit_headroom_rpm=1,
         limits=AxisLimits(
             max_velocity_dps=_positive_limit_from_environment(
                 "GIMBAL_TILT_MAX_VELOCITY_DPS",
