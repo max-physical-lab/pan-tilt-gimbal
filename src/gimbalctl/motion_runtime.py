@@ -39,11 +39,11 @@ POSITION_KEEPALIVE_SECONDS = 0.5
 POSITION_F5_ACCELERATION = 2
 MAX_CONFIGURABLE_POSITION_SPEED_DPS = 960.0
 F5_SPEED_PARAMETER_BASE_SUBDIVISION = 16
-# Leave a 5% margin in the integer F5 field so its one-RPM readback step can
-# track the requested platform cap without the severe under-speed caused by
-# the former Tilt scale of 0.30. The live drive-speed guard remains authoritative.
-PAN_F5_SPEED_COMMAND_SCALE = 0.95
-TILT_F5_SPEED_COMMAND_SCALE = 0.95
+# F5's integer RPM field exactly represents the configured speed caps at the
+# supported 16-subdivision profile. Do not apply an extra derating factor:
+# flooring 95% of the requested cap made the drive unable to reach its target.
+PAN_F5_SPEED_COMMAND_SCALE = 1.0
+TILT_F5_SPEED_COMMAND_SCALE = 1.0
 POSITION_STOP_SPEED_EPSILON_DPS = 0.05
 POSITION_SETTLE_VELOCITY_EPSILON_DPS = 0.01
 POSITION_SETTLE_ACCELERATION_EPSILON_DPS2 = 0.05

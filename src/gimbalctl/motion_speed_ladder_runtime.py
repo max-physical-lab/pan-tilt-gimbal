@@ -53,7 +53,8 @@ MOTION_STATUS_POLL_INTERVAL_SECONDS = 0.02
 HEALTH_MONITOR_INTERVAL_SECONDS = 0.5
 CAN_DISABLE_RETRY_TIMEOUT_SECONDS = 5.0
 CAN_DISABLE_RETRY_INTERVAL_SECONDS = 0.1
-VELOCITY_CAP_ATTAINMENT_RATIO = 0.9
+# A measured peak must be within 3% below the requested cap to count as reached.
+VELOCITY_CAP_ATTAINMENT_RATIO = 0.97
 TILT_CAP_CANARY_TARGET_DEGREES = 150.0
 
 
@@ -2348,13 +2349,15 @@ class MotionSpeedLadderRuntime:
                 "planned_velocity_cap_reached": (
                     None
                     if extra.get("velocity_cap_dps") is None
-                    else max(planned_peaks, default=0.0) >= 0.9 * float(extra["velocity_cap_dps"])
+                    else max(planned_peaks, default=0.0)
+                    >= VELOCITY_CAP_ATTAINMENT_RATIO * float(extra["velocity_cap_dps"])
                 ),
                 "velocity_cap_reached": (
                     None
                     if extra.get("velocity_cap_dps") is None
                     else (
-                        max(velocities, default=0.0) >= 0.9 * float(extra["velocity_cap_dps"])
+                        max(velocities, default=0.0)
+                        >= VELOCITY_CAP_ATTAINMENT_RATIO * float(extra["velocity_cap_dps"])
                         if velocities
                         else None
                     )
@@ -2427,7 +2430,7 @@ class MotionSpeedLadderRuntime:
             drive_peak = data.get("drive_readback_peak_velocity_dps")
             checks.append({
                 "axis": axis,
-                "drive_peak_at_least_90_percent_of_velocity_cap": (
+                "drive_peak_within_3_percent_of_velocity_cap": (
                     True
                     if velocity_cap is None
                     else (
@@ -2480,7 +2483,7 @@ class MotionSpeedLadderRuntime:
             check[key] for check in checks for key in safety_data_checks
         )
         cap_attainment_passed = all(
-            check["drive_peak_at_least_90_percent_of_velocity_cap"] for check in checks
+            check["drive_peak_within_3_percent_of_velocity_cap"] for check in checks
         )
         return {
             "passed": timing_quality_passed and safety_data_passed and cap_attainment_passed,
@@ -2540,7 +2543,7 @@ class MotionSpeedLadderRuntime:
                 }
                 for check in verdict.get("checks_by_axis", [])
                 if isinstance(check, dict)
-                and check.get("drive_peak_at_least_90_percent_of_velocity_cap") is not True
+                and check.get("drive_peak_within_3_percent_of_velocity_cap") is not True
             ]
             self._append_event("velocity_cap_not_reached", {
                 "group_id": group.get("group_id"),
