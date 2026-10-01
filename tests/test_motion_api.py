@@ -119,6 +119,51 @@ def test_motion_power_guard_uses_fresh_cache_and_fails_closed_when_stale() -> No
     )
 
 
+@pytest.mark.parametrize(
+    ("can_enabled", "expected_ready"),
+    [(True, True), (False, True), (None, False)],
+)
+def test_speed_ladder_preflight_accepts_relaxed_idle_drives_and_rejects_unknown_state(
+    monkeypatch: pytest.MonkeyPatch,
+    can_enabled: bool | None,
+    expected_ready: bool,
+) -> None:
+    api = bare_api()
+    api._experiment_session_id = "session"
+    api._experiment_motion_mode = "motion_speed_ladder"
+    api.experiment_runtime = SimpleNamespace(snapshot=lambda: {"state": "idle"})
+    api.system_health_snapshot = lambda: {
+        "age_seconds": 0.1,
+        "undervoltage_now": False,
+        "throttled_now": False,
+        "temperature_c": 58.0,
+    }
+    monkeypatch.setattr(
+        "gimbal_control_api._read_imu_observer_status",
+        lambda: {"fresh": True, "gyro_data_fresh": True, "accel_data_fresh": True},
+    )
+    api.motor_status = lambda **kwargs: {
+        "axes": [
+            {
+                "node_id": node_id,
+                "online": True,
+                "can_enabled": can_enabled,
+                "collision": False,
+                "speed_rpm": 0,
+            }
+            for node_id in (1, 2)
+        ]
+    }
+
+    result = api._motion_speed_ladder_preflight()
+
+    assert result["ready"] is expected_ready
+    if can_enabled is False:
+        assert result["initially_disabled_axes"] == [1, 2]
+    if can_enabled is None:
+        assert result["reason"] == "axis_1_is_not_idle_or_state_unknown"
+
+
 def test_api_starts_path_under_one_owner_and_clears_both_speed_leases() -> None:
     api = bare_api()
     for node_id in (1, 2):

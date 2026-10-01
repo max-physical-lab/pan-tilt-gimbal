@@ -730,7 +730,7 @@ class ApiState:
             self._experiment_motion_mode = "motion_speed_ladder"
 
     def _motion_speed_ladder_preflight(self) -> dict[str, Any]:
-        """Check fresh interlocks and both drive states before the runner moves."""
+        """Check fresh interlocks before the runner enables drives and moves."""
 
         owner = self._experiment_session_id
         if owner is None or self._experiment_motion_mode != "motion_speed_ladder":
@@ -761,19 +761,24 @@ class ApiState:
         # still yield while the owner is active.
         status = self.motor_status(allow_experiment_preflight=True)
         axis_states = {int(axis["node_id"]): axis for axis in status.get("axes", [])}
+        initially_disabled_axes = []
         for node_id in AXES:
             axis = axis_states.get(node_id, {})
+            can_enabled = axis.get("can_enabled")
             if (
                 axis.get("online") is not True
-                or axis.get("can_enabled") is not True
+                or (can_enabled is not True and can_enabled is not False)
                 or axis.get("collision") is True
-                or axis.get("speed_rpm") not in (0, None)
+                or axis.get("speed_rpm") != 0
             ):
-                return {"ready": False, "reason": f"axis_{node_id}_is_not_idle_and_enabled", "axes": axis_states}
+                return {"ready": False, "reason": f"axis_{node_id}_is_not_idle_or_state_unknown", "axes": axis_states}
+            if can_enabled is False:
+                initially_disabled_axes.append(node_id)
         return {
             "ready": True,
             "motor_power_gpio17_enabled": True,
             "axes": axis_states,
+            "initially_disabled_axes": initially_disabled_axes,
             "imu_state": imu.get("state"),
             "health": health,
             "update_rate_hz": self.motion_runtime.update_rate_hz,
