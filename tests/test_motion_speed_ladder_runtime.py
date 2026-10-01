@@ -541,8 +541,9 @@ def test_ladder_session_runs_fully_offline_and_seals_manifest(tmp_path: Path) ->
     assert selection_event["results"][-1]["safety_data_passed"] is True
     assert plan["f5_speed_command_policy_by_axis"] == {
         "1": "nominal_cap",
-        "2": "15dps_minus_two_rpm_otherwise_one_rpm_below_nominal",
+        "2": "nominal_cap",
     }
+    assert plan["f5_speed_command_scale_by_axis"] == {"1": 1.0, "2": 1.0}
     assert plan["panel_default_f5_speed_command_scale_by_axis"] == {"1": 0.97, "2": 0.97}
     assert len(plan["targets_by_axis"]["1"]) == 10
     assert len(plan["continuous_waypoints_by_axis"]["2"]) == 13

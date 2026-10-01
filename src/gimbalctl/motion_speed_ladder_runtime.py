@@ -1176,7 +1176,11 @@ class MotionSpeedLadderRuntime:
                 "cap_canary_profile": CAP_CANARY_PROFILE,
                 "f5_speed_command_policy_by_axis": {
                     "1": "nominal_cap",
-                    "2": "15dps_minus_two_rpm_otherwise_one_rpm_below_nominal",
+                    "2": "nominal_cap",
+                },
+                "f5_speed_command_scale_by_axis": {
+                    str(axis): EXPERIMENT_F5_SPEED_COMMAND_SCALE
+                    for axis in (1, 2)
                 },
                 "panel_default_f5_speed_command_scale_by_axis": {
                     str(axis): captured[axis].get("f5_speed_command_scale")
