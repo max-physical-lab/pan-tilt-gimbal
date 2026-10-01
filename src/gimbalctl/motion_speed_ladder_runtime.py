@@ -806,15 +806,44 @@ class MotionSpeedLadderRuntime:
                 configured = configured_axes.get(str(axis), {})
                 configured_scale = configured.get("f5_speed_command_scale")
                 recorded_scale = data.get("f5_speed_command_scale")
-                if (
-                    not isinstance(configured_scale, (int, float))
-                    or isinstance(configured_scale, bool)
-                    or not math.isfinite(float(configured_scale))
-                    or not isinstance(recorded_scale, (int, float))
-                    or isinstance(recorded_scale, bool)
-                    or not math.isfinite(float(recorded_scale))
-                    or abs(float(configured_scale) - float(recorded_scale)) > 1e-9
-                ):
+                scale_is_valid = (
+                    isinstance(configured_scale, (int, float))
+                    and not isinstance(configured_scale, bool)
+                    and math.isfinite(float(configured_scale))
+                )
+                if not scale_is_valid:
+                    safe = False
+                    break
+                if isinstance(recorded_scale, (int, float)) and not isinstance(recorded_scale, bool):
+                    same_f5_profile = (
+                        math.isfinite(float(recorded_scale))
+                        and abs(float(configured_scale) - float(recorded_scale)) <= 1e-9
+                    )
+                else:
+                    # Early archives omitted the scale from group metrics. In
+                    # those, require the recorded integer F5 limit to exactly
+                    # match what today's profile would have commanded.
+                    recorded_field = data.get("f5_speed_limit_rpm")
+                    motor_subdivision = data.get("motor_subdivision")
+                    gear_ratio = configured.get("gear_reduction_ratio_motor_rev_per_platform_rev")
+                    same_f5_profile = (
+                        isinstance(recorded_field, int)
+                        and not isinstance(recorded_field, bool)
+                        and isinstance(motor_subdivision, int)
+                        and not isinstance(motor_subdivision, bool)
+                        and isinstance(gear_ratio, (int, float))
+                        and not isinstance(gear_ratio, bool)
+                        and math.isfinite(float(gear_ratio))
+                        and recorded_field == math.floor(
+                            expected_cap
+                            * float(gear_ratio)
+                            * motor_subdivision
+                            / (6.0 * 16.0)
+                            * float(configured_scale)
+                            + 1e-9
+                        )
+                    )
+                if not same_f5_profile:
                     safe = False
                     break
                 axis_speed_rows = [row for row in speed_rows if row.get("axis") == axis]

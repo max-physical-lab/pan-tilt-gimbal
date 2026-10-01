@@ -38,6 +38,8 @@ class _FakeMotionPlant:
                 "reference_captured": False,
                 "position_range_degrees": {"minimum": -360.0, "maximum": 360.0},
                 "max_velocity_degrees_per_second": 15.0,
+                "gear_reduction_ratio_motor_rev_per_platform_rev": 6.0 if axis == 1 else 4.0,
+                "motor_subdivision": 16,
                 "f5_speed_command_scale": 0.95,
                 "trace_sequence": 0,
                 "observed_speed_sequence": 0,
@@ -244,7 +246,7 @@ def _make_resumable_source(
     session_id: str,
     qualification_session_id: str,
     seed: int,
-    speed_scale: float = 0.95,
+    speed_scale: float | None = None,
 ) -> None:
     source_dir = archive_root / f"motion-speed-ladder-20261001T000000Z-{session_id}"
     source_dir.mkdir(parents=True)
@@ -313,7 +315,9 @@ def _make_resumable_source(
         )
     (group_dir / "imu.jsonl").write_text('{"gyro_dps":[0,0,0]}\n', encoding="utf-8")
     axis_metrics = {
-        "f5_speed_command_scale": speed_scale,
+        **({} if speed_scale is None else {"f5_speed_command_scale": speed_scale}),
+        "f5_speed_limit_rpm": int(15.0 * (0.95 if speed_scale is None else speed_scale)),
+        "motor_subdivision": 16,
         "f5_command_count": 2,
         "drive_speed_readback_count": 2,
         "drive_readback_peak_velocity_dps": 2.0,
