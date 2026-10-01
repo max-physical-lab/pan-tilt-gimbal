@@ -1179,7 +1179,20 @@ class PlannedMotionRuntime:
             state.tracking_error_degrees = error_degrees
             state.tracking_speed_dps = speed_dps
             self._record_speed_readback_locked(state, speed_rpm, speed_dps, now)
-            if abs(speed_dps) <= POSITION_SETTLE_VELOCITY_EPSILON_DPS:
+            previous_coordinate_counts = (
+                state.encoder_feedback_samples[-1].get("coordinate_counts")
+                if state.encoder_feedback_samples
+                else None
+            )
+            encoder_position_stationary = (
+                isinstance(previous_coordinate_counts, int)
+                and not isinstance(previous_coordinate_counts, bool)
+                and abs(coordinate_counts - previous_coordinate_counts) <= 1
+            )
+            if (
+                abs(speed_dps) <= POSITION_SETTLE_VELOCITY_EPSILON_DPS
+                and encoder_position_stationary
+            ):
                 state.stationary_feedback_samples += 1
             else:
                 state.stationary_feedback_samples = 0

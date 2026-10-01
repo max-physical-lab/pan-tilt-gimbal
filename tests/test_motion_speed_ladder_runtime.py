@@ -24,18 +24,15 @@ from gimbalctl.motion_speed_ladder_runtime import (  # noqa: E402
 
 
 @pytest.mark.parametrize(
-    ("cap_dps", "expected_scale", "expected_field"),
-    [(15.0, 0.8, 8), (30.0, 0.95, 19), (60.0, 0.975, 39)],
+    ("cap_dps", "expected_tilt_field"),
+    [(15.0, 10), (30.0, 20), (60.0, 40), (120.0, 80)],
 )
-def test_tilt_f5_scale_uses_empirical_readback_headroom(
+def test_speed_ladder_does_not_derate_requested_cap(
     cap_dps: float,
-    expected_scale: float,
-    expected_field: int,
+    expected_tilt_field: int,
 ) -> None:
-    scale = motion_speed_ladder_f5_command_scale(2, cap_dps, 16)
-
-    assert scale == pytest.approx(expected_scale)
-    assert int(cap_dps * 4 / 6 * scale) == expected_field
+    assert motion_speed_ladder_f5_command_scale(2, cap_dps, 16) == 1.0
+    assert int(cap_dps * 4 / 6) == expected_tilt_field
     assert motion_speed_ladder_f5_command_scale(1, cap_dps, 16) == 1.0
 
 
@@ -1137,6 +1134,7 @@ def test_move_fails_fast_when_encoder_is_stationary_outside_operational_toleranc
                     "state": "settling",
                     "reference_captured": True,
                     "encoder_feedback_sequence": sequence,
+                    "stationary_feedback_samples": sequence,
                     "feedback_age_seconds": 0.01,
                     "tracking_error_degrees": 0.3,
                     "tracking_speed_degrees_per_second": 0.0,
@@ -1161,6 +1159,52 @@ def test_move_fails_fast_when_encoder_is_stationary_outside_operational_toleranc
             timeout_seconds=10.0,
         )
     assert time.monotonic() - started < 2.0
+
+
+def test_move_does_not_call_zero_speed_stationary_while_encoder_keeps_moving(
+    tmp_path: Path,
+) -> None:
+    evidence_root = tmp_path / "observer-captures"
+    evidence_root.mkdir()
+    runtime = _FakeMotionPlant(evidence_root).runtime(tmp_path / "experiments")
+    sequence = 0
+
+    def snapshot() -> dict:
+        nonlocal sequence
+        sequence += 1
+        return {
+            "axes": {
+                "1": {
+                    "state": "settling",
+                    "reference_captured": True,
+                    "encoder_feedback_sequence": sequence,
+                    "stationary_feedback_samples": 0,
+                    "feedback_age_seconds": 0.01,
+                    "tracking_error_degrees": 15.1,
+                    "tracking_speed_degrees_per_second": 0.0,
+                    "trajectory_remaining_seconds": 0.0,
+                    "planned_velocity_degrees_per_second": 0.0,
+                    "planned_acceleration_degrees_per_second_squared": 0.0,
+                    "planned_jerk_degrees_per_second_cubed": 0.0,
+                },
+            },
+        }
+
+    runtime.motion_snapshot = snapshot  # type: ignore[method-assign]
+    runtime._collect_traces = lambda *_args, **_kwargs: []  # type: ignore[method-assign]
+    runtime._check_runtime_interlocks = lambda: None  # type: ignore[method-assign]
+
+    with pytest.raises(SweepRuntimeError, match="did not reach encoder-settled state") as exc_info:
+        runtime._wait_for_settled(
+            (1,),
+            command_sink=None,  # type: ignore[arg-type]
+            speed_sink=None,  # type: ignore[arg-type]
+            encoder_sink=None,  # type: ignore[arg-type]
+            wall_origin=datetime.now(timezone.utc),
+            monotonic_origin=time.monotonic(),
+            timeout_seconds=0.05,
+        )
+    assert "encoder stopped outside" not in str(exc_info.value)
 
 
 def test_can_disable_retries_only_while_drive_reports_motion(tmp_path: Path) -> None:

@@ -529,16 +529,25 @@ def test_stationary_out_of_tolerance_axis_can_release_reference_after_stop() -> 
     for index in range(3):
         state = runtime.update_feedback(
             1,
+            coordinate_counts=target_counts + 100 - index * 10,
+            speed_rpm=0,
+            now=now + 0.05 * (index + 1),
+        )
+        assert state["stationary_feedback_samples"] == 0
+
+    for index in range(4):
+        state = runtime.update_feedback(
+            1,
             coordinate_counts=target_counts + 70,
             speed_rpm=0,
-            now=now + 0.1 * (index + 1),
+            now=now + 0.2 + 0.1 * (index + 1),
         )
 
     assert state["state"] == "settling"
     assert state["position_accuracy_within_tolerance"] is False
     assert state["tracking_speed_degrees_per_second"] == 0.0
     assert state["stationary_feedback_samples"] == 3
-    released = runtime.release_reference(1, now=now + 0.31)
+    released = runtime.release_reference(1, now=now + 0.61)
     assert released["released"] is True
     assert released["mode"] == "speed"
 
@@ -617,7 +626,7 @@ def test_coordinated_waypoint_runtime_stops_at_end_and_requires_both_encoder_set
     assert last_setpoints[2].velocity_dps == 0.0
     assert runtime.snapshot()["coordinated_path"]["state"] == "awaiting_encoder_settle"
 
-    for index in range(3):
+    for index in range(4):
         for node_id in (1, 2):
             runtime.update_feedback(
                 node_id,
@@ -667,7 +676,7 @@ def test_single_axis_waypoint_path_does_not_write_or_count_static_axis() -> None
     assert runtime.snapshot()["axes"]["2"]["due_tick_count"] == 0
     assert runtime.axes_awaiting_feedback() == [1, 2]
 
-    for index in range(3):
+    for index in range(4):
         runtime.update_feedback(
             1,
             coordinate_counts=last_pan_setpoint.target_coordinate_counts,
@@ -759,7 +768,7 @@ def test_cancelled_waypoint_path_stays_nonterminal_until_both_axes_settle() -> N
     assert set(final_setpoints) == {1, 2}
     assert runtime.snapshot()["coordinated_path"]["state"] == "awaiting_encoder_settle"
 
-    for index in range(3):
+    for index in range(4):
         for node_id in (1, 2):
             runtime.update_feedback(
                 node_id,

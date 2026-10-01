@@ -58,38 +58,29 @@ def motion_speed_ladder_f5_command_scale(
     velocity_cap_dps: float,
     motor_subdivision: int,
 ) -> float:
-    """Leave empirical RPM headroom on Tilt, then verify the real drive speed.
+    """Command the requested speed cap without silently derating the ladder.
 
-    The 15 dps rung used a 9 RPM F5 field but the 0x32 readback held at 11 RPM
-    (16.5 platform dps) for about a second. Leave two RPM below the nominal
-    field at this rung. Higher rungs leave one RPM below nominal because one
-    Tilt RPM readback step is 1.5 platform dps. The live readback remains the
-    authority for both cap attainment and overspeed safety.
+    The measured drive speed remains the authority for attainment and safety.
+    In particular, applying extra RPM headroom to Tilt made the experiment
+    mathematically unable to reach its requested cap at several rungs.
     """
 
-    if axis == 1:
-        return EXPERIMENT_F5_SPEED_COMMAND_SCALE
-    if axis != 2:
+    if axis not in (1, 2):
         raise ValueError("axis must be 1 (Pan) or 2 (Tilt)")
+    if (
+        isinstance(velocity_cap_dps, bool)
+        or not isinstance(velocity_cap_dps, (int, float))
+        or not math.isfinite(float(velocity_cap_dps))
+        or float(velocity_cap_dps) <= 0.0
+    ):
+        raise ValueError("velocity_cap_dps must be finite and positive")
     if (
         isinstance(motor_subdivision, bool)
         or not isinstance(motor_subdivision, int)
         or not 1 <= motor_subdivision <= 256
     ):
         raise ValueError("motor_subdivision must be an integer from 1 to 256")
-    nominal_field = (
-        velocity_cap_dps
-        * TILT_GEAR_REDUCTION_RATIO
-        * motor_subdivision
-        / (6.0 * F5_SPEED_PARAMETER_BASE_SUBDIVISION)
-    )
-    if not math.isfinite(nominal_field) or nominal_field <= 0.0:
-        raise ValueError("Tilt F5 speed field must be finite and positive")
-    rpm_headroom = 2 if velocity_cap_dps <= 15.0 else 1
-    safe_integer_field = math.floor(nominal_field + 1e-9) - rpm_headroom
-    if safe_integer_field < 1:
-        return EXPERIMENT_F5_SPEED_COMMAND_SCALE
-    return safe_integer_field / nominal_field
+    return EXPERIMENT_F5_SPEED_COMMAND_SCALE
 UPDATE_RATE_CANDIDATES_HZ = (100, 200, 500)
 SINGLE_POINT_TARGET_COUNT = 10
 CONTINUOUS_WAYPOINT_COUNT = 12
@@ -2261,6 +2252,7 @@ class MotionSpeedLadderRuntime:
                 error = state.get("tracking_error_degrees")
                 speed = state.get("tracking_speed_degrees_per_second")
                 age = state.get("feedback_age_seconds")
+                stationary_feedback_samples = state.get("stationary_feedback_samples")
                 stationary_with_large_error = (
                     state.get("state") == "settling"
                     and isinstance(sequence, int)
@@ -2273,6 +2265,9 @@ class MotionSpeedLadderRuntime:
                     and not isinstance(speed, bool)
                     and math.isfinite(float(speed))
                     and abs(float(speed)) <= 0.01
+                    and isinstance(stationary_feedback_samples, int)
+                    and not isinstance(stationary_feedback_samples, bool)
+                    and stationary_feedback_samples > 0
                     and isinstance(age, (int, float))
                     and not isinstance(age, bool)
                     and math.isfinite(float(age))
