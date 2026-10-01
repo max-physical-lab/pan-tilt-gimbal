@@ -40,7 +40,7 @@ class _FakeMotionPlant:
                 "max_velocity_degrees_per_second": 15.0,
                 "gear_reduction_ratio_motor_rev_per_platform_rev": 6.0 if axis == 1 else 4.0,
                 "motor_subdivision": 16,
-                "f5_speed_command_scale": 1.0,
+                "f5_speed_command_scale": 0.97,
                 "trace_sequence": 0,
                 "observed_speed_sequence": 0,
                 "encoder_feedback_sequence": 0,
@@ -316,7 +316,7 @@ def _make_resumable_source(
     (group_dir / "imu.jsonl").write_text('{"gyro_dps":[0,0,0]}\n', encoding="utf-8")
     axis_metrics = {
         **({} if speed_scale is None else {"f5_speed_command_scale": speed_scale}),
-        "f5_speed_limit_rpm": int(15.0 * (1.0 if speed_scale is None else speed_scale)),
+        "f5_speed_limit_rpm": int(15.0 * (0.97 if speed_scale is None else speed_scale)),
         "motor_subdivision": 16,
         "f5_command_count": 2,
         "drive_speed_readback_count": 2,
@@ -451,7 +451,7 @@ def test_ladder_session_runs_fully_offline_and_seals_manifest(tmp_path: Path) ->
         and row.get("details", {}).get("group_id") in expected_group_order
     ]
     assert started_group_ids == expected_group_order
-    assert plan["f5_speed_command_scale_by_axis"] == {"1": 1.0, "2": 1.0}
+    assert plan["f5_speed_command_scale_by_axis"] == {"1": 0.97, "2": 0.97}
     assert len(plan["targets_by_axis"]["1"]) == 10
     assert len(plan["continuous_waypoints_by_axis"]["2"]) == 13
     assert (runtime.find_session_dir(status["session_id"]) / "groups" / "dual-axis-960dps" / "imu.jsonl").is_file()

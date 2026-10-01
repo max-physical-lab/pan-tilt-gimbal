@@ -39,11 +39,11 @@ POSITION_KEEPALIVE_SECONDS = 0.5
 POSITION_F5_ACCELERATION = 2
 MAX_CONFIGURABLE_POSITION_SPEED_DPS = 960.0
 F5_SPEED_PARAMETER_BASE_SUBDIVISION = 16
-# F5's integer RPM field exactly represents the configured speed caps at the
-# supported 16-subdivision profile. Do not apply an extra derating factor:
-# flooring 95% of the requested cap made the drive unable to reach its target.
-PAN_F5_SPEED_COMMAND_SCALE = 1.0
-TILT_F5_SPEED_COMMAND_SCALE = 1.0
+# On this gimbal, an F5 limit at the nominal RPM can read back one RPM high
+# under motion (observed 15 commanded -> 16 read back). Bias the integer F5
+# field down by one representable step; live 0x32 readback remains authoritative.
+PAN_F5_SPEED_COMMAND_SCALE = 0.97
+TILT_F5_SPEED_COMMAND_SCALE = 0.97
 POSITION_STOP_SPEED_EPSILON_DPS = 0.05
 POSITION_SETTLE_VELOCITY_EPSILON_DPS = 0.01
 POSITION_SETTLE_ACCELERATION_EPSILON_DPS2 = 0.05
