@@ -38,7 +38,7 @@ class _FakeMotionPlant:
                 "reference_captured": False,
                 "position_range_degrees": {"minimum": -360.0, "maximum": 360.0},
                 "max_velocity_degrees_per_second": 15.0,
-                "f5_speed_command_scale": 0.95 if axis == 1 else 0.35,
+                "f5_speed_command_scale": 0.95 if axis == 1 else 0.30,
                 "trace_sequence": 0,
                 "observed_speed_sequence": 0,
                 "encoder_feedback_sequence": 0,
@@ -431,7 +431,7 @@ def test_ladder_session_runs_fully_offline_and_seals_manifest(tmp_path: Path) ->
         and row.get("details", {}).get("group_id") in expected_group_order
     ]
     assert started_group_ids == expected_group_order
-    assert plan["f5_speed_command_scale_by_axis"] == {"1": 0.95, "2": 0.35}
+    assert plan["f5_speed_command_scale_by_axis"] == {"1": 0.95, "2": 0.30}
     assert len(plan["targets_by_axis"]["1"]) == 10
     assert len(plan["continuous_waypoints_by_axis"]["2"]) == 13
     assert (runtime.find_session_dir(status["session_id"]) / "groups" / "dual-axis-960dps" / "imu.jsonl").is_file()
