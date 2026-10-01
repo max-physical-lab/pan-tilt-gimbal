@@ -116,6 +116,12 @@ CAN_DISABLE_RETRY_INTERVAL_SECONDS = 0.1
 STOP_FEEDBACK_MAX_AGE_SECONDS = 0.5
 STOP_FEEDBACK_REQUIRED_SAMPLES = 3
 STOPPED_RESIDUAL_REQUIRED_SAMPLES = 8
+ENDPOINT_SETTLE_FEEDBACK_GRACE_SECONDS = 1.0
+# Once a planned path has ended, this much fresh encoder error is evidence of
+# a gross control divergence. The 480 dps incident first reported 20.76 degrees
+# of error while the drive read zero speed; waiting for the normal settle timeout
+# let that error grow for another 95 seconds.
+ENDPOINT_TRACKING_HARD_FAULT_THRESHOLD_DEGREES = 10.0
 # Leave a small margin inside the experiment's already-bounded soft range.
 CAP_CANARY_EDGE_MARGIN_DEGREES = 2.0
 CAP_CANARY_PROFILE = "bounded-full-range-sweep-v2"
@@ -2350,6 +2356,7 @@ class MotionSpeedLadderRuntime:
         expected_axes = tuple(axes)
         stationary_residual_counts = {axis: 0 for axis in expected_axes}
         last_feedback_sequence: dict[int, int] = {}
+        settling_since: dict[int, float] = {}
         while time.monotonic() < deadline:
             now = time.monotonic()
             if now >= next_health_check:
@@ -2383,6 +2390,11 @@ class MotionSpeedLadderRuntime:
             states = {
                 axis: state["state"] for axis, state in axis_snapshots.items()
             }
+            for axis, state in axis_snapshots.items():
+                if state.get("state") == "settling":
+                    settling_since.setdefault(axis, now)
+                else:
+                    settling_since.pop(axis, None)
             if any(state == "fault" for state in states.values()):
                 faults = {
                     axis: {
@@ -2393,6 +2405,95 @@ class MotionSpeedLadderRuntime:
                     if snapshot["axes"][str(axis)].get("state") == "fault"
                 }
                 raise SweepRuntimeError(f"planned move ended with a motion fault: {faults}")
+            endpoint_feedback_faults: dict[int, dict[str, Any]] = {}
+            for axis, state in axis_snapshots.items():
+                age = state.get("feedback_age_seconds")
+                age_is_fresh = (
+                    isinstance(age, (int, float))
+                    and not isinstance(age, bool)
+                    and math.isfinite(float(age))
+                    and 0.0 <= float(age) <= STOP_FEEDBACK_MAX_AGE_SECONDS
+                )
+                error = state.get("tracking_error_degrees")
+                if (
+                    state.get("state") == "settling"
+                    and isinstance(state.get("encoder_feedback_sequence"), int)
+                    and not isinstance(state.get("encoder_feedback_sequence"), bool)
+                    and isinstance(error, (int, float))
+                    and not isinstance(error, bool)
+                    and math.isfinite(float(error))
+                    and abs(float(error)) > ENDPOINT_TRACKING_HARD_FAULT_THRESHOLD_DEGREES
+                    and age_is_fresh
+                ):
+                    endpoint_feedback_faults[axis] = {
+                        "reason": "gross_tracking_error",
+                        "tracking_error_degrees": float(error),
+                        "tracking_speed_degrees_per_second": state.get(
+                            "tracking_speed_degrees_per_second"
+                        ),
+                        "feedback_age_seconds": float(age),
+                        "encoder_feedback_sequence": state["encoder_feedback_sequence"],
+                        "target_degrees": state.get("target_degrees"),
+                    }
+                    continue
+                if (
+                    state.get("state") == "settling"
+                    and now - settling_since.get(axis, now)
+                    >= ENDPOINT_SETTLE_FEEDBACK_GRACE_SECONDS
+                    and not age_is_fresh
+                ):
+                    endpoint_feedback_faults[axis] = {
+                        "reason": "stale_encoder_feedback",
+                        "tracking_error_degrees": error,
+                        "feedback_age_seconds": age,
+                        "feedback_grace_seconds": ENDPOINT_SETTLE_FEEDBACK_GRACE_SECONDS,
+                        "encoder_feedback_sequence": state.get("encoder_feedback_sequence"),
+                        "target_degrees": state.get("target_degrees"),
+                    }
+            if endpoint_feedback_faults:
+                try:
+                    emergency = self.emergency_stop(self._session_id or "")
+                except Exception as exc:  # noqa: BLE001
+                    emergency = {
+                        "all_axes_stopped": False,
+                        "error": f"{type(exc).__name__}: {exc}",
+                    }
+                stop_confirmed = emergency.get("all_axes_stopped") is True
+                details = {
+                    "threshold_degrees": ENDPOINT_TRACKING_HARD_FAULT_THRESHOLD_DEGREES,
+                    "axes": endpoint_feedback_faults,
+                    "emergency_stop": emergency,
+                    "stop_confirmed": stop_confirmed,
+                }
+                self._append_event("endpoint_feedback_safety_stop", details)
+                if not stop_confirmed:
+                    with self._lock:
+                        self._control_owner_retained = True
+                gross_errors = {
+                    axis: fault
+                    for axis, fault in endpoint_feedback_faults.items()
+                    if fault["reason"] == "gross_tracking_error"
+                }
+                if gross_errors:
+                    worst_axis, worst_error = max(
+                        gross_errors.items(),
+                        key=lambda item: abs(item[1]["tracking_error_degrees"]),
+                    )
+                    failure = (
+                        f"fresh encoder endpoint error on axis {worst_axis} exceeded "
+                        f"{ENDPOINT_TRACKING_HARD_FAULT_THRESHOLD_DEGREES:g} degrees "
+                        f"({worst_error['tracking_error_degrees']:.3f})"
+                    )
+                else:
+                    stale_axis, stale_error = next(iter(endpoint_feedback_faults.items()))
+                    failure = (
+                        f"encoder feedback on axis {stale_axis} remained stale for "
+                        f"{stale_error['feedback_grace_seconds']:g} seconds after "
+                        "planned motion ended"
+                    )
+                raise SweepRuntimeError(
+                    f"{failure}; emergency stop confirmed={stop_confirmed}"
+                )
             stopped_residuals: dict[int, float] = {}
             for axis, state in axis_snapshots.items():
                 sequence = state.get("encoder_feedback_sequence")
