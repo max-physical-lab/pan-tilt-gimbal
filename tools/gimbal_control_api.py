@@ -952,6 +952,9 @@ class ApiState:
         all_stopped = all(
             result.get("requested_speed_rpm") == 0
             and result.get("verification") == "verified"
+            and isinstance(result.get("speed_readback_rpm"), int)
+            and not isinstance(result.get("speed_readback_rpm"), bool)
+            and result.get("speed_readback_rpm") == 0
             for result in results.values()
         )
         return {
