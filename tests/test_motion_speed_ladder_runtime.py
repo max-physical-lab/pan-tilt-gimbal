@@ -285,6 +285,84 @@ def test_ladder_session_runs_fully_offline_and_seals_manifest(tmp_path: Path) ->
     assert waypoint_start["planner"]["duration_seconds"] == pytest.approx(240.895345)
 
 
+def test_timing_quality_misses_are_recorded_but_do_not_stop_ladder(tmp_path: Path) -> None:
+    evidence_root = tmp_path / "observer-captures"
+    evidence_root.mkdir()
+    plant = _FakeMotionPlant(evidence_root)
+    runtime = plant.runtime(tmp_path / "experiments")
+    original_verdict = runtime._rate_verdict
+
+    def timing_miss(group: dict, rate_hz: int) -> dict:
+        verdict = original_verdict(group, rate_hz)
+        for check in verdict["checks_by_axis"]:
+            check["deadline_misses_at_most_1_percent"] = False
+        verdict["timing_quality_passed"] = False
+        verdict["passed"] = False
+        return verdict
+
+    runtime._rate_verdict = timing_miss  # type: ignore[method-assign]
+    started = runtime.start(seed=4321)
+    runtime._thread.join(timeout=10.0)
+    assert runtime._thread is not None and not runtime._thread.is_alive()
+
+    status = runtime.snapshot()
+    assert status["state"] == "completed"
+    assert status["finished_groups"] == status["planned_groups"] == 18
+    assert status["selected_update_rate_hz"] == 500
+    events = (runtime.find_session_dir(started["session_id"]) / "events.jsonl").read_text()
+    assert events.count('"event": "timing_quality_miss_recorded"') == 18
+
+
+def test_safety_data_gate_still_stops_before_next_rung(tmp_path: Path) -> None:
+    evidence_root = tmp_path / "observer-captures"
+    evidence_root.mkdir()
+    plant = _FakeMotionPlant(evidence_root)
+    runtime = plant.runtime(tmp_path / "experiments")
+    original_verdict = runtime._rate_verdict
+
+    def safety_data_failure(group: dict, rate_hz: int) -> dict:
+        verdict = original_verdict(group, rate_hz)
+        verdict["checks_by_axis"][0]["no_f5_write_errors"] = False
+        verdict["safety_data_passed"] = False
+        verdict["passed"] = False
+        return verdict
+
+    runtime._rate_verdict = safety_data_failure  # type: ignore[method-assign]
+    started = runtime.start(seed=4321)
+    runtime._thread.join(timeout=10.0)
+    assert runtime._thread is not None and not runtime._thread.is_alive()
+
+    status = runtime.snapshot()
+    assert status["state"] == "failed"
+    assert status["finished_groups"] == 1
+    assert "safety/data-integrity gate failed" in (status["error"] or "")
+    events = (runtime.find_session_dir(started["session_id"]) / "events.jsonl").read_text()
+    assert '"event": "safety_data_gate_failed"' in events
+
+
+def test_rate_verdict_separates_timing_quality_from_safety_data() -> None:
+    axis_metrics = {
+        "measured_update_rate_hz": 80.0,
+        "update_interval_ms": {"p95": 18.0},
+        "command_loss_ratio": 0.02,
+        "deadline_miss_ratio": 0.03,
+        "f5_write_error_count": 0,
+        "encoder_settling_readback_count": 3,
+        "encoder_endpoint_error_degrees": 0.1,
+    }
+    group = {"axis": 1, "metrics": {"axes": {"1": axis_metrics, "2": axis_metrics}}}
+
+    timing_miss = MotionSpeedLadderRuntime._rate_verdict(group, 100)
+    assert timing_miss["passed"] is False
+    assert timing_miss["timing_quality_passed"] is False
+    assert timing_miss["safety_data_passed"] is True
+
+    axis_metrics["command_loss_ratio"] = 0.06
+    data_failure = MotionSpeedLadderRuntime._rate_verdict(group, 100)
+    assert data_failure["passed"] is False
+    assert data_failure["safety_data_passed"] is False
+
+
 def test_group_metrics_separate_speed_read_errors_from_valid_samples(tmp_path: Path) -> None:
     evidence_root = tmp_path / "observer-captures"
     evidence_root.mkdir()

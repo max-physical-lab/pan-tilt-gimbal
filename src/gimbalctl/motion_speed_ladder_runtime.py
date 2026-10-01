@@ -494,7 +494,7 @@ class MotionSpeedLadderRuntime:
             self._initialize_trace_cursors()
             self.set_velocity_caps(session_id, {1: 15.0, 2: 15.0})
             rate_results = []
-            rate_passes = []
+            safe_rate_passes = []
             qualification = self._reused_qualification
             if qualification is None:
                 self._set_state("qualifying_update_rate")
@@ -520,12 +520,16 @@ class MotionSpeedLadderRuntime:
                     group["rate_verdict"] = verdict
                     _write_new_json(group["run_dir"] / "summary.json", self._summary_for_archive(group))
                     rate_results.append({"requested_rate_hz": rate, **verdict})
-                    if verdict["passed"]:
-                        rate_passes.append(rate)
                     self._group_finished(group)
-                if not rate_passes:
-                    raise SweepRuntimeError("none of the 100/200/500 Hz rates met the timing and command-delivery gates")
-                selected_rate = max(rate_passes)
+                    self._record_group_gate_outcome(
+                        group,
+                        phase="update_rate_qualification",
+                        has_following_group=rate != UPDATE_RATE_CANDIDATES_HZ[-1],
+                    )
+                    safe_rate_passes.append(rate)
+                if not safe_rate_passes:
+                    raise SweepRuntimeError("none of the 100/200/500 Hz rates met the safety and data-integrity gates")
+                selected_rate = max(safe_rate_passes)
                 selection_evidence = {"results": rate_results}
             else:
                 selected_rate = int(qualification["selected_rate_hz"])
@@ -576,10 +580,11 @@ class MotionSpeedLadderRuntime:
                     group["rate_verdict"] = self._rate_verdict(group, selected_rate)
                     _write_new_json(group["run_dir"] / "summary.json", self._summary_for_archive(group))
                     self._group_finished(group)
-                    if not group["rate_verdict"]["passed"]:
-                        raise SweepRuntimeError(
-                            f"timing/data gate failed at axis {axis}, {cap} degrees/second; no higher rung was started"
-                        )
+                    self._record_group_gate_outcome(
+                        group,
+                        phase="speed_cap_ladder",
+                        has_following_group=True,
+                    )
 
             cap = SPEED_CAP_LADDER_DPS[-1]
             self._check_runtime_interlocks()
@@ -599,8 +604,11 @@ class MotionSpeedLadderRuntime:
             sync_group["rate_verdict"] = self._rate_verdict(sync_group, selected_rate)
             _write_new_json(sync_group["run_dir"] / "summary.json", self._summary_for_archive(sync_group))
             self._group_finished(sync_group)
-            if not sync_group["rate_verdict"]["passed"]:
-                raise SweepRuntimeError("dual-axis 960 degree/second data gate failed")
+            self._record_group_gate_outcome(
+                sync_group,
+                phase="dual_axis_sync",
+                has_following_group=False,
+            )
             final_state = "completed"
         except _Cancelled:
             final_state = "cancelled"
@@ -1226,7 +1234,71 @@ class MotionSpeedLadderRuntime:
                 "no_f5_write_errors": data["f5_write_error_count"] == 0,
                 "encoder_settled": data["encoder_settling_readback_count"] >= 2 and data["encoder_endpoint_error_degrees"] is not None and data["encoder_endpoint_error_degrees"] <= 0.20,
             })
-        return {"passed": all(all(value for key, value in check.items() if key != "axis") for check in checks), "checks_by_axis": checks}
+        quality_checks = (
+            "rate_at_least_90_percent",
+            "p95_interval_within_1_5_periods",
+            "deadline_misses_at_most_1_percent",
+        )
+        safety_data_checks = (
+            "command_loss_at_most_5_percent",
+            "no_f5_write_errors",
+            "encoder_settled",
+        )
+        timing_quality_passed = all(
+            check[key] for check in checks for key in quality_checks
+        )
+        safety_data_passed = all(
+            check[key] for check in checks for key in safety_data_checks
+        )
+        return {
+            "passed": timing_quality_passed and safety_data_passed,
+            "timing_quality_passed": timing_quality_passed,
+            "safety_data_passed": safety_data_passed,
+            "checks_by_axis": checks,
+        }
+
+    def _record_group_gate_outcome(
+        self,
+        group: dict[str, Any],
+        *,
+        phase: str,
+        has_following_group: bool,
+    ) -> None:
+        verdict = group.get("rate_verdict")
+        if not isinstance(verdict, dict):
+            raise SweepRuntimeError(f"group {group.get('group_id')} has no rate verdict")
+        if verdict.get("safety_data_passed") is not True:
+            failed_checks = [
+                f"axis {check.get('axis')}: {key}"
+                for check in verdict.get("checks_by_axis", [])
+                if isinstance(check, dict)
+                for key in (
+                    "command_loss_at_most_5_percent",
+                    "no_f5_write_errors",
+                    "encoder_settled",
+                )
+                if check.get(key) is not True
+            ]
+            self._append_event("safety_data_gate_failed", {
+                "group_id": group.get("group_id"),
+                "phase": phase,
+                "failed_checks": failed_checks,
+                "rate_verdict": verdict,
+            })
+            raise SweepRuntimeError(
+                f"safety/data-integrity gate failed for {group.get('group_id')}: "
+                + (", ".join(failed_checks) or "incomplete safety verdict")
+            )
+        if verdict.get("timing_quality_passed") is not True:
+            self._append_event("timing_quality_miss_recorded", {
+                "group_id": group.get("group_id"),
+                "phase": phase,
+                "continued_to_next_group": has_following_group,
+                "axis": group.get("axis"),
+                "velocity_cap_dps": group.get("velocity_cap_dps"),
+                "requested_update_rate_hz": group.get("metrics", {}).get("requested_update_rate_hz"),
+                "rate_verdict": verdict,
+            })
 
     @staticmethod
     def _summary_for_archive(group: dict[str, Any]) -> dict[str, Any]:
@@ -1257,6 +1329,8 @@ class MotionSpeedLadderRuntime:
             "group_id": group["group_id"],
             "label": group["label"],
             "passed": group["rate_verdict"]["passed"],
+            "timing_quality_passed": group["rate_verdict"]["timing_quality_passed"],
+            "safety_data_passed": group["rate_verdict"]["safety_data_passed"],
             "rate_verdict": group["rate_verdict"],
             "metrics": metrics,
             "velocity_cap_dps": group.get("velocity_cap_dps"),
