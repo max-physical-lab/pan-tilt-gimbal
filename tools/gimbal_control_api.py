@@ -1135,6 +1135,7 @@ class ApiState:
                     minimum_angle_deg=minimum_angle_deg,
                     maximum_angle_deg=maximum_angle_deg,
                 )
+                result["measured_speed_rpm"] = int(speed.rpm)
                 self._claim_speed(node_id)
                 self._set_speed_lease(node_id, 0)
             finally:

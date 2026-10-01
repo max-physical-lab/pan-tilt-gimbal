@@ -37,6 +37,7 @@ SINGLE_POINT_TARGET_COUNT = 10
 CONTINUOUS_WAYPOINT_COUNT = 12
 MIN_FREE_BYTES = 1_073_741_824
 MOTION_SETTLE_TIMEOUT_SECONDS = 90.0
+REFERENCE_HANDOFF_SETTLE_TIMEOUT_SECONDS = 10.0
 MOTION_SETTLE_TIMEOUT_MARGIN_SECONDS = 60.0
 UPDATE_RATE_BENCHMARK_EXCURSION_DEGREES = 3.0
 RESEARCH_EXCURSION_DEGREES = {1: 60.0, 2: 180.0}
@@ -903,6 +904,9 @@ class MotionSpeedLadderRuntime:
                     "reference_captured": motion.get("reference_captured"),
                     "reference_coordinate_counts": motion.get("reference_coordinate_counts"),
                     "position_range_degrees": motion.get("position_range_degrees"),
+                    "state": motion.get("state"),
+                    "measured_speed_rpm": motion.get("measured_speed_rpm"),
+                    "tracking_speed_degrees_per_second": motion.get("tracking_speed_degrees_per_second"),
                 }
                 if isinstance(result, dict) and result.get("error"):
                     capture_results[str(node_id)]["error"] = result["error"]
@@ -910,7 +914,7 @@ class MotionSpeedLadderRuntime:
                     break
                 captured_motion[node_id] = motion
         references_captured = len(captured_motion) == 2 and len(capture_results) == 2
-        self._append_event("holding_torque_restored_for_group", {
+        self._append_event("holding_torque_restore_started_for_group", {
             "group_id": group_id,
             "axes_enabled": enable_results,
             "references": capture_results,
@@ -920,8 +924,121 @@ class MotionSpeedLadderRuntime:
             raise SweepRuntimeError(f"motor CAN enable was not confirmed before {group_id}: {enable_results}")
         if not references_captured:
             raise SweepRuntimeError(f"position references were not recaptured before {group_id}: {capture_results}")
+        settled_axes = self._wait_for_group_references_ready(
+            session_id,
+            group_id=group_id,
+            initial_states={
+                axis: {
+                    "state": result.get("state"),
+                    "measured_speed_rpm": result.get("measured_speed_rpm"),
+                    "tracking_speed_degrees_per_second": result.get(
+                        "tracking_speed_degrees_per_second"
+                    ),
+                }
+                for axis, result in capture_results.items()
+            },
+        )
+        for node_id in (1, 2):
+            captured_motion[node_id]["state"] = settled_axes[str(node_id)]["state"]
+        self._append_event("holding_torque_restored_for_group", {
+            "group_id": group_id,
+            "axes_enabled": enable_results,
+            "references": capture_results,
+            "settled_axes": {
+                str(node_id): {
+                    "state": settled_axes[str(node_id)].get("state"),
+                    "tracking_speed_degrees_per_second": settled_axes[str(node_id)].get(
+                        "tracking_speed_degrees_per_second"
+                    ),
+                    "tracking_error_degrees": settled_axes[str(node_id)].get(
+                        "tracking_error_degrees"
+                    ),
+                }
+                for node_id in (1, 2)
+            },
+            "confirmed": True,
+        })
         self._initialize_trace_cursors()
         return captured_motion
+
+    def _wait_for_group_references_ready(
+        self,
+        session_id: str,
+        *,
+        group_id: str,
+        initial_states: dict[str, dict[str, Any]],
+    ) -> dict[str, dict[str, Any]]:
+        """Wait for low-speed capture handoffs to finish their planner stop."""
+
+        started = time.monotonic()
+        deadline = started + REFERENCE_HANDOFF_SETTLE_TIMEOUT_SECONDS
+        next_health_check = started
+        latest_axes: dict[str, dict[str, Any]] = {}
+        while True:
+            if self._cancel.is_set():
+                raise _Cancelled()
+            now = time.monotonic()
+            if now >= next_health_check:
+                health = self.monitor(session_id)
+                if not isinstance(health, dict) or health.get("ready") is not True:
+                    self._append_event("group_reference_wait_interlock_failed", {
+                        "group_id": group_id,
+                        "health": health,
+                    })
+                    raise SweepRuntimeError(
+                        f"environmental interlock failed while settling references for {group_id}: {health}"
+                    )
+                next_health_check = now + HEALTH_MONITOR_INTERVAL_SECONDS
+
+            snapshot = self.motion_snapshot()
+            axes = snapshot.get("axes") if isinstance(snapshot, dict) else None
+            if not isinstance(axes, dict):
+                raise SweepRuntimeError(
+                    f"motion snapshot is unavailable while settling references for {group_id}"
+                )
+            latest_axes = {
+                str(node_id): axes.get(str(node_id), {})
+                for node_id in (1, 2)
+            }
+            for node_id, state in latest_axes.items():
+                if not isinstance(state, dict) or state.get("reference_captured") is not True:
+                    raise SweepRuntimeError(
+                        f"axis {node_id} lost its position reference while preparing {group_id}: {state}"
+                    )
+                if state.get("state") == "fault":
+                    raise SweepRuntimeError(
+                        f"axis {node_id} faulted while preparing {group_id}: {state}"
+                    )
+            if all(state.get("state") in {"ready", "settled"} for state in latest_axes.values()):
+                final_states = {
+                    axis: {
+                        "state": state.get("state"),
+                        "tracking_speed_degrees_per_second": state.get(
+                            "tracking_speed_degrees_per_second"
+                        ),
+                        "tracking_error_degrees": state.get("tracking_error_degrees"),
+                        "reference_coordinate_counts": state.get("reference_coordinate_counts"),
+                    }
+                    for axis, state in latest_axes.items()
+                }
+                self._append_event("group_references_ready", {
+                    "group_id": group_id,
+                    "initial_axes": initial_states,
+                    "final_axes": final_states,
+                    "settle_wait_seconds": round(time.monotonic() - started, 6),
+                })
+                return latest_axes
+            if now >= deadline:
+                self._append_event("group_reference_wait_timed_out", {
+                    "group_id": group_id,
+                    "initial_axes": initial_states,
+                    "latest_axes": latest_axes,
+                    "timeout_seconds": REFERENCE_HANDOFF_SETTLE_TIMEOUT_SECONDS,
+                })
+                raise SweepRuntimeError(
+                    f"position references did not settle before {group_id}: {latest_axes}"
+                )
+            self._cancel.wait(min(MOTION_STATUS_POLL_INTERVAL_SECONDS, max(0.0, deadline - now)))
 
     def _check_runtime_interlocks(self) -> None:
         session_id = self._session_id
