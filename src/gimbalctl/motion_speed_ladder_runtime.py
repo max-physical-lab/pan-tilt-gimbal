@@ -502,13 +502,15 @@ class MotionSpeedLadderRuntime:
             if (
                 isinstance(verdict, dict)
                 and axes_are_valid
-                and recomputed_verdict.get("safety_data_passed") is True
+                and recomputed_verdict.get("passed") is True
             ):
                 qualified_rates.append(rate)
                 summary_digests[str(rate)] = actual_digest
 
         if not qualified_rates:
-            raise SweepRuntimeError("qualification archive contains no checksummed rate with complete safe motion data")
+            raise SweepRuntimeError(
+                "qualification archive contains no checksummed rate that passed timing and safety/data gates"
+            )
         return {
             "source_session_id": canonical_id,
             "source_manifest_sha256": manifest_digest,
@@ -1139,7 +1141,8 @@ class MotionSpeedLadderRuntime:
                         phase="update_rate_qualification",
                         has_following_group=rate != UPDATE_RATE_CANDIDATES_HZ[-1],
                     )
-                    safe_rate_passes.append(rate)
+                    if verdict.get("passed") is True:
+                        safe_rate_passes.append(rate)
                     if rate != UPDATE_RATE_CANDIDATES_HZ[-1]:
                         next_rate = UPDATE_RATE_CANDIDATES_HZ[UPDATE_RATE_CANDIDATES_HZ.index(rate) + 1]
                         next_group_id = f"update-rate-{next_rate}hz"
@@ -1152,7 +1155,9 @@ class MotionSpeedLadderRuntime:
                     )
                     references_captured = False
                 if not safe_rate_passes:
-                    raise SweepRuntimeError("none of the 100/200/500 Hz rates met the safety and data-integrity gates")
+                    raise SweepRuntimeError(
+                        "none of the 100/200/500 Hz rates met the timing and safety/data-integrity gates"
+                    )
                 selected_rate = max(safe_rate_passes)
                 selection_evidence = {"results": rate_results}
             else:

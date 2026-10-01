@@ -480,7 +480,7 @@ def test_ladder_session_runs_fully_offline_and_seals_manifest(tmp_path: Path) ->
     assert waypoint_start["planner"]["duration_seconds"] == pytest.approx(240.895345)
 
 
-def test_timing_quality_misses_are_recorded_but_do_not_stop_ladder(tmp_path: Path) -> None:
+def test_timing_quality_misses_do_not_qualify_a_rate_or_start_ladder(tmp_path: Path) -> None:
     evidence_root = tmp_path / "observer-captures"
     evidence_root.mkdir()
     plant = _FakeMotionPlant(evidence_root)
@@ -502,11 +502,14 @@ def test_timing_quality_misses_are_recorded_but_do_not_stop_ladder(tmp_path: Pat
     assert runtime._thread is not None and not runtime._thread.is_alive()
 
     status = runtime.snapshot()
-    assert status["state"] == "completed"
-    assert status["finished_groups"] == status["planned_groups"] == 18
-    assert status["selected_update_rate_hz"] == 500
+    assert status["state"] == "failed"
+    assert status["finished_groups"] == 3
+    assert status["planned_groups"] == 18
+    assert status["selected_update_rate_hz"] is None
+    assert "none of the 100/200/500 Hz rates" in status["error"]
     events = (runtime.find_session_dir(started["session_id"]) / "events.jsonl").read_text()
-    assert events.count('"event": "timing_quality_miss_recorded"') == 18
+    assert events.count('"event": "timing_quality_miss_recorded"') == 3
+    assert '"group_id": "axis-1-15dps"' not in events
 
 
 def test_resume_reuses_only_the_checksummed_safe_prefix_and_continues_ladder(tmp_path: Path) -> None:
@@ -1038,7 +1041,7 @@ def test_motion_fault_uses_verified_emergency_stop_before_releasing_owner(tmp_pa
     assert '"event": "emergency_stop_after_motion_fault"' in events
 
 
-def test_ladder_reuses_highest_safe_checksummed_rate_after_timing_miss(tmp_path: Path) -> None:
+def test_ladder_reuses_highest_fully_qualified_checksummed_rate(tmp_path: Path) -> None:
     evidence_root = tmp_path / "observer-captures"
     evidence_root.mkdir()
     archive_root = tmp_path / "experiments"
@@ -1139,7 +1142,7 @@ def test_ladder_reuses_highest_safe_checksummed_rate_after_timing_miss(tmp_path:
     runtime._finalize_archive(source_dir, "failed", time.monotonic(), "500 Hz qualification fault")
 
     started = runtime.start(seed=20260930, qualification_session_id=source_session_id)
-    assert started["selected_update_rate_hz"] == 200
+    assert started["selected_update_rate_hz"] == 100
     assert started["qualification_session_id"] == source_session_id
     assert started["planned_groups"] == 15
     runtime._thread.join(timeout=10.0)
@@ -1147,13 +1150,13 @@ def test_ladder_reuses_highest_safe_checksummed_rate_after_timing_miss(tmp_path:
 
     status = runtime.snapshot()
     assert status["state"] == "completed"
-    assert status["selected_update_rate_hz"] == 200
+    assert status["selected_update_rate_hz"] == 100
     assert status["finished_groups"] == 15
     assert plant.rate == 100
     manifest = runtime.read_manifest(status["session_id"])
     assert manifest["qualification_session_id"] == source_session_id
     plan = json.loads(runtime.artifact_path(status["session_id"], "plan.json").read_text(encoding="utf-8"))
-    assert plan["reused_qualification"]["qualified_rates_hz"] == [100, 200]
+    assert plan["reused_qualification"]["qualified_rates_hz"] == [100]
     assert not (runtime.find_session_dir(status["session_id"]) / "groups" / "update-rate-500hz").exists()
 
 
