@@ -222,6 +222,40 @@ def test_motor_power_observation_time_starts_after_gpio_read(
     assert api._motion_motor_power_state(now=10.2) == (True, None)
 
 
+def test_speed_ladder_uses_one_rpm_f5_bias_for_tilt() -> None:
+    api = bare_api()
+    api._experiment_session_id = "session"
+    api._experiment_motion_mode = "motion_speed_ladder"
+    calls: list[tuple[int, float, float]] = []
+
+    class _MotionRuntime:
+        @staticmethod
+        def snapshot() -> dict[str, object]:
+            return {
+                "axes": {
+                    "1": {"motor_subdivision": 16},
+                    "2": {"motor_subdivision": 16},
+                },
+            }
+
+        @staticmethod
+        def set_velocity_cap(
+            node_id: int,
+            velocity_cap_dps: float,
+            *,
+            f5_speed_command_scale: float,
+        ) -> dict[str, object]:
+            calls.append((node_id, velocity_cap_dps, f5_speed_command_scale))
+            return {"node_id": node_id, "f5_speed_command_scale": f5_speed_command_scale}
+
+    api.motion_runtime = _MotionRuntime()
+
+    result = api._motion_speed_ladder_set_velocity_caps("session", {1: 15.0, 2: 15.0})
+
+    assert calls == [(1, 15.0, 1.0), (2, 15.0, 0.9)]
+    assert result["axes"]["2"]["f5_speed_command_scale"] == 0.9
+
+
 @pytest.mark.parametrize(
     ("can_enabled", "expected_ready"),
     [(True, True), (False, True), (None, False)],

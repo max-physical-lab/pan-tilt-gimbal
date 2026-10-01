@@ -56,9 +56,9 @@ from gimbalctl.gimbal_sweep_runtime import (  # noqa: E402
 )
 from gimbalctl.motion_speed_ladder_runtime import (  # noqa: E402
     MotionSpeedLadderRuntime,
+    motion_speed_ladder_f5_command_scale,
 )
 from gimbalctl.motion_runtime import (  # noqa: E402
-    EXPERIMENT_F5_SPEED_COMMAND_SCALE,
     POSITION_FEEDBACK_INTERVAL_SECONDS,
     POSITION_KEEPALIVE_SECONDS,
     PlannedMotionRuntime,
@@ -118,6 +118,8 @@ def _next_due_position_speed_axis(
         (node_id for node_id in ordered_axes if node_id > last_selected_axis),
         ordered_axes[0],
     )
+
+
 MOTION_TRACE_STOP_TAIL_SECONDS = 2.5
 MOTION_TRACE_READ_ERROR_BACKOFF_SECONDS = 1.0
 MOTION_TRACE_MAX_SAMPLES = 16384
@@ -858,14 +860,28 @@ class ApiState:
         if set(caps_by_axis) != set(AXES):
             raise ValueError("speed-ladder cap update must specify both axes")
         with self._motor_command_gate:
-            axes = {
-                str(node_id): self.motion_runtime.set_velocity_cap(
+            current_axes = self.motion_runtime.snapshot().get("axes")
+            if not isinstance(current_axes, dict):
+                raise SweepRuntimeError("position-control axis state is unavailable for the speed ladder")
+            axes = {}
+            for node_id in AXES:
+                axis_state = current_axes.get(str(node_id))
+                if not isinstance(axis_state, dict):
+                    raise SweepRuntimeError(f"position-control state for axis {node_id} is unavailable")
+                subdivision = axis_state.get("motor_subdivision")
+                if node_id == 2 and (
+                    isinstance(subdivision, bool) or not isinstance(subdivision, int)
+                ):
+                    raise SweepRuntimeError("Tilt motor subdivision is unavailable for the speed ladder")
+                axes[str(node_id)] = self.motion_runtime.set_velocity_cap(
                     node_id,
                     caps_by_axis[node_id],
-                    f5_speed_command_scale=EXPERIMENT_F5_SPEED_COMMAND_SCALE,
+                    f5_speed_command_scale=motion_speed_ladder_f5_command_scale(
+                        node_id,
+                        caps_by_axis[node_id],
+                        subdivision if isinstance(subdivision, int) else 1,
+                    ),
                 )
-                for node_id in AXES
-            }
         return {"status": "ok", "axes": axes}
 
     def _motion_speed_ladder_set_update_rate(self, session_id: str, update_rate_hz: int) -> dict[str, Any]:

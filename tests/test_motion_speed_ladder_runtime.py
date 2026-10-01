@@ -18,7 +18,24 @@ from gimbalctl.motion_speed_ladder_runtime import (  # noqa: E402
     SPEED_CAP_LADDER_DPS,
     UPDATE_RATE_CANDIDATES_HZ,
     SweepRuntimeError,
+    motion_speed_ladder_f5_command_scale,
 )
+
+
+@pytest.mark.parametrize(
+    ("cap_dps", "expected_scale", "expected_field"),
+    [(15.0, 0.9, 9), (30.0, 0.95, 19), (60.0, 0.975, 39)],
+)
+def test_tilt_f5_scale_accounts_for_one_rpm_readback_bias(
+    cap_dps: float,
+    expected_scale: float,
+    expected_field: int,
+) -> None:
+    scale = motion_speed_ladder_f5_command_scale(2, cap_dps, 16)
+
+    assert scale == pytest.approx(expected_scale)
+    assert int(cap_dps * 4 / 6 * scale) == expected_field
+    assert motion_speed_ladder_f5_command_scale(1, cap_dps, 16) == 1.0
 
 
 class _FakeMotionPlant:
@@ -100,7 +117,11 @@ class _FakeMotionPlant:
         self.caps = dict(caps)
         for axis, cap in caps.items():
             self.axes[str(axis)]["max_velocity_degrees_per_second"] = cap
-            self.axes[str(axis)]["f5_speed_command_scale"] = 1.0
+            self.axes[str(axis)]["f5_speed_command_scale"] = motion_speed_ladder_f5_command_scale(
+                axis,
+                cap,
+                self.axes[str(axis)]["motor_subdivision"],
+            )
         return {"status": "ok"}
 
     def set_can_enabled(self, session_id: str, axis: int, enabled: bool) -> dict:
@@ -494,7 +515,10 @@ def test_ladder_session_runs_fully_offline_and_seals_manifest(tmp_path: Path) ->
     assert selection_event["selection_policy"] == "highest_rate_with_safe_complete_motion_evidence"
     assert selection_event["results"][-1]["timing_quality_passed"] is False
     assert selection_event["results"][-1]["safety_data_passed"] is True
-    assert plan["f5_speed_command_scale_by_axis"] == {"1": 1.0, "2": 1.0}
+    assert plan["f5_speed_command_policy_by_axis"] == {
+        "1": "nominal_cap",
+        "2": "nominal_cap_minus_one_representable_f5_rpm",
+    }
     assert plan["panel_default_f5_speed_command_scale_by_axis"] == {"1": 0.97, "2": 0.97}
     assert len(plan["targets_by_axis"]["1"]) == 10
     assert len(plan["continuous_waypoints_by_axis"]["2"]) == 13

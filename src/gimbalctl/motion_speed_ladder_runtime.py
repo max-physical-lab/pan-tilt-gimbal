@@ -33,6 +33,7 @@ from .gimbal_sweep_runtime import (
 )
 from .motion_runtime import (
     EXPERIMENT_F5_SPEED_COMMAND_SCALE,
+    F5_SPEED_PARAMETER_BASE_SUBDIVISION,
     POSITION_SETTLE_ACCELERATION_EPSILON_DPS2,
     POSITION_SETTLE_JERK_EPSILON_DPS3,
     POSITION_SETTLE_VELOCITY_EPSILON_DPS,
@@ -46,6 +47,44 @@ SPEED_CAP_GROUP_ORDER = tuple(
     for axis in (1, 2)
     for cap in SPEED_CAP_LADDER_DPS
 )
+
+
+def motion_speed_ladder_f5_command_scale(
+    axis: int,
+    velocity_cap_dps: float,
+    motor_subdivision: int,
+) -> float:
+    """Set Tilt one representable F5 RPM below nominal to bound readback bias.
+
+    The 15 dps Tilt rung showed an F5 field of 10 RPM reading back as 11 RPM.
+    At 4:1 gearing and 16 subdivisions, one 0x32 RPM step is 1.5 platform
+    degrees/second, which exceeded the unchanged 16 dps safety line. Pan keeps
+    its nominal F5 field; its separate 30 dps tracking shortfall needs a
+    headroom experiment rather than a relaxed cap guard.
+    """
+
+    if axis == 1:
+        return EXPERIMENT_F5_SPEED_COMMAND_SCALE
+    if axis != 2:
+        raise ValueError("axis must be 1 (Pan) or 2 (Tilt)")
+    if (
+        isinstance(motor_subdivision, bool)
+        or not isinstance(motor_subdivision, int)
+        or not 1 <= motor_subdivision <= 256
+    ):
+        raise ValueError("motor_subdivision must be an integer from 1 to 256")
+    nominal_field = (
+        velocity_cap_dps
+        * TILT_GEAR_REDUCTION_RATIO
+        * motor_subdivision
+        / (6.0 * F5_SPEED_PARAMETER_BASE_SUBDIVISION)
+    )
+    if not math.isfinite(nominal_field) or nominal_field <= 0.0:
+        raise ValueError("Tilt F5 speed field must be finite and positive")
+    safe_integer_field = math.floor(nominal_field + 1e-9) - 1
+    if safe_integer_field < 1:
+        return EXPERIMENT_F5_SPEED_COMMAND_SCALE
+    return safe_integer_field / nominal_field
 UPDATE_RATE_CANDIDATES_HZ = (100, 200, 500)
 SINGLE_POINT_TARGET_COUNT = 10
 CONTINUOUS_WAYPOINT_COUNT = 12
@@ -816,9 +855,16 @@ class MotionSpeedLadderRuntime:
                     safe = False
                     break
                 configured = configured_axes.get(str(axis), {})
-                # Experiments opt into an exact F5 cap even though ordinary
-                # panel motion keeps its conservative one-step bias.
-                configured_scale = EXPERIMENT_F5_SPEED_COMMAND_SCALE
+                motor_subdivision = data.get("motor_subdivision")
+                try:
+                    configured_scale = motion_speed_ladder_f5_command_scale(
+                        axis,
+                        expected_cap,
+                        motor_subdivision,
+                    )
+                except ValueError:
+                    safe = False
+                    break
                 recorded_scale = data.get("f5_speed_command_scale")
                 scale_is_valid = (
                     isinstance(configured_scale, (int, float))
@@ -838,7 +884,6 @@ class MotionSpeedLadderRuntime:
                     # those, require the recorded integer F5 limit to exactly
                     # match what today's profile would have commanded.
                     recorded_field = data.get("f5_speed_limit_rpm")
-                    motor_subdivision = data.get("motor_subdivision")
                     gear_ratio = configured.get("gear_reduction_ratio_motor_rev_per_platform_rev")
                     same_f5_profile = (
                         isinstance(recorded_field, int)
@@ -852,7 +897,7 @@ class MotionSpeedLadderRuntime:
                             expected_cap
                             * float(gear_ratio)
                             * motor_subdivision
-                            / (6.0 * 16.0)
+                            / (6.0 * F5_SPEED_PARAMETER_BASE_SUBDIVISION)
                             * float(configured_scale)
                             + 1e-9
                         )
@@ -1104,9 +1149,9 @@ class MotionSpeedLadderRuntime:
                 "holding_torque_policy": "release-between-completed-groups-and-after-session",
                 "group_execution_order": remaining_group_ids,
                 "bounds_degrees": {str(axis): list(bounds[axis]) for axis in (1, 2)},
-                "f5_speed_command_scale_by_axis": {
-                    str(axis): EXPERIMENT_F5_SPEED_COMMAND_SCALE
-                    for axis in (1, 2)
+                "f5_speed_command_policy_by_axis": {
+                    "1": "nominal_cap",
+                    "2": "nominal_cap_minus_one_representable_f5_rpm",
                 },
                 "panel_default_f5_speed_command_scale_by_axis": {
                     str(axis): captured[axis].get("f5_speed_command_scale")
