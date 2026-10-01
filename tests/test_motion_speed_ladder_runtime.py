@@ -765,11 +765,12 @@ def test_safety_data_gate_still_stops_before_next_rung(tmp_path: Path) -> None:
     assert '"event": "safety_data_gate_failed"' in events
 
 
-def test_measured_peak_above_velocity_cap_stops_before_next_rung(tmp_path: Path) -> None:
+def test_measured_peak_above_live_safety_envelope_stops_before_next_rung(tmp_path: Path) -> None:
     evidence_root = tmp_path / "observer-captures"
     evidence_root.mkdir()
     plant = _FakeMotionPlant(evidence_root)
     plant.overspeed_axis = 2
+    plant.overspeed_dps = 33.0
     runtime = plant.runtime(tmp_path / "experiments")
 
     started = runtime.start(seed=4321)
@@ -779,7 +780,7 @@ def test_measured_peak_above_velocity_cap_stops_before_next_rung(tmp_path: Path)
     status = runtime.snapshot()
     assert status["state"] == "failed"
     assert status["finished_groups"] == 0
-    assert "live drive-speed safety cap exceeded" in (status["error"] or "")
+    assert "33.000 > 32.000" in (status["error"] or "")
     assert plant.stop_count >= 1
     assert plant.can_enabled == {1: False, 2: False}
     session_dir = runtime.find_session_dir(started["session_id"])
@@ -933,7 +934,7 @@ def test_rate_verdict_separates_timing_quality_from_safety_data() -> None:
         }}},
     }, 100)
     assert tilt_31_5["cap_attainment_passed"] is False
-    assert tilt_31_5["safety_data_passed"] is False
+    assert tilt_31_5["operational_safety_passed"] is False
 
     cap_30_over_readback = MotionSpeedLadderRuntime._rate_verdict({
         "axis": 2,
@@ -944,7 +945,7 @@ def test_rate_verdict_separates_timing_quality_from_safety_data() -> None:
         }}},
     }, 100)
     assert cap_30_over_readback["cap_attainment_passed"] is False
-    assert cap_30_over_readback["safety_data_passed"] is False
+    assert cap_30_over_readback["operational_safety_passed"] is False
 
     over_cap_group = {
         "axis": 2,
@@ -954,14 +955,63 @@ def test_rate_verdict_separates_timing_quality_from_safety_data() -> None:
                 "2": {
                     **axis_metrics,
                     "drive_readback_peak_velocity_dps": 16.5,
+                    "f5_write_error_count": 0,
                 },
             },
         },
     }
     over_cap = MotionSpeedLadderRuntime._rate_verdict(over_cap_group, 200)
     assert over_cap["passed"] is False
-    assert over_cap["safety_data_passed"] is False
+    assert over_cap["safety_data_passed"] is True
+    assert over_cap["operational_safety_passed"] is True
+    assert over_cap["cap_attainment_passed"] is False
     assert over_cap["checks_by_axis"][0]["drive_readback_within_cap_plus_1_dps"] is False
+
+
+def test_cap_overshoot_under_next_rung_envelope_is_recorded_but_not_passed(
+    tmp_path: Path,
+) -> None:
+    evidence_root = tmp_path / "observer-captures"
+    evidence_root.mkdir()
+    runtime = _FakeMotionPlant(evidence_root).runtime(tmp_path / "experiments")
+    axis_metrics = {
+        "measured_update_rate_hz": 100.0,
+        "update_interval_ms": {"p95": 10.0},
+        "command_loss_ratio": 0.0,
+        "deadline_miss_ratio": 0.0,
+        "f5_command_count": 3,
+        "drive_speed_readback_count": 3,
+        "drive_readback_peak_velocity_dps": 24.0,
+        "f5_write_error_count": 0,
+        "encoder_endpoint_coverage_complete": True,
+        "encoder_endpoint_move_count": 1,
+        "encoder_endpoint_error_degrees": 0.1,
+    }
+    group = {
+        "group_id": "axis-2-15dps",
+        "axis": 2,
+        "velocity_cap_dps": 15.0,
+        "live_safety_cap_dps": 31.0,
+        "metrics": {"axes": {"2": axis_metrics}},
+    }
+    group["rate_verdict"] = MotionSpeedLadderRuntime._rate_verdict(group, 100)
+    emitted: list[tuple[str, dict]] = []
+    runtime._append_event = lambda name, details: emitted.append((name, details))  # type: ignore[method-assign]
+
+    runtime._record_group_gate_outcome(
+        group,
+        phase="speed_cap_ladder",
+        has_following_group=True,
+    )
+
+    assert group["rate_verdict"]["cap_attainment_passed"] is False
+    assert group["rate_verdict"]["passed"] is False
+    assert group["rate_verdict"]["operational_safety_passed"] is True
+    assert any(
+        name == "velocity_cap_exceeded_within_safety_envelope"
+        and details["continued_to_next_group"] is True
+        for name, details in emitted
+    )
 
 
 def test_motor_torque_release_requires_a_near_zero_speed_readback() -> None:

@@ -42,6 +42,10 @@ from .motion_runtime import (
 
 
 SPEED_CAP_LADDER_DPS = (15, 30, 60, 120, 240, 480, 960)
+# The 15 dps rung is a measurement step before the first target rung. A miss
+# there must remain a failed cap result, but it need not abort the experiment
+# while measured motion stays inside the first target rung's hard envelope.
+MINIMUM_LIVE_SAFETY_CAP_DPS = 30.0
 SPEED_CAP_GROUP_ORDER = tuple(
     (axis, cap, f"axis-{axis}-{cap}dps")
     for axis in (1, 2)
@@ -1219,7 +1223,13 @@ class MotionSpeedLadderRuntime:
                             ("target", 2, 0.0),
                         ],
                         rate_hz=rate,
-                        extra={"stage": "update_rate_qualification"},
+                        extra={
+                            "stage": "update_rate_qualification",
+                            "live_safety_cap_dps": (
+                                MINIMUM_LIVE_SAFETY_CAP_DPS
+                                + VELOCITY_CAP_READBACK_TOLERANCE_DPS
+                            ),
+                        },
                     )
                     verdict = self._rate_verdict(group, rate)
                     group["rate_verdict"] = verdict
@@ -1313,6 +1323,9 @@ class MotionSpeedLadderRuntime:
                         "axis": axis,
                         "velocity_cap_dps": cap,
                         "planner_velocity_cap_dps": planner_cap,
+                        "live_safety_cap_dps": max(
+                            float(cap), MINIMUM_LIVE_SAFETY_CAP_DPS
+                        ) + VELOCITY_CAP_READBACK_TOLERANCE_DPS,
                         "preflight_canary": {
                             "enabled": bool(canary_moves),
                             "profile": CAP_CANARY_PROFILE if canary_moves else None,
@@ -2060,9 +2073,23 @@ class MotionSpeedLadderRuntime:
                     group_started_utc,
                     group_started_monotonic,
                     safety_velocity_caps_by_axis=(
-                        {moving_axis: float(extra["velocity_cap_dps"]) for moving_axis in moving_axes}
-                        if isinstance(extra.get("velocity_cap_dps"), (int, float))
-                        and not isinstance(extra.get("velocity_cap_dps"), bool)
+                        {
+                            moving_axis: float(
+                                extra.get(
+                                    "live_safety_cap_dps",
+                                    extra.get("velocity_cap_dps"),
+                                )
+                            )
+                            for moving_axis in moving_axes
+                        }
+                        if isinstance(
+                            extra.get("live_safety_cap_dps", extra.get("velocity_cap_dps")),
+                            (int, float),
+                        )
+                        and not isinstance(
+                            extra.get("live_safety_cap_dps", extra.get("velocity_cap_dps")),
+                            bool,
+                        )
                         else None
                     ),
                     timeout_seconds=settle_timeout_seconds,
@@ -2666,6 +2693,12 @@ class MotionSpeedLadderRuntime:
                 and not isinstance(endpoint_error, bool)
                 and math.isfinite(float(endpoint_error))
             )
+            live_safety_cap = group.get("live_safety_cap_dps")
+            if live_safety_cap is None and velocity_cap is not None:
+                live_safety_cap = (
+                    max(float(velocity_cap), MINIMUM_LIVE_SAFETY_CAP_DPS)
+                    + VELOCITY_CAP_READBACK_TOLERANCE_DPS
+                )
             checks.append({
                 "axis": axis,
                 "drive_peak_within_1_dps_of_velocity_cap": (
@@ -2697,6 +2730,20 @@ class MotionSpeedLadderRuntime:
                         <= float(velocity_cap) + VELOCITY_CAP_READBACK_TOLERANCE_DPS
                     )
                 ),
+                "drive_readback_within_live_safety_envelope": (
+                    True
+                    if live_safety_cap is None
+                    else (
+                        isinstance(drive_peak, (int, float))
+                        and not isinstance(drive_peak, bool)
+                        and math.isfinite(float(drive_peak))
+                        and isinstance(live_safety_cap, (int, float))
+                        and not isinstance(live_safety_cap, bool)
+                        and math.isfinite(float(live_safety_cap))
+                        and float(drive_peak) <= float(live_safety_cap)
+                    )
+                ),
+                "live_safety_cap_dps": live_safety_cap,
                 "no_f5_write_errors": data["f5_write_error_count"] == 0,
                 "encoder_endpoint_data_complete": endpoint_data_complete,
                 "position_accuracy_within_0_20_degrees": (
@@ -2713,7 +2760,6 @@ class MotionSpeedLadderRuntime:
         safety_data_checks = (
             "f5_position_commands_present",
             "drive_speed_readback_present",
-            "drive_readback_within_cap_plus_1_dps",
             "no_f5_write_errors",
             "encoder_endpoint_data_complete",
         )
@@ -2722,6 +2768,9 @@ class MotionSpeedLadderRuntime:
         )
         safety_data_passed = all(
             check[key] for check in checks for key in safety_data_checks
+        )
+        operational_safety_passed = all(
+            check["drive_readback_within_live_safety_envelope"] for check in checks
         )
         cap_attainment_passed = all(
             check["drive_peak_within_1_dps_of_velocity_cap"] for check in checks
@@ -2733,11 +2782,13 @@ class MotionSpeedLadderRuntime:
             "passed": (
                 timing_quality_passed
                 and safety_data_passed
+                and operational_safety_passed
                 and cap_attainment_passed
                 and position_accuracy_passed
             ),
             "timing_quality_passed": timing_quality_passed,
             "safety_data_passed": safety_data_passed,
+            "operational_safety_passed": operational_safety_passed,
             "cap_attainment_passed": cap_attainment_passed,
             "position_accuracy_passed": position_accuracy_passed,
             "checks_by_axis": checks,
@@ -2753,7 +2804,10 @@ class MotionSpeedLadderRuntime:
         verdict = group.get("rate_verdict")
         if not isinstance(verdict, dict):
             raise SweepRuntimeError(f"group {group.get('group_id')} has no rate verdict")
-        if verdict.get("safety_data_passed") is not True:
+        if (
+            verdict.get("safety_data_passed") is not True
+            or verdict.get("operational_safety_passed") is not True
+        ):
             failed_checks = [
                 f"axis {check.get('axis')}: {key}"
                 for check in verdict.get("checks_by_axis", [])
@@ -2761,7 +2815,7 @@ class MotionSpeedLadderRuntime:
                 for key in (
                     "f5_position_commands_present",
                     "drive_speed_readback_present",
-                    "drive_readback_within_cap_plus_1_dps",
+                    "drive_readback_within_live_safety_envelope",
                     "no_f5_write_errors",
                     "encoder_endpoint_data_complete",
                 )
@@ -2799,28 +2853,41 @@ class MotionSpeedLadderRuntime:
                 if isinstance(check, dict)
                 and check.get("drive_peak_within_1_dps_of_velocity_cap") is not True
             ]
-            self._append_event("velocity_cap_not_reached", {
-                "group_id": group.get("group_id"),
-                "phase": phase,
-                "continued_to_next_group": has_following_group,
-                "minimum_peak_dps": (
-                    None
-                    if group.get("velocity_cap_dps") is None
-                    else max(
-                        0.0,
-                        float(group["velocity_cap_dps"])
-                        - VELOCITY_CAP_READBACK_TOLERANCE_DPS,
-                    )
-                ),
-                "maximum_peak_dps": (
-                    None
-                    if group.get("velocity_cap_dps") is None
-                    else float(group["velocity_cap_dps"])
-                    + VELOCITY_CAP_READBACK_TOLERANCE_DPS
-                ),
-                "misses": misses,
-                "rate_verdict": verdict,
-            })
+            over_cap_misses = [
+                item for item in misses
+                if isinstance(item.get("measured_peak_dps"), (int, float))
+                and isinstance(group.get("velocity_cap_dps"), (int, float))
+                and float(item["measured_peak_dps"])
+                > float(group["velocity_cap_dps"])
+                + VELOCITY_CAP_READBACK_TOLERANCE_DPS
+            ]
+            self._append_event(
+                "velocity_cap_exceeded_within_safety_envelope"
+                if over_cap_misses else "velocity_cap_not_reached",
+                {
+                    "group_id": group.get("group_id"),
+                    "phase": phase,
+                    "continued_to_next_group": has_following_group,
+                    "minimum_peak_dps": (
+                        None
+                        if group.get("velocity_cap_dps") is None
+                        else max(
+                            0.0,
+                            float(group["velocity_cap_dps"])
+                            - VELOCITY_CAP_READBACK_TOLERANCE_DPS,
+                        )
+                    ),
+                    "maximum_peak_dps": (
+                        None
+                        if group.get("velocity_cap_dps") is None
+                        else float(group["velocity_cap_dps"])
+                        + VELOCITY_CAP_READBACK_TOLERANCE_DPS
+                    ),
+                    "live_safety_cap_dps": group.get("live_safety_cap_dps"),
+                    "misses": misses,
+                    "rate_verdict": verdict,
+                },
+            )
         if verdict.get("position_accuracy_passed") is not True:
             accuracy_misses = [
                 {
