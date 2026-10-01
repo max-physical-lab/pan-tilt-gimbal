@@ -16,6 +16,7 @@ sys.path.insert(0, str(Path(__file__).parents[1] / "src"))
 from gimbalctl.motion_speed_ladder_runtime import (  # noqa: E402
     MotionSpeedLadderRuntime,
     SPEED_CAP_LADDER_DPS,
+    TILT_PLANNER_HEADROOM_RATIO,
     UPDATE_RATE_CANDIDATES_HZ,
     SweepRuntimeError,
 )
@@ -366,6 +367,21 @@ def test_ladder_plan_is_fixed_seed_bounded_and_contains_return_waypoint() -> Non
     assert UPDATE_RATE_CANDIDATES_HZ == (100, 200, 500)
 
 
+def test_tilt_rungs_use_headroom_and_bidirectional_canary() -> None:
+    assert MotionSpeedLadderRuntime._planner_velocity_cap_dps(1, 30) == 30
+    assert MotionSpeedLadderRuntime._planner_velocity_cap_dps(2, 15) == 15
+    assert MotionSpeedLadderRuntime._planner_velocity_cap_dps(2, 30) == pytest.approx(22.5)
+    assert MotionSpeedLadderRuntime._planner_velocity_cap_dps(2, 60) == pytest.approx(
+        60 * TILT_PLANNER_HEADROOM_RATIO
+    )
+    assert MotionSpeedLadderRuntime._cap_canary_moves(1, 30) == []
+    assert MotionSpeedLadderRuntime._cap_canary_moves(2, 15) == []
+    assert MotionSpeedLadderRuntime._cap_canary_moves(2, 30) == [
+        ("target", 2, 150.0),
+        ("target", 2, 0.0),
+    ]
+
+
 def test_ladder_session_runs_fully_offline_and_seals_manifest(tmp_path: Path) -> None:
     evidence_root = tmp_path / "observer-captures"
     evidence_root.mkdir()
@@ -441,6 +457,14 @@ def test_ladder_session_runs_fully_offline_and_seals_manifest(tmp_path: Path) ->
     first_summary = json.loads(first_group.read_text(encoding="utf-8"))
     assert first_summary["metrics"]["axes"]["1"]["planned_peak_acceleration_dps2"] == 3.0
     assert first_summary["metrics"]["axes"]["1"]["planned_peak_jerk_dps3"] == 4.0
+    tilt_30_summary = json.loads(
+        (runtime.find_session_dir(status["session_id"]) / "groups" / "axis-2-30dps" / "summary.json")
+        .read_text(encoding="utf-8")
+    )
+    assert tilt_30_summary["velocity_cap_dps"] == 30
+    assert tilt_30_summary["planner_velocity_cap_dps"] == pytest.approx(22.5)
+    assert tilt_30_summary["preflight_canary"]["targets_degrees"] == [150.0, 0.0]
+    assert [move["target_degrees"] for move in tilt_30_summary["moves"][:2]] == [150.0, 0.0]
     first_commands = first_group.parent / "commands.jsonl"
     waypoint_start = next(
         json.loads(line)
@@ -784,6 +808,27 @@ def test_can_disable_retries_only_while_drive_reports_motion(tmp_path: Path) -> 
     assert error_calls == [2]
     assert failed["disable_attempts"] == 1
     assert failed["reason"] == "can_timeout"
+
+
+def test_live_speed_guard_uses_requested_cap_with_planner_headroom(tmp_path: Path) -> None:
+    evidence_root = tmp_path / "observer-captures"
+    evidence_root.mkdir()
+    plant = _FakeMotionPlant(evidence_root)
+    plant.axes["2"]["max_velocity_degrees_per_second"] = 22.5
+    runtime = plant.runtime(tmp_path / "experiments")
+    runtime._stop_and_wait = lambda _session_id: True  # type: ignore[method-assign]
+
+    runtime._enforce_measured_speed_caps(
+        [{"axis": 2, "velocity_degrees_per_second": 29.0}],
+        (2,),
+        safety_velocity_caps_by_axis={2: 30.0},
+    )
+    with pytest.raises(SweepRuntimeError, match="29.000 > 28.000"):
+        runtime._enforce_measured_speed_caps(
+            [{"axis": 2, "velocity_degrees_per_second": 29.0}],
+            (2,),
+            safety_velocity_caps_by_axis={2: 28.0},
+        )
 
 
 def test_group_metrics_separate_speed_read_errors_from_valid_samples(tmp_path: Path) -> None:

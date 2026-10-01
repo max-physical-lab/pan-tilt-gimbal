@@ -53,6 +53,8 @@ MOTION_STATUS_POLL_INTERVAL_SECONDS = 0.02
 HEALTH_MONITOR_INTERVAL_SECONDS = 0.5
 CAN_DISABLE_RETRY_TIMEOUT_SECONDS = 5.0
 CAN_DISABLE_RETRY_INTERVAL_SECONDS = 0.1
+TILT_PLANNER_HEADROOM_RATIO = 0.75
+TILT_CAP_CANARY_TARGET_DEGREES = 150.0
 
 
 class MotionSpeedLadderRuntime:
@@ -1143,9 +1145,13 @@ class MotionSpeedLadderRuntime:
                     self._restore_drive_torque_for_group(session_id, group_id)
                     references_captured = True
                 self._check_runtime_interlocks()
-                self.set_velocity_caps(session_id, {1: float(cap), 2: float(cap)})
+                planner_cap = self._planner_velocity_cap_dps(axis, cap)
+                caps_by_axis = {1: float(cap), 2: float(cap)}
+                caps_by_axis[axis] = planner_cap
+                self.set_velocity_caps(session_id, caps_by_axis)
                 values = plans[axis]["targets"]
-                moves: list[tuple[str, int, Any]] = []
+                canary_moves = self._cap_canary_moves(axis, cap)
+                moves: list[tuple[str, int, Any]] = list(canary_moves)
                 for target in values:
                     moves.extend((("target", axis, target), ("target", axis, 0.0)))
                 moves.append(("waypoints", axis, plans[axis]["waypoints"]))
@@ -1159,6 +1165,12 @@ class MotionSpeedLadderRuntime:
                         "stage": "speed_cap_ladder",
                         "axis": axis,
                         "velocity_cap_dps": cap,
+                        "planner_velocity_cap_dps": planner_cap,
+                        "preflight_canary": {
+                            "enabled": bool(canary_moves),
+                            "targets_degrees": [target for _, _, target in canary_moves],
+                            "purpose": "check both directions before the full group" if canary_moves else None,
+                        },
                         "random_target_count": len(values),
                         "continuous_waypoint_count": CONTINUOUS_WAYPOINT_COUNT,
                     },
@@ -1354,6 +1366,24 @@ class MotionSpeedLadderRuntime:
             and math.isfinite(rpm)
             and abs(rpm) <= 1
         )
+
+    @staticmethod
+    def _planner_velocity_cap_dps(axis: int, requested_cap_dps: float) -> float:
+        """Leave measured headroom on Tilt after its observed 20% overshoot."""
+
+        cap = float(requested_cap_dps)
+        if axis == 2 and cap >= 30.0:
+            return cap * TILT_PLANNER_HEADROOM_RATIO
+        return cap
+
+    @staticmethod
+    def _cap_canary_moves(axis: int, requested_cap_dps: float) -> list[tuple[str, int, float]]:
+        if axis != 2 or requested_cap_dps < 30:
+            return []
+        return [
+            ("target", axis, TILT_CAP_CANARY_TARGET_DEGREES),
+            ("target", axis, 0.0),
+        ]
 
     def _set_can_disabled_with_retry(self, session_id: str, node_id: int) -> dict[str, Any]:
         """Retry only the drive's verified-moving response while it decelerates.
@@ -1838,6 +1868,12 @@ class MotionSpeedLadderRuntime:
                     encoder_sink,
                     group_started_utc,
                     group_started_monotonic,
+                    safety_velocity_caps_by_axis=(
+                        {moving_axis: float(extra["velocity_cap_dps"]) for moving_axis in moving_axes}
+                        if isinstance(extra.get("velocity_cap_dps"), (int, float))
+                        and not isinstance(extra.get("velocity_cap_dps"), bool)
+                        else None
+                    ),
                     timeout_seconds=settle_timeout_seconds,
                 )
                 move_row["ended_at_utc"] = _utc_now()
@@ -1949,6 +1985,7 @@ class MotionSpeedLadderRuntime:
         wall_origin: datetime,
         monotonic_origin: float,
         *,
+        safety_velocity_caps_by_axis: dict[int, float] | None = None,
         timeout_seconds: float = MOTION_SETTLE_TIMEOUT_SECONDS,
     ) -> None:
         deadline = time.monotonic() + timeout_seconds
@@ -1973,7 +2010,11 @@ class MotionSpeedLadderRuntime:
                     wall_origin,
                     monotonic_origin,
                 )
-                self._enforce_measured_speed_caps(speed_samples, expected_axes)
+                self._enforce_measured_speed_caps(
+                    speed_samples,
+                    expected_axes,
+                    safety_velocity_caps_by_axis=safety_velocity_caps_by_axis,
+                )
                 next_trace_collection = now + TRACE_COLLECTION_INTERVAL_SECONDS
             if self._cancel.is_set():
                 raise _Cancelled()
@@ -1998,7 +2039,11 @@ class MotionSpeedLadderRuntime:
                     wall_origin,
                     monotonic_origin,
                 )
-                self._enforce_measured_speed_caps(final_speed_samples, expected_axes)
+                self._enforce_measured_speed_caps(
+                    final_speed_samples,
+                    expected_axes,
+                    safety_velocity_caps_by_axis=safety_velocity_caps_by_axis,
+                )
                 return
             if self._cancel.wait(MOTION_STATUS_POLL_INTERVAL_SECONDS):
                 raise _Cancelled()
@@ -2065,6 +2110,8 @@ class MotionSpeedLadderRuntime:
         self,
         samples: list[dict[str, Any]],
         moving_axes: Iterable[int],
+        *,
+        safety_velocity_caps_by_axis: dict[int, float] | None = None,
     ) -> None:
         expected_axes = set(moving_axes)
         if not expected_axes:
@@ -2082,7 +2129,11 @@ class MotionSpeedLadderRuntime:
             ):
                 continue
             axis_state = axes.get(str(axis), {})
-            cap = axis_state.get("max_velocity_degrees_per_second")
+            cap = (
+                safety_velocity_caps_by_axis.get(axis)
+                if safety_velocity_caps_by_axis is not None and axis in safety_velocity_caps_by_axis
+                else axis_state.get("max_velocity_degrees_per_second")
+            )
             if (
                 not isinstance(cap, (int, float))
                 or isinstance(cap, bool)
@@ -2098,6 +2149,7 @@ class MotionSpeedLadderRuntime:
                 "timestamp_utc": sample.get("timestamp_utc"),
                 "measured_velocity_degrees_per_second": float(velocity),
                 "configured_velocity_cap_degrees_per_second": float(cap),
+                "planner_velocity_cap_degrees_per_second": axis_state.get("max_velocity_degrees_per_second"),
                 "speed_rpm": sample.get("speed_rpm"),
             }
             self._append_event("live_speed_cap_exceeded", details)
