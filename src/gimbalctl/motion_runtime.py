@@ -38,6 +38,7 @@ SUPPORTED_POSITION_UPDATE_RATES_HZ = (100, 200, 500)
 POSITION_KEEPALIVE_SECONDS = 0.5
 POSITION_F5_ACCELERATION = 255
 MAX_CONFIGURABLE_POSITION_SPEED_DPS = 960.0
+F5_SPEED_LIMIT_HEADROOM_RPM = 1
 POSITION_STOP_SPEED_EPSILON_DPS = 0.05
 POSITION_SETTLE_VELOCITY_EPSILON_DPS = 0.01
 POSITION_SETTLE_ACCELERATION_EPSILON_DPS2 = 0.05
@@ -59,14 +60,19 @@ F6_RPM_TO_COORDINATE_DIRECTION = -1
 def _f5_speed_limit_rpm(max_velocity_dps: float, gear_reduction_ratio: float) -> int:
     """Convert the platform speed cap to a conservative integer motor RPM.
 
-    SERVO42D's F5 speed field is whole motor RPM. Rounding up (or adding
-    tracking headroom) can put the drive's own speed ceiling above the
-    platform-space cap, especially on a geared axis. The trajectory may run
-    below this ceiling; it must never be allowed to run above it by rounding.
+    SERVO42D's F5 speed field and 0x32 speed readback use whole motor RPM. A
+    one-RPM margin is reserved below the converted cap because a 15 degree/s
+    Pan trajectory with an F5 limit of 15 RPM produced repeated 16 RPM
+    readbacks on the physical drive. The trajectory remains capped at the
+    requested platform speed; the drive ceiling gives it room for that observed
+    one-RPM overshoot while keeping the measured speed at or below the cap.
     """
 
     motor_rpm = max_velocity_dps * gear_reduction_ratio / 6.0
-    return max(1, math.floor(motor_rpm + 1e-9))
+    return max(
+        1,
+        math.floor(motor_rpm + 1e-9) - F5_SPEED_LIMIT_HEADROOM_RPM,
+    )
 
 
 @dataclass(frozen=True)
