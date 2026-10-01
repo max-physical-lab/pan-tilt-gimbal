@@ -18,6 +18,7 @@ sys.path.insert(0, str(Path(__file__).parents[1] / "src"))
 from gimbalctl.motion_speed_ladder_runtime import (  # noqa: E402
     CAP_CANARY_PROFILE,
     CONTINUOUS_WAYPOINT_COUNT,
+    ENDPOINT_TRACKING_HARD_FAULT_THRESHOLD_DEGREES,
     MotionSpeedLadderRuntime,
     SPEED_CAP_LADDER_DPS,
     UPDATE_RATE_CANDIDATES_HZ,
@@ -1242,7 +1243,7 @@ def test_move_fails_fast_when_encoder_is_stationary_outside_operational_toleranc
     assert time.monotonic() - started < 2.0
 
 
-def test_move_does_not_call_zero_speed_stationary_while_encoder_keeps_moving(
+def test_moderate_endpoint_error_does_not_trigger_gross_divergence_stop(
     tmp_path: Path,
 ) -> None:
     evidence_root = tmp_path / "observer-captures"
@@ -1261,7 +1262,7 @@ def test_move_does_not_call_zero_speed_stationary_while_encoder_keeps_moving(
                     "encoder_feedback_sequence": sequence,
                     "stationary_feedback_samples": 0,
                     "feedback_age_seconds": 0.01,
-                    "tracking_error_degrees": 15.1,
+                    "tracking_error_degrees": 3.0,
                     "tracking_speed_degrees_per_second": 0.0,
                     "trajectory_remaining_seconds": 0.0,
                     "planned_velocity_degrees_per_second": 0.0,
@@ -1286,6 +1287,96 @@ def test_move_does_not_call_zero_speed_stationary_while_encoder_keeps_moving(
             timeout_seconds=0.05,
         )
     assert "encoder stopped outside" not in str(exc_info.value)
+
+
+def test_gross_fresh_endpoint_error_triggers_immediate_verified_emergency_stop(
+    tmp_path: Path,
+) -> None:
+    evidence_root = tmp_path / "observer-captures"
+    evidence_root.mkdir()
+    plant = _FakeMotionPlant(evidence_root)
+    runtime = plant.runtime(tmp_path / "experiments")
+    events: list[tuple[str, dict]] = []
+
+    runtime.motion_snapshot = lambda: {  # type: ignore[method-assign]
+        "axes": {
+            "1": {
+                "state": "settling",
+                "encoder_feedback_sequence": 321,
+                "feedback_age_seconds": 0.01,
+                "tracking_error_degrees": -20.760498,
+                "tracking_speed_degrees_per_second": 0.0,
+                "target_degrees": 0.0,
+            },
+        },
+    }
+    runtime._collect_traces = lambda *_args, **_kwargs: []  # type: ignore[method-assign]
+    runtime._check_runtime_interlocks = lambda: None  # type: ignore[method-assign]
+    runtime._append_event = lambda name, details: events.append((name, details))  # type: ignore[method-assign]
+
+    started = time.monotonic()
+    with pytest.raises(SweepRuntimeError, match="fresh encoder endpoint error") as exc_info:
+        runtime._wait_for_settled(
+            (1,),
+            command_sink=None,  # type: ignore[arg-type]
+            speed_sink=None,  # type: ignore[arg-type]
+            encoder_sink=None,  # type: ignore[arg-type]
+            wall_origin=datetime.now(timezone.utc),
+            monotonic_origin=started,
+            timeout_seconds=10.0,
+        )
+
+    assert time.monotonic() - started < 2.0
+    assert f"{ENDPOINT_TRACKING_HARD_FAULT_THRESHOLD_DEGREES:g} degrees" in str(exc_info.value)
+    assert "emergency stop confirmed=True" in str(exc_info.value)
+    assert plant.emergency_stop_count == 1
+    assert events[0][0] == "endpoint_feedback_safety_stop"
+    assert events[0][1]["axes"][1]["tracking_error_degrees"] == pytest.approx(-20.760498)
+    assert events[0][1]["stop_confirmed"] is True
+
+
+def test_stale_encoder_feedback_after_endpoint_triggers_emergency_stop(
+    tmp_path: Path,
+) -> None:
+    evidence_root = tmp_path / "observer-captures"
+    evidence_root.mkdir()
+    plant = _FakeMotionPlant(evidence_root)
+    runtime = plant.runtime(tmp_path / "experiments")
+    events: list[tuple[str, dict]] = []
+
+    runtime.motion_snapshot = lambda: {  # type: ignore[method-assign]
+        "axes": {
+            "1": {
+                "state": "settling",
+                "encoder_feedback_sequence": 321,
+                "feedback_age_seconds": 8.0,
+                "tracking_error_degrees": 0.2,
+                "tracking_speed_degrees_per_second": 0.0,
+                "target_degrees": 0.0,
+            },
+        },
+    }
+    runtime._collect_traces = lambda *_args, **_kwargs: []  # type: ignore[method-assign]
+    runtime._check_runtime_interlocks = lambda: None  # type: ignore[method-assign]
+    runtime._append_event = lambda name, details: events.append((name, details))  # type: ignore[method-assign]
+
+    started = time.monotonic()
+    with pytest.raises(SweepRuntimeError, match="remained stale") as exc_info:
+        runtime._wait_for_settled(
+            (1,),
+            command_sink=None,  # type: ignore[arg-type]
+            speed_sink=None,  # type: ignore[arg-type]
+            encoder_sink=None,  # type: ignore[arg-type]
+            wall_origin=datetime.now(timezone.utc),
+            monotonic_origin=started,
+            timeout_seconds=10.0,
+        )
+
+    assert time.monotonic() - started < 2.0
+    assert "emergency stop confirmed=True" in str(exc_info.value)
+    assert plant.emergency_stop_count == 1
+    assert events[0][0] == "endpoint_feedback_safety_stop"
+    assert events[0][1]["axes"][1]["reason"] == "stale_encoder_feedback"
 
 
 def test_can_disable_retries_only_while_drive_reports_motion(tmp_path: Path) -> None:
