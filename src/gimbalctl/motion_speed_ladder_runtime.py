@@ -54,13 +54,13 @@ def motion_speed_ladder_f5_command_scale(
     velocity_cap_dps: float,
     motor_subdivision: int,
 ) -> float:
-    """Choose the Tilt F5 scale without making the measured cap unreachable.
+    """Leave empirical RPM headroom on Tilt, then verify the real drive speed.
 
-    At 15 dps the nominal 10 RPM field once read back as 11 RPM, or 16.5
-    platform degrees/second. Use one RPM less at that rung. For 30 dps and
-    above, use the nominal field: one 0x32 RPM step is 1.5 platform dps on
-    Tilt, so subtracting one RPM would make the requested cap impossible to
-    pass the strict +/-1 dps attainment gate.
+    The 15 dps rung used a 9 RPM F5 field but the 0x32 readback held at 11 RPM
+    (16.5 platform dps) for about a second. Leave two RPM below the nominal
+    field at this rung. Higher rungs leave one RPM below nominal because one
+    Tilt RPM readback step is 1.5 platform dps. The live readback remains the
+    authority for both cap attainment and overspeed safety.
     """
 
     if axis == 1:
@@ -73,8 +73,6 @@ def motion_speed_ladder_f5_command_scale(
         or not 1 <= motor_subdivision <= 256
     ):
         raise ValueError("motor_subdivision must be an integer from 1 to 256")
-    if velocity_cap_dps > 15.0:
-        return EXPERIMENT_F5_SPEED_COMMAND_SCALE
     nominal_field = (
         velocity_cap_dps
         * TILT_GEAR_REDUCTION_RATIO
@@ -83,7 +81,8 @@ def motion_speed_ladder_f5_command_scale(
     )
     if not math.isfinite(nominal_field) or nominal_field <= 0.0:
         raise ValueError("Tilt F5 speed field must be finite and positive")
-    safe_integer_field = math.floor(nominal_field + 1e-9) - 1
+    rpm_headroom = 2 if velocity_cap_dps <= 15.0 else 1
+    safe_integer_field = math.floor(nominal_field + 1e-9) - rpm_headroom
     if safe_integer_field < 1:
         return EXPERIMENT_F5_SPEED_COMMAND_SCALE
     return safe_integer_field / nominal_field
@@ -1182,7 +1181,7 @@ class MotionSpeedLadderRuntime:
                 "cap_canary_profile": CAP_CANARY_PROFILE,
                 "f5_speed_command_policy_by_axis": {
                     "1": "nominal_cap",
-                    "2": "15dps_minus_one_rpm_otherwise_nominal_cap",
+                    "2": "15dps_minus_two_rpm_otherwise_one_rpm_below_nominal",
                 },
                 "panel_default_f5_speed_command_scale_by_axis": {
                     str(axis): captured[axis].get("f5_speed_command_scale")

@@ -25,9 +25,9 @@ from gimbalctl.motion_speed_ladder_runtime import (  # noqa: E402
 
 @pytest.mark.parametrize(
     ("cap_dps", "expected_scale", "expected_field"),
-    [(15.0, 0.9, 9), (30.0, 1.0, 20), (60.0, 1.0, 40)],
+    [(15.0, 0.8, 8), (30.0, 0.95, 19), (60.0, 0.975, 39)],
 )
-def test_tilt_f5_scale_keeps_15dps_guard_but_preserves_higher_cap_reachability(
+def test_tilt_f5_scale_uses_empirical_readback_headroom(
     cap_dps: float,
     expected_scale: float,
     expected_field: int,
@@ -544,7 +544,7 @@ def test_ladder_session_runs_fully_offline_and_seals_manifest(tmp_path: Path) ->
     assert selection_event["results"][-1]["safety_data_passed"] is True
     assert plan["f5_speed_command_policy_by_axis"] == {
         "1": "nominal_cap",
-        "2": "15dps_minus_one_rpm_otherwise_nominal_cap",
+        "2": "15dps_minus_two_rpm_otherwise_one_rpm_below_nominal",
     }
     assert plan["panel_default_f5_speed_command_scale_by_axis"] == {"1": 0.97, "2": 0.97}
     assert len(plan["targets_by_axis"]["1"]) == 10

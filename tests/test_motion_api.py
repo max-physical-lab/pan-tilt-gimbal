@@ -222,7 +222,7 @@ def test_motor_power_observation_time_starts_after_gpio_read(
     assert api._motion_motor_power_state(now=10.2) == (True, None)
 
 
-def test_speed_ladder_uses_one_rpm_f5_bias_for_tilt() -> None:
+def test_speed_ladder_uses_empirical_f5_rpm_headroom_for_tilt() -> None:
     api = bare_api()
     api._experiment_session_id = "session"
     api._experiment_motion_mode = "motion_speed_ladder"
@@ -252,8 +252,8 @@ def test_speed_ladder_uses_one_rpm_f5_bias_for_tilt() -> None:
 
     result = api._motion_speed_ladder_set_velocity_caps("session", {1: 15.0, 2: 15.0})
 
-    assert calls == [(1, 15.0, 1.0), (2, 15.0, 0.9)]
-    assert result["axes"]["2"]["f5_speed_command_scale"] == 0.9
+    assert calls == [(1, 15.0, 1.0), (2, 15.0, 0.8)]
+    assert result["axes"]["2"]["f5_speed_command_scale"] == 0.8
 
 
 @pytest.mark.parametrize(
