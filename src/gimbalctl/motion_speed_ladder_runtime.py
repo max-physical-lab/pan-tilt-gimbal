@@ -746,6 +746,7 @@ class MotionSpeedLadderRuntime:
         reused_group_ids: list[str] = []
         reused_group_source_session_ids: dict[str, str] = {}
         last_group_result: dict[str, Any] | None = None
+        configured_axes = self.motion_snapshot().get("axes", {})
         for group_id in ordered_groups:
             prefix = f"groups/{group_id}/"
             required = (
@@ -800,6 +801,20 @@ class MotionSpeedLadderRuntime:
             for axis in checked_axes:
                 data = axis_metrics.get(str(axis))
                 if not isinstance(data, dict):
+                    safe = False
+                    break
+                configured = configured_axes.get(str(axis), {})
+                configured_scale = configured.get("f5_speed_command_scale")
+                recorded_scale = data.get("f5_speed_command_scale")
+                if (
+                    not isinstance(configured_scale, (int, float))
+                    or isinstance(configured_scale, bool)
+                    or not math.isfinite(float(configured_scale))
+                    or not isinstance(recorded_scale, (int, float))
+                    or isinstance(recorded_scale, bool)
+                    or not math.isfinite(float(recorded_scale))
+                    or abs(float(configured_scale) - float(recorded_scale)) > 1e-9
+                ):
                     safe = False
                     break
                 axis_speed_rows = [row for row in speed_rows if row.get("axis") == axis]

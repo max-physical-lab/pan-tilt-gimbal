@@ -80,7 +80,7 @@ def test_velocity_cap_changes_per_axis_and_release_restores_configured_baseline(
     assert runtime.snapshot()["axes"]["1"]["f5_speed_command_scale"] == PAN_F5_SPEED_COMMAND_SCALE
     assert runtime.snapshot()["axes"]["2"]["max_velocity_degrees_per_second"] == 15.0
     assert runtime.snapshot()["axes"]["2"]["motor_subdivision"] == 16
-    assert runtime.snapshot()["axes"]["2"]["f5_speed_limit_rpm"] == 3
+    assert runtime.snapshot()["axes"]["2"]["f5_speed_limit_rpm"] == 9
     assert runtime.snapshot()["axes"]["2"]["f5_speed_command_scale"] == TILT_F5_SPEED_COMMAND_SCALE
 
     released = runtime.release_reference(1, now=0.1)
@@ -129,8 +129,30 @@ def test_f5_integer_speed_limit_accounts_for_drive_subdivision(
             assert speed_command_value == 14
             assert platform_limit_dps == 14.0
         if node_id == 2 and cap_dps == 15.0:
-            assert speed_command_value == 2
-            assert platform_limit_dps == 4.0
+            assert speed_command_value == 7
+            assert platform_limit_dps == 14.0
+        if node_id == 2 and cap_dps == 30.0:
+            assert speed_command_value == expected_command_value == 14
+            assert platform_limit_dps == 28.0
+
+
+def test_tilt_30_dps_cap_maps_to_19_rpm_at_default_subdivision() -> None:
+    runtime = PlannedMotionRuntime()
+    runtime.capture_reference(
+        2,
+        coordinate_counts=0,
+        speed_rpm=0,
+        motor_subdivision=16,
+        minimum_angle_deg=-180,
+        maximum_angle_deg=180,
+        now=0.0,
+    )
+
+    result = runtime.set_velocity_cap(2, 30.0)
+
+    assert result["f5_speed_command_scale"] == 0.95
+    assert result["f5_speed_limit_rpm"] == 19
+    assert result["f5_effective_speed_limit_degrees_per_second"] == 28.5
 
 
 def test_velocity_cap_below_drive_speed_resolution_is_rejected_without_mutation() -> None:

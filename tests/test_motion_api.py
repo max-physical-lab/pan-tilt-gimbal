@@ -132,9 +132,9 @@ def test_position_reference_captures_motor_subdivision_for_f5_scaling() -> None:
 
     assert result["status"] == "ok"
     assert result["motion"]["motor_subdivision"] == 12
-    assert result["motion"]["f5_speed_limit_rpm"] == 2
-    assert result["motion"]["f5_speed_command_scale"] == 0.30
-    assert result["motion"]["f5_effective_speed_limit_degrees_per_second"] == 4.0
+    assert result["motion"]["f5_speed_limit_rpm"] == 7
+    assert result["motion"]["f5_speed_command_scale"] == 0.95
+    assert result["motion"]["f5_effective_speed_limit_degrees_per_second"] == 14.0
 
 
 def test_motion_power_guard_uses_fresh_cache_and_fails_closed_when_stale() -> None:

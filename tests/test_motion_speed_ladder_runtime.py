@@ -38,7 +38,7 @@ class _FakeMotionPlant:
                 "reference_captured": False,
                 "position_range_degrees": {"minimum": -360.0, "maximum": 360.0},
                 "max_velocity_degrees_per_second": 15.0,
-                "f5_speed_command_scale": 0.95 if axis == 1 else 0.30,
+                "f5_speed_command_scale": 0.95,
                 "trace_sequence": 0,
                 "observed_speed_sequence": 0,
                 "encoder_feedback_sequence": 0,
@@ -244,6 +244,7 @@ def _make_resumable_source(
     session_id: str,
     qualification_session_id: str,
     seed: int,
+    speed_scale: float = 0.95,
 ) -> None:
     source_dir = archive_root / f"motion-speed-ladder-20261001T000000Z-{session_id}"
     source_dir.mkdir(parents=True)
@@ -312,6 +313,7 @@ def _make_resumable_source(
         )
     (group_dir / "imu.jsonl").write_text('{"gyro_dps":[0,0,0]}\n', encoding="utf-8")
     axis_metrics = {
+        "f5_speed_command_scale": speed_scale,
         "f5_command_count": 2,
         "drive_speed_readback_count": 2,
         "drive_readback_peak_velocity_dps": 2.0,
@@ -445,7 +447,7 @@ def test_ladder_session_runs_fully_offline_and_seals_manifest(tmp_path: Path) ->
         and row.get("details", {}).get("group_id") in expected_group_order
     ]
     assert started_group_ids == expected_group_order
-    assert plan["f5_speed_command_scale_by_axis"] == {"1": 0.95, "2": 0.30}
+    assert plan["f5_speed_command_scale_by_axis"] == {"1": 0.95, "2": 0.95}
     assert len(plan["targets_by_axis"]["1"]) == 10
     assert len(plan["continuous_waypoints_by_axis"]["2"]) == 13
     assert (runtime.find_session_dir(status["session_id"]) / "groups" / "dual-axis-960dps" / "imu.jsonl").is_file()
@@ -608,6 +610,26 @@ def test_resume_follows_checksums_to_reuse_groups_from_prior_resume_session(tmp_
     assert resumed["reused_group_source_session_ids"] == {
         "axis-1-15dps": source_session_id,
     }
+
+
+def test_resume_does_not_reuse_motion_data_from_a_different_f5_speed_scale(tmp_path: Path) -> None:
+    evidence_root = tmp_path / "observer-captures"
+    evidence_root.mkdir()
+    archive_root = tmp_path / "experiments"
+    archive_root.mkdir()
+    runtime = _FakeMotionPlant(evidence_root).runtime(archive_root)
+    source_session_id = str(uuid.uuid4())
+    _make_resumable_source(
+        runtime,
+        archive_root,
+        session_id=source_session_id,
+        qualification_session_id=str(uuid.uuid4()),
+        seed=20261003,
+        speed_scale=0.30,
+    )
+
+    with pytest.raises(SweepRuntimeError, match="no contiguous checksummed group"):
+        runtime._load_resumable_prefix(source_session_id)
 
 
 def test_safety_data_gate_still_stops_before_next_rung(tmp_path: Path) -> None:
