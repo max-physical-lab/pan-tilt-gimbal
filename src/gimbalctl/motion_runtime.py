@@ -36,7 +36,13 @@ POSITION_UPDATE_RATE_HZ = 100
 POSITION_UPDATE_PERIOD_SECONDS = 1.0 / POSITION_UPDATE_RATE_HZ
 SUPPORTED_POSITION_UPDATE_RATES_HZ = (100, 200, 500)
 POSITION_KEEPALIVE_SECONDS = 0.5
-POSITION_F5_ACCELERATION = 2
+# The Pi sends a jerk-limited reference at up to 500 Hz, so the drive's own
+# speed ramp must respond quickly enough to track those already-smoothed
+# setpoints. With F5 acc=2, a 30 dps Pan canary reached only 26 dps and the
+# 0x32 speed readback lagged the planner by about a second. Stewart's F5 path
+# uses 100; keep a slow ramp only for passive endpoint keepalives.
+POSITION_F5_ACCELERATION = 100
+POSITION_F5_HOLD_ACCELERATION = 2
 MAX_CONFIGURABLE_POSITION_SPEED_DPS = 960.0
 F5_SPEED_PARAMETER_BASE_SUBDIVISION = 16
 # On this gimbal, an F5 limit at the nominal RPM can read back one RPM high
@@ -1124,7 +1130,7 @@ class PlannedMotionRuntime:
                     state.last_reference.position_deg,
                 ),
                 speed_limit_rpm=self._position_speed_limit_rpm(state),
-                acceleration=POSITION_F5_ACCELERATION,
+                acceleration=POSITION_F5_HOLD_ACCELERATION,
                 generation=state.generation,
                 mode=state.last_reference.active_mode,
                 position_deg=state.last_reference.position_deg,

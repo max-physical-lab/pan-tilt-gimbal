@@ -365,9 +365,13 @@ def test_target_path_is_jerk_limited_and_requires_encoder_confirmation() -> None
 
     assert final_setpoint is not None
     assert final_setpoint.target_coordinate_counts == 123_456 + round(10 * 16384 * 4 / 360)
+    assert final_setpoint.acceleration == 100
     assert runtime.state_for_axis(2) == "settling"
     assert runtime.has_active_motion(2)
-    assert runtime.hold_setpoint(2) == final_setpoint
+    hold_setpoint = runtime.hold_setpoint(2)
+    assert hold_setpoint is not None
+    assert hold_setpoint.target_coordinate_counts == final_setpoint.target_coordinate_counts
+    assert hold_setpoint.acceleration == 2
 
     for index in range(3):
         state = runtime.update_feedback(
