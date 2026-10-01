@@ -1464,6 +1464,8 @@ class MotionSpeedLadderRuntime:
             data = metrics["axes"][str(axis)]
             distribution = data["update_interval_ms"] or {}
             measured = data["measured_update_rate_hz"]
+            velocity_cap = group.get("velocity_cap_dps")
+            drive_peak = data.get("drive_readback_peak_velocity_dps")
             checks.append({
                 "axis": axis,
                 "rate_at_least_90_percent": measured is not None and measured >= 0.9 * rate_hz,
@@ -1472,6 +1474,15 @@ class MotionSpeedLadderRuntime:
                 "deadline_misses_at_most_1_percent": data["deadline_miss_ratio"] is not None and data["deadline_miss_ratio"] <= 0.01,
                 "f5_position_commands_present": data["f5_command_count"] >= 1,
                 "drive_speed_readback_present": data["drive_speed_readback_count"] >= 1,
+                "drive_readback_not_above_velocity_cap": (
+                    True
+                    if velocity_cap is None
+                    else (
+                        isinstance(drive_peak, (int, float))
+                        and math.isfinite(float(drive_peak))
+                        and float(drive_peak) <= float(velocity_cap)
+                    )
+                ),
                 "no_f5_write_errors": data["f5_write_error_count"] == 0,
                 "encoder_settled": data["encoder_settling_readback_count"] >= 2 and data["encoder_endpoint_error_degrees"] is not None and data["encoder_endpoint_error_degrees"] <= 0.20,
             })
@@ -1484,6 +1495,7 @@ class MotionSpeedLadderRuntime:
         safety_data_checks = (
             "f5_position_commands_present",
             "drive_speed_readback_present",
+            "drive_readback_not_above_velocity_cap",
             "no_f5_write_errors",
             "encoder_settled",
         )
@@ -1518,6 +1530,7 @@ class MotionSpeedLadderRuntime:
                 for key in (
                     "f5_position_commands_present",
                     "drive_speed_readback_present",
+                    "drive_readback_not_above_velocity_cap",
                     "no_f5_write_errors",
                     "encoder_settled",
                 )
