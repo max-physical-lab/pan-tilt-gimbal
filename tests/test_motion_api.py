@@ -324,13 +324,14 @@ def test_speed_ladder_session_api_starts_cancels_and_reports_status() -> None:
 
         def start(
             self,
-            seed: int,
+            seed: int | None,
             *,
             qualification_session_id: str | None = None,
+            resume_session_id: str | None = None,
         ) -> dict[str, object]:
             if self.fail_start:
                 raise SweepRuntimeError("a motion speed-ladder session is already active")
-            calls.append(("start", (seed, qualification_session_id)))
+            calls.append(("start", (seed, qualification_session_id, resume_session_id)))
             return {
                 "state": "preflight",
                 "seed": seed,
@@ -357,7 +358,7 @@ def test_speed_ladder_session_api_starts_cancels_and_reports_status() -> None:
             started = json.load(response)
             assert response.status == 202
         assert started["experiment"]["state"] == "preflight"
-        assert calls == [("start", (123, None))]
+        assert calls == [("start", (123, None, None))]
 
         reuse_request = Request(
             f"{base_url}/api/experiment/motion-speed-ladder",
@@ -375,7 +376,23 @@ def test_speed_ladder_session_api_starts_cancels_and_reports_status() -> None:
         assert reused["experiment"]["qualification_session_id"] == "57e59ca7-b56f-4afd-9438-c18ae6d6b100"
         assert calls[-1] == (
             "start",
-            (124, "57e59ca7-b56f-4afd-9438-c18ae6d6b100"),
+            (124, "57e59ca7-b56f-4afd-9438-c18ae6d6b100", None),
+        )
+
+        resume_request = Request(
+            f"{base_url}/api/experiment/motion-speed-ladder",
+            data=json.dumps({
+                "action": "start",
+                "resume_session_id": "61b97834-b46a-47c5-83ac-52252226b112",
+            }).encode(),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urlopen(resume_request, timeout=2) as response:
+            assert response.status == 202
+        assert calls[-1] == (
+            "start",
+            (None, None, "61b97834-b46a-47c5-83ac-52252226b112"),
         )
 
         invalid_reuse_request = Request(
@@ -386,6 +403,16 @@ def test_speed_ladder_session_api_starts_cancels_and_reports_status() -> None:
         )
         with pytest.raises(HTTPError) as error:
             urlopen(invalid_reuse_request, timeout=2)
+        assert error.value.code == 400
+
+        invalid_resume_request = Request(
+            f"{base_url}/api/experiment/motion-speed-ladder",
+            data=json.dumps({"action": "start", "resume_session_id": 123}).encode(),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with pytest.raises(HTTPError) as error:
+            urlopen(invalid_resume_request, timeout=2)
         assert error.value.code == 400
 
         state.motion_speed_ladder_runtime.fail_start = True

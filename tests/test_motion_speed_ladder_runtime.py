@@ -37,6 +37,7 @@ class _FakeMotionPlant:
                 "state": "speed",
                 "reference_captured": False,
                 "position_range_degrees": {"minimum": -360.0, "maximum": 360.0},
+                "max_velocity_degrees_per_second": 15.0,
                 "trace_sequence": 0,
                 "observed_speed_sequence": 0,
                 "encoder_feedback_sequence": 0,
@@ -59,6 +60,7 @@ class _FakeMotionPlant:
         self.overspeed_dps = 16.5
         self.emergency_stop_count = 0
         self.stop_count = 0
+        self.move_calls: list[tuple[int, float, dict[int, float]]] = []
 
     def snapshot(self) -> dict:
         with self.lock:
@@ -84,6 +86,8 @@ class _FakeMotionPlant:
 
     def set_caps(self, session_id: str, caps: dict[int, float]) -> dict:
         self.caps = dict(caps)
+        for axis, cap in caps.items():
+            self.axes[str(axis)]["max_velocity_degrees_per_second"] = cap
         return {"status": "ok"}
 
     def set_can_enabled(self, session_id: str, axis: int, enabled: bool) -> dict:
@@ -101,6 +105,7 @@ class _FakeMotionPlant:
         return {"status": "ok", "requested_update_rate_hz": rate}
 
     def move_target(self, session_id: str, axis: int, target: float) -> dict:
+        self.move_calls.append((axis, target, dict(self.caps)))
         self._emit_motion((axis,))
         if self.fault_axis_on_move == axis:
             self.axes[str(axis)]["state"] = "fault"
@@ -230,6 +235,119 @@ class _FakeMotionPlant:
         )
 
 
+def _make_resumable_source(
+    runtime: MotionSpeedLadderRuntime,
+    archive_root: Path,
+    *,
+    session_id: str,
+    qualification_session_id: str,
+    seed: int,
+) -> None:
+    source_dir = archive_root / f"motion-speed-ladder-20261001T000000Z-{session_id}"
+    source_dir.mkdir(parents=True)
+    bounds = {1: (-60.0, 60.0), 2: (-180.0, 180.0)}
+    plans = runtime._build_targets(seed, bounds)
+    (source_dir / "session.json").write_text(json.dumps({
+        "schema": "pan-tilt-gimbal.motion-speed-ladder.session.v1",
+        "session_id": session_id,
+        "seed": seed,
+        "qualification_session_id": qualification_session_id,
+        "video_recording": False,
+    }), encoding="utf-8")
+    (source_dir / "plan.json").write_text(json.dumps({
+        "schema": "pan-tilt-gimbal.motion-speed-ladder.plan.v1",
+        "session_id": session_id,
+        "seed": seed,
+        "bounds_degrees": {str(axis): list(bounds[axis]) for axis in (1, 2)},
+        "targets_by_axis": {str(axis): plans[axis]["targets"] for axis in (1, 2)},
+        "continuous_waypoints_by_axis": {
+            str(axis): plans[axis]["waypoints"] for axis in (1, 2)
+        },
+        "synchronized_waypoints": plans["synchronized_waypoints"],
+    }), encoding="utf-8")
+    (source_dir / "events.jsonl").write_text(json.dumps({
+        "event": "holding_torque_restored_for_group",
+        "details": {
+            "references": {
+                "1": {"reference_coordinate_counts": 0},
+                "2": {"reference_coordinate_counts": 0},
+            },
+        },
+    }) + "\n", encoding="utf-8")
+    group_dir = source_dir / "groups" / "axis-1-15dps"
+    group_dir.mkdir(parents=True)
+    command_rows = [
+        {"axis": 1, "sequence": index, "move_index": index, "monotonic": float(index), "hold": False}
+        for index in (1, 2)
+    ]
+    speed_rows = [
+        {
+            "axis": 1,
+            "sequence": index,
+            "status": "ok",
+            "speed_rpm": 2,
+            "velocity_degrees_per_second": 2.0,
+        }
+        for index in (1, 2)
+    ]
+    encoder_rows = [
+        {
+            "axis": 1,
+            "move_index": index,
+            "monotonic": index + 0.1,
+            "tracking_error_degrees": 0.01,
+        }
+        for index in (1, 2)
+    ]
+    for filename, rows in (
+        ("commands.jsonl", command_rows),
+        ("drive-speed-readbacks.jsonl", speed_rows),
+        ("encoder-readbacks.jsonl", encoder_rows),
+    ):
+        (group_dir / filename).write_text(
+            "".join(json.dumps(row) + "\n" for row in rows),
+            encoding="utf-8",
+        )
+    (group_dir / "imu.jsonl").write_text('{"gyro_dps":[0,0,0]}\n', encoding="utf-8")
+    axis_metrics = {
+        "f5_command_count": 2,
+        "drive_speed_readback_count": 2,
+        "drive_readback_peak_velocity_dps": 2.0,
+        "measured_update_rate_hz": 100.0,
+        "update_interval_ms": {"p95": 10.0},
+        "command_loss_ratio": 0.0,
+        "deadline_miss_ratio": 0.0,
+        "f5_write_error_count": 0,
+        "encoder_endpoint_error_degrees": 0.01,
+        "encoder_endpoint_move_count": 2,
+        "encoder_expected_move_count": 2,
+        "encoder_endpoint_coverage_complete": True,
+    }
+    (group_dir / "summary.json").write_text(json.dumps({
+        "schema": "pan-tilt-gimbal.motion-speed-ladder.group.v1",
+        "group_id": "axis-1-15dps",
+        "stage": "speed_cap_ladder",
+        "axis": 1,
+        "velocity_cap_dps": 15,
+        "label": "Pan at 15 degrees/second cap",
+        "error": None,
+        "metrics": {
+            "requested_update_rate_hz": 100,
+            "axes": {"1": axis_metrics, "2": {}},
+        },
+    }), encoding="utf-8")
+    runtime._session_id = session_id
+    runtime._session_dir = source_dir
+    runtime._seed = seed
+    runtime._started_utc = datetime.now(timezone.utc).isoformat()
+    runtime._groups_planned = 15
+    runtime._groups_finished = 1
+    runtime._selected_update_rate_hz = 100
+    runtime._qualification_session_id = qualification_session_id
+    runtime._control_owner_retained = False
+    runtime._finalize_archive(source_dir, "failed", time.monotonic(), "simulated later-group fault")
+
+
 def test_ladder_plan_is_fixed_seed_bounded_and_contains_return_waypoint() -> None:
     bounds = {1: (-60.0, 60.0), 2: (-180.0, 180.0)}
     first = MotionSpeedLadderRuntime._build_targets(1234, bounds)
@@ -346,6 +464,51 @@ def test_timing_quality_misses_are_recorded_but_do_not_stop_ladder(tmp_path: Pat
     assert events.count('"event": "timing_quality_miss_recorded"') == 18
 
 
+def test_resume_reuses_only_the_checksummed_safe_prefix_and_continues_ladder(tmp_path: Path) -> None:
+    evidence_root = tmp_path / "observer-captures"
+    evidence_root.mkdir()
+    archive_root = tmp_path / "experiments"
+    archive_root.mkdir()
+    plant = _FakeMotionPlant(evidence_root)
+    runtime = plant.runtime(archive_root)
+    source_session_id = str(uuid.uuid4())
+    qualification_session_id = str(uuid.uuid4())
+    seed = 20261003
+    _make_resumable_source(
+        runtime,
+        archive_root,
+        session_id=source_session_id,
+        qualification_session_id=qualification_session_id,
+        seed=seed,
+    )
+    runtime._load_reusable_qualification = lambda _session_id: {
+        "source_session_id": qualification_session_id,
+        "source_manifest_sha256": "a" * 64,
+        "qualified_rates_hz": [100],
+        "selected_rate_hz": 100,
+        "summary_sha256_by_rate": {"100": "b" * 64},
+    }  # type: ignore[method-assign]
+
+    started = runtime.start(resume_session_id=source_session_id)
+    assert started["resumed_from_session_id"] == source_session_id
+    assert started["reused_group_ids"] == ["axis-1-15dps"]
+    assert started["seed"] == seed
+    assert started["qualification_session_id"] == qualification_session_id
+    runtime._thread.join(timeout=10.0)
+    assert runtime._thread is not None and not runtime._thread.is_alive()
+
+    status = runtime.snapshot()
+    assert status["state"] == "completed"
+    assert status["finished_groups"] == status["planned_groups"] == 15
+    assert status["reused_group_ids"] == ["axis-1-15dps"]
+    assert not any(axis == 1 and caps[1] == 15.0 for axis, _target, caps in plant.move_calls)
+    events = (runtime.find_session_dir(started["session_id"]) / "events.jsonl").read_text()
+    assert '"event": "resume_safe_prefix_reused"' in events
+    manifest = runtime.read_manifest(started["session_id"])
+    assert manifest["state"] == "completed"
+    assert manifest["finished_groups"] == 15
+
+
 def test_safety_data_gate_still_stops_before_next_rung(tmp_path: Path) -> None:
     evidence_root = tmp_path / "observer-captures"
     evidence_root.mkdir()
@@ -386,14 +549,48 @@ def test_measured_peak_above_velocity_cap_stops_before_next_rung(tmp_path: Path)
 
     status = runtime.snapshot()
     assert status["state"] == "failed"
-    assert status["finished_groups"] == 5
-    assert "drive_readback_not_above_velocity_cap" in (status["error"] or "")
+    assert status["finished_groups"] == 0
+    assert "live drive-speed safety cap exceeded" in (status["error"] or "")
+    assert plant.stop_count >= 1
     assert plant.can_enabled == {1: False, 2: False}
     session_dir = runtime.find_session_dir(started["session_id"])
-    assert not (session_dir / "groups" / "axis-1-30dps").exists()
+    assert not (session_dir / "groups" / "axis-1-15dps").exists()
     events = (session_dir / "events.jsonl").read_text()
-    assert '"event": "safety_data_gate_failed"' in events
-    assert "drive_readback_not_above_velocity_cap" in events
+    assert '"event": "live_speed_cap_exceeded"' in events
+    assert '"event": "live_speed_cap_stop"' in events
+
+
+def test_group_cap_reached_metric_uses_drive_readback_not_planned_velocity(tmp_path: Path) -> None:
+    evidence_root = tmp_path / "observer-captures"
+    evidence_root.mkdir()
+    runtime = _FakeMotionPlant(evidence_root).runtime(tmp_path / "experiments")
+    group_dir = tmp_path / "group"
+    group_dir.mkdir()
+    (group_dir / "commands.jsonl").write_text(
+        '{"axis":1,"sequence":1,"move_index":1,"monotonic":10.0,"velocity_degrees_per_second":15.0}\n',
+        encoding="utf-8",
+    )
+    (group_dir / "drive-speed-readbacks.jsonl").write_text(
+        '{"axis":1,"status":"ok","velocity_degrees_per_second":12.0}\n',
+        encoding="utf-8",
+    )
+    (group_dir / "encoder-readbacks.jsonl").write_text("", encoding="utf-8")
+    zero_baseline = {
+        key: 0
+        for key in (
+            "due_tick_count", "successful_f5_write_count", "missed_deadline_count",
+            "f5_write_error_count", "busy_tick_count",
+        )
+    }
+    metrics = runtime._group_metrics(
+        group_dir,
+        100,
+        {"velocity_cap_dps": 15},
+        {"1": zero_baseline, "2": zero_baseline},
+    )["axes"]["1"]
+
+    assert metrics["planned_velocity_cap_reached"] is True
+    assert metrics["velocity_cap_reached"] is False
 
 
 def test_rate_verdict_separates_timing_quality_from_safety_data() -> None:
