@@ -53,7 +53,7 @@ MOTION_STATUS_POLL_INTERVAL_SECONDS = 0.02
 HEALTH_MONITOR_INTERVAL_SECONDS = 0.5
 CAN_DISABLE_RETRY_TIMEOUT_SECONDS = 5.0
 CAN_DISABLE_RETRY_INTERVAL_SECONDS = 0.1
-TILT_PLANNER_HEADROOM_RATIO = 0.75
+VELOCITY_CAP_ATTAINMENT_RATIO = 0.9
 TILT_CAP_CANARY_TARGET_DEGREES = 150.0
 
 
@@ -1369,12 +1369,10 @@ class MotionSpeedLadderRuntime:
 
     @staticmethod
     def _planner_velocity_cap_dps(axis: int, requested_cap_dps: float) -> float:
-        """Leave measured headroom on Tilt after its observed 20% overshoot."""
+        """Plan to the requested speed cap; measure drive tracking separately."""
 
-        cap = float(requested_cap_dps)
-        if axis == 2 and cap >= 30.0:
-            return cap * TILT_PLANNER_HEADROOM_RATIO
-        return cap
+        del axis
+        return float(requested_cap_dps)
 
     @staticmethod
     def _cap_canary_moves(axis: int, requested_cap_dps: float) -> list[tuple[str, int, float]]:
@@ -2385,6 +2383,16 @@ class MotionSpeedLadderRuntime:
             drive_peak = data.get("drive_readback_peak_velocity_dps")
             checks.append({
                 "axis": axis,
+                "drive_peak_at_least_90_percent_of_velocity_cap": (
+                    True
+                    if velocity_cap is None
+                    else (
+                        isinstance(drive_peak, (int, float))
+                        and not isinstance(drive_peak, bool)
+                        and math.isfinite(float(drive_peak))
+                        and float(drive_peak) >= VELOCITY_CAP_ATTAINMENT_RATIO * float(velocity_cap)
+                    )
+                ),
                 "rate_at_least_90_percent": measured is not None and measured >= 0.9 * rate_hz,
                 "p95_interval_within_1_5_periods": distribution.get("p95") is not None and distribution["p95"] <= 1.5 * period_ms,
                 "command_loss_at_most_5_percent": data["command_loss_ratio"] is not None and data["command_loss_ratio"] <= 0.05,
@@ -2427,10 +2435,14 @@ class MotionSpeedLadderRuntime:
         safety_data_passed = all(
             check[key] for check in checks for key in safety_data_checks
         )
+        cap_attainment_passed = all(
+            check["drive_peak_at_least_90_percent_of_velocity_cap"] for check in checks
+        )
         return {
-            "passed": timing_quality_passed and safety_data_passed,
+            "passed": timing_quality_passed and safety_data_passed and cap_attainment_passed,
             "timing_quality_passed": timing_quality_passed,
             "safety_data_passed": safety_data_passed,
+            "cap_attainment_passed": cap_attainment_passed,
             "checks_by_axis": checks,
         }
 
@@ -2468,6 +2480,32 @@ class MotionSpeedLadderRuntime:
                 f"safety/data-integrity gate failed for {group.get('group_id')}: "
                 + (", ".join(failed_checks) or "incomplete safety verdict")
             )
+        if verdict.get("cap_attainment_passed") is not True:
+            misses = [
+                {
+                    "axis": check.get("axis"),
+                    "velocity_cap_dps": group.get("velocity_cap_dps"),
+                    "required_peak_dps": (
+                        None
+                        if group.get("velocity_cap_dps") is None
+                        else VELOCITY_CAP_ATTAINMENT_RATIO * float(group["velocity_cap_dps"])
+                    ),
+                    "measured_peak_dps": group.get("metrics", {}).get("axes", {}).get(
+                        str(check.get("axis")), {}
+                    ).get("drive_readback_peak_velocity_dps"),
+                }
+                for check in verdict.get("checks_by_axis", [])
+                if isinstance(check, dict)
+                and check.get("drive_peak_at_least_90_percent_of_velocity_cap") is not True
+            ]
+            self._append_event("velocity_cap_not_reached", {
+                "group_id": group.get("group_id"),
+                "phase": phase,
+                "continued_to_next_group": has_following_group,
+                "required_fraction": VELOCITY_CAP_ATTAINMENT_RATIO,
+                "misses": misses,
+                "rate_verdict": verdict,
+            })
         if verdict.get("timing_quality_passed") is not True:
             self._append_event("timing_quality_miss_recorded", {
                 "group_id": group.get("group_id"),

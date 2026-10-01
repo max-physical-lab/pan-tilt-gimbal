@@ -16,7 +16,6 @@ sys.path.insert(0, str(Path(__file__).parents[1] / "src"))
 from gimbalctl.motion_speed_ladder_runtime import (  # noqa: E402
     MotionSpeedLadderRuntime,
     SPEED_CAP_LADDER_DPS,
-    TILT_PLANNER_HEADROOM_RATIO,
     UPDATE_RATE_CANDIDATES_HZ,
     SweepRuntimeError,
 )
@@ -367,13 +366,11 @@ def test_ladder_plan_is_fixed_seed_bounded_and_contains_return_waypoint() -> Non
     assert UPDATE_RATE_CANDIDATES_HZ == (100, 200, 500)
 
 
-def test_tilt_rungs_use_headroom_and_bidirectional_canary() -> None:
+def test_tilt_rungs_plan_to_cap_and_use_bidirectional_canary() -> None:
     assert MotionSpeedLadderRuntime._planner_velocity_cap_dps(1, 30) == 30
     assert MotionSpeedLadderRuntime._planner_velocity_cap_dps(2, 15) == 15
-    assert MotionSpeedLadderRuntime._planner_velocity_cap_dps(2, 30) == pytest.approx(22.5)
-    assert MotionSpeedLadderRuntime._planner_velocity_cap_dps(2, 60) == pytest.approx(
-        60 * TILT_PLANNER_HEADROOM_RATIO
-    )
+    assert MotionSpeedLadderRuntime._planner_velocity_cap_dps(2, 30) == 30
+    assert MotionSpeedLadderRuntime._planner_velocity_cap_dps(2, 60) == 60
     assert MotionSpeedLadderRuntime._cap_canary_moves(1, 30) == []
     assert MotionSpeedLadderRuntime._cap_canary_moves(2, 15) == []
     assert MotionSpeedLadderRuntime._cap_canary_moves(2, 30) == [
@@ -408,6 +405,7 @@ def test_ladder_session_runs_fully_offline_and_seals_manifest(tmp_path: Path) ->
     assert events.count('"event": "holding_torque_released_between_groups"') == 17
     assert events.count('"event": "holding_torque_restored_for_group"') == 18
     assert events.count('"event": "holding_torque_released_after_session"') == 1
+    assert events.count('"event": "velocity_cap_not_reached"') == 15
 
     manifest = runtime.read_manifest(status["session_id"])
     assert manifest["state"] == "completed"
@@ -462,7 +460,7 @@ def test_ladder_session_runs_fully_offline_and_seals_manifest(tmp_path: Path) ->
         .read_text(encoding="utf-8")
     )
     assert tilt_30_summary["velocity_cap_dps"] == 30
-    assert tilt_30_summary["planner_velocity_cap_dps"] == pytest.approx(22.5)
+    assert tilt_30_summary["planner_velocity_cap_dps"] == 30
     assert tilt_30_summary["preflight_canary"]["targets_degrees"] == [150.0, 0.0]
     assert [move["target_degrees"] for move in tilt_30_summary["moves"][:2]] == [150.0, 0.0]
     first_commands = first_group.parent / "commands.jsonl"
@@ -728,6 +726,29 @@ def test_rate_verdict_separates_timing_quality_from_safety_data() -> None:
     assert data_failure["passed"] is False
     assert data_failure["safety_data_passed"] is False
 
+    cap_miss_axis_metrics = {
+        **axis_metrics,
+        "measured_update_rate_hz": 100.0,
+        "update_interval_ms": {"p95": 10.0},
+        "command_loss_ratio": 0.0,
+        "deadline_miss_ratio": 0.0,
+        "f5_command_count": 3,
+        "drive_speed_readback_count": 3,
+        "drive_readback_peak_velocity_dps": 12.0,
+        "f5_write_error_count": 0,
+        "encoder_endpoint_coverage_complete": True,
+    }
+    cap_miss = MotionSpeedLadderRuntime._rate_verdict({
+        "axis": 1,
+        "velocity_cap_dps": 15.0,
+        "metrics": {"axes": {"1": cap_miss_axis_metrics}},
+    }, 100)
+    assert cap_miss["timing_quality_passed"] is True
+    assert cap_miss["safety_data_passed"] is True
+    assert cap_miss["cap_attainment_passed"] is False
+    assert cap_miss["passed"] is False
+    assert cap_miss["checks_by_axis"][0]["drive_peak_at_least_90_percent_of_velocity_cap"] is False
+
     over_cap_group = {
         "axis": 2,
         "velocity_cap_dps": 15.0,
@@ -810,11 +831,11 @@ def test_can_disable_retries_only_while_drive_reports_motion(tmp_path: Path) -> 
     assert failed["reason"] == "can_timeout"
 
 
-def test_live_speed_guard_uses_requested_cap_with_planner_headroom(tmp_path: Path) -> None:
+def test_live_speed_guard_uses_requested_cap_without_planner_headroom(tmp_path: Path) -> None:
     evidence_root = tmp_path / "observer-captures"
     evidence_root.mkdir()
     plant = _FakeMotionPlant(evidence_root)
-    plant.axes["2"]["max_velocity_degrees_per_second"] = 22.5
+    plant.axes["2"]["max_velocity_degrees_per_second"] = 30.0
     runtime = plant.runtime(tmp_path / "experiments")
     runtime._stop_and_wait = lambda _session_id: True  # type: ignore[method-assign]
 
