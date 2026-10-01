@@ -14,6 +14,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).parents[1] / "src"))
 
 from gimbalctl.motion_speed_ladder_runtime import (  # noqa: E402
+    CAP_CANARY_PROFILE,
     MotionSpeedLadderRuntime,
     SPEED_CAP_LADDER_DPS,
     UPDATE_RATE_CANDIDATES_HZ,
@@ -24,9 +25,9 @@ from gimbalctl.motion_speed_ladder_runtime import (  # noqa: E402
 
 @pytest.mark.parametrize(
     ("cap_dps", "expected_scale", "expected_field"),
-    [(15.0, 0.9, 9), (30.0, 0.95, 19), (60.0, 0.975, 39)],
+    [(15.0, 0.9, 9), (30.0, 1.0, 20), (60.0, 1.0, 40)],
 )
-def test_tilt_f5_scale_accounts_for_one_rpm_readback_bias(
+def test_tilt_f5_scale_keeps_15dps_guard_but_preserves_higher_cap_reachability(
     cap_dps: float,
     expected_scale: float,
     expected_field: int,
@@ -402,32 +403,57 @@ def test_ladder_plan_is_fixed_seed_bounded_and_contains_return_waypoint() -> Non
     assert UPDATE_RATE_CANDIDATES_HZ == (100, 200, 500)
 
 
-def test_axis_rungs_plan_to_cap_and_scale_canary_to_limits_and_available_range() -> None:
+def test_axis_rungs_plan_to_cap_and_scale_canary_for_a_measurable_cruise_window() -> None:
     assert MotionSpeedLadderRuntime._planner_velocity_cap_dps(1, 30) == 30
     assert MotionSpeedLadderRuntime._planner_velocity_cap_dps(2, 15) == 15
     assert MotionSpeedLadderRuntime._planner_velocity_cap_dps(2, 30) == 30
     assert MotionSpeedLadderRuntime._planner_velocity_cap_dps(2, 60) == 60
     assert MotionSpeedLadderRuntime._cap_canary_moves(
-        1, 30, (-60.0, 60.0), max_acceleration_dps2=20.0, max_jerk_dps3=80.0
+        1, 30, (-60.0, 60.0)
     ) == [
-        ("target", 1, 55.0),
+        ("target", 1, -58.0),
+        ("target", 1, 58.0),
         ("target", 1, 0.0),
     ]
     assert MotionSpeedLadderRuntime._cap_canary_moves(
-        2, 15, (-180.0, 180.0), max_acceleration_dps2=20.0, max_jerk_dps3=80.0
+        2, 15, (-180.0, 180.0)
     ) == []
     assert MotionSpeedLadderRuntime._cap_canary_moves(
-        2, 30, (-180.0, 180.0), max_acceleration_dps2=20.0, max_jerk_dps3=80.0
+        2, 30, (-180.0, 180.0)
     ) == [
-        ("target", 2, 55.0),
+        ("target", 2, -178.0),
+        ("target", 2, 178.0),
         ("target", 2, 0.0),
     ]
     assert MotionSpeedLadderRuntime._cap_canary_moves(
-        1, 60, (-60.0, 60.0), max_acceleration_dps2=20.0, max_jerk_dps3=80.0
-    )[0] == ("target", 1, 60.0)
+        1, 60, (-60.0, 60.0)
+    ) == [
+        ("target", 1, -58.0),
+        ("target", 1, 58.0),
+        ("target", 1, 0.0),
+    ]
     assert MotionSpeedLadderRuntime._cap_canary_moves(
-        1, 30, (-20.0, 20.0), max_acceleration_dps2=10.0, max_jerk_dps3=40.0
-    )[0] == ("target", 1, 20.0)
+        1, 30, (-20.0, 20.0)
+    ) == [
+        ("target", 1, -18.0),
+        ("target", 1, 18.0),
+        ("target", 1, 0.0),
+    ]
+    assert MotionSpeedLadderRuntime._archived_canary_matches_current(
+        1,
+        30,
+        (-60.0, 60.0),
+        {
+            "profile": CAP_CANARY_PROFILE,
+            "targets_degrees": [-58.0, 58.0, 0.0],
+        },
+    )
+    assert not MotionSpeedLadderRuntime._archived_canary_matches_current(
+        1,
+        30,
+        (-60.0, 60.0),
+        {"targets_degrees": [55.0, 0.0]},
+    )
 
 
 def test_ladder_session_runs_fully_offline_and_seals_manifest(tmp_path: Path) -> None:
@@ -498,6 +524,7 @@ def test_ladder_session_runs_fully_offline_and_seals_manifest(tmp_path: Path) ->
         for cap in SPEED_CAP_LADDER_DPS
     ] + ["dual-axis-960dps"]
     assert plan["group_execution_order"] == expected_group_order
+    assert plan["cap_canary_profile"] == CAP_CANARY_PROFILE
     event_rows = [json.loads(line) for line in events.splitlines()]
     started_group_ids = [
         row["details"]["group_id"]
@@ -517,7 +544,7 @@ def test_ladder_session_runs_fully_offline_and_seals_manifest(tmp_path: Path) ->
     assert selection_event["results"][-1]["safety_data_passed"] is True
     assert plan["f5_speed_command_policy_by_axis"] == {
         "1": "nominal_cap",
-        "2": "nominal_cap_minus_one_representable_f5_rpm",
+        "2": "15dps_minus_one_rpm_otherwise_nominal_cap",
     }
     assert plan["panel_default_f5_speed_command_scale_by_axis"] == {"1": 0.97, "2": 0.97}
     assert len(plan["targets_by_axis"]["1"]) == 10
@@ -535,8 +562,13 @@ def test_ladder_session_runs_fully_offline_and_seals_manifest(tmp_path: Path) ->
     )
     assert tilt_30_summary["velocity_cap_dps"] == 30
     assert tilt_30_summary["planner_velocity_cap_dps"] == 30
-    assert tilt_30_summary["preflight_canary"]["targets_degrees"] == [55.0, 0.0]
-    assert [move["target_degrees"] for move in tilt_30_summary["moves"][:2]] == [55.0, 0.0]
+    assert tilt_30_summary["preflight_canary"]["profile"] == CAP_CANARY_PROFILE
+    assert tilt_30_summary["preflight_canary"]["targets_degrees"] == [-178.0, 178.0, 0.0]
+    assert [move["target_degrees"] for move in tilt_30_summary["moves"][:3]] == [
+        -178.0,
+        178.0,
+        0.0,
+    ]
     first_commands = first_group.parent / "commands.jsonl"
     waypoint_start = next(
         json.loads(line)

@@ -54,13 +54,13 @@ def motion_speed_ladder_f5_command_scale(
     velocity_cap_dps: float,
     motor_subdivision: int,
 ) -> float:
-    """Set Tilt one representable F5 RPM below nominal to bound readback bias.
+    """Choose the Tilt F5 scale without making the measured cap unreachable.
 
-    The 15 dps Tilt rung showed an F5 field of 10 RPM reading back as 11 RPM.
-    At 4:1 gearing and 16 subdivisions, one 0x32 RPM step is 1.5 platform
-    degrees/second, which exceeded the unchanged 16 dps safety line. Pan keeps
-    its nominal F5 field; its separate 30 dps tracking shortfall needs a
-    headroom experiment rather than a relaxed cap guard.
+    At 15 dps the nominal 10 RPM field once read back as 11 RPM, or 16.5
+    platform degrees/second. Use one RPM less at that rung. For 30 dps and
+    above, use the nominal field: one 0x32 RPM step is 1.5 platform dps on
+    Tilt, so subtracting one RPM would make the requested cap impossible to
+    pass the strict +/-1 dps attainment gate.
     """
 
     if axis == 1:
@@ -73,6 +73,8 @@ def motion_speed_ladder_f5_command_scale(
         or not 1 <= motor_subdivision <= 256
     ):
         raise ValueError("motor_subdivision must be an integer from 1 to 256")
+    if velocity_cap_dps > 15.0:
+        return EXPERIMENT_F5_SPEED_COMMAND_SCALE
     nominal_field = (
         velocity_cap_dps
         * TILT_GEAR_REDUCTION_RATIO
@@ -102,6 +104,9 @@ CAN_DISABLE_RETRY_INTERVAL_SECONDS = 0.1
 STOP_FEEDBACK_MAX_AGE_SECONDS = 0.5
 STOP_FEEDBACK_REQUIRED_SAMPLES = 3
 STOPPED_RESIDUAL_REQUIRED_SAMPLES = 8
+# Leave a small margin inside the experiment's already-bounded soft range.
+CAP_CANARY_EDGE_MARGIN_DEGREES = 2.0
+CAP_CANARY_PROFILE = "bounded-full-range-sweep-v2"
 # Drive speed readback is quantized; count a cap as attained only within 1 degree/second.
 VELOCITY_CAP_READBACK_TOLERANCE_DPS = 1.0
 
@@ -843,6 +848,31 @@ class MotionSpeedLadderRuntime:
                 or summary.get("velocity_cap_dps") != expected_cap
             ):
                 break
+            if expected_axis and expected_cap >= 30:
+                bounds_by_axis = source_plan.get("bounds_degrees")
+                raw_bounds = (
+                    bounds_by_axis.get(str(expected_axis))
+                    if isinstance(bounds_by_axis, dict)
+                    else None
+                )
+                if (
+                    not isinstance(raw_bounds, list)
+                    or len(raw_bounds) != 2
+                    or any(
+                        isinstance(value, bool)
+                        or not isinstance(value, (int, float))
+                        or not math.isfinite(float(value))
+                        for value in raw_bounds
+                    )
+                ):
+                    break
+                if not self._archived_canary_matches_current(
+                    expected_axis,
+                    expected_cap,
+                    (float(raw_bounds[0]), float(raw_bounds[1])),
+                    summary.get("preflight_canary"),
+                ):
+                    break
             metrics = summary.get("metrics")
             axis_metrics = metrics.get("axes") if isinstance(metrics, dict) else None
             if not isinstance(axis_metrics, dict):
@@ -1149,9 +1179,10 @@ class MotionSpeedLadderRuntime:
                 "holding_torque_policy": "release-between-completed-groups-and-after-session",
                 "group_execution_order": remaining_group_ids,
                 "bounds_degrees": {str(axis): list(bounds[axis]) for axis in (1, 2)},
+                "cap_canary_profile": CAP_CANARY_PROFILE,
                 "f5_speed_command_policy_by_axis": {
                     "1": "nominal_cap",
-                    "2": "nominal_cap_minus_one_representable_f5_rpm",
+                    "2": "15dps_minus_one_rpm_otherwise_nominal_cap",
                 },
                 "panel_default_f5_speed_command_scale_by_axis": {
                     str(axis): captured[axis].get("f5_speed_command_scale")
@@ -1267,18 +1298,7 @@ class MotionSpeedLadderRuntime:
                 caps_by_axis[axis] = planner_cap
                 self.set_velocity_caps(session_id, caps_by_axis)
                 values = plans[axis]["targets"]
-                motion_limits = captured[axis]
-                canary_moves = self._cap_canary_moves(
-                    axis,
-                    cap,
-                    bounds[axis],
-                    max_acceleration_dps2=float(
-                        motion_limits["max_acceleration_degrees_per_second_squared"]
-                    ),
-                    max_jerk_dps3=float(
-                        motion_limits["max_jerk_degrees_per_second_cubed"]
-                    ),
-                )
+                canary_moves = self._cap_canary_moves(axis, cap, bounds[axis])
                 moves: list[tuple[str, int, Any]] = list(canary_moves)
                 for target in values:
                     moves.extend((("target", axis, target), ("target", axis, 0.0)))
@@ -1296,6 +1316,7 @@ class MotionSpeedLadderRuntime:
                         "planner_velocity_cap_dps": planner_cap,
                         "preflight_canary": {
                             "enabled": bool(canary_moves),
+                            "profile": CAP_CANARY_PROFILE if canary_moves else None,
                             "targets_degrees": [target for _, _, target in canary_moves],
                             "purpose": "check both directions before the full group" if canary_moves else None,
                         },
@@ -1507,42 +1528,54 @@ class MotionSpeedLadderRuntime:
         axis: int,
         requested_cap_dps: float,
         bounds: tuple[float, float],
-        *,
-        max_acceleration_dps2: float,
-        max_jerk_dps3: float,
     ) -> list[tuple[str, int, float]]:
+        """Add a long safe-range sweep so drive readback can observe a cap plateau.
+
+        A minimum-distance rest-to-rest move can touch its planned cap for less
+        time than the 10 Hz 0x32 speed readback interval. Sweep between both
+        sides of the bounded research range to leave useful cruise time; the
+        planner and drive readback still decide whether the requested cap is
+        physically reachable under the configured acceleration and jerk.
+        """
         if requested_cap_dps < 30:
             return []
         if axis not in (1, 2):
             return []
         low, high = bounds
-        positive_excursion = max(0.0, high)
-        negative_excursion = max(0.0, -low)
-        direction, available_excursion = (
-            (1.0, positive_excursion)
-            if positive_excursion >= negative_excursion
-            else (-1.0, negative_excursion)
-        )
-        jerk_time = min(
-            max_acceleration_dps2 / max_jerk_dps3,
-            math.sqrt(requested_cap_dps / max_jerk_dps3),
-        )
-        constant_acceleration_time = max(
-            0.0,
-            requested_cap_dps / max_acceleration_dps2 - jerk_time,
-        )
-        rest_to_rest_distance = requested_cap_dps * (
-            2.0 * jerk_time + constant_acceleration_time
-        )
-        target_excursion = min(
-            available_excursion,
-            math.ceil(rest_to_rest_distance + max(2.0, rest_to_rest_distance * 0.025)),
-        )
-        target = direction * target_excursion
-        return [
-            ("target", axis, target),
-            ("target", axis, 0.0),
+        margin = min(CAP_CANARY_EDGE_MARGIN_DEGREES, max(0.0, (high - low) / 20.0))
+        negative_target = min(0.0, low + margin)
+        positive_target = max(0.0, high - margin)
+        if negative_target < 0.0 < positive_target:
+            return [
+                ("target", axis, negative_target),
+                ("target", axis, positive_target),
+                ("target", axis, 0.0),
+            ]
+        target = negative_target if abs(negative_target) >= abs(positive_target) else positive_target
+        if target == 0.0:
+            return []
+        return [("target", axis, target), ("target", axis, 0.0)]
+
+    @classmethod
+    def _archived_canary_matches_current(
+        cls,
+        axis: int,
+        requested_cap_dps: float,
+        bounds: tuple[float, float],
+        archived_canary: Any,
+    ) -> bool:
+        if requested_cap_dps < 30:
+            return True
+        if not isinstance(archived_canary, dict):
+            return False
+        expected_targets = [
+            target
+            for _, _, target in cls._cap_canary_moves(axis, requested_cap_dps, bounds)
         ]
+        return (
+            archived_canary.get("profile") == CAP_CANARY_PROFILE
+            and archived_canary.get("targets_degrees") == expected_targets
+        )
 
     def _set_can_disabled_with_retry(self, session_id: str, node_id: int) -> dict[str, Any]:
         """Retry only the drive's verified-moving response while it decelerates.
