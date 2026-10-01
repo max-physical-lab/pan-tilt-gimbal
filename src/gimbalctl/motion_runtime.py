@@ -39,6 +39,13 @@ POSITION_KEEPALIVE_SECONDS = 0.5
 POSITION_F5_ACCELERATION = 2
 MAX_CONFIGURABLE_POSITION_SPEED_DPS = 960.0
 F5_SPEED_PARAMETER_BASE_SUBDIVISION = 16
+# Empirical F5 command-to-speed calibration for the installed gimbal. Pan's
+# 15 dps reference group used field 14 and stayed at or below 15 dps. Tilt's
+# 15 dps group used field 9 but briefly read 12 motor RPM (18 platform dps),
+# so its F5 field is derated by 25% while the software trajectory cap remains
+# the requested research cap. The live drive-speed guard remains authoritative.
+PAN_F5_SPEED_COMMAND_SCALE = 0.95
+TILT_F5_SPEED_COMMAND_SCALE = 0.75
 POSITION_STOP_SPEED_EPSILON_DPS = 0.05
 POSITION_SETTLE_VELOCITY_EPSILON_DPS = 0.01
 POSITION_SETTLE_ACCELERATION_EPSILON_DPS2 = 0.05
@@ -62,14 +69,16 @@ def _f5_speed_limit_rpm(
     gear_reduction_ratio: float,
     *,
     motor_subdivision: int = F5_SPEED_PARAMETER_BASE_SUBDIVISION,
+    speed_command_scale: float = 1.0,
 ) -> int:
     """Convert platform degrees/second to a safe integer F5 speed field.
 
     SERVO42D calibrates its speed field to real motor RPM at 16 subdivisions.
     Other subdivisions scale actual RPM as ``field * 16 / subdivision``.
-    Floor in command-field space so the drive limit cannot exceed the
-    platform-space cap. Reject caps below one representable field instead of
-    silently commanding a speed above the requested cap.
+    Apply the axis-specific empirical command scale before flooring. The
+    research runner separately checks measured drive speed because the F5
+    field is not a substitute for live hardware verification. Reject caps
+    below one representable field instead of silently exceeding the cap.
     """
 
     if (
@@ -78,11 +87,19 @@ def _f5_speed_limit_rpm(
         or not 1 <= motor_subdivision <= 256
     ):
         raise ValueError("motor_subdivision must be an integer from 1 to 256")
+    if (
+        isinstance(speed_command_scale, bool)
+        or not isinstance(speed_command_scale, (int, float))
+        or not math.isfinite(float(speed_command_scale))
+        or not 0.0 < float(speed_command_scale) <= 1.0
+    ):
+        raise ValueError("speed_command_scale must be finite and in (0, 1]")
     command_value = (
         max_velocity_dps
         * gear_reduction_ratio
         * motor_subdivision
         / (6.0 * F5_SPEED_PARAMETER_BASE_SUBDIVISION)
+        * float(speed_command_scale)
     )
     limit = math.floor(command_value + 1e-9)
     if limit < 1:
@@ -96,6 +113,7 @@ class MotionAxisProfile:
     name: str
     gear_reduction_ratio: float
     limits: AxisLimits
+    f5_speed_command_scale: float = 1.0
 
     @property
     def position_counts_per_platform_degree(self) -> float:
@@ -110,6 +128,7 @@ class MotionAxisProfile:
         return _f5_speed_limit_rpm(
             self.limits.max_velocity_dps,
             self.gear_reduction_ratio,
+            speed_command_scale=self.f5_speed_command_scale,
         )
 
     def target_coordinate(self, reference_counts: int, position_deg: float) -> int:
@@ -156,6 +175,7 @@ MOTION_AXIS_PROFILES = {
         node_id=1,
         name="Pan / 水平",
         gear_reduction_ratio=PAN_GEAR_REDUCTION_RATIO,
+        f5_speed_command_scale=PAN_F5_SPEED_COMMAND_SCALE,
         limits=AxisLimits(
             max_velocity_dps=_positive_limit_from_environment(
                 "GIMBAL_PAN_MAX_VELOCITY_DPS",
@@ -178,6 +198,7 @@ MOTION_AXIS_PROFILES = {
         node_id=2,
         name="Tilt / 垂直",
         gear_reduction_ratio=TILT_GEAR_REDUCTION_RATIO,
+        f5_speed_command_scale=TILT_F5_SPEED_COMMAND_SCALE,
         limits=AxisLimits(
             max_velocity_dps=_positive_limit_from_environment(
                 "GIMBAL_TILT_MAX_VELOCITY_DPS",
@@ -348,6 +369,7 @@ class PlannedMotionRuntime:
                 value,
                 state.profile.gear_reduction_ratio,
                 motor_subdivision=state.motor_subdivision,
+                speed_command_scale=state.profile.f5_speed_command_scale,
             )
             state.limits = limits
             state.planner = JerkLimitedAxisPlanner(limits, initial_position_deg=current_position)
@@ -361,6 +383,7 @@ class PlannedMotionRuntime:
                 "max_jerk_dps3": limits.max_jerk_dps3,
                 "f5_speed_limit_rpm": speed_command_value,
                 "f5_speed_command_value": speed_command_value,
+                "f5_speed_command_scale": state.profile.f5_speed_command_scale,
                 "motor_subdivision": state.motor_subdivision,
                 "f5_effective_speed_limit_motor_rpm": (
                     speed_command_value
@@ -383,6 +406,7 @@ class PlannedMotionRuntime:
             limits.max_velocity_dps,
             state.profile.gear_reduction_ratio,
             motor_subdivision=state.motor_subdivision,
+            speed_command_scale=state.profile.f5_speed_command_scale,
         )
 
     @staticmethod
@@ -430,6 +454,7 @@ class PlannedMotionRuntime:
                 base_limits.max_velocity_dps,
                 profile.gear_reduction_ratio,
                 motor_subdivision=motor_subdivision,
+                speed_command_scale=profile.f5_speed_command_scale,
             )
             if minimum_angle_deg is None and maximum_angle_deg is None:
                 if base_limits.minimum_angle_deg is not None:
@@ -1506,6 +1531,7 @@ class PlannedMotionRuntime:
             },
             "gear_reduction_ratio_motor_rev_per_platform_rev": state.profile.gear_reduction_ratio,
             "motor_subdivision": state.motor_subdivision,
+            "f5_speed_command_scale": state.profile.f5_speed_command_scale,
             "max_velocity_degrees_per_second": (
                 state.limits or state.profile.limits
             ).max_velocity_dps,

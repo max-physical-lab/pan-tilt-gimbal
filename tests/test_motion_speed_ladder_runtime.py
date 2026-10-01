@@ -38,6 +38,7 @@ class _FakeMotionPlant:
                 "reference_captured": False,
                 "position_range_degrees": {"minimum": -360.0, "maximum": 360.0},
                 "max_velocity_degrees_per_second": 15.0,
+                "f5_speed_command_scale": 0.95 if axis == 1 else 0.75,
                 "trace_sequence": 0,
                 "observed_speed_sequence": 0,
                 "encoder_feedback_sequence": 0,
@@ -78,6 +79,7 @@ class _FakeMotionPlant:
                     "reference_captured": True,
                     "reference_coordinate_counts": 0,
                     "position_range_degrees": state["position_range_degrees"],
+                    "f5_speed_command_scale": state["f5_speed_command_scale"],
                 },
             }
 
@@ -415,6 +417,21 @@ def test_ladder_session_runs_fully_offline_and_seals_manifest(tmp_path: Path) ->
 
     plan_path = runtime.artifact_path(status["session_id"], "plan.json")
     plan = json.loads(plan_path.read_text(encoding="utf-8"))
+    expected_group_order = [
+        f"axis-{axis}-{cap}dps"
+        for axis in (1, 2)
+        for cap in SPEED_CAP_LADDER_DPS
+    ] + ["dual-axis-960dps"]
+    assert plan["group_execution_order"] == expected_group_order
+    event_rows = [json.loads(line) for line in events.splitlines()]
+    started_group_ids = [
+        row["details"]["group_id"]
+        for row in event_rows
+        if row.get("event") == "group_started"
+        and row.get("details", {}).get("group_id") in expected_group_order
+    ]
+    assert started_group_ids == expected_group_order
+    assert plan["f5_speed_command_scale_by_axis"] == {"1": 0.95, "2": 0.75}
     assert len(plan["targets_by_axis"]["1"]) == 10
     assert len(plan["continuous_waypoints_by_axis"]["2"]) == 13
     assert (runtime.find_session_dir(status["session_id"]) / "groups" / "dual-axis-960dps" / "imu.jsonl").is_file()

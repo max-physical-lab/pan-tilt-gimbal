@@ -34,6 +34,11 @@ from .gimbal_sweep_runtime import (
 
 
 SPEED_CAP_LADDER_DPS = (15, 30, 60, 120, 240, 480, 960)
+SPEED_CAP_GROUP_ORDER = tuple(
+    (axis, cap, f"axis-{axis}-{cap}dps")
+    for axis in (1, 2)
+    for cap in SPEED_CAP_LADDER_DPS
+)
 UPDATE_RATE_CANDIDATES_HZ = (100, 200, 500)
 SINGLE_POINT_TARGET_COUNT = 10
 CONTINUOUS_WAYPOINT_COUNT = 12
@@ -233,6 +238,9 @@ class MotionSpeedLadderRuntime:
                 "created_at_utc": self._started_utc,
                 "state": "preflight",
                 "speed_caps_degrees_per_second": list(SPEED_CAP_LADDER_DPS),
+                "group_execution_order": [
+                    group_id for _, _, group_id in SPEED_CAP_GROUP_ORDER
+                ] + ["dual-axis-960dps"],
                 "update_rate_candidates_hz": list(UPDATE_RATE_CANDIDATES_HZ),
                 "qualification_session_id": qualification_session_id,
                 "reused_qualification": qualification,
@@ -713,14 +721,27 @@ class MotionSpeedLadderRuntime:
         if source_references is None:
             raise SweepRuntimeError("resume source has no complete initial position-reference evidence")
 
-        reused_group_ids: list[str] = []
-        reused_group_source_session_ids: dict[str, str] = {}
-        last_group_result: dict[str, Any] | None = None
-        ordered_groups = [
+        recorded_group_order = source_plan.get("group_execution_order")
+        legacy_group_order = [
             f"axis-{axis}-{cap}dps"
             for cap in SPEED_CAP_LADDER_DPS
             for axis in (1, 2)
         ] + ["dual-axis-960dps"]
+        expected_group_order = [
+            group_id for _, _, group_id in SPEED_CAP_GROUP_ORDER
+        ] + ["dual-axis-960dps"]
+        if recorded_group_order is None:
+            # Archives created before the axis-major schedule used cap-major
+            # order; keep their existing safe prefix resumable.
+            ordered_groups = legacy_group_order
+        elif recorded_group_order == expected_group_order:
+            ordered_groups = expected_group_order
+        else:
+            raise SweepRuntimeError("resume source contains an unsupported group execution order")
+
+        reused_group_ids: list[str] = []
+        reused_group_source_session_ids: dict[str, str] = {}
+        last_group_result: dict[str, Any] | None = None
         for group_id in ordered_groups:
             prefix = f"groups/{group_id}/"
             required = (
@@ -963,9 +984,7 @@ class MotionSpeedLadderRuntime:
             if self._cancel.is_set():
                 raise SweepRuntimeError("cancelled before position references were captured")
             remaining_group_ids = [
-                f"axis-{axis}-{cap}dps"
-                for cap in SPEED_CAP_LADDER_DPS
-                for axis in (1, 2)
+                group_id for _, _, group_id in SPEED_CAP_GROUP_ORDER
             ] + ["dual-axis-960dps"]
             first_pending_group = next(
                 (group_id for group_id in remaining_group_ids if group_id not in self._reused_group_ids),
@@ -1021,7 +1040,12 @@ class MotionSpeedLadderRuntime:
                     str(axis): value for axis, value in resume_offsets.items()
                 },
                 "holding_torque_policy": "release-between-completed-groups-and-after-session",
+                "group_execution_order": remaining_group_ids,
                 "bounds_degrees": {str(axis): list(bounds[axis]) for axis in (1, 2)},
+                "f5_speed_command_scale_by_axis": {
+                    str(axis): captured[axis].get("f5_speed_command_scale")
+                    for axis in (1, 2)
+                },
                 "targets_by_axis": {str(axis): plans[axis]["targets"] for axis in (1, 2)},
                 "continuous_waypoints_by_axis": {
                     str(axis): plans[axis]["waypoints"] for axis in (1, 2)
@@ -1108,58 +1132,54 @@ class MotionSpeedLadderRuntime:
                 references_captured = True
             self._check_runtime_interlocks()
             self.set_velocity_caps(session_id, {1: 15.0, 2: 15.0})
-            for cap in SPEED_CAP_LADDER_DPS:
+            for group_index, (axis, cap, group_id) in enumerate(SPEED_CAP_GROUP_ORDER):
                 if self._cancel.is_set():
                     raise SweepRuntimeError("cancelled before the next speed-cap rung")
-                for axis in (1, 2):
-                    group_id = f"axis-{axis}-{cap}dps"
-                    if group_id in self._reused_group_ids:
-                        continue
-                    if not references_captured:
-                        self._restore_drive_torque_for_group(session_id, group_id)
-                        references_captured = True
-                    self._check_runtime_interlocks()
-                    self.set_velocity_caps(session_id, {1: float(cap), 2: float(cap)})
-                    values = plans[axis]["targets"]
-                    moves: list[tuple[str, int, Any]] = []
-                    for target in values:
-                        moves.extend((("target", axis, target), ("target", axis, 0.0)))
-                    moves.append(("waypoints", axis, plans[axis]["waypoints"]))
-                    group = self._run_group(
-                        group_id=group_id,
-                        label=f"{'Pan' if axis == 1 else 'Tilt'} at {cap} degrees/second cap",
-                        run_dir=session_dir / "groups" / group_id,
-                        moves=moves,
-                        rate_hz=selected_rate,
-                        extra={
-                            "stage": "speed_cap_ladder",
-                            "axis": axis,
-                            "velocity_cap_dps": cap,
-                            "random_target_count": len(values),
-                            "continuous_waypoint_count": CONTINUOUS_WAYPOINT_COUNT,
-                        },
-                    )
-                    group["rate_verdict"] = self._rate_verdict(group, selected_rate)
-                    _write_new_json(group["run_dir"] / "summary.json", self._summary_for_archive(group))
-                    self._group_finished(group)
-                    self._record_group_gate_outcome(
-                        group,
-                        phase="speed_cap_ladder",
-                        has_following_group=True,
-                    )
-                    if axis == 1:
-                        next_group_id = f"axis-2-{cap}dps"
-                    elif cap != SPEED_CAP_LADDER_DPS[-1]:
-                        next_cap = SPEED_CAP_LADDER_DPS[SPEED_CAP_LADDER_DPS.index(cap) + 1]
-                        next_group_id = f"axis-1-{next_cap}dps"
-                    else:
-                        next_group_id = "dual-axis-960dps"
-                    self._release_drive_torque_between_groups(
-                        session_id,
-                        completed_group_id=group_id,
-                        next_group_id=next_group_id,
-                    )
-                    references_captured = False
+                if group_id in self._reused_group_ids:
+                    continue
+                if not references_captured:
+                    self._restore_drive_torque_for_group(session_id, group_id)
+                    references_captured = True
+                self._check_runtime_interlocks()
+                self.set_velocity_caps(session_id, {1: float(cap), 2: float(cap)})
+                values = plans[axis]["targets"]
+                moves: list[tuple[str, int, Any]] = []
+                for target in values:
+                    moves.extend((("target", axis, target), ("target", axis, 0.0)))
+                moves.append(("waypoints", axis, plans[axis]["waypoints"]))
+                group = self._run_group(
+                    group_id=group_id,
+                    label=f"{'Pan' if axis == 1 else 'Tilt'} at {cap} degrees/second cap",
+                    run_dir=session_dir / "groups" / group_id,
+                    moves=moves,
+                    rate_hz=selected_rate,
+                    extra={
+                        "stage": "speed_cap_ladder",
+                        "axis": axis,
+                        "velocity_cap_dps": cap,
+                        "random_target_count": len(values),
+                        "continuous_waypoint_count": CONTINUOUS_WAYPOINT_COUNT,
+                    },
+                )
+                group["rate_verdict"] = self._rate_verdict(group, selected_rate)
+                _write_new_json(group["run_dir"] / "summary.json", self._summary_for_archive(group))
+                self._group_finished(group)
+                self._record_group_gate_outcome(
+                    group,
+                    phase="speed_cap_ladder",
+                    has_following_group=True,
+                )
+                next_group_id = (
+                    SPEED_CAP_GROUP_ORDER[group_index + 1][2]
+                    if group_index + 1 < len(SPEED_CAP_GROUP_ORDER)
+                    else "dual-axis-960dps"
+                )
+                self._release_drive_torque_between_groups(
+                    session_id,
+                    completed_group_id=group_id,
+                    next_group_id=next_group_id,
+                )
+                references_captured = False
 
             cap = SPEED_CAP_LADDER_DPS[-1]
             if "dual-axis-960dps" in self._reused_group_ids:
@@ -2194,6 +2214,7 @@ class MotionSpeedLadderRuntime:
                 "configured_max_acceleration_dps2": state.get("max_acceleration_degrees_per_second_squared"),
                 "configured_max_jerk_dps3": state.get("max_jerk_degrees_per_second_cubed"),
                 "motor_subdivision": state.get("motor_subdivision"),
+                "f5_speed_command_scale": state.get("f5_speed_command_scale"),
                 "f5_speed_limit_rpm": state.get("f5_speed_limit_rpm"),
                 "f5_speed_command_value": state.get("f5_speed_command_value"),
                 "f5_effective_speed_limit_motor_rpm": state.get("f5_effective_speed_limit_motor_rpm"),

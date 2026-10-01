@@ -4,10 +4,12 @@ import pytest
 
 from gimbalctl.motion_runtime import (
     MAX_CONFIGURABLE_POSITION_SPEED_DPS,
+    PAN_F5_SPEED_COMMAND_SCALE,
     POSITION_TRACKING_TOLERANCE_DEGREES,
     POSITION_UPDATE_PERIOD_SECONDS,
     POSITION_UPDATE_RATE_HZ,
     PlannedMotionRuntime,
+    TILT_F5_SPEED_COMMAND_SCALE,
     _positive_limit_from_environment,
 )
 
@@ -74,10 +76,12 @@ def test_velocity_cap_changes_per_axis_and_release_restores_configured_baseline(
     assert updated["previous_max_velocity_dps"] == 15.0
     assert updated["max_velocity_dps"] == 120.0
     assert runtime.snapshot()["axes"]["1"]["max_velocity_degrees_per_second"] == 120.0
-    assert runtime.snapshot()["axes"]["1"]["f5_speed_limit_rpm"] == 120
+    assert runtime.snapshot()["axes"]["1"]["f5_speed_limit_rpm"] == 114
+    assert runtime.snapshot()["axes"]["1"]["f5_speed_command_scale"] == PAN_F5_SPEED_COMMAND_SCALE
     assert runtime.snapshot()["axes"]["2"]["max_velocity_degrees_per_second"] == 15.0
     assert runtime.snapshot()["axes"]["2"]["motor_subdivision"] == 16
-    assert runtime.snapshot()["axes"]["2"]["f5_speed_limit_rpm"] == 10
+    assert runtime.snapshot()["axes"]["2"]["f5_speed_limit_rpm"] == 7
+    assert runtime.snapshot()["axes"]["2"]["f5_speed_command_scale"] == TILT_F5_SPEED_COMMAND_SCALE
 
     released = runtime.release_reference(1, now=0.1)
     assert released["released"] is True
@@ -85,13 +89,17 @@ def test_velocity_cap_changes_per_axis_and_release_restores_configured_baseline(
 
 
 @pytest.mark.parametrize(
-    ("node_id", "gear_ratio", "motor_subdivision"),
-    [(1, 6.0, 16), (2, 4.0, 12)],
+    ("node_id", "gear_ratio", "motor_subdivision", "speed_scale"),
+    [
+        (1, 6.0, 16, PAN_F5_SPEED_COMMAND_SCALE),
+        (2, 4.0, 12, TILT_F5_SPEED_COMMAND_SCALE),
+    ],
 )
 def test_f5_integer_speed_limit_accounts_for_drive_subdivision(
     node_id: int,
     gear_ratio: float,
     motor_subdivision: int,
+    speed_scale: float,
 ) -> None:
     runtime = PlannedMotionRuntime()
     runtime.capture_reference(
@@ -108,17 +116,21 @@ def test_f5_integer_speed_limit_accounts_for_drive_subdivision(
         result = runtime.set_velocity_cap(node_id, cap_dps)
         speed_command_value = result["f5_speed_command_value"]
         platform_limit_dps = speed_command_value * 16 / motor_subdivision * 6.0 / gear_ratio
-        expected_command_value = int(cap_dps * gear_ratio * motor_subdivision / 96.0 + 1e-9)
+        expected_command_value = int(
+            cap_dps * gear_ratio * motor_subdivision / 96.0 * speed_scale + 1e-9
+        )
 
         assert result["motor_subdivision"] == motor_subdivision
+        assert result["f5_speed_command_scale"] == speed_scale
         assert speed_command_value == expected_command_value
         assert result["f5_speed_limit_rpm"] == speed_command_value
-        assert platform_limit_dps <= cap_dps + 1e-9
-        if cap_dps in (15.0, 30.0, 60.0, 120.0, 240.0, 480.0, 960.0):
-            assert platform_limit_dps >= 0.9 * cap_dps
-        if node_id == 2 and cap_dps == 15.0:
-            assert speed_command_value == 7
+        assert platform_limit_dps <= cap_dps * speed_scale + 1e-9
+        if node_id == 1 and cap_dps == 15.0:
+            assert speed_command_value == 14
             assert platform_limit_dps == 14.0
+        if node_id == 2 and cap_dps == 15.0:
+            assert speed_command_value == 5
+            assert platform_limit_dps == 10.0
 
 
 def test_velocity_cap_below_drive_speed_resolution_is_rejected_without_mutation() -> None:
