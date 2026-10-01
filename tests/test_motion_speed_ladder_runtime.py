@@ -841,6 +841,85 @@ def test_motor_torque_release_requires_a_near_zero_speed_readback() -> None:
     })
 
 
+def test_stop_wait_accepts_fresh_zero_speed_feedback_with_static_position_residual(
+    tmp_path: Path,
+) -> None:
+    evidence_root = tmp_path / "observer-captures"
+    evidence_root.mkdir()
+    runtime = _FakeMotionPlant(evidence_root).runtime(tmp_path / "experiments")
+    sequence = 10
+
+    def snapshot() -> dict:
+        nonlocal sequence
+        sequence += 1
+        return {
+            "axes": {
+                "1": {
+                    "state": "settling",
+                    "reference_captured": True,
+                    "encoder_feedback_sequence": sequence,
+                    "feedback_age_seconds": 0.01,
+                    "tracking_error_degrees": 0.3,
+                    "tracking_speed_degrees_per_second": 0.0,
+                    "trajectory_remaining_seconds": 0.0,
+                    "planned_velocity_degrees_per_second": 0.0,
+                    "planned_acceleration_degrees_per_second_squared": 0.0,
+                    "planned_jerk_degrees_per_second_cubed": 0.0,
+                },
+            },
+        }
+
+    runtime.motion_snapshot = snapshot  # type: ignore[method-assign]
+    runtime.stop_motion = lambda _session_id: {"status": "ok"}  # type: ignore[method-assign]
+    started = time.monotonic()
+
+    assert runtime._stop_and_wait("test-session") is True
+    assert time.monotonic() - started < 1.0
+
+
+def test_move_fails_fast_when_encoder_is_stationary_outside_operational_tolerance(
+    tmp_path: Path,
+) -> None:
+    evidence_root = tmp_path / "observer-captures"
+    evidence_root.mkdir()
+    runtime = _FakeMotionPlant(evidence_root).runtime(tmp_path / "experiments")
+    sequence = 0
+
+    def snapshot() -> dict:
+        nonlocal sequence
+        sequence += 1
+        return {
+            "axes": {
+                "1": {
+                    "state": "settling",
+                    "reference_captured": True,
+                    "encoder_feedback_sequence": sequence,
+                    "feedback_age_seconds": 0.01,
+                    "tracking_error_degrees": 0.3,
+                    "tracking_speed_degrees_per_second": 0.0,
+                    "trajectory_remaining_seconds": 0.0,
+                },
+            },
+        }
+
+    runtime.motion_snapshot = snapshot  # type: ignore[method-assign]
+    runtime._collect_traces = lambda *_args, **_kwargs: []  # type: ignore[method-assign]
+    runtime._check_runtime_interlocks = lambda: None  # type: ignore[method-assign]
+
+    started = time.monotonic()
+    with pytest.raises(SweepRuntimeError, match="encoder stopped outside the 0.25-degree"):
+        runtime._wait_for_settled(
+            (1,),
+            command_sink=None,  # type: ignore[arg-type]
+            speed_sink=None,  # type: ignore[arg-type]
+            encoder_sink=None,  # type: ignore[arg-type]
+            wall_origin=datetime.now(timezone.utc),
+            monotonic_origin=started,
+            timeout_seconds=10.0,
+        )
+    assert time.monotonic() - started < 2.0
+
+
 def test_can_disable_retries_only_while_drive_reports_motion(tmp_path: Path) -> None:
     evidence_root = tmp_path / "observer-captures"
     evidence_root.mkdir()

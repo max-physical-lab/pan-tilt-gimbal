@@ -48,13 +48,15 @@ POSITION_STOP_SPEED_EPSILON_DPS = 0.05
 POSITION_SETTLE_VELOCITY_EPSILON_DPS = 0.01
 POSITION_SETTLE_ACCELERATION_EPSILON_DPS2 = 0.05
 POSITION_SETTLE_JERK_EPSILON_DPS3 = 0.5
-# Keep three stable encoder samples, while allowing the 0.17-degree static
-# stop residual measured on the attached gimbal; the experiment endpoint guard
-# remains tighter than 0.35 degrees.
+# The experiment keeps a strict 0.20-degree accuracy verdict. The controller
+# may advance after three stationary samples within 0.25 degrees so a small
+# residual is recorded as a quality miss instead of blocking the whole run.
 POSITION_TRACKING_TOLERANCE_DEGREES = 0.20
+POSITION_TRACKING_SETTLE_TOLERANCE_DEGREES = 0.25
 POSITION_TRACKING_SPEED_TOLERANCE_DPS = 0.25
 POSITION_TRACKING_REQUIRED_SAMPLES = 3
 POSITION_FEEDBACK_INTERVAL_SECONDS = 0.1
+POSITION_STOPPED_FEEDBACK_MAX_AGE_SECONDS = 0.5
 
 # Angle is expressed in the increasing SERVO42D 0x31 coordinate direction.
 # The drive reports positive F6 RPM for CCW while its accumulated encoder count
@@ -274,6 +276,7 @@ class _AxisMotionState:
     tracking_error_degrees: float | None = None
     tracking_speed_dps: float | None = None
     tracking_samples: int = 0
+    stationary_feedback_samples: int = 0
     last_feedback_at: float = 0.0
 
 
@@ -538,6 +541,7 @@ class PlannedMotionRuntime:
             state.tracking_error_degrees = None
             state.tracking_speed_dps = None
             state.tracking_samples = 0
+            state.stationary_feedback_samples = 0
             state.last_feedback_at = 0.0
             state.observed_peak_velocity_dps = 0.0
             state.observed_speed_sequence = 0
@@ -631,6 +635,7 @@ class PlannedMotionRuntime:
             state.tracking_error_degrees = None
             state.tracking_speed_dps = None
             state.tracking_samples = 0
+            state.stationary_feedback_samples = 0
             state.observed_peak_velocity_dps = 0.0
             return self._snapshot_axis(state, now)
 
@@ -713,6 +718,7 @@ class PlannedMotionRuntime:
                 state.tracking_error_degrees = None
                 state.tracking_speed_dps = None
                 state.tracking_samples = 0
+                state.stationary_feedback_samples = 0
                 state.observed_peak_velocity_dps = 0.0
                 state.planned_profile = {
                     "duration_seconds": planner.duration_seconds,
@@ -779,6 +785,7 @@ class PlannedMotionRuntime:
                     )
                     state.state = "stopping"
                     state.planned_profile = state.planner.profile_summary()
+                    state.stationary_feedback_samples = 0
                 self._waypoint_planner = None
                 self._waypoint_elapsed_seconds = 0.0
                 self._waypoint_terminal_state = "cancelled"
@@ -814,7 +821,23 @@ class PlannedMotionRuntime:
             )
             state.state = "stopping"
             state.target_deg = position
+            state.stationary_feedback_samples = 0
             return self._snapshot_axis(state, now)
+
+    @staticmethod
+    def _stationary_settle_can_be_released(state: _AxisMotionState, now: float) -> bool:
+        reference = state.last_reference
+        return (
+            state.state == "settling"
+            and state.reference_coordinate_counts is not None
+            and state.stationary_feedback_samples >= POSITION_TRACKING_REQUIRED_SAMPLES
+            and state.last_feedback_at > 0.0
+            and 0.0 <= now - state.last_feedback_at <= POSITION_STOPPED_FEEDBACK_MAX_AGE_SECONDS
+            and state.tracking_speed_dps is not None
+            and abs(state.tracking_speed_dps) <= POSITION_SETTLE_VELOCITY_EPSILON_DPS
+            and reference is not None
+            and PlannedMotionRuntime._reference_is_settled(reference)
+        )
 
     def release_reference(self, node_id: int, *, now: float | None = None) -> dict[str, Any]:
         self._axis(node_id)
@@ -826,13 +849,28 @@ class PlannedMotionRuntime:
             if self._coordinated_path_axes is not None and node_id in self._coordinated_path_axes:
                 if any(
                     self._axes[path_axis].state not in {"ready", "settled"}
+                    and not self._stationary_settle_can_be_released(
+                        self._axes[path_axis], now
+                    )
                     for path_axis in self._coordinated_path_axes
                 ):
                     return {"released": False, **self._snapshot_axis(state, now)}
-            if state.state in {"moving", "stopping", "settling"}:
+            if state.state in {"moving", "stopping"} or (
+                state.state == "settling"
+                and not self._stationary_settle_can_be_released(state, now)
+            ):
                 return {"released": False, **self._snapshot_axis(state, now)}
             if state.state == "fault":
                 raise ValueError("position controller fault must be resolved before release")
+            if self._coordinated_path_axes is not None and node_id in self._coordinated_path_axes:
+                remaining = tuple(
+                    path_axis
+                    for path_axis in self._coordinated_path_axes
+                    if path_axis != node_id
+                )
+                self._coordinated_path_axes = remaining or None
+                if not remaining:
+                    self._coordinated_path_moving_axes = None
             state.generation += 1
             state.planner = None
             state.reference_coordinate_counts = None
@@ -842,6 +880,7 @@ class PlannedMotionRuntime:
             state.last_reference = None
             state.last_sent_coordinate_counts = None
             state.write_error = None
+            state.stationary_feedback_samples = 0
             return {"released": True, **self._snapshot_axis(state, now)}
 
     def step(self, dt_seconds: float, *, now: float | None = None) -> list[PositionSetpoint]:
@@ -1034,6 +1073,10 @@ class PlannedMotionRuntime:
             state.tracking_error_degrees = error_degrees
             state.tracking_speed_dps = speed_dps
             self._record_speed_readback_locked(state, speed_rpm, speed_dps, now)
+            if abs(speed_dps) <= POSITION_SETTLE_VELOCITY_EPSILON_DPS:
+                state.stationary_feedback_samples += 1
+            else:
+                state.stationary_feedback_samples = 0
             state.encoder_feedback_sequence += 1
             if len(state.encoder_feedback_samples) == state.encoder_feedback_samples.maxlen:
                 state.encoder_feedback_dropped += 1
@@ -1055,7 +1098,7 @@ class PlannedMotionRuntime:
             )
             state.last_feedback_at = now
             if (
-                abs(error_degrees) <= POSITION_TRACKING_TOLERANCE_DEGREES
+                abs(error_degrees) <= POSITION_TRACKING_SETTLE_TOLERANCE_DEGREES
                 and abs(speed_dps) <= POSITION_TRACKING_SPEED_TOLERANCE_DPS
             ):
                 state.tracking_samples += 1
@@ -1556,8 +1599,14 @@ class PlannedMotionRuntime:
             "f5_acceleration_parameter": POSITION_F5_ACCELERATION,
             "target_degrees": state.target_deg,
             "tracking_error_degrees": state.tracking_error_degrees,
+            "position_accuracy_within_tolerance": (
+                None
+                if state.tracking_error_degrees is None
+                else abs(state.tracking_error_degrees) <= POSITION_TRACKING_TOLERANCE_DEGREES
+            ),
             "tracking_speed_degrees_per_second": state.tracking_speed_dps,
             "tracking_samples": state.tracking_samples,
+            "stationary_feedback_samples": state.stationary_feedback_samples,
             "feedback_age_seconds": (
                 None
                 if not state.last_feedback_at

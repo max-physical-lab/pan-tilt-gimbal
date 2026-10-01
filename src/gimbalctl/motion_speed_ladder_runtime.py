@@ -31,6 +31,12 @@ from .gimbal_sweep_runtime import (
     _write_new_json,
     sha256_file,
 )
+from .motion_runtime import (
+    POSITION_SETTLE_ACCELERATION_EPSILON_DPS2,
+    POSITION_SETTLE_JERK_EPSILON_DPS3,
+    POSITION_SETTLE_VELOCITY_EPSILON_DPS,
+    POSITION_TRACKING_SETTLE_TOLERANCE_DEGREES,
+)
 
 
 SPEED_CAP_LADDER_DPS = (15, 30, 60, 120, 240, 480, 960)
@@ -53,6 +59,9 @@ MOTION_STATUS_POLL_INTERVAL_SECONDS = 0.02
 HEALTH_MONITOR_INTERVAL_SECONDS = 0.5
 CAN_DISABLE_RETRY_TIMEOUT_SECONDS = 5.0
 CAN_DISABLE_RETRY_INTERVAL_SECONDS = 0.1
+STOP_FEEDBACK_MAX_AGE_SECONDS = 0.5
+STOP_FEEDBACK_REQUIRED_SAMPLES = 3
+STOPPED_RESIDUAL_REQUIRED_SAMPLES = 8
 # A measured peak must be within 3% below the requested cap to count as reached.
 VELOCITY_CAP_ATTAINMENT_RATIO = 0.97
 TILT_CAP_CANARY_TARGET_DEGREES = 150.0
@@ -2040,6 +2049,8 @@ class MotionSpeedLadderRuntime:
         next_health_check = 0.0
         next_trace_collection = 0.0
         expected_axes = tuple(axes)
+        stationary_residual_counts = {axis: 0 for axis in expected_axes}
+        last_feedback_sequence: dict[int, int] = {}
         while time.monotonic() < deadline:
             now = time.monotonic()
             if now >= next_health_check:
@@ -2067,17 +2078,70 @@ class MotionSpeedLadderRuntime:
             if self._cancel.is_set():
                 raise _Cancelled()
             snapshot = self.motion_snapshot()
-            states = {axis: snapshot["axes"][str(axis)]["state"] for axis in expected_axes}
+            axis_snapshots = {
+                axis: snapshot["axes"][str(axis)] for axis in expected_axes
+            }
+            states = {
+                axis: state["state"] for axis, state in axis_snapshots.items()
+            }
             if any(state == "fault" for state in states.values()):
                 faults = {
                     axis: {
-                        "state": snapshot["axes"][str(axis)].get("state"),
-                        "write_error": snapshot["axes"][str(axis)].get("write_error"),
+                        "state": axis_snapshots[axis].get("state"),
+                        "write_error": axis_snapshots[axis].get("write_error"),
                     }
                     for axis in expected_axes
                     if snapshot["axes"][str(axis)].get("state") == "fault"
                 }
                 raise SweepRuntimeError(f"planned move ended with a motion fault: {faults}")
+            stopped_residuals: dict[int, float] = {}
+            for axis, state in axis_snapshots.items():
+                sequence = state.get("encoder_feedback_sequence")
+                error = state.get("tracking_error_degrees")
+                speed = state.get("tracking_speed_degrees_per_second")
+                age = state.get("feedback_age_seconds")
+                stationary_with_large_error = (
+                    state.get("state") == "settling"
+                    and isinstance(sequence, int)
+                    and not isinstance(sequence, bool)
+                    and isinstance(error, (int, float))
+                    and not isinstance(error, bool)
+                    and math.isfinite(float(error))
+                    and abs(float(error)) > POSITION_TRACKING_SETTLE_TOLERANCE_DEGREES
+                    and isinstance(speed, (int, float))
+                    and not isinstance(speed, bool)
+                    and math.isfinite(float(speed))
+                    and abs(float(speed)) <= 0.01
+                    and isinstance(age, (int, float))
+                    and not isinstance(age, bool)
+                    and math.isfinite(float(age))
+                    and 0.0 <= float(age) <= STOP_FEEDBACK_MAX_AGE_SECONDS
+                )
+                if stationary_with_large_error:
+                    previous_sequence = last_feedback_sequence.get(axis)
+                    if previous_sequence is None:
+                        last_feedback_sequence[axis] = sequence
+                    elif sequence > previous_sequence:
+                        stationary_residual_counts[axis] += 1
+                        last_feedback_sequence[axis] = sequence
+                    stopped_residuals[axis] = float(error)
+                else:
+                    stationary_residual_counts[axis] = 0
+                    if isinstance(sequence, int) and not isinstance(sequence, bool):
+                        last_feedback_sequence[axis] = sequence
+            blocked_axes = {
+                axis: {
+                    "tracking_error_degrees": stopped_residuals[axis],
+                    "stationary_samples": stationary_residual_counts[axis],
+                }
+                for axis in expected_axes
+                if stationary_residual_counts[axis] >= STOPPED_RESIDUAL_REQUIRED_SAMPLES
+            }
+            if blocked_axes:
+                raise SweepRuntimeError(
+                "encoder stopped outside the 0.25-degree operating tolerance: "
+                    f"{blocked_axes}"
+                )
             if all(state in {"ready", "settled"} for state in states.values()):
                 final_speed_samples = self._collect_traces(
                     command_sink,
@@ -2633,21 +2697,79 @@ class MotionSpeedLadderRuntime:
 
     def _stop_and_wait(self, session_id: str) -> bool:
         try:
+            before_stop = self.motion_snapshot()
+            previous_sequences = {
+                int(node_id): int(state.get("encoder_feedback_sequence", 0))
+                for node_id, state in before_stop.get("axes", {}).items()
+                if isinstance(state, dict)
+                and state.get("reference_captured") is True
+                and isinstance(state.get("encoder_feedback_sequence", 0), int)
+                and not isinstance(state.get("encoder_feedback_sequence", 0), bool)
+            }
             self.stop_motion(session_id)
         except Exception as exc:  # noqa: BLE001
             self._append_event("smooth_stop_request_failed", {"error": f"{type(exc).__name__}: {exc}"})
             return False
         deadline = time.monotonic() + MOTION_SETTLE_TIMEOUT_SECONDS
+        stopped_feedback_counts = {axis: 0 for axis in previous_sequences}
         while time.monotonic() < deadline:
-            states = [
-                state.get("state")
-                for state in self.motion_snapshot().get("axes", {}).values()
-                if state.get("reference_captured")
-            ]
+            axis_snapshots = {
+                int(node_id): state
+                for node_id, state in self.motion_snapshot().get("axes", {}).items()
+                if state.get("reference_captured") is True
+            }
+            states = [state.get("state") for state in axis_snapshots.values()]
             if states and all(value in {"ready", "settled"} for value in states):
                 return True
             if any(value == "fault" for value in states):
                 return False
+            stationary = bool(axis_snapshots)
+            for axis, state in axis_snapshots.items():
+                sequence = state.get("encoder_feedback_sequence")
+                speed = state.get("tracking_speed_degrees_per_second")
+                age = state.get("feedback_age_seconds")
+                remaining = state.get("trajectory_remaining_seconds")
+                velocity = state.get("planned_velocity_degrees_per_second")
+                acceleration = state.get("planned_acceleration_degrees_per_second_squared")
+                jerk = state.get("planned_jerk_degrees_per_second_cubed")
+                values = (speed, age, remaining, velocity, acceleration, jerk)
+                if (
+                    state.get("state") != "settling"
+                    or not isinstance(sequence, int)
+                    or isinstance(sequence, bool)
+                    or any(
+                        not isinstance(value, (int, float))
+                        or isinstance(value, bool)
+                        or not math.isfinite(float(value))
+                        for value in values
+                    )
+                    or abs(float(speed)) > POSITION_SETTLE_VELOCITY_EPSILON_DPS
+                    or float(age) < 0.0
+                    or float(age) > STOP_FEEDBACK_MAX_AGE_SECONDS
+                    or float(remaining) > 1e-3
+                    or abs(float(velocity)) > POSITION_SETTLE_VELOCITY_EPSILON_DPS
+                    or abs(float(acceleration)) > POSITION_SETTLE_ACCELERATION_EPSILON_DPS2
+                    or abs(float(jerk)) > POSITION_SETTLE_JERK_EPSILON_DPS3
+                    or sequence <= previous_sequences.get(axis, sequence)
+                ):
+                    stationary = False
+                    break
+            if stationary:
+                for axis, state in axis_snapshots.items():
+                    sequence = int(state["encoder_feedback_sequence"])
+                    previous_sequences[axis] = sequence
+                    stopped_feedback_counts[axis] = stopped_feedback_counts.get(axis, 0) + 1
+                if all(
+                    stopped_feedback_counts.get(axis, 0) >= STOP_FEEDBACK_REQUIRED_SAMPLES
+                    for axis in axis_snapshots
+                ):
+                    return True
+            else:
+                stopped_feedback_counts = {axis: 0 for axis in axis_snapshots}
+                for axis, state in axis_snapshots.items():
+                    sequence = state.get("encoder_feedback_sequence")
+                    if isinstance(sequence, int) and not isinstance(sequence, bool):
+                        previous_sequences[axis] = sequence
             time.sleep(MOTION_STATUS_POLL_INTERVAL_SECONDS)
         return False
 
