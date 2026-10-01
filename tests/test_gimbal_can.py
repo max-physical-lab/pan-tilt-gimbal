@@ -289,28 +289,37 @@ def test_send_speed_is_one_way_and_does_not_wait_for_f6_ack(monkeypatch) -> None
     assert write_timeouts == [1.0]
 
 
-def test_send_absolute_position_is_one_way_and_does_not_wait_for_f5_ack(
+def test_send_absolute_position_preserves_inflight_speed_readback(
     monkeypatch,
 ) -> None:
     bus = SlcanBus(channel="/dev/fake")
     bus._fd = 17
     flushed: list[bool] = []
     sent: list[CanFrame] = []
-    monkeypatch.setattr(bus, "_flush_input", lambda: flushed.append(True))
+
+    def flush_input() -> None:
+        flushed.append(True)
+        bus._rx.clear()
+
+    monkeypatch.setattr(bus, "_flush_input", flush_input)
     write_timeouts: list[float] = []
     monkeypatch.setattr(
         bus,
         "send",
         lambda frame, *, timeout: (sent.append(frame), write_timeouts.append(timeout)),
     )
+    bus._rx.extend(b"t0012F500\rt001432FFF628\r")
 
     bus.send_absolute_position(
         0x01, speed_rpm=600, acceleration=2, counts=-0x4000, write_timeout=0.02
     )
 
-    assert flushed == [True]
+    assert flushed == []
     assert sent == [CanFrame(0x01, bytes.fromhex("F5 02 58 02 FF C0 00 11"))]
     assert write_timeouts == [0.02]
+    speed = bus.poll_speed_readback(0x01)
+    assert speed is not None
+    assert speed.rpm == -10
 
 
 def test_enable_status_and_disable_command_match_manual() -> None:

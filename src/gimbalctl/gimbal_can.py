@@ -876,6 +876,10 @@ class SlcanBus:
         transaction. Callers should verify motion independently from encoder
         and speed readback. The caller is responsible for confirming that the
         motor's coordinate zero is valid and the target is mechanically safe.
+        Preserve queued input here: the control loop demultiplexes 0xF5
+        acknowledgements from an in-flight 0x32 speed response immediately
+        after each write. Flushing on every setpoint would discard that
+        telemetry before it can be read.
         """
 
         command = absolute_motion_command(
@@ -884,7 +888,6 @@ class SlcanBus:
             acceleration=acceleration,
             counts=counts,
         )
-        self._flush_input()
         self.send(command, timeout=write_timeout)
 
     def enable(

@@ -38,7 +38,6 @@ SUPPORTED_POSITION_UPDATE_RATES_HZ = (100, 200, 500)
 POSITION_KEEPALIVE_SECONDS = 0.5
 POSITION_F5_ACCELERATION = 255
 MAX_CONFIGURABLE_POSITION_SPEED_DPS = 960.0
-POSITION_SPEED_HEADROOM = 1.2
 POSITION_STOP_SPEED_EPSILON_DPS = 0.05
 POSITION_SETTLE_VELOCITY_EPSILON_DPS = 0.01
 POSITION_SETTLE_ACCELERATION_EPSILON_DPS2 = 0.05
@@ -55,6 +54,19 @@ POSITION_FEEDBACK_INTERVAL_SECONDS = 0.1
 # The drive reports positive F6 RPM for CCW while its accumulated encoder count
 # increases in the opposite direction.
 F6_RPM_TO_COORDINATE_DIRECTION = -1
+
+
+def _f5_speed_limit_rpm(max_velocity_dps: float, gear_reduction_ratio: float) -> int:
+    """Convert the platform speed cap to a conservative integer motor RPM.
+
+    SERVO42D's F5 speed field is whole motor RPM. Rounding up (or adding
+    tracking headroom) can put the drive's own speed ceiling above the
+    platform-space cap, especially on a geared axis. The trajectory may run
+    below this ceiling; it must never be allowed to run above it by rounding.
+    """
+
+    motor_rpm = max_velocity_dps * gear_reduction_ratio / 6.0
+    return max(1, math.floor(motor_rpm + 1e-9))
 
 
 @dataclass(frozen=True)
@@ -74,14 +86,9 @@ class MotionAxisProfile:
 
     @property
     def position_speed_limit_rpm(self) -> int:
-        return max(
-            1,
-            math.ceil(
-                self.limits.max_velocity_dps
-                * self.gear_reduction_ratio
-                / 6.0
-                * POSITION_SPEED_HEADROOM
-            ),
+        return _f5_speed_limit_rpm(
+            self.limits.max_velocity_dps,
+            self.gear_reduction_ratio,
         )
 
     def target_coordinate(self, reference_counts: int, position_deg: float) -> int:
@@ -331,14 +338,9 @@ class PlannedMotionRuntime:
     @staticmethod
     def _position_speed_limit_rpm(state: _AxisMotionState) -> int:
         limits = state.limits or state.profile.limits
-        return max(
-            1,
-            math.ceil(
-                limits.max_velocity_dps
-                * state.profile.gear_reduction_ratio
-                / 6.0
-                * POSITION_SPEED_HEADROOM
-            ),
+        return _f5_speed_limit_rpm(
+            limits.max_velocity_dps,
+            state.profile.gear_reduction_ratio,
         )
 
     @staticmethod
