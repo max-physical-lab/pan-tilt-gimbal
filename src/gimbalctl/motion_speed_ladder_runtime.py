@@ -56,6 +56,7 @@ class MotionSpeedLadderRuntime:
         monitor: Callable[[str], dict[str, Any]],
         set_active: Callable[[str | None], None],
         capture_reference: Callable[[str, int], dict[str, Any]],
+        set_can_enabled: Callable[[str, int, bool], dict[str, Any]],
         set_velocity_caps: Callable[[str, dict[int, float]], dict[str, Any]],
         set_update_rate: Callable[[str, int], dict[str, Any]],
         move_target: Callable[[str, int, float], dict[str, Any]],
@@ -74,6 +75,7 @@ class MotionSpeedLadderRuntime:
         self.monitor = monitor
         self.set_active = set_active
         self.capture_reference = capture_reference
+        self.set_can_enabled = set_can_enabled
         self.set_velocity_caps = set_velocity_caps
         self.set_update_rate = set_update_rate
         self.move_target = move_target
@@ -196,6 +198,7 @@ class MotionSpeedLadderRuntime:
                 "qualification_session_id": qualification_session_id,
                 "reused_qualification": qualification,
                 "selected_update_rate_hz": self._selected_update_rate_hz,
+                "holding_torque_policy": "release-between-completed-groups-and-after-session",
                 "single_point_targets_per_axis_and_cap": SINGLE_POINT_TARGET_COUNT,
                 "continuous_waypoint_count": CONTINUOUS_WAYPOINT_COUNT,
                 "dual_axis_sync_cap_degrees_per_second": SPEED_CAP_LADDER_DPS[-1],
@@ -296,9 +299,33 @@ class MotionSpeedLadderRuntime:
                 continue
             if len(entries) != 1:
                 raise SweepRuntimeError(f"qualification archive has duplicate entries for {relative_path}")
+            group_prefix = f"groups/update-rate-{rate}hz/"
+            group_files: dict[str, Path] = {}
+            for group_path, group_entries in file_entries.items():
+                if not group_path.startswith(group_prefix):
+                    continue
+                if len(group_entries) != 1:
+                    raise SweepRuntimeError(f"qualification archive has duplicate entries for {group_path}")
+                group_entry = group_entries[0]
+                artifact = self.artifact_path(canonical_id, group_path)
+                if (
+                    not isinstance(group_entry.get("sha256"), str)
+                    or sha256_file(artifact) != group_entry.get("sha256")
+                    or group_entry.get("bytes") != artifact.stat().st_size
+                ):
+                    raise SweepRuntimeError(f"qualification artifact checksum does not match: {group_path}")
+                group_files[group_path.removeprefix(group_prefix)] = artifact
+            if not {
+                "summary.json",
+                "commands.jsonl",
+                "drive-speed-readbacks.jsonl",
+                "encoder-readbacks.jsonl",
+                "imu.jsonl",
+            }.issubset(group_files):
+                continue
             entry = entries[0]
             expected_digest = entry.get("sha256")
-            summary_path = self.artifact_path(canonical_id, relative_path)
+            summary_path = group_files["summary.json"]
             actual_digest = sha256_file(summary_path)
             if (
                 not isinstance(expected_digest, str)
@@ -323,31 +350,33 @@ class MotionSpeedLadderRuntime:
                 raise SweepRuntimeError(f"qualification rate evidence conflicts: {relative_path}")
             requested_rate = summary_rate if summary_rate is not None else metric_rate
             verdict = summary.get("rate_verdict") if isinstance(summary, dict) else None
-            checks = verdict.get("checks_by_axis") if isinstance(verdict, dict) else None
+            if (
+                summary.get("group_id") != f"update-rate-{rate}hz"
+                or summary.get("stage") != "update_rate_qualification"
+                or requested_rate != rate
+                or summary.get("error") is not None
+            ):
+                continue
+            try:
+                recomputed_verdict = self._rate_verdict(summary, rate)
+            except (KeyError, TypeError, ValueError):
+                continue
+            checks = recomputed_verdict.get("checks_by_axis")
             axes_are_valid = (
                 isinstance(checks, list)
                 and len(checks) == 2
                 and {check.get("axis") for check in checks if isinstance(check, dict)} == {1, 2}
-                and all(
-                    all(value is True for key, value in check.items() if key != "axis")
-                    for check in checks
-                    if isinstance(check, dict)
-                )
             )
             if (
-                summary.get("group_id") == f"update-rate-{rate}hz"
-                and summary.get("stage") == "update_rate_qualification"
-                and requested_rate == rate
-                and summary.get("error") is None
-                and isinstance(verdict, dict)
-                and verdict.get("passed") is True
+                isinstance(verdict, dict)
                 and axes_are_valid
+                and recomputed_verdict.get("safety_data_passed") is True
             ):
                 qualified_rates.append(rate)
                 summary_digests[str(rate)] = actual_digest
 
         if not qualified_rates:
-            raise SweepRuntimeError("qualification archive contains no checksummed update rate that passed all axis gates")
+            raise SweepRuntimeError("qualification archive contains no checksummed rate with complete safe motion data")
         return {
             "source_session_id": canonical_id,
             "source_manifest_sha256": manifest_digest,
@@ -460,21 +489,23 @@ class MotionSpeedLadderRuntime:
         failure: str | None = None
         initial_rate = 100
         references_captured = False
+        hardware_preflight_passed = False
         safe_to_release_owner = True
         try:
             state = self.preflight()
             self._validate_preflight(state)
+            hardware_preflight_passed = True
             before_motion = self.motion_snapshot()
             initial_rate = int(before_motion["requested_update_rate_hz"])
-            captured = {}
-            for node_id in (1, 2):
-                if self._cancel.is_set():
-                    raise SweepRuntimeError("cancelled before position references were captured")
-                result = self.capture_reference(session_id, node_id)
-                if result.get("status") != "ok":
-                    raise SweepRuntimeError(f"axis {node_id} reference capture failed: {result}")
-                captured[node_id] = result.get("motion", result)
-                references_captured = True
+            if self._cancel.is_set():
+                raise SweepRuntimeError("cancelled before position references were captured")
+            first_group_id = (
+                f"axis-1-{SPEED_CAP_LADDER_DPS[0]}dps"
+                if self._reused_qualification is not None
+                else f"update-rate-{UPDATE_RATE_CANDIDATES_HZ[0]}hz"
+            )
+            captured = self._restore_drive_torque_for_group(session_id, first_group_id)
+            references_captured = True
             bounds = self._motion_bounds(captured)
             plans = self._build_targets(seed, bounds)
             _write_new_json(session_dir / "plan.json", {
@@ -484,6 +515,7 @@ class MotionSpeedLadderRuntime:
                 "created_at_utc": _utc_now(),
                 "qualification_session_id": self._qualification_session_id,
                 "reused_qualification": self._reused_qualification,
+                "holding_torque_policy": "release-between-completed-groups-and-after-session",
                 "bounds_degrees": {str(axis): list(bounds[axis]) for axis in (1, 2)},
                 "targets_by_axis": {str(axis): plans[axis]["targets"] for axis in (1, 2)},
                 "continuous_waypoints_by_axis": {
@@ -491,7 +523,6 @@ class MotionSpeedLadderRuntime:
                 },
                 "synchronized_waypoints": plans["synchronized_waypoints"],
             })
-            self._initialize_trace_cursors()
             self.set_velocity_caps(session_id, {1: 15.0, 2: 15.0})
             rate_results = []
             safe_rate_passes = []
@@ -501,12 +532,16 @@ class MotionSpeedLadderRuntime:
                 for rate in UPDATE_RATE_CANDIDATES_HZ:
                     if self._cancel.is_set():
                         raise SweepRuntimeError("cancelled during update-rate qualification")
+                    group_id = f"update-rate-{rate}hz"
+                    if not references_captured:
+                        self._restore_drive_torque_for_group(session_id, group_id)
+                        references_captured = True
                     self._check_runtime_interlocks()
                     self.set_update_rate(session_id, rate)
                     group = self._run_group(
-                        group_id=f"update-rate-{rate}hz",
+                        group_id=group_id,
                         label=f"{rate} Hz update-rate qualification",
-                        run_dir=session_dir / "groups" / f"update-rate-{rate}hz",
+                        run_dir=session_dir / "groups" / group_id,
                         moves=[
                             ("target", 1, UPDATE_RATE_BENCHMARK_EXCURSION_DEGREES),
                             ("target", 1, 0.0),
@@ -527,6 +562,17 @@ class MotionSpeedLadderRuntime:
                         has_following_group=rate != UPDATE_RATE_CANDIDATES_HZ[-1],
                     )
                     safe_rate_passes.append(rate)
+                    if rate != UPDATE_RATE_CANDIDATES_HZ[-1]:
+                        next_rate = UPDATE_RATE_CANDIDATES_HZ[UPDATE_RATE_CANDIDATES_HZ.index(rate) + 1]
+                        next_group_id = f"update-rate-{next_rate}hz"
+                    else:
+                        next_group_id = f"axis-1-{SPEED_CAP_LADDER_DPS[0]}dps"
+                    self._release_drive_torque_between_groups(
+                        session_id,
+                        completed_group_id=group_id,
+                        next_group_id=next_group_id,
+                    )
+                    references_captured = False
                 if not safe_rate_passes:
                     raise SweepRuntimeError("none of the 100/200/500 Hz rates met the safety and data-integrity gates")
                 selected_rate = max(safe_rate_passes)
@@ -549,15 +595,24 @@ class MotionSpeedLadderRuntime:
             })
 
             self._set_state("running")
+            if not references_captured:
+                self._restore_drive_torque_for_group(
+                    session_id,
+                    f"axis-1-{SPEED_CAP_LADDER_DPS[0]}dps",
+                )
+                references_captured = True
             self._check_runtime_interlocks()
             self.set_velocity_caps(session_id, {1: 15.0, 2: 15.0})
             for cap in SPEED_CAP_LADDER_DPS:
                 if self._cancel.is_set():
                     raise SweepRuntimeError("cancelled before the next speed-cap rung")
-                self._check_runtime_interlocks()
-                self.set_velocity_caps(session_id, {1: float(cap), 2: float(cap)})
                 for axis in (1, 2):
                     group_id = f"axis-{axis}-{cap}dps"
+                    if not references_captured:
+                        self._restore_drive_torque_for_group(session_id, group_id)
+                        references_captured = True
+                    self._check_runtime_interlocks()
+                    self.set_velocity_caps(session_id, {1: float(cap), 2: float(cap)})
                     values = plans[axis]["targets"]
                     moves: list[tuple[str, int, Any]] = []
                     for target in values:
@@ -585,8 +640,24 @@ class MotionSpeedLadderRuntime:
                         phase="speed_cap_ladder",
                         has_following_group=True,
                     )
+                    if axis == 1:
+                        next_group_id = f"axis-2-{cap}dps"
+                    elif cap != SPEED_CAP_LADDER_DPS[-1]:
+                        next_cap = SPEED_CAP_LADDER_DPS[SPEED_CAP_LADDER_DPS.index(cap) + 1]
+                        next_group_id = f"axis-1-{next_cap}dps"
+                    else:
+                        next_group_id = "dual-axis-960dps"
+                    self._release_drive_torque_between_groups(
+                        session_id,
+                        completed_group_id=group_id,
+                        next_group_id=next_group_id,
+                    )
+                    references_captured = False
 
             cap = SPEED_CAP_LADDER_DPS[-1]
+            if not references_captured:
+                self._restore_drive_torque_for_group(session_id, "dual-axis-960dps")
+                references_captured = True
             self._check_runtime_interlocks()
             self.set_velocity_caps(session_id, {1: float(cap), 2: float(cap)})
             sync_group = self._run_group(
@@ -642,18 +713,65 @@ class MotionSpeedLadderRuntime:
                         emergency = self.emergency_stop(session_id)
                         self._append_event("emergency_stop_after_motion_timeout", emergency)
                         safe_to_release_owner = emergency.get("all_axes_stopped") is True
-                if references_captured:
-                    if safe_to_release_owner:
-                        self.set_update_rate(session_id, initial_rate)
-                        release_result = self.release_references(session_id)
+                if safe_to_release_owner:
+                    if hardware_preflight_passed and not references_captured:
+                        try:
+                            motion = self.motion_snapshot()
+                            axes = motion.get("axes", {})
+                            references_captured = any(
+                                axes.get(str(axis), {}).get("reference_captured") is True
+                                for axis in (1, 2)
+                            )
+                        except Exception as exc:  # noqa: BLE001
+                            safe_to_release_owner = False
+                            failure = self._append_failure(
+                                failure,
+                                f"planned-position reference state could not be read during cleanup: {type(exc).__name__}: {exc}",
+                            )
+                    if safe_to_release_owner and references_captured:
+                        try:
+                            release_result = self.release_references(session_id)
+                        except Exception as exc:  # noqa: BLE001
+                            release_result = {"released": False, "error": f"{type(exc).__name__}: {exc}"}
                         if release_result.get("released") is not True:
                             safe_to_release_owner = False
                             failure = self._append_failure(
                                 failure,
                                 f"planned-position references could not be released: {release_result}",
                             )
-                    else:
-                        failure = self._append_failure(failure, "control owner retained because stop could not be confirmed")
+                        else:
+                            references_captured = False
+                    if hardware_preflight_passed:
+                        try:
+                            self.set_update_rate(session_id, initial_rate)
+                        except Exception as exc:  # noqa: BLE001
+                            failure = self._append_failure(
+                                failure,
+                                f"position update rate could not be restored to {initial_rate} Hz: {type(exc).__name__}: {exc}",
+                            )
+                elif references_captured:
+                    failure = self._append_failure(failure, "control owner retained because stop could not be confirmed")
+                    with self._lock:
+                        self._control_owner_retained = True
+                if hardware_preflight_passed and safe_to_release_owner and not references_captured:
+                    relax_results: dict[str, Any] = {}
+                    for node_id in (1, 2):
+                        try:
+                            result = self.set_can_enabled(session_id, node_id, False)
+                        except Exception as exc:  # noqa: BLE001
+                            result = {"status": "error", "error": f"{type(exc).__name__}: {exc}"}
+                        relax_results[str(node_id)] = result
+                    all_relaxed = all(self._can_disable_confirmed(result) for result in relax_results.values())
+                    self._append_event("holding_torque_released_after_session", {
+                        "axes": relax_results,
+                        "confirmed": all_relaxed,
+                    })
+                    if not all_relaxed:
+                        safe_to_release_owner = False
+                        failure = self._append_failure(
+                            failure,
+                            f"holding torque could not be confirmed released after session: {relax_results}",
+                        )
                         with self._lock:
                             self._control_owner_retained = True
                 if safe_to_release_owner:
@@ -691,6 +809,119 @@ class MotionSpeedLadderRuntime:
     def _validate_preflight(state: dict[str, Any]) -> None:
         if state.get("ready") is not True:
             raise SweepRuntimeError(f"motion speed-ladder preflight failed: {state}")
+
+    @staticmethod
+    def _can_disable_confirmed(result: Any) -> bool:
+        if not isinstance(result, dict):
+            return False
+        rpm = result.get("stop_readback_rpm")
+        return (
+            result.get("status") == "ok"
+            and result.get("enabled") is False
+            and isinstance(rpm, (int, float))
+            and not isinstance(rpm, bool)
+            and math.isfinite(rpm)
+            and abs(rpm) <= 1
+        )
+
+    def _release_drive_torque_between_groups(
+        self,
+        session_id: str,
+        *,
+        completed_group_id: str,
+        next_group_id: str,
+    ) -> None:
+        motion = self.motion_snapshot()
+        axes = motion.get("axes", {})
+        if any(
+            axes.get(str(axis), {}).get("state") not in {"ready", "settled"}
+            or axes.get(str(axis), {}).get("reference_captured") is not True
+            for axis in (1, 2)
+        ):
+            raise SweepRuntimeError("cannot release holding torque until both axes are settled with references")
+        references = {
+            str(axis): {
+                "state": axes.get(str(axis), {}).get("state"),
+                "reference_coordinate_counts": axes.get(str(axis), {}).get("reference_coordinate_counts"),
+            }
+            for axis in (1, 2)
+        }
+        release = self.release_references(session_id)
+        if release.get("released") is not True:
+            raise SweepRuntimeError(f"position references could not be released before idle: {release}")
+
+        results: dict[str, Any] = {}
+        for node_id in (1, 2):
+            try:
+                result = self.set_can_enabled(session_id, node_id, False)
+            except Exception as exc:  # noqa: BLE001
+                result = {"status": "error", "error": f"{type(exc).__name__}: {exc}"}
+            results[str(node_id)] = result
+        confirmed = all(self._can_disable_confirmed(result) for result in results.values())
+        self._append_event("holding_torque_released_between_groups", {
+            "completed_group_id": completed_group_id,
+            "next_group_id": next_group_id,
+            "references_before_release": references,
+            "axes": results,
+            "confirmed": confirmed,
+        })
+        if not confirmed:
+            raise SweepRuntimeError(f"holding torque release failed between groups: {results}")
+
+    def _restore_drive_torque_for_group(
+        self,
+        session_id: str,
+        group_id: str,
+    ) -> dict[int, dict[str, Any]]:
+        if self._cancel.is_set():
+            raise _Cancelled()
+        enable_results: dict[str, Any] = {}
+        for node_id in (1, 2):
+            try:
+                result = self.set_can_enabled(session_id, node_id, True)
+            except Exception as exc:  # noqa: BLE001
+                result = {"status": "error", "error": f"{type(exc).__name__}: {exc}"}
+            enable_results[str(node_id)] = result
+        axes_enabled = all(
+            result.get("status") == "ok" and result.get("enabled") is True
+            for result in enable_results.values()
+        )
+
+        capture_results: dict[str, Any] = {}
+        captured_motion: dict[int, dict[str, Any]] = {}
+        if axes_enabled:
+            for node_id in (1, 2):
+                if self._cancel.is_set():
+                    raise _Cancelled()
+                try:
+                    result = self.capture_reference(session_id, node_id)
+                except Exception as exc:  # noqa: BLE001
+                    result = {"status": "error", "error": f"{type(exc).__name__}: {exc}"}
+                motion = result.get("motion", {}) if isinstance(result, dict) else {}
+                capture_results[str(node_id)] = {
+                    "status": result.get("status") if isinstance(result, dict) else None,
+                    "reference_captured": motion.get("reference_captured"),
+                    "reference_coordinate_counts": motion.get("reference_coordinate_counts"),
+                    "position_range_degrees": motion.get("position_range_degrees"),
+                }
+                if isinstance(result, dict) and result.get("error"):
+                    capture_results[str(node_id)]["error"] = result["error"]
+                if not isinstance(result, dict) or result.get("status") != "ok":
+                    break
+                captured_motion[node_id] = motion
+        references_captured = len(captured_motion) == 2 and len(capture_results) == 2
+        self._append_event("holding_torque_restored_for_group", {
+            "group_id": group_id,
+            "axes_enabled": enable_results,
+            "references": capture_results,
+            "confirmed": axes_enabled and references_captured,
+        })
+        if not axes_enabled:
+            raise SweepRuntimeError(f"motor CAN enable was not confirmed before {group_id}: {enable_results}")
+        if not references_captured:
+            raise SweepRuntimeError(f"position references were not recaptured before {group_id}: {capture_results}")
+        self._initialize_trace_cursors()
+        return captured_motion
 
     def _check_runtime_interlocks(self) -> None:
         session_id = self._session_id
@@ -977,7 +1208,15 @@ class MotionSpeedLadderRuntime:
             snapshot = self.motion_snapshot()
             states = {axis: snapshot["axes"][str(axis)]["state"] for axis in expected_axes}
             if any(state == "fault" for state in states.values()):
-                raise SweepRuntimeError(f"planned move ended with a motion fault: {states}")
+                faults = {
+                    axis: {
+                        "state": snapshot["axes"][str(axis)].get("state"),
+                        "write_error": snapshot["axes"][str(axis)].get("write_error"),
+                    }
+                    for axis in expected_axes
+                    if snapshot["axes"][str(axis)].get("state") == "fault"
+                }
+                raise SweepRuntimeError(f"planned move ended with a motion fault: {faults}")
             if all(state in {"ready", "settled"} for state in states.values()):
                 self._collect_traces(command_sink, speed_sink, encoder_sink, "", wall_origin, monotonic_origin)
                 return
@@ -1231,16 +1470,20 @@ class MotionSpeedLadderRuntime:
                 "p95_interval_within_1_5_periods": distribution.get("p95") is not None and distribution["p95"] <= 1.5 * period_ms,
                 "command_loss_at_most_5_percent": data["command_loss_ratio"] is not None and data["command_loss_ratio"] <= 0.05,
                 "deadline_misses_at_most_1_percent": data["deadline_miss_ratio"] is not None and data["deadline_miss_ratio"] <= 0.01,
+                "f5_position_commands_present": data["f5_command_count"] >= 1,
+                "drive_speed_readback_present": data["drive_speed_readback_count"] >= 1,
                 "no_f5_write_errors": data["f5_write_error_count"] == 0,
                 "encoder_settled": data["encoder_settling_readback_count"] >= 2 and data["encoder_endpoint_error_degrees"] is not None and data["encoder_endpoint_error_degrees"] <= 0.20,
             })
         quality_checks = (
             "rate_at_least_90_percent",
             "p95_interval_within_1_5_periods",
+            "command_loss_at_most_5_percent",
             "deadline_misses_at_most_1_percent",
         )
         safety_data_checks = (
-            "command_loss_at_most_5_percent",
+            "f5_position_commands_present",
+            "drive_speed_readback_present",
             "no_f5_write_errors",
             "encoder_settled",
         )
@@ -1273,7 +1516,8 @@ class MotionSpeedLadderRuntime:
                 for check in verdict.get("checks_by_axis", [])
                 if isinstance(check, dict)
                 for key in (
-                    "command_loss_at_most_5_percent",
+                    "f5_position_commands_present",
+                    "drive_speed_readback_present",
                     "no_f5_write_errors",
                     "encoder_settled",
                 )

@@ -554,6 +554,7 @@ class ApiState:
             monitor=self._motion_speed_ladder_monitor,
             set_active=self._motion_speed_ladder_set_active,
             capture_reference=self._motion_speed_ladder_capture_reference,
+            set_can_enabled=self._motion_speed_ladder_set_can_enabled,
             set_velocity_caps=self._motion_speed_ladder_set_velocity_caps,
             set_update_rate=self._motion_speed_ladder_set_update_rate,
             move_target=self._motion_speed_ladder_move_target,
@@ -823,6 +824,20 @@ class ApiState:
         if self._experiment_motion_mode != "motion_speed_ladder":
             raise SweepRuntimeError("motion speed-ladder no longer owns position control")
         return self.capture_position_reference(node_id)
+
+    def _motion_speed_ladder_set_can_enabled(
+        self,
+        session_id: str,
+        node_id: int,
+        enabled: bool,
+    ) -> dict[str, Any]:
+        self._assert_experiment_owner(session_id)
+        if self._experiment_motion_mode != "motion_speed_ladder":
+            raise SweepRuntimeError("motion speed-ladder no longer owns position control")
+        if not isinstance(enabled, bool):
+            raise ValueError("CAN enable state must be a boolean")
+        with self._motor_command_gate:
+            return self.set_can_enable(node_id, enabled)
 
     def _motion_speed_ladder_set_velocity_caps(
         self,
