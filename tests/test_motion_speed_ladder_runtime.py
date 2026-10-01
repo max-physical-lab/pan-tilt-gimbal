@@ -745,6 +745,47 @@ def test_motor_torque_release_requires_a_near_zero_speed_readback() -> None:
     })
 
 
+def test_can_disable_retries_only_while_drive_reports_motion(tmp_path: Path) -> None:
+    evidence_root = tmp_path / "observer-captures"
+    evidence_root.mkdir()
+    runtime = _FakeMotionPlant(evidence_root).runtime(tmp_path / "experiments")
+    results = iter((
+        {
+            "status": "blocked",
+            "enabled": True,
+            "stop_readback_rpm": 24,
+            "reason": "motor_is_still_moving",
+        },
+        {"status": "ok", "enabled": False, "stop_readback_rpm": 0},
+    ))
+    calls: list[tuple[str, int, bool]] = []
+
+    def disable(session_id: str, node_id: int, enabled: bool) -> dict:
+        calls.append((session_id, node_id, enabled))
+        return next(results)
+
+    runtime.set_can_enabled = disable
+    released = runtime._set_can_disabled_with_retry("test-session", 2)
+
+    assert len(calls) == 2
+    assert released["status"] == "ok"
+    assert released["enabled"] is False
+    assert released["disable_attempts"] == 2
+
+    error_calls: list[int] = []
+
+    def fail_transport(_session_id: str, node_id: int, _enabled: bool) -> dict:
+        error_calls.append(node_id)
+        return {"status": "error", "reason": "can_timeout"}
+
+    runtime.set_can_enabled = fail_transport
+    failed = runtime._set_can_disabled_with_retry("test-session", 2)
+
+    assert error_calls == [2]
+    assert failed["disable_attempts"] == 1
+    assert failed["reason"] == "can_timeout"
+
+
 def test_group_metrics_separate_speed_read_errors_from_valid_samples(tmp_path: Path) -> None:
     evidence_root = tmp_path / "observer-captures"
     evidence_root.mkdir()

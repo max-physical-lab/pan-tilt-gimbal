@@ -51,6 +51,8 @@ RESEARCH_EXCURSION_DEGREES = {1: 60.0, 2: 180.0}
 TRACE_COLLECTION_INTERVAL_SECONDS = 0.1
 MOTION_STATUS_POLL_INTERVAL_SECONDS = 0.02
 HEALTH_MONITOR_INTERVAL_SECONDS = 0.5
+CAN_DISABLE_RETRY_TIMEOUT_SECONDS = 5.0
+CAN_DISABLE_RETRY_INTERVAL_SECONDS = 0.1
 
 
 class MotionSpeedLadderRuntime:
@@ -1286,11 +1288,10 @@ class MotionSpeedLadderRuntime:
                 if hardware_preflight_passed and safe_to_release_owner and not references_captured:
                     relax_results: dict[str, Any] = {}
                     for node_id in (1, 2):
-                        try:
-                            result = self.set_can_enabled(session_id, node_id, False)
-                        except Exception as exc:  # noqa: BLE001
-                            result = {"status": "error", "error": f"{type(exc).__name__}: {exc}"}
-                        relax_results[str(node_id)] = result
+                        relax_results[str(node_id)] = self._set_can_disabled_with_retry(
+                            session_id,
+                            node_id,
+                        )
                     all_relaxed = all(self._can_disable_confirmed(result) for result in relax_results.values())
                     self._append_event("holding_torque_released_after_session", {
                         "axes": relax_results,
@@ -1354,6 +1355,38 @@ class MotionSpeedLadderRuntime:
             and abs(rpm) <= 1
         )
 
+    def _set_can_disabled_with_retry(self, session_id: str, node_id: int) -> dict[str, Any]:
+        """Retry only the drive's verified-moving response while it decelerates.
+
+        SERVO42D rejects CAN disable when its speed readback is still above
+        1 RPM. Keep torque enabled and retry that specific response for a
+        bounded interval; unrelated transport or acknowledgement errors are
+        returned immediately for the caller to handle as a safety failure.
+        """
+
+        started = time.monotonic()
+        attempts = 0
+        result: Any = None
+        while True:
+            attempts += 1
+            try:
+                result = self.set_can_enabled(session_id, node_id, False)
+            except Exception as exc:  # noqa: BLE001
+                result = {"status": "error", "error": f"{type(exc).__name__}: {exc}"}
+            if self._can_disable_confirmed(result):
+                break
+            if not isinstance(result, dict) or result.get("reason") != "motor_is_still_moving":
+                break
+            remaining = CAN_DISABLE_RETRY_TIMEOUT_SECONDS - (time.monotonic() - started)
+            if remaining <= 0:
+                break
+            time.sleep(min(CAN_DISABLE_RETRY_INTERVAL_SECONDS, remaining))
+
+        enriched = dict(result) if isinstance(result, dict) else {"status": "error", "result": repr(result)}
+        enriched["disable_attempts"] = attempts
+        enriched["disable_retry_elapsed_seconds"] = round(time.monotonic() - started, 3)
+        return enriched
+
     def _release_drive_torque_between_groups(
         self,
         session_id: str,
@@ -1382,11 +1415,7 @@ class MotionSpeedLadderRuntime:
 
         results: dict[str, Any] = {}
         for node_id in (1, 2):
-            try:
-                result = self.set_can_enabled(session_id, node_id, False)
-            except Exception as exc:  # noqa: BLE001
-                result = {"status": "error", "error": f"{type(exc).__name__}: {exc}"}
-            results[str(node_id)] = result
+            results[str(node_id)] = self._set_can_disabled_with_retry(session_id, node_id)
         confirmed = all(self._can_disable_confirmed(result) for result in results.values())
         self._append_event("holding_torque_released_between_groups", {
             "completed_group_id": completed_group_id,
