@@ -511,14 +511,14 @@ class MotionSpeedLadderRuntime:
             if (
                 isinstance(verdict, dict)
                 and axes_are_valid
-                and recomputed_verdict.get("passed") is True
+                and recomputed_verdict.get("safety_data_passed") is True
             ):
                 qualified_rates.append(rate)
                 summary_digests[str(rate)] = actual_digest
 
         if not qualified_rates:
             raise SweepRuntimeError(
-                "qualification archive contains no checksummed rate that passed timing and safety/data gates"
+                "qualification archive contains no checksummed rate with safe, complete motion evidence"
             )
         return {
             "source_session_id": canonical_id,
@@ -1120,7 +1120,7 @@ class MotionSpeedLadderRuntime:
             })
             self.set_velocity_caps(session_id, {1: 15.0, 2: 15.0})
             rate_results = []
-            safe_rate_passes = []
+            safe_data_rates = []
             qualification = self._reused_qualification
             if qualification is None:
                 self._set_state("qualifying_update_rate")
@@ -1156,8 +1156,11 @@ class MotionSpeedLadderRuntime:
                         phase="update_rate_qualification",
                         has_following_group=rate != UPDATE_RATE_CANDIDATES_HZ[-1],
                     )
-                    if verdict.get("passed") is True:
-                        safe_rate_passes.append(rate)
+                    # Timing misses are measured output, not an abort gate.
+                    # Keep moving toward the highest requested refresh rate
+                    # while safety and evidence remain verifiable.
+                    if verdict.get("safety_data_passed") is True:
+                        safe_data_rates.append(rate)
                     if rate != UPDATE_RATE_CANDIDATES_HZ[-1]:
                         next_rate = UPDATE_RATE_CANDIDATES_HZ[UPDATE_RATE_CANDIDATES_HZ.index(rate) + 1]
                         next_group_id = f"update-rate-{next_rate}hz"
@@ -1169,12 +1172,16 @@ class MotionSpeedLadderRuntime:
                         next_group_id=next_group_id,
                     )
                     references_captured = False
-                if not safe_rate_passes:
+                if not safe_data_rates:
                     raise SweepRuntimeError(
-                        "none of the 100/200/500 Hz rates met the timing and safety/data-integrity gates"
+                        "none of the 100/200/500 Hz rates produced safety/data-complete motion evidence"
                     )
-                selected_rate = max(safe_rate_passes)
-                selection_evidence = {"results": rate_results}
+                selected_rate = max(safe_data_rates)
+                selection_evidence = {
+                    "results": rate_results,
+                    "selection_policy": "highest_rate_with_safe_complete_motion_evidence",
+                    "timing_quality_is_reported_not_used_as_selection_gate": True,
+                }
             else:
                 selected_rate = int(qualification["selected_rate_hz"])
                 selection_evidence = {
@@ -2601,6 +2608,7 @@ class MotionSpeedLadderRuntime:
                 "deadline_misses_at_most_1_percent": data["deadline_miss_ratio"] is not None and data["deadline_miss_ratio"] <= 0.01,
                 "f5_position_commands_present": data["f5_command_count"] >= 1,
                 "drive_speed_readback_present": data["drive_speed_readback_count"] >= 1,
+                "drive_speed_readback_error_free": data.get("drive_speed_readback_error_count", 0) == 0,
                 "drive_readback_within_cap_plus_1_dps": (
                     True
                     if velocity_cap is None
@@ -2623,6 +2631,7 @@ class MotionSpeedLadderRuntime:
             "p95_interval_within_1_5_periods",
             "command_loss_at_most_5_percent",
             "deadline_misses_at_most_1_percent",
+            "drive_speed_readback_error_free",
         )
         safety_data_checks = (
             "f5_position_commands_present",
