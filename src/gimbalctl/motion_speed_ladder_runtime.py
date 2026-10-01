@@ -1457,6 +1457,38 @@ class MotionSpeedLadderRuntime:
             ]
             all_speed_round_trip_ms.extend(speed_round_trip_ms)
             axis_encoders = [row for row in encoder_rows if row.get("axis") == axis]
+            expected_move_indexes = {
+                row.get("move_index")
+                for row in axis_commands
+                if row.get("move_index") is not None
+            }
+            endpoint_samples: dict[Any, dict[str, Any]] = {}
+            for row in axis_encoders:
+                move_index = row.get("move_index")
+                monotonic = row.get("monotonic")
+                tracking_error = row.get("tracking_error_degrees")
+                if (
+                    move_index is None
+                    or not isinstance(monotonic, (int, float))
+                    or not math.isfinite(float(monotonic))
+                    or not isinstance(tracking_error, (int, float))
+                    or not math.isfinite(float(tracking_error))
+                ):
+                    continue
+                previous = endpoint_samples.get(move_index)
+                if previous is None or float(monotonic) > float(previous["monotonic"]):
+                    endpoint_samples[move_index] = row
+            endpoint_errors = [
+                abs(float(row["tracking_error_degrees"]))
+                for move_index, row in endpoint_samples.items()
+                if move_index in expected_move_indexes
+            ]
+            tracking_errors = [
+                abs(float(row["tracking_error_degrees"]))
+                for row in axis_encoders
+                if isinstance(row.get("tracking_error_degrees"), (int, float))
+                and math.isfinite(float(row["tracking_error_degrees"]))
+            ]
             velocities = [abs(float(row["velocity_degrees_per_second"])) for row in axis_speeds]
             axis_intervals = _command_intervals(axis_commands)
             planned_peaks = [
@@ -1509,15 +1541,21 @@ class MotionSpeedLadderRuntime:
                 "planned_peak_acceleration_dps2": max(planned_accelerations, default=0.0),
                 "planned_peak_jerk_dps3": max(planned_jerks, default=0.0),
                 "velocity_cap_dps": extra.get("velocity_cap_dps"),
+                "f5_speed_limit_headroom_rpm": state.get("f5_speed_limit_headroom_rpm"),
+                "f5_speed_limit_rpm": state.get("f5_speed_limit_rpm"),
                 "velocity_cap_reached": (
                     None
                     if extra.get("velocity_cap_dps") is None
                     else max(planned_peaks, default=0.0) >= 0.9 * float(extra["velocity_cap_dps"])
                 ),
                 "drive_readback_peak_velocity_dps": max(velocities, default=0.0),
-                "encoder_endpoint_error_degrees": max(
-                    (abs(float(row["tracking_error_degrees"])) for row in axis_encoders),
-                    default=None,
+                "encoder_endpoint_error_degrees": max(endpoint_errors, default=None),
+                "encoder_peak_tracking_error_degrees": max(tracking_errors, default=None),
+                "encoder_endpoint_move_count": len(endpoint_errors),
+                "encoder_expected_move_count": len(expected_move_indexes),
+                "encoder_endpoint_coverage_complete": (
+                    bool(expected_move_indexes)
+                    and expected_move_indexes.issubset(endpoint_samples)
                 ),
                 "due_tick_count": due_delta,
                 "successful_f5_write_count": writes_delta,
@@ -1601,7 +1639,12 @@ class MotionSpeedLadderRuntime:
                     )
                 ),
                 "no_f5_write_errors": data["f5_write_error_count"] == 0,
-                "encoder_settled": data["encoder_settling_readback_count"] >= 2 and data["encoder_endpoint_error_degrees"] is not None and data["encoder_endpoint_error_degrees"] <= 0.20,
+                "encoder_settled": (
+                    data["encoder_endpoint_coverage_complete"]
+                    and data["encoder_endpoint_move_count"] >= 1
+                    and data["encoder_endpoint_error_degrees"] is not None
+                    and data["encoder_endpoint_error_degrees"] <= 0.20
+                ),
             })
         quality_checks = (
             "rate_at_least_90_percent",

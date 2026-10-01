@@ -29,6 +29,8 @@ class _FakeMotionPlant:
         self.active_session: str | None = None
         self.clock = time.monotonic()
         self.caps = {1: 15.0, 2: 15.0}
+        self.can_enabled = {1: False, 2: False}
+        self.can_enable_changes: list[tuple[int, bool]] = []
         self.waypoint_duration_seconds = 1.0
         self.axes = {
             str(axis): {
@@ -53,6 +55,8 @@ class _FakeMotionPlant:
         self.runtime_health = {"ready": True, "reason": None}
         self.fail_health_after_first_move = False
         self.fault_axis_on_move: int | None = None
+        self.overspeed_axis: int | None = None
+        self.overspeed_dps = 16.5
         self.emergency_stop_count = 0
         self.stop_count = 0
 
@@ -62,10 +66,18 @@ class _FakeMotionPlant:
 
     def capture_reference(self, session_id: str, axis: int) -> dict:
         with self.lock:
+            assert self.can_enabled[axis] is True
             state = self.axes[str(axis)]
             state["state"] = "ready"
             state["reference_captured"] = True
-            return {"status": "ok", "motion": {"reference_captured": True, "position_range_degrees": state["position_range_degrees"]}}
+            return {
+                "status": "ok",
+                "motion": {
+                    "reference_captured": True,
+                    "reference_coordinate_counts": 0,
+                    "position_range_degrees": state["position_range_degrees"],
+                },
+            }
 
     def set_active(self, session_id: str | None) -> None:
         self.active_session = session_id
@@ -73,6 +85,16 @@ class _FakeMotionPlant:
     def set_caps(self, session_id: str, caps: dict[int, float]) -> dict:
         self.caps = dict(caps)
         return {"status": "ok"}
+
+    def set_can_enabled(self, session_id: str, axis: int, enabled: bool) -> dict:
+        self.can_enabled[axis] = enabled
+        self.can_enable_changes.append((axis, enabled))
+        return {
+            "status": "ok",
+            "node_id": axis,
+            "enabled": enabled,
+            "stop_readback_rpm": 0 if not enabled else None,
+        }
 
     def set_rate(self, session_id: str, rate: int) -> dict:
         self.rate = rate
@@ -124,7 +146,9 @@ class _FakeMotionPlant:
                         "sequence": state["observed_speed_sequence"],
                         "monotonic": round(self.clock, 6),
                         "speed_rpm": -2,
-                        "velocity_degrees_per_second": 2.0,
+                        "velocity_degrees_per_second": (
+                            self.overspeed_dps if axis == self.overspeed_axis else 2.0
+                        ),
                     })
                     state["encoder_feedback_sequence"] += 1
                     self.traces[axis]["encoder"].append({
@@ -190,6 +214,7 @@ class _FakeMotionPlant:
             monitor=lambda session_id: dict(self.runtime_health),
             set_active=self.set_active,
             capture_reference=self.capture_reference,
+            set_can_enabled=self.set_can_enabled,
             set_velocity_caps=self.set_caps,
             set_update_rate=self.set_rate,
             move_target=self.move_target,
@@ -240,6 +265,13 @@ def test_ladder_session_runs_fully_offline_and_seals_manifest(tmp_path: Path) ->
     assert status["selected_update_rate_hz"] == 500
     assert plant.active_session is None
     assert plant.rate == 100
+    assert plant.can_enabled == {1: False, 2: False}
+    assert sum(enabled is False for _, enabled in plant.can_enable_changes) == 2 * 18
+    assert sum(enabled is True for _, enabled in plant.can_enable_changes) == 2 * 18
+    events = (runtime.find_session_dir(status["session_id"]) / "events.jsonl").read_text()
+    assert events.count('"event": "holding_torque_released_between_groups"') == 17
+    assert events.count('"event": "holding_torque_restored_for_group"') == 18
+    assert events.count('"event": "holding_torque_released_after_session"') == 1
 
     manifest = runtime.read_manifest(status["session_id"])
     assert manifest["state"] == "completed"
@@ -296,6 +328,7 @@ def test_timing_quality_misses_are_recorded_but_do_not_stop_ladder(tmp_path: Pat
         verdict = original_verdict(group, rate_hz)
         for check in verdict["checks_by_axis"]:
             check["deadline_misses_at_most_1_percent"] = False
+            check["command_loss_at_most_5_percent"] = False
         verdict["timing_quality_passed"] = False
         verdict["passed"] = False
         return verdict
@@ -340,15 +373,42 @@ def test_safety_data_gate_still_stops_before_next_rung(tmp_path: Path) -> None:
     assert '"event": "safety_data_gate_failed"' in events
 
 
+def test_measured_peak_above_velocity_cap_stops_before_next_rung(tmp_path: Path) -> None:
+    evidence_root = tmp_path / "observer-captures"
+    evidence_root.mkdir()
+    plant = _FakeMotionPlant(evidence_root)
+    plant.overspeed_axis = 2
+    runtime = plant.runtime(tmp_path / "experiments")
+
+    started = runtime.start(seed=4321)
+    runtime._thread.join(timeout=10.0)
+    assert runtime._thread is not None and not runtime._thread.is_alive()
+
+    status = runtime.snapshot()
+    assert status["state"] == "failed"
+    assert status["finished_groups"] == 5
+    assert "drive_readback_not_above_velocity_cap" in (status["error"] or "")
+    assert plant.can_enabled == {1: False, 2: False}
+    session_dir = runtime.find_session_dir(started["session_id"])
+    assert not (session_dir / "groups" / "axis-1-30dps").exists()
+    events = (session_dir / "events.jsonl").read_text()
+    assert '"event": "safety_data_gate_failed"' in events
+    assert "drive_readback_not_above_velocity_cap" in events
+
+
 def test_rate_verdict_separates_timing_quality_from_safety_data() -> None:
     axis_metrics = {
         "measured_update_rate_hz": 80.0,
         "update_interval_ms": {"p95": 18.0},
         "command_loss_ratio": 0.02,
         "deadline_miss_ratio": 0.03,
+        "f5_command_count": 3,
+        "drive_speed_readback_count": 3,
         "f5_write_error_count": 0,
         "encoder_settling_readback_count": 3,
         "encoder_endpoint_error_degrees": 0.1,
+        "encoder_endpoint_move_count": 2,
+        "encoder_endpoint_coverage_complete": True,
     }
     group = {"axis": 1, "metrics": {"axes": {"1": axis_metrics, "2": axis_metrics}}}
 
@@ -358,9 +418,55 @@ def test_rate_verdict_separates_timing_quality_from_safety_data() -> None:
     assert timing_miss["safety_data_passed"] is True
 
     axis_metrics["command_loss_ratio"] = 0.06
+    data_quality_miss = MotionSpeedLadderRuntime._rate_verdict(group, 100)
+    assert data_quality_miss["passed"] is False
+    assert data_quality_miss["timing_quality_passed"] is False
+    assert data_quality_miss["safety_data_passed"] is True
+
+    axis_metrics["f5_write_error_count"] = 1
     data_failure = MotionSpeedLadderRuntime._rate_verdict(group, 100)
     assert data_failure["passed"] is False
     assert data_failure["safety_data_passed"] is False
+
+    over_cap_group = {
+        "axis": 2,
+        "velocity_cap_dps": 15.0,
+        "metrics": {
+            "axes": {
+                "2": {
+                    **axis_metrics,
+                    "drive_readback_peak_velocity_dps": 16.5,
+                },
+            },
+        },
+    }
+    over_cap = MotionSpeedLadderRuntime._rate_verdict(over_cap_group, 200)
+    assert over_cap["passed"] is False
+    assert over_cap["safety_data_passed"] is False
+    assert over_cap["checks_by_axis"][0]["drive_readback_not_above_velocity_cap"] is False
+
+
+def test_motor_torque_release_requires_a_near_zero_speed_readback() -> None:
+    assert MotionSpeedLadderRuntime._can_disable_confirmed({
+        "status": "ok",
+        "enabled": False,
+        "stop_readback_rpm": 0,
+    })
+    assert MotionSpeedLadderRuntime._can_disable_confirmed({
+        "status": "ok",
+        "enabled": False,
+        "stop_readback_rpm": -1,
+    })
+    assert not MotionSpeedLadderRuntime._can_disable_confirmed({
+        "status": "ok",
+        "enabled": False,
+        "stop_readback_rpm": None,
+    })
+    assert not MotionSpeedLadderRuntime._can_disable_confirmed({
+        "status": "ok",
+        "enabled": False,
+        "stop_readback_rpm": 2,
+    })
 
 
 def test_group_metrics_separate_speed_read_errors_from_valid_samples(tmp_path: Path) -> None:
@@ -403,6 +509,80 @@ def test_group_metrics_separate_speed_read_errors_from_valid_samples(tmp_path: P
     assert metrics["axes"]["1"]["drive_speed_readback_error_round_trip_ms"]["mean"] == 250.0
 
 
+def test_group_metrics_separate_endpoint_error_from_peak_tracking_error(tmp_path: Path) -> None:
+    evidence_root = tmp_path / "observer-captures"
+    evidence_root.mkdir()
+    runtime = _FakeMotionPlant(evidence_root).runtime(tmp_path / "experiments")
+    group_dir = tmp_path / "group"
+    group_dir.mkdir()
+    (group_dir / "commands.jsonl").write_text(
+        '{"axis":1,"sequence":1,"move_index":1,"monotonic":10.0}\n'
+        '{"axis":1,"sequence":2,"move_index":2,"monotonic":20.0}\n',
+        encoding="utf-8",
+    )
+    (group_dir / "drive-speed-readbacks.jsonl").write_text(
+        '{"axis":1,"status":"ok","velocity_degrees_per_second":15.0}\n',
+        encoding="utf-8",
+    )
+    (group_dir / "encoder-readbacks.jsonl").write_text(
+        '{"axis":1,"move_index":1,"monotonic":10.1,"tracking_error_degrees":12.0}\n'
+        '{"axis":1,"move_index":1,"monotonic":11.0,"tracking_error_degrees":0.08}\n'
+        '{"axis":1,"move_index":2,"monotonic":20.1,"tracking_error_degrees":8.0}\n'
+        '{"axis":1,"move_index":2,"monotonic":21.0,"tracking_error_degrees":-0.12}\n',
+        encoding="utf-8",
+    )
+    zero_baseline = {
+        key: 0
+        for key in (
+            "due_tick_count",
+            "successful_f5_write_count",
+            "missed_deadline_count",
+            "f5_write_error_count",
+            "busy_tick_count",
+        )
+    }
+
+    metrics = runtime._group_metrics(
+        group_dir,
+        100,
+        {"velocity_cap_dps": 15},
+        {"1": zero_baseline, "2": zero_baseline},
+    )
+    axis_metrics = metrics["axes"]["1"]
+
+    assert axis_metrics["encoder_endpoint_error_degrees"] == pytest.approx(0.12)
+    assert axis_metrics["encoder_peak_tracking_error_degrees"] == pytest.approx(12.0)
+    assert axis_metrics["encoder_endpoint_move_count"] == 2
+    assert axis_metrics["encoder_expected_move_count"] == 2
+    assert axis_metrics["encoder_endpoint_coverage_complete"] is True
+
+
+def test_rate_verdict_requires_encoder_endpoint_for_every_commanded_move() -> None:
+    axis_metrics = {
+        "measured_update_rate_hz": 100.0,
+        "update_interval_ms": {"p95": 10.0},
+        "command_loss_ratio": 0.0,
+        "deadline_miss_ratio": 0.0,
+        "f5_command_count": 2,
+        "drive_speed_readback_count": 1,
+        "drive_readback_peak_velocity_dps": 15.0,
+        "f5_write_error_count": 0,
+        "encoder_endpoint_error_degrees": 0.05,
+        "encoder_endpoint_move_count": 1,
+        "encoder_endpoint_coverage_complete": False,
+    }
+    group = {
+        "axis": 1,
+        "velocity_cap_dps": 15,
+        "metrics": {"axes": {"1": axis_metrics, "2": axis_metrics}},
+    }
+
+    verdict = MotionSpeedLadderRuntime._rate_verdict(group, 100)
+
+    assert verdict["safety_data_passed"] is False
+    assert verdict["checks_by_axis"][0]["encoder_settled"] is False
+
+
 def test_motion_fault_uses_verified_emergency_stop_before_releasing_owner(tmp_path: Path) -> None:
     evidence_root = tmp_path / "observer-captures"
     evidence_root.mkdir()
@@ -418,6 +598,7 @@ def test_motion_fault_uses_verified_emergency_stop_before_releasing_owner(tmp_pa
     status = runtime.snapshot()
     assert status["state"] == "failed"
     assert "motion fault" in status["error"]
+    assert "CanTimeout: no speed response" in status["error"]
     assert plant.emergency_stop_count == 1
     assert plant.active_session is None
     assert status["control_owner_retained"] is False
@@ -426,7 +607,7 @@ def test_motion_fault_uses_verified_emergency_stop_before_releasing_owner(tmp_pa
     assert '"event": "emergency_stop_after_motion_fault"' in events
 
 
-def test_ladder_reuses_only_checksummed_passing_rate_from_failed_qualification_session(tmp_path: Path) -> None:
+def test_ladder_reuses_highest_safe_checksummed_rate_after_timing_miss(tmp_path: Path) -> None:
     evidence_root = tmp_path / "observer-captures"
     evidence_root.mkdir()
     archive_root = tmp_path / "experiments"
@@ -450,11 +631,28 @@ def test_ladder_reuses_only_checksummed_passing_rate_from_failed_qualification_s
         for axis in (1, 2)
     ]
     for rate, passed in ((100, True), (200, False)):
+        rate_metrics = {
+            "measured_update_rate_hz": float(rate) if rate == 100 else rate * 0.91,
+            "update_interval_ms": {"p95": 11.0 if rate == 100 else 9.4},
+            "command_loss_ratio": 0.01 if rate == 100 else 0.08,
+            "deadline_miss_ratio": 0.0 if rate == 100 else 0.08,
+            "f5_command_count": 3,
+            "drive_speed_readback_count": 3,
+            "f5_write_error_count": 0,
+            "encoder_settling_readback_count": 4,
+            "encoder_endpoint_error_degrees": 0.05,
+            "encoder_endpoint_move_count": 2,
+            "encoder_expected_move_count": 2,
+            "encoder_endpoint_coverage_complete": True,
+        }
         summary = {
             "schema": "pan-tilt-gimbal.motion-speed-ladder.group.v1",
             "group_id": f"update-rate-{rate}hz",
             "stage": "update_rate_qualification",
-            "metrics": {"requested_update_rate_hz": rate},
+            "metrics": {
+                "requested_update_rate_hz": rate,
+                "axes": {"1": dict(rate_metrics), "2": dict(rate_metrics)},
+            },
             "rate_verdict": {
                 "passed": passed,
                 "checks_by_axis": all_passed_checks if passed else [
@@ -466,6 +664,13 @@ def test_ladder_reuses_only_checksummed_passing_rate_from_failed_qualification_s
         group_dir = source_dir / "groups" / f"update-rate-{rate}hz"
         group_dir.mkdir(parents=True)
         (group_dir / "summary.json").write_text(json.dumps(summary), encoding="utf-8")
+        for artifact_name in (
+            "commands.jsonl",
+            "drive-speed-readbacks.jsonl",
+            "encoder-readbacks.jsonl",
+            "imu.jsonl",
+        ):
+            (group_dir / artifact_name).write_text('{"fixture":true}\n', encoding="utf-8")
 
     runtime._session_id = source_session_id
     runtime._seed = 20260930
@@ -475,7 +680,7 @@ def test_ladder_reuses_only_checksummed_passing_rate_from_failed_qualification_s
     runtime._finalize_archive(source_dir, "failed", time.monotonic(), "500 Hz qualification fault")
 
     started = runtime.start(seed=20260930, qualification_session_id=source_session_id)
-    assert started["selected_update_rate_hz"] == 100
+    assert started["selected_update_rate_hz"] == 200
     assert started["qualification_session_id"] == source_session_id
     assert started["planned_groups"] == 15
     runtime._thread.join(timeout=10.0)
@@ -483,12 +688,13 @@ def test_ladder_reuses_only_checksummed_passing_rate_from_failed_qualification_s
 
     status = runtime.snapshot()
     assert status["state"] == "completed"
-    assert status["selected_update_rate_hz"] == 100
+    assert status["selected_update_rate_hz"] == 200
     assert status["finished_groups"] == 15
+    assert plant.rate == 100
     manifest = runtime.read_manifest(status["session_id"])
     assert manifest["qualification_session_id"] == source_session_id
     plan = json.loads(runtime.artifact_path(status["session_id"], "plan.json").read_text(encoding="utf-8"))
-    assert plan["reused_qualification"]["qualified_rates_hz"] == [100]
+    assert plan["reused_qualification"]["qualified_rates_hz"] == [100, 200]
     assert not (runtime.find_session_dir(status["session_id"]) / "groups" / "update-rate-500hz").exists()
 
 
@@ -510,7 +716,7 @@ def test_ladder_rejects_modified_qualification_summary(tmp_path: Path) -> None:
     runtime._finalize_archive(source_dir, "failed", time.monotonic(), "test source")
     summary_path.write_text('{"group_id":"update-rate-100hz"}', encoding="utf-8")
 
-    with pytest.raises(SweepRuntimeError, match="summary checksum does not match"):
+    with pytest.raises(SweepRuntimeError, match="checksum does not match"):
         runtime.start(seed=1, qualification_session_id=source_session_id)
     assert runtime.snapshot()["state"] == "idle"
     assert len(list(archive_root.glob("motion-speed-ladder-*"))) == 1

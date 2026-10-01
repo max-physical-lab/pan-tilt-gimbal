@@ -76,17 +76,22 @@ def test_velocity_cap_changes_per_axis_and_release_restores_configured_baseline(
     assert runtime.snapshot()["axes"]["1"]["max_velocity_degrees_per_second"] == 120.0
     assert runtime.snapshot()["axes"]["1"]["f5_speed_limit_rpm"] == 119
     assert runtime.snapshot()["axes"]["2"]["max_velocity_degrees_per_second"] == 15.0
-    assert runtime.snapshot()["axes"]["2"]["f5_speed_limit_rpm"] == 9
+    assert runtime.snapshot()["axes"]["2"]["f5_speed_limit_headroom_rpm"] == 2
+    assert runtime.snapshot()["axes"]["2"]["f5_speed_limit_rpm"] == 8
 
     released = runtime.release_reference(1, now=0.1)
     assert released["released"] is True
     assert runtime.snapshot()["axes"]["1"]["max_velocity_degrees_per_second"] == 15.0
 
 
-@pytest.mark.parametrize(("node_id", "gear_ratio"), [(1, 6.0), (2, 4.0)])
-def test_f5_integer_speed_limit_keeps_one_rpm_headroom_below_platform_cap(
+@pytest.mark.parametrize(
+    ("node_id", "gear_ratio", "headroom_rpm"),
+    [(1, 6.0, 1), (2, 4.0, 2)],
+)
+def test_f5_integer_speed_limit_uses_axis_specific_rpm_headroom(
     node_id: int,
     gear_ratio: float,
+    headroom_rpm: int,
 ) -> None:
     runtime = PlannedMotionRuntime()
     runtime.capture_reference(
@@ -102,11 +107,11 @@ def test_f5_integer_speed_limit_keeps_one_rpm_headroom_below_platform_cap(
         result = runtime.set_velocity_cap(node_id, cap_dps)
         motor_rpm_limit = result["f5_speed_limit_rpm"]
         platform_limit_dps = motor_rpm_limit * 6.0 / gear_ratio
-        expected_rpm = max(1, int(cap_dps * gear_ratio / 6.0 + 1e-9) - 1)
+        expected_rpm = max(1, int(cap_dps * gear_ratio / 6.0 + 1e-9) - headroom_rpm)
 
         assert motor_rpm_limit == expected_rpm
         assert platform_limit_dps <= cap_dps + 1e-9
-        if cap_dps in (15.0, 30.0, 60.0, 120.0, 240.0, 480.0, 960.0):
+        if cap_dps >= 30.0:
             assert platform_limit_dps >= 0.9 * cap_dps
 
 

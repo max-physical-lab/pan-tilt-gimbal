@@ -57,21 +57,24 @@ POSITION_FEEDBACK_INTERVAL_SECONDS = 0.1
 F6_RPM_TO_COORDINATE_DIRECTION = -1
 
 
-def _f5_speed_limit_rpm(max_velocity_dps: float, gear_reduction_ratio: float) -> int:
+def _f5_speed_limit_rpm(
+    max_velocity_dps: float,
+    gear_reduction_ratio: float,
+    *,
+    headroom_rpm: int = F5_SPEED_LIMIT_HEADROOM_RPM,
+) -> int:
     """Convert the platform speed cap to a conservative integer motor RPM.
 
     SERVO42D's F5 speed field and 0x32 speed readback use whole motor RPM. A
-    one-RPM margin is reserved below the converted cap because a 15 degree/s
-    Pan trajectory with an F5 limit of 15 RPM produced repeated 16 RPM
-    readbacks on the physical drive. The trajectory remains capped at the
-    requested platform speed; the drive ceiling gives it room for that observed
-    one-RPM overshoot while keeping the measured speed at or below the cap.
+    Per-axis whole-RPM headroom is reserved below the converted cap to absorb
+    measured drive readback overshoot. Pan needs one RPM; Tilt's 4:1 reduction
+    produced an 11 RPM readback with a 9 RPM F5 limit, so it reserves two RPM.
     """
 
     motor_rpm = max_velocity_dps * gear_reduction_ratio / 6.0
     return max(
         1,
-        math.floor(motor_rpm + 1e-9) - F5_SPEED_LIMIT_HEADROOM_RPM,
+        math.floor(motor_rpm + 1e-9) - headroom_rpm,
     )
 
 
@@ -81,6 +84,7 @@ class MotionAxisProfile:
     name: str
     gear_reduction_ratio: float
     limits: AxisLimits
+    f5_speed_limit_headroom_rpm: int = F5_SPEED_LIMIT_HEADROOM_RPM
 
     @property
     def position_counts_per_platform_degree(self) -> float:
@@ -95,6 +99,7 @@ class MotionAxisProfile:
         return _f5_speed_limit_rpm(
             self.limits.max_velocity_dps,
             self.gear_reduction_ratio,
+            headroom_rpm=self.f5_speed_limit_headroom_rpm,
         )
 
     def target_coordinate(self, reference_counts: int, position_deg: float) -> int:
@@ -163,6 +168,7 @@ MOTION_AXIS_PROFILES = {
         node_id=2,
         name="Tilt / 垂直",
         gear_reduction_ratio=TILT_GEAR_REDUCTION_RATIO,
+        f5_speed_limit_headroom_rpm=2,
         limits=AxisLimits(
             max_velocity_dps=_positive_limit_from_environment(
                 "GIMBAL_TILT_MAX_VELOCITY_DPS",
@@ -347,6 +353,7 @@ class PlannedMotionRuntime:
         return _f5_speed_limit_rpm(
             limits.max_velocity_dps,
             state.profile.gear_reduction_ratio,
+            headroom_rpm=state.profile.f5_speed_limit_headroom_rpm,
         )
 
     @staticmethod
@@ -1465,6 +1472,7 @@ class PlannedMotionRuntime:
             "max_jerk_degrees_per_second_cubed": (
                 state.limits or state.profile.limits
             ).max_jerk_dps3,
+            "f5_speed_limit_headroom_rpm": state.profile.f5_speed_limit_headroom_rpm,
             "f5_speed_limit_rpm": self._position_speed_limit_rpm(state),
             "f5_acceleration_parameter": POSITION_F5_ACCELERATION,
             "target_degrees": state.target_deg,
