@@ -948,7 +948,10 @@ class ApiState:
         self._assert_experiment_owner(session_id)
         with self._motor_command_gate:
             self.motion_runtime.deactivate_all()
-            results = {str(node_id): self.set_speed(node_id, 0) for node_id in AXES}
+            results = {
+                str(node_id): self.set_speed(node_id, 0, acceleration=0)
+                for node_id in AXES
+            }
         all_stopped = all(
             result.get("requested_speed_rpm") == 0
             and result.get("verification") == "verified"
@@ -961,7 +964,7 @@ class ApiState:
             "all_axes_stopped": all_stopped,
             "axes": results,
             "gpio17_changed": False,
-            "fallback": "existing F6 zero command with 0x32 verification",
+            "fallback": "immediate F6 zero command with 0x32 zero-RPM readback verification",
         }
 
     def _motion_speed_ladder_release_references(self, session_id: str) -> dict[str, Any]:
@@ -3249,11 +3252,18 @@ class ApiState:
         *,
         request_id: str | None = None,
         client: str | None = None,
+        acceleration: int = SPEED_ACCELERATION,
     ) -> dict[str, Any]:
         started_at = time.monotonic()
         try:
             with self._control_command():
-                result = self._set_speed(node_id, speed_rpm, request_id=request_id, client=client)
+                result = self._set_speed(
+                    node_id,
+                    speed_rpm,
+                    request_id=request_id,
+                    client=client,
+                    acceleration=acceleration,
+                )
         except (GimbalCanError, GpioError, OSError, ValueError) as exc:
             self._record_speed_command_trace(
                 node_id,
@@ -3282,6 +3292,7 @@ class ApiState:
         *,
         request_id: str | None = None,
         client: str | None = None,
+        acceleration: int = SPEED_ACCELERATION,
     ) -> dict[str, Any]:
         _validate_axis(node_id)
         motion_runtime = getattr(self, "motion_runtime", None)
@@ -3289,6 +3300,8 @@ class ApiState:
             raise ValueError("release planned-position mode before issuing a speed command")
         if not -MAX_SPEED_RPM <= speed_rpm <= MAX_SPEED_RPM:
             raise ValueError(f"speed_rpm must be between {-MAX_SPEED_RPM} and {MAX_SPEED_RPM}")
+        if isinstance(acceleration, bool) or not isinstance(acceleration, int) or not 0 <= acceleration <= 255:
+            raise ValueError("acceleration must be an integer from 0 to 255")
         motor_power = self.motor_power.read()
         if not motor_power.logical_on:
             self._clear_speed_leases()
@@ -3366,7 +3379,7 @@ class ApiState:
                             node_id,
                             speed_rpm=magnitude,
                             clockwise=clockwise,
-                            acceleration=SPEED_ACCELERATION,
+                            acceleration=acceleration,
                         )
                     finally:
                         can_write_ms = (time.monotonic() - write_started_at) * 1000.0
