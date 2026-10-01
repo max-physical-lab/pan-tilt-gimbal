@@ -252,6 +252,57 @@ class MotionSpeedLadderRuntime:
                 raise
             return self.snapshot()
 
+    @staticmethod
+    def _encoder_endpoint_metrics(
+        axis_commands: list[dict[str, Any]],
+        axis_encoders: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        expected_move_indexes = {
+            row.get("move_index")
+            for row in axis_commands
+            if isinstance(row.get("move_index"), int)
+            and not isinstance(row.get("move_index"), bool)
+        }
+        endpoint_samples: dict[int, dict[str, Any]] = {}
+        for row in axis_encoders:
+            move_index = row.get("move_index")
+            monotonic = row.get("monotonic")
+            tracking_error = row.get("tracking_error_degrees")
+            if (
+                not isinstance(move_index, int)
+                or isinstance(move_index, bool)
+                or not isinstance(monotonic, (int, float))
+                or not math.isfinite(float(monotonic))
+                or not isinstance(tracking_error, (int, float))
+                or not math.isfinite(float(tracking_error))
+            ):
+                continue
+            previous = endpoint_samples.get(move_index)
+            if previous is None or float(monotonic) > float(previous["monotonic"]):
+                endpoint_samples[move_index] = row
+
+        endpoint_errors = [
+            abs(float(row["tracking_error_degrees"]))
+            for move_index, row in endpoint_samples.items()
+            if move_index in expected_move_indexes
+        ]
+        tracking_errors = [
+            abs(float(row["tracking_error_degrees"]))
+            for row in axis_encoders
+            if isinstance(row.get("tracking_error_degrees"), (int, float))
+            and math.isfinite(float(row["tracking_error_degrees"]))
+        ]
+        return {
+            "encoder_endpoint_error_degrees": max(endpoint_errors, default=None),
+            "encoder_peak_tracking_error_degrees": max(tracking_errors, default=None),
+            "encoder_endpoint_move_count": len(endpoint_errors),
+            "encoder_expected_move_count": len(expected_move_indexes),
+            "encoder_endpoint_coverage_complete": (
+                bool(expected_move_indexes)
+                and expected_move_indexes.issubset(endpoint_samples)
+            ),
+        }
+
     def _load_reusable_qualification(self, session_id: str) -> dict[str, Any]:
         try:
             canonical_id = str(uuid.UUID(session_id))
@@ -341,6 +392,23 @@ class MotionSpeedLadderRuntime:
             if not isinstance(summary, dict):
                 raise SweepRuntimeError(f"qualification summary is invalid: {relative_path}")
             metrics = summary.get("metrics")
+            axis_metrics = metrics.get("axes") if isinstance(metrics, dict) else None
+            if isinstance(axis_metrics, dict):
+                command_rows = _read_jsonl_objects(group_files["commands.jsonl"])
+                encoder_rows = _read_jsonl_objects(group_files["encoder-readbacks.jsonl"])
+                for axis in (1, 2):
+                    data = axis_metrics.get(str(axis))
+                    if not isinstance(data, dict):
+                        continue
+                    data.update(self._encoder_endpoint_metrics(
+                        [
+                            row for row in command_rows
+                            if row.get("axis") == axis
+                            and row.get("sequence") is not None
+                            and row.get("hold") is not True
+                        ],
+                        [row for row in encoder_rows if row.get("axis") == axis],
+                    ))
             metric_rate = (
                 metrics.get("requested_update_rate_hz")
                 if isinstance(metrics, dict)
@@ -1457,38 +1525,7 @@ class MotionSpeedLadderRuntime:
             ]
             all_speed_round_trip_ms.extend(speed_round_trip_ms)
             axis_encoders = [row for row in encoder_rows if row.get("axis") == axis]
-            expected_move_indexes = {
-                row.get("move_index")
-                for row in axis_commands
-                if row.get("move_index") is not None
-            }
-            endpoint_samples: dict[Any, dict[str, Any]] = {}
-            for row in axis_encoders:
-                move_index = row.get("move_index")
-                monotonic = row.get("monotonic")
-                tracking_error = row.get("tracking_error_degrees")
-                if (
-                    move_index is None
-                    or not isinstance(monotonic, (int, float))
-                    or not math.isfinite(float(monotonic))
-                    or not isinstance(tracking_error, (int, float))
-                    or not math.isfinite(float(tracking_error))
-                ):
-                    continue
-                previous = endpoint_samples.get(move_index)
-                if previous is None or float(monotonic) > float(previous["monotonic"]):
-                    endpoint_samples[move_index] = row
-            endpoint_errors = [
-                abs(float(row["tracking_error_degrees"]))
-                for move_index, row in endpoint_samples.items()
-                if move_index in expected_move_indexes
-            ]
-            tracking_errors = [
-                abs(float(row["tracking_error_degrees"]))
-                for row in axis_encoders
-                if isinstance(row.get("tracking_error_degrees"), (int, float))
-                and math.isfinite(float(row["tracking_error_degrees"]))
-            ]
+            encoder_metrics = self._encoder_endpoint_metrics(axis_commands, axis_encoders)
             velocities = [abs(float(row["velocity_degrees_per_second"])) for row in axis_speeds]
             axis_intervals = _command_intervals(axis_commands)
             planned_peaks = [
@@ -1549,14 +1586,7 @@ class MotionSpeedLadderRuntime:
                     else max(planned_peaks, default=0.0) >= 0.9 * float(extra["velocity_cap_dps"])
                 ),
                 "drive_readback_peak_velocity_dps": max(velocities, default=0.0),
-                "encoder_endpoint_error_degrees": max(endpoint_errors, default=None),
-                "encoder_peak_tracking_error_degrees": max(tracking_errors, default=None),
-                "encoder_endpoint_move_count": len(endpoint_errors),
-                "encoder_expected_move_count": len(expected_move_indexes),
-                "encoder_endpoint_coverage_complete": (
-                    bool(expected_move_indexes)
-                    and expected_move_indexes.issubset(endpoint_samples)
-                ),
+                **encoder_metrics,
                 "due_tick_count": due_delta,
                 "successful_f5_write_count": writes_delta,
                 "command_loss_ratio": None if due_delta == 0 else max(0.0, due_delta - writes_delta) / due_delta,

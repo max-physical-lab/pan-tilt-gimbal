@@ -641,9 +641,6 @@ def test_ladder_reuses_highest_safe_checksummed_rate_after_timing_miss(tmp_path:
             "f5_write_error_count": 0,
             "encoder_settling_readback_count": 4,
             "encoder_endpoint_error_degrees": 0.05,
-            "encoder_endpoint_move_count": 2,
-            "encoder_expected_move_count": 2,
-            "encoder_endpoint_coverage_complete": True,
         }
         summary = {
             "schema": "pan-tilt-gimbal.motion-speed-ladder.group.v1",
@@ -664,13 +661,44 @@ def test_ladder_reuses_highest_safe_checksummed_rate_after_timing_miss(tmp_path:
         group_dir = source_dir / "groups" / f"update-rate-{rate}hz"
         group_dir.mkdir(parents=True)
         (group_dir / "summary.json").write_text(json.dumps(summary), encoding="utf-8")
-        for artifact_name in (
-            "commands.jsonl",
-            "drive-speed-readbacks.jsonl",
-            "encoder-readbacks.jsonl",
-            "imu.jsonl",
-        ):
-            (group_dir / artifact_name).write_text('{"fixture":true}\n', encoding="utf-8")
+        command_rows = []
+        encoder_rows = []
+        for axis in (1, 2):
+            for move_index in (1, 2):
+                base_time = float(axis * 10 + move_index)
+                command_rows.append({
+                    "axis": axis,
+                    "sequence": len(command_rows) + 1,
+                    "move_index": move_index,
+                    "monotonic": base_time,
+                    "hold": False,
+                })
+                encoder_rows.extend((
+                    {
+                        "axis": axis,
+                        "move_index": move_index,
+                        "monotonic": base_time + 0.1,
+                        "tracking_error_degrees": 1.2,
+                        "speed_degrees_per_second": 1.0,
+                    },
+                    {
+                        "axis": axis,
+                        "move_index": move_index,
+                        "monotonic": base_time + 0.2,
+                        "tracking_error_degrees": 0.05,
+                        "speed_degrees_per_second": 0.0,
+                    },
+                ))
+        (group_dir / "commands.jsonl").write_text(
+            "".join(f"{json.dumps(row)}\n" for row in command_rows),
+            encoding="utf-8",
+        )
+        (group_dir / "encoder-readbacks.jsonl").write_text(
+            "".join(f"{json.dumps(row)}\n" for row in encoder_rows),
+            encoding="utf-8",
+        )
+        (group_dir / "drive-speed-readbacks.jsonl").write_text('{"fixture":true}\n', encoding="utf-8")
+        (group_dir / "imu.jsonl").write_text('{"fixture":true}\n', encoding="utf-8")
 
     runtime._session_id = source_session_id
     runtime._seed = 20260930
