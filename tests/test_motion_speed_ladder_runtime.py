@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import hashlib
+import itertools
 import json
 from pathlib import Path
+import random
 import sys
 import threading
 import time
@@ -15,9 +17,11 @@ sys.path.insert(0, str(Path(__file__).parents[1] / "src"))
 
 from gimbalctl.motion_speed_ladder_runtime import (  # noqa: E402
     CAP_CANARY_PROFILE,
+    CONTINUOUS_WAYPOINT_COUNT,
     MotionSpeedLadderRuntime,
     SPEED_CAP_LADDER_DPS,
     UPDATE_RATE_CANDIDATES_HZ,
+    WAYPOINT_ORDERING_POLICY,
     SweepRuntimeError,
     motion_speed_ladder_f5_command_scale,
 )
@@ -407,8 +411,57 @@ def test_ladder_plan_is_fixed_seed_bounded_and_contains_return_waypoint() -> Non
         assert len(points) == 13
         assert points[-1] == {1: 0.0, 2: 0.0}
         assert all(low <= point[axis] <= high for point in points)
+        assert [point[axis] for point in points[:-1]] == sorted(
+            point[axis] for point in points[:-1]
+        )
     assert SPEED_CAP_LADDER_DPS == (15, 30, 60, 120, 240, 480, 960)
     assert UPDATE_RATE_CANDIDATES_HZ == (100, 200, 500, 750, 1000)
+
+    tilt_rng = random.Random(1234 + 2 * 104729)
+    for _ in range(10):
+        tilt_rng.uniform(*bounds[2])
+    expected_tilt_waypoints = sorted(
+        round(tilt_rng.uniform(*bounds[2]), 3)
+        for _ in range(CONTINUOUS_WAYPOINT_COUNT)
+    )
+    assert [point[2] for point in first[2]["waypoints"][:-1]] == expected_tilt_waypoints
+
+
+def test_synchronized_waypoints_use_minimum_travel_order_deterministically() -> None:
+    points = [
+        {1: -4.0, 2: 8.0},
+        {1: 7.0, 2: 5.0},
+        {1: 3.0, 2: -9.0},
+        {1: -8.0, 2: -2.0},
+        {1: 0.0, 2: 0.0},
+    ]
+    ordered = MotionSpeedLadderRuntime._order_synchronized_waypoints(points)
+    assert ordered == MotionSpeedLadderRuntime._order_synchronized_waypoints(points)
+    assert ordered[-1] == points[-1]
+    assert {tuple(point[axis] for axis in (1, 2)) for point in ordered} == {
+        tuple(point[axis] for axis in (1, 2)) for point in points
+    }
+
+    start = {1: 0.0, 2: 0.0}
+    metric = MotionSpeedLadderRuntime._synchronized_route_distance
+
+    def cost(route: tuple[dict[int, float], ...] | list[dict[int, float]]) -> float:
+        full_route = [start, *route]
+        return sum(metric(first, second) for first, second in itertools.pairwise(full_route))
+
+    brute_force_minimum = min(cost((*route, points[-1])) for route in itertools.permutations(points[:-1]))
+    assert cost(ordered) == pytest.approx(brute_force_minimum)
+
+
+def test_waypoint_ordering_policy_is_recorded_in_research_plan() -> None:
+    plans = MotionSpeedLadderRuntime._build_targets(
+        20261004,
+        {1: (-60.0, 60.0), 2: (-180.0, 180.0)},
+    )
+    assert WAYPOINT_ORDERING_POLICY == "minimum_travel_order_v1"
+    assert plans[1]["waypoints"][-1] == {1: 0.0, 2: 0.0}
+    assert plans[2]["waypoints"][-1] == {1: 0.0, 2: 0.0}
+    assert plans["synchronized_waypoints"][-1] == {1: 0.0, 2: 0.0}
 
 
 def test_axis_rungs_plan_to_cap_and_scale_canary_for_a_measurable_cruise_window() -> None:
@@ -533,6 +586,7 @@ def test_ladder_session_runs_fully_offline_and_seals_manifest(tmp_path: Path) ->
     ] + ["dual-axis-960dps"]
     assert plan["group_execution_order"] == expected_group_order
     assert plan["cap_canary_profile"] == CAP_CANARY_PROFILE
+    assert plan["waypoint_ordering_policy"] == WAYPOINT_ORDERING_POLICY
     event_rows = [json.loads(line) for line in events.splitlines()]
     started_group_ids = [
         row["details"]["group_id"]

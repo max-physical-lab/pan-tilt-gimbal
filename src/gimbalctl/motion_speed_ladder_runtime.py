@@ -119,6 +119,7 @@ STOPPED_RESIDUAL_REQUIRED_SAMPLES = 8
 # Leave a small margin inside the experiment's already-bounded soft range.
 CAP_CANARY_EDGE_MARGIN_DEGREES = 2.0
 CAP_CANARY_PROFILE = "bounded-full-range-sweep-v2"
+WAYPOINT_ORDERING_POLICY = "minimum_travel_order_v1"
 # Drive speed readback is quantized; count a cap as attained only within 1 degree/second.
 VELOCITY_CAP_READBACK_TOLERANCE_DPS = 1.0
 
@@ -308,6 +309,7 @@ class MotionSpeedLadderRuntime:
                 "created_at_utc": self._started_utc,
                 "state": "preflight",
                 "speed_caps_degrees_per_second": list(SPEED_CAP_LADDER_DPS),
+                "waypoint_ordering_policy": WAYPOINT_ORDERING_POLICY,
                 "group_execution_order": [
                     group_id for _, _, group_id in SPEED_CAP_GROUP_ORDER
                 ] + ["dual-axis-960dps"],
@@ -1190,6 +1192,7 @@ class MotionSpeedLadderRuntime:
                 },
                 "holding_torque_policy": "release-between-completed-groups-and-after-session",
                 "group_execution_order": remaining_group_ids,
+                "waypoint_ordering_policy": WAYPOINT_ORDERING_POLICY,
                 "bounds_degrees": {str(axis): list(bounds[axis]) for axis in (1, 2)},
                 "cap_canary_profile": CAP_CANARY_PROFILE,
                 "f5_speed_command_policy_by_axis": {
@@ -1881,30 +1884,148 @@ class MotionSpeedLadderRuntime:
             bounds[axis] = (minimum, maximum)
         return bounds
 
-    @staticmethod
-    def _build_targets(seed: int, bounds: dict[int, tuple[float, float]]) -> dict[Any, Any]:
+    @classmethod
+    def _build_targets(cls, seed: int, bounds: dict[int, tuple[float, float]]) -> dict[Any, Any]:
         plans: dict[Any, Any] = {}
         for axis in (1, 2):
             rng = random.Random(seed + axis * 104729)
             low, high = bounds[axis]
             targets = [round(rng.uniform(low, high), 3) for _ in range(SINGLE_POINT_TARGET_COUNT)]
-            waypoints = [
+            random_waypoints = [
                 {1: value if axis == 1 else 0.0, 2: value if axis == 2 else 0.0}
                 for value in (round(rng.uniform(low, high), 3) for _ in range(CONTINUOUS_WAYPOINT_COUNT))
             ]
-            waypoints.append({1: 0.0, 2: 0.0})
+            waypoints = cls._order_axis_waypoints(
+                [*random_waypoints, {1: 0.0, 2: 0.0}],
+                axis,
+            )
             plans[axis] = {"targets": targets, "waypoints": waypoints}
         rng = random.Random(seed ^ 0x5A17C0DE)
-        synchronized = [
+        random_synchronized = [
             {
                 1: round(rng.uniform(*bounds[1]), 3),
                 2: round(rng.uniform(*bounds[2]), 3),
             }
             for _ in range(CONTINUOUS_WAYPOINT_COUNT)
         ]
-        synchronized.append({1: 0.0, 2: 0.0})
-        plans["synchronized_waypoints"] = synchronized
+        plans["synchronized_waypoints"] = cls._order_synchronized_waypoints(
+            [*random_synchronized, {1: 0.0, 2: 0.0}]
+        )
         return plans
+
+    @staticmethod
+    def _order_axis_waypoints(
+        waypoints: list[dict[int, float]],
+        axis: int,
+        *,
+        start_position: float = 0.0,
+    ) -> list[dict[int, float]]:
+        """Order one-axis samples with the shortest monotone sweep and return."""
+
+        if axis not in (1, 2):
+            raise ValueError("axis must be 1 (Pan) or 2 (Tilt)")
+        if not waypoints:
+            return []
+        samples = [dict(point) for point in waypoints[:-1]]
+        endpoint = dict(waypoints[-1])
+
+        def route_cost(route: list[dict[int, float]]) -> float:
+            previous = start_position
+            distance = 0.0
+            for point in route:
+                position = float(point[axis])
+                distance += abs(position - previous)
+                previous = position
+            return distance + abs(float(endpoint[axis]) - previous)
+
+        ascending = sorted(samples, key=lambda point: float(point[axis]))
+        descending = list(reversed(ascending))
+        selected = min(
+            (ascending, descending),
+            key=lambda route: (
+                route_cost(route),
+                tuple(float(point[axis]) for point in route),
+            ),
+        )
+        return [*selected, endpoint]
+
+    @staticmethod
+    def _synchronized_route_distance(
+        first: dict[int, float],
+        second: dict[int, float],
+    ) -> float:
+        """Lower-bound coordinated travel time using the slower axis distance."""
+
+        return max(abs(float(first[axis]) - float(second[axis])) for axis in (1, 2))
+
+    @classmethod
+    def _order_synchronized_waypoints(
+        cls,
+        waypoints: list[dict[int, float]],
+        *,
+        start_position: dict[int, float] | None = None,
+    ) -> list[dict[int, float]]:
+        """Find the shortest deterministic visit order for the 2-axis samples."""
+
+        if not waypoints:
+            return []
+        start = {axis: 0.0 for axis in (1, 2)} if start_position is None else dict(start_position)
+        samples = [dict(point) for point in waypoints[:-1]]
+        endpoint = dict(waypoints[-1])
+        count = len(samples)
+        if count == 0:
+            return [endpoint]
+
+        # Held-Karp is small here (12 points) and gives the exact route under
+        # the coordinated max-axis-distance lower-bound metric.
+        routes: dict[tuple[int, int], tuple[float, tuple[int, ...]]] = {}
+        for index, point in enumerate(samples):
+            mask = 1 << index
+            routes[(mask, index)] = (
+                cls._synchronized_route_distance(start, point),
+                (index,),
+            )
+
+        for visited_count in range(1, count):
+            current = [
+                (key, value)
+                for key, value in routes.items()
+                if key[0].bit_count() == visited_count
+            ]
+            for (mask, last), (cost, order) in current:
+                for following in range(count):
+                    if mask & (1 << following):
+                        continue
+                    next_mask = mask | (1 << following)
+                    candidate = (
+                        cost
+                        + cls._synchronized_route_distance(
+                            samples[last], samples[following]
+                        ),
+                        (*order, following),
+                    )
+                    key = (next_mask, following)
+                    previous = routes.get(key)
+                    if (
+                        previous is None
+                        or candidate[0] < previous[0] - 1e-9
+                        or (
+                            abs(candidate[0] - previous[0]) <= 1e-9
+                            and candidate[1] < previous[1]
+                        )
+                    ):
+                        routes[key] = candidate
+
+        full_mask = (1 << count) - 1
+        best = min(
+            (
+                cost + cls._synchronized_route_distance(samples[last], endpoint),
+                order,
+            )
+            for (mask, last), (cost, order) in routes.items()
+            if mask == full_mask
+        )
+        return [*(samples[index] for index in best[1]), endpoint]
 
     def _resume_plans(
         self,
@@ -1974,7 +2095,10 @@ class MotionSpeedLadderRuntime:
                 raise SweepRuntimeError(f"resumed target list for axis {axis} exceeds the current safe range")
             if any(point[axis] < low or point[axis] > high for point in shifted_waypoints):
                 raise SweepRuntimeError(f"resumed waypoint list for axis {axis} exceeds the current safe range")
-            plans[axis] = {"targets": shifted_targets, "waypoints": shifted_waypoints}
+            plans[axis] = {
+                "targets": shifted_targets,
+                "waypoints": self._order_axis_waypoints(shifted_waypoints, axis),
+            }
 
         synchronized: list[dict[int, float]] = []
         if len(source_sync) != CONTINUOUS_WAYPOINT_COUNT + 1:
@@ -1992,7 +2116,7 @@ class MotionSpeedLadderRuntime:
             if any(not bounds[axis][0] <= shifted[axis] <= bounds[axis][1] for axis in (1, 2)):
                 raise SweepRuntimeError("resumed synchronized waypoint exceeds the current safe range")
             synchronized.append(shifted)
-        plans["synchronized_waypoints"] = synchronized
+        plans["synchronized_waypoints"] = self._order_synchronized_waypoints(synchronized)
         return plans, offsets
 
     def _initialize_trace_cursors(self) -> None:
