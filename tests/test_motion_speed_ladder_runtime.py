@@ -62,6 +62,7 @@ def test_screening_geometry_requires_reachable_cap_and_plateau() -> None:
         "end_degrees": 58,
     })
     assert plan is not None
+    assert plan["f5_speed_command_policy"] == "nominal"
     geometry = MotionSpeedLadderRuntime._screening_geometry(plan, {
         "max_acceleration_degrees_per_second_squared": 20,
         "max_jerk_degrees_per_second_cubed": 80,
@@ -86,6 +87,7 @@ def test_screening_geometry_requires_reachable_cap_and_plateau() -> None:
         {"axis": True, "velocity_cap_dps": 30, "start_degrees": -58, "end_degrees": 58},
         {"axis": 1, "velocity_cap_dps": 45, "start_degrees": -58, "end_degrees": 58},
         {"axis": 1, "velocity_cap_dps": 30, "start_degrees": -58, "end_degrees": 58, "update_rate_hz": 750},
+        {"axis": 1, "velocity_cap_dps": 30, "start_degrees": -58, "end_degrees": 58, "f5_speed_command_policy": "faster"},
         {"axis": 1, "velocity_cap_dps": 30, "start_degrees": -58, "end_degrees": 58, "unexpected": 1},
     ],
 )
@@ -607,7 +609,15 @@ def test_axis_rungs_plan_to_cap_and_scale_canary_for_a_measurable_cruise_window(
     )
 
 
-def test_selected_cap_screening_runs_only_requested_path_and_seals_manifest(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("f5_policy", "expected_policy_label"),
+    [("nominal", "nominal_cap"), ("conservative", "historical_conservative_scale")],
+)
+def test_selected_cap_screening_runs_only_requested_path_and_seals_manifest(
+    tmp_path: Path,
+    f5_policy: str,
+    expected_policy_label: str,
+) -> None:
     evidence_root = tmp_path / "observer-captures"
     evidence_root.mkdir()
     archive_root = tmp_path / "experiments"
@@ -622,6 +632,7 @@ def test_selected_cap_screening_runs_only_requested_path_and_seals_manifest(tmp_
         "end_degrees": 58,
         "repetitions": 2,
         "update_rate_hz": 200,
+        "f5_speed_command_policy": f5_policy,
     })
     assert started["mode"] == "cap_screening"
     assert started["planned_groups"] == 1
@@ -641,7 +652,7 @@ def test_selected_cap_screening_runs_only_requested_path_and_seals_manifest(tmp_
     assert [target for _, target, _ in plant.move_calls] == [-58, 58, -58, 58, -58]
     assert plant.move_calls[0][2] == {1: 15.0, 2: 15.0}
     assert all(call[2] == {1: 30.0, 2: 15.0} for call in plant.move_calls[1:])
-    assert {1: "nominal"} in plant.cap_policies
+    assert {1: f5_policy} in plant.cap_policies
 
     session_dir = runtime.find_session_dir(status["session_id"])
     plan = json.loads((session_dir / "plan.json").read_text(encoding="utf-8"))
@@ -651,7 +662,9 @@ def test_selected_cap_screening_runs_only_requested_path_and_seals_manifest(tmp_
         (session_dir / "groups" / "screen-axis-1-30dps" / "summary.json").read_text(encoding="utf-8")
     )
     assert group["stage"] == "cap_screening"
-    assert group["f5_speed_command_policy"] == "nominal_cap"
+    assert plan["screening_plan"]["f5_speed_command_policy"] == f5_policy
+    assert plan["f5_speed_command_policy_by_axis"]["1"] == expected_policy_label
+    assert group["f5_speed_command_policy"] == expected_policy_label
     assert group["rate_verdict"]["cap_attainment_passed"] is True
     assert group["metrics"]["axes"]["1"]["encoder_velocity_peak_degrees_per_second"] == 30.0
     manifest = runtime.read_manifest(status["session_id"])

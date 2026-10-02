@@ -438,6 +438,7 @@ class MotionSpeedLadderRuntime:
             "repetitions",
             "update_rate_hz",
             "minimum_plateau_seconds",
+            "f5_speed_command_policy",
         }
         if set(value) - allowed:
             raise ValueError("screening contains unsupported fields")
@@ -482,6 +483,12 @@ class MotionSpeedLadderRuntime:
             or not 0.25 <= float(minimum_plateau_seconds) <= 5.0
         ):
             raise ValueError("screening.minimum_plateau_seconds must be from 0.25 to 5 seconds")
+        f5_speed_command_policy = value.get("f5_speed_command_policy", "nominal")
+        if (
+            not isinstance(f5_speed_command_policy, str)
+            or f5_speed_command_policy not in {"nominal", "conservative"}
+        ):
+            raise ValueError("screening.f5_speed_command_policy must be nominal or conservative")
         return {
             "axis": int(axis),
             "velocity_cap_dps": float(cap),
@@ -490,8 +497,23 @@ class MotionSpeedLadderRuntime:
             "repetitions": repetitions,
             "update_rate_hz": update_rate_hz,
             "minimum_plateau_seconds": float(minimum_plateau_seconds),
-            "f5_speed_command_policy": "nominal_cap",
+            "f5_speed_command_policy": f5_speed_command_policy,
         }
+
+    def _screening_f5_policy_label(self, axis: int) -> str:
+        if self._screening_plan is None:
+            return (
+                "nominal_cap"
+                if axis == 1
+                else "nominal_cap_minus_empirical_one_motor_rpm_bias"
+            )
+        if self._screening_plan["axis"] != axis:
+            return "historical_conservative_scale"
+        return (
+            "nominal_cap"
+            if self._screening_plan["f5_speed_command_policy"] == "nominal"
+            else "historical_conservative_scale"
+        )
 
     @staticmethod
     def _encoder_endpoint_metrics(
@@ -1384,20 +1406,8 @@ class MotionSpeedLadderRuntime:
                 "bounds_degrees": {str(axis): list(bounds[axis]) for axis in (1, 2)},
                 "cap_canary_profile": None if self._screening_plan is not None else CAP_CANARY_PROFILE,
                 "f5_speed_command_policy_by_axis": {
-                    "1": (
-                        "nominal_cap"
-                        if self._screening_plan is None or self._screening_plan["axis"] == 1
-                        else "historical_conservative_scale"
-                    ),
-                    "2": (
-                        "nominal_cap_minus_empirical_one_motor_rpm_bias"
-                        if self._screening_plan is None
-                        else (
-                            "nominal_cap"
-                            if self._screening_plan["axis"] == 2
-                            else "historical_conservative_scale"
-                        )
-                    ),
+                    str(axis): self._screening_f5_policy_label(axis)
+                    for axis in (1, 2)
                 },
                 "f5_speed_command_scale_by_cap_dps_by_axis": {
                     str(axis): {
@@ -1409,7 +1419,7 @@ class MotionSpeedLadderRuntime:
                                 or F5_SPEED_PARAMETER_BASE_SUBDIVISION
                             ),
                             policy=(
-                                "nominal"
+                                self._screening_plan["f5_speed_command_policy"]
                                 if self._screening_plan is not None
                                 and self._screening_plan["axis"] == axis
                                 else "conservative"
@@ -2304,7 +2314,11 @@ class MotionSpeedLadderRuntime:
             "repetitions": int(plan["repetitions"]),
             "minimum_plateau_seconds": float(plan["minimum_plateau_seconds"]),
             "geometry": geometry,
-            "f5_speed_command_policy": "nominal_cap",
+            "f5_speed_command_policy": (
+                "nominal_cap"
+                if plan["f5_speed_command_policy"] == "nominal"
+                else "historical_conservative_scale"
+            ),
             "encoder_velocity_evidence_required": True,
             "encoder_velocity_cap_tolerance_dps": VELOCITY_CAP_READBACK_TOLERANCE_DPS,
             "drive_speed_readback_resolution_margin_dps_by_axis": {
@@ -2314,7 +2328,7 @@ class MotionSpeedLadderRuntime:
             "video_recording": False,
         }
 
-        def apply_nominal_cap(move_index: int) -> None:
+        def apply_screening_cap(move_index: int) -> None:
             if move_index != 2:
                 return
             self._check_runtime_interlocks()
@@ -2323,19 +2337,19 @@ class MotionSpeedLadderRuntime:
             result = self.set_velocity_caps(
                 session_id,
                 test_caps,
-                {axis: "nominal"},
+                {axis: plan["f5_speed_command_policy"]},
             )
             if result.get("status") != "ok":
-                raise SweepRuntimeError(f"nominal screening cap was not accepted: {result}")
+                raise SweepRuntimeError(f"screening cap was not accepted: {result}")
             extra["live_safety_cap_dps"] = cap + VELOCITY_CAP_READBACK_TOLERANCE_DPS
             with self._lock:
                 if self._current is not None:
                     self._current["live_safety_cap_dps"] = extra["live_safety_cap_dps"]
-                    self._current["f5_speed_command_policy"] = "nominal_cap"
+                    self._current["f5_speed_command_policy"] = extra["f5_speed_command_policy"]
             self._append_event("screening_cap_applied", {
                 "axis": axis,
                 "velocity_cap_dps": cap,
-                "f5_speed_command_policy": "nominal_cap",
+                "f5_speed_command_policy": extra["f5_speed_command_policy"],
                 "result": result,
             })
 
@@ -2346,7 +2360,7 @@ class MotionSpeedLadderRuntime:
             run_dir=(self._session_dir or self.experiment_root) / "groups" / group_id,
             moves=moves,
             move_stages=stages,
-            before_move=apply_nominal_cap,
+            before_move=apply_screening_cap,
             rate_hz=rate_hz,
             extra=extra,
         )
