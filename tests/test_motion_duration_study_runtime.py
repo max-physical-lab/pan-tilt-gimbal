@@ -153,6 +153,32 @@ def test_trace_measurement_excludes_non_increasing_monotonic_samples(tmp_path) -
     assert metadata["position_axis_2"]["measured_update_rate_hz"] is None
 
 
+def test_update_rate_metric_excludes_post_motion_hold_samples(tmp_path) -> None:
+    runtime = object.__new__(MotionDurationStudyRuntime)
+    runtime._session_utc_epoch_anchor = 1_000.0
+    runtime._session_monotonic_anchor = 0.0
+
+    def command_trace(axis: int, _after: int, _limit: int) -> dict[str, object]:
+        samples = [
+            {"sequence": 1, "monotonic": 1.00, "hold": False},
+            {"sequence": 2, "monotonic": 1.01, "hold": False},
+            {"sequence": 3, "monotonic": 3.00, "hold": True},
+            {"sequence": 4, "monotonic": 3.01, "hold": True},
+        ] if axis == 1 else []
+        return {"latest_sequence": len(samples), "dropped_samples": 0, "samples": samples}
+
+    runtime.command_trace = command_trace
+    runtime.speed_trace = lambda _axis, _after, _limit: {"latest_sequence": 0, "samples": []}
+    runtime.encoder_trace = lambda _axis, _after, _limit: {"latest_sequence": 0, "samples": []}
+    cursors = {(axis, kind): 0 for axis in (1, 2) for kind in ("position", "speed", "encoder")}
+    metadata = runtime._save_traces(tmp_path, cursors, 100)
+    position = metadata["position_axis_1"]
+    assert position["samples"] == 4
+    assert position["motion_samples"] == 2
+    assert position["hold_samples"] == 2
+    assert position["measured_update_rate_hz"] == pytest.approx(100.0)
+
+
 def test_session_qualifies_rates_then_compresses_and_releases_torque(tmp_path) -> None:
     axes = {
         str(axis): {

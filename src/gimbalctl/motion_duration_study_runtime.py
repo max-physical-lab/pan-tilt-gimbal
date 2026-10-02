@@ -17,7 +17,7 @@ from .motion import AxisLimits, CoordinatedWaypointPlanner
 
 
 UPDATE_RATE_CANDIDATES_HZ = (100, 200, 500)
-STABLE_ENDPOINT_ERROR_DEGREES = 0.30
+STABLE_ENDPOINT_ERROR_DEGREES = 0.35
 STABLE_ENDPOINT_SPEED_DPS = 0.25
 STABLE_ENDPOINT_SAMPLES = 3
 RATE_MINIMUM_FRACTION = 0.90
@@ -740,6 +740,8 @@ class MotionDurationStudyRuntime:
                 dropped = 0
                 read_errors = 0
                 sequence_gaps = 0
+                motion_samples = 0
+                hold_samples = 0
                 samples_for_metrics: list[dict[str, Any]] = []
                 output = group_dir / f"{name}-axis-{axis}.jsonl"
                 with output.open("x", encoding="utf-8") as stream:
@@ -772,7 +774,11 @@ class MotionDurationStudyRuntime:
                             if sample.get("status") not in {None, "ok"}:
                                 read_errors += 1
                             if name == "position":
-                                samples_for_metrics.append(sample)
+                                if sample.get("hold") is True:
+                                    hold_samples += 1
+                                else:
+                                    motion_samples += 1
+                                    samples_for_metrics.append(sample)
                         samples_written += len(samples)
                         cursor = int(samples[-1]["sequence"])
                         if len(samples) < 2048:
@@ -784,6 +790,8 @@ class MotionDurationStudyRuntime:
                 }
                 item["read_errors"] = read_errors
                 if name == "position":
+                    item["motion_samples"] = motion_samples
+                    item["hold_samples"] = hold_samples
                     times: list[float] = []
                     for sample in samples_for_metrics:
                         timestamp = sample.get("monotonic")

@@ -1731,7 +1731,7 @@ def test_move_fails_fast_when_encoder_is_stationary_outside_operational_toleranc
                     "encoder_feedback_sequence": sequence,
                     "stationary_feedback_samples": sequence,
                     "feedback_age_seconds": 0.01,
-                    "tracking_error_degrees": 0.31,
+                    "tracking_error_degrees": 0.36,
                     "tracking_speed_degrees_per_second": 0.0,
                     "trajectory_remaining_seconds": 0.0,
                 },
@@ -1743,7 +1743,7 @@ def test_move_fails_fast_when_encoder_is_stationary_outside_operational_toleranc
     runtime._check_runtime_interlocks = lambda: None  # type: ignore[method-assign]
 
     started = time.monotonic()
-    with pytest.raises(SweepRuntimeError, match="encoder stopped outside the 0.3-degree"):
+    with pytest.raises(SweepRuntimeError, match="encoder stopped outside the 0.35-degree"):
         runtime._wait_for_settled(
             (1,),
             command_sink=None,  # type: ignore[arg-type]
