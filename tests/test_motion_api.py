@@ -338,6 +338,42 @@ def test_api_refuses_new_waypoint_path_while_another_experiment_owns_can() -> No
     assert not api.motion_runtime.has_active_motion()
 
 
+def test_api_allows_requested_path_duration_only_for_active_research_owner() -> None:
+    api = bare_api()
+    for node_id in (1, 2):
+        api.motion_runtime.capture_reference(
+            node_id,
+            coordinate_counts=0,
+            speed_rpm=0,
+            minimum_angle_deg=-60,
+            maximum_angle_deg=60,
+            now=0.0,
+        )
+    api._experiment_session_id = "session-1"
+    api._experiment_motion_mode = "motion_speed_ladder"
+
+    result = api.set_planned_waypoints(
+        [{1: 10.0, 2: 10.0}],
+        experiment_session_id="session-1",
+        requested_duration_seconds=1.0,
+    )
+
+    assert result["status"] == "accepted"
+    assert result["path"]["duration_seconds"] == pytest.approx(1.0)
+
+
+def test_api_rejects_requested_path_duration_without_active_research_owner() -> None:
+    api = bare_api()
+    result = api.set_planned_waypoints(
+        [{1: 10.0, 2: 10.0}],
+        requested_duration_seconds=1.0,
+    )
+    assert result == {
+        "status": "blocked",
+        "reason": "requested duration is only available to the active research session",
+    }
+
+
 def test_api_selects_update_rate_without_changing_f6_speed_path() -> None:
     api = bare_api()
     result = api.set_planned_position_update_rate(200)
@@ -442,6 +478,73 @@ def test_motion_speed_ladder_runtime_monitor_rechecks_power_imu_and_system_healt
     result = api._motion_speed_ladder_monitor("session")
     assert result["ready"] is False
     assert result["reason"] == "system_health_interlock_not_clear"
+
+
+def test_motion_duration_study_preflight_does_not_depend_on_imu() -> None:
+    api = bare_api()
+    api._experiment_session_id = "duration-session"
+    api._experiment_motion_mode = "motion_duration_study"
+    api.system_health_snapshot = lambda: {
+        "age_seconds": 1.0,
+        "undervoltage_now": False,
+        "throttled_now": False,
+        "temperature_c": 45.0,
+    }
+    api.experiment_runtime = SimpleNamespace(snapshot=lambda: {"state": "idle"})
+    api.motor_status = lambda **kwargs: {
+        "axes": [
+            {"node_id": axis, "online": True, "can_enabled": False, "collision": False, "speed_rpm": 0}
+            for axis in (1, 2)
+        ]
+    }
+
+    result = api._motion_duration_study_preflight()
+    assert result["ready"] is True
+    assert result["imu_used_for_acceptance"] is False
+
+    for age, temperature in ((float("nan"), 45.0), (True, 45.0), (1.0, float("nan")), (1.0, True)):
+        api.system_health_snapshot = lambda age=age, temperature=temperature: {
+            "age_seconds": age,
+            "undervoltage_now": False,
+            "throttled_now": False,
+            "temperature_c": temperature,
+        }
+        result = api._motion_duration_study_preflight()
+        assert result["ready"] is False
+        assert result["reason"] == "system_health_interlock_not_clear"
+
+
+def test_motion_duration_study_http_start_translates_axis_waypoints() -> None:
+    calls = []
+
+    class FakeRuntime:
+        def start(self, route):
+            calls.append(route)
+            return {"state": "preflight", "session_id": "session-id"}
+
+    state = SimpleNamespace(
+        _motor_command_gate=threading.RLock(),
+        motion_duration_study_runtime=FakeRuntime(),
+    )
+    server, thread, base_url = _serve_api(state)
+    try:
+        request = Request(
+            f"{base_url}/api/experiment/motion-duration-study",
+            data=json.dumps({
+                "action": "start",
+                "waypoints": [{"pan_degrees": -20, "tilt_degrees": 30}],
+            }).encode(),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urlopen(request, timeout=2) as response:
+            payload = json.load(response)
+            assert response.status == 202
+        assert payload["experiment"]["state"] == "preflight"
+        assert calls == [[{1: -20, 2: 30}]]
+    finally:
+        server.shutdown()
+        thread.join(timeout=2)
 
 
 class _QuietHandler(Handler):

@@ -605,8 +605,13 @@ class CoordinatedWaypointPlanner:
                 / self.limits_by_axis[axis].max_velocity_dps
                 for axis in self.axes
             )
+            if not math.isfinite(duration):
+                raise ValueError("waypoint distance is too large to plan")
             base_durations.append(max(0.05, duration))
         self._base_durations = tuple(base_durations)
+        base_total_duration = sum(self._base_durations)
+        if not math.isfinite(base_total_duration) or base_total_duration <= 0.0:
+            raise ValueError("waypoint path duration is outside the supported numeric range")
         self._base_knot_velocities = {
             axis: self._waypoint_velocities(axis) for axis in self.axes
         }
@@ -645,8 +650,10 @@ class CoordinatedWaypointPlanner:
                 (peak_jerk / limits.max_jerk_dps3) ** (1.0 / 3.0),
             )
         self.minimum_duration_seconds = (
-            sum(self._base_durations) * required_scale * self.TIME_SCALE_MARGIN
+            base_total_duration * required_scale * self.TIME_SCALE_MARGIN
         )
+        if not math.isfinite(self.minimum_duration_seconds):
+            raise ValueError("waypoint path minimum duration is outside the supported numeric range")
         if requested_duration_seconds is None:
             self.duration_policy = "limits"
             self.time_scale = required_scale * self.TIME_SCALE_MARGIN
@@ -665,17 +672,32 @@ class CoordinatedWaypointPlanner:
             if not math.isfinite(requested_duration_seconds) or requested_duration_seconds <= 0.0:
                 raise ValueError("requested_duration_seconds must be finite and positive")
             self.duration_policy = "requested"
-            self.time_scale = requested_duration_seconds / sum(self._base_durations)
+            self.time_scale = requested_duration_seconds / base_total_duration
+        if not math.isfinite(self.time_scale) or self.time_scale <= 0.0:
+            raise ValueError("requested duration is outside the supported numeric range")
         self.segment_durations = tuple(
             duration * self.time_scale for duration in self._base_durations
         )
+        if any(not math.isfinite(duration) or duration <= 0.0 for duration in self.segment_durations):
+            raise ValueError("requested duration is outside the supported numeric range")
         self._cumulative_times = []
         total = 0.0
         for duration in self.segment_durations:
             total += duration
             self._cumulative_times.append(total)
         self.duration_seconds = total
-        self.planned_peaks = self._measure_peaks(scale=self.time_scale)
+        if not math.isfinite(self.duration_seconds) or self.duration_seconds <= 0.0:
+            raise ValueError("planned duration is outside the supported numeric range")
+        try:
+            self.planned_peaks = self._measure_peaks(scale=self.time_scale)
+        except (OverflowError, ZeroDivisionError) as exc:
+            raise ValueError("requested duration is outside the supported numeric range") from exc
+        if any(
+            not math.isfinite(value)
+            for peaks in self.planned_peaks.values()
+            for value in peaks
+        ):
+            raise ValueError("requested duration produces non-finite motion derivatives")
         self.full_stop_waypoint_indices = tuple(
             index
             for index in range(1, len(self.points) - 1)

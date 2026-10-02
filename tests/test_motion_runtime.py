@@ -779,6 +779,69 @@ def test_coordinated_waypoint_runtime_stops_at_end_and_requires_both_encoder_set
     assert runtime.snapshot()["coordinated_path"]["state"] == "complete"
 
 
+def test_coordinated_waypoint_runtime_uses_requested_duration_for_phase1_research() -> None:
+    runtime = PlannedMotionRuntime(update_rate_hz=200)
+    for node_id in (1, 2):
+        runtime.capture_reference(
+            node_id,
+            coordinate_counts=10_000,
+            speed_rpm=0,
+            minimum_angle_deg=-60,
+            maximum_angle_deg=60,
+            now=0.0,
+        )
+
+    accepted = runtime.set_waypoints(
+        [{1: 30.0, 2: 20.0}],
+        requested_duration_seconds=1.0,
+        now=0.0,
+    )
+    assert accepted["path"]["duration_seconds"] == pytest.approx(1.0)
+    assert accepted["path"]["duration_policy"] == "requested"
+    assert accepted["path"]["minimum_duration_seconds_from_configured_limits"] > 1.0
+    assert runtime.snapshot()["coordinated_path"]["duration_seconds"] == pytest.approx(1.0)
+
+
+def test_requested_duration_cannot_leave_fewer_than_five_updates_per_segment() -> None:
+    runtime = PlannedMotionRuntime(update_rate_hz=100)
+    for node_id in (1, 2):
+        runtime.capture_reference(
+            node_id,
+            coordinate_counts=10_000,
+            speed_rpm=0,
+            minimum_angle_deg=-60,
+            maximum_angle_deg=60,
+            now=0.0,
+        )
+
+    with pytest.raises(ValueError, match="fewer than 5 position updates per segment"):
+        runtime.set_waypoints(
+            [{1: 5.0, 2: 5.0}, {1: 10.0, 2: 10.0}],
+            requested_duration_seconds=0.05,
+            now=0.0,
+        )
+
+
+def test_requested_duration_checks_each_uneven_segment() -> None:
+    runtime = PlannedMotionRuntime(update_rate_hz=100)
+    for node_id in (1, 2):
+        runtime.capture_reference(
+            node_id,
+            coordinate_counts=10_000,
+            speed_rpm=0,
+            minimum_angle_deg=-60,
+            maximum_angle_deg=60,
+            now=0.0,
+        )
+
+    with pytest.raises(ValueError, match="fewer than 5 position updates per segment"):
+        runtime.set_waypoints(
+            [{1: 0.01, 2: 0.01}, {1: 30.0, 2: 30.0}],
+            requested_duration_seconds=1.0,
+            now=0.0,
+        )
+
+
 def test_single_axis_waypoint_path_does_not_write_or_count_static_axis() -> None:
     runtime = PlannedMotionRuntime(update_rate_hz=200)
     for node_id in (1, 2):

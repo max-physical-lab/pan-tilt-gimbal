@@ -68,6 +68,7 @@ POSITION_FEEDBACK_INTERVAL_SECONDS = 0.1
 POSITION_STOPPED_FEEDBACK_MAX_AGE_SECONDS = 0.5
 MAX_ENDPOINT_CORRECTION_DEGREES = 1.0
 MAX_ENDPOINT_CORRECTION_ATTEMPTS = 2
+MIN_REQUESTED_PATH_SAMPLES_PER_SEGMENT = 5
 
 # Angle is expressed in the increasing SERVO42D 0x31 coordinate direction.
 # The drive reports positive F6 RPM for CCW while its accumulated encoder count
@@ -685,6 +686,7 @@ class PlannedMotionRuntime:
         self,
         destinations: Sequence[Mapping[int, float]],
         *,
+        requested_duration_seconds: float | None = None,
         now: float | None = None,
     ) -> dict[str, Any]:
         """Plan and start one synchronized route through exact Pan/Tilt points."""
@@ -716,7 +718,20 @@ class PlannedMotionRuntime:
                 limits_by_axis,
                 start_positions,
                 destinations,
+                requested_duration_seconds=requested_duration_seconds,
             )
+            if requested_duration_seconds is not None:
+                minimum_segment_duration = (
+                    MIN_REQUESTED_PATH_SAMPLES_PER_SEGMENT / self._update_rate_hz
+                )
+                if any(
+                    duration < minimum_segment_duration
+                    for duration in planner.segment_durations
+                ):
+                    raise ValueError(
+                        "requested duration would provide fewer than "
+                        f"{MIN_REQUESTED_PATH_SAMPLES_PER_SEGMENT} position updates per segment"
+                    )
             for node_id in selected_axes:
                 state = self._axes[node_id]
                 assert state.reference_coordinate_counts is not None

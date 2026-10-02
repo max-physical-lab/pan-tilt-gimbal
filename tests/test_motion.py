@@ -414,3 +414,15 @@ def test_coordinated_path_rejects_invalid_requested_duration(duration: object) -
             [{1: 1.0, 2: 1.0}],
             requested_duration_seconds=duration,  # type: ignore[arg-type]
         )
+
+
+@pytest.mark.parametrize("duration", [1e-320, 1e308])
+def test_coordinated_path_rejects_requested_duration_outside_numeric_range(duration: float) -> None:
+    axis_limits = {1: limits(), 2: limits(minimum_angle_deg=-180.0, maximum_angle_deg=180.0)}
+    with pytest.raises(ValueError, match="supported numeric range"):
+        CoordinatedWaypointPlanner(
+            axis_limits,
+            {1: 0.0, 2: 0.0},
+            [{1: 1.0, 2: 1.0}],
+            requested_duration_seconds=duration,
+        )
