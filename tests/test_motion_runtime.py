@@ -182,6 +182,25 @@ def test_pan_30_dps_cap_maps_to_exact_drive_speed_field() -> None:
     assert result["f5_effective_speed_limit_degrees_per_second"] == 30.0
 
 
+def test_pan_30_dps_explicit_scale_selects_29_rpm_drive_field() -> None:
+    runtime = PlannedMotionRuntime()
+    runtime.capture_reference(
+        1,
+        coordinate_counts=0,
+        speed_rpm=0,
+        motor_subdivision=16,
+        minimum_angle_deg=-60,
+        maximum_angle_deg=60,
+        now=0.0,
+    )
+
+    result = runtime.set_velocity_cap(1, 30.0, f5_speed_command_scale=0.966667)
+
+    assert result["f5_speed_command_scale"] == 0.966667
+    assert result["f5_speed_limit_rpm"] == 29
+    assert result["f5_effective_speed_limit_degrees_per_second"] == 29.0
+
+
 def test_experiment_f5_scale_is_explicit_and_reference_release_restores_panel_default() -> None:
     runtime = PlannedMotionRuntime()
     runtime.capture_reference(

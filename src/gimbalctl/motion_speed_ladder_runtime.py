@@ -439,6 +439,7 @@ class MotionSpeedLadderRuntime:
             "update_rate_hz",
             "minimum_plateau_seconds",
             "f5_speed_command_policy",
+            "f5_speed_command_scale",
         }
         if set(value) - allowed:
             raise ValueError("screening contains unsupported fields")
@@ -489,6 +490,20 @@ class MotionSpeedLadderRuntime:
             or f5_speed_command_policy not in {"nominal", "conservative"}
         ):
             raise ValueError("screening.f5_speed_command_policy must be nominal or conservative")
+        if "f5_speed_command_scale" in value and "f5_speed_command_policy" in value:
+            raise ValueError(
+                "screening.f5_speed_command_scale cannot be combined with f5_speed_command_policy"
+            )
+        f5_speed_command_scale = value.get("f5_speed_command_scale")
+        if f5_speed_command_scale is not None and (
+            isinstance(f5_speed_command_scale, bool)
+            or not isinstance(f5_speed_command_scale, (int, float))
+            or not math.isfinite(float(f5_speed_command_scale))
+            or not 0.0 < float(f5_speed_command_scale) <= 1.0
+        ):
+            raise ValueError("screening.f5_speed_command_scale must be greater than 0 and at most 1")
+        if f5_speed_command_scale is not None:
+            f5_speed_command_policy = "explicit_scale"
         return {
             "axis": int(axis),
             "velocity_cap_dps": float(cap),
@@ -498,6 +513,9 @@ class MotionSpeedLadderRuntime:
             "update_rate_hz": update_rate_hz,
             "minimum_plateau_seconds": float(minimum_plateau_seconds),
             "f5_speed_command_policy": f5_speed_command_policy,
+            "f5_speed_command_scale": (
+                None if f5_speed_command_scale is None else float(f5_speed_command_scale)
+            ),
         }
 
     def _screening_f5_policy_label(self, axis: int) -> str:
@@ -509,10 +527,33 @@ class MotionSpeedLadderRuntime:
             )
         if self._screening_plan["axis"] != axis:
             return "historical_conservative_scale"
-        return (
-            "nominal_cap"
-            if self._screening_plan["f5_speed_command_policy"] == "nominal"
-            else "historical_conservative_scale"
+        policy = self._screening_plan["f5_speed_command_policy"]
+        if policy == "explicit_scale":
+            return f"explicit_scale_{self._screening_plan['f5_speed_command_scale']:.6f}"
+        if policy == "conservative" and axis == 1:
+            return "nominal_equivalent_for_pan"
+        return "nominal_cap" if policy == "nominal" else "historical_conservative_scale"
+
+    def _screening_f5_command_scale(self, axis: int, cap_dps: float, subdivision: int) -> float:
+        screening_plan = self._screening_plan
+        if screening_plan is None or screening_plan["axis"] != axis:
+            policy = "conservative"
+        else:
+            policy = str(screening_plan["f5_speed_command_policy"])
+            if policy == "explicit_scale":
+                if math.isclose(
+                    float(screening_plan["velocity_cap_dps"]),
+                    float(cap_dps),
+                    rel_tol=0.0,
+                    abs_tol=1e-9,
+                ):
+                    return float(screening_plan["f5_speed_command_scale"])
+                policy = "nominal"
+        return motion_speed_ladder_f5_command_scale(
+            axis,
+            cap_dps,
+            subdivision,
+            policy=policy,
         )
 
     @staticmethod
@@ -1411,18 +1452,12 @@ class MotionSpeedLadderRuntime:
                 },
                 "f5_speed_command_scale_by_cap_dps_by_axis": {
                     str(axis): {
-                        str(cap): motion_speed_ladder_f5_command_scale(
+                        str(cap): self._screening_f5_command_scale(
                             axis,
                             float(cap),
                             int(
                                 captured[axis].get("motor_subdivision")
                                 or F5_SPEED_PARAMETER_BASE_SUBDIVISION
-                            ),
-                            policy=(
-                                self._screening_plan["f5_speed_command_policy"]
-                                if self._screening_plan is not None
-                                and self._screening_plan["axis"] == axis
-                                else "conservative"
                             ),
                         )
                         for cap in SPEED_CAP_LADDER_DPS
@@ -2314,10 +2349,14 @@ class MotionSpeedLadderRuntime:
             "repetitions": int(plan["repetitions"]),
             "minimum_plateau_seconds": float(plan["minimum_plateau_seconds"]),
             "geometry": geometry,
-            "f5_speed_command_policy": (
-                "nominal_cap"
-                if plan["f5_speed_command_policy"] == "nominal"
-                else "historical_conservative_scale"
+            "f5_speed_command_policy": self._screening_f5_policy_label(axis),
+            "f5_speed_command_scale": self._screening_f5_command_scale(
+                axis,
+                cap,
+                int(
+                    axis_state.get("motor_subdivision")
+                    or F5_SPEED_PARAMETER_BASE_SUBDIVISION
+                ),
             ),
             "encoder_velocity_evidence_required": True,
             "encoder_velocity_cap_tolerance_dps": VELOCITY_CAP_READBACK_TOLERANCE_DPS,
@@ -2334,10 +2373,21 @@ class MotionSpeedLadderRuntime:
             self._check_runtime_interlocks()
             test_caps = dict(baseline_caps)
             test_caps[axis] = cap
+            command_scale_by_axis = (
+                {axis: float(plan["f5_speed_command_scale"])}
+                if plan["f5_speed_command_policy"] == "explicit_scale"
+                else None
+            )
+            command_policy_by_axis = (
+                None
+                if command_scale_by_axis is not None
+                else {axis: plan["f5_speed_command_policy"]}
+            )
             result = self.set_velocity_caps(
                 session_id,
                 test_caps,
-                {axis: plan["f5_speed_command_policy"]},
+                command_policy_by_axis,
+                command_scale_by_axis,
             )
             if result.get("status") != "ok":
                 raise SweepRuntimeError(f"screening cap was not accepted: {result}")

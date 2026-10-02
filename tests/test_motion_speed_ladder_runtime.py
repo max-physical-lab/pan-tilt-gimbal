@@ -88,6 +88,9 @@ def test_screening_geometry_requires_reachable_cap_and_plateau() -> None:
         {"axis": 1, "velocity_cap_dps": 45, "start_degrees": -58, "end_degrees": 58},
         {"axis": 1, "velocity_cap_dps": 30, "start_degrees": -58, "end_degrees": 58, "update_rate_hz": 750},
         {"axis": 1, "velocity_cap_dps": 30, "start_degrees": -58, "end_degrees": 58, "f5_speed_command_policy": "faster"},
+        {"axis": 1, "velocity_cap_dps": 30, "start_degrees": -58, "end_degrees": 58, "f5_speed_command_scale": True},
+        {"axis": 1, "velocity_cap_dps": 30, "start_degrees": -58, "end_degrees": 58, "f5_speed_command_scale": 1.01},
+        {"axis": 1, "velocity_cap_dps": 30, "start_degrees": -58, "end_degrees": 58, "f5_speed_command_scale": 0.9, "f5_speed_command_policy": "nominal"},
         {"axis": 1, "velocity_cap_dps": 30, "start_degrees": -58, "end_degrees": 58, "unexpected": 1},
     ],
 )
@@ -105,6 +108,7 @@ class _FakeMotionPlant:
         self.clock = time.monotonic()
         self.caps = {1: 15.0, 2: 15.0}
         self.cap_policies: list[dict[int, str]] = []
+        self.cap_scale_overrides: list[dict[int, float]] = []
         self.can_enabled = {1: False, 2: False}
         self.can_enable_changes: list[tuple[int, bool]] = []
         self.waypoint_duration_seconds = 1.0
@@ -184,6 +188,7 @@ class _FakeMotionPlant:
     ) -> dict:
         self.caps = dict(caps)
         self.cap_policies.append(dict(command_policy_by_axis or {}))
+        self.cap_scale_overrides.append(dict(command_scale_by_axis or {}))
         for axis, cap in caps.items():
             self.axes[str(axis)]["max_velocity_degrees_per_second"] = cap
             self.axes[str(axis)]["f5_speed_command_scale"] = (
@@ -610,13 +615,19 @@ def test_axis_rungs_plan_to_cap_and_scale_canary_for_a_measurable_cruise_window(
 
 
 @pytest.mark.parametrize(
-    ("f5_policy", "expected_policy_label"),
-    [("nominal", "nominal_cap"), ("conservative", "historical_conservative_scale")],
+    ("f5_policy", "f5_scale", "expected_policy_label", "expected_scale"),
+    [
+        ("nominal", None, "nominal_cap", 1.0),
+        ("conservative", None, "nominal_equivalent_for_pan", 1.0),
+        ("explicit_scale", 0.966667, "explicit_scale_0.966667", 0.966667),
+    ],
 )
 def test_selected_cap_screening_runs_only_requested_path_and_seals_manifest(
     tmp_path: Path,
     f5_policy: str,
+    f5_scale: float | None,
     expected_policy_label: str,
+    expected_scale: float,
 ) -> None:
     evidence_root = tmp_path / "observer-captures"
     evidence_root.mkdir()
@@ -625,15 +636,19 @@ def test_selected_cap_screening_runs_only_requested_path_and_seals_manifest(
     plant.capture_motion_encoder = True
     runtime = plant.runtime(archive_root)
 
-    started = runtime.start(screening={
+    screening = {
         "axis": 1,
         "velocity_cap_dps": 30,
         "start_degrees": -58,
         "end_degrees": 58,
         "repetitions": 2,
         "update_rate_hz": 200,
-        "f5_speed_command_policy": f5_policy,
-    })
+    }
+    if f5_scale is None:
+        screening["f5_speed_command_policy"] = f5_policy
+    else:
+        screening["f5_speed_command_scale"] = f5_scale
+    started = runtime.start(screening=screening)
     assert started["mode"] == "cap_screening"
     assert started["planned_groups"] == 1
     assert runtime._thread is not None
@@ -652,7 +667,10 @@ def test_selected_cap_screening_runs_only_requested_path_and_seals_manifest(
     assert [target for _, target, _ in plant.move_calls] == [-58, 58, -58, 58, -58]
     assert plant.move_calls[0][2] == {1: 15.0, 2: 15.0}
     assert all(call[2] == {1: 30.0, 2: 15.0} for call in plant.move_calls[1:])
-    assert {1: f5_policy} in plant.cap_policies
+    if f5_scale is None:
+        assert {1: f5_policy} in plant.cap_policies
+    else:
+        assert {1: f5_scale} in plant.cap_scale_overrides
 
     session_dir = runtime.find_session_dir(status["session_id"])
     plan = json.loads((session_dir / "plan.json").read_text(encoding="utf-8"))
@@ -663,7 +681,9 @@ def test_selected_cap_screening_runs_only_requested_path_and_seals_manifest(
     )
     assert group["stage"] == "cap_screening"
     assert plan["screening_plan"]["f5_speed_command_policy"] == f5_policy
+    assert plan["screening_plan"]["f5_speed_command_scale"] == f5_scale
     assert plan["f5_speed_command_policy_by_axis"]["1"] == expected_policy_label
+    assert plan["f5_speed_command_scale_by_cap_dps_by_axis"]["1"]["30"] == expected_scale
     assert group["f5_speed_command_policy"] == expected_policy_label
     assert group["rate_verdict"]["cap_attainment_passed"] is True
     assert group["metrics"]["axes"]["1"]["encoder_velocity_peak_degrees_per_second"] == 30.0

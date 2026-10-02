@@ -255,6 +255,16 @@ def test_speed_ladder_compensates_empirical_tilt_rpm_bias() -> None:
     assert calls == [(1, 15.0, 1.0), (2, 15.0, 0.9)]
     assert result["axes"]["2"]["f5_speed_command_scale"] == 0.9
 
+    calls.clear()
+    result = api._motion_speed_ladder_set_velocity_caps(
+        "session",
+        {1: 30.0, 2: 15.0},
+        command_scale_by_axis={1: 0.966667},
+    )
+
+    assert calls == [(1, 30.0, 0.966667), (2, 15.0, 0.9)]
+    assert result["axes"]["1"]["f5_speed_command_scale"] == 0.966667
+
 
 @pytest.mark.parametrize(
     ("can_enabled", "expected_ready"),

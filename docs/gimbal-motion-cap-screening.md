@@ -27,7 +27,7 @@
     "repetitions": 2,
     "update_rate_hz": 200,
     "minimum_plateau_seconds": 0.5,
-    "f5_speed_command_policy": "nominal"
+    "f5_speed_command_scale": 0.966667
   }
 }
 ```
@@ -36,7 +36,7 @@
 
 Screening 僅允許 100、200、500 Hz。每個 session 先用 15°/s 到起點，再切換到選定 cap；每個往返 move 都停穩後保存獨立結果。運動期間由原有 monolithic CAN owner 序列化 F5 寫入及非阻塞 0x31／0x32 回讀，沒有第二個 CAN 擁有者。每個樣本保存 UTC、Pi monotonic、規劃位置與速度、Encoder 位置、差分角速度（°/s、rad/s）、規劃與實測速度差及 0x32 馬達 RPM。完成後用 Encoder 端點讀回確認位置。
 
-`f5_speed_command_policy` 預設為 `nominal`，用 cap 換算後的名義整數 F5 速度欄位；可指定 `conservative` 研究既有保守比例。兩種 policy 都保留相同的 planner cap、Encoder cap±1°/s 驗收與即時超速停止，不得把保守欄位未達 cap 的結果標成通過。Policy、整數欄位、有效比例和實測結果均寫入 session manifest／group 摘要。
+`f5_speed_command_policy` 預設為 `nominal`，用 cap 換算後的名義整數 F5 速度欄位；`conservative` 保留歷史校正。需要測試不同整數 F5 欄位時可改用 `f5_speed_command_scale`，例如 Pan 30°/s 使用 `0.966667` 會把 F5 上限量化到 29 RPM。數值比例與 policy 不可同時指定，比例限定為 `(0, 1]`。所有方法都保留相同的 planner cap、Encoder cap±1°/s 驗收與即時超速停止；較低實際速度不得標成通過。所選比例、實際整數欄位和實測結果均寫入 session manifest／group 摘要。
 
 每組完成且確認兩軸停穩後，先釋放位置參考，再讓兩顆馬達解除保持力矩並確認 ACK；下一組開始前重新擷取參考。完整 session 收尾也會解除保持力矩；若停穩、讀回或放鬆確認失敗，停止後續組別並保留控制擁有者，避免默默把不安全狀態交還一般命令。
 
