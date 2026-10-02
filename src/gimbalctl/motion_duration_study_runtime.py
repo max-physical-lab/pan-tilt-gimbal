@@ -476,7 +476,9 @@ class MotionDurationStudyRuntime:
                         upper = candidate
 
             if first_failed_duration is None and index + 1 >= MAX_DURATION_CANDIDATES:
-                self._append_event("duration_search_limit_reached", {"fastest_stable_duration_seconds": stable_duration})
+                self._append_event("duration_search_limit_reached", {
+                    "last_accepted_requested_duration_seconds": stable_duration,
+                })
             selected_duration = stable_duration
             final_results = []
             for repetition in range(1, 4):
