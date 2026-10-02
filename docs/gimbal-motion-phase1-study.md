@@ -29,7 +29,7 @@
 
 研究工具只提供 API，不放控制面板：
 
-- `POST /api/experiment/motion-duration-study`：以 `{"action":"start","waypoints":[{"pan_degrees":-10,"tilt_degrees":20}]}` 開始；可選 `update_rate_candidates_hz` 指定本 session 要跑的遞增刷新率子集（目前支援 100 至 3000 Hz），便於接續已完成的級距；省略時跑標準 100／200／500 Hz。可選 `duration_start_seconds` 從已知可達的時間繼續壓縮，且不得大於依設定算出的基線時間。若要只壓縮路徑時間，可提供 `reuse_update_rate_from_session_id`；它只接受同一路徑、相同運動規劃／校正／CAN artifacts，且同一速度級有三組通過的完整 session，並在新 manifest 記錄來源 ID。每段記錄規劃時間、動態跟隨誤差、送出路徑至 Encoder 停穩的實耗時間。`{"action":"cancel"}` 取消。
+- `POST /api/experiment/motion-duration-study`：以 `{"action":"start","waypoints":[{"pan_degrees":-10,"tilt_degrees":20}]}` 開始；可選 `update_rate_candidates_hz` 指定本 session 要跑的遞增刷新率子集（目前支援 100 至 3250 Hz），便於接續已完成的級距；省略時跑標準 100／200／500 Hz。可選 `duration_start_seconds` 從已知可達的時間繼續壓縮，且不得大於依設定算出的基線時間。若要只壓縮路徑時間，可提供 `reuse_update_rate_from_session_id`；它只接受同一路徑、相同運動規劃／校正／CAN artifacts，且同一速度級有三組通過的完整 session，並在新 manifest 記錄來源 ID。每段記錄規劃時間、動態跟隨誤差、送出路徑至 Encoder 停穩的實耗時間。`{"action":"cancel"}` 取消。
 - `GET /api/experiment/motion-duration-study/status`：查詢 session、階段和最近一組結果。
 - `GET /api/experiment/motion-duration-study/manifest?session_id=...`：讀取 session 封存清單。
 - `GET /api/experiment/motion-duration-study/artifact?session_id=...&path=...`：取得 manifest 列出的檔案。
