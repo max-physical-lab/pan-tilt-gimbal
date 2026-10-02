@@ -207,11 +207,26 @@ class MotionDurationStudyRuntime:
         update_rate_candidates_hz: Any = None,
         duration_start_seconds: Any = None,
         max_duration_candidates: Any = None,
+        reuse_update_rate_from_session_id: Any = None,
     ) -> dict[str, Any]:
         route = _validate_route(waypoints)
         rate_candidates = _validate_rate_candidates(update_rate_candidates_hz)
         duration_start = _validate_duration_start(duration_start_seconds)
         duration_candidate_count = _validate_max_duration_candidates(max_duration_candidates)
+        reuse_session_id = None
+        if reuse_update_rate_from_session_id is not None:
+            reuse_session_id, reused_rate = self._reuse_qualified_rate(
+                reuse_update_rate_from_session_id,
+                route,
+            )
+            if (
+                update_rate_candidates_hz is not None
+                and rate_candidates != (reused_rate,)
+            ):
+                raise ValueError(
+                    "update_rate_candidates_hz must match the selected rate in the source session"
+                )
+            rate_candidates = (reused_rate,)
         with self._lock:
             if self._state in {"preflight", "running", "cancelling", "finalizing"} or self._owner_held:
                 raise MotionDurationStudyError("a motion-duration session is already active")
@@ -230,7 +245,7 @@ class MotionDurationStudyRuntime:
             self._last_group = None
             self._groups_done = 0
             self._groups_planned = (
-                len(rate_candidates) * 3
+                (0 if reuse_session_id is not None else len(rate_candidates) * 3)
                 + duration_candidate_count
                 + 3 * (1 + MAX_DURATION_CONFIRMATION_FALLBACKS)
             )
@@ -245,6 +260,7 @@ class MotionDurationStudyRuntime:
                 "mode": "update_rate_then_duration_compression",
                 "waypoints_relative_to_captured_encoder": route,
                 "update_rate_candidates_hz": rate_candidates,
+                "rate_qualification_reused_from_session_id": reuse_session_id,
                 "duration_start_seconds": duration_start,
                 "update_rate_repetitions": 3,
                 "duration_shrink_factor": TIME_SHRINK_FACTOR,
@@ -271,7 +287,14 @@ class MotionDurationStudyRuntime:
                 self._owner_held = True
                 self._thread = threading.Thread(
                     target=self._run_session,
-                    args=(session_id, route, rate_candidates, duration_start, duration_candidate_count),
+                    args=(
+                        session_id,
+                        route,
+                        rate_candidates,
+                        duration_start,
+                        duration_candidate_count,
+                        reuse_session_id,
+                    ),
                     name="gimbal-motion-duration-study",
                     daemon=True,
                 )
@@ -287,6 +310,72 @@ class MotionDurationStudyRuntime:
                     pass
                 raise
             return self.snapshot()
+
+    def _reuse_qualified_rate(
+        self,
+        source_session_id: Any,
+        route: list[dict[int, float]],
+    ) -> tuple[str, int]:
+        if not isinstance(source_session_id, str):
+            raise ValueError("reuse_update_rate_from_session_id must be a session UUID")
+        source_dir = self._session_path(source_session_id)
+        session = json.loads((source_dir / "session.json").read_text(encoding="utf-8"))
+        summary = json.loads((source_dir / "summary.json").read_text(encoding="utf-8"))
+        try:
+            selected_rate = int(summary["selected_update_rate_hz"])
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ValueError("source session has no completed update-rate result") from exc
+        if selected_rate not in SUPPORTED_POSITION_UPDATE_RATES_HZ:
+            raise ValueError("source session update rate is no longer supported")
+        source_route = session.get("waypoints_relative_to_captured_encoder")
+        expected_route = [
+            {"1": float(point[1]), "2": float(point[2])}
+            for point in route
+        ]
+        if source_route != expected_route:
+            raise ValueError("source session route differs from the requested route")
+        if summary.get("confirmed_repetitions") != 3:
+            raise ValueError("source session does not have three confirmed duration repetitions")
+        source_identity = session.get("runtime_identity") or {}
+        current_identity = self.runtime_identity() or {}
+        source_artifacts = source_identity.get("artifacts") or {}
+        current_artifacts = current_identity.get("artifacts") or {}
+        required_artifacts = (
+            "src/gimbalctl/axis_calibration.py",
+            "src/gimbalctl/gimbal_can.py",
+            "src/gimbalctl/motion.py",
+            "src/gimbalctl/motion_runtime.py",
+        )
+        for suffix in required_artifacts:
+            source_matches = [
+                digest for path, digest in source_artifacts.items()
+                if path.endswith("/" + suffix)
+            ]
+            current_matches = [
+                digest for path, digest in current_artifacts.items()
+                if path.endswith("/" + suffix)
+            ]
+            if (
+                len(source_matches) != 1
+                or len(current_matches) != 1
+                or source_matches[0] != current_matches[0]
+            ):
+                raise ValueError(f"source session motion artifact changed: {suffix}")
+        rate_groups = [
+            json.loads(line)
+            for line in (source_dir / "groups.jsonl").read_text(encoding="utf-8").splitlines()
+            if line
+        ]
+        qualified_groups = [
+            group for group in rate_groups
+            if group.get("phase") == "update_rate"
+            and group.get("requested_update_rate_hz") == selected_rate
+        ]
+        if len(qualified_groups) != 3 or not all(
+            group.get("accepted") is True for group in qualified_groups
+        ):
+            raise ValueError("source session lacks three accepted groups at its selected rate")
+        return str(uuid.UUID(source_session_id)), selected_rate
 
     def cancel(self) -> dict[str, Any]:
         with self._lock:
@@ -375,6 +464,7 @@ class MotionDurationStudyRuntime:
         rate_candidates: tuple[int, ...],
         duration_start_seconds: float | None,
         max_duration_candidates: int,
+        reuse_session_id: str | None,
     ) -> None:
         outcome = "complete"
         try:
@@ -399,39 +489,47 @@ class MotionDurationStudyRuntime:
                 ),
                 "study_speed_ceiling_degrees_per_second": STUDY_SPEED_CEILING_DPS,
                 "update_rate_candidates_hz": rate_candidates,
+                "rate_qualification_reused_from_session_id": reuse_session_id,
                 "axis_reference_capture": self._reference_metadata,
             })
 
-            for rate in rate_candidates:
-                self._check_cancelled()
-                rate_results = []
-                for repetition in range(1, 4):
+            if reuse_session_id is not None:
+                self._selected_rate_hz = rate_candidates[0]
+                self._append_event("update_rate_qualification_reused", {
+                    "source_session_id": reuse_session_id,
+                    "update_rate_hz": self._selected_rate_hz,
+                })
+            else:
+                for rate in rate_candidates:
                     self._check_cancelled()
-                    result = self._run_group(
-                        session_id,
-                        route,
-                        update_rate_hz=rate,
-                        duration_seconds=baseline_duration,
-                        phase="update_rate",
-                        repetition=repetition,
+                    rate_results = []
+                    for repetition in range(1, 4):
+                        self._check_cancelled()
+                        result = self._run_group(
+                            session_id,
+                            route,
+                            update_rate_hz=rate,
+                            duration_seconds=baseline_duration,
+                            phase="update_rate",
+                            repetition=repetition,
+                        )
+                        rate_results.append(result)
+                        self._record_group(result)
+                    if not all(item["accepted"] for item in rate_results):
+                        self._append_event("update_rate_ceiling_found", {
+                            "failed_update_rate_hz": rate,
+                            "selected_update_rate_hz": self._selected_rate_hz,
+                        })
+                        break
+                    self._selected_rate_hz = rate
+                    timing_passed = all(item.get("timing_criteria_met") for item in rate_results)
+                    self._append_event(
+                        "update_rate_passed" if timing_passed else "update_rate_completed_with_timing_warnings",
+                        {
+                            "update_rate_hz": rate,
+                            "timing_criteria_met": timing_passed,
+                        },
                     )
-                    rate_results.append(result)
-                    self._record_group(result)
-                if not all(item["accepted"] for item in rate_results):
-                    self._append_event("update_rate_ceiling_found", {
-                        "failed_update_rate_hz": rate,
-                        "selected_update_rate_hz": self._selected_rate_hz,
-                    })
-                    break
-                self._selected_rate_hz = rate
-                timing_passed = all(item.get("timing_criteria_met") for item in rate_results)
-                self._append_event(
-                    "update_rate_passed" if timing_passed else "update_rate_completed_with_timing_warnings",
-                    {
-                        "update_rate_hz": rate,
-                        "timing_criteria_met": timing_passed,
-                    },
-                )
 
             if self._selected_rate_hz is None:
                 raise MotionDurationStudyError("no update rate completed safely")
@@ -553,6 +651,7 @@ class MotionDurationStudyRuntime:
             })
             _json_write_new(self._session_dir / "summary.json", {
                 "selected_update_rate_hz": self._selected_rate_hz,
+                "rate_qualification_reused_from_session_id": reuse_session_id,
                 "fastest_confirmed_requested_duration_seconds": selected_duration,
                 "confirmed_measured_move_to_settle_seconds": confirmed_settle_times,
                 "mean_confirmed_move_to_settle_seconds": (

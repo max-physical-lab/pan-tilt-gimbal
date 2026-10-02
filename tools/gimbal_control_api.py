@@ -4682,6 +4682,7 @@ class Handler(BaseHTTPRequestHandler):
                         rate_candidates = payload.get("update_rate_candidates_hz")
                         duration_start = payload.get("duration_start_seconds")
                         max_duration_candidates = payload.get("max_duration_candidates")
+                        reuse_rate_source = payload.get("reuse_update_rate_from_session_id")
                         try:
                             start_options = {}
                             if rate_candidates is not None:
@@ -4690,6 +4691,8 @@ class Handler(BaseHTTPRequestHandler):
                                 start_options["duration_start_seconds"] = duration_start
                             if max_duration_candidates is not None:
                                 start_options["max_duration_candidates"] = max_duration_candidates
+                            if reuse_rate_source is not None:
+                                start_options["reuse_update_rate_from_session_id"] = reuse_rate_source
                             result = self.state.motion_duration_study_runtime.start(
                                 route, **start_options
                             )
