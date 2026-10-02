@@ -40,7 +40,10 @@ POSITION_KEEPALIVE_SECONDS = 0.5
 # jerk-limited setpoints. With F5 acc=2, a 30 dps Pan canary reached only
 # 26 dps and the 0x32 speed readback lagged the planner by about a second.
 # Keep a slow ramp only for passive endpoint keepalives.
-POSITION_F5_ACCELERATION = 100
+# F5 is refreshed from the smooth host-planned trajectory; use the drive's
+# supported maximum acceleration so its internal follower does not lag that
+# reference. Trajectory acceleration and jerk remain governed by AxisLimits.
+POSITION_F5_ACCELERATION = 255
 POSITION_F5_HOLD_ACCELERATION = 2
 MAX_CONFIGURABLE_POSITION_SPEED_DPS = 960.0
 F5_SPEED_PARAMETER_BASE_SUBDIVISION = 16
