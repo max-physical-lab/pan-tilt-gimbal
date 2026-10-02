@@ -1028,10 +1028,17 @@ class MotionDurationStudyRuntime:
                 error_limit = (
                     None if tracking_error_limits is None else tracking_error_limits.get(axis)
                 )
-                motion_tracking[str(axis)] = {
-                    "max_error_degrees": max_error,
+                tracked_axis = motion_tracking.setdefault(str(axis), {
+                    "max_error_degrees": None,
                     "limit_degrees": error_limit,
-                }
+                })
+                if isinstance(max_error, (int, float)) and not isinstance(max_error, bool):
+                    previous_max = tracked_axis.get("max_error_degrees")
+                    tracked_axis["max_error_degrees"] = (
+                        float(max_error)
+                        if not isinstance(previous_max, (int, float))
+                        else max(float(previous_max), float(max_error))
+                    )
                 if error_limit is not None and (
                     not isinstance(max_error, (int, float))
                     or float(max_error) > error_limit
