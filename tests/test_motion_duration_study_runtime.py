@@ -30,7 +30,7 @@ def test_route_requires_finite_pan_tilt_coordinates_and_pan_bound() -> None:
             _validate_route(route)
 
 
-def test_group_acceptance_uses_measured_trace_timing_for_both_axes() -> None:
+def test_group_acceptance_separates_safe_motion_from_timing_quality() -> None:
     good_trace = {
         "measured_update_rate_hz": 100.0,
         "p95_interval_seconds": 0.0105,
@@ -65,9 +65,43 @@ def test_group_acceptance_uses_measured_trace_timing_for_both_axes() -> None:
             "read_errors": 0,
         }}, "runtime_timing": {"1": good_runtime, "2": good_runtime}, "endpoint": {"axes": {"1": good_endpoint, "2": good_endpoint}}}
     ]
-    accepted, reason, _ = MotionDurationStudyRuntime._group_acceptance(bad_moves, 100)
+    accepted, reason, timing = MotionDurationStudyRuntime._group_acceptance(bad_moves, 100)
+    assert accepted is True
+    assert reason is None
+    assert timing["timing_criteria_met"] is False
+    assert "axis 2 update timing did not meet the fixed rate criteria" in timing["quality_warnings"]
+
+
+def test_group_acceptance_stops_on_endpoint_or_f5_command_failure() -> None:
+    trace = {
+        "samples": 10,
+        "measured_update_rate_hz": 100.0,
+        "p95_interval_seconds": 0.0105,
+        "late_interval_fraction": 0.0,
+        "read_errors": 0,
+        "sequence_gaps": 0,
+        "dropped_total": 0,
+    }
+    runtime = {"deadline_miss_fraction": 0.0, "f5_write_errors": 0}
+    endpoint = {
+        "tracking_error_degrees": 0.1,
+        "tracking_speed_degrees_per_second": 0.1,
+        "stationary_feedback_samples": 3,
+    }
+    move = {
+        "traces": {"position_axis_1": trace},
+        "runtime_timing": {"1": runtime},
+        "endpoint": {"axes": {"1": endpoint}},
+    }
+    endpoint_failure = {**move, "endpoint": {"axes": {"1": {**endpoint, "tracking_error_degrees": 1.0}}}}
+    accepted, reason, _ = MotionDurationStudyRuntime._group_acceptance([endpoint_failure], 100, active_axes=(1,))
     assert accepted is False
-    assert reason == "axis 2 update timing did not meet the fixed rate criteria"
+    assert "Encoder settle" in reason
+
+    write_failure = {**move, "runtime_timing": {"1": {**runtime, "f5_write_errors": 1}}}
+    accepted, reason, _ = MotionDurationStudyRuntime._group_acceptance([write_failure], 100, active_axes=(1,))
+    assert accepted is False
+    assert "F5 position-command write" in reason
 
 
 def test_group_acceptance_ignores_stationary_axis_feedback() -> None:

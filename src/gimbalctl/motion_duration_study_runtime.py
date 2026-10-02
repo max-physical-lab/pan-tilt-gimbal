@@ -348,10 +348,17 @@ class MotionDurationStudyRuntime:
                     })
                     break
                 self._selected_rate_hz = rate
-                self._append_event("update_rate_passed", {"update_rate_hz": rate})
+                timing_passed = all(item.get("timing_criteria_met") for item in rate_results)
+                self._append_event(
+                    "update_rate_passed" if timing_passed else "update_rate_completed_with_timing_warnings",
+                    {
+                        "update_rate_hz": rate,
+                        "timing_criteria_met": timing_passed,
+                    },
+                )
 
             if self._selected_rate_hz is None:
-                raise MotionDurationStudyError("no update rate passed qualification")
+                raise MotionDurationStudyError("no update rate completed safely")
 
             stable_duration = baseline_duration
             first_failed_duration: float | None = None
@@ -595,6 +602,7 @@ class MotionDurationStudyRuntime:
             "moves": moves,
             "timing": timing,
             "accepted": accepted,
+            "timing_criteria_met": timing.get("timing_criteria_met", False),
             "reason": reason,
         }
         _json_write_new(group_dir / "result.json", result)
@@ -844,6 +852,8 @@ class MotionDurationStudyRuntime:
         results: dict[str, Any] = {}
         accepted = True
         reason = None
+        quality_warnings: list[str] = []
+        timing_criteria_met = True
         for axis in (1, 2):
             if axis not in active_axes:
                 results[str(axis)] = {"active": False, "reason": "axis stationary for this route"}
@@ -872,31 +882,42 @@ class MotionDurationStudyRuntime:
                 or not late_fractions
                 or max(late_fractions) > RATE_MAX_LATE_INTERVAL_FRACTION
             ):
-                accepted = False
-                reason = f"axis {axis} update timing did not meet the fixed rate criteria"
+                timing_criteria_met = False
+                quality_warnings.append(f"axis {axis} update timing did not meet the fixed rate criteria")
             for move in moves:
                 trace = move.get("traces", {})
                 runtime = move.get("runtime_timing", {}).get(str(axis), {})
-                axis_trace_error = any(
+                trace_diagnostics = any(
                     trace.get(f"{name}_axis_{axis}", {}).get("read_errors", 0) > 0
                     or trace.get(f"{name}_axis_{axis}", {}).get("sequence_gaps", 0) > 0
                     for name in ("speed", "encoder")
                 )
-                axis_trace_error = axis_trace_error or trace.get(f"position_axis_{axis}", {}).get("sequence_gaps", 0) > 0
+                trace_diagnostics = trace_diagnostics or any(
+                    trace.get(f"position_axis_{axis}", {}).get(field, 0) > 0
+                    for field in ("read_errors", "sequence_gaps", "dropped_total")
+                )
+                if trace_diagnostics:
+                    timing_criteria_met = False
+                    quality_warnings.append(f"axis {axis} trace has read errors, gaps, or dropped samples")
                 deadline_fraction = runtime.get("deadline_miss_fraction")
-                if (
-                    axis_trace_error
-                    or runtime.get("f5_write_errors", 0) > 0
-                    or deadline_fraction is None
-                    or deadline_fraction > RATE_MAX_LATE_INTERVAL_FRACTION
-                ):
+                if deadline_fraction is None or deadline_fraction > RATE_MAX_LATE_INTERVAL_FRACTION:
+                    timing_criteria_met = False
+                    quality_warnings.append(f"axis {axis} runtime deadline misses exceeded the timing target")
+                if runtime.get("f5_write_errors", 0) > 0:
                     accepted = False
-                    reason = f"axis {axis} reported a CAN/Encoder error or excessive deadline misses"
+                    reason = f"axis {axis} had a failed F5 position-command write"
+                if trace.get(f"position_axis_{axis}", {}).get("samples", 0) <= 0:
+                    timing_criteria_met = False
+                    quality_warnings.append(f"axis {axis} has no archived position-command samples")
                 if any(not MotionDurationStudyRuntime._endpoint_axis_passes(
                     move.get("endpoint", {}).get("axes", {}).get(str(axis), {})
                 ) for move in moves):
                     accepted = False
                     reason = f"axis {axis} did not meet Encoder settle criteria"
+        results["timing_criteria_met"] = timing_criteria_met
+        results["quality_warnings"] = list(dict.fromkeys(quality_warnings))
+        if not accepted and reason is None:
+            reason = "motion did not meet a required safety or endpoint criterion"
         return accepted, reason, results
 
     def _cleanup_motion(self, session_id: str) -> None:
