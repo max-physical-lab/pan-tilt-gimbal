@@ -121,11 +121,14 @@ STOP_FEEDBACK_MAX_AGE_SECONDS = 0.5
 STOP_FEEDBACK_REQUIRED_SAMPLES = 3
 STOPPED_RESIDUAL_REQUIRED_SAMPLES = 8
 ENDPOINT_SETTLE_FEEDBACK_GRACE_SECONDS = 1.0
-# Once a planned path has ended, this much fresh encoder error is evidence of
-# a gross control divergence. The 480 dps incident first reported 20.76 degrees
-# of error while the drive read zero speed; waiting for the normal settle timeout
-# let that error grow for another 95 seconds.
+# A large endpoint error can be normal catch-up while the drive is still moving
+# at its cap. Treat it as a fault only if fresh encoder samples show the error
+# growing or failing to make measurable progress; this still bounds stalled
+# endpoints far below the general motion-settle timeout.
 ENDPOINT_TRACKING_HARD_FAULT_THRESHOLD_DEGREES = 10.0
+ENDPOINT_TRACKING_NO_PROGRESS_SECONDS = 0.5
+ENDPOINT_TRACKING_MIN_PROGRESS_DEGREES = 0.25
+ENDPOINT_TRACKING_REGRESSION_DEGREES = 1.0
 # Leave a small margin inside the experiment's already-bounded soft range.
 CAP_CANARY_EDGE_MARGIN_DEGREES = 2.0
 CAP_CANARY_PROFILE = "bounded-full-range-sweep-v2"
@@ -2403,6 +2406,7 @@ class MotionSpeedLadderRuntime:
         stationary_residual_counts = {axis: 0 for axis in expected_axes}
         last_feedback_sequence: dict[int, int] = {}
         settling_since: dict[int, float] = {}
+        endpoint_error_progress: dict[int, tuple[int, float, float, float]] = {}
         while time.monotonic() < deadline:
             now = time.monotonic()
             if now >= next_health_check:
@@ -2466,7 +2470,7 @@ class MotionSpeedLadderRuntime:
                     and 0.0 <= float(age) <= STOP_FEEDBACK_MAX_AGE_SECONDS
                 )
                 error = state.get("tracking_error_degrees")
-                if (
+                gross_error_is_fresh = (
                     state.get("state") == "settling"
                     and isinstance(state.get("encoder_feedback_sequence"), int)
                     and not isinstance(state.get("encoder_feedback_sequence"), bool)
@@ -2475,18 +2479,57 @@ class MotionSpeedLadderRuntime:
                     and math.isfinite(float(error))
                     and abs(float(error)) > ENDPOINT_TRACKING_HARD_FAULT_THRESHOLD_DEGREES
                     and age_is_fresh
-                ):
-                    endpoint_feedback_faults[axis] = {
-                        "reason": "gross_tracking_error",
-                        "tracking_error_degrees": float(error),
-                        "tracking_speed_degrees_per_second": state.get(
-                            "tracking_speed_degrees_per_second"
-                        ),
-                        "feedback_age_seconds": float(age),
-                        "encoder_feedback_sequence": state["encoder_feedback_sequence"],
-                        "target_degrees": state.get("target_degrees"),
-                    }
-                    continue
+                )
+                if not gross_error_is_fresh:
+                    endpoint_error_progress.pop(axis, None)
+                else:
+                    sequence = int(state["encoder_feedback_sequence"])
+                    absolute_error = abs(float(error))
+                    previous = endpoint_error_progress.get(axis)
+                    if previous is None or sequence <= previous[0]:
+                        if previous is None:
+                            endpoint_error_progress[axis] = (
+                                sequence,
+                                absolute_error,
+                                absolute_error,
+                                now,
+                            )
+                    else:
+                        previous_sequence, previous_error, best_error, last_progress_at = previous
+                        trigger = None
+                        if absolute_error > previous_error + ENDPOINT_TRACKING_REGRESSION_DEGREES:
+                            trigger = "tracking_error_increased"
+                        elif (
+                            absolute_error
+                            <= best_error - ENDPOINT_TRACKING_MIN_PROGRESS_DEGREES
+                        ):
+                            best_error = absolute_error
+                            last_progress_at = now
+                        elif now - last_progress_at >= ENDPOINT_TRACKING_NO_PROGRESS_SECONDS:
+                            trigger = "tracking_error_stalled"
+                        endpoint_error_progress[axis] = (
+                            sequence,
+                            absolute_error,
+                            best_error,
+                            last_progress_at,
+                        )
+                        if trigger is not None:
+                            endpoint_feedback_faults[axis] = {
+                                "reason": "gross_tracking_error",
+                                "fault_trigger": trigger,
+                                "tracking_error_degrees": float(error),
+                                "previous_tracking_error_degrees": previous_error,
+                                "best_tracking_error_degrees": best_error,
+                                "seconds_without_progress": round(now - last_progress_at, 3),
+                                "tracking_speed_degrees_per_second": state.get(
+                                    "tracking_speed_degrees_per_second"
+                                ),
+                                "feedback_age_seconds": float(age),
+                                "encoder_feedback_sequence": sequence,
+                                "previous_encoder_feedback_sequence": previous_sequence,
+                                "target_degrees": state.get("target_degrees"),
+                            }
+                            continue
                 if (
                     state.get("state") == "settling"
                     and now - settling_since.get(axis, now)

@@ -1509,27 +1509,94 @@ def test_moderate_endpoint_error_does_not_trigger_gross_divergence_stop(
     assert "encoder stopped outside" not in str(exc_info.value)
 
 
-def test_gross_fresh_endpoint_error_triggers_immediate_verified_emergency_stop(
+def test_large_endpoint_error_that_is_still_converging_is_allowed(
     tmp_path: Path,
 ) -> None:
     evidence_root = tmp_path / "observer-captures"
     evidence_root.mkdir()
     plant = _FakeMotionPlant(evidence_root)
     runtime = plant.runtime(tmp_path / "experiments")
-    events: list[tuple[str, dict]] = []
+    samples = iter((
+        (1, "settling", -12.705688, 15.0),
+        (2, "settling", -11.205688, 15.0),
+        (3, "settling", -9.705688, 15.0),
+        (4, "settled", -0.05, 0.0),
+    ))
+    final_sample = (4, "settled", -0.05, 0.0)
 
-    runtime.motion_snapshot = lambda: {  # type: ignore[method-assign]
-        "axes": {
-            "1": {
-                "state": "settling",
-                "encoder_feedback_sequence": 321,
-                "feedback_age_seconds": 0.01,
-                "tracking_error_degrees": -20.760498,
-                "tracking_speed_degrees_per_second": 0.0,
-                "target_degrees": 0.0,
+    def snapshot() -> dict:
+        sequence, state, error, speed = next(samples, final_sample)
+        return {
+            "axes": {
+                "1": {
+                    "state": state,
+                    "encoder_feedback_sequence": sequence,
+                    "feedback_age_seconds": 0.01,
+                    "tracking_error_degrees": error,
+                    "tracking_speed_degrees_per_second": speed,
+                    "target_degrees": 0.0,
+                },
             },
-        },
-    }
+        }
+
+    runtime.motion_snapshot = snapshot  # type: ignore[method-assign]
+    runtime._collect_traces = lambda *_args, **_kwargs: []  # type: ignore[method-assign]
+    runtime._check_runtime_interlocks = lambda: None  # type: ignore[method-assign]
+
+    started = time.monotonic()
+    runtime._wait_for_settled(
+        (1,),
+        command_sink=None,  # type: ignore[arg-type]
+        speed_sink=None,  # type: ignore[arg-type]
+        encoder_sink=None,  # type: ignore[arg-type]
+        wall_origin=datetime.now(timezone.utc),
+        monotonic_origin=started,
+        timeout_seconds=1.0,
+    )
+
+    assert time.monotonic() - started < 1.0
+    assert plant.emergency_stop_count == 0
+
+
+@pytest.mark.parametrize(
+    ("errors", "expected_trigger"),
+    [
+        ([-20.760498] * 40, "tracking_error_stalled"),
+        ([-20.760498, -20.760498, -22.0], "tracking_error_increased"),
+    ],
+)
+def test_gross_fresh_endpoint_error_without_progress_triggers_emergency_stop(
+    tmp_path: Path,
+    errors: list[float],
+    expected_trigger: str,
+) -> None:
+    evidence_root = tmp_path / "observer-captures"
+    evidence_root.mkdir()
+    plant = _FakeMotionPlant(evidence_root)
+    runtime = plant.runtime(tmp_path / "experiments")
+    events: list[tuple[str, dict]] = []
+    sequence = 320
+    error_samples = iter(errors)
+    last_error = errors[-1]
+
+    def snapshot() -> dict:
+        nonlocal sequence
+        sequence += 1
+        error = next(error_samples, last_error)
+        return {
+            "axes": {
+                "1": {
+                    "state": "settling",
+                    "encoder_feedback_sequence": sequence,
+                    "feedback_age_seconds": 0.01,
+                    "tracking_error_degrees": error,
+                    "tracking_speed_degrees_per_second": 0.0,
+                    "target_degrees": 0.0,
+                },
+            },
+        }
+
+    runtime.motion_snapshot = snapshot  # type: ignore[method-assign]
     runtime._collect_traces = lambda *_args, **_kwargs: []  # type: ignore[method-assign]
     runtime._check_runtime_interlocks = lambda: None  # type: ignore[method-assign]
     runtime._append_event = lambda name, details: events.append((name, details))  # type: ignore[method-assign]
@@ -1543,15 +1610,16 @@ def test_gross_fresh_endpoint_error_triggers_immediate_verified_emergency_stop(
             encoder_sink=None,  # type: ignore[arg-type]
             wall_origin=datetime.now(timezone.utc),
             monotonic_origin=started,
-            timeout_seconds=10.0,
+            timeout_seconds=2.0,
         )
 
-    assert time.monotonic() - started < 2.0
+    assert time.monotonic() - started < 1.5
     assert f"{ENDPOINT_TRACKING_HARD_FAULT_THRESHOLD_DEGREES:g} degrees" in str(exc_info.value)
     assert "emergency stop confirmed=True" in str(exc_info.value)
     assert plant.emergency_stop_count == 1
     assert events[0][0] == "endpoint_feedback_safety_stop"
-    assert events[0][1]["axes"][1]["tracking_error_degrees"] == pytest.approx(-20.760498)
+    assert events[0][1]["axes"][1]["tracking_error_degrees"] == pytest.approx(last_error)
+    assert events[0][1]["axes"][1]["fault_trigger"] == expected_trigger
     assert events[0][1]["stop_confirmed"] is True
 
 
