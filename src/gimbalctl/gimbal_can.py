@@ -591,6 +591,34 @@ class SlcanBus:
                 observed_at=time.time(),
             )
 
+    def start_encoder_readback(self, node_id: int, *, write_timeout: float = 0.02) -> float:
+        """Start a 0x31 position request without waiting for its response.
+
+        The caller must serialize this request with other CAN reads and use
+        ``poll_encoder_readback`` to collect the response without delaying a
+        time-sensitive position-control loop.
+        """
+
+        self._flush_input()
+        self.send(CanFrame(node_id, mks_command(node_id, 0x31)), timeout=write_timeout)
+        return time.monotonic()
+
+    def poll_encoder_readback(self, node_id: int) -> EncoderReading | None:
+        """Return an already-arrived 0x31 position response without waiting."""
+
+        while True:
+            reply = self.receive(0.0)
+            if reply is None:
+                return None
+            if reply.arbitration_id != node_id or not reply.data or reply.data[0] != 0x31:
+                continue
+            return EncoderReading(
+                node_id=node_id,
+                axis=decode_encoder(reply),
+                raw_frame=reply,
+                observed_at=time.time(),
+            )
+
     def request_many(
         self,
         frame: CanFrame,

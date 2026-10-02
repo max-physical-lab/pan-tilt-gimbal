@@ -96,6 +96,8 @@ CAN_COMMAND_TIMEOUT = 0.45
 POSITION_ENCODER_TIMEOUT_RETRIES = 1
 POSITION_SPEED_FEEDBACK_INTERVAL_SECONDS = 0.1
 POSITION_SPEED_FEEDBACK_TIMEOUT_SECONDS = 0.25
+POSITION_ENCODER_CAPTURE_INTERVAL_SECONDS = 0.1
+POSITION_ENCODER_CAPTURE_TIMEOUT_SECONDS = 0.25
 MOTOR_POWER_OBSERVATION_INTERVAL_SECONDS = 0.05
 MOTION_POWER_OBSERVATION_MAX_AGE_SECONDS = 0.15
 SPEED_LEASE_SECONDS = 1.5
@@ -855,6 +857,8 @@ class ApiState:
         self,
         session_id: str,
         caps_by_axis: dict[int, float],
+        command_policy_by_axis: dict[int, str] | None = None,
+        command_scale_by_axis: dict[int, float] | None = None,
     ) -> dict[str, Any]:
         self._assert_experiment_owner(session_id)
         if set(caps_by_axis) != set(AXES):
@@ -873,14 +877,27 @@ class ApiState:
                     isinstance(subdivision, bool) or not isinstance(subdivision, int)
                 ):
                     raise SweepRuntimeError("Tilt motor subdivision is unavailable for the speed ladder")
-                axes[str(node_id)] = self.motion_runtime.set_velocity_cap(
-                    node_id,
-                    caps_by_axis[node_id],
-                    f5_speed_command_scale=motion_speed_ladder_f5_command_scale(
+                policy = (command_policy_by_axis or {}).get(node_id, "conservative")
+                if command_scale_by_axis is not None and node_id in command_scale_by_axis:
+                    scale = command_scale_by_axis[node_id]
+                    if (
+                        isinstance(scale, bool)
+                        or not isinstance(scale, (int, float))
+                        or not math.isfinite(float(scale))
+                        or float(scale) <= 0.0
+                    ):
+                        raise ValueError(f"axis {node_id} F5 speed scale must be finite and positive")
+                else:
+                    scale = motion_speed_ladder_f5_command_scale(
                         node_id,
                         caps_by_axis[node_id],
                         subdivision if isinstance(subdivision, int) else 1,
-                    ),
+                        policy=policy,
+                    )
+                axes[str(node_id)] = self.motion_runtime.set_velocity_cap(
+                    node_id,
+                    caps_by_axis[node_id],
+                    f5_speed_command_scale=float(scale),
                 )
         return {"status": "ok", "axes": axes}
 
@@ -1613,12 +1630,16 @@ class ApiState:
         last_step_at: float | None = None
         next_deadline = time.monotonic()
         last_feedback_at = {node_id: 0.0 for node_id in AXES}
+        last_encoder_capture_at = {node_id: 0.0 for node_id in AXES}
         pending_speed_feedback: tuple[int, float] | None = None
+        pending_encoder_feedback: tuple[int, float] | None = None
+        last_motion_readback_kind: str | None = None
         while not self._motion_control_stop.is_set():
             period_seconds = self.motion_runtime.update_period_seconds
             if not self.motion_runtime.has_active_motion():
                 last_step_at = None
                 pending_speed_feedback = None
+                pending_encoder_feedback = None
                 self._motion_control_stop.wait(0.01)
                 next_deadline = time.monotonic()
                 continue
@@ -1736,9 +1757,42 @@ class ApiState:
                                 )
                                 pending_speed_feedback = None
 
+                    elif pending_encoder_feedback is not None:
+                        node_id, requested_at = pending_encoder_feedback
+                        sampled_at = time.monotonic()
+                        try:
+                            encoder = bus.poll_encoder_readback(node_id)
+                        except (GimbalCanError, OSError, TimeoutError, ValueError) as exc:
+                            self.motion_runtime.record_motion_encoder_readback_error(
+                                node_id,
+                                error=f"{type(exc).__name__}: {exc}",
+                                now=sampled_at,
+                            )
+                            pending_encoder_feedback = None
+                        else:
+                            if encoder is not None:
+                                self.motion_runtime.record_motion_encoder_readback(
+                                    node_id,
+                                    coordinate_counts=int(encoder.axis),
+                                    now=sampled_at,
+                                )
+                                pending_encoder_feedback = None
+                            elif sampled_at - requested_at >= POSITION_ENCODER_CAPTURE_TIMEOUT_SECONDS:
+                                self.motion_runtime.record_motion_encoder_readback_error(
+                                    node_id,
+                                    error=(
+                                        "CanTimeout: no encoder response from CAN "
+                                        f"ID 0x{node_id:03x} within "
+                                        f"{POSITION_ENCODER_CAPTURE_TIMEOUT_SECONDS:g}s"
+                                    ),
+                                    now=sampled_at,
+                                )
+                                pending_encoder_feedback = None
+
                     feedback_reads_allowed = (
                         not self.motion_runtime.has_trajectory_in_progress()
                         and pending_speed_feedback is None
+                        and pending_encoder_feedback is None
                     )
 
                     for node_id in awaiting_feedback:
@@ -1794,7 +1848,7 @@ class ApiState:
                     # Poll drive speed at 10 Hz per active axis, but do not
                     # wait in this loop for its reply. Other synchronous
                     # endpoint feedback starts only after this request resolves.
-                    if pending_speed_feedback is None:
+                    if pending_speed_feedback is None and pending_encoder_feedback is None:
                         feedback_now = time.monotonic()
                         due_axes = [
                             node_id
@@ -1806,7 +1860,41 @@ class ApiState:
                             due_axes,
                             self._last_position_speed_feedback_axis,
                         )
-                        if node_id is not None:
+                        with self._experiment_lock:
+                            capture_encoder_trace = (
+                                self._experiment_motion_mode == "motion_speed_ladder"
+                            )
+                        encoder_axes = set(self.motion_runtime.axes_in_trajectory())
+                        encoder_axes.update(self.motion_runtime.axes_awaiting_feedback())
+                        due_encoder_axes = (
+                            [
+                                axis
+                                for axis in encoder_axes
+                                if feedback_now - last_encoder_capture_at[axis]
+                                >= POSITION_ENCODER_CAPTURE_INTERVAL_SECONDS
+                            ]
+                            if capture_encoder_trace
+                            else []
+                        )
+                        encoder_node_id = (
+                            min(due_encoder_axes, key=lambda axis: last_encoder_capture_at[axis])
+                            if due_encoder_axes
+                            else None
+                        )
+                        select_encoder = (
+                            encoder_node_id is not None
+                            and (node_id is None or last_motion_readback_kind == "speed")
+                        )
+                        if select_encoder:
+                            assert encoder_node_id is not None
+                            requested_at = bus.start_encoder_readback(
+                                encoder_node_id,
+                                write_timeout=EXPERIMENT_CAN_WRITE_TIMEOUT,
+                            )
+                            last_encoder_capture_at[encoder_node_id] = requested_at
+                            pending_encoder_feedback = (encoder_node_id, requested_at)
+                            last_motion_readback_kind = "encoder"
+                        elif node_id is not None:
                             self._last_position_speed_feedback_axis = node_id
                             try:
                                 requested_at = bus.start_speed_readback(
@@ -1823,6 +1911,7 @@ class ApiState:
                             else:
                                 self._position_speed_feedback_at[node_id] = requested_at
                                 pending_speed_feedback = (node_id, requested_at)
+                                last_motion_readback_kind = "speed"
             except (GimbalCanError, GpioError, OSError, TimeoutError, ValueError) as exc:
                 error = f"{type(exc).__name__}: {exc}"
                 failed_nodes = [point.node_id for point in setpoints]
@@ -4407,10 +4496,16 @@ class Handler(BaseHTTPRequestHandler):
                             resume_session_id = payload.get("resume_session_id")
                             if resume_session_id is not None and not isinstance(resume_session_id, str):
                                 raise ValueError("resume_session_id must be a session UUID string")
+                            screening = payload.get("screening")
+                            start_options: dict[str, Any] = {
+                                "qualification_session_id": qualification_session_id,
+                                "resume_session_id": resume_session_id,
+                            }
+                            if screening is not None:
+                                start_options["screening"] = screening
                             result = self.state.motion_speed_ladder_runtime.start(
                                 payload.get("seed"),
-                                qualification_session_id=qualification_session_id,
-                                resume_session_id=resume_session_id,
+                                **start_options,
                             )
                         except SweepRuntimeError as exc:
                             self._json(

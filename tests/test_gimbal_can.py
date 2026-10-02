@@ -318,6 +318,26 @@ def test_asynchronous_speed_feedback_polls_without_waiting(monkeypatch) -> None:
     assert response.rpm == -10
 
 
+def test_asynchronous_encoder_feedback_polls_without_waiting(monkeypatch) -> None:
+    bus = SlcanBus(channel="/dev/fake")
+    sent = []
+    replies = iter([
+        CanFrame(0x01, bytes.fromhex("F5 00")),
+        CanFrame(0x01, bytes.fromhex("31 000000000B9B D8")),
+    ])
+    monkeypatch.setattr(bus, "_flush_input", lambda: None)
+    monkeypatch.setattr(bus, "send", lambda frame, *, timeout: sent.append((frame, timeout)))
+    monkeypatch.setattr(bus, "receive", lambda timeout: next(replies, None))
+
+    requested_at = bus.start_encoder_readback(0x01, write_timeout=0.02)
+
+    assert requested_at > 0
+    assert sent == [(CanFrame(0x01, bytes.fromhex("31 32")), 0.02)]
+    response = bus.poll_encoder_readback(0x01)
+    assert response is not None
+    assert response.axis == 0x0B9B
+
+
 def test_speed_enable_and_zero_commands_match_checksum_rule() -> None:
     assert speed_command(0x01, speed_rpm=0x140, acceleration=2).data == bytes.fromhex("F6 01 40 02 3A")
     assert speed_command(0x01, speed_rpm=0x140, clockwise=True, acceleration=2).data == bytes.fromhex("F6 81 40 02 BA")

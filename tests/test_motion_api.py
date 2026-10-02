@@ -499,10 +499,14 @@ def test_speed_ladder_session_api_starts_cancels_and_reports_status() -> None:
             *,
             qualification_session_id: str | None = None,
             resume_session_id: str | None = None,
+            screening: dict[str, object] | None = None,
         ) -> dict[str, object]:
             if self.fail_start:
                 raise SweepRuntimeError("a motion speed-ladder session is already active")
-            calls.append(("start", (seed, qualification_session_id, resume_session_id)))
+            arguments = (seed, qualification_session_id, resume_session_id)
+            if screening is not None:
+                arguments += (screening,)
+            calls.append(("start", arguments))
             return {
                 "state": "preflight",
                 "seed": seed,
@@ -565,6 +569,24 @@ def test_speed_ladder_session_api_starts_cancels_and_reports_status() -> None:
             "start",
             (None, None, "61b97834-b46a-47c5-83ac-52252226b112"),
         )
+
+        screening_plan = {
+            "axis": 1,
+            "velocity_cap_dps": 30,
+            "start_degrees": -58,
+            "end_degrees": 58,
+            "repetitions": 2,
+            "update_rate_hz": 100,
+        }
+        screening_request = Request(
+            f"{base_url}/api/experiment/motion-speed-ladder",
+            data=json.dumps({"action": "start", "screening": screening_plan}).encode(),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urlopen(screening_request, timeout=2) as response:
+            assert response.status == 202
+        assert calls[-1] == ("start", (None, None, None, screening_plan))
 
         invalid_reuse_request = Request(
             f"{base_url}/api/experiment/motion-speed-ladder",

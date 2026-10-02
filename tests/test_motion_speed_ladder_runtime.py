@@ -51,6 +51,47 @@ def test_speed_ladder_compensates_tilt_one_rpm_readback_bias(
     )
     assert int(cap_dps * 4 / 6 * expected_tilt_scale + 1e-9) == expected_tilt_field
     assert motion_speed_ladder_f5_command_scale(1, cap_dps, 16) == 1.0
+    assert motion_speed_ladder_f5_command_scale(2, cap_dps, 16, policy="nominal") == 1.0
+
+
+def test_screening_geometry_requires_reachable_cap_and_plateau() -> None:
+    plan = MotionSpeedLadderRuntime._validate_screening_request({
+        "axis": 1,
+        "velocity_cap_dps": 30,
+        "start_degrees": -58,
+        "end_degrees": 58,
+    })
+    assert plan is not None
+    geometry = MotionSpeedLadderRuntime._screening_geometry(plan, {
+        "max_acceleration_degrees_per_second_squared": 20,
+        "max_jerk_degrees_per_second_cubed": 80,
+        "position_range_degrees": {"minimum": -60, "maximum": 60},
+    })
+    assert geometry["minimum_distance_to_cap_degrees"] == pytest.approx(52.5)
+    assert geometry["minimum_required_distance_degrees"] == pytest.approx(67.5)
+    assert geometry["predicted_cap_plateau_seconds"] == pytest.approx(2.1166667)
+
+    too_short = dict(plan, velocity_cap_dps=60.0)
+    with pytest.raises(SweepRuntimeError, match="path is too short"):
+        MotionSpeedLadderRuntime._screening_geometry(too_short, {
+            "max_acceleration_degrees_per_second_squared": 20,
+            "max_jerk_degrees_per_second_cubed": 80,
+            "position_range_degrees": {"minimum": -60, "maximum": 60},
+        })
+
+
+@pytest.mark.parametrize(
+    "screening",
+    [
+        {"axis": True, "velocity_cap_dps": 30, "start_degrees": -58, "end_degrees": 58},
+        {"axis": 1, "velocity_cap_dps": 45, "start_degrees": -58, "end_degrees": 58},
+        {"axis": 1, "velocity_cap_dps": 30, "start_degrees": -58, "end_degrees": 58, "update_rate_hz": 750},
+        {"axis": 1, "velocity_cap_dps": 30, "start_degrees": -58, "end_degrees": 58, "unexpected": 1},
+    ],
+)
+def test_screening_request_rejects_ambiguous_or_unsupported_fields(screening: dict) -> None:
+    with pytest.raises(ValueError):
+        MotionSpeedLadderRuntime._validate_screening_request(screening)
 
 
 class _FakeMotionPlant:
@@ -61,6 +102,7 @@ class _FakeMotionPlant:
         self.active_session: str | None = None
         self.clock = time.monotonic()
         self.caps = {1: 15.0, 2: 15.0}
+        self.cap_policies: list[dict[int, str]] = []
         self.can_enabled = {1: False, 2: False}
         self.can_enable_changes: list[tuple[int, bool]] = []
         self.waypoint_duration_seconds = 1.0
@@ -100,6 +142,7 @@ class _FakeMotionPlant:
         self.emergency_stop_confirmed = True
         self.stop_count = 0
         self.move_calls: list[tuple[int, float, dict[int, float]]] = []
+        self.capture_motion_encoder = False
 
     def snapshot(self) -> dict:
         with self.lock:
@@ -130,14 +173,26 @@ class _FakeMotionPlant:
     def set_active(self, session_id: str | None) -> None:
         self.active_session = session_id
 
-    def set_caps(self, session_id: str, caps: dict[int, float]) -> dict:
+    def set_caps(
+        self,
+        session_id: str,
+        caps: dict[int, float],
+        command_policy_by_axis: dict[int, str] | None = None,
+        command_scale_by_axis: dict[int, float] | None = None,
+    ) -> dict:
         self.caps = dict(caps)
+        self.cap_policies.append(dict(command_policy_by_axis or {}))
         for axis, cap in caps.items():
             self.axes[str(axis)]["max_velocity_degrees_per_second"] = cap
-            self.axes[str(axis)]["f5_speed_command_scale"] = motion_speed_ladder_f5_command_scale(
-                axis,
-                cap,
-                self.axes[str(axis)]["motor_subdivision"],
+            self.axes[str(axis)]["f5_speed_command_scale"] = (
+                command_scale_by_axis[axis]
+                if command_scale_by_axis is not None and axis in command_scale_by_axis
+                else motion_speed_ladder_f5_command_scale(
+                    axis,
+                    cap,
+                    self.axes[str(axis)]["motor_subdivision"],
+                    policy=(command_policy_by_axis or {}).get(axis, "conservative"),
+                )
             )
         return {"status": "ok"}
 
@@ -185,7 +240,9 @@ class _FakeMotionPlant:
                         "monotonic": round(self.clock, 6),
                         "can_write_duration_ms": 0.4,
                         "position_degrees": 1.0,
-                        "velocity_degrees_per_second": 2.0,
+                        "velocity_degrees_per_second": (
+                            self.caps[axis] if self.capture_motion_encoder else 2.0
+                        ),
                         "target_coordinate_counts": 10,
                         "speed_limit_rpm": 20,
                         "planned_acceleration_degrees_per_second_squared": 3.0,
@@ -213,6 +270,8 @@ class _FakeMotionPlant:
                     state["encoder_feedback_sequence"] += 1
                     self.traces[axis]["encoder"].append({
                         "sequence": state["encoder_feedback_sequence"],
+                        "sample_kind": "settle_feedback",
+                        "status": "ok",
                         "monotonic": round(self.clock, 6),
                         "coordinate_counts": 10,
                         "relative_position_degrees": 1.0,
@@ -221,6 +280,24 @@ class _FakeMotionPlant:
                         "target_degrees": 1.0,
                         "tracking_error_degrees": 0.01,
                     })
+                if self.capture_motion_encoder:
+                    for _ in range(4):
+                        self.clock += 0.05
+                        state["encoder_feedback_sequence"] += 1
+                        self.traces[axis]["encoder"].append({
+                            "sequence": state["encoder_feedback_sequence"],
+                            "sample_kind": "motion_encoder",
+                            "status": "ok",
+                            "monotonic": round(self.clock, 6),
+                            "coordinate_counts": 10,
+                            "relative_position_degrees": 1.0,
+                            "tracking_error_degrees": 0.01,
+                            "encoder_velocity_degrees_per_second": self.caps[axis],
+                            "encoder_velocity_radians_per_second": self.caps[axis] * 3.141592653589793 / 180.0,
+                            "planned_velocity_degrees_per_second": self.caps[axis],
+                            "velocity_error_degrees_per_second": 0.0,
+                            "sample_interval_seconds": 0.05,
+                        })
                 state["state"] = (
                     "moving" if axis == self.speed_readback_failure_axis else "settled"
                 )
@@ -301,6 +378,7 @@ def _make_resumable_source(
     qualification_session_id: str,
     seed: int,
     speed_scale: float | None = None,
+    experiment_mode: str = "full_ladder",
 ) -> None:
     source_dir = archive_root / f"motion-speed-ladder-20261001T000000Z-{session_id}"
     source_dir.mkdir(parents=True)
@@ -317,6 +395,7 @@ def _make_resumable_source(
         "schema": "pan-tilt-gimbal.motion-speed-ladder.plan.v1",
         "session_id": session_id,
         "seed": seed,
+        "experiment_mode": experiment_mode,
         "bounds_degrees": {str(axis): list(bounds[axis]) for axis in (1, 2)},
         "targets_by_axis": {str(axis): plans[axis]["targets"] for axis in (1, 2)},
         "continuous_waypoints_by_axis": {
@@ -528,6 +607,60 @@ def test_axis_rungs_plan_to_cap_and_scale_canary_for_a_measurable_cruise_window(
     )
 
 
+def test_selected_cap_screening_runs_only_requested_path_and_seals_manifest(tmp_path: Path) -> None:
+    evidence_root = tmp_path / "observer-captures"
+    evidence_root.mkdir()
+    archive_root = tmp_path / "experiments"
+    plant = _FakeMotionPlant(evidence_root)
+    plant.capture_motion_encoder = True
+    runtime = plant.runtime(archive_root)
+
+    started = runtime.start(screening={
+        "axis": 1,
+        "velocity_cap_dps": 30,
+        "start_degrees": -58,
+        "end_degrees": 58,
+        "repetitions": 2,
+        "update_rate_hz": 200,
+    })
+    assert started["mode"] == "cap_screening"
+    assert started["planned_groups"] == 1
+    assert runtime._thread is not None
+    runtime._thread.join(timeout=10.0)
+    assert not runtime._thread.is_alive()
+
+    status = runtime.snapshot()
+    assert status["state"] == "completed"
+    assert status["finished_groups"] == 1
+    assert status["selected_update_rate_hz"] == 200
+    assert plant.rate == 100  # original controller update rate is restored after the session
+    assert plant.active_session is None
+    assert plant.can_enabled == {1: False, 2: False}
+    assert plant.caps == {1: 15.0, 2: 15.0}
+    assert all(plant.axes[str(axis)]["f5_speed_command_scale"] == 0.97 for axis in (1, 2))
+    assert [target for _, target, _ in plant.move_calls] == [-58, 58, -58, 58, -58]
+    assert plant.move_calls[0][2] == {1: 15.0, 2: 15.0}
+    assert all(call[2] == {1: 30.0, 2: 15.0} for call in plant.move_calls[1:])
+    assert {1: "nominal"} in plant.cap_policies
+
+    session_dir = runtime.find_session_dir(status["session_id"])
+    plan = json.loads((session_dir / "plan.json").read_text(encoding="utf-8"))
+    assert plan["experiment_mode"] == "cap_screening"
+    assert plan["group_execution_order"] == ["screen-axis-1-30dps"]
+    group = json.loads(
+        (session_dir / "groups" / "screen-axis-1-30dps" / "summary.json").read_text(encoding="utf-8")
+    )
+    assert group["stage"] == "cap_screening"
+    assert group["f5_speed_command_policy"] == "nominal_cap"
+    assert group["rate_verdict"]["cap_attainment_passed"] is True
+    assert group["metrics"]["axes"]["1"]["encoder_velocity_peak_degrees_per_second"] == 30.0
+    manifest = runtime.read_manifest(status["session_id"])
+    assert manifest["planned_groups"] == manifest["finished_groups"] == 1
+    for item in manifest["files"]:
+        path = runtime.artifact_path(status["session_id"], item["path"])
+        assert hashlib.sha256(path.read_bytes()).hexdigest() == item["sha256"]
+
+
 def test_ladder_session_runs_fully_offline_and_seals_manifest(tmp_path: Path) -> None:
     evidence_root = tmp_path / "observer-captures"
     evidence_root.mkdir()
@@ -557,6 +690,8 @@ def test_ladder_session_runs_fully_offline_and_seals_manifest(tmp_path: Path) ->
     assert status["selected_update_rate_hz"] == 500
     assert plant.active_session is None
     assert plant.rate == 100
+    assert plant.caps == {1: 15.0, 2: 15.0}
+    assert all(plant.axes[str(axis)]["f5_speed_command_scale"] == 0.97 for axis in (1, 2))
     assert plant.can_enabled == {1: False, 2: False}
     assert sum(enabled is False for _, enabled in plant.can_enable_changes) == 2 * 18
     assert sum(enabled is True for _, enabled in plant.can_enable_changes) == 2 * 18
@@ -826,6 +961,26 @@ def test_resume_does_not_reuse_motion_data_from_a_different_f5_speed_scale(tmp_p
     )
 
     with pytest.raises(SweepRuntimeError, match="no contiguous checksummed group"):
+        runtime._load_resumable_prefix(source_session_id)
+
+
+def test_cap_screening_archive_cannot_resume_as_full_speed_ladder(tmp_path: Path) -> None:
+    evidence_root = tmp_path / "observer-captures"
+    evidence_root.mkdir()
+    archive_root = tmp_path / "experiments"
+    archive_root.mkdir()
+    runtime = _FakeMotionPlant(evidence_root).runtime(archive_root)
+    source_session_id = str(uuid.uuid4())
+    _make_resumable_source(
+        runtime,
+        archive_root,
+        session_id=source_session_id,
+        qualification_session_id=str(uuid.uuid4()),
+        seed=20261003,
+        experiment_mode="cap_screening",
+    )
+
+    with pytest.raises(SweepRuntimeError, match="cannot be resumed as a full speed ladder"):
         runtime._load_resumable_prefix(source_session_id)
 
 

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import math
+
 import pytest
 
 from gimbalctl.motion_runtime import (
@@ -270,10 +272,56 @@ def test_encoder_trace_returns_settling_readbacks_with_sequences() -> None:
         )
 
     trace = runtime.encoder_trace_snapshot(1, limit=2)
-    assert trace["sample_source"] == "SERVO42D 0x31 encoder and 0x32 speed settling readback"
+    assert trace["sample_source"] == "SERVO42D 0x31 trajectory/settle encoder readback"
     assert trace["latest_sequence"] == 3
     assert [sample["sequence"] for sample in trace["samples"]] == [1, 2]
     assert trace["samples"][0]["tracking_error_degrees"] == pytest.approx(0.0)
+
+
+def test_motion_encoder_trace_derives_continuous_velocity_and_preserves_errors() -> None:
+    runtime = PlannedMotionRuntime()
+    runtime.capture_reference(
+        1,
+        coordinate_counts=0,
+        speed_rpm=0,
+        minimum_angle_deg=-30,
+        maximum_angle_deg=30,
+        now=0.0,
+    )
+    runtime.set_target(1, 10.0, now=0.0)
+    runtime.step(0.01, now=0.01)
+    first = runtime.record_motion_encoder_readback(
+        1,
+        coordinate_counts=0,
+        now=0.02,
+    )
+    counts_per_degree = runtime._axes[1].profile.position_counts_per_platform_degree
+    runtime.step(0.01, now=0.03)
+    runtime.record_motion_encoder_readback(
+        1,
+        coordinate_counts=round(counts_per_degree * 0.3),
+        now=0.03,
+    )
+    runtime.record_motion_encoder_readback_error(
+        1,
+        error="CanTimeout: no encoder response",
+        now=0.04,
+    )
+
+    trace = runtime.encoder_trace_snapshot(1)
+    assert first["encoder_feedback_sequence"] == 1
+    assert trace["latest_sequence"] == 3
+    assert trace["samples"][1]["sample_kind"] == "motion_encoder"
+    assert trace["samples"][1]["encoder_velocity_degrees_per_second"] == pytest.approx(
+        30.0,
+        abs=0.05,
+    )
+    assert trace["samples"][1]["encoder_velocity_radians_per_second"] == pytest.approx(
+        30.0 * math.pi / 180.0,
+        abs=1e-3,
+    )
+    assert trace["samples"][1]["velocity_error_degrees_per_second"] is not None
+    assert trace["samples"][2]["status"] == "read_error"
 
 
 def test_capture_uses_axis_specific_scales_and_bounded_relative_limits() -> None:
