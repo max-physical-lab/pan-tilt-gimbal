@@ -99,7 +99,11 @@ def motion_speed_ladder_f5_command_scale(
     if calibrated_field < 1:
         return EXPERIMENT_F5_SPEED_COMMAND_SCALE
     return calibrated_field / nominal_field
-UPDATE_RATE_CANDIDATES_HZ = (100, 200, 500, 750, 1000)
+# Keep qualification within the research plan's 100/200/500 Hz envelope.
+# The earlier 750/1000 Hz qualification picked 1000 despite timing misses, and
+# the 1000 Hz dual-axis run lost CAN readbacks almost immediately.
+UPDATE_RATE_CANDIDATES_HZ = (100, 200, 500)
+MAX_CONSECUTIVE_DRIVE_SPEED_READBACK_ERRORS = 5
 SINGLE_POINT_TARGET_COUNT = 10
 CONTINUOUS_WAYPOINT_COUNT = 12
 MIN_FREE_BYTES = 1_073_741_824
@@ -2354,6 +2358,7 @@ class MotionSpeedLadderRuntime:
         next_health_check = 0.0
         next_trace_collection = 0.0
         expected_axes = tuple(axes)
+        drive_speed_readback_error_streaks = {axis: 0 for axis in expected_axes}
         stationary_residual_counts = {axis: 0 for axis in expected_axes}
         last_feedback_sequence: dict[int, int] = {}
         settling_since: dict[int, float] = {}
@@ -2374,6 +2379,11 @@ class MotionSpeedLadderRuntime:
                     "",
                     wall_origin,
                     monotonic_origin,
+                )
+                self._enforce_drive_speed_readback_health(
+                    speed_samples,
+                    expected_axes,
+                    drive_speed_readback_error_streaks,
                 )
                 self._enforce_measured_speed_caps(
                     speed_samples,
@@ -2555,6 +2565,11 @@ class MotionSpeedLadderRuntime:
                     wall_origin,
                     monotonic_origin,
                 )
+                self._enforce_drive_speed_readback_health(
+                    final_speed_samples,
+                    expected_axes,
+                    drive_speed_readback_error_streaks,
+                )
                 self._enforce_measured_speed_caps(
                     final_speed_samples,
                     expected_axes,
@@ -2621,6 +2636,71 @@ class MotionSpeedLadderRuntime:
                     if cursor >= int(result.get("latest_sequence", cursor)) or not samples:
                         break
         return collected_speed_samples
+
+    @staticmethod
+    def _advance_drive_speed_readback_error_streaks(
+        samples: list[dict[str, Any]],
+        expected_axes: Iterable[int],
+        streaks: dict[int, int],
+    ) -> dict[str, Any] | None:
+        expected = set(expected_axes)
+        for sample in samples:
+            axis = sample.get("axis")
+            if axis not in expected:
+                continue
+            status = sample.get("status")
+            if status == "read_error":
+                streaks[axis] = streaks.get(axis, 0) + 1
+            elif status == "ok":
+                streaks[axis] = 0
+            else:
+                continue
+            if streaks[axis] >= MAX_CONSECUTIVE_DRIVE_SPEED_READBACK_ERRORS:
+                return {
+                    "axis": axis,
+                    "consecutive_errors": streaks[axis],
+                    "threshold": MAX_CONSECUTIVE_DRIVE_SPEED_READBACK_ERRORS,
+                    "sequence": sample.get("sequence"),
+                    "timestamp_utc": sample.get("timestamp_utc"),
+                    "error": sample.get("error"),
+                }
+        return None
+
+    def _enforce_drive_speed_readback_health(
+        self,
+        samples: list[dict[str, Any]],
+        expected_axes: Iterable[int],
+        streaks: dict[int, int],
+    ) -> None:
+        failure = self._advance_drive_speed_readback_error_streaks(
+            samples,
+            expected_axes,
+            streaks,
+        )
+        if failure is None:
+            return
+        self._append_event("drive_speed_readback_loss_detected", failure)
+        try:
+            emergency = self.emergency_stop(self._session_id or "")
+        except Exception as exc:  # noqa: BLE001
+            emergency = {
+                "all_axes_stopped": False,
+                "error": f"{type(exc).__name__}: {exc}",
+            }
+        stop_confirmed = emergency.get("all_axes_stopped") is True
+        self._append_event("drive_speed_readback_loss_emergency_stop", {
+            **failure,
+            "emergency_stop": emergency,
+            "stop_confirmed": stop_confirmed,
+        })
+        if not stop_confirmed:
+            with self._lock:
+                self._control_owner_retained = True
+        raise SweepRuntimeError(
+            "drive speed readback failed "
+            f"{failure['consecutive_errors']} consecutive times on axis {failure['axis']}; "
+            f"immediate emergency stop confirmed={stop_confirmed}"
+        )
 
     def _enforce_measured_speed_caps(
         self,
