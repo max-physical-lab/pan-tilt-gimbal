@@ -28,6 +28,7 @@ RATE_MAX_LATE_INTERVAL_FRACTION = 0.01
 STUDY_SPEED_CEILING_DPS = 960.0
 TIME_SHRINK_FACTOR = 0.8
 MAX_DURATION_CANDIDATES = 10
+MAX_DURATION_CONFIRMATION_FALLBACKS = 1
 MAX_TRACE_SAMPLES = 8192
 MIN_FREE_BYTES = 512 * 1024 * 1024
 
@@ -216,7 +217,11 @@ class MotionDurationStudyRuntime:
             self._current_group = None
             self._last_group = None
             self._groups_done = 0
-            self._groups_planned = len(rate_candidates) * 3 + MAX_DURATION_CANDIDATES + 3
+            self._groups_planned = (
+                len(rate_candidates) * 3
+                + MAX_DURATION_CANDIDATES
+                + 3 * (1 + MAX_DURATION_CONFIRMATION_FALLBACKS)
+            )
             self._error = None
             self._selected_rate_hz = None
             self._cancel = threading.Event()
@@ -419,6 +424,7 @@ class MotionDurationStudyRuntime:
                 raise MotionDurationStudyError("no update rate completed safely")
 
             stable_duration = baseline_duration if duration_start_seconds is None else duration_start_seconds
+            initial_stable_duration = stable_duration
             first_failed_duration: float | None = None
             duration_search: list[dict[str, Any]] = []
             candidate = stable_duration * TIME_SHRINK_FACTOR
@@ -479,22 +485,46 @@ class MotionDurationStudyRuntime:
                 self._append_event("duration_search_limit_reached", {
                     "last_accepted_requested_duration_seconds": stable_duration,
                 })
-            selected_duration = stable_duration
+            confirmation_candidates = [stable_duration]
+            slower_accepted = {
+                float(item["requested_duration_seconds"])
+                for item in duration_search
+                if item["accepted"]
+                and float(item["requested_duration_seconds"]) > stable_duration
+            }
+            if initial_stable_duration > stable_duration:
+                slower_accepted.add(initial_stable_duration)
+            confirmation_candidates.extend(
+                sorted(slower_accepted, reverse=True)[:MAX_DURATION_CONFIRMATION_FALLBACKS]
+            )
             final_results = []
-            for repetition in range(1, 4):
-                self._check_cancelled()
-                result = self._run_group(
-                    session_id,
-                    route,
-                    update_rate_hz=self._selected_rate_hz,
-                    duration_seconds=selected_duration,
-                    phase="confirmation",
-                    repetition=repetition,
-                )
-                final_results.append(result)
-                self._record_group(result)
+            selected_duration = stable_duration
+            for candidate_index, confirmation_duration in enumerate(confirmation_candidates):
+                final_results = []
+                for repetition in range(1, 4):
+                    self._check_cancelled()
+                    result = self._run_group(
+                        session_id,
+                        route,
+                        update_rate_hz=self._selected_rate_hz,
+                        duration_seconds=confirmation_duration,
+                        phase="confirmation",
+                        repetition=repetition + candidate_index * 3,
+                    )
+                    final_results.append(result)
+                    self._record_group(result)
+                if all(item["accepted"] for item in final_results):
+                    selected_duration = confirmation_duration
+                    break
+                self._append_event("duration_confirmation_failed", {
+                    "requested_duration_seconds": confirmation_duration,
+                    "fallback_available": candidate_index + 1 < len(confirmation_candidates),
+                    "reasons": [item.get("reason") for item in final_results],
+                })
             if not all(item["accepted"] for item in final_results):
-                raise MotionDurationStudyError("the selected fastest duration did not pass all three confirmation runs")
+                raise MotionDurationStudyError(
+                    "the fastest candidate and one slower fallback did not pass all three confirmation runs"
+                )
             confirmed_settle_times = [
                 float(move["elapsed_to_encoder_settle_seconds"])
                 for group in final_results
