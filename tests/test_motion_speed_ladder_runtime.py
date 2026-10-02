@@ -1258,12 +1258,12 @@ def test_rate_verdict_separates_timing_quality_from_safety_data() -> None:
     over_cap = MotionSpeedLadderRuntime._rate_verdict(over_cap_group, 200)
     assert over_cap["passed"] is False
     assert over_cap["safety_data_passed"] is True
-    assert over_cap["operational_safety_passed"] is True
+    assert over_cap["operational_safety_passed"] is False
     assert over_cap["cap_attainment_passed"] is False
     assert over_cap["checks_by_axis"][0]["drive_readback_within_cap_plus_1_dps"] is False
 
 
-def test_cap_overshoot_under_next_rung_envelope_is_recorded_but_not_passed(
+def test_cap_overshoot_above_current_rung_envelope_stops_before_next_rung(
     tmp_path: Path,
 ) -> None:
     evidence_root = tmp_path / "observer-captures"
@@ -1286,25 +1286,29 @@ def test_cap_overshoot_under_next_rung_envelope_is_recorded_but_not_passed(
         "group_id": "axis-2-15dps",
         "axis": 2,
         "velocity_cap_dps": 15.0,
-        "live_safety_cap_dps": 31.0,
+        "live_safety_cap_dps": 16.0,
         "metrics": {"axes": {"2": axis_metrics}},
     }
     group["rate_verdict"] = MotionSpeedLadderRuntime._rate_verdict(group, 100)
     emitted: list[tuple[str, dict]] = []
     runtime._append_event = lambda name, details: emitted.append((name, details))  # type: ignore[method-assign]
 
-    runtime._record_group_gate_outcome(
-        group,
-        phase="speed_cap_ladder",
-        has_following_group=True,
-    )
+    with pytest.raises(SweepRuntimeError, match="safety/data-integrity gate failed"):
+        runtime._record_group_gate_outcome(
+            group,
+            phase="speed_cap_ladder",
+            has_following_group=True,
+        )
 
     assert group["rate_verdict"]["cap_attainment_passed"] is False
     assert group["rate_verdict"]["passed"] is False
-    assert group["rate_verdict"]["operational_safety_passed"] is True
+    assert group["rate_verdict"]["operational_safety_passed"] is False
     assert any(
-        name == "velocity_cap_exceeded_within_safety_envelope"
-        and details["continued_to_next_group"] is True
+        name == "safety_data_gate_failed"
+        and any(
+            "drive_readback_within_live_safety_envelope" in failed_check
+            for failed_check in details["failed_checks"]
+        )
         for name, details in emitted
     )
 
@@ -1688,17 +1692,24 @@ def test_live_speed_guard_applies_ladder_readback_margin_only_once(tmp_path: Pat
             safety_velocity_caps_by_axis={2: base_cap},
         )
 
-    # A 15-degree rung can safely record a 16.5-degree peak as a cap miss;
-    # it is far below the same 31-degree operational boundary.
+    # A 15-degree rung has a 16 dps inclusive readback boundary. Tilt's
+    # 16.5 dps (11 RPM at 4:1) reading must stop the run immediately.
     low_cap_base = runtime._readback_guard_base_cap_dps({
         "velocity_cap_dps": 15.0,
-        "live_safety_cap_dps": 31.0,
+        "live_safety_cap_dps": 16.0,
     })
+    assert low_cap_base == 15.0
     runtime._enforce_measured_speed_caps(
-        [{"axis": 2, "velocity_degrees_per_second": 16.5}],
+        [{"axis": 2, "velocity_degrees_per_second": 16.0}],
         (2,),
         safety_velocity_caps_by_axis={2: low_cap_base},
     )
+    with pytest.raises(SweepRuntimeError, match="16.500 > 16.000"):
+        runtime._enforce_measured_speed_caps(
+            [{"axis": 2, "velocity_degrees_per_second": 16.5}],
+            (2,),
+            safety_velocity_caps_by_axis={2: low_cap_base},
+        )
 
 
 def test_group_metrics_separate_speed_read_errors_from_valid_samples(tmp_path: Path) -> None:

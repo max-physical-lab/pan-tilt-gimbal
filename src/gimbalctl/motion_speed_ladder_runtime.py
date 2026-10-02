@@ -1386,9 +1386,12 @@ class MotionSpeedLadderRuntime:
                         "axis": axis,
                         "velocity_cap_dps": cap,
                         "planner_velocity_cap_dps": planner_cap,
-                        "live_safety_cap_dps": max(
-                            float(cap), MINIMUM_LIVE_SAFETY_CAP_DPS
-                        ) + VELOCITY_CAP_READBACK_TOLERANCE_DPS,
+                        # Each rung is also the live speed ceiling. Do not
+                        # borrow headroom from a later, faster ladder rung:
+                        # e.g. 16.5 dps is an overspeed at the 15 dps rung.
+                        "live_safety_cap_dps": (
+                            float(cap) + VELOCITY_CAP_READBACK_TOLERANCE_DPS
+                        ),
                         "preflight_canary": {
                             "enabled": bool(canary_moves),
                             "profile": CAP_CANARY_PROFILE if canary_moves else None,
@@ -3204,8 +3207,7 @@ class MotionSpeedLadderRuntime:
             live_safety_cap = group.get("live_safety_cap_dps")
             if live_safety_cap is None and velocity_cap is not None:
                 live_safety_cap = (
-                    max(float(velocity_cap), MINIMUM_LIVE_SAFETY_CAP_DPS)
-                    + VELOCITY_CAP_READBACK_TOLERANCE_DPS
+                    float(velocity_cap) + VELOCITY_CAP_READBACK_TOLERANCE_DPS
                 )
             checks.append({
                 "axis": axis,
