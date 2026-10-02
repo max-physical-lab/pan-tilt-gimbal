@@ -1369,11 +1369,17 @@ class MotionSpeedLadderRuntime:
                 for target in values:
                     moves.extend((("target", axis, target), ("target", axis, 0.0)))
                 moves.append(("waypoints", axis, plans[axis]["waypoints"]))
+                move_stages = (
+                    ["preflight_canary"] * len(canary_moves)
+                    + ["random_target"] * (2 * len(values))
+                    + ["continuous_waypoints"]
+                )
                 group = self._run_group(
                     group_id=group_id,
                     label=f"{'Pan' if axis == 1 else 'Tilt'} at {cap} degrees/second cap",
                     run_dir=session_dir / "groups" / group_id,
                     moves=moves,
+                    move_stages=move_stages,
                     rate_hz=selected_rate,
                     extra={
                         "stage": "speed_cap_ladder",
@@ -2169,11 +2175,14 @@ class MotionSpeedLadderRuntime:
         label: str,
         run_dir: Path,
         moves: list[tuple[str, int, Any]],
+        move_stages: list[str] | None = None,
         rate_hz: int,
         extra: dict[str, Any],
     ) -> dict[str, Any]:
         if self._cancel.is_set():
             raise _Cancelled()
+        if move_stages is not None and len(move_stages) != len(moves):
+            raise ValueError("move stage count must match the move count")
         run_dir.mkdir(mode=0o700, parents=True, exist_ok=False)
         with self._lock:
             self._current = {"group_id": group_id, "label": label, "state": "running", **extra}
@@ -2244,6 +2253,8 @@ class MotionSpeedLadderRuntime:
                     "planned_duration_seconds": planned_duration_seconds,
                     "settle_timeout_seconds": settle_timeout_seconds,
                 }
+                if move_stages is not None:
+                    move_row["move_stage"] = move_stages[index - 1]
                 command_sink.write({"record_type": "move_started", "group_id": group_id, **move_row})
                 readback_guard_base_cap_dps = self._readback_guard_base_cap_dps(extra)
                 self._wait_for_settled(
@@ -2324,7 +2335,13 @@ class MotionSpeedLadderRuntime:
                 finally:
                     with self._lock:
                         self._active_capture = None
-        metrics = self._group_metrics(run_dir, rate_hz, extra, counter_baseline)
+        metrics = self._group_metrics(
+            run_dir,
+            rate_hz,
+            extra,
+            counter_baseline,
+            move_results=move_results,
+        )
         return {
             "group_id": group_id,
             "label": label,
@@ -2846,6 +2863,8 @@ class MotionSpeedLadderRuntime:
         requested_rate_hz: int,
         extra: dict[str, Any],
         counter_baseline: dict[str, dict[str, Any]],
+        *,
+        move_results: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         command_rows = _read_jsonl_objects(run_dir / "commands.jsonl")
         speed_rows = _read_jsonl_objects(run_dir / "drive-speed-readbacks.jsonl")
@@ -2915,6 +2934,71 @@ class MotionSpeedLadderRuntime:
                 for row in axis_commands
                 if row.get("planned_jerk_degrees_per_second_cubed") is not None
             ]
+            planned_peak_by_move: dict[int, float] = {}
+            for row in axis_commands:
+                move_index = row.get("move_index")
+                velocity = row.get("velocity_degrees_per_second")
+                if (
+                    isinstance(move_index, int)
+                    and not isinstance(move_index, bool)
+                    and isinstance(velocity, (int, float))
+                    and not isinstance(velocity, bool)
+                    and math.isfinite(float(velocity))
+                ):
+                    planned_peak_by_move[move_index] = max(
+                        planned_peak_by_move.get(move_index, 0.0),
+                        abs(float(velocity)),
+                    )
+            drive_peak_by_move: dict[int, float] = {}
+            for row in axis_speeds:
+                move_index = row.get("move_index")
+                velocity = row.get("velocity_degrees_per_second")
+                if (
+                    isinstance(move_index, int)
+                    and not isinstance(move_index, bool)
+                    and isinstance(velocity, (int, float))
+                    and not isinstance(velocity, bool)
+                    and math.isfinite(float(velocity))
+                ):
+                    drive_peak_by_move[move_index] = max(
+                        drive_peak_by_move.get(move_index, 0.0),
+                        abs(float(velocity)),
+                    )
+            move_stage_by_index = {
+                move.get("move_index"): move.get("move_stage")
+                for move in move_results or []
+                if isinstance(move.get("move_index"), int)
+                and not isinstance(move.get("move_index"), bool)
+                and isinstance(move.get("move_stage"), str)
+            }
+            velocity_cap = extra.get("velocity_cap_dps")
+            cap_move_checks = []
+            if move_stage_by_index and isinstance(velocity_cap, (int, float)):
+                for move_index in sorted(move_stage_by_index):
+                    planned_peak = planned_peak_by_move.get(move_index)
+                    drive_peak = drive_peak_by_move.get(move_index)
+                    move_stage = move_stage_by_index[move_index]
+                    planned_cap_reached = (
+                        planned_peak is not None
+                        and planned_peak >= float(velocity_cap) - 1e-3
+                    )
+                    attainment_required = planned_cap_reached
+                    within_cap_band = (
+                        drive_peak is not None
+                        and abs(drive_peak - float(velocity_cap))
+                        <= VELOCITY_CAP_READBACK_TOLERANCE_DPS
+                    )
+                    cap_move_checks.append({
+                        "move_index": move_index,
+                        "move_stage": move_stage,
+                        "planned_peak_velocity_dps": planned_peak,
+                        "planned_velocity_cap_reached": planned_cap_reached,
+                        "drive_readback_peak_velocity_dps": drive_peak,
+                        "attainment_required": attainment_required,
+                        "attainment_passed": (
+                            within_cap_band if attainment_required else None
+                        ),
+                    })
             baseline = counter_baseline[str(axis)]
             due_delta = max(0, int(state.get("due_tick_count", 0)) - int(baseline.get("due_tick_count", 0)))
             writes_delta = max(
@@ -2947,6 +3031,7 @@ class MotionSpeedLadderRuntime:
                 "measured_update_rate_hz": self._rate_hz(axis_commands),
                 "update_interval_ms": _distribution(axis_intervals),
                 "planned_peak_velocity_dps": max(planned_peaks, default=0.0),
+                "velocity_cap_move_checks": cap_move_checks,
                 "planned_peak_acceleration_dps2": max(planned_accelerations, default=0.0),
                 "planned_peak_jerk_dps3": max(planned_jerks, default=0.0),
                 "velocity_cap_dps": extra.get("velocity_cap_dps"),
@@ -2994,15 +3079,21 @@ class MotionSpeedLadderRuntime:
                 ),
                 "velocity_cap_reached": (
                     None
-                    if extra.get("velocity_cap_dps") is None
+                    if velocity_cap is None
                     else (
-                        abs(
-                            max(velocities, default=0.0)
-                            - float(extra["velocity_cap_dps"])
+                        bool([check for check in cap_move_checks if check["attainment_required"]])
+                        and all(
+                            check["attainment_passed"] is True
+                            for check in cap_move_checks
+                            if check["attainment_required"]
                         )
-                        <= VELOCITY_CAP_READBACK_TOLERANCE_DPS
-                        if velocities
-                        else None
+                        if move_stage_by_index
+                        else (
+                            abs(max(velocities, default=0.0) - float(velocity_cap))
+                            <= VELOCITY_CAP_READBACK_TOLERANCE_DPS
+                            if velocities
+                            else None
+                        )
                     )
                 ),
                 "drive_readback_peak_velocity_dps": max(velocities, default=0.0),
@@ -3071,6 +3162,37 @@ class MotionSpeedLadderRuntime:
             measured = data["measured_update_rate_hz"]
             velocity_cap = group.get("velocity_cap_dps")
             drive_peak = data.get("drive_readback_peak_velocity_dps")
+            move_cap_checks = data.get("velocity_cap_move_checks")
+            required_move_checks = (
+                [
+                    move_check
+                    for move_check in move_cap_checks
+                    if isinstance(move_check, dict)
+                    and move_check.get("attainment_required") is True
+                ]
+                if isinstance(move_cap_checks, list)
+                else []
+            )
+            has_move_scoped_cap_evidence = isinstance(move_cap_checks, list)
+            cap_attainment_for_axis = (
+                True
+                if velocity_cap is None
+                else (
+                    bool(required_move_checks)
+                    and all(
+                        move_check.get("attainment_passed") is True
+                        for move_check in required_move_checks
+                    )
+                    if has_move_scoped_cap_evidence
+                    else (
+                        isinstance(drive_peak, (int, float))
+                        and not isinstance(drive_peak, bool)
+                        and math.isfinite(float(drive_peak))
+                        and abs(float(drive_peak) - float(velocity_cap))
+                        <= VELOCITY_CAP_READBACK_TOLERANCE_DPS
+                    )
+                )
+            )
             endpoint_error = data.get("encoder_endpoint_error_degrees")
             endpoint_data_complete = (
                 data.get("encoder_endpoint_coverage_complete") is True
@@ -3087,17 +3209,9 @@ class MotionSpeedLadderRuntime:
                 )
             checks.append({
                 "axis": axis,
-                "drive_peak_within_1_dps_of_velocity_cap": (
-                    True
-                    if velocity_cap is None
-                    else (
-                        isinstance(drive_peak, (int, float))
-                        and not isinstance(drive_peak, bool)
-                        and math.isfinite(float(drive_peak))
-                        and abs(float(drive_peak) - float(velocity_cap))
-                        <= VELOCITY_CAP_READBACK_TOLERANCE_DPS
-                    )
-                ),
+                "drive_peak_within_1_dps_of_velocity_cap": cap_attainment_for_axis,
+                "cap_attainment_trials": required_move_checks,
+                "cap_attainment_trial_count": len(required_move_checks),
                 "rate_at_least_90_percent": measured is not None and measured >= 0.9 * rate_hz,
                 "p95_interval_within_1_5_periods": distribution.get("p95") is not None and distribution["p95"] <= 1.5 * period_ms,
                 "command_loss_at_most_5_percent": data["command_loss_ratio"] is not None and data["command_loss_ratio"] <= 0.05,
@@ -3247,6 +3361,12 @@ class MotionSpeedLadderRuntime:
                     "measured_peak_dps": group.get("metrics", {}).get("axes", {}).get(
                         str(check.get("axis")), {}
                     ).get("drive_readback_peak_velocity_dps"),
+                    "failed_trials": [
+                        move_check
+                        for move_check in check.get("cap_attainment_trials", [])
+                        if isinstance(move_check, dict)
+                        and move_check.get("attainment_passed") is not True
+                    ],
                 }
                 for check in verdict.get("checks_by_axis", [])
                 if isinstance(check, dict)
@@ -3254,11 +3374,25 @@ class MotionSpeedLadderRuntime:
             ]
             over_cap_misses = [
                 item for item in misses
-                if isinstance(item.get("measured_peak_dps"), (int, float))
-                and isinstance(group.get("velocity_cap_dps"), (int, float))
-                and float(item["measured_peak_dps"])
-                > float(group["velocity_cap_dps"])
-                + VELOCITY_CAP_READBACK_TOLERANCE_DPS
+                if (
+                    any(
+                        isinstance(move_check.get("drive_readback_peak_velocity_dps"), (int, float))
+                        and isinstance(group.get("velocity_cap_dps"), (int, float))
+                        and float(move_check["drive_readback_peak_velocity_dps"])
+                        > float(group["velocity_cap_dps"])
+                        + VELOCITY_CAP_READBACK_TOLERANCE_DPS
+                        for move_check in item.get("failed_trials", [])
+                        if isinstance(move_check, dict)
+                    )
+                    or (
+                        not item.get("failed_trials")
+                        and isinstance(item.get("measured_peak_dps"), (int, float))
+                        and isinstance(group.get("velocity_cap_dps"), (int, float))
+                        and float(item["measured_peak_dps"])
+                        > float(group["velocity_cap_dps"])
+                        + VELOCITY_CAP_READBACK_TOLERANCE_DPS
+                    )
+                )
             ]
             self._append_event(
                 "velocity_cap_exceeded_within_safety_envelope"

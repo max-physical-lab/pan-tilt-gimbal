@@ -914,6 +914,79 @@ def test_group_cap_reached_metric_uses_drive_readback_not_planned_velocity(tmp_p
     assert metrics["velocity_cap_reached"] is False
 
 
+def test_group_metrics_scopes_cap_attainment_to_each_motion_stage(tmp_path: Path) -> None:
+    evidence_root = tmp_path / "observer-captures"
+    evidence_root.mkdir()
+    runtime = _FakeMotionPlant(evidence_root).runtime(tmp_path / "experiments")
+    group_dir = tmp_path / "group"
+    group_dir.mkdir()
+    (group_dir / "commands.jsonl").write_text(
+        '{"axis":1,"sequence":1,"move_index":1,"monotonic":10.0,"velocity_degrees_per_second":30.0}\n'
+        '{"axis":1,"sequence":2,"move_index":2,"monotonic":10.1,"velocity_degrees_per_second":30.0}\n'
+        '{"axis":1,"sequence":3,"move_index":3,"monotonic":10.2,"velocity_degrees_per_second":6.7}\n',
+        encoding="utf-8",
+    )
+    (group_dir / "drive-speed-readbacks.jsonl").write_text(
+        '{"axis":1,"status":"ok","move_index":1,"velocity_degrees_per_second":30.0}\n'
+        '{"axis":1,"status":"ok","move_index":2,"velocity_degrees_per_second":27.0}\n'
+        '{"axis":1,"status":"ok","move_index":3,"velocity_degrees_per_second":7.0}\n',
+        encoding="utf-8",
+    )
+    (group_dir / "encoder-readbacks.jsonl").write_text("", encoding="utf-8")
+    zero_baseline = {
+        key: 0
+        for key in (
+            "due_tick_count", "successful_f5_write_count", "missed_deadline_count",
+            "f5_write_error_count", "busy_tick_count",
+        )
+    }
+    move_results = [
+        {"move_index": 1, "move_stage": "preflight_canary"},
+        {"move_index": 2, "move_stage": "random_target"},
+        {"move_index": 3, "move_stage": "continuous_waypoints"},
+    ]
+
+    metrics = runtime._group_metrics(
+        group_dir,
+        100,
+        {"velocity_cap_dps": 30},
+        {"1": zero_baseline, "2": zero_baseline},
+        move_results=move_results,
+    )["axes"]["1"]
+
+    assert metrics["drive_readback_peak_velocity_dps"] == 30.0
+    assert metrics["velocity_cap_reached"] is False
+    assert metrics["velocity_cap_move_checks"] == [
+        {
+            "move_index": 1,
+            "move_stage": "preflight_canary",
+            "planned_peak_velocity_dps": 30.0,
+            "planned_velocity_cap_reached": True,
+            "drive_readback_peak_velocity_dps": 30.0,
+            "attainment_required": True,
+            "attainment_passed": True,
+        },
+        {
+            "move_index": 2,
+            "move_stage": "random_target",
+            "planned_peak_velocity_dps": 30.0,
+            "planned_velocity_cap_reached": True,
+            "drive_readback_peak_velocity_dps": 27.0,
+            "attainment_required": True,
+            "attainment_passed": False,
+        },
+        {
+            "move_index": 3,
+            "move_stage": "continuous_waypoints",
+            "planned_peak_velocity_dps": 6.7,
+            "planned_velocity_cap_reached": False,
+            "drive_readback_peak_velocity_dps": 7.0,
+            "attainment_required": False,
+            "attainment_passed": None,
+        },
+    ]
+
+
 @pytest.mark.parametrize(
     ("stop_confirmed", "owner_retained"),
     [(True, False), (False, True)],
@@ -1080,6 +1153,47 @@ def test_rate_verdict_separates_timing_quality_from_safety_data() -> None:
     }, 100)
     assert cap_30_near_target["cap_attainment_passed"] is True
     assert cap_30_near_target["passed"] is True
+
+    # A full-range canary must not hide a miss in a primary random-target move.
+    canary_pass_random_target_miss = MotionSpeedLadderRuntime._rate_verdict({
+        "axis": 1,
+        "velocity_cap_dps": 30.0,
+        "metrics": {"axes": {"1": {
+            **cap_miss_axis_metrics,
+            "drive_readback_peak_velocity_dps": 30.0,
+            "velocity_cap_move_checks": [
+                {
+                    "move_index": 1,
+                    "move_stage": "preflight_canary",
+                    "planned_peak_velocity_dps": 30.0,
+                    "attainment_required": True,
+                    "drive_readback_peak_velocity_dps": 30.0,
+                    "attainment_passed": True,
+                },
+                {
+                    "move_index": 17,
+                    "move_stage": "random_target",
+                    "planned_peak_velocity_dps": 30.0,
+                    "attainment_required": True,
+                    "drive_readback_peak_velocity_dps": 27.0,
+                    "attainment_passed": False,
+                },
+                {
+                    "move_index": 24,
+                    "move_stage": "continuous_waypoints",
+                    "planned_peak_velocity_dps": 6.7,
+                    "attainment_required": False,
+                    "drive_readback_peak_velocity_dps": 7.0,
+                    "attainment_passed": None,
+                },
+            ],
+        }}},
+    }, 100)
+    assert canary_pass_random_target_miss["cap_attainment_passed"] is False
+    assert canary_pass_random_target_miss["passed"] is False
+    assert canary_pass_random_target_miss["checks_by_axis"][0]["cap_attainment_trials"][1][
+        "drive_readback_peak_velocity_dps"
+    ] == 27.0
 
     for measured_peak in (29.0, 30.0, 31.0):
         cap_30_boundary = MotionSpeedLadderRuntime._rate_verdict({
