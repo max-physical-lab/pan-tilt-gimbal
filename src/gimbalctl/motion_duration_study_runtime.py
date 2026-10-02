@@ -113,6 +113,16 @@ def _validate_duration_start(value: Any) -> float | None:
     return duration
 
 
+def _validate_max_duration_candidates(value: Any) -> int:
+    if value is None:
+        return MAX_DURATION_CANDIDATES
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError("max_duration_candidates must be an integer")
+    if not 1 <= value <= MAX_DURATION_CANDIDATES:
+        raise ValueError(f"max_duration_candidates must be between 1 and {MAX_DURATION_CANDIDATES}")
+    return value
+
+
 class MotionDurationStudyRuntime:
     """Qualify requested position rates, then shrink only path duration."""
 
@@ -196,10 +206,12 @@ class MotionDurationStudyRuntime:
         *,
         update_rate_candidates_hz: Any = None,
         duration_start_seconds: Any = None,
+        max_duration_candidates: Any = None,
     ) -> dict[str, Any]:
         route = _validate_route(waypoints)
         rate_candidates = _validate_rate_candidates(update_rate_candidates_hz)
         duration_start = _validate_duration_start(duration_start_seconds)
+        duration_candidate_count = _validate_max_duration_candidates(max_duration_candidates)
         with self._lock:
             if self._state in {"preflight", "running", "cancelling", "finalizing"} or self._owner_held:
                 raise MotionDurationStudyError("a motion-duration session is already active")
@@ -219,7 +231,7 @@ class MotionDurationStudyRuntime:
             self._groups_done = 0
             self._groups_planned = (
                 len(rate_candidates) * 3
-                + MAX_DURATION_CANDIDATES
+                + duration_candidate_count
                 + 3 * (1 + MAX_DURATION_CONFIRMATION_FALLBACKS)
             )
             self._error = None
@@ -236,7 +248,7 @@ class MotionDurationStudyRuntime:
                 "duration_start_seconds": duration_start,
                 "update_rate_repetitions": 3,
                 "duration_shrink_factor": TIME_SHRINK_FACTOR,
-                "max_duration_candidates": MAX_DURATION_CANDIDATES,
+                "max_duration_candidates": duration_candidate_count,
                 "endpoint_acceptance": {
                     "position_error_degrees_max": STABLE_ENDPOINT_ERROR_DEGREES,
                     "speed_degrees_per_second_max": STABLE_ENDPOINT_SPEED_DPS,
@@ -259,7 +271,7 @@ class MotionDurationStudyRuntime:
                 self._owner_held = True
                 self._thread = threading.Thread(
                     target=self._run_session,
-                    args=(session_id, route, rate_candidates, duration_start),
+                    args=(session_id, route, rate_candidates, duration_start, duration_candidate_count),
                     name="gimbal-motion-duration-study",
                     daemon=True,
                 )
@@ -362,6 +374,7 @@ class MotionDurationStudyRuntime:
         route: list[dict[int, float]],
         rate_candidates: tuple[int, ...],
         duration_start_seconds: float | None,
+        max_duration_candidates: int,
     ) -> None:
         outcome = "complete"
         try:
@@ -428,7 +441,7 @@ class MotionDurationStudyRuntime:
             first_failed_duration: float | None = None
             duration_search: list[dict[str, Any]] = []
             candidate = stable_duration * TIME_SHRINK_FACTOR
-            for index in range(MAX_DURATION_CANDIDATES):
+            for index in range(max_duration_candidates):
                 self._check_cancelled()
                 result = self._run_group(
                     session_id,
@@ -481,7 +494,7 @@ class MotionDurationStudyRuntime:
                     else:
                         upper = candidate
 
-            if first_failed_duration is None and index + 1 >= MAX_DURATION_CANDIDATES:
+            if first_failed_duration is None and index + 1 >= max_duration_candidates:
                 self._append_event("duration_search_limit_reached", {
                     "last_accepted_requested_duration_seconds": stable_duration,
                 })
