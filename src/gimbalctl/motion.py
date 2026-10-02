@@ -563,6 +563,8 @@ class CoordinatedWaypointPlanner:
         limits_by_axis: Mapping[int, AxisLimits],
         start_position_by_axis: Mapping[int, float],
         destinations: Sequence[Mapping[int, float]],
+        *,
+        requested_duration_seconds: float | None = None,
     ) -> None:
         if not limits_by_axis:
             raise ValueError("at least one axis limit is required")
@@ -642,7 +644,28 @@ class CoordinatedWaypointPlanner:
                 math.sqrt(peak_acceleration / limits.max_acceleration_dps2),
                 (peak_jerk / limits.max_jerk_dps3) ** (1.0 / 3.0),
             )
-        self.time_scale = required_scale * self.TIME_SCALE_MARGIN
+        self.minimum_duration_seconds = (
+            sum(self._base_durations) * required_scale * self.TIME_SCALE_MARGIN
+        )
+        if requested_duration_seconds is None:
+            self.duration_policy = "limits"
+            self.time_scale = required_scale * self.TIME_SCALE_MARGIN
+        else:
+            if (
+                isinstance(requested_duration_seconds, bool)
+                or not isinstance(requested_duration_seconds, (int, float))
+            ):
+                raise ValueError("requested_duration_seconds must be finite and positive")
+            try:
+                requested_duration_seconds = float(requested_duration_seconds)
+            except OverflowError as exc:
+                raise ValueError(
+                    "requested_duration_seconds must be finite and positive"
+                ) from exc
+            if not math.isfinite(requested_duration_seconds) or requested_duration_seconds <= 0.0:
+                raise ValueError("requested_duration_seconds must be finite and positive")
+            self.duration_policy = "requested"
+            self.time_scale = requested_duration_seconds / sum(self._base_durations)
         self.segment_durations = tuple(
             duration * self.time_scale for duration in self._base_durations
         )
@@ -780,6 +803,8 @@ class CoordinatedWaypointPlanner:
     def snapshot(self) -> dict[str, object]:
         return {
             "duration_seconds": self.duration_seconds,
+            "duration_policy": self.duration_policy,
+            "minimum_duration_seconds_from_configured_limits": self.minimum_duration_seconds,
             "time_scale": self.time_scale,
             "waypoint_count": len(self.points) - 1,
             "waypoints": [dict(point) for point in self.points[1:]],

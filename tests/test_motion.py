@@ -370,3 +370,47 @@ def test_coordinated_path_rejects_duplicate_or_out_of_range_waypoints() -> None:
         CoordinatedWaypointPlanner(axis_limits, {1: 0.0, 2: 0.0}, [{1: 0.0, 2: 0.0}])
     with pytest.raises(ValueError, match="soft limits"):
         CoordinatedWaypointPlanner(axis_limits, {1: 0.0, 2: 0.0}, [{1: 91.0, 2: 0.0}])
+
+
+def test_coordinated_path_can_keep_shape_and_use_requested_duration() -> None:
+    axis_limits = {
+        1: limits(max_velocity_dps=18.0, max_acceleration_dps2=24.0, max_jerk_dps3=96.0),
+        2: limits(
+            max_velocity_dps=28.0,
+            max_acceleration_dps2=32.0,
+            max_jerk_dps3=128.0,
+            minimum_angle_deg=-360.0,
+            maximum_angle_deg=360.0,
+        ),
+    }
+    route = [{1: 20.0, 2: 100.0}, {1: 10.0, 2: 200.0}, {1: 5.0, 2: 250.0}]
+    slower = CoordinatedWaypointPlanner(
+        axis_limits, {1: 0.0, 2: 0.0}, route, requested_duration_seconds=12.0
+    )
+    faster = CoordinatedWaypointPlanner(
+        axis_limits, {1: 0.0, 2: 0.0}, route, requested_duration_seconds=6.0
+    )
+
+    assert slower.duration_seconds == pytest.approx(12.0)
+    assert faster.duration_seconds == pytest.approx(6.0)
+    assert faster.duration_policy == "requested"
+    assert faster.minimum_duration_seconds > faster.duration_seconds
+    slow_sample = slower.sample(slower.duration_seconds * 0.37)
+    fast_sample = faster.sample(faster.duration_seconds * 0.37)
+    for axis in (1, 2):
+        assert fast_sample[axis][0] == pytest.approx(slow_sample[axis][0])
+        assert fast_sample[axis][1] == pytest.approx(slow_sample[axis][1] * 2.0)
+        assert fast_sample[axis][2] == pytest.approx(slow_sample[axis][2] * 4.0)
+        assert fast_sample[axis][3] == pytest.approx(slow_sample[axis][3] * 8.0)
+
+
+@pytest.mark.parametrize("duration", [0, -1, float("nan"), float("inf"), True, "1"])
+def test_coordinated_path_rejects_invalid_requested_duration(duration: object) -> None:
+    axis_limits = {1: limits(), 2: limits(minimum_angle_deg=-180.0, maximum_angle_deg=180.0)}
+    with pytest.raises(ValueError, match="requested_duration_seconds"):
+        CoordinatedWaypointPlanner(
+            axis_limits,
+            {1: 0.0, 2: 0.0},
+            [{1: 1.0, 2: 1.0}],
+            requested_duration_seconds=duration,  # type: ignore[arg-type]
+        )
