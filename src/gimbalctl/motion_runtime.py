@@ -46,6 +46,7 @@ SUPPORTED_POSITION_UPDATE_RATES_HZ = (
     2000,
     2250,
     2500,
+    2750,
 )
 POSITION_KEEPALIVE_SECONDS = 0.5
 # The drive's own speed ramp must respond quickly enough to track the Pi's
