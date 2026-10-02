@@ -29,7 +29,7 @@
 
 研究工具只提供 API，不放控制面板：
 
-- `POST /api/experiment/motion-duration-study`：以 `{"action":"start","waypoints":[{"pan_degrees":-10,"tilt_degrees":20}]}` 開始；`{"action":"cancel"}` 取消。
+- `POST /api/experiment/motion-duration-study`：以 `{"action":"start","waypoints":[{"pan_degrees":-10,"tilt_degrees":20}]}` 開始；可選 `update_rate_candidates_hz` 指定本 session 要跑的遞增刷新率子集（目前支援 100、200、500、750、1000 Hz），便於接續已完成的級距；省略時跑完整支援列表。`{"action":"cancel"}` 取消。
 - `GET /api/experiment/motion-duration-study/status`：查詢 session、階段和最近一組結果。
 - `GET /api/experiment/motion-duration-study/manifest?session_id=...`：讀取 session 封存清單。
 - `GET /api/experiment/motion-duration-study/artifact?session_id=...&path=...`：取得 manifest 列出的檔案。

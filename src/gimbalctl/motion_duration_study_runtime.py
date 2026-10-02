@@ -14,9 +14,10 @@ from typing import Any, Callable
 import uuid
 
 from .motion import AxisLimits, CoordinatedWaypointPlanner
+from .motion_runtime import SUPPORTED_POSITION_UPDATE_RATES_HZ
 
 
-UPDATE_RATE_CANDIDATES_HZ = (100, 200, 500)
+UPDATE_RATE_CANDIDATES_HZ = SUPPORTED_POSITION_UPDATE_RATES_HZ
 STABLE_ENDPOINT_ERROR_DEGREES = 0.35
 STABLE_ENDPOINT_SPEED_DPS = 0.25
 STABLE_ENDPOINT_SAMPLES = 3
@@ -77,8 +78,30 @@ def _validate_route(value: Any) -> list[dict[int, float]]:
     return points
 
 
+def _validate_rate_candidates(value: Any) -> tuple[int, ...]:
+    if value is None:
+        return tuple(UPDATE_RATE_CANDIDATES_HZ)
+    if (
+        not isinstance(value, list)
+        or not value
+        or len(value) > len(SUPPORTED_POSITION_UPDATE_RATES_HZ)
+    ):
+        raise ValueError("update_rate_candidates_hz must be a non-empty list of supported rates")
+    if any(
+        isinstance(rate, bool)
+        or not isinstance(rate, int)
+        or rate not in SUPPORTED_POSITION_UPDATE_RATES_HZ
+        for rate in value
+    ):
+        supported = ", ".join(str(rate) for rate in SUPPORTED_POSITION_UPDATE_RATES_HZ)
+        raise ValueError(f"update_rate_candidates_hz entries must be supported rates: {supported}")
+    if value != sorted(set(value)):
+        raise ValueError("update_rate_candidates_hz must be unique and strictly increasing")
+    return tuple(value)
+
+
 class MotionDurationStudyRuntime:
-    """Run identical paths at 100/200/500 Hz, then shrink only path duration."""
+    """Qualify requested position rates, then shrink only path duration."""
 
     def __init__(
         self,
@@ -154,8 +177,11 @@ class MotionDurationStudyRuntime:
                 "video_recording": False,
             }
 
-    def start(self, waypoints: Any) -> dict[str, Any]:
+    def start(
+        self, waypoints: Any, *, update_rate_candidates_hz: Any = None
+    ) -> dict[str, Any]:
         route = _validate_route(waypoints)
+        rate_candidates = _validate_rate_candidates(update_rate_candidates_hz)
         with self._lock:
             if self._state in {"preflight", "running", "cancelling", "finalizing"} or self._owner_held:
                 raise MotionDurationStudyError("a motion-duration session is already active")
@@ -173,7 +199,7 @@ class MotionDurationStudyRuntime:
             self._current_group = None
             self._last_group = None
             self._groups_done = 0
-            self._groups_planned = len(UPDATE_RATE_CANDIDATES_HZ) * 3 + MAX_DURATION_CANDIDATES + 3
+            self._groups_planned = len(rate_candidates) * 3 + MAX_DURATION_CANDIDATES + 3
             self._error = None
             self._selected_rate_hz = None
             self._cancel = threading.Event()
@@ -184,7 +210,7 @@ class MotionDurationStudyRuntime:
                 "created_at_monotonic": self._session_monotonic_anchor,
                 "mode": "update_rate_then_duration_compression",
                 "waypoints_relative_to_captured_encoder": route,
-                "update_rate_candidates_hz": UPDATE_RATE_CANDIDATES_HZ,
+                "update_rate_candidates_hz": rate_candidates,
                 "update_rate_repetitions": 3,
                 "duration_shrink_factor": TIME_SHRINK_FACTOR,
                 "max_duration_candidates": MAX_DURATION_CANDIDATES,
@@ -209,7 +235,7 @@ class MotionDurationStudyRuntime:
                 self._owner_held = True
                 self._thread = threading.Thread(
                     target=self._run_session,
-                    args=(session_id, route),
+                    args=(session_id, route, rate_candidates),
                     name="gimbal-motion-duration-study",
                     daemon=True,
                 )
@@ -306,7 +332,12 @@ class MotionDurationStudyRuntime:
                     **details,
                 })
 
-    def _run_session(self, session_id: str, route: list[dict[int, float]]) -> None:
+    def _run_session(
+        self,
+        session_id: str,
+        route: list[dict[int, float]],
+        rate_candidates: tuple[int, ...],
+    ) -> None:
         outcome = "complete"
         try:
             checked = self.preflight()
@@ -316,17 +347,17 @@ class MotionDurationStudyRuntime:
             self._set_state("running")
             self._append_event("preflight_passed", {})
 
-            self._set_update_rate(session_id, UPDATE_RATE_CANDIDATES_HZ[0])
+            self._set_update_rate(session_id, rate_candidates[0])
             baseline_duration = self._preview_baseline_duration(session_id, route)
             _json_write_new(self._session_dir / "plan.json", {
                 "waypoints_relative_to_captured_encoder": route,
                 "baseline_duration_seconds": baseline_duration,
                 "study_speed_ceiling_degrees_per_second": STUDY_SPEED_CEILING_DPS,
-                "update_rate_candidates_hz": UPDATE_RATE_CANDIDATES_HZ,
+                "update_rate_candidates_hz": rate_candidates,
                 "axis_reference_capture": self._reference_metadata,
             })
 
-            for rate in UPDATE_RATE_CANDIDATES_HZ:
+            for rate in rate_candidates:
                 self._check_cancelled()
                 rate_results = []
                 for repetition in range(1, 4):
