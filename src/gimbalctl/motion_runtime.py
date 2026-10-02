@@ -972,6 +972,8 @@ class PlannedMotionRuntime:
                 self._coordinated_path_axes = remaining or None
                 if not remaining:
                     self._coordinated_path_moving_axes = None
+                    self._waypoint_planner = None
+                    self._waypoint_elapsed_seconds = 0.0
             state.generation += 1
             state.planner = None
             state.reference_coordinate_counts = None
