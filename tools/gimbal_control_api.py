@@ -4662,10 +4662,15 @@ class Handler(BaseHTTPRequestHandler):
                                 raise ValueError(f"waypoint {index + 1} must contain pan_degrees and tilt_degrees")
                             route.append({1: point["pan_degrees"], 2: point["tilt_degrees"]})
                         rate_candidates = payload.get("update_rate_candidates_hz")
+                        duration_start = payload.get("duration_start_seconds")
                         try:
+                            start_options = {}
+                            if rate_candidates is not None:
+                                start_options["update_rate_candidates_hz"] = rate_candidates
+                            if duration_start is not None:
+                                start_options["duration_start_seconds"] = duration_start
                             result = self.state.motion_duration_study_runtime.start(
-                                route,
-                                update_rate_candidates_hz=rate_candidates,
+                                route, **start_options
                             )
                         except (SweepRuntimeError, RuntimeError) as exc:
                             self._json(HTTPStatus.CONFLICT, {"status": "error", "error": type(exc).__name__, "message": str(exc)})

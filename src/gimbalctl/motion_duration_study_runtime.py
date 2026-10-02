@@ -17,10 +17,11 @@ from .motion import AxisLimits, CoordinatedWaypointPlanner
 from .motion_runtime import SUPPORTED_POSITION_UPDATE_RATES_HZ
 
 
-UPDATE_RATE_CANDIDATES_HZ = SUPPORTED_POSITION_UPDATE_RATES_HZ
+UPDATE_RATE_CANDIDATES_HZ = (100, 200, 500)
 STABLE_ENDPOINT_ERROR_DEGREES = 0.35
 STABLE_ENDPOINT_SPEED_DPS = 0.25
 STABLE_ENDPOINT_SAMPLES = 3
+MOTION_TRACKING_ERROR_FRACTION = 0.10
 RATE_MINIMUM_FRACTION = 0.90
 RATE_P95_PERIOD_MULTIPLIER = 1.5
 RATE_MAX_LATE_INTERVAL_FRACTION = 0.01
@@ -98,6 +99,17 @@ def _validate_rate_candidates(value: Any) -> tuple[int, ...]:
     if value != sorted(set(value)):
         raise ValueError("update_rate_candidates_hz must be unique and strictly increasing")
     return tuple(value)
+
+
+def _validate_duration_start(value: Any) -> float | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError("duration_start_seconds must be a positive number")
+    duration = float(value)
+    if not math.isfinite(duration) or duration <= 0:
+        raise ValueError("duration_start_seconds must be a positive finite number")
+    return duration
 
 
 class MotionDurationStudyRuntime:
@@ -178,10 +190,15 @@ class MotionDurationStudyRuntime:
             }
 
     def start(
-        self, waypoints: Any, *, update_rate_candidates_hz: Any = None
+        self,
+        waypoints: Any,
+        *,
+        update_rate_candidates_hz: Any = None,
+        duration_start_seconds: Any = None,
     ) -> dict[str, Any]:
         route = _validate_route(waypoints)
         rate_candidates = _validate_rate_candidates(update_rate_candidates_hz)
+        duration_start = _validate_duration_start(duration_start_seconds)
         with self._lock:
             if self._state in {"preflight", "running", "cancelling", "finalizing"} or self._owner_held:
                 raise MotionDurationStudyError("a motion-duration session is already active")
@@ -211,6 +228,7 @@ class MotionDurationStudyRuntime:
                 "mode": "update_rate_then_duration_compression",
                 "waypoints_relative_to_captured_encoder": route,
                 "update_rate_candidates_hz": rate_candidates,
+                "duration_start_seconds": duration_start,
                 "update_rate_repetitions": 3,
                 "duration_shrink_factor": TIME_SHRINK_FACTOR,
                 "max_duration_candidates": MAX_DURATION_CANDIDATES,
@@ -219,6 +237,7 @@ class MotionDurationStudyRuntime:
                     "speed_degrees_per_second_max": STABLE_ENDPOINT_SPEED_DPS,
                     "consecutive_encoder_samples": STABLE_ENDPOINT_SAMPLES,
                 },
+                "motion_tracking_error_fraction_max": MOTION_TRACKING_ERROR_FRACTION,
                 "update_rate_acceptance": {
                     "actual_rate_fraction_min": RATE_MINIMUM_FRACTION,
                     "p95_interval_period_multiple_max": RATE_P95_PERIOD_MULTIPLIER,
@@ -235,7 +254,7 @@ class MotionDurationStudyRuntime:
                 self._owner_held = True
                 self._thread = threading.Thread(
                     target=self._run_session,
-                    args=(session_id, route, rate_candidates),
+                    args=(session_id, route, rate_candidates, duration_start),
                     name="gimbal-motion-duration-study",
                     daemon=True,
                 )
@@ -337,6 +356,7 @@ class MotionDurationStudyRuntime:
         session_id: str,
         route: list[dict[int, float]],
         rate_candidates: tuple[int, ...],
+        duration_start_seconds: float | None,
     ) -> None:
         outcome = "complete"
         try:
@@ -349,9 +369,16 @@ class MotionDurationStudyRuntime:
 
             self._set_update_rate(session_id, rate_candidates[0])
             baseline_duration = self._preview_baseline_duration(session_id, route)
+            if duration_start_seconds is not None and duration_start_seconds > baseline_duration:
+                raise MotionDurationStudyError(
+                    "duration_start_seconds cannot exceed the configured baseline duration"
+                )
             _json_write_new(self._session_dir / "plan.json", {
                 "waypoints_relative_to_captured_encoder": route,
                 "baseline_duration_seconds": baseline_duration,
+                "duration_search_start_seconds": (
+                    baseline_duration if duration_start_seconds is None else duration_start_seconds
+                ),
                 "study_speed_ceiling_degrees_per_second": STUDY_SPEED_CEILING_DPS,
                 "update_rate_candidates_hz": rate_candidates,
                 "axis_reference_capture": self._reference_metadata,
@@ -391,10 +418,10 @@ class MotionDurationStudyRuntime:
             if self._selected_rate_hz is None:
                 raise MotionDurationStudyError("no update rate completed safely")
 
-            stable_duration = baseline_duration
+            stable_duration = baseline_duration if duration_start_seconds is None else duration_start_seconds
             first_failed_duration: float | None = None
             duration_search: list[dict[str, Any]] = []
-            candidate = baseline_duration * TIME_SHRINK_FACTOR
+            candidate = stable_duration * TIME_SHRINK_FACTOR
             for index in range(MAX_DURATION_CANDIDATES):
                 self._check_cancelled()
                 result = self._run_group(
@@ -406,7 +433,12 @@ class MotionDurationStudyRuntime:
                     repetition=index + 1,
                 )
                 self._record_group(result)
-                duration_search.append({"duration_seconds": candidate, "accepted": result["accepted"], "method": "shrink"})
+                duration_search.append({
+                    "requested_duration_seconds": candidate,
+                    "measured_round_trip_settle_seconds": result.get("measured_round_trip_settle_seconds"),
+                    "accepted": result["accepted"],
+                    "method": "shrink",
+                })
                 if result["accepted"]:
                     stable_duration = candidate
                     candidate *= TIME_SHRINK_FACTOR
@@ -431,7 +463,12 @@ class MotionDurationStudyRuntime:
                         repetition=len(duration_search) + 1,
                     )
                     self._record_group(result)
-                    duration_search.append({"duration_seconds": candidate, "accepted": result["accepted"], "method": "bisect"})
+                    duration_search.append({
+                        "requested_duration_seconds": candidate,
+                        "measured_round_trip_settle_seconds": result.get("measured_round_trip_settle_seconds"),
+                        "accepted": result["accepted"],
+                        "method": "bisect",
+                    })
                     if result["accepted"]:
                         lower = candidate
                         stable_duration = candidate
@@ -456,15 +493,30 @@ class MotionDurationStudyRuntime:
                 self._record_group(result)
             if not all(item["accepted"] for item in final_results):
                 raise MotionDurationStudyError("the selected fastest duration did not pass all three confirmation runs")
+            confirmed_settle_times = [
+                float(move["elapsed_to_encoder_settle_seconds"])
+                for group in final_results
+                for move in group.get("moves", [])
+                if isinstance(move.get("elapsed_to_encoder_settle_seconds"), (int, float))
+            ]
             self._append_event("study_complete", {
                 "selected_update_rate_hz": self._selected_rate_hz,
-                "fastest_confirmed_duration_seconds": selected_duration,
+                "fastest_confirmed_requested_duration_seconds": selected_duration,
+                "confirmed_measured_move_to_settle_seconds": confirmed_settle_times,
                 "first_failed_duration_seconds": first_failed_duration,
                 "duration_search": duration_search,
             })
             _json_write_new(self._session_dir / "summary.json", {
                 "selected_update_rate_hz": self._selected_rate_hz,
-                "fastest_confirmed_duration_seconds": selected_duration,
+                "fastest_confirmed_requested_duration_seconds": selected_duration,
+                "confirmed_measured_move_to_settle_seconds": confirmed_settle_times,
+                "mean_confirmed_move_to_settle_seconds": (
+                    round(sum(confirmed_settle_times) / len(confirmed_settle_times), 6)
+                    if confirmed_settle_times else None
+                ),
+                "max_confirmed_move_to_settle_seconds": (
+                    max(confirmed_settle_times) if confirmed_settle_times else None
+                ),
                 "first_failed_duration_seconds": first_failed_duration,
                 "confirmed_repetitions": len(final_results),
                 "duration_search": duration_search,
@@ -589,6 +641,10 @@ class MotionDurationStudyRuntime:
                         raise MotionDurationStudyError(
                             str(monitor.get("reason") or "interlock changed before path start")
                         )
+                    motion_started_monotonic = time.monotonic()
+                    motion_started_utc = _utc_now()
+                    move_record["motion_started_at_utc"] = motion_started_utc
+                    move_record["motion_started_monotonic"] = motion_started_monotonic
                     move = self.move_waypoints(session_id, waypoints, duration_seconds)
                     if move.get("status") != "accepted":
                         reason = str(move.get("reason") or move.get("status") or "path was rejected")
@@ -600,6 +656,11 @@ class MotionDurationStudyRuntime:
                     move_record["plan"] = move.get("path")
                     result = self._wait_for_endpoint(session_id, planned_duration, active_axes)
                     move_record["endpoint"] = result
+                    endpoint_monotonic = result.get("monotonic")
+                    if isinstance(endpoint_monotonic, (int, float)):
+                        move_record["elapsed_to_encoder_settle_seconds"] = round(
+                            max(0.0, float(endpoint_monotonic) - motion_started_monotonic), 6
+                        )
                     move_record["runtime_timing"] = self._motion_timing_delta(
                         before_motion, result.get("axes", {})
                     )
@@ -617,12 +678,27 @@ class MotionDurationStudyRuntime:
             if candidate_rejection is not None:
                 accepted, reason, timing = False, candidate_rejection, {}
             else:
+                tracking_error_limits = {
+                    axis: max(
+                        STABLE_ENDPOINT_ERROR_DEGREES,
+                        max(abs(point[axis]) for point in route) * MOTION_TRACKING_ERROR_FRACTION,
+                    )
+                    for axis in active_axes
+                }
                 accepted, reason, timing = self._group_acceptance(
-                    moves, update_rate_hz, active_axes=active_axes
+                    moves,
+                    update_rate_hz,
+                    active_axes=active_axes,
+                    tracking_error_limits=tracking_error_limits,
                 )
         finally:
             self._release_axes(session_id)
         total_seconds = time.monotonic() - group_started
+        move_settle_times = [
+            float(move["elapsed_to_encoder_settle_seconds"])
+            for move in moves
+            if isinstance(move.get("elapsed_to_encoder_settle_seconds"), (int, float))
+        ]
         result = {
             "group_id": group_id,
             "phase": phase,
@@ -630,6 +706,11 @@ class MotionDurationStudyRuntime:
             "requested_update_rate_hz": update_rate_hz,
             "requested_duration_seconds": duration_seconds,
             "total_group_seconds": total_seconds,
+            "measured_move_to_settle_seconds": move_settle_times,
+            "measured_round_trip_settle_seconds": (
+                round(sum(move_settle_times), 6)
+                if len(move_settle_times) == len(directions) else None
+            ),
             "moves": moves,
             "timing": timing,
             "accepted": accepted,
@@ -774,6 +855,7 @@ class MotionDurationStudyRuntime:
                 motion_samples = 0
                 hold_samples = 0
                 samples_for_metrics: list[dict[str, Any]] = []
+                motion_tracking_errors: list[float] = []
                 output = group_dir / f"{name}-axis-{axis}.jsonl"
                 with output.open("x", encoding="utf-8") as stream:
                     while samples_written < MAX_TRACE_SAMPLES:
@@ -810,6 +892,13 @@ class MotionDurationStudyRuntime:
                                 else:
                                     motion_samples += 1
                                     samples_for_metrics.append(sample)
+                            if (
+                                name == "encoder"
+                                and sample.get("sample_kind") == "motion_encoder"
+                                and isinstance(sample.get("tracking_error_degrees"), (int, float))
+                                and not isinstance(sample.get("tracking_error_degrees"), bool)
+                            ):
+                                motion_tracking_errors.append(abs(float(sample["tracking_error_degrees"])))
                         samples_written += len(samples)
                         cursor = int(samples[-1]["sequence"])
                         if len(samples) < 2048:
@@ -820,6 +909,10 @@ class MotionDurationStudyRuntime:
                     "sequence_gaps": sequence_gaps,
                 }
                 item["read_errors"] = read_errors
+                if name == "encoder":
+                    item["max_motion_tracking_error_degrees"] = (
+                        max(motion_tracking_errors) if motion_tracking_errors else None
+                    )
                 if name == "position":
                     item["motion_samples"] = motion_samples
                     item["hold_samples"] = hold_samples
@@ -886,6 +979,7 @@ class MotionDurationStudyRuntime:
         update_rate_hz: int,
         *,
         active_axes: tuple[int, ...] = (1, 2),
+        tracking_error_limits: dict[int, float] | None = None,
     ) -> tuple[bool, str | None, dict[str, Any]]:
         period = 1.0 / update_rate_hz
         results: dict[str, Any] = {}
@@ -893,6 +987,7 @@ class MotionDurationStudyRuntime:
         reason = None
         quality_warnings: list[str] = []
         timing_criteria_met = True
+        motion_tracking: dict[str, Any] = {}
         for axis in (1, 2):
             if axis not in active_axes:
                 results[str(axis)] = {"active": False, "reason": "axis stationary for this route"}
@@ -926,6 +1021,21 @@ class MotionDurationStudyRuntime:
             for move in moves:
                 trace = move.get("traces", {})
                 runtime = move.get("runtime_timing", {}).get(str(axis), {})
+                tracking = trace.get(f"encoder_axis_{axis}", {})
+                max_error = tracking.get("max_motion_tracking_error_degrees")
+                error_limit = (
+                    None if tracking_error_limits is None else tracking_error_limits.get(axis)
+                )
+                motion_tracking[str(axis)] = {
+                    "max_error_degrees": max_error,
+                    "limit_degrees": error_limit,
+                }
+                if error_limit is not None and (
+                    not isinstance(max_error, (int, float))
+                    or float(max_error) > error_limit
+                ):
+                    accepted = False
+                    reason = f"axis {axis} exceeded the motion tracking-error limit"
                 trace_diagnostics = any(
                     trace.get(f"{name}_axis_{axis}", {}).get("read_errors", 0) > 0
                     or trace.get(f"{name}_axis_{axis}", {}).get("sequence_gaps", 0) > 0
@@ -955,6 +1065,7 @@ class MotionDurationStudyRuntime:
                     reason = f"axis {axis} did not meet Encoder settle criteria"
         results["timing_criteria_met"] = timing_criteria_met
         results["quality_warnings"] = list(dict.fromkeys(quality_warnings))
+        results["motion_tracking"] = motion_tracking
         if not accepted and reason is None:
             reason = "motion did not meet a required safety or endpoint criterion"
         return accepted, reason, results
