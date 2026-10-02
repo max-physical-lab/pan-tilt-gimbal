@@ -25,6 +25,7 @@ from gimbalctl.motion_speed_ladder_runtime import (  # noqa: E402
     UPDATE_RATE_CANDIDATES_HZ,
     WAYPOINT_ORDERING_POLICY,
     SweepRuntimeError,
+    _encoder_velocity_quantization_margin_dps,
     motion_speed_ladder_f5_command_scale,
 )
 
@@ -52,6 +53,14 @@ def test_speed_ladder_compensates_tilt_one_rpm_readback_bias(
     assert int(cap_dps * 4 / 6 * expected_tilt_scale + 1e-9) == expected_tilt_field
     assert motion_speed_ladder_f5_command_scale(1, cap_dps, 16) == 1.0
     assert motion_speed_ladder_f5_command_scale(2, cap_dps, 16, policy="nominal") == 1.0
+
+
+def test_encoder_velocity_quantization_margin_tracks_tilt_ratio_and_sample_interval() -> None:
+    margin = _encoder_velocity_quantization_margin_dps(0.109975, 4.0)
+    assert margin == pytest.approx(360.0 / (16384 * 4 * 0.109975))
+    assert margin == pytest.approx(0.0499, abs=0.0001)
+    assert _encoder_velocity_quantization_margin_dps(0.0, 4.0) == 0.0
+    assert _encoder_velocity_quantization_margin_dps(0.1, None) == 0.0
 
 
 def test_screening_geometry_requires_reachable_cap_and_plateau() -> None:
@@ -107,6 +116,8 @@ class _FakeMotionPlant:
         self.active_session: str | None = None
         self.clock = time.monotonic()
         self.caps = {1: 15.0, 2: 15.0}
+        self.profile_caps = {1: 15.0, 2: 15.0}
+        self.profile_command_scales = {1: 0.97, 2: 0.97}
         self.cap_policies: list[dict[int, str]] = []
         self.cap_scale_overrides: list[dict[int, float]] = []
         self.can_enabled = {1: False, 2: False}
@@ -343,16 +354,24 @@ class _FakeMotionPlant:
     def emergency_stop(self, session_id: str) -> dict:
         self.emergency_stop_count += 1
         if self.emergency_stop_confirmed:
+            self._restore_profile_after_reference_release()
             for state in self.axes.values():
                 state["state"] = "speed"
                 state["reference_captured"] = False
         return {"all_axes_stopped": self.emergency_stop_confirmed}
 
     def release_references(self, session_id: str) -> dict:
+        self._restore_profile_after_reference_release()
         for state in self.axes.values():
             state["state"] = "speed"
             state["reference_captured"] = False
         return {"released": True}
+
+    def _restore_profile_after_reference_release(self) -> None:
+        self.caps = dict(self.profile_caps)
+        for axis in (1, 2):
+            self.axes[str(axis)]["max_velocity_degrees_per_second"] = self.profile_caps[axis]
+            self.axes[str(axis)]["f5_speed_command_scale"] = self.profile_command_scales[axis]
 
     def runtime(self, root: Path) -> MotionSpeedLadderRuntime:
         return MotionSpeedLadderRuntime(
@@ -1173,6 +1192,92 @@ def test_group_metrics_scopes_cap_attainment_to_each_motion_stage(tmp_path: Path
             "attainment_passed": None,
         },
     ]
+
+
+@pytest.mark.parametrize(
+    ("measured_encoder_peak_dps", "attainment_passed"),
+    [(31.018347, True), (16.5, False)],
+)
+def test_encoder_cap_verdict_uses_count_resolution_without_accepting_low_speed(
+    tmp_path: Path,
+    measured_encoder_peak_dps: float,
+    attainment_passed: bool,
+) -> None:
+    evidence_root = tmp_path / "observer-captures"
+    evidence_root.mkdir()
+    runtime = _FakeMotionPlant(evidence_root).runtime(tmp_path / "experiments")
+    group_dir = tmp_path / "group"
+    group_dir.mkdir()
+    command_rows = [{
+        "axis": 2,
+        "sequence": 1,
+        "move_index": 1,
+        "monotonic": 10.0,
+        "velocity_degrees_per_second": 30.0,
+        "can_write_duration_ms": 0.3,
+    }]
+    speed_rows = [{
+        "axis": 2,
+        "status": "ok",
+        "move_index": 1,
+        "velocity_degrees_per_second": 30.0,
+    }]
+    encoder_rows = [
+        {
+            "axis": 2,
+            "status": "ok",
+            "sample_kind": "motion_encoder",
+            "sequence": sequence,
+            "move_index": 1,
+            "monotonic": 10.0 + sequence * 0.11,
+            "relative_position_degrees": 0.0,
+            "tracking_error_degrees": 0.1,
+            "encoder_velocity_degrees_per_second": measured_encoder_peak_dps,
+            "planned_velocity_degrees_per_second": 30.0,
+            "velocity_error_degrees_per_second": measured_encoder_peak_dps - 30.0,
+            "sample_interval_seconds": 0.109975,
+        }
+        for sequence in (1, 2)
+    ]
+    for name, rows in (
+        ("commands.jsonl", command_rows),
+        ("drive-speed-readbacks.jsonl", speed_rows),
+        ("encoder-readbacks.jsonl", encoder_rows),
+    ):
+        (group_dir / name).write_text(
+            "".join(json.dumps(row) + "\n" for row in rows),
+            encoding="utf-8",
+        )
+    zero_baseline = {
+        key: 0
+        for key in (
+            "due_tick_count", "successful_f5_write_count", "missed_deadline_count",
+            "f5_write_error_count", "busy_tick_count",
+        )
+    }
+
+    metrics = runtime._group_metrics(
+        group_dir,
+        200,
+        {"velocity_cap_dps": 30.0, "encoder_velocity_evidence_required": True},
+        {"1": zero_baseline, "2": zero_baseline},
+        move_results=[{"move_index": 1, "move_stage": "random_target"}],
+    )
+    group = {"axis": 2, "velocity_cap_dps": 30.0, "metrics": metrics}
+    verdict = runtime._rate_verdict(group, 200)
+    axis_metrics = metrics["axes"]["2"]
+    move_check = axis_metrics["velocity_cap_move_checks"][0]
+    axis_check = verdict["checks_by_axis"][0]
+
+    assert axis_metrics["encoder_velocity_peak_degrees_per_second"] == pytest.approx(
+        measured_encoder_peak_dps
+    )
+    assert move_check["attainment_passed"] is attainment_passed
+    assert axis_check["encoder_velocity_within_live_safety_envelope"] is (
+        measured_encoder_peak_dps <= 31.0 + move_check["encoder_peak_quantization_margin_dps"]
+    )
+    if measured_encoder_peak_dps > 31.0:
+        assert move_check["encoder_peak_quantization_margin_dps"] == pytest.approx(0.0499, abs=0.0001)
 
 
 @pytest.mark.parametrize(
@@ -2438,3 +2543,77 @@ def test_runtime_interlock_failure_stops_current_group_and_archives_failed_sessi
     assert max(plant.caps.values()) == 15.0
     manifest = runtime.read_manifest(status["session_id"])
     assert manifest["state"] == "failed"
+
+
+def test_encoder_speed_guard_accounts_for_one_count_but_rejects_material_overspeed(
+    tmp_path: Path,
+) -> None:
+    evidence_root = tmp_path / "observer-captures"
+    evidence_root.mkdir()
+    plant = _FakeMotionPlant(evidence_root)
+    runtime = plant.runtime(tmp_path / "experiments")
+    runtime._stop_and_wait = lambda _session_id: True  # type: ignore[method-assign]
+
+    runtime._enforce_measured_encoder_speed_caps(
+        [{
+            "axis": 2,
+            "status": "ok",
+            "encoder_velocity_degrees_per_second": 31.018347,
+            "sample_interval_seconds": 0.109975,
+        }],
+        (2,),
+        safety_velocity_caps_by_axis={2: 30.0},
+    )
+    with pytest.raises(SweepRuntimeError, match="32.000 > 31.050"):
+        runtime._enforce_measured_encoder_speed_caps(
+            [{
+                "axis": 2,
+                "status": "ok",
+                "encoder_velocity_degrees_per_second": 32.0,
+                "sample_interval_seconds": 0.109975,
+            }],
+            (2,),
+            safety_velocity_caps_by_axis={2: 30.0},
+        )
+    with pytest.raises(SweepRuntimeError, match="16.500 > 16.050"):
+        runtime._enforce_measured_encoder_speed_caps(
+            [{
+                "axis": 2,
+                "status": "ok",
+                "encoder_velocity_degrees_per_second": 16.5,
+                "sample_interval_seconds": 0.109975,
+            }],
+            (2,),
+            safety_velocity_caps_by_axis={2: 15.0},
+        )
+
+
+def test_emergency_reference_invalidation_does_not_add_cleanup_cap_restore_failure(
+    tmp_path: Path,
+) -> None:
+    evidence_root = tmp_path / "observer-captures"
+    evidence_root.mkdir()
+    plant = _FakeMotionPlant(evidence_root)
+    plant.speed_readback_failure_axis = 1
+    runtime = plant.runtime(tmp_path / "experiments")
+
+    started = runtime.start(seed=4321)
+    assert runtime._thread is not None
+    runtime._thread.join(timeout=10.0)
+    assert not runtime._thread.is_alive()
+
+    status = runtime.snapshot()
+    assert status["state"] == "failed"
+    assert "drive speed readback failed" in (status["error"] or "")
+    assert "could not be restored" not in (status["error"] or "")
+    assert plant.emergency_stop_count == 1
+    assert plant.active_session is None
+    assert plant.can_enabled == {1: False, 2: False}
+    motion = plant.snapshot()["axes"]
+    for axis in (1, 2):
+        assert motion[str(axis)]["reference_captured"] is False
+        assert motion[str(axis)]["max_velocity_degrees_per_second"] == plant.profile_caps[axis]
+        assert motion[str(axis)]["f5_speed_command_scale"] == plant.profile_command_scales[axis]
+    events = (runtime.find_session_dir(started["session_id"]) / "events.jsonl").read_text()
+    assert '"event": "speed_cap_profile_verified_after_reference_release"' in events
+    assert '"verified": true' in events

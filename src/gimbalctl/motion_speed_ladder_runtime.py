@@ -143,6 +143,24 @@ WAYPOINT_ORDERING_POLICY = "minimum_travel_order_v1"
 VELOCITY_CAP_READBACK_TOLERANCE_DPS = 1.0
 
 
+def _encoder_velocity_quantization_margin_dps(sample_interval_seconds: Any, gear_ratio: Any) -> float:
+    """Bound one encoder count of velocity uncertainty for a finite difference."""
+
+    if (
+        isinstance(sample_interval_seconds, bool)
+        or not isinstance(sample_interval_seconds, (int, float))
+        or not math.isfinite(float(sample_interval_seconds))
+        or float(sample_interval_seconds) <= 0.0
+        or isinstance(gear_ratio, bool)
+        or not isinstance(gear_ratio, (int, float))
+        or not math.isfinite(float(gear_ratio))
+        or float(gear_ratio) <= 0.0
+    ):
+        return 0.0
+    counts_per_platform_revolution = DEFAULT_ENCODER_COUNTS_PER_REVOLUTION * float(gear_ratio)
+    return 360.0 / (counts_per_platform_revolution * float(sample_interval_seconds))
+
+
 class MotionSpeedLadderRuntime:
     """Run fixed-seed rate qualification and the equal-cap research ladder."""
 
@@ -1720,14 +1738,85 @@ class MotionSpeedLadderRuntime:
                         self._append_event("emergency_stop_after_motion_timeout", emergency)
                         safe_to_release_owner = emergency.get("all_axes_stopped") is True
                 if safe_to_release_owner:
-                    if hardware_preflight_passed and not references_captured:
+                    references_by_axis: dict[int, bool] = {}
+                    all_references_captured = references_captured
+                    if hardware_preflight_passed:
                         try:
+                            previous_reference_flag = references_captured
                             motion = self.motion_snapshot()
                             axes = motion.get("axes", {})
-                            references_captured = any(
-                                axes.get(str(axis), {}).get("reference_captured") is True
+                            references_by_axis = {
+                                axis: axes.get(str(axis), {}).get("reference_captured") is True
                                 for axis in (1, 2)
-                            )
+                            }
+                            references_captured = any(references_by_axis.values())
+                            all_references_captured = all(references_by_axis.values())
+                            self._append_event("position_reference_state_refreshed_during_cleanup", {
+                                "captured_by_axis": {
+                                    str(axis): captured
+                                    for axis, captured in references_by_axis.items()
+                                },
+                                "previous_runtime_flag": previous_reference_flag,
+                            })
+                            if not references_captured:
+                                actual_caps = {
+                                    str(axis): axes.get(str(axis), {}).get(
+                                        "max_velocity_degrees_per_second"
+                                    )
+                                    for axis in (1, 2)
+                                }
+                                actual_scales = {
+                                    str(axis): axes.get(str(axis), {}).get("f5_speed_command_scale")
+                                    for axis in (1, 2)
+                                }
+                                mismatches = []
+                                profile_baseline_available = (
+                                    initial_velocity_caps is not None
+                                    and initial_command_scales is not None
+                                )
+                                if profile_baseline_available:
+                                    assert initial_velocity_caps is not None
+                                    assert initial_command_scales is not None
+                                    for axis in (1, 2):
+                                        actual_cap = actual_caps[str(axis)]
+                                        actual_scale = actual_scales[str(axis)]
+                                        if (
+                                            isinstance(actual_cap, bool)
+                                            or not isinstance(actual_cap, (int, float))
+                                            or not math.isfinite(float(actual_cap))
+                                            or abs(float(actual_cap) - initial_velocity_caps[axis]) > 1e-6
+                                        ):
+                                            mismatches.append(f"axis {axis} velocity cap")
+                                        if (
+                                            isinstance(actual_scale, bool)
+                                            or not isinstance(actual_scale, (int, float))
+                                            or not math.isfinite(float(actual_scale))
+                                            or abs(float(actual_scale) - initial_command_scales[axis]) > 1e-9
+                                        ):
+                                            mismatches.append(f"axis {axis} F5 command scale")
+                                profile_restored = (
+                                    not mismatches if profile_baseline_available else None
+                                )
+                                self._append_event("speed_cap_profile_verified_after_reference_release", {
+                                    "verified": profile_restored,
+                                    "baseline_available": profile_baseline_available,
+                                    "caps_by_axis": actual_caps,
+                                    "f5_command_scales_by_axis": actual_scales,
+                                    "mismatches": mismatches,
+                                    "restore_mechanism": "position reference release restores the configured axis profile",
+                                })
+                                if profile_restored is False:
+                                    failure = self._append_failure(
+                                        failure,
+                                        "initial speed-cap profile did not match the configured profile after position references were released",
+                                    )
+                                    final_state = "failed"
+                            if references_captured and not all_references_captured:
+                                failure = self._append_failure(
+                                    failure,
+                                    "only some planned-position references remained during cleanup",
+                                )
+                                final_state = "failed"
                         except Exception as exc:  # noqa: BLE001
                             safe_to_release_owner = False
                             failure = self._append_failure(
@@ -1736,7 +1825,7 @@ class MotionSpeedLadderRuntime:
                             )
                     if (
                         safe_to_release_owner
-                        and references_captured
+                        and all_references_captured
                         and not faulted_axes
                         and initial_velocity_caps is not None
                         and initial_command_scales is not None
@@ -3452,11 +3541,16 @@ class MotionSpeedLadderRuntime:
                 if safety_velocity_caps_by_axis is not None and axis in safety_velocity_caps_by_axis
                 else axis_state.get("max_velocity_degrees_per_second")
             )
+            quantization_margin = _encoder_velocity_quantization_margin_dps(
+                sample.get("sample_interval_seconds"),
+                axis_state.get("gear_reduction_ratio_motor_rev_per_platform_rev"),
+            )
             if (
                 not isinstance(cap, (int, float))
                 or isinstance(cap, bool)
                 or not math.isfinite(float(cap))
-                or abs(float(velocity)) <= float(cap) + VELOCITY_CAP_READBACK_TOLERANCE_DPS
+                or abs(float(velocity))
+                <= float(cap) + VELOCITY_CAP_READBACK_TOLERANCE_DPS + quantization_margin
             ):
                 continue
 
@@ -3468,6 +3562,10 @@ class MotionSpeedLadderRuntime:
                 "measured_encoder_velocity_degrees_per_second": float(velocity),
                 "configured_velocity_cap_degrees_per_second": float(cap),
                 "readback_tolerance_degrees_per_second": VELOCITY_CAP_READBACK_TOLERANCE_DPS,
+                "sample_quantization_margin_degrees_per_second": quantization_margin,
+                "live_guard_threshold_degrees_per_second": (
+                    float(cap) + VELOCITY_CAP_READBACK_TOLERANCE_DPS + quantization_margin
+                ),
                 "sample_interval_seconds": sample.get("sample_interval_seconds"),
                 "tracking_error_degrees": sample.get("tracking_error_degrees"),
             }
@@ -3491,8 +3589,10 @@ class MotionSpeedLadderRuntime:
             raise SweepRuntimeError(
                 f"live encoder-derived speed safety cap exceeded on axis {axis}: "
                 f"{abs(float(velocity)):.3f} > "
-                f"{float(cap) + VELOCITY_CAP_READBACK_TOLERANCE_DPS:.3f} degrees/second "
-                f"(requested cap {float(cap):.3f})"
+                f"{float(cap) + VELOCITY_CAP_READBACK_TOLERANCE_DPS + quantization_margin:.3f} degrees/second "
+                f"(requested cap {float(cap):.3f}, readback tolerance "
+                f"{VELOCITY_CAP_READBACK_TOLERANCE_DPS:.3f}, count quantization margin "
+                f"{quantization_margin:.3f})"
             )
 
     @staticmethod
@@ -3674,6 +3774,7 @@ class MotionSpeedLadderRuntime:
                         abs(float(velocity)),
                     )
             encoder_peak_by_move: dict[int, float] = {}
+            encoder_peak_quantization_margin_by_move: dict[int, float] = {}
             encoder_plateau_samples_by_move: dict[int, int] = {}
             for row in axis_motion_encoder_valid:
                 move_index = row.get("move_index")
@@ -3686,10 +3787,16 @@ class MotionSpeedLadderRuntime:
                     and not isinstance(velocity, bool)
                     and math.isfinite(float(velocity))
                 ):
-                    encoder_peak_by_move[move_index] = max(
-                        encoder_peak_by_move.get(move_index, 0.0),
-                        abs(float(velocity)),
-                    )
+                    measured_peak = abs(float(velocity))
+                    previous_peak = encoder_peak_by_move.get(move_index, 0.0)
+                    if measured_peak >= previous_peak:
+                        encoder_peak_by_move[move_index] = measured_peak
+                        encoder_peak_quantization_margin_by_move[move_index] = (
+                            _encoder_velocity_quantization_margin_dps(
+                                row.get("sample_interval_seconds"),
+                                state.get("gear_reduction_ratio_motor_rev_per_platform_rev"),
+                            )
+                        )
                     if (
                         isinstance(velocity_cap, (int, float))
                         and isinstance(planned_velocity, (int, float))
@@ -3714,6 +3821,10 @@ class MotionSpeedLadderRuntime:
                     drive_peak = drive_peak_by_move.get(move_index)
                     encoder_peak = encoder_peak_by_move.get(move_index)
                     encoder_plateau_sample_count = encoder_plateau_samples_by_move.get(move_index, 0)
+                    encoder_peak_quantization_margin = encoder_peak_quantization_margin_by_move.get(
+                        move_index,
+                        0.0,
+                    )
                     move_stage = move_stage_by_index[move_index]
                     planned_cap_reached = (
                         planned_peak is not None
@@ -3722,18 +3833,25 @@ class MotionSpeedLadderRuntime:
                     attainment_required = (
                         planned_cap_reached and move_stage != "screening_positioning"
                     )
+                    measured_cap_peak = (
+                        encoder_peak
+                        if extra.get("encoder_velocity_evidence_required") is True
+                        else drive_peak
+                    )
                     within_cap_band = (
-                        (encoder_peak if extra.get("encoder_velocity_evidence_required") is True else drive_peak)
-                        is not None
-                        and abs(
-                            float(
-                                encoder_peak
-                                if extra.get("encoder_velocity_evidence_required") is True
-                                else drive_peak
-                            )
-                            - float(velocity_cap)
+                        isinstance(measured_cap_peak, (int, float))
+                        and not isinstance(measured_cap_peak, bool)
+                        and math.isfinite(float(measured_cap_peak))
+                        and float(measured_cap_peak)
+                        >= float(velocity_cap) - VELOCITY_CAP_READBACK_TOLERANCE_DPS
+                        and float(measured_cap_peak)
+                        <= float(velocity_cap)
+                        + VELOCITY_CAP_READBACK_TOLERANCE_DPS
+                        + (
+                            encoder_peak_quantization_margin
+                            if extra.get("encoder_velocity_evidence_required") is True
+                            else 0.0
                         )
-                        <= VELOCITY_CAP_READBACK_TOLERANCE_DPS
                     )
                     encoder_evidence_complete = (
                         extra.get("encoder_velocity_evidence_required") is not True
@@ -3756,8 +3874,29 @@ class MotionSpeedLadderRuntime:
                         move_check.update({
                             "encoder_velocity_peak_dps": encoder_peak,
                             "encoder_velocity_plateau_sample_count": encoder_plateau_sample_count,
+                            "encoder_peak_quantization_margin_dps": encoder_peak_quantization_margin,
+                            "encoder_cap_attainment_upper_bound_dps": (
+                                None
+                                if not isinstance(velocity_cap, (int, float))
+                                else float(velocity_cap)
+                                + VELOCITY_CAP_READBACK_TOLERANCE_DPS
+                                + encoder_peak_quantization_margin
+                            ),
                         })
                     cap_move_checks.append(move_check)
+            encoder_peak_sample = max(
+                axis_motion_encoder_valid,
+                key=lambda row: abs(float(row["encoder_velocity_degrees_per_second"])),
+                default=None,
+            )
+            encoder_peak_quantization_margin = (
+                0.0
+                if encoder_peak_sample is None
+                else _encoder_velocity_quantization_margin_dps(
+                    encoder_peak_sample.get("sample_interval_seconds"),
+                    state.get("gear_reduction_ratio_motor_rev_per_platform_rev"),
+                )
+            )
             baseline = counter_baseline[str(axis)]
             due_delta = max(0, int(state.get("due_tick_count", 0)) - int(baseline.get("due_tick_count", 0)))
             writes_delta = max(
@@ -3794,6 +3933,7 @@ class MotionSpeedLadderRuntime:
                     (abs(value) for value in encoder_velocities),
                     default=None,
                 ),
+                "encoder_velocity_peak_quantization_margin_dps": encoder_peak_quantization_margin,
                 "encoder_velocity_error_degrees_per_second": _distribution(encoder_velocity_errors),
                 "encoder_tracking_error_peak_degrees": encoder_metrics.get(
                     "encoder_peak_tracking_error_degrees"
@@ -4006,6 +4146,22 @@ class MotionSpeedLadderRuntime:
             )
             encoder_peak = data.get("encoder_velocity_peak_degrees_per_second")
             encoder_evidence_required = data.get("encoder_velocity_evidence_required") is True
+            encoder_quantization_margin = data.get(
+                "encoder_velocity_peak_quantization_margin_dps",
+                0.0,
+            )
+            if (
+                isinstance(encoder_quantization_margin, bool)
+                or not isinstance(encoder_quantization_margin, (int, float))
+                or not math.isfinite(float(encoder_quantization_margin))
+                or float(encoder_quantization_margin) < 0.0
+            ):
+                encoder_quantization_margin = 0.0
+            encoder_live_safety_guard = (
+                None
+                if live_safety_cap is None
+                else float(live_safety_cap) + float(encoder_quantization_margin)
+            )
             encoder_evidence_complete = (
                 data.get("encoder_velocity_evidence_complete") is True
                 if encoder_evidence_required
@@ -4021,7 +4177,8 @@ class MotionSpeedLadderRuntime:
                     and isinstance(live_safety_cap, (int, float))
                     and not isinstance(live_safety_cap, bool)
                     and math.isfinite(float(live_safety_cap))
-                    and float(encoder_peak) <= float(live_safety_cap)
+                    and encoder_live_safety_guard is not None
+                    and float(encoder_peak) <= encoder_live_safety_guard
                 )
             )
             checks.append({
@@ -4067,6 +4224,8 @@ class MotionSpeedLadderRuntime:
                 "drive_readback_quantization_margin_dps": quantization_margin,
                 "drive_readback_guard_dps": drive_readback_guard,
                 "encoder_velocity_within_live_safety_envelope": encoder_within_live_envelope,
+                "encoder_velocity_quantization_margin_dps": encoder_quantization_margin,
+                "encoder_velocity_live_guard_dps": encoder_live_safety_guard,
                 "encoder_velocity_evidence_complete": encoder_evidence_complete,
                 "encoder_velocity_peak_dps": encoder_peak,
                 "live_safety_cap_dps": live_safety_cap,
