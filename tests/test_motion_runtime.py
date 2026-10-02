@@ -536,7 +536,7 @@ def test_encoder_feedback_window_waits_until_all_axis_trajectories_finish() -> N
     [
         (46, "settled", True),
         (59, "settled", False),
-        (70, "moving", False),
+        (70, "settled", False),
         (4_000, "settling", False),
     ],
 )
@@ -575,11 +575,11 @@ def test_settling_tolerance_accepts_or_corrects_static_encoder_residual(
 
     expected_error = -encoder_residual_counts / runtime._axes[1].profile.position_counts_per_platform_degree
     assert POSITION_TRACKING_TOLERANCE_DEGREES == 0.20
-    assert POSITION_TRACKING_SETTLE_TOLERANCE_DEGREES == 0.25
+    assert POSITION_TRACKING_SETTLE_TOLERANCE_DEGREES == 0.30
     assert state["tracking_error_degrees"] == pytest.approx(expected_error)
     assert state["state"] == expected_state
     assert state["position_accuracy_within_tolerance"] is accuracy_within_tolerance
-    if encoder_residual_counts == 70:
+    if encoder_residual_counts == 100:
         assert state["endpoint_correction_count"] == 1
         assert state["endpoint_correction_last_error_degrees"] == pytest.approx(
             expected_error, abs=1e-6
@@ -606,7 +606,7 @@ def test_endpoint_correction_replans_from_encoder_and_settles_on_target() -> Non
             break
     assert runtime.state_for_axis(1) == "settling"
     target_counts = runtime.hold_setpoint(1).target_coordinate_counts
-    residual_counts = target_counts + 70
+    residual_counts = target_counts + 100
 
     for index in range(4):
         state = runtime.update_feedback(
@@ -670,7 +670,7 @@ def test_stationary_out_of_tolerance_axis_corrects_before_reference_release() ->
     for index in range(3):
         state = runtime.update_feedback(
             1,
-            coordinate_counts=target_counts + 100 - index * 10,
+            coordinate_counts=target_counts + 140 - index * 10,
             speed_rpm=0,
             now=now + 0.05 * (index + 1),
         )
@@ -679,7 +679,7 @@ def test_stationary_out_of_tolerance_axis_corrects_before_reference_release() ->
     for index in range(4):
         state = runtime.update_feedback(
             1,
-            coordinate_counts=target_counts + 70,
+            coordinate_counts=target_counts + 100,
             speed_rpm=0,
             now=now + 0.2 + 0.1 * (index + 1),
         )

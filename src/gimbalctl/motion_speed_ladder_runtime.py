@@ -3253,7 +3253,7 @@ class MotionSpeedLadderRuntime:
             }
             if blocked_axes:
                 raise SweepRuntimeError(
-                "encoder stopped outside the 0.25-degree operating tolerance: "
+                    f"encoder stopped outside the {POSITION_TRACKING_SETTLE_TOLERANCE_DEGREES:g}-degree operating tolerance: "
                     f"{blocked_axes}"
                 )
             if all(state in {"ready", "settled"} for state in states.values()):
