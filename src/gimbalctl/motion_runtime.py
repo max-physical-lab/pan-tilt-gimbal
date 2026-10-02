@@ -34,7 +34,19 @@ from .motion import (
 
 POSITION_UPDATE_RATE_HZ = 100
 POSITION_UPDATE_PERIOD_SECONDS = 1.0 / POSITION_UPDATE_RATE_HZ
-SUPPORTED_POSITION_UPDATE_RATES_HZ = (100, 200, 500, 750, 1000, 1250, 1500, 1750, 2000)
+SUPPORTED_POSITION_UPDATE_RATES_HZ = (
+    100,
+    200,
+    500,
+    750,
+    1000,
+    1250,
+    1500,
+    1750,
+    2000,
+    2250,
+    2500,
+)
 POSITION_KEEPALIVE_SECONDS = 0.5
 # The drive's own speed ramp must respond quickly enough to track the Pi's
 # jerk-limited setpoints. With F5 acc=2, a 30 dps Pan canary reached only
