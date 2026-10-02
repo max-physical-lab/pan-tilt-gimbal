@@ -731,6 +731,26 @@ class MotionDurationStudyRuntime:
             response = self.capture_reference(session_id, axis)
             if response.get("status") != "ok":
                 raise MotionDurationStudyError(f"axis {axis} Encoder reference capture failed")
+        # SERVO42D speed readback is integer RPM. Near standstill it can report
+        # +/-1 RPM even when the Encoder is stationary; capture_reference then
+        # deliberately plans a short stop handoff. Let that handoff reach the
+        # Encoder-confirmed idle state before changing the per-axis speed cap.
+        settle_deadline = time.monotonic() + 3.0
+        while True:
+            axes = self.motion_snapshot().get("axes", {})
+            states = [axes.get(str(axis), {}).get("state") for axis in (1, 2)]
+            if any(state == "fault" for state in states):
+                raise MotionDurationStudyError("position runtime faulted during Encoder reference handoff")
+            if all(state in {"ready", "settled"} for state in states):
+                break
+            if time.monotonic() >= settle_deadline:
+                raise MotionDurationStudyError(
+                    "Encoder reference handoff did not settle before configuring speed caps"
+                )
+            self._check_cancelled()
+            if self.monitor(session_id).get("ready") is not True:
+                raise MotionDurationStudyError("interlock changed during Encoder reference handoff")
+            time.sleep(0.02)
         if configure_speed_ceiling:
             response = self.set_velocity_caps(
                 session_id,
