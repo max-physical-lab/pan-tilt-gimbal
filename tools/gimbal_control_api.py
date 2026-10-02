@@ -105,6 +105,7 @@ MOTION_POWER_OBSERVATION_MAX_AGE_SECONDS = 0.15
 SPEED_LEASE_SECONDS = 1.5
 SPEED_WATCHDOG_INTERVAL = 0.2
 MOTION_TRACE_SAMPLE_INTERVAL = 0.2
+POSITION_CONTROL_SPIN_WINDOW_SECONDS = 0.0001
 
 
 def _next_due_position_speed_axis(
@@ -1772,7 +1773,21 @@ class ApiState:
 
             now = time.monotonic()
             if now < next_deadline:
-                self._motion_control_stop.wait(next_deadline - now)
+                remaining = next_deadline - now
+                if remaining > POSITION_CONTROL_SPIN_WINDOW_SECONDS:
+                    self._motion_control_stop.wait(
+                        remaining - POSITION_CONTROL_SPIN_WINDOW_SECONDS
+                    )
+                else:
+                    # Condition waits at sub-millisecond periods add scheduler
+                    # jitter. Sleep most of the interval, then spin briefly so
+                    # the sole CAN writer meets high-rate F5 deadlines without
+                    # turning the entire control period into a busy loop.
+                    while (
+                        not self._motion_control_stop.is_set()
+                        and time.monotonic() < next_deadline
+                    ):
+                        pass
                 continue
             lateness = now - next_deadline
             if lateness >= period_seconds:
