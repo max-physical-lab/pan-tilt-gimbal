@@ -837,9 +837,23 @@ class MotionDurationStudyRuntime:
         # request an idempotent zero-speed-verified disable through the CAN
         # owner, then require its readback before releasing the experiment.
         for axis in (1, 2):
-            response = self.set_can_enabled(session_id, axis, False)
-            if response.get("status") != "ok" or response.get("enabled") is not False:
-                raise MotionDurationStudyError(f"axis {axis} holding torque release was not confirmed")
+            release_deadline = time.monotonic() + 5.0
+            while True:
+                response = self.set_can_enabled(session_id, axis, False)
+                if response.get("status") == "ok" and response.get("enabled") is False:
+                    break
+                if response.get("reason") != "motor_is_still_moving":
+                    raise MotionDurationStudyError(
+                        f"axis {axis} holding torque release was not confirmed: {response}"
+                    )
+                if time.monotonic() >= release_deadline:
+                    raise MotionDurationStudyError(
+                        f"axis {axis} was still moving after the 5-second torque-release wait"
+                    )
+                # The CAN owner keeps the drive enabled when its zero-speed
+                # guard rejects a disable. Retry only that explicit condition;
+                # every other error remains fail-closed.
+                time.sleep(0.05)
 
     def _wait_for_endpoint(
         self, session_id: str, planned_duration: float, active_axes: tuple[int, ...]
