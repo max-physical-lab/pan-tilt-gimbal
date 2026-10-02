@@ -535,11 +535,26 @@ class MotionSpeedLadderRuntime:
             axis_metrics = metrics.get("axes") if isinstance(metrics, dict) else None
             if isinstance(axis_metrics, dict):
                 command_rows = _read_jsonl_objects(group_files["commands.jsonl"])
+                speed_rows = _read_jsonl_objects(group_files["drive-speed-readbacks.jsonl"])
                 encoder_rows = _read_jsonl_objects(group_files["encoder-readbacks.jsonl"])
                 for axis in (1, 2):
                     data = axis_metrics.get(str(axis))
                     if not isinstance(data, dict):
                         continue
+                    axis_speed_rows = [row for row in speed_rows if row.get("axis") == axis]
+                    valid_speeds = [
+                        abs(float(row["velocity_degrees_per_second"]))
+                        for row in axis_speed_rows
+                        if row.get("status") == "ok"
+                        and isinstance(row.get("velocity_degrees_per_second"), (int, float))
+                        and not isinstance(row.get("velocity_degrees_per_second"), bool)
+                        and math.isfinite(float(row["velocity_degrees_per_second"]))
+                    ]
+                    data["drive_speed_readback_count"] = len(valid_speeds)
+                    data["drive_speed_readback_error_count"] = (
+                        len(axis_speed_rows) - len(valid_speeds)
+                    )
+                    data["drive_readback_peak_velocity_dps"] = max(valid_speeds, default=0.0)
                     data.update(self._encoder_endpoint_metrics(
                         [
                             row for row in command_rows
@@ -580,6 +595,7 @@ class MotionSpeedLadderRuntime:
                 isinstance(verdict, dict)
                 and axes_are_valid
                 and recomputed_verdict.get("safety_data_passed") is True
+                and self._rate_has_error_free_drive_readbacks(recomputed_verdict)
             ):
                 qualified_rates.append(rate)
                 summary_digests[str(rate)] = actual_digest
@@ -1279,8 +1295,11 @@ class MotionSpeedLadderRuntime:
                     )
                     # Timing misses are measured output, not an abort gate.
                     # Keep moving toward the highest requested refresh rate
-                    # while safety and evidence remain verifiable.
-                    if verdict.get("safety_data_passed") is True:
+                    # while safety and CAN speed readbacks remain verifiable.
+                    if (
+                        verdict.get("safety_data_passed") is True
+                        and self._rate_has_error_free_drive_readbacks(verdict)
+                    ):
                         safe_data_rates.append(rate)
                     if rate != UPDATE_RATE_CANDIDATES_HZ[-1]:
                         next_rate = UPDATE_RATE_CANDIDATES_HZ[UPDATE_RATE_CANDIDATES_HZ.index(rate) + 1]
@@ -1297,12 +1316,12 @@ class MotionSpeedLadderRuntime:
                     raise SweepRuntimeError(
                         "none of the "
                         + "/".join(str(rate) for rate in UPDATE_RATE_CANDIDATES_HZ)
-                        + " Hz rates produced safety/data-complete motion evidence"
+                        + " Hz rates produced error-free safety/data-complete motion evidence"
                     )
                 selected_rate = max(safe_data_rates)
                 selection_evidence = {
                     "results": rate_results,
-                    "selection_policy": "highest_rate_with_safe_complete_motion_evidence",
+                    "selection_policy": "highest_rate_with_error_free_safe_complete_motion_evidence",
                     "timing_quality_is_reported_not_used_as_selection_gate": True,
                 }
             else:
@@ -1518,6 +1537,8 @@ class MotionSpeedLadderRuntime:
                             self._control_owner_retained = True
                 if safe_to_release_owner:
                     self.set_active(None)
+                    with self._lock:
+                        self._control_owner_retained = False
             except Exception as exc:  # noqa: BLE001
                 safe_to_release_owner = False
                 failure = self._append_failure(failure, f"safe cleanup failed: {type(exc).__name__}: {exc}")
@@ -2679,7 +2700,6 @@ class MotionSpeedLadderRuntime:
         )
         if failure is None:
             return
-        self._append_event("drive_speed_readback_loss_detected", failure)
         try:
             emergency = self.emergency_stop(self._session_id or "")
         except Exception as exc:  # noqa: BLE001
@@ -2688,18 +2708,32 @@ class MotionSpeedLadderRuntime:
                 "error": f"{type(exc).__name__}: {exc}",
             }
         stop_confirmed = emergency.get("all_axes_stopped") is True
-        self._append_event("drive_speed_readback_loss_emergency_stop", {
-            **failure,
-            "emergency_stop": emergency,
-            "stop_confirmed": stop_confirmed,
-        })
         if not stop_confirmed:
             with self._lock:
                 self._control_owner_retained = True
+        event_details = {
+            **failure,
+            "emergency_stop": emergency,
+            "stop_confirmed": stop_confirmed,
+        }
+        event_logging_errors: list[str] = []
+        for event, details in (
+            ("drive_speed_readback_loss_detected", failure),
+            ("drive_speed_readback_loss_emergency_stop", event_details),
+        ):
+            try:
+                self._append_event(event, details)
+            except Exception as exc:  # noqa: BLE001
+                event_logging_errors.append(f"{event}: {type(exc).__name__}: {exc}")
+        journal_error = (
+            "; safety event logging failed: " + "; ".join(event_logging_errors)
+            if event_logging_errors
+            else ""
+        )
         raise SweepRuntimeError(
             "drive speed readback failed "
             f"{failure['consecutive_errors']} consecutive times on axis {failure['axis']}; "
-            f"immediate emergency stop confirmed={stop_confirmed}"
+            f"immediate emergency stop confirmed={stop_confirmed}{journal_error}"
         )
 
     def _enforce_measured_speed_caps(
@@ -3145,6 +3179,19 @@ class MotionSpeedLadderRuntime:
             "position_accuracy_passed": position_accuracy_passed,
             "checks_by_axis": checks,
         }
+
+    @staticmethod
+    def _rate_has_error_free_drive_readbacks(verdict: dict[str, Any]) -> bool:
+        checks = verdict.get("checks_by_axis")
+        return (
+            isinstance(checks, list)
+            and bool(checks)
+            and all(
+                isinstance(check, dict)
+                and check.get("drive_speed_readback_error_free") is True
+                for check in checks
+            )
+        )
 
     def _record_group_gate_outcome(
         self,
