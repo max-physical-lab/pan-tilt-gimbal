@@ -95,7 +95,10 @@ SPEED_ACCELERATION = 64
 POWER_CUT_CAN_TIMEOUT = 0.25
 CAN_STATUS_TIMEOUT = 0.25
 CAN_COMMAND_TIMEOUT = 0.45
-POSITION_ENCODER_TIMEOUT_RETRIES = 1
+# High-rate F5 traffic can delay a 0x31 reply during endpoint confirmation.
+# Allow two retries after the first timed-out request, but still fault closed
+# unless one of the three reads returns a fresh encoder coordinate.
+POSITION_ENCODER_TIMEOUT_RETRIES = 2
 POSITION_SPEED_FEEDBACK_INTERVAL_SECONDS = 0.1
 POSITION_SPEED_FEEDBACK_TIMEOUT_SECONDS = 0.25
 POSITION_ENCODER_CAPTURE_INTERVAL_SECONDS = 0.1
