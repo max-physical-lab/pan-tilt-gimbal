@@ -261,14 +261,14 @@ def api_safety_checks(payload):
         "control_api_healthy": payload.get("status") == "ok" and fresh,
         "motor_power_gpio17_is_low": power.get("enabled") is False and power.get("physical_level") == 0,
         "speed_leases_idle": set(leases) == {"1", "2"} and all(isinstance(v, dict) and v.get("active") is False for v in leases.values()),
-        "experiment_runtime_idle": experiment.get("state") in {"idle", "completed", "cancelled", "failed"},
+        "experiment_runtime_idle": experiment.get("state") in {"idle", "complete", "completed", "cancelled", "failed"},
         "motion_speed_ladder_idle": (
             "motion_speed_ladder" not in g
-            or speed_ladder.get("state") in {"idle", "completed", "cancelled", "failed"}
+            or speed_ladder.get("state") in {"idle", "complete", "completed", "cancelled", "failed"}
         ),
         "motion_duration_study_idle": (
             "motion_duration_study" not in g
-            or duration_study.get("state") in {"idle", "completed", "cancelled", "failed"}
+            or duration_study.get("state") in {"idle", "complete", "completed", "cancelled", "failed"}
         ),
         "planned_motion_is_idle": motion_idle,
     }
@@ -366,9 +366,9 @@ def check_release_runtime(rid, commit, hashes, *, baseline=None):
         "current_release_matches": CURRENT.is_symlink() and CURRENT.resolve() == (RELEASES / f"control-runtime-{rid[:12]}").resolve(),
         "process_release_matches": unit.get("ActiveState") == "active" and Path(f"/proc/{pid}/cwd").resolve() == (RELEASES / f"control-runtime-{rid[:12]}").resolve(),
         "loaded_artifact_hashes_match": identity.get("release_id") == rid and identity.get("process_id") == (int(pid) if pid.isdigit() else None) and reported_artifacts == expected_artifacts,
-        "api_status_ready": status.get("status") == "ok" and fresh and experiment.get("state") in {"idle", "completed", "cancelled", "failed"} and power.get("enabled") is False,
-        "motion_speed_ladder_idle": speed_ladder.get("state") in {"idle", "completed", "cancelled", "failed"},
-        "motion_duration_study_idle": duration_study.get("state") in {"idle", "completed", "cancelled", "failed"},
+        "api_status_ready": status.get("status") == "ok" and fresh and experiment.get("state") in {"idle", "complete", "completed", "cancelled", "failed"} and power.get("enabled") is False,
+        "motion_speed_ladder_idle": speed_ladder.get("state") in {"idle", "complete", "completed", "cancelled", "failed"},
+        "motion_duration_study_idle": duration_study.get("state") in {"idle", "complete", "completed", "cancelled", "failed"},
         "tilt_ratio_is_four_to_one": tilt.get("platform_scale_configured") is True and tilt.get("gear_reduction_ratio_motor_rev_per_platform_rev") == 4.0,
         "planned_position_mode_is_100hz": motion.get("requested_update_rate_hz") == 100 and set(axes) == {"1", "2"} and axes.get("2", {}).get("gear_reduction_ratio_motor_rev_per_platform_rev") == 4.0,
         "motor_power_gpio17_unchanged": power.get("physical_level") == 0 and power.get("enabled") is False,
