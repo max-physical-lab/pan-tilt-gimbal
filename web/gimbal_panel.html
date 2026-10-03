@@ -91,6 +91,7 @@
     .control-status-bar strong { color: #eef3ff; }
     .control-status-bar .status-on { color: #7fe0c1; }
     .control-status-bar .status-off { color: #ff9e9e; }
+    .control-status-bar .status-pending { color: #ffd38a; }
     .can-schedule-readout { display: grid; gap: 8px; }
     .can-schedule-readout p { margin: 0; overflow-wrap: anywhere; }
     @media (max-width: 520px) { .control-status-bar { gap: 6px 12px; padding: 8px 10px; font-size: 13px; } }
@@ -368,7 +369,7 @@
       <p id="can-encoder-axis-1-schedule">Pan Encoder：等待讀回</p>
       <p id="can-encoder-axis-2-schedule">Tilt Encoder：等待讀回</p>
     </div>
-    <p class="fan-note">這裡顯示唯一 CAN 控制程序的實際計數與 Encoder 樣本時間；輪詢請求數、收到的樣本數及 auto-return 設定分開呈現。資料過期時只代表讀回過期，不推定匯流排停止或馬達離線。</p>
+    <p class="fan-note">這裡顯示唯一 CAN 控制程序的實際計數與 Encoder 樣本時間；輪詢請求數、收到的樣本數及本服務收到確認的 auto-return 設定分開呈現。沒有本服務的設定紀錄不代表已讀回硬體設定。資料過期時只代表讀回過期，不推定匯流排停止或馬達離線。</p>
   </section>
   <section class="fan-panel" aria-label="Pi 主機板散熱">
     <div class="section-heading">
@@ -484,7 +485,7 @@
   </main>
 
   <script type="module">
-    import {createPoseControlPanel} from '/gimbal_pose_controls.mjs';
+    import {buildAxisControlStatus, buildControlModeStatus, createPoseControlPanel} from '/gimbal_pose_controls.mjs';
     import {axisTorqueControlState, isControlStatusFresh, motorPowerControlState} from '/gimbal_control_interlocks.mjs';
     const log = document.querySelector('#log');
     const show = value => { log.textContent = typeof value === 'string' ? value : JSON.stringify(value, null, 2); };
@@ -2002,26 +2003,18 @@
     }
     function renderControlStatusBar() {
       const mode = document.querySelector('#active-control-mode');
-      const poseMode = controlMode.value === 'position';
-      mode.textContent = poseMode ? '目標姿態' : '分軸角速度';
-      mode.className = `status-${currentStatusAgeSeconds != null && isControlStatusFresh(currentStatusAgeSeconds) ? 'on' : 'off'}`;
+      const modeState = poseController?.controlModeStatus() || buildControlModeStatus({
+        statusAgeSeconds: currentStatusAgeSeconds,
+        selectedMode: controlMode.value,
+        motionById: Object.fromEntries(latestMotionStatus),
+      });
+      mode.textContent = modeState.label;
+      mode.className = `status-${modeState.tone}`;
       for (const [id, selector] of [[1, '#pan-control-state'], [2, '#tilt-control-state']]) {
         const field = document.querySelector(selector);
-        const axis = latestAxisStatus.get(id);
-        if (currentStatusAgeSeconds == null || !isControlStatusFresh(currentStatusAgeSeconds)) {
-          field.textContent = '資料過期';
-          field.className = 'status-off';
-          continue;
-        }
-        if (!axis) {
-          field.textContent = '未確認';
-          field.className = 'status-off';
-          continue;
-        }
-        const online = axis.online === true ? '在線' : axis.online === false ? '離線' : '連線未確認';
-        const enabled = axis.can_enabled === true ? '保持' : axis.can_enabled === false ? '放鬆' : '力矩未確認';
-        field.textContent = `${online} · ${enabled}`;
-        field.className = axis.online === true && typeof axis.can_enabled === 'boolean' ? 'status-on' : 'status-off';
+        const axisState = buildAxisControlStatus(latestAxisStatus.get(id), currentStatusAgeSeconds);
+        field.textContent = axisState.label;
+        field.className = `status-${axisState.tone}`;
       }
     }
     function renderCanSchedulingDiagnostics(feedback, statusAgeSeconds) {
@@ -2057,8 +2050,10 @@
           return seconds == null ? '—' : `${(seconds * 1000).toFixed(1)} ms`;
         };
         const autoReturn = metrics?.auto_return_period_ms == null
-          ? (metrics?.auto_return_uncertain ? '設定狀態不確定' : '未設定')
-          : `${number(metrics.auto_return_period_ms)} ms${metrics.auto_return_uncertain ? '（設定不確定）' : ''}`;
+          ? (metrics?.auto_return_uncertain ? '設定狀態不確定' : '硬體狀態未確認')
+          : metrics.auto_return_uncertain
+            ? `試設 ${number(metrics.auto_return_period_ms)} ms（設定狀態不確定）`
+            : `收到 ${number(metrics.auto_return_period_ms)} ms 設定確認`;
         const source = latest?.source === 'poll' ? '輪詢回覆'
           : latest?.source === 'auto_return' ? '馬達主動回傳'
             : latest?.source === 'late_poll_response' ? '逾時後晚到回覆'
@@ -2736,6 +2731,7 @@
         const target = axisCard(nodeId)?.querySelector('[data-field="target"]');
         if (target) target.textContent = commandSpeedLabel(0, latestAxisStatus.get(nodeId) || nodeId);
       },
+      onModeStatusChange: renderControlStatusBar,
     });
     document.querySelectorAll('.axis').forEach(card => {
       const id = Number(card.dataset.axis);

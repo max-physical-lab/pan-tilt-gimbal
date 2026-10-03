@@ -11,6 +11,8 @@ def test_pose_request_payload_and_capability_interlock() -> None:
     source = r"""
       import assert from 'node:assert/strict';
       import {
+        buildAxisControlStatus,
+        buildControlModeStatus,
         buildLatestPoseRetargetRequest,
         buildPosePathRequest,
         createPoseControlPanel,
@@ -51,7 +53,7 @@ def test_pose_request_payload_and_capability_interlock() -> None:
       modeSelect.value = 'position';
       const calls = [];
       const modeTransitionEvents = [];
-      let modeStopStatus = 'ok';
+      let modeStopResponse = {status: 'ok'};
       let catchModeTransitionError = false;
       const panel = createPoseControlPanel({
         call: async (path, options) => {
@@ -60,7 +62,10 @@ def test_pose_request_payload_and_capability_interlock() -> None:
         },
         action: async callback => {
           modeTransitionEvents.push('action');
-          try { return await callback(); }
+          try {
+            await callback();
+            return true;
+          }
           catch (error) {
             if (catchModeTransitionError) return false;
             throw error;
@@ -68,12 +73,39 @@ def test_pose_request_payload_and_capability_interlock() -> None:
         },
         modeSelect,
         getSnapshot: () => snapshot,
-        stopAxis: async nodeId => { modeTransitionEvents.push(`stop-${nodeId}`); return {status: modeStopStatus}; },
+        stopAxis: async nodeId => { modeTransitionEvents.push(`stop-${nodeId}`); return modeStopResponse; },
         clearSpeedLease: nodeId => modeTransitionEvents.push(`clear-${nodeId}`),
+        onModeStatusChange: () => modeTransitionEvents.push('mode-status'),
       });
       const move = element('#pose-move');
       const retarget = element('#pose-retarget');
       const control = element('#pose-controls');
+      assert.deepEqual(buildAxisControlStatus({
+        online: false, can_enabled: null, error: 'status refresh in progress',
+      }, 0.1), {label: '更新中', tone: 'pending'});
+      assert.deepEqual(buildAxisControlStatus({online: false, can_enabled: null}, 3), {
+        label: '資料過期', tone: 'off',
+      });
+      assert.deepEqual(buildAxisControlStatus({
+        online: false, can_enabled: null, error: 'status refresh failed: timeout',
+      }, 0.1), {label: '未確認', tone: 'off'});
+      assert.deepEqual(buildAxisControlStatus({
+        online: false, can_enabled: null, error: 'motor power GPIO17 is off',
+      }, 0.1), {label: '未通電', tone: 'off'});
+      assert.deepEqual(buildControlModeStatus({
+        statusAgeSeconds: 3, selectedMode: 'position',
+        motionById: {1: {reference_captured: true}, 2: {reference_captured: true}},
+      }), {label: '未確認', tone: 'off'});
+      assert.deepEqual(buildControlModeStatus({
+        statusAgeSeconds: 0.1, selectedMode: 'position', transition: 'entering_position',
+      }), {label: '切換中：確認兩軸停止', tone: 'pending'});
+      assert.deepEqual(buildControlModeStatus({
+        statusAgeSeconds: 0.1, selectedMode: 'position', transition: 'position_stopped',
+      }), {label: '目標姿態（停止已確認，待擷取參考）', tone: 'pending'});
+      assert.deepEqual(buildControlModeStatus({
+        statusAgeSeconds: 0.1, selectedMode: 'position',
+        motionById: {1: {reference_captured: true}, 2: {reference_captured: true}},
+      }), {label: '目標姿態（後端已確認）', tone: 'on'});
       panel.updatePathStatus({});
       assert.equal(move.disabled, true, 'no capability readback must lock motion');
       assert.equal(control.hidden, false);
@@ -143,25 +175,47 @@ def test_pose_request_payload_and_capability_interlock() -> None:
       modeSelect.value = 'position';
       await modeSelect.listeners.change();
       assert.deepEqual(modeTransitionEvents, [
-        'clear-1', 'clear-2', 'action', 'stop-1', 'stop-2',
+        'mode-status', 'clear-1', 'clear-2', 'action', 'stop-1', 'stop-2', 'mode-status',
       ], 'both browser speed intents are cleared before the serialized stop requests');
       assert.equal(modeSelect.value, 'position');
+      assert.equal(panel.controlModeStatus().label, '目標姿態（停止已確認，待擷取參考）');
 
       modeTransitionEvents.length = 0;
       modeSelect.value = 'speed';
       await modeSelect.listeners.change();
-      assert.deepEqual(modeTransitionEvents, [], 'speed mode without position references needs no API transition');
+      assert.deepEqual(modeTransitionEvents, ['mode-status'], 'speed mode without references clears local pending status');
+      assert.equal(panel.controlModeStatus().label, '分軸角速度（後端已確認）');
 
       catchModeTransitionError = true;
-      modeStopStatus = 'degraded';
+      modeStopResponse = {status: 'degraded'};
       modeTransitionEvents.length = 0;
       modeSelect.value = 'position';
       await modeSelect.listeners.change();
       assert.deepEqual(modeTransitionEvents, [
-        'clear-1', 'clear-2', 'action', 'stop-1', 'stop-2',
+        'mode-status', 'clear-1', 'clear-2', 'action', 'stop-1', 'stop-2', 'mode-status',
       ]);
       assert.match(element('#pose-status').textContent, /停止未確認/);
+      assert.equal(panel.controlModeStatus().label, '停止未確認');
       assert.equal(calls.length, 2, 'a failed stop must not proceed to position reference capture');
+
+      modeStopResponse = {};
+      modeTransitionEvents.length = 0;
+      await element('#pose-capture').listeners.click();
+      assert.equal(panel.controlModeStatus().label, '姿態參考未確認');
+      assert.equal(calls.length, 2, 'a stop response without explicit status must not capture either reference');
+
+      modeStopResponse = {status: null};
+      await element('#pose-capture').listeners.click();
+      assert.equal(calls.length, 2, 'a null stop status must not capture either reference');
+
+      modeSelect.value = 'speed';
+      await modeSelect.listeners.change();
+      modeStopResponse = {};
+      modeSelect.value = 'position';
+      await modeSelect.listeners.change();
+      assert.equal(panel.controlModeStatus().label, '停止未確認');
+      assert.equal(calls.length, 2, 'a mode switch without explicit stop status must not report success');
+
       assert.deepEqual(buildPosePathRequest({
         panDegrees: -12.5, tiltDegrees: 24, tRefSeconds: 2.4, updateRateHz: 500,
       }), {

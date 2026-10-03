@@ -12,6 +12,47 @@ export function supportsLatestPoseRetarget(status) {
   return status?.capabilities?.latest_pose_retarget === true;
 }
 
+export function buildAxisControlStatus(axis, statusAgeSeconds) {
+  if (!isControlStatusFresh(statusAgeSeconds)) return {label: '資料過期', tone: 'off'};
+  if (!axis) return {label: '未確認', tone: 'off'};
+  if (axis.error === 'status refresh in progress') return {label: '更新中', tone: 'pending'};
+  if (String(axis.error || '').startsWith('status refresh failed:')) {
+    return {label: '未確認', tone: 'off'};
+  }
+  if (axis.error === 'motor power GPIO17 is off') return {label: '未通電', tone: 'off'};
+
+  const online = axis.online === true ? '在線' : axis.online === false ? '離線' : '連線未確認';
+  const enabled = axis.can_enabled === true ? '保持' : axis.can_enabled === false ? '放鬆' : '力矩未確認';
+  return {
+    label: `${online} · ${enabled}`,
+    tone: axis.online === true && typeof axis.can_enabled === 'boolean' ? 'on' : 'off',
+  };
+}
+
+export function buildControlModeStatus({statusAgeSeconds, selectedMode, motionById = {}, transition = null}) {
+  if (!isControlStatusFresh(statusAgeSeconds)) return {label: '未確認', tone: 'off'};
+  if (transition) {
+    const transitions = {
+      entering_position: {label: '切換中：確認兩軸停止', tone: 'pending'},
+      position_stopped: {label: '目標姿態（停止已確認，待擷取參考）', tone: 'pending'},
+      position_stop_unconfirmed: {label: '停止未確認', tone: 'off'},
+      capturing_position: {label: '擷取參考中…', tone: 'pending'},
+      position_capture_unconfirmed: {label: '姿態參考未確認', tone: 'off'},
+      releasing_position: {label: '解除姿態參考中…', tone: 'pending'},
+      position_release_unconfirmed: {label: '解除參考未確認', tone: 'off'},
+    };
+    if (transitions[transition]) return transitions[transition];
+  }
+
+  const capturedAxes = AXES.filter(id => motionById[id]?.reference_captured === true);
+  if (capturedAxes.length === AXES.length) {
+    return {label: '目標姿態（後端已確認）', tone: 'on'};
+  }
+  if (capturedAxes.length > 0) return {label: '姿態參考未完整', tone: 'off'};
+  if (selectedMode === 'position') return {label: '目標姿態（待擷取參考）', tone: 'pending'};
+  return {label: '分軸角速度（後端已確認）', tone: 'on'};
+}
+
 export function buildPosePathRequest({ panDegrees, tiltDegrees, tRefSeconds, updateRateHz }) {
   return {
     action: 'start',
@@ -35,12 +76,29 @@ export function createPoseControlPanel({
   getSnapshot,
   stopAxis,
   clearSpeedLease,
+  onModeStatusChange = () => {},
 }) {
   const controls = document.querySelector('#pose-controls');
   const status = document.querySelector('#pose-status');
   let tRefPathScalingSupported = false;
   let latestPoseRetargetSupported = false;
   let path = null;
+  let modeTransition = null;
+
+  function setModeTransition(transition) {
+    modeTransition = transition;
+    onModeStatusChange();
+  }
+
+  function controlModeStatus() {
+    const snapshot = getSnapshot();
+    return buildControlModeStatus({
+      statusAgeSeconds: snapshot.statusAgeSeconds,
+      selectedMode: modeSelect.value,
+      motionById: snapshot.motionById,
+      transition: modeTransition,
+    });
+  }
 
   function referencesCaptured(motionById) {
     return AXES.every(id => motionById[id]?.reference_captured === true);
@@ -166,8 +224,10 @@ export function createPoseControlPanel({
     }
   }
 
-  function releaseReferences() {
-    return action(async () => {
+  async function releaseReferences() {
+    if (getSnapshot().actionBusy) return false;
+    setModeTransition('releasing_position');
+    const released = await action(async () => {
       const snapshot = getSnapshot();
       if (!isControlStatusFresh(snapshot.statusAgeSeconds)) {
         throw new Error('位置狀態已過期，未解除位置參考。');
@@ -188,6 +248,8 @@ export function createPoseControlPanel({
       }
       modeSelect.value = 'speed';
     }, '位置參考已解除，回到分軸速度控制');
+    setModeTransition(released ? null : 'position_release_unconfirmed');
+    return released;
   }
 
   modeSelect.addEventListener('change', async () => {
@@ -201,9 +263,7 @@ export function createPoseControlPanel({
       // Revoke browser-side intent synchronously before the first await. Then
       // serialize the CAN stop after any request already in flight so an old
       // non-zero command cannot land after the mode change.
-      const modeStatus = document.querySelector('#active-control-mode');
-      modeStatus.textContent = '姿態模式切換中…';
-      modeStatus.className = 'status-off';
+      setModeTransition('entering_position');
       for (const nodeId of AXES) clearSpeedLease(nodeId);
       render();
       modeSelect.disabled = true;
@@ -214,17 +274,19 @@ export function createPoseControlPanel({
         if (failures.length) {
           throw new Error('未能確認兩軸速度命令已停止；姿態參考尚未擷取。請查看最新狀態後重試。');
         }
-        const rejected = results.find(result => result.value?.status && result.value.status !== 'ok');
+        const rejected = results.find(result => result.value?.status !== 'ok');
         if (rejected) {
           throw new Error('控制器未確認兩軸速度命令已停止；姿態參考尚未擷取。請查看最新狀態後重試。');
         }
       }, '兩軸速度意圖已清除並送出停止命令；可擷取姿態參考');
+      setModeTransition(stopped ? 'position_stopped' : 'position_stop_unconfirmed');
       if (stopped === false) {
         status.textContent = '速度意圖已清除，但兩軸停止未確認；請確認最新狀態後再擷取姿態參考。';
       }
       return stopped;
     }
     if (!hasAnyReference(motionById)) {
+      setModeTransition(null);
       render();
       return;
     }
@@ -243,53 +305,56 @@ export function createPoseControlPanel({
       render();
       return;
     }
-    const modeStatus = document.querySelector('#active-control-mode');
-    modeStatus.textContent = '正在解除姿態參考…';
-    modeStatus.className = 'status-off';
     void releaseReferences();
   });
 
-  document.querySelector('#pose-capture').addEventListener('click', () => action(async () => {
-    const snapshot = getSnapshot();
-    if (!isControlStatusFresh(snapshot.statusAgeSeconds)) throw new Error('位置狀態已過期，未擷取參考位置。');
-    if (!snapshot.motorPowerOn || AXES.some(id => snapshot.axesById[id]?.online !== true
-      || snapshot.axesById[id]?.can_enabled !== true)) {
-      throw new Error('兩軸電源、連線和 CAN 保持狀態須正常，未擷取參考位置。');
-    }
-    if (pathIsActive() || hasFault(snapshot.motionById)) {
-      throw new Error('姿態路徑正在執行或控制器回報故障；請先查看診斷狀態，未擷取參考位置。');
-    }
-    const captured = [];
-    try {
-      for (const nodeId of AXES) clearSpeedLease(nodeId);
-      const stopResults = await Promise.allSettled(AXES.map(nodeId => stopAxis(nodeId)));
-      if (stopResults.some(result => result.status === 'rejected'
-        || (result.value?.status && result.value.status !== 'ok'))) {
-        throw new Error('未能確認兩軸速度命令已停止，未擷取姿態參考。');
+  document.querySelector('#pose-capture').addEventListener('click', async () => {
+    if (getSnapshot().actionBusy) return false;
+    setModeTransition('capturing_position');
+    const captured = await action(async () => {
+      const snapshot = getSnapshot();
+      if (!isControlStatusFresh(snapshot.statusAgeSeconds)) throw new Error('位置狀態已過期，未擷取參考位置。');
+      if (!snapshot.motorPowerOn || AXES.some(id => snapshot.axesById[id]?.online !== true
+        || snapshot.axesById[id]?.can_enabled !== true)) {
+        throw new Error('兩軸電源、連線和 CAN 保持狀態須正常，未擷取參考位置。');
       }
-      for (const [nodeId, bounds] of [
-        [1, {minimum_angle_deg: -60, maximum_angle_deg: 60}],
-        [2, {minimum_angle_deg: null, maximum_angle_deg: null}],
-      ]) {
-        await call('/api/motion/position/reference', {
-          method: 'POST', body: JSON.stringify({node_id: nodeId, ...bounds}),
-        });
-        captured.push(nodeId);
-        clearSpeedLease(nodeId);
+      if (pathIsActive() || hasFault(snapshot.motionById)) {
+        throw new Error('姿態路徑正在執行或控制器回報故障；請先查看診斷狀態，未擷取參考位置。');
       }
-    } catch (error) {
-      for (const nodeId of captured.reverse()) {
-        try {
-          await call('/api/motion/position/release', {
-            method: 'POST', body: JSON.stringify({node_id: nodeId}),
-          });
-        } catch (releaseError) {
-          console.error('Failed to roll back partial pose reference capture', releaseError);
+      const captured = [];
+      try {
+        for (const nodeId of AXES) clearSpeedLease(nodeId);
+        const stopResults = await Promise.allSettled(AXES.map(nodeId => stopAxis(nodeId)));
+        if (stopResults.some(result => result.status === 'rejected'
+          || result.value?.status !== 'ok')) {
+          throw new Error('未能確認兩軸速度命令已停止，未擷取姿態參考。');
         }
+        for (const [nodeId, bounds] of [
+          [1, {minimum_angle_deg: -60, maximum_angle_deg: 60}],
+          [2, {minimum_angle_deg: null, maximum_angle_deg: null}],
+        ]) {
+          await call('/api/motion/position/reference', {
+            method: 'POST', body: JSON.stringify({node_id: nodeId, ...bounds}),
+          });
+          captured.push(nodeId);
+          clearSpeedLease(nodeId);
+        }
+      } catch (error) {
+        for (const nodeId of captured.reverse()) {
+          try {
+            await call('/api/motion/position/release', {
+              method: 'POST', body: JSON.stringify({node_id: nodeId}),
+            });
+          } catch (releaseError) {
+            console.error('Failed to roll back partial pose reference capture', releaseError);
+          }
+        }
+        throw error;
       }
-      throw error;
-    }
-  }, '已擷取兩軸參考位置；目標角度以這個位置為 0°'));
+    }, '已擷取兩軸參考位置；目標角度以這個位置為 0°');
+    setModeTransition(captured ? null : 'position_capture_unconfirmed');
+    return captured;
+  });
 
   document.querySelector('#pose-move').addEventListener('click', () => action(async () => {
     if (!tRefPathScalingSupported) throw new Error('控制服務尚未確認支援 T_ref 姿態路徑，未送出移動命令。');
@@ -369,5 +434,5 @@ export function createPoseControlPanel({
 
   document.querySelector('#pose-release').addEventListener('click', () => releaseReferences());
 
-  return {render, updatePathStatus};
+  return {render, updatePathStatus, controlModeStatus};
 }

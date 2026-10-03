@@ -61,9 +61,14 @@ def test_sticky_status_bar_reports_mode_and_both_axis_states() -> None:
     assert 'id="pan-control-state"' in shell
     assert 'id="tilt-control-state"' in shell
     assert "function renderControlStatusBar()" in html
-    assert "axis.online === true" in html
-    assert "axis.can_enabled === true" in html
-    assert "資料過期" in html
+    assert "buildAxisControlStatus(latestAxisStatus.get(id), currentStatusAgeSeconds)" in html
+    assert "buildControlModeStatus({" in html
+    pose = (PANEL.parent / "gimbal_pose_controls.mjs").read_text(encoding="utf-8")
+    assert "axis.error === 'status refresh in progress'" in pose
+    assert "return {label: '資料過期', tone: 'off'}" in pose
+    assert "transition: modeTransition" in pose
+    assert "停止已確認，待擷取參考" in pose
+    assert "目標姿態（後端已確認）" in pose
 
 
 def test_diagnostics_render_only_owner_reported_can_and_encoder_metrics() -> None:
@@ -87,8 +92,12 @@ def test_diagnostics_render_only_owner_reported_can_and_encoder_metrics() -> Non
         "poll_responses",
         "auto_return_period_ms",
         "latest?.age_seconds",
+        "硬體狀態未確認",
+        "收到 ${number(metrics.auto_return_period_ms)} ms 設定確認",
     ):
         assert field in html
+    assert "? '設定狀態不確定' : '未設定'" not in html
+    assert "沒有本服務的設定紀錄不代表已讀回硬體設定" in diagnostics
     assert "定時 500 Hz" not in diagnostics
     assert "Encoder 頻率設定值" not in diagnostics
 
