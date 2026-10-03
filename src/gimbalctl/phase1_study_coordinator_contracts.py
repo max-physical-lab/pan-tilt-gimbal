@@ -224,8 +224,26 @@ class CandidateAttempt:
     baseline_rate_trial: BaselineRateTrialReference | None = None
 
     def __post_init__(self) -> None:
+        if self.request is not None and not isinstance(self.request, MotionCandidateRequest):
+            raise ValueError("request must be a MotionCandidateRequest")
+        if self.baseline_rate_trial is not None and not isinstance(
+            self.baseline_rate_trial, BaselineRateTrialReference
+        ):
+            raise ValueError("baseline_rate_trial must be a BaselineRateTrialReference")
         if (self.request is None) == (self.baseline_rate_trial is None):
             raise ValueError("candidate attempts require exactly one request or baseline rate-trial reference")
+        if self.baseline_rate_trial is None:
+            return
+
+        source = self.baseline_rate_trial.assessment
+        if self.motion_acceptance is not source.motion_acceptance:
+            raise ValueError("baseline motion_acceptance must reference its source assessment")
+        if self.sample_resolution is not source.sample_resolution:
+            raise ValueError("baseline sample_resolution must reference its source assessment")
+        if self.verdict != source.verdict:
+            raise ValueError("baseline verdict must match its source assessment")
+        if self.reason != source.reason:
+            raise ValueError("baseline reason must match its source assessment")
 
 
 @dataclass(frozen=True, slots=True)

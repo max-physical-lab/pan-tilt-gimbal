@@ -1,9 +1,13 @@
 from __future__ import annotations
 
+from dataclasses import replace
+
 import pytest
 
 from gimbalctl.phase1_study_coordinator_contracts import (
     AxisRateAssessment,
+    BaselineRateTrialReference,
+    CandidateAttempt,
     CandidatePurpose,
     MotionCandidateCancelled,
     MotionCandidateCompleted,
@@ -180,6 +184,43 @@ def test_baseline_remains_best_after_lower_motion_failures_without_duplicate_run
         assert reference.assessment.axis_results == trial.axis_results
         assert attempt.motion_acceptance is trial.motion_acceptance
         assert attempt.sample_resolution is trial.sample_resolution
+
+
+@pytest.mark.parametrize(
+    ("field", "message"),
+    (
+        ("motion_acceptance", "baseline motion_acceptance"),
+        ("sample_resolution", "baseline sample_resolution"),
+        ("verdict", "baseline verdict"),
+        ("reason", "baseline reason"),
+    ),
+)
+def test_baseline_attempt_rejects_summary_fields_that_disagree_with_source(field: str, message: str) -> None:
+    rate_run = qualified_rate_run()
+    source = rate_run.rate_levels[0].trials[0]
+    attempt_fields = {
+        "request": None,
+        "motion_acceptance": source.motion_acceptance,
+        "sample_resolution": source.sample_resolution,
+        "verdict": source.verdict,
+        "reason": source.reason,
+        "baseline_rate_trial": BaselineRateTrialReference(
+            source.target_rate_hz,
+            rate_run.planner_start_t_ref_seconds,
+            source,
+        ),
+    }
+    if field == "motion_acceptance":
+        attempt_fields[field] = replace(source.motion_acceptance)
+    elif field == "sample_resolution":
+        attempt_fields[field] = replace(source.sample_resolution)
+    elif field == "verdict":
+        attempt_fields[field] = TrialVerdict.FAILED
+    else:
+        attempt_fields[field] = "altered summary"
+
+    with pytest.raises(ValueError, match=message):
+        CandidateAttempt(**attempt_fields)
 
 
 def test_real_motion_failure_alone_opens_bounded_bisection() -> None:

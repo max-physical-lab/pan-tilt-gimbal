@@ -384,6 +384,7 @@ def _baseline_attempt(trial: RateTrialAssessment, t_ref: float) -> CandidateAtte
         motion_acceptance=trial.motion_acceptance,
         sample_resolution=trial.sample_resolution,
         verdict=trial.verdict,
+        reason=trial.reason,
         baseline_rate_trial=BaselineRateTrialReference(trial.target_rate_hz, t_ref, trial),
     )
 
