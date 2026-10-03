@@ -26,6 +26,7 @@ from typing import Any
 
 
 TARGET = "chenliangyu@100.99.30.38"
+ADAPTER_VERSION = "2"
 TAILSCALE_IPV4 = "100.99.30.38"
 UNIT = "pan-tilt-gimbal-camera.service"
 UNIT_ARTIFACT = "deploy/pan-tilt-gimbal-camera.service"
@@ -845,7 +846,7 @@ def _backup_file(path: Path, directory: Path) -> dict[str, Any]:
     }
 
 
-def _make_backup(rid: str, hashes: dict[str, str]) -> tuple[Path, dict[str, Any]]:
+def _make_backup(rid: str, commit: str, hashes: dict[str, str]) -> tuple[Path, dict[str, Any]]:
     timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     directory = BACKUP_ROOT / f"{timestamp}-{rid[:12]}"
     BACKUP_ROOT.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -856,6 +857,10 @@ def _make_backup(rid: str, hashes: dict[str, str]) -> tuple[Path, dict[str, Any]
         value = {
             "schema": RUNTIME_SCHEMA,
             "release_id": rid,
+            "source_commit": commit,
+            "adapter_version": ADAPTER_VERSION,
+            "published_at_utc": datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
+            "artifact_hashes": hashes,
             "created_at_utc": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
             "files": files,
             "deployed_hashes": {
@@ -1336,7 +1341,7 @@ def _run_preflight(
     return {"status": "preflight", "release_id": rid, "passed": passed, "checks": checks, "state": state}
 
 
-def _run_apply(rid: str, hashes: dict[str, str], archive_path: str) -> dict[str, Any]:
+def _run_apply(rid: str, commit: str, hashes: dict[str, str], archive_path: str) -> dict[str, Any]:
     artifacts = _find_archive(archive_path, hashes)
     candidate_unit, candidate_config, candidate_supervisor = (
         artifacts[UNIT_ARTIFACT],
@@ -1354,7 +1359,7 @@ def _run_apply(rid: str, hashes: dict[str, str], archive_path: str) -> dict[str,
         if not all(checks.values()):
             raise DeployError("camera-stream preflight failed: " + ", ".join(key for key, value in checks.items() if not value))
         before_services = _preserved_snapshot()
-        backup_dir, backup_state = _make_backup(rid, hashes)
+        backup_dir, backup_state = _make_backup(rid, commit, hashes)
         original_camera_state = backup_state["camera_service_before"]
         try:
             if original_camera_state["load"] == "loaded":
@@ -1504,7 +1509,7 @@ def _remote_command(args: argparse.Namespace) -> int:
                 # files before calling this host preflight.
                 payload = _run_preflight(rid, hashes, b"", b"", b"")
             elif mode == "apply":
-                payload = _run_apply(rid, hashes, args.archive)
+                payload = _run_apply(rid, args.commit, hashes, args.archive)
             elif mode == "verify":
                 checks, state, backup_dir = _runtime_checks(rid, hashes)
                 payload = {

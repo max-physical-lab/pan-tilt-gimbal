@@ -25,6 +25,7 @@ from typing import Any
 
 
 TARGET = "chenliangyu@100.99.30.38"
+ADAPTER_VERSION = "2"
 ARTIFACT_PATHS = (
     "src/gimbalctl/__init__.py",
     "src/gimbalctl/axis_calibration.py",
@@ -720,7 +721,15 @@ def apply(rid, commit, hashes, data):
             if hashlib.sha256((new_dir / path).read_bytes()).hexdigest() != digest: raise RuntimeError("staged artifact hash mismatch: " + path)
         if manifest_path.exists() or manifest_path.is_symlink(): raise RuntimeError("runtime artifact manifest already exists")
         expected = {str(new_dir / path): digest for path, digest in hashes.items()}
-        manifest = {"schema":"pan-tilt-gimbal.runtime-artifacts.v1", "component":"gimbal-control-runtime", "release_id":rid, "artifacts":expected}
+        manifest = seal({
+            "schema":"pan-tilt-gimbal.runtime-artifacts.v1",
+            "component":"gimbal-control-runtime",
+            "release_id":rid,
+            "source_commit":commit,
+            "adapter_version":ADAPTER_VERSION,
+            "published_at_utc":datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
+            "artifacts":expected,
+        }, "manifest_sha256")
         manifest_bytes = (json.dumps(manifest, sort_keys=True, separators=(",", ":")) + "\n").encode()
         fd, local_manifest = tempfile.mkstemp(prefix="gimbal-runtime-manifest-")
         try:

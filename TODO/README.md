@@ -17,6 +17,7 @@ Phase 0 的角速度模式要保留為獨立模式。Phase 1 的姿態模式是�
 
 0. **已完成：清理 worktree 與分支**：[完成紀錄](DONE/00-worktree-and-branch-cleanup.md)。清理範圍、處置及限制記錄在已完成計畫中。
 0a. **先定模組邊界並拆解已知 god files**：[05 — 軟體架構與檔案責任](05-software-architecture-and-file-scope.md)。先盤點依賴及測試，再逐個抽離此次工作會碰到的職責；不在大 runtime 裡繼續加功能，也不做無關的全 repo 大重寫。
+0b. **五個運動控制大型模組深度盤點與重構順序**：[06 — 五模組重構深度盤點](06-five-module-refactor-deep-dive.md)。追清實際 callers、monolith 與 split API/RPC 的落差、測試及 release artifact，依賴順序拆分並退役過時研究政策。
 1. **已完成：固定研究資料範圍並重置歷史 session**：[清理紀錄](DONE/01-research-data-reset.md)。只刪除 `experiments/research/<session-id>/` 的 39 個已終止 session；程式、方法、工具、設定、部署收據與根目錄進度檔均保留。
 2. **Encoder/CAN 收發基礎設施**：保留單一 CAN owner，建立獨立接收與位置發送排程；先驗證 polling，再驗證 SERVO42D auto-return。先做到資料新鮮、收發可觀測和不互相阻塞，才用高刷新率數據判斷控制品質。
 3. **`T_ref` 路徑尺度**：以路徑長度正規化運動時間，移除「每次動作時間 T」作為直接操作選項。離線驗證路徑距離、`T_ref` 對實際規劃時間及規劃峰值的換算。
@@ -28,10 +29,13 @@ Phase 0 的角速度模式要保留為獨立模式。Phase 1 的姿態模式是�
 ## 計畫文件
 
 - [05 — 軟體架構與檔案責任](05-software-architecture-and-file-scope.md)
+- [06 — 五模組重構深度盤點](06-five-module-refactor-deep-dive.md)
 - [01 — Encoder 回授、Polling 與 Auto-return](01-encoder-feedback-and-auto-return.md)
 - [02 — `T_ref` 姿態路徑規劃與 Phase 1 研究](02-tref-motion-planning-and-phase1.md)
 - [03 — 分頁式操作面板與控制模式](03-panel-layout-and-control-modes.md)
 - [04 — Phase 2 位置串流與 Phase 3 輸入來源](04-phase2-streaming-and-phase3-inputs.md)
+
+計畫優先順序：06 定義五個舊大型模組的依賴拆分、研究 runner 退役和發布邊界；02 定義 `T_ref` 與 Phase 1 研究方法。實作 Phase 1 coordinator 時，必須依 06 Gate 4 同步更新 `docs/gimbal-motion-phase1-study.md` 的舊 duration-study 操作契約。
 
 ## 已完成計畫
 

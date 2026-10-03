@@ -578,7 +578,7 @@ def test_apply_failure_restores_absent_files_without_starting_other_services(
     release_id = deploy.release_identity("a" * 40, HASHES)
 
     with pytest.raises(deploy.DeployError, match="previous files/service state were restored"):
-        deploy._run_apply(release_id, HASHES, str(archive_path))
+        deploy._run_apply(release_id, "a" * 40, HASHES, str(archive_path))
 
     assert not unit_path.exists()
     assert not config_path.exists()

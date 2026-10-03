@@ -2,6 +2,22 @@
 
 The release CLI creates a commit-pinned JSON manifest, then applies only a saved manifest through a registered component adapter. It uses Python 3.13 and the standard library only.
 
+## Read-only runtime version inventory
+
+Use `./deploy/release-gimbal.sh status --compare <commit>` to compare Lyra's live services with any locally available Git commit. This path is independent of the checkout's `HEAD`, dirty files, and release-plan generation. It reads systemd state and process identity, the active release target, the running process's loaded-artifact fingerprint, sealed host release records, and the component health check; it does not restart services or operate GPIO/CAN. Each service is reported separately because components can be released at different commits.
+
+```sh
+./deploy/release-gimbal.sh status --compare afd04ab
+./deploy/release-gimbal.sh status --compare afd04ab --verbose
+./deploy/release-gimbal.sh status --compare afd04ab --json
+```
+
+The default table shows the proven running commit, its distance from the target, PID, health, and whether the process, active release link, protected record, and installed bytes agree. Verbose mode adds each release ID, process start time, service enabled/active state, per-file SHA-256, and the file-level difference between installed artifacts and that component's files at the target commit. JSON emits schema `pan-tilt-gimbal.release-status.v1` with those fields for tooling. A stopped service is shown as `未運行`; an active process whose source cannot be proven is `未知` with the reason. The commit distance counts Git commits, including documentation and other non-runtime changes. `artifact_diff` separately counts and names files that differ, so commit distance is not a count of changed runtime files. Diverged histories report each side's exclusive commit count; unrelated histories are identified explicitly.
+
+Older protected records without a source commit are resolved only when the release ID and the complete recorded artifact hashes match exactly one locally available commit. Missing or ambiguous evidence stays `未知`. A successful runtime identity needs agreement among process-reported loaded hashes, the active release, the protected release record, on-disk hashes, and health; disagreement is surfaced rather than attributed to one source. The query requires the target commit and candidate commits to exist in the local Git object database, but does not require the current checkout to be that target.
+
+`verify --manifest` is also read-only and validates the manifest against its own pinned commits, path list, schema, and hashes. It does not reclassify historical paths using today's component map. `apply` retains its current candidate, hash, adapter, allowlist, and preflight gates; a manifest that can be verified is not thereby eligible to apply.
+
 ```sh
 bash deploy/release-gimbal.sh plan --base <base-commit> > /tmp/gimbal-release.json
 bash deploy/release-gimbal.sh verify --manifest /tmp/gimbal-release.json --preflight > /tmp/gimbal-preflight.json

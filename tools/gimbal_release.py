@@ -37,11 +37,11 @@ APPROVED_IMU_OBSERVER_DEPLOYER_SHA256 = "99ad2e50e0ec53405f15bf5d0788a92d0c80c2e
 CAMERA_STREAM_DEPLOYER = "deploy/deploy-gimbal-camera-stream-release.sh"
 APPROVED_CAMERA_STREAM_DEPLOYER_SHA256 = "3b589df5c9d92e25924183ad24973a5852d74fb0be5e349559d5d9616b2f8aa7"
 CAMERA_STREAM_ENGINE = "tools/gimbal_camera_stream_deploy.py"
-APPROVED_CAMERA_STREAM_ENGINE_SHA256 = "fc82af9b31caf07a2b6fab984eb0fe890c828784213aa72e970c3c5f1960af95"
+APPROVED_CAMERA_STREAM_ENGINE_SHA256 = "946dce7690303ee33bfc78eaed7bd7e051dcea27efcb3ba47fc8d7d14964aabf"
 CONTROL_RUNTIME_DEPLOYER = "deploy/deploy-gimbal-control-runtime-release.sh"
 APPROVED_CONTROL_RUNTIME_DEPLOYER_SHA256 = "54f0ef9e665c717163405b1039d454c9af60901badb80cb45a4ab10f93c52e10"
 CONTROL_RUNTIME_ENGINE = "tools/gimbal_control_runtime_deploy.py"
-APPROVED_CONTROL_RUNTIME_ENGINE_SHA256 = "405840c0e118897583ee33f20070a15bdae5b1f49ed95c03d196fd155b67d562"
+APPROVED_CONTROL_RUNTIME_ENGINE_SHA256 = "0cb1e0437e31aa2bbc0a4ac7ddf9fc60b641a9f15aedbaab69cb7f4976c89687"
 CONTROL_RUNTIME_ARTIFACTS = (
     "src/gimbalctl/__init__.py",
     "src/gimbalctl/axis_calibration.py",
@@ -993,6 +993,57 @@ class GitRepository:
     def head(self) -> str:
         return self.resolve_commit("HEAD")
 
+    def commits(self) -> list[str]:
+        raw = self._run(["rev-list", "--all", "--"])
+        return [item for item in _decode(raw).splitlines() if COMMIT_RE.fullmatch(item)]
+
+    def commits_touching(self, *paths: str) -> list[str]:
+        raw = self._run(["log", "--all", "--format=%H", "--", *paths])
+        return [item for item in dict.fromkeys(_decode(raw).splitlines()) if COMMIT_RE.fullmatch(item)]
+
+    def is_ancestor(self, ancestor: str, descendant: str) -> bool:
+        completed = self.runner(
+            ["git", "merge-base", "--is-ancestor", ancestor, descendant],
+            cwd=self.root,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=False,
+        )
+        if completed.returncode not in {0, 1}:
+            detail = _decode(completed.stderr).strip()
+            raise ReleaseError(f"git merge-base failed: {detail}")
+        return completed.returncode == 0
+
+    def commit_distance(self, running: str, target: str) -> dict[str, Any]:
+        if running == target:
+            return {"relation": "same", "running_only": 0, "target_only": 0}
+        if self.is_ancestor(running, target):
+            count = int(_decode(self._run(["rev-list", "--count", f"{running}..{target}"])).strip())
+            return {"relation": "behind", "running_only": 0, "target_only": count}
+        if self.is_ancestor(target, running):
+            count = int(_decode(self._run(["rev-list", "--count", f"{target}..{running}"])).strip())
+            return {"relation": "ahead", "running_only": count, "target_only": 0}
+        merge_base = self.runner(
+            ["git", "merge-base", running, target],
+            cwd=self.root,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=False,
+        )
+        has_common_ancestor = merge_base.returncode == 0
+        left, right = _decode(
+            self._run(["rev-list", "--left-right", "--count", f"{running}...{target}"])
+        ).split()
+        return {
+            "relation": "diverged" if has_common_ancestor else "unrelated",
+            "running_only": int(left),
+            "target_only": int(right),
+        }
+
+    def blob_sha256(self, commit: str, path: str) -> str | None:
+        entry = self.file_at(commit, path)
+        return hashlib.sha256(entry[1]).hexdigest() if entry else None
+
     def changed_paths(self, base: str, commit: str) -> list[tuple[str, str]]:
         raw = self._run(["diff", "--no-ext-diff", "--no-renames", "--name-status", "-z", base, commit, "--"])
         fields = raw.split(b"\0")
@@ -1040,6 +1091,272 @@ class GitRepository:
             contents = self._run(["cat-file", "blob", object_id])
             return mode, contents
         return None
+
+
+STATUS_ARTIFACT_VARIABLES = {
+    "tailnet-panel": "TAILNET_PANEL_ARTIFACTS",
+    "gimbal-control-runtime": "CONTROL_RUNTIME_ARTIFACTS",
+    "imu-observer": "IMU_OBSERVER_ARTIFACTS",
+    "camera-stream": "CAMERA_STREAM_ARTIFACTS",
+}
+
+
+def _static_python_value(node: ast.AST, names: dict[str, Any]) -> Any:
+    if isinstance(node, ast.Constant):
+        return node.value
+    if isinstance(node, ast.Name):
+        return names[node.id]
+    if isinstance(node, ast.Starred):
+        return _static_python_value(node.value, names)
+    if isinstance(node, (ast.Tuple, ast.List)):
+        values: list[Any] = []
+        for item in node.elts:
+            value = _static_python_value(item, names)
+            if isinstance(item, ast.Starred):
+                values.extend(value)
+            else:
+                values.append(value)
+        return tuple(values) if isinstance(node, ast.Tuple) else values
+    raise ValueError("non-literal adapter artifact list")
+
+
+def _artifact_order_from_source(source_bytes: bytes, component: str) -> tuple[str, ...] | None:
+    try:
+        module = ast.parse(source_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, SyntaxError):
+        return None
+    assignments: dict[str, ast.AST] = {}
+    for node in module.body:
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name):
+                    assignments[target.id] = node.value
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.value is not None:
+            assignments[node.target.id] = node.value
+    values: dict[str, Any] = {}
+    for _ in range(len(assignments) + 1):
+        changed = False
+        for name, expression in assignments.items():
+            try:
+                value = _static_python_value(expression, values)
+            except (KeyError, ValueError):
+                continue
+            if values.get(name) != value:
+                values[name] = value
+                changed = True
+        if not changed:
+            break
+    value = values.get(STATUS_ARTIFACT_VARIABLES[component])
+    if isinstance(value, (tuple, list)) and all(isinstance(item, str) for item in value):
+        return tuple(value)
+    return None
+
+
+def _artifact_order_candidates(git: GitRepository, component: str, hashes: dict[str, str]) -> list[tuple[str, ...]]:
+    candidates: set[tuple[str, ...]] = set()
+    for commit in git.commits_touching("tools/gimbal_release.py"):
+        source = git.file_at(commit, "tools/gimbal_release.py")
+        if source is None:
+            continue
+        paths = _artifact_order_from_source(source[1], component)
+        if paths is not None and set(paths) == set(hashes):
+            candidates.add(paths)
+    current_paths = {
+        "tailnet-panel": TAILNET_PANEL_ARTIFACTS,
+        "gimbal-control-runtime": CONTROL_RUNTIME_ARTIFACTS,
+        "imu-observer": IMU_OBSERVER_ARTIFACTS,
+        "camera-stream": CAMERA_STREAM_ARTIFACTS,
+    }[component]
+    if set(current_paths) == set(hashes):
+        candidates.add(tuple(current_paths))
+    return sorted(candidates)
+
+
+def _status_release_id(commit: str, paths: tuple[str, ...], hashes: dict[str, str]) -> str | None:
+    if set(paths) != set(hashes) or any(not isinstance(value, str) or not SHA256_RE.fullmatch(value) for value in hashes.values()):
+        return None
+    digest = hashlib.sha256()
+    digest.update(f"source_commit={commit}\n".encode())
+    for path in paths:
+        digest.update(f"{path}={hashes[path]}\n".encode())
+    return digest.hexdigest()
+
+
+def _verified_status_commit(
+    git: GitRepository, component: dict[str, Any]
+) -> tuple[str | None, str, str | None]:
+    release_id = component.get("release_id")
+    hashes = component.get("artifact_hashes")
+    hashes = hashes if isinstance(hashes, dict) else {}
+    source_commit = component.get("source_commit")
+    if component.get("source_proof") == "sealed-release-record" and isinstance(source_commit, str):
+        try:
+            resolved = git.resolve_commit(source_commit)
+        except ReleaseError:
+            resolved = None
+        if resolved is not None and all(git.blob_sha256(resolved, path) == digest for path, digest in hashes.items()):
+            return resolved, "sealed-release-record-and-local-artifacts", None
+    if not isinstance(release_id, str) or not SHA256_RE.fullmatch(release_id) or not hashes:
+        return None, "unknown", str(component.get("source_reason") or "release record lacks a complete identity")
+    matches: list[str] = []
+    ordered_candidates = _artifact_order_candidates(git, str(component.get("component")), hashes)
+    for commit in git.commits():
+        if any(_status_release_id(commit, paths, hashes) == release_id for paths in ordered_candidates):
+            if all(git.blob_sha256(commit, path) == digest for path, digest in hashes.items()):
+                matches.append(commit)
+                if len(matches) > 1:
+                    break
+    if len(matches) == 1:
+        return matches[0], "unique-release-id-and-artifact-match", None
+    if not matches:
+        return None, "unknown", "no local Git commit reproduces the release id and complete artifact hashes"
+    return None, "unknown", "multiple local Git commits reproduce the recorded release identity"
+
+
+def _status_artifact_diff(git: GitRepository, target: str, hashes: dict[str, str]) -> dict[str, Any]:
+    changed: list[dict[str, Any]] = []
+    for path, deployed_digest in sorted(hashes.items()):
+        target_digest = git.blob_sha256(target, path)
+        if target_digest != deployed_digest:
+            changed.append({
+                "path": path,
+                "deployed_sha256": deployed_digest,
+                "target_sha256": target_digest,
+            })
+    return {
+        "compared_files": len(hashes),
+        "different_files": len(changed),
+        "changed_paths": changed,
+    }
+
+
+def _distance_label(distance: dict[str, Any] | None, reason: str | None = None) -> str:
+    if distance is None:
+        return "未知" + (f"（{reason}）" if reason else "")
+    relation = distance["relation"]
+    running_only = distance["running_only"]
+    target_only = distance["target_only"]
+    if relation == "same":
+        return "相同提交"
+    if relation == "behind":
+        return f"落後 {target_only} 個提交"
+    if relation == "ahead":
+        return f"超前 {running_only} 個提交"
+    if relation == "diverged":
+        return f"分岔：運行獨有 {running_only}／目標獨有 {target_only}"
+    return f"無共同祖先：運行獨有 {running_only}／目標獨有 {target_only}"
+
+
+def collect_runtime_status(root: Path, target_revision: str) -> dict[str, Any]:
+    git = GitRepository(root)
+    target = git.resolve_commit(target_revision)
+    script = root / "tools" / "gimbal_runtime_status.py"
+    try:
+        remote = subprocess.run(
+            [
+                "ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8",
+                "-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=2",
+                LYRA_TARGET, "sudo", "-n", "/usr/bin/python3", "-",
+            ],
+            input=script.read_bytes(),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=35,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise ReleaseError(f"Lyra runtime status query failed: {error}") from error
+    try:
+        snapshot = json.loads(_decode(remote.stdout))
+    except json.JSONDecodeError as error:
+        detail = _decode(remote.stderr).strip()
+        raise ReleaseError(f"Lyra returned invalid runtime status JSON: {detail or _decode(remote.stdout)}") from error
+    if remote.returncode or not isinstance(snapshot, dict) or snapshot.get("schema") != "pan-tilt-gimbal.runtime-status.v1":
+        raise ReleaseError(str(snapshot.get("error") if isinstance(snapshot, dict) else "Lyra runtime status response is invalid"))
+    components = snapshot.get("components")
+    if not isinstance(components, list):
+        raise ReleaseError("Lyra runtime status response has no component list")
+    for component in components:
+        if not isinstance(component, dict):
+            continue
+        commit, proof, reason = _verified_status_commit(git, component)
+        component["resolved_source_commit"] = commit
+        component["source_proof"] = proof
+        component["source_reason"] = reason
+        unit = component.get("service") if isinstance(component.get("service"), dict) else {}
+        process_active = unit.get("ActiveState") == "active"
+        component["running_commit"] = commit if process_active else None
+        component["distance_subject"] = "running_process" if process_active else "installed_release"
+        component["distance"] = (
+            {"relation": "same", "running_only": 0, "target_only": 0}
+            if commit == target
+            else git.commit_distance(commit, target) if commit else None
+        )
+        component["distance_text"] = _distance_label(component["distance"], reason)
+        if not process_active and commit:
+            component["distance_text"] = f"未運行；已安裝版本：{component['distance_text']}"
+        hashes = component.get("artifact_hashes")
+        component["artifact_diff"] = _status_artifact_diff(
+            git, target, hashes if isinstance(hashes, dict) else {}
+        )
+    return {
+        "schema": "pan-tilt-gimbal.release-status.v1",
+        "observed_at_utc": snapshot.get("observed_at_utc"),
+        "target_commit": target,
+        "host": snapshot.get("host"),
+        "components": components,
+    }
+
+
+def _print_status_table(result: dict[str, Any], *, verbose: bool) -> None:
+    labels = {
+        "tailnet-panel": "tailnet-panel",
+        "gimbal-control-runtime": "gimbal-control",
+        "imu-observer": "imu-observer",
+        "camera-stream": "camera-stream",
+    }
+    print(f"Lyra 運行版本（目標 {result['target_commit'][:7]}；觀測 {result['observed_at_utc']}）")
+    print(f"{'元件':<20} {'運行提交':<12} {'與目標距離':<32} {'程序／健康／一致性'}")
+    for component in result["components"]:
+        service = component.get("service", {})
+        process = component.get("process", {})
+        health = component.get("health", {})
+        running = component.get("running_commit")
+        if isinstance(running, str):
+            commit_label = running[:7]
+        else:
+            installed_commit = component.get("resolved_source_commit")
+            commit_label = (
+                "未知"
+                if service.get("ActiveState") == "active"
+                else f"未運行/{installed_commit[:7]}" if isinstance(installed_commit, str) else "未運行"
+            )
+        pid_label = f"PID {process['pid']}" if process.get("pid") else "無程序"
+        health_label = health.get("status", "未知")
+        consistency_label = "一致" if component.get("consistent") else "不一致"
+        print(
+            f"{labels.get(component.get('component'), component.get('component')):<20} "
+            f"{commit_label:<12} {component.get('distance_text', '未知'):<32} "
+            f"{pid_label}／{health_label}／{consistency_label}"
+        )
+        if verbose:
+            print(
+                f"  release={component.get('release_id') or '未知'} "
+                f"started={process.get('started_at') or '未知'} "
+                f"service={service.get('ActiveState')}/{service.get('SubState')} "
+                f"enabled={service.get('UnitFileState')} "
+                f"artifact-diff={component.get('artifact_diff', {}).get('different_files', 0)}"
+            )
+            if component.get("source_reason"):
+                print(f"  來源判定：{component['source_reason']}")
+            print(f"  交叉核對：{json.dumps(component.get('consistency', {}), ensure_ascii=False, sort_keys=True)}")
+            for path, digest in sorted(component.get("artifact_hashes", {}).items()):
+                print(f"  SHA256 {path} {digest}")
+            for difference in component.get("artifact_diff", {}).get("changed_paths", []):
+                print(
+                    f"  {difference['path']}: deployed={difference['deployed_sha256']} "
+                    f"target={difference['target_sha256'] or 'missing'}"
+                )
 
 
 def _file_record(git: GitRepository, commit: str, path: str, change: str) -> dict[str, Any]:
@@ -1568,6 +1885,9 @@ def revalidate_manifest(
     created = manifest.get("created_at_utc")
     if not isinstance(created, str):
         raise ReleaseError("Manifest has no creation time.")
+    if for_verify:
+        _validate_manifest_against_pinned_git(root, manifest, git=git)
+        return
     expected = build_manifest(
         root,
         base,
@@ -1581,6 +1901,82 @@ def revalidate_manifest(
     )
     if expected != manifest:
         raise ReleaseError("Manifest paths, hashes, component mapping, or service set no longer match Git.")
+
+
+def _validate_manifest_against_pinned_git(
+    root: Path, manifest: dict[str, Any], *, git: GitRepository | None = None
+) -> None:
+    """Validate a read-only receipt without reclassifying paths using today's map."""
+    git = git or GitRepository(root)
+    base = git.resolve_commit(str(manifest["base_commit"]))
+    commit = git.resolve_commit(str(manifest["commit"]))
+    actual_changes = sorted(git.changed_paths(base, commit), key=lambda entry: entry[1])
+    records = manifest.get("changed_files")
+    if not isinstance(records, list) or [(item.get("change"), item.get("path")) for item in records if isinstance(item, dict)] != actual_changes:
+        raise ReleaseError("Manifest changed paths do not match its pinned Git commits.")
+    record_by_path = {item["path"]: item for item in records if isinstance(item, dict) and isinstance(item.get("path"), str)}
+    if len(record_by_path) != len(records):
+        raise ReleaseError("Manifest contains duplicate or malformed changed-file records.")
+    for status, path in actual_changes:
+        expected_record = _file_record(git, commit, path, status)
+        supplied = record_by_path[path]
+        if any(supplied.get(key) != expected_record.get(key) for key in ("change", "mode", "sha256")):
+            raise ReleaseError(f"Manifest content hash does not match its pinned commit: {path}")
+    components = manifest.get("components")
+    if not isinstance(components, list):
+        raise ReleaseError("Manifest has no component list.")
+    component_ids: set[str] = set()
+    assigned_paths: set[str] = set()
+    restart_pairs: set[tuple[str, str]] = set()
+    for component in components:
+        if not isinstance(component, dict) or component.get("id") not in COMPONENTS:
+            raise ReleaseError("Manifest contains an unknown component.")
+        component_id = component["id"]
+        if component_id in component_ids:
+            raise ReleaseError("Manifest contains a duplicate component.")
+        component_ids.add(component_id)
+        changed_paths = component.get("changed_paths")
+        if not isinstance(changed_paths, list):
+            raise ReleaseError("Manifest component has malformed changed paths.")
+        for path in changed_paths:
+            record = record_by_path.get(path)
+            if record is None or record.get("component_id") != component_id or path in assigned_paths:
+                raise ReleaseError("Manifest component path assignments are inconsistent.")
+            assigned_paths.add(path)
+        spec = COMPONENTS[component_id]
+        if component.get("services") != spec["services"]:
+            raise ReleaseError("Manifest service actions differ from the read-only allowlist.")
+        for service in component["services"]:
+            if service["action"] in {"restart", "start", "enable-and-start"}:
+                restart_pairs.add((service["host"], service["unit"]))
+        for artifact in component.get("transfer_artifacts", []):
+            if not isinstance(artifact, dict):
+                raise ReleaseError("Manifest has a malformed artifact record.")
+            path = artifact.get("path")
+            if path == GENERATED_FIRMWARE_PATH and component_id == "legacy-tft-migration":
+                source = git.file_at(commit, "tools/gimbal_tft_display.py")
+                actual_hash = hashlib.sha256(firmware_bytes_from_source(source[1])).hexdigest() if source else None
+            else:
+                entry = git.file_at(commit, path) if isinstance(path, str) else None
+                actual_hash = hashlib.sha256(entry[1]).hexdigest() if entry else None
+                if entry and artifact.get("mode") != entry[0]:
+                    raise ReleaseError(f"Manifest artifact mode differs from its pinned commit: {path}")
+            if actual_hash is None or artifact.get("sha256") != actual_hash:
+                raise ReleaseError(f"Manifest artifact hash differs from its pinned commit: {path}")
+        for key in ("deployer", "adapter_engine"):
+            artifact = component.get(key)
+            if artifact is None:
+                continue
+            if not isinstance(artifact, dict) or not isinstance(artifact.get("path"), str):
+                raise ReleaseError(f"Manifest has a malformed {key} record.")
+            entry = git.file_at(commit, artifact["path"])
+            if entry is None or artifact.get("mode") != entry[0] or artifact.get("sha256") != hashlib.sha256(entry[1]).hexdigest():
+                raise ReleaseError(f"Manifest {key} hash differs from its pinned commit.")
+    if assigned_paths != set(record_by_path):
+        raise ReleaseError("Manifest changed-file records are not fully assigned to components.")
+    expected_restart = [{"host": host, "unit": unit} for host, unit in sorted(restart_pairs)]
+    if manifest.get("restart_set") != expected_restart:
+        raise ReleaseError("Manifest restart set differs from its component services.")
 
 
 def _load_preflight(path: Path, manifest: dict[str, Any], *, now: datetime | None = None) -> dict[str, Any]:
@@ -2474,6 +2870,45 @@ def _run_control_runtime_adapter(
 def verify_release(root: Path, manifest: dict[str, Any], *, preflight: bool = False) -> dict[str, Any]:
     revalidate_manifest(root, manifest, check_dirty=preflight, for_verify=not preflight)
     runtime_components = [item for item in manifest["components"] if item["services"]]
+    status_component_ids = set(STATUS_ARTIFACT_VARIABLES)
+    if (
+        not preflight
+        and runtime_components
+        and all(item.get("id") in status_component_ids for item in runtime_components)
+    ):
+        live = collect_runtime_status(root, manifest["commit"])
+        live_by_id = {item.get("component"): item for item in live["components"] if isinstance(item, dict)}
+        reports = []
+        for component in runtime_components:
+            current = live_by_id.get(component["id"], {})
+            expected_id = _release_id(component, manifest["commit"])
+            unit_state = current.get("service", {})
+            active = unit_state.get("ActiveState") == "active"
+            matching = current.get("release_id") == expected_id
+            consistency_ok = current.get("consistent") is True
+            health = current.get("health", {})
+            health_ok = health.get("healthy") is True if active else health.get("healthy") in {None, True}
+            reports.append({
+                "id": component["id"],
+                "expected_release_id": expected_id,
+                "source_commit": manifest["commit"],
+                "passed": matching and consistency_ok and health_ok,
+                "running_commit": current.get("running_commit"),
+                "release_id": current.get("release_id"),
+                "service": unit_state,
+                "process": current.get("process"),
+                "health": health,
+                "consistent": consistency_ok,
+                "artifact_diff": current.get("artifact_diff"),
+                "source_reason": current.get("source_reason"),
+            })
+        return {
+            "schema": "pan-tilt-gimbal.release-verification.v1",
+            "manifest_sha256": manifest["manifest_sha256"],
+            "passed": all(item["passed"] for item in reports),
+            "components": reports,
+            "verification_source": "live read-only runtime status",
+        }
     if not runtime_components:
         return {
             "schema": "pan-tilt-gimbal.release-verification.v1",
@@ -3472,6 +3907,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="allow a non-HEAD candidate for read-only review; apply will still refuse it",
     )
 
+    status = commands.add_parser("status", help="read-only Lyra runtime inventory compared with a Git commit")
+    status.add_argument("--compare", required=True, help="commit to compare with each component's running release")
+    status.add_argument("--json", action="store_true", help="emit machine-readable JSON")
+    status.add_argument("--verbose", action="store_true", help="show release ids, process times, services and file hashes")
+
     apply = commands.add_parser("apply", help="apply a saved, preflighted manifest through its allowlisted deployer")
     apply.add_argument("--manifest", type=Path, required=True)
     apply.add_argument("--preflight", type=Path, required=True)
@@ -3505,6 +3945,13 @@ def main(argv: list[str] | None = None, *, root: Path | None = None) -> int:
                 allow_non_head=args.allow_non_head,
             )
             _print_json(manifest)
+            return 0
+        if args.command == "status":
+            result = collect_runtime_status(root, args.compare)
+            if args.json:
+                _print_json(result)
+            else:
+                _print_status_table(result, verbose=args.verbose)
             return 0
         if args.command == "apply":
             manifest = load_manifest(args.manifest)

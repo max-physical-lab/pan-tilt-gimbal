@@ -57,6 +57,17 @@ def runtime_release_identity(
             raise RuntimeError("runtime artifact manifest component mismatch")
         if record.get("release_id") != release_id:
             raise RuntimeError("runtime artifact manifest release id mismatch")
+        supplied_manifest_digest = record.get("manifest_sha256")
+        if supplied_manifest_digest is not None:
+            unsigned_manifest = {key: value for key, value in record.items() if key != "manifest_sha256"}
+            expected_manifest_digest = hashlib.sha256(
+                json.dumps(unsigned_manifest, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+            ).hexdigest()
+            if supplied_manifest_digest != expected_manifest_digest:
+                raise RuntimeError("runtime artifact manifest digest mismatch")
+            source_commit = record.get("source_commit")
+            if not isinstance(source_commit, str) or not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", source_commit):
+                raise RuntimeError("runtime artifact manifest source commit is invalid")
         raw_artifacts = record.get("artifacts")
         if not isinstance(raw_artifacts, dict) or not raw_artifacts:
             raise RuntimeError("runtime artifact manifest contains no artifact hashes")

@@ -29,6 +29,7 @@ from urllib.request import Request, urlopen
 
 
 TARGET = "chenliangyu@100.99.30.38"
+ADAPTER_VERSION = "2"
 TAILSCALE_IPV4 = "100.99.30.38"
 API_STATUS_URL = f"http://{TAILSCALE_IPV4}:8765/api/status"
 OBSERVER_UNIT = "pan-tilt-gimbal-imu-observer.service"
@@ -498,13 +499,17 @@ def _base_preflight(release_id: str) -> tuple[dict[str, bool], dict[str, Any]]:
     return checks, state
 
 
-def _runtime_manifest(release_path: Path, rid: str, hashes: dict[str, str]) -> dict[str, Any]:
-    return {
+def _runtime_manifest(release_path: Path, rid: str, commit: str, hashes: dict[str, str]) -> dict[str, Any]:
+    return _seal({
         "schema": RUNTIME_ARTIFACT_SCHEMA,
         "component": "imu-observer",
         "release_id": rid,
+        "source_commit": commit,
+        "adapter_version": ADAPTER_VERSION,
+        "published_at_utc": datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
+        "artifact_hashes": hashes,
         "artifacts": {str(release_path.joinpath(*PurePosixPath(path).parts)): hashes[path] for path in ARTIFACT_PATHS},
-    }
+    }, "manifest_sha256")
 
 
 def _write_atomic(path: Path, data: bytes, mode: int = 0o644) -> None:
@@ -958,7 +963,7 @@ def remote_apply(rid: str, commit: str, hashes: dict[str, str], archive_path: st
                 path = staging.joinpath(*PurePosixPath(relative).parts)
                 path.parent.mkdir(parents=True, exist_ok=True)
                 _write_atomic(path, content, mode=0o644)
-            runtime_artifacts = _runtime_manifest(release_path, rid, hashes)
+            runtime_artifacts = _runtime_manifest(release_path, rid, commit, hashes)
             _write_atomic(staging / "runtime-artifacts.json", (json.dumps(runtime_artifacts, sort_keys=True) + "\n").encode())
             release_env = (
                 f"GIMBAL_RELEASE_ID={rid}\n"

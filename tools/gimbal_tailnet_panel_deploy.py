@@ -24,6 +24,7 @@ from urllib.error import URLError
 from urllib.request import Request, urlopen
 
 
+ADAPTER_VERSION = "2"
 TARGET = "chenliangyu@100.99.30.38"
 HOST_NAME = "lyra-monitor"
 TAILNET_DOMAIN = "lyra-monitor.tail8c391d.ts.net"
@@ -948,8 +949,12 @@ def remote_apply(rid: str, commit: str, hashes: dict[str, str], archive_path: st
                 "schema": "pan-tilt-gimbal.runtime-artifacts.v1",
                 "component": "tailnet-panel",
                 "release_id": rid,
+                "source_commit": commit,
+                "adapter_version": ADAPTER_VERSION,
+                "published_at_utc": datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
                 "artifacts": artifacts,
             }
+            artifact_record["manifest_sha256"] = hashlib.sha256(_json_bytes(artifact_record)).hexdigest()
             (release_path / "runtime-artifacts.json").write_text(
                 json.dumps(artifact_record, indent=2, sort_keys=True) + "\n", encoding="utf-8"
             )
@@ -996,6 +1001,7 @@ def remote_apply(rid: str, commit: str, hashes: dict[str, str], archive_path: st
                 "release_id": rid,
                 "source_commit": commit,
                 "artifact_hashes": hashes,
+                "adapter_version": ADAPTER_VERSION,
                 "backup_directory": str(backup_dir),
                 "previous_release_id": previous_id,
                 "previous_release_path": str(previous_path) if previous_path else None,
@@ -1010,6 +1016,7 @@ def remote_apply(rid: str, commit: str, hashes: dict[str, str], archive_path: st
                 "preserved_services_before": preserved_before,
                 "preserved_services_after": preserved_after,
                 "created_at_utc": datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
+                "published_at_utc": datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
             }
         )
         STATE_ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)

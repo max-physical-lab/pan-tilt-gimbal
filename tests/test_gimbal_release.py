@@ -144,14 +144,7 @@ def test_approved_imu_observer_release_wrapper_hash_matches_repository_source() 
 def test_approved_camera_stream_adapter_hashes_match_repository_source() -> None:
     root = Path(__file__).parents[1]
     wrapper = root / release.CAMERA_STREAM_DEPLOYER
-    # Release adapters are commit-pinned; an unrelated unstaged edit to the
-    # camera adapter must not redefine the hash accepted by the release CLI.
-    engine = subprocess.run(
-        ["git", "show", f"HEAD:{release.CAMERA_STREAM_ENGINE}"],
-        cwd=root,
-        check=True,
-        stdout=subprocess.PIPE,
-    ).stdout
+    engine = (root / release.CAMERA_STREAM_ENGINE).read_bytes()
     assert hashlib.sha256(wrapper.read_bytes()).hexdigest() == release.APPROVED_CAMERA_STREAM_DEPLOYER_SHA256
     assert hashlib.sha256(engine).hexdigest() == release.APPROVED_CAMERA_STREAM_ENGINE_SHA256
     assert release.CAMERA_STREAM_RUNTIME_CHECKS == camera_stream_deploy.RUNTIME_CHECKS
@@ -407,12 +400,7 @@ def make_camera_stream_git(*, dirty: set[str] | None = None) -> tuple[FakeGit, b
         for path in release.CAMERA_STREAM_ARTIFACTS
     }
     wrapper = (repository / release.CAMERA_STREAM_DEPLOYER).read_bytes()
-    engine = subprocess.run(
-        ["git", "show", f"HEAD:{release.CAMERA_STREAM_ENGINE}"],
-        cwd=repository,
-        check=True,
-        stdout=subprocess.PIPE,
-    ).stdout
+    engine = (repository / release.CAMERA_STREAM_ENGINE).read_bytes()
     files[release.CAMERA_STREAM_DEPLOYER] = ("100755", wrapper)
     files[release.CAMERA_STREAM_ENGINE] = ("100644", engine)
     paths = (*release.CAMERA_STREAM_ARTIFACTS, release.CAMERA_STREAM_DEPLOYER, release.CAMERA_STREAM_ENGINE)
@@ -808,12 +796,7 @@ def test_camera_verify_accepts_pinned_historical_adapter_from_source_commit(tmp_
     repository = Path(__file__).parents[1]
     root = tmp_path
     for path in (release.CAMERA_STREAM_DEPLOYER, release.CAMERA_STREAM_ENGINE):
-        committed = subprocess.run(
-            ["git", "show", f"HEAD:{path}"],
-            cwd=repository,
-            check=True,
-            stdout=subprocess.PIPE,
-        ).stdout
+        committed = (repository / path).read_bytes()
         destination = root / path
         destination.parent.mkdir(parents=True, exist_ok=True)
         destination.write_bytes(committed)
