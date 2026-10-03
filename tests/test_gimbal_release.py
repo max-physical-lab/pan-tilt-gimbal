@@ -126,6 +126,28 @@ def _control_api_identity_paths() -> tuple[str, ...]:
     return tuple(Path(*path_parts(item)).as_posix() for item in assignment.value.elts)
 
 
+def _index_blob(root: Path, path: str) -> bytes:
+    """Read candidate bytes without letting an unstaged edit redefine approval."""
+    return subprocess.run(
+        ["git", "show", f":{path}"],
+        cwd=root,
+        check=True,
+        stdout=subprocess.PIPE,
+    ).stdout
+
+
+def _index_constant(root: Path, path: str, name: str) -> str:
+    module = ast.parse(_index_blob(root, path).decode("utf-8"))
+    for node in module.body:
+        if isinstance(node, ast.Assign) and any(
+            isinstance(target, ast.Name) and target.id == name for target in node.targets
+        ):
+            value = ast.literal_eval(node.value)
+            assert isinstance(value, str)
+            return value
+    raise AssertionError(f"candidate index has no literal {name} in {path}")
+
+
 def test_approved_tft_migration_deployer_hash_matches_repository_source() -> None:
     deployer = Path(__file__).parents[1] / release.MIGRATION_DEPLOYER
     assert hashlib.sha256(deployer.read_bytes()).hexdigest() == release.APPROVED_MIGRATION_DEPLOYER_SHA256
@@ -141,22 +163,30 @@ def test_approved_imu_observer_release_wrapper_hash_matches_repository_source() 
     assert hashlib.sha256(deployer.read_bytes()).hexdigest() == release.APPROVED_IMU_OBSERVER_DEPLOYER_SHA256
 
 
-def test_approved_camera_stream_adapter_hashes_match_repository_source() -> None:
+def test_approved_camera_stream_adapter_hashes_match_candidate_index() -> None:
     root = Path(__file__).parents[1]
-    wrapper = root / release.CAMERA_STREAM_DEPLOYER
-    engine = (root / release.CAMERA_STREAM_ENGINE).read_bytes()
-    assert hashlib.sha256(wrapper.read_bytes()).hexdigest() == release.APPROVED_CAMERA_STREAM_DEPLOYER_SHA256
-    assert hashlib.sha256(engine).hexdigest() == release.APPROVED_CAMERA_STREAM_ENGINE_SHA256
+    wrapper = _index_blob(root, release.CAMERA_STREAM_DEPLOYER)
+    engine = _index_blob(root, release.CAMERA_STREAM_ENGINE)
+    approved_wrapper = _index_constant(root, "tools/gimbal_release.py", "APPROVED_CAMERA_STREAM_DEPLOYER_SHA256")
+    approved_engine = _index_constant(root, "tools/gimbal_release.py", "APPROVED_CAMERA_STREAM_ENGINE_SHA256")
+    assert approved_wrapper == release.APPROVED_CAMERA_STREAM_DEPLOYER_SHA256
+    assert approved_engine == release.APPROVED_CAMERA_STREAM_ENGINE_SHA256
+    assert hashlib.sha256(wrapper).hexdigest() == approved_wrapper
+    assert hashlib.sha256(engine).hexdigest() == approved_engine
     assert release.CAMERA_STREAM_RUNTIME_CHECKS == camera_stream_deploy.RUNTIME_CHECKS
     assert release.CAMERA_STREAM_PREFLIGHT_CHECKS == camera_stream_deploy.PREFLIGHT_CHECKS
 
 
 def test_approved_control_runtime_adapter_hashes_and_remote_source_match() -> None:
     root = Path(__file__).parents[1]
-    wrapper = root / release.CONTROL_RUNTIME_DEPLOYER
-    engine = root / release.CONTROL_RUNTIME_ENGINE
-    assert hashlib.sha256(wrapper.read_bytes()).hexdigest() == release.APPROVED_CONTROL_RUNTIME_DEPLOYER_SHA256
-    assert hashlib.sha256(engine.read_bytes()).hexdigest() == release.APPROVED_CONTROL_RUNTIME_ENGINE_SHA256
+    wrapper = _index_blob(root, release.CONTROL_RUNTIME_DEPLOYER)
+    engine = _index_blob(root, release.CONTROL_RUNTIME_ENGINE)
+    approved_wrapper = _index_constant(root, "tools/gimbal_release.py", "APPROVED_CONTROL_RUNTIME_DEPLOYER_SHA256")
+    approved_engine = _index_constant(root, "tools/gimbal_release.py", "APPROVED_CONTROL_RUNTIME_ENGINE_SHA256")
+    assert approved_wrapper == release.APPROVED_CONTROL_RUNTIME_DEPLOYER_SHA256
+    assert approved_engine == release.APPROVED_CONTROL_RUNTIME_ENGINE_SHA256
+    assert hashlib.sha256(wrapper).hexdigest() == approved_wrapper
+    assert hashlib.sha256(engine).hexdigest() == approved_engine
     compile(control_runtime_deploy.REMOTE_SOURCE, "<control-runtime-remote>", "exec")
     remote_checks = ast.parse(control_runtime_deploy.REMOTE_SOURCE)
     constants = {
@@ -399,8 +429,8 @@ def make_camera_stream_git(*, dirty: set[str] | None = None) -> tuple[FakeGit, b
         path: ("100644", (repository / path).read_bytes())
         for path in release.CAMERA_STREAM_ARTIFACTS
     }
-    wrapper = (repository / release.CAMERA_STREAM_DEPLOYER).read_bytes()
-    engine = (repository / release.CAMERA_STREAM_ENGINE).read_bytes()
+    wrapper = _index_blob(repository, release.CAMERA_STREAM_DEPLOYER)
+    engine = _index_blob(repository, release.CAMERA_STREAM_ENGINE)
     files[release.CAMERA_STREAM_DEPLOYER] = ("100755", wrapper)
     files[release.CAMERA_STREAM_ENGINE] = ("100644", engine)
     paths = (*release.CAMERA_STREAM_ARTIFACTS, release.CAMERA_STREAM_DEPLOYER, release.CAMERA_STREAM_ENGINE)
@@ -695,6 +725,37 @@ def test_tailnet_panel_release_plan_pins_exact_runtime_artifacts(tmp_path: Path,
     assert component["services"] == [release._service("pan-tilt-gimbal-panel.service", "restart")]
 
 
+def test_verify_uses_panel_adapter_gates_and_never_status_comparison(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / release.REPOSITORY_NAME
+    root.mkdir()
+    git, deployer = make_tailnet_panel_git()
+    monkeypatch.setattr(release, "APPROVED_TAILNET_PANEL_DEPLOYER_SHA256", hashlib.sha256(deployer).hexdigest())
+    manifest = release.build_manifest(root, "base", git=git)
+    adapter_result = {
+        "passed": False,
+        "checks": {"service_active": False, "tailscale_https_route_ready": False},
+        "process": {"pid": 0},
+        "tailnet_url": None,
+    }
+    with (
+        patch.object(release, "revalidate_manifest"),
+        patch.object(release, "_run_tailnet_panel_adapter", return_value=adapter_result) as adapter,
+        patch.object(
+            release.gimbal_release_status,
+            "collect_runtime_status",
+            side_effect=AssertionError("status --compare is not a verifier"),
+        ),
+    ):
+        result = release.verify_release(root, manifest)
+
+    adapter.assert_called_once()
+    assert adapter.call_args.args[1] == "verify"
+    assert result["passed"] is False
+    assert result["components"][0]["checks"] == adapter_result["checks"]
+
+
 def _make_imu_observer_preflight(manifest: dict) -> dict:
     receipt = {
         "schema": release.PREFLIGHT_SCHEMA,
@@ -796,7 +857,7 @@ def test_camera_verify_accepts_pinned_historical_adapter_from_source_commit(tmp_
     repository = Path(__file__).parents[1]
     root = tmp_path
     for path in (release.CAMERA_STREAM_DEPLOYER, release.CAMERA_STREAM_ENGINE):
-        committed = (repository / path).read_bytes()
+        committed = _index_blob(repository, path)
         destination = root / path
         destination.parent.mkdir(parents=True, exist_ok=True)
         destination.write_bytes(committed)

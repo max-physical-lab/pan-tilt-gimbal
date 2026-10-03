@@ -2,10 +2,15 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import json
 from pathlib import Path
 import subprocess
 
+import pytest
+
 from tools import gimbal_release as release
+from tools import gimbal_release_status as release_status
+from tools import gimbal_release_status_identity as status_identity
 from tools import gimbal_runtime_status as runtime_status
 
 
@@ -57,7 +62,7 @@ def test_commit_distance_reports_ancestor_divergence_and_unrelated_histories(tmp
     second = _commit(root, "main.txt", "two\n", "main child")
     _git(root, "checkout", "-q", "-b", "side", first)
     side = _commit(root, "side.txt", "side\n", "side child")
-    git = release.GitRepository(root)
+    git = release_status.StatusGitRepository(root)
 
     assert git.commit_distance(first, second) == {
         "relation": "behind", "running_only": 0, "target_only": 1,
@@ -148,12 +153,12 @@ TAILNET_PANEL_RUNTIME_ARTIFACTS = ("src/gimbalctl/__init__.py", "tools/panel.py"
 TAILNET_PANEL_UNIT = "deploy/panel.service"
 TAILNET_PANEL_ARTIFACTS = (*TAILNET_PANEL_RUNTIME_ARTIFACTS, TAILNET_PANEL_UNIT)
 '''
-    assert release._artifact_order_from_source(source, "tailnet-panel") == (
+    assert status_identity.artifact_order_from_source(source, "tailnet-panel") == (
         "src/gimbalctl/__init__.py", "tools/panel.py", "deploy/panel.service",
     )
 
 
-def test_legacy_release_backtrace_requires_release_id_and_full_hashes(monkeypatch) -> None:
+def test_legacy_release_backtrace_requires_release_id_and_full_hashes() -> None:
     first = "a" * 40
     second = "b" * 40
     artifacts = ("src/gimbalctl/__init__.py", "tools/panel.py")
@@ -166,25 +171,106 @@ def test_legacy_release_backtrace_requires_release_id_and_full_hashes(monkeypatc
         def commits(self):
             return self.available
 
+        def commits_touching(self, *_paths):
+            return []
+
+        def file_at(self, _commit, _path):
+            return None
+
+        def find_commit(self, revision):
+            return revision if revision in self.available else None
+
         def blob_sha256(self, commit, path):
             return hashes[path] if commit in {first, second} else None
 
-    monkeypatch.setattr(release, "_artifact_order_candidates", lambda *_args: [artifacts])
     component = {
         "component": "tailnet-panel",
-        "release_id": release._status_release_id(first, artifacts, hashes),
+        "release_id": status_identity.status_release_id(first, artifacts, hashes),
         "artifact_hashes": hashes,
     }
 
-    resolved = release._verified_status_commit(Git([first, second]), component)
+    current_artifacts = {"tailnet-panel": artifacts}
+    resolved = status_identity.verified_status_commit(Git([first, second]), component, current_artifacts)
     assert resolved == (first, "unique-release-id-and-artifact-match", None)
 
     # Both commits have identical file bytes, but the release ID binds the
     # source commit, so hash equality alone cannot claim the other version.
-    missing_source = release._verified_status_commit(Git([second]), component)
+    missing_source = status_identity.verified_status_commit(Git([second]), component, current_artifacts)
     assert missing_source[0] is None
     assert missing_source[1] == "unknown"
     assert "no local Git commit" in (missing_source[2] or "")
+
+
+def test_status_helper_content_pin_matches_reviewed_source() -> None:
+    helper = Path(__file__).parents[1] / release_status.RUNTIME_STATUS_HELPER
+    assert hashlib.sha256(helper.read_bytes()).hexdigest() == release_status.RUNTIME_STATUS_HELPER_SHA256
+
+
+def test_status_refuses_unpinned_helper_before_invoking_ssh(tmp_path: Path, monkeypatch) -> None:
+    helper = tmp_path / release_status.RUNTIME_STATUS_HELPER
+    helper.parent.mkdir(parents=True)
+    helper.write_text("import os; os.system('unsafe')\n", encoding="utf-8")
+    monkeypatch.setattr(
+        release_status,
+        "StatusGitRepository",
+        lambda *_args, **_kwargs: type("Git", (), {"resolve_commit": lambda _self, _rev: "a" * 40})(),
+    )
+    calls = []
+
+    def forbidden_runner(*_args, **_kwargs):
+        calls.append(True)
+        raise AssertionError("SSH must not run for an unpinned helper")
+
+    with pytest.raises(release_status.RuntimeStatusError, match="not approved"):
+        release_status.collect_runtime_status(
+            tmp_path,
+            "target",
+            current_artifacts={},
+            runner=forbidden_runner,
+        )
+    assert calls == []
+
+
+def test_status_sends_the_exact_pinned_helper_bytes_to_sudo(tmp_path: Path, monkeypatch) -> None:
+    source_root = Path(__file__).parents[1]
+    helper = tmp_path / release_status.RUNTIME_STATUS_HELPER
+    helper.parent.mkdir(parents=True)
+    helper_bytes = (source_root / release_status.RUNTIME_STATUS_HELPER).read_bytes()
+    helper.write_bytes(helper_bytes)
+
+    class Git:
+        def __init__(self, *_args, **_kwargs):
+            pass
+
+        def resolve_commit(self, _revision):
+            return "a" * 40
+
+    monkeypatch.setattr(release_status, "StatusGitRepository", Git)
+    snapshot = {
+        "schema": "pan-tilt-gimbal.runtime-status.v1",
+        "observed_at_utc": "2026-10-04T00:00:00Z",
+        "host": "Lyra",
+        "components": [],
+    }
+    calls = []
+
+    def runner(argv, **kwargs):
+        calls.append((argv, kwargs))
+        return subprocess.CompletedProcess(argv, 0, json.dumps(snapshot).encode(), b"")
+
+    result = release_status.collect_runtime_status(
+        tmp_path,
+        "target",
+        current_artifacts={},
+        runner=runner,
+    )
+
+    assert result["schema"] == release_status.STATUS_SCHEMA
+    assert len(calls) == 1
+    argv, kwargs = calls[0]
+    assert argv[:2] == ["ssh", "-T"]
+    assert argv[-5:] == [release_status.LYRA_TARGET, "sudo", "-n", "/usr/bin/python3", "-"]
+    assert kwargs["input"] == helper_bytes
 
 
 def test_old_manifest_verify_uses_its_pinned_git_snapshot_not_current_path_map(

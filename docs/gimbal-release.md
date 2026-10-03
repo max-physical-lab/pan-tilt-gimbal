@@ -4,7 +4,7 @@ The release CLI creates a commit-pinned JSON manifest, then applies only a saved
 
 ## Read-only runtime version inventory
 
-Use `./deploy/release-gimbal.sh status --compare <commit>` to compare Lyra's live services with any locally available Git commit. This path is independent of the checkout's `HEAD`, dirty files, and release-plan generation. It reads systemd state and process identity, the active release target, the running process's loaded-artifact fingerprint, sealed host release records, and the component health check; it does not restart services or operate GPIO/CAN. Each service is reported separately because components can be released at different commits.
+Use `./deploy/release-gimbal.sh status --compare <commit>` to compare Lyra's live services with any locally available Git commit. The local status client is isolated from release planning and component verification. It reads systemd state and process identity, the active release target, the running process's loaded-artifact fingerprint, sealed host release records, and the component health check; it does not restart services or operate GPIO/CAN. Each service is reported separately because components can be released at different commits. Before sending the remote helper to `sudo`, the client verifies its bytes against the reviewed SHA-256 pin in `tools/gimbal_release_status.py`; a changed or missing helper is rejected before SSH runs. Updating that privileged helper requires an explicit pin update and review.
 
 ```sh
 ./deploy/release-gimbal.sh status --compare afd04ab
@@ -16,7 +16,7 @@ The default table shows the proven running commit, its distance from the target,
 
 Older protected records without a source commit are resolved only when the release ID and the complete recorded artifact hashes match exactly one locally available commit. Missing or ambiguous evidence stays `未知`. A successful runtime identity needs agreement among process-reported loaded hashes, the active release, the protected release record, on-disk hashes, and health; disagreement is surfaced rather than attributed to one source. The query requires the target commit and candidate commits to exist in the local Git object database, but does not require the current checkout to be that target.
 
-`verify --manifest` is also read-only and validates the manifest against its own pinned commits, path list, schema, and hashes. It does not reclassify historical paths using today's component map. `apply` retains its current candidate, hash, adapter, allowlist, and preflight gates; a manifest that can be verified is not thereby eligible to apply.
+`status --compare` is an inventory and comparison view, not deployment acceptance. `verify --manifest` validates the manifest against its own pinned commits, path list, schema, and hashes, then calls the matching component adapter's verifier and preserves all of that adapter's gates. For example, tailnet-panel verification also checks its systemd state, loaded release artifacts, local health endpoints, and exact Tailscale Serve route. Status health or version comparison cannot replace those checks. Verification does not reclassify historical paths using today's component map. `apply` retains its current candidate, hash, adapter, allowlist, and preflight gates; a manifest that can be verified is not thereby eligible to apply.
 
 ```sh
 bash deploy/release-gimbal.sh plan --base <base-commit> > /tmp/gimbal-release.json
