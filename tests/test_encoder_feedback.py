@@ -9,13 +9,14 @@ import pytest
 from gimbalctl.encoder_feedback import EncoderFeedback
 from gimbalctl.can_rx_dispatcher import CanRxDispatcher
 from gimbalctl.gimbal_can import (
+    AutoReturnAckStatus,
     CanFrame,
     CanProtocolError,
     CanReceiveOwnershipError,
     CanTimeout,
     GimbalCanError,
     auto_return_command,
-    decode_auto_return_status,
+    decode_auto_return_ack,
     decode_raw_encoder,
     encode_slcan,
     mks_command,
@@ -128,8 +129,23 @@ def test_auto_return_command_and_ack_protocol() -> None:
     command = auto_return_command(1, 0x35, 20)
     assert command == CanFrame(1, bytes.fromhex("01 35 00 14 4B"))
     assert auto_return_command(2, 0x35, 0).data == bytes.fromhex("01 35 00 00 38")
-    assert decode_auto_return_status(_reply(1, 0x01, bytes.fromhex("35 01")), expected_code=0x35)
-    assert not decode_auto_return_status(_reply(1, 0x01, bytes.fromhex("35 00")), expected_code=0x35)
+    assert (
+        decode_auto_return_ack(_reply(1, 0x01, bytes.fromhex("35 01")), expected_code=0x35)
+        is AutoReturnAckStatus.ACCEPTED
+    )
+    assert (
+        decode_auto_return_ack(_reply(1, 0x01, bytes.fromhex("35 00")), expected_code=0x35)
+        is AutoReturnAckStatus.REJECTED
+    )
+    # A successful ACK means the configuration was accepted; the requested
+    # period determines whether that accepted configuration enables or disables
+    # periodic transmission.
+    assert (
+        decode_auto_return_ack(_reply(2, 0x01, bytes.fromhex("35 01")), expected_code=0x35)
+        is AutoReturnAckStatus.ACCEPTED
+    )
+    with pytest.raises(CanProtocolError, match="invalid auto-return status"):
+        decode_auto_return_ack(_reply(1, 0x01, bytes.fromhex("35 02")), expected_code=0x35)
     with pytest.raises(ValueError, match="period_ms"):
         auto_return_command(1, 0x35, 65_536)
 
@@ -394,6 +410,61 @@ def test_auto_return_is_acknowledged_and_disabled_during_close() -> None:
 
     feedback.close()
     assert bus.sent[-1] == auto_return_command(1, 0x35, 0)
+
+
+def test_auto_return_state_and_samples_are_isolated_per_axis() -> None:
+    bus = FakeCanBus()
+    feedback = EncoderFeedback(
+        bus,
+        axis_to_node={1: 1, 2: 2},
+        receive_timeout=0.003,
+    )
+    feedback.start()
+    try:
+        feedback.configure_auto_return(1, period_ms=20)
+        assert feedback.metrics().axes[1].auto_return_state == "enabled"
+        assert feedback.metrics().axes[2].auto_return_state == "unknown"
+
+        bus.frames.put(_encoder_reply(1, 100))
+        bus.frames.put(_encoder_reply(2, 200))
+        _wait_for(lambda: feedback.latest(1) is not None and feedback.latest(2) is not None)
+
+        pan = feedback.latest(1)
+        tilt = feedback.latest(2)
+        assert pan is not None and pan.source == "auto_return"
+        assert pan.node_id == 1 and pan.axis == 1 and pan.sequence == 1
+        assert pan.received_at_monotonic > 0 and pan.received_at_utc > 0
+        assert pan.request_sequence is None
+        assert tilt is not None and tilt.source == "unknown"
+        assert tilt.node_id == 2 and tilt.axis == 2 and tilt.sequence == 1
+        assert tilt.received_at_monotonic > 0 and tilt.received_at_utc > 0
+
+        feedback.configure_auto_return(2, period_ms=30)
+        bus.frames.put(_encoder_reply(1, 110))
+        bus.frames.put(_encoder_reply(2, 210))
+        _wait_for(
+            lambda: feedback.latest(1).sequence == 2 and feedback.latest(2).sequence == 2
+        )
+        pan = feedback.latest(1)
+        tilt = feedback.latest(2)
+        assert pan is not None and pan.source == "auto_return"
+        assert tilt is not None and tilt.source == "auto_return"
+        assert pan.received_at_monotonic <= tilt.received_at_monotonic
+        assert feedback.metrics().axes[1].auto_return_sample_count == 2
+        assert feedback.metrics().axes[2].auto_return_sample_count == 1
+
+        feedback.configure_auto_return(1, period_ms=0)
+        assert feedback.metrics().axes[1].auto_return_state == "disabled"
+        assert feedback.metrics().axes[2].auto_return_state == "enabled"
+
+        bus.auto_return_status = 0
+        with pytest.raises(GimbalCanError, match="rejected"):
+            feedback.configure_auto_return(1, period_ms=40)
+        assert feedback.metrics().axes[1].auto_return_state == "disabled"
+        assert feedback.metrics().axes[2].auto_return_state == "enabled"
+        bus.auto_return_status = 1
+    finally:
+        feedback.close()
 
 
 def test_auto_return_rate_uses_received_frames_not_configured_period() -> None:

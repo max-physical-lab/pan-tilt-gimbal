@@ -26,6 +26,7 @@ import threading
 import termios
 import time
 from dataclasses import dataclass
+from enum import Enum
 from typing import Iterable
 
 
@@ -60,6 +61,13 @@ class CanProtocolError(GimbalCanError):
 
 class CanReceiveOwnershipError(GimbalCanError):
     """A caller tried to read CAN while another in-process receiver owns RX."""
+
+
+class AutoReturnAckStatus(Enum):
+    """Status returned after accepting or rejecting a 0x01 configuration."""
+
+    REJECTED = "rejected"
+    ACCEPTED = "accepted"
 
 
 @dataclass(frozen=True)
@@ -435,8 +443,17 @@ def auto_return_command(can_id: int, parameter_code: int, period_ms: int) -> Can
     )
 
 
-def decode_auto_return_status(frame: CanFrame, *, expected_code: int) -> bool:
-    """Validate a 0x01 configuration ACK and return its success status."""
+def decode_auto_return_ack(
+    frame: CanFrame, *, expected_code: int
+) -> AutoReturnAckStatus:
+    """Decode whether a 0x01 configuration command was accepted.
+
+    The reply's status byte acknowledges the configuration request; it does
+    not report whether periodic transmission is currently enabled. In
+    particular, an accepted request with a zero period is a successful disable
+    acknowledgement too. The requested period determines the resulting stream
+    state at the caller.
+    """
 
     _validate_reply(frame, 0x01)
     if len(frame.data) != 4:
@@ -451,7 +468,11 @@ def decode_auto_return_status(frame: CanFrame, *, expected_code: int) -> bool:
     status = frame.data[2]
     if status not in {0, 1}:
         raise CanProtocolError(f"invalid auto-return status: {status}")
-    return status == 1
+    return (
+        AutoReturnAckStatus.ACCEPTED
+        if status == 1
+        else AutoReturnAckStatus.REJECTED
+    )
 
 
 def set_current_position_zero_command(can_id: int) -> CanFrame:

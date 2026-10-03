@@ -11,13 +11,14 @@ from typing import Callable, Mapping
 
 from .can_rx_dispatcher import CanRxDispatcher, CanRxMetrics
 from .gimbal_can import (
+    AutoReturnAckStatus,
     CanFrame,
     CanProtocolError,
     CanTimeout,
     GimbalCanError,
     SlcanBus,
     auto_return_command,
-    decode_auto_return_status,
+    decode_auto_return_ack,
     decode_raw_encoder,
     mks_command,
 )
@@ -463,8 +464,10 @@ class EncoderFeedback:
                 )
                 if not replies:
                     raise CanTimeout(f"no 0x01 auto-return acknowledgement from CAN ID 0x{node_id:03x}")
-                enabled = decode_auto_return_status(replies[0], expected_code=ENCODER_PARAMETER_CODE)
-                if not enabled:
+                acknowledgement = decode_auto_return_ack(
+                    replies[0], expected_code=ENCODER_PARAMETER_CODE
+                )
+                if acknowledgement is AutoReturnAckStatus.REJECTED:
                     acknowledged_rejection = True
                     raise GimbalCanError(
                         f"SERVO42D rejected encoder auto-return on CAN ID 0x{node_id:03x}"
