@@ -91,17 +91,19 @@ def qualified_rate_run(*, minimum: float = 5.0) -> RateQualificationRun:
         segment_count=2,
         successful_writes_per_segment=(6, 6),
     )
-    trial = RateTrialAssessment(
-        rate,
-        1,
-        axes,
-        # This is calculated from actual typed motion evidence, not a synthetic
-        # empty success object.
-        assess_motion_acceptance(passing_motion()),
-        resolution,
-        TrialVerdict.PASSED,
+    trials = tuple(
+        RateTrialAssessment(
+            rate,
+            number,
+            axes,
+            # Each baseline attempt retains its own actual evidence object.
+            assess_motion_acceptance(passing_motion()),
+            resolution,
+            TrialVerdict.PASSED,
+        )
+        for number in range(1, 4)
     )
-    level = RateLevelAssessment(rate, RateLevelVerdict.QUALIFIED, (trial, trial, trial), floor)
+    level = RateLevelAssessment(rate, RateLevelVerdict.QUALIFIED, trials, floor)
     return RateQualificationRun(start, rate, (level,), floor, None)
 
 
@@ -134,11 +136,38 @@ def test_crossing_floor_substitutes_and_actually_runs_the_floor_candidate() -> N
 
 def test_baseline_at_floor_is_not_sent_as_a_duplicate_search_candidate() -> None:
     port = FakeCandidatePort()
-    result = make_workflow(port, minimum=0.01).run()
+    rate_run = qualified_rate_run(minimum=0.01)
+    result = Phase1TRefSearchWorkflow(plan=plan(0.01), rate_run=rate_run, port=port).run()
 
-    assert [call.t_ref_seconds for call in port.calls] == [0.02, 0.02, 0.02]
-    assert [call.purpose for call in port.calls] == [CandidatePurpose.REPRODUCIBILITY] * 3
+    assert port.calls == []
     assert result.outcome is StudyOutcome.FASTEST_WITHIN_TESTED_FLOOR
+    assert result.best_reproducible_t_ref_seconds == 0.02
+    baseline_trials = rate_run.rate_levels[0].trials
+    assert len(result.reproducibility_attempts) == len(baseline_trials) == 3
+    for attempt, trial in zip(result.reproducibility_attempts, baseline_trials, strict=True):
+        assert attempt.request is None
+        assert attempt.source_rate_trial_number == trial.trial_number
+        assert attempt.motion_acceptance is trial.motion_acceptance
+        assert attempt.sample_resolution is trial.sample_resolution
+        assert attempt.verdict is trial.verdict
+
+
+def test_baseline_remains_best_after_lower_motion_failures_without_duplicate_runs() -> None:
+    port = FakeCandidatePort(lambda _: tracking_failure())
+    rate_run = qualified_rate_run(minimum=1.0)
+    result = Phase1TRefSearchWorkflow(plan=plan(1.0), rate_run=rate_run, port=port).run()
+
+    assert [call.t_ref_seconds for call in port.calls] == pytest.approx([1.6, 1.8])
+    assert all(call.purpose is not CandidatePurpose.REPRODUCIBILITY for call in port.calls)
+    assert result.outcome is StudyOutcome.FASTEST_REPRODUCIBLE_T_REF
+    assert result.best_reproducible_t_ref_seconds == 2.0
+    baseline_trials = rate_run.rate_levels[0].trials
+    assert len(result.reproducibility_attempts) == len(baseline_trials) == 3
+    for attempt, trial in zip(result.reproducibility_attempts, baseline_trials, strict=True):
+        assert attempt.request is None
+        assert attempt.source_rate_trial_number == trial.trial_number
+        assert attempt.motion_acceptance is trial.motion_acceptance
+        assert attempt.sample_resolution is trial.sample_resolution
 
 
 def test_real_motion_failure_alone_opens_bounded_bisection() -> None:

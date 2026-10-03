@@ -179,11 +179,30 @@ class RateQualificationRun:
 
 @dataclass(frozen=True, slots=True)
 class CandidateAttempt:
-    request: MotionCandidateRequest
+    """One search or reproducibility result with an explicit evidence source.
+
+    ``request`` is present for trials issued through the candidate port. A
+    selected-rate baseline trial reused for reproducibility has no candidate
+    request; ``source_rate_trial_number`` links its original evidence in
+    ``RateQualificationRun.rate_levels``.
+    """
+
+    request: MotionCandidateRequest | None
     motion_acceptance: MotionAcceptanceResult | None
     sample_resolution: SampleResolutionDecision | None
     verdict: TrialVerdict
     reason: str | None = None
+    source_rate_trial_number: int | None = None
+
+    def __post_init__(self) -> None:
+        if (self.request is None) != (self.source_rate_trial_number is not None):
+            raise ValueError("candidate attempts require a request or a source rate trial number")
+        if self.source_rate_trial_number is not None and (
+            isinstance(self.source_rate_trial_number, bool)
+            or not isinstance(self.source_rate_trial_number, int)
+            or self.source_rate_trial_number < 1
+        ):
+            raise ValueError("source_rate_trial_number must be a positive integer")
 
 
 @dataclass(frozen=True, slots=True)

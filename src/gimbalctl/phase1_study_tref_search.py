@@ -13,6 +13,7 @@ from .phase1_study_coordinator_contracts import (
     Phase1StudyPlan,
     RateLevelVerdict,
     RateQualificationRun,
+    RateTrialAssessment,
     StudyOutcome,
     TRefSearchRun,
     TrialVerdict,
@@ -62,8 +63,8 @@ class Phase1TRefSearchWorkflow:
             )
         start = self.rate_run.planner_start_t_ref_seconds
         floor = self.rate_run.sample_floor_seconds
-        baseline = self._qualified_baseline(rate)
-        if floor is None or baseline is None:
+        baseline_trials = self._qualified_baseline(rate)
+        if floor is None or baseline_trials is None:
             return TRefSearchRun(
                 StudyOutcome.FAILED,
                 (),
@@ -72,6 +73,8 @@ class Phase1TRefSearchWorkflow:
                 "qualified rate is missing its sample floor or baseline motion evidence",
             )
 
+        baseline = baseline_trials[0].motion_acceptance
+        assert baseline is not None
         # Reuse the selected rate's actual first trial as the upper bracket; the
         # rate workflow has already retained all three individual baseline rows.
         passing = TRefCandidateResult(start, motion_acceptance=baseline)
@@ -170,15 +173,21 @@ class Phase1TRefSearchWorkflow:
         if terminal is not None:
             return TRefSearchRun(terminal[0], tuple(attempts), (), None, terminal[1])
 
-        repeats: list[CandidateAttempt] = []
-        for _ in range(RATE_TRIALS_PER_LEVEL):
-            ordinal += 1
-            attempt, _, failure = self._run_candidate(
-                rate, best_t_ref, CandidatePurpose.REPRODUCIBILITY, ordinal, floor
-            )
-            repeats.append(attempt)
-            if failure is not None:
-                return TRefSearchRun(failure[0], tuple(attempts), tuple(repeats), None, failure[1])
+        if best_t_ref == start:
+            # The qualification trials are the frozen initial candidate. Reuse
+            # those exact assessments instead of rerunning the same baseline;
+            # each attempt retains its original rate-trial number for provenance.
+            repeats = [_baseline_attempt(trial) for trial in baseline_trials]
+        else:
+            repeats = []
+            for _ in range(RATE_TRIALS_PER_LEVEL):
+                ordinal += 1
+                attempt, _, failure = self._run_candidate(
+                    rate, best_t_ref, CandidatePurpose.REPRODUCIBILITY, ordinal, floor
+                )
+                repeats.append(attempt)
+                if failure is not None:
+                    return TRefSearchRun(failure[0], tuple(attempts), tuple(repeats), None, failure[1])
 
         if not all(attempt.verdict is TrialVerdict.PASSED for attempt in repeats):
             return TRefSearchRun(
@@ -204,7 +213,7 @@ class Phase1TRefSearchWorkflow:
             )
         return TRefSearchRun(outcome, tuple(attempts), tuple(repeats), best_t_ref, stop_reason)
 
-    def _qualified_baseline(self, rate: int) -> MotionAcceptanceResult | None:
+    def _qualified_baseline(self, rate: int) -> tuple[RateTrialAssessment, ...] | None:
         level = next(
             (level for level in self.rate_run.rate_levels if level.target_rate_hz == rate),
             None,
@@ -213,10 +222,17 @@ class Phase1TRefSearchWorkflow:
             level is None
             or level.verdict is not RateLevelVerdict.QUALIFIED
             or len(level.trials) != RATE_TRIALS_PER_LEVEL
-            or any(trial.verdict is not TrialVerdict.PASSED for trial in level.trials)
+            or any(
+                trial.verdict is not TrialVerdict.PASSED
+                or trial.motion_acceptance is None
+                or trial.motion_acceptance.status is not MotionAcceptanceStatus.PASSED
+                or trial.sample_resolution is None
+                or trial.sample_resolution.status is not SampleResolutionStatus.AVAILABLE
+                for trial in level.trials
+            )
         ):
             return None
-        return level.trials[0].motion_acceptance
+        return level.trials
 
     def _run_candidate(
         self,
@@ -357,6 +373,18 @@ def _attempt(
     reason: str | None = None,
 ) -> CandidateAttempt:
     return CandidateAttempt(request, motion, resolution, verdict, reason)
+
+
+def _baseline_attempt(trial: RateTrialAssessment) -> CandidateAttempt:
+    """Reference one actual rate-trial assessment without fabricating a request."""
+
+    return CandidateAttempt(
+        request=None,
+        motion_acceptance=trial.motion_acceptance,
+        sample_resolution=trial.sample_resolution,
+        verdict=trial.verdict,
+        source_rate_trial_number=trial.trial_number,
+    )
 
 
 def _reason(reason: str, fallback: str) -> str:
