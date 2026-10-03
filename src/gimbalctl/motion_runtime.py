@@ -40,6 +40,7 @@ from .motion_axis_profiles import (
 )
 from .motion_snapshot import MotionAxisSnapshotV1, MotionStatusSnapshotV1
 from .motion_trace import distribution, samples_after
+from .encoder_feedback import EncoderSample
 from .position_feedback import (
     F6_RPM_TO_COORDINATE_DIRECTION as F6_RPM_TO_COORDINATE_DIRECTION,
     POSITION_SETTLE_VELOCITY_EPSILON_DPS as POSITION_SETTLE_VELOCITY_EPSILON_DPS,
@@ -139,6 +140,15 @@ class PositionSetpoint:
     is_hold: bool = field(default=False, compare=False)
 
 
+@dataclass
+class _MotionEncoderTelemetryCursor:
+    """Reject duplicate or regressing 0x35 observations within one CAN owner."""
+
+    stream_generation: int = -1
+    source_sequence: int = 0
+    received_at_monotonic: float | None = None
+
+
 # Kept as a compatibility alias for this module's internal annotations.
 _AxisMotionState = AxisPositionState
 
@@ -155,6 +165,9 @@ class PlannedMotionRuntime:
             for node_id, profile in MOTION_AXIS_PROFILES.items()
         }
         self._position_controller = PositionController()
+        self._encoder_telemetry_cursors = {
+            node_id: _MotionEncoderTelemetryCursor() for node_id in self._axes
+        }
 
     _PATH_STATE_FIELDS = frozenset(
         {
@@ -881,6 +894,127 @@ class PlannedMotionRuntime:
             )
             return self._snapshot_axis(state, now)
 
+    def record_motion_encoder_telemetry(
+        self,
+        node_id: int,
+        sample: EncoderSample,
+        *,
+        stream_generation: int,
+    ) -> dict[str, Any] | None:
+        """Record one sequenced raw 0x35 sample as telemetry, never as settle feedback.
+
+        The 0x35 accumulator is not zeroed with 0x92, so it has no known
+        positional offset from the 0x31 trajectory coordinate. This path
+        records the raw count and offset-invariant velocity only. The separate
+        0x31 endpoint and settle reads remain authoritative for arrival.
+        """
+
+        self._axis(node_id)
+        if not isinstance(sample, EncoderSample):
+            raise TypeError("sample must be an EncoderSample")
+        if sample.axis != node_id:
+            raise ValueError("encoder sample axis does not match motion axis")
+        if isinstance(stream_generation, bool) or not isinstance(stream_generation, int) or stream_generation < 0:
+            raise ValueError("stream_generation must be a non-negative integer")
+        if isinstance(sample.sequence, bool) or not isinstance(sample.sequence, int) or sample.sequence < 1:
+            raise ValueError("encoder sample sequence must be a positive integer")
+        if isinstance(sample.raw_counts, bool) or not isinstance(sample.raw_counts, int):
+            raise ValueError("raw encoder counts must be an integer")
+        if not isinstance(sample.source, str) or not sample.source:
+            raise ValueError("encoder sample source must be a non-empty string")
+        received_at = sample.received_at_monotonic
+        if not math.isfinite(received_at):
+            raise ValueError("encoder sample time must be finite monotonic time")
+
+        with self._lock:
+            cursor = self._encoder_telemetry_cursors[node_id]
+            if cursor.stream_generation != stream_generation:
+                cursor.stream_generation = stream_generation
+                cursor.source_sequence = 0
+                cursor.received_at_monotonic = None
+            if sample.sequence <= cursor.source_sequence:
+                return None
+            # Advance the sequence even for a timestamp regression so this
+            # malformed observation cannot be retried and appended later.
+            previous_received_at = cursor.received_at_monotonic
+            cursor.source_sequence = sample.sequence
+            if previous_received_at is not None and received_at < previous_received_at:
+                return None
+
+            state = self._axes[node_id]
+            if state.reference_coordinate_counts is None or state.last_reference is None:
+                cursor.received_at_monotonic = received_at
+                return None
+            previous = next(
+                (
+                    row
+                    for row in reversed(state.encoder_trace.samples)
+                    if row.get("sample_kind") == "raw_encoder_0x35_telemetry"
+                    and row.get("status") == "ok"
+                    and row.get("stream_generation") == stream_generation
+                    and isinstance(row.get("raw_encoder_counts_0x35"), int)
+                    and isinstance(row.get("monotonic"), (int, float))
+                ),
+                None,
+            )
+            planned_velocity_dps = float(state.last_reference.velocity_dps)
+            feedback = calculate_motion_encoder_readback(
+                MotionEncoderInput(
+                    coordinate_counts=sample.raw_counts,
+                    reference_coordinate_counts=None,
+                    target_coordinate_counts=None,
+                    counts_per_platform_degree=state.profile.position_counts_per_platform_degree,
+                    monotonic=received_at,
+                    previous_coordinate_counts=(
+                        None if previous is None else int(previous["raw_encoder_counts_0x35"])
+                    ),
+                    previous_monotonic=(
+                        None if previous is None else float(previous["monotonic"])
+                    ),
+                    planned_velocity_degrees_per_second=planned_velocity_dps,
+                )
+            )
+            state.encoder_trace.append({
+                "sample_kind": "raw_encoder_0x35_telemetry",
+                "status": "ok",
+                "monotonic": received_at,
+                "received_at_monotonic_seconds": received_at,
+                "raw_encoder_counts_0x35": sample.raw_counts,
+                "source": sample.source,
+                "source_sequence": sample.sequence,
+                "stream_generation": stream_generation,
+                "position_metrics_available": False,
+                "planner_feedback": False,
+                "planned_velocity_degrees_per_second": round(planned_velocity_dps, 6),
+                "encoder_velocity_degrees_per_second": (
+                    None
+                    if feedback.encoder_velocity_degrees_per_second is None
+                    else round(feedback.encoder_velocity_degrees_per_second, 6)
+                ),
+                "encoder_velocity_radians_per_second": (
+                    None
+                    if feedback.encoder_velocity_degrees_per_second is None
+                    else round(
+                        feedback.encoder_velocity_degrees_per_second * math.pi / 180.0,
+                        9,
+                    )
+                ),
+                "velocity_error_degrees_per_second": (
+                    None
+                    if feedback.velocity_error_degrees_per_second is None
+                    else round(feedback.velocity_error_degrees_per_second, 6)
+                ),
+                "sample_interval_seconds": (
+                    None
+                    if feedback.sample_interval_seconds is None
+                    else round(feedback.sample_interval_seconds, 6)
+                ),
+                "target_degrees": round(float(state.last_reference.target), 6),
+                "endpoint_correction_count": state.endpoint_correction_count,
+            })
+            cursor.received_at_monotonic = received_at
+            return self._snapshot_axis(state, received_at)
+
     def record_motion_encoder_readback_error(
         self,
         node_id: int,
@@ -1055,7 +1189,7 @@ class PlannedMotionRuntime:
         after_sequence: int = 0,
         limit: int = 2048,
     ) -> dict[str, Any]:
-        """Return encoder and 0x32 samples acquired by endpoint settling reads."""
+        """Return typed 0x31 settle rows and 0x35 raw motion telemetry rows."""
 
         self._axis(node_id)
         if isinstance(after_sequence, bool) or not isinstance(after_sequence, int) or after_sequence < 0:
@@ -1074,7 +1208,10 @@ class PlannedMotionRuntime:
                 "latest_sequence": state.encoder_trace.sequence,
                 "dropped_samples": state.encoder_trace.dropped,
                 "samples": samples,
-                "sample_source": "SERVO42D 0x31 trajectory/settle encoder readback",
+                "sample_source": (
+                    "SERVO42D 0x31 trajectory/settle readback and 0x35 raw encoder telemetry; "
+                    "only 0x31 confirms endpoint settling"
+                ),
             }
 
     def mark_sent(

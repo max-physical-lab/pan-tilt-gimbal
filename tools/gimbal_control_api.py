@@ -2269,6 +2269,33 @@ class ApiState:
                 "encoder_feedback": feedback,
             }
 
+    def _ingest_position_encoder_telemetry(
+        self,
+        owner: CanOwnerRuntime,
+        active_axes: set[int],
+        sequence_cursors: dict[int, int],
+        *,
+        stream_generation: int,
+    ) -> None:
+        """Append bounded new 0x35 observations for currently active axes."""
+
+        for node_id in sorted(active_axes):
+            samples = owner.encoder_feedback.samples(
+                node_id,
+                after_sequence=sequence_cursors[node_id],
+                limit=32,
+            )
+            for sample in samples:
+                if sample.sequence <= sequence_cursors[node_id]:
+                    continue
+                with self._position_setpoint_gate:
+                    self.motion_runtime.record_motion_encoder_telemetry(
+                        node_id,
+                        sample,
+                        stream_generation=stream_generation,
+                    )
+                sequence_cursors[node_id] = sample.sequence
+
     def _motion_control_loop(self) -> None:
         """Stream jerk-limited F5 targets from the Pi, never from the browser."""
 
@@ -2276,15 +2303,33 @@ class ApiState:
         next_deadline = time.monotonic()
         last_feedback_at = {node_id: 0.0 for node_id in AXES}
         last_encoder_capture_at = {node_id: 0.0 for node_id in AXES}
+        last_encoder_owner: object = object()
+        encoder_stream_generation = 0
+        last_encoder_sample_sequence = {node_id: 0 for node_id in AXES}
         pending_speed_feedback: tuple[int, float] | None = None
         pending_encoder_feedback: tuple[int, float] | None = None
         last_motion_readback_kind: str | None = None
         while not self._motion_control_stop.is_set():
             period_seconds = self.motion_runtime.update_period_seconds
+            owner = getattr(self, "_can_owner", None)
+            if owner is not last_encoder_owner:
+                last_encoder_owner = owner
+                encoder_stream_generation += 1
+                last_encoder_sample_sequence = {node_id: 0 for node_id in AXES}
             if not self.motion_runtime.has_active_motion():
                 last_step_at = None
                 pending_speed_feedback = None
                 pending_encoder_feedback = None
+                if owner is not None and owner.running:
+                    # Do not backfill idle-time telemetry into a later motion
+                    # trace; retain only the RX sequence as the next cursor.
+                    for node_id in AXES:
+                        sample = owner.encoder_feedback.latest(node_id)
+                        if sample is not None:
+                            last_encoder_sample_sequence[node_id] = max(
+                                last_encoder_sample_sequence[node_id],
+                                sample.sequence,
+                            )
                 self._motion_control_stop.wait(0.01)
                 next_deadline = time.monotonic()
                 continue
@@ -2359,6 +2404,10 @@ class ApiState:
                     # and issuing this tick's setpoints. It is recorded for
                     # analysis only and is not used as planner feedback.
                     owner = getattr(self, "_can_owner", None)
+                    if owner is not last_encoder_owner:
+                        last_encoder_owner = owner
+                        encoder_stream_generation += 1
+                        last_encoder_sample_sequence = {node_id: 0 for node_id in AXES}
                     owner_ready = owner is not None and owner.bus is bus and owner.running
                     axes_before_tick = set(self.motion_runtime.axes_in_trajectory())
                     axes_before_tick.update(self.motion_runtime.axes_awaiting_feedback())
@@ -2366,6 +2415,12 @@ class ApiState:
                         owner.record_motion_tick_snapshot(
                             axes_before_tick,
                             observed_at_monotonic=now,
+                        )
+                        self._ingest_position_encoder_telemetry(
+                            owner,
+                            axes_before_tick,
+                            last_encoder_sample_sequence,
+                            stream_generation=encoder_stream_generation,
                         )
 
                     with self._position_setpoint_gate:
@@ -2375,6 +2430,10 @@ class ApiState:
                     feedback_axes = set(self.motion_runtime.axes_in_trajectory())
                     feedback_axes.update(awaiting_feedback)
                     owner = getattr(self, "_can_owner", None)
+                    if owner is not last_encoder_owner:
+                        last_encoder_owner = owner
+                        encoder_stream_generation += 1
+                        last_encoder_sample_sequence = {node_id: 0 for node_id in AXES}
 
                     self._write_position_setpoints(
                         bus,

@@ -282,7 +282,7 @@ class _SequencedTraceRows:
 
 @dataclass
 class EncoderFeedbackTrace:
-    """Bounded 0x31 trajectory/settle rows with append and cursor ownership."""
+    """Bounded, typed 0x31 settlement and 0x35 motion telemetry rows."""
 
     _rows: _SequencedTraceRows = field(default_factory=_SequencedTraceRows)
 

@@ -5,6 +5,8 @@ import threading
 import time
 from types import SimpleNamespace
 
+import pytest
+
 from gimbalctl.can_owner_runtime import (
     CanOwnerRuntime,
     encoder_poll_write_budget_seconds,
@@ -14,6 +16,7 @@ from gimbalctl.can_owner_runtime import (
 from gimbalctl.can_tx_scheduler import PositionSetpoint
 from gimbalctl.encoder_velocity import EncoderVelocityEstimator, EncoderVelocityTracker
 from gimbalctl.gimbal_can import CanFrame, CanReceiveOwnershipError
+from gimbalctl.motion_runtime import PlannedMotionRuntime
 from gimbal_control_api import ApiState
 
 
@@ -209,6 +212,71 @@ def test_motion_tick_records_previous_encoder_snapshot_before_planner_feedback()
         assert second["1"]["planner_feedback"] is False
         assert owner.motion_tick_snapshot(1) == second["1"]
         assert owner.motion_tick_history(1) == [first["1"], second["1"]]
+    finally:
+        owner.close()
+
+
+@pytest.mark.parametrize("source", ["poll", "auto_return"])
+def test_monolithic_motion_ingest_records_owner_sample_once_with_rx_time(source: str) -> None:
+    bus = FakeCanBus()
+    owner = CanOwnerRuntime(bus, receive_timeout=0.002)
+    owner.start()
+    _mark_disable_acknowledged_for_poll_test(owner)
+    api = object.__new__(ApiState)
+    api.motion_runtime = PlannedMotionRuntime()
+    api._position_setpoint_gate = threading.Lock()
+    api.motion_runtime.capture_reference(
+        1,
+        coordinate_counts=10_000,
+        speed_rpm=0,
+        minimum_angle_deg=-30,
+        maximum_angle_deg=30,
+        now=0.0,
+    )
+    api.motion_runtime.set_target(1, 10.0, now=0.0)
+    api.motion_runtime.step(0.01, now=0.01)
+    cursors = {1: 0, 2: 0}
+    try:
+        if source == "auto_return":
+            owner.encoder_feedback.configure_auto_return(1, period_ms=20)
+        else:
+            assert owner.request_encoder_poll_if_due(
+                1,
+                interval_seconds=0.02,
+                write_timeout=0.02,
+            ) is not None
+        bus.frames.put(_encoder_reply(1, 987_654))
+        _wait_until(
+            lambda: owner.encoder_feedback.latest(1) is not None
+            and owner.encoder_feedback.latest(1).source == source
+        )
+        sample = owner.encoder_feedback.latest(1)
+        assert sample is not None
+
+        api._ingest_position_encoder_telemetry(
+            owner,
+            {1},
+            cursors,
+            stream_generation=3,
+        )
+        api._ingest_position_encoder_telemetry(
+            owner,
+            {1},
+            cursors,
+            stream_generation=3,
+        )
+
+        rows = [
+            row
+            for row in api.motion_runtime.encoder_trace_snapshot(1)["samples"]
+            if row["sample_kind"] == "raw_encoder_0x35_telemetry"
+        ]
+        assert len(rows) == 1
+        assert rows[0]["source"] == source
+        assert rows[0]["source_sequence"] == sample.sequence
+        assert rows[0]["received_at_monotonic_seconds"] == sample.received_at_monotonic
+        assert rows[0]["raw_encoder_counts_0x35"] == sample.raw_counts
+        assert cursors[1] == sample.sequence
     finally:
         owner.close()
 

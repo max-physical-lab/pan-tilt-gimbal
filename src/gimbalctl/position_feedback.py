@@ -48,11 +48,16 @@ class SettleFeedbackResult:
 
 @dataclass(frozen=True)
 class MotionEncoderInput:
-    """Position sample and latest valid encoder sample chosen by the runtime."""
+    """Position sample and latest valid encoder sample chosen by the runtime.
+
+    Raw 0x35 telemetry can provide count deltas and velocity without sharing
+    the 0x31 zero-adjusted coordinate origin. In that case both position
+    coordinates are ``None`` and only velocity fields are calculated.
+    """
 
     coordinate_counts: int
-    reference_coordinate_counts: int
-    target_coordinate_counts: int
+    reference_coordinate_counts: int | None
+    target_coordinate_counts: int | None
     counts_per_platform_degree: float
     monotonic: float
     previous_coordinate_counts: int | None
@@ -64,8 +69,8 @@ class MotionEncoderInput:
 class MotionEncoderResult:
     """Pure position and encoder-derived velocity metrics for one sample."""
 
-    relative_position_degrees: float
-    tracking_error_degrees: float
+    relative_position_degrees: float | None
+    tracking_error_degrees: float | None
     sample_interval_seconds: float | None
     encoder_velocity_degrees_per_second: float | None
     velocity_error_degrees_per_second: float | None
@@ -139,14 +144,26 @@ def calculate_settle_feedback(
 def calculate_motion_encoder_readback(
     values: MotionEncoderInput,
 ) -> MotionEncoderResult:
-    """Calculate motion telemetry using the latest valid prior encoder row."""
+    """Calculate motion telemetry using the latest valid prior encoder row.
 
-    relative_position_degrees, tracking_error_degrees = _position_metrics(
-        values.coordinate_counts,
-        values.reference_coordinate_counts,
-        values.target_coordinate_counts,
-        values.counts_per_platform_degree,
-    )
+    Position metrics require coordinates in the same zero-adjusted frame.
+    Velocity is derived from count deltas and remains valid for raw 0x35
+    observations, whose origin is intentionally independent of 0x31.
+    """
+
+    if (values.reference_coordinate_counts is None) != (values.target_coordinate_counts is None):
+        raise ValueError("reference and target coordinates must both be present or both be absent")
+    if values.reference_coordinate_counts is None:
+        relative_position_degrees = None
+        tracking_error_degrees = None
+    else:
+        assert values.target_coordinate_counts is not None
+        relative_position_degrees, tracking_error_degrees = _position_metrics(
+            values.coordinate_counts,
+            values.reference_coordinate_counts,
+            values.target_coordinate_counts,
+            values.counts_per_platform_degree,
+        )
     sample_interval_seconds = None
     encoder_velocity_degrees_per_second = None
     velocity_error_degrees_per_second = None
