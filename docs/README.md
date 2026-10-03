@@ -24,6 +24,7 @@
 
 ## 按任務找文件
 
+- **程式相依方向與 CAN owner 建構邊界**：[`software-architecture.md`](software-architecture.md)；對應 AST guard 在 `tests/test_architecture_boundaries.py`。
 - **完整外部電路圖**：[`wiring-schematic.svg`](wiring-schematic.svg)／[`wiring-schematic.png`](wiring-schematic.png)（逐端子供電、三組 MOSFET、CAN、GPIO 周邊及外部資料連接）。
 - **彩色全系統總覽**：[`wiring-overview.svg`](wiring-overview.svg)／[`wiring-overview.png`](wiring-overview.png)（以顏色區分電源、控制、感測器與資料線）。
 - **所有元件與線路大集合圖**：[`wiring-all-components.svg`](wiring-all-components.svg)／[`wiring-all-components.png`](wiring-all-components.png)（單頁整合完整接線、Pi 實體腳位、電源支路與外部連線）。

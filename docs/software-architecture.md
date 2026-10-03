@@ -1,0 +1,50 @@
+# Software boundaries
+
+This document records a few source-level rules that protect the project's
+current ownership boundaries. It is intentionally narrower than a complete
+architecture review: a passing guard does not mean large modules are well
+factored, that the split control-core deployment is supported, or that Lyra is
+running the source described here.
+
+## Dependency direction
+
+`src/gimbalctl/` is the reusable project package. It may contain domain logic,
+hardware adapters, protocols, and application helpers, but it must not import
+the executable composition layer (`tools/`), browser assets (`web/`), or host
+release machinery (`deploy/`). Executables and adapters depend on the package;
+the package does not reach back into its callers. Keep hardware-specific
+dependencies behind a small port when a lower-level component needs them.
+
+`tests/test_architecture_boundaries.py` checks Python imports in
+`src/gimbalctl/` with the AST and reports each forbidden import with its source
+location. It does not infer dependency direction from filenames or enforce an
+arbitrary module-size threshold.
+
+## CAN construction and ownership
+
+The supported legacy API composes one `CanOwnerRuntime` inside
+`ApiState.bus_session()`. That owner receives an already-created `SlcanBus`;
+protocol, scheduling, feedback, and motion helpers use the injected owner/bus
+and must not open another transport.
+
+`ApiState.open_bus()` is the only production SLCAN construction site. The
+standalone `tools/gimbal_can_probe.py` is the explicit diagnostic exception:
+it opens a transport only when run as a separate diagnostic process, after the
+active CAN owner has been stopped. It must never run concurrently with the
+API/control service. The guard checks constructor calls and their lexical
+owners, including imported aliases, so a new composition site requires an
+intentional review and an update to this contract.
+
+These source checks prevent accidental second owners in this repository; they
+do not prove process-level exclusion, deployment handoff safety, or live CAN
+ownership. Those remain responsibilities of the release/startup guards and
+fresh host readback documented in [the release guide](gimbal-release.md).
+
+## Change rule
+
+When a new supported CAN owner is introduced, first implement and review an
+atomic handoff, release/rollback path, and runtime identity. Then update the
+constructor allowlist and this document in the same change. Do not loosen the
+guard merely to make a test pass. Keep each implementation change within one
+clear responsibility, and split collaborators by change reason and dependency
+direction rather than by a line-count target.
