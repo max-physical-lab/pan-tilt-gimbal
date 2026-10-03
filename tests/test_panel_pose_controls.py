@@ -13,6 +13,7 @@ def test_pose_request_payload_and_capability_interlock() -> None:
       import {
         buildAxisControlStatus,
         buildControlModeStatus,
+        createControlStatusRefreshCoordinator,
         buildLatestPoseRetargetRequest,
         buildPosePathRequest,
         createPoseControlPanel,
@@ -45,8 +46,8 @@ def test_pose_request_payload_and_capability_interlock() -> None:
           2: {online: true, can_enabled: true},
         },
         motionById: {
-          1: {reference_captured: true, state: 'ready', position_range_degrees: {minimum: -60, maximum: 60}},
-          2: {reference_captured: true, state: 'ready', position_range_degrees: {minimum: -360, maximum: 360}},
+          1: {mode: 'planned_position', reference_captured: true, state: 'ready', position_range_degrees: {minimum: -60, maximum: 60}},
+          2: {mode: 'planned_position', reference_captured: true, state: 'ready', position_range_degrees: {minimum: -360, maximum: 360}},
         },
       };
       const modeSelect = element('#control-mode');
@@ -82,7 +83,10 @@ def test_pose_request_payload_and_capability_interlock() -> None:
       const control = element('#pose-controls');
       assert.deepEqual(buildAxisControlStatus({
         online: false, can_enabled: null, error: 'status refresh in progress',
-      }, 0.1), {label: '更新中', tone: 'pending'});
+      }, null), {label: '更新中', tone: 'pending'});
+      assert.deepEqual(buildAxisControlStatus({
+        online: false, can_enabled: null, error: 'status refresh in progress',
+      }, 3), {label: '更新中', tone: 'pending'});
       assert.deepEqual(buildAxisControlStatus({online: false, can_enabled: null}, 3), {
         label: '資料過期', tone: 'off',
       });
@@ -104,8 +108,30 @@ def test_pose_request_payload_and_capability_interlock() -> None:
       }), {label: '目標姿態（停止已確認，待擷取參考）', tone: 'pending'});
       assert.deepEqual(buildControlModeStatus({
         statusAgeSeconds: 0.1, selectedMode: 'position',
-        motionById: {1: {reference_captured: true}, 2: {reference_captured: true}},
+        motionById: {
+          1: {mode: 'planned_position', reference_captured: true},
+          2: {mode: 'planned_position', reference_captured: true},
+        },
       }), {label: '目標姿態（後端已確認）', tone: 'on'});
+      assert.deepEqual(buildControlModeStatus({
+        statusAgeSeconds: 0.1, selectedMode: 'speed', motionById: {},
+      }), {label: '後端模式未確認', tone: 'off'});
+      assert.deepEqual(buildControlModeStatus({
+        statusAgeSeconds: 0.1, selectedMode: 'speed',
+        motionById: {1: {mode: 'speed'}, 2: {}},
+      }), {label: '後端模式未確認', tone: 'off'});
+      assert.deepEqual(buildControlModeStatus({
+        statusAgeSeconds: 0.1, selectedMode: 'speed',
+        motionById: {1: {mode: 'speed'}, 2: {mode: 'planned_position'}},
+      }), {label: '兩軸模式不一致', tone: 'off'});
+      assert.deepEqual(buildControlModeStatus({
+        statusAgeSeconds: 0.1, selectedMode: 'speed',
+        motionById: {1: {mode: 'speed'}, 2: {mode: 'speed'}},
+      }), {label: '分軸角速度（後端已確認）', tone: 'on'});
+      assert.deepEqual(buildControlModeStatus({
+        statusAgeSeconds: 0.1, selectedMode: 'position',
+        motionById: {1: {mode: 'speed'}, 2: {mode: 'speed'}},
+      }), {label: '目標姿態尚未啟用', tone: 'pending'});
       panel.updatePathStatus({});
       assert.equal(move.disabled, true, 'no capability readback must lock motion');
       assert.equal(control.hidden, false);
@@ -167,8 +193,8 @@ def test_pose_request_payload_and_capability_interlock() -> None:
       await assert.rejects(move.listeners.click(), /故障/);
       assert.equal(calls.length, 2, 'faulted axis must never dispatch another target');
 
-      snapshot.motionById[1] = {reference_captured: false, state: 'ready'};
-      snapshot.motionById[2] = {reference_captured: false, state: 'ready'};
+      snapshot.motionById[1] = {mode: 'speed', reference_captured: false, state: 'ready'};
+      snapshot.motionById[2] = {mode: 'speed', reference_captured: false, state: 'ready'};
       modeSelect.value = 'speed';
       panel.updatePathStatus({capabilities: {t_ref_path_scaling: true}, path: null});
       modeTransitionEvents.length = 0;
@@ -228,6 +254,28 @@ def test_pose_request_payload_and_capability_interlock() -> None:
         action: 'retarget_latest',
         waypoints: [{pan_degrees: 8, tilt_degrees: -17}],
       });
+
+      const pendingReads = [];
+      const appliedSnapshots = [];
+      let secondReadStarted;
+      const secondReadStartedPromise = new Promise(resolve => { secondReadStarted = resolve; });
+      const coordinator = createControlStatusRefreshCoordinator({
+        load: () => new Promise(resolve => {
+          pendingReads.push(resolve);
+          if (pendingReads.length === 2) secondReadStarted();
+        }),
+        apply: snapshot => appliedSnapshots.push(snapshot),
+      });
+      const preMutationRefresh = coordinator.refresh();
+      coordinator.invalidate();
+      coordinator.invalidate();
+      const postMutationRefresh = coordinator.refresh();
+      pendingReads[0]({mode: 'planned_position', captured: true});
+      await secondReadStartedPromise;
+      pendingReads[1]({mode: 'speed', captured: false});
+      await Promise.all([preMutationRefresh, postMutationRefresh]);
+      assert.deepEqual(appliedSnapshots, [{mode: 'speed', captured: false}],
+        'a status snapshot started before a mutation must not overwrite its confirmed state');
     """
     result = subprocess.run(
         [shutil.which("node") or "node", "--input-type=module", "-e", source],

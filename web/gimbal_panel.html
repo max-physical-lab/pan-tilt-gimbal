@@ -485,7 +485,12 @@
   </main>
 
   <script type="module">
-    import {buildAxisControlStatus, buildControlModeStatus, createPoseControlPanel} from '/gimbal_pose_controls.mjs';
+    import {
+      buildAxisControlStatus,
+      buildControlModeStatus,
+      createControlStatusRefreshCoordinator,
+      createPoseControlPanel,
+    } from '/gimbal_pose_controls.mjs';
     import {axisTorqueControlState, isControlStatusFresh, motorPowerControlState} from '/gimbal_control_interlocks.mjs';
     const log = document.querySelector('#log');
     const show = value => { log.textContent = typeof value === 'string' ? value : JSON.stringify(value, null, 2); };
@@ -2506,16 +2511,13 @@
       document.querySelector('[data-motor-power="false"]').hidden = powerControls.manualCutHidden;
       document.querySelector('[data-motor-power="false"]').disabled = powerControls.manualCutDisabled;
     }
-    let refreshInFlight = false;
-    async function refresh() {
-      if (refreshInFlight) return;
-      refreshInFlight = true;
-      try {
-        const [gimbalResult, fanResult, pathResult] = await Promise.allSettled([
-          call('/api/status'),
-          call('/api/fan/status'),
-          call('/api/motion/position/path/status'),
-        ]);
+    const controlStatusRefresh = createControlStatusRefreshCoordinator({
+      load: () => Promise.allSettled([
+        call('/api/status'),
+        call('/api/fan/status'),
+        call('/api/motion/position/path/status'),
+      ]),
+      apply: ([gimbalResult, fanResult, pathResult]) => {
         const fan = fanResult.status === 'fulfilled' ? fanResult.value.fan : null;
         if (pathResult.status === 'fulfilled') poseController?.updatePathStatus(pathResult.value);
         else poseController?.updatePathStatus(null);
@@ -2530,11 +2532,15 @@
           show('雲台狀態暫時無法更新');
         }
         poseController?.render();
-      }
-      finally { refreshInFlight = false; }
+      },
+    });
+    async function refresh() {
+      await controlStatusRefresh.refresh();
     }
     async function action(fn, successMessage = '完成') {
       if (actionBusy) return false;
+      // Discard cached status requests that began before this control mutation.
+      controlStatusRefresh.invalidate();
       actionBusy = true;
       let succeeded = false;
       try {
@@ -2548,6 +2554,8 @@
       }
       finally {
         actionBusy = false;
+        // Require a fresh status read after the mutation before showing confirmation.
+        controlStatusRefresh.invalidate();
         await refresh();
       }
       return succeeded;

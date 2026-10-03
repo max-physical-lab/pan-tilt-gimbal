@@ -13,9 +13,9 @@ export function supportsLatestPoseRetarget(status) {
 }
 
 export function buildAxisControlStatus(axis, statusAgeSeconds) {
+  if (axis?.error === 'status refresh in progress') return {label: '更新中', tone: 'pending'};
   if (!isControlStatusFresh(statusAgeSeconds)) return {label: '資料過期', tone: 'off'};
   if (!axis) return {label: '未確認', tone: 'off'};
-  if (axis.error === 'status refresh in progress') return {label: '更新中', tone: 'pending'};
   if (String(axis.error || '').startsWith('status refresh failed:')) {
     return {label: '未確認', tone: 'off'};
   }
@@ -44,13 +44,69 @@ export function buildControlModeStatus({statusAgeSeconds, selectedMode, motionBy
     if (transitions[transition]) return transitions[transition];
   }
 
-  const capturedAxes = AXES.filter(id => motionById[id]?.reference_captured === true);
-  if (capturedAxes.length === AXES.length) {
+  const backendModes = AXES.map(id => motionById[id]?.mode);
+  if (backendModes.some(mode => mode !== 'speed' && mode !== 'planned_position')) {
+    return {label: '後端模式未確認', tone: 'off'};
+  }
+  if (backendModes.every(mode => mode === 'planned_position')) {
     return {label: '目標姿態（後端已確認）', tone: 'on'};
   }
-  if (capturedAxes.length > 0) return {label: '姿態參考未完整', tone: 'off'};
-  if (selectedMode === 'position') return {label: '目標姿態（待擷取參考）', tone: 'pending'};
-  return {label: '分軸角速度（後端已確認）', tone: 'on'};
+  if (backendModes.every(mode => mode === 'speed')) {
+    return selectedMode === 'position'
+      ? {label: '目標姿態尚未啟用', tone: 'pending'}
+      : {label: '分軸角速度（後端已確認）', tone: 'on'};
+  }
+  return {label: '兩軸模式不一致', tone: 'off'};
+}
+
+/** Serialize panel snapshots and discard reads invalidated by control mutations. */
+export function createControlStatusRefreshCoordinator({load, apply}) {
+  if (typeof load !== 'function' || typeof apply !== 'function') {
+    throw new TypeError('status refresh coordinator requires load and apply functions');
+  }
+
+  let revision = 0;
+  let refreshRequested = false;
+  let inFlight = null;
+
+  function invalidate() {
+    revision += 1;
+    if (inFlight) refreshRequested = true;
+  }
+
+  async function refresh() {
+    if (inFlight) {
+      const activeRefresh = inFlight;
+      await activeRefresh;
+      if (refreshRequested) await refresh();
+      return;
+    }
+
+    refreshRequested = true;
+    const activeRefresh = (async () => {
+      while (refreshRequested) {
+        refreshRequested = false;
+        const requestedRevision = revision;
+        const snapshot = await load();
+        if (requestedRevision !== revision) {
+          refreshRequested = true;
+          continue;
+        }
+        apply(snapshot);
+      }
+    })();
+    inFlight = activeRefresh;
+
+    try {
+      await activeRefresh;
+    } finally {
+      if (inFlight === activeRefresh) inFlight = null;
+    }
+
+    if (refreshRequested) await refresh();
+  }
+
+  return {invalidate, refresh};
 }
 
 export function buildPosePathRequest({ panDegrees, tiltDegrees, tRefSeconds, updateRateHz }) {

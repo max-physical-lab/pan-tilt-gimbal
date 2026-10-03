@@ -64,11 +64,14 @@ def test_sticky_status_bar_reports_mode_and_both_axis_states() -> None:
     assert "buildAxisControlStatus(latestAxisStatus.get(id), currentStatusAgeSeconds)" in html
     assert "buildControlModeStatus({" in html
     pose = (PANEL.parent / "gimbal_pose_controls.mjs").read_text(encoding="utf-8")
-    assert "axis.error === 'status refresh in progress'" in pose
+    assert "axis?.error === 'status refresh in progress'" in pose
     assert "return {label: '資料過期', tone: 'off'}" in pose
     assert "transition: modeTransition" in pose
     assert "停止已確認，待擷取參考" in pose
     assert "目標姿態（後端已確認）" in pose
+    assert "const controlStatusRefresh = createControlStatusRefreshCoordinator({" in html
+    assert html.count("controlStatusRefresh.invalidate();") == 2
+    assert "await controlStatusRefresh.refresh();" in html
 
 
 def test_diagnostics_render_only_owner_reported_can_and_encoder_metrics() -> None:
