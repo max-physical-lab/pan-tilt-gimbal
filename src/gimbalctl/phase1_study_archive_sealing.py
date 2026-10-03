@@ -14,6 +14,20 @@ from .phase1_study_archive_verification import verify_phase1_study_archive
 from .phase1_study_encoder_capture import EncoderCaptureResult
 
 
+# These are completed study verdicts from the frozen Phase 1 contract. They
+# describe what the search established, not whether the evidence archive is
+# durable and loss-free.
+COMPLETED_STUDY_OUTCOMES = frozenset(
+    {
+        "fastest_reproducible_t_ref",
+        "fastest_within_tested_floor",
+        "no_qualified_update_rate",
+        "insufficient_feedback",
+        "insufficient_command_samples",
+    }
+)
+
+
 @dataclass(frozen=True, slots=True)
 class Phase1StudyArchiveSeal:
     sealed: bool
@@ -42,6 +56,7 @@ class Phase1StudyArchiveSealer:
         self.finalize_timeout_seconds = finalize_timeout_seconds
         self._lock = threading.Lock()
         self._close_event_attempted = False
+        self._requested_outcome: str | None = None
         self._requested_state: Literal["complete", "partial"] | None = None
         self._requested_reason: str | None = None
         self._requested_reasons: tuple[str, ...] = ()
@@ -62,6 +77,7 @@ class Phase1StudyArchiveSealer:
             if self._result is not None:
                 return self._result
             if self._requested_state is None:
+                self._requested_outcome = session_outcome
                 reasons = list(capture_reasons)
                 if capture_result is None:
                     reasons.append("Encoder capture did not start or has no close result")
@@ -73,7 +89,7 @@ class Phase1StudyArchiveSealer:
                         reasons.append("Encoder capture was not closed before archive sealing")
                 reasons = list(dict.fromkeys(reasons))
                 complete_requested = (
-                    session_outcome == "complete"
+                    session_outcome in COMPLETED_STUDY_OUTCOMES
                     and capture_result is not None
                     and capture_result.complete
                     and not reasons
@@ -83,6 +99,8 @@ class Phase1StudyArchiveSealer:
                     reasons.append(f"motion study ended with outcome {session_outcome}")
                 self._requested_reasons = tuple(reasons)
                 self._requested_reason = "; ".join(self._requested_reasons) if reasons else None
+            elif session_outcome != self._requested_outcome:
+                raise RuntimeError("archive finalization retry must preserve its original session outcome")
 
             if not self._close_event_attempted:
                 try:
@@ -90,6 +108,7 @@ class Phase1StudyArchiveSealer:
                         "encoder_capture_closed",
                         monotonic_ns=time.monotonic_ns(),
                         data={
+                            "session_outcome": self._requested_outcome,
                             "capture_started": capture_result is not None and capture_result.started,
                             "capture_closed": capture_result is not None and capture_result.closed,
                             "samples_accepted_by_archive": (

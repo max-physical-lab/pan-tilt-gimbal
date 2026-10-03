@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections import deque
+from datetime import datetime, timezone
 import json
 import threading
 import time
@@ -10,7 +11,8 @@ import pytest
 
 from gimbalctl.encoder_feedback import EncoderAxisSampleWindow, EncoderSample
 from gimbalctl.gimbal_can import CanFrame
-from gimbalctl.phase1_study_archive import Phase1StudyArchive
+from gimbalctl.phase1_study_archive import ClockAnchor, Phase1StudyArchive
+from gimbalctl.phase1_study_archive_sealing import COMPLETED_STUDY_OUTCOMES
 from gimbalctl.phase1_study_evidence_session import (
     Phase1StudyEvidenceError,
     Phase1StudyEvidenceSession,
@@ -87,6 +89,7 @@ def _session(
     queue_capacity=512,
     capture_close_timeout_seconds=1.0,
     archive_finalize_timeout_seconds=10.0,
+    clock_anchor: ClockAnchor | None = None,
 ) -> Phase1StudyEvidenceSession:
     return Phase1StudyEvidenceSession(
         session_directory=tmp_path,
@@ -95,11 +98,112 @@ def _session(
         queue_capacity=queue_capacity,
         capture_close_timeout_seconds=capture_close_timeout_seconds,
         archive_finalize_timeout_seconds=archive_finalize_timeout_seconds,
+        clock_anchor=clock_anchor,
     )
 
 
 def _read_jsonl(path) -> list[dict[str, object]]:
     return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+
+
+FROZEN_COMPLETED_OUTCOMES = (
+    "fastest_reproducible_t_ref",
+    "fastest_within_tested_floor",
+    "no_qualified_update_rate",
+    "insufficient_feedback",
+    "insufficient_command_samples",
+)
+
+
+def test_sealer_outcome_set_matches_frozen_completed_outcomes() -> None:
+    assert COMPLETED_STUDY_OUTCOMES == frozenset(FROZEN_COMPLETED_OUTCOMES)
+
+
+@pytest.mark.parametrize("outcome", FROZEN_COMPLETED_OUTCOMES)
+def test_frozen_completed_outcome_seals_complete_when_evidence_is_complete(tmp_path, outcome) -> None:
+    feedback = _Feedback()
+    session = _session(tmp_path, lambda: feedback)
+    session.start()
+    result = session.finish(session_outcome=outcome, cleanup_confirmed=True)
+
+    assert result.sealed is True
+    assert result.complete is True
+    assert result.manifest["state"] == "complete"
+    assert result.manifest["data_loss_detected"] is False
+    archive_dir = session.archive_directory
+    assert archive_dir is not None
+    close_events = [
+        record
+        for record in _read_jsonl(archive_dir / "events.jsonl")
+        if record["name"] == "encoder_capture_closed"
+    ]
+    assert len(close_events) == 1
+    assert close_events[0]["data"]["session_outcome"] == outcome
+
+
+@pytest.mark.parametrize(
+    "outcome",
+    ("cancelled", "failed", "partial", "manual_recovery_required", "unknown_outcome"),
+)
+def test_noncompleted_or_unknown_outcome_seals_partial(tmp_path, outcome) -> None:
+    feedback = _Feedback()
+    session = _session(tmp_path, lambda: feedback)
+    session.start()
+    result = session.finish(session_outcome=outcome, cleanup_confirmed=True)
+
+    assert result.sealed is True
+    assert result.complete is False
+    assert result.manifest["state"] == "partial"
+    assert outcome in str(result.manifest["reason"])
+
+
+@pytest.mark.parametrize("inject_anchor", (False, True))
+def test_session_uses_one_anchor_for_archive_events_and_encoder_samples(
+    tmp_path,
+    monkeypatch,
+    inject_anchor,
+) -> None:
+    anchor = ClockAnchor(
+        datetime.now(timezone.utc),
+        time.monotonic_ns() - 5_000_000_000,
+    )
+    capture_calls = []
+    if not inject_anchor:
+        def capture_anchor(cls) -> ClockAnchor:
+            capture_calls.append(cls)
+            return anchor
+
+        monkeypatch.setattr(ClockAnchor, "capture", classmethod(capture_anchor))
+
+    feedback = _Feedback()
+    session = _session(
+        tmp_path,
+        lambda: feedback,
+        clock_anchor=anchor if inject_anchor else None,
+    )
+    assert session.clock_anchor is (anchor if inject_anchor else None)
+    session.start()
+    assert session.clock_anchor is anchor
+    feedback.publish(1)
+    feedback.publish(2)
+    result = session.finish(
+        session_outcome="fastest_reproducible_t_ref",
+        cleanup_confirmed=True,
+    )
+
+    assert result.complete is True
+    assert len(capture_calls) == (0 if inject_anchor else 1)
+    assert result.manifest["clock_anchor"] == {
+        "utc": anchor.utc.isoformat(timespec="microseconds").replace("+00:00", "Z"),
+        "monotonic_ns": anchor.monotonic_ns,
+    }
+    archive_dir = session.archive_directory
+    assert archive_dir is not None
+    for filename in ("events.jsonl", "samples.jsonl"):
+        records = _read_jsonl(archive_dir / filename)
+        assert records
+        for record in records:
+            assert record["timestamp_utc"] == anchor.utc_at(record["monotonic_ns"])
 
 
 def test_evidence_starts_at_current_cursors_and_refuses_finalize_before_cleanup(tmp_path) -> None:
@@ -117,13 +221,13 @@ def test_evidence_starts_at_current_cursors_and_refuses_finalize_before_cleanup(
     feedback.publish(2, 1)
 
     with pytest.raises(Phase1StudyEvidenceError, match="before motion cleanup"):
-        session.finish(session_outcome="complete", cleanup_confirmed=False)
+        session.finish(session_outcome="fastest_reproducible_t_ref", cleanup_confirmed=False)
     assert session.workers_running is True
     archive_dir = session.archive_directory
     assert archive_dir is not None
     assert not (archive_dir / "manifest.json").exists()
 
-    result = session.finish(session_outcome="complete", cleanup_confirmed=True)
+    result = session.finish(session_outcome="fastest_reproducible_t_ref", cleanup_confirmed=True)
     assert result.sealed is True
     assert result.complete is True
     assert result.manifest["state"] == "complete"
@@ -147,7 +251,7 @@ def test_owner_recreation_marks_archive_partial_and_study_incomplete(tmp_path) -
 
     with pytest.raises(Phase1StudyEvidenceError, match="instance changed"):
         session.assert_healthy()
-    result = session.finish(session_outcome="complete", cleanup_confirmed=True)
+    result = session.finish(session_outcome="fastest_reproducible_t_ref", cleanup_confirmed=True)
 
     assert result.sealed is True
     assert result.complete is False
@@ -163,7 +267,7 @@ def test_feedback_axis_mapping_change_marks_archive_partial(tmp_path) -> None:
 
     with pytest.raises(Phase1StudyEvidenceError, match="mapping changed"):
         session.assert_healthy()
-    result = session.finish(session_outcome="complete", cleanup_confirmed=True)
+    result = session.finish(session_outcome="fastest_reproducible_t_ref", cleanup_confirmed=True)
 
     assert result.sealed is True
     assert result.complete is False
@@ -226,7 +330,7 @@ def test_persisted_manifest_and_counts_are_checked_after_finalize(tmp_path, monk
         return returned
 
     monkeypatch.setattr(Phase1StudyArchive, "finalize", corrupt_persisted_manifest)
-    result = session.finish(session_outcome="complete", cleanup_confirmed=True)
+    result = session.finish(session_outcome="fastest_reproducible_t_ref", cleanup_confirmed=True)
 
     assert result.sealed is True
     assert result.complete is False
@@ -253,7 +357,7 @@ def test_directory_fsync_failure_is_terminal_unsealed_and_never_complete(tmp_pat
         original_fsync(fd)
 
     monkeypatch.setattr(archive_module.os, "fsync", fail_directory_fsync)
-    result = session.finish(session_outcome="complete", cleanup_confirmed=True)
+    result = session.finish(session_outcome="fastest_reproducible_t_ref", cleanup_confirmed=True)
 
     assert (archive.directory / "manifest.json").is_file()
     assert archive.finalization_failed is True
@@ -262,7 +366,7 @@ def test_directory_fsync_failure_is_terminal_unsealed_and_never_complete(tmp_pat
     assert any("directory fsync failure" in reason for reason in result.reasons)
     assert session.workers_running is False
 
-    retry = session.finish(session_outcome="complete", cleanup_confirmed=True)
+    retry = session.finish(session_outcome="fastest_reproducible_t_ref", cleanup_confirmed=True)
     assert retry.sealed is False
     assert retry.complete is False
     assert session.workers_running is False
@@ -286,7 +390,7 @@ def test_directory_close_failure_is_terminal_unsealed_and_never_complete(tmp_pat
 
     monkeypatch.setattr(archive_module.os, "close", fail_directory_close)
     try:
-        result = session.finish(session_outcome="complete", cleanup_confirmed=True)
+        result = session.finish(session_outcome="fastest_reproducible_t_ref", cleanup_confirmed=True)
 
         assert (archive.directory / "manifest.json").is_file()
         assert archive.finalization_failed is True
@@ -295,7 +399,7 @@ def test_directory_close_failure_is_terminal_unsealed_and_never_complete(tmp_pat
         assert any("directory close failure" in reason for reason in result.reasons)
         assert session.workers_running is False
 
-        retry = session.finish(session_outcome="complete", cleanup_confirmed=True)
+        retry = session.finish(session_outcome="fastest_reproducible_t_ref", cleanup_confirmed=True)
         assert retry.sealed is False
         assert retry.complete is False
         assert session.workers_running is False
@@ -335,7 +439,7 @@ def test_capture_queue_overflow_produces_partial_archive_and_failure_reason(
     finally:
         release_writer.set()
 
-    result = session.finish(session_outcome="complete", cleanup_confirmed=True)
+    result = session.finish(session_outcome="fastest_reproducible_t_ref", cleanup_confirmed=True)
     assert result.sealed is True
     assert result.complete is False
     assert result.manifest["state"] == "partial"
@@ -366,7 +470,7 @@ def test_archive_writer_timeout_remains_retryable_without_manifest(tmp_path, mon
         session.start()
         assert writer_started.wait(timeout=1.0)
         feedback.publish(1)
-        first = session.finish(session_outcome="complete", cleanup_confirmed=True)
+        first = session.finish(session_outcome="fastest_reproducible_t_ref", cleanup_confirmed=True)
         assert first.sealed is False
         assert first.complete is False
         assert any("archive finalization timed out" in reason for reason in first.reasons)
@@ -375,13 +479,15 @@ def test_archive_writer_timeout_remains_retryable_without_manifest(tmp_path, mon
             "archive finalization timed out" in reason
             for reason in session.snapshot().reasons
         )
+        with pytest.raises(RuntimeError, match="preserve its original session outcome"):
+            session.finish(session_outcome="failed", cleanup_confirmed=True)
         archive_dir = session.archive_directory
         assert archive_dir is not None
         assert not (archive_dir / "manifest.json").exists()
     finally:
         release_writer.set()
 
-    second = session.finish(session_outcome="complete", cleanup_confirmed=True)
+    second = session.finish(session_outcome="fastest_reproducible_t_ref", cleanup_confirmed=True)
     assert second.sealed is True
     assert second.complete is True
     assert second.manifest["state"] == "complete"
@@ -406,7 +512,7 @@ def test_manifest_visible_after_directory_durability_error_is_still_unsealed(
     session = _session(tmp_path, lambda: feedback)
     session.start()
 
-    result = session.finish(session_outcome="complete", cleanup_confirmed=True)
+    result = session.finish(session_outcome="fastest_reproducible_t_ref", cleanup_confirmed=True)
 
     assert result.sealed is False
     assert result.complete is False
@@ -416,7 +522,7 @@ def test_manifest_visible_after_directory_durability_error_is_still_unsealed(
     assert not session.workers_running
     assert session.snapshot().archive_finalized is False
 
-    retry = session.finish(session_outcome="complete", cleanup_confirmed=True)
+    retry = session.finish(session_outcome="fastest_reproducible_t_ref", cleanup_confirmed=True)
     assert retry.sealed is False
     assert retry.complete is False
     assert any("previously failed" in reason for reason in retry.reasons)

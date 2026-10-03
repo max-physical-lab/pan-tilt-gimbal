@@ -7,7 +7,7 @@ from pathlib import Path
 import threading
 from typing import Any, Callable, Mapping
 
-from .phase1_study_archive import Phase1StudyArchive
+from .phase1_study_archive import ClockAnchor, Phase1StudyArchive
 from .phase1_study_archive_sealing import Phase1StudyArchiveSealer
 from .phase1_study_capture_session import (
     Phase1StudyCaptureError,
@@ -62,7 +62,10 @@ class Phase1StudyEvidenceSession:
         queue_capacity: int = 512,
         capture_close_timeout_seconds: float = 5.0,
         archive_finalize_timeout_seconds: float = 10.0,
+        clock_anchor: ClockAnchor | None = None,
     ) -> None:
+        if clock_anchor is not None and not isinstance(clock_anchor, ClockAnchor):
+            raise TypeError("clock_anchor must be a ClockAnchor or None")
         self.session_directory = Path(session_directory)
         self.session_id = session_id
         self.archive_root = self.session_directory / "encoder-evidence"
@@ -70,6 +73,7 @@ class Phase1StudyEvidenceSession:
         self.queue_capacity = queue_capacity
         self.capture_close_timeout_seconds = capture_close_timeout_seconds
         self.archive_finalize_timeout_seconds = archive_finalize_timeout_seconds
+        self._clock_anchor = clock_anchor
         self._lock = threading.RLock()
         self._lifecycle_lock = threading.Lock()
         self._archive: Phase1StudyArchive | None = None
@@ -90,9 +94,14 @@ class Phase1StudyEvidenceSession:
         with self._lock:
             if self._archive is not None or self._capture_session is not None:
                 raise RuntimeError("Phase 1 evidence session can only start once")
+            clock_anchor = self._clock_anchor
+            if clock_anchor is None:
+                clock_anchor = ClockAnchor.capture()
+                self._clock_anchor = clock_anchor
             archive = Phase1StudyArchive.create(
                 self.archive_root,
                 session_id=self.session_id,
+                anchor=clock_anchor,
                 queue_capacity=self.queue_capacity,
             )
             self._archive = archive
@@ -267,3 +276,10 @@ class Phase1StudyEvidenceSession:
         with self._lock:
             archive = self._archive
         return None if archive is None else archive.directory
+
+    @property
+    def clock_anchor(self) -> ClockAnchor | None:
+        """Return the shared session anchor, once explicitly supplied or started."""
+
+        with self._lock:
+            return self._clock_anchor
