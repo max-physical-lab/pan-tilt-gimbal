@@ -478,6 +478,9 @@ class SlcanBus:
         self._exclusive_claimed = False
         self._protocol_access_claimed = False
         self._tx_lock = threading.Lock()
+        # Owner changes and fd reads must be serialized as one critical
+        # section; checking ownership before select()/read() alone is racy.
+        self._rx_read_lock = threading.RLock()
         self._rx_owner_lock = threading.Lock()
         self._rx_owner: object | None = None
 
@@ -522,22 +525,23 @@ class SlcanBus:
         self.close()
 
     def close(self) -> None:
-        if self._fd is None:
-            return
-        with self._rx_owner_lock:
-            if self._rx_owner is not None:
-                raise CanReceiveOwnershipError(
-                    "stop the active CAN receiver before closing the SLCAN bus"
-                )
-        if self._protocol_access_claimed:
-            try:
-                self._slcan_command("C")
-            except OSError:
-                pass
-        os.close(self._fd)
-        self._fd = None
-        self._exclusive_claimed = False
-        self._protocol_access_claimed = False
+        with self._rx_read_lock:
+            if self._fd is None:
+                return
+            with self._rx_owner_lock:
+                if self._rx_owner is not None:
+                    raise CanReceiveOwnershipError(
+                        "stop the active CAN receiver before closing the SLCAN bus"
+                    )
+            if self._protocol_access_claimed:
+                try:
+                    self._slcan_command("C")
+                except OSError:
+                    pass
+            os.close(self._fd)
+            self._fd = None
+            self._exclusive_claimed = False
+            self._protocol_access_claimed = False
 
     @property
     def exclusive_claimed(self) -> bool:
@@ -589,64 +593,67 @@ class SlcanBus:
     def receive(self, timeout: float, *, owner: object | None = None) -> CanFrame | None:
         """Read one complete CAN frame, ignoring adapter feedback lines."""
 
-        self._require_open()
-        self._require_receive_owner(owner)
-        if not math.isfinite(timeout) or timeout < 0:
-            raise ValueError("SLCAN receive timeout must be finite and non-negative")
-        deadline = time.monotonic() + timeout
-        while True:
-            while b"\r" in self._rx:
-                line, _, remainder = self._rx.partition(b"\r")
-                self._rx = bytearray(remainder)
-                line = bytes(line)
-                if not line:
-                    continue
-                if line[:1] not in {b"t", b"T"}:
-                    continue
-                if line[:1] == b"T":
-                    continue
+        with self._rx_read_lock:
+            self._require_open()
+            self._require_receive_owner(owner)
+            if not math.isfinite(timeout) or timeout < 0:
+                raise ValueError("SLCAN receive timeout must be finite and non-negative")
+            deadline = time.monotonic() + timeout
+            while True:
+                while b"\r" in self._rx:
+                    line, _, remainder = self._rx.partition(b"\r")
+                    self._rx = bytearray(remainder)
+                    line = bytes(line)
+                    if not line:
+                        continue
+                    if line[:1] not in {b"t", b"T"}:
+                        continue
+                    if line[:1] == b"T":
+                        continue
+                    try:
+                        return parse_slcan(line)
+                    except CanProtocolError:
+                        continue
+                remaining = max(0.0, deadline - time.monotonic())
+                readable, _, _ = select.select([self._fd], [], [], remaining)
+                if not readable:
+                    break
                 try:
-                    return parse_slcan(line)
-                except CanProtocolError:
+                    chunk = os.read(self._fd, 4096)
+                except BlockingIOError:
+                    # A non-blocking serial fd can report readable from select()
+                    # and still return EAGAIN if the adapter consumed the byte
+                    # between the two syscalls. Treat this as a retryable race,
+                    # not as evidence that the CAN bus or motor power failed.
+                    if time.monotonic() >= deadline:
+                        return None
                     continue
-            remaining = max(0.0, deadline - time.monotonic())
-            readable, _, _ = select.select([self._fd], [], [], remaining)
-            if not readable:
-                break
-            try:
-                chunk = os.read(self._fd, 4096)
-            except BlockingIOError:
-                # A non-blocking serial fd can report readable from select()
-                # and still return EAGAIN if the adapter consumed the byte
-                # between the two syscalls. Treat this as a retryable race,
-                # not as evidence that the CAN bus or motor power failed.
-                if time.monotonic() >= deadline:
+                if chunk:
+                    self._rx.extend(chunk)
+                elif time.monotonic() >= deadline:
                     return None
-                continue
-            if chunk:
-                self._rx.extend(chunk)
-            elif time.monotonic() >= deadline:
-                return None
-        return None
+            return None
 
     def claim_receive_owner(self, owner: object) -> None:
         """Reserve frame reads for one in-process dispatcher."""
 
         if owner is None:
             raise ValueError("receive owner cannot be None")
-        self._require_open()
-        with self._rx_owner_lock:
-            if self._rx_owner is not None and self._rx_owner is not owner:
-                raise CanReceiveOwnershipError("the SLCAN bus already has a receive owner")
-            self._rx_owner = owner
+        with self._rx_read_lock:
+            self._require_open()
+            with self._rx_owner_lock:
+                if self._rx_owner is not None and self._rx_owner is not owner:
+                    raise CanReceiveOwnershipError("the SLCAN bus already has a receive owner")
+                self._rx_owner = owner
 
     def release_receive_owner(self, owner: object) -> None:
         """Release a previously claimed receive path."""
 
-        with self._rx_owner_lock:
-            if self._rx_owner is not owner:
-                raise CanReceiveOwnershipError("only the current receiver may release CAN RX")
-            self._rx_owner = None
+        with self._rx_read_lock:
+            with self._rx_owner_lock:
+                if self._rx_owner is not owner:
+                    raise CanReceiveOwnershipError("only the current receiver may release CAN RX")
+                self._rx_owner = None
 
     def _require_receive_owner(self, owner: object | None) -> None:
         with self._rx_owner_lock:
@@ -1138,10 +1145,11 @@ class SlcanBus:
         time.sleep(0.02)
 
     def _flush_input(self) -> None:
-        self._require_open()
-        self._require_receive_owner(None)
-        termios.tcflush(self._fd, termios.TCIFLUSH)
-        self._rx.clear()
+        with self._rx_read_lock:
+            self._require_open()
+            self._require_receive_owner(None)
+            termios.tcflush(self._fd, termios.TCIFLUSH)
+            self._rx.clear()
 
     def _current_receive_owner(self) -> object | None:
         with self._rx_owner_lock:

@@ -7,6 +7,7 @@ import time
 import pytest
 
 from gimbalctl.encoder_feedback import EncoderFeedback
+from gimbalctl.can_rx_dispatcher import CanRxDispatcher
 from gimbalctl.gimbal_can import (
     CanFrame,
     CanProtocolError,
@@ -16,6 +17,7 @@ from gimbalctl.gimbal_can import (
     auto_return_command,
     decode_auto_return_status,
     decode_raw_encoder,
+    encode_slcan,
     mks_command,
 )
 
@@ -40,6 +42,9 @@ class FakeCanBus:
         self.auto_return_status = 1
         self.drop_auto_return_ack = False
         self.drop_disable_ack = False
+        self.malformed_auto_return_ack = False
+        self.short_auto_return_ack = False
+        self.raise_after_auto_return_send = False
         self.lock = threading.Lock()
 
     def claim_receive_owner(self, owner: object) -> None:
@@ -62,6 +67,15 @@ class FakeCanBus:
             self.frames.put(_encoder_reply(frame.arbitration_id, len(self.sent) * 10))
         elif code == 0x01:
             period_ms = int.from_bytes(frame.data[2:4], "big")
+            if self.raise_after_auto_return_send and period_ms > 0:
+                raise OSError("simulated partial CAN write")
+            if self.malformed_auto_return_ack and period_ms > 0:
+                reply = _reply(frame.arbitration_id, 0x01, bytes((frame.data[1], self.auto_return_status)))
+                self.frames.put(CanFrame(reply.arbitration_id, reply.data[:-1] + bytes((reply.data[-1] ^ 1,))))
+                return
+            if self.short_auto_return_ack and period_ms > 0:
+                self.frames.put(_reply(frame.arbitration_id, 0x01, bytes((frame.data[1],))))
+                return
             if self.drop_auto_return_ack and period_ms > 0:
                 return
             if self.drop_disable_ack and period_ms == 0:
@@ -216,9 +230,187 @@ def test_auto_return_rejection_restores_state_and_timeout_still_disables_on_clea
         feedback.configure_auto_return(1, period_ms=25, timeout=0.02)
     assert feedback.metrics().axes[1].auto_return_period_ms == 25
     bus.drop_auto_return_ack = False
+    with pytest.raises(CanTimeout, match="quarantined"):
+        feedback.configure_auto_return(1, period_ms=25)
+    _wait_for(lambda: feedback.metrics().receive.active_quarantines == 0, timeout=0.4)
     feedback.configure_auto_return(1, period_ms=25)
     feedback.close()
     assert bus.sent[-1] == auto_return_command(1, 0x35, 0)
+
+
+@pytest.mark.parametrize("failure_mode", ["malformed_ack", "short_ack", "write_error"])
+def test_uncertain_auto_return_enable_is_retained_and_disabled_during_close(failure_mode: str) -> None:
+    bus = FakeCanBus()
+    feedback = EncoderFeedback(bus, axis_to_node={1: 1}, receive_timeout=0.003)
+    feedback.start()
+    if failure_mode == "malformed_ack":
+        bus.malformed_auto_return_ack = True
+        expected_error = CanProtocolError
+    elif failure_mode == "short_ack":
+        bus.short_auto_return_ack = True
+        expected_error = CanProtocolError
+    else:
+        bus.raise_after_auto_return_send = True
+        expected_error = OSError
+
+    with pytest.raises(expected_error):
+        feedback.configure_auto_return(1, period_ms=25, timeout=0.05)
+    assert feedback.metrics().axes[1].auto_return_period_ms == 25
+    assert feedback.metrics().axes[1].auto_return_uncertain
+
+    bus.malformed_auto_return_ack = False
+    bus.short_auto_return_ack = False
+    bus.raise_after_auto_return_send = False
+    feedback.close()
+    assert bus.sent[-1] == auto_return_command(1, 0x35, 0)
+    assert bus.owner is None
+
+
+def test_unconfirmed_disable_from_unknown_state_is_retried_during_close() -> None:
+    bus = FakeCanBus()
+    feedback = EncoderFeedback(bus, axis_to_node={1: 1}, receive_timeout=0.003)
+    feedback.start()
+    bus.drop_disable_ack = True
+    with pytest.raises(CanTimeout, match="no CAN response"):
+        feedback.configure_auto_return(1, period_ms=0, timeout=0.02)
+    metrics = feedback.metrics().axes[1]
+    assert metrics.auto_return_period_ms is None
+    assert metrics.auto_return_uncertain
+
+    bus.drop_disable_ack = False
+    feedback.close()
+    assert bus.sent[-2:] == [
+        auto_return_command(1, 0x35, 0),
+        auto_return_command(1, 0x35, 0),
+    ]
+    assert bus.owner is None
+
+
+def test_delayed_transaction_ack_is_dropped_and_retry_waits_for_quarantine() -> None:
+    class DelayedAckBus(FakeCanBus):
+        def send(self, frame: CanFrame, *, timeout: float = 1.0) -> None:
+            del timeout
+            self.sent.append(frame)
+            if frame.data[0] == 0x3A:
+                if len(self.sent) == 1:
+                    timer = threading.Timer(
+                        0.025,
+                        lambda: self.frames.put(_reply(frame.arbitration_id, 0x3A, b"\x01")),
+                    )
+                    timer.daemon = True
+                    timer.start()
+                else:
+                    self.frames.put(_reply(frame.arbitration_id, 0x3A, b"\x01"))
+            else:
+                # Delegate only the generated response; the request was
+                # already recorded exactly once above.
+                code = frame.data[0]
+                self.frames.put(_reply(frame.arbitration_id, code, b"\x01"))
+
+    bus = DelayedAckBus()
+    dispatcher = CanRxDispatcher(
+        bus,
+        receive_timeout=0.002,
+        response_quarantine_seconds=0.05,
+    )
+    dispatcher.start()
+    request = CanFrame(1, mks_command(1, 0x3A))
+    try:
+        with pytest.raises(CanTimeout, match="no CAN response"):
+            dispatcher.request_many(request, expected_code=0x3A, timeout=0.01)
+
+        with pytest.raises(CanTimeout, match="quarantined"):
+            dispatcher.request_many(request, expected_code=0x3A, timeout=0.05)
+        assert len(bus.sent) == 1
+
+        _wait_for(lambda: dispatcher.metrics().quarantined_frames == 1)
+        _wait_for(lambda: dispatcher.metrics().active_quarantines == 0, timeout=0.2)
+        reply = dispatcher.request_many(request, expected_code=0x3A, timeout=0.1)
+        assert reply[0].data[0] == 0x3A
+        assert len(bus.sent) == 2
+    finally:
+        dispatcher.close()
+
+
+def test_delayed_oneway_readback_is_not_assigned_to_retry() -> None:
+    class DelayedReadbackBus(FakeCanBus):
+        def send(self, frame: CanFrame, *, timeout: float = 1.0) -> None:
+            if frame.data[0] == 0x32:
+                self.sent.append(frame)
+                if len(self.sent) == 1:
+                    timer = threading.Timer(
+                        0.035,
+                        lambda: self.frames.put(_reply(frame.arbitration_id, 0x32, b"\x00\x00")),
+                    )
+                    timer.daemon = True
+                    timer.start()
+                else:
+                    self.frames.put(_reply(frame.arbitration_id, 0x32, b"\x00\x00"))
+                return
+            super().send(frame, timeout=timeout)
+
+    bus = DelayedReadbackBus()
+    dispatcher = CanRxDispatcher(
+        bus,
+        receive_timeout=0.002,
+        response_quarantine_seconds=0.05,
+        oneway_readback_timeout_seconds=0.02,
+    )
+    dispatcher.start()
+    try:
+        dispatcher.start_readback(1, expected_code=0x32, write_timeout=0.02)
+        time.sleep(0.022)
+        assert dispatcher.poll_speed_readback(1) is None
+        with pytest.raises(CanTimeout, match="quarantined"):
+            dispatcher.start_readback(1, expected_code=0x32, write_timeout=0.02)
+        _wait_for(lambda: dispatcher.metrics().quarantined_frames == 1)
+        assert dispatcher.poll_speed_readback(1) is None
+
+        _wait_for(lambda: dispatcher.metrics().active_quarantines == 0, timeout=0.2)
+        dispatcher.start_readback(1, expected_code=0x32, write_timeout=0.02)
+        reading = None
+        deadline = time.monotonic() + 0.1
+        while reading is None and time.monotonic() < deadline:
+            reading = dispatcher.poll_speed_readback(1)
+            time.sleep(0.001)
+        assert reading is not None and reading.rpm == 0
+        assert len(bus.sent) == 2
+    finally:
+        dispatcher.close()
+
+
+def test_semantically_malformed_oneway_reply_enters_quarantine() -> None:
+    class MalformedThenValidReadbackBus(FakeCanBus):
+        def send(self, frame: CanFrame, *, timeout: float = 1.0) -> None:
+            del timeout
+            self.sent.append(frame)
+            body = b"" if len(self.sent) == 1 else b"\x00\x00"
+            self.frames.put(_reply(frame.arbitration_id, 0x32, body))
+
+    bus = MalformedThenValidReadbackBus()
+    dispatcher = CanRxDispatcher(
+        bus,
+        receive_timeout=0.002,
+        response_quarantine_seconds=0.04,
+        oneway_readback_timeout_seconds=0.02,
+    )
+    dispatcher.start()
+    try:
+        dispatcher.start_readback(1, expected_code=0x32, write_timeout=0.02)
+        _wait_for(lambda: dispatcher._frame_inboxes[(1, 0x32)])
+        with pytest.raises(CanProtocolError, match="speed response must be 4 bytes"):
+            dispatcher.poll_speed_readback(1)
+        with pytest.raises(CanTimeout, match="quarantined"):
+            dispatcher.start_readback(1, expected_code=0x32, write_timeout=0.02)
+
+        _wait_for(lambda: dispatcher.metrics().active_quarantines == 0, timeout=0.2)
+        dispatcher.start_readback(1, expected_code=0x32, write_timeout=0.02)
+        _wait_for(lambda: dispatcher._frame_inboxes[(1, 0x32)])
+        reading = dispatcher.poll_speed_readback(1)
+        assert reading is not None and reading.rpm == 0
+        assert len(bus.sent) == 2
+    finally:
+        dispatcher.close()
 
 
 def test_unconfirmed_disable_keeps_rx_owned_and_can_be_retried() -> None:
@@ -315,3 +507,65 @@ def test_only_one_receive_owner_can_read_and_sync_bus_api_routes_to_it(monkeypat
         feedback.close()
         bus._rx_owner = None
         bus._fd = None
+
+
+@pytest.mark.parametrize("mutation", ["claim", "release"])
+def test_slcan_owner_mutation_waits_for_inflight_receive(monkeypatch, mutation: str) -> None:
+    from gimbalctl import gimbal_can
+    from gimbalctl.gimbal_can import SlcanBus
+
+    bus = SlcanBus(channel="/dev/fake")
+    bus._fd = 7
+    owner = object()
+    if mutation == "release":
+        bus.claim_receive_owner(owner)
+
+    select_entered = threading.Event()
+    allow_read = threading.Event()
+    mutation_started = threading.Event()
+    mutation_finished = threading.Event()
+    result: list[CanFrame | None] = []
+    frame = _reply(1, 0x31, bytes(6))
+
+    def blocking_select(read_fds, write_fds, error_fds, timeout):
+        del write_fds, error_fds, timeout
+        assert read_fds == [7]
+        select_entered.set()
+        if not allow_read.wait(1):
+            raise AssertionError("test did not release the simulated SLCAN read")
+        return [7], [], []
+
+    monkeypatch.setattr(gimbal_can.select, "select", blocking_select)
+    monkeypatch.setattr(gimbal_can.os, "read", lambda _fd, _size: encode_slcan(frame))
+
+    receiver = threading.Thread(
+        target=lambda: result.append(bus.receive(0.5, owner=owner if mutation == "release" else None))
+    )
+    receiver.start()
+    assert select_entered.wait(0.5)
+
+    def mutate_owner() -> None:
+        mutation_started.set()
+        if mutation == "claim":
+            bus.claim_receive_owner(owner)
+        else:
+            bus.release_receive_owner(owner)
+        mutation_finished.set()
+
+    mutator = threading.Thread(target=mutate_owner)
+    mutator.start()
+    assert mutation_started.wait(0.5)
+    time.sleep(0.01)
+    assert not mutation_finished.is_set()
+
+    allow_read.set()
+    receiver.join(timeout=0.5)
+    mutator.join(timeout=0.5)
+    assert not receiver.is_alive()
+    assert not mutator.is_alive()
+    assert result == [frame]
+    assert mutation_finished.is_set()
+    if mutation == "claim":
+        assert bus._current_receive_owner() is owner
+    else:
+        assert bus._current_receive_owner() is None

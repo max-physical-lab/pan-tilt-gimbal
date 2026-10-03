@@ -27,6 +27,7 @@ from .gimbal_can import (
 
 FrameSubscriber = Callable[[CanFrame, float], None]
 DEFAULT_ONEWAY_READBACK_TIMEOUT_SECONDS = 0.25
+DEFAULT_RESPONSE_QUARANTINE_SECONDS = 0.25
 
 
 @dataclass(frozen=True)
@@ -39,6 +40,8 @@ class CanRxMetrics:
     transaction_errors: int
     subscriber_errors: int
     inbox_overwrites: int
+    quarantined_frames: int
+    active_quarantines: int
     last_receive_error: str | None
 
 
@@ -65,14 +68,22 @@ class CanRxDispatcher:
         *,
         receive_timeout: float = 0.02,
         inbox_capacity: int = 256,
+        response_quarantine_seconds: float = DEFAULT_RESPONSE_QUARANTINE_SECONDS,
+        oneway_readback_timeout_seconds: float = DEFAULT_ONEWAY_READBACK_TIMEOUT_SECONDS,
     ) -> None:
         if not math.isfinite(receive_timeout) or receive_timeout <= 0:
             raise ValueError("receive_timeout must be positive and finite")
         if isinstance(inbox_capacity, bool) or not isinstance(inbox_capacity, int) or inbox_capacity < 1:
             raise ValueError("inbox_capacity must be a positive integer")
+        if not math.isfinite(response_quarantine_seconds) or response_quarantine_seconds <= 0:
+            raise ValueError("response_quarantine_seconds must be positive and finite")
+        if not math.isfinite(oneway_readback_timeout_seconds) or oneway_readback_timeout_seconds <= 0:
+            raise ValueError("oneway_readback_timeout_seconds must be positive and finite")
         self.bus = bus
         self.receive_timeout = receive_timeout
         self.inbox_capacity = inbox_capacity
+        self.response_quarantine_seconds = response_quarantine_seconds
+        self.oneway_readback_timeout_seconds = oneway_readback_timeout_seconds
         self._condition = threading.Condition()
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
@@ -86,6 +97,10 @@ class CanRxDispatcher:
             lambda: deque(maxlen=inbox_capacity)
         )
         self._oneway_pending: dict[tuple[int, int], float] = {}
+        # SERVO42D replies carry no request sequence. After an ambiguous
+        # failure, keep the key unavailable long enough to discard delayed
+        # replies instead of assigning them to a retry.
+        self._response_quarantines: dict[tuple[int, int], float] = {}
         self._received_frames = 0
         self._invalid_frames = 0
         self._unrelated_frames = 0
@@ -93,6 +108,7 @@ class CanRxDispatcher:
         self._transaction_errors = 0
         self._subscriber_errors = 0
         self._inbox_overwrites = 0
+        self._quarantined_frames = 0
         self._last_receive_error: str | None = None
 
     def __enter__(self) -> "CanRxDispatcher":
@@ -194,6 +210,21 @@ class CanRxDispatcher:
                 raise CanReceiveOwnershipError("only the response-key owner may release it")
             del self._reserved_keys[key]
 
+    def quarantine_response_key(self, node_id: int, response_code: int) -> None:
+        """Quarantine a key after its caller rejects a semantically malformed reply.
+
+        The dispatcher validates the common MKS envelope, while the command
+        owner validates command-specific payload shape and meaning. This hook
+        carries those later validation failures back into response routing.
+        """
+
+        if not 0 <= node_id <= 0x7FF:
+            raise ValueError("node_id must be a standard 11-bit CAN ID")
+        if not 0 <= response_code <= 0xFF:
+            raise ValueError("response_code must be an unsigned byte")
+        with self._condition:
+            self._quarantine_key_locked((node_id, response_code), time.monotonic(), 0.0)
+
     def request_many(
         self,
         frame: CanFrame,
@@ -201,6 +232,7 @@ class CanRxDispatcher:
         expected_code: int,
         timeout: float = 0.25,
         collect_window: float = 0.0,
+        wait_for_quarantine: bool = False,
     ) -> list[CanFrame]:
         """Send one query and await its responses without reading CAN here."""
 
@@ -211,6 +243,11 @@ class CanRxDispatcher:
         self._require_running()
         key = (frame.arbitration_id, expected_code)
         with self._condition:
+            self._wait_or_reject_quarantine_locked(
+                key,
+                timeout=timeout,
+                wait=wait_for_quarantine,
+            )
             if key in self._reserved_keys:
                 raise GimbalCanError(
                     f"CAN response ID 0x{frame.arbitration_id:03x} code 0x{expected_code:02x} "
@@ -229,7 +266,10 @@ class CanRxDispatcher:
             transaction = _Transaction(frame.arbitration_id, expected_code)
             self._transactions[key] = transaction
 
+        send_attempted = False
+        completed = False
         try:
+            send_attempted = True
             self.bus.send(frame, timeout=min(timeout, 1.0))
             deadline = time.monotonic() + timeout
             with self._condition:
@@ -238,10 +278,12 @@ class CanRxDispatcher:
                         raise transaction.error
                     if transaction.replies:
                         if collect_window <= 0:
+                            completed = True
                             return list(transaction.replies)
                         assert transaction.first_reply_at is not None
                         remaining = transaction.first_reply_at + collect_window - time.monotonic()
                         if remaining <= 0:
+                            completed = True
                             return list(transaction.replies)
                     else:
                         remaining = deadline - time.monotonic()
@@ -250,6 +292,9 @@ class CanRxDispatcher:
                                 f"no CAN response 0x{expected_code:02x} from ID 0x{frame.arbitration_id:03x}"
                             )
                     self._condition.wait(remaining)
+                    if transaction.replies and collect_window <= 0:
+                        completed = True
+                        return list(transaction.replies)
         except Exception:
             with self._condition:
                 self._transaction_errors += 1
@@ -257,6 +302,8 @@ class CanRxDispatcher:
         finally:
             with self._condition:
                 self._transactions.pop(key, None)
+                if send_attempted and not completed:
+                    self._quarantine_key_locked(key, time.monotonic(), timeout)
 
     def start_readback(self, node_id: int, *, expected_code: int, write_timeout: float) -> float:
         """Start the legacy one-way 0x31/0x32 query through the dispatcher."""
@@ -266,13 +313,30 @@ class CanRxDispatcher:
         self._require_running()
         key = (node_id, expected_code)
         with self._condition:
+            now = time.monotonic()
+            self._expire_quarantine_locked(key, now)
+            quarantine_until = self._response_quarantines.get(key)
+            if quarantine_until is not None:
+                remaining = quarantine_until - now
+                raise CanTimeout(
+                    f"CAN response ID 0x{node_id:03x} code 0x{expected_code:02x} is quarantined "
+                    f"for {remaining:.3f}s after an ambiguous request"
+                )
             if key in self._reserved_keys:
                 raise GimbalCanError("response key is reserved by an active telemetry stream")
             pending_at = self._oneway_pending.get(key)
             if pending_at is not None:
-                if time.monotonic() - pending_at < DEFAULT_ONEWAY_READBACK_TIMEOUT_SECONDS:
+                if self._frame_inboxes[key]:
+                    return pending_at
+                if now - pending_at < self.oneway_readback_timeout_seconds:
                     return pending_at
                 self._oneway_pending.pop(key, None)
+                self._quarantine_key_locked(key, now, self.oneway_readback_timeout_seconds)
+                remaining = self._response_quarantines[key] - now
+                raise CanTimeout(
+                    f"one-way CAN readback ID 0x{node_id:03x} code 0x{expected_code:02x} "
+                    f"timed out and is quarantined for {remaining:.3f}s"
+                )
             if key in self._transactions:
                 raise GimbalCanError("a synchronous CAN transaction is already using this response code")
             self._frame_inboxes[key].clear()
@@ -283,6 +347,7 @@ class CanRxDispatcher:
         except Exception:
             with self._condition:
                 self._oneway_pending.pop(key, None)
+                self._quarantine_key_locked(key, time.monotonic(), write_timeout)
             raise
         return requested_at
 
@@ -290,16 +355,29 @@ class CanRxDispatcher:
         frame = self._pop_readback(node_id, 0x32)
         if frame is None:
             return None
-        return SpeedReading(node_id, decode_speed(frame), frame, time.time())
+        try:
+            rpm = decode_speed(frame)
+        except CanProtocolError:
+            self.quarantine_response_key(node_id, 0x32)
+            raise
+        return SpeedReading(node_id, rpm, frame, time.time())
 
     def poll_encoder_readback(self, node_id: int) -> EncoderReading | None:
         frame = self._pop_readback(node_id, 0x31)
         if frame is None:
             return None
-        return EncoderReading(node_id, decode_encoder(frame), frame, time.time())
+        try:
+            axis = decode_encoder(frame)
+        except CanProtocolError:
+            self.quarantine_response_key(node_id, 0x31)
+            raise
+        return EncoderReading(node_id, axis, frame, time.time())
 
     def metrics(self) -> CanRxMetrics:
         with self._condition:
+            now = time.monotonic()
+            for key in tuple(self._response_quarantines):
+                self._expire_quarantine_locked(key, now)
             return CanRxMetrics(
                 running=self._started and self._thread is not None and self._thread.is_alive(),
                 received_frames=self._received_frames,
@@ -309,6 +387,8 @@ class CanRxDispatcher:
                 transaction_errors=self._transaction_errors,
                 subscriber_errors=self._subscriber_errors,
                 inbox_overwrites=self._inbox_overwrites,
+                quarantined_frames=self._quarantined_frames,
+                active_quarantines=len(self._response_quarantines),
                 last_receive_error=self._last_receive_error,
             )
 
@@ -344,17 +424,27 @@ class CanRxDispatcher:
         key = (frame.arbitration_id, code)
         callbacks: list[FrameSubscriber] = []
         with self._condition:
-            transaction = self._transactions.get(key)
+            self._expire_quarantine_locked(key, received_at)
+            quarantined = key in self._response_quarantines
+            transaction = None if quarantined else self._transactions.get(key)
             if transaction is not None:
                 transaction.replies.append(frame)
                 if transaction.first_reply_at is None:
                     transaction.first_reply_at = received_at
-            if code in {0x31, 0x32} and key in self._oneway_pending:
-                inbox = self._frame_inboxes[key]
-                before = len(inbox)
-                inbox.append(frame)
-                if len(inbox) == inbox.maxlen and before == inbox.maxlen:
-                    self._inbox_overwrites += 1
+            if quarantined:
+                self._quarantined_frames += 1
+            if not quarantined and code in {0x31, 0x32} and key in self._oneway_pending:
+                if received_at - self._oneway_pending[key] >= self.oneway_readback_timeout_seconds:
+                    self._oneway_pending.pop(key, None)
+                    self._quarantine_key_locked(key, received_at, self.oneway_readback_timeout_seconds)
+                    self._quarantined_frames += 1
+                    quarantined = True
+                else:
+                    inbox = self._frame_inboxes[key]
+                    before = len(inbox)
+                    inbox.append(frame)
+                    if len(inbox) == inbox.maxlen and before == inbox.maxlen:
+                        self._inbox_overwrites += 1
 
             callbacks = [
                 callback
@@ -362,7 +452,7 @@ class CanRxDispatcher:
                 if (node_id is None or node_id == frame.arbitration_id)
                 and (response_code is None or response_code == code)
             ]
-            if transaction is None and not callbacks:
+            if transaction is None and not callbacks and not quarantined:
                 self._unrelated_frames += 1
             self._condition.notify_all()
 
@@ -393,13 +483,61 @@ class CanRxDispatcher:
                 pending_at = self._oneway_pending.get(key)
                 if (
                     pending_at is not None
-                    and time.monotonic() - pending_at >= DEFAULT_ONEWAY_READBACK_TIMEOUT_SECONDS
+                    and time.monotonic() - pending_at >= self.oneway_readback_timeout_seconds
                 ):
                     self._oneway_pending.pop(key, None)
+                    self._quarantine_key_locked(key, time.monotonic(), self.oneway_readback_timeout_seconds)
                 return None
             frame = inbox.popleft()
             self._oneway_pending.pop(key, None)
             return frame
+
+    def _wait_or_reject_quarantine_locked(
+        self,
+        key: tuple[int, int],
+        *,
+        timeout: float,
+        wait: bool,
+    ) -> None:
+        deadline = time.monotonic() + timeout
+        while True:
+            now = time.monotonic()
+            self._expire_quarantine_locked(key, now)
+            quarantine_until = self._response_quarantines.get(key)
+            if quarantine_until is None:
+                return
+            remaining = quarantine_until - now
+            if not wait:
+                raise CanTimeout(
+                    f"CAN response ID 0x{key[0]:03x} code 0x{key[1]:02x} is quarantined "
+                    f"for {remaining:.3f}s after an ambiguous request"
+                )
+            wait_remaining = deadline - now
+            if wait_remaining <= 0:
+                raise CanTimeout(
+                    f"timed out waiting for CAN response ID 0x{key[0]:03x} "
+                    f"code 0x{key[1]:02x} quarantine to expire"
+                )
+            self._condition.wait(min(remaining, wait_remaining))
+
+    def _quarantine_key_locked(
+        self,
+        key: tuple[int, int],
+        now: float,
+        request_timeout: float,
+    ) -> None:
+        duration = max(self.response_quarantine_seconds, request_timeout)
+        self._response_quarantines[key] = max(
+            self._response_quarantines.get(key, 0.0),
+            now + duration,
+        )
+        self._frame_inboxes[key].clear()
+        self._condition.notify_all()
+
+    def _expire_quarantine_locked(self, key: tuple[int, int], now: float) -> None:
+        quarantine_until = self._response_quarantines.get(key)
+        if quarantine_until is not None and now >= quarantine_until:
+            self._response_quarantines.pop(key, None)
 
     def _require_running(self) -> None:
         with self._condition:

@@ -74,6 +74,7 @@ class AxisFeedbackMetrics:
     backpressure_events: int
     ring_overwrites: int
     auto_return_period_ms: int | None
+    auto_return_uncertain: bool
     last_error: str | None
 
 
@@ -106,6 +107,7 @@ class _AxisState:
     backpressure_events: int = 0
     ring_overwrites: int = 0
     auto_return_period_ms: int | None = None
+    auto_return_uncertain: bool = False
     last_error: str | None = None
 
 
@@ -231,7 +233,7 @@ class EncoderFeedback:
                 active_nodes = [
                     self.axis_to_node[axis]
                     for axis, state in self._axis_state.items()
-                    if state.auto_return_period_ms is not None
+                    if state.auto_return_period_ms is not None or state.auto_return_uncertain
                 ]
 
         disable_failures: list[str] = []
@@ -285,9 +287,9 @@ class EncoderFeedback:
             if self._closing:
                 raise GimbalCanError("encoder feedback service is closing")
             self._expire_poll_locked(state, now)
-            if state.auto_return_period_ms is not None:
+            if state.auto_return_period_ms is not None or state.auto_return_uncertain:
                 state.backpressure_events += 1
-                state.last_error = "poll rejected while auto-return is active"
+                state.last_error = "poll rejected while auto-return is active or uncertain"
                 return None
             if now < state.poll_quarantine_until or state.pending_poll is not None:
                 state.backpressure_events += 1
@@ -339,39 +341,57 @@ class EncoderFeedback:
                     state.backpressure_events += 1
                     raise GimbalCanError("cannot configure auto-return while a 0x35 poll is in flight")
                 previous_period = state.auto_return_period_ms
+                previous_uncertain = state.auto_return_uncertain
                 if period_ms > 0:
                     # A lost ACK leaves the driver state uncertain, so close()
                     # must still attempt to disable this stream.
                     state.auto_return_period_ms = period_ms
+                    state.auto_return_uncertain = True
+            acknowledged_rejection = False
             try:
                 replies = self.dispatcher.request_many(
                     auto_return_command(node_id, ENCODER_PARAMETER_CODE, period_ms),
                     expected_code=0x01,
                     timeout=timeout,
+                    wait_for_quarantine=period_ms == 0,
                 )
                 if not replies:
                     raise CanTimeout(f"no 0x01 auto-return acknowledgement from CAN ID 0x{node_id:03x}")
                 enabled = decode_auto_return_status(replies[0], expected_code=ENCODER_PARAMETER_CODE)
                 if not enabled:
+                    acknowledged_rejection = True
                     raise GimbalCanError(
                         f"SERVO42D rejected encoder auto-return on CAN ID 0x{node_id:03x}"
                     )
             except Exception as error:
+                if isinstance(error, CanProtocolError):
+                    self.dispatcher.quarantine_response_key(node_id, 0x01)
                 with self._condition:
                     state = self._axis_state[axis]
-                    if period_ms > 0:
-                        # Preserve the attempted period on timeout, since the
-                        # driver may have applied it even though its ACK was lost.
-                        if not isinstance(error, CanTimeout):
-                            state.auto_return_period_ms = previous_period
-                    else:
+                    if acknowledged_rejection:
                         state.auto_return_period_ms = previous_period
+                        state.auto_return_uncertain = (
+                            previous_uncertain if period_ms > 0 else True
+                        )
+                    elif period_ms == 0:
+                        # A failed or rejected disable never proves the prior
+                        # stream stopped, even if it was not previously known.
+                        state.auto_return_period_ms = previous_period
+                        state.auto_return_uncertain = True
+                    else:
+                        # Timeout, malformed ACK, and transport write errors
+                        # all leave the device state uncertain. Retain the
+                        # attempted nonzero interval so close() retries disable.
+                        state.auto_return_period_ms = period_ms
+                        state.auto_return_uncertain = True
                     state.request_errors += 1
                     state.protocol_errors += int(isinstance(error, CanProtocolError))
                     state.last_error = str(error)
                 raise
             with self._condition:
-                self._axis_state[axis].auto_return_period_ms = period_ms or None
+                state = self._axis_state[axis]
+                state.auto_return_period_ms = period_ms or None
+                state.auto_return_uncertain = False
 
     def latest(self, node_id: int) -> EncoderSample | None:
         axis = self._axis_for_node(node_id)
@@ -431,6 +451,7 @@ class EncoderFeedback:
                     backpressure_events=state.backpressure_events,
                     ring_overwrites=state.ring_overwrites,
                     auto_return_period_ms=state.auto_return_period_ms,
+                    auto_return_uncertain=state.auto_return_uncertain,
                     last_error=state.last_error,
                 )
         return FeedbackMetrics(receive=self.dispatcher.metrics(), axes=axis_metrics)
@@ -458,7 +479,7 @@ class EncoderFeedback:
             elif received_at < state.poll_quarantine_until:
                 state.late_poll_responses += 1
                 source = "late_poll_response"
-            elif state.auto_return_period_ms is not None:
+            elif state.auto_return_period_ms is not None or state.auto_return_uncertain:
                 source = "auto_return"
             else:
                 source = "unsolicited"
