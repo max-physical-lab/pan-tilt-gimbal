@@ -62,7 +62,7 @@ class MotionEncoderInput:
     monotonic: float
     previous_coordinate_counts: int | None
     previous_monotonic: float | None
-    planned_velocity_degrees_per_second: float
+    planned_velocity_degrees_per_second: float | None
 
 
 @dataclass(frozen=True)
@@ -173,10 +173,11 @@ def calculate_motion_encoder_readback(
             encoder_velocity_degrees_per_second = (
                 values.coordinate_counts - values.previous_coordinate_counts
             ) / values.counts_per_platform_degree / sample_interval_seconds
-            velocity_error_degrees_per_second = (
-                encoder_velocity_degrees_per_second
-                - values.planned_velocity_degrees_per_second
-            )
+            if values.planned_velocity_degrees_per_second is not None:
+                velocity_error_degrees_per_second = (
+                    encoder_velocity_degrees_per_second
+                    - values.planned_velocity_degrees_per_second
+                )
     return MotionEncoderResult(
         relative_position_degrees=relative_position_degrees,
         tracking_error_degrees=tracking_error_degrees,

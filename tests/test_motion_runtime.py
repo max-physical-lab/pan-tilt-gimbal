@@ -511,6 +511,9 @@ def test_raw_encoder_telemetry_preserves_rx_metadata_and_rejects_duplicate_or_re
     assert all(row["position_metrics_available"] is False for row in rows)
     assert all(row["planner_feedback"] is False for row in rows)
     assert all("tracking_error_degrees" not in row for row in rows)
+    assert all("planned_velocity_degrees_per_second" not in row for row in rows)
+    assert all("velocity_error_degrees_per_second" not in row for row in rows)
+    assert all("target_degrees" not in row for row in rows)
     assert runtime.snapshot(now=0.23)["axes"]["1"]["state"] == "moving"
 
     restarted_owner_sample = _raw_encoder_sample(
@@ -528,6 +531,42 @@ def test_raw_encoder_telemetry_preserves_rx_metadata_and_rejects_duplicate_or_re
     assert restarted["source_sequence"] == 1
     assert restarted["stream_generation"] == 8
     assert restarted["encoder_velocity_degrees_per_second"] is None
+
+
+def test_raw_encoder_telemetry_reports_receive_observation_times_and_backlog_age() -> None:
+    runtime = PlannedMotionRuntime()
+    runtime.capture_reference(
+        1,
+        coordinate_counts=10_000,
+        speed_rpm=0,
+        minimum_angle_deg=-30,
+        maximum_angle_deg=30,
+        now=0.0,
+    )
+    runtime.set_target(1, 5.0, now=0.0)
+    runtime.step(0.01, now=0.01)
+
+    result = runtime.record_motion_encoder_telemetry(
+        1,
+        _raw_encoder_sample(
+            sequence=1,
+            raw_counts=123_456,
+            received_at=10.0,
+            source="poll",
+        ),
+        stream_generation=1,
+        observed_at_monotonic=12.5,
+    )
+    assert result is not None
+    row = next(
+        row
+        for row in runtime.encoder_trace_snapshot(1)["samples"]
+        if row["sample_kind"] == "raw_encoder_0x35_telemetry"
+    )
+    assert row["monotonic"] == row["received_at_monotonic_seconds"] == 10.0
+    assert row["observed_at_monotonic_seconds"] == 12.5
+    assert row["sample_age_seconds"] == 2.5
+    assert row["sample_age_seconds"] >= 0
 
 
 @pytest.mark.parametrize("source", ["poll", "auto_return"])
@@ -1119,6 +1158,22 @@ def test_stationary_out_of_tolerance_axis_corrects_before_reference_release() ->
             speed_rpm=0,
             now=now + 0.2 + 0.1 * (index + 1),
         )
+        if index == 1:
+            assert state["stationary_feedback_samples"] == 1
+            runtime.record_motion_encoder_telemetry(
+                1,
+                _raw_encoder_sample(
+                    sequence=1,
+                    raw_counts=765_432,
+                    received_at=now + 0.45,
+                    source="auto_return",
+                ),
+                stream_generation=1,
+                observed_at_monotonic=now + 0.46,
+            )
+            assert runtime.snapshot(now=now + 0.46)["axes"]["1"][
+                "stationary_feedback_samples"
+            ] == 1
 
     assert state["state"] == "moving"
     assert state["position_accuracy_within_tolerance"] is False

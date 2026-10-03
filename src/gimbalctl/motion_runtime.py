@@ -735,10 +735,20 @@ class PlannedMotionRuntime:
                 state.reference_coordinate_counts,
                 state.last_reference.position_deg,
             )
+            previous_0x31_sample = next(
+                (
+                    sample
+                    for sample in reversed(state.encoder_trace.samples)
+                    if sample.get("sample_kind") != "raw_encoder_0x35_telemetry"
+                ),
+                None,
+            )
+            # 0x35 has a distinct, unaligned raw-count coordinate frame. It
+            # must not interrupt the prior-0x31 stationarity comparison.
             previous_coordinate_counts = (
-                state.encoder_trace.samples[-1].get("coordinate_counts")
-                if state.encoder_trace.samples
-                else None
+                None
+                if previous_0x31_sample is None
+                else previous_0x31_sample.get("coordinate_counts")
             )
             feedback = calculate_settle_feedback(
                 SettleFeedbackInput(
@@ -900,6 +910,7 @@ class PlannedMotionRuntime:
         sample: EncoderSample,
         *,
         stream_generation: int,
+        observed_at_monotonic: float | None = None,
     ) -> dict[str, Any] | None:
         """Record one sequenced raw 0x35 sample as telemetry, never as settle feedback.
 
@@ -925,6 +936,10 @@ class PlannedMotionRuntime:
         received_at = sample.received_at_monotonic
         if not math.isfinite(received_at):
             raise ValueError("encoder sample time must be finite monotonic time")
+        observed_at = time.monotonic() if observed_at_monotonic is None else observed_at_monotonic
+        if not math.isfinite(observed_at):
+            raise ValueError("observation time must be finite monotonic time")
+        sample_age = max(0.0, observed_at - received_at)
 
         with self._lock:
             cursor = self._encoder_telemetry_cursors[node_id]
@@ -957,7 +972,6 @@ class PlannedMotionRuntime:
                 ),
                 None,
             )
-            planned_velocity_dps = float(state.last_reference.velocity_dps)
             feedback = calculate_motion_encoder_readback(
                 MotionEncoderInput(
                     coordinate_counts=sample.raw_counts,
@@ -971,7 +985,7 @@ class PlannedMotionRuntime:
                     previous_monotonic=(
                         None if previous is None else float(previous["monotonic"])
                     ),
-                    planned_velocity_degrees_per_second=planned_velocity_dps,
+                    planned_velocity_degrees_per_second=None,
                 )
             )
             state.encoder_trace.append({
@@ -979,13 +993,14 @@ class PlannedMotionRuntime:
                 "status": "ok",
                 "monotonic": received_at,
                 "received_at_monotonic_seconds": received_at,
+                "observed_at_monotonic_seconds": observed_at,
+                "sample_age_seconds": sample_age,
                 "raw_encoder_counts_0x35": sample.raw_counts,
                 "source": sample.source,
                 "source_sequence": sample.sequence,
                 "stream_generation": stream_generation,
                 "position_metrics_available": False,
                 "planner_feedback": False,
-                "planned_velocity_degrees_per_second": round(planned_velocity_dps, 6),
                 "encoder_velocity_degrees_per_second": (
                     None
                     if feedback.encoder_velocity_degrees_per_second is None
@@ -999,21 +1014,14 @@ class PlannedMotionRuntime:
                         9,
                     )
                 ),
-                "velocity_error_degrees_per_second": (
-                    None
-                    if feedback.velocity_error_degrees_per_second is None
-                    else round(feedback.velocity_error_degrees_per_second, 6)
-                ),
                 "sample_interval_seconds": (
                     None
                     if feedback.sample_interval_seconds is None
                     else round(feedback.sample_interval_seconds, 6)
                 ),
-                "target_degrees": round(float(state.last_reference.target), 6),
-                "endpoint_correction_count": state.endpoint_correction_count,
             })
             cursor.received_at_monotonic = received_at
-            return self._snapshot_axis(state, received_at)
+            return self._snapshot_axis(state, observed_at)
 
     def record_motion_encoder_readback_error(
         self,

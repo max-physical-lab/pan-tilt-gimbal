@@ -275,6 +275,8 @@ def test_monolithic_motion_ingest_records_owner_sample_once_with_rx_time(source:
         assert rows[0]["source"] == source
         assert rows[0]["source_sequence"] == sample.sequence
         assert rows[0]["received_at_monotonic_seconds"] == sample.received_at_monotonic
+        assert rows[0]["observed_at_monotonic_seconds"] >= sample.received_at_monotonic
+        assert rows[0]["sample_age_seconds"] >= 0
         assert rows[0]["raw_encoder_counts_0x35"] == sample.raw_counts
         assert cursors[1] == sample.sequence
     finally:
