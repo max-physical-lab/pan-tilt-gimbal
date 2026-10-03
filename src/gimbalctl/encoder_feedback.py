@@ -1,0 +1,507 @@
+"""SERVO42D 0x35 polling and auto-return telemetry semantics."""
+
+from __future__ import annotations
+
+from collections import deque
+from dataclasses import dataclass, field
+import math
+import threading
+import time
+from typing import Mapping
+
+from .can_rx_dispatcher import CanRxDispatcher, CanRxMetrics
+from .gimbal_can import (
+    CanFrame,
+    CanProtocolError,
+    CanTimeout,
+    GimbalCanError,
+    SlcanBus,
+    auto_return_command,
+    decode_auto_return_status,
+    decode_raw_encoder,
+    mks_command,
+)
+
+
+ENCODER_PARAMETER_CODE = 0x35
+DEFAULT_RING_CAPACITY = 4096
+DEFAULT_POLL_RESPONSE_TIMEOUT_SECONDS = 0.25
+DEFAULT_AUTO_RETURN_ACK_TIMEOUT_SECONDS = 0.5
+
+
+@dataclass(frozen=True)
+class EncoderSample:
+    axis: int
+    node_id: int
+    sequence: int
+    raw_counts: int
+    received_at_utc: float
+    received_at_monotonic: float
+    source: str
+    request_sequence: int | None
+    period_seconds: float | None
+    raw_frame: CanFrame
+
+    @property
+    def motor_degrees(self) -> float:
+        return self.raw_counts * 360.0 / 0x4000
+
+
+@dataclass(frozen=True)
+class PollTicket:
+    node_id: int
+    request_sequence: int
+    requested_at_monotonic: float
+
+
+@dataclass(frozen=True)
+class AxisFeedbackMetrics:
+    axis: int
+    node_id: int
+    sample_count: int
+    latest_sequence: int
+    latest_age_seconds: float | None
+    mean_period_seconds: float | None
+    minimum_period_seconds: float | None
+    maximum_period_seconds: float | None
+    measured_rate_hz: float | None
+    poll_requests: int
+    poll_responses: int
+    poll_timeouts: int
+    late_poll_responses: int
+    request_errors: int
+    protocol_errors: int
+    backpressure_events: int
+    ring_overwrites: int
+    auto_return_period_ms: int | None
+    last_error: str | None
+
+
+@dataclass(frozen=True)
+class FeedbackMetrics:
+    receive: CanRxMetrics
+    axes: Mapping[int, AxisFeedbackMetrics]
+
+
+@dataclass
+class _PendingPoll:
+    ticket: PollTicket
+
+
+@dataclass
+class _AxisState:
+    sequence: int = 0
+    poll_sequence: int = 0
+    pending_poll: _PendingPoll | None = None
+    samples: deque[EncoderSample] = field(default_factory=deque)
+    periods: deque[float] = field(default_factory=lambda: deque(maxlen=1024))
+    last_sample_monotonic: float | None = None
+    poll_requests: int = 0
+    poll_responses: int = 0
+    poll_timeouts: int = 0
+    late_poll_responses: int = 0
+    poll_quarantine_until: float = 0.0
+    request_errors: int = 0
+    protocol_errors: int = 0
+    backpressure_events: int = 0
+    ring_overwrites: int = 0
+    auto_return_period_ms: int | None = None
+    last_error: str | None = None
+
+
+class EncoderFeedback:
+    """Maintain timestamped latest samples and a bounded per-axis 0x35 ring.
+
+    The service composes a generic :class:`CanRxDispatcher`; it does not open a
+    device or create another CAN owner. If no dispatcher is injected, this
+    service owns and closes one around the caller-provided ``SlcanBus``.
+    """
+
+    def __init__(
+        self,
+        bus: SlcanBus,
+        *,
+        axis_to_node: Mapping[int, int] | None = None,
+        dispatcher: CanRxDispatcher | None = None,
+        ring_capacity: int = DEFAULT_RING_CAPACITY,
+        poll_response_timeout: float = DEFAULT_POLL_RESPONSE_TIMEOUT_SECONDS,
+        receive_timeout: float = 0.02,
+    ) -> None:
+        if isinstance(ring_capacity, bool) or not isinstance(ring_capacity, int) or ring_capacity < 1:
+            raise ValueError("ring_capacity must be a positive integer")
+        if not math.isfinite(poll_response_timeout) or poll_response_timeout <= 0:
+            raise ValueError("poll_response_timeout must be positive and finite")
+        mapping = dict({1: 1, 2: 2} if axis_to_node is None else axis_to_node)
+        if not mapping:
+            raise ValueError("at least one axis mapping is required")
+        if any(isinstance(axis, bool) or not isinstance(axis, int) or axis < 1 for axis in mapping):
+            raise ValueError("axis numbers must be positive integers")
+        if len(set(mapping.values())) != len(mapping):
+            raise ValueError("each axis must map to a distinct CAN ID")
+        if any(
+            isinstance(node_id, bool) or not isinstance(node_id, int) or not 0 <= node_id <= 0x7FF
+            for node_id in mapping.values()
+        ):
+            raise ValueError("node IDs must be standard 11-bit CAN IDs")
+
+        self.bus = bus
+        self.dispatcher = dispatcher or CanRxDispatcher(bus, receive_timeout=receive_timeout)
+        self._owns_dispatcher = dispatcher is None
+        self.axis_to_node = mapping
+        self.node_to_axis = {node_id: axis for axis, node_id in mapping.items()}
+        self.ring_capacity = ring_capacity
+        self.poll_response_timeout = poll_response_timeout
+        self._condition = threading.Condition()
+        self._lifecycle_lock = threading.Lock()
+        self._config_lock = threading.Lock()
+        self._started = False
+        self._closing = False
+        self._subscriber_token: int | None = None
+        self._reserved_nodes: list[int] = []
+        self._axis_state = {
+            axis: _AxisState(samples=deque(maxlen=ring_capacity)) for axis in mapping
+        }
+
+    def __enter__(self) -> "EncoderFeedback":
+        self.start()
+        return self
+
+    def __exit__(self, exc_type: object, exc: object, _traceback: object) -> None:
+        try:
+            self.close()
+        except Exception as cleanup_error:
+            if exc is None:
+                raise
+            if isinstance(exc, BaseException):
+                exc.add_note(f"CAN encoder feedback cleanup also failed: {cleanup_error}")
+
+    @property
+    def running(self) -> bool:
+        with self._condition:
+            return self._started and self.dispatcher.running
+
+    def start(self) -> None:
+        with self._lifecycle_lock:
+            self._start()
+
+    def _start(self) -> None:
+        with self._condition:
+            if self._started:
+                return
+            if self._closing:
+                raise GimbalCanError("encoder feedback service has already been closed")
+        if self._owns_dispatcher:
+            self.dispatcher.start()
+        elif not self.dispatcher.running:
+            raise GimbalCanError("the injected CAN RX dispatcher must already be running")
+        reserved: list[int] = []
+        try:
+            for node_id in self.node_to_axis:
+                self.dispatcher.reserve_response_key(node_id, ENCODER_PARAMETER_CODE, self)
+                reserved.append(node_id)
+            token = self.dispatcher.subscribe(
+                self._on_encoder_frame,
+                response_code=ENCODER_PARAMETER_CODE,
+            )
+        except Exception:
+            for node_id in reserved:
+                self.dispatcher.release_response_key(node_id, ENCODER_PARAMETER_CODE, self)
+            if self._owns_dispatcher:
+                self.dispatcher.close()
+            raise
+        with self._condition:
+            self._reserved_nodes = reserved
+            self._subscriber_token = token
+            self._started = True
+
+    def close(self) -> None:
+        """Try to disable every configured stream, then release this service."""
+
+        with self._lifecycle_lock:
+            self._close()
+
+    def _close(self) -> None:
+        with self._condition:
+            if not self._started:
+                self._closing = True
+                return
+            self._closing = True
+        with self._config_lock:
+            with self._condition:
+                active_nodes = [
+                    self.axis_to_node[axis]
+                    for axis, state in self._axis_state.items()
+                    if state.auto_return_period_ms is not None
+                ]
+
+        disable_failures: list[str] = []
+        for node_id in active_nodes:
+            try:
+                self.configure_auto_return(
+                    node_id,
+                    period_ms=0,
+                    timeout=DEFAULT_AUTO_RETURN_ACK_TIMEOUT_SECONDS,
+                    _during_close=True,
+                )
+            except Exception as error:
+                disable_failures.append(f"node 0x{node_id:03x}: {error}")
+
+        if disable_failures:
+            raise GimbalCanError(
+                "auto-return disable is unconfirmed; RX ownership remains active for retry: "
+                + "; ".join(disable_failures)
+            )
+
+        if self._owns_dispatcher:
+            # Keep the subscriber and response-key reservations until the RX
+            # thread has stopped. If shutdown fails, a retry remains possible.
+            self.dispatcher.close()
+
+        token = self._subscriber_token
+        if token is not None:
+            self.dispatcher.unsubscribe(token)
+            self._subscriber_token = None
+        for node_id in self._reserved_nodes:
+            try:
+                self.dispatcher.release_response_key(node_id, ENCODER_PARAMETER_CODE, self)
+            except Exception as error:
+                raise GimbalCanError(
+                    f"failed to release 0x35 reservation for node 0x{node_id:03x}: {error}"
+                ) from error
+        self._reserved_nodes.clear()
+        with self._condition:
+            self._started = False
+
+    def request_poll(self, node_id: int, *, write_timeout: float = 0.02) -> PollTicket | None:
+        """Send one non-blocking 0x35 poll; never queue duplicate requests."""
+
+        axis = self._axis_for_node(node_id)
+        if not math.isfinite(write_timeout) or write_timeout <= 0:
+            raise ValueError("write_timeout must be positive and finite")
+        self._require_running()
+        now = time.monotonic()
+        with self._condition:
+            state = self._axis_state[axis]
+            if self._closing:
+                raise GimbalCanError("encoder feedback service is closing")
+            self._expire_poll_locked(state, now)
+            if state.auto_return_period_ms is not None:
+                state.backpressure_events += 1
+                state.last_error = "poll rejected while auto-return is active"
+                return None
+            if now < state.poll_quarantine_until or state.pending_poll is not None:
+                state.backpressure_events += 1
+                return None
+            state.poll_sequence += 1
+            ticket = PollTicket(node_id, state.poll_sequence, now)
+            state.pending_poll = _PendingPoll(ticket)
+            state.poll_requests += 1
+        try:
+            self.bus.send(
+                CanFrame(node_id, mks_command(node_id, ENCODER_PARAMETER_CODE)),
+                timeout=write_timeout,
+            )
+        except Exception as error:
+            with self._condition:
+                state = self._axis_state[axis]
+                if state.pending_poll is not None and state.pending_poll.ticket == ticket:
+                    state.pending_poll = None
+                state.request_errors += 1
+                state.last_error = str(error)
+            raise
+        return ticket
+
+    def configure_auto_return(
+        self,
+        node_id: int,
+        *,
+        period_ms: int,
+        timeout: float = DEFAULT_AUTO_RETURN_ACK_TIMEOUT_SECONDS,
+        _during_close: bool = False,
+    ) -> None:
+        """Set the SERVO42D 0x01 interval for raw accumulated encoder 0x35."""
+
+        axis = self._axis_for_node(node_id)
+        if isinstance(period_ms, bool) or not isinstance(period_ms, int) or not 0 <= period_ms <= 0xFFFF:
+            raise ValueError("period_ms must be an integer from 0 to 65535")
+        if not math.isfinite(timeout) or timeout <= 0:
+            raise ValueError("timeout must be positive and finite")
+        self._require_running()
+        if self._closing and not _during_close:
+            raise GimbalCanError("encoder feedback service is closing")
+
+        with self._config_lock:
+            with self._condition:
+                if self._closing and not _during_close:
+                    raise GimbalCanError("encoder feedback service is closing")
+                state = self._axis_state[axis]
+                if state.pending_poll is not None:
+                    state.backpressure_events += 1
+                    raise GimbalCanError("cannot configure auto-return while a 0x35 poll is in flight")
+                previous_period = state.auto_return_period_ms
+                if period_ms > 0:
+                    # A lost ACK leaves the driver state uncertain, so close()
+                    # must still attempt to disable this stream.
+                    state.auto_return_period_ms = period_ms
+            try:
+                replies = self.dispatcher.request_many(
+                    auto_return_command(node_id, ENCODER_PARAMETER_CODE, period_ms),
+                    expected_code=0x01,
+                    timeout=timeout,
+                )
+                if not replies:
+                    raise CanTimeout(f"no 0x01 auto-return acknowledgement from CAN ID 0x{node_id:03x}")
+                enabled = decode_auto_return_status(replies[0], expected_code=ENCODER_PARAMETER_CODE)
+                if not enabled:
+                    raise GimbalCanError(
+                        f"SERVO42D rejected encoder auto-return on CAN ID 0x{node_id:03x}"
+                    )
+            except Exception as error:
+                with self._condition:
+                    state = self._axis_state[axis]
+                    if period_ms > 0:
+                        # Preserve the attempted period on timeout, since the
+                        # driver may have applied it even though its ACK was lost.
+                        if not isinstance(error, CanTimeout):
+                            state.auto_return_period_ms = previous_period
+                    else:
+                        state.auto_return_period_ms = previous_period
+                    state.request_errors += 1
+                    state.protocol_errors += int(isinstance(error, CanProtocolError))
+                    state.last_error = str(error)
+                raise
+            with self._condition:
+                self._axis_state[axis].auto_return_period_ms = period_ms or None
+
+    def latest(self, node_id: int) -> EncoderSample | None:
+        axis = self._axis_for_node(node_id)
+        with self._condition:
+            samples = self._axis_state[axis].samples
+            return samples[-1] if samples else None
+
+    def samples(
+        self,
+        node_id: int,
+        *,
+        after_sequence: int = 0,
+        limit: int | None = None,
+    ) -> tuple[EncoderSample, ...]:
+        axis = self._axis_for_node(node_id)
+        if isinstance(after_sequence, bool) or not isinstance(after_sequence, int) or after_sequence < 0:
+            raise ValueError("after_sequence must be a non-negative integer")
+        if limit is not None and (isinstance(limit, bool) or not isinstance(limit, int) or limit < 1):
+            raise ValueError("limit must be a positive integer when supplied")
+        with self._condition:
+            retained = tuple(
+                sample
+                for sample in self._axis_state[axis].samples
+                if sample.sequence > after_sequence
+            )
+        return retained if limit is None else retained[:limit]
+
+    def metrics(self) -> FeedbackMetrics:
+        now = time.monotonic()
+        with self._condition:
+            axis_metrics: dict[int, AxisFeedbackMetrics] = {}
+            for axis, state in self._axis_state.items():
+                self._expire_poll_locked(state, now)
+                periods = tuple(state.periods)
+                mean_period = sum(periods) / len(periods) if periods else None
+                latest_age = (
+                    max(0.0, now - state.last_sample_monotonic)
+                    if state.last_sample_monotonic is not None
+                    else None
+                )
+                axis_metrics[axis] = AxisFeedbackMetrics(
+                    axis=axis,
+                    node_id=self.axis_to_node[axis],
+                    sample_count=state.sequence,
+                    latest_sequence=state.sequence,
+                    latest_age_seconds=latest_age,
+                    mean_period_seconds=mean_period,
+                    minimum_period_seconds=min(periods) if periods else None,
+                    maximum_period_seconds=max(periods) if periods else None,
+                    measured_rate_hz=(1.0 / mean_period) if mean_period and mean_period > 0 else None,
+                    poll_requests=state.poll_requests,
+                    poll_responses=state.poll_responses,
+                    poll_timeouts=state.poll_timeouts,
+                    late_poll_responses=state.late_poll_responses,
+                    request_errors=state.request_errors,
+                    protocol_errors=state.protocol_errors,
+                    backpressure_events=state.backpressure_events,
+                    ring_overwrites=state.ring_overwrites,
+                    auto_return_period_ms=state.auto_return_period_ms,
+                    last_error=state.last_error,
+                )
+        return FeedbackMetrics(receive=self.dispatcher.metrics(), axes=axis_metrics)
+
+    def _on_encoder_frame(self, frame: CanFrame, received_at: float) -> None:
+        axis = self.node_to_axis.get(frame.arbitration_id)
+        if axis is None:
+            return
+        try:
+            raw_counts = decode_raw_encoder(frame)
+        except CanProtocolError as error:
+            with self._condition:
+                state = self._axis_state[axis]
+                state.protocol_errors += 1
+                state.last_error = str(error)
+            return
+        with self._condition:
+            state = self._axis_state[axis]
+            ticket: PollTicket | None = None
+            if state.pending_poll is not None:
+                ticket = state.pending_poll.ticket
+                state.pending_poll = None
+                state.poll_responses += 1
+                source = "poll"
+            elif received_at < state.poll_quarantine_until:
+                state.late_poll_responses += 1
+                source = "late_poll_response"
+            elif state.auto_return_period_ms is not None:
+                source = "auto_return"
+            else:
+                source = "unsolicited"
+            period = None
+            if state.last_sample_monotonic is not None:
+                period = max(0.0, received_at - state.last_sample_monotonic)
+                state.periods.append(period)
+            state.sequence += 1
+            if len(state.samples) == state.samples.maxlen:
+                state.ring_overwrites += 1
+            state.samples.append(
+                EncoderSample(
+                    axis=axis,
+                    node_id=frame.arbitration_id,
+                    sequence=state.sequence,
+                    raw_counts=raw_counts,
+                    received_at_utc=time.time(),
+                    received_at_monotonic=received_at,
+                    source=source,
+                    request_sequence=ticket.request_sequence if ticket else None,
+                    period_seconds=period,
+                    raw_frame=frame,
+                )
+            )
+            state.last_sample_monotonic = received_at
+            state.last_error = None
+
+    def _expire_poll_locked(self, state: _AxisState, now: float) -> None:
+        pending = state.pending_poll
+        if pending is None or now - pending.ticket.requested_at_monotonic < self.poll_response_timeout:
+            return
+        state.pending_poll = None
+        state.poll_timeouts += 1
+        state.request_errors += 1
+        state.poll_quarantine_until = now + self.poll_response_timeout
+        state.last_error = f"0x35 poll response timed out after {self.poll_response_timeout:.3f}s"
+
+    def _axis_for_node(self, node_id: int) -> int:
+        try:
+            return self.node_to_axis[node_id]
+        except KeyError as error:
+            raise ValueError(f"CAN ID 0x{node_id:03x} is not mapped to an encoder axis") from error
+
+    def _require_running(self) -> None:
+        if not self.running:
+            raise GimbalCanError("encoder feedback service is not running")

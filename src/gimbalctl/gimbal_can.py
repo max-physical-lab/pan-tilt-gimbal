@@ -22,6 +22,7 @@ import fcntl
 import math
 import os
 import select
+import threading
 import termios
 import time
 from dataclasses import dataclass
@@ -55,6 +56,10 @@ class CanCollision(GimbalCanError):
 
 class CanProtocolError(GimbalCanError):
     """A frame was malformed or failed its MKS checksum."""
+
+
+class CanReceiveOwnershipError(GimbalCanError):
+    """A caller tried to read CAN while another in-process receiver owns RX."""
 
 
 @dataclass(frozen=True)
@@ -207,6 +212,12 @@ def _validate_reply(frame: CanFrame, expected_code: int) -> None:
             f"MKS checksum mismatch: id=0x{frame.arbitration_id:03x} "
             f"data={frame.data.hex()} expected=0x{expected:02x}"
         )
+
+
+def validate_mks_reply(frame: CanFrame, expected_code: int) -> None:
+    """Validate an MKS response function byte and checksum."""
+
+    _validate_reply(frame, expected_code)
 
 
 def decode_encoder(frame: CanFrame) -> int:
@@ -397,6 +408,52 @@ def read_system_parameter_command(can_id: int, parameter_code: int) -> CanFrame:
     return CanFrame(can_id, mks_command(can_id, 0x00, parameter_code))
 
 
+def auto_return_command(can_id: int, parameter_code: int, period_ms: int) -> CanFrame:
+    """Build 0x01 periodic read-only parameter configuration.
+
+    A zero period disables the configured auto-return stream.  This only
+    configures telemetry; it never enables or moves a motor.
+    """
+
+    _validate_can_id(can_id)
+    for label, value in (("parameter_code", parameter_code), ("period_ms", period_ms)):
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise ValueError(f"{label} must be an integer")
+    if not 0 <= parameter_code <= 0xFF:
+        raise ValueError("parameter_code must be an unsigned byte")
+    if not 0 <= period_ms <= 0xFFFF:
+        raise ValueError("period_ms must be between 0 and 65535")
+    return CanFrame(
+        can_id,
+        mks_command(
+            can_id,
+            0x01,
+            parameter_code,
+            (period_ms >> 8) & 0xFF,
+            period_ms & 0xFF,
+        ),
+    )
+
+
+def decode_auto_return_status(frame: CanFrame, *, expected_code: int) -> bool:
+    """Validate a 0x01 configuration ACK and return its success status."""
+
+    _validate_reply(frame, 0x01)
+    if len(frame.data) != 4:
+        raise CanProtocolError(
+            f"auto-return response must be 4 bytes, got {len(frame.data)}"
+        )
+    if frame.data[1] != expected_code:
+        raise CanProtocolError(
+            f"auto-return response code mismatch: got 0x{frame.data[1]:02x}, "
+            f"expected 0x{expected_code:02x}"
+        )
+    status = frame.data[2]
+    if status not in {0, 1}:
+        raise CanProtocolError(f"invalid auto-return status: {status}")
+    return status == 1
+
+
 def set_current_position_zero_command(can_id: int) -> CanFrame:
     """Build 0x92: set the present position as the coordinate zero."""
 
@@ -420,6 +477,9 @@ class SlcanBus:
         self._rx = bytearray()
         self._exclusive_claimed = False
         self._protocol_access_claimed = False
+        self._tx_lock = threading.Lock()
+        self._rx_owner_lock = threading.Lock()
+        self._rx_owner: object | None = None
 
     def __enter__(self) -> "SlcanBus":
         if self.can_bitrate not in CAN_BITRATE_COMMANDS:
@@ -464,6 +524,11 @@ class SlcanBus:
     def close(self) -> None:
         if self._fd is None:
             return
+        with self._rx_owner_lock:
+            if self._rx_owner is not None:
+                raise CanReceiveOwnershipError(
+                    "stop the active CAN receiver before closing the SLCAN bus"
+                )
         if self._protocol_access_claimed:
             try:
                 self._slcan_command("C")
@@ -503,27 +568,29 @@ class SlcanBus:
         self._require_open()
         if not math.isfinite(timeout) or timeout <= 0:
             raise ValueError("SLCAN write timeout must be positive and finite")
-        payload = memoryview(encode_slcan(frame))
-        deadline = time.monotonic() + timeout
-        while payload:
-            remaining = max(0.0, deadline - time.monotonic())
-            if not remaining:
-                raise TimeoutError("SLCAN write timed out")
-            _, writable, _ = select.select([], [self._fd], [], remaining)
-            if not writable:
-                raise TimeoutError("SLCAN write timed out")
-            try:
-                written = os.write(self._fd, payload)
-            except BlockingIOError:
-                continue
-            if written <= 0:
-                raise OSError("SLCAN write returned no progress")
-            payload = payload[written:]
+        with self._tx_lock:
+            payload = memoryview(encode_slcan(frame))
+            deadline = time.monotonic() + timeout
+            while payload:
+                remaining = max(0.0, deadline - time.monotonic())
+                if not remaining:
+                    raise TimeoutError("SLCAN write timed out")
+                _, writable, _ = select.select([], [self._fd], [], remaining)
+                if not writable:
+                    raise TimeoutError("SLCAN write timed out")
+                try:
+                    written = os.write(self._fd, payload)
+                except BlockingIOError:
+                    continue
+                if written <= 0:
+                    raise OSError("SLCAN write returned no progress")
+                payload = payload[written:]
 
-    def receive(self, timeout: float) -> CanFrame | None:
+    def receive(self, timeout: float, *, owner: object | None = None) -> CanFrame | None:
         """Read one complete CAN frame, ignoring adapter feedback lines."""
 
         self._require_open()
+        self._require_receive_owner(owner)
         if not math.isfinite(timeout) or timeout < 0:
             raise ValueError("SLCAN receive timeout must be finite and non-negative")
         deadline = time.monotonic() + timeout
@@ -562,6 +629,35 @@ class SlcanBus:
                 return None
         return None
 
+    def claim_receive_owner(self, owner: object) -> None:
+        """Reserve frame reads for one in-process dispatcher."""
+
+        if owner is None:
+            raise ValueError("receive owner cannot be None")
+        self._require_open()
+        with self._rx_owner_lock:
+            if self._rx_owner is not None and self._rx_owner is not owner:
+                raise CanReceiveOwnershipError("the SLCAN bus already has a receive owner")
+            self._rx_owner = owner
+
+    def release_receive_owner(self, owner: object) -> None:
+        """Release a previously claimed receive path."""
+
+        with self._rx_owner_lock:
+            if self._rx_owner is not owner:
+                raise CanReceiveOwnershipError("only the current receiver may release CAN RX")
+            self._rx_owner = None
+
+    def _require_receive_owner(self, owner: object | None) -> None:
+        with self._rx_owner_lock:
+            current = self._rx_owner
+        if current is not None and current is not owner:
+            raise CanReceiveOwnershipError(
+                "CAN RX is owned by the asynchronous dispatcher; route reads through it"
+            )
+        if current is None and owner is not None:
+            raise CanReceiveOwnershipError("the caller does not own CAN RX")
+
     def start_speed_readback(self, node_id: int, *, write_timeout: float = 0.02) -> float:
         """Start a 0x32 speed request without waiting for the drive response.
 
@@ -571,12 +667,19 @@ class SlcanBus:
         Returns the monotonic request time used for its response deadline.
         """
 
+        owner = self._current_receive_owner()
+        if owner is not None:
+            return owner.start_readback(node_id, expected_code=0x32, write_timeout=write_timeout)
         self._flush_input()
         self.send(CanFrame(node_id, mks_command(node_id, 0x32)), timeout=write_timeout)
         return time.monotonic()
 
     def poll_speed_readback(self, node_id: int) -> SpeedReading | None:
         """Return an already-arrived 0x32 response, never waiting for CAN."""
+
+        owner = self._current_receive_owner()
+        if owner is not None:
+            return owner.poll_speed_readback(node_id)
 
         while True:
             reply = self.receive(0.0)
@@ -599,12 +702,19 @@ class SlcanBus:
         time-sensitive position-control loop.
         """
 
+        owner = self._current_receive_owner()
+        if owner is not None:
+            return owner.start_readback(node_id, expected_code=0x31, write_timeout=write_timeout)
         self._flush_input()
         self.send(CanFrame(node_id, mks_command(node_id, 0x31)), timeout=write_timeout)
         return time.monotonic()
 
     def poll_encoder_readback(self, node_id: int) -> EncoderReading | None:
         """Return an already-arrived 0x31 position response without waiting."""
+
+        owner = self._current_receive_owner()
+        if owner is not None:
+            return owner.poll_encoder_readback(node_id)
 
         while True:
             reply = self.receive(0.0)
@@ -636,6 +746,14 @@ class SlcanBus:
         responders.
         """
 
+        owner = self._current_receive_owner()
+        if owner is not None:
+            return owner.request_many(
+                frame,
+                expected_code=expected_code,
+                timeout=timeout,
+                collect_window=collect_window,
+            )
         self._flush_input()
         self.send(frame)
         deadline = time.monotonic() + timeout
@@ -940,7 +1058,8 @@ class SlcanBus:
             clockwise=clockwise,
             acceleration=acceleration,
         )
-        self._flush_input()
+        if self._current_receive_owner() is None:
+            self._flush_input()
         self.send(command, timeout=write_timeout)
 
     def send_absolute_position(
@@ -1020,8 +1139,13 @@ class SlcanBus:
 
     def _flush_input(self) -> None:
         self._require_open()
+        self._require_receive_owner(None)
         termios.tcflush(self._fd, termios.TCIFLUSH)
         self._rx.clear()
+
+    def _current_receive_owner(self) -> object | None:
+        with self._rx_owner_lock:
+            return self._rx_owner
 
     def _require_open(self) -> None:
         if self._fd is None:
