@@ -274,9 +274,13 @@ def _git_blob(commit: str, path: str) -> bytes:
     return result.stdout
 
 
-def _assert_candidate_source(commit: str, hashes: dict[str, str]) -> tuple[bytes, bytes, bytes]:
-    head = _text(["git", "rev-parse", "HEAD"])
-    if head != commit:
+def _assert_candidate_source(
+    commit: str,
+    hashes: dict[str, str],
+    *,
+    require_head: bool = True,
+) -> tuple[bytes, bytes, bytes]:
+    if require_head and _text(["git", "rev-parse", "HEAD"]) != commit:
         raise DeployError("deployment source is not the checked-out commit")
     files: dict[str, bytes] = {}
     for path, expected in hashes.items():
@@ -375,7 +379,11 @@ def _command(args: argparse.Namespace) -> int:
         if args.mode == "apply":
             payload = _apply_local(args.release_id, args.commit, hashes)
         else:
-            candidate_unit, candidate_config, candidate_supervisor = _assert_candidate_source(args.commit, hashes)
+            candidate_unit, candidate_config, candidate_supervisor = _assert_candidate_source(
+                args.commit,
+                hashes,
+                require_head=args.mode != "verify",
+            )
             payload = _ssh_remote(args.mode, args.release_id, args.commit, hashes)
             if args.mode == "preflight":
                 checks = payload.get("checks")

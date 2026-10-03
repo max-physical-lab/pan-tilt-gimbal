@@ -399,6 +399,27 @@ def test_artifact_parser_requires_exact_paths_and_hashes() -> None:
         deploy._parse_artifacts([*entries, "README.md=" + "0" * 64])
 
 
+def test_verify_can_read_a_historical_candidate_but_deployment_still_requires_head(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    files = {
+        deploy.UNIT_ARTIFACT: UNIT_BYTES,
+        deploy.CONFIG_ARTIFACT: CONFIG_BYTES,
+        deploy.SUPERVISOR_ARTIFACT: SUPERVISOR_BYTES,
+    }
+    hashes = {path: hashlib.sha256(content).hexdigest() for path, content in files.items()}
+    monkeypatch.setattr(deploy, "_text", lambda *_args: "b" * 40)
+    monkeypatch.setattr(deploy, "_git_blob", lambda _commit, path: files[path])
+
+    with pytest.raises(deploy.DeployError, match="not the checked-out commit"):
+        deploy._assert_candidate_source("a" * 40, hashes)
+    assert deploy._assert_candidate_source("a" * 40, hashes, require_head=False) == (
+        UNIT_BYTES,
+        CONFIG_BYTES,
+        SUPERVISOR_BYTES,
+    )
+
+
 def test_remote_cli_accepts_pinned_artifacts_after_named_options(monkeypatch: pytest.MonkeyPatch) -> None:
     captured = []
     monkeypatch.setattr(deploy, "_remote_command", lambda args: captured.append(args) or 0)
