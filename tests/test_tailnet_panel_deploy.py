@@ -12,6 +12,12 @@ import time
 import pytest
 
 from tools import gimbal_tailnet_panel_deploy as deploy
+from tools import gimbal_release as release
+
+
+def test_panel_deployer_and_release_share_the_exact_artifact_closure() -> None:
+    assert deploy.ARTIFACT_PATHS == release.TAILNET_PANEL_ARTIFACTS
+    assert "web/gimbal_stop_requests.mjs" in deploy.ARTIFACT_PATHS
 
 
 def _hashes() -> dict[str, str]:

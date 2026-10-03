@@ -6,6 +6,7 @@ export function createAxisStopRequestQueue({
 }) {
   const requests = [];
   const pendingByAxis = new Map();
+  const blockedAxes = new Set();
   let draining = false;
 
   async function drain() {
@@ -13,10 +14,13 @@ export function createAxisStopRequestQueue({
     draining = true;
     try {
       while (requests.length > 0) {
-        while (isActionPending()) await waitForAction();
         const request = requests.shift();
         try {
-          request.resolve(await submit(request.nodeId));
+          while (isActionPending()) await waitForAction();
+          const result = await submit(request.nodeId);
+          if (result === false) throw new Error('停止尚未確認。');
+          blockedAxes.delete(request.nodeId);
+          request.resolve(result);
         } catch (error) {
           request.reject(error);
         } finally {
@@ -43,6 +47,7 @@ export function createAxisStopRequestQueue({
     });
     const queued = isActionPending() || draining || requests.length > 0;
     const entry = {nodeId, promise, resolve, reject};
+    blockedAxes.add(nodeId);
     requests.push(entry);
     pendingByAxis.set(nodeId, entry);
     onAccepted(nodeId, {queued});
@@ -50,5 +55,8 @@ export function createAxisStopRequestQueue({
     return {accepted: true, queued, deduplicated: false, promise};
   }
 
-  return {request};
+  return {
+    isBlocked: nodeId => blockedAxes.has(nodeId),
+    request,
+  };
 }

@@ -57,6 +57,8 @@
     .speed-control { margin-top: 15px; }
     .speed-control > label { display: block; margin-bottom: 8px; }
     .speed-control .rate-hint { margin: 7px 0 0; font-size: 13px; }
+    .stop-interlock { margin: 8px 0 0; color: #ffd38a; font-size: 13px; line-height: 1.45; }
+    .stop-interlock[hidden] { display: none; }
     .axis-mode { margin: 14px 0 10px; }
     .axis-mode label, .planned-position-control label { display: grid; gap: 5px; color: #9eabc6; font-size: 13px; }
     .axis-mode select, .planned-position-control input[type=number] { width: 100%; box-sizing: border-box; padding: 9px 10px; border: 1px solid #465675; border-radius: 7px; color: #eef3ff; background: #202a40; font: inherit; }
@@ -298,6 +300,7 @@
         <p class="hint rate-hint" id="rate-hint-1">按住並拖動；放開、滑鼠離開或切到背景時會送出停止命令。</p>
       </div>
       <button class="stop" data-stop disabled>停止</button>
+      <p class="stop-interlock" data-stop-interlock role="status" aria-live="polite" hidden></p>
       <button class="zero" data-zero disabled title="只改座標，不移動馬達">設為 0°</button>
       <details class="axis-details">
         <summary>詳細</summary>
@@ -340,6 +343,7 @@
         <p class="hint rate-hint" id="rate-hint-2">按住並拖動；放開、滑鼠離開或切到背景時會送出停止命令。</p>
       </div>
       <button class="stop" data-stop disabled>停止</button>
+      <p class="stop-interlock" data-stop-interlock role="status" aria-live="polite" hidden></p>
       <button class="zero" data-zero disabled title="只改座標，不移動馬達">設為 0°</button>
       <details class="axis-details">
         <summary>詳細</summary>
@@ -1789,6 +1793,7 @@
     let actionBusy = false;
     let actionCyclePending = false;
     let actionCycleSettled = Promise.resolve();
+    let renderedStatusRevision = 0;
     let cameraFrameVersion = 0;
     let cameraRetryTimer = null;
     function clearCameraRetry() {
@@ -1894,6 +1899,7 @@
       card.querySelector('[data-disable]').setAttribute('aria-pressed', 'false');
       card.querySelector('[data-stop]').disabled = axisStopControlState().disabled;
       card.querySelector('[data-zero]').disabled = true;
+      renderStopInterlock(Number(card.dataset.axis));
     }
 
     function renderAxis(axis, motorPowerOn, motionHealth = {}, lease = {}, statusAgeSeconds = null, motionAxis = {}) {
@@ -1968,7 +1974,8 @@
         : lease.active === true ? finiteNumber(motionHealth.last_requested_speed_rpm) ?? 0 : 0;
       if (document.activeElement !== speed) speed.value = rpmToSlider(commandRpm);
       card.querySelector('[data-field="target"]').textContent = commandSpeedLabel(commandRpm, axis);
-      speed.disabled = positionMode || actionBusy || !statusFresh || !motorPowerOn || !axis.can_enabled;
+      speed.disabled = positionMode || actionBusy || !statusFresh || !motorPowerOn
+        || !axis.can_enabled || axisStopRequests.isBlocked(id);
       const holdButton = card.querySelector('[data-enable]');
       const releaseButton = card.querySelector('[data-disable]');
       const torqueControls = axisTorqueControlState({
@@ -1984,6 +1991,7 @@
       releaseButton.setAttribute('aria-pressed', String(axis.can_enabled === false));
       card.querySelector('[data-stop]').disabled = axisStopControlState().disabled;
       card.querySelector('[data-zero]').disabled = actionBusy || !statusFresh || !motorPowerOn || hasPositionReference;
+      renderStopInterlock(id);
     }
     function renderUnavailable() {
       latestAxisStatus.clear();
@@ -2447,6 +2455,7 @@
       warning.hidden = !warningText;
     }
     function render(data) {
+      renderedStatusRevision += 1;
       const powerReadback = typeof data.gimbal.motor_power?.enabled === 'boolean'
         ? data.gimbal.motor_power.enabled : null;
       const motorPowerOn = powerReadback === true;
@@ -2601,6 +2610,7 @@
     }
     const speedState = new Map();
     const emergencyStopKeys = new Map();
+    const stopInterlockMessages = new Map();
     const SPEED_HEARTBEAT_MS = 500;
     const SPEED_COMMAND_MIN_INTERVAL_MS = 50;
     function stopSpeedHeartbeat(id) {
@@ -2611,18 +2621,41 @@
     }
     function revokeBrowserSpeedIntent(id) {
       const state = speedState.get(id);
-      if (!state) return;
-      state.desired = 0;
-      state.commandRevision = (state.commandRevision || 0) + 1;
-      state.suppressNextSpeedFlush = Boolean(state.inFlight
-        && Number(state.inFlightValue) !== 0);
-      clearTimeout(state.timer);
-      state.timer = null;
-      state.leaseSpeed = null;
-      state.leaseGeneration = null;
-      stopSpeedHeartbeat(id);
+      if (state) {
+        state.desired = 0;
+        state.commandRevision = (state.commandRevision || 0) + 1;
+        state.suppressNextSpeedFlush = Boolean(state.inFlight
+          && Number(state.inFlightValue) !== 0);
+        clearTimeout(state.timer);
+        state.timer = null;
+        state.leaseSpeed = null;
+        state.leaseGeneration = null;
+        stopSpeedHeartbeat(id);
+      }
       const control = axisCard(id)?.querySelector('[data-speed]');
       if (control) control.value = '0';
+      const target = axisCard(id)?.querySelector('[data-field="target"]');
+      if (target) target.textContent = commandSpeedLabel(0, id);
+    }
+    function renderStopInterlock(id) {
+      const card = axisCard(id);
+      const notice = card?.querySelector('[data-stop-interlock]');
+      if (notice) {
+        const message = stopInterlockMessages.get(id) || '';
+        notice.textContent = message;
+        notice.hidden = !message;
+      }
+      const speed = card?.querySelector('[data-speed]');
+      if (!speed) return;
+      const axis = latestAxisStatus.get(id);
+      const readback = axis ? axisReadbackPresentation({
+        online: axis.online,
+        error: axis.error,
+        statusAgeSeconds: currentStatusAgeSeconds,
+      }) : {kind: 'unavailable'};
+      speed.disabled = controlMode.value === 'position' || actionBusy
+        || readback.kind !== 'current' || currentMotorPowerOn !== true
+        || axis?.can_enabled !== true || axisStopRequests.isBlocked(id);
     }
     async function requestBestEffortAxisStop(id) {
       const localSpeed = speedState.get(id);
@@ -2637,24 +2670,65 @@
     async function waitForActionCycle() {
       while (actionCyclePending) await actionCycleSettled;
     }
+    async function submitAxisStop(id) {
+      const revisionBeforeStop = renderedStatusRevision;
+      let stopError = null;
+      const succeeded = await action(async () => {
+        try {
+          return await requestBestEffortAxisStop(id);
+        } catch (error) {
+          stopError = error;
+          throw error;
+        }
+      });
+      if (!succeeded) throw stopError || new Error('停止請求失敗，速度控制保持鎖定。');
+      const axis = latestAxisStatus.get(id);
+      const readback = axis ? axisReadbackPresentation({
+        online: axis.online,
+        error: axis.error,
+        statusAgeSeconds: currentStatusAgeSeconds,
+      }) : {kind: 'unavailable'};
+      const hasFreshPostStopReadback = renderedStatusRevision > revisionBeforeStop
+        && readback.kind === 'current';
+      if (!hasFreshPostStopReadback) {
+        throw new Error('停止命令已回應，但停止後的本軸狀態仍未確認；角速度控制保持鎖定，請按「停止」重試。');
+      }
+      return true;
+    }
     const axisStopRequests = createAxisStopRequestQueue({
       isActionPending: () => actionCyclePending,
       waitForAction: waitForActionCycle,
       onAccepted: (id, {queued}) => {
         revokeBrowserSpeedIntent(id);
+        stopInterlockMessages.set(id, queued
+          ? '停止已排入佇列；本軸角速度輸入已鎖定，等待停止結果。'
+          : '停止進行中；本軸角速度輸入已鎖定，等待停止後狀態。');
+        renderStopInterlock(id);
         if (queued) show('停止已排入佇列，將在目前操作完成後送出。', 'warning');
       },
-      submit: id => action(() => requestBestEffortAxisStop(id)),
+      submit: submitAxisStop,
     });
     function requestAxisStop(id) {
       const request = axisStopRequests.request(id);
+      request.promise.then(() => {
+        stopInterlockMessages.delete(id);
+        renderStopInterlock(id);
+        show('停止已確認，已取得停止後的最新本軸狀態。');
+      });
       request.promise.catch(error => {
         console.error(error);
+        stopInterlockMessages.set(id,
+          `停止未確認：${error.message || '結果不明'}角速度控制已鎖定；再次按「停止」可重試。`);
+        renderStopInterlock(id);
         show(error.message || '停止請求失敗，結果未確認。', 'error');
       });
     }
     function startSpeedHeartbeat(id) {
       const state = speedState.get(id);
+      if (axisStopRequests.isBlocked(id)) {
+        stopSpeedHeartbeat(id);
+        return;
+      }
       if (!state || state.heartbeatTimer || Number(state.desired) === 0
         || !state.leaseGeneration || !Number(state.leaseSpeed)) return;
       state.heartbeatTimer = setInterval(() => {
@@ -2668,6 +2742,10 @@
     function scheduleSpeedFlush(id, urgent = false) {
       const state = speedState.get(id);
       if (!state || state.desired == null) return;
+      if (axisStopRequests.isBlocked(id)) {
+        revokeBrowserSpeedIntent(id);
+        return;
+      }
       clearTimeout(state.timer);
       const elapsed = state.lastCommandStartedAt == null
         ? SPEED_COMMAND_MIN_INTERVAL_MS
@@ -2680,6 +2758,10 @@
     }
     async function flushSpeed(id, heartbeat = false) {
       const state = speedState.get(id);
+      if (axisStopRequests.isBlocked(id)) {
+        if (state) revokeBrowserSpeedIntent(id);
+        return;
+      }
       if (!state || state.inFlight || state.desired == null) return;
       const value = heartbeat ? state.leaseSpeed : state.desired;
       if (value == null || (heartbeat && (!state.leaseGeneration || !Number(value)))) return;
@@ -2767,6 +2849,16 @@
     }
     function sendSpeed(id, value) {
       const card = axisCard(id);
+      if (axisStopRequests.isBlocked(id)) {
+        const state = speedState.get(id);
+        if (state) revokeBrowserSpeedIntent(id);
+        else {
+          card.querySelector('[data-speed]').value = '0';
+          card.querySelector('[data-field="target"]').textContent = commandSpeedLabel(0, id);
+        }
+        renderStopInterlock(id);
+        return false;
+      }
       const rpm = sliderToRpm(value);
       card.querySelector('[data-field="target"]').textContent = commandSpeedLabel(rpm, id);
       const state = speedState.get(id) || {
@@ -2786,6 +2878,7 @@
       }
       scheduleSpeedFlush(id, rpm === 0);
       if (state.desired !== 0) startSpeedHeartbeat(id);
+      return true;
     }
     const poseController = createPoseControlPanel({
       call,

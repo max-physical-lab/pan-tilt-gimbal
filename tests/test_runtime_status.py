@@ -9,6 +9,11 @@ from tools import gimbal_release as release
 from tools import gimbal_runtime_status as runtime_status
 
 
+def test_tailnet_panel_status_inventory_matches_release_artifacts() -> None:
+    assert runtime_status.COMPONENTS["tailnet-panel"]["artifacts"] == release.TAILNET_PANEL_ARTIFACTS
+    assert "web/gimbal_stop_requests.mjs" in runtime_status.COMPONENTS["tailnet-panel"]["artifacts"]
+
+
 def test_control_runtime_status_inventory_matches_release_artifacts() -> None:
     artifacts = runtime_status.COMPONENTS["gimbal-control-runtime"]["artifacts"]
 

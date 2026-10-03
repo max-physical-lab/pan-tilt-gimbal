@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import shutil
 import subprocess
+from pathlib import Path
 
 import pytest
 
@@ -12,14 +13,14 @@ def test_stop_click_during_busy_action_is_visible_and_dispatched_once() -> None:
       import assert from 'node:assert/strict';
       import {createAxisStopRequestQueue} from './web/gimbal_stop_requests.mjs';
 
-      let actionPending = true;
-      let releaseAction;
-      const actionGate = new Promise(resolve => { releaseAction = resolve; });
+      let safetyActionPending = true;
+      let releaseSafetyAction;
+      const safetyActionGate = new Promise(resolve => { releaseSafetyAction = resolve; });
       const visibleOutcomes = [];
       const serverStops = [];
       const queue = createAxisStopRequestQueue({
-        isActionPending: () => actionPending,
-        waitForAction: () => actionGate,
+        isActionPending: () => safetyActionPending,
+        waitForAction: () => safetyActionGate,
         onAccepted: (nodeId, {queued}) => {
           if (queued) visibleOutcomes.push(`axis ${nodeId}: stop queued behind active action`);
         },
@@ -32,6 +33,7 @@ def test_stop_click_during_busy_action_is_visible_and_dispatched_once() -> None:
       const first = queue.request(1);
       assert.equal(first.accepted, true);
       assert.equal(first.queued, true);
+      assert.equal(queue.isBlocked(1), true, 'speed must lock as soon as stop is accepted');
       assert.deepEqual(visibleOutcomes, ['axis 1: stop queued behind active action']);
       const repeated = queue.request(1);
       assert.equal(repeated.deduplicated, true);
@@ -40,8 +42,8 @@ def test_stop_click_during_busy_action_is_visible_and_dispatched_once() -> None:
       assert.equal(otherAxis.queued, true);
       assert.equal(serverStops.length, 0, 'server stop must wait until the active mutation finishes');
 
-      actionPending = false;
-      releaseAction();
+      safetyActionPending = false;
+      releaseSafetyAction();
       const results = await Promise.all([first.promise, repeated.promise, otherAxis.promise]);
       assert.deepEqual(serverStops, [1, 2], 'both accepted axis stops must be dispatched serially');
       assert.deepEqual(results, [
@@ -49,6 +51,7 @@ def test_stop_click_during_busy_action_is_visible_and_dispatched_once() -> None:
         {status: 'stopping', nodeId: 1},
         {status: 'stopping', nodeId: 2},
       ]);
+      assert.equal(queue.isBlocked(1), false, 'verified successful submission releases the stop lock');
       assert.deepEqual(visibleOutcomes, [
         'axis 1: stop queued behind active action',
         'axis 2: stop queued behind active action',
@@ -72,9 +75,87 @@ def test_stop_click_during_busy_action_is_visible_and_dispatched_once() -> None:
       });
       await observedFailure;
       assert.equal(visibleFailure, 'CAN stop timeout');
+      assert.equal(failingQueue.isBlocked(1), true, 'uncertain stop must keep speed locked');
       const retry = failingQueue.request(1);
       assert.deepEqual(await retry.promise, {status: 'stopping'});
       assert.equal(attempts, 2, 'a failed request must release its per-axis queue entry');
+      assert.equal(failingQueue.isBlocked(1), false, 'successful retry releases the per-axis lock');
+
+      let queuedActionPending = true;
+      let releaseQueuedAction;
+      const queuedActionGate = new Promise(resolve => { releaseQueuedAction = resolve; });
+      const dispatchedSpeeds = [];
+      const timers = new Map();
+      let nextTimer = 0;
+      const localSpeed = {desired: 48, timer: null};
+      const safetyQueue = createAxisStopRequestQueue({
+        isActionPending: () => queuedActionPending,
+        waitForAction: () => queuedActionGate,
+        onAccepted: nodeId => {
+          localSpeed.desired = 0;
+          if (localSpeed.timer != null) timers.delete(localSpeed.timer);
+          localSpeed.timer = null;
+        },
+        submit: async nodeId => {
+          assert.equal(localSpeed.desired, 0);
+          dispatchedSpeeds.push(`stop:${nodeId}`);
+          return true;
+        },
+      });
+      function sendSpeed(nodeId, speed) {
+        if (safetyQueue.isBlocked(nodeId)) {
+          localSpeed.desired = 0;
+          return false;
+        }
+        localSpeed.desired = speed;
+        const timerId = ++nextTimer;
+        localSpeed.timer = timerId;
+        timers.set(timerId, () => flushSpeed(nodeId));
+        return true;
+      }
+      function flushSpeed(nodeId) {
+        if (safetyQueue.isBlocked(nodeId)) {
+          localSpeed.desired = 0;
+          return false;
+        }
+        dispatchedSpeeds.push(`speed:${nodeId}:${localSpeed.desired}`);
+        return true;
+      }
+      const staleTimerCallback = () => flushSpeed(1);
+      localSpeed.timer = ++nextTimer;
+      timers.set(localSpeed.timer, staleTimerCallback);
+      const queuedStop = safetyQueue.request(1);
+      assert.equal(queuedStop.queued, true);
+      assert.equal(sendSpeed(1, 90), false, 'slider input must be rejected throughout a pending stop');
+      assert.equal(localSpeed.desired, 0);
+      staleTimerCallback();
+      assert.deepEqual(dispatchedSpeeds, [], 'even an already dequeued timer cannot dispatch an F6 speed command');
+      queuedActionPending = false;
+      releaseQueuedAction();
+      await queuedStop.promise;
+      assert.deepEqual(dispatchedSpeeds, ['stop:1']);
+      assert.equal(sendSpeed(1, 20), true, 'a fresh slider event is accepted after confirmed stop completion');
+      flushSpeed(1);
+      assert.deepEqual(dispatchedSpeeds, ['stop:1', 'speed:1:20']);
+      let stopAttempt = 0;
+      const recoveryQueue = createAxisStopRequestQueue({
+        isActionPending: () => false,
+        waitForAction: async () => {},
+        onAccepted: () => {},
+        submit: async () => {
+          stopAttempt += 1;
+          if (stopAttempt === 1) return false; // stale/offline post-stop status
+          return true; // accepted stop plus a fresh online status cycle
+        },
+      });
+      const unconfirmed = recoveryQueue.request(2);
+      await assert.rejects(unconfirmed.promise, /停止尚未確認/);
+      assert.equal(recoveryQueue.isBlocked(2), true);
+      const recovered = recoveryQueue.request(2);
+      assert.equal(recovered.accepted, true, 'stop remains available while recovery-locked');
+      assert.equal(await recovered.promise, true);
+      assert.equal(recoveryQueue.isBlocked(2), false);
+      assert.equal(stopAttempt, 2);
     """
     result = subprocess.run(
         [shutil.which("node") or "node", "--input-type=module", "-e", source],
@@ -84,3 +165,19 @@ def test_stop_click_during_busy_action_is_visible_and_dispatched_once() -> None:
     )
 
     assert result.returncode == 0, result.stderr
+
+
+def test_panel_guards_every_speed_dispatch_entry_during_stop_recovery() -> None:
+    source = (Path(__file__).parents[1] / "web" / "gimbal_panel.html").read_text(encoding="utf-8")
+    def function_body(name: str, following: str) -> str:
+        start = source.index(f"function {name}")
+        end = source.index(following, start)
+        return source[start:end]
+
+    assert "axisStopRequests.isBlocked(id)" in function_body("startSpeedHeartbeat", "function scheduleSpeedFlush")
+    assert "axisStopRequests.isBlocked(id)" in function_body("scheduleSpeedFlush", "async function flushSpeed")
+    assert "axisStopRequests.isBlocked(id)" in function_body("flushSpeed", "function sendSpeed")
+    assert "axisStopRequests.isBlocked(id)" in function_body("sendSpeed", "const poseController = createPoseControlPanel")
+    assert "speed.disabled = positionMode || actionBusy || !statusFresh || !motorPowerOn" in source
+    assert "&& readback.kind === 'current'" in source
+    assert "角速度控制已鎖定；再次按「停止」可重試。" in source
