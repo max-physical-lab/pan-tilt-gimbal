@@ -22,6 +22,13 @@
 - operator request 不接受 `requested_duration_seconds`；既有研究內部的 duration 欄位仍由研究 owner 限制。相同起終點不建立零時長 planner；單位球長度為零但馬達座標改變時明確回報 scale 不受支援，不改用其他尺度。
 - 尚未完成規劃器／runtime 職責拆分、Lyra 發布和實機 Phase 1 研究；本段只記錄 repository 程式能力。
 
+### 歷史封存與離線重算
+
+- `tools/motion_duration_study_report.py` 是唯讀離線報表入口；manifest 存在時會驗證其涵蓋的全部檔案，再從 `groups.jsonl`、逐 move 的 `position-axis-N.jsonl` 與 `encoder-axis-N.jsonl` 重算可證明的欄位。部分 session 缺 manifest 時仍可報告，但完整性會標為不可得。範例：`uv run python tools/motion_duration_study_report.py <session-dir> --format json`。
+- 報告分開標示規劃時間、F5 命令 trace 跨度／間隔分布與 CAN 寫入耗時、Encoder settle snapshot 時間、raw Encoder 終點誤差與跟隨誤差。缺少必要 trace、起點或時間戳時會輸出 `unavailable`；manifest 不符時拒絕分析。
+- 舊的 duration study 若沒有記錄操作者輸入的 `T_ref`，工具只會在 path 長度與 planner duration 都可重算時提供 `derived_scale_equivalent`，不把它冒稱為原始輸入或實機到位時間。
+- 2026-10-03 的研究資料重置已刪除 39 個舊 session 原始目錄。保留的歷史進度摘要仍列有那些 session ID 和彙總數值，但 raw archive 已不在；這些舊彙總不能由現存 trace 重算，不能當成此 reader 的驗證 fixture 或本次重新核實的實驗結果。清理範圍以 [完成紀錄](DONE/01-research-data-reset.md) 為準。
+
 ## `T_ref` 定義
 
 - 姿態目標為 Pan/Tilt 共同形成的相機指向；路徑幾何先投影到單位球上的視線路徑，長度為 `L` 弧度。
