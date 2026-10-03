@@ -82,6 +82,22 @@ uv run python tools/gimbal_encoder_log_report.py /path/to/run/encoder.jsonl --st
 
 這個離線工具與合成 fixture 測試完成，只完成可重算分析的軟體基礎；實機 polling／auto-return 傳輸率、完整 0x35 frame 歷史封存及 TODO/01 的硬體研究仍未完成。
 
+## Phase 1 full-frame Encoder archive 報表（離線軟體切片完成）
+
+新增 `tools/phase1_encoder_archive_report.py`，輸入 Phase 1 evidence session 的 `encoder-evidence/<session-id>/` 目錄，讀取實際 `pan-tilt-gimbal.phase1-study.manifest.v1`、`events.jsonl` 和 `samples.jsonl`。它和上方既有工具分析不同資料契約：舊工具分析 `gimbal_sweep_runtime` 的 latest-snapshot `encoder.jsonl`；此工具分析 Phase 1 capture drain 的完整封存樣本與 gap events，不修改或取代舊工具。
+
+執行例：
+
+```sh
+uv run python tools/phase1_encoder_archive_report.py /path/to/encoder-evidence/<session-id> --format json
+```
+
+報表核對 manifest schema、兩個 JSONL 檔的 SHA-256／大小／行數和 `SHA256SUMS`；依軸列出 `0x35` 封存樣本來源、有效接收間隔 p50／p95／p99／max、封存觀測率、由相鄰樣本 raw-count 差與有效接收時間差計算的 motor-encoder counts/s，以及缺列／格式錯誤／重複序號／時間戳異常。counts/s 是兩筆已封存端點間的平均斜率，不是瞬時速度。raw `0x35` 沒有和 `0x31` 平台座標或齒輪比對齊，所以只報 counts/s，不換算 Pan／Tilt 平台角速度。可用區間跨過 process-sequence gap 時會保留區間數值並標成 partial；缺少、重複或倒退時間戳不會補值，整體速率在不具備至少兩筆無歧義遞增時間戳時標為 unavailable。manifest／檔案完整性未驗證時，即使可讀列能算出數值，也只標 partial。
+
+報表另外整理 `encoder_ring_gap`、`encoder_archive_incomplete` 的捕捉／寫檔失敗資訊、manifest 的 accepted/written 差額及跨兩個 JSONL 檔的 archive ingestion sequence 缺口。process sequence gap 和明確 ring-gap event 可能描述同一批缺列，不可把不同欄位直接相加。`software_receive_sequence` 是此控制 process 配發的接收樣本序號，不是 SERVO42D 裝置 frame counter；archive／ring 缺口表示軟體擷取或保存沒有留下某些記錄，不能單獨證明 CAN 線上丟包。即使 manifest 雜湊完整，封存觀測率也不是完整 CAN RX 頻率或驅動器實際發送頻率。
+
+**完成邊界：**這完成 manifest.v1 full-frame evidence 的離線完整性檢查和可重算統計工具，對合成的完整、partial、缺欄、錯誤 JSONL、缺 artifact、重複／倒退 timestamp、process/ring/archive gap cases 有專項測試。它不完成工作包 B／C／D：尚未有 Lyra owner-backed 靜止／運動 polling baseline、auto-return 實際週期與停用清理、雙軸負載下 RX/TX 交錯時序及新鮮度實測；Pi 接線／啟動後仍須從唯一 CAN owner 收集真實封存，依本工具復算再判讀。因此 TODO/01 繼續保持未完成。
+
 ## 軟體接線與發布閉包進度（2026-10-03）
 
 已在既有 monolithic CAN owner 的 `ApiState.bus_session()` 接入 `CanOwnerRuntime`，由同一個 `SlcanBus` 組裝 RX dispatcher、`EncoderFeedback` 和 TX scheduler；F5 setpoint 與 0x35 query 走有界寫入介面。位置 tick 先記錄最新已收快照，再發 F5，最後才以每軸 20 ms 軟體間隔盡力輪詢；遇到 TX 忙碌或 tick 餘裕不足時丟棄 query，不排隊。輪詢寫入預算最多為週期 10%，並不超過下一 tick 餘裕的一半。此快照僅供 telemetry，沒有回饋到 trajectory planner。既有狀態、實驗讀值和速度估計改用 0x35 回覆的原始 counts、sequence 與實際接收時間，避免同一 opcode 同時被同步讀取及訂閱器消費。

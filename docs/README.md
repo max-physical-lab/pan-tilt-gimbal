@@ -15,7 +15,7 @@
 | Camera Module | `deploy/pan-tilt-gimbal-camera.service`、MediaMTX 設定 | Lyra；選配硬體；只做即時串流，不錄影 | [`gimbal-panel.md`](gimbal-panel.md) |
 | TFT 狀態螢幕 | `tools/gimbal_tft_display.py`、TFT/backlight units | Lyra；ST7789 經 SPI／DRM framebuffer | [`st7789-display.md`](st7789-display.md) |
 | 運動規劃、Encoder feedback 與位置座標 | `src/gimbalctl/motion.py`、`src/gimbalctl/coordinated_path_planning.py`、`src/gimbalctl/motion_runtime.py`、`src/gimbalctl/position_controller.py`、`src/gimbalctl/axis_position_state.py`、`src/gimbalctl/motion_axis_profiles.py`、`src/gimbalctl/position_feedback.py`、`src/gimbalctl/position_coordinates.py`、`src/gimbalctl/motion_snapshot.py` | 純軌跡數學與協調路徑 admission/latest-wins 規劃、Pi-local runtime facade（持有唯一 lock、軸狀態、讀回／trace 與 snapshot）、只擁有雙軸路徑生命週期的 controller、單軸位置狀態轉移、不可變軸設定、純 Encoder feedback 計算、獨立 platform-degree／F5 coordinate 數學，以及既有 motion status dict 的 V1 TypedDict 契約；F5 representability 不等同機械安全範圍 | [`gimbal-motion-control-design.md`](gimbal-motion-control-design.md) |
-| 實驗／資料 | `src/gimbalctl/gimbal_sweep.py`、`src/gimbalctl/gimbal_sweep_runtime.py`、`tools/gimbal_sweep_report.py`、`tools/gimbal_encoder_log_report.py` | Lyra 實驗 runtime；本機 `experiments/` 保存不可覆寫原始證據；Encoder JSONL 報告工具離線唯讀 | [`gimbal-sine-sweep-protocol.md`](gimbal-sine-sweep-protocol.md)、[`gimbal-low-speed-jitter-investigation.md`](gimbal-low-speed-jitter-investigation.md)、[`../TODO/01-encoder-feedback-and-auto-return.md`](../TODO/01-encoder-feedback-and-auto-return.md) |
+| 實驗／資料 | `src/gimbalctl/gimbal_sweep.py`、`src/gimbalctl/gimbal_sweep_runtime.py`、`tools/gimbal_sweep_report.py`、`tools/gimbal_encoder_log_report.py`、`tools/phase1_encoder_archive_report.py` | Lyra 實驗 runtime；本機 `experiments/` 保存不可覆寫原始證據；舊 Encoder snapshot 與 Phase 1 full-frame archive 報表皆離線唯讀，分別解析各自 schema | [`gimbal-sine-sweep-protocol.md`](gimbal-sine-sweep-protocol.md)、[`gimbal-low-speed-jitter-investigation.md`](gimbal-low-speed-jitter-investigation.md)、[`../TODO/01-encoder-feedback-and-auto-return.md`](../TODO/01-encoder-feedback-and-auto-return.md) |
 | 開機安全／網路復原 | `deploy/pan-tilt-gimbal-gpio-safe-off.*`、`deploy/*watchdog*`、`tools/gimbal_control_start_guard.py` | Lyra；各 unit 的啟用與執行狀態需現場核對 | [`gimbal-can.md`](gimbal-can.md)、[`gimbal-release.md`](gimbal-release.md) |
 | 發布／回復 | `tools/gimbal_release.py`、`deploy/release-gimbal.sh` | 發布清單、元件 allowlist、遠端收據與專用驗收 | [`gimbal-release.md`](gimbal-release.md) |
 | 發布狀態比較 | `tools/gimbal_release_status.py`、`tools/gimbal_release_status_identity.py`、`tools/gimbal_runtime_status.py` | 唯讀 SSH 狀態查詢、Git 來源比對與舊紀錄身份解析；不代替元件 verifier | [`gimbal-release.md`](gimbal-release.md) |
@@ -36,7 +36,7 @@
 - **風扇、自動溫控或 PWM**：[`pi-board-cooling.md`](pi-board-cooling.md)。不可把 GPIO 輸出狀態當成風扇轉速或溫度保證。
 - **螢幕、SPI、BL、開機設定或品牌遷移**：[`st7789-display.md`](st7789-display.md)；發布／回復走 [`gimbal-release.md`](gimbal-release.md)。
 - **新發布、查運行版本或回復**：[`gimbal-release.md`](gimbal-release.md)。發布收據、程序回報、檔案雜湊和冷開機持久性是不同證據。
-- **分析實驗**：先讀 protocol，再讀調查報告；檢查 `experiments/` 的原始 run 與雜湊，不可只依賴 SVG／CSV 摘要。0x35 raw Encoder observation JSONL 可用 `tools/gimbal_encoder_log_report.py` 離線檢查；該工具的取樣率和 sequence gap 受封存方式限制，不能單獨證明真實 CAN RX 率或 CAN 丟幀。
+- **分析實驗**：先讀 protocol，再讀調查報告；檢查 `experiments/` 的原始 run 與雜湊，不可只依賴 SVG／CSV 摘要。`tools/gimbal_encoder_log_report.py` 讀取 gimbal-sweep latest-snapshot JSONL；`tools/phase1_encoder_archive_report.py` 讀取 Phase 1 manifest.v1 的完整封存樣本及 gap events。兩者的頻率都描述軟體封存觀測，sequence/gap 也不是裝置計數器或 CAN 線上丟包證據。
 
 ## Runtime 真相與發布
 

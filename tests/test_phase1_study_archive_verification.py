@@ -53,3 +53,23 @@ def test_verifier_rejects_unknown_schema_and_extra_artifact(tmp_path: Path) -> N
     )
     assert "archive manifest artifact set does not match the Phase 1 archive schema" in artifact_failures
     assert "archive SHA256SUMS does not match manifest artifact hashes" not in artifact_failures
+
+
+def test_verifier_rejects_symlinked_archive_artifacts(tmp_path: Path) -> None:
+    archive = Phase1StudyArchive.create(tmp_path, session_id="verify-symlink")
+    manifest = archive.finalize()
+    sample_path = archive.directory / "samples.jsonl"
+    external_path = tmp_path / "samples-outside.jsonl"
+    external_path.write_bytes(sample_path.read_bytes())
+    sample_path.unlink()
+    sample_path.symlink_to(external_path)
+
+    failures = verify_phase1_study_archive(
+        manifest,
+        session_id="verify-symlink",
+        directory=archive.directory,
+        capture_result=None,
+        expected_state="complete",
+    )
+
+    assert "archive artifact samples.jsonl is not readable after finalization" in failures
