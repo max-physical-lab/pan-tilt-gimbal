@@ -84,6 +84,26 @@ def test_pose_request_payload_and_capability_interlock() -> None:
         t_ref_seconds: 2.4,
         update_rate_hz: 500,
       });
+      snapshot.statusAgeSeconds = 3;
+      panel.updatePathStatus({capabilities: {t_ref_path_scaling: true}, path: {state: 'settled'}});
+      assert.equal(move.disabled, true, 'stale status must lock pose movement');
+      assert.equal(element('#pose-release').disabled, true, 'stale status must lock reference release');
+      await assert.rejects(move.listeners.click(), /狀態已過期/);
+      await assert.rejects(element('#pose-release').listeners.click(), /狀態已過期/);
+      assert.equal(calls.length, 1, 'stale status must never dispatch another target');
+      snapshot.statusAgeSeconds = 0.1;
+      modeSelect.value = 'speed';
+      panel.updatePathStatus({capabilities: {t_ref_path_scaling: true}, path: {state: 'fault'}});
+      assert.equal(move.disabled, true, 'faulted path must lock future targets even outside pose mode');
+      assert.match(element('#pose-status').textContent, /診斷頁/);
+      await assert.rejects(move.listeners.click(), /故障/);
+      assert.equal(calls.length, 1, 'faulted path must never dispatch another target');
+
+      snapshot.motionById[1].state = 'fault';
+      panel.updatePathStatus({capabilities: {t_ref_path_scaling: true}, path: {state: 'settled'}});
+      assert.equal(move.disabled, true, 'faulted axis state must lock future targets');
+      await assert.rejects(move.listeners.click(), /故障/);
+      assert.equal(calls.length, 1, 'faulted axis must never dispatch another target');
       assert.deepEqual(buildPosePathRequest({
         panDegrees: -12.5, tiltDegrees: 24, tRefSeconds: 2.4, updateRateHz: 500,
       }), {

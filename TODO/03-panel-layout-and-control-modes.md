@@ -17,7 +17,8 @@
 
 - 顯示馬達電源、兩軸連線／使能狀態、目前模式及 Encoder 資料新鮮度。
 - 電源控制與保持／放鬆分開呈現；保持力矩不是電源狀態。
-- stale、離線或不安全狀態不得以舊值冒充目前狀態，相關運動控制必須停用。
+- 狀態超過 2.5 秒或不可用時，鎖住保持／放鬆、速度／位置命令、歸零及重新供電。分軸停止和需二次確認的手動斷電保留作為安全失電操作；斷電 API 自己會先送停止與放鬆命令。
+- stale、離線或不安全狀態不得以舊值冒充目前狀態，姿態控制狀態／故障訊息即使切回速度模式仍持續可見。
 
 ### 分頁一：操作與影像
 
@@ -41,11 +42,13 @@
 3. 姿態路徑在 Pi 的控制服務中規劃與執行；瀏覽器只提交目標與參數，不作控制時鐘。Capability 僅表示支援這種 API 請求，不代表已由實機證實可達或通過跟隨驗證。
 4. 取消、掉線、服務不支援、讀回過期或參考狀態不完整時，鎖住新的運動命令並呈現原因。
 5. 通電／斷電、保持／放鬆、CAN enable／disable 和位置參考擷取是不同操作，各自顯示命令結果與最新讀回。
+6. 姿態移動只在兩軸位置控制狀態皆為 `ready`／`settled`、路徑非故障且狀態新鮮時可用。故障時先到診斷頁確認；若 API 仍回報軸故障，面板不提供繞過或假裝清除的按鈕。等控制器/API 允許軸回復並回報安全狀態後，才可解除位置參考、重新擷取並開始新路徑。故障狀態文案保持可見，不隨姿態表單收合。
 
 ## 程式責任與檔案範圍
 
 - `web/gimbal_panel.html`：頁面結構、樣式、既有總覽 telemetry；避免加入新的大型 inline 控制邏輯。
 - `web/gimbal_pose_controls.mjs`：耦合姿態控制 UI、request builder 與 capability/interlock 檢查。幾何和 motion planning 不屬於此模組。
+- `web/gimbal_control_interlocks.mjs`：共用狀態新鮮度、保持／放鬆與供電按鈕可用性政策；手動斷電 stale fail-safe 例外在此明確定義與測試。
 - `tools/gimbal_panel.py`：只服務面板靜態模組資產與既有 API proxy。
 - `tools/gimbal_tailnet_panel_deploy.py`、`tools/gimbal_release.py`：面板資產 allowlist、runtime identity 與發佈清單需涵蓋新增模組。
 - `tests/test_panel_information_architecture.py`、`tests/test_panel_pose_controls.py` 及面板 asset/release tests：驗證分頁邊界、請求契約、能力未宣告時停用及資產供應。

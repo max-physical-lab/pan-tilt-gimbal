@@ -203,11 +203,11 @@
       <span>控制 <strong id="motor-control-state" class="value">讀取中…</strong></span>
       <span>資料 <strong id="status-freshness" class="value">讀取中…</strong></span>
     </div>
-    <p class="power-hint">馬達電源通常保持開啟。需要操作時，使用各軸的「保持／放鬆」控制；切斷電源會讓兩軸馬達都失去供電。</p>
+    <p class="power-hint">馬達電源通常保持開啟。需要操作時，使用各軸的「保持／放鬆」控制；切斷電源會讓兩軸馬達都失去供電。狀態過期時會鎖住保持、放鬆和開啟電源；維護用手動斷電仍可使用。</p>
     <div class="power-row"><button data-motor-power="true" disabled hidden>開啟馬達電源</button></div>
     <details class="power-cut-details">
       <summary>電源維護選項</summary>
-      <p class="power-hint">僅在維修或確認要讓兩軸完全斷電時使用。切斷前會先停止速度命令並嘗試放鬆馬達。</p>
+      <p class="power-hint">僅在維修或確認要讓兩軸完全斷電時使用。切斷前會先停止速度命令並嘗試放鬆馬達。狀態過期或失聯時，這個手動斷電仍保留作為安全的失電操作；重新供電則必須等新鮮狀態。</p>
       <button class="stop" data-motor-power="false" data-manual-cut="true" disabled>切斷兩軸馬達電源…</button>
     </details>
   </section>
@@ -240,8 +240,8 @@
             <button id="pose-stop" type="button" class="stop" disabled>平滑停止</button>
             <button id="pose-release" type="button" class="secondary" disabled>解除位置參考，回到速度模式</button>
           </div>
-          <p id="pose-status" class="planned-position-status" role="status" aria-live="polite">等待新鮮位置與控制服務能力確認。</p>
         </div>
+        <p id="pose-status" class="planned-position-status" role="status" aria-live="polite">等待新鮮位置與控制服務能力確認。</p>
       </section>
   <div class="grid">
     <section class="axis" data-axis="1">
@@ -459,6 +459,7 @@
 
   <script type="module">
     import {createPoseControlPanel} from '/gimbal_pose_controls.mjs';
+    import {axisTorqueControlState, isControlStatusFresh, motorPowerControlState} from '/gimbal_control_interlocks.mjs';
     const log = document.querySelector('#log');
     const show = value => { log.textContent = typeof value === 'string' ? value : JSON.stringify(value, null, 2); };
     const pendingMutationKeys = new Map();
@@ -1817,6 +1818,7 @@
       latestAxisStatus.set(id, axis);
       const hasPositionReference = motionAxis.reference_captured === true;
       latestMotionStatus.set(id, motionAxis);
+      const statusFresh = isControlStatusFresh(finiteNumber(statusAgeSeconds));
       const positionMode = controlMode.value === 'position';
       const gearRatio = axisGearReductionRatio(axis);
       card.querySelector('[data-field="target-label"]').textContent = gearRatio == null
@@ -1902,15 +1904,22 @@
         : lease.active === true ? finiteNumber(motionHealth.last_requested_speed_rpm) ?? 0 : 0;
       if (document.activeElement !== speed) speed.value = rpmToSlider(commandRpm);
       card.querySelector('[data-field="target"]').textContent = commandSpeedLabel(commandRpm, axis);
-      speed.disabled = positionMode || actionBusy || !motorPowerOn || !axis.can_enabled;
+      speed.disabled = positionMode || actionBusy || !statusFresh || !motorPowerOn || !axis.can_enabled;
       const holdButton = card.querySelector('[data-enable]');
       const releaseButton = card.querySelector('[data-disable]');
-      holdButton.disabled = actionBusy || !motorPowerOn || axis.can_enabled === true || hasPositionReference;
-      releaseButton.disabled = actionBusy || !motorPowerOn || axis.can_enabled !== true || hasPositionReference;
+      const torqueControls = axisTorqueControlState({
+        statusAgeSeconds: finiteNumber(statusAgeSeconds),
+        motorPowerOn,
+        canEnabled: axis.can_enabled,
+        hasPositionReference,
+        actionBusy,
+      });
+      holdButton.disabled = torqueControls.holdDisabled;
+      releaseButton.disabled = torqueControls.releaseDisabled;
       holdButton.setAttribute('aria-pressed', String(axis.can_enabled === true));
       releaseButton.setAttribute('aria-pressed', String(axis.can_enabled === false));
       card.querySelector('[data-stop]').disabled = actionBusy || !motorPowerOn;
-      card.querySelector('[data-zero]').disabled = actionBusy || !motorPowerOn || hasPositionReference;
+      card.querySelector('[data-zero]').disabled = actionBusy || !statusFresh || !motorPowerOn || hasPositionReference;
     }
     function renderUnavailable() {
       latestAxisStatus.clear();
@@ -1945,10 +1954,16 @@
         card.querySelector('[data-stop]').disabled = true;
         card.querySelector('[data-zero]').disabled = true;
       });
-      document.querySelectorAll('[data-motor-power]').forEach(button => {
-        button.disabled = true;
-        button.hidden = true;
+      const powerControls = motorPowerControlState({
+        statusAvailable: false,
+        statusAgeSeconds: null,
+        motorPowerOn: null,
+        actionBusy,
       });
+      document.querySelector('[data-motor-power="true"]').hidden = powerControls.powerOnHidden;
+      document.querySelector('[data-motor-power="true"]').disabled = powerControls.powerOnDisabled;
+      document.querySelector('[data-motor-power="false"]').hidden = powerControls.manualCutHidden;
+      document.querySelector('[data-motor-power="false"]').disabled = powerControls.manualCutDisabled;
       controlMode.disabled = true;
       poseController?.render();
       renderFan(null);
@@ -2312,9 +2327,12 @@
       warning.hidden = !warningText;
     }
     function render(data) {
-      const motorPowerOn = Boolean(data.gimbal.motor_power && data.gimbal.motor_power.enabled);
+      const powerReadback = typeof data.gimbal.motor_power?.enabled === 'boolean'
+        ? data.gimbal.motor_power.enabled : null;
+      const motorPowerOn = powerReadback === true;
       currentMotorPowerOn = motorPowerOn;
       currentStatusAgeSeconds = finiteNumber(data.gimbal.status_age_seconds);
+      const controlStatusFresh = isControlStatusFresh(currentStatusAgeSeconds);
       const health = data.gimbal.system_health || {};
       telemetryGapRecorded = false;
       const healthAge = finiteNumber(health.age_seconds);
@@ -2363,8 +2381,9 @@
         : health.warnings?.length ? `注意：${health.warnings.join('；')}／${healthAgeLabel}`
           : `系統正常／${healthAgeLabel}`;
       const powerState = document.querySelector('#motor-power-state');
-      powerState.textContent = motorPowerOn ? '開啟' : '關閉';
-      powerState.className = `status-pill ${motorPowerOn ? 'on' : 'off'}`;
+      powerState.textContent = !controlStatusFresh ? '資料過期'
+        : powerReadback == null ? '狀態未確認' : powerReadback ? '開啟' : '關閉';
+      powerState.className = `status-pill ${controlStatusFresh && powerReadback === true ? 'on' : 'off'}`;
       document.querySelector('#can-transport-state').textContent = transportLabel;
       document.querySelector('#motor-control-state').textContent = readinessLabel;
       document.querySelector('#status-freshness').textContent = data.gimbal.status_refreshing
@@ -2383,11 +2402,16 @@
         controlMode.value = 'position';
       }
       poseController?.render();
-      document.querySelectorAll('[data-motor-power]').forEach(button => {
-        const wantsPowerOn = button.dataset.motorPower === 'true';
-        button.hidden = wantsPowerOn ? motorPowerOn : !motorPowerOn;
-        button.disabled = actionBusy;
+      const powerControls = motorPowerControlState({
+        statusAvailable: true,
+        statusAgeSeconds: currentStatusAgeSeconds,
+        motorPowerOn: powerReadback,
+        actionBusy,
       });
+      document.querySelector('[data-motor-power="true"]').hidden = powerControls.powerOnHidden;
+      document.querySelector('[data-motor-power="true"]').disabled = powerControls.powerOnDisabled;
+      document.querySelector('[data-motor-power="false"]').hidden = powerControls.manualCutHidden;
+      document.querySelector('[data-motor-power="false"]').disabled = powerControls.manualCutDisabled;
     }
     let refreshInFlight = false;
     async function refresh() {

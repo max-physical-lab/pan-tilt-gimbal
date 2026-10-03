@@ -1,4 +1,8 @@
+import {isControlStatusFresh} from './gimbal_control_interlocks.mjs';
+
 const AXES = [1, 2];
+const SAFE_AXIS_STATES = new Set(['ready', 'settled']);
+const FAULT_STATES = new Set(['fault', 'failed', 'error']);
 
 export function supportsTRefPathScaling(status) {
   return status?.capabilities?.t_ref_path_scaling === true;
@@ -38,6 +42,22 @@ export function createPoseControlPanel({
     return ['running', 'stopping', 'awaiting_encoder_settle'].includes(path?.state);
   }
 
+  function axisStatesAreReady(motionById) {
+    return AXES.every(id => motionById[id]?.reference_captured === true
+      && SAFE_AXIS_STATES.has(motionById[id]?.state));
+  }
+
+  function referencedAxesAreSettled(motionById) {
+    const referencedAxes = AXES.filter(id => motionById[id]?.reference_captured === true);
+    return referencedAxes.length > 0
+      && referencedAxes.every(id => SAFE_AXIS_STATES.has(motionById[id]?.state));
+  }
+
+  function hasFault(motionById) {
+    return FAULT_STATES.has(String(path?.state || '').toLowerCase())
+      || AXES.some(id => FAULT_STATES.has(String(motionById[id]?.state || '').toLowerCase()));
+  }
+
   function updatePathStatus(payload) {
     tRefPathScalingSupported = supportsTRefPathScaling(payload);
     path = payload?.path || payload?.motion?.coordinated_path || null;
@@ -51,9 +71,11 @@ export function createPoseControlPanel({
     const captured = referencesCaptured(motionById);
     const anyReference = hasAnyReference(motionById);
     const activePath = pathIsActive();
-    const fresh = snapshot.statusAgeSeconds != null && snapshot.statusAgeSeconds <= 2.5;
+    const fresh = isControlStatusFresh(snapshot.statusAgeSeconds);
     const axesReady = AXES.every(id => snapshot.axesById[id]?.online === true
       && snapshot.axesById[id]?.can_enabled === true);
+    const motionReady = axisStatesAreReady(motionById);
+    const faulted = hasFault(motionById);
 
     controls.hidden = !poseMode;
     for (const card of document.querySelectorAll('.axis')) {
@@ -70,7 +92,7 @@ export function createPoseControlPanel({
     }
 
     const readyToCapture = poseMode && fresh && snapshot.motorPowerOn && axesReady
-      && !activePath && !snapshot.actionBusy;
+      && !activePath && !faulted && !snapshot.actionBusy;
     document.querySelector('#pose-capture').disabled = !readyToCapture || anyReference;
     for (const selector of ['#pose-pan-target', '#pose-tilt-target', '#pose-t-ref', '#pose-update-rate']) {
       document.querySelector(selector).disabled = !poseMode || !captured || !fresh
@@ -78,11 +100,10 @@ export function createPoseControlPanel({
     }
     document.querySelector('#pose-move').disabled = !poseMode || !captured || !fresh
       || !snapshot.motorPowerOn || !axesReady || !tRefPathScalingSupported
-      || activePath || snapshot.actionBusy;
+      || !motionReady || activePath || faulted || snapshot.actionBusy;
     document.querySelector('#pose-stop').disabled = !poseMode || !activePath || snapshot.actionBusy;
-    const safelySettled = AXES.filter(id => motionById[id]?.reference_captured === true)
-      .every(id => ['ready', 'settled'].includes(motionById[id]?.state));
-    document.querySelector('#pose-release').disabled = !poseMode || !anyReference
+    const safelySettled = referencedAxesAreSettled(motionById);
+    document.querySelector('#pose-release').disabled = !poseMode || !anyReference || !fresh
       || activePath || !safelySettled || snapshot.actionBusy;
     modeSelect.disabled = snapshot.actionBusy || activePath || !fresh;
 
@@ -95,7 +116,11 @@ export function createPoseControlPanel({
       }
     }
 
-    if (!tRefPathScalingSupported) {
+    if (faulted) {
+      status.textContent = fresh
+        ? '姿態控制回報故障，已鎖定新目標。請到診斷頁確認控制器狀態；只有在兩軸恢復 ready／settled 且 API 允許時，才能解除參考並重新擷取。'
+        : '最後讀回回報姿態控制故障，且目前狀態已過期。請先恢復新鮮讀回，再到診斷頁確認控制器狀態。';
+    } else if (!tRefPathScalingSupported) {
       status.textContent = '控制服務尚未確認支援 T_ref 姿態路徑；移動按鈕已鎖定。';
     } else if (!fresh) {
       status.textContent = '位置狀態過期或失聯；恢復新鮮回讀後才可操作。';
@@ -111,17 +136,29 @@ export function createPoseControlPanel({
       status.textContent = '路徑已完成，等待 Encoder 確認停穩。';
     } else if (path?.state === 'stopping') {
       status.textContent = '正在依規劃減速停止。';
-    } else if (path?.state === 'fault') {
-      status.textContent = '姿態控制回報故障；請在診斷頁檢查原因。';
     } else if (path?.state === 'complete' || path?.state === 'settled') {
       status.textContent = '姿態路徑完成。';
+    } else if (!poseMode) {
+      status.textContent = '目前使用分軸角速度控制。';
+    } else {
+      status.textContent = '參考位置已就緒，可以設定雙軸目標。';
     }
   }
 
   function releaseReferences() {
     return action(async () => {
+      const snapshot = getSnapshot();
+      if (!isControlStatusFresh(snapshot.statusAgeSeconds)) {
+        throw new Error('位置狀態已過期，未解除位置參考。');
+      }
       if (pathIsActive()) throw new Error('路徑尚未停穩，不能解除位置參考。');
-      const motionById = getSnapshot().motionById;
+      const motionById = snapshot.motionById;
+      if (!referencedAxesAreSettled(motionById)) {
+        throw new Error('兩軸尚未回報 ready／settled，未解除位置參考。');
+      }
+      if (AXES.some(id => FAULT_STATES.has(String(motionById[id]?.state || '').toLowerCase()))) {
+        throw new Error('軸狀態仍有故障，請到診斷頁確認；未解除位置參考。');
+      }
       for (const nodeId of AXES) {
         if (motionById[nodeId]?.reference_captured !== true) continue;
         await call('/api/motion/position/release', {
@@ -139,6 +176,12 @@ export function createPoseControlPanel({
       return;
     }
     const snapshot = getSnapshot();
+    if (!isControlStatusFresh(snapshot.statusAgeSeconds)) {
+      modeSelect.value = 'position';
+      status.textContent = '位置狀態已過期；恢復新鮮讀回後才能解除位置參考。';
+      render();
+      return;
+    }
     const safelySettled = AXES.filter(id => snapshot.motionById[id]?.reference_captured === true)
       .every(id => ['ready', 'settled'].includes(snapshot.motionById[id]?.state));
     if (pathIsActive() || !safelySettled) {
@@ -151,6 +194,15 @@ export function createPoseControlPanel({
   });
 
   document.querySelector('#pose-capture').addEventListener('click', () => action(async () => {
+    const snapshot = getSnapshot();
+    if (!isControlStatusFresh(snapshot.statusAgeSeconds)) throw new Error('位置狀態已過期，未擷取參考位置。');
+    if (!snapshot.motorPowerOn || AXES.some(id => snapshot.axesById[id]?.online !== true
+      || snapshot.axesById[id]?.can_enabled !== true)) {
+      throw new Error('兩軸電源、連線和 CAN 保持狀態須正常，未擷取參考位置。');
+    }
+    if (pathIsActive() || hasFault(snapshot.motionById)) {
+      throw new Error('姿態路徑正在執行或控制器回報故障；請先查看診斷狀態，未擷取參考位置。');
+    }
     const captured = [];
     try {
       for (const nodeId of AXES) {
@@ -183,7 +235,16 @@ export function createPoseControlPanel({
 
   document.querySelector('#pose-move').addEventListener('click', () => action(async () => {
     if (!tRefPathScalingSupported) throw new Error('控制服務尚未確認支援 T_ref 姿態路徑，未送出移動命令。');
-    if (!referencesCaptured(getSnapshot().motionById)) throw new Error('請先擷取兩軸位置參考點。');
+    const snapshot = getSnapshot();
+    if (!isControlStatusFresh(snapshot.statusAgeSeconds)) throw new Error('位置狀態已過期，未送出移動命令。');
+    if (!snapshot.motorPowerOn || AXES.some(id => snapshot.axesById[id]?.online !== true
+      || snapshot.axesById[id]?.can_enabled !== true)) {
+      throw new Error('兩軸電源、連線和 CAN 保持狀態須正常，未送出移動命令。');
+    }
+    if (!referencesCaptured(snapshot.motionById)) throw new Error('請先擷取兩軸位置參考點。');
+    if (!axisStatesAreReady(snapshot.motionById) || pathIsActive() || hasFault(snapshot.motionById)) {
+      throw new Error('姿態路徑或軸狀態尚未就緒／已故障；請先查看診斷狀態，未送出移動命令。');
+    }
     const panDegrees = Number(document.querySelector('#pose-pan-target').value);
     const tiltDegrees = Number(document.querySelector('#pose-tilt-target').value);
     const tRefSeconds = Number(document.querySelector('#pose-t-ref').value);

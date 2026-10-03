@@ -192,3 +192,25 @@ def test_control_modes_are_global_and_pose_intent_is_one_coupled_request() -> No
     assert "waypoints: [{pan_degrees: panDegrees, tilt_degrees: tiltDegrees}]" in pose
     assert "t_ref_path_scaling === true" in pose
     assert "!tRefPathScalingSupported" in pose
+
+
+def test_pose_fault_status_is_outside_the_optional_pose_controls() -> None:
+    html = _panel()
+
+    assert re.search(
+        r'<div id="pose-controls"[^>]*>[\s\S]*?</div>\s*<p id="pose-status"',
+        html,
+    ), "fault/recovery status must remain visible when pose controls are hidden"
+    assert "診斷頁確認控制器狀態" in (PANEL.parent / "gimbal_pose_controls.mjs").read_text(encoding="utf-8")
+    assert "兩軸恢復 ready／settled" in (PANEL.parent / "gimbal_pose_controls.mjs").read_text(encoding="utf-8")
+
+
+def test_motor_actions_use_freshness_interlocks_and_keep_stop_manual_cut_available() -> None:
+    html = _panel()
+
+    assert "import {axisTorqueControlState, isControlStatusFresh, motorPowerControlState}" in html
+    assert "holdButton.disabled = torqueControls.holdDisabled" in html
+    assert "releaseButton.disabled = torqueControls.releaseDisabled" in html
+    assert "powerOnDisabled" in html
+    assert "manualCutDisabled" in html
+    assert "card.querySelector('[data-stop]').disabled = actionBusy || !motorPowerOn" in html

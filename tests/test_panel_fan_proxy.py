@@ -136,6 +136,7 @@ def test_panel_exposes_the_identity_loaded_by_its_current_process() -> None:
     assert identity["process_id"] > 0
     assert identity["artifacts"][str((Path(__file__).parents[1] / "web" / "gimbal_panel.html").resolve())]
     assert identity["artifacts"][str((Path(__file__).parents[1] / "web" / "gimbal_pose_controls.mjs").resolve())]
+    assert identity["artifacts"][str((Path(__file__).parents[1] / "web" / "gimbal_control_interlocks.mjs").resolve())]
 
 
 def test_panel_serves_the_pose_control_module_as_a_pinned_runtime_asset() -> None:
@@ -145,6 +146,17 @@ def test_panel_serves_the_pose_control_module_as_a_pinned_runtime_asset() -> Non
             content_type = response.headers.get_content_type()
 
     expected = (Path(__file__).parents[1] / "web" / "gimbal_pose_controls.mjs").read_bytes()
+    assert content_type == "text/javascript"
+    assert body == expected
+
+
+def test_panel_serves_the_control_interlocks_as_a_pinned_runtime_asset() -> None:
+    with running_server(PanelHandler) as panel:
+        with urlopen(f"http://127.0.0.1:{panel.server_port}/gimbal_control_interlocks.mjs", timeout=2) as response:
+            body = response.read()
+            content_type = response.headers.get_content_type()
+
+    expected = (Path(__file__).parents[1] / "web" / "gimbal_control_interlocks.mjs").read_bytes()
     assert content_type == "text/javascript"
     assert body == expected
 
@@ -160,6 +172,7 @@ def test_tailnet_runtime_identity_covers_the_exact_deployed_source_set() -> None
         Path(__file__).parents[1] / "src" / "gimbalctl" / "__init__.py",
         Path(__file__).parents[1] / "web" / "gimbal_panel.html",
         Path(__file__).parents[1] / "web" / "gimbal_pose_controls.mjs",
+        Path(__file__).parents[1] / "web" / "gimbal_control_interlocks.mjs",
     }
     assert set(identity["artifacts"]) == {str(path.resolve()) for path in expected_paths}
 
@@ -173,6 +186,7 @@ def test_tailnet_service_starts_from_current_symlink_and_reports_verified_releas
         "tools/gimbal_panel.py",
         "web/gimbal_panel.html",
         "web/gimbal_pose_controls.mjs",
+        "web/gimbal_control_interlocks.mjs",
         "src/gimbalctl/release_identity.py",
         "src/gimbalctl/__init__.py",
         "tools/gimbal_tailnet_panel_deploy.py",
