@@ -18,10 +18,10 @@
 
 | 計畫 | 現有主要入口 | 預期的責任拆分 | 不應塞入的責任 |
 |---|---|---|---|
-| Encoder polling／auto-return | `src/gimbalctl/gimbal_can.py`（約 1,050 行）、`tools/gimbal_control_api.py` 的控制迴圈（約 5,013 行）、`tools/gimbal_control_core.py`、`src/gimbalctl/motion_runtime.py` | protocol codec、serial/CAN transport、RX dispatcher、TX scheduler、Encoder latest-sample cache／velocity estimator 分層；core 只組裝依賴 | API handler 不收 CAN frame；motion planner 不輪詢 serial；不可產生第二個 CAN owner |
+| Encoder polling／auto-return | `src/gimbalctl/gimbal_can.py`（約 1,050 行）、`tools/gimbal_control_api.py` 的控制迴圈（約 5,013 行）、`tools/gimbal_control_core.py`、`src/gimbalctl/motion_runtime.py` | protocol codec、serial/CAN transport、RX dispatcher、TX scheduler、Encoder latest-sample cache／velocity estimator 分層；目前受支援的發布組裝仍由 legacy monolith 建立唯一 CAN owner | API handler 不收 CAN frame；motion planner 不輪詢 serial；不可產生第二個 CAN owner；split core source 尚不代表可發布的 owner |
 | `T_ref`／Phase 1 | `src/gimbalctl/motion.py`、`motion_runtime.py`、`motion_duration_study_runtime.py`、Phase 1 API／report | 球面幾何和時間尺度為純數學元件；運動狀態機與研究協調器分離；sample capture、acceptance、archive、report 分開 | planner 不管理 session、HTTP 或 JSONL；study runner 不實作 CAN／位置控制迴圈 |
 | 面板 | `web/gimbal_panel.html`（約 2,870 行）、`tools/gimbal_panel.py`、`tools/gimbal_tailnet_panel_deploy.py`、panel docs/tests | shell/layout、CSS、API client、速度控制、姿態控制、影像、研究狀態、診斷分模組；靜態資產及 release manifest 明確列舉 | JavaScript 不另造控制器；部署 adapter 不重啟 CAN owner；頁面不把後端實驗流程搬到瀏覽器 |
-| Phase 2/3 | `src/gimbalctl/motion.py`／`motion_runtime.py`、core/API composition、面板 | typed intent、latest-wins mailbox、filter、source adapter、CAN sink 分層；視覺／手機／搖桿只是不同來源 | 各來源不直連 CAN，不重寫一套 planner、安全檢查或資料 schema |
+| Phase 2/3 | `src/gimbalctl/motion.py`／`motion_runtime.py`、legacy API composition、面板 | 新增雙軸 position-stream intent、latest-wins mailbox、filter、source adapter、CAN sink；視覺／手機／搖桿共用來源中立契約 | 現有單軸 `MotionIntent` 不是 position stream；各來源不直連 CAN、不新增 owner、不重寫 planner、安全檢查或資料 schema；split core/facade/RPC 雖有 `T_ref` path source contract，目前仍不支援部署 |
 | 舊研究流程收斂 | `motion_speed_ladder_runtime.py`、`motion_duration_study_runtime.py` 及相應 API/facade/tests | 共用 session primitive、group executor、capture、acceptance、archive、report；分階段撤除過時 cap-ladder 入口 | 不把舊 speed ladder 改名或合併成新的大 runtime；刪除前先確認 session 資料已另行處理並保有必要離線解讀能力 |
 
 ### 分層方向
@@ -41,7 +41,7 @@ SERVO42D / Pi GPIO / sensors
 - **Domain**：球面路徑幾何、`T_ref` 換算、濾波、mailbox 和小型狀態機；不讀環境變數、不碰硬體、不寫檔。
 - **Application**：以明確 use case 協調開始、執行、取消和收尾；依賴 port，不解析 CAN frame 或自己畫報表。
 - **Adapters**：CAN/SLCAN、GPIO、HTTP、相機／遠端來源、JSONL/archive；adapter 做 I/O 與格式轉換，不決定運動數學。
-- **Composition root**：`tools/gimbal_control_core.py` 或專責 builder 負責建立物件、注入 port、管理生命週期；不在 composition root 實作控制策略。
+- **Composition root**：目前可發布的 control-runtime composition root 是 legacy monolith（`tools/gimbal_control_api.py` 及其正式 adapter）；它持有唯一受支援的 CAN owner。`tools/gimbal_control_core.py`／facade／RPC 已有部分 source contract（包括 `T_ref` path），但 split deployment 尚不受支援，也不能據此推定 Lyra 的 live owner。先由 monolith 或其專責 builder 建立物件、注入 port、管理生命週期；不在 composition root 實作控制策略。只有另行完成 race-free owner handoff、release 與 rollback 後，才可把 split core 列為發布組裝入口。
 - **UI**：呈現狀態、發出意圖；不當控制時鐘、不開 CAN、不複製安全狀態機。
 
 ## 必須遵守的開發方法
@@ -64,7 +64,7 @@ SERVO42D / Pi GPIO / sensors
 
 - `src/gimbalctl/gimbal_can.py` 目前把 frame encode/decode 和 SLCAN request/response 放在一起；先抽離 protocol codec 與 transport/RX dispatch，再接 auto-return，不把 dispatcher 繼續加進該檔。
 - 新增獨立的 RX dispatcher、TX scheduler port、Encoder feedback sample/cache/estimator 元件；具體命名在 implementation design review 定案。
-- `motion_runtime` 消費 typed snapshot/event，不直接呼叫串列埠；`tools/gimbal_control_core.py` 組裝唯一 CAN owner。
+- `motion_runtime` 消費 typed snapshot/event，不直接呼叫串列埠；目前唯一受支援的發布路徑由 legacy monolith 組裝 CAN owner。split core 可作 source-level 開發與測試，不得被文件或實作計畫描述為已部署或可透過正式 adapter 發布。
 - `tools/gimbal_control_api.py` 約 5,013 行，不能再累積新研究排程／frame parsing；保留 HTTP route/composition 邊界，必要時抽 route/use-case adapter。
 - 測試分層：codec、transport parser、dispatcher、scheduler/fake clock、estimator、core contract；不要將所有新測試塞入 `test_gimbal_can.py`。
 
@@ -83,10 +83,15 @@ SERVO42D / Pi GPIO / sensors
 
 ### 04 — Phase 2/3
 
-- 新增 typed stream intent、latest-wins mailbox、input filter、source adapters、F5 sink；每一層可用 fake clock／fake CAN 獨立測試。
+- Phase 2 position stream 尚未實作。新增 typed 雙軸絕對位置 intent、latest-wins mailbox、input filter、source adapters、F5 sink；各層以 fake clock／fake CAN 獨立測試。現有單軸 `MotionIntent`／`IntentMailbox` 是 planner-domain 輸入（`ANGLE`／`CRUISE`／`TRACK`／`STOP`），不可算作此雙軸串流介面。
+- 新 use case 先經目前受支援的 legacy monolith 唯一 CAN owner 接入；split core/facade/RPC 現有 `T_ref` path 原始碼只構成 source contract。split owner 要等獨立 handoff、正式 release/rollback adapter 與運行驗證完成後，才可成為部署目標。
 - Vision、mobile、joystick 只實作 input adapter，使用共同 stream coordinator 管理 priority、TTL、handoff、stale-stop。
 - 即時 stream 與 Phase 1 archive 分開；研究 runner 不成為 runtime control bus。
 
 ## Review gate
 
 每個實作變更須能回答：修改的檔案各自負責什麼？新的依賴方向是否單向？CAN 與控制時鐘是否仍各唯一？fake 環境是否能測取消和錯誤？資料能否由原始時間序列重算？release allowlist 是否包含新靜態資產／服務檔？若不能簡潔回答，先調整模組邊界再擴功能。
+
+## Revision note
+
+2026-10-03：依目前 source 與 release policy 區分 legacy monolith 可發布的唯一 CAN owner，和已有部分 source contract、但尚不支援部署的 split core/facade/RPC；另明確記錄 Phase 2 position stream 尚未實作，且單軸 `MotionIntent` 不是該介面。
