@@ -38,6 +38,86 @@ def _load_control_runtime_remote_helpers(*names: str) -> dict:
     return namespace
 
 
+def _local_control_api_import_closure() -> set[str]:
+    """Return API plus every transitively imported gimbalctl source module."""
+    root = Path(__file__).parents[1]
+    entrypoint = "tools/gimbal_control_api.py"
+    pending = [entrypoint]
+    visited: set[str] = set()
+
+    def module_path(module_name: str) -> str | None:
+        if module_name == "gimbalctl":
+            relative = Path("src/gimbalctl/__init__.py")
+        elif module_name.startswith("gimbalctl."):
+            relative = Path("src", *module_name.split(".")[1:]).with_suffix(".py")
+        else:
+            return None
+        return relative.as_posix() if (root / relative).is_file() else None
+
+    while pending:
+        relative_path = pending.pop()
+        if relative_path in visited:
+            continue
+        visited.add(relative_path)
+        tree = ast.parse((root / relative_path).read_text(encoding="utf-8"))
+        is_package_init = relative_path == "src/gimbalctl/__init__.py"
+        if relative_path.startswith("src/gimbalctl/"):
+            module_name = "gimbalctl" if is_package_init else "gimbalctl." + Path(relative_path).stem
+            package_parts = module_name.split(".") if is_package_init else module_name.split(".")[:-1]
+        else:
+            package_parts = []
+
+        for node in ast.walk(tree):
+            imported_modules: set[str] = set()
+            if isinstance(node, ast.Import):
+                imported_modules.update(
+                    alias.name for alias in node.names if alias.name == "gimbalctl" or alias.name.startswith("gimbalctl.")
+                )
+            elif isinstance(node, ast.ImportFrom):
+                if node.level == 0:
+                    if node.module == "gimbalctl" or (node.module or "").startswith("gimbalctl."):
+                        imported_modules.add(node.module or "gimbalctl")
+                        if node.module == "gimbalctl":
+                            imported_modules.update("gimbalctl." + alias.name for alias in node.names)
+                elif package_parts:
+                    base_parts = package_parts[: len(package_parts) - node.level + 1]
+                    if node.module:
+                        imported_modules.add(".".join((*base_parts, *node.module.split("."))))
+                    else:
+                        imported_modules.add(".".join(base_parts))
+                        imported_modules.update(".".join((*base_parts, alias.name)) for alias in node.names)
+
+            for imported_module in imported_modules:
+                relative = module_path(imported_module)
+                if relative is not None:
+                    pending.append(relative)
+
+    return visited
+
+
+def _control_api_identity_paths() -> tuple[str, ...]:
+    root = Path(__file__).parents[1]
+    tree = ast.parse((root / "tools/gimbal_control_api.py").read_text(encoding="utf-8"))
+    assignment = next(
+        node
+        for node in tree.body
+        if isinstance(node, ast.Assign)
+        and any(isinstance(target, ast.Name) and target.id == "CONTROL_RUNTIME_ARTIFACT_PATHS" for target in node.targets)
+    )
+
+    def path_parts(node: ast.expr) -> list[str]:
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
+            return [*path_parts(node.left), *path_parts(node.right)]
+        if isinstance(node, ast.Name) and node.id == "ROOT":
+            return []
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            return [node.value]
+        raise AssertionError("unexpected expression in CONTROL_RUNTIME_ARTIFACT_PATHS")
+
+    assert isinstance(assignment.value, ast.Tuple)
+    return tuple(Path(*path_parts(item)).as_posix() for item in assignment.value.elts)
+
+
 def test_approved_tft_migration_deployer_hash_matches_repository_source() -> None:
     deployer = Path(__file__).parents[1] / release.MIGRATION_DEPLOYER
     assert hashlib.sha256(deployer.read_bytes()).hexdigest() == release.APPROVED_MIGRATION_DEPLOYER_SHA256
@@ -92,6 +172,30 @@ def test_approved_control_runtime_adapter_hashes_and_remote_source_match() -> No
     assert release.CONTROL_RUNTIME_PREFLIGHT_CHECKS == frozenset(remote_prefight)
     assert release.CONTROL_RUNTIME_RUNTIME_CHECKS == frozenset(remote_runtime)
     assert release.CONTROL_RUNTIME_ARTIFACTS == control_runtime_deploy.ARTIFACT_PATHS
+
+
+def test_control_runtime_artifact_closure_covers_api_imports_and_runtime_identity() -> None:
+    required_imports = _local_control_api_import_closure()
+    release_artifacts = set(release.CONTROL_RUNTIME_ARTIFACTS)
+    assert required_imports <= release_artifacts
+
+    package_artifacts = tuple(path for path in release.CONTROL_RUNTIME_ARTIFACTS if path.startswith("src/gimbalctl/"))
+    assert _control_api_identity_paths() == package_artifacts
+    assert set(package_artifacts) <= release.CONTROL_RUNTIME_PATHS
+    assert release.CONTROL_RUNTIME_ARTIFACTS == control_runtime_deploy.ARTIFACT_PATHS
+
+    required_encoder_and_planner_modules = {
+        "src/gimbalctl/can_owner_runtime.py",
+        "src/gimbalctl/can_rx_dispatcher.py",
+        "src/gimbalctl/can_tx_scheduler.py",
+        "src/gimbalctl/encoder_feedback.py",
+        "src/gimbalctl/encoder_velocity.py",
+        "src/gimbalctl/pointing_geometry.py",
+        "src/gimbalctl/operator_motion_path.py",
+        "src/gimbalctl/coordinated_retarget.py",
+        "src/gimbalctl/trajectory_polynomial.py",
+    }
+    assert required_encoder_and_planner_modules <= release_artifacts
 
 
 def test_control_runtime_preflight_treats_absent_ladder_as_legacy_idle_only() -> None:

@@ -41,18 +41,25 @@ APPROVED_CAMERA_STREAM_ENGINE_SHA256 = "fc82af9b31caf07a2b6fab984eb0fe890c828784
 CONTROL_RUNTIME_DEPLOYER = "deploy/deploy-gimbal-control-runtime-release.sh"
 APPROVED_CONTROL_RUNTIME_DEPLOYER_SHA256 = "54f0ef9e665c717163405b1039d454c9af60901badb80cb45a4ab10f93c52e10"
 CONTROL_RUNTIME_ENGINE = "tools/gimbal_control_runtime_deploy.py"
-APPROVED_CONTROL_RUNTIME_ENGINE_SHA256 = "50de57d031efe00c34d3686b0d4dc0c2429399181c33a6fb5b26b5355ba0dfd3"
+APPROVED_CONTROL_RUNTIME_ENGINE_SHA256 = "982c95e92d41142367663535f6fd437e85ad03d943ad004708d2bbfc6b72bac7"
 CONTROL_RUNTIME_ARTIFACTS = (
     "src/gimbalctl/__init__.py",
     "src/gimbalctl/axis_calibration.py",
+    "src/gimbalctl/can_owner_runtime.py",
+    "src/gimbalctl/can_rx_dispatcher.py",
+    "src/gimbalctl/can_tx_scheduler.py",
+    "src/gimbalctl/encoder_feedback.py",
+    "src/gimbalctl/encoder_velocity.py",
     "src/gimbalctl/gimbal_can.py",
     "src/gimbalctl/gimbal_sweep.py",
     "src/gimbalctl/gimbal_sweep_runtime.py",
     "src/gimbalctl/gpio.py",
     "src/gimbalctl/motion.py",
     "src/gimbalctl/motion_runtime.py",
+    "src/gimbalctl/coordinated_retarget.py",
     "src/gimbalctl/operator_motion_path.py",
     "src/gimbalctl/pointing_geometry.py",
+    "src/gimbalctl/trajectory_polynomial.py",
     "src/gimbalctl/motion_speed_ladder_runtime.py",
     "src/gimbalctl/motion_duration_study_runtime.py",
     "src/gimbalctl/release_identity.py",
@@ -739,14 +746,21 @@ REMOTE_UNIT_ALLOWLIST = frozenset(
 CONTROL_RUNTIME_PATHS = {
     "src/gimbalctl/__init__.py",
     "src/gimbalctl/axis_calibration.py",
+    "src/gimbalctl/can_owner_runtime.py",
+    "src/gimbalctl/can_rx_dispatcher.py",
+    "src/gimbalctl/can_tx_scheduler.py",
+    "src/gimbalctl/encoder_feedback.py",
+    "src/gimbalctl/encoder_velocity.py",
     "src/gimbalctl/gimbal_can.py",
     "src/gimbalctl/gimbal_sweep.py",
     "src/gimbalctl/gimbal_sweep_runtime.py",
     "src/gimbalctl/gpio.py",
     "src/gimbalctl/motion.py",
     "src/gimbalctl/motion_runtime.py",
+    "src/gimbalctl/coordinated_retarget.py",
     "src/gimbalctl/operator_motion_path.py",
     "src/gimbalctl/pointing_geometry.py",
+    "src/gimbalctl/trajectory_polynomial.py",
     "src/gimbalctl/motion_speed_ladder_runtime.py",
     "src/gimbalctl/motion_duration_study_runtime.py",
     "src/gimbalctl/control_rpc.py",
