@@ -1,10 +1,12 @@
-"""Build and export a correctly meshing herringbone gear pair.
+"""Build and export a correctly meshing external spur or herringbone pair.
 
 The important contract is deliberately kept here instead of hidden in a CAD
 library call:
 
 * the requested center distance uses transverse pitch diameters;
-* the CAD library receives normal module and converts it to transverse module;
+* spur gears use the derived transverse module directly;
+* herringbone gears receive normal module, which the CAD library converts to
+  transverse module;
 * the output gear is shifted by half a tooth pitch so tooth tips do not face
   tooth tips at the line of centers;
 * OCC intersection volume is checked before any STEP is written.
@@ -17,10 +19,12 @@ import math
 from dataclasses import asdict, dataclass
 from fractions import Fraction
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from build123d import Align, Compound, Cylinder, Pos, export_step
-from py_gearworks import HelicalGear
+from py_gearworks import HelicalGear, SpurGear
+
+GearType = Literal["herringbone", "spur"]
 
 
 @dataclass(frozen=True)
@@ -33,6 +37,7 @@ class GearPairSpec:
     output_teeth: int
     normal_module: float
     transverse_module: float
+    gear_type: GearType = "herringbone"
     face_width: float = 10.0
     helix_angle_deg: float = 30.0
     pressure_angle_deg: float = 20.0
@@ -70,7 +75,12 @@ class GearPairSpec:
                 / 2.0,
                 "input_phase_deg": 0.0,
                 "output_phase_deg": self.output_phase_deg,
-                "module_formula": "m_t=2*C/(z1+z2); m_n=m_t*cos(helix_angle)",
+                "gear_type": self.gear_type,
+                "module_formula": (
+                    "m=2*C/(z1+z2)"
+                    if self.gear_type == "spur"
+                    else "m_t=2*C/(z1+z2); m_n=m_t*cos(helix_angle)"
+                ),
             }
         )
         return values
@@ -175,13 +185,25 @@ def make_spec(
     *,
     input_teeth: int | None = None,
     target_input_teeth: int = 20,
+    gear_type: GearType = "herringbone",
     face_width: float = 10.0,
-    helix_angle_deg: float = 30.0,
+    helix_angle_deg: float | None = None,
     pressure_angle_deg: float = 20.0,
     input_bore_diameter: float = 5.0,
     output_bore_diameter: float = 8.0,
 ) -> GearPairSpec:
     """Validate dimensions and derive normal/transverse modules."""
+
+    if gear_type not in ("herringbone", "spur"):
+        raise ValueError("gear_type must be 'herringbone' or 'spur'")
+    if helix_angle_deg is None:
+        helix_angle_deg = 30.0 if gear_type == "herringbone" else 0.0
+    if gear_type == "spur" and not math.isclose(
+        helix_angle_deg, 0.0, rel_tol=0.0, abs_tol=1e-12
+    ):
+        raise ValueError("spur gears require a helix angle of 0 degrees")
+    if gear_type == "spur":
+        helix_angle_deg = 0.0
 
     numeric_values = (
         center_distance,
@@ -197,8 +219,8 @@ def make_spec(
         raise ValueError("center_distance must be positive")
     if face_width <= 0:
         raise ValueError("face_width must be positive")
-    if not 0 < helix_angle_deg < 45:
-        raise ValueError("helix_angle_deg must be between 0 and 45 degrees")
+    if gear_type == "herringbone" and not 0 < helix_angle_deg < 45:
+        raise ValueError("herringbone helix_angle_deg must be between 0 and 45 degrees")
     if not 0 < pressure_angle_deg < 45:
         raise ValueError("pressure_angle_deg must be between 0 and 45 degrees")
     if input_bore_diameter < 0 or output_bore_diameter < 0:
@@ -245,6 +267,7 @@ def make_spec(
         output_teeth=output_teeth,
         normal_module=normal_module,
         transverse_module=transverse_module,
+        gear_type=gear_type,
         face_width=face_width,
         helix_angle_deg=helix_angle_deg,
         pressure_angle_deg=pressure_angle_deg,
@@ -261,8 +284,9 @@ def make_candidate_specs(
     all_candidates: bool = False,
     min_teeth: int = 12,
     max_teeth: int = 200,
+    gear_type: GearType = "herringbone",
     face_width: float = 10.0,
-    helix_angle_deg: float = 30.0,
+    helix_angle_deg: float | None = None,
     pressure_angle_deg: float = 20.0,
     input_bore_diameter: float = 5.0,
     output_bore_diameter: float = 8.0,
@@ -289,6 +313,7 @@ def make_candidate_specs(
             center_distance,
             ratio,
             input_teeth=input_teeth,
+            gear_type=gear_type,
             face_width=face_width,
             helix_angle_deg=helix_angle_deg,
             pressure_angle_deg=pressure_angle_deg,
@@ -311,32 +336,54 @@ def _add_bore(shape: Any, center_x: float, diameter: float, face_width: float) -
 
 
 def _build_once(spec: GearPairSpec, undercut_enabled: bool) -> tuple[Any, Any, Any, float]:
-    helix = math.radians(spec.helix_angle_deg)
     pressure = math.radians(spec.pressure_angle_deg)
-    input_gear = HelicalGear(
-        number_of_teeth=spec.input_teeth,
-        module=spec.normal_module,
-        height=spec.face_width,
-        center=[0.0, 0.0, 0.0],
-        angle=0.0,
-        helix_angle=helix,
-        herringbone=True,
-        pressure_angle=pressure,
-        enable_undercut=undercut_enabled,
-        z_anchor=0.5,
-    )
-    output_gear = HelicalGear(
-        number_of_teeth=spec.output_teeth,
-        module=spec.normal_module,
-        height=spec.face_width,
-        center=[spec.center_distance, 0.0, 0.0],
-        angle=spec.output_phase_rad,
-        helix_angle=-helix,
-        herringbone=True,
-        pressure_angle=pressure,
-        enable_undercut=undercut_enabled,
-        z_anchor=0.5,
-    )
+    if spec.gear_type == "spur":
+        input_gear = SpurGear(
+            number_of_teeth=spec.input_teeth,
+            module=spec.transverse_module,
+            height=spec.face_width,
+            center=[0.0, 0.0, 0.0],
+            angle=0.0,
+            pressure_angle=pressure,
+            enable_undercut=undercut_enabled,
+            z_anchor=0.5,
+        )
+        output_gear = SpurGear(
+            number_of_teeth=spec.output_teeth,
+            module=spec.transverse_module,
+            height=spec.face_width,
+            center=[spec.center_distance, 0.0, 0.0],
+            angle=spec.output_phase_rad,
+            pressure_angle=pressure,
+            enable_undercut=undercut_enabled,
+            z_anchor=0.5,
+        )
+    else:
+        helix = math.radians(spec.helix_angle_deg)
+        input_gear = HelicalGear(
+            number_of_teeth=spec.input_teeth,
+            module=spec.normal_module,
+            height=spec.face_width,
+            center=[0.0, 0.0, 0.0],
+            angle=0.0,
+            helix_angle=helix,
+            herringbone=True,
+            pressure_angle=pressure,
+            enable_undercut=undercut_enabled,
+            z_anchor=0.5,
+        )
+        output_gear = HelicalGear(
+            number_of_teeth=spec.output_teeth,
+            module=spec.normal_module,
+            height=spec.face_width,
+            center=[spec.center_distance, 0.0, 0.0],
+            angle=spec.output_phase_rad,
+            helix_angle=-helix,
+            herringbone=True,
+            pressure_angle=pressure,
+            enable_undercut=undercut_enabled,
+            z_anchor=0.5,
+        )
 
     input_shape = _add_bore(
         input_gear.build_part(),
@@ -404,8 +451,9 @@ def generate_pair(spec: GearPairSpec, output_dir: Path) -> GeneratedGearPair:
     output_dir.mkdir(parents=True, exist_ok=True)
     input_step = output_dir / "input_gear.step"
     output_step = output_dir / "output_gear.step"
-    pair_step = output_dir / "herringbone_gear_pair.step"
-    metadata_json = output_dir / "herringbone_gear_pair.json"
+    pair_name = f"{spec.gear_type}_gear_pair"
+    pair_step = output_dir / f"{pair_name}.step"
+    metadata_json = output_dir / f"{pair_name}.json"
 
     (
         input_shape,
@@ -425,6 +473,7 @@ def generate_pair(spec: GearPairSpec, output_dir: Path) -> GeneratedGearPair:
         "gear_generator": "py_gearworks",
         "units": "mm",
         "external_pair": True,
+        "gear_type": spec.gear_type,
         "undercut_enabled": undercut_enabled,
         "interference_volume_mm3": interference_volume,
         "spec": spec.metadata(),

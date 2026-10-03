@@ -1,6 +1,24 @@
 # Herringbone Gear Generator
 
-獨立的參數化 CAD 工具：輸入兩個齒輪的節圓中心距與輸入:輸出比例，輸出正確相位的人字齒輪 STEP。
+獨立的參數化 CAD 工具：輸入兩個齒輪的節圓中心距與輸入:輸出比例，可輸出正確相位的直齒輪或人字齒輪 STEP。預設仍是人字齒輪，以保留既有命令行行為。
+
+### 直齒輪對
+
+直齒輪使用橫向模數 `m = 2 × center_distance / (z1 + z2)`，兩齒輪的齒數依輸入:輸出比例決定。工具使用 `py_gearworks.SpurGear` 建模，並在輸出前檢查節圓中心距、solid 有效性與齒面交集。
+
+例如，37 mm 中心距、12:36 齒數比（1:3），若需要較粗的齒，可採用 12 齒小齒輪與 30° 壓力角，齒寬和軸孔沿用預設值（10 mm、5/8 mm）：
+
+```bash
+uv run herringbone-gear \
+  --gear-type spur \
+  --center-distance 37 \
+  --ratio 12:36 \
+  --input-teeth 12 \
+  --pressure-angle 30 \
+  --output-dir ../local-work/spur-37mm-12-36
+```
+
+此組齒數會導出 `m = 1.541666667 mm`；30° 壓力角可降低 12 齒小齒輪的根切風險。輸出包含 `spur_gear_pair.step`、兩個單件 STEP、`spur_gear_pair.json` 與候選索引。
 
 ## 這次修正的核心
 

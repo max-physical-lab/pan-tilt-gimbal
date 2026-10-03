@@ -1,4 +1,4 @@
-"""Command line interface for the herringbone gear generator."""
+"""Command line interface for the external gear pair generator."""
 
 from __future__ import annotations
 
@@ -12,20 +12,26 @@ from .generator import generate_pair, make_candidate_specs, make_spec, parse_rat
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
-            "Generate correctly phased external herringbone gear pairs as STEP. "
+            "Generate correctly phased external spur or herringbone gear pairs as STEP. "
             "Ratio is input:output, e.g. 1:6."
         )
     )
     parser.add_argument("--center-distance", type=float, required=True, help="pitch-center distance in mm")
     parser.add_argument("--ratio", required=True, help="input:output ratio, e.g. 1:6")
+    parser.add_argument(
+        "--gear-type",
+        choices=("herringbone", "spur"),
+        default="herringbone",
+        help="gear type; default: herringbone",
+    )
     parser.add_argument("--input-teeth", type=int, default=None, help="force one exact input tooth count")
     parser.add_argument("--count", type=int, default=5, help="representative candidates; default: 5")
     parser.add_argument("--all-candidates", action="store_true", help="generate every feasible candidate")
     parser.add_argument("--min-teeth", type=int, default=12, help="candidate minimum teeth; default: 12")
     parser.add_argument("--max-teeth", type=int, default=200, help="candidate maximum teeth; default: 200")
     parser.add_argument("--face-width", type=float, default=10.0, help="total axial width in mm; default: 10")
-    parser.add_argument("--helix-angle", type=float, default=30.0, help="helix angle in degrees; default: 30")
-    parser.add_argument("--pressure-angle", type=float, default=20.0, help="normal pressure angle; default: 20")
+    parser.add_argument("--helix-angle", type=float, default=None, help="herringbone helix angle in degrees; default: 30")
+    parser.add_argument("--pressure-angle", type=float, default=20.0, help="pressure angle in degrees; default: 20")
     parser.add_argument("--input-bore", type=float, default=5.0, help="input bore diameter in mm; default: 5")
     parser.add_argument("--output-bore", type=float, default=8.0, help="output bore diameter in mm; default: 8")
     parser.add_argument("--output-dir", type=Path, default=Path("output"), help="output directory; default: ./output")
@@ -38,9 +44,16 @@ def main() -> int:
         ratio = parse_ratio(args.ratio)
         if args.input_teeth is not None and args.all_candidates:
             raise ValueError("--input-teeth and --all-candidates cannot be combined")
+        if args.gear_type == "spur":
+            if args.helix_angle is not None and args.helix_angle != 0:
+                raise ValueError("--gear-type spur requires --helix-angle 0, or omit it")
+            helix_angle = 0.0
+        else:
+            helix_angle = 30.0 if args.helix_angle is None else args.helix_angle
         common = {
+            "gear_type": args.gear_type,
             "face_width": args.face_width,
-            "helix_angle_deg": args.helix_angle,
+            "helix_angle_deg": helix_angle,
             "pressure_angle_deg": args.pressure_angle,
             "input_bore_diameter": args.input_bore,
             "output_bore_diameter": args.output_bore,
@@ -64,7 +77,7 @@ def main() -> int:
     rejected = []
     for rank, spec in enumerate(specs, start=1):
         candidate_dir = args.output_dir / (
-            f"{rank:02d}_mt_{spec.transverse_module:.6f}_"
+            f"{spec.gear_type}_{rank:02d}_mt_{spec.transverse_module:.6f}_"
             f"mn_{spec.normal_module:.6f}_teeth_{spec.input_teeth}_to_{spec.output_teeth}"
         )
         try:
@@ -108,6 +121,7 @@ def main() -> int:
             {
                 "generator": "herringbone-gear-generator",
                 "version": "0.3.0",
+                "gear_type": args.gear_type,
                 "units": "mm",
                 "ratio_input_to_output": f"{ratio.numerator}:{ratio.denominator}",
                 "center_distance": args.center_distance,
@@ -121,6 +135,7 @@ def main() -> int:
         encoding="utf-8",
     )
 
+    print(f"gear type = {args.gear_type}")
     print(f"ratio input:output = {ratio.numerator}:{ratio.denominator}")
     print(f"center distance = {args.center_distance:.6f} mm")
     print("rank  m_t(mm)    m_n(mm)    teeth     phase(deg)  interference(mm3)  pair STEP")
