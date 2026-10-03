@@ -31,8 +31,15 @@ and must not open another transport.
 standalone `tools/gimbal_can_probe.py` is the explicit diagnostic exception:
 it opens a transport only when run as a separate diagnostic process, after the
 active CAN owner has been stopped. It must never run concurrently with the
-API/control service. The guard checks constructor calls and their lexical
-owners, including imported aliases, so a new composition site requires an
+API/control service. The guard resolves module-scope imports for direct
+constructor calls, rejects imports of these constructor types or modules
+inside functions and classes, and ignores names shadowed by function arguments
+or assigned function-local names.
+
+This is a small boundary check, not a Python name-resolution engine. It does
+not follow dynamically assigned aliases, reflection, or imports constructed
+at runtime, and does not model every comprehension, class-body name, or
+`global`/`nonlocal` scope rule. A new composition site still requires an
 intentional review and an update to this contract.
 
 These source checks prevent accidental second owners in this repository; they

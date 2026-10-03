@@ -8,200 +8,264 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).parents[1]
-CONSTRUCTION_TARGETS = {
+CONSTRUCTORS = {
     "gimbalctl.can_owner_runtime.CanOwnerRuntime",
     "gimbalctl.gimbal_can.SlcanBus",
 }
+CONSTRUCTOR_MODULES = {target.rpartition(".")[0] for target in CONSTRUCTORS}
 
 
 @dataclass(frozen=True)
-class _CallSite:
+class CallSite:
     path: str
     scope: tuple[str, ...]
     line: int
 
     def describe(self) -> str:
-        owner = ".".join(self.scope) or "module scope"
-        return f"{self.path}:{self.line} ({owner})"
+        return f"{self.path}:{self.line} ({'.'.join(self.scope) or 'module scope'})"
 
 
-def _project_python_files() -> list[Path]:
+def _project_files() -> list[Path]:
     return sorted((*ROOT.joinpath("src/gimbalctl").rglob("*.py"), *ROOT.joinpath("tools").rglob("*.py")))
 
 
 def _forbidden_package_imports() -> list[str]:
-    forbidden_roots = {"tools", "web", "deploy"}
-    violations: list[str] = []
-    for path in sorted(ROOT.joinpath("src/gimbalctl").rglob("*.py")):
+    violations = []
+    for path in ROOT.joinpath("src/gimbalctl").rglob("*.py"):
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=path.as_posix())
-        relative = path.relative_to(ROOT).as_posix()
         for node in ast.walk(tree):
-            if isinstance(node, ast.Import):
-                imported = [alias.name for alias in node.names]
-            elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
-                imported = [node.module]
-            else:
-                continue
-            for module_name in imported:
-                if module_name.split(".", maxsplit=1)[0] in forbidden_roots:
-                    violations.append(f"{relative}:{node.lineno} imports {module_name}")
+            modules = (
+                [alias.name for alias in node.names]
+                if isinstance(node, ast.Import)
+                else [node.module]
+                if isinstance(node, ast.ImportFrom) and node.level == 0 and node.module
+                else []
+            )
+            for module in modules:
+                if module.split(".", maxsplit=1)[0] in {"tools", "web", "deploy"}:
+                    violations.append(f"{path.relative_to(ROOT).as_posix()}:{node.lineno} imports {module}")
     return violations
 
 
-def _module_package(path: Path) -> str | None:
-    relative = path.relative_to(ROOT)
-    if relative.parts[:2] != ("src", "gimbalctl"):
-        return None
-    if path.name == "__init__.py":
-        return "gimbalctl"
-    return "gimbalctl"
+def _package_for(path: Path) -> str | None:
+    return "gimbalctl" if path.relative_to(ROOT).parts[:2] == ("src", "gimbalctl") else None
 
 
 def _import_bindings(tree: ast.Module, path: Path) -> tuple[dict[str, str], dict[str, str]]:
-    symbol_bindings: dict[str, str] = {}
-    module_bindings: dict[str, str] = {}
-    package = _module_package(path)
-
+    symbols: dict[str, str] = {}
+    modules: dict[str, str] = {}
+    package = _package_for(path)
     for node in tree.body:
         if isinstance(node, ast.Import):
             for alias in node.names:
-                local_name = alias.asname or alias.name.split(".", maxsplit=1)[0]
-                target = alias.name if alias.asname else alias.name.split(".", maxsplit=1)[0]
-                module_bindings[local_name] = target
+                name = alias.asname or alias.name.split(".", maxsplit=1)[0]
+                modules[name] = alias.name if alias.asname else name
         elif isinstance(node, ast.ImportFrom):
+            module = node.module or ""
             if node.level:
-                if package is None:
+                if not package:
                     continue
-                relative_name = "." * node.level + (node.module or "")
                 try:
-                    module_name = resolve_name(relative_name, package)
+                    module = resolve_name("." * node.level + module, package)
                 except ImportError:
                     continue
-            else:
-                module_name = node.module or ""
             for alias in node.names:
-                if alias.name == "*":
-                    continue
-                local_name = alias.asname or alias.name
-                symbol_bindings[local_name] = f"{module_name}.{alias.name}".strip(".")
-
-    return symbol_bindings, module_bindings
+                if alias.name != "*":
+                    symbols[alias.asname or alias.name] = f"{module}.{alias.name}".strip(".")
+    return symbols, modules
 
 
-def _canonical_expression(
-    expression: ast.expr,
-    *,
-    symbol_bindings: dict[str, str],
-    module_bindings: dict[str, str],
-) -> str | None:
-    parts: list[str] = []
-    cursor = expression
-    while isinstance(cursor, ast.Attribute):
-        parts.append(cursor.attr)
-        cursor = cursor.value
-    if not isinstance(cursor, ast.Name):
+def _canonical_call(expression: ast.expr, symbols: dict[str, str], modules: dict[str, str]) -> str | None:
+    attributes = []
+    while isinstance(expression, ast.Attribute):
+        attributes.append(expression.attr)
+        expression = expression.value
+    if not isinstance(expression, ast.Name):
         return None
-
-    imported_symbol = symbol_bindings.get(cursor.id)
-    if imported_symbol is not None:
-        return ".".join((imported_symbol, *reversed(parts)))
-    imported_module = module_bindings.get(cursor.id)
-    if imported_module is not None:
-        return ".".join((imported_module, *reversed(parts)))
-    return None
+    base = symbols.get(expression.id, modules.get(expression.id))
+    return ".".join((base, *reversed(attributes))) if base else None
 
 
-def _construction_sites() -> dict[str, list[_CallSite]]:
-    found = {target: [] for target in CONSTRUCTION_TARGETS}
-    for path in _project_python_files():
+def _function_locals(node: ast.FunctionDef | ast.AsyncFunctionDef) -> set[str]:
+    args = (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs)
+    names = {arg.arg for arg in args}
+    names.update(arg.arg for arg in (node.args.vararg, node.args.kwarg) if arg)
+
+    class Locals(ast.NodeVisitor):
+        def visit_Name(self, child: ast.Name) -> None:
+            if isinstance(child.ctx, (ast.Store, ast.Del)):
+                names.add(child.id)
+
+        def visit_Import(self, child: ast.Import) -> None:
+            names.update(alias.asname or alias.name.split(".", maxsplit=1)[0] for alias in child.names)
+
+        def visit_ImportFrom(self, child: ast.ImportFrom) -> None:
+            names.update(alias.asname or alias.name for alias in child.names if alias.name != "*")
+
+        def visit_FunctionDef(self, child: ast.FunctionDef) -> None:
+            names.add(child.name)
+
+        visit_AsyncFunctionDef = visit_FunctionDef
+
+        def visit_ClassDef(self, child: ast.ClassDef) -> None:
+            names.add(child.name)
+
+    assignments = Locals()
+    for statement in node.body:
+        assignments.visit(statement)
+    return names
+
+
+def _inspect_tree(tree: ast.Module, path: Path) -> tuple[dict[str, list[CallSite]], list[str]]:
+    symbols, modules = _import_bindings(tree, path)
+    sites = {target: [] for target in CONSTRUCTORS}
+    local_imports: list[str] = []
+    relative = path.relative_to(ROOT).as_posix()
+
+    class Scan(ast.NodeVisitor):
+        def __init__(self) -> None:
+            self.scope: list[str] = []
+            self.locals: list[set[str]] = []
+            self.depth = 0
+
+        def _visit_scope(self, name: str, body: list[ast.stmt], locals_: set[str] | None = None) -> None:
+            self.scope.append(name)
+            self.depth += 1
+            if locals_ is not None:
+                self.locals.append(locals_)
+            for statement in body:
+                self.visit(statement)
+            if locals_ is not None:
+                self.locals.pop()
+            self.depth -= 1
+            self.scope.pop()
+
+        def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
+            for expression in (*node.decorator_list, *node.args.defaults, *[item for item in node.args.kw_defaults if item]):
+                self.visit(expression)
+            for arg in (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs):
+                if arg.annotation:
+                    self.visit(arg.annotation)
+            if node.returns:
+                self.visit(node.returns)
+            self._visit_scope(node.name, node.body, _function_locals(node))
+
+        visit_AsyncFunctionDef = visit_FunctionDef
+
+        def visit_ClassDef(self, node: ast.ClassDef) -> None:
+            for expression in (*node.decorator_list, *node.bases, *(keyword.value for keyword in node.keywords)):
+                self.visit(expression)
+            self._visit_scope(node.name, node.body)
+
+        def visit_Import(self, node: ast.Import) -> None:
+            if self.depth:
+                for alias in node.names:
+                    if alias.name in CONSTRUCTOR_MODULES:
+                        local_imports.append(f"{relative}:{node.lineno} local import of {alias.name}")
+
+        def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
+            if not self.depth:
+                return
+            module = node.module or ""
+            package = _package_for(path)
+            if node.level and package:
+                try:
+                    module = resolve_name("." * node.level + module, package)
+                except ImportError:
+                    module = ""
+            for alias in node.names:
+                imported = f"{module}.{alias.name}".strip(".")
+                if imported in CONSTRUCTORS or imported in CONSTRUCTOR_MODULES:
+                    local_imports.append(f"{relative}:{node.lineno} local import of {imported}")
+
+        def visit_Call(self, node: ast.Call) -> None:
+            target = _canonical_call(node.func, symbols, modules)
+            root = node.func
+            while isinstance(root, ast.Attribute):
+                root = root.value
+            shadowed = set().union(*self.locals) if self.locals else set()
+            if target in sites and not (isinstance(root, ast.Name) and root.id in shadowed):
+                sites[target].append(CallSite(relative, tuple(self.scope), node.lineno))
+            self.generic_visit(node)
+
+    Scan().visit(tree)
+    return sites, local_imports
+
+
+def _construction_sites() -> tuple[dict[str, list[CallSite]], list[str]]:
+    found = {target: [] for target in CONSTRUCTORS}
+    imports = []
+    for path in _project_files():
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=path.as_posix())
-        symbol_bindings, module_bindings = _import_bindings(tree, path)
-        relative = path.relative_to(ROOT).as_posix()
-
-        class ScopedCalls(ast.NodeVisitor):
-            def __init__(self) -> None:
-                self.scope: list[str] = []
-
-            def visit_ClassDef(self, node: ast.ClassDef) -> None:
-                self.scope.append(node.name)
-                self.generic_visit(node)
-                self.scope.pop()
-
-            def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
-                self.scope.append(node.name)
-                self.generic_visit(node)
-                self.scope.pop()
-
-            visit_AsyncFunctionDef = visit_FunctionDef
-
-            def visit_Call(self, node: ast.Call) -> None:
-                target = _canonical_expression(
-                    node.func,
-                    symbol_bindings=symbol_bindings,
-                    module_bindings=module_bindings,
-                )
-                if target in found:
-                    found[target].append(_CallSite(relative, tuple(self.scope), node.lineno))
-                self.generic_visit(node)
-
-        ScopedCalls().visit(tree)
-    return found
+        sites, local_imports = _inspect_tree(tree, path)
+        imports.extend(local_imports)
+        for target in CONSTRUCTORS:
+            found[target].extend(sites[target])
+    return found, imports
 
 
 def _assert_construction_sites(
     target: str,
-    sites: list[_CallSite],
-    *,
+    sites: list[CallSite],
     permitted: set[tuple[str, tuple[str, ...]]],
     expected_counts: dict[tuple[str, tuple[str, ...]], int],
 ) -> None:
     unexpected = [site for site in sites if (site.path, site.scope) not in permitted]
     assert not unexpected, (
-        f"Unexpected {target} construction site(s): "
-        f"{', '.join(site.describe() for site in unexpected)}. "
-        "Keep CAN construction in the reviewed owner composition point; update "
-        "docs/software-architecture.md and this allowlist only with an explicit handoff/release review."
+        f"Unexpected {target} construction site(s): {', '.join(site.describe() for site in unexpected)}. "
+        "Update docs/software-architecture.md and this allowlist only after reviewing CAN ownership."
     )
-
     counts = Counter((site.path, site.scope) for site in sites)
     mismatches = [
-        f"{path} ({'.'.join(scope)}): expected {expected}, found {counts[(path, scope)]}"
-        for (path, scope), expected in expected_counts.items()
-        if counts[(path, scope)] != expected
+        f"{path} ({'.'.join(scope)}): expected {count}, found {counts[(path, scope)]}"
+        for (path, scope), count in expected_counts.items()
+        if counts[(path, scope)] != count
     ]
-    assert not mismatches, (
-        f"The explicit {target} construction contract changed: {'; '.join(mismatches)}. "
-        "Review the owner lifecycle and update docs/software-architecture.md with the intentional design."
-    )
+    assert not mismatches, f"The {target} construction contract changed: {'; '.join(mismatches)}."
 
 
 def test_gimbalctl_does_not_import_composition_ui_or_deployment_layers() -> None:
     violations = _forbidden_package_imports()
     assert not violations, (
-        "src/gimbalctl must not import tools, web, or deploy; keep dependencies flowing from "
-        "entrypoints toward the reusable package. Move the dependency behind an injected port. "
+        "src/gimbalctl must not import tools, web, or deploy; keep dependencies flowing toward the package. "
         f"Forbidden imports: {'; '.join(violations)}"
     )
 
 
-def test_production_can_owner_is_composed_only_by_api_bus_session() -> None:
-    owner_site = ("tools/gimbal_control_api.py", ("ApiState", "bus_session"))
-    sites = _construction_sites()["gimbalctl.can_owner_runtime.CanOwnerRuntime"]
+def test_can_constructors_use_only_reviewed_module_level_imports_and_sites() -> None:
+    sites, imports = _construction_sites()
+    assert not imports, f"CAN constructor imports must be module-level: {'; '.join(imports)}"
+    api_owner = ("tools/gimbal_control_api.py", ("ApiState", "bus_session"))
+    api_bus = ("tools/gimbal_control_api.py", ("ApiState", "open_bus"))
+    probe = ("tools/gimbal_can_probe.py", ("main",))
     _assert_construction_sites(
-        "CanOwnerRuntime",
-        sites,
-        permitted={owner_site},
-        expected_counts={owner_site: 1},
+        "CanOwnerRuntime", sites["gimbalctl.can_owner_runtime.CanOwnerRuntime"], {api_owner}, {api_owner: 1}
+    )
+    _assert_construction_sites(
+        "SlcanBus", sites["gimbalctl.gimbal_can.SlcanBus"], {api_bus, probe}, {api_bus: 1, probe: 1}
     )
 
 
-def test_slcan_transport_is_opened_only_by_api_or_standalone_probe() -> None:
-    api_site = ("tools/gimbal_control_api.py", ("ApiState", "open_bus"))
-    probe_site = ("tools/gimbal_can_probe.py", ("main",))
-    sites = _construction_sites()["gimbalctl.gimbal_can.SlcanBus"]
-    _assert_construction_sites(
-        "SlcanBus",
-        sites,
-        permitted={api_site, probe_site},
-        expected_counts={api_site: 1, probe_site: 1},
+def test_function_local_can_constructor_import_is_rejected() -> None:
+    tree = ast.parse(
+        "def open_bus():\n    from gimbalctl.gimbal_can import SlcanBus as Bus\n    return Bus()\n"
+        "def open_alias():\n    import gimbalctl.gimbal_can as can\n    return can.SlcanBus()\n"
     )
+    _, imports = _inspect_tree(tree, ROOT / "tools/example.py")
+    assert imports == [
+        "tools/example.py:2 local import of gimbalctl.gimbal_can.SlcanBus",
+        "tools/example.py:5 local import of gimbalctl.gimbal_can",
+    ]
+
+
+def test_function_parameter_and_simple_local_shadow_module_constructor_aliases() -> None:
+    tree = ast.parse(
+        "from gimbalctl.gimbal_can import SlcanBus\n"
+        "def parameter(SlcanBus):\n    return SlcanBus()\n"
+        "def local():\n    SlcanBus = factory\n    return SlcanBus()\n"
+        "def real_constructor():\n    return SlcanBus()\n"
+    )
+    sites, _ = _inspect_tree(tree, ROOT / "tools/example.py")
+    assert [(site.scope[-1], site.line) for site in sites["gimbalctl.gimbal_can.SlcanBus"]] == [
+        ("real_constructor", 8)
+    ]
