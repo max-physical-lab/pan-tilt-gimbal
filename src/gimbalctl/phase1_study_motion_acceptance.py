@@ -38,19 +38,30 @@ class EndpointSample:
             raise ValueError("is_fresh must be a boolean")
 
 
+class MotionAxis(StrEnum):
+    """Stable physical axis identity carried through evidence and findings."""
+
+    PAN = "pan"
+    TILT = "tilt"
+
+
 @dataclass(frozen=True, slots=True)
 class EndpointAxisEvidence:
-    """Endpoint and tracking evidence for one axis in a candidate session.
+    """Endpoint and tracking evidence for one named axis in a candidate session.
 
+    ``axis`` is stable identity; the enclosing tuple order does not identify it.
     ``maximum_absolute_target_offset_degrees`` is the session-wide maximum
     offset used by the frozen tracking threshold, not the endpoint error.
     """
 
+    axis: MotionAxis
     maximum_absolute_target_offset_degrees: float
     peak_tracking_error_degrees: float | None
     endpoint_samples: tuple[EndpointSample, ...]
 
     def __post_init__(self) -> None:
+        if not isinstance(self.axis, MotionAxis):
+            raise ValueError("axis must identify Pan or Tilt with MotionAxis")
         _nonnegative_finite(
             "maximum_absolute_target_offset_degrees",
             self.maximum_absolute_target_offset_degrees,
@@ -63,7 +74,7 @@ class EndpointAxisEvidence:
 
 @dataclass(frozen=True, slots=True)
 class MotionAcceptanceEvidence:
-    """Motion-level status plus endpoint evidence for all participating axes."""
+    """Motion status and endpoint evidence keyed by each participating axis."""
 
     runtime_settled: bool | None
     f5_write_error_count: int | None
@@ -80,6 +91,8 @@ class MotionAcceptanceEvidence:
             raise ValueError("f5_write_error_count must be a non-negative integer or None")
         if not self.axes or any(not isinstance(axis, EndpointAxisEvidence) for axis in self.axes):
             raise ValueError("axes must contain at least one EndpointAxisEvidence value")
+        if len({axis.axis for axis in self.axes}) != len(self.axes):
+            raise ValueError("axes must use distinct MotionAxis identities")
 
 
 class MotionAcceptanceStatus(StrEnum):
@@ -105,11 +118,48 @@ class MotionOperationalFailure(StrEnum):
 
 
 @dataclass(frozen=True, slots=True)
+class MotionFinding:
+    """One categorized motion finding, attached to an axis when applicable."""
+
+    category: MotionQualityFailure | MotionOperationalFailure
+    axis: MotionAxis | None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.category, (MotionQualityFailure, MotionOperationalFailure)):
+            raise ValueError("category must be a typed motion failure")
+        global_category = (
+            self.category is MotionQualityFailure.RUNTIME_NOT_SETTLED
+            or self.category is MotionOperationalFailure.F5_WRITE_ERRORS
+        )
+        if global_category and self.axis is not None:
+            raise ValueError("global motion findings must not identify an axis")
+        if not global_category and not isinstance(self.axis, MotionAxis):
+            raise ValueError("per-axis motion findings must identify Pan or Tilt")
+
+
+@dataclass(frozen=True, slots=True)
 class MotionAcceptanceResult:
-    motion_failures: tuple[MotionQualityFailure, ...]
-    operational_failures: tuple[MotionOperationalFailure, ...]
+    motion_failures: tuple[MotionFinding, ...]
+    operational_failures: tuple[MotionFinding, ...]
     feedback_gaps: tuple[str, ...]
     evidence_gaps: tuple[str, ...]
+
+    def __post_init__(self) -> None:
+        if any(
+            not isinstance(finding, MotionFinding)
+            or not isinstance(finding.category, MotionQualityFailure)
+            for finding in self.motion_failures
+        ):
+            raise ValueError("motion_failures must contain quality MotionFinding values")
+        if any(
+            not isinstance(finding, MotionFinding)
+            or not isinstance(finding.category, MotionOperationalFailure)
+            for finding in self.operational_failures
+        ):
+            raise ValueError("operational_failures must contain operational MotionFinding values")
+        findings = self.motion_failures + self.operational_failures
+        if len(set(findings)) != len(findings):
+            raise ValueError("motion findings must be unique by category and axis")
 
     @property
     def status(self) -> MotionAcceptanceStatus:
@@ -133,21 +183,21 @@ class MotionAcceptanceResult:
 def assess_motion_acceptance(evidence: MotionAcceptanceEvidence) -> MotionAcceptanceResult:
     """Apply the frozen path tracking, runtime and three-sample endpoint rules."""
 
-    motion_failures: list[MotionQualityFailure] = []
-    operational_failures: list[MotionOperationalFailure] = []
+    motion_failures: list[MotionFinding] = []
+    operational_failures: list[MotionFinding] = []
     feedback_gaps: list[str] = []
     evidence_gaps: list[str] = []
     if evidence.runtime_settled is None:
         evidence_gaps.append("runtime_settled")
     elif not evidence.runtime_settled:
-        motion_failures.append(MotionQualityFailure.RUNTIME_NOT_SETTLED)
+        motion_failures.append(MotionFinding(MotionQualityFailure.RUNTIME_NOT_SETTLED, None))
     if evidence.f5_write_error_count is None:
         evidence_gaps.append("f5_write_error_count")
     elif evidence.f5_write_error_count > 0:
-        operational_failures.append(MotionOperationalFailure.F5_WRITE_ERRORS)
+        operational_failures.append(MotionFinding(MotionOperationalFailure.F5_WRITE_ERRORS, None))
 
-    for axis_index, axis in enumerate(evidence.axes):
-        axis_name = f"axis[{axis_index}]"
+    for axis in evidence.axes:
+        axis_name = axis.axis.value
         moving = axis.maximum_absolute_target_offset_degrees > 0.0
         if moving:
             if axis.peak_tracking_error_degrees is None:
@@ -158,7 +208,9 @@ def assess_motion_acceptance(evidence: MotionAcceptanceEvidence) -> MotionAccept
                     TRACKING_ERROR_TARGET_FRACTION * axis.maximum_absolute_target_offset_degrees,
                 )
                 if axis.peak_tracking_error_degrees > tracking_limit:
-                    motion_failures.append(MotionQualityFailure.TRACKING_ERROR)
+                    motion_failures.append(
+                        MotionFinding(MotionQualityFailure.TRACKING_ERROR, axis.axis)
+                    )
 
         fresh = tuple(sample for sample in axis.endpoint_samples if sample.is_fresh)
         if len(fresh) < ENDPOINT_SAMPLE_COUNT:
@@ -178,9 +230,9 @@ def assess_motion_acceptance(evidence: MotionAcceptanceEvidence) -> MotionAccept
             feedback_gaps.append(f"{axis_name}.endpoint_sample_span")
             continue
         if any(abs(sample.error_degrees) > ENDPOINT_MAX_ERROR_DEGREES for sample in endpoint):
-            motion_failures.append(MotionQualityFailure.ENDPOINT_ERROR)
+            motion_failures.append(MotionFinding(MotionQualityFailure.ENDPOINT_ERROR, axis.axis))
         if any(abs(sample.driver_speed_dps) > ENDPOINT_MAX_SPEED_DPS for sample in endpoint):
-            motion_failures.append(MotionQualityFailure.ENDPOINT_SPEED)
+            motion_failures.append(MotionFinding(MotionQualityFailure.ENDPOINT_SPEED, axis.axis))
 
     return MotionAcceptanceResult(
         motion_failures=tuple(motion_failures),

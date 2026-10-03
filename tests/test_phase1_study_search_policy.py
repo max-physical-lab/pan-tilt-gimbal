@@ -17,6 +17,8 @@ from gimbalctl.phase1_study_search_policy import (
 )
 from gimbalctl.phase1_study_motion_acceptance import (
     MotionAcceptanceResult,
+    MotionAxis,
+    MotionFinding,
     MotionOperationalFailure,
     MotionQualityFailure,
 )
@@ -33,7 +35,7 @@ def _motion_failed_candidate(t_ref_seconds: float) -> TRefCandidateResult:
     return TRefCandidateResult(
         t_ref_seconds,
         motion_acceptance=MotionAcceptanceResult(
-            (MotionQualityFailure.TRACKING_ERROR,), (), (), ()
+            (MotionFinding(MotionQualityFailure.TRACKING_ERROR, MotionAxis.PAN),), (), (), ()
         ),
     )
 
@@ -125,8 +127,8 @@ def test_f5_transport_fault_disqualifies_mixed_motion_failure_bracket() -> None:
     mixed_failure = TRefCandidateResult(
         8.0,
         motion_acceptance=MotionAcceptanceResult(
-            (MotionQualityFailure.TRACKING_ERROR,),
-            (MotionOperationalFailure.F5_WRITE_ERRORS,),
+            (MotionFinding(MotionQualityFailure.TRACKING_ERROR, MotionAxis.PAN),),
+            (MotionFinding(MotionOperationalFailure.F5_WRITE_ERRORS, None),),
             (),
             (),
         ),

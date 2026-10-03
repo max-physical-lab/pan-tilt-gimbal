@@ -7,6 +7,8 @@ from gimbalctl.phase1_study_motion_acceptance import (
     EndpointSample,
     MotionAcceptanceEvidence,
     MotionAcceptanceStatus,
+    MotionAxis,
+    MotionFinding,
     MotionOperationalFailure,
     MotionQualityFailure,
     assess_motion_acceptance,
@@ -29,11 +31,13 @@ def _settled_samples(*, error: float = 0.35, speed: float = 0.25) -> tuple[Endpo
 
 def _axis(
     *,
+    axis: MotionAxis = MotionAxis.PAN,
     offset: float = 10.0,
     tracking: float | None = 0.35,
     samples: tuple[EndpointSample, ...] | None = None,
 ) -> EndpointAxisEvidence:
     return EndpointAxisEvidence(
+        axis=axis,
         maximum_absolute_target_offset_degrees=offset,
         peak_tracking_error_degrees=tracking,
         endpoint_samples=_settled_samples() if samples is None else samples,
@@ -45,7 +49,7 @@ def test_motion_acceptance_accepts_endpoint_tracking_and_sample_boundaries() -> 
         MotionAcceptanceEvidence(
             runtime_settled=True,
             f5_write_error_count=0,
-            axes=(_axis(), _axis(offset=0.0, tracking=None)),
+            axes=(_axis(), _axis(axis=MotionAxis.TILT, offset=0.0, tracking=None)),
         )
     )
 
@@ -67,7 +71,7 @@ def test_zero_motion_axis_skips_tracking_but_still_needs_endpoint_evidence() -> 
     )
 
     assert result.status is MotionAcceptanceStatus.INSUFFICIENT_FEEDBACK
-    assert result.feedback_gaps == ("axis[0].endpoint_samples",)
+    assert result.feedback_gaps == ("pan.endpoint_samples",)
 
 
 def test_endpoint_uses_last_three_fresh_cycles_and_does_not_reject_opaque_cycle_ids() -> None:
@@ -121,7 +125,7 @@ def test_incomplete_endpoint_feedback_is_not_a_motor_failure(
 
     assert result.status is MotionAcceptanceStatus.INSUFFICIENT_FEEDBACK
     assert result.motion_failures == ()
-    assert result.feedback_gaps == (f"axis[0].{gap}",)
+    assert result.feedback_gaps == (f"pan.{gap}",)
 
 
 @pytest.mark.parametrize(
@@ -149,7 +153,12 @@ def test_observed_motion_contract_violations_are_motion_failures(
 
     assert result.status is MotionAcceptanceStatus.FAILED
     assert len(result.motion_failures) == 1
-    assert result.motion_failures[0] is failure
+    assert result.motion_failures == (
+        MotionFinding(
+            failure,
+            None if failure is MotionQualityFailure.RUNTIME_NOT_SETTLED else MotionAxis.PAN,
+        ),
+    )
     assert result.refinement_eligible
 
 
@@ -158,7 +167,9 @@ def test_f5_write_error_is_an_operational_failure_not_a_refinement_bracket() -> 
 
     assert result.status is MotionAcceptanceStatus.FAILED
     assert result.motion_failures == ()
-    assert result.operational_failures == (MotionOperationalFailure.F5_WRITE_ERRORS,)
+    assert result.operational_failures == (
+        MotionFinding(MotionOperationalFailure.F5_WRITE_ERRORS, None),
+    )
     assert not result.refinement_eligible
 
 
@@ -169,13 +180,15 @@ def test_quality_failure_with_incomplete_feedback_cannot_form_a_bracket() -> Non
             0,
             (
                 _axis(offset=2.0, tracking=0.351),
-                _axis(offset=0.0, tracking=None, samples=()),
+                _axis(axis=MotionAxis.TILT, offset=0.0, tracking=None, samples=()),
             ),
         )
     )
 
     assert result.status is MotionAcceptanceStatus.FAILED
-    assert result.motion_failures == (MotionQualityFailure.TRACKING_ERROR,)
+    assert result.motion_failures == (
+        MotionFinding(MotionQualityFailure.TRACKING_ERROR, MotionAxis.PAN),
+    )
     assert result.feedback_gaps
     assert not result.refinement_eligible
 
@@ -192,3 +205,27 @@ def test_missing_feedback_never_turns_into_an_observed_motion_failure() -> None:
     assert result.status is MotionAcceptanceStatus.INSUFFICIENT_FEEDBACK
     assert result.motion_failures == ()
     assert result.evidence_gaps == ("runtime_settled", "f5_write_error_count")
+
+
+def test_same_quality_failure_on_both_axes_keeps_stable_axis_identity() -> None:
+    result = assess_motion_acceptance(
+        MotionAcceptanceEvidence(
+            True,
+            0,
+            (
+                _axis(axis=MotionAxis.PAN, offset=2.0, tracking=0.351),
+                _axis(axis=MotionAxis.TILT, offset=2.0, tracking=0.351),
+            ),
+        )
+    )
+
+    assert result.motion_failures == (
+        MotionFinding(MotionQualityFailure.TRACKING_ERROR, MotionAxis.PAN),
+        MotionFinding(MotionQualityFailure.TRACKING_ERROR, MotionAxis.TILT),
+    )
+    assert result.refinement_eligible
+
+
+def test_axis_evidence_rejects_duplicate_axis_identity() -> None:
+    with pytest.raises(ValueError, match="distinct MotionAxis identities"):
+        MotionAcceptanceEvidence(True, 0, (_axis(axis=MotionAxis.PAN), _axis(axis=MotionAxis.PAN)))
