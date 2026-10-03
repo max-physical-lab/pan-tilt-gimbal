@@ -1003,62 +1003,94 @@ class PlannedMotionRuntime:
                             for path_axis in path_axes
                         },
                     }
-                for path_axis in moving_axes:
-                    state = self._axes[path_axis]
-                    if state.planner is None or state.limits is None or state.last_reference is None:
-                        state.state = "fault"
-                        state.write_error = "coordinated path stop could not reconstruct the current reference"
-                        continue
-                    state.planner = JerkLimitedAxisPlanner(
-                        state.limits,
-                        initial_position_deg=state.last_reference.position_deg,
-                        initial_velocity_dps=state.last_reference.velocity_dps,
-                        initial_acceleration_dps2=state.last_reference.acceleration_dps2,
-                        initial_jerk_dps3=state.last_reference.jerk_dps3,
-                    )
-                    state.intent_sequence += 1
-                    state.generation += 1
-                    state.planner.apply(
-                        MotionIntent(
-                            path_axis,
-                            state.intent_sequence,
-                            "operator-stop",
-                            MotionMode.STOP,
-                            0.0,
-                            1.0,
-                        ),
-                        received_at=now,
-                    )
-                    state.state = "stopping"
-                    state.planned_profile = state.planner.profile_summary()
-                    state.stationary_feedback_samples = 0
-                    state.tracking_samples = 0
                 for path_axis in path_axes:
-                    if path_axis in moving_axes:
-                        continue
                     state = self._axes[path_axis]
-                    position = (
-                        state.last_reference.position_deg
-                        if state.last_reference is not None
-                        else state.target_deg or 0.0
-                    )
-                    state.target_deg = position
-                    state.last_reference = MotionReference(
-                        position_deg=position,
-                        velocity_dps=0.0,
-                        acceleration_dps2=0.0,
-                        jerk_dps3=0.0,
-                        active_mode=MotionMode.ANGLE,
-                        target=position,
-                        intent_sequence=state.intent_sequence,
-                        intent_age_seconds=0.0,
-                        stale_transition=False,
-                        trajectory_duration_seconds=0.0,
-                        trajectory_remaining_seconds=0.0,
-                    )
-                    state.state = "settling"
-                    state.tracking_samples = 0
-                    state.stationary_feedback_samples = 0
+                    if state.state in {"moving", "stopping"}:
+                        state.generation += 1
+                        state.intent_sequence += 1
+                        if state.limits is None:
+                            state.state = "fault"
+                            state.write_error = "coordinated path stop has no configured axis limits"
+                            continue
+                        if self._waypoint_planner is not None and path_axis in moving_axes:
+                            reference = state.last_reference
+                            if reference is None:
+                                state.state = "fault"
+                                state.write_error = "coordinated path stop has no current path reference"
+                                continue
+                            initial_state = (
+                                reference.position_deg,
+                                reference.velocity_dps,
+                                reference.acceleration_dps2,
+                                reference.jerk_dps3,
+                            )
+                        elif state.planner is not None:
+                            initial_state = (
+                                state.planner.position_deg,
+                                state.planner.velocity_dps,
+                                state.planner.acceleration_dps2,
+                                state.planner.jerk_dps3,
+                            )
+                        else:
+                            state.state = "fault"
+                            state.write_error = "coordinated path stop cannot reconstruct the current reference"
+                            continue
+                        stop_planner = JerkLimitedAxisPlanner(
+                            state.limits,
+                            initial_position_deg=initial_state[0],
+                            initial_velocity_dps=initial_state[1],
+                            initial_acceleration_dps2=initial_state[2],
+                            initial_jerk_dps3=initial_state[3],
+                        )
+                        stop_planner.apply(
+                            MotionIntent(
+                                path_axis,
+                                state.intent_sequence,
+                                "operator-stop",
+                                MotionMode.STOP,
+                                0.0,
+                                1.0,
+                            ),
+                            received_at=now,
+                        )
+                        state.planner = stop_planner
+                        state.target_deg = initial_state[0]
+                        state.state = "stopping"
+                        state.planned_profile = stop_planner.profile_summary()
+                        state.stationary_feedback_samples = 0
+                        state.tracking_samples = 0
+                    elif state.state == "fault":
+                        # A canceled path owns every axis generation until its
+                        # queued F5 commands have become stale, even on faults.
+                        state.generation += 1
+                        state.intent_sequence += 1
+                    else:
+                        # Invalidate endpoint holds on every coordinated axis,
+                        # including one that began with zero path displacement.
+                        state.generation += 1
+                        state.intent_sequence += 1
+                        position = (
+                            state.last_reference.position_deg
+                            if state.last_reference is not None
+                            else state.target_deg or 0.0
+                        )
+                        state.target_deg = position
+                        state.last_reference = MotionReference(
+                            position_deg=position,
+                            velocity_dps=0.0,
+                            acceleration_dps2=0.0,
+                            jerk_dps3=0.0,
+                            active_mode=MotionMode.ANGLE,
+                            target=position,
+                            intent_sequence=state.intent_sequence,
+                            intent_age_seconds=0.0,
+                            stale_transition=False,
+                            trajectory_duration_seconds=0.0,
+                            trajectory_remaining_seconds=0.0,
+                        )
+                        state.state = "settling"
+                        state.tracking_samples = 0
+                        state.stationary_feedback_samples = 0
                 self._waypoint_planner = None
                 self._waypoint_elapsed_seconds = 0.0
                 self._waypoint_terminal_state = "cancelled"

@@ -256,6 +256,22 @@ def test_pose_path_facade_uses_status_and_mutation_rpc_allowlist() -> None:
     assert client.calls[3][2] == "path-cancel-0001"
 
 
+def test_pose_path_facade_rejects_cancel_payload_fields_other_than_action() -> None:
+    client = FakeRpcClient()
+    facade = facade_module.GimbalFacade(client, {})
+
+    reply = facade.post(
+        "/api/motion/position/path",
+        {"action": "cancel", "t_ref_seconds": 1.0},
+        "path-cancel-invalid",
+        "100.64.0.8",
+    )
+
+    assert reply.status == HTTPStatus.BAD_REQUEST
+    assert "cancel accepts only the action field" in reply.body["message"]
+    assert client.calls == []
+
+
 def test_real_facade_rpc_core_path_supports_t_ref_conflict_and_latest_wins_runtime() -> None:
     core_path = Path(__file__).parents[1] / "tools" / "gimbal_control_core.py"
     core_spec = importlib.util.spec_from_file_location("gimbal_control_core_path_integration", core_path)

@@ -5265,6 +5265,8 @@ class Handler(BaseHTTPRequestHandler):
                         )
 
                 elif action_name == "cancel":
+                    if set(payload) != {"action"}:
+                        raise ValueError("cancel accepts only the action field")
 
                     def command() -> dict[str, Any]:
                         return self.state.stop_planned_position(1)

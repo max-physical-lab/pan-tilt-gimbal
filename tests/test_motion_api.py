@@ -5,6 +5,7 @@ import sys
 import json
 import math
 from contextlib import nullcontext
+from http import HTTPStatus
 from types import SimpleNamespace
 from pathlib import Path
 from http.server import ThreadingHTTPServer
@@ -700,6 +701,37 @@ def test_operator_latest_pose_action_rejects_t_ref_instead_of_ignoring_it() -> N
         assert error.value.code == 400
         assert "does not apply t_ref_seconds" in payload["message"]
         assert not api.motion_runtime.has_active_motion()
+    finally:
+        server.shutdown()
+        thread.join(timeout=2)
+        server.server_close()
+
+
+def test_operator_path_cancel_rejects_additional_fields_without_cancelling() -> None:
+    api = bare_api()
+    _capture_both_position_references(api)
+    started = api.set_planned_t_ref_path(
+        [{1: 10.0, 2: 15.0}],
+        t_ref_seconds=2.0,
+        update_rate_hz=200,
+    )
+    assert started["status"] == "accepted"
+    active_planner = api.motion_runtime._waypoint_planner
+    server, thread, base_url = _serve_api(api)
+    try:
+        request = Request(
+            f"{base_url}/api/motion/position/path",
+            data=json.dumps({"action": "cancel", "t_ref_seconds": 1.0}).encode(),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with pytest.raises(HTTPError) as error:
+            urlopen(request, timeout=2)
+        payload = json.loads(error.value.read())
+        assert error.value.code == HTTPStatus.BAD_REQUEST
+        assert "cancel accepts only the action field" in payload["message"]
+        assert api.motion_runtime._waypoint_planner is active_planner
+        assert api.motion_runtime.has_active_motion()
     finally:
         server.shutdown()
         thread.join(timeout=2)

@@ -200,6 +200,8 @@ class ControlOperations:
                     return state.set_latest_planned_pose(waypoints)
 
             elif action_name == "cancel":
+                if set(payload) != {"action"}:
+                    raise ValueError("cancel accepts only the action field")
 
                 def action() -> dict[str, Any]:
                     return state.stop_planned_position(1)

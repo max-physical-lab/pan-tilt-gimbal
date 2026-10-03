@@ -282,6 +282,8 @@ class GimbalFacade:
                         ],
                     }
                 elif action == "cancel":
+                    if set(payload) != {"action"}:
+                        raise ValueError("cancel accepts only the action field")
                     control_payload = {"action": "cancel"}
                 else:
                     raise ValueError(

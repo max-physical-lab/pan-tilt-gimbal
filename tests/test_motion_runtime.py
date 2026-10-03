@@ -815,8 +815,81 @@ def test_cancel_after_one_axis_endpoint_correction_stops_coordinated_path() -> N
 
     stopped = runtime.request_stop(1, now=now + 0.5)
     assert stopped["coordinated_stop"] is True
-    assert {runtime.state_for_axis(axis) for axis in (1, 2)} == {"stopping"}
-    assert {point.node_id for point in runtime.step(0.01, now=now + 0.51)} == {1, 2}
+    assert runtime.state_for_axis(1) == "stopping"
+    assert runtime.state_for_axis(2) == "settling"
+    assert {point.node_id for point in runtime.step(0.01, now=now + 0.51)} == {1}
+
+
+def test_cancel_invalidates_zero_displacement_axis_endpoint_correction_setpoints() -> None:
+    runtime = PlannedMotionRuntime(update_rate_hz=200)
+    for node_id in (1, 2):
+        runtime.capture_reference(
+            node_id,
+            coordinate_counts=10_000,
+            speed_rpm=0,
+            minimum_angle_deg=-60,
+            maximum_angle_deg=60,
+            now=0.0,
+        )
+    runtime.set_waypoints([{1: 20.0, 2: 0.0}], now=0.0)
+    assert runtime._coordinated_path_moving_axes == (1,)
+
+    now = 0.0
+    last_pan_setpoint = None
+    for _ in range(20_000):
+        now += runtime.update_period_seconds
+        for setpoint in runtime.step(runtime.update_period_seconds, now=now):
+            if setpoint.node_id == 1:
+                last_pan_setpoint = setpoint
+        if runtime._waypoint_planner is None:
+            break
+    assert last_pan_setpoint is not None
+    assert runtime.state_for_axis(1) == "settling"
+    assert runtime.state_for_axis(2) == "settling"
+
+    pan_hold = runtime.hold_setpoint(1)
+    tilt_hold = runtime.hold_setpoint(2)
+    assert pan_hold is not None and tilt_hold is not None
+    for index in range(4):
+        now += 0.1
+        runtime.update_feedback(
+            1,
+            coordinate_counts=pan_hold.target_coordinate_counts,
+            speed_rpm=0,
+            now=now,
+        )
+        runtime.update_feedback(
+            2,
+            coordinate_counts=tilt_hold.target_coordinate_counts + 100,
+            speed_rpm=0,
+            now=now,
+        )
+    assert runtime.state_for_axis(1) == "settling"
+    assert runtime.state_for_axis(2) == "moving"
+
+    now += runtime.update_period_seconds
+    correction_setpoints = runtime.step(runtime.update_period_seconds, now=now)
+    assert len(correction_setpoints) == 1
+    correction_setpoint = correction_setpoints[0]
+    assert correction_setpoint.node_id == 2
+    assert runtime.is_current(last_pan_setpoint)
+    assert runtime.is_current(correction_setpoint)
+
+    stopped = runtime.request_stop(1, now=now + 0.001)
+    assert stopped["coordinated_stop"] is True
+    assert runtime.state_for_axis(1) == "settling"
+    assert runtime.state_for_axis(2) == "stopping"
+    assert runtime.is_current(last_pan_setpoint) is False
+    assert runtime.is_current(correction_setpoint) is False
+
+    stop_setpoints = runtime.step(runtime.update_period_seconds, now=now + 0.01)
+    assert [setpoint.node_id for setpoint in stop_setpoints] == [2]
+    assert stop_setpoints[0].generation != correction_setpoint.generation
+    assert stop_setpoints[0].mode.value == "stop"
+    held_pan = runtime.hold_setpoint(1)
+    assert held_pan is not None and held_pan.is_hold
+    assert held_pan.generation != last_pan_setpoint.generation
+    assert runtime.is_current(held_pan)
 
 
 def test_coordinated_waypoint_runtime_uses_requested_duration_for_phase1_research() -> None:

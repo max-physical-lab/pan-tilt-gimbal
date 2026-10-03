@@ -221,6 +221,15 @@ def test_motion_path_core_preserves_t_ref_conflict_and_routes_latest_target_to_o
     assert retargeted.body["path"]["supersedes_active_path"] is True
     assert cancelled.http_status == HTTPStatus.OK
     assert cancelled.body["status"] == "stopping"
+    previous_call_count = len(state.calls)
+    invalid_cancel = operations(
+        "motion.path",
+        {"action": "cancel", "target": "ignored-before-fix"},
+        "motion-path-cancel-extra-01",
+    )
+    assert invalid_cancel.http_status == HTTPStatus.BAD_REQUEST
+    assert "cancel accepts only the action field" in invalid_cancel.body["message"]
+    assert len(state.calls) == previous_call_count
     assert state.calls == [
         ("motion_dispatch", "/api/motion/position/path", 1),
         ("motion_t_ref_path", [{1: 10.0, 2: -20.0}], 2.5, 200),
