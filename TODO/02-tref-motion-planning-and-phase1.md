@@ -16,7 +16,7 @@
 
 ## 目前程式進度（未部署、未做實機驗證）
 
-**整合快照（2026-10-04，repository HEAD `4bcee67`）**：除既有位置 runtime 拆分與離線 Encoder archive report 外，雙軸 `PositionController`／coordinated-path lifecycle、camera host adapter，以及 append-only Phase 1 archive writer 都已整合；Phase 1 archive overflow 會黏著標記為 partial。這些是 source、離線測試和 release closure 證據，尚未接成 Phase 1 coordinator/API，也沒有部署、Lyra runtime 讀回或實機研究結果。
+**整合快照（2026-10-04，repository HEAD `4bcee67`）**：除既有位置 runtime 拆分與離線 Encoder archive report 外，雙軸 `PositionController`／coordinated-path lifecycle、camera host adapter，以及 append-only Phase 1 archive writer 都已整合；Phase 1 archive overflow 會黏著標記為 partial。位置控制 runtime slices（及已納入 runtime inventory 的 camera host adapter）有 source／離線測試證據，且只有這些受支援 runtime artifacts 具 control-runtime artifact closure；Phase 1 archive writer 目前僅有 source／離線測試證據，刻意留在 closure 外，待接入受支援 workflow 後再納入。這些進度尚未完成 Phase 1 coordinator/API，也沒有部署、Lyra runtime 讀回或實機研究結果。
 
 - **Gate 1 純規劃器拆分已完成（僅程式碼）**：commit `fecd41ff93a13f00f19608948116ce7d502defdf` 將原 `motion.py` 拆為 `motion_types.py`、`motion_profiles.py`、`axis_planner.py`、`coordinated_planner.py`。`motion.py` 保留舊 import path 的相容 re-export；`pointing_geometry.py` 已直接依賴協調規劃器。拆分未改規劃演算法，原 11 個 domain／planner 定義的 AST 比對一致；新 domain modules 最大 384 行，且沒有 API、硬體、檔案或儲存依賴。
 - **Gate 2 第一個窄切片：位置送出 trace store 拆分（僅程式碼）**：將 F5 位置寫入時間、CAN 寫入耗時、trace ring/cursor/drop 計數，以及更新間隔與分布指標抽至 `motion_trace.py`。`PlannedMotionRuntime` 仍持有鎖並提供時間，CAN 發送和控制狀態也仍留在 runtime facade；speed-readback 與 encoder-feedback trace 尚未拆分。舊 snapshot 欄位順序、位置 trace 欄位順序、ring 容量與序號語義由 contract/unit tests 固定，並把新模組加入 API identity 與 monolithic release/deployer 精確檔案閉包。這只是 Gate 2 的第一個責任切片，不代表整個 runtime 拆分完成。
