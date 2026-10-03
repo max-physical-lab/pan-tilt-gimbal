@@ -90,9 +90,9 @@ repository 同時有兩套不能混為一談的架構：split core/API 的 sourc
 
 ### 位置 runtime 與 Encoder/CAN 的實際邊界
 
-`motion_runtime.py` 本身不開 bus，但它的回授方法由 `gimbal_control_api.py::_motion_control_loop` 驅動。現在 position loop 先推 `step()` 並送 F5；路徑運動期間會避免同步 feedback 讀取卡住命令 tick；到終點等待階段才執行 0x31 Encoder 和 0x32 speed 讀回。另有較低頻的 speed readback，以及只在兩個舊 study active 時開啟的 Encoder trace capture。故 runtime 的 `update_feedback`、`record_motion_encoder_readback` 和 trace sequence 目前依賴 API loop 的時序與資料來源，抽出後要定義 typed `PositionFeedbackSample`，不能讓回授物件反向呼叫 bus。
+`motion_runtime.py` 本身不開 bus，但它的回授方法由 `gimbal_control_api.py::_motion_control_loop` 驅動。現在 position loop 先推 `step()` 並送 F5；路徑運動期間會避免同步 feedback 讀取卡住命令 tick；到終點等待階段才執行 0x31 Encoder 和 0x32 speed 讀回。另有較低頻的 speed readback；運動期間 API loop 也會從唯一 owner 的 RX ring 擷取已收到的 raw 0x35 Encoder telemetry，與每 tick 的位置 trace 一起記錄。故 runtime 的 `update_feedback`、`record_motion_encoder_readback` 和 trace sequence 目前依賴 API loop 的時序與資料來源，抽出後要定義 typed `PositionFeedbackSample`，不能讓回授物件反向呼叫 bus。raw 0x35 telemetry 沒有與 0x31 reference 對齊，不能當位置／settle feedback。
 
-repo 已有 `can_rx_dispatcher.py` 和 `encoder_feedback.py`，其中 `EncoderFeedback` 有 polling/auto-return、latest sample 與資料年齡等邏輯；但 `rg` 未找到它們被控制核心或五個目標檔 import/建構，`docs/gimbal-can.md` 明載尚未接入正在執行的控制核心／面板。也就是目前有效位置回授仍在 `ApiState` 的 bus loop，新增 infra 尚是獨立元件。這次重構只應將 motion runtime 的 input 改成來源中立的樣本介面，不能順手啟動第二個 RX/Encoder owner；真正接入 polling/auto-return 由 TODO/01 單獨排程、測量及驗收。
+`can_rx_dispatcher.py` 和 `encoder_feedback.py` 提供 polling／auto-return 與 latest-sample 年齡統計；commit `e45c69b`／`d6c9732` 已由既有 monolithic `ApiState.bus_session()` 的唯一 CAN owner 接入，並將 sequenced raw 0x35 樣本寫入 motion encoder telemetry trace，記錄 CAN receive time、程式觀察時間和 sample age。這些 raw 0x35 samples 與 0x31 零點座標沒有已知對齊關係，只能作 telemetry／角速度觀察，不作位置誤差、planner feedback 或 endpoint/settle 證據；0x31 仍負責位置修正與停穩確認。TODO/01 尚待 Lyra 實測 polling／auto-return rate、freshness、漏讀與 TX 時序影響。重構不得新增第二個 RX/Encoder owner，也不得把 raw telemetry 誤升格為閉迴路位置回授。
 
 ## 目標模組與依賴方向
 
@@ -129,7 +129,7 @@ Append-only study storage / manifest / offline report
 | `motion_trace.py` | 有界 trace、時序分布與查詢 | 依 trace ownership 拆分；行數僅供審視 |
 | `motor_service.py` / `position_service.py` | 速度 lease、安全命令與姿態用例 | 各有獨立用例邊界；200–300 行可優先考慮 |
 | `bus_session.py` | 從既有 monolith 抽出的單一 CAN serial session adapter；只由現有 composition root 建立 | 聚焦 transport/session，不包含 motor policy；不得新增第二 owner |
-| `encoder_feedback_port.py` | position controller 消費 timestamped encoder samples 的來源中立 Protocol／資料型別 | 小型介面；polling／auto-return 實作仍屬 TODO/01，不在本計畫接線 |
+| `encoder_feedback_port.py` | position controller 消費 timestamped encoder samples 的來源中立 Protocol／資料型別 | 小型介面；polling／auto-return 已由現有 monolith owner 接線，TODO/01 負責實機 rate/freshness 驗證；重構不得另建 owner |
 | `api/routes_*.py` / `api/schemas.py` | 分領域 HTTP 路由與輸入驗證 | 按領域切分；避免單一大路由檔 |
 | `research/phase1_coordinator.py` | 固定 path、rate、`T_ref` 的實驗順序 | 只協調 use cases；storage／acceptance 留給專責元件 |
 | `research/archive.py` / `research/samples.py` | append-only 原始樣本、manifest、checksum | 按資料生命週期拆責任，並保持 archive writer 不呼叫 CAN |
@@ -202,7 +202,7 @@ Append-only study storage / manifest / offline report
 
 #### 相關資料工具：Encoder archive 離線重算
 
-- Commit `03754da` 新增唯讀 `tools/gimbal_encoder_log_report.py`，只解析 gimbal_sweep archive 的 raw `encoder.jsonl`／0x35 observation schema；8 個專項測試通過。這是 archive 工具，不是 active CAN 接收器，不是 0x31 motion feedback trace，也沒有接線 polling/auto-return。
+- Commit `03754da` 新增唯讀 `tools/gimbal_encoder_log_report.py`，只解析 gimbal_sweep archive 的 raw 0x35 `encoder.jsonl`／observation schema；8 個專項測試通過。這個 archive 工具本身不是 active CAN 接收器，也不是 0x31 motion feedback trace；目前 polling／auto-return receive path 的 monolithic owner 接線由 `e45c69b`／`d6c9732` 完成，兩者是不同責任。
 - 完整序列與 receive timestamps 不足時，報告將 rate 留為 unavailable，並只計相鄰有效樣本間隔；這避免把不完整 archive 的速率誤當 CAN bus 真實 RX 頻率或推論封包丟失。
 
 #### Phase 1 archive writer（資料元件已整合，workflow 未接線）
@@ -210,15 +210,15 @@ Append-only study storage / manifest / offline report
 - Commits `cb33371`、`4bcee67` 新增 `src/gimbalctl/phase1_study_archive.py`：append-only events/samples、有界非同步 writer、UTC/monotonic timestamp anchor、sequence、manifest 和 SHA-256。queue overflow 與 writer error 都 fail closed；overflow 計數會黏著保留，終態必為 `partial`，即使後續 safety-stop event 成功寫入也不會被覆蓋成 complete。
 - Archive 專項測試 5 項、archive + legacy report focused set 27 項通過，獨立 review 通過。這是 storage collaborator，不是 coordinator/session API；目前只有測試呼叫它，production study runner 尚無 consumer，因此沒有執行實驗或呼叫 CAN。
 
-#### Gate 狀態快照（repository HEAD `4bcee67`）
+#### Gate 狀態快照（main 基底 `d6c9732`，含本分支離線 policy slice）
 
 - **Gate 1：完成 source slice。** 純 planner domain 已拆分並保留舊 import 相容層；不代表 deployment 或實機研究完成。
-- **Gate 2：進行中。** trace/store、座標、軸 profile、純 feedback、typed snapshot、metrics、per-axis state 及雙軸 `position_controller.py`/coordinated-path slices 已整合；`PlannedMotionRuntime` 對六個 path-state 欄位的動態相容轉送仍在，部分 caller/test 仍依賴私有欄位；窄 Protocol 遷移及 tick/readback contract 尚待完成。
+- **Gate 2：進行中。** trace/store、座標、軸 profile、純 feedback、typed snapshot、metrics、per-axis state、雙軸 `position_controller.py`/coordinated-path slices，以及後續的 sequenced raw 0x35 telemetry ingest 已整合；`PlannedMotionRuntime` 對六個 path-state 欄位的動態相容轉送仍在，部分 caller/test 仍依賴私有欄位；窄 Protocol 遷移及 tick/readback contract 尚待完成。0x35 motion rows 仍是 telemetry，不取代 0x31 endpoint/settle feedback。
 - **Gate 3：進行中。** camera host adapter 已抽離；`ApiState`、motor/position services 和 HTTP route/facade decomposition 尚未完成。
-- **Gate 4：進行中。** append-only archive writer 已整合但尚無 production study consumer、未接 workflow；新 Phase 1 study coordinator/session API/CLI、rate qualification、`T_ref` search 尚未實作，舊 duration study 與 speed-ladder hardware routes/runners 尚未退役。TODO/02 的 operator `T_ref` path contract 不等於研究 session workflow。
+- **Gate 4：進行中。** append-only archive writer 和純 Phase 1 policy helpers 已有 source／offline tests，但兩者都尚無 production study consumer、未接 workflow。每個 rate tier 要求三次 trial 個別都通過；二分只接受完整 evidence 下的 tracking／endpoint／settle 運動品質失敗，並以 `MotionAxis.PAN/TILT` 明確標示軸別。這些 frozen policy 函式沒有 coordinator/session API/CLI 呼叫；因此端到端 rate qualification、`T_ref` search 與資料封存 workflow 仍未實作，舊 duration study 與 speed-ladder hardware routes/runners 尚未退役。TODO/02 的 operator `T_ref` path contract 不等於研究 session workflow。
 - **Gate 5：未完成。** 舊 facade 清除、caller/RPC/route 遷移和 import-direction checks 尚未完成；responsibility/import guard 也尚未建立。行數回歸檢視以責任異常為提示，不以 500 LOC 硬性判定。
-- **其他 TODO 未完成**：TODO/01 live polling/auto-return 接線與量測、TODO/03 deploy/runtime readback；TODO/04 依序刻意排在 Phase 1 之後。六份主要計畫目前都仍在 TODO。
-- **整合驗證（HEAD `4bcee67`）**：全 repo `uv run pytest -q` 1027 passed、4 個 socket `ResourceWarning`；Ruff 與 `git diff --check` 通過。全套結果包含保留的 staged release-v2 changes。Approved control-runtime deployer engine SHA-256 `0cb1e0437e31aa2bbc0a4ac7ddf9fc60b641a9f15aedbaab69cb7f4976c89687` 僅為 source/release-closure 證據，不是部署或運行 readback。
+- **其他 TODO 未完成**：TODO/01 的 polling／auto-return 軟體接線已存在於唯一 monolithic owner；Lyra 實際 receive rate、freshness、漏讀與 TX 互擾量測仍未做。TODO/03 deploy/runtime readback 未做；TODO/04 依序刻意排在 Phase 1 之後。六份主要計畫目前都仍在 TODO。
+- **歷史全套驗證（snapshot HEAD `4bcee67`；不含後續 `e45c69b`／`d6c9732` telemetry 與本分支 policy slice）**：當時全 repo `uv run pytest -q` 為 1027 passed、4 個 socket `ResourceWarning`；Ruff 與 `git diff --check` 通過。全套測試包含保留的 staged release-v2 changes。Approved control-runtime deployer engine SHA-256 `0cb1e0437e31aa2bbc0a4ac7ddf9fc60b641a9f15aedbaab69cb7f4976c89687` 僅為 source/release-closure 證據，不是部署或運行 readback。
 - **行數快照（HEAD `4bcee67`，只供責任審視）**：`motion_runtime.py` 1,397 行、`axis_position_state.py` 481 行、`position_controller.py` 475 行、`coordinated_path_planning.py` 182 行、`gimbal_camera_host.py` 170 行、`gimbal_control_api.py` 5,774 行、`phase1_study_archive.py` 428 行。這些數字不構成模組通過／失敗；後續 review 依主要變更理由、狀態 owner、呼叫者與測試邊界，判斷是否還有可獨立抽離的責任。特別是 archive writer 尚無 production consumer，不能因為封存元件已抽出就假定整個 workflow 邊界健康。
 - **Live state：未查／未部署。** 本快照只根據 Git source、offline tests 和 release artifact closure；沒有新的 Lyra process/version readback、CAN/Encoder live readback 或 Phase 1 motor experiment。
 
@@ -267,7 +267,7 @@ Append-only study storage / manifest / offline report
 3. 每軸時序合格條件：成功 F5 write 的平均實際 rate ≥設定 rate 的 90%；moving-sample write interval p95 ≤1.5 個目標週期；late interval 比率 ≤1%。三項都需通過。量測窗由第一筆 moving write 至最後一筆 moving write；hold 和 endpoint wait 不列入分母，但仍保存 trace。CAN TX 不代表馬達已跟上。
 4. 運動合格條件：無 F5 write error；runtime 到達 `settled`；最後 3 筆不同 CAN read cycle、非 stale Encoder sample 的位置誤差均 ≤0.35°、驅動器回讀速度絕對值均 ≤0.25°/s、feedback age ≤0.5 s，且三筆跨越至少 0.2 秒。runtime 的 0.20° tracking diagnostic 仍原樣記錄，但不作本研究通過線；0.35° 是既有 study endpoint deadband，避免把 Encoder 低速死區當成規劃失敗。
 5. 動態跟隨合格：每一有移動的軸，運動中實際 Encoder samples 的最大絕對 tracking error ≤`max(0.35°, 0.10 × 該軸本 session 最大絕對目標偏移)`；零位移軸不套用此門檻。回讀未涵蓋足夠運動區間時標為 `insufficient_feedback`，不能判通過。此指標不代表量到高頻機械振動。
-6. 對每個 100/200/500 Hz target，運動品質證據須有每軸有效 Encoder rate ≥該 target 的 80%，Encoder sample age p95 ≤2 個 target period，且無超過 3 個 target period 的連續資料缺口。否則該組標為 `insufficient_feedback`，session 終止、不再升頻或進 T_ref 搜尋；保留已完成 F5 TX 診斷和 partial manifest。TODO/01 必須先有可量測並通過此條件的 receive path；本重構只抽 source-neutral port，不實作 auto-return。
+6. 對每個 100/200/500 Hz target，運動品質證據須有每軸有效 Encoder rate ≥該 target 的 80%，Encoder sample age p95 ≤2 個 target period，且無超過 3 個 target period 的連續資料缺口。否則該組標為 `insufficient_feedback`，session 終止、不再升頻或進 T_ref 搜尋；保留已完成 F5 TX 診斷和 partial manifest。TODO/01 的 polling／auto-return 軟體 receive path 已接入唯一 monolithic owner，TODO/01 仍須在 Lyra 實測並確認它能量測、通過此條件；本重構不能另建或接管 CAN owner。
 7. Rate qualification 後固定通過率、reference 和路徑；把該 rate 的 `T_ref_start` qualification 結果作為第一個已驗證候選，再每次乘 0.8，最多共 10 個候選。若下一個候選低於 `T_ref_sample_floor(selected_rate)`，停止，不送命令。遇首個實際運動不合格候選，在最近通過與該實際失敗值間二分，最多 4 次，或差距 ≤最近通過值的 10% 時停止。AxisLimits 超限不是失敗；實際跟隨、終點或安全條件失敗才是失敗邊界。
 8. 最快通過候選額外連跑 3 次；三次都通過時序、動態跟隨、終點和受控釋放，才標為 `fastest_reproducible_t_ref`。任一次失敗就退回上一個通過候選；沒有上一個候選則 session 不產生成功設定。
 
@@ -315,7 +315,7 @@ Append-only study storage / manifest / offline report
 - 不移植 speed-ladder 的整套程式；理由是它解的是舊 cap 階梯問題，且正式 split surface 未暴露此功能。
 - duration-study 的候選絕對時間策略退役，重新以 `T_ref` 定義 Phase 1；理由是舊 API 直接暴露的時間語意不等於使用者選定的正規化路徑尺度。
 - CAN owner 保持唯一且仍由目前支援發布的 legacy monolith 擁有；面板／研究 runner 不新增 CAN 存取。理由是 split core 雖有 source，release 文件仍不允許透過正式 adapter 部署或切換 owner。
-- position runtime 只消費帶來源和時間戳的 feedback sample，不自行選 polling/auto-return；理由是目前 EncoderFeedback 基礎設施尚未接入，且控制 tick 不應綁死某種 transport。
+- position runtime 只消費帶來源和時間戳的 feedback sample，不自行選 polling/auto-return；雖然唯一 monolithic owner 已接收並記錄 raw 0x35 telemetry，它未與 0x31 參考對齊，不能升格成 position runtime 的位置／settle feedback。控制 tick 也不應綁死某種 transport。
 - session reader、archive reader 不與硬體 runner 綁在一起；理由是研究政策可以退役，已產生資料的可讀性應獨立處理。
 
 ## 第二輪核實：已解開的未知
@@ -347,7 +347,7 @@ Append-only study storage / manifest / offline report
 2. **命令與觀測是兩條時間線。** `PlannedMotionRuntime.step()` 產生 setpoint，legacy API loop 負責送 F5；運動期間避免同步 readback 阻塞 command tick；feedback／settle 階段另有 0x31 Encoder 和 0x32 driver-speed readback。Feedback port 需帶 sample source、monotonic receive time、raw counts／decoded position、freshness 與 sequence；「設定 500 Hz」不等於 Encoder 500 Hz 或閉迴路已追上。
 3. **研究 runner 收尾包含狀態轉移，不只是檔案清理。** speed ladder 在失敗／取消時要停路徑、確認停止與速度，再決定是否釋放 torque；未確認 stop 時保留 owner lockout。duration study 也負責 axis prepare/release、終點等待、trace 和 finalize。抽取時建立有型別的 motion lease/stop result，並測試「停止狀態不明 → 不解除 torque、不開始下一組」；不可在 runner、API、service 各複製一套 policy。
 4. **API restart 會觸發控制語意。** `_safe_stop_on_start()` 可能清 speed lease，並在 GPIO17 已開時送 stop/disable。部署不是中性的 reload；預檢需確認 legacy owner、GPIO17 實際讀回低、無 active motion/lease/capture，再透過受支援 adapter 維持同一 owner 並讀回 process identity。這是未來實作／發布閘，不代表現在授權部署。
-5. **回授元件目前沒有生產接線。** `can_rx_dispatcher.py`／`encoder_feedback.py` 有 polling/auto-return 元件，現行 loop 尚未消費；拆分先定來源中立 port，TODO/01 再獨立決定 transport、回傳率和命令／讀回交錯。不得在重構暗中啟動第二個 CAN 接收者。
+5. **raw Encoder telemetry 不等於 runtime position feedback。** `can_rx_dispatcher.py`／`encoder_feedback.py` 的 polling／auto-return 已由 `e45c69b`／`d6c9732` 接入唯一 monolithic owner，raw 0x35 樣本可用於 rate、freshness 和速度觀察；它與 0x31 零點座標未對齊，因此 position／endpoint／settle 仍使用原有 0x31／0x32 readback。TODO/01 尚待 Lyra 實測回傳率、freshness、漏讀和命令／讀回交錯影響。不得在重構暗中啟動第二個 CAN 接收者。
 6. **歷史報表只能重算，不能改寫來源。** 舊 duration manifest 可算 `derived_scale_equivalent`，不能恢復原始 `T_ref` 輸入。`experiments/` 是忽略的原始證據；本重構不得刪除、搬移或覆寫 session。新 schema 用 append-only samples 和 checksum，部分失敗 session 也要寫出可辨認結果的 manifest。
 
 主要程式定位（檔案變動後應重新確認行號）：`motion.py` 的單軸／協調 planner 約從 203／542 行起；`motion_runtime.py` 類別從 321 行起，step 約 1010、feedback 約 1189、trace 約 1597、snapshot 約 1871；speed ladder 類別從 164 行起，session runner 約 1,332–1,933、preflight/canary/cap screens 約 1,934–2,515、trace/group 約 2,750–3,355、metrics/archive 約 3,642–4,506、stop/finalize 約 4,507 行後；duration study 類別從 126 行起，session run 約 460–695、prepare/release 約 867–956、endpoint/traces/acceptance 約 957–1,257、finalize 約 1,261 行起；`ApiState` 從 479 行起，控制 loop 約 1820，`_safe_stop_on_start` 約 3163，HTTP Handler 約 4552 行起。大檔行數來自多個狀態機、協定橋接和歷史研究規則累積；行數不等於演算法含金量，也不能未分類就全判為垃圾。
@@ -358,7 +358,7 @@ Append-only study storage / manifest / offline report
 
 ### 本輪進度補記：成果、未完成、偏離與決策
 
-- **成果**：截至 `4bcee67`，position command metrics、單軸 position state、雙軸 coordinated-path lifecycle、camera host adapter、唯讀 Encoder archive report 與 Phase 1 append-only archive writer 都已有 source slices；驗證和責任邊界記於各 Gate 子項。
+- **成果**：`4bcee67` 的基底已有 position command metrics、單軸 position state、雙軸 coordinated-path lifecycle、camera host adapter、唯讀 Encoder archive report 與 Phase 1 append-only archive writer source slices；其後 `e45c69b`／`d6c9732` 接入 sequenced raw 0x35 telemetry；本分支另加入純 Phase 1 policy helpers。各切片的驗證和責任邊界記於上方 Gate 子項。
 - **未完成**：六份主要 TODO 都不能因此搬到 DONE。Phase 1 coordinator/API/rate qualification/`T_ref` search 和舊 runner 退役、Gate 3 的 `ApiState`/services/HTTP split、Gate 5 responsibility/import guard、TODO/01 live polling/auto-return、TODO/03 deploy/runtime readback 都未完成。TODO/04 依序等 Phase 1。
 - **Deviation 與決策**：`axis_position_state.py` 為 481 行，`position_controller.py` 為 475 行；將大小記為後續 architecture review 的提示，先檢查 ownership 與可分離責任，不為達到 200/300/500 行數而機械切檔。新模組是否健康，以責任和依賴是否單一、狀態是否有唯一 owner、測試是否能獨立保護行為為準。
 - **Decision**：以已測 source/test/release closure 作為「程式切片整合」證據；deployment、live owner/version、CAN/Encoder 讀回與硬體結果分開驗證。這些切片都沒有部署或 fresh runtime/hardware readback，不能宣稱 live 完成。
