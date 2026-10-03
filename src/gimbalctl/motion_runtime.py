@@ -25,13 +25,6 @@ from .motion import (
     MotionMode,
     MotionReference,
 )
-from .motion_trace import (
-    EncoderFeedbackTrace,
-    PositionSendTrace,
-    SpeedReadbackTrace,
-    distribution,
-    samples_after,
-)
 from .motion_axis_profiles import (
     EXPERIMENT_F5_SPEED_COMMAND_SCALE as EXPERIMENT_F5_SPEED_COMMAND_SCALE,
     F5_SPEED_PARAMETER_BASE_SUBDIVISION,
@@ -43,6 +36,14 @@ from .motion_axis_profiles import (
     _optional_angle_from_environment as _optional_angle_from_mapping,
     _positive_limit_from_environment as _positive_limit_from_mapping,
     build_motion_axis_profiles,
+)
+from .motion_snapshot import MotionAxisSnapshotV1, MotionStatusSnapshotV1
+from .motion_trace import (
+    EncoderFeedbackTrace,
+    PositionSendTrace,
+    SpeedReadbackTrace,
+    distribution,
+    samples_after,
 )
 from .position_feedback import (
     F6_RPM_TO_COORDINATE_DIRECTION as F6_RPM_TO_COORDINATE_DIRECTION,
@@ -1890,7 +1891,7 @@ class PlannedMotionRuntime:
         with self._lock:
             return self._axes[node_id].state
 
-    def snapshot(self, *, now: float | None = None) -> dict[str, Any]:
+    def snapshot(self, *, now: float | None = None) -> MotionStatusSnapshotV1:
         now = time.monotonic() if now is None else now
         if not math.isfinite(now):
             raise ValueError("motion time must be finite monotonic time")
@@ -1940,7 +1941,7 @@ class PlannedMotionRuntime:
             "axes": axes,
         }
 
-    def _snapshot_axis(self, state: _AxisMotionState, now: float) -> dict[str, Any]:
+    def _snapshot_axis(self, state: _AxisMotionState, now: float) -> MotionAxisSnapshotV1:
         reference = state.last_reference
         rate, intervals_ms = state.position_trace.update_metrics(now)
         return {

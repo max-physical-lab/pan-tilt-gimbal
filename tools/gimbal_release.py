@@ -41,7 +41,7 @@ APPROVED_CAMERA_STREAM_ENGINE_SHA256 = "fc82af9b31caf07a2b6fab984eb0fe890c828784
 CONTROL_RUNTIME_DEPLOYER = "deploy/deploy-gimbal-control-runtime-release.sh"
 APPROVED_CONTROL_RUNTIME_DEPLOYER_SHA256 = "54f0ef9e665c717163405b1039d454c9af60901badb80cb45a4ab10f93c52e10"
 CONTROL_RUNTIME_ENGINE = "tools/gimbal_control_runtime_deploy.py"
-APPROVED_CONTROL_RUNTIME_ENGINE_SHA256 = "8bf8b143fb456f4c873ae051e5b04259bab1e393cbfa469a4bddeba4b58d6d61"
+APPROVED_CONTROL_RUNTIME_ENGINE_SHA256 = "6e0ee6d1397e24aa697ba83ed3ba7fb5be3d33bec7941063ad0934c20715f8ff"
 CONTROL_RUNTIME_ARTIFACTS = (
     "src/gimbalctl/__init__.py",
     "src/gimbalctl/axis_calibration.py",
@@ -63,6 +63,7 @@ CONTROL_RUNTIME_ARTIFACTS = (
     "src/gimbalctl/motion_axis_profiles.py",
     "src/gimbalctl/position_feedback.py",
     "src/gimbalctl/position_coordinates.py",
+    "src/gimbalctl/motion_snapshot.py",
     "src/gimbalctl/motion_trace.py",
     "src/gimbalctl/coordinated_retarget.py",
     "src/gimbalctl/operator_motion_path.py",
@@ -773,6 +774,7 @@ CONTROL_RUNTIME_PATHS = {
     "src/gimbalctl/motion_axis_profiles.py",
     "src/gimbalctl/position_feedback.py",
     "src/gimbalctl/position_coordinates.py",
+    "src/gimbalctl/motion_snapshot.py",
     "src/gimbalctl/motion_trace.py",
     "src/gimbalctl/coordinated_retarget.py",
     "src/gimbalctl/operator_motion_path.py",

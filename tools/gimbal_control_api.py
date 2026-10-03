@@ -122,6 +122,7 @@ CONTROL_RUNTIME_ARTIFACT_PATHS = (
     ROOT / "src" / "gimbalctl" / "motion_axis_profiles.py",
     ROOT / "src" / "gimbalctl" / "position_feedback.py",
     ROOT / "src" / "gimbalctl" / "position_coordinates.py",
+    ROOT / "src" / "gimbalctl" / "motion_snapshot.py",
     ROOT / "src" / "gimbalctl" / "motion_trace.py",
     ROOT / "src" / "gimbalctl" / "coordinated_retarget.py",
     ROOT / "src" / "gimbalctl" / "operator_motion_path.py",

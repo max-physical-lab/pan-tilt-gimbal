@@ -95,3 +95,5 @@ SERVO42D / Pi GPIO / sensors
 ## Revision note
 
 2026-10-03：依目前 source 與 release policy 區分 legacy monolith 可發布的唯一 CAN owner，和已有部分 source contract、但尚不支援部署的 split core/facade/RPC；另明確記錄 Phase 2 position stream 尚未實作，且單軸 `MotionIntent` 不是該介面。
+
+2026-10-03：新增 `motion_snapshot.py`，為既有普通 motion status dict 加上 V1 `TypedDict` 契約；runtime 原地建構、JSON 欄位和值不變，變更僅通過離線測試，尚未部署或實機驗證。

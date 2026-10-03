@@ -1391,9 +1391,10 @@ def test_status_snapshot_exposes_owner_epoch_and_clock(monkeypatch) -> None:
     api.experiment_runtime = SimpleNamespace(snapshot=lambda: {})
     api.motion_speed_ladder_runtime = SimpleNamespace(snapshot=lambda: {})
     api.motion_duration_study_runtime = SimpleNamespace(snapshot=lambda: {})
+    expected_motion_snapshot = PlannedMotionRuntime().snapshot()
     api.motion_runtime = SimpleNamespace(
         has_active_motion=lambda: False,
-        snapshot=lambda: {},
+        snapshot=lambda: expected_motion_snapshot,
     )
     api._encoder_feedback_payload = lambda: {}
     api.runtime_identity = {"process_instance_id": TEST_CONTROL_OWNER_ID}
@@ -1404,6 +1405,7 @@ def test_status_snapshot_exposes_owner_epoch_and_clock(monkeypatch) -> None:
     assert snapshot["control_owner_instance_id"] == TEST_CONTROL_OWNER_ID
     assert isinstance(snapshot["control_owner_time_unix_ms"], int)
     assert snapshot["control_owner_time_unix_ms"] > 0
+    assert snapshot["motion_control"] == expected_motion_snapshot
 
     api.status_snapshot = lambda: dict(snapshot)
     monkeypatch.setattr(control_api_module, "camera_status", lambda: {})
@@ -1413,6 +1415,9 @@ def test_status_snapshot_exposes_owner_epoch_and_clock(monkeypatch) -> None:
             payload = json.load(response)
         assert payload["gimbal"]["control_owner_instance_id"] == TEST_CONTROL_OWNER_ID
         assert payload["gimbal"]["control_owner_time_unix_ms"] == snapshot["control_owner_time_unix_ms"]
+        assert payload["gimbal"]["motion_control"] == expected_motion_snapshot
+        assert tuple(payload["gimbal"]["motion_control"]) == tuple(expected_motion_snapshot)
+        assert "schema_version" not in payload["gimbal"]["motion_control"]
     finally:
         server.shutdown()
         server.server_close()
