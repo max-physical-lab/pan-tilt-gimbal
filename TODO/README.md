@@ -15,7 +15,7 @@ Phase 0 的角速度模式要保留為獨立模式。Phase 1 的姿態模式是�
 
 ## 工作順序與依賴
 
-0. **已完成：清理 worktree 與分支**：[00 — Git 工作樹與分支清理](00-worktree-and-branch-cleanup.md)。主線功能已分組整合；舊研究 checkout 已移出 active worktree，過時方向與保留項目的處置見清理紀錄。
+0. **已完成：清理 worktree 與分支**：[完成紀錄](DONE/00-worktree-and-branch-cleanup.md)。清理範圍、處置及限制記錄在已完成計畫中。
 0a. **先定模組邊界並拆解已知 god files**：[05 — 軟體架構與檔案責任](05-software-architecture-and-file-scope.md)。先盤點依賴及測試，再逐個抽離此次工作會碰到的職責；不在大 runtime 裡繼續加功能，也不做無關的全 repo 大重寫。
 1. **固定研究方法與重置歷史 session 資料**：先確認研究資料實際根目錄和涵蓋範圍，再依既有使用者決定一次清除舊 session 原始資料；保留程式、研究方法、工具和設定，留下清理時間／範圍紀錄。執行前仍要檢查實際檔案清單，不能把 `experiments/` 下所有非 session 資料一起刪除。
 2. **Encoder/CAN 收發基礎設施**：保留單一 CAN owner，建立獨立接收與位置發送排程；先驗證 polling，再驗證 SERVO42D auto-return。先做到資料新鮮、收發可觀測和不互相阻塞，才用高刷新率數據判斷控制品質。
@@ -27,12 +27,15 @@ Phase 0 的角速度模式要保留為獨立模式。Phase 1 的姿態模式是�
 
 ## 計畫文件
 
-- [00 — Git 工作樹與分支清理](00-worktree-and-branch-cleanup.md)
 - [05 — 軟體架構與檔案責任](05-software-architecture-and-file-scope.md)
 - [01 — Encoder 回授、Polling 與 Auto-return](01-encoder-feedback-and-auto-return.md)
 - [02 — `T_ref` 姿態路徑規劃與 Phase 1 研究](02-tref-motion-planning-and-phase1.md)
 - [03 — 分頁式操作面板與控制模式](03-panel-layout-and-control-modes.md)
 - [04 — Phase 2 位置串流與 Phase 3 輸入來源](04-phase2-streaming-and-phase3-inputs.md)
+
+## 已完成計畫
+
+- [完成計畫索引與驗收依據](DONE/README.md)
 
 ## 完成／回報規則
 
