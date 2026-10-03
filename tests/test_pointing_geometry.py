@@ -4,7 +4,8 @@ import math
 
 import pytest
 
-from gimbalctl.motion import AxisLimits, CoordinatedWaypointPlanner
+from gimbalctl.coordinated_planner import CoordinatedWaypointPlanner
+from gimbalctl.motion_types import AxisLimits
 from gimbalctl.pointing_geometry import (
     PanTiltPointing,
     great_circle_distance_radians,

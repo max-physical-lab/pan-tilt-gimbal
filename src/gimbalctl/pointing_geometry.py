@@ -24,7 +24,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from numbers import Real
 
-from .motion import CoordinatedWaypointPlanner
+from .coordinated_planner import CoordinatedWaypointPlanner
 
 
 @dataclass(frozen=True, slots=True)
