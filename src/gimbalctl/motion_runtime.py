@@ -16,11 +16,6 @@ import time
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from .axis_calibration import (
-    PAN_GEAR_REDUCTION_RATIO,
-    TILT_GEAR_REDUCTION_RATIO,
-)
-from .gimbal_can import DEFAULT_ENCODER_COUNTS_PER_REVOLUTION
 from .coordinated_retarget import CoordinatedRetargetPlanner
 from .motion import (
     AxisLimits,
@@ -37,13 +32,17 @@ from .motion_trace import (
     distribution,
     samples_after,
 )
-from .position_coordinates import (
-    f5_count_delta_to_platform_degrees,
-    f5_coordinate_to_platform_degrees,
-    f5_relative_platform_degree_range,
-    is_f5_coordinate_representable,
-    platform_degrees_to_f5_coordinate,
-    position_counts_per_platform_degree,
+from .motion_axis_profiles import (
+    EXPERIMENT_F5_SPEED_COMMAND_SCALE as EXPERIMENT_F5_SPEED_COMMAND_SCALE,
+    F5_SPEED_PARAMETER_BASE_SUBDIVISION,
+    MAX_CONFIGURABLE_POSITION_SPEED_DPS,
+    PAN_F5_SPEED_COMMAND_SCALE as PAN_F5_SPEED_COMMAND_SCALE,
+    TILT_F5_SPEED_COMMAND_SCALE as TILT_F5_SPEED_COMMAND_SCALE,
+    MotionAxisProfile,
+    _f5_speed_limit_rpm,
+    _optional_angle_from_environment as _optional_angle_from_mapping,
+    _positive_limit_from_environment as _positive_limit_from_mapping,
+    build_motion_axis_profiles,
 )
 
 
@@ -77,16 +76,6 @@ POSITION_KEEPALIVE_SECONDS = 0.5
 # reference. Trajectory acceleration and jerk remain governed by AxisLimits.
 POSITION_F5_ACCELERATION = 255
 POSITION_F5_HOLD_ACCELERATION = 2
-MAX_CONFIGURABLE_POSITION_SPEED_DPS = 960.0
-F5_SPEED_PARAMETER_BASE_SUBDIVISION = 16
-# On this gimbal, an F5 limit at the nominal RPM can read back one RPM high
-# under motion (observed 15 commanded -> 16 read back). Bias the integer F5
-# field down by one representable step; live 0x32 readback remains authoritative.
-# Keep ordinary panel motion one representable F5 step below the nominal cap;
-# the speed-ladder experiment opts into an exact F5 scale and verifies readback.
-PAN_F5_SPEED_COMMAND_SCALE = 0.97
-TILT_F5_SPEED_COMMAND_SCALE = 0.97
-EXPERIMENT_F5_SPEED_COMMAND_SCALE = 1.0
 POSITION_STOP_SPEED_EPSILON_DPS = 0.05
 POSITION_SETTLE_VELOCITY_EPSILON_DPS = 0.01
 POSITION_SETTLE_ACCELERATION_EPSILON_DPS2 = 0.05
@@ -110,189 +99,30 @@ MIN_REQUESTED_PATH_SAMPLES_PER_SEGMENT = 5
 F6_RPM_TO_COORDINATE_DIRECTION = -1
 
 
-def _f5_speed_limit_rpm(
-    max_velocity_dps: float,
-    gear_reduction_ratio: float,
-    *,
-    motor_subdivision: int = F5_SPEED_PARAMETER_BASE_SUBDIVISION,
-    speed_command_scale: float = 1.0,
-) -> int:
-    """Convert platform degrees/second to a safe integer F5 speed field.
-
-    SERVO42D calibrates its speed field to real motor RPM at 16 subdivisions.
-    Other subdivisions scale actual RPM as ``field * 16 / subdivision``.
-    Apply the axis-specific empirical command scale before flooring. The
-    research runner separately checks measured drive speed because the F5
-    field is not a substitute for live hardware verification. Reject caps
-    below one representable field instead of silently exceeding the cap.
-    """
-
-    if (
-        isinstance(motor_subdivision, bool)
-        or not isinstance(motor_subdivision, int)
-        or not 1 <= motor_subdivision <= 256
-    ):
-        raise ValueError("motor_subdivision must be an integer from 1 to 256")
-    if (
-        isinstance(speed_command_scale, bool)
-        or not isinstance(speed_command_scale, (int, float))
-        or not math.isfinite(float(speed_command_scale))
-        or not 0.0 < float(speed_command_scale) <= 1.0
-    ):
-        raise ValueError("speed_command_scale must be finite and in (0, 1]")
-    command_value = (
-        max_velocity_dps
-        * gear_reduction_ratio
-        * motor_subdivision
-        / (6.0 * F5_SPEED_PARAMETER_BASE_SUBDIVISION)
-        * float(speed_command_scale)
-    )
-    limit = math.floor(command_value + 1e-9)
-    if limit < 1:
-        raise ValueError("velocity cap is below the minimum safe F5 speed-field resolution")
-    return limit
-
-
-@dataclass(frozen=True)
-class MotionAxisProfile:
-    node_id: int
-    name: str
-    gear_reduction_ratio: float
-    limits: AxisLimits
-    f5_speed_command_scale: float = 1.0
-
-    @property
-    def position_counts_per_platform_degree(self) -> float:
-        return position_counts_per_platform_degree(
-            DEFAULT_ENCODER_COUNTS_PER_REVOLUTION,
-            self.gear_reduction_ratio,
-        )
-
-    @property
-    def position_speed_limit_rpm(self) -> int:
-        return _f5_speed_limit_rpm(
-            self.limits.max_velocity_dps,
-            self.gear_reduction_ratio,
-            speed_command_scale=self.f5_speed_command_scale,
-        )
-
-    def target_coordinate(self, reference_counts: int, position_deg: float) -> int:
-        return platform_degrees_to_f5_coordinate(
-            reference_counts,
-            position_deg,
-            encoder_counts_per_revolution=DEFAULT_ENCODER_COUNTS_PER_REVOLUTION,
-            gear_reduction_ratio=self.gear_reduction_ratio,
-        )
-
-    def count_delta_degrees(self, count_delta: int) -> float:
-        return f5_count_delta_to_platform_degrees(
-            count_delta,
-            encoder_counts_per_revolution=DEFAULT_ENCODER_COUNTS_PER_REVOLUTION,
-            gear_reduction_ratio=self.gear_reduction_ratio,
-        )
-
-    def coordinate_degrees(self, coordinate_counts: int, reference_counts: int) -> float:
-        return f5_coordinate_to_platform_degrees(
-            coordinate_counts,
-            reference_counts,
-            encoder_counts_per_revolution=DEFAULT_ENCODER_COUNTS_PER_REVOLUTION,
-            gear_reduction_ratio=self.gear_reduction_ratio,
-        )
-
-    @staticmethod
-    def coordinate_is_representable(coordinate_counts: int) -> bool:
-        return is_f5_coordinate_representable(coordinate_counts)
-
-    def representable_relative_degree_range(
-        self,
-        reference_counts: int,
-    ) -> tuple[float, float] | None:
-        return f5_relative_platform_degree_range(
-            reference_counts,
-            encoder_counts_per_revolution=DEFAULT_ENCODER_COUNTS_PER_REVOLUTION,
-            gear_reduction_ratio=self.gear_reduction_ratio,
-        )
-
-
 def _positive_limit_from_environment(
     name: str,
     default: float,
     *,
     maximum: float | None = None,
 ) -> float:
-    raw = os.environ.get(name)
-    if raw is None:
-        return default
-    try:
-        value = float(raw)
-    except ValueError as exc:
-        raise ValueError(f"{name} must be a finite positive number") from exc
-    if not math.isfinite(value) or value <= 0:
-        raise ValueError(f"{name} must be a finite positive number")
-    if maximum is not None and value > maximum:
-        raise ValueError(f"{name} must not exceed {maximum:g}")
-    return value
+    """Compatibility wrapper using this process' environment."""
+
+    return _positive_limit_from_mapping(os.environ, name, default, maximum=maximum)
 
 
 def _optional_angle_from_environment(name: str) -> float | None:
-    raw = os.environ.get(name)
-    if raw is None:
-        return None
-    try:
-        value = float(raw)
-    except ValueError as exc:
-        raise ValueError(f"{name} must be a finite number") from exc
-    if not math.isfinite(value):
-        raise ValueError(f"{name} must be a finite number")
-    return value
+    """Compatibility wrapper using this process' environment."""
+
+    return _optional_angle_from_mapping(os.environ, name)
 
 
-MOTION_AXIS_PROFILES = {
-    1: MotionAxisProfile(
-        node_id=1,
-        name="Pan / 水平",
-        gear_reduction_ratio=PAN_GEAR_REDUCTION_RATIO,
-        f5_speed_command_scale=PAN_F5_SPEED_COMMAND_SCALE,
-        limits=AxisLimits(
-            max_velocity_dps=_positive_limit_from_environment(
-                "GIMBAL_PAN_MAX_VELOCITY_DPS",
-                15.0,
-                maximum=MAX_CONFIGURABLE_POSITION_SPEED_DPS,
-            ),
-            max_acceleration_dps2=_positive_limit_from_environment(
-                "GIMBAL_PAN_MAX_ACCELERATION_DPS2", 20.0
-            ),
-            max_jerk_dps3=_positive_limit_from_environment("GIMBAL_PAN_MAX_JERK_DPS3", 80.0),
-            minimum_angle_deg=_optional_angle_from_environment("GIMBAL_PAN_MINIMUM_ANGLE_DEG")
-            if "GIMBAL_PAN_MINIMUM_ANGLE_DEG" in os.environ
-            else -90.0,
-            maximum_angle_deg=_optional_angle_from_environment("GIMBAL_PAN_MAXIMUM_ANGLE_DEG")
-            if "GIMBAL_PAN_MAXIMUM_ANGLE_DEG" in os.environ
-            else 90.0,
-        ),
-    ),
-    2: MotionAxisProfile(
-        node_id=2,
-        name="Tilt / 垂直",
-        gear_reduction_ratio=TILT_GEAR_REDUCTION_RATIO,
-        f5_speed_command_scale=TILT_F5_SPEED_COMMAND_SCALE,
-        limits=AxisLimits(
-            max_velocity_dps=_positive_limit_from_environment(
-                "GIMBAL_TILT_MAX_VELOCITY_DPS",
-                15.0,
-                maximum=MAX_CONFIGURABLE_POSITION_SPEED_DPS,
-            ),
-            max_acceleration_dps2=_positive_limit_from_environment(
-                "GIMBAL_TILT_MAX_ACCELERATION_DPS2", 20.0
-            ),
-            max_jerk_dps3=_positive_limit_from_environment("GIMBAL_TILT_MAX_JERK_DPS3", 80.0),
-            # Tilt has no mechanical home or turn limit. Its position range is
-            # derived at reference capture from the signed 24-bit F5 counter.
-            minimum_angle_deg=_optional_angle_from_environment("GIMBAL_TILT_MINIMUM_ANGLE_DEG"),
-            maximum_angle_deg=_optional_angle_from_environment("GIMBAL_TILT_MAXIMUM_ANGLE_DEG"),
-        ),
-    ),
-}
+def _build_default_motion_axis_profiles() -> Mapping[int, MotionAxisProfile]:
+    """Retain the historical import-time environment configuration."""
+
+    return build_motion_axis_profiles(os.environ)
+
+
+MOTION_AXIS_PROFILES = _build_default_motion_axis_profiles()
 
 
 @dataclass(frozen=True)
