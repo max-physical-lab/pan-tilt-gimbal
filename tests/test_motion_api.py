@@ -1797,6 +1797,64 @@ def test_shutdown_retries_unconfirmed_auto_return_cleanup(monkeypatch) -> None:
     assert state.close_attempts == 3
 
 
+def test_shutdown_retry_window_starts_after_slow_initial_cleanup(monkeypatch) -> None:
+    now = [0.0]
+
+    class SlowRetryState:
+        def __init__(self) -> None:
+            self.close_attempts = 0
+
+        def close(self) -> None:
+            self.close_attempts += 1
+            if self.close_attempts == 1:
+                # Model the runtime/worker shutdown that precedes owner cleanup.
+                now[0] += 10.0
+                raise AutoReturnCleanupError("first owner disable ACK timed out")
+            if self.close_attempts == 2:
+                raise AutoReturnCleanupError("transient second disable failure")
+
+    state = SlowRetryState()
+
+    def fake_sleep(seconds: float) -> None:
+        now[0] += seconds
+
+    monkeypatch.setattr(control_api_module.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(control_api_module.time, "sleep", fake_sleep)
+    control_api_module._close_state_with_auto_return_retry(
+        state, timeout=3.0, retry_interval=0.25
+    )
+
+    assert state.close_attempts == 3
+    assert now[0] >= 10.25
+
+
+def test_control_service_templates_allow_the_explicit_shutdown_wait_budget() -> None:
+    root = Path(__file__).parents[1]
+    units = (
+        root / "deploy" / "pan-tilt-gimbal-api.service",
+        root / "deploy" / "pan-tilt-gimbal-control.service",
+    )
+
+    def stop_timeout_seconds(path: Path) -> int:
+        values = [
+            line.partition("=")[2]
+            for line in path.read_text(encoding="utf-8").splitlines()
+            if line.startswith("TimeoutStopSec=")
+        ]
+        assert len(values) == 1
+        return int(values[0])
+
+    assert control_api_module.API_SHUTDOWN_EXPLICIT_WAIT_BUDGET_SECONDS == 70.5
+    assert all(stop_timeout_seconds(unit) == 90 for unit in units)
+    assert all(
+        stop_timeout_seconds(unit) > control_api_module.API_SHUTDOWN_EXPLICIT_WAIT_BUDGET_SECONDS
+        for unit in units
+    )
+    docs = (root / "docs" / "gimbal-can.md").read_text(encoding="utf-8")
+    assert "TimeoutStopSec=90" in docs
+    assert "不證明 Lyra 現在安裝或運行哪個 owner／unit" in docs
+
+
 def test_invalid_trace_query_returns_400_instead_of_service_unavailable() -> None:
     state = SimpleNamespace(motion_runtime=PlannedMotionRuntime())
     server, thread, base_url = _serve_api(state)

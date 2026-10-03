@@ -201,6 +201,15 @@ STATUS_REFRESH_INTERVAL = 0.8
 OFFLINE_AXIS_RETRY_INTERVAL = 5.0
 API_SHUTDOWN_AUTO_RETURN_RETRY_SECONDS = 3.0
 API_SHUTDOWN_AUTO_RETURN_RETRY_INTERVAL_SECONDS = 0.25
+API_SHUTDOWN_RUNTIME_CLOSE_TIMEOUT_SECONDS = 15.0
+API_SHUTDOWN_PLANNED_MOTION_SETTLE_TIMEOUT_SECONDS = 15.0
+API_SHUTDOWN_WORKER_JOIN_TIMEOUTS_SECONDS = (1.0, 2.5, 1.0, 1.0, 1.0, 1.0)
+API_SHUTDOWN_EXPLICIT_WAIT_BUDGET_SECONDS = (
+    3 * API_SHUTDOWN_RUNTIME_CLOSE_TIMEOUT_SECONDS
+    + API_SHUTDOWN_PLANNED_MOTION_SETTLE_TIMEOUT_SECONDS
+    + sum(API_SHUTDOWN_WORKER_JOIN_TIMEOUTS_SECONDS)
+    + API_SHUTDOWN_AUTO_RETURN_RETRY_SECONDS
+)
 OFFLINE_AXIS_PROBE_TIMEOUT = 0.1
 SYSTEM_HEALTH_REFRESH_INTERVAL = 5.0
 CAMERA_SERVICE = "pan-tilt-gimbal-camera.service"
@@ -3818,14 +3827,14 @@ class ApiState:
 
     def close(self) -> None:
         if not getattr(self, "_shutdown_workers_stopped", False):
-            self.motion_speed_ladder_runtime.close(timeout=15.0)
-            self.motion_duration_study_runtime.close(timeout=15.0)
-            self.experiment_runtime.close(timeout=15.0)
+            self.motion_speed_ladder_runtime.close(timeout=API_SHUTDOWN_RUNTIME_CLOSE_TIMEOUT_SECONDS)
+            self.motion_duration_study_runtime.close(timeout=API_SHUTDOWN_RUNTIME_CLOSE_TIMEOUT_SECONDS)
+            self.experiment_runtime.close(timeout=API_SHUTDOWN_RUNTIME_CLOSE_TIMEOUT_SECONDS)
             for node_id in AXES:
                 if self.motion_runtime.has_active_motion(node_id):
                     with self._position_setpoint_gate:
                         self.motion_runtime.request_stop(node_id)
-            settle_deadline = time.monotonic() + 15.0
+            settle_deadline = time.monotonic() + API_SHUTDOWN_PLANNED_MOTION_SETTLE_TIMEOUT_SECONDS
             while self.motion_runtime.has_active_motion() and time.monotonic() < settle_deadline:
                 time.sleep(0.01)
             if self.motion_runtime.has_active_motion():
@@ -3833,7 +3842,10 @@ class ApiState:
                     "planned_position_shutdown_stop_unconfirmed",
                     source="service_shutdown",
                     reason="planned_stop_did_not_reach_encoder_confirmed_settle_before_timeout",
-                    details={"timeout_seconds": 15.0, "motor_power_cut": False},
+                    details={
+                        "timeout_seconds": API_SHUTDOWN_PLANNED_MOTION_SETTLE_TIMEOUT_SECONDS,
+                        "motor_power_cut": False,
+                    },
                 )
             self._safety_stop.set()
             self._motor_power_stop.set()
@@ -3843,12 +3855,20 @@ class ApiState:
             self._status_stop.set()
             self._health_stop.set()
             self._status_wakeup.set()
-            self._safety_thread.join(timeout=1.0)
-            self._motor_power_thread.join(timeout=2.5)
-            self._motion_control_thread.join(timeout=1.0)
-            self._motion_trace_thread.join(timeout=1.0)
-            self._status_thread.join(timeout=1.0)
-            self._health_thread.join(timeout=1.0)
+            (
+                safety_join_timeout,
+                motor_power_join_timeout,
+                motion_control_join_timeout,
+                motion_trace_join_timeout,
+                status_join_timeout,
+                health_join_timeout,
+            ) = API_SHUTDOWN_WORKER_JOIN_TIMEOUTS_SECONDS
+            self._safety_thread.join(timeout=safety_join_timeout)
+            self._motor_power_thread.join(timeout=motor_power_join_timeout)
+            self._motion_control_thread.join(timeout=motion_control_join_timeout)
+            self._motion_trace_thread.join(timeout=motion_trace_join_timeout)
+            self._status_thread.join(timeout=status_join_timeout)
+            self._health_thread.join(timeout=health_join_timeout)
             self._shutdown_workers_stopped = True
         with self.io_lock:
             self._drop_bus()
@@ -5829,7 +5849,15 @@ def _close_state_with_auto_return_retry(
 ) -> None:
     """Retry acknowledged 0x01 disable while the legacy owner still has RX."""
 
-    deadline = time.monotonic() + timeout
+    # Runtime/worker shutdown is intentionally allowed to take longer than the
+    # CAN-owner retry window. Start that window only after the first full close
+    # reaches and fails the owner cleanup, leaving RX available for retries.
+    try:
+        state.close()
+        return
+    except AutoReturnCleanupError:
+        deadline = time.monotonic() + timeout
+
     while True:
         try:
             state.close()
