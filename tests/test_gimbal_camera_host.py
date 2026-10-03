@@ -89,12 +89,13 @@ def test_camera_start_readiness_failure_stops_service_and_preserves_error(
     monkeypatch.setattr(
         camera_host,
         "_wait_camera_stream_ready",
-        lambda: (_ for _ in ()).throw(camera_host.CameraHostError("stream not ready")),
+        lambda: (_ for _ in ()).throw(camera_host.GpioError("stream not ready")),
     )
 
-    with pytest.raises(camera_host.CameraHostError, match="stream not ready"):
+    with pytest.raises(camera_host.GpioError, match="stream not ready") as error:
         camera_host.set_camera_power(True, status_cache=cache)  # type: ignore[arg-type]
 
+    assert type(error.value).__name__ == "GpioError"
     assert commands == [
         ["/usr/bin/sudo", "-n", "/usr/bin/systemctl", "start", camera_host.CAMERA_SERVICE],
         ["/usr/bin/sudo", "-n", "/usr/bin/systemctl", "stop", camera_host.CAMERA_SERVICE],

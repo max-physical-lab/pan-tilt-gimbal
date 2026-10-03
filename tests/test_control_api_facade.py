@@ -554,6 +554,23 @@ def test_camera_power_uses_host_adapter_by_default(monkeypatch) -> None:
     assert client.calls == []
 
 
+def test_camera_power_error_keeps_legacy_gpio_error_name(monkeypatch) -> None:
+    client = FakeRpcClient()
+
+    def fail_camera_start(_enabled: bool) -> dict[str, object]:
+        raise facade_module.gimbal_camera_host.GpioError("camera service start failed")
+
+    monkeypatch.setattr(facade_module.gimbal_camera_host, "set_camera_power", fail_camera_start)
+    facade = facade_module.GimbalFacade(client, {})
+
+    reply = facade.post("/api/camera/power", {"enabled": True}, "camera-req-error", None)
+
+    assert reply.status == HTTPStatus.BAD_REQUEST
+    assert reply.body["error"] == "GpioError"
+    assert reply.body["message"] == "camera service start failed"
+    assert client.calls == []
+
+
 def test_fan_route_remains_owned_by_separate_fan_service(monkeypatch) -> None:
     client = FakeRpcClient()
     monkeypatch.setattr(facade_module.api, "_fan_payload", lambda: {"mode": "auto"})

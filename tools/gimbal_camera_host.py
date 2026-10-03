@@ -24,10 +24,6 @@ CAMERA_READY_TIMEOUT = 12.0
 CAMERA_READY_POLL_INTERVAL = 0.25
 
 
-class CameraHostError(GpioError):
-    """A camera service operation or readiness check failed."""
-
-
 def _camera_service_state() -> str:
     try:
         result = subprocess.run(
@@ -131,7 +127,7 @@ def _wait_camera_stream_ready() -> None:
         if _camera_stream_ready():
             return
         time.sleep(CAMERA_READY_POLL_INTERVAL)
-    raise CameraHostError(
+    raise GpioError(
         "camera service is active but MediaMTX /cam/ did not become ready "
         f"within {CAMERA_READY_TIMEOUT:.0f}s"
     )
@@ -152,14 +148,14 @@ def set_camera_power(
             check=False,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
-        raise CameraHostError(f"camera service {action} failed: {exc}") from exc
+        raise GpioError(f"camera service {action} failed: {exc}") from exc
     if result.returncode != 0:
         detail = (result.stderr or result.stdout).strip()
-        raise CameraHostError(f"camera service {action} failed: {detail or f'exit {result.returncode}'}")
+        raise GpioError(f"camera service {action} failed: {detail or f'exit {result.returncode}'}")
     if enabled:
         try:
             _wait_camera_stream_ready()
-        except CameraHostError:
+        except GpioError:
             subprocess.run(
                 ["/usr/bin/sudo", "-n", "/usr/bin/systemctl", "stop", CAMERA_SERVICE],
                 capture_output=True,
@@ -170,5 +166,5 @@ def set_camera_power(
             raise
     state = status_cache.refresh()
     if state["enabled"] is not enabled:
-        raise CameraHostError(f"camera service did not reach the requested state: {state['state']}")
+        raise GpioError(f"camera service did not reach the requested state: {state['state']}")
     return {"status": "ok", "camera": state, "meaning": "live camera only; recording disabled"}
