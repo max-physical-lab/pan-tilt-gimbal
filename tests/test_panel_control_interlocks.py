@@ -11,7 +11,10 @@ def test_stale_status_locks_torque_and_power_on_but_preserves_manual_cut() -> No
     source = r"""
       import assert from 'node:assert/strict';
       import {
+        axisReadbackPresentation,
+        axisStopControlState,
         axisTorqueControlState,
+        bestEffortStopOutcome,
         isControlStatusFresh,
         motorPowerControlState,
       } from './web/gimbal_control_interlocks.mjs';
@@ -19,6 +22,35 @@ def test_stale_status_locks_torque_and_power_on_but_preserves_manual_cut() -> No
       assert.equal(isControlStatusFresh(2.5), true);
       assert.equal(isControlStatusFresh(2.5001), false);
       assert.equal(isControlStatusFresh(null), false);
+
+      assert.deepEqual(axisReadbackPresentation({online: true, statusAgeSeconds: 0.1}), {kind: 'current'});
+      assert.deepEqual(axisReadbackPresentation({online: true, statusAgeSeconds: 3}), {kind: 'stale'});
+      assert.deepEqual(axisReadbackPresentation({
+        online: false, can_enabled: true, statusAgeSeconds: 0.1,
+      }), {kind: 'offline'});
+      assert.deepEqual(axisReadbackPresentation({
+        online: false, error: 'status refresh in progress', statusAgeSeconds: 0.1,
+      }), {kind: 'refreshing'});
+      assert.deepEqual(axisReadbackPresentation({
+        online: true, error: 'status refresh failed: timeout', statusAgeSeconds: 0.1,
+      }), {kind: 'unavailable'});
+      assert.deepEqual(axisReadbackPresentation({
+        online: false, error: 'motor power GPIO17 is off', statusAgeSeconds: 0.1,
+      }), {kind: 'power_off'});
+      assert.deepEqual(axisStopControlState({actionBusy: false}), {disabled: false});
+      assert.deepEqual(axisStopControlState({actionBusy: true}), {disabled: true});
+      assert.deepEqual(bestEffortStopOutcome({status: 'ok'}), {
+        accepted: true, message: '停止命令已回應；正在確認最新狀態。',
+      });
+      assert.deepEqual(bestEffortStopOutcome({status: 'stopping'}), {
+        accepted: true, message: '已要求平滑停止；正在確認最新狀態。',
+      });
+      assert.equal(bestEffortStopOutcome({status: 'speed_verification_stopped'}).accepted, true);
+      assert.equal(bestEffortStopOutcome({
+        status: 'blocked', reason: 'motor_power_gpio17_is_off',
+      }).accepted, false);
+      assert.equal(bestEffortStopOutcome({status: 'degraded'}).accepted, false);
+      assert.equal(bestEffortStopOutcome({}).accepted, false, 'missing status must not be presented as a successful stop');
 
       const torque = axisTorqueControlState({
         statusAgeSeconds: 4,

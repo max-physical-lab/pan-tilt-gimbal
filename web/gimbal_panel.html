@@ -13,7 +13,12 @@
     h3 { margin-bottom: 12px; font-size: 17px; }
     .sub, .hint { color: #9eabc6; }
     .page-header { display: flex; align-items: end; justify-content: space-between; gap: 16px; margin-bottom: 18px; }
-    .power-panel { position: sticky; top: 0; z-index: 5; padding: 12px 16px; backdrop-filter: blur(12px); background: rgba(23, 31, 49, .96); }
+    .operator-status-stack { position: sticky; top: 0; z-index: 20; display: grid; gap: 8px; background: rgba(20, 28, 45, .96); }
+    .power-panel { position: static; padding: 12px 16px; backdrop-filter: blur(12px); background: rgba(23, 31, 49, .96); }
+    .operator-message { margin: 0; padding: 8px 12px; border: 1px solid #465675; border-radius: 8px; background: #151c2b; color: #c4cee3; font-size: 13px; line-height: 1.4; overflow-wrap: anywhere; }
+    .operator-message[hidden] { display: none; }
+    .operator-message[data-tone="error"] { border-color: #71343d; color: #ffb2b2; }
+    .operator-message[data-tone="warning"] { border-color: #88652d; color: #ffd38a; }
     .power-panel .section-heading { margin-bottom: 8px; }
     .power-panel h2 { font-size: 18px; }
     .power-panel > .power-hint { display: none; }
@@ -31,7 +36,7 @@
     .pose-fields label { display: grid; gap: 5px; color: #9eabc6; font-size: 13px; }
     .pose-actions { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 10px; }
     .pose-actions button { margin: 0; }
-    .camera-panel { position: sticky; top: 126px; margin: 0; }
+    .camera-panel { margin: 0; }
     .camera-panel .camera-view { min-height: 210px; }
     .diagnostics { margin-top: 0; padding: 16px; border: 1px solid #303b55; border-radius: 12px; background: #141c2d; }
     .diagnostics-title { margin: 0 0 14px; }
@@ -86,12 +91,13 @@
     .fan-warning { margin: 8px 0 0; color: #ffd38a; font-size: 13px; }
     .power-status { display: flex; flex-wrap: wrap; align-items: center; gap: 18px; color: #c4cee3; }
     .power-status span { white-space: nowrap; }
-    .control-status-bar { position: sticky; top: 0; z-index: 20; display: flex; flex-wrap: wrap; align-items: center; gap: 8px 18px; margin: 0 0 10px; padding: 10px 14px; border: 1px solid #384661; border-radius: 9px; background: rgba(20, 28, 45, .96); color: #c4cee3; box-shadow: 0 4px 14px rgba(0, 0, 0, .2); backdrop-filter: blur(10px); }
+    .control-status-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 18px; margin: 0; padding: 10px 14px; border: 1px solid #384661; border-radius: 9px; background: rgba(20, 28, 45, .96); color: #c4cee3; box-shadow: 0 4px 14px rgba(0, 0, 0, .2); backdrop-filter: blur(10px); }
     .control-status-bar > span { white-space: nowrap; }
     .control-status-bar strong { color: #eef3ff; }
     .control-status-bar .status-on { color: #7fe0c1; }
     .control-status-bar .status-off { color: #ff9e9e; }
     .control-status-bar .status-pending { color: #ffd38a; }
+    .axis.readback-unavailable .metric span, .axis.readback-unavailable .torque-state { color: #ffd38a; }
     .can-schedule-readout { display: grid; gap: 8px; }
     .can-schedule-readout p { margin: 0; overflow-wrap: anywhere; }
     @media (max-width: 520px) { .control-status-bar { gap: 6px 12px; padding: 8px 10px; font-size: 13px; } }
@@ -199,12 +205,14 @@
       <p class="sub">水平與垂直兩軸</p>
     </div>
   </header>
-  <aside id="control-status-bar" class="control-status-bar" aria-label="目前控制狀態" aria-live="polite">
-    <span>模式 <strong id="active-control-mode">讀取中…</strong></span>
-    <span>Pan <strong id="pan-control-state">讀取中…</strong></span>
-    <span>Tilt <strong id="tilt-control-state">讀取中…</strong></span>
-  </aside>
-  <section class="power-panel" style="margin-bottom:12px">
+  <div class="operator-status-stack">
+    <aside id="control-status-bar" class="control-status-bar" aria-label="目前控制狀態" aria-live="polite">
+      <span>模式 <strong id="active-control-mode">讀取中…</strong></span>
+      <span>Pan <strong id="pan-control-state">讀取中…</strong></span>
+      <span>Tilt <strong id="tilt-control-state">讀取中…</strong></span>
+    </aside>
+    <p id="log" class="operator-message" role="status" aria-live="polite" hidden></p>
+    <section class="power-panel" style="margin-bottom:0">
     <div class="section-heading">
       <div>
         <p class="kicker">電源與連線</p>
@@ -224,7 +232,8 @@
       <p class="power-hint">僅在維修或確認要讓兩軸完全斷電時使用。切斷前會先停止速度命令並嘗試放鬆馬達。狀態過期或失聯時，這個手動斷電仍保留作為安全的失電操作；重新供電則必須等新鮮狀態。</p>
       <button class="stop" data-motor-power="false" data-manual-cut="true" disabled>切斷兩軸馬達電源…</button>
     </details>
-  </section>
+    </section>
+  </div>
   <nav class="panel-tabs" aria-label="面板分頁" role="tablist">
     <button id="operations-tab" type="button" role="tab" aria-controls="operations-page" aria-selected="true">操作與影像</button>
     <button id="diagnostics-tab" type="button" role="tab" aria-controls="diagnostics-page" aria-selected="false">診斷</button>
@@ -491,9 +500,20 @@
       createControlStatusRefreshCoordinator,
       createPoseControlPanel,
     } from '/gimbal_pose_controls.mjs';
-    import {axisTorqueControlState, isControlStatusFresh, motorPowerControlState} from '/gimbal_control_interlocks.mjs';
+    import {
+      axisReadbackPresentation,
+      axisStopControlState,
+      axisTorqueControlState,
+      bestEffortStopOutcome,
+      isControlStatusFresh,
+      motorPowerControlState,
+    } from '/gimbal_control_interlocks.mjs';
     const log = document.querySelector('#log');
-    const show = value => { log.textContent = typeof value === 'string' ? value : JSON.stringify(value, null, 2); };
+    const show = (value, tone = 'info') => {
+      log.textContent = typeof value === 'string' ? value : JSON.stringify(value, null, 2);
+      log.dataset.tone = tone;
+      log.hidden = false;
+    };
     const pendingMutationKeys = new Map();
     let controlOwnerInstanceId = null;
     let controlOwnerServerClockOffsetMs = null;
@@ -1844,6 +1864,35 @@
         delete cameraFrame.dataset.live;
       }
     }
+    function hideUnavailableAxisReadback(card, kind, statusAgeSeconds = null) {
+      const ageLabel = finiteNumber(statusAgeSeconds) == null
+        ? '時間未知' : formatFreshness(statusAgeSeconds);
+      const labels = {
+        stale: `資料過期；本軸數值已隱藏（最後狀態更新 ${ageLabel}）`,
+        refreshing: '狀態更新中；本軸數值尚未確認',
+        unavailable: '軸狀態無法讀取；本軸數值已隱藏',
+        offline: '離線；本軸目前讀值不可用',
+        power_off: '馬達電源關閉；本軸讀值不可用',
+      };
+      const state = card.querySelector('.state');
+      state.textContent = labels[kind] || '軸狀態未確認；本軸數值已隱藏';
+      state.className = 'state readback-unavailable';
+      card.classList.add('readback-unavailable');
+      card.querySelector('[data-field="can"]').textContent = '狀態未確認';
+      for (const field of ['speed', 'angular', 'absolute', 'carry', 'cumulative', 'raw', 'zero', 'angle-error', 'motion-health', 'motion-evidence', 'motion-timing', 'target']) {
+        card.querySelector(`[data-field="${field}"]`).textContent = '—';
+      }
+      card.querySelector('[data-field="target-label"]').textContent = '目標速度';
+      card.querySelector('[data-speed]').value = '0';
+      card.querySelector('[data-speed]').disabled = true;
+      card.querySelector('[data-enable]').disabled = true;
+      card.querySelector('[data-disable]').disabled = true;
+      card.querySelector('[data-enable]').setAttribute('aria-pressed', 'false');
+      card.querySelector('[data-disable]').setAttribute('aria-pressed', 'false');
+      card.querySelector('[data-stop]').disabled = axisStopControlState({actionBusy}).disabled;
+      card.querySelector('[data-zero]').disabled = true;
+    }
+
     function renderAxis(axis, motorPowerOn, motionHealth = {}, lease = {}, statusAgeSeconds = null, motionAxis = {}) {
       const id = Number(axis.node_id);
       const card = axisCard(id);
@@ -1853,44 +1902,24 @@
       const statusFresh = isControlStatusFresh(finiteNumber(statusAgeSeconds));
       const positionMode = controlMode.value === 'position';
       const gearRatio = axisGearReductionRatio(axis);
+      card.classList.remove('readback-unavailable');
       card.querySelector('[data-field="target-label"]').textContent = gearRatio == null
         ? '馬達目標轉速' : '平台目標角速度';
-      updateMotionEvidence(axis.node_id, axis, motorPowerOn, motionHealth, lease, statusAgeSeconds);
+      const readback = axisReadbackPresentation({
+        online: axis.online, error: axis.error, statusAgeSeconds: finiteNumber(statusAgeSeconds),
+      });
       const pendingSpeed = speedState.get(axis.node_id);
-      if (pendingSpeed && (!motorPowerOn || !axis.can_enabled)) {
-        pendingSpeed.desired = 0;
-        stopSpeedHeartbeat(axis.node_id);
+      if (pendingSpeed && (readback.kind !== 'current' || !motorPowerOn || !axis.can_enabled)) {
+        revokeBrowserSpeedIntent(axis.node_id);
       }
       const state = card.querySelector('.state');
-      if (!axis.online) {
-        const loading = axis.error === 'status refresh in progress';
-        state.innerHTML = loading
-          ? '<span>讀取中…</span>'
-          : '<span class="bad">離線</span>';
-        card.querySelector('[data-field="can"]').textContent = axis.can_enabled == null ? '狀態未確認' : (axis.can_enabled ? '保持中' : '已放鬆');
-        const healthField = card.querySelector('[data-field="motion-health"]');
-        const failureStreak = Number(motionHealth.verification_failure_streak || 0);
-        healthField.textContent = `驅動器轉速回報：${loading ? '更新中' : '軸離線'}${failureStreak ? `／連續讀取失敗 ${failureStreak} 次` : ''}`;
-        healthField.classList.toggle('degraded', motionHealth.verification_state === 'unverified');
-        updateMotionTiming(axis.node_id, motionHealth);
-        for (const field of ['speed', 'absolute', 'carry', 'raw', 'angle-error']) {
-          card.querySelector(`[data-field="${field}"]`).textContent = '—';
-        }
-        for (const field of ['angular', 'cumulative', 'zero']) {
-          card.querySelector(`[data-field="${field}"]`).textContent = gearRatio == null ? '未校正' : '—';
-        }
-        card.querySelector('[data-field="target"]').textContent = commandSpeedLabel(0, axis);
-        card.querySelector('[data-speed]').value = 0;
-        card.querySelector('[data-speed]').disabled = true;
-        card.querySelector('[data-enable]').disabled = true;
-        card.querySelector('[data-disable]').disabled = true;
-        card.querySelector('[data-enable]').setAttribute('aria-pressed', 'false');
-        card.querySelector('[data-disable]').setAttribute('aria-pressed', 'false');
-        card.querySelector('[data-stop]').disabled = true;
-        card.querySelector('[data-zero]').disabled = true;
+      if (readback.kind !== 'current') {
+        hideUnavailableAxisReadback(card, readback.kind, statusAgeSeconds);
         return;
       }
+      state.className = 'state';
       state.innerHTML = '<span class="ok">在線</span>';
+      updateMotionEvidence(axis.node_id, axis, motorPowerOn, motionHealth, lease, statusAgeSeconds);
       card.querySelector('[data-field="can"]').textContent = axis.can_enabled ? '保持中' : '已放鬆';
       const healthField = card.querySelector('[data-field="motion-health"]');
       const verification = motionHealth.verification_state || 'idle';
@@ -1950,7 +1979,7 @@
       releaseButton.disabled = torqueControls.releaseDisabled;
       holdButton.setAttribute('aria-pressed', String(axis.can_enabled === true));
       releaseButton.setAttribute('aria-pressed', String(axis.can_enabled === false));
-      card.querySelector('[data-stop]').disabled = actionBusy || !motorPowerOn;
+      card.querySelector('[data-stop]').disabled = axisStopControlState({actionBusy}).disabled;
       card.querySelector('[data-zero]').disabled = actionBusy || !statusFresh || !motorPowerOn || hasPositionReference;
     }
     function renderUnavailable() {
@@ -1972,19 +2001,11 @@
       document.querySelector('#can-transport-state').textContent = '無法連線';
       document.querySelector('#motor-control-state').textContent = '—';
       document.querySelector('#status-freshness').textContent = '失聯';
+      encoderMotionHistory.clear();
       document.querySelectorAll('.axis').forEach(card => {
-        card.querySelector('.state').innerHTML = '<span class="bad">無法連線</span>';
-        encoderMotionHistory.clear();
-        for (const field of ['can', 'speed', 'angular', 'absolute', 'carry', 'cumulative', 'raw', 'zero', 'angle-error', 'motion-health', 'motion-evidence']) {
-          card.querySelector(`[data-field="${field}"]`).textContent = '—';
-        }
-        card.querySelector('[data-field="target-label"]').textContent = '目標速度';
-        card.querySelector('[data-field="target"]').textContent = '—';
-        card.querySelector('[data-speed]').disabled = true;
-        card.querySelector('[data-enable]').disabled = true;
-        card.querySelector('[data-disable]').disabled = true;
-        card.querySelector('[data-stop]').disabled = true;
-        card.querySelector('[data-zero]').disabled = true;
+        const id = Number(card.dataset.axis);
+        revokeBrowserSpeedIntent(id);
+        hideUnavailableAxisReadback(card, 'unavailable');
       });
       const powerControls = motorPowerControlState({
         statusAvailable: false,
@@ -2529,7 +2550,7 @@
           console.error(gimbalResult.reason);
           renderUnavailable();
           renderFan(fan);
-          show('雲台狀態暫時無法更新');
+          show('雲台狀態暫時無法更新', 'warning');
         }
         poseController?.render();
       },
@@ -2543,20 +2564,24 @@
       controlStatusRefresh.invalidate();
       actionBusy = true;
       let succeeded = false;
+      let outcomeMessage = successMessage;
+      let outcomeTone = 'info';
       try {
-        await fn();
-        show(successMessage);
+        const result = await fn();
+        outcomeMessage = typeof result === 'string' ? result : successMessage;
         succeeded = true;
       }
       catch (error) {
         console.error(error);
-        show(error.message || '操作失敗');
+        outcomeMessage = error.message || '操作失敗';
+        outcomeTone = 'error';
       }
       finally {
         actionBusy = false;
         // Require a fresh status read after the mutation before showing confirmation.
         controlStatusRefresh.invalidate();
         await refresh();
+        show(outcomeMessage, outcomeTone);
       }
       return succeeded;
     }
@@ -2569,6 +2594,31 @@
       if (!state || !state.heartbeatTimer) return;
       clearInterval(state.heartbeatTimer);
       state.heartbeatTimer = null;
+    }
+    function revokeBrowserSpeedIntent(id) {
+      const state = speedState.get(id);
+      if (!state) return;
+      state.desired = 0;
+      state.commandRevision = (state.commandRevision || 0) + 1;
+      state.suppressNextSpeedFlush = Boolean(state.inFlight
+        && Number(state.inFlightValue) !== 0);
+      clearTimeout(state.timer);
+      state.timer = null;
+      state.leaseSpeed = null;
+      state.leaseGeneration = null;
+      stopSpeedHeartbeat(id);
+      const control = axisCard(id)?.querySelector('[data-speed]');
+      if (control) control.value = '0';
+    }
+    async function requestBestEffortAxisStop(id) {
+      const localSpeed = speedState.get(id);
+      if (localSpeed?.inFlightRequest) await localSpeed.inFlightRequest.catch(() => {});
+      const result = await call('/api/motor/stop', {
+        method: 'POST', body: JSON.stringify({node_id: id}),
+      });
+      const outcome = bestEffortStopOutcome(result);
+      if (!outcome.accepted) throw new Error(outcome.message);
+      return outcome.message;
     }
     function startSpeedHeartbeat(id) {
       const state = speedState.get(id);
@@ -2670,7 +2720,7 @@
         if (!heartbeat && state.commandRevision === commandRevisionAtStart && state.desired === value) {
           state.lastCommandStatus = 'unknown';
         }
-        if (!heartbeat) show(error.message || '速度控制暫時無回應');
+        if (!heartbeat) show(error.message || '速度控制暫時無回應', 'error');
       } finally {
         state.inFlight = false;
         state.inFlightRequest = null;
@@ -2778,14 +2828,8 @@
         window.addEventListener('blur', releaseAnyHeldInput);
       }
       card.querySelector('[data-stop]').addEventListener('click', () => {
-        if (latestMotionStatus.get(id)?.reference_captured === true) {
-          action(() => call('/api/motion/position/stop', {
-            method: 'POST', body: JSON.stringify({node_id: id}),
-          }), '已要求平滑停止');
-          return;
-        }
-        speedControl.value = 0;
-        sendSpeed(id, 0);
+        revokeBrowserSpeedIntent(id);
+        action(() => requestBestEffortAxisStop(id));
       });
       card.querySelector('[data-zero]').addEventListener('click', () => action(() => call('/api/motor/zero', {
         method: 'POST', body: JSON.stringify({node_id: id})
@@ -2954,7 +2998,7 @@
         await refresh();
       } catch (error) {
         console.error(error);
-        show(error instanceof Error && error.message ? error.message : '鏡頭操作失敗，請查看診斷與歷史。');
+        show(error instanceof Error && error.message ? error.message : '鏡頭操作失敗，請查看診斷與歷史。', 'error');
       } finally {
         cameraBusy = false;
         await refresh();

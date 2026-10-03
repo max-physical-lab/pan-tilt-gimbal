@@ -21,6 +21,9 @@ export function buildAxisControlStatus(axis, statusAgeSeconds) {
   }
   if (axis.error === 'motor power GPIO17 is off') return {label: '未通電', tone: 'off'};
 
+  // The last cached CAN-enable bit is not a current torque readback when the
+  // axis itself failed its latest status check.
+  if (axis.online === false) return {label: '離線 · 力矩未確認', tone: 'off'};
   const online = axis.online === true ? '在線' : axis.online === false ? '離線' : '連線未確認';
   const enabled = axis.can_enabled === true ? '保持' : axis.can_enabled === false ? '放鬆' : '力矩未確認';
   return {

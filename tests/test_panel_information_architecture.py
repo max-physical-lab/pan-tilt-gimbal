@@ -55,8 +55,20 @@ def test_sticky_status_bar_reports_mode_and_both_axis_states() -> None:
     html = _panel()
     shell = _operator_shell(html)
 
+    assert re.search(
+        r'<div class="operator-status-stack">\s*<aside id="control-status-bar"[\s\S]*?</aside>\s*<p id="log"[^>]*hidden></p>\s*<section class="power-panel"[\s\S]*?</section>\s*</div>',
+        shell,
+    ), "status and power rows must share one sticky stack so wrapping cannot make them overlap"
     assert 'id="control-status-bar"' in shell
-    assert "position: sticky" in html
+    assert ".operator-status-stack { position: sticky; top: 0;" in html
+    assert ".power-panel { position: static;" in html
+    assert ".control-status-bar { display: flex;" in html
+    assert ".camera-panel { margin: 0; }" in html
+    assert ".camera-panel { position: sticky;" not in html
+    assert 'id="log" class="operator-message" role="status" aria-live="polite" hidden' in html
+    assert "log.hidden = false;" in html
+    assert "outcomeMessage = error.message || '操作失敗';" in html
+    assert "show(outcomeMessage, outcomeTone);" in html
     assert 'id="active-control-mode"' in shell
     assert 'id="pan-control-state"' in shell
     assert 'id="tilt-control-state"' in shell
@@ -262,9 +274,17 @@ def test_pose_fault_status_is_outside_the_optional_pose_controls() -> None:
 def test_motor_actions_use_freshness_interlocks_and_keep_stop_manual_cut_available() -> None:
     html = _panel()
 
-    assert "import {axisTorqueControlState, isControlStatusFresh, motorPowerControlState}" in html
+    assert "axisReadbackPresentation," in html
+    assert "axisStopControlState," in html
+    assert "bestEffortStopOutcome," in html
     assert "holdButton.disabled = torqueControls.holdDisabled" in html
     assert "releaseButton.disabled = torqueControls.releaseDisabled" in html
     assert "powerOnDisabled" in html
     assert "manualCutDisabled" in html
-    assert "card.querySelector('[data-stop]').disabled = actionBusy || !motorPowerOn" in html
+    assert "card.querySelector('[data-stop]').disabled = axisStopControlState({actionBusy}).disabled" in html
+    assert "action(() => requestBestEffortAxisStop(id))" in html
+    assert "const result = await call('/api/motor/stop'" in html
+    assert "資料過期；本軸數值已隱藏（最後狀態更新 ${ageLabel}）" in html
+    assert "readback.kind !== 'current'" in html
+    assert "revokeBrowserSpeedIntent(axis.node_id)" in html
+    assert "revokeBrowserSpeedIntent(id);\n        hideUnavailableAxisReadback(card, 'unavailable');" in html

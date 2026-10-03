@@ -90,6 +90,9 @@ def test_pose_request_payload_and_capability_interlock() -> None:
       assert.deepEqual(buildAxisControlStatus({online: false, can_enabled: null}, 3), {
         label: '資料過期', tone: 'off',
       });
+      assert.deepEqual(buildAxisControlStatus({online: false, can_enabled: true}, 0.1), {
+        label: '離線 · 力矩未確認', tone: 'off',
+      }, 'a cached enabled bit must not look current when the latest axis read failed');
       assert.deepEqual(buildAxisControlStatus({
         online: false, can_enabled: null, error: 'status refresh failed: timeout',
       }, 0.1), {label: '未確認', tone: 'off'});

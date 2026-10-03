@@ -6,6 +6,54 @@ export function isControlStatusFresh(ageSeconds) {
     && ageSeconds <= CONTROL_STATUS_FRESHNESS_LIMIT_SECONDS;
 }
 
+export function axisReadbackPresentation({online, error, statusAgeSeconds}) {
+  if (!isControlStatusFresh(statusAgeSeconds)) return {kind: 'stale'};
+  if (error === 'status refresh in progress') return {kind: 'refreshing'};
+  if (String(error || '').startsWith('status refresh failed:')) return {kind: 'unavailable'};
+  if (error === 'motor power GPIO17 is off') return {kind: 'power_off'};
+  if (online === false) return {kind: 'offline'};
+  if (online !== true) return {kind: 'unavailable'};
+  return {kind: 'current'};
+}
+
+export function axisStopControlState({actionBusy}) {
+  // Stop is best-effort even when status or power readback is unavailable.
+  // The API owner decides whether this means F6 zero speed or a planned stop.
+  return {disabled: Boolean(actionBusy)};
+}
+
+export function bestEffortStopOutcome(result) {
+  const status = result?.status;
+  if (status === 'ok') {
+    return {accepted: true, message: '停止命令已回應；正在確認最新狀態。'};
+  }
+  if (status === 'stopping') {
+    return {accepted: true, message: '已要求平滑停止；正在確認最新狀態。'};
+  }
+  if (status === 'cancelling_experiment') {
+    return {accepted: true, message: '已要求停止目前動作；正在確認最新狀態。'};
+  }
+  if (status === 'speed_transport_stopped' || status === 'speed_verification_stopped') {
+    return {accepted: true, message: '控制器已確認停止；原速度命令或回讀曾發生異常，請查看診斷。'};
+  }
+
+  const reason = result?.reason;
+  if (status === 'blocked' && reason === 'motor_power_gpio17_is_off') {
+    return {accepted: false, message: '停止未確認：馬達電源關閉，控制器無法透過 CAN 送出停止命令。'};
+  }
+  if (status === 'can_status_unknown' || reason === 'can_status_not_confirmed') {
+    return {accepted: false, message: '停止未確認：驅動器狀態無法確認，請查看診斷。'};
+  }
+  if (['degraded', 'speed_transport_degraded', 'speed_transport_stop_unconfirmed',
+    'speed_verification_stop_unconfirmed'].includes(status)) {
+    return {accepted: false, message: '停止未確認：控制通道或轉速回讀異常，請查看診斷。'};
+  }
+  if (status === 'superseded') {
+    return {accepted: false, message: '停止未確認：命令已被更新的操作取代，請讀取最新狀態。'};
+  }
+  return {accepted: false, message: '停止結果未確認，請讀取最新狀態並查看診斷。'};
+}
+
 export function axisTorqueControlState({
   statusAgeSeconds,
   motorPowerOn,
