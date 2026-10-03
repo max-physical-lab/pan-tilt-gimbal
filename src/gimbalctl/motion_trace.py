@@ -11,12 +11,60 @@ from collections import deque
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 import math
-from typing import Any
+from typing import Any, Literal
 
 
 POSITION_TIMING_CAPACITY = 256
 POSITION_TRACE_CAPACITY = 8192
 FEEDBACK_TRACE_CAPACITY = 8192
+
+
+@dataclass(frozen=True, slots=True)
+class PositionWriteAttempt:
+    """Outcome and timing evidence for one started F5 write attempt.
+
+    ``attempt_*`` brackets the call made by the position writer. When the CAN
+    TX owner returns a receipt, ``write_*`` and ``can_write_duration_ms`` use
+    its precise wire-write interval; otherwise they describe the bounded
+    attempt envelope. ``write_timing_source`` distinguishes the two meanings.
+    """
+
+    attempt_started_monotonic_seconds: float
+    attempt_completed_monotonic_seconds: float
+    status: Literal["success", "write_error"]
+    attempt_duration_ms: float
+    write_started_monotonic_seconds: float | None = None
+    write_completed_monotonic_seconds: float | None = None
+    can_write_duration_ms: float | None = None
+    timing_source: Literal["can_tx_receipt", "attempt_envelope"] = "attempt_envelope"
+    error_type: str | None = None
+    error_message: str | None = None
+
+    def __post_init__(self) -> None:
+        values = (
+            self.attempt_started_monotonic_seconds,
+            self.attempt_completed_monotonic_seconds,
+            self.attempt_duration_ms,
+        )
+        if not all(math.isfinite(value) for value in values):
+            raise ValueError("position write attempt timing must be finite")
+        if self.attempt_completed_monotonic_seconds < self.attempt_started_monotonic_seconds:
+            raise ValueError("position write attempt completion precedes its start")
+        if self.attempt_duration_ms < 0:
+            raise ValueError("position write attempt duration must be non-negative")
+        if self.status == "success":
+            if self.error_type is not None or self.error_message is not None:
+                raise ValueError("successful position write cannot carry an error")
+        elif self.status == "write_error":
+            if not self.error_type:
+                raise ValueError("failed position write requires an error type")
+        else:
+            raise ValueError("unknown position write attempt status")
+        if self.can_write_duration_ms is not None and (
+            not math.isfinite(self.can_write_duration_ms)
+            or self.can_write_duration_ms < 0
+        ):
+            raise ValueError("CAN write duration must be finite and non-negative")
 
 
 def samples_after(
@@ -210,9 +258,21 @@ class PositionSendTrace:
         sent_at: float,
         write_duration_ms: float | None,
         fields: Mapping[str, Any],
+        attempt: PositionWriteAttempt | None = None,
     ) -> dict[str, Any]:
-        self.send_times.append(sent_at)
-        if write_duration_ms is not None:
+        if attempt is None:
+            attempt = PositionWriteAttempt(
+                attempt_started_monotonic_seconds=sent_at,
+                attempt_completed_monotonic_seconds=sent_at,
+                status="success",
+                attempt_duration_ms=0.0 if write_duration_ms is None else write_duration_ms,
+                write_started_monotonic_seconds=sent_at,
+                write_completed_monotonic_seconds=sent_at,
+                can_write_duration_ms=write_duration_ms,
+            )
+        if attempt.status == "success":
+            self.send_times.append(sent_at)
+        if attempt.status == "success" and write_duration_ms is not None:
             self.write_durations_ms.append(write_duration_ms)
         self.sequence += 1
         sample = {
@@ -222,6 +282,27 @@ class PositionSendTrace:
                 None if write_duration_ms is None else round(write_duration_ms, 3)
             ),
             **fields,
+            "attempt_started_monotonic_seconds": round(
+                attempt.attempt_started_monotonic_seconds, 9
+            ),
+            "attempt_completed_monotonic_seconds": round(
+                attempt.attempt_completed_monotonic_seconds, 9
+            ),
+            "attempt_duration_ms": round(attempt.attempt_duration_ms, 3),
+            "write_started_monotonic_seconds": (
+                None
+                if attempt.write_started_monotonic_seconds is None
+                else round(attempt.write_started_monotonic_seconds, 9)
+            ),
+            "write_completed_monotonic_seconds": (
+                None
+                if attempt.write_completed_monotonic_seconds is None
+                else round(attempt.write_completed_monotonic_seconds, 9)
+            ),
+            "write_status": attempt.status,
+            "write_timing_source": attempt.timing_source,
+            "write_error_type": attempt.error_type,
+            "write_error_message": attempt.error_message,
         }
         if len(self.samples) == self.samples.maxlen:
             self.dropped += 1

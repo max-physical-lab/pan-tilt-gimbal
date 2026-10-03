@@ -8,9 +8,11 @@ objects and must be called while the runtime lock is held.
 
 from __future__ import annotations
 
+from bisect import bisect_right
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
+from uuid import uuid4
 
 from .axis_position_state import AxisPositionState
 from .coordinated_path_planning import (
@@ -34,7 +36,12 @@ MIN_REQUESTED_PATH_SAMPLES_PER_SEGMENT = 5
 
 @dataclass(frozen=True, slots=True)
 class CoordinatedPathTick:
-    """One sampled path tick, ready for runtime setpoint conversion."""
+    """One sampled path tick, ready for runtime setpoint conversion.
+
+    Progress is normalized over planner elapsed time. Segment indices are
+    zero-based waypoint spans: an exact interior knot belongs to the following
+    span, while the terminal endpoint belongs to the final span.
+    """
 
     path_axes: tuple[int, ...]
     moving_axes: tuple[int, ...]
@@ -43,6 +50,10 @@ class CoordinatedPathTick:
     duration_seconds: float
     remaining_seconds: float
     finished: bool
+    path_id: str
+    normalized_progress: float
+    segment_index: int
+    segment_count: int
 
 
 def reference_is_settled(reference: MotionReference) -> bool:
@@ -88,6 +99,8 @@ class PositionController:
         self._waypoint_elapsed_seconds = 0.0
         self._waypoint_summary: dict[str, Any] | None = None
         self._waypoint_terminal_state = "complete"
+        self._path_id: str | None = None
+        self._segment_boundary_times: tuple[float, ...] = ()
 
     @property
     def owns_path(self) -> bool:
@@ -120,7 +133,9 @@ class PositionController:
             minimum_samples_per_segment=MIN_REQUESTED_PATH_SAMPLES_PER_SEGMENT,
         )
         self._commit_plan(axes, plan, kind="coordinated_waypoint_path")
-        return dict(plan.summary)
+        summary = dict(plan.summary)
+        summary["path_id"] = self._path_id
+        return summary
 
     def _commit_plan(
         self,
@@ -134,6 +149,15 @@ class PositionController:
         self._waypoint_planner = plan.planner
         self._waypoint_elapsed_seconds = 0.0
         self._waypoint_summary = dict(plan.summary)
+        self._path_id = uuid4().hex
+        segment_durations = getattr(plan.planner, "segment_durations", ())
+        boundary_times: list[float] = []
+        elapsed = 0.0
+        for duration in segment_durations:
+            elapsed += duration
+            boundary_times.append(elapsed)
+        self._segment_boundary_times = tuple(boundary_times)
+        self._waypoint_summary["path_id"] = self._path_id
         self._waypoint_terminal_state = "complete"
         self._coordinated_path_axes = plan.selected_axes
         self._coordinated_path_moving_axes = plan.moving_axes
@@ -204,7 +228,9 @@ class PositionController:
             requested_duration_seconds=requested_duration_seconds,
         )
         self._commit_plan(axes, plan, kind="coordinated_latest_wins_retarget")
-        return {"status": "accepted", "path": dict(plan.summary)}
+        summary = dict(plan.summary)
+        summary["path_id"] = self._path_id
+        return {"status": "accepted", "path": summary}
 
     def request_stop_if_coordinated(
         self,
@@ -286,12 +312,23 @@ class PositionController:
         planner = self._waypoint_planner
         if planner is None:
             return None
+        if self._path_id is None:
+            raise RuntimeError("active coordinated path is missing its identity")
         self._waypoint_elapsed_seconds = min(
             planner.duration_seconds,
             self._waypoint_elapsed_seconds + dt_seconds,
         )
         samples = planner.sample(self._waypoint_elapsed_seconds)
         remaining = max(0.0, planner.duration_seconds - self._waypoint_elapsed_seconds)
+        normalized_progress = min(
+            1.0,
+            max(0.0, self._waypoint_elapsed_seconds / planner.duration_seconds),
+        )
+        segment_count = max(1, len(self._segment_boundary_times))
+        segment_index = min(
+            segment_count - 1,
+            bisect_right(self._segment_boundary_times, self._waypoint_elapsed_seconds),
+        )
         references: dict[int, MotionReference] = {}
         targets = dict(planner.points[-1])
         for node_id in self._coordinated_path_moving_axes or ():
@@ -337,6 +374,10 @@ class PositionController:
             duration_seconds=planner.duration_seconds,
             remaining_seconds=remaining,
             finished=remaining <= 1e-9,
+            path_id=self._path_id,
+            normalized_progress=normalized_progress,
+            segment_index=segment_index,
+            segment_count=segment_count,
         )
 
     def finish_tick(
@@ -439,6 +480,8 @@ class PositionController:
         self._coordinated_path_moving_axes = None
         self._waypoint_elapsed_seconds = 0.0
         self._waypoint_terminal_state = "complete"
+        self._path_id = None
+        self._segment_boundary_times = ()
 
     def snapshot(self, axis_snapshots: Mapping[str, Mapping[str, Any]]) -> dict[str, Any] | None:
         """Build the path-status portion of the runtime's existing snapshot."""

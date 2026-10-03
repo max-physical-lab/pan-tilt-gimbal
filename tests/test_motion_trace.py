@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from collections import deque
+
 import pytest
 
 from gimbalctl.motion_trace import (
@@ -7,6 +9,7 @@ from gimbalctl.motion_trace import (
     EncoderFeedbackTrace,
     PositionCommandMetrics,
     PositionSendTrace,
+    PositionWriteAttempt,
     SpeedReadbackTrace,
     distribution,
 )
@@ -115,13 +118,14 @@ def test_position_send_trace_keeps_bounded_ordered_evidence_and_cursors() -> Non
     assert trace.dropped == 1
     assert len(trace.samples) == 8192
     assert trace.samples[0]["sequence"] == 2
-    assert tuple(trace.samples[-1]) == (
+    assert tuple(trace.samples[-1])[:5] == (
         "sequence",
         "monotonic",
         "can_write_duration_ms",
         "generation",
         "mode",
     )
+    assert trace.samples[-1]["write_status"] == "success"
     assert trace.send_times.maxlen == 256
     assert trace.write_durations_ms.maxlen == 256
 
@@ -144,6 +148,42 @@ def test_position_send_trace_metrics_use_caller_time_and_keep_distribution_schem
         "p99": 10.0,
         "max": 10.0,
     }
+
+
+def test_position_send_trace_keeps_failed_attempts_without_counting_them_as_updates() -> None:
+    trace = PositionSendTrace()
+    trace.samples = deque(maxlen=2)
+    trace.append(sent_at=1.0, write_duration_ms=0.4, fields={})
+    trace.append(
+        sent_at=1.01,
+        write_duration_ms=None,
+        fields={"generation": 3},
+        attempt=PositionWriteAttempt(
+            attempt_started_monotonic_seconds=1.005,
+            attempt_completed_monotonic_seconds=1.01,
+            status="write_error",
+            attempt_duration_ms=5.0,
+            error_type="TimeoutError",
+            error_message="CAN write timed out",
+        ),
+    )
+    trace.append(sent_at=1.02, write_duration_ms=0.3, fields={})
+
+    rate, intervals_ms = trace.update_metrics(1.02)
+    failure = trace.samples[0]
+
+    assert trace.sequence == 3
+    assert trace.dropped == 1
+    assert failure["sequence"] == 2
+    assert rate == pytest.approx(50.0)
+    assert intervals_ms == pytest.approx([20.0])
+    assert failure["write_status"] == "write_error"
+    assert failure["write_error_type"] == "TimeoutError"
+    assert failure["write_error_message"] == "CAN write timed out"
+    assert failure["attempt_started_monotonic_seconds"] == 1.005
+    assert failure["attempt_completed_monotonic_seconds"] == 1.01
+    assert failure["attempt_duration_ms"] == 5.0
+    assert failure["can_write_duration_ms"] is None
 
 
 def test_position_send_trace_reset_clears_samples_and_counters() -> None:

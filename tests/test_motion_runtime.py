@@ -1201,23 +1201,113 @@ def test_f5_trace_preserves_command_timing_and_detects_cursor_gaps() -> None:
     trace = runtime.trace_snapshot(1, after_sequence=0, limit=10)
     assert trace["latest_sequence"] == 1
     assert trace["dropped_samples"] == 0
-    assert trace["samples"] == [
-        {
-            "sequence": 1,
-            "monotonic": 1.005,
-            "can_write_duration_ms": None,
-            "generation": setpoint.generation,
-            "target_coordinate_counts": setpoint.target_coordinate_counts,
-            "speed_limit_rpm": setpoint.speed_limit_rpm,
-            "acceleration": setpoint.acceleration,
-            "position_degrees": round(setpoint.position_deg, 6),
-            "velocity_degrees_per_second": round(setpoint.velocity_dps, 6),
-            "planned_acceleration_degrees_per_second_squared": round(setpoint.acceleration_dps2, 6),
-            "planned_jerk_degrees_per_second_cubed": round(setpoint.jerk_dps3, 6),
-            "mode": "angle",
-        }
-    ]
+    sample = trace["samples"][0]
+    assert {
+        key: sample[key]
+        for key in (
+            "sequence",
+            "monotonic",
+            "can_write_duration_ms",
+            "generation",
+            "target_coordinate_counts",
+            "speed_limit_rpm",
+            "acceleration",
+            "position_degrees",
+            "velocity_degrees_per_second",
+            "planned_acceleration_degrees_per_second_squared",
+            "planned_jerk_degrees_per_second_cubed",
+            "mode",
+        )
+    } == {
+        "sequence": 1,
+        "monotonic": 1.005,
+        "can_write_duration_ms": None,
+        "generation": setpoint.generation,
+        "target_coordinate_counts": setpoint.target_coordinate_counts,
+        "speed_limit_rpm": setpoint.speed_limit_rpm,
+        "acceleration": setpoint.acceleration,
+        "position_degrees": round(setpoint.position_deg, 6),
+        "velocity_degrees_per_second": round(setpoint.velocity_dps, 6),
+        "planned_acceleration_degrees_per_second_squared": round(setpoint.acceleration_dps2, 6),
+        "planned_jerk_degrees_per_second_cubed": round(setpoint.jerk_dps3, 6),
+        "mode": "angle",
+    }
+    assert sample["write_status"] == "success"
+    assert sample["path_id"] is None
+    assert sample["path_progress_normalized"] is None
+    assert sample["path_segment_index"] is None
+    assert sample["path_segment_count"] is None
     assert runtime.trace_snapshot(1, after_sequence=1)["samples"] == []
+
+
+def test_coordinated_f5_provenance_uses_planner_waypoint_boundaries() -> None:
+    runtime = PlannedMotionRuntime()
+    for node_id in (1, 2):
+        runtime.capture_reference(
+            node_id,
+            coordinate_counts=0,
+            speed_rpm=0,
+            minimum_angle_deg=-60,
+            maximum_angle_deg=60,
+            now=0.0,
+        )
+    started = runtime.set_waypoints(
+        [{1: 10.0, 2: 10.0}, {1: 20.0, 2: 20.0}],
+        requested_duration_seconds=2.0,
+        now=0.0,
+    )
+    original_path_id = started["path"]["path_id"]
+    start_tick = runtime._position_controller.advance(0.0, runtime._axes)
+    assert start_tick is not None
+    assert start_tick.path_id == original_path_id
+    assert start_tick.normalized_progress == 0.0
+    assert start_tick.segment_index == 0
+
+    planner = runtime._position_controller._waypoint_planner
+    assert planner is not None
+    first_boundary = runtime._position_controller._segment_boundary_times[0]
+    boundary_setpoints = runtime.step(first_boundary, now=first_boundary)
+    boundary_setpoint = boundary_setpoints[0]
+    assert boundary_setpoint.path_id == original_path_id
+    assert boundary_setpoint.path_progress_normalized == pytest.approx(
+        first_boundary / planner.duration_seconds
+    )
+    assert boundary_setpoint.path_segment_index == 1
+    assert boundary_setpoint.path_segment_count == 2
+
+    final_setpoints = runtime.step(
+        planner.duration_seconds - first_boundary,
+        now=planner.duration_seconds,
+    )
+    final_setpoint = final_setpoints[0]
+    assert final_setpoint.path_progress_normalized == 1.0
+    assert final_setpoint.path_segment_index == 1
+    assert final_setpoint.path_segment_count == 2
+
+
+def test_retarget_assigns_a_new_path_identity_and_resets_segment_progress() -> None:
+    runtime = PlannedMotionRuntime()
+    for node_id in (1, 2):
+        runtime.capture_reference(
+            node_id,
+            coordinate_counts=0,
+            speed_rpm=0,
+            minimum_angle_deg=-60,
+            maximum_angle_deg=60,
+            now=0.0,
+        )
+    first = runtime.set_waypoints([{1: 20.0, 2: 10.0}], now=0.0)
+    runtime.step(0.01, now=0.01)
+    retargeted = runtime.set_waypoints([{1: -10.0, 2: 5.0}], now=0.01)
+    next_setpoint = runtime.step(0.01, now=0.02)[0]
+
+    assert retargeted["path"]["path_id"] != first["path"]["path_id"]
+    assert next_setpoint.path_id == retargeted["path"]["path_id"]
+    assert next_setpoint.path_progress_normalized == pytest.approx(
+        0.01 / runtime._position_controller._waypoint_planner.duration_seconds
+    )
+    assert next_setpoint.path_segment_index == 0
+    assert next_setpoint.path_segment_count == 1
 
 
 def test_motion_snapshot_and_position_trace_schema_order_remain_compatible() -> None:
@@ -1326,7 +1416,7 @@ def test_motion_snapshot_and_position_trace_schema_order_remain_compatible() -> 
         "dropped_samples",
         "samples",
     )
-    assert tuple(trace["samples"][0]) == (
+    assert tuple(trace["samples"][0])[:12] == (
         "sequence",
         "monotonic",
         "can_write_duration_ms",
@@ -1340,6 +1430,7 @@ def test_motion_snapshot_and_position_trace_schema_order_remain_compatible() -> 
         "planned_jerk_degrees_per_second_cubed",
         "mode",
     )
+    assert trace["samples"][0]["write_status"] == "success"
     assert tuple(speed_trace) == (
         "node_id",
         "first_available_sequence",

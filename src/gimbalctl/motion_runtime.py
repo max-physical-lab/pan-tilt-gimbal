@@ -39,7 +39,7 @@ from .motion_axis_profiles import (
     build_motion_axis_profiles,
 )
 from .motion_snapshot import MotionAxisSnapshotV1, MotionStatusSnapshotV1
-from .motion_trace import distribution, samples_after
+from .motion_trace import PositionWriteAttempt, distribution, samples_after
 from .encoder_feedback import EncoderSample
 from .position_feedback import (
     F6_RPM_TO_COORDINATE_DIRECTION as F6_RPM_TO_COORDINATE_DIRECTION,
@@ -138,6 +138,10 @@ class PositionSetpoint:
     acceleration_dps2: float = 0.0
     jerk_dps3: float = 0.0
     is_hold: bool = field(default=False, compare=False)
+    path_id: str | None = None
+    path_progress_normalized: float | None = None
+    path_segment_index: int | None = None
+    path_segment_count: int | None = None
 
 
 @dataclass
@@ -606,6 +610,10 @@ class PlannedMotionRuntime:
                             velocity_dps=reference.velocity_dps,
                             acceleration_dps2=reference.acceleration_dps2,
                             jerk_dps3=reference.jerk_dps3,
+                            path_id=path_tick.path_id,
+                            path_progress_normalized=path_tick.normalized_progress,
+                            path_segment_index=path_tick.segment_index,
+                            path_segment_count=path_tick.segment_count,
                         )
                     )
                     setpoint_axes.add(node_id)
@@ -1204,6 +1212,8 @@ class PlannedMotionRuntime:
         sent_at: float | None = None,
         write_duration_ms: float | None = None,
     ) -> None:
+        """Record a successful legacy write acknowledgement."""
+
         sent_at = time.monotonic() if sent_at is None else sent_at
         if not math.isfinite(sent_at):
             raise ValueError("send time must be finite monotonic time")
@@ -1211,15 +1221,47 @@ class PlannedMotionRuntime:
             not math.isfinite(write_duration_ms) or write_duration_ms < 0
         ):
             raise ValueError("write_duration_ms must be finite and non-negative")
+        duration_ms = 0.0 if write_duration_ms is None else write_duration_ms
+        self.record_write_attempt(
+            setpoint,
+            attempt=PositionWriteAttempt(
+                attempt_started_monotonic_seconds=sent_at - duration_ms / 1000.0,
+                attempt_completed_monotonic_seconds=sent_at,
+                status="success",
+                attempt_duration_ms=duration_ms,
+                write_started_monotonic_seconds=(
+                    sent_at - duration_ms / 1000.0
+                    if write_duration_ms is not None
+                    else None
+                ),
+                write_completed_monotonic_seconds=(
+                    sent_at if write_duration_ms is not None else None
+                ),
+                can_write_duration_ms=write_duration_ms,
+            ),
+        )
+
+    def record_write_attempt(
+        self,
+        setpoint: PositionSetpoint,
+        *,
+        attempt: PositionWriteAttempt,
+    ) -> None:
+        """Record one started F5 attempt, including write errors."""
+
+        sent_at = attempt.attempt_completed_monotonic_seconds
         with self._lock:
             state = self._axes[setpoint.node_id]
             stale_generation = state.generation != setpoint.generation
-            state.command_metrics.record_send(
-                target_coordinate_counts=setpoint.target_coordinate_counts,
-                sent_at=sent_at,
-                stale_generation=stale_generation,
-                is_hold=setpoint.is_hold,
-            )
+            if attempt.status == "success":
+                state.command_metrics.record_send(
+                    target_coordinate_counts=setpoint.target_coordinate_counts,
+                    sent_at=sent_at,
+                    stale_generation=stale_generation,
+                    is_hold=setpoint.is_hold,
+                )
+            else:
+                state.command_metrics.record_write_error()
             trace_fields = {
                 "generation": setpoint.generation,
                 "target_coordinate_counts": setpoint.target_coordinate_counts,
@@ -1232,13 +1274,23 @@ class PlannedMotionRuntime:
                 ),
                 "planned_jerk_degrees_per_second_cubed": round(setpoint.jerk_dps3, 6),
                 "mode": setpoint.mode.value,
+                "stale_generation_at_completion": stale_generation,
+                "path_id": setpoint.path_id,
+                "path_progress_normalized": (
+                    None
+                    if setpoint.path_progress_normalized is None
+                    else round(setpoint.path_progress_normalized, 9)
+                ),
+                "path_segment_index": setpoint.path_segment_index,
+                "path_segment_count": setpoint.path_segment_count,
             }
             if setpoint.is_hold:
                 trace_fields["hold"] = True
             state.position_trace.append(
                 sent_at=sent_at,
-                write_duration_ms=write_duration_ms,
+                write_duration_ms=attempt.can_write_duration_ms,
                 fields=trace_fields,
+                attempt=attempt,
             )
 
     def trace_snapshot(

@@ -820,6 +820,70 @@ def test_position_setpoint_write_serializes_generation_change(mutation: str) -> 
     assert not api.motion_runtime.is_current(setpoint)
 
 
+def test_stale_position_setpoint_is_skipped_without_creating_an_attempt() -> None:
+    api = bare_api()
+    _capture_both_position_references(api)
+    api.motion_runtime.set_waypoints([{1: 20.0, 2: 10.0}])
+    stale_setpoint = api.motion_runtime.step(0.01)[0]
+    api.motion_runtime.set_waypoints([{1: -10.0, 2: 5.0}])
+    attempted_nodes: set[int] = set()
+
+    def unexpected_write(*_args: object, **_kwargs: object) -> None:
+        raise AssertionError("stale setpoint must not begin a CAN write")
+
+    api._send_position_setpoint = unexpected_write
+    api._write_position_setpoints(
+        object(),  # type: ignore[arg-type]
+        [stale_setpoint],
+        attempted_nodes=attempted_nodes,
+    )
+
+    assert attempted_nodes == set()
+    trace = api.motion_runtime.trace_snapshot(stale_setpoint.node_id)
+    assert trace["latest_sequence"] == 0
+    assert trace["samples"] == []
+
+
+def test_position_write_failure_is_recorded_once_without_success_accounting() -> None:
+    api = bare_api()
+    _capture_both_position_references(api)
+    api.motion_runtime.set_waypoints([{1: 20.0, 2: 10.0}])
+    setpoint = api.motion_runtime.step(0.01)[0]
+    attempted_nodes: set[int] = set()
+
+    def failed_write(*_args: object, **_kwargs: object) -> None:
+        raise TimeoutError("CAN TX deadline exceeded")
+
+    api._send_position_setpoint = failed_write
+    with pytest.raises(TimeoutError, match="CAN TX deadline"):
+        api._write_position_setpoints(
+            object(),  # type: ignore[arg-type]
+            [setpoint],
+            attempted_nodes=attempted_nodes,
+        )
+
+    trace = api.motion_runtime.trace_snapshot(setpoint.node_id)
+    row = trace["samples"][0]
+    axis = api.motion_runtime.snapshot()["axes"][str(setpoint.node_id)]
+    assert attempted_nodes == {setpoint.node_id}
+    assert trace["latest_sequence"] == 1
+    assert row["write_status"] == "write_error"
+    assert row["write_error_type"] == "TimeoutError"
+    assert row["write_error_message"] == "CAN TX deadline exceeded"
+    assert row["attempt_completed_monotonic_seconds"] >= row[
+        "attempt_started_monotonic_seconds"
+    ]
+    assert row["write_started_monotonic_seconds"] == row[
+        "attempt_started_monotonic_seconds"
+    ]
+    assert row["write_completed_monotonic_seconds"] == row[
+        "attempt_completed_monotonic_seconds"
+    ]
+    assert row["can_write_duration_ms"] is None
+    assert axis["successful_f5_write_count"] == 0
+    assert axis["f5_write_error_count"] == 1
+
+
 def test_two_axis_trajectory_tick_finishes_both_old_writes_before_retarget() -> None:
     api = bare_api()
     _capture_both_position_references(api)
@@ -882,6 +946,17 @@ def test_two_axis_trajectory_tick_finishes_both_old_writes_before_retarget() -> 
     assert events.index("pan_write_finished") < events.index("tilt_write_finished")
     assert events.index("tilt_write_finished") < events.index("retarget_accepted")
     assert all(not api.motion_runtime.is_current(setpoint) for setpoint in setpoints)
+    for setpoint in setpoints:
+        row = api.motion_runtime.trace_snapshot(setpoint.node_id)["samples"][0]
+        assert row["write_status"] == "success"
+        assert row["path_id"] == setpoint.path_id
+        assert row["path_progress_normalized"] == pytest.approx(
+            setpoint.path_progress_normalized
+        )
+        assert row["path_segment_index"] == setpoint.path_segment_index
+        assert row["attempt_completed_monotonic_seconds"] >= row[
+            "attempt_started_monotonic_seconds"
+        ]
 
 
 @pytest.mark.parametrize(
