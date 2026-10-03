@@ -10,7 +10,7 @@ def _panel() -> str:
 
 
 def _operator_shell(html: str) -> str:
-    return html.split('<details class="diagnostics">', 1)[0]
+    return html.split('<main id="diagnostics-page"', 1)[0]
 
 
 def test_operator_shell_answers_the_core_questions_without_backend_jargon() -> None:
@@ -34,6 +34,9 @@ def test_operator_shell_answers_the_core_questions_without_backend_jargon() -> N
         assert label in shell
 
     assert "診斷與歷史" in html
+    assert 'id="operations-page"' in html
+    assert 'id="diagnostics-page"' in html
+    assert len(re.findall(r'<button[^>]*role="tab"', html)) == 2
 
     for leaked_term in (
         "GPIO17",
@@ -57,6 +60,7 @@ def test_experiment_research_controls_are_not_exposed_in_the_panel() -> None:
         "開始連續路徑",
         "開始速度階梯研究",
         "/api/experiment/motion-speed-ladder",
+        "研究分頁",
     ):
         assert removed_control not in html
 
@@ -71,6 +75,10 @@ def test_hardware_controls_start_locked_until_a_fresh_status_arrives() -> None:
         r'<button[^>]*data-stop[^>]*disabled',
         r'<button[^>]*data-zero[^>]*disabled',
         r'<button[^>]*id="camera-toggle"[^>]*disabled',
+        r'<select[^>]*id="control-mode"[^>]*disabled',
+        r'<input[^>]*id="pose-pan-target"[^>]*disabled',
+        r'<input[^>]*id="pose-tilt-target"[^>]*disabled',
+        r'<input[^>]*id="pose-t-ref"[^>]*disabled',
     )
     for selector in selectors:
         assert re.search(selector, html), selector
@@ -136,11 +144,11 @@ def test_speed_command_readback_and_encoder_motion_are_distinct_evidence() -> No
     assert "ENCODER_SETTLED_WINDOW_MS = 2400" in html
 
 
-def test_diagnostics_are_collapsed_and_raw_events_have_a_separate_layer() -> None:
+def test_diagnostics_are_a_separate_tab_and_raw_events_have_a_separate_layer() -> None:
     html = _panel()
 
-    assert '<details class="diagnostics">' in html
-    assert '<details class="diagnostics" open>' not in html
+    assert '<main id="diagnostics-page" class="tab-page" role="tabpanel" aria-labelledby="diagnostics-tab" hidden>' in html
+    assert '<details class="diagnostics">' not in html
     assert 'const EVENT_LABELS' in html
     assert 'class="event-raw"' in html
     assert "原始資料" in html
@@ -167,3 +175,20 @@ def test_motion_trace_is_lazy_time_bounded_and_gear_corrected() -> None:
     assert "所選時間窗內 Encoder 位移" in html
     assert "取樣間隔最大" in html
     assert "request_monotonic" not in _operator_shell(html)
+
+
+def test_control_modes_are_global_and_pose_intent_is_one_coupled_request() -> None:
+    html = _panel()
+    pose = (PANEL.parent / "gimbal_pose_controls.mjs").read_text(encoding="utf-8")
+
+    assert html.count('id="control-mode"') == 1
+    assert html.count('data-speed data-hold-to-run') == 2
+    assert 'id="pose-pan-target"' in html
+    assert 'id="pose-tilt-target"' in html
+    assert 'id="pose-t-ref"' in html
+    assert 'id="pose-update-rate"' in html
+    assert "t_ref_seconds: tRefSeconds" in pose
+    assert "update_rate_hz: updateRateHz" in pose
+    assert "waypoints: [{pan_degrees: panDegrees, tilt_degrees: tiltDegrees}]" in pose
+    assert "t_ref_path_scaling === true" in pose
+    assert "!tRefPathScalingSupported" in pose

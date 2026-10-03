@@ -42,6 +42,7 @@ PANEL_READY_POLL_SECONDS = 0.2
 RUNTIME_PATHS = (
     "tools/gimbal_panel.py",
     "web/gimbal_panel.html",
+    "web/gimbal_pose_controls.mjs",
     "src/gimbalctl/release_identity.py",
     "src/gimbalctl/__init__.py",
     "tools/gimbal_tailnet_panel_deploy.py",

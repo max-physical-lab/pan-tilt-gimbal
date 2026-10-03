@@ -27,6 +27,8 @@ from gimbalctl.release_identity import runtime_release_identity  # noqa: E402
 
 HTML_PATH = ROOT / "web" / "gimbal_panel.html"
 HTML = HTML_PATH.read_bytes()
+POSE_CONTROLS_PATH = ROOT / "web" / "gimbal_pose_controls.mjs"
+POSE_CONTROLS = POSE_CONTROLS_PATH.read_bytes()
 RELEASE_IDENTITY_PATH = SOURCE_ROOT / "gimbalctl" / "release_identity.py"
 PACKAGE_INIT_PATH = SOURCE_ROOT / "gimbalctl" / "__init__.py"
 TAILNET_DEPLOYMENT_HELPER_PATH = ROOT / "tools" / "gimbal_tailnet_panel_deploy.py"
@@ -198,7 +200,7 @@ def _runtime_identity(component: str) -> dict[str, object]:
         Path(__file__),
         component=component,
         artifact_paths=artifacts,
-        loaded_artifacts={HTML_PATH: HTML},
+        loaded_artifacts={HTML_PATH: HTML, POSE_CONTROLS_PATH: POSE_CONTROLS},
     )
 
 
@@ -256,6 +258,9 @@ class Handler(BaseHTTPRequestHandler):
         path = urlsplit(self.path).path
         if path == "/" or path == "/index.html":
             self._bytes(HTTPStatus.OK, "text/html; charset=utf-8", HTML)
+            return
+        if path == "/gimbal_pose_controls.mjs":
+            self._bytes(HTTPStatus.OK, "text/javascript; charset=utf-8", POSE_CONTROLS)
             return
         if path == "/api/diagnostics/local-release":
             identity = getattr(self.server, "runtime_identity", None)

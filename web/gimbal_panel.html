@@ -6,13 +6,35 @@
   <title>SERVO42D 雲台控制</title>
   <style>
     :root { color-scheme: dark; font-family: system-ui, sans-serif; }
-    body { max-width: 980px; margin: 24px auto; padding: 0 16px 28px; background: #101522; color: #eef3ff; }
+    body { max-width: 1480px; margin: 18px auto; padding: 0 20px 28px; background: #101522; color: #eef3ff; }
     h1, h2, h3, p { margin-top: 0; }
     h1 { margin-bottom: 5px; font-size: clamp(30px, 5vw, 42px); letter-spacing: -.03em; }
     h2 { margin-bottom: 0; font-size: 22px; }
     h3 { margin-bottom: 12px; font-size: 17px; }
     .sub, .hint { color: #9eabc6; }
     .page-header { display: flex; align-items: end; justify-content: space-between; gap: 16px; margin-bottom: 18px; }
+    .power-panel { position: sticky; top: 0; z-index: 5; padding: 12px 16px; backdrop-filter: blur(12px); background: rgba(23, 31, 49, .96); }
+    .power-panel .section-heading { margin-bottom: 8px; }
+    .power-panel h2 { font-size: 18px; }
+    .power-panel > .power-hint { display: none; }
+    .panel-tabs { display: flex; gap: 8px; margin: 12px 0; border-bottom: 1px solid #303b55; }
+    .panel-tabs button { margin: 0; padding: 10px 15px; border-radius: 8px 8px 0 0; background: transparent; color: #9eabc6; }
+    .panel-tabs button[aria-selected="true"] { background: #24314a; color: #eef3ff; box-shadow: inset 0 -2px #62d8ba; }
+    .tab-page[hidden] { display: none; }
+    .operator-workspace { display: grid; grid-template-columns: minmax(0, 1.45fr) minmax(310px, .85fr); align-items: start; gap: 14px; }
+    .operator-controls { min-width: 0; }
+    .operator-controls > .grid { grid-template-columns: repeat(auto-fit, minmax(min(100%, 330px), 1fr)); }
+    .mode-panel { margin-bottom: 12px; }
+    .mode-select-label { display: grid; gap: 5px; min-width: 180px; color: #9eabc6; font-size: 13px; }
+    .mode-select-label select, .pose-fields input, .pose-fields select { width: 100%; box-sizing: border-box; padding: 9px 10px; border: 1px solid #465675; border-radius: 7px; color: #eef3ff; background: #202a40; font: inherit; }
+    .pose-fields { display: grid; grid-template-columns: repeat(4, minmax(110px, 1fr)); gap: 9px; }
+    .pose-fields label { display: grid; gap: 5px; color: #9eabc6; font-size: 13px; }
+    .pose-actions { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 10px; }
+    .pose-actions button { margin: 0; }
+    .camera-panel { position: sticky; top: 126px; margin: 0; }
+    .camera-panel .camera-view { min-height: 210px; }
+    .diagnostics { margin-top: 0; padding: 16px; border: 1px solid #303b55; border-radius: 12px; background: #141c2d; }
+    .diagnostics-title { margin: 0 0 14px; }
     .eyebrow, .kicker { margin-bottom: 5px; color: #62d8ba; font-size: 12px; font-weight: 800; letter-spacing: .12em; text-transform: uppercase; }
     .sub { margin-bottom: 0; }
     .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 360px), 1fr)); gap: 12px; }
@@ -143,6 +165,21 @@
     .event-time { color: #9eabc6; }
     .motion-observation { margin: 8px 0; color: #9eabc6; font-size: 13px; }
     .motion-observation.degraded { color: #ffd38a; }
+    @media (max-width: 850px) {
+      body { padding: 0 12px 24px; }
+      .operator-workspace { grid-template-columns: minmax(0, 1fr); }
+      .camera-panel { position: static; grid-row: 1; }
+      .pose-fields { grid-template-columns: repeat(2, minmax(110px, 1fr)); }
+    }
+    @media (max-width: 520px) {
+      .power-status { gap: 7px 12px; font-size: 13px; }
+      .power-panel { padding: 10px; }
+      .mode-panel, .operator-controls > .grid > .axis { padding: 12px; }
+      .mode-panel .section-heading { align-items: start; }
+      .mode-select-label { min-width: 130px; }
+      .pose-fields { grid-template-columns: 1fr 1fr; }
+      .pose-actions button { flex: 1 1 42%; }
+    }
   </style>
 </head>
 <body>
@@ -153,7 +190,6 @@
       <p class="sub">水平與垂直兩軸</p>
     </div>
   </header>
-
   <section class="power-panel" style="margin-bottom:12px">
     <div class="section-heading">
       <div>
@@ -175,7 +211,139 @@
       <button class="stop" data-motor-power="false" data-manual-cut="true" disabled>切斷兩軸馬達電源…</button>
     </details>
   </section>
+  <nav class="panel-tabs" aria-label="面板分頁" role="tablist">
+    <button id="operations-tab" type="button" role="tab" aria-controls="operations-page" aria-selected="true">操作與影像</button>
+    <button id="diagnostics-tab" type="button" role="tab" aria-controls="diagnostics-page" aria-selected="false">診斷</button>
+  </nav>
 
+  <main id="operations-page" class="tab-page" role="tabpanel" aria-labelledby="operations-tab">
+    <div class="operator-workspace">
+      <div class="operator-controls">
+      <section class="mode-panel" aria-labelledby="mode-title">
+        <div class="section-heading"><div><p class="kicker">控制方式</p><h2 id="mode-title">選擇動作模式</h2></div>
+          <label class="mode-select-label" for="control-mode">模式
+            <select id="control-mode" disabled><option value="speed">角速度</option><option value="position">目標姿態</option></select>
+          </label>
+        </div>
+        <p id="control-mode-hint" class="mode-hint">角速度模式：Pan 與 Tilt 各自按住控制。目標姿態模式：設定相對參考點的兩軸角度與共同時間尺度。</p>
+        <div id="pose-controls" class="pose-controls" hidden>
+          <p class="hint">先擷取兩軸目前 Encoder 位置作為軟體參考點。目標角度是相對參考點的軸座標，不代表絕對方位角、仰角或實際視線角距。T_ref 是名義尺度：單位球路徑角距 π 對應的時間；換算時間不保證馬達實際跟上。控制服務明確支援此請求格式後，才會開放送出。</p>
+          <div class="pose-fields">
+            <label>Pan 相對目標（°）<input id="pose-pan-target" type="number" min="-60" max="60" step="0.1" value="0" disabled></label>
+            <label>Tilt 相對目標（°）<input id="pose-tilt-target" type="number" step="0.1" value="0" disabled></label>
+            <label>T_ref（秒）<input id="pose-t-ref" type="number" min="0.05" max="3600" step="0.05" value="3" disabled></label>
+            <label>位置更新率<select id="pose-update-rate" disabled><option value="100">100 Hz</option><option value="200">200 Hz（待實測）</option><option value="500">500 Hz（待實測）</option></select></label>
+          </div>
+          <div class="pose-actions">
+            <button id="pose-capture" type="button" class="secondary" disabled>擷取兩軸目前位置</button>
+            <button id="pose-move" type="button" class="primary" disabled>移動到目標姿態</button>
+            <button id="pose-stop" type="button" class="stop" disabled>平滑停止</button>
+            <button id="pose-release" type="button" class="secondary" disabled>解除位置參考，回到速度模式</button>
+          </div>
+          <p id="pose-status" class="planned-position-status" role="status" aria-live="polite">等待新鮮位置與控制服務能力確認。</p>
+        </div>
+      </section>
+  <div class="grid">
+    <section class="axis" data-axis="1">
+      <div class="axis-heading">
+        <h2>水平</h2>
+        <span class="axis-id">ID 1</span>
+      </div>
+      <div class="state" id="state-1">讀取中…</div>
+      <div class="axis-control torque-control">
+        <h3>馬達狀態</h3>
+        <div class="torque-row"><span class="torque-state">力矩 <strong class="value" data-field="can">讀取中…</strong></span>
+          <button data-enable aria-pressed="false" disabled>保持</button>
+          <button class="secondary" data-disable aria-pressed="false" disabled>放鬆</button>
+        </div>
+      </div>
+      <div class="readout">
+        <div class="metric" title="以 Encoder 位置變化估算平台輸出角速度"><label>平台角速度</label><span data-field="angular"></span></div>
+        <div class="metric"><label>平台累計角度</label><span data-field="cumulative"></span></div>
+        <div class="metric"><label>驅動器轉速</label><span data-field="speed"></span></div>
+        <div class="metric"><label>單圈 Encoder</label><span data-field="absolute"></span></div>
+        <div class="metric"><label>累計圈數</label><span data-field="carry"></span></div>
+        <div class="metric"><label>歸零座標</label><span data-field="zero"></span></div>
+      </div>
+      <div class="axis-control speed-control">
+        <h3>角速度控制</h3>
+        <label><span data-field="target-label">平台目標角速度</span> <strong class="value" data-field="target">0°/s</strong></label>
+        <input data-speed data-hold-to-run type="range" min="-1000" max="1000" step="1" value="0" aria-label="水平目標速度" aria-describedby="rate-hint-1" disabled>
+        <div class="range-labels"><span>反轉</span><span>停止</span><span>正轉</span></div>
+        <p class="hint rate-hint" id="rate-hint-1">按住並拖動；放開、滑鼠離開或切到背景時會送出停止命令。</p>
+      </div>
+      <button class="stop" data-stop disabled>停止</button>
+      <button class="zero" data-zero disabled title="只改座標，不移動馬達">設為 0°</button>
+      <details class="axis-details">
+        <summary>詳細</summary>
+        <div class="motion-observation" data-field="motion-evidence">等待 Encoder 資料…</div>
+        <div class="motion-observation" data-field="motion-health">狀態讀取中…</div>
+        <div class="motion-observation" data-field="motion-timing">控制延遲：等待速度命令</div>
+        <div class="readout">
+          <div class="metric"><label>原始 Encoder</label><span data-field="raw"></span></div>
+          <div class="metric"><label title="SERVO42D 馬達軸位置誤差">馬達位置誤差</label><span data-field="angle-error"></span></div>
+        </div>
+      </details>
+    </section>
+
+    <section class="axis" data-axis="2">
+      <div class="axis-heading">
+        <h2>垂直</h2>
+        <span class="axis-id">ID 2</span>
+      </div>
+      <div class="state" id="state-2">讀取中…</div>
+      <div class="axis-control torque-control">
+        <h3>馬達狀態</h3>
+        <div class="torque-row"><span class="torque-state">力矩 <strong class="value" data-field="can">讀取中…</strong></span>
+          <button data-enable aria-pressed="false" disabled>保持</button>
+          <button class="secondary" data-disable aria-pressed="false" disabled>放鬆</button>
+        </div>
+      </div>
+      <div class="readout">
+        <div class="metric" title="以 Encoder 位置變化估算平台輸出角速度"><label>平台角速度</label><span data-field="angular"></span></div>
+        <div class="metric"><label>平台累計角度</label><span data-field="cumulative"></span></div>
+        <div class="metric"><label>驅動器轉速</label><span data-field="speed"></span></div>
+        <div class="metric"><label>單圈 Encoder</label><span data-field="absolute"></span></div>
+        <div class="metric"><label>累計圈數</label><span data-field="carry"></span></div>
+        <div class="metric"><label>歸零座標</label><span data-field="zero"></span></div>
+      </div>
+      <div class="axis-control speed-control">
+        <h3>角速度控制</h3>
+        <label><span data-field="target-label">平台目標角速度</span> <strong class="value" data-field="target">0°/s</strong></label>
+        <input data-speed data-hold-to-run type="range" min="-1000" max="1000" step="1" value="0" aria-label="垂直目標速度" aria-describedby="rate-hint-2" disabled>
+        <div class="range-labels"><span>反轉</span><span>停止</span><span>正轉</span></div>
+        <p class="hint rate-hint" id="rate-hint-2">按住並拖動；放開、滑鼠離開或切到背景時會送出停止命令。</p>
+      </div>
+      <button class="stop" data-stop disabled>停止</button>
+      <button class="zero" data-zero disabled title="只改座標，不移動馬達">設為 0°</button>
+      <details class="axis-details">
+        <summary>詳細</summary>
+        <div class="motion-observation" data-field="motion-evidence">等待 Encoder 資料…</div>
+        <div class="motion-observation" data-field="motion-health">狀態讀取中…</div>
+        <div class="motion-observation" data-field="motion-timing">控制延遲：等待速度命令</div>
+        <div class="readout">
+          <div class="metric"><label>原始 Encoder</label><span data-field="raw"></span></div>
+          <div class="metric"><label title="SERVO42D 馬達軸位置誤差">馬達位置誤差</label><span data-field="angle-error"></span></div>
+        </div>
+      </details>
+    </section>
+  </div>
+      </div>
+  <section class="camera-panel">
+    <div class="camera-head">
+      <div><p class="kicker">影像</p><h2>鏡頭</h2></div>
+      <span id="camera-state" class="camera-status off">關閉</span>
+    </div>
+    <div id="camera-view" class="camera-view">
+      <iframe id="camera-frame" title="Pi camera module live view" src="about:blank" allow="autoplay; fullscreen; picture-in-picture"></iframe>
+      <div id="camera-off" class="camera-off">鏡頭關閉</div>
+      <div id="camera-error" class="camera-error">影像暫時無法連線，正在重試…</div>
+    </div>
+    <button id="camera-toggle" type="button" class="primary" disabled>開啟鏡頭</button>
+  </section>
+    </div>
+  </main>
+  <main id="diagnostics-page" class="tab-page" role="tabpanel" aria-labelledby="diagnostics-tab" hidden>
   <section class="fan-panel" aria-label="Pi 主機板散熱">
     <div class="section-heading">
       <div><p class="kicker">主機板散熱</p><h2>Pi 風扇</h2></div>
@@ -204,141 +372,8 @@
     </div>
     <p id="fan-warning" class="fan-warning" hidden></p>
   </section>
-
-  <div class="grid">
-    <section class="axis" data-axis="1">
-      <div class="axis-heading">
-        <h2>水平</h2>
-        <span class="axis-id">ID 1</span>
-      </div>
-      <div class="state" id="state-1">讀取中…</div>
-      <div class="axis-mode"><label>動作模式<select data-control-mode><option value="speed">角速度：按住並控制方向／速度</option><option value="position">目標位置：輸入角度後平滑到位</option></select></label><p class="mode-hint">模式各軸獨立；切換不會自動斷電或改變保持狀態。</p></div>
-      <div class="axis-control torque-control">
-        <h3>馬達狀態</h3>
-        <div class="torque-row"><span class="torque-state">力矩 <strong class="value" data-field="can">讀取中…</strong></span>
-          <button data-enable aria-pressed="false" disabled>保持</button>
-          <button class="secondary" data-disable aria-pressed="false" disabled>放鬆</button>
-        </div>
-      </div>
-      <div class="readout">
-        <div class="metric" title="以 Encoder 位置變化估算平台輸出角速度"><label>平台角速度</label><span data-field="angular"></span></div>
-        <div class="metric"><label>平台累計角度</label><span data-field="cumulative"></span></div>
-        <div class="metric"><label>驅動器轉速</label><span data-field="speed"></span></div>
-        <div class="metric"><label>單圈 Encoder</label><span data-field="absolute"></span></div>
-        <div class="metric"><label>累計圈數</label><span data-field="carry"></span></div>
-        <div class="metric"><label>歸零座標</label><span data-field="zero"></span></div>
-      </div>
-      <div class="axis-control speed-control">
-        <h3>角速度控制</h3>
-        <label><span data-field="target-label">平台目標角速度</span> <strong class="value" data-field="target">0°/s</strong></label>
-        <input data-speed data-hold-to-run type="range" min="-1000" max="1000" step="1" value="0" aria-label="水平目標速度" aria-describedby="rate-hint-1" disabled>
-        <div class="range-labels"><span>反轉</span><span>停止</span><span>正轉</span></div>
-        <p class="hint rate-hint" id="rate-hint-1">按住並拖動；放開、滑鼠離開或切到背景時會送出停止命令。</p>
-      </div>
-      <div class="axis-control planned-position-control" data-position-controls hidden>
-        <h3>靜態目標位置</h3>
-        <div class="planned-range">
-          <label>最小角度（相對參考點）<input data-range-min type="number" min="-90" max="90" step="1" value="-60"></label>
-          <label>最大角度（相對參考點）<input data-range-max type="number" min="-90" max="90" step="1" value="60"></label>
-        </div>
-        <p class="hint">先在安全位置擷取目前 Encoder 作為 0°。這是軟體行程範圍，不是實體止擋；移動前請確認機構有足夠空間。</p>
-        <button type="button" data-position-capture disabled>擷取目前位置作為參考點</button>
-        <label>移動目標 <strong class="value" data-position-target-label>0°</strong>
-          <input data-position-target type="number" min="-60" max="60" step="0.1" value="0" disabled>
-        </label>
-        <button type="button" data-position-move disabled>平滑移動到目標</button>
-        <button type="button" class="secondary" data-position-release disabled>回到速度控制</button>
-        <p class="planned-position-status" data-position-status>尚未建立 Encoder 參考點</p>
-      </div>
-      <button class="stop" data-stop disabled>停止</button>
-      <button class="zero" data-zero disabled title="只改座標，不移動馬達">設為 0°</button>
-      <details class="axis-details">
-        <summary>詳細</summary>
-        <div class="motion-observation" data-field="motion-evidence">等待 Encoder 資料…</div>
-        <div class="motion-observation" data-field="motion-health">狀態讀取中…</div>
-        <div class="motion-observation" data-field="motion-timing">控制延遲：等待速度命令</div>
-        <div class="readout">
-          <div class="metric"><label>原始 Encoder</label><span data-field="raw"></span></div>
-          <div class="metric"><label title="SERVO42D 馬達軸位置誤差">馬達位置誤差</label><span data-field="angle-error"></span></div>
-        </div>
-      </details>
-    </section>
-
-    <section class="axis" data-axis="2">
-      <div class="axis-heading">
-        <h2>垂直</h2>
-        <span class="axis-id">ID 2</span>
-      </div>
-      <div class="state" id="state-2">讀取中…</div>
-      <div class="axis-mode"><label>動作模式<select data-control-mode><option value="speed">角速度：按住並控制方向／速度</option><option value="position">目標位置：輸入角度後平滑到位</option></select></label><p class="mode-hint">模式各軸獨立；切換不會自動斷電或改變保持狀態。</p></div>
-      <div class="axis-control torque-control">
-        <h3>馬達狀態</h3>
-        <div class="torque-row"><span class="torque-state">力矩 <strong class="value" data-field="can">讀取中…</strong></span>
-          <button data-enable aria-pressed="false" disabled>保持</button>
-          <button class="secondary" data-disable aria-pressed="false" disabled>放鬆</button>
-        </div>
-      </div>
-      <div class="readout">
-        <div class="metric" title="以 Encoder 位置變化估算平台輸出角速度"><label>平台角速度</label><span data-field="angular"></span></div>
-        <div class="metric"><label>平台累計角度</label><span data-field="cumulative"></span></div>
-        <div class="metric"><label>驅動器轉速</label><span data-field="speed"></span></div>
-        <div class="metric"><label>單圈 Encoder</label><span data-field="absolute"></span></div>
-        <div class="metric"><label>累計圈數</label><span data-field="carry"></span></div>
-        <div class="metric"><label>歸零座標</label><span data-field="zero"></span></div>
-      </div>
-      <div class="axis-control speed-control">
-        <h3>角速度控制</h3>
-        <label><span data-field="target-label">平台目標角速度</span> <strong class="value" data-field="target">0°/s</strong></label>
-        <input data-speed data-hold-to-run type="range" min="-1000" max="1000" step="1" value="0" aria-label="垂直目標速度" aria-describedby="rate-hint-2" disabled>
-        <div class="range-labels"><span>反轉</span><span>停止</span><span>正轉</span></div>
-        <p class="hint rate-hint" id="rate-hint-2">按住並拖動；放開、滑鼠離開或切到背景時會送出停止命令。</p>
-      </div>
-      <div class="axis-control planned-position-control" data-position-controls hidden>
-        <h3>靜態目標位置</h3>
-        <div class="planned-range">
-          <label>最小角度（相對參考點）<input data-range-min type="number" min="-46080" max="0" step="1" value="-360"></label>
-          <label>最大角度（相對參考點）<input data-range-max type="number" min="0" max="46080" step="1" value="360"></label>
-        </div>
-        <label class="full-f5-range"><input data-full-f5-range type="checkbox" checked> 使用 Tilt 全部可用行程（由 SERVO42D 24 位元位置座標限制）</label>
-        <p class="hint">先在安全位置擷取目前 Encoder 作為 0°。Tilt 不設固定圈數上限；其軟體範圍依目前座標計算，仍須確認機構周圍有足夠空間。</p>
-        <button type="button" data-position-capture disabled>擷取目前位置作為參考點</button>
-        <label>移動目標 <strong class="value" data-position-target-label>0°</strong>
-          <input data-position-target type="number" min="-360" max="360" step="0.1" value="0" disabled>
-        </label>
-        <button type="button" data-position-move disabled>平滑移動到目標</button>
-        <button type="button" class="secondary" data-position-release disabled>回到速度控制</button>
-        <p class="planned-position-status" data-position-status>尚未建立 Encoder 參考點</p>
-      </div>
-      <button class="stop" data-stop disabled>停止</button>
-      <button class="zero" data-zero disabled title="只改座標，不移動馬達">設為 0°</button>
-      <details class="axis-details">
-        <summary>詳細</summary>
-        <div class="motion-observation" data-field="motion-evidence">等待 Encoder 資料…</div>
-        <div class="motion-observation" data-field="motion-health">狀態讀取中…</div>
-        <div class="motion-observation" data-field="motion-timing">控制延遲：等待速度命令</div>
-        <div class="readout">
-          <div class="metric"><label>原始 Encoder</label><span data-field="raw"></span></div>
-          <div class="metric"><label title="SERVO42D 馬達軸位置誤差">馬達位置誤差</label><span data-field="angle-error"></span></div>
-        </div>
-      </details>
-    </section>
-  </div>
-
-  <section class="camera-panel">
-    <div class="camera-head">
-      <div><p class="kicker">影像</p><h2>鏡頭</h2></div>
-      <span id="camera-state" class="camera-status off">關閉</span>
-    </div>
-    <div id="camera-view" class="camera-view">
-      <iframe id="camera-frame" title="Pi camera module live view" src="about:blank" allow="autoplay; fullscreen; picture-in-picture"></iframe>
-      <div id="camera-off" class="camera-off">鏡頭關閉</div>
-      <div id="camera-error" class="camera-error">影像暫時無法連線，正在重試…</div>
-    </div>
-    <button id="camera-toggle" type="button" class="primary" disabled>開啟鏡頭</button>
-  </section>
-
-  <details class="diagnostics">
-    <summary>診斷與歷史</summary>
+  <section class="diagnostics" aria-labelledby="diagnostics-title">
+    <h2 id="diagnostics-title" class="diagnostics-title">診斷與歷史</h2>
     <div class="diagnostics-content">
       <p class="fan-note">IMU 曲線保留約 52 Hz 原始樣本；超過 1 分鐘以峰值保留方式降採樣。系統曲線約每 5 秒記錄一次。</p>
       <div class="diagnostic-block telemetry-panel" data-telemetry-panel="imu">
@@ -419,11 +454,11 @@
         <div id="event-history" class="event-list">等待事件資料…</div>
       </div>
     </div>
-  </details>
+  </section>
+  </main>
 
-  <div id="log" class="message" role="status" aria-live="polite">準備就緒</div>
-
-  <script>
+  <script type="module">
+    import {createPoseControlPanel} from '/gimbal_pose_controls.mjs';
     const log = document.querySelector('#log');
     const show = value => { log.textContent = typeof value === 'string' ? value : JSON.stringify(value, null, 2); };
     const pendingMutationKeys = new Map();
@@ -593,7 +628,9 @@
     const encoderMotionHistory = new Map();
     const latestAxisStatus = new Map();
     const latestMotionStatus = new Map();
-    const positionUiMode = new Map();
+    const controlMode = document.querySelector('#control-mode');
+    let currentStatusAgeSeconds = null;
+    let currentMotorPowerOn = false;
     const ENCODER_COUNTS_PER_MOTOR_REV = 16384;
     const ENCODER_MOTION_WINDOW_MS = 4000;
     const ENCODER_MOTION_STALE_SECONDS = 2.5;
@@ -1552,7 +1589,7 @@
         <path class="trace-target" d="${targetPath}"/><path class="trace-encoder" d="${encoderPath}"/>${driverDots}`;
     }
     async function refreshMotionTrace() {
-      if (motionTraceInFlight || !document.querySelector('.diagnostics').open || !motionTraceDetails.open) return;
+      if (motionTraceInFlight || document.querySelector('#diagnostics-page').hidden || !motionTraceDetails.open) return;
       motionTraceInFlight = true;
       try {
         const axisId = document.querySelector('#motion-trace-axis').value;
@@ -1780,47 +1817,7 @@
       latestAxisStatus.set(id, axis);
       const hasPositionReference = motionAxis.reference_captured === true;
       latestMotionStatus.set(id, motionAxis);
-      const positionState = String(motionAxis.state || (hasPositionReference ? 'ready' : 'speed'));
-      const positionMode = hasPositionReference || positionUiMode.get(id) === 'position';
-      if (hasPositionReference) positionUiMode.set(id, 'position');
-      const modeSelect = card.querySelector('[data-control-mode]');
-      modeSelect.value = positionMode ? 'position' : 'speed';
-      card.querySelector('.speed-control').hidden = positionMode;
-      card.querySelector('[data-position-controls]').hidden = !positionMode;
-      const configuredRange = motionAxis.position_range_degrees || {};
-      const rangeMin = card.querySelector('[data-range-min]');
-      const rangeMax = card.querySelector('[data-range-max]');
-      if (hasPositionReference) {
-        if (Number.isFinite(Number(configuredRange.minimum)) && document.activeElement !== rangeMin) rangeMin.value = configuredRange.minimum;
-        if (Number.isFinite(Number(configuredRange.maximum)) && document.activeElement !== rangeMax) rangeMax.value = configuredRange.maximum;
-      }
-      const positionTarget = card.querySelector('[data-position-target]');
-      const minimum = Number(rangeMin.value);
-      const maximum = Number(rangeMax.value);
-      if (Number.isFinite(minimum) && Number.isFinite(maximum) && minimum < maximum) {
-        positionTarget.min = String(minimum);
-        positionTarget.max = String(maximum);
-        const selectedTarget = Math.max(minimum, Math.min(maximum, Number(positionTarget.value)));
-        if (document.activeElement !== positionTarget) positionTarget.value = String(selectedTarget);
-        card.querySelector('[data-position-target-label]').textContent = `${Number(positionTarget.value).toFixed(1)}°`;
-      }
-      const positionStateLabels = {
-        speed: '速度控制模式', ready: '參考點已建立，可規劃移動', moving: '平滑路徑執行中',
-        stopping: '正在平滑減速', settling: '等待 Encoder 到位回讀', settled: '已到位並由 Encoder 確認',
-        fault: `控制故障：${motionAxis.write_error || '請檢查 CAN 與馬達狀態'}`,
-      };
-      const measuredRate = finiteNumber(motionAxis.measured_update_rate_hz);
-      const trackingError = finiteNumber(motionAxis.tracking_error_degrees);
-      const plannedPeakRate = finiteNumber(motionAxis.planned_peak_velocity_degrees_per_second);
-      const observedPeakRate = finiteNumber(motionAxis.observed_peak_velocity_degrees_per_second);
-      const peakSummary = plannedPeakRate == null ? ''
-        : `／規劃峰值 ${fmt(plannedPeakRate, 2)}°/s${motionAxis.velocity_cap_reached ? '（已達 cap）' : '（cap 未達）'}`;
-      const observedSummary = observedPeakRate == null || !motionAxis.observed_speed_sample_count
-        ? ''
-        : `／0x32 觀測峰值 ${fmt(observedPeakRate, 2)}°/s（${motionAxis.observed_speed_sample_count} 筆）`;
-      card.querySelector('[data-position-status]').textContent = hasPositionReference
-        ? `${positionStateLabels[positionState] || positionState}${trackingError == null ? '' : `／位置誤差 ${fmt(trackingError, 3)}°`}${measuredRate == null ? '' : `／F5 ${fmt(measuredRate, 1)} Hz`}${peakSummary}${observedSummary}`
-        : '範圍以擷取當下 Encoder 位置為 0°；尚未歸零或尋找原點。';
+      const positionMode = controlMode.value === 'position';
       const gearRatio = axisGearReductionRatio(axis);
       card.querySelector('[data-field="target-label"]').textContent = gearRatio == null
         ? '馬達目標轉速' : '平台目標角速度';
@@ -1857,11 +1854,6 @@
         card.querySelector('[data-disable]').setAttribute('aria-pressed', 'false');
         card.querySelector('[data-stop]').disabled = true;
         card.querySelector('[data-zero]').disabled = true;
-        modeSelect.disabled = true;
-        card.querySelector('[data-position-capture]').disabled = true;
-        positionTarget.disabled = true;
-        card.querySelector('[data-position-move]').disabled = true;
-        card.querySelector('[data-position-release]').disabled = true;
         return;
       }
       state.innerHTML = '<span class="ok">在線</span>';
@@ -1913,29 +1905,18 @@
       speed.disabled = positionMode || actionBusy || !motorPowerOn || !axis.can_enabled;
       const holdButton = card.querySelector('[data-enable]');
       const releaseButton = card.querySelector('[data-disable]');
-      holdButton.disabled = actionBusy || !motorPowerOn || axis.can_enabled === true;
-      releaseButton.disabled = actionBusy || !motorPowerOn || axis.can_enabled !== true;
+      holdButton.disabled = actionBusy || !motorPowerOn || axis.can_enabled === true || hasPositionReference;
+      releaseButton.disabled = actionBusy || !motorPowerOn || axis.can_enabled !== true || hasPositionReference;
       holdButton.setAttribute('aria-pressed', String(axis.can_enabled === true));
       releaseButton.setAttribute('aria-pressed', String(axis.can_enabled === false));
       card.querySelector('[data-stop]').disabled = actionBusy || !motorPowerOn;
       card.querySelector('[data-zero]').disabled = actionBusy || !motorPowerOn || hasPositionReference;
-      modeSelect.disabled = actionBusy;
-      rangeMin.disabled = actionBusy || hasPositionReference;
-      rangeMax.disabled = actionBusy || hasPositionReference;
-      const positionReady = ['ready', 'settled'].includes(positionState);
-      card.querySelector('[data-position-capture]').disabled = actionBusy || !motorPowerOn
-        || !axis.can_enabled || hasPositionReference;
-      positionTarget.disabled = actionBusy || !motorPowerOn || !axis.can_enabled
-        || !hasPositionReference || !positionReady;
-      card.querySelector('[data-position-move]').disabled = positionTarget.disabled;
-      card.querySelector('[data-position-release]').disabled = actionBusy
-        || !hasPositionReference || !positionReady;
-      card.querySelector('[data-enable]').disabled ||= hasPositionReference;
-      card.querySelector('[data-disable]').disabled ||= hasPositionReference;
     }
     function renderUnavailable() {
       latestAxisStatus.clear();
       latestMotionStatus.clear();
+      currentMotorPowerOn = false;
+      currentStatusAgeSeconds = null;
       recordTelemetryGap();
       const systemState = document.querySelector('[data-telemetry-panel="system"] [data-telemetry-state]');
       systemState.textContent = '無資料';
@@ -1963,16 +1944,13 @@
         card.querySelector('[data-disable]').disabled = true;
         card.querySelector('[data-stop]').disabled = true;
         card.querySelector('[data-zero]').disabled = true;
-        card.querySelector('[data-control-mode]').disabled = true;
-        card.querySelector('[data-position-capture]').disabled = true;
-        card.querySelector('[data-position-target]').disabled = true;
-        card.querySelector('[data-position-move]').disabled = true;
-        card.querySelector('[data-position-release]').disabled = true;
       });
       document.querySelectorAll('[data-motor-power]').forEach(button => {
         button.disabled = true;
         button.hidden = true;
       });
+      controlMode.disabled = true;
+      poseController?.render();
       renderFan(null);
       document.querySelector('#camera-state').textContent = '無法連線';
       document.querySelector('#camera-state').className = 'camera-status off';
@@ -2335,6 +2313,8 @@
     }
     function render(data) {
       const motorPowerOn = Boolean(data.gimbal.motor_power && data.gimbal.motor_power.enabled);
+      currentMotorPowerOn = motorPowerOn;
+      currentStatusAgeSeconds = finiteNumber(data.gimbal.status_age_seconds);
       const health = data.gimbal.system_health || {};
       telemetryGapRecorded = false;
       const healthAge = finiteNumber(health.age_seconds);
@@ -2399,6 +2379,10 @@
         data.gimbal.status_age_seconds,
         data.gimbal.motion_control?.axes?.[String(axis.node_id)] || {},
       ));
+      if ([1, 2].some(id => latestMotionStatus.get(id)?.reference_captured === true)) {
+        controlMode.value = 'position';
+      }
+      poseController?.render();
       document.querySelectorAll('[data-motor-power]').forEach(button => {
         const wantsPowerOn = button.dataset.motorPower === 'true';
         button.hidden = wantsPowerOn ? motorPowerOn : !motorPowerOn;
@@ -2410,11 +2394,14 @@
       if (refreshInFlight) return;
       refreshInFlight = true;
       try {
-        const [gimbalResult, fanResult] = await Promise.allSettled([
+        const [gimbalResult, fanResult, pathResult] = await Promise.allSettled([
           call('/api/status'),
           call('/api/fan/status'),
+          call('/api/motion/position/path/status'),
         ]);
         const fan = fanResult.status === 'fulfilled' ? fanResult.value.fan : null;
+        if (pathResult.status === 'fulfilled') poseController?.updatePathStatus(pathResult.value);
+        else poseController?.updatePathStatus(null);
         if (gimbalResult.status === 'fulfilled') {
           setControlOwnerFromStatus(gimbalResult.value);
           gimbalResult.value.gimbal.fan = fan;
@@ -2425,6 +2412,7 @@
           renderFan(fan);
           show('雲台狀態暫時無法更新');
         }
+        poseController?.render();
       }
       finally { refreshInFlight = false; }
     }
@@ -2574,84 +2562,34 @@
       scheduleSpeedFlush(id, rpm === 0);
       if (state.desired !== 0) startSpeedHeartbeat(id);
     }
+    const poseController = createPoseControlPanel({
+      call,
+      action,
+      modeSelect: controlMode,
+      getSnapshot: () => ({
+        motorPowerOn: currentMotorPowerOn,
+        statusAgeSeconds: currentStatusAgeSeconds,
+        axesById: Object.fromEntries(latestAxisStatus),
+        motionById: Object.fromEntries(latestMotionStatus),
+        actionBusy,
+      }),
+      stopAxis(nodeId) {
+        return call('/api/motor/stop', {
+          method: 'POST', body: JSON.stringify({node_id: nodeId}),
+        });
+      },
+      clearSpeedLease(nodeId) {
+        const localSpeed = speedState.get(nodeId);
+        if (!localSpeed) return;
+        localSpeed.desired = 0;
+        localSpeed.leaseSpeed = 0;
+        localSpeed.leaseGeneration = null;
+        stopSpeedHeartbeat(nodeId);
+      },
+    });
     document.querySelectorAll('.axis').forEach(card => {
       const id = Number(card.dataset.axis);
       const speedControl = card.querySelector('[data-speed]');
-      const modeSelect = card.querySelector('[data-control-mode]');
-      const positionControls = card.querySelector('[data-position-controls]');
-      const positionTarget = card.querySelector('[data-position-target]');
-      const fullF5Range = card.querySelector('[data-full-f5-range]');
-      const rangeMin = card.querySelector('[data-range-min]');
-      const rangeMax = card.querySelector('[data-range-max]');
-      if (fullF5Range) {
-        rangeMin.disabled = fullF5Range.checked;
-        rangeMax.disabled = fullF5Range.checked;
-        fullF5Range.addEventListener('change', () => {
-          rangeMin.disabled = fullF5Range.checked;
-          rangeMax.disabled = fullF5Range.checked;
-        });
-      }
-      modeSelect.addEventListener('change', () => {
-        const hasReference = latestMotionStatus.get(id)?.reference_captured === true;
-        if (modeSelect.value === 'speed' && hasReference) {
-          modeSelect.value = 'position';
-          show('完成目前路徑並按「回到速度控制」後，才能切換控制模式。');
-          return;
-        }
-        positionUiMode.set(id, modeSelect.value);
-        card.querySelector('.speed-control').hidden = modeSelect.value === 'position';
-        positionControls.hidden = modeSelect.value !== 'position';
-      });
-      for (const input of [card.querySelector('[data-range-min]'), card.querySelector('[data-range-max]')]) {
-        input.addEventListener('input', () => {
-          if (fullF5Range?.checked) return;
-          const minimum = Number(card.querySelector('[data-range-min]').value);
-          const maximum = Number(card.querySelector('[data-range-max]').value);
-          if (!Number.isFinite(minimum) || !Number.isFinite(maximum) || minimum >= maximum) return;
-          positionTarget.min = String(minimum);
-          positionTarget.max = String(maximum);
-          const value = Math.max(minimum, Math.min(maximum, Number(positionTarget.value)));
-          positionTarget.value = String(value);
-          card.querySelector('[data-position-target-label]').textContent = `${value.toFixed(1)}°`;
-        });
-      }
-      positionTarget.addEventListener('input', () => {
-        const value = Number(positionTarget.value);
-        if (Number.isFinite(value)) card.querySelector('[data-position-target-label]').textContent = `${value.toFixed(1)}°`;
-      });
-      card.querySelector('[data-position-capture]').addEventListener('click', () => action(async () => {
-        const minimum = Number(rangeMin.value);
-        const maximum = Number(rangeMax.value);
-        const useFullF5Range = fullF5Range?.checked === true;
-        if (!useFullF5Range && (!Number.isFinite(minimum) || !Number.isFinite(maximum) || minimum >= maximum)) {
-          throw new Error('請設定有效的最小與最大角度。');
-        }
-        await call('/api/motion/position/reference', {
-          method: 'POST',
-          body: JSON.stringify({
-            node_id: id,
-            minimum_angle_deg: useFullF5Range ? null : minimum,
-            maximum_angle_deg: useFullF5Range ? null : maximum,
-          }),
-        });
-        positionUiMode.set(id, 'position');
-        const localSpeed = speedState.get(id);
-        if (localSpeed) {
-          localSpeed.desired = 0;
-          localSpeed.leaseGeneration = null;
-          stopSpeedHeartbeat(id);
-        }
-      }, '已擷取位置參考點'));
-      card.querySelector('[data-position-move]').addEventListener('click', () => action(() => call(
-        '/api/motion/position/target',
-        {method: 'POST', body: JSON.stringify({node_id: id, target_degrees: Number(positionTarget.value)})},
-      ), '平滑路徑已送至 Pi 執行'));
-      card.querySelector('[data-position-release]').addEventListener('click', () => action(async () => {
-        await call('/api/motion/position/release', {
-          method: 'POST', body: JSON.stringify({node_id: id}),
-        });
-        positionUiMode.set(id, 'speed');
-      }, '已回到速度控制模式'));
       let heldInput = null;
       const releaseHeldInput = (kind, event) => {
         if (!heldInput || heldInput.kind !== kind) return;
@@ -2836,7 +2774,14 @@
     document.querySelector('#motion-trace-axis').addEventListener('change', refreshMotionTrace);
     document.querySelector('#motion-trace-window').addEventListener('change', refreshMotionTrace);
     document.querySelector('#motion-trace-details').addEventListener('toggle', refreshMotionTrace);
-    document.querySelector('.diagnostics').addEventListener('toggle', refreshMotionTrace);
+    document.querySelectorAll('[role="tab"]').forEach(tab => tab.addEventListener('click', () => {
+      const showDiagnostics = tab.id === 'diagnostics-tab';
+      document.querySelector('#operations-page').hidden = showDiagnostics;
+      document.querySelector('#diagnostics-page').hidden = !showDiagnostics;
+      document.querySelector('#operations-tab').setAttribute('aria-selected', String(!showDiagnostics));
+      document.querySelector('#diagnostics-tab').setAttribute('aria-selected', String(showDiagnostics));
+      if (showDiagnostics) refreshMotionTrace();
+    }));
     syncTelemetryControls();
     renderTelemetryHistory();
     startImuSampleStream();

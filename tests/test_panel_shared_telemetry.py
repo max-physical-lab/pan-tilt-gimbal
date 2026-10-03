@@ -322,10 +322,17 @@ assert.deepEqual(boundary.map(sample => sample.timestamp), [now - retention, now
 def test_dashboard_inline_javascript_parses() -> None:
     runtime = r"""
 const fs = require('node:fs');
+const childProcess = require('node:child_process');
 const page = fs.readFileSync(0, 'utf8');
-const scripts = [...page.matchAll(/<script>([\s\S]*?)<\/script>/g)];
+const scripts = [...page.matchAll(/<script(?:\s[^>]*)?>([\s\S]*?)<\/script>/g)];
 if (!scripts.length) throw new Error('dashboard inline script was not found');
-for (const [, script] of scripts) new Function(script);
+for (const [, script] of scripts) {
+  const result = childProcess.spawnSync(process.execPath, ['--check', '--input-type=module'], {
+    input: script,
+    encoding: 'utf8',
+  });
+  if (result.status !== 0) throw new Error(result.stderr || 'inline module syntax check failed');
+}
 """
     result = subprocess.run(
         [shutil.which("node") or "node", "-e", runtime],

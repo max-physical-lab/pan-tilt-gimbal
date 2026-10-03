@@ -1,0 +1,103 @@
+from __future__ import annotations
+
+import shutil
+import subprocess
+
+import pytest
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="Node.js is needed to run the isolated panel module contract")
+def test_pose_request_payload_and_capability_interlock() -> None:
+    source = r"""
+      import assert from 'node:assert/strict';
+      import {buildPosePathRequest, createPoseControlPanel} from './web/gimbal_pose_controls.mjs';
+
+      const elements = new Map();
+      function element(id) {
+        if (!elements.has(id)) elements.set(id, {
+          id, disabled: true, hidden: false, value: '', textContent: '',
+          listeners: {}, addEventListener(name, callback) { this.listeners[name] = callback; },
+          setAttribute(name, value) { this[name] = value; },
+          removeAttribute(name) { delete this[name]; },
+        });
+        return elements.get(id);
+      }
+      const axes = [1, 2].map(id => ({
+        dataset: {axis: String(id)},
+        querySelector(selector) { return element(`axis-${id}-${selector}`); },
+      }));
+      globalThis.document = {
+        querySelector(selector) { return element(selector); },
+        querySelectorAll(selector) { return selector === '.axis' ? axes : []; },
+      };
+      const snapshot = {
+        motorPowerOn: true,
+        statusAgeSeconds: 0.1,
+        actionBusy: false,
+        axesById: {
+          1: {online: true, can_enabled: true},
+          2: {online: true, can_enabled: true},
+        },
+        motionById: {
+          1: {reference_captured: true, state: 'ready', position_range_degrees: {minimum: -60, maximum: 60}},
+          2: {reference_captured: true, state: 'ready', position_range_degrees: {minimum: -360, maximum: 360}},
+        },
+      };
+      const modeSelect = element('#control-mode');
+      modeSelect.value = 'position';
+      const calls = [];
+      const panel = createPoseControlPanel({
+        call: async (path, options) => {
+          calls.push({path, options});
+          return {status: 'ok'};
+        },
+        action: async callback => callback(),
+        modeSelect,
+        getSnapshot: () => snapshot,
+        stopAxis: async () => {},
+        clearSpeedLease: () => {},
+      });
+      const move = element('#pose-move');
+      const control = element('#pose-controls');
+      panel.updatePathStatus({});
+      assert.equal(move.disabled, true, 'no capability readback must lock motion');
+      assert.equal(control.hidden, false);
+      await assert.rejects(move.listeners.click(), /未確認支援 T_ref 姿態路徑/);
+      assert.equal(calls.length, 0, 'missing capability must not dispatch a motion request');
+      panel.updatePathStatus({capabilities: {t_ref_path_scaling: false}});
+      assert.equal(move.disabled, true, 'explicitly unsupported capability must lock motion');
+      await assert.rejects(move.listeners.click(), /未確認支援 T_ref 姿態路徑/);
+      assert.equal(calls.length, 0, 'unsupported capability must not dispatch a motion request');
+      panel.updatePathStatus({capabilities: {t_ref_path_scaling: true}, path: null});
+      assert.equal(move.disabled, false, 'fresh state and explicit capability allow motion');
+      element('#pose-pan-target').value = '-12.5';
+      element('#pose-tilt-target').value = '24';
+      element('#pose-t-ref').value = '2.4';
+      element('#pose-update-rate').value = '500';
+      await move.listeners.click();
+      assert.equal(calls.length, 1);
+      assert.equal(calls[0].path, '/api/motion/position/path');
+      assert.equal(calls[0].options.method, 'POST');
+      assert.deepEqual(JSON.parse(calls[0].options.body), {
+        action: 'start',
+        waypoints: [{pan_degrees: -12.5, tilt_degrees: 24}],
+        t_ref_seconds: 2.4,
+        update_rate_hz: 500,
+      });
+      assert.deepEqual(buildPosePathRequest({
+        panDegrees: -12.5, tiltDegrees: 24, tRefSeconds: 2.4, updateRateHz: 500,
+      }), {
+        action: 'start',
+        waypoints: [{pan_degrees: -12.5, tilt_degrees: 24}],
+        t_ref_seconds: 2.4,
+        update_rate_hz: 500,
+      });
+    """
+    result = subprocess.run(
+        [shutil.which("node") or "node", "--input-type=module", "-e", source],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert result.returncode == 0, result.stderr

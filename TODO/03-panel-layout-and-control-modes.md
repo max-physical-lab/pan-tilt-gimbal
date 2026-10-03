@@ -1,70 +1,63 @@
-# 分頁式操作面板與控制模式
+# 操作面板布局與控制模式
 
-面板檔案責任與跨層品質門檻遵守 [05 — 軟體架構與檔案責任](05-software-architecture-and-file-scope.md)。
+本計畫只處理日常操作面板。實驗由獨立 API／CLI／研究流程執行，**面板不提供研究分頁、研究啟停按鈕或研究 session 操作**。程式責任與拆檔原則遵守 [05 — 軟體架構與檔案責任](05-software-architecture-and-file-scope.md)。
 
-## 目的
+## 目標
 
-把目前長捲動頁面整理為清楚的分頁操作介面。操作者能一邊看即時影像一邊控制；一般操作、系統診斷和實驗工具各自有清楚位置，但馬達控制邏輯仍由同一個 Pi 控制核心負責。
+- 把原本集中在一個長捲動視窗的內容改為精簡分頁。
+- 日常操作與即時影像同頁呈現，操作時可持續看到相機畫面。
+- 速度模式仍由 Pan、Tilt 分軸控制；目標姿態模式是雙軸耦合控制。
+- 清楚區分馬達電源通電／斷電與驅動器保持／放鬆。
+- 狀態摘要持續可見；詳細觀測資料獨立放在診斷頁。
+- 前端不重寫球面幾何、不直接執行運動規劃，也不建立第二個 CAN 控制者。
 
-## 初步檔案範圍
+## 頁面與操作
 
-- `web/gimbal_panel.html` 目前約 2,870 行，包含大段樣式與前端互動；拆為 HTML shell、CSS、typed/API client、操作模式、影像、研究和診斷模組，不再持續向單頁追加功能。
-- `tools/gimbal_panel.py` 僅承擔靜態資產服務和路由；`tools/gimbal_tailnet_panel_deploy.py` 必須同步更新 artifact allowlist、hash、預檢和 rollback，支援新增資產路徑。
-- 後端 motor API／control core 保持 UI 無關；若姿態目標需新 request schema，新增清楚的 API contract/use-case adapter，數學交給 planner，硬體動作仍交由唯一 CAN owner。
-- `tests/test_panel_information_architecture.py`、panel/API contract tests 及 asset serving/release tests 按責任分層；不要把版面重構測試變成另一份大型全域 JS 測試檔。
+### 固定狀態列
 
-## 資訊架構
-
-### 全頁固定狀態列
-
-- 馬達電源、兩軸 CAN／控制可用狀態、目前控制模式及最後有效 Encoder 資料年齡。
-- 保持／放鬆為與「電源通電／斷電」不同的狀態；通常供電常開。斷電操作放在明確的電源控制區，並提示其影響。
-- stale／offline 資料不能以舊值顯示為目前狀態；會移動硬體的控制需依新鮮 readback 和 interlock 狀態啟用。
+- 顯示馬達電源、兩軸連線／使能狀態、目前模式及 Encoder 資料新鮮度。
+- 電源控制與保持／放鬆分開呈現；保持力矩不是電源狀態。
+- stale、離線或不安全狀態不得以舊值冒充目前狀態，相關運動控制必須停用。
 
 ### 分頁一：操作與影像
 
-- 同一頁並排／上下排列即時 Camera 畫面與操作控制；窄螢幕時影像和主要控制仍能快速切換觀看。
-- 顯示目前 Pan/Tilt Encoder 位置、目標角度和資料新鮮度。目標與實際回讀使用不同視覺樣式。
-- 模式選擇有兩種，切換要有明確的停止／轉交狀態，不能讓前一種模式的舊命令繼續生效。
-- **角速度模式**：Pan、Tilt 獨立控制；每軸有速度方向與大小。沿用目前按住才轉、放開／失焦立即停止的操作語義。
-- **姿態目標模式**：全機耦合，一次設定 Pan 目標角、Tilt 目標角、`T_ref` 與位置命令更新率。不可拆成每軸各自的時間或速度參數。
-- 姿態模式顯示規劃中／移動中／抵達目標／Encoder 停穩／失聯等狀態，提供平滑停止及明確取消行為。
-- 電源與保持控制置於操作頁穩定可見處：通電／斷電、保持／放鬆，顯示各自最新讀回與操作結果。預設採通常通電；停用保持力矩需先確認已停止。
-- Camera 僅即時預覽；不加入錄影控制或錄音分析。
+- Camera 即時畫面與操作區同頁並列，窄螢幕時改為適合觸控的上下排列。
+- 全頁只有一個動作模式選擇器。
+- **角速度模式**：Pan 和 Tilt 各自調整並按住控制；放開、失焦或離開頁面時沿用既有停止語義。
+- **目標姿態模式**：一次輸入 Pan、Tilt 相對角度、共同 `T_ref` 和位置更新率；不拆成每軸速度或時間。
+- 擷取 Encoder 位置後，目標角度表示相對軟體參考點的軸座標，不能標示或暗示為絕對方位角／仰角或實際視線角距。`T_ref` 是依參考點座標計算的名義單位球路徑時間尺度，不是實測運動時間或可達性保證。
+- 姿態控制使用 `POST /api/motion/position/path`；前端只傳目標路徑、`t_ref_seconds` 與 `update_rate_hz`，不在瀏覽器重算幾何或宣稱實際馬達跟上。控制服務支援此 request contract 後，回報換算時間、planner minimum 與動態峰值作診斷；不因 planner nominal minimum 改寫或拒絕 T_ref 導出的請求時間。既有角度軟限位、座標表示範圍與唯一控制 owner 等硬邊界仍適用。
+- 影像只作即時預覽，不提供錄影或錄音分析。
 
-### 分頁二：研究
+### 分頁二：診斷
 
-- 啟動／取消 Phase 1 session，顯示當前路徑、`T_ref`、位置更新率階段、軸／組別、進度及最新結果。
-- 研究頁只負責顯示及呼叫研究 API，不複製規劃器、CAN 排程或資料封存邏輯。
-- 顯示資料完整性、有效 Encoder 資料率和取消／錯誤原因；不把設定值標成實測值。
+- 顯示 CAN/RX/TX、Encoder 資料 age／缺口、位置更新時序、服務與感測器狀態及原始 trace。
+- 技術細節可收合；診斷頁不控制研究 session。
 
-### 分頁三：診斷
+## 模式切換與安全狀態
 
-- CAN/RX/TX 頻率與資料 age、Encoder 缺口／錯誤、位置寫入 deadline、服務狀態、感測器／Pi 健康摘要及必要原始事件。
-- 原始 trace 和技術細節預設收合；主要操作頁維持簡單。
+1. 頁面載入先讀取新鮮狀態；未確認電源、CAN、位置參考與後端能力前，不得開始耦合位置運動。
+2. 同一時間只允許一種運動模式擁有控制意圖。進入位置模式先停止速度意圖，再擷取兩軸參考點；回到速度模式前須停止路徑並確認 Encoder 穩定，接著解除位置參考。
+3. 姿態路徑在 Pi 的控制服務中規劃與執行；瀏覽器只提交目標與參數，不作控制時鐘。Capability 僅表示支援這種 API 請求，不代表已由實機證實可達或通過跟隨驗證。
+4. 取消、掉線、服務不支援、讀回過期或參考狀態不完整時，鎖住新的運動命令並呈現原因。
+5. 通電／斷電、保持／放鬆、CAN enable／disable 和位置參考擷取是不同操作，各自顯示命令結果與最新讀回。
 
-## 控制流程與狀態
+## 程式責任與檔案範圍
 
-1. 頁面載入先取新鮮狀態；未確認電源／CAN／Encoder 參考時，禁止開始運動。
-2. 同一時間只允許一個運動模式擁有控制意圖。模式切換時先要求目前模式受控停止，清除舊意圖及 lease，再允許新模式接手。
-3. 角速度模式沿用既有分軸 F6 速度 lease／watchdog；瀏覽器停止事件遺失時由 Pi watchdog 停止。
-4. 姿態模式傳送一個耦合目標，Pi 本地規劃與 CAN 排程執行；網頁刷新或抖動不作控制時鐘。
-5. 目標變更採 latest-wins 並由規劃器平滑接續；取消或 Stop 進入明確停止狀態，待 Encoder 確認後回到 idle。
-6. 供電控制、CAN enable/disable、holding/release、位置參考擷取是獨立操作；每一項的命令受理、控制器回覆和實際效果分開顯示。
+- `web/gimbal_panel.html`：頁面結構、樣式、既有總覽 telemetry；避免加入新的大型 inline 控制邏輯。
+- `web/gimbal_pose_controls.mjs`：耦合姿態控制 UI、request builder 與 capability/interlock 檢查。幾何和 motion planning 不屬於此模組。
+- `tools/gimbal_panel.py`：只服務面板靜態模組資產與既有 API proxy。
+- `tools/gimbal_tailnet_panel_deploy.py`、`tools/gimbal_release.py`：面板資產 allowlist、runtime identity 與發佈清單需涵蓋新增模組。
+- `tests/test_panel_information_architecture.py`、`tests/test_panel_pose_controls.py` 及面板 asset/release tests：驗證分頁邊界、請求契約、能力未宣告時停用及資產供應。
+- 不修改 CAN owner、Encoder／auto-return、motion planner/runtime 或研究執行架構。
 
-## 版面與互動準則
+## 驗收與狀態
 
-- 主要操作及影像不需要在長頁中來回捲動尋找；每一分頁只放一個主要工作。
-- 常用操作大按鈕、危險操作明確分組；保持／放鬆不與斷電混成同一個切換鈕。
-- 顯示 `T_ref` 單位和路徑長度換算結果；不讓一般使用者輸入內部 jerk、CAN opcode 或每次 move duration。
-- 同一個狀態只用一個明確文案；目標、實測、未知／過期視覺上可分辨。
-- 影像連線中斷不影響安全停止；但需符合研究開始前對操作視野的要求。
-- 桌面、平板、手機版面都能操作；鍵盤 focus、觸控放開和頁面失焦停止要有測試。
+- [x] 操作與影像同頁；診斷獨立分頁；沒有研究 UI。
+- [x] 保留速度模式分軸控制，加入全機耦合姿態表單與軟體參考座標標示。
+- [x] 將姿態面板控制邏輯拆到 ES module；靜態服務與 release allowlist 登記該資產。
+- [x] 前端只有在後端明確宣告 `t_ref_path_scaling: true` 時才允許送出位置路徑；request payload 有獨立測試。
+- [ ] 後端 API owner 落實並驗證 capability、T_ref 名義時間尺度及 planner 診斷回報契約；未完成前位置移動保持鎖定。Capability 不得被解讀成實機可達性證明。
+- [ ] 依正式發布流程部署面板並讀回實際 runtime。此工作樹任務不執行部署。
 
-## 實作與驗收
-
-- 先建立 UI 狀態圖和 API 契約，再切頁面元件／CSS/JS；不得把功能繼續累積到單一 HTML god file 的巨型 inline script。
-- 前端模組不共用可變的 window-global 控制狀態；透過單一 API client 和小型狀態 store/event contract 溝通，模式切換只由一處仲裁。
-- 研究頁只呼叫後端既有 session API；操作頁只送控制 intent；診斷只讀觀測資料。資料模型共用，副作用邊界清楚。
-- 測試：模式切換時序、雙軸姿態請求、速度模式每軸獨立、Stale 資料禁用運動、停止／失焦、掉線、保持解除、電源錯誤，以及窄版面可用性。
-- 以純本機預覽確認版面後，使用正式 tailnet-panel allowlisted release 發布；讀回活躍 release identity 和頁面版本。面板發佈不重啟 CAN owner。
+未完成以上後端契約與 runtime 發布驗證前，不把整份計畫移入 `TODO/DONE`，也不宣稱目標姿態控制已能在實機使用。
