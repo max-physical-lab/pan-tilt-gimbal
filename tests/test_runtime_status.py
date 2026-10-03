@@ -13,9 +13,11 @@ def test_control_runtime_status_inventory_matches_release_artifacts() -> None:
     artifacts = runtime_status.COMPONENTS["gimbal-control-runtime"]["artifacts"]
 
     assert "src/gimbalctl/position_coordinates.py" in artifacts
+    assert "src/gimbalctl/coordinated_path_planning.py" in artifacts
     assert "src/gimbalctl/axis_position_state.py" in artifacts
     assert "src/gimbalctl/motion_axis_profiles.py" in artifacts
     assert "src/gimbalctl/position_feedback.py" in artifacts
+    assert "src/gimbalctl/position_controller.py" in artifacts
     assert "src/gimbalctl/motion_snapshot.py" in artifacts
     assert "tools/gimbal_camera_host.py" in artifacts
     assert artifacts == release.CONTROL_RUNTIME_ARTIFACTS
