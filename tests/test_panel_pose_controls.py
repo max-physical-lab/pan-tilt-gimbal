@@ -10,7 +10,11 @@ import pytest
 def test_pose_request_payload_and_capability_interlock() -> None:
     source = r"""
       import assert from 'node:assert/strict';
-      import {buildPosePathRequest, createPoseControlPanel} from './web/gimbal_pose_controls.mjs';
+      import {
+        buildLatestPoseRetargetRequest,
+        buildPosePathRequest,
+        createPoseControlPanel,
+      } from './web/gimbal_pose_controls.mjs';
 
       const elements = new Map();
       function element(id) {
@@ -58,6 +62,7 @@ def test_pose_request_payload_and_capability_interlock() -> None:
         clearSpeedLease: () => {},
       });
       const move = element('#pose-move');
+      const retarget = element('#pose-retarget');
       const control = element('#pose-controls');
       panel.updatePathStatus({});
       assert.equal(move.disabled, true, 'no capability readback must lock motion');
@@ -68,7 +73,9 @@ def test_pose_request_payload_and_capability_interlock() -> None:
       assert.equal(move.disabled, true, 'explicitly unsupported capability must lock motion');
       await assert.rejects(move.listeners.click(), /未確認支援 T_ref 姿態路徑/);
       assert.equal(calls.length, 0, 'unsupported capability must not dispatch a motion request');
-      panel.updatePathStatus({capabilities: {t_ref_path_scaling: true}, path: null});
+      panel.updatePathStatus({capabilities: {
+        t_ref_path_scaling: true, latest_pose_retarget: true,
+      }, path: null});
       assert.equal(move.disabled, false, 'fresh state and explicit capability allow motion');
       element('#pose-pan-target').value = '-12.5';
       element('#pose-tilt-target').value = '24';
@@ -84,26 +91,39 @@ def test_pose_request_payload_and_capability_interlock() -> None:
         t_ref_seconds: 2.4,
         update_rate_hz: 500,
       });
+      assert.equal(retarget.disabled, false, 'a running path allows an explicit latest-target replacement');
+      assert.equal(element('#pose-pan-target').disabled, false, 'target angles stay editable while running');
+      assert.equal(element('#pose-t-ref').disabled, true, 'T_ref cannot be silently reused for a retarget');
+      element('#pose-pan-target').value = '8';
+      element('#pose-tilt-target').value = '-17';
+      await retarget.listeners.click();
+      assert.equal(calls.length, 2);
+      assert.deepEqual(JSON.parse(calls[1].options.body), {
+        action: 'retarget_latest',
+        waypoints: [{pan_degrees: 8, tilt_degrees: -17}],
+      });
       snapshot.statusAgeSeconds = 3;
-      panel.updatePathStatus({capabilities: {t_ref_path_scaling: true}, path: {state: 'settled'}});
+      panel.updatePathStatus({capabilities: {
+        t_ref_path_scaling: true, latest_pose_retarget: true,
+      }, path: {state: 'settled'}});
       assert.equal(move.disabled, true, 'stale status must lock pose movement');
       assert.equal(element('#pose-release').disabled, true, 'stale status must lock reference release');
       await assert.rejects(move.listeners.click(), /狀態已過期/);
       await assert.rejects(element('#pose-release').listeners.click(), /狀態已過期/);
-      assert.equal(calls.length, 1, 'stale status must never dispatch another target');
+      assert.equal(calls.length, 2, 'stale status must never dispatch another target');
       snapshot.statusAgeSeconds = 0.1;
       modeSelect.value = 'speed';
       panel.updatePathStatus({capabilities: {t_ref_path_scaling: true}, path: {state: 'fault'}});
       assert.equal(move.disabled, true, 'faulted path must lock future targets even outside pose mode');
       assert.match(element('#pose-status').textContent, /診斷頁/);
       await assert.rejects(move.listeners.click(), /故障/);
-      assert.equal(calls.length, 1, 'faulted path must never dispatch another target');
+      assert.equal(calls.length, 2, 'faulted path must never dispatch another target');
 
       snapshot.motionById[1].state = 'fault';
       panel.updatePathStatus({capabilities: {t_ref_path_scaling: true}, path: {state: 'settled'}});
       assert.equal(move.disabled, true, 'faulted axis state must lock future targets');
       await assert.rejects(move.listeners.click(), /故障/);
-      assert.equal(calls.length, 1, 'faulted axis must never dispatch another target');
+      assert.equal(calls.length, 2, 'faulted axis must never dispatch another target');
       assert.deepEqual(buildPosePathRequest({
         panDegrees: -12.5, tiltDegrees: 24, tRefSeconds: 2.4, updateRateHz: 500,
       }), {
@@ -111,6 +131,10 @@ def test_pose_request_payload_and_capability_interlock() -> None:
         waypoints: [{pan_degrees: -12.5, tilt_degrees: 24}],
         t_ref_seconds: 2.4,
         update_rate_hz: 500,
+      });
+      assert.deepEqual(buildLatestPoseRetargetRequest({panDegrees: 8, tiltDegrees: -17}), {
+        action: 'retarget_latest',
+        waypoints: [{pan_degrees: 8, tilt_degrees: -17}],
       });
     """
     result = subprocess.run(

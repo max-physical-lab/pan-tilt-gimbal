@@ -11,6 +11,7 @@ import sys
 import tempfile
 import threading
 import time
+from types import SimpleNamespace
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
@@ -24,6 +25,7 @@ from gimbalctl.control_rpc import (
     UnixJsonRpcClient,
     UnixJsonRpcServer,
 )
+from gimbalctl.motion_runtime import PlannedMotionRuntime
 
 
 TEST_OWNER_ID = "d" * 32
@@ -193,6 +195,197 @@ def test_planned_position_routes_reject_boolean_angle_values() -> None:
 
     assert reply.status == HTTPStatus.BAD_REQUEST
     assert client.calls == []
+
+
+def test_pose_path_facade_uses_status_and_mutation_rpc_allowlist() -> None:
+    client = FakeRpcClient({"http_status": 200, "body": {"status": "accepted"}, "runtime": {}})
+    facade = facade_module.GimbalFacade(client, {})
+
+    status = facade.get("/api/motion/position/path/status", {}, "path-status-001")
+    started = facade.post(
+        "/api/motion/position/path",
+        {
+            "action": "start",
+            "waypoints": [{"pan_degrees": 10, "tilt_degrees": -20}],
+            "t_ref_seconds": 2.0,
+            "update_rate_hz": 200,
+        },
+        "path-start-0001",
+        "100.64.0.8",
+    )
+    retargeted = facade.post(
+        "/api/motion/position/path",
+        {
+            "action": "retarget_latest",
+            "waypoints": [{"pan_degrees": -5, "tilt_degrees": 8}],
+        },
+        "path-retarget-01",
+        "100.64.0.8",
+    )
+    cancelled = facade.post(
+        "/api/motion/position/path",
+        {"action": "cancel"},
+        "path-cancel-0001",
+        "100.64.0.8",
+    )
+
+    assert status.status == HTTPStatus.OK
+    assert started.status == retargeted.status == cancelled.status == HTTPStatus.OK
+    assert [call[:2] for call in client.calls] == [
+        ("motion_path.snapshot", {}),
+        (
+            "motion.path",
+            {
+                "action": "start",
+                "waypoints": [{"pan_degrees": 10.0, "tilt_degrees": -20.0}],
+                "t_ref_seconds": 2.0,
+                "update_rate_hz": 200,
+            },
+        ),
+        (
+            "motion.path",
+            {
+                "action": "retarget_latest",
+                "waypoints": [{"pan_degrees": -5.0, "tilt_degrees": 8.0}],
+            },
+        ),
+        ("motion.path", {"action": "cancel"}),
+    ]
+    assert client.calls[1][2] == "path-start-0001"
+    assert client.calls[2][2] == "path-retarget-01"
+    assert client.calls[3][2] == "path-cancel-0001"
+
+
+def test_real_facade_rpc_core_path_supports_t_ref_conflict_and_latest_wins_runtime() -> None:
+    core_path = Path(__file__).parents[1] / "tools" / "gimbal_control_core.py"
+    core_spec = importlib.util.spec_from_file_location("gimbal_control_core_path_integration", core_path)
+    assert core_spec is not None and core_spec.loader is not None
+    core_module = importlib.util.module_from_spec(core_spec)
+    sys.modules[core_spec.name] = core_module
+    core_spec.loader.exec_module(core_module)
+
+    state = object.__new__(facade_module.api.ApiState)
+    state._motor_command_gate = threading.RLock()
+    state._position_setpoint_gate = threading.RLock()
+    state._experiment_lock = threading.RLock()
+    state._experiment_session_id = None
+    state._experiment_motion_mode = None
+    state._speed_generation_lock = threading.Lock()
+    state._can_enabled_cache = {1: True, 2: True}
+    state.motion_runtime = PlannedMotionRuntime()
+    state._t_ref_path_diagnostics = None
+    state.motor_power = SimpleNamespace(read=lambda: SimpleNamespace(logical_on=True))
+    state.speed_claims = []
+    state.speed_leases = []
+    state._claim_speed = lambda node_id: state.speed_claims.append(node_id)
+    state._set_speed_lease = lambda node_id, value: state.speed_leases.append((node_id, value))
+    state._record_event = lambda *args, **kwargs: None
+    state.request_status_refresh = lambda: None
+    for node_id, bounds in ((1, (-60, 60)), (2, (-180, 180))):
+        state.motion_runtime.capture_reference(
+            node_id,
+            coordinate_counts=0,
+            speed_rpm=0,
+            minimum_angle_deg=bounds[0],
+            maximum_angle_deg=bounds[1],
+            now=0.0,
+        )
+
+    operations = core_module.ControlOperations(state, {"process_instance_id": TEST_OWNER_ID})
+    with running_rpc_server(operations) as socket_path:
+        http_server = ThreadingHTTPServer(("127.0.0.1", 0), facade_module.Handler)
+        http_server.facade = facade_module.GimbalFacade(UnixJsonRpcClient(socket_path), {})
+        http_thread = threading.Thread(target=http_server.serve_forever, daemon=True)
+        http_thread.start()
+        base_url = f"http://127.0.0.1:{http_server.server_port}"
+
+        def post_path(payload: dict[str, object], key: str):
+            request = Request(
+                f"{base_url}/api/motion/position/path",
+                data=json.dumps(payload).encode(),
+                headers={"Content-Type": "application/json", "Idempotency-Key": control_key(key)},
+                method="POST",
+            )
+            try:
+                with urlopen(request, timeout=3) as response:
+                    return response.status, json.loads(response.read())
+            except HTTPError as error:
+                return error.code, json.loads(error.read())
+
+        try:
+            with urlopen(f"{base_url}/api/motion/position/path/status", timeout=3) as response:
+                status = json.loads(response.read())
+            assert status["capabilities"]["latest_pose_retarget"] is True
+            assert status["capabilities"]["t_ref_active_retargeting"] is False
+
+            idle_retarget_status, idle_retarget = post_path(
+                {
+                    "action": "retarget_latest",
+                    "waypoints": [{"pan_degrees": -8, "tilt_degrees": 6}],
+                },
+                "tref-path-integration-idle-retarget",
+            )
+            assert idle_retarget_status == HTTPStatus.CONFLICT
+            assert idle_retarget["status"] == "blocked"
+            assert "requires a running coordinated path" in idle_retarget["reason"]
+            assert state.motion_runtime.snapshot()["axes"]["1"]["target_degrees"] == 0.0
+
+            start_status, started = post_path(
+                {
+                    "action": "start",
+                    "waypoints": [{"pan_degrees": 12, "tilt_degrees": 18}],
+                    "t_ref_seconds": 2.0,
+                    "update_rate_hz": 200,
+                },
+                "tref-path-integration-start",
+            )
+            assert start_status == HTTPStatus.OK
+            assert started["status"] == "accepted"
+            assert state.motion_runtime.snapshot()["coordinated_path"]["state"] == "running"
+
+            conflict_status, conflict = post_path(
+                {
+                    "action": "start",
+                    "waypoints": [{"pan_degrees": -12, "tilt_degrees": 5}],
+                    "t_ref_seconds": 1.0,
+                    "update_rate_hz": 200,
+                },
+                "tref-path-integration-conflict",
+            )
+            assert conflict_status == HTTPStatus.CONFLICT
+            assert conflict["error"] == "active_t_ref_target_not_supported"
+            assert conflict["available_action"] == "retarget_latest"
+            assert "did not replace the moving target" in conflict["message"]
+            assert state.motion_runtime.snapshot()["axes"]["1"]["target_degrees"] == 12.0
+
+            retarget_status, retargeted = post_path(
+                {
+                    "action": "retarget_latest",
+                    "waypoints": [{"pan_degrees": -8, "tilt_degrees": 6}],
+                },
+                "tref-path-integration-retarget",
+            )
+            assert retarget_status == HTTPStatus.OK
+            assert retargeted["path"]["supersedes_active_path"] is True
+            assert retargeted["control"]["t_ref_applied"] is False
+            assert state.motion_runtime.snapshot()["axes"]["1"]["target_degrees"] == -8.0
+            assert state.motion_runtime.snapshot()["axes"]["2"]["target_degrees"] == 6.0
+
+            cancel_status, cancelled = post_path(
+                {"action": "cancel"},
+                "tref-path-integration-cancel",
+            )
+            assert cancel_status == HTTPStatus.OK
+            assert cancelled["status"] == "stopping"
+            assert cancelled["motion"]["coordinated_stop"] is True
+            assert {
+                axis["state"] for axis in cancelled["motion"]["axes"].values()
+            } == {"stopping"}
+        finally:
+            http_server.shutdown()
+            http_server.server_close()
+            http_thread.join(timeout=2)
+            assert not http_thread.is_alive()
 
 
 def test_timeout_after_submit_is_reported_as_unknown_and_not_retried() -> None:

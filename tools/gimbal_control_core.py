@@ -150,6 +150,70 @@ class ControlOperations:
             limit = _required_int(payload, "limit") if "limit" in payload else 512
             node_id = _required_int(payload, "axis") if payload.get("axis") is not None else None
             return HTTPStatus.OK, {"status": "ok", **state.motion_trace_snapshot(limit=limit, node_id=node_id)}
+        if operation == "motion_path.snapshot":
+            return HTTPStatus.OK, state.motion_path_status_snapshot()
+        if operation == "motion.path":
+            action_name = payload.get("action")
+            if action_name == "start":
+                if "requested_duration_seconds" in payload:
+                    raise ValueError(
+                        "requested_duration_seconds is research-only; use t_ref_seconds"
+                    )
+                if "experiment_session_id" in payload:
+                    raise ValueError(
+                        "experiment_session_id is not accepted by the operator path API"
+                    )
+                waypoints = api._parse_motion_waypoints(payload.get("waypoints"))
+                t_ref_seconds = api._parse_t_ref_seconds(payload.get("t_ref_seconds"))
+                update_rate_hz = payload.get("update_rate_hz")
+                if isinstance(update_rate_hz, bool) or not isinstance(update_rate_hz, int):
+                    raise ValueError("update_rate_hz must be an integer")
+
+                def action() -> dict[str, Any]:
+                    return state.set_planned_t_ref_path(
+                        waypoints,
+                        t_ref_seconds=t_ref_seconds,
+                        update_rate_hz=update_rate_hz,
+                    )
+
+            elif action_name == "retarget_latest":
+                if "t_ref_seconds" in payload:
+                    raise ValueError(
+                        "retarget_latest does not apply t_ref_seconds; use action=start "
+                        "when both axes are idle, or omit T_ref to replace the active target"
+                    )
+                if "requested_duration_seconds" in payload or "update_rate_hz" in payload:
+                    raise ValueError(
+                        "retarget_latest does not accept duration or update-rate fields"
+                    )
+                if "experiment_session_id" in payload:
+                    raise ValueError(
+                        "experiment_session_id is not accepted by the operator path API"
+                    )
+                waypoints = api._parse_motion_waypoints(payload.get("waypoints"))
+                if len(waypoints) != 1:
+                    raise ValueError(
+                        "retarget_latest requires exactly one coupled Pan/Tilt pose"
+                    )
+
+                def action() -> dict[str, Any]:
+                    return state.set_latest_planned_pose(waypoints)
+
+            elif action_name == "cancel":
+
+                def action() -> dict[str, Any]:
+                    return state.stop_planned_position(1)
+
+            else:
+                raise ValueError(
+                    "action must be 'start', 'retarget_latest', or 'cancel'"
+                )
+            status, result = state.dispatch_motion_command(
+                "/api/motion/position/path",
+                1,
+                action,
+            )
+            return status, result
         if operation == "experiment.snapshot":
             return HTTPStatus.OK, {"status": "ok", "experiment": state.experiment_runtime.snapshot()}
         if operation == "release.snapshot":

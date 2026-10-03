@@ -28,7 +28,10 @@ class FakeState:
 
     def dispatch_motion_command(self, path, node_id, command):
         self.calls.append(("motion_dispatch", path, node_id))
-        return HTTPStatus.OK, command()
+        result = command()
+        if isinstance(result, dict) and result.get("status") in {"blocked", "busy"}:
+            return HTTPStatus.CONFLICT, result
+        return HTTPStatus.OK, result
 
     def capture_position_reference(self, node_id, **kwargs):
         self.calls.append(("motion_reference", node_id, kwargs))
@@ -45,6 +48,18 @@ class FakeState:
     def release_position_reference(self, node_id):
         self.calls.append(("motion_release", node_id))
         return {"status": "ok"}
+
+    def motion_path_status_snapshot(self):
+        self.calls.append(("motion_path_snapshot",))
+        return {"status": "ok", "path": {"state": "running"}}
+
+    def set_planned_t_ref_path(self, waypoints, *, t_ref_seconds, update_rate_hz):
+        self.calls.append(("motion_t_ref_path", waypoints, t_ref_seconds, update_rate_hz))
+        return self.t_ref_result
+
+    def set_latest_planned_pose(self, waypoints):
+        self.calls.append(("motion_latest_pose", waypoints))
+        return {"status": "accepted", "path": {"supersedes_active_path": True}}
 
     def set_speed(self, node_id, speed_rpm, *, request_id=None, client=None):
         self.calls.append(("speed", node_id, speed_rpm, request_id, client))
@@ -166,6 +181,66 @@ def test_position_reference_uses_the_mutating_motion_allowlist() -> None:
         ("motion_dispatch", "/api/motion/position/reference", 2),
         ("motion_reference", 2, {"minimum_angle_deg": -45.0, "maximum_angle_deg": 90.0}),
     ]
+
+
+def test_motion_path_core_preserves_t_ref_conflict_and_routes_latest_target_to_owner() -> None:
+    state = FakeState()
+    state.t_ref_result = {
+        "status": "blocked",
+        "error": "active_t_ref_target_not_supported",
+        "message": "T_ref did not replace the active moving target.",
+        "available_action": "retarget_latest",
+    }
+    operations = core.ControlOperations(state, {})
+
+    conflict = operations(
+        "motion.path",
+        {
+            "action": "start",
+            "waypoints": [{"pan_degrees": 10, "tilt_degrees": -20}],
+            "t_ref_seconds": 2.5,
+            "update_rate_hz": 200,
+        },
+        "motion-path-tref-01",
+    )
+    retargeted = operations(
+        "motion.path",
+        {
+            "action": "retarget_latest",
+            "waypoints": [{"pan_degrees": -8, "tilt_degrees": 6}],
+        },
+        "motion-path-new-01",
+    )
+    cancelled = operations("motion.path", {"action": "cancel"}, "motion-path-cancel-1")
+
+    assert "motion.path" in MUTATING_OPERATIONS
+    assert conflict.http_status == HTTPStatus.CONFLICT
+    assert conflict.body["error"] == "active_t_ref_target_not_supported"
+    assert conflict.body["available_action"] == "retarget_latest"
+    assert retargeted.http_status == HTTPStatus.OK
+    assert retargeted.body["path"]["supersedes_active_path"] is True
+    assert cancelled.http_status == HTTPStatus.OK
+    assert cancelled.body["status"] == "stopping"
+    assert state.calls == [
+        ("motion_dispatch", "/api/motion/position/path", 1),
+        ("motion_t_ref_path", [{1: 10.0, 2: -20.0}], 2.5, 200),
+        ("motion_dispatch", "/api/motion/position/path", 1),
+        ("motion_latest_pose", [{1: -8.0, 2: 6.0}]),
+        ("motion_dispatch", "/api/motion/position/path", 1),
+        ("motion_stop", 1),
+    ]
+
+
+def test_motion_path_snapshot_is_an_allowlisted_read_operation() -> None:
+    state = FakeState()
+    operations = core.ControlOperations(state, {})
+
+    response = operations("motion_path.snapshot", {}, "motion-path-status-01")
+
+    assert "motion_path.snapshot" not in MUTATING_OPERATIONS
+    assert response.http_status == HTTPStatus.OK
+    assert response.body == {"status": "ok", "path": {"state": "running"}}
+    assert state.calls == [("motion_path_snapshot",)]
 
 
 def test_power_cut_requires_server_side_manual_confirmation() -> None:

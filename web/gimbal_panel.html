@@ -237,9 +237,11 @@
           <div class="pose-actions">
             <button id="pose-capture" type="button" class="secondary" disabled>擷取兩軸目前位置</button>
             <button id="pose-move" type="button" class="primary" disabled>移動到目標姿態</button>
+            <button id="pose-retarget" type="button" class="secondary" disabled>替換移動目標</button>
             <button id="pose-stop" type="button" class="stop" disabled>平滑停止</button>
             <button id="pose-release" type="button" class="secondary" disabled>解除位置參考，回到速度模式</button>
           </div>
+          <p class="hint">雙軸路徑執行中可改 Pan／Tilt 並替換成最新目標；新路徑從目前運動狀態平順銜接，依現有速度、加速度與 jerk 限制重新計算最短可行時間。這個動作不套用原 T_ref，也不排隊；需控制時間尺度時，請等停穩後重新開始。</p>
         </div>
         <p id="pose-status" class="planned-position-status" role="status" aria-live="polite">等待新鮮位置與控制服務能力確認。</p>
       </section>

@@ -8,12 +8,23 @@ export function supportsTRefPathScaling(status) {
   return status?.capabilities?.t_ref_path_scaling === true;
 }
 
+export function supportsLatestPoseRetarget(status) {
+  return status?.capabilities?.latest_pose_retarget === true;
+}
+
 export function buildPosePathRequest({ panDegrees, tiltDegrees, tRefSeconds, updateRateHz }) {
   return {
     action: 'start',
     waypoints: [{pan_degrees: panDegrees, tilt_degrees: tiltDegrees}],
     t_ref_seconds: tRefSeconds,
     update_rate_hz: updateRateHz,
+  };
+}
+
+export function buildLatestPoseRetargetRequest({ panDegrees, tiltDegrees }) {
+  return {
+    action: 'retarget_latest',
+    waypoints: [{pan_degrees: panDegrees, tilt_degrees: tiltDegrees}],
   };
 }
 
@@ -28,6 +39,7 @@ export function createPoseControlPanel({
   const controls = document.querySelector('#pose-controls');
   const status = document.querySelector('#pose-status');
   let tRefPathScalingSupported = false;
+  let latestPoseRetargetSupported = false;
   let path = null;
 
   function referencesCaptured(motionById) {
@@ -60,6 +72,7 @@ export function createPoseControlPanel({
 
   function updatePathStatus(payload) {
     tRefPathScalingSupported = supportsTRefPathScaling(payload);
+    latestPoseRetargetSupported = supportsLatestPoseRetarget(payload);
     path = payload?.path || payload?.motion?.coordinated_path || null;
     render();
   }
@@ -71,6 +84,7 @@ export function createPoseControlPanel({
     const captured = referencesCaptured(motionById);
     const anyReference = hasAnyReference(motionById);
     const activePath = pathIsActive();
+    const retargetablePath = path?.state === 'running';
     const fresh = isControlStatusFresh(snapshot.statusAgeSeconds);
     const axesReady = AXES.every(id => snapshot.axesById[id]?.online === true
       && snapshot.axesById[id]?.can_enabled === true);
@@ -94,13 +108,20 @@ export function createPoseControlPanel({
     const readyToCapture = poseMode && fresh && snapshot.motorPowerOn && axesReady
       && !activePath && !faulted && !snapshot.actionBusy;
     document.querySelector('#pose-capture').disabled = !readyToCapture || anyReference;
-    for (const selector of ['#pose-pan-target', '#pose-tilt-target', '#pose-t-ref', '#pose-update-rate']) {
+    for (const selector of ['#pose-t-ref', '#pose-update-rate']) {
       document.querySelector(selector).disabled = !poseMode || !captured || !fresh
         || activePath || !snapshot.motorPowerOn || snapshot.actionBusy;
+    }
+    for (const selector of ['#pose-pan-target', '#pose-tilt-target']) {
+      document.querySelector(selector).disabled = !poseMode || !captured || !fresh
+        || (activePath && !retargetablePath) || !snapshot.motorPowerOn || snapshot.actionBusy;
     }
     document.querySelector('#pose-move').disabled = !poseMode || !captured || !fresh
       || !snapshot.motorPowerOn || !axesReady || !tRefPathScalingSupported
       || !motionReady || activePath || faulted || snapshot.actionBusy;
+    document.querySelector('#pose-retarget').disabled = !poseMode || !captured || !fresh
+      || !snapshot.motorPowerOn || !axesReady || !latestPoseRetargetSupported
+      || !retargetablePath || faulted || snapshot.actionBusy;
     document.querySelector('#pose-stop').disabled = !poseMode || !activePath || snapshot.actionBusy;
     const safelySettled = referencedAxesAreSettled(motionById);
     document.querySelector('#pose-release').disabled = !poseMode || !anyReference || !fresh
@@ -131,7 +152,7 @@ export function createPoseControlPanel({
     } else if (path?.state === 'running') {
       const elapsed = Number.isFinite(path.elapsed_seconds) ? `${path.elapsed_seconds.toFixed(1)} 秒` : '執行中';
       const duration = Number.isFinite(path.duration_seconds) ? `／預計 ${path.duration_seconds.toFixed(1)} 秒` : '';
-      status.textContent = `姿態路徑 ${elapsed}${duration}`;
+      status.textContent = `姿態路徑 ${elapsed}${duration}。可修改角度並替換目標；新目標不沿用 T_ref。`;
     } else if (path?.state === 'awaiting_encoder_settle') {
       status.textContent = '路徑已完成，等待 Encoder 確認停穩。';
     } else if (path?.state === 'stopping') {
@@ -267,6 +288,39 @@ export function createPoseControlPanel({
     path = result.path || result.motion?.coordinated_path || {state: 'running'};
     render();
   }, '雙軸姿態目標已交由 Pi 規劃器處理'));
+
+  document.querySelector('#pose-retarget').addEventListener('click', () => action(async () => {
+    if (!latestPoseRetargetSupported) throw new Error('控制服務尚未確認支援移動中替換目標，未送出命令。');
+    const snapshot = getSnapshot();
+    if (!isControlStatusFresh(snapshot.statusAgeSeconds)) throw new Error('位置狀態已過期，未送出替換目標。');
+    if (!snapshot.motorPowerOn || AXES.some(id => snapshot.axesById[id]?.online !== true
+      || snapshot.axesById[id]?.can_enabled !== true)) {
+      throw new Error('兩軸電源、連線和 CAN 保持狀態須正常，未送出替換目標。');
+    }
+    if (!referencesCaptured(snapshot.motionById)) throw new Error('請先擷取兩軸位置參考點。');
+    if (path?.state !== 'running' || hasFault(snapshot.motionById)) {
+      throw new Error('只有雙軸姿態路徑執行中才能替換目標；若路徑已停穩，請重新開始。');
+    }
+    const panDegrees = Number(document.querySelector('#pose-pan-target').value);
+    const tiltDegrees = Number(document.querySelector('#pose-tilt-target').value);
+    if (![panDegrees, tiltDegrees].every(Number.isFinite)) {
+      throw new Error('Pan 與 Tilt 目標必須是有效數值。');
+    }
+    for (const [id, value] of [[1, panDegrees], [2, tiltDegrees]]) {
+      const range = snapshot.motionById[id]?.position_range_degrees || {};
+      if ((Number.isFinite(range.minimum) && value < range.minimum)
+        || (Number.isFinite(range.maximum) && value > range.maximum)) {
+        throw new Error(`${id === 1 ? 'Pan' : 'Tilt'} 目標超出目前軟體行程範圍。`);
+      }
+    }
+    const request = buildLatestPoseRetargetRequest({panDegrees, tiltDegrees});
+    const result = await call('/api/motion/position/path', {
+      method: 'POST', body: JSON.stringify(request),
+    });
+    if (result.status === 'blocked') throw new Error(`控制服務未接受替換目標：${result.reason || '請查看診斷狀態。'}`);
+    path = result.path || result.motion?.coordinated_path || {state: 'running'};
+    render();
+  }, '已替換為最新雙軸目標；新軌跡未套用 T_ref'));
 
   document.querySelector('#pose-stop').addEventListener('click', () => action(async () => {
     await call('/api/motion/position/path', {

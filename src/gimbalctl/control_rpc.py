@@ -38,6 +38,7 @@ MUTATING_OPERATIONS = frozenset(
         "motion.target",
         "motion.stop",
         "motion.release",
+        "motion.path",
         "experiment.start",
         "experiment.cancel",
     }
@@ -48,6 +49,7 @@ ALLOWED_OPERATIONS = MUTATING_OPERATIONS | frozenset(
         "health.refresh",
         "events.snapshot",
         "motion_trace.snapshot",
+        "motion_path.snapshot",
         "experiment.snapshot",
         "release.snapshot",
     }

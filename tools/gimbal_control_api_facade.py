@@ -154,6 +154,8 @@ class GimbalFacade:
             except (TypeError, ValueError) as error:
                 return self._error(HTTPStatus.BAD_REQUEST, error)
             return self._call("motion_trace.snapshot", payload, request_id)
+        if path == "/api/motion/position/path/status":
+            return self._call("motion_path.snapshot", {}, request_id)
         if path == "/api/events":
             try:
                 limit = int(query.get("limit", [str(api.EVENT_STATUS_LIMIT)])[0])
@@ -224,6 +226,68 @@ class GimbalFacade:
                     if payload.get(key) is not None:
                         control_payload[key] = self._required_number(payload, key)
                 operation = "motion.reference"
+            elif path == "/api/motion/position/path":
+                action = payload.get("action")
+                control_payload: dict[str, Any]
+                if action == "start":
+                    if "requested_duration_seconds" in payload:
+                        raise ValueError(
+                            "requested_duration_seconds is research-only; use t_ref_seconds"
+                        )
+                    if "experiment_session_id" in payload:
+                        raise ValueError(
+                            "experiment_session_id is not accepted by the operator path API"
+                        )
+                    waypoints = api._parse_motion_waypoints(payload.get("waypoints"))
+                    update_rate_hz = payload.get("update_rate_hz")
+                    if isinstance(update_rate_hz, bool) or not isinstance(update_rate_hz, int):
+                        raise ValueError("update_rate_hz must be an integer")
+                    control_payload = {
+                        "action": "start",
+                        "waypoints": [
+                            {"pan_degrees": point[1], "tilt_degrees": point[2]}
+                            for point in waypoints
+                        ],
+                        "t_ref_seconds": api._parse_t_ref_seconds(payload.get("t_ref_seconds")),
+                        "update_rate_hz": update_rate_hz,
+                    }
+                elif action == "retarget_latest":
+                    if "t_ref_seconds" in payload:
+                        raise ValueError(
+                            "retarget_latest does not apply t_ref_seconds; use action=start "
+                            "when both axes are idle, or omit T_ref to replace the active target"
+                        )
+                    if "requested_duration_seconds" in payload:
+                        raise ValueError(
+                            "retarget_latest does not accept requested_duration_seconds"
+                        )
+                    if "update_rate_hz" in payload:
+                        raise ValueError(
+                            "retarget_latest uses the currently selected update rate; "
+                            "change it separately via /api/motion/position/update-rate"
+                        )
+                    if "experiment_session_id" in payload:
+                        raise ValueError(
+                            "experiment_session_id is not accepted by the operator path API"
+                        )
+                    waypoints = api._parse_motion_waypoints(payload.get("waypoints"))
+                    if len(waypoints) != 1:
+                        raise ValueError(
+                            "retarget_latest requires exactly one coupled Pan/Tilt pose"
+                        )
+                    control_payload = {
+                        "action": "retarget_latest",
+                        "waypoints": [
+                            {"pan_degrees": waypoints[0][1], "tilt_degrees": waypoints[0][2]}
+                        ],
+                    }
+                elif action == "cancel":
+                    control_payload = {"action": "cancel"}
+                else:
+                    raise ValueError(
+                        "action must be 'start', 'retarget_latest', or 'cancel'"
+                    )
+                operation = "motion.path"
             elif path == "/api/motion/position/target":
                 control_payload = {
                     "node_id": int(payload.get("node_id")),

@@ -780,6 +780,45 @@ def test_coordinated_waypoint_runtime_stops_at_end_and_requires_both_encoder_set
     assert runtime.snapshot()["coordinated_path"]["state"] == "complete"
 
 
+def test_cancel_after_one_axis_endpoint_correction_stops_coordinated_path() -> None:
+    runtime = PlannedMotionRuntime(update_rate_hz=200)
+    for node_id in (1, 2):
+        runtime.capture_reference(
+            node_id,
+            coordinate_counts=10_000,
+            speed_rpm=0,
+            minimum_angle_deg=-60,
+            maximum_angle_deg=60,
+            now=0.0,
+        )
+    runtime.set_waypoints([{1: 20.0, 2: 15.0}], now=0.0)
+
+    now = 0.0
+    for _ in range(20_000):
+        now += runtime.update_period_seconds
+        runtime.step(runtime.update_period_seconds, now=now)
+        if runtime._waypoint_planner is None:
+            break
+    assert runtime._waypoint_planner is None
+    assert runtime.snapshot(now=now)["coordinated_path"]["state"] == "awaiting_encoder_settle"
+
+    pan_target_counts = runtime.hold_setpoint(1).target_coordinate_counts
+    for index in range(4):
+        runtime.update_feedback(
+            1,
+            coordinate_counts=pan_target_counts + 100,
+            speed_rpm=0,
+            now=now + 0.1 * (index + 1),
+        )
+    assert runtime.state_for_axis(1) == "moving"
+    assert runtime.state_for_axis(2) == "settling"
+
+    stopped = runtime.request_stop(1, now=now + 0.5)
+    assert stopped["coordinated_stop"] is True
+    assert {runtime.state_for_axis(axis) for axis in (1, 2)} == {"stopping"}
+    assert {point.node_id for point in runtime.step(0.01, now=now + 0.51)} == {1, 2}
+
+
 def test_coordinated_waypoint_runtime_uses_requested_duration_for_phase1_research() -> None:
     runtime = PlannedMotionRuntime(update_rate_hz=200)
     for node_id in (1, 2):

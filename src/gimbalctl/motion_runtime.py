@@ -835,6 +835,29 @@ class PlannedMotionRuntime:
                 "motion": self.snapshot(now=now),
             }
 
+    def retarget_latest_pose(
+        self,
+        destination: Mapping[int, float],
+        *,
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        """Replace the active coupled path, rejecting idle and settle states."""
+
+        now = time.monotonic() if now is None else now
+        if not math.isfinite(now):
+            raise ValueError("motion time must be finite monotonic time")
+        with self._lock:
+            if self._coordinated_path_axes is None or self._waypoint_planner is None:
+                return {
+                    "status": "blocked",
+                    "reason": "latest-wins requires a running coordinated path",
+                }
+            return self._retarget_active_path_locked(
+                [destination],
+                requested_duration_seconds=None,
+                now=now,
+            )
+
     def _retarget_active_path_locked(
         self,
         destinations: Sequence[Mapping[int, float]],
@@ -969,9 +992,17 @@ class PlannedMotionRuntime:
         if not math.isfinite(now):
             raise ValueError("motion time must be finite monotonic time")
         with self._lock:
-            if self._waypoint_planner is not None and node_id in (self._coordinated_path_axes or ()):
+            if node_id in (self._coordinated_path_axes or ()):
                 path_axes = self._coordinated_path_axes or ()
                 moving_axes = self._coordinated_path_moving_axes or ()
+                if self._waypoint_terminal_state == "cancelled":
+                    return {
+                        "coordinated_stop": True,
+                        "axes": {
+                            str(path_axis): self._snapshot_axis(self._axes[path_axis], now)
+                            for path_axis in path_axes
+                        },
+                    }
                 for path_axis in moving_axes:
                     state = self._axes[path_axis]
                     if state.planner is None or state.limits is None or state.last_reference is None:

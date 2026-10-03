@@ -1340,6 +1340,7 @@ class ApiState:
         *,
         experiment_session_id: str | None = None,
         requested_duration_seconds: float | None = None,
+        require_active_retarget: bool = False,
     ) -> dict[str, Any]:
         """Start a synchronized, endpoint-stopped path through Pan/Tilt targets."""
 
@@ -1372,23 +1373,82 @@ class ApiState:
                     "reason": "CAN enable must be confirmed for both axes",
                 }
             with self._position_setpoint_gate:
-                result = self.motion_runtime.set_waypoints(
-                    waypoints,
-                    requested_duration_seconds=requested_duration_seconds,
-                    allow_retarget=experiment_session_id is None,
-                )
-                self._t_ref_path_diagnostics = None
+                if require_active_retarget:
+                    if requested_duration_seconds is not None or len(waypoints) != 1:
+                        raise ValueError(
+                            "latest-wins requires one static Pan/Tilt target and no absolute duration"
+                        )
+                    result = self.motion_runtime.retarget_latest_pose(waypoints[0])
+                else:
+                    result = self.motion_runtime.set_waypoints(
+                        waypoints,
+                        requested_duration_seconds=requested_duration_seconds,
+                        allow_retarget=experiment_session_id is None,
+                    )
+                if result.get("status") == "accepted":
+                    self._t_ref_path_diagnostics = None
+                if result.get("status") == "blocked":
+                    return result
             for node_id in AXES:
                 self._claim_speed(node_id)
                 self._set_speed_lease(node_id, 0)
         self._record_event(
             "planned_waypoint_path_accepted",
             source="operator_panel",
-            reason="coordinated_jerk_limited_path_accepted",
+            reason=(
+                "coordinated_latest_wins_pose_retarget_accepted"
+                if require_active_retarget
+                else "coordinated_jerk_limited_path_accepted"
+            ),
             details=result.get("path", {}),
         )
         self.request_status_refresh()
         return result
+
+    def set_latest_planned_pose(self, waypoints: list[dict[int, float]]) -> dict[str, Any]:
+        """Replace the active coupled pose target without applying a time scale."""
+
+        if len(waypoints) != 1:
+            raise ValueError("retarget_latest requires exactly one coupled Pan/Tilt pose")
+        result = self.set_planned_waypoints(waypoints, require_active_retarget=True)
+        if result.get("status") == "accepted":
+            result = {
+                **result,
+                "control": {
+                    "mode": "latest_wins_static_pose",
+                    "time_policy": "shortest_feasible_under_configured_velocity_acceleration_and_jerk_limits",
+                    "t_ref_applied": False,
+                    "requested_duration_applied": False,
+                },
+            }
+        return result
+
+    def motion_path_status_snapshot(self) -> dict[str, Any]:
+        """Return the public capability and active-path contract."""
+
+        motion = self.motion_runtime.snapshot()
+        coordinated_path = motion["coordinated_path"]
+        time_scaling_path = getattr(self, "_t_ref_path_diagnostics", None)
+        if (
+            isinstance(time_scaling_path, dict)
+            and time_scaling_path.get("state") == "already_at_target"
+        ):
+            coordinated_path = dict(time_scaling_path)
+        elif isinstance(coordinated_path, dict) and isinstance(time_scaling_path, dict):
+            coordinated_path = dict(coordinated_path)
+            coordinated_path["time_scaling"] = dict(
+                time_scaling_path.get("time_scaling", {})
+            )
+        return {
+            "status": "ok",
+            "capabilities": {
+                "t_ref_path_scaling": True,
+                "latest_pose_retarget": True,
+                "t_ref_active_retargeting": False,
+            },
+            "path": coordinated_path,
+            "motion": motion,
+        }
 
     def set_planned_t_ref_path(
         self,
@@ -1423,6 +1483,18 @@ class ApiState:
                     update_rate_hz=update_rate_hz,
                 )
             if result.get("status") == "blocked":
+                if "active targets cannot be retimed" in str(result.get("reason", "")):
+                    result = {
+                        **result,
+                        "error": "active_t_ref_target_not_supported",
+                        "message": (
+                            "T_ref only scales a path started from idle. This request did not "
+                            "replace the moving target. To replace it, send action=retarget_latest "
+                            "with one Pan/Tilt pose; that action uses the shortest feasible profile "
+                            "under the configured limits and does not apply T_ref."
+                        ),
+                        "available_action": "retarget_latest",
+                    }
                 return result
             path = result.get("path")
             if isinstance(path, dict):
@@ -4941,32 +5013,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(HTTPStatus.OK, {"status": "ok", **trace})
                 return
             if path == "/api/motion/position/path/status":
-                motion = self.state.motion_runtime.snapshot()
-                coordinated_path = motion["coordinated_path"]
-                time_scaling_path = getattr(
-                    self.state,
-                    "_t_ref_path_diagnostics",
-                    None,
-                )
-                if (
-                    isinstance(time_scaling_path, dict)
-                    and time_scaling_path.get("state") == "already_at_target"
-                ):
-                    coordinated_path = dict(time_scaling_path)
-                elif isinstance(coordinated_path, dict) and isinstance(time_scaling_path, dict):
-                    coordinated_path = dict(coordinated_path)
-                    coordinated_path["time_scaling"] = dict(
-                        time_scaling_path.get("time_scaling", {})
-                    )
-                self._json(
-                    HTTPStatus.OK,
-                    {
-                        "status": "ok",
-                        "capabilities": {"t_ref_path_scaling": True},
-                        "path": coordinated_path,
-                        "motion": motion,
-                    },
-                )
+                self._json(HTTPStatus.OK, self.state.motion_path_status_snapshot())
                 return
             if path == "/api/events":
                 query = parse_qs(urlparse(self.path).query)
