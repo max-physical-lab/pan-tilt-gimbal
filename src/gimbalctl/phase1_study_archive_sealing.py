@@ -21,6 +21,7 @@ COMPLETED_STUDY_OUTCOMES = frozenset(
     {
         "fastest_reproducible_t_ref",
         "fastest_within_tested_floor",
+        "candidate_limit_reached",
         "no_qualified_update_rate",
         "insufficient_feedback",
         "insufficient_command_samples",

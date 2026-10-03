@@ -109,6 +109,7 @@ def _read_jsonl(path) -> list[dict[str, object]]:
 FROZEN_COMPLETED_OUTCOMES = (
     "fastest_reproducible_t_ref",
     "fastest_within_tested_floor",
+    "candidate_limit_reached",
     "no_qualified_update_rate",
     "insufficient_feedback",
     "insufficient_command_samples",
@@ -221,13 +222,13 @@ def test_evidence_starts_at_current_cursors_and_refuses_finalize_before_cleanup(
     feedback.publish(2, 1)
 
     with pytest.raises(Phase1StudyEvidenceError, match="before motion cleanup"):
-        session.finish(session_outcome="fastest_reproducible_t_ref", cleanup_confirmed=False)
+        session.finish(session_outcome="candidate_limit_reached", cleanup_confirmed=False)
     assert session.workers_running is True
     archive_dir = session.archive_directory
     assert archive_dir is not None
     assert not (archive_dir / "manifest.json").exists()
 
-    result = session.finish(session_outcome="fastest_reproducible_t_ref", cleanup_confirmed=True)
+    result = session.finish(session_outcome="candidate_limit_reached", cleanup_confirmed=True)
     assert result.sealed is True
     assert result.complete is True
     assert result.manifest["state"] == "complete"
@@ -241,7 +242,7 @@ def test_evidence_starts_at_current_cursors_and_refuses_finalize_before_cleanup(
     } == {(1, 2), (1, 3), (2, 2)}
 
 
-def test_owner_recreation_marks_archive_partial_and_study_incomplete(tmp_path) -> None:
+def test_candidate_limit_outcome_stays_partial_when_capture_is_incomplete(tmp_path) -> None:
     original = _Feedback()
     recreated = _Feedback()
     current = {"feedback": original}
@@ -251,7 +252,7 @@ def test_owner_recreation_marks_archive_partial_and_study_incomplete(tmp_path) -
 
     with pytest.raises(Phase1StudyEvidenceError, match="instance changed"):
         session.assert_healthy()
-    result = session.finish(session_outcome="fastest_reproducible_t_ref", cleanup_confirmed=True)
+    result = session.finish(session_outcome="candidate_limit_reached", cleanup_confirmed=True)
 
     assert result.sealed is True
     assert result.complete is False
@@ -330,7 +331,7 @@ def test_persisted_manifest_and_counts_are_checked_after_finalize(tmp_path, monk
         return returned
 
     monkeypatch.setattr(Phase1StudyArchive, "finalize", corrupt_persisted_manifest)
-    result = session.finish(session_outcome="fastest_reproducible_t_ref", cleanup_confirmed=True)
+    result = session.finish(session_outcome="candidate_limit_reached", cleanup_confirmed=True)
 
     assert result.sealed is True
     assert result.complete is False
@@ -439,7 +440,7 @@ def test_capture_queue_overflow_produces_partial_archive_and_failure_reason(
     finally:
         release_writer.set()
 
-    result = session.finish(session_outcome="fastest_reproducible_t_ref", cleanup_confirmed=True)
+    result = session.finish(session_outcome="candidate_limit_reached", cleanup_confirmed=True)
     assert result.sealed is True
     assert result.complete is False
     assert result.manifest["state"] == "partial"
