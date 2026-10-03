@@ -1305,27 +1305,32 @@ def test_coordinated_f5_provenance_uses_planner_waypoint_boundaries() -> None:
         now=0.0,
     )
     original_path_id = started["path"]["path_id"]
-    start_tick = runtime._position_controller.advance(0.0, runtime._axes)
-    assert start_tick is not None
-    assert start_tick.path_id == original_path_id
-    assert start_tick.normalized_progress == 0.0
-    assert start_tick.segment_index == 0
+    duration = started["path"]["duration_seconds"]
+    path_snapshot = runtime.snapshot(now=0.0)["coordinated_path"]
+    assert path_snapshot["path_id"] == original_path_id
+    assert path_snapshot["duration_seconds"] == duration
+    assert path_snapshot["elapsed_seconds"] == 0.0
 
-    planner = runtime._position_controller._waypoint_planner
-    assert planner is not None
-    first_boundary = runtime._position_controller._segment_boundary_times[0]
-    boundary_setpoints = runtime.step(first_boundary, now=first_boundary)
+    # Both legs have the same Pan/Tilt displacement, so the shared planner
+    # assigns equal durations and the sole waypoint boundary is T / 2.
+    first_half_setpoint = runtime.step(duration / 4, now=duration / 4)[0]
+    assert first_half_setpoint.path_id == original_path_id
+    assert first_half_setpoint.path_progress_normalized == pytest.approx(0.25)
+    assert first_half_setpoint.path_segment_index == 0
+    assert first_half_setpoint.path_segment_count == 2
+
+    boundary_setpoints = runtime.step(duration / 4, now=duration / 2)
     boundary_setpoint = boundary_setpoints[0]
     assert boundary_setpoint.path_id == original_path_id
     assert boundary_setpoint.path_progress_normalized == pytest.approx(
-        first_boundary / planner.duration_seconds
+        0.5
     )
     assert boundary_setpoint.path_segment_index == 1
     assert boundary_setpoint.path_segment_count == 2
 
     final_setpoints = runtime.step(
-        planner.duration_seconds - first_boundary,
-        now=planner.duration_seconds,
+        duration / 2,
+        now=duration,
     )
     final_setpoint = final_setpoints[0]
     assert final_setpoint.path_progress_normalized == 1.0
@@ -1348,14 +1353,18 @@ def test_retarget_assigns_a_new_path_identity_and_resets_segment_progress() -> N
     runtime.step(0.01, now=0.01)
     retargeted = runtime.set_waypoints([{1: -10.0, 2: 5.0}], now=0.01)
     next_setpoint = runtime.step(0.01, now=0.02)[0]
+    retargeted_duration = retargeted["path"]["duration_seconds"]
+    path_snapshot = runtime.snapshot(now=0.02)["coordinated_path"]
 
     assert retargeted["path"]["path_id"] != first["path"]["path_id"]
     assert next_setpoint.path_id == retargeted["path"]["path_id"]
     assert next_setpoint.path_progress_normalized == pytest.approx(
-        0.01 / runtime._position_controller._waypoint_planner.duration_seconds
+        0.01 / retargeted_duration
     )
     assert next_setpoint.path_segment_index == 0
     assert next_setpoint.path_segment_count == 1
+    assert path_snapshot["path_id"] == retargeted["path"]["path_id"]
+    assert path_snapshot["duration_seconds"] == retargeted_duration
 
 
 def test_motion_snapshot_and_position_trace_schema_order_remain_compatible() -> None:
