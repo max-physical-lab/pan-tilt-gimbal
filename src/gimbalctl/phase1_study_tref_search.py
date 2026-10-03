@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from .phase1_study_coordinator_contracts import (
+    BaselineRateTrialReference,
     CandidateAttempt,
     CandidatePurpose,
     MotionCandidateCancelled,
@@ -177,7 +178,7 @@ class Phase1TRefSearchWorkflow:
             # The qualification trials are the frozen initial candidate. Reuse
             # those exact assessments instead of rerunning the same baseline;
             # each attempt retains its original rate-trial number for provenance.
-            repeats = [_baseline_attempt(trial) for trial in baseline_trials]
+            repeats = [_baseline_attempt(trial, start) for trial in baseline_trials]
         else:
             repeats = []
             for _ in range(RATE_TRIALS_PER_LEVEL):
@@ -375,15 +376,15 @@ def _attempt(
     return CandidateAttempt(request, motion, resolution, verdict, reason)
 
 
-def _baseline_attempt(trial: RateTrialAssessment) -> CandidateAttempt:
-    """Reference one actual rate-trial assessment without fabricating a request."""
+def _baseline_attempt(trial: RateTrialAssessment, t_ref: float) -> CandidateAttempt:
+    """Reference one actual assessment with all standalone provenance attached."""
 
     return CandidateAttempt(
         request=None,
         motion_acceptance=trial.motion_acceptance,
         sample_resolution=trial.sample_resolution,
         verdict=trial.verdict,
-        source_rate_trial_number=trial.trial_number,
+        baseline_rate_trial=BaselineRateTrialReference(trial.target_rate_hz, t_ref, trial),
     )
 
 

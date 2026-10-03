@@ -146,7 +146,14 @@ def test_baseline_at_floor_is_not_sent_as_a_duplicate_search_candidate() -> None
     assert len(result.reproducibility_attempts) == len(baseline_trials) == 3
     for attempt, trial in zip(result.reproducibility_attempts, baseline_trials, strict=True):
         assert attempt.request is None
-        assert attempt.source_rate_trial_number == trial.trial_number
+        reference = attempt.baseline_rate_trial
+        assert reference is not None
+        assert reference.target_rate_hz == 500
+        assert reference.t_ref_seconds == 0.02
+        assert reference.assessment is trial
+        assert reference.assessment.trial_number == trial.trial_number
+        assert reference.assessment.axis_results == trial.axis_results
+        assert tuple(item.axis for item in reference.assessment.axis_results) == (MotionAxis.PAN, MotionAxis.TILT)
         assert attempt.motion_acceptance is trial.motion_acceptance
         assert attempt.sample_resolution is trial.sample_resolution
         assert attempt.verdict is trial.verdict
@@ -165,7 +172,12 @@ def test_baseline_remains_best_after_lower_motion_failures_without_duplicate_run
     assert len(result.reproducibility_attempts) == len(baseline_trials) == 3
     for attempt, trial in zip(result.reproducibility_attempts, baseline_trials, strict=True):
         assert attempt.request is None
-        assert attempt.source_rate_trial_number == trial.trial_number
+        reference = attempt.baseline_rate_trial
+        assert reference is not None
+        assert reference.target_rate_hz == 500
+        assert reference.t_ref_seconds == 2.0
+        assert reference.assessment is trial
+        assert reference.assessment.axis_results == trial.axis_results
         assert attempt.motion_acceptance is trial.motion_acceptance
         assert attempt.sample_resolution is trial.sample_resolution
 

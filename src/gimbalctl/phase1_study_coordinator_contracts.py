@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import StrEnum
+import math
 from typing import Protocol, TypeAlias
 
 from .phase1_study_motion_acceptance import (
@@ -178,13 +179,41 @@ class RateQualificationRun:
 
 
 @dataclass(frozen=True, slots=True)
+class BaselineRateTrialReference:
+    """Self-contained provenance for a selected-rate baseline assessment."""
+
+    target_rate_hz: int
+    t_ref_seconds: float
+    assessment: RateTrialAssessment
+
+    def __post_init__(self) -> None:
+        if (
+            isinstance(self.target_rate_hz, bool)
+            or not isinstance(self.target_rate_hz, int)
+            or self.target_rate_hz <= 0
+        ):
+            raise ValueError("target_rate_hz must be a positive integer")
+        if (
+            isinstance(self.t_ref_seconds, bool)
+            or not isinstance(self.t_ref_seconds, (int, float))
+            or not math.isfinite(self.t_ref_seconds)
+            or self.t_ref_seconds <= 0.0
+        ):
+            raise ValueError("t_ref_seconds must be a positive finite number")
+        if not isinstance(self.assessment, RateTrialAssessment):
+            raise ValueError("assessment must be a RateTrialAssessment")
+        if self.assessment.target_rate_hz != self.target_rate_hz:
+            raise ValueError("baseline reference rate must match its source assessment")
+
+
+@dataclass(frozen=True, slots=True)
 class CandidateAttempt:
     """One search or reproducibility result with an explicit evidence source.
 
     ``request`` is present for trials issued through the candidate port. A
-    selected-rate baseline trial reused for reproducibility has no candidate
-    request; ``source_rate_trial_number`` links its original evidence in
-    ``RateQualificationRun.rate_levels``.
+    selected-rate baseline trial reused for reproducibility instead carries a
+    self-contained ``baseline_rate_trial`` reference to its original full
+    assessment.
     """
 
     request: MotionCandidateRequest | None
@@ -192,17 +221,11 @@ class CandidateAttempt:
     sample_resolution: SampleResolutionDecision | None
     verdict: TrialVerdict
     reason: str | None = None
-    source_rate_trial_number: int | None = None
+    baseline_rate_trial: BaselineRateTrialReference | None = None
 
     def __post_init__(self) -> None:
-        if (self.request is None) != (self.source_rate_trial_number is not None):
-            raise ValueError("candidate attempts require a request or a source rate trial number")
-        if self.source_rate_trial_number is not None and (
-            isinstance(self.source_rate_trial_number, bool)
-            or not isinstance(self.source_rate_trial_number, int)
-            or self.source_rate_trial_number < 1
-        ):
-            raise ValueError("source_rate_trial_number must be a positive integer")
+        if (self.request is None) == (self.baseline_rate_trial is None):
+            raise ValueError("candidate attempts require exactly one request or baseline rate-trial reference")
 
 
 @dataclass(frozen=True, slots=True)
