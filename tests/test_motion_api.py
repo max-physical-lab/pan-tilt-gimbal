@@ -54,6 +54,7 @@ def test_motion_waypoint_payload_requires_finite_pan_and_tilt_pairs() -> None:
 def bare_api() -> ApiState:
     api = object.__new__(ApiState)
     api._motor_command_gate = threading.RLock()
+    api._position_setpoint_gate = threading.RLock()
     api._experiment_lock = threading.RLock()
     api._experiment_session_id = None
     api._experiment_motion_mode = None
@@ -425,6 +426,42 @@ def _capture_both_position_references(api: ApiState) -> None:
         )
 
 
+class _ContendedRLock:
+    """RLock probe for deterministic owner/write interleaving tests."""
+
+    def __init__(self) -> None:
+        self._lock = threading.RLock()
+        self._state_lock = threading.Lock()
+        self._owner: int | None = None
+        self._depth = 0
+        self.acquisitions_by_thread: dict[int, int] = {}
+        self.contended = threading.Event()
+
+    def __enter__(self) -> _ContendedRLock:
+        thread_id = threading.get_ident()
+        with self._state_lock:
+            if self._owner is not None and self._owner != thread_id:
+                self.contended.set()
+        self._lock.acquire()
+        with self._state_lock:
+            self.acquisitions_by_thread[thread_id] = (
+                self.acquisitions_by_thread.get(thread_id, 0) + 1
+            )
+            if self._owner == thread_id:
+                self._depth += 1
+            else:
+                self._owner = thread_id
+                self._depth = 1
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        with self._state_lock:
+            self._depth -= 1
+            if self._depth == 0:
+                self._owner = None
+            self._lock.release()
+
+
 def _independent_normalized_curve_length(planner: CoordinatedWaypointPlanner) -> float:
     """Dense Simpson oracle independent of the production curve integrator."""
 
@@ -542,6 +579,8 @@ def test_operator_t_ref_path_is_one_coupled_request_and_reports_scale_diagnostic
         with urlopen(f"{base_url}/api/motion/position/path/status", timeout=2) as response:
             status = json.load(response)
         assert status["capabilities"]["t_ref_path_scaling"] is True
+        assert status["capabilities"]["latest_pose_retarget"] is True
+        assert status["capabilities"]["t_ref_active_retargeting"] is False
         assert status["path"]["time_scaling"]["metric"] == "normalized_coordinated_planner_curve_length_radians"
         assert status["path"]["time_scaling"]["path_length_radians"] == pytest.approx(
             expected_length, rel=1e-8
@@ -551,6 +590,237 @@ def test_operator_t_ref_path_is_one_coupled_request_and_reports_scale_diagnostic
         server.shutdown()
         thread.join(timeout=2)
         server.server_close()
+
+
+def test_operator_active_t_ref_start_returns_409_with_latest_action_contract() -> None:
+    api = bare_api()
+    _capture_both_position_references(api)
+    server, thread, base_url = _serve_api(api)
+    try:
+        first_request = Request(
+            f"{base_url}/api/motion/position/path",
+            data=json.dumps(
+                {
+                    "action": "start",
+                    "waypoints": [{"pan_degrees": 15, "tilt_degrees": 20}],
+                    "t_ref_seconds": 1.0,
+                    "update_rate_hz": 200,
+                }
+            ).encode(),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urlopen(first_request, timeout=2) as response:
+            assert response.status == 200
+        assert api.motion_runtime.has_active_motion()
+
+        replacement_request = Request(
+            f"{base_url}/api/motion/position/path",
+            data=json.dumps(
+                {
+                    "action": "start",
+                    "waypoints": [{"pan_degrees": -15, "tilt_degrees": 5}],
+                    "t_ref_seconds": 1.0,
+                    "update_rate_hz": 200,
+                }
+            ).encode(),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with pytest.raises(HTTPError) as error:
+            urlopen(replacement_request, timeout=2)
+        payload = json.loads(error.value.read())
+        assert error.value.code == 409
+        assert payload["error"] == "active_t_ref_target_not_supported"
+        assert payload["available_action"] == "retarget_latest"
+        assert "did not replace the moving target" in payload["message"]
+        assert api.motion_runtime.snapshot()["axes"]["1"]["target_degrees"] == pytest.approx(15)
+    finally:
+        server.shutdown()
+        thread.join(timeout=2)
+        server.server_close()
+
+
+def test_operator_latest_pose_action_replaces_active_coupled_target_without_t_ref() -> None:
+    api = bare_api()
+    _capture_both_position_references(api)
+    initial = api.set_planned_waypoints([{1: 15.0, 2: 20.0}])
+    assert initial["status"] == "accepted"
+    server, thread, base_url = _serve_api(api)
+    try:
+        request = Request(
+            f"{base_url}/api/motion/position/path",
+            data=json.dumps(
+                {
+                    "action": "retarget_latest",
+                    "waypoints": [{"pan_degrees": -15, "tilt_degrees": 5}],
+                }
+            ).encode(),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urlopen(request, timeout=2) as response:
+            payload = json.load(response)
+            assert response.status == 200
+        assert payload["status"] == "accepted"
+        assert payload["path"]["supersedes_active_path"] is True
+        assert payload["control"] == {
+            "mode": "latest_wins_static_pose",
+            "time_policy": "shortest_feasible_under_configured_velocity_acceleration_and_jerk_limits",
+            "t_ref_applied": False,
+            "requested_duration_applied": False,
+        }
+        assert payload["path"]["waypoints"] == [{"1": -15.0, "2": 5.0}]
+    finally:
+        server.shutdown()
+        thread.join(timeout=2)
+        server.server_close()
+
+
+def test_operator_latest_pose_action_rejects_t_ref_instead_of_ignoring_it() -> None:
+    api = bare_api()
+    _capture_both_position_references(api)
+    server, thread, base_url = _serve_api(api)
+    try:
+        request = Request(
+            f"{base_url}/api/motion/position/path",
+            data=json.dumps(
+                {
+                    "action": "retarget_latest",
+                    "waypoints": [{"pan_degrees": 10, "tilt_degrees": 20}],
+                    "t_ref_seconds": 0.5,
+                }
+            ).encode(),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with pytest.raises(HTTPError) as error:
+            urlopen(request, timeout=2)
+        payload = json.loads(error.value.read())
+        assert error.value.code == 400
+        assert "does not apply t_ref_seconds" in payload["message"]
+        assert not api.motion_runtime.has_active_motion()
+    finally:
+        server.shutdown()
+        thread.join(timeout=2)
+        server.server_close()
+
+
+@pytest.mark.parametrize("mutation", ["retarget", "stop"])
+def test_position_setpoint_write_serializes_generation_change(mutation: str) -> None:
+    api = bare_api()
+    _capture_both_position_references(api)
+    api.motion_runtime.set_waypoints([{1: 20.0, 2: 10.0}])
+    setpoint = api.motion_runtime.step(0.01)[0]
+
+    gate = _ContendedRLock()
+    api._position_setpoint_gate = gate
+    can_write_started = threading.Event()
+    finish_can_write = threading.Event()
+    mutation_finished = threading.Event()
+    write_results: list[bool] = []
+    mutation_results: list[dict[str, object]] = []
+
+    class BlockingBus:
+        def send_absolute_position(self, _node_id: int, **_kwargs: object) -> None:
+            can_write_started.set()
+            if not finish_can_write.wait(timeout=2):
+                raise AssertionError("test did not release the blocked CAN write")
+
+    bus = BlockingBus()
+    writer = threading.Thread(
+        target=lambda: write_results.append(api._write_position_setpoint(bus, setpoint)),
+        daemon=True,
+    )
+    writer.start()
+    assert can_write_started.wait(timeout=1)
+
+    def mutate_generation() -> None:
+        if mutation == "retarget":
+            result = api.set_latest_planned_pose([{1: -10.0, 2: 5.0}])
+        else:
+            result = api.stop_planned_position(1)
+        mutation_results.append(result)
+        mutation_finished.set()
+
+    mutator = threading.Thread(target=mutate_generation, daemon=True)
+    mutator.start()
+    assert gate.contended.wait(timeout=1), "generation mutation never reached the write gate"
+    assert not mutation_finished.is_set()
+
+    finish_can_write.set()
+    writer.join(timeout=2)
+    mutator.join(timeout=2)
+    assert not writer.is_alive()
+    assert not mutator.is_alive()
+    assert write_results == [True]
+    assert gate.acquisitions_by_thread[writer.ident] == 1
+    assert mutation_results
+    assert not api.motion_runtime.is_current(setpoint)
+
+
+def test_two_axis_trajectory_tick_finishes_both_old_writes_before_retarget() -> None:
+    api = bare_api()
+    _capture_both_position_references(api)
+    api.motion_runtime.set_waypoints([{1: 20.0, 2: 10.0}])
+    setpoints = api.motion_runtime.step(0.01)
+    assert {setpoint.node_id for setpoint in setpoints} == {1, 2}
+
+    gate = _ContendedRLock()
+    api._position_setpoint_gate = gate
+    first_write_started = threading.Event()
+    finish_first_write = threading.Event()
+    mutation_finished = threading.Event()
+    events: list[str] = []
+    events_lock = threading.Lock()
+    write_results: list[set[int]] = []
+
+    def add_event(name: str) -> None:
+        with events_lock:
+            events.append(name)
+
+    class BlockingFirstAxisBus:
+        def send_absolute_position(self, node_id: int, **_kwargs: object) -> None:
+            if node_id == 1:
+                add_event("pan_write_started")
+                first_write_started.set()
+                if not finish_first_write.wait(timeout=2):
+                    raise AssertionError("test did not release the blocked Pan write")
+                add_event("pan_write_finished")
+            else:
+                add_event("tilt_write_finished")
+
+    bus = BlockingFirstAxisBus()
+    writer = threading.Thread(
+        target=lambda: write_results.append(api._write_position_setpoints(bus, setpoints)),
+        daemon=True,
+    )
+    writer.start()
+    assert first_write_started.wait(timeout=1)
+
+    def retarget() -> None:
+        result = api.set_latest_planned_pose([{1: -10.0, 2: 5.0}])
+        assert result["status"] == "accepted"
+        add_event("retarget_accepted")
+        mutation_finished.set()
+
+    mutator = threading.Thread(target=retarget, daemon=True)
+    mutator.start()
+    assert gate.contended.wait(timeout=1), "retarget never reached the trajectory write gate"
+    assert not mutation_finished.is_set()
+    finish_first_write.set()
+    writer.join(timeout=2)
+    mutator.join(timeout=2)
+
+    assert not writer.is_alive()
+    assert not mutator.is_alive()
+    assert mutation_finished.is_set()
+    assert write_results == [{1, 2}]
+    assert gate.acquisitions_by_thread[writer.ident] == 1
+    assert events.index("pan_write_started") < events.index("pan_write_finished")
+    assert events.index("pan_write_finished") < events.index("tilt_write_finished")
+    assert events.index("tilt_write_finished") < events.index("retarget_accepted")
+    assert all(not api.motion_runtime.is_current(setpoint) for setpoint in setpoints)
 
 
 @pytest.mark.parametrize(

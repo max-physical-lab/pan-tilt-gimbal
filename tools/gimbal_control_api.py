@@ -476,6 +476,10 @@ class ApiState:
         self._system_health_payload = _read_system_health()
         self._system_health_updated_at = time.monotonic()
         self._motor_command_gate = threading.RLock()
+        # Linearize generation changes with each complete trajectory F5 tick.
+        # Callers hold this only around runtime mutations; the motion writer
+        # acquires the CAN channel before entering this gate.
+        self._position_setpoint_gate = threading.RLock()
         self._experiment_lock = threading.RLock()
         self._experiment_session_id: str | None = None
         self._experiment_motion_mode: str | None = None
@@ -942,7 +946,8 @@ class ApiState:
     def _motion_speed_ladder_set_update_rate(self, session_id: str, update_rate_hz: int) -> dict[str, Any]:
         self._assert_experiment_owner(session_id)
         with self._motor_command_gate:
-            return {"status": "ok", **self.motion_runtime.set_update_rate(update_rate_hz)}
+            with self._position_setpoint_gate:
+                return {"status": "ok", **self.motion_runtime.set_update_rate(update_rate_hz)}
 
     def _motion_speed_ladder_move_target(
         self,
@@ -1012,7 +1017,8 @@ class ApiState:
 
         self._assert_experiment_owner(session_id)
         with self._motor_command_gate:
-            self.motion_runtime.deactivate_all()
+            with self._position_setpoint_gate:
+                self.motion_runtime.deactivate_all()
             results = {
                 str(node_id): self.set_speed(node_id, 0, acceleration=0)
                 for node_id in AXES
@@ -1242,14 +1248,15 @@ class ApiState:
                     speed = bus.read_speed(node_id, timeout=CAN_STATUS_TIMEOUT)
                     subdivision = bus.read_subdivision(node_id, timeout=CAN_STATUS_TIMEOUT)
                 self._can_enabled_cache[node_id] = True
-                result = self.motion_runtime.capture_reference(
-                    node_id,
-                    coordinate_counts=int(coordinate.axis),
-                    speed_rpm=int(speed.rpm),
-                    motor_subdivision=subdivision,
-                    minimum_angle_deg=minimum_angle_deg,
-                    maximum_angle_deg=maximum_angle_deg,
-                )
+                with self._position_setpoint_gate:
+                    result = self.motion_runtime.capture_reference(
+                        node_id,
+                        coordinate_counts=int(coordinate.axis),
+                        speed_rpm=int(speed.rpm),
+                        motor_subdivision=subdivision,
+                        minimum_angle_deg=minimum_angle_deg,
+                        maximum_angle_deg=maximum_angle_deg,
+                    )
                 result["measured_speed_rpm"] = int(speed.rpm)
                 self._claim_speed(node_id)
                 self._set_speed_lease(node_id, 0)
@@ -1317,7 +1324,8 @@ class ApiState:
                 "node_id": node_id,
                 "reason": "CAN enable is not confirmed",
             }
-        result = self.motion_runtime.set_target(node_id, target_degrees)
+        with self._position_setpoint_gate:
+            result = self.motion_runtime.set_target(node_id, target_degrees)
         self._record_event(
             "planned_position_target_accepted",
             source="operator_panel",
@@ -1363,12 +1371,13 @@ class ApiState:
                     "status": "blocked",
                     "reason": "CAN enable must be confirmed for both axes",
                 }
-            result = self.motion_runtime.set_waypoints(
-                waypoints,
-                requested_duration_seconds=requested_duration_seconds,
-                allow_retarget=experiment_session_id is None,
-            )
-            self._t_ref_path_diagnostics = None
+            with self._position_setpoint_gate:
+                result = self.motion_runtime.set_waypoints(
+                    waypoints,
+                    requested_duration_seconds=requested_duration_seconds,
+                    allow_retarget=experiment_session_id is None,
+                )
+                self._t_ref_path_diagnostics = None
             for node_id in AXES:
                 self._claim_speed(node_id)
                 self._set_speed_lease(node_id, 0)
@@ -1406,12 +1415,13 @@ class ApiState:
                     "status": "blocked",
                     "reason": "CAN enable must be confirmed for both axes",
                 }
-            result = start_operator_t_ref_path(
-                self.motion_runtime,
-                waypoints,
-                t_ref_seconds=t_ref_seconds,
-                update_rate_hz=update_rate_hz,
-            )
+            with self._position_setpoint_gate:
+                result = start_operator_t_ref_path(
+                    self.motion_runtime,
+                    waypoints,
+                    t_ref_seconds=t_ref_seconds,
+                    update_rate_hz=update_rate_hz,
+                )
             if result.get("status") == "blocked":
                 return result
             path = result.get("path")
@@ -1448,7 +1458,8 @@ class ApiState:
                         "reason": "a CAN experiment owns the control channel",
                     }
             try:
-                result = self.motion_runtime.set_update_rate(update_rate_hz)
+                with self._position_setpoint_gate:
+                    result = self.motion_runtime.set_update_rate(update_rate_hz)
             except ValueError as exc:
                 return {"status": "blocked", "reason": str(exc)}
         self._record_event(
@@ -1462,7 +1473,8 @@ class ApiState:
 
     def stop_planned_position(self, node_id: int) -> dict[str, Any]:
         _validate_axis(node_id)
-        result = self.motion_runtime.request_stop(node_id)
+        with self._position_setpoint_gate:
+            result = self.motion_runtime.request_stop(node_id)
         self._record_event(
             "planned_position_stop_requested",
             source="operator_panel",
@@ -1473,7 +1485,8 @@ class ApiState:
 
     def release_position_reference(self, node_id: int) -> dict[str, Any]:
         _validate_axis(node_id)
-        result = self.motion_runtime.release_reference(node_id)
+        with self._position_setpoint_gate:
+            result = self.motion_runtime.release_reference(node_id)
         self._record_event(
             "planned_position_reference_released",
             source="operator_panel",
@@ -1812,6 +1825,41 @@ class ApiState:
             write_timeout=write_timeout,
         )
 
+    def _write_position_setpoints(
+        self,
+        bus: SlcanBus,
+        setpoints: list[Any],
+        successfully_sent_nodes: set[int] | None = None,
+    ) -> set[int]:
+        """Write a whole trajectory tick under one generation serialization gate."""
+
+        sent_nodes = successfully_sent_nodes if successfully_sent_nodes is not None else set()
+        with self._position_setpoint_gate:
+            for setpoint in setpoints:
+                if not self.motion_runtime.is_current(setpoint):
+                    continue
+                write_started = time.monotonic_ns()
+                receipt = self._send_position_setpoint(
+                    bus,
+                    node_id=setpoint.node_id,
+                    target_counts=setpoint.target_coordinate_counts,
+                    speed_rpm=setpoint.speed_limit_rpm,
+                    acceleration=setpoint.acceleration,
+                    write_timeout=EXPERIMENT_CAN_WRITE_TIMEOUT,
+                )
+                write_duration_ms = 0.0 if receipt is None else receipt.write_duration_ms
+                self.motion_runtime.mark_sent(
+                    setpoint,
+                    write_duration_ms=write_duration_ms,
+                )
+                sent_nodes.add(setpoint.node_id)
+        return sent_nodes
+
+    def _write_position_setpoint(self, bus: SlcanBus, setpoint: Any) -> bool:
+        """Atomically validate, write, and acknowledge one hold F5."""
+
+        return setpoint.node_id in self._write_position_setpoints(bus, [setpoint])
+
     def _raw_encoder_observation(
         self,
         bus: SlcanBus,
@@ -1919,10 +1967,11 @@ class ApiState:
                 if motor_power_on is not True:
                     for node_id in AXES:
                         if self.motion_runtime.has_active_motion(node_id):
-                            self.motion_runtime.fail(
-                                node_id,
-                                motor_power_error or "GPIO17 motor power became unavailable",
-                            )
+                            with self._position_setpoint_gate:
+                                self.motion_runtime.fail(
+                                    node_id,
+                                    motor_power_error or "GPIO17 motor power became unavailable",
+                                )
                     self._record_event(
                         "planned_position_fault",
                         source="position_controller",
@@ -1955,30 +2004,19 @@ class ApiState:
                             observed_at_monotonic=now,
                         )
 
-                    setpoints = self.motion_runtime.step(dt, now=now)
+                    with self._position_setpoint_gate:
+                        setpoints = self.motion_runtime.step(dt, now=now)
                     last_step_at = now
                     awaiting_feedback = self.motion_runtime.axes_awaiting_feedback()
                     feedback_axes = set(self.motion_runtime.axes_in_trajectory())
                     feedback_axes.update(awaiting_feedback)
                     owner = getattr(self, "_can_owner", None)
 
-                    for setpoint in setpoints:
-                        if not self.motion_runtime.is_current(setpoint):
-                            continue
-                        receipt = self._send_position_setpoint(
-                            bus,
-                            node_id=setpoint.node_id,
-                            target_counts=setpoint.target_coordinate_counts,
-                            speed_rpm=setpoint.speed_limit_rpm,
-                            acceleration=setpoint.acceleration,
-                            write_timeout=EXPERIMENT_CAN_WRITE_TIMEOUT,
-                        )
-                        write_duration_ms = 0.0 if receipt is None else receipt.write_duration_ms
-                        self.motion_runtime.mark_sent(
-                            setpoint,
-                            write_duration_ms=write_duration_ms,
-                        )
-                        successfully_sent_nodes.add(setpoint.node_id)
+                    self._write_position_setpoints(
+                        bus,
+                        setpoints,
+                        successfully_sent_nodes,
+                    )
 
                     # Poll after the newest F5 writes. 0x35 requests have one
                     # in-flight slot per axis. Poll writes are low priority and
@@ -2068,30 +2106,33 @@ class ApiState:
                         try:
                             encoder = bus.poll_encoder_readback(node_id)
                         except (GimbalCanError, OSError, TimeoutError, ValueError) as exc:
-                            self.motion_runtime.record_motion_encoder_readback_error(
-                                node_id,
-                                error=f"{type(exc).__name__}: {exc}",
-                                now=sampled_at,
-                            )
+                            with self._position_setpoint_gate:
+                                self.motion_runtime.record_motion_encoder_readback_error(
+                                    node_id,
+                                    error=f"{type(exc).__name__}: {exc}",
+                                    now=sampled_at,
+                                )
                             pending_encoder_feedback = None
                         else:
                             if encoder is not None:
-                                self.motion_runtime.record_motion_encoder_readback(
-                                    node_id,
-                                    coordinate_counts=int(encoder.axis),
-                                    now=sampled_at,
-                                )
+                                with self._position_setpoint_gate:
+                                    self.motion_runtime.record_motion_encoder_readback(
+                                        node_id,
+                                        coordinate_counts=int(encoder.axis),
+                                        now=sampled_at,
+                                    )
                                 pending_encoder_feedback = None
                             elif sampled_at - requested_at >= POSITION_ENCODER_CAPTURE_TIMEOUT_SECONDS:
-                                self.motion_runtime.record_motion_encoder_readback_error(
-                                    node_id,
-                                    error=(
-                                        "CanTimeout: no encoder response from CAN "
-                                        f"ID 0x{node_id:03x} within "
-                                        f"{POSITION_ENCODER_CAPTURE_TIMEOUT_SECONDS:g}s"
-                                    ),
-                                    now=sampled_at,
-                                )
+                                with self._position_setpoint_gate:
+                                    self.motion_runtime.record_motion_encoder_readback_error(
+                                        node_id,
+                                        error=(
+                                            "CanTimeout: no encoder response from CAN "
+                                            f"ID 0x{node_id:03x} within "
+                                            f"{POSITION_ENCODER_CAPTURE_TIMEOUT_SECONDS:g}s"
+                                        ),
+                                        now=sampled_at,
+                                    )
                                 pending_encoder_feedback = None
 
                     feedback_reads_allowed = (
@@ -2111,20 +2152,8 @@ class ApiState:
                         )
                         if keepalive_due:
                             hold = self.motion_runtime.hold_setpoint(node_id)
-                            if hold is not None and self.motion_runtime.is_current(hold):
-                                receipt = self._send_position_setpoint(
-                                    bus,
-                                    node_id=hold.node_id,
-                                    target_counts=hold.target_coordinate_counts,
-                                    speed_rpm=hold.speed_limit_rpm,
-                                    acceleration=hold.acceleration,
-                                    write_timeout=EXPERIMENT_CAN_WRITE_TIMEOUT,
-                                )
-                                write_duration_ms = 0.0 if receipt is None else receipt.write_duration_ms
-                                self.motion_runtime.mark_sent(
-                                    hold,
-                                    write_duration_ms=write_duration_ms,
-                                )
+                            if hold is not None:
+                                self._write_position_setpoint(bus, hold)
                         if feedback_due and feedback_reads_allowed:
                             coordinate = bus.read_encoder(
                                 node_id,
@@ -2143,12 +2172,13 @@ class ApiState:
                                 )
                             speed = bus.read_speed(node_id, timeout=CAN_STATUS_TIMEOUT)
                             last_feedback_at[node_id] = time.monotonic()
-                            self.motion_runtime.update_feedback(
-                                node_id,
-                                coordinate_counts=coordinate.axis,
-                                speed_rpm=int(speed.rpm),
-                                now=last_feedback_at[node_id],
-                            )
+                            with self._position_setpoint_gate:
+                                self.motion_runtime.update_feedback(
+                                    node_id,
+                                    coordinate_counts=coordinate.axis,
+                                    speed_rpm=int(speed.rpm),
+                                    now=last_feedback_at[node_id],
+                                )
 
                     # Poll drive speed at 10 Hz per active axis, but do not
                     # wait in this loop for its reply. Other synchronous
@@ -2223,9 +2253,11 @@ class ApiState:
                 if not failed_nodes:
                     failed_nodes = self.motion_runtime.axes_awaiting_feedback()
                 for node_id in set(failed_nodes) - successfully_sent_nodes:
-                    self.motion_runtime.note_write_error(node_id)
+                    with self._position_setpoint_gate:
+                        self.motion_runtime.note_write_error(node_id)
                 for node_id in set(failed_nodes):
-                    self.motion_runtime.fail(node_id, error)
+                    with self._position_setpoint_gate:
+                        self.motion_runtime.fail(node_id, error)
                     try:
                         with self.bus_session() as bus:
                             bus.send_speed(
@@ -3439,7 +3471,8 @@ class ApiState:
         self.experiment_runtime.close(timeout=15.0)
         for node_id in AXES:
             if self.motion_runtime.has_active_motion(node_id):
-                self.motion_runtime.request_stop(node_id)
+                with self._position_setpoint_gate:
+                    self.motion_runtime.request_stop(node_id)
         settle_deadline = time.monotonic() + 15.0
         while self.motion_runtime.has_active_motion() and time.monotonic() < settle_deadline:
             time.sleep(0.01)
@@ -4303,7 +4336,8 @@ class ApiState:
                 duration_study_runtime.cancel()
             motion_runtime = getattr(self, "motion_runtime", None)
             if motion_runtime is not None:
-                motion_runtime.deactivate_all()
+                with self._position_setpoint_gate:
+                    motion_runtime.deactivate_all()
             self._clear_speed_leases(stop_trace=True)
             for node_id in AXES:
                 self._claim_speed(node_id)

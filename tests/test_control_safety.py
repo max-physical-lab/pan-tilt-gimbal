@@ -175,6 +175,7 @@ def bare_state() -> ApiState:
     state._control_priority = threading.Event()
     state.motion_runtime = PlannedMotionRuntime()
     state._motor_command_gate = threading.RLock()
+    state._position_setpoint_gate = threading.RLock()
     state._experiment_lock = threading.RLock()
     state._experiment_session_id = None
     state._experiment_motion_mode = None

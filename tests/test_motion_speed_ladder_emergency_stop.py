@@ -49,6 +49,7 @@ def test_speed_ladder_emergency_stop_requires_zero_speed_readback(
 ) -> None:
     state = object.__new__(ApiState)
     state._motor_command_gate = threading.RLock()
+    state._position_setpoint_gate = threading.RLock()
     state.motion_runtime = SimpleNamespace(deactivate_all=lambda: None)
     state._assert_experiment_owner = lambda _session_id: None
     speed_readbacks = {1: 0, 2: tilt_readback_rpm}
