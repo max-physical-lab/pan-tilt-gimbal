@@ -545,6 +545,7 @@ def test_motion_duration_study_http_start_translates_axis_waypoints() -> None:
     finally:
         server.shutdown()
         thread.join(timeout=2)
+        server.server_close()
 
 
 class _QuietHandler(Handler):

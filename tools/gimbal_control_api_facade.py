@@ -218,6 +218,24 @@ class GimbalFacade:
                     "enabled": self._required_bool(payload, "enabled"),
                 }
                 operation = "motor.enable"
+            elif path == "/api/motion/position/reference":
+                control_payload = {"node_id": int(payload.get("node_id"))}
+                for key in ("minimum_angle_deg", "maximum_angle_deg"):
+                    if payload.get(key) is not None:
+                        control_payload[key] = self._required_number(payload, key)
+                operation = "motion.reference"
+            elif path == "/api/motion/position/target":
+                control_payload = {
+                    "node_id": int(payload.get("node_id")),
+                    "target_degrees": self._required_number(payload, "target_degrees"),
+                }
+                operation = "motion.target"
+            elif path == "/api/motion/position/stop":
+                control_payload = {"node_id": int(payload.get("node_id"))}
+                operation = "motion.stop"
+            elif path == "/api/motion/position/release":
+                control_payload = {"node_id": int(payload.get("node_id"))}
+                operation = "motion.release"
             elif path == "/api/power/motor":
                 enabled = self._required_bool(payload, "enabled")
                 control_payload = {"enabled": enabled}
@@ -249,6 +267,13 @@ class GimbalFacade:
     @staticmethod
     def _required_bool(payload: dict[str, Any], key: str) -> bool:
         return api.Handler._required_bool(payload, key)
+
+    @staticmethod
+    def _required_number(payload: dict[str, Any], key: str) -> float:
+        value = payload.get(key)
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError(f"{key} must be a number")
+        return float(value)
 
 
 class Handler(api.Handler):

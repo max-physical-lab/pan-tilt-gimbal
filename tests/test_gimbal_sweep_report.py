@@ -3,15 +3,12 @@ from __future__ import annotations
 import csv
 import hashlib
 import json
-import sys
 import uuid
 from dataclasses import asdict
 from pathlib import Path
 from xml.etree import ElementTree
 
 import pytest
-
-sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
 
 from gimbal_sweep_report import ReportError, verify_session, write_report
 from gimbalctl.gimbal_sweep import make_sweep_plan

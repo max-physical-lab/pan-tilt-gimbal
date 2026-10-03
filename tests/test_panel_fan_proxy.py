@@ -14,8 +14,6 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.request import Request, urlopen
 
-sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
-
 from gimbal_panel import Handler as PanelHandler, _runtime_identity
 
 

@@ -12,7 +12,7 @@ from gimbalctl.axis_calibration import (
 )
 
 
-def test_physically_confirmed_axis_ratios_are_configured() -> None:
+def test_each_axis_uses_its_confirmed_gear_ratio() -> None:
     assert dict(AXIS_GEAR_REDUCTION_RATIOS) == {1: 6.0, 2: 4.0}
     assert PAN_GEAR_REDUCTION_RATIO == 6.0
     assert TILT_GEAR_REDUCTION_RATIO == 4.0
@@ -26,7 +26,7 @@ def test_physically_confirmed_axis_ratios_are_configured() -> None:
     }
 
 
-def test_platform_conversion_uses_each_axis_gear_ratio() -> None:
+def test_platform_conversion_uses_the_per_axis_gear_ratio() -> None:
     assert motor_rpm_to_platform_degrees_per_second(1, 60) == pytest.approx(60.0)
     assert motor_degrees_to_platform_degrees(1, 360) == pytest.approx(60.0)
     assert motor_rpm_to_platform_degrees_per_second(2, 60) == pytest.approx(90.0)

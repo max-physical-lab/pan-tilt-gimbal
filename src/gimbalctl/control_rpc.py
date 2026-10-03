@@ -34,6 +34,10 @@ MUTATING_OPERATIONS = frozenset(
         "motor.zero",
         "motor.enable",
         "motor.power",
+        "motion.reference",
+        "motion.target",
+        "motion.stop",
+        "motion.release",
         "experiment.start",
         "experiment.cancel",
     }

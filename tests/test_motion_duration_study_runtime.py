@@ -205,6 +205,8 @@ def test_session_qualifies_rates_then_compresses_and_releases_torque(tmp_path) -
     path = {"state": "complete"}
     sequence = {1: 0, 2: 0}
     histories = {1: [], 2: []}
+    encoder_sequence = {1: 0, 2: 0}
+    encoder_histories = {1: [], 2: []}
     state = {"rate": 100, "duration": 0.0}
     monitor_state = {"checks": 0, "moves": 0}
     setpoints: list[tuple[int, bool]] = []
@@ -234,6 +236,13 @@ def test_session_qualifies_rates_then_compresses_and_releases_torque(tmp_path) -
             for index in range(6):
                 sequence[axis] += 1
                 histories[axis].append({"sequence": sequence[axis], "monotonic": now + index / state["rate"]})
+                encoder_sequence[axis] += 1
+                encoder_histories[axis].append({
+                    "sequence": encoder_sequence[axis],
+                    "monotonic": now + index / state["rate"],
+                    "sample_kind": "motion_encoder",
+                    "tracking_error_degrees": 0.0,
+                })
             axes[str(axis)]["due_tick_count"] += 100
         return {"status": "accepted", "path": {"duration_seconds": duration}}
 
@@ -242,6 +251,15 @@ def test_session_qualifies_rates_then_compresses_and_releases_torque(tmp_path) -
         return {
             "latest_sequence": sequence[axis],
             "first_available_sequence": histories[axis][0]["sequence"] if histories[axis] else None,
+            "dropped_samples": 0,
+            "samples": samples,
+        }
+
+    def encoder_trace(axis: int, after: int, limit: int) -> dict[str, object]:
+        samples = [sample for sample in encoder_histories[axis] if sample["sequence"] > after][:limit]
+        return {
+            "latest_sequence": encoder_sequence[axis],
+            "first_available_sequence": encoder_histories[axis][0]["sequence"] if encoder_histories[axis] else None,
             "dropped_samples": 0,
             "samples": samples,
         }
@@ -271,7 +289,7 @@ def test_session_qualifies_rates_then_compresses_and_releases_torque(tmp_path) -
         motion_snapshot=motion_snapshot,
         command_trace=trace,
         speed_trace=lambda _axis, _after, _limit: {"latest_sequence": 0, "samples": []},
-        encoder_trace=lambda _axis, _after, _limit: {"latest_sequence": 0, "samples": []},
+        encoder_trace=encoder_trace,
         runtime_identity=lambda: {"release_id": "test"},
     )
 

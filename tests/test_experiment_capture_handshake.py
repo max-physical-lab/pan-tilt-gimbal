@@ -1,15 +1,12 @@
 from __future__ import annotations
 
 import json
-import sys
 import threading
 import time
 import uuid
 from pathlib import Path
 
 import pytest
-
-sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
 
 from gimbal_control_api import ApiState
 from gimbal_imu_observer import ImuSample, Observer
@@ -151,6 +148,8 @@ def test_capture_waits_for_api_snapshot_to_observe_new_session(tmp_path: Path) -
     observer._handle_capture_request()
     assert json.loads(status_path.read_text())["state"] == "capturing"
     assert (experiment_root / run_id / "imu.jsonl").is_file()
+    observer._finalize_capture("interrupted")
+    assert observer._capture_file is None
 
 
 def test_capture_rejects_a_different_active_api_session(tmp_path: Path) -> None:

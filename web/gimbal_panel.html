@@ -15,7 +15,7 @@
     .page-header { display: flex; align-items: end; justify-content: space-between; gap: 16px; margin-bottom: 18px; }
     .eyebrow, .kicker { margin-bottom: 5px; color: #62d8ba; font-size: 12px; font-weight: 800; letter-spacing: .12em; text-transform: uppercase; }
     .sub { margin-bottom: 0; }
-    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(360px, 1fr)); gap: 12px; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 360px), 1fr)); gap: 12px; }
     section { padding: 17px; border: 1px solid #303b55; border-radius: 12px; background: #171f31; }
     .section-heading, .axis-heading, .camera-head, .diagnostic-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
     .section-heading { margin-bottom: 14px; }
@@ -30,9 +30,18 @@
     .speed-control { margin-top: 15px; }
     .speed-control > label { display: block; margin-bottom: 8px; }
     .speed-control .rate-hint { margin: 7px 0 0; font-size: 13px; }
-    .axis-mode { margin: 12px 0; }
+    .axis-mode { margin: 14px 0 10px; }
     .axis-mode label, .planned-position-control label { display: grid; gap: 5px; color: #9eabc6; font-size: 13px; }
-    .axis-mode select, .planned-position-control input[type=number] { padding: 8px; border: 1px solid #384661; border-radius: 6px; color: #eef3ff; background: #202a40; font: inherit; }
+    .axis-mode select, .planned-position-control input[type=number] { width: 100%; box-sizing: border-box; padding: 9px 10px; border: 1px solid #465675; border-radius: 7px; color: #eef3ff; background: #202a40; font: inherit; }
+    .mode-hint, .power-hint { margin: 7px 0 0; color: #9eabc6; font-size: 13px; line-height: 1.45; }
+    .axis-control { margin-top: 10px; padding: 13px; border: 1px solid #303b55; border-radius: 10px; background: #141c2d; }
+    .axis-control h3 { margin: 0 0 10px; font-size: 16px; }
+    .torque-row { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+    .torque-row .torque-state { margin-right: auto; color: #c4cee3; }
+    .torque-row button[aria-pressed="true"] { outline: 2px solid #7fe0c1; outline-offset: 1px; }
+    .power-cut-details { margin-top: 10px; border: 0; background: transparent; }
+    .power-cut-details summary { padding: 5px 0; color: #9eabc6; font-size: 13px; font-weight: 500; }
+    .power-cut-details button { background: #71343d; }
     .planned-position-control { margin: 12px 0; padding: 12px; border: 1px solid #384661; border-radius: 9px; background: #141c2d; }
     .planned-range { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
     .planned-position-control .full-f5-range { display: flex; align-items: center; gap: 7px; margin: 8px 0; }
@@ -158,10 +167,13 @@
       <span>控制 <strong id="motor-control-state" class="value">讀取中…</strong></span>
       <span>資料 <strong id="status-freshness" class="value">讀取中…</strong></span>
     </div>
-    <div class="power-row">
-      <button data-motor-power="true" disabled>開啟電源</button>
-      <button class="stop" data-motor-power="false" data-manual-cut="true" disabled>關閉電源</button>
-    </div>
+    <p class="power-hint">馬達電源通常保持開啟。需要操作時，使用各軸的「保持／放鬆」控制；切斷電源會讓兩軸馬達都失去供電。</p>
+    <div class="power-row"><button data-motor-power="true" disabled hidden>開啟馬達電源</button></div>
+    <details class="power-cut-details">
+      <summary>電源維護選項</summary>
+      <p class="power-hint">僅在維修或確認要讓兩軸完全斷電時使用。切斷前會先停止速度命令並嘗試放鬆馬達。</p>
+      <button class="stop" data-motor-power="false" data-manual-cut="true" disabled>切斷兩軸馬達電源…</button>
+    </details>
   </section>
 
   <section class="fan-panel" aria-label="Pi 主機板散熱">
@@ -200,10 +212,13 @@
         <span class="axis-id">ID 1</span>
       </div>
       <div class="state" id="state-1">讀取中…</div>
-      <div class="axis-mode"><label>控制模式<select data-control-mode><option value="speed">單軸速度控制</option><option value="position">平滑位置規劃</option></select></label></div>
-      <div class="can-row"><span>馬達 <strong class="value" data-field="can">讀取中…</strong></span>
-        <button data-enable disabled>鎖定</button>
-        <button class="secondary" data-disable disabled>放鬆</button>
+      <div class="axis-mode"><label>動作模式<select data-control-mode><option value="speed">角速度：按住並控制方向／速度</option><option value="position">目標位置：輸入角度後平滑到位</option></select></label><p class="mode-hint">模式各軸獨立；切換不會自動斷電或改變保持狀態。</p></div>
+      <div class="axis-control torque-control">
+        <h3>馬達狀態</h3>
+        <div class="torque-row"><span class="torque-state">力矩 <strong class="value" data-field="can">讀取中…</strong></span>
+          <button data-enable aria-pressed="false" disabled>保持</button>
+          <button class="secondary" data-disable aria-pressed="false" disabled>放鬆</button>
+        </div>
       </div>
       <div class="readout">
         <div class="metric" title="以 Encoder 位置變化估算平台輸出角速度"><label>平台角速度</label><span data-field="angular"></span></div>
@@ -213,13 +228,15 @@
         <div class="metric"><label>累計圈數</label><span data-field="carry"></span></div>
         <div class="metric"><label>歸零座標</label><span data-field="zero"></span></div>
       </div>
-      <div class="speed-control">
+      <div class="axis-control speed-control">
+        <h3>角速度控制</h3>
         <label><span data-field="target-label">平台目標角速度</span> <strong class="value" data-field="target">0°/s</strong></label>
         <input data-speed data-hold-to-run type="range" min="-1000" max="1000" step="1" value="0" aria-label="水平目標速度" aria-describedby="rate-hint-1" disabled>
         <div class="range-labels"><span>反轉</span><span>停止</span><span>正轉</span></div>
-        <p class="hint rate-hint" id="rate-hint-1">按住並拖動；放開後減速停下。</p>
+        <p class="hint rate-hint" id="rate-hint-1">按住並拖動；放開、滑鼠離開或切到背景時會送出停止命令。</p>
       </div>
-      <div class="planned-position-control" data-position-controls hidden>
+      <div class="axis-control planned-position-control" data-position-controls hidden>
+        <h3>靜態目標位置</h3>
         <div class="planned-range">
           <label>最小角度（相對參考點）<input data-range-min type="number" min="-90" max="90" step="1" value="-60"></label>
           <label>最大角度（相對參考點）<input data-range-max type="number" min="-90" max="90" step="1" value="60"></label>
@@ -229,7 +246,7 @@
         <label>移動目標 <strong class="value" data-position-target-label>0°</strong>
           <input data-position-target type="number" min="-60" max="60" step="0.1" value="0" disabled>
         </label>
-        <button type="button" data-position-move disabled>規劃移動</button>
+        <button type="button" data-position-move disabled>平滑移動到目標</button>
         <button type="button" class="secondary" data-position-release disabled>回到速度控制</button>
         <p class="planned-position-status" data-position-status>尚未建立 Encoder 參考點</p>
       </div>
@@ -253,10 +270,13 @@
         <span class="axis-id">ID 2</span>
       </div>
       <div class="state" id="state-2">讀取中…</div>
-      <div class="axis-mode"><label>控制模式<select data-control-mode><option value="speed">單軸速度控制</option><option value="position">平滑位置規劃</option></select></label></div>
-      <div class="can-row"><span>馬達 <strong class="value" data-field="can">讀取中…</strong></span>
-        <button data-enable disabled>鎖定</button>
-        <button class="secondary" data-disable disabled>放鬆</button>
+      <div class="axis-mode"><label>動作模式<select data-control-mode><option value="speed">角速度：按住並控制方向／速度</option><option value="position">目標位置：輸入角度後平滑到位</option></select></label><p class="mode-hint">模式各軸獨立；切換不會自動斷電或改變保持狀態。</p></div>
+      <div class="axis-control torque-control">
+        <h3>馬達狀態</h3>
+        <div class="torque-row"><span class="torque-state">力矩 <strong class="value" data-field="can">讀取中…</strong></span>
+          <button data-enable aria-pressed="false" disabled>保持</button>
+          <button class="secondary" data-disable aria-pressed="false" disabled>放鬆</button>
+        </div>
       </div>
       <div class="readout">
         <div class="metric" title="以 Encoder 位置變化估算平台輸出角速度"><label>平台角速度</label><span data-field="angular"></span></div>
@@ -266,13 +286,15 @@
         <div class="metric"><label>累計圈數</label><span data-field="carry"></span></div>
         <div class="metric"><label>歸零座標</label><span data-field="zero"></span></div>
       </div>
-      <div class="speed-control">
+      <div class="axis-control speed-control">
+        <h3>角速度控制</h3>
         <label><span data-field="target-label">平台目標角速度</span> <strong class="value" data-field="target">0°/s</strong></label>
         <input data-speed data-hold-to-run type="range" min="-1000" max="1000" step="1" value="0" aria-label="垂直目標速度" aria-describedby="rate-hint-2" disabled>
         <div class="range-labels"><span>反轉</span><span>停止</span><span>正轉</span></div>
-        <p class="hint rate-hint" id="rate-hint-2">按住並拖動；放開後減速停下。</p>
+        <p class="hint rate-hint" id="rate-hint-2">按住並拖動；放開、滑鼠離開或切到背景時會送出停止命令。</p>
       </div>
-      <div class="planned-position-control" data-position-controls hidden>
+      <div class="axis-control planned-position-control" data-position-controls hidden>
+        <h3>靜態目標位置</h3>
         <div class="planned-range">
           <label>最小角度（相對參考點）<input data-range-min type="number" min="-46080" max="0" step="1" value="-360"></label>
           <label>最大角度（相對參考點）<input data-range-max type="number" min="0" max="46080" step="1" value="360"></label>
@@ -283,7 +305,7 @@
         <label>移動目標 <strong class="value" data-position-target-label>0°</strong>
           <input data-position-target type="number" min="-360" max="360" step="0.1" value="0" disabled>
         </label>
-        <button type="button" data-position-move disabled>規劃移動</button>
+        <button type="button" data-position-move disabled>平滑移動到目標</button>
         <button type="button" class="secondary" data-position-release disabled>回到速度控制</button>
         <p class="planned-position-status" data-position-status>尚未建立 Encoder 參考點</p>
       </div>
@@ -1814,7 +1836,7 @@
         state.innerHTML = loading
           ? '<span>讀取中…</span>'
           : '<span class="bad">離線</span>';
-        card.querySelector('[data-field="can"]').textContent = axis.can_enabled == null ? '—' : (axis.can_enabled ? '鎖定' : '放鬆');
+        card.querySelector('[data-field="can"]').textContent = axis.can_enabled == null ? '狀態未確認' : (axis.can_enabled ? '保持中' : '已放鬆');
         const healthField = card.querySelector('[data-field="motion-health"]');
         const failureStreak = Number(motionHealth.verification_failure_streak || 0);
         healthField.textContent = `驅動器轉速回報：${loading ? '更新中' : '軸離線'}${failureStreak ? `／連續讀取失敗 ${failureStreak} 次` : ''}`;
@@ -1831,6 +1853,8 @@
         card.querySelector('[data-speed]').disabled = true;
         card.querySelector('[data-enable]').disabled = true;
         card.querySelector('[data-disable]').disabled = true;
+        card.querySelector('[data-enable]').setAttribute('aria-pressed', 'false');
+        card.querySelector('[data-disable]').setAttribute('aria-pressed', 'false');
         card.querySelector('[data-stop]').disabled = true;
         card.querySelector('[data-zero]').disabled = true;
         modeSelect.disabled = true;
@@ -1841,7 +1865,7 @@
         return;
       }
       state.innerHTML = '<span class="ok">在線</span>';
-      card.querySelector('[data-field="can"]').textContent = axis.can_enabled ? '鎖定' : '放鬆';
+      card.querySelector('[data-field="can"]').textContent = axis.can_enabled ? '保持中' : '已放鬆';
       const healthField = card.querySelector('[data-field="motion-health"]');
       const verification = motionHealth.verification_state || 'idle';
       const verificationAge = motionHealth.last_verified_age_seconds == null ? '—' : `${motionHealth.last_verified_age_seconds}s前`;
@@ -1887,8 +1911,12 @@
       if (document.activeElement !== speed) speed.value = rpmToSlider(commandRpm);
       card.querySelector('[data-field="target"]').textContent = commandSpeedLabel(commandRpm, axis);
       speed.disabled = positionMode || actionBusy || !motorPowerOn || !axis.can_enabled;
-      card.querySelector('[data-enable]').disabled = actionBusy || !motorPowerOn;
-      card.querySelector('[data-disable]').disabled = actionBusy || !motorPowerOn;
+      const holdButton = card.querySelector('[data-enable]');
+      const releaseButton = card.querySelector('[data-disable]');
+      holdButton.disabled = actionBusy || !motorPowerOn || axis.can_enabled === true;
+      releaseButton.disabled = actionBusy || !motorPowerOn || axis.can_enabled !== true;
+      holdButton.setAttribute('aria-pressed', String(axis.can_enabled === true));
+      releaseButton.setAttribute('aria-pressed', String(axis.can_enabled === false));
       card.querySelector('[data-stop]').disabled = actionBusy || !motorPowerOn;
       card.querySelector('[data-zero]').disabled = actionBusy || !motorPowerOn || hasPositionReference;
       modeSelect.disabled = actionBusy;
@@ -1941,7 +1969,10 @@
         card.querySelector('[data-position-move]').disabled = true;
         card.querySelector('[data-position-release]').disabled = true;
       });
-      document.querySelectorAll('[data-motor-power]').forEach(button => { button.disabled = true; });
+      document.querySelectorAll('[data-motor-power]').forEach(button => {
+        button.disabled = true;
+        button.hidden = true;
+      });
       renderFan(null);
       document.querySelector('#camera-state').textContent = '無法連線';
       document.querySelector('#camera-state').className = 'camera-status off';
@@ -2369,6 +2400,8 @@
         data.gimbal.motion_control?.axes?.[String(axis.node_id)] || {},
       ));
       document.querySelectorAll('[data-motor-power]').forEach(button => {
+        const wantsPowerOn = button.dataset.motorPower === 'true';
+        button.hidden = wantsPowerOn ? motorPowerOn : !motorPowerOn;
         button.disabled = actionBusy;
       });
     }
@@ -2667,7 +2700,7 @@
       }), '已歸零'));
       card.querySelector('[data-enable]').addEventListener('click', () => action(() => call('/api/motor/enable', {
         method: 'POST', body: JSON.stringify({node_id: id, enabled: true})
-      }), '已鎖定'));
+      }), '馬達已切換為保持'));
       card.querySelector('[data-disable]').addEventListener('click', () => action(() => call('/api/motor/enable', {
         method: 'POST', body: JSON.stringify({node_id: id, enabled: false})
       }), '已放鬆'));

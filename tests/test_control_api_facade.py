@@ -139,6 +139,62 @@ def test_motor_speed_route_passes_exact_request_identity_once() -> None:
     ]
 
 
+@pytest.mark.parametrize(
+    ("path", "payload", "operation", "expected_payload"),
+    [
+        (
+            "/api/motion/position/reference",
+            {"node_id": "2", "minimum_angle_deg": -90, "maximum_angle_deg": 180},
+            "motion.reference",
+            {"node_id": 2, "minimum_angle_deg": -90.0, "maximum_angle_deg": 180.0},
+        ),
+        (
+            "/api/motion/position/target",
+            {"node_id": 2, "target_degrees": 45.5},
+            "motion.target",
+            {"node_id": 2, "target_degrees": 45.5},
+        ),
+        (
+            "/api/motion/position/stop",
+            {"node_id": 1},
+            "motion.stop",
+            {"node_id": 1},
+        ),
+        (
+            "/api/motion/position/release",
+            {"node_id": 1},
+            "motion.release",
+            {"node_id": 1},
+        ),
+    ],
+)
+def test_planned_position_routes_proxy_one_mutation(
+    path, payload, operation, expected_payload
+) -> None:
+    client = FakeRpcClient({"http_status": 200, "body": {"status": "ok"}, "runtime": {}})
+    facade = facade_module.GimbalFacade(client, {})
+
+    reply = facade.post(path, payload, "position-req-001", "100.64.0.8")
+
+    assert reply.status == HTTPStatus.OK
+    assert client.calls == [(operation, expected_payload, "position-req-001")]
+
+
+def test_planned_position_routes_reject_boolean_angle_values() -> None:
+    client = FakeRpcClient()
+    facade = facade_module.GimbalFacade(client, {})
+
+    reply = facade.post(
+        "/api/motion/position/target",
+        {"node_id": 2, "target_degrees": True},
+        "position-req-002",
+        "100.64.0.8",
+    )
+
+    assert reply.status == HTTPStatus.BAD_REQUEST
+    assert client.calls == []
+
+
 def test_timeout_after_submit_is_reported_as_unknown_and_not_retried() -> None:
     timeout = ControlRpcTimeout("motor-req-001", may_have_run=True)
     client = FakeRpcClient(error=timeout)

@@ -5,7 +5,7 @@ from http import HTTPStatus
 from pathlib import Path
 import sys
 
-from gimbalctl.control_rpc import RpcReply
+from gimbalctl.control_rpc import MUTATING_OPERATIONS, RpcReply
 
 
 CORE_PATH = Path(__file__).parents[1] / "tools" / "gimbal_control_core.py"
@@ -25,6 +25,26 @@ class FakeState:
     def dispatch_motor_command(self, path, node_id, command, *, speed_rpm=None):
         self.calls.append(("dispatch", path, node_id, speed_rpm))
         return HTTPStatus.OK, command()
+
+    def dispatch_motion_command(self, path, node_id, command):
+        self.calls.append(("motion_dispatch", path, node_id))
+        return HTTPStatus.OK, command()
+
+    def capture_position_reference(self, node_id, **kwargs):
+        self.calls.append(("motion_reference", node_id, kwargs))
+        return {"status": "ok"}
+
+    def set_planned_position_target(self, node_id, target_degrees):
+        self.calls.append(("motion_target", node_id, target_degrees))
+        return {"status": "accepted"}
+
+    def stop_planned_position(self, node_id):
+        self.calls.append(("motion_stop", node_id))
+        return {"status": "stopping"}
+
+    def release_position_reference(self, node_id):
+        self.calls.append(("motion_release", node_id))
+        return {"status": "ok"}
 
     def set_speed(self, node_id, speed_rpm, *, request_id=None, client=None):
         self.calls.append(("speed", node_id, speed_rpm, request_id, client))
@@ -127,6 +147,24 @@ def test_speed_heartbeat_obeys_experiment_owner_arbitration() -> None:
     assert state.calls == [
         ("dispatch", "/api/motor/speed/heartbeat", 1, None),
         ("heartbeat", 1, 100, 3),
+    ]
+
+
+def test_position_reference_uses_the_mutating_motion_allowlist() -> None:
+    state = FakeState()
+    operations = core.ControlOperations(state, {})
+
+    response = operations(
+        "motion.reference",
+        {"node_id": 2, "minimum_angle_deg": -45, "maximum_angle_deg": 90},
+        "position-ref-001",
+    )
+
+    assert "motion.reference" in MUTATING_OPERATIONS
+    assert response.http_status == HTTPStatus.OK
+    assert state.calls == [
+        ("motion_dispatch", "/api/motion/position/reference", 2),
+        ("motion_reference", 2, {"minimum_angle_deg": -45.0, "maximum_angle_deg": 90.0}),
     ]
 
 

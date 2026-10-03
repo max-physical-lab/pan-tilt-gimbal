@@ -1,10 +1,7 @@
 from __future__ import annotations
 
 import json
-import sys
 from pathlib import Path
-
-sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
 
 from gimbal_control_api import _read_imu_observer_status  # noqa: E402
 

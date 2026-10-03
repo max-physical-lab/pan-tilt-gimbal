@@ -12,8 +12,6 @@ from urllib.request import Request, urlopen
 
 import pytest
 
-sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
-
 import gimbal_fan_api
 from gimbal_fan_api import Handler, serve_with_retry
 

@@ -7,6 +7,7 @@ import pytest
 from gimbalctl.motion_runtime import (
     MAX_CONFIGURABLE_POSITION_SPEED_DPS,
     PAN_F5_SPEED_COMMAND_SCALE,
+    POSITION_F5_ACCELERATION,
     POSITION_TRACKING_TOLERANCE_DEGREES,
     POSITION_TRACKING_SETTLE_TOLERANCE_DEGREES,
     POSITION_UPDATE_PERIOD_SECONDS,
@@ -436,7 +437,7 @@ def test_target_path_is_jerk_limited_and_requires_encoder_confirmation() -> None
 
     assert final_setpoint is not None
     assert final_setpoint.target_coordinate_counts == 123_456 + round(10 * 16384 * 4 / 360)
-    assert final_setpoint.acceleration == 100
+    assert final_setpoint.acceleration == POSITION_F5_ACCELERATION
     assert runtime.state_for_axis(2) == "settling"
     assert runtime.has_active_motion(2)
     hold_setpoint = runtime.hold_setpoint(2)

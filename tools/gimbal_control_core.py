@@ -47,6 +47,13 @@ def _required_bool(payload: dict[str, Any], key: str) -> bool:
     return value
 
 
+def _required_number(payload: dict[str, Any], key: str) -> float:
+    value = payload.get(key)
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{key} must be a number")
+    return float(value)
+
+
 def _read_systemd_credential(credential_path: Path | None, label: str) -> bytes | None:
     if credential_path is None:
         return None
@@ -208,6 +215,49 @@ class ControlOperations:
             status, result = state.dispatch_motor_command(path, node_id, action)
             if status not in {HTTPStatus.CONFLICT, HTTPStatus.ACCEPTED}:
                 state.request_status_refresh()
+            return status, result
+        if operation in {"motion.reference", "motion.target", "motion.stop", "motion.release"}:
+            node_id = _required_int(payload, "node_id")
+            if operation == "motion.reference":
+                path = "/api/motion/position/reference"
+                minimum = (
+                    _required_number(payload, "minimum_angle_deg")
+                    if payload.get("minimum_angle_deg") is not None
+                    else None
+                )
+                maximum = (
+                    _required_number(payload, "maximum_angle_deg")
+                    if payload.get("maximum_angle_deg") is not None
+                    else None
+                )
+
+                def action() -> dict[str, Any]:
+                    return state.capture_position_reference(
+                        node_id,
+                        minimum_angle_deg=minimum,
+                        maximum_angle_deg=maximum,
+                    )
+
+            elif operation == "motion.target":
+                path = "/api/motion/position/target"
+                target = _required_number(payload, "target_degrees")
+
+                def action() -> dict[str, Any]:
+                    return state.set_planned_position_target(node_id, target)
+
+            elif operation == "motion.stop":
+                path = "/api/motion/position/stop"
+
+                def action() -> dict[str, Any]:
+                    return state.stop_planned_position(node_id)
+
+            else:
+                path = "/api/motion/position/release"
+
+                def action() -> dict[str, Any]:
+                    return state.release_position_reference(node_id)
+
+            status, result = state.dispatch_motion_command(path, node_id, action)
             return status, result
         if operation == "motor.power":
             enabled = _required_bool(payload, "enabled")

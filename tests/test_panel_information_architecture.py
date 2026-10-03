@@ -84,7 +84,7 @@ def test_rate_controls_stop_when_pointer_or_key_is_released() -> None:
     html = _panel()
 
     assert html.count(' data-hold-to-run') == 2
-    assert html.count('放開後減速停下') == 2
+    assert html.count('放開、滑鼠離開或切到背景時會送出停止命令') == 2
     assert "pointerup" in html
     assert "pointercancel" in html
     assert "releaseHeldInput('keyboard', event)" in html
