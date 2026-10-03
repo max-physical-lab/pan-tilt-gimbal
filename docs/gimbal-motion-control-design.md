@@ -25,6 +25,8 @@
 
 網頁／物件辨識不當控制時鐘；Lyra 上的 Pi 控制程序才是唯一運動協調者和 CAN 擁有者。Pi 使用一般 Linux，應以量測過的軟即時週期運行，而不是宣稱硬即時；SERVO42D 內部 FOC／電流與速度控制迴路繼續負責快速馬達閉迴路。
 
+程式邊界上，`PlannedMotionRuntime` 持有鎖、雙軸路徑協調和公開狀態快照；`axis_position_state.py` 封裝單軸參考、目標、停止、到位與解除參考的狀態轉移。單軸狀態物件不擁有 CAN 或第二把鎖，跨軸取消與共同 settle 閘仍由 runtime 協調。
+
 ## Runtime 狀態摘要契約
 
 `src/gimbalctl/motion_snapshot.py` 以 `MotionStatusSnapshotV1`、`MotionAxisSnapshotV1` 和 `MotionPositionRangeV1` 描述既有 motion status 字典。它們是 `TypedDict` 型別；runtime 仍在原有 lock 內直接建立普通 Python dict，保留時計、統計與協調路徑狀態的既有所有權。此 V1 是內部型別版本，不新增 JSON `schema_version` 欄位。動態 planner path 摘要保留為 `dict[str, object] | None`，避免把不同 planner 的欄位誤稱為封閉 schema。現有路由沿用標準 JSON 序列化；欄位和值、插入順序都由契約測試鎖定。

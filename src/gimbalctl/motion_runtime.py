@@ -17,11 +17,15 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 from .coordinated_retarget import CoordinatedRetargetPlanner
+from .axis_position_state import (
+    MAX_ENDPOINT_CORRECTION_ATTEMPTS as MAX_ENDPOINT_CORRECTION_ATTEMPTS,
+    MAX_ENDPOINT_CORRECTION_DEGREES as MAX_ENDPOINT_CORRECTION_DEGREES,
+    POSITION_STOP_SPEED_EPSILON_DPS as POSITION_STOP_SPEED_EPSILON_DPS,
+    AxisPositionState,
+)
 from .motion import (
     AxisLimits,
     CoordinatedWaypointPlanner,
-    JerkLimitedAxisPlanner,
-    MotionIntent,
     MotionMode,
     MotionReference,
 )
@@ -38,14 +42,7 @@ from .motion_axis_profiles import (
     build_motion_axis_profiles,
 )
 from .motion_snapshot import MotionAxisSnapshotV1, MotionStatusSnapshotV1
-from .motion_trace import (
-    EncoderFeedbackTrace,
-    PositionCommandMetrics,
-    PositionSendTrace,
-    SpeedReadbackTrace,
-    distribution,
-    samples_after,
-)
+from .motion_trace import distribution, samples_after
 from .position_feedback import (
     F6_RPM_TO_COORDINATE_DIRECTION as F6_RPM_TO_COORDINATE_DIRECTION,
     POSITION_SETTLE_VELOCITY_EPSILON_DPS as POSITION_SETTLE_VELOCITY_EPSILON_DPS,
@@ -89,7 +86,6 @@ POSITION_KEEPALIVE_SECONDS = 0.5
 # reference. Trajectory acceleration and jerk remain governed by AxisLimits.
 POSITION_F5_ACCELERATION = 255
 POSITION_F5_HOLD_ACCELERATION = 2
-POSITION_STOP_SPEED_EPSILON_DPS = 0.05
 POSITION_SETTLE_ACCELERATION_EPSILON_DPS2 = 0.05
 POSITION_SETTLE_JERK_EPSILON_DPS3 = 0.5
 # The experiment keeps a strict 0.20-degree accuracy verdict. The controller
@@ -98,8 +94,6 @@ POSITION_SETTLE_JERK_EPSILON_DPS3 = 0.5
 POSITION_TRACKING_TOLERANCE_DEGREES = 0.20
 POSITION_FEEDBACK_INTERVAL_SECONDS = 0.1
 POSITION_STOPPED_FEEDBACK_MAX_AGE_SECONDS = 0.5
-MAX_ENDPOINT_CORRECTION_DEGREES = 1.0
-MAX_ENDPOINT_CORRECTION_ATTEMPTS = 2
 MIN_REQUESTED_PATH_SAMPLES_PER_SEGMENT = 5
 
 def _positive_limit_from_environment(
@@ -143,36 +137,8 @@ class PositionSetpoint:
     is_hold: bool = field(default=False, compare=False)
 
 
-@dataclass
-class _AxisMotionState:
-    profile: MotionAxisProfile
-    f5_speed_command_scale: float = field(init=False)
-    motor_subdivision: int = F5_SPEED_PARAMETER_BASE_SUBDIVISION
-    limits: AxisLimits | None = None
-    planner: JerkLimitedAxisPlanner | None = None
-    reference_coordinate_counts: int | None = None
-    state: str = "speed"
-    target_deg: float | None = None
-    intent_sequence: int = 0
-    generation: int = 0
-    last_reference: Any | None = None
-    command_metrics: PositionCommandMetrics = field(default_factory=PositionCommandMetrics)
-    position_trace: PositionSendTrace = field(default_factory=PositionSendTrace)
-    speed_trace: SpeedReadbackTrace = field(default_factory=SpeedReadbackTrace)
-    encoder_trace: EncoderFeedbackTrace = field(default_factory=EncoderFeedbackTrace)
-    planned_profile: dict[str, Any] | None = None
-    write_error: str | None = None
-    tracking_error_degrees: float | None = None
-    tracking_speed_dps: float | None = None
-    tracking_samples: int = 0
-    stationary_feedback_samples: int = 0
-    last_feedback_at: float = 0.0
-    endpoint_correction_count: int = 0
-    endpoint_correction_attempts: int = 0
-    endpoint_correction_last_error_degrees: float | None = None
-
-    def __post_init__(self) -> None:
-        self.f5_speed_command_scale = self.profile.f5_speed_command_scale
+# Kept as a compatibility alias for this module's internal annotations.
+_AxisMotionState = AxisPositionState
 
 
 class PlannedMotionRuntime:
@@ -183,7 +149,7 @@ class PlannedMotionRuntime:
         self._lock = threading.RLock()
         self._update_rate_hz = update_rate_hz
         self._axes = {
-            node_id: _AxisMotionState(profile, limits=profile.limits)
+            node_id: AxisPositionState(profile, limits=profile.limits)
             for node_id, profile in MOTION_AXIS_PROFILES.items()
         }
         self._waypoint_planner: CoordinatedWaypointPlanner | CoordinatedRetargetPlanner | None = None
@@ -286,11 +252,11 @@ class PlannedMotionRuntime:
                 motor_subdivision=state.motor_subdivision,
                 speed_command_scale=scale,
             )
-            state.limits = limits
-            state.f5_speed_command_scale = scale
-            state.planner = JerkLimitedAxisPlanner(limits, initial_position_deg=current_position)
-            state.target_deg = current_position
-            state.planned_profile = None
+            state.configure_velocity_cap(
+                limits=limits,
+                speed_command_scale=scale,
+                current_position=current_position,
+            )
             return {
                 "node_id": node_id,
                 "previous_max_velocity_dps": previous.max_velocity_dps,
@@ -427,53 +393,13 @@ class PlannedMotionRuntime:
                     "reduce speed and retry"
                 )
 
-            state.generation += 1
-            state.motor_subdivision = motor_subdivision
-            state.intent_sequence = 0
-            state.reference_coordinate_counts = coordinate_counts
-            state.limits = limits
-            state.target_deg = 0.0
-            state.write_error = None
-            state.command_metrics.reset_for_reference(
+            state.capture_reference(
                 coordinate_counts=coordinate_counts,
-                captured_at=now,
-            )
-            state.position_trace.reset()
-            state.speed_trace.reset()
-            state.encoder_trace.reset()
-            state.tracking_error_degrees = None
-            state.tracking_speed_dps = None
-            state.tracking_samples = 0
-            state.stationary_feedback_samples = 0
-            state.last_feedback_at = 0.0
-            state.endpoint_correction_count = 0
-            state.endpoint_correction_attempts = 0
-            state.endpoint_correction_last_error_degrees = None
-            state.planned_profile = None
-            state.planner = JerkLimitedAxisPlanner(
-                limits,
-                initial_position_deg=0.0,
+                motor_subdivision=motor_subdivision,
+                limits=limits,
                 initial_velocity_dps=velocity_dps,
+                now=now,
             )
-            if abs(velocity_dps) <= POSITION_STOP_SPEED_EPSILON_DPS:
-                state.state = "ready"
-                state.last_reference = None
-            else:
-                state.intent_sequence = 1
-                state.planner.apply(
-                    MotionIntent(
-                        node_id,
-                        state.intent_sequence,
-                        "mode-transition",
-                        MotionMode.STOP,
-                        0.0,
-                        1.0,
-                    ),
-                    received_at=now,
-                )
-                state.state = "stopping"
-                state.planned_profile = state.planner.profile_summary()
-                state.last_reference = None
             return self._snapshot_axis(state, now)
 
     @staticmethod
@@ -514,30 +440,7 @@ class PlannedMotionRuntime:
                 raise ValueError("position controller is faulted; inspect CAN state before retrying")
             assert state.limits is not None
             state.limits.validate_angle(target)
-            state.intent_sequence += 1
-            state.generation += 1
-            state.planner.apply(
-                MotionIntent(
-                    node_id,
-                    state.intent_sequence,
-                    "operator-panel",
-                    MotionMode.ANGLE,
-                    target,
-                    10.0,
-                ),
-                received_at=now,
-            )
-            state.state = "moving"
-            state.target_deg = target
-            state.planned_profile = state.planner.profile_summary()
-            state.speed_trace.reset_observed_peak()
-            state.write_error = None
-            state.tracking_error_degrees = None
-            state.tracking_speed_dps = None
-            state.tracking_samples = 0
-            state.stationary_feedback_samples = 0
-            state.endpoint_correction_attempts = 0
-            state.speed_trace.reset_observed_peak()
+            state.accept_target(target, now=now)
             return self._snapshot_axis(state, now)
 
     def set_waypoints(
@@ -634,18 +537,7 @@ class PlannedMotionRuntime:
             first_sample = planner.sample(0.0)
             for node_id in selected_axes:
                 state = self._axes[node_id]
-                state.generation += 1
-                state.intent_sequence += 1
-                state.target_deg = planner.points[-1][node_id]
-                state.state = "moving" if node_id in moving_axes else "settled"
-                state.write_error = None
-                state.tracking_error_degrees = None
-                state.tracking_speed_dps = None
-                state.tracking_samples = 0
-                state.stationary_feedback_samples = 0
-                state.endpoint_correction_attempts = 0
-                state.speed_trace.reset_observed_peak()
-                state.planned_profile = {
+                planned_profile = {
                     "duration_seconds": planner.duration_seconds,
                     "planned_peak_velocity_dps": planner.planned_peaks[node_id][0],
                     "planned_peak_acceleration_dps2": planner.planned_peaks[node_id][1],
@@ -654,18 +546,12 @@ class PlannedMotionRuntime:
                     >= 0.9 * state.limits.max_velocity_dps,
                     "kind": "coordinated_waypoint_path",
                 }
-                state.last_reference = MotionReference(
-                    position_deg=first_sample[node_id][0],
-                    velocity_dps=first_sample[node_id][1],
-                    acceleration_dps2=first_sample[node_id][2],
-                    jerk_dps3=first_sample[node_id][3],
-                    active_mode=MotionMode.ANGLE,
-                    target=state.target_deg,
-                    intent_sequence=state.intent_sequence,
-                    intent_age_seconds=0.0,
-                    stale_transition=False,
-                    trajectory_duration_seconds=planner.duration_seconds,
-                    trajectory_remaining_seconds=planner.duration_seconds,
+                state.begin_coordinated_path(
+                    target_deg=planner.points[-1][node_id],
+                    moving=node_id in moving_axes,
+                    planned_profile=planned_profile,
+                    first_sample=first_sample[node_id],
+                    duration_seconds=planner.duration_seconds,
                 )
             return {
                 "status": "accepted",
@@ -783,18 +669,7 @@ class PlannedMotionRuntime:
         first_sample = retarget.sample(0.0)
         for node_id in selected_axes:
             state = self._axes[node_id]
-            state.generation += 1
-            state.intent_sequence += 1
-            state.target_deg = retarget.destination_by_axis[node_id]
-            state.state = "moving" if node_id in moving_axes else "settled"
-            state.write_error = None
-            state.tracking_error_degrees = None
-            state.tracking_speed_dps = None
-            state.tracking_samples = 0
-            state.stationary_feedback_samples = 0
-            state.endpoint_correction_attempts = 0
-            state.speed_trace.reset_observed_peak()
-            state.planned_profile = {
+            planned_profile = {
                 "duration_seconds": retarget.duration_seconds,
                 "planned_peak_velocity_dps": retarget.planned_peaks[node_id][0],
                 "planned_peak_acceleration_dps2": retarget.planned_peaks[node_id][1],
@@ -805,18 +680,12 @@ class PlannedMotionRuntime:
                 ),
                 "kind": "coordinated_latest_wins_retarget",
             }
-            state.last_reference = MotionReference(
-                position_deg=first_sample[node_id][0],
-                velocity_dps=first_sample[node_id][1],
-                acceleration_dps2=first_sample[node_id][2],
-                jerk_dps3=first_sample[node_id][3],
-                active_mode=MotionMode.ANGLE,
-                target=state.target_deg,
-                intent_sequence=state.intent_sequence,
-                intent_age_seconds=0.0,
-                stale_transition=False,
-                trajectory_duration_seconds=retarget.duration_seconds,
-                trajectory_remaining_seconds=retarget.duration_seconds,
+            state.begin_coordinated_path(
+                target_deg=retarget.destination_by_axis[node_id],
+                moving=node_id in moving_axes,
+                planned_profile=planned_profile,
+                first_sample=first_sample[node_id],
+                duration_seconds=retarget.duration_seconds,
             )
         return {
             "status": "accepted",
@@ -851,17 +720,20 @@ class PlannedMotionRuntime:
                 for path_axis in path_axes:
                     state = self._axes[path_axis]
                     if state.state in {"moving", "stopping"}:
-                        state.generation += 1
-                        state.intent_sequence += 1
+                        state.invalidate_command()
                         if state.limits is None:
-                            state.state = "fault"
-                            state.write_error = "coordinated path stop has no configured axis limits"
+                            state.fail(
+                                "coordinated path stop has no configured axis limits",
+                                invalidate_generation=False,
+                            )
                             continue
                         if self._waypoint_planner is not None and path_axis in moving_axes:
                             reference = state.last_reference
                             if reference is None:
-                                state.state = "fault"
-                                state.write_error = "coordinated path stop has no current path reference"
+                                state.fail(
+                                    "coordinated path stop has no current path reference",
+                                    invalidate_generation=False,
+                                )
                                 continue
                             initial_state = (
                                 reference.position_deg,
@@ -877,65 +749,28 @@ class PlannedMotionRuntime:
                                 state.planner.jerk_dps3,
                             )
                         else:
-                            state.state = "fault"
-                            state.write_error = "coordinated path stop cannot reconstruct the current reference"
+                            state.fail(
+                                "coordinated path stop cannot reconstruct the current reference",
+                                invalidate_generation=False,
+                            )
                             continue
-                        stop_planner = JerkLimitedAxisPlanner(
-                            state.limits,
-                            initial_position_deg=initial_state[0],
-                            initial_velocity_dps=initial_state[1],
-                            initial_acceleration_dps2=initial_state[2],
-                            initial_jerk_dps3=initial_state[3],
+                        state.start_stop_planner(
+                            initial_state=initial_state,
+                            now=now,
                         )
-                        stop_planner.apply(
-                            MotionIntent(
-                                path_axis,
-                                state.intent_sequence,
-                                "operator-stop",
-                                MotionMode.STOP,
-                                0.0,
-                                1.0,
-                            ),
-                            received_at=now,
-                        )
-                        state.planner = stop_planner
-                        state.target_deg = initial_state[0]
-                        state.state = "stopping"
-                        state.planned_profile = stop_planner.profile_summary()
-                        state.stationary_feedback_samples = 0
-                        state.tracking_samples = 0
                     elif state.state == "fault":
                         # A canceled path owns every axis generation until its
                         # queued F5 commands have become stale, even on faults.
-                        state.generation += 1
-                        state.intent_sequence += 1
+                        state.invalidate_command()
                     else:
                         # Invalidate endpoint holds on every coordinated axis,
                         # including one that began with zero path displacement.
-                        state.generation += 1
-                        state.intent_sequence += 1
                         position = (
                             state.last_reference.position_deg
                             if state.last_reference is not None
                             else state.target_deg or 0.0
                         )
-                        state.target_deg = position
-                        state.last_reference = MotionReference(
-                            position_deg=position,
-                            velocity_dps=0.0,
-                            acceleration_dps2=0.0,
-                            jerk_dps3=0.0,
-                            active_mode=MotionMode.ANGLE,
-                            target=position,
-                            intent_sequence=state.intent_sequence,
-                            intent_age_seconds=0.0,
-                            stale_transition=False,
-                            trajectory_duration_seconds=0.0,
-                            trajectory_remaining_seconds=0.0,
-                        )
-                        state.state = "settling"
-                        state.tracking_samples = 0
-                        state.stationary_feedback_samples = 0
+                        state.invalidate_coordinated_cancel(position)
                 self._waypoint_planner = None
                 self._waypoint_elapsed_seconds = 0.0
                 self._waypoint_terminal_state = "cancelled"
@@ -953,42 +788,9 @@ class PlannedMotionRuntime:
                 return self._snapshot_axis(state, now)
             if state.state in {"ready", "settled"}:
                 position = state.last_reference.position_deg if state.last_reference else 0.0
-                state.state = "settling"
-                state.target_deg = position
-                state.last_reference = MotionReference(
-                    position_deg=position,
-                    velocity_dps=0.0,
-                    acceleration_dps2=0.0,
-                    jerk_dps3=0.0,
-                    active_mode=MotionMode.ANGLE,
-                    target=position,
-                    intent_sequence=state.intent_sequence,
-                    intent_age_seconds=0.0,
-                    stale_transition=False,
-                    trajectory_duration_seconds=0.0,
-                    trajectory_remaining_seconds=0.0,
-                )
-                state.tracking_samples = 0
-                state.stationary_feedback_samples = 0
+                state.begin_stationary_settle(position)
                 return self._snapshot_axis(state, now)
-            state.intent_sequence += 1
-            state.generation += 1
-            position = state.last_reference.position_deg if state.last_reference else 0.0
-            state.planner.apply(
-                MotionIntent(
-                    node_id,
-                    state.intent_sequence,
-                    "operator-stop",
-                    MotionMode.STOP,
-                    0.0,
-                    1.0,
-                ),
-                received_at=now,
-            )
-            state.state = "stopping"
-            state.target_deg = position
-            state.tracking_samples = 0
-            state.stationary_feedback_samples = 0
+            state.start_single_axis_stop(now=now)
             return self._snapshot_axis(state, now)
 
     @staticmethod
@@ -1040,17 +842,7 @@ class PlannedMotionRuntime:
                     self._coordinated_path_moving_axes = None
                     self._waypoint_planner = None
                     self._waypoint_elapsed_seconds = 0.0
-            state.generation += 1
-            state.planner = None
-            state.reference_coordinate_counts = None
-            state.limits = state.profile.limits
-            state.f5_speed_command_scale = state.profile.f5_speed_command_scale
-            state.state = "speed"
-            state.target_deg = None
-            state.last_reference = None
-            state.command_metrics.clear_last_sent_coordinate()
-            state.write_error = None
-            state.stationary_feedback_samples = 0
+            state.release_reference()
             return {"released": True, **self._snapshot_axis(state, now)}
 
     def step(self, dt_seconds: float, *, now: float | None = None) -> list[PositionSetpoint]:
@@ -1086,19 +878,19 @@ class PlannedMotionRuntime:
                         trajectory_duration_seconds=planner.duration_seconds,
                         trajectory_remaining_seconds=remaining,
                     )
-                    state.last_reference = reference
+                    state.accept_path_reference(reference)
                     if state.reference_coordinate_counts is None:
-                        state.state = "fault"
-                        state.write_error = "coordinated path lost its captured encoder reference"
+                        state.fail(
+                            "coordinated path lost its captured encoder reference",
+                            invalidate_generation=False,
+                        )
                         continue
                     target_coordinate = state.profile.target_coordinate(
                         state.reference_coordinate_counts,
                         reference.position_deg,
                     )
                     if not state.profile.coordinate_is_representable(target_coordinate):
-                        state.state = "fault"
-                        state.generation += 1
-                        state.write_error = "F5 target exceeds the signed 24-bit coordinate range"
+                        state.fail("F5 target exceeds the signed 24-bit coordinate range")
                         continue
                     outputs.append(
                         PositionSetpoint(
@@ -1115,21 +907,17 @@ class PlannedMotionRuntime:
                         )
                     )
                     if finished:
-                        state.state = "settling"
-                        state.tracking_samples = 0
-                        state.stationary_feedback_samples = 0
-                        state.planner = JerkLimitedAxisPlanner(
-                            state.limits or state.profile.limits,
-                            initial_position_deg=reference.position_deg,
+                        state.finish_coordinated_path(
+                            reference=reference,
+                            target_deg=reference.position_deg,
                         )
-                        state.target_deg = reference.position_deg
                 if finished:
                     for node_id in self._coordinated_path_axes or ():
                         if node_id in (self._coordinated_path_moving_axes or ()):
                             continue
                         state = self._axes[node_id]
                         values = path_sample[node_id]
-                        state.last_reference = MotionReference(
+                        reference = MotionReference(
                             position_deg=values[0],
                             velocity_dps=values[1],
                             acceleration_dps2=values[2],
@@ -1142,30 +930,24 @@ class PlannedMotionRuntime:
                             trajectory_duration_seconds=planner.duration_seconds,
                             trajectory_remaining_seconds=0.0,
                         )
-                        state.target_deg = planner.points[-1][node_id]
-                        state.state = "settling"
-                        state.tracking_samples = 0
-                        state.stationary_feedback_samples = 0
-                        state.planner = JerkLimitedAxisPlanner(
-                            state.limits or state.profile.limits,
-                            initial_position_deg=values[0],
+                        state.accept_path_reference(reference)
+                        state.finish_coordinated_path(
+                            reference=reference,
+                            target_deg=planner.points[-1][node_id],
                         )
                     self._waypoint_planner = None
                 return outputs
 
             for state in self._axes.values():
-                if state.state not in {"moving", "stopping"} or state.planner is None:
+                reference = state.advance(dt_seconds, now=now)
+                if reference is None:
                     continue
-                reference = state.planner.step(dt_seconds, now=now)
-                state.last_reference = reference
                 target_coordinate = state.profile.target_coordinate(
                     state.reference_coordinate_counts or 0,
                     reference.position_deg,
                 )
                 if not state.profile.coordinate_is_representable(target_coordinate):
-                    state.state = "fault"
-                    state.generation += 1
-                    state.write_error = "F5 target exceeds the signed 24-bit coordinate range"
+                    state.fail("F5 target exceeds the signed 24-bit coordinate range")
                     continue
                 outputs.append(
                     PositionSetpoint(
@@ -1182,8 +964,7 @@ class PlannedMotionRuntime:
                     )
                 )
                 if self._reference_is_settled(reference):
-                    state.state = "settling"
-                    state.target_deg = reference.position_deg
+                    state.mark_trajectory_settling(reference)
         return outputs
 
     @staticmethod
@@ -1198,10 +979,7 @@ class PlannedMotionRuntime:
     def is_current(self, setpoint: PositionSetpoint) -> bool:
         with self._lock:
             state = self._axes[setpoint.node_id]
-            return (
-                state.generation == setpoint.generation
-                and state.state in {"moving", "stopping", "settling", "settled"}
-            )
+            return state.is_current(setpoint.generation)
 
     def hold_setpoint(self, node_id: int) -> PositionSetpoint | None:
         """Return the last trajectory endpoint while waiting for encoder feedback."""
@@ -1279,10 +1057,7 @@ class PlannedMotionRuntime:
             )
             error_degrees = feedback.tracking_error_degrees
             speed_dps = feedback.speed_degrees_per_second
-            state.tracking_error_degrees = error_degrees
-            state.tracking_speed_dps = speed_dps
             self._record_speed_readback_locked(state, speed_rpm, speed_dps, now)
-            state.stationary_feedback_samples = feedback.stationary_feedback_samples
             feedback_sample = state.encoder_trace.append({
                 "sample_kind": "settle_feedback",
                 "status": "ok",
@@ -1295,13 +1070,12 @@ class PlannedMotionRuntime:
                 "tracking_error_degrees": round(error_degrees, 6),
                 "endpoint_correction_count": state.endpoint_correction_count,
             })
-            state.last_feedback_at = now
-            state.tracking_samples = feedback.tracking_samples
-            if feedback.tracking_tolerance_met:
-                if feedback.tracking_samples_sufficient and self._coordinated_path_axes is None:
-                    state.state = "settled"
-            else:
-                state.state = "settling"
+            state.update_settle_feedback(
+                feedback,
+                now=now,
+                coordinated_path_active=self._coordinated_path_axes is not None,
+            )
+            if not feedback.tracking_tolerance_met:
                 corrected = self._start_endpoint_correction_locked(
                     node_id,
                     state,
@@ -1327,7 +1101,7 @@ class PlannedMotionRuntime:
                     for path_axis in path_axes
                 ):
                     for path_axis in path_axes:
-                        self._axes[path_axis].state = "settled"
+                        self._axes[path_axis].mark_coordinated_settled()
                     self._coordinated_path_axes = None
                     self._coordinated_path_moving_axes = None
             return self._snapshot_axis(state, now)
@@ -1429,8 +1203,10 @@ class PlannedMotionRuntime:
                 "target_degrees": round(float(state.last_reference.position_deg), 6),
                 "endpoint_correction_count": state.endpoint_correction_count,
             })
-            state.tracking_error_degrees = encoder_feedback.tracking_error_degrees
-            state.last_feedback_at = now
+            state.record_motion_encoder_metrics(
+                tracking_error_degrees=encoder_feedback.tracking_error_degrees,
+                now=now,
+            )
             return self._snapshot_axis(state, now)
 
     def record_motion_encoder_readback_error(
@@ -1468,55 +1244,12 @@ class PlannedMotionRuntime:
         now: float,
     ) -> bool:
         """Replan a small stationary endpoint residual from the live encoder."""
-
-        if (
-            state.stationary_feedback_samples < POSITION_TRACKING_REQUIRED_SAMPLES
-            or state.endpoint_correction_attempts >= MAX_ENDPOINT_CORRECTION_ATTEMPTS
-            or abs(error_degrees) <= POSITION_TRACKING_SETTLE_TOLERANCE_DEGREES
-            or abs(error_degrees) > MAX_ENDPOINT_CORRECTION_DEGREES
-            or state.limits is None
-            or state.target_deg is None
-            or state.reference_coordinate_counts is None
-        ):
-            return False
-
-        measured_position = state.profile.coordinate_degrees(
-            coordinate_counts,
-            state.reference_coordinate_counts,
+        return state.start_endpoint_correction(
+            coordinate_counts=coordinate_counts,
+            speed_dps=speed_dps,
+            error_degrees=error_degrees,
+            now=now,
         )
-        try:
-            state.limits.validate_angle(measured_position)
-            state.limits.validate_angle(state.target_deg)
-            planner = JerkLimitedAxisPlanner(
-                state.limits,
-                initial_position_deg=measured_position,
-                initial_velocity_dps=speed_dps,
-            )
-            state.intent_sequence += 1
-            planner.apply(
-                MotionIntent(
-                    axis=node_id,
-                    sequence=state.intent_sequence,
-                    source="position-endpoint-correction",
-                    mode=MotionMode.ANGLE,
-                    target=state.target_deg,
-                    valid_for_seconds=10.0,
-                ),
-                received_at=now,
-            )
-        except ValueError:
-            return False
-
-        state.generation += 1
-        state.planner = planner
-        state.state = "moving"
-        state.planned_profile = planner.profile_summary()
-        state.tracking_samples = 0
-        state.stationary_feedback_samples = 0
-        state.endpoint_correction_count += 1
-        state.endpoint_correction_attempts += 1
-        state.endpoint_correction_last_error_degrees = round(error_degrees, 6)
-        return True
 
     def record_speed_readback(
         self,
@@ -1792,10 +1525,7 @@ class PlannedMotionRuntime:
             self._waypoint_planner = None
             self._waypoint_elapsed_seconds = 0.0
             for affected_axis in affected:
-                state = self._axes[affected_axis]
-                state.generation += 1
-                state.state = "fault"
-                state.write_error = str(error)[:512]
+                self._axes[affected_axis].fail(error)
 
     def deactivate_all(self) -> None:
         """Invalidate queued setpoints before a manual supply/drive transition."""
@@ -1807,23 +1537,7 @@ class PlannedMotionRuntime:
             self._waypoint_elapsed_seconds = 0.0
             self._waypoint_terminal_state = "complete"
             for state in self._axes.values():
-                state.generation += 1
-                state.planner = None
-                state.reference_coordinate_counts = None
-                state.limits = state.profile.limits
-                state.f5_speed_command_scale = state.profile.f5_speed_command_scale
-                state.state = "speed"
-                state.target_deg = None
-                state.last_reference = None
-                state.command_metrics.clear_last_sent_coordinate()
-                state.write_error = None
-                state.tracking_error_degrees = None
-                state.tracking_speed_dps = None
-                state.tracking_samples = 0
-                state.last_feedback_at = 0.0
-                state.planned_profile = None
-                state.speed_trace.reset_observed_peak()
-                state.speed_trace.clear_samples()
+                state.deactivate()
 
     def has_active_motion(self, node_id: int | None = None) -> bool:
         with self._lock:

@@ -197,6 +197,7 @@ def test_control_runtime_artifact_closure_covers_api_imports_and_runtime_identit
         "src/gimbalctl/position_coordinates.py",
         "src/gimbalctl/motion_snapshot.py",
         "src/gimbalctl/trajectory_polynomial.py",
+        "src/gimbalctl/axis_position_state.py",
         "src/gimbalctl/axis_planner.py",
         "src/gimbalctl/coordinated_planner.py",
         "src/gimbalctl/motion_profiles.py",
