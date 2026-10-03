@@ -68,8 +68,10 @@
 - 驗收要求：RX 不阻塞 F5 tick；每筆資料來源和實收時間可查；高回傳頻率下寫命令的時序有獨立統計；取消／故障後 auto-return 狀態可預期；重算工具能由 raw JSONL 重現結果。
 - 不以 `0x32` 整數 RPM 作為位置軌跡真值；它可當獨立比較訊號。沒有足夠的運動中 Encoder 樣本時，結果必須標成峰值無法確定，而不是把讀回最大值稱為真實峰值。
 
-## 軟體接線進度（2026-10-03）
+## 軟體接線與發布閉包進度（2026-10-03）
 
 已在既有 monolithic CAN owner 的 `ApiState.bus_session()` 接入 `CanOwnerRuntime`，由同一個 `SlcanBus` 組裝 RX dispatcher、`EncoderFeedback` 和 TX scheduler；F5 setpoint 與 0x35 query 走有界寫入介面。位置 tick 先記錄最新已收快照，再發 F5，最後才以每軸 20 ms 軟體間隔盡力輪詢；遇到 TX 忙碌或 tick 餘裕不足時丟棄 query，不排隊。輪詢寫入預算最多為週期 10%，並不超過下一 tick 餘裕的一半。此快照僅供 telemetry，沒有回饋到 trajectory planner。既有狀態、實驗讀值和速度估計改用 0x35 回覆的原始 counts、sequence 與實際接收時間，避免同一 opcode 同時被同步讀取及訂閱器消費。
 
-此進度只代表程式 composition 與 fake-bus 測試完成。靜止／低速／雙軸實機 polling baseline、負載下 TX/RX 頻率與 age、0x01 auto-return 設定和清理、raw JSONL 重算及 Lyra runtime readback 仍未完成；不得把 20 ms 軟體設定值當成實際收到的頻率。Poll 是 best-effort telemetry，不提供和每筆 F5 一對一的回讀，也不是 planner 閉迴路回授。新模組尚未列入 canonical release artifact allowlist，部署前必須補齊且經審核。
+軟體接線、owner-bound auto-return 設定／讀回端點及 fake-bus/API contract tests 已存在。Encoder/CAN 模組 `can_owner_runtime.py`、`can_rx_dispatcher.py`、`can_tx_scheduler.py`、`encoder_feedback.py`、`encoder_velocity.py` 均已列入 canonical monolithic control-runtime artifact closure；`CONTROL_RUNTIME_ARTIFACTS`、本機與遠端 deployer 的有序檔案清單由 `tests/test_gimbal_release.py::test_control_runtime_artifact_closure_covers_api_imports_and_runtime_identity` 核對一致。這只證明目前 source 和發布清單涵蓋這些檔案，不代表它們已發布或正在 Lyra 上運行。
+
+Lyra runtime readback 和實機 polling／auto-return 量測尚未進行：靜止、低速及雙軸 polling baseline、負載下 TX/RX 頻率與 sample age、auto-return 實際週期／漏幀／停用清理，以及可由實機 raw samples 重現的分析仍待完成。不得把 20 ms polling 設定或 auto-return 請求週期當成實際收到的頻率。Poll 仍是 best-effort telemetry，不提供和每筆 F5 一對一的回讀，也不是 planner 閉迴路回授；本計畫維持未完成。
