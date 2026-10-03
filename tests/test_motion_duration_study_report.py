@@ -34,6 +34,15 @@ def _seal(root: Path, paths: list[Path]) -> None:
     })
 
 
+def _reseal(root: Path) -> None:
+    paths = [
+        path
+        for path in root.rglob("*")
+        if path.is_file() and path.relative_to(root).as_posix() not in {"manifest.json", "SHA256SUMS"}
+    ]
+    _seal(root, paths)
+
+
 def _archive(root: Path, *, include_trace: bool = True, include_plan: bool = True) -> None:
     session = root / "session.json"
     _write_json(session, {
@@ -189,6 +198,21 @@ def test_manifest_must_cover_every_archive_file(tmp_path: Path) -> None:
         build_report(tmp_path)
 
 
+def test_only_root_metadata_is_excluded_from_manifest_coverage(tmp_path: Path) -> None:
+    _archive(tmp_path)
+    nested_manifest = tmp_path / "groups" / "screen-hz100-r1" / "move-1" / "manifest.json"
+    nested_sums = nested_manifest.with_name("SHA256SUMS")
+    nested_manifest.write_text("nested manifest artifact\n", encoding="utf-8")
+    nested_sums.write_text("nested checksum artifact\n", encoding="utf-8")
+    (tmp_path / "SHA256SUMS").write_text("root metadata\n", encoding="utf-8")
+    _reseal(tmp_path)
+
+    report = build_report(tmp_path)
+
+    assert report["integrity"]["status"] == "verified"
+    assert report["integrity"]["verified_file_count"] == 7
+
+
 def test_group_id_cannot_escape_archive_root(tmp_path: Path) -> None:
     _archive(tmp_path)
     groups_file = tmp_path / "groups.jsonl"
@@ -196,16 +220,85 @@ def test_group_id_cannot_escape_archive_root(tmp_path: Path) -> None:
     group["group_id"] = "../../outside"
     _write_jsonl(groups_file, [group])
     _write_json(tmp_path / "groups" / "screen-hz100-r1" / "result.json", group)
-    _seal(tmp_path, [
-        tmp_path / "session.json",
-        tmp_path / "groups.jsonl",
-        tmp_path / "groups" / "screen-hz100-r1" / "result.json",
-        tmp_path / "groups" / "screen-hz100-r1" / "move-1" / "position-axis-1.jsonl",
-        tmp_path / "groups" / "screen-hz100-r1" / "move-1" / "encoder-axis-1.jsonl",
-    ])
+    _reseal(tmp_path)
 
     with pytest.raises(ValueError, match="escapes its root"):
         build_report(tmp_path)
+
+
+@pytest.mark.parametrize("invalid_index", [True, 1.0, "1", 0, -1, 2, None])
+def test_invalid_move_index_is_rejected_without_ordinal_fallback(
+    tmp_path: Path, invalid_index: object
+) -> None:
+    _archive(tmp_path)
+    groups_file = tmp_path / "groups.jsonl"
+    group = json.loads(groups_file.read_text(encoding="utf-8").splitlines()[0])
+    group["moves"][0]["move_index"] = invalid_index
+    _write_jsonl(groups_file, [group])
+    _write_json(tmp_path / "groups" / "screen-hz100-r1" / "result.json", group)
+    _reseal(tmp_path)
+
+    with pytest.raises(ValueError, match="invalid move_index"):
+        build_report(tmp_path)
+
+
+def test_missing_move_index_is_rejected(tmp_path: Path) -> None:
+    _archive(tmp_path)
+    groups_file = tmp_path / "groups.jsonl"
+    group = json.loads(groups_file.read_text(encoding="utf-8").splitlines()[0])
+    del group["moves"][0]["move_index"]
+    _write_jsonl(groups_file, [group])
+    _write_json(tmp_path / "groups" / "screen-hz100-r1" / "result.json", group)
+    _reseal(tmp_path)
+
+    with pytest.raises(ValueError, match="invalid move_index"):
+        build_report(tmp_path)
+
+
+def test_move_index_must_match_its_one_based_position(tmp_path: Path) -> None:
+    _archive(tmp_path)
+    groups_file = tmp_path / "groups.jsonl"
+    group = json.loads(groups_file.read_text(encoding="utf-8").splitlines()[0])
+    first_move = dict(group["moves"][0])
+    second_move = dict(first_move)
+    first_move["move_index"] = 2
+    second_move["move_index"] = 2
+    group["moves"] = [first_move, second_move]
+    _write_jsonl(groups_file, [group])
+    _write_json(tmp_path / "groups" / "screen-hz100-r1" / "result.json", group)
+    _reseal(tmp_path)
+
+    with pytest.raises(ValueError, match="expected integer 1 in the 1..2 range"):
+        build_report(tmp_path)
+
+
+def test_conflicting_result_and_group_log_records_are_rejected(tmp_path: Path) -> None:
+    _archive(tmp_path)
+    result_path = tmp_path / "groups" / "screen-hz100-r1" / "result.json"
+    group = json.loads(result_path.read_text(encoding="utf-8"))
+    group["accepted"] = False
+    _write_json(result_path, group)
+    _reseal(tmp_path)
+
+    with pytest.raises(ValueError, match="conflict for group_id"):
+        build_report(tmp_path)
+
+
+def test_overflowing_numeric_input_is_a_friendly_cli_error(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    _archive(tmp_path)
+    session_path = tmp_path / "session.json"
+    session = json.loads(session_path.read_text(encoding="utf-8"))
+    session["t_ref_seconds"] = 10**1000
+    _write_json(session_path, session)
+    _reseal(tmp_path)
+
+    with pytest.raises(SystemExit) as exit_info:
+        main([str(tmp_path), "--format", "json"])
+
+    captured = capsys.readouterr()
+    assert exit_info.value.code == 2
+    assert "numeric value exceeds the supported floating-point range" in captured.err
+    assert "Traceback" not in captured.err
 
 
 def test_cli_emits_machine_readable_json(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:

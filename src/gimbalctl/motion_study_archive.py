@@ -55,11 +55,17 @@ def build_report(archive: Path) -> dict[str, Any]:
             if not isinstance(move, dict):
                 warnings.append(f"group {group_id} move {ordinal} is not an object")
                 continue
-            move_index = move.get("move_index", ordinal)
-            try:
-                move_index = int(move_index)
-            except (TypeError, ValueError, OverflowError):
-                move_index = ordinal
+            move_index = move.get("move_index")
+            if (
+                isinstance(move_index, bool)
+                or not isinstance(move_index, int)
+                or not 1 <= move_index <= len(moves)
+                or move_index != ordinal
+            ):
+                raise ValueError(
+                    f"group {group_id} move {ordinal} has invalid move_index; "
+                    f"expected integer {ordinal} in the 1..{len(moves)} range"
+                )
             traces = _read_move_traces(root, group_id, move_index, warnings)
             computed = analyze_move(
                 move,
@@ -126,6 +132,8 @@ def _verify_manifest(root: Path) -> tuple[dict[str, Any], list[str]]:
     for relative, metadata in artifacts.items():
         if not isinstance(relative, str) or not isinstance(metadata, dict):
             raise ValueError("manifest.json contains an invalid artifact entry")
+        if relative in {"manifest.json", "SHA256SUMS"}:
+            raise ValueError(f"root archive metadata must not be listed as an artifact: {relative}")
         artifact = _inside(root, relative)
         if not artifact.is_file():
             raise ValueError(f"manifest artifact is missing: {relative}")
@@ -145,9 +153,10 @@ def _verify_manifest(root: Path) -> tuple[dict[str, Any], list[str]]:
             raise ValueError(f"manifest verification failed for {relative}")
         listed_paths.add(Path(relative).as_posix())
     actual_paths = {
-        path.relative_to(root).as_posix()
+        relative
         for path in root.rglob("*")
-        if path.is_file() and path.name not in {"manifest.json", "SHA256SUMS"}
+        if path.is_file()
+        and (relative := path.relative_to(root).as_posix()) not in {"manifest.json", "SHA256SUMS"}
     }
     if actual_paths != listed_paths:
         missing = sorted(listed_paths - actual_paths)
@@ -177,15 +186,33 @@ def _read_groups(root: Path) -> tuple[list[dict[str, Any]], str | None]:
     groups_dir = _inside(root, "groups")
     if not groups_dir.is_dir():
         return rows, "groups.jsonl" if jsonl_path.is_file() else None
-    known_ids = {row.get("group_id") for row in rows if isinstance(row.get("group_id"), str)}
+    known_by_id: dict[str, dict[str, Any]] = {}
+    for row in rows:
+        group_id = row.get("group_id")
+        if not isinstance(group_id, str):
+            continue
+        if group_id in known_by_id:
+            if row != known_by_id[group_id]:
+                raise ValueError(f"groups.jsonl contains conflicting records for group_id {group_id!r}")
+            raise ValueError(f"groups.jsonl contains duplicate records for group_id {group_id!r}")
+        known_by_id[group_id] = row
     recovered = 0
     for result_path in sorted(groups_dir.glob("*/result.json")):
         result_path = _inside(root, result_path.relative_to(root).as_posix())
         item = _read_json(result_path)
-        if isinstance(item, dict) and isinstance(item.get("group_id"), str) and item["group_id"] not in known_ids:
-            rows.append(item)
-            known_ids.add(item["group_id"])
-            recovered += 1
+        if not isinstance(item, dict) or not isinstance(item.get("group_id"), str):
+            continue
+        group_id = item["group_id"]
+        if group_id in known_by_id:
+            if item != known_by_id[group_id]:
+                raise ValueError(
+                    f"groups.jsonl and {result_path.relative_to(root).as_posix()} "
+                    f"conflict for group_id {group_id!r}"
+                )
+            continue
+        rows.append(item)
+        known_by_id[group_id] = item
+        recovered += 1
     if jsonl_path.is_file():
         source = "groups.jsonl" + (" + unlisted group result files" if recovered else "")
         return rows, source
@@ -294,5 +321,8 @@ def _available(value: Any, source: str) -> dict[str, Any]:
 def _finite_number(value: Any) -> float | None:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    number = float(value)
+    try:
+        number = float(value)
+    except OverflowError as exc:
+        raise ValueError("numeric value exceeds the supported floating-point range") from exc
     return number if math.isfinite(number) else None

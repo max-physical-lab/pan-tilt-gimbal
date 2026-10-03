@@ -363,5 +363,8 @@ def _distribution(values: Sequence[float]) -> dict[str, Any]:
 def _finite_number(value: Any) -> float | None:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    result = float(value)
+    try:
+        result = float(value)
+    except OverflowError as exc:
+        raise ValueError("numeric value exceeds the supported floating-point range") from exc
     return result if math.isfinite(result) else None
