@@ -201,6 +201,7 @@ def test_control_runtime_artifact_closure_covers_api_imports_and_runtime_identit
         "src/gimbalctl/motion_profiles.py",
         "src/gimbalctl/motion_types.py",
         "src/gimbalctl/motion_axis_profiles.py",
+        "src/gimbalctl/position_feedback.py",
     }
     assert required_encoder_and_planner_modules <= release_artifacts
 
@@ -420,6 +421,7 @@ def make_control_runtime_git(*, dirty: set[str] | None = None) -> tuple[FakeGit,
         "src/gimbalctl/pointing_geometry.py",
         "src/gimbalctl/motion_runtime.py",
         "src/gimbalctl/motion_axis_profiles.py",
+        "src/gimbalctl/position_feedback.py",
         "src/gimbalctl/position_coordinates.py",
         "tools/gimbal_control_api.py",
         release.CONTROL_RUNTIME_DEPLOYER,
@@ -565,6 +567,7 @@ def test_control_runtime_manifest_pins_exact_monolithic_artifacts_and_service(
         "src/gimbalctl/axis_calibration.py",
         "src/gimbalctl/motion_runtime.py",
         "src/gimbalctl/motion_axis_profiles.py",
+        "src/gimbalctl/position_feedback.py",
         "src/gimbalctl/position_coordinates.py",
         "src/gimbalctl/operator_motion_path.py",
         "src/gimbalctl/pointing_geometry.py",

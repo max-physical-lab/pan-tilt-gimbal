@@ -337,6 +337,47 @@ def test_encoder_trace_returns_settling_readbacks_with_sequences() -> None:
     )
 
 
+def test_settle_stationarity_uses_immediately_previous_trace_row_after_read_error() -> None:
+    runtime = PlannedMotionRuntime()
+    runtime.capture_reference(
+        1,
+        coordinate_counts=10_000,
+        speed_rpm=0,
+        minimum_angle_deg=-30,
+        maximum_angle_deg=30,
+        now=0.0,
+    )
+    runtime.set_target(1, 0.0, now=0.0)
+    setpoint = runtime.step(0.01, now=0.01)[0]
+    runtime.mark_sent(setpoint, sent_at=0.01)
+    runtime.record_motion_encoder_readback(
+        1,
+        coordinate_counts=setpoint.target_coordinate_counts,
+        now=0.04,
+    )
+    runtime.record_motion_encoder_readback_error(
+        1,
+        error="CanTimeout: intervening encoder sample missed",
+        now=0.05,
+    )
+
+    state = runtime.update_feedback(
+        1,
+        coordinate_counts=setpoint.target_coordinate_counts,
+        speed_rpm=0,
+        now=0.1,
+    )
+
+    assert state["stationary_feedback_samples"] == 0
+    assert state["tracking_samples"] == 1
+    encoder_trace = runtime.encoder_trace_snapshot(1)
+    assert [sample["status"] for sample in encoder_trace["samples"]] == [
+        "ok",
+        "read_error",
+        "ok",
+    ]
+
+
 def test_motion_encoder_trace_derives_continuous_velocity_and_preserves_errors() -> None:
     runtime = PlannedMotionRuntime()
     runtime.capture_reference(
