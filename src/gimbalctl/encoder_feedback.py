@@ -95,6 +95,20 @@ class FeedbackMetrics:
     axes: Mapping[int, AxisFeedbackMetrics]
 
 
+@dataclass(frozen=True)
+class EncoderAxisSampleWindow:
+    """Loss-explicit snapshot of one axis after a software receive cursor."""
+
+    axis: int
+    node_id: int
+    after_sequence: int
+    oldest_sequence: int | None
+    latest_sequence: int
+    ring_overwrites: int
+    missing_sequences: int
+    samples: tuple[EncoderSample, ...]
+
+
 @dataclass
 class _PendingPoll:
     ticket: PollTicket
@@ -549,8 +563,56 @@ class EncoderFeedback:
                 sample
                 for sample in self._axis_state[axis].samples
                 if sample.sequence > after_sequence
-            )
+        )
         return retained if limit is None else retained[:limit]
+
+    def samples_since_sequences(
+        self,
+        after_sequence_by_axis: Mapping[int, int],
+    ) -> tuple[EncoderAxisSampleWindow, ...]:
+        """Atomically snapshot each axis after declared software receive cursors.
+
+        ``missing_sequences`` counts samples that advanced the software receive
+        sequence but were already evicted from the bounded ring. These sequence
+        numbers are assigned by this process; SERVO42D 0x35 frames do not carry
+        a device-side frame sequence.
+        """
+
+        if not isinstance(after_sequence_by_axis, Mapping):
+            raise TypeError("after_sequence_by_axis must be a mapping")
+        if set(after_sequence_by_axis) != set(self._axis_state):
+            raise ValueError("cursor axes must exactly match configured encoder axes")
+        for axis, sequence in after_sequence_by_axis.items():
+            if isinstance(axis, bool) or not isinstance(axis, int) or axis not in self._axis_state:
+                raise ValueError("cursor contains an unknown encoder axis")
+            if isinstance(sequence, bool) or not isinstance(sequence, int) or sequence < 0:
+                raise ValueError("encoder cursors must be non-negative integers")
+
+        with self._condition:
+            windows: list[EncoderAxisSampleWindow] = []
+            for axis, state in self._axis_state.items():
+                cursor = after_sequence_by_axis[axis]
+                if cursor > state.sequence:
+                    raise ValueError(f"axis {axis} cursor is ahead of its latest software sequence")
+                retained = tuple(sample for sample in state.samples if sample.sequence > cursor)
+                missing = (
+                    max(0, retained[0].sequence - cursor - 1)
+                    if retained
+                    else max(0, state.sequence - cursor)
+                )
+                windows.append(
+                    EncoderAxisSampleWindow(
+                        axis=axis,
+                        node_id=self.axis_to_node[axis],
+                        after_sequence=cursor,
+                        oldest_sequence=state.samples[0].sequence if state.samples else None,
+                        latest_sequence=state.sequence,
+                        ring_overwrites=state.ring_overwrites,
+                        missing_sequences=missing,
+                        samples=retained,
+                    )
+                )
+            return tuple(windows)
 
     def metrics(self) -> FeedbackMetrics:
         now = time.monotonic()
