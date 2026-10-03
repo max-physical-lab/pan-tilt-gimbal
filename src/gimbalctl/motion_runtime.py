@@ -40,6 +40,7 @@ from .motion_axis_profiles import (
 from .motion_snapshot import MotionAxisSnapshotV1, MotionStatusSnapshotV1
 from .motion_trace import (
     EncoderFeedbackTrace,
+    PositionCommandMetrics,
     PositionSendTrace,
     SpeedReadbackTrace,
     distribution,
@@ -155,19 +156,10 @@ class _AxisMotionState:
     intent_sequence: int = 0
     generation: int = 0
     last_reference: Any | None = None
-    last_sent_coordinate_counts: int | None = None
-    last_sent_at: float = 0.0
+    command_metrics: PositionCommandMetrics = field(default_factory=PositionCommandMetrics)
     position_trace: PositionSendTrace = field(default_factory=PositionSendTrace)
     speed_trace: SpeedReadbackTrace = field(default_factory=SpeedReadbackTrace)
     encoder_trace: EncoderFeedbackTrace = field(default_factory=EncoderFeedbackTrace)
-    command_count: int = 0
-    due_tick_count: int = 0
-    scheduled_tick_count: int = 0
-    busy_ticks: int = 0
-    missed_deadlines: int = 0
-    successful_f5_write_count: int = 0
-    f5_write_error_count: int = 0
-    stale_generation_write_count: int = 0
     planned_profile: dict[str, Any] | None = None
     write_error: str | None = None
     tracking_error_degrees: float | None = None
@@ -442,16 +434,10 @@ class PlannedMotionRuntime:
             state.limits = limits
             state.target_deg = 0.0
             state.write_error = None
-            state.last_sent_coordinate_counts = coordinate_counts
-            state.last_sent_at = now
-            state.command_count = 0
-            state.due_tick_count = 0
-            state.successful_f5_write_count = 0
-            state.f5_write_error_count = 0
-            state.stale_generation_write_count = 0
-            state.busy_ticks = 0
-            state.missed_deadlines = 0
-            state.scheduled_tick_count = 0
+            state.command_metrics.reset_for_reference(
+                coordinate_counts=coordinate_counts,
+                captured_at=now,
+            )
             state.position_trace.reset()
             state.speed_trace.reset()
             state.encoder_trace.reset()
@@ -1062,7 +1048,7 @@ class PlannedMotionRuntime:
             state.state = "speed"
             state.target_deg = None
             state.last_reference = None
-            state.last_sent_coordinate_counts = None
+            state.command_metrics.clear_last_sent_coordinate()
             state.write_error = None
             state.stationary_feedback_samples = 0
             return {"released": True, **self._snapshot_axis(state, now)}
@@ -1703,14 +1689,12 @@ class PlannedMotionRuntime:
         with self._lock:
             state = self._axes[setpoint.node_id]
             stale_generation = state.generation != setpoint.generation
-            if stale_generation:
-                state.stale_generation_write_count += 1
-            else:
-                state.last_sent_coordinate_counts = setpoint.target_coordinate_counts
-                state.last_sent_at = sent_at
-            state.command_count += 1
-            if not setpoint.is_hold:
-                state.successful_f5_write_count += 1
+            state.command_metrics.record_send(
+                target_coordinate_counts=setpoint.target_coordinate_counts,
+                sent_at=sent_at,
+                stale_generation=stale_generation,
+                is_hold=setpoint.is_hold,
+            )
             trace_fields = {
                 "generation": setpoint.generation,
                 "target_coordinate_counts": setpoint.target_coordinate_counts,
@@ -1771,17 +1755,15 @@ class PlannedMotionRuntime:
         with self._lock:
             for state in self._axes.values():
                 if state.state in {"moving", "stopping"}:
-                    state.busy_ticks += 1
+                    state.command_metrics.record_busy_tick()
                     # This tick was scheduled but no planned F5 target was
                     # generated because shared control/CAN ownership was busy.
-                    state.missed_deadlines += 1
 
     def note_scheduled_tick(self) -> None:
         with self._lock:
             for state in self._axes.values():
                 if state.state in {"moving", "stopping"}:
-                    state.due_tick_count += 1
-                    state.scheduled_tick_count += 1
+                    state.command_metrics.record_scheduled_tick()
 
     def note_missed_deadline(self, count: int = 1) -> None:
         if isinstance(count, bool) or not isinstance(count, int) or count < 1:
@@ -1789,15 +1771,14 @@ class PlannedMotionRuntime:
         with self._lock:
             for state in self._axes.values():
                 if state.state in {"moving", "stopping"}:
-                    state.due_tick_count += count
-                    state.missed_deadlines += count
+                    state.command_metrics.record_missed_deadlines(count)
 
     def note_write_error(self, node_id: int) -> None:
         self._axis(node_id)
         with self._lock:
             state = self._axes[node_id]
             if state.state in {"moving", "stopping"}:
-                state.f5_write_error_count += 1
+                state.command_metrics.record_write_error()
 
     def fail(self, node_id: int, error: str) -> None:
         self._axis(node_id)
@@ -1834,7 +1815,7 @@ class PlannedMotionRuntime:
                 state.state = "speed"
                 state.target_deg = None
                 state.last_reference = None
-                state.last_sent_coordinate_counts = None
+                state.command_metrics.clear_last_sent_coordinate()
                 state.write_error = None
                 state.tracking_error_degrees = None
                 state.tracking_speed_dps = None
@@ -1944,6 +1925,7 @@ class PlannedMotionRuntime:
     def _snapshot_axis(self, state: _AxisMotionState, now: float) -> MotionAxisSnapshotV1:
         reference = state.last_reference
         rate, intervals_ms = state.position_trace.update_metrics(now)
+        command_metrics = state.command_metrics.snapshot(now=now)
         return {
             "node_id": state.profile.node_id,
             "mode": "planned_position" if state.planner is not None else "speed",
@@ -2036,34 +2018,24 @@ class PlannedMotionRuntime:
             "observed_peak_velocity_degrees_per_second": round(
                 state.speed_trace.observed_peak_velocity_dps, 4
             ),
-            "last_sent_coordinate_counts": state.last_sent_coordinate_counts,
-            "last_send_age_seconds": None if not state.last_sent_at else round(max(0.0, now - state.last_sent_at), 3),
-            "command_count": state.command_count,
-            "successful_f5_write_count": state.successful_f5_write_count,
-            "due_tick_count": state.due_tick_count,
+            "last_sent_coordinate_counts": command_metrics.last_sent_coordinate_counts,
+            "last_send_age_seconds": command_metrics.last_send_age_seconds,
+            "command_count": command_metrics.command_count,
+            "successful_f5_write_count": command_metrics.successful_f5_write_count,
+            "due_tick_count": command_metrics.due_tick_count,
             "trace_sequence": state.position_trace.sequence,
             "trace_dropped_samples": state.position_trace.dropped,
             "measured_update_rate_hz": None if rate is None else round(rate, 1),
             "position_update_rate_hz": rate,
             "update_interval_ms": distribution(intervals_ms),
             "can_write_duration_ms": distribution(list(state.position_trace.write_durations_ms)),
-            "scheduled_tick_count": state.scheduled_tick_count,
-            "deadline_miss_ratio": (
-                None
-                if state.due_tick_count == 0
-                else state.missed_deadlines
-                / state.due_tick_count
-            ),
-            "command_loss_ratio": (
-                None
-                if state.due_tick_count == 0
-                else max(0.0, state.due_tick_count - state.successful_f5_write_count)
-                / state.due_tick_count
-            ),
-            "busy_tick_count": state.busy_ticks,
-            "missed_deadline_count": state.missed_deadlines,
-            "f5_write_error_count": state.f5_write_error_count,
-            "stale_generation_write_count": state.stale_generation_write_count,
+            "scheduled_tick_count": command_metrics.scheduled_tick_count,
+            "deadline_miss_ratio": command_metrics.deadline_miss_ratio,
+            "command_loss_ratio": command_metrics.command_loss_ratio,
+            "busy_tick_count": command_metrics.busy_tick_count,
+            "missed_deadline_count": command_metrics.missed_deadline_count,
+            "f5_write_error_count": command_metrics.f5_write_error_count,
+            "stale_generation_write_count": command_metrics.stale_generation_write_count,
             "encoder_feedback_sequence": state.encoder_trace.sequence,
             "encoder_feedback_dropped_samples": state.encoder_trace.dropped,
             "write_error": state.write_error,

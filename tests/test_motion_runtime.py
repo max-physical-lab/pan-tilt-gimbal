@@ -7,6 +7,7 @@ import pytest
 from gimbalctl.motion_runtime import (
     MAX_CONFIGURABLE_POSITION_SPEED_DPS,
     MotionAxisProfile,
+    PositionSetpoint,
     PAN_F5_SPEED_COMMAND_SCALE,
     POSITION_F5_ACCELERATION,
     POSITION_TRACKING_TOLERANCE_DEGREES,
@@ -17,6 +18,7 @@ from gimbalctl.motion_runtime import (
     TILT_F5_SPEED_COMMAND_SCALE,
     _positive_limit_from_environment,
 )
+from gimbalctl.motion_types import MotionMode
 
 
 def _force_axis_f5_coordinate_out_of_range(
@@ -287,6 +289,71 @@ def test_busy_ticks_count_as_deadline_misses_without_double_counting_due_slots()
     assert axis["deadline_miss_ratio"] == pytest.approx(0.75)
     assert axis["command_loss_ratio"] == pytest.approx(0.75)
     assert axis["f5_write_error_count"] == 1
+
+
+def test_command_metrics_reset_on_reference_and_survive_release_or_deactivation() -> None:
+    runtime = PlannedMotionRuntime()
+    runtime.capture_reference(
+        1,
+        coordinate_counts=1000,
+        speed_rpm=0,
+        minimum_angle_deg=-30,
+        maximum_angle_deg=30,
+        now=1.0,
+    )
+    first_setpoint = PositionSetpoint(
+        node_id=1,
+        target_coordinate_counts=1100,
+        speed_limit_rpm=1,
+        acceleration=POSITION_F5_ACCELERATION,
+        generation=runtime._axes[1].generation,
+        mode=MotionMode.ANGLE,
+        position_deg=1.0,
+        velocity_dps=0.0,
+    )
+    runtime.mark_sent(first_setpoint, sent_at=1.02)
+
+    released = runtime.release_reference(1, now=1.1)
+
+    assert released["last_sent_coordinate_counts"] is None
+    assert released["last_send_age_seconds"] == pytest.approx(0.08)
+    assert released["command_count"] == 1
+    assert released["successful_f5_write_count"] == 1
+    assert released["due_tick_count"] == 0
+
+    runtime.capture_reference(
+        1,
+        coordinate_counts=2000,
+        speed_rpm=0,
+        minimum_angle_deg=-30,
+        maximum_angle_deg=30,
+        now=2.0,
+    )
+    recaptured = runtime.snapshot(now=2.0)["axes"]["1"]
+    assert recaptured["last_sent_coordinate_counts"] == 2000
+    assert recaptured["last_send_age_seconds"] == 0.0
+    assert recaptured["command_count"] == 0
+    assert recaptured["due_tick_count"] == 0
+    assert recaptured["f5_write_error_count"] == 0
+
+    second_setpoint = PositionSetpoint(
+        node_id=1,
+        target_coordinate_counts=2100,
+        speed_limit_rpm=1,
+        acceleration=POSITION_F5_ACCELERATION,
+        generation=runtime._axes[1].generation,
+        mode=MotionMode.ANGLE,
+        position_deg=1.0,
+        velocity_dps=0.0,
+    )
+    runtime.mark_sent(second_setpoint, sent_at=2.02)
+    runtime.deactivate_all()
+    deactivated = runtime.snapshot(now=2.1)["axes"]["1"]
+
+    assert deactivated["last_sent_coordinate_counts"] is None
+    assert deactivated["last_send_age_seconds"] == pytest.approx(0.08)
+    assert deactivated["command_count"] == 1
+    assert deactivated["successful_f5_write_count"] == 1
 
 
 def test_encoder_trace_returns_settling_readbacks_with_sequences() -> None:

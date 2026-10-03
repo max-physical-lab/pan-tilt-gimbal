@@ -53,6 +53,132 @@ def distribution(values: Sequence[float]) -> dict[str, float | int] | None:
     }
 
 
+@dataclass(frozen=True)
+class PositionCommandMetricsSnapshot:
+    """Accounting values captured for one runtime-supplied monotonic time."""
+
+    last_sent_coordinate_counts: int | None
+    last_send_age_seconds: float | None
+    command_count: int
+    successful_f5_write_count: int
+    due_tick_count: int
+    scheduled_tick_count: int
+    deadline_miss_ratio: float | None
+    command_loss_ratio: float | None
+    busy_tick_count: int
+    missed_deadline_count: int
+    f5_write_error_count: int
+    stale_generation_write_count: int
+
+
+@dataclass
+class PositionCommandMetrics:
+    """Per-axis position command counters and last-send accounting.
+
+    The motion runtime owns synchronization, decides when a sample is active,
+    and supplies generation decisions and monotonic timestamps. This
+    collaborator owns the counter lifecycle, recording rules, and derived
+    accounting snapshot.
+    """
+
+    last_sent_coordinate_counts: int | None = None
+    last_sent_at: float = 0.0
+    command_count: int = 0
+    due_tick_count: int = 0
+    scheduled_tick_count: int = 0
+    busy_ticks: int = 0
+    missed_deadlines: int = 0
+    successful_f5_write_count: int = 0
+    f5_write_error_count: int = 0
+    stale_generation_write_count: int = 0
+
+    def reset_for_reference(self, *, coordinate_counts: int, captured_at: float) -> None:
+        """Seed the captured coordinate and reset counters for a new reference."""
+
+        self.last_sent_coordinate_counts = coordinate_counts
+        self.last_sent_at = captured_at
+        self.command_count = 0
+        self.due_tick_count = 0
+        self.scheduled_tick_count = 0
+        self.busy_ticks = 0
+        self.missed_deadlines = 0
+        self.successful_f5_write_count = 0
+        self.f5_write_error_count = 0
+        self.stale_generation_write_count = 0
+
+    def clear_last_sent_coordinate(self) -> None:
+        """Clear the displayed position on release without resetting history."""
+
+        self.last_sent_coordinate_counts = None
+
+    def record_send(
+        self,
+        *,
+        target_coordinate_counts: int,
+        sent_at: float,
+        stale_generation: bool,
+        is_hold: bool,
+    ) -> None:
+        """Record a dispatched setpoint using runtime-selected freshness."""
+
+        if stale_generation:
+            self.stale_generation_write_count += 1
+        else:
+            self.last_sent_coordinate_counts = target_coordinate_counts
+            self.last_sent_at = sent_at
+        self.command_count += 1
+        if not is_hold:
+            self.successful_f5_write_count += 1
+
+    def record_busy_tick(self) -> None:
+        """A busy tick is missed, but is not added to due/scheduled slots."""
+
+        self.busy_ticks += 1
+        self.missed_deadlines += 1
+
+    def record_scheduled_tick(self) -> None:
+        self.due_tick_count += 1
+        self.scheduled_tick_count += 1
+
+    def record_missed_deadlines(self, count: int) -> None:
+        self.due_tick_count += count
+        self.missed_deadlines += count
+
+    def record_write_error(self) -> None:
+        self.f5_write_error_count += 1
+
+    def snapshot(self, *, now: float) -> PositionCommandMetricsSnapshot:
+        """Return accounting values without consulting an independent clock."""
+
+        return PositionCommandMetricsSnapshot(
+            last_sent_coordinate_counts=self.last_sent_coordinate_counts,
+            last_send_age_seconds=(
+                None
+                if not self.last_sent_at
+                else round(max(0.0, now - self.last_sent_at), 3)
+            ),
+            command_count=self.command_count,
+            successful_f5_write_count=self.successful_f5_write_count,
+            due_tick_count=self.due_tick_count,
+            scheduled_tick_count=self.scheduled_tick_count,
+            deadline_miss_ratio=(
+                None
+                if self.due_tick_count == 0
+                else self.missed_deadlines / self.due_tick_count
+            ),
+            command_loss_ratio=(
+                None
+                if self.due_tick_count == 0
+                else max(0.0, self.due_tick_count - self.successful_f5_write_count)
+                / self.due_tick_count
+            ),
+            busy_tick_count=self.busy_ticks,
+            missed_deadline_count=self.missed_deadlines,
+            f5_write_error_count=self.f5_write_error_count,
+            stale_generation_write_count=self.stale_generation_write_count,
+        )
+
+
 @dataclass
 class PositionSendTrace:
     """Per-axis position-write ring buffers, cursor, and timing metrics."""

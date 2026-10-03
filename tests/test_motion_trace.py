@@ -5,10 +5,100 @@ import pytest
 from gimbalctl.motion_trace import (
     FEEDBACK_TRACE_CAPACITY,
     EncoderFeedbackTrace,
+    PositionCommandMetrics,
     PositionSendTrace,
     SpeedReadbackTrace,
     distribution,
 )
+
+
+def test_position_command_metrics_reset_seeds_reference_and_clears_accounting() -> None:
+    metrics = PositionCommandMetrics()
+    metrics.reset_for_reference(coordinate_counts=123, captured_at=4.0)
+    metrics.record_scheduled_tick()
+    metrics.record_busy_tick()
+    metrics.record_missed_deadlines(2)
+    metrics.record_write_error()
+    metrics.record_send(
+        target_coordinate_counts=456,
+        sent_at=4.5,
+        stale_generation=True,
+        is_hold=False,
+    )
+
+    metrics.reset_for_reference(coordinate_counts=789, captured_at=5.0)
+
+    snapshot = metrics.snapshot(now=5.0)
+    assert snapshot.last_sent_coordinate_counts == 789
+    assert snapshot.last_send_age_seconds == 0.0
+    assert snapshot.command_count == 0
+    assert snapshot.successful_f5_write_count == 0
+    assert snapshot.due_tick_count == 0
+    assert snapshot.scheduled_tick_count == 0
+    assert snapshot.deadline_miss_ratio is None
+    assert snapshot.command_loss_ratio is None
+    assert snapshot.busy_tick_count == 0
+    assert snapshot.missed_deadline_count == 0
+    assert snapshot.f5_write_error_count == 0
+    assert snapshot.stale_generation_write_count == 0
+
+
+def test_position_command_metrics_preserve_send_tick_and_ratio_semantics() -> None:
+    metrics = PositionCommandMetrics()
+    metrics.reset_for_reference(coordinate_counts=100, captured_at=1.0)
+    metrics.record_scheduled_tick()
+    metrics.record_busy_tick()
+    metrics.record_missed_deadlines(2)
+    metrics.record_write_error()
+    metrics.record_send(
+        target_coordinate_counts=200,
+        sent_at=1.25,
+        stale_generation=False,
+        is_hold=False,
+    )
+    metrics.record_send(
+        target_coordinate_counts=300,
+        sent_at=1.5,
+        stale_generation=True,
+        is_hold=False,
+    )
+    stale_snapshot = metrics.snapshot(now=1.6)
+    assert stale_snapshot.last_sent_coordinate_counts == 200
+    assert stale_snapshot.last_send_age_seconds == pytest.approx(0.35)
+    assert stale_snapshot.command_count == 2
+    assert stale_snapshot.successful_f5_write_count == 2
+    assert stale_snapshot.stale_generation_write_count == 1
+    metrics.record_send(
+        target_coordinate_counts=400,
+        sent_at=1.75,
+        stale_generation=False,
+        is_hold=True,
+    )
+
+    snapshot = metrics.snapshot(now=1.25)
+
+    assert snapshot.last_sent_coordinate_counts == 400
+    assert snapshot.last_send_age_seconds == 0.0
+    assert snapshot.command_count == 3
+    assert snapshot.successful_f5_write_count == 2
+    assert snapshot.due_tick_count == 3
+    assert snapshot.scheduled_tick_count == 1
+    assert snapshot.deadline_miss_ratio == pytest.approx(1.0)
+    assert snapshot.command_loss_ratio == pytest.approx(1.0 / 3.0)
+    assert snapshot.busy_tick_count == 1
+    assert snapshot.missed_deadline_count == 3
+    assert snapshot.f5_write_error_count == 1
+    assert snapshot.stale_generation_write_count == 1
+
+
+def test_position_command_metrics_snapshot_uses_caller_time_and_zero_timestamp_semantics() -> None:
+    metrics = PositionCommandMetrics()
+
+    assert metrics.snapshot(now=2.0).last_send_age_seconds is None
+
+    metrics.reset_for_reference(coordinate_counts=10, captured_at=2.0)
+    assert metrics.snapshot(now=1.0).last_send_age_seconds == 0.0
+    assert metrics.snapshot(now=2.1236).last_send_age_seconds == 0.124
 
 
 def test_position_send_trace_keeps_bounded_ordered_evidence_and_cursors() -> None:
