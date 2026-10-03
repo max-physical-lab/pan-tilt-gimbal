@@ -25,11 +25,8 @@ from gimbal_control_api import (
     _next_due_position_speed_axis,
     _parse_motion_waypoints,
 )
+from gimbalctl.motion import AxisLimits, CoordinatedWaypointPlanner
 from gimbalctl.motion_runtime import PlannedMotionRuntime
-from gimbalctl.pointing_geometry import (
-    PanTiltPointing,
-    pan_tilt_coordinate_path_length_radians,
-)
 
 
 def test_motion_waypoint_payload_requires_finite_pan_and_tilt_pairs() -> None:
@@ -400,9 +397,66 @@ def _capture_both_position_references(api: ApiState) -> None:
         )
 
 
+def _independent_normalized_curve_length(planner: CoordinatedWaypointPlanner) -> float:
+    """Dense Simpson oracle independent of the production curve integrator."""
+
+    sample_count = 16_384
+    segment_lengths = []
+    boundaries = planner.normalized_segment_boundaries
+    for left, right in zip(boundaries, boundaries[1:]):
+        step = (right - left) / sample_count
+        speeds = []
+        for index in range(sample_count + 1):
+            sample = planner.sample_normalized(left + step * index)
+            speeds.append(
+                math.hypot(
+                    math.radians(sample[2][1]),
+                    math.cos(math.radians(sample[2][0]))
+                    * math.radians(sample[1][1]),
+                )
+            )
+        weighted = math.fsum(
+            (1 if index in (0, sample_count) else 4 if index % 2 else 2) * speed
+            for index, speed in enumerate(speeds)
+        )
+        segment_lengths.append(weighted * step / 3.0)
+    return math.fsum(segment_lengths)
+
+
+def _planner_from_motion_snapshot(
+    snapshot: dict[str, object], waypoints: list[dict[int, float]]
+) -> CoordinatedWaypointPlanner:
+    axes = snapshot["axes"]
+    assert isinstance(axes, dict)
+    limits = {}
+    starts = {}
+    for axis in (1, 2):
+        state = axes[str(axis)]
+        assert isinstance(state, dict)
+        angle_range = state["position_range_degrees"]
+        assert isinstance(angle_range, dict)
+        limits[axis] = AxisLimits(
+            max_velocity_dps=state["max_velocity_degrees_per_second"],
+            max_acceleration_dps2=state["max_acceleration_degrees_per_second_squared"],
+            max_jerk_dps3=state["max_jerk_degrees_per_second_cubed"],
+            minimum_angle_deg=angle_range["minimum"],
+            maximum_angle_deg=angle_range["maximum"],
+        )
+        starts[axis] = (
+            0.0
+            if state["state"] == "ready"
+            else state["planned_position_degrees"]
+        )
+    return CoordinatedWaypointPlanner(limits, starts, waypoints)
+
+
 def test_operator_t_ref_path_is_one_coupled_request_and_reports_scale_diagnostics() -> None:
     api = bare_api()
     _capture_both_position_references(api)
+    waypoints = [{1: 10.0, 2: 20.0}]
+    shape_planner = _planner_from_motion_snapshot(api.motion_runtime.snapshot(), waypoints)
+    expected_length = _independent_normalized_curve_length(shape_planner)
+    expected_duration = 0.2 * expected_length / math.pi
     original_set_waypoints = api.motion_runtime.set_waypoints
     calls: list[tuple[list[dict[int, float]], float | None]] = []
 
@@ -434,13 +488,17 @@ def test_operator_t_ref_path_is_one_coupled_request_and_reports_scale_diagnostic
             result = json.load(response)
             assert response.status == 200
 
-        expected_length = pan_tilt_coordinate_path_length_radians(
-            (PanTiltPointing(0, 0), PanTiltPointing(10, 20))
-        )
-        expected_duration = 0.2 * expected_length / math.pi
         assert len(calls) == 1
         assert calls[0][0] == [{1: 10.0, 2: 20.0}]
         assert calls[0][1] == pytest.approx(expected_duration)
+        active_planner = api.motion_runtime._waypoint_planner
+        assert isinstance(active_planner, CoordinatedWaypointPlanner)
+        assert active_planner.duration_seconds == pytest.approx(expected_duration)
+        for progress in (0.13, 0.37, 0.64, 0.91):
+            actual_sample = active_planner.sample_normalized(progress)
+            expected_sample = shape_planner.sample_normalized(progress)
+            for axis in (1, 2):
+                assert actual_sample[axis] == pytest.approx(expected_sample[axis])
         assert api.motion_runtime.snapshot()["requested_update_rate_hz"] == 500
         assert api.speed_claims == [1, 2]
         assert api.motion_runtime.has_active_motion()
@@ -456,7 +514,10 @@ def test_operator_t_ref_path_is_one_coupled_request_and_reports_scale_diagnostic
         with urlopen(f"{base_url}/api/motion/position/path/status", timeout=2) as response:
             status = json.load(response)
         assert status["capabilities"]["t_ref_path_scaling"] is True
-        assert status["path"]["time_scaling"]["metric"] == "pan_tilt_coordinate_path_length_radians"
+        assert status["path"]["time_scaling"]["metric"] == "normalized_coordinated_planner_curve_length_radians"
+        assert status["path"]["time_scaling"]["path_length_radians"] == pytest.approx(
+            expected_length, rel=1e-8
+        )
         assert status["path"]["time_scaling"]["duration_is_requested_scale_not_an_achieved_or_safe_time"] is True
     finally:
         server.shutdown()
@@ -589,6 +650,9 @@ def test_operator_t_ref_path_rejects_zero_sphere_length_motor_motion_without_fal
                         "reference_captured": True,
                         "state": "ready",
                         "position_range_degrees": {"minimum": -1000, "maximum": 1000},
+                        "max_velocity_degrees_per_second": 15.0,
+                        "max_acceleration_degrees_per_second_squared": 20.0,
+                        "max_jerk_degrees_per_second_cubed": 80.0,
                     },
                     "2": {
                         "reference_captured": True,
@@ -596,6 +660,9 @@ def test_operator_t_ref_path_rejects_zero_sphere_length_motor_motion_without_fal
                         "planned_position_degrees": 90.0,
                         "feedback_age_seconds": 0.1,
                         "position_range_degrees": {"minimum": -360, "maximum": 360},
+                        "max_velocity_degrees_per_second": 15.0,
+                        "max_acceleration_degrees_per_second_squared": 20.0,
+                        "max_jerk_degrees_per_second_cubed": 80.0,
                     },
                 },
             }
@@ -617,7 +684,7 @@ def test_operator_t_ref_path_rejects_zero_sphere_length_motor_motion_without_fal
     )
 
     assert result["status"] == "blocked"
-    assert result["reason"] == "unit_sphere_metric_cannot_parameterize_zero_length_coordinate_path"
+    assert result["reason"] == "unit_sphere_metric_cannot_parameterize_zero_length_planner_curve"
     assert result["time_scaling"]["path_length_radians"] == 0.0
     assert runtime.waypoint_calls == 0
 
@@ -655,12 +722,20 @@ def test_operator_t_ref_uses_fresh_settled_software_pose_as_path_origin() -> Non
                         "state": "settled",
                         "planned_position_degrees": 40.0,
                         "feedback_age_seconds": 0.1,
+                        "position_range_degrees": {"minimum": -360, "maximum": 360},
+                        "max_velocity_degrees_per_second": 15.0,
+                        "max_acceleration_degrees_per_second_squared": 20.0,
+                        "max_jerk_degrees_per_second_cubed": 80.0,
                     },
                     "2": {
                         "reference_captured": True,
                         "state": "settled",
                         "planned_position_degrees": 30.0,
                         "feedback_age_seconds": 0.2,
+                        "position_range_degrees": {"minimum": -360, "maximum": 360},
+                        "max_velocity_degrees_per_second": 15.0,
+                        "max_acceleration_degrees_per_second_squared": 20.0,
+                        "max_jerk_degrees_per_second_cubed": 80.0,
                     },
                 },
             }
@@ -691,8 +766,10 @@ def test_operator_t_ref_uses_fresh_settled_software_pose_as_path_origin() -> Non
         update_rate_hz=500,
     )
 
-    expected_length = pan_tilt_coordinate_path_length_radians(
-        (PanTiltPointing(40.0, 30.0), PanTiltPointing(50.0, 40.0))
+    expected_length = _independent_normalized_curve_length(
+        _planner_from_motion_snapshot(
+            runtime.snapshot(), [{1: 50.0, 2: 40.0}]
+        )
     )
     assert len(runtime.calls) == 1
     assert runtime.calls[0][0] == [{1: 50.0, 2: 40.0}]

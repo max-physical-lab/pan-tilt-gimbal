@@ -24,6 +24,8 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from numbers import Real
 
+from .motion import CoordinatedWaypointPlanner
+
 
 @dataclass(frozen=True, slots=True)
 class PanTiltPointing:
@@ -121,29 +123,29 @@ def pan_tilt_coordinate_path_length_radians(
 
 
 def normalized_pan_tilt_curve_length_radians(
-    sample_normalized: Callable[[float], Mapping[int, Sequence[float]]],
-    segment_boundaries: Sequence[float],
+    planner: CoordinatedWaypointPlanner,
     *,
     pan_axis: int,
     tilt_axis: int,
 ) -> float:
-    """Integrate the spherical length of a planner's normalized Pan/Tilt curve.
+    """Integrate the spherical length of a coordinated planner's Pan/Tilt curve.
 
-    ``sample_normalized(u)`` must return, for each axis, at least
-    ``(position_degrees, d(position_degrees)/du)`` where ``u`` is normalized
-    path time in ``[0, 1]``. Boundaries split integration at planner knots.
-    The metric follows the actual interpolated curve and preserves actuator
-    winding through the derivatives; it is still nominal unit-sphere
-    line-of-sight length, not a world-calibrated camera pose or mechanical
-    travel metric.
+    Only :class:`CoordinatedWaypointPlanner` is accepted. Its normalized
+    sampler represents the planner's piecewise seventh-order polynomial, with
+    exact first derivatives and explicit knot boundaries. An arbitrary
+    callable is deliberately not accepted: a high-frequency callback can
+    alias the quadrature grid and falsely appear converged. The metric
+    preserves actuator winding through the derivatives; it is still nominal
+    unit-sphere line-of-sight length, not a world-calibrated camera pose or
+    mechanical travel metric.
 
     Composite Simpson integration refines each knot interval until successive
     estimates converge. A coarse coordinate-variation pass chooses a minimum
     resolution so multi-turn paths do not alias at the initial Simpson grid.
     """
 
-    if not callable(sample_normalized):
-        raise ValueError("sample_normalized must be callable")
+    if type(planner) is not CoordinatedWaypointPlanner:
+        raise ValueError("planner must be a CoordinatedWaypointPlanner normalized curve")
     if (
         isinstance(pan_axis, bool)
         or not isinstance(pan_axis, int)
@@ -152,16 +154,18 @@ def normalized_pan_tilt_curve_length_radians(
         or pan_axis == tilt_axis
     ):
         raise ValueError("pan_axis and tilt_axis must be distinct integer axis identifiers")
+    sample_normalized = planner.sample_normalized
+    segment_boundaries = planner.normalized_segment_boundaries
     if not isinstance(segment_boundaries, Sequence) or len(segment_boundaries) < 2:
-        raise ValueError("segment_boundaries must include normalized start and end")
+        raise ValueError("planner knots must include normalized start and end")
     boundaries = tuple(
         _finite_real(f"segment_boundaries[{index}]", value)
         for index, value in enumerate(segment_boundaries)
     )
     if boundaries[0] != 0.0 or boundaries[-1] != 1.0:
-        raise ValueError("segment_boundaries must start at 0 and end at 1")
+        raise ValueError("planner knots must start at 0 and end at 1")
     if any(right <= left for left, right in zip(boundaries, boundaries[1:])):
-        raise ValueError("segment_boundaries must be strictly increasing")
+        raise ValueError("planner knots must be strictly increasing")
 
     def coordinates(progress: float) -> tuple[float, float, float, float]:
         try:
@@ -204,7 +208,7 @@ def normalized_pan_tilt_curve_length_radians(
             tilt_rate_rad = math.radians(tilt_rate)
             speed = math.hypot(
                 tilt_rate_rad,
-                math.cos(math.radians(tilt_position)) * pan_rate_rad,
+                _absolute_cosine_of_elevation_degrees(tilt_position) * pan_rate_rad,
             )
         except (OverflowError, ValueError) as exc:
             raise ValueError("normalized curve speed is outside the supported numeric range") from exc
@@ -279,6 +283,15 @@ def normalized_pan_tilt_curve_length_radians(
     if not math.isfinite(length):
         raise ValueError("normalized curve length is not finite")
     return length
+
+
+def _absolute_cosine_of_elevation_degrees(tilt_degrees: float) -> float:
+    """Return |cos(tilt)| while making exact spherical poles exactly zero."""
+
+    phase_degrees = math.remainder(tilt_degrees, 180.0)
+    if abs(phase_degrees) == 90.0:
+        return 0.0
+    return math.cos(math.radians(phase_degrees))
 
 
 def path_duration_from_reference(

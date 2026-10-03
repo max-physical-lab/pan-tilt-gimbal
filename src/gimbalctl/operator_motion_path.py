@@ -7,13 +7,13 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal, Protocol
 
+from .motion import AxisLimits, CoordinatedWaypointPlanner
 from .motion_runtime import (
     POSITION_STOPPED_FEEDBACK_MAX_AGE_SECONDS,
     SUPPORTED_POSITION_UPDATE_RATES_HZ,
 )
 from .pointing_geometry import (
-    PanTiltPointing,
-    pan_tilt_coordinate_path_length_radians,
+    normalized_pan_tilt_curve_length_radians,
     path_duration_from_reference,
 )
 
@@ -47,8 +47,8 @@ class OperatorTRefPathScale:
             planner_minimum = planner_minimum_duration_seconds
             below_minimum = self.requested_duration_seconds < planner_minimum
         return {
-            "metric": "pan_tilt_coordinate_path_length_radians",
-            "coordinate_model": "captured_reference_unwrapped_pan_tilt",
+            "metric": "normalized_coordinated_planner_curve_length_radians",
+            "coordinate_model": "coordinated_waypoint_planner_seventh_order_unwrapped_pan_tilt",
             "path_length_radians": self.path_length_radians,
             "t_ref_seconds": self.t_ref_seconds,
             "requested_duration_seconds": self.requested_duration_seconds,
@@ -105,6 +105,7 @@ def plan_operator_t_ref_path(
         return _blocked_scale(t_ref, "position-control axis state is unavailable")
 
     start_coordinates: dict[int, float] = {}
+    limits_by_axis: dict[int, AxisLimits] = {}
     for node_id in (1, 2):
         axis_state = axes.get(str(node_id))
         if not isinstance(axis_state, Mapping):
@@ -114,40 +115,36 @@ def plan_operator_t_ref_path(
         state = axis_state.get("state")
         if state not in {"ready", "settled"}:
             return _blocked_scale(t_ref, f"axis {node_id} is not idle and settled")
+
         if state == "ready":
             # Capturing 0x31 defines the software coordinate origin and is a
             # synchronous fresh encoder read.
             start_coordinates[node_id] = 0.0
-            continue
+        else:
+            feedback_age = _finite_snapshot_number(axis_state.get("feedback_age_seconds"))
+            if (
+                feedback_age is None
+                or feedback_age > POSITION_STOPPED_FEEDBACK_MAX_AGE_SECONDS
+            ):
+                return _blocked_scale(
+                    t_ref,
+                    f"axis {node_id} settled encoder feedback is stale or unavailable",
+                )
+            position = _finite_snapshot_number(axis_state.get("planned_position_degrees"))
+            if position is None:
+                return _blocked_scale(
+                    t_ref,
+                    f"axis {node_id} settled software reference pose is unavailable",
+                )
+            start_coordinates[node_id] = position
 
-        feedback_age = _finite_snapshot_number(axis_state.get("feedback_age_seconds"))
-        if (
-            feedback_age is None
-            or feedback_age > POSITION_STOPPED_FEEDBACK_MAX_AGE_SECONDS
-        ):
+        axis_limits = _snapshot_axis_limits(axis_state)
+        if axis_limits is None:
             return _blocked_scale(
                 t_ref,
-                f"axis {node_id} settled encoder feedback is stale or unavailable",
+                f"configured planner limits for axis {node_id} are unavailable",
             )
-        position = _finite_snapshot_number(axis_state.get("planned_position_degrees"))
-        if position is None:
-            return _blocked_scale(
-                t_ref,
-                f"axis {node_id} settled software reference pose is unavailable",
-            )
-        start_coordinates[node_id] = position
-
-    try:
-        path_points = [
-            PanTiltPointing(start_coordinates[1], start_coordinates[2]),
-            *(
-                PanTiltPointing(waypoint[1], waypoint[2])
-                for waypoint in waypoints
-            ),
-        ]
-        path_length = pan_tilt_coordinate_path_length_radians(path_points)
-    except (KeyError, TypeError) as exc:
-        raise ValueError("waypoints must contain Pan and Tilt coordinates") from exc
+        limits_by_axis[node_id] = axis_limits
 
     motor_coordinates_change = any(
         waypoint[node_id] != start_coordinates[node_id]
@@ -157,14 +154,29 @@ def plan_operator_t_ref_path(
     if not motor_coordinates_change:
         return OperatorTRefPathScale(
             status="already_at_target",
-            path_length_radians=path_length,
+            path_length_radians=0.0,
             t_ref_seconds=t_ref,
             requested_duration_seconds=0.0,
         )
+
+    try:
+        planner = CoordinatedWaypointPlanner(
+            limits_by_axis,
+            start_coordinates,
+            waypoints,
+        )
+        path_length = normalized_pan_tilt_curve_length_radians(
+            planner,
+            pan_axis=1,
+            tilt_axis=2,
+        )
+    except (KeyError, TypeError) as exc:
+        raise ValueError("waypoints must contain Pan and Tilt coordinates") from exc
+
     if path_length == 0.0:
         return _blocked_scale(
             t_ref,
-            "unit_sphere_metric_cannot_parameterize_zero_length_coordinate_path",
+            "unit_sphere_metric_cannot_parameterize_zero_length_planner_curve",
             path_length_radians=path_length,
         )
 
@@ -299,3 +311,33 @@ def _finite_snapshot_number(value: object) -> float | None:
     except OverflowError:
         return None
     return number if math.isfinite(number) else None
+
+
+def _snapshot_axis_limits(axis_state: Mapping[str, Any]) -> AxisLimits | None:
+    velocity = _finite_snapshot_number(axis_state.get("max_velocity_degrees_per_second"))
+    acceleration = _finite_snapshot_number(
+        axis_state.get("max_acceleration_degrees_per_second_squared")
+    )
+    jerk = _finite_snapshot_number(axis_state.get("max_jerk_degrees_per_second_cubed"))
+    angle_range = axis_state.get("position_range_degrees")
+    if (
+        velocity is None
+        or acceleration is None
+        or jerk is None
+        or not isinstance(angle_range, Mapping)
+    ):
+        return None
+    minimum = _finite_snapshot_number(angle_range.get("minimum"))
+    maximum = _finite_snapshot_number(angle_range.get("maximum"))
+    if minimum is None or maximum is None:
+        return None
+    try:
+        return AxisLimits(
+            max_velocity_dps=velocity,
+            max_acceleration_dps2=acceleration,
+            max_jerk_dps3=jerk,
+            minimum_angle_deg=minimum,
+            maximum_angle_deg=maximum,
+        )
+    except ValueError:
+        return None

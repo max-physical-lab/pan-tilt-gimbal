@@ -46,8 +46,7 @@ def _planner_path_length_oracle(
 
 def _path_length_from_planner(planner: CoordinatedWaypointPlanner) -> float:
     return normalized_pan_tilt_curve_length_radians(
-        planner.sample_normalized,
-        planner.normalized_segment_boundaries,
+        planner,
         pan_axis=1,
         tilt_axis=2,
     )
@@ -234,6 +233,90 @@ def test_planner_curve_length_preserves_multi_turn_motion() -> None:
     )
 
     assert _path_length_from_planner(planner) == pytest.approx(4 * math.pi, rel=1e-10)
+
+
+def test_planner_curve_length_matches_coordinate_oracle_for_mixed_multi_turn_motion() -> None:
+    start = PanTiltPointing(13.0, -22.0)
+    end = PanTiltPointing(733.0, 428.0)
+    planner = CoordinatedWaypointPlanner(
+        {
+            1: AxisLimits(1000.0, 100_000.0, 10_000_000.0, -800.0, 800.0),
+            2: AxisLimits(1000.0, 100_000.0, 10_000_000.0, -500.0, 500.0),
+        },
+        {1: start.pan_degrees, 2: start.tilt_degrees},
+        [{1: end.pan_degrees, 2: end.tilt_degrees}],
+        requested_duration_seconds=4.0,
+    )
+
+    expected = pan_tilt_coordinate_path_length_radians((start, end))
+    assert _path_length_from_planner(planner) == pytest.approx(expected, rel=1e-9)
+
+
+@pytest.mark.parametrize(
+    ("start", "end", "expected"),
+    [
+        (
+            PanTiltPointing(10.0, 35.0),
+            PanTiltPointing(730.0, 35.0),
+            math.radians(720.0) * math.cos(math.radians(35.0)),
+        ),
+        (
+            PanTiltPointing(20.0, -35.0),
+            PanTiltPointing(20.0, 685.0),
+            math.radians(720.0),
+        ),
+        (
+            PanTiltPointing(-15.0, math.nextafter(90.0, 0.0)),
+            PanTiltPointing(165.0, math.nextafter(90.0, 0.0)),
+            math.radians(180.0)
+            * math.cos(math.radians(math.nextafter(90.0, 0.0))),
+        ),
+    ],
+    ids=["fixed-tilt-pan-two-turns", "pure-tilt-two-turns", "near-pole-pan"],
+)
+def test_planner_curve_length_matches_analytic_single_axis_paths(
+    start: PanTiltPointing,
+    end: PanTiltPointing,
+    expected: float,
+) -> None:
+    planner = CoordinatedWaypointPlanner(
+        {
+            1: AxisLimits(1000.0, 100_000.0, 10_000_000.0, -800.0, 800.0),
+            2: AxisLimits(1000.0, 100_000.0, 10_000_000.0, -800.0, 800.0),
+        },
+        {1: start.pan_degrees, 2: start.tilt_degrees},
+        [{1: end.pan_degrees, 2: end.tilt_degrees}],
+    )
+
+    assert _path_length_from_planner(planner) == pytest.approx(expected, rel=1e-9, abs=1e-14)
+
+
+def test_exact_pole_pan_motion_has_exactly_zero_spherical_curve_length() -> None:
+    planner = CoordinatedWaypointPlanner(
+        {
+            1: AxisLimits(1000.0, 100_000.0, 10_000_000.0, -800.0, 800.0),
+            2: AxisLimits(1000.0, 100_000.0, 10_000_000.0, -180.0, 180.0),
+        },
+        {1: 0.0, 2: 90.0},
+        [{1: 720.0, 2: 90.0}],
+    )
+
+    assert _path_length_from_planner(planner) == 0.0
+
+
+def test_curve_length_rejects_arbitrary_sampler_that_could_alias_quadrature() -> None:
+    def high_frequency_sampler(progress: float) -> dict[int, tuple[float, float]]:
+        return {
+            1: (math.sin(20_000 * math.pi * progress), 20_000 * math.pi),
+            2: (0.0, 0.0),
+        }
+
+    with pytest.raises(ValueError, match="CoordinatedWaypointPlanner"):
+        normalized_pan_tilt_curve_length_radians(
+            high_frequency_sampler,  # type: ignore[arg-type]
+            pan_axis=1,
+            tilt_axis=2,
+        )
 
 
 def test_normalized_planner_samples_keep_the_same_shape_across_durations() -> None:
