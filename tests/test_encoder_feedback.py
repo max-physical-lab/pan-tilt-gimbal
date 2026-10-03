@@ -59,8 +59,14 @@ class FakeCanBus:
                 raise CanReceiveOwnershipError("wrong owner")
             self.owner = None
 
-    def send(self, frame: CanFrame, *, timeout: float = 1.0) -> None:
-        del timeout
+    def send(
+        self,
+        frame: CanFrame,
+        *,
+        timeout: float = 1.0,
+        deadline_monotonic: float | None = None,
+    ) -> None:
+        del timeout, deadline_monotonic
         self.sent.append(frame)
         code = frame.data[0]
         if code == 0x35 and self.respond_to_poll:
@@ -288,8 +294,14 @@ def test_unconfirmed_disable_from_unknown_state_is_retried_during_close() -> Non
 
 def test_delayed_transaction_ack_is_dropped_and_retry_waits_for_quarantine() -> None:
     class DelayedAckBus(FakeCanBus):
-        def send(self, frame: CanFrame, *, timeout: float = 1.0) -> None:
-            del timeout
+        def send(
+            self,
+            frame: CanFrame,
+            *,
+            timeout: float = 1.0,
+            deadline_monotonic: float | None = None,
+        ) -> None:
+            del timeout, deadline_monotonic
             self.sent.append(frame)
             if frame.data[0] == 0x3A:
                 if len(self.sent) == 1:
@@ -334,7 +346,13 @@ def test_delayed_transaction_ack_is_dropped_and_retry_waits_for_quarantine() -> 
 
 def test_delayed_oneway_readback_is_not_assigned_to_retry() -> None:
     class DelayedReadbackBus(FakeCanBus):
-        def send(self, frame: CanFrame, *, timeout: float = 1.0) -> None:
+        def send(
+            self,
+            frame: CanFrame,
+            *,
+            timeout: float = 1.0,
+            deadline_monotonic: float | None = None,
+        ) -> None:
             if frame.data[0] == 0x32:
                 self.sent.append(frame)
                 if len(self.sent) == 1:
@@ -347,7 +365,7 @@ def test_delayed_oneway_readback_is_not_assigned_to_retry() -> None:
                 else:
                     self.frames.put(_reply(frame.arbitration_id, 0x32, b"\x00\x00"))
                 return
-            super().send(frame, timeout=timeout)
+            super().send(frame, timeout=timeout, deadline_monotonic=deadline_monotonic)
 
     bus = DelayedReadbackBus()
     dispatcher = CanRxDispatcher(
@@ -381,8 +399,14 @@ def test_delayed_oneway_readback_is_not_assigned_to_retry() -> None:
 
 def test_semantically_malformed_oneway_reply_enters_quarantine() -> None:
     class MalformedThenValidReadbackBus(FakeCanBus):
-        def send(self, frame: CanFrame, *, timeout: float = 1.0) -> None:
-            del timeout
+        def send(
+            self,
+            frame: CanFrame,
+            *,
+            timeout: float = 1.0,
+            deadline_monotonic: float | None = None,
+        ) -> None:
+            del timeout, deadline_monotonic
             self.sent.append(frame)
             body = b"" if len(self.sent) == 1 else b"\x00\x00"
             self.frames.put(_reply(frame.arbitration_id, 0x32, body))
@@ -456,8 +480,13 @@ def test_only_one_receive_owner_can_read_and_sync_bus_api_routes_to_it(monkeypat
     sent: list[CanFrame] = []
     received: queue.Queue[CanFrame] = queue.Queue()
 
-    def send(frame: CanFrame, *, timeout: float = 1.0) -> None:
-        del timeout
+    def send(
+        frame: CanFrame,
+        *,
+        timeout: float = 1.0,
+        deadline_monotonic: float | None = None,
+    ) -> None:
+        del timeout, deadline_monotonic
         sent.append(frame)
         if frame.data[0] == 0x32:
             received.put(_reply(frame.arbitration_id, 0x32, bytes.fromhex("00 00")))

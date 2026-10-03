@@ -274,18 +274,33 @@ class EncoderFeedback:
         with self._condition:
             self._started = False
 
-    def request_poll(self, node_id: int, *, write_timeout: float = 0.02) -> PollTicket | None:
+    def request_poll(
+        self,
+        node_id: int,
+        *,
+        write_timeout: float = 0.02,
+        deadline_monotonic: float | None = None,
+    ) -> PollTicket | None:
         """Send one non-blocking 0x35 poll; never queue duplicate requests."""
 
         axis = self._axis_for_node(node_id)
         if not math.isfinite(write_timeout) or write_timeout <= 0:
             raise ValueError("write_timeout must be positive and finite")
-        self._require_running()
-        now = time.monotonic()
-        with self._condition:
+        if deadline_monotonic is None:
+            deadline_monotonic = time.monotonic() + write_timeout
+        elif not math.isfinite(deadline_monotonic):
+            raise ValueError("deadline_monotonic must be finite")
+
+        remaining = deadline_monotonic - time.monotonic()
+        if remaining <= 0 or not self._condition.acquire(timeout=remaining):
+            return None
+        try:
+            now = time.monotonic()
+            if now >= deadline_monotonic:
+                return None
+            if not self._started or self._closing:
+                raise GimbalCanError("encoder feedback service is not running")
             state = self._axis_state[axis]
-            if self._closing:
-                raise GimbalCanError("encoder feedback service is closing")
             self._expire_poll_locked(state, now)
             if state.auto_return_period_ms is not None or state.auto_return_uncertain:
                 state.backpressure_events += 1
@@ -298,20 +313,46 @@ class EncoderFeedback:
             ticket = PollTicket(node_id, state.poll_sequence, now)
             state.pending_poll = _PendingPoll(ticket)
             state.poll_requests += 1
+        finally:
+            self._condition.release()
+
+        remaining = deadline_monotonic - time.monotonic()
+        if remaining <= 0:
+            self._clear_pending_poll_before_deadline(axis, ticket, deadline_monotonic)
+            raise TimeoutError("encoder poll deadline expired before the CAN write")
         try:
             self.bus.send(
                 CanFrame(node_id, mks_command(node_id, ENCODER_PARAMETER_CODE)),
-                timeout=write_timeout,
+                timeout=remaining,
+                deadline_monotonic=deadline_monotonic,
             )
         except Exception as error:
-            with self._condition:
-                state = self._axis_state[axis]
-                if state.pending_poll is not None and state.pending_poll.ticket == ticket:
-                    state.pending_poll = None
-                state.request_errors += 1
-                state.last_error = str(error)
+            self._clear_pending_poll_before_deadline(axis, ticket, deadline_monotonic, error=error)
             raise
         return ticket
+
+    def _clear_pending_poll_before_deadline(
+        self,
+        axis: int,
+        ticket: PollTicket,
+        deadline_monotonic: float,
+        *,
+        error: Exception | None = None,
+    ) -> None:
+        """Clean up failed poll state without extending the TX deadline."""
+
+        remaining = deadline_monotonic - time.monotonic()
+        if remaining <= 0 or not self._condition.acquire(timeout=remaining):
+            return
+        try:
+            state = self._axis_state[axis]
+            if state.pending_poll is not None and state.pending_poll.ticket == ticket:
+                state.pending_poll = None
+            if error is not None:
+                state.request_errors += 1
+                state.last_error = str(error)
+        finally:
+            self._condition.release()
 
     def configure_auto_return(
         self,

@@ -568,12 +568,25 @@ class SlcanBus:
             ) from exc
         self._exclusive_claimed = True
 
-    def send(self, frame: CanFrame, *, timeout: float = 1.0) -> None:
+    def send(
+        self,
+        frame: CanFrame,
+        *,
+        timeout: float = 1.0,
+        deadline_monotonic: float | None = None,
+    ) -> None:
         self._require_open()
         if not math.isfinite(timeout) or timeout <= 0:
             raise ValueError("SLCAN write timeout must be positive and finite")
+        if deadline_monotonic is not None and not math.isfinite(deadline_monotonic):
+            raise ValueError("SLCAN write deadline must be finite")
         deadline = time.monotonic() + timeout
-        if not self._tx_lock.acquire(timeout=timeout):
+        if deadline_monotonic is not None:
+            deadline = min(deadline, deadline_monotonic)
+        lock_timeout = deadline - time.monotonic()
+        if lock_timeout <= 0:
+            raise TimeoutError("SLCAN write deadline expired before the transmit lock")
+        if not self._tx_lock.acquire(timeout=lock_timeout):
             raise TimeoutError("SLCAN write timed out waiting for the transmit lock")
         try:
             payload = memoryview(encode_slcan(frame))
@@ -583,6 +596,10 @@ class SlcanBus:
                     raise TimeoutError("SLCAN write timed out")
                 _, writable, _ = select.select([], [self._fd], [], remaining)
                 if not writable:
+                    raise TimeoutError("SLCAN write timed out")
+                # select() may return at the deadline boundary. Recheck before
+                # beginning a fresh write so stale encoder polls are dropped.
+                if time.monotonic() >= deadline:
                     raise TimeoutError("SLCAN write timed out")
                 try:
                     written = os.write(self._fd, payload)

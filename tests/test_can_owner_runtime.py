@@ -28,6 +28,7 @@ class FakeCanBus:
         self.sent: list[CanFrame] = []
         self.write_log: list[str] = []
         self.send_timeouts: list[float] = []
+        self.send_deadlines: list[float | None] = []
         self.receive_owner: object | None = None
         self.position_write_started = threading.Event()
         self.allow_position_write = threading.Event()
@@ -52,9 +53,16 @@ class FakeCanBus:
             raise CanReceiveOwnershipError("wrong receive owner")
         self.receive_owner = None
 
-    def send(self, frame: CanFrame, *, timeout: float = 1.0) -> None:
+    def send(
+        self,
+        frame: CanFrame,
+        *,
+        timeout: float = 1.0,
+        deadline_monotonic: float | None = None,
+    ) -> None:
         self.sent.append(frame)
         self.send_timeouts.append(timeout)
+        self.send_deadlines.append(deadline_monotonic)
         self.write_log.append(f"0x{frame.data[0]:02x}")
 
     def receive(self, timeout: float, *, owner: object | None = None) -> CanFrame | None:
@@ -164,13 +172,15 @@ def test_motion_tick_records_previous_encoder_snapshot_before_planner_feedback()
         sample = owner.encoder_feedback.latest(1)
         assert sample is not None
 
-        first = owner.record_motion_tick_snapshot({1}, observed_at_monotonic=sample.received_at_monotonic + 0.01)
+        first = owner.record_motion_tick_snapshot({1}, observed_at_monotonic=sample.received_at_monotonic - 0.01)
         second = owner.record_motion_tick_snapshot({1}, observed_at_monotonic=sample.received_at_monotonic + 0.02)
 
         assert first["1"]["encoder_sample_sequence"] == sample.sequence
-        assert first["1"]["encoder_sample_fresh_for_tick"] is True
+        assert first["1"]["encoder_sample_new_since_previous_tick"] is True
+        assert first["1"]["tick_monotonic_seconds"] >= sample.received_at_monotonic
+        assert first["1"]["encoder_sample_age_seconds"] >= 0
         assert second["1"]["encoder_sample_sequence"] == sample.sequence
-        assert second["1"]["encoder_sample_fresh_for_tick"] is False
+        assert second["1"]["encoder_sample_new_since_previous_tick"] is False
         assert second["1"]["planner_feedback"] is False
         assert owner.motion_tick_snapshot(1) == second["1"]
         assert owner.motion_tick_history(1) == [first["1"], second["1"]]
@@ -219,6 +229,13 @@ def test_motion_poll_budget_stays_below_period_and_skips_infeasible_short_ticks(
         due_axis_count=2,
     ) == 0
 
+    short_remaining = encoder_poll_write_budget_seconds(
+        motion_period_seconds=1.0 / 500,
+        seconds_until_next_tick=0.0002,
+        due_axis_count=2,
+    )
+    assert short_remaining == 0
+
 
 def test_poll_scheduler_passes_its_small_write_budget_to_the_slcan_transport() -> None:
     bus = FakeCanBus()
@@ -234,6 +251,47 @@ def test_poll_scheduler_passes_its_small_write_budget_to_the_slcan_transport() -
         assert ticket is not None
         assert len(bus.send_timeouts) == 1
         assert 0 < bus.send_timeouts[0] <= budget
+        assert bus.send_deadlines[0] is not None
+        assert bus.send_deadlines[0] >= time.monotonic()
+    finally:
+        owner.close()
+
+
+def test_feedback_condition_contention_expires_poll_before_transport_write() -> None:
+    bus = FakeCanBus()
+    owner = CanOwnerRuntime(bus, receive_timeout=0.002)
+    owner.start()
+    result: list[object] = []
+    try:
+        with owner.encoder_feedback._condition:
+            poller = threading.Thread(
+                target=lambda: result.append(owner.tx.request_encoder_poll(1, write_timeout=0.02))
+            )
+            poller.start()
+            poller.join(timeout=0.05)
+        poller.join(timeout=0.5)
+
+        assert not poller.is_alive()
+        assert result == [None]
+        assert bus.sent == []
+        assert owner.tx.snapshot().encoder_poll.skipped_deadline == 1
+    finally:
+        owner.close()
+
+
+def test_expired_deadline_is_not_replaced_with_a_fresh_write_timeout() -> None:
+    bus = FakeCanBus()
+    owner = CanOwnerRuntime(bus, receive_timeout=0.002)
+    owner.start()
+    try:
+        ticket = owner.encoder_feedback.request_poll(
+            1,
+            write_timeout=0.02,
+            deadline_monotonic=time.monotonic() - 0.001,
+        )
+        assert ticket is None
+        assert bus.sent == []
+        assert owner.encoder_feedback.metrics().axes[1].poll_requests == 0
     finally:
         owner.close()
 

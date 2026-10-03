@@ -50,6 +50,7 @@ class TxOperationSnapshot:
     count: int
     errors: int
     skipped_busy: int
+    skipped_deadline: int
     last_requested_at_monotonic_ns: int | None
     last_write_started_at_monotonic_ns: int | None
     last_write_completed_at_monotonic_ns: int | None
@@ -69,6 +70,7 @@ class _OperationState:
     count: int = 0
     errors: int = 0
     skipped_busy: int = 0
+    skipped_deadline: int = 0
     requested_at_ns: int | None = None
     started_at_ns: int | None = None
     completed_at_ns: int | None = None
@@ -81,6 +83,7 @@ class _OperationState:
             count=self.count,
             errors=self.errors,
             skipped_busy=self.skipped_busy,
+            skipped_deadline=self.skipped_deadline,
             last_requested_at_monotonic_ns=self.requested_at_ns,
             last_write_started_at_monotonic_ns=self.started_at_ns,
             last_write_completed_at_monotonic_ns=self.completed_at_ns,
@@ -169,7 +172,7 @@ class CanTxScheduler:
         if not math.isfinite(write_timeout) or write_timeout <= 0:
             raise ValueError("encoder poll write timeout must be positive and finite")
         requested_at = self._monotonic_ns()
-        deadline = requested_at + int(write_timeout * 1_000_000_000)
+        deadline = time.monotonic() + write_timeout
         acquired = False
         started_at: int | None = None
         try:
@@ -180,13 +183,23 @@ class CanTxScheduler:
                     self._encoder_poll.last_error = "poll dropped: CAN TX port is busy"
                 return None
             started_at = self._monotonic_ns()
-            remaining = max(0.0, (deadline - started_at) / 1_000_000_000)
+            remaining = deadline - time.monotonic()
             if remaining <= 0:
-                raise TimeoutError("CAN TX scheduler exceeded the encoder poll write deadline")
-            ticket = self._encoder_feedback.request_poll(node_id, write_timeout=remaining)
+                self._record_deadline_skip("poll dropped: encoder poll deadline expired before scheduling")
+                return None
+            ticket = self._encoder_feedback.request_poll(
+                node_id,
+                write_timeout=remaining,
+                deadline_monotonic=deadline,
+            )
             if ticket is None:
-                with self._state_lock:
-                    self._encoder_poll.last_error = "poll skipped: a response is pending or the axis is backpressured"
+                if time.monotonic() >= deadline:
+                    self._record_deadline_skip("poll dropped: encoder poll deadline expired before write")
+                else:
+                    with self._state_lock:
+                        self._encoder_poll.last_error = (
+                            "poll skipped: a response is pending or the axis is backpressured"
+                        )
                 return None
             completed_at = self._monotonic_ns()
             with self._state_lock:
@@ -195,6 +208,9 @@ class CanTxScheduler:
             return ticket
         except Exception as error:
             completed_at = self._monotonic_ns()
+            if isinstance(error, TimeoutError) and time.monotonic() >= deadline:
+                self._record_deadline_skip(f"poll dropped: {error}")
+                return None
             with self._state_lock:
                 self._encoder_poll.errors += 1
                 self._record_write(
@@ -215,6 +231,11 @@ class CanTxScheduler:
                 position=self._position.snapshot(),
                 encoder_poll=self._encoder_poll.snapshot(),
             )
+
+    def _record_deadline_skip(self, message: str) -> None:
+        with self._state_lock:
+            self._encoder_poll.skipped_deadline += 1
+            self._encoder_poll.last_error = message
 
     @staticmethod
     def _record_write(state: _OperationState, requested_at: int, started_at: int, completed_at: int) -> None:

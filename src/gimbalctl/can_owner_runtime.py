@@ -207,11 +207,20 @@ class CanOwnerRuntime:
             tick_sequence = self._motion_tick_sequence
             captured: dict[str, dict[str, Any]] = {}
             for node_id in node_ids:
-                sample = self.latest_encoder_snapshot(node_id, now_monotonic=now)
+                encoder_sample = self.encoder_feedback.latest(node_id)
+                sample_time = (
+                    None if encoder_sample is None else encoder_sample.received_at_monotonic
+                )
+                tick_observed_at = now if sample_time is None else max(now, sample_time)
+                sample = (
+                    None
+                    if encoder_sample is None
+                    else self._sample_snapshot(encoder_sample, now_monotonic=tick_observed_at)
+                )
                 encoder_sequence = None if sample is None else sample["sequence"]
                 payload = {
                     "tick_sequence": tick_sequence,
-                    "tick_monotonic_seconds": now,
+                    "tick_monotonic_seconds": tick_observed_at,
                     "encoder_sample_sequence": encoder_sequence,
                     "encoder_raw_counts_0x35": (
                         None if sample is None else sample["raw_counts_0x35"]
@@ -222,7 +231,7 @@ class CanOwnerRuntime:
                     "encoder_sample_age_seconds": (
                         None if sample is None else sample["age_seconds"]
                     ),
-                    "encoder_sample_fresh_for_tick": (
+                    "encoder_sample_new_since_previous_tick": (
                         encoder_sequence is not None
                         and encoder_sequence != self._motion_tick_last_encoder_sequence[node_id]
                     ),
