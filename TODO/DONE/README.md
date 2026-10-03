@@ -5,3 +5,4 @@
 ## 2026-10-03
 
 - [00 — Git 工作樹與分支清理](00-worktree-and-branch-cleanup.md)：依計畫內清理紀錄完成主線整合與舊分支／工作樹處置。核對依據：清理計畫記載的命令、整合提交、驗證結果及無 remote 的限制；封存時 Git refs 僅有 `main`，沒有 tag 或 remote，當前列出的額外 worktree 是後續工作使用的 checkout。
+- [01 — 歷史研究資料重置](01-research-data-reset.md)：刪除 39 個已終止的歷史研究 session（3,504 個檔案），保留研究方法、進度紀錄及部署收據；以刪除後路徑檢查和部署資料 SHA-256 樹快照確認範圍與保留資料。
