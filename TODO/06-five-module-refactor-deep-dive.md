@@ -90,7 +90,7 @@ repository 同時有兩套不能混為一談的架構：split core/API 的 sourc
 
 ### 位置 runtime 與 Encoder/CAN 的實際邊界
 
-`motion_runtime.py` 本身不開 bus，但它的回授方法由 `gimbal_control_api.py::_motion_control_loop` 驅動。現在 position loop 先推 `step()` 並送 F5；路徑運動期間會避免同步 feedback 讀取卡住命令 tick；到終點等待階段才執行 0x31 Encoder 和 0x32 speed 讀回。另有較低頻的 speed readback；運動期間 API loop 也會從唯一 owner 的 RX ring 擷取已收到的 raw 0x35 Encoder telemetry，與每 tick 的位置 trace 一起記錄。故 runtime 的 `update_feedback`、`record_motion_encoder_readback` 和 trace sequence 目前依賴 API loop 的時序與資料來源，抽出後要定義 typed `PositionFeedbackSample`，不能讓回授物件反向呼叫 bus。raw 0x35 telemetry 沒有與 0x31 reference 對齊，不能當位置／settle feedback。
+`motion_runtime.py` 本身不開 bus，但它的回授方法由 `gimbal_control_api.py::_motion_control_loop` 驅動。現在 position loop 先推 `step()` 並送 F5；路徑運動期間會避免同步 feedback 讀取卡住命令 tick；到終點等待階段才執行 0x31 Encoder 和 0x32 speed 讀回。另有較低頻的 speed readback；運動期間 API loop 也會從唯一 owner 的 `EncoderFeedback.samples(...)` 讀取 per-axis EncoderFeedback sample ring 中已收到的 sequenced raw 0x35 Encoder telemetry，與每 tick 的位置 trace 一起記錄。故 runtime 的 `update_feedback`、`record_motion_encoder_readback` 和 trace sequence 目前依賴 API loop 的時序與資料來源，抽出後要定義 typed `PositionFeedbackSample`，不能讓回授物件反向呼叫 bus。raw 0x35 telemetry 沒有與 0x31 reference 對齊，不能當位置／settle feedback。
 
 `can_rx_dispatcher.py` 和 `encoder_feedback.py` 提供 polling／auto-return 與 latest-sample 年齡統計；commit `e45c69b`／`d6c9732` 已由既有 monolithic `ApiState.bus_session()` 的唯一 CAN owner 接入，並將 sequenced raw 0x35 樣本寫入 motion encoder telemetry trace，記錄 CAN receive time、程式觀察時間和 sample age。這些 raw 0x35 samples 與 0x31 零點座標沒有已知對齊關係，只能作 telemetry／角速度觀察，不作位置誤差、planner feedback 或 endpoint/settle 證據；0x31 仍負責位置修正與停穩確認。TODO/01 尚待 Lyra 實測 polling／auto-return rate、freshness、漏讀與 TX 時序影響。重構不得新增第二個 RX/Encoder owner，也不得把 raw telemetry 誤升格為閉迴路位置回授。
 
