@@ -60,7 +60,7 @@
 - [x] 保留速度模式分軸控制，加入全機耦合姿態表單與軟體參考座標標示。
 - [x] 將姿態面板控制邏輯拆到 ES module；靜態服務與 release allowlist 登記該資產。
 - [x] 前端只有在後端明確宣告 `t_ref_path_scaling: true` 時才允許送出位置路徑；request payload 有獨立測試。
-- [ ] 後端 API owner 落實並驗證 capability、T_ref 名義時間尺度及 planner 診斷回報契約；未完成前位置移動保持鎖定。Capability 不得被解讀成實機可達性證明。
+- [x] 後端 API owner 已落實 `GET /api/motion/position/path/status` capability 與 `POST /api/motion/position/path` T_ref 請求契約；以 captured-reference unwrapped Pan/Tilt 軟體座標計算名義路徑尺度，回報 requested duration、planner minimum、是否低於 minimum 及必要的位置更新數門檻。該時間是請求尺度，不會被 clamp 成 planner minimum，也不代表實機已達成或安全可達。實作與契約測試見 `src/gimbalctl/operator_motion_path.py`、`tests/test_motion_api.py`。
 - [ ] 依正式發布流程部署面板並讀回實際 runtime。此工作樹任務不執行部署。
 
-未完成以上後端契約與 runtime 發布驗證前，不把整份計畫移入 `TODO/DONE`，也不宣稱目標姿態控制已能在實機使用。
+尚未完成面板部署與實際 runtime 回讀前，不把整份計畫移入 `TODO/DONE`，也不宣稱目標姿態控制已在實機驗證。
