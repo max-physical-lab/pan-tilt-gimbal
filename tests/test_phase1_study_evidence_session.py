@@ -158,6 +158,24 @@ def test_noncompleted_or_unknown_outcome_seals_partial(tmp_path, outcome) -> Non
     assert outcome in str(result.manifest["reason"])
 
 
+def test_candidate_limit_outcome_with_capture_start_failure_seals_partial(tmp_path) -> None:
+    session = _session(tmp_path, lambda: None)
+
+    with pytest.raises(Phase1StudyEvidenceError, match="does not expose live Encoder feedback"):
+        session.start()
+    result = session.finish(session_outcome="candidate_limit_reached", cleanup_confirmed=True)
+
+    assert result.sealed is True
+    assert result.complete is False
+    assert result.manifest["state"] == "partial"
+    assert any("did not start" in reason for reason in result.reasons)
+    archive_dir = session.archive_directory
+    assert archive_dir is not None
+    close_events = [record for record in _read_jsonl(archive_dir / "events.jsonl") if record["name"] == "encoder_capture_closed"]
+    assert len(close_events) == 1
+    assert close_events[0]["data"]["session_outcome"] == "candidate_limit_reached"
+
+
 @pytest.mark.parametrize("inject_anchor", (False, True))
 def test_session_uses_one_anchor_for_archive_events_and_encoder_samples(
     tmp_path,

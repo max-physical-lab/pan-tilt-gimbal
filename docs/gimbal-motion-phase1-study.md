@@ -48,7 +48,23 @@ Repository 仍保留舊的 `/api/experiment/motion-duration-study` source-level 
 2. 後續候選每次將 `T_ref` 乘以 0.8，連同首個候選總數最多十個。每次仍依上一節相同的實測 endpoint、feedback 與跟隨條件判斷。
 3. 解析下限為每個 planner segment 至少五筆成功 F5 updates。由 `T_path = T_ref × L / π`、segment fraction `s_i` 和已選 rate `r` 得到 `T_ref_sample_floor(r) = π/L × max_i(5/(s_i × r))`。低於此下限不送命令，標為 `blocked_by_sample_resolution`；實際 segment 寫入不足則標為 `insufficient_command_samples`。兩者都不是機械運動失敗邊界。
 4. 遇到真實運動品質失敗時，可在最近通過與該失敗值間二分，最多四次，或直到差距不超過最近通過值的 10%。時序失敗、Encoder 不足、資料無效、安全停止失敗不得當成運動失敗上界，也不得繼續縮短。
-5. 把目前最快通過候選再連跑三次；三次都通過才能報 `fastest_reproducible_t_ref`。若到可測解析下限仍未遇到真實運動失敗，報 `fastest_within_tested_floor`，不宣稱找到物理極限。候選動作需包含返程，並遵守每組停止、settle 和保持力矩解除流程。
+5. 若真實運動品質失敗形成通過／失敗 bracket，先在 bracket 內做有界 refinement（最多四次或縮至最近通過值的 10% 內），再把選出的最快通過候選額外連跑三次。只有三次都通過時序、跟隨、終點和受控釋放，才報 `fastest_reproducible_t_ref`；有這種 bracket 時必須 refinement，不得改用其他搜尋終態。
+6. 若沒有真實運動失敗 bracket，只有在實際送出精確解析下限 `T_ref_sample_floor` 候選並通過時序與運動檢查後，才報 `fastest_within_tested_floor`。若依序用完十個下降候選，仍未測解析下限且沒有真實運動失敗 bracket，報 `candidate_limit_reached`；它表示預定搜尋名額用盡，不代表已測到解析下限或物理極限。若下一個乘 0.8 的候選會低於解析下限，且候選名額尚有剩，就以解析下限取代並實測；不能送低於下限的候選。`insufficient_command_samples`、回讀不足、資料無效或安全／時序故障不等同於運動失敗，也不能證明解析下限通過。
+7. 候選動作需包含返程，並遵守每組停止、settle 和保持力矩解除流程；不可在前一組尚未確認停止和釋放保持力矩時開始下一組。
+
+### 搜尋終態與 outcome 契約
+
+三種搜尋結果的優先順序取決於實際證據，而不是候選耗盡這個事件本身：
+
+本研究規劃的 completed outcome 包括 `fastest_reproducible_t_ref`、`fastest_within_tested_floor`、`candidate_limit_reached`、`no_qualified_update_rate`、`insufficient_feedback` 和 `insufficient_command_samples`。`invalid_data` 是 failed reason；取消、安全停止失敗等使用各自終態。此處只說明前三種 `T_ref` 搜尋 outcome 如何依證據判定。
+
+搜尋終態與證據封存狀態分開判定：即使搜尋符合 `candidate_limit_reached`，只有 Encoder capture 正常啟動並關閉、運動清理已確認、archive 計數和 SHA-256 驗證全部通過，session archive 才能標為 `complete`。缺少 capture、資料遺失或完整性檢查失敗時，仍須封存為 `partial`。
+
+1. **`fastest_reproducible_t_ref`**：觀察到真實運動品質失敗，形成最近通過值與失敗值的 bracket；先完成規定次數／精度內的 refinement，再對選出的最快通過值追加三次確認，全部通過才成立。任何真實運動失敗 bracket 都必須走這條 refinement 路徑，即使下降候選數已達上限。
+2. **`fastest_within_tested_floor`**：沒有更短的真實運動失敗 bracket，且精確 `T_ref_sample_floor` 候選已實際執行並通過時序及運動驗收。只算到下限、跳過下限、或在較長候選遇到 `insufficient_command_samples` 都不能使用此結果。
+3. **`candidate_limit_reached`**：十個下降候選（含 `T_ref_start`）都已用完，解析下限仍未實測，而且沒有真實運動失敗 bracket。它是有界研究的正常完成原因之一，不能表述成找到最快物理速度或已通過解析下限。
+
+時序故障、feedback 不足、資料無效、安全停止失敗和取消各自保留其終態，不能被視為真實運動失敗上界。`insufficient_command_samples` 保持自己的結果分類；它既不建立運動失敗 bracket，也不等於解析下限已測並通過。
 
 `T_ref` 的比較不以「規劃峰值剛好等於某數字」為目標。需同時報 planner time／peak、實際 TX、Encoder 運動覆蓋、tracking、首次到達、停穩和解除保持結果；缺少足夠回讀時只能報證據不足。
 
