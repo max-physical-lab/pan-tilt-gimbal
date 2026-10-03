@@ -1,0 +1,301 @@
+"""Operator-specific scaling from settled captured-reference poses to T_ref."""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from typing import Any, Literal, Protocol
+
+from .motion_runtime import (
+    POSITION_STOPPED_FEEDBACK_MAX_AGE_SECONDS,
+    SUPPORTED_POSITION_UPDATE_RATES_HZ,
+)
+from .pointing_geometry import (
+    PanTiltPointing,
+    pan_tilt_coordinate_path_length_radians,
+    path_duration_from_reference,
+)
+
+
+@dataclass(frozen=True, slots=True)
+class OperatorTRefPathScale:
+    """Pure result used by the API adapter before it acquires motion ownership."""
+
+    status: Literal["ready", "already_at_target", "blocked"]
+    path_length_radians: float | None
+    t_ref_seconds: float
+    requested_duration_seconds: float | None
+    reason: str | None = None
+
+    def diagnostics(
+        self,
+        *,
+        update_rate_hz: int,
+        planner_minimum_duration_seconds: float | None = None,
+    ) -> dict[str, Any]:
+        if self.status == "already_at_target":
+            planner_minimum = 0.0
+            below_minimum: bool | None = False
+        elif (
+            self.status != "ready"
+            or planner_minimum_duration_seconds is None
+        ):
+            planner_minimum = None
+            below_minimum = None
+        else:
+            planner_minimum = planner_minimum_duration_seconds
+            below_minimum = self.requested_duration_seconds < planner_minimum
+        return {
+            "metric": "pan_tilt_coordinate_path_length_radians",
+            "coordinate_model": "captured_reference_unwrapped_pan_tilt",
+            "path_length_radians": self.path_length_radians,
+            "t_ref_seconds": self.t_ref_seconds,
+            "requested_duration_seconds": self.requested_duration_seconds,
+            "planner_minimum_duration_seconds_from_configured_limits": planner_minimum,
+            "requested_duration_below_planner_minimum": below_minimum,
+            "update_rate_hz": update_rate_hz,
+            "duration_is_requested_scale_not_an_achieved_or_safe_time": True,
+        }
+
+
+class CoordinatedMotionRuntimePort(Protocol):
+    """Small runtime surface owned by the existing motion controller."""
+
+    def snapshot(self) -> dict[str, Any]: ...
+
+    def set_update_rate(self, update_rate_hz: int) -> dict[str, Any]: ...
+
+    def set_waypoints(
+        self,
+        destinations: Sequence[Mapping[int, float]],
+        *,
+        requested_duration_seconds: float | None = None,
+    ) -> dict[str, Any]: ...
+
+
+def plan_operator_t_ref_path(
+    motion_snapshot: Mapping[str, Any],
+    waypoints: Sequence[Mapping[int, float]],
+    *,
+    t_ref_seconds: float,
+) -> OperatorTRefPathScale:
+    """Derive a requested path duration from settled software coordinates.
+
+    This function does not change runtime or hardware state. Hardware safety,
+    control ownership, and update-rate selection stay in the API/control
+    adapter; the coordinated motion runtime remains responsible for validating
+    ranges and constructing the actual profile.
+    """
+
+    if (
+        isinstance(t_ref_seconds, bool)
+        or not isinstance(t_ref_seconds, (int, float))
+    ):
+        raise ValueError("t_ref_seconds must be a finite positive number")
+    try:
+        t_ref = float(t_ref_seconds)
+    except OverflowError as exc:
+        raise ValueError("t_ref_seconds must be a finite positive number") from exc
+    if not math.isfinite(t_ref) or t_ref <= 0.0:
+        raise ValueError("t_ref_seconds must be a finite positive number")
+
+    axes = motion_snapshot.get("axes")
+    if not isinstance(axes, Mapping):
+        return _blocked_scale(t_ref, "position-control axis state is unavailable")
+
+    start_coordinates: dict[int, float] = {}
+    for node_id in (1, 2):
+        axis_state = axes.get(str(node_id))
+        if not isinstance(axis_state, Mapping):
+            return _blocked_scale(t_ref, f"position reference for axis {node_id} is unavailable")
+        if axis_state.get("reference_captured") is not True:
+            return _blocked_scale(t_ref, f"capture a position reference for axis {node_id} first")
+        state = axis_state.get("state")
+        if state not in {"ready", "settled"}:
+            return _blocked_scale(t_ref, f"axis {node_id} is not idle and settled")
+        if state == "ready":
+            # Capturing 0x31 defines the software coordinate origin and is a
+            # synchronous fresh encoder read.
+            start_coordinates[node_id] = 0.0
+            continue
+
+        feedback_age = _finite_snapshot_number(axis_state.get("feedback_age_seconds"))
+        if (
+            feedback_age is None
+            or feedback_age > POSITION_STOPPED_FEEDBACK_MAX_AGE_SECONDS
+        ):
+            return _blocked_scale(
+                t_ref,
+                f"axis {node_id} settled encoder feedback is stale or unavailable",
+            )
+        position = _finite_snapshot_number(axis_state.get("planned_position_degrees"))
+        if position is None:
+            return _blocked_scale(
+                t_ref,
+                f"axis {node_id} settled software reference pose is unavailable",
+            )
+        start_coordinates[node_id] = position
+
+    try:
+        path_points = [
+            PanTiltPointing(start_coordinates[1], start_coordinates[2]),
+            *(
+                PanTiltPointing(waypoint[1], waypoint[2])
+                for waypoint in waypoints
+            ),
+        ]
+        path_length = pan_tilt_coordinate_path_length_radians(path_points)
+    except (KeyError, TypeError) as exc:
+        raise ValueError("waypoints must contain Pan and Tilt coordinates") from exc
+
+    motor_coordinates_change = any(
+        waypoint[node_id] != start_coordinates[node_id]
+        for waypoint in waypoints
+        for node_id in (1, 2)
+    )
+    if not motor_coordinates_change:
+        return OperatorTRefPathScale(
+            status="already_at_target",
+            path_length_radians=path_length,
+            t_ref_seconds=t_ref,
+            requested_duration_seconds=0.0,
+        )
+    if path_length == 0.0:
+        return _blocked_scale(
+            t_ref,
+            "unit_sphere_metric_cannot_parameterize_zero_length_coordinate_path",
+            path_length_radians=path_length,
+        )
+
+    duration = path_duration_from_reference(path_length, reference_time_seconds=t_ref)
+    return OperatorTRefPathScale(
+        status="ready",
+        path_length_radians=path_length,
+        t_ref_seconds=t_ref,
+        requested_duration_seconds=duration,
+    )
+
+
+def start_operator_t_ref_path(
+    runtime: CoordinatedMotionRuntimePort,
+    waypoints: Sequence[Mapping[int, float]],
+    *,
+    t_ref_seconds: float,
+    update_rate_hz: int,
+) -> dict[str, Any]:
+    """Apply a T_ref scale through the narrow coordinated-motion runtime port."""
+
+    if (
+        isinstance(update_rate_hz, bool)
+        or not isinstance(update_rate_hz, int)
+        or update_rate_hz not in SUPPORTED_POSITION_UPDATE_RATES_HZ
+    ):
+        raise ValueError("update_rate_hz is not supported by the position runtime")
+
+    motion = runtime.snapshot()
+    scale = plan_operator_t_ref_path(
+        motion,
+        waypoints,
+        t_ref_seconds=t_ref_seconds,
+    )
+    if scale.status == "blocked":
+        result: dict[str, Any] = {"status": "blocked", "reason": scale.reason}
+        if scale.path_length_radians is not None:
+            result["time_scaling"] = scale.diagnostics(update_rate_hz=update_rate_hz)
+        return result
+
+    if scale.status == "already_at_target":
+        try:
+            update_result = runtime.set_update_rate(update_rate_hz)
+        except ValueError as exc:
+            return {"status": "blocked", "reason": str(exc)}
+        path = {
+            "state": "already_at_target",
+            "duration_seconds": 0.0,
+            "waypoint_count": len(waypoints),
+            "time_scaling": scale.diagnostics(update_rate_hz=update_rate_hz),
+        }
+        return {
+            "status": "already_at_target",
+            "path": path,
+            "requested_update_rate_hz": update_result["requested_update_rate_hz"],
+        }
+
+    requested_duration = scale.requested_duration_seconds
+    if requested_duration is None:
+        raise RuntimeError("T_ref path scale omitted its requested duration")
+    previous_update_rate_hz = motion.get("requested_update_rate_hz")
+    try:
+        update_result = runtime.set_update_rate(update_rate_hz)
+    except ValueError as exc:
+        return {"status": "blocked", "reason": str(exc)}
+    try:
+        result = runtime.set_waypoints(
+            waypoints,
+            requested_duration_seconds=requested_duration,
+        )
+    except ValueError as exc:
+        if (
+            isinstance(previous_update_rate_hz, int)
+            and not isinstance(previous_update_rate_hz, bool)
+            and previous_update_rate_hz != update_rate_hz
+        ):
+            runtime.set_update_rate(previous_update_rate_hz)
+        if "fewer than 5 position updates per segment" in str(exc):
+            diagnostics = scale.diagnostics(update_rate_hz=update_rate_hz)
+            diagnostics["minimum_duration_for_five_position_updates_seconds"] = (
+                5.0 / update_rate_hz
+            )
+            return {
+                "status": "blocked",
+                "reason": str(exc),
+                "time_scaling": diagnostics,
+            }
+        raise
+
+    path = result.get("path")
+    if not isinstance(path, dict):
+        raise RuntimeError("coordinated planner did not return path diagnostics")
+    # The planner snapshot is a static plan summary. Mark the accepted API
+    # response as active so operator clients can immediately lock controls,
+    # before their next status poll observes the runtime state.
+    path["state"] = "running"
+    planner_minimum = path.get("minimum_duration_seconds_from_configured_limits")
+    if (
+        isinstance(planner_minimum, bool)
+        or not isinstance(planner_minimum, (int, float))
+        or not math.isfinite(float(planner_minimum))
+    ):
+        raise RuntimeError("coordinated planner omitted its configured-limit minimum")
+    path["time_scaling"] = scale.diagnostics(
+        update_rate_hz=update_rate_hz,
+        planner_minimum_duration_seconds=float(planner_minimum),
+    )
+    result["requested_update_rate_hz"] = update_result["requested_update_rate_hz"]
+    return result
+
+
+def _blocked_scale(
+    t_ref_seconds: float,
+    reason: str,
+    *,
+    path_length_radians: float | None = None,
+) -> OperatorTRefPathScale:
+    return OperatorTRefPathScale(
+        status="blocked",
+        path_length_radians=path_length_radians,
+        t_ref_seconds=t_ref_seconds,
+        requested_duration_seconds=None,
+        reason=reason,
+    )
+
+
+def _finite_snapshot_number(value: object) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        number = float(value)
+    except OverflowError:
+        return None
+    return number if math.isfinite(number) else None

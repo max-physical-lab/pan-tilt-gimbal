@@ -64,6 +64,7 @@ from gimbalctl.motion_runtime import (  # noqa: E402
     POSITION_KEEPALIVE_SECONDS,
     PlannedMotionRuntime,
 )
+from gimbalctl.operator_motion_path import start_operator_t_ref_path  # noqa: E402
 from gimbalctl.release_identity import runtime_release_identity  # noqa: E402
 
 
@@ -80,6 +81,8 @@ CONTROL_RUNTIME_ARTIFACT_PATHS = (
     ROOT / "src" / "gimbalctl" / "gpio.py",
     ROOT / "src" / "gimbalctl" / "motion.py",
     ROOT / "src" / "gimbalctl" / "motion_runtime.py",
+    ROOT / "src" / "gimbalctl" / "operator_motion_path.py",
+    ROOT / "src" / "gimbalctl" / "pointing_geometry.py",
     ROOT / "src" / "gimbalctl" / "motion_speed_ladder_runtime.py",
     ROOT / "src" / "gimbalctl" / "motion_duration_study_runtime.py",
     ROOT / "src" / "gimbalctl" / "release_identity.py",
@@ -493,6 +496,7 @@ class ApiState:
         self._speed_generation_lock = threading.Lock()
         self._control_priority = threading.Event()
         self.motion_runtime = PlannedMotionRuntime()
+        self._t_ref_path_diagnostics: dict[str, Any] | None = None
         self._position_speed_feedback_at = {node_id: 0.0 for node_id in AXES}
         self._last_position_speed_feedback_axis: int | None = None
         self._speed_lease_until = {node_id: 0.0 for node_id in AXES}
@@ -1435,6 +1439,7 @@ class ApiState:
                 waypoints,
                 requested_duration_seconds=requested_duration_seconds,
             )
+            self._t_ref_path_diagnostics = None
             for node_id in AXES:
                 self._claim_speed(node_id)
                 self._set_speed_lease(node_id, 0)
@@ -1442,6 +1447,64 @@ class ApiState:
             "planned_waypoint_path_accepted",
             source="operator_panel",
             reason="coordinated_jerk_limited_path_accepted",
+            details=result.get("path", {}),
+        )
+        self.request_status_refresh()
+        return result
+
+    def set_planned_t_ref_path(
+        self,
+        waypoints: list[dict[int, float]],
+        *,
+        t_ref_seconds: float,
+        update_rate_hz: int,
+    ) -> dict[str, Any]:
+        """Scale one coupled operator path from its captured-reference coordinates."""
+
+        with self._motor_command_gate:
+            with self._experiment_lock:
+                if self._experiment_session_id is not None:
+                    return {
+                        "status": "blocked",
+                        "reason": "a CAN experiment owns the control channel",
+                    }
+            if not self.motor_power.read().logical_on:
+                return {"status": "blocked", "reason": "motor_power_gpio17_is_off"}
+            with self._speed_generation_lock:
+                can_enabled = dict(self._can_enabled_cache)
+            if any(can_enabled.get(node_id) is not True for node_id in AXES):
+                return {
+                    "status": "blocked",
+                    "reason": "CAN enable must be confirmed for both axes",
+                }
+            result = start_operator_t_ref_path(
+                self.motion_runtime,
+                waypoints,
+                t_ref_seconds=t_ref_seconds,
+                update_rate_hz=update_rate_hz,
+            )
+            if result.get("status") == "blocked":
+                return result
+            path = result.get("path")
+            if isinstance(path, dict):
+                self._t_ref_path_diagnostics = dict(path)
+            if result.get("status") == "already_at_target":
+                self._record_event(
+                    "planned_waypoint_path_already_at_target",
+                    source="operator_panel",
+                    reason="t_ref_scaled_coupled_path_has_no_motor_coordinate_motion",
+                    details=path if isinstance(path, dict) else {},
+                )
+                self.request_status_refresh()
+                return result
+            for node_id in AXES:
+                self._claim_speed(node_id)
+                self._set_speed_lease(node_id, 0)
+
+        self._record_event(
+            "planned_waypoint_path_accepted",
+            source="operator_panel",
+            reason="captured_reference_t_ref_scaled_path_accepted",
             details=result.get("path", {}),
         )
         self.request_status_refresh()
@@ -4174,6 +4237,18 @@ def _parse_motion_waypoints(raw_waypoints: object) -> list[dict[int, float]]:
     return waypoints
 
 
+def _parse_t_ref_seconds(raw_value: object) -> float:
+    if isinstance(raw_value, bool) or not isinstance(raw_value, (int, float)):
+        raise ValueError("t_ref_seconds must be a finite positive number")
+    try:
+        value = float(raw_value)
+    except OverflowError as exc:
+        raise ValueError("t_ref_seconds must be a finite positive number") from exc
+    if not math.isfinite(value) or value <= 0.0:
+        raise ValueError("t_ref_seconds must be a finite positive number")
+    return value
+
+
 def _camera_service_state() -> str:
     try:
         result = subprocess.run(
@@ -4639,9 +4714,30 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if path == "/api/motion/position/path/status":
                 motion = self.state.motion_runtime.snapshot()
+                coordinated_path = motion["coordinated_path"]
+                time_scaling_path = getattr(
+                    self.state,
+                    "_t_ref_path_diagnostics",
+                    None,
+                )
+                if (
+                    isinstance(time_scaling_path, dict)
+                    and time_scaling_path.get("state") == "already_at_target"
+                ):
+                    coordinated_path = dict(time_scaling_path)
+                elif isinstance(coordinated_path, dict) and isinstance(time_scaling_path, dict):
+                    coordinated_path = dict(coordinated_path)
+                    coordinated_path["time_scaling"] = dict(
+                        time_scaling_path.get("time_scaling", {})
+                    )
                 self._json(
                     HTTPStatus.OK,
-                    {"status": "ok", "path": motion["coordinated_path"], "motion": motion},
+                    {
+                        "status": "ok",
+                        "capabilities": {"t_ref_path_scaling": True},
+                        "path": coordinated_path,
+                        "motion": motion,
+                    },
                 )
                 return
             if path == "/api/events":
@@ -4873,23 +4969,24 @@ class Handler(BaseHTTPRequestHandler):
                 action_name = payload.get("action")
                 if action_name == "start":
                     waypoints = _parse_motion_waypoints(payload.get("waypoints"))
-                    raw_duration = payload.get("requested_duration_seconds")
-                    if raw_duration is not None and (
-                        isinstance(raw_duration, bool)
-                        or not isinstance(raw_duration, (int, float))
-                    ):
-                        raise ValueError("requested_duration_seconds must be a number")
-                    experiment_session_id = payload.get("experiment_session_id")
-                    if experiment_session_id is not None and not isinstance(experiment_session_id, str):
-                        raise ValueError("experiment_session_id must be a string")
+                    if "requested_duration_seconds" in payload:
+                        raise ValueError(
+                            "requested_duration_seconds is research-only; use t_ref_seconds"
+                        )
+                    if "experiment_session_id" in payload:
+                        raise ValueError(
+                            "experiment_session_id is not accepted by the operator path API"
+                        )
+                    t_ref_seconds = _parse_t_ref_seconds(payload.get("t_ref_seconds"))
+                    update_rate_hz = payload.get("update_rate_hz")
+                    if isinstance(update_rate_hz, bool) or not isinstance(update_rate_hz, int):
+                        raise ValueError("update_rate_hz must be an integer")
 
                     def command() -> dict[str, Any]:
-                        return self.state.set_planned_waypoints(
+                        return self.state.set_planned_t_ref_path(
                             waypoints,
-                            experiment_session_id=experiment_session_id,
-                            requested_duration_seconds=(
-                                None if raw_duration is None else float(raw_duration)
-                            ),
+                            t_ref_seconds=t_ref_seconds,
+                            update_rate_hz=update_rate_hz,
                         )
 
                 elif action_name == "cancel":

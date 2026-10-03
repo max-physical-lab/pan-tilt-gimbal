@@ -3,6 +3,7 @@ from __future__ import annotations
 import threading
 import sys
 import json
+import math
 from contextlib import nullcontext
 from types import SimpleNamespace
 from pathlib import Path
@@ -25,6 +26,10 @@ from gimbal_control_api import (
     _parse_motion_waypoints,
 )
 from gimbalctl.motion_runtime import PlannedMotionRuntime
+from gimbalctl.pointing_geometry import (
+    PanTiltPointing,
+    pan_tilt_coordinate_path_length_radians,
+)
 
 
 def test_motion_waypoint_payload_requires_finite_pan_and_tilt_pairs() -> None:
@@ -58,6 +63,7 @@ def bare_api() -> ApiState:
     api._speed_generation_lock = threading.Lock()
     api._can_enabled_cache = {1: True, 2: True}
     api.motion_runtime = PlannedMotionRuntime()
+    api._t_ref_path_diagnostics = None
     api.motor_power = SimpleNamespace(read=lambda: SimpleNamespace(logical_on=True))
     api.speed_claims = []
     api.speed_leases = []
@@ -380,6 +386,363 @@ def test_api_selects_update_rate_without_changing_f6_speed_path() -> None:
     assert result["status"] == "ok"
     assert result["requested_update_rate_hz"] == 200
     assert result["applies_to"] == "planned-position F5 update loop only"
+
+
+def _capture_both_position_references(api: ApiState) -> None:
+    for node_id in (1, 2):
+        api.motion_runtime.capture_reference(
+            node_id,
+            coordinate_counts=0,
+            speed_rpm=0,
+            minimum_angle_deg=-60 if node_id == 1 else None,
+            maximum_angle_deg=60 if node_id == 1 else None,
+            now=0.0,
+        )
+
+
+def test_operator_t_ref_path_is_one_coupled_request_and_reports_scale_diagnostics() -> None:
+    api = bare_api()
+    _capture_both_position_references(api)
+    original_set_waypoints = api.motion_runtime.set_waypoints
+    calls: list[tuple[list[dict[int, float]], float | None]] = []
+
+    def record_set_waypoints(destinations, *, requested_duration_seconds=None, now=None):
+        calls.append((destinations, requested_duration_seconds))
+        return original_set_waypoints(
+            destinations,
+            requested_duration_seconds=requested_duration_seconds,
+            now=now,
+        )
+
+    api.motion_runtime.set_waypoints = record_set_waypoints
+    server, thread, base_url = _serve_api(api)
+    try:
+        request = Request(
+            f"{base_url}/api/motion/position/path",
+            data=json.dumps(
+                {
+                    "action": "start",
+                    "waypoints": [{"pan_degrees": 10, "tilt_degrees": 20}],
+                    "t_ref_seconds": 0.2,
+                    "update_rate_hz": 500,
+                }
+            ).encode(),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urlopen(request, timeout=2) as response:
+            result = json.load(response)
+            assert response.status == 200
+
+        expected_length = pan_tilt_coordinate_path_length_radians(
+            (PanTiltPointing(0, 0), PanTiltPointing(10, 20))
+        )
+        expected_duration = 0.2 * expected_length / math.pi
+        assert len(calls) == 1
+        assert calls[0][0] == [{1: 10.0, 2: 20.0}]
+        assert calls[0][1] == pytest.approx(expected_duration)
+        assert api.motion_runtime.snapshot()["requested_update_rate_hz"] == 500
+        assert api.speed_claims == [1, 2]
+        assert api.motion_runtime.has_active_motion()
+        assert result["path"]["state"] == "running"
+        assert result["path"]["time_scaling"]["requested_duration_seconds"] == pytest.approx(
+            expected_duration
+        )
+        assert result["path"]["time_scaling"]["planner_minimum_duration_seconds_from_configured_limits"] == pytest.approx(
+            result["path"]["minimum_duration_seconds_from_configured_limits"]
+        )
+        assert result["path"]["time_scaling"]["requested_duration_below_planner_minimum"] is True
+
+        with urlopen(f"{base_url}/api/motion/position/path/status", timeout=2) as response:
+            status = json.load(response)
+        assert status["capabilities"]["t_ref_path_scaling"] is True
+        assert status["path"]["time_scaling"]["metric"] == "pan_tilt_coordinate_path_length_radians"
+        assert status["path"]["time_scaling"]["duration_is_requested_scale_not_an_achieved_or_safe_time"] is True
+    finally:
+        server.shutdown()
+        thread.join(timeout=2)
+        server.server_close()
+
+
+@pytest.mark.parametrize(
+    ("overrides", "message"),
+    [
+        ({}, "t_ref_seconds"),
+        ({"t_ref_seconds": 0}, "t_ref_seconds"),
+        ({"t_ref_seconds": True}, "t_ref_seconds"),
+        ({"t_ref_seconds": 1, "update_rate_hz": 501}, "update_rate_hz"),
+        ({"t_ref_seconds": 1, "update_rate_hz": True}, "update_rate_hz"),
+        (
+            {
+                "t_ref_seconds": 1,
+                "update_rate_hz": 500,
+                "requested_duration_seconds": 1,
+            },
+            "research-only",
+        ),
+    ],
+)
+def test_operator_path_endpoint_rejects_invalid_scale_rate_and_research_duration(
+    overrides: dict[str, object],
+    message: str,
+) -> None:
+    api = bare_api()
+    _capture_both_position_references(api)
+    server, thread, base_url = _serve_api(api)
+    try:
+        payload = {
+            "action": "start",
+            "waypoints": [{"pan_degrees": 5, "tilt_degrees": 5}],
+            "update_rate_hz": 500,
+            **overrides,
+        }
+        request = Request(
+            f"{base_url}/api/motion/position/path",
+            data=json.dumps(payload).encode(),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with pytest.raises(HTTPError) as error:
+            urlopen(request, timeout=2)
+        assert error.value.code == 400
+        assert message in json.loads(error.value.read())["message"]
+        assert not api.motion_runtime.has_active_motion()
+    finally:
+        server.shutdown()
+        thread.join(timeout=2)
+        server.server_close()
+
+
+def test_operator_path_is_blocked_during_experiment_without_moving_axes() -> None:
+    api = bare_api()
+    _capture_both_position_references(api)
+    api._experiment_session_id = "research-session"
+    server, thread, base_url = _serve_api(api)
+    try:
+        request = Request(
+            f"{base_url}/api/motion/position/path",
+            data=json.dumps(
+                {
+                    "action": "start",
+                    "waypoints": [{"pan_degrees": 5, "tilt_degrees": 5}],
+                    "t_ref_seconds": 1,
+                    "update_rate_hz": 500,
+                }
+            ).encode(),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with pytest.raises(HTTPError) as error:
+            urlopen(request, timeout=2)
+        assert error.value.code == 409
+        assert "experiment owns" in json.loads(error.value.read())["message"]
+        assert not api.motion_runtime.has_active_motion()
+        assert api.speed_claims == []
+    finally:
+        server.shutdown()
+        thread.join(timeout=2)
+        server.server_close()
+
+
+def test_operator_t_ref_path_handles_no_motion_without_zero_duration_planner() -> None:
+    api = bare_api()
+    _capture_both_position_references(api)
+
+    result = api.set_planned_t_ref_path(
+        [{1: 0.0, 2: 0.0}],
+        t_ref_seconds=1.0,
+        update_rate_hz=200,
+    )
+
+    assert result["status"] == "already_at_target"
+    assert result["path"]["duration_seconds"] == 0.0
+    assert result["path"]["time_scaling"]["path_length_radians"] == 0.0
+    assert not api.motion_runtime.has_active_motion()
+    assert api.motion_runtime.snapshot()["requested_update_rate_hz"] == 200
+    assert api.speed_claims == []
+
+    server, thread, base_url = _serve_api(api)
+    try:
+        with urlopen(f"{base_url}/api/motion/position/path/status", timeout=2) as response:
+            status = json.load(response)
+        assert status["capabilities"]["t_ref_path_scaling"] is True
+        assert status["path"]["state"] == "already_at_target"
+    finally:
+        server.shutdown()
+        thread.join(timeout=2)
+        server.server_close()
+
+
+def test_operator_t_ref_path_rejects_zero_sphere_length_motor_motion_without_fallback() -> None:
+    api = bare_api()
+
+    class PoleRuntime:
+        def __init__(self) -> None:
+            self.waypoint_calls = 0
+
+        @staticmethod
+        def snapshot() -> dict[str, object]:
+            return {
+                "requested_update_rate_hz": 100,
+                "axes": {
+                    "1": {
+                        "reference_captured": True,
+                        "state": "ready",
+                        "position_range_degrees": {"minimum": -1000, "maximum": 1000},
+                    },
+                    "2": {
+                        "reference_captured": True,
+                        "state": "settled",
+                        "planned_position_degrees": 90.0,
+                        "feedback_age_seconds": 0.1,
+                        "position_range_degrees": {"minimum": -360, "maximum": 360},
+                    },
+                },
+            }
+
+        def set_update_rate(self, rate: int) -> dict[str, int]:
+            return {"requested_update_rate_hz": rate}
+
+        def set_waypoints(self, *args, **kwargs) -> None:
+            self.waypoint_calls += 1
+            raise AssertionError("degenerate spherical paths must never reach the planner")
+
+    runtime = PoleRuntime()
+    api.motion_runtime = runtime
+
+    result = api.set_planned_t_ref_path(
+        [{1: 360.0, 2: 90.0}],
+        t_ref_seconds=1.0,
+        update_rate_hz=500,
+    )
+
+    assert result["status"] == "blocked"
+    assert result["reason"] == "unit_sphere_metric_cannot_parameterize_zero_length_coordinate_path"
+    assert result["time_scaling"]["path_length_radians"] == 0.0
+    assert runtime.waypoint_calls == 0
+
+
+def test_operator_t_ref_duration_preserves_tilt_winding() -> None:
+    api = bare_api()
+    _capture_both_position_references(api)
+
+    result = api.set_planned_t_ref_path(
+        [{1: 0.0, 2: 360.0}],
+        t_ref_seconds=0.5,
+        update_rate_hz=500,
+    )
+
+    assert result["status"] == "accepted"
+    scaling = result["path"]["time_scaling"]
+    assert scaling["path_length_radians"] == pytest.approx(2.0 * math.pi)
+    assert scaling["requested_duration_seconds"] == pytest.approx(1.0)
+    assert result["path"]["waypoints"] == [{1: 0.0, 2: 360.0}]
+
+
+def test_operator_t_ref_uses_fresh_settled_software_pose_as_path_origin() -> None:
+    api = bare_api()
+
+    class SettledRuntime:
+        calls: list[tuple[list[dict[int, float]], float | None]] = []
+
+        @staticmethod
+        def snapshot() -> dict[str, object]:
+            return {
+                "requested_update_rate_hz": 100,
+                "axes": {
+                    "1": {
+                        "reference_captured": True,
+                        "state": "settled",
+                        "planned_position_degrees": 40.0,
+                        "feedback_age_seconds": 0.1,
+                    },
+                    "2": {
+                        "reference_captured": True,
+                        "state": "settled",
+                        "planned_position_degrees": 30.0,
+                        "feedback_age_seconds": 0.2,
+                    },
+                },
+            }
+
+        @staticmethod
+        def set_update_rate(rate: int) -> dict[str, int]:
+            return {"requested_update_rate_hz": rate}
+
+        def set_waypoints(
+            self,
+            destinations: list[dict[int, float]],
+            *,
+            requested_duration_seconds: float,
+        ) -> dict[str, object]:
+            self.calls.append((destinations, requested_duration_seconds))
+            return {
+                "status": "accepted",
+                "path": {"minimum_duration_seconds_from_configured_limits": 3.0},
+                "motion": {},
+            }
+
+    runtime = SettledRuntime()
+    api.motion_runtime = runtime
+
+    result = api.set_planned_t_ref_path(
+        [{1: 50.0, 2: 40.0}],
+        t_ref_seconds=2.0,
+        update_rate_hz=500,
+    )
+
+    expected_length = pan_tilt_coordinate_path_length_radians(
+        (PanTiltPointing(40.0, 30.0), PanTiltPointing(50.0, 40.0))
+    )
+    assert len(runtime.calls) == 1
+    assert runtime.calls[0][0] == [{1: 50.0, 2: 40.0}]
+    assert runtime.calls[0][1] == pytest.approx(2.0 * expected_length / math.pi)
+    assert result["path"]["time_scaling"]["requested_duration_below_planner_minimum"] is True
+
+
+def test_operator_t_ref_path_rejects_stale_settled_encoder_feedback() -> None:
+    api = bare_api()
+
+    class StaleRuntime:
+        update_rate_calls = 0
+        waypoint_calls = 0
+
+        @staticmethod
+        def snapshot() -> dict[str, object]:
+            return {
+                "requested_update_rate_hz": 100,
+                "axes": {
+                    "1": {
+                        "reference_captured": True,
+                        "state": "settled",
+                        "planned_position_degrees": 10.0,
+                        "feedback_age_seconds": 2.0,
+                    },
+                    "2": {"reference_captured": True, "state": "ready"},
+                },
+            }
+
+        def set_update_rate(self, rate: int) -> dict[str, int]:
+            self.update_rate_calls += 1
+            return {"requested_update_rate_hz": rate}
+
+        def set_waypoints(self, *args, **kwargs) -> None:
+            self.waypoint_calls += 1
+            raise AssertionError("stale feedback must block before path planning")
+
+    runtime = StaleRuntime()
+    api.motion_runtime = runtime
+
+    result = api.set_planned_t_ref_path(
+        [{1: 11.0, 2: 1.0}],
+        t_ref_seconds=1.0,
+        update_rate_hz=500,
+    )
+
+    assert result["status"] == "blocked"
+    assert "encoder feedback is stale" in result["reason"]
+    assert runtime.update_rate_calls == 0
+    assert runtime.waypoint_calls == 0
 
 
 @pytest.mark.parametrize(

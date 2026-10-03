@@ -113,7 +113,8 @@ IMU 本身不會讓雲台變順。目前 LSM6DS3 固定在 Pan 平台，會跟�
 - F5 速度欄位與 `0x32` 速度讀回以整數馬達 RPM 表示。速度階梯現在使用 1.0 命令比例，避免原 0.97 比例加上向下取整，讓 30°/s 在 Pan 只得到 29°/s、Tilt 只得到 28.5°/s 的人為上限。每組都記錄規劃 cap、F5 RPM 欄位及 `0x32` 讀回；實測峰值要落在 cap ±1°/s 才算達標，30°/s 因此明確要求 29–31°/s。讀回超過 cap+1°/s 會受控停止；峰值未達 cap−1°/s 會記錄結果並繼續後續安全組別。
 - 每級速度 cap 同時是該級的即時上限：安全包絡使用「當級 cap + 1°/s 讀回容差」，不可借用更高速級的全輪上限。15°/s Tilt 若讀到 16.5°/s，超出 16°/s 邊界，必須停止且不進下一級。舊版曾將此結果記為失敗、但仍因 31°/s 全輪安全上限而續跑；此行為已修正。
 - 位置迴圈保留 100 Hz 預設，閒置時可選 100／200／500 Hz；它量測每軸 F5 寫入間隔、F5 CAN 寫入耗時、排程 tick、忙碌 tick、missed deadline，另以 10 Hz 的 `0x32` 讀回紀錄驅動器速度。200／500 Hz 是可選的排程目標，尚無本分支實機結果。
-- `POST /api/motion/position/path` 可開始最多 64 點的雙軸路徑或要求同步平滑停止；`GET /api/motion/position/path/status` 取得規劃與進度；`POST /api/motion/position/update-rate` 設閒置更新率；`GET /api/motion/position/speed-trace?axis=1|2` 讀回 `0x32` 速度樣本。面板沿用同一 API，F6 單軸操作保持原樣。
+- `POST /api/motion/position/path` 的 operator start request 為 `{action:"start", waypoints:[{pan_degrees, tilt_degrees}], t_ref_seconds, update_rate_hz}`；服務以兩軸 settled software reference pose 和 unwrapped 目標座標計算單位球座標路徑長 `L`，按 `T_ref × L / π` 將時間尺度交給既有協調 planner。response/status 的 `time_scaling` 診斷包含 `L`、requested duration、planner configured-limit minimum 及兩者比較；requested duration 不是安全時間，也不是實機到位時間。一般 operator request 不接受 `requested_duration_seconds`，該欄位仍限既有研究 owner 內部使用。
+- 完全相同的 motor coordinates 回傳 `already_at_target`，不建立零時長 planner；若單位球路徑長為零但 motor coordinates 變動（例如球極純 Pan 旋轉），回傳明確 blocked 原因，不套用替代尺度。`GET /api/motion/position/path/status` 回傳 `capabilities.t_ref_path_scaling`，並附規劃與進度；`POST` 的 `action:"cancel"` 保留既有 payload。`POST /api/motion/position/update-rate` 設閒置更新率；`GET /api/motion/position/speed-trace?axis=1|2` 讀回 `0x32` 速度樣本。F6 單軸操作保持原樣。
 - 更新率與速度上限分開控制。變更 100／200／500 Hz 不會改變 Pan／Tilt 的速度 cap；提高速度 cap 也不會自動提高命令更新率。
 - `tools/gimbal_position_experiment_report.py` 會先驗證 `SHA256SUMS-FINAL`，再從位置 trace、segment 與 IMU JSONL 重算摘要。它唯讀來源目錄；校驗失敗時不輸出報告。
 

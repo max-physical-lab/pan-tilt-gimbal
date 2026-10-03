@@ -14,6 +14,14 @@
 - 舊速度 cap 階梯：`motion_speed_ladder_runtime.py` 停止新增功能；後端 route/facade、舊測試和 legacy artifact 相容性在確認資料清理與新 API 後分階段移除，不將原功能搬成另一個巨大 runtime。
 - API、面板及研究報表只依賴公開的 use-case/schema；不將 path geometry 或統計演算法複製到 `tools/gimbal_control_api.py`、面板 JS 或研究 orchestrator。
 
+## 目前程式進度（未部署、未做實機驗證）
+
+- `src/gimbalctl/pointing_geometry.py` 已提供並測試保留 Pan/Tilt winding 的座標路徑長度，以及 `T_ref × L / π` 換算。
+- operator 路徑 API 已採用 `t_ref_seconds` 和 `update_rate_hz`；起點取自兩軸已擷取參考後的 settled software pose，兩軸以一次耦合規劃請求送出。
+- API status 只在上述 request contract 可用時宣告 `capabilities.t_ref_path_scaling: true`。回應會列出路徑長度、推導的 requested duration、planner configured-limit minimum，以及 requested duration 是否低於該 minimum；這些數值描述規劃輸入與計算，不代表安全時間或實機已達成時間。
+- operator request 不接受 `requested_duration_seconds`；既有研究內部的 duration 欄位仍由研究 owner 限制。相同起終點不建立零時長 planner；單位球長度為零但馬達座標改變時明確回報 scale 不受支援，不改用其他尺度。
+- 尚未完成規劃器／runtime 職責拆分、Lyra 發布和實機 Phase 1 研究；本段只記錄 repository 程式能力。
+
 ## `T_ref` 定義
 
 - 姿態目標為 Pan/Tilt 共同形成的相機指向；路徑幾何先投影到單位球上的視線路徑，長度為 `L` 弧度。
@@ -25,7 +33,7 @@
 
 ## 規劃器工作包
 
-1. 新增可獨立測試的球面姿態距離函式；驗證同 Tilt 純 Pan、純 Tilt、斜向路徑、零距離、跨 Pan wrap 的距離與座標語義。
+1. **幾何與 API 垂直切片已完成程式實作**：幾何單元測試涵蓋同 Tilt 純 Pan、純 Tilt、斜向路徑、零距離、跨 Pan wrap 和 Tilt 多圈；operator API 以 captured-reference unwrapped Pan/Tilt 座標計算 `L`，並測試 `T_ref`、更新率、zero cases 和 planner minimum diagnostics。尚須完成下列 planner/runtime、發布及實機工作。
 2. 將姿態目標、路徑長度、`T_ref` 映射到現有 jerk-limited 參考曲線；沿用成熟路徑核心，不另造最小加速度標準差演算法。
 3. 起點與終點停穩；多 waypoint 中間點連續經過，不預設逐點煞停。對各軸反向、Pan wrap 和 Tilt 多圈定義清楚的路徑選擇規則。
 4. 將雙軸 setpoint 按同一時間尺度協調，保持視線路徑幾何；分別記錄各軸的參考角度、規劃速度、F5 目標座標與 Encoder 實際位置。

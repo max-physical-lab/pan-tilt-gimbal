@@ -27,7 +27,7 @@ Lyra / Raspberry Pi
 
 `src/gimbalctl/` 放 CAN、GPIO、運動規劃和研究流程；`tools/` 放 API、診斷與實驗工具；`web/` 放面板；`deploy/` 放發布工具；`docs/servo42d/` 放 SERVO42D 參考；`cad/` 放機構與齒輪產生器。
 
-Phase 1 姿態到位研究流程見 [`docs/gimbal-motion-phase1-study.md`](docs/gimbal-motion-phase1-study.md)：固定路徑先比較更新率，再固定更新率縮短路徑時間。本階段不分析聲音、IMU 或震動，也沒有研究面板 UI。
+Phase 1 姿態到位研究流程見 [`docs/gimbal-motion-phase1-study.md`](docs/gimbal-motion-phase1-study.md)：固定路徑先比較更新率，再固定更新率縮短 `T_ref`。目前 repository 的 operator path API 已提供 `T_ref` 換算與更新率 request contract；這只代表程式實作，不代表已發布或實機驗證。本階段不分析聲音、IMU 或震動，研究流程不增加面板入口。
 
 ## Repo 導覽
 

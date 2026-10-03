@@ -305,6 +305,8 @@ def make_control_runtime_git(*, dirty: set[str] | None = None) -> tuple[FakeGit,
     files[release.CONTROL_RUNTIME_ENGINE] = ("100644", engine)
     changed = (
         "src/gimbalctl/axis_calibration.py",
+        "src/gimbalctl/operator_motion_path.py",
+        "src/gimbalctl/pointing_geometry.py",
         "src/gimbalctl/motion_runtime.py",
         "tools/gimbal_control_api.py",
         release.CONTROL_RUNTIME_DEPLOYER,
@@ -449,6 +451,8 @@ def test_control_runtime_manifest_pins_exact_monolithic_artifacts_and_service(
     assert set(component["changed_paths"]) == {
         "src/gimbalctl/axis_calibration.py",
         "src/gimbalctl/motion_runtime.py",
+        "src/gimbalctl/operator_motion_path.py",
+        "src/gimbalctl/pointing_geometry.py",
         "tools/gimbal_control_api.py",
     }
 
