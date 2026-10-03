@@ -183,9 +183,6 @@ def _read_groups(root: Path) -> tuple[list[dict[str, Any]], str | None]:
                 raise ValueError("groups.jsonl contains a non-object JSON value")
             rows.append(item)
 
-    groups_dir = _inside(root, "groups")
-    if not groups_dir.is_dir():
-        return rows, "groups.jsonl" if jsonl_path.is_file() else None
     known_by_id: dict[str, dict[str, Any]] = {}
     for row in rows:
         group_id = row.get("group_id")
@@ -196,6 +193,10 @@ def _read_groups(root: Path) -> tuple[list[dict[str, Any]], str | None]:
                 raise ValueError(f"groups.jsonl contains conflicting records for group_id {group_id!r}")
             raise ValueError(f"groups.jsonl contains duplicate records for group_id {group_id!r}")
         known_by_id[group_id] = row
+
+    groups_dir = _inside(root, "groups")
+    if not groups_dir.is_dir():
+        return rows, "groups.jsonl" if jsonl_path.is_file() else None
     recovered = 0
     for result_path in sorted(groups_dir.glob("*/result.json")):
         result_path = _inside(root, result_path.relative_to(root).as_posix())

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import shutil
 from pathlib import Path
 
 import pytest
@@ -281,6 +282,30 @@ def test_conflicting_result_and_group_log_records_are_rejected(tmp_path: Path) -
     _reseal(tmp_path)
 
     with pytest.raises(ValueError, match="conflict for group_id"):
+        build_report(tmp_path)
+
+
+@pytest.mark.parametrize(
+    ("duplicate_kind", "expected_error"),
+    [
+        ("duplicate", "duplicate records for group_id"),
+        ("conflict", "conflicting records for group_id"),
+    ],
+)
+def test_group_log_duplicate_ids_are_rejected_without_groups_directory(
+    tmp_path: Path, duplicate_kind: str, expected_error: str
+) -> None:
+    _archive(tmp_path)
+    groups_file = tmp_path / "groups.jsonl"
+    group = json.loads(groups_file.read_text(encoding="utf-8").splitlines()[0])
+    second = dict(group)
+    if duplicate_kind == "conflict":
+        second["accepted"] = not group["accepted"]
+    _write_jsonl(groups_file, [group, second])
+    shutil.rmtree(tmp_path / "groups")
+    _reseal(tmp_path)
+
+    with pytest.raises(ValueError, match=expected_error):
         build_report(tmp_path)
 
 
