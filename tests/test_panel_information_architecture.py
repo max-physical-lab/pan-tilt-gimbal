@@ -289,7 +289,15 @@ def test_motor_actions_use_freshness_interlocks_and_keep_stop_manual_cut_availab
     assert "powerOnDisabled" in html
     assert "manualCutDisabled" in html
     assert "card.querySelector('[data-stop]').disabled = axisStopControlState().disabled" in html
-    assert "action(() => requestBestEffortAxisStop(id))" in html
+    assert "const axisStopRequests = createAxisStopRequestQueue({" in html
+    assert "isActionPending: () => actionCyclePending" in html
+    assert "waitForAction: waitForActionCycle" in html
+    assert "submit: submitAxisStop" in html
+    assert "const succeeded = await action(async () => {" in html
+    assert "return await requestBestEffortAxisStop(id)" in html
+    assert "const hasFreshPostStopReadback = renderedStatusRevision > revisionBeforeStop" in html
+    assert "axisStopRequests.isBlocked(id)" in html
+    assert "card.querySelector('[data-stop]').addEventListener('click', () => {\n        requestAxisStop(id);" in html
     assert "requestAxisStop(id);" in html
     assert "const result = await call('/api/motor/stop'" in html
     assert "資料過期；本軸數值已隱藏（最後狀態更新 ${ageLabel}）" in html
