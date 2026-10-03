@@ -16,7 +16,6 @@ import time
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from .coordinated_retarget import CoordinatedRetargetPlanner
 from .axis_position_state import (
     MAX_ENDPOINT_CORRECTION_ATTEMPTS as MAX_ENDPOINT_CORRECTION_ATTEMPTS,
     MAX_ENDPOINT_CORRECTION_DEGREES as MAX_ENDPOINT_CORRECTION_DEGREES,
@@ -25,9 +24,7 @@ from .axis_position_state import (
 )
 from .motion import (
     AxisLimits,
-    CoordinatedWaypointPlanner,
     MotionMode,
-    MotionReference,
 )
 from .motion_axis_profiles import (
     EXPERIMENT_F5_SPEED_COMMAND_SCALE as EXPERIMENT_F5_SPEED_COMMAND_SCALE,
@@ -53,6 +50,15 @@ from .position_feedback import (
     SettleFeedbackInput,
     calculate_motion_encoder_readback,
     calculate_settle_feedback,
+)
+from .position_controller import (
+    MIN_REQUESTED_PATH_SAMPLES_PER_SEGMENT as MIN_REQUESTED_PATH_SAMPLES_PER_SEGMENT,
+    POSITION_SETTLE_ACCELERATION_EPSILON_DPS2 as POSITION_SETTLE_ACCELERATION_EPSILON_DPS2,
+    POSITION_SETTLE_JERK_EPSILON_DPS3 as POSITION_SETTLE_JERK_EPSILON_DPS3,
+    POSITION_STOPPED_FEEDBACK_MAX_AGE_SECONDS as POSITION_STOPPED_FEEDBACK_MAX_AGE_SECONDS,
+    PositionController,
+    reference_is_settled,
+    stationary_settle_can_be_released,
 )
 
 
@@ -86,15 +92,11 @@ POSITION_KEEPALIVE_SECONDS = 0.5
 # reference. Trajectory acceleration and jerk remain governed by AxisLimits.
 POSITION_F5_ACCELERATION = 255
 POSITION_F5_HOLD_ACCELERATION = 2
-POSITION_SETTLE_ACCELERATION_EPSILON_DPS2 = 0.05
-POSITION_SETTLE_JERK_EPSILON_DPS3 = 0.5
 # The experiment keeps a strict 0.20-degree accuracy verdict. The controller
 # settles within 0.25 degrees; a stationary residual above that threshold gets
 # at most two encoder-based corrections, each bounded to a 1-degree error.
 POSITION_TRACKING_TOLERANCE_DEGREES = 0.20
 POSITION_FEEDBACK_INTERVAL_SECONDS = 0.1
-POSITION_STOPPED_FEEDBACK_MAX_AGE_SECONDS = 0.5
-MIN_REQUESTED_PATH_SAMPLES_PER_SEGMENT = 5
 
 def _positive_limit_from_environment(
     name: str,
@@ -152,12 +154,32 @@ class PlannedMotionRuntime:
             node_id: AxisPositionState(profile, limits=profile.limits)
             for node_id, profile in MOTION_AXIS_PROFILES.items()
         }
-        self._waypoint_planner: CoordinatedWaypointPlanner | CoordinatedRetargetPlanner | None = None
-        self._coordinated_path_axes: tuple[int, ...] | None = None
-        self._coordinated_path_moving_axes: tuple[int, ...] | None = None
-        self._waypoint_elapsed_seconds = 0.0
-        self._waypoint_summary: dict[str, Any] | None = None
-        self._waypoint_terminal_state = "complete"
+        self._position_controller = PositionController()
+
+    _PATH_STATE_FIELDS = frozenset(
+        {
+            "_waypoint_planner",
+            "_coordinated_path_axes",
+            "_coordinated_path_moving_axes",
+            "_waypoint_elapsed_seconds",
+            "_waypoint_summary",
+            "_waypoint_terminal_state",
+        }
+    )
+
+    def __getattr__(self, name: str) -> Any:
+        if name in self._PATH_STATE_FIELDS:
+            controller = self.__dict__.get("_position_controller")
+            if controller is not None:
+                return getattr(controller, name)
+        raise AttributeError(f"{type(self).__name__!s} has no attribute {name!r}")
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        controller = self.__dict__.get("_position_controller")
+        if controller is not None and name in self._PATH_STATE_FIELDS:
+            setattr(controller, name, value)
+            return
+        object.__setattr__(self, name, value)
 
     @staticmethod
     def _validate_update_rate(update_rate_hz: int) -> None:
@@ -229,7 +251,7 @@ class PlannedMotionRuntime:
             scale = float(scale)
             if state.reference_coordinate_counts is None or state.planner is None:
                 raise ValueError("capture the position reference before changing its velocity cap")
-            if state.state not in {"ready", "settled"} or self._waypoint_planner is not None:
+            if state.state not in {"ready", "settled"} or self._position_controller.owns_path:
                 raise ValueError("velocity cap can only change while the axis is idle and settled")
             previous = state.limits
             assert previous is not None
@@ -326,7 +348,7 @@ class PlannedMotionRuntime:
 
         with self._lock:
             state = self._axes[node_id]
-            if self._coordinated_path_axes is not None or state.state in {
+            if self._position_controller.owns_path or state.state in {
                 "moving", "stopping", "settling", "fault"
             }:
                 raise ValueError(f"cannot capture a position reference while axis is {state.state}")
@@ -429,7 +451,7 @@ class PlannedMotionRuntime:
             raise ValueError("motion time must be finite monotonic time")
 
         with self._lock:
-            if self._coordinated_path_axes is not None:
+            if self._position_controller.owns_path:
                 raise ValueError("a coordinated waypoint path owns both planned-position axes")
             state = self._axes[node_id]
             if state.planner is None or state.reference_coordinate_counts is None:
@@ -459,105 +481,25 @@ class PlannedMotionRuntime:
         if not math.isfinite(now):
             raise ValueError("motion time must be finite monotonic time")
         with self._lock:
-            if self._coordinated_path_axes is not None:
+            if self._position_controller.owns_path:
                 if not allow_retarget:
                     raise ValueError("active path replacement is disabled for experiment-owned motion")
-                return self._retarget_active_path_locked(
+                result = self._position_controller.replace_active_path(
+                    self._axes,
                     destinations,
                     requested_duration_seconds=requested_duration_seconds,
-                    now=now,
                 )
-            selected_axes = tuple(sorted(self._axes))
-            start_positions: dict[int, float] = {}
-            limits_by_axis: dict[int, AxisLimits] = {}
-            for node_id in selected_axes:
-                state = self._axes[node_id]
-                if state.reference_coordinate_counts is None or state.planner is None:
-                    raise ValueError("capture position references for both axes before planning a route")
-                if state.state not in {"ready", "settled"}:
-                    raise ValueError(f"axis {node_id} is not idle and settled")
-                assert state.limits is not None
-                limits_by_axis[node_id] = state.limits
-                start_positions[node_id] = (
-                    state.last_reference.position_deg
-                    if state.last_reference is not None
-                    else state.planner.position_deg
+            else:
+                path = self._position_controller.start(
+                    self._axes,
+                    destinations,
+                    update_rate_hz=self._update_rate_hz,
+                    requested_duration_seconds=requested_duration_seconds,
                 )
-
-            planner = CoordinatedWaypointPlanner(
-                limits_by_axis,
-                start_positions,
-                destinations,
-                requested_duration_seconds=requested_duration_seconds,
-            )
-            if requested_duration_seconds is not None:
-                minimum_segment_duration = (
-                    MIN_REQUESTED_PATH_SAMPLES_PER_SEGMENT / self._update_rate_hz
-                )
-                if any(
-                    duration < minimum_segment_duration
-                    for duration in planner.segment_durations
-                ):
-                    raise ValueError(
-                        "requested duration would provide fewer than "
-                        f"{MIN_REQUESTED_PATH_SAMPLES_PER_SEGMENT} position updates per segment"
-                    )
-            for node_id in selected_axes:
-                state = self._axes[node_id]
-                assert state.reference_coordinate_counts is not None
-                for point in planner.points:
-                    target_counts = state.profile.target_coordinate(
-                        state.reference_coordinate_counts,
-                        point[node_id],
-                    )
-                    if not state.profile.coordinate_is_representable(target_counts):
-                        raise ValueError(
-                            f"waypoint for axis {node_id} exceeds the signed 24-bit F5 coordinate range"
-                        )
-
-            self._waypoint_planner = planner
-            self._waypoint_elapsed_seconds = 0.0
-            self._waypoint_summary = planner.snapshot()
-            self._waypoint_terminal_state = "complete"
-            self._coordinated_path_axes = selected_axes
-            moving_axes = tuple(
-                node_id
-                for node_id in selected_axes
-                if any(
-                    not math.isclose(
-                        point[node_id],
-                        start_positions[node_id],
-                        rel_tol=0.0,
-                        abs_tol=1e-12,
-                    )
-                    for point in planner.points
-                )
-            )
-            self._coordinated_path_moving_axes = moving_axes
-            first_sample = planner.sample(0.0)
-            for node_id in selected_axes:
-                state = self._axes[node_id]
-                planned_profile = {
-                    "duration_seconds": planner.duration_seconds,
-                    "planned_peak_velocity_dps": planner.planned_peaks[node_id][0],
-                    "planned_peak_acceleration_dps2": planner.planned_peaks[node_id][1],
-                    "planned_peak_jerk_dps3": planner.planned_peaks[node_id][2],
-                    "velocity_cap_reached": planner.planned_peaks[node_id][0]
-                    >= 0.9 * state.limits.max_velocity_dps,
-                    "kind": "coordinated_waypoint_path",
-                }
-                state.begin_coordinated_path(
-                    target_deg=planner.points[-1][node_id],
-                    moving=node_id in moving_axes,
-                    planned_profile=planned_profile,
-                    first_sample=first_sample[node_id],
-                    duration_seconds=planner.duration_seconds,
-                )
-            return {
-                "status": "accepted",
-                "path": planner.snapshot(),
-                "motion": self.snapshot(now=now),
-            }
+                result = {"status": "accepted", "path": path}
+            if result.get("status") == "accepted":
+                result["motion"] = self.snapshot(now=now)
+            return result
 
     def retarget_latest_pose(
         self,
@@ -571,127 +513,10 @@ class PlannedMotionRuntime:
         if not math.isfinite(now):
             raise ValueError("motion time must be finite monotonic time")
         with self._lock:
-            if self._coordinated_path_axes is None or self._waypoint_planner is None:
-                return {
-                    "status": "blocked",
-                    "reason": "latest-wins requires a running coordinated path",
-                }
-            return self._retarget_active_path_locked(
-                [destination],
-                requested_duration_seconds=None,
-                now=now,
-            )
-
-    def _retarget_active_path_locked(
-        self,
-        destinations: Sequence[Mapping[int, float]],
-        *,
-        requested_duration_seconds: float | None,
-        now: float,
-    ) -> dict[str, Any]:
-        """Replace an executing static target without queuing an old target."""
-
-        planner = self._waypoint_planner
-        if planner is None:
-            raise ValueError("a coordinated path is waiting for feedback or stopping")
-        if requested_duration_seconds is not None:
-            raise ValueError(
-                "active path retarget does not accept an absolute requested duration; "
-                "the new target is planned from the current kinematic state"
-            )
-        if not isinstance(destinations, Sequence) or isinstance(destinations, (str, bytes)):
-            raise ValueError("destinations must be a sequence of waypoint maps")
-        if len(destinations) != 1:
-            raise ValueError("active path latest-wins accepts one static Pan/Tilt target")
-        axes = self._coordinated_path_axes or ()
-        selected_axes = tuple(sorted(self._axes))
-        if axes != selected_axes or any(
-            self._axes[axis].state not in {"moving", "settled"}
-            for axis in selected_axes
-        ):
-            raise ValueError("active path latest-wins requires both axes in a running coordinated path")
-
-        destination = destinations[0]
-        if not isinstance(destination, Mapping) or set(destination) != set(selected_axes):
-            raise ValueError("latest-wins target must contain exactly Pan and Tilt")
-        start_sample = planner.sample(self._waypoint_elapsed_seconds)
-        limits_by_axis: dict[int, AxisLimits] = {}
-        start_by_axis: dict[int, tuple[float, float, float, float]] = {}
-        for node_id in selected_axes:
-            state = self._axes[node_id]
-            if state.reference_coordinate_counts is None or state.limits is None:
-                raise ValueError("capture position references for both axes before retargeting")
-            limits_by_axis[node_id] = state.limits
-            start_by_axis[node_id] = start_sample[node_id]
-        retarget = CoordinatedRetargetPlanner(
-            limits_by_axis,
-            start_by_axis,
-            destination,
-        )
-        for node_id in selected_axes:
-            state = self._axes[node_id]
-            assert state.reference_coordinate_counts is not None
-            target_counts = state.profile.target_coordinate(
-                state.reference_coordinate_counts,
-                retarget.destination_by_axis[node_id],
-            )
-            if not state.profile.coordinate_is_representable(target_counts):
-                raise ValueError(
-                    f"latest-wins target for axis {node_id} exceeds the signed 24-bit F5 coordinate range"
-                )
-
-        start_positions = {
-            axis: start_sample[axis][0] for axis in selected_axes
-        }
-        moving_axes = tuple(
-            axis
-            for axis in selected_axes
-            if any(abs(value) > 1e-12 for value in start_sample[axis][1:])
-            or not math.isclose(
-                retarget.destination_by_axis[axis],
-                start_positions[axis],
-                rel_tol=0.0,
-                abs_tol=1e-12,
-            )
-        )
-        summary = retarget.snapshot()
-        summary["supersedes_active_path"] = True
-        summary["superseded_target"] = {
-            str(axis): planner.points[-1][axis] for axis in selected_axes
-        }
-
-        self._waypoint_planner = retarget
-        self._waypoint_elapsed_seconds = 0.0
-        self._waypoint_summary = summary
-        self._waypoint_terminal_state = "complete"
-        self._coordinated_path_axes = selected_axes
-        self._coordinated_path_moving_axes = moving_axes
-        first_sample = retarget.sample(0.0)
-        for node_id in selected_axes:
-            state = self._axes[node_id]
-            planned_profile = {
-                "duration_seconds": retarget.duration_seconds,
-                "planned_peak_velocity_dps": retarget.planned_peaks[node_id][0],
-                "planned_peak_acceleration_dps2": retarget.planned_peaks[node_id][1],
-                "planned_peak_jerk_dps3": retarget.planned_peaks[node_id][2],
-                "velocity_cap_reached": (
-                    retarget.planned_peaks[node_id][0]
-                    >= 0.9 * state.limits.max_velocity_dps
-                ),
-                "kind": "coordinated_latest_wins_retarget",
-            }
-            state.begin_coordinated_path(
-                target_deg=retarget.destination_by_axis[node_id],
-                moving=node_id in moving_axes,
-                planned_profile=planned_profile,
-                first_sample=first_sample[node_id],
-                duration_seconds=retarget.duration_seconds,
-            )
-        return {
-            "status": "accepted",
-            "path": dict(summary),
-            "motion": self.snapshot(now=now),
-        }
+            result = self._position_controller.retarget_latest_pose(self._axes, destination)
+            if result.get("status") == "accepted":
+                result["motion"] = self.snapshot(now=now)
+            return result
 
     def request_stop(self, node_id: int, *, now: float | None = None) -> dict[str, Any]:
         self._axis(node_id)
@@ -699,81 +524,12 @@ class PlannedMotionRuntime:
         if not math.isfinite(now):
             raise ValueError("motion time must be finite monotonic time")
         with self._lock:
-            if node_id in (self._coordinated_path_axes or ()):
-                path_axes = self._coordinated_path_axes or ()
-                moving_axes = self._coordinated_path_moving_axes or ()
-                correction_restarted_after_cancel = any(
-                    self._axes[path_axis].state == "moving"
-                    for path_axis in path_axes
-                )
-                if (
-                    self._waypoint_terminal_state == "cancelled"
-                    and not correction_restarted_after_cancel
-                ):
-                    return {
-                        "coordinated_stop": True,
-                        "axes": {
-                            str(path_axis): self._snapshot_axis(self._axes[path_axis], now)
-                            for path_axis in path_axes
-                        },
-                    }
-                for path_axis in path_axes:
-                    state = self._axes[path_axis]
-                    if state.state in {"moving", "stopping"}:
-                        state.invalidate_command()
-                        if state.limits is None:
-                            state.fail(
-                                "coordinated path stop has no configured axis limits",
-                                invalidate_generation=False,
-                            )
-                            continue
-                        if self._waypoint_planner is not None and path_axis in moving_axes:
-                            reference = state.last_reference
-                            if reference is None:
-                                state.fail(
-                                    "coordinated path stop has no current path reference",
-                                    invalidate_generation=False,
-                                )
-                                continue
-                            initial_state = (
-                                reference.position_deg,
-                                reference.velocity_dps,
-                                reference.acceleration_dps2,
-                                reference.jerk_dps3,
-                            )
-                        elif state.planner is not None:
-                            initial_state = (
-                                state.planner.position_deg,
-                                state.planner.velocity_dps,
-                                state.planner.acceleration_dps2,
-                                state.planner.jerk_dps3,
-                            )
-                        else:
-                            state.fail(
-                                "coordinated path stop cannot reconstruct the current reference",
-                                invalidate_generation=False,
-                            )
-                            continue
-                        state.start_stop_planner(
-                            initial_state=initial_state,
-                            now=now,
-                        )
-                    elif state.state == "fault":
-                        # A canceled path owns every axis generation until its
-                        # queued F5 commands have become stale, even on faults.
-                        state.invalidate_command()
-                    else:
-                        # Invalidate endpoint holds on every coordinated axis,
-                        # including one that began with zero path displacement.
-                        position = (
-                            state.last_reference.position_deg
-                            if state.last_reference is not None
-                            else state.target_deg or 0.0
-                        )
-                        state.invalidate_coordinated_cancel(position)
-                self._waypoint_planner = None
-                self._waypoint_elapsed_seconds = 0.0
-                self._waypoint_terminal_state = "cancelled"
+            path_axes = self._position_controller.request_stop_if_coordinated(
+                node_id,
+                self._axes,
+                now=now,
+            )
+            if path_axes is not None:
                 return {
                     "coordinated_stop": True,
                     "axes": {
@@ -795,18 +551,7 @@ class PlannedMotionRuntime:
 
     @staticmethod
     def _stationary_settle_can_be_released(state: _AxisMotionState, now: float) -> bool:
-        reference = state.last_reference
-        return (
-            state.state == "settling"
-            and state.reference_coordinate_counts is not None
-            and state.stationary_feedback_samples >= POSITION_TRACKING_REQUIRED_SAMPLES
-            and state.last_feedback_at > 0.0
-            and 0.0 <= now - state.last_feedback_at <= POSITION_STOPPED_FEEDBACK_MAX_AGE_SECONDS
-            and state.tracking_speed_dps is not None
-            and abs(state.tracking_speed_dps) <= POSITION_SETTLE_VELOCITY_EPSILON_DPS
-            and reference is not None
-            and PlannedMotionRuntime._reference_is_settled(reference)
-        )
+        return stationary_settle_can_be_released(state, now)
 
     def release_reference(self, node_id: int, *, now: float | None = None) -> dict[str, Any]:
         self._axis(node_id)
@@ -815,15 +560,14 @@ class PlannedMotionRuntime:
             raise ValueError("motion time must be finite monotonic time")
         with self._lock:
             state = self._axes[node_id]
-            if self._coordinated_path_axes is not None and node_id in self._coordinated_path_axes:
-                if any(
-                    self._axes[path_axis].state not in {"ready", "settled"}
-                    and not self._stationary_settle_can_be_released(
-                        self._axes[path_axis], now
-                    )
-                    for path_axis in self._coordinated_path_axes
-                ):
-                    return {"released": False, **self._snapshot_axis(state, now)}
+            if (
+                self._position_controller.owns_axis(node_id)
+                and not self._position_controller.release_barrier_satisfied(
+                    self._axes,
+                    now=now,
+                )
+            ):
+                return {"released": False, **self._snapshot_axis(state, now)}
             if state.state in {"moving", "stopping"} or (
                 state.state == "settling"
                 and not self._stationary_settle_can_be_released(state, now)
@@ -831,17 +575,7 @@ class PlannedMotionRuntime:
                 return {"released": False, **self._snapshot_axis(state, now)}
             if state.state == "fault":
                 raise ValueError("position controller fault must be resolved before release")
-            if self._coordinated_path_axes is not None and node_id in self._coordinated_path_axes:
-                remaining = tuple(
-                    path_axis
-                    for path_axis in self._coordinated_path_axes
-                    if path_axis != node_id
-                )
-                self._coordinated_path_axes = remaining or None
-                if not remaining:
-                    self._coordinated_path_moving_axes = None
-                    self._waypoint_planner = None
-                    self._waypoint_elapsed_seconds = 0.0
+            self._position_controller.on_axis_released(node_id)
             state.release_reference()
             return {"released": True, **self._snapshot_axis(state, now)}
 
@@ -853,32 +587,12 @@ class PlannedMotionRuntime:
             raise ValueError("motion time must be finite monotonic time")
         outputs: list[PositionSetpoint] = []
         with self._lock:
-            if self._waypoint_planner is not None:
-                planner = self._waypoint_planner
-                self._waypoint_elapsed_seconds = min(
-                    planner.duration_seconds,
-                    self._waypoint_elapsed_seconds + dt_seconds,
-                )
-                path_sample = planner.sample(self._waypoint_elapsed_seconds)
-                remaining = max(0.0, planner.duration_seconds - self._waypoint_elapsed_seconds)
-                finished = remaining <= 1e-9
-                for node_id in self._coordinated_path_moving_axes or ():
+            path_tick = self._position_controller.advance(dt_seconds, self._axes)
+            if path_tick is not None:
+                setpoint_axes: set[int] = set()
+                for node_id in path_tick.moving_axes:
                     state = self._axes[node_id]
-                    reference_values = path_sample[node_id]
-                    reference = MotionReference(
-                        position_deg=reference_values[0],
-                        velocity_dps=reference_values[1],
-                        acceleration_dps2=reference_values[2],
-                        jerk_dps3=reference_values[3],
-                        active_mode=MotionMode.ANGLE,
-                        target=planner.points[-1][node_id],
-                        intent_sequence=state.intent_sequence,
-                        intent_age_seconds=0.0,
-                        stale_transition=False,
-                        trajectory_duration_seconds=planner.duration_seconds,
-                        trajectory_remaining_seconds=remaining,
-                    )
-                    state.accept_path_reference(reference)
+                    reference = path_tick.references[node_id]
                     if state.reference_coordinate_counts is None:
                         state.fail(
                             "coordinated path lost its captured encoder reference",
@@ -906,36 +620,12 @@ class PlannedMotionRuntime:
                             jerk_dps3=reference.jerk_dps3,
                         )
                     )
-                    if finished:
-                        state.finish_coordinated_path(
-                            reference=reference,
-                            target_deg=reference.position_deg,
-                        )
-                if finished:
-                    for node_id in self._coordinated_path_axes or ():
-                        if node_id in (self._coordinated_path_moving_axes or ()):
-                            continue
-                        state = self._axes[node_id]
-                        values = path_sample[node_id]
-                        reference = MotionReference(
-                            position_deg=values[0],
-                            velocity_dps=values[1],
-                            acceleration_dps2=values[2],
-                            jerk_dps3=values[3],
-                            active_mode=MotionMode.ANGLE,
-                            target=planner.points[-1][node_id],
-                            intent_sequence=state.intent_sequence,
-                            intent_age_seconds=0.0,
-                            stale_transition=False,
-                            trajectory_duration_seconds=planner.duration_seconds,
-                            trajectory_remaining_seconds=0.0,
-                        )
-                        state.accept_path_reference(reference)
-                        state.finish_coordinated_path(
-                            reference=reference,
-                            target_deg=planner.points[-1][node_id],
-                        )
-                    self._waypoint_planner = None
+                    setpoint_axes.add(node_id)
+                self._position_controller.finish_tick(
+                    path_tick,
+                    self._axes,
+                    setpoint_axes=setpoint_axes,
+                )
                 return outputs
 
             for state in self._axes.values():
@@ -969,12 +659,7 @@ class PlannedMotionRuntime:
 
     @staticmethod
     def _reference_is_settled(reference: Any) -> bool:
-        return (
-            reference.trajectory_remaining_seconds <= 1e-9
-            and abs(reference.velocity_dps) <= POSITION_SETTLE_VELOCITY_EPSILON_DPS
-            and abs(reference.acceleration_dps2) <= POSITION_SETTLE_ACCELERATION_EPSILON_DPS2
-            and abs(reference.jerk_dps3) <= POSITION_SETTLE_JERK_EPSILON_DPS3
-        )
+        return reference_is_settled(reference)
 
     def is_current(self, setpoint: PositionSetpoint) -> bool:
         with self._lock:
@@ -1073,7 +758,7 @@ class PlannedMotionRuntime:
             state.update_settle_feedback(
                 feedback,
                 now=now,
-                coordinated_path_active=self._coordinated_path_axes is not None,
+                coordinated_path_active=self._position_controller.owns_path,
             )
             if not feedback.tracking_tolerance_met:
                 corrected = self._start_endpoint_correction_locked(
@@ -1090,20 +775,7 @@ class PlannedMotionRuntime:
                     feedback_sample["endpoint_correction_error_degrees"] = round(
                         error_degrees, 6
                     )
-            if (
-                self._coordinated_path_axes is not None
-            ):
-                path_axes = self._coordinated_path_axes
-                if all(
-                    self._axes[path_axis].tracking_samples >= POSITION_TRACKING_REQUIRED_SAMPLES
-                    and self._axes[path_axis].stationary_feedback_samples
-                    >= POSITION_TRACKING_REQUIRED_SAMPLES
-                    for path_axis in path_axes
-                ):
-                    for path_axis in path_axes:
-                        self._axes[path_axis].mark_coordinated_settled()
-                    self._coordinated_path_axes = None
-                    self._coordinated_path_moving_axes = None
+            self._position_controller.advance_feedback_settle_barrier(self._axes)
             return self._snapshot_axis(state, now)
 
     def record_motion_encoder_readback(
@@ -1516,26 +1188,13 @@ class PlannedMotionRuntime:
     def fail(self, node_id: int, error: str) -> None:
         self._axis(node_id)
         with self._lock:
-            affected = (
-                self._coordinated_path_axes
-                if self._coordinated_path_axes is not None
-                and node_id in self._coordinated_path_axes
-                else (node_id,)
-            )
-            self._waypoint_planner = None
-            self._waypoint_elapsed_seconds = 0.0
-            for affected_axis in affected:
-                self._axes[affected_axis].fail(error)
+            self._position_controller.fail(node_id, self._axes, error)
 
     def deactivate_all(self) -> None:
         """Invalidate queued setpoints before a manual supply/drive transition."""
 
         with self._lock:
-            self._waypoint_planner = None
-            self._coordinated_path_axes = None
-            self._coordinated_path_moving_axes = None
-            self._waypoint_elapsed_seconds = 0.0
-            self._waypoint_terminal_state = "complete"
+            self._position_controller.deactivate()
             for state in self._axes.values():
                 state.deactivate()
 
@@ -1596,36 +1255,7 @@ class PlannedMotionRuntime:
                 for node_id, state in self._axes.items()
             }
             update_rate_hz = self._update_rate_hz
-            path_summary = None if self._waypoint_summary is None else dict(self._waypoint_summary)
-            path_planner_active = self._waypoint_planner is not None
-            path_axes_active = self._coordinated_path_axes is not None
-            path_stopping = any(
-                axes[str(axis)]["state"] == "stopping"
-                for axis in (self._coordinated_path_axes or ())
-            )
-            path_elapsed = self._waypoint_elapsed_seconds
-            path_faulted = any(
-                axes[str(axis)]["state"] == "fault"
-                for axis in (self._coordinated_path_axes or ())
-            )
-        if path_summary is not None:
-            path_state = (
-                "fault"
-                if path_faulted
-                else "running"
-                if path_planner_active
-                else "stopping"
-                if path_axes_active and path_stopping
-                else "awaiting_encoder_settle"
-                if path_axes_active
-                else self._waypoint_terminal_state
-            )
-            path_summary.update(
-                {
-                    "state": path_state,
-                    "elapsed_seconds": round(path_elapsed, 6),
-                }
-            )
+            path_summary = self._position_controller.snapshot(axes)
         return {
             "status": "ok",
             "controller": "pi_jerk_limited_f5_position",

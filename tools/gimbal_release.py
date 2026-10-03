@@ -41,7 +41,7 @@ APPROVED_CAMERA_STREAM_ENGINE_SHA256 = "fc82af9b31caf07a2b6fab984eb0fe890c828784
 CONTROL_RUNTIME_DEPLOYER = "deploy/deploy-gimbal-control-runtime-release.sh"
 APPROVED_CONTROL_RUNTIME_DEPLOYER_SHA256 = "54f0ef9e665c717163405b1039d454c9af60901badb80cb45a4ab10f93c52e10"
 CONTROL_RUNTIME_ENGINE = "tools/gimbal_control_runtime_deploy.py"
-APPROVED_CONTROL_RUNTIME_ENGINE_SHA256 = "3078e181783f11bb168e8ad4664461e3d8e149d723c88a5b6610ba7de5bbc75f"
+APPROVED_CONTROL_RUNTIME_ENGINE_SHA256 = "4efcfb6ac923b652b3214f3dd976a63345b2668b8764d279785236b5ef03a168"
 CONTROL_RUNTIME_ARTIFACTS = (
     "src/gimbalctl/__init__.py",
     "src/gimbalctl/axis_calibration.py",
@@ -57,6 +57,7 @@ CONTROL_RUNTIME_ARTIFACTS = (
     "src/gimbalctl/motion.py",
     "src/gimbalctl/axis_planner.py",
     "src/gimbalctl/coordinated_planner.py",
+    "src/gimbalctl/coordinated_path_planning.py",
     "src/gimbalctl/axis_position_state.py",
     "src/gimbalctl/motion_profiles.py",
     "src/gimbalctl/motion_types.py",
@@ -64,6 +65,7 @@ CONTROL_RUNTIME_ARTIFACTS = (
     "src/gimbalctl/motion_axis_profiles.py",
     "src/gimbalctl/position_feedback.py",
     "src/gimbalctl/position_coordinates.py",
+    "src/gimbalctl/position_controller.py",
     "src/gimbalctl/motion_snapshot.py",
     "src/gimbalctl/motion_trace.py",
     "src/gimbalctl/coordinated_retarget.py",
@@ -769,6 +771,7 @@ CONTROL_RUNTIME_PATHS = {
     "src/gimbalctl/motion.py",
     "src/gimbalctl/axis_planner.py",
     "src/gimbalctl/coordinated_planner.py",
+    "src/gimbalctl/coordinated_path_planning.py",
     "src/gimbalctl/axis_position_state.py",
     "src/gimbalctl/motion_profiles.py",
     "src/gimbalctl/motion_types.py",
@@ -776,6 +779,7 @@ CONTROL_RUNTIME_PATHS = {
     "src/gimbalctl/motion_axis_profiles.py",
     "src/gimbalctl/position_feedback.py",
     "src/gimbalctl/position_coordinates.py",
+    "src/gimbalctl/position_controller.py",
     "src/gimbalctl/motion_snapshot.py",
     "src/gimbalctl/motion_trace.py",
     "src/gimbalctl/coordinated_retarget.py",
