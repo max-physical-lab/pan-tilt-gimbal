@@ -20,7 +20,7 @@
 - 一個乾淨的 `tft-web-mirror` worktree 已從 active checkout 移除；其分支 tip 以 archive tag 保留。
 - 三個空的 stale temporary worktree directories／gitdir records 已清除：`/private/tmp/gimbal-release-cli.rR3Onn/pan-tilt-gimbal`、`/private/tmp/pan-tilt-gimbal-verify.PP7Ugr`、`/private/var/folders/w_/pyp_frp52cq5pm_nydww7qx40000gn/T/gimbal-tft-release.1AQ72ZmBxk/repo`。
 - 初次清理曾以 archive tags 暫存原 `codex/*` tips。依使用者後續要求，2026-10-03 已刪除所有這些 tags；目前 Git refs 只保留 `refs/heads/main`，沒有 remote-tracking refs 或其他 tags。
-- Codex 管理的五個舊 worktree checkout 已移除，現在不再是 worktree；Codex app 仍列有其 archived-worktree snapshots。Git 層級的 active worktree list 只含根專案，active branch 只含 `main`。
+- Codex 管理的五個舊 worktree checkout 已移除；其五個 `refs/codex/snapshots/*` refs 也已刪除。Codex app 仍保留五筆 archived-worktree 附件 metadata，但沒有 checkout 或可恢復的 Git snapshot。Git worktree list 只含根專案。
 - phase1 duration-study、Phase 1 research panel removal、stale IMU fix、F5 cap headroom 與 speed-ladder screening 中，已有合併到 main 的內容不重複 cherry-pick。未合併的 cap/screening 分支依使用者目前轉向 `T_ref` 視為舊研究支線，保留 archive refs 後移除 active refs。
 - TFT web mirror / display release branch 有完整功能，但它是基於早期面板與研究 API tree 的大範圍重構，不能安全當作一個小修補直接合併到目前主線。本輪已保留 archive tag；未把未審核的整體 UI／release 替換冒充成已合併功能。若之後要採用，需以目前 Panel/T_ref API 為基線挑選並移植。
 - Repo 未設定 Git remote，因此本輪只有本機 main 整合，沒有 push 或 PR。
@@ -37,4 +37,5 @@
 
 - `research-screening` 與 `tilt-speed-cap-headroom` 的未合併差異只改舊速度 cap 階梯研究。因目前研究已改為 `T_ref` 時間尺度，不將其併入現行程式；其 branch/tag refs 已依使用者要求刪除。
 - TFT web mirror / display release 是一組範圍較大的面板與發布改造，不屬於本輪 Phase 1 控制實驗必要依賴，因此未混入 `main`；對應 branch/tag refs 已刪除。
-- 本次最終狀態不保留任何 archive tags、非 `main` branches 或額外 Git worktrees。Codex app 的 archived-worktree snapshots 是 app 端可復原附件，不是 checkout、branch 或 Git ref；本機工具沒有刪除此類 archived snapshot 的操作。
+- 本次最終狀態不保留任何 archive tags、非 `main` branches、remote branches、Codex snapshot refs 或額外 Git worktrees。預先存在的 stash 與 Codex turn-diff checkpoints 未動，因它們不屬於 worktree/branch 且可能是 app 的當前操作狀態。
+- Codex app 仍顯示 archived-worktree 附件 metadata；目前提供的工具沒有刪除 archived-worktree 附件 metadata 的操作。這些條目不對應磁碟 checkout，也沒有 Git snapshot refs。
