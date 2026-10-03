@@ -11,6 +11,7 @@ import pytest
 
 from gimbalctl import phase1_study_archive as archive_module
 from gimbalctl.phase1_study_archive import (
+    ArchiveFinalizationError,
     ArchiveQueueFull,
     ArchiveWriteError,
     ClockAnchor,
@@ -129,6 +130,87 @@ def test_writer_error_is_synchronous_and_leaves_partial_manifest(
         "message": "simulated disk failure",
         "accepted_not_written": 1,
     }
+
+
+def test_finalize_timeout_keeps_writer_open_for_same_policy_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    started = threading.Event()
+    release = threading.Event()
+    original_write = archive_module._write_data_line
+
+    def blocked_write(fd: int, data: bytes) -> None:
+        started.set()
+        if not release.wait(timeout=5):
+            raise TimeoutError("test writer was not released")
+        original_write(fd, data)
+
+    monkeypatch.setattr(archive_module, "_write_data_line", blocked_write)
+    archive: Phase1StudyArchive | None = None
+    try:
+        archive = Phase1StudyArchive.create(
+            tmp_path,
+            session_id="finalize-timeout",
+            anchor=_anchor(),
+            queue_capacity=1,
+        )
+        archive.append_event("writing", monotonic_ns=10_000_000_001, data={})
+        assert started.wait(timeout=2)
+        archive.append_sample("queued", monotonic_ns=10_000_000_002, data={})
+
+        with pytest.raises(TimeoutError, match="queue did not drain"):
+            archive.finalize(timeout_seconds=0.01)
+        assert archive.writer_running
+        assert not (archive.directory / "manifest.json").exists()
+        with pytest.raises(RuntimeError, match="preserve its original state"):
+            archive.finalize(state="partial", reason="changed", timeout_seconds=0.01)
+        with pytest.raises(RuntimeError, match="already finalizing"):
+            archive.append_event("late", monotonic_ns=10_000_000_003, data={})
+
+        release.set()
+        manifest = archive.finalize(timeout_seconds=1.0)
+        assert manifest["state"] == "complete"
+        assert manifest["records"]["accepted"] == 2
+        assert manifest["records"]["written"] == 2
+        assert not archive.writer_running
+    finally:
+        release.set()
+        if archive is not None and archive.writer_running:
+            archive.finalize(timeout_seconds=1.0)
+
+
+@pytest.mark.parametrize("failure_point", ["hash", "manifest"])
+def test_archive_metadata_io_failure_is_terminal_and_unsealed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    failure_point: str,
+) -> None:
+    archive = Phase1StudyArchive.create(tmp_path, session_id=f"metadata-{failure_point}", anchor=_anchor())
+    archive.append_event("start", monotonic_ns=10_000_000_001, data={})
+
+    if failure_point == "hash":
+        def failed_hash(_fd: int) -> dict[str, int | str]:
+            raise OSError("simulated archive hash read failure")
+
+        monkeypatch.setattr(archive_module, "_describe_file", failed_hash)
+    else:
+        original_write_exclusive = archive_module._write_exclusive
+
+        def failed_manifest_write(directory_fd: int, name: str, data: bytes) -> None:
+            if name == "manifest.json":
+                raise OSError("simulated manifest write failure")
+            original_write_exclusive(directory_fd, name, data)
+
+        monkeypatch.setattr(archive_module, "_write_exclusive", failed_manifest_write)
+
+    with pytest.raises(ArchiveFinalizationError, match="remains unsealed"):
+        archive.finalize()
+    assert archive.finalization_failed is True
+    assert archive.writer_running is False
+    assert not (archive.directory / "manifest.json").exists()
+    assert (archive.directory / "events.jsonl").is_file()
+    with pytest.raises(ArchiveFinalizationError, match="previously failed"):
+        archive.finalize()
 
 
 def test_finalize_hashes_data_and_supports_explicit_partial_state(tmp_path: Path) -> None:

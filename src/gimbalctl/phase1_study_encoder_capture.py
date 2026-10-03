@@ -173,6 +173,14 @@ class Phase1StudyEncoderCapture:
         with self._lock:
             return self._result_locked()
 
+    @property
+    def worker_running(self) -> bool:
+        """Whether the recorder thread still owns an active drain loop."""
+
+        with self._lock:
+            worker = self._worker
+        return worker is not None and worker.is_alive()
+
     def _result_locked(self) -> EncoderCaptureResult:
         complete = (
             self._started

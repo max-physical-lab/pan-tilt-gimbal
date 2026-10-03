@@ -1,0 +1,269 @@
+"""Compose Phase 1 capture and durable archive collaborators."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+import threading
+from typing import Any, Callable, Mapping
+
+from .phase1_study_archive import Phase1StudyArchive
+from .phase1_study_archive_sealing import Phase1StudyArchiveSealer
+from .phase1_study_capture_session import (
+    Phase1StudyCaptureError,
+    Phase1StudyCaptureSession,
+    Phase1StudyCaptureSnapshot,
+)
+from .phase1_study_encoder_capture import EncoderCaptureResult, EncoderSampleWindowSource
+
+
+Phase1StudyEvidenceError = Phase1StudyCaptureError
+
+
+@dataclass(frozen=True, slots=True)
+class Phase1StudyEvidenceSnapshot:
+    started: bool
+    capture_closed: bool
+    archive_finalized: bool
+    workers_running: bool
+    complete: bool
+    accepted_encoder_samples: int
+    written_encoder_samples: int | None
+    manifest_state: str | None
+    reasons: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class Phase1StudyEvidenceFinalization:
+    """Evidence seal result; complete requires persisted manifest validation."""
+
+    sealed: bool
+    complete: bool
+    manifest: Mapping[str, Any] | None
+    capture: EncoderCaptureResult | None
+    reasons: tuple[str, ...]
+
+
+class Phase1StudyEvidenceSession:
+    """Own one evidence directory and compose capture with archive sealing.
+
+    This component accepts an existing read-only feedback source. It does not
+    own a CAN bus or orchestrate motion. Its future study coordinator must
+    start it before reference capture/motion and finish it after confirmed
+    motion cleanup.
+    """
+
+    def __init__(
+        self,
+        *,
+        session_directory: Path,
+        session_id: str,
+        current_feedback: Callable[[], EncoderSampleWindowSource | None],
+        queue_capacity: int = 512,
+        capture_close_timeout_seconds: float = 5.0,
+        archive_finalize_timeout_seconds: float = 10.0,
+    ) -> None:
+        self.session_directory = Path(session_directory)
+        self.session_id = session_id
+        self.archive_root = self.session_directory / "encoder-evidence"
+        self.current_feedback = current_feedback
+        self.queue_capacity = queue_capacity
+        self.capture_close_timeout_seconds = capture_close_timeout_seconds
+        self.archive_finalize_timeout_seconds = archive_finalize_timeout_seconds
+        self._lock = threading.RLock()
+        self._lifecycle_lock = threading.Lock()
+        self._archive: Phase1StudyArchive | None = None
+        self._capture_session: Phase1StudyCaptureSession | None = None
+        self._sealer: Phase1StudyArchiveSealer | None = None
+        self._capture_closed = False
+        self._finalization: Phase1StudyEvidenceFinalization | None = None
+        self._last_attempt: Phase1StudyEvidenceFinalization | None = None
+        self._start_error: str | None = None
+
+    def start(self) -> Phase1StudyEvidenceSnapshot:
+        """Create the append-only archive and start capture at current cursors."""
+
+        with self._lifecycle_lock:
+            return self._start_locked()
+
+    def _start_locked(self) -> Phase1StudyEvidenceSnapshot:
+        with self._lock:
+            if self._archive is not None or self._capture_session is not None:
+                raise RuntimeError("Phase 1 evidence session can only start once")
+            archive = Phase1StudyArchive.create(
+                self.archive_root,
+                session_id=self.session_id,
+                queue_capacity=self.queue_capacity,
+            )
+            self._archive = archive
+            self._capture_session = Phase1StudyCaptureSession(
+                archive=archive,
+                current_feedback=self.current_feedback,
+                close_timeout_seconds=self.capture_close_timeout_seconds,
+            )
+            self._sealer = Phase1StudyArchiveSealer(
+                archive,
+                session_id=self.session_id,
+                finalize_timeout_seconds=self.archive_finalize_timeout_seconds,
+            )
+            capture_session = self._capture_session
+        try:
+            capture_session.start()
+        except Exception as error:
+            with self._lock:
+                self._start_error = f"{type(error).__name__}: {error}"
+            raise
+        return self.snapshot()
+
+    def assert_healthy(self) -> None:
+        """Fail a consuming workflow on lost owner identity or capture gaps."""
+
+        with self._lock:
+            capture_session = self._capture_session
+            start_error = self._start_error
+        if start_error is not None:
+            raise Phase1StudyCaptureError(f"Encoder evidence capture did not start: {start_error}")
+        if capture_session is None:
+            raise Phase1StudyCaptureError("Encoder evidence session has not started")
+        capture_session.assert_healthy()
+
+    def finish(
+        self,
+        *,
+        session_outcome: str,
+        cleanup_confirmed: bool,
+    ) -> Phase1StudyEvidenceFinalization:
+        """Close capture then seal the archive; both steps are retryable.
+
+        A capture join timeout raises and leaves the capture/archive workers
+        intact. An archive writer timeout returns ``sealed=False`` with a
+        reason so the caller can retain its motion lease and retry later.
+        """
+
+        if not cleanup_confirmed:
+            raise Phase1StudyCaptureError(
+                "cannot close or finalize Encoder evidence before motion cleanup is confirmed"
+            )
+        if not isinstance(session_outcome, str) or not session_outcome:
+            raise ValueError("session_outcome must be a non-empty string")
+        with self._lifecycle_lock:
+            with self._lock:
+                previous = self._finalization
+                archive = self._archive
+                capture_session = self._capture_session
+                sealer = self._sealer
+                start_error = self._start_error
+            if previous is not None and previous.sealed:
+                return previous
+            if archive is None or sealer is None:
+                reason = start_error or "Encoder evidence archive was not created"
+                return Phase1StudyEvidenceFinalization(
+                    sealed=False,
+                    complete=False,
+                    manifest=None,
+                    capture=None,
+                    reasons=(reason,),
+                )
+
+            capture_result: EncoderCaptureResult | None = None
+            capture_reasons: tuple[str, ...] = ()
+            if capture_session is None:
+                capture_reasons = ("Encoder capture lifecycle was not created",)
+            else:
+                capture_snapshot = capture_session.snapshot()
+                capture_reasons = capture_snapshot.reasons
+                if start_error is not None:
+                    capture_reasons = (*capture_reasons, f"Encoder capture did not start: {start_error}")
+                if capture_snapshot.started:
+                    if not capture_snapshot.closed:
+                        capture_result = capture_session.close()
+                    else:
+                        capture_result = capture_snapshot.result
+                    with self._lock:
+                        self._capture_closed = capture_result is not None and capture_result.closed
+                elif not capture_reasons:
+                    capture_reasons = ("Encoder capture was never started",)
+
+            seal = sealer.seal(
+                session_outcome=session_outcome,
+                capture_result=capture_result,
+                capture_reasons=capture_reasons,
+            )
+            final_reasons = tuple(dict.fromkeys((*capture_reasons, *seal.reasons)))
+            result = Phase1StudyEvidenceFinalization(
+                sealed=seal.sealed,
+                complete=seal.complete and not final_reasons,
+                manifest=seal.manifest,
+                capture=capture_result,
+                reasons=final_reasons,
+            )
+            with self._lock:
+                self._last_attempt = result
+                if result.sealed:
+                    self._finalization = result
+            return result
+
+    def snapshot(self) -> Phase1StudyEvidenceSnapshot:
+        with self._lock:
+            capture_session = self._capture_session
+            archive = self._archive
+            finalization = self._finalization or self._last_attempt
+            capture_closed = self._capture_closed
+            start_error = self._start_error
+        capture_snapshot = capture_session.snapshot() if capture_session is not None else None
+        capture_result = None if capture_snapshot is None else capture_snapshot.result
+        manifest = None if finalization is None else finalization.manifest
+        records = manifest.get("records") if isinstance(manifest, Mapping) else None
+        written_by_kind = records.get("written_by_kind") if isinstance(records, Mapping) else None
+        written_samples = written_by_kind.get("sample") if isinstance(written_by_kind, Mapping) else None
+        reasons: list[str] = []
+        if capture_snapshot is not None:
+            reasons.extend(capture_snapshot.reasons)
+        if capture_result is not None:
+            reasons.extend(capture_result.incomplete_reasons)
+            if capture_result.fatal_error is not None:
+                reasons.append(capture_result.fatal_error)
+        if start_error is not None:
+            reasons.append(start_error)
+        if finalization is not None:
+            reasons.extend(finalization.reasons)
+        return Phase1StudyEvidenceSnapshot(
+            started=capture_snapshot is not None and capture_snapshot.started,
+            capture_closed=capture_closed,
+            archive_finalized=finalization is not None and finalization.sealed,
+            workers_running=(
+                (capture_snapshot is not None and capture_snapshot.worker_running)
+                or (archive is not None and archive.writer_running)
+            ),
+            complete=finalization is not None and finalization.complete,
+            accepted_encoder_samples=(
+                0 if capture_result is None else capture_result.samples_accepted_by_archive
+            ),
+            written_encoder_samples=(written_samples if isinstance(written_samples, int) else None),
+            manifest_state=(
+                str(manifest.get("state"))
+                if isinstance(manifest, Mapping) and manifest.get("state") is not None
+                else None
+            ),
+            reasons=tuple(dict.fromkeys(reasons)),
+        )
+
+    @property
+    def workers_running(self) -> bool:
+        return self.snapshot().workers_running
+
+    @property
+    def capture_snapshot(self) -> Phase1StudyCaptureSnapshot | None:
+        """Return typed recorder progress without exposing the capture worker."""
+
+        with self._lock:
+            capture_session = self._capture_session
+        return None if capture_session is None else capture_session.snapshot()
+
+    @property
+    def archive_directory(self) -> Path | None:
+        """Return this session's evidence directory after archive creation."""
+
+        with self._lock:
+            archive = self._archive
+        return None if archive is None else archive.directory

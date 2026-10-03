@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import queue
 import re
@@ -31,6 +32,7 @@ MANIFEST_SCHEMA = "pan-tilt-gimbal.phase1-study.manifest.v1"
 _SESSION_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
 _DATA_FILES = {"event": "events.jsonl", "sample": "samples.jsonl"}
 _MAX_RECORD_BYTES = 1024 * 1024
+DEFAULT_FINALIZE_TIMEOUT_SECONDS = 10.0
 _STOP = object()
 
 
@@ -40,6 +42,10 @@ class ArchiveQueueFull(RuntimeError):
 
 class ArchiveWriteError(RuntimeError):
     """Raised when the background writer has failed."""
+
+
+class ArchiveFinalizationError(RuntimeError):
+    """A permanent metadata I/O failure left the archive unsealed."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -109,12 +115,30 @@ class Phase1StudyArchive:
         self._accepting = True
         self._finalizing = False
         self._finalized = False
+        self._finalize_lock = threading.Lock()
+        self._stop_queued = False
+        self._final_state: Literal["complete", "partial"] | None = None
+        self._final_reason: str | None = None
+        self._finalization_error: Exception | None = None
         self._worker = threading.Thread(
             target=self._write_loop,
             name=f"phase1-archive-{session_id}",
             daemon=False,
         )
         self._worker.start()
+
+    @property
+    def writer_running(self) -> bool:
+        """Whether the asynchronous JSONL writer still owns its worker thread."""
+
+        return self._worker.is_alive()
+
+    @property
+    def finalization_failed(self) -> bool:
+        """Whether a terminal metadata I/O failure made this archive unsealable."""
+
+        with self._lock:
+            return self._finalization_error is not None
 
     @classmethod
     def create(
@@ -244,8 +268,14 @@ class Phase1StudyArchive:
         *,
         state: Literal["complete", "partial"] = "complete",
         reason: str | None = None,
+        timeout_seconds: float = DEFAULT_FINALIZE_TIMEOUT_SECONDS,
     ) -> dict[str, object]:
-        """Drain writes, checksum data, and create immutable final metadata."""
+        """Drain writes within a deadline, checksum data, and seal metadata.
+
+        A timeout leaves the writer and file descriptors alive. The same
+        ``state`` and ``reason`` may be passed later to resume finalization;
+        appends remain closed from the first attempt onward.
+        """
 
         if state not in {"complete", "partial"}:
             raise ValueError("state must be 'complete' or 'partial'")
@@ -253,17 +283,54 @@ class Phase1StudyArchive:
             raise ValueError("partial finalization requires a reason")
         if state == "complete" and reason is not None:
             raise ValueError("complete finalization must not include a partial reason")
+        if (
+            isinstance(timeout_seconds, bool)
+            or not isinstance(timeout_seconds, (int, float))
+            or not math.isfinite(timeout_seconds)
+            or timeout_seconds <= 0
+        ):
+            raise ValueError("timeout_seconds must be positive and finite")
 
+        with self._finalize_lock:
+            return self._finalize_with_deadline(state, reason, float(timeout_seconds))
+
+    def _finalize_with_deadline(
+        self,
+        state: Literal["complete", "partial"],
+        reason: str | None,
+        timeout_seconds: float,
+    ) -> dict[str, object]:
+        deadline = time.monotonic() + timeout_seconds
         with self._lock:
-            if self._finalized or self._finalizing:
-                raise RuntimeError("archive has already been finalized or is finalizing")
-            self._accepting = False
-            self._finalizing = True
-        self._queue.join()
-        if self._writer_error is None and self._worker.is_alive():
-            self._queue.put(_STOP)
-            self._queue.join()
-        self._worker.join()
+            if self._finalization_error is not None:
+                raise ArchiveFinalizationError(
+                    "archive finalization previously failed; this session remains unsealed"
+                ) from self._finalization_error
+            if self._finalized:
+                raise RuntimeError("archive has already been finalized")
+            if self._finalizing:
+                if state != self._final_state or reason != self._final_reason:
+                    raise RuntimeError("archive finalization retry must preserve its original state and reason")
+            else:
+                self._accepting = False
+                self._finalizing = True
+                self._final_state = state
+                self._final_reason = reason
+            writer_error = self._writer_error
+            stop_queued = self._stop_queued
+
+        if self._worker.is_alive() and writer_error is None and not stop_queued:
+            remaining = max(0.0, deadline - time.monotonic())
+            try:
+                self._queue.put(_STOP, timeout=remaining)
+            except queue.Full as error:
+                raise TimeoutError("archive writer queue did not drain before the finalization deadline") from error
+            with self._lock:
+                self._stop_queued = True
+
+        self._worker.join(timeout=max(0.0, deadline - time.monotonic()))
+        if self._worker.is_alive():
+            raise TimeoutError("archive writer did not stop before the finalization deadline")
 
         with self._lock:
             writer_error = self._writer_error
@@ -331,8 +398,24 @@ class Phase1StudyArchive:
             _write_exclusive(self._directory_fd, "manifest.json", manifest_bytes)
             os.fsync(self._directory_fd)
             self._finalized = True
+        except Exception as error:
+            with self._lock:
+                self._finalization_error = error
+            raise ArchiveFinalizationError(
+                "archive metadata I/O failed; "
+                f"{type(error).__name__}: {error}; evidence remains unsealed at {self.directory}"
+            ) from error
         finally:
-            self._close_files()
+            try:
+                self._close_files()
+            except Exception as error:
+                with self._lock:
+                    if self._finalization_error is None:
+                        self._finalization_error = error
+                raise ArchiveFinalizationError(
+                    "archive file handles could not be closed cleanly; "
+                    f"{type(error).__name__}: {error}; evidence remains unsealed at {self.directory}"
+                ) from error
         if writer_error is not None:
             raise ArchiveWriteError(
                 f"archive was partially finalized at {self.directory / 'manifest.json'}"
@@ -368,12 +451,24 @@ class Phase1StudyArchive:
                 self._queue.task_done()
 
     def _close_files(self) -> None:
+        first_error: OSError | None = None
         for fd in self._file_fds.values():
-            os.close(fd)
+            try:
+                os.close(fd)
+            except OSError as error:
+                if first_error is None:
+                    first_error = error
         self._file_fds.clear()
         if self._directory_fd >= 0:
-            os.close(self._directory_fd)
+            directory_fd = self._directory_fd
             self._directory_fd = -1
+            try:
+                os.close(directory_fd)
+            except OSError as error:
+                if first_error is None:
+                    first_error = error
+        if first_error is not None:
+            raise first_error
 
 
 def _new_session_id(anchor: ClockAnchor) -> str:
