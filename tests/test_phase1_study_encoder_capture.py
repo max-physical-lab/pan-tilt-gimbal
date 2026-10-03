@@ -239,6 +239,41 @@ def test_close_drains_samples_already_in_feedback_before_returning(tmp_path: Pat
     assert manifest["records"]["written_by_kind"]["sample"] == 50
 
 
+def test_capture_samples_can_be_appended_after_a_newer_session_event(tmp_path: Path) -> None:
+    feedback = _FakeFeedback()
+    feedback.publish(_sample(axis=1, sequence=1, received_at=20.010))
+    feedback.publish(_sample(axis=2, sequence=1, received_at=20.011))
+    archive = _archive(tmp_path)
+    command_sequence = archive.append_event(
+        "position-command",
+        monotonic_ns=20_020_000_000,
+        data={"target": "later than buffered encoder samples"},
+    )
+    capture = _capture(feedback, archive)
+
+    capture.start(after_sequence_by_axis={1: 0, 2: 0})
+    result = capture.close()
+    manifest = archive.finalize()
+
+    assert command_sequence == 1
+    assert result.complete is True
+    assert result.samples_accepted_by_archive == 2
+    assert manifest["state"] == "complete"
+    assert manifest["data_loss_detected"] is False
+    events = _read_records(archive.directory / "events.jsonl")
+    samples = _read_records(archive.directory / "samples.jsonl")
+    assert events[0]["sequence"] == 1
+    assert events[0]["timestamp_utc"] == "2026-10-04T00:00:00.020000Z"
+    assert [sample["sequence"] for sample in samples] == [2, 3]
+    assert [sample["monotonic_ns"] for sample in samples] == [20_010_000_000, 20_011_000_000]
+    assert [sample["timestamp_utc"] for sample in samples] == [
+        "2026-10-04T00:00:00.010000Z",
+        "2026-10-04T00:00:00.011000Z",
+    ]
+    chronology = sorted(events + samples, key=lambda row: (row["monotonic_ns"], row["sequence"]))
+    assert [row["sequence"] for row in chronology] == [2, 3, 1]
+
+
 def test_result_is_incomplete_until_closed_and_future_cursor_is_rejected(tmp_path: Path) -> None:
     feedback = _FakeFeedback()
     archive = _archive(tmp_path)

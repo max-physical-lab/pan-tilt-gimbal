@@ -26,28 +26,31 @@ def _read_jsonl(path: Path) -> list[dict[str, object]]:
     return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
 
 
-def test_append_only_unique_session_and_monotonic_utc_sequence(tmp_path: Path) -> None:
+def test_ingestion_sequence_preserves_out_of_order_source_times_and_utc(tmp_path: Path) -> None:
     archive = Phase1StudyArchive.create(tmp_path, session_id="phase1-one", anchor=_anchor())
     event_sequence = archive.append_event("start", monotonic_ns=10_000_000_000, data={"path": "fixed"})
     sample_sequence = archive.append_sample("encoder", monotonic_ns=10_001_500_000, data={"pan_degrees": 2.5})
-    assert (event_sequence, sample_sequence) == (1, 2)
-
-    with pytest.raises(ValueError, match="ordered"):
-        archive.append_event("out-of-order", monotonic_ns=10_001_000_000, data={})
+    late_sample_sequence = archive.append_event("command", monotonic_ns=10_001_000_000, data={"accepted": True})
+    assert (event_sequence, sample_sequence, late_sample_sequence) == (1, 2, 3)
     manifest = archive.finalize()
     assert manifest["state"] == "complete"
     assert manifest["records"] == {
-        "accepted": 2,
-        "written": 2,
-        "written_by_kind": {"event": 1, "sample": 1},
+        "accepted": 3,
+        "written": 3,
+        "written_by_kind": {"event": 2, "sample": 1},
     }
 
     events = _read_jsonl(archive.directory / "events.jsonl")
     samples = _read_jsonl(archive.directory / "samples.jsonl")
     assert events[0]["sequence"] == 1
     assert events[0]["timestamp_utc"] == "2026-10-04T00:00:00.000000Z"
+    assert events[1]["sequence"] == 3
+    assert events[1]["monotonic_ns"] == 10_001_000_000
+    assert events[1]["timestamp_utc"] == "2026-10-04T00:00:00.001000Z"
     assert samples[0]["sequence"] == 2
     assert samples[0]["timestamp_utc"] == "2026-10-04T00:00:00.001500Z"
+    chronology = sorted(events + samples, key=lambda row: (row["monotonic_ns"], row["sequence"]))
+    assert [row["sequence"] for row in chronology] == [1, 3, 2]
 
     original = (archive.directory / "events.jsonl").read_bytes()
     with pytest.raises(FileExistsError, match="session already exists"):

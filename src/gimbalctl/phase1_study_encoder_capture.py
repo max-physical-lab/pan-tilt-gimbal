@@ -40,7 +40,12 @@ class EncoderSampleWindowSource(Protocol):
 
 @dataclass(frozen=True)
 class EncoderCaptureResult:
-    """Capture accounting; ``complete`` is false after any known sample loss."""
+    """Queue-submission accounting, not proof that queued records reached disk.
+
+    ``complete`` means the closed capture found no known ring gaps or rejected
+    submissions. The session coordinator must finalize the archive and inspect
+    its manifest before claiming a durable, complete capture.
+    """
 
     started: bool
     closed: bool
@@ -59,7 +64,9 @@ class Phase1StudyEncoderCapture:
     """Drain all feedback-ring samples after explicit per-axis cursors.
 
     ``close`` wakes the worker and waits for its final atomic feedback snapshot
-    to be submitted. The caller still owns finalizing the session archive.
+    to be submitted to the archive queue. It does not wait for disk durability;
+    the session coordinator owns ``archive.finalize()`` and must check the
+    resulting manifest state and ``data_loss_detected`` field.
     """
 
     def __init__(

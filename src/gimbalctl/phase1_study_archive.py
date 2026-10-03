@@ -1,9 +1,13 @@
 """Append-only persistence for Phase 1 study events and samples.
 
-The caller assigns monotonic timestamps; this module derives UTC from one
-session clock anchor and never imports motion, CAN, or API code. JSONL writes
-run on a bounded background queue. The manifest and SHA256SUMS cover only the
-two data files, avoiding a self-referential checksum.
+The caller assigns source monotonic timestamps; this module derives each UTC
+timestamp from one session clock anchor and never imports motion, CAN, or API
+code. JSONL sequence numbers represent successful append/enqueue order, not
+chronology. Concurrent producers may append older source timestamps after
+newer ones. Consumers reconstruct chronology by sorting both JSONL files by
+``(monotonic_ns, sequence)``. Bounded background writes keep filesystem I/O off
+producer threads. The manifest and SHA256SUMS cover only the two data files,
+avoiding a self-referential checksum.
 """
 
 from __future__ import annotations
@@ -68,7 +72,13 @@ class ClockAnchor:
 
 
 class Phase1StudyArchive:
-    """One session's bounded, append-only JSONL writer."""
+    """One session's bounded, append-only JSONL writer.
+
+    The globally increasing ``sequence`` identifies accepted ingestion order
+    across event and sample files. ``monotonic_ns`` and its derived UTC value
+    preserve the producer's source time; they may be out of sequence when
+    asynchronous telemetry is appended after newer session events.
+    """
 
     def __init__(
         self,
@@ -88,7 +98,7 @@ class Phase1StudyArchive:
         self._queue: queue.Queue[tuple[str, int, bytes] | object] = queue.Queue(maxsize=queue_capacity)
         self._lock = threading.Lock()
         self._next_sequence = 1
-        self._last_monotonic_ns = anchor.monotonic_ns
+        self._maximum_monotonic_ns = anchor.monotonic_ns
         self._written = 0
         self._written_by_kind = {"event": 0, "sample": 0}
         self._writer_error: Exception | None = None
@@ -183,12 +193,12 @@ class Phase1StudyArchive:
         )
 
     def append_event(self, name: str, *, monotonic_ns: int, data: dict[str, object]) -> int:
-        """Queue an event without waiting for filesystem I/O; return sequence."""
+        """Queue an event; return its ingestion sequence without waiting for disk I/O."""
 
         return self._append("event", name, monotonic_ns, data)
 
     def append_sample(self, name: str, *, monotonic_ns: int, data: dict[str, object]) -> int:
-        """Queue a sample without waiting for filesystem I/O; return sequence."""
+        """Queue a sample; return its ingestion sequence without waiting for disk I/O."""
 
         return self._append("sample", name, monotonic_ns, data)
 
@@ -202,8 +212,8 @@ class Phase1StudyArchive:
                 raise ArchiveWriteError("archive writer has failed") from self._writer_error
             if not isinstance(name, str) or not name.strip():
                 raise ValueError("record name must be a non-empty string")
-            if type(monotonic_ns) is not int or monotonic_ns < self._last_monotonic_ns:
-                raise ValueError("record monotonic_ns must be an ordered integer")
+            if type(monotonic_ns) is not int or monotonic_ns < 0:
+                raise ValueError("record monotonic_ns must be a non-negative integer")
             if not isinstance(data, dict):
                 raise ValueError("record data must be an object")
             timestamp = self._anchor.utc_at(monotonic_ns)
@@ -226,7 +236,7 @@ class Phase1StudyArchive:
                 self._queue_overflow_by_kind[kind] += 1
                 raise ArchiveQueueFull("archive writer queue is full") from exc
             self._next_sequence += 1
-            self._last_monotonic_ns = monotonic_ns
+            self._maximum_monotonic_ns = max(self._maximum_monotonic_ns, monotonic_ns)
             return sequence
 
     def finalize(
@@ -286,7 +296,7 @@ class Phase1StudyArchive:
             checksum_text = "".join(f"{item['sha256']}  {name}\n" for name, item in sorted(artifacts.items()))
             _write_exclusive(self._directory_fd, "SHA256SUMS", checksum_text.encode("ascii"))
 
-            finalized_mono_ns = max(time.monotonic_ns(), self._last_monotonic_ns)
+            finalized_mono_ns = max(time.monotonic_ns(), self._maximum_monotonic_ns)
             manifest: dict[str, object] = {
                 "schema": MANIFEST_SCHEMA,
                 "session_id": self.session_id,
