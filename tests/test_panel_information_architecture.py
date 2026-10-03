@@ -69,6 +69,13 @@ def test_sticky_status_bar_reports_mode_and_both_axis_states() -> None:
     assert "log.hidden = false;" in html
     assert "outcomeMessage = error.message || '操作失敗';" in html
     assert "show(outcomeMessage, outcomeTone);" in html
+    assert "createAxisStopRequestQueue" in html
+    assert "isActionPending: () => actionCyclePending" in html
+    assert "waitForAction: waitForActionCycle" in html
+    assert "if (queued) show('停止已排入佇列，將在目前操作完成後送出。', 'warning');" in html
+    assert "const request = axisStopRequests.request(id);" in html
+    assert "request.promise.catch(error => {" in html
+    assert "show(error.message || '停止請求失敗，結果未確認。', 'error');" in html
     assert 'id="active-control-mode"' in shell
     assert 'id="pan-control-state"' in shell
     assert 'id="tilt-control-state"' in shell
@@ -281,8 +288,9 @@ def test_motor_actions_use_freshness_interlocks_and_keep_stop_manual_cut_availab
     assert "releaseButton.disabled = torqueControls.releaseDisabled" in html
     assert "powerOnDisabled" in html
     assert "manualCutDisabled" in html
-    assert "card.querySelector('[data-stop]').disabled = axisStopControlState({actionBusy}).disabled" in html
+    assert "card.querySelector('[data-stop]').disabled = axisStopControlState().disabled" in html
     assert "action(() => requestBestEffortAxisStop(id))" in html
+    assert "requestAxisStop(id);" in html
     assert "const result = await call('/api/motor/stop'" in html
     assert "資料過期；本軸數值已隱藏（最後狀態更新 ${ageLabel}）" in html
     assert "readback.kind !== 'current'" in html

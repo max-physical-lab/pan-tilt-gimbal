@@ -508,6 +508,7 @@
       isControlStatusFresh,
       motorPowerControlState,
     } from '/gimbal_control_interlocks.mjs';
+    import {createAxisStopRequestQueue} from '/gimbal_stop_requests.mjs';
     const log = document.querySelector('#log');
     const show = (value, tone = 'info') => {
       log.textContent = typeof value === 'string' ? value : JSON.stringify(value, null, 2);
@@ -1786,6 +1787,8 @@
     let cameraReason = 'service_not_installed';
     let cameraBusy = false;
     let actionBusy = false;
+    let actionCyclePending = false;
+    let actionCycleSettled = Promise.resolve();
     let cameraFrameVersion = 0;
     let cameraRetryTimer = null;
     function clearCameraRetry() {
@@ -1889,7 +1892,7 @@
       card.querySelector('[data-disable]').disabled = true;
       card.querySelector('[data-enable]').setAttribute('aria-pressed', 'false');
       card.querySelector('[data-disable]').setAttribute('aria-pressed', 'false');
-      card.querySelector('[data-stop]').disabled = axisStopControlState({actionBusy}).disabled;
+      card.querySelector('[data-stop]').disabled = axisStopControlState().disabled;
       card.querySelector('[data-zero]').disabled = true;
     }
 
@@ -1979,7 +1982,7 @@
       releaseButton.disabled = torqueControls.releaseDisabled;
       holdButton.setAttribute('aria-pressed', String(axis.can_enabled === true));
       releaseButton.setAttribute('aria-pressed', String(axis.can_enabled === false));
-      card.querySelector('[data-stop]').disabled = axisStopControlState({actionBusy}).disabled;
+      card.querySelector('[data-stop]').disabled = axisStopControlState().disabled;
       card.querySelector('[data-zero]').disabled = actionBusy || !statusFresh || !motorPowerOn || hasPositionReference;
     }
     function renderUnavailable() {
@@ -2559,7 +2562,13 @@
       await controlStatusRefresh.refresh();
     }
     async function action(fn, successMessage = '完成') {
-      if (actionBusy) return false;
+      if (actionCyclePending) {
+        show('目前操作仍在確認狀態，請稍候再試。', 'warning');
+        return false;
+      }
+      let resolveActionCycle;
+      actionCycleSettled = new Promise(resolve => { resolveActionCycle = resolve; });
+      actionCyclePending = true;
       // Discard cached status requests that began before this control mutation.
       controlStatusRefresh.invalidate();
       actionBusy = true;
@@ -2580,8 +2589,13 @@
         actionBusy = false;
         // Require a fresh status read after the mutation before showing confirmation.
         controlStatusRefresh.invalidate();
-        await refresh();
-        show(outcomeMessage, outcomeTone);
+        try {
+          await refresh();
+          show(outcomeMessage, outcomeTone);
+        } finally {
+          actionCyclePending = false;
+          resolveActionCycle();
+        }
       }
       return succeeded;
     }
@@ -2619,6 +2633,25 @@
       const outcome = bestEffortStopOutcome(result);
       if (!outcome.accepted) throw new Error(outcome.message);
       return outcome.message;
+    }
+    async function waitForActionCycle() {
+      while (actionCyclePending) await actionCycleSettled;
+    }
+    const axisStopRequests = createAxisStopRequestQueue({
+      isActionPending: () => actionCyclePending,
+      waitForAction: waitForActionCycle,
+      onAccepted: (id, {queued}) => {
+        revokeBrowserSpeedIntent(id);
+        if (queued) show('停止已排入佇列，將在目前操作完成後送出。', 'warning');
+      },
+      submit: id => action(() => requestBestEffortAxisStop(id)),
+    });
+    function requestAxisStop(id) {
+      const request = axisStopRequests.request(id);
+      request.promise.catch(error => {
+        console.error(error);
+        show(error.message || '停止請求失敗，結果未確認。', 'error');
+      });
     }
     function startSpeedHeartbeat(id) {
       const state = speedState.get(id);
@@ -2828,8 +2861,7 @@
         window.addEventListener('blur', releaseAnyHeldInput);
       }
       card.querySelector('[data-stop]').addEventListener('click', () => {
-        revokeBrowserSpeedIntent(id);
-        action(() => requestBestEffortAxisStop(id));
+        requestAxisStop(id);
       });
       card.querySelector('[data-zero]').addEventListener('click', () => action(() => call('/api/motor/zero', {
         method: 'POST', body: JSON.stringify({node_id: id})

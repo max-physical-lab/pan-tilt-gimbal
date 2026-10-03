@@ -37,8 +37,7 @@ def test_stale_status_locks_torque_and_power_on_but_preserves_manual_cut() -> No
       assert.deepEqual(axisReadbackPresentation({
         online: false, error: 'motor power GPIO17 is off', statusAgeSeconds: 0.1,
       }), {kind: 'power_off'});
-      assert.deepEqual(axisStopControlState({actionBusy: false}), {disabled: false});
-      assert.deepEqual(axisStopControlState({actionBusy: true}), {disabled: true});
+      assert.deepEqual(axisStopControlState(), {disabled: false});
       assert.deepEqual(bestEffortStopOutcome({status: 'ok'}), {
         accepted: true, message: '停止命令已回應；正在確認最新狀態。',
       });

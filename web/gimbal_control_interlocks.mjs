@@ -16,10 +16,11 @@ export function axisReadbackPresentation({online, error, statusAgeSeconds}) {
   return {kind: 'current'};
 }
 
-export function axisStopControlState({actionBusy}) {
+export function axisStopControlState() {
   // Stop is best-effort even when status or power readback is unavailable.
-  // The API owner decides whether this means F6 zero speed or a planned stop.
-  return {disabled: Boolean(actionBusy)};
+  // The API owner chooses the correct stop command and the panel serializes it
+  // behind any mutation already in progress.
+  return {disabled: false};
 }
 
 export function bestEffortStopOutcome(result) {
