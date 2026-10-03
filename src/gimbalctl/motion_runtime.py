@@ -31,6 +31,7 @@ from .motion import (
     MotionMode,
     MotionReference,
 )
+from .motion_trace import PositionSendTrace, distribution, samples_after
 
 
 POSITION_UPDATE_RATE_HZ = 100
@@ -280,8 +281,7 @@ class _AxisMotionState:
     last_reference: Any | None = None
     last_sent_coordinate_counts: int | None = None
     last_sent_at: float = 0.0
-    send_times: deque[float] = field(default_factory=lambda: deque(maxlen=256))
-    write_durations_ms: deque[float] = field(default_factory=lambda: deque(maxlen=256))
+    position_trace: PositionSendTrace = field(default_factory=PositionSendTrace)
     observed_velocity_samples: deque[dict[str, Any]] = field(
         default_factory=lambda: deque(maxlen=8192)
     )
@@ -290,9 +290,6 @@ class _AxisMotionState:
     )
     encoder_feedback_sequence: int = 0
     encoder_feedback_dropped: int = 0
-    sent_trace: deque[dict[str, Any]] = field(default_factory=lambda: deque(maxlen=8192))
-    trace_sequence: int = 0
-    trace_dropped: int = 0
     command_count: int = 0
     due_tick_count: int = 0
     scheduled_tick_count: int = 0
@@ -588,15 +585,11 @@ class PlannedMotionRuntime:
             state.busy_ticks = 0
             state.missed_deadlines = 0
             state.scheduled_tick_count = 0
-            state.send_times.clear()
-            state.write_durations_ms.clear()
-            state.sent_trace.clear()
+            state.position_trace.reset()
             state.observed_velocity_samples.clear()
             state.encoder_feedback_samples.clear()
             state.encoder_feedback_sequence = 0
             state.encoder_feedback_dropped = 0
-            state.trace_sequence = 0
-            state.trace_dropped = 0
             state.tracking_error_degrees = None
             state.tracking_speed_dps = None
             state.tracking_samples = 0
@@ -1893,18 +1886,7 @@ class PlannedMotionRuntime:
             state.command_count += 1
             if not setpoint.is_hold:
                 state.successful_f5_write_count += 1
-            state.send_times.append(sent_at)
-            if write_duration_ms is not None:
-                state.write_durations_ms.append(write_duration_ms)
-            state.trace_sequence += 1
-            if len(state.sent_trace) == state.sent_trace.maxlen:
-                state.trace_dropped += 1
-            trace_sample = {
-                "sequence": state.trace_sequence,
-                "monotonic": round(sent_at, 6),
-                "can_write_duration_ms": (
-                    None if write_duration_ms is None else round(write_duration_ms, 3)
-                ),
+            trace_fields = {
                 "generation": setpoint.generation,
                 "target_coordinate_counts": setpoint.target_coordinate_counts,
                 "speed_limit_rpm": setpoint.speed_limit_rpm,
@@ -1918,8 +1900,12 @@ class PlannedMotionRuntime:
                 "mode": setpoint.mode.value,
             }
             if setpoint.is_hold:
-                trace_sample["hold"] = True
-            state.sent_trace.append(trace_sample)
+                trace_fields["hold"] = True
+            state.position_trace.append(
+                sent_at=sent_at,
+                write_duration_ms=write_duration_ms,
+                fields=trace_fields,
+            )
 
     def trace_snapshot(
         self,
@@ -1937,18 +1923,22 @@ class PlannedMotionRuntime:
             raise ValueError("limit must be an integer from 1 to 2048")
         with self._lock:
             state = self._axes[node_id]
-            samples = [
-                dict(sample)
-                for sample in state.sent_trace
-                if sample["sequence"] > after_sequence
-            ][:limit]
-            oldest = state.sent_trace[0]["sequence"] if state.sent_trace else None
-            latest = state.trace_sequence
+            samples = samples_after(
+                state.position_trace.samples,
+                after_sequence=after_sequence,
+                limit=limit,
+            )
+            oldest = (
+                state.position_trace.samples[0]["sequence"]
+                if state.position_trace.samples
+                else None
+            )
+            latest = state.position_trace.sequence
             return {
                 "node_id": node_id,
                 "first_available_sequence": oldest,
                 "latest_sequence": latest,
-                "dropped_samples": state.trace_dropped,
+                "dropped_samples": state.position_trace.dropped,
                 "samples": samples,
             }
 
@@ -2128,14 +2118,7 @@ class PlannedMotionRuntime:
 
     def _snapshot_axis(self, state: _AxisMotionState, now: float) -> dict[str, Any]:
         reference = state.last_reference
-        recent = [sent_at for sent_at in state.send_times if now - sent_at <= 1.0]
-        rate = None
-        if len(recent) >= 2 and recent[-1] > recent[0]:
-            rate = (len(recent) - 1) / (recent[-1] - recent[0])
-        intervals_ms = [
-            (second - first) * 1000.0
-            for first, second in zip(recent, recent[1:])
-        ]
+        rate, intervals_ms = state.position_trace.update_metrics(now)
         return {
             "node_id": state.profile.node_id,
             "mode": "planned_position" if state.planner is not None else "speed",
@@ -2231,12 +2214,12 @@ class PlannedMotionRuntime:
             "command_count": state.command_count,
             "successful_f5_write_count": state.successful_f5_write_count,
             "due_tick_count": state.due_tick_count,
-            "trace_sequence": state.trace_sequence,
-            "trace_dropped_samples": state.trace_dropped,
+            "trace_sequence": state.position_trace.sequence,
+            "trace_dropped_samples": state.position_trace.dropped,
             "measured_update_rate_hz": None if rate is None else round(rate, 1),
             "position_update_rate_hz": rate,
-            "update_interval_ms": self._distribution(intervals_ms),
-            "can_write_duration_ms": self._distribution(list(state.write_durations_ms)),
+            "update_interval_ms": distribution(intervals_ms),
+            "can_write_duration_ms": distribution(list(state.position_trace.write_durations_ms)),
             "scheduled_tick_count": state.scheduled_tick_count,
             "deadline_miss_ratio": (
                 None
@@ -2259,25 +2242,7 @@ class PlannedMotionRuntime:
             "write_error": state.write_error,
         }
 
-    @staticmethod
-    def _distribution(values: Sequence[float]) -> dict[str, float | int] | None:
-        if not values:
-            return None
-        ordered = sorted(values)
-
-        def percentile(fraction: float) -> float:
-            index = min(len(ordered) - 1, math.ceil(fraction * len(ordered)) - 1)
-            return ordered[max(0, index)]
-
-        return {
-            "count": len(ordered),
-            "min": round(ordered[0], 3),
-            "mean": round(sum(ordered) / len(ordered), 3),
-            "p50": round(percentile(0.50), 3),
-            "p95": round(percentile(0.95), 3),
-            "p99": round(percentile(0.99), 3),
-            "max": round(ordered[-1], 3),
-        }
+    _distribution = staticmethod(distribution)
 
     @staticmethod
     def _finite_angle(value: float, name: str) -> float:

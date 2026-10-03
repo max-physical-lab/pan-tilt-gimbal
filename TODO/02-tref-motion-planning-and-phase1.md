@@ -17,6 +17,8 @@
 ## 目前程式進度（未部署、未做實機驗證）
 
 - **Gate 1 純規劃器拆分已完成（僅程式碼）**：commit `fecd41ff93a13f00f19608948116ce7d502defdf` 將原 `motion.py` 拆為 `motion_types.py`、`motion_profiles.py`、`axis_planner.py`、`coordinated_planner.py`。`motion.py` 保留舊 import path 的相容 re-export；`pointing_geometry.py` 已直接依賴協調規劃器。拆分未改規劃演算法，原 11 個 domain／planner 定義的 AST 比對一致；新 domain modules 最大 384 行，且沒有 API、硬體、檔案或儲存依賴。
+- **Gate 2 第一個窄切片：位置送出 trace store 拆分（僅程式碼）**：將 F5 位置寫入時間、CAN 寫入耗時、trace ring/cursor/drop 計數，以及更新間隔與分布指標抽至 `motion_trace.py`。`PlannedMotionRuntime` 仍持有鎖並提供時間，CAN 發送和控制狀態也仍留在 runtime facade；speed-readback 與 encoder-feedback trace 尚未拆分。舊 snapshot 欄位順序、位置 trace 欄位順序、ring 容量與序號語義由 contract/unit tests 固定，並把新模組加入 API identity 與 monolithic release/deployer 精確檔案閉包。這只是 Gate 2 的第一個責任切片，不代表整個 runtime 拆分完成。
+- **Gate 2 切片驗證**：位置 runtime/trace、release identity 與 monolithic artifact/hash closure 的指定測試共 54 passed；`uv run ruff check .` 和 `git diff --check` 通過。未跑全 repo 測試，未發布、未操作實機。從基底執行較廣的 runtime/release 測試時，既有 4 個 camera-stream adapter SHA pin mismatch 仍失敗（engine 實際 `697a9356…`、核准 `fc82af9b…`），不屬於本切片；本切片更新的是 control-runtime deployer hash。
 - **驗證紀錄**：planner 相關測試 199 項通過；全 repo `uv run ruff check .` 與 `git diff --check` 通過。全 repo `uv run pytest -q` 為 909 passed、4 failed；4 項都在 `tests/test_gimbal_release.py` 的 camera-stream adapter hash pin 測試，指向基底已提交 engine 檔案雜湊 `697a9356…` 與核准雜湊 `fc82af9b…` 不符，與 planner 拆分無關。此 Gate 沒有部署或操作實機。
 - `src/gimbalctl/pointing_geometry.py` 已提供並測試保留 Pan/Tilt winding 的座標路徑長度，以及 `T_ref × L / π` 換算。
 - operator 路徑 API 已採用 `t_ref_seconds` 和 `update_rate_hz`；起點取自兩軸已擷取參考後的 settled software pose，兩軸以一次耦合規劃請求送出。

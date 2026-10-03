@@ -193,6 +193,7 @@ def test_control_runtime_artifact_closure_covers_api_imports_and_runtime_identit
         "src/gimbalctl/pointing_geometry.py",
         "src/gimbalctl/operator_motion_path.py",
         "src/gimbalctl/coordinated_retarget.py",
+        "src/gimbalctl/motion_trace.py",
         "src/gimbalctl/trajectory_polynomial.py",
         "src/gimbalctl/axis_planner.py",
         "src/gimbalctl/coordinated_planner.py",

@@ -730,6 +730,115 @@ def test_f5_trace_preserves_command_timing_and_detects_cursor_gaps() -> None:
     assert runtime.trace_snapshot(1, after_sequence=1)["samples"] == []
 
 
+def test_motion_snapshot_and_position_trace_schema_order_remain_compatible() -> None:
+    runtime = PlannedMotionRuntime()
+    runtime.capture_reference(
+        1,
+        coordinate_counts=10_000,
+        speed_rpm=0,
+        minimum_angle_deg=-30,
+        maximum_angle_deg=30,
+        now=1.0,
+    )
+    runtime.set_target(1, 1.0, now=1.0)
+    setpoint = runtime.step(0.01, now=1.01)[0]
+    runtime.mark_sent(setpoint, sent_at=1.01, write_duration_ms=0.25)
+
+    snapshot = runtime.snapshot(now=1.02)
+    trace = runtime.trace_snapshot(1)
+
+    assert tuple(snapshot) == (
+        "status",
+        "controller",
+        "requested_update_rate_hz",
+        "supported_update_rates_hz",
+        "coordinated_path",
+        "axis_coordinates",
+        "axes",
+    )
+    assert tuple(snapshot["axes"]["1"]) == (
+        "node_id",
+        "mode",
+        "state",
+        "reference_captured",
+        "reference_coordinate_counts",
+        "position_range_degrees",
+        "gear_reduction_ratio_motor_rev_per_platform_rev",
+        "motor_subdivision",
+        "f5_speed_command_scale",
+        "max_velocity_degrees_per_second",
+        "max_acceleration_degrees_per_second_squared",
+        "max_jerk_degrees_per_second_cubed",
+        "f5_speed_limit_rpm",
+        "f5_speed_command_value",
+        "f5_effective_speed_limit_motor_rpm",
+        "f5_effective_speed_limit_degrees_per_second",
+        "f5_acceleration_parameter",
+        "target_degrees",
+        "tracking_error_degrees",
+        "position_accuracy_within_tolerance",
+        "tracking_speed_degrees_per_second",
+        "tracking_samples",
+        "stationary_feedback_samples",
+        "endpoint_correction_count",
+        "endpoint_correction_attempts",
+        "endpoint_correction_last_error_degrees",
+        "feedback_age_seconds",
+        "planned_position_degrees",
+        "planned_velocity_degrees_per_second",
+        "planned_acceleration_degrees_per_second_squared",
+        "planned_jerk_degrees_per_second_cubed",
+        "trajectory_remaining_seconds",
+        "planned_peak_velocity_degrees_per_second",
+        "planned_peak_acceleration_degrees_per_second_squared",
+        "planned_peak_jerk_degrees_per_second_cubed",
+        "velocity_cap_reached",
+        "observed_peak_velocity_degrees_per_second",
+        "last_sent_coordinate_counts",
+        "last_send_age_seconds",
+        "command_count",
+        "successful_f5_write_count",
+        "due_tick_count",
+        "trace_sequence",
+        "trace_dropped_samples",
+        "measured_update_rate_hz",
+        "position_update_rate_hz",
+        "update_interval_ms",
+        "can_write_duration_ms",
+        "scheduled_tick_count",
+        "deadline_miss_ratio",
+        "command_loss_ratio",
+        "busy_tick_count",
+        "missed_deadline_count",
+        "f5_write_error_count",
+        "stale_generation_write_count",
+        "encoder_feedback_sequence",
+        "encoder_feedback_dropped_samples",
+        "write_error",
+    )
+    assert tuple(trace) == (
+        "node_id",
+        "first_available_sequence",
+        "latest_sequence",
+        "dropped_samples",
+        "samples",
+    )
+    assert tuple(trace["samples"][0]) == (
+        "sequence",
+        "monotonic",
+        "can_write_duration_ms",
+        "generation",
+        "target_coordinate_counts",
+        "speed_limit_rpm",
+        "acceleration",
+        "position_degrees",
+        "velocity_degrees_per_second",
+        "planned_acceleration_degrees_per_second_squared",
+        "planned_jerk_degrees_per_second_cubed",
+        "mode",
+    )
+
+
 def test_coordinated_waypoint_runtime_stops_at_end_and_requires_both_encoder_settles() -> None:
     runtime = PlannedMotionRuntime(update_rate_hz=200)
     for node_id in (1, 2):
