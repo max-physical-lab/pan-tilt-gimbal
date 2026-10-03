@@ -349,5 +349,5 @@ Append-only study storage / manifest / offline report
 - 本次只依本機 source、tests、deploy units 和 docs 做靜態盤點，沒有呼叫 Lyra 或讀取實際運行版本；實機現況仍未知。
 - 尚未讀取 Lyra 的實際運行版本／unit；因此無法判定該機當下使用哪個 API process、panel pose client 是否對應運行版本、或 endpoint 實際是否可用。
 - `docs/gimbal-motion-phase1-study.md` 仍保留舊 duration-study endpoint/candidate 的歷史操作內容；`TODO/02-tref-motion-planning-and-phase1.md` 已記錄目前 Phase 1 的 `T_ref` 方法。Gate 4 前置是把操作文件標記為歷史相容並同步到現行流程；這份重構計畫不改研究門檻。
-- 本文件所列 A/B 是本地兩輪靜態自審，不能算獨立代理 review。之後整合的 metrics、Encoder archive report 與 AxisPositionState 程式切片另有代理 review；各自 review 範圍和結果記於上方進度紀錄，不能倒推成這份計畫文件本身受過獨立審查。
+- 本文件所列 A/B 是本地兩輪靜態自審，不能算獨立代理 review。之後整合的 metrics 與 AxisPositionState 程式切片另有代理 review；review 範圍和結果記於上方進度紀錄，不能倒推成這份計畫文件本身受過獨立審查。
 - 本文件不修改原始碼、測試、release 設定或 `experiments/` 資料。
