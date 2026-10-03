@@ -283,19 +283,39 @@ def test_encoder_trace_returns_settling_readbacks_with_sequences() -> None:
     runtime.set_target(1, 0.0, now=0.0)
     setpoint = runtime.step(0.01, now=0.01)[0]
     runtime.mark_sent(setpoint, sent_at=0.01)
+    runtime.record_motion_encoder_readback_error(
+        1,
+        error="CanTimeout: delayed settle read",
+        now=0.05,
+    )
     for index in range(3):
-        runtime.update_feedback(
+        state = runtime.update_feedback(
             1,
             coordinate_counts=setpoint.target_coordinate_counts,
             speed_rpm=0,
             now=0.1 + index * 0.1,
         )
+        if index == 0:
+            assert state["stationary_feedback_samples"] == 0
 
-    trace = runtime.encoder_trace_snapshot(1, limit=2)
+    trace = runtime.encoder_trace_snapshot(1, after_sequence=1, limit=2)
     assert trace["sample_source"] == "SERVO42D 0x31 trajectory/settle encoder readback"
-    assert trace["latest_sequence"] == 3
-    assert [sample["sequence"] for sample in trace["samples"]] == [1, 2]
+    assert trace["latest_sequence"] == 4
+    assert [sample["sequence"] for sample in trace["samples"]] == [2, 3]
     assert trace["samples"][0]["tracking_error_degrees"] == pytest.approx(0.0)
+    assert tuple(trace["samples"][0]) == (
+        "sequence",
+        "sample_kind",
+        "status",
+        "monotonic",
+        "coordinate_counts",
+        "relative_position_degrees",
+        "speed_rpm",
+        "speed_degrees_per_second",
+        "target_degrees",
+        "tracking_error_degrees",
+        "endpoint_correction_count",
+    )
 
 
 def test_motion_encoder_trace_derives_continuous_velocity_and_preserves_errors() -> None:
@@ -316,6 +336,11 @@ def test_motion_encoder_trace_derives_continuous_velocity_and_preserves_errors()
         now=0.02,
     )
     counts_per_degree = runtime._axes[1].profile.position_counts_per_platform_degree
+    runtime.record_motion_encoder_readback_error(
+        1,
+        error="CanTimeout: skipped velocity sample",
+        now=0.025,
+    )
     runtime.step(0.01, now=0.03)
     runtime.record_motion_encoder_readback(
         1,
@@ -330,18 +355,37 @@ def test_motion_encoder_trace_derives_continuous_velocity_and_preserves_errors()
 
     trace = runtime.encoder_trace_snapshot(1)
     assert first["encoder_feedback_sequence"] == 1
-    assert trace["latest_sequence"] == 3
-    assert trace["samples"][1]["sample_kind"] == "motion_encoder"
-    assert trace["samples"][1]["encoder_velocity_degrees_per_second"] == pytest.approx(
+    assert trace["latest_sequence"] == 4
+    assert trace["samples"][1]["status"] == "read_error"
+    assert trace["samples"][2]["sample_kind"] == "motion_encoder"
+    assert trace["samples"][2]["encoder_velocity_degrees_per_second"] == pytest.approx(
         30.0,
         abs=0.05,
     )
-    assert trace["samples"][1]["encoder_velocity_radians_per_second"] == pytest.approx(
+    assert trace["samples"][2]["encoder_velocity_radians_per_second"] == pytest.approx(
         30.0 * math.pi / 180.0,
         abs=1e-3,
     )
-    assert trace["samples"][1]["velocity_error_degrees_per_second"] is not None
-    assert trace["samples"][2]["status"] == "read_error"
+    assert trace["samples"][2]["velocity_error_degrees_per_second"] is not None
+    assert trace["samples"][3]["status"] == "read_error"
+    assert tuple(trace["samples"][2]) == (
+        "sequence",
+        "sample_kind",
+        "status",
+        "monotonic",
+        "coordinate_counts",
+        "relative_position_degrees",
+        "tracking_error_degrees",
+        "planned_position_degrees",
+        "planned_velocity_degrees_per_second",
+        "planned_velocity_radians_per_second",
+        "encoder_velocity_degrees_per_second",
+        "encoder_velocity_radians_per_second",
+        "velocity_error_degrees_per_second",
+        "sample_interval_seconds",
+        "target_degrees",
+        "endpoint_correction_count",
+    )
 
 
 def test_capture_uses_axis_specific_scales_and_bounded_relative_limits() -> None:
@@ -743,9 +787,22 @@ def test_motion_snapshot_and_position_trace_schema_order_remain_compatible() -> 
     runtime.set_target(1, 1.0, now=1.0)
     setpoint = runtime.step(0.01, now=1.01)[0]
     runtime.mark_sent(setpoint, sent_at=1.01, write_duration_ms=0.25)
+    runtime.record_speed_readback_error(
+        1,
+        error="CanTimeout: speed read",
+        now=1.015,
+        request_started_at=1.01,
+    )
+    runtime.record_motion_encoder_readback_error(
+        1,
+        error="CanTimeout: encoder read",
+        now=1.015,
+    )
 
     snapshot = runtime.snapshot(now=1.02)
     trace = runtime.trace_snapshot(1)
+    speed_trace = runtime.speed_trace_snapshot(1)
+    encoder_trace = runtime.encoder_trace_snapshot(1)
 
     assert tuple(snapshot) == (
         "status",
@@ -836,6 +893,40 @@ def test_motion_snapshot_and_position_trace_schema_order_remain_compatible() -> 
         "planned_acceleration_degrees_per_second_squared",
         "planned_jerk_degrees_per_second_cubed",
         "mode",
+    )
+    assert tuple(speed_trace) == (
+        "node_id",
+        "first_available_sequence",
+        "latest_sequence",
+        "dropped_samples",
+        "samples",
+        "sample_source",
+    )
+    assert speed_trace["sample_source"] == "SERVO42D 0x32 speed readback"
+    assert tuple(speed_trace["samples"][0]) == (
+        "sequence",
+        "monotonic",
+        "status",
+        "error",
+        "request_started_monotonic",
+        "request_round_trip_seconds",
+        "velocity_degrees_per_second",
+    )
+    assert tuple(encoder_trace) == (
+        "node_id",
+        "first_available_sequence",
+        "latest_sequence",
+        "dropped_samples",
+        "samples",
+        "sample_source",
+    )
+    assert encoder_trace["sample_source"] == "SERVO42D 0x31 trajectory/settle encoder readback"
+    assert tuple(encoder_trace["samples"][0]) == (
+        "sequence",
+        "sample_kind",
+        "status",
+        "monotonic",
+        "error",
     )
 
 
@@ -1502,4 +1593,57 @@ def test_speed_trace_preserves_read_errors_without_counting_them_as_motion() -> 
     assert trace["samples"][1]["status"] == "ok"
     assert trace["samples"][1]["request_round_trip_seconds"] == pytest.approx(0.05)
     assert trace["samples"][1]["velocity_degrees_per_second"] == pytest.approx(4.0)
+    assert tuple(trace["samples"][1]) == (
+        "sequence",
+        "monotonic",
+        "status",
+        "speed_rpm",
+        "request_started_monotonic",
+        "request_round_trip_seconds",
+        "velocity_degrees_per_second",
+    )
     assert runtime.snapshot()["axes"]["1"]["observed_peak_velocity_degrees_per_second"] == pytest.approx(4.0)
+
+
+def test_trace_lifecycle_preserves_deactivate_and_capture_reset_semantics() -> None:
+    runtime = PlannedMotionRuntime()
+    runtime.record_speed_readback_error(
+        1,
+        error="CanTimeout: no speed response",
+        now=1.0,
+    )
+    runtime.record_speed_readback(1, speed_rpm=-4, now=1.1)
+    runtime.record_motion_encoder_readback_error(
+        1,
+        error="CanTimeout: no encoder response",
+        now=1.1,
+    )
+
+    runtime.deactivate_all()
+
+    speed = runtime.speed_trace_snapshot(1)
+    encoder = runtime.encoder_trace_snapshot(1)
+    assert speed["first_available_sequence"] is None
+    assert speed["latest_sequence"] == 2
+    assert speed["dropped_samples"] == 0
+    assert speed["samples"] == []
+    assert encoder["latest_sequence"] == 1
+    assert encoder["samples"][0]["status"] == "read_error"
+    assert runtime.snapshot(now=1.2)["axes"]["1"][
+        "observed_peak_velocity_degrees_per_second"
+    ] == 0.0
+
+    runtime.capture_reference(
+        1,
+        coordinate_counts=0,
+        speed_rpm=0,
+        minimum_angle_deg=-30,
+        maximum_angle_deg=30,
+        now=2.0,
+    )
+    speed = runtime.speed_trace_snapshot(1)
+    encoder = runtime.encoder_trace_snapshot(1)
+    assert speed["latest_sequence"] == speed["dropped_samples"] == 0
+    assert speed["first_available_sequence"] is None
+    assert encoder["latest_sequence"] == encoder["dropped_samples"] == 0
+    assert encoder["first_available_sequence"] is None

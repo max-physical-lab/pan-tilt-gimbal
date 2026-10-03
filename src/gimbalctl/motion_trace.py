@@ -16,6 +16,7 @@ from typing import Any
 
 POSITION_TIMING_CAPACITY = 256
 POSITION_TRACE_CAPACITY = 8192
+FEEDBACK_TRACE_CAPACITY = 8192
 
 
 def samples_after(
@@ -113,3 +114,134 @@ class PositionSendTrace:
             for first, second in zip(recent, recent[1:])
         ]
         return rate, intervals_ms
+
+
+@dataclass
+class _SequencedTraceRows:
+    """Shared bounded row storage for readback traces."""
+
+    samples: deque[dict[str, Any]] = field(
+        default_factory=lambda: deque(maxlen=FEEDBACK_TRACE_CAPACITY)
+    )
+    sequence: int = 0
+    dropped: int = 0
+
+    def append(self, fields: Mapping[str, Any]) -> dict[str, Any]:
+        self.sequence += 1
+        sample = {"sequence": self.sequence, **fields}
+        if len(self.samples) == self.samples.maxlen:
+            self.dropped += 1
+        self.samples.append(sample)
+        return sample
+
+    def reset(self) -> None:
+        self.samples.clear()
+        self.sequence = 0
+        self.dropped = 0
+
+    def clear_samples(self) -> None:
+        self.samples.clear()
+
+    @property
+    def first_available_sequence(self) -> int | None:
+        return None if not self.samples else self.samples[0]["sequence"]
+
+    def snapshot_samples(self, *, after_sequence: int, limit: int) -> list[dict[str, Any]]:
+        return samples_after(
+            self.samples,
+            after_sequence=after_sequence,
+            limit=limit,
+        )
+
+
+@dataclass
+class EncoderFeedbackTrace:
+    """Bounded 0x31 trajectory/settle rows with append and cursor ownership."""
+
+    _rows: _SequencedTraceRows = field(default_factory=_SequencedTraceRows)
+
+    @property
+    def samples(self) -> deque[dict[str, Any]]:
+        return self._rows.samples
+
+    @property
+    def sequence(self) -> int:
+        return self._rows.sequence
+
+    @property
+    def dropped(self) -> int:
+        return self._rows.dropped
+
+    @property
+    def first_available_sequence(self) -> int | None:
+        return self._rows.first_available_sequence
+
+    def append(self, fields: Mapping[str, Any]) -> dict[str, Any]:
+        # Return the same row retained in the ring: feedback correction annotates
+        # that row after the planner's decision, preserving the public trace.
+        return self._rows.append(fields)
+
+    def reset(self) -> None:
+        self._rows.reset()
+
+    def snapshot_samples(self, *, after_sequence: int, limit: int) -> list[dict[str, Any]]:
+        return self._rows.snapshot_samples(
+            after_sequence=after_sequence,
+            limit=limit,
+        )
+
+
+@dataclass
+class SpeedReadbackTrace:
+    """Bounded 0x32 rows, peak speed, and lifecycle-preserving operations."""
+
+    _rows: _SequencedTraceRows = field(default_factory=_SequencedTraceRows)
+    observed_peak_velocity_dps: float = 0.0
+
+    @property
+    def samples(self) -> deque[dict[str, Any]]:
+        return self._rows.samples
+
+    @property
+    def sequence(self) -> int:
+        return self._rows.sequence
+
+    @property
+    def dropped(self) -> int:
+        return self._rows.dropped
+
+    @property
+    def first_available_sequence(self) -> int | None:
+        return self._rows.first_available_sequence
+
+    def append(
+        self,
+        fields: Mapping[str, Any],
+        *,
+        observed_velocity_dps: float | None = None,
+    ) -> dict[str, Any]:
+        sample = self._rows.append(fields)
+        if observed_velocity_dps is not None:
+            self.observed_peak_velocity_dps = max(
+                self.observed_peak_velocity_dps,
+                abs(observed_velocity_dps),
+            )
+        return sample
+
+    def reset(self) -> None:
+        self._rows.reset()
+        self.observed_peak_velocity_dps = 0.0
+
+    def clear_samples(self) -> None:
+        """Match deactivate_all: clear rows while retaining cursors and drops."""
+
+        self._rows.clear_samples()
+
+    def reset_observed_peak(self) -> None:
+        self.observed_peak_velocity_dps = 0.0
+
+    def snapshot_samples(self, *, after_sequence: int, limit: int) -> list[dict[str, Any]]:
+        return self._rows.snapshot_samples(
+            after_sequence=after_sequence,
+            limit=limit,
+        )

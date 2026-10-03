@@ -8,7 +8,6 @@ so selecting position mode does not move or home an axis.
 
 from __future__ import annotations
 
-from collections import deque
 from dataclasses import dataclass, field
 import math
 import os
@@ -31,7 +30,13 @@ from .motion import (
     MotionMode,
     MotionReference,
 )
-from .motion_trace import PositionSendTrace, distribution, samples_after
+from .motion_trace import (
+    EncoderFeedbackTrace,
+    PositionSendTrace,
+    SpeedReadbackTrace,
+    distribution,
+    samples_after,
+)
 
 
 POSITION_UPDATE_RATE_HZ = 100
@@ -282,14 +287,8 @@ class _AxisMotionState:
     last_sent_coordinate_counts: int | None = None
     last_sent_at: float = 0.0
     position_trace: PositionSendTrace = field(default_factory=PositionSendTrace)
-    observed_velocity_samples: deque[dict[str, Any]] = field(
-        default_factory=lambda: deque(maxlen=8192)
-    )
-    encoder_feedback_samples: deque[dict[str, Any]] = field(
-        default_factory=lambda: deque(maxlen=8192)
-    )
-    encoder_feedback_sequence: int = 0
-    encoder_feedback_dropped: int = 0
+    speed_trace: SpeedReadbackTrace = field(default_factory=SpeedReadbackTrace)
+    encoder_trace: EncoderFeedbackTrace = field(default_factory=EncoderFeedbackTrace)
     command_count: int = 0
     due_tick_count: int = 0
     scheduled_tick_count: int = 0
@@ -298,9 +297,6 @@ class _AxisMotionState:
     successful_f5_write_count: int = 0
     f5_write_error_count: int = 0
     stale_generation_write_count: int = 0
-    observed_peak_velocity_dps: float = 0.0
-    observed_speed_sequence: int = 0
-    observed_speed_dropped: int = 0
     planned_profile: dict[str, Any] | None = None
     write_error: str | None = None
     tracking_error_degrees: float | None = None
@@ -586,10 +582,8 @@ class PlannedMotionRuntime:
             state.missed_deadlines = 0
             state.scheduled_tick_count = 0
             state.position_trace.reset()
-            state.observed_velocity_samples.clear()
-            state.encoder_feedback_samples.clear()
-            state.encoder_feedback_sequence = 0
-            state.encoder_feedback_dropped = 0
+            state.speed_trace.reset()
+            state.encoder_trace.reset()
             state.tracking_error_degrees = None
             state.tracking_speed_dps = None
             state.tracking_samples = 0
@@ -598,9 +592,6 @@ class PlannedMotionRuntime:
             state.endpoint_correction_count = 0
             state.endpoint_correction_attempts = 0
             state.endpoint_correction_last_error_degrees = None
-            state.observed_peak_velocity_dps = 0.0
-            state.observed_speed_sequence = 0
-            state.observed_speed_dropped = 0
             state.planned_profile = None
             state.planner = JerkLimitedAxisPlanner(
                 limits,
@@ -685,14 +676,14 @@ class PlannedMotionRuntime:
             state.state = "moving"
             state.target_deg = target
             state.planned_profile = state.planner.profile_summary()
-            state.observed_peak_velocity_dps = 0.0
+            state.speed_trace.reset_observed_peak()
             state.write_error = None
             state.tracking_error_degrees = None
             state.tracking_speed_dps = None
             state.tracking_samples = 0
             state.stationary_feedback_samples = 0
             state.endpoint_correction_attempts = 0
-            state.observed_peak_velocity_dps = 0.0
+            state.speed_trace.reset_observed_peak()
             return self._snapshot_axis(state, now)
 
     def set_waypoints(
@@ -799,7 +790,7 @@ class PlannedMotionRuntime:
                 state.tracking_samples = 0
                 state.stationary_feedback_samples = 0
                 state.endpoint_correction_attempts = 0
-                state.observed_peak_velocity_dps = 0.0
+                state.speed_trace.reset_observed_peak()
                 state.planned_profile = {
                     "duration_seconds": planner.duration_seconds,
                     "planned_peak_velocity_dps": planner.planned_peaks[node_id][0],
@@ -948,7 +939,7 @@ class PlannedMotionRuntime:
             state.tracking_samples = 0
             state.stationary_feedback_samples = 0
             state.endpoint_correction_attempts = 0
-            state.observed_peak_velocity_dps = 0.0
+            state.speed_trace.reset_observed_peak()
             state.planned_profile = {
                 "duration_seconds": retarget.duration_seconds,
                 "planned_peak_velocity_dps": retarget.planned_peaks[node_id][0],
@@ -1427,8 +1418,8 @@ class PlannedMotionRuntime:
             state.tracking_speed_dps = speed_dps
             self._record_speed_readback_locked(state, speed_rpm, speed_dps, now)
             previous_coordinate_counts = (
-                state.encoder_feedback_samples[-1].get("coordinate_counts")
-                if state.encoder_feedback_samples
+                state.encoder_trace.samples[-1].get("coordinate_counts")
+                if state.encoder_trace.samples
                 else None
             )
             encoder_position_stationary = (
@@ -1443,11 +1434,7 @@ class PlannedMotionRuntime:
                 state.stationary_feedback_samples += 1
             else:
                 state.stationary_feedback_samples = 0
-            state.encoder_feedback_sequence += 1
-            if len(state.encoder_feedback_samples) == state.encoder_feedback_samples.maxlen:
-                state.encoder_feedback_dropped += 1
-            feedback_sample = {
-                "sequence": state.encoder_feedback_sequence,
+            feedback_sample = state.encoder_trace.append({
                 "sample_kind": "settle_feedback",
                 "status": "ok",
                 "monotonic": round(now, 6),
@@ -1462,8 +1449,7 @@ class PlannedMotionRuntime:
                 "target_degrees": round(state.last_reference.position_deg, 6),
                 "tracking_error_degrees": round(error_degrees, 6),
                 "endpoint_correction_count": state.endpoint_correction_count,
-            }
-            state.encoder_feedback_samples.append(feedback_sample)
+            })
             state.last_feedback_at = now
             if (
                 abs(error_degrees) <= POSITION_TRACKING_SETTLE_TOLERANCE_DEGREES
@@ -1539,7 +1525,7 @@ class PlannedMotionRuntime:
             previous = next(
                 (
                     sample
-                    for sample in reversed(state.encoder_feedback_samples)
+                    for sample in reversed(state.encoder_trace.samples)
                     if sample.get("status") == "ok"
                     and isinstance(sample.get("coordinate_counts"), int)
                     and isinstance(sample.get("monotonic"), (int, float))
@@ -1555,11 +1541,7 @@ class PlannedMotionRuntime:
                         coordinate_counts - int(previous["coordinate_counts"])
                     ) / counts_per_degree / sample_interval_seconds
             planned_velocity_dps = float(state.last_reference.velocity_dps)
-            state.encoder_feedback_sequence += 1
-            if len(state.encoder_feedback_samples) == state.encoder_feedback_samples.maxlen:
-                state.encoder_feedback_dropped += 1
-            sample = {
-                "sequence": state.encoder_feedback_sequence,
+            state.encoder_trace.append({
                 "sample_kind": "motion_encoder",
                 "status": "ok",
                 "monotonic": round(now, 6),
@@ -1592,8 +1574,7 @@ class PlannedMotionRuntime:
                 ),
                 "target_degrees": round(float(state.last_reference.position_deg), 6),
                 "endpoint_correction_count": state.endpoint_correction_count,
-            }
-            state.encoder_feedback_samples.append(sample)
+            })
             state.tracking_error_degrees = tracking_error
             state.last_feedback_at = now
             return self._snapshot_axis(state, now)
@@ -1615,11 +1596,7 @@ class PlannedMotionRuntime:
             raise ValueError("motion time must be finite monotonic time")
         with self._lock:
             state = self._axes[node_id]
-            state.encoder_feedback_sequence += 1
-            if len(state.encoder_feedback_samples) == state.encoder_feedback_samples.maxlen:
-                state.encoder_feedback_dropped += 1
-            state.encoder_feedback_samples.append({
-                "sequence": state.encoder_feedback_sequence,
+            state.encoder_trace.append({
                 "sample_kind": "motion_encoder",
                 "status": "read_error",
                 "monotonic": round(now, 6),
@@ -1744,12 +1721,8 @@ class PlannedMotionRuntime:
             raise ValueError("speed request time must be finite and no later than its response")
         with self._lock:
             state = self._axes[node_id]
-            if len(state.observed_velocity_samples) == state.observed_velocity_samples.maxlen:
-                state.observed_speed_dropped += 1
-            state.observed_speed_sequence += 1
-            state.observed_velocity_samples.append(
+            state.speed_trace.append(
                 {
-                    "sequence": state.observed_speed_sequence,
                     "monotonic": now,
                     "status": "read_error",
                     "error": error,
@@ -1772,16 +1745,8 @@ class PlannedMotionRuntime:
         *,
         request_started_at: float | None = None,
     ) -> None:
-        if len(state.observed_velocity_samples) == state.observed_velocity_samples.maxlen:
-            state.observed_speed_dropped += 1
-        state.observed_speed_sequence += 1
-        state.observed_peak_velocity_dps = max(
-            state.observed_peak_velocity_dps,
-            abs(speed_dps),
-        )
-        state.observed_velocity_samples.append(
+        state.speed_trace.append(
             {
-                "sequence": state.observed_speed_sequence,
                 "monotonic": now,
                 "status": "ok",
                 "speed_rpm": speed_rpm,
@@ -1792,7 +1757,8 @@ class PlannedMotionRuntime:
                     else round(now - request_started_at, 6)
                 ),
                 "velocity_degrees_per_second": speed_dps,
-            }
+            },
+            observed_velocity_dps=speed_dps,
         )
 
     def speed_trace_snapshot(
@@ -1809,20 +1775,15 @@ class PlannedMotionRuntime:
             raise ValueError("limit must be an integer from 1 to 8192")
         with self._lock:
             state = self._axes[node_id]
-            samples = [
-                dict(sample)
-                for sample in state.observed_velocity_samples
-                if int(sample["sequence"]) > after_sequence
-            ][:limit]
+            samples = state.speed_trace.snapshot_samples(
+                after_sequence=after_sequence,
+                limit=limit,
+            )
             return {
                 "node_id": node_id,
-                "first_available_sequence": (
-                    None
-                    if not state.observed_velocity_samples
-                    else state.observed_velocity_samples[0]["sequence"]
-                ),
-                "latest_sequence": state.observed_speed_sequence,
-                "dropped_samples": state.observed_speed_dropped,
+                "first_available_sequence": state.speed_trace.first_available_sequence,
+                "latest_sequence": state.speed_trace.sequence,
+                "dropped_samples": state.speed_trace.dropped,
                 "samples": samples,
                 "sample_source": "SERVO42D 0x32 speed readback",
             }
@@ -1843,20 +1804,15 @@ class PlannedMotionRuntime:
             raise ValueError("limit must be an integer from 1 to 8192")
         with self._lock:
             state = self._axes[node_id]
-            samples = [
-                dict(sample)
-                for sample in state.encoder_feedback_samples
-                if int(sample["sequence"]) > after_sequence
-            ][:limit]
+            samples = state.encoder_trace.snapshot_samples(
+                after_sequence=after_sequence,
+                limit=limit,
+            )
             return {
                 "node_id": node_id,
-                "first_available_sequence": (
-                    None
-                    if not state.encoder_feedback_samples
-                    else state.encoder_feedback_samples[0]["sequence"]
-                ),
-                "latest_sequence": state.encoder_feedback_sequence,
-                "dropped_samples": state.encoder_feedback_dropped,
+                "first_available_sequence": state.encoder_trace.first_available_sequence,
+                "latest_sequence": state.encoder_trace.sequence,
+                "dropped_samples": state.encoder_trace.dropped,
                 "samples": samples,
                 "sample_source": "SERVO42D 0x31 trajectory/settle encoder readback",
             }
@@ -2016,8 +1972,8 @@ class PlannedMotionRuntime:
                 state.tracking_samples = 0
                 state.last_feedback_at = 0.0
                 state.planned_profile = None
-                state.observed_peak_velocity_dps = 0.0
-                state.observed_velocity_samples.clear()
+                state.speed_trace.reset_observed_peak()
+                state.speed_trace.clear_samples()
 
     def has_active_motion(self, node_id: int | None = None) -> bool:
         with self._lock:
@@ -2208,7 +2164,9 @@ class PlannedMotionRuntime:
             "velocity_cap_reached": (
                 None if state.planned_profile is None else state.planned_profile.get("velocity_cap_reached")
             ),
-            "observed_peak_velocity_degrees_per_second": round(state.observed_peak_velocity_dps, 4),
+            "observed_peak_velocity_degrees_per_second": round(
+                state.speed_trace.observed_peak_velocity_dps, 4
+            ),
             "last_sent_coordinate_counts": state.last_sent_coordinate_counts,
             "last_send_age_seconds": None if not state.last_sent_at else round(max(0.0, now - state.last_sent_at), 3),
             "command_count": state.command_count,
@@ -2237,8 +2195,8 @@ class PlannedMotionRuntime:
             "missed_deadline_count": state.missed_deadlines,
             "f5_write_error_count": state.f5_write_error_count,
             "stale_generation_write_count": state.stale_generation_write_count,
-            "encoder_feedback_sequence": state.encoder_feedback_sequence,
-            "encoder_feedback_dropped_samples": state.encoder_feedback_dropped,
+            "encoder_feedback_sequence": state.encoder_trace.sequence,
+            "encoder_feedback_dropped_samples": state.encoder_trace.dropped,
             "write_error": state.write_error,
         }
 
