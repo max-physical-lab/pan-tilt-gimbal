@@ -16,11 +16,13 @@
 
 ## 目前程式進度（未部署、未做實機驗證）
 
+- **Gate 1 純規劃器拆分已完成（僅程式碼）**：commit `fecd41ff93a13f00f19608948116ce7d502defdf` 將原 `motion.py` 拆為 `motion_types.py`、`motion_profiles.py`、`axis_planner.py`、`coordinated_planner.py`。`motion.py` 保留舊 import path 的相容 re-export；`pointing_geometry.py` 已直接依賴協調規劃器。拆分未改規劃演算法，原 11 個 domain／planner 定義的 AST 比對一致；新 domain modules 最大 384 行，且沒有 API、硬體、檔案或儲存依賴。
+- **驗證紀錄**：planner 相關測試 199 項通過；全 repo `uv run ruff check .` 與 `git diff --check` 通過。全 repo `uv run pytest -q` 為 909 passed、4 failed；4 項都在 `tests/test_gimbal_release.py` 的 camera-stream adapter hash pin 測試，指向基底已提交 engine 檔案雜湊 `697a9356…` 與核准雜湊 `fc82af9b…` 不符，與 planner 拆分無關。此 Gate 沒有部署或操作實機。
 - `src/gimbalctl/pointing_geometry.py` 已提供並測試保留 Pan/Tilt winding 的座標路徑長度，以及 `T_ref × L / π` 換算。
 - operator 路徑 API 已採用 `t_ref_seconds` 和 `update_rate_hz`；起點取自兩軸已擷取參考後的 settled software pose，兩軸以一次耦合規劃請求送出。
 - API status 只在上述 request contract 可用時宣告 `capabilities.t_ref_path_scaling: true`。回應會列出路徑長度、推導的 requested duration、planner configured-limit minimum，以及 requested duration 是否低於該 minimum；這些數值描述規劃輸入與計算，不代表安全時間或實機已達成時間。
 - operator request 不接受 `requested_duration_seconds`；既有研究內部的 duration 欄位仍由研究 owner 限制。相同起終點不建立零時長 planner；單位球長度為零但馬達座標改變時明確回報 scale 不受支援，不改用其他尺度。
-- 尚未完成規劃器／runtime 職責拆分、Lyra 發布和實機 Phase 1 研究；本段只記錄 repository 程式能力。
+- **仍待完成**：`motion_runtime.py` 的職責拆分；以 `T_ref` 為輸入的 Phase 1 session／執行／資料封存 workflow；Lyra 發布及運行版本讀回；實機更新率與最快可重現 `T_ref` 研究。Gate 1 只完成純 planner 模組整理，不代表上述工作已完成，也不代表已完成實機驗證。本段只記錄 repository 程式能力。
 
 ### 歷史封存與離線重算
 
@@ -40,6 +42,7 @@
 
 ## 規劃器工作包
 
+- **Gate 1 — 純規劃器 domain 拆分：完成**。成果、相容匯出與驗證範圍記於「目前程式進度」；本 Gate 不包含 runtime 重構、session workflow、發布或實機研究。
 1. **幾何與 API 垂直切片已完成程式實作**：幾何單元測試涵蓋同 Tilt 純 Pan、純 Tilt、斜向路徑、零距離、跨 Pan wrap 和 Tilt 多圈；operator API 以 captured-reference unwrapped Pan/Tilt 座標計算 `L`，並測試 `T_ref`、更新率、zero cases 和 planner minimum diagnostics。尚須完成下列 planner/runtime、發布及實機工作。
 2. 將姿態目標、路徑長度、`T_ref` 映射到現有 jerk-limited 參考曲線；沿用成熟路徑核心，不另造最小加速度標準差演算法。
 3. 起點與終點停穩；多 waypoint 中間點連續經過，不預設逐點煞停。對各軸反向、Pan wrap 和 Tilt 多圈定義清楚的路徑選擇規則。
