@@ -10,15 +10,17 @@ world-frame line of sight.
 The great-circle helpers describe viewing direction on the unit sphere and do
 not model motor turns or the mechanical route chosen by a planner. The
 Pan/Tilt-coordinate helper instead preserves unwrapped actuator deltas and
-measures the spherical arc of linear interpolation in those coordinates.
-Neither metric models axis limits, camera roll, or calibrated world-frame
-optics.
+measures the spherical arc of linear interpolation in those coordinates. The
+normalized-curve helper integrates a supplied planner trajectory, so its
+length follows the actual normalized curve instead of the waypoint polyline.
+These are nominal metrics: none models camera roll or calibrated world-frame
+optics, and the geometry helpers do not enforce axis limits.
 """
 
 from __future__ import annotations
 
 import math
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from numbers import Real
 
@@ -94,9 +96,10 @@ def pan_tilt_coordinate_path_length_radians(
 
     Multi-waypoint input is measured as the sum of these piecewise linear
     coordinate segments. This is a path-scale metric for the nominal
-    captured-reference coordinate model; it is not an exact length claim for
-    a future planner that rounds or continuously blends waypoints. A single
-    waypoint has zero length.
+    captured-reference coordinate model; it is not the exact length of a
+    planner curve that continuously blends waypoints. Use
+    :func:`normalized_pan_tilt_curve_length_radians` when a planner sampler is
+    available. A single waypoint has zero length.
     """
 
     if not isinstance(points, Sequence) or not points:
@@ -114,6 +117,167 @@ def pan_tilt_coordinate_path_length_radians(
         raise ValueError("coordinate path length is not finite") from exc
     if not math.isfinite(length):
         raise ValueError("coordinate path length is not finite")
+    return length
+
+
+def normalized_pan_tilt_curve_length_radians(
+    sample_normalized: Callable[[float], Mapping[int, Sequence[float]]],
+    segment_boundaries: Sequence[float],
+    *,
+    pan_axis: int,
+    tilt_axis: int,
+) -> float:
+    """Integrate the spherical length of a planner's normalized Pan/Tilt curve.
+
+    ``sample_normalized(u)`` must return, for each axis, at least
+    ``(position_degrees, d(position_degrees)/du)`` where ``u`` is normalized
+    path time in ``[0, 1]``. Boundaries split integration at planner knots.
+    The metric follows the actual interpolated curve and preserves actuator
+    winding through the derivatives; it is still nominal unit-sphere
+    line-of-sight length, not a world-calibrated camera pose or mechanical
+    travel metric.
+
+    Composite Simpson integration refines each knot interval until successive
+    estimates converge. A coarse coordinate-variation pass chooses a minimum
+    resolution so multi-turn paths do not alias at the initial Simpson grid.
+    """
+
+    if not callable(sample_normalized):
+        raise ValueError("sample_normalized must be callable")
+    if (
+        isinstance(pan_axis, bool)
+        or not isinstance(pan_axis, int)
+        or isinstance(tilt_axis, bool)
+        or not isinstance(tilt_axis, int)
+        or pan_axis == tilt_axis
+    ):
+        raise ValueError("pan_axis and tilt_axis must be distinct integer axis identifiers")
+    if not isinstance(segment_boundaries, Sequence) or len(segment_boundaries) < 2:
+        raise ValueError("segment_boundaries must include normalized start and end")
+    boundaries = tuple(
+        _finite_real(f"segment_boundaries[{index}]", value)
+        for index, value in enumerate(segment_boundaries)
+    )
+    if boundaries[0] != 0.0 or boundaries[-1] != 1.0:
+        raise ValueError("segment_boundaries must start at 0 and end at 1")
+    if any(right <= left for left, right in zip(boundaries, boundaries[1:])):
+        raise ValueError("segment_boundaries must be strictly increasing")
+
+    def coordinates(progress: float) -> tuple[float, float, float, float]:
+        try:
+            sample = sample_normalized(progress)
+        except (ArithmeticError, OverflowError) as exc:
+            raise ValueError("normalized curve sample is not finite") from exc
+        if not isinstance(sample, Mapping):
+            raise ValueError("normalized curve sample must map axis identifiers to derivatives")
+        try:
+            pan = sample[pan_axis]
+            tilt = sample[tilt_axis]
+        except KeyError as exc:
+            raise ValueError("normalized curve sample omitted Pan or Tilt") from exc
+        if (
+            not isinstance(pan, Sequence)
+            or isinstance(pan, (str, bytes))
+            or len(pan) < 2
+            or not isinstance(tilt, Sequence)
+            or isinstance(tilt, (str, bytes))
+            or len(tilt) < 2
+        ):
+            raise ValueError("each normalized axis sample needs position and first derivative")
+        pan_position = _finite_real("normalized Pan position", pan[0])
+        pan_rate = _finite_real("normalized Pan derivative", pan[1])
+        tilt_position = _finite_real("normalized Tilt position", tilt[0])
+        tilt_rate = _finite_real("normalized Tilt derivative", tilt[1])
+        return pan_position, tilt_position, pan_rate, tilt_rate
+
+    sample_cache: dict[float, tuple[float, float, float, float]] = {}
+
+    def coordinate_sample(progress: float) -> tuple[float, float, float, float]:
+        if progress not in sample_cache:
+            sample_cache[progress] = coordinates(progress)
+        return sample_cache[progress]
+
+    def spherical_speed(progress: float) -> float:
+        _, tilt_position, pan_rate, tilt_rate = coordinate_sample(progress)
+        try:
+            pan_rate_rad = math.radians(pan_rate)
+            tilt_rate_rad = math.radians(tilt_rate)
+            speed = math.hypot(
+                tilt_rate_rad,
+                math.cos(math.radians(tilt_position)) * pan_rate_rad,
+            )
+        except (OverflowError, ValueError) as exc:
+            raise ValueError("normalized curve speed is outside the supported numeric range") from exc
+        if not math.isfinite(speed):
+            raise ValueError("normalized curve speed is not finite")
+        return speed
+
+    segment_lengths: list[float] = []
+    scout_intervals = 32
+    maximum_coordinate_step = math.pi / 32.0
+    maximum_intervals = 131_072
+    for left, right in zip(boundaries, boundaries[1:]):
+        scout_progresses = tuple(
+            left + (right - left) * index / scout_intervals
+            for index in range(scout_intervals + 1)
+        )
+        scout_coordinates = tuple(coordinate_sample(progress) for progress in scout_progresses)
+        try:
+            pan_variation = math.fsum(
+                abs(math.radians(second[0] - first[0]))
+                for first, second in zip(scout_coordinates, scout_coordinates[1:])
+            )
+            tilt_variation = math.fsum(
+                abs(math.radians(second[1] - first[1]))
+                for first, second in zip(scout_coordinates, scout_coordinates[1:])
+            )
+        except OverflowError as exc:
+            raise ValueError("normalized curve variation is outside the supported numeric range") from exc
+        variation = max(pan_variation, tilt_variation)
+        if not math.isfinite(variation):
+            raise ValueError("normalized curve variation is not finite")
+        initial_intervals = max(
+            scout_intervals,
+            math.ceil(variation / maximum_coordinate_step),
+        )
+        if initial_intervals % 2:
+            initial_intervals += 1
+        if initial_intervals > maximum_intervals:
+            raise ValueError("normalized curve is too long to integrate at supported precision")
+
+        def simpson(intervals: int) -> float:
+            step = (right - left) / intervals
+            values = [spherical_speed(left + step * index) for index in range(intervals + 1)]
+            try:
+                weighted = math.fsum(
+                    (1.0 if index in (0, intervals) else 4.0 if index % 2 else 2.0) * value
+                    for index, value in enumerate(values)
+                )
+                result = weighted * step / 3.0
+            except OverflowError as exc:
+                raise ValueError("normalized curve length is outside the supported numeric range") from exc
+            if not math.isfinite(result):
+                raise ValueError("normalized curve length is not finite")
+            return result
+
+        previous = simpson(initial_intervals)
+        intervals = initial_intervals * 2
+        while intervals <= maximum_intervals:
+            current = simpson(intervals)
+            if abs(current - previous) <= max(1e-12, abs(current) * 1e-10):
+                segment_lengths.append(current)
+                break
+            previous = current
+            intervals *= 2
+        else:
+            raise ValueError("normalized curve length did not converge at supported precision")
+
+    try:
+        length = math.fsum(segment_lengths)
+    except OverflowError as exc:
+        raise ValueError("normalized curve length is outside the supported numeric range") from exc
+    if not math.isfinite(length):
+        raise ValueError("normalized curve length is not finite")
     return length
 
 

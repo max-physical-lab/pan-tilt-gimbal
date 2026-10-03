@@ -612,6 +612,7 @@ class CoordinatedWaypointPlanner:
         base_total_duration = sum(self._base_durations)
         if not math.isfinite(base_total_duration) or base_total_duration <= 0.0:
             raise ValueError("waypoint path duration is outside the supported numeric range")
+        self._base_total_duration = base_total_duration
         self._base_knot_velocities = {
             axis: self._waypoint_velocities(axis) for axis in self.axes
         }
@@ -821,6 +822,67 @@ class CoordinatedWaypointPlanner:
             )
             for axis in self.axes
         }
+
+    @property
+    def normalized_segment_boundaries(self) -> tuple[float, ...]:
+        """Return planner knot times normalized to the fixed path's duration.
+
+        The boundaries depend on waypoint geometry and configured velocity
+        limits, not the requested global duration. This lets path metrics
+        integrate each polynomial segment without crossing a knot.
+        """
+
+        cumulative: list[float] = [0.0]
+        elapsed = 0.0
+        for duration in self._base_durations:
+            elapsed += duration
+            cumulative.append(elapsed / self._base_total_duration)
+        cumulative[-1] = 1.0
+        if any(right <= left for left, right in zip(cumulative, cumulative[1:])):
+            raise ValueError("normalized segment boundary is below representable precision")
+        return tuple(cumulative)
+
+    def sample_normalized(
+        self, progress: float
+    ) -> dict[int, tuple[float, float, float, float]]:
+        """Sample the same fixed path on normalized time ``progress`` in [0, 1].
+
+        Returned derivatives are with respect to normalized time, so velocity,
+        acceleration, and jerk are multiplied by duration to powers 1, 2,
+        and 3 respectively. Positions are invariant when only the requested
+        global duration changes.
+        """
+
+        if isinstance(progress, bool) or not isinstance(progress, (int, float)):
+            raise ValueError("normalized progress must be finite and between 0 and 1")
+        try:
+            progress = float(progress)
+        except OverflowError as exc:
+            raise ValueError("normalized progress must be finite and between 0 and 1") from exc
+        if not math.isfinite(progress) or not 0.0 <= progress <= 1.0:
+            raise ValueError("normalized progress must be finite and between 0 and 1")
+        try:
+            duration = self.duration_seconds
+            scale_factors = (1.0, duration, duration**2, duration**3)
+            elapsed = progress * duration
+        except OverflowError as exc:
+            raise ValueError("normalized sample is outside the supported numeric range") from exc
+        if not all(math.isfinite(value) for value in (*scale_factors, elapsed)):
+            raise ValueError("normalized sample is outside the supported numeric range")
+        normalized = {
+            axis: tuple(
+                value * scale_factors[derivative]
+                for derivative, value in enumerate(kinematics)
+            )
+            for axis, kinematics in self.sample(elapsed).items()
+        }
+        if any(
+            not math.isfinite(value)
+            for kinematics in normalized.values()
+            for value in kinematics
+        ):
+            raise ValueError("normalized sample is outside the supported numeric range")
+        return normalized
 
     def snapshot(self) -> dict[str, object]:
         return {

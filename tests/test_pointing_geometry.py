@@ -4,13 +4,53 @@ import math
 
 import pytest
 
+from gimbalctl.motion import AxisLimits, CoordinatedWaypointPlanner
 from gimbalctl.pointing_geometry import (
     PanTiltPointing,
     great_circle_distance_radians,
+    normalized_pan_tilt_curve_length_radians,
     path_duration_from_reference,
     pan_tilt_coordinate_path_length_radians,
     pointing_path_length_radians,
 )
+
+
+def _planner_path_length_oracle(
+    planner: CoordinatedWaypointPlanner,
+    *,
+    pan_axis: int,
+    tilt_axis: int,
+    samples_per_segment: int = 4096,
+) -> float:
+    """Independent dense Simpson integration over planner time samples."""
+
+    segment_lengths: list[float] = []
+    segment_start = 0.0
+    for duration in planner.segment_durations:
+        step = duration / samples_per_segment
+        speeds = []
+        for index in range(samples_per_segment + 1):
+            sample = planner.sample(segment_start + step * index)
+            tilt = math.radians(sample[tilt_axis][0])
+            pan_rate = math.radians(sample[pan_axis][1])
+            tilt_rate = math.radians(sample[tilt_axis][1])
+            speeds.append(math.hypot(tilt_rate, math.cos(tilt) * pan_rate))
+        weighted = math.fsum(
+            (1 if index in (0, samples_per_segment) else 4 if index % 2 else 2) * speed
+            for index, speed in enumerate(speeds)
+        )
+        segment_lengths.append(weighted * step / 3)
+        segment_start += duration
+    return math.fsum(segment_lengths)
+
+
+def _path_length_from_planner(planner: CoordinatedWaypointPlanner) -> float:
+    return normalized_pan_tilt_curve_length_radians(
+        planner.sample_normalized,
+        planner.normalized_segment_boundaries,
+        pan_axis=1,
+        tilt_axis=2,
+    )
 
 
 def test_great_circle_distance_uses_pan_azimuth_and_tilt_elevation() -> None:
@@ -147,6 +187,90 @@ def test_coordinate_path_length_scales_t_ref_by_pi_radians() -> None:
     path_length = pan_tilt_coordinate_path_length_radians(path)
 
     assert path_duration_from_reference(path_length, reference_time_seconds=2.5) == pytest.approx(2.5)
+
+
+def test_planner_curve_geometry_matches_independent_dense_sampling_oracle() -> None:
+    limits = {
+        1: AxisLimits(90.0, 240.0, 1800.0, -400.0, 400.0),
+        2: AxisLimits(35.0, 160.0, 1200.0, -250.0, 250.0),
+    }
+    route = ({1: 80.0, 2: 30.0}, {1: 130.0, 2: 100.0}, {1: 190.0, 2: 120.0})
+    planner = CoordinatedWaypointPlanner(
+        limits,
+        {1: 0.0, 2: 0.0},
+        route,
+        requested_duration_seconds=9.0,
+    )
+
+    measured = _path_length_from_planner(planner)
+    independent_oracle = _planner_path_length_oracle(
+        planner,
+        pan_axis=1,
+        tilt_axis=2,
+    )
+    waypoint_polyline = pan_tilt_coordinate_path_length_radians(
+        tuple(PanTiltPointing(point[1], point[2]) for point in ({1: 0.0, 2: 0.0}, *route))
+    )
+
+    assert measured == pytest.approx(independent_oracle, rel=1e-9, abs=1e-10)
+    assert abs(measured - waypoint_polyline) > 1e-3
+    t_ref = 4.5
+    assert path_duration_from_reference(
+        measured,
+        reference_time_seconds=t_ref,
+    ) == pytest.approx(t_ref * independent_oracle / math.pi, rel=1e-9)
+
+
+def test_planner_curve_length_preserves_multi_turn_motion() -> None:
+    limits = {
+        1: AxisLimits(1000.0, 100_000.0, 10_000_000.0, -720.0, 720.0),
+        2: AxisLimits(1000.0, 100_000.0, 10_000_000.0, -360.0, 360.0),
+    }
+    planner = CoordinatedWaypointPlanner(
+        limits,
+        {1: 0.0, 2: 0.0},
+        [{1: 720.0, 2: 0.0}],
+        requested_duration_seconds=2.0,
+    )
+
+    assert _path_length_from_planner(planner) == pytest.approx(4 * math.pi, rel=1e-10)
+
+
+def test_normalized_planner_samples_keep_the_same_shape_across_durations() -> None:
+    limits = {
+        1: AxisLimits(90.0, 240.0, 1800.0, -400.0, 400.0),
+        2: AxisLimits(35.0, 160.0, 1200.0, -250.0, 250.0),
+    }
+    route = [{1: 80.0, 2: 30.0}, {1: 130.0, 2: 100.0}, {1: 190.0, 2: 120.0}]
+    shorter = CoordinatedWaypointPlanner(
+        limits, {1: 0.0, 2: 0.0}, route, requested_duration_seconds=4.0
+    )
+    longer = CoordinatedWaypointPlanner(
+        limits, {1: 0.0, 2: 0.0}, route, requested_duration_seconds=9.0
+    )
+
+    assert shorter.normalized_segment_boundaries == pytest.approx(
+        longer.normalized_segment_boundaries
+    )
+    for axis in (1, 2):
+        assert shorter.sample_normalized(0.37)[axis] == pytest.approx(
+            longer.sample_normalized(0.37)[axis]
+        )
+
+
+@pytest.mark.parametrize("progress", [math.nan, math.inf, -0.01, 1.01, True, "0.5"])
+def test_planner_normalized_sample_rejects_invalid_progress(progress: object) -> None:
+    planner = CoordinatedWaypointPlanner(
+        {
+            1: AxisLimits(10.0, 20.0, 80.0),
+            2: AxisLimits(10.0, 20.0, 80.0),
+        },
+        {1: 0.0, 2: 0.0},
+        [{1: 1.0, 2: 1.0}],
+    )
+
+    with pytest.raises(ValueError, match="normalized progress"):
+        planner.sample_normalized(progress)  # type: ignore[arg-type]
 
 
 def test_coordinate_path_is_stable_near_pole_and_over_many_tilt_turns() -> None:
