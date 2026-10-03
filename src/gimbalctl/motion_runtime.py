@@ -37,6 +37,14 @@ from .motion_trace import (
     distribution,
     samples_after,
 )
+from .position_coordinates import (
+    f5_count_delta_to_platform_degrees,
+    f5_coordinate_to_platform_degrees,
+    f5_relative_platform_degree_range,
+    is_f5_coordinate_representable,
+    platform_degrees_to_f5_coordinate,
+    position_counts_per_platform_degree,
+)
 
 
 POSITION_UPDATE_RATE_HZ = 100
@@ -155,10 +163,9 @@ class MotionAxisProfile:
 
     @property
     def position_counts_per_platform_degree(self) -> float:
-        return (
-            DEFAULT_ENCODER_COUNTS_PER_REVOLUTION
-            * self.gear_reduction_ratio
-            / 360.0
+        return position_counts_per_platform_degree(
+            DEFAULT_ENCODER_COUNTS_PER_REVOLUTION,
+            self.gear_reduction_ratio,
         )
 
     @property
@@ -170,8 +177,40 @@ class MotionAxisProfile:
         )
 
     def target_coordinate(self, reference_counts: int, position_deg: float) -> int:
-        return reference_counts + round(
-            position_deg * self.position_counts_per_platform_degree
+        return platform_degrees_to_f5_coordinate(
+            reference_counts,
+            position_deg,
+            encoder_counts_per_revolution=DEFAULT_ENCODER_COUNTS_PER_REVOLUTION,
+            gear_reduction_ratio=self.gear_reduction_ratio,
+        )
+
+    def count_delta_degrees(self, count_delta: int) -> float:
+        return f5_count_delta_to_platform_degrees(
+            count_delta,
+            encoder_counts_per_revolution=DEFAULT_ENCODER_COUNTS_PER_REVOLUTION,
+            gear_reduction_ratio=self.gear_reduction_ratio,
+        )
+
+    def coordinate_degrees(self, coordinate_counts: int, reference_counts: int) -> float:
+        return f5_coordinate_to_platform_degrees(
+            coordinate_counts,
+            reference_counts,
+            encoder_counts_per_revolution=DEFAULT_ENCODER_COUNTS_PER_REVOLUTION,
+            gear_reduction_ratio=self.gear_reduction_ratio,
+        )
+
+    @staticmethod
+    def coordinate_is_representable(coordinate_counts: int) -> bool:
+        return is_f5_coordinate_representable(coordinate_counts)
+
+    def representable_relative_degree_range(
+        self,
+        reference_counts: int,
+    ) -> tuple[float, float] | None:
+        return f5_relative_platform_degree_range(
+            reference_counts,
+            encoder_counts_per_revolution=DEFAULT_ENCODER_COUNTS_PER_REVOLUTION,
+            gear_reduction_ratio=self.gear_reduction_ratio,
         )
 
 
@@ -548,7 +587,7 @@ class PlannedMotionRuntime:
             limits.validate_angle(0.0)
             for endpoint in (minimum, maximum):
                 endpoint_counts = profile.target_coordinate(coordinate_counts, endpoint)
-                if not -(1 << 23) < endpoint_counts < (1 << 23):
+                if not profile.coordinate_is_representable(endpoint_counts):
                     raise ValueError(
                         "the captured reference and motion range do not fit the signed 24-bit F5 coordinate"
                     )
@@ -623,13 +662,10 @@ class PlannedMotionRuntime:
     def _f5_relative_range(profile: MotionAxisProfile, coordinate_counts: int) -> tuple[float, float]:
         """Return whole-degree limits whose rounded F5 targets stay signed-24-bit."""
 
-        f5_limit = (1 << 23) - 1
-        counts_per_degree = profile.position_counts_per_platform_degree
-        minimum = math.ceil((-f5_limit - coordinate_counts) / counts_per_degree)
-        maximum = math.floor((f5_limit - coordinate_counts) / counts_per_degree)
-        if minimum > 0 or maximum < 0 or minimum >= maximum:
+        limits = profile.representable_relative_degree_range(coordinate_counts)
+        if limits is None:
             raise ValueError("captured F5 coordinate leaves no usable Tilt rotation range")
-        return float(minimum), float(maximum)
+        return limits
 
     def set_target(
         self,
@@ -753,7 +789,7 @@ class PlannedMotionRuntime:
                         state.reference_coordinate_counts,
                         point[node_id],
                     )
-                    if not -(1 << 23) < target_counts < (1 << 23):
+                    if not state.profile.coordinate_is_representable(target_counts):
                         raise ValueError(
                             f"waypoint for axis {node_id} exceeds the signed 24-bit F5 coordinate range"
                         )
@@ -895,7 +931,7 @@ class PlannedMotionRuntime:
                 state.reference_coordinate_counts,
                 retarget.destination_by_axis[node_id],
             )
-            if not -(1 << 23) < target_counts < (1 << 23):
+            if not state.profile.coordinate_is_representable(target_counts):
                 raise ValueError(
                     f"latest-wins target for axis {node_id} exceeds the signed 24-bit F5 coordinate range"
                 )
@@ -1241,7 +1277,7 @@ class PlannedMotionRuntime:
                         state.reference_coordinate_counts,
                         reference.position_deg,
                     )
-                    if not -(1 << 23) < target_coordinate < (1 << 23):
+                    if not state.profile.coordinate_is_representable(target_coordinate):
                         state.state = "fault"
                         state.generation += 1
                         state.write_error = "F5 target exceeds the signed 24-bit coordinate range"
@@ -1308,7 +1344,7 @@ class PlannedMotionRuntime:
                     state.reference_coordinate_counts or 0,
                     reference.position_deg,
                 )
-                if not -(1 << 23) < target_coordinate < (1 << 23):
+                if not state.profile.coordinate_is_representable(target_coordinate):
                     state.state = "fault"
                     state.generation += 1
                     state.write_error = "F5 target exceeds the signed 24-bit coordinate range"
@@ -1405,9 +1441,9 @@ class PlannedMotionRuntime:
                 state.reference_coordinate_counts,
                 state.last_reference.position_deg,
             )
-            error_degrees = (
+            error_degrees = state.profile.count_delta_degrees(
                 target_counts - coordinate_counts
-            ) / state.profile.position_counts_per_platform_degree
+            )
             speed_dps = (
                 F6_RPM_TO_COORDINATE_DIRECTION
                 * speed_rpm
@@ -1440,8 +1476,10 @@ class PlannedMotionRuntime:
                 "monotonic": round(now, 6),
                 "coordinate_counts": coordinate_counts,
                 "relative_position_degrees": round(
-                    (coordinate_counts - state.reference_coordinate_counts)
-                    / state.profile.position_counts_per_platform_degree,
+                    state.profile.coordinate_degrees(
+                        coordinate_counts,
+                        state.reference_coordinate_counts,
+                    ),
                     6,
                 ),
                 "speed_rpm": speed_rpm,
@@ -1513,15 +1551,17 @@ class PlannedMotionRuntime:
             state = self._axes[node_id]
             if state.reference_coordinate_counts is None or state.last_reference is None:
                 return self._snapshot_axis(state, now)
-            counts_per_degree = state.profile.position_counts_per_platform_degree
-            relative_position = (
-                coordinate_counts - state.reference_coordinate_counts
-            ) / counts_per_degree
+            relative_position = state.profile.coordinate_degrees(
+                coordinate_counts,
+                state.reference_coordinate_counts,
+            )
             target_counts = state.profile.target_coordinate(
                 state.reference_coordinate_counts,
                 state.last_reference.position_deg,
             )
-            tracking_error = (target_counts - coordinate_counts) / counts_per_degree
+            tracking_error = state.profile.count_delta_degrees(
+                target_counts - coordinate_counts
+            )
             previous = next(
                 (
                     sample
@@ -1537,9 +1577,9 @@ class PlannedMotionRuntime:
             if previous is not None:
                 sample_interval_seconds = now - float(previous["monotonic"])
                 if sample_interval_seconds > 1e-6:
-                    measured_velocity_dps = (
+                    measured_velocity_dps = state.profile.count_delta_degrees(
                         coordinate_counts - int(previous["coordinate_counts"])
-                    ) / counts_per_degree / sample_interval_seconds
+                    ) / sample_interval_seconds
             planned_velocity_dps = float(state.last_reference.velocity_dps)
             state.encoder_trace.append({
                 "sample_kind": "motion_encoder",
@@ -1626,9 +1666,10 @@ class PlannedMotionRuntime:
         ):
             return False
 
-        measured_position = (
-            coordinate_counts - state.reference_coordinate_counts
-        ) / state.profile.position_counts_per_platform_degree
+        measured_position = state.profile.coordinate_degrees(
+            coordinate_counts,
+            state.reference_coordinate_counts,
+        )
         try:
             state.limits.validate_angle(measured_position)
             state.limits.validate_angle(state.target_deg)
