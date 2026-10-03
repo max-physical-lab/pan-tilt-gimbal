@@ -40,6 +40,13 @@ from gimbalctl.gimbal_can import (  # noqa: E402
     SlcanBus,
     find_canable_channel,
 )
+from gimbalctl.can_owner_runtime import (  # noqa: E402
+    CanOwnerRuntime,
+    read_raw_encoder_observation,
+    send_position_setpoint,
+)
+from gimbalctl.can_tx_scheduler import PositionWriteReceipt  # noqa: E402
+from gimbalctl.encoder_velocity import EncoderVelocityEstimator, EncoderVelocityTracker  # noqa: E402
 from gimbalctl.axis_calibration import (  # noqa: E402
     PAN_GEAR_REDUCTION_RATIO,
     motor_degrees_to_platform_degrees,
@@ -75,6 +82,11 @@ AXES = {
 CONTROL_RUNTIME_ARTIFACT_PATHS = (
     ROOT / "src" / "gimbalctl" / "__init__.py",
     ROOT / "src" / "gimbalctl" / "axis_calibration.py",
+    ROOT / "src" / "gimbalctl" / "can_owner_runtime.py",
+    ROOT / "src" / "gimbalctl" / "can_rx_dispatcher.py",
+    ROOT / "src" / "gimbalctl" / "can_tx_scheduler.py",
+    ROOT / "src" / "gimbalctl" / "encoder_feedback.py",
+    ROOT / "src" / "gimbalctl" / "encoder_velocity.py",
     ROOT / "src" / "gimbalctl" / "gimbal_can.py",
     ROOT / "src" / "gimbalctl" / "gimbal_sweep.py",
     ROOT / "src" / "gimbalctl" / "gimbal_sweep_runtime.py",
@@ -106,6 +118,7 @@ POSITION_SPEED_FEEDBACK_INTERVAL_SECONDS = 0.1
 POSITION_SPEED_FEEDBACK_TIMEOUT_SECONDS = 0.25
 POSITION_ENCODER_CAPTURE_INTERVAL_SECONDS = 0.1
 POSITION_ENCODER_CAPTURE_TIMEOUT_SECONDS = 0.25
+ENCODER_FEEDBACK_POLL_INTERVAL_SECONDS = 0.02
 MOTOR_POWER_OBSERVATION_INTERVAL_SECONDS = 0.05
 MOTION_POWER_OBSERVATION_MAX_AGE_SECONDS = 0.15
 SPEED_LEASE_SECONDS = 1.5
@@ -156,10 +169,6 @@ MANUAL_POWER_CUT_CONFIRMATION_FIELD = "manual_confirmation"
 # hardwired always-on and deliberately has no GPIO object or software switch.
 MOTOR_POWER_GPIO = 17
 STATUS_REFRESH_INTERVAL = 0.8
-ENCODER_VELOCITY_WINDOW_SECONDS = 1.6
-ENCODER_VELOCITY_MIN_SPAN_SECONDS = 0.25
-ENCODER_VELOCITY_MAX_GAP_SECONDS = 2.5
-ENCODER_VELOCITY_MAX_SAMPLES = 8
 OFFLINE_AXIS_RETRY_INTERVAL = 5.0
 OFFLINE_AXIS_PROBE_TIMEOUT = 0.1
 SYSTEM_HEALTH_REFRESH_INTERVAL = 5.0
@@ -223,90 +232,6 @@ class MotionHealth:
     )
     last_request_id: str | None = None
     last_client: str | None = None
-
-
-class EncoderVelocityEstimator:
-    """Estimate motor-axis speed from timestamped raw encoder positions.
-
-    The drive's 0x32 speed reply is integer RPM and loses resolution at low
-    speed. A short linear-regression window over 0x35 counts gives a finer
-    telemetry estimate without adding CAN traffic. This is display/diagnostic
-    telemetry only; it is not a hard-real-time feedback loop.
-    """
-
-    def __init__(
-        self,
-        *,
-        window_seconds: float = ENCODER_VELOCITY_WINDOW_SECONDS,
-        min_span_seconds: float = ENCODER_VELOCITY_MIN_SPAN_SECONDS,
-        max_gap_seconds: float = ENCODER_VELOCITY_MAX_GAP_SECONDS,
-        max_samples: int = ENCODER_VELOCITY_MAX_SAMPLES,
-    ) -> None:
-        if window_seconds <= 0 or min_span_seconds <= 0 or max_gap_seconds <= 0:
-            raise ValueError("encoder velocity time bounds must be positive")
-        if max_samples < 2:
-            raise ValueError("encoder velocity estimator needs at least two samples")
-        self.window_seconds = window_seconds
-        self.min_span_seconds = min_span_seconds
-        self.max_gap_seconds = max_gap_seconds
-        self._samples: deque[tuple[float, int]] = deque(maxlen=max_samples)
-
-    def reset(self) -> None:
-        self._samples.clear()
-
-    def update(self, observed_at: float, raw_counts: int) -> dict[str, Any]:
-        if not math.isfinite(observed_at):
-            raise ValueError("encoder sample time must be finite")
-        if self._samples:
-            previous_at = self._samples[-1][0]
-            if observed_at <= previous_at or observed_at - previous_at > self.max_gap_seconds:
-                self.reset()
-        self._samples.append((observed_at, int(raw_counts)))
-        cutoff = observed_at - self.window_seconds
-        while len(self._samples) > 2 and self._samples[1][0] < cutoff:
-            self._samples.popleft()
-
-        samples = list(self._samples)
-        span = samples[-1][0] - samples[0][0] if len(samples) > 1 else 0.0
-        if len(samples) < 2 or span < self.min_span_seconds:
-            return {
-                "state": "warming",
-                "sample_count": len(samples),
-                "window_seconds": round(span, 3),
-                "delta_counts": None,
-                "rpm": None,
-                "degrees_per_second": None,
-            }
-
-        mean_at = sum(sample[0] for sample in samples) / len(samples)
-        mean_counts = sum(sample[1] for sample in samples) / len(samples)
-        time_variance = sum((sample[0] - mean_at) ** 2 for sample in samples)
-        if time_variance <= 0:
-            self.reset()
-            return {
-                "state": "warming",
-                "sample_count": 0,
-                "window_seconds": 0.0,
-                "delta_counts": None,
-                "rpm": None,
-                "degrees_per_second": None,
-            }
-        counts_per_second = sum(
-            (sample[0] - mean_at) * (sample[1] - mean_counts)
-            for sample in samples
-        ) / time_variance
-        degrees_per_second = (
-            counts_per_second * 360.0 / DEFAULT_ENCODER_COUNTS_PER_REVOLUTION
-        )
-        rpm = counts_per_second * 60.0 / DEFAULT_ENCODER_COUNTS_PER_REVOLUTION
-        return {
-            "state": "valid",
-            "sample_count": len(samples),
-            "window_seconds": round(span, 3),
-            "delta_counts": samples[-1][1] - samples[0][1],
-            "rpm": round(rpm, 5),
-            "degrees_per_second": round(degrees_per_second, 4),
-        }
 
 
 class StatusBusy(RuntimeError):
@@ -486,6 +411,7 @@ class ApiState:
         self.channel = channel
         self.io_lock = threading.Lock()
         self._bus: SlcanBus | None = None
+        self._can_owner: CanOwnerRuntime | None = None
         self._transport_lock = threading.Lock()
         self._can_transport_state = "not_required"
         self._can_last_success_at = 0.0
@@ -511,12 +437,13 @@ class ApiState:
         self._encoder_velocity_estimators = {
             node_id: EncoderVelocityEstimator() for node_id in AXES
         }
+        self._encoder_velocity_tracker = EncoderVelocityTracker(self._encoder_velocity_estimators)
         self._motion_health_lock = threading.Lock()
         self._motion_health = {node_id: MotionHealth() for node_id in AXES}
         self._motion_trace_lock = threading.Lock()
         self._motion_trace: deque[dict[str, Any]] = deque(maxlen=MOTION_TRACE_MAX_SAMPLES)
         self._motion_trace_dropped = 0
-        self._motion_trace_previous: dict[int, tuple[float, int]] = {}
+        self._motion_trace_previous: dict[int, tuple[float, int, int | None]] = {}
         self._motion_trace_retry_after = {node_id: 0.0 for node_id in AXES}
         self._motion_trace_session_id = f"{os.getpid()}-{time.time_ns():x}"
         self._motion_trace_started_at = time.monotonic()
@@ -1630,9 +1557,14 @@ class ApiState:
                 coordinate_received_ns = time.monotonic_ns()
                 speed = bus.read_speed(1, timeout=EXPERIMENT_CAN_READ_TIMEOUT)
                 speed_received_ns = time.monotonic_ns()
-                raw_counts = None
+                raw_observation = None
                 if include_raw:
-                    raw_counts = bus.read_raw_encoder(1, timeout=EXPERIMENT_CAN_READ_TIMEOUT).axis
+                    raw_observation = self._raw_encoder_observation(
+                        bus,
+                        1,
+                        timeout=EXPERIMENT_CAN_READ_TIMEOUT,
+                        request_next=True,
+                    )
             observed_monotonic_ns = time.monotonic_ns()
             coordinate_counts = int(coordinate.axis)
             result = {
@@ -1652,7 +1584,25 @@ class ApiState:
                 "speed_rpm": int(speed.rpm),
             }
             if include_raw:
-                result["raw_encoder_counts_0x35"] = int(raw_counts)
+                if raw_observation is None:
+                    result["raw_encoder_counts_0x35"] = None
+                    result["raw_encoder_sample_available"] = False
+                elif isinstance(raw_observation, dict):
+                    result["raw_encoder_counts_0x35"] = int(raw_observation["raw_counts_0x35"])
+                    result["raw_encoder_sample_available"] = True
+                    result["raw_encoder_sample_sequence"] = int(raw_observation["sequence"])
+                    result["raw_encoder_sample_source"] = raw_observation["source"]
+                    result["raw_encoder_received_at_utc"] = raw_observation["received_at_utc"]
+                    result["raw_encoder_received_monotonic_ns"] = int(
+                        raw_observation["received_at_monotonic_seconds"] * 1_000_000_000
+                    )
+                    result["raw_encoder_age_seconds"] = raw_observation["age_seconds"]
+                else:
+                    # Fake-bus and compatibility callers without the composed
+                    # RX owner retain their direct isolated read behavior.
+                    result["raw_encoder_counts_0x35"] = int(raw_observation.axis)
+                    result["raw_encoder_sample_available"] = True
+                    result["raw_encoder_received_monotonic_ns"] = observed_monotonic_ns
                 result["include_raw"] = True
             self._mark_can_success()
             return result
@@ -1720,17 +1670,24 @@ class ApiState:
             if not self.motor_power.read().logical_on:
                 raise SweepRuntimeError("GPIO17 motor power went off during the experiment")
             with self.bus_session() as bus:
-                bus.send_absolute_position(
-                    1,
+                receipt = self._send_position_setpoint(
+                    bus,
+                    node_id=1,
+                    target_counts=coordinate_counts,
                     speed_rpm=speed_rpm,
                     acceleration=acceleration,
-                    counts=coordinate_counts,
                     write_timeout=EXPERIMENT_CAN_WRITE_TIMEOUT,
                 )
             self._mark_can_success()
+            write_done_at = time.monotonic_ns() if receipt is None else receipt.write_completed_at_monotonic_ns
+            write_duration_ms = (
+                (write_done_at - started_ns) / 1e6
+                if receipt is None
+                else receipt.write_duration_ms
+            )
             return {
-                "write_done_monotonic_ns": time.monotonic_ns(),
-                "write_duration_ms": (time.monotonic_ns() - started_ns) / 1e6,
+                "write_done_monotonic_ns": write_done_at,
+                "write_duration_ms": write_duration_ms,
             }
         except (GimbalCanError, OSError, TimeoutError) as exc:
             self._mark_can_failure(f"{type(exc).__name__}: {exc}")
@@ -1802,7 +1759,14 @@ class ApiState:
         if self._bus is None:
             bus = self.open_bus()
             bus.__enter__()
+            owner = CanOwnerRuntime(bus)
+            try:
+                owner.start()
+            except Exception:
+                bus.close()
+                raise
             self._bus = bus
+            self._can_owner = owner
         try:
             yield self._bus
         except OSError:
@@ -1810,12 +1774,86 @@ class ApiState:
             raise
 
     def _drop_bus(self) -> None:
-        bus, self._bus = self._bus, None
+        bus = self._bus
         if bus is not None:
+            owner = self._can_owner
+            if owner is not None:
+                # Keep RX alive if auto-return cleanup cannot be confirmed;
+                # closing SLCAN underneath its reader would make recovery ambiguous.
+                owner.close()
+            self._can_owner = None
+            self._bus = None
             bus.close()
             with self._transport_lock:
                 self._can_reopen_count += 1
                 self._can_transport_state = "recovering"
+
+    def _send_position_setpoint(
+        self,
+        bus: SlcanBus,
+        *,
+        node_id: int,
+        target_counts: int,
+        speed_rpm: int,
+        acceleration: int,
+        write_timeout: float,
+    ) -> PositionWriteReceipt | None:
+        """Route current position targets through the shared bounded TX port."""
+
+        return send_position_setpoint(
+            bus,
+            getattr(self, "_can_owner", None),
+            node_id=node_id,
+            target_counts=target_counts,
+            speed_rpm=speed_rpm,
+            acceleration=acceleration,
+            write_timeout=write_timeout,
+        )
+
+    def _raw_encoder_observation(
+        self,
+        bus: SlcanBus,
+        node_id: int,
+        *,
+        timeout: float,
+        request_next: bool,
+    ) -> Any | None:
+        """Return the received 0x35 sample and optionally request its successor."""
+
+        return read_raw_encoder_observation(
+            bus,
+            getattr(self, "_can_owner", None),
+            node_id,
+            timeout=timeout,
+            request_next=request_next,
+            poll_interval_seconds=ENCODER_FEEDBACK_POLL_INTERVAL_SECONDS,
+            poll_write_timeout=min(timeout, EXPERIMENT_CAN_WRITE_TIMEOUT),
+        )
+
+    def _update_encoder_velocity(
+        self,
+        node_id: int,
+        *,
+        observed_at: float,
+        raw_counts: int,
+        sequence: int | None,
+    ) -> dict[str, Any]:
+        tracker = getattr(self, "_encoder_velocity_tracker", None)
+        if sequence is not None and tracker is not None:
+            return tracker.update_sample(
+                node_id,
+                sequence=sequence,
+                observed_at=observed_at,
+                raw_counts=raw_counts,
+            )
+        result = self._encoder_velocity_estimators[node_id].update(observed_at, raw_counts)
+        return result
+
+    def _encoder_feedback_payload(self) -> dict[str, Any]:
+        owner = getattr(self, "_can_owner", None)
+        if owner is None:
+            return {"state": "not_started", "receive": None, "axes": {}, "tx": None}
+        return owner.feedback_snapshot()
 
     def _motion_control_loop(self) -> None:
         """Stream jerk-limited F5 targets from the Pi, never from the browser."""
@@ -1908,20 +1946,39 @@ class ApiState:
                     for setpoint in setpoints:
                         if not self.motion_runtime.is_current(setpoint):
                             continue
-                        write_started = time.monotonic_ns()
-                        bus.send_absolute_position(
-                            setpoint.node_id,
+                        receipt = self._send_position_setpoint(
+                            bus,
+                            node_id=setpoint.node_id,
+                            target_counts=setpoint.target_coordinate_counts,
                             speed_rpm=setpoint.speed_limit_rpm,
                             acceleration=setpoint.acceleration,
-                            counts=setpoint.target_coordinate_counts,
                             write_timeout=EXPERIMENT_CAN_WRITE_TIMEOUT,
                         )
-                        write_duration_ms = (time.monotonic_ns() - write_started) / 1e6
+                        write_duration_ms = 0.0 if receipt is None else receipt.write_duration_ms
                         self.motion_runtime.mark_sent(
                             setpoint,
                             write_duration_ms=write_duration_ms,
                         )
                         successfully_sent_nodes.add(setpoint.node_id)
+
+                    # Poll after the newest F5 writes. 0x35 requests have one
+                    # in-flight slot per axis and only write a query; the RX
+                    # dispatcher timestamps replies independently of this tick.
+                    owner = getattr(self, "_can_owner", None)
+                    if owner is not None and owner.bus is bus and owner.running:
+                        feedback_axes = set(self.motion_runtime.axes_in_trajectory())
+                        feedback_axes.update(self.motion_runtime.axes_awaiting_feedback())
+                        for node_id in sorted(feedback_axes):
+                            try:
+                                owner.request_encoder_poll_if_due(
+                                    node_id,
+                                    interval_seconds=ENCODER_FEEDBACK_POLL_INTERVAL_SECONDS,
+                                    write_timeout=EXPERIMENT_CAN_WRITE_TIMEOUT,
+                                )
+                            except (GimbalCanError, OSError, TimeoutError, ValueError):
+                                # Position control remains authoritative; a
+                                # telemetry write error is visible in owner metrics.
+                                continue
 
                     # Service the previous 0x32 request without waiting. The
                     # trajectory writer must never spend a 50 ms response
@@ -2014,15 +2071,15 @@ class ApiState:
                         if keepalive_due:
                             hold = self.motion_runtime.hold_setpoint(node_id)
                             if hold is not None and self.motion_runtime.is_current(hold):
-                                write_started = time.monotonic_ns()
-                                bus.send_absolute_position(
-                                    hold.node_id,
+                                receipt = self._send_position_setpoint(
+                                    bus,
+                                    node_id=hold.node_id,
+                                    target_counts=hold.target_coordinate_counts,
                                     speed_rpm=hold.speed_limit_rpm,
                                     acceleration=hold.acceleration,
-                                    counts=hold.target_coordinate_counts,
                                     write_timeout=EXPERIMENT_CAN_WRITE_TIMEOUT,
                                 )
-                                write_duration_ms = (time.monotonic_ns() - write_started) / 1e6
+                                write_duration_ms = 0.0 if receipt is None else receipt.write_duration_ms
                                 self.motion_runtime.mark_sent(
                                     hold,
                                     write_duration_ms=write_duration_ms,
@@ -2646,15 +2703,33 @@ class ApiState:
             return
 
         raw_counts: int | None = None
+        raw_received_at: float | None = None
+        raw_sequence: int | None = None
+        raw_source: str | None = None
         error: str | None = None
         try:
             if self._control_priority.is_set():
                 status = "skipped_control_busy"
             else:
                 with self.bus_session() as bus:
-                    reading = bus.read_raw_encoder(node_id, timeout=CAN_STATUS_TIMEOUT)
-                raw_counts = int(reading.axis)
-                status = "ok"
+                    reading = self._raw_encoder_observation(
+                        bus,
+                        node_id,
+                        timeout=CAN_STATUS_TIMEOUT,
+                        request_next=True,
+                    )
+                if reading is None:
+                    status = "sample_unavailable"
+                elif isinstance(reading, dict):
+                    raw_counts = int(reading["raw_counts_0x35"])
+                    raw_received_at = reading["received_at_monotonic_seconds"]
+                    raw_sequence = reading["sequence"]
+                    raw_source = reading["source"]
+                    status = "ok"
+                else:
+                    raw_counts = int(reading.axis)
+                    raw_received_at = time.monotonic()
+                    status = "ok"
         except (GimbalCanError, OSError) as exc:
             status = "read_error"
             error = f"{type(exc).__name__}: {exc}"
@@ -2670,10 +2745,15 @@ class ApiState:
             with self._motion_trace_lock:
                 self._motion_trace_retry_after[node_id] = 0.0
             previous = self._motion_trace_previous.get(node_id)
-            self._motion_trace_previous[node_id] = (observed_at, raw_counts)
-            if previous is not None:
-                previous_at, previous_counts = previous
-                span = observed_at - previous_at
+            is_new_sample = previous is None or raw_sequence is None or previous[2] != raw_sequence
+            sample_at = observed_at if raw_received_at is None else raw_received_at
+            if is_new_sample:
+                self._motion_trace_previous[node_id] = (sample_at, raw_counts, raw_sequence)
+            else:
+                status = "duplicate_sample"
+            if previous is not None and is_new_sample:
+                previous_at, previous_counts, _previous_sequence = previous
+                span = sample_at - previous_at
                 sample_gap_ms = round(span * 1000.0, 1)
                 if 0 < span <= 1.0:
                     delta_counts = raw_counts - previous_counts
@@ -2681,8 +2761,9 @@ class ApiState:
                         delta_counts * 60.0 / DEFAULT_ENCODER_COUNTS_PER_REVOLUTION / span,
                         3,
                     )
-            with self._motion_trace_lock:
-                self._motion_trace_metrics["encoder_samples"] += 1
+            if is_new_sample:
+                with self._motion_trace_lock:
+                    self._motion_trace_metrics["encoder_samples"] += 1
         elif status == "read_error":
             with self._motion_trace_lock:
                 self._motion_trace_metrics["read_errors"] += 1
@@ -2707,6 +2788,12 @@ class ApiState:
                 "lease_remaining_seconds": lease_remaining,
                 "status": status,
                 "encoder_counts": raw_counts,
+                "encoder_sample_sequence": raw_sequence,
+                "encoder_sample_source": raw_source,
+                "encoder_received_monotonic": raw_received_at,
+                "encoder_age_seconds": (
+                    None if raw_received_at is None else max(0.0, observed_at - raw_received_at)
+                ),
                 "encoder_delta_counts": delta_counts,
                 "encoder_rpm": encoder_rpm,
                 "platform_degrees_per_second": motor_rpm_to_platform_degrees_per_second(
@@ -2958,11 +3045,12 @@ class ApiState:
                     with self.bus_session() as bus:
                         for node_id in node_ids:
                             if position_experiment_active and node_id == 1:
-                                bus.send_absolute_position(
-                                    node_id,
+                                self._send_position_setpoint(
+                                    bus,
+                                    node_id=node_id,
+                                    target_counts=0,
                                     speed_rpm=0,
                                     acceleration=F5_ACCELERATION,
-                                    counts=0,
                                     write_timeout=EXPERIMENT_CAN_WRITE_TIMEOUT,
                                 )
                             else:
@@ -3213,6 +3301,7 @@ class ApiState:
             "readiness": _readiness_payload(motor_power_payload, axes),
             "safety": self._speed_safety_payload(),
             "can_transport": self._can_transport_payload(),
+            "encoder_feedback": self._encoder_feedback_payload(),
             "system_health": self.system_health_snapshot(),
             "imu": _read_imu_observer_status(),
             "status_refreshing": True,
@@ -3260,6 +3349,7 @@ class ApiState:
             payload["motion_speed_ladder"] = self.motion_speed_ladder_runtime.snapshot()
             payload["motion_duration_study"] = self.motion_duration_study_runtime.snapshot()
             payload["motion_control"] = self.motion_runtime.snapshot()
+            payload["encoder_feedback"] = self._encoder_feedback_payload()
             payload["runtime_release"] = copy.deepcopy(getattr(self, "runtime_identity", None))
             return payload
 
@@ -3287,6 +3377,7 @@ class ApiState:
                     "motor_power": motor_power_payload,
                     "fan": fan_payload,
                     "axes": [_error_axis(node_id, metadata, exc) for node_id, metadata in AXES.items()],
+                    "encoder_feedback": self._encoder_feedback_payload(),
                     "status_refreshing": False,
                 }
                 payload["readiness"] = _readiness_payload(payload["motor_power"], payload["axes"])
@@ -3295,6 +3386,7 @@ class ApiState:
             self._observe_status_health(payload)
             payload["safety"] = self._speed_safety_payload()
             payload["can_transport"] = self._can_transport_payload()
+            payload["encoder_feedback"] = self._encoder_feedback_payload()
             payload["status_refreshing"] = False
             with self._status_lock:
                 self._status_payload = payload
@@ -3339,8 +3431,12 @@ class ApiState:
         motor_power = self.motor_power.read()
         fan = _fan_payload()
         if not motor_power.logical_on:
-            for estimator in self._encoder_velocity_estimators.values():
-                estimator.reset()
+            tracker = getattr(self, "_encoder_velocity_tracker", None)
+            for node_id, estimator in self._encoder_velocity_estimators.items():
+                if tracker is None:
+                    estimator.reset()
+                else:
+                    tracker.reset(node_id)
             with self._speed_generation_lock:
                 for node_id in AXES:
                     self._can_enabled_cache[node_id] = None
@@ -3359,6 +3455,7 @@ class ApiState:
                 "readiness": _readiness_payload(motor_power_payload, axes),
                 "safety": self._speed_safety_payload(),
                 "can_transport": self._can_transport_payload(),
+                "encoder_feedback": self._encoder_feedback_payload(),
             }
         if allow_experiment_preflight and not (
             self._experiment_session_id is not None
@@ -3422,13 +3519,57 @@ class ApiState:
                         coordinate = read_status_value(
                             bus.read_encoder, node_id, timeout=CAN_STATUS_TIMEOUT
                         )
-                        # 0x35: raw cumulative value unaffected by 0x92.
-                        raw = read_status_value(
-                            bus.read_raw_encoder, node_id, timeout=CAN_STATUS_TIMEOUT
+                        # 0x35 is reserved to the RX subscriber while the owner
+                        # session is active. Consume its newest received sample,
+                        # then request the next without waiting for a reply.
+                        raw = self._raw_encoder_observation(
+                            bus,
+                            node_id,
+                            timeout=CAN_STATUS_TIMEOUT,
+                            request_next=(
+                                control_owner_preflight or not self._control_priority.is_set()
+                            ),
                         )
-                        encoder_velocity = self._encoder_velocity_estimators[node_id].update(
-                            time.monotonic(), raw.axis
-                        )
+                        if raw is None:
+                            raw_counts = None
+                            raw_motor_degrees = None
+                            raw_received_at = None
+                            raw_sequence = None
+                            tracker = getattr(self, "_encoder_velocity_tracker", None)
+                            encoder_velocity = (
+                                tracker.latest_result(node_id)
+                                if tracker is not None
+                                else {
+                                    "state": "warming",
+                                    "sample_count": 0,
+                                    "window_seconds": 0.0,
+                                    "delta_counts": None,
+                                    "rpm": None,
+                                    "degrees_per_second": None,
+                                }
+                            )
+                        elif isinstance(raw, dict):
+                            raw_counts = int(raw["raw_counts_0x35"])
+                            raw_motor_degrees = raw_counts * 360.0 / DEFAULT_ENCODER_COUNTS_PER_REVOLUTION
+                            raw_received_at = raw["received_at_monotonic_seconds"]
+                            raw_sequence = raw["sequence"]
+                            encoder_velocity = self._update_encoder_velocity(
+                                node_id,
+                                observed_at=raw_received_at,
+                                raw_counts=raw_counts,
+                                sequence=raw_sequence,
+                            )
+                        else:
+                            raw_counts = int(raw.axis)
+                            raw_motor_degrees = raw.motor_degrees
+                            raw_received_at = time.monotonic()
+                            raw_sequence = None
+                            encoder_velocity = self._update_encoder_velocity(
+                                node_id,
+                                observed_at=raw_received_at,
+                                raw_counts=raw_counts,
+                                sequence=None,
+                            )
                         speed = read_status_value(
                             bus.read_speed, node_id, timeout=CAN_STATUS_TIMEOUT
                         )
@@ -3462,8 +3603,15 @@ class ApiState:
                                         node_id, absolute.cumulative_degrees
                                     )
                                 ),
-                                "raw_encoder_counts": raw.axis,
-                                "raw_encoder_degrees": raw.motor_degrees,
+                                "raw_encoder_counts": raw_counts,
+                                "raw_encoder_degrees": raw_motor_degrees,
+                                "raw_encoder_sequence": raw_sequence,
+                                "raw_encoder_received_monotonic_seconds": raw_received_at,
+                                "raw_encoder_age_seconds": (
+                                    None
+                                    if raw_received_at is None
+                                    else max(0.0, time.monotonic() - raw_received_at)
+                                ),
                                 "encoder_velocity_state": encoder_velocity["state"],
                                 "encoder_velocity_sample_count": encoder_velocity["sample_count"],
                                 "encoder_velocity_window_seconds": encoder_velocity["window_seconds"],
@@ -3493,7 +3641,11 @@ class ApiState:
                             self._axis_status_cache[node_id] = copy.deepcopy(axis_payload)
                             self._axis_retry_after[node_id] = 0.0
                     except GimbalCanError as exc:
-                        self._encoder_velocity_estimators[node_id].reset()
+                        tracker = getattr(self, "_encoder_velocity_tracker", None)
+                        if tracker is None:
+                            self._encoder_velocity_estimators[node_id].reset()
+                        else:
+                            tracker.reset(node_id)
                         self._can_enabled_cache[node_id] = None
                         axis_payload = {
                                 "node_id": node_id,
@@ -3539,6 +3691,7 @@ class ApiState:
                 "readiness": _readiness_payload(motor_power_payload, axes),
                 "safety": self._speed_safety_payload(),
                 "can_transport": self._can_transport_payload(),
+                "encoder_feedback": self._encoder_feedback_payload(),
             }
         finally:
             self.io_lock.release()

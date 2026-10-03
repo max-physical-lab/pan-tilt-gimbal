@@ -67,3 +67,9 @@
 - 至少覆蓋靜止、正向、反向、短行程、雙軸同動、起停，以及從 auto-return 回復 polling 的狀態。
 - 驗收要求：RX 不阻塞 F5 tick；每筆資料來源和實收時間可查；高回傳頻率下寫命令的時序有獨立統計；取消／故障後 auto-return 狀態可預期；重算工具能由 raw JSONL 重現結果。
 - 不以 `0x32` 整數 RPM 作為位置軌跡真值；它可當獨立比較訊號。沒有足夠的運動中 Encoder 樣本時，結果必須標成峰值無法確定，而不是把讀回最大值稱為真實峰值。
+
+## 軟體接線進度（2026-10-03）
+
+已在既有 monolithic CAN owner 的 `ApiState.bus_session()` 接入 `CanOwnerRuntime`，由同一個 `SlcanBus` 組裝 RX dispatcher、`EncoderFeedback` 和 TX scheduler；F5 setpoint 與非阻塞 0x35 query 走有界寫入介面，位置動作期間每軸以 20 ms 軟體間隔發 polling query。既有狀態、實驗讀值和速度估計改用 0x35 回覆的原始 counts、sequence 與實際接收時間，避免同一 opcode 同時被同步讀取及訂閱器消費。
+
+此進度只代表程式 composition 與 fake-bus 測試完成。靜止／低速／雙軸實機 polling baseline、負載下 TX/RX 頻率與 age、0x01 auto-return 設定和清理、raw JSONL 重算及 Lyra runtime readback 仍未完成；不得把 20 ms 軟體設定值當成實際收到的頻率。

@@ -1,0 +1,220 @@
+"""Bounded transmit port for position setpoints and encoder polls.
+
+The control tick submits only its newest position setpoint. This adapter has no
+FIFO to accumulate stale targets: writes are serialized, bounded by the caller's
+CAN write timeout, and timestamped. Encoder replies are received independently
+by ``CanRxDispatcher`` and never awaited here.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import math
+import threading
+import time
+from typing import Callable
+
+from .encoder_feedback import EncoderFeedback, PollTicket
+from .gimbal_can import SlcanBus
+
+
+@dataclass(frozen=True)
+class PositionSetpoint:
+    node_id: int
+    target_counts: int
+    speed_rpm: int
+    acceleration: int
+    write_timeout_seconds: float
+
+
+@dataclass(frozen=True)
+class PositionWriteReceipt:
+    sequence: int
+    node_id: int
+    target_counts: int
+    requested_at_monotonic_ns: int
+    write_started_at_monotonic_ns: int
+    write_completed_at_monotonic_ns: int
+
+    @property
+    def write_duration_ms(self) -> float:
+        return (self.write_completed_at_monotonic_ns - self.write_started_at_monotonic_ns) / 1_000_000
+
+    @property
+    def queue_wait_ms(self) -> float:
+        return (self.write_started_at_monotonic_ns - self.requested_at_monotonic_ns) / 1_000_000
+
+
+@dataclass(frozen=True)
+class TxOperationSnapshot:
+    count: int
+    errors: int
+    last_requested_at_monotonic_ns: int | None
+    last_write_started_at_monotonic_ns: int | None
+    last_write_completed_at_monotonic_ns: int | None
+    last_write_duration_ms: float | None
+    last_queue_wait_ms: float | None
+    last_error: str | None
+
+
+@dataclass(frozen=True)
+class CanTxSnapshot:
+    position: TxOperationSnapshot
+    encoder_poll: TxOperationSnapshot
+
+
+@dataclass
+class _OperationState:
+    count: int = 0
+    errors: int = 0
+    requested_at_ns: int | None = None
+    started_at_ns: int | None = None
+    completed_at_ns: int | None = None
+    duration_ms: float | None = None
+    queue_wait_ms: float | None = None
+    last_error: str | None = None
+
+    def snapshot(self) -> TxOperationSnapshot:
+        return TxOperationSnapshot(
+            count=self.count,
+            errors=self.errors,
+            last_requested_at_monotonic_ns=self.requested_at_ns,
+            last_write_started_at_monotonic_ns=self.started_at_ns,
+            last_write_completed_at_monotonic_ns=self.completed_at_ns,
+            last_write_duration_ms=self.duration_ms,
+            last_queue_wait_ms=self.queue_wait_ms,
+            last_error=self.last_error,
+        )
+
+
+class CanTxScheduler:
+    """Serialize bounded TX operations while leaving response handling to RX."""
+
+    def __init__(
+        self,
+        bus: SlcanBus,
+        encoder_feedback: EncoderFeedback,
+        *,
+        monotonic_ns: Callable[[], int] = time.monotonic_ns,
+    ) -> None:
+        self._bus = bus
+        self._encoder_feedback = encoder_feedback
+        self._monotonic_ns = monotonic_ns
+        self._write_lock = threading.Lock()
+        self._state_lock = threading.Lock()
+        self._sequence = 0
+        self._position = _OperationState()
+        self._encoder_poll = _OperationState()
+
+    def send_latest_position(self, setpoint: PositionSetpoint) -> PositionWriteReceipt:
+        """Write the current target directly; never enqueue an obsolete F5."""
+
+        timeout = setpoint.write_timeout_seconds
+        if not math.isfinite(timeout) or timeout <= 0:
+            raise ValueError("position write timeout must be positive and finite")
+        requested_at = self._monotonic_ns()
+        deadline = requested_at + int(timeout * 1_000_000_000)
+        acquired = False
+        started_at: int | None = None
+        try:
+            acquired = self._write_lock.acquire(timeout=timeout)
+            if not acquired:
+                raise TimeoutError("CAN TX scheduler timed out waiting for the write slot")
+            started_at = self._monotonic_ns()
+            remaining = max(0.0, (deadline - started_at) / 1_000_000_000)
+            if remaining <= 0:
+                raise TimeoutError("CAN TX scheduler exceeded the position write deadline")
+            self._bus.send_absolute_position(
+                setpoint.node_id,
+                speed_rpm=setpoint.speed_rpm,
+                acceleration=setpoint.acceleration,
+                counts=setpoint.target_counts,
+                write_timeout=remaining,
+            )
+            completed_at = self._monotonic_ns()
+            with self._state_lock:
+                self._sequence += 1
+                self._record_write(self._position, requested_at, started_at, completed_at)
+                self._position.last_error = None
+                return PositionWriteReceipt(
+                    sequence=self._sequence,
+                    node_id=setpoint.node_id,
+                    target_counts=setpoint.target_counts,
+                    requested_at_monotonic_ns=requested_at,
+                    write_started_at_monotonic_ns=started_at,
+                    write_completed_at_monotonic_ns=completed_at,
+                )
+        except Exception as error:
+            completed_at = self._monotonic_ns()
+            with self._state_lock:
+                self._position.errors += 1
+                self._record_write(
+                    self._position,
+                    requested_at,
+                    completed_at if started_at is None else started_at,
+                    completed_at,
+                )
+                self._position.last_error = f"{type(error).__name__}: {error}"
+            raise
+        finally:
+            if acquired:
+                self._write_lock.release()
+
+    def request_encoder_poll(self, node_id: int, *, write_timeout: float) -> PollTicket | None:
+        """Send one 0x35 query without waiting for its reply."""
+
+        if not math.isfinite(write_timeout) or write_timeout <= 0:
+            raise ValueError("encoder poll write timeout must be positive and finite")
+        requested_at = self._monotonic_ns()
+        deadline = requested_at + int(write_timeout * 1_000_000_000)
+        acquired = False
+        started_at: int | None = None
+        try:
+            acquired = self._write_lock.acquire(timeout=write_timeout)
+            if not acquired:
+                raise TimeoutError("CAN TX scheduler timed out waiting for the write slot")
+            started_at = self._monotonic_ns()
+            remaining = max(0.0, (deadline - started_at) / 1_000_000_000)
+            if remaining <= 0:
+                raise TimeoutError("CAN TX scheduler exceeded the encoder poll write deadline")
+            ticket = self._encoder_feedback.request_poll(node_id, write_timeout=remaining)
+            if ticket is None:
+                with self._state_lock:
+                    self._encoder_poll.last_error = "poll skipped: a response is pending or the axis is backpressured"
+                return None
+            completed_at = self._monotonic_ns()
+            with self._state_lock:
+                self._record_write(self._encoder_poll, requested_at, started_at, completed_at)
+                self._encoder_poll.last_error = None
+            return ticket
+        except Exception as error:
+            completed_at = self._monotonic_ns()
+            with self._state_lock:
+                self._encoder_poll.errors += 1
+                self._record_write(
+                    self._encoder_poll,
+                    requested_at,
+                    completed_at if started_at is None else started_at,
+                    completed_at,
+                )
+                self._encoder_poll.last_error = f"{type(error).__name__}: {error}"
+            raise
+        finally:
+            if acquired:
+                self._write_lock.release()
+
+    def snapshot(self) -> CanTxSnapshot:
+        with self._state_lock:
+            return CanTxSnapshot(
+                position=self._position.snapshot(),
+                encoder_poll=self._encoder_poll.snapshot(),
+            )
+
+    @staticmethod
+    def _record_write(state: _OperationState, requested_at: int, started_at: int, completed_at: int) -> None:
+        state.count += 1
+        state.requested_at_ns = requested_at
+        state.started_at_ns = started_at
+        state.completed_at_ns = completed_at
+        state.duration_ms = (completed_at - started_at) / 1_000_000
+        state.queue_wait_ms = (started_at - requested_at) / 1_000_000
