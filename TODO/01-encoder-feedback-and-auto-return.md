@@ -92,7 +92,7 @@ uv run python tools/gimbal_encoder_log_report.py /path/to/run/encoder.jsonl --st
 uv run python tools/phase1_encoder_archive_report.py /path/to/encoder-evidence/<session-id> --format json
 ```
 
-報表核對 manifest schema、兩個 JSONL 檔的 SHA-256／大小／行數和 `SHA256SUMS`；依軸列出 `0x35` 封存樣本來源、有效接收間隔 p50／p95／p99／max、封存觀測率、由相鄰樣本 raw-count 差與有效接收時間差計算的 motor-encoder counts/s，以及缺列／格式錯誤／重複序號／時間戳異常。counts/s 是兩筆已封存端點間的平均斜率，不是瞬時速度。raw `0x35` 沒有和 `0x31` 平台座標或齒輪比對齊，所以只報 counts/s，不換算 Pan／Tilt 平台角速度。可用區間跨過 process-sequence gap 時會保留區間數值並標成 partial；缺少、重複或倒退時間戳不會補值，整體速率在不具備至少兩筆無歧義遞增時間戳時標為 unavailable。manifest／檔案完整性未驗證時，即使可讀列能算出數值，也只標 partial。
+報表核對 manifest schema、兩個 JSONL 檔的 SHA-256／大小／行數和 `SHA256SUMS`；依軸列出 `0x35` 封存樣本來源、有效接收間隔 p50／p95／p99／max、封存觀測率、由相鄰樣本 raw-count 差與有效接收時間差計算的 motor-encoder counts/s，以及缺列／格式錯誤／重複序號／時間戳異常。每筆 raw frame 會重用 CAN 協定解碼器驗證 MKS checksum、0x35 signed-48 count 是否與 `raw_counts` 一致，並以封存的 node_id 作 checksum 輸入；frame data 本身不含 CAN arbitration ID，因此不能獨立認證實際傳送節點。frame 不合格時該筆 count 不參與速度統計，資料完整度降為 partial。counts/s 是兩筆已封存端點間的平均斜率，不是瞬時速度。raw `0x35` 沒有和 `0x31` 平台座標或齒輪比對齊，所以只報 counts/s，不換算 Pan／Tilt 平台角速度。可用區間跨過 process-sequence gap 時會保留區間數值並標成 partial；缺少、重複或倒退時間戳不會補值，整體速率在不具備至少兩筆無歧義遞增時間戳時標為 unavailable。manifest／檔案完整性未驗證時，即使可讀列能算出數值，也只標 partial。
 
 報表另外整理 `encoder_ring_gap`、`encoder_archive_incomplete` 的捕捉／寫檔失敗資訊、manifest 的 accepted/written 差額及跨兩個 JSONL 檔的 archive ingestion sequence 缺口。process sequence gap 和明確 ring-gap event 可能描述同一批缺列，不可把不同欄位直接相加。`software_receive_sequence` 是此控制 process 配發的接收樣本序號，不是 SERVO42D 裝置 frame counter；archive／ring 缺口表示軟體擷取或保存沒有留下某些記錄，不能單獨證明 CAN 線上丟包。即使 manifest 雜湊完整，封存觀測率也不是完整 CAN RX 頻率或驅動器實際發送頻率。
 

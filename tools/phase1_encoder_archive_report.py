@@ -71,6 +71,12 @@ def render_markdown(report: Mapping[str, Any]) -> str:
     lines.append("- Sequence and gap evidence describes software capture/persistence, not CAN wire loss; overlapping gap categories must not be summed.")
     for reason in evidence.get("reasons", []):
         lines.append(f"- Archive evidence note: {reason}")
+    lines.extend(("", "## Raw frame validation", ""))
+    for axis, values in report.get("axes", {}).items():
+        statuses = values.get("frame_validation", {}).get("counts_by_status", {})
+        lines.append(f"- Axis {axis}: {_cell(statuses)}")
+    if report.get("frame_validation_scope"):
+        lines.append(f"- {_cell(report['frame_validation_scope'])}")
     diagnostics = report.get("diagnostics", [])
     if diagnostics:
         lines.extend(("", "## Diagnostics", ""))

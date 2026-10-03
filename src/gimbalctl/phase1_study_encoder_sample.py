@@ -5,6 +5,8 @@ from __future__ import annotations
 import math
 from typing import Any
 
+from .gimbal_can import CanFrame, CanProtocolError, decode_raw_encoder
+
 
 SEQUENCE_SEMANTICS = "process_receive_sequence_not_device_frame_sequence"
 SIGNED_48_MIN = -(1 << 47)
@@ -93,17 +95,44 @@ def sample_candidate(row: Any) -> tuple[dict[str, Any] | None, str | None]:
     ) and (
         data.get("period_seconds") is None or (period_seconds is not None and period_seconds >= 0)
     ) and _finite_number(data.get("received_at_utc_unix_seconds")) is not None
-    frame_hex = data.get("raw_frame_data_hex")
-    provenance_valid = provenance_valid and isinstance(frame_hex, str) and len(frame_hex) == 16
-    if isinstance(frame_hex, str):
-        try:
-            raw_frame = bytes.fromhex(frame_hex)
-            if len(raw_frame) != 8 or raw_frame[0] != 0x35:
-                provenance_valid = False
-        except ValueError:
-            provenance_valid = False
     if not provenance_valid:
         schema_reasons.append("sample has malformed protocol provenance fields")
+
+    frame_hex = data.get("raw_frame_data_hex")
+    raw_frame: bytes | None = None
+    if not isinstance(frame_hex, str) or len(frame_hex) != 16:
+        schema_reasons.append("sample raw_frame_data_hex is missing or malformed")
+    else:
+        try:
+            raw_frame = bytes.fromhex(frame_hex)
+        except ValueError:
+            schema_reasons.append("sample raw_frame_data_hex is not valid hexadecimal")
+    if raw_frame is not None and (len(raw_frame) != 8 or raw_frame[0] != 0x35):
+        raw_frame = None
+        schema_reasons.append("sample raw frame is not an 8-byte 0x35 response")
+
+    frame_status = "unavailable"
+    if raw_frame is not None:
+        if node_id is None:
+            schema_reasons.append("sample raw frame cannot be validated without a valid node_id")
+        else:
+            try:
+                decoded_counts = decode_raw_encoder(CanFrame(node_id, raw_frame))
+            except (CanProtocolError, ValueError) as error:
+                frame_status = "invalid"
+                schema_reasons.append(f"sample raw 0x35 frame failed MKS validation: {error}")
+            else:
+                if raw_counts is None:
+                    frame_status = "decoded_without_count"
+                elif decoded_counts != raw_counts:
+                    frame_status = "count_mismatch"
+                    schema_reasons.append(
+                        "sample raw 0x35 frame decoded counts do not match raw_counts"
+                    )
+                else:
+                    frame_status = "verified"
+    if frame_status != "verified" and frame_status != "decoded_without_count":
+        raw_counts = None
 
     return {
         "archive_sequence": archive_sequence,
@@ -111,6 +140,7 @@ def sample_candidate(row: Any) -> tuple[dict[str, Any] | None, str | None]:
         "node_id": node_id,
         "sequence": sequence,
         "raw_counts": raw_counts,
+        "frame_status": frame_status,
         "source": source,
         "monotonic_ns": monotonic_ns,
         "timestamp_problem": timestamp_problem,

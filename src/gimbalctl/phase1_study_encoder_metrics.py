@@ -146,9 +146,11 @@ def axis_report(axis: int, candidates: list[dict[str, Any]]) -> dict[str, Any]:
     )
     nodes = sorted({sample["node_id"] for sample in candidates if _is_int(sample["node_id"])})
     sources: dict[str, int] = defaultdict(int)
+    frame_statuses: dict[str, int] = defaultdict(int)
     for sample in candidates:
         if isinstance(sample["source"], str):
             sources[sample["source"]] += 1
+        frame_statuses[sample["frame_status"]] += 1
     count_velocity_report = {
         "status": velocity_status,
         "valid_intervals": len(count_velocities),
@@ -167,6 +169,13 @@ def axis_report(axis: int, candidates: list[dict[str, Any]]) -> dict[str, Any]:
         "invalid_or_incomplete_rows": sum(sample["schema_incomplete"] for sample in candidates),
         "schema_incomplete_unique_samples": sum(sample["schema_incomplete"] for sample in unique_samples),
         "invalid_timestamp_rows": timestamp_invalid_rows,
+        "frame_validation": {
+            "counts_by_status": dict(sorted(frame_statuses.items())),
+            "meaning": (
+                "MKS 0x35 checksum and decoded signed-48 value are checked against archived raw_counts "
+                "using the archived node_id; raw frame data does not independently authenticate the CAN sender"
+            ),
+        },
         "software_sequence": {
             "semantics": SEQUENCE_SEMANTICS,
             "unique_sequences": len(sequences),

@@ -272,4 +272,9 @@ def build_report(archive_directory: Path) -> dict[str, Any]:
             "All frequencies describe archived software observations. Process sequences are not device counters; "
             "sequence gaps, ring gaps, and archive loss do not by themselves prove CAN packet loss or complete CAN RX rate."
         ),
+        "frame_validation_scope": (
+            "Raw 0x35 data is checked with the MKS checksum and signed-48 decoder using the archived node_id, "
+            "then compared with archived raw_counts. The archive does not include CAN arbitration ID inside "
+            "raw_frame_data_hex, so this cannot independently authenticate the sender."
+        ),
     }

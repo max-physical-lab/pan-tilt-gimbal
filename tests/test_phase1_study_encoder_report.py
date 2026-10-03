@@ -8,6 +8,7 @@ from typing import Any
 
 from gimbalctl.phase1_study_archive import ClockAnchor, Phase1StudyArchive
 from gimbalctl.phase1_study_encoder_report import build_report
+from gimbalctl.gimbal_can import checksum
 from phase1_encoder_archive_report import render_markdown
 
 
@@ -33,9 +34,14 @@ def _sample(
         "period_seconds": 0.01,
         "received_at_utc_unix_seconds": 1_800_000_000.0 + monotonic_ns / 1_000_000_000,
         "received_at_monotonic_seconds": monotonic_ns / 1_000_000_000,
-        "raw_frame_data_hex": "3500000000000000",
+        "raw_frame_data_hex": _raw_frame_hex(axis, counts if counts is not None else 0),
     }
     return data
+
+
+def _raw_frame_hex(node_id: int, counts: int) -> str:
+    response = b"\x35" + counts.to_bytes(6, byteorder="big", signed=True)
+    return (response + bytes((checksum(node_id, response),))).hex()
 
 
 def _archive(
@@ -148,7 +154,9 @@ def test_valid_archive_reports_per_axis_receive_timing_and_encoder_count_velocit
     assert axis1["count_velocity"]["counts_per_second"]["max"] == 15_000
     assert "motor_degrees_per_second" not in axis1["count_velocity"]
     assert axis1["count_velocity"]["status"] == "available"
+    assert axis1["frame_validation"]["counts_by_status"] == {"verified": 3}
     assert report["axes"]["2"]["sources"] == {"auto_return": 2}
+    assert report["axes"]["2"]["frame_validation"]["counts_by_status"] == {"verified": 2}
     assert report["axes"]["1"]["receive_timing"]["scope"].endswith("not complete CAN receive frequency")
     markdown = render_markdown(report)
     assert "Archive evidence completeness: complete" in markdown
@@ -324,6 +332,68 @@ def test_conflicting_duplicate_process_sequence_degrades_neighbor_metrics(tmp_pa
     assert axis["receive_timing"]["archived_observation_rate_hz"]["status"] == "unavailable"
     assert axis["count_velocity"]["status"] == "partial"
     assert axis["count_velocity"]["sequence_gap_spanning_intervals"] == 1
+
+
+def test_bad_mks_checksum_invalidates_sample_counts_and_velocity(tmp_path: Path) -> None:
+    directory = _archive_samples(
+        tmp_path,
+        [
+            _sample_record(sequence=1, counts=0, monotonic_ns=1_000_000_000),
+            _sample_record(sequence=2, counts=10, monotonic_ns=1_010_000_000),
+            _sample_record(sequence=3, counts=20, monotonic_ns=1_020_000_000),
+            _sample_record(sequence=4, counts=30, monotonic_ns=1_030_000_000),
+        ],
+    )
+    path = directory / "samples.jsonl"
+    rows = _records(path)
+    frame = bytearray.fromhex(rows[1]["data"]["raw_frame_data_hex"])
+    frame[-1] ^= 0x01
+    rows[1]["data"]["raw_frame_data_hex"] = frame.hex()
+    _rewrite_jsonl(path, rows)
+    _reseal(directory)
+
+    report = build_report(directory)
+    axis = report["axes"]["1"]
+
+    assert report["integrity"]["status"] == "verified"
+    assert report["archive_evidence"]["status"] == "partial"
+    assert report["input"]["incomplete_sample_rows"] == 1
+    assert axis["count_velocity"]["status"] == "partial"
+    assert axis["count_velocity"]["valid_intervals"] == 1
+    assert axis["count_velocity"]["unavailable_intervals"] == 2
+    assert axis["count_velocity"]["counts_per_second"]["mean"] == 1_000
+    assert any("MKS checksum mismatch" in item["reason"] for item in report["diagnostics"])
+    assert axis["frame_validation"]["counts_by_status"]["invalid"] == 1
+
+
+def test_mks_frame_count_mismatch_invalidates_sample_counts_and_velocity(tmp_path: Path) -> None:
+    directory = _archive_samples(
+        tmp_path,
+        [
+            _sample_record(sequence=1, counts=0, monotonic_ns=1_000_000_000),
+            _sample_record(sequence=2, counts=10, monotonic_ns=1_010_000_000),
+            _sample_record(sequence=3, counts=20, monotonic_ns=1_020_000_000),
+            _sample_record(sequence=4, counts=30, monotonic_ns=1_030_000_000),
+        ],
+    )
+    path = directory / "samples.jsonl"
+    rows = _records(path)
+    rows[1]["data"]["raw_frame_data_hex"] = _raw_frame_hex(1, 99)
+    _rewrite_jsonl(path, rows)
+    _reseal(directory)
+
+    report = build_report(directory)
+    axis = report["axes"]["1"]
+
+    assert report["integrity"]["status"] == "verified"
+    assert report["archive_evidence"]["status"] == "partial"
+    assert report["input"]["incomplete_sample_rows"] == 1
+    assert axis["count_velocity"]["status"] == "partial"
+    assert axis["count_velocity"]["valid_intervals"] == 1
+    assert axis["count_velocity"]["unavailable_intervals"] == 2
+    assert axis["count_velocity"]["counts_per_second"]["mean"] == 1_000
+    assert any("do not match raw_counts" in item["reason"] for item in report["diagnostics"])
+    assert axis["frame_validation"]["counts_by_status"]["count_mismatch"] == 1
 
 
 def test_missing_archive_artifact_is_reported_and_metrics_remain_unavailable(tmp_path: Path) -> None:
