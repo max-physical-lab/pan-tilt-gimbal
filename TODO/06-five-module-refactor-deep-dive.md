@@ -10,7 +10,7 @@
 - `src/gimbalctl/motion_duration_study_runtime.py`
 - `tools/gimbal_control_api.py`
 
-目標是讓每個實作模組原則上低於 500 行，且每個模組只有一個主要變更理由；若單一協定表、明確狀態機或資料模型稍超過 500 行，應以內聚性為先並記錄理由。不得為達行數把一個類別原樣搬到多個檔案、用互相回呼掩飾緊耦合，或新增另一個萬用 runtime。
+目標是讓每個實作模組只有清楚、穩定的主要責任，避免 god file 與跨層耦合。行數只是找出責任混雜的診斷訊號，不是完成門檻：許多單一用途模組落在 200–300 行會更容易理解與修改；行數較多時要檢查是否有不同變更理由可獨立擁有。不得為達數字把一個狀態機原樣搬成數個檔案、用互相回呼掩飾緊耦合，或新增另一個萬用 runtime。
 
 本文件是依目前 repository 原始碼、呼叫者、路由、服務啟動檔、發布清單與測試檔盤點所得。它不證明 Lyra 目前安裝或運行的程式版本；任何實機／部署結論都要由新鮮讀回另行確認。
 
@@ -116,26 +116,26 @@ Append-only study storage / manifest / offline report
 
 候選檔案（名稱可在 implementation review 微調，但責任不能再合併回巨型入口）：
 
-| 新模組 | 單一責任 | 目標規模 |
-|---|---|---:|
-| `motion_types.py` | 軸限制、運動意圖與共用純資料型別 | 150–250 行 |
-| `motion_profiles.py` | S 曲線／多項式基本曲線數學 | 250–400 行 |
-| `axis_planner.py` | 單軸 rest-to-rest/replan 狀態計算 | 300–450 行 |
-| `coordinated_planner.py` | 雙軸共同時間軸和 waypoint 曲線 | 300–450 行 |
-| `position_units.py` / `position_limits.py` | 馬達座標換算、編碼與安全包絡 | 各 150–300 行 |
-| `axis_position_state.py` | 單軸位置/reference 狀態轉移 | 250–400 行 |
-| `position_controller.py` | 雙軸協調、setpoint 與目標生命週期 | 300–450 行 |
-| `position_feedback.py` | feedback、settle、endpoint correction | 250–450 行 |
-| `motion_trace.py` | 有界 trace、時序分布與查詢 | 200–400 行 |
-| `motor_service.py` / `position_service.py` | 速度 lease、安全命令與姿態用例 | 各 250–450 行 |
-| `bus_session.py` | 從既有 monolith 抽出的單一 CAN serial session adapter；只由現有 composition root 建立 | 目標低於 450 行；不得新增第二 owner |
-| `encoder_feedback_port.py` | position controller 消費 timestamped encoder samples 的來源中立 Protocol／資料型別 | 目標低於 200 行；polling／auto-return 實作仍屬 TODO/01，不在本計畫接線 |
-| `api/routes_*.py` / `api/schemas.py` | 分領域 HTTP 路由與輸入驗證 | 各 200–400 行 |
-| `research/phase1_coordinator.py` | 固定 path、rate、`T_ref` 的實驗順序 | 300–450 行 |
-| `research/archive.py` / `research/samples.py` | append-only 原始樣本、manifest、checksum | 各 200–400 行 |
-| `tools/gimbal_phase1_study.py` | 無 UI 的 HTTP client CLI：start/status/cancel/download；不直接匯入 CAN owner | 目標低於 300 行 |
-| `tools/gimbal_control_app.py` | 受支援 monolith process 的單一 composition root；建構 CAN owner 和應用服務，不實作策略 | 目標低於 300 行 |
-| `tools/gimbal_control_api.py` | legacy HTTP 啟動器／相容入口，轉交 routes 與 app builder | 目標低於 200 行 |
+| 新模組 | 單一責任 | 規模參考（非行數驗收） |
+|---|---|---|
+| `motion_types.py` | 軸限制、運動意圖與共用純資料型別 | 小型資料契約；通常不需超過 200 行 |
+| `motion_profiles.py` | S 曲線／多項式基本曲線數學 | 以可獨立驗證的曲線責任為界，200–300 行可優先考慮 |
+| `axis_planner.py` | 單軸 rest-to-rest/replan 狀態計算 | 以單一規劃責任為界；200–300 行是可取的參考，不是硬限 |
+| `coordinated_planner.py` | 雙軸共同時間軸和 waypoint 曲線 | 以單一規劃責任為界；200–300 行是可取的參考，不是硬限 |
+| `position_units.py` / `position_limits.py` | 馬達座標換算、編碼與安全包絡 | 純計算應保持小且可單獨測試，常見 100–250 行 |
+| `axis_position_state.py` | 單軸位置/reference 狀態轉移 | 依完整單軸狀態生命週期與測試邊界判斷 |
+| `position_controller.py` | 雙軸協調、setpoint 與目標生命週期 | 依生命週期責任拆分；200–300 行常是較易維護的尺度 |
+| `position_feedback.py` | feedback、settle、endpoint correction | 依計算／狀態 ownership 決定，200–300 行可優先考慮 |
+| `motion_trace.py` | 有界 trace、時序分布與查詢 | 依 trace ownership 拆分；行數僅供審視 |
+| `motor_service.py` / `position_service.py` | 速度 lease、安全命令與姿態用例 | 各有獨立用例邊界；200–300 行可優先考慮 |
+| `bus_session.py` | 從既有 monolith 抽出的單一 CAN serial session adapter；只由現有 composition root 建立 | 聚焦 transport/session，不包含 motor policy；不得新增第二 owner |
+| `encoder_feedback_port.py` | position controller 消費 timestamped encoder samples 的來源中立 Protocol／資料型別 | 小型介面；polling／auto-return 實作仍屬 TODO/01，不在本計畫接線 |
+| `api/routes_*.py` / `api/schemas.py` | 分領域 HTTP 路由與輸入驗證 | 按領域切分；避免單一大路由檔 |
+| `research/phase1_coordinator.py` | 固定 path、rate、`T_ref` 的實驗順序 | 只協調 use cases；storage／acceptance 留給專責元件 |
+| `research/archive.py` / `research/samples.py` | append-only 原始樣本、manifest、checksum | 按資料生命週期拆責任，並保持 archive writer 不呼叫 CAN |
+| `tools/gimbal_phase1_study.py` | 無 UI 的 HTTP client CLI：start/status/cancel/download；不直接匯入 CAN owner | 薄 client，不含研究策略 |
+| `tools/gimbal_control_app.py` | 受支援 monolith process 的單一 composition root；建構 CAN owner 和應用服務，不實作策略 | composition root 只負責 wiring |
+| `tools/gimbal_control_api.py` | legacy HTTP 啟動器／相容入口，轉交 routes 與 app builder | 入口與相容 adapter，不保留 API/domain policy |
 | `tools/gimbal_control_core.py` | 現有 split-source entrypoint；部署不受支援，本計畫不切換 owner；未來 handoff 專案通過 release gate 後再評估 | 不列入本次行數承諾 |
 
 這不是要求一次建立所有檔案。只在某責任真正被抽離時建立對應模組，避免空泛的架構殼層。
@@ -171,13 +171,13 @@ Append-only study storage / manifest / offline report
 
 - Commit `19d2501` 將純位置回授計算抽至 `position_feedback.py`，已 rebase/fast-forward 整合至 `main`。
 - 該切片的測試通過，獨立 review 通過；本紀錄只確認程式碼整合，不代表實機驗證或部署。
-- Gate 2 尚未完成；軸狀態與位置協調器等責任仍待逐步拆分，並須維持 `PlannedMotionRuntime` 相容介面及既有安全行為。
+- Gate 2 尚未完成；後續需收斂 caller/窄 Protocol、移除暫時的 runtime path-state proxy，並維持既有安全行為。
 
 #### Gate 2 進度：第六個責任切片
 
 - Commit `71228b2` (`Add typed motion snapshot contract`) 將既有 motion status/statistics mapping 定義成內部 versioned `TypedDict` 契約，已 rebase/fast-forward 整合至 `main`。
 - 該切片的目標測試通過，獨立 review 通過；型別版本只供內部 Python 契約使用，既有 JSON 回應結構不變。
-- 目前只確認程式碼整合，尚未部署或做實機驗證；Gate 2 仍未完成，位置協調器等責任仍待拆分，並須維持 `PlannedMotionRuntime` 相容介面及既有安全行為。
+- 目前只確認程式碼整合，尚未部署或做實機驗證；Gate 2 仍未完成，後續需收斂 caller/窄 Protocol、移除暫時的 runtime path-state proxy，並維持既有安全行為。
 
 #### Gate 2 進度：第七個責任切片
 
@@ -187,21 +187,39 @@ Append-only study storage / manifest / offline report
 #### Gate 2 進度：第八個責任切片
 
 - Commit `af056d0` (`Extract per-axis planned position state`) 新增 `axis_position_state.py`，將單軸 reference、target、planner advance、settling/correction、stop/release/fault/deactivate/generation 狀態抽成明確 state object。`PlannedMotionRuntime` 仍擁有輸入驗證與 runtime lock，並負責雙軸 path coordination、共同 settle barrier、API/CAN 呼叫和相容 snapshot。
-- 新模組 **481 行**，比候選表的 250–400 行多 81 行、仍低於 500 行警戒。保留單軸狀態機內聚比為行數拆開同一狀態轉移更可靠；下一個切片要先評估雙軸 lifecycle 能否完整搬入 `position_controller.py`，並確認 facade/state ownership 後再拆，不把 481 行宣稱為最終模組大小。
+- 新模組當時為 **481 行**。這是檢視責任邊界的提示，不代表接近任何硬上限；單軸狀態轉移保持內聚。後續再依雙軸 lifecycle 的實際 ownership 決定切片，不為達成行數而切碎同一狀態機。
 - `tests/test_axis_position_state.py` 與 `tests/test_motion_runtime.py` 共 57 項通過；獨立行為與架構/release review 未發現 P1/P2，artifact/hash closure 亦有定向測試。已整合 source/test/release closure；沒有部署或即時 Lyra/runtime 讀回。
+
+#### Gate 2 進度：第九個責任切片
+
+- Commit `4a44421` (`Refactor coordinated path lifecycle ownership`) 新增 `position_controller.py` 與 `coordinated_path_planning.py`，將雙軸路徑 admission/planning 邊界、路徑啟動與共同生命週期／settle barrier 移出 `PlannedMotionRuntime`。CAN/API owner、runtime lock 與每軸狀態仍由既有 runtime 結構持有；本切片不更換控制 owner。
+- Focused PositionController/path tests 189 項及 release-closure tests 14 項通過。此拆分仍是 transitional：`PlannedMotionRuntime.__getattr__`／`__setattr__` 動態轉送 `_waypoint_planner`、`_coordinated_path_axes`、`_coordinated_path_moving_axes`、`_waypoint_elapsed_seconds`、`_waypoint_summary`、`_waypoint_terminal_state` 六個私有欄位；`test_motion_api.py`、`test_motion_runtime.py` 和相容 facade tests 仍直接檢查這些 runtime 私有名稱。Gate 2 尚須移除這種兼容轉送、遷移 caller/test 至明確窄 Protocol，並完成 tick/readback contract；目前切片是重要 ownership 收斂，不代表 Gate 2 完成。
+
+#### Gate 3 進度：第一個 host-side 切片
+
+- Commit `8760d81` (`Extract camera host adapter from control API`) 將 camera status cache 與 power adapter 抽至 `tools/gimbal_camera_host.py`。後續 commit `1406292` 修正錯誤相容性：legacy facade 將例外類別名稱作為 HTTP `error` 欄位，因此 camera service/readiness failures 保持 `GpioError`；測試確認 400 response payload 和失敗啟動後停止 camera service 的行為。此 adapter 只控制 Pi host 上的 camera service，不接觸 CAN；`ApiState`、motor/position services 和 HTTP routes 仍留待後續切片。
+- Camera/facade/release-closure focused validation 35 項通過，涵蓋上述相容修正。此切片建立了清楚的 host adapter 邊界，但不代表 Gate 3 完成，也沒有部署或 runtime readback。
 
 #### 相關資料工具：Encoder archive 離線重算
 
 - Commit `03754da` 新增唯讀 `tools/gimbal_encoder_log_report.py`，只解析 gimbal_sweep archive 的 raw `encoder.jsonl`／0x35 observation schema；8 個專項測試通過。這是 archive 工具，不是 active CAN 接收器，不是 0x31 motion feedback trace，也沒有接線 polling/auto-return。
 - 完整序列與 receive timestamps 不足時，報告將 rate 留為 unavailable，並只計相鄰有效樣本間隔；這避免把不完整 archive 的速率誤當 CAN bus 真實 RX 頻率或推論封包丟失。
 
-#### Gate 狀態快照（repository HEAD `af056d0`）
+#### Phase 1 archive writer（資料元件已整合，workflow 未接線）
+
+- Commits `cb33371`、`4bcee67` 新增 `src/gimbalctl/phase1_study_archive.py`：append-only events/samples、有界非同步 writer、UTC/monotonic timestamp anchor、sequence、manifest 和 SHA-256。queue overflow 與 writer error 都 fail closed；overflow 計數會黏著保留，終態必為 `partial`，即使後續 safety-stop event 成功寫入也不會被覆蓋成 complete。
+- Archive 專項測試 5 項、archive + legacy report focused set 27 項通過，獨立 review 通過。這是 storage collaborator，不是 coordinator/session API；目前只有測試呼叫它，production study runner 尚無 consumer，因此沒有執行實驗或呼叫 CAN。
+
+#### Gate 狀態快照（repository HEAD `4bcee67`）
 
 - **Gate 1：完成 source slice。** 純 planner domain 已拆分並保留舊 import 相容層；不代表 deployment 或實機研究完成。
-- **Gate 2：進行中。** trace/store、座標、軸 profile、純 feedback、typed snapshot、metrics、per-axis state 等 source slices 已整合；`position_controller.py` 雙軸協調與更完整的窄 Protocol/owner 收斂仍未完成。
-- **Gate 3：未完成。** `ApiState`／CAN owner、motor/position services、camera host adapter、HTTP route/facade decomposition 仍待實作。
-- **Gate 4：未完成。** 新 Phase 1 study coordinator/session API/CLI/archive 尚未實作；舊 duration study 與 speed-ladder hardware routes/runners 尚未退役。TODO/02 的 operator `T_ref` path contract 不等於研究 session workflow。
-- **Gate 5：未完成。** 舊 facade 清除、caller/RPC/route 遷移、500 行 guard 和 import-direction gates 尚未完成。
+- **Gate 2：進行中。** trace/store、座標、軸 profile、純 feedback、typed snapshot、metrics、per-axis state 及雙軸 `position_controller.py`/coordinated-path slices 已整合；`PlannedMotionRuntime` 對六個 path-state 欄位的動態相容轉送仍在，部分 caller/test 仍依賴私有欄位；窄 Protocol 遷移及 tick/readback contract 尚待完成。
+- **Gate 3：進行中。** camera host adapter 已抽離；`ApiState`、motor/position services 和 HTTP route/facade decomposition 尚未完成。
+- **Gate 4：進行中。** append-only archive writer 已整合但尚無 production study consumer、未接 workflow；新 Phase 1 study coordinator/session API/CLI、rate qualification、`T_ref` search 尚未實作，舊 duration study 與 speed-ladder hardware routes/runners 尚未退役。TODO/02 的 operator `T_ref` path contract 不等於研究 session workflow。
+- **Gate 5：未完成。** 舊 facade 清除、caller/RPC/route 遷移和 import-direction checks 尚未完成；responsibility/import guard 也尚未建立。行數回歸檢視以責任異常為提示，不以 500 LOC 硬性判定。
+- **其他 TODO 未完成**：TODO/01 live polling/auto-return 接線與量測、TODO/03 deploy/runtime readback；TODO/04 依序刻意排在 Phase 1 之後。六份主要計畫目前都仍在 TODO。
+- **整合驗證（HEAD `4bcee67`）**：全 repo `uv run pytest -q` 1027 passed、4 個 socket `ResourceWarning`；Ruff 與 `git diff --check` 通過。全套結果包含保留的 staged release-v2 changes。Approved control-runtime deployer engine SHA-256 `0cb1e0437e31aa2bbc0a4ac7ddf9fc60b641a9f15aedbaab69cb7f4976c89687` 僅為 source/release-closure 證據，不是部署或運行 readback。
+- **行數快照（HEAD `4bcee67`，只供責任審視）**：`motion_runtime.py` 1,397 行、`axis_position_state.py` 481 行、`position_controller.py` 475 行、`coordinated_path_planning.py` 182 行、`gimbal_camera_host.py` 170 行、`gimbal_control_api.py` 5,774 行、`phase1_study_archive.py` 428 行。這些數字不構成模組通過／失敗；後續 review 依主要變更理由、狀態 owner、呼叫者與測試邊界，判斷是否還有可獨立抽離的責任。特別是 archive writer 尚無 production consumer，不能因為封存元件已抽出就假定整個 workflow 邊界健康。
 - **Live state：未查／未部署。** 本快照只根據 Git source、offline tests 和 release artifact closure；沒有新的 Lyra process/version readback、CAN/Encoder live readback 或 Phase 1 motor experiment。
 
 ### Gate 3：拆開 `ApiState`，先保留受支援的單體 CAN owner
@@ -223,11 +241,11 @@ Append-only study storage / manifest / offline report
 6. 同步更新 `TODO/02` 和 `docs/gimbal-motion-phase1-study.md` 的 API、欄位、端點判定與操作步驟；舊 endpoint 只有在新流程替代且 consumer 已遷移後才移除。不能讓計畫指定新 coordinator，操作文件卻仍指示舊 endpoint。
 7. Session 的固定參數、`T_ref` 搜尋和終止規則採下方「凍結後實作契約」；研究 UI 不提供獨立 duration 欄位，也不允許呼叫端改安全門檻或動態軸限制。
 
-### Gate 5：刪除 facade 與行數防回歸
+### Gate 5：刪除 facade 與防止 god file 回歸
 
 1. 逐一確認 public import、route、RPC、panel、tool、systemd 和 release mapping 已遷移或退役。
 2. 移除舊相容 exports、monolith-only endpoints 和重複 helper；刪除與保留 archive reader 的決策寫入 TODO/DONE 對應紀錄。
-3. 為 production module 設定 500 行靜態 guard（明確 allowlist／例外需附 rationale）；測試、資料 schema、generated/protocol tables可採不同門檻。此 guard 防止新 god file，不作為架構驗收的替代品。
+3. 建立 production module 責任／體積檢視；500 行可作預設 review 警示，不能作通用硬 fail。測試、資料 schema、generated/protocol tables可採不同規則。例外需說明責任是否仍不可分；200–300 行常值得優先考慮，但只有出現獨立變更理由、owner 或測試邊界時才拆。此檢視用來防 god file，不以數字取代架構驗收。
 4. 做 import graph 檢查，禁止 domain import API/hardware/storage；禁止 core 建立第二個 bus owner；禁止研究模組 import `gimbal_sweep_runtime` 私有 helper。
 
 ## 凍結後實作契約：研究行為、API 與判定
@@ -277,9 +295,9 @@ Append-only study storage / manifest / offline report
 5. 控制 tick 不等待磁碟。Samples 走有界 writer queue；queue 滿、磁碟錯誤或 sample sequence 缺口時，請求受控 stop、記錄遺失數、將 session 標為 `invalid_data`，不默默丟資料後繼續或進下一組。取消、故障和 partial session 都要產生終態 manifest。
 6. API process 重啟時不恢復或續跑活動 session。啟動先檢查 session journal 和唯一 CAN owner 狀態；若上一個 session 沒有 terminal manifest，記為 `manual_recovery_required`，不重送動作、不自動 disable/enable 馬達。只有完成新鮮硬體 preflight 和操作者明確建立新 session 後才可重新開始。worker、cancel request、fault stop 共用單一 stop latch；任何來源觸發後只允許一個 stop/release 流程執行，其他來源等待其終態，避免雙重清理。
 
-### E. 模組行數及整合驗收
+### E. 模組責任與整合驗收
 
-1. 500 行按 production `.py` 實際物理行數計（含註解和空行）；`tests/`、generated code 與純資料 schema 不計。production 檔超過 500 行，該次變更必須寫明原因和後續拆分條件；不得把巨型類別原樣搬檔。模組責任以表格為準，增刪或改名先更新本計畫。
+1. 行數是 code review 的輔助指標，不是通用上限或完工條件。遇到大型 production `.py` 應列出主要責任、變更理由、state/data ownership 與可測邊界，再決定是否拆；200–300 行常值得優先考慮，但不得只為符合行數拆碎緊密狀態機，也不得藉搬檔保留 god object。模組責任以表格為準，增刪或改名先更新本計畫。
 2. Gate 1–4 每個抽取切片先有 legacy behavior characterization tests，再有新模組 unit/contract tests；每個 Gate 驗收本 gate、相關 regression、import direction、artifact closure 和 release plan/verify dry-run。control runtime deployment 僅經正式 legacy-owner adapter 和 fresh hardware preflight，不由 refactor 自動部署。
 3. 新 API 對受支援的 legacy Handler 做 contract tests。研究功能不新增專用面板或操作 UI；既有 operator panel 只保留姿態控制路徑的 capability gate，不負責啟動研究 session。研究操作用 `tools/gimbal_phase1_study.py start --waypoints <file.json>`、`status [--session-id ID]`、`cancel --session-id ID` 和 `download --session-id ID --output <dir>`；CLI 只用 HTTP，先 GET `/api/status` 估算 Pi 時間並取得 owner ID，再產生現有格式 mutation key。HTTP mutation timeout 後不自動重送，先查 status。split facade 的未來 contract test 不代表 split 可部署或是本次產出。舊 duration 和 speed fetch routes 只在新 workflow 可用且舊資料 reader 確認後移除。
 4. 最終交付附五個原大型檔案和新增 production modules 的實際行數、直接 caller 遷移表、測試／release 證據；無 import cycle、第二 CAN owner、研究資料覆寫或漏列 release artifact。Phase 1 不錄影、不錄音、不用 IMU 作通過條件；只保存命令、Encoder/driver feedback 和狀態事件。
@@ -292,7 +310,7 @@ Append-only study storage / manifest / offline report
 
 ## 已替計畫作的技術決定
 
-- `<500 行`作為預設上限和預防線，內聚性優先；理由是機械切片會製造更多跨檔依賴。
+- 用行數提示責任可能混雜，不訂全域硬上限；優先考慮 200–300 行可獨立理解的模組，同時依責任內聚、state ownership 和跨層依賴決定真正邊界。
 - 保留 `motion.py` 中純規劃算法；理由是其用途仍被 runtime、球面路徑量測和 `T_ref` 共用。
 - 不移植 speed-ladder 的整套程式；理由是它解的是舊 cap 階梯問題，且正式 split surface 未暴露此功能。
 - duration-study 的候選絕對時間策略退役，重新以 `T_ref` 定義 Phase 1；理由是舊 API 直接暴露的時間語意不等於使用者選定的正規化路徑尺度。
@@ -340,10 +358,10 @@ Append-only study storage / manifest / offline report
 
 ### 本輪進度補記：成果、未完成、偏離與決策
 
-- **成果**：截至 `af056d0`，增加 position command metrics、單軸 position state machine，以及唯讀 raw Encoder archive report；每項都有 source-level 測試，新增 runtime source 也納入 monolithic release identity/artifact closure。相關 review 和驗證範圍記於上方 Gate 2 子項。
-- **未完成**：六份 TODO 不能因此標記完成。本計畫 Gate 2 仍缺雙軸 `position_controller`；Gate 3 API/`ApiState` decomposition、Gate 4 Phase 1 coordinator/API 與舊 runner 退役、Gate 5 facade/guard 尚未完成；Phase 1 deployment/runtime readback 和硬體實驗亦未做。
-- **Deviation**：`axis_position_state.py` 為 481 行，超過此計畫建議的 250–400 行範圍但未達 500 行警戒。保留 cohesive state machine，並把下一片聚焦於雙軸協調邊界；不為符合行數而先切碎。
-- **Decision**：以已測 source/test/release closure 作為「程式切片完成」證據；deployment、live owner/version、CAN/Encoder 讀回與硬體結果分開驗證，未有 fresh readback 前不宣稱 live 完成。
+- **成果**：截至 `4bcee67`，position command metrics、單軸 position state、雙軸 coordinated-path lifecycle、camera host adapter、唯讀 Encoder archive report 與 Phase 1 append-only archive writer 都已有 source slices；驗證和責任邊界記於各 Gate 子項。
+- **未完成**：六份主要 TODO 都不能因此搬到 DONE。Phase 1 coordinator/API/rate qualification/`T_ref` search 和舊 runner 退役、Gate 3 的 `ApiState`/services/HTTP split、Gate 5 responsibility/import guard、TODO/01 live polling/auto-return、TODO/03 deploy/runtime readback 都未完成。TODO/04 依序等 Phase 1。
+- **Deviation 與決策**：`axis_position_state.py` 為 481 行，`position_controller.py` 為 475 行；將大小記為後續 architecture review 的提示，先檢查 ownership 與可分離責任，不為達到 200/300/500 行數而機械切檔。新模組是否健康，以責任和依賴是否單一、狀態是否有唯一 owner、測試是否能獨立保護行為為準。
+- **Decision**：以已測 source/test/release closure 作為「程式切片整合」證據；deployment、live owner/version、CAN/Encoder 讀回與硬體結果分開驗證。這些切片都沒有部署或 fresh runtime/hardware readback，不能宣稱 live 完成。
 
 - 本次發現 `TODO/05-software-architecture-and-file-scope.md` 已有高層架構規則，但未記錄五檔的現況路由差異、release support 邊界與 split RPC 缺口；本文件補充成可執行的模組計畫，不取代 05 對其他 TODO 項目的通用規範。
 - 本次只依本機 source、tests、deploy units 和 docs 做靜態盤點，沒有呼叫 Lyra 或讀取實際運行版本；實機現況仍未知。
