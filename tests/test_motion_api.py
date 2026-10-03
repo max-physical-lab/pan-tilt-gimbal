@@ -4,8 +4,11 @@ import threading
 import sys
 import json
 import math
+import time
+import uuid
 from contextlib import nullcontext
 from http import HTTPStatus
+from http.client import HTTPConnection
 from types import SimpleNamespace
 from pathlib import Path
 from http.server import ThreadingHTTPServer
@@ -18,6 +21,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
 
 from gimbalctl.gpio import GpioState
+from gimbalctl.mutation_idempotency import MutationIdempotencyGate
 import gimbal_control_api as control_api_module
 from gimbal_control_api import (
     ApiState,
@@ -28,6 +32,22 @@ from gimbal_control_api import (
 )
 from gimbalctl.motion import AxisLimits, CoordinatedWaypointPlanner
 from gimbalctl.motion_runtime import PlannedMotionRuntime
+
+
+TEST_CONTROL_OWNER_ID = "0123456789abcdef0123456789abcdef"
+
+
+def _mutation_headers(owner_id: str = TEST_CONTROL_OWNER_ID) -> dict[str, str]:
+    timestamp_ms = time.time_ns() // 1_000_000
+    digits = "0123456789abcdefghijklmnopqrstuvwxyz"
+    encoded = ""
+    while timestamp_ms:
+        timestamp_ms, remainder = divmod(timestamp_ms, 36)
+        encoded = digits[remainder] + encoded
+    return {
+        "Content-Type": "application/json",
+        "Idempotency-Key": f"{owner_id}.{encoded}.{uuid.uuid4().hex}",
+    }
 
 
 def test_motion_waypoint_payload_requires_finite_pan_and_tilt_pairs() -> None:
@@ -547,7 +567,7 @@ def test_operator_t_ref_path_is_one_coupled_request_and_reports_scale_diagnostic
                     "update_rate_hz": 500,
                 }
             ).encode(),
-            headers={"Content-Type": "application/json"},
+            headers=_mutation_headers(),
             method="POST",
         )
         with urlopen(request, timeout=2) as response:
@@ -608,7 +628,7 @@ def test_operator_active_t_ref_start_returns_409_with_latest_action_contract() -
                     "update_rate_hz": 200,
                 }
             ).encode(),
-            headers={"Content-Type": "application/json"},
+            headers=_mutation_headers(),
             method="POST",
         )
         with urlopen(first_request, timeout=2) as response:
@@ -625,7 +645,7 @@ def test_operator_active_t_ref_start_returns_409_with_latest_action_contract() -
                     "update_rate_hz": 200,
                 }
             ).encode(),
-            headers={"Content-Type": "application/json"},
+            headers=_mutation_headers(),
             method="POST",
         )
         with pytest.raises(HTTPError) as error:
@@ -657,7 +677,7 @@ def test_operator_latest_pose_action_replaces_active_coupled_target_without_t_re
                     "waypoints": [{"pan_degrees": -15, "tilt_degrees": 5}],
                 }
             ).encode(),
-            headers={"Content-Type": "application/json"},
+            headers=_mutation_headers(),
             method="POST",
         )
         with urlopen(request, timeout=2) as response:
@@ -692,7 +712,7 @@ def test_operator_latest_pose_action_rejects_t_ref_instead_of_ignoring_it() -> N
                     "t_ref_seconds": 0.5,
                 }
             ).encode(),
-            headers={"Content-Type": "application/json"},
+            headers=_mutation_headers(),
             method="POST",
         )
         with pytest.raises(HTTPError) as error:
@@ -722,7 +742,7 @@ def test_operator_path_cancel_rejects_additional_fields_without_cancelling() -> 
         request = Request(
             f"{base_url}/api/motion/position/path",
             data=json.dumps({"action": "cancel", "t_ref_seconds": 1.0}).encode(),
-            headers={"Content-Type": "application/json"},
+            headers=_mutation_headers(),
             method="POST",
         )
         with pytest.raises(HTTPError) as error:
@@ -890,7 +910,7 @@ def test_operator_path_endpoint_rejects_invalid_scale_rate_and_research_duration
         request = Request(
             f"{base_url}/api/motion/position/path",
             data=json.dumps(payload).encode(),
-            headers={"Content-Type": "application/json"},
+            headers=_mutation_headers(),
             method="POST",
         )
         with pytest.raises(HTTPError) as error:
@@ -920,7 +940,7 @@ def test_operator_path_is_blocked_during_experiment_without_moving_axes() -> Non
                     "update_rate_hz": 500,
                 }
             ).encode(),
-            headers={"Content-Type": "application/json"},
+            headers=_mutation_headers(),
             method="POST",
         )
         with pytest.raises(HTTPError) as error:
@@ -1328,7 +1348,7 @@ def test_motion_duration_study_http_start_translates_axis_waypoints() -> None:
                 "action": "start",
                 "waypoints": [{"pan_degrees": -20, "tilt_degrees": 30}],
             }).encode(),
-            headers={"Content-Type": "application/json"},
+            headers=_mutation_headers(),
             method="POST",
         )
         with urlopen(request, timeout=2) as response:
@@ -1348,11 +1368,279 @@ class _QuietHandler(Handler):
 
 
 def _serve_api(state: object) -> tuple[ThreadingHTTPServer, Thread, str]:
+    if not hasattr(state, "_mutation_idempotency"):
+        state._mutation_idempotency = MutationIdempotencyGate(TEST_CONTROL_OWNER_ID)
     server = ThreadingHTTPServer(("127.0.0.1", 0), _QuietHandler)
     server.state = state  # type: ignore[attr-defined]
     thread = Thread(target=server.serve_forever, daemon=True)
     thread.start()
     return server, thread, f"http://127.0.0.1:{server.server_port}"
+
+
+def test_status_snapshot_exposes_owner_epoch_and_clock(monkeypatch) -> None:
+    api = object.__new__(ApiState)
+    api._status_lock = threading.Lock()
+    api._status_payload = {"status_refreshing": False}
+    api._status_updated_at = time.monotonic()
+    api.system_health_snapshot = lambda: {}
+    api.observability_snapshot = lambda: {}
+    api.experiment_runtime = SimpleNamespace(snapshot=lambda: {})
+    api.motion_speed_ladder_runtime = SimpleNamespace(snapshot=lambda: {})
+    api.motion_duration_study_runtime = SimpleNamespace(snapshot=lambda: {})
+    api.motion_runtime = SimpleNamespace(
+        has_active_motion=lambda: False,
+        snapshot=lambda: {},
+    )
+    api._encoder_feedback_payload = lambda: {}
+    api.runtime_identity = {"process_instance_id": TEST_CONTROL_OWNER_ID}
+    monkeypatch.setattr(control_api_module, "_read_imu_observer_status", lambda: {})
+
+    snapshot = api.status_snapshot()
+
+    assert snapshot["control_owner_instance_id"] == TEST_CONTROL_OWNER_ID
+    assert isinstance(snapshot["control_owner_time_unix_ms"], int)
+    assert snapshot["control_owner_time_unix_ms"] > 0
+
+    api.status_snapshot = lambda: dict(snapshot)
+    monkeypatch.setattr(control_api_module, "camera_status", lambda: {})
+    server, thread, base_url = _serve_api(api)
+    try:
+        with urlopen(f"{base_url}/api/status", timeout=2) as response:
+            payload = json.load(response)
+        assert payload["gimbal"]["control_owner_instance_id"] == TEST_CONTROL_OWNER_ID
+        assert payload["gimbal"]["control_owner_time_unix_ms"] == snapshot["control_owner_time_unix_ms"]
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+
+def test_control_mutation_requires_valid_owner_key_and_replays_result() -> None:
+    calls: list[int] = []
+    state = SimpleNamespace(
+        dispatch_motor_command=lambda _path, node_id, _command, **_kwargs: (
+            calls.append(node_id) or HTTPStatus.OK,
+            {"status": "stopped", "sequence": len(calls)},
+        ),
+        request_status_refresh=lambda: None,
+    )
+    server, thread, base_url = _serve_api(state)
+    try:
+        missing_key = Request(
+            f"{base_url}/api/motor/stop",
+            data=b'{"node_id":1}',
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with pytest.raises(HTTPError) as error:
+            urlopen(missing_key, timeout=2)
+        assert error.value.code == HTTPStatus.PRECONDITION_REQUIRED
+
+        duplicate_key_connection = HTTPConnection("127.0.0.1", server.server_port, timeout=2)
+        body = b'{"node_id":1}'
+        duplicate_key_connection.putrequest("POST", "/api/motor/stop")
+        duplicate_key_connection.putheader("Content-Type", "application/json")
+        duplicate_key_connection.putheader("Content-Length", str(len(body)))
+        duplicate_key_connection.putheader("Idempotency-Key", _mutation_headers()["Idempotency-Key"])
+        duplicate_key_connection.putheader("Idempotency-Key", _mutation_headers()["Idempotency-Key"])
+        duplicate_key_connection.endheaders(body)
+        duplicate_key_response = duplicate_key_connection.getresponse()
+        assert duplicate_key_response.status == HTTPStatus.BAD_REQUEST
+        duplicate_key_response.read()
+        duplicate_key_connection.close()
+
+        stale_request = Request(
+            f"{base_url}/api/motor/stop",
+            data=b'{"node_id":1}',
+            headers=_mutation_headers("f" * 32),
+            method="POST",
+        )
+        with pytest.raises(HTTPError) as error:
+            urlopen(stale_request, timeout=2)
+        assert error.value.code == HTTPStatus.CONFLICT
+        assert json.loads(error.value.read())["error"] == "stale_control_owner"
+
+        headers = _mutation_headers()
+        first_request = Request(
+            f"{base_url}/api/motor/stop",
+            data=b'{"node_id":1}',
+            headers=headers,
+            method="POST",
+        )
+        with urlopen(first_request, timeout=2) as response:
+            first = json.load(response)
+            assert response.status == HTTPStatus.OK
+        with urlopen(first_request, timeout=2) as response:
+            replay = json.load(response)
+            assert response.status == HTTPStatus.OK
+        assert replay == first
+        assert calls == [1]
+
+        conflicting_request = Request(
+            f"{base_url}/api/motor/stop",
+            data=b'{"node_id":2}',
+            headers=headers,
+            method="POST",
+        )
+        with pytest.raises(HTTPError) as error:
+            urlopen(conflicting_request, timeout=2)
+        assert error.value.code == HTTPStatus.CONFLICT
+        assert calls == [1]
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+
+def test_motor_power_mutation_uses_owner_key_gate() -> None:
+    calls: list[tuple[bool, bool]] = []
+    state = SimpleNamespace(
+        set_motor_power=lambda enabled, *, manual_confirmation: calls.append(
+            (enabled, manual_confirmation)
+        )
+        or {"status": "accepted", "enabled": enabled},
+        request_status_refresh=lambda: None,
+    )
+    server, thread, base_url = _serve_api(state)
+    try:
+        request = Request(
+            f"{base_url}/api/power/motor",
+            data=b'{"enabled":false,"manual_confirmation":true}',
+            headers=_mutation_headers(),
+            method="POST",
+        )
+        with urlopen(request, timeout=2) as response:
+            payload = json.load(response)
+            assert response.status == HTTPStatus.OK
+        assert payload["enabled"] is False
+        assert calls == [(False, True)]
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+
+def _fake_auto_return_api() -> tuple[ApiState, list[tuple[int, int]]]:
+    api = object.__new__(ApiState)
+    api._motor_command_gate = threading.RLock()
+    api._experiment_lock = threading.RLock()
+    api._experiment_session_id = None
+    api._mutation_idempotency = MutationIdempotencyGate(TEST_CONTROL_OWNER_ID)
+    api.motion_runtime = SimpleNamespace(has_active_motion=lambda: False)
+    api._active_speed_nodes = lambda: []
+    api.motor_power = SimpleNamespace(read=lambda: SimpleNamespace(logical_on=True))
+    api._control_priority = threading.Event()
+    api.io_lock = threading.Lock()
+    bus = object()
+    calls: list[tuple[int, int]] = []
+    axis = {
+        "auto_return_sample_count": 0,
+        "auto_return_measured_rate_hz": None,
+        "auto_return_mean_period_seconds": None,
+        "auto_return_latest_age_seconds": None,
+        "latest": None,
+    }
+    owner = SimpleNamespace(
+        bus=bus,
+        running=True,
+        encoder_feedback=SimpleNamespace(
+            configure_auto_return=lambda node_id, *, period_ms: calls.append((node_id, period_ms))
+        ),
+        feedback_snapshot=lambda: {"state": "running", "axes": {"1": dict(axis), "2": dict(axis)}},
+    )
+    api._can_owner = owner
+    api.bus_session = lambda: nullcontext(bus)
+    api._record_event = lambda *_args, **_kwargs: None
+    return api, calls
+
+
+def test_encoder_auto_return_api_reports_measured_rx_and_interlocks() -> None:
+    api, calls = _fake_auto_return_api()
+    server, thread, base_url = _serve_api(api)
+    try:
+        request = Request(
+            f"{base_url}/api/motor/encoder-auto-return",
+            data=b'{"node_id":1,"period_ms":20}',
+            headers=_mutation_headers(),
+            method="POST",
+        )
+        with urlopen(request, timeout=2) as response:
+            configured = json.load(response)
+            assert response.status == HTTPStatus.OK
+        assert calls == [(1, 20)]
+        assert configured["configuration_acknowledged"] is True
+        assert configured["rx_measurement"]["state"] == "waiting_for_first_auto_return_sample"
+        assert configured["rx_measurement"]["measured_rate_hz"] is None
+
+        api._experiment_session_id = "active-session"
+        blocked_request = Request(
+            f"{base_url}/api/motor/encoder-auto-return",
+            data=b'{"node_id":1,"period_ms":0}',
+            headers=_mutation_headers(),
+            method="POST",
+        )
+        with pytest.raises(HTTPError) as error:
+            urlopen(blocked_request, timeout=2)
+        assert error.value.code == HTTPStatus.CONFLICT
+        assert json.loads(error.value.read())["reason"] == "a CAN experiment owns the control channel"
+        assert calls == [(1, 20)]
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+
+@pytest.mark.parametrize("interlock", ["motion", "speed_lease", "power_off"])
+def test_encoder_auto_return_api_refuses_other_motion_interlocks(interlock: str) -> None:
+    api, calls = _fake_auto_return_api()
+    if interlock == "motion":
+        api.motion_runtime.has_active_motion = lambda: True
+    elif interlock == "speed_lease":
+        api._active_speed_nodes = lambda: [2]
+    else:
+        api.motor_power.read = lambda: SimpleNamespace(logical_on=False)
+
+    server, thread, base_url = _serve_api(api)
+    try:
+        request = Request(
+            f"{base_url}/api/motor/encoder-auto-return",
+            data=b'{"node_id":2,"period_ms":25}',
+            headers=_mutation_headers(),
+            method="POST",
+        )
+        with pytest.raises(HTTPError) as error:
+            urlopen(request, timeout=2)
+        assert error.value.code == HTTPStatus.CONFLICT
+        assert json.loads(error.value.read())["status"] == "blocked"
+        assert calls == []
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [b'{"node_id":3,"period_ms":20}', b'{"node_id":1,"period_ms":65536}', b'{"node_id":true,"period_ms":20}'],
+)
+def test_encoder_auto_return_api_rejects_invalid_axis_and_period(payload: bytes) -> None:
+    api, calls = _fake_auto_return_api()
+    server, thread, base_url = _serve_api(api)
+    try:
+        request = Request(
+            f"{base_url}/api/motor/encoder-auto-return",
+            data=payload,
+            headers=_mutation_headers(),
+            method="POST",
+        )
+        with pytest.raises(HTTPError) as error:
+            urlopen(request, timeout=2)
+        assert error.value.code == HTTPStatus.BAD_REQUEST
+        assert calls == []
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
 
 
 def test_invalid_trace_query_returns_400_instead_of_service_unavailable() -> None:
@@ -1434,7 +1722,7 @@ def test_speed_ladder_session_api_starts_cancels_and_reports_status() -> None:
         request = Request(
             f"{base_url}/api/experiment/motion-speed-ladder",
             data=json.dumps({"action": "start", "seed": 123}).encode(),
-            headers={"Content-Type": "application/json"},
+            headers=_mutation_headers(),
             method="POST",
         )
         with urlopen(request, timeout=2) as response:
@@ -1450,7 +1738,7 @@ def test_speed_ladder_session_api_starts_cancels_and_reports_status() -> None:
                 "seed": 124,
                 "qualification_session_id": "57e59ca7-b56f-4afd-9438-c18ae6d6b100",
             }).encode(),
-            headers={"Content-Type": "application/json"},
+            headers=_mutation_headers(),
             method="POST",
         )
         with urlopen(reuse_request, timeout=2) as response:
@@ -1468,7 +1756,7 @@ def test_speed_ladder_session_api_starts_cancels_and_reports_status() -> None:
                 "action": "start",
                 "resume_session_id": "61b97834-b46a-47c5-83ac-52252226b112",
             }).encode(),
-            headers={"Content-Type": "application/json"},
+            headers=_mutation_headers(),
             method="POST",
         )
         with urlopen(resume_request, timeout=2) as response:
@@ -1489,7 +1777,7 @@ def test_speed_ladder_session_api_starts_cancels_and_reports_status() -> None:
         screening_request = Request(
             f"{base_url}/api/experiment/motion-speed-ladder",
             data=json.dumps({"action": "start", "screening": screening_plan}).encode(),
-            headers={"Content-Type": "application/json"},
+            headers=_mutation_headers(),
             method="POST",
         )
         with urlopen(screening_request, timeout=2) as response:
@@ -1499,7 +1787,7 @@ def test_speed_ladder_session_api_starts_cancels_and_reports_status() -> None:
         invalid_reuse_request = Request(
             f"{base_url}/api/experiment/motion-speed-ladder",
             data=json.dumps({"action": "start", "qualification_session_id": 123}).encode(),
-            headers={"Content-Type": "application/json"},
+            headers=_mutation_headers(),
             method="POST",
         )
         with pytest.raises(HTTPError) as error:
@@ -1509,7 +1797,7 @@ def test_speed_ladder_session_api_starts_cancels_and_reports_status() -> None:
         invalid_resume_request = Request(
             f"{base_url}/api/experiment/motion-speed-ladder",
             data=json.dumps({"action": "start", "resume_session_id": 123}).encode(),
-            headers={"Content-Type": "application/json"},
+            headers=_mutation_headers(),
             method="POST",
         )
         with pytest.raises(HTTPError) as error:
@@ -1517,8 +1805,18 @@ def test_speed_ladder_session_api_starts_cancels_and_reports_status() -> None:
         assert error.value.code == 400
 
         state.motion_speed_ladder_runtime.fail_start = True
+        with urlopen(request, timeout=2) as response:
+            replayed_start = json.load(response)
+            assert response.status == 202
+        assert replayed_start == started
+        new_failed_start = Request(
+            f"{base_url}/api/experiment/motion-speed-ladder",
+            data=json.dumps({"action": "start", "seed": 123}).encode(),
+            headers=_mutation_headers(),
+            method="POST",
+        )
         with pytest.raises(HTTPError) as error:
-            urlopen(request, timeout=2)
+            urlopen(new_failed_start, timeout=2)
         assert error.value.code == 409
         assert json.loads(error.value.read())["message"] == "a motion speed-ladder session is already active"
 
@@ -1529,7 +1827,7 @@ def test_speed_ladder_session_api_starts_cancels_and_reports_status() -> None:
         request = Request(
             f"{base_url}/api/experiment/motion-speed-ladder",
             data=json.dumps({"action": "cancel"}).encode(),
-            headers={"Content-Type": "application/json"},
+            headers=_mutation_headers(),
             method="POST",
         )
         with urlopen(request, timeout=2) as response:
@@ -1539,8 +1837,14 @@ def test_speed_ladder_session_api_starts_cancels_and_reports_status() -> None:
         assert calls[-1] == ("cancel", None)
 
         state.motion_speed_ladder_runtime.cancel_state = "finalizing"
+        repeated_cancel = Request(
+            f"{base_url}/api/experiment/motion-speed-ladder",
+            data=json.dumps({"action": "cancel"}).encode(),
+            headers=_mutation_headers(),
+            method="POST",
+        )
         with pytest.raises(HTTPError) as error:
-            urlopen(request, timeout=2)
+            urlopen(repeated_cancel, timeout=2)
         assert error.value.code == 409
         rejected = json.loads(error.value.read())
         assert rejected["error"] == "session_not_cancellable"

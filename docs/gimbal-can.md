@@ -115,7 +115,38 @@ SERVO42D 主動回傳透過 `configure_auto_return(node_id, period_ms=...)` 設�
 
 現有 monolithic `ApiState.bus_session()` 會在同一個 `SlcanBus` 上組裝並管理 `CanOwnerRuntime`、單一 `CanRxDispatcher`、`EncoderFeedback` 和有界 TX 入口；沒有新增 CAN process 或第二個序列埠讀取者。每個位置 tick 先記錄前一筆已收 Encoder 快照，再發最新 F5，最後才盡力排下一筆 0x35 輪詢。輪詢遇到 TX 忙碌會立即丟棄；輪詢寫入預算最多佔該 tick 週期 10%，並且不超過距下一 tick 餘裕的一半；每軸最多一筆輪詢待回覆。預算不足時不發 query。SLCAN 的 TX lock 等待和實際寫入共用 caller timeout。此快照是可追溯 telemetry，沒有回饋到 trajectory planner，不能稱作閉迴路控制。RX 執行緒持續分派 0x35，狀態與原始實驗讀值保留實收 UTC／monotonic 時間、序號、來源和 age。F5 和輪詢寫入耗時由 TX snapshot 分開統計。
 
-這是軟體接線與隔離測試結果，不代表 Lyra 上 0x35 polling 的實測率、CAN 頻寬餘裕或高刷新位置追蹤已通過。0x01 auto-return 尚未在這個 slice 啟用或做實機驗證；單元測試不代表驅動器已接受 auto-return 設定。
+這些是軟體架構和測試契約，不代表 Lyra 上 0x35 polling 的實測率、CAN 頻寬餘裕或高刷新位置追蹤已通過。下列 auto-return operator API 也尚未部署或做實機驗證；程式測試不代表驅動器已接受設定。
+
+### Auto-return 操作 API 與實際回讀
+
+唯一 legacy monolithic CAN owner 提供 `POST /api/motor/encoder-auto-return`：
+
+```json
+{"node_id": 1, "period_ms": 20}
+```
+
+`node_id` 僅接受軸 1 或 2；`period_ms` 是 0 到 65535 的整數。正值透過既有 `EncoderFeedback.configure_auto_return()` 發送 SERVO42D `0x01` 設定 `0x35` 主動回傳，`0` 表示要求停用。API 先確認沒有研究 session、規劃位置移動或速度租約，且 GPIO17 馬達供電已開；BUS 忙碌或互鎖不符合會回報 conflict/busy，不執行設定。成功回覆表示驅動器已確認設定命令，不代表已收到指定頻率的 encoder 資料。
+
+操作結果中的 `rx_measurement` 只根據實際收到、且被分類為 `auto_return` 的 `0x35` frame 計算：
+
+- `waiting_for_first_auto_return_sample`：設定 ACK 已確認，尚未收到主動回傳資料。
+- `waiting_for_second_auto_return_sample`：已有一筆主動回傳，尚無法計算相鄰週期。
+- `measured`：至少有兩筆資料，可報告實收平均週期與頻率。
+- `disabled`：已確認停用設定；這不表示所有已在 CAN 上傳送的 frame 都已消失。
+
+`measured_rate_hz`、`mean_period_seconds` 和 `latest_age_seconds` 都是由接收時間戳計算的實測值；設定的 `period_ms` 不會被當成實際頻率。完整軸別樣本與 RX 統計仍可從 `/api/status` 的 `gimbal.encoder_feedback.axes` 查看。此端點只可操作被既有 monolithic owner 管理的 bus，不會開新 CAN 讀取者或第二個控制 owner。
+
+### Motor-control HTTP mutation 去重
+
+`GET /api/status` 的 `gimbal.control_owner_instance_id` 與 `gimbal.control_owner_time_unix_ms` 提供目前 API process epoch 和毫秒時鐘。`/api/motor/*`、`/api/motion/*`、`/api/experiment/*` 以及 `/api/power/motor` 的所有 POST 都必須帶一個 `Idempotency-Key`：
+
+```text
+<control_owner_instance_id>.<base36_unix_milliseconds>.<unique_nonce>
+```
+
+缺少 header 回 `428`；key 格式錯誤或 timestamp 超出有效視窗回 400/409；舊 owner epoch 回 `409 stale_control_owner`。相同 key、路徑與 payload 會重播首個 HTTP status/body，不會再執行一次 CAN/馬達動作；相同 key 配不同路徑或 payload 回 409。重播 key 不可在 timeout 後換成新動作：先讀取 `/api/status` 核對結果，再用新 epoch 時鐘和 nonce 發起新操作。`/api/power/fan` 與 `/api/camera/power` 屬獨立服務契約，不使用 gimbal motor-owner epoch。
+
+CLI 呼叫者要先取 status、用 owner epoch 和 status 時鐘偏移生成 key，再送一次 POST；不要重試成新 key。`tools/gimbal_imu_motion_test.py` 已遵循此 key 格式並對控制命令產生唯一 nonce。面板與 API 共用同一 owner-bound 規則。這些欄位與 gate 必須同一版部署，避免只更新客戶端或只更新 server。
 
 滑桿使用指數曲線輸出 SERVO42D `0xF6` 速度命令值；程式端速度上限、驅動器工作模式與
 機構額定速度是不同事項。實際 RPM 以新鮮的 `0x32` 回讀為準，不把命令值直接冒充成 RPM；

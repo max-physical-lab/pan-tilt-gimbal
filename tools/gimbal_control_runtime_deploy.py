@@ -45,6 +45,7 @@ ARTIFACT_PATHS = (
     "src/gimbalctl/trajectory_polynomial.py",
     "src/gimbalctl/motion_speed_ladder_runtime.py",
     "src/gimbalctl/motion_duration_study_runtime.py",
+    "src/gimbalctl/mutation_idempotency.py",
     "src/gimbalctl/release_identity.py",
     "tools/gimbal_control_api.py",
 )
@@ -98,6 +99,7 @@ ARTIFACTS = (
     "src/gimbalctl/trajectory_polynomial.py",
     "src/gimbalctl/motion_speed_ladder_runtime.py",
     "src/gimbalctl/motion_duration_study_runtime.py",
+    "src/gimbalctl/mutation_idempotency.py",
     "src/gimbalctl/release_identity.py",
     "tools/gimbal_control_api.py",
 )

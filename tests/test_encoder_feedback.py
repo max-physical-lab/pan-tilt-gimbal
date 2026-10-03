@@ -300,6 +300,31 @@ def test_auto_return_is_acknowledged_and_disabled_during_close() -> None:
 
     feedback.close()
     assert bus.sent[-1] == auto_return_command(1, 0x35, 0)
+
+
+def test_auto_return_rate_uses_received_frames_not_configured_period() -> None:
+    bus = FakeCanBus()
+    feedback = EncoderFeedback(bus, axis_to_node={1: 1}, receive_timeout=0.003)
+    feedback.start()
+    try:
+        feedback.configure_auto_return(1, period_ms=20)
+        metrics = feedback.metrics().axes[1]
+        assert metrics.auto_return_sample_count == 0
+        assert metrics.auto_return_measured_rate_hz is None
+
+        bus.frames.put(_encoder_reply(1, 100))
+        _wait_for(lambda: feedback.metrics().axes[1].auto_return_sample_count == 1)
+        time.sleep(0.015)
+        bus.frames.put(_encoder_reply(1, 200))
+        _wait_for(lambda: feedback.metrics().axes[1].auto_return_sample_count == 2)
+
+        metrics = feedback.metrics().axes[1]
+        assert metrics.auto_return_mean_period_seconds is not None
+        assert metrics.auto_return_measured_rate_hz is not None
+        assert metrics.auto_return_measured_rate_hz > 0
+        assert metrics.auto_return_period_ms == 20
+    finally:
+        feedback.close()
     assert bus.owner is None
 
 

@@ -36,10 +36,13 @@ sys.path.insert(0, str(ROOT / "src"))
 
 from gimbalctl.gimbal_can import (  # noqa: E402
     DEFAULT_ENCODER_COUNTS_PER_REVOLUTION,
+    CanProtocolError,
+    CanTimeout,
     GimbalCanError,
     SlcanBus,
     find_canable_channel,
 )
+from gimbalctl.mutation_idempotency import MutationIdempotencyGate, validate_idempotency_key  # noqa: E402
 from gimbalctl.can_owner_runtime import (  # noqa: E402
     CanOwnerRuntime,
     encoder_poll_write_budget_seconds,
@@ -80,6 +83,22 @@ AXES = {
     1: {"node_id": 1, "name": "Pan / 水平"},
     2: {"node_id": 2, "name": "Tilt / 垂直"},
 }
+CONTROL_MUTATION_PATH_PREFIXES = (
+    "/api/motor/",
+    "/api/motion/",
+    "/api/experiment/",
+)
+CONTROL_MUTATION_PATHS = frozenset({"/api/power/motor"})
+
+
+class MissingIdempotencyKey(ValueError):
+    """A motor-control mutation omitted its owner-bound replay key."""
+
+
+def _is_control_mutation_path(path: str) -> bool:
+    return path in CONTROL_MUTATION_PATHS or path.startswith(CONTROL_MUTATION_PATH_PREFIXES)
+
+
 CONTROL_RUNTIME_ARTIFACT_PATHS = (
     ROOT / "src" / "gimbalctl" / "__init__.py",
     ROOT / "src" / "gimbalctl" / "axis_calibration.py",
@@ -100,6 +119,7 @@ CONTROL_RUNTIME_ARTIFACT_PATHS = (
     ROOT / "src" / "gimbalctl" / "trajectory_polynomial.py",
     ROOT / "src" / "gimbalctl" / "motion_speed_ladder_runtime.py",
     ROOT / "src" / "gimbalctl" / "motion_duration_study_runtime.py",
+    ROOT / "src" / "gimbalctl" / "mutation_idempotency.py",
     ROOT / "src" / "gimbalctl" / "release_identity.py",
 )
 
@@ -410,6 +430,9 @@ class ApiState:
             Path(__file__),
             component="gimbal-control-runtime",
             artifact_paths=CONTROL_RUNTIME_ARTIFACT_PATHS,
+        )
+        self._mutation_idempotency = MutationIdempotencyGate(
+            self.runtime_identity["process_instance_id"]
         )
         self.channel = channel
         self.io_lock = threading.Lock()
@@ -1983,6 +2006,173 @@ class ApiState:
             return {"state": "not_started", "receive": None, "axes": {}, "tx": None}
         return owner.feedback_snapshot()
 
+    def set_encoder_auto_return(
+        self,
+        node_id: int,
+        period_ms: int,
+    ) -> tuple[HTTPStatus, dict[str, Any]]:
+        """Configure one axis's 0x35 stream through the existing CAN owner."""
+
+        if isinstance(node_id, bool) or not isinstance(node_id, int):
+            raise ValueError("node_id must be the integer 1 or 2")
+        _validate_axis(node_id)
+        if isinstance(period_ms, bool) or not isinstance(period_ms, int):
+            raise ValueError("period_ms must be an integer from 0 to 65535; zero disables auto-return")
+        if not 0 <= period_ms <= 0xFFFF:
+            raise ValueError("period_ms must be an integer from 0 to 65535; zero disables auto-return")
+
+        with self._motor_command_gate:
+            with self._experiment_lock:
+                if self._experiment_session_id is not None:
+                    return HTTPStatus.CONFLICT, {
+                        "status": "blocked",
+                        "node_id": node_id,
+                        "reason": "a CAN experiment owns the control channel",
+                    }
+            if self.motion_runtime.has_active_motion():
+                return HTTPStatus.CONFLICT, {
+                    "status": "blocked",
+                    "node_id": node_id,
+                    "reason": "planned_position_motion_is_active",
+                }
+            active_speed_nodes = self._active_speed_nodes()
+            if active_speed_nodes:
+                return HTTPStatus.CONFLICT, {
+                    "status": "blocked",
+                    "node_id": node_id,
+                    "active_speed_nodes": sorted(active_speed_nodes),
+                    "reason": "release_active_speed_leases_before_changing_encoder_feedback_mode",
+                }
+            if not self.motor_power.read().logical_on:
+                return HTTPStatus.CONFLICT, {
+                    "status": "blocked",
+                    "node_id": node_id,
+                    "reason": "motor_power_gpio17_is_off",
+                }
+
+            priority_was_set = self._control_priority.is_set()
+            self._control_priority.set()
+            io_lock_acquired = False
+            try:
+                if not self.io_lock.acquire(timeout=CAN_COMMAND_TIMEOUT):
+                    return HTTPStatus.CONFLICT, {
+                        "status": "busy",
+                        "node_id": node_id,
+                        "reason": "can_bus_is_busy",
+                    }
+                io_lock_acquired = True
+                try:
+                    if not self.motor_power.read().logical_on:
+                        return HTTPStatus.CONFLICT, {
+                            "status": "blocked",
+                            "node_id": node_id,
+                            "reason": "motor_power_gpio17_is_off",
+                        }
+                    with self.bus_session() as bus:
+                        owner = self._can_owner
+                        if owner is None or owner.bus is not bus or not owner.running:
+                            return HTTPStatus.SERVICE_UNAVAILABLE, {
+                                "status": "error",
+                                "node_id": node_id,
+                                "reason": "monolithic_can_owner_not_running",
+                                "outcome_unknown": False,
+                            }
+                        try:
+                            owner.encoder_feedback.configure_auto_return(
+                                node_id,
+                                period_ms=period_ms,
+                            )
+                        except GimbalCanError as error:
+                            message = str(error)
+                            if "rejected encoder auto-return" in message:
+                                return HTTPStatus.CONFLICT, {
+                                    "status": "rejected",
+                                    "node_id": node_id,
+                                    "period_ms": period_ms,
+                                    "outcome_unknown": False,
+                                    "message": message,
+                                    "encoder_feedback": owner.feedback_snapshot(),
+                                }
+                            if "poll is in flight" in message:
+                                return HTTPStatus.CONFLICT, {
+                                    "status": "busy",
+                                    "node_id": node_id,
+                                    "period_ms": period_ms,
+                                    "outcome_unknown": False,
+                                    "message": message,
+                                    "encoder_feedback": owner.feedback_snapshot(),
+                                }
+                            raise
+                        feedback = owner.feedback_snapshot()
+                except (CanProtocolError, CanTimeout, GimbalCanError, OSError) as error:
+                    feedback = self._encoder_feedback_payload()
+                    self._record_event(
+                        "encoder_auto_return_configuration_unconfirmed",
+                        source="api",
+                        reason="auto_return_acknowledgement_or_transport_unconfirmed",
+                        details={
+                            "node_id": node_id,
+                            "period_ms": period_ms,
+                            "error": f"{type(error).__name__}: {error}",
+                            "outcome_unknown": True,
+                        },
+                    )
+                    return HTTPStatus.SERVICE_UNAVAILABLE, {
+                        "status": "unknown",
+                        "node_id": node_id,
+                        "period_ms": period_ms,
+                        "outcome_unknown": True,
+                        "error": type(error).__name__,
+                        "message": str(error),
+                        "recovery": "read /api/status before retrying; reuse this Idempotency-Key to reconcile",
+                        "encoder_feedback": feedback,
+                    }
+                finally:
+                    if io_lock_acquired:
+                        self.io_lock.release()
+            finally:
+                if not priority_was_set:
+                    self._control_priority.clear()
+
+            axis = feedback["axes"][str(node_id)]
+            sample_count = axis["auto_return_sample_count"]
+            measured_rate_hz = axis["auto_return_measured_rate_hz"]
+            if period_ms == 0:
+                measurement_state = "disabled"
+            elif measured_rate_hz is not None:
+                measurement_state = "measured"
+            elif sample_count == 0:
+                measurement_state = "waiting_for_first_auto_return_sample"
+            else:
+                measurement_state = "waiting_for_second_auto_return_sample"
+            measurement = {
+                "state": measurement_state,
+                "sample_count": sample_count,
+                "measured_rate_hz": measured_rate_hz,
+                "mean_period_seconds": axis["auto_return_mean_period_seconds"],
+                "latest_age_seconds": axis["auto_return_latest_age_seconds"],
+                "latest": axis["latest"],
+            }
+            self._record_event(
+                "encoder_auto_return_configured" if period_ms else "encoder_auto_return_disabled",
+                source="api",
+                reason="acknowledged_encoder_auto_return_configuration",
+                details={
+                    "node_id": node_id,
+                    "period_ms": period_ms,
+                    "rx_measurement": measurement,
+                },
+            )
+            return HTTPStatus.OK, {
+                "status": "ok",
+                "node_id": node_id,
+                "period_ms": period_ms,
+                "enabled": period_ms > 0,
+                "configuration_acknowledged": True,
+                "rx_measurement": measurement,
+                "encoder_feedback": feedback,
+            }
+
     def _motion_control_loop(self) -> None:
         """Stream jerk-limited F5 targets from the Pi, never from the browser."""
 
@@ -3502,6 +3692,11 @@ class ApiState:
             payload["motion_control"] = self.motion_runtime.snapshot()
             payload["encoder_feedback"] = self._encoder_feedback_payload()
             payload["runtime_release"] = copy.deepcopy(getattr(self, "runtime_identity", None))
+            identity = payload["runtime_release"]
+            payload["control_owner_instance_id"] = (
+                identity.get("process_instance_id") if isinstance(identity, dict) else None
+            )
+            payload["control_owner_time_unix_ms"] = time.time_ns() // 1_000_000
             return payload
 
     def _status_loop(self) -> None:
@@ -5040,10 +5235,104 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:  # noqa: N802
         self._active_request_id = f"req-{time.time_ns():x}"
-        client = self.client_address[0] if self.client_address else None
         path = urlparse(self.path).path
+        if not _is_control_mutation_path(path):
+            try:
+                payload = self._read_json()
+                self._dispatch_post_request(payload, path)
+            except (KeyError, TypeError, ValueError, UnicodeDecodeError) as error:
+                status = HTTPStatus.BAD_REQUEST
+                self._json(status, {"status": "error", "error": type(error).__name__, "message": str(error)})
+            return
+
         try:
+            idempotency_key = self._resolve_idempotency_key(self.headers)
             payload = self._read_json()
+        except (KeyError, TypeError, ValueError, UnicodeDecodeError) as error:
+            status = HTTPStatus.PRECONDITION_REQUIRED if isinstance(error, MissingIdempotencyKey) else HTTPStatus.BAD_REQUEST
+            self._json(status, {"status": "error", "error": type(error).__name__, "message": str(error)})
+            return
+
+        self._active_request_id = idempotency_key
+        gate = getattr(self.state, "_mutation_idempotency", None)
+        if gate is None:
+            self._json(
+                HTTPStatus.SERVICE_UNAVAILABLE,
+                {"status": "error", "message": "mutation idempotency gate is unavailable"},
+            )
+            return
+        try:
+            decision = gate.begin(
+                idempotency_key,
+                path,
+                payload,
+                lambda status, body: {"http_status": status, "body": body},
+            )
+        except (TypeError, ValueError) as error:
+            self._json(HTTPStatus.BAD_REQUEST, {"status": "error", "error": type(error).__name__, "message": str(error)})
+            return
+        if decision.response is not None:
+            self._write_cached_mutation_response(decision.response)
+            return
+
+        claim = decision.claim
+        assert claim is not None
+        captured: list[tuple[HTTPStatus, object]] = []
+        original_json = self._json
+        self._json = lambda status, body: captured.append((status, body))  # type: ignore[method-assign]
+        try:
+            self._dispatch_post_request(payload, path)
+            if not captured:
+                captured.append((HTTPStatus.INTERNAL_SERVER_ERROR, {
+                    "status": "error",
+                    "message": "mutation route returned without an HTTP result",
+                }))
+        except Exception as error:  # noqa: BLE001 - cache any result after a mutation claim.
+            captured.append((HTTPStatus.INTERNAL_SERVER_ERROR, {
+                "status": "error",
+                "error": type(error).__name__,
+                "message": str(error),
+            }))
+        finally:
+            self._json = original_json  # type: ignore[method-assign]
+
+        status, body = captured[-1]
+        response = {"http_status": int(status), "body": body}
+        gate.finish(claim, response)
+        original_json(status, body)
+
+    def _write_cached_mutation_response(self, response: Any) -> None:
+        if not isinstance(response, dict) or not isinstance(response.get("body"), dict):
+            self._json(HTTPStatus.BAD_GATEWAY, {"status": "error", "message": "cached mutation response is invalid"})
+            return
+        try:
+            status = HTTPStatus(response["http_status"])
+        except (KeyError, TypeError, ValueError):
+            self._json(HTTPStatus.BAD_GATEWAY, {"status": "error", "message": "cached mutation status is invalid"})
+            return
+        self._json(status, response["body"])
+
+    @staticmethod
+    def _resolve_idempotency_key(headers: Any) -> str:
+        values = headers.get_all("Idempotency-Key", [])
+        if not values:
+            raise MissingIdempotencyKey("mutating requests require an Idempotency-Key header")
+        if len(values) != 1:
+            raise ValueError("provide exactly one Idempotency-Key header")
+        return validate_idempotency_key(values[0])
+
+    def _dispatch_post_request(self, payload: dict[str, Any], path: str) -> None:
+        client = self.client_address[0] if self.client_address else None
+        try:
+            if path == "/api/motor/encoder-auto-return":
+                if set(payload) != {"node_id", "period_ms"}:
+                    raise ValueError("payload must contain exactly node_id and period_ms")
+                status, result = self.state.set_encoder_auto_return(
+                    payload["node_id"],
+                    payload["period_ms"],
+                )
+                self._json(status, result)
+                return
             if path == "/api/experiment/motion-duration-study":
                 action = payload.get("action")
                 with self.state._motor_command_gate:

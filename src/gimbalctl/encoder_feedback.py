@@ -75,6 +75,10 @@ class AxisFeedbackMetrics:
     ring_overwrites: int
     auto_return_period_ms: int | None
     auto_return_uncertain: bool
+    auto_return_sample_count: int
+    auto_return_latest_age_seconds: float | None
+    auto_return_mean_period_seconds: float | None
+    auto_return_measured_rate_hz: float | None
     last_error: str | None
 
 
@@ -109,6 +113,9 @@ class _AxisState:
     ring_overwrites: int = 0
     auto_return_period_ms: int | None = None
     auto_return_uncertain: bool = False
+    auto_return_sample_count: int = 0
+    auto_return_last_sample_monotonic: float | None = None
+    auto_return_periods: deque[float] = field(default_factory=lambda: deque(maxlen=1024))
     last_error: str | None = None
 
 
@@ -452,6 +459,13 @@ class EncoderFeedback:
                 state = self._axis_state[axis]
                 state.auto_return_period_ms = period_ms or None
                 state.auto_return_uncertain = False
+                if period_ms > 0:
+                    # Rate measurements belong to the newly acknowledged
+                    # configuration; do not mix them with earlier polling or
+                    # a previous auto-return period.
+                    state.auto_return_sample_count = 0
+                    state.auto_return_last_sample_monotonic = None
+                    state.auto_return_periods.clear()
 
     def latest(self, node_id: int) -> EncoderSample | None:
         axis = self._axis_for_node(node_id)
@@ -492,6 +506,11 @@ class EncoderFeedback:
                     if state.last_sample_monotonic is not None
                     else None
                 )
+                auto_return_latest_age = (
+                    max(0.0, now - state.auto_return_last_sample_monotonic)
+                    if state.auto_return_last_sample_monotonic is not None
+                    else None
+                )
                 axis_metrics[axis] = AxisFeedbackMetrics(
                     axis=axis,
                     node_id=self.axis_to_node[axis],
@@ -512,6 +531,19 @@ class EncoderFeedback:
                     ring_overwrites=state.ring_overwrites,
                     auto_return_period_ms=state.auto_return_period_ms,
                     auto_return_uncertain=state.auto_return_uncertain,
+                    auto_return_sample_count=state.auto_return_sample_count,
+                    auto_return_latest_age_seconds=auto_return_latest_age,
+                    auto_return_mean_period_seconds=(
+                        sum(state.auto_return_periods) / len(state.auto_return_periods)
+                        if state.auto_return_periods
+                        else None
+                    ),
+                    auto_return_measured_rate_hz=(
+                        1.0 / (sum(state.auto_return_periods) / len(state.auto_return_periods))
+                        if state.auto_return_periods
+                        and sum(state.auto_return_periods) / len(state.auto_return_periods) > 0
+                        else None
+                    ),
                     last_error=state.last_error,
                 )
         return FeedbackMetrics(receive=self.dispatcher.metrics(), axes=axis_metrics)
@@ -548,6 +580,13 @@ class EncoderFeedback:
             if state.last_sample_monotonic is not None:
                 period = max(0.0, received_at - state.last_sample_monotonic)
                 state.periods.append(period)
+            if source == "auto_return":
+                state.auto_return_sample_count += 1
+                if state.auto_return_last_sample_monotonic is not None:
+                    state.auto_return_periods.append(
+                        max(0.0, received_at - state.auto_return_last_sample_monotonic)
+                    )
+                state.auto_return_last_sample_monotonic = received_at
             state.sequence += 1
             if len(state.samples) == state.samples.maxlen:
                 state.ring_overwrites += 1

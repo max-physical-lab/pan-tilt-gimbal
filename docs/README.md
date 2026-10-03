@@ -7,9 +7,9 @@
 | 子系統 | 主要程式 | 預期運行位置／資源 | 主要文件 |
 |---|---|---|---|
 | 操作面板 | `tools/gimbal_panel.py`、`web/gimbal_panel.html` | Lyra；Tailscale Serve HTTPS 導向 loopback 面板，Oscar 僅作本機預覽 | [`tailnet-panel.md`](tailnet-panel.md)、[`gimbal-panel.md`](gimbal-panel.md) |
-| 馬達 API／控制 | `tools/gimbal_control_api.py`、`tools/gimbal_control_api_facade.py`、`tools/gimbal_control_core.py`、`src/gimbalctl/control_rpc.py` | Lyra；split 架構由控制核心獨占 CANable／GPIO，API facade 走本機 Unix socket；舊版可能仍由單體 API 持有 CAN | [`gimbal-can.md`](gimbal-can.md)、[`gimbal-release.md`](gimbal-release.md) |
+| 馬達 API／控制 | `tools/gimbal_control_api.py`、`tools/gimbal_control_api_facade.py`、`tools/gimbal_control_core.py`、`src/gimbalctl/control_rpc.py`、`src/gimbalctl/mutation_idempotency.py` | Lyra；split 架構由控制核心獨占 CANable／GPIO，API facade 走本機 Unix socket；舊版 monolith 的 motor-control POST 與 RPC 共用 owner-bound mutation gate | [`gimbal-can.md`](gimbal-can.md)、[`gimbal-release.md`](gimbal-release.md) |
 | 馬達協定與 CAN 傳輸 | `src/gimbalctl/gimbal_can.py`、`src/gimbalctl/can_rx_dispatcher.py`、`tools/gimbal_can_probe.py` | Lyra 的固定 CANable `/dev/serial/by-id/` 路徑；既有 CAN owner 獨占 bus，RX dispatcher 統一接收及分派 | [`servo42d/00-index.md`](servo42d/00-index.md)、[`gimbal-can.md`](gimbal-can.md) |
-| SERVO42D Encoder 回授 | `src/gimbalctl/can_owner_runtime.py`、`can_rx_dispatcher.py`、`encoder_feedback.py`、`can_tx_scheduler.py`、`encoder_velocity.py` | 由 monolithic `ApiState.bus_session()` 組裝唯一 RX dispatcher、0x35 polling sample ring 與有界 TX port；程式已接線，實機輪詢率及 auto-return 仍待驗證 | [`gimbal-can.md`](gimbal-can.md) |
+| SERVO42D Encoder 回授 | `src/gimbalctl/can_owner_runtime.py`、`can_rx_dispatcher.py`、`encoder_feedback.py`、`can_tx_scheduler.py`、`encoder_velocity.py` | 由 monolithic `ApiState.bus_session()` 組裝唯一 RX dispatcher、0x35 polling sample ring 與有界 TX port；auto-return operator route 已有軟體實作，輪詢率與 auto-return 實機回讀仍待驗證 | [`gimbal-can.md`](gimbal-can.md) |
 | IMU／觀測 | `tools/gimbal_imu_observer.py`、`src/gimbalctl/axis_calibration.py` | Lyra；LSM6DS3 走 I²C1；observer 不發馬達命令 | [`gimbal-panel.md`](gimbal-panel.md)、[`st7789-display.md`](st7789-display.md) |
 | 主機板風扇 | `tools/gimbal_fan_api.py`、`src/gimbalctl/fan.py` | Lyra；GPIO26（實體 Pin 37），只讀 Pi CPU 溫度 | [`pi-board-cooling.md`](pi-board-cooling.md) |
 | Camera Module | `deploy/pan-tilt-gimbal-camera.service`、MediaMTX 設定 | Lyra；選配硬體；只做即時串流，不錄影 | [`gimbal-panel.md`](gimbal-panel.md) |

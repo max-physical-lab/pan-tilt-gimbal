@@ -41,7 +41,7 @@ APPROVED_CAMERA_STREAM_ENGINE_SHA256 = "fc82af9b31caf07a2b6fab984eb0fe890c828784
 CONTROL_RUNTIME_DEPLOYER = "deploy/deploy-gimbal-control-runtime-release.sh"
 APPROVED_CONTROL_RUNTIME_DEPLOYER_SHA256 = "54f0ef9e665c717163405b1039d454c9af60901badb80cb45a4ab10f93c52e10"
 CONTROL_RUNTIME_ENGINE = "tools/gimbal_control_runtime_deploy.py"
-APPROVED_CONTROL_RUNTIME_ENGINE_SHA256 = "982c95e92d41142367663535f6fd437e85ad03d943ad004708d2bbfc6b72bac7"
+APPROVED_CONTROL_RUNTIME_ENGINE_SHA256 = "fe18fc68193c69f4eca119f217154da6f4aac0d2a55d44b1f7bedcec38015436"
 CONTROL_RUNTIME_ARTIFACTS = (
     "src/gimbalctl/__init__.py",
     "src/gimbalctl/axis_calibration.py",
@@ -62,6 +62,7 @@ CONTROL_RUNTIME_ARTIFACTS = (
     "src/gimbalctl/trajectory_polynomial.py",
     "src/gimbalctl/motion_speed_ladder_runtime.py",
     "src/gimbalctl/motion_duration_study_runtime.py",
+    "src/gimbalctl/mutation_idempotency.py",
     "src/gimbalctl/release_identity.py",
     "tools/gimbal_control_api.py",
 )
@@ -764,6 +765,7 @@ CONTROL_RUNTIME_PATHS = {
     "src/gimbalctl/motion_speed_ladder_runtime.py",
     "src/gimbalctl/motion_duration_study_runtime.py",
     "src/gimbalctl/control_rpc.py",
+    "src/gimbalctl/mutation_idempotency.py",
     "src/gimbalctl/release_identity.py",
     "tools/gimbal_control_core.py",
     "tools/gimbal_control_start_guard.py",
