@@ -4,6 +4,8 @@ import threading
 import sys
 import json
 import math
+import queue
+import signal
 import time
 import uuid
 from contextlib import nullcontext
@@ -20,7 +22,9 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
 
+from gimbalctl.gimbal_can import CanFrame
 from gimbalctl.gpio import GpioState
+from gimbalctl.encoder_feedback import AutoReturnCleanupError
 from gimbalctl.mutation_idempotency import MutationIdempotencyGate
 import gimbal_control_api as control_api_module
 from gimbal_control_api import (
@@ -1641,6 +1645,156 @@ def test_encoder_auto_return_api_rejects_invalid_axis_and_period(payload: bytes)
         server.shutdown()
         server.server_close()
         thread.join(timeout=2)
+
+
+def test_explicit_motor_power_on_reconciles_auto_return_through_existing_owner() -> None:
+    class FakeBus:
+        def __init__(self) -> None:
+            self.frames: queue.Queue[CanFrame] = queue.Queue()
+            self.sent: list[CanFrame] = []
+            self.rx_owner: object | None = None
+            self.closed = False
+
+        def __enter__(self):
+            return self
+
+        def claim_receive_owner(self, owner: object) -> None:
+            self.rx_owner = owner
+
+        def release_receive_owner(self, owner: object) -> None:
+            assert owner is self.rx_owner
+            self.rx_owner = None
+
+        def send(self, frame: CanFrame, *, timeout: float = 1.0, deadline_monotonic=None) -> None:
+            del timeout, deadline_monotonic
+            self.sent.append(frame)
+            payload = bytes((0x01, frame.data[1], 0x01))
+            checksum = (frame.arbitration_id + sum(payload)) & 0xFF
+            self.frames.put(CanFrame(frame.arbitration_id, payload + bytes((checksum,))))
+
+        def receive(self, timeout: float, *, owner: object | None = None):
+            assert owner is self.rx_owner
+            try:
+                return self.frames.get(timeout=timeout)
+            except queue.Empty:
+                return None
+
+        def close(self) -> None:
+            assert self.rx_owner is None
+            self.closed = True
+
+    class FakePower:
+        def __init__(self) -> None:
+            self.enabled = False
+
+        def read(self):
+            return GpioState(17, int(self.enabled), self.enabled, "GPIO17")
+
+        def set(self, enabled: bool):
+            self.enabled = enabled
+            return self.read()
+
+    api = bare_api()
+    bus = FakeBus()
+    api.io_lock = threading.Lock()
+    api._bus = None
+    api._can_owner = None
+    api.channel = "fake"
+    api._transport_lock = threading.Lock()
+    api._can_reopen_count = 0
+    api._can_transport_state = "not_required"
+    api.open_bus = lambda: bus
+    api.motor_power = FakePower()
+    api._clear_speed_leases = lambda **_kwargs: None
+    api._publish_motor_power_observation = lambda *_args, **_kwargs: None
+
+    result = api.set_motor_power(True)
+
+    assert result["enabled"] is True
+    assert result["status"] == "ok"
+    assert result["encoder_auto_return_reconciliation"] == {"state": "disabled_acknowledged"}
+    assert [frame.data[0] for frame in bus.sent] == [0x01, 0x01]
+    assert api._can_owner.feedback_snapshot()["axes"]["1"]["auto_return_state"] == "disabled"
+
+    api._drop_bus()
+    assert bus.closed
+
+
+def test_status_reports_auto_return_unknown_before_can_owner_starts() -> None:
+    api = object.__new__(ApiState)
+    api._can_owner = None
+    feedback = api._encoder_feedback_payload()
+    assert feedback["state"] == "not_started"
+    assert feedback["axes"]["1"]["auto_return_state"] == "unknown"
+    assert feedback["axes"]["1"]["auto_return_uncertain"] is True
+    assert feedback["axes"]["1"]["latest"] is None
+
+
+def test_api_main_routes_sigterm_through_cleanup_and_restores_handler(monkeypatch) -> None:
+    events: list[str] = []
+    installed_handlers: dict[int, object] = {}
+
+    class FakeState:
+        def close(self) -> None:
+            events.append("state_close")
+
+    class FakeServer:
+        def __init__(self, *_args, **_kwargs) -> None:
+            self.state = FakeState()
+
+        def serve_forever(self) -> None:
+            handler = installed_handlers[signal.SIGTERM]
+            handler(signal.SIGTERM, None)
+
+        def server_close(self) -> None:
+            events.append("server_close")
+
+    class FakeCameraCache:
+        def start(self) -> None:
+            events.append("camera_start")
+
+        def close(self) -> None:
+            events.append("camera_close")
+
+    def fake_signal(signum, handler):
+        events.append("install_sigterm" if handler is control_api_module._handle_sigterm else "restore_sigterm")
+        previous = installed_handlers.get(signum, "previous")
+        installed_handlers[signum] = handler
+        return previous
+
+    monkeypatch.setattr(control_api_module, "ThreadingHTTPServer", FakeServer)
+    monkeypatch.setattr(control_api_module, "ApiState", lambda **_kwargs: FakeState())
+    monkeypatch.setattr(control_api_module, "_CAMERA_STATUS_CACHE", FakeCameraCache())
+    monkeypatch.setattr(control_api_module.signal, "signal", fake_signal)
+    monkeypatch.setattr(sys, "argv", ["gimbal_control_api", "--port", "0"])
+
+    assert control_api_module.main() == 0
+    assert events == [
+        "camera_start",
+        "install_sigterm",
+        "state_close",
+        "server_close",
+        "camera_close",
+        "restore_sigterm",
+    ]
+
+
+def test_shutdown_retries_unconfirmed_auto_return_cleanup(monkeypatch) -> None:
+    class RetryState:
+        def __init__(self) -> None:
+            self.close_attempts = 0
+
+        def close(self) -> None:
+            self.close_attempts += 1
+            if self.close_attempts < 3:
+                raise AutoReturnCleanupError("disable ACK not received")
+
+    state = RetryState()
+    monkeypatch.setattr(control_api_module.time, "sleep", lambda _seconds: None)
+    control_api_module._close_state_with_auto_return_retry(
+        state, timeout=3.0, retry_interval=0.0
+    )
+    assert state.close_attempts == 3
 
 
 def test_invalid_trace_query_returns_400_instead_of_service_unavailable() -> None:

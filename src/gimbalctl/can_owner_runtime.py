@@ -103,7 +103,7 @@ class CanOwnerRuntime:
             raise
         self._started = True
 
-    def close(self) -> None:
+    def close(self, *, auto_return_disable_required: bool = True) -> None:
         """Stop telemetry before RX and preserve RX ownership on cleanup failure."""
 
         if self._closed:
@@ -112,10 +112,23 @@ class CanOwnerRuntime:
             # EncoderFeedback disables any acknowledged or uncertain auto-return
             # before releasing its subscription. A failure leaves RX available
             # for a retry and must prevent the bus from closing underneath it.
-            self.encoder_feedback.close()
+            self.encoder_feedback.close(
+                auto_return_disable_required=auto_return_disable_required
+            )
             self.dispatcher.close()
         self._started = False
         self._closed = True
+
+    def reconcile_auto_return_disabled(self, *, force: bool = False) -> None:
+        """Acknowledge 0x01 disable on every configured axis before polling."""
+
+        if not self.running:
+            raise GimbalCanError("CAN owner runtime is not running")
+        for node_id in self.encoder_feedback.node_to_axis:
+            axis = self.encoder_feedback.node_to_axis[node_id]
+            state = self.encoder_feedback.metrics().axes[axis].auto_return_state
+            if force or state in {"unknown", "uncertain"}:
+                self.encoder_feedback.configure_auto_return(node_id, period_ms=0)
 
     def request_encoder_poll_if_due(
         self,

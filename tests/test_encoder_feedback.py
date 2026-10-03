@@ -113,6 +113,17 @@ def _wait_for(predicate, timeout: float = 0.5) -> None:
     assert predicate(), "condition did not become true before deadline"
 
 
+def _mark_disable_acknowledged_for_poll_test(feedback: EncoderFeedback) -> None:
+    """Prime polling tests after a separately tested 0x01 disable ACK."""
+
+    with feedback._condition:
+        for state in feedback._axis_state.values():
+            state.auto_return_state = "disabled"
+            state.auto_return_period_ms = None
+            state.auto_return_uncertain = False
+            state.auto_return_drain_until = 0.0
+
+
 def test_auto_return_command_and_ack_protocol() -> None:
     command = auto_return_command(1, 0x35, 20)
     assert command == CanFrame(1, bytes.fromhex("01 35 00 14 4B"))
@@ -123,10 +134,65 @@ def test_auto_return_command_and_ack_protocol() -> None:
         auto_return_command(1, 0x35, 65_536)
 
 
+def test_startup_unknown_blocks_polling_and_does_not_claim_encoder_source() -> None:
+    bus = FakeCanBus()
+    feedback = EncoderFeedback(bus, axis_to_node={1: 1}, receive_timeout=0.003)
+    feedback.start()
+    try:
+        metrics = feedback.metrics().axes[1]
+        assert metrics.auto_return_state == "unknown"
+        assert feedback.request_poll(1) is None
+        assert bus.sent == []
+
+        bus.frames.put(_encoder_reply(1, 123))
+        _wait_for(lambda: feedback.latest(1) is not None)
+        sample = feedback.latest(1)
+        assert sample is not None
+        assert sample.source == "unknown"
+        assert sample.request_sequence is None
+        metrics = feedback.metrics().axes[1]
+        assert metrics.poll_responses == 0
+        assert metrics.auto_return_sample_count == 0
+    finally:
+        feedback.close()
+
+
+def test_power_cycle_invalidates_state_and_discards_any_poll_ticket() -> None:
+    bus = FakeCanBus()
+    feedback = EncoderFeedback(bus, axis_to_node={1: 1}, receive_timeout=0.003)
+    feedback.start()
+    _mark_disable_acknowledged_for_poll_test(feedback)
+    try:
+        ticket = feedback.request_poll(1)
+        assert ticket is not None
+        feedback.mark_auto_return_unknown()
+        bus.frames.put(_encoder_reply(1, 456))
+        _wait_for(lambda: feedback.latest(1) is not None)
+        sample = feedback.latest(1)
+        assert sample is not None and sample.source == "unknown"
+        metrics = feedback.metrics().axes[1]
+        assert metrics.auto_return_state == "unknown"
+        assert metrics.poll_responses == 0
+        assert metrics.auto_return_sample_count == 0
+    finally:
+        feedback.close()
+
+
+def test_gpio17_off_shutdown_keeps_unknown_and_closes_receive_owner() -> None:
+    bus = FakeCanBus()
+    feedback = EncoderFeedback(bus, axis_to_node={1: 1}, receive_timeout=0.003)
+    feedback.start()
+    feedback.close(auto_return_disable_required=False)
+    assert feedback.metrics().axes[1].auto_return_state == "unknown"
+    assert not any(frame.data[0] == 0x01 for frame in bus.sent)
+    assert bus.owner is None
+
+
 def test_polling_tracks_latest_samples_rate_and_backpressure() -> None:
     bus = FakeCanBus()
     feedback = EncoderFeedback(bus, ring_capacity=2, receive_timeout=0.005)
     feedback.start()
+    _mark_disable_acknowledged_for_poll_test(feedback)
     try:
         first = feedback.request_poll(1)
         assert first is not None
@@ -166,6 +232,7 @@ def test_reserved_poll_expiring_before_send_is_removed_without_timeout_quarantin
     clock_values = iter((10.0, 10.05, 10.2, 10.2))
     feedback = EncoderFeedback(bus, receive_timeout=0.003, monotonic=lambda: next(clock_values))
     feedback.start()
+    _mark_disable_acknowledged_for_poll_test(feedback)
     try:
         with pytest.raises(TimeoutError, match="expired before the CAN write"):
             feedback.request_poll(
@@ -193,6 +260,7 @@ def test_unsent_poll_cancellation_survives_feedback_condition_contention() -> No
     bus = FakeCanBus()
     feedback = EncoderFeedback(bus, receive_timeout=0.003)
     feedback.start()
+    _mark_disable_acknowledged_for_poll_test(feedback)
     holder_acquired = threading.Event()
     release_holder = threading.Event()
     original_send = bus.send
@@ -255,6 +323,7 @@ def test_timed_out_poll_is_quarantined_against_late_response() -> None:
         poll_response_timeout=0.02,
     )
     feedback.start()
+    _mark_disable_acknowledged_for_poll_test(feedback)
     try:
         assert feedback.request_poll(1) is not None
         _wait_for(lambda: feedback.metrics().axes[1].poll_timeouts == 1)
@@ -597,7 +666,9 @@ def test_only_one_receive_owner_can_read_and_sync_bus_api_routes_to_it(monkeypat
     ) -> None:
         del timeout, deadline_monotonic
         sent.append(frame)
-        if frame.data[0] == 0x32:
+        if frame.data[0] == 0x01:
+            received.put(_reply(frame.arbitration_id, 0x01, bytes((frame.data[1], 1))))
+        elif frame.data[0] == 0x32:
             received.put(_reply(frame.arbitration_id, 0x32, bytes.fromhex("00 00")))
         elif frame.data[0] == 0x31:
             received.put(_reply(frame.arbitration_id, 0x31, bytes(6)))

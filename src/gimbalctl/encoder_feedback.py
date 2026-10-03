@@ -27,6 +27,12 @@ ENCODER_PARAMETER_CODE = 0x35
 DEFAULT_RING_CAPACITY = 4096
 DEFAULT_POLL_RESPONSE_TIMEOUT_SECONDS = 0.25
 DEFAULT_AUTO_RETURN_ACK_TIMEOUT_SECONDS = 0.5
+AUTO_RETURN_DISABLE_DRAIN_SECONDS = 0.5
+AUTO_RETURN_STATES = frozenset({"unknown", "disabled", "enabled", "uncertain"})
+
+
+class AutoReturnCleanupError(GimbalCanError):
+    """Auto-return disable lacked an ACK; the live RX owner must be retained."""
 
 
 @dataclass(frozen=True)
@@ -73,6 +79,7 @@ class AxisFeedbackMetrics:
     protocol_errors: int
     backpressure_events: int
     ring_overwrites: int
+    auto_return_state: str
     auto_return_period_ms: int | None
     auto_return_uncertain: bool
     auto_return_sample_count: int
@@ -111,8 +118,10 @@ class _AxisState:
     protocol_errors: int = 0
     backpressure_events: int = 0
     ring_overwrites: int = 0
+    auto_return_state: str = "unknown"
     auto_return_period_ms: int | None = None
-    auto_return_uncertain: bool = False
+    auto_return_uncertain: bool = True
+    auto_return_drain_until: float = 0.0
     auto_return_sample_count: int = 0
     auto_return_last_sample_monotonic: float | None = None
     auto_return_periods: deque[float] = field(default_factory=lambda: deque(maxlen=1024))
@@ -226,13 +235,13 @@ class EncoderFeedback:
             self._subscriber_token = token
             self._started = True
 
-    def close(self) -> None:
+    def close(self, *, auto_return_disable_required: bool = True) -> None:
         """Try to disable every configured stream, then release this service."""
 
         with self._lifecycle_lock:
-            self._close()
+            self._close(auto_return_disable_required=auto_return_disable_required)
 
-    def _close(self) -> None:
+    def _close(self, *, auto_return_disable_required: bool) -> None:
         with self._condition:
             if not self._started:
                 self._closing = True
@@ -243,7 +252,7 @@ class EncoderFeedback:
                 active_nodes = [
                     self.axis_to_node[axis]
                     for axis, state in self._axis_state.items()
-                    if state.auto_return_period_ms is not None or state.auto_return_uncertain
+                    if auto_return_disable_required and state.auto_return_state != "disabled"
                 ]
 
         disable_failures: list[str] = []
@@ -259,10 +268,16 @@ class EncoderFeedback:
                 disable_failures.append(f"node 0x{node_id:03x}: {error}")
 
         if disable_failures:
-            raise GimbalCanError(
+            raise AutoReturnCleanupError(
                 "auto-return disable is unconfirmed; RX ownership remains active for retry: "
                 + "; ".join(disable_failures)
             )
+
+        if not auto_return_disable_required:
+            # GPIO17 readback is low, so the drive cannot currently transmit.
+            # Do not infer that its stored 0x01 setting is disabled; a later
+            # process must reconcile after power-on before polling.
+            self.mark_auto_return_unknown()
 
         if self._owns_dispatcher:
             # Keep the subscriber and response-key reservations until the RX
@@ -312,9 +327,13 @@ class EncoderFeedback:
                 raise GimbalCanError("encoder feedback service is not running")
             state = self._axis_state[axis]
             self._expire_poll_locked(state, now)
-            if state.auto_return_period_ms is not None or state.auto_return_uncertain:
+            if state.auto_return_state != "disabled":
                 state.backpressure_events += 1
-                state.last_error = "poll rejected while auto-return is active or uncertain"
+                state.last_error = f"poll rejected while auto-return state is {state.auto_return_state}"
+                return None
+            if now < state.auto_return_drain_until:
+                state.backpressure_events += 1
+                state.last_error = "poll rejected while draining encoder auto-return frames"
                 return None
             if now < state.poll_quarantine_until or state.pending_poll is not None:
                 state.backpressure_events += 1
@@ -409,11 +428,17 @@ class EncoderFeedback:
                     raise GimbalCanError("cannot configure auto-return while a 0x35 poll is in flight")
                 previous_period = state.auto_return_period_ms
                 previous_uncertain = state.auto_return_uncertain
+                previous_state = state.auto_return_state
                 if period_ms > 0:
                     # A lost ACK leaves the driver state uncertain, so close()
                     # must still attempt to disable this stream.
                     state.auto_return_period_ms = period_ms
                     state.auto_return_uncertain = True
+                    state.auto_return_state = "uncertain"
+                else:
+                    # Until a disable ACK arrives, the previous device state
+                    # remains unknown or potentially enabled.
+                    state.auto_return_state = "uncertain"
             acknowledged_rejection = False
             try:
                 replies = self.dispatcher.request_many(
@@ -440,17 +465,22 @@ class EncoderFeedback:
                         state.auto_return_uncertain = (
                             previous_uncertain if period_ms > 0 else True
                         )
+                        state.auto_return_state = (
+                            previous_state if period_ms > 0 else "uncertain"
+                        )
                     elif period_ms == 0:
                         # A failed or rejected disable never proves the prior
                         # stream stopped, even if it was not previously known.
                         state.auto_return_period_ms = previous_period
                         state.auto_return_uncertain = True
+                        state.auto_return_state = "uncertain"
                     else:
                         # Timeout, malformed ACK, and transport write errors
                         # all leave the device state uncertain. Retain the
                         # attempted nonzero interval so close() retries disable.
                         state.auto_return_period_ms = period_ms
                         state.auto_return_uncertain = True
+                        state.auto_return_state = "uncertain"
                     state.request_errors += 1
                     state.protocol_errors += int(isinstance(error, CanProtocolError))
                     state.last_error = str(error)
@@ -459,6 +489,7 @@ class EncoderFeedback:
                 state = self._axis_state[axis]
                 state.auto_return_period_ms = period_ms or None
                 state.auto_return_uncertain = False
+                state.auto_return_state = "enabled" if period_ms > 0 else "disabled"
                 if period_ms > 0:
                     # Rate measurements belong to the newly acknowledged
                     # configuration; do not mix them with earlier polling or
@@ -466,6 +497,34 @@ class EncoderFeedback:
                     state.auto_return_sample_count = 0
                     state.auto_return_last_sample_monotonic = None
                     state.auto_return_periods.clear()
+                    state.auto_return_drain_until = 0.0
+                else:
+                    state.auto_return_drain_until = max(
+                        state.auto_return_drain_until,
+                        self._monotonic() + AUTO_RETURN_DISABLE_DRAIN_SECONDS,
+                    )
+
+    def mark_auto_return_unknown(self) -> None:
+        """Invalidate device configuration knowledge after GPIO17 goes low."""
+
+        with self._config_lock:
+            with self._condition:
+                now = self._monotonic()
+                for state in self._axis_state.values():
+                    if state.pending_poll is not None:
+                        state.pending_poll.cancelled = True
+                        state.pending_poll = None
+                        state.poll_quarantine_until = max(
+                            state.poll_quarantine_until,
+                            now + self.poll_response_timeout,
+                        )
+                    state.auto_return_state = "unknown"
+                    state.auto_return_period_ms = None
+                    state.auto_return_uncertain = True
+                    state.auto_return_drain_until = max(
+                        state.auto_return_drain_until,
+                        now + AUTO_RETURN_DISABLE_DRAIN_SECONDS,
+                    )
 
     def latest(self, node_id: int) -> EncoderSample | None:
         axis = self._axis_for_node(node_id)
@@ -529,6 +588,7 @@ class EncoderFeedback:
                     protocol_errors=state.protocol_errors,
                     backpressure_events=state.backpressure_events,
                     ring_overwrites=state.ring_overwrites,
+                    auto_return_state=state.auto_return_state,
                     auto_return_period_ms=state.auto_return_period_ms,
                     auto_return_uncertain=state.auto_return_uncertain,
                     auto_return_sample_count=state.auto_return_sample_count,
@@ -564,7 +624,16 @@ class EncoderFeedback:
             state = self._axis_state[axis]
             self._expire_poll_locked(state, received_at)
             ticket: PollTicket | None = None
-            if state.pending_poll is not None:
+            if state.auto_return_state in {"unknown", "uncertain"}:
+                # A 0x35 frame in these states can be a stale auto-return
+                # frame. Never consume a polling ticket or report its source
+                # as polling until a 0x01 disable ACK has reconciled state.
+                source = "unknown"
+            elif received_at < state.auto_return_drain_until:
+                source = "unknown"
+            elif state.auto_return_state == "enabled":
+                source = "auto_return"
+            elif state.pending_poll is not None:
                 ticket = state.pending_poll.ticket
                 state.pending_poll = None
                 state.poll_responses += 1
@@ -572,8 +641,6 @@ class EncoderFeedback:
             elif received_at < state.poll_quarantine_until:
                 state.late_poll_responses += 1
                 source = "late_poll_response"
-            elif state.auto_return_period_ms is not None or state.auto_return_uncertain:
-                source = "auto_return"
             else:
                 source = "unsolicited"
             period = None

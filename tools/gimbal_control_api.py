@@ -13,6 +13,7 @@ import json
 import math
 import os
 import re
+import signal
 import shutil
 import subprocess
 import sys
@@ -51,6 +52,7 @@ from gimbalctl.can_owner_runtime import (  # noqa: E402
 )
 from gimbalctl.can_tx_scheduler import PositionWriteReceipt  # noqa: E402
 from gimbalctl.encoder_velocity import EncoderVelocityEstimator, EncoderVelocityTracker  # noqa: E402
+from gimbalctl.encoder_feedback import AutoReturnCleanupError  # noqa: E402
 from gimbalctl.axis_calibration import (  # noqa: E402
     PAN_GEAR_REDUCTION_RATIO,
     motor_degrees_to_platform_degrees,
@@ -112,6 +114,10 @@ CONTROL_RUNTIME_ARTIFACT_PATHS = (
     ROOT / "src" / "gimbalctl" / "gimbal_sweep_runtime.py",
     ROOT / "src" / "gimbalctl" / "gpio.py",
     ROOT / "src" / "gimbalctl" / "motion.py",
+    ROOT / "src" / "gimbalctl" / "axis_planner.py",
+    ROOT / "src" / "gimbalctl" / "coordinated_planner.py",
+    ROOT / "src" / "gimbalctl" / "motion_profiles.py",
+    ROOT / "src" / "gimbalctl" / "motion_types.py",
     ROOT / "src" / "gimbalctl" / "motion_runtime.py",
     ROOT / "src" / "gimbalctl" / "coordinated_retarget.py",
     ROOT / "src" / "gimbalctl" / "operator_motion_path.py",
@@ -193,6 +199,8 @@ MANUAL_POWER_CUT_CONFIRMATION_FIELD = "manual_confirmation"
 MOTOR_POWER_GPIO = 17
 STATUS_REFRESH_INTERVAL = 0.8
 OFFLINE_AXIS_RETRY_INTERVAL = 5.0
+API_SHUTDOWN_AUTO_RETURN_RETRY_SECONDS = 3.0
+API_SHUTDOWN_AUTO_RETURN_RETRY_INTERVAL_SECONDS = 0.25
 OFFLINE_AXIS_PROBE_TIMEOUT = 0.1
 SYSTEM_HEALTH_REFRESH_INTERVAL = 5.0
 CAMERA_SERVICE = "pan-tilt-gimbal-camera.service"
@@ -495,6 +503,7 @@ class ApiState:
         self._status_wakeup = threading.Event()
         self._status_stop = threading.Event()
         self._status_updated_at = 0.0
+        self._shutdown_workers_stopped = False
         self._status_failure_streak = 0
         self._health_lock = threading.Lock()
         self._health_stop = threading.Event()
@@ -648,12 +657,24 @@ class ApiState:
             self._motor_power_observed_at = sample_time
             self._motor_power_observation_error = error
             return
+        power_went_off = False
         with lock:
             if sample_time < self._motor_power_observed_at:
                 return
+            previous = self._motor_power_observation
+            power_went_off = (
+                previous is not None
+                and previous.logical_on
+                and state is not None
+                and not state.logical_on
+            )
             self._motor_power_observation = state
             self._motor_power_observed_at = sample_time
             self._motor_power_observation_error = error
+        if power_went_off:
+            owner = getattr(self, "_can_owner", None)
+            if owner is not None:
+                owner.encoder_feedback.mark_auto_return_unknown()
 
     def _motion_motor_power_state(
         self,
@@ -1865,7 +1886,9 @@ class ApiState:
         Opening the CANable for every HTTP request resets the adapter and
         makes a slider feel like a sequence of unrelated cold starts.  The
         Pi owns one serialized bus session instead; ``io_lock`` remains the
-        single writer/reader gate and this context only handles lifecycle.
+        single writer/reader gate. Callers acquire it before entering this
+        context; reconciliation follows ``io_lock -> CAN owner -> feedback
+        config lock -> RX transaction``.
         """
 
         if self._bus is None:
@@ -1879,6 +1902,13 @@ class ApiState:
                 raise
             self._bus = bus
             self._can_owner = owner
+        owner = self._can_owner
+        if owner is not None and self.motor_power.read().logical_on:
+            # A new process cannot know whether the drive retained a prior
+            # 0x01 setting. Reconcile through the sole owner before status can
+            # request a 0x35 poll. A failed ACK retains the live RX owner so a
+            # later API operation can retry.
+            owner.reconcile_auto_return_disabled()
         try:
             yield self._bus
         except OSError:
@@ -1892,7 +1922,19 @@ class ApiState:
             if owner is not None:
                 # Keep RX alive if auto-return cleanup cannot be confirmed;
                 # closing SLCAN underneath its reader would make recovery ambiguous.
-                owner.close()
+                try:
+                    power_is_on = self.motor_power.read().logical_on
+                except GpioError:
+                    power_is_on = True
+                if not power_is_on:
+                    owner.encoder_feedback.mark_auto_return_unknown()
+                    self._record_event(
+                        "encoder_auto_return_state_unknown",
+                        source="can_owner_shutdown",
+                        reason="motor_power_gpio17_is_off_at_owner_close",
+                        details={"auto_return_state": "unknown", "gpio17_enabled": False},
+                    )
+                owner.close(auto_return_disable_required=power_is_on)
             self._can_owner = None
             self._bus = None
             bus.close()
@@ -2003,7 +2045,43 @@ class ApiState:
     def _encoder_feedback_payload(self) -> dict[str, Any]:
         owner = getattr(self, "_can_owner", None)
         if owner is None:
-            return {"state": "not_started", "receive": None, "axes": {}, "tx": None}
+            return {
+                "state": "not_started",
+                "receive": None,
+                "axes": {
+                    str(node_id): {
+                        "axis": node_id,
+                        "node_id": node_id,
+                        "sample_count": 0,
+                        "latest_sequence": 0,
+                        "latest_age_seconds": None,
+                        "mean_period_seconds": None,
+                        "minimum_period_seconds": None,
+                        "maximum_period_seconds": None,
+                        "measured_rate_hz": None,
+                        "poll_requests": 0,
+                        "poll_responses": 0,
+                        "poll_timeouts": 0,
+                        "late_poll_responses": 0,
+                        "request_errors": 0,
+                        "protocol_errors": 0,
+                        "backpressure_events": 0,
+                        "ring_overwrites": 0,
+                        "auto_return_state": "unknown",
+                        "auto_return_period_ms": None,
+                        "auto_return_uncertain": True,
+                        "auto_return_sample_count": 0,
+                        "auto_return_latest_age_seconds": None,
+                        "auto_return_mean_period_seconds": None,
+                        "auto_return_measured_rate_hz": None,
+                        "latest": None,
+                        "motion_tick_latest": None,
+                        "motion_tick_dropped": 0,
+                    }
+                    for node_id in AXES
+                },
+                "tx": None,
+            }
         return owner.feedback_snapshot()
 
     def set_encoder_auto_return(
@@ -3739,37 +3817,39 @@ class ApiState:
                 self._status_updated_at = time.monotonic()
 
     def close(self) -> None:
-        self.motion_speed_ladder_runtime.close(timeout=15.0)
-        self.motion_duration_study_runtime.close(timeout=15.0)
-        self.experiment_runtime.close(timeout=15.0)
-        for node_id in AXES:
-            if self.motion_runtime.has_active_motion(node_id):
-                with self._position_setpoint_gate:
-                    self.motion_runtime.request_stop(node_id)
-        settle_deadline = time.monotonic() + 15.0
-        while self.motion_runtime.has_active_motion() and time.monotonic() < settle_deadline:
-            time.sleep(0.01)
-        if self.motion_runtime.has_active_motion():
-            self._record_event(
-                "planned_position_shutdown_stop_unconfirmed",
-                source="service_shutdown",
-                reason="planned_stop_did_not_reach_encoder_confirmed_settle_before_timeout",
-                details={"timeout_seconds": 15.0, "motor_power_cut": False},
-            )
-        self._safety_stop.set()
-        self._motor_power_stop.set()
-        self._motion_control_stop.set()
-        self._motion_trace_stop.set()
-        self._motion_trace_wakeup.set()
-        self._status_stop.set()
-        self._health_stop.set()
-        self._status_wakeup.set()
-        self._safety_thread.join(timeout=1.0)
-        self._motor_power_thread.join(timeout=2.5)
-        self._motion_control_thread.join(timeout=1.0)
-        self._motion_trace_thread.join(timeout=1.0)
-        self._status_thread.join(timeout=1.0)
-        self._health_thread.join(timeout=1.0)
+        if not getattr(self, "_shutdown_workers_stopped", False):
+            self.motion_speed_ladder_runtime.close(timeout=15.0)
+            self.motion_duration_study_runtime.close(timeout=15.0)
+            self.experiment_runtime.close(timeout=15.0)
+            for node_id in AXES:
+                if self.motion_runtime.has_active_motion(node_id):
+                    with self._position_setpoint_gate:
+                        self.motion_runtime.request_stop(node_id)
+            settle_deadline = time.monotonic() + 15.0
+            while self.motion_runtime.has_active_motion() and time.monotonic() < settle_deadline:
+                time.sleep(0.01)
+            if self.motion_runtime.has_active_motion():
+                self._record_event(
+                    "planned_position_shutdown_stop_unconfirmed",
+                    source="service_shutdown",
+                    reason="planned_stop_did_not_reach_encoder_confirmed_settle_before_timeout",
+                    details={"timeout_seconds": 15.0, "motor_power_cut": False},
+                )
+            self._safety_stop.set()
+            self._motor_power_stop.set()
+            self._motion_control_stop.set()
+            self._motion_trace_stop.set()
+            self._motion_trace_wakeup.set()
+            self._status_stop.set()
+            self._health_stop.set()
+            self._status_wakeup.set()
+            self._safety_thread.join(timeout=1.0)
+            self._motor_power_thread.join(timeout=2.5)
+            self._motion_control_thread.join(timeout=1.0)
+            self._motion_trace_thread.join(timeout=1.0)
+            self._status_thread.join(timeout=1.0)
+            self._health_thread.join(timeout=1.0)
+            self._shutdown_workers_stopped = True
         with self.io_lock:
             self._drop_bus()
 
@@ -4616,9 +4696,24 @@ class ApiState:
                 self._claim_speed(node_id)
         with self.io_lock:
             can_results: list[dict[str, Any]] = []
+            encoder_auto_return_disable: dict[str, Any] | None = None
+            power_on_reconciliation: dict[str, Any] | None = None
             if not enabled:
                 try:
                     with self.bus_session() as bus:
+                        owner = self._can_owner
+                        if owner is not None and owner.bus is bus and owner.running:
+                            try:
+                                owner.reconcile_auto_return_disabled(force=True)
+                                encoder_auto_return_disable = {
+                                    "state": "disabled_acknowledged",
+                                    "axes": [1, 2],
+                                }
+                            except (GimbalCanError, OSError) as exc:
+                                encoder_auto_return_disable = {
+                                    "state": "unknown",
+                                    "error": f"{type(exc).__name__}: {exc}",
+                                }
                         for node_id in AXES:
                             try:
                                 bus.send_speed(
@@ -4654,6 +4749,10 @@ class ApiState:
                                 )
                 except (GimbalCanError, OSError) as exc:
                     can_results.append({"status": "can_bus_unavailable", "error": str(exc)})
+                    encoder_auto_return_disable = {
+                        "state": "unknown",
+                        "error": f"{type(exc).__name__}: {exc}",
+                    }
             try:
                 gpio = self.motor_power.set(enabled)
             except GpioError as exc:
@@ -4674,6 +4773,10 @@ class ApiState:
                     "requested_enabled": enabled,
                     "manual_confirmation": manual_confirmation,
                     "automatic_motor_power_cut": AUTOMATIC_MOTOR_POWER_CUT,
+                    "encoder_auto_return_state": (
+                        "unknown" if not gpio.logical_on else "reconcile_pending"
+                    ),
+                    "encoder_auto_return_disable": encoder_auto_return_disable,
                 },
                 gpio=gpio,
                 power_transition=True,
@@ -4684,11 +4787,36 @@ class ApiState:
                 with self._speed_generation_lock:
                     for node_id in AXES:
                         self._can_enabled_cache[node_id] = None
+            if gpio.logical_on:
+                try:
+                    # If no owner exists this starts the existing sole owner;
+                    # bus_session reconciles unknown axes before yielding it.
+                    with self.bus_session():
+                        pass
+                    power_on_reconciliation = {"state": "disabled_acknowledged"}
+                except (GimbalCanError, GpioError, OSError) as exc:
+                    power_on_reconciliation = {
+                        "state": "unknown",
+                        "error": f"{type(exc).__name__}: {exc}",
+                    }
+                    self._record_event(
+                        "encoder_auto_return_reconcile_unconfirmed",
+                        source="motor_power_on",
+                        reason="polling_remains_inhibited_until_disable_ack",
+                        details=power_on_reconciliation,
+                    )
         return {
-            "status": "ok",
+            "status": (
+                "ok"
+                if not gpio.logical_on or power_on_reconciliation is None
+                or power_on_reconciliation["state"] == "disabled_acknowledged"
+                else "power_on_encoder_state_unknown"
+            ),
             "enabled": gpio.logical_on,
             "gpio": _gpio_payload(gpio),
             "can_before_manual_power_cut": can_results,
+            "encoder_auto_return_disable": encoder_auto_return_disable,
+            "encoder_auto_return_reconciliation": power_on_reconciliation,
             "meaning": "LR7843 GPIO17 motor supply" if enabled else "LR7843 GPIO17 motor supply manually cut",
         }
 
@@ -5687,6 +5815,33 @@ class Handler(BaseHTTPRequestHandler):
         sys.stderr.write(f"[gimbal-api] {request_id} {format % args}\n")
 
 
+def _handle_sigterm(_signum: int, _frame: Any) -> None:
+    """Route systemd termination through the API's normal cleanup path."""
+
+    raise KeyboardInterrupt
+
+
+def _close_state_with_auto_return_retry(
+    state: ApiState,
+    *,
+    timeout: float = API_SHUTDOWN_AUTO_RETURN_RETRY_SECONDS,
+    retry_interval: float = API_SHUTDOWN_AUTO_RETURN_RETRY_INTERVAL_SECONDS,
+) -> None:
+    """Retry acknowledged 0x01 disable while the legacy owner still has RX."""
+
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            state.close()
+            return
+        except AutoReturnCleanupError:
+            # A retry can spend up to two per-axis 0x01 ACK timeouts. Leave
+            # that bounded transaction budget inside the application window.
+            if deadline - time.monotonic() < 1.1:
+                raise
+            time.sleep(min(retry_interval, max(0.0, deadline - time.monotonic() - 1.1)))
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--host", default="127.0.0.1")
@@ -5697,14 +5852,18 @@ def main() -> int:
     server.state = ApiState(channel=args.channel)  # type: ignore[attr-defined]
     _CAMERA_STATUS_CACHE.start()
     print(f"SERVO42D gimbal API listening on http://{args.host}:{args.port}", flush=True)
+    previous_sigterm_handler = signal.signal(signal.SIGTERM, _handle_sigterm)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
-        return 0
+        pass
     finally:
-        server.state.close()  # type: ignore[attr-defined]
-        server.server_close()
-        _CAMERA_STATUS_CACHE.close()
+        try:
+            _close_state_with_auto_return_retry(server.state)  # type: ignore[attr-defined]
+        finally:
+            server.server_close()
+            _CAMERA_STATUS_CACHE.close()
+            signal.signal(signal.SIGTERM, previous_sigterm_handler)
     return 0
 
 

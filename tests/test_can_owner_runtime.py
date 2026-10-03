@@ -3,6 +3,7 @@ from __future__ import annotations
 import queue
 import threading
 import time
+from types import SimpleNamespace
 
 from gimbalctl.can_owner_runtime import (
     CanOwnerRuntime,
@@ -64,7 +65,10 @@ class FakeCanBus:
         self.send_timeouts.append(timeout)
         self.send_deadlines.append(deadline_monotonic)
         self.write_log.append(f"0x{frame.data[0]:02x}")
-
+        if frame.data[0] == 0x01:
+            payload = bytes((0x01, frame.data[1], 0x01))
+            response = payload + bytes(((frame.arbitration_id + sum(payload)) & 0xFF,))
+            self.frames.put(CanFrame(frame.arbitration_id, response))
     def receive(self, timeout: float, *, owner: object | None = None) -> CanFrame | None:
         if owner is not self.receive_owner:
             raise CanReceiveOwnershipError("only the RX dispatcher may receive")
@@ -89,6 +93,17 @@ class FakeCanBus:
             raise TimeoutError("test did not release the F5 write")
 
 
+def _mark_disable_acknowledged_for_poll_test(owner: CanOwnerRuntime) -> None:
+    owner.reconcile_auto_return_disabled()
+    with owner.encoder_feedback._condition:
+        for state in owner.encoder_feedback._axis_state.values():
+            state.auto_return_drain_until = 0.0
+    owner.bus.sent.clear()
+    owner.bus.write_log.clear()
+    owner.bus.send_timeouts.clear()
+    owner.bus.send_deadlines.clear()
+
+
 def _wait_until(predicate, *, timeout: float = 1.0) -> None:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -103,6 +118,7 @@ def test_rx_receives_0x35_while_f5_write_is_blocked_and_records_timestamps() -> 
     bus.block_position_write = True
     owner = CanOwnerRuntime(bus, receive_timeout=0.002)
     owner.start()
+    _mark_disable_acknowledged_for_poll_test(owner)
     try:
         ticket = owner.request_encoder_poll_if_due(1, interval_seconds=0.02, write_timeout=0.02)
         assert ticket is not None
@@ -149,7 +165,7 @@ def test_rx_receives_0x35_while_f5_write_is_blocked_and_records_timestamps() -> 
         receipt = write_result[0]
         snapshot = owner.feedback_snapshot()
         assert snapshot["state"] == "running"
-        assert snapshot["receive"]["received_frames"] == 1
+        assert snapshot["receive"]["received_frames"] == 3  # two 0x01 ACKs + this 0x35 sample
         assert snapshot["axes"]["1"]["latest"]["raw_counts_0x35"] == 987_654
         assert snapshot["axes"]["1"]["latest"]["received_at_unix_ms"] > 0
         assert snapshot["axes"]["1"]["latest"]["age_seconds"] >= 0
@@ -172,6 +188,7 @@ def test_motion_tick_records_previous_encoder_snapshot_before_planner_feedback()
     bus = FakeCanBus()
     owner = CanOwnerRuntime(bus, receive_timeout=0.002)
     owner.start()
+    _mark_disable_acknowledged_for_poll_test(owner)
     try:
         bus.frames.put(_encoder_reply(1, 765_432))
         _wait_until(lambda: owner.encoder_feedback.latest(1) is not None)
@@ -249,6 +266,7 @@ def test_poll_scheduler_passes_its_small_write_budget_to_the_slcan_transport() -
     bus = FakeCanBus()
     owner = CanOwnerRuntime(bus, receive_timeout=0.002)
     owner.start()
+    _mark_disable_acknowledged_for_poll_test(owner)
     try:
         budget = 0.05
         deadline = time.monotonic() + budget
@@ -270,6 +288,7 @@ def test_feedback_condition_contention_expires_poll_before_transport_write() -> 
     bus = FakeCanBus()
     owner = CanOwnerRuntime(bus, receive_timeout=0.002)
     owner.start()
+    _mark_disable_acknowledged_for_poll_test(owner)
     result: list[object] = []
     try:
         with owner.encoder_feedback._condition:
@@ -293,6 +312,7 @@ def test_owner_poll_lock_wait_consumes_the_callers_deadline() -> None:
     bus = FakeCanBus()
     owner = CanOwnerRuntime(bus, receive_timeout=0.002)
     owner.start()
+    _mark_disable_acknowledged_for_poll_test(owner)
     deadline = time.monotonic() + 0.04
     result: list[object] = []
     assert owner._poll_lock.acquire(timeout=0.1)
@@ -324,6 +344,7 @@ def test_owner_poll_lock_contention_drops_expired_poll_without_transport_write()
     bus = FakeCanBus()
     owner = CanOwnerRuntime(bus, receive_timeout=0.002)
     owner.start()
+    _mark_disable_acknowledged_for_poll_test(owner)
     result: list[object] = []
     assert owner._poll_lock.acquire(timeout=0.1)
     try:
@@ -376,6 +397,8 @@ def test_monolithic_api_bus_session_composes_exactly_one_can_owner() -> None:
     state._transport_lock = threading.Lock()
     state._can_reopen_count = 0
     state._can_transport_state = "not_required"
+    state.motor_power = SimpleNamespace(read=lambda: SimpleNamespace(logical_on=False))
+    state._record_event = lambda *_args, **_kwargs: None
     state.open_bus = lambda: bus
 
     with state.bus_session() as session_bus:
@@ -384,6 +407,8 @@ def test_monolithic_api_bus_session_composes_exactly_one_can_owner() -> None:
         assert owner is not None and owner.running
         assert owner.bus is session_bus
         assert bus.receive_owner is owner.dispatcher
+        assert owner.feedback_snapshot()["axes"]["1"]["auto_return_state"] == "unknown"
+        assert not any(frame.data[0] == 0x01 for frame in bus.sent)
         receipt = state._send_position_setpoint(
             session_bus,
             node_id=2,
@@ -398,6 +423,34 @@ def test_monolithic_api_bus_session_composes_exactly_one_can_owner() -> None:
     assert state._can_owner is None
     assert state._bus is None
     assert state._can_reopen_count == 1
+    assert bus.closed
+
+
+def test_powered_bus_session_reconciles_unknown_before_resuming_polling() -> None:
+    bus = FakeCanBus()
+    state = object.__new__(ApiState)
+    state._bus = None
+    state._can_owner = None
+    state.channel = "fake"
+    state._transport_lock = threading.Lock()
+    state._can_reopen_count = 0
+    state._can_transport_state = "not_required"
+    state.motor_power = SimpleNamespace(read=lambda: SimpleNamespace(logical_on=True))
+    state._record_event = lambda *_args, **_kwargs: None
+    state.open_bus = lambda: bus
+
+    with state.bus_session() as session_bus:
+        owner = state._can_owner
+        assert session_bus is bus
+        assert owner is not None
+        snapshot = owner.feedback_snapshot()
+        assert snapshot["axes"]["1"]["auto_return_state"] == "disabled"
+        assert snapshot["axes"]["2"]["auto_return_state"] == "disabled"
+        assert [frame.data[0] for frame in bus.sent] == [0x01, 0x01]
+        assert owner.encoder_feedback.request_poll(1) is None
+        assert [frame.data[0] for frame in bus.sent] == [0x01, 0x01]
+
+    state._drop_bus()
     assert bus.closed
 
 
