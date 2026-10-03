@@ -169,31 +169,6 @@ class PlannedMotionRuntime:
             node_id: _MotionEncoderTelemetryCursor() for node_id in self._axes
         }
 
-    _PATH_STATE_FIELDS = frozenset(
-        {
-            "_waypoint_planner",
-            "_coordinated_path_axes",
-            "_coordinated_path_moving_axes",
-            "_waypoint_elapsed_seconds",
-            "_waypoint_summary",
-            "_waypoint_terminal_state",
-        }
-    )
-
-    def __getattr__(self, name: str) -> Any:
-        if name in self._PATH_STATE_FIELDS:
-            controller = self.__dict__.get("_position_controller")
-            if controller is not None:
-                return getattr(controller, name)
-        raise AttributeError(f"{type(self).__name__!s} has no attribute {name!r}")
-
-    def __setattr__(self, name: str, value: Any) -> None:
-        controller = self.__dict__.get("_position_controller")
-        if controller is not None and name in self._PATH_STATE_FIELDS:
-            setattr(controller, name, value)
-            return
-        object.__setattr__(self, name, value)
-
     @staticmethod
     def _validate_update_rate(update_rate_hz: int) -> None:
         if (

@@ -824,7 +824,7 @@ def test_waypoint_coordinate_admission_preserves_error_and_does_not_start_path(
     ):
         runtime.set_waypoints([{1: 5.0, 2: 5.0}], now=0.0)
 
-    assert runtime._waypoint_planner is None
+    assert runtime.snapshot(now=0.0)["coordinated_path"] is None
     assert {node_id: runtime._axes[node_id].generation for node_id in (1, 2)} == generations
 
 
@@ -842,7 +842,7 @@ def test_latest_wins_coordinate_admission_preserves_error_and_active_path(
             now=0.0,
         )
     runtime.set_waypoints([{1: 10.0, 2: 10.0}], now=0.0)
-    active_planner = runtime._waypoint_planner
+    active_path = runtime.snapshot(now=0.0)["coordinated_path"]
     generations = {node_id: runtime._axes[node_id].generation for node_id in (1, 2)}
     _force_axis_f5_coordinate_out_of_range(monkeypatch, node_id=1)
 
@@ -852,7 +852,7 @@ def test_latest_wins_coordinate_admission_preserves_error_and_active_path(
     ):
         runtime.set_waypoints([{1: 15.0, 2: 12.0}], now=0.1)
 
-    assert runtime._waypoint_planner is active_planner
+    assert runtime.snapshot(now=0.1)["coordinated_path"] == active_path
     assert {node_id: runtime._axes[node_id].generation for node_id in (1, 2)} == generations
 
 
@@ -1446,9 +1446,9 @@ def test_cancel_after_one_axis_endpoint_correction_stops_coordinated_path() -> N
     for _ in range(20_000):
         now += runtime.update_period_seconds
         runtime.step(runtime.update_period_seconds, now=now)
-        if runtime._waypoint_planner is None:
+        path = runtime.snapshot(now=now)["coordinated_path"]
+        if path["state"] == "awaiting_encoder_settle":
             break
-    assert runtime._waypoint_planner is None
     assert runtime.snapshot(now=now)["coordinated_path"]["state"] == "awaiting_encoder_settle"
 
     pan_target_counts = runtime.hold_setpoint(1).target_coordinate_counts
@@ -1481,7 +1481,9 @@ def test_cancel_invalidates_zero_displacement_axis_endpoint_correction_setpoints
             now=0.0,
         )
     runtime.set_waypoints([{1: 20.0, 2: 0.0}], now=0.0)
-    assert runtime._coordinated_path_moving_axes == (1,)
+    path_start = runtime.snapshot(now=0.0)
+    assert path_start["axes"]["1"]["state"] == "moving"
+    assert path_start["axes"]["2"]["state"] == "settled"
 
     now = 0.0
     last_pan_setpoint = None
@@ -1490,7 +1492,8 @@ def test_cancel_invalidates_zero_displacement_axis_endpoint_correction_setpoints
         for setpoint in runtime.step(runtime.update_period_seconds, now=now):
             if setpoint.node_id == 1:
                 last_pan_setpoint = setpoint
-        if runtime._waypoint_planner is None:
+        path = runtime.snapshot(now=now)["coordinated_path"]
+        if path["state"] == "awaiting_encoder_settle":
             break
     assert last_pan_setpoint is not None
     assert runtime.state_for_axis(1) == "settling"
@@ -1561,7 +1564,8 @@ def test_second_cancel_stops_endpoint_correction_restarted_after_first_cancel() 
         for setpoint in runtime.step(runtime.update_period_seconds, now=now):
             if setpoint.node_id == 1:
                 last_pan_setpoint = setpoint
-        if runtime._waypoint_planner is None:
+        path = runtime.snapshot(now=now)["coordinated_path"]
+        if path["state"] == "awaiting_encoder_settle":
             break
     assert last_pan_setpoint is not None
     assert runtime.snapshot(now=now)["coordinated_path"]["state"] == "awaiting_encoder_settle"
@@ -1791,41 +1795,28 @@ def test_stopping_one_axis_during_coordinated_route_stops_both_axes() -> None:
     assert {point.node_id for point in setpoints} == {1, 2}
 
 
-def _five_point_derivative(values: list[float], step: float, order: int, *, backward: bool) -> float:
-    coefficients = {
-        1: (-25.0, 48.0, -36.0, 16.0, -3.0),
-        2: (35.0, -104.0, 114.0, -56.0, 11.0),
-        3: (-5.0, 18.0, -24.0, 14.0, -3.0),
-    }[order]
-    ordered = list(reversed(values)) if backward else values
-    sign = (-1.0) ** order if backward else 1.0
-    denominator = {1: 12.0, 2: 12.0, 3: 2.0}[order] * step**order
-    return sign * sum(weight * value for weight, value in zip(coefficients, ordered)) / denominator
+def _planned_kinematics(snapshot: dict[str, object]) -> dict[int, tuple[float, ...]]:
+    axes = snapshot["axes"]
+    assert isinstance(axes, dict)
+    fields = (
+        "planned_position_degrees",
+        "planned_velocity_degrees_per_second",
+        "planned_acceleration_degrees_per_second_squared",
+        "planned_jerk_degrees_per_second_cubed",
+    )
+    return {
+        node_id: tuple(axes[str(node_id)][field] for field in fields)
+        for node_id in (1, 2)
+    }
 
 
-def _assert_retarget_join_is_c3(
-    old_planner, old_elapsed: float, new_planner, *, tolerance_scale: float = 1.0
+def _assert_retarget_preserves_current_kinematics(
+    before: dict[str, object], after: dict[str, object]
 ) -> None:
-    step = 0.001
-    for axis in (1, 2):
-        before_positions = [
-            old_planner.sample(old_elapsed + offset * step)[axis][0]
-            for offset in (-4, -3, -2, -1, 0)
-        ]
-        after_positions = [
-            new_planner.sample(offset * step)[axis][0]
-            for offset in (0, 1, 2, 3, 4)
-        ]
-        assert before_positions[-1] == pytest.approx(after_positions[0], abs=1e-8)
-        for order, tolerance in ((1, 0.02), (2, 0.5), (3, 8.0)):
-            before = _five_point_derivative(
-                before_positions, step, order, backward=True
-            )
-            after = _five_point_derivative(after_positions, step, order, backward=False)
-            assert after == pytest.approx(before, abs=tolerance * tolerance_scale)
+    assert _planned_kinematics(after) == _planned_kinematics(before)
 
 
-def test_coordinated_static_target_is_latest_wins_with_c3_continuity_and_limits() -> None:
+def test_coordinated_static_target_is_latest_wins_with_continuity_and_limits() -> None:
     runtime = PlannedMotionRuntime(update_rate_hz=200)
     for node_id in (1, 2):
         runtime.capture_reference(
@@ -1846,42 +1837,48 @@ def test_coordinated_static_target_is_latest_wins_with_c3_continuity_and_limits(
         if setpoints:
             old_setpoint = setpoints[0]
     assert old_setpoint is not None
-    old_planner = runtime._waypoint_planner
-    old_elapsed = runtime._waypoint_elapsed_seconds
+    before_first_retarget = runtime.snapshot(now=now)
 
     first_target = [{1: -10.0, 2: 35.0}]
     replaced = runtime.set_waypoints(first_target, now=now)
-    first_retarget = runtime._waypoint_planner
     assert replaced["status"] == "accepted"
     assert replaced["path"]["supersedes_active_path"] is True
     assert replaced["path"]["superseded_target"] == {"1": 30.0, "2": 25.0}
     assert not runtime.is_current(old_setpoint)
-    _assert_retarget_join_is_c3(old_planner, old_elapsed, first_retarget)
+    _assert_retarget_preserves_current_kinematics(
+        before_first_retarget, replaced["motion"]
+    )
 
     for _ in range(10):
         now += runtime.update_period_seconds
         runtime.step(runtime.update_period_seconds, now=now)
-    second_old_planner = runtime._waypoint_planner
-    second_old_elapsed = runtime._waypoint_elapsed_seconds
+    before_second_retarget = runtime.snapshot(now=now)
     latest_target = [{1: 12.0, 2: -15.0}]
     latest = runtime.set_waypoints(latest_target, now=now)
-    active = runtime._waypoint_planner
     assert latest["path"]["superseded_target"] == {"1": -10.0, "2": 35.0}
     assert latest["path"]["waypoints"] == [{1: 12.0, 2: -15.0}]
-    _assert_retarget_join_is_c3(second_old_planner, second_old_elapsed, active)
+    _assert_retarget_preserves_current_kinematics(
+        before_second_retarget, latest["motion"]
+    )
 
-    for node_id, peaks in active.planned_peaks.items():
-        limits = runtime._axes[node_id].limits
-        assert limits is not None
-        assert peaks[0] <= limits.max_velocity_dps * 1.001
-        assert peaks[1] <= limits.max_acceleration_dps2 * 1.001
-        assert peaks[2] <= limits.max_jerk_dps3 * 1.001
+    axis_limits = latest["motion"]["axes"]
+    for node_id, peaks in latest["path"]["planned_peaks_by_axis"].items():
+        limits = axis_limits[node_id]
+        assert peaks["velocity_degrees_per_second"] <= (
+            limits["max_velocity_degrees_per_second"] * 1.001
+        )
+        assert peaks["acceleration_degrees_per_second_squared"] <= (
+            limits["max_acceleration_degrees_per_second_squared"] * 1.001
+        )
+        assert peaks["jerk_degrees_per_second_cubed"] <= (
+            limits["max_jerk_degrees_per_second_cubed"] * 1.001
+        )
     final_setpoints = {}
     for _ in range(20_000):
         now += runtime.update_period_seconds
         for point in runtime.step(runtime.update_period_seconds, now=now):
             final_setpoints[point.node_id] = point
-        if runtime._waypoint_planner is None:
+        if runtime.snapshot(now=now)["coordinated_path"]["state"] == "awaiting_encoder_settle":
             break
     assert set(final_setpoints) == {1, 2}
     assert final_setpoints[1].position_deg == pytest.approx(12.0)
@@ -1903,7 +1900,7 @@ def test_active_latest_wins_rejects_queued_routes_duration_and_soft_limit_failur
     runtime.set_waypoints([{1: 20.0, 2: 10.0}], now=0.0)
     for index in range(20):
         runtime.step(0.01, now=(index + 1) * 0.01)
-    active = runtime._waypoint_planner
+    active_path = runtime.snapshot(now=0.2)["coordinated_path"]
 
     with pytest.raises(ValueError, match="one static Pan/Tilt target"):
         runtime.set_waypoints([{1: 10.0, 2: 5.0}, {1: 0.0, 2: 0.0}], now=0.2)
@@ -1914,8 +1911,8 @@ def test_active_latest_wins_rejects_queued_routes_duration_and_soft_limit_failur
     with pytest.raises(ValueError, match="outside the configured soft limits"):
         runtime.set_waypoints([{1: 61.0, 2: 5.0}], now=0.2)
 
-    assert runtime._waypoint_planner is active
-    assert runtime._waypoint_planner.points[-1] == {1: 20.0, 2: 10.0}
+    assert runtime.snapshot(now=0.2)["coordinated_path"] == active_path
+    assert active_path["waypoints"] == [{1: 20.0, 2: 10.0}]
 
 
 def test_active_retarget_can_be_cancelled_as_one_coordinated_stop() -> None:
@@ -1943,7 +1940,6 @@ def test_active_retarget_can_be_cancelled_as_one_coordinated_stop() -> None:
     assert stopped["coordinated_stop"] is True
     assert {runtime.state_for_axis(axis) for axis in (1, 2)} == {"stopping"}
     assert runtime.snapshot(now=now)["coordinated_path"]["state"] == "stopping"
-    assert runtime._waypoint_planner is None
 
 
 def test_cancelled_waypoint_path_stays_nonterminal_until_both_axes_settle() -> None:

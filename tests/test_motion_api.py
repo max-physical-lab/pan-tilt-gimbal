@@ -408,15 +408,15 @@ def test_experiment_owner_cannot_replace_an_active_research_path_with_latest_tar
         [{1: 20.0, 2: 10.0}], experiment_session_id="session-1"
     )
     assert accepted["status"] == "accepted"
-    planner = api.motion_runtime._waypoint_planner
+    active_path = api.motion_runtime.snapshot()["coordinated_path"]
 
     with pytest.raises(ValueError, match="disabled for experiment-owned motion"):
         api.set_planned_waypoints(
             [{1: -10.0, 2: -5.0}], experiment_session_id="session-1"
         )
 
-    assert api.motion_runtime._waypoint_planner is planner
-    assert planner.points[-1] == {1: 20.0, 2: 10.0}
+    assert api.motion_runtime.snapshot()["coordinated_path"] == active_path
+    assert active_path["waypoints"] == [{1: 20.0, 2: 10.0}]
 
 
 def test_api_rejects_requested_path_duration_without_active_research_owner() -> None:
@@ -581,14 +581,19 @@ def test_operator_t_ref_path_is_one_coupled_request_and_reports_scale_diagnostic
         assert len(calls) == 1
         assert calls[0][0] == [{1: 10.0, 2: 20.0}]
         assert calls[0][1] == pytest.approx(expected_duration)
-        active_planner = api.motion_runtime._waypoint_planner
-        assert isinstance(active_planner, CoordinatedWaypointPlanner)
-        assert active_planner.duration_seconds == pytest.approx(expected_duration)
+        assert result["path"]["duration_seconds"] == pytest.approx(expected_duration)
+        elapsed = 0.0
         for progress in (0.13, 0.37, 0.64, 0.91):
-            actual_sample = active_planner.sample_normalized(progress)
+            next_elapsed = expected_duration * progress
+            api.motion_runtime.step(next_elapsed - elapsed, now=next_elapsed)
+            actual_snapshot = api.motion_runtime.snapshot(now=next_elapsed)
+            actual_axes = actual_snapshot["axes"]
             expected_sample = shape_planner.sample_normalized(progress)
             for axis in (1, 2):
-                assert actual_sample[axis] == pytest.approx(expected_sample[axis])
+                assert actual_axes[str(axis)]["planned_position_degrees"] == pytest.approx(
+                    expected_sample[axis][0]
+                )
+            elapsed = next_elapsed
         assert api.motion_runtime.snapshot()["requested_update_rate_hz"] == 500
         assert api.speed_claims == [1, 2]
         assert api.motion_runtime.has_active_motion()
@@ -740,7 +745,7 @@ def test_operator_path_cancel_rejects_additional_fields_without_cancelling() -> 
         update_rate_hz=200,
     )
     assert started["status"] == "accepted"
-    active_planner = api.motion_runtime._waypoint_planner
+    active_path = api.motion_runtime.snapshot()["coordinated_path"]
     server, thread, base_url = _serve_api(api)
     try:
         request = Request(
@@ -754,7 +759,7 @@ def test_operator_path_cancel_rejects_additional_fields_without_cancelling() -> 
         payload = json.loads(error.value.read())
         assert error.value.code == HTTPStatus.BAD_REQUEST
         assert "cancel accepts only the action field" in payload["message"]
-        assert api.motion_runtime._waypoint_planner is active_planner
+        assert api.motion_runtime.snapshot()["coordinated_path"] == active_path
         assert api.motion_runtime.has_active_motion()
     finally:
         server.shutdown()
@@ -1185,8 +1190,8 @@ def test_operator_t_ref_adapter_explicitly_rejects_retiming_an_active_target() -
         update_rate_hz=500,
     )
     assert started["status"] == "accepted"
-    active_planner = api.motion_runtime._waypoint_planner
     api.motion_runtime.step(0.01, now=0.01)
+    active_path = api.motion_runtime.snapshot(now=0.01)["coordinated_path"]
 
     blocked = api.set_planned_t_ref_path(
         [{1: -10.0, 2: 5.0}],
@@ -1196,7 +1201,7 @@ def test_operator_t_ref_adapter_explicitly_rejects_retiming_an_active_target() -
 
     assert blocked["status"] == "blocked"
     assert "active targets cannot be retimed" in blocked["reason"]
-    assert api.motion_runtime._waypoint_planner is active_planner
+    assert api.motion_runtime.snapshot(now=0.01)["coordinated_path"] == active_path
     assert api.motion_runtime.snapshot()["requested_update_rate_hz"] == 500
 
 
