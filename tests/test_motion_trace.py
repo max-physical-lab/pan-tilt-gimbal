@@ -108,10 +108,21 @@ def test_position_send_trace_keeps_bounded_ordered_evidence_and_cursors() -> Non
     trace = PositionSendTrace()
 
     for index in range(8193):
+        sent_at = float(index)
         trace.append(
-            sent_at=float(index),
+            sent_at=sent_at,
             write_duration_ms=0.5,
             fields={"generation": index + 1, "mode": "angle"},
+            attempt=PositionWriteAttempt(
+                attempt_started_monotonic_seconds=sent_at - 0.0005,
+                attempt_completed_monotonic_seconds=sent_at,
+                status="success",
+                attempt_duration_ms=0.5,
+                write_started_monotonic_seconds=sent_at - 0.0005,
+                write_completed_monotonic_seconds=sent_at,
+                can_write_duration_ms=0.5,
+                timing_source="can_tx_receipt",
+            ),
         )
 
     assert trace.sequence == 8193
@@ -128,6 +139,90 @@ def test_position_send_trace_keeps_bounded_ordered_evidence_and_cursors() -> Non
     assert trace.samples[-1]["write_status"] == "success"
     assert trace.send_times.maxlen == 256
     assert trace.write_durations_ms.maxlen == 256
+
+
+def test_position_write_attempt_validates_wire_timing_provenance() -> None:
+    attempt_envelope = PositionWriteAttempt(
+        attempt_started_monotonic_seconds=1.0,
+        attempt_completed_monotonic_seconds=1.01,
+        status="success",
+        attempt_duration_ms=10.0,
+        timing_source="attempt_envelope",
+    )
+    assert attempt_envelope.can_write_duration_ms is None
+    PositionWriteAttempt(
+        attempt_started_monotonic_seconds=1.0,
+        attempt_completed_monotonic_seconds=1.01,
+        status="success",
+        attempt_duration_ms=10.0,
+        write_started_monotonic_seconds=1.002,
+        write_completed_monotonic_seconds=1.006,
+        can_write_duration_ms=4.0,
+        timing_source="can_tx_receipt",
+    )
+
+    invalid_attempts = (
+        {
+            "timing_source": "unknown",
+        },
+        {
+            "timing_source": "can_tx_receipt",
+        },
+        {
+            "write_started_monotonic_seconds": 1.002,
+            "write_completed_monotonic_seconds": 1.006,
+            "can_write_duration_ms": 4.0,
+        },
+        {
+            "timing_source": "can_tx_receipt",
+            "write_started_monotonic_seconds": 1.002,
+            "write_completed_monotonic_seconds": 1.006,
+        },
+        {
+            "timing_source": "can_tx_receipt",
+            "write_started_monotonic_seconds": 1.006,
+            "write_completed_monotonic_seconds": 1.002,
+            "can_write_duration_ms": 4.0,
+        },
+        {
+            "timing_source": "can_tx_receipt",
+            "write_started_monotonic_seconds": float("nan"),
+            "write_completed_monotonic_seconds": 1.006,
+            "can_write_duration_ms": 4.0,
+        },
+        {
+            "timing_source": "can_tx_receipt",
+            "write_started_monotonic_seconds": 1.002,
+            "write_completed_monotonic_seconds": 1.006,
+            "can_write_duration_ms": 5.0,
+        },
+        {
+            "timing_source": "can_tx_receipt",
+            "status": "write_error",
+            "error_type": "TimeoutError",
+            "write_started_monotonic_seconds": 1.002,
+            "write_completed_monotonic_seconds": 1.006,
+            "can_write_duration_ms": 4.0,
+        },
+        {
+            "timing_source": "attempt_envelope",
+            "can_write_duration_ms": 0.0,
+        },
+        {
+            "timing_source": "attempt_envelope",
+            "write_started_monotonic_seconds": 1.002,
+        },
+    )
+    for overrides in invalid_attempts:
+        values = {
+            "attempt_started_monotonic_seconds": 1.0,
+            "attempt_completed_monotonic_seconds": 1.01,
+            "status": "success",
+            "attempt_duration_ms": 10.0,
+        }
+        values.update(overrides)
+        with pytest.raises(ValueError):
+            PositionWriteAttempt(**values)  # type: ignore[arg-type]
 
 
 def test_position_send_trace_metrics_use_caller_time_and_keep_distribution_schema() -> None:

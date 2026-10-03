@@ -23,6 +23,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
 
 from gimbalctl.gimbal_can import CanFrame
+from gimbalctl.can_tx_scheduler import PositionWriteReceipt
 from gimbalctl.gpio import GpioState
 from gimbalctl.encoder_feedback import AutoReturnCleanupError
 from gimbalctl.mutation_idempotency import MutationIdempotencyGate
@@ -873,15 +874,62 @@ def test_position_write_failure_is_recorded_once_without_success_accounting() ->
     assert row["attempt_completed_monotonic_seconds"] >= row[
         "attempt_started_monotonic_seconds"
     ]
-    assert row["write_started_monotonic_seconds"] == row[
-        "attempt_started_monotonic_seconds"
-    ]
-    assert row["write_completed_monotonic_seconds"] == row[
-        "attempt_completed_monotonic_seconds"
-    ]
+    assert row["attempt_duration_ms"] >= 0
+    assert row["write_timing_source"] == "attempt_envelope"
+    assert row["write_started_monotonic_seconds"] is None
+    assert row["write_completed_monotonic_seconds"] is None
     assert row["can_write_duration_ms"] is None
     assert axis["successful_f5_write_count"] == 0
     assert axis["f5_write_error_count"] == 1
+
+
+def test_position_write_without_can_receipt_keeps_wire_timing_null() -> None:
+    api = bare_api()
+    _capture_both_position_references(api)
+    api.motion_runtime.set_waypoints([{1: 20.0, 2: 10.0}])
+    setpoint = api.motion_runtime.step(0.01)[0]
+    api._send_position_setpoint = lambda *_args, **_kwargs: None
+
+    api._write_position_setpoints(object(), [setpoint])  # type: ignore[arg-type]
+
+    row = api.motion_runtime.trace_snapshot(setpoint.node_id)["samples"][0]
+    assert row["write_status"] == "success"
+    assert row["write_timing_source"] == "attempt_envelope"
+    assert row["attempt_duration_ms"] >= 0
+    assert row["write_started_monotonic_seconds"] is None
+    assert row["write_completed_monotonic_seconds"] is None
+    assert row["can_write_duration_ms"] is None
+
+
+def test_position_write_receipt_populates_only_exact_wire_timing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    api = bare_api()
+    _capture_both_position_references(api)
+    api.motion_runtime.set_waypoints([{1: 20.0, 2: 10.0}])
+    setpoint = api.motion_runtime.step(0.01)[0]
+    ticks = iter((1_000_000_000, 1_005_000_000))
+    monkeypatch.setattr(control_api_module.time, "monotonic_ns", lambda: next(ticks))
+    api._send_position_setpoint = lambda *_args, **_kwargs: PositionWriteReceipt(
+        sequence=7,
+        node_id=setpoint.node_id,
+        target_counts=setpoint.target_coordinate_counts,
+        requested_at_monotonic_ns=1_000_000_000,
+        write_started_at_monotonic_ns=1_001_000_000,
+        write_completed_at_monotonic_ns=1_003_000_000,
+    )
+
+    api._write_position_setpoints(object(), [setpoint])  # type: ignore[arg-type]
+
+    row = api.motion_runtime.trace_snapshot(setpoint.node_id)["samples"][0]
+    assert row["write_status"] == "success"
+    assert row["write_timing_source"] == "can_tx_receipt"
+    assert row["attempt_started_monotonic_seconds"] == pytest.approx(1.0)
+    assert row["attempt_completed_monotonic_seconds"] == pytest.approx(1.005)
+    assert row["attempt_duration_ms"] == pytest.approx(5.0)
+    assert row["write_started_monotonic_seconds"] == pytest.approx(1.001)
+    assert row["write_completed_monotonic_seconds"] == pytest.approx(1.003)
+    assert row["can_write_duration_ms"] == pytest.approx(2.0)
 
 
 def test_two_axis_trajectory_tick_finishes_both_old_writes_before_retarget() -> None:

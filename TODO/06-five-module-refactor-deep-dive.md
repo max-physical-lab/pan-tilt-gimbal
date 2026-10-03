@@ -198,7 +198,7 @@ Append-only study storage / manifest / offline report
 #### Gate 2 進度：第十個責任切片（F5 command-attempt evidence producer）
 
 - `PositionSetpoint` 帶可選的 path instance ID、planner normalized progress、waypoint segment index/count；雙軸 `PositionController` 在同一個 elapsed-time 更新點以 planner 的實際 cumulative segment durations 決定索引。Progress `0` 屬 segment 0，內部邊界精確歸入下一段，progress `1` 屬最後一段；retarget 產生新 path ID。單軸／非 path setpoint 這些欄位皆為 null。
-- `PositionWriteAttempt` 與 bounded per-axis F5 trace 記錄每個已開始寫入的 start/end/duration/status、axis/generation/setpoint；成功只在寫入成功後計入命令率，例外寫入留下 error type/message 和 attempt envelope。CAN TX receipt 存在時，另記較精確的 wire-write 時間及 `write_timing_source=can_tx_receipt`；例外時來源為 `attempt_envelope`，不可把 envelope duration 冒稱為成功的 CAN write duration。被 generation gate 擋下的 stale setpoint 不算一次 attempt。
+- `PositionWriteAttempt` 與 bounded per-axis F5 trace 記錄每個已開始寫入的 attempt start/end/duration/status、axis/generation/setpoint；成功只在寫入成功後計入命令率，例外寫入留下 error type/message 和 attempt envelope。只有 CAN TX receipt 存在時才填 wire-write timestamps 與 `can_write_duration_ms`；無 receipt 或 write error 時這些欄位保持 null，envelope 一律只放 `attempt_*` 欄位。被 generation gate 擋下的 stale setpoint 不算一次 attempt。
 - Sequence 是每軸當前 reference epoch 內的 attempt 序列；capture 新 reference 會清空 ring 並重設 sequence/drop counter；`dropped_samples` 是該 epoch 中因 ring 滿而被移出的 attempt rows。這沿用既有 trace reset contract，path ID 協助跨 reference/path 區分路徑身份。
 - 本切片只產生記憶體內離線可讀 evidence，不新增 CAN owner、控制 tick I/O 或新鎖；尚未串進 Phase 1 reducer/session/archive/API，也未補 0x31 read-cycle/freshness、未做 Lyra 實測、部署或實機驗證。Phase 1 coordinator 必須消費成功與失敗 rows，不能把 attempt envelope 誤作精確 TX 時間。
 - Focused contract tests 覆蓋成功、write error、stale skip、waypoint 起始／內部／終點邊界、retarget identity 與既有 trace 欄位相容；Gate 2 與 Gate 4 均未因此完成，TODO/02 仍不得移入 DONE。
@@ -224,7 +224,7 @@ Append-only study storage / manifest / offline report
 - **Gate 2：進行中。** trace/store、座標、軸 profile、純 feedback、typed snapshot、metrics、per-axis state、雙軸 `position_controller.py`/coordinated-path slices、F5 success/error attempt evidence 與 planner-sourced path provenance，以及 sequenced raw 0x35 telemetry ingest 已有 source/offline test slices；`PlannedMotionRuntime` 對六個 path-state 欄位的動態相容轉送仍在，部分 caller/test 仍依賴私有欄位；窄 Protocol 遷移及 tick/readback contract 尚待完成。F5 trace 尚未接 Phase 1 reducer/session，0x35 motion rows 仍是 telemetry，不取代 0x31 endpoint/settle feedback；0x31 read-cycle/freshness 實機證據亦未完成。
 - **Gate 3：進行中。** camera host adapter 已抽離；`ApiState`、motor/position services 和 HTTP route/facade decomposition 尚未完成。
 - **Gate 4：進行中。** append-only archive writer 和純 Phase 1 policy helpers 已有 source／offline tests，但兩者都尚無 production study consumer、未接 workflow。每個 rate tier 要求三次 trial 個別都通過；二分只接受完整 evidence 下的 tracking／endpoint／settle 運動品質失敗，並以 `MotionAxis.PAN/TILT` 明確標示軸別。這些 frozen policy 函式沒有 coordinator/session API/CLI 呼叫；因此端到端 rate qualification、`T_ref` search 與資料封存 workflow 仍未實作，舊 duration study 與 speed-ladder hardware routes/runners 尚未退役。TODO/02 的 operator `T_ref` path contract 不等於研究 session workflow。
-- **Gate 5：未完成。** 舊 facade 清除、caller/RPC/route 遷移和 import-direction checks 尚未完成；responsibility/import guard 也尚未建立。行數回歸檢視以責任異常為提示，不以 500 LOC 硬性判定。
+- **Gate 5：未完成。** import-direction 與直接 CAN constructor ownership guards 已建立（見下方進度）；production responsibility/size review guard、舊 facade 清除與 caller/RPC/route 遷移仍未完成。行數回歸檢視以責任異常為提示，不以 500 LOC 硬性判定。
 
 #### Gate 5 進度更新（main `e951bdb`）
 

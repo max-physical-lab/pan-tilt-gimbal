@@ -1212,7 +1212,7 @@ class PlannedMotionRuntime:
         sent_at: float | None = None,
         write_duration_ms: float | None = None,
     ) -> None:
-        """Record a successful legacy write acknowledgement."""
+        """Record legacy success with an envelope, not a CAN wire receipt."""
 
         sent_at = time.monotonic() if sent_at is None else sent_at
         if not math.isfinite(sent_at):
@@ -1229,15 +1229,7 @@ class PlannedMotionRuntime:
                 attempt_completed_monotonic_seconds=sent_at,
                 status="success",
                 attempt_duration_ms=duration_ms,
-                write_started_monotonic_seconds=(
-                    sent_at - duration_ms / 1000.0
-                    if write_duration_ms is not None
-                    else None
-                ),
-                write_completed_monotonic_seconds=(
-                    sent_at if write_duration_ms is not None else None
-                ),
-                can_write_duration_ms=write_duration_ms,
+                timing_source="attempt_envelope",
             ),
         )
 

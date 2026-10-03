@@ -2017,8 +2017,6 @@ class ApiState:
                             attempt_completed_monotonic_seconds=attempt_completed / 1e9,
                             status="write_error",
                             attempt_duration_ms=(attempt_completed - write_started) / 1e6,
-                            write_started_monotonic_seconds=write_started / 1e9,
-                            write_completed_monotonic_seconds=attempt_completed / 1e9,
                             timing_source="attempt_envelope",
                             error_type=type(exc).__name__,
                             error_message=str(exc)[:512],
@@ -2028,9 +2026,9 @@ class ApiState:
                     raise
                 attempt_completed = time.monotonic_ns()
                 if receipt is None:
-                    actual_write_started = write_started
-                    actual_write_completed = attempt_completed
-                    write_duration_ms = (attempt_completed - write_started) / 1e6
+                    actual_write_started = None
+                    actual_write_completed = None
+                    write_duration_ms = None
                     timing_source = "attempt_envelope"
                 else:
                     actual_write_started = receipt.write_started_at_monotonic_ns
@@ -2044,8 +2042,16 @@ class ApiState:
                         attempt_completed_monotonic_seconds=attempt_completed / 1e9,
                         status="success",
                         attempt_duration_ms=(attempt_completed - write_started) / 1e6,
-                        write_started_monotonic_seconds=actual_write_started / 1e9,
-                        write_completed_monotonic_seconds=actual_write_completed / 1e9,
+                        write_started_monotonic_seconds=(
+                            None
+                            if actual_write_started is None
+                            else actual_write_started / 1e9
+                        ),
+                        write_completed_monotonic_seconds=(
+                            None
+                            if actual_write_completed is None
+                            else actual_write_completed / 1e9
+                        ),
                         can_write_duration_ms=write_duration_ms,
                         timing_source=timing_source,
                     ),

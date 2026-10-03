@@ -23,10 +23,10 @@ FEEDBACK_TRACE_CAPACITY = 8192
 class PositionWriteAttempt:
     """Outcome and timing evidence for one started F5 write attempt.
 
-    ``attempt_*`` brackets the call made by the position writer. When the CAN
-    TX owner returns a receipt, ``write_*`` and ``can_write_duration_ms`` use
-    its precise wire-write interval; otherwise they describe the bounded
-    attempt envelope. ``write_timing_source`` distinguishes the two meanings.
+    ``attempt_*`` brackets the call made by the position writer. Wire-level
+    ``write_*`` timestamps and ``can_write_duration_ms`` are populated only
+    from a CAN TX receipt. Without one, those fields remain null and
+    ``attempt_duration_ms`` carries the bounded call-envelope duration.
     """
 
     attempt_started_monotonic_seconds: float
@@ -52,6 +52,8 @@ class PositionWriteAttempt:
             raise ValueError("position write attempt completion precedes its start")
         if self.attempt_duration_ms < 0:
             raise ValueError("position write attempt duration must be non-negative")
+        if self.timing_source not in {"can_tx_receipt", "attempt_envelope"}:
+            raise ValueError("unknown position write timing source")
         if self.status == "success":
             if self.error_type is not None or self.error_message is not None:
                 raise ValueError("successful position write cannot carry an error")
@@ -65,6 +67,42 @@ class PositionWriteAttempt:
             or self.can_write_duration_ms < 0
         ):
             raise ValueError("CAN write duration must be finite and non-negative")
+        wire_timestamps = (
+            self.write_started_monotonic_seconds,
+            self.write_completed_monotonic_seconds,
+        )
+        if any(value is not None and not math.isfinite(value) for value in wire_timestamps):
+            raise ValueError("wire-write timestamps must be finite")
+        if self.timing_source == "can_tx_receipt":
+            if self.status != "success":
+                raise ValueError("a CAN TX receipt cannot describe a failed write")
+            if any(value is None for value in (*wire_timestamps, self.can_write_duration_ms)):
+                raise ValueError("CAN TX receipt timing requires both wire timestamps and duration")
+            assert self.write_started_monotonic_seconds is not None
+            assert self.write_completed_monotonic_seconds is not None
+            assert self.can_write_duration_ms is not None
+            if self.write_completed_monotonic_seconds < self.write_started_monotonic_seconds:
+                raise ValueError("wire-write completion precedes its start")
+            measured_duration_ms = (
+                self.write_completed_monotonic_seconds
+                - self.write_started_monotonic_seconds
+            ) * 1000.0
+            if not math.isclose(
+                self.can_write_duration_ms,
+                measured_duration_ms,
+                rel_tol=1e-6,
+                abs_tol=1e-6,
+            ):
+                raise ValueError("CAN TX receipt duration does not match its timestamps")
+            if (
+                self.write_started_monotonic_seconds
+                < self.attempt_started_monotonic_seconds
+                or self.write_completed_monotonic_seconds
+                > self.attempt_completed_monotonic_seconds
+            ):
+                raise ValueError("wire-write interval falls outside the attempt envelope")
+        elif any(value is not None for value in (*wire_timestamps, self.can_write_duration_ms)):
+            raise ValueError("attempt-envelope timing cannot carry wire-write fields")
 
 
 def samples_after(
@@ -266,10 +304,8 @@ class PositionSendTrace:
                 attempt_completed_monotonic_seconds=sent_at,
                 status="success",
                 attempt_duration_ms=0.0 if write_duration_ms is None else write_duration_ms,
-                write_started_monotonic_seconds=sent_at,
-                write_completed_monotonic_seconds=sent_at,
-                can_write_duration_ms=write_duration_ms,
             )
+        write_duration_ms = attempt.can_write_duration_ms
         if attempt.status == "success":
             self.send_times.append(sent_at)
         if attempt.status == "success" and write_duration_ms is not None:
