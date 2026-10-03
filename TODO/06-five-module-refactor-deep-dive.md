@@ -195,6 +195,12 @@ Append-only study storage / manifest / offline report
 - Commit `4a44421` (`Refactor coordinated path lifecycle ownership`) 新增 `position_controller.py` 與 `coordinated_path_planning.py`，將雙軸路徑 admission/planning 邊界、路徑啟動與共同生命週期／settle barrier 移出 `PlannedMotionRuntime`。CAN/API owner、runtime lock 與每軸狀態仍由既有 runtime 結構持有；本切片不更換控制 owner。
 - Focused PositionController/path tests 189 項及 release-closure tests 14 項通過。此拆分仍是 transitional：`PlannedMotionRuntime.__getattr__`／`__setattr__` 動態轉送 `_waypoint_planner`、`_coordinated_path_axes`、`_coordinated_path_moving_axes`、`_waypoint_elapsed_seconds`、`_waypoint_summary`、`_waypoint_terminal_state` 六個私有欄位；`test_motion_api.py`、`test_motion_runtime.py` 和相容 facade tests 仍直接檢查這些 runtime 私有名稱。Gate 2 尚須移除這種兼容轉送、遷移 caller/test 至明確窄 Protocol，並完成 tick/readback contract；目前切片是重要 ownership 收斂，不代表 Gate 2 完成。
 
+#### Gate 2 後續：移除 path-state forwarding 與測試私有 introspection
+
+- Commit `28f5b92`（已包含於目前 main 基底）移除 `PlannedMotionRuntime` 對六個 `PositionController` 狀態欄位的 `__getattr__`／`__setattr__` 動態 forwarding；第九切片記錄的是當時狀態，保留作歷史脈絡。production 直接跨模組讀取這些 path-state/private planner 欄位的 caller 為 0；`PlannedMotionRuntime` 仍是其 owner 與唯一 runtime 協作者。
+- 本 worktree 的 Phase 1 test slice commit `655a577` 將 `test_motion_runtime.py` 兩個 `runtime._position_controller`／planner 私有狀態檢查改為使用 `set_waypoints` 回應與 public `snapshot`、`step()`、`PositionSetpoint` path metadata。對稱等長雙軸 waypoint 以公開 path duration 的一半驗證內部邊界；retarget progress 以公開 path duration 重算。未新增 production getter 或 API。Phase 1 後，測試不再直接 introspect `PositionController`／planner 私有狀態。
+- Gate 2 仍未完成：caller/RPC/route 的窄 Protocol 遷移，以及 tick/readback contract 尚待完成；F5 evidence producer 尚未接 Phase 1 reducer/session，0x31 read-cycle/freshness 仍缺實機證據。此切片未部署、未讀回 Lyra，也未操作硬體。
+
 #### Gate 2 進度：第十個責任切片（F5 command-attempt evidence producer）
 
 - `PositionSetpoint` 帶可選的 path instance ID、planner normalized progress、waypoint segment index/count；雙軸 `PositionController` 在同一個 elapsed-time 更新點以 planner 的實際 cumulative segment durations 決定索引。Progress `0` 屬 segment 0，內部邊界精確歸入下一段，progress `1` 屬最後一段；retarget 產生新 path ID。單軸／非 path setpoint 這些欄位皆為 null。
@@ -221,7 +227,7 @@ Append-only study storage / manifest / offline report
 #### Gate 狀態快照（main 基底 `d6c9732`，含本分支離線 policy slice）
 
 - **Gate 1：完成 source slice。** 純 planner domain 已拆分並保留舊 import 相容層；不代表 deployment 或實機研究完成。
-- **Gate 2：進行中。** trace/store、座標、軸 profile、純 feedback、typed snapshot、metrics、per-axis state、雙軸 `position_controller.py`/coordinated-path slices、F5 success/error attempt evidence、planner-sourced path provenance，以及以 receipt completion 計算並明確標示資料不足的 moving CAN cadence 已有 source/offline test slices；`PlannedMotionRuntime` 對六個 path-state 欄位的動態相容轉送仍在，部分 caller/test 仍依賴私有欄位；窄 Protocol 遷移及 tick/readback contract 尚待完成。F5 trace 尚未接 Phase 1 reducer/session，0x35 motion rows 仍是 telemetry，不取代 0x31 endpoint/settle feedback；0x31 read-cycle/freshness 實機證據亦未完成。
+- **Gate 2：進行中。** trace/store、座標、軸 profile、純 feedback、typed snapshot、metrics、per-axis state、雙軸 `position_controller.py`/coordinated-path slices、F5 success/error attempt evidence、planner-sourced path provenance，以及以 receipt completion 計算並明確標示資料不足的 moving CAN cadence 已有 source/offline test slices。`28f5b92` 已移除六個 path-state 欄位的 runtime 動態代理，production 跨模組 caller 為 0；本 worktree `655a577` 後的 tests 不再直接讀取 `PositionController`／planner 私有狀態。窄 Protocol 遷移及 tick/readback contract 尚待完成。F5 trace 尚未接 Phase 1 reducer/session，0x35 motion rows 仍是 telemetry，不取代 0x31 endpoint/settle feedback；0x31 read-cycle/freshness 實機證據亦未完成。
 - **Gate 3：進行中。** camera host adapter 已抽離；`ApiState`、motor/position services 和 HTTP route/facade decomposition 尚未完成。
 - **Gate 4：進行中。** append-only archive writer 和純 Phase 1 policy helpers 已有 source／offline tests，但兩者都尚無 production study consumer、未接 workflow。每個 rate tier 要求三次 trial 個別都通過；二分只接受完整 evidence 下的 tracking／endpoint／settle 運動品質失敗，並以 `MotionAxis.PAN/TILT` 明確標示軸別。這些 frozen policy 函式沒有 coordinator/session API/CLI 呼叫；因此端到端 rate qualification、`T_ref` search 與資料封存 workflow 仍未實作，舊 duration study 與 speed-ladder hardware routes/runners 尚未退役。TODO/02 的 operator `T_ref` path contract 不等於研究 session workflow。
 - **Gate 5：未完成。** import-direction 與直接 CAN constructor ownership guards 已建立（見下方進度）；production responsibility/size review guard、舊 facade 清除與 caller/RPC/route 遷移仍未完成。行數回歸檢視以責任異常為提示，不以 500 LOC 硬性判定。
