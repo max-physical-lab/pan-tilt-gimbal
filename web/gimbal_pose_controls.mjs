@@ -190,9 +190,41 @@ export function createPoseControlPanel({
     }, '位置參考已解除，回到分軸速度控制');
   }
 
-  modeSelect.addEventListener('change', () => {
+  modeSelect.addEventListener('change', async () => {
     const motionById = getSnapshot().motionById;
-    if (modeSelect.value !== 'speed' || !hasAnyReference(motionById)) {
+    if (getSnapshot().actionBusy) {
+      modeSelect.value = hasAnyReference(motionById) ? 'position' : 'speed';
+      render();
+      return;
+    }
+    if (modeSelect.value === 'position') {
+      // Revoke browser-side intent synchronously before the first await. Then
+      // serialize the CAN stop after any request already in flight so an old
+      // non-zero command cannot land after the mode change.
+      const modeStatus = document.querySelector('#active-control-mode');
+      modeStatus.textContent = '姿態模式切換中…';
+      modeStatus.className = 'status-off';
+      for (const nodeId of AXES) clearSpeedLease(nodeId);
+      render();
+      modeSelect.disabled = true;
+      status.textContent = '正在撤銷兩軸速度命令並確認停止…';
+      const stopped = await action(async () => {
+        const results = await Promise.allSettled(AXES.map(nodeId => stopAxis(nodeId)));
+        const failures = results.filter(result => result.status === 'rejected');
+        if (failures.length) {
+          throw new Error('未能確認兩軸速度命令已停止；姿態參考尚未擷取。請查看最新狀態後重試。');
+        }
+        const rejected = results.find(result => result.value?.status && result.value.status !== 'ok');
+        if (rejected) {
+          throw new Error('控制器未確認兩軸速度命令已停止；姿態參考尚未擷取。請查看最新狀態後重試。');
+        }
+      }, '兩軸速度意圖已清除並送出停止命令；可擷取姿態參考');
+      if (stopped === false) {
+        status.textContent = '速度意圖已清除，但兩軸停止未確認；請確認最新狀態後再擷取姿態參考。';
+      }
+      return stopped;
+    }
+    if (!hasAnyReference(motionById)) {
       render();
       return;
     }
@@ -211,6 +243,9 @@ export function createPoseControlPanel({
       render();
       return;
     }
+    const modeStatus = document.querySelector('#active-control-mode');
+    modeStatus.textContent = '正在解除姿態參考…';
+    modeStatus.className = 'status-off';
     void releaseReferences();
   });
 
@@ -226,9 +261,11 @@ export function createPoseControlPanel({
     }
     const captured = [];
     try {
-      for (const nodeId of AXES) {
-        await stopAxis(nodeId);
-        clearSpeedLease(nodeId);
+      for (const nodeId of AXES) clearSpeedLease(nodeId);
+      const stopResults = await Promise.allSettled(AXES.map(nodeId => stopAxis(nodeId)));
+      if (stopResults.some(result => result.status === 'rejected'
+        || (result.value?.status && result.value.status !== 'ok'))) {
+        throw new Error('未能確認兩軸速度命令已停止，未擷取姿態參考。');
       }
       for (const [nodeId, bounds] of [
         [1, {minimum_angle_deg: -60, maximum_angle_deg: 60}],

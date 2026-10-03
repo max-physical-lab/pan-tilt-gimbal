@@ -51,6 +51,48 @@ def test_operator_shell_answers_the_core_questions_without_backend_jargon() -> N
         assert leaked_term not in shell
 
 
+def test_sticky_status_bar_reports_mode_and_both_axis_states() -> None:
+    html = _panel()
+    shell = _operator_shell(html)
+
+    assert 'id="control-status-bar"' in shell
+    assert "position: sticky" in html
+    assert 'id="active-control-mode"' in shell
+    assert 'id="pan-control-state"' in shell
+    assert 'id="tilt-control-state"' in shell
+    assert "function renderControlStatusBar()" in html
+    assert "axis.online === true" in html
+    assert "axis.can_enabled === true" in html
+    assert "資料過期" in html
+
+
+def test_diagnostics_render_only_owner_reported_can_and_encoder_metrics() -> None:
+    html = _panel()
+    diagnostics = html.split('<main id="diagnostics-page"', 1)[1]
+
+    for field in (
+        'id="can-rx-schedule"',
+        'id="can-position-tx-schedule"',
+        'id="can-encoder-poll-tx-schedule"',
+        'id="can-encoder-axis-1-schedule"',
+        'id="can-encoder-axis-2-schedule"',
+        "data.gimbal.encoder_feedback",
+        "received_frames",
+        "transaction_errors",
+        "skipped_deadline",
+        "measured_rate_hz",
+        "mean_period_seconds",
+        "minimum_period_seconds",
+        "maximum_period_seconds",
+        "poll_responses",
+        "auto_return_period_ms",
+        "latest?.age_seconds",
+    ):
+        assert field in html
+    assert "定時 500 Hz" not in diagnostics
+    assert "Encoder 頻率設定值" not in diagnostics
+
+
 def test_experiment_research_controls_are_not_exposed_in_the_panel() -> None:
     html = _panel()
 

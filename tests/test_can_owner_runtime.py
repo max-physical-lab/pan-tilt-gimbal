@@ -153,8 +153,14 @@ def test_rx_receives_0x35_while_f5_write_is_blocked_and_records_timestamps() -> 
         assert snapshot["axes"]["1"]["latest"]["raw_counts_0x35"] == 987_654
         assert snapshot["axes"]["1"]["latest"]["received_at_unix_ms"] > 0
         assert snapshot["axes"]["1"]["latest"]["age_seconds"] >= 0
+        assert snapshot["axes"]["1"]["sample_count"] == 1
+        assert snapshot["axes"]["1"]["measured_rate_hz"] is None
+        assert snapshot["axes"]["1"]["poll_requests"] == 1
+        assert snapshot["axes"]["1"]["poll_responses"] == 1
         assert snapshot["tx"]["position"]["count"] == 1
         assert snapshot["tx"]["encoder_poll"]["count"] == 1
+        assert "last_write_duration_ms" in snapshot["tx"]["position"]
+        assert "skipped_deadline" in snapshot["tx"]["encoder_poll"]
         assert receipt.write_completed_at_monotonic_ns >= receipt.write_started_at_monotonic_ns
     finally:
         bus.allow_position_write.set()

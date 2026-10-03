@@ -50,16 +50,26 @@ def test_pose_request_payload_and_capability_interlock() -> None:
       const modeSelect = element('#control-mode');
       modeSelect.value = 'position';
       const calls = [];
+      const modeTransitionEvents = [];
+      let modeStopStatus = 'ok';
+      let catchModeTransitionError = false;
       const panel = createPoseControlPanel({
         call: async (path, options) => {
           calls.push({path, options});
           return {status: 'ok'};
         },
-        action: async callback => callback(),
+        action: async callback => {
+          modeTransitionEvents.push('action');
+          try { return await callback(); }
+          catch (error) {
+            if (catchModeTransitionError) return false;
+            throw error;
+          }
+        },
         modeSelect,
         getSnapshot: () => snapshot,
-        stopAxis: async () => {},
-        clearSpeedLease: () => {},
+        stopAxis: async nodeId => { modeTransitionEvents.push(`stop-${nodeId}`); return {status: modeStopStatus}; },
+        clearSpeedLease: nodeId => modeTransitionEvents.push(`clear-${nodeId}`),
       });
       const move = element('#pose-move');
       const retarget = element('#pose-retarget');
@@ -124,6 +134,34 @@ def test_pose_request_payload_and_capability_interlock() -> None:
       assert.equal(move.disabled, true, 'faulted axis state must lock future targets');
       await assert.rejects(move.listeners.click(), /故障/);
       assert.equal(calls.length, 2, 'faulted axis must never dispatch another target');
+
+      snapshot.motionById[1] = {reference_captured: false, state: 'ready'};
+      snapshot.motionById[2] = {reference_captured: false, state: 'ready'};
+      modeSelect.value = 'speed';
+      panel.updatePathStatus({capabilities: {t_ref_path_scaling: true}, path: null});
+      modeTransitionEvents.length = 0;
+      modeSelect.value = 'position';
+      await modeSelect.listeners.change();
+      assert.deepEqual(modeTransitionEvents, [
+        'clear-1', 'clear-2', 'action', 'stop-1', 'stop-2',
+      ], 'both browser speed intents are cleared before the serialized stop requests');
+      assert.equal(modeSelect.value, 'position');
+
+      modeTransitionEvents.length = 0;
+      modeSelect.value = 'speed';
+      await modeSelect.listeners.change();
+      assert.deepEqual(modeTransitionEvents, [], 'speed mode without position references needs no API transition');
+
+      catchModeTransitionError = true;
+      modeStopStatus = 'degraded';
+      modeTransitionEvents.length = 0;
+      modeSelect.value = 'position';
+      await modeSelect.listeners.change();
+      assert.deepEqual(modeTransitionEvents, [
+        'clear-1', 'clear-2', 'action', 'stop-1', 'stop-2',
+      ]);
+      assert.match(element('#pose-status').textContent, /停止未確認/);
+      assert.equal(calls.length, 2, 'a failed stop must not proceed to position reference capture');
       assert.deepEqual(buildPosePathRequest({
         panDegrees: -12.5, tiltDegrees: 24, tRefSeconds: 2.4, updateRateHz: 500,
       }), {

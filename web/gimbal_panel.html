@@ -86,6 +86,14 @@
     .fan-warning { margin: 8px 0 0; color: #ffd38a; font-size: 13px; }
     .power-status { display: flex; flex-wrap: wrap; align-items: center; gap: 18px; color: #c4cee3; }
     .power-status span { white-space: nowrap; }
+    .control-status-bar { position: sticky; top: 0; z-index: 20; display: flex; flex-wrap: wrap; align-items: center; gap: 8px 18px; margin: 0 0 10px; padding: 10px 14px; border: 1px solid #384661; border-radius: 9px; background: rgba(20, 28, 45, .96); color: #c4cee3; box-shadow: 0 4px 14px rgba(0, 0, 0, .2); backdrop-filter: blur(10px); }
+    .control-status-bar > span { white-space: nowrap; }
+    .control-status-bar strong { color: #eef3ff; }
+    .control-status-bar .status-on { color: #7fe0c1; }
+    .control-status-bar .status-off { color: #ff9e9e; }
+    .can-schedule-readout { display: grid; gap: 8px; }
+    .can-schedule-readout p { margin: 0; overflow-wrap: anywhere; }
+    @media (max-width: 520px) { .control-status-bar { gap: 6px 12px; padding: 8px 10px; font-size: 13px; } }
     .status-pill { padding: 7px 11px; border-radius: 999px; background: #25334b; color: #9eabc6; font-size: 14px; font-weight: 700; }
     .status-pill.on, .camera-status { color: #7fe0c1; }
     .status-pill.off, .camera-status.off { color: #d9b56a; }
@@ -190,6 +198,11 @@
       <p class="sub">水平與垂直兩軸</p>
     </div>
   </header>
+  <aside id="control-status-bar" class="control-status-bar" aria-label="目前控制狀態" aria-live="polite">
+    <span>模式 <strong id="active-control-mode">讀取中…</strong></span>
+    <span>Pan <strong id="pan-control-state">讀取中…</strong></span>
+    <span>Tilt <strong id="tilt-control-state">讀取中…</strong></span>
+  </aside>
   <section class="power-panel" style="margin-bottom:12px">
     <div class="section-heading">
       <div>
@@ -346,6 +359,17 @@
     </div>
   </main>
   <main id="diagnostics-page" class="tab-page" role="tabpanel" aria-labelledby="diagnostics-tab" hidden>
+  <section class="diagnostic-block" aria-labelledby="can-scheduling-title">
+    <div class="diagnostic-heading"><h3 id="can-scheduling-title">CAN 與 Encoder 排程</h3><span id="can-owner-state" class="status-pill off">等待資料…</span></div>
+    <div class="can-schedule-readout" aria-live="polite">
+      <p id="can-rx-schedule">接收排程：等待讀回</p>
+      <p id="can-position-tx-schedule">位置命令傳送：等待讀回</p>
+      <p id="can-encoder-poll-tx-schedule">Encoder 輪詢傳送：等待讀回</p>
+      <p id="can-encoder-axis-1-schedule">Pan Encoder：等待讀回</p>
+      <p id="can-encoder-axis-2-schedule">Tilt Encoder：等待讀回</p>
+    </div>
+    <p class="fan-note">這裡顯示唯一 CAN 控制程序的實際計數與 Encoder 樣本時間；輪詢請求數、收到的樣本數及 auto-return 設定分開呈現。資料過期時只代表讀回過期，不推定匯流排停止或馬達離線。</p>
+  </section>
   <section class="fan-panel" aria-label="Pi 主機板散熱">
     <div class="section-heading">
       <div><p class="kicker">主機板散熱</p><h2>Pi 風扇</h2></div>
@@ -1967,12 +1991,82 @@
       document.querySelector('[data-motor-power="false"]').hidden = powerControls.manualCutHidden;
       document.querySelector('[data-motor-power="false"]').disabled = powerControls.manualCutDisabled;
       controlMode.disabled = true;
+      renderControlStatusBar();
+      renderCanSchedulingDiagnostics(null, null);
       poseController?.render();
       renderFan(null);
       document.querySelector('#camera-state').textContent = '無法連線';
       document.querySelector('#camera-state').className = 'camera-status off';
       document.querySelector('#camera-toggle').disabled = true;
       renderImu(null);
+    }
+    function renderControlStatusBar() {
+      const mode = document.querySelector('#active-control-mode');
+      const poseMode = controlMode.value === 'position';
+      mode.textContent = poseMode ? '目標姿態' : '分軸角速度';
+      mode.className = `status-${currentStatusAgeSeconds != null && isControlStatusFresh(currentStatusAgeSeconds) ? 'on' : 'off'}`;
+      for (const [id, selector] of [[1, '#pan-control-state'], [2, '#tilt-control-state']]) {
+        const field = document.querySelector(selector);
+        const axis = latestAxisStatus.get(id);
+        if (currentStatusAgeSeconds == null || !isControlStatusFresh(currentStatusAgeSeconds)) {
+          field.textContent = '資料過期';
+          field.className = 'status-off';
+          continue;
+        }
+        if (!axis) {
+          field.textContent = '未確認';
+          field.className = 'status-off';
+          continue;
+        }
+        const online = axis.online === true ? '在線' : axis.online === false ? '離線' : '連線未確認';
+        const enabled = axis.can_enabled === true ? '保持' : axis.can_enabled === false ? '放鬆' : '力矩未確認';
+        field.textContent = `${online} · ${enabled}`;
+        field.className = axis.online === true && typeof axis.can_enabled === 'boolean' ? 'status-on' : 'status-off';
+      }
+    }
+    function renderCanSchedulingDiagnostics(feedback, statusAgeSeconds) {
+      const ownerState = document.querySelector('#can-owner-state');
+      const stale = statusAgeSeconds == null || !isControlStatusFresh(statusAgeSeconds);
+      const state = feedback?.state;
+      ownerState.textContent = !feedback ? '無法讀取' : stale ? '最後讀回已過期'
+        : state === 'running' ? '接收程序執行中'
+          : state === 'stopped' ? '接收程序已停止'
+            : state === 'not_started' ? '尚未啟動' : '狀態未確認';
+      ownerState.className = `status-pill ${feedback && !stale && state === 'running' ? 'on' : 'off'}`;
+      const number = value => finiteNumber(value) == null ? '—' : String(finiteNumber(value));
+      const millis = value => finiteNumber(value) == null ? '—' : `${finiteNumber(value).toFixed(2)} ms`;
+      const receive = feedback?.receive;
+      document.querySelector('#can-rx-schedule').textContent = !receive
+        ? 'CAN RX：沒有排程讀回'
+        : `CAN RX：收到 ${number(receive.received_frames)} 幀 · 無效 ${number(receive.invalid_frames)} · 無關 ${number(receive.unrelated_frames)} · 接收／交易錯誤 ${number(receive.receive_errors)}／${number(receive.transaction_errors)} · inbox 覆寫 ${number(receive.inbox_overwrites)}`;
+      const tx = feedback?.tx;
+      const summarizeWrite = (label, operation) => !operation
+        ? `${label}：沒有排程讀回`
+        : `${label}：寫入完成 ${number(operation.count)} · 寫入錯誤 ${number(operation.errors)} · 忙碌略過 ${number(operation.skipped_busy)} · deadline 略過 ${number(operation.skipped_deadline)} · 最近耗時 ${millis(operation.last_write_duration_ms)} · 最近排隊 ${millis(operation.last_queue_wait_ms)}`;
+      document.querySelector('#can-position-tx-schedule').textContent = summarizeWrite('F5 位置傳送', tx?.position);
+      document.querySelector('#can-encoder-poll-tx-schedule').textContent = summarizeWrite('0x35 輪詢傳送', tx?.encoder_poll);
+      for (const [axis, selector, label] of [[1, '#can-encoder-axis-1-schedule', 'Pan'], [2, '#can-encoder-axis-2-schedule', 'Tilt']]) {
+        const metrics = feedback?.axes?.[String(axis)];
+        const latest = metrics?.latest;
+        const measuredRate = finiteNumber(metrics?.measured_rate_hz);
+        const latestAge = finiteNumber(latest?.age_seconds);
+        const rate = measuredRate != null ? `${measuredRate.toFixed(2)} Hz` : '尚無頻率樣本';
+        const age = latestAge != null ? `${(latestAge * 1000).toFixed(0)} ms 前` : '尚無 Encoder 樣本';
+        const interval = key => {
+          const seconds = finiteNumber(metrics?.[key]);
+          return seconds == null ? '—' : `${(seconds * 1000).toFixed(1)} ms`;
+        };
+        const autoReturn = metrics?.auto_return_period_ms == null
+          ? (metrics?.auto_return_uncertain ? '設定狀態不確定' : '未設定')
+          : `${number(metrics.auto_return_period_ms)} ms${metrics.auto_return_uncertain ? '（設定不確定）' : ''}`;
+        const source = latest?.source === 'poll' ? '輪詢回覆'
+          : latest?.source === 'auto_return' ? '馬達主動回傳'
+            : latest?.source === 'late_poll_response' ? '逾時後晚到回覆'
+              : latest?.source === 'unsolicited' ? '未配對回覆' : '未確認';
+        document.querySelector(selector).textContent = !metrics
+          ? `${label} Encoder：沒有排程讀回`
+          : `${label} Encoder：${rate} · 最新樣本 ${age} · 樣本間隔均值／最短／最長 ${interval('mean_period_seconds')}／${interval('minimum_period_seconds')}／${interval('maximum_period_seconds')} · 來源 ${source} · 輪詢請求／回覆／逾時 ${number(metrics.poll_requests)}／${number(metrics.poll_responses)}／${number(metrics.poll_timeouts)} · 自動回傳 ${autoReturn}`;
+      }
     }
     function renderImu(imu) {
       const state = document.querySelector('#imu-state');
@@ -2403,6 +2497,8 @@
       if ([1, 2].some(id => latestMotionStatus.get(id)?.reference_captured === true)) {
         controlMode.value = 'position';
       }
+      renderControlStatusBar();
+      renderCanSchedulingDiagnostics(data.gimbal.encoder_feedback || null, data.gimbal.status_age_seconds);
       poseController?.render();
       const powerControls = motorPowerControlState({
         statusAvailable: true,
@@ -2443,11 +2539,13 @@
       finally { refreshInFlight = false; }
     }
     async function action(fn, successMessage = '完成') {
-      if (actionBusy) return;
+      if (actionBusy) return false;
       actionBusy = true;
+      let succeeded = false;
       try {
         await fn();
         show(successMessage);
+        succeeded = true;
       }
       catch (error) {
         console.error(error);
@@ -2457,6 +2555,7 @@
         actionBusy = false;
         await refresh();
       }
+      return succeeded;
     }
     const speedState = new Map();
     const emergencyStopKeys = new Map();
@@ -2499,17 +2598,27 @@
       const value = heartbeat ? state.leaseSpeed : state.desired;
       if (value == null || (heartbeat && (!state.leaseGeneration || !Number(value)))) return;
       state.inFlight = true;
+      state.inFlightValue = value;
       if (!heartbeat) state.lastCommandStartedAt = performance.now();
       const commandRevisionAtStart = state.commandRevision;
+      const leaseGenerationAtStart = state.leaseGeneration;
       try {
-        const result = await call(heartbeat ? '/api/motor/speed/heartbeat' : '/api/motor/speed', {
+        const request = call(heartbeat ? '/api/motor/speed/heartbeat' : '/api/motor/speed', {
           method: 'POST', body: JSON.stringify({
             node_id: id,
             speed_rpm: value,
             ...(heartbeat ? {lease_generation: state.leaseGeneration} : {})
           })
         }, 2500);
-        if (heartbeat) {
+        state.inFlightRequest = request;
+        const result = await request;
+        const intentStillCurrent = heartbeat
+          ? state.leaseGeneration === leaseGenerationAtStart && state.desired === value
+          : state.commandRevision === commandRevisionAtStart && state.desired === value;
+        if (!intentStillCurrent) {
+          // A mode switch or newer slider input revoked this intent while the
+          // request was in flight. Do not resurrect its lease from the reply.
+        } else if (heartbeat) {
           if (result.status === 'expired' && state.leaseSpeed === value) {
             state.leaseGeneration = null;
             state.leaseSpeed = null;
@@ -2561,8 +2670,11 @@
         if (!heartbeat) show(error.message || '速度控制暫時無回應');
       } finally {
         state.inFlight = false;
+        state.inFlightRequest = null;
+        state.inFlightValue = null;
         if (state.desired !== value) {
-          scheduleSpeedFlush(id, Number(state.desired) === 0);
+          if (state.suppressNextSpeedFlush) state.suppressNextSpeedFlush = false;
+          else scheduleSpeedFlush(id, Number(state.desired) === 0);
         }
       }
       if (!heartbeat && Number(state.desired) !== 0) startSpeedHeartbeat(id);
@@ -2574,6 +2686,7 @@
       const state = speedState.get(id) || {
         desired: null, timer: null, inFlight: false, heartbeatTimer: null,
         leaseGeneration: null, leaseSpeed: null, lastCommandStartedAt: null,
+        inFlightRequest: null, inFlightValue: null, suppressNextSpeedFlush: false,
       };
       speedState.set(id, state);
       state.desired = rpm;
@@ -2599,7 +2712,9 @@
         motionById: Object.fromEntries(latestMotionStatus),
         actionBusy,
       }),
-      stopAxis(nodeId) {
+      async stopAxis(nodeId) {
+        const localSpeed = speedState.get(nodeId);
+        if (localSpeed?.inFlightRequest) await localSpeed.inFlightRequest.catch(() => {});
         return call('/api/motor/stop', {
           method: 'POST', body: JSON.stringify({node_id: nodeId}),
         });
@@ -2608,9 +2723,18 @@
         const localSpeed = speedState.get(nodeId);
         if (!localSpeed) return;
         localSpeed.desired = 0;
-        localSpeed.leaseSpeed = 0;
+        localSpeed.commandRevision = (localSpeed.commandRevision || 0) + 1;
+        localSpeed.suppressNextSpeedFlush = Boolean(localSpeed.inFlight
+          && Number(localSpeed.inFlightValue) !== 0);
+        clearTimeout(localSpeed.timer);
+        localSpeed.timer = null;
+        localSpeed.leaseSpeed = null;
         localSpeed.leaseGeneration = null;
         stopSpeedHeartbeat(nodeId);
+        const control = axisCard(nodeId)?.querySelector('[data-speed]');
+        if (control) control.value = '0';
+        const target = axisCard(nodeId)?.querySelector('[data-field="target"]');
+        if (target) target.textContent = commandSpeedLabel(0, latestAxisStatus.get(nodeId) || nodeId);
       },
     });
     document.querySelectorAll('.axis').forEach(card => {
