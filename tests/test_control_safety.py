@@ -154,6 +154,10 @@ def test_gpio_high_without_can_reply_is_not_reported_as_confirmed_supply() -> No
 
 def bare_state() -> ApiState:
     state = object.__new__(ApiState)
+    # Match lifecycle fields that ApiState.__init__ always creates. Tests may
+    # replace bus_session, but confirmed power-off still inspects this owner.
+    state._bus = None
+    state._can_owner = None
     state.motion_runtime = PlannedMotionRuntime()
     state.io_lock = threading.Lock()
     state._speed_generation = {node_id: 0 for node_id in AXES}
