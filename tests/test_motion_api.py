@@ -1844,7 +1844,7 @@ def test_control_service_templates_allow_the_explicit_shutdown_wait_budget() -> 
         assert len(values) == 1
         return int(values[0])
 
-    assert control_api_module.API_SHUTDOWN_EXPLICIT_WAIT_BUDGET_SECONDS == 70.5
+    assert control_api_module.API_SHUTDOWN_EXPLICIT_WAIT_BUDGET_SECONDS == 75.5
     assert all(stop_timeout_seconds(unit) == 90 for unit in units)
     assert all(
         stop_timeout_seconds(unit) > control_api_module.API_SHUTDOWN_EXPLICIT_WAIT_BUDGET_SECONDS
@@ -1852,7 +1852,11 @@ def test_control_service_templates_allow_the_explicit_shutdown_wait_budget() -> 
     )
     docs = (root / "docs" / "gimbal-can.md").read_text(encoding="utf-8")
     assert "TimeoutStopSec=90" in docs
+    assert "75.5 秒" in docs
     assert "不證明 Lyra 現在安裝或運行哪個 owner／unit" in docs
+    release_docs = (root / "docs" / "gimbal-release.md").read_text(encoding="utf-8")
+    assert "outside the control-runtime adapter's exact artifact closure" in release_docs
+    assert "the API component's apply path is refused" in release_docs
 
 
 def test_invalid_trace_query_returns_400_instead_of_service_unavailable() -> None:
