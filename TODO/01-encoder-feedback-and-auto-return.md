@@ -70,6 +70,6 @@
 
 ## 軟體接線進度（2026-10-03）
 
-已在既有 monolithic CAN owner 的 `ApiState.bus_session()` 接入 `CanOwnerRuntime`，由同一個 `SlcanBus` 組裝 RX dispatcher、`EncoderFeedback` 和 TX scheduler；F5 setpoint 與非阻塞 0x35 query 走有界寫入介面，位置動作期間每軸以 20 ms 軟體間隔發 polling query。既有狀態、實驗讀值和速度估計改用 0x35 回覆的原始 counts、sequence 與實際接收時間，避免同一 opcode 同時被同步讀取及訂閱器消費。
+已在既有 monolithic CAN owner 的 `ApiState.bus_session()` 接入 `CanOwnerRuntime`，由同一個 `SlcanBus` 組裝 RX dispatcher、`EncoderFeedback` 和 TX scheduler；F5 setpoint 與 0x35 query 走有界寫入介面。位置 tick 先記錄最新已收快照，再發 F5，最後才以每軸 20 ms 軟體間隔盡力輪詢；遇到 TX 忙碌或 tick 餘裕不足時丟棄 query，不排隊。輪詢寫入預算最多為週期 10%，並不超過下一 tick 餘裕的一半。此快照僅供 telemetry，沒有回饋到 trajectory planner。既有狀態、實驗讀值和速度估計改用 0x35 回覆的原始 counts、sequence 與實際接收時間，避免同一 opcode 同時被同步讀取及訂閱器消費。
 
-此進度只代表程式 composition 與 fake-bus 測試完成。靜止／低速／雙軸實機 polling baseline、負載下 TX/RX 頻率與 age、0x01 auto-return 設定和清理、raw JSONL 重算及 Lyra runtime readback 仍未完成；不得把 20 ms 軟體設定值當成實際收到的頻率。
+此進度只代表程式 composition 與 fake-bus 測試完成。靜止／低速／雙軸實機 polling baseline、負載下 TX/RX 頻率與 age、0x01 auto-return 設定和清理、raw JSONL 重算及 Lyra runtime readback 仍未完成；不得把 20 ms 軟體設定值當成實際收到的頻率。Poll 是 best-effort telemetry，不提供和每筆 F5 一對一的回讀，也不是 planner 閉迴路回授。新模組尚未列入 canonical release artifact allowlist，部署前必須補齊且經審核。

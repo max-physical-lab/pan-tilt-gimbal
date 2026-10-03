@@ -572,9 +572,11 @@ class SlcanBus:
         self._require_open()
         if not math.isfinite(timeout) or timeout <= 0:
             raise ValueError("SLCAN write timeout must be positive and finite")
-        with self._tx_lock:
+        deadline = time.monotonic() + timeout
+        if not self._tx_lock.acquire(timeout=timeout):
+            raise TimeoutError("SLCAN write timed out waiting for the transmit lock")
+        try:
             payload = memoryview(encode_slcan(frame))
-            deadline = time.monotonic() + timeout
             while payload:
                 remaining = max(0.0, deadline - time.monotonic())
                 if not remaining:
@@ -589,6 +591,8 @@ class SlcanBus:
                 if written <= 0:
                     raise OSError("SLCAN write returned no progress")
                 payload = payload[written:]
+        finally:
+            self._tx_lock.release()
 
     def receive(self, timeout: float, *, owner: object | None = None) -> CanFrame | None:
         """Read one complete CAN frame, ignoring adapter feedback lines."""

@@ -42,6 +42,7 @@ from gimbalctl.gimbal_can import (  # noqa: E402
 )
 from gimbalctl.can_owner_runtime import (  # noqa: E402
     CanOwnerRuntime,
+    encoder_poll_write_budget_seconds,
     read_raw_encoder_observation,
     send_position_setpoint,
 )
@@ -1933,16 +1934,33 @@ class ApiState:
                     )
                     continue
 
-                now = time.monotonic()
-                dt = (
-                    period_seconds
-                    if last_step_at is None
-                    else min(0.05, max(period_seconds, now - last_step_at))
-                )
-                setpoints = self.motion_runtime.step(dt, now=now)
-                last_step_at = now
-                awaiting_feedback = self.motion_runtime.axes_awaiting_feedback()
                 with self.bus_session() as bus:
+                    now = time.monotonic()
+                    dt = (
+                        period_seconds
+                        if last_step_at is None
+                        else min(0.05, max(period_seconds, now - last_step_at))
+                    )
+                    # Capture the previously received telemetry before planning
+                    # and issuing this tick's setpoints. It is recorded for
+                    # analysis only and is not used as planner feedback.
+                    owner = getattr(self, "_can_owner", None)
+                    owner_ready = owner is not None and owner.bus is bus and owner.running
+                    axes_before_tick = set(self.motion_runtime.axes_in_trajectory())
+                    axes_before_tick.update(self.motion_runtime.axes_awaiting_feedback())
+                    if owner_ready:
+                        owner.record_motion_tick_snapshot(
+                            axes_before_tick,
+                            observed_at_monotonic=now,
+                        )
+
+                    setpoints = self.motion_runtime.step(dt, now=now)
+                    last_step_at = now
+                    awaiting_feedback = self.motion_runtime.axes_awaiting_feedback()
+                    feedback_axes = set(self.motion_runtime.axes_in_trajectory())
+                    feedback_axes.update(awaiting_feedback)
+                    owner = getattr(self, "_can_owner", None)
+
                     for setpoint in setpoints:
                         if not self.motion_runtime.is_current(setpoint):
                             continue
@@ -1962,23 +1980,33 @@ class ApiState:
                         successfully_sent_nodes.add(setpoint.node_id)
 
                     # Poll after the newest F5 writes. 0x35 requests have one
-                    # in-flight slot per axis and only write a query; the RX
-                    # dispatcher timestamps replies independently of this tick.
-                    owner = getattr(self, "_can_owner", None)
-                    if owner is not None and owner.bus is bus and owner.running:
-                        feedback_axes = set(self.motion_runtime.axes_in_trajectory())
-                        feedback_axes.update(self.motion_runtime.axes_awaiting_feedback())
-                        for node_id in sorted(feedback_axes):
-                            try:
-                                owner.request_encoder_poll_if_due(
-                                    node_id,
-                                    interval_seconds=ENCODER_FEEDBACK_POLL_INTERVAL_SECONDS,
-                                    write_timeout=EXPERIMENT_CAN_WRITE_TIMEOUT,
-                                )
-                            except (GimbalCanError, OSError, TimeoutError, ValueError):
-                                # Position control remains authoritative; a
-                                # telemetry write error is visible in owner metrics.
-                                continue
+                    # in-flight slot per axis. Poll writes are low priority and
+                    # receive only a fraction of the slack before the next F5.
+                    # If the budget is exhausted, skip/coalesce the query.
+                    if owner is not None and owner.bus is bus and owner.running and feedback_axes:
+                        seconds_until_next_tick = max(
+                            0.0,
+                            next_deadline + period_seconds - time.monotonic(),
+                        )
+                        poll_write_budget = encoder_poll_write_budget_seconds(
+                            motion_period_seconds=period_seconds,
+                            seconds_until_next_tick=seconds_until_next_tick,
+                            due_axis_count=len(feedback_axes),
+                        )
+                        if poll_write_budget > 0:
+                            for node_id in sorted(feedback_axes):
+                                try:
+                                    owner.request_encoder_poll_if_due(
+                                        node_id,
+                                        interval_seconds=ENCODER_FEEDBACK_POLL_INTERVAL_SECONDS,
+                                        write_timeout=min(
+                                            EXPERIMENT_CAN_WRITE_TIMEOUT,
+                                            poll_write_budget,
+                                        ),
+                                    )
+                                except (GimbalCanError, OSError, TimeoutError, ValueError):
+                                    # F5 remains authoritative; polling is best effort.
+                                    continue
 
                     # Service the previous 0x32 request without waiting. The
                     # trajectory writer must never spend a 50 ms response

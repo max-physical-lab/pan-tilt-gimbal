@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import pty
+import time
 
 import pytest
 
@@ -48,6 +49,19 @@ def test_canable_discovery_honors_explicit_stable_channel(monkeypatch) -> None:
     monkeypatch.setattr("gimbalctl.gimbal_can.os.path.exists", lambda path: path == configured)
 
     assert find_canable_channel() == configured
+
+
+def test_slcan_send_timeout_includes_waiting_for_tx_lock(monkeypatch) -> None:
+    bus = SlcanBus(channel="/dev/fake")
+    monkeypatch.setattr(bus, "_require_open", lambda: None)
+    assert bus._tx_lock.acquire(timeout=0.1)
+    started_at = time.monotonic()
+    try:
+        with pytest.raises(TimeoutError, match="transmit lock"):
+            bus.send(CanFrame(1, b"\x35\0\0\0\0\0\0\0"), timeout=0.02)
+    finally:
+        bus._tx_lock.release()
+    assert time.monotonic() - started_at < 0.2
 
 
 def test_slcan_clients_take_exclusive_lock_before_tty_configuration(monkeypatch) -> None:

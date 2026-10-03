@@ -6,6 +6,7 @@ import time
 
 from gimbalctl.can_owner_runtime import (
     CanOwnerRuntime,
+    encoder_poll_write_budget_seconds,
     read_raw_encoder_observation,
     send_position_setpoint,
 )
@@ -25,6 +26,8 @@ class FakeCanBus:
     def __init__(self) -> None:
         self.frames: queue.Queue[CanFrame] = queue.Queue()
         self.sent: list[CanFrame] = []
+        self.write_log: list[str] = []
+        self.send_timeouts: list[float] = []
         self.receive_owner: object | None = None
         self.position_write_started = threading.Event()
         self.allow_position_write = threading.Event()
@@ -50,8 +53,9 @@ class FakeCanBus:
         self.receive_owner = None
 
     def send(self, frame: CanFrame, *, timeout: float = 1.0) -> None:
-        del timeout
         self.sent.append(frame)
+        self.send_timeouts.append(timeout)
+        self.write_log.append(f"0x{frame.data[0]:02x}")
 
     def receive(self, timeout: float, *, owner: object | None = None) -> CanFrame | None:
         if owner is not self.receive_owner:
@@ -71,6 +75,7 @@ class FakeCanBus:
         write_timeout: float,
     ) -> None:
         del node_id, speed_rpm, acceleration, counts, write_timeout
+        self.write_log.append("F5")
         self.position_write_started.set()
         if self.block_position_write and not self.allow_position_write.wait(timeout=1.0):
             raise TimeoutError("test did not release the F5 write")
@@ -147,6 +152,90 @@ def test_rx_receives_0x35_while_f5_write_is_blocked_and_records_timestamps() -> 
         bus.allow_position_write.set()
         owner.close()
     assert bus.receive_owner is None
+
+
+def test_motion_tick_records_previous_encoder_snapshot_before_planner_feedback() -> None:
+    bus = FakeCanBus()
+    owner = CanOwnerRuntime(bus, receive_timeout=0.002)
+    owner.start()
+    try:
+        bus.frames.put(_encoder_reply(1, 765_432))
+        _wait_until(lambda: owner.encoder_feedback.latest(1) is not None)
+        sample = owner.encoder_feedback.latest(1)
+        assert sample is not None
+
+        first = owner.record_motion_tick_snapshot({1}, observed_at_monotonic=sample.received_at_monotonic + 0.01)
+        second = owner.record_motion_tick_snapshot({1}, observed_at_monotonic=sample.received_at_monotonic + 0.02)
+
+        assert first["1"]["encoder_sample_sequence"] == sample.sequence
+        assert first["1"]["encoder_sample_fresh_for_tick"] is True
+        assert second["1"]["encoder_sample_sequence"] == sample.sequence
+        assert second["1"]["encoder_sample_fresh_for_tick"] is False
+        assert second["1"]["planner_feedback"] is False
+        assert owner.motion_tick_snapshot(1) == second["1"]
+        assert owner.motion_tick_history(1) == [first["1"], second["1"]]
+    finally:
+        owner.close()
+
+
+def test_encoder_poll_drops_when_tx_port_is_busy_and_does_not_queue_ahead_of_f5() -> None:
+    bus = FakeCanBus()
+    owner = CanOwnerRuntime(bus)
+    assert owner.tx._write_lock.acquire(timeout=0.1)
+    started_at = time.monotonic()
+    try:
+        ticket = owner.tx.request_encoder_poll(1, write_timeout=0.02)
+        assert ticket is None
+        assert time.monotonic() - started_at < 0.01
+        assert owner.tx.snapshot().encoder_poll.skipped_busy == 1
+        assert bus.write_log == []
+    finally:
+        owner.tx._write_lock.release()
+
+    owner.send_latest_position(
+        node_id=1,
+        target_counts=123,
+        speed_rpm=60,
+        acceleration=32,
+        write_timeout=0.02,
+    )
+    assert bus.write_log == ["F5"]
+
+
+def test_motion_poll_budget_stays_below_period_and_skips_infeasible_short_ticks() -> None:
+    for rate_hz in (100, 500):
+        period = 1.0 / rate_hz
+        per_axis = encoder_poll_write_budget_seconds(
+            motion_period_seconds=period,
+            seconds_until_next_tick=period,
+            due_axis_count=2,
+        )
+        assert 0 < per_axis < period
+        assert 2 * per_axis <= period * 0.10
+
+    assert encoder_poll_write_budget_seconds(
+        motion_period_seconds=1.0 / 1000,
+        seconds_until_next_tick=1.0 / 1000,
+        due_axis_count=2,
+    ) == 0
+
+
+def test_poll_scheduler_passes_its_small_write_budget_to_the_slcan_transport() -> None:
+    bus = FakeCanBus()
+    owner = CanOwnerRuntime(bus, receive_timeout=0.002)
+    owner.start()
+    try:
+        budget = 0.0005
+        ticket = owner.request_encoder_poll_if_due(
+            1,
+            interval_seconds=0.02,
+            write_timeout=budget,
+        )
+        assert ticket is not None
+        assert len(bus.send_timeouts) == 1
+        assert 0 < bus.send_timeouts[0] <= budget
+    finally:
+        owner.close()
 
 
 def test_monolithic_api_bus_session_composes_exactly_one_can_owner() -> None:

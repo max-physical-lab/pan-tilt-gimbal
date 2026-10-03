@@ -113,7 +113,7 @@ repo 提供 `pan-tilt-gimbal-gpio-safe-off.service`，預期在開機時把 GPIO
 
 SERVO42D 主動回傳透過 `configure_auto_return(node_id, period_ms=...)` 設定 0x01／0x35；驅動器回覆成功後才把設定記為已確認。只有格式正確且明確表示拒絕的 ACK 才能證明設定沒有套用；逾時、格式錯誤或傳輸寫入錯誤都保留「可能已套用」狀態，狀態讀回的 `auto_return_uncertain` 會明示此情況。離開服務時會先送 `period_ms=0` 並等待 ACK，再停止接收器；若前一筆 0x01 交易仍在隔離窗，清理會先等隔離到期再送停用命令。即使啟動服務前不知道回傳狀態，停用命令若未獲確認也會標記不確定並在清理時重試。若停用仍無法確認，清理會回報錯誤並保留 RX 擁有權，讓呼叫端能重試停用，不宣稱串流已關閉。自動回傳頻率受驅動器、CAN 仲裁和其他同 ID 回覆影響，設定週期不等於實際收到週期。
 
-現有 monolithic `ApiState.bus_session()` 會在同一個 `SlcanBus` 上組裝並管理 `CanOwnerRuntime`、單一 `CanRxDispatcher`、`EncoderFeedback` 和有界 TX 入口；沒有新增 CAN process 或第二個序列埠讀取者。位置迴圈先送最新 F5，再以 20 ms 的軟體輪詢間隔要求下一筆 0x35；每軸最多一筆輪詢待回覆。RX 執行緒持續分派 0x35，狀態與原始實驗讀值保留實收 UTC／monotonic 時間、序號、來源和 age。F5 和輪詢寫入耗時由 TX snapshot 分開統計。
+現有 monolithic `ApiState.bus_session()` 會在同一個 `SlcanBus` 上組裝並管理 `CanOwnerRuntime`、單一 `CanRxDispatcher`、`EncoderFeedback` 和有界 TX 入口；沒有新增 CAN process 或第二個序列埠讀取者。每個位置 tick 先記錄前一筆已收 Encoder 快照，再發最新 F5，最後才盡力排下一筆 0x35 輪詢。輪詢遇到 TX 忙碌會立即丟棄；輪詢寫入預算最多佔該 tick 週期 10%，並且不超過距下一 tick 餘裕的一半；每軸最多一筆輪詢待回覆。預算不足時不發 query。SLCAN 的 TX lock 等待和實際寫入共用 caller timeout。此快照是可追溯 telemetry，沒有回饋到 trajectory planner，不能稱作閉迴路控制。RX 執行緒持續分派 0x35，狀態與原始實驗讀值保留實收 UTC／monotonic 時間、序號、來源和 age。F5 和輪詢寫入耗時由 TX snapshot 分開統計。
 
 這是軟體接線與隔離測試結果，不代表 Lyra 上 0x35 polling 的實測率、CAN 頻寬餘裕或高刷新位置追蹤已通過。0x01 auto-return 尚未在這個 slice 啟用或做實機驗證；單元測試不代表驅動器已接受 auto-return 設定。
 

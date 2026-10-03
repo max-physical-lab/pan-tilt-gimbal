@@ -49,6 +49,7 @@ class PositionWriteReceipt:
 class TxOperationSnapshot:
     count: int
     errors: int
+    skipped_busy: int
     last_requested_at_monotonic_ns: int | None
     last_write_started_at_monotonic_ns: int | None
     last_write_completed_at_monotonic_ns: int | None
@@ -67,6 +68,7 @@ class CanTxSnapshot:
 class _OperationState:
     count: int = 0
     errors: int = 0
+    skipped_busy: int = 0
     requested_at_ns: int | None = None
     started_at_ns: int | None = None
     completed_at_ns: int | None = None
@@ -78,6 +80,7 @@ class _OperationState:
         return TxOperationSnapshot(
             count=self.count,
             errors=self.errors,
+            skipped_busy=self.skipped_busy,
             last_requested_at_monotonic_ns=self.requested_at_ns,
             last_write_started_at_monotonic_ns=self.started_at_ns,
             last_write_completed_at_monotonic_ns=self.completed_at_ns,
@@ -170,9 +173,12 @@ class CanTxScheduler:
         acquired = False
         started_at: int | None = None
         try:
-            acquired = self._write_lock.acquire(timeout=write_timeout)
+            acquired = self._write_lock.acquire(blocking=False)
             if not acquired:
-                raise TimeoutError("CAN TX scheduler timed out waiting for the write slot")
+                with self._state_lock:
+                    self._encoder_poll.skipped_busy += 1
+                    self._encoder_poll.last_error = "poll dropped: CAN TX port is busy"
+                return None
             started_at = self._monotonic_ns()
             remaining = max(0.0, (deadline - started_at) / 1_000_000_000)
             if remaining <= 0:

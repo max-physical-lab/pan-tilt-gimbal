@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import asdict
 from datetime import datetime, timezone
 import math
@@ -15,6 +16,36 @@ from .gimbal_can import EncoderReading, GimbalCanError, SlcanBus
 from .can_tx_scheduler import CanTxScheduler, PositionSetpoint, PositionWriteReceipt
 
 DEFAULT_ENCODER_POLL_INTERVAL_SECONDS = 0.02
+MOTION_TICK_POLL_BUDGET_FRACTION = 0.10
+MOTION_TICK_REMAINING_BUDGET_FRACTION = 0.5
+MIN_MOTION_POLL_WRITE_BUDGET_SECONDS = 0.0001
+
+
+def encoder_poll_write_budget_seconds(
+    *,
+    motion_period_seconds: float,
+    seconds_until_next_tick: float,
+    due_axis_count: int,
+) -> float:
+    """Return a per-axis poll budget that leaves time for the next F5 tick."""
+
+    if not math.isfinite(motion_period_seconds) or motion_period_seconds <= 0:
+        raise ValueError("motion period must be positive and finite")
+    if not math.isfinite(seconds_until_next_tick):
+        raise ValueError("time until next tick must be finite")
+    if isinstance(due_axis_count, bool) or not isinstance(due_axis_count, int) or due_axis_count < 1:
+        raise ValueError("due axis count must be a positive integer")
+    remaining = max(0.0, seconds_until_next_tick)
+    total_budget = min(
+        motion_period_seconds * MOTION_TICK_POLL_BUDGET_FRACTION,
+        remaining * MOTION_TICK_REMAINING_BUDGET_FRACTION,
+    )
+    per_axis_budget = total_budget / due_axis_count
+    return (
+        per_axis_budget
+        if per_axis_budget >= MIN_MOTION_POLL_WRITE_BUDGET_SECONDS
+        else 0.0
+    )
 
 
 class CanOwnerRuntime:
@@ -41,8 +72,18 @@ class CanOwnerRuntime:
         self._started = False
         self._closed = False
         self._poll_lock = threading.Lock()
+        self._motion_tick_lock = threading.Lock()
         self._last_poll_requested_at = {
             node_id: float("-inf") for node_id in self.encoder_feedback.node_to_axis
+        }
+        self._motion_tick_sequence = 0
+        self._motion_tick_samples = {
+            node_id: deque(maxlen=sample_ring_capacity)
+            for node_id in self.encoder_feedback.node_to_axis
+        }
+        self._motion_tick_dropped = {node_id: 0 for node_id in self.encoder_feedback.node_to_axis}
+        self._motion_tick_last_encoder_sequence: dict[int, int | None] = {
+            node_id: None for node_id in self.encoder_feedback.node_to_axis
         }
 
     @property
@@ -145,6 +186,85 @@ class CanOwnerRuntime:
             )
         return snapshot
 
+    def record_motion_tick_snapshot(
+        self,
+        node_ids: set[int] | tuple[int, ...] | list[int],
+        *,
+        observed_at_monotonic: float | None = None,
+    ) -> dict[str, dict[str, Any]]:
+        """Record the prior RX snapshot for a motion tick; this is telemetry only."""
+
+        now = time.monotonic() if observed_at_monotonic is None else observed_at_monotonic
+        if not math.isfinite(now):
+            raise ValueError("motion tick time must be finite monotonic time")
+        node_ids = sorted(set(node_ids))
+        for node_id in node_ids:
+            if node_id not in self._motion_tick_samples:
+                raise ValueError(f"CAN node 0x{node_id:03x} has no configured encoder axis")
+
+        with self._motion_tick_lock:
+            self._motion_tick_sequence += 1
+            tick_sequence = self._motion_tick_sequence
+            captured: dict[str, dict[str, Any]] = {}
+            for node_id in node_ids:
+                sample = self.latest_encoder_snapshot(node_id, now_monotonic=now)
+                encoder_sequence = None if sample is None else sample["sequence"]
+                payload = {
+                    "tick_sequence": tick_sequence,
+                    "tick_monotonic_seconds": now,
+                    "encoder_sample_sequence": encoder_sequence,
+                    "encoder_raw_counts_0x35": (
+                        None if sample is None else sample["raw_counts_0x35"]
+                    ),
+                    "encoder_sample_received_at_monotonic_seconds": (
+                        None if sample is None else sample["received_at_monotonic_seconds"]
+                    ),
+                    "encoder_sample_age_seconds": (
+                        None if sample is None else sample["age_seconds"]
+                    ),
+                    "encoder_sample_fresh_for_tick": (
+                        encoder_sequence is not None
+                        and encoder_sequence != self._motion_tick_last_encoder_sequence[node_id]
+                    ),
+                    "planner_feedback": False,
+                }
+                ring = self._motion_tick_samples[node_id]
+                if len(ring) == ring.maxlen:
+                    self._motion_tick_dropped[node_id] += 1
+                ring.append(payload)
+                if encoder_sequence is not None:
+                    self._motion_tick_last_encoder_sequence[node_id] = encoder_sequence
+                captured[str(node_id)] = dict(payload)
+            return captured
+
+    def motion_tick_snapshot(self, node_id: int) -> dict[str, Any] | None:
+        if node_id not in self._motion_tick_samples:
+            raise ValueError(f"CAN node 0x{node_id:03x} has no configured encoder axis")
+        with self._motion_tick_lock:
+            if not self._motion_tick_samples[node_id]:
+                return None
+            return dict(self._motion_tick_samples[node_id][-1])
+
+    def motion_tick_history(
+        self,
+        node_id: int,
+        *,
+        after_sequence: int = 0,
+        limit: int = 128,
+    ) -> list[dict[str, Any]]:
+        if node_id not in self._motion_tick_samples:
+            raise ValueError(f"CAN node 0x{node_id:03x} has no configured encoder axis")
+        if isinstance(after_sequence, bool) or not isinstance(after_sequence, int) or after_sequence < 0:
+            raise ValueError("after_sequence must be a non-negative integer")
+        if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 4096:
+            raise ValueError("limit must be an integer from 1 to 4096")
+        with self._motion_tick_lock:
+            return [
+                dict(sample)
+                for sample in self._motion_tick_samples[node_id]
+                if sample["tick_sequence"] > after_sequence
+            ][:limit]
+
     def feedback_snapshot(self, *, now_monotonic: float | None = None) -> dict[str, Any]:
         """Return JSON-safe receive metrics and the newest timestamped raw sample."""
 
@@ -157,6 +277,8 @@ class CanOwnerRuntime:
                 now_monotonic=now,
             )
             axes[str(axis)] = {**asdict(axis_metrics), "latest": latest_payload}
+            axes[str(axis)]["motion_tick_latest"] = self.motion_tick_snapshot(axis_metrics.node_id)
+            axes[str(axis)]["motion_tick_dropped"] = self._motion_tick_dropped[axis_metrics.node_id]
         return {
             "state": "running" if self.running else "stopped",
             "receive": asdict(metrics.receive),
