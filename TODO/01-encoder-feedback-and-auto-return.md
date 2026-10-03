@@ -68,6 +68,20 @@
 - 驗收要求：RX 不阻塞 F5 tick；每筆資料來源和實收時間可查；高回傳頻率下寫命令的時序有獨立統計；取消／故障後 auto-return 狀態可預期；重算工具能由 raw JSONL 重現結果。
 - 不以 `0x32` 整數 RPM 作為位置軌跡真值；它可當獨立比較訊號。沒有足夠的運動中 Encoder 樣本時，結果必須標成峰值無法確定，而不是把讀回最大值稱為真實峰值。
 
+## 離線 Encoder JSONL 分析器（2026-10-03）
+
+新增 `tools/gimbal_encoder_log_report.py`，只讀解析 `gimbal_sweep_runtime` 封存的 `encoder.jsonl`；不開 CAN、不要求硬體，也不修改輸入檔。輸入需包含 `node_id`、`raw_encoder_sample_available`，以及可用樣本的 `raw_encoder_counts_0x35`、`raw_encoder_sample_sequence`、`raw_encoder_sample_source`、`raw_encoder_received_monotonic_ns`、`observed_monotonic_ns` 和 `raw_encoder_age_seconds`。執行例：
+
+```sh
+uv run python tools/gimbal_encoder_log_report.py /path/to/run/encoder.jsonl --stale-after-ms 50 --format json
+```
+
+報告依 node 與來源分類可用／不可用／不完整列、封存中唯一樣本的接收間隔與觀測率、快照觀測率、保存及由 monotonic 時間重算的樣本年齡、重複／倒退序號、封存未記錄的序號缺口，以及使用明確 `--stale-after-ms` 門檻得到的 stale 觀測數。缺少收件時間戳的樣本會列入缺失數；間隔只由相鄰序號計算，不跨過缺時間戳的樣本，且只有所有唯一樣本都有有效且遞增的收件時間戳才報告封存觀測率。Stale 判定優先用有效的重算年齡，否則使用封存年齡。Malformed JSON 會保留行號並列為診斷；不完整或時間戳無效的列不會補值。
+
+**判讀限制：**既有 `encoder.jsonl` 記錄的是 API 當時取得的 latest sample snapshot，不保證封存每一個收到的 0x35 frame。因此報告頻率名稱是「archived-observation rate」，不能當成馬達完整 CAN RX 率；序號缺口表示該序號未出現在這份封存，不能據此宣稱 CAN 丟幀。Monotonic 時間只可在同一主機開機／session 範圍內比較。速度階梯工具的 `encoder-readbacks.jsonl` 是 0x31 motion trace，不是這個工具的輸入。
+
+這個離線工具與合成 fixture 測試完成，只完成可重算分析的軟體基礎；實機 polling／auto-return 傳輸率、完整 0x35 frame 歷史封存及 TODO/01 的硬體研究仍未完成。
+
 ## 軟體接線與發布閉包進度（2026-10-03）
 
 已在既有 monolithic CAN owner 的 `ApiState.bus_session()` 接入 `CanOwnerRuntime`，由同一個 `SlcanBus` 組裝 RX dispatcher、`EncoderFeedback` 和 TX scheduler；F5 setpoint 與 0x35 query 走有界寫入介面。位置 tick 先記錄最新已收快照，再發 F5，最後才以每軸 20 ms 軟體間隔盡力輪詢；遇到 TX 忙碌或 tick 餘裕不足時丟棄 query，不排隊。輪詢寫入預算最多為週期 10%，並不超過下一 tick 餘裕的一半。此快照僅供 telemetry，沒有回饋到 trajectory planner。既有狀態、實驗讀值和速度估計改用 0x35 回覆的原始 counts、sequence 與實際接收時間，避免同一 opcode 同時被同步讀取及訂閱器消費。
