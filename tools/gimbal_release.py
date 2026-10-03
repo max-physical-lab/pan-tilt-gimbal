@@ -41,7 +41,7 @@ APPROVED_CAMERA_STREAM_ENGINE_SHA256 = "fc82af9b31caf07a2b6fab984eb0fe890c828784
 CONTROL_RUNTIME_DEPLOYER = "deploy/deploy-gimbal-control-runtime-release.sh"
 APPROVED_CONTROL_RUNTIME_DEPLOYER_SHA256 = "54f0ef9e665c717163405b1039d454c9af60901badb80cb45a4ab10f93c52e10"
 CONTROL_RUNTIME_ENGINE = "tools/gimbal_control_runtime_deploy.py"
-APPROVED_CONTROL_RUNTIME_ENGINE_SHA256 = "4efcfb6ac923b652b3214f3dd976a63345b2668b8764d279785236b5ef03a168"
+APPROVED_CONTROL_RUNTIME_ENGINE_SHA256 = "405840c0e118897583ee33f20070a15bdae5b1f49ed95c03d196fd155b67d562"
 CONTROL_RUNTIME_ARTIFACTS = (
     "src/gimbalctl/__init__.py",
     "src/gimbalctl/axis_calibration.py",
@@ -77,6 +77,7 @@ CONTROL_RUNTIME_ARTIFACTS = (
     "src/gimbalctl/mutation_idempotency.py",
     "src/gimbalctl/release_identity.py",
     "tools/gimbal_control_api.py",
+    "tools/gimbal_camera_host.py",
 )
 CONTROL_RUNTIME_PREFLIGHT_CHECKS = frozenset(
     {
@@ -794,6 +795,7 @@ CONTROL_RUNTIME_PATHS = {
     "tools/gimbal_control_core.py",
     "tools/gimbal_control_start_guard.py",
     "tools/gimbal_control_api.py",
+    "tools/gimbal_camera_host.py",
     "deploy/pan-tilt-gimbal-control.service",
 }
 API_FACADE_PATHS = {

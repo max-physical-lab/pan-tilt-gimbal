@@ -28,9 +28,7 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable
-from urllib.error import URLError
 from urllib.parse import parse_qs, urlparse
-from urllib.request import urlopen
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
@@ -79,6 +77,7 @@ from gimbalctl.motion_runtime import (  # noqa: E402
 )
 from gimbalctl.operator_motion_path import start_operator_t_ref_path  # noqa: E402
 from gimbalctl.release_identity import runtime_release_identity  # noqa: E402
+import gimbal_camera_host  # noqa: E402
 
 
 AXES = {
@@ -135,6 +134,7 @@ CONTROL_RUNTIME_ARTIFACT_PATHS = (
     ROOT / "src" / "gimbalctl" / "motion_duration_study_runtime.py",
     ROOT / "src" / "gimbalctl" / "mutation_idempotency.py",
     ROOT / "src" / "gimbalctl" / "release_identity.py",
+    ROOT / "tools" / "gimbal_camera_host.py",
 )
 
 # Both installed SERVO42D axes are configured in SR_CLOSE, whose documented
@@ -226,11 +226,6 @@ API_SHUTDOWN_EXPLICIT_WAIT_BUDGET_SECONDS = (
 )
 OFFLINE_AXIS_PROBE_TIMEOUT = 0.1
 SYSTEM_HEALTH_REFRESH_INTERVAL = 5.0
-CAMERA_SERVICE = "pan-tilt-gimbal-camera.service"
-CAMERA_STREAM_PATH = "/cam/"
-CAMERA_READY_URL = "http://127.0.0.1:8889/cam/"
-CAMERA_READY_TIMEOUT = 12.0
-CAMERA_READY_POLL_INTERVAL = 0.25
 EVENT_HISTORY_LIMIT = 256
 EVENT_STATUS_LIMIT = 16
 EVENT_JOURNAL_PATH = ROOT / "var" / "gimbal-events.jsonl"
@@ -4912,150 +4907,16 @@ def _parse_t_ref_seconds(raw_value: object) -> float:
     return value
 
 
-def _camera_service_state() -> str:
-    try:
-        result = subprocess.run(
-            ["/usr/bin/systemctl", "is-active", CAMERA_SERVICE],
-            capture_output=True,
-            text=True,
-            timeout=2,
-            check=False,
-        )
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        return f"error: {exc}"
-    return (result.stdout or result.stderr).strip() or "inactive"
-
-
-class CameraStatusCache:
-    """Keep a bounded systemd probe off the high-frequency status request path."""
-
-    def __init__(self, *, refresh_interval: float = 1.0) -> None:
-        self._refresh_interval = refresh_interval
-        self._lock = threading.Lock()
-        self._refresh_lock = threading.Lock()
-        self._stop = threading.Event()
-        self._state = "checking"
-        self._updated_at: float | None = None
-        self._refreshing = False
-        self._thread: threading.Thread | None = None
-
-    def refresh(self) -> dict[str, Any]:
-        with self._refresh_lock:
-            with self._lock:
-                self._refreshing = True
-            try:
-                state = _camera_service_state()
-            except Exception as exc:  # keep status requests available on probe failures
-                state = f"error: {type(exc).__name__}: {exc}"
-            with self._lock:
-                self._state = state
-                self._updated_at = time.monotonic()
-                self._refreshing = False
-                return self._payload_locked()
-
-    def snapshot(self) -> dict[str, Any]:
-        now = time.monotonic()
-        with self._lock:
-            return self._payload_locked(now)
-
-    def start(self) -> None:
-        self.refresh()
-        if self._thread is not None and self._thread.is_alive():
-            return
-        self._stop.clear()
-        self._thread = threading.Thread(
-            target=self._refresh_loop,
-            name="gimbal-camera-status",
-            daemon=True,
-        )
-        self._thread.start()
-
-    def close(self) -> None:
-        self._stop.set()
-        if self._thread is not None:
-            self._thread.join(timeout=2.5)
-            self._thread = None
-
-    def _refresh_loop(self) -> None:
-        while not self._stop.wait(self._refresh_interval):
-            self.refresh()
-
-    def _payload_locked(self, now: float | None = None) -> dict[str, Any]:
-        current = time.monotonic() if now is None else now
-        age = (
-            None
-            if self._updated_at is None
-            else round(max(0.0, current - self._updated_at), 3)
-        )
-        return {
-            "enabled": self._state == "active",
-            "state": self._state,
-            "stream_path": CAMERA_STREAM_PATH,
-            "recording": False,
-            "status_age_seconds": age,
-            "status_refreshing": self._refreshing,
-        }
-
-
-_CAMERA_STATUS_CACHE = CameraStatusCache()
+CameraStatusCache = gimbal_camera_host.CameraStatusCache
+_CAMERA_STATUS_CACHE = gimbal_camera_host.CAMERA_STATUS_CACHE
 
 
 def camera_status() -> dict[str, Any]:
-    return _CAMERA_STATUS_CACHE.snapshot()
-
-
-def _camera_stream_ready() -> bool:
-    try:
-        with urlopen(CAMERA_READY_URL, timeout=1.0) as response:
-            response.read(32)
-            return 200 <= response.status < 400
-    except (OSError, URLError, TimeoutError):
-        return False
-
-
-def _wait_camera_stream_ready() -> None:
-    deadline = time.monotonic() + CAMERA_READY_TIMEOUT
-    while time.monotonic() < deadline:
-        if _camera_stream_ready():
-            return
-        time.sleep(CAMERA_READY_POLL_INTERVAL)
-    raise GpioError(
-        "camera service is active but MediaMTX /cam/ did not become ready "
-        f"within {CAMERA_READY_TIMEOUT:.0f}s"
-    )
+    return gimbal_camera_host.camera_status(status_cache=_CAMERA_STATUS_CACHE)
 
 
 def set_camera_power(enabled: bool) -> dict[str, Any]:
-    action = "start" if enabled else "stop"
-    try:
-        result = subprocess.run(
-            ["/usr/bin/sudo", "-n", "/usr/bin/systemctl", action, CAMERA_SERVICE],
-            capture_output=True,
-            text=True,
-            timeout=15,
-            check=False,
-        )
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        raise GpioError(f"camera service {action} failed: {exc}") from exc
-    if result.returncode != 0:
-        detail = (result.stderr or result.stdout).strip()
-        raise GpioError(f"camera service {action} failed: {detail or f'exit {result.returncode}'}")
-    if enabled:
-        try:
-            _wait_camera_stream_ready()
-        except GpioError:
-            subprocess.run(
-                ["/usr/bin/sudo", "-n", "/usr/bin/systemctl", "stop", CAMERA_SERVICE],
-                capture_output=True,
-                text=True,
-                timeout=5,
-                check=False,
-            )
-            raise
-    state = _CAMERA_STATUS_CACHE.refresh()
-    if state["enabled"] is not enabled:
-        raise GpioError(f"camera service did not reach the requested state: {state['state']}")
-    return {"status": "ok", "camera": state, "meaning": "live camera only; recording disabled"}
+    return gimbal_camera_host.set_camera_power(enabled, status_cache=_CAMERA_STATUS_CACHE)
 
 
 def _gpio_payload(state: GpioState) -> dict[str, Any]:

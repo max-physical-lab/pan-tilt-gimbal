@@ -31,6 +31,7 @@ from gimbalctl.control_rpc import (  # noqa: E402
 )
 from gimbalctl.release_identity import runtime_release_identity  # noqa: E402
 import gimbal_control_api as api  # noqa: E402
+import gimbal_camera_host  # noqa: E402
 
 
 @dataclass(frozen=True)
@@ -49,7 +50,7 @@ class GimbalFacade:
     def __init__(self, rpc_client: Any, runtime_identity: dict[str, Any], camera_controller=None) -> None:
         self.rpc_client = rpc_client
         self.runtime_identity = dict(runtime_identity)
-        self.camera_controller = camera_controller or api.set_camera_power
+        self.camera_controller = camera_controller or gimbal_camera_host.set_camera_power
 
     def _call(self, operation: str, payload: dict[str, Any], request_id: str) -> HttpReply:
         try:
@@ -139,7 +140,7 @@ class GimbalFacade:
             if response.status != HTTPStatus.OK:
                 return response
             gimbal = dict(response.body)
-            gimbal["camera"] = api.camera_status()
+            gimbal["camera"] = gimbal_camera_host.camera_status()
             gimbal["recording"] = {"enabled": False, "state": "錄影功能已移除"}
             return HttpReply(HTTPStatus.OK, {"status": "ok", "gimbal": gimbal})
         if path in {"/api/experiment/sine-matrix", "/api/experiment/sine-matrix/status"}:
@@ -326,7 +327,7 @@ class GimbalFacade:
                 return HttpReply(HTTPStatus.OK, self.camera_controller(enabled))
             else:
                 return HttpReply(HTTPStatus.NOT_FOUND, {"status": "error", "message": "not found"})
-        except (KeyError, TypeError, ValueError, api.GpioError) as error:
+        except (KeyError, TypeError, ValueError, gimbal_camera_host.GpioError) as error:
             return self._error(HTTPStatus.BAD_REQUEST, error)
         return self._call(operation, control_payload, request_id)
 
@@ -394,7 +395,7 @@ def main(argv: list[str] | None = None) -> int:
     runtime_identity = runtime_release_identity(
         Path(__file__),
         component="gimbal-api-facade",
-        artifact_paths=[Path(api.__file__), *package_files],
+        artifact_paths=[Path(api.__file__), Path(gimbal_camera_host.__file__), *package_files],
     )
     server = ThreadingHTTPServer((args.host, args.port), Handler)
     server.facade = GimbalFacade(UnixJsonRpcClient(args.socket), runtime_identity)  # type: ignore[attr-defined]
@@ -404,11 +405,13 @@ def main(argv: list[str] | None = None) -> int:
         flush=True,
     )
     try:
+        gimbal_camera_host.CAMERA_STATUS_CACHE.start()
         server.serve_forever()
     except KeyboardInterrupt:
         return 0
     finally:
         server.server_close()
+        gimbal_camera_host.CAMERA_STATUS_CACHE.close()
     return 0
 
 

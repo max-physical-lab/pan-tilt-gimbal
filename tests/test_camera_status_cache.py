@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import threading
 
-import gimbal_control_api as api
+import gimbal_camera_host as camera_host
 
 
 def test_camera_status_snapshot_uses_the_cached_service_state(monkeypatch) -> None:
@@ -13,8 +13,8 @@ def test_camera_status_snapshot_uses_the_cached_service_state(monkeypatch) -> No
         calls += 1
         return "inactive"
 
-    monkeypatch.setattr(api, "_camera_service_state", read_service_state)
-    cache = api.CameraStatusCache()
+    monkeypatch.setattr(camera_host, "_camera_service_state", read_service_state)
+    cache = camera_host.CameraStatusCache()
     cache.start()
     try:
         assert calls == 1
@@ -30,8 +30,8 @@ def test_camera_status_snapshot_uses_the_cached_service_state(monkeypatch) -> No
 
 
 def test_camera_status_snapshot_does_not_wait_for_a_slow_refresh(monkeypatch) -> None:
-    monkeypatch.setattr(api, "_camera_service_state", lambda: "inactive")
-    cache = api.CameraStatusCache()
+    monkeypatch.setattr(camera_host, "_camera_service_state", lambda: "inactive")
+    cache = camera_host.CameraStatusCache()
     cache.refresh()
 
     refresh_started = threading.Event()
@@ -42,7 +42,7 @@ def test_camera_status_snapshot_does_not_wait_for_a_slow_refresh(monkeypatch) ->
         allow_refresh_to_finish.wait(timeout=2.0)
         return "active"
 
-    monkeypatch.setattr(api, "_camera_service_state", slow_service_state)
+    monkeypatch.setattr(camera_host, "_camera_service_state", slow_service_state)
     worker = threading.Thread(target=cache.refresh)
     worker.start()
     snapshot_result: dict[str, object] = {}

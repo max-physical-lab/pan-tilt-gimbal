@@ -39,13 +39,17 @@ def _load_control_runtime_remote_helpers(*names: str) -> dict:
 
 
 def _local_control_api_import_closure() -> set[str]:
-    """Return API plus every transitively imported gimbalctl source module."""
+    """Return the API and every transitively imported project source module."""
     root = Path(__file__).parents[1]
     entrypoint = "tools/gimbal_control_api.py"
+    local_tool_modules = {"gimbal_camera_host": "tools/gimbal_camera_host.py"}
     pending = [entrypoint]
     visited: set[str] = set()
 
     def module_path(module_name: str) -> str | None:
+        if module_name in local_tool_modules:
+            relative = Path(local_tool_modules[module_name])
+            return relative.as_posix() if (root / relative).is_file() else None
         if module_name == "gimbalctl":
             relative = Path("src/gimbalctl/__init__.py")
         elif module_name.startswith("gimbalctl."):
@@ -71,7 +75,11 @@ def _local_control_api_import_closure() -> set[str]:
             imported_modules: set[str] = set()
             if isinstance(node, ast.Import):
                 imported_modules.update(
-                    alias.name for alias in node.names if alias.name == "gimbalctl" or alias.name.startswith("gimbalctl.")
+                    alias.name
+                    for alias in node.names
+                    if alias.name == "gimbalctl"
+                    or alias.name.startswith("gimbalctl.")
+                    or alias.name in local_tool_modules
                 )
             elif isinstance(node, ast.ImportFrom):
                 if node.level == 0:
@@ -180,7 +188,9 @@ def test_control_runtime_artifact_closure_covers_api_imports_and_runtime_identit
     assert required_imports <= release_artifacts
 
     package_artifacts = tuple(path for path in release.CONTROL_RUNTIME_ARTIFACTS if path.startswith("src/gimbalctl/"))
-    assert _control_api_identity_paths() == package_artifacts
+    assert set(_control_api_identity_paths()) == set(package_artifacts) | {
+        "tools/gimbal_camera_host.py",
+    }
     assert set(package_artifacts) <= release.CONTROL_RUNTIME_PATHS
     assert release.CONTROL_RUNTIME_ARTIFACTS == control_runtime_deploy.ARTIFACT_PATHS
 
@@ -532,6 +542,7 @@ def test_control_runtime_api_facade_and_local_panel_paths_have_explicit_owners()
     release.validate_component_map()
     assert release.component_for_path("tools/gimbal_control_core.py") == "gimbal-control-runtime"
     assert release.component_for_path("tools/gimbal_control_start_guard.py") == "gimbal-control-runtime"
+    assert release.component_for_path("tools/gimbal_camera_host.py") == "gimbal-control-runtime"
     assert release.component_for_path("src/gimbalctl/control_rpc.py") == "gimbal-control-runtime"
     assert release.component_for_path("tools/gimbal_control_api_facade.py") == "gimbal-api"
     assert release.component_for_path("deploy/pan-tilt-gimbal-api.service.d/90-control-facade.conf") == "gimbal-api"

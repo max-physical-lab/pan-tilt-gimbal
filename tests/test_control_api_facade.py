@@ -107,7 +107,11 @@ def test_status_route_keeps_public_shape_and_adds_camera_without_recording(monke
         "body": {"status": "ok", "axes": [], "motor_power": {"enabled": True}, "control_owner_instance_id": TEST_OWNER_ID},
         "runtime": {"process_instance_id": TEST_OWNER_ID},
     })
-    monkeypatch.setattr(facade_module.api, "camera_status", lambda: {"enabled": False, "state": "inactive"})
+    monkeypatch.setattr(
+        facade_module.gimbal_camera_host,
+        "camera_status",
+        lambda: {"enabled": False, "state": "inactive"},
+    )
     facade = facade_module.GimbalFacade(client, {"release_id": "api-release"})
 
     reply = facade.get("/api/status", {}, "status-req-001")
@@ -118,6 +122,49 @@ def test_status_route_keeps_public_shape_and_adds_camera_without_recording(monke
     assert reply.body["gimbal"]["control_owner_instance_id"] == TEST_OWNER_ID
     assert reply.body["gimbal"]["recording"] == {"enabled": False, "state": "錄影功能已移除"}
     assert client.calls == [("health.snapshot", {}, "status-req-001")]
+
+
+def test_facade_starts_and_closes_its_camera_status_cache(monkeypatch, capsys) -> None:
+    events: list[str] = []
+    identity_arguments: dict[str, object] = {}
+
+    class FakeCache:
+        def start(self) -> None:
+            events.append("camera_start")
+
+        def close(self) -> None:
+            events.append("camera_close")
+
+    class FakeServer:
+        def __init__(self, *_args, **_kwargs) -> None:
+            self.facade = None
+
+        def serve_forever(self) -> None:
+            events.append("serve")
+            raise KeyboardInterrupt
+
+        def server_close(self) -> None:
+            events.append("server_close")
+
+    def runtime_identity(main_file, *, component, artifact_paths):
+        identity_arguments.update(
+            main_file=main_file,
+            component=component,
+            artifact_paths=artifact_paths,
+        )
+        return {"release_id": "facade-test"}
+
+    monkeypatch.setattr(facade_module, "ThreadingHTTPServer", FakeServer)
+    monkeypatch.setattr(facade_module.gimbal_camera_host, "CAMERA_STATUS_CACHE", FakeCache())
+    monkeypatch.setattr(facade_module, "runtime_release_identity", runtime_identity)
+    monkeypatch.setattr(facade_module.sys, "argv", ["gimbal_control_api_facade", "--port", "0"])
+
+    assert facade_module.main() == 0
+
+    assert events == ["camera_start", "serve", "server_close", "camera_close"]
+    assert identity_arguments["component"] == "gimbal-api-facade"
+    assert Path(facade_module.gimbal_camera_host.__file__) in identity_arguments["artifact_paths"]
+    capsys.readouterr()
 
 
 def test_motor_speed_route_passes_exact_request_identity_once() -> None:
@@ -487,6 +534,23 @@ def test_camera_power_remains_local_and_never_crosses_can_socket() -> None:
     reply = facade.post("/api/camera/power", {"enabled": True}, "camera-req-1", None)
 
     assert reply.body == {"status": "ok", "camera": {"enabled": True}}
+    assert client.calls == []
+
+
+def test_camera_power_uses_host_adapter_by_default(monkeypatch) -> None:
+    client = FakeRpcClient()
+    calls: list[bool] = []
+    monkeypatch.setattr(
+        facade_module.gimbal_camera_host,
+        "set_camera_power",
+        lambda enabled: calls.append(enabled) or {"status": "ok", "camera": {"enabled": enabled}},
+    )
+    facade = facade_module.GimbalFacade(client, {})
+
+    reply = facade.post("/api/camera/power", {"enabled": True}, "camera-req-2", None)
+
+    assert reply.body == {"status": "ok", "camera": {"enabled": True}}
+    assert calls == [True]
     assert client.calls == []
 
 

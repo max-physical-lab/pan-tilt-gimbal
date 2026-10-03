@@ -60,6 +60,7 @@ ARTIFACT_PATHS = (
     "src/gimbalctl/mutation_idempotency.py",
     "src/gimbalctl/release_identity.py",
     "tools/gimbal_control_api.py",
+    "tools/gimbal_camera_host.py",
 )
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 COMMIT_RE = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
@@ -126,6 +127,7 @@ ARTIFACTS = (
     "src/gimbalctl/mutation_idempotency.py",
     "src/gimbalctl/release_identity.py",
     "tools/gimbal_control_api.py",
+    "tools/gimbal_camera_host.py",
 )
 DROPIN_MARKER = b"# Managed by the manifest-bound gimbal control-runtime release adapter.\n"
 FIREWALL_ARGS = ["-i", "tailscale0", "-p", "tcp", "-d", TAILNET_IP, "--dport", "8765", "-j", "DROP"]

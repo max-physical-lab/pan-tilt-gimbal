@@ -1,0 +1,482 @@
+#!/usr/bin/env python3
+"""Read-only Lyra runtime inventory used by the release status command."""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import socket
+import subprocess
+import time
+from typing import Any
+from urllib.request import Request, urlopen
+
+
+SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+COMMIT_RE = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
+COMPONENTS: dict[str, dict[str, Any]] = {
+    "tailnet-panel": {
+        "unit": "pan-tilt-gimbal-panel.service",
+        "current": "/opt/pan-tilt-gimbal-panel/current",
+        "record_root": "/var/lib/pan-tilt-gimbal-panel/releases",
+        "artifact_root": "/opt/pan-tilt-gimbal-panel/releases",
+        "artifacts": (
+            "tools/gimbal_panel.py", "web/gimbal_panel.html",
+            "web/gimbal_pose_controls.mjs", "web/gimbal_control_interlocks.mjs",
+            "src/gimbalctl/release_identity.py",
+            "src/gimbalctl/__init__.py", "tools/gimbal_tailnet_panel_deploy.py",
+            "deploy/pan-tilt-gimbal-panel.service",
+        ),
+        "health_url": "http://127.0.0.1:8787/api/diagnostics/local-release",
+        "health_kind": "panel",
+    },
+    "gimbal-control-runtime": {
+        "unit": "pan-tilt-gimbal-api.service",
+        "current": "/home/chenliangyu/pan-tilt-gimbal/current",
+        "manifest_root": "/var/lib/pan-tilt-gimbal-control/releases",
+        "artifact_root": "/home/chenliangyu/pan-tilt-gimbal/releases",
+        "artifacts": (
+            "src/gimbalctl/__init__.py",
+            "src/gimbalctl/axis_calibration.py",
+            "src/gimbalctl/can_owner_runtime.py",
+            "src/gimbalctl/can_rx_dispatcher.py",
+            "src/gimbalctl/can_tx_scheduler.py",
+            "src/gimbalctl/encoder_feedback.py",
+            "src/gimbalctl/encoder_velocity.py",
+            "src/gimbalctl/gimbal_can.py",
+            "src/gimbalctl/gimbal_sweep.py",
+            "src/gimbalctl/gimbal_sweep_runtime.py",
+            "src/gimbalctl/gpio.py",
+            "src/gimbalctl/motion.py",
+            "src/gimbalctl/axis_planner.py",
+            "src/gimbalctl/coordinated_planner.py",
+            "src/gimbalctl/axis_position_state.py",
+            "src/gimbalctl/motion_profiles.py",
+            "src/gimbalctl/motion_types.py",
+            "src/gimbalctl/motion_runtime.py",
+            "src/gimbalctl/motion_axis_profiles.py",
+            "src/gimbalctl/position_feedback.py",
+            "src/gimbalctl/position_coordinates.py",
+            "src/gimbalctl/motion_snapshot.py",
+            "src/gimbalctl/motion_trace.py",
+            "src/gimbalctl/coordinated_retarget.py",
+            "src/gimbalctl/operator_motion_path.py",
+            "src/gimbalctl/pointing_geometry.py",
+            "src/gimbalctl/trajectory_polynomial.py",
+            "src/gimbalctl/motion_speed_ladder_runtime.py",
+            "src/gimbalctl/motion_duration_study_runtime.py",
+            "src/gimbalctl/mutation_idempotency.py",
+            "src/gimbalctl/release_identity.py",
+            "tools/gimbal_control_api.py",
+            "tools/gimbal_camera_host.py",
+        ),
+        "health_url": "http://100.99.30.38:8765/api/status",
+        "health_kind": "api",
+    },
+    "imu-observer": {
+        "unit": "pan-tilt-gimbal-imu-observer.service",
+        "current": "/opt/pan-tilt-gimbal-imu-observer/current",
+        "manifest_root": "/opt/pan-tilt-gimbal-imu-observer/releases",
+        "artifact_root": "/opt/pan-tilt-gimbal-imu-observer/releases",
+        "artifacts": (
+            "src/gimbalctl/__init__.py", "src/gimbalctl/axis_calibration.py",
+            "src/gimbalctl/imu.py", "src/gimbalctl/imu_stream.py",
+            "src/gimbalctl/release_identity.py", "tools/gimbal_imu_observer.py",
+            "tools/gimbal_imu_observer_deploy.py",
+            "deploy/pan-tilt-gimbal-imu-observer-release.conf",
+        ),
+        "status_file": "/run/pan-tilt-gimbal-imu-observer/status.json",
+        "health_kind": "imu",
+    },
+    "camera-stream": {
+        "unit": "pan-tilt-gimbal-camera.service",
+        "record_file": "/var/lib/pan-tilt-gimbal-camera-stream/current-release.json",
+        "artifact_paths": {
+            "deploy/pan-tilt-gimbal-camera.service": "/etc/systemd/system/pan-tilt-gimbal-camera.service",
+            "deploy/pan-tilt-gimbal-camera-mediamtx.yml": "/etc/pan-tilt-gimbal/mediamtx-camera.yml",
+            "tools/gimbal_camera_stream_supervisor.py": "/usr/local/libexec/pan-tilt-gimbal-camera-stream-supervisor.py",
+        },
+        "artifacts": (
+            "deploy/pan-tilt-gimbal-camera.service",
+            "deploy/pan-tilt-gimbal-camera-mediamtx.yml",
+            "tools/gimbal_camera_stream_supervisor.py",
+        ),
+        "health_kind": "camera",
+    },
+}
+
+
+def _canonical(value: Any) -> bytes:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+
+
+def _digest_record(record: dict[str, Any], field: str) -> bool:
+    supplied = record.get(field)
+    if not isinstance(supplied, str) or not SHA256_RE.fullmatch(supplied):
+        return False
+    unsigned = {key: item for key, item in record.items() if key != field}
+    return hashlib.sha256(_canonical(unsigned)).hexdigest() == supplied
+
+
+def _read_protected_json(path: Path) -> tuple[dict[str, Any] | None, str | None]:
+    try:
+        info = path.lstat()
+        if not path.is_file() or path.is_symlink() or info.st_uid != 0 or info.st_nlink != 1 or info.st_mode & 0o022:
+            return None, "record ownership or permissions are unsafe"
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None, "release record is absent"
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
+        return None, f"release record cannot be read: {type(error).__name__}"
+    return (value, None) if isinstance(value, dict) else (None, "release record is not an object")
+
+
+def _run(args: list[str], timeout: float = 4.0) -> tuple[int, str]:
+    try:
+        result = subprocess.run(args, capture_output=True, timeout=timeout, check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        return 127, ""
+    return result.returncode, result.stdout.decode("utf-8", "replace").strip()
+
+
+def _unit(unit: str) -> dict[str, str]:
+    keys = ("LoadState", "ActiveState", "SubState", "MainPID", "UnitFileState", "ExecStart", "ActiveEnterTimestamp")
+    code, output = _run(["systemctl", "show", unit, *(arg for key in keys for arg in ("-p", key)), "--no-pager"])
+    values = dict(line.split("=", 1) for line in output.splitlines() if "=" in line) if code == 0 else {}
+    return {key: values.get(key, "unknown") for key in keys}
+
+
+def _process(pid_text: str) -> dict[str, Any]:
+    if not pid_text.isdecimal() or pid_text == "0":
+        return {"pid": None, "started_at": None, "exe": None, "cmdline": [], "release_id": None, "artifact_manifest": None}
+    pid = int(pid_text)
+    base = Path("/proc") / str(pid)
+    try:
+        fields = (base / "stat").read_text(encoding="ascii").rsplit(")", 1)[1].split()
+        start_ticks = int(fields[19])
+        uptime = float(Path("/proc/uptime").read_text(encoding="ascii").split()[0])
+        started = datetime.fromtimestamp(time.time() - uptime + start_ticks / os.sysconf("SC_CLK_TCK"), timezone.utc)
+        cmdline = [item.decode("utf-8", "replace") for item in (base / "cmdline").read_bytes().split(b"\0") if item]
+        environment = {}
+        for item in (base / "environ").read_bytes().split(b"\0"):
+            name, sep, value = item.partition(b"=")
+            if sep and name in {b"GIMBAL_RELEASE_ID", b"GIMBAL_RELEASE_ARTIFACTS_FILE"}:
+                environment[name.decode()] = value.decode("utf-8", "replace")
+        try:
+            exe = os.readlink(base / "exe")
+        except OSError:
+            exe = None
+        return {
+            "pid": pid,
+            "started_at": started.isoformat(timespec="seconds").replace("+00:00", "Z"),
+            "exe": exe,
+            "cmdline": cmdline,
+            "release_id": environment.get("GIMBAL_RELEASE_ID"),
+            "artifact_manifest": environment.get("GIMBAL_RELEASE_ARTIFACTS_FILE"),
+        }
+    except (OSError, IndexError, ValueError, ZeroDivisionError):
+        return {"pid": pid, "started_at": None, "exe": None, "cmdline": [], "release_id": None, "artifact_manifest": None}
+
+
+def _http_json(url: str) -> dict[str, Any]:
+    try:
+        request = Request(url, headers={"Cache-Control": "no-cache", "Connection": "close"})
+        with urlopen(request, timeout=2.0) as response:
+            body = json.load(response)
+        return body if isinstance(body, dict) else {}
+    except Exception:
+        return {}
+
+
+def _release_id(component: str, source_commit: str, hashes: dict[str, str]) -> str | None:
+    paths = COMPONENTS[component]["artifacts"]
+    if not COMMIT_RE.fullmatch(source_commit) or set(hashes) != set(paths):
+        return None
+    digest = hashlib.sha256()
+    digest.update(f"source_commit={source_commit}\n".encode())
+    for path in paths:
+        value = hashes[path]
+        if not SHA256_RE.fullmatch(value):
+            return None
+        digest.update(f"{path}={value}\n".encode())
+    return digest.hexdigest()
+
+
+def _artifact_hashes(record: dict[str, Any], component: str, current_target: Path | None) -> dict[str, str]:
+    direct = record.get("artifact_hashes")
+    if isinstance(direct, dict):
+        return {str(path): str(digest) for path, digest in direct.items() if isinstance(path, str) and isinstance(digest, str)}
+    values = record.get("artifacts")
+    if not isinstance(values, dict):
+        return {}
+    output: dict[str, str] = {}
+    for raw_path, digest in values.items():
+        if not isinstance(raw_path, str) or not isinstance(digest, str):
+            continue
+        if current_target is not None:
+            try:
+                relative = Path(raw_path).relative_to(current_target).as_posix()
+                if relative in COMPONENTS[component]["artifacts"]:
+                    output[relative] = digest
+                    continue
+            except ValueError:
+                pass
+        for relative, absolute in COMPONENTS[component].get("artifact_paths", {}).items():
+            if raw_path == absolute:
+                output[relative] = digest
+                break
+    return output
+
+
+def _read_manifest(component: str, current_target: Path | None, process: dict[str, Any]) -> tuple[dict[str, Any] | None, str | None]:
+    path_text = process.get("artifact_manifest")
+    if isinstance(path_text, str):
+        path = Path(path_text)
+    elif current_target is not None:
+        path = current_target / "runtime-artifacts.json"
+    else:
+        path = None
+    if path is None:
+        return None, "runtime artifact manifest path is unavailable"
+    record, error = _read_protected_json(path)
+    if record is None:
+        return None, error
+    if record.get("component") != component or not isinstance(record.get("release_id"), str):
+        return None, "runtime artifact manifest component or release id does not match"
+    if record.get("manifest_sha256") is not None and not _digest_record(record, "manifest_sha256"):
+        return None, "runtime artifact manifest digest is invalid"
+    return record, None
+
+
+def _read_deployment_record(component: str, release_id: str | None) -> tuple[dict[str, Any] | None, str | None]:
+    config = COMPONENTS[component]
+    if component == "tailnet-panel" and release_id:
+        return _read_protected_json(Path(config["record_root"]) / f"{release_id}.json")
+    if component == "camera-stream":
+        return _read_protected_json(Path(config["record_file"]))
+    return None, "legacy deployment record not persisted for this component"
+
+
+def _camera_backup_record(installed_hashes: dict[str, str]) -> tuple[dict[str, Any] | None, str | None]:
+    backup_root = Path("/var/backups/pan-tilt-gimbal-camera-stream")
+    config = COMPONENTS["camera-stream"]
+    matches: dict[str, dict[str, Any]] = {}
+    try:
+        directories = tuple(backup_root.iterdir())
+    except OSError:
+        return None, "camera deployment history is unavailable"
+    for directory in directories:
+        if directory.is_symlink() or not directory.is_dir():
+            continue
+        record, _error = _read_protected_json(directory / "state.json")
+        if not record or not _digest_record(record, "record_sha256"):
+            continue
+        hashes = record.get("artifact_hashes")
+        if not isinstance(hashes, dict):
+            hashes = {}
+            deployed = record.get("deployed_hashes")
+            if isinstance(deployed, dict):
+                for relative, absolute in config["artifact_paths"].items():
+                    if absolute in deployed:
+                        hashes[relative] = deployed[absolute]
+        if hashes == installed_hashes and isinstance(record.get("release_id"), str):
+            record["artifact_hashes"] = hashes
+            matches[record["release_id"]] = record
+    if len(matches) == 1:
+        return next(iter(matches.values())), None
+    if len(matches) > 1:
+        return None, "multiple sealed camera releases match the installed file set"
+    return None, "no sealed camera release matches all installed artifact hashes"
+
+
+def _health(component: str, unit: dict[str, str]) -> dict[str, Any]:
+    if unit["ActiveState"] != "active":
+        return {"healthy": None, "status": "not-running"}
+    kind = COMPONENTS[component]["health_kind"]
+    if kind == "panel":
+        identity = _http_json(COMPONENTS[component]["health_url"])
+        page_ok = _http_json("http://127.0.0.1:8787/api/status").get("status") == "ok"
+        healthy = identity.get("status") == "ok" and page_ok
+        return {"healthy": healthy, "status": "ok" if healthy else "failed"}
+    if kind == "api":
+        api = _http_json(COMPONENTS[component]["health_url"])
+        healthy = api.get("status") == "ok"
+        return {"healthy": healthy, "status": api.get("status", "unreachable")}
+    if kind == "imu":
+        try:
+            status = json.loads(Path(COMPONENTS[component]["status_file"]).read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            status = {}
+        state = status.get("state")
+        fresh = status.get("fresh") is True
+        healthy = state == "sampling_52hz" and fresh
+        return {"healthy": healthy, "status": state or "unavailable", "fresh": fresh}
+    if kind == "camera":
+        try:
+            request = Request("http://127.0.0.1:8889/cam/", headers={"Connection": "close"})
+            with urlopen(request, timeout=1.0) as response:
+                healthy = 200 <= response.status < 400
+        except Exception:
+            healthy = False
+        return {"healthy": healthy, "status": "ok" if healthy else "failed"}
+    return {"healthy": None, "status": "unknown"}
+
+
+def _component_status(component: str) -> dict[str, Any]:
+    config = COMPONENTS[component]
+    unit = _unit(config["unit"])
+    process = _process(unit["MainPID"])
+    current_target = None
+    active_id = None
+    current = Path(config["current"]) if config.get("current") else None
+    if current is not None:
+        try:
+            resolved = current.resolve(strict=True)
+            root_matches = resolved.parent == Path(config["artifact_root"]).resolve()
+            if root_matches and re.fullmatch(r"[0-9a-f]{64}", resolved.name):
+                current_target, active_id = resolved, resolved.name
+            elif (
+                component == "gimbal-control-runtime"
+                and root_matches
+                and process.get("release_id")
+                and resolved.name == f"control-runtime-{process['release_id'][:12]}"
+            ):
+                current_target, active_id = resolved, process["release_id"]
+        except OSError:
+            pass
+    runtime_manifest, manifest_error = _read_manifest(component, current_target, process) if component != "camera-stream" else (None, None)
+    record, record_error = _read_deployment_record(component, active_id or process.get("release_id"))
+    metadata = record or runtime_manifest or {}
+    release_id = metadata.get("release_id") if isinstance(metadata.get("release_id"), str) else active_id
+    source_commit = metadata.get("source_commit") if isinstance(metadata.get("source_commit"), str) else None
+    hashes = _artifact_hashes(metadata, component, current_target)
+    if component == "camera-stream" and not hashes:
+        for relative, path in config["artifact_paths"].items():
+            try:
+                hashes[relative] = hashlib.sha256(Path(path).read_bytes()).hexdigest()
+            except OSError:
+                pass
+    if component == "camera-stream" and record is None and hashes:
+        record, record_error = _camera_backup_record(hashes)
+        if record is not None:
+            metadata = record
+            release_id = record.get("release_id") if isinstance(record.get("release_id"), str) else release_id
+            source_commit = record.get("source_commit") if isinstance(record.get("source_commit"), str) else None
+            hashes = _artifact_hashes(record, component, current_target)
+    seal_ok = False
+    reason = None if record is not None or runtime_manifest is not None else record_error or manifest_error
+    if record is not None and "record_sha256" in record:
+        seal_ok = _digest_record(record, "record_sha256")
+    elif record is not None and "receipt_sha256" in record:
+        seal_ok = _digest_record(record, "receipt_sha256")
+    elif record is not None and "backup_sha256" in record:
+        seal_ok = _digest_record(record, "backup_sha256")
+    elif runtime_manifest is not None and "manifest_sha256" in runtime_manifest:
+        seal_ok = _digest_record(runtime_manifest, "manifest_sha256")
+    elif runtime_manifest is not None and source_commit is None:
+        # Legacy root-owned runtime manifests had no digest; their release id and
+        # loaded process identity are independently checked below.
+        seal_ok = True
+    source_proven = bool(
+        isinstance(source_commit, str)
+        and COMMIT_RE.fullmatch(source_commit)
+        and release_id
+        and seal_ok
+        and hashes
+        and (active_id is None or active_id == release_id)
+    )
+    if not source_proven and source_commit:
+        reason = reason or "release record seal is invalid"
+    if not source_commit and release_id:
+        reason = reason or "source commit missing; try deterministic local Git history matching"
+    process_identity: dict[str, Any] | None = None
+    if component == "tailnet-panel":
+        response = _http_json(config["health_url"])
+        process_identity = response.get("release") if isinstance(response.get("release"), dict) else None
+    elif component == "gimbal-control-runtime":
+        response = _http_json(config["health_url"])
+        gimbal = response.get("gimbal") if isinstance(response.get("gimbal"), dict) else {}
+        process_identity = gimbal.get("runtime_release") if isinstance(gimbal.get("runtime_release"), dict) else None
+    elif component == "imu-observer":
+        try:
+            status = json.loads(Path(config["status_file"]).read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            status = {}
+        process_identity = status.get("runtime_release") if isinstance(status.get("runtime_release"), dict) else None
+    process_release = process.get("release_id") or (process_identity or {}).get("release_id")
+    raw_loaded = (process_identity or {}).get("artifacts", {})
+    loaded = raw_loaded if isinstance(raw_loaded, dict) else {}
+    normalized: dict[str, str] = {}
+    for path, digest in loaded.items():
+        for relative in config["artifacts"]:
+            if path == relative or path.endswith("/" + relative):
+                normalized[relative] = digest
+    runtime_hashes_match = bool(hashes) and all(
+        normalized.get(path) == digest
+        for path, digest in hashes.items()
+        if path != "deploy/pan-tilt-gimbal-panel.service"
+    )
+    files_match = bool(hashes)
+    for relative, digest in hashes.items():
+        if component == "camera-stream":
+            file_path = Path(config["artifact_paths"].get(relative, ""))
+        elif current_target is not None:
+            file_path = current_target / relative
+        else:
+            files_match = False
+            break
+        try:
+            files_match = files_match and hashlib.sha256(file_path.read_bytes()).hexdigest() == digest
+        except OSError:
+            files_match = False
+    running = unit["ActiveState"] == "active" and process["pid"] is not None
+    consistency = {
+        "active_release_matches_process": not running or active_id == process_release,
+        "process_identity_matches_release": not running or (release_id is not None and process_release == release_id),
+        "record_matches_active_release": not running or (release_id is not None and active_id == release_id),
+        "release_files_match_record": files_match,
+        "loaded_artifacts_match_record": runtime_hashes_match if running and component != "camera-stream" else None,
+    }
+    consistent = all(value is True for value in consistency.values() if value is not None)
+    return {
+        "component": component,
+        "unit": config["unit"],
+        "service": unit,
+        "active_release_id": active_id,
+        "process": process,
+        "process_release_id": process_release,
+        "release_id": release_id,
+        "source_commit": source_commit if source_proven else None,
+        "source_proof": "sealed-release-record" if source_proven else "unproven",
+        "source_reason": None if source_proven else reason or "no complete release identity proof",
+        "adapter_version": metadata.get("adapter_version"),
+        "published_at_utc": metadata.get("published_at_utc", metadata.get("created_at_utc")),
+        "artifact_hashes": hashes,
+        "loaded_artifact_hashes": normalized,
+        "consistency": consistency,
+        "consistent": consistent,
+        "health": _health(component, unit),
+    }
+
+
+def snapshot() -> dict[str, Any]:
+    if socket.gethostname().split(".")[0].casefold() != "lyra":
+        raise RuntimeError("status query did not execute on Lyra")
+    return {
+        "schema": "pan-tilt-gimbal.runtime-status.v1",
+        "observed_at_utc": datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
+        "host": socket.gethostname(),
+        "components": [_component_status(name) for name in COMPONENTS],
+    }
+
+
+if __name__ == "__main__":
+    try:
+        print(json.dumps(snapshot(), sort_keys=True, separators=(",", ":")))
+    except Exception as error:
+        print(json.dumps({"status": "error", "error": f"{type(error).__name__}: {error}"}, sort_keys=True))
+        raise SystemExit(1)
