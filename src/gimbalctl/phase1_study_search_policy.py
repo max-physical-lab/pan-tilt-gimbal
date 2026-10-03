@@ -6,6 +6,8 @@ from dataclasses import dataclass
 from enum import StrEnum
 import math
 
+from .phase1_study_motion_acceptance import MotionAcceptanceResult, MotionAcceptanceStatus
+
 
 T_REF_INITIAL_MULTIPLIER = 2.0
 T_REF_CANDIDATE_MULTIPLIER = 0.8
@@ -48,6 +50,38 @@ class RefinementStopReason(StrEnum):
     BRACKET_CLOSED = "bracket_within_tolerance"
 
 
+class TRefCandidateFailure(StrEnum):
+    """Non-motion outcome classes that cannot form a refinement bracket."""
+
+    UPDATE_RATE_NOT_QUALIFIED = "update_rate_not_qualified"
+    TIMING_FAILURE = "timing_failure"
+    INSUFFICIENT_FEEDBACK = "insufficient_feedback"
+    INSUFFICIENT_DATA = "insufficient_data"
+    BLOCKED_BY_SAMPLE_RESOLUTION = "blocked_by_sample_resolution"
+    INSUFFICIENT_COMMAND_SAMPLES = "insufficient_command_samples"
+    F5_WRITE_FAULT = "f5_write_fault"
+
+
+@dataclass(frozen=True, slots=True)
+class TRefCandidateResult:
+    t_ref_seconds: float
+    motion_acceptance: MotionAcceptanceResult | None = None
+    non_motion_failure: TRefCandidateFailure | None = None
+
+    def __post_init__(self) -> None:
+        _positive_finite("t_ref_seconds", self.t_ref_seconds)
+        if (self.motion_acceptance is None) == (self.non_motion_failure is None):
+            raise ValueError("provide exactly one motion result or non-motion failure category")
+        if self.motion_acceptance is not None and not isinstance(
+            self.motion_acceptance, MotionAcceptanceResult
+        ):
+            raise ValueError("motion_acceptance must be a MotionAcceptanceResult")
+        if self.non_motion_failure is not None and not isinstance(
+            self.non_motion_failure, TRefCandidateFailure
+        ):
+            raise ValueError("non_motion_failure must be a TRefCandidateFailure")
+
+
 @dataclass(frozen=True, slots=True)
 class RefinementDecision:
     next_t_ref_seconds: float | None
@@ -56,18 +90,25 @@ class RefinementDecision:
 
 def binary_refinement_candidate(
     *,
-    passing_t_ref_seconds: float,
-    failing_t_ref_seconds: float,
+    passing_candidate: TRefCandidateResult,
+    failing_candidate: TRefCandidateResult,
     refinements_used: int,
 ) -> RefinementDecision:
     """Bisect one real-motion-failure bracket, subject to the frozen limits.
 
-    ``passing_t_ref_seconds`` must be larger than the observed failing value.
-    The function does not create a bracket from data-quality or timing failures.
+    Only an accepted result bracketed above a real motion-acceptance failure is
+    eligible. Timing, evidence, feedback, and sample-resolution outcomes cannot
+    act as a failing endpoint.
     """
 
-    passing = _positive_finite("passing_t_ref_seconds", passing_t_ref_seconds)
-    failing = _positive_finite("failing_t_ref_seconds", failing_t_ref_seconds)
+    passing_result = passing_candidate.motion_acceptance
+    if passing_result is None or passing_result.status is not MotionAcceptanceStatus.PASSED:
+        raise ValueError("passing candidate requires passed motion-accepted evidence")
+    failing_result = failing_candidate.motion_acceptance
+    if failing_result is None or not failing_result.refinement_eligible:
+        raise ValueError("failing candidate must have an eligible real motion-acceptance failure")
+    passing = passing_candidate.t_ref_seconds
+    failing = failing_candidate.t_ref_seconds
     if failing >= passing:
         raise ValueError("failing T_ref must be below the passing T_ref")
     if (

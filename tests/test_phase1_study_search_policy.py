@@ -7,12 +7,35 @@ import pytest
 from gimbalctl.phase1_study_search_policy import (
     RefinementStopReason,
     SampleResolutionStatus,
+    TRefCandidateFailure,
+    TRefCandidateResult,
     assess_sample_resolution,
     binary_refinement_candidate,
     descending_t_ref_candidates,
     t_ref_sample_floor_seconds,
     t_ref_start_seconds,
 )
+from gimbalctl.phase1_study_motion_acceptance import (
+    MotionAcceptanceResult,
+    MotionOperationalFailure,
+    MotionQualityFailure,
+)
+
+
+def _accepted_candidate(t_ref_seconds: float) -> TRefCandidateResult:
+    return TRefCandidateResult(
+        t_ref_seconds,
+        motion_acceptance=MotionAcceptanceResult((), (), (), ()),
+    )
+
+
+def _motion_failed_candidate(t_ref_seconds: float) -> TRefCandidateResult:
+    return TRefCandidateResult(
+        t_ref_seconds,
+        motion_acceptance=MotionAcceptanceResult(
+            (MotionQualityFailure.TRACKING_ERROR,), (), (), ()
+        ),
+    )
 
 
 def test_t_ref_start_uses_planner_minimum_only_as_scale_input() -> None:
@@ -46,8 +69,8 @@ def test_refinement_respects_bisection_tolerance_and_limit(
     reason: RefinementStopReason,
 ) -> None:
     result = binary_refinement_candidate(
-        passing_t_ref_seconds=passing,
-        failing_t_ref_seconds=failing,
+        passing_candidate=_accepted_candidate(passing),
+        failing_candidate=_motion_failed_candidate(failing),
         refinements_used=used,
     )
 
@@ -55,11 +78,64 @@ def test_refinement_respects_bisection_tolerance_and_limit(
     assert result.stop_reason is reason
 
 
-def test_refinement_requires_real_failure_below_a_pass() -> None:
+def test_refinement_requires_a_pass_above_a_real_motion_failure() -> None:
     with pytest.raises(ValueError, match="below the passing"):
         binary_refinement_candidate(
-            passing_t_ref_seconds=8.0,
-            failing_t_ref_seconds=8.0,
+            passing_candidate=_accepted_candidate(8.0),
+            failing_candidate=_motion_failed_candidate(8.0),
+            refinements_used=0,
+        )
+
+
+@pytest.mark.parametrize(
+    "non_motion_failure",
+    [
+        TRefCandidateFailure.UPDATE_RATE_NOT_QUALIFIED,
+        TRefCandidateFailure.TIMING_FAILURE,
+        TRefCandidateFailure.INSUFFICIENT_FEEDBACK,
+        TRefCandidateFailure.INSUFFICIENT_DATA,
+        TRefCandidateFailure.BLOCKED_BY_SAMPLE_RESOLUTION,
+        TRefCandidateFailure.INSUFFICIENT_COMMAND_SAMPLES,
+        TRefCandidateFailure.F5_WRITE_FAULT,
+    ],
+)
+def test_refinement_rejects_non_motion_failure_as_lower_bracket(
+    non_motion_failure: TRefCandidateFailure,
+) -> None:
+    with pytest.raises(ValueError, match="real motion-acceptance failure"):
+        binary_refinement_candidate(
+            passing_candidate=_accepted_candidate(10.0),
+            failing_candidate=TRefCandidateResult(8.0, non_motion_failure=non_motion_failure),
+            refinements_used=0,
+        )
+
+
+def test_refinement_rejects_nonpassing_upper_bracket() -> None:
+    with pytest.raises(ValueError, match="passed motion-accepted evidence"):
+        binary_refinement_candidate(
+            passing_candidate=TRefCandidateResult(
+                10.0, non_motion_failure=TRefCandidateFailure.INSUFFICIENT_DATA
+            ),
+            failing_candidate=_motion_failed_candidate(8.0),
+            refinements_used=0,
+        )
+
+
+def test_f5_transport_fault_disqualifies_mixed_motion_failure_bracket() -> None:
+    mixed_failure = TRefCandidateResult(
+        8.0,
+        motion_acceptance=MotionAcceptanceResult(
+            (MotionQualityFailure.TRACKING_ERROR,),
+            (MotionOperationalFailure.F5_WRITE_ERRORS,),
+            (),
+            (),
+        ),
+    )
+
+    with pytest.raises(ValueError, match="eligible real motion-acceptance failure"):
+        binary_refinement_candidate(
+            passing_candidate=_accepted_candidate(10.0),
+            failing_candidate=mixed_failure,
             refinements_used=0,
         )
 

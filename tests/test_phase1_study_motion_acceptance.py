@@ -2,109 +2,15 @@ from __future__ import annotations
 
 import pytest
 
-from gimbalctl.phase1_study_acceptance import (
+from gimbalctl.phase1_study_motion_acceptance import (
     EndpointAxisEvidence,
     EndpointSample,
     MotionAcceptanceEvidence,
     MotionAcceptanceStatus,
-    RateQualificationEvidence,
+    MotionOperationalFailure,
+    MotionQualityFailure,
     assess_motion_acceptance,
-    assess_rate_qualification,
 )
-
-
-@pytest.mark.parametrize("target_rate_hz", [100, 200, 500])
-def test_rate_qualification_accepts_all_inclusive_thresholds(target_rate_hz: int) -> None:
-    result = assess_rate_qualification(
-        RateQualificationEvidence(
-            target_rate_hz=target_rate_hz,
-            moving_f5_average_rate_hz=target_rate_hz * 0.9,
-            write_interval_p95_seconds=1.5 / target_rate_hz,
-            late_interval_ratio=0.01,
-            encoder_rate_hz=target_rate_hz * 0.8,
-            encoder_sample_age_p95_seconds=2.0 / target_rate_hz,
-            maximum_encoder_gap_seconds=3.0 / target_rate_hz,
-        )
-    )
-
-    assert result.qualified
-    assert result.timing_verdict == "qualified"
-    assert result.feedback_verdict == "qualified"
-
-
-def test_rate_qualification_rejects_a_rate_outside_the_frozen_ladder() -> None:
-    with pytest.raises(ValueError, match="frozen qualification rates"):
-        RateQualificationEvidence(300, 300, 0.003, 0.0, 300, 0.003, 0.003)
-
-
-def test_rate_qualification_separates_timing_failures_from_missing_encoder_data() -> None:
-    result = assess_rate_qualification(
-        RateQualificationEvidence(
-            target_rate_hz=200,
-            moving_f5_average_rate_hz=179.9,
-            write_interval_p95_seconds=0.0075,
-            late_interval_ratio=0.0,
-            encoder_rate_hz=None,
-            encoder_sample_age_p95_seconds=None,
-            maximum_encoder_gap_seconds=None,
-        )
-    )
-
-    assert not result.qualified
-    assert result.timing_verdict == "failed"
-    assert result.timing_failed == ("moving_f5_average_rate_hz",)
-    assert result.feedback_verdict == "insufficient_feedback"
-    assert result.feedback_missing == (
-        "encoder_rate_hz",
-        "encoder_sample_age_p95_seconds",
-        "maximum_encoder_gap_seconds",
-    )
-
-
-def test_rate_qualification_does_not_turn_missing_command_metrics_into_failure() -> None:
-    result = assess_rate_qualification(
-        RateQualificationEvidence(
-            target_rate_hz=500,
-            moving_f5_average_rate_hz=None,
-            write_interval_p95_seconds=None,
-            late_interval_ratio=None,
-            encoder_rate_hz=400,
-            encoder_sample_age_p95_seconds=0.004,
-            maximum_encoder_gap_seconds=0.006,
-        )
-    )
-
-    assert result.timing_verdict == "insufficient_data"
-    assert result.timing_failed == ()
-    assert result.feedback_verdict == "qualified"
-
-
-@pytest.mark.parametrize(
-    ("field", "value"),
-    [
-        ("moving_f5_average_rate_hz", 89.9),
-        ("write_interval_p95_seconds", 0.01501),
-        ("late_interval_ratio", 0.01001),
-        ("encoder_rate_hz", 79.9),
-        ("encoder_sample_age_p95_seconds", 0.02001),
-        ("maximum_encoder_gap_seconds", 0.03001),
-    ],
-)
-def test_rate_qualification_fails_each_measured_limit(field: str, value: float) -> None:
-    values = {
-        "target_rate_hz": 100,
-        "moving_f5_average_rate_hz": 90.0,
-        "write_interval_p95_seconds": 0.015,
-        "late_interval_ratio": 0.01,
-        "encoder_rate_hz": 80.0,
-        "encoder_sample_age_p95_seconds": 0.02,
-        "maximum_encoder_gap_seconds": 0.03,
-    }
-    values[field] = value
-
-    result = assess_rate_qualification(RateQualificationEvidence(**values))
-
-    assert field in result.timing_failed + result.feedback_failed
 
 
 def _settled_samples(*, error: float = 0.35, speed: float = 0.25) -> tuple[EndpointSample, ...]:
@@ -221,29 +127,57 @@ def test_incomplete_endpoint_feedback_is_not_a_motor_failure(
 @pytest.mark.parametrize(
     ("evidence", "failure"),
     [
-        (MotionAcceptanceEvidence(False, 0, (_axis(),)), "runtime_not_settled"),
-        (MotionAcceptanceEvidence(True, 1, (_axis(),)), "f5_write_errors"),
+        (MotionAcceptanceEvidence(False, 0, (_axis(),)), MotionQualityFailure.RUNTIME_NOT_SETTLED),
         (
             MotionAcceptanceEvidence(True, 0, (_axis(offset=2.0, tracking=0.351),)),
-            "axis[0].tracking_error",
+            MotionQualityFailure.TRACKING_ERROR,
         ),
         (
             MotionAcceptanceEvidence(True, 0, (_axis(samples=_settled_samples(error=0.351)),)),
-            "axis[0].endpoint_error",
+            MotionQualityFailure.ENDPOINT_ERROR,
         ),
         (
             MotionAcceptanceEvidence(True, 0, (_axis(samples=_settled_samples(speed=0.251)),)),
-            "axis[0].endpoint_speed",
+            MotionQualityFailure.ENDPOINT_SPEED,
         ),
     ],
 )
 def test_observed_motion_contract_violations_are_motion_failures(
-    evidence: MotionAcceptanceEvidence, failure: str
+    evidence: MotionAcceptanceEvidence, failure: MotionQualityFailure
 ) -> None:
     result = assess_motion_acceptance(evidence)
 
     assert result.status is MotionAcceptanceStatus.FAILED
-    assert failure in result.motion_failures
+    assert len(result.motion_failures) == 1
+    assert result.motion_failures[0] is failure
+    assert result.refinement_eligible
+
+
+def test_f5_write_error_is_an_operational_failure_not_a_refinement_bracket() -> None:
+    result = assess_motion_acceptance(MotionAcceptanceEvidence(True, 1, (_axis(),)))
+
+    assert result.status is MotionAcceptanceStatus.FAILED
+    assert result.motion_failures == ()
+    assert result.operational_failures == (MotionOperationalFailure.F5_WRITE_ERRORS,)
+    assert not result.refinement_eligible
+
+
+def test_quality_failure_with_incomplete_feedback_cannot_form_a_bracket() -> None:
+    result = assess_motion_acceptance(
+        MotionAcceptanceEvidence(
+            True,
+            0,
+            (
+                _axis(offset=2.0, tracking=0.351),
+                _axis(offset=0.0, tracking=None, samples=()),
+            ),
+        )
+    )
+
+    assert result.status is MotionAcceptanceStatus.FAILED
+    assert result.motion_failures == (MotionQualityFailure.TRACKING_ERROR,)
+    assert result.feedback_gaps
+    assert not result.refinement_eligible
 
 
 def test_missing_feedback_never_turns_into_an_observed_motion_failure() -> None:
