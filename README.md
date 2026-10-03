@@ -1,36 +1,66 @@
 # Pan-Tilt Gimbal
 
-Raspberry Pi 上的兩軸雲台控制專案：Pan / Tilt 兩顆 SERVO42D、CAN 控制與 Encoder 回讀、LSM6DS3 IMU 觀測、網頁操作面板，以及 Raspberry Pi Camera Module 即時畫面。Pi Camera Module 只即時串流，不錄影。
+Raspberry Pi 雲台專案：兩軸 SERVO42D 控制、即時狀態、IMU 觀測、Pi 主機板散熱、TFT 狀態畫面，以及可選的 Raspberry Pi Camera Module 即時畫面。相機模組不錄影。
 
-這不是 Nikon P900 控制專案。Nikon COOLPIX P900 的 USB PTP、Wi-Fi MTP/IP 與韌體研究保留在 [`../nikon-p900-re`](../nikon-p900-re)。
+這不是 Nikon P900 機身控制專案。P900 的 USB/PTP、Wi-Fi 與韌體研究在 [`../nikon-p900-re`](../nikon-p900-re)。
 
-## 系統邊界
+## 系統一覽
+
+下圖是 repo 所描述的軟體責任，不保證 Lyra 當下已安裝相同版本。服務可能仍是舊版單體 API；實機狀態必須用新鮮讀回／發布收據確認，不能從原始碼或文件推定。
 
 ```text
-瀏覽器 ──Oscar 面板 / Tailscale──> Lyra API ──CANable──> SERVO42D ID 1 / ID 2
-                                      ├──I²C──> LSM6DS3（唯讀觀測）
-                                      └───────> Pi Camera Module 即時串流
+瀏覽器（tailnet）
+    │
+Tailscale Serve（HTTPS）
+    │
+Lyra / Raspberry Pi
+    ├─ operator panel：127.0.0.1:8787 ──┬─ HTTP API / CAN owner
+    │                                    ├─ Pi fan API
+    │                                    └─ camera service ── Pi Camera Module（裝有模組時）
+    ├─ HTTP API facade ── Unix socket ── 控制核心 ── CANable ── SERVO42D ID 1 / ID 2
+    ├─ IMU observer ── I²C1 / LSM6DS3；約 52 Hz 樣本經 SSE 直送面板，健康摘要另每秒更新
+    ├─ 風扇控制器 ── GPIO26 / Pi 主機板散熱
+    └─ TFT renderer ── SPI / 本機狀態畫面
 ```
 
-- `src/gimbalctl/`：CAN、GPIO、風扇、運動參考與實驗核心；`motion_duration_study_runtime.py` 管理刷新率資格與路徑時間壓縮 session。
-- `tools/`：Pi API、IMU observer、面板代理、診斷與歷史資料報表工具。
-- `web/`：控制面板；雲台操作與 camera-module 即時畫面同頁。
-- `deploy/`：Pi systemd／部署工具與 Oscar 面板 launchd 範例。
-- `docs/servo42d/`：SERVO42D 手冊摘錄；`docs/gimbal-*.md`：控制、觀測與實驗規格。
-- `cad/`：Pan/Tilt 機構 STEP 資產與人字齒輪產生器；與 runtime 無依賴。
+控制核心是目標架構中唯一 CAN 裝置擁有者；面板/API facade 不應各自打開 CAN 序列埠。發布文件會區分預期架構與實際運行版本。
 
-Phase 1 姿態到位研究的可重現流程見 [`docs/gimbal-motion-phase1-study.md`](docs/gimbal-motion-phase1-study.md)：先固定路徑比較刷新率，再固定刷新率壓縮路徑時間。本階段不分析聲音、IMU 或震動。
+`src/gimbalctl/` 放 CAN、GPIO、運動規劃和研究流程；`tools/` 放 API、診斷與實驗工具；`web/` 放面板；`deploy/` 放發布工具；`docs/servo42d/` 放 SERVO42D 參考；`cad/` 放機構與齒輪產生器。
 
-## 本機驗證
+Phase 1 姿態到位研究流程見 [`docs/gimbal-motion-phase1-study.md`](docs/gimbal-motion-phase1-study.md)：固定路徑先比較更新率，再固定更新率縮短路徑時間。本階段不分析聲音、IMU 或震動，也沒有研究面板 UI。
+
+## Repo 導覽
+
+| 路徑 | 用途 |
+|---|---|
+| [`AGENTS.md`](AGENTS.md) | 新 agent 的接手順序、操作授權、資料保留與完成標準 |
+| [`docs/README.md`](docs/README.md) | 架構責任圖、子系統文件入口、實機狀態判讀方式 |
+| `src/gimbalctl/` | CAN 協定、控制 RPC、安全控制、GPIO、風扇、運動規劃與實驗 runtime |
+| `tools/` | API／控制核心／observer／面板服務入口、診斷、實驗分析與 TFT renderer |
+| `web/` | Lyra tailnet 面板與 Oscar 本機預覽共用的頁面 |
+| `deploy/` | systemd、主機啟動設定與 manifest-based 發布工具 |
+| `tests/` | 硬體隔離的單元、協定、API 與部署閘門測試 |
+| `docs/servo42d/` | SERVO42D 手冊索引與協定參考 |
+| `cad/` | 雲台機構 STEP 資產與獨立的直齒／人字齒輪產生器 |
+| `experiments/` | 本機保存的 Pi 實驗原始資料與衍生報表；目前被 Git 忽略，見下方資料保留說明 |
+
+## 開發與驗證
+
+需要時先建立 Python 3.13 環境，再執行：
 
 ```sh
 uv sync --python 3.13
 uv run pytest -q
 uv run ruff check .
+git diff --check
 ```
 
-這些檢查不連 Pi、不操作 GPIO／馬達，也不會執行實機實驗。刷新率及時間壓縮結果只由新的實機 session 產生，並以 F5 命令、Encoder 到位資料和 session manifest 復盤；本研究不使用 IMU 作為驗收來源。
+一般測試不連 Lyra、不開 CAN、不操作 GPIO／馬達，也不會產生實機測量。硬體結果必須附上原始讀值或實驗資料，並說清楚證據能證明什麼、不能證明什麼。
 
-## 部署狀態
+## 部署與完成標準
 
-此 repo 是從既有 `p900-re` 分拆出的獨立工作樹；建立 repo、測試與名稱整理不等於已部署到 Lyra。Pi 服務與 Oscar 面板在完成獨立部署／回讀前仍視為舊版。遷移注意事項見 [`docs/repository-extraction.md`](docs/repository-extraction.md)。
+完成一項程式修改後，先測試同一份發布來源，再發布受影響元件並讀回實際運行版本；不用每次存檔都部署。正式流程與支援的元件見 [`docs/gimbal-release.md`](docs/gimbal-release.md)。目前發布工具只允許特定元件套用；文件或程式測試通過不等於 Pi 已更新。若元件沒有正式發布 adapter，須先補齊可驗證、可回復的路徑，否則明確回報「已測試、未部署」，不冒稱完成。
+
+## 本機資料保留
+
+`experiments/`（Pi 原始證據／報表）及 `cad/local-work/`（STEP／STL 設計迭代）目前由 `.gitignore` 排除，且不一定會隨 clone 或新 worktree 出現。它們在本機存在時視為有價值資料；不要因為 Git status 看不到就忽略，也不要以重新生成的資料覆蓋原始證據。第三方 CAD 原始套件亦依 `.gitignore` 排除，未授權不得散布。

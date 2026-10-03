@@ -1,0 +1,69 @@
+# Encoder 回授、Polling 與 Auto-return
+
+本計畫的檔案責任和共通架構門檻以 [05 — 軟體架構與檔案責任](05-software-architecture-and-file-scope.md) 為準。
+
+## 目的
+
+修復目前最重要的觀測缺口：Pi 可以高速送 F5 位置命令，但研究期間 Encoder 回讀稀疏且可能漏掉主要運動區段。目標是得到具實際接收時間戳、足夠新鮮、可重算的 Pan/Tilt 位置序列，並確保讀回不阻塞位置發送。
+
+本工作首先改善**可觀測性**，不預先宣稱它會自動提高馬達速度或平順度。只有取得可信回授後，才評估是否用它修正外層軌跡。
+
+## 初步檔案範圍
+
+- 主要現有接點：`src/gimbalctl/gimbal_can.py` 的 protocol/transport、`tools/gimbal_control_api.py` 中的 F5 和 feedback 排程、`tools/gimbal_control_core.py` 的 hardware owner composition，以及 `src/gimbalctl/motion_runtime.py` 的狀態與 feedback 消費。
+- 新增的 protocol codec、CAN transport/RX dispatcher、TX scheduler、Encoder cache/estimator 應分開成小型責任模組；確切 package/file 名稱在實作前根據 import graph 定案，不把新職責加到上述大型檔案。
+- API/facade 只轉換 request/state contract；不得直接解析 SLCAN 或持有另一條接收執行緒。唯一 CAN owner 仍在 control-core process。
+- 對應測試放 protocol、dispatcher、scheduler、feedback estimation 和 core integration 的責任層；文件更新 `docs/gimbal-can.md` 與 `docs/servo42d/` 的 runtime 支援說明，不把手冊能力誤寫成已支援功能。
+
+## 現況與設計原則
+
+- Gimbal 目前由 Pi 對 SERVO42D 發送 Encoder 查詢；研究時的程式目標間隔為 100 ms，另有速度回讀排程。這與數 kHz 設定下的 F5 寫入不在同一觀測尺度。
+- SERVO42D 協定文件記載 `0x01` 可設定 read-only 參數週期回傳；`0x31`／`0x35` 是不同 Encoder 資料格式。必須先以實際安裝的 SERVO42D 韌體確認 `0x35` 主動回傳行為、週期單位、可用範圍及停用方式。
+- 現有唯一 CAN 控制擁有者原則必須保留。禁止另外開 probe、API worker 或第二個服務搶 CANable。
+- 接收迴圈與發送迴圈分離；收進的資料先更新每軸 latest-value 快照和有界環形緩衝，不等待面板或研究 API。
+- 保存 raw count、frame 來源、CAN ID、控制器實際收件 monotonic timestamp、UTC、序號／缺口、有效性和接收錯誤。不得只存濾波後角度。
+- 將「規劃命令」、「F5 實際寫出」、「驅動器 `0x32` RPM」、「Encoder raw position」和「由 Encoder 時間差推導的速度」分開；不可互相代替。
+
+## 工作包 A — 收發排程基礎
+
+1. 盤點 CAN backend 和控制核心的 TX、RX、SLCAN 序列埠讀取及鎖的所有者，畫出目前一筆 F5 和一筆 Encoder 的時序。
+2. 抽出單一 RX dispatcher：能同時辨認 polling response、auto-return frame、F5／`0x32` response 和錯誤 frame；以 CAN ID + opcode 分派給訂閱者。
+3. TX scheduler 接受最新 F5 setpoint、poll query 和 auto-return 設定命令，套用明確優先序及 deadline。位置 setpoint 過期時採 latest-wins，不排隊補送舊角度。
+4. 為每軸提供 timestamped latest sample、有限長度 raw sample ring、讀取間隔與 age 指標；控制路徑讀快照，不直接同步等待序列埠回覆。
+5. 設定樣本逾期、RX backlog、CAN 寫入逾時、連續漏讀等可觀測狀態。硬體錯誤需明確呈現，不得由估算值填補成看似連續的量測。
+6. RX dispatcher 和 TX scheduler 使用窄介面及注入的 clock/transport；解析、排程及 latest-sample 狀態各能單獨測試。控制 tick 不做檔案 I/O。
+
+## 工作包 B — Polling 基線
+
+1. 先在不動馬達時測兩軸輪詢；記錄每軸實際回讀率、往返延遲、timeout、讀回年齡、RX 排隊及對 CAN 位置命令可用時間的影響。
+2. 再做單軸低速短行程，逐步提高 query rate。Polling 回覆與位置命令交錯排程，禁止同步等待一筆回覆才允許下一筆 F5。
+3. 最後做雙軸輪詢及 F5 併行負載，確認每軸頻率、兩軸公平性和寫命令 deadline。以實收 frame 時間統計，不用設定值當結果。
+4. 建立 polling 回退模式，用於韌體不支援 auto-return 或 auto-return 失效時；回退需顯示資料新鮮度降低。
+
+## 工作包 C — Auto-return 驗證
+
+1. 單軸靜止時以單一 CAN owner 設定 `0x01` 回傳 `0x35`，從保守週期開始；讀回每個 frame 的實收 monotonic 時間，確認實際週期、抖動、重複／漏幀和錯誤率。
+2. 測試回傳週期變更、停用、控制服務正常停止／重新啟動後的狀態。若設定會跨重啟或斷電保留，建立明確清理流程，避免下次 session 暗中沿用高速回傳。
+3. 單軸低速運動時同時發 F5 和收 auto-return；分別觀察 TX write 間隔、RX 到達間隔、回傳延遲、serial/CAN backlog、encoder age 與 setpoint deadline misses。
+4. 對每軸個別測試後再開雙軸，從 20 ms（50 Hz）開始逐級縮短週期。只有實際資料率穩定、位置命令沒有被明顯擠壓、無連續錯誤時才升級。
+5. Polling 和同 opcode auto-return 的 A/B 比較分開執行，避免同一軸同時收到請求式及主動式重複 Encoder frame，混淆來源和時間。
+
+## 工作包 D — 位置讀寫節奏
+
+採事件驅動而非阻塞式「送出後等 Encoder 回覆」：
+
+1. 排程 tick 開始時讀取目前最新 Encoder 快照，並檢查 age／sequence。
+2. 規劃器從靜態目標及最新可信狀態產生下一個平滑位置 setpoint。
+3. TX scheduler 發送最新 F5；記錄排程時間、實際寫入開始／結束時間與目標序號。
+4. RX dispatcher 持續接收上一段運動期間到達的 Encoder frame，記錄實收時間和 raw counts。
+5. 下一 tick 使用最近的有效回讀；沒有新資料時明確標示 stale，不能把上一個值複製成新樣本。
+
+這保留「讀上一個、發一個新的、再讀上一個」的節奏感，但不強迫每次 F5 都有一筆一對一 Encoder 回覆。回傳事件率和命令率分別量測；若硬體只能低頻回傳，不製造假的對齊資料。
+
+## 分析與驗收
+
+- 從原始 Encoder counts 和其實際接收時間重算角度、速度、更新間隔與到位時間；速度估算採時間戳差分及明確的濾波設定，raw 和 filtered series 都保留。
+- 報告每軸設定頻率及實測頻率、inter-arrival p50/p95/p99/max、freshness age、缺序／錯誤數、TX/RX 負載、F5 deadline miss、命令寫入延遲和 Encoder 差分速度。
+- 至少覆蓋靜止、正向、反向、短行程、雙軸同動、起停，以及從 auto-return 回復 polling 的狀態。
+- 驗收要求：RX 不阻塞 F5 tick；每筆資料來源和實收時間可查；高回傳頻率下寫命令的時序有獨立統計；取消／故障後 auto-return 狀態可預期；重算工具能由 raw JSONL 重現結果。
+- 不以 `0x32` 整數 RPM 作為位置軌跡真值；它可當獨立比較訊號。沒有足夠的運動中 Encoder 樣本時，結果必須標成峰值無法確定，而不是把讀回最大值稱為真實峰值。

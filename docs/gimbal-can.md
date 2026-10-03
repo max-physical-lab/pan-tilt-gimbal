@@ -3,21 +3,23 @@
 `src/gimbalctl/gimbal_can.py` 與 `tools/gimbal_can_probe.py` 是 Pi 端的最小控制層，
 使用 CANable 的 SLCAN 介面，不依賴 `can-utils` 或 `python-can`。
 
-## 實機驗證狀態
+## 連線狀態與 CAN 擁有者
 
-- Pi 已辨識 `Openlight Labs CANable2`：`/dev/serial/by-id/...CANable2...`
-- 協定層與串口設定為 CAN 500 kbit/s、SLCAN 460800 baud。
-- 先前曾讀到 SERVO42D encoder 回覆；目前 GPIO17 改接 LR7843 馬達電源後，GPIO17
-  置高時 ID1/ID2 目前都沒有 `0x3A` 回覆，因此尚不能宣稱馬達 CAN 鏈路已恢復。
-  在這個狀態下 API 不會送旋轉命令。
-- SERVO42D 若要由 CAN 執行位置命令，工作模式需要是 serial mode；本工具預設用
-  `SR_vFOC`（mode `5`）。
+本文件不保存「目前在線／離線」結論；CAN、馬達電源與服務狀態會改變。日常狀態使用 Lyra
+當下的唯讀 `GET /api/status`，確認資料新鮮度；若運行的是 split API，也核對 control-owner
+身分。舊版單體回應未必有該欄位，須先辨識實際 API 版本。CAN 500 kbit/s、SLCAN 460800 baud
+是程式設定，不證明現場目前值；驅動器工作模式也不能只靠網頁或磁碟設定宣稱已讀回。
+
+split 架構下，`pan-tilt-gimbal-control.service` 是 CAN owner；舊版單體 API 仍可能持有
+CANable。以當下程序與服務讀回為準。`gimbal_can_probe.py` 會直接開啟 SLCAN 序列埠，不能與
+API／控制核心同時執行。一般狀態確認不需要另開 probe；直接診斷時先停止唯一 CAN owner，
+再讓單一診斷程序取得裝置。
 
 ## 讀取狀態
 
-```bash
-/usr/bin/python3 /home/chenliangyu/pan-tilt-gimbal/tools/gimbal_can_probe.py status
-```
+日常狀態透過已運行 API 的唯讀 `GET /api/status` 取得。直接 probe 必須在 Lyra 上、使用該
+部署實際採用的 Python 環境執行；不要從 Oscar 對著不存在的本機 CAN 裝置執行，也不要猜
+`/dev/ttyACM0`。若是本機模擬或測試環境，按根目錄 [`AGENTS.md`](../AGENTS.md) 使用 `uv`。
 
 ## 修正兩台 CAN ID
 
@@ -27,20 +29,21 @@
 的驅動器設為 `0x02`，再斷電接回 CAN H/L。另一台保留 `0x01`。
 
 ```bash
-/usr/bin/python3 /home/chenliangyu/pan-tilt-gimbal/tools/gimbal_can_probe.py \
+uv run --python 3.13 python tools/gimbal_can_probe.py \
   set-id --node-id 1 --new-node-id 2 --execute
 ```
 
 重新接回後再執行 `status`；預期會得到獨立的 ID `0x001` 與 `0x002`，各只有一個
 encoder responder。
 
-兩個 ID 分離後，逐台設定 CAN serial closed-loop vFOC：
+ID 分離後不代表必須重設驅動器工作模式。模式設定是寫入驅動器的持久設定，不要把
+`SR_vFOC` 當成預設推薦值或在每次開機時重設。2026-09-27 的 Pan 低速 A/B 測試支持
+`SR_CLOSE`（mode `4`）較穩；Tilt 的低速 A/B 尚未驗證。只有明確要更改並記錄本次模式時，
+才使用手冊定義的命令；SERVO42D 不提供可依賴的模式讀回時，需保留外部設定／實驗證據。
 
-```bash
-/usr/bin/python3 /home/chenliangyu/pan-tilt-gimbal/tools/gimbal_can_probe.py \
-  set-mode --node-id 1 --mode 5 --execute
-/usr/bin/python3 /home/chenliangyu/pan-tilt-gimbal/tools/gimbal_can_probe.py \
-  set-mode --node-id 2 --mode 5 --execute
+```sh
+uv run --python 3.13 python tools/gimbal_can_probe.py \
+  set-mode --node-id 1 --mode 4 --execute
 ```
 
 ## 移動測試
@@ -48,7 +51,7 @@ encoder responder。
 只有在兩個 ID 不撞號、且雲台機械範圍已確認後才可執行：
 
 ```bash
-/usr/bin/python3 /home/chenliangyu/pan-tilt-gimbal/tools/gimbal_can_probe.py \
+uv run --python 3.13 python tools/gimbal_can_probe.py \
   move --node-id 1 --degrees 1 --speed-rpm 10 --acceleration 32 --execute
 ```
 
@@ -57,11 +60,13 @@ position error。這裡的度數是
 SERVO42D 馬達 encoder 軸角；若雲台有齒輪減速，還需要再套用實際傳動比，才是
 相機本體角度。
 
-## 兩層硬體控制
+## 軟體中的兩層控制分工
 
-接線圖：[`docs/lr7843-wiring.svg`](./lr7843-wiring.svg)
+GPIO 與相關硬體分工見本文件下方；Pi 主機板風扇另見
+[`docs/pi-board-cooling.md`](./pi-board-cooling.md)。本 repo 沒有可作為現行硬體接線依據的 LR7843 SVG；
+不要使用其他專案或已淘汰的舊圖替代現場確認。
 
-目前的硬體層有兩個互相獨立的開關：
+repo 定義兩種互相獨立的馬達控制：
 
 - GPIO17 → LR7843 馬達電源開關。只有明確的人工 API／網頁操作，並帶有
   `manual_confirmation=true`，才會在先嘗試對 ID1/ID2 發送停止與 `0xF3 00` 放鬆後
@@ -77,19 +82,20 @@ SERVO42D 馬達 encoder 軸角；若雲台有齒輪減速，還需要再套用�
 - 每顆 SERVO42D 另有 CAN `0xF3` 使能／放鬆：`0x01` 是保持力矩，`0x00`
   是放鬆。這個控制只在 GPIO17 已供電時可用。
 
-Pi 開機時由 `pan-tilt-gimbal-gpio-safe-off.service` 把 GPIO17 設為低電位，避免重開機時
-意外恢復馬達；這個馬達安全腳本不改變風扇控制。獨立 fan service 啟動時會進入自動
-散熱迴圈，停止時嘗試全速；它不重啟馬達 API、不送 CAN 命令。馬達 API 服務依賴此
-安全初始化完成後才啟動。
+repo 提供 `pan-tilt-gimbal-gpio-safe-off.service`，預期在開機時把 GPIO17 設為低電位；unit
+只宣告它排在 API 前，Pi 上是否已啟用、是否確實先執行，必須從當下 systemd 狀態確認。
+這個馬達安全腳本不改變風扇控制。獨立 fan service 在來源設定中啟動自動散熱迴圈，停止時
+嘗試全速；不重啟馬達 API、不送 CAN 命令。不要從 unit 檔存在推定服務已啟用。
 這裡假設 LR7843 模組是高電位有效；若實物模組的 Gate 極性或接法不同，必須先
 以萬用電表確認，不可直接把頁面上的「開啟」當成安全保證。
 
-## 極簡雲台控制網頁
+## 面板程式提供的雲台操作
 
 `tools/gimbal_control_api.py` 在 Pi 上提供固定的兩軸 SERVO42D 控制 API，
 `tools/gimbal_panel.py` 在 Oscar 上提供網頁並透過 Tailscale 轉送 API。
-頁面包含：GPIO17 馬達電源、Pi 主機板散熱模式（GPIO26 獨立服務）、每軸 CAN 使能／放鬆、正負角速度滑桿、
-停止、目前位置設為座標零點、狀態讀取，以及不錄影的 camera module 即時畫面開／關。
+頁面包含：通常保持開啟的馬達電源（維護選項中才提供明確斷電）、Pi 主機板散熱模式（GPIO26 獨立服務）、
+每軸 CAN 保持／放鬆、角速度與靜態目標位置兩種互斥操作模式、停止、目前位置設為座標零點、狀態讀取，
+以及不錄影的 camera module 即時畫面開／關。目標位置模式使用 Pi 端位置規劃器；研究 session 不由面板啟動。
 它不控制 Nikon Pan-Tilt Gimbal；camera module 只提供 live view。
 
 狀態依手冊分開呈現：
@@ -99,11 +105,14 @@ Pi 開機時由 `pan-tilt-gimbal-gpio-safe-off.service` 把 GPIO17 設為低電�
 - `0x31`：受 `0x92` 影響的歸零後座標。
 - `0x32`：即時速度 RPM；頁面另換算成馬達軸角速度（RPM × 6°/s）。
 
-滑桿使用指數曲線輸出 SERVO42D `0xF6` 速度命令值，兩軸目前設定為 SR_CLOSE，範圍為 ±1500；中心區域可微調，
-端點覆蓋驅動器文件中的命令上限。實際 RPM 會受每顆驅動器的 subdivision 影響，頁面
-以 `0x32` 的即時回讀為準，不把命令值直接冒充成 RPM。這個端點是驅動器命令上限，
-不是雲台機構的安全額定值；在目前 Pi 欠壓／降頻警告清除前，不應做高速實機測試。
+滑桿使用指數曲線輸出 SERVO42D `0xF6` 速度命令值；程式端速度上限、驅動器工作模式與
+機構額定速度是不同事項。實際 RPM 以新鮮的 `0x32` 回讀為準，不把命令值直接冒充成 RPM；
+實機安全速度需依當前驅動器設定與機構限制判定，不能從滑桿端點推定。
 「目前位置設為 0°」使用 `0x92`，是軟體座標歸零，不會尋找限位或移動馬達。
+
+面板另有獨立的「平滑位置規劃」模式：操作者先擷取當前 `0x31` 作為相對參考點，再在伺服器設定的軟體行程內選擇目標。Pi 本機以 jerk-limited 軌跡按目標 100 Hz 送 `0xF5` signed 24-bit 絕對座標；這條流程不使用 `0x92`、不歸位，也不把瀏覽器刷新率當成馬達更新率。F5 不等待逐筆 ACK，軌跡結束後用 `0x31` 座標與 `0x32` 速度回讀確認到位。UI 顯示實際更新率；100 Hz 是目前用來降低 CAN 壓力的排程目標，仍須以本次實機回讀與完整路徑測試驗收平順度和噪音改善。
+
+位置模式使用的平台範圍為 Pan ±90°、Tilt ±360°，均相對於擷取參考點，且允許操作者縮小；它們是軟體限制，不是實體止擋。Tilt 的 15:60 齒輪比按馬達每轉 4 圈、平台每轉 1 圈計算。Encoder 位置精度仍受齒隙與安裝影響，不能等同相機視線精度。
 
 ### 速度租約與失聯安全
 

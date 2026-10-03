@@ -1,0 +1,92 @@
+# 軟體架構與檔案責任
+
+## 目的
+
+所有計畫都採最佳程式開發實踐：先確認職責和依賴，再修改小而明確的範圍，讓數學、控制、硬體 I/O、研究工作流、資料保存與 UI 可以分別理解、測試和替換。
+
+`motion_duration_study_runtime.py`、`motion_runtime.py`、`motion_speed_ladder_runtime.py` 是目前明顯的反例，不可再延續其模式：
+
+- `motion_runtime.py` 約 2,081 行。`PlannedMotionRuntime` 同時管理設定／軸狀態、參考座標、路徑與停止、setpoint tick、feedback、endpoint correction、trace、健康摘要和 snapshot。
+- `motion_duration_study_runtime.py` 約 1,303 行。單一 runner 同時處理輸入驗證、session lifecycle、研究排程、group 執行、硬體準備／解除、endpoint 等待、trace 收集、判定、檔案讀寫與封存。
+- `motion_speed_ladder_runtime.py` 約 4,750 行。它把 cap screening、隨機路徑、resume、interlock、動作執行、readback guard、資料統計、級距判定與封存放在同一大型模組。
+
+問題不是行數本身，而是多種責任與變更理由集中在同一個大類別／檔案，令局部改動需要理解並回歸大量不相關路徑。這三個模組不得再承接新職責；拆分依責任和依賴方向，不設定任意行數上限，也不以搬檔名代替真正的解耦。
+
+## 初步檔案範圍盤點
+
+這是對各計畫可能觸及之程式範圍的初步盤點，不是目前未提交變更清單。開始實作前仍須讀當時 `git status`、呼叫鏈、release allowlist，保護既有修改；若需擴大範圍，先更新計畫。
+
+| 計畫 | 現有主要入口 | 預期的責任拆分 | 不應塞入的責任 |
+|---|---|---|---|
+| Encoder polling／auto-return | `src/gimbalctl/gimbal_can.py`（約 1,050 行）、`tools/gimbal_control_api.py` 的控制迴圈（約 5,013 行）、`tools/gimbal_control_core.py`、`src/gimbalctl/motion_runtime.py` | protocol codec、serial/CAN transport、RX dispatcher、TX scheduler、Encoder latest-sample cache／velocity estimator 分層；core 只組裝依賴 | API handler 不收 CAN frame；motion planner 不輪詢 serial；不可產生第二個 CAN owner |
+| `T_ref`／Phase 1 | `src/gimbalctl/motion.py`、`motion_runtime.py`、`motion_duration_study_runtime.py`、Phase 1 API／report | 球面幾何和時間尺度為純數學元件；運動狀態機與研究協調器分離；sample capture、acceptance、archive、report 分開 | planner 不管理 session、HTTP 或 JSONL；study runner 不實作 CAN／位置控制迴圈 |
+| 面板 | `web/gimbal_panel.html`（約 2,870 行）、`tools/gimbal_panel.py`、`tools/gimbal_tailnet_panel_deploy.py`、panel docs/tests | shell/layout、CSS、API client、速度控制、姿態控制、影像、研究狀態、診斷分模組；靜態資產及 release manifest 明確列舉 | JavaScript 不另造控制器；部署 adapter 不重啟 CAN owner；頁面不把後端實驗流程搬到瀏覽器 |
+| Phase 2/3 | `src/gimbalctl/motion.py`／`motion_runtime.py`、core/API composition、面板 | typed intent、latest-wins mailbox、filter、source adapter、CAN sink 分層；視覺／手機／搖桿只是不同來源 | 各來源不直連 CAN，不重寫一套 planner、安全檢查或資料 schema |
+| 舊研究流程收斂 | `motion_speed_ladder_runtime.py`、`motion_duration_study_runtime.py` 及相應 API/facade/tests | 共用 session primitive、group executor、capture、acceptance、archive、report；分階段撤除過時 cap-ladder 入口 | 不把舊 speed ladder 改名或合併成新的大 runtime；刪除前先確認 session 資料已另行處理並保有必要離線解讀能力 |
+
+### 分層方向
+
+```text
+Web UI / HTTP routes
+        ↓ typed intent / query
+Application use cases (operate / study / stream arbitration)
+        ↓ ports / protocols
+Pure domain math and state machines     Append-only capture / archive
+        ↓ hardware port                   ↑ timestamped samples
+Single CAN owner: TX scheduler + RX dispatcher
+        ↓
+SERVO42D / Pi GPIO / sensors
+```
+
+- **Domain**：球面路徑幾何、`T_ref` 換算、濾波、mailbox 和小型狀態機；不讀環境變數、不碰硬體、不寫檔。
+- **Application**：以明確 use case 協調開始、執行、取消和收尾；依賴 port，不解析 CAN frame 或自己畫報表。
+- **Adapters**：CAN/SLCAN、GPIO、HTTP、相機／遠端來源、JSONL/archive；adapter 做 I/O 與格式轉換，不決定運動數學。
+- **Composition root**：`tools/gimbal_control_core.py` 或專責 builder 負責建立物件、注入 port、管理生命週期；不在 composition root 實作控制策略。
+- **UI**：呈現狀態、發出意圖；不當控制時鐘、不開 CAN、不複製安全狀態機。
+
+## 必須遵守的開發方法
+
+1. **先有責任表，再寫程式**：每項改動列出新增／修改／刪除檔案、每檔單一責任、資料流、呼叫者及不包含的範圍。
+2. **純計算與副作用分開**：planner、幾何和指標重算可在無 Pi/CAN 環境執行；硬體、時鐘、網路和檔案系統由 adapter 注入。
+3. **小型明確資料契約**：跨層使用具型別的 request、sample、result、state；角度單位、軸 ID、monotonic timestamp、資料來源與 schema version 明確，不以巨大泛用 dict 串接所有子系統。
+4. **研究 runtime 只作薄協調器**：將 session 設定／狀態、group 執行、CAN 動作 port、feedback 收集、接受條件、封存及分析分離。協調器描述順序，不實作每個細節。
+5. **即時路徑有界且不阻塞**：F5 scheduler 使用 latest-wins；RX 更新有界 cache/ring；不得在運動 tick 等 HTTP、磁碟 flush 或一筆同步 CAN response。
+6. **生命週期可重入**：start/cancel/close/finalize 有明確狀態轉移；cleanup 可安全重試，partial session 仍能封存；背景 task 有唯一 owner、停止事件和 join timeout。
+7. **安全規則共用**：CAN ownership、stale feedback、mode handoff、stop 和座標包絡不能由面板與每個來源各自複製。
+8. **先鎖定舊行為再拆分**：為要遷移的現有 API、位置/停止狀態機、資料 schema 建立 contract tests／recorded fixture，再小步抽取，保留薄相容介面直到 callers 遷完。
+9. **原始證據可重現**：raw samples append-only、摘要可重算、檔案有 checksum；失敗／取消也保存 partial evidence。讀取率和命令率從真實 timestamp 算，不從設定值推定。
+10. **範圍小、review 清楚**：不在一個變更同時改 protocol、運動數學、UI 和部署。每個垂直切片可以獨立 review、測試、回復及部署。
+11. **god-file 防線**：需要讓大型類別同時改動 API、I/O、狀態和 persistence 才能加功能時，先抽出具名 collaborator；新增 module 需有單一用途和穩定 public API。行數是警訊，不是拆分本身的完成標準。
+
+## 各計畫建議修改邊界
+
+### 01 — Encoder 回授與 auto-return
+
+- `src/gimbalctl/gimbal_can.py` 目前把 frame encode/decode 和 SLCAN request/response 放在一起；先抽離 protocol codec 與 transport/RX dispatch，再接 auto-return，不把 dispatcher 繼續加進該檔。
+- 新增獨立的 RX dispatcher、TX scheduler port、Encoder feedback sample/cache/estimator 元件；具體命名在 implementation design review 定案。
+- `motion_runtime` 消費 typed snapshot/event，不直接呼叫串列埠；`tools/gimbal_control_core.py` 組裝唯一 CAN owner。
+- `tools/gimbal_control_api.py` 約 5,013 行，不能再累積新研究排程／frame parsing；保留 HTTP route/composition 邊界，必要時抽 route/use-case adapter。
+- 測試分層：codec、transport parser、dispatcher、scheduler/fake clock、estimator、core contract；不要將所有新測試塞入 `test_gimbal_can.py`。
+
+### 02 — `T_ref` 與 Phase 1
+
+- 單位球／姿態距離及 `T_ref` 換算在新的小型純數學 module；`src/gimbalctl/motion.py` 保持可單獨測試的 planner，不依賴 hardware/API。
+- 把 `motion_runtime.py` 目前混合的 profile/config、position state machine、feedback/settle、trace/metrics 拆成有 typed interface 的 collaborators；保留 facade 讓 callers 分階段遷移。
+- 把 `motion_duration_study_runtime.py` 拆為 session coordinator、rate qualification、group runner、capture、acceptance、archive、report 元件；runtime facade 留 lifecycle orchestration。
+- `motion_speed_ladder_runtime.py` 停止擴充；移除入口前確認歷史 session 處置、離線報表需要和 API tests，不將它搬家後原樣留存。
+
+### 03 — 操作面板
+
+- 將 `web/gimbal_panel.html` 拆成頁面 shell、styles、API client、mode coordinator、速度控制、姿態控制、影像、研究狀態和 diagnostics 模組；以窄 event/store contract 溝通，不靠互相修改 DOM/global 狀態。
+- `tools/gimbal_panel.py` 限於靜態服務／routing；`tools/gimbal_tailnet_panel_deploy.py` 的 artifact allowlist、資產雜湊與 rollback 驗證同步涵蓋新資產。
+- 面板呼叫公開 use case；不在 HTML/JS 放研究 workflow 或控制安全判定。
+
+### 04 — Phase 2/3
+
+- 新增 typed stream intent、latest-wins mailbox、input filter、source adapters、F5 sink；每一層可用 fake clock／fake CAN 獨立測試。
+- Vision、mobile、joystick 只實作 input adapter，使用共同 stream coordinator 管理 priority、TTL、handoff、stale-stop。
+- 即時 stream 與 Phase 1 archive 分開；研究 runner 不成為 runtime control bus。
+
+## Review gate
+
+每個實作變更須能回答：修改的檔案各自負責什麼？新的依賴方向是否單向？CAN 與控制時鐘是否仍各唯一？fake 環境是否能測取消和錯誤？資料能否由原始時間序列重算？release allowlist 是否包含新靜態資產／服務檔？若不能簡潔回答，先調整模組邊界再擴功能。

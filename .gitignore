@@ -5,11 +5,13 @@ __pycache__/
 .DS_Store
 /var/
 /captures/
+# Local physical experiment evidence and derived reports; not disposable build output.
 /experiments/
 /dist/
 /build/
 /cad/herringbone_gear_generator/output/
 /cad/herringbone_gear_generator/.venv/
+# Preserved local STEP/STL design iterations; not disposable CAD build output.
 /cad/local-work/
 # Local third-party Pan/Tilt CAD source package; keep locally, do not redistribute.
 /cad/DSLR Camera Pan Tilt Mount (Stepper Motor Driven) - 4316563/
