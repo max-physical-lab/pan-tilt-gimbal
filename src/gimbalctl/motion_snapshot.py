@@ -83,6 +83,7 @@ class MotionAxisSnapshotV1(TypedDict):
     observed_peak_velocity_degrees_per_second: float
     last_sent_coordinate_counts: int | None
     last_send_age_seconds: float | None
+    last_can_write_age_seconds: float | None
     command_count: int
     successful_f5_write_count: int
     due_tick_count: int
@@ -92,6 +93,12 @@ class MotionAxisSnapshotV1(TypedDict):
     position_update_rate_hz: float | None
     update_interval_ms: MotionDistributionV1 | None
     can_write_duration_ms: MotionDistributionV1 | None
+    can_update_timing_sample_count: int
+    can_update_timing_status: Literal[
+        "available",
+        "insufficient_recent_moving_receipts",
+        "nonincreasing_receipt_completion_times",
+    ]
     scheduled_tick_count: int
     deadline_miss_ratio: float | None
     command_loss_ratio: float | None

@@ -1251,6 +1251,7 @@ class PlannedMotionRuntime:
                     sent_at=sent_at,
                     stale_generation=stale_generation,
                     is_hold=setpoint.is_hold,
+                    can_write_completed_at=attempt.write_completed_monotonic_seconds,
                 )
             else:
                 state.command_metrics.record_write_error()
@@ -1283,6 +1284,7 @@ class PlannedMotionRuntime:
                 write_duration_ms=attempt.can_write_duration_ms,
                 fields=trace_fields,
                 attempt=attempt,
+                is_hold=setpoint.is_hold,
             )
 
     def trace_snapshot(
@@ -1432,7 +1434,9 @@ class PlannedMotionRuntime:
 
     def _snapshot_axis(self, state: _AxisMotionState, now: float) -> MotionAxisSnapshotV1:
         reference = state.last_reference
-        rate, intervals_ms = state.position_trace.update_metrics(now)
+        rate, intervals_ms, timing_sample_count, timing_status = (
+            state.position_trace.update_metrics(now)
+        )
         command_metrics = state.command_metrics.snapshot(now=now)
         return {
             "node_id": state.profile.node_id,
@@ -1528,6 +1532,7 @@ class PlannedMotionRuntime:
             ),
             "last_sent_coordinate_counts": command_metrics.last_sent_coordinate_counts,
             "last_send_age_seconds": command_metrics.last_send_age_seconds,
+            "last_can_write_age_seconds": command_metrics.last_can_write_age_seconds,
             "command_count": command_metrics.command_count,
             "successful_f5_write_count": command_metrics.successful_f5_write_count,
             "due_tick_count": command_metrics.due_tick_count,
@@ -1537,6 +1542,8 @@ class PlannedMotionRuntime:
             "position_update_rate_hz": rate,
             "update_interval_ms": distribution(intervals_ms),
             "can_write_duration_ms": distribution(list(state.position_trace.write_durations_ms)),
+            "can_update_timing_sample_count": timing_sample_count,
+            "can_update_timing_status": timing_status,
             "scheduled_tick_count": command_metrics.scheduled_tick_count,
             "deadline_miss_ratio": command_metrics.deadline_miss_ratio,
             "command_loss_ratio": command_metrics.command_loss_ratio,

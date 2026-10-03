@@ -87,12 +87,21 @@ class PositionWriteAttempt:
                 self.write_completed_monotonic_seconds
                 - self.write_started_monotonic_seconds
             ) * 1000.0
-            if not math.isclose(
-                self.can_write_duration_ms,
-                measured_duration_ms,
-                rel_tol=1e-6,
-                abs_tol=1e-6,
-            ):
+            # The receipt duration is derived from integer nanoseconds, while
+            # these exported timestamps are float seconds. At long uptime, the
+            # timestamp ULP can exceed a short write's duration. Bound the
+            # accepted discrepancy by the rounding error of both endpoints
+            # and the duration value itself, rather than a fixed tolerance.
+            timestamp_rounding_ms = (
+                math.ulp(self.write_started_monotonic_seconds)
+                + math.ulp(self.write_completed_monotonic_seconds)
+            ) * 500.0
+            duration_rounding_ms = math.ulp(self.can_write_duration_ms) / 2.0
+            measured_rounding_ms = math.ulp(measured_duration_ms)
+            duration_tolerance_ms = (
+                timestamp_rounding_ms + duration_rounding_ms + measured_rounding_ms
+            )
+            if abs(self.can_write_duration_ms - measured_duration_ms) > duration_tolerance_ms:
                 raise ValueError("CAN TX receipt duration does not match its timestamps")
             if (
                 self.write_started_monotonic_seconds
@@ -141,10 +150,16 @@ def distribution(values: Sequence[float]) -> dict[str, float | int] | None:
 
 @dataclass(frozen=True)
 class PositionCommandMetricsSnapshot:
-    """Accounting values captured for one runtime-supplied monotonic time."""
+    """Accounting values captured for one runtime-supplied monotonic time.
+
+    ``last_send_age_seconds`` is the successful writer-call age used for
+    keepalive control. ``last_can_write_age_seconds`` is receipt-backed wire
+    timing and is unavailable until the TX owner supplies a receipt.
+    """
 
     last_sent_coordinate_counts: int | None
     last_send_age_seconds: float | None
+    last_can_write_age_seconds: float | None
     command_count: int
     successful_f5_write_count: int
     due_tick_count: int
@@ -169,6 +184,7 @@ class PositionCommandMetrics:
 
     last_sent_coordinate_counts: int | None = None
     last_sent_at: float = 0.0
+    last_can_write_completed_at: float | None = None
     command_count: int = 0
     due_tick_count: int = 0
     scheduled_tick_count: int = 0
@@ -183,6 +199,7 @@ class PositionCommandMetrics:
 
         self.last_sent_coordinate_counts = coordinate_counts
         self.last_sent_at = captured_at
+        self.last_can_write_completed_at = None
         self.command_count = 0
         self.due_tick_count = 0
         self.scheduled_tick_count = 0
@@ -204,8 +221,9 @@ class PositionCommandMetrics:
         sent_at: float,
         stale_generation: bool,
         is_hold: bool,
+        can_write_completed_at: float | None = None,
     ) -> None:
-        """Record a dispatched setpoint using runtime-selected freshness."""
+        """Record the call completion separately from an optional TX receipt."""
 
         if stale_generation:
             self.stale_generation_write_count += 1
@@ -213,6 +231,8 @@ class PositionCommandMetrics:
             self.last_sent_coordinate_counts = target_coordinate_counts
             self.last_sent_at = sent_at
         self.command_count += 1
+        if can_write_completed_at is not None:
+            self.last_can_write_completed_at = can_write_completed_at
         if not is_hold:
             self.successful_f5_write_count += 1
 
@@ -243,6 +263,11 @@ class PositionCommandMetrics:
                 if not self.last_sent_at
                 else round(max(0.0, now - self.last_sent_at), 3)
             ),
+            last_can_write_age_seconds=(
+                None
+                if self.last_can_write_completed_at is None
+                else round(max(0.0, now - self.last_can_write_completed_at), 3)
+            ),
             command_count=self.command_count,
             successful_f5_write_count=self.successful_f5_write_count,
             due_tick_count=self.due_tick_count,
@@ -269,7 +294,7 @@ class PositionCommandMetrics:
 class PositionSendTrace:
     """Per-axis position-write ring buffers, cursor, and timing metrics."""
 
-    send_times: deque[float] = field(
+    can_write_completed_times: deque[float] = field(
         default_factory=lambda: deque(maxlen=POSITION_TIMING_CAPACITY)
     )
     write_durations_ms: deque[float] = field(
@@ -284,7 +309,7 @@ class PositionSendTrace:
     def reset(self) -> None:
         """Clear position-send evidence at reference-capture boundaries."""
 
-        self.send_times.clear()
+        self.can_write_completed_times.clear()
         self.write_durations_ms.clear()
         self.samples.clear()
         self.sequence = 0
@@ -297,6 +322,7 @@ class PositionSendTrace:
         write_duration_ms: float | None,
         fields: Mapping[str, Any],
         attempt: PositionWriteAttempt | None = None,
+        is_hold: bool = False,
     ) -> dict[str, Any]:
         if attempt is None:
             attempt = PositionWriteAttempt(
@@ -306,9 +332,21 @@ class PositionSendTrace:
                 attempt_duration_ms=0.0 if write_duration_ms is None else write_duration_ms,
             )
         write_duration_ms = attempt.can_write_duration_ms
-        if attempt.status == "success":
-            self.send_times.append(sent_at)
-        if attempt.status == "success" and write_duration_ms is not None:
+        if (
+            attempt.status == "success"
+            and attempt.timing_source == "can_tx_receipt"
+            and not is_hold
+        ):
+            assert attempt.write_completed_monotonic_seconds is not None
+            self.can_write_completed_times.append(
+                attempt.write_completed_monotonic_seconds
+            )
+        if (
+            attempt.status == "success"
+            and attempt.timing_source == "can_tx_receipt"
+            and not is_hold
+            and write_duration_ms is not None
+        ):
             self.write_durations_ms.append(write_duration_ms)
         self.sequence += 1
         sample = {
@@ -345,18 +383,45 @@ class PositionSendTrace:
         self.samples.append(sample)
         return sample
 
-    def update_metrics(self, now: float) -> tuple[float | None, list[float]]:
-        """Calculate recent update rate and intervals from supplied time."""
+    def update_metrics(
+        self, now: float
+    ) -> tuple[
+        float | None,
+        list[float],
+        int,
+        Literal[
+            "available",
+            "insufficient_recent_moving_receipts",
+            "nonincreasing_receipt_completion_times",
+        ],
+    ]:
+        """Calculate moving CAN cadence from recent receipt completion times."""
 
-        recent = [sent_at for sent_at in self.send_times if now - sent_at <= 1.0]
-        rate = None
-        if len(recent) >= 2 and recent[-1] > recent[0]:
-            rate = (len(recent) - 1) / (recent[-1] - recent[0])
-        intervals_ms = [
-            (second - first) * 1000.0
-            for first, second in zip(recent, recent[1:])
+        recent = [
+            completed_at
+            for completed_at in self.can_write_completed_times
+            if 0.0 <= now - completed_at <= 1.0
         ]
-        return rate, intervals_ms
+        status: Literal[
+            "available",
+            "insufficient_recent_moving_receipts",
+            "nonincreasing_receipt_completion_times",
+        ] = "insufficient_recent_moving_receipts"
+        intervals_seconds = [
+            second - first for first, second in zip(recent, recent[1:])
+        ]
+        if len(recent) >= 2 and any(interval <= 0.0 for interval in intervals_seconds):
+            status = "nonincreasing_receipt_completion_times"
+            intervals_ms: list[float] = []
+            rate = None
+        elif len(recent) >= 2:
+            rate = (len(recent) - 1) / (recent[-1] - recent[0])
+            status = "available"
+            intervals_ms = [interval * 1000.0 for interval in intervals_seconds]
+        else:
+            rate = None
+            intervals_ms = []
+        return rate, intervals_ms, len(recent), status
 
 
 @dataclass

@@ -6,6 +6,7 @@ import pytest
 
 from gimbalctl.encoder_feedback import EncoderSample
 from gimbalctl.gimbal_can import CanFrame
+from gimbalctl.motion_trace import PositionWriteAttempt
 from gimbalctl.motion_runtime import (
     MAX_CONFIGURABLE_POSITION_SPEED_DPS,
     MotionAxisProfile,
@@ -1239,6 +1240,53 @@ def test_f5_trace_preserves_command_timing_and_detects_cursor_gaps() -> None:
     assert sample["path_segment_count"] is None
     assert runtime.trace_snapshot(1, after_sequence=1)["samples"] == []
 
+    axis = runtime.snapshot(now=1.005)["axes"]["1"]
+    assert axis["position_update_rate_hz"] is None
+    assert axis["update_interval_ms"] is None
+    assert axis["can_update_timing_sample_count"] == 0
+    assert axis["can_update_timing_status"] == "insufficient_recent_moving_receipts"
+    assert axis["last_can_write_age_seconds"] is None
+
+
+def test_motion_snapshot_can_cadence_uses_receipt_completion_not_attempt_end() -> None:
+    runtime = PlannedMotionRuntime()
+    runtime.capture_reference(
+        1,
+        coordinate_counts=100_000,
+        speed_rpm=0,
+        minimum_angle_deg=-30,
+        maximum_angle_deg=30,
+        now=1.0,
+    )
+    runtime.set_target(1, 10.0, now=1.0)
+    setpoint = runtime.step(0.01, now=1.01)[0]
+
+    for attempt_end, wire_start, wire_end in (
+        (1.02, 1.004, 1.005),
+        (1.03, 1.024, 1.025),
+    ):
+        runtime.record_write_attempt(
+            setpoint,
+            attempt=PositionWriteAttempt(
+                attempt_started_monotonic_seconds=attempt_end - 0.02,
+                attempt_completed_monotonic_seconds=attempt_end,
+                status="success",
+                attempt_duration_ms=20.0,
+                write_started_monotonic_seconds=wire_start,
+                write_completed_monotonic_seconds=wire_end,
+                can_write_duration_ms=(wire_end - wire_start) * 1000.0,
+                timing_source="can_tx_receipt",
+            ),
+        )
+
+    axis = runtime.snapshot(now=1.03)["axes"]["1"]
+    assert axis["position_update_rate_hz"] == pytest.approx(50.0)
+    assert axis["update_interval_ms"]["mean"] == pytest.approx(20.0)
+    assert axis["can_update_timing_sample_count"] == 2
+    assert axis["can_update_timing_status"] == "available"
+    assert axis["last_send_age_seconds"] == pytest.approx(0.0)
+    assert axis["last_can_write_age_seconds"] == pytest.approx(0.005)
+
 
 def test_coordinated_f5_provenance_uses_planner_waypoint_boundaries() -> None:
     runtime = PlannedMotionRuntime()
@@ -1389,6 +1437,7 @@ def test_motion_snapshot_and_position_trace_schema_order_remain_compatible() -> 
         "observed_peak_velocity_degrees_per_second",
         "last_sent_coordinate_counts",
         "last_send_age_seconds",
+        "last_can_write_age_seconds",
         "command_count",
         "successful_f5_write_count",
         "due_tick_count",
@@ -1398,6 +1447,8 @@ def test_motion_snapshot_and_position_trace_schema_order_remain_compatible() -> 
         "position_update_rate_hz",
         "update_interval_ms",
         "can_write_duration_ms",
+        "can_update_timing_sample_count",
+        "can_update_timing_status",
         "scheduled_tick_count",
         "deadline_miss_ratio",
         "command_loss_ratio",
