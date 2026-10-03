@@ -288,7 +288,13 @@ def test_planner_curve_length_matches_analytic_single_axis_paths(
         [{1: end.pan_degrees, 2: end.tilt_degrees}],
     )
 
-    assert _path_length_from_planner(planner) == pytest.approx(expected, rel=1e-9, abs=1e-14)
+    actual = _path_length_from_planner(planner)
+    if expected < 1e-12:
+        assert expected > 0.0
+        assert actual > 0.0
+        assert actual == pytest.approx(expected, rel=1e-6, abs=0.0)
+    else:
+        assert actual == pytest.approx(expected, rel=1e-9)
 
 
 def test_exact_pole_pan_motion_has_exactly_zero_spherical_curve_length() -> None:
