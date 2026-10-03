@@ -172,12 +172,14 @@ def test_motion_tick_records_previous_encoder_snapshot_before_planner_feedback()
         sample = owner.encoder_feedback.latest(1)
         assert sample is not None
 
-        first = owner.record_motion_tick_snapshot({1}, observed_at_monotonic=sample.received_at_monotonic - 0.01)
+        tick_time = sample.received_at_monotonic - 0.01
+        first = owner.record_motion_tick_snapshot({1}, observed_at_monotonic=tick_time)
         second = owner.record_motion_tick_snapshot({1}, observed_at_monotonic=sample.received_at_monotonic + 0.02)
 
         assert first["1"]["encoder_sample_sequence"] == sample.sequence
         assert first["1"]["encoder_sample_new_since_previous_tick"] is True
-        assert first["1"]["tick_monotonic_seconds"] >= sample.received_at_monotonic
+        assert first["1"]["tick_monotonic_seconds"] == tick_time
+        assert first["1"]["encoder_snapshot_observed_at_monotonic_seconds"] >= sample.received_at_monotonic
         assert first["1"]["encoder_sample_age_seconds"] >= 0
         assert second["1"]["encoder_sample_sequence"] == sample.sequence
         assert second["1"]["encoder_sample_new_since_previous_tick"] is False
@@ -242,17 +244,18 @@ def test_poll_scheduler_passes_its_small_write_budget_to_the_slcan_transport() -
     owner = CanOwnerRuntime(bus, receive_timeout=0.002)
     owner.start()
     try:
-        budget = 0.0005
+        budget = 0.05
+        deadline = time.monotonic() + budget
         ticket = owner.request_encoder_poll_if_due(
             1,
             interval_seconds=0.02,
             write_timeout=budget,
+            deadline_monotonic=deadline,
         )
         assert ticket is not None
         assert len(bus.send_timeouts) == 1
         assert 0 < bus.send_timeouts[0] <= budget
-        assert bus.send_deadlines[0] is not None
-        assert bus.send_deadlines[0] >= time.monotonic()
+        assert bus.send_deadlines[0] == deadline
     finally:
         owner.close()
 
@@ -275,6 +278,68 @@ def test_feedback_condition_contention_expires_poll_before_transport_write() -> 
         assert result == [None]
         assert bus.sent == []
         assert owner.tx.snapshot().encoder_poll.skipped_deadline == 1
+        assert owner.encoder_feedback.metrics().axes[1].poll_requests == 0
+    finally:
+        owner.close()
+
+
+def test_owner_poll_lock_wait_consumes_the_callers_deadline() -> None:
+    bus = FakeCanBus()
+    owner = CanOwnerRuntime(bus, receive_timeout=0.002)
+    owner.start()
+    deadline = time.monotonic() + 0.04
+    result: list[object] = []
+    assert owner._poll_lock.acquire(timeout=0.1)
+    try:
+        poller = threading.Thread(
+            target=lambda: result.append(
+                owner.request_encoder_poll_if_due(
+                    1,
+                    interval_seconds=0.02,
+                    write_timeout=0.1,
+                    deadline_monotonic=deadline,
+                )
+            )
+        )
+        poller.start()
+        time.sleep(0.005)
+    finally:
+        owner._poll_lock.release()
+    poller.join(timeout=0.5)
+    try:
+        assert not poller.is_alive()
+        assert result and result[0] is not None
+        assert bus.send_deadlines == [deadline]
+    finally:
+        owner.close()
+
+
+def test_owner_poll_lock_contention_drops_expired_poll_without_transport_write() -> None:
+    bus = FakeCanBus()
+    owner = CanOwnerRuntime(bus, receive_timeout=0.002)
+    owner.start()
+    result: list[object] = []
+    assert owner._poll_lock.acquire(timeout=0.1)
+    try:
+        poller = threading.Thread(
+            target=lambda: result.append(
+                owner.request_encoder_poll_if_due(
+                    1,
+                    interval_seconds=0.02,
+                    write_timeout=0.02,
+                )
+            )
+        )
+        poller.start()
+        poller.join(timeout=0.05)
+    finally:
+        owner._poll_lock.release()
+    poller.join(timeout=0.5)
+    try:
+        assert not poller.is_alive()
+        assert result == [None]
+        assert bus.sent == []
+        assert owner.encoder_feedback.metrics().axes[1].poll_requests == 0
     finally:
         owner.close()
 

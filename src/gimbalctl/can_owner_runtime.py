@@ -124,20 +124,39 @@ class CanOwnerRuntime:
         now_monotonic: float | None = None,
         interval_seconds: float = DEFAULT_ENCODER_POLL_INTERVAL_SECONDS,
         write_timeout: float = 0.02,
+        deadline_monotonic: float | None = None,
     ) -> PollTicket | None:
         """Rate-limit per-axis polls and never wait for the returned sample."""
 
         if not math.isfinite(interval_seconds) or interval_seconds <= 0:
             raise ValueError("encoder poll interval must be positive and finite")
-        now = time.monotonic() if now_monotonic is None else now_monotonic
-        with self._poll_lock:
+        if not math.isfinite(write_timeout) or write_timeout <= 0:
+            raise ValueError("encoder poll write timeout must be positive and finite")
+        if deadline_monotonic is None:
+            deadline_monotonic = time.monotonic() + write_timeout
+        elif not math.isfinite(deadline_monotonic):
+            raise ValueError("encoder poll deadline must be finite")
+        remaining = deadline_monotonic - time.monotonic()
+        if remaining <= 0 or not self._poll_lock.acquire(timeout=remaining):
+            return None
+        try:
+            actual_now = time.monotonic()
+            if actual_now >= deadline_monotonic:
+                return None
+            now = actual_now if now_monotonic is None else now_monotonic
             last_requested = self._last_poll_requested_at.get(node_id)
             if last_requested is None:
                 raise ValueError(f"CAN node 0x{node_id:03x} has no configured encoder axis")
             if now - last_requested < interval_seconds:
                 return None
             self._last_poll_requested_at[node_id] = now
-        return self.tx.request_encoder_poll(node_id, write_timeout=write_timeout)
+        finally:
+            self._poll_lock.release()
+        return self.tx.request_encoder_poll(
+            node_id,
+            write_timeout=write_timeout,
+            deadline_monotonic=deadline_monotonic,
+        )
 
     def send_latest_position(
         self,
@@ -220,7 +239,8 @@ class CanOwnerRuntime:
                 encoder_sequence = None if sample is None else sample["sequence"]
                 payload = {
                     "tick_sequence": tick_sequence,
-                    "tick_monotonic_seconds": tick_observed_at,
+                    "tick_monotonic_seconds": now,
+                    "encoder_snapshot_observed_at_monotonic_seconds": tick_observed_at,
                     "encoder_sample_sequence": encoder_sequence,
                     "encoder_raw_counts_0x35": (
                         None if sample is None else sample["raw_counts_0x35"]

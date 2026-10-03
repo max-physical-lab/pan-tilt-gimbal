@@ -161,6 +161,90 @@ def test_polling_tracks_latest_samples_rate_and_backpressure() -> None:
         feedback.close()
 
 
+def test_reserved_poll_expiring_before_send_is_removed_without_timeout_quarantine() -> None:
+    bus = FakeCanBus()
+    clock_values = iter((10.0, 10.05, 10.2, 10.2))
+    feedback = EncoderFeedback(bus, receive_timeout=0.003, monotonic=lambda: next(clock_values))
+    feedback.start()
+    try:
+        with pytest.raises(TimeoutError, match="expired before the CAN write"):
+            feedback.request_poll(
+                1,
+                write_timeout=0.1,
+                deadline_monotonic=10.1,
+            )
+
+        with feedback._condition:
+            state = feedback._axis_state[1]
+            assert state.pending_poll is None
+            assert state.poll_requests == 0
+            assert state.poll_timeouts == 0
+            assert state.poll_quarantine_until == 0
+        assert bus.sent == []
+
+        feedback._monotonic = time.monotonic
+        ticket = feedback.request_poll(1, write_timeout=0.1)
+        assert ticket is not None
+    finally:
+        feedback.close()
+
+
+def test_unsent_poll_cancellation_survives_feedback_condition_contention() -> None:
+    bus = FakeCanBus()
+    feedback = EncoderFeedback(bus, receive_timeout=0.003)
+    feedback.start()
+    holder_acquired = threading.Event()
+    release_holder = threading.Event()
+    original_send = bus.send
+    holder_threads: list[threading.Thread] = []
+
+    def fail_before_write_with_condition_held(
+        frame: CanFrame,
+        *,
+        timeout: float = 1.0,
+        deadline_monotonic: float | None = None,
+    ) -> None:
+        del frame, timeout, deadline_monotonic
+
+        def hold_condition() -> None:
+            with feedback._condition:
+                holder_acquired.set()
+                release_holder.wait(timeout=0.2)
+
+        holder = threading.Thread(target=hold_condition)
+        holder_threads.append(holder)
+        holder.start()
+        assert holder_acquired.wait(timeout=0.1)
+        raise TimeoutError("write deadline expired before any CAN bytes were sent")
+
+    bus.send = fail_before_write_with_condition_held  # type: ignore[method-assign]
+    try:
+        with pytest.raises(TimeoutError, match="before any CAN bytes"):
+            feedback.request_poll(1, write_timeout=0.1)
+        release_holder.set()
+        for holder in holder_threads:
+            holder.join(timeout=0.5)
+            assert not holder.is_alive()
+        with feedback._condition:
+            state = feedback._axis_state[1]
+            assert state.pending_poll is not None
+            assert state.pending_poll.cancelled
+
+        bus.send = original_send
+        ticket = feedback.request_poll(1, write_timeout=0.1)
+        assert ticket is not None
+        metrics = feedback.metrics().axes[1]
+        assert metrics.poll_timeouts == 0
+        with feedback._condition:
+            assert feedback._axis_state[1].poll_quarantine_until == 0
+    finally:
+        release_holder.set()
+        for holder in holder_threads:
+            holder.join(timeout=0.5)
+        bus.send = original_send
+        feedback.close()
+
+
 def test_timed_out_poll_is_quarantined_against_late_response() -> None:
     bus = FakeCanBus()
     bus.respond_to_poll = False

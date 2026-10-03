@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 import math
 import threading
 import time
-from typing import Mapping
+from typing import Callable, Mapping
 
 from .can_rx_dispatcher import CanRxDispatcher, CanRxMetrics
 from .gimbal_can import (
@@ -87,6 +87,7 @@ class FeedbackMetrics:
 @dataclass
 class _PendingPoll:
     ticket: PollTicket
+    cancelled: bool = False
 
 
 @dataclass
@@ -128,6 +129,7 @@ class EncoderFeedback:
         ring_capacity: int = DEFAULT_RING_CAPACITY,
         poll_response_timeout: float = DEFAULT_POLL_RESPONSE_TIMEOUT_SECONDS,
         receive_timeout: float = 0.02,
+        monotonic: Callable[[], float] = time.monotonic,
     ) -> None:
         if isinstance(ring_capacity, bool) or not isinstance(ring_capacity, int) or ring_capacity < 1:
             raise ValueError("ring_capacity must be a positive integer")
@@ -153,6 +155,7 @@ class EncoderFeedback:
         self.node_to_axis = {node_id: axis for axis, node_id in mapping.items()}
         self.ring_capacity = ring_capacity
         self.poll_response_timeout = poll_response_timeout
+        self._monotonic = monotonic
         self._condition = threading.Condition()
         self._lifecycle_lock = threading.Lock()
         self._config_lock = threading.Lock()
@@ -287,15 +290,15 @@ class EncoderFeedback:
         if not math.isfinite(write_timeout) or write_timeout <= 0:
             raise ValueError("write_timeout must be positive and finite")
         if deadline_monotonic is None:
-            deadline_monotonic = time.monotonic() + write_timeout
+            deadline_monotonic = self._monotonic() + write_timeout
         elif not math.isfinite(deadline_monotonic):
             raise ValueError("deadline_monotonic must be finite")
 
-        remaining = deadline_monotonic - time.monotonic()
+        remaining = deadline_monotonic - self._monotonic()
         if remaining <= 0 or not self._condition.acquire(timeout=remaining):
             return None
         try:
-            now = time.monotonic()
+            now = self._monotonic()
             if now >= deadline_monotonic:
                 return None
             if not self._started or self._closing:
@@ -311,14 +314,19 @@ class EncoderFeedback:
                 return None
             state.poll_sequence += 1
             ticket = PollTicket(node_id, state.poll_sequence, now)
-            state.pending_poll = _PendingPoll(ticket)
+            pending_poll = _PendingPoll(ticket)
+            state.pending_poll = pending_poll
             state.poll_requests += 1
         finally:
             self._condition.release()
 
-        remaining = deadline_monotonic - time.monotonic()
+        remaining = deadline_monotonic - self._monotonic()
         if remaining <= 0:
-            self._clear_pending_poll_before_deadline(axis, ticket, deadline_monotonic)
+            self._cleanup_failed_poll(
+                axis,
+                pending_poll,
+                definitely_not_sent=True,
+            )
             raise TimeoutError("encoder poll deadline expired before the CAN write")
         try:
             self.bus.send(
@@ -327,27 +335,38 @@ class EncoderFeedback:
                 deadline_monotonic=deadline_monotonic,
             )
         except Exception as error:
-            self._clear_pending_poll_before_deadline(axis, ticket, deadline_monotonic, error=error)
+            self._cleanup_failed_poll(
+                axis,
+                pending_poll,
+                error=error,
+                definitely_not_sent=isinstance(error, TimeoutError),
+            )
             raise
         return ticket
 
-    def _clear_pending_poll_before_deadline(
+    def _cleanup_failed_poll(
         self,
         axis: int,
-        ticket: PollTicket,
-        deadline_monotonic: float,
+        pending_poll: _PendingPoll,
         *,
         error: Exception | None = None,
+        definitely_not_sent: bool = False,
     ) -> None:
-        """Clean up failed poll state without extending the TX deadline."""
+        """Cancel unsent reservations without waiting past the TX deadline."""
 
-        remaining = deadline_monotonic - time.monotonic()
-        if remaining <= 0 or not self._condition.acquire(timeout=remaining):
+        if definitely_not_sent:
+            # This flag is read under _condition by the RX and poll paths. Set it
+            # first so lock contention cannot turn an unsent request into a
+            # phantom in-flight poll until its response timeout and quarantine.
+            pending_poll.cancelled = True
+        if not self._condition.acquire(blocking=False):
             return
         try:
             state = self._axis_state[axis]
-            if state.pending_poll is not None and state.pending_poll.ticket == ticket:
+            if state.pending_poll is pending_poll:
                 state.pending_poll = None
+                if pending_poll.cancelled:
+                    state.poll_requests = max(0, state.poll_requests - 1)
             if error is not None:
                 state.request_errors += 1
                 state.last_error = str(error)
@@ -511,6 +530,7 @@ class EncoderFeedback:
             return
         with self._condition:
             state = self._axis_state[axis]
+            self._expire_poll_locked(state, received_at)
             ticket: PollTicket | None = None
             if state.pending_poll is not None:
                 ticket = state.pending_poll.ticket
@@ -550,7 +570,13 @@ class EncoderFeedback:
 
     def _expire_poll_locked(self, state: _AxisState, now: float) -> None:
         pending = state.pending_poll
-        if pending is None or now - pending.ticket.requested_at_monotonic < self.poll_response_timeout:
+        if pending is None:
+            return
+        if pending.cancelled:
+            state.pending_poll = None
+            state.poll_requests = max(0, state.poll_requests - 1)
+            return
+        if now - pending.ticket.requested_at_monotonic < self.poll_response_timeout:
             return
         state.pending_poll = None
         state.poll_timeouts += 1

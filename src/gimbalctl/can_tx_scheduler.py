@@ -166,13 +166,24 @@ class CanTxScheduler:
             if acquired:
                 self._write_lock.release()
 
-    def request_encoder_poll(self, node_id: int, *, write_timeout: float) -> PollTicket | None:
+    def request_encoder_poll(
+        self,
+        node_id: int,
+        *,
+        write_timeout: float,
+        deadline_monotonic: float | None = None,
+    ) -> PollTicket | None:
         """Send one 0x35 query without waiting for its reply."""
 
         if not math.isfinite(write_timeout) or write_timeout <= 0:
             raise ValueError("encoder poll write timeout must be positive and finite")
         requested_at = self._monotonic_ns()
-        deadline = time.monotonic() + write_timeout
+        if deadline_monotonic is None:
+            deadline = time.monotonic() + write_timeout
+        elif not math.isfinite(deadline_monotonic):
+            raise ValueError("encoder poll deadline must be finite")
+        else:
+            deadline = deadline_monotonic
         acquired = False
         started_at: int | None = None
         try:

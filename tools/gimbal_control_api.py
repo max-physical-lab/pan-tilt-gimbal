@@ -1984,9 +1984,10 @@ class ApiState:
                     # receive only a fraction of the slack before the next F5.
                     # If the budget is exhausted, skip/coalesce the query.
                     if owner is not None and owner.bus is bus and owner.running and feedback_axes:
+                        poll_budget_started_at = time.monotonic()
                         seconds_until_next_tick = max(
                             0.0,
-                            next_deadline + period_seconds - time.monotonic(),
+                            next_deadline + period_seconds - poll_budget_started_at,
                         )
                         poll_write_budget = encoder_poll_write_budget_seconds(
                             motion_period_seconds=period_seconds,
@@ -1994,7 +1995,17 @@ class ApiState:
                             due_axis_count=len(feedback_axes),
                         )
                         if poll_write_budget > 0:
+                            poll_batch_deadline = (
+                                poll_budget_started_at + poll_write_budget * len(feedback_axes)
+                            )
                             for node_id in sorted(feedback_axes):
+                                axis_deadline = min(
+                                    poll_batch_deadline,
+                                    time.monotonic() + min(
+                                        EXPERIMENT_CAN_WRITE_TIMEOUT,
+                                        poll_write_budget,
+                                    ),
+                                )
                                 try:
                                     owner.request_encoder_poll_if_due(
                                         node_id,
@@ -2003,6 +2014,7 @@ class ApiState:
                                             EXPERIMENT_CAN_WRITE_TIMEOUT,
                                             poll_write_budget,
                                         ),
+                                        deadline_monotonic=axis_deadline,
                                     )
                                 except (GimbalCanError, OSError, TimeoutError, ValueError):
                                     # F5 remains authoritative; polling is best effort.
