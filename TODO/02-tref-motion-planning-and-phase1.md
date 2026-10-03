@@ -90,7 +90,7 @@
 2. **Encoder 證據資格**：每個更新率候選，每軸有效 Encoder rate 需 ≥目標 rate 的 80%、sample age p95 ≤2 個 target period，且不可有超過 3 個 target period 的連續缺口。未達成即標 `insufficient_feedback`、保存已完成資料並終止 session；不能繼續升頻或開始 `T_ref` 搜尋。設定值不等於實際命令率或回讀率。
 3. **固定更新率後搜尋 `T_ref`**：所選 rate 資格階段的 `T_ref_start` round trip 作為首個候選；之後每候選乘 0.8，總候選最多 10 個。遇到實際運動不合格，可在最近通過與該失敗值間最多二分 4 次，或到差距 ≤最近通過值的 10%。若低於每個 planner segment 至少 5 筆成功 F5 updates 的解析下限，就不送命令；這是 `blocked_by_sample_resolution`，不是馬達運動失敗。不得把 planner 的 limits-based minimum 當成物理到位時間。
 4. **保留凍結的動態及端點門檻**：運動組需無 F5 write error、runtime 為 `settled`，最後 3 筆不同 CAN read cycle 的新鮮 Encoder 誤差各 ≤0.35°、driver speed 絕對值各 ≤0.25°/s、sample age ≤0.5 s，且樣本橫跨至少 0.2 s。運動中的每軸最大 tracking error ≤`max(0.35°, 0.10 × 該軸本 session 最大目標偏移)`；零位移軸不套用此條。若回讀不足，不能判 pass。AxisLimits 超出本身不作候選失敗條件；實際跟隨、端點及安全結果才判定運動品質。
-5. **最快候選重現**：候選通過更新率和運動門檻後，最快值再連跑三次；三次均通過才報 `fastest_reproducible_t_ref`。若至解析下限仍無實際運動失敗，報 `fastest_within_tested_floor`，不宣稱物理極限。
+5. **最快候選重現與 outcome 優先序**：真實 motion-quality failure 形成 bracket 後，先做最多四次有界 refinement；bracket 關閉或 refinement 額度用完時，候選最快值再重現三次，三次均通過才報 `fastest_reproducible_t_ref`。只有實際測試並通過 sample floor 才報 `fastest_within_tested_floor`。若 10 個 geometric descending candidates 的額度（包含已通過的 `T_ref_start` baseline）先於 floor 測試耗盡，且沒有真實 motion-failure bracket，報 `candidate_limit_reached`；附上通過重現的 best candidate，但不得聲稱 floor 已測或已找到最快值。真實 motion failure 會進入 bounded refinement，不以候選額度耗盡取代 bracket 結果。以上都不宣稱物理極限。
 6. **到位後釋放**：每組先確認 fresh Encoder settle；再由同一 CAN owner 釋放位置 reference、停用兩軸 driver，並讀回 `enabled=false`。`motor_is_still_moving` 依凍結契約每 50 ms 重試、最多 5 秒；若停止或 disable 未確認，保留 enable 並終止，不進下一組。下一組由同一 owner 重新 enable、讀回並重擷取 reference。
 
 ## 資料與判讀
