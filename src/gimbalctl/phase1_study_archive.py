@@ -92,6 +92,10 @@ class Phase1StudyArchive:
         self._written = 0
         self._written_by_kind = {"event": 0, "sample": 0}
         self._writer_error: Exception | None = None
+        self._queue_overflow_rejected = 0
+        self._queue_overflow_by_kind = {"event": 0, "sample": 0}
+        self._writer_failure_rejected = 0
+        self._writer_failure_by_kind = {"event": 0, "sample": 0}
         self._accepting = True
         self._finalizing = False
         self._finalized = False
@@ -193,6 +197,8 @@ class Phase1StudyArchive:
             if not self._accepting:
                 raise RuntimeError("archive is already finalizing or finalized")
             if self._writer_error is not None:
+                self._writer_failure_rejected += 1
+                self._writer_failure_by_kind[kind] += 1
                 raise ArchiveWriteError("archive writer has failed") from self._writer_error
             if not isinstance(name, str) or not name.strip():
                 raise ValueError("record name must be a non-empty string")
@@ -216,6 +222,8 @@ class Phase1StudyArchive:
             try:
                 self._queue.put_nowait((kind, sequence, line))
             except queue.Full as exc:
+                self._queue_overflow_rejected += 1
+                self._queue_overflow_by_kind[kind] += 1
                 raise ArchiveQueueFull("archive writer queue is full") from exc
             self._next_sequence += 1
             self._last_monotonic_ns = monotonic_ns
@@ -247,10 +255,29 @@ class Phase1StudyArchive:
             self._queue.join()
         self._worker.join()
 
-        writer_error = self._writer_error
+        with self._lock:
+            writer_error = self._writer_error
+            accepted = self._next_sequence - 1
+            written = self._written
+            queue_overflow_rejected = self._queue_overflow_rejected
+            rejected = {
+                "queue_overflow": queue_overflow_rejected,
+                "queue_overflow_by_kind": dict(self._queue_overflow_by_kind),
+                "writer_failure": self._writer_failure_rejected,
+                "writer_failure_by_kind": dict(self._writer_failure_by_kind),
+            }
+            written_by_kind = dict(self._written_by_kind)
+        accepted_not_written = max(0, accepted - written)
+        loss_reasons = []
+        if queue_overflow_rejected:
+            loss_reasons.append(f"queue_overflow_rejected={queue_overflow_rejected}")
         if writer_error is not None:
+            loss_reasons.append(f"writer_error={type(writer_error).__name__}: {writer_error}")
+        if accepted_not_written and writer_error is not None:
+            loss_reasons.append(f"accepted_not_written={accepted_not_written}")
+        if loss_reasons:
             state = "partial"
-            reason = f"writer_error: {type(writer_error).__name__}: {writer_error}"
+            reason = "; ".join(filter(None, (reason, *loss_reasons)))
 
         try:
             for fd in self._file_fds.values():
@@ -272,10 +299,21 @@ class Phase1StudyArchive:
                     "monotonic_ns": self._anchor.monotonic_ns,
                 },
                 "records": {
-                    "accepted": self._next_sequence - 1,
-                    "written": self._written,
-                    "written_by_kind": dict(self._written_by_kind),
+                    "accepted": accepted,
+                    "written": written,
+                    "written_by_kind": written_by_kind,
                 },
+                "data_loss_detected": bool(loss_reasons),
+                "rejected_records": rejected,
+                "writer_failure": (
+                    {
+                        "type": type(writer_error).__name__,
+                        "message": str(writer_error),
+                        "accepted_not_written": accepted_not_written,
+                    }
+                    if writer_error is not None
+                    else None
+                ),
                 # Metadata files are intentionally excluded to avoid self-reference.
                 "artifacts": artifacts,
             }

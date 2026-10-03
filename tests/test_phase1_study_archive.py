@@ -55,7 +55,7 @@ def test_append_only_unique_session_and_monotonic_utc_sequence(tmp_path: Path) -
     assert (archive.directory / "events.jsonl").read_bytes() == original
 
 
-def test_queue_saturation_is_reported_without_blocking_control_caller(
+def test_queue_saturation_is_fail_closed_and_allows_safety_stop_event(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     started = threading.Event()
@@ -78,8 +78,18 @@ def test_queue_saturation_is_reported_without_blocking_control_caller(
         with pytest.raises(ArchiveQueueFull, match="queue is full"):
             archive.append_event("overflow", monotonic_ns=10_000_000_003, data={})
         release.set()
+        archive._queue.join()
+        archive.append_event("safety-stop", monotonic_ns=10_000_000_004, data={"requested": True})
         manifest = archive.finalize()
-        assert manifest["records"]["accepted"] == 2
+        assert manifest["state"] == "partial"
+        assert manifest["reason"] == "queue_overflow_rejected=1"
+        assert manifest["data_loss_detected"] is True
+        assert manifest["records"]["accepted"] == 3
+        assert manifest["records"]["written"] == 3
+        assert manifest["rejected_records"]["queue_overflow"] == 1
+        assert manifest["rejected_records"]["queue_overflow_by_kind"] == {"event": 1, "sample": 0}
+        events = _read_jsonl(archive.directory / "events.jsonl")
+        assert [event["name"] for event in events] == ["writing", "safety-stop"]
     finally:
         release.set()
 
@@ -108,6 +118,13 @@ def test_writer_error_is_synchronous_and_leaves_partial_manifest(
         "accepted": 1,
         "written": 0,
         "written_by_kind": {"event": 0, "sample": 0},
+    }
+    assert manifest["rejected_records"]["writer_failure"] == 1
+    assert manifest["data_loss_detected"] is True
+    assert manifest["writer_failure"] == {
+        "type": "OSError",
+        "message": "simulated disk failure",
+        "accepted_not_written": 1,
     }
 
 
