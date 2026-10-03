@@ -2713,7 +2713,7 @@
       request.promise.then(() => {
         stopInterlockMessages.delete(id);
         renderStopInterlock(id);
-        show('停止已確認，已取得停止後的最新本軸狀態。');
+        show('停止請求已回應，本軸狀態已更新且在線；此狀態不代表機構已完全停穩。');
       });
       request.promise.catch(error => {
         console.error(error);
