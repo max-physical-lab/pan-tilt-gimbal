@@ -1919,7 +1919,11 @@ class ApiState:
                     acceleration=setpoint.acceleration,
                     write_timeout=EXPERIMENT_CAN_WRITE_TIMEOUT,
                 )
-                write_duration_ms = 0.0 if receipt is None else receipt.write_duration_ms
+                write_duration_ms = (
+                    (time.monotonic_ns() - write_started) / 1e6
+                    if receipt is None
+                    else receipt.write_duration_ms
+                )
                 self.motion_runtime.mark_sent(
                     setpoint,
                     write_duration_ms=write_duration_ms,
@@ -5264,6 +5268,34 @@ class Handler(BaseHTTPRequestHandler):
                             update_rate_hz=update_rate_hz,
                         )
 
+                elif action_name == "retarget_latest":
+                    if "t_ref_seconds" in payload:
+                        raise ValueError(
+                            "retarget_latest does not apply t_ref_seconds; use action=start "
+                            "when both axes are idle, or omit T_ref to replace the active target"
+                        )
+                    if "requested_duration_seconds" in payload:
+                        raise ValueError(
+                            "retarget_latest does not accept requested_duration_seconds"
+                        )
+                    if "update_rate_hz" in payload:
+                        raise ValueError(
+                            "retarget_latest uses the currently selected update rate; "
+                            "change it separately via /api/motion/position/update-rate"
+                        )
+                    if "experiment_session_id" in payload:
+                        raise ValueError(
+                            "experiment_session_id is not accepted by the operator path API"
+                        )
+                    waypoints = _parse_motion_waypoints(payload.get("waypoints"))
+                    if len(waypoints) != 1:
+                        raise ValueError(
+                            "retarget_latest requires exactly one coupled Pan/Tilt pose"
+                        )
+
+                    def command() -> dict[str, Any]:
+                        return self.state.set_latest_planned_pose(waypoints)
+
                 elif action_name == "cancel":
                     if set(payload) != {"action"}:
                         raise ValueError("cancel accepts only the action field")
@@ -5272,7 +5304,9 @@ class Handler(BaseHTTPRequestHandler):
                         return self.state.stop_planned_position(1)
 
                 else:
-                    raise ValueError("action must be 'start' or 'cancel'")
+                    raise ValueError(
+                        "action must be 'start', 'retarget_latest', or 'cancel'"
+                    )
                 status, result = self.state.dispatch_motion_command(
                     path,
                     1,
