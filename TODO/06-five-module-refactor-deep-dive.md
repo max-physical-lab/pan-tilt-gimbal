@@ -217,6 +217,11 @@ Append-only study storage / manifest / offline report
 - **Gate 3：進行中。** camera host adapter 已抽離；`ApiState`、motor/position services 和 HTTP route/facade decomposition 尚未完成。
 - **Gate 4：進行中。** append-only archive writer 和純 Phase 1 policy helpers 已有 source／offline tests，但兩者都尚無 production study consumer、未接 workflow。每個 rate tier 要求三次 trial 個別都通過；二分只接受完整 evidence 下的 tracking／endpoint／settle 運動品質失敗，並以 `MotionAxis.PAN/TILT` 明確標示軸別。這些 frozen policy 函式沒有 coordinator/session API/CLI 呼叫；因此端到端 rate qualification、`T_ref` search 與資料封存 workflow 仍未實作，舊 duration study 與 speed-ladder hardware routes/runners 尚未退役。TODO/02 的 operator `T_ref` path contract 不等於研究 session workflow。
 - **Gate 5：未完成。** 舊 facade 清除、caller/RPC/route 遷移和 import-direction checks 尚未完成；responsibility/import guard 也尚未建立。行數回歸檢視以責任異常為提示，不以 500 LOC 硬性判定。
+
+#### Gate 5 進度更新（main `e951bdb`）
+
+main 已整合一個架構守門切片：`tests/test_architecture_boundaries.py` 檢查 `src/gimbalctl/` 不反向依賴 `tools/`、`web/`、`deploy/`，並限制 module-scope alias 可追蹤的 `CanOwnerRuntime`／`SlcanBus` 直接建構位置；函式或類別內匯入這些 constructor/module 也會被拒絕。`docs/software-architecture.md` 記錄了守門範圍與限制。這只完成 import-direction 與直接 CAN constructor ownership guard；responsibility/size review、舊 facade 清除、caller/RPC/route 遷移及其餘 Gate 5 工作仍未完成。
+
 - **其他 TODO 未完成**：TODO/01 的 polling／auto-return 軟體接線已存在於唯一 monolithic owner；Lyra 實際 receive rate、freshness、漏讀與 TX 互擾量測仍未做。TODO/03 deploy/runtime readback 未做；TODO/04 依序刻意排在 Phase 1 之後。六份主要計畫目前都仍在 TODO。
 - **歷史全套驗證（snapshot HEAD `4bcee67`；不含後續 `e45c69b`／`d6c9732` telemetry 與本分支 policy slice）**：當時全 repo `uv run pytest -q` 為 1027 passed、4 個 socket `ResourceWarning`；Ruff 與 `git diff --check` 通過。全套測試包含保留的 staged release-v2 changes。Approved control-runtime deployer engine SHA-256 `0cb1e0437e31aa2bbc0a4ac7ddf9fc60b641a9f15aedbaab69cb7f4976c89687` 僅為 source/release-closure 證據，不是部署或運行 readback。
 - **行數快照（HEAD `4bcee67`，只供責任審視）**：`motion_runtime.py` 1,397 行、`axis_position_state.py` 481 行、`position_controller.py` 475 行、`coordinated_path_planning.py` 182 行、`gimbal_camera_host.py` 170 行、`gimbal_control_api.py` 5,774 行、`phase1_study_archive.py` 428 行。這些數字不構成模組通過／失敗；後續 review 依主要變更理由、狀態 owner、呼叫者與測試邊界，判斷是否還有可獨立抽離的責任。特別是 archive writer 尚無 production consumer，不能因為封存元件已抽出就假定整個 workflow 邊界健康。
