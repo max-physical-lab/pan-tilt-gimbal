@@ -892,6 +892,92 @@ def test_cancel_invalidates_zero_displacement_axis_endpoint_correction_setpoints
     assert runtime.is_current(held_pan)
 
 
+def test_second_cancel_stops_endpoint_correction_restarted_after_first_cancel() -> None:
+    runtime = PlannedMotionRuntime(update_rate_hz=200)
+    for node_id in (1, 2):
+        runtime.capture_reference(
+            node_id,
+            coordinate_counts=10_000,
+            speed_rpm=0,
+            minimum_angle_deg=-60,
+            maximum_angle_deg=60,
+            now=0.0,
+        )
+    runtime.set_waypoints([{1: 20.0, 2: 0.0}], now=0.0)
+
+    now = 0.0
+    last_pan_setpoint = None
+    for _ in range(20_000):
+        now += runtime.update_period_seconds
+        for setpoint in runtime.step(runtime.update_period_seconds, now=now):
+            if setpoint.node_id == 1:
+                last_pan_setpoint = setpoint
+        if runtime._waypoint_planner is None:
+            break
+    assert last_pan_setpoint is not None
+    assert runtime.snapshot(now=now)["coordinated_path"]["state"] == "awaiting_encoder_settle"
+
+    first_cancel = runtime.request_stop(1, now=now + 0.001)
+    assert first_cancel["coordinated_stop"] is True
+    assert runtime.snapshot(now=now + 0.001)["coordinated_path"]["state"] == "awaiting_encoder_settle"
+    pan_hold_after_first_cancel = runtime.hold_setpoint(1)
+    tilt_hold_after_first_cancel = runtime.hold_setpoint(2)
+    assert pan_hold_after_first_cancel is not None
+    assert tilt_hold_after_first_cancel is not None
+
+    for index in range(4):
+        now += 0.1
+        runtime.update_feedback(
+            1,
+            coordinate_counts=pan_hold_after_first_cancel.target_coordinate_counts,
+            speed_rpm=0,
+            now=now,
+        )
+        runtime.update_feedback(
+            2,
+            coordinate_counts=tilt_hold_after_first_cancel.target_coordinate_counts + 100,
+            speed_rpm=0,
+            now=now,
+        )
+    assert runtime.state_for_axis(1) == "settling"
+    assert runtime.state_for_axis(2) == "moving"
+
+    now += runtime.update_period_seconds
+    queued_correction = runtime.step(runtime.update_period_seconds, now=now)
+    assert len(queued_correction) == 1
+    queued_tilt_correction = queued_correction[0]
+    assert queued_tilt_correction.node_id == 2
+    assert runtime.is_current(queued_tilt_correction)
+    assert runtime.is_current(last_pan_setpoint) is False
+
+    second_cancel = runtime.request_stop(2, now=now + 0.001)
+    assert second_cancel["coordinated_stop"] is True
+    assert runtime.state_for_axis(1) == "settling"
+    assert runtime.state_for_axis(2) == "stopping"
+    assert runtime.is_current(queued_tilt_correction) is False
+    assert runtime.is_current(pan_hold_after_first_cancel) is False
+
+    stop_setpoints = runtime.step(runtime.update_period_seconds, now=now + 0.01)
+    assert [setpoint.node_id for setpoint in stop_setpoints] == [2]
+    assert stop_setpoints[0].mode.value == "stop"
+    assert runtime.is_current(stop_setpoints[0])
+
+    generations_before_repeat = {
+        axis: runtime.hold_setpoint(axis).generation
+        for axis in (1, 2)
+        if runtime.hold_setpoint(axis) is not None
+    }
+    repeated_cancel = runtime.request_stop(1, now=now + 0.02)
+    assert repeated_cancel["coordinated_stop"] is True
+    generations_after_repeat = {
+        axis: runtime.hold_setpoint(axis).generation
+        for axis in (1, 2)
+        if runtime.hold_setpoint(axis) is not None
+    }
+    assert generations_after_repeat == generations_before_repeat
+    assert runtime.is_current(stop_setpoints[0])
+
+
 def test_coordinated_waypoint_runtime_uses_requested_duration_for_phase1_research() -> None:
     runtime = PlannedMotionRuntime(update_rate_hz=200)
     for node_id in (1, 2):

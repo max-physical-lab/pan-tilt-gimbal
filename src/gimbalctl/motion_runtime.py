@@ -995,7 +995,14 @@ class PlannedMotionRuntime:
             if node_id in (self._coordinated_path_axes or ()):
                 path_axes = self._coordinated_path_axes or ()
                 moving_axes = self._coordinated_path_moving_axes or ()
-                if self._waypoint_terminal_state == "cancelled":
+                correction_restarted_after_cancel = any(
+                    self._axes[path_axis].state == "moving"
+                    for path_axis in path_axes
+                )
+                if (
+                    self._waypoint_terminal_state == "cancelled"
+                    and not correction_restarted_after_cancel
+                ):
                     return {
                         "coordinated_stop": True,
                         "axes": {
