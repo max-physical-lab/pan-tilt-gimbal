@@ -4,7 +4,7 @@
 
 ## 目的
 
-讓使用者用一個可跨路徑長度比較的速度尺度調整雙軸姿態移動，不直接設定每次動作的秒數。Phase 1 要找出：固定路徑下，位置命令更新率和 `T_ref` 對實際到位、平順性及可重現性的影響。
+讓使用者用一個可跨路徑長度比較的速度尺度調整雙軸姿態移動；`T_ref` 是路徑尺度輸入，不是單次動作時間欄位。Phase 1 固定可重現路徑，先資格測試位置命令更新率，再固定通過的更新率搜尋更小的 `T_ref`，分別判斷實際到位、停穩和可重現性。
 
 ## 初步檔案範圍
 
@@ -24,18 +24,19 @@
 - **Gate 2 第三切片驗證**：位置轉換、motion runtime contract、trace、release identity 與 monolithic artifact/hash closure 的 focused tests 共 67 passed；修改範圍 Ruff 與 `git diff --check` 通過。未跑全 repo 測試，未發布、未操作實機。
 - **Gate 2 第四個窄切片：軸 profile 與 F5 速度欄位拆分（程式碼完成）**：將不可變的 Pan/Tilt profile、明確輸入 environment mapping 的 profile builder，以及 subdivision 與 F5 整數速度欄位換算抽至 `motion_axis_profiles.py`。`motion_runtime.py` 保留 import-time `os.environ` 預設及相容匯出 wrapper；軸運動狀態、規劃、feedback、settling 與動態限制重設仍由 runtime 管理。保持 Pan/Tilt 的 0.97 panel scale、實驗 1.0 scale、速度上限 960°/s、1–256 subdivision（預設 16）、有限 `(0,1]` speed scale、`floor(value + 1e-9)` 與低於一個 F5 單位即拒絕；不新增 acceleration/jerk 上限。新模組同步加入 API identity、local/embedded release artifact closure、閉包測試及發布文件。`tests/test_motion_axis_profiles.py` 與 `tests/test_motion_runtime.py` 共 73 項通過；速度階梯、release identity 與非 camera release focused set 共 200 項通過；修改檔 Ruff 與 `git diff --check` 通過。包含 camera tests 的 broader focused run 為 201 passed、4 failed；4 項是基底既有 camera-stream engine hash pin 不符（檔案雜湊 `697a9356…`、核准值 `fc82af9b…`），本切片未改 camera release 路徑。此切片未部署或做實機驗證；根 checkout 的 runtime-status artifact 清單由整合階段另行更新。
 - **Gate 2 第五個窄切片：position feedback 純計算拆分（程式碼完成）**：新 `position_feedback.py` 用 frozen inputs/results 純計算 Encoder 相對位置與目標誤差、F6 RPM→平台角速度、stationary/tracking sample counters，以及 motion Encoder 最近有效回讀列的速度與間隔；`dt <= 1e-6` 時速度維持 unavailable。runtime 保留輸入驗證、上一 trace row／最近有效 row 的選擇、lock、trace append/error 與原列修正、endpoint correction replan/generation，以及雙軸共同 settle 狀態。新增 characterization 鎖住 read-error 列緊接在有效位置列後時，settle stationary counter 仍歸零；既有 motion Encoder trace test 鎖住速度計算略過穿插的 read-error row、使用最近成功列。相關 position feedback、runtime、speed-ladder、release identity 與非 camera release tests 共 193 passed、5 deselected（以 `-k 'not camera'` 排除）；control-runtime artifact closure/hash 三項定向測試通過；修改 Python 檔 Ruff、`git diff --check` 通過。control-runtime deployer engine 雜湊已按最終 bytes 更新為 `8bf8b143…`。未部署、未操作實機；root checkout 的 runtime-status artifact 清單由整合階段另行更新。
+- **Gate 2 第六個窄切片：typed motion snapshot 契約（僅程式碼）**：commit `71228b2` 將既有 status/statistics mapping 定義成內部 versioned `TypedDict`；版本只描述 Python 內部契約，既有 JSON 欄位和值不變。目標測試與獨立 review 通過；未部署或做實機驗證。這不代表 Gate 2 完成。
 - **驗證紀錄**：planner 相關測試 199 項通過；全 repo `uv run ruff check .` 與 `git diff --check` 通過。全 repo `uv run pytest -q` 為 909 passed、4 failed；4 項都在 `tests/test_gimbal_release.py` 的 camera-stream adapter hash pin 測試，指向基底已提交 engine 檔案雜湊 `697a9356…` 與核准雜湊 `fc82af9b…` 不符，與 planner 拆分無關。此 Gate 沒有部署或操作實機。
 - `src/gimbalctl/pointing_geometry.py` 已提供並測試保留 Pan/Tilt winding 的座標路徑長度，以及 `T_ref × L / π` 換算。
 - operator 路徑 API 已採用 `t_ref_seconds` 和 `update_rate_hz`；起點取自兩軸已擷取參考後的 settled software pose，兩軸以一次耦合規劃請求送出。
 - API status 只在上述 request contract 可用時宣告 `capabilities.t_ref_path_scaling: true`。回應會列出路徑長度、推導的 requested duration、planner configured-limit minimum，以及 requested duration 是否低於該 minimum；這些數值描述規劃輸入與計算，不代表安全時間或實機已達成時間。
 - operator request 不接受 `requested_duration_seconds`；既有研究內部的 duration 欄位仍由研究 owner 限制。相同起終點不建立零時長 planner；單位球長度為零但馬達座標改變時明確回報 scale 不受支援，不改用其他尺度。
-- **仍待完成**：`motion_runtime.py` 的職責拆分；以 `T_ref` 為輸入的 Phase 1 session／執行／資料封存 workflow；Lyra 發布及運行版本讀回；實機更新率與最快可重現 `T_ref` 研究。Gate 1 只完成純 planner 模組整理，不代表上述工作已完成，也不代表已完成實機驗證。本段只記錄 repository 程式能力。
+- **仍待完成**：`motion_runtime.py` 的軸狀態及位置協調器拆分；以固定路徑、更新率資格測試、再做 `T_ref` 搜尋為順序的新 Phase 1 session／執行／資料封存 workflow；Lyra 發布及運行版本讀回；實機更新率與最快可重現 `T_ref` 研究。現有 `POST /api/motion/position/path` 是靜態 operator 姿態路徑 contract，不是研究 session API。上述程式進度只描述 repository source/tests，不代表已發布、live endpoint 可用或實機已驗證。
 
 ### 歷史封存與離線重算
 
-- `tools/motion_duration_study_report.py` 是唯讀離線報表入口；manifest 存在時會驗證其涵蓋的全部檔案，再從 `groups.jsonl`、逐 move 的 `position-axis-N.jsonl` 與 `encoder-axis-N.jsonl` 重算可證明的欄位。部分 session 缺 manifest 時仍可報告，但完整性會標為不可得。範例：`uv run python tools/motion_duration_study_report.py <session-dir> --format json`。
+- `tools/motion_duration_study_report.py` 是舊 duration-study archive 的唯讀相容報表入口，不是新的 Phase 1 workflow；對有 manifest 的歷史資料會驗證所列檔案，再從 `groups.jsonl`、逐 move 的 position/encoder JSONL 重算可證明欄位。缺 manifest 時完整性會標為不可得。範例：`uv run python tools/motion_duration_study_report.py <session-dir> --format json`。
 - 報告分開標示規劃時間、F5 命令 trace 跨度／間隔分布與 CAN 寫入耗時、Encoder settle snapshot 時間、raw Encoder 終點誤差與跟隨誤差。缺少必要 trace、起點或時間戳時會輸出 `unavailable`；manifest 不符時拒絕分析。
-- 舊的 duration study 若沒有記錄操作者輸入的 `T_ref`，工具只會在 path 長度與 planner duration 都可重算時提供 `derived_scale_equivalent`，不把它冒稱為原始輸入或實機到位時間。
+- 舊 duration-study session 若沒有記錄操作者輸入的 `T_ref`，工具只會在 path 長度與 planner duration 都可重算時提供 `derived_scale_equivalent`；它不是原始 `T_ref` 輸入，也不是馬達實際到位時間。舊 runner/API 與 archive 欄位只按歷史相容性處理，不能當作新研究流程。
 - 2026-10-03 的研究資料重置已刪除 39 個舊 session 原始目錄。保留的歷史進度摘要仍列有那些 session ID 和彙總數值，但 raw archive 已不在；這些舊彙總不能由現存 trace 重算，不能當成此 reader 的驗證 fixture 或本次重新核實的實驗結果。清理範圍以 [完成紀錄](DONE/01-research-data-reset.md) 為準。
 
 ## `T_ref` 定義
@@ -55,7 +56,7 @@
 3. 起點與終點停穩；多 waypoint 中間點連續經過，不預設逐點煞停。對各軸反向、Pan wrap 和 Tilt 多圈定義清楚的路徑選擇規則。
 4. 將雙軸 setpoint 按同一時間尺度協調，保持視線路徑幾何；分別記錄各軸的參考角度、規劃速度、F5 目標座標與 Encoder 實際位置。
 5. 允許只更新靜態目標時由規劃器平滑轉向新目標；新目標取代舊目標採 latest-wins，不排隊執行過時目標。
-6. 安全範圍以真實機構、使用者確認的工作空間和 F5 座標可表示範圍作為保護條件；不把舊的速度 cap 階梯或 arbitrary acceleration/jerk cap 當成性能目標／面板旋鈕。硬體通訊、停止和驅動器本身必要限制仍須保留。
+6. 研究範圍依凍結的研究契約：Pan 每組相對新擷取的 reference 限於 ±60°；Tilt 不另加任意角度窗，目標 encoder count 必須落在 F5 signed-24-bit 可表示範圍；F5 速度欄位 ceiling 固定為現有程式可表示的 960°/s，研究 `command_scale` 固定為 `1.0`。這些都是命令設定，不是馬達可安全或實際達成速度的證明。Velocity/acceleration/jerk limits 作基準曲線及診斷，不作 `T_ref` candidate 硬門檻；不得把舊 cap 階梯或加速度平均化當成目標。真實機構空間仍須由操作者確認，必要停止和通訊限制保留。
 
 ## Phase 1 研究規程
 
@@ -63,23 +64,25 @@
 
 - 固定軸校正、起點、路徑 waypoint、規劃曲線版本、伺服設定和 CAN owner。
 - 每次 session 在兩軸擷取當下 Encoder 參考，不執行歸位或重設馬達零點。
-- 操作者確認機構路徑安全；先分軸，再做雙軸耦合路徑。
-- 更新率候選固定為 100、200、500 Hz；若實測傳輸能力顯示另一個頻率值得測，記錄為額外候選，不覆寫原級距。
+- 每次 session 使用同一組明確提供的 1–12 個 Pan/Tilt waypoint，並做 reference → waypoints → reverse waypoints → reference；操作者先確認機構路徑安全。研究前須由操作者監督 torque-release canary，確認解除保持後沒有下墜、可見移動或線材受力。未來 CLI/API 尚未實作：CLI start 前必須要求操作者輸入精確字串 `TORQUE_RELEASE_CANARY_OK`，再將 acknowledgement boolean 傳給計畫中的 API，並在 manifest 保存 `operator_torque_release_canary_acknowledged_at_utc`；這是操作者聲明，不是感測器驗證。canary 未完成或結果不確定時不得開始自動研究。
+- 更新率資格階段固定 100、200、500 Hz，每級最多三次相同 round trip；先選時序及運動證據均合格的最高更新率，再固定它進入 `T_ref` 搜尋。Encoder 回讀不足是資料品質失敗，不能用來放行下一級。
+- 以該固定路徑的 limits-based planner minimum duration `T_min` 和球面路徑長度 `L` 設定保守起始尺度：`T_ref_start = 2 × π × T_min / L`。所選 rate 資格階段的三次 `T_ref_start` round trip 同時計入首個候選，不重跑相同基準。
 - 檢查之前核准的一次性 session 清理範圍與清理紀錄；新 session 一律唯一 ID、禁止覆寫。
 
 ### 研究步驟
 
-1. **量測更新率**：選一條保守 `T_ref` 的固定短路徑，依序測 100／200／500 Hz；一次只改位置發送更新率。回報實際 F5 寫入頻率、間隔分布、deadline miss、Encoder age／收到頻率、軌跡跟隨誤差和端點結果。
-2. **選定可用更新率**：以實際發出的命令和有效 Encoder 回讀判斷；不能用設定值代替實測。若 500 Hz 設定實際只送出 300 Hz，就明確列 300 Hz 實測結果。
-3. **壓低 `T_ref`**：固定路徑與通過的更新率，先用較大步幅降低 `T_ref` 找到可重現區間；在通過／失敗邊界細調，不以某個指定峰值角速度作通過條件。
-4. **重複性**：候選設定至少連續三次相同起返，驗證 encoder 到位、實際到位時間、跟隨差和 CAN 資料品質；通過後再跑不同長度／方向路徑與雙軸同步。
-5. **組間釋放**：每組結束確認靜止後解除保持力矩，減少閒置發熱；下一組重新確認目前角度、CAN 狀態、電源狀態和參考座標。
+1. **更新率資格**：固定路徑與依 `T_ref_start = 2 × π × T_min / L` 算出的保守尺度，依序測 100／200／500 Hz，每級三次相同 round trip。各軸 moving F5 成功平均頻率需 ≥目標的 90%、write interval p95 ≤1.5 個 target period、late interval ≤1%；三項均為時序合格條件。
+2. **Encoder 證據資格**：每個更新率候選，每軸有效 Encoder rate 需 ≥目標 rate 的 80%、sample age p95 ≤2 個 target period，且不可有超過 3 個 target period 的連續缺口。未達成即標 `insufficient_feedback`、保存已完成資料並終止 session；不能繼續升頻或開始 `T_ref` 搜尋。設定值不等於實際命令率或回讀率。
+3. **固定更新率後搜尋 `T_ref`**：所選 rate 資格階段的 `T_ref_start` round trip 作為首個候選；之後每候選乘 0.8，總候選最多 10 個。遇到實際運動不合格，可在最近通過與該失敗值間最多二分 4 次，或到差距 ≤最近通過值的 10%。若低於每個 planner segment 至少 5 筆成功 F5 updates 的解析下限，就不送命令；這是 `blocked_by_sample_resolution`，不是馬達運動失敗。不得把 planner 的 limits-based minimum 當成物理到位時間。
+4. **保留凍結的動態及端點門檻**：運動組需無 F5 write error、runtime 為 `settled`，最後 3 筆不同 CAN read cycle 的新鮮 Encoder 誤差各 ≤0.35°、driver speed 絕對值各 ≤0.25°/s、sample age ≤0.5 s，且樣本橫跨至少 0.2 s。運動中的每軸最大 tracking error ≤`max(0.35°, 0.10 × 該軸本 session 最大目標偏移)`；零位移軸不套用此條。若回讀不足，不能判 pass。AxisLimits 超出本身不作候選失敗條件；實際跟隨、端點及安全結果才判定運動品質。
+5. **最快候選重現**：候選通過更新率和運動門檻後，最快值再連跑三次；三次均通過才報 `fastest_reproducible_t_ref`。若至解析下限仍無實際運動失敗，報 `fastest_within_tested_floor`，不宣稱物理極限。
+6. **到位後釋放**：每組先確認 fresh Encoder settle；再由同一 CAN owner 釋放位置 reference、停用兩軸 driver，並讀回 `enabled=false`。`motor_is_still_moving` 依凍結契約每 50 ms 重試、最多 5 秒；若停止或 disable 未確認，保留 enable 並終止，不進下一組。下一組由同一 owner 重新 enable、讀回並重擷取 reference。
 
 ## 資料與判讀
 
 - 原始資料至少有：程式版本／設定雜湊、軸校正、起終點與 waypoint、`L`、`T_ref`、推導規劃時間、命令設定／實際間隔、CAN 寫入時間、Encoder raw counts／接收時間、`0x32` 回讀、fault／missed deadline、端點誤差、端點首次到達時間、停穩時間與組間解除保持結果。
 - 原始 trace 不可覆寫；摘要及圖表由 trace 重算，存檔列 SHA-256。失敗及取消的局部 session 也保留。
-- 「命令規劃完成」、「Encoder 首次到達目標」、「encoder 停穩」、「保持解除」分開計時。不可將等待回授的時間全算成機械移動時間，也不可把規劃曲線時間說成硬體已完成時間。
+- 「planner 推導的 `T_path`」、「最後一筆 moving F5 write」、「Encoder 首次進入 endpoint deadband」、「Encoder 確認 settled」、「driver disable 確認」分開記錄。`T_path = T_ref × L / π` 是規劃時間，不是實際到位、停穩或解除保持所需時間；等待回授的時間不得併稱機械移動時間。
 - Phase 1 只研究高速、平順到位及重現性；本輪不分析噪音、IMU 或震動。Camera 僅供面板即時查看，不錄影。
 - 每個歷史結論標註證據等級：規劃輸出、實際 TX、驅動器回讀、Encoder 差分、端點停穩；缺少運動中 Encoder 資料就不能宣稱量得真正峰值。
 
@@ -88,5 +91,5 @@
 - `T_ref` 的幾何與時間換算經單元測試，面板／API／報告採一致單位與語義。
 - 更新率與速度尺度分開可控、分開測量；結果能從原始資料重現。
 - 公布目前最高穩定更新率、最快可重現的 `T_ref`、對應路徑範圍和實際停穩時間；不外推到未測軸／路徑。
-- 新版實驗工具由現有研究 API 和 CAN owner 執行；停止、取消、資料封存與組間解除保持均有可驗證讀回。
+- 新版實驗工具與 Phase 1 session API 目前仍是計畫；實作後才由現有受支援的 legacy monolith／唯一 CAN owner 執行。停止、取消、資料封存與組間解除保持均需可驗證讀回；source code 或 API contract 不代表已部署或實機完成。
 - 研究 runner 已是薄協調層；規劃、硬體動作、回授分析和 persistence 可由 fake clock/CAN/archive 分別測試，無新增 god file 或跨層 import。
