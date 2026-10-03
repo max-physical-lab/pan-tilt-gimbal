@@ -1,22 +1,24 @@
-"""Pure spherical geometry for pan/tilt line-of-sight paths.
+"""Pure spherical geometry for nominal captured-reference pan/tilt paths.
 
 Coordinates use pan as azimuth around the vertical axis and tilt as elevation
 above the horizontal plane. In the zero-pose frame, pan=0 points along +X,
 pan=+90 degrees points along +Y, and tilt=+90 degrees points along +Z. Input
-angles are degrees; path lengths and angular distances are radians.
+angles are nominal captured-reference axis coordinates in degrees; path
+lengths and angular distances are radians. This model is not a calibrated
+world-frame line of sight.
 
-The geometry describes viewing direction on the unit sphere. It deliberately
-does not model motor turns, axis limits, camera roll, or the mechanical route
-chosen by a planner. Each waypoint pair is connected by its shortest great-
-circle arc, so this distance is a path-scale measure rather than a complete
-two-axis actuator trajectory. Callers must translate calibrated hardware
-angles into this mathematical coordinate convention before using the module.
+The great-circle helpers describe viewing direction on the unit sphere and do
+not model motor turns or the mechanical route chosen by a planner. The
+Pan/Tilt-coordinate helper instead preserves unwrapped actuator deltas and
+measures the spherical arc of linear interpolation in those coordinates.
+Neither metric models axis limits, camera roll, or calibrated world-frame
+optics.
 """
 
 from __future__ import annotations
 
 import math
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from numbers import Real
 
@@ -79,6 +81,42 @@ def pointing_path_length_radians(points: Sequence[PanTiltPointing]) -> float:
     )
 
 
+def pan_tilt_coordinate_path_length_radians(
+    points: Sequence[PanTiltPointing],
+) -> float:
+    """Measure the spherical arc of an unwrapped Pan/Tilt coordinate route.
+
+    Each adjacent waypoint pair is connected by linear interpolation of its
+    raw Pan and Tilt coordinates. Pan and Tilt deltas are not wrapped or
+    canonicalized, so full turns and multi-turn Tilt travel are preserved.
+    The returned value is the resulting arc length on a nominal unit sphere,
+    not the shortest great-circle distance between endpoints.
+
+    Multi-waypoint input is measured as the sum of these piecewise linear
+    coordinate segments. This is a path-scale metric for the nominal
+    captured-reference coordinate model; it is not an exact length claim for
+    a future planner that rounds or continuously blends waypoints. A single
+    waypoint has zero length.
+    """
+
+    if not isinstance(points, Sequence) or not points:
+        raise ValueError("points must be a non-empty sequence of PanTiltPointing values")
+    if any(not isinstance(point, PanTiltPointing) for point in points):
+        raise ValueError("every path point must be a PanTiltPointing value")
+
+    segment_lengths = (
+        _pan_tilt_coordinate_segment_length_radians(start, end)
+        for start, end in zip(points, points[1:])
+    )
+    try:
+        length = math.fsum(segment_lengths)
+    except OverflowError as exc:
+        raise ValueError("coordinate path length is not finite") from exc
+    if not math.isfinite(length):
+        raise ValueError("coordinate path length is not finite")
+    return length
+
+
 def path_duration_from_reference(
     path_length_radians: float,
     *,
@@ -134,6 +172,149 @@ def _unit_vector(point: PanTiltPointing) -> tuple[float, float, float]:
         horizontal * math.sin(pan_radians),
         math.sin(tilt_radians),
     )
+
+
+def _pan_tilt_coordinate_segment_length_radians(
+    start: PanTiltPointing,
+    end: PanTiltPointing,
+) -> float:
+    pan_delta_degrees = end.pan_degrees - start.pan_degrees
+    tilt_delta_degrees = end.tilt_degrees - start.tilt_degrees
+    if not math.isfinite(pan_delta_degrees) or not math.isfinite(tilt_delta_degrees):
+        raise ValueError("coordinate deltas must be finite")
+
+    pan_delta_radians = math.radians(pan_delta_degrees)
+    tilt_delta_radians = math.radians(tilt_delta_degrees)
+    if not math.isfinite(pan_delta_radians) or not math.isfinite(tilt_delta_radians):
+        raise ValueError("coordinate deltas must be finite")
+
+    start_tilt_phase_degrees = math.remainder(start.tilt_degrees, 180.0)
+    nearest_pole_degrees = 90.0 if start_tilt_phase_degrees >= 0.0 else -90.0
+    start_pole_offset_radians = math.radians(start_tilt_phase_degrees - nearest_pole_degrees)
+    if tilt_delta_degrees == 0.0:
+        return abs(pan_delta_radians * math.sin(start_pole_offset_radians))
+
+    absolute_tilt_delta_degrees = abs(tilt_delta_degrees)
+    full_periods = math.floor(absolute_tilt_delta_degrees / 180.0)
+    tilt_direction = math.copysign(1.0, tilt_delta_degrees)
+
+    if full_periods == 0:
+        def speed_at_fraction(fraction: float) -> float:
+            cosine_magnitude = abs(
+                math.sin(start_pole_offset_radians + tilt_delta_radians * fraction)
+            )
+            return math.hypot(tilt_delta_radians, pan_delta_radians * cosine_magnitude)
+
+        return _adaptive_simpson(speed_at_fraction, 0.0, 1.0)
+
+    pan_per_tilt_radian = abs(pan_delta_degrees / tilt_delta_degrees)
+    one_period = _adaptive_simpson(
+        lambda angle: math.hypot(1.0, pan_per_tilt_radian * math.cos(angle)),
+        0.0,
+        math.pi,
+    )
+    length_parts = [float(full_periods) * one_period]
+
+    remainder_degrees = math.fmod(absolute_tilt_delta_degrees, 180.0)
+    if remainder_degrees != 0.0:
+        remainder_radians = math.radians(remainder_degrees)
+
+        def remainder_speed(angle_progress: float) -> float:
+            cosine_magnitude = abs(
+                math.sin(start_pole_offset_radians + tilt_direction * angle_progress)
+            )
+            return math.hypot(1.0, pan_per_tilt_radian * cosine_magnitude)
+
+        length_parts.append(_adaptive_simpson(remainder_speed, 0.0, remainder_radians))
+
+    try:
+        length = math.fsum(length_parts)
+    except OverflowError as exc:
+        raise ValueError("coordinate segment length is not finite") from exc
+    if not math.isfinite(length):
+        raise ValueError("coordinate segment length is not finite")
+    return length
+
+
+def _adaptive_simpson(
+    function: Callable[[float], float],
+    start: float,
+    end: float,
+    *,
+    relative_tolerance: float = 1e-10,
+    absolute_tolerance: float = 1e-12,
+) -> float:
+    """Integrate a smooth scalar function deterministically on a short interval."""
+
+    # Keep this private and narrowly scoped: all callers integrate the smooth
+    # spherical metric over at most one half-turn of Tilt.
+    if start == end:
+        return 0.0
+
+    midpoint = (start + end) / 2.0
+    start_value = function(start)
+    midpoint_value = function(midpoint)
+    end_value = function(end)
+    whole = (end - start) * (start_value + 4.0 * midpoint_value + end_value) / 6.0
+    if not math.isfinite(whole):
+        raise ValueError("coordinate path integral is not finite")
+
+    stack = [
+        (start, end, start_value, midpoint_value, end_value, whole, 0, absolute_tolerance)
+    ]
+    accepted: list[float] = []
+    while stack:
+        left, right, f_left, f_mid, f_right, estimate, depth, tolerance = stack.pop()
+        mid = (left + right) / 2.0
+        left_mid = (left + mid) / 2.0
+        right_mid = (mid + right) / 2.0
+        f_left_mid = function(left_mid)
+        f_right_mid = function(right_mid)
+        left_estimate = (mid - left) * (f_left + 4.0 * f_left_mid + f_mid) / 6.0
+        right_estimate = (right - mid) * (f_mid + 4.0 * f_right_mid + f_right) / 6.0
+        refined = left_estimate + right_estimate
+        error = abs(refined - estimate)
+        allowed_error = max(tolerance, relative_tolerance * abs(refined))
+
+        if error <= 15.0 * allowed_error:
+            accepted.append(refined + (refined - estimate) / 15.0)
+        elif depth >= 30:
+            raise ValueError("coordinate path integral did not converge")
+        else:
+            half_tolerance = tolerance / 2.0
+            next_depth = depth + 1
+            stack.append(
+                (
+                    mid,
+                    right,
+                    f_mid,
+                    f_right_mid,
+                    f_right,
+                    right_estimate,
+                    next_depth,
+                    half_tolerance,
+                )
+            )
+            stack.append(
+                (
+                    left,
+                    mid,
+                    f_left,
+                    f_left_mid,
+                    f_mid,
+                    left_estimate,
+                    next_depth,
+                    half_tolerance,
+                )
+            )
+
+    try:
+        result = math.fsum(accepted)
+    except OverflowError as exc:
+        raise ValueError("coordinate path integral is not finite") from exc
+    if not math.isfinite(result):
+        raise ValueError("coordinate path integral is not finite")
+    return result
 
 
 def _canonical_spherical_angles(point: PanTiltPointing) -> tuple[float, float]:
