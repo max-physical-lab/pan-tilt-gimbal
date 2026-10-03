@@ -149,7 +149,7 @@ Append-only study storage / manifest / offline report
 3. 記錄位置狀態轉移和安全 invariant：reference、ready/running/stopping/settling/fault、freshness、soft bounds、signed-24-bit、generation、stop/relax、CAN 唯一所有權。
 4. 記錄現有 session/archive schema 與 report/fetch consumer。duration schema 有 `motion_study_archive.py` 純 reader；speed-ladder archive 有獨立 fetch 工具依賴 HTTP manifest/artifact endpoint。`experiments/` 是忽略的原始證據；程式重構不得碰刪除、搬移或覆寫資料。
 5. 對 speed-ladder 和 duration-study 各做入口/consumer 判定。此階段將其視作待退役政策，不預設要保留硬體 runner；report reader 是否保留另行判定。
-6. 對照文件契約：本文件是五模組拆分和舊研究 policy 退役細節；`TODO/02-tref-motion-planning-and-phase1.md` 是 Phase 1 方法主計畫，`docs/gimbal-motion-phase1-study.md` 是操作文件。後兩者仍記載 `/api/experiment/motion-duration-study`、`duration_start_seconds`、rate candidates 和舊 endpoint 門檻；新 coordinator 開始實作前必須同步修訂，避免照舊文件跑已退役流程。
+6. 對照文件契約：本文件是五模組拆分和舊研究 policy 退役細節；`TODO/02-tref-motion-planning-and-phase1.md` 是目前 Phase 1 方法主計畫，`docs/gimbal-motion-phase1-study.md` 中的 `/api/experiment/motion-duration-study`、`duration_start_seconds`、rate candidates 和舊 endpoint 門檻只作歷史相容參考，不是目前研究流程操作指示。新 coordinator 開始實作前，應按 TODO/02 的現行方法同步更新操作文件，避免把歷史 endpoint 當成已核准的新 workflow。
 7. 固定本研究的目標角範圍：Pan 每組相對當組 fresh reference 限於 ±60°；Tilt 不另設任意角度窗，允許多圈，端點限制由 `reference_encoder_counts + requested_delta_counts` 必須落在 F5 signed-24-bit 表示範圍決定。若後續硬體改裝新增已知 cable/stop 限制，再作版本化設定加入交集；不能以 signed-24-bit 宣稱機械安全已被量測。
 8. 五檔 refactor 可先做離線拆分；Phase 1 實機刷新率／`T_ref` 搜尋必須等 TODO/01 的 Encoder receive path 完成，且證明可為候選 rate 提供有效樣本。命令頻率高但 Encoder 證據不足，只能完成 TX 診斷，不能判運動通過或升級更快的實機候選。
 
@@ -314,7 +314,7 @@ Append-only study storage / manifest / offline report
 
 ## 第三輪自我審查：呼叫鏈、狀態與文件契約
 
-以下是兩個獨立靜態審查角度：A 從外部 caller／API／發布入口往內追，B 從控制狀態／研究資料流與安全收尾往外追。這不是代理審查；本 side conversation 不允許派遣子代理。兩輪都只檢查 repository，沒有讀取 Lyra 即時程序或硬體狀態。
+以下以兩個本地靜態自審角度整理：A 從外部 caller／API／發布入口往內追，B 從控制狀態／研究資料流與安全收尾往外追。兩者由同一作者完成，並非獨立審查；也只檢查 repository，沒有讀取 Lyra 即時程序或硬體狀態。
 
 ### A. Caller 與發布鏈
 
@@ -348,6 +348,6 @@ Append-only study storage / manifest / offline report
 - 本次發現 `TODO/05-software-architecture-and-file-scope.md` 已有高層架構規則，但未記錄五檔的現況路由差異、release support 邊界與 split RPC 缺口；本文件補充成可執行的模組計畫，不取代 05 對其他 TODO 項目的通用規範。
 - 本次只依本機 source、tests、deploy units 和 docs 做靜態盤點，沒有呼叫 Lyra 或讀取實際運行版本；實機現況仍未知。
 - 尚未讀取 Lyra 的實際運行版本／unit；因此無法判定該機當下使用哪個 API process、panel pose client 是否對應運行版本、或 endpoint 實際是否可用。
-- `TODO/02-tref-motion-planning-and-phase1.md` 與 `docs/gimbal-motion-phase1-study.md` 還有舊 duration-study endpoint/candidate 操作契約。已把同步修訂列為 Gate 4 前置；這輪只更新本重構計畫，不擅改研究規程的已核准操作門檻。
-- 無法實際派遣兩個審查代理，因 side-conversation 規則禁止使用子代理；本文件所列 A/B 是本地兩輪靜態自審，不冒稱獨立代理 review。
+- `docs/gimbal-motion-phase1-study.md` 仍保留舊 duration-study endpoint/candidate 的歷史操作內容；`TODO/02-tref-motion-planning-and-phase1.md` 已記錄目前 Phase 1 的 `T_ref` 方法。Gate 4 前置是把操作文件標記為歷史相容並同步到現行流程；這份重構計畫不改研究門檻。
+- 本文件所列 A/B 是本地兩輪靜態自審，不能算獨立代理 review。之後整合的 metrics、Encoder archive report 與 AxisPositionState 程式切片另有代理 review；各自 review 範圍和結果記於上方進度紀錄，不能倒推成這份計畫文件本身受過獨立審查。
 - 本文件不修改原始碼、測試、release 設定或 `experiments/` 資料。
