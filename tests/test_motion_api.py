@@ -365,6 +365,34 @@ def test_api_allows_requested_path_duration_only_for_active_research_owner() -> 
     assert result["path"]["duration_seconds"] == pytest.approx(1.0)
 
 
+def test_experiment_owner_cannot_replace_an_active_research_path_with_latest_target() -> None:
+    api = bare_api()
+    for node_id in (1, 2):
+        api.motion_runtime.capture_reference(
+            node_id,
+            coordinate_counts=0,
+            speed_rpm=0,
+            minimum_angle_deg=-60,
+            maximum_angle_deg=60,
+            now=0.0,
+        )
+    api._experiment_session_id = "session-1"
+    api._experiment_motion_mode = "motion_duration_study"
+    accepted = api.set_planned_waypoints(
+        [{1: 20.0, 2: 10.0}], experiment_session_id="session-1"
+    )
+    assert accepted["status"] == "accepted"
+    planner = api.motion_runtime._waypoint_planner
+
+    with pytest.raises(ValueError, match="disabled for experiment-owned motion"):
+        api.set_planned_waypoints(
+            [{1: -10.0, 2: -5.0}], experiment_session_id="session-1"
+        )
+
+    assert api.motion_runtime._waypoint_planner is planner
+    assert planner.points[-1] == {1: 20.0, 2: 10.0}
+
+
 def test_api_rejects_requested_path_duration_without_active_research_owner() -> None:
     api = bare_api()
     result = api.set_planned_waypoints(
@@ -820,6 +848,30 @@ def test_operator_t_ref_path_rejects_stale_settled_encoder_feedback() -> None:
     assert "encoder feedback is stale" in result["reason"]
     assert runtime.update_rate_calls == 0
     assert runtime.waypoint_calls == 0
+
+
+def test_operator_t_ref_adapter_explicitly_rejects_retiming_an_active_target() -> None:
+    api = bare_api()
+    _capture_both_position_references(api)
+    started = api.set_planned_t_ref_path(
+        [{1: 20.0, 2: 15.0}],
+        t_ref_seconds=2.0,
+        update_rate_hz=500,
+    )
+    assert started["status"] == "accepted"
+    active_planner = api.motion_runtime._waypoint_planner
+    api.motion_runtime.step(0.01, now=0.01)
+
+    blocked = api.set_planned_t_ref_path(
+        [{1: -10.0, 2: 5.0}],
+        t_ref_seconds=1.0,
+        update_rate_hz=200,
+    )
+
+    assert blocked["status"] == "blocked"
+    assert "active targets cannot be retimed" in blocked["reason"]
+    assert api.motion_runtime._waypoint_planner is active_planner
+    assert api.motion_runtime.snapshot()["requested_update_rate_hz"] == 500
 
 
 @pytest.mark.parametrize(

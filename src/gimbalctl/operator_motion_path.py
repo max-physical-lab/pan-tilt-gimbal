@@ -114,7 +114,11 @@ def plan_operator_t_ref_path(
             return _blocked_scale(t_ref, f"capture a position reference for axis {node_id} first")
         state = axis_state.get("state")
         if state not in {"ready", "settled"}:
-            return _blocked_scale(t_ref, f"axis {node_id} is not idle and settled")
+            return _blocked_scale(
+                t_ref,
+                "T_ref scaling requires both axes idle and settled; "
+                "active targets cannot be retimed through this adapter",
+            )
 
         if state == "ready":
             # Capturing 0x31 defines the software coordinate origin and is a

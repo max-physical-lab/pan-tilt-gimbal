@@ -14,6 +14,9 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 
+from .trajectory_polynomial import polynomial_derivative as _polynomial_derivative
+from .trajectory_polynomial import polynomial_from_boundary as _polynomial_from_boundary
+
 
 class MotionMode(StrEnum):
     ANGLE = "angle"
@@ -918,73 +921,3 @@ def _duration_candidates(*, initial: float):
             return
         yield duration
         duration *= 1.25
-
-
-def _polynomial_from_boundary(
-    start: tuple[float, ...], end: tuple[float, ...], duration: float
-) -> tuple[float, ...]:
-    """Solve normalized polynomial coefficients for endpoint derivatives."""
-
-    if len(start) != len(end) or len(start) not in (3, 4):
-        raise ValueError("trajectory boundary must contain 3 or 4 derivatives")
-    boundary_order = len(start)
-    degree = boundary_order * 2 - 1
-    coefficients = [0.0] * (degree + 1)
-    for derivative, value in enumerate(start):
-        coefficients[derivative] = value * duration**derivative / math.factorial(derivative)
-
-    matrix: list[list[float]] = []
-    rhs: list[float] = []
-    for derivative, end_value in enumerate(end):
-        row = [
-            _falling_factorial(power, derivative)
-            for power in range(boundary_order, degree + 1)
-        ]
-        known = sum(
-            coefficients[power] * _falling_factorial(power, derivative)
-            for power in range(derivative, boundary_order)
-        )
-        matrix.append(row)
-        rhs.append(end_value * duration**derivative - known)
-
-    solved = _solve_linear_system(matrix, rhs)
-    coefficients[boundary_order:] = solved
-    return tuple(coefficients)
-
-
-def _solve_linear_system(matrix: list[list[float]], rhs: list[float]) -> list[float]:
-    size = len(rhs)
-    augmented = [row[:] + [value] for row, value in zip(matrix, rhs)]
-    for column in range(size):
-        pivot = max(range(column, size), key=lambda row: abs(augmented[row][column]))
-        if abs(augmented[pivot][column]) < 1e-14:
-            raise ValueError("trajectory boundary matrix is singular")
-        augmented[column], augmented[pivot] = augmented[pivot], augmented[column]
-        scale = augmented[column][column]
-        augmented[column] = [value / scale for value in augmented[column]]
-        for row in range(size):
-            if row == column:
-                continue
-            factor = augmented[row][column]
-            augmented[row] = [
-                value - factor * pivot_value
-                for value, pivot_value in zip(augmented[row], augmented[column])
-            ]
-    return [augmented[row][-1] for row in range(size)]
-
-
-def _polynomial_derivative(coefficients: tuple[float, ...], t: float, order: int) -> float:
-    if order >= len(coefficients):
-        return 0.0
-    return sum(
-        coefficient * _falling_factorial(power, order) * t ** (power - order)
-        for power, coefficient in enumerate(coefficients)
-        if power >= order
-    )
-
-
-def _falling_factorial(value: int, order: int) -> int:
-    result = 1
-    for factor in range(order):
-        result *= value - factor
-    return result

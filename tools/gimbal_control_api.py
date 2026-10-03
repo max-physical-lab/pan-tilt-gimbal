@@ -1366,6 +1366,7 @@ class ApiState:
             result = self.motion_runtime.set_waypoints(
                 waypoints,
                 requested_duration_seconds=requested_duration_seconds,
+                allow_retarget=experiment_session_id is None,
             )
             self._t_ref_path_diagnostics = None
             for node_id in AXES:

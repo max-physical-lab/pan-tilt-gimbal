@@ -22,6 +22,7 @@ from .axis_calibration import (
     TILT_GEAR_REDUCTION_RATIO,
 )
 from .gimbal_can import DEFAULT_ENCODER_COUNTS_PER_REVOLUTION
+from .coordinated_retarget import CoordinatedRetargetPlanner
 from .motion import (
     AxisLimits,
     CoordinatedWaypointPlanner,
@@ -329,7 +330,7 @@ class PlannedMotionRuntime:
             node_id: _AxisMotionState(profile, limits=profile.limits)
             for node_id, profile in MOTION_AXIS_PROFILES.items()
         }
-        self._waypoint_planner: CoordinatedWaypointPlanner | None = None
+        self._waypoint_planner: CoordinatedWaypointPlanner | CoordinatedRetargetPlanner | None = None
         self._coordinated_path_axes: tuple[int, ...] | None = None
         self._coordinated_path_moving_axes: tuple[int, ...] | None = None
         self._waypoint_elapsed_seconds = 0.0
@@ -706,16 +707,25 @@ class PlannedMotionRuntime:
         destinations: Sequence[Mapping[int, float]],
         *,
         requested_duration_seconds: float | None = None,
+        allow_retarget: bool = True,
         now: float | None = None,
     ) -> dict[str, Any]:
         """Plan and start one synchronized route through exact Pan/Tilt points."""
 
+        if not isinstance(allow_retarget, bool):
+            raise ValueError("allow_retarget must be a boolean")
         now = time.monotonic() if now is None else now
         if not math.isfinite(now):
             raise ValueError("motion time must be finite monotonic time")
         with self._lock:
             if self._coordinated_path_axes is not None:
-                raise ValueError("a coordinated waypoint path is already active")
+                if not allow_retarget:
+                    raise ValueError("active path replacement is disabled for experiment-owned motion")
+                return self._retarget_active_path_locked(
+                    destinations,
+                    requested_duration_seconds=requested_duration_seconds,
+                    now=now,
+                )
             selected_axes = tuple(sorted(self._axes))
             start_positions: dict[int, float] = {}
             limits_by_axis: dict[int, AxisLimits] = {}
@@ -824,6 +834,134 @@ class PlannedMotionRuntime:
                 "path": planner.snapshot(),
                 "motion": self.snapshot(now=now),
             }
+
+    def _retarget_active_path_locked(
+        self,
+        destinations: Sequence[Mapping[int, float]],
+        *,
+        requested_duration_seconds: float | None,
+        now: float,
+    ) -> dict[str, Any]:
+        """Replace an executing static target without queuing an old target."""
+
+        planner = self._waypoint_planner
+        if planner is None:
+            raise ValueError("a coordinated path is waiting for feedback or stopping")
+        if requested_duration_seconds is not None:
+            raise ValueError(
+                "active path retarget does not accept an absolute requested duration; "
+                "the new target is planned from the current kinematic state"
+            )
+        if not isinstance(destinations, Sequence) or isinstance(destinations, (str, bytes)):
+            raise ValueError("destinations must be a sequence of waypoint maps")
+        if len(destinations) != 1:
+            raise ValueError("active path latest-wins accepts one static Pan/Tilt target")
+        axes = self._coordinated_path_axes or ()
+        selected_axes = tuple(sorted(self._axes))
+        if axes != selected_axes or any(
+            self._axes[axis].state not in {"moving", "settled"}
+            for axis in selected_axes
+        ):
+            raise ValueError("active path latest-wins requires both axes in a running coordinated path")
+
+        destination = destinations[0]
+        if not isinstance(destination, Mapping) or set(destination) != set(selected_axes):
+            raise ValueError("latest-wins target must contain exactly Pan and Tilt")
+        start_sample = planner.sample(self._waypoint_elapsed_seconds)
+        limits_by_axis: dict[int, AxisLimits] = {}
+        start_by_axis: dict[int, tuple[float, float, float, float]] = {}
+        for node_id in selected_axes:
+            state = self._axes[node_id]
+            if state.reference_coordinate_counts is None or state.limits is None:
+                raise ValueError("capture position references for both axes before retargeting")
+            limits_by_axis[node_id] = state.limits
+            start_by_axis[node_id] = start_sample[node_id]
+        retarget = CoordinatedRetargetPlanner(
+            limits_by_axis,
+            start_by_axis,
+            destination,
+        )
+        for node_id in selected_axes:
+            state = self._axes[node_id]
+            assert state.reference_coordinate_counts is not None
+            target_counts = state.profile.target_coordinate(
+                state.reference_coordinate_counts,
+                retarget.destination_by_axis[node_id],
+            )
+            if not -(1 << 23) < target_counts < (1 << 23):
+                raise ValueError(
+                    f"latest-wins target for axis {node_id} exceeds the signed 24-bit F5 coordinate range"
+                )
+
+        start_positions = {
+            axis: start_sample[axis][0] for axis in selected_axes
+        }
+        moving_axes = tuple(
+            axis
+            for axis in selected_axes
+            if any(abs(value) > 1e-12 for value in start_sample[axis][1:])
+            or not math.isclose(
+                retarget.destination_by_axis[axis],
+                start_positions[axis],
+                rel_tol=0.0,
+                abs_tol=1e-12,
+            )
+        )
+        summary = retarget.snapshot()
+        summary["supersedes_active_path"] = True
+        summary["superseded_target"] = {
+            str(axis): planner.points[-1][axis] for axis in selected_axes
+        }
+
+        self._waypoint_planner = retarget
+        self._waypoint_elapsed_seconds = 0.0
+        self._waypoint_summary = summary
+        self._waypoint_terminal_state = "complete"
+        self._coordinated_path_axes = selected_axes
+        self._coordinated_path_moving_axes = moving_axes
+        first_sample = retarget.sample(0.0)
+        for node_id in selected_axes:
+            state = self._axes[node_id]
+            state.generation += 1
+            state.intent_sequence += 1
+            state.target_deg = retarget.destination_by_axis[node_id]
+            state.state = "moving" if node_id in moving_axes else "settled"
+            state.write_error = None
+            state.tracking_error_degrees = None
+            state.tracking_speed_dps = None
+            state.tracking_samples = 0
+            state.stationary_feedback_samples = 0
+            state.endpoint_correction_attempts = 0
+            state.observed_peak_velocity_dps = 0.0
+            state.planned_profile = {
+                "duration_seconds": retarget.duration_seconds,
+                "planned_peak_velocity_dps": retarget.planned_peaks[node_id][0],
+                "planned_peak_acceleration_dps2": retarget.planned_peaks[node_id][1],
+                "planned_peak_jerk_dps3": retarget.planned_peaks[node_id][2],
+                "velocity_cap_reached": (
+                    retarget.planned_peaks[node_id][0]
+                    >= 0.9 * state.limits.max_velocity_dps
+                ),
+                "kind": "coordinated_latest_wins_retarget",
+            }
+            state.last_reference = MotionReference(
+                position_deg=first_sample[node_id][0],
+                velocity_dps=first_sample[node_id][1],
+                acceleration_dps2=first_sample[node_id][2],
+                jerk_dps3=first_sample[node_id][3],
+                active_mode=MotionMode.ANGLE,
+                target=state.target_deg,
+                intent_sequence=state.intent_sequence,
+                intent_age_seconds=0.0,
+                stale_transition=False,
+                trajectory_duration_seconds=retarget.duration_seconds,
+                trajectory_remaining_seconds=retarget.duration_seconds,
+            )
+        return {
+            "status": "accepted",
+            "path": dict(summary),
+            "motion": self.snapshot(now=now),
+        }
 
     def request_stop(self, node_id: int, *, now: float | None = None) -> dict[str, Any]:
         self._axis(node_id)
