@@ -28,6 +28,8 @@ class MonolithicCanOwnerAdapter:
                 raise RuntimeError("another experiment owns the control channel")
             if getattr(api, "_stationary_encoder_capture_reserved", False):
                 raise RuntimeError("stationary encoder capture owns CAN polling")
+            if getattr(api, "_power_off_in_progress", False):
+                raise RuntimeError("motor power-off transition blocks new workflow admission")
             owner = getattr(api, "_can_owner", None)
             if owner is None or not owner.running:
                 raise RuntimeError("the existing monolithic CAN owner is unavailable")
@@ -166,6 +168,31 @@ class MonolithicCanOwnerAdapter:
                     api._speed_lease_speed[axis] = 0
                     api._speed_last_command_at[axis] = 0.0
                     api._motion_sample_until[axis] = 0.0
+            api._control_priority.clear()
+            self._pinned_owner = None
+            return True
+
+    def release_workflow_lease_after_power_cut(self, session_id: str) -> bool:
+        """Release a workflow only after GPIO17 readback proves isolation."""
+        api = self._api
+        if api.motor_power.read().logical_on or api.motion_runtime.has_active_motion():
+            return False
+        if any(api.motion_runtime.has_reference(axis) for axis in (1, 2)):
+            return False
+        with api._motor_command_gate, api._experiment_lock:
+            if api.motor_power.read().logical_on:
+                return False
+            if api._experiment_session_id != session_id or api._experiment_motion_mode != self._lease_mode:
+                return False
+            api._experiment_session_id = None
+            api._experiment_motion_mode = None
+            with api._speed_generation_lock:
+                for axis in (1, 2):
+                    api._speed_lease_until[axis] = 0.0
+                    api._speed_lease_speed[axis] = 0
+                    api._speed_last_command_at[axis] = 0.0
+                    api._motion_sample_until[axis] = 0.0
+                    api._can_enabled_cache[axis] = None
             api._control_priority.clear()
             self._pinned_owner = None
             return True

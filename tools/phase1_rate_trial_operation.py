@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 import math
 import threading
 import time
+from dataclasses import replace
 from gimbalctl.phase1_study_coordinator_contracts import (
     AxisRateEvidence, RateTrialCancelled, RateTrialCompleted, RateTrialFailed,
     RateTrialPortResult, RateTrialRequest,
@@ -20,7 +21,6 @@ from gimbalctl.phase1_study_motion_acceptance import MotionAcceptanceEvidence, M
 from gimbalctl.phase1_study_path import CapturedEncoderReference
 from motion_trace_capture import MotionTraceCapture
 from gimbalctl.phase1_study_control import Phase1StudyControlPort
-from gimbalctl.pointing_geometry import PanTiltPointing, pan_tilt_coordinate_path_length_radians
 
 
 class Phase1RateTrialOperation:
@@ -58,13 +58,22 @@ class Phase1RateTrialOperation:
             result = RateTrialFailed(f"{type(error).__name__}: {error}", captured_reference=self._reference,
                                      raw_trace_evidence_by_axis=self._raw_trace_evidence())
         try:
-            self._cleanup_trial()
+            cleanup_evidence = self._cleanup_trial()
         except Exception as error:
             return RateTrialFailed(
                 f"trial cleanup failed: {type(error).__name__}: {error}",
                 captured_reference=self._reference,
                 raw_trace_evidence_by_axis=self._raw_trace_evidence(),
+                torque_release_evidence_by_axis=getattr(self, "_cleanup_evidence", {}),
             )
+        if any(row.get("confirmed") is not True for row in cleanup_evidence.values()):
+            return RateTrialFailed(
+                "trial torque-release cleanup was not confirmed",
+                captured_reference=self._reference,
+                raw_trace_evidence_by_axis=self._raw_trace_evidence(),
+                torque_release_evidence_by_axis=cleanup_evidence,
+            )
+        result = replace(result, torque_release_evidence_by_axis=cleanup_evidence)
         return result
 
     def _run(self) -> RateTrialCompleted:
@@ -332,7 +341,9 @@ class Phase1RateTrialOperation:
         )
         return built.policy_evidence
 
-    def _cleanup_trial(self) -> None:
+    def _cleanup_trial(self) -> dict[str, object]:
+        cleanup_evidence: dict[str, object] = {}
+        self._cleanup_evidence = cleanup_evidence
         if self.control.has_active_motion():
             for axis in (1, 2):
                 if self.control.has_active_motion():
@@ -346,11 +357,30 @@ class Phase1RateTrialOperation:
                 if response.get("status") != "ok" or self.control.has_reference(axis):
                     raise RuntimeError(f"axis {axis} position reference did not release: {response}")
         for axis in (1, 2):
-            response = self.control.set_can_enabled(axis, False)
-            if response.get("status") != "ok" or response.get("enabled") is not False:
-                raise RuntimeError(f"axis {axis} torque release was not confirmed: {response}")
-            if not self.control.can_enable_confirmed(axis, False):
-                raise RuntimeError(f"axis {axis} disabled readback is not confirmed")
+            record: dict[str, object] = {
+                "axis": axis,
+                "command_started_monotonic_ns": time.monotonic_ns(),
+                "command": {"enabled": False},
+            }
+            cleanup_evidence[str(axis)] = record
+            try:
+                response = self.control.set_can_enabled(axis, False)
+                record["command_response"] = dict(response)
+                record["command_completed_monotonic_ns"] = time.monotonic_ns()
+                readback = self.control.can_enable_confirmed(axis, False)
+                record["readback"] = {"enabled": False, "confirmed": readback}
+                record["readback_monotonic_ns"] = time.monotonic_ns()
+                record["confirmed"] = (
+                    response.get("status") == "ok"
+                    and response.get("enabled") is False
+                    and readback
+                )
+            except Exception as error:
+                record["error"] = f"{type(error).__name__}: {error}"
+                record["confirmed"] = False
+            if record["confirmed"] is not True:
+                raise RuntimeError(f"axis {axis} torque release/readback was not confirmed: {record}")
+        return cleanup_evidence
 
     def _wait_for_path(self) -> Mapping[str, object]:
         deadline = time.monotonic() + 2.0
@@ -391,19 +421,12 @@ class _Cancelled(RuntimeError):
 
 
 def _estimated_route_duration_seconds(request: RateTrialRequest) -> float:
-    points = request.path.round_trip_waypoints
-    length = math.fsum(
-        pan_tilt_coordinate_path_length_radians((
-            PanTiltPointing(left.pan_degrees, left.tilt_degrees),
-            PanTiltPointing(right.pan_degrees, right.tilt_degrees),
-        ))
-        for left, right in zip(points, points[1:])
-    )
+    length = request.path_length_radians
+    if length is None:
+        raise ValueError("rate trial requires the server-derived runtime curve length")
     if length <= 0:
         raise ValueError("rate trial route must have positive spherical length")
-    # T_ref is the time for pi radians. The runtime schedules this route using
-    # that same spherical path scale; using T_ref alone grossly overstates
-    # short-route deadlines.
+    # T_ref uses the runtime's normalized smooth planner curve length.
     estimate = request.t_ref_seconds * length / math.pi
     if estimate <= 0 or not math.isfinite(estimate):
         raise ValueError("rate trial route duration is not finite and positive")

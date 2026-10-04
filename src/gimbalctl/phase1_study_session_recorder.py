@@ -106,7 +106,7 @@ class Phase1StudySessionRecorder:
         status, reason, writes = _rate_trial_port_state(result, error)
         self._event(
             "rate_trial_port_finished",
-            "phase1.rate_trial_port_finished.v2",
+            "phase1.rate_trial_port_finished.v3",
             {
                 "session_id": self._session_id,
                 "target_rate_hz": request.target_rate_hz,
@@ -117,6 +117,9 @@ class Phase1StudySessionRecorder:
                 "successful_writes_per_segment": _counts(writes),
                 "captured_reference_0x31": _captured_reference(
                     None if result is None else result.captured_reference
+                ),
+                "torque_release_evidence_by_axis": (
+                    None if result is None else result.torque_release_evidence_by_axis
                 ),
             },
         )
@@ -196,6 +199,22 @@ class Phase1StudySessionRecorder:
             {
                 "session_id": self._session_id,
                 "error": error,
+            },
+        )
+
+    def power_cut_cleanup_fallback(self) -> None:
+        """Record physical isolation used after CAN cleanup was unavailable."""
+        self._evidence.append_event_with_backpressure(
+            "power_cut_cleanup_fallback",
+            monotonic_ns=time.monotonic_ns(),
+            deadline_monotonic=time.monotonic() + RAW_TRIAL_ARCHIVE_BACKPRESSURE_SECONDS,
+            data={
+                "schema": "phase1.power_cut_cleanup_fallback.v1",
+                "session_id": self._session_id,
+                "gpio17_off_readback": True,
+                "can_disable_acknowledged": False,
+                "drive_enable_readback": "unknown",
+                "owner_lease_release_basis": "confirmed_gpio17_power_isolation",
             },
         )
 

@@ -3,6 +3,8 @@ from __future__ import annotations
 from dataclasses import replace
 import math
 from pathlib import Path
+import sys
+import threading
 from types import SimpleNamespace
 
 import pytest
@@ -14,8 +16,11 @@ from gimbalctl.phase1_study_path import (
     Phase1StudyPath,
     TorqueReleaseCanaryAcknowledgement,
 )
+from gimbalctl.operator_motion_path import planner_path_metrics
 from gimbalctl.pointing_geometry import PanTiltPointing, pan_tilt_coordinate_path_length_radians
 from tools import phase1_study_service
+sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+from gimbal_control_api import ApiState
 
 
 def _path() -> Phase1StudyPath:
@@ -56,6 +61,18 @@ class _Control:
         self.references: set[int] = set()
         self.disable_failures_remaining = 0
         self.enabled = {1: True, 2: True}
+        self.power_off = False
+        self.planner_snapshot = {
+            "axes": {
+                str(axis): {
+                    "max_velocity_degrees_per_second": 100.0 if axis == 1 else 20.0,
+                    "max_acceleration_degrees_per_second_squared": 100.0,
+                    "max_jerk_degrees_per_second_cubed": 1000.0,
+                    "position_range_degrees": {"minimum": -1000.0, "maximum": 1000.0},
+                }
+                for axis in (1, 2)
+            }
+        }
 
     def reserve_study(self, session_id):
         if self.reserved is not None:
@@ -72,13 +89,10 @@ class _Control:
     def encoder_feedback_source(self, owner_id):
         return object()
 
-    def planner_minimum_duration_seconds(self, waypoints):
+    def planner_path_metrics(self, waypoints):
         self.planner_waypoints = waypoints
-        return 1.25
-
-    def planner_segment_duration_fractions(self, waypoints):
-        self.planner_waypoints = waypoints
-        return (0.4, 0.6)
+        metrics = planner_path_metrics(self.planner_snapshot, waypoints)
+        return replace(metrics, minimum_duration_seconds=1.25)
 
     def has_active_motion(self):
         return self.active
@@ -113,6 +127,17 @@ class _Control:
             return True
         return False
 
+    def release_study_lease_after_power_cut(self, session_id):
+        if self.power_off and self.reserved == session_id:
+            self.enabled = {1: None, 2: None}
+            self.released = session_id
+            self.reserved = None
+            return True
+        return False
+
+    def motor_power_is_off(self):
+        return self.power_off
+
 
 class _Application:
     instances = []
@@ -136,6 +161,9 @@ class _Application:
         self.snapshot = _snapshot(self.session_id, running=False)
         return self.snapshot
 
+    def record_power_cut_cleanup_fallback(self):
+        self.power_cut_fallback_recorded = True
+
 
 def test_service_composes_rate_only_application_and_holds_lease_until_cleanup(monkeypatch, tmp_path: Path) -> None:
     _Application.instances.clear()
@@ -146,9 +174,9 @@ def test_service_composes_rate_only_application_and_holds_lease_until_cleanup(mo
     result = service.start(_path())
     app = _Application.instances[-1]
     plan = app.kwargs["plan"]
-    expected = pan_tilt_coordinate_path_length_radians(
-        (PanTiltPointing(0, 0), PanTiltPointing(30, 45))
-    ) * 2
+    expected = planner_path_metrics(control.planner_snapshot,
+        [{1: 30, 2: 45}, {1: 0.0, 2: 0.0}]
+    ).curve_length_radians
     planar_approximation = 2 * math.hypot(math.radians(30), math.radians(45))
 
     assert result["status"] == "accepted"
@@ -156,7 +184,9 @@ def test_service_composes_rate_only_application_and_holds_lease_until_cleanup(mo
     assert plan.path_length_radians == pytest.approx(expected)
     assert plan.path_length_radians != pytest.approx(planar_approximation)
     assert plan.planner_minimum_seconds == 1.25
-    assert plan.segment_fractions == (0.4, 0.6)
+    assert plan.segment_fractions == pytest.approx(
+        planner_path_metrics(control.planner_snapshot, control.planner_waypoints).segment_duration_fractions
+    )
     assert control.planner_waypoints == [{1: 30, 2: 45}, {1: 0.0, 2: 0.0}]
     assert control.reserved == app.session_id
     assert control.released is None
@@ -170,6 +200,68 @@ def test_service_composes_rate_only_application_and_holds_lease_until_cleanup(mo
     assert control.disable_calls == [1, 2]
     assert control.released == app.session_id
     assert service.owner_close_blocked() is False
+
+
+def test_multiaxis_waypoint_t_ref_uses_runtime_curve_length_not_coordinate_polyline(
+    monkeypatch, tmp_path: Path
+) -> None:
+    _Application.instances.clear()
+    monkeypatch.setattr(phase1_study_service, "Phase1StudyApplication", _Application)
+    control = _Control()
+    path = Phase1StudyPath(
+        (PanTiltWaypoint(10, 1), PanTiltWaypoint(10, 31)),
+        TorqueReleaseCanaryAcknowledgement(
+            TORQUE_RELEASE_CANARY_CONFIRMATION, "2026-10-05T00:00:00Z"
+        ),
+    )
+    points = path.round_trip_waypoints
+    coordinate_polyline = math.fsum(
+        pan_tilt_coordinate_path_length_radians((
+            PanTiltPointing(left.pan_degrees, left.tilt_degrees),
+            PanTiltPointing(right.pan_degrees, right.tilt_degrees),
+        ))
+        for left, right in zip(points, points[1:])
+    )
+
+    service = phase1_study_service.Phase1StudyService(control, archive_root=tmp_path)
+    service.start(path)
+    plan = _Application.instances[-1].kwargs["plan"]
+
+    assert plan.path_length_radians == pytest.approx(
+        planner_path_metrics(control.planner_snapshot, control.planner_waypoints).curve_length_radians
+    )
+    assert plan.path_length_radians != pytest.approx(coordinate_polyline, rel=1e-3)
+
+
+def test_reviewed_full_range_multiaxis_route_admits_with_runtime_curve_scale(
+    monkeypatch, tmp_path: Path
+) -> None:
+    from gimbalctl.phase1_study_search_policy import t_ref_start_seconds
+
+    _Application.instances.clear()
+    monkeypatch.setattr(phase1_study_service, "Phase1StudyApplication", _Application)
+    control = _Control()
+    path = Phase1StudyPath(
+        (
+            PanTiltWaypoint(-60, 0),
+            PanTiltWaypoint(0, 60),
+            PanTiltWaypoint(60, 60),
+        ),
+        TorqueReleaseCanaryAcknowledgement(
+            TORQUE_RELEASE_CANARY_CONFIRMATION, "2026-10-05T00:00:00Z"
+        ),
+    )
+    service = phase1_study_service.Phase1StudyService(control, archive_root=tmp_path)
+
+    accepted = service.start(path)
+    plan = _Application.instances[-1].kwargs["plan"]
+    t_ref = t_ref_start_seconds(
+        planner_minimum_seconds=plan.planner_minimum_seconds,
+        path_length_radians=plan.path_length_radians,
+    )
+
+    assert accepted["status"] == "accepted"
+    assert t_ref * plan.path_length_radians / math.pi >= plan.planner_minimum_seconds
 
 
 def test_service_rejects_path_that_does_not_exercise_both_axes_before_reserving(tmp_path: Path) -> None:
@@ -342,3 +434,168 @@ def test_archive_artifact_rejects_session_symlink(tmp_path: Path) -> None:
 
     with pytest.raises(ValueError, match="symlink"):
         service.archive_artifact_path("phase1-rate-link", "samples.jsonl")
+
+
+def test_confirmed_gpio_power_cut_releases_study_lease_without_fabricating_can_ack(
+    monkeypatch, tmp_path: Path
+) -> None:
+    _Application.instances.clear()
+    monkeypatch.setattr(phase1_study_service, "Phase1StudyApplication", _Application)
+    control = _Control()
+    service = phase1_study_service.Phase1StudyService(control, archive_root=tmp_path)
+    accepted = service.start(_path())
+    session_id = accepted["session"]["session_id"]
+    control.power_off = True
+
+    resolution = service.confirm_power_cut(session_id, timeout_seconds=0.1)
+
+    assert resolution["status"] == "resolved"
+    assert resolution["lease_retained"] is False
+    assert control.disable_calls == []
+    assert control.enabled == {1: None, 2: None}
+    assert control.released == session_id
+    assert service.owner_close_blocked() is False
+
+
+def test_retried_power_cut_confirmation_records_one_fallback_event(monkeypatch, tmp_path: Path) -> None:
+    class _StillRunningApplication(_Application):
+        def __init__(self, **kwargs):
+            super().__init__(**kwargs)
+            self.fallback_record_count = 0
+
+        def wait(self, timeout_seconds=None):
+            return self.snapshot
+
+        def record_power_cut_cleanup_fallback(self):
+            self.fallback_record_count += 1
+
+    _StillRunningApplication.instances.clear()
+    monkeypatch.setattr(phase1_study_service, "Phase1StudyApplication", _StillRunningApplication)
+    control = _Control()
+    service = phase1_study_service.Phase1StudyService(control, archive_root=tmp_path)
+    accepted = service.start(_path())
+    session_id = accepted["session"]["session_id"]
+    control.power_off = True
+
+    first = service.confirm_power_cut(session_id, timeout_seconds=0)
+    second = service.confirm_power_cut(session_id, timeout_seconds=0)
+
+    assert first["status"] == second["status"] == "pending_worker"
+    assert _StillRunningApplication.instances[-1].fallback_record_count == 1
+    assert len(service._power_cut_sessions) == 1
+    assert len(service._power_cut_events_recorded) == 1
+
+
+def test_manual_power_off_cancels_real_study_application_without_gate_deadlock(
+    monkeypatch, tmp_path: Path,
+) -> None:
+    from gimbalctl.phase1_study_application import Phase1StudyApplication
+    from gimbalctl.phase1_study_coordinator_contracts import RateTrialFailed
+    from gimbalctl.phase1_study_archive_reader import read_phase1_archive
+    from phase1_study_application_helpers import EmptyFeedback
+
+    gpio = {"on": True}
+    api = SimpleNamespace(
+        _motor_command_gate=threading.RLock(),
+        _stationary_encoder_capture_reserved=False,
+        _power_off_in_progress=False,
+        motor_power=SimpleNamespace(read=lambda: SimpleNamespace(logical_on=gpio["on"])),
+    )
+    cleanup_acquired_gate = threading.Event()
+    worker_waiting_for_cut = threading.Event()
+
+    class BlockingOperation:
+        def cancel(self):
+            def simulated_can_stop_cleanup():
+                with api._motor_command_gate:
+                    cleanup_acquired_gate.set()
+            thread = threading.Thread(target=simulated_can_stop_cleanup)
+            thread.start()
+            thread.join(timeout=1)
+            assert not thread.is_alive(), "study cancel attempted to wait while power-off held CAN gate"
+
+        def wait(self):
+            worker_waiting_for_cut.set()
+            while gpio["on"]:
+                threading.Event().wait(0.005)
+            return RateTrialFailed(
+                "GPIO17 power cut interrupted torque release; CAN ACK unavailable",
+                torque_release_evidence_by_axis={
+                    "1": {"confirmed": False, "reason": "power_removed_before_can_ack"},
+                    "2": {"confirmed": False, "reason": "power_removed_before_can_ack"},
+                },
+            )
+
+    class BlockingPort:
+        def start_rate_trial(self, _request):
+            return BlockingOperation()
+
+    control = _Control()
+    feedback = EmptyFeedback()
+    control.encoder_feedback_source = lambda _owner: feedback
+    control.motor_power_is_off = lambda: not gpio["on"]
+
+    def release_after_power_cut(session_id):
+        if gpio["on"] or control.reserved != session_id:
+            return False
+        control.enabled = {1: None, 2: None}
+        control.released = session_id
+        control.reserved = None
+        return True
+
+    control.release_study_lease_after_power_cut = release_after_power_cut
+    actual_service = phase1_study_service.Phase1StudyService(control, archive_root=tmp_path)
+    monkeypatch.setattr(phase1_study_service, "Phase1RateTrialPort", lambda *_args: BlockingPort())
+    real_prepare = actual_service.prepare_power_off
+
+    class BoundedServiceProxy:
+        def prepare_power_off(self, *, timeout_seconds):
+            return real_prepare(timeout_seconds=0.0)
+
+        def confirm_power_cut(self, session_id, *, timeout_seconds):
+            return actual_service.confirm_power_cut(session_id, timeout_seconds=timeout_seconds)
+
+    api.phase1_study_service = BoundedServiceProxy()
+    api._set_motor_power_unlocked = lambda enabled, **_kwargs: (
+        gpio.__setitem__("on", enabled) or {"status": "ok", "enabled": enabled}
+    )
+    actual_service.start(_path())
+    app = actual_service._session
+    assert isinstance(app, Phase1StudyApplication)
+    assert worker_waiting_for_cut.wait(timeout=3)
+
+    result = ApiState.set_motor_power(api, False, manual_confirmation=True)
+    terminal = app.wait(timeout_seconds=2)
+
+    assert result["status"] == "ok"
+    assert cleanup_acquired_gate.is_set()
+    assert gpio["on"] is False
+    assert terminal.worker_running is False
+    assert actual_service.owner_close_blocked() is False
+    assert actual_service._power_cut_sessions == set()
+    assert actual_service._power_cut_events_recorded == set()
+    assert terminal.finalization is not None and terminal.finalization.sealed
+    assert terminal.finalization.manifest["state"] == "partial"
+    assert terminal.archive_directory is not None
+    diagnostics = []
+    _manifest, rows, _counts, _malformed, integrity = read_phase1_archive(
+        terminal.archive_directory, diagnostics, include_rows=True
+    )
+    finished = next(
+        row[1]["data"] for row in rows["event"]
+        if row[1].get("name") == "rate_trial_port_finished"
+    )
+    assert integrity["status"] == "partial"
+    assert not diagnostics
+    assert finished["status"] == "failed"
+    assert all(
+        evidence["confirmed"] is False
+        for evidence in finished["torque_release_evidence_by_axis"].values()
+    )
+    fallback = next(
+        row[1]["data"] for row in rows["event"]
+        if row[1].get("name") == "power_cut_cleanup_fallback"
+    )
+    assert fallback["gpio17_off_readback"] is True
+    assert fallback["can_disable_acknowledged"] is False
+    assert fallback["drive_enable_readback"] == "unknown"

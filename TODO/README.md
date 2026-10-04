@@ -15,7 +15,7 @@ Phase 0 的角速度模式要保留為獨立模式。Phase 1 的姿態模式是�
 
 **Lyra 狀態快照（2026-10-04 14:45 UTC；歷史讀回）：**當時 control runtime 的 source 與載入中的程序皆為 `f36526f`，服務健康，64/64 個 runtime artifact 相符；candidate status endpoint 回報沒有進行中的 session。這只確認該時間點的部署與服務狀態。API 提供的是單軸、單次 A→B candidate slice；Phase 1 完整路徑、100／200／500 Hz 資格流程及 `T_ref` 搜尋仍未接到 production CAN workflow，也沒有 Phase 1 實機運動結果。當時軟體回報 GPIO17 為 high、兩軸 driver disabled；這些狀態讀回不證明實際供電、保持力矩或機械是否移動。實際行程及周邊淨空仍待現場確認，因此尚未開始運動實驗。此快照不代表 Lyra 現在的狀態，也不改變下方計畫的 TODO／DONE 分類。
 
-**2026-10-05 source milestone（尚待獨立審查與部署）：**新的 worktree 已把 rate-only 100／200／500 Hz qualification 接入既有 monolithic CAN owner 與 `Phase1StudyApplication`，提供 session start/status/cancel/terminal cleanup recovery、伺服器推導 spherical route scale、實際 planner segment-time fractions、raw success/partial-failure trace archive，以及 metadata 和原始 artifact 下載。candidate 與 study workflow 只共用 neutral owner/evidence primitives。這只是待驗收程式碼，尚未合併、部署或碰硬體；不能據此宣稱 rate workflow 已在線上、實機可跑或任一更新率已通過。`T_ref` search operation port 仍未接線，Phase 1 真實運動實驗仍待完成。
+**2026-10-05 source milestone（尚待獨立審查與部署）：**新的 worktree 已把 rate-only 100／200／500 Hz qualification 接入既有 monolithic CAN owner 與 `Phase1StudyApplication`，提供 session start/status/cancel/cleanup recovery、由同一實際 smooth planner curve 推導的最短時間／`T_ref` 路徑長度／planner segment-time fractions、raw success/partial-failure trace archive，以及 metadata 和原始 artifact 下載。逐組 disable command、ACK、readback 和 monotonic 時間會封存；manual GPIO17 power-off 使用 gate 外 cancel/wait 與 admission barrier，超時後只有在 GPIO17 off readback 確認時才以物理隔離釋放 lease，並把 CAN disable/readback 明確記為 unknown。candidate 與 study workflow 只共用 neutral owner/evidence primitives。這只是待驗收程式碼，尚未合併、部署或碰硬體；不能據此宣稱 rate workflow 已在線上、實機可跑或任一更新率已通過。`T_ref` search operation port 仍未接線，Phase 1 真實運動實驗仍待完成。
 
 ## 工作順序與依賴
 

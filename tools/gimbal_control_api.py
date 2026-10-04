@@ -603,6 +603,7 @@ class ApiState:
         self._system_health_payload = _read_system_health()
         self._system_health_updated_at = time.monotonic()
         self._motor_command_gate = threading.RLock()
+        self._power_off_in_progress = False
         # Linearize generation changes with each complete trajectory F5 tick.
         # Callers hold this only around runtime mutations; the motion writer
         # acquires the CAN channel before entering this gate.
@@ -1291,6 +1292,11 @@ class ApiState:
             is_stop = path == "/api/motor/stop" or (
                 path == "/api/motor/speed" and speed_rpm == 0
             )
+            if getattr(self, "_power_off_in_progress", False) and not is_stop:
+                return HTTPStatus.CONFLICT, {
+                    "status": "error",
+                    "message": "motor power-off transition blocks new motor commands",
+                }
             if getattr(self, "_stationary_encoder_capture_reserved", False):
                 if not is_stop:
                     return HTTPStatus.CONFLICT, {
@@ -1706,25 +1712,29 @@ class ApiState:
 
     def set_planned_position_target(self, node_id: int, target_degrees: float) -> dict[str, Any]:
         _validate_axis(node_id)
-        if not self.motor_power.read().logical_on:
-            return {"status": "blocked", "node_id": node_id, "reason": "motor_power_gpio17_is_off"}
-        with self._speed_generation_lock:
-            can_enabled = self._can_enabled_cache.get(node_id)
-        if can_enabled is not True:
-            return {
-                "status": "blocked",
-                "node_id": node_id,
-                "reason": "CAN enable is not confirmed",
-            }
-        with self._position_setpoint_gate:
-            result = self.motion_runtime.set_target(node_id, target_degrees)
-        self._record_event(
-            "planned_position_target_accepted",
-            source="operator_panel",
-            reason="jerk_limited_absolute_target_accepted",
-            details={"node_id": node_id, **result},
-        )
-        return {"status": "accepted", "motion": result}
+        with self._motor_command_gate:
+            if getattr(self, "_power_off_in_progress", False):
+                return {"status": "blocked", "node_id": node_id,
+                        "reason": "motor_power_off_transition_in_progress"}
+            if not self.motor_power.read().logical_on:
+                return {"status": "blocked", "node_id": node_id, "reason": "motor_power_gpio17_is_off"}
+            with self._speed_generation_lock:
+                can_enabled = self._can_enabled_cache.get(node_id)
+            if can_enabled is not True:
+                return {
+                    "status": "blocked",
+                    "node_id": node_id,
+                    "reason": "CAN enable is not confirmed",
+                }
+            with self._position_setpoint_gate:
+                result = self.motion_runtime.set_target(node_id, target_degrees)
+            self._record_event(
+                "planned_position_target_accepted",
+                source="operator_panel",
+                reason="jerk_limited_absolute_target_accepted",
+                details={"node_id": node_id, **result},
+            )
+            return {"status": "accepted", "motion": result}
 
     def set_planned_waypoints(
         self,
@@ -1737,6 +1747,8 @@ class ApiState:
         """Start a synchronized, endpoint-stopped path through Pan/Tilt targets."""
 
         with self._motor_command_gate:
+            if getattr(self, "_power_off_in_progress", False):
+                return {"status": "blocked", "reason": "motor_power_off_transition_in_progress"}
             with self._experiment_lock:
                 owner_matches = (
                     experiment_session_id is not None
@@ -1853,6 +1865,8 @@ class ApiState:
         """Scale one coupled operator path from its captured-reference coordinates."""
 
         with self._motor_command_gate:
+            if getattr(self, "_power_off_in_progress", False):
+                return {"status": "blocked", "reason": "motor_power_off_transition_in_progress"}
             with self._experiment_lock:
                 if self._experiment_session_id is not None and self._experiment_session_id != experiment_session_id:
                     return {
@@ -5382,7 +5396,7 @@ class ApiState:
         *,
         manual_confirmation: bool = False,
     ) -> dict[str, Any]:
-        """Serialize GPIO17 changes against an active stationary capture."""
+        """Coordinate study teardown without holding its required CAN gate."""
         with self._motor_command_gate:
             if getattr(self, "_stationary_encoder_capture_reserved", False):
                 return {
@@ -5390,10 +5404,52 @@ class ApiState:
                     "enabled": self.motor_power.read().logical_on,
                     "reason": "finish or cancel the stationary Encoder capture before changing GPIO17",
                 }
-            return self._set_motor_power_unlocked(
-                enabled,
-                manual_confirmation=manual_confirmation,
-            )
+            if getattr(self, "_power_off_in_progress", False):
+                return {
+                    "status": "power_off_in_progress",
+                    "enabled": self.motor_power.read().logical_on,
+                    "reason": "motor power transition is being coordinated",
+                }
+            if enabled or not manual_confirmation:
+                return self._set_motor_power_unlocked(
+                    enabled, manual_confirmation=manual_confirmation,
+                )
+            self._power_off_in_progress = True
+
+        study_service = getattr(self, "phase1_study_service", None)
+        preparation = None
+        try:
+            # This wait must happen outside _motor_command_gate: cancel/cleanup
+            # must acquire that gate to stop and disable the drives.
+            if study_service is not None:
+                preparation = study_service.prepare_power_off(timeout_seconds=35.0)
+            try:
+                with self._motor_command_gate:
+                    result = self._set_motor_power_unlocked(
+                        False, manual_confirmation=manual_confirmation,
+                    )
+            except Exception:
+                if preparation is not None and study_service is not None:
+                    session_id = preparation.get("session_id")
+                    try:
+                        power_is_off = not self.motor_power.read().logical_on
+                    except Exception:
+                        power_is_off = False
+                    if isinstance(session_id, str) and power_is_off:
+                        study_service.confirm_power_cut(session_id, timeout_seconds=5.0)
+                raise
+            if preparation is not None and study_service is not None:
+                session_id = preparation.get("session_id")
+                if isinstance(session_id, str) and not self.motor_power.read().logical_on:
+                    result["phase1_study_power_cut_resolution"] = study_service.confirm_power_cut(
+                        session_id, timeout_seconds=5.0
+                    )
+                if preparation.get("cancel_error") is not None:
+                    result["phase1_study_cancel_error"] = preparation["cancel_error"]
+            return result
+        finally:
+            with self._motor_command_gate:
+                self._power_off_in_progress = False
 
     def _set_motor_power_unlocked(
         self,
@@ -5479,7 +5535,7 @@ class ApiState:
                                     enabled=False,
                                     timeout=POWER_CUT_CAN_TIMEOUT,
                                 )
-                                self._can_enabled_cache[node_id] = False
+                                self._can_enabled_cache[node_id] = False if disable_statuses else None
                                 result = {
                                     "node_id": node_id,
                                     "stop_command": "one_way_f6",

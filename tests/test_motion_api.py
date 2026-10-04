@@ -683,6 +683,53 @@ def test_stationary_capture_reservation_serializes_against_gpio_power_mutation()
     assert api.motor_power.read().logical_on is True
 
 
+def test_manual_power_off_releases_command_gate_while_phase1_cleanup_runs() -> None:
+    api = bare_api()
+    power = {"on": True}
+    api.motor_power = SimpleNamespace(
+        read=lambda: SimpleNamespace(logical_on=power["on"])
+    )
+    cleanup_acquired_gate = threading.Event()
+    calls = []
+
+    class StudyService:
+        def prepare_power_off(self, *, timeout_seconds):
+            calls.append(("prepare", timeout_seconds, api._power_off_in_progress))
+
+            def cleanup_needs_can_gate():
+                with api._motor_command_gate:
+                    cleanup_acquired_gate.set()
+
+            worker = threading.Thread(target=cleanup_needs_can_gate)
+            worker.start()
+            worker.join(timeout=1)
+            assert not worker.is_alive(), "power-off waited while holding CAN command gate"
+            return {"session_id": "phase1-rate-test", "session": {"worker_running": False}}
+
+        def confirm_power_cut(self, session_id, *, timeout_seconds):
+            calls.append(("confirm", session_id, power["on"]))
+            return {"status": "resolved", "lease_retained": False}
+
+    api.phase1_study_service = StudyService()
+
+    def set_power_unlocked(enabled, *, manual_confirmation=False):
+        assert api._motor_command_gate._is_owned()
+        power["on"] = enabled
+        return {"status": "ok", "enabled": enabled}
+
+    api._set_motor_power_unlocked = set_power_unlocked
+    result = api.set_motor_power(False, manual_confirmation=True)
+
+    assert result["status"] == "ok"
+    assert result["phase1_study_power_cut_resolution"]["lease_retained"] is False
+    assert cleanup_acquired_gate.is_set()
+    assert calls == [
+        ("prepare", 35.0, True),
+        ("confirm", "phase1-rate-test", False),
+    ]
+    assert api._power_off_in_progress is False
+
+
 def test_position_speed_feedback_due_axis_selection_is_round_robin() -> None:
     assert _next_due_position_speed_axis([1, 2], None) == 1
     assert _next_due_position_speed_axis([1, 2], 1) == 2

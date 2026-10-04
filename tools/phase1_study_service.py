@@ -16,7 +16,6 @@ from gimbalctl.phase1_study_archive import ClockAnchor
 from gimbalctl.phase1_study_archive_reader import read_phase1_archive
 from gimbalctl.monolithic_can_owner_control import CanOwnerBinding
 from gimbalctl.phase1_study_path import Phase1StudyPath
-from gimbalctl.pointing_geometry import PanTiltPointing, pan_tilt_coordinate_path_length_radians
 
 from phase1_rate_trial_port import Phase1RateTrialPort
 
@@ -30,6 +29,8 @@ class Phase1StudyService:
         self._lock = threading.RLock()
         self._session: Phase1StudyApplication | None = None
         self._binding: CanOwnerBinding | None = None
+        self._power_cut_sessions: set[str] = set()
+        self._power_cut_events_recorded: set[str] = set()
 
     def start(self, path: Phase1StudyPath) -> dict[str, object]:
         if not isinstance(path, Phase1StudyPath):
@@ -49,25 +50,19 @@ class Phase1StudyService:
                 if source is None:
                     raise RuntimeError("pinned CAN owner has no live Encoder feedback source")
                 points = path.round_trip_waypoints
-                spherical_segments = tuple(
-                    pan_tilt_coordinate_path_length_radians((
-                        PanTiltPointing(left.pan_degrees, left.tilt_degrees),
-                        PanTiltPointing(right.pan_degrees, right.tilt_degrees),
-                    ))
-                    for left, right in zip(points, points[1:])
-                )
-                path_length = math.fsum(spherical_segments)
-                if path_length <= 0:
-                    raise ValueError("study route must have nonzero spherical path length")
                 planner_waypoints = [
                     {1: point.pan_degrees, 2: point.tilt_degrees}
                     for point in points[1:]
                 ]
-                planner_minimum = self.control.planner_minimum_duration_seconds(planner_waypoints)
-                segment_fractions = self.control.planner_segment_duration_fractions(planner_waypoints)
+                planner_metrics = self.control.planner_path_metrics(planner_waypoints)
+                path_length = planner_metrics.curve_length_radians
+                if path_length <= 0:
+                    raise ValueError("study route must have nonzero runtime planner curve length")
+                planner_minimum = planner_metrics.minimum_duration_seconds
+                segment_fractions = planner_metrics.segment_duration_fractions
                 if planner_minimum <= 0:
                     raise RuntimeError("configured planner returned a non-positive path minimum")
-                if len(segment_fractions) != len(spherical_segments) or not math.isclose(
+                if len(segment_fractions) != 2 * len(path.waypoints) or not math.isclose(
                     math.fsum(segment_fractions), 1.0, rel_tol=1e-9, abs_tol=1e-9
                 ):
                     raise RuntimeError("configured planner returned invalid segment duration fractions")
@@ -86,7 +81,10 @@ class Phase1StudyService:
                     session_id=session_id,
                     current_feedback=lambda: self.control.encoder_feedback_source(binding.instance_id),
                     cleanup_confirmed=lambda: self._cleanup_session(session_id),
-                    cancel_active=self._cancel_motion,
+                    # The cancellable trial handle owns the one controlled
+                    # stop request; a second application callback here would
+                    # issue a duplicate stop against the same path.
+                    cancel_active=None,
                     clock_anchor=ClockAnchor.capture(),
                     expected_encoder_source=binding.encoder_sources_by_axis,
                 )
@@ -115,6 +113,84 @@ class Phase1StudyService:
             if session_id is not None and session_id != session.session_id:
                 raise RuntimeError("session_id does not match the active study")
         return {"status": "ok", "session": _snapshot_dict(session.cancel())}
+
+    def prepare_power_off(self, *, timeout_seconds: float) -> dict[str, object] | None:
+        """Cancel and join a study without holding the API's CAN command gate."""
+        with self._lock:
+            session = self._session
+            if session is None:
+                return None
+            session_id = session.session_id
+        deadline = time.monotonic() + max(0.0, timeout_seconds)
+        cancel_error = None
+        if session.status().worker_running:
+            cancel_errors: list[str] = []
+
+            def request_cancel() -> None:
+                try:
+                    session.cancel()
+                except Exception as error:
+                    cancel_errors.append(f"{type(error).__name__}: {error}")
+
+            cancel_thread = threading.Thread(
+                target=request_cancel, name="phase1-power-off-cancel", daemon=True
+            )
+            cancel_thread.start()
+            cancel_thread.join(max(0.0, deadline - time.monotonic()))
+            snapshot = session.wait(timeout_seconds=max(0.0, deadline - time.monotonic()))
+            if cancel_errors:
+                cancel_error = cancel_errors[0]
+            elif cancel_thread.is_alive():
+                cancel_error = "cancellation callback exceeded the power-off coordination timeout"
+        else:
+            snapshot = session.status()
+        return {
+            "session_id": session_id,
+            "session": _snapshot_dict(snapshot),
+            "cancel_error": cancel_error,
+        }
+
+    def confirm_power_cut(self, session_id: str, *, timeout_seconds: float = 5.0) -> dict[str, object]:
+        """Resolve a timed-out trial after GPIO17 readback proves isolation."""
+        self._validate_session_id(session_id)
+        with self._lock:
+            session = self._session
+            if session is None or session.session_id != session_id:
+                return {"status": "no_active_session", "lease_retained": self._binding is not None}
+            if self._binding is None:
+                return {"status": "already_released", "lease_retained": False}
+            if not self.control.motor_power_is_off():
+                raise RuntimeError("cannot resolve study lease without GPIO17-off readback")
+            self._power_cut_sessions.add(session_id)
+            record_fallback = session_id not in self._power_cut_events_recorded
+            self._power_cut_events_recorded.add(session_id)
+            if record_fallback:
+                try:
+                    # Serialize this append against _cleanup_session: once its
+                    # fallback lease release succeeds, the app may seal the
+                    # archive immediately.
+                    session.record_power_cut_cleanup_fallback()
+                except Exception:
+                    self._power_cut_events_recorded.discard(session_id)
+                    raise
+        session.wait(timeout_seconds=timeout_seconds)
+        with self._lock:
+            terminal = not session.status().worker_running
+        if terminal:
+            recovered = self._cleanup_session(session_id)
+            snapshot = session.status()
+            if recovered and snapshot.state.value == "finalization_pending":
+                snapshot = session.retry_finalization()
+            else:
+                snapshot = session.status()
+        else:
+            recovered = False
+            snapshot = session.status()
+        return {
+            "status": "resolved" if recovered else "pending_worker",
+            "session": _snapshot_dict(snapshot),
+            "lease_retained": self._binding is not None,
+        }
 
     def recover_cleanup(self, session_id: str) -> dict[str, object]:
         """Retry safe hardware cleanup and any pending archive finalization."""
@@ -244,6 +320,14 @@ class Phase1StudyService:
         with self._lock:
             if self._binding is None:
                 return True
+            power_cut = session_id in self._power_cut_sessions
+            if power_cut and self.control.motor_power_is_off():
+                released = self.control.release_study_lease_after_power_cut(session_id)
+                if released:
+                    self._binding = None
+                    self._power_cut_sessions.discard(session_id)
+                    self._power_cut_events_recorded.discard(session_id)
+                return released
         errors: list[str] = []
         if self.control.has_active_motion():
             try:

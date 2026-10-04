@@ -60,6 +60,13 @@ class OperatorTRefPathScale:
         }
 
 
+@dataclass(frozen=True, slots=True)
+class PlannerPathMetrics:
+    minimum_duration_seconds: float
+    curve_length_radians: float
+    segment_duration_fractions: tuple[float, ...]
+
+
 class CoordinatedMotionRuntimePort(Protocol):
     """Small runtime surface owned by the existing motion controller."""
 
@@ -245,6 +252,32 @@ def planner_segment_duration_fractions(
     planner = CoordinatedWaypointPlanner(limits_by_axis, {1: 0.0, 2: 0.0}, waypoints)
     total = planner.duration_seconds
     return tuple(duration / total for duration in planner.segment_durations)
+
+
+def planner_path_metrics(
+    motion_snapshot: Mapping[str, Any],
+    waypoints: Sequence[Mapping[int, float]],
+) -> PlannerPathMetrics:
+    """Calculate duration, curve scale, and segment timing from one planner."""
+    axes = motion_snapshot.get("axes")
+    if not isinstance(axes, Mapping):
+        raise ValueError("position-control axis configuration is unavailable")
+    limits_by_axis: dict[int, AxisLimits] = {}
+    for node_id in (1, 2):
+        axis_state = axes.get(str(node_id))
+        if not isinstance(axis_state, Mapping):
+            raise ValueError(f"configured limits for axis {node_id} are unavailable")
+        limits = _snapshot_axis_limits(axis_state)
+        if limits is None:
+            raise ValueError(f"configured limits for axis {node_id} are invalid")
+        limits_by_axis[node_id] = limits
+    planner = CoordinatedWaypointPlanner(limits_by_axis, {1: 0.0, 2: 0.0}, waypoints)
+    total_duration = planner.duration_seconds
+    return PlannerPathMetrics(
+        planner.minimum_duration_seconds,
+        normalized_pan_tilt_curve_length_radians(planner, pan_axis=1, tilt_axis=2),
+        tuple(duration / total_duration for duration in planner.segment_durations),
+    )
 
 
 def start_operator_t_ref_path(

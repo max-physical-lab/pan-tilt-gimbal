@@ -277,6 +277,15 @@ class Phase1StudyApplication:
         self._finalize()
         return self.status()
 
+    def record_power_cut_cleanup_fallback(self) -> None:
+        """Append confirmed GPIO isolation evidence before retrying a pending seal."""
+        with self._lock:
+            if not self._started or (
+                self._finalization is not None and self._finalization.sealed
+            ):
+                raise RuntimeError("power-cut evidence cannot be appended to a sealed session")
+        self._recorder.power_cut_cleanup_fallback()
+
     def _run(self) -> None:
         try:
             result = self._coordinator.run()

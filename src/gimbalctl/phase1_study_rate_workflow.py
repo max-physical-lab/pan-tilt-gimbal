@@ -69,7 +69,9 @@ class Phase1RateQualificationWorkflow:
             terminal_outcome: StudyOutcome | None = None
             terminal_reason: str | None = None
             for number in range(1, RATE_TRIALS_PER_LEVEL + 1):
-                request = RateTrialRequest(rate, start_t_ref, number, self.plan.path)
+                request = RateTrialRequest(
+                    rate, start_t_ref, number, self.plan.path, self.plan.path_length_radians
+                )
                 try:
                     result = self.port.run_rate_trial(request)
                 except Exception as error:

@@ -6,8 +6,8 @@ from typing import Any
 
 from gimbalctl.monolithic_can_owner_control import CanOwnerBinding, JsonMapping
 from gimbalctl.operator_motion_path import (
-    minimum_planner_duration_seconds,
-    planner_segment_duration_fractions,
+    PlannerPathMetrics,
+    planner_path_metrics,
 )
 from monolithic_can_owner_adapter import MonolithicCanOwnerAdapter
 
@@ -27,14 +27,17 @@ class Phase1StudyApiAdapter(MonolithicCanOwnerAdapter):
     def pin_study_owner(self, session_id: str) -> CanOwnerBinding:
         return super().pin_owner(session_id)
 
-    def planner_minimum_duration_seconds(self, waypoints: list[dict[int, float]]) -> float:
-        return minimum_planner_duration_seconds(self._api.motion_runtime.snapshot(), waypoints)
-
-    def planner_segment_duration_fractions(self, waypoints: list[dict[int, float]]) -> tuple[float, ...]:
-        return planner_segment_duration_fractions(self._api.motion_runtime.snapshot(), waypoints)
+    def planner_path_metrics(self, waypoints: list[dict[int, float]]) -> PlannerPathMetrics:
+        return planner_path_metrics(self._api.motion_runtime.snapshot(), waypoints)
 
     def release_study_lease_if_safe(self, session_id: str, *, cleanup_confirmed: bool) -> bool:
         return self.release_workflow_lease_if_safe(session_id, cleanup_confirmed=cleanup_confirmed)
+
+    def motor_power_is_off(self) -> bool:
+        return not self._api.motor_power.read().logical_on
+
+    def release_study_lease_after_power_cut(self, session_id: str) -> bool:
+        return self.release_workflow_lease_after_power_cut(session_id)
 
     def set_update_rate(self, update_rate_hz: int) -> JsonMapping:
         with self._api._position_setpoint_gate:

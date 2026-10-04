@@ -283,6 +283,26 @@ class Phase1StudyEvidenceSession:
             raise RuntimeError("Phase 1 evidence archive has not started")
         return archive.append_event(name, monotonic_ns=monotonic_ns, data=data)
 
+    def append_event_with_backpressure(
+        self,
+        name: str,
+        *,
+        monotonic_ns: int,
+        data: dict[str, object],
+        deadline_monotonic: float,
+    ) -> int:
+        """Append a lifecycle event with bounded writer backpressure."""
+        with self._lock:
+            archive = self._archive
+        if archive is None:
+            raise RuntimeError("Phase 1 evidence archive has not started")
+        return archive.append_event_with_backpressure(
+            name,
+            monotonic_ns=monotonic_ns,
+            data=data,
+            deadline_monotonic=deadline_monotonic,
+        )
+
     def append_sample(self, name: str, *, monotonic_ns: int, data: dict[str, object]) -> int:
         """Append a source sample without exposing the archive writer itself."""
 

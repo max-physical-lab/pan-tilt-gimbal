@@ -223,6 +223,22 @@ class Phase1StudyArchive:
 
         return self._append("event", name, monotonic_ns, data)
 
+    def append_event_with_backpressure(
+        self,
+        name: str,
+        *,
+        monotonic_ns: int,
+        data: dict[str, object],
+        deadline_monotonic: float,
+    ) -> int:
+        """Append a critical lifecycle event while respecting the bounded writer."""
+        if not math.isfinite(deadline_monotonic):
+            raise ValueError("archive append deadline must be finite")
+        return self._append(
+            "event", name, monotonic_ns, data,
+            deadline_monotonic=deadline_monotonic,
+        )
+
     def append_sample(self, name: str, *, monotonic_ns: int, data: dict[str, object]) -> int:
         """Queue a sample; return its ingestion sequence without waiting for disk I/O."""
 

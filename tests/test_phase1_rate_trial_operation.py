@@ -32,13 +32,27 @@ def _request() -> RateTrialRequest:
             TORQUE_RELEASE_CANARY_CONFIRMATION, "2026-10-05T00:00:00Z"
         ),
     )
-    return RateTrialRequest(100, 1.5, 1, path)
+    return RateTrialRequest(100, 1.5, 1, path, 1.0)
 
 
 def test_candidate_and_study_adapters_share_neutral_owner_boundary() -> None:
     assert not issubclass(Phase1StudyApiAdapter, Phase1CandidateApiAdapter)
     assert Phase1CandidateApiAdapter.__bases__[0].__name__ == "MonolithicCanOwnerAdapter"
     assert Phase1StudyApiAdapter.__bases__[0].__name__ == "MonolithicCanOwnerAdapter"
+
+
+def test_power_off_barrier_rejects_new_workflow_reservation() -> None:
+    api = SimpleNamespace(
+        _motor_command_gate=threading.RLock(),
+        _experiment_lock=threading.RLock(),
+        _experiment_session_id=None,
+        _experiment_motion_mode=None,
+        _stationary_encoder_capture_reserved=False,
+        _power_off_in_progress=True,
+    )
+
+    with pytest.raises(RuntimeError, match="power-off transition"):
+        Phase1StudyApiAdapter(api).reserve_study("new-session")
 
 
 def test_study_adapter_rechecks_pinned_owner_immediately_before_path_admission() -> None:
@@ -160,7 +174,8 @@ class _Feedback:
 
 
 class _OperationControl:
-    def __init__(self, *, current_owner=True, cancel_on_rate=False, block_path=False):
+    def __init__(self, *, current_owner=True, cancel_on_rate=False, block_path=False,
+                 fail_disable_axis=None):
         self.current_owner = current_owner
         self.cancel_on_rate = cancel_on_rate
         self.block_path = block_path
@@ -171,10 +186,13 @@ class _OperationControl:
         self.active = False
         self.waypoint_call = None
         self.path_id = "path-test"
+        self.fail_disable_axis = fail_disable_axis
 
     def owner_is_current(self, _owner): return self.current_owner
     def can_enable_confirmed(self, axis, enabled): return self.enabled[axis] is enabled
     def set_can_enabled(self, axis, enabled):
+        if not enabled and axis == self.fail_disable_axis:
+            return {"status": "error", "enabled": True, "error": "ack missing"}
         self.enabled[axis] = enabled
         self.cleanup.append(("enable", axis, enabled))
         return {"status": "ok", "enabled": enabled}
@@ -398,6 +416,13 @@ def test_operation_happy_path_reduces_full_feedback_and_returns_raw_archive_rows
     assert all(item.evidence.encoder_rate_hz is not None for item in result.axis_evidence)
     assert all(len(axis.endpoint_samples) == 3 for axis in result.motion_evidence.axes)
     assert result.successful_writes_per_segment == (5, 5, 5, 5)
+    assert set(result.torque_release_evidence_by_axis) == {"1", "2"}
+    assert all(
+        row["confirmed"] is True
+        and row["readback"]["enabled"] is False
+        and row["readback_monotonic_ns"] >= row["command_started_monotonic_ns"]
+        for row in result.torque_release_evidence_by_axis.values()
+    )
     assert set(result.raw_trace_evidence_by_axis) == {"1", "2"}
     for axis in ("1", "2"):
         evidence = result.raw_trace_evidence_by_axis[axis]
@@ -426,6 +451,45 @@ def test_operation_happy_path_reduces_full_feedback_and_returns_raw_archive_rows
     assert {row["family"] for row in persisted} == {
         "f5_rows", "encoder_rows", "speed_rows", "feedback_cycles"
     }
+    finished = next(
+        row[1]["data"] for row in rows["event"]
+        if row[1].get("name") == "rate_trial_port_finished"
+    )
+    archived_release = finished["torque_release_evidence_by_axis"]
+    assert archived_release == result.torque_release_evidence_by_axis
+    assert all(item["command"]["enabled"] is False for item in archived_release.values())
+
+
+def test_unconfirmed_torque_release_is_failed_and_archive_keeps_partial_ack_evidence(
+    tmp_path: Path,
+) -> None:
+    control = _OperationControl(fail_disable_axis=2)
+    result = Phase1RateTrialOperation(
+        control, "session", "owner", _request(), {1: "poll", 2: "poll"}
+    ).wait()
+
+    assert result.__class__.__name__ == "RateTrialFailed"
+    assert "torque release/readback was not confirmed" in result.reason
+    assert result.torque_release_evidence_by_axis["1"]["confirmed"] is True
+    assert result.torque_release_evidence_by_axis["2"]["confirmed"] is False
+    archive = Phase1StudyArchive.create(
+        tmp_path, session_id="phase1-operation-release-failed", anchor=ClockAnchor.capture()
+    )
+    Phase1StudySessionRecorder(archive, "phase1-operation-release-failed").rate_trial_port_finished(
+        _request(), result, None
+    )
+    archive.finalize()
+    diagnostics = []
+    _manifest, rows, _counts, _malformed, _integrity = read_phase1_archive(
+        archive.directory, diagnostics, include_rows=True
+    )
+    finished = next(
+        row[1]["data"] for row in rows["event"]
+        if row[1].get("name") == "rate_trial_port_finished"
+    )
+    assert not diagnostics
+    assert finished["status"] == "failed"
+    assert finished["torque_release_evidence_by_axis"]["2"]["confirmed"] is False
 
 
 def test_operation_times_out_with_controlled_stop_and_cleanup(monkeypatch) -> None:
@@ -457,7 +521,7 @@ def test_short_route_motion_deadline_uses_route_scale_and_is_bounded() -> None:
         TorqueReleaseCanaryAcknowledgement(
             TORQUE_RELEASE_CANARY_CONFIRMATION, "2026-10-05T00:00:00Z"
         ),
-    ))
+    ), 0.0005)
     route_duration = _estimated_route_duration_seconds(short)
 
     assert route_duration < 0.01

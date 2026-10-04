@@ -111,6 +111,7 @@ class RateTrialRequest:
     t_ref_seconds: float
     trial_number: int
     path: Phase1StudyPath
+    path_length_radians: float | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.path, Phase1StudyPath):
@@ -126,6 +127,7 @@ class RateTrialCompleted:
     successful_writes_per_segment: tuple[int, ...] | None
     captured_reference: CapturedEncoderReference
     raw_trace_evidence_by_axis: Mapping[str, object] | None = None
+    torque_release_evidence_by_axis: Mapping[str, object] | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.captured_reference, CapturedEncoderReference):
@@ -138,6 +140,7 @@ class RateTrialCancelled:
     successful_writes_per_segment: tuple[int, ...] | None = None
     captured_reference: CapturedEncoderReference | None = None
     raw_trace_evidence_by_axis: Mapping[str, object] | None = None
+    torque_release_evidence_by_axis: Mapping[str, object] | None = None
 
     def __post_init__(self) -> None:
         _validate_optional_capture(self.captured_reference)
@@ -149,6 +152,7 @@ class RateTrialFailed:
     successful_writes_per_segment: tuple[int, ...] | None = None
     captured_reference: CapturedEncoderReference | None = None
     raw_trace_evidence_by_axis: Mapping[str, object] | None = None
+    torque_release_evidence_by_axis: Mapping[str, object] | None = None
 
     def __post_init__(self) -> None:
         _validate_optional_capture(self.captured_reference)
