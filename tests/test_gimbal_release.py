@@ -569,10 +569,11 @@ def test_component_map_pins_migration_and_refuses_initial_tft_deployers():
 
 def test_control_runtime_api_facade_and_local_panel_paths_have_explicit_owners() -> None:
     release.validate_component_map()
-    assert release.component_for_path("tools/gimbal_control_core.py") == "gimbal-control-runtime"
+    assert release.component_for_path("tools/gimbal_control_core.py") == "gimbal-api"
     assert release.component_for_path("tools/gimbal_control_start_guard.py") == "gimbal-control-runtime"
     assert release.component_for_path("tools/gimbal_camera_host.py") == "gimbal-control-runtime"
-    assert release.component_for_path("src/gimbalctl/control_rpc.py") == "gimbal-control-runtime"
+    assert release.component_for_path("src/gimbalctl/control_rpc.py") == "gimbal-api"
+    assert release.component_for_path("deploy/pan-tilt-gimbal-control.service") == "gimbal-api"
     assert release.component_for_path("tools/gimbal_control_api_facade.py") == "gimbal-api"
     assert release.component_for_path("deploy/pan-tilt-gimbal-api.service.d/90-control-facade.conf") == "gimbal-api"
     assert release.component_for_path("deploy/com.chenliangyu.pan-tilt-gimbal-panel.plist") == "local-panel"
@@ -590,6 +591,50 @@ def test_control_runtime_api_facade_and_local_panel_paths_have_explicit_owners()
     assert release.COMPONENTS["gimbal-api"]["supported"] is False
     assert release.COMPONENTS["local-panel"]["supported"] is False
     assert release.COMPONENTS["tailnet-panel"]["supported"] is True
+
+
+def test_split_gimbal_api_paths_stay_unsupported_and_outside_monolithic_release(tmp_path: Path) -> None:
+    split_paths = {
+        "src/gimbalctl/control_rpc.py",
+        "tools/gimbal_control_core.py",
+        "deploy/pan-tilt-gimbal-control.service",
+    }
+    root = tmp_path / release.REPOSITORY_NAME
+    root.mkdir()
+    git, _wrapper, _engine = make_control_runtime_git()
+    for path in split_paths:
+        git.files[path] = ("100644", f"split API/core source: {path}\n".encode())
+    git.changes.extend(("M", path) for path in sorted(split_paths))
+
+    manifest = release.build_manifest(
+        root,
+        "base",
+        git=git,
+        selected_component="gimbal-control-runtime",
+        created_at_utc="2026-10-04T00:00:00Z",
+    )
+
+    selected = release._selected_runtime_component(manifest)
+    split = next(item for item in manifest["components"] if item["id"] == "gimbal-api")
+    assert selected["services"] == [release._service("pan-tilt-gimbal-api.service", "restart")]
+    assert set(selected["changed_paths"]).isdisjoint(split_paths)
+    assert set(split["changed_paths"]) == split_paths
+    assert split["services"] == [
+        release._service("pan-tilt-gimbal-control.service", "restart"),
+        release._service("pan-tilt-gimbal-api.service", "restart"),
+    ]
+    assert split["apply_supported"] is False
+    assert split["deployer"] is None
+    assert split["transfer_artifacts"] == []
+
+    with pytest.raises(release.ReleaseError, match="Selected runtime component is unsupported for release apply: gimbal-api"):
+        release.build_manifest(
+            root,
+            "base",
+            git=git,
+            selected_component="gimbal-api",
+            created_at_utc="2026-10-04T00:00:00Z",
+        )
 
 
 def test_phase1_study_sources_are_exact_no_service_evidence_paths() -> None:

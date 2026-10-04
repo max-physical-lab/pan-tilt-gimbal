@@ -384,16 +384,19 @@ COMPONENTS: dict[str, dict[str, Any]] = {
         "reason": None,
     },
     "gimbal-api": {
-        "description": "HTTP API facade without CAN-device ownership",
+        "description": "Split CAN control core and HTTP API facade",
         "host": LYRA_HOST,
         "target": LYRA_TARGET,
-        "services": [_service("pan-tilt-gimbal-api.service", "restart")],
+        "services": [
+            _service("pan-tilt-gimbal-control.service", "restart"),
+            _service("pan-tilt-gimbal-api.service", "restart"),
+        ],
         "deployer": None,
         "artifact_paths": [],
         "generated_artifacts": [],
         "deployer_sha256": None,
         "supported": False,
-        "reason": "A facade-only release adapter must first verify the split runtime and process identities.",
+        "reason": "The split API/core stack requires a separately reviewed atomic owner-handoff release adapter.",
     },
     "imu-observer": {
         "description": "Non-actuating IMU and encoder observer",
@@ -691,7 +694,12 @@ SERVICE_ACTION_ALLOWLIST: dict[str, frozenset[tuple[str, str]]] = {
             ("pan-tilt-gimbal-api.service", "restart"),
         }
     ),
-    "gimbal-api": frozenset({("pan-tilt-gimbal-api.service", "restart")}),
+    "gimbal-api": frozenset(
+        {
+            ("pan-tilt-gimbal-control.service", "restart"),
+            ("pan-tilt-gimbal-api.service", "restart"),
+        }
+    ),
     "imu-observer": frozenset({("pan-tilt-gimbal-imu-observer.service", "restart")}),
     "fan-control": frozenset({("pan-tilt-gimbal-fan-api.service", "restart")}),
     "camera-stream": frozenset({("pan-tilt-gimbal-camera.service", "install-disabled")}),
@@ -832,17 +840,17 @@ CONTROL_RUNTIME_PATHS = {
     "src/gimbalctl/trajectory_polynomial.py",
     "src/gimbalctl/motion_speed_ladder_runtime.py",
     "src/gimbalctl/motion_duration_study_runtime.py",
-    "src/gimbalctl/control_rpc.py",
     "src/gimbalctl/mutation_idempotency.py",
     "src/gimbalctl/release_identity.py",
-    "tools/gimbal_control_core.py",
     "tools/gimbal_control_start_guard.py",
     "tools/gimbal_control_api.py",
     "tools/gimbal_camera_host.py",
-    "deploy/pan-tilt-gimbal-control.service",
 }
-API_FACADE_PATHS = {
+GIMBAL_API_PATHS = {
+    "src/gimbalctl/control_rpc.py",
+    "tools/gimbal_control_core.py",
     "tools/gimbal_control_api_facade.py",
+    "deploy/pan-tilt-gimbal-control.service",
     "deploy/pan-tilt-gimbal-api.service",
     "deploy/pan-tilt-gimbal-api.service.d/90-control-facade.conf",
 }
@@ -978,7 +986,7 @@ def component_for_path(path: str) -> str:
         return "gimbal-control-runtime"
     if path in EXPERIMENT_SOURCE_PATHS:
         return "experiment-evidence"
-    if path in API_FACADE_PATHS:
+    if path in GIMBAL_API_PATHS:
         return "gimbal-api"
     if path in OBSERVER_PATHS:
         return "imu-observer"
