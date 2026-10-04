@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import shutil
 import subprocess
+from pathlib import Path
 
 import pytest
 
@@ -35,6 +36,18 @@ def test_stale_status_locks_torque_and_power_on_but_preserves_manual_cut() -> No
         'a status response whose request already consumed the freshness budget stays expired');
       assert.equal(controlStatusAgeSecondsAtResponse(0, null, 3600, 3600), null,
         'missing request timing fails closed');
+      for (const invalidRtt of [undefined, Number.NaN, -1]) {
+        const age = controlStatusAgeSecondsAtResponse(0, invalidRtt, 3600, 3600);
+        assert.equal(age, null, 'missing or invalid response timing must fail closed');
+        assert.deepEqual(axisReadbackPresentation({online: true, statusAgeSeconds: age}), {kind: 'stale'});
+        assert.equal(axisTorqueControlState({
+          statusAgeSeconds: age,
+          motorPowerOn: true,
+          canEnabled: false,
+          hasPositionReference: false,
+          actionBusy: false,
+        }).holdDisabled, true);
+      }
       const delayedTorque = axisTorqueControlState({
         statusAgeSeconds: delayedResponseAge,
         motorPowerOn: true,
@@ -137,3 +150,18 @@ def test_stale_status_locks_torque_and_power_on_but_preserves_manual_cut() -> No
     )
 
     assert result.returncode == 0, result.stderr
+
+
+def test_panel_render_uses_conservative_status_age_for_controls_and_label() -> None:
+    panel = Path(__file__).parents[1] / "web" / "gimbal_panel.html"
+    source = panel.read_text(encoding="utf-8")
+    render_start = source.index("function render(data) {")
+    render_end = source.index("const controlStatusRefresh =", render_start)
+    render = source[render_start:render_end]
+
+    assert "formatFreshness(currentStatusAgeSeconds)" in render
+    assert "`過期 · ${formatFreshness(currentStatusAgeSeconds)}`" in render
+    assert "data.gimbal.status_age_seconds," not in render, (
+        "axis control interlocks must receive the RTT-adjusted age, not raw server age"
+    )
+    assert "currentStatusAgeSeconds,\n        data.gimbal.motion_control" in render

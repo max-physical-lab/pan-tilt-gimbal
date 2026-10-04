@@ -2572,8 +2572,9 @@
       powerState.className = `status-pill ${controlStatusFresh && powerReadback === true ? 'on' : 'off'}`;
       document.querySelector('#can-transport-state').textContent = transportLabel;
       document.querySelector('#motor-control-state').textContent = readinessLabel;
-      document.querySelector('#status-freshness').textContent = data.gimbal.status_refreshing
-        ? '更新中' : formatFreshness(data.gimbal.status_age_seconds);
+      document.querySelector('#status-freshness').textContent = !controlStatusFresh
+        ? `過期 · ${formatFreshness(currentStatusAgeSeconds)}`
+        : data.gimbal.status_refreshing ? '更新中' : formatFreshness(currentStatusAgeSeconds);
       controlMode.disabled = actionBusy || !controlStatusFresh;
       renderFan(data.gimbal.fan || null, health.temperature_c);
       const leases = data.gimbal.safety?.axes || {};
@@ -2582,7 +2583,7 @@
         motorPowerOn,
         motionHealth[String(axis.node_id)] || {},
         leases[String(axis.node_id)] || {},
-        data.gimbal.status_age_seconds,
+        currentStatusAgeSeconds,
         data.gimbal.motion_control?.axes?.[String(axis.node_id)] || {},
       ));
       if ([1, 2].some(id => latestMotionStatus.get(id)?.reference_captured === true)) {
