@@ -1,12 +1,12 @@
 # Phase 1 姿態目標高速到位研究規程
 
-> **狀態（2026-10-05）：部署中的版本仍是 rate-only；最新 source slice 已接上可選的 bounded `T_ref` search，但尚待整合與部署。** `POST /api/experiment/phase1-rate-study` start payload 可帶 `stage: "rate_qualification_only"` 或 `stage: "rate_and_t_ref_search"`；省略時維持 rate-only。兩者共用同一 `Phase1StudyApplication`、monolithic CAN owner、session lease、cleanup/recovery 與 archive。Combined stage 只有在 rate qualification 選出合格更新率後才進入搜尋。此次 source/tests/release-closure 不代表已部署，也沒有實機移動或任何更新率資格結果。舊段落中尚未實作的敘述是歷史狀態，請依此段和 TODO/02 最新紀錄判讀。
+> **狀態（2026-10-05；main `d252fbb` 已部署）：**`POST /api/experiment/phase1-rate-study` start payload 可帶 `stage: "rate_qualification_only"` 或 `stage: "rate_and_t_ref_search"`；省略時維持 rate-only。Combined stage 與 rate-only 共用同一 reservation、pinned monolithic CAN owner、`Phase1StudyApplication`、study session、cleanup/recovery 與 append-only archive；只有 rate qualification 通過後才進入 bounded `T_ref` search。Lyra fresh verify/status 回報 release ID 前綴 `3d5dff4b…`、API commit `d252fbb`、86/86 artifacts match、health `ok`、GPIO17 `LOW`、CAN/motor command flags `false`。這是部署與 idle/safety readback，沒有實機移動、rate qualification 或 `T_ref` 搜尋結果。舊段落中尚未整合／部署的敘述是歷史狀態，請依此段和 TODO/02 判讀。
 
 靜態 operator 姿態路徑 contract `POST /api/motion/position/path` 使用 `t_ref_seconds` 和 `update_rate_hz`，只提交一次雙軸目標路徑，不建立研究 session。研究入口維持 `/api/experiment/phase1-rate-study`，不另加研究面板或第二 session lifecycle；`stage` 只選擇 rate-only 終止或 rate 通過後的 bounded search。
 
 Repository 仍保留舊的 `/api/experiment/motion-duration-study` source-level workflow，使用 duration-oriented 欄位和政策。它不是新的 `T_ref` Phase 1 workflow。舊 archive reader 僅作歷史資料相容用途；細節見「歷史 duration-study 相容性」。
 
-本文件不授權或執行部署、CAN／馬達操作或實機實驗。任何現行 no-deploy 約束生效期間，只能完成離線設計、實作和測試，不能把 release 或 runtime／硬體證據寫成已完成。
+本文件記錄研究方法與目前證據，不會自行執行部署、CAN／馬達操作或實機實驗。每次報告需分開標示 source、release/readback 和實機試驗；此次 `d252fbb` readback 不代表任何運動 qualification 已完成。
 
 ## 研究問題與時間語義
 
@@ -23,7 +23,7 @@ Repository 仍保留舊的 `/api/experiment/motion-duration-study` source-level 
 1. 每次 session 使用操作者明確提供的 1–12 個雙軸 waypoint，並以本次新鮮 Encoder reference 表示相對座標。每組依序走 `reference → waypoints → reverse waypoints → reference`。不執行歸位或清零，不使用隨機路徑。
 2. 每組 Pan waypoint 必須在該組 reference 的 ±60° 內。Tilt 不另加任意角度窗，但目標 Encoder count 必須能以 F5 signed-24-bit 絕對座標表示。這些是 frozen research bounds，不代表已量得完整機械安全行程；操作者仍須在移動前確認周圍、線材及相機有足夠空間。
 3. 研究開始前先確認唯一 CAN owner、健康狀態、軸參考及新鮮 Encoder 回讀。研究工具必須由支援的 legacy monolith/CAN owner 執行；不得另開 CAN client 或讓 split core 接手。
-4. 自動研究前要由操作者監督 torque-release canary：在安全位置解除保持後，親自確認沒有下墜、可見移動或線材受力。未完成或結果不確定時，不開始研究。已部署的 rate-only API 要求操作者提供精確字串 `TORQUE_RELEASE_CANARY_OK` 和 UTC timestamp，再於 session manifest 保存此聲明；尚無 CLI。這項確認是人工作業聲明，不得寫成感測器量測結果。
+4. 自動研究前要由操作者監督 torque-release canary：在安全位置解除保持後，親自確認沒有下墜、可見移動或線材受力。未完成或結果不確定時，不開始研究。已部署的 study API（預設 rate-only）要求操作者提供精確字串 `TORQUE_RELEASE_CANARY_OK` 和 UTC timestamp，再於 session manifest 保存此聲明；尚無 CLI。這項確認是人工作業聲明，不得寫成感測器量測結果。
 5. 每組先受控停止並確認 fresh Encoder settle，再由同一 CAN owner 解除位置 reference、停用兩軸 driver，並讀回 `enabled=false`。若明確回覆 `motor_is_still_moving`，每 50 ms 重試、最多 5 秒；其他錯誤或期限內未確認時保留 enable 並停止 session，不開始下一組。下一組由同一 owner 重新 enable、確認讀回，再擷取 reference。
 
 ## 第一階段：位置更新率資格
@@ -76,9 +76,11 @@ Repository 仍保留舊的 `/api/experiment/motion-duration-study` source-level 
 
 ## Phase 1 研究介面與部署狀態
 
-部署中的 rate-only 版本使用 monolithic owner 上的 `POST /api/experiment/phase1-rate-study`，status 由該路徑的 GET 取得；POST action 支援 `start`、`cancel`、`recover_cleanup`，另有 archive metadata/artifact routes。最新 source 還加了可選 `stage` 欄位：`rate_qualification_only` 或 `rate_and_t_ref_search`；舊 payload 省略時沿用 rate-only。操作者 torque-release canary 字串和 UTC timestamp 仍是啟動必要欄位，session archive 保存該聲明。此 source increment 尚待 main 整合、正式 release 與 runtime readback。
+已部署的 API 使用 monolithic owner 上的 `POST /api/experiment/phase1-rate-study`，status 由該路徑的 GET 取得；POST action 支援 `start`、`cancel`、`recover_cleanup`，另有 archive metadata/artifact routes。Start 可選 `stage`：`rate_qualification_only` 或 `rate_and_t_ref_search`；舊 payload 省略時仍 rate-only。操作者 torque-release canary 字串和 UTC timestamp 是啟動必要欄位，session archive 保存該聲明。Combined stage 已在 `d252fbb` 部署；當次 readback 是 API commit `d252fbb`、86/86 artifacts match、health `ok`、GPIO17 `LOW`、CAN/motor commands `false`。這些欄位不代表已做硬體移動或更新率 qualification。
 
-本切片沒有新增 CLI 或 UI。`Phase1StudyCandidatePort` 只經由 start stage 選擇進入既有 application；它不取得第二個 owner lease，也不另建 archive。source/release closure 和 fake-port tests 通過後，才可整合並部署；目前仍未做實機 rate qualification 或 `T_ref` motion search。
+本切片沒有新增 CLI 或 UI。`Phase1StudyCandidatePort` 只經由 start stage 選擇進入既有 application；它不取得第二個 owner lease，也不另建 archive。Combined stage 已 merge/deploy，仍未做實機 rate qualification 或 `T_ref` motion search。舊的 `2026-10-05` source-only／pending deployment 敘述均屬前一狀態，以上述 release/readback 為準。
+
+> **歷史狀態（`d252fbb` 發布前）：**部署中的 API 當時只有 rate-only stage；combined bounded `T_ref` search 已在功能分支接線，但尚待整合、部署與 runtime readback。那個狀態快照沒有記錄任何實機移動或 qualification 結果，現已由本文開頭的 `d252fbb` release/readback 取代。
 
 舊的 `motion-duration-study` route/runtime 使用 `duration_start_seconds` 等舊 duration-policy 欄位；在新流程實作、替代有效且 consumer 遷移前，不因文件更新而刪除它。也不可把它當作新的 `T_ref` session API 呼叫。
 
@@ -88,6 +90,6 @@ Repository 仍保留舊的 `/api/experiment/motion-duration-study` source-level 
 
 ## 分開判定實作、發布與實驗
 
-- **離線程式／文件**：新 workflow、fake clock/CAN contract、資料 schema、報表和完整性測試需完成後獨立檢查。現有 `T_ref` operator path source contract 不代表新研究流程已落實。
+- **離線程式／文件**：workflow、fake clock/CAN contract、資料 schema、報表和完整性測試需完成後獨立檢查。Combined study workflow 已整合並部署，但 release/readback 不代表硬體研究已通過。
 - **部署／runtime readback**：只有在明確允許部署並通過正式 legacy-owner adapter/preflight 後，才讀回 release identity、實際程序版本和 API capability。部署收據或 repo source 都不能代替 Lyra 運行版本讀回。
 - **實機研究**：依序做 operator 監督的 torque-release canary、更新率資格、`T_ref` 搜尋和重複路徑；保存 Encoder/driver 讀回。未做此步之前，不公布最高穩定更新率或最快可重現 `T_ref`。

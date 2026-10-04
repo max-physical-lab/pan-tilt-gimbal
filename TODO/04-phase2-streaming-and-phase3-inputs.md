@@ -65,7 +65,7 @@
 
 2026-10-04：更新 source audit。雙軸 stream 的 domain primitives 已存在且可離線測試，但沒有 production consumer、API operation、F5 sink 或 Phase 3 adapters；Phase 1 study application 也尚未接入 production composition。這些計畫仍未完成。
 
-## Current source status (`e060a4a`, 2026-10-05)
+## Historical source status (`e060a4a`, 2026-10-05)
 
 本節更新並取代上方 2026-10-04 source audit 中「Phase 1 study application 尚未接入 production composition」的判斷；舊紀錄保留為當日快照。檢查範圍是 repository source、caller、路由、release contract 和 artifact closure，不是 Lyra 的部署或實機狀態。
 
@@ -74,3 +74,14 @@
 - `position_stream_*` 仍是 source/test domain primitives。Production API/core 沒有 import 或 consume 它們；沒有 filtered setpoint 的 F5 sink、共用安全仲裁或 source lease operation。Phase 2 需先實作並測試一個由現有 CAN owner 執行的 production use case/sink，再加入 Phase 3 vision、phone、joystick adapters。artifact 清單收錄仍不算 sink 或 caller。
 - T_ref 與 direct stream 是不同 gate：保留既有姿態路徑的規劃與 `T_ref` 合約；先讓 rate-study API 明確選用 combined rate-and-`T_ref` stage、接上 bounded search/candidate port，並驗證 multi-candidate archive/replay。現行 start payload 僅收路徑與 torque-release canary acknowledgement，service 固定設定 rate-only stage。Phase 2 僅在完整 Phase 1 workflow 驗收後開始；Phase 3 adapters 再依共同 position-stream contract 接入。
 - 正式 control-runtime release 仍只支援 legacy monolith。Source composition 或 artifact closure 不證明該版本已部署，也不證明 Lyra 有任何特定 runtime、Encoder 品質或硬體行為；此狀態更新不包含 release receipt 或硬體測試。
+
+## Current source and Lyra readback (`d252fbb`, 2026-10-05)
+
+此節取代上方 `e060a4a` 快照中「Phase 1 study 尚無 production composition」的舊判斷；Phase 2/3 的未完成項目仍有效。control runtime 已由正式 release 部署至 Lyra，release ID 前綴 `3d5dff4b…`。fresh verify/status 回報 API commit `d252fbb`、86/86 artifacts match、health `ok`、GPIO17 `LOW`，且 CAN/motor commands 均為 `false`。這些結果確認當次部署與安全狀態，不表示馬達已移動或更新率已通過實測。
+
+- Phase 1 study service 現支援 optional stage；未帶 stage 的舊 request 仍執行 rate-only。`rate_and_t_ref_search` 會在同一個 reservation、pinned `CanOwnerBinding`、study session 和 append-only archive 中先做 rate qualification，再執行有界 `T_ref` search。candidate port 不另建 CAN owner 或獨立研究 session。此完整 production wiring 已部署，但沒有實機 movement、rate qualification 或 `T_ref` search 結果。
+- Phase 2 仍只有離線 intent/mailbox/filter/coordinator primitives：production API/core 尚無 stream use case，也沒有把 filtered setpoint 經唯一 CAN owner 寫入 F5 的 sink。必須先完成並驗證 owner-bound sink、期限／失效停止、共用安全仲裁與輸入對齊，才開始升頻實驗。
+- Phase 3 的 vision、手機及搖桿 adapters 仍未實作；它們必須只供應共同的 `PositionStreamIntent`，不能直接控制 CAN。
+- Phase 1 optional stage 的部署不會把此計畫標為完成，也不改變 Phase 2/3 須等 Phase 1 硬體 qualification 的順序。split API/core/RPC 仍不是受支援的 deploy target。
+
+2026-10-05：以 main `d252fbb` 與 Lyra fresh verify/status 更新 Phase 1 source、release 及硬體驗收邊界；Phase 2 sink、Phase 3 adapters 和實機 qualification 維持未完成。
