@@ -176,3 +176,11 @@ Auto-return capture startup race 已在 `772a376` 修正：兩軸 0x01 ACK/readb
 尚缺的總驗收包括：單軸正反向／短行程／起停、雙軸同動、F5 TX/RX 共存與 deadline/freshness、auto-return↔polling 回復、服務重啟狀態，以及 raw 與明確 filter 設定的可重算速度序列。無動態 Encoder samples 不報動態峰值或跟隨誤差。每個動態結果都要保留設定／版本、原始 samples/events、summary 和雜湊；不得拿 runtime state/readback、設定週期或模擬測試替代實際移動證據。
 
 **結論：**TODO/01 未完成。現有實機結果證明靜止條件下 polling/auto-return 的讀取特性及 auto-return 1 ms 設定可收到約 1 kHz 平均資料，但尚未回答最重要的動態 F5 共存與位置控制回授品質。
+
+## F5 command-writer extraction release (`071c607`, 2026-10-04T22:14:38Z)
+
+位置 setpoint generation 檢查、owner-bound F5 batch write 與 attempt evidence recording 已抽至 `tools/position_command_writer.py`。`ApiState` 仍負責位置 gate、tick/scheduling、失敗處理及 stop orchestration；hold 與 trajectory writes 共用同一寫入路徑，沒有建立第二個 CAN owner。此切片整理了 F5 寫入責任邊界，沒有改變 Encoder RX/capture 或位置回授策略。
+
+Source commit `071c60746a8607ab60eb1c03f5d2c0656cfc84af` 的完整測試為 1,543 passed（68.73s），Ruff 與 `git diff --check` 通過，獨立 review 無 P1/P2。pytest 結束後的 Python threading teardown 卡住；在測試已回報通過後以 Ctrl-C 終止該清理階段。Lyra `gimbal-control-runtime` release `0b3892891f95ba34eb075b68c0c2ed0ae71b132ff312e340e03170615d76fb9c` verifier 通過，readback 時刻 `2026-10-04T22:14:38Z`，process `629171`／instance `9aad567de74747758f2c0a8c03db8a9d`，檢查全通過，87/87 artifact hashes 相符；新 writer 的 SHA-256 為 `9f41763e8fbff8aa25658839f8f4bd4a7139d1623d378baf5fab4f2474caabb7`。API active、panel active/restored，GPIO17 維持 LOW、experiment idle、沒有 CAN/motor commands，Encoder capture 未啟動。
+
+本節只驗收 writer 抽取的程式、release artifact 與閒置服務讀回。沒有 Encoder capture、動態 F5/RX 共存、位置跟隨或馬達運動，因此不構成 Encoder freshness/rate 或回授效果的實機驗證。TODO/01 仍開啟；後續仍須完成 polling／auto-return capture 與動態共存量測。

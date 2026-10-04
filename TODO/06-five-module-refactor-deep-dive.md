@@ -213,6 +213,13 @@ Append-only study storage / manifest / offline report
 - 本切片只產生記憶體內離線可讀 evidence，不新增 CAN owner、控制 tick I/O 或新鎖；receipt 時間一致性驗證以 float timestamp 的 ULP 誤差上界處理長 uptime 精度，不放寬到固定大容差。尚未串進 Phase 1 reducer/session/archive/API，也未補 0x31 read-cycle/freshness、未做 Lyra 實測、部署或實機驗證。Phase 1 coordinator 必須消費成功與失敗 rows，不能把 attempt envelope 誤作精確 TX 時間。
 - Focused contract tests 覆蓋成功、write error、stale skip、waypoint 起始／內部／終點邊界、retarget identity 與既有 trace 欄位相容；Gate 2 與 Gate 4 均未因此完成，TODO/02 仍不得移入 DONE。
 
+#### Gate 2 進度：F5 position command writer extraction (`071c607`)
+
+- Commit `071c607` 新增 `tools/position_command_writer.py`，集中處理 generation-validity check、F5 batch write 與 attempt evidence。`ApiState` 留下位置 gate、tick/scheduling、失敗及 stop orchestration；trajectory 與 hold command 繼續共用原寫入路徑。這使 CAN command write boundary 有獨立 collaborator，沒有新增 bus owner，也沒有把 CAN I/O 移入純 motion planner。
+- 主線完整 `uv run pytest -q` 報告 1,543 passed（68.73s），Ruff、`git diff --check` 通過，獨立 review 無 P1/P2。pytest 完成後 Python threading teardown 卡住，Ctrl-C 僅結束測試後的清理階段。
+- `gimbal-control-runtime` release `0b3892891f95ba34eb075b68c0c2ed0ae71b132ff312e340e03170615d76fb9c` 於 `2026-10-04T22:14:38Z` verifier 通過；source `071c60746a8607ab60eb1c03f5d2c0656cfc84af`，process `629171`／instance `9aad567de74747758f2c0a8c03db8a9d`，87/87 artifact hashes 相符（writer SHA-256 `9f41763e8fbff8aa25658839f8f4bd4a7139d1623d378baf5fab4f2474caabb7`），API active、panel active/restored。GPIO17 LOW、experiment idle、無 CAN/motor commands，Encoder capture 未啟動。
+- 這是 writer source/test/release/runtime-idle-readback 節點，不是硬體運動或 Encoder 回授驗收。Gate 2 仍須完成 caller/RPC/route 窄 Protocol 與 tick/readback contract，將 F5 evidence producer 接入 Phase 1 reducer/session，並取得 0x31 read-cycle/freshness 所需實機證據。Gate 2、Gate 4 與 TODO/06 均未完成。
+
 #### Gate 3 進度：第一個 host-side 切片
 
 - Commit `8760d81` (`Extract camera host adapter from control API`) 將 camera status cache 與 power adapter 抽至 `tools/gimbal_camera_host.py`。後續 commit `1406292` 修正錯誤相容性：legacy facade 將例外類別名稱作為 HTTP `error` 欄位，因此 camera service/readiness failures 保持 `GpioError`；測試確認 400 response payload 和失敗啟動後停止 camera service 的行為。此 adapter 只控制 Pi host 上的 camera service，不接觸 CAN；`ApiState`、motor/position services 和 HTTP routes 仍留待後續切片。

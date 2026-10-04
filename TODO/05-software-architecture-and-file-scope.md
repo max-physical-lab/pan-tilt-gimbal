@@ -237,6 +237,14 @@ Counts are diagnostics, not caps. Review for cohesive ownership and independent 
 
 The readback establishes deployed artifact identity and the listed idle/runtime state only. It does not establish physical clearance, Encoder qualification, movement quality, or Phase 1 completion. TODO/01 and the overall roadmap remain open; nothing here is moved to DONE.
 
+## F5 command-writer extraction source and release readback (`071c607`, 2026-10-04)
+
+`tools/position_command_writer.py` now owns setpoint generation validation, the owner-bound F5 batch write, and command-attempt evidence recording. `ApiState` retains the position gate, tick scheduling, failure/stop orchestration, and bus-owner composition. Trajectory and hold writes use the same path. The extraction adds no CAN owner or new lock and leaves RX/capture policy unchanged.
+
+At source commit `071c60746a8607ab60eb1c03f5d2c0656cfc84af`, full `uv run pytest -q` reported 1,543 passed in 68.73s; Ruff and `git diff --check` passed, and independent review found no P1/P2. Python threading teardown hung after pytest completion; Ctrl-C was used only to end that cleanup phase. The supported `gimbal-control-runtime` release `0b3892891f95ba34eb075b68c0c2ed0ae71b132ff312e340e03170615d76fb9c` passed verifier at `2026-10-04T22:14:38Z`; process `629171` / instance `9aad567de74747758f2c0a8c03db8a9d`, all checks true, and 87/87 artifact hashes verified, including `position_command_writer.py` SHA-256 `9f41763e8fbff8aa25658839f8f4bd4a7139d1623d378baf5fab4f2474caabb7`. API was active and panel active/restored. GPIO17 remained LOW, experiment idle, no CAN/motor commands, and Encoder capture not started.
+
+This closes the F5 writer extraction's source/test/release/readback node only. It is not hardware evidence for Encoder freshness, dynamic RX coexistence, motor motion, or tracking quality. Gate 2 remains in progress; the broader tick/readback and Phase 1 evidence integration work is still open, as are TODO/01 and the overall architecture plan.
+
 ## Gate 1 source and release readback (`7e44f4a`, 2026-10-04)
 
 The production imports in `motion_runtime.py` and `motion_duration_study_runtime.py` now use their owning planner modules. Production code no longer imports through `motion.py`; the compatibility shim remains for public/legacy imports and tests. Full `uv run pytest -q` passed (1,536 tests); Ruff and `git diff --check` passed. TODO/06 Gate 1's source/import-compatibility acceptance is complete, while this architecture plan and TODO/06 remain open.
