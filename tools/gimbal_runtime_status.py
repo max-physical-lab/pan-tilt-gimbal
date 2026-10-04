@@ -60,6 +60,8 @@ COMPONENTS: dict[str, dict[str, Any]] = {
             "src/gimbalctl/motion_profiles.py",
             "src/gimbalctl/motion_types.py",
             "src/gimbalctl/motion_runtime.py",
+            "src/gimbalctl/motion_feedback_cycle.py",
+            "src/gimbalctl/motion_feedback_cycle_capture.py",
             "src/gimbalctl/motion_axis_profiles.py",
             "src/gimbalctl/position_feedback.py",
             "src/gimbalctl/position_coordinates.py",
