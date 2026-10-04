@@ -44,5 +44,14 @@ def post_response(
     except ValueError as error:
         return HTTPStatus.BAD_REQUEST, {"status": "error", "message": str(error)}
     except RuntimeError as error:
-        return HTTPStatus.CONFLICT, {"status": "error", "message": str(error)}
+        response: dict[str, Any] = {"status": "error", "message": str(error)}
+        if action == "start":
+            try:
+                snapshot = state.auto_return_encoder_capture.status().as_dict()
+            except Exception:
+                snapshot = {}
+            failure = snapshot.get("preflight_failure")
+            if isinstance(failure, Mapping):
+                response["preflight_failure"] = dict(failure)
+        return HTTPStatus.CONFLICT, response
     return HTTPStatus.OK, {"status": "ok", "capture": capture}

@@ -4,6 +4,7 @@ from collections import deque
 import json
 import threading
 import time
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Mapping
 
@@ -13,6 +14,7 @@ from gimbalctl.encoder_feedback import EncoderAxisSampleWindow, EncoderSample
 from gimbalctl.gimbal_can import CanFrame, checksum
 from gimbalctl.auto_return_encoder_capture import AutoReturnEncoderCaptureService
 from gimbalctl.phase1_study_evidence_session import Phase1StudyEvidenceSession
+from tools.encoder_auto_return_capture_routes import post_response
 
 
 class _Feedback:
@@ -177,7 +179,13 @@ def test_preflight_refusal_does_not_configure_auto_return_or_create_archive(tmp_
     with pytest.raises(RuntimeError, match="preflight"):
         service.start()
     assert owner.encoder_feedback.config_calls == []
-    assert list(tmp_path.iterdir()) == []
+    failed = service.status()
+    assert failed.session_id is not None
+    assert not (tmp_path / failed.session_id).exists()
+    failures = list((tmp_path / "auto-return-preflight-failures").glob("*.json"))
+    assert len(failures) == 1
+    failure_record = json.loads(failures[0].read_text(encoding="utf-8"))
+    assert failure_record["record"]["reason"] == "stationary capture preflight failed"
 
 
 def test_preflight_failure_without_evidence_can_be_retried(tmp_path) -> None:
@@ -203,7 +211,9 @@ def test_preflight_failure_without_evidence_can_be_retried(tmp_path) -> None:
     assert failed.finalization is None
     assert failed.configuration_acknowledged == {}
     assert failed.disable_acknowledged == {}
-    assert list(tmp_path.iterdir()) == []
+    assert failed.preflight_failure is not None
+    assert failed.preflight_failure["reason"] == "stationary capture preflight failed"
+    assert list((tmp_path / "auto-return-preflight-failures").glob("*.json"))
 
     ready[0] = True
     started = service.start(period_ms=50)
@@ -212,6 +222,95 @@ def test_preflight_failure_without_evidence_can_be_retried(tmp_path) -> None:
     completed = service.finalize()
     assert completed.finalization is not None
     assert completed.finalization["sealed"] is True
+
+
+def test_preflight_failure_preserves_each_axis_condition_and_http_409_evidence(tmp_path) -> None:
+    owner = _Owner()
+    preflight = {
+        "ready": False,
+        "reason": "axis_1_must_be_disabled_and_stopped",
+        "axes": {
+            "1": {"node_id": 1, "can_enabled": False, "speed_rpm": 52},
+            "2": {"node_id": 2, "can_enabled": True, "speed_rpm": 0},
+        },
+        "motor_commands_sent": False,
+    }
+    service = AutoReturnEncoderCaptureService(
+        archive_root=tmp_path,
+        preflight=lambda: preflight,
+        current_owner=lambda: owner,
+    )
+
+    class State:
+        auto_return_encoder_capture = service
+
+        @staticmethod
+        def start_auto_return_encoder_capture(period_ms: int) -> dict[str, object]:
+            return service.start(period_ms=period_ms).as_dict()
+
+        @staticmethod
+        def finish_auto_return_encoder_capture(*, cancel: bool) -> dict[str, object]:
+            raise AssertionError("preflight start failure must not finish a capture")
+
+    status, response = post_response(State(), {"action": "start", "period_ms": 50})
+
+    assert status.value == 409
+    assert response["message"] == "RuntimeError: axis_1_must_be_disabled_and_stopped"
+    failure = response["preflight_failure"]
+    assert failure["reason"] == "axis_1_must_be_disabled_and_stopped"
+    assert failure["raw_axes"] == preflight["axes"]
+    assert failure["axes"] == [
+        {
+            "axis": 1,
+            "node_id": 1,
+            "can_enabled": False,
+            "speed_rpm": 52,
+            "failed_conditions": ["must_be_stopped"],
+        },
+        {
+            "axis": 2,
+            "node_id": 2,
+            "can_enabled": True,
+            "speed_rpm": 0,
+            "failed_conditions": ["must_be_disabled"],
+        },
+    ]
+    assert failure["observation_finished_monotonic_ns"] >= failure["observation_started_monotonic_ns"]
+    assert failure["evidence_path"]
+    assert owner.encoder_feedback.config_calls == []
+    assert list((tmp_path / "auto-return-preflight-failures").glob("*.json"))
+
+
+def test_preflight_failure_record_is_create_exclusive_and_retry_stays_allowed(tmp_path) -> None:
+    owner = _Owner()
+    ready = [False]
+    service = AutoReturnEncoderCaptureService(
+        archive_root=tmp_path,
+        preflight=lambda: {
+            "ready": ready[0],
+            "reason": "axis_1_must_be_disabled_and_stopped",
+            "axes": {"1": {"node_id": 1, "can_enabled": False, "speed_rpm": 13}},
+            "axes_to_node": {1: 1, 2: 2},
+        },
+        current_owner=lambda: owner,
+    )
+    with pytest.raises(RuntimeError, match="axis_1_must_be_disabled_and_stopped"):
+        service.start()
+    first = service.status().preflight_failure
+    assert first is not None
+    first_path = first["evidence_path"]
+    first_bytes = Path(first_path).read_bytes()
+
+    with pytest.raises(RuntimeError, match="axis_1_must_be_disabled_and_stopped"):
+        service.start()
+    failure_files = sorted((tmp_path / "auto-return-preflight-failures").glob("*.json"))
+    assert len(failure_files) == 2
+    assert Path(first_path).read_bytes() == first_bytes
+
+    ready[0] = True
+    started = service.start()
+    assert started.state == "capturing"
+    service.cancel()
 
 
 def test_owner_replacement_forces_partial_and_does_not_configure_replacement(tmp_path) -> None:

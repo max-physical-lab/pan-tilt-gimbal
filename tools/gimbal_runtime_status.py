@@ -82,6 +82,7 @@ COMPONENTS: dict[str, dict[str, Any]] = {
             "src/gimbalctl/phase1_study_encoder_evidence.py",
             "src/gimbalctl/phase1_study_evidence_session.py",
             "src/gimbalctl/stationary_encoder_capture.py",
+            "src/gimbalctl/stationary_capture_preflight_evidence.py",
             "src/gimbalctl/auto_return_encoder_capture.py",
             "tools/gimbal_control_api.py",
             "tools/encoder_auto_return_capture_routes.py",

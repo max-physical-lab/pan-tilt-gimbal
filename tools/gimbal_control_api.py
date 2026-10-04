@@ -151,6 +151,7 @@ CONTROL_RUNTIME_ARTIFACT_PATHS = (
     ROOT / "src" / "gimbalctl" / "phase1_study_encoder_evidence.py",
     ROOT / "src" / "gimbalctl" / "phase1_study_evidence_session.py",
     ROOT / "src" / "gimbalctl" / "stationary_encoder_capture.py",
+    ROOT / "src" / "gimbalctl" / "stationary_capture_preflight_evidence.py",
     ROOT / "src" / "gimbalctl" / "auto_return_encoder_capture.py",
     ROOT / "tools" / "encoder_poll_capture_routes.py",
     ROOT / "tools" / "encoder_auto_return_capture_routes.py",

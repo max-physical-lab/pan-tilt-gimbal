@@ -7,10 +7,11 @@ ACK-disabled and read back before a session can be sealed complete.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 import threading
 import time
 import uuid
+from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Mapping, Protocol
 
@@ -20,6 +21,7 @@ from .phase1_study_evidence_session import (
     Phase1StudyEvidenceSession,
 )
 from .phase1_study_archive_sealing import STATIONARY_ENCODER_CAPTURE_COMPLETED
+from .stationary_capture_preflight_evidence import PreflightFailureEvidence, record_preflight_failure
 
 
 class AutoReturnFeedback(EncoderSampleWindowSource, Protocol):
@@ -51,6 +53,7 @@ class AutoReturnCaptureSnapshot:
     evidence: Mapping[str, Any] | None
     finalization: Mapping[str, Any] | None
     error: str | None
+    preflight_failure: Mapping[str, Any] | None = None
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -63,6 +66,7 @@ class AutoReturnCaptureSnapshot:
             "evidence": None if self.evidence is None else dict(self.evidence),
             "finalization": None if self.finalization is None else dict(self.finalization),
             "error": self.error,
+            "preflight_failure": None if self.preflight_failure is None else dict(self.preflight_failure),
         }
 
 
@@ -95,6 +99,7 @@ class AutoReturnEncoderCaptureSession:
         self._evidence: Phase1StudyEvidenceSession | None = None
         self._finalization: Phase1StudyEvidenceFinalization | None = None
         self._error: str | None = None
+        self._preflight_failure: PreflightFailureEvidence | None = None
         self._cancel_requested = False
         self._seal_cleanup_confirmed: bool | None = None
         self._seal_metadata: dict[str, Any] | None = None
@@ -105,9 +110,29 @@ class AutoReturnEncoderCaptureSession:
             if self._state != "created":
                 raise RuntimeError("auto-return Encoder capture can only start once")
         try:
-            preflight = dict(self.preflight())
+            observation_started_ns = time.monotonic_ns()
+            observed_at_utc = datetime.now(timezone.utc).isoformat()
+            try:
+                preflight = dict(self.preflight())
+            except Exception as error:
+                self._record_preflight_failure(
+                    reason=f"preflight callback failed: {type(error).__name__}: {error}",
+                    raw_axes={},
+                    observation_started_ns=observation_started_ns,
+                    observation_started_at_utc=observed_at_utc,
+                )
+                raise
+            observation_finished_ns = time.monotonic_ns()
             if preflight.get("ready") is not True:
-                raise RuntimeError(str(preflight.get("reason", "stationary capture preflight failed")))
+                reason = str(preflight.get("reason", "stationary capture preflight failed"))
+                self._record_preflight_failure(
+                    reason=reason,
+                    raw_axes=preflight.get("axes", {}),
+                    observation_started_ns=observation_started_ns,
+                    observation_finished_ns=observation_finished_ns,
+                    observation_started_at_utc=observed_at_utc,
+                )
+                raise RuntimeError(reason)
             owner = self.current_owner()
             if owner is None or not owner.running:
                 raise RuntimeError("the existing CAN owner is not running")
@@ -190,6 +215,7 @@ class AutoReturnEncoderCaptureSession:
             finalization = self._finalization
             owner = self._owner
             error = self._error
+            preflight_failure = self._preflight_failure
             config_ack = dict(self._configuration_acknowledged)
             disable_ack = dict(self._disable_acknowledged)
         evidence_payload: Mapping[str, Any] | None = None
@@ -217,7 +243,29 @@ class AutoReturnEncoderCaptureSession:
             evidence=evidence_payload,
             finalization=None if finalization is None else _finalization_dict(finalization),
             error=error,
+            preflight_failure=None if preflight_failure is None else preflight_failure.as_dict(),
         )
+
+    def _record_preflight_failure(
+        self,
+        *,
+        reason: str,
+        raw_axes: Any,
+        observation_started_ns: int,
+        observation_started_at_utc: str,
+        observation_finished_ns: int | None = None,
+    ) -> None:
+        record = record_preflight_failure(
+            archive_root=self.archive_root,
+            session_id=self.session_id,
+            reason=reason,
+            raw_axes=raw_axes,
+            observation_started_monotonic_ns=observation_started_ns,
+            observation_started_at_utc=observation_started_at_utc,
+            observation_finished_monotonic_ns=observation_finished_ns,
+        )
+        with self._lock:
+            self._preflight_failure = record
 
     def cancel(self) -> AutoReturnCaptureSnapshot:
         return self._finish("cancelled")

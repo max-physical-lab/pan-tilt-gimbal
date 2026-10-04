@@ -46,7 +46,7 @@ APPROVED_CAMERA_STREAM_ENGINE_SHA256 = "946dce7690303ee33bfc78eaed7bd7e051dcea27
 CONTROL_RUNTIME_DEPLOYER = "deploy/deploy-gimbal-control-runtime-release.sh"
 APPROVED_CONTROL_RUNTIME_DEPLOYER_SHA256 = "54f0ef9e665c717163405b1039d454c9af60901badb80cb45a4ab10f93c52e10"
 CONTROL_RUNTIME_ENGINE = "tools/gimbal_control_runtime_deploy.py"
-APPROVED_CONTROL_RUNTIME_ENGINE_SHA256 = "c83deb7c97cae202645a649998bf5dd028b919321d836abb9c316c474b7f1301"
+APPROVED_CONTROL_RUNTIME_ENGINE_SHA256 = "aa970cb9fdc85764cd1bf855722ea68a276860694b462d90f068d410042ff1c6"
 CONTROL_RUNTIME_ARTIFACTS = (
     "src/gimbalctl/__init__.py",
     "src/gimbalctl/axis_calibration.py",
@@ -91,6 +91,7 @@ CONTROL_RUNTIME_ARTIFACTS = (
     "src/gimbalctl/phase1_study_encoder_evidence.py",
     "src/gimbalctl/phase1_study_evidence_session.py",
     "src/gimbalctl/stationary_encoder_capture.py",
+    "src/gimbalctl/stationary_capture_preflight_evidence.py",
     "src/gimbalctl/auto_return_encoder_capture.py",
     "tools/gimbal_control_api.py",
     "tools/encoder_auto_return_capture_routes.py",
@@ -865,6 +866,7 @@ CONTROL_RUNTIME_PATHS = {
     "src/gimbalctl/phase1_study_encoder_evidence.py",
     "src/gimbalctl/phase1_study_evidence_session.py",
     "src/gimbalctl/stationary_encoder_capture.py",
+    "src/gimbalctl/stationary_capture_preflight_evidence.py",
     "src/gimbalctl/auto_return_encoder_capture.py",
     "tools/gimbal_control_start_guard.py",
     "tools/encoder_auto_return_capture_routes.py",
