@@ -1,8 +1,17 @@
 # `T_ref` 姿態路徑規劃與 Phase 1 研究
 
-## 2026-10-04 implementation status
+## 2026-10-04 implementation status — verified at `f36526f`
 
-正在接入第一個單次受控實機 candidate vertical slice：API admission、現有 monolithic CAN owner adapter、受控 stop/settle、F5/0x35/paired feedback evidence 與 append-only archive。此切片只提供單軸 A→B canary，不代表 Phase 1 搜尋 workflow 已完成。API、release inventory、整合測試和取消/失敗封存路徑仍在實作與驗證；未部署、未操作 Lyra 或實機，勿由目前修改推論硬體實驗已可執行。完成此切片後仍需接回既有 Phase 1 offline application/coordinator，實作更新率資格和 T_ref 搜尋，再進入 release gate。
+**Phase 1 is not complete.** The source and Lyra runtime now include a deployed single-candidate canary slice, but the full rate-qualification and `T_ref` search workflows are still offline-only and are not connected to a production CAN adapter or session API. No Phase 1 movement results have been established.
+
+- The production API exposes `GET /api/experiment/phase1-candidate/status` and `POST /api/experiment/phase1-candidate` for starting or cancelling one candidate. This is a **single-axis, single A→B candidate**, not the planned round-trip path, multi-waypoint session, 100/200/500 Hz qualification, or `T_ref` search.
+- The candidate operation uses the existing monolithic CAN owner, captures fresh references and candidate feedback, performs controlled stop/settle and driver cleanup, and writes append-only evidence. The API accepts a boolean torque-release canary acknowledgement; it does not perform the planned multi-trial workflow on the operator's behalf.
+- `Phase1RateQualificationWorkflow`, `Phase1TRefSearchWorkflow`, and the coordinator/application exist as offline components and are tested with fake ports. No production adapter composes them with the live CAN owner.
+- The official Lyra status check at **2026-10-04 14:45 UTC** reported runtime source and loaded process at `f36526f`, 64 release artifacts with no differences, and a healthy control service. The candidate status endpoint reported no active session. This verifies deployment and endpoint availability only; it is not evidence that any candidate moved or passed.
+- At that same readback, both motor drivers reported disabled, GPIO17 reported high, and idle Encoder polling was approximately 1 Hz. These idle observations do not qualify moving-command or Encoder rates. GPIO state does not prove supply voltage or holding torque.
+- Physical path clearance remains unconfirmed. Before any movement trial, an operator must verify the actual mechanism, wiring, and surrounding clearance and complete the supervised torque-release canary. Until then, hardware motion, rate qualification, and `T_ref` search must not start. Offline workflow integration, fake-port testing, and read-only archive review can proceed.
+
+> **歷史狀態（較早的 `f2f8414` source snapshot）：**當時的紀錄指出 production candidate API 與 CAN adapter 尚未接入、尚未部署。後續提交已完成並部署單次 candidate vertical slice；該歷史紀錄不能用來描述目前狀態，也沒有記錄 Phase 1 的實機運動結果。
 
 本計畫把速度尺度定義為沿固定規劃曲線走完單位球上 `π` 弧度所需時間 `T_ref`。實驗先比較位置命令更新率，再固定通過的更新率、路徑與曲線，逐步縮短 `T_ref`，找出最快且可重現到位、停穩的尺度。
 
@@ -23,15 +32,6 @@
 - 目標座標必須可由 F5 signed-24-bit 位置欄位表示，並通過現有軸校正、機械／軟體行程及 planner/runtime admission 檢查。超出範圍或規劃器判為不可行時，不送出命令、不靜默裁切或改寫成較慢候選；記為「未執行／不可行」，不能當成馬達運動失敗來縮小搜尋區間。
 - 保留現有 driver／motor 使用範圍、供電、CAN owner、fault、停止與讀回檢查。遵守實際 driver／motor 的熱限制；只有存在可信溫度量測時才可回報溫度，未量測不能宣稱通過 thermal 檢查。每組到位後按流程解除保持力矩，避免長時間閒置發熱；若讀回或安全狀態不確定，受控停止並先排除問題。
 - Driver 命令欄位的數值可表示範圍是協定／編碼邊界，不代表馬達能安全或實際達到該速度。研究不以此欄位上限當目標，也不繞過現有速度、加速度、jerk 或其他 runtime 可行性限制。
-
-## 目前程式狀態（main `f2f8414` source snapshot）
-
-- `pointing_geometry.py` 已提供 Pan/Tilt 視線路徑長度與 `T_ref × L / π` 換算；`operator_motion_path.py` 和現有位置路徑 API 有靜態姿態路徑契約，接受 `t_ref_seconds` 與 `update_rate_hz`。它是操作員指定姿態的控制路徑，不是 Phase 1 研究 session API。
-- Phase 1 的路徑契約、更新率資格政策、`T_ref` 搜尋、coordinator、離線 application/session lifecycle、capture/archive 元件與 evidence reducer 均已在 main source。離線 application 使用 ports 組合 workflow，並以 fake ports 測試；這些元件尚無 production caller。
-- `phase1_study_evidence_window.py` 可從明確提供的 F5 trace、Encoder 0x35 樣本及配對 settle/speed cycle snapshots 建立一個正規化 evidence window。`phase1_study_evidence_archive.py` 將 window manifest、capture request、來源 provenance、完整性缺口與分塊原始資料追加至 append-only sample writer；`phase1_study_evidence_archive_reader.py` 驗證 schema、分塊完整性及來源 provenance，再重建 window 並重新執行 reducer。新增測試涵蓋亂序分塊、未知／越界分塊及部分寫入失敗。
-- 上述 archive/replay 是**離線 evidence 基礎設施**：writer 接受已建好的 window 與通用 append-only sink，reader 接受 archive records；它們不負責連接 CAN，也不會自行擷取移動中的資料。`experiment-evidence` 在 release manifest 中分類為不支援部署的研究資料元件，沒有 runtime service/artifact 閉包。此切片沒有 Lyra 部署或實機讀回。
-- main 尚無把移動中的 F5、0x35 與 0x31/0x32 cycle snapshots 接入 Phase 1 workflow 的 production hardware/CAN adapter，也沒有由唯一 CAN owner 組裝的 Phase 1 application、session HTTP endpoint 或 CLI。現有 `POST /api/motion/position/path` 不會執行更新率資格、`T_ref` 搜尋或 Phase 1 session 封存。
-- 因此 Phase 1 研究目前仍無法由 runtime workflow 啟動；尚未用這套 workflow 實測 100/200/500 Hz、搜尋 `T_ref` 或產生實機研究結果。舊 `motion-speed-ladder` 與 duration-study source/route 仍存在於專案，不能視為本計畫的實驗入口，也不在本計畫中增加功能。**TODO/02 保持未完成。**
 
 ## `T_ref` 定義
 
