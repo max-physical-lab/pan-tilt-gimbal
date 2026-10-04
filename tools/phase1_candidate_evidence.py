@@ -48,6 +48,7 @@ class Phase1CandidateEvidence:
         archive_root: Path,
         owner: Any,
         encoder_source: str,
+        encoder_sources_by_axis: Mapping[int, str],
     ) -> None:
         self.state = state
         self.request = request
@@ -58,6 +59,7 @@ class Phase1CandidateEvidence:
         self.anchor = ClockAnchor.capture()
         self.anchor_id = f"{session_id}/monotonic-anchor"
         self.expected_encoder_source = encoder_source
+        self.expected_encoder_sources = dict(encoder_sources_by_axis)
         self.session = Phase1StudyEvidenceSession(
             session_directory=archive_root / "phase1-candidates",
             session_id=session_id,
@@ -66,7 +68,7 @@ class Phase1CandidateEvidence:
                 if getattr(state, "_can_owner", None) is None
                 else state._can_owner.encoder_feedback
             ),
-            expected_encoder_source=encoder_source,
+            expected_encoder_source=self.expected_encoder_sources,
             clock_anchor=self.anchor,
         )
         self.cursors: CandidateRingCursors | None = None
@@ -80,12 +82,14 @@ class Phase1CandidateEvidence:
         self._speed_trace_rows: list[Mapping[str, Any]] = []
         self._cycles: list[MotionFeedbackCycle] = []
         self._drain_gap: str | None = None
+        self.start_sequences: dict[int, int] = {}
 
     def start(self) -> None:
         self.session.start()
         feedback_start = self.session.capture_snapshot
         if feedback_start is None or feedback_start.result is None:
             raise RuntimeError("0x35 capture did not expose its start cursors")
+        self.start_sequences = dict(feedback_start.result.start_sequences)
         axis_window = self._feedback_window(feedback_start.result.start_sequences)
         f5 = self.state.motion_runtime.trace_snapshot(self.axis)
         encoder = self.state.motion_runtime.encoder_trace_snapshot(self.axis)
@@ -145,6 +149,7 @@ class Phase1CandidateEvidence:
         cycles = self.state.motion_runtime.feedback_cycle_snapshot(
             self.axis, after_read_cycle_id=self._cycle_after, limit=8192
         )
+        gap_reasons: list[str] = []
         for label, snapshot, cursor, key in (
             ("F5", f5, self._f5_after, "samples"),
             ("encoder feedback", encoder, self._encoder_trace_after, "samples"),
@@ -154,16 +159,14 @@ class Phase1CandidateEvidence:
             rows = snapshot[key]
             first = snapshot.get("first_available_sequence") if key == "samples" else snapshot.get("first_available_read_cycle_id")
             if rows and first is not None and int(first) > cursor + 1:
-                self._drain_gap = f"{label} bounded ring overwrote unread candidate rows"
-                return
+                gap_reasons.append(f"{label} bounded ring overwrote unread candidate rows")
             sequence_key = "read_cycle_id" if key == "cycles" else "sequence"
             sequences = [int(row[sequence_key]) for row in rows]
             if sequences and (
                 sequences[0] != cursor + 1
                 or sequences != list(range(sequences[0], sequences[0] + len(sequences)))
             ):
-                self._drain_gap = f"{label} candidate evidence sequence has a gap"
-                return
+                gap_reasons.append(f"{label} candidate evidence sequence has a gap")
         self._f5_rows.extend(f5["samples"])
         self._encoder_trace_rows.extend(encoder["samples"])
         self._speed_trace_rows.extend(speed["samples"])
@@ -176,6 +179,8 @@ class Phase1CandidateEvidence:
             self._speed_trace_after = int(speed["latest_sequence"])
         if cycles["cycles"]:
             self._cycle_after = int(cycles["latest_read_cycle_id"])
+        if gap_reasons:
+            self._drain_gap = "; ".join(dict.fromkeys((*filter(None, (self._drain_gap,)), *gap_reasons)))
 
     def build_and_archive(
         self,
@@ -194,43 +199,14 @@ class Phase1CandidateEvidence:
         capture_result = self.session.close_capture()
         if not capture_result.complete:
             raise RuntimeError("0x35 capture is incomplete: " + "; ".join(capture_result.incomplete_reasons))
-        provenance = TraceProvenance(
-            owner_start_instance_id=self.owner_id,
-            owner_end_instance_id=getattr(getattr(self.state, "_can_owner", None), "instance_id", None),
-            owner_pinned_for_window=getattr(self.state, "_can_owner", None) is self.owner,
-            monotonic_clock_anchor_id=self.anchor_id,
+        build = self._build_and_append_window(
+            moving_start=moving_start,
+            moving_end=moving_end,
             path_id=path_id,
             reference_generation=reference_generation,
-        )
-        f5_snapshot = self._f5_snapshot(provenance)
-        raw_snapshot = self._raw_encoder_snapshot(provenance, capture_result.start_sequences)
-        settle_snapshot = self._settle_snapshot(provenance)
-        evidence_request = Phase1EvidenceWindowRequest(
-            axis=self.motion_axis,
-            target_rate_hz=int(self.request.update_rate_hz),
-            path_id=path_id,
-            expected_reference_generation=reference_generation,
-            expected_owner_instance_id=self.owner_id,
-            expected_encoder_source=self.expected_encoder_source,
-            window_start_monotonic_seconds=moving_start,
-            window_end_monotonic_seconds=moving_end,
-            maximum_absolute_target_offset_degrees=abs(
-                float(self.request.target_degrees)
-            ),
             runtime_settled=runtime_settled,
-        )
-        # The v1 request uses one range for moving evidence. Paired cycles are
-        # joined independently by sequence and retain their actual later time.
-        build = build_phase1_evidence_window(
-            evidence_request,
-            f5=f5_snapshot,
-            raw_encoder=raw_snapshot,
-            settle=settle_snapshot,
-        )
-        self.session.append_evidence_window(
-            build,
-            window_id=f"{self.session_id}-candidate",
-            archived_at_monotonic_ns=time.monotonic_ns(),
+            start_sequences=capture_result.start_sequences,
+            window_suffix="candidate",
         )
         finalization = self.session.finish(
             session_outcome="phase1_single_candidate_completed",
@@ -251,11 +227,58 @@ class Phase1CandidateEvidence:
         return self._result(build, finalization)
 
     def fail_and_seal(self, reason: str, *, cleanup_confirmed: bool) -> dict[str, object]:
+        partial_reasons = [reason]
+        partial_window_archived = False
+        capture_result = None
+        try:
+            if self.cursors is not None:
+                self.drain()
+            capture_result = self.session.close_capture()
+            if not capture_result.complete:
+                partial_reasons.extend(capture_result.incomplete_reasons)
+            if self._drain_gap:
+                partial_reasons.append(self._drain_gap)
+        except Exception as error:
+            partial_reasons.append(
+                f"partial encoder capture close failed: {type(error).__name__}: {error}"
+            )
+        try:
+            if self.cursors is None:
+                raise RuntimeError("candidate ring cursors were unavailable before motion evidence began")
+            now = time.monotonic()
+            f5_times = [
+                value for row in self._f5_rows
+                if (value := _row_receipt_time(row)) is not None
+            ]
+            start = min(f5_times) if f5_times else max(0.0, now - 0.001)
+            end = max(f5_times) if f5_times else now
+            if end <= start:
+                end = start + 0.000001
+            path_id = _candidate_path_id(self._f5_rows) or f"partial-{self.session_id}"
+            generation = _candidate_reference_generation(self._f5_rows)
+            self._build_and_append_window(
+                moving_start=start,
+                moving_end=end,
+                path_id=path_id,
+                reference_generation=generation,
+                runtime_settled=False,
+                start_sequences=(
+                    capture_result.start_sequences
+                    if capture_result is not None
+                    else self.start_sequences
+                ),
+                window_suffix="partial",
+            )
+            partial_window_archived = True
+        except Exception as error:
+            partial_reasons.append(
+                f"partial evidence window could not be archived: {type(error).__name__}: {error}"
+            )
         finalization = self.session.finish(
             session_outcome="failed",
             cleanup_confirmed=cleanup_confirmed,
             allow_partial_cleanup_failure=not cleanup_confirmed,
-            additional_reasons=(reason,),
+            additional_reasons=tuple(dict.fromkeys(partial_reasons)),
             session_metadata={
                 "candidate_session_id": self.session_id,
                 "owner_instance_id": self.owner_id,
@@ -269,7 +292,53 @@ class Phase1CandidateEvidence:
             "archive_sealed": finalization.sealed,
             "archive_complete": False,
             "archive_reasons": list(finalization.reasons),
+            "partial_window_archived": partial_window_archived,
+            "partial_capture_reasons": list(dict.fromkeys(partial_reasons)),
         }
+
+    def _build_and_append_window(
+        self,
+        *,
+        moving_start: float,
+        moving_end: float,
+        path_id: str,
+        reference_generation: int,
+        runtime_settled: bool,
+        start_sequences: Mapping[int, int],
+        window_suffix: str,
+    ) -> Any:
+        provenance = TraceProvenance(
+            owner_start_instance_id=self.owner_id,
+            owner_end_instance_id=getattr(getattr(self.state, "_can_owner", None), "instance_id", None),
+            owner_pinned_for_window=getattr(self.state, "_can_owner", None) is self.owner,
+            monotonic_clock_anchor_id=self.anchor_id,
+            path_id=path_id,
+            reference_generation=reference_generation,
+        )
+        evidence_request = Phase1EvidenceWindowRequest(
+            axis=self.motion_axis,
+            target_rate_hz=int(self.request.update_rate_hz),
+            path_id=path_id,
+            expected_reference_generation=reference_generation,
+            expected_owner_instance_id=self.owner_id,
+            expected_encoder_source=self.expected_encoder_source,
+            window_start_monotonic_seconds=moving_start,
+            window_end_monotonic_seconds=moving_end,
+            maximum_absolute_target_offset_degrees=abs(float(self.request.target_degrees)),
+            runtime_settled=runtime_settled,
+        )
+        build = build_phase1_evidence_window(
+            evidence_request,
+            f5=self._f5_snapshot(provenance),
+            raw_encoder=self._raw_encoder_snapshot(provenance, start_sequences),
+            settle=self._settle_snapshot(provenance),
+        )
+        self.session.append_evidence_window(
+            build,
+            window_id=f"{self.session_id}-{window_suffix}",
+            archived_at_monotonic_ns=time.monotonic_ns(),
+        )
+        return build
 
     def _result(self, build: Any, finalization: Phase1StudyEvidenceFinalization) -> dict[str, object]:
         return {
@@ -372,3 +441,27 @@ def _cycle_from_dict(row: Mapping[str, Any]) -> MotionFeedbackCycle:
         speed_rpm=row.get("speed_rpm"),
         error=row.get("error"),
     )
+
+
+def _row_receipt_time(row: Mapping[str, Any]) -> float | None:
+    for key in ("write_completed_monotonic_seconds", "attempt_completed_monotonic_seconds"):
+        value = row.get(key)
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            return float(value)
+    return None
+
+
+def _candidate_path_id(rows: list[Mapping[str, Any]]) -> str | None:
+    for row in reversed(rows):
+        value = row.get("path_id")
+        if isinstance(value, str) and value:
+            return value
+    return None
+
+
+def _candidate_reference_generation(rows: list[Mapping[str, Any]]) -> int:
+    for row in reversed(rows):
+        value = row.get("generation")
+        if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+            return value
+    return 0

@@ -25,12 +25,14 @@ class Phase1CandidateOperation:
         self.evidence: Phase1CandidateEvidence | None = None
         self._lock = threading.RLock()
         self._motion_started = False
-        self._stop_requested = False
+        self._stop_accepted = False
         self._cleanup_confirmed = False
         self._result: dict[str, object] | None = None
         self._motion_start: float | None = None
         self._path_id: str | None = None
         self._reference_generation: int | None = None
+        self.encoder_source = ""
+        self.encoder_sources_by_axis: dict[int, str] = {}
 
     def run(self, cancelled: threading.Event) -> dict[str, object]:
         reason: str | None = None
@@ -49,7 +51,6 @@ class Phase1CandidateOperation:
         finally:
             cleanup_error = self._controlled_cleanup(cancelled=cancelled)
         if self.evidence is None:
-            self._release_lease_if_safe()
             result = {"status": "failed", "reason": reason or "capture_setup_failed", "archive_sealed": False}
         elif reason is not None or cleanup_error is not None:
             message = "; ".join(value for value in (reason, cleanup_error) if value)
@@ -97,8 +98,10 @@ class Phase1CandidateOperation:
                         "archive_complete": False,
                     }
         if self._cleanup_confirmed:
-            self._release_lease_if_safe()
+            lease_released = self._release_lease_if_safe()
             result = {**result, "control_cleanup_confirmed": True}
+            if not lease_released:
+                result["control_lease_retained"] = True
             if cancelled.is_set() and result.get("archive_sealed") is True:
                 result["status"] = "cancelled"
         else:
@@ -113,12 +116,14 @@ class Phase1CandidateOperation:
     def cancel(self) -> None:
         """Request the planner's jerk-limited stop; completion is awaited by run()."""
         with self._lock:
-            if not self._motion_started or self._stop_requested:
+            if not self._motion_started or not self.state.motion_runtime.has_active_motion():
                 return
-            self._stop_requested = True
-        response = self.state.stop_planned_position(self.axis)
-        if response.get("status") != "stopping":
-            raise RuntimeError(f"planned stop was not accepted: {response}")
+            if self._stop_accepted:
+                return
+            response = self.state.stop_planned_position(self.axis)
+            if response.get("status") != "stopping":
+                raise RuntimeError(f"planned stop was not accepted: {response}")
+            self._stop_accepted = True
 
     def _capture_references(self) -> None:
         state = self.state
@@ -140,11 +145,16 @@ class Phase1CandidateOperation:
                 enabled = dict(state._can_enabled_cache)
             if any(enabled.get(node_id) is not True for node_id in (1, 2)):
                 raise RuntimeError("both CAN drives must already be confirmed enabled")
-            feedback_metrics = owner.encoder_feedback.metrics().axes[self.axis]
-            if feedback_metrics.auto_return_uncertain or feedback_metrics.auto_return_state not in {"disabled", "enabled"}:
-                raise RuntimeError("owner encoder source is not authoritatively configured")
+            feedback_axes = owner.encoder_feedback.metrics().axes
+            encoder_sources: dict[int, str] = {}
+            for axis in (1, 2):
+                feedback_metrics = feedback_axes[axis]
+                if feedback_metrics.auto_return_uncertain or feedback_metrics.auto_return_state not in {"disabled", "enabled"}:
+                    raise RuntimeError(f"axis {axis} encoder source is not authoritatively configured")
+                encoder_sources[axis] = "auto_return" if feedback_metrics.auto_return_state == "enabled" else "poll"
             self.owner = owner
-            self.encoder_source = "auto_return" if feedback_metrics.auto_return_state == "enabled" else "poll"
+            self.encoder_sources_by_axis = encoder_sources
+            self.encoder_source = encoder_sources[self.axis]
             for node_id in (1, 2):
                 bounds = (-60.0, 60.0) if node_id == 1 else (None, None)
                 result = state.capture_position_reference(
@@ -165,6 +175,7 @@ class Phase1CandidateOperation:
             archive_root=self.archive_root,
             owner=self.owner,
             encoder_source=self.encoder_source,
+            encoder_sources_by_axis=self.encoder_sources_by_axis,
         )
         self.evidence = evidence
         evidence.start()
@@ -172,34 +183,38 @@ class Phase1CandidateOperation:
 
     def _start_motion(self, cancelled: threading.Event) -> None:
         state = self.state
-        with state._motor_command_gate:
-            if state._experiment_session_id != self.session_id:
-                raise RuntimeError("candidate lease changed before motion start")
-            if getattr(state, "_can_owner", None) is not self.owner:
-                raise RuntimeError("CAN owner changed before motion start")
-            with state._position_setpoint_gate:
-                state.motion_runtime.set_update_rate(self.request.update_rate_hz)
-            self._motion_start = time.monotonic()
-            target = {1: 0.0, 2: 0.0}
-            target[self.axis] = float(self.request.target_degrees)
-            result = state.set_planned_t_ref_path(
-                [target],
-                t_ref_seconds=float(self.request.t_ref_seconds),
-                update_rate_hz=self.request.update_rate_hz,
-                experiment_session_id=self.session_id,
-            )
-            if result.get("status") not in {"ok", "already_at_target"}:
-                raise RuntimeError(f"planner rejected candidate: {result}")
-            if result.get("status") == "already_at_target":
-                raise RuntimeError("fresh reference produced no movement")
-            with self._lock:
+        with self._lock:
+            if cancelled.is_set():
+                raise RuntimeError("candidate cancelled before motion admission")
+            with state._motor_command_gate:
+                if cancelled.is_set():
+                    raise RuntimeError("candidate cancelled before motion admission")
+                if state._experiment_session_id != self.session_id:
+                    raise RuntimeError("candidate lease changed before motion start")
+                if getattr(state, "_can_owner", None) is not self.owner:
+                    raise RuntimeError("CAN owner changed before motion start")
+                with state._position_setpoint_gate:
+                    state.motion_runtime.set_update_rate(self.request.update_rate_hz)
+                self._motion_start = time.monotonic()
+                target = {1: 0.0, 2: 0.0}
+                target[self.axis] = float(self.request.target_degrees)
+                result = state.set_planned_t_ref_path(
+                    [target],
+                    t_ref_seconds=float(self.request.t_ref_seconds),
+                    update_rate_hz=self.request.update_rate_hz,
+                    experiment_session_id=self.session_id,
+                )
+                if result.get("status") not in {"ok", "already_at_target"}:
+                    raise RuntimeError(f"planner rejected candidate: {result}")
+                if result.get("status") == "already_at_target":
+                    raise RuntimeError("fresh reference produced no movement")
                 self._motion_started = True
-            path = result.get("path")
-            self._path_id = path.get("path_id") if isinstance(path, dict) else None
-            if not self._path_id:
-                self._path_id = self._wait_for_path_id()
-            assert self.evidence is not None and self.evidence.cursors is not None
-            self._reference_generation = self._wait_for_f5_generation(cancelled)
+                path = result.get("path")
+                self._path_id = path.get("path_id") if isinstance(path, dict) else None
+        if not self._path_id:
+            self._path_id = self._wait_for_path_id()
+        assert self.evidence is not None and self.evidence.cursors is not None
+        self._reference_generation = self._wait_for_f5_generation(cancelled)
 
     def _wait_for_f5_generation(self, cancelled: threading.Event) -> int:
         assert self.evidence is not None and self.evidence.cursors is not None
@@ -363,9 +378,15 @@ class Phase1CandidateOperation:
             if result.get("status") != "ok" or result.get("enabled") is not False:
                 raise RuntimeError(f"axis {node_id} torque release was not confirmed: {result}")
 
-    def _release_lease_if_safe(self) -> None:
-        if not self._cleanup_confirmed and (self._motion_started and self.state.motion_runtime.has_active_motion()):
-            return
+    def _release_lease_if_safe(self) -> bool:
+        if not self._cleanup_confirmed or self.state.motion_runtime.has_active_motion():
+            return False
+        if any(self.state.motion_runtime.has_reference(node_id) for node_id in (1, 2)):
+            return False
+        with self.state._speed_generation_lock:
+            disabled = all(self.state._can_enabled_cache.get(node_id) is False for node_id in (1, 2))
+        if not disabled:
+            return False
         state = self.state
         with state._motor_command_gate, state._experiment_lock:
             if state._experiment_session_id == self.session_id:
@@ -378,3 +399,5 @@ class Phase1CandidateOperation:
                         state._speed_last_command_at[node_id] = 0.0
                         state._motion_sample_until[node_id] = 0.0
                 state._control_priority.clear()
+                return True
+            return False

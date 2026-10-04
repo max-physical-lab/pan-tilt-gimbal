@@ -75,7 +75,7 @@ class Phase1StudyEncoderCapture:
         feedback: EncoderSampleWindowSource,
         archive: Phase1StudyArchive,
         *,
-        expected_source: str | None = None,
+        expected_source: str | Mapping[int, str] | None = None,
         poll_interval_seconds: float = DEFAULT_CAPTURE_POLL_INTERVAL_SECONDS,
         close_timeout_seconds: float = DEFAULT_CAPTURE_CLOSE_TIMEOUT_SECONDS,
         monotonic: Callable[[], float] = time.monotonic,
@@ -94,8 +94,16 @@ class Phase1StudyEncoderCapture:
             raise ValueError("close_timeout_seconds must be positive and finite")
         self.feedback = feedback
         self.archive = archive
-        if expected_source is not None and (not isinstance(expected_source, str) or not expected_source):
-            raise ValueError("expected_source must be a non-empty string or None")
+        if isinstance(expected_source, str):
+            if not expected_source:
+                raise ValueError("expected_source must be a non-empty string or None")
+        elif expected_source is not None:
+            if not isinstance(expected_source, Mapping) or any(
+                type(axis) is not int or not isinstance(source, str) or not source
+                for axis, source in expected_source.items()
+            ):
+                raise ValueError("expected_source mapping must map integer axes to non-empty source names")
+            expected_source = dict(expected_source)
         self.expected_source = expected_source
         self.poll_interval_seconds = poll_interval_seconds
         self.close_timeout_seconds = close_timeout_seconds
@@ -227,15 +235,19 @@ class Phase1StudyEncoderCapture:
             )
             if self.expected_source is not None:
                 unexpected = sorted({
-                    sample.source
+                    (window.axis, sample.source)
                     for window in windows
                     for sample in window.samples
-                    if sample.source != self.expected_source
+                    if sample.source != (
+                        self.expected_source.get(window.axis)
+                        if isinstance(self.expected_source, Mapping)
+                        else self.expected_source
+                    )
                 })
                 if unexpected:
+                    rendered = ", ".join(f"axis {axis}: {source!r}" for axis, source in unexpected)
                     self._add_incomplete_reason(
-                        "Encoder source confusion: expected "
-                        f"{self.expected_source!r}, received {', '.join(repr(x) for x in unexpected)}"
+                        f"Encoder source confusion for {rendered}"
                     )
             with self._lock:
                 for window in windows:

@@ -73,7 +73,7 @@ class Phase1StudyCaptureSession:
         archive: Phase1StudyArchive,
         current_feedback: Callable[[], EncoderSampleWindowSource | None],
         close_timeout_seconds: float = 5.0,
-        expected_encoder_source: str | None = None,
+        expected_encoder_source: str | Mapping[int, str] | None = None,
     ) -> None:
         self.archive = archive
         self.current_feedback = current_feedback

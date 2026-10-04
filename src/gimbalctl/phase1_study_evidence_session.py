@@ -65,7 +65,7 @@ class Phase1StudyEvidenceSession:
         capture_close_timeout_seconds: float = 5.0,
         archive_finalize_timeout_seconds: float = 10.0,
         clock_anchor: ClockAnchor | None = None,
-        expected_encoder_source: str | None = None,
+        expected_encoder_source: str | Mapping[int, str] | None = None,
     ) -> None:
         if clock_anchor is not None and not isinstance(clock_anchor, ClockAnchor):
             raise TypeError("clock_anchor must be a ClockAnchor or None")

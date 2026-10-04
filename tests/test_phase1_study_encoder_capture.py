@@ -150,6 +150,27 @@ def test_capture_drains_over_200_hz_samples_in_global_receive_time_order(tmp_pat
     )
 
 
+def test_expected_encoder_source_can_be_declared_per_axis(tmp_path: Path) -> None:
+    feedback = _FakeFeedback()
+    feedback.publish(_sample(axis=1, sequence=1, received_at=20.001))
+    feedback.publish(_sample(axis=2, sequence=1, received_at=20.002))
+    archive = _archive(tmp_path)
+    capture = Phase1StudyEncoderCapture(
+        feedback,
+        archive,
+        expected_source={1: "auto_return", 2: "poll"},
+        monotonic=lambda: 20.5,
+    )
+
+    capture.start(after_sequence_by_axis={1: 0, 2: 0})
+    result = capture.close()
+    manifest = archive.finalize()
+
+    assert result.complete is True
+    assert result.samples_accepted_by_axis == {1: 1, 2: 1}
+    assert manifest["state"] == "complete"
+
+
 def test_capture_archives_ring_overwrite_as_explicit_gap_and_partial_result(tmp_path: Path) -> None:
     feedback = _FakeFeedback(capacity=3)
     for sequence in range(1, 7):

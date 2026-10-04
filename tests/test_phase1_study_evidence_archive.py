@@ -8,6 +8,8 @@ from typing import Any
 import pytest
 
 from gimbalctl.phase1_study_archive import ClockAnchor, Phase1StudyArchive
+from gimbalctl.encoder_feedback import EncoderAxisSampleWindow
+from gimbalctl.phase1_study_evidence_session import Phase1StudyEvidenceFinalization
 from gimbalctl.phase1_study_evidence_archive import (
     archive_phase1_evidence_window,
 )
@@ -26,6 +28,8 @@ from gimbalctl.phase1_study_evidence_window import (
     TraceProvenance,
 )
 from gimbalctl.phase1_study_motion_acceptance import MotionAxis
+from tools import phase1_candidate_evidence
+from tools.phase1_candidate_evidence import CandidateRingCursors, Phase1CandidateEvidence
 
 
 class MemoryWriter:
@@ -212,6 +216,117 @@ def test_archive_writer_and_reader_round_trip_recompute_reducer(tmp_path: Path) 
     assert replayed.policy_evidence == build.policy_evidence
     assert replayed.integrity_gaps == ()
     assert replayed.complete
+
+
+def test_legacy_v1_fixture_without_phase_timing_replays_unchanged() -> None:
+    writer = _archive_in_memory()
+    manifest = next(record["data"] for record in writer.records if record["name"] == WINDOW_RECORD_NAME)
+    manifest.pop("phase_timing")
+
+    replayed = replay_phase1_evidence_window("pan-rate-100-trial-1", list(enumerate(writer.records, 1)))
+
+    assert replayed.complete
+    assert replayed.window == _complete_build().window
+    assert replayed.integrity_gaps == ()
+
+
+def test_candidate_failure_seals_and_replays_buffered_partial_window(monkeypatch: pytest.MonkeyPatch) -> None:
+    class _OwnerFeedback:
+        def samples_since_sequences(self, _cursors):
+            return (
+                EncoderAxisSampleWindow(
+                    axis=1,
+                    node_id=1,
+                    after_sequence=0,
+                    oldest_sequence=None,
+                    latest_sequence=0,
+                    ring_overwrites=0,
+                    missing_sequences=0,
+                    samples=(),
+                ),
+            )
+
+    class _Owner:
+        instance_id = "owner-1"
+        encoder_feedback = _OwnerFeedback()
+
+    class _Runtime:
+        def trace_snapshot(self, _axis, **_kwargs):
+            return {"samples": [], "latest_sequence": 0, "dropped_samples": 0, "first_available_sequence": 1}
+
+        def encoder_trace_snapshot(self, _axis, **_kwargs):
+            return {"samples": [], "latest_sequence": 0, "dropped_samples": 0, "first_available_sequence": 1}
+
+        def speed_trace_snapshot(self, _axis, **_kwargs):
+            return {"samples": [], "latest_sequence": 0, "dropped_samples": 0, "first_available_sequence": 1}
+
+        def feedback_cycle_snapshot(self, _axis, **_kwargs):
+            return {"cycles": [], "latest_read_cycle_id": 0, "dropped_cycles": 0, "first_available_read_cycle_id": 1}
+
+    class _State:
+        _can_owner = _Owner()
+        motion_runtime = _Runtime()
+
+    class _CaptureResult:
+        complete = False
+        incomplete_reasons = ("synthetic encoder gap",)
+        start_sequences = {1: 0, 2: 0}
+
+    class _Session:
+        def __init__(self):
+            self.archive_directory = Path("/tmp/phase1-partial-fixture")
+            self.writer = MemoryWriter()
+            self.outcome = None
+
+        def close_capture(self):
+            return _CaptureResult()
+
+        def append_evidence_window(self, build, *, window_id, archived_at_monotonic_ns):
+            return archive_phase1_evidence_window(
+                self.writer,
+                build,
+                window_id=window_id,
+                archived_at_monotonic_ns=archived_at_monotonic_ns,
+            )
+
+        def finish(self, *, session_outcome, **_kwargs):
+            self.outcome = session_outcome
+            return Phase1StudyEvidenceFinalization(
+                sealed=True,
+                complete=False,
+                manifest={"state": "partial"},
+                capture=None,
+                reasons=("candidate failed",),
+            )
+
+    monkeypatch.setattr(phase1_candidate_evidence, "build_phase1_evidence_window", lambda *_args, **_kwargs: _complete_build())
+    evidence = Phase1CandidateEvidence(
+        _State(),
+        type("Request", (), {"axis": 1, "update_rate_hz": 100, "target_degrees": 10.0})(),
+        session_id="candidate-partial",
+        archive_root=Path("/tmp"),
+        owner=_Owner(),
+        encoder_source="poll",
+        encoder_sources_by_axis={1: "poll", 2: "auto_return"},
+    )
+    evidence.session = _Session()
+    evidence.cursors = CandidateRingCursors(0, 0, 0, 0, 0, 0, 0, 0, 0)
+    evidence.start_sequences = {1: 0, 2: 0}
+
+    result = evidence.fail_and_seal("mid-motion failure", cleanup_confirmed=False)
+    session = evidence.session
+    assert result["partial_window_archived"] is True, result.get("partial_capture_reasons")
+    replayed = replay_phase1_evidence_window(
+        "candidate-partial-partial",
+        list(enumerate(session.writer.records, 1)),
+    )
+
+    assert result["status"] == "failed"
+    assert result["partial_window_archived"] is True
+    assert session.outcome == "failed"
+    assert replayed.window.f5_rows
+    assert replayed.window.encoder_0x35_rows
+    assert replayed.window.settle_rows
 
 
 def test_missing_and_duplicate_chunks_fail_closed() -> None:
