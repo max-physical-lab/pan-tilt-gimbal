@@ -27,6 +27,12 @@
 - 離線 application 用 ports 組合 coordinator 和 capture/archive，並以 fake ports 測試。main 尚無 production hardware/CAN adapter 與唯一 CAN owner 的 Phase 1 composition，也沒有 Phase 1 session HTTP endpoint 或 CLI。現有 `POST /api/motion/position/path` 不會執行更新率資格、`T_ref` 搜尋或 session 封存。
 - 因此目前只有部分 source 與離線契約，Phase 1 研究尚不可由現有 runtime 實際啟動；沒有透過新 workflow 產生的 Phase 1 實機結果。舊 `motion-speed-ladder` 與 duration-study source/route 仍存在於專案，不能視為本計畫的實驗入口，也不在本計畫中增加功能。
 
+#### Read-cycle source follow-up（Phase 1 workflow 尚未接線）
+
+- 本 worktree 加入唯一 monolithic CAN owner 既有 position settle path 的 0x31/0x32 paired read-cycle evidence：每軸遞增 cycle ID、owner instance ID、CAN dispatcher request/RX monotonic timestamps、sample age/freshness，及 bounded immutable complete/partial/failed cycle records。0x31 settle row 與 0x32 speed row 共用 cycle ID；partial/failure 不會被轉成成功樣本。
+- 這只建立並驗證 evidence source，不等於 Phase 1 production workflow：尚無 Phase1StudyApplication 的 production CAN adapter/composition、session API/CLI、100/200/500 Hz qualification、`T_ref` search、append-only session archive consumer 或硬體實測。原有位置控制 loop 仍負責讀回與安全狀態機；沒有建立第二個 CAN owner。
+- 測試用現有 frozen evidence reducer 將 paired rows 還原並通過離線 motion acceptance；這是 source/schema contract evidence，不是實機結果。此 slice 尚待整合、部署及 Lyra readback；不可把它視為 TODO/02 完成。
+
 ## `T_ref` 定義
 
 - 姿態目標是 Pan/Tilt 共同形成的視線。路徑幾何先投影到單位球，長度為 `L` 弧度；若之後研究完整相機姿態而非視線，須另定義 SO(3) 距離，不把視線球面距離稱為完整姿態距離。

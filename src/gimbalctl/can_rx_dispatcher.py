@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import defaultdict, deque
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import math
 import threading
 import time
@@ -53,6 +53,7 @@ class _Transaction:
     expected_code: int
     replies: list[CanFrame] = field(default_factory=list)
     first_reply_at: float | None = None
+    request_started_at: float | None = None
     error: Exception | None = None
 
 
@@ -269,7 +270,11 @@ class CanRxDispatcher:
                     f"a one-way CAN readback is already pending for ID 0x{frame.arbitration_id:03x}, "
                     f"code 0x{expected_code:02x}"
                 )
-            transaction = _Transaction(frame.arbitration_id, expected_code)
+            transaction = _Transaction(
+                frame.arbitration_id,
+                expected_code,
+                request_started_at=self._clock.monotonic(),
+            )
             self._transactions[key] = transaction
 
         send_attempted = False
@@ -434,7 +439,11 @@ class CanRxDispatcher:
             quarantined = key in self._response_quarantines
             transaction = None if quarantined else self._transactions.get(key)
             if transaction is not None:
-                transaction.replies.append(frame)
+                transaction.replies.append(replace(
+                    frame,
+                    received_at_monotonic=received_at,
+                    request_started_at_monotonic=transaction.request_started_at,
+                ))
                 if transaction.first_reply_at is None:
                     transaction.first_reply_at = received_at
             if quarantined:
@@ -448,7 +457,11 @@ class CanRxDispatcher:
                 else:
                     inbox = self._frame_inboxes[key]
                     before = len(inbox)
-                    inbox.append(frame)
+                    inbox.append(replace(
+                        frame,
+                        received_at_monotonic=received_at,
+                        request_started_at_monotonic=self._oneway_pending[key],
+                    ))
                     if len(inbox) == inbox.maxlen and before == inbox.maxlen:
                         self._inbox_overwrites += 1
 

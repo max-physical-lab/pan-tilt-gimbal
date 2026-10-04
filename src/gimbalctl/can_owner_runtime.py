@@ -7,6 +7,7 @@ from dataclasses import asdict
 from datetime import datetime, timezone
 import math
 import threading
+import uuid
 from typing import Any
 
 from .can_rx_dispatcher import CanRxDispatcher
@@ -70,6 +71,7 @@ class CanOwnerRuntime:
         clock: MonotonicClock = SYSTEM_MONOTONIC_CLOCK,
     ) -> None:
         self.bus = bus
+        self.instance_id = uuid.uuid4().hex
         self._clock = clock
         self.dispatcher = CanRxDispatcher(bus, receive_timeout=receive_timeout, clock=clock)
         self.encoder_feedback = EncoderFeedback(

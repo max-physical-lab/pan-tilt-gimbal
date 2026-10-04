@@ -124,6 +124,94 @@ def test_preflight_failure_releases_api_stationary_capture_reservation() -> None
     assert api._stationary_encoder_capture_reserved is False
 
 
+def test_position_feedback_cycle_uses_single_api_owner_and_source_timestamps() -> None:
+    api = bare_api()
+    api.runtime_identity = {"process_instance_id": "owner-unique-id"}
+    now = time.monotonic()
+
+    class TimedBus:
+        calls = []
+
+        def read_encoder(self, node_id, **kwargs):
+            self.calls.append(("0x31", node_id, kwargs))
+            return SimpleNamespace(
+                axis=321,
+                request_attempts=1,
+                raw_frame=CanFrame(
+                    node_id,
+                    b"\x31",
+                    received_at_monotonic=now + 0.002,
+                    request_started_at_monotonic=now,
+                ),
+            )
+
+        def read_speed(self, node_id, **kwargs):
+            self.calls.append(("0x32", node_id, kwargs))
+            return SimpleNamespace(
+                rpm=0,
+                raw_frame=CanFrame(
+                    node_id,
+                    b"\x32",
+                    received_at_monotonic=now + 0.004,
+                    request_started_at_monotonic=now + 0.002,
+                ),
+            )
+
+    bus = TimedBus()
+    coordinate, speed, cycle = control_api_module.capture_motion_feedback_cycle(
+        api.motion_runtime,
+        bus,
+        1,
+        owner_instance_id="owner-unique-id",
+        timeout_seconds=0.5,
+    )
+
+    assert [item[0] for item in bus.calls] == ["0x31", "0x32"]
+    assert coordinate.axis == 321 and speed.rpm == 0
+    assert cycle.status.value == "complete"
+    assert cycle.read_cycle_id == 1
+    assert cycle.owner_instance_id == "owner-unique-id"
+    assert cycle.encoder_received_monotonic_ns == round((now + 0.002) * 1e9)
+    assert cycle.speed_received_monotonic_ns == round((now + 0.004) * 1e9)
+
+
+def test_position_feedback_cycle_keeps_partial_encoder_when_speed_fails() -> None:
+    api = bare_api()
+    api.runtime_identity = {"process_instance_id": "owner-unique-id"}
+    now = time.monotonic()
+
+    class SpeedFailureBus:
+        def read_encoder(self, node_id, **kwargs):
+            return SimpleNamespace(
+                axis=987,
+                raw_frame=CanFrame(
+                    node_id,
+                    b"\x31",
+                    received_at_monotonic=now + 0.001,
+                    request_started_at_monotonic=now,
+                ),
+            )
+
+        def read_speed(self, node_id, **kwargs):
+            raise control_api_module.CanTimeout("speed response missing")
+
+    with pytest.raises(control_api_module.CanTimeout, match="speed response missing"):
+        control_api_module.capture_motion_feedback_cycle(
+            api.motion_runtime,
+            SpeedFailureBus(),
+            2,
+            owner_instance_id="owner-unique-id",
+            timeout_seconds=0.5,
+        )
+
+    cycles = api.motion_runtime.feedback_cycle_snapshot(2)["cycles"]
+    assert len(cycles) == 1
+    assert cycles[0]["status"] == "partial"
+    assert cycles[0]["coordinate_counts"] == 987
+    assert cycles[0]["speed_rpm"] is None
+    assert cycles[0]["is_fresh"] is False
+
+
 def test_stationary_encoder_capture_reserves_commands_and_emergency_stop_invalidates_first() -> None:
     api = bare_api()
     api._stationary_encoder_capture_reserved = True

@@ -79,6 +79,8 @@ from gimbalctl.motion_runtime import (  # noqa: E402
     POSITION_KEEPALIVE_SECONDS,
     PlannedMotionRuntime,
 )
+from gimbalctl.motion_feedback_cycle import MotionReadbackCycleStatus  # noqa: E402
+from gimbalctl.motion_feedback_cycle_capture import capture_motion_feedback_cycle  # noqa: E402
 from gimbalctl.motion_trace import PositionWriteAttempt  # noqa: E402
 from gimbalctl.operator_motion_path import start_operator_t_ref_path  # noqa: E402
 from gimbalctl.release_identity import runtime_release_identity  # noqa: E402
@@ -125,6 +127,8 @@ CONTROL_RUNTIME_ARTIFACT_PATHS = (
     ROOT / "src" / "gimbalctl" / "motion_profiles.py",
     ROOT / "src" / "gimbalctl" / "motion_types.py",
     ROOT / "src" / "gimbalctl" / "motion_runtime.py",
+    ROOT / "src" / "gimbalctl" / "motion_feedback_cycle.py",
+    ROOT / "src" / "gimbalctl" / "motion_feedback_cycle_capture.py",
     ROOT / "src" / "gimbalctl" / "motion_axis_profiles.py",
     ROOT / "src" / "gimbalctl" / "position_feedback.py",
     ROOT / "src" / "gimbalctl" / "position_coordinates.py",
@@ -2909,10 +2913,17 @@ class ApiState:
                             if hold is not None:
                                 self._write_position_setpoint(bus, hold)
                         if feedback_due and feedback_reads_allowed:
-                            coordinate = bus.read_encoder(
+                            owner = getattr(self, "_can_owner", None)
+                            owner_id = str(
+                                getattr(owner, "instance_id", self.runtime_identity["process_instance_id"])
+                            )
+                            coordinate, speed, readback_cycle = capture_motion_feedback_cycle(
+                                self.motion_runtime,
+                                bus,
                                 node_id,
-                                timeout=CAN_STATUS_TIMEOUT,
-                                retry_timeouts=POSITION_ENCODER_TIMEOUT_RETRIES,
+                                owner_instance_id=owner_id,
+                                timeout_seconds=CAN_STATUS_TIMEOUT,
+                                encoder_timeout_retries=POSITION_ENCODER_TIMEOUT_RETRIES,
                             )
                             if coordinate.request_attempts > 1:
                                 self._record_event(
@@ -2924,14 +2935,18 @@ class ApiState:
                                         "request_attempts": coordinate.request_attempts,
                                     },
                                 )
-                            speed = bus.read_speed(node_id, timeout=CAN_STATUS_TIMEOUT)
-                            last_feedback_at[node_id] = time.monotonic()
+                            last_feedback_at[node_id] = time.monotonic_ns() / 1_000_000_000
                             with self._position_setpoint_gate:
                                 self.motion_runtime.update_feedback(
                                     node_id,
                                     coordinate_counts=coordinate.axis,
                                     speed_rpm=int(speed.rpm),
                                     now=last_feedback_at[node_id],
+                                    readback_cycle=(
+                                        readback_cycle
+                                        if readback_cycle.status is MotionReadbackCycleStatus.COMPLETE
+                                        else None
+                                    ),
                                 )
 
                     # Poll drive speed at 10 Hz per active axis, but do not

@@ -1,10 +1,10 @@
 """Reduce one axis of raw Phase 1 traces into existing policy inputs.
 
 This module is deliberately an offline evidence boundary. It does not read a
-clock, CAN, the API, or a running archive. In particular, the current motion
-trace producer does not emit 0x31 read-cycle IDs or sample freshness, nor does
-it correlate 0x32 rows by cycle. Such rows therefore remain insufficient; this
-reducer never guesses those values from row order or repeated snapshots.
+clock, CAN, the API, or a running archive. Motion settle traces may now carry
+0x31/0x32 source timestamps and a shared read-cycle ID; rows without those
+fields remain insufficient. This reducer never guesses missing values from row
+order or repeated snapshots.
 """
 
 from __future__ import annotations
@@ -35,11 +35,11 @@ WINDOW_SCHEMA = "phase1.evidence-window.v1"
 class Phase1AxisEvidenceWindow:
     """One axis' immutable trace window and capture provenance.
 
-    The window-level owner IDs bind traces to the capture envelope; current
-    per-row runtime traces do not carry owner IDs. ``settle_rows`` are expected
+    The window-level owner IDs bind traces to the capture envelope; paired
+    runtime rows also carry their owner ID. ``settle_rows`` are expected
     to be normalized 0x31 rows containing ``read_cycle_id``, ``is_fresh`` and
     ``sample_age_seconds``. ``speed_rows`` are normalized 0x32 rows carrying
-    the same cycle ID. Current snapshots lack these fields and fail closed.
+    the same cycle ID. Legacy rows without these fields fail closed.
     """
 
     axis: MotionAxis

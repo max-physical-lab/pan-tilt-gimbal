@@ -13,6 +13,7 @@ import math
 import os
 import threading
 import time
+from collections import deque
 from collections.abc import Mapping, Sequence
 from typing import Any
 
@@ -40,6 +41,7 @@ from .motion_axis_profiles import (
 )
 from .motion_snapshot import MotionAxisSnapshotV1, MotionStatusSnapshotV1
 from .motion_trace import PositionWriteAttempt, distribution, samples_after
+from .motion_feedback_cycle import MotionFeedbackCycle, MotionReadbackCycleStatus
 from .encoder_feedback import EncoderSample
 from .position_feedback import (
     F6_RPM_TO_COORDINATE_DIRECTION as F6_RPM_TO_COORDINATE_DIRECTION,
@@ -160,8 +162,15 @@ _AxisMotionState = AxisPositionState
 class PlannedMotionRuntime:
     """Thread-safe planner state; the API's one CAN owner performs each write."""
 
-    def __init__(self, *, update_rate_hz: int = POSITION_UPDATE_RATE_HZ) -> None:
+    def __init__(
+        self,
+        *,
+        update_rate_hz: int = POSITION_UPDATE_RATE_HZ,
+        feedback_cycle_capacity: int = 8192,
+    ) -> None:
         self._validate_update_rate(update_rate_hz)
+        if isinstance(feedback_cycle_capacity, bool) or not isinstance(feedback_cycle_capacity, int) or feedback_cycle_capacity < 1:
+            raise ValueError("feedback_cycle_capacity must be a positive integer")
         self._lock = threading.RLock()
         self._update_rate_hz = update_rate_hz
         self._axes = {
@@ -172,6 +181,60 @@ class PlannedMotionRuntime:
         self._encoder_telemetry_cursors = {
             node_id: _MotionEncoderTelemetryCursor() for node_id in self._axes
         }
+        self._feedback_cycle_capacity = feedback_cycle_capacity
+        self._feedback_cycle_sequence = {node_id: 0 for node_id in self._axes}
+        self._feedback_cycles = {
+            node_id: deque(maxlen=feedback_cycle_capacity) for node_id in self._axes
+        }
+
+    def next_feedback_cycle_id(self, node_id: int) -> int:
+        """Allocate a monotonic per-axis identifier for one owner read attempt."""
+
+        self._axis(node_id)
+        with self._lock:
+            self._feedback_cycle_sequence[node_id] += 1
+            return self._feedback_cycle_sequence[node_id]
+
+    def record_feedback_cycle(self, cycle: MotionFeedbackCycle) -> None:
+        """Append one immutable owner read cycle, including partial failures."""
+
+        if not isinstance(cycle, MotionFeedbackCycle):
+            raise TypeError("cycle must be MotionFeedbackCycle")
+        self._axis(cycle.node_id)
+        with self._lock:
+            if cycle.read_cycle_id != self._feedback_cycle_sequence[cycle.node_id]:
+                raise ValueError("read cycle ID must be the latest allocated ID for its axis")
+            rows = self._feedback_cycles[cycle.node_id]
+            if rows and cycle.read_cycle_id <= rows[-1].read_cycle_id:
+                raise ValueError("read cycle IDs must increase within each axis")
+            rows.append(cycle)
+
+    def feedback_cycle_snapshot(
+        self,
+        node_id: int,
+        *,
+        after_read_cycle_id: int = 0,
+        limit: int = 2048,
+    ) -> dict[str, Any]:
+        """Return bounded immutable 0x31/0x32 cycle evidence for one axis."""
+
+        self._axis(node_id)
+        if isinstance(after_read_cycle_id, bool) or not isinstance(after_read_cycle_id, int) or after_read_cycle_id < 0:
+            raise ValueError("after_read_cycle_id must be a non-negative integer")
+        if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 8192:
+            raise ValueError("limit must be an integer from 1 to 8192")
+        with self._lock:
+            rows = tuple(self._feedback_cycles[node_id])
+            first_available = rows[0].read_cycle_id if rows else self._feedback_cycle_sequence[node_id] + 1
+            selected = tuple(row for row in rows if row.read_cycle_id > after_read_cycle_id)[:limit]
+            return {
+                "node_id": node_id,
+                "first_available_read_cycle_id": first_available,
+                "latest_read_cycle_id": self._feedback_cycle_sequence[node_id],
+                "dropped_cycles": max(0, first_available - 1),
+                "cycles": [row.as_dict() for row in selected],
+                "sample_source": "single monolithic CAN owner; fresh SERVO42D 0x31 and 0x32 transactions",
+            }
 
     @staticmethod
     def _validate_update_rate(update_rate_hz: int) -> None:
@@ -698,6 +761,7 @@ class PlannedMotionRuntime:
         coordinate_counts: int,
         speed_rpm: int,
         now: float | None = None,
+        readback_cycle: MotionFeedbackCycle | None = None,
     ) -> dict[str, Any]:
         """Confirm a commanded endpoint against encoder and speed readback."""
 
@@ -709,6 +773,28 @@ class PlannedMotionRuntime:
         now = time.monotonic() if now is None else now
         if not math.isfinite(now):
             raise ValueError("motion time must be finite monotonic time")
+        cycle_fields: dict[str, Any] = {}
+        if readback_cycle is not None:
+            if not isinstance(readback_cycle, MotionFeedbackCycle):
+                raise TypeError("readback_cycle must be MotionFeedbackCycle or None")
+            if (
+                readback_cycle.node_id != node_id
+                or readback_cycle.status is not MotionReadbackCycleStatus.COMPLETE
+                or readback_cycle.coordinate_counts != coordinate_counts
+                or readback_cycle.speed_rpm != speed_rpm
+            ):
+                raise ValueError("settle feedback must match one complete cycle for the same axis")
+            self.record_feedback_cycle(readback_cycle)
+            cycle_fields = {
+                "read_cycle_id": readback_cycle.read_cycle_id,
+                "owner_instance_id": readback_cycle.owner_instance_id,
+                "encoder_request_started_monotonic_ns": readback_cycle.encoder_request_started_monotonic_ns,
+                "encoder_received_monotonic_ns": readback_cycle.encoder_received_monotonic_ns,
+                "speed_request_started_monotonic_ns": readback_cycle.speed_request_started_monotonic_ns,
+                "speed_received_monotonic_ns": readback_cycle.speed_received_monotonic_ns,
+                "sample_age_seconds": readback_cycle.encoder_sample_age_seconds,
+                "is_fresh": readback_cycle.as_dict()["is_fresh"],
+            }
         with self._lock:
             state = self._axes[node_id]
             if state.state not in {"settling", "settled"} or state.last_reference is None:
@@ -748,11 +834,22 @@ class PlannedMotionRuntime:
             )
             error_degrees = feedback.tracking_error_degrees
             speed_dps = feedback.speed_degrees_per_second
-            self._record_speed_readback_locked(state, speed_rpm, speed_dps, now)
+            self._record_speed_readback_locked(
+                state,
+                speed_rpm,
+                speed_dps,
+                now,
+                **({"sample_kind": "speed_feedback", **cycle_fields} if readback_cycle is not None else {}),
+            )
             feedback_sample = state.encoder_trace.append({
                 "sample_kind": "settle_feedback",
                 "status": "ok",
-                "monotonic": round(now, 6),
+                "monotonic": round(
+                    now
+                    if readback_cycle is None
+                    else readback_cycle.encoder_received_monotonic_ns / 1_000_000_000,
+                    6,
+                ),
                 "coordinate_counts": coordinate_counts,
                 "relative_position_degrees": round(feedback.relative_position_degrees, 6),
                 "speed_rpm": speed_rpm,
@@ -760,6 +857,7 @@ class PlannedMotionRuntime:
                 "target_degrees": round(state.last_reference.position_deg, 6),
                 "tracking_error_degrees": round(error_degrees, 6),
                 "endpoint_correction_count": state.endpoint_correction_count,
+                **cycle_fields,
             })
             state.update_settle_feedback(
                 feedback,
@@ -1129,6 +1227,7 @@ class PlannedMotionRuntime:
         now: float,
         *,
         request_started_at: float | None = None,
+        **cycle_fields: Any,
     ) -> None:
         state.speed_trace.append(
             {
@@ -1142,6 +1241,7 @@ class PlannedMotionRuntime:
                     else round(now - request_started_at, 6)
                 ),
                 "velocity_degrees_per_second": speed_dps,
+                **cycle_fields,
             },
             observed_velocity_dps=speed_dps,
         )

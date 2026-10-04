@@ -25,7 +25,7 @@ import select
 import threading
 import termios
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from enum import Enum
 from typing import Iterable, Protocol
 
@@ -97,6 +97,8 @@ class AutoReturnAckStatus(Enum):
 class CanFrame:
     arbitration_id: int
     data: bytes
+    received_at_monotonic: float | None = field(default=None, compare=False)
+    request_started_at_monotonic: float | None = field(default=None, compare=False)
 
 
 @dataclass(frozen=True)
@@ -676,7 +678,10 @@ class SlcanBus:
                     if line[:1] == b"T":
                         continue
                     try:
-                        return parse_slcan(line)
+                        return replace(
+                            parse_slcan(line),
+                            received_at_monotonic=time.monotonic(),
+                        )
                     except CanProtocolError:
                         continue
                 remaining = max(0.0, deadline - time.monotonic())
@@ -827,6 +832,7 @@ class SlcanBus:
                 collect_window=collect_window,
             )
         self._flush_input()
+        request_started_at = time.monotonic()
         self.send(frame)
         deadline = time.monotonic() + timeout
         replies: list[CanFrame] = []
@@ -843,7 +849,10 @@ class SlcanBus:
             if not reply.data or reply.data[0] != expected_code:
                 continue
             _validate_reply(reply, expected_code)
-            replies.append(reply)
+            replies.append(replace(
+                reply,
+                request_started_at_monotonic=request_started_at,
+            ))
             if first_reply_at is None:
                 first_reply_at = time.monotonic()
                 if collect_window <= 0:

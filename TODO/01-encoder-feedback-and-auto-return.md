@@ -143,6 +143,10 @@ Lyra 已完成多輪 owner-backed 靜止 polling capture，實測細節見下方
 
 **判讀限制與未完成項目：**Latency 是從軟體 `PollTicket` 建立時的 monotonic timestamp，到 control process 收到 0x35 frame 的 monotonic timestamp；它不是 wire-level exact RTT，因 SERVO42D `0x35` response 沒有 query sequence，配對依賴唯一 owner 內的軟體 pending ticket。Archived-observation rate 只描述封存樣本，不等於完整 CAN RX 率或馬達發送頻率。雖然這輪顯示已匹配 polling response 的 process latency 約為數毫秒，接收率仍落後 50 ms 目標，尤其 Tilt 有大量 scheduler skips、一次 timeout 和 425 request-sequence gap；目前不能把它歸因為某個單一硬體瓶頸。此靜止測量沒有 F5 運動負載，無法回答資料新鮮度及公平排程在位置命令並行時的表現。Polling 排程、freshness 和原因定位仍未解決；TODO/01 維持未完成。
 
+### Auto-return preflight failure diagnostics（獨立待辦）
+
+Auto-return capture preflight 若因軸狀態不符回 HTTP 409，目前 API 只保留錯誤字串；原始逐軸 readback、接收時間／age 和已成功讀到哪些軸沒有進入 append-only archive，難以復盤服務回報與直接 preflight 讀值矛盾。後續應獨立加入 typed failure contract：每軸保存 readback 原值、source、request/receive monotonic timestamp、freshness、軸狀態摘要，以及成功／partial／failed outcome 和穩定 reason code；以現有 capture archive 寫入 terminal partial/failure event，HTTP 409 同時提供穩定 error code 與結構化 details。API 層只序列化 typed result，不在 `gimbal_control_api.py` 加 logging/研究判定。此診斷待辦尚未實作，也不代表要以重試取代矛盾調查。
+
 ### 單一 polling producer 修正後的 50 ms 靜止 canary（2026-10-04）
 
 - 修正：擷取期間抑制背景 `motor_status` 更新呼叫 `request_next`，避免 status refresh 和 capture worker 同時當 polling producer；狀態端仍回報 owner 的最新 Encoder sample。部署 release `2788e462913475aed5575c22749c0e1fe73e98ea5b1d74bbbf3ec646f42d4f21`，source commit `e2b3d26f19a21767501c22e89ae237db46b111e7`；`verify --manifest` 通過。
