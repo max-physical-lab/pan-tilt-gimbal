@@ -1,8 +1,8 @@
-"""Compatibility exports for the pure gimbal motion domain.
+"""Legacy compatibility exports for the pure gimbal motion domain.
 
-New domain code should import from ``motion_types``, ``axis_planner``, or
-``coordinated_planner`` according to responsibility. This module remains for
-existing runtime and external callers until a later migration gate.
+New and production code should import from ``motion_types``, ``axis_planner``,
+or ``coordinated_planner`` according to symbol ownership. This module remains
+for legacy and external callers that use the historical import path.
 """
 
 from .axis_planner import JerkLimitedAxisPlanner
