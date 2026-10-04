@@ -264,17 +264,21 @@ def test_candidate_failure_seals_and_replays_buffered_partial_window(monkeypatch
             return {"cycles": [], "latest_read_cycle_id": 0, "dropped_cycles": 0, "first_available_read_cycle_id": 1}
 
     class _State:
-        _can_owner = _Owner()
+        _owner = _Owner()
         motion_runtime = _Runtime()
+
+        @classmethod
+        def current_can_owner(cls):
+            return cls._owner
 
     class _CandidateControl:
         def owner_is_current(self, owner_instance_id):
-            return owner_instance_id == _State._can_owner.instance_id
+            return owner_instance_id == _State.current_can_owner().instance_id
 
         def encoder_feedback_source(self, owner_instance_id):
             if not self.owner_is_current(owner_instance_id):
                 return None
-            return _State._can_owner.encoder_feedback
+            return _State.current_can_owner().encoder_feedback
 
         def encoder_samples_since_sequences(self, owner_instance_id, cursors):
             source = self.encoder_feedback_source(owner_instance_id)

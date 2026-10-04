@@ -18,6 +18,7 @@ from gimbalctl.encoder_velocity import EncoderVelocityEstimator, EncoderVelocity
 from gimbalctl.gimbal_can import CanFrame, CanReceiveOwnershipError, CanTimeout
 from gimbalctl.motion_runtime import PlannedMotionRuntime
 from gimbal_control_api import ApiState
+from can_bus_session import CanBusSessionPorts, CanBusSessionService
 
 
 def _encoder_reply(node_id: int, raw_counts: int) -> CanFrame:
@@ -956,8 +957,6 @@ def test_expired_deadline_is_not_replaced_with_a_fresh_write_timeout() -> None:
 def test_monolithic_api_bus_session_composes_exactly_one_can_owner() -> None:
     bus = FakeCanBus()
     state = object.__new__(ApiState)
-    state._bus = None
-    state._can_owner = None
     state.channel = "fake"
     state._transport_lock = threading.Lock()
     state._can_reopen_count = 0
@@ -965,9 +964,21 @@ def test_monolithic_api_bus_session_composes_exactly_one_can_owner() -> None:
     state.motor_power = SimpleNamespace(read=lambda: SimpleNamespace(logical_on=False))
     state._record_event = lambda *_args, **_kwargs: None
     state.open_bus = lambda: bus
+    state._can_session = CanBusSessionService(
+        CanBusSessionPorts(
+            open_bus=state.open_bus,
+            motor_power_is_on=lambda: state.motor_power.read().logical_on,
+            record_event=state._record_event,
+            mark_transport_recovering=lambda: setattr(
+                state,
+                "_can_reopen_count",
+                state._can_reopen_count + 1,
+            ),
+        )
+    )
 
     with state.bus_session() as session_bus:
-        owner = state._can_owner
+        owner = state.current_can_owner()
         assert session_bus is bus
         assert owner is not None and owner.running
         assert owner.bus is session_bus
@@ -985,8 +996,8 @@ def test_monolithic_api_bus_session_composes_exactly_one_can_owner() -> None:
         assert receipt is not None
 
     state._drop_bus()
-    assert state._can_owner is None
-    assert state._bus is None
+    assert state.current_can_owner() is None
+    assert state.current_can_bus() is None
     assert state._can_reopen_count == 1
     assert bus.closed
 
@@ -994,8 +1005,6 @@ def test_monolithic_api_bus_session_composes_exactly_one_can_owner() -> None:
 def test_powered_bus_session_reconciles_unknown_before_resuming_polling() -> None:
     bus = FakeCanBus()
     state = object.__new__(ApiState)
-    state._bus = None
-    state._can_owner = None
     state.channel = "fake"
     state._transport_lock = threading.Lock()
     state._can_reopen_count = 0
@@ -1003,9 +1012,21 @@ def test_powered_bus_session_reconciles_unknown_before_resuming_polling() -> Non
     state.motor_power = SimpleNamespace(read=lambda: SimpleNamespace(logical_on=True))
     state._record_event = lambda *_args, **_kwargs: None
     state.open_bus = lambda: bus
+    state._can_session = CanBusSessionService(
+        CanBusSessionPorts(
+            open_bus=state.open_bus,
+            motor_power_is_on=lambda: state.motor_power.read().logical_on,
+            record_event=state._record_event,
+            mark_transport_recovering=lambda: setattr(
+                state,
+                "_can_reopen_count",
+                state._can_reopen_count + 1,
+            ),
+        )
+    )
 
     with state.bus_session() as session_bus:
-        owner = state._can_owner
+        owner = state.current_can_owner()
         assert session_bus is bus
         assert owner is not None
         snapshot = owner.feedback_snapshot()

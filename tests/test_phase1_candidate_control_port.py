@@ -61,7 +61,7 @@ class _ApiState:
         self._experiment_session_id = None
         self._experiment_motion_mode = None
         self._stationary_encoder_capture_reserved = False
-        self._can_owner = _Owner()
+        self._owner = _Owner()
         self._can_enabled_cache = {1: True, 2: True}
         self._speed_lease_until = {1: 1.0, 2: 1.0}
         self._speed_lease_speed = {1: 1, 2: 1}
@@ -71,6 +71,9 @@ class _ApiState:
         self.motion_runtime = _Motion()
         self.motor_power = _Power()
         self.runtime_identity = {"component": "gimbal-control-runtime"}
+
+    def current_can_owner(self):
+        return self._owner
 
     def _active_speed_nodes(self):
         return []
@@ -96,8 +99,8 @@ def test_candidate_adapter_pins_existing_owner_and_fails_closed_on_owner_loss():
     assert dict(binding.encoder_sources_by_axis) == {1: "poll", 2: "poll"}
     assert control.owner_is_current(binding.instance_id)
 
-    state._can_owner = _Owner()
-    state._can_owner.instance_id = "owner-b"
+    state._owner = _Owner()
+    state._owner.instance_id = "owner-b"
     assert not control.owner_is_current(binding.instance_id)
     assert control.encoder_feedback_source(binding.instance_id) is None
 

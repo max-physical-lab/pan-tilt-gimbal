@@ -66,6 +66,7 @@ from phase1_study_api_adapter import Phase1StudyApiAdapter  # noqa: E402
 from phase1_study_service import Phase1StudyService  # noqa: E402
 from position_command_writer import PositionCommandWriter  # noqa: E402
 from motor_power_service import MotorPowerService, MotorPowerServicePorts  # noqa: E402
+from can_bus_session import CanBusSessionPorts, CanBusSessionService  # noqa: E402
 from gimbalctl.axis_calibration import (  # noqa: E402
     PAN_GEAR_REDUCTION_RATIO,
     motor_degrees_to_platform_degrees,
@@ -185,6 +186,7 @@ CONTROL_RUNTIME_ARTIFACT_PATHS = (
     ROOT / "src" / "gimbalctl" / "stationary_capture_preflight_evidence.py",
     ROOT / "src" / "gimbalctl" / "stationary_capture_preflight_probe.py",
     ROOT / "src" / "gimbalctl" / "auto_return_encoder_capture.py",
+    ROOT / "tools" / "can_bus_session.py",
     ROOT / "tools" / "position_command_writer.py",
     ROOT / "tools" / "motor_power_service.py",
     ROOT / "tools" / "control_event_journal.py",
@@ -545,8 +547,6 @@ class ApiState:
         )
         self.channel = channel
         self.io_lock = threading.Lock()
-        self._bus: SlcanBus | None = None
-        self._can_owner: CanOwnerRuntime | None = None
         self._transport_lock = threading.Lock()
         self._can_transport_state = "not_required"
         self._can_last_success_at = 0.0
@@ -601,6 +601,14 @@ class ApiState:
         self._motion_trace_sequence = 0
         self._motion_trace_metrics = {"encoder_samples": 0, "busy_skips": 0, "read_errors": 0}
         self.motor_power = PinctrlLine(MOTOR_POWER_GPIO, active_high=True)
+        self._can_session = CanBusSessionService(
+            CanBusSessionPorts(
+                open_bus=self.open_bus,
+                motor_power_is_on=lambda: self.motor_power.read().logical_on,
+                record_event=self._record_event,
+                mark_transport_recovering=self._mark_can_transport_recovering,
+            )
+        )
         self._motor_power_observation_lock = threading.Lock()
         self._motor_power_observation: GpioState | None = self.motor_power.read()
         self._motor_power_observed_at = time.monotonic()
@@ -652,12 +660,12 @@ class ApiState:
         self.stationary_encoder_capture = StationaryEncoderCaptureService(
             archive_root=EXPERIMENT_DATA_ROOT,
             preflight=self._stationary_encoder_capture_preflight,
-            current_owner=lambda: self._can_owner,
+            current_owner=self.current_can_owner,
         )
         self.auto_return_encoder_capture = AutoReturnEncoderCaptureService(
             archive_root=EXPERIMENT_DATA_ROOT,
             preflight=self._stationary_encoder_capture_preflight,
-            current_owner=lambda: self._can_owner,
+            current_owner=self.current_can_owner,
         )
         self.experiment_runtime = SineSweepRuntime(
             experiment_root=EXPERIMENT_DATA_ROOT,
@@ -823,7 +831,7 @@ class ApiState:
             self._motor_power_observed_at = sample_time
             self._motor_power_observation_error = error
         if power_went_off:
-            owner = getattr(self, "_can_owner", None)
+            owner = self.current_can_owner()
             if owner is not None:
                 owner.encoder_feedback.mark_auto_return_unknown()
 
@@ -1465,7 +1473,7 @@ class ApiState:
             return result(False, "can_control_channel_busy", PreflightFailureCode.CAN_CHANNEL_BUSY)
         try:
             with self.bus_session() as bus:
-                owner = self._can_owner
+                owner = self.current_can_owner()
                 if owner is None or not owner.running:
                     return result(False, "existing_can_owner_not_running", PreflightFailureCode.OWNER_NOT_RUNNING)
                 axis_to_node = dict(owner.encoder_feedback.axis_to_node)
@@ -2296,66 +2304,28 @@ class ApiState:
 
     @contextmanager
     def bus_session(self):
-        """Keep one SLCAN session alive and recover it after transport errors.
+        """Compatibility context for the one serialized monolithic CAN session."""
 
-        Opening the CANable for every HTTP request resets the adapter and
-        makes a slider feel like a sequence of unrelated cold starts.  The
-        Pi owns one serialized bus session instead; ``io_lock`` remains the
-        single writer/reader gate. Callers acquire it before entering this
-        context; reconciliation follows ``io_lock -> CAN owner -> feedback
-        config lock -> RX transaction``.
-        """
-
-        if self._bus is None:
-            bus = self.open_bus()
-            bus.__enter__()
-            owner = CanOwnerRuntime(bus)
-            try:
-                owner.start()
-            except Exception:
-                bus.close()
-                raise
-            self._bus = bus
-            self._can_owner = owner
-        owner = self._can_owner
-        if owner is not None and self.motor_power.read().logical_on:
-            # A new process cannot know whether the drive retained a prior
-            # 0x01 setting. Reconcile through the sole owner before status can
-            # request a 0x35 poll. A failed ACK retains the live RX owner so a
-            # later API operation can retry.
-            owner.reconcile_auto_return_disabled()
-        try:
-            yield self._bus
-        except OSError:
-            self._drop_bus()
-            raise
+        with self._can_session.session() as bus:
+            yield bus
 
     def _drop_bus(self) -> None:
-        bus = self._bus
-        if bus is not None:
-            owner = self._can_owner
-            if owner is not None:
-                # Keep RX alive if auto-return cleanup cannot be confirmed;
-                # closing SLCAN underneath its reader would make recovery ambiguous.
-                try:
-                    power_is_on = self.motor_power.read().logical_on
-                except GpioError:
-                    power_is_on = True
-                if not power_is_on:
-                    owner.encoder_feedback.mark_auto_return_unknown()
-                    self._record_event(
-                        "encoder_auto_return_state_unknown",
-                        source="can_owner_shutdown",
-                        reason="motor_power_gpio17_is_off_at_owner_close",
-                        details={"auto_return_state": "unknown", "gpio17_enabled": False},
-                    )
-                owner.close(auto_return_disable_required=power_is_on)
-            self._can_owner = None
-            self._bus = None
-            bus.close()
-            with self._transport_lock:
-                self._can_reopen_count += 1
-                self._can_transport_state = "recovering"
+        self._can_session.drop()
+
+    def current_can_owner(self) -> CanOwnerRuntime | None:
+        """Expose the live owner to typed in-process control collaborators."""
+
+        return self._can_session.current_owner()
+
+    def current_can_bus(self) -> SlcanBus | None:
+        """Expose the open bus for read-only transport status serialization."""
+
+        return self._can_session.current_bus()
+
+    def _mark_can_transport_recovering(self) -> None:
+        with self._transport_lock:
+            self._can_reopen_count += 1
+            self._can_transport_state = "recovering"
 
     def _send_position_setpoint(
         self,
@@ -2371,7 +2341,7 @@ class ApiState:
 
         return send_position_setpoint(
             bus,
-            getattr(self, "_can_owner", None),
+            self.current_can_owner(),
             node_id=node_id,
             target_counts=target_counts,
             speed_rpm=speed_rpm,
@@ -2422,7 +2392,7 @@ class ApiState:
 
         return read_raw_encoder_observation(
             bus,
-            getattr(self, "_can_owner", None),
+            self.current_can_owner(),
             node_id,
             timeout=timeout,
             request_next=request_next,
@@ -2450,7 +2420,7 @@ class ApiState:
         return result
 
     def _encoder_feedback_payload(self) -> dict[str, Any]:
-        owner = getattr(self, "_can_owner", None)
+        owner = self.current_can_owner()
         if owner is None:
             return {
                 "state": "not_started",
@@ -2560,7 +2530,7 @@ class ApiState:
                             "reason": "motor_power_gpio17_is_off",
                         }
                     with self.bus_session() as bus:
-                        owner = self._can_owner
+                        owner = self.current_can_owner()
                         if owner is None or owner.bus is not bus or not owner.running:
                             return HTTPStatus.SERVICE_UNAVAILABLE, {
                                 "status": "error",
@@ -2706,7 +2676,7 @@ class ApiState:
         last_motion_readback_kind: str | None = None
         while not self._motion_control_stop.is_set():
             period_seconds = self.motion_runtime.update_period_seconds
-            owner = getattr(self, "_can_owner", None)
+            owner = self.current_can_owner()
             if owner is not last_encoder_owner:
                 last_encoder_owner = owner
                 encoder_stream_generation += 1
@@ -2799,7 +2769,7 @@ class ApiState:
                     # Capture the previously received telemetry before planning
                     # and issuing this tick's setpoints. It is recorded for
                     # analysis only and is not used as planner feedback.
-                    owner = getattr(self, "_can_owner", None)
+                    owner = self.current_can_owner()
                     if owner is not last_encoder_owner:
                         last_encoder_owner = owner
                         encoder_stream_generation += 1
@@ -2825,7 +2795,7 @@ class ApiState:
                     awaiting_feedback = self.motion_runtime.axes_awaiting_feedback()
                     feedback_axes = set(self.motion_runtime.axes_in_trajectory())
                     feedback_axes.update(awaiting_feedback)
-                    owner = getattr(self, "_can_owner", None)
+                    owner = self.current_can_owner()
                     if owner is not last_encoder_owner:
                         last_encoder_owner = owner
                         encoder_stream_generation += 1
@@ -2975,7 +2945,7 @@ class ApiState:
                             if hold is not None:
                                 self._write_position_setpoint(bus, hold)
                         if feedback_due and feedback_reads_allowed:
-                            owner = getattr(self, "_can_owner", None)
+                            owner = self.current_can_owner()
                             owner_id = str(
                                 getattr(owner, "instance_id", self.runtime_identity["process_instance_id"])
                             )
@@ -3119,6 +3089,7 @@ class ApiState:
 
     def _can_transport_payload(self) -> dict[str, Any]:
         now = time.monotonic()
+        bus = self.current_can_bus()
         with self._transport_lock:
             channel = getattr(self, "channel", None) or os.environ.get("GIMBAL_CAN_CHANNEL") or "auto"
             resolved_channel = None
@@ -3139,10 +3110,7 @@ class ApiState:
                 "reopen_count": self._can_reopen_count,
                 "channel": channel,
                 "resolved_channel": resolved_channel,
-                "exclusive_claimed": bool(
-                    getattr(self, "_bus", None)
-                    and getattr(self._bus, "exclusive_claimed", False)
-                ),
+                "exclusive_claimed": bool(bus and getattr(bus, "exclusive_claimed", False)),
             }
 
     def _record_event(
@@ -5411,7 +5379,7 @@ class ApiState:
         encoder_auto_return_disable: dict[str, Any] | None = None
         try:
             with self.bus_session() as bus:
-                owner = self._can_owner
+                owner = self.current_can_owner()
                 if owner is not None and owner.bus is bus and owner.running:
                     try:
                         owner.reconcile_auto_return_disabled(force=True)

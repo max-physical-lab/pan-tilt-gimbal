@@ -30,7 +30,7 @@ class MonolithicCanOwnerAdapter:
                 raise RuntimeError("stationary encoder capture owns CAN polling")
             if getattr(api, "_power_off_in_progress", False):
                 raise RuntimeError("motor power-off transition blocks new workflow admission")
-            owner = getattr(api, "_can_owner", None)
+            owner = api.current_can_owner()
             if owner is None or not owner.running:
                 raise RuntimeError("the existing monolithic CAN owner is unavailable")
             if not api.motor_power.read().logical_on:
@@ -59,7 +59,7 @@ class MonolithicCanOwnerAdapter:
                 raise RuntimeError("workflow lost its atomically acquired experiment lease")
             if getattr(api, "_stationary_encoder_capture_reserved", False):
                 raise RuntimeError("stationary encoder capture already owns CAN polling")
-            owner = api._can_owner
+            owner = api.current_can_owner()
             if owner is None or not owner.running:
                 raise RuntimeError("the existing monolithic CAN owner is not running")
             if not api.motor_power.read().logical_on:
@@ -83,7 +83,7 @@ class MonolithicCanOwnerAdapter:
             return CanOwnerBinding(str(owner.instance_id), sources)
 
     def owner_is_current(self, owner_instance_id: str) -> bool:
-        owner = getattr(self._api, "_can_owner", None)
+        owner = self._api.current_can_owner()
         return (
             owner is not None
             and owner is self._pinned_owner
@@ -92,7 +92,7 @@ class MonolithicCanOwnerAdapter:
         )
 
     def encoder_feedback_source(self, owner_instance_id: str) -> EncoderSampleWindowSource | None:
-        owner = getattr(self._api, "_can_owner", None)
+        owner = self._api.current_can_owner()
         if (
             owner is None
             or owner is not self._pinned_owner

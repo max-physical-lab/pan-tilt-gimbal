@@ -65,6 +65,7 @@ def test_study_adapter_rechecks_pinned_owner_immediately_before_path_admission()
         _experiment_motion_mode="phase1_study",
         _can_owner=SimpleNamespace(instance_id="replacement", running=True),
     )
+    api.current_can_owner = lambda: api._can_owner
     adapter = Phase1StudyApiAdapter(api)
     adapter._pinned_owner = old_owner
 

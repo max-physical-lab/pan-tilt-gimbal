@@ -54,7 +54,7 @@ class Phase1StudyApiAdapter(MonolithicCanOwnerAdapter):
                 if api._experiment_session_id != session_id or api._experiment_motion_mode != "phase1_study":
                     raise RuntimeError("study lease changed before motion start")
             pinned = self._pinned_owner
-            if (pinned is None or api._can_owner is not pinned
+            if (pinned is None or api.current_can_owner() is not pinned
                     or not self.owner_is_current(str(pinned.instance_id))):
                 raise RuntimeError("CAN owner changed before motion start")
             with api._position_setpoint_gate:

@@ -385,6 +385,7 @@ def test_control_runtime_artifact_closure_covers_api_imports_and_runtime_identit
     assert set(_control_api_identity_paths()) == set(package_artifacts) | {
         "tools/position_command_writer.py",
         "tools/motor_power_service.py",
+        "tools/can_bus_session.py",
         "tools/control_event_journal.py",
         "tools/gimbal_control_api.py",
         "tools/gimbal_camera_host.py",

@@ -42,6 +42,25 @@ from gimbalctl.motion_runtime import PlannedMotionRuntime
 TEST_CONTROL_OWNER_ID = "0123456789abcdef0123456789abcdef"
 
 
+class FakeCanSession:
+    def __init__(self, owner=None, bus=None) -> None:
+        self.owner = owner
+        self.bus = bus
+
+    def current_owner(self):
+        return self.owner
+
+    def current_bus(self):
+        return self.bus
+
+    def session(self):
+        return nullcontext(self.bus)
+
+    def drop(self):
+        self.owner = None
+        self.bus = None
+
+
 def _mutation_headers(owner_id: str = TEST_CONTROL_OWNER_ID) -> dict[str, str]:
     timestamp_ms = time.time_ns() // 1_000_000
     digits = "0123456789abcdefghijklmnopqrstuvwxyz"
@@ -92,7 +111,7 @@ def _preflight_api_with_fake_owner(bus):
         }
     )
     feedback = SimpleNamespace(axis_to_node={1: 1, 2: 2}, metrics=lambda: metrics)
-    api._can_owner = SimpleNamespace(running=True, encoder_feedback=feedback)
+    api._can_session.owner = SimpleNamespace(running=True, encoder_feedback=feedback)
     api.bus_session = lambda: nullcontext(bus)
     return api
 
@@ -189,7 +208,7 @@ def test_auto_return_preflight_marks_missing_or_unknown_metrics(
             return SimpleNamespace(rpm=0)
 
     api = _preflight_api_with_fake_owner(FakeBus())
-    api._can_owner.encoder_feedback.metrics = lambda: SimpleNamespace(axes=metrics)
+    api.current_can_owner().encoder_feedback.metrics = lambda: SimpleNamespace(axes=metrics)
 
     result = api._stationary_encoder_capture_preflight()
 
@@ -233,7 +252,7 @@ def test_auto_return_preflight_gate_refusals_have_stable_reason_codes(gate, expe
     elif gate == "channel":
         api.io_lock.acquire()
     elif gate == "owner":
-        api._can_owner.running = False
+        api.current_can_owner().running = False
 
     try:
         result = api._stationary_encoder_capture_preflight()
@@ -258,6 +277,7 @@ def bare_api() -> ApiState:
     api._stationary_capture_finalize_thread = None
     api._stationary_capture_invalidation_request_error = None
     api._stationary_capture_finalize_source = "emergency_stop"
+    api._can_session = FakeCanSession()
     api._speed_generation_lock = threading.Lock()
     api._can_enabled_cache = {1: True, 2: True}
     api.motion_runtime = PlannedMotionRuntime()
@@ -1033,6 +1053,7 @@ def test_position_reference_captures_motor_subdivision_for_f5_scaling() -> None:
 
 def test_motion_power_guard_uses_fresh_cache_and_fails_closed_when_stale() -> None:
     api = object.__new__(ApiState)
+    api._can_session = FakeCanSession()
     api._motor_power_observation_lock = threading.Lock()
     api._motor_power_observation = GpioState(
         pin=17,
@@ -2707,7 +2728,7 @@ def _fake_auto_return_api() -> tuple[ApiState, list[tuple[int, int]]]:
         ),
         feedback_snapshot=lambda: {"state": "running", "axes": {"1": dict(axis), "2": dict(axis)}},
     )
-    api._can_owner = owner
+    api._can_session = FakeCanSession(owner, bus)
     api.bus_session = lambda: nullcontext(bus)
     api._record_event = lambda *_args, **_kwargs: None
     return api, calls
@@ -2853,8 +2874,14 @@ def test_explicit_motor_power_on_reconciles_auto_return_through_existing_owner()
     api = bare_api()
     bus = FakeBus()
     api.io_lock = threading.Lock()
-    api._bus = None
-    api._can_owner = None
+    api._can_session = control_api_module.CanBusSessionService(
+        control_api_module.CanBusSessionPorts(
+            open_bus=lambda: bus,
+            motor_power_is_on=lambda: api.motor_power.read().logical_on,
+            record_event=lambda *_args, **_kwargs: None,
+            mark_transport_recovering=lambda: None,
+        )
+    )
     api.channel = "fake"
     api._transport_lock = threading.Lock()
     api._can_reopen_count = 0
@@ -2880,7 +2907,7 @@ def test_explicit_motor_power_on_reconciles_auto_return_through_existing_owner()
     assert result["status"] == "ok"
     assert result["encoder_auto_return_reconciliation"] == {"state": "disabled_acknowledged"}
     assert [frame.data[0] for frame in bus.sent] == [0x01, 0x01]
-    assert api._can_owner.feedback_snapshot()["axes"]["1"]["auto_return_state"] == "disabled"
+    assert api.current_can_owner().feedback_snapshot()["axes"]["1"]["auto_return_state"] == "disabled"
 
     api._drop_bus()
     assert bus.closed
@@ -2888,7 +2915,7 @@ def test_explicit_motor_power_on_reconciles_auto_return_through_existing_owner()
 
 def test_status_reports_auto_return_unknown_before_can_owner_starts() -> None:
     api = object.__new__(ApiState)
-    api._can_owner = None
+    api._can_session = FakeCanSession()
     feedback = api._encoder_feedback_payload()
     assert feedback["state"] == "not_started"
     assert feedback["axes"]["1"]["auto_return_state"] == "unknown"

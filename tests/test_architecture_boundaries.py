@@ -235,7 +235,7 @@ def test_gimbalctl_does_not_import_composition_ui_or_deployment_layers() -> None
 def test_can_constructors_use_only_reviewed_module_level_imports_and_sites() -> None:
     sites, imports = _construction_sites()
     assert not imports, f"CAN constructor imports must be module-level: {'; '.join(imports)}"
-    api_owner = ("tools/gimbal_control_api.py", ("ApiState", "bus_session"))
+    api_owner = ("tools/can_bus_session.py", ("CanBusSessionService", "session"))
     api_bus = ("tools/gimbal_control_api.py", ("ApiState", "open_bus"))
     probe = ("tools/gimbal_can_probe.py", ("main",))
     _assert_construction_sites(

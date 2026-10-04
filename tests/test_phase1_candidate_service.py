@@ -33,12 +33,15 @@ class _State:
         self._experiment_session_id = None
         self._experiment_motion_mode = None
         self._stationary_encoder_capture_reserved = False
-        self._can_owner = _Owner()
+        self._owner = _Owner()
         self.motor_power = _Power()
         self.motion_runtime = _Motion()
         self._can_enabled_cache = {1: True, 2: True}
         self._speed_generation_lock = threading.Lock()
         self._active_speed_nodes = lambda: []
+
+    def current_can_owner(self):
+        return self._owner
 
     def _set_motion_study_active(self, session_id, mode):
         with self._motor_command_gate, self._experiment_lock:
