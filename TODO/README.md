@@ -13,7 +13,7 @@
 
 Phase 0 的角速度模式要保留為獨立模式。Phase 1 的姿態模式是雙軸耦合：一次指定 Pan、Tilt 目標、`T_ref` 和位置更新率。更新率是命令送出節奏；Encoder 回傳率是實際位置觀測節奏，兩者獨立設定、分開量測。Phase 1 不再使用逐級速度 cap 階梯，也不要求達到 960°/s；機械行程、F5 座標可表示性、driver／thermal 和現有安全／規劃可行性檢查仍然保留，完整規程見 [02 — `T_ref` 與 Phase 1](02-tref-motion-planning-and-phase1.md)。
 
-**目前 source 狀態：**main 已有 `T_ref` 幾何、靜態 operator position-path API，以及 Phase 1 離線 workflow／archive／evidence 元件；`phase1_study_evidence_reducer.py` 已整合，但沒有 production caller。尚無 production hardware/CAN adapter、Phase 1 session HTTP API 或 CLI，所以研究仍不能從現有 runtime 啟動；source 和離線測試不代表已部署或完成實機研究。
+**目前 source／runtime 狀態（2026-10-04）：**main 已有 `T_ref` 幾何、靜態 operator position-path API、Phase 1 離線 workflow／archive／evidence 元件，以及已合併並部署 Lyra 的單次 candidate session HTTP endpoint、CAN-owner 動作／證據擷取與封存切片。部署後 runtime 與 source 一致、60 個 runtime artifact 檔案相符、release verify 通過（含 archive write access），candidate endpoint `GET` 回報 idle。GPIO17 維持 low；本次沒有實際運動，因目前相機畫面無法確認雲台及周邊機構淨空。這證明單次 candidate runtime slice 已部署並讀回，不代表完成 Phase 1：實機運動證據、更新率資格、`T_ref` 搜尋與重現性驗證仍待完成。
 
 ## 工作順序與依賴
 
