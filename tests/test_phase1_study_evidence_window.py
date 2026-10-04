@@ -159,6 +159,15 @@ def test_builds_complete_window_from_receipts_raw_samples_and_paired_cycles() ->
     assert result.policy_evidence.rate.encoder_rate_hz is not None
     assert [row["read_cycle_id"] for row in result.window.settle_rows] == [1, 2, 3]
     assert len(result.policy_evidence.motion.axes[0].endpoint_samples) == 3
+    first_encoder = result.window.encoder_0x35_rows[0]
+    assert first_encoder["raw_frame_data_hex"] == "35"
+    assert first_encoder["request_sequence"] == 1
+    first_31 = result.window.settle_rows[0]
+    first_32 = result.window.speed_rows[0]
+    assert first_31["coordinate_counts"] == 100
+    assert first_31["received_monotonic_ns"] == 10_001_000_000
+    assert first_32["speed_rpm"] == 0
+    assert first_32["received_monotonic_ns"] == 10_003_000_000
 
 
 def test_owner_change_and_unpinned_owner_are_insufficient_provenance() -> None:
@@ -273,3 +282,21 @@ def test_window_coverage_gaps_are_reported_for_truncated_start_and_end() -> None
     result = build_phase1_evidence_window(_request(), f5=f5, raw_encoder=raw, settle=settle)
 
     assert "f5_candidate_window_start_uncovered" in result.integrity_gaps
+
+
+def test_source_mismatch_and_f5_sequence_gap_fail_closed() -> None:
+    f5, raw, settle = _sources()
+    f5_rows = list(f5.rows)
+    f5_rows[1] = {**f5_rows[1], "sequence": 4}
+    f5 = replace(f5, rows=tuple(f5_rows))
+    raw_samples = list(raw.sample_window.samples)
+    raw_samples[2] = replace(raw_samples[2], source="auto_return")
+    raw = replace(
+        raw,
+        sample_window=replace(raw.sample_window, samples=tuple(raw_samples)),
+    )
+
+    result = build_phase1_evidence_window(_request(), f5=f5, raw_encoder=raw, settle=settle)
+
+    assert "f5_sequence_gap_or_reorder" in result.integrity_gaps
+    assert "encoder_0x35_source_mismatch" in result.integrity_gaps

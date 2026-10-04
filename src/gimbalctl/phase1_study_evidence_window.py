@@ -120,6 +120,8 @@ class Phase1EvidenceWindowBuild:
     window: Phase1AxisEvidenceWindow
     policy_evidence: Phase1AxisPolicyEvidence
     integrity_gaps: tuple[str, ...]
+    request: Phase1EvidenceWindowRequest | None = None
+    source_provenance: tuple[tuple[str, TraceProvenance], ...] = ()
 
     @property
     def complete(self) -> bool:
@@ -200,6 +202,8 @@ def build_phase1_evidence_window(
         window=window,
         policy_evidence=policy,
         integrity_gaps=combined_gaps,
+        request=request,
+        source_provenance=tuple((name, snapshot.provenance) for name, snapshot in sources),
     )
 
 
@@ -342,9 +346,15 @@ def _encoder_rows(
             "source_sequence": sample.sequence,
             "stream_generation": generation,
             "source": sample.source,
+            "request_sequence": sample.request_sequence,
+            "poll_requested_at_monotonic_ns": sample.poll_requested_at_monotonic_ns,
+            "period_seconds": sample.period_seconds,
+            "received_at_utc_unix_seconds": sample.received_at_utc,
             "received_at_monotonic_seconds": received,
+            "snapshot_observed_at_monotonic_seconds": observed,
             "sample_age_seconds": age,
             "raw_encoder_counts_0x35": sample.raw_counts,
+            "raw_frame_data_hex": sample.raw_frame.data.hex(),
         })
     dropped = _nonnegative_int(capture.missing_sequences)
     if not rows or not times:
@@ -411,6 +421,12 @@ def _settle_rows(
             "status": "ok" if complete and feedback is not None else "failed",
             "read_cycle_id": cycle.read_cycle_id,
             "owner_instance_id": cycle.owner_instance_id,
+            "cycle_status": cycle.status.value,
+            "cycle_started_monotonic_ns": cycle.cycle_started_monotonic_ns,
+            "request_started_monotonic_ns": cycle.encoder_request_started_monotonic_ns,
+            "received_monotonic_ns": cycle.encoder_received_monotonic_ns,
+            "coordinate_counts": cycle.coordinate_counts,
+            "cycle_error": cycle.error,
             "is_fresh": cycle.as_dict()["is_fresh"],
             "sample_age_seconds": cycle.encoder_sample_age_seconds,
             "monotonic": timestamp,
@@ -422,6 +438,12 @@ def _settle_rows(
             "status": "ok" if complete and speed is not None else "failed",
             "read_cycle_id": cycle.read_cycle_id,
             "owner_instance_id": cycle.owner_instance_id,
+            "cycle_status": cycle.status.value,
+            "cycle_started_monotonic_ns": cycle.cycle_started_monotonic_ns,
+            "request_started_monotonic_ns": cycle.speed_request_started_monotonic_ns,
+            "received_monotonic_ns": cycle.speed_received_monotonic_ns,
+            "speed_rpm": cycle.speed_rpm,
+            "cycle_error": cycle.error,
             "velocity_degrees_per_second": velocity,
         })
         if timestamp is None:

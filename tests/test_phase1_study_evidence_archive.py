@@ -1,0 +1,319 @@
+from __future__ import annotations
+
+import json
+from dataclasses import replace
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from gimbalctl.phase1_study_archive import ClockAnchor, Phase1StudyArchive
+from gimbalctl.phase1_study_evidence_archive import (
+    archive_phase1_evidence_window,
+)
+from gimbalctl.phase1_study_evidence_archive_reader import (
+    WINDOW_RECORD_NAME,
+    WINDOW_ROWS_RECORD_NAME,
+    replay_phase1_evidence_window,
+)
+from gimbalctl.phase1_study_evidence_reducer import (
+    Phase1AxisEvidenceWindow,
+    reduce_axis_evidence,
+)
+from gimbalctl.phase1_study_evidence_window import (
+    Phase1EvidenceWindowBuild,
+    Phase1EvidenceWindowRequest,
+    TraceProvenance,
+)
+from gimbalctl.phase1_study_motion_acceptance import MotionAxis
+
+
+class MemoryWriter:
+    def __init__(self) -> None:
+        self.records: list[dict[str, object]] = []
+
+    def append_sample(self, name: str, *, monotonic_ns: int, data: dict[str, object]) -> int:
+        self.records.append({"name": name, "monotonic_ns": monotonic_ns, "data": data})
+        return len(self.records)
+
+
+def _complete_build() -> Phase1EvidenceWindowBuild:
+    window = Phase1AxisEvidenceWindow(
+        axis=MotionAxis.PAN,
+        target_rate_hz=100,
+        maximum_absolute_target_offset_degrees=10.0,
+        owner_instance_id="owner-1",
+        expected_owner_instance_id="owner-1",
+        path_id="path-1",
+        expected_encoder_source="poll",
+        f5_rows=tuple(
+            {
+                "sequence": sequence,
+                "path_id": "path-1",
+                "generation": 7,
+                "stale_generation_at_completion": False,
+                "hold": False,
+                "velocity_degrees_per_second": 1.0,
+                "write_status": "success",
+                "write_timing_source": "can_tx_receipt",
+                "write_completed_monotonic_seconds": 2.0 + (sequence - 1) * 0.01,
+                "attempt_completed_monotonic_seconds": 2.0 + (sequence - 1) * 0.01,
+            }
+            for sequence in range(1, 4)
+        ),
+        encoder_0x35_rows=tuple(
+            {
+                "sample_kind": "raw_encoder_0x35_telemetry",
+                "status": "ok",
+                "planner_feedback": False,
+                "position_metrics_available": False,
+                "source_sequence": sequence,
+                "stream_generation": 3,
+                "source": "poll",
+                "received_at_monotonic_seconds": 2.0 + (sequence - 1) * 0.01,
+                "sample_age_seconds": 0.001,
+                "raw_encoder_counts_0x35": 1000 + sequence,
+                "raw_frame_data_hex": "3501000000",
+            }
+            for sequence in range(1, 4)
+        ),
+        settle_rows=tuple(
+            {
+                "sample_kind": "settle_feedback",
+                "status": "ok",
+                "read_cycle_id": cycle,
+                "owner_instance_id": "owner-1",
+                "is_fresh": True,
+                "sample_age_seconds": 0.001,
+                "monotonic": 3.0 + (cycle - 1) * 0.1,
+                "tracking_error_degrees": 0.1,
+                "coordinate_counts": 1000 + cycle,
+                "received_monotonic_ns": int((3.0 + (cycle - 1) * 0.1) * 1e9),
+            }
+            for cycle in range(1, 4)
+        ),
+        speed_rows=tuple(
+            {
+                "sample_kind": "speed_feedback",
+                "status": "ok",
+                "read_cycle_id": cycle,
+                "owner_instance_id": "owner-1",
+                "velocity_degrees_per_second": 0.0,
+                "speed_rpm": 0,
+                "received_monotonic_ns": int((3.0 + (cycle - 1) * 0.1 + 0.001) * 1e9),
+            }
+            for cycle in range(1, 4)
+        ),
+        runtime_settled=True,
+    )
+    return Phase1EvidenceWindowBuild(
+        window=window,
+        policy_evidence=reduce_axis_evidence(window),
+        integrity_gaps=(),
+        request=Phase1EvidenceWindowRequest(
+            axis=MotionAxis.PAN,
+            target_rate_hz=100,
+            path_id="path-1",
+            expected_reference_generation=7,
+            expected_owner_instance_id="owner-1",
+            expected_encoder_source="poll",
+            window_start_monotonic_seconds=2.0,
+            window_end_monotonic_seconds=2.02,
+            maximum_absolute_target_offset_degrees=10.0,
+            runtime_settled=True,
+        ),
+        source_provenance=tuple(
+            (
+                name,
+                TraceProvenance(
+                    owner_start_instance_id="owner-1",
+                    owner_end_instance_id="owner-1",
+                    owner_pinned_for_window=True,
+                    monotonic_clock_anchor_id="boot-1/monotonic",
+                    path_id="path-1",
+                    reference_generation=7,
+                ),
+            )
+            for name in ("f5", "encoder_0x35", "settle")
+        ),
+    )
+
+
+def _archive_in_memory(*, rows_per_chunk: int = 2) -> MemoryWriter:
+    writer = MemoryWriter()
+    archive_phase1_evidence_window(
+        writer,
+        _complete_build(),
+        window_id="pan-rate-100-trial-1",
+        archived_at_monotonic_ns=4_000_000_000,
+        rows_per_chunk=rows_per_chunk,
+    )
+    return writer
+
+
+def test_archive_writer_and_reader_round_trip_recompute_reducer(tmp_path: Path) -> None:
+    build = _complete_build()
+    anchor = ClockAnchor.capture()
+    archive = Phase1StudyArchive.create(
+        tmp_path,
+        session_id="window-archive-roundtrip",
+        anchor=anchor,
+    )
+    try:
+        sequences = archive_phase1_evidence_window(
+            archive,
+            build,
+            window_id="pan-rate-100-trial-1",
+            archived_at_monotonic_ns=anchor.monotonic_ns,
+            rows_per_chunk=2,
+        )
+        assert sequences
+        archive.finalize(
+            state="partial",
+            reason="codec test fixture",
+            session_metadata={},
+            timeout_seconds=2.0,
+        )
+    finally:
+        if archive.writer_running:
+            archive.finalize(
+                state="partial",
+                reason="codec test fixture",
+                session_metadata={},
+                timeout_seconds=2.0,
+            )
+
+    records = [
+        json.loads(line)
+        for line in (archive.directory / "samples.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    assert any(record["name"] == WINDOW_RECORD_NAME for record in records)
+    assert any(record["name"] == WINDOW_ROWS_RECORD_NAME for record in records)
+    archive_reader_rows = list(enumerate(records, start=1))
+    replayed = replay_phase1_evidence_window("pan-rate-100-trial-1", archive_reader_rows)
+
+    assert replayed.window == build.window
+    assert replayed.request == build.request
+    assert replayed.source_provenance == build.source_provenance
+    assert replayed.policy_evidence == reduce_axis_evidence(build.window)
+    assert replayed.policy_evidence == build.policy_evidence
+    assert replayed.integrity_gaps == ()
+    assert replayed.complete
+
+
+def test_missing_and_duplicate_chunks_fail_closed() -> None:
+    missing_writer = _archive_in_memory(rows_per_chunk=1)
+    missing_index = next(
+        index
+        for index, record in enumerate(missing_writer.records)
+        if record["name"] == WINDOW_ROWS_RECORD_NAME
+        and record["data"]["family"] == "f5_rows"
+        and record["data"]["chunk_index"] == 0
+    )
+    del missing_writer.records[missing_index]
+    missing = replay_phase1_evidence_window("pan-rate-100-trial-1", missing_writer.records)
+    assert not missing.complete
+    assert "archive_f5_rows_chunk_missing_or_unexpected" in missing.integrity_gaps
+    assert missing.policy_evidence.rate.moving_f5_average_rate_hz is None
+
+    duplicate_writer = _archive_in_memory(rows_per_chunk=1)
+    first_f5_chunk = next(
+        record
+        for record in duplicate_writer.records
+        if record["name"] == WINDOW_ROWS_RECORD_NAME
+        and record["data"]["family"] == "f5_rows"
+        and record["data"]["chunk_index"] == 0
+    )
+    duplicate_writer.records.append(first_f5_chunk)
+    duplicate = replay_phase1_evidence_window("pan-rate-100-trial-1", duplicate_writer.records)
+    assert not duplicate.complete
+    assert "archive_f5_rows_duplicate_chunk" in duplicate.integrity_gaps
+    assert duplicate.policy_evidence.rate.moving_f5_average_rate_hz is None
+
+
+@pytest.mark.parametrize(
+    "corrupt",
+    (
+        lambda manifest: manifest.__setitem__("schema", "future.schema"),
+        lambda manifest: manifest["window"].__setitem__("axis", "unknown"),
+        lambda manifest: manifest["row_counts"].__setitem__("f5_rows", True),
+        lambda manifest: manifest.pop("source_provenance"),
+    ),
+)
+def test_invalid_archive_metadata_or_schema_is_rejected(corrupt: Any) -> None:
+    writer = _archive_in_memory()
+    manifest = next(
+        record["data"] for record in writer.records if record["name"] == WINDOW_RECORD_NAME
+    )
+    corrupt(manifest)
+
+    with pytest.raises(ValueError):
+        replay_phase1_evidence_window("pan-rate-100-trial-1", writer.records)
+
+
+@pytest.mark.parametrize(
+    "corrupt",
+    (
+        lambda chunk: chunk.__setitem__("first_row_index", 99),
+        lambda chunk: chunk.__setitem__("rows", []),
+        lambda chunk: chunk.__setitem__("schema", "wrong"),
+    ),
+)
+def test_invalid_chunk_schema_or_row_integrity_is_rejected(corrupt: Any) -> None:
+    writer = _archive_in_memory()
+    chunk = next(
+        record["data"]
+        for record in writer.records
+        if record["name"] == WINDOW_ROWS_RECORD_NAME and record["data"]["family"] == "f5_rows"
+    )
+    corrupt(chunk)
+
+    with pytest.raises(ValueError):
+        replay_phase1_evidence_window("pan-rate-100-trial-1", writer.records)
+
+
+def test_replay_recomputes_metrics_instead_of_using_recorded_verdict() -> None:
+    writer = _archive_in_memory(rows_per_chunk=16)
+    for record in writer.records:
+        if record["name"] == WINDOW_ROWS_RECORD_NAME and record["data"]["family"] == "f5_rows":
+            record["data"]["rows"][1]["write_status"] = "write_error"
+
+    replayed = replay_phase1_evidence_window("pan-rate-100-trial-1", writer.records)
+
+    assert replayed.policy_evidence.motion.f5_write_error_count == 1
+    assert replayed.policy_evidence.rate.moving_f5_average_rate_hz == 50.0
+    assert replayed.complete
+
+
+def test_replay_preserves_mismatched_owner_and_capture_provenance_facts() -> None:
+    build = _complete_build()
+    provenance = dict(build.source_provenance)
+    provenance["f5"] = replace(
+        provenance["f5"],
+        owner_end_instance_id="owner-2",
+        owner_pinned_for_window=False,
+        monotonic_clock_anchor_id="boot-2/monotonic",
+        reference_generation=8,
+    )
+    mismatched = replace(
+        build,
+        source_provenance=tuple((name, provenance[name]) for name in ("f5", "encoder_0x35", "settle")),
+        integrity_gaps=(),
+    )
+    writer = MemoryWriter()
+    archive_phase1_evidence_window(
+        writer,
+        mismatched,
+        window_id="owner-mismatch-window",
+        archived_at_monotonic_ns=4_000_000_000,
+    )
+
+    replayed = replay_phase1_evidence_window("owner-mismatch-window", writer.records)
+
+    assert replayed.source_provenance == mismatched.source_provenance
+    assert replayed.source_provenance[0][1].owner_end_instance_id == "owner-2"
+    assert replayed.source_provenance[0][1].owner_pinned_for_window is False
+    assert replayed.source_provenance[0][1].monotonic_clock_anchor_id == "boot-2/monotonic"
+    assert replayed.source_provenance[0][1].reference_generation == 8
+    assert "f5_owner_provenance_unproven_or_changed" in replayed.integrity_gaps
+    assert not replayed.complete
