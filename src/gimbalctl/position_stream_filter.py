@@ -41,7 +41,9 @@ class FilteredPositionStreamSample:
     that interval. These describe the configured first-order filter, not
     sensor/network transport latency or a fixed group delay. A first-order
     filter's group delay depends on frequency; this sample does not claim one
-    constant delay.
+    constant delay. A non-``None`` ``reset_reason`` means this sample seeded
+    the output directly; it reports a filter-history reset, not a smooth or
+    safe actuator handoff.
     """
 
     intent: PositionStreamIntent
@@ -80,6 +82,9 @@ class PositionStreamInputFilter:
     The first sample after startup, source handoff, reference change, or an
     expired input gap seeds the filter directly from that sample. This avoids
     blending values expressed by different sources or coordinate references.
+    That seed can be an immediate setpoint step: the reset reason describes
+    filter history only and does not guarantee motion smoothness or safety.
+    Handoff behavior must be managed by a higher-level motion owner.
     The filter only smooths input values; it is not a planner, safety limit, or
     motor/CAN sink. ``max_input_delta_degrees`` optionally rejects a per-axis
     difference between consecutive raw inputs from the same source and

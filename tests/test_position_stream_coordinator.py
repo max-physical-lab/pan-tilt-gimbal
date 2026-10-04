@@ -37,12 +37,13 @@ def make_intent(
     )
 
 
-def coordinator() -> PositionStreamCoordinator:
+def coordinator(*, max_input_delta_degrees: float | None = None) -> PositionStreamCoordinator:
     return PositionStreamCoordinator(
         source_priorities={"manual": 10, "camera": 20, "peer": 10, "low": 5},
         reference_id="home",
         reference_epoch=1,
         filter_time_constant_seconds=0.2,
+        filter_max_input_delta_degrees=max_input_delta_degrees,
     )
 
 
@@ -83,7 +84,7 @@ def test_priority_handoff_is_strict_and_equal_priority_keeps_current_owner() -> 
     assert control.lease_source_id == "manual"
 
 
-def test_higher_priority_preempts_and_filter_seeds_without_cross_source_blend() -> None:
+def test_higher_priority_preemption_seeds_directly_without_claiming_safe_handoff() -> None:
     control = coordinator()
     control.submit(make_intent(pan=60.0), now_monotonic_seconds=1.0)
     old_active = control.evaluate(now_monotonic_seconds=1.0)
@@ -102,8 +103,36 @@ def test_higher_priority_preempts_and_filter_seeds_without_cross_source_blend() 
     assert active.kind is PositionStreamDecisionKind.ACTIVE
     assert active.filtered_sample is not None
     assert active.filtered_sample.reset_reason is FilterResetReason.INITIAL
+    # This ACTIVE domain decision seeds the new input directly; it does not
+    # establish that an actuator transition between these targets is smooth.
     assert active.filtered_sample.pan_angle_deg == -20.0
     assert active.filtered_sample.tilt_angle_deg == 12.0
+
+
+def test_filter_jump_rejection_returns_current_stop_and_revokes_stale_intent() -> None:
+    control = coordinator(max_input_delta_degrees=5.0)
+    control.submit(make_intent(pan=0.0), now_monotonic_seconds=1.0)
+    previous_active = control.evaluate(now_monotonic_seconds=1.0)
+    accepted_jump = control.submit(
+        make_intent(sequence=2, sampled_at=1.1, pan=6.0),
+        now_monotonic_seconds=1.1,
+    )
+
+    rejected = control.evaluate(now_monotonic_seconds=1.1)
+
+    assert accepted_jump.kind is PositionStreamDecisionKind.ACCEPTED
+    assert rejected.kind is PositionStreamDecisionKind.STOP
+    assert rejected.reason is PositionStreamStopReason.INPUT_JUMP_REJECTED
+    assert rejected.filtered_sample is None
+    assert control.lease_source_id is None
+    assert control.is_current(rejected, now_monotonic_seconds=1.1)
+    assert not control.is_current(accepted_jump, now_monotonic_seconds=1.1)
+    assert not control.is_current(previous_active, now_monotonic_seconds=1.1)
+
+    no_lease = control.evaluate(now_monotonic_seconds=1.2)
+    assert no_lease.kind is PositionStreamDecisionKind.STOP
+    assert no_lease.reason is PositionStreamStopReason.NO_VALID_LEASE
+    assert no_lease.filtered_sample is None
 
 
 def test_active_sample_is_cached_until_new_input_and_decisions_become_stale() -> None:

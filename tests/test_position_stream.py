@@ -253,25 +253,9 @@ def test_filter_accepts_configured_boundary_and_does_not_compare_across_source_h
     assert handoff.elapsed_since_previous_sample_seconds is None
 
 
-def test_invalid_nan_intent_is_rejected_without_changing_replay_state() -> None:
-    smoother = PositionStreamInputFilter(time_constant_seconds=0.1)
-    first = intent(pan=2.0, sequence=1, sampled_at=1.0)
-    smoother.update(first, now_monotonic_seconds=1.0)
-
+def test_intent_validation_rejects_nan_before_filter_receives_it() -> None:
     with pytest.raises(ValueError, match="pan_angle_deg"):
         replace(intent(sequence=2, sampled_at=1.1), pan_angle_deg=float("nan"))
-
-    resumed = smoother.update(
-        intent(pan=8.0, sequence=2, sampled_at=1.1),
-        now_monotonic_seconds=1.1,
-    )
-    expected = PositionStreamInputFilter(time_constant_seconds=0.1)
-    expected.update(first, now_monotonic_seconds=1.0)
-    expected_sample = expected.update(
-        intent(pan=8.0, sequence=2, sampled_at=1.1),
-        now_monotonic_seconds=1.1,
-    )
-    assert resumed.pan_angle_deg == pytest.approx(expected_sample.pan_angle_deg)
 
 
 @pytest.mark.parametrize(
@@ -313,7 +297,10 @@ def test_filter_resets_after_previous_sample_ttl_expires() -> None:
     )
 
     assert resumed.reset_reason is FilterResetReason.STALE_INPUT_GAP
+    # This reports filter reseeding only; it is a direct target step and makes
+    # no claim that an actuator handoff is smooth or safe.
     assert resumed.pan_angle_deg == -5.0
+    assert resumed.response_fraction_of_current_error is None
 
 
 def test_expired_input_is_rejected_and_next_sample_replays_from_last_valid_state() -> None:

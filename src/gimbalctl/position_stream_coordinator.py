@@ -18,7 +18,11 @@ from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from enum import StrEnum
 
-from .position_stream_filter import FilteredPositionStreamSample, PositionStreamInputFilter
+from .position_stream_filter import (
+    FilteredPositionStreamSample,
+    PositionStreamInputFilter,
+    PositionStreamJumpRejected,
+)
 from .position_stream_intent import PositionStreamIntent
 from .position_stream_mailbox import LatestPositionStreamMailbox
 
@@ -33,12 +37,17 @@ class PositionStreamDecisionKind(StrEnum):
 
 
 class PositionStreamStopReason(StrEnum):
-    """Reasons the caller must revoke the stream and enter its stop path."""
+    """Reasons to revoke the domain lease and return a stop decision.
+
+    These are coordinator decisions only; this module does not perform any
+    actuator or CAN action.
+    """
 
     NO_VALID_LEASE = "no_valid_lease"
     LEASE_EXPIRED = "lease_expired"
     REFERENCE_CHANGED = "reference_changed"
     EXPLICIT_REVOKE = "explicit_revoke"
+    INPUT_JUMP_REJECTED = "input_jump_rejected"
 
 
 class PositionStreamRejectReason(StrEnum):
@@ -75,6 +84,11 @@ class PositionStreamCoordinator:
     explicitly configured. Priorities are integers; larger values have higher
     priority. A newly configured reference is authoritative: a source intent
     with any other ``(reference_id, reference_epoch)`` is rejected.
+    ``filter_max_input_delta_degrees`` optionally configures a same-source
+    input discontinuity rejection. If filtering rejects an input, ``evaluate``
+    revokes the lease and returns a STOP decision without retaining that
+    sample. This remains a domain decision; an outer owner decides any device
+    action.
 
     Calls are serialized internally. The monotonically increasing decision
     generation lets an application discard a stop result that was delayed
@@ -90,13 +104,15 @@ class PositionStreamCoordinator:
         reference_id: str,
         reference_epoch: int,
         filter_time_constant_seconds: float,
+        filter_max_input_delta_degrees: float | None = None,
     ) -> None:
         self._source_priorities = _validate_priorities(source_priorities)
         self._validate_reference(reference_id, reference_epoch)
         self._reference_id = reference_id
         self._reference_epoch = reference_epoch
         self._filter = PositionStreamInputFilter(
-            time_constant_seconds=filter_time_constant_seconds
+            time_constant_seconds=filter_time_constant_seconds,
+            max_input_delta_degrees=filter_max_input_delta_degrees,
         )
         self._mailbox = LatestPositionStreamMailbox()
         self._lock = threading.RLock()
@@ -195,7 +211,13 @@ class PositionStreamCoordinator:
             )
 
     def evaluate(self, *, now_monotonic_seconds: float) -> PositionStreamDecision:
-        """Return the current filtered target, or an explicit stop decision."""
+        """Return a filtered target or revoke the lease with a stop decision.
+
+        When the configured filter rejects an input discontinuity, the latest
+        accepted intent, mailbox entry, and filter history are cleared. The
+        returned STOP is a domain result only and does not perform a device
+        stop.
+        """
 
         now = _validate_now(now_monotonic_seconds)
         with self._lock:
@@ -212,10 +234,13 @@ class PositionStreamCoordinator:
                 return self._revoke_locked(PositionStreamStopReason.REFERENCE_CHANGED)
 
             if self._filtered_intent is not intent:
-                self._filtered_sample = self._filter.update(
-                    intent,
-                    now_monotonic_seconds=now,
-                )
+                try:
+                    self._filtered_sample = self._filter.update(
+                        intent,
+                        now_monotonic_seconds=now,
+                    )
+                except PositionStreamJumpRejected:
+                    return self._revoke_locked(PositionStreamStopReason.INPUT_JUMP_REJECTED)
                 self._filtered_intent = intent
             assert self._filtered_sample is not None
             sample = replace(
