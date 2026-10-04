@@ -146,6 +146,12 @@ def test_auto_return_capture_acknowledges_both_axes_records_raw_frames_then_disa
     assert owner.encoder_feedback.config_calls == [(1, 50), (2, 50), (1, 0), (2, 0)]
     assert completed.disable_acknowledged == {1: True, 2: True}
     assert owner.motor_commands == []
+    events_path = tmp_path / started.session_id / "encoder-evidence" / started.session_id / "events.jsonl"
+    events = [json.loads(line) for line in events_path.read_text(encoding="utf-8").splitlines()]
+    start_event = next(event for event in events if event["name"] == "stationary_auto_return_capture_starting")
+    preflight_axes = start_event["data"]["stationary_preflight"]["axes"]
+    assert preflight_axes["1"]["readbacks"][-1]["source"] == "owner.encoder_feedback.metrics.recheck"
+    assert preflight_axes["2"]["readbacks"][-1]["value"]["state"] == "disabled"
     samples_path = tmp_path / started.session_id / "encoder-evidence" / started.session_id / "samples.jsonl"
     rows = [json.loads(line)["data"] for line in samples_path.read_text(encoding="utf-8").splitlines()]
     assert {row["node_id"] for row in rows} == {1, 2}
@@ -321,7 +327,9 @@ def test_preflight_failure_preserves_each_axis_condition_and_http_409_evidence(t
 
     assert status.value == 409
     assert response["message"] == "RuntimeError: axis_1_must_be_disabled_and_stopped"
+    assert response["error_code"] == "preflight_rejected"
     failure = response["preflight_failure"]
+    assert failure["schema"] == "auto-return-capture-preflight-failure.v2"
     assert failure["reason"] == "axis_1_must_be_disabled_and_stopped"
     assert failure["raw_axes"] == preflight["axes"]
     assert failure["axes"] == [
@@ -330,6 +338,10 @@ def test_preflight_failure_preserves_each_axis_condition_and_http_409_evidence(t
             "node_id": 1,
             "can_enabled": False,
             "speed_rpm": 52,
+            "auto_return_state": None,
+            "auto_return_uncertain": None,
+            "auto_return_period_ms": None,
+            "readbacks": [],
             "failed_conditions": ["must_be_stopped"],
         },
         {
@@ -337,6 +349,10 @@ def test_preflight_failure_preserves_each_axis_condition_and_http_409_evidence(t
             "node_id": 2,
             "can_enabled": True,
             "speed_rpm": 0,
+            "auto_return_state": None,
+            "auto_return_uncertain": None,
+            "auto_return_period_ms": None,
+            "readbacks": [],
             "failed_conditions": ["must_be_disabled"],
         },
     ]
@@ -376,6 +392,94 @@ def test_preflight_failure_record_is_create_exclusive_and_retry_stays_allowed(tm
     started = service.start()
     assert started.state == "capturing"
     service.cancel()
+
+
+def test_preflight_failure_v2_keeps_legacy_reader_fields(tmp_path) -> None:
+    service = _service(tmp_path, [_Owner()], ready=False)
+    with pytest.raises(RuntimeError):
+        service.start()
+    evidence = service.status().preflight_failure
+    assert evidence is not None
+    record = json.loads(Path(evidence["evidence_path"]).read_text(encoding="utf-8"))["record"]
+
+    # Existing consumers read these v1-era keys directly; v2 adds fields without
+    # changing their names or the immutable envelope around them.
+    assert record["reason"] == "stationary capture preflight failed"
+    assert isinstance(record["raw_axes"], dict)
+    assert record["schema"] == "auto-return-capture-preflight-failure.v2"
+    assert record["reason_code"] == "preflight_rejected"
+
+
+def test_preflight_failure_archive_write_error_is_reported_without_capture(tmp_path, monkeypatch) -> None:
+    import gimbalctl.stationary_capture_preflight_evidence as evidence_module
+
+    service = _service(tmp_path, [_Owner()], ready=False)
+
+    def fail_write(*_args, **_kwargs):
+        raise OSError("archive unavailable")
+
+    monkeypatch.setattr(evidence_module, "_write_immutable_record", fail_write)
+    with pytest.raises(RuntimeError, match="stationary capture preflight failed"):
+        service.start()
+
+    failed = service.status()
+    assert failed.state == "failed"
+    assert failed.evidence is None
+    assert failed.finalization is None
+    assert failed.preflight_failure is not None
+    assert failed.preflight_failure["evidence_path"] is None
+    assert failed.preflight_failure["evidence_error"] == "OSError: archive unavailable"
+    assert not list(tmp_path.glob("**/manifest.json"))
+
+
+@pytest.mark.parametrize(
+    ("gate", "expected_code"),
+    [
+        ("owner_stopped", "existing_can_owner_not_running"),
+        ("axes_mismatch", "preflight_axes_do_not_match_encoder_feedback"),
+        ("auto_return_active", "auto_return_not_confirmed_disabled"),
+    ],
+)
+def test_post_callback_preflight_gates_also_write_typed_failure_evidence(
+    tmp_path, gate: str, expected_code: str
+) -> None:
+    owner = _Owner()
+    if gate == "owner_stopped":
+        owner.running = False
+    preflight = {
+        "ready": True,
+        "axes_to_node": {1: 1, 2: 99} if gate == "axes_mismatch" else {1: 1, 2: 2},
+        "axes": {
+            "1": {"node_id": 1, "can_enabled": False, "speed_rpm": 0},
+            "2": {"node_id": 2, "can_enabled": False, "speed_rpm": 0},
+        },
+        "motor_commands_sent": False,
+    }
+    if gate == "auto_return_active":
+        owner.encoder_feedback._state[1] = "enabled"
+        owner.encoder_feedback._period[1] = 50
+    service = AutoReturnEncoderCaptureService(
+        archive_root=tmp_path,
+        preflight=lambda: preflight,
+        current_owner=lambda: owner,
+    )
+
+    with pytest.raises(RuntimeError):
+        service.start()
+
+    failed = service.status()
+    assert failed.state == "failed"
+    assert failed.evidence is None
+    assert failed.finalization is None
+    evidence = failed.preflight_failure
+    assert evidence is not None
+    assert evidence["reason_code"] == expected_code
+    assert len(list((tmp_path / "auto-return-preflight-failures").glob("*.json"))) == 1
+    if gate == "auto_return_active":
+        axis_one = next(axis for axis in evidence["axes"] if axis["axis"] == 1)
+        recheck = next(row for row in axis_one["readbacks"] if row["field"] == "auto_return_status_recheck")
+        assert recheck["value"]["state"] == "enabled"
+        assert recheck["source"] == "owner.encoder_feedback.metrics.recheck"
 
 
 def test_owner_replacement_forces_partial_and_does_not_configure_replacement(tmp_path) -> None:

@@ -409,8 +409,11 @@ def test_control_runtime_artifact_closure_covers_api_imports_and_runtime_identit
     assert release.CONTROL_RUNTIME_ARTIFACTS == control_runtime_deploy.ARTIFACT_PATHS
     preflight_evidence = "src/gimbalctl/stationary_capture_preflight_evidence.py"
     assert release.component_for_path(preflight_evidence) == "gimbal-control-runtime"
-    assert package_artifacts.index(preflight_evidence) + 1 == package_artifacts.index(
+    assert package_artifacts[package_artifacts.index(preflight_evidence) : package_artifacts.index(
         "src/gimbalctl/auto_return_encoder_capture.py"
+    )] == (
+        preflight_evidence,
+        "src/gimbalctl/stationary_capture_preflight_probe.py",
     )
 
     required_encoder_and_planner_modules = {
@@ -433,6 +436,7 @@ def test_control_runtime_artifact_closure_covers_api_imports_and_runtime_identit
         "src/gimbalctl/monolithic_can_owner_control.py",
         "src/gimbalctl/stationary_encoder_capture.py",
         "src/gimbalctl/stationary_capture_preflight_evidence.py",
+        "src/gimbalctl/stationary_capture_preflight_probe.py",
         "src/gimbalctl/auto_return_encoder_capture.py",
         "tools/encoder_auto_return_capture_routes.py",
         "tools/encoder_poll_capture_routes.py",

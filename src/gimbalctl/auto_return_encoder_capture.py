@@ -10,6 +10,7 @@ from __future__ import annotations
 import threading
 import time
 import uuid
+from copy import deepcopy
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -21,7 +22,12 @@ from .phase1_study_evidence_session import (
     Phase1StudyEvidenceSession,
 )
 from .phase1_study_archive_sealing import STATIONARY_ENCODER_CAPTURE_COMPLETED
-from .stationary_capture_preflight_evidence import PreflightFailureEvidence, record_preflight_failure
+from .stationary_capture_preflight_evidence import (
+    AutoReturnPreflightError,
+    PreflightFailureCode,
+    PreflightFailureEvidence,
+    record_preflight_failure,
+)
 
 
 class AutoReturnFeedback(EncoderSampleWindowSource, Protocol):
@@ -113,43 +119,108 @@ class AutoReturnEncoderCaptureSession:
             observation_started_ns = time.monotonic_ns()
             observed_at_utc = datetime.now(timezone.utc).isoformat()
             try:
-                preflight = dict(self.preflight())
+                preflight = deepcopy(dict(self.preflight()))
             except Exception as error:
-                self._record_preflight_failure(
-                    reason=f"preflight callback failed: {type(error).__name__}: {error}",
-                    raw_axes={},
+                reason = f"preflight callback failed: {type(error).__name__}: {error}"
+                raise self._preflight_error(
+                    reason_code=PreflightFailureCode.CALLBACK_FAILED,
+                    reason=reason,
+                    preflight={},
                     observation_started_ns=observation_started_ns,
                     observation_started_at_utc=observed_at_utc,
                 )
-                raise
             observation_finished_ns = time.monotonic_ns()
             if preflight.get("ready") is not True:
                 reason = str(preflight.get("reason", "stationary capture preflight failed"))
-                self._record_preflight_failure(
+                raise self._preflight_error(
+                    reason_code=_preflight_code(preflight.get("reason_code")),
                     reason=reason,
-                    raw_axes=preflight.get("axes", {}),
-                    observation_started_ns=observation_started_ns,
+                    preflight=preflight,
+                    observation_started_ns=_observed_started_ns(preflight, observation_started_ns),
                     observation_finished_ns=observation_finished_ns,
-                    observation_started_at_utc=observed_at_utc,
+                    observation_started_at_utc=_observed_started_utc(preflight, observed_at_utc),
                 )
-                raise RuntimeError(reason)
             owner = self.current_owner()
             if owner is None or not owner.running:
-                raise RuntimeError("the existing CAN owner is not running")
+                raise self._preflight_error(
+                    reason_code=PreflightFailureCode.OWNER_NOT_RUNNING,
+                    reason="the existing CAN owner is not running",
+                    preflight=preflight,
+                    observation_started_ns=_observed_started_ns(preflight, observation_started_ns),
+                    observation_started_at_utc=_observed_started_utc(preflight, observed_at_utc),
+                )
             feedback = owner.encoder_feedback
             axis_to_node = dict(feedback.axis_to_node)
             if not axis_to_node or preflight.get("axes_to_node") != axis_to_node:
-                raise RuntimeError("preflight axes do not match the live Encoder feedback source")
+                raise self._preflight_error(
+                    reason_code=(
+                        PreflightFailureCode.AXES_UNAVAILABLE
+                        if not axis_to_node
+                        else PreflightFailureCode.AXES_MISMATCH
+                    ),
+                    reason="preflight axes do not match the live Encoder feedback source",
+                    preflight=preflight,
+                    observation_started_ns=_observed_started_ns(preflight, observation_started_ns),
+                    observation_started_at_utc=_observed_started_utc(preflight, observed_at_utc),
+                )
             if self.current_owner() is not owner:
-                raise RuntimeError("CAN owner changed during auto-return capture preflight")
-            metrics = feedback.metrics().axes
+                raise self._preflight_error(
+                    reason_code=PreflightFailureCode.OWNER_CHANGED,
+                    reason="CAN owner changed during auto-return capture preflight",
+                    preflight=preflight,
+                    observation_started_ns=_observed_started_ns(preflight, observation_started_ns),
+                    observation_started_at_utc=_observed_started_utc(preflight, observed_at_utc),
+                )
+            recheck_started_ns = time.monotonic_ns()
+            recheck_started_utc = datetime.now(timezone.utc).isoformat()
+            try:
+                metrics = feedback.metrics().axes
+            except Exception as error:
+                recheck_finished_ns = time.monotonic_ns()
+                recheck_finished_utc = datetime.now(timezone.utc).isoformat()
+                _append_auto_return_recheck(
+                    preflight,
+                    axis_to_node,
+                    {},
+                    error=f"{type(error).__name__}: {error}",
+                    started_ns=recheck_started_ns,
+                    started_utc=recheck_started_utc,
+                    finished_ns=recheck_finished_ns,
+                    finished_utc=recheck_finished_utc,
+                )
+                raise self._preflight_error(
+                    reason_code=PreflightFailureCode.AUTO_RETURN_STATUS_FAILED,
+                    reason=f"auto-return status read failed: {type(error).__name__}: {error}",
+                    preflight=preflight,
+                    observation_started_ns=_observed_started_ns(preflight, observation_started_ns),
+                    observation_started_at_utc=_observed_started_utc(preflight, observed_at_utc),
+                ) from error
+            recheck_finished_ns = time.monotonic_ns()
+            recheck_finished_utc = datetime.now(timezone.utc).isoformat()
+            _append_auto_return_recheck(
+                preflight,
+                axis_to_node,
+                metrics,
+                error=None,
+                started_ns=recheck_started_ns,
+                started_utc=recheck_started_utc,
+                finished_ns=recheck_finished_ns,
+                finished_utc=recheck_finished_utc,
+            )
             if any(
-                metrics[axis].auto_return_state != "disabled"
+                axis not in metrics
+                or metrics[axis].auto_return_state != "disabled"
                 or metrics[axis].auto_return_uncertain
                 or metrics[axis].auto_return_period_ms is not None
                 for axis in axis_to_node
             ):
-                raise RuntimeError("auto-return must be ACK-confirmed disabled on every axis before start")
+                raise self._preflight_error(
+                    reason_code=PreflightFailureCode.AUTO_RETURN_NOT_DISABLED,
+                    reason="auto-return must be ACK-confirmed disabled on every axis before start",
+                    preflight=preflight,
+                    observation_started_ns=_observed_started_ns(preflight, observation_started_ns),
+                    observation_started_at_utc=_observed_started_utc(preflight, observed_at_utc),
+                )
             self._owner = owner
             self._nodes_by_axis = axis_to_node
             self._required_axes = tuple(axis_to_node)
@@ -207,6 +278,16 @@ class AutoReturnEncoderCaptureSession:
             with self._lock:
                 self._state = "capturing"
             return self.status()
+        except AutoReturnPreflightError as error:
+            self._set_error(error)
+            if self._evidence is not None:
+                try:
+                    self._finish_serialized("failed")
+                except Exception as finish_error:
+                    self._set_error(finish_error)
+            else:
+                self._disable_before_evidence_start()
+            raise
         except Exception as error:
             self._set_error(error)
             if self._evidence is not None:
@@ -284,6 +365,7 @@ class AutoReturnEncoderCaptureSession:
     def _record_preflight_failure(
         self,
         *,
+        reason_code: PreflightFailureCode,
         reason: str,
         raw_axes: Any,
         observation_started_ns: int,
@@ -294,6 +376,7 @@ class AutoReturnEncoderCaptureSession:
             archive_root=self.archive_root,
             session_id=self.session_id,
             reason=reason,
+            reason_code=reason_code,
             raw_axes=raw_axes,
             observation_started_monotonic_ns=observation_started_ns,
             observation_started_at_utc=observation_started_at_utc,
@@ -301,6 +384,35 @@ class AutoReturnEncoderCaptureSession:
         )
         with self._lock:
             self._preflight_failure = record
+
+    def _preflight_error(
+        self,
+        *,
+        reason_code: PreflightFailureCode,
+        reason: str,
+        preflight: Mapping[str, Any],
+        observation_started_ns: int,
+        observation_started_at_utc: str,
+        observation_finished_ns: int | None = None,
+    ) -> AutoReturnPreflightError:
+        self._record_preflight_failure(
+            reason_code=reason_code,
+            reason=reason,
+            raw_axes=preflight.get("axes", {}),
+            observation_started_ns=observation_started_ns,
+            observation_started_at_utc=observation_started_at_utc,
+            observation_finished_ns=_observed_finished_ns(
+                preflight,
+                time.monotonic_ns() if observation_finished_ns is None else observation_finished_ns,
+            ),
+        )
+        with self._lock:
+            evidence = self._preflight_failure
+        assert evidence is not None
+        return AutoReturnPreflightError(
+            legacy_message=f"RuntimeError: {reason}",
+            evidence=evidence,
+        )
 
     def cancel(self) -> AutoReturnCaptureSnapshot:
         return self._finish("cancelled")
@@ -484,7 +596,10 @@ class AutoReturnEncoderCaptureSession:
             self._set_error(error)
 
     def _set_error(self, error: Exception | str) -> None:
-        text = error if isinstance(error, str) else f"{type(error).__name__}: {error}"
+        if isinstance(error, AutoReturnPreflightError):
+            text = error.legacy_message
+        else:
+            text = error if isinstance(error, str) else f"{type(error).__name__}: {error}"
         with self._lock:
             self._error = text if self._error is None else f"{self._error}; {text}"
             self._state = "failed"
@@ -575,3 +690,68 @@ class StationaryAutoReturnEmptySnapshot:
         finalization=None,
         error=None,
     )
+
+
+def _preflight_code(value: Any) -> PreflightFailureCode:
+    if isinstance(value, str):
+        try:
+            return PreflightFailureCode(value)
+        except ValueError:
+            pass
+    return PreflightFailureCode.REJECTED
+
+
+def _observed_started_ns(preflight: Mapping[str, Any], fallback: int) -> int:
+    value = preflight.get("observation_started_monotonic_ns")
+    return value if isinstance(value, int) and not isinstance(value, bool) else fallback
+
+
+def _observed_finished_ns(preflight: Mapping[str, Any], fallback: int) -> int:
+    value = preflight.get("observation_finished_monotonic_ns")
+    return value if isinstance(value, int) and not isinstance(value, bool) else fallback
+
+
+def _observed_started_utc(preflight: Mapping[str, Any], fallback: str) -> str:
+    value = preflight.get("observation_started_at_utc")
+    return value if isinstance(value, str) and value else fallback
+
+
+def _append_auto_return_recheck(
+    preflight: dict[str, Any],
+    axis_to_node: Mapping[int, int],
+    metrics: Mapping[int, Any],
+    *,
+    error: str | None,
+    started_ns: int,
+    started_utc: str,
+    finished_ns: int,
+    finished_utc: str,
+) -> None:
+    raw_axes = preflight.get("axes")
+    axes = raw_axes if isinstance(raw_axes, dict) else {}
+    preflight["axes"] = axes
+    for axis in axis_to_node:
+        raw_axis = axes.get(str(axis))
+        state = raw_axis if isinstance(raw_axis, dict) else {"node_id": axis_to_node[axis]}
+        axes[str(axis)] = state
+        metric = metrics.get(axis)
+        value = None if metric is None else {
+            "state": metric.auto_return_state,
+            "uncertain": metric.auto_return_uncertain,
+            "period_ms": metric.auto_return_period_ms,
+        }
+        state["auto_return_recheck"] = value
+        rows = state.get("readbacks")
+        if not isinstance(rows, list):
+            rows = []
+            state["readbacks"] = rows
+        rows.append({
+            "field": "auto_return_status_recheck",
+            "value": value,
+            "source": "owner.encoder_feedback.metrics.recheck",
+            "started_at_utc": started_utc,
+            "started_monotonic_ns": started_ns,
+            "finished_at_utc": finished_utc,
+            "finished_monotonic_ns": finished_ns,
+            "error": error,
+        })

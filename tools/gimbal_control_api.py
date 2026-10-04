@@ -54,6 +54,8 @@ from gimbalctl.encoder_velocity import EncoderVelocityEstimator, EncoderVelocity
 from gimbalctl.encoder_feedback import AutoReturnCleanupError  # noqa: E402
 from gimbalctl.stationary_encoder_capture import StationaryEncoderCaptureService  # noqa: E402
 from gimbalctl.auto_return_encoder_capture import AutoReturnEncoderCaptureService  # noqa: E402
+from gimbalctl.stationary_capture_preflight_evidence import PreflightFailureCode  # noqa: E402
+from gimbalctl.stationary_capture_preflight_probe import collect_stationary_preflight_probe  # noqa: E402
 import encoder_auto_return_capture_routes  # noqa: E402
 import encoder_poll_capture_routes  # noqa: E402
 import phase1_candidate_routes  # noqa: E402
@@ -179,6 +181,7 @@ CONTROL_RUNTIME_ARTIFACT_PATHS = (
     ROOT / "src" / "gimbalctl" / "phase1_study_application.py",
     ROOT / "src" / "gimbalctl" / "stationary_encoder_capture.py",
     ROOT / "src" / "gimbalctl" / "stationary_capture_preflight_evidence.py",
+    ROOT / "src" / "gimbalctl" / "stationary_capture_preflight_probe.py",
     ROOT / "src" / "gimbalctl" / "auto_return_encoder_capture.py",
     ROOT / "tools" / "gimbal_control_api.py",
     ROOT / "tools" / "encoder_auto_return_capture_routes.py",
@@ -1391,56 +1394,72 @@ class ApiState:
 
     def _stationary_encoder_capture_preflight(self) -> dict[str, Any]:
         """Verify relaxed, stationary drives and disabled auto-return via the sole owner."""
+        observed_at_utc = datetime.now(timezone.utc).isoformat()
+        observed_started_ns = time.monotonic_ns()
+
+        def result(
+            ready: bool,
+            reason: str | None = None,
+            reason_code: PreflightFailureCode | None = None,
+            **fields: Any,
+        ) -> dict[str, Any]:
+            return {
+                "ready": ready,
+                "reason": reason,
+                "reason_code": None if reason_code is None else reason_code.value,
+                "observation_started_at_utc": observed_at_utc,
+                "observation_started_monotonic_ns": observed_started_ns,
+                "observation_finished_monotonic_ns": time.monotonic_ns(),
+                "motor_commands_sent": False,
+                **fields,
+            }
+
         if not self.motor_power.read().logical_on:
-            return {"ready": False, "reason": "motor_power_gpio17_is_off"}
+            return result(False, "motor_power_gpio17_is_off", PreflightFailureCode.MOTOR_POWER_OFF)
         if self.motion_runtime.has_active_motion() or any(
             self.motion_runtime.has_reference(node_id) for node_id in AXES
         ):
-            return {"ready": False, "reason": "planned_motion_or_reference_is_active"}
+            return result(
+                False,
+                "planned_motion_or_reference_is_active",
+                PreflightFailureCode.MOTION_ACTIVE,
+            )
         if self._active_speed_nodes():
-            return {"ready": False, "reason": "speed_control_lease_is_active"}
+            return result(False, "speed_control_lease_is_active", PreflightFailureCode.SPEED_LEASE_ACTIVE)
         with self._experiment_lock:
             if self._experiment_session_id is not None:
-                return {"ready": False, "reason": "another_experiment_owns_can"}
+                return result(False, "another_experiment_owns_can", PreflightFailureCode.EXPERIMENT_ACTIVE)
         if not self.io_lock.acquire(timeout=CAN_COMMAND_TIMEOUT):
-            return {"ready": False, "reason": "can_control_channel_busy"}
+            return result(False, "can_control_channel_busy", PreflightFailureCode.CAN_CHANNEL_BUSY)
         try:
             with self.bus_session() as bus:
                 owner = self._can_owner
                 if owner is None or not owner.running:
-                    return {"ready": False, "reason": "existing_can_owner_not_running"}
+                    return result(False, "existing_can_owner_not_running", PreflightFailureCode.OWNER_NOT_RUNNING)
                 axis_to_node = dict(owner.encoder_feedback.axis_to_node)
-                axis_state: dict[str, dict[str, Any]] = {}
-                for axis, node_id in axis_to_node.items():
-                    enabled = bus.read_enable(node_id, timeout=CAN_STATUS_TIMEOUT)
-                    speed = bus.read_speed(node_id, timeout=CAN_STATUS_TIMEOUT, collect_window=0.0)
-                    axis_state[str(axis)] = {
-                        "node_id": node_id,
-                        "can_enabled": enabled,
-                        "speed_rpm": int(speed.rpm),
-                    }
-                    if enabled is not False or speed.rpm != 0:
-                        return {
-                            "ready": False,
-                            "reason": f"axis_{axis}_must_be_disabled_and_stopped",
-                            "axes": axis_state,
-                        }
-                metrics = owner.encoder_feedback.metrics().axes
-                auto_return = {str(axis): metrics[axis].auto_return_state for axis in axis_to_node}
-                if any(state != "disabled" for state in auto_return.values()):
-                    return {
-                        "ready": False,
-                        "reason": "auto_return_not_confirmed_disabled",
-                        "auto_return": auto_return,
-                    }
-                return {
-                    "ready": True,
-                    "axes_to_node": axis_to_node,
-                    "axes": axis_state,
-                    "auto_return": auto_return,
-                    "motor_power_gpio17_on": True,
-                    "motor_commands_sent": False,
-                }
+                probe = collect_stationary_preflight_probe(
+                    bus,
+                    owner.encoder_feedback,
+                    axis_to_node,
+                    status_timeout=CAN_STATUS_TIMEOUT,
+                )
+                if probe.failure_reason is not None:
+                    failure_code = PreflightFailureCode(probe.failure_code)
+                    return result(
+                        False,
+                        probe.failure_reason,
+                        failure_code,
+                        axes_to_node=axis_to_node,
+                        axes=probe.axes,
+                        auto_return=probe.auto_return,
+                    )
+                return result(
+                    True,
+                    axes_to_node=axis_to_node,
+                    axes=probe.axes,
+                    auto_return=probe.auto_return,
+                    motor_power_gpio17_on=True,
+                )
         finally:
             self.io_lock.release()
 

@@ -5,6 +5,8 @@ from __future__ import annotations
 from http import HTTPStatus
 from typing import Any, Mapping, Protocol
 
+from gimbalctl.stationary_capture_preflight_evidence import AutoReturnPreflightError
+
 
 class AutoReturnCaptureApiState(Protocol):
     auto_return_encoder_capture: Any
@@ -41,6 +43,13 @@ def post_response(
             capture = state.finish_auto_return_encoder_capture(cancel=False)
         else:
             raise ValueError("action must be start, cancel, or finalize")
+    except AutoReturnPreflightError as error:
+        return HTTPStatus.CONFLICT, {
+            "status": "error",
+            "error_code": error.error_code,
+            "message": error.legacy_message,
+            "preflight_failure": error.preflight_failure,
+        }
     except ValueError as error:
         return HTTPStatus.BAD_REQUEST, {"status": "error", "message": str(error)}
     except RuntimeError as error:
