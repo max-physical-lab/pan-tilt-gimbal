@@ -486,11 +486,60 @@ def managed_release_directory(path):
     except OSError:
         return False
 
+def runtime_artifacts_match(release_dir, hashes):
+    if not managed_release_directory(release_dir):
+        return False
+    for relative, digest in hashes.items():
+        relative_path = Path(relative)
+        if relative_path.is_absolute() or ".." in relative_path.parts or not re.fullmatch(r"[0-9a-f]{64}", digest):
+            return False
+        target = release_dir
+        try:
+            for index, part in enumerate(relative_path.parts):
+                target = target / part
+                info = target.lstat()
+                if target.is_symlink():
+                    return False
+                if index < len(relative_path.parts) - 1 and not stat.S_ISDIR(info.st_mode):
+                    return False
+                if index == len(relative_path.parts) - 1:
+                    if not stat.S_ISREG(info.st_mode) or hashlib.sha256(target.read_bytes()).hexdigest() != digest:
+                        return False
+        except OSError:
+            return False
+    return True
+
+def inactive_control_owners():
+    units = (CONTROL_UNIT, *OLD_API_UNITS)
+    states = {unit: systemd(unit) for unit in units}
+    known_inactive = all(
+        state.get("LoadState") in {"loaded", "not-found"}
+        and state.get("ActiveState") == "inactive"
+        and state.get("MainPID") == "0"
+        for state in states.values()
+    )
+    return states, known_inactive
+
+def ensure_tailnet_gate():
+    try:
+        if firewall_present():
+            return True
+    except Exception:
+        pass
+    # A duplicate DROP rule is restrictive; insert when gate state is ambiguous.
+    sudo("iptables", "-w", "-I", "INPUT", "1", *FIREWALL_ARGS, required=False)
+    try:
+        return firewall_present()
+    except Exception:
+        return None
+
 def recover_failed_apply(rid, commit, hashes):
     checks = {}
     evidence = {"release_id": rid, "source_commit": commit}
+    gate_touched = False
     try:
         api = systemd(API_UNIT)
+        non_monolithic_owners, non_monolithic_owners_inactive = inactive_control_owners()
         initial_services = service_snapshot()
         panel_state = initial_services.get(PANEL_UNIT, {})
         imu_state = initial_services.get(IMU_UNIT, {})
@@ -499,6 +548,7 @@ def recover_failed_apply(rid, commit, hashes):
             and imu_state.get("load") == "loaded" and imu_state.get("active") in {"active", "inactive"}
             and initial_services.get(API_UNIT, {}).get("active") == api.get("ActiveState")
             and initial_services.get(API_UNIT, {}).get("pid") == api.get("MainPID")
+            and non_monolithic_owners_inactive
         )
         gpio = physical_gpio17_readback()
         holders, holders_known = can_holders()
@@ -517,20 +567,14 @@ def recover_failed_apply(rid, commit, hashes):
         runtime_manifest_ok = root_managed_runtime_manifest(
             runtime_manifest_path, runtime_manifest_value, rid, commit, expected_runtime_artifacts
         )
-        artifacts_ok = True
-        for path, digest in hashes.items():
-            target = expected_new / path
-            try:
-                finfo = target.lstat()
-                artifacts_ok = artifacts_ok and stat.S_ISREG(finfo.st_mode) and hashlib.sha256(target.read_bytes()).hexdigest() == digest
-            except OSError:
-                artifacts_ok = False
+        artifacts_ok = runtime_artifacts_match(expected_new, hashes)
         checks = failed_apply_recovery_preconditions(
             rid, api, gpio, holders, holders_known, current_matches, backup_ok,
             dropin_ok, runtime_manifest_ok, artifacts_ok, prior_apply_services_known,
         )
         evidence.update({"api_unit": api, "gpio17_physical_readback": gpio,
                          "services_before_recovery": initial_services,
+                         "non_monolithic_owners_before_recovery": non_monolithic_owners,
                          "can_holders": sorted(holders), "can_holders_known": holders_known,
                          "backup_path": backups["path"] if backups else None,
                          "backup_validation_error": backup_error,
@@ -543,38 +587,52 @@ def recover_failed_apply(rid, commit, hashes):
         services_before = record["services_before"]
         gated_before = firewall_present()
         if not gated_before:
+            gate_touched = True
             gate_tailnet(True)
         evidence["ingress_gate_created_by_recovery"] = not gated_before
         evidence["ingress_gate_present_after_admission"] = firewall_present()
-        if not firewall_present():
+        gate_confirmed_after_install = firewall_present()
+        if not gate_confirmed_after_install:
             raise RuntimeError("Tailnet ingress gate could not be confirmed")
-        # Re-read all mutable admission facts after the gate is installed and before changing release state.
+        gate_touched = True
+        # Confirm no service changed as the gate was installed, then fence all restartable owners.
+        api = systemd(API_UNIT)
+        owners_after_gate, owners_after_gate_inactive = inactive_control_owners()
+        gated_services = service_snapshot()
+        if (not same_service_state(gated_services.get(API_UNIT), initial_services.get(API_UNIT))
+                or not same_service_state(gated_services.get(PANEL_UNIT), initial_services.get(PANEL_UNIT))
+                or not same_service_state(gated_services.get(IMU_UNIT), initial_services.get(IMU_UNIT))
+                or not owners_after_gate_inactive):
+            raise RuntimeError("API, panel, or IMU service state changed during ingress-gate admission")
+        for unit in (API_UNIT, PANEL_UNIT, IMU_UNIT):
+            sudo("systemctl", "stop", unit, timeout=30)
+            if not wait_unit(unit, False, 20):
+                raise RuntimeError(unit + " could not be fenced inactive under the ingress gate")
+        # Re-read all mutable ownership and release facts after fencing and before switching the release.
         api = systemd(API_UNIT)
         gpio = physical_gpio17_readback()
         holders, holders_known = can_holders()
-        gated_services = service_snapshot()
+        fenced_services = service_snapshot()
+        owners_after_fence, owners_after_fence_inactive = inactive_control_owners()
+        gate_still_present = firewall_present()
         dropin_after_gate_ok = root_managed_dropin_matches(failed_dropin)
         runtime_after_gate = json.loads(runtime_manifest_path.read_text(encoding="utf-8"))
         runtime_after_gate_ok = root_managed_runtime_manifest(
             runtime_manifest_path, runtime_after_gate, rid, commit, expected_runtime_artifacts
         )
-        artifacts_after_gate_ok = True
-        for path, digest in hashes.items():
-            target = expected_new / path
-            try:
-                finfo = target.lstat()
-                artifacts_after_gate_ok = artifacts_after_gate_ok and stat.S_ISREG(finfo.st_mode) and hashlib.sha256(target.read_bytes()).hexdigest() == digest
-            except OSError:
-                artifacts_after_gate_ok = False
-        if (api.get("ActiveState") != "failed" or api.get("MainPID") != "0"
+        artifacts_after_gate_ok = runtime_artifacts_match(expected_new, hashes)
+        if (not gate_still_present
+                or api.get("ActiveState") != "inactive" or api.get("MainPID") != "0"
+                or not owners_after_fence_inactive
                 or gpio.get("level") != "low" or not holders_known or holders
                 or not CURRENT.is_symlink() or CURRENT.resolve(strict=True) != expected_new.resolve(strict=True)
-                or not same_service_state(gated_services.get(API_UNIT), initial_services.get(API_UNIT))
-                or not same_service_state(gated_services.get(PANEL_UNIT), initial_services.get(PANEL_UNIT))
-                or not same_service_state(gated_services.get(IMU_UNIT), initial_services.get(IMU_UNIT))
+                or any(fenced_services.get(unit, {}).get("active") != "inactive"
+                       or fenced_services.get(unit, {}).get("pid") != "0"
+                       for unit in (API_UNIT, PANEL_UNIT, IMU_UNIT))
                 or not dropin_after_gate_ok or not runtime_after_gate_ok
                 or not artifacts_after_gate_ok):
-            raise RuntimeError("failed-owner, GPIO17, CAN ownership, or release link changed after gate admission")
+            raise RuntimeError("service fencing, ingress gate, GPIO17, CAN ownership, or release evidence changed before switching")
+        evidence["non_monolithic_owners_after_fence"] = owners_after_fence
         atomic_link(previous)
         if current_link := (CURRENT.is_symlink() and CURRENT.resolve(strict=True) == previous.resolve(strict=True)):
             evidence["previous_release_link_restored"] = current_link
@@ -619,17 +677,27 @@ def recover_failed_apply(rid, commit, hashes):
                 "ingress_gate_left_in_place":False}
     except Exception as error:
         evidence["error"] = str(error)
-        try:
-            evidence["ingress_gate_left_in_place"] = firewall_present()
-        except Exception as gate_error:
-            evidence["ingress_gate_left_in_place"] = None
-            evidence["ingress_gate_readback_error"] = str(gate_error)
+        if gate_touched:
+            try:
+                evidence["ingress_gate_left_in_place"] = ensure_tailnet_gate()
+            except Exception as gate_error:
+                evidence["ingress_gate_left_in_place"] = None
+                evidence["ingress_gate_readback_error"] = str(gate_error)
+        else:
+            try:
+                evidence["ingress_gate_left_in_place"] = firewall_present()
+            except Exception as gate_error:
+                evidence["ingress_gate_left_in_place"] = None
+                evidence["ingress_gate_readback_error"] = str(gate_error)
         evidence["api_state_after_attempt"] = systemd(API_UNIT)
         evidence["gpio17_after_attempt"] = physical_gpio17_readback()
         evidence["can_holders_after_attempt"], evidence["can_holders_known_after_attempt"] = can_holders()
-        status = "unknown" if evidence["ingress_gate_left_in_place"] is None else "failed"
+        status = "unknown" if evidence["ingress_gate_left_in_place"] is not True else "failed"
         return {"schema":"pan-tilt-gimbal.failed-apply-recovery-result.v1", "status":status,
                 "checks":checks, "evidence":evidence, "ingress_gate_left_in_place":evidence["ingress_gate_left_in_place"]}
+
+def adapter_exit_code(result):
+    return 0 if result.get("passed") is True or result.get("status") in {"success", "rolled_back", "recovered"} else 1
 
 def api_safety_checks(payload):
     g = api_gimbal(payload)
@@ -1227,7 +1295,7 @@ def main():
     finally:
         os.close(lock_fd)
     print(json.dumps(result, sort_keys=True, separators=(",", ":")))
-    return 0 if result.get("passed") is True or result.get("status") in {"success", "rolled_back"} else 1
+    return adapter_exit_code(result)
 
 try:
     raise SystemExit(main())

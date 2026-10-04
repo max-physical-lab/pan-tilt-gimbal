@@ -595,7 +595,10 @@ def test_failed_apply_recovery_preconditions_refuse_unsafe_or_unknown_state(
         assert outcome is expected
 
 
-def _run_remote_failed_apply_recovery(tmp_path: Path, *, panel_restore_ok: bool = True) -> tuple[dict, list[str], dict]:
+def _run_remote_failed_apply_recovery(
+    tmp_path: Path, *, panel_restore_ok: bool = True, fence_unit_ok: bool = True,
+    readback_fails_after_gate_delete: bool = False, gate_reinsert_ok: bool = True,
+) -> tuple[dict, list[str], dict]:
     import stat
 
     root = tmp_path
@@ -624,6 +627,8 @@ def _run_remote_failed_apply_recovery(tmp_path: Path, *, panel_restore_ok: bool 
         "pan-tilt-gimbal-api.service": {"LoadState": "loaded", "ActiveState": "failed", "MainPID": "0"},
         "pan-tilt-gimbal-panel.service": {"LoadState": "loaded", "ActiveState": "inactive", "MainPID": "0"},
         "pan-tilt-gimbal-imu-observer.service": {"LoadState": "loaded", "ActiveState": "inactive", "MainPID": "0"},
+        "pan-tilt-gimbal-control.service": {"LoadState": "loaded", "ActiveState": "inactive", "MainPID": "0"},
+        "p900-gimbal-api.service": {"LoadState": "not-found", "ActiveState": "inactive", "MainPID": "0"},
     }
     prior_snapshot = {unit: {"load": "loaded", "active": "inactive"} for unit in units}
     prior_snapshot["pan-tilt-gimbal-api.service"] = {"load": "loaded", "active": "failed", "pid": "0"}
@@ -635,6 +640,8 @@ def _run_remote_failed_apply_recovery(tmp_path: Path, *, panel_restore_ok: bool 
               "prior_dropin": b"old managed drop-in", "prior_release_id": "b" * 64,
               "prior_commit": "d" * 40, "prior_hashes": {"api.py": "e" * 64}, "path": "backup.json"}
     gate_state = {"present": False}
+    gate_delete_readback_pending = {"value": False}
+    gate_delete_readback_failed = {"value": False}
     events: list[str] = []
     def service_snapshot():
         snapshot = {unit: {"load": state["LoadState"], "active": state["ActiveState"], "pid": state["MainPID"]}
@@ -653,10 +660,20 @@ def _run_remote_failed_apply_recovery(tmp_path: Path, *, panel_restore_ok: bool 
             unit = args[2]
             units[unit].update(ActiveState="inactive", MainPID="0")
             events.append("stop:" + unit)
+        elif args[:3] == ("iptables", "-w", "-I"):
+            gate_state["present"] = gate_reinsert_ok
+            events.append("gate:reinsert")
         return None
     def gate_tailnet(enabled):
         gate_state["present"] = enabled
+        if not enabled and readback_fails_after_gate_delete:
+            gate_delete_readback_pending["value"] = True
         events.append("gate:on" if enabled else "gate:off")
+    def firewall_present():
+        if (gate_delete_readback_pending["value"] and not gate_delete_readback_failed["value"]):
+            gate_delete_readback_failed["value"] = True
+            raise RuntimeError("injected ambiguous firewall readback after delete")
+        return gate_state["present"]
     def atomic_link(path):
         current.unlink()
         current.symlink_to(path, target_is_directory=True)
@@ -668,12 +685,14 @@ def _run_remote_failed_apply_recovery(tmp_path: Path, *, panel_restore_ok: bool 
         "re": re, "os": os, "stat": stat, "json": json, "hashlib": hashlib,
         "Path": Path, "API_UNIT": "pan-tilt-gimbal-api.service",
         "PANEL_UNIT": "pan-tilt-gimbal-panel.service", "IMU_UNIT": "pan-tilt-gimbal-imu-observer.service",
+        "CONTROL_UNIT": "pan-tilt-gimbal-control.service", "OLD_API_UNITS": ("p900-gimbal-api.service",),
+        "FIREWALL_ARGS": [],
         "RELEASES": releases, "MANIFEST_ROOT": manifests, "CURRENT": current, "DROPIN": dropin,
         "systemd": systemd, "service_snapshot": service_snapshot,
         "physical_gpio17_readback": lambda: {"level": "low", "status": "ok"},
         "can_holders": lambda: (set(), True), "recovery_backup": lambda *_: (backup, None),
         "control_runtime_dropin": lambda *_: b"failed managed drop-in",
-        "firewall_present": lambda: gate_state["present"], "gate_tailnet": gate_tailnet,
+        "firewall_present": firewall_present, "gate_tailnet": gate_tailnet,
         "failed_apply_recovery_preconditions": _load_control_runtime_remote_helpers(
             "failed_apply_recovery_preconditions"
         )["failed_apply_recovery_preconditions"],
@@ -687,16 +706,24 @@ def _run_remote_failed_apply_recovery(tmp_path: Path, *, panel_restore_ok: bool 
         "root_managed_dropin_matches": lambda expected: dropin.is_file() and dropin.read_bytes() == expected,
         "managed_release_directory": lambda path: path.is_dir() and not path.is_symlink()
             and path.resolve().parent == releases.resolve(),
+        "runtime_artifacts_match": lambda release_dir, hashes: all(
+            (release_dir / path).is_file()
+            and hashlib.sha256((release_dir / path).read_bytes()).hexdigest() == digest
+            for path, digest in hashes.items()
+        ),
         "atomic_link": atomic_link, "install_managed_dropin": install_managed_dropin,
         "sudo": sudo,
-        "wait_unit": lambda unit, active, _timeout: (unit != "pan-tilt-gimbal-panel.service" or panel_restore_ok)
-            and units[unit]["ActiveState"] == ("active" if active else "inactive"),
+        "wait_unit": lambda unit, active, _timeout: (
+            (active is False or unit != "pan-tilt-gimbal-panel.service" or panel_restore_ok)
+            and (fence_unit_ok or active is True)
+            and units[unit]["ActiveState"] == ("active" if active else "inactive")
+        ),
         "wait_api": lambda: True, "wait_imu_observer": lambda: True,
         "check_release_runtime": lambda *_args, **_kwargs: (events.append("runtime:verified") or {
             "passed": True, "checks": {"api_healthy": True, "panel_restored": True, "imu_restored": True}
         }),
     }
-    remote = _load_control_runtime_remote_helpers("recover_failed_apply")
+    remote = _load_control_runtime_remote_helpers("recover_failed_apply", "ensure_tailnet_gate", "inactive_control_owners")
     remote.update(namespace)
     return remote["recover_failed_apply"](rid, commit, {"api.py": digest}), events, gate_state
 
@@ -704,8 +731,12 @@ def _run_remote_failed_apply_recovery(tmp_path: Path, *, panel_restore_ok: bool 
 def test_failed_apply_recovery_restores_services_before_opening_ingress(tmp_path: Path) -> None:
     result, events, gate = _run_remote_failed_apply_recovery(tmp_path)
 
-    assert result["status"] == "recovered", {k: v for k, v in result.get("checks", {}).items() if v is not True}
+    assert result["status"] == "recovered", result.get("evidence", {}).get("error") or result
     assert events.index("gate:on") < events.index("link:restore")
+    assert events.index("gate:on") < events.index("stop:pan-tilt-gimbal-api.service")
+    assert events.index("stop:pan-tilt-gimbal-api.service") < events.index("stop:pan-tilt-gimbal-panel.service")
+    assert events.index("stop:pan-tilt-gimbal-panel.service") < events.index("stop:pan-tilt-gimbal-imu-observer.service")
+    assert events.index("stop:pan-tilt-gimbal-imu-observer.service") < events.index("link:restore")
     assert events.index("link:restore") < events.index("start:pan-tilt-gimbal-api.service")
     assert events.index("runtime:verified") < events.index("gate:off")
     assert gate["present"] is False
@@ -717,6 +748,68 @@ def test_failed_apply_recovery_keeps_ingress_gated_after_partial_restore(tmp_pat
     assert result["status"] == "failed", result
     assert gate["present"] is True
     assert "gate:off" not in events
+
+
+def test_failed_apply_recovery_fencing_failure_keeps_gate_and_release_unchanged(tmp_path: Path) -> None:
+    result, events, gate = _run_remote_failed_apply_recovery(tmp_path, fence_unit_ok=False)
+
+    assert result["status"] == "failed"
+    assert gate["present"] is True
+    assert "link:restore" not in events
+    assert "gate:off" not in events
+
+
+def test_failed_gate_removal_readback_reinstalls_gate_before_returning(tmp_path: Path) -> None:
+    result, events, gate = _run_remote_failed_apply_recovery(tmp_path, readback_fails_after_gate_delete=True)
+
+    assert result["status"] == "failed"
+    assert gate["present"] is True
+    assert events.index("gate:off") < events.index("gate:reinsert")
+    assert result["ingress_gate_left_in_place"] is True
+
+
+def test_failed_gate_reinsertion_is_reported_unknown_not_failed(tmp_path: Path) -> None:
+    result, events, gate = _run_remote_failed_apply_recovery(
+        tmp_path, readback_fails_after_gate_delete=True, gate_reinsert_ok=False
+    )
+
+    assert result["status"] == "unknown"
+    assert result["ingress_gate_left_in_place"] is False
+    assert events.index("gate:off") < events.index("gate:reinsert")
+    assert gate["present"] is False
+
+
+@pytest.mark.parametrize(
+    "control,legacy,expected",
+    [
+        ({"LoadState": "loaded", "ActiveState": "inactive", "MainPID": "0"},
+         {"LoadState": "not-found", "ActiveState": "inactive", "MainPID": "0"}, True),
+        ({"LoadState": "loaded", "ActiveState": "active", "MainPID": "55"},
+         {"LoadState": "not-found", "ActiveState": "inactive", "MainPID": "0"}, False),
+        ({"LoadState": "query-error", "ActiveState": "unknown", "MainPID": "0"},
+         {"LoadState": "not-found", "ActiveState": "inactive", "MainPID": "0"}, False),
+        ({"LoadState": "loaded", "ActiveState": "inactive", "MainPID": "0"},
+         {"LoadState": "loaded", "ActiveState": "failed", "MainPID": "0"}, False),
+    ],
+)
+def test_recovery_requires_split_and_legacy_control_owners_known_inactive(control, legacy, expected) -> None:
+    helpers = _load_control_runtime_remote_helpers("inactive_control_owners")
+    helpers["CONTROL_UNIT"] = "split.service"
+    helpers["OLD_API_UNITS"] = ("old-api.service",)
+    helpers["systemd"] = lambda unit: control if unit == "split.service" else legacy
+
+    states, inactive = helpers["inactive_control_owners"]()
+
+    assert inactive is expected
+    assert set(states) == {"split.service", "old-api.service"}
+
+
+def test_remote_recovery_reports_success_exit_code_for_recovered_result() -> None:
+    exit_code = _load_control_runtime_remote_helpers("adapter_exit_code")["adapter_exit_code"]
+
+    assert exit_code({"status": "recovered"}) == 0
+    assert exit_code({"status": "failed"}) == 1
+    assert exit_code({"status": "unknown"}) == 1
 
 
 def test_failed_apply_recovery_timeout_is_recorded_unknown(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
