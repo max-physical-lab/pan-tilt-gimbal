@@ -740,6 +740,7 @@ def test_phase1_study_sources_are_exact_no_service_evidence_paths() -> None:
         "src/gimbalctl/phase1_study_encoder_metrics.py",
         "src/gimbalctl/phase1_study_encoder_report.py",
         "src/gimbalctl/phase1_study_encoder_sample.py",
+        "src/gimbalctl/phase1_study_evidence_reducer.py",
         "src/gimbalctl/phase1_study_evidence_session.py",
         "src/gimbalctl/phase1_study_motion_acceptance.py",
         "src/gimbalctl/phase1_study_path.py",

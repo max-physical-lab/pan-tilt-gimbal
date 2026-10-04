@@ -279,7 +279,7 @@ def _reduce_0x35(window: Phase1AxisEvidenceWindow, gaps: list[str]) -> tuple[flo
             gaps.append("encoder_0x35_source_semantics_mismatch")
             invalid = True
         source = row.get("source")
-        if source not in {"poll", "auto_return"}:
+        if not isinstance(source, str) or source not in {"poll", "auto_return"}:
             gaps.append("encoder_0x35_source_missing_or_ambiguous")
             invalid = True
         else:

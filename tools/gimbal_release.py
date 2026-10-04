@@ -917,6 +917,7 @@ PHASE1_STUDY_SOURCE_PATHS = {
     "src/gimbalctl/phase1_study_encoder_metrics.py",
     "src/gimbalctl/phase1_study_encoder_report.py",
     "src/gimbalctl/phase1_study_encoder_sample.py",
+    "src/gimbalctl/phase1_study_evidence_reducer.py",
     "src/gimbalctl/phase1_study_evidence_session.py",
     "src/gimbalctl/phase1_study_motion_acceptance.py",
     "src/gimbalctl/phase1_study_path.py",

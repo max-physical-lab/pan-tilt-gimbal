@@ -216,6 +216,17 @@ def test_rows_from_unexpected_single_source_fail_closed_and_preserve_provenance(
     assert assess_rate_qualification(result.rate).feedback_verdict == "insufficient_feedback"
 
 
+def test_unhashable_encoder_source_becomes_integrity_gap_not_type_error() -> None:
+    window = _window()
+    rows = list(window.encoder_0x35_rows)
+    rows[1] = {**rows[1], "source": ["poll"]}
+    result = reduce_axis_evidence(replace(window, encoder_0x35_rows=tuple(rows)))
+
+    assert "encoder_0x35_source_missing_or_ambiguous" in result.integrity_gaps
+    assert result.rate.encoder_rate_hz is None
+    assert result.rate.encoder_sample_age_p95_seconds is None
+
+
 def test_mixed_poll_and_auto_return_samples_cannot_be_combined() -> None:
     window = _window()
     rows = list(window.encoder_0x35_rows)
