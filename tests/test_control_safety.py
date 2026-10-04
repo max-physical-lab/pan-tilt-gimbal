@@ -32,6 +32,7 @@ from gimbal_control_api import (  # noqa: E402
     _power_off_axis,
     _readiness_payload,
 )
+from control_event_journal import ControlEventJournal  # noqa: E402
 from gimbalctl.axis_calibration import (  # noqa: E402
     PAN_GEAR_REDUCTION_RATIO,
     TILT_GEAR_REDUCTION_RATIO,
@@ -211,8 +212,7 @@ def bare_state() -> ApiState:
     state._can_reopen_count = 0
     state._status_failure_streak = 0
     state._event_lock = threading.Lock()
-    state._event_sequence = 0
-    state._event_history = deque(maxlen=256)
+    state._event_journal = ControlEventJournal(None, history_limit=256, max_bytes=4 * 1024 * 1024)
     state._last_power_transition = None
     return state
 
@@ -1204,7 +1204,10 @@ def test_manual_power_cut_requires_confirmation_and_only_then_changes_gpio() -> 
 
 def test_event_history_survives_api_restart(tmp_path: Path) -> None:
     state = bare_state()
-    state._event_journal_path = tmp_path / "events.jsonl"
+    journal_path = tmp_path / "events.jsonl"
+    state._event_journal = ControlEventJournal(
+        journal_path, history_limit=256, max_bytes=4 * 1024 * 1024
+    )
     state.motor_power = type(
         "FakePower",
         (),
@@ -1224,15 +1227,15 @@ def test_event_history_survives_api_restart(tmp_path: Path) -> None:
     )
 
     restored = object.__new__(ApiState)
-    restored._event_journal_path = state._event_journal_path
-    restored._event_history = deque(maxlen=256)
-    restored._event_sequence = 0
-    restored._last_power_transition = None
-    restored._load_persistent_events()
+    restored._event_journal = ControlEventJournal(
+        journal_path, history_limit=256, max_bytes=4 * 1024 * 1024
+    )
+    restored._restore_last_power_transition()
 
-    assert restored._event_sequence == event["sequence"]
+    sequence, events = restored._event_journal.snapshot(256)
+    assert sequence == event["sequence"]
     assert restored._last_power_transition["reason"] == event["reason"]
-    assert restored._event_history[-1]["details"]["command_sequence"] == 7
+    assert events[-1]["details"]["command_sequence"] == 7
 
 
 def test_observability_records_causal_event_and_power_state() -> None:

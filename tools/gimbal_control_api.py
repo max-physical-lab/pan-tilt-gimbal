@@ -94,6 +94,7 @@ from gimbalctl.motion_feedback_cycle_capture import capture_motion_feedback_cycl
 from gimbalctl.operator_motion_path import start_operator_t_ref_path  # noqa: E402
 from gimbalctl.release_identity import runtime_release_identity  # noqa: E402
 import gimbal_camera_host  # noqa: E402
+from control_event_journal import ControlEventJournal  # noqa: E402
 
 
 AXES = {
@@ -184,6 +185,7 @@ CONTROL_RUNTIME_ARTIFACT_PATHS = (
     ROOT / "src" / "gimbalctl" / "stationary_capture_preflight_probe.py",
     ROOT / "src" / "gimbalctl" / "auto_return_encoder_capture.py",
     ROOT / "tools" / "position_command_writer.py",
+    ROOT / "tools" / "control_event_journal.py",
     ROOT / "tools" / "gimbal_control_api.py",
     ROOT / "tools" / "encoder_auto_return_capture_routes.py",
     ROOT / "tools" / "phase1_candidate_routes.py",
@@ -302,6 +304,13 @@ EVENT_HISTORY_LIMIT = 256
 EVENT_STATUS_LIMIT = 16
 EVENT_JOURNAL_PATH = ROOT / "var" / "gimbal-events.jsonl"
 EVENT_JOURNAL_MAX_BYTES = 4 * 1024 * 1024
+POWER_TRANSITION_EVENTS = frozenset({
+    "motor_power_on",
+    "motor_power_off",
+    "motor_power_cut",
+    "motor_power_change_failed",
+    "motor_power_cut_failed",
+})
 IMU_OBSERVER_STATUS_PATH = Path("/run/pan-tilt-gimbal-imu-observer/status.json")
 IMU_OBSERVER_STATUS_MAX_BYTES = 32 * 1024
 IMU_OBSERVER_STATUS_STALE_SECONDS = 3.0
@@ -595,16 +604,19 @@ class ApiState:
         self._motor_power_observed_at = time.monotonic()
         self._motor_power_observation_error: str | None = None
         self._event_lock = threading.Lock()
-        self._event_sequence = 0
-        self._event_history: deque[dict[str, Any]] = deque(maxlen=EVENT_HISTORY_LIMIT)
         self._last_power_transition: dict[str, Any] | None = None
-        self._event_journal_path = Path(
+        event_journal_path = Path(
             os.environ.get(
                 "GIMBAL_EVENT_JOURNAL",
                 os.environ.get("Pan-Tilt Gimbal_EVENT_JOURNAL", str(EVENT_JOURNAL_PATH)),
             )
         )
-        self._load_persistent_events()
+        self._event_journal = ControlEventJournal(
+            event_journal_path,
+            history_limit=EVENT_HISTORY_LIMIT,
+            max_bytes=EVENT_JOURNAL_MAX_BYTES,
+        )
+        self._restore_last_power_transition()
         self._status_lock = threading.Lock()
         self._status_wakeup = threading.Event()
         self._status_stop = threading.Event()
@@ -3158,10 +3170,9 @@ class ApiState:
                     **(details or {}),
                     "gpio_read_error": f"{type(exc).__name__}: {exc}",
                 }
-        with self._event_lock:
-            self._event_sequence += 1
+        def build_record(sequence: int) -> dict[str, Any]:
             record: dict[str, Any] = {
-                "sequence": self._event_sequence,
+                "sequence": sequence,
                 "timestamp": datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
                 "monotonic": round(time.monotonic(), 6),
                 "event": event,
@@ -3171,80 +3182,39 @@ class ApiState:
             }
             if gpio is not None:
                 record["gpio17"] = _gpio_payload(gpio)
-            self._event_history.append(record)
+            return record
+
+        with self._event_lock:
+            record = self._event_journal.append(build_record)
             if power_transition:
                 self._last_power_transition = copy.deepcopy(record)
-        self._persist_event(record)
         print(f"[gimbal-event] {json.dumps(record, ensure_ascii=False, sort_keys=True)}", file=sys.stderr, flush=True)
         return record
 
-    def _load_persistent_events(self) -> None:
-        """Restore the post-mortem ring after an API restart."""
-
-        try:
-            raw = self._event_journal_path.read_bytes()
-        except OSError:
-            return
-        if len(raw) > EVENT_JOURNAL_MAX_BYTES:
-            raw = raw[-EVENT_JOURNAL_MAX_BYTES:]
-        for line in raw.splitlines():
-            try:
-                record = json.loads(line.decode("utf-8"))
-            except (UnicodeDecodeError, json.JSONDecodeError):
-                continue
-            if not isinstance(record, dict) or not isinstance(record.get("sequence"), int):
-                continue
-            self._event_history.append(record)
-            self._event_sequence = max(self._event_sequence, record["sequence"])
-            if record.get("event") in {
-                "motor_power_on",
-                "motor_power_off",
-                "motor_power_cut",
-                "motor_power_change_failed",
-                "motor_power_cut_failed",
-            }:
-                self._last_power_transition = copy.deepcopy(record)
-
-    def _persist_event(self, record: dict[str, Any]) -> None:
-        journal_path = getattr(self, "_event_journal_path", None)
-        if journal_path is None:
-            return
-        try:
-            journal_path.parent.mkdir(parents=True, exist_ok=True)
-            with journal_path.open("a", encoding="utf-8") as handle:
-                handle.write(json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n")
-            if journal_path.stat().st_size <= EVENT_JOURNAL_MAX_BYTES:
-                return
-            records = journal_path.read_text(encoding="utf-8").splitlines()
-            keep = records[-EVENT_HISTORY_LIMIT:]
-            temporary = journal_path.with_suffix(".jsonl.tmp")
-            temporary.write_text("\n".join(keep) + "\n", encoding="utf-8")
-            temporary.replace(journal_path)
-        except OSError as exc:
-            # Event persistence must never break motion control. The systemd
-            # journal and stderr still receive the record below.
-            print(
-                f"[gimbal-event] persistent journal unavailable: {type(exc).__name__}: {exc}",
-                file=sys.stderr,
-                flush=True,
-            )
+    def _restore_last_power_transition(self) -> None:
+        """Restore API-level power-transition semantics from bounded history."""
+        self._last_power_transition = None
+        for event in self._event_journal.history:
+            if event.get("event") in POWER_TRANSITION_EVENTS:
+                self._last_power_transition = copy.deepcopy(event)
 
     def observability_snapshot(self) -> dict[str, Any]:
         with self._event_lock:
+            sequence, events = self._event_journal.snapshot(EVENT_STATUS_LIMIT)
             return {
-                "event_sequence": self._event_sequence,
+                "event_sequence": sequence,
                 "last_power_transition": copy.deepcopy(self._last_power_transition),
-                "recent_events": copy.deepcopy(list(self._event_history)[-EVENT_STATUS_LIMIT:]),
+                "recent_events": events,
                 "journal": "systemd journal + persistent JSONL + in-memory ring buffer",
-                "journal_path": str(getattr(self, "_event_journal_path", "unconfigured")),
+                "journal_path": str(self._event_journal.path or "unconfigured"),
             }
 
     def events_snapshot(self, limit: int = EVENT_STATUS_LIMIT) -> dict[str, Any]:
-        safe_limit = max(1, min(EVENT_HISTORY_LIMIT, int(limit)))
         with self._event_lock:
+            sequence, events = self._event_journal.snapshot(limit)
             return {
-                "event_sequence": self._event_sequence,
-                "events": copy.deepcopy(list(self._event_history)[-safe_limit:]),
+                "event_sequence": sequence,
+                "events": events,
             }
 
     def _mark_can_success(self) -> None:

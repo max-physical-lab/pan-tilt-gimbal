@@ -384,6 +384,7 @@ def test_control_runtime_artifact_closure_covers_api_imports_and_runtime_identit
     assert _control_api_identity_paths() == release.CONTROL_RUNTIME_ARTIFACTS
     assert set(_control_api_identity_paths()) == set(package_artifacts) | {
         "tools/position_command_writer.py",
+        "tools/control_event_journal.py",
         "tools/gimbal_control_api.py",
         "tools/gimbal_camera_host.py",
         "tools/encoder_auto_return_capture_routes.py",
@@ -1087,6 +1088,7 @@ def make_control_runtime_git(*, dirty: set[str] | None = None) -> tuple[FakeGit,
         "src/gimbalctl/position_feedback.py",
         "src/gimbalctl/position_coordinates.py",
         "src/gimbalctl/motion_snapshot.py",
+        "tools/control_event_journal.py",
         "tools/gimbal_control_api.py",
         release.CONTROL_RUNTIME_DEPLOYER,
         release.CONTROL_RUNTIME_ENGINE,
@@ -1392,6 +1394,7 @@ def test_control_runtime_manifest_pins_exact_monolithic_artifacts_and_service(
         "src/gimbalctl/motion_snapshot.py",
         "src/gimbalctl/operator_motion_path.py",
         "src/gimbalctl/pointing_geometry.py",
+        "tools/control_event_journal.py",
         "tools/gimbal_control_api.py",
     }
 
