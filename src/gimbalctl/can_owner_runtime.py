@@ -11,9 +11,14 @@ from typing import Any
 
 from .can_rx_dispatcher import CanRxDispatcher
 from .encoder_feedback import EncoderFeedback, PollTicket
-from .gimbal_can import EncoderReading, GimbalCanError, SlcanBus
+from .gimbal_can import (
+    SYSTEM_MONOTONIC_CLOCK,
+    EncoderReading,
+    GimbalCanError,
+    MonotonicClock,
+    SlcanBus,
+)
 from .can_tx_scheduler import CanTxScheduler, PositionSetpoint, PositionWriteReceipt
-from .monotonic_clock import MonotonicClock, SYSTEM_MONOTONIC_CLOCK
 
 DEFAULT_ENCODER_POLL_INTERVAL_SECONDS = 0.02
 MOTION_TICK_POLL_BUDGET_FRACTION = 0.10

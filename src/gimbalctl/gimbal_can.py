@@ -27,13 +27,36 @@ import termios
 import time
 from dataclasses import dataclass
 from enum import Enum
-from typing import Iterable
+from typing import Iterable, Protocol
 
 
 DEFAULT_SERIAL_BAUD = 460800
 DEFAULT_CAN_BITRATE = 500_000
 DEFAULT_ENCODER_COUNTS_PER_REVOLUTION = 0x4000
 DEFAULT_CAN_CHANNEL = "/dev/serial/by-id/usb-Openlight_Labs_CANable2_b158aa7_github.com_normaldotcom_canable2.git_2064337C3630-if00"
+
+
+class MonotonicClock(Protocol):
+    """Clock interface for deadline-based CAN operations and deterministic tests."""
+
+    def monotonic(self) -> float: ...
+
+    def monotonic_ns(self) -> int: ...
+
+
+class SystemMonotonicClock:
+    """Production implementation backed by Python's system monotonic clocks."""
+
+    @staticmethod
+    def monotonic() -> float:
+        return time.monotonic()
+
+    @staticmethod
+    def monotonic_ns() -> int:
+        return time.monotonic_ns()
+
+
+SYSTEM_MONOTONIC_CLOCK = SystemMonotonicClock()
 
 CAN_BITRATE_COMMANDS = {
     125_000: "S4",

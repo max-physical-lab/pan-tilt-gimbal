@@ -13,8 +13,7 @@ import math
 import threading
 
 from .encoder_feedback import EncoderFeedback, PollTicket
-from .gimbal_can import SlcanBus
-from .monotonic_clock import MonotonicClock, SYSTEM_MONOTONIC_CLOCK
+from .gimbal_can import MonotonicClock, SlcanBus, SYSTEM_MONOTONIC_CLOCK
 
 
 @dataclass(frozen=True)

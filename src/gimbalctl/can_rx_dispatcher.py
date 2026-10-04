@@ -16,14 +16,15 @@ from .gimbal_can import (
     CanTimeout,
     EncoderReading,
     GimbalCanError,
+    MonotonicClock,
     SlcanBus,
+    SYSTEM_MONOTONIC_CLOCK,
     SpeedReading,
     decode_encoder,
     decode_speed,
     mks_command,
     validate_mks_reply,
 )
-from .monotonic_clock import MonotonicClock, SYSTEM_MONOTONIC_CLOCK
 
 
 FrameSubscriber = Callable[[CanFrame, float], None]
