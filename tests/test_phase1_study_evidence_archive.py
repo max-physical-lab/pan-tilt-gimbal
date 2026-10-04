@@ -267,6 +267,33 @@ def test_candidate_failure_seals_and_replays_buffered_partial_window(monkeypatch
         _can_owner = _Owner()
         motion_runtime = _Runtime()
 
+    class _CandidateControl:
+        def owner_is_current(self, owner_instance_id):
+            return owner_instance_id == _State._can_owner.instance_id
+
+        def encoder_feedback_source(self, owner_instance_id):
+            if not self.owner_is_current(owner_instance_id):
+                return None
+            return _State._can_owner.encoder_feedback
+
+        def encoder_samples_since_sequences(self, owner_instance_id, cursors):
+            source = self.encoder_feedback_source(owner_instance_id)
+            if source is None:
+                raise RuntimeError("owner changed")
+            return source.samples_since_sequences(cursors)
+
+        def f5_trace(self, axis, **kwargs):
+            return _State.motion_runtime.trace_snapshot(axis, **kwargs)
+
+        def encoder_trace(self, axis, **kwargs):
+            return _State.motion_runtime.encoder_trace_snapshot(axis, **kwargs)
+
+        def speed_trace(self, axis, **kwargs):
+            return _State.motion_runtime.speed_trace_snapshot(axis, **kwargs)
+
+        def feedback_cycles(self, axis, **kwargs):
+            return _State.motion_runtime.feedback_cycle_snapshot(axis, **kwargs)
+
     class _CaptureResult:
         complete = False
         incomplete_reasons = ("synthetic encoder gap",)
@@ -301,11 +328,11 @@ def test_candidate_failure_seals_and_replays_buffered_partial_window(monkeypatch
 
     monkeypatch.setattr(phase1_candidate_evidence, "build_phase1_evidence_window", lambda *_args, **_kwargs: _complete_build())
     evidence = Phase1CandidateEvidence(
-        _State(),
+        _CandidateControl(),
         type("Request", (), {"axis": 1, "update_rate_hz": 100, "target_degrees": 10.0})(),
         session_id="candidate-partial",
         archive_root=Path("/tmp"),
-        owner=_Owner(),
+        owner_instance_id="owner-1",
         encoder_source="poll",
         encoder_sources_by_axis={1: "poll", 2: "auto_return"},
     )

@@ -6,8 +6,9 @@ from dataclasses import asdict
 from pathlib import Path
 import threading
 import time
-from typing import Any
+from collections.abc import Mapping
 
+from gimbalctl.phase1_candidate_control import CandidateOwnerBinding, Phase1CandidateControlPort
 from gimbalctl.phase1_candidate_session import Phase1CandidateRequest
 
 from phase1_candidate_cleanup import Phase1CandidateCleanup
@@ -18,15 +19,21 @@ from phase1_candidate_feedback import Phase1CandidateFeedback
 class Phase1CandidateOperation:
     """Own preflight, motion stop/settle, evidence and torque-release cleanup."""
 
-    def __init__(self, state: Any, session_id: str, request: Phase1CandidateRequest, archive_root: Path) -> None:
-        self.state = state
+    def __init__(
+        self,
+        control: Phase1CandidateControlPort,
+        session_id: str,
+        request: Phase1CandidateRequest,
+        archive_root: Path,
+    ) -> None:
+        self.control = control
         self.session_id = session_id
         self.request = request
         self.archive_root = Path(archive_root)
         self.axis = request.axis
-        self.feedback = Phase1CandidateFeedback(state, self.axis)
-        self.cleanup = Phase1CandidateCleanup(state, session_id)
-        self.owner: Any | None = None
+        self.feedback = Phase1CandidateFeedback(control, self.axis)
+        self.cleanup = Phase1CandidateCleanup(control, session_id)
+        self.owner: CandidateOwnerBinding | None = None
         self.evidence: Phase1CandidateEvidence | None = None
         self._lock = threading.RLock()
         self._motion_started = False
@@ -43,8 +50,8 @@ class Phase1CandidateOperation:
         self._reference_generation: int | None = None
         self.encoder_source = ""
         self.encoder_sources_by_axis: dict[int, str] = {}
-        self.reference_snapshots: dict[int, dict[str, Any]] = {}
-        self._path_diagnostics: dict[str, Any] | None = None
+        self.reference_snapshots: dict[int, dict[str, object]] = {}
+        self._path_diagnostics: dict[str, object] | None = None
         self.session_metadata: dict[str, object] = {}
 
     def run(self, cancelled: threading.Event) -> dict[str, object]:
@@ -165,13 +172,13 @@ class Phase1CandidateOperation:
             if not self._motion_started:
                 self._accept_cancel_request()
                 return "cancelled_before_motion"
-            if not self.state.motion_runtime.has_active_motion():
+            if not self.control.has_active_motion():
                 self._accept_cancel_request()
                 return "motion_already_settled"
             if self._stop_accepted:
                 self._accept_cancel_request()
                 return "stop_accepted"
-            response = self.state.stop_planned_position(self.axis)
+            response = self.control.request_stop(self.axis)
             if response.get("status") != "stopping":
                 raise RuntimeError(f"planned stop was not accepted: {response}")
             self._stop_accepted = True
@@ -184,40 +191,14 @@ class Phase1CandidateOperation:
             self._cancelled_event.set()
 
     def _pin_owner(self) -> None:
-        state = self.state
-        with state._motor_command_gate, state._experiment_lock:
-            if state._experiment_session_id != self.session_id:
-                raise RuntimeError("candidate lost its atomically acquired experiment lease")
-            if getattr(state, "_stationary_encoder_capture_reserved", False):
-                raise RuntimeError("stationary encoder capture already owns CAN polling")
-            owner = getattr(state, "_can_owner", None)
-            if owner is None or not owner.running:
-                raise RuntimeError("the existing monolithic CAN owner is not running")
-            if not state.motor_power.read().logical_on:
-                raise RuntimeError("motor power GPIO17 must already be on")
-            if state.motion_runtime.has_active_motion() or state._active_speed_nodes():
-                raise RuntimeError("motion or speed lease is already active")
-            if any(state.motion_runtime.has_reference(node_id) for node_id in (1, 2)):
-                raise RuntimeError("both axes must be in speed mode before acquiring fresh references")
-            with state._speed_generation_lock:
-                enabled = dict(state._can_enabled_cache)
-            if any(enabled.get(node_id) is not True for node_id in (1, 2)):
-                raise RuntimeError("both CAN drives must already be confirmed enabled")
-            feedback_axes = owner.encoder_feedback.metrics().axes
-            encoder_sources: dict[int, str] = {}
-            for axis in (1, 2):
-                feedback_metrics = feedback_axes[axis]
-                if feedback_metrics.auto_return_uncertain or feedback_metrics.auto_return_state not in {"disabled", "enabled"}:
-                    raise RuntimeError(f"axis {axis} encoder source is not authoritatively configured")
-                encoder_sources[axis] = "auto_return" if feedback_metrics.auto_return_state == "enabled" else "poll"
-            self.owner = owner
-            self.encoder_sources_by_axis = encoder_sources
-            self.encoder_source = encoder_sources[self.axis]
+        self.owner = self.control.pin_owner(self.session_id)
+        self.encoder_sources_by_axis = dict(self.owner.encoder_sources_by_axis)
+        self.encoder_source = self.encoder_sources_by_axis[self.axis]
 
     def _capture_references(self) -> None:
         for node_id in (1, 2):
             bounds = (-60.0, 60.0) if node_id == 1 else (None, None)
-            result = self.state.capture_position_reference(
+            result = self.control.capture_position_reference(
                 node_id,
                 minimum_angle_deg=bounds[0],
                 maximum_angle_deg=bounds[1],
@@ -227,13 +208,13 @@ class Phase1CandidateOperation:
                 self._update_run_metadata()
             if not isinstance(result, dict) or result.get("status") != "ok":
                 raise RuntimeError(f"fresh axis {node_id} reference failed: {result}")
-        configuration = self.state.motion_runtime.snapshot()
-        self.session_metadata["motion_configuration_before_path"] = configuration
+        configuration = self.control.motion_snapshot()
+        self.session_metadata["motion_configuration_before_path"] = dict(configuration)
         if self.evidence is not None:
             self.evidence.update_session_metadata(self.session_metadata)
 
     def _update_run_metadata(self) -> None:
-        identity = getattr(self.state, "runtime_identity", None)
+        identity = self.control.runtime_identity()
         self.session_metadata.update(
             {
                 "candidate_request": asdict(self.request),
@@ -241,12 +222,12 @@ class Phase1CandidateOperation:
                 "requested_t_ref_seconds": float(self.request.t_ref_seconds),
                 "requested_update_rate_hz": int(self.request.update_rate_hz),
                 "axis_encoder_sources": {str(axis): source for axis, source in self.encoder_sources_by_axis.items()},
-                "owner_instance_id": getattr(self.owner, "instance_id", None),
+                "owner_instance_id": None if self.owner is None else self.owner.instance_id,
                 "fresh_position_references": {
                     str(axis): dict(snapshot)
                     for axis, snapshot in self.reference_snapshots.items()
                 },
-                "runtime_identity": dict(identity) if isinstance(identity, dict) else None,
+                "runtime_identity": dict(identity) if identity is not None else None,
             }
         )
         if self.evidence is not None:
@@ -257,11 +238,11 @@ class Phase1CandidateOperation:
             raise RuntimeError("CAN owner was not pinned")
         self._update_run_metadata()
         evidence = Phase1CandidateEvidence(
-            self.state,
+            self.control,
             self.request,
             session_id=self.session_id,
             archive_root=self.archive_root,
-            owner=self.owner,
+            owner_instance_id=self.owner.instance_id,
             encoder_source=self.encoder_source,
             encoder_sources_by_axis=self.encoder_sources_by_axis,
             session_metadata=self.session_metadata,
@@ -271,63 +252,58 @@ class Phase1CandidateOperation:
         self._check_owner()
 
     def _start_motion(self, cancelled: threading.Event) -> None:
-        state = self.state
         with self._lock:
             if cancelled.is_set() or self._cancel_intent:
                 raise RuntimeError("candidate cancelled before motion admission")
-            with state._motor_command_gate:
-                if cancelled.is_set() or self._cancel_intent:
-                    raise RuntimeError("candidate cancelled before motion admission")
-                if state._experiment_session_id != self.session_id:
-                    raise RuntimeError("candidate lease changed before motion start")
-                if getattr(state, "_can_owner", None) is not self.owner:
-                    raise RuntimeError("CAN owner changed before motion start")
-                with state._position_setpoint_gate:
-                    state.motion_runtime.set_update_rate(self.request.update_rate_hz)
-                self._motion_start = time.monotonic()
-                target = {1: 0.0, 2: 0.0}
-                target[self.axis] = float(self.request.target_degrees)
-                self._motion_admission_pending = True
-                try:
-                    result = state.set_planned_t_ref_path(
-                        [target],
-                        t_ref_seconds=float(self.request.t_ref_seconds),
-                        update_rate_hz=self.request.update_rate_hz,
-                        experiment_session_id=self.session_id,
-                    )
-                except Exception:
+            if cancelled.is_set() or self._cancel_intent:
+                raise RuntimeError("candidate cancelled before motion admission")
+            if self.owner is None:
+                raise RuntimeError("CAN owner is not pinned")
+            self._motion_start = time.monotonic()
+            target = {1: 0.0, 2: 0.0}
+            target[self.axis] = float(self.request.target_degrees)
+            self._motion_admission_pending = True
+            try:
+                result = self.control.start_path(
+                    self.session_id,
+                    self.owner.instance_id,
+                    [target],
+                    t_ref_seconds=float(self.request.t_ref_seconds),
+                    update_rate_hz=self.request.update_rate_hz,
+                )
+            except Exception:
+                self._reconcile_motion_admission()
+                raise
+            status = result.get("status")
+            raw_path = result.get("path")
+            path = raw_path if isinstance(raw_path, Mapping) else None
+            if status == "accepted":
+                # Admission is the linearization point. Mark the path active
+                # before parsing evidence so cleanup can always stop it.
+                self._motion_started = True
+                self._motion_admission_pending = False
+                self._path_id = path.get("path_id") if path else None
+                if not self._path_id:
                     self._reconcile_motion_admission()
-                    raise
-                status = result.get("status") if isinstance(result, dict) else None
-                path = result.get("path") if isinstance(result, dict) else None
-                if status == "accepted":
-                    # API admission is the linearization point. Keep the
-                    # operation marked active before any path/evidence parsing
-                    # can fail, so cleanup can always stop it.
-                    self._motion_started = True
-                    self._motion_admission_pending = False
-                    self._path_id = path.get("path_id") if isinstance(path, dict) else None
-                    if not self._path_id:
-                        self._reconcile_motion_admission()
-                    if not self._path_id:
-                        raise RuntimeError("planner accepted motion without a verifiable path identity")
-                    self._path_diagnostics = dict(path) if isinstance(path, dict) else None
-                    self.session_metadata["accepted_path"] = dict(path) if isinstance(path, dict) else None
-                    self.session_metadata["path_definition_relative_degrees"] = {
-                        "pan": float(target[1]),
-                        "tilt": float(target[2]),
-                    }
-                    self.session_metadata["derived_planned_duration_seconds"] = (
-                        path.get("duration_seconds") if isinstance(path, dict) else None
-                    )
-                    if self.evidence is not None:
-                        self.evidence.update_session_metadata(self.session_metadata)
-                elif status == "already_at_target":
-                    self._motion_admission_pending = False
-                    raise RuntimeError("fresh reference produced no movement")
-                else:
-                    self._reconcile_motion_admission()
-                    raise RuntimeError(f"planner did not confirm path admission: {result}")
+                if not self._path_id:
+                    raise RuntimeError("planner accepted motion without a verifiable path identity")
+                self._path_diagnostics = dict(path) if path else None
+                self.session_metadata["accepted_path"] = dict(path) if path else None
+                self.session_metadata["path_definition_relative_degrees"] = {
+                    "pan": float(target[1]),
+                    "tilt": float(target[2]),
+                }
+                self.session_metadata["derived_planned_duration_seconds"] = (
+                    path.get("duration_seconds") if path else None
+                )
+                if self.evidence is not None:
+                    self.evidence.update_session_metadata(self.session_metadata)
+            elif status == "already_at_target":
+                self._motion_admission_pending = False
+                raise RuntimeError("fresh reference produced no movement")
+            else:
+                self._reconcile_motion_admission()
+                raise RuntimeError(f"planner did not confirm path admission: {result}")
         if not self._path_id:
             self._path_id = self._wait_for_path_id()
         assert self.evidence is not None and self.evidence.cursors is not None
@@ -336,19 +312,19 @@ class Phase1CandidateOperation:
     def _wait_for_f5_generation(self, cancelled: threading.Event) -> int:
         assert self.evidence is not None
         return self.feedback.wait_for_f5_generation(
-            owner=self.owner,
+            owner_instance_id=self.owner.instance_id if self.owner is not None else "",
             evidence=self.evidence,
             path_id=self._path_id,
             cancelled=cancelled,
         )
 
     def _wait_for_path_id(self) -> str:
-        return self.feedback.wait_for_path_id(self.owner)
+        return self.feedback.wait_for_path_id(self.owner.instance_id if self.owner is not None else "")
 
     def _wait_motion(self, cancelled: threading.Event) -> str | None:
         assert self.evidence is not None
         return self.feedback.wait_motion(
-            owner=self.owner,
+            owner_instance_id=self.owner.instance_id if self.owner is not None else "",
             path_id=self._path_id,
             evidence=self.evidence,
             cancelled=cancelled,
@@ -359,12 +335,15 @@ class Phase1CandidateOperation:
         )
 
     def _wait_until_settled(self, *, deadline: float) -> None:
-        self.feedback.wait_until_settled(owner=self.owner, deadline=deadline)
+        self.feedback.wait_until_settled(
+            owner_instance_id=self.owner.instance_id if self.owner is not None else "",
+            deadline=deadline,
+        )
 
     def _wait_for_settle_cycles(self, cancelled: threading.Event) -> None:
         assert self.evidence is not None
         self.feedback.wait_for_settle_cycles(
-            owner=self.owner,
+            owner_instance_id=self.owner.instance_id if self.owner is not None else "",
             evidence=self.evidence,
             cancelled=cancelled,
         )
@@ -376,22 +355,23 @@ class Phase1CandidateOperation:
         return self.feedback.settle_time_bounds(self.evidence)
 
     def _check_owner(self) -> None:
-        self.feedback.check_owner(self.owner)
+        self.feedback.check_owner(self.owner.instance_id if self.owner is not None else "")
 
     def _cancellation_requested(self) -> bool:
         with self._lock:
             return self._cancel_intent
 
     def _reconcile_motion_admission(self) -> None:
-        snapshot = self.state.motion_runtime.snapshot()
-        path = snapshot.get("coordinated_path") if isinstance(snapshot, dict) else None
-        path_id = path.get("path_id") if isinstance(path, dict) else None
+        snapshot = self.control.motion_snapshot()
+        raw_path = snapshot.get("coordinated_path")
+        path = raw_path if isinstance(raw_path, Mapping) else None
+        path_id = path.get("path_id") if path else None
         if path_id:
             self._path_id = str(path_id)
-        axes = snapshot.get("axes") if isinstance(snapshot, dict) else None
-        axis = axes.get(str(self.axis)) if isinstance(axes, dict) else None
-        axis_state = axis.get("state") if isinstance(axis, dict) else None
-        if self.state.motion_runtime.has_active_motion() or axis_state in {
+        axes = snapshot.get("axes")
+        axis_snapshot = axes.get(str(self.axis)) if isinstance(axes, Mapping) else None
+        axis_state = axis_snapshot.get("state") if isinstance(axis_snapshot, Mapping) else None
+        if self.control.has_active_motion() or axis_state in {
             "moving", "stopping", "settling", "fault"
         }:
             self._motion_started = True
@@ -407,11 +387,11 @@ class Phase1CandidateOperation:
                     failure = f"motion_admission_reconciliation_failed: {type(error).__name__}: {error}"
                 if self._motion_admission_pending:
                     failure = failure or "motion_admission_remains_unconfirmed"
-            if self._motion_started and not self.state.motion_runtime.has_active_motion():
-                settled_state = self.state.motion_runtime.state_for_axis(self.axis)
+            if self._motion_started and not self.control.has_active_motion():
+                settled_state = self.control.axis_state(self.axis)
                 if settled_state not in {"settled", "ready"}:
                     failure = failure or f"motion_terminal_state_unconfirmed: {settled_state}"
-            if self._motion_started and self.state.motion_runtime.has_active_motion():
+            if self._motion_started and self.control.has_active_motion():
                 try:
                     self.cancel()
                 except Exception as error:

@@ -8,7 +8,12 @@ from typing import Any, Mapping
 
 from gimbalctl.phase1_study_archive import ClockAnchor
 from gimbalctl.phase1_study_evidence_session import Phase1StudyEvidenceFinalization, Phase1StudyEvidenceSession
-from gimbalctl.phase1_study_evidence_window import build_phase1_evidence_window
+from gimbalctl.phase1_study_evidence_window import (
+    Phase1EvidenceWindowBuild,
+    build_phase1_evidence_window,
+)
+from gimbalctl.phase1_candidate_control import Phase1CandidateControlPort
+from gimbalctl.phase1_candidate_session import Phase1CandidateRequest
 from phase1_candidate_window import CandidateEvidenceWindowAssembler
 from phase1_candidate_capture import CandidateRingCapture, CandidateRingCursors
 
@@ -18,33 +23,31 @@ class Phase1CandidateEvidence:
 
     def __init__(
         self,
-        state: Any,
-        request: Any,
+        control: Phase1CandidateControlPort,
+        request: Phase1CandidateRequest,
         *,
         session_id: str,
         archive_root: Path,
-        owner: Any,
+        owner_instance_id: str,
         encoder_source: str,
         encoder_sources_by_axis: Mapping[int, str],
         session_metadata: Mapping[str, object] | None = None,
     ) -> None:
-        self.state = state
+        self.control = control
         self.request = request
         self.session_id = session_id
-        self.owner = owner
         self.axis = int(request.axis)
         self.anchor = ClockAnchor.capture()
         self.anchor_id = f"{session_id}/monotonic-anchor"
         self.expected_encoder_source = encoder_source
         self.expected_encoder_sources = dict(encoder_sources_by_axis)
         self.session_metadata: dict[str, object] = dict(session_metadata or {})
-        self.capture = CandidateRingCapture(state, owner, self.axis)
+        self.capture = CandidateRingCapture(control, owner_instance_id, self.axis)
         self.window_assembler = CandidateEvidenceWindowAssembler(
-            state=state,
+            control=control,
             request=request,
-            owner=owner,
             axis=self.axis,
-            owner_id=owner.instance_id,
+            owner_id=owner_instance_id,
             anchor_id=self.anchor_id,
             expected_encoder_source=encoder_source,
             capture=self.capture,
@@ -52,15 +55,11 @@ class Phase1CandidateEvidence:
         self.session = Phase1StudyEvidenceSession(
             session_directory=archive_root / "phase1-candidates",
             session_id=session_id,
-            current_feedback=lambda: (
-                None
-                if getattr(state, "_can_owner", None) is None
-                else state._can_owner.encoder_feedback
-            ),
+            current_feedback=lambda: control.encoder_feedback_source(owner_instance_id),
             expected_encoder_source=self.expected_encoder_sources,
             clock_anchor=self.anchor,
         )
-        self.owner_id = owner.instance_id
+        self.owner_id = owner_instance_id
         self.start_sequences: dict[int, int] = {}
 
     @property
@@ -84,7 +83,7 @@ class Phase1CandidateEvidence:
 
     def assert_healthy(self) -> None:
         self.session.assert_healthy()
-        if getattr(self.state, "_can_owner", None) is not self.owner:
+        if not self.control.owner_is_current(self.owner_id):
             raise RuntimeError("CAN owner instance changed during candidate capture")
         if self.cursors is None:
             raise RuntimeError("candidate evidence capture has no ring cursors")
@@ -234,7 +233,7 @@ class Phase1CandidateEvidence:
         runtime_settled: bool,
         start_sequences: Mapping[int, int],
         window_suffix: str,
-    ) -> Any:
+    ) -> Phase1EvidenceWindowBuild:
         return self.window_assembler.build_and_append(
             append=self.session.append_evidence_window,
             session_id=self.session_id,
@@ -248,7 +247,11 @@ class Phase1CandidateEvidence:
             window_suffix=window_suffix,
         )
 
-    def _result(self, build: Any, finalization: Phase1StudyEvidenceFinalization) -> dict[str, object]:
+    def _result(
+        self,
+        build: Phase1EvidenceWindowBuild,
+        finalization: Phase1StudyEvidenceFinalization,
+    ) -> dict[str, object]:
         return {
             "status": "complete" if finalization.sealed and finalization.complete else "failed",
             "session_outcome": "phase1_single_candidate_completed",

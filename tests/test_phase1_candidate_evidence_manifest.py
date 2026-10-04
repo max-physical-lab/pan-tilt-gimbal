@@ -42,7 +42,7 @@ def _evidence(monkeypatch, tmp_path, metadata):
         request,
         session_id="candidate-metadata-test",
         archive_root=tmp_path,
-        owner=SimpleNamespace(instance_id="owner-test"),
+        owner_instance_id="owner-test",
         encoder_source="poll",
         encoder_sources_by_axis={1: "poll", 2: "auto_return"},
         session_metadata=metadata,

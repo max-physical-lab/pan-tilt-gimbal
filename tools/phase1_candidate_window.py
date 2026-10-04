@@ -15,6 +15,7 @@ from gimbalctl.phase1_study_evidence_window import (
     build_phase1_evidence_window,
 )
 from gimbalctl.phase1_study_motion_acceptance import MotionAxis
+from gimbalctl.phase1_candidate_control import Phase1CandidateControlPort
 from phase1_candidate_capture import CandidateRingCapture
 
 
@@ -24,18 +25,16 @@ class CandidateEvidenceWindowAssembler:
     def __init__(
         self,
         *,
-        state: Any,
+        control: Phase1CandidateControlPort,
         request: Any,
-        owner: Any,
         axis: int,
         owner_id: str,
         anchor_id: str,
         expected_encoder_source: str,
         capture: CandidateRingCapture,
     ) -> None:
-        self.state = state
+        self.control = control
         self.request = request
-        self.owner = owner
         self.axis = axis
         self.motion_axis = MotionAxis.PAN if axis == 1 else MotionAxis.TILT
         self.owner_id = owner_id
@@ -59,8 +58,8 @@ class CandidateEvidenceWindowAssembler:
     ) -> Any:
         provenance = TraceProvenance(
             owner_start_instance_id=self.owner_id,
-            owner_end_instance_id=getattr(getattr(self.state, "_can_owner", None), "instance_id", None),
-            owner_pinned_for_window=getattr(self.state, "_can_owner", None) is self.owner,
+            owner_end_instance_id=(self.owner_id if self.control.owner_is_current(self.owner_id) else None),
+            owner_pinned_for_window=self.control.owner_is_current(self.owner_id),
             monotonic_clock_anchor_id=self.anchor_id,
             path_id=path_id,
             reference_generation=reference_generation,
@@ -92,7 +91,7 @@ class CandidateEvidenceWindowAssembler:
 
     def _f5_snapshot(self, provenance: TraceProvenance) -> F5TraceSnapshot:
         cursors = self._cursors()
-        current_dropped = int(self.state.motion_runtime.trace_snapshot(self.axis)["dropped_samples"])
+        current_dropped = int(self.control.f5_trace(self.axis)["dropped_samples"])
         rows = self.capture.f5_rows
         return F5TraceSnapshot(
             axis=self.motion_axis,
@@ -109,7 +108,7 @@ class CandidateEvidenceWindowAssembler:
         provenance: TraceProvenance,
         start_sequences: Mapping[int, int],
     ) -> RawEncoderSnapshot:
-        windows = self.owner.encoder_feedback.samples_since_sequences(dict(start_sequences))
+        windows = self.control.encoder_samples_since_sequences(self.owner_id, start_sequences)
         sample_window = next(window for window in windows if window.axis == self.axis)
         metadata: dict[int, EncoderSampleMetadata] = {}
         for row in self.capture.encoder_trace_rows:
@@ -137,7 +136,7 @@ class CandidateEvidenceWindowAssembler:
 
     def _settle_snapshot(self, provenance: TraceProvenance) -> SettleCycleSnapshot:
         cursors = self._cursors()
-        current_dropped = int(self.state.motion_runtime.feedback_cycle_snapshot(self.axis)["dropped_cycles"])
+        current_dropped = int(self.control.feedback_cycles(self.axis)["dropped_cycles"])
         cycles = self.capture.cycles
         encoder_rows = self.capture.encoder_trace_rows
         return SettleCycleSnapshot(

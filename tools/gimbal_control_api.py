@@ -56,6 +56,7 @@ from gimbalctl.auto_return_encoder_capture import AutoReturnEncoderCaptureServic
 import encoder_auto_return_capture_routes  # noqa: E402
 import encoder_poll_capture_routes  # noqa: E402
 import phase1_candidate_routes  # noqa: E402
+from phase1_candidate_api_adapter import Phase1CandidateApiAdapter  # noqa: E402
 from phase1_candidate_service import Phase1CandidateService  # noqa: E402
 from gimbalctl.axis_calibration import (  # noqa: E402
     PAN_GEAR_REDUCTION_RATIO,
@@ -159,12 +160,14 @@ CONTROL_RUNTIME_ARTIFACT_PATHS = (
     ROOT / "src" / "gimbalctl" / "phase1_study_motion_acceptance.py",
     ROOT / "src" / "gimbalctl" / "phase1_study_rate_qualification.py",
     ROOT / "src" / "gimbalctl" / "phase1_candidate_session.py",
+    ROOT / "src" / "gimbalctl" / "phase1_candidate_control.py",
     ROOT / "src" / "gimbalctl" / "stationary_encoder_capture.py",
     ROOT / "src" / "gimbalctl" / "stationary_capture_preflight_evidence.py",
     ROOT / "src" / "gimbalctl" / "auto_return_encoder_capture.py",
     ROOT / "tools" / "encoder_poll_capture_routes.py",
     ROOT / "tools" / "encoder_auto_return_capture_routes.py",
     ROOT / "tools" / "phase1_candidate_routes.py",
+    ROOT / "tools" / "phase1_candidate_api_adapter.py",
     ROOT / "tools" / "phase1_candidate_service.py",
     ROOT / "tools" / "phase1_candidate_operation.py",
     ROOT / "tools" / "phase1_candidate_feedback.py",
@@ -659,7 +662,7 @@ class ApiState:
             runtime_identity=lambda: copy.deepcopy(getattr(self, "runtime_identity", None)),
         )
         self.phase1_candidate_service = Phase1CandidateService(
-            self,
+            Phase1CandidateApiAdapter(self),
             archive_root=EXPERIMENT_DATA_ROOT,
         )
         self._status_payload = self._initial_status()

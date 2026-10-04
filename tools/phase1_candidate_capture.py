@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from typing import Any, Mapping
 
 from gimbalctl.motion_feedback_cycle import MotionFeedbackCycle, MotionReadbackCycleStatus
+from gimbalctl.phase1_candidate_control import Phase1CandidateControlPort
 
 
 @dataclass(frozen=True, slots=True)
@@ -24,9 +25,9 @@ class CandidateRingCursors:
 class CandidateRingCapture:
     """Copy owner/runtime rings before overwrite and retain gap evidence."""
 
-    def __init__(self, state: Any, owner: Any, axis: int) -> None:
-        self.state = state
-        self.owner = owner
+    def __init__(self, control: Phase1CandidateControlPort, owner_instance_id: str, axis: int) -> None:
+        self.control = control
+        self.owner_instance_id = owner_instance_id
         self.axis = axis
         self.cursors: CandidateRingCursors | None = None
         self.f5_after = 0
@@ -40,12 +41,12 @@ class CandidateRingCapture:
         self.gap: str | None = None
 
     def start(self, start_sequences: Mapping[int, int]) -> CandidateRingCursors:
-        rows = self.owner.encoder_feedback.samples_since_sequences(dict(start_sequences))
+        rows = self.control.encoder_samples_since_sequences(self.owner_instance_id, start_sequences)
         axis_window = next(window for window in rows if window.axis == self.axis)
-        f5 = self.state.motion_runtime.trace_snapshot(self.axis)
-        encoder = self.state.motion_runtime.encoder_trace_snapshot(self.axis)
-        speed = self.state.motion_runtime.speed_trace_snapshot(self.axis)
-        cycles = self.state.motion_runtime.feedback_cycle_snapshot(self.axis)
+        f5 = self.control.f5_trace(self.axis)
+        encoder = self.control.encoder_trace(self.axis)
+        speed = self.control.speed_trace(self.axis)
+        cycles = self.control.feedback_cycles(self.axis)
         self.cursors = CandidateRingCursors(
             f5_sequence=int(f5["latest_sequence"]),
             f5_dropped=int(f5["dropped_samples"]),
@@ -70,10 +71,10 @@ class CandidateRingCapture:
         if self.gap is not None:
             raise RuntimeError(self.gap)
         current = (
-            self.state.motion_runtime.trace_snapshot(self.axis),
-            self.state.motion_runtime.feedback_cycle_snapshot(self.axis),
-            self.state.motion_runtime.encoder_trace_snapshot(self.axis),
-            self.state.motion_runtime.speed_trace_snapshot(self.axis),
+            self.control.f5_trace(self.axis),
+            self.control.feedback_cycles(self.axis),
+            self.control.encoder_trace(self.axis),
+            self.control.speed_trace(self.axis),
         )
         dropped = (
             ("F5", current[0]["dropped_samples"], self.cursors.f5_dropped),
@@ -88,15 +89,14 @@ class CandidateRingCapture:
     def drain(self) -> None:
         if self.cursors is None:
             raise RuntimeError("candidate evidence capture has no ring cursors")
-        runtime = self.state.motion_runtime
-        f5 = runtime.trace_snapshot(self.axis, after_sequence=self.f5_after, limit=2048)
-        encoder = runtime.encoder_trace_snapshot(
+        f5 = self.control.f5_trace(self.axis, after_sequence=self.f5_after, limit=2048)
+        encoder = self.control.encoder_trace(
             self.axis, after_sequence=self.encoder_trace_after, limit=8192
         )
-        speed = runtime.speed_trace_snapshot(
+        speed = self.control.speed_trace(
             self.axis, after_sequence=self.speed_trace_after, limit=8192
         )
-        cycles = runtime.feedback_cycle_snapshot(
+        cycles = self.control.feedback_cycles(
             self.axis, after_read_cycle_id=self.cycle_after, limit=8192
         )
         gaps: list[str] = []

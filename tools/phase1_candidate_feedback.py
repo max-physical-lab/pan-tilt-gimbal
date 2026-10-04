@@ -4,27 +4,31 @@ from __future__ import annotations
 
 import threading
 import time
-from typing import Any, Callable
+from collections.abc import Callable
+from typing import TYPE_CHECKING
+
+from gimbalctl.phase1_candidate_control import Phase1CandidateControlPort
+
+if TYPE_CHECKING:
+    from phase1_candidate_evidence import Phase1CandidateEvidence
 
 
 class Phase1CandidateFeedback:
     """Own feedback-side waits and receipt-derived evidence boundaries."""
 
-    def __init__(self, state: Any, axis: int) -> None:
-        self.state = state
+    def __init__(self, control: Phase1CandidateControlPort, axis: int) -> None:
+        self.control = control
         self.axis = axis
 
-    def check_owner(self, owner: Any | None) -> None:
-        if owner is None or getattr(self.state, "_can_owner", None) is not owner:
+    def check_owner(self, owner_instance_id: str) -> None:
+        if not owner_instance_id or not self.control.owner_is_current(owner_instance_id):
             raise RuntimeError("monolithic CAN owner identity changed during candidate")
-        if not owner.running:
-            raise RuntimeError("monolithic CAN owner stopped during candidate")
 
     def wait_for_f5_generation(
         self,
         *,
-        owner: Any,
-        evidence: Any,
+        owner_instance_id: str,
+        evidence: Phase1CandidateEvidence,
         path_id: str | None,
         cancelled: threading.Event,
     ) -> int:
@@ -32,9 +36,9 @@ class Phase1CandidateFeedback:
             raise RuntimeError("candidate evidence cursors are unavailable")
         deadline = time.monotonic() + 2.0
         while time.monotonic() < deadline:
-            self.check_owner(owner)
+            self.check_owner(owner_instance_id)
             evidence.assert_healthy()
-            rows = self.state.motion_runtime.trace_snapshot(
+            rows = self.control.f5_trace(
                 self.axis,
                 after_sequence=evidence.cursors.f5_sequence,
                 limit=8,
@@ -52,11 +56,11 @@ class Phase1CandidateFeedback:
             time.sleep(0.01)
         raise RuntimeError("planner path has no F5 receipt generation")
 
-    def wait_for_path_id(self, owner: Any) -> str:
+    def wait_for_path_id(self, owner_instance_id: str) -> str:
         deadline = time.monotonic() + 1.0
         while time.monotonic() < deadline:
-            self.check_owner(owner)
-            path = self.state.motion_runtime.snapshot().get("coordinated_path")
+            self.check_owner(owner_instance_id)
+            path = self.control.motion_snapshot().get("coordinated_path")
             if isinstance(path, dict) and path.get("path_id"):
                 return str(path["path_id"])
             time.sleep(0.01)
@@ -65,9 +69,9 @@ class Phase1CandidateFeedback:
     def wait_motion(
         self,
         *,
-        owner: Any,
+        owner_instance_id: str,
         path_id: str | None,
-        evidence: Any,
+        evidence: Phase1CandidateEvidence,
         cancelled: threading.Event,
         cancellation_requested: Callable[[], bool],
         request_stop: Callable[[], str],
@@ -76,7 +80,7 @@ class Phase1CandidateFeedback:
     ) -> str | None:
         deadline = time.monotonic() + max(30.0, float(t_ref_seconds) * 4.0)
         while time.monotonic() < deadline:
-            self.check_owner(owner)
+            self.check_owner(owner_instance_id)
             if cancelled.is_set() or cancellation_requested():
                 request_stop()
                 wait_until_settled(deadline=time.monotonic() + 30.0)
@@ -85,14 +89,14 @@ class Phase1CandidateFeedback:
                     if cancelled.is_set()
                     else "stop_retry_after_rejected_cancel"
                 )
-            snapshot = self.state.motion_runtime.snapshot()
+            snapshot = self.control.motion_snapshot()
             axis = snapshot["axes"][str(self.axis)]
             if axis.get("state") == "fault":
                 request_stop()
                 wait_until_settled(deadline=time.monotonic() + 30.0)
                 return f"motion_fault: {axis.get('write_error') or 'axis fault'}"
             evidence.assert_healthy()
-            if not self.state.motion_runtime.has_active_motion():
+            if not self.control.has_active_motion():
                 if axis.get("state") != "settled":
                     return f"motion_ended_without_settled_state: {axis.get('state')}"
                 if not axis.get("position_accuracy_within_tolerance"):
@@ -103,11 +107,11 @@ class Phase1CandidateFeedback:
         wait_until_settled(deadline=time.monotonic() + 30.0)
         return "candidate_motion_timeout"
 
-    def wait_until_settled(self, *, owner: Any, deadline: float) -> None:
+    def wait_until_settled(self, *, owner_instance_id: str, deadline: float) -> None:
         while time.monotonic() < deadline:
-            self.check_owner(owner)
-            if not self.state.motion_runtime.has_active_motion():
-                state = self.state.motion_runtime.state_for_axis(self.axis)
+            self.check_owner(owner_instance_id)
+            if not self.control.has_active_motion():
+                state = self.control.axis_state(self.axis)
                 if state in {"settled", "ready"}:
                     return
                 if state == "fault":
@@ -118,17 +122,17 @@ class Phase1CandidateFeedback:
     def wait_for_settle_cycles(
         self,
         *,
-        owner: Any,
-        evidence: Any,
+        owner_instance_id: str,
+        evidence: Phase1CandidateEvidence,
         cancelled: threading.Event,
     ) -> None:
         deadline = time.monotonic() + 5.0
         while time.monotonic() < deadline:
-            self.check_owner(owner)
+            self.check_owner(owner_instance_id)
             if cancelled.is_set():
                 raise RuntimeError("cancelled while collecting post-motion settle cycles")
             evidence.assert_healthy()
-            cycles = self.state.motion_runtime.feedback_cycle_snapshot(self.axis)
+            cycles = self.control.feedback_cycles(self.axis)
             recent = [
                 row for row in cycles["cycles"]
                 if int(row.get("read_cycle_id", 0)) > evidence.cursors.cycle_id
@@ -144,7 +148,7 @@ class Phase1CandidateFeedback:
     def last_moving_f5_time(self, path_id: str | None) -> float:
         if path_id is None:
             raise RuntimeError("candidate has no accepted path identity")
-        rows = self.state.motion_runtime.trace_snapshot(self.axis, limit=2048)["samples"]
+        rows = self.control.f5_trace(self.axis, limit=2048)["samples"]
         times = [
             float(row.get("write_completed_monotonic_seconds") or row.get("attempt_completed_monotonic_seconds"))
             for row in rows
@@ -161,10 +165,10 @@ class Phase1CandidateFeedback:
             raise RuntimeError("candidate has no successful moving F5 receipts")
         return max(times)
 
-    def settle_time_bounds(self, evidence: Any) -> tuple[float, float]:
+    def settle_time_bounds(self, evidence: Phase1CandidateEvidence) -> tuple[float, float]:
         if evidence is None or evidence.cursors is None:
             raise RuntimeError("candidate evidence cursors are unavailable")
-        cycles = self.state.motion_runtime.feedback_cycle_snapshot(
+        cycles = self.control.feedback_cycles(
             self.axis,
             after_read_cycle_id=evidence.cursors.cycle_id,
             limit=8192,

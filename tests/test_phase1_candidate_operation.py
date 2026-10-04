@@ -9,7 +9,9 @@ from gimbalctl.phase1_candidate_session import Phase1CandidateRequest
 from gimbalctl.phase1_candidate_session import CandidateState, Phase1CandidateSession
 from gimbalctl.motion_runtime import PlannedMotionRuntime
 from gimbalctl.operator_motion_path import start_operator_t_ref_path
+from gimbalctl.phase1_candidate_control import CandidateOwnerBinding
 from tools import phase1_candidate_operation
+from tools.phase1_candidate_api_adapter import Phase1CandidateApiAdapter
 from tools.phase1_candidate_operation import Phase1CandidateOperation
 
 
@@ -30,6 +32,7 @@ class _Motion:
 
 
 class _Owner:
+    instance_id = "owner-1"
     running = True
 
     class _Feedback:
@@ -54,6 +57,15 @@ class _State:
         self.disabled = []
         self.owner = _Owner()
         self._can_owner = self.owner
+        self._speed_generation_lock = threading.Lock()
+        self._can_enabled_cache = {1: False, 2: False}
+        self._speed_lease_until = {1: 0.0, 2: 0.0}
+        self._speed_lease_speed = {1: 0, 2: 0}
+        self._speed_last_command_at = {1: 0.0, 2: 0.0}
+        self._motion_sample_until = {1: 0.0, 2: 0.0}
+        self._control_priority = threading.Event()
+        self._experiment_session_id = "phase1-test"
+        self._experiment_motion_mode = "phase1_candidate"
 
     def stop_planned_position(self, axis):
         self.stop_calls.append(axis)
@@ -67,13 +79,25 @@ class _State:
 
     def set_can_enable(self, axis, enabled):
         self.disabled.append((axis, enabled))
-        self._can_enabled_cache[axis] = False
+        self._can_enabled_cache[axis] = enabled
         return {"status": "ok", "enabled": False}
+
+
+class _OperationTestAdapter(Phase1CandidateApiAdapter):
+    """Let focused operation tests inject an already pinned owner binding."""
+
+    def owner_is_current(self, owner_instance_id):
+        owner = getattr(self._api, "_can_owner", None)
+        return owner is not None and owner.running and owner.instance_id == owner_instance_id
+
+
+def _control(state):
+    return _OperationTestAdapter(state)
 
 
 def _operation(state):
     return Phase1CandidateOperation(
-        state,
+        _control(state),
         "phase1-test",
         Phase1CandidateRequest(1, 10.0, 3.0, 100, True),
         "/tmp/unused-phase1-candidate-test",
@@ -83,7 +107,7 @@ def _operation(state):
 def test_cancel_uses_planner_stop_but_does_not_claim_stop_completion():
     state = _State(active=True)
     operation = _operation(state)
-    operation.owner = state.owner
+    operation.owner = CandidateOwnerBinding("owner-1", {1: "poll", 2: "poll"})
     operation._motion_started = True
     operation.cancel()
     assert state.stop_calls == [1]
@@ -98,7 +122,7 @@ def test_cancel_uses_planner_stop_but_does_not_claim_stop_completion():
 def test_stop_request_failure_is_retryable(first_response):
     state = _State(active=True, stop_responses=[first_response, {"status": "stopping"}])
     operation = _operation(state)
-    operation.owner = state.owner
+    operation.owner = CandidateOwnerBinding("owner-1", {1: "poll", 2: "poll"})
     operation._motion_started = True
     with pytest.raises(RuntimeError):
         operation.cancel()
@@ -118,7 +142,7 @@ def test_cancel_before_start_never_calls_planner():
         state.motion_runtime, "path_starts", state.motion_runtime.path_starts + 1
     ) or {"status": "ok"}
     operation = _operation(state)
-    operation.owner = state.owner
+    operation.owner = CandidateOwnerBinding("owner-1", {1: "poll", 2: "poll"})
     cancelled = threading.Event()
     cancelled.set()
     with pytest.raises(RuntimeError, match="cancelled before motion admission"):
@@ -131,7 +155,7 @@ def test_cleanup_releases_references_and_torque_only_after_settled():
     state._speed_generation_lock = threading.Lock()
     state._can_enabled_cache = {1: True, 2: True}
     operation = _operation(state)
-    operation.owner = state.owner
+    operation.owner = CandidateOwnerBinding("owner-1", {1: "poll", 2: "poll"})
     operation._motion_started = True
     assert operation._controlled_cleanup(cancelled=threading.Event()) is None
     assert operation._cleanup_confirmed is True
@@ -143,8 +167,10 @@ def test_real_planner_accepted_response_marks_path_admitted():
         def __init__(self):
             self.motion_runtime = PlannedMotionRuntime()
             self._motor_command_gate = threading.RLock()
+            self._experiment_lock = threading.RLock()
             self._position_setpoint_gate = threading.RLock()
             self._experiment_session_id = "phase1-test"
+            self._experiment_motion_mode = "phase1_candidate"
             self._can_enabled_cache = {1: True, 2: True}
             self._speed_generation_lock = threading.Lock()
             self.owner = _Owner()
@@ -169,7 +195,7 @@ def test_real_planner_accepted_response_marks_path_admitted():
             maximum_angle_deg=60 if axis == 1 else None,
         )
     operation = _operation(state)
-    operation.owner = state.owner
+    operation.owner = CandidateOwnerBinding("owner-1", {1: "poll", 2: "poll"})
     operation.encoder_sources_by_axis = {1: "poll", 2: "auto_return"}
     operation._update_run_metadata()
     operation._wait_for_f5_generation = lambda _cancelled: 7
@@ -201,13 +227,14 @@ def test_unexpected_planner_response_reconciles_active_motion_before_error():
     state = _State(active=True)
     state.motion_runtime = _ActiveMotion(active=True)
     state._motor_command_gate = threading.RLock()
+    state._experiment_lock = threading.RLock()
     state._position_setpoint_gate = threading.RLock()
     state._experiment_session_id = "phase1-test"
     state._can_enabled_cache = {1: True, 2: True}
     state._speed_generation_lock = threading.Lock()
     state.set_planned_t_ref_path = lambda *_args, **_kwargs: {"status": "unknown"}
     operation = _operation(state)
-    operation.owner = state.owner
+    operation.owner = CandidateOwnerBinding("owner-1", {1: "poll", 2: "poll"})
 
     with pytest.raises(RuntimeError, match="did not confirm path admission"):
         operation._start_motion(threading.Event())
@@ -394,9 +421,9 @@ def test_cancel_racing_archive_finalization_cannot_change_terminal_outcome():
 
 
 def test_owner_identity_change_is_fail_closed():
-    state = type("State", (), {"_can_owner": object()})()
+    state = type("State", (), {"_can_owner": type("Owner", (), {"instance_id": "other", "running": True})()})()
     operation = _operation(state)
-    operation.owner = object()
+    operation.owner = CandidateOwnerBinding("owner-1", {1: "poll", 2: "poll"})
     with pytest.raises(RuntimeError, match="identity changed"):
         operation._check_owner()
 
@@ -461,6 +488,10 @@ def test_archive_start_failure_never_starts_motion(monkeypatch):
             self.path_starts += 1
             raise AssertionError("motion must not start after archive setup failure")
 
+        @property
+        def runtime_identity(self):
+            return {"component": "test"}
+
     class _ArchiveFailure:
         def __init__(self, *_args, **_kwargs):
             pass
@@ -479,7 +510,7 @@ def test_archive_start_failure_never_starts_motion(monkeypatch):
     monkeypatch.setattr(phase1_candidate_operation, "Phase1CandidateEvidence", _ArchiveFailure)
     state = _CaptureState()
     operation = Phase1CandidateOperation(
-        state,
+        _control(state),
         "phase1-test",
         Phase1CandidateRequest(1, 10.0, 3.0, 100, True),
         "/unwritable",
@@ -553,7 +584,7 @@ def test_reference_startup_failure_and_unconfirmed_disable_retain_exclusive_leas
 
     state = _State()
     operation = Phase1CandidateOperation(
-        state,
+        _control(state),
         "phase1-test",
         Phase1CandidateRequest(1, 10.0, 3.0, 100, True),
         "/tmp/unused-phase1-candidate-test",

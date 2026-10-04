@@ -5,29 +5,28 @@ from __future__ import annotations
 from pathlib import Path
 import threading
 import uuid
-from typing import Any
 
+from gimbalctl.phase1_candidate_control import Phase1CandidateControlPort
 from gimbalctl.phase1_candidate_session import Phase1CandidateRequest, Phase1CandidateSession
 
 from phase1_candidate_operation import Phase1CandidateOperation
 
 
 class Phase1CandidateService:
-    def __init__(self, state: Any, *, archive_root: Path) -> None:
-        self.state = state
+    def __init__(self, control: Phase1CandidateControlPort, *, archive_root: Path) -> None:
+        self.control = control
         self.archive_root = Path(archive_root)
         self._lock = threading.RLock()
         self._session: Phase1CandidateSession | None = None
 
     def start(self, request: Phase1CandidateRequest) -> dict[str, object]:
-        with self._lock, self.state._motor_command_gate, self.state._experiment_lock:
+        with self._lock:
             if self._session is not None and self._session.status().worker_running:
                 raise RuntimeError("a Phase 1 candidate is already running")
-            self._preflight_locked()
             session_id = f"phase1-{uuid.uuid4().hex}"
-            self.state._set_motion_study_active(session_id, "phase1_candidate")
+            self.control.reserve_candidate(session_id)
             operation = Phase1CandidateOperation(
-                self.state,
+                self.control,
                 session_id,
                 request,
                 self.archive_root,
@@ -36,8 +35,7 @@ class Phase1CandidateService:
             self._session = session
             snapshot = session.start()
             if snapshot.state.value == "failed" and not snapshot.worker_running:
-                self.state._experiment_session_id = None
-                self.state._experiment_motion_mode = None
+                self.control.abandon_candidate_reservation(session_id)
                 raise RuntimeError(snapshot.error or "candidate worker did not start")
             return {"status": "accepted", "session": snapshot.as_dict()}
 
@@ -69,23 +67,3 @@ class Phase1CandidateService:
         finally:
             terminal = session.wait(timeout_seconds=timeout_seconds)
         return not terminal.worker_running
-
-    def _preflight_locked(self) -> None:
-        state = self.state
-        if state._experiment_session_id is not None:
-            raise RuntimeError("another experiment owns the control channel")
-        if getattr(state, "_stationary_encoder_capture_reserved", False):
-            raise RuntimeError("stationary encoder capture owns CAN polling")
-        owner = getattr(state, "_can_owner", None)
-        if owner is None or not owner.running:
-            raise RuntimeError("the existing monolithic CAN owner is unavailable")
-        if not state.motor_power.read().logical_on:
-            raise RuntimeError("motor power GPIO17 must already be on")
-        if state.motion_runtime.has_active_motion() or state._active_speed_nodes():
-            raise RuntimeError("motion or speed lease is active")
-        if any(state.motion_runtime.has_reference(axis) for axis in (1, 2)):
-            raise RuntimeError("release planned-position references before starting a candidate")
-        with state._speed_generation_lock:
-            enabled = dict(state._can_enabled_cache)
-        if any(enabled.get(axis) is not True for axis in (1, 2)):
-            raise RuntimeError("both drives must be confirmed enabled before candidate admission")

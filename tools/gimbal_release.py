@@ -46,7 +46,7 @@ APPROVED_CAMERA_STREAM_ENGINE_SHA256 = "946dce7690303ee33bfc78eaed7bd7e051dcea27
 CONTROL_RUNTIME_DEPLOYER = "deploy/deploy-gimbal-control-runtime-release.sh"
 APPROVED_CONTROL_RUNTIME_DEPLOYER_SHA256 = "54f0ef9e665c717163405b1039d454c9af60901badb80cb45a4ab10f93c52e10"
 CONTROL_RUNTIME_ENGINE = "tools/gimbal_control_runtime_deploy.py"
-APPROVED_CONTROL_RUNTIME_ENGINE_SHA256 = "01cc293530d18af098a41a6517eb0242f018c39684477b19e4f81dd9eebd282b"
+APPROVED_CONTROL_RUNTIME_ENGINE_SHA256 = "9820b62340f8af01218e3c5d8126689c552980dee8c8cbc61b66831e377d4afb"
 CONTROL_RUNTIME_ARTIFACTS = (
     "src/gimbalctl/__init__.py",
     "src/gimbalctl/axis_calibration.py",
@@ -97,12 +97,14 @@ CONTROL_RUNTIME_ARTIFACTS = (
     "src/gimbalctl/phase1_study_motion_acceptance.py",
     "src/gimbalctl/phase1_study_rate_qualification.py",
     "src/gimbalctl/phase1_candidate_session.py",
+    "src/gimbalctl/phase1_candidate_control.py",
     "src/gimbalctl/stationary_encoder_capture.py",
     "src/gimbalctl/stationary_capture_preflight_evidence.py",
     "src/gimbalctl/auto_return_encoder_capture.py",
     "tools/gimbal_control_api.py",
     "tools/encoder_auto_return_capture_routes.py",
     "tools/phase1_candidate_routes.py",
+    "tools/phase1_candidate_api_adapter.py",
     "tools/phase1_candidate_service.py",
     "tools/phase1_candidate_operation.py",
     "tools/phase1_candidate_feedback.py",
@@ -889,6 +891,7 @@ CONTROL_RUNTIME_PATHS = {
     "src/gimbalctl/phase1_study_motion_acceptance.py",
     "src/gimbalctl/phase1_study_rate_qualification.py",
     "src/gimbalctl/phase1_candidate_session.py",
+    "src/gimbalctl/phase1_candidate_control.py",
     "src/gimbalctl/stationary_encoder_capture.py",
     "src/gimbalctl/stationary_capture_preflight_evidence.py",
     "src/gimbalctl/auto_return_encoder_capture.py",
@@ -897,6 +900,7 @@ CONTROL_RUNTIME_PATHS = {
     "tools/encoder_poll_capture_routes.py",
     "tools/gimbal_control_api.py",
     "tools/phase1_candidate_routes.py",
+    "tools/phase1_candidate_api_adapter.py",
     "tools/phase1_candidate_service.py",
     "tools/phase1_candidate_operation.py",
     "tools/phase1_candidate_feedback.py",
