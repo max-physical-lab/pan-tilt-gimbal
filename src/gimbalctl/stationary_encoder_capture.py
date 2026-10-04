@@ -459,8 +459,18 @@ class StationaryEncoderCaptureService:
             if self._session is not None:
                 prior = self._session.status()
                 sealed = bool(prior.finalization and prior.finalization.get("sealed") is True)
+                prior_archive_exists = bool(
+                    prior.session_id is not None
+                    and (self.archive_root / prior.session_id).exists()
+                )
+                failed_before_evidence = (
+                    prior.state == "failed"
+                    and prior.evidence is None
+                    and prior.finalization is None
+                    and not prior_archive_exists
+                )
                 if prior.state in {"created", "capturing", "finalizing", "finalization_pending"} or (
-                    prior.state == "failed" and not sealed
+                    prior.state == "failed" and not sealed and not failed_before_evidence
                 ):
                     raise RuntimeError("a stationary Encoder capture session is already active")
             session = StationaryEncoderCaptureSession(

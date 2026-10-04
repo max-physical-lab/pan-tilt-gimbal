@@ -217,6 +217,59 @@ def test_stationary_capture_refuses_unrelaxed_preflight_before_archive_creation(
     assert owner.polls == {1: 0, 2: 0}
 
 
+def test_preflight_failure_without_evidence_can_be_retried(tmp_path) -> None:
+    owner = _Owner()
+    ready = [False]
+    service = StationaryEncoderCaptureService(
+        archive_root=tmp_path,
+        preflight=lambda: {
+            "ready": ready[0],
+            "axes_to_node": {1: 1, 2: 2},
+            "axes": {
+                "1": {"can_enabled": False, "speed_rpm": 0},
+                "2": {"can_enabled": False, "speed_rpm": 0},
+            },
+            "auto_return": {"1": "disabled", "2": "disabled"},
+            "motor_commands_sent": False,
+        },
+        current_owner=lambda: owner,
+    )
+    with pytest.raises(RuntimeError, match="preflight"):
+        service.start()
+
+    failed = service.status()
+    assert failed.state == "failed"
+    assert failed.evidence is None
+    assert failed.finalization is None
+    assert list(tmp_path.iterdir()) == []
+
+    ready[0] = True
+    started = service.start(poll_interval_ms=20)
+    assert started.state == "capturing"
+    result = service.finalize()
+    assert result.finalization is not None
+    assert result.finalization["sealed"] is True
+
+
+def test_failed_capture_with_unsealed_evidence_still_blocks_new_session(tmp_path) -> None:
+    owner = _FailingOwner()
+    service = _service(tmp_path, [owner])
+    started = service.start(poll_interval_ms=20)
+    _wait_until(lambda: service.status().state == "failed")
+    failed = service.status()
+
+    assert failed.evidence is not None
+    assert failed.finalization is None
+    assert (tmp_path / started.session_id / "encoder-evidence" / started.session_id).exists()
+    with pytest.raises(RuntimeError, match="already active"):
+        service.start()
+
+    result = service.finalize()
+    assert result.state == "failed"
+    assert result.finalization is not None
+    assert result.finalization["sealed"] is True
+
+
 def test_owner_replacement_stops_polling_and_seals_partial_archive(tmp_path) -> None:
     first, replacement = _Owner(), _Owner()
     owners = [first]

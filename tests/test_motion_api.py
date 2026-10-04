@@ -103,6 +103,27 @@ def bare_api() -> ApiState:
     return api
 
 
+def test_preflight_failure_releases_api_stationary_capture_reservation() -> None:
+    api = bare_api()
+
+    class FailingCaptureService:
+        def start(self, *, poll_interval_ms: int = 50):
+            del poll_interval_ms
+            raise RuntimeError("axis_1_must_be_disabled_and_stopped")
+
+        def status(self):
+            return SimpleNamespace(as_dict=lambda: {
+                "state": "failed",
+                "evidence": None,
+                "finalization": None,
+            })
+
+    api.stationary_encoder_capture = FailingCaptureService()
+    with pytest.raises(RuntimeError, match="axis_1_must_be_disabled_and_stopped"):
+        api.start_stationary_encoder_capture()
+    assert api._stationary_encoder_capture_reserved is False
+
+
 def test_stationary_encoder_capture_reserves_commands_and_emergency_stop_invalidates_first() -> None:
     api = bare_api()
     api._stationary_encoder_capture_reserved = True
