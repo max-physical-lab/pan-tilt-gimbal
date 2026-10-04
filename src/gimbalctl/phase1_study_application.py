@@ -185,21 +185,29 @@ class Phase1StudyApplication:
                 return self._snapshot_locked()
             if not self._started:
                 raise RuntimeError("Phase 1 study session has not started")
-            self._cancel_intent.set()
-            self._cancel_callback_done.clear()
         with self._dispatch_lock:
             with self._lock:
+                if self._state in {
+                    Phase1StudySessionState.COMPLETED,
+                    Phase1StudySessionState.CANCELLED,
+                    Phase1StudySessionState.FAILED,
+                    Phase1StudySessionState.FINALIZATION_PENDING,
+                    Phase1StudySessionState.FINALIZING,
+                }:
+                    return self._snapshot_locked()
+                self._cancel_intent.set()
                 self._cancel_event.set()
                 self._state = Phase1StudySessionState.CANCELLING
                 cancel_active = self._cancel_active
-            try:
-                if cancel_active is not None:
-                    cancel_active()
-            except Exception as error:
-                with self._lock:
-                    self._error = f"active operation cancellation failed: {type(error).__name__}: {error}"
-            finally:
-                self._cancel_callback_done.set()
+                self._cancel_callback_done.clear()
+        try:
+            if cancel_active is not None:
+                cancel_active()
+        except Exception as error:
+            with self._lock:
+                self._error = f"active operation cancellation failed: {type(error).__name__}: {error}"
+        finally:
+            self._cancel_callback_done.set()
         return self.status()
 
     def status(self) -> Phase1StudySessionSnapshot:

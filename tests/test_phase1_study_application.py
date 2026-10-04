@@ -187,18 +187,26 @@ def test_complete_session_persists_trial_verdicts_writes_and_matching_manifest(t
 def test_cancel_stops_next_port_call_and_seals_partial_archive(tmp_path) -> None:
     entered = threading.Event()
     release = threading.Event()
+    delegate_returned = threading.Event()
 
     def first_trial(request: RateTrialRequest):
         entered.set()
         assert release.wait(3)
-        return passing_rate_trial(request.target_rate_hz)
+        delegate_returned.set()
+        return RateTrialCancelled("interrupted by active cancel", (2, 1))
 
     active_cancellations = []
     rate_port = FakeRatePort(first_trial)
+
+    def interrupt_active():
+        assert not delegate_returned.is_set()
+        active_cancellations.append(True)
+        release.set()
+
     app = _application(
         tmp_path,
         rate_port=rate_port,
-        cancel_active=lambda: active_cancellations.append(True),
+        cancel_active=interrupt_active,
     )
     app.start()
     assert entered.wait(3)
@@ -209,8 +217,6 @@ def test_cancel_stops_next_port_call_and_seals_partial_archive(tmp_path) -> None
     cancel_results = []
     cancel_thread = threading.Thread(target=lambda: (cancel_results.append(app.cancel()), cancel_done.set()))
     cancel_thread.start()
-    assert not cancel_done.wait(0.05)
-    release.set()
     assert cancel_done.wait(3)
     cancel_thread.join(3)
     cancelling = cancel_results[0]
@@ -218,6 +224,7 @@ def test_cancel_stops_next_port_call_and_seals_partial_archive(tmp_path) -> None
     done = app.wait(10)
 
     assert active_cancellations == [True]
+    assert len(rate_port.calls) == 1
     assert done.state is Phase1StudySessionState.CANCELLED
     assert done.result is not None and done.result.outcome.value == "cancelled"
     assert done.finalization is not None and done.finalization.sealed
@@ -228,7 +235,7 @@ def test_cancel_stops_next_port_call_and_seals_partial_archive(tmp_path) -> None
     terminal = next(row["data"] for row in events if row["name"] == "rate_trial_port_finished")
     assert terminal["target_rate_hz"] == 100
     assert terminal["trial_number"] == 1
-    assert terminal["successful_writes_per_segment"] == [6, 7]
+    assert terminal["successful_writes_per_segment"] == [2, 1]
 
 
 @pytest.mark.parametrize(
@@ -358,13 +365,17 @@ def test_worker_thread_start_failure_finalizes_partial_archive(tmp_path, monkeyp
 def test_cancel_callback_failure_wins_terminal_outcome_and_archive(tmp_path) -> None:
     entered = threading.Event()
     release = threading.Event()
+    delegate_returned = threading.Event()
 
     def first_trial(request):
         entered.set()
         assert release.wait(3)
+        delegate_returned.set()
         return passing_rate_trial(request.target_rate_hz)
 
     def fail_cancel():
+        assert not delegate_returned.is_set()
+        release.set()
         raise OSError("stop request failed")
 
     app = _application(tmp_path, rate_port=FakeRatePort(first_trial), cancel_active=fail_cancel)
@@ -372,7 +383,6 @@ def test_cancel_callback_failure_wins_terminal_outcome_and_archive(tmp_path) -> 
     assert entered.wait(3)
     cancel_thread = threading.Thread(target=app.cancel)
     cancel_thread.start()
-    release.set()
     cancel_thread.join(3)
     done = app.wait(10)
     assert done.state is Phase1StudySessionState.FAILED

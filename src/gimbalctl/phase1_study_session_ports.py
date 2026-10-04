@@ -54,7 +54,6 @@ class CancellableRatePort:
                 return RateTrialFailed(reason)
             try:
                 self._on_start(request)
-                result = self._delegate.run_rate_trial(request)
             except Exception as error:
                 reason = f"{type(error).__name__}: {error}"
                 try:
@@ -62,11 +61,20 @@ class CancellableRatePort:
                 finally:
                     self._on_finish()
                 raise
+        try:
+            result = self._delegate.run_rate_trial(request)
+        except Exception as error:
+            reason = f"{type(error).__name__}: {error}"
             try:
-                self._on_result(request, result, None)
-                return result
+                self._on_result(request, None, reason)
             finally:
                 self._on_finish()
+            raise
+        try:
+            self._on_result(request, result, None)
+            return result
+        finally:
+            self._on_finish()
 
 
 class CancellableCandidatePort:
@@ -103,7 +111,7 @@ class CancellableCandidatePort:
                 self._on_not_dispatched(request, "failed", reason)
                 return MotionCandidateFailed(reason)
             self._on_start(request)
-            try:
-                return self._delegate.run_candidate(request)
-            finally:
-                self._on_finish()
+        try:
+            return self._delegate.run_candidate(request)
+        finally:
+            self._on_finish()

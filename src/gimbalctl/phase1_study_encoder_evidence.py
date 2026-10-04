@@ -46,6 +46,7 @@ def records_for_windows(
                     sequence=first_missing,
                     name="encoder_ring_gap",
                     data={
+                        "schema": "phase1.encoder_ring_gap.v1",
                         "axis": window.axis,
                         "node_id": window.node_id,
                         "software_sequence_semantics": "process_receive_sequence_not_device_frame_sequence",

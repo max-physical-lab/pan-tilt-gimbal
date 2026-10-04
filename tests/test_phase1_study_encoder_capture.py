@@ -158,6 +158,7 @@ def test_capture_archives_ring_overwrite_as_explicit_gap_and_partial_result(tmp_
     events = _read_records(archive.directory / "events.jsonl")
     gaps = [event for event in events if event["name"] == "encoder_ring_gap"]
     assert len(gaps) == 1
+    assert gaps[0]["data"]["schema"] == "phase1.encoder_ring_gap.v1"
     assert gaps[0]["data"]["missing_sequence_start"] == 1
     assert gaps[0]["data"]["missing_sequence_end"] == 3
 
@@ -194,6 +195,7 @@ def test_queue_rejection_is_incomplete_and_persisted_when_queue_recovers(
     events = _read_records(archive.directory / "events.jsonl")
     failures = [event for event in events if event["name"] == "encoder_archive_incomplete"]
     assert len(failures) == 1, (events, result, manifest)
+    assert failures[0]["data"]["schema"] == "phase1.encoder_archive_incomplete.v1"
     assert failures[0]["data"]["failure_type"] == "ArchiveQueueFull"
     assert failures[0]["data"]["rejected_samples_by_axis"] == {"1": 1, "2": 0}
 

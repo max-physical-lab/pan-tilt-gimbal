@@ -281,6 +281,7 @@ class Phase1StudyEncoderCapture:
             failure_ns = rejected[0].monotonic_ns if rejected else seconds_to_ns(self._monotonic())
             if self._pending_loss is None:
                 self._pending_loss = {
+                    "schema": "phase1.encoder_archive_incomplete.v1",
                     "monotonic_ns": failure_ns,
                     "failure_type": type(error).__name__,
                     "failure_message": str(error),
