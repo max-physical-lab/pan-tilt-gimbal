@@ -875,9 +875,8 @@ OPERATOR_TOOL_PATHS = {
     "tools/motion_duration_study_report.py",
     "tools/phase1_encoder_archive_report.py",
 }
-EXPERIMENT_SOURCE_PATHS = {
-    "src/gimbalctl/motion_study_archive.py",
-    "src/gimbalctl/motion_study_metrics.py",
+PHASE1_STUDY_SOURCE_PATHS = {
+    "src/gimbalctl/phase1_study_application.py",
     "src/gimbalctl/phase1_study_archive.py",
     "src/gimbalctl/phase1_study_archive_reader.py",
     "src/gimbalctl/phase1_study_archive_sealing.py",
@@ -895,12 +894,18 @@ EXPERIMENT_SOURCE_PATHS = {
     "src/gimbalctl/phase1_study_rate_qualification.py",
     "src/gimbalctl/phase1_study_rate_workflow.py",
     "src/gimbalctl/phase1_study_search_policy.py",
+    "src/gimbalctl/phase1_study_session_ports.py",
+    "src/gimbalctl/phase1_study_session_recorder.py",
     "src/gimbalctl/phase1_study_tref_search.py",
+}
+EXPERIMENT_SOURCE_PATHS = {
+    "src/gimbalctl/motion_study_archive.py",
+    "src/gimbalctl/motion_study_metrics.py",
     "src/gimbalctl/position_stream_coordinator.py",
     "src/gimbalctl/position_stream_filter.py",
     "src/gimbalctl/position_stream_intent.py",
     "src/gimbalctl/position_stream_mailbox.py",
-}
+} | PHASE1_STUDY_SOURCE_PATHS
 GPIO_SAFETY_PATHS = {
     "deploy/pan-tilt-gimbal-gpio-safe-off.service",
     "deploy/pan-tilt-gimbal-gpio-safe-off.sh",

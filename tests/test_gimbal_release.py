@@ -592,6 +592,77 @@ def test_control_runtime_api_facade_and_local_panel_paths_have_explicit_owners()
     assert release.COMPONENTS["tailnet-panel"]["supported"] is True
 
 
+def test_phase1_study_sources_are_exact_no_service_evidence_paths() -> None:
+    expected_paths = {
+        "src/gimbalctl/phase1_study_application.py",
+        "src/gimbalctl/phase1_study_archive.py",
+        "src/gimbalctl/phase1_study_archive_reader.py",
+        "src/gimbalctl/phase1_study_archive_sealing.py",
+        "src/gimbalctl/phase1_study_archive_verification.py",
+        "src/gimbalctl/phase1_study_capture_session.py",
+        "src/gimbalctl/phase1_study_coordinator.py",
+        "src/gimbalctl/phase1_study_coordinator_contracts.py",
+        "src/gimbalctl/phase1_study_encoder_capture.py",
+        "src/gimbalctl/phase1_study_encoder_evidence.py",
+        "src/gimbalctl/phase1_study_encoder_metrics.py",
+        "src/gimbalctl/phase1_study_encoder_report.py",
+        "src/gimbalctl/phase1_study_encoder_sample.py",
+        "src/gimbalctl/phase1_study_evidence_session.py",
+        "src/gimbalctl/phase1_study_motion_acceptance.py",
+        "src/gimbalctl/phase1_study_rate_qualification.py",
+        "src/gimbalctl/phase1_study_rate_workflow.py",
+        "src/gimbalctl/phase1_study_search_policy.py",
+        "src/gimbalctl/phase1_study_session_ports.py",
+        "src/gimbalctl/phase1_study_session_recorder.py",
+        "src/gimbalctl/phase1_study_tref_search.py",
+    }
+
+    assert release.PHASE1_STUDY_SOURCE_PATHS == expected_paths
+    for path in expected_paths:
+        assert release.component_for_path(path) == "experiment-evidence"
+
+    component = release.COMPONENTS["experiment-evidence"]
+    assert component["supported"] is False
+    assert component["services"] == []
+    assert component["artifact_paths"] == []
+    for path in (
+        "src/gimbalctl/phase1_study_future.py",
+        "src/gimbalctl/phase1_study/new_module.py",
+    ):
+        with pytest.raises(release.ReleaseError, match="Unmapped changed path"):
+            release.component_for_path(path)
+
+
+def test_phase1_study_paths_remain_in_selected_runtime_manifest_inventory(tmp_path: Path) -> None:
+    root = tmp_path / release.REPOSITORY_NAME
+    root.mkdir()
+    git, _wrapper, _engine = make_control_runtime_git()
+    for path in release.PHASE1_STUDY_SOURCE_PATHS:
+        git.files[path] = ("100644", f"offline evidence module: {path}\n".encode())
+    git.changes.extend(("M", path) for path in sorted(release.PHASE1_STUDY_SOURCE_PATHS))
+
+    manifest = release.build_manifest(
+        root,
+        "base",
+        git=git,
+        selected_component="gimbal-control-runtime",
+        created_at_utc="2026-10-04T00:00:00Z",
+    )
+
+    assert manifest["runtime_selection"]["component_id"] == "gimbal-control-runtime"
+    evidence = next(item for item in manifest["components"] if item["id"] == "experiment-evidence")
+    assert set(evidence["changed_paths"]) == release.PHASE1_STUDY_SOURCE_PATHS
+    assert evidence["services"] == []
+    assert evidence["restart_set"] == []
+    assert evidence["transfer_artifacts"] == []
+    assert evidence["apply_supported"] is False
+
+    selected = release._selected_runtime_component(manifest)
+    assert selected["id"] == "gimbal-control-runtime"
+    assert selected["services"] == [release._service("pan-tilt-gimbal-api.service", "restart")]
+    assert set(selected["changed_paths"]).issubset(set(release.CONTROL_RUNTIME_ARTIFACTS))
+
+
 def test_control_runtime_manifest_pins_exact_monolithic_artifacts_and_service(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
