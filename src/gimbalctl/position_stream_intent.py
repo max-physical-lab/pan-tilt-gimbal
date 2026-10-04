@@ -11,6 +11,19 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
+from enum import StrEnum
+
+
+class PositionStreamQuality(StrEnum):
+    """Source quality metadata carried with an otherwise valid setpoint.
+
+    Invalid or malformed observations should be dropped before constructing an
+    intent. ``DEGRADED`` is accepted and propagated as metadata; this contract
+    does not decide whether a downstream controller should act on it.
+    """
+
+    VALID = "valid"
+    DEGRADED = "degraded"
 
 
 @dataclass(frozen=True)
@@ -25,6 +38,7 @@ class PositionStreamIntent:
     sequence: int
     sampled_at_monotonic_seconds: float
     ttl_seconds: float
+    quality_status: PositionStreamQuality = PositionStreamQuality.VALID
 
     def __post_init__(self) -> None:
         for name in ("pan_angle_deg", "tilt_angle_deg", "sampled_at_monotonic_seconds", "ttl_seconds"):
@@ -46,6 +60,8 @@ class PositionStreamIntent:
             raise ValueError("sequence must be a positive integer")
         self._validate_identifier("reference_id", self.reference_id)
         self._validate_identifier("source_id", self.source_id)
+        if not isinstance(self.quality_status, PositionStreamQuality):
+            raise ValueError("quality_status must be a PositionStreamQuality")
         if self.ttl_seconds <= 0:
             raise ValueError("ttl_seconds must be positive")
 

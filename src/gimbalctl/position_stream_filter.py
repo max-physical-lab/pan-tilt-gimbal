@@ -6,7 +6,7 @@ import math
 from dataclasses import dataclass
 from enum import StrEnum
 
-from .position_stream_intent import PositionStreamIntent
+from .position_stream_intent import PositionStreamIntent, PositionStreamQuality
 
 
 def _is_finite(value: int | float) -> bool:
@@ -23,9 +23,26 @@ class FilterResetReason(StrEnum):
     STALE_INPUT_GAP = "stale_input_gap"
 
 
+class PositionStreamJumpRejected(ValueError):
+    """A configured per-sample input discontinuity bound was exceeded.
+
+    This is a domain-contract rejection, not an actuator or motor safety stop.
+    The filter state remains unchanged when this exception is raised.
+    """
+
+
 @dataclass(frozen=True)
 class FilteredPositionStreamSample:
-    """Raw source intent plus its filtered angles and timing diagnostics."""
+    """Raw source intent plus filtered angles and explainable diagnostics.
+
+    ``input_age_seconds`` is the observed age at evaluation time. The response
+    fraction is the fraction of the pre-update target/output error traversed
+    during the reported interval; the remaining fraction is the residual for
+    that interval. These describe the configured first-order filter, not
+    sensor/network transport latency or a fixed group delay. A first-order
+    filter's group delay depends on frequency; this sample does not claim one
+    constant delay.
+    """
 
     intent: PositionStreamIntent
     pan_angle_deg: float
@@ -33,6 +50,28 @@ class FilteredPositionStreamSample:
     input_age_seconds: float
     alpha: float
     reset_reason: FilterResetReason | None
+    quality_status: PositionStreamQuality
+    time_constant_seconds: float
+    cutoff_frequency_hz: float
+    elapsed_since_previous_sample_seconds: float | None
+    response_fraction_of_current_error: float | None
+    response_remaining_fraction: float | None
+
+    @property
+    def step_response_63_percent_seconds(self) -> float:
+        """Time for a first-order step response to reach about 63.2%."""
+
+        return self.time_constant_seconds
+
+    @property
+    def step_response_95_percent_seconds(self) -> float:
+        """Time for a first-order response to reach 95% of one held step.
+
+        This is a filter response measure, not the age of an input or a
+        transport/group delay.
+        """
+
+        return self.time_constant_seconds * math.log(20.0)
 
 
 class PositionStreamInputFilter:
@@ -42,10 +81,19 @@ class PositionStreamInputFilter:
     expired input gap seeds the filter directly from that sample. This avoids
     blending values expressed by different sources or coordinate references.
     The filter only smooths input values; it is not a planner, safety limit, or
-    motor/CAN sink.
+    motor/CAN sink. ``max_input_delta_degrees`` optionally rejects a per-axis
+    difference between consecutive raw inputs from the same source and
+    reference. It is unset by default. It is an input-contract threshold, not
+    a velocity limit or motor safety limit; source/reference changes and stale
+    gaps are new baselines and are not compared across that boundary.
     """
 
-    def __init__(self, *, time_constant_seconds: float) -> None:
+    def __init__(
+        self,
+        *,
+        time_constant_seconds: float,
+        max_input_delta_degrees: float | None = None,
+    ) -> None:
         if (
             isinstance(time_constant_seconds, bool)
             or not isinstance(time_constant_seconds, (int, float))
@@ -53,7 +101,18 @@ class PositionStreamInputFilter:
             or time_constant_seconds <= 0
         ):
             raise ValueError("time_constant_seconds must be finite and positive")
+        if max_input_delta_degrees is not None and (
+            isinstance(max_input_delta_degrees, bool)
+            or not isinstance(max_input_delta_degrees, (int, float))
+            or not _is_finite(max_input_delta_degrees)
+            or max_input_delta_degrees <= 0
+        ):
+            raise ValueError("max_input_delta_degrees must be finite and positive when set")
         self.time_constant_seconds = float(time_constant_seconds)
+        self.cutoff_frequency_hz = 1.0 / (2.0 * math.pi * self.time_constant_seconds)
+        self.max_input_delta_degrees = (
+            None if max_input_delta_degrees is None else float(max_input_delta_degrees)
+        )
         self._previous_intent: PositionStreamIntent | None = None
         self._pan_angle_deg: float | None = None
         self._tilt_angle_deg: float | None = None
@@ -76,6 +135,7 @@ class PositionStreamInputFilter:
         intent.validate_fresh(now_monotonic_seconds=now_monotonic_seconds)
         previous = self._previous_intent
         reset_reason: FilterResetReason | None = None
+        elapsed_since_previous_sample_seconds: float | None = None
 
         if previous is None:
             reset_reason = FilterResetReason.INITIAL
@@ -94,6 +154,18 @@ class PositionStreamInputFilter:
                 reset_reason = FilterResetReason.SOURCE_CHANGED
             elif now_monotonic_seconds - previous.sampled_at_monotonic_seconds > previous.ttl_seconds:
                 reset_reason = FilterResetReason.STALE_INPUT_GAP
+            else:
+                elapsed_since_previous_sample_seconds = (
+                    intent.sampled_at_monotonic_seconds - previous.sampled_at_monotonic_seconds
+                )
+                if self.max_input_delta_degrees is not None:
+                    pan_delta = abs(intent.pan_angle_deg - previous.pan_angle_deg)
+                    tilt_delta = abs(intent.tilt_angle_deg - previous.tilt_angle_deg)
+                    if max(pan_delta, tilt_delta) > self.max_input_delta_degrees:
+                        raise PositionStreamJumpRejected(
+                            "same-source input delta exceeds configured "
+                            "max_input_delta_degrees"
+                        )
 
         if reset_reason is not None:
             pan = float(intent.pan_angle_deg)
@@ -107,6 +179,9 @@ class PositionStreamInputFilter:
             pan = self._pan_angle_deg + alpha * (intent.pan_angle_deg - self._pan_angle_deg)
             tilt = self._tilt_angle_deg + alpha * (intent.tilt_angle_deg - self._tilt_angle_deg)
 
+        response_fraction = None if reset_reason is not None else alpha
+        response_remaining = None if response_fraction is None else 1.0 - response_fraction
+
         self._previous_intent = intent
         self._pan_angle_deg = pan
         self._tilt_angle_deg = tilt
@@ -117,4 +192,10 @@ class PositionStreamInputFilter:
             input_age_seconds=now_monotonic_seconds - intent.sampled_at_monotonic_seconds,
             alpha=alpha,
             reset_reason=reset_reason,
+            quality_status=intent.quality_status,
+            time_constant_seconds=self.time_constant_seconds,
+            cutoff_frequency_hz=self.cutoff_frequency_hz,
+            elapsed_since_previous_sample_seconds=elapsed_since_previous_sample_seconds,
+            response_fraction_of_current_error=response_fraction,
+            response_remaining_fraction=response_remaining,
         )

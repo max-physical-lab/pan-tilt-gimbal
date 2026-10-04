@@ -8,8 +8,9 @@ import pytest
 from gimbalctl.position_stream_filter import (
     FilterResetReason,
     PositionStreamInputFilter,
+    PositionStreamJumpRejected,
 )
-from gimbalctl.position_stream_intent import PositionStreamIntent
+from gimbalctl.position_stream_intent import PositionStreamIntent, PositionStreamQuality
 from gimbalctl.position_stream_mailbox import LatestPositionStreamMailbox
 
 
@@ -23,6 +24,7 @@ def intent(
     sequence: int = 1,
     sampled_at: float = 1.0,
     ttl: float = 0.5,
+    quality_status: PositionStreamQuality = PositionStreamQuality.VALID,
 ) -> PositionStreamIntent:
     return PositionStreamIntent(
         pan_angle_deg=pan,
@@ -33,6 +35,7 @@ def intent(
         sequence=sequence,
         sampled_at_monotonic_seconds=sampled_at,
         ttl_seconds=ttl,
+        quality_status=quality_status,
     )
 
 
@@ -50,6 +53,7 @@ def intent(
         ({"sequence": True}, "sequence"),
         ({"source_id": ""}, "source_id"),
         ({"reference_id": ""}, "reference_id"),
+        ({"quality_status": "invalid"}, "quality_status"),
     ],
 )
 def test_intent_rejects_invalid_contract_values(changes: dict[str, object], message: str) -> None:
@@ -141,6 +145,133 @@ def test_filter_applies_time_based_smoothing_and_preserves_raw_intent() -> None:
     assert filtered.pan_angle_deg == pytest.approx(6.3212055883)
     assert filtered.tilt_angle_deg == pytest.approx(7.3575888234)
     assert filtered.input_age_seconds == pytest.approx(0.0)
+    assert filtered.elapsed_since_previous_sample_seconds == pytest.approx(0.1)
+    assert filtered.response_fraction_of_current_error == pytest.approx(filtered.alpha)
+    assert filtered.response_remaining_fraction == pytest.approx(1.0 - filtered.alpha)
+    assert filtered.time_constant_seconds == pytest.approx(0.1)
+    assert filtered.cutoff_frequency_hz == pytest.approx(1.0 / (2.0 * math.pi * 0.1))
+    assert filtered.step_response_63_percent_seconds == pytest.approx(0.1)
+    assert filtered.step_response_95_percent_seconds == pytest.approx(0.1 * math.log(20.0))
+
+
+def test_filter_seeds_with_quality_metadata_and_reports_no_filter_delay_on_reset() -> None:
+    smoother = PositionStreamInputFilter(time_constant_seconds=0.25)
+
+    sample = smoother.update(
+        intent(pan=12.0, quality_status=PositionStreamQuality.DEGRADED),
+        now_monotonic_seconds=1.0,
+    )
+
+    assert sample.quality_status is PositionStreamQuality.DEGRADED
+    assert sample.reset_reason is FilterResetReason.INITIAL
+    assert sample.elapsed_since_previous_sample_seconds is None
+    assert sample.response_fraction_of_current_error is None
+    assert sample.response_remaining_fraction is None
+    assert sample.input_age_seconds == pytest.approx(0.0)
+
+
+def test_filter_trace_replay_is_deterministic_and_reports_per_interval_response() -> None:
+    trace = [
+        intent(pan=0.0, tilt=5.0, sequence=1, sampled_at=1.0),
+        intent(pan=10.0, tilt=-5.0, sequence=2, sampled_at=1.1),
+        intent(pan=20.0, tilt=15.0, sequence=3, sampled_at=1.3),
+    ]
+
+    def replay() -> list[tuple[float, float, float | None, FilterResetReason | None]]:
+        smoother = PositionStreamInputFilter(time_constant_seconds=0.2)
+        samples = [
+            smoother.update(sample, now_monotonic_seconds=sample.sampled_at_monotonic_seconds)
+            for sample in trace
+        ]
+        return [
+            (
+                sample.pan_angle_deg,
+                sample.tilt_angle_deg,
+                sample.response_fraction_of_current_error,
+                sample.reset_reason,
+            )
+            for sample in samples
+        ]
+
+    first_run = replay()
+    second_run = replay()
+    assert first_run == second_run
+    assert first_run[0] == (0.0, 5.0, None, FilterResetReason.INITIAL)
+    assert first_run[1][0] == pytest.approx(10.0 * (1.0 - math.exp(-0.5)))
+    assert first_run[1][2] == pytest.approx(1.0 - math.exp(-0.5))
+    assert first_run[2][0] == pytest.approx(
+        first_run[1][0] + (1.0 - math.exp(-1.0)) * (20.0 - first_run[1][0])
+    )
+
+
+def test_filter_rejects_large_same_source_step_without_mutating_history() -> None:
+    smoother = PositionStreamInputFilter(
+        time_constant_seconds=0.1,
+        max_input_delta_degrees=5.0,
+    )
+    smoother.update(intent(pan=0.0, sequence=1, sampled_at=1.0), now_monotonic_seconds=1.0)
+
+    with pytest.raises(PositionStreamJumpRejected, match="max_input_delta_degrees"):
+        smoother.update(
+            intent(pan=6.0, sequence=2, sampled_at=1.1),
+            now_monotonic_seconds=1.1,
+        )
+
+    accepted_after_rejection = smoother.update(
+        intent(pan=4.0, sequence=3, sampled_at=1.2),
+        now_monotonic_seconds=1.2,
+    )
+    expected = PositionStreamInputFilter(time_constant_seconds=0.1)
+    expected.update(intent(pan=0.0, sequence=1, sampled_at=1.0), now_monotonic_seconds=1.0)
+    expected_sample = expected.update(
+        intent(pan=4.0, sequence=3, sampled_at=1.2),
+        now_monotonic_seconds=1.2,
+    )
+
+    assert accepted_after_rejection.pan_angle_deg == pytest.approx(expected_sample.pan_angle_deg)
+
+
+def test_filter_accepts_configured_boundary_and_does_not_compare_across_source_handoff() -> None:
+    smoother = PositionStreamInputFilter(
+        time_constant_seconds=0.1,
+        max_input_delta_degrees=5.0,
+    )
+    smoother.update(intent(pan=0.0, sequence=1, sampled_at=1.0), now_monotonic_seconds=1.0)
+
+    at_boundary = smoother.update(
+        intent(pan=5.0, sequence=2, sampled_at=1.1),
+        now_monotonic_seconds=1.1,
+    )
+    handoff = smoother.update(
+        intent(pan=100.0, source="joystick", sequence=1, sampled_at=1.2),
+        now_monotonic_seconds=1.2,
+    )
+
+    assert at_boundary.reset_reason is None
+    assert handoff.reset_reason is FilterResetReason.SOURCE_CHANGED
+    assert handoff.pan_angle_deg == 100.0
+    assert handoff.elapsed_since_previous_sample_seconds is None
+
+
+def test_invalid_nan_intent_is_rejected_without_changing_replay_state() -> None:
+    smoother = PositionStreamInputFilter(time_constant_seconds=0.1)
+    first = intent(pan=2.0, sequence=1, sampled_at=1.0)
+    smoother.update(first, now_monotonic_seconds=1.0)
+
+    with pytest.raises(ValueError, match="pan_angle_deg"):
+        replace(intent(sequence=2, sampled_at=1.1), pan_angle_deg=float("nan"))
+
+    resumed = smoother.update(
+        intent(pan=8.0, sequence=2, sampled_at=1.1),
+        now_monotonic_seconds=1.1,
+    )
+    expected = PositionStreamInputFilter(time_constant_seconds=0.1)
+    expected.update(first, now_monotonic_seconds=1.0)
+    expected_sample = expected.update(
+        intent(pan=8.0, sequence=2, sampled_at=1.1),
+        now_monotonic_seconds=1.1,
+    )
+    assert resumed.pan_angle_deg == pytest.approx(expected_sample.pan_angle_deg)
 
 
 @pytest.mark.parametrize(
@@ -157,7 +288,10 @@ def test_filter_resets_instead_of_blending_across_handoff_or_reference_change(
     change: dict[str, object],
     reason: FilterResetReason,
 ) -> None:
-    smoother = PositionStreamInputFilter(time_constant_seconds=1.0)
+    smoother = PositionStreamInputFilter(
+        time_constant_seconds=1.0,
+        max_input_delta_degrees=1.0,
+    )
     smoother.update(intent(pan=100.0, tilt=-100.0), now_monotonic_seconds=1.0)
     changed = smoother.update(
         intent(pan=-30.0, tilt=45.0, sampled_at=1.1, **change),
@@ -178,6 +312,25 @@ def test_filter_resets_after_previous_sample_ttl_expires() -> None:
         now_monotonic_seconds=1.2,
     )
 
+    assert resumed.reset_reason is FilterResetReason.STALE_INPUT_GAP
+    assert resumed.pan_angle_deg == -5.0
+
+
+def test_expired_input_is_rejected_and_next_sample_replays_from_last_valid_state() -> None:
+    smoother = PositionStreamInputFilter(time_constant_seconds=0.2)
+    first = intent(pan=10.0, sequence=1, sampled_at=1.0, ttl=0.1)
+    smoother.update(first, now_monotonic_seconds=1.0)
+
+    with pytest.raises(ValueError, match="expired"):
+        smoother.update(
+            intent(pan=100.0, sequence=2, sampled_at=1.05, ttl=0.1),
+            now_monotonic_seconds=1.2,
+        )
+
+    resumed = smoother.update(
+        intent(pan=-5.0, sequence=2, sampled_at=1.21, ttl=0.5),
+        now_monotonic_seconds=1.21,
+    )
     assert resumed.reset_reason is FilterResetReason.STALE_INPUT_GAP
     assert resumed.pan_angle_deg == -5.0
 
