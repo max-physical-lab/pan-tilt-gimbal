@@ -44,6 +44,63 @@ class PollingOwner(Protocol):
 
 Preflight = Callable[[], Mapping[str, Any]]
 CurrentOwner = Callable[[], PollingOwner | None]
+DEFAULT_POLL_INTERVAL_US = 50_000
+MIN_POLL_INTERVAL_US = 1_000
+MAX_POLL_INTERVAL_US = 1_000_000
+
+
+def _resolve_poll_interval_us(*, poll_interval_ms: int | None, poll_interval_us: int | None) -> int:
+    if poll_interval_ms is not None and poll_interval_us is not None:
+        raise ValueError("provide only one of poll_interval_ms or poll_interval_us")
+    if poll_interval_ms is None and poll_interval_us is None:
+        return DEFAULT_POLL_INTERVAL_US
+    if poll_interval_us is not None:
+        if type(poll_interval_us) is not int or not MIN_POLL_INTERVAL_US <= poll_interval_us <= MAX_POLL_INTERVAL_US:
+            raise ValueError(
+                f"poll_interval_us must be an integer from {MIN_POLL_INTERVAL_US} to {MAX_POLL_INTERVAL_US}"
+            )
+        return poll_interval_us
+    if type(poll_interval_ms) is not int or not 20 <= poll_interval_ms <= 1000:
+        raise ValueError("poll_interval_ms must be an integer from 20 to 1000")
+    return poll_interval_ms * 1000
+
+
+@dataclass(frozen=True, slots=True)
+class _PollDeadline:
+    should_poll: bool
+    missed_slots: int
+    deadline_us: int
+    late_by_us: int
+
+
+class _PerAxisPollSchedule:
+    """Keep absolute poll deadlines independent for every CAN node."""
+
+    def __init__(self, node_ids: tuple[int, ...], *, interval_us: int, started_us: int) -> None:
+        self.interval_us = interval_us
+        self._deadline_us = {node_id: started_us + interval_us for node_id in node_ids}
+
+    def inspect(self, node_id: int, *, now_us: int) -> _PollDeadline | None:
+        deadline_us = self._deadline_us[node_id]
+        if now_us < deadline_us:
+            return None
+        late_by_us = now_us - deadline_us
+        if late_by_us >= self.interval_us:
+            # Drop every elapsed slot, including one due at `now_us`, and move
+            # strictly into the future. Never issue catch-up polls.
+            missed_slots = late_by_us // self.interval_us + 1
+            next_deadline_us = deadline_us + missed_slots * self.interval_us
+            self._deadline_us[node_id] = next_deadline_us
+            return _PollDeadline(False, missed_slots, next_deadline_us, late_by_us)
+        return _PollDeadline(True, 0, deadline_us, late_by_us)
+
+    def complete_attempt(self, node_id: int, *, attempted_at_us: int) -> None:
+        # Anchor only this axis to the actual owner attempt time. This absorbs
+        # ordinary scheduler lateness without allowing an early next request.
+        self._deadline_us[node_id] = max(self._deadline_us[node_id], attempted_at_us) + self.interval_us
+
+    def next_deadline_us(self) -> int:
+        return min(self._deadline_us.values())
 
 
 @dataclass(frozen=True, slots=True)
@@ -51,8 +108,10 @@ class StationaryCaptureSnapshot:
     session_id: str | None
     state: str
     poll_interval_ms: int | None
+    poll_interval_us: int | None
     poll_requests_accepted: Mapping[int, int]
     poll_request_skips: Mapping[int, int]
+    poll_deadline_misses: Mapping[int, int]
     poll_attempt_outcomes: Mapping[int, Mapping[str, int]]
     owner_identity_stable: bool | None
     evidence: Mapping[str, Any] | None
@@ -64,8 +123,10 @@ class StationaryCaptureSnapshot:
             "session_id": self.session_id,
             "state": self.state,
             "poll_interval_ms": self.poll_interval_ms,
+            "poll_interval_us": self.poll_interval_us,
             "poll_requests_accepted": {str(k): v for k, v in self.poll_requests_accepted.items()},
             "poll_request_skips": {str(k): v for k, v in self.poll_request_skips.items()},
+            "poll_deadline_misses": {str(k): v for k, v in self.poll_deadline_misses.items()},
             "poll_attempt_outcomes": {
                 str(node): dict(outcomes) for node, outcomes in self.poll_attempt_outcomes.items()
             },
@@ -85,17 +146,19 @@ class StationaryEncoderCaptureSession:
         archive_root: Path,
         preflight: Preflight,
         current_owner: CurrentOwner,
-        poll_interval_ms: int = 50,
-        monotonic: Callable[[], float] = time.monotonic,
+        poll_interval_ms: int | None = None,
+        poll_interval_us: int | None = None,
+        monotonic_ns: Callable[[], int] = time.monotonic_ns,
     ) -> None:
-        if type(poll_interval_ms) is not int or not 20 <= poll_interval_ms <= 1000:
-            raise ValueError("poll_interval_ms must be an integer from 20 to 1000")
+        self.poll_interval_us = _resolve_poll_interval_us(
+            poll_interval_ms=poll_interval_ms,
+            poll_interval_us=poll_interval_us,
+        )
         self.session_id = f"stationary-encoder-{uuid.uuid4().hex}"
         self.archive_root = Path(archive_root)
         self.preflight = preflight
         self.current_owner = current_owner
-        self.poll_interval_ms = poll_interval_ms
-        self._monotonic = monotonic
+        self._monotonic_ns = monotonic_ns
         self._lock = threading.RLock()
         self._finalize_lock = threading.Lock()
         self._stop = threading.Event()
@@ -110,6 +173,7 @@ class StationaryEncoderCaptureSession:
         self._outcome_decided = False
         self._accepted: dict[int, int] = {}
         self._skipped: dict[int, int] = {}
+        self._deadline_misses: dict[int, int] = {}
         self._attempt_outcomes: dict[int, dict[str, int]] = {}
         self._required_axes: tuple[int, ...] = ()
         self._evidence: Phase1StudyEvidenceSession | None = None
@@ -137,7 +201,9 @@ class StationaryEncoderCaptureSession:
             self._required_axes = tuple(axes_to_node)
             self._accepted = {node: 0 for node in axes_to_node.values()}
             self._skipped = {node: 0 for node in axes_to_node.values()}
+            self._deadline_misses = {node: 0 for node in axes_to_node.values()}
             self._attempt_outcomes = {node: {} for node in axes_to_node.values()}
+
             def current_feedback() -> EncoderSampleWindowSource | None:
                 active_owner = self.current_owner()
                 return None if active_owner is None else active_owner.encoder_feedback
@@ -148,11 +214,15 @@ class StationaryEncoderCaptureSession:
                 current_feedback=current_feedback,
             )
             self._evidence.start()
-            self._append_event("stationary_polling_started", {
-                "poll_interval_ms": self.poll_interval_ms,
-                "axes_to_node": {str(axis): node for axis, node in axes_to_node.items()},
-                "stationary_preflight": dict(result),
-            })
+            self._append_event(
+                "stationary_polling_started",
+                {
+                    "poll_interval_ms": self._legacy_poll_interval_ms(),
+                    "poll_interval_us": self.poll_interval_us,
+                    "axes_to_node": {str(axis): node for axis, node in axes_to_node.items()},
+                    "stationary_preflight": dict(result),
+                },
+            )
             with self._lock:
                 self._state = "capturing"
                 self._worker = threading.Thread(
@@ -188,6 +258,7 @@ class StationaryEncoderCaptureSession:
             finalization = self._finalization
             accepted = dict(self._accepted)
             skipped = dict(self._skipped)
+            deadline_misses = dict(self._deadline_misses)
             outcomes = {node: dict(values) for node, values in self._attempt_outcomes.items()}
         evidence_snapshot: Mapping[str, Any] | None = None
         if evidence_session is not None:
@@ -209,9 +280,11 @@ class StationaryEncoderCaptureSession:
         return StationaryCaptureSnapshot(
             session_id=self.session_id,
             state=state,
-            poll_interval_ms=self.poll_interval_ms,
+            poll_interval_ms=self._legacy_poll_interval_ms(),
+            poll_interval_us=self.poll_interval_us,
             poll_requests_accepted=accepted,
             poll_request_skips=skipped,
+            poll_deadline_misses=deadline_misses,
             poll_attempt_outcomes=outcomes,
             owner_identity_stable=owner_stable,
             evidence=evidence_snapshot,
@@ -221,18 +294,42 @@ class StationaryEncoderCaptureSession:
 
     def _poll_loop(self) -> None:
         assert self._owner is not None
-        interval_seconds = self.poll_interval_ms / 1000.0
+        interval_seconds = self.poll_interval_us / 1_000_000
         nodes = tuple(self._owner.encoder_feedback.axis_to_node.values())
+        schedule = _PerAxisPollSchedule(
+            nodes,
+            interval_us=self.poll_interval_us,
+            started_us=self._monotonic_ns() // 1000,
+        )
         try:
             while not self._stop.is_set():
                 if self.current_owner() is not self._owner:
                     raise RuntimeError("CAN owner was replaced during stationary Encoder capture")
                 assert self._evidence is not None
                 self._evidence.assert_healthy()
-                cycle_started = self._monotonic()
                 for node_id in nodes:
                     if self._stop.is_set():
                         break
+                    now_us = self._monotonic_ns() // 1000
+                    deadline = schedule.inspect(node_id, now_us=now_us)
+                    if deadline is None:
+                        continue
+                    if not deadline.should_poll:
+                        with self._lock:
+                            self._deadline_misses[node_id] = (
+                                self._deadline_misses.get(node_id, 0) + deadline.missed_slots
+                            )
+                        self._append_event(
+                            "stationary_encoder_poll_deadline_missed",
+                            {
+                                "node_id": node_id,
+                                "missed_slots": deadline.missed_slots,
+                                "late_by_us": deadline.late_by_us,
+                                "observed_at_monotonic_us": now_us,
+                                "next_deadline_monotonic_us": deadline.deadline_us,
+                            },
+                        )
+                        continue
                     write_timeout = min(0.02, interval_seconds / 2)
                     detailed_request = getattr(self._owner, "request_encoder_poll_attempt", None)
                     if callable(detailed_request):
@@ -253,26 +350,34 @@ class StationaryEncoderCaptureSession:
                         )
                         reason = None if ticket is not None else "legacy_none_unattributed"
                         detail = None
-                        attempted_at_ns = int(self._monotonic() * 1_000_000_000)
+                        attempted_at_ns = self._monotonic_ns()
+                    schedule.complete_attempt(
+                        node_id,
+                        attempted_at_us=attempted_at_ns // 1000,
+                    )
                     outcome = "ticket_returned" if ticket is not None else str(reason)
                     with self._lock:
                         target = self._accepted if ticket is not None else self._skipped
                         target[node_id] = target.get(node_id, 0) + 1
                         counts = self._attempt_outcomes.setdefault(node_id, {})
                         counts[outcome] = counts.get(outcome, 0) + 1
-                    self._append_event("stationary_encoder_poll_attempt", {
-                        "node_id": node_id,
-                        "attempted_at_monotonic_ns": attempted_at_ns,
-                        "outcome": "ticket_returned" if ticket is not None else "skipped",
-                        "reason": reason,
-                        "detail": detail,
-                        "request_sequence": None if ticket is None else getattr(ticket, "request_sequence", None),
-                        "ticket_requested_at_monotonic_ns": (
-                            None if ticket is None else getattr(ticket, "requested_at_monotonic_ns", None)
-                        ),
-                    })
-                elapsed = self._monotonic() - cycle_started
-                self._stop.wait(max(0.001, interval_seconds - elapsed))
+                    self._append_event(
+                        "stationary_encoder_poll_attempt",
+                        {
+                            "node_id": node_id,
+                            "attempted_at_monotonic_ns": attempted_at_ns,
+                            "outcome": "ticket_returned" if ticket is not None else "skipped",
+                            "reason": reason,
+                            "detail": detail,
+                            "request_sequence": None if ticket is None else getattr(ticket, "request_sequence", None),
+                            "ticket_requested_at_monotonic_ns": (
+                                None if ticket is None else getattr(ticket, "requested_at_monotonic_ns", None)
+                            ),
+                            "poll_interval_us": self.poll_interval_us,
+                        },
+                    )
+                wait_us = schedule.next_deadline_us() - self._monotonic_ns() // 1000
+                self._stop.wait(max(0.0001, wait_us / 1_000_000))
         except Exception as error:
             poll_error = f"{type(error).__name__}: {error}"
             with self._lock:
@@ -318,13 +423,16 @@ class StationaryEncoderCaptureSession:
         with self._lock:
             accepted = dict(self._accepted)
             skipped = dict(self._skipped)
-        error = self._try_append_event("stationary_polling_finished", {
-            "poll_requests_accepted": {str(k): v for k, v in accepted.items()},
-            "poll_request_skips": {str(k): v for k, v in skipped.items()},
-            "poll_attempt_outcomes": {
-                str(node): dict(values) for node, values in self._attempt_outcomes.items()
+            deadline_misses = dict(self._deadline_misses)
+        error = self._try_append_event(
+            "stationary_polling_finished",
+            {
+                "poll_requests_accepted": {str(k): v for k, v in accepted.items()},
+                "poll_request_skips": {str(k): v for k, v in skipped.items()},
+                "poll_deadline_misses": {str(k): v for k, v in deadline_misses.items()},
+                "poll_attempt_outcomes": {str(node): dict(values) for node, values in self._attempt_outcomes.items()},
             },
-        })
+        )
         if error is not None:
             event_errors.append(error)
         if event_errors:
@@ -437,6 +545,9 @@ class StationaryEncoderCaptureSession:
             return f"{name} archive event failed: {type(error).__name__}: {error}"
         return None
 
+    def _legacy_poll_interval_ms(self) -> int | None:
+        return self.poll_interval_us // 1000 if self.poll_interval_us % 1000 == 0 else None
+
 
 class StationaryEncoderCaptureService:
     """Single-active-session manager for the API boundary."""
@@ -454,7 +565,12 @@ class StationaryEncoderCaptureService:
         self._lock = threading.RLock()
         self._session: StationaryEncoderCaptureSession | None = None
 
-    def start(self, *, poll_interval_ms: int = 50) -> StationaryCaptureSnapshot:
+    def start(
+        self,
+        *,
+        poll_interval_ms: int | None = None,
+        poll_interval_us: int | None = None,
+    ) -> StationaryCaptureSnapshot:
         with self._lock:
             if self._session is not None:
                 prior = self._session.status()
@@ -478,6 +594,7 @@ class StationaryEncoderCaptureService:
                 preflight=self.preflight,
                 current_owner=self.current_owner,
                 poll_interval_ms=poll_interval_ms,
+                poll_interval_us=poll_interval_us,
             )
             self._session = session
         return session.start()
@@ -504,8 +621,10 @@ class StationaryEncoderCaptureService:
             session_id=None,
             state="idle",
             poll_interval_ms=None,
+            poll_interval_us=None,
             poll_requests_accepted={},
             poll_request_skips={},
+            poll_deadline_misses={},
             poll_attempt_outcomes={},
             owner_identity_stable=None,
             evidence=None,

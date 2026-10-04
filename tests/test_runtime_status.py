@@ -30,6 +30,7 @@ def test_control_runtime_status_inventory_matches_release_artifacts() -> None:
     assert "src/gimbalctl/position_controller.py" in artifacts
     assert "src/gimbalctl/motion_snapshot.py" in artifacts
     assert "tools/gimbal_camera_host.py" in artifacts
+    assert "tools/encoder_poll_capture_routes.py" in artifacts
     assert artifacts == release.CONTROL_RUNTIME_ARTIFACTS
 
 

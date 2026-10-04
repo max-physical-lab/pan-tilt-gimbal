@@ -110,9 +110,17 @@ Lyra 已完成兩次 owner-backed 靜止 polling capture，實測細節見下方
 
 ## Owner-backed 靜止 polling capture（已發布並完成一輪實機 canary）
 
-透過既有 monolithic CAN owner 增加 `POST /api/experiment/encoder-poll-capture`（`start`／`cancel`／`finalize`）及 `GET /api/experiment/encoder-poll-capture/status`。服務只向 owner 的有界 poll scheduler 提交 0x35 查詢，再由既有 RX ring 與 Phase 1 append-only evidence/archive 保存每筆實收 frame；不另開 CAN、也不切換馬達電源、使能或位置。預設每軸請求間隔 50 ms，可在 20–1000 ms 設定。起始檢查須讀回 GPIO17 開啟、兩軸 CAN disabled、RPM=0、沒有 position reference／motion／速度 lease，且每軸 auto-return 已確認 disabled。擷取期間保留單一 session，阻擋一般馬達、位置、auto-return 與 GPIO17 變更；取消或安全 stop 會使 session 以 partial outcome 封存。Owner 更換、capture ring 缺序和 archive 丟列會保留為明確 partial 原因。每筆 frame 保存收到時間、來源、process receive sequence、request sequence 與完整 0x35 frame bytes。
+透過既有 monolithic CAN owner 增加 `POST /api/experiment/encoder-poll-capture`（`start`／`cancel`／`finalize`）及 `GET /api/experiment/encoder-poll-capture/status`。服務只向 owner 的有界 poll scheduler 提交 0x35 查詢，再由既有 RX ring 與 Phase 1 append-only evidence/archive 保存每筆實收 frame；不另開 CAN、也不切換馬達電源、使能或位置。預設每軸請求間隔 50,000 µs；新欄位 `poll_interval_us` 接受 1,000–1,000,000 µs，舊 `poll_interval_ms` 呼叫仍接受 20–1,000 ms，兩欄不能同時提供。這些值只表示排程目標，不代表實際收到頻率。起始檢查須讀回 GPIO17 開啟、兩軸 CAN disabled、RPM=0、沒有 position reference／motion／速度 lease，且每軸 auto-return 已確認 disabled。擷取期間保留單一 session，阻擋一般馬達、位置、auto-return 與 GPIO17 變更；取消或安全 stop 會使 session 以 partial outcome 封存。Owner 更換、capture ring 缺序和 archive 丟列會保留為明確 partial 原因。每筆 frame 保存收到時間、來源、process receive sequence、request sequence 與完整 0x35 frame bytes。
 
 無資料缺口且操作者正常 finalize 時，manifest 以 `stationary_encoder_capture_completed` 標為 complete；這只表示靜止取樣證據封存完整，不代表 Phase 1 動態研究完成。取消、owner 更換、ring gap 或 archive loss 仍標為 partial。此 outcome 透過 archive sealer 的明確 opt-in 加入，既有 frozen motion-study outcome 集合維持不變。
+
+### Owner-bound polling 排程里程碑（程式切片，尚待合併與實測）
+
+`StationaryEncoderCaptureSession` 為每個 CAN node 維護獨立 monotonic absolute deadline，deadline 以整數微秒表示；Pan/Tilt 各自根據該軸實際 poll attempt 推進，下軸寫入耗時不會改寫另一軸的相位。首次 poll 安排在 session 起始時間加一個完整週期，讓 owner 先前的每軸 `last_poll_requested_at` guard 自然走完；`CanOwnerRuntime` guard 保留為最後一道防線，若發生 `rate_limit_not_due`，它仍會在 `poll_attempt_outcomes` 中獨立計數。若 worker 落後至少一個完整週期，過期 slot 會計為 `poll_deadline_misses`，deadline 直接跳到未來，不補送一串 catch-up polls。微秒設定與每軸排程 miss 數會寫進 session status 和 evidence event；`poll_interval_ms` 只對整數毫秒提供相容值，非整數毫秒時為 null。
+
+離線假時鐘驗收門檻包括：50 ms 雙軸長序列不因共同 cycle 使 Tilt 系統性被 guard 拒絕；12,500 µs（80 Hz）每軸沒有提前排程且無補送 burst；延遲週期有可核對 miss 計數；起始時距 owner 最近輪詢不足一週期也不會提早查詢。設定更快週期只能用來量測能力，是否達標依封存 Encoder receive timestamps 的實測率和 deadline/rate-guard 統計判斷。
+
+**實測界線：**本程式切片本身不含 Lyra deploy 或硬體測試。既有 50 ms capture 都由舊共同-cycle scheduler 產生，不能當成此修正的驗證。合併後先以 12,500 µs 做靜止雙軸 capture，從 raw `0x35` 收件 timestamp 計算每軸間隔分布及實收率，並檢查 scheduler deadline miss、`rate_limit_not_due`、timeout、ring/archive gap；只有封存資料完整且兩軸實測結果達到研究門檻，才記為 80 Hz 可用。後續仍需另測較快週期、F5 併行負載及動態資料新鮮度，不得把 fake-clock 通過寫成實機達標。
 
 ### 實機靜止 polling canary（2026-10-04）
 

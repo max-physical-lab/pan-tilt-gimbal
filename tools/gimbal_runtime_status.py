@@ -85,6 +85,7 @@ COMPONENTS: dict[str, dict[str, Any]] = {
             "src/gimbalctl/auto_return_encoder_capture.py",
             "tools/gimbal_control_api.py",
             "tools/encoder_auto_return_capture_routes.py",
+            "tools/encoder_poll_capture_routes.py",
             "tools/gimbal_camera_host.py",
         ),
         "health_url": "http://100.99.30.38:8765/api/status",

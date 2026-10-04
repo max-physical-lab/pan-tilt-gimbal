@@ -289,6 +289,7 @@ def test_control_runtime_artifact_closure_covers_api_imports_and_runtime_identit
     assert set(_control_api_identity_paths()) == set(package_artifacts) | {
         "tools/gimbal_camera_host.py",
         "tools/encoder_auto_return_capture_routes.py",
+        "tools/encoder_poll_capture_routes.py",
     }
     assert set(package_artifacts) <= release.CONTROL_RUNTIME_PATHS
     assert release.CONTROL_RUNTIME_ARTIFACTS == control_runtime_deploy.ARTIFACT_PATHS
@@ -305,6 +306,7 @@ def test_control_runtime_artifact_closure_covers_api_imports_and_runtime_identit
         "src/gimbalctl/stationary_encoder_capture.py",
         "src/gimbalctl/auto_return_encoder_capture.py",
         "tools/encoder_auto_return_capture_routes.py",
+        "tools/encoder_poll_capture_routes.py",
         "src/gimbalctl/can_rx_dispatcher.py",
         "src/gimbalctl/can_tx_scheduler.py",
         "src/gimbalctl/encoder_feedback.py",
@@ -658,6 +660,7 @@ def test_control_runtime_api_facade_and_local_panel_paths_have_explicit_owners()
     assert release.component_for_path("tools/gimbal_control_core.py") == "gimbal-api"
     assert release.component_for_path("tools/gimbal_control_start_guard.py") == "gimbal-control-runtime"
     assert release.component_for_path("tools/encoder_auto_return_capture_routes.py") == "gimbal-control-runtime"
+    assert release.component_for_path("tools/encoder_poll_capture_routes.py") == "gimbal-control-runtime"
     assert release.component_for_path("tools/gimbal_camera_host.py") == "gimbal-control-runtime"
     assert release.component_for_path("src/gimbalctl/control_rpc.py") == "gimbal-api"
     assert release.component_for_path("deploy/pan-tilt-gimbal-control.service") == "gimbal-api"

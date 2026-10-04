@@ -1950,9 +1950,14 @@ def test_stationary_encoder_capture_http_lifecycle_and_mutation_replay() -> None
     calls = []
 
     class FakeCapture:
-        def start(self, *, poll_interval_ms=50):
-            calls.append(("start", poll_interval_ms))
-            return SimpleNamespace(as_dict=lambda: {"state": "capturing", "session_id": "stationary-1"})
+        def start(self, *, poll_interval_ms=None, poll_interval_us=None):
+            calls.append(("start", poll_interval_ms, poll_interval_us))
+            return SimpleNamespace(as_dict=lambda: {
+                "state": "capturing",
+                "session_id": "stationary-1",
+                "poll_interval_ms": poll_interval_ms,
+                "poll_interval_us": poll_interval_us,
+            })
 
         def status(self):
             return SimpleNamespace(as_dict=lambda: {"state": "capturing", "session_id": "stationary-1"})
@@ -1967,9 +1972,12 @@ def test_stationary_encoder_capture_http_lifecycle_and_mutation_replay() -> None
 
     state = SimpleNamespace(
         stationary_encoder_capture=FakeCapture(),
-        start_stationary_encoder_capture=lambda interval: state.stationary_encoder_capture.start(
-            poll_interval_ms=interval
-        ).as_dict(),
+        start_stationary_encoder_capture=lambda interval=None, *, poll_interval_us=None: (
+            state.stationary_encoder_capture.start(
+                poll_interval_ms=interval,
+                poll_interval_us=poll_interval_us,
+            ).as_dict()
+        ),
         finish_stationary_encoder_capture=lambda *, cancel: (
             state.stationary_encoder_capture.cancel()
             if cancel
@@ -2007,7 +2015,21 @@ def test_stationary_encoder_capture_http_lifecycle_and_mutation_replay() -> None
         )
         with urlopen(replay, timeout=2) as response:
             assert json.load(response)["capture"]["state"] == "completed"
-        assert calls == [("start", 50), ("finalize", None)]
+        microsecond_start = Request(
+            f"{base_url}/api/experiment/encoder-poll-capture",
+            data=b'{"action":"start","poll_interval_us":12500}',
+            headers=_mutation_headers(),
+            method="POST",
+        )
+        with urlopen(microsecond_start, timeout=2) as response:
+            capture = json.load(response)["capture"]
+            assert capture["poll_interval_us"] == 12_500
+            assert capture["poll_interval_ms"] is None
+        assert calls == [
+            ("start", 50, None),
+            ("finalize", None),
+            ("start", None, 12_500),
+        ]
     finally:
         server.shutdown()
         thread.join(timeout=2)

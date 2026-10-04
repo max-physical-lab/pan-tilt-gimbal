@@ -54,6 +54,7 @@ from gimbalctl.encoder_feedback import AutoReturnCleanupError  # noqa: E402
 from gimbalctl.stationary_encoder_capture import StationaryEncoderCaptureService  # noqa: E402
 from gimbalctl.auto_return_encoder_capture import AutoReturnEncoderCaptureService  # noqa: E402
 import encoder_auto_return_capture_routes  # noqa: E402
+import encoder_poll_capture_routes  # noqa: E402
 from gimbalctl.axis_calibration import (  # noqa: E402
     PAN_GEAR_REDUCTION_RATIO,
     motor_degrees_to_platform_degrees,
@@ -147,6 +148,7 @@ CONTROL_RUNTIME_ARTIFACT_PATHS = (
     ROOT / "src" / "gimbalctl" / "phase1_study_evidence_session.py",
     ROOT / "src" / "gimbalctl" / "stationary_encoder_capture.py",
     ROOT / "src" / "gimbalctl" / "auto_return_encoder_capture.py",
+    ROOT / "tools" / "encoder_poll_capture_routes.py",
     ROOT / "tools" / "encoder_auto_return_capture_routes.py",
     ROOT / "tools" / "gimbal_camera_host.py",
 )
@@ -1377,13 +1379,26 @@ class ApiState:
         finally:
             self.io_lock.release()
 
-    def start_stationary_encoder_capture(self, poll_interval_ms: int = 50) -> dict[str, Any]:
+    def start_stationary_encoder_capture(
+        self,
+        poll_interval_ms: int | None = None,
+        *,
+        poll_interval_us: int | None = None,
+    ) -> dict[str, Any]:
+        if poll_interval_ms is not None and poll_interval_us is not None:
+            raise ValueError("provide only one of poll_interval_ms or poll_interval_us")
         with self._motor_command_gate:
             if getattr(self, "_stationary_encoder_capture_reserved", False):
                 raise RuntimeError("a stationary Encoder capture already owns CAN polling")
             self._stationary_encoder_capture_reserved = True
             try:
-                return self.stationary_encoder_capture.start(poll_interval_ms=poll_interval_ms).as_dict()
+                if poll_interval_us is not None:
+                    snapshot = self.stationary_encoder_capture.start(poll_interval_us=poll_interval_us)
+                elif poll_interval_ms is not None:
+                    snapshot = self.stationary_encoder_capture.start(poll_interval_ms=poll_interval_ms)
+                else:
+                    snapshot = self.stationary_encoder_capture.start()
+                return snapshot.as_dict()
             except Exception:
                 capture = self.stationary_encoder_capture.status().as_dict()
                 if capture.get("evidence") is None:
@@ -5674,10 +5689,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(HTTPStatus.OK, {"status": "ok", "experiment": self.state.experiment_runtime.snapshot()})
                 return
             if path == "/api/experiment/encoder-poll-capture/status":
-                self._json(HTTPStatus.OK, {
-                    "status": "ok",
-                    "capture": self.state.stationary_encoder_capture.status().as_dict(),
-                })
+                self._json(HTTPStatus.OK, encoder_poll_capture_routes.status_response(self.state))
                 return
             if path == "/api/experiment/encoder-auto-return-capture/status":
                 self._json(HTTPStatus.OK, encoder_auto_return_capture_routes.status_response(self.state))
@@ -5909,32 +5921,8 @@ class Handler(BaseHTTPRequestHandler):
         client = self.client_address[0] if self.client_address else None
         try:
             if path == "/api/experiment/encoder-poll-capture":
-                try:
-                    action = payload.get("action")
-                    if action == "start":
-                        if set(payload) - {"action", "poll_interval_ms"}:
-                            raise ValueError("start accepts action and optional poll_interval_ms")
-                        interval = payload.get("poll_interval_ms", 50)
-                        if type(interval) is not int:
-                            raise ValueError("poll_interval_ms must be an integer")
-                        capture = self.state.start_stationary_encoder_capture(interval)
-                    elif action == "cancel":
-                        if set(payload) != {"action"}:
-                            raise ValueError("cancel accepts only action")
-                        capture = self.state.finish_stationary_encoder_capture(cancel=True)
-                    elif action == "finalize":
-                        if set(payload) != {"action"}:
-                            raise ValueError("finalize accepts only action")
-                        capture = self.state.finish_stationary_encoder_capture(cancel=False)
-                    else:
-                        raise ValueError("action must be start, cancel, or finalize")
-                except ValueError as error:
-                    self._json(HTTPStatus.BAD_REQUEST, {"status": "error", "message": str(error)})
-                    return
-                except RuntimeError as error:
-                    self._json(HTTPStatus.CONFLICT, {"status": "error", "message": str(error)})
-                    return
-                self._json(HTTPStatus.OK, {"status": "ok", "capture": capture})
+                status, body = encoder_poll_capture_routes.post_response(self.state, payload)
+                self._json(status, body)
                 return
             if path == "/api/experiment/encoder-auto-return-capture":
                 status, body = encoder_auto_return_capture_routes.post_response(self.state, payload)

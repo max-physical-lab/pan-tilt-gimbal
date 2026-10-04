@@ -10,7 +10,10 @@ import pytest
 
 from gimbalctl.encoder_feedback import EncoderAxisSampleWindow, EncoderSample, PollAttempt, PollTicket
 from gimbalctl.gimbal_can import CanFrame, checksum
-from gimbalctl.stationary_encoder_capture import StationaryEncoderCaptureService
+from gimbalctl.stationary_encoder_capture import (
+    StationaryEncoderCaptureService,
+    StationaryEncoderCaptureSession,
+)
 
 
 class _Feedback:
@@ -206,6 +209,81 @@ def test_stationary_capture_archives_each_ticket_and_categorized_skip(tmp_path) 
     assert all(row["reason"] == "rate_limit_not_due" for row in skips)
     assert all(row["request_sequence"] is not None for row in tickets)
     assert all(row["ticket_requested_at_monotonic_ns"] is not None for row in tickets)
+
+
+def test_stationary_capture_keeps_exact_microsecond_interval_in_session_evidence(tmp_path) -> None:
+    class MicrosecondOwner(_Owner):
+        def request_encoder_poll_attempt(self, node_id, *, interval_seconds, write_timeout):
+            assert interval_seconds == 0.0125
+            assert write_timeout == 0.00625
+            self.polls[node_id] += 1
+            self.encoder_feedback.publish(node_id)
+            now_ns = time.monotonic_ns()
+            ticket = PollTicket(node_id, self.polls[node_id], now_ns / 1_000_000_000, now_ns)
+            return PollAttempt(now_ns, ticket=ticket)
+
+    owner = MicrosecondOwner()
+    service = _service(tmp_path, [owner])
+    started = service.start(poll_interval_us=12_500)
+
+    assert started.poll_interval_us == 12_500
+    assert started.poll_interval_ms is None
+    _wait_until(lambda: all(count >= 1 for count in owner.polls.values()))
+    result = service.finalize()
+
+    assert result.poll_interval_us == 12_500
+    assert result.poll_interval_ms is None
+    assert result.poll_deadline_misses == {1: 0, 2: 0}
+    archive = tmp_path / started.session_id / "encoder-evidence" / started.session_id
+    events = [json.loads(line) for line in (archive / "events.jsonl").read_text().splitlines()]
+    start_event = next(row for row in events if row["name"] == "stationary_polling_started")
+    assert start_event["data"]["poll_interval_us"] == 12_500
+    assert start_event["data"]["poll_interval_ms"] is None
+
+
+def test_stationary_capture_exports_deadline_misses_without_catch_up_polling(tmp_path) -> None:
+    class OffsetClock:
+        offset_ns = 0
+
+        def monotonic_ns(self) -> int:
+            return time.monotonic_ns() + self.offset_ns
+
+    clock = OffsetClock()
+
+    class DelayedOwner(_Owner):
+        def request_encoder_poll_attempt(self, node_id, *, interval_seconds, write_timeout):
+            self.polls[node_id] += 1
+            now_ns = clock.monotonic_ns()
+            self.encoder_feedback.publish(node_id)
+            ticket = PollTicket(node_id, self.polls[node_id], now_ns / 1_000_000_000, now_ns)
+            if sum(self.polls.values()) == 1:
+                clock.offset_ns += 3 * 12_500 * 1000
+            return PollAttempt(now_ns, ticket=ticket)
+
+    owner = DelayedOwner()
+    session = StationaryEncoderCaptureSession(
+        archive_root=tmp_path,
+        preflight=lambda: {
+            "ready": True,
+            "axes_to_node": {1: 1, 2: 2},
+        },
+        current_owner=lambda: owner,
+        poll_interval_us=12_500,
+        monotonic_ns=clock.monotonic_ns,
+    )
+    started = session.start()
+
+    _wait_until(lambda: sum(session.status().poll_deadline_misses.values()) > 0)
+    result = session.finalize()
+
+    assert sum(owner.polls.values()) == 1
+    assert sum(result.poll_deadline_misses.values()) > 0
+    archive = tmp_path / started.session_id / "encoder-evidence" / started.session_id
+    events = [json.loads(line) for line in (archive / "events.jsonl").read_text().splitlines()]
+    missed = [row["data"] for row in events if row["name"] == "stationary_encoder_poll_deadline_missed"]
+    assert missed
+    assert all(row["missed_slots"] > 0 for row in missed)
+    assert all(row["next_deadline_monotonic_us"] > row["observed_at_monotonic_us"] for row in missed)
 
 
 def test_stationary_capture_refuses_unrelaxed_preflight_before_archive_creation(tmp_path) -> None:

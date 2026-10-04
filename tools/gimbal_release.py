@@ -46,7 +46,7 @@ APPROVED_CAMERA_STREAM_ENGINE_SHA256 = "946dce7690303ee33bfc78eaed7bd7e051dcea27
 CONTROL_RUNTIME_DEPLOYER = "deploy/deploy-gimbal-control-runtime-release.sh"
 APPROVED_CONTROL_RUNTIME_DEPLOYER_SHA256 = "54f0ef9e665c717163405b1039d454c9af60901badb80cb45a4ab10f93c52e10"
 CONTROL_RUNTIME_ENGINE = "tools/gimbal_control_runtime_deploy.py"
-APPROVED_CONTROL_RUNTIME_ENGINE_SHA256 = "6ef51950bbdd8800fa7bda1bdf4d62fb212a9d39a2c6f2953d12aef1e6aff21a"
+APPROVED_CONTROL_RUNTIME_ENGINE_SHA256 = "a1130cc7e10b804de0acf5989ed69757d442f13ab40fa9a9c45aebb234709cbb"
 CONTROL_RUNTIME_ARTIFACTS = (
     "src/gimbalctl/__init__.py",
     "src/gimbalctl/axis_calibration.py",
@@ -92,6 +92,7 @@ CONTROL_RUNTIME_ARTIFACTS = (
     "src/gimbalctl/auto_return_encoder_capture.py",
     "tools/gimbal_control_api.py",
     "tools/encoder_auto_return_capture_routes.py",
+    "tools/encoder_poll_capture_routes.py",
     "tools/gimbal_camera_host.py",
 )
 CONTROL_RUNTIME_PREFLIGHT_CHECKS = frozenset(
@@ -863,6 +864,7 @@ CONTROL_RUNTIME_PATHS = {
     "src/gimbalctl/auto_return_encoder_capture.py",
     "tools/gimbal_control_start_guard.py",
     "tools/encoder_auto_return_capture_routes.py",
+    "tools/encoder_poll_capture_routes.py",
     "tools/gimbal_control_api.py",
     "tools/gimbal_camera_host.py",
 }
