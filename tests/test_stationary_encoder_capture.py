@@ -265,7 +265,7 @@ def test_emergency_invalidation_event_failure_still_cancels_capture(tmp_path, mo
     monkeypatch.setattr(session, "_append_event", fail_invalidation)
     result = service.invalidate_for_control_stop()
 
-    assert result.state == "cancelled"
+    assert result.state == "failed"
     assert result.finalization is not None
     assert result.finalization["complete"] is False
     assert "archive queue unavailable" in (result.error or "")

@@ -85,6 +85,8 @@ def bare_api() -> ApiState:
     api._experiment_session_id = None
     api._experiment_motion_mode = None
     api._stationary_encoder_capture_reserved = False
+    api._stationary_capture_finalize_lock = threading.Lock()
+    api._stationary_capture_finalize_thread = None
     api._speed_generation_lock = threading.Lock()
     api._can_enabled_cache = {1: True, 2: True}
     api.motion_runtime = PlannedMotionRuntime()
@@ -103,9 +105,21 @@ def test_stationary_encoder_capture_reserves_commands_and_emergency_stop_invalid
     api = bare_api()
     api._stationary_encoder_capture_reserved = True
     calls = []
-    api.finish_stationary_encoder_capture = lambda **kwargs: calls.append(("invalidate", kwargs)) or {
-        "finalization": {"sealed": True}
-    }
+    finalize_started = threading.Event()
+    finalize_release = threading.Event()
+    api.stationary_encoder_capture = SimpleNamespace(
+        request_cancel_for_control_stop=lambda: calls.append(("invalidate_request", None))
+        or SimpleNamespace(state="finalizing")
+    )
+
+    def finalize_capture(*, cancel, emergency_stop=False):
+        with api._motor_command_gate:
+            calls.append(("finalize", {"cancel": cancel, "emergency_stop": emergency_stop}))
+            finalize_started.set()
+            finalize_release.wait(timeout=2)
+            return {"state": "cancelled", "finalization": {"sealed": True, "complete": False}}
+
+    api.finish_stationary_encoder_capture = finalize_capture
 
     status, rejected = api.dispatch_motor_command(
         "/api/motor/enable", 1, lambda: calls.append(("enable", {})) or {"status": "ok"}
@@ -123,10 +137,16 @@ def test_stationary_encoder_capture_reserves_commands_and_emergency_stop_invalid
     )
     assert status == HTTPStatus.OK
     assert stopped["status"] == "stopped"
-    assert calls == [
-        ("invalidate", {"cancel": True, "emergency_stop": True}),
-        ("stop", {}),
-    ]
+    assert calls[:2] == [("invalidate_request", None), ("stop", {})]
+    assert finalize_started.wait(timeout=1)
+    assert calls[0][0] == "invalidate_request"
+    assert calls[1] == ("stop", {})
+    assert not finalize_release.is_set()
+    finalize_release.set()
+    assert api._stationary_capture_finalize_thread is not None
+    api._stationary_capture_finalize_thread.join(timeout=1)
+    assert not api._stationary_capture_finalize_thread.is_alive()
+    assert calls[-1] == ("finalize", {"cancel": True, "emergency_stop": False})
 
 
 def test_emergency_stop_continues_when_capture_invalidation_raises() -> None:
@@ -138,7 +158,13 @@ def test_emergency_stop_continues_when_capture_invalidation_raises() -> None:
         calls.append(("invalidate", kwargs))
         raise OSError("archive queue unavailable")
 
-    api.finish_stationary_encoder_capture = fail_invalidation
+    api.stationary_encoder_capture = SimpleNamespace(
+        request_cancel_for_control_stop=lambda: fail_invalidation()
+    )
+    api.finish_stationary_encoder_capture = lambda **_kwargs: (
+        api._motor_command_gate.acquire(),
+        api._motor_command_gate.release(),
+    )
     api._record_event = lambda name, **kwargs: calls.append((name, kwargs))
 
     status, result = api.dispatch_motor_command(
@@ -147,17 +173,23 @@ def test_emergency_stop_continues_when_capture_invalidation_raises() -> None:
 
     assert status == HTTPStatus.OK
     assert result == {"status": "stopped"}
-    assert calls[0] == ("invalidate", {"cancel": True, "emergency_stop": True})
-    assert calls[1][0] == "stationary_capture_emergency_invalidation_failed"
-    assert calls[2] == ("stop", {})
+    assert calls[0] == ("invalidate", {})
+    assert calls[1] == ("stop", {})
+    assert api._stationary_capture_finalize_thread is not None
+    api._stationary_capture_finalize_thread.join(timeout=1)
+    assert calls[2][0] == "stationary_capture_emergency_invalidation_failed"
 
 
 def test_planned_position_emergency_stop_continues_when_capture_invalidation_raises() -> None:
     api = bare_api()
     api._stationary_encoder_capture_reserved = True
     calls = []
-    api.finish_stationary_encoder_capture = lambda **_kwargs: (_ for _ in ()).throw(
-        OSError("archive queue unavailable")
+    api.stationary_encoder_capture = SimpleNamespace(
+        request_cancel_for_control_stop=lambda: (_ for _ in ()).throw(OSError("archive queue unavailable"))
+    )
+    api.finish_stationary_encoder_capture = lambda **_kwargs: (
+        api._motor_command_gate.acquire(),
+        api._motor_command_gate.release(),
     )
     api._record_event = lambda name, **kwargs: calls.append((name, kwargs))
 
@@ -168,8 +200,10 @@ def test_planned_position_emergency_stop_continues_when_capture_invalidation_rai
 
     assert status == HTTPStatus.OK
     assert result == {"status": "stopped"}
-    assert calls[0][0] == "stationary_capture_emergency_invalidation_failed"
-    assert calls[1] == ("stop", {})
+    assert calls[0] == ("stop", {})
+    assert api._stationary_capture_finalize_thread is not None
+    api._stationary_capture_finalize_thread.join(timeout=1)
+    assert calls[1][0] == "stationary_capture_emergency_invalidation_failed"
 
 
 def test_stationary_capture_reservation_blocks_all_motion_experiment_starts() -> None:
@@ -230,12 +264,18 @@ def test_api_state_experiment_guard_reads_capture_reservation_under_command_gate
 def test_api_close_cancels_capture_before_dropping_owner_and_retains_owner_if_worker_lives() -> None:
     api = object.__new__(ApiState)
     calls = []
+    workers_running = threading.Event()
+    workers_running.set()
+    bus_dropped = threading.Event()
     api._shutdown_workers_stopped = False
     api._stationary_encoder_capture_reserved = True
     api.stationary_encoder_capture = SimpleNamespace(
         status=lambda: SimpleNamespace(as_dict=lambda: {
             "state": "cancelled",
-            "evidence": {"workers_running": True, "poll_worker_running": False},
+            "evidence": {
+                "workers_running": workers_running.is_set(),
+                "poll_worker_running": False,
+            },
         })
     )
     api.finish_stationary_encoder_capture = lambda *, cancel: calls.append(("cancel", cancel)) or {
@@ -248,6 +288,12 @@ def test_api_close_cancels_capture_before_dropping_owner_and_retains_owner_if_wo
     api._record_event = lambda name, **kwargs: calls.append((name, kwargs))
     api._motor_command_gate = threading.RLock()
     api._position_setpoint_gate = threading.RLock()
+    api._can_owner_close_lock = threading.Lock()
+    api._can_owner_close_requested = False
+    api._can_owner_close_complete = False
+    api._can_owner_close_attempted = False
+    api._can_owner_close_reaper = None
+    api._shutdown_started_at = time.monotonic()
     for name in (
         "_safety_stop", "_motor_power_stop", "_motion_control_stop", "_motion_trace_stop",
         "_motion_trace_wakeup", "_status_stop", "_health_stop", "_status_wakeup",
@@ -259,13 +305,23 @@ def test_api_close_cancels_capture_before_dropping_owner_and_retains_owner_if_wo
     ):
         setattr(api, name, SimpleNamespace(join=lambda **_kwargs: None))
     api.io_lock = threading.Lock()
-    api._drop_bus = lambda: calls.append(("drop_bus", {}))
+    api._drop_bus = lambda: (calls.append(("drop_bus", {})), bus_dropped.set())
 
     api.close()
 
     assert calls[0] == ("cancel", True)
     assert calls[-1][0] == "stationary_capture_shutdown_owner_close_deferred"
     assert not any(name == "drop_bus" for name, _ in calls)
+    reaper = api._can_owner_close_reaper
+    assert reaper is not None and reaper.is_alive()
+    workers_running.clear()
+    assert bus_dropped.wait(timeout=1)
+    reaper.join(timeout=1)
+    assert not reaper.is_alive()
+    assert [name for name, _ in calls].count("drop_bus") == 1
+
+    api.close()
+    assert [name for name, _ in calls].count("drop_bus") == 1
 
 
 def test_stationary_capture_reservation_serializes_against_gpio_power_mutation() -> None:

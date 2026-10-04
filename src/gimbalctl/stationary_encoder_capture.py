@@ -88,12 +88,14 @@ class StationaryEncoderCaptureSession:
         self.poll_interval_ms = poll_interval_ms
         self._monotonic = monotonic
         self._lock = threading.RLock()
+        self._finalize_lock = threading.Lock()
         self._stop = threading.Event()
         self._worker: threading.Thread | None = None
         self._owner: PollingOwner | None = None
         self._state = "created"
         self._error: str | None = None
         self._poll_error: str | None = None
+        self._invalidation_requested = False
         self._accepted: dict[int, int] = {}
         self._skipped: dict[int, int] = {}
         self._required_axes: tuple[int, ...] = ()
@@ -234,6 +236,10 @@ class StationaryEncoderCaptureSession:
             self._stop.set()
 
     def _finish(self, outcome: str) -> StationaryCaptureSnapshot:
+        with self._finalize_lock:
+            return self._finish_serialized(outcome)
+
+    def _finish_serialized(self, outcome: str) -> StationaryCaptureSnapshot:
         with self._lock:
             if self._finalization is not None:
                 return self.status()
@@ -254,6 +260,8 @@ class StationaryEncoderCaptureSession:
                     self._error = "poll worker did not stop within 5 seconds; archive remains partial"
                 return self.status()
         with self._lock:
+            if self._finish_outcome is not None:
+                outcome = self._finish_outcome
             poll_error = self._poll_error
             if poll_error is not None:
                 outcome = "failed"
@@ -264,6 +272,14 @@ class StationaryEncoderCaptureSession:
         event_errors: list[str] = []
         if poll_error is not None:
             error = self._try_append_event("stationary_polling_failed", {"reason": poll_error})
+            if error is not None:
+                event_errors.append(error)
+        with self._lock:
+            invalidation_requested = self._invalidation_requested
+        if invalidation_requested:
+            error = self._try_append_event("stationary_capture_invalidated_by_emergency_stop", {
+                "reason": "motor stop command interrupted stationary capture conditions",
+            })
             if error is not None:
                 event_errors.append(error)
         error = self._try_append_event("stationary_polling_finished", {
@@ -300,28 +316,22 @@ class StationaryEncoderCaptureSession:
 
     def invalidate_for_control_stop(self) -> StationaryCaptureSnapshot:
         """Best-effort partial finalization before an emergency stop."""
-        error = self._try_append_event("stationary_capture_invalidated_by_emergency_stop", {
-            "reason": "motor stop command interrupted stationary capture conditions",
-        })
-        if error is not None:
-            with self._lock:
-                self._error = error
-        try:
-            result = self.cancel()
-        except Exception as finalize_error:
-            with self._lock:
-                self._state = "failed"
-                self._error = "; ".join(
-                    part
-                    for part in (self._error, f"capture invalidation finalize failed: {finalize_error}")
-                    if part
-                )
-            raise
-        if error is not None and result.error is None:
-            with self._lock:
-                self._error = error
-            return self.status()
-        return result
+        self.request_cancel_for_control_stop()
+        return self.cancel()
+
+    def request_cancel_for_control_stop(self) -> StationaryCaptureSnapshot:
+        """Stop new polls immediately; a caller can finalize evidence in background."""
+        with self._lock:
+            if self._finalization is not None:
+                return self.status()
+            if self._state == "created":
+                raise RuntimeError("stationary Encoder capture has not started")
+            self._finish_outcome = "failed" if self._poll_error is not None else "cancelled"
+            self._invalidation_requested = True
+            if self._state not in {"failed", "completed", "cancelled"}:
+                self._state = "finalizing"
+            self._stop.set()
+        return self.status()
 
     def _append_event(self, name: str, data: dict[str, Any]) -> None:
         if self._evidence is not None:
@@ -377,6 +387,9 @@ class StationaryEncoderCaptureService:
 
     def invalidate_for_control_stop(self) -> StationaryCaptureSnapshot:
         return self._required_session().invalidate_for_control_stop()
+
+    def request_cancel_for_control_stop(self) -> StationaryCaptureSnapshot:
+        return self._required_session().request_cancel_for_control_stop()
 
     def status(self) -> StationaryCaptureSnapshot:
         with self._lock:

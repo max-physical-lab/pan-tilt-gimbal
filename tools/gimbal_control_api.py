@@ -226,6 +226,7 @@ API_SHUTDOWN_RETRY_IN_FLIGHT_OVERRUN_SECONDS = 2.0
 API_SHUTDOWN_RUNTIME_CLOSE_TIMEOUT_SECONDS = 15.0
 API_SHUTDOWN_PLANNED_MOTION_SETTLE_TIMEOUT_SECONDS = 15.0
 API_SHUTDOWN_WORKER_JOIN_TIMEOUTS_SECONDS = (1.0, 2.5, 1.0, 1.0, 1.0, 1.0)
+API_STATIONARY_CAPTURE_REAPER_TIMEOUT_SECONDS = 75.0
 API_SHUTDOWN_EXPLICIT_WAIT_BUDGET_SECONDS = (
     3 * API_SHUTDOWN_RUNTIME_CLOSE_TIMEOUT_SECONDS
     + API_SHUTDOWN_PLANNED_MOTION_SETTLE_TIMEOUT_SECONDS
@@ -532,6 +533,15 @@ class ApiState:
         self._status_stop = threading.Event()
         self._status_updated_at = 0.0
         self._shutdown_workers_stopped = False
+        self._stationary_capture_finalize_lock = threading.Lock()
+        self._stationary_capture_finalize_thread: threading.Thread | None = None
+        self._stationary_capture_invalidation_request_error: str | None = None
+        self._can_owner_close_lock = threading.Lock()
+        self._can_owner_close_requested = False
+        self._can_owner_close_complete = False
+        self._can_owner_close_attempted = False
+        self._can_owner_close_reaper: threading.Thread | None = None
+        self._shutdown_started_at: float | None = None
         self._status_failure_streak = 0
         self._health_lock = threading.Lock()
         self._health_stop = threading.Event()
@@ -1396,16 +1406,42 @@ class ApiState:
         return None
 
     def _invalidate_stationary_capture_for_emergency_stop(self) -> None:
-        """Try to mark capture partial, but never let evidence I/O block a stop."""
+        """Stop capture polling now and finalize its evidence after the safety command."""
+        request_error = None
         try:
-            self.finish_stationary_encoder_capture(cancel=True, emergency_stop=True)
+            self.stationary_encoder_capture.request_cancel_for_control_stop()
+        except Exception as error:
+            request_error = f"{type(error).__name__}: {error}"
+        with self._stationary_capture_finalize_lock:
+            self._stationary_capture_invalidation_request_error = request_error
+            worker = self._stationary_capture_finalize_thread
+            if worker is not None and worker.is_alive():
+                return
+            self._stationary_capture_finalize_thread = threading.Thread(
+                target=self._finalize_stationary_capture_after_emergency_stop,
+                name="stationary-encoder-emergency-finalizer",
+                daemon=False,
+            )
+            self._stationary_capture_finalize_thread.start()
+
+    def _finalize_stationary_capture_after_emergency_stop(self) -> None:
+        try:
+            capture = self.finish_stationary_encoder_capture(cancel=True)
+            request_error = self._stationary_capture_invalidation_request_error
+            if request_error is not None:
+                self._record_event(
+                    "stationary_capture_emergency_invalidation_failed",
+                    source="emergency_stop_background_finalizer",
+                    reason=request_error,
+                    details={"capture": capture, "motor_stop_will_continue": True},
+                )
         except Exception as error:
             try:
                 self._record_event(
-                    "stationary_capture_emergency_invalidation_failed",
-                    source="emergency_stop",
+                    "stationary_capture_emergency_finalize_failed",
+                    source="emergency_stop_background_finalizer",
                     reason=f"{type(error).__name__}: {error}",
-                    details={"motor_stop_will_continue": True},
+                    details={"capture": self.stationary_encoder_capture.status().as_dict()},
                 )
             except Exception:
                 pass
@@ -4089,6 +4125,8 @@ class ApiState:
                 self._status_updated_at = time.monotonic()
 
     def close(self) -> None:
+        if self._shutdown_started_at is None:
+            self._shutdown_started_at = time.monotonic()
         if not getattr(self, "_shutdown_workers_stopped", False):
             if getattr(self, "_stationary_encoder_capture_reserved", False):
                 try:
@@ -4151,22 +4189,106 @@ class ApiState:
             self._status_thread.join(timeout=status_join_timeout)
             self._health_thread.join(timeout=health_join_timeout)
             self._shutdown_workers_stopped = True
-        capture_status = self.stationary_encoder_capture.status().as_dict()
-        capture_evidence = capture_status.get("evidence")
-        capture_workers_running = isinstance(capture_evidence, dict) and (
-            capture_evidence.get("workers_running") is True
-            or capture_evidence.get("poll_worker_running") is True
+        self._request_orderly_can_owner_close()
+
+    def _stationary_capture_workers_running(self) -> bool:
+        service = getattr(self, "stationary_encoder_capture", None)
+        if service is None:
+            return False
+        try:
+            capture = service.status().as_dict()
+        except Exception:
+            return True
+        evidence = capture.get("evidence")
+        return isinstance(evidence, dict) and (
+            evidence.get("workers_running") is True
+            or evidence.get("poll_worker_running") is True
         )
-        if capture_workers_running:
-            self._record_event(
-                "stationary_capture_shutdown_owner_close_deferred",
-                source="service_shutdown",
-                reason="CAN owner retained because stationary capture workers are still active",
-                details={"capture": capture_status, "owner_retained": True},
-            )
+
+    def _request_orderly_can_owner_close(self) -> None:
+        deferred = False
+        with self._can_owner_close_lock:
+            self._can_owner_close_requested = True
+            if self._can_owner_close_complete or self._can_owner_close_attempted:
+                return
+            if self._stationary_capture_workers_running():
+                deferred = True
+                worker = self._can_owner_close_reaper
+                if worker is None or not worker.is_alive():
+                    self._can_owner_close_reaper = threading.Thread(
+                        target=self._reap_can_owner_after_capture,
+                        name="stationary-capture-can-owner-reaper",
+                        daemon=False,
+                    )
+                    self._can_owner_close_reaper.start()
+        if deferred:
+            try:
+                self._record_event(
+                    "stationary_capture_shutdown_owner_close_deferred",
+                    source="service_shutdown",
+                    reason="CAN owner retained until stationary capture workers terminate",
+                    details={"owner_retained": True},
+                )
+            except Exception:
+                pass
             return
-        with self.io_lock:
-            self._drop_bus()
+        self._reap_can_owner_after_capture()
+
+    def _reap_can_owner_after_capture(self) -> None:
+        shutdown_started_at = self._shutdown_started_at or time.monotonic()
+        deadline = shutdown_started_at + API_STATIONARY_CAPTURE_REAPER_TIMEOUT_SECONDS
+        while True:
+            if self._stationary_capture_workers_running():
+                if time.monotonic() >= deadline:
+                    with self._can_owner_close_lock:
+                        if self._can_owner_close_attempted or self._can_owner_close_complete:
+                            return
+                        self._can_owner_close_attempted = True
+                    try:
+                        self._record_event(
+                            "stationary_capture_shutdown_owner_close_timed_out",
+                            source="service_shutdown_reaper",
+                            reason=(
+                                "capture workers remained active for the 75-second reaper budget; "
+                                "CAN owner was left open until the service stop timeout"
+                            ),
+                            details={"owner_retained": True},
+                        )
+                    except Exception:
+                        pass
+                    return
+                time.sleep(0.025)
+                continue
+
+            with self._can_owner_close_lock:
+                if self._can_owner_close_complete or self._can_owner_close_attempted:
+                    return
+                if not self._can_owner_close_requested:
+                    return
+                if self._stationary_capture_workers_running():
+                    continue
+                self._can_owner_close_attempted = True
+            try:
+                with self.io_lock:
+                    if self._stationary_capture_workers_running():
+                        with self._can_owner_close_lock:
+                            self._can_owner_close_attempted = False
+                        continue
+                    self._drop_bus()
+            except Exception as error:
+                try:
+                    self._record_event(
+                        "stationary_capture_shutdown_owner_close_failed",
+                        source="service_shutdown_reaper",
+                        reason=f"{type(error).__name__}: {error}",
+                        details={"owner_retained": True},
+                    )
+                except Exception:
+                    pass
+                return
+            with self._can_owner_close_lock:
+                self._can_owner_close_complete = True
+            return
 
     def motor_status(self, *, allow_experiment_preflight: bool = False) -> dict[str, Any]:
         axes: list[dict[str, Any]] = []
