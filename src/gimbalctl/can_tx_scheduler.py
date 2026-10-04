@@ -310,7 +310,11 @@ class CanTxScheduler:
             remaining = max(0.0, deadline - time.monotonic())
             if remaining <= 0:
                 raise TimeoutError("CAN TX scheduler exceeded the auto-return write deadline")
-            self._bus.send(frame, timeout=remaining)
+            self._bus.send(
+                frame,
+                timeout=remaining,
+                deadline_monotonic=deadline,
+            )
         finally:
             if acquired:
                 self._release_write_slot()

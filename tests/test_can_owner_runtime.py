@@ -732,6 +732,76 @@ def test_auto_return_write_slot_timeout_preserves_uncertain_state_and_quarantine
         owner.close()
 
 
+def test_auto_return_transport_honors_original_deadline_after_delayed_slot_release() -> None:
+    class BoundaryDelayBus(FakeCanBus):
+        def __init__(self) -> None:
+            super().__init__()
+            self.simulate_boundary_delay = False
+            self.observed_deadline: float | None = None
+
+        def send(
+            self,
+            frame: CanFrame,
+            *,
+            timeout: float = 1.0,
+            deadline_monotonic: float | None = None,
+        ) -> None:
+            if frame.data[0] == 0x01 and self.simulate_boundary_delay:
+                self.observed_deadline = deadline_monotonic
+                # Model descheduling after the scheduler computes its remaining
+                # budget but before the transport turns timeout into a deadline.
+                time.sleep(0.07)
+                effective_deadline = time.monotonic() + timeout
+                if deadline_monotonic is not None:
+                    effective_deadline = min(effective_deadline, deadline_monotonic)
+                remaining = effective_deadline - time.monotonic()
+                if remaining > 0:
+                    time.sleep(remaining)
+                raise TimeoutError("simulated SLCAN write deadline expired")
+            super().send(
+                frame,
+                timeout=timeout,
+                deadline_monotonic=deadline_monotonic,
+            )
+
+    bus = BoundaryDelayBus()
+    owner = CanOwnerRuntime(bus, receive_timeout=0.002)
+    owner.start()
+    _mark_disable_acknowledged_for_poll_test(owner)
+    bus.simulate_boundary_delay = True
+    budget = 0.24
+    failures: list[Exception] = []
+    assert owner.tx._write_lock.acquire(timeout=0.1)
+    started_at = time.monotonic()
+    config = threading.Thread(
+        target=lambda: _capture_exception(
+            lambda: owner.encoder_feedback.configure_auto_return(1, period_ms=20, timeout=budget),
+            failures,
+        )
+    )
+    try:
+        config.start()
+        _wait_for_tx_waiters(owner, positions=0, auto_return=1)
+        time.sleep(0.08)
+    finally:
+        owner.tx._write_lock.release()
+        with owner.tx._write_condition:
+            owner.tx._write_condition.notify_all()
+    config.join(timeout=0.5)
+    try:
+        elapsed = time.monotonic() - started_at
+        assert not config.is_alive()
+        assert len(failures) == 1 and isinstance(failures[0], TimeoutError)
+        assert bus.observed_deadline is not None
+        assert budget - 0.03 <= bus.observed_deadline - started_at <= budget + 0.03
+        assert elapsed <= budget + 0.04
+        assert "0x01" not in bus.write_log
+        assert owner.encoder_feedback.metrics().axes[1].auto_return_state == "uncertain"
+    finally:
+        bus.simulate_boundary_delay = False
+        owner.close()
+
+
 def test_motion_poll_budget_stays_below_period_and_skips_infeasible_short_ticks() -> None:
     for rate_hz in (100, 500):
         period = 1.0 / rate_hz
