@@ -157,8 +157,18 @@ class Phase1StudyPath:
 
         if not isinstance(reference, CapturedEncoderReference):
             raise TypeError("reference must be an actual CapturedEncoderReference")
+        if not isinstance(profiles_by_axis, Mapping):
+            raise TypeError("profiles_by_axis must map Pan and Tilt axis IDs to MotionAxisProfile values")
         if set(profiles_by_axis) != {1, 2}:
             raise ValueError("F5 validation requires profiles for Pan (1) and Tilt (2)")
+        for axis in (1, 2):
+            profile = profiles_by_axis[axis]
+            if not isinstance(profile, MotionAxisProfile):
+                raise TypeError(f"profile for axis {axis} must be a MotionAxisProfile")
+            if profile.node_id != axis:
+                raise ValueError(
+                    f"profile for axis {axis} must have matching node_id; got {profile.node_id}"
+                )
         coordinates: list[tuple[int, int]] = []
         for waypoint in self.round_trip_waypoints:
             pair: list[int] = []

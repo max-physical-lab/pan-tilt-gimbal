@@ -95,6 +95,17 @@ def test_tilt_is_limited_by_captured_f5_field_not_an_arbitrary_degree_window() -
         path.validate_f5_targets(edge_reference, profiles)
 
 
+def test_f5_validation_rejects_mismatched_or_untyped_axis_profiles() -> None:
+    profiles = build_motion_axis_profiles({})
+    path = Phase1StudyPath((PanTiltWaypoint(0, 20),), acknowledgement())
+    reference = CapturedEncoderReference(0, 0, 1.0, "2026-10-04T12:00:00+00:00")
+
+    with pytest.raises(ValueError, match="axis 1 must have matching node_id"):
+        path.validate_f5_targets(reference, {1: profiles[2], 2: profiles[1]})
+    with pytest.raises(TypeError, match="axis 1 must be a MotionAxisProfile"):
+        path.validate_f5_targets(reference, {1: object(), 2: profiles[2]})
+
+
 def test_each_request_retains_the_same_immutable_session_path() -> None:
     path = Phase1StudyPath((PanTiltWaypoint(-10, 25),), acknowledgement())
     plan = Phase1StudyPlan(2.0, 0.5, (0.5, 0.5), path)
