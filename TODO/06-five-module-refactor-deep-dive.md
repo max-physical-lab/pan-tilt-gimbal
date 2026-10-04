@@ -441,3 +441,31 @@ The checked source confirms exactly one production `CanOwnerRuntime` constructio
 No saved release manifest or receipt with a verifiable timestamp was present in this worktree, and **no verified current Lyra readback is available to this source audit**. Therefore this source audit makes **no current deployment or live-owner claim** for `fbc9ada`; the prior `f36526f` source snapshot also was not deployment evidence. When a durable receipt is available, record it as a component-scoped control-runtime release (commit, release ID, timestamp, selected component, verifier result) and separately record fresh process identity/status. Neither release artifact closure nor source/test green status proves motor movement, Encoder freshness, or Phase 1 experiment completion.
 
 Gate 0 is updated for repository source, callers, component boundaries and evidence requirements at `fbc9ada`; live runtime classification remains pending fresh readback. Gates 1–5 and the full plans remain open as listed above. This refresh does not move any plan to DONE.
+
+## Current source audit (`e060a4a`, 2026-10-05)
+
+本節刷新並取代上一個 `fbc9ada` source audit 的目前 caller 判斷；早期 `f36526f`、`fbc9ada` 數字與狀態仍是各自日期的歷史快照。這次只檢查 `e060a4a8f4e7d9ce98f53d2b9fe896ab3f215f05` 的 source、routes、callers、tests 和 release contract；沒有部署、Lyra 讀回或硬體測試。
+
+### Current large-file inventory
+
+| File at `e060a4a` | Lines | Current responsibility / direct production use |
+|---|---:|---|
+| `tools/gimbal_control_api.py` | 6,701 | Supported monolithic composition root, CAN owner, motor/position loop, research service wiring and HTTP routes. |
+| `src/gimbalctl/motion_speed_ladder_runtime.py` | 4,750 | Legacy cap-ladder policy, worker, trace and archive runner, still constructed and exposed by monolithic API. |
+| `src/gimbalctl/motion_runtime.py` | 1,674 | Planned position lifecycle/tick/feedback/snapshot runtime, driven by the API loop which still sends F5 commands. |
+| `src/gimbalctl/motion_duration_study_runtime.py` | 1,303 | Legacy duration-candidate runner, still constructed and exposed by monolithic API. |
+| `src/gimbalctl/gimbal_can.py` | 1,256 | Protocol and SLCAN bus implementation; one approved production constructor path remains in monolithic `ApiState`. |
+| `web/gimbal_panel.html` | 3,199 | Large panel document; the UI behavior changes do not constitute the planned internal asset/module split. |
+| `src/gimbalctl/phase1_study_application.py` | 425 | Phase 1 session/application used by the rate-only study API. |
+
+These counts are exact for this checked source tree and should be recounted after later changes. They guide responsibility review; no fixed LOC ceiling substitutes for cohesion or callers.
+
+### Reconciled Phase 1 and remaining gates
+
+- **Rate qualification now has a production API caller.** `ApiState` wires `Phase1StudyService` through `Phase1StudyApiAdapter`; `phase1_study_routes.py` exposes `/api/experiment/phase1-rate-study` start/cancel, status, archive and artifact reads. `Phase1StudyService.start()` constructs `Phase1StudyApplication` with `StudyStage.RATE_QUALIFICATION_ONLY` and `candidate_port=None`. This corrects the fbc9ada-era statement that the application had no production caller. It proves source composition only, not deployment or an experiment result.
+- **Bounded `T_ref` search is still a separate missing production stage.** The rate-only session qualifies the update rate using its internally computed planner start scale and records rate-trial acceptance, cleanup and append-only evidence; it does not accept or search operator `T_ref` candidates. `phase1_study_tref_search.py` is present as source, but `Phase1StudyService.start()` fixes `StudyStage.RATE_QUALIFICATION_ONLY` and passes `candidate_port=None`; the route start schema accepts waypoints and torque-release acknowledgement, not a study stage or candidate-search request. `/api/experiment/phase1-candidate` is a distinct one-axis, one-target candidate canary with a requested `t_ref_seconds` and update rate. Remaining Gate 4 work is an explicit combined-stage request contract, production candidate-port wiring, selected-rate bounded search/repeatability acceptance, and archiving/replaying those candidate results within the production session. Do not describe either existing endpoint as the full Phase 1 workflow.
+- **Legacy runner retirement is still open.** The API continues to construct the duration-study and speed-ladder runtimes and retains their HTTP start/status/manifest/artifact routes. The speed-ladder fetch tool consumes its archive API; duration report/reader tools still consume the historical schema. Gate 4 must map active execution callers separately from offline archive readers, remove or disable old hardware execution through a deliberate compatibility change, and preserve any required read-only archive interpretation.
+- **Phase 2 still lacks a production stream sink.** `position_stream_*` are domain/test modules; no production API/core caller feeds filtered latest-wins output into F5 through the sole owner. Gate 04 requires a typed stream use case, owner-bound sink, safety/expiry/handoff behavior, and end-to-end tests before source adapters. Vision/mobile/joystick adapters remain later work against the same contract.
+- **Architecture guard remains narrow.** `tests/test_architecture_boundaries.py` checks forbidden dependency direction from `src/gimbalctl/` and reviewed direct CAN-owner/SLCAN construction sites, including selected local import patterns. It does not enforce complete ownership/caller boundaries, API responsibility decomposition, module-size trend, legacy facade removal, or general protection against god-file growth. Gate 5 remains incomplete; add guards only around stable responsibility contracts with production evidence to assert.
+
+The current supported release target remains the legacy monolith; split API/core/RPC source and artifact closure do not change its deploy-unsupported status. Treat every deployment, live CAN-owner, Encoder-quality, and motor-motion statement as unverified unless backed by a fresh component receipt/readback or experiment evidence.

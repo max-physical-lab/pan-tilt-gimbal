@@ -120,3 +120,31 @@ This snapshot was re-counted with `wc -l` and the caller/release inventory was c
 | Architecture boundary guard | `tests/test_architecture_boundaries.py` covers `src/gimbalctl/` dependency direction and reviewed direct `CanOwnerRuntime` / `SlcanBus` construction sites. | Implemented guard for those specific rules only. It does not prove module responsibility, general state ownership, broad API decomposition, or absence of god files; Gate 5 remains incomplete. | Add behavior-oriented ownership/caller checks that fail when production boundaries regress; review the test's concrete coverage on each change. |
 
 The `f36526f` snapshot above is historical, not a competing current inventory. `fbc9ada` source checks show the candidate operation's typed control port and composition adapter are in the legacy runtime artifact closure; source registration and matching hashes establish packaging eligibility, not by themselves a deployment or a hardware experiment. The full study application remains disconnected even though its modules and tests exist. Live Lyra status must be read afresh whenever it is needed; no source snapshot establishes present runtime identity or motor behavior.
+
+## Current source status (`e060a4a`, 2026-10-05)
+
+本節取代 `fbc9ada` 快照中「Phase1StudyApplication 沒有 production tools caller」的舊結論，並刷新大檔行數。歷史 commit 與其行數仍只代表原快照；以下是對 `e060a4a8f4e7d9ce98f53d2b9fe896ab3f215f05` 的 source/caller/release-contract 檢查，不代表 Lyra live process、部署或硬體結果。行數是檢視責任邊界的線索，不是品質門檻。
+
+### Current source counts
+
+| File at `e060a4a` | Lines | Source responsibility / status |
+|---|---:|---|
+| `tools/gimbal_control_api.py` | 6,701 | Supported legacy monolithic composition root; constructs the sole production CAN owner, Phase 1 rate-only study service, legacy study runners, motor/position controls and HTTP handler. |
+| `src/gimbalctl/motion_speed_ladder_runtime.py` | 4,750 | Legacy speed-cap ladder hardware runner and archive/session lifecycle; still API-wired. |
+| `src/gimbalctl/motion_runtime.py` | 1,674 | Planned position lifecycle, validation, tick production, feedback and snapshots; API loop still performs F5 output and coordinates feedback. |
+| `src/gimbalctl/motion_duration_study_runtime.py` | 1,303 | Legacy duration-candidate hardware runner; still API-wired. |
+| `src/gimbalctl/gimbal_can.py` | 1,256 | SERVO42D/SLCAN protocol and bus implementation used through the monolithic owner. |
+| `web/gimbal_panel.html` | 3,199 | Existing panel shell/client remains a large single HTML asset; panel feature release does not complete its planned module split. |
+| `src/gimbalctl/phase1_study_application.py` | 425 | Asynchronous study session/application and archive lifecycle; now used by the production rate-only service. |
+
+### Updated production caller and remaining gates
+
+| Area | Current source evidence at `e060a4a` | Remaining gate |
+|---|---|---|
+| Phase 1 rate qualification | `ApiState` composes `Phase1StudyService(Phase1StudyApiAdapter(self))`; `/api/experiment/phase1-rate-study` serves start/cancel, status and archive/artifact reads. The service creates `Phase1StudyApplication` with `StudyStage.RATE_QUALIFICATION_ONLY` and no candidate port. | This stage already records rate trials, cleanup and its append-only archive. Add an explicit combined rate-and-`T_ref` request contract, inject the candidate port, connect bounded search/repeated-candidate acceptance, and archive/replay the added stage; then verify the complete workflow and release/runtime separately. |
+| Single-candidate `T_ref` canary | `/api/experiment/phase1-candidate` is separately wired for a single axis/target with requested `t_ref_seconds` and update rate. | It is not the dual-axis rate-then-search study and does not replace reproducible multi-candidate search/verification. Keep its scope explicit. |
+| Legacy research runners | `ApiState` still constructs/snapshots/closes duration-study and speed-ladder runners; monolithic GET and POST routes remain. The speed-ladder fetcher still consumes its archive endpoints; duration reports use the legacy archive reader. | Remove hardware start/cancel execution only after a caller/reader migration map and compatibility decision. Retain any needed offline archive reader separately; do not infer retirement from removed panel controls. |
+| Phase 2/3 position stream | `position_stream_*` types/coordinator have source and offline tests, but production composition contains no consumer; no filtered setpoint-to-F5 sink exists. | Implement one typed production use case and owner-bound F5 sink with shared safety/admission/expiry behavior. Only then add vision/mobile/joystick source adapters to that contract. |
+| Architecture boundary guard | `tests/test_architecture_boundaries.py` guards `src/gimbalctl/` imports away from `tools`, `web`, `deploy`, and reviewed direct `CanOwnerRuntime` / `SlcanBus` construction sites, including selected local-import cases. | Gate 5 remains incomplete: no general responsibility/size or complete caller/state-ownership rule, API decomposition check, legacy facade retirement check, or proof that god files cannot regrow. Expand behavior-oriented guards around actual module ownership seams. |
+
+The rate-only study endpoint and candidate endpoint are repository source facts. `docs/gimbal-release.md` still limits supported control-runtime apply to the legacy monolith; source, tests, service files, hashes, and manifest inclusion do not establish deployed state or motor/Encoder behavior. No Lyra readback or hardware operation was part of this audit.

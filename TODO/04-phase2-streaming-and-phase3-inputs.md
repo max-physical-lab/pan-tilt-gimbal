@@ -64,3 +64,13 @@
 2026-10-03：釐清單軸 `MotionIntent` 與雙軸 position stream 的差異，並固定目前的發布邊界：新 stream 先接入受支援的 legacy CAN owner；split source contract 不代表 split 可部署或已在實機運行。
 
 2026-10-04：更新 source audit。雙軸 stream 的 domain primitives 已存在且可離線測試，但沒有 production consumer、API operation、F5 sink 或 Phase 3 adapters；Phase 1 study application 也尚未接入 production composition。這些計畫仍未完成。
+
+## Current source status (`e060a4a`, 2026-10-05)
+
+本節更新並取代上方 2026-10-04 source audit 中「Phase 1 study application 尚未接入 production composition」的判斷；舊紀錄保留為當日快照。檢查範圍是 repository source、caller、路由、release contract 和 artifact closure，不是 Lyra 的部署或實機狀態。
+
+- Phase 1 rate qualification 已由受支援的 monolithic API 組裝：`ApiState` 建立 `Phase1StudyService(Phase1StudyApiAdapter(self))`，`/api/experiment/phase1-rate-study` 提供 start/cancel、status、archive 和 artifact 讀取。這條 API 明確以 `StudyStage.RATE_QUALIFICATION_ONLY` 建立 `Phase1StudyApplication`，candidate port 為 `None`。因此它是 rate-only production caller；它不會執行有界 `T_ref` search。
+- 另一個 `/api/experiment/phase1-candidate` 仍是獨立的單軸、單目標 canary，可指定 `t_ref_seconds` 與位置更新率。它不是雙軸研究工作流，也不取代 rate qualification 後的 `T_ref` search。現有 rate-only session 已有自己的 trial acceptance、cleanup 和 append-only archive；缺口是把已選更新率下的 bounded `T_ref` candidate search、重複性判定和其證據接入同一個 production session/archive。`phase1_study_tref_search.py` 的 source/test 存在不等於此 production stage 已接通。
+- `position_stream_*` 仍是 source/test domain primitives。Production API/core 沒有 import 或 consume 它們；沒有 filtered setpoint 的 F5 sink、共用安全仲裁或 source lease operation。Phase 2 需先實作並測試一個由現有 CAN owner 執行的 production use case/sink，再加入 Phase 3 vision、phone、joystick adapters。artifact 清單收錄仍不算 sink 或 caller。
+- T_ref 與 direct stream 是不同 gate：保留既有姿態路徑的規劃與 `T_ref` 合約；先讓 rate-study API 明確選用 combined rate-and-`T_ref` stage、接上 bounded search/candidate port，並驗證 multi-candidate archive/replay。現行 start payload 僅收路徑與 torque-release canary acknowledgement，service 固定設定 rate-only stage。Phase 2 僅在完整 Phase 1 workflow 驗收後開始；Phase 3 adapters 再依共同 position-stream contract 接入。
+- 正式 control-runtime release 仍只支援 legacy monolith。Source composition 或 artifact closure 不證明該版本已部署，也不證明 Lyra 有任何特定 runtime、Encoder 品質或硬體行為；此狀態更新不包含 release receipt 或硬體測試。
