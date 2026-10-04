@@ -638,6 +638,19 @@ COMPONENTS: dict[str, dict[str, Any]] = {
     },
 }
 
+# The monolithic control-runtime adapter briefly stops the Lyra panel while it
+# replaces the CAN owner, then starts it again only when it was active before.
+# This is separate from the selected component's normal service action and is
+# sealed into that component's manifest record and selection digest.
+COMPONENT_ANCILLARY_SERVICE_EFFECTS = {component_id: [] for component_id in COMPONENTS}
+COMPONENT_ANCILLARY_SERVICE_EFFECTS["gimbal-control-runtime"] = [
+    {
+        "host": LYRA_HOST,
+        "unit": "pan-tilt-gimbal-panel.service",
+        "effect": "stop-and-start-if-active-before-release",
+    }
+]
+
 COMPONENT_HOST_ALLOWLIST = {
     "legacy-tft-migration": LYRA_HOST,
     "gimbal-control-runtime": LYRA_HOST,
@@ -720,6 +733,8 @@ SERVICE_ACTION_ALLOWLIST: dict[str, frozenset[tuple[str, str]]] = {
 def validate_component_map() -> None:
     if set(COMPONENTS) != set(COMPONENT_HOST_ALLOWLIST) or set(COMPONENTS) != set(SERVICE_ACTION_ALLOWLIST):
         raise ReleaseError("Component map differs from its explicit host/service allowlists.")
+    if set(COMPONENT_ANCILLARY_SERVICE_EFFECTS) != set(COMPONENTS):
+        raise ReleaseError("Component ancillary effects differ from the explicit component map.")
     for component_id, spec in COMPONENTS.items():
         expected_host = COMPONENT_HOST_ALLOWLIST[component_id]
         expected_target = LYRA_TARGET if expected_host == LYRA_HOST else None
@@ -754,6 +769,28 @@ def validate_component_map() -> None:
             actual.append((service["unit"], service["action"]))
         if len(actual) != len(set(actual)) or set(actual) != SERVICE_ACTION_ALLOWLIST[component_id]:
             raise ReleaseError(f"Service/action set differs from allowlist for component {component_id}.")
+        effects = COMPONENT_ANCILLARY_SERVICE_EFFECTS[component_id]
+        if not isinstance(effects, list):
+            raise ReleaseError(f"Malformed ancillary service effects for component {component_id}.")
+        for effect in effects:
+            if (
+                not isinstance(effect, dict)
+                or set(effect) != {"host", "unit", "effect"}
+                or effect.get("host") != expected_host
+                or effect.get("unit") not in REMOTE_UNIT_ALLOWLIST
+                or effect.get("effect") != "stop-and-start-if-active-before-release"
+                or component_id != "gimbal-control-runtime"
+                or effect.get("unit") != "pan-tilt-gimbal-panel.service"
+            ):
+                raise ReleaseError(f"Unsafe ancillary service effect for component {component_id}.")
+    if COMPONENT_ANCILLARY_SERVICE_EFFECTS["gimbal-control-runtime"] != [
+        {
+            "host": LYRA_HOST,
+            "unit": "pan-tilt-gimbal-panel.service",
+            "effect": "stop-and-start-if-active-before-release",
+        }
+    ]:
+        raise ReleaseError("Control-runtime ancillary panel effect differs from the reviewed lifecycle contract.")
 
 
 REMOTE_UNIT_ALLOWLIST = frozenset(
@@ -830,10 +867,39 @@ LOCAL_PANEL_PATHS = {"deploy/com.chenliangyu.pan-tilt-gimbal-panel.plist"}
 TAILNET_PANEL_PATHS = set(TAILNET_PANEL_ARTIFACTS) | {TAILNET_PANEL_DEPLOYER}
 OPERATOR_TOOL_PATHS = {
     "tools/gimbal_can_probe.py",
+    "tools/gimbal_encoder_log_report.py",
     "tools/gimbal_imu_motion_test.py",
     "tools/gimbal_motion_speed_ladder_fetch.py",
     "tools/gimbal_position_experiment_report.py",
     "tools/gimbal_sweep_report.py",
+    "tools/motion_duration_study_report.py",
+    "tools/phase1_encoder_archive_report.py",
+}
+EXPERIMENT_SOURCE_PATHS = {
+    "src/gimbalctl/motion_study_archive.py",
+    "src/gimbalctl/motion_study_metrics.py",
+    "src/gimbalctl/phase1_study_archive.py",
+    "src/gimbalctl/phase1_study_archive_reader.py",
+    "src/gimbalctl/phase1_study_archive_sealing.py",
+    "src/gimbalctl/phase1_study_archive_verification.py",
+    "src/gimbalctl/phase1_study_capture_session.py",
+    "src/gimbalctl/phase1_study_coordinator.py",
+    "src/gimbalctl/phase1_study_coordinator_contracts.py",
+    "src/gimbalctl/phase1_study_encoder_capture.py",
+    "src/gimbalctl/phase1_study_encoder_evidence.py",
+    "src/gimbalctl/phase1_study_encoder_metrics.py",
+    "src/gimbalctl/phase1_study_encoder_report.py",
+    "src/gimbalctl/phase1_study_encoder_sample.py",
+    "src/gimbalctl/phase1_study_evidence_session.py",
+    "src/gimbalctl/phase1_study_motion_acceptance.py",
+    "src/gimbalctl/phase1_study_rate_qualification.py",
+    "src/gimbalctl/phase1_study_rate_workflow.py",
+    "src/gimbalctl/phase1_study_search_policy.py",
+    "src/gimbalctl/phase1_study_tref_search.py",
+    "src/gimbalctl/position_stream_coordinator.py",
+    "src/gimbalctl/position_stream_filter.py",
+    "src/gimbalctl/position_stream_intent.py",
+    "src/gimbalctl/position_stream_mailbox.py",
 }
 GPIO_SAFETY_PATHS = {
     "deploy/pan-tilt-gimbal-gpio-safe-off.service",
@@ -859,6 +925,9 @@ RELEASE_TOOLING_PATHS = {
     CONTROL_RUNTIME_DEPLOYER,
     CONTROL_RUNTIME_ENGINE,
     "tools/gimbal_release.py",
+    "tools/gimbal_release_status.py",
+    "tools/gimbal_release_status_identity.py",
+    "tools/gimbal_runtime_status.py",
     "tests/test_gimbal_release.py",
     "docs/gimbal-release.md",
 }
@@ -902,6 +971,8 @@ def component_for_path(path: str) -> str:
         return "tft-backlight-deployer"
     if path in CONTROL_RUNTIME_PATHS:
         return "gimbal-control-runtime"
+    if path in EXPERIMENT_SOURCE_PATHS:
+        return "experiment-evidence"
     if path in API_FACADE_PATHS:
         return "gimbal-api"
     if path in OBSERVER_PATHS:
@@ -932,6 +1003,11 @@ def component_for_path(path: str) -> str:
         return "validation"
     if path.startswith("docs/"):
         return "documentation"
+    # TODO is a plan folder, not a blanket exemption from release mapping.
+    # Markdown plans at any depth are reviewable documentation; code and
+    # unfamiliar file types remain unmapped and fail closed.
+    if path.startswith("TODO/") and path.endswith(".md"):
+        return "documentation"
     if path.startswith("cad/"):
         return "cad-assets"
     if path.startswith("experiments/"):
@@ -952,6 +1028,73 @@ def _seal_manifest(manifest: dict[str, Any]) -> dict[str, Any]:
     sealed = dict(manifest)
     sealed["manifest_sha256"] = _manifest_digest(sealed)
     return sealed
+
+
+def _runtime_selection_record(components: list[dict[str, Any]], component_id: str | None) -> dict[str, Any]:
+    component = next((item for item in components if item["id"] == component_id), None) if component_id else None
+    component_digest = hashlib.sha256(_canonical_json(component)).hexdigest() if component is not None else None
+    selector = {"component_id": component_id, "component_sha256": component_digest}
+    return {**selector, "selection_sha256": hashlib.sha256(_canonical_json(selector)).hexdigest()}
+
+
+def _validate_runtime_selection(manifest: dict[str, Any], *, allow_legacy: bool = False) -> str | None:
+    selection = manifest.get("runtime_selection")
+    if selection is None and allow_legacy:
+        return None
+    if not isinstance(selection, dict) or set(selection) != {"component_id", "component_sha256", "selection_sha256"}:
+        raise ReleaseError("Manifest has no valid sealed runtime component selection.")
+    component_id = selection.get("component_id")
+    component_digest = selection.get("component_sha256")
+    if component_id is None:
+        if component_digest is not None:
+            raise ReleaseError("Empty runtime selection must not name a component digest.")
+        expected = hashlib.sha256(_canonical_json({"component_id": None, "component_sha256": None})).hexdigest()
+        if selection.get("selection_sha256") != expected:
+            raise ReleaseError("Runtime component selector digest mismatch.")
+        return None
+    if not isinstance(component_id, str) or component_id not in COMPONENTS:
+        raise ReleaseError("Runtime selection names an unknown component.")
+    matches = [
+        item for item in manifest.get("components", []) if isinstance(item, dict) and item.get("id") == component_id
+    ]
+    if len(matches) != 1:
+        raise ReleaseError("Selected runtime component is not changed in this manifest.")
+    component = matches[0]
+    if not component.get("services"):
+        raise ReleaseError("Selected component is not a runtime component.")
+    if component.get("apply_supported") is not True:
+        raise ReleaseError("Selected runtime component is unsupported for release apply.")
+    expected_component_digest = hashlib.sha256(_canonical_json(component)).hexdigest()
+    if component_digest != expected_component_digest:
+        raise ReleaseError("Selected runtime component digest mismatch.")
+    expected_selector_digest = hashlib.sha256(
+        _canonical_json({"component_id": component_id, "component_sha256": component_digest})
+    ).hexdigest()
+    if selection.get("selection_sha256") != expected_selector_digest:
+        raise ReleaseError("Runtime component selector digest mismatch.")
+    return component_id
+
+
+def _runtime_components_for_operation(
+    manifest: dict[str, Any], *, require_selection: bool = False
+) -> list[dict[str, Any]]:
+    selected_id = _validate_runtime_selection(manifest, allow_legacy=not require_selection)
+    if selected_id is not None:
+        return [next(item for item in manifest["components"] if item["id"] == selected_id)]
+    if require_selection:
+        runtime_components = [item for item in manifest.get("components", []) if item.get("services")]
+        if len(runtime_components) == 1 and runtime_components[0].get("apply_supported") is not True:
+            raise ReleaseError("Runtime component is unsupported for release apply: " + runtime_components[0]["id"])
+        raise ReleaseError("Runtime release requires a sealed --component selection.")
+    # Selector-less v1 manifests remain useful for historical read-only verify.
+    return [item for item in manifest.get("components", []) if item.get("services")]
+
+
+def _selected_runtime_component(manifest: dict[str, Any]) -> dict[str, Any]:
+    selected_id = _validate_runtime_selection(manifest)
+    if selected_id is None:
+        raise ReleaseError("Operation requires a sealed runtime component selection.")
+    return next(item for item in manifest["components"] if item["id"] == selected_id)
 
 
 def _record_digest(record: dict[str, Any], digest_key: str) -> str:
@@ -1327,6 +1470,7 @@ def build_manifest(
     head_at_plan: str | None = None,
     git: GitRepository | None = None,
     allow_historical_camera_engine: bool = False,
+    selected_component: str | None = None,
 ) -> dict[str, Any]:
     root = root.resolve()
     if root.name != REPOSITORY_NAME:
@@ -1495,6 +1639,9 @@ def build_manifest(
                 "target": spec["target"],
                 "changed_paths": [item["path"] for item in component_changes],
                 "services": service_actions,
+                "ancillary_service_effects": [
+                    dict(effect) for effect in COMPONENT_ANCILLARY_SERVICE_EFFECTS[component_id]
+                ],
                 "restart_set": [
                     {"host": item["host"], "unit": item["unit"]}
                     for item in service_actions
@@ -1512,6 +1659,24 @@ def build_manifest(
             component_record["adapter_engine"] = adapter_engine_record
         component_records.append(component_record)
 
+    runtime_components = [item for item in component_records if item["services"]]
+    if selected_component is not None:
+        matching = [item for item in runtime_components if item["id"] == selected_component]
+        if not matching:
+            if selected_component not in COMPONENTS:
+                raise ReleaseError(f"Unknown runtime component selection: {selected_component}")
+            raise ReleaseError(f"Selected runtime component is not changed in this candidate: {selected_component}")
+        if matching[0]["apply_supported"] is not True:
+            raise ReleaseError("Selected runtime component is unsupported for release apply: " + selected_component)
+        selected_id = selected_component
+    elif len(runtime_components) == 1 and runtime_components[0]["apply_supported"] is True:
+        # Keep the common single-component workflow concise. Mixed runtime
+        # changes require an explicit selector so the intended service owner is
+        # never inferred from manifest ordering.
+        selected_id = runtime_components[0]["id"]
+    else:
+        selected_id = None
+
     manifest = {
         "schema": MANIFEST_SCHEMA,
         "repository": REPOSITORY_NAME,
@@ -1522,6 +1687,7 @@ def build_manifest(
         "created_at_utc": created_at_utc or _now_utc(),
         "changed_files": changed_records,
         "components": component_records,
+        "runtime_selection": _runtime_selection_record(component_records, selected_id),
         "restart_set": sorted(
             {(item["host"], item["unit"]) for component in component_records for item in component["restart_set"]}
         ),
@@ -1565,6 +1731,7 @@ def revalidate_manifest(
     supplied_digest = manifest.get("manifest_sha256")
     if not isinstance(supplied_digest, str) or _manifest_digest(manifest) != supplied_digest:
         raise ReleaseError("Manifest SHA-256 mismatch; refusing modified manifest.")
+    _validate_runtime_selection(manifest, allow_legacy=for_verify)
     base = manifest.get("base_commit")
     commit = manifest.get("commit")
     head_at_plan = manifest.get("head_at_plan")
@@ -1576,19 +1743,34 @@ def revalidate_manifest(
     if for_verify:
         _validate_manifest_against_pinned_git(root, manifest, git=git)
         return
-    expected = build_manifest(
-        root,
-        base,
-        commit,
-        allow_non_head=True,
-        check_dirty=check_dirty,
-        created_at_utc=created,
-        head_at_plan=head_at_plan,
-        git=git,
-        allow_historical_camera_engine=for_verify,
-    )
+    try:
+        expected = build_manifest(
+            root,
+            base,
+            commit,
+            allow_non_head=True,
+            check_dirty=check_dirty,
+            created_at_utc=created,
+            head_at_plan=head_at_plan,
+            git=git,
+            allow_historical_camera_engine=for_verify,
+            selected_component=(
+                manifest.get("runtime_selection", {}).get("component_id")
+                if isinstance(manifest.get("runtime_selection"), dict)
+                else None
+            ),
+        )
+    except ReleaseError as error:
+        raise ReleaseError("Manifest paths, hashes, component mapping, or service set no longer match Git.") from error
     if expected != manifest:
-        raise ReleaseError("Manifest paths, hashes, component mapping, or service set no longer match Git.")
+        # Older sealed v1 manifests predate explicit selection. Preserve their
+        # read-only verification path; preflight/apply separately require a
+        # current manifest with the sealed selection record.
+        legacy_expected = dict(expected)
+        legacy_expected.pop("runtime_selection", None)
+        legacy_expected["manifest_sha256"] = _manifest_digest(legacy_expected)
+        if manifest.get("runtime_selection") is not None or legacy_expected != manifest:
+            raise ReleaseError("Manifest paths, hashes, component mapping, or service set no longer match Git.")
 
 
 def _validate_manifest_against_pinned_git(
@@ -1634,6 +1816,10 @@ def _validate_manifest_against_pinned_git(
         spec = COMPONENTS[component_id]
         if component.get("services") != spec["services"]:
             raise ReleaseError("Manifest service actions differ from the read-only allowlist.")
+        expected_ancillary_effects = COMPONENT_ANCILLARY_SERVICE_EFFECTS[component_id]
+        if "runtime_selection" in manifest or "ancillary_service_effects" in component:
+            if component.get("ancillary_service_effects") != expected_ancillary_effects:
+                raise ReleaseError("Manifest ancillary service effects differ from the read-only allowlist.")
         for service in component["services"]:
             if service["action"] in {"restart", "start", "enable-and-start"}:
                 restart_pairs.add((service["host"], service["unit"]))
@@ -1662,6 +1848,7 @@ def _validate_manifest_against_pinned_git(
                 raise ReleaseError(f"Manifest {key} hash differs from its pinned commit.")
     if assigned_paths != set(record_by_path):
         raise ReleaseError("Manifest changed-file records are not fully assigned to components.")
+    _validate_runtime_selection(manifest, allow_legacy=True)
     expected_restart = [{"host": host, "unit": unit} for host, unit in sorted(restart_pairs)]
     if manifest.get("restart_set") != expected_restart:
         raise ReleaseError("Manifest restart set differs from its component services.")
@@ -1673,6 +1860,16 @@ def _load_preflight(path: Path, manifest: dict[str, Any], *, now: datetime | Non
         raise ReleaseError("Unsupported preflight receipt schema.")
     if preflight.get("manifest_sha256") != manifest["manifest_sha256"]:
         raise ReleaseError("Preflight receipt is for a different release manifest.")
+    selected_id = _validate_runtime_selection(manifest)
+    if selected_id is None:
+        raise ReleaseError("Preflight receipt does not match the sealed runtime component selection.")
+    selected_component = _selected_runtime_component(manifest)
+    if (
+        preflight.get("component_id") != selected_id
+        or preflight.get("selection_sha256") != manifest["runtime_selection"]["selection_sha256"]
+        or preflight.get("ancillary_service_effects") != selected_component["ancillary_service_effects"]
+    ):
+        raise ReleaseError("Preflight receipt does not match the sealed runtime component selection.")
     supplied_digest = preflight.get("preflight_sha256")
     if not isinstance(supplied_digest, str) or _record_digest(preflight, "preflight_sha256") != supplied_digest:
         raise ReleaseError("Preflight receipt integrity check failed.")
@@ -2240,6 +2437,8 @@ def _preflight_receipt(manifest: dict[str, Any], remote: dict[str, Any]) -> dict
     receipt = {
         "schema": PREFLIGHT_SCHEMA,
         "manifest_sha256": manifest["manifest_sha256"],
+        "selection_sha256": manifest["runtime_selection"]["selection_sha256"],
+        "ancillary_service_effects": _selected_runtime_component(manifest)["ancillary_service_effects"],
         "created_at_utc": _now_utc(),
         "host": LYRA_HOST,
         "target": LYRA_TARGET,
@@ -2266,6 +2465,8 @@ def _tailnet_panel_preflight_receipt(manifest: dict[str, Any], remote: dict[str,
     receipt = {
         "schema": PREFLIGHT_SCHEMA,
         "manifest_sha256": manifest["manifest_sha256"],
+        "selection_sha256": manifest["runtime_selection"]["selection_sha256"],
+        "ancillary_service_effects": _selected_runtime_component(manifest)["ancillary_service_effects"],
         "created_at_utc": _now_utc(),
         "host": LYRA_HOST,
         "target": LYRA_TARGET,
@@ -2288,6 +2489,8 @@ def _imu_observer_preflight_receipt(manifest: dict[str, Any], remote: dict[str, 
     receipt = {
         "schema": PREFLIGHT_SCHEMA,
         "manifest_sha256": manifest["manifest_sha256"],
+        "selection_sha256": manifest["runtime_selection"]["selection_sha256"],
+        "ancillary_service_effects": _selected_runtime_component(manifest)["ancillary_service_effects"],
         "created_at_utc": _now_utc(),
         "host": LYRA_HOST,
         "target": LYRA_TARGET,
@@ -2309,6 +2512,8 @@ def _camera_stream_preflight_receipt(manifest: dict[str, Any], remote: dict[str,
     receipt = {
         "schema": PREFLIGHT_SCHEMA,
         "manifest_sha256": manifest["manifest_sha256"],
+        "selection_sha256": manifest["runtime_selection"]["selection_sha256"],
+        "ancillary_service_effects": _selected_runtime_component(manifest)["ancillary_service_effects"],
         "created_at_utc": _now_utc(),
         "host": LYRA_HOST,
         "target": LYRA_TARGET,
@@ -2330,6 +2535,8 @@ def _control_runtime_preflight_receipt(manifest: dict[str, Any], remote: dict[st
     receipt = {
         "schema": PREFLIGHT_SCHEMA,
         "manifest_sha256": manifest["manifest_sha256"],
+        "selection_sha256": manifest["runtime_selection"]["selection_sha256"],
+        "ancillary_service_effects": _selected_runtime_component(manifest)["ancillary_service_effects"],
         "created_at_utc": _now_utc(),
         "host": LYRA_HOST,
         "target": LYRA_TARGET,
@@ -2557,7 +2764,7 @@ def _run_control_runtime_adapter(
 
 def verify_release(root: Path, manifest: dict[str, Any], *, preflight: bool = False) -> dict[str, Any]:
     revalidate_manifest(root, manifest, check_dirty=preflight, for_verify=not preflight)
-    runtime_components = [item for item in manifest["components"] if item["services"]]
+    runtime_components = _runtime_components_for_operation(manifest, require_selection=preflight)
     if not runtime_components:
         return {
             "schema": "pan-tilt-gimbal.release-verification.v1",
@@ -2751,7 +2958,7 @@ def _apply_tailnet_panel_release(
     component = _tailnet_panel_component(manifest)
     if not component["apply_supported"]:
         raise ReleaseError("Lyra panel apply is not supported: " + "; ".join(component["refusal_reasons"]))
-    runtime_components = [item for item in manifest["components"] if item["services"]]
+    runtime_components = _runtime_components_for_operation(manifest, require_selection=True)
     if len(runtime_components) != 1 or runtime_components[0]["id"] != "tailnet-panel":
         raise ReleaseError("Lyra panel apply requires exactly one runtime component and no mixed service release.")
     if not component["transfer_artifacts"]:
@@ -2808,6 +3015,7 @@ def _apply_tailnet_panel_release(
         "status": "success",
         "created_at_utc": _now_utc(),
         "manifest_sha256": manifest["manifest_sha256"],
+        "selection_sha256": manifest["runtime_selection"]["selection_sha256"],
         "commit": manifest["commit"],
         "component_ids": ["tailnet-panel"],
         "release_id": release_id,
@@ -2837,7 +3045,7 @@ def _apply_control_runtime_release(
     component = _control_runtime_component(manifest)
     if not component["apply_supported"]:
         raise ReleaseError("Gimbal control-runtime apply is not supported: " + "; ".join(component["refusal_reasons"]))
-    runtime_components = [item for item in manifest["components"] if item["services"]]
+    runtime_components = _runtime_components_for_operation(manifest, require_selection=True)
     if len(runtime_components) != 1 or runtime_components[0]["id"] != "gimbal-control-runtime":
         raise ReleaseError("Control-runtime apply requires exactly one runtime component and no mixed service release.")
     if [item.get("path") for item in component["transfer_artifacts"]] != list(CONTROL_RUNTIME_ARTIFACTS):
@@ -2888,16 +3096,47 @@ def _apply_control_runtime_release(
     ):
         raise ReleaseError("Lyra control-runtime adapter returned no valid rollback backup path.")
 
+    panel_effect = component["ancillary_service_effects"]
+    services_before = payload.get("services_before")
+    services_after = payload.get("services_after")
+    if (
+        panel_effect != COMPONENT_ANCILLARY_SERVICE_EFFECTS["gimbal-control-runtime"]
+        or payload.get("panel_restored") is not True
+        or not isinstance(services_before, dict)
+        or not isinstance(services_after, dict)
+    ):
+        raise ReleaseError("Control-runtime adapter did not prove its declared ancillary panel lifecycle effect.")
+    panel_unit = panel_effect[0]["unit"]
+    panel_before = services_before.get(panel_unit)
+    panel_after = services_after.get(panel_unit)
+    active_before = panel_before.get("active") if isinstance(panel_before, dict) else None
+    active_after = panel_after.get("active") if isinstance(panel_after, dict) else None
+    if (
+        active_before not in {"active", "inactive"}
+        or active_after != active_before
+        or not checks.get("panel_service_restored")
+    ):
+        raise ReleaseError("Control-runtime adapter could not verify the panel's pre-release state was restored.")
+
     receipt = {
         "schema": RECEIPT_SCHEMA,
         "status": "success",
         "created_at_utc": _now_utc(),
         "manifest_sha256": manifest["manifest_sha256"],
+        "selection_sha256": manifest["runtime_selection"]["selection_sha256"],
         "commit": manifest["commit"],
         "component_ids": ["gimbal-control-runtime"],
         "release_id": release_id,
         "target": LYRA_TARGET,
         "service_actions": component["services"],
+        "ancillary_effect_receipts": [
+            {
+                **panel_effect[0],
+                "verified": True,
+                "active_before": active_before,
+                "active_after": active_after,
+            }
+        ],
         "backup": {"known": True, "directory": backup_directory},
         "rollback_supported": True,
         "reboot_performed": False,
@@ -2922,7 +3161,7 @@ def _apply_imu_observer_release(
     component = _imu_observer_component(manifest)
     if not component["apply_supported"]:
         raise ReleaseError("IMU observer apply is not supported: " + "; ".join(component["refusal_reasons"]))
-    runtime_components = [item for item in manifest["components"] if item["services"]]
+    runtime_components = _runtime_components_for_operation(manifest, require_selection=True)
     if len(runtime_components) != 1 or runtime_components[0]["id"] != "imu-observer":
         raise ReleaseError("IMU observer apply requires exactly one runtime component and no mixed service release.")
     if len(component["transfer_artifacts"]) != len(IMU_OBSERVER_ARTIFACTS):
@@ -2969,6 +3208,7 @@ def _apply_imu_observer_release(
         "status": "success",
         "created_at_utc": _now_utc(),
         "manifest_sha256": manifest["manifest_sha256"],
+        "selection_sha256": manifest["runtime_selection"]["selection_sha256"],
         "commit": manifest["commit"],
         "component_ids": ["imu-observer"],
         "release_id": release_id,
@@ -2998,7 +3238,7 @@ def _apply_camera_stream_release(
     component = _camera_stream_component(manifest)
     if not component["apply_supported"]:
         raise ReleaseError("Camera-stream apply is not supported: " + "; ".join(component["refusal_reasons"]))
-    runtime_components = [item for item in manifest["components"] if item["services"]]
+    runtime_components = _runtime_components_for_operation(manifest, require_selection=True)
     if len(runtime_components) != 1 or runtime_components[0]["id"] != "camera-stream":
         raise ReleaseError("Camera-stream apply requires exactly one runtime component and no mixed service release.")
     if [item.get("path") for item in component["transfer_artifacts"]] != list(CAMERA_STREAM_ARTIFACTS):
@@ -3047,6 +3287,7 @@ def _apply_camera_stream_release(
         "status": "success",
         "created_at_utc": _now_utc(),
         "manifest_sha256": manifest["manifest_sha256"],
+        "selection_sha256": manifest["runtime_selection"]["selection_sha256"],
         "commit": manifest["commit"],
         "component_ids": ["camera-stream"],
         "release_id": release_id,
@@ -3082,7 +3323,7 @@ def apply_release(
         raise ReleaseError("Apply requires the candidate commit to be the checked-out HEAD.")
     if manifest["non_head_override"]:
         raise ReleaseError("A non-HEAD plan is read-only and cannot be applied.")
-    runtime_components = [item for item in manifest["components"] if item["services"]]
+    runtime_components = _runtime_components_for_operation(manifest, require_selection=True)
     if len(runtime_components) == 1 and runtime_components[0]["id"] == "gimbal-control-runtime":
         return _apply_control_runtime_release(root, manifest, preflight_path, receipt_path)
     if len(runtime_components) == 1 and runtime_components[0]["id"] == "tailnet-panel":
@@ -3094,11 +3335,9 @@ def apply_release(
     component = _migration_component(manifest)
     if not component["apply_supported"]:
         raise ReleaseError("Apply is not supported: " + "; ".join(component["refusal_reasons"]))
-    if any(item["id"] != "legacy-tft-migration" and item["services"] for item in manifest["components"]):
-        unsupported = [
-            item["id"] for item in manifest["components"] if item["services"] and item["id"] != "legacy-tft-migration"
-        ]
-        raise ReleaseError("Refusing mixed release with unsupported runtime component(s): " + ", ".join(unsupported))
+    selected_id = _validate_runtime_selection(manifest)
+    if selected_id != "legacy-tft-migration":
+        raise ReleaseError("Selected runtime component has no registered apply adapter: " + str(selected_id))
     if not component["transfer_artifacts"]:
         raise ReleaseError("Manifest contains no allowlisted transfer artifacts.")
     preflight = _load_preflight(preflight_path, manifest)
@@ -3150,6 +3389,7 @@ def apply_release(
         "status": "success",
         "created_at_utc": _now_utc(),
         "manifest_sha256": manifest["manifest_sha256"],
+        "selection_sha256": manifest["runtime_selection"]["selection_sha256"],
         "commit": manifest["commit"],
         "component_ids": ["legacy-tft-migration"],
         "release_id": release_id,
@@ -3231,7 +3471,20 @@ def _validate_success_receipt(receipt: dict[str, Any]) -> None:
         "safety_receipts",
         "receipt_sha256",
     }
-    allowed_key_sets = {frozenset(expected_keys), frozenset(expected_keys | {"boot_persistence_verified"})}
+    optional_keys = ("boot_persistence_verified", "selection_sha256", "ancillary_effect_receipts")
+    allowed_key_sets = {
+        frozenset(expected_keys | {key for key, include in zip(optional_keys, flags, strict=True) if include})
+        for flags in (
+            (False, False, False),
+            (True, False, False),
+            (False, True, False),
+            (False, False, True),
+            (True, True, False),
+            (True, False, True),
+            (False, True, True),
+            (True, True, True),
+        )
+    }
     if receipt.get("schema") != RECEIPT_SCHEMA or frozenset(receipt) not in allowed_key_sets:
         raise ReleaseError("Release receipt does not match the supported receipt schema.")
     supplied = receipt.get("receipt_sha256")
@@ -3239,12 +3492,33 @@ def _validate_success_receipt(receipt: dict[str, Any]) -> None:
         raise ReleaseError("Release receipt integrity check failed.")
     if _record_digest(receipt, "receipt_sha256") != supplied:
         raise ReleaseError("Release receipt integrity check failed.")
+    if "selection_sha256" in receipt and (
+        not isinstance(receipt["selection_sha256"], str) or not SHA256_RE.fullmatch(receipt["selection_sha256"])
+    ):
+        raise ReleaseError("Release receipt has an invalid runtime selection digest.")
     if receipt.get("status") != "success":
         raise ReleaseError("Rollback requires a successful, verified release receipt.")
     component_ids = receipt.get("component_ids")
     if component_ids not in (["legacy-tft-migration"], ["gimbal-control-runtime"], ["tailnet-panel"], ["imu-observer"], ["camera-stream"]):
         raise ReleaseError("Rollback is supported only for component_ids naming one approved Lyra runtime component.")
     component_id = component_ids[0]
+    if component_id == "gimbal-control-runtime" and "selection_sha256" in receipt:
+        effects = receipt.get("ancillary_effect_receipts")
+        expected_effect = COMPONENT_ANCILLARY_SERVICE_EFFECTS[component_id][0]
+        if not isinstance(effects, list) or len(effects) != 1:
+            raise ReleaseError("Control-runtime receipt omits proof of its ancillary panel lifecycle effect.")
+        effect = effects[0]
+        if (
+            not isinstance(effect, dict)
+            or set(effect) != {"host", "unit", "effect", "verified", "active_before", "active_after"}
+            or any(effect.get(key) != value for key, value in expected_effect.items())
+            or effect.get("verified") is not True
+            or effect.get("active_before") not in {"active", "inactive"}
+            or effect.get("active_after") != effect.get("active_before")
+        ):
+            raise ReleaseError("Control-runtime receipt has invalid ancillary panel restoration evidence.")
+    elif "ancillary_effect_receipts" in receipt and receipt["ancillary_effect_receipts"] != []:
+        raise ReleaseError("Release receipt claims an undeclared ancillary service effect.")
     if receipt.get("rollback_supported") is not True:
         raise ReleaseError("Rollback is not supported by this release receipt.")
     if "boot_persistence_verified" in receipt and receipt["boot_persistence_verified"] is not False:
@@ -3555,6 +3829,12 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="allow a non-HEAD candidate for read-only review; apply will still refuse it",
     )
+    plan.add_argument(
+        "--component",
+        action="append",
+        dest="components",
+        help="select the single changed, supported runtime component to preflight/apply (repeat is refused)",
+    )
 
     status = commands.add_parser("status", help="read-only Lyra runtime inventory compared with a Git commit")
     status.add_argument("--compare", required=True, help="commit to compare with each component's running release")
@@ -3587,11 +3867,14 @@ def main(argv: list[str] | None = None, *, root: Path | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
         if args.command == "plan":
+            if args.components and len(args.components) != 1:
+                raise ReleaseError("Exactly one --component may be selected; multi-component apply is unsupported.")
             manifest = build_manifest(
                 root,
                 args.base,
                 args.commit,
                 allow_non_head=args.allow_non_head,
+                selected_component=args.components[0] if args.components else None,
             )
             _print_json(manifest)
             return 0
