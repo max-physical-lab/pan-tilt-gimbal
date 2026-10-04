@@ -455,7 +455,7 @@ Gate 0 is updated for repository source, callers, component boundaries and evide
 | `src/gimbalctl/motion_runtime.py` | 1,674 | Planned position lifecycle/tick/feedback/snapshot runtime, driven by the API loop which still sends F5 commands. |
 | `src/gimbalctl/motion_duration_study_runtime.py` | 1,303 | Legacy duration-candidate runner, still constructed and exposed by monolithic API. |
 | `src/gimbalctl/gimbal_can.py` | 1,256 | Protocol and SLCAN bus implementation; one approved production constructor path remains in monolithic `ApiState`. |
-| `web/gimbal_panel.html` | 3,199 | Large panel document; the UI behavior changes do not constitute the planned internal asset/module split. |
+| `web/gimbal_panel.html` | 3,199 | Large panel entrypoint importing `gimbal_pose_controls.mjs`, `gimbal_control_interlocks.mjs`, and `gimbal_stop_requests.mjs`; these are real partial extractions, while substantial shell/client behavior and cross-module state/event/DOM ownership remain in scope. |
 | `src/gimbalctl/phase1_study_application.py` | 425 | Phase 1 session/application used by the rate-only study API. |
 
 These counts are exact for this checked source tree and should be recounted after later changes. They guide responsibility review; no fixed LOC ceiling substitutes for cohesion or callers.
