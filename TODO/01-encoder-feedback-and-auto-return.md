@@ -184,3 +184,13 @@ Auto-return capture startup race 已在 `772a376` 修正：兩軸 0x01 ACK/readb
 Source commit `071c60746a8607ab60eb1c03f5d2c0656cfc84af` 的完整測試為 1,543 passed（68.73s），Ruff 與 `git diff --check` 通過，獨立 review 無 P1/P2。pytest 結束後的 Python threading teardown 卡住；在測試已回報通過後以 Ctrl-C 終止該清理階段。Lyra `gimbal-control-runtime` release `0b3892891f95ba34eb075b68c0c2ed0ae71b132ff312e340e03170615d76fb9c` verifier 通過，readback 時刻 `2026-10-04T22:14:38Z`，process `629171`／instance `9aad567de74747758f2c0a8c03db8a9d`，檢查全通過，87/87 artifact hashes 相符；新 writer 的 SHA-256 為 `9f41763e8fbff8aa25658839f8f4bd4a7139d1623d378baf5fab4f2474caabb7`。API active、panel active/restored，GPIO17 維持 LOW、experiment idle、沒有 CAN/motor commands，Encoder capture 未啟動。
 
 本節只驗收 writer 抽取的程式、release artifact 與閒置服務讀回。沒有 Encoder capture、動態 F5/RX 共存、位置跟隨或馬達運動，因此不構成 Encoder freshness/rate 或回授效果的實機驗證。TODO/01 仍開啟；後續仍須完成 polling／auto-return capture 與動態共存量測。
+
+## Lyra auto-return capture preflight refusal readback（source `071c607`；release `0b389289`）
+
+在 Lyra 的真實 API 路徑執行了一次 auto-return capture 啟動請求，驗證馬達電源關閉時 preflight 會拒絕 capture 並保存 refusal evidence。這是**preflight refusal exercise，不是 Encoder capture**。
+
+請求前的 fresh status：owner instance `9aad567de74747758f2c0a8c03db8a9d`、control runtime release `0b3892891f95ba34eb075b68c0c2ed0ae71b132ff312e340e03170615d76fb9c`（source `071c607`）、GPIO17 實體讀回 LOW、experiment idle、CAN `not_required`、encoder feedback `not_started`，capture API state idle。呼叫 `POST /api/experiment/encoder-auto-return-capture`，body 為 `{"action":"start","period_ms":50}`；API 按預期回傳 `error_code=motor_power_gpio17_is_off` 與 schema `auto-return-capture-preflight-failure.v2`。
+
+拒絕證據寫入 `/var/lib/pan-tilt-gimbal-imu-observer/experiments/auto-return-preflight-failures/stationary-auto-return-49d30f170a5845d985beb26833a39756.json`，session `stationary-auto-return-49d30f170a5845d985beb26833a39756`，SHA-256 `230eaa06dd2c99c6f36d9e8e94fd8eeabf8cc1600f570ecdb1d34bccc8a125eb`，`evidence_error=null`。請求後 fresh status 確認 owner/release 未變、GPIO17 仍 LOW、experiment idle、CAN `not_required`、encoder feedback `not_started`；capture state 為 failed（預期的拒絕結果），沒有 evidence capture stream。整個過程沒有 CAN／馬達命令，也沒有機械移動。
+
+因此只把 **preflight refusal 路徑與 v2 refusal evidence 保存**列為已實機觸發並讀回；它沒有驗證 auto-return frame、polling／auto-return 接收率或 freshness、capture stream，也沒有驗證動態 F5/RX 共存。**TODO/01 仍未完成**：上述靜止與運動 capture、資料率／新鮮度、動態位置命令互擾與位置跟隨仍待驗收。此前「refusal contract 尚未由實際 refusal exercise 驗證」的狀態已由本次結果更新；其餘歷史 capture 結果及限制維持不變。
