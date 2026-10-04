@@ -279,12 +279,15 @@ def bare_api() -> ApiState:
     )
     api._t_ref_path_diagnostics = None
     api.motor_power = SimpleNamespace(read=lambda: SimpleNamespace(logical_on=True))
+    api.io_lock = threading.Lock()
+    api.bus_session = lambda: nullcontext()
     api.speed_claims = []
     api.speed_leases = []
     api._claim_speed = lambda node_id: api.speed_claims.append(node_id)
     api._set_speed_lease = lambda node_id, value: api.speed_leases.append((node_id, value))
     api._record_event = lambda *args, **kwargs: None
     api.request_status_refresh = lambda: None
+    api._motor_power_service = api._build_motor_power_service()
     return api
 
 
@@ -874,6 +877,7 @@ def test_manual_power_off_releases_command_gate_while_phase1_cleanup_runs() -> N
     api.motor_power = SimpleNamespace(
         read=lambda: SimpleNamespace(logical_on=power["on"])
     )
+    api._motor_power_service = api._build_motor_power_service()
     cleanup_acquired_gate = threading.Event()
     calls = []
 
@@ -902,7 +906,7 @@ def test_manual_power_off_releases_command_gate_while_phase1_cleanup_runs() -> N
         power["on"] = enabled
         return {"status": "ok", "enabled": enabled}
 
-    api._set_motor_power_unlocked = set_power_unlocked
+    api._motor_power_service._set_power_unlocked = set_power_unlocked
     result = api.set_motor_power(False, manual_confirmation=True)
 
     assert result["status"] == "ok"
@@ -929,10 +933,11 @@ def test_manual_power_off_cuts_gpio_when_can_io_lock_is_stuck(monkeypatch) -> No
     api._clear_speed_leases = lambda **_kwargs: None
     api._publish_motor_power_observation = lambda _gpio: None
     api.motion_runtime = SimpleNamespace(deactivate_all=lambda: None)
+    api._motor_power_service = api._build_motor_power_service()
     api.io_lock.acquire()
     monkeypatch.setattr(control_api_module, "POWER_CUT_IO_LOCK_TIMEOUT", 0.01)
     try:
-        result = ApiState._set_motor_power_unlocked(api, False, manual_confirmation=True)
+        result = api._motor_power_service._set_power_unlocked(False, manual_confirmation=True)
     finally:
         api.io_lock.release()
 
@@ -2858,7 +2863,7 @@ def test_explicit_motor_power_on_reconciles_auto_return_through_existing_owner()
     api.motor_power = FakePower()
     api._clear_speed_leases = lambda **_kwargs: None
     api._publish_motor_power_observation = lambda *_args, **_kwargs: None
-    actual_bus_session = api.bus_session
+    actual_bus_session = ApiState.bus_session.__get__(api, ApiState)
 
     @contextmanager
     def assert_locked_bus_session():
@@ -2867,6 +2872,7 @@ def test_explicit_motor_power_on_reconciles_auto_return_through_existing_owner()
             yield active_bus
 
     api.bus_session = assert_locked_bus_session
+    api._motor_power_service = api._build_motor_power_service()
 
     result = api.set_motor_power(True)
 

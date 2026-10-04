@@ -65,6 +65,7 @@ import phase1_study_routes  # noqa: E402
 from phase1_study_api_adapter import Phase1StudyApiAdapter  # noqa: E402
 from phase1_study_service import Phase1StudyService  # noqa: E402
 from position_command_writer import PositionCommandWriter  # noqa: E402
+from motor_power_service import MotorPowerService, MotorPowerServicePorts  # noqa: E402
 from gimbalctl.axis_calibration import (  # noqa: E402
     PAN_GEAR_REDUCTION_RATIO,
     motor_degrees_to_platform_degrees,
@@ -185,6 +186,7 @@ CONTROL_RUNTIME_ARTIFACT_PATHS = (
     ROOT / "src" / "gimbalctl" / "stationary_capture_preflight_probe.py",
     ROOT / "src" / "gimbalctl" / "auto_return_encoder_capture.py",
     ROOT / "tools" / "position_command_writer.py",
+    ROOT / "tools" / "motor_power_service.py",
     ROOT / "tools" / "control_event_journal.py",
     ROOT / "tools" / "gimbal_control_api.py",
     ROOT / "tools" / "encoder_auto_return_capture_routes.py",
@@ -728,6 +730,7 @@ class ApiState:
             Phase1StudyApiAdapter(self),
             archive_root=EXPERIMENT_DATA_ROOT,
         )
+        self._motor_power_service = self._build_motor_power_service()
         self._status_payload = self._initial_status()
         self._record_event(
             "service_started",
@@ -5346,231 +5349,57 @@ class ApiState:
         *,
         manual_confirmation: bool = False,
     ) -> dict[str, Any]:
-        """Coordinate study teardown without holding its required CAN gate."""
-        with self._motor_command_gate:
-            if getattr(self, "_stationary_encoder_capture_reserved", False):
-                return {
-                    "status": "capture_owns_can",
-                    "enabled": self.motor_power.read().logical_on,
-                    "reason": "finish or cancel the stationary Encoder capture before changing GPIO17",
-                }
-            if getattr(self, "_power_off_in_progress", False):
-                return {
-                    "status": "power_off_in_progress",
-                    "enabled": self.motor_power.read().logical_on,
-                    "reason": "motor power transition is being coordinated",
-                }
-            if enabled or not manual_confirmation:
-                return self._set_motor_power_unlocked(
-                    enabled, manual_confirmation=manual_confirmation,
-                )
-            self._power_off_in_progress = True
-
-        study_service = getattr(self, "phase1_study_service", None)
-        preparation = None
-        try:
-            # This wait must happen outside _motor_command_gate: cancel/cleanup
-            # must acquire that gate to stop and disable the drives.
-            if study_service is not None:
-                preparation = study_service.prepare_power_off(timeout_seconds=35.0)
-            try:
-                with self._motor_command_gate:
-                    result = self._set_motor_power_unlocked(
-                        False, manual_confirmation=manual_confirmation,
-                    )
-            except Exception:
-                if preparation is not None and study_service is not None:
-                    session_id = preparation.get("session_id")
-                    try:
-                        power_is_off = not self.motor_power.read().logical_on
-                    except Exception:
-                        power_is_off = False
-                    if isinstance(session_id, str) and power_is_off:
-                        study_service.confirm_power_cut(session_id, timeout_seconds=5.0)
-                raise
-            if preparation is not None and study_service is not None:
-                session_id = preparation.get("session_id")
-                if isinstance(session_id, str) and not self.motor_power.read().logical_on:
-                    result["phase1_study_power_cut_resolution"] = study_service.confirm_power_cut(
-                        session_id,
-                        timeout_seconds=5.0,
-                        pre_cut_can_results=result.get("can_before_manual_power_cut"),
-                    )
-                if preparation.get("cancel_error") is not None:
-                    result["phase1_study_cancel_error"] = preparation["cancel_error"]
-            return result
-        finally:
-            with self._motor_command_gate:
-                self._power_off_in_progress = False
-
-    def _set_motor_power_unlocked(
-        self,
-        enabled: bool,
-        *,
-        manual_confirmation: bool = False,
-    ) -> dict[str, Any]:
-        """Control LR7843 power; physical OFF is an explicit manual action.
-
-        Automatic recovery never calls this method with ``enabled=False``.
-        The confirmation keyword is a second server-side guard against an
-        accidental client, stale UI, or background task cutting GPIO17.
-        """
-
-        if not enabled and not manual_confirmation:
-            gpio = self.motor_power.read()
-            self._record_event(
-                "motor_power_off_rejected",
-                source="api",
-                reason="manual_confirmation_required_power_unchanged",
-                details={
-                    "requested_enabled": False,
-                    "physical_power_cut": "manual_only",
-                    "confirmation_field": MANUAL_POWER_CUT_CONFIRMATION_FIELD,
-                },
-                gpio=gpio,
-            )
-            return {
-                "status": "manual_confirmation_required",
-                "enabled": gpio.logical_on,
-                "gpio": _gpio_payload(gpio),
-                "reason": "physical motor power cut requires explicit manual confirmation",
-            }
-
-        if not enabled:
-            experiment_runtime = getattr(self, "experiment_runtime", None)
-            if experiment_runtime is not None:
-                experiment_runtime.cancel()
-            speed_ladder_runtime = getattr(self, "motion_speed_ladder_runtime", None)
-            if speed_ladder_runtime is not None:
-                speed_ladder_runtime.cancel()
-            duration_study_runtime = getattr(self, "motion_duration_study_runtime", None)
-            if duration_study_runtime is not None:
-                duration_study_runtime.cancel()
-            motion_runtime = getattr(self, "motion_runtime", None)
-            if motion_runtime is not None:
-                with self._position_setpoint_gate:
-                    motion_runtime.deactivate_all()
-            self._clear_speed_leases(stop_trace=True)
-            for node_id in AXES:
-                self._claim_speed(node_id)
-        can_results: list[dict[str, Any]] = []
-        encoder_auto_return_disable: dict[str, Any] | None = None
-        if not enabled:
-            if self.io_lock.acquire(timeout=POWER_CUT_IO_LOCK_TIMEOUT):
-                try:
-                    can_results, encoder_auto_return_disable = self._best_effort_power_cut_can_cleanup()
-                    return self._complete_motor_power_transition(
-                        enabled,
-                        manual_confirmation=manual_confirmation,
-                        can_results=can_results,
-                        encoder_auto_return_disable=encoder_auto_return_disable,
-                    )
-                finally:
-                    self.io_lock.release()
-            else:
-                can_results = [
-                    {
-                        "node_id": node_id,
-                        "status": "can_io_lock_timeout_hardware_cut_continues",
-                        "stop_command": "not_sent",
-                        "stop_readback_rpm": None,
-                        "disable_ack_statuses": None,
-                    }
-                    for node_id in AXES
-                ]
-                encoder_auto_return_disable = {
-                    "state": "unknown",
-                    "error": "CAN I/O lock was unavailable before the bounded power-cut deadline",
-                }
-        if enabled:
-            with self.io_lock:
-                return self._complete_motor_power_transition(
-                    enabled,
-                    manual_confirmation=manual_confirmation,
-                    can_results=can_results,
-                    encoder_auto_return_disable=encoder_auto_return_disable,
-                )
-        return self._complete_motor_power_transition(
+        """Preserve the public API while delegating transition ownership."""
+        return self._motor_power_service.set_power(
             enabled,
             manual_confirmation=manual_confirmation,
-            can_results=can_results,
-            encoder_auto_return_disable=encoder_auto_return_disable,
         )
 
-    def _complete_motor_power_transition(
-        self,
-        enabled: bool,
-        *,
-        manual_confirmation: bool,
-        can_results: list[dict[str, Any]],
-        encoder_auto_return_disable: dict[str, Any] | None,
-    ) -> dict[str, Any]:
-        power_on_reconciliation: dict[str, Any] | None = None
-        try:
-            gpio = self.motor_power.set(enabled)
-        except GpioError as exc:
-            self._record_event(
-                "motor_power_change_failed",
-                source="api",
-                reason="explicit_motor_power_command",
-                details={"enabled": enabled, "error": f"{type(exc).__name__}: {exc}"},
-                power_transition=True,
+    def _build_motor_power_service(self) -> MotorPowerService:
+        """Compose the transition service from narrow API-owned hardware ports."""
+        return MotorPowerService(
+            MotorPowerServicePorts(
+                motor_power=self.motor_power,
+                motor_command_gate=self._motor_command_gate,
+                io_lock=self.io_lock,
+                capture_reserved=lambda: getattr(self, "_stationary_encoder_capture_reserved", False),
+                power_off_in_progress=lambda: getattr(self, "_power_off_in_progress", False),
+                set_power_off_in_progress=lambda value: setattr(self, "_power_off_in_progress", value),
+                phase1_study_service=lambda: getattr(self, "phase1_study_service", None),
+                prepare_runtime_power_off=self._prepare_runtime_for_power_off,
+                clear_speed_leases=self._clear_speed_leases,
+                claim_speed=self._claim_speed,
+                best_effort_power_cut_can_cleanup=self._best_effort_power_cut_can_cleanup,
+                publish_motor_power_observation=self._publish_motor_power_observation,
+                record_event=self._record_event,
+                clear_can_enabled_cache=self._clear_can_enabled_cache,
+                bus_session=self.bus_session,
+                gpio_payload=_gpio_payload,
+                manual_power_cut_confirmation_field=MANUAL_POWER_CUT_CONFIRMATION_FIELD,
+                automatic_motor_power_cut=AUTOMATIC_MOTOR_POWER_CUT,
+                axes=tuple(AXES),
+                power_cut_io_lock_timeout=POWER_CUT_IO_LOCK_TIMEOUT,
             )
-            raise
-        self._publish_motor_power_observation(gpio)
-        self._record_event(
-            "motor_power_on" if enabled else "motor_power_off",
-            source="api",
-            reason="explicit_motor_power_command" if enabled else "explicit_manual_power_cut",
-            details={
-                "requested_enabled": enabled,
-                "manual_confirmation": manual_confirmation,
-                "automatic_motor_power_cut": AUTOMATIC_MOTOR_POWER_CUT,
-                "encoder_auto_return_state": (
-                    "unknown" if not gpio.logical_on else "reconcile_pending"
-                ),
-                "encoder_auto_return_disable": encoder_auto_return_disable,
-            },
-            gpio=gpio,
-            power_transition=True,
         )
-        if enabled:
-            self._clear_speed_leases()
-            with self._speed_generation_lock:
-                for node_id in AXES:
-                    self._can_enabled_cache[node_id] = None
-        if gpio.logical_on:
-            try:
-                # If no owner exists this starts the existing sole owner;
-                # bus_session reconciles unknown axes before yielding it.
-                with self.bus_session():
-                    pass
-                power_on_reconciliation = {"state": "disabled_acknowledged"}
-            except (GimbalCanError, GpioError, OSError) as exc:
-                power_on_reconciliation = {
-                    "state": "unknown",
-                    "error": f"{type(exc).__name__}: {exc}",
-                }
-                self._record_event(
-                    "encoder_auto_return_reconcile_unconfirmed",
-                    source="motor_power_on",
-                    reason="polling_remains_inhibited_until_disable_ack",
-                    details=power_on_reconciliation,
-                )
-        return {
-            "status": (
-                "ok"
-                if not gpio.logical_on or power_on_reconciliation is None
-                or power_on_reconciliation["state"] == "disabled_acknowledged"
-                else "power_on_encoder_state_unknown"
-            ),
-            "enabled": gpio.logical_on,
-            "gpio": _gpio_payload(gpio),
-            "can_before_manual_power_cut": can_results,
-            "encoder_auto_return_disable": encoder_auto_return_disable,
-            "encoder_auto_return_reconciliation": power_on_reconciliation,
-            "meaning": "LR7843 GPIO17 motor supply" if enabled else "LR7843 GPIO17 motor supply manually cut",
-        }
+
+    def _prepare_runtime_for_power_off(self) -> None:
+        for runtime_name in (
+            "experiment_runtime",
+            "motion_speed_ladder_runtime",
+            "motion_duration_study_runtime",
+        ):
+            runtime = getattr(self, runtime_name, None)
+            if runtime is not None:
+                runtime.cancel()
+        motion_runtime = getattr(self, "motion_runtime", None)
+        if motion_runtime is not None:
+            with self._position_setpoint_gate:
+                motion_runtime.deactivate_all()
+
+    def _clear_can_enabled_cache(self) -> None:
+        with self._speed_generation_lock:
+            for node_id in AXES:
+                self._can_enabled_cache[node_id] = None
 
     def _best_effort_power_cut_can_cleanup(self) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
         """Try CAN stop/disable while bounded by the power-off I/O lock wait.

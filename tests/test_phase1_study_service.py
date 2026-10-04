@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from contextlib import nullcontext
 import math
 from pathlib import Path
 import sys
@@ -23,6 +24,7 @@ from gimbalctl.pointing_geometry import PanTiltPointing, pan_tilt_coordinate_pat
 from tools import phase1_study_service
 sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
 from gimbal_control_api import ApiState
+from motor_power_service import MotorPowerService, MotorPowerServicePorts
 
 
 def _path() -> Phase1StudyPath:
@@ -632,7 +634,40 @@ def test_manual_power_off_cancels_real_study_application_without_gate_deadlock(
             )
 
     api.phase1_study_service = BoundedServiceProxy()
-    api._set_motor_power_unlocked = lambda enabled, **_kwargs: (
+    api._motor_power_service = MotorPowerService(
+        MotorPowerServicePorts(
+            motor_power=api.motor_power,
+            motor_command_gate=api._motor_command_gate,
+            io_lock=threading.Lock(),
+            capture_reserved=lambda: api._stationary_encoder_capture_reserved,
+            power_off_in_progress=lambda: api._power_off_in_progress,
+            set_power_off_in_progress=lambda value: setattr(api, "_power_off_in_progress", value),
+            phase1_study_service=lambda: api.phase1_study_service,
+            prepare_runtime_power_off=lambda: None,
+            clear_speed_leases=lambda **_kwargs: None,
+            claim_speed=lambda _axis: None,
+            best_effort_power_cut_can_cleanup=lambda: (
+                [
+                    {"node_id": 1, "stop_command": "one_way_f6", "stop_readback_rpm": 0,
+                     "disable_ack_statuses": ["acknowledged"]},
+                    {"node_id": 2, "stop_command": "one_way_f6", "stop_readback_rpm": 0,
+                     "disable_ack_statuses": []},
+                ],
+                None,
+            ),
+            publish_motor_power_observation=lambda _gpio: None,
+            record_event=lambda *_args, **_kwargs: None,
+            clear_can_enabled_cache=lambda: None,
+            bus_session=lambda: nullcontext(),
+            gpio_payload=lambda state: {"pin": 17, "physical_level": int(state.logical_on),
+                                        "enabled": state.logical_on, "raw": "fake"},
+            manual_power_cut_confirmation_field="manual_confirmation",
+            automatic_motor_power_cut=False,
+            axes=(1, 2),
+            power_cut_io_lock_timeout=0.5,
+        )
+    )
+    api._motor_power_service._set_power_unlocked = lambda enabled, **_kwargs: (
         gpio.__setitem__("on", enabled)
         or {
             "status": "ok",

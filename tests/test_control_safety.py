@@ -557,6 +557,7 @@ def speed_state_with_fake_bus(bus: object) -> ApiState:
         yield bus
 
     state.bus_session = fake_session
+    state._motor_power_service = state._build_motor_power_service()
     return state
 
 
@@ -1190,6 +1191,7 @@ def test_manual_power_cut_requires_confirmation_and_only_then_changes_gpio() -> 
     state = speed_state_with_fake_bus(ManualBus())
     power = FakePower()
     state.motor_power = power
+    state._motor_power_service = state._build_motor_power_service()
 
     rejected = state.set_motor_power(False)
     assert rejected["status"] == "manual_confirmation_required"
