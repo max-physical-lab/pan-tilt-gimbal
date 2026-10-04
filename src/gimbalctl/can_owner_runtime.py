@@ -83,6 +83,7 @@ class CanOwnerRuntime:
             monotonic=clock.monotonic,
         )
         self.tx = CanTxScheduler(bus, self.encoder_feedback, clock=clock)
+        self.encoder_feedback.set_auto_return_frame_sender(self.tx.send_auto_return_config)
         self._started = False
         self._closed = False
         self._poll_lock = threading.Lock()

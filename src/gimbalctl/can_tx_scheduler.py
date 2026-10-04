@@ -11,9 +11,10 @@ from __future__ import annotations
 from dataclasses import dataclass
 import math
 import threading
+import time
 
 from .encoder_feedback import EncoderFeedback, PollAttempt, PollTicket
-from .gimbal_can import MonotonicClock, SlcanBus, SYSTEM_MONOTONIC_CLOCK
+from .gimbal_can import CanFrame, MonotonicClock, SlcanBus, SYSTEM_MONOTONIC_CLOCK
 
 
 @dataclass(frozen=True)
@@ -105,6 +106,9 @@ class CanTxScheduler:
         self._encoder_feedback = encoder_feedback
         self._clock = clock
         self._write_lock = threading.Lock()
+        self._write_condition = threading.Condition()
+        self._position_waiters = 0
+        self._auto_return_waiters = 0
         self._state_lock = threading.Lock()
         self._sequence = 0
         self._position = _OperationState()
@@ -121,7 +125,10 @@ class CanTxScheduler:
         acquired = False
         started_at: int | None = None
         try:
-            acquired = self._write_lock.acquire(timeout=timeout)
+            acquired = self._acquire_write_slot(
+                priority="position",
+                timeout=timeout,
+            )
             if not acquired:
                 raise TimeoutError("CAN TX scheduler timed out waiting for the write slot")
             started_at = self._clock.monotonic_ns()
@@ -162,7 +169,7 @@ class CanTxScheduler:
             raise
         finally:
             if acquired:
-                self._write_lock.release()
+                self._release_write_slot()
 
     def request_encoder_poll(
         self,
@@ -205,7 +212,7 @@ class CanTxScheduler:
         acquired = False
         started_at: int | None = None
         try:
-            acquired = self._write_lock.acquire(blocking=False)
+            acquired = self._acquire_write_slot(priority="poll", timeout=0.0)
             if not acquired:
                 with self._state_lock:
                     self._encoder_poll.skipped_busy += 1
@@ -281,7 +288,71 @@ class CanTxScheduler:
             )
         finally:
             if acquired:
-                self._write_lock.release()
+                self._release_write_slot()
+
+    def send_auto_return_config(self, frame: CanFrame, timeout: float) -> None:
+        """Write one 0x01 config frame below F5 priority, without holding TX for ACK."""
+
+        if frame.data[0] != 0x01:
+            raise ValueError("auto-return scheduler accepts only 0x01 frames")
+        if not math.isfinite(timeout) or timeout <= 0:
+            raise ValueError("auto-return write timeout must be positive and finite")
+        deadline = self._clock.monotonic() + timeout
+        acquired = False
+        try:
+            acquired = self._acquire_write_slot(priority="auto_return", timeout=timeout)
+            if not acquired:
+                raise TimeoutError("CAN TX scheduler timed out waiting for the write slot")
+            remaining = max(0.0, deadline - self._clock.monotonic())
+            if remaining <= 0:
+                raise TimeoutError("CAN TX scheduler exceeded the auto-return write deadline")
+            self._bus.send(frame, timeout=remaining)
+        finally:
+            if acquired:
+                self._release_write_slot()
+
+    def _acquire_write_slot(self, *, priority: str, timeout: float) -> bool:
+        """Arbitrate a bounded physical write slot: F5, 0x01, then discardable poll."""
+
+        wait_deadline = time.monotonic() + timeout
+        with self._write_condition:
+            if priority == "position":
+                self._position_waiters += 1
+            elif priority == "auto_return":
+                self._auto_return_waiters += 1
+            try:
+                while True:
+                    higher_priority_waiting = (
+                        self._position_waiters > 0 if priority != "position" else self._position_waiters > 1
+                    )
+                    eligible = (
+                        priority == "position"
+                        or (priority == "auto_return" and not higher_priority_waiting)
+                        or (
+                            priority == "poll"
+                            and not higher_priority_waiting
+                            and self._auto_return_waiters == 0
+                        )
+                    )
+                    if eligible and self._write_lock.acquire(blocking=False):
+                        return True
+                    if priority == "poll":
+                        return False
+                    remaining = wait_deadline - time.monotonic()
+                    if remaining <= 0:
+                        return False
+                    self._write_condition.wait(timeout=remaining)
+            finally:
+                if priority == "position":
+                    self._position_waiters -= 1
+                elif priority == "auto_return":
+                    self._auto_return_waiters -= 1
+                self._write_condition.notify_all()
+
+    def _release_write_slot(self) -> None:
+        self._write_lock.release()
+        with self._write_condition:
+            self._write_condition.notify_all()
 
     def snapshot(self) -> CanTxSnapshot:
         with self._state_lock:

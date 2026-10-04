@@ -42,6 +42,7 @@ class FakeCanBus:
         self.position_write_started = threading.Event()
         self.allow_position_write = threading.Event()
         self.block_position_write = False
+        self.auto_return_ack_enabled = True
         self.closed = False
 
     def __enter__(self) -> "FakeCanBus":
@@ -73,7 +74,7 @@ class FakeCanBus:
         self.send_timeouts.append(timeout)
         self.send_deadlines.append(deadline_monotonic)
         self.write_log.append(f"0x{frame.data[0]:02x}")
-        if frame.data[0] == 0x01:
+        if frame.data[0] == 0x01 and self.auto_return_ack_enabled:
             payload = bytes((0x01, frame.data[1], 0x01))
             response = payload + bytes(((frame.arbitration_id + sum(payload)) & 0xFF,))
             self.frames.put(CanFrame(frame.arbitration_id, response))
@@ -594,6 +595,136 @@ def test_encoder_poll_drops_when_tx_port_is_busy_and_does_not_queue_ahead_of_f5(
         write_timeout=0.02,
     )
     assert bus.write_log == ["F5"]
+
+
+def _wait_for_tx_waiters(owner: CanOwnerRuntime, *, positions: int, auto_return: int) -> None:
+    deadline = time.monotonic() + 0.5
+    while time.monotonic() < deadline:
+        if (
+            owner.tx._position_waiters == positions
+            and owner.tx._auto_return_waiters == auto_return
+        ):
+            return
+        time.sleep(0.001)
+    raise AssertionError("TX scheduler waiters did not reach the expected state")
+
+
+def test_blocked_f5_is_not_bypassed_by_waiting_auto_return_write() -> None:
+    bus = FakeCanBus()
+    owner = CanOwnerRuntime(bus, receive_timeout=0.002)
+    owner.start()
+    _mark_disable_acknowledged_for_poll_test(owner)
+    config_errors: list[Exception] = []
+    position_errors: list[Exception] = []
+    assert owner.tx._write_lock.acquire(timeout=0.1)
+    try:
+        config = threading.Thread(
+            target=lambda: _capture_exception(
+                lambda: owner.encoder_feedback.configure_auto_return(
+                    1, period_ms=20, timeout=0.4
+                ),
+                config_errors,
+            )
+        )
+        config.start()
+        _wait_for_tx_waiters(owner, positions=0, auto_return=1)
+        position = threading.Thread(
+            target=lambda: _capture_exception(
+                lambda: owner.send_latest_position(
+                    node_id=1,
+                    target_counts=100,
+                    speed_rpm=60,
+                    acceleration=32,
+                    write_timeout=0.4,
+                ),
+                position_errors,
+            )
+        )
+        position.start()
+        _wait_for_tx_waiters(owner, positions=1, auto_return=1)
+    finally:
+        owner.tx._write_lock.release()
+        with owner.tx._write_condition:
+            owner.tx._write_condition.notify_all()
+    config.join(timeout=1)
+    position.join(timeout=1)
+    try:
+        assert not config.is_alive() and not position.is_alive()
+        assert config_errors == [] and position_errors == []
+        assert bus.write_log[:2] == ["F5", "0x01"]
+    finally:
+        owner.close()
+
+
+def test_f5_can_write_while_auto_return_waits_for_acknowledgement() -> None:
+    bus = FakeCanBus()
+    owner = CanOwnerRuntime(bus, receive_timeout=0.002)
+    owner.start()
+    _mark_disable_acknowledged_for_poll_test(owner)
+    bus.auto_return_ack_enabled = False
+    config_result: list[Exception] = []
+    config = threading.Thread(
+        target=lambda: _capture_exception(
+            lambda: owner.encoder_feedback.configure_auto_return(1, period_ms=20, timeout=0.5),
+            config_result,
+        )
+    )
+    config.start()
+    deadline = time.monotonic() + 0.5
+    while time.monotonic() < deadline and "0x01" not in bus.write_log:
+        time.sleep(0.001)
+    assert "0x01" in bus.write_log
+    try:
+        owner.send_latest_position(
+            node_id=1,
+            target_counts=200,
+            speed_rpm=60,
+            acceleration=32,
+            write_timeout=0.1,
+        )
+        assert bus.write_log == ["0x01", "F5"]
+        payload = bytes((0x01, 0x35, 0x01))
+        bus.frames.put(CanFrame(1, payload + bytes(((1 + sum(payload)) & 0xFF,))))
+        config.join(timeout=1)
+        assert not config.is_alive()
+        assert config_result == []
+    finally:
+        bus.auto_return_ack_enabled = True
+        if config.is_alive():
+            config.join(timeout=1)
+        owner.close()
+
+
+def test_auto_return_write_slot_timeout_preserves_uncertain_state_and_quarantines_ack() -> None:
+    bus = FakeCanBus()
+    owner = CanOwnerRuntime(bus, receive_timeout=0.002)
+    owner.start()
+    _mark_disable_acknowledged_for_poll_test(owner)
+    assert owner.tx._write_lock.acquire(timeout=0.1)
+    failures: list[Exception] = []
+    config = threading.Thread(
+        target=lambda: _capture_exception(
+            lambda: owner.encoder_feedback.configure_auto_return(1, period_ms=20, timeout=0.03),
+            failures,
+        )
+    )
+    config.start()
+    try:
+        config.join(timeout=0.5)
+    finally:
+        owner.tx._write_lock.release()
+        with owner.tx._write_condition:
+            owner.tx._write_condition.notify_all()
+    try:
+        assert not config.is_alive()
+        assert len(failures) == 1 and isinstance(failures[0], TimeoutError)
+        metrics = owner.encoder_feedback.metrics().axes[1]
+        assert metrics.auto_return_state == "uncertain"
+        assert metrics.auto_return_uncertain is True
+        assert "0x01" not in bus.write_log
+        assert owner.dispatcher.metrics().active_quarantines >= 1
+    finally:
+        owner.close()
 
 
 def test_motion_poll_budget_stays_below_period_and_skips_infeasible_short_ticks() -> None:

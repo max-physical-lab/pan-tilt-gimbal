@@ -203,6 +203,7 @@ class EncoderFeedback:
         self.node_to_axis = {node_id: axis for axis, node_id in mapping.items()}
         self.ring_capacity = ring_capacity
         self.poll_response_timeout = poll_response_timeout
+        self._auto_return_frame_sender: Callable[[CanFrame, float], None] | None = None
         self._monotonic = monotonic
         self._condition = threading.Condition()
         self._lifecycle_lock = threading.Lock()
@@ -523,6 +524,7 @@ class EncoderFeedback:
                     expected_code=0x01,
                     timeout=timeout,
                     wait_for_quarantine=period_ms == 0,
+                    send_frame=self._send_auto_return_frame,
                 )
                 if not replies:
                     raise CanTimeout(f"no 0x01 auto-return acknowledgement from CAN ID 0x{node_id:03x}")
@@ -534,6 +536,7 @@ class EncoderFeedback:
                     raise GimbalCanError(
                         f"SERVO42D rejected encoder auto-return on CAN ID 0x{node_id:03x}"
                     )
+
             except Exception as error:
                 if isinstance(error, CanProtocolError):
                     self.dispatcher.quarantine_response_key(node_id, 0x01)
@@ -582,6 +585,21 @@ class EncoderFeedback:
                         state.auto_return_drain_until,
                         self._monotonic() + AUTO_RETURN_DISABLE_DRAIN_SECONDS,
                     )
+
+    def set_auto_return_frame_sender(
+        self,
+        sender: Callable[[CanFrame, float], None] | None,
+    ) -> None:
+        """Route config writes through the owner TX arbiter when one is present."""
+
+        self._auto_return_frame_sender = sender
+
+    def _send_auto_return_frame(self, frame: CanFrame, timeout: float) -> None:
+        sender = self._auto_return_frame_sender
+        if sender is None:
+            self.bus.send(frame, timeout=timeout)
+        else:
+            sender(frame, timeout)
 
     def mark_auto_return_unknown(self) -> None:
         """Invalidate device configuration knowledge after GPIO17 goes low."""

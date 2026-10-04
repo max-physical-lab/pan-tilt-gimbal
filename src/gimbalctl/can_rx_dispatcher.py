@@ -28,6 +28,7 @@ from .gimbal_can import (
 
 
 FrameSubscriber = Callable[[CanFrame, float], None]
+FrameSender = Callable[[CanFrame, float], None]
 DEFAULT_ONEWAY_READBACK_TIMEOUT_SECONDS = 0.25
 DEFAULT_RESPONSE_QUARANTINE_SECONDS = 0.25
 
@@ -240,6 +241,7 @@ class CanRxDispatcher:
         timeout: float = 0.25,
         collect_window: float = 0.0,
         wait_for_quarantine: bool = False,
+        send_frame: FrameSender | None = None,
     ) -> list[CanFrame]:
         """Send one query and await its responses without reading CAN here."""
 
@@ -281,7 +283,10 @@ class CanRxDispatcher:
         completed = False
         try:
             send_attempted = True
-            self.bus.send(frame, timeout=min(timeout, 1.0))
+            if send_frame is None:
+                self.bus.send(frame, timeout=min(timeout, 1.0))
+            else:
+                send_frame(frame, min(timeout, 1.0))
             deadline = self._clock.monotonic() + timeout
             with self._condition:
                 while True:
