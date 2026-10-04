@@ -278,3 +278,13 @@ The extraction is in `0bf6e4da46bbe7233532114b17c716a16795cc26`; its first full 
 The official `gimbal-control-runtime` release `928a073d6c69d993e7464a438be7cf55dbe94dd845e30146fb3cef2133adea50` used source `cf4ebc6` and passed verification. The deployed `tools/motor_power_service.py` artifact SHA-256 was `b72c0daf064dffe94a85f32df35b37299ebb2147749f9f9aee463cfe42fb3469`. API PID `745669` / instance `97207ef04eaf44038b7058fb46468610` was active; panel was active before and after the release. GPIO17 physical readback was LOW before and after; experiment idle, CAN `not_required`, and Encoder feedback `not_started`. No CAN/motor commands or movement occurred.
 
 This closes only the MotorPowerService source/test/review/release/idle-readback node. It does not exercise actual power-on/off transitions or establish motor behavior, and does not close Gate 3: position-service and route/facade decomposition remain. TODO/05 and the overall architecture plan remain open; nothing is moved to DONE.
+
+## CAN bus session lifecycle extraction source and release readback (`52e4bf7`)
+
+`tools/can_bus_session.py` now owns the process's unique persistent SLCAN bus and `CanOwnerRuntime` lifecycle: opening/reusing the bus, reconciling auto-return-disabled state before a powered session yields, and closing the owner before the bus. Monolith adapters access the current owner through this service. `ApiState` remains the sole composition root. The API retains the outer `io_lock`, shutdown reaper, admission checks and retry orchestration; these were intentionally not folded into the lifecycle collaborator.
+
+At source commit `52e4bf7b01e79e83fc3972fe8b090ae6397b35ac`, full `uv run pytest -q` passed (1,564 tests in 67.70s), Ruff and cached diff check passed, and independent review approved with no issue.
+
+The official `gimbal-control-runtime` release `d0ee42ef26dccc52a7c5bb7a40f10dcba803b54348a2d5912264f1badb838ce7` used source `52e4bf7` and passed verification. The deployed module hash was `0fa0c18cc92010874939e5c0771e0755870b2be27dbac5adda3c9c39a44e66ac`. API PID `806071` / instance `1292932f036e4f53b30933bfa7761f50` was active and the panel was active. GPIO17 physical readback remained LOW before/after release; experiment idle, CAN `not_required`, Encoder feedback `not_started`, and no CAN/motor commands or movement/capture.
+
+This is source/test/review/deploy/idle-readback evidence only. It does not demonstrate powered auto-return reconciliation or runtime CAN RX/TX behavior. TODO/01 and TODO/06 Gate 3 remain open; the session lifecycle extraction does not complete the surrounding CAN feedback or API decomposition work, and no plan is moved to DONE.
