@@ -2,7 +2,7 @@
 
 ## Phase 1 study source and release status
 
-Phase 1 service 有兩種明確 stage：舊 request 省略 `stage` 時維持 `rate_qualification_only`；`rate_and_t_ref_search` 使用相同 reservation、pinned CAN owner、application、session、取消／收尾生命週期與 archive。Combined stage 已併入 main。最新 control-runtime release source 為 `7e44f4a`；Gate 1 的兩個 production caller 已遷移至 planner owner modules，`motion.py` 相容 shim 保留。Lyra release/readback 與仍未完成的硬體／研究 gates 見文末最新快照；部署不代表已做運動測試，也不會退役舊研究 runner 或完成整體 Phase 1 計畫。
+Phase 1 service 有兩種明確 stage：舊 request 省略 `stage` 時維持 `rate_qualification_only`；`rate_and_t_ref_search` 使用相同 reservation、pinned CAN owner、application、session、取消／收尾生命週期與 archive。Combined stage 已併入 main。Planner production caller migration 於 Gate 1 完成，`motion.py` 相容 shim 保留。後續 Gate 2/3 source、release 與 runtime 節點依各自 dated sections 記錄；Lyra 部署不代表已做運動測試，也不會退役舊研究 runner 或完成整體 Phase 1 計畫。
 
 ## 目的
 
@@ -268,3 +268,13 @@ At source commit `8edadb2d93e27d57714e3b121faab24a94ee0db7`, full `uv run pytest
 The supported Lyra `gimbal-control-runtime` release ID `00d1404c71b257752a8573a61ecf3ff95d9b67fe3101fbe4eadfe0c464d20adf` was created at `2026-10-04T22:40:19Z` and passed the official verifier with 89/89 artifact hashes matching. The new module hash was recorded as `38876b7d41b5c079109e1214cd11ce904abe2549b184363cea4802dc99d66ac1`. API PID `684333` / instance `0a71812ad00b4d43bd68b2b414a14809` was active and the panel was active/restored. Post-release capture endpoint status was idle; GPIO17 physical readback was LOW and unchanged, the experiment was idle, CAN was `not_required`, Encoder feedback was `not_started`, and no CAN/motor command or movement/Encoder experiment occurred.
 
 This accepts the event-journal source/test/review/release/idle-readback node only. It does not close Gate 3 or prove event persistence under an active capture, hardware behavior, or the broader architecture plan. TODO/05, TODO/06, and the overall roadmap remain open; no plan is moved to DONE.
+
+## MotorPowerService extraction source and release readback (`cf4ebc6`)
+
+`tools/motor_power_service.py` now owns the sequencing policy for explicit GPIO17 motor-supply transitions behind narrow injected ports. It coordinates capture reservation and power-off exclusion, manual-confirmation semantics, Phase 1 power-off preparation/confirmation, runtime shutdown preparation, best-effort CAN cleanup, GPIO transition/event publication, and post-power-on auto-return reconciliation through the existing bus session. It does not create a CAN owner; the API remains the composition root and retains the external response/event contract.
+
+The extraction is in `0bf6e4da46bbe7233532114b17c716a16795cc26`; its first full test run had two failures because the runtime-status helper content pin was stale. Follow-up `cf4ebc663b7142c31203e64b5d5f365797ca5ad4` corrected the helper pin. Against the final range, the targeted set passed (122 tests), full `uv run pytest -q` passed (1,554 tests in 68.59s), Ruff and `git diff --check` passed, and independent review approved with no remaining issue.
+
+The official `gimbal-control-runtime` release `928a073d6c69d993e7464a438be7cf55dbe94dd845e30146fb3cef2133adea50` used source `cf4ebc6` and passed verification. The deployed `tools/motor_power_service.py` artifact SHA-256 was `b72c0daf064dffe94a85f32df35b37299ebb2147749f9f9aee463cfe42fb3469`. API PID `745669` / instance `97207ef04eaf44038b7058fb46468610` was active; panel was active before and after the release. GPIO17 physical readback was LOW before and after; experiment idle, CAN `not_required`, and Encoder feedback `not_started`. No CAN/motor commands or movement occurred.
+
+This closes only the MotorPowerService source/test/review/release/idle-readback node. It does not exercise actual power-on/off transitions or establish motor behavior, and does not close Gate 3: position-service and route/facade decomposition remain. TODO/05 and the overall architecture plan remain open; nothing is moved to DONE.
