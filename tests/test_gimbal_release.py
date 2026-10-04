@@ -567,6 +567,32 @@ def test_failed_apply_recovery_refuses_unrecognized_manifest_before_adapter(
     adapter.assert_not_called()
 
 
+def test_failed_apply_recovery_adapter_uses_historical_artifact_set() -> None:
+    hashes = {path: "a" * 64 for path in control_runtime_deploy.RECOVERY_ARTIFACT_PATHS}
+    completed = subprocess.CompletedProcess([], 0, b'{"status":"recovered"}', b"")
+
+    with patch.object(control_runtime_deploy.subprocess, "run", return_value=completed) as remote:
+        payload = control_runtime_deploy.invoke_remote(
+            "recover", "b" * 64, "c" * 40, hashes
+        )
+
+    assert payload == {"status": "recovered"}
+    command = remote.call_args.args[0]
+    remote_command = command[-1]
+    assert "src/gimbalctl/phase1_study_tref_search.py=" not in remote_command
+    assert "src/gimbalctl/phase1_study_coordinator.py=" in remote_command
+    assert "src/gimbalctl/stationary_encoder_capture.py=" in remote_command
+
+
+def test_failed_apply_recovery_adapter_rejects_current_artifact_set() -> None:
+    hashes = {path: "a" * 64 for path in control_runtime_deploy.ARTIFACT_PATHS}
+
+    with pytest.raises(control_runtime_deploy.DeployError, match="artifact set or ordering"):
+        control_runtime_deploy.invoke_remote(
+            "recover", "b" * 64, "c" * 40, hashes
+        )
+
+
 @pytest.mark.parametrize(
     ("api", "gpio", "holders", "holders_known", "current", "backup", "dropin", "runtime", "artifacts", "expected"),
     [

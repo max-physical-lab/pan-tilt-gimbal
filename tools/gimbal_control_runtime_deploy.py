@@ -1396,7 +1396,10 @@ def invoke_remote(mode: str, release_id: str, commit: str, hashes: dict[str, str
             raise DeployError("control-runtime rollback requires only its recorded backup directory")
         arguments = [mode, release_id, commit, "--backup", backup]
     else:
-        arguments = [mode, release_id, commit, *(f"{path}={hashes[path]}" for path in ARTIFACT_PATHS)]
+        artifact_paths = RECOVERY_ARTIFACT_PATHS if mode == "recover" else ARTIFACT_PATHS
+        if tuple(hashes) != artifact_paths:
+            raise DeployError("control-runtime artifact set or ordering differs from the selected operation")
+        arguments = [mode, release_id, commit, *(f"{path}={hashes[path]}" for path in artifact_paths)]
         if backup:
             arguments.extend(("--backup", backup))
     encoded = base64.b64encode(REMOTE_SOURCE.encode("utf-8")).decode("ascii")
