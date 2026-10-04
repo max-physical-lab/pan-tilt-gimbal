@@ -16,6 +16,7 @@ def test_stale_status_locks_torque_and_power_on_but_preserves_manual_cut() -> No
         axisTorqueControlState,
         bestEffortStopOutcome,
         controlStatusAgeSecondsAt,
+        controlStatusAgeSecondsAtResponse,
         isControlStatusFresh,
         motorPowerControlState,
       } from './web/gimbal_control_interlocks.mjs';
@@ -29,6 +30,28 @@ def test_stale_status_locks_torque_and_power_on_but_preserves_manual_cut() -> No
       assert.equal(isControlStatusFresh(ageBeforeExpiry), true);
       assert.equal(isControlStatusFresh(ageAfterExpiry), false, 'monotonic elapsed time expires a stalled status response');
       assert.equal(controlStatusAgeSecondsAt(0.1, 1000, 999), null, 'invalid monotonic ordering fails closed');
+      const delayedResponseAge = controlStatusAgeSecondsAtResponse(0, 2600, 3600, 3600);
+      assert.equal(isControlStatusFresh(delayedResponseAge), false,
+        'a status response whose request already consumed the freshness budget stays expired');
+      assert.equal(controlStatusAgeSecondsAtResponse(0, null, 3600, 3600), null,
+        'missing request timing fails closed');
+      const delayedTorque = axisTorqueControlState({
+        statusAgeSeconds: delayedResponseAge,
+        motorPowerOn: true,
+        canEnabled: false,
+        hasPositionReference: false,
+        actionBusy: false,
+      });
+      assert.equal(delayedTorque.holdDisabled, true, 'a delayed response cannot re-enable torque controls');
+      const delayedPower = motorPowerControlState({
+        statusAvailable: true,
+        statusAgeSeconds: delayedResponseAge,
+        motorPowerOn: false,
+        actionBusy: false,
+      });
+      assert.equal(delayedPower.powerOnDisabled, true, 'a delayed response cannot enable motor power');
+      assert.equal(delayedPower.manualCutDisabled, false, 'manual power cut remains available with delayed status');
+      assert.deepEqual(axisStopControlState(), {disabled: false}, 'stop remains available with delayed status');
 
       assert.deepEqual(axisReadbackPresentation({online: true, statusAgeSeconds: 0.1}), {kind: 'current'});
       assert.deepEqual(axisReadbackPresentation({online: true, statusAgeSeconds: 3}), {kind: 'stale'});

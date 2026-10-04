@@ -13,6 +13,22 @@ export function controlStatusAgeSecondsAt(reportedAgeSeconds, receivedAtMonotoni
   return reportedAgeSeconds + (nowMonotonicMs - receivedAtMonotonicMs) / 1000;
 }
 
+export function controlStatusAgeSecondsAtResponse(
+  reportedAgeSeconds,
+  requestRoundTripMs,
+  responseReceivedAtMonotonicMs,
+  nowMonotonicMs,
+) {
+  if (!Number.isFinite(requestRoundTripMs) || requestRoundTripMs < 0
+    || !Number.isFinite(responseReceivedAtMonotonicMs)) return null;
+  const requestStartedAtMonotonicMs = responseReceivedAtMonotonicMs - requestRoundTripMs;
+  return controlStatusAgeSecondsAt(
+    reportedAgeSeconds,
+    requestStartedAtMonotonicMs,
+    nowMonotonicMs,
+  );
+}
+
 export function axisReadbackPresentation({online, error, statusAgeSeconds}) {
   if (!isControlStatusFresh(statusAgeSeconds)) return {kind: 'stale'};
   if (error === 'status refresh in progress') return {kind: 'refreshing'};

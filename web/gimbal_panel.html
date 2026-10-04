@@ -509,7 +509,7 @@
       axisStopControlState,
       axisTorqueControlState,
       bestEffortStopOutcome,
-      controlStatusAgeSecondsAt,
+      controlStatusAgeSecondsAtResponse,
       isControlStatusFresh,
       motorPowerControlState,
     } from '/gimbal_control_interlocks.mjs';
@@ -690,7 +690,8 @@
     const controlMode = document.querySelector('#control-mode');
     let currentStatusAgeSeconds = null;
     let controlStatusReportedAgeSeconds = null;
-    let controlStatusReceivedAtMonotonicMs = null;
+    let controlStatusRoundTripMs = null;
+    let controlStatusResponseReceivedAtMonotonicMs = null;
     let currentMotorPowerOn = false;
     let latestEncoderFeedback = null;
     const ENCODER_COUNTS_PER_MOTOR_REV = 16384;
@@ -2003,7 +2004,8 @@
       currentMotorPowerOn = false;
       currentStatusAgeSeconds = null;
       controlStatusReportedAgeSeconds = null;
-      controlStatusReceivedAtMonotonicMs = null;
+      controlStatusRoundTripMs = null;
+      controlStatusResponseReceivedAtMonotonicMs = null;
       latestEncoderFeedback = null;
       recordTelemetryGap();
       const systemState = document.querySelector('[data-telemetry-panel="system"] [data-telemetry-state]');
@@ -2088,11 +2090,13 @@
       document.querySelector('[data-motor-power="false"]').disabled = powerControls.manualCutDisabled;
     }
     function refreshControlStatusAge() {
-      if (controlStatusReceivedAtMonotonicMs == null || currentStatusAgeSeconds == null) return;
+      if (controlStatusRoundTripMs == null || controlStatusResponseReceivedAtMonotonicMs == null
+        || controlStatusReportedAgeSeconds == null) return;
       const previousAgeSeconds = currentStatusAgeSeconds;
-      currentStatusAgeSeconds = controlStatusAgeSecondsAt(
+      currentStatusAgeSeconds = controlStatusAgeSecondsAtResponse(
         controlStatusReportedAgeSeconds,
-        controlStatusReceivedAtMonotonicMs,
+        controlStatusRoundTripMs,
+        controlStatusResponseReceivedAtMonotonicMs,
         performance.now(),
       );
       if (isControlStatusFresh(previousAgeSeconds) && !isControlStatusFresh(currentStatusAgeSeconds)) {
@@ -2506,8 +2510,14 @@
       const motorPowerOn = powerReadback === true;
       currentMotorPowerOn = motorPowerOn;
       controlStatusReportedAgeSeconds = finiteNumber(data.gimbal.status_age_seconds);
-      currentStatusAgeSeconds = controlStatusReportedAgeSeconds;
-      controlStatusReceivedAtMonotonicMs = performance.now();
+      controlStatusRoundTripMs = finiteNumber(data._client_rtt_ms);
+      controlStatusResponseReceivedAtMonotonicMs = performance.now();
+      currentStatusAgeSeconds = controlStatusAgeSecondsAtResponse(
+        controlStatusReportedAgeSeconds,
+        controlStatusRoundTripMs,
+        controlStatusResponseReceivedAtMonotonicMs,
+        controlStatusResponseReceivedAtMonotonicMs,
+      );
       const controlStatusFresh = isControlStatusFresh(currentStatusAgeSeconds);
       const health = data.gimbal.system_health || {};
       telemetryGapRecorded = false;
