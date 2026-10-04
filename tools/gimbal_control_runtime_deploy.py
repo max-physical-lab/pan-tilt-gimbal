@@ -691,7 +691,9 @@ def recover_failed_apply(rid, commit, hashes):
                 evidence["ingress_gate_readback_error"] = str(gate_error)
         evidence["api_state_after_attempt"] = systemd(API_UNIT)
         evidence["gpio17_after_attempt"] = physical_gpio17_readback()
-        evidence["can_holders_after_attempt"], evidence["can_holders_known_after_attempt"] = can_holders()
+        holders_after_attempt, holders_known_after_attempt = can_holders()
+        evidence["can_holders_after_attempt"] = sorted(holders_after_attempt)
+        evidence["can_holders_known_after_attempt"] = holders_known_after_attempt
         status = "unknown" if evidence["ingress_gate_left_in_place"] is not True else "failed"
         return {"schema":"pan-tilt-gimbal.failed-apply-recovery-result.v1", "status":status,
                 "checks":checks, "evidence":evidence, "ingress_gate_left_in_place":evidence["ingress_gate_left_in_place"]}
