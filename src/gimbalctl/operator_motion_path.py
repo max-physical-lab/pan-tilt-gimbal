@@ -7,7 +7,8 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal, Protocol
 
-from .motion import AxisLimits, CoordinatedWaypointPlanner
+from .coordinated_planner import CoordinatedWaypointPlanner
+from .motion_types import AxisLimits
 from .motion_runtime import (
     POSITION_STOPPED_FEEDBACK_MAX_AGE_SECONDS,
     SUPPORTED_POSITION_UPDATE_RATES_HZ,

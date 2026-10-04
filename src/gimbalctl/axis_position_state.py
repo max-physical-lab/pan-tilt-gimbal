@@ -10,7 +10,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
-from .motion import AxisLimits, JerkLimitedAxisPlanner, MotionIntent, MotionMode, MotionReference
+from .axis_planner import JerkLimitedAxisPlanner
+from .motion_types import AxisLimits, MotionIntent, MotionMode, MotionReference
 from .motion_axis_profiles import F5_SPEED_PARAMETER_BASE_SUBDIVISION, MotionAxisProfile
 from .motion_trace import (
     EncoderFeedbackTrace,

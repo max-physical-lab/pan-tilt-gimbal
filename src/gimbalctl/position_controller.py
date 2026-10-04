@@ -21,7 +21,7 @@ from .coordinated_path_planning import (
     plan_coordinated_waypoints,
     plan_latest_wins_retarget,
 )
-from .motion import MotionMode, MotionReference
+from .motion_types import MotionMode, MotionReference
 from .position_feedback import (
     POSITION_SETTLE_VELOCITY_EPSILON_DPS,
     POSITION_TRACKING_REQUIRED_SAMPLES,

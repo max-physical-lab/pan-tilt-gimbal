@@ -12,7 +12,8 @@ from typing import Any
 
 from .axis_position_state import AxisPositionState
 from .coordinated_retarget import CoordinatedRetargetPlanner
-from .motion import AxisLimits, CoordinatedWaypointPlanner
+from .coordinated_planner import CoordinatedWaypointPlanner
+from .motion_types import AxisLimits
 
 
 PathPlanner = CoordinatedWaypointPlanner | CoordinatedRetargetPlanner

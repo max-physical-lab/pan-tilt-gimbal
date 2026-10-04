@@ -6,7 +6,7 @@ import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
-from .motion import AxisLimits
+from .motion_types import AxisLimits
 from .trajectory_polynomial import polynomial_derivative, polynomial_from_boundary
 
 
