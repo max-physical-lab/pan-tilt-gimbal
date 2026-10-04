@@ -96,13 +96,21 @@ uv run python tools/phase1_encoder_archive_report.py /path/to/encoder-evidence/<
 
 報表另外整理 `encoder_ring_gap`、`encoder_archive_incomplete` 的捕捉／寫檔失敗資訊、manifest 的 accepted/written 差額及跨兩個 JSONL 檔的 archive ingestion sequence 缺口。process sequence gap 和明確 ring-gap event 可能描述同一批缺列，不可把不同欄位直接相加。`software_receive_sequence` 是此控制 process 配發的接收樣本序號，不是 SERVO42D 裝置 frame counter；archive／ring 缺口表示軟體擷取或保存沒有留下某些記錄，不能單獨證明 CAN 線上丟包。即使 manifest 雜湊完整，封存觀測率也不是完整 CAN RX 頻率或驅動器實際發送頻率。
 
-## 最新實作與 Lyra readback（2026-10-05；source `c26fd35`）
+## 歷史實作與 Lyra readback（2026-10-05；source `c26fd35`）
 
 目前支援的 control runtime source 為 `c26fd35`，release ID `29e78ebd669cc2b70c175935dad2e6ceeabdf61106068e4c4598c966f044db17`。fresh verify/status 回報 87/87 artifacts match、health `ok`、API active、panel active/restored、GPIO17 `LOW`、experiment idle、no CAN/motor commands。UTC readback 時刻未隨本次交接提供；此段只代表該次 readback，不外推為現在之後的狀態。
 
 `c26fd35` 已部署 auto-return preflight failure evidence v2：`stationary_capture_preflight_evidence.py` 保存獨立、不可覆寫的 v2 refusal record；`stationary_capture_preflight_probe.py` 透過既有 owner 對各軸分別讀 enable／speed，為每筆 readback 保存來源及 UTC／monotonic 起訖時間，並保留 partial read failures。一次 `EncoderFeedback.metrics()` 讀取也會帶時間與來源，再將各軸結果分別附入 evidence。穩定 `error_code` 與原有 HTTP `message` 相容欄位並存；missing auto-return axis metrics 和存在但未知／不完整的狀態會以不同錯誤碼診斷。這是程式與部署證據：本次沒有觸發 capture 或 preflight failure，沒有進行 polling／auto-return rate capture，也沒有馬達移動。它不證明 auto-return 速率或 Phase 1 qualification。
 
 **TODO/01 仍未完成。**已部署的 refusal-evidence contract 尚未由實際 preflight refusal exercise 驗證；此外，既有 polling／auto-return 靜止量測不等於運動期間 F5 共存測試。以下截至 2026-10-04 的 raw capture 與重算結果保留為歷史量測，沒有被新 readback 取代或重新解讀。
+
+## 最新軟體 TX-arbitration release（2026-10-04T22:04:37Z；source `6891699`）
+
+Auto-return `0x01` 設定與停用的實際 CAN write 已納入既有唯一 owner 的 bounded TX arbiter。實體 write-slot 優先序為 F5 位置命令 > `0x01` auto-return 設定 > 可丟棄的 `0x35` polling；等待 auto-return ACK 發生在 slot 外，因此不會佔住後續 F5 的傳送機會。單一 absolute monotonic deadline 從排程器一路傳給 SLCAN transport，避免在序列埠 write timeout 中重新延長期限；既有 ACK 判定、quarantine 和 uncertain cleanup 語義維持不變。此能力沿用 `CanTxScheduler`，沒有新增模組、API schema 或第二個 CAN owner。
+
+此 source node 為 `68916994b7fab1c5b7fb36d004bb314d594b80e0`；完整 `uv run pytest -q` 通過 1,540 tests，Ruff 與 `git diff --check` 通過，獨立 review 無 P1/P2。Lyra `gimbal-control-runtime` release `1e56d442e9ec5372692c72c6ebe6cb1bbc9af460c1a5f22c2c3374edb108867b` 已通過 verifier，87/87 artifacts hash 相符。2026-10-04T22:04:37Z fresh release status 對上 source `6891699`；API healthy/active、panel active/restored、GPIO17 實體 readback LOW、experiment idle、沒有 leases 或 CAN/motor commands。直接 API readback 為 `ok`；兩軸因馬達供電關閉而 offline，encoder feedback `not_started`、CAN transport `not_required`。收據與 verifier：`/tmp/gimbal-auto-return-arbitration-release-receipt.json`、`/tmp/gimbal-auto-return-arbitration-verify.json`、`/tmp/gimbal-auto-return-arbitration-preflight.json`。
+
+這次只驗收了 bounded TX arbitration 的程式、部署與閒置狀態讀回。沒有啟動 polling 或 auto-return capture，沒有量測 Encoder rate／freshness 或 F5/RX 動態共存，也沒有移動馬達；因此不能推論回傳頻率、Encoder 資料新鮮度或馬達跟隨效果已改善。**TODO/01 保持開啟**：仍需實際 capture refusal evidence、完成 polling／auto-return 靜止和運動資料驗證、測量動態 F5/RX 互擾及資料完整性。
 
 ## 歷史實機與 source 證據 ledger（captures 截至 2026-10-04）
 

@@ -237,8 +237,16 @@ Counts are diagnostics, not caps. Review for cohesive ownership and independent 
 
 The readback establishes deployed artifact identity and the listed idle/runtime state only. It does not establish physical clearance, Encoder qualification, movement quality, or Phase 1 completion. TODO/01 and the overall roadmap remain open; nothing here is moved to DONE.
 
-## Latest Gate 1 source and release readback (`7e44f4a`, 2026-10-04)
+## Gate 1 source and release readback (`7e44f4a`, 2026-10-04)
 
 The production imports in `motion_runtime.py` and `motion_duration_study_runtime.py` now use their owning planner modules. Production code no longer imports through `motion.py`; the compatibility shim remains for public/legacy imports and tests. Full `uv run pytest -q` passed (1,536 tests); Ruff and `git diff --check` passed. TODO/06 Gate 1's source/import-compatibility acceptance is complete, while this architecture plan and TODO/06 remain open.
 
 Lyra's `gimbal-control-runtime` release ID is `63bbf4bdad4468e773d3130f7b8b1dba560c338941aa235809b020a3491e42ed`. The verifier passed for source commit `7e44f4add4432c566a5dc417ce8e2ad653d30b33`. The status readback at `2026-10-04T21:44:23Z` confirmed source identity, 87/87 matching artifact hashes, healthy/active API and active/restored panel. GPIO17 physical readback was LOW, both axes were offline, experiment idle, speed leases absent, and no CAN/motor commands were active. No motor or Encoder experiment was performed. Evidence: `/tmp/gimbal-gate1-release-receipt.json`, `/tmp/gimbal-gate1-verify.json`, `/tmp/gimbal-gate1-preflight.json`. TODO/06 Gates 2–5 and physical Phase 1 qualification remain open; this architecture plan is not moved to DONE.
+
+## Latest TODO/01 TX arbitration source and release readback (`6891699`, 2026-10-04)
+
+At source `68916994b7fab1c5b7fb36d004bb314d594b80e0`, auto-return `0x01` configuration/disable writes use the existing bounded TX arbitration path, with strict F5 > auto-return > discardable polling priority. ACK waiting remains outside the physical write slot. One absolute monotonic deadline is propagated through `CanTxScheduler` into the SLCAN transport; ACK, quarantine and uncertain-cleanup behavior is preserved. The change stays inside the existing scheduler and transport boundary: no new module, endpoint/schema, or CAN owner was introduced. Full `uv run pytest -q` passed (1,540 tests), Ruff and `git diff --check` passed, and independent review reported no P1/P2 findings.
+
+The supported `gimbal-control-runtime` release ID is `1e56d442e9ec5372692c72c6ebe6cb1bbc9af460c1a5f22c2c3374edb108867b`; release verification passed with 87/87 artifact hashes matching. Fresh Lyra status at `2026-10-04T22:04:37Z` identified source `6891699`, healthy/active API and active/restored panel. GPIO17 physical readback was LOW, experiment idle, with no leases or CAN/motor commands. Direct API readback was `ok`; both axes were offline because motor power was off, encoder feedback was `not_started`, and CAN transport was `not_required`. Evidence: `/tmp/gimbal-auto-return-arbitration-release-receipt.json`, `/tmp/gimbal-auto-return-arbitration-verify.json`, and `/tmp/gimbal-auto-return-arbitration-preflight.json`.
+
+This accepts the bounded `0x01` TX-arbitration software/release node only. No polling or auto-return capture, Encoder rate/freshness measurement, dynamic F5/RX coexistence trial, or motor movement occurred. TODO/01 and the architecture plan remain open; the readback is not hardware qualification or completion evidence for the overall plans.
