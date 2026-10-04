@@ -122,12 +122,21 @@ def test_stationary_capture_polls_existing_owner_and_seals_raw_frames(tmp_path) 
     assert captured.owner_identity_stable is True
     assert captured.finalization is not None
     assert captured.finalization["sealed"] is True
-    assert captured.finalization["complete"] is False  # Stationary capture is evidence, not a completed motion study.
+    assert captured.finalization["complete"] is True
+    assert captured.finalization["manifest_state"] == "complete"
     samples_path = tmp_path / started.session_id / "encoder-evidence" / started.session_id / "samples.jsonl"
     rows = [json.loads(line) for line in samples_path.read_text(encoding="utf-8").splitlines()]
     samples = [row["data"] for row in rows]
     assert {row["node_id"] for row in samples} == {1, 2}
     assert all(bytes.fromhex(row["raw_frame_data_hex"])[0] == 0x35 for row in samples)
+    manifest = json.loads((samples_path.parent / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["state"] == "complete"
+    events = [
+        json.loads(line)
+        for line in (samples_path.parent / "events.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    close_event = next(row for row in events if row["name"] == "encoder_capture_closed")
+    assert close_event["data"]["session_outcome"] == "stationary_encoder_capture_completed"
 
 
 def test_stationary_capture_refuses_unrelaxed_preflight_before_archive_creation(tmp_path) -> None:
@@ -175,3 +184,8 @@ def test_ring_overwrite_is_archived_as_explicit_gap_and_partial(tmp_path) -> Non
     gaps = [row for row in rows if row["name"] == "encoder_ring_gap"]
     assert gaps
     assert result.finalization is not None and result.finalization["complete"] is False
+    manifest = json.loads(
+        (tmp_path / started.session_id / "encoder-evidence" / started.session_id / "manifest.json")
+        .read_text(encoding="utf-8")
+    )
+    assert manifest["state"] == "partial"

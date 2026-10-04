@@ -27,6 +27,7 @@ COMPLETED_STUDY_OUTCOMES = frozenset(
         "insufficient_command_samples",
     }
 )
+STATIONARY_ENCODER_CAPTURE_COMPLETED = "stationary_encoder_capture_completed"
 
 
 @dataclass(frozen=True, slots=True)
@@ -69,11 +70,14 @@ class Phase1StudyArchiveSealer:
         session_outcome: str,
         capture_result: EncoderCaptureResult | None,
         capture_reasons: tuple[str, ...] = (),
+        stationary_encoder_capture: bool = False,
     ) -> Phase1StudyArchiveSeal:
         """Seal evidence, returning incomplete until all durable checks pass."""
 
         if not isinstance(session_outcome, str) or not session_outcome:
             raise ValueError("session_outcome must be a non-empty string")
+        if stationary_encoder_capture and session_outcome != STATIONARY_ENCODER_CAPTURE_COMPLETED:
+            raise ValueError("stationary evidence completion requires its explicit outcome")
         with self._lock:
             if self._result is not None:
                 return self._result
@@ -90,7 +94,13 @@ class Phase1StudyArchiveSealer:
                         reasons.append("Encoder capture was not closed before archive sealing")
                 reasons = list(dict.fromkeys(reasons))
                 complete_requested = (
-                    session_outcome in COMPLETED_STUDY_OUTCOMES
+                    (
+                        session_outcome in COMPLETED_STUDY_OUTCOMES
+                        or (
+                            stationary_encoder_capture
+                            and session_outcome == STATIONARY_ENCODER_CAPTURE_COMPLETED
+                        )
+                    )
                     and capture_result is not None
                     and capture_result.complete
                     and not reasons

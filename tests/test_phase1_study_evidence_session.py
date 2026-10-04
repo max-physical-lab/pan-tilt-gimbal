@@ -12,7 +12,10 @@ import pytest
 from gimbalctl.encoder_feedback import EncoderAxisSampleWindow, EncoderSample
 from gimbalctl.gimbal_can import CanFrame
 from gimbalctl.phase1_study_archive import ClockAnchor, Phase1StudyArchive
-from gimbalctl.phase1_study_archive_sealing import COMPLETED_STUDY_OUTCOMES
+from gimbalctl.phase1_study_archive_sealing import (
+    COMPLETED_STUDY_OUTCOMES,
+    STATIONARY_ENCODER_CAPTURE_COMPLETED,
+)
 from gimbalctl.phase1_study_evidence_session import (
     Phase1StudyEvidenceError,
     Phase1StudyEvidenceSession,
@@ -156,6 +159,34 @@ def test_noncompleted_or_unknown_outcome_seals_partial(tmp_path, outcome) -> Non
     assert result.complete is False
     assert result.manifest["state"] == "partial"
     assert outcome in str(result.manifest["reason"])
+
+
+def test_stationary_capture_outcome_is_not_a_motion_study_verdict(tmp_path) -> None:
+    feedback = _Feedback()
+    session = _session(tmp_path, lambda: feedback)
+    session.start()
+
+    result = session.finish(
+        session_outcome=STATIONARY_ENCODER_CAPTURE_COMPLETED,
+        cleanup_confirmed=True,
+    )
+
+    assert result.sealed is True
+    assert result.complete is False
+    assert result.manifest["state"] == "partial"
+
+
+def test_stationary_capture_opt_in_requires_its_distinct_outcome(tmp_path) -> None:
+    feedback = _Feedback()
+    session = _session(tmp_path, lambda: feedback)
+    session.start()
+
+    with pytest.raises(ValueError, match="explicit outcome"):
+        session.finish(
+            session_outcome="candidate_limit_reached",
+            cleanup_confirmed=True,
+            stationary_encoder_capture=True,
+        )
 
 
 def test_candidate_limit_outcome_with_capture_start_failure_seals_partial(tmp_path) -> None:

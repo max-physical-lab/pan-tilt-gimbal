@@ -110,4 +110,6 @@ Lyra runtime readback 和實機 polling／auto-return 量測尚未進行：靜�
 
 透過既有 monolithic CAN owner 增加 `POST /api/experiment/encoder-poll-capture`（`start`／`cancel`／`finalize`）及 `GET /api/experiment/encoder-poll-capture/status`。服務只向 owner 的有界 poll scheduler 提交 0x35 查詢，再由既有 RX ring 與 Phase 1 append-only evidence/archive 保存每筆實收 frame；不另開 CAN、也不切換馬達電源、使能或位置。預設每軸請求間隔 50 ms，可在 20–1000 ms 設定。起始檢查須讀回 GPIO17 開啟、兩軸 CAN disabled、RPM=0、沒有 position reference／motion／速度 lease，且每軸 auto-return 已確認 disabled。擷取期間保留單一 session，阻擋一般馬達、位置、auto-return 與 GPIO17 變更；安全 stop 會先寫入失效事件並以 cancelled outcome 封存為 partial，再送 stop。Owner 更換、capture ring 缺序和 archive 丟列會保留為明確 partial 原因。每筆 frame 保存收到時間、來源、process receive sequence、request sequence 與完整 0x35 frame bytes。
 
+無資料缺口且操作者正常 finalize 時，manifest 以 `stationary_encoder_capture_completed` 標為 complete；這只表示靜止取樣證據封存完整，不代表 Phase 1 動態研究完成。取消、owner 更換、ring gap 或 archive loss 仍標為 partial。此 outcome 透過 archive sealer 的明確 opt-in 加入，既有 frozen motion-study outcome 集合維持不變。
+
 **完成邊界：**此切片提供可重現的靜止 polling 原始資料工作流及 API contract，不是實機讀取率結果。程式與發行閉包測試通過後仍需發布 monolithic control runtime，再從 Lyra 以 relaxed motors 執行 session；實際 frame 間隔、請求回覆缺失、ring/archive gap 和 manifest 完整性須以生成的資料分析，之後才能進入 auto-return A/B 或運動中的交錯負載測試。資料會存於 observer 的現有實驗根目錄，API status 回傳 session archive path；離線報表可直接讀 manifest.v1 archive。

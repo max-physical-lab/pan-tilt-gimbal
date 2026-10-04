@@ -20,6 +20,7 @@ from .phase1_study_evidence_session import (
     Phase1StudyEvidenceFinalization,
     Phase1StudyEvidenceSession,
 )
+from .phase1_study_archive_sealing import STATIONARY_ENCODER_CAPTURE_COMPLETED
 
 
 class PollingOwner(Protocol):
@@ -157,7 +158,7 @@ class StationaryEncoderCaptureSession:
         return self._finish("cancelled")
 
     def finalize(self) -> StationaryCaptureSnapshot:
-        return self._finish("completed")
+        return self._finish(STATIONARY_ENCODER_CAPTURE_COMPLETED)
 
     def status(self) -> StationaryCaptureSnapshot:
         with self._lock:
@@ -254,11 +255,19 @@ class StationaryEncoderCaptureSession:
             "poll_requests_accepted": {str(k): v for k, v in self._accepted.items()},
             "poll_request_skips": {str(k): v for k, v in self._skipped.items()},
         })
-        result = evidence.finish(session_outcome=outcome, cleanup_confirmed=True)
+        result = evidence.finish(
+            session_outcome=outcome,
+            cleanup_confirmed=True,
+            stationary_encoder_capture=outcome == STATIONARY_ENCODER_CAPTURE_COMPLETED,
+        )
         with self._lock:
             self._finalization = result
             if self._state != "failed":
-                self._state = outcome if result.sealed else "finalization_pending"
+                self._state = (
+                    "completed"
+                    if outcome == STATIONARY_ENCODER_CAPTURE_COMPLETED and result.sealed
+                    else outcome if result.sealed else "finalization_pending"
+                )
             if result.reasons and self._error is None:
                 self._error = "; ".join(result.reasons)
         return self.status()

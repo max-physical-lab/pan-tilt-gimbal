@@ -141,6 +141,7 @@ class Phase1StudyEvidenceSession:
         *,
         session_outcome: str,
         cleanup_confirmed: bool,
+        stationary_encoder_capture: bool = False,
     ) -> Phase1StudyEvidenceFinalization:
         """Close capture then seal the archive; both steps are retryable.
 
@@ -197,6 +198,7 @@ class Phase1StudyEvidenceSession:
                 session_outcome=session_outcome,
                 capture_result=capture_result,
                 capture_reasons=capture_reasons,
+                stationary_encoder_capture=stationary_encoder_capture,
             )
             final_reasons = tuple(dict.fromkeys((*capture_reasons, *seal.reasons)))
             result = Phase1StudyEvidenceFinalization(
