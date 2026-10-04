@@ -46,7 +46,7 @@ APPROVED_CAMERA_STREAM_ENGINE_SHA256 = "946dce7690303ee33bfc78eaed7bd7e051dcea27
 CONTROL_RUNTIME_DEPLOYER = "deploy/deploy-gimbal-control-runtime-release.sh"
 APPROVED_CONTROL_RUNTIME_DEPLOYER_SHA256 = "54f0ef9e665c717163405b1039d454c9af60901badb80cb45a4ab10f93c52e10"
 CONTROL_RUNTIME_ENGINE = "tools/gimbal_control_runtime_deploy.py"
-APPROVED_CONTROL_RUNTIME_ENGINE_SHA256 = "2329aecef807f8c34daf06f66f5c4d63b4fe0b91874f805bcc536f0adb52cf1a"
+APPROVED_CONTROL_RUNTIME_ENGINE_SHA256 = "799aa4f2afa8555a99deed5a6a1851b5d611d857c7192a4f31309a6a0e4b97e6"
 CONTROL_RUNTIME_ARTIFACTS = (
     "src/gimbalctl/__init__.py",
     "src/gimbalctl/axis_calibration.py",
@@ -105,6 +105,8 @@ CONTROL_RUNTIME_ARTIFACTS = (
     "tools/phase1_candidate_routes.py",
     "tools/phase1_candidate_service.py",
     "tools/phase1_candidate_operation.py",
+    "tools/phase1_candidate_capture.py",
+    "tools/phase1_candidate_window.py",
     "tools/phase1_candidate_evidence.py",
     "tools/encoder_poll_capture_routes.py",
     "tools/gimbal_camera_host.py",
@@ -895,6 +897,8 @@ CONTROL_RUNTIME_PATHS = {
     "tools/phase1_candidate_routes.py",
     "tools/phase1_candidate_service.py",
     "tools/phase1_candidate_operation.py",
+    "tools/phase1_candidate_capture.py",
+    "tools/phase1_candidate_window.py",
     "tools/phase1_candidate_evidence.py",
     "tools/gimbal_camera_host.py",
 }

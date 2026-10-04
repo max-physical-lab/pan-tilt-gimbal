@@ -98,6 +98,8 @@ COMPONENTS: dict[str, dict[str, Any]] = {
             "tools/phase1_candidate_routes.py",
             "tools/phase1_candidate_service.py",
             "tools/phase1_candidate_operation.py",
+            "tools/phase1_candidate_capture.py",
+            "tools/phase1_candidate_window.py",
             "tools/phase1_candidate_evidence.py",
             "tools/encoder_poll_capture_routes.py",
             "tools/gimbal_camera_host.py",

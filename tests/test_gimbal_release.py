@@ -326,6 +326,8 @@ def test_control_runtime_artifact_closure_covers_api_imports_and_runtime_identit
         "tools/phase1_candidate_routes.py",
         "tools/phase1_candidate_service.py",
         "tools/phase1_candidate_operation.py",
+        "tools/phase1_candidate_capture.py",
+        "tools/phase1_candidate_window.py",
         "tools/phase1_candidate_evidence.py",
     }
     assert set(package_artifacts) <= release.CONTROL_RUNTIME_PATHS

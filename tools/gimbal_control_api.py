@@ -167,6 +167,8 @@ CONTROL_RUNTIME_ARTIFACT_PATHS = (
     ROOT / "tools" / "phase1_candidate_routes.py",
     ROOT / "tools" / "phase1_candidate_service.py",
     ROOT / "tools" / "phase1_candidate_operation.py",
+    ROOT / "tools" / "phase1_candidate_capture.py",
+    ROOT / "tools" / "phase1_candidate_window.py",
     ROOT / "tools" / "phase1_candidate_evidence.py",
     ROOT / "tools" / "gimbal_camera_host.py",
 )
