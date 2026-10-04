@@ -149,7 +149,7 @@ Lyra 已完成兩次 owner-backed 靜止 polling capture，實測細節見下方
 - **發布驗證：**Lyra 已部署 runtime source commit `61fcbcb`，release ID `2cea39f…`；部署後 `release verify` 通過。這只證明 release/runtime gates 通過，不代表 canary preflight 或 polling capture 成功。
 - **啟動結果：**20 秒 canary harness 在 client 端先查 `/api/status`，之後因狀態檢查失敗而中止；它沒有送出 `POST /api/experiment/encoder-poll-capture`，專用 capture endpoint 與其 preflight 均未執行。每次開啟馬達電源後，API 自動做 unknown-state reconciliation，等待 node 1 的 `0x01` ACK 逾時。可用證據只能確認當時 `/api/status` 未能確認兩軸都 disabled 且 0 RPM；沒有可引用的逐軸 status 數值。
 - **受控重試：**等待 1.5 秒後手動設定 `period_ms=0`，Pan、Tilt 都收到 ACK，並開始收到 polling samples。隨後 client 再查 `/api/status`，仍未能確認兩軸都 disabled 且 0 RPM，因此 harness 在發出 capture POST 前中止。capture endpoint／preflight 沒有被呼叫；這些 samples 只證明有 polling 回覆到達，不構成可用的靜止基線或完整 session。
-- **安全收尾：**停止重試並執行 power-off cleanup。兩軸 disable 命令均收到 ACK，隨後速度讀回異常非零：Pan 52 RPM、Tilt 13 RPM。之後實際讀取 GPIO17 為 low，確認馬達電源閘已關閉；沒有再做 power-on 或 capture retry。
+- **安全收尾：**停止重試後執行 power-off cleanup，依序為：送 F6 零速度命令；讀取 `stop_readback_rpm`，得到 Pan 52 RPM、Tilt 13 RPM；送 F3 disable 命令，兩軸均收到 ACK；最後關閉 GPIO17 並實際讀回 low。沒有再做 power-on 或 capture retry。
 - **判讀限制：**沒有足夠穩定、可對齊的 Encoder 證據確認期間是否發生實際機械運動，因此不宣稱馬達有移動。非零速度讀回代表當時狀態異常且不能視為安全停穩，需在後續操作前查明；driver disable ACK 本身也不能推翻該速度讀回。由於電源已關閉且沒有後續穩定樣本，不能據此定位成 CAN、驅動器或馬達故障。
 
 **後續狀態：**本次沒有有效 polling capture，也沒有新增可分析的完整 session。裝置維持 GPIO17 low；本輪不再重試。需先取得可確認的兩軸 disabled／0 RPM 狀態，並釐清 unknown-state reconciliation 的 `0x01` ACK timeout 與非零速度讀回，再開始下一次 canary。TODO/01 維持未完成。
