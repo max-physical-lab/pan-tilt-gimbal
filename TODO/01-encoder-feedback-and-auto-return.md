@@ -164,4 +164,12 @@ Lyra 已完成兩次 owner-backed 靜止 polling capture，實測細節見下方
 - **安全收尾：**停止重試後執行 power-off cleanup，依序為：送 F6 零速度命令；讀取 `stop_readback_rpm`，得到 Pan 52 RPM、Tilt 13 RPM；送 F3 disable 命令，兩軸均收到 ACK；最後關閉 GPIO17 並實際讀回 low。沒有再做 power-on 或 capture retry。
 - **判讀限制：**沒有足夠穩定、可對齊的 Encoder 證據確認期間是否發生實際機械運動，因此不宣稱馬達有移動。非零速度讀回代表當時狀態異常且不能視為安全停穩，需在後續操作前查明；driver disable ACK 本身也不能推翻該速度讀回。由於電源已關閉且沒有後續穩定樣本，不能據此定位成 CAN、驅動器或馬達故障。
 
-**後續狀態：**本次沒有有效 polling capture，也沒有新增可分析的完整 session。裝置維持 GPIO17 low；本輪不再重試。需先取得可確認的兩軸 disabled／0 RPM 狀態，並釐清 unknown-state reconciliation 的 `0x01` ACK timeout 與非零速度讀回，再開始下一次 canary。TODO/01 維持未完成。
+**後續狀態：**本次沒有有效 polling capture，也沒有新增可分析的完整 session。當時裝置維持 GPIO17 low。後續以有界 `0x01` disable 重試修正啟動時序並通過一次短暫實機 canary，詳見下方；polling capture、資料新鮮度及運動期間收發共存仍未驗證，TODO/01 維持未完成。
+
+### 有界 power-on reconciliation retry 與實機 canary（2026-10-04）
+
+- **程式切片：**commit `ba75c8a1b1a1b372a717a87f7e5ebaafd18f83a3`。唯一 CAN owner 對每軸 `0x01` disable ACK timeout 最多重試一次，兩軸共用 2 秒總操作預算；dispatcher 對未排序 ACK 的 quarantine 會先隔離晚到 ACK，避免晚 ACK 被誤認成重試回覆。任一軸狀態仍未知時，owner 全域禁止 Encoder polling；兩軸都 ACK 後才解除。例行 reconciliation 遇到已知停用狀態不會暫停 polling。
+- **離線驗收：**`test_can_owner_runtime.py` 21 項通過；加上 motion API、stationary capture 和 encoder feedback 整合測試共 146 項通過。Ruff 與 `git diff --check` 通過。4 個 socket `ResourceWarning` 出現在既有 power-on API 測試的清理階段，沒有測試失敗。
+- **部署：**Lyra release `42baf870c44e1816ddc28d4a1e389df078cdfa03bed509b250acfd8a4c25174f`，來源 `ba75c8a`。正式 `verify --manifest` 通過；control API 與原先已 active 的 panel 均恢復 active。運行身分、release artifacts 和 API health 一致；部署未送 CAN／馬達命令，GPIO17 維持 low。之後的短 canary 是獨立操作。
+- **實機 canary：**2026-10-04 07:33:58.225–07:33:59.500 UTC。啟動前新鮮狀態確認 GPIO17 low、experiment idle、沒有 coordinated path。送出 power-on 後 API 回傳 `power_on_encoder_state=disabled_acknowledged`，確認兩軸 `0x01` auto-return disable ACK；約 1.22 秒後觀察到 CAN axis response。期間未送位置或速度命令，未啟動 polling capture。隨即以 manual power-off 收尾：Pan、Tilt 各自 F6 零速度後的速度讀回均為 0 RPM，各自 F3 disable ACK 收到 `[1]`，GPIO17 physical readback 為 low。canary 約 1.26 秒供電，沒有留在保持狀態。
+- **判讀邊界：**這次證明實機 power-on reconciliation 可在延遲 CAN 啟動期間恢復並取得兩軸 disable ACK，且安全收尾讀回成功；沒有 Encoder frame capture、polling rate 或 F5 運動負載，不代表 polling／auto-return A/B、資料新鮮度或移動中的 TX/RX 共存已驗證。下一步在相同受控前置條件下重試專用靜止 polling capture，且只有 endpoint 自己的 preflight 通過才開始保存樣本。
