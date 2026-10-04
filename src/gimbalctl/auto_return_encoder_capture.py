@@ -81,8 +81,8 @@ class AutoReturnEncoderCaptureSession:
         current_owner: CurrentOwner,
         period_ms: int = 50,
     ) -> None:
-        if type(period_ms) is not int or not 20 <= period_ms <= 1000:
-            raise ValueError("period_ms must be an integer from 20 to 1000")
+        if type(period_ms) is not int or not 1 <= period_ms <= 1000:
+            raise ValueError("period_ms must be an integer from 1 to 1000")
         self.session_id = f"stationary-auto-return-{uuid.uuid4().hex}"
         self.archive_root = Path(archive_root)
         self.preflight = preflight

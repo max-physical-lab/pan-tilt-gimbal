@@ -151,6 +151,39 @@ def test_auto_return_capture_acknowledges_both_axes_records_raw_frames_then_disa
     assert all(bytes.fromhex(row["raw_frame_data_hex"])[0] == 0x35 for row in rows)
 
 
+@pytest.mark.parametrize("period_ms", [1, 5, 10, 20])
+def test_auto_return_capture_accepts_fast_positive_periods(tmp_path, period_ms: int) -> None:
+    owner = _Owner()
+    service = _service(tmp_path, [owner])
+
+    started = service.start(period_ms=period_ms)
+
+    assert started.state == "capturing"
+    assert started.period_ms == period_ms
+    assert owner.encoder_feedback.config_calls[:2] == [(1, period_ms), (2, period_ms)]
+    completed = service.finalize()
+    assert completed.state == "completed"
+    assert owner.encoder_feedback.config_calls[-2:] == [(1, 0), (2, 0)]
+
+
+@pytest.mark.parametrize("period_ms", [0, -1, 1001])
+def test_auto_return_capture_rejects_periods_outside_one_to_1000_ms(tmp_path, period_ms: int) -> None:
+    owner = _Owner()
+    preflight_calls = []
+    service = AutoReturnEncoderCaptureService(
+        archive_root=tmp_path,
+        preflight=lambda: preflight_calls.append(True) or {"ready": True},
+        current_owner=lambda: owner,
+    )
+
+    with pytest.raises(ValueError, match="period_ms must be an integer from 1 to 1000"):
+        service.start(period_ms=period_ms)
+
+    assert preflight_calls == []
+    assert owner.encoder_feedback.config_calls == []
+    assert list(tmp_path.iterdir()) == []
+
+
 def test_auto_return_source_confusion_seals_partial_and_disables_streams(tmp_path) -> None:
     owner = _Owner(_Feedback(source="poll"))
     service = _service(tmp_path, [owner])
