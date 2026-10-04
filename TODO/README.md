@@ -13,9 +13,9 @@
 
 Phase 0 的角速度模式要保留為獨立模式。Phase 1 的姿態模式是雙軸耦合：一次指定 Pan、Tilt 目標、`T_ref` 和位置更新率。更新率是命令送出節奏；Encoder 回傳率是實際位置觀測節奏，兩者獨立設定、分開量測。Phase 1 不再使用逐級速度 cap 階梯，也不要求達到 960°/s；機械行程、F5 座標可表示性、driver／thermal 和現有安全／規劃可行性檢查仍然保留，完整規程見 [02 — `T_ref` 與 Phase 1](02-tref-motion-planning-and-phase1.md)。
 
-**Lyra 狀態快照（2026-10-04 14:45 UTC；歷史讀回）：**當時 control runtime 的 source 與載入中的程序皆為 `f36526f`，服務健康，64/64 個 runtime artifact 相符；candidate status endpoint 回報沒有進行中的 session。這只確認該時間點的部署與服務狀態。API 提供的是單軸、單次 A→B candidate slice；Phase 1 完整路徑、100／200／500 Hz 資格流程及 `T_ref` 搜尋仍未接到 production CAN workflow，也沒有 Phase 1 實機運動結果。當時軟體回報 GPIO17 為 high、兩軸 driver disabled；這些狀態讀回不證明實際供電、保持力矩或機械是否移動。實際行程及周邊淨空仍待現場確認，因此尚未開始運動實驗。此快照不代表 Lyra 現在的狀態，也不改變下方計畫的 TODO／DONE 分類。
+**Lyra 狀態快照（2026-10-05；歷史讀回）：**部署的 control runtime artifact source 為 `3f486ea`，release ID `8c78d3bf29ae2bd7188ba73414da767c962211d030527281fcb0e13aed24acdc`；部署 verifier 通過，載入中的服務健康且 artifact hashes 相符。`/api/experiment/phase1-rate-study` rate-only operation 已接入正式 monolithic CAN owner，提供 start/status/cancel、archive manifest 與 artifact 讀取。其程式部署和服務讀回不代表 CAN/馬達實驗已執行：當時 GPIO17 readback low、兩軸 driver disabled、Encoder 參考為 unavailable，沒有任何 Phase 1 運動或更新率資格結果。此為歷史快照，不代表 Lyra 此刻狀態。
 
-**2026-10-05 source milestone（尚待獨立審查與部署）：**新的 worktree 已把 rate-only 100／200／500 Hz qualification 接入既有 monolithic CAN owner 與 `Phase1StudyApplication`，提供 session start/status/cancel/cleanup recovery、由同一實際 smooth planner curve 推導的最短時間／`T_ref` 路徑長度／planner segment-time fractions、raw success/partial-failure trace archive，以及 metadata 和原始 artifact 下載。逐組 disable command、ACK、readback 和 monotonic 時間會封存；manual GPIO17 power-off 使用 gate 外 cancel/wait 與 admission barrier，超時後只有在 GPIO17 off readback 確認時才以物理隔離釋放 lease，並把 CAN disable/readback 明確記為 unknown。candidate 與 study workflow 只共用 neutral owner/evidence primitives。這只是待驗收程式碼，尚未合併、部署或碰硬體；不能據此宣稱 rate workflow 已在線上、實機可跑或任一更新率已通過。`T_ref` search operation port 仍未接線，Phase 1 真實運動實驗仍待完成。
+**2026-10-05 rate-qualification source/release node：**rate-only 100／200／500 Hz qualification 已接入既有 monolithic CAN owner 與 `Phase1StudyApplication`，包含 session start/status/cancel/cleanup recovery、由同一實際 smooth planner curve 推導的最短時間／`T_ref` 路徑長度／planner segment-time fractions、raw success/partial-failure trace archive、metadata 與 artifact 下載。逐組 disable command、ACK、readback 和 monotonic 時間會封存；manual GPIO17 power-off 使用 gate 外 cancel/wait 與 admission barrier，超時後只在 GPIO17 off readback 確認時以物理隔離釋放 lease，並把 CAN disable/readback 記為 unknown。這個 rate-only operation 已合併並透過正式 control-runtime release 部署、完成服務／artifact/安全狀態讀回；沒有做硬體移動。`T_ref` search production operation 仍未接線，Phase 1 真實運動實驗未完成。
 
 ## 工作順序與依賴
 
@@ -26,7 +26,7 @@ Phase 0 的角速度模式要保留為獨立模式。Phase 1 的姿態模式是�
 2. **Encoder/CAN 收發基礎設施**：保留單一 CAN owner，建立獨立接收與位置發送排程；先驗證 polling，再驗證 SERVO42D auto-return。先做到資料新鮮、收發可觀測和不互相阻塞，才用高刷新率數據判斷控制品質。
 3. **`T_ref` 路徑尺度**：固定同一規劃曲線，以單位球 `π` 弧度路徑時間作為速度尺度；先比較 100／200／500 Hz，再固定可用更新率逐步縮小 `T_ref`。不做速度 cap 階梯或 960°/s 達標要求；現有安全與可行性邊界不變。
 4. **已完成：分頁式控制面板**：[完成紀錄](DONE/03-panel-layout-and-control-modes.md)。操作與影像分頁、速度與姿態控制模式，以及後端 T_ref 契約已部署並完成運行讀回；證據與完成範圍見紀錄。
-5. **Phase 1 rate qualification 程式切片**：目前 source milestone 等待獨立審查、整合及受支援部署；通過後先驗證 production status/start/cancel/archive 契約，再依研究流程做實機 canary 與 100／200／500 Hz qualification。此項尚未完成。
+5. **Phase 1 rate qualification 程式切片**：已整合並部署。剩餘驗收是先完成操作員 clearance／torque-release canary，再驗證 production status/start/cancel/archive 契約及實機 100／200／500 Hz qualification；程式部署本身不等於這些實機驗收已完成。
 6. **Phase 1 `T_ref` 實機研究**：rate-only vertical slice 不包含 `T_ref` 候選搜尋 operation；須先完成該接線，再固定通過的更新率逐步縮小 `T_ref`，用到位、停穩和重現結果找最快可用尺度。每組後解除保持力矩，遵守行程、driver／thermal、F5 座標與現有安全檢查。
 7. **Phase 1 泛化與封存**：用多條路徑、起返方向及雙軸目標重跑有效設定，完成資料完整性和可重現性檢查。
 8. **Phase 2/3 另立工作包**：Phase 2 直接 F5 位置串流以及 Phase 3 的追蹤／手機／搖桿輸入都必須重用同一套收發、資料時間戳與模式仲裁；不提前混入 Phase 1 的性能比較。
