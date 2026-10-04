@@ -2429,6 +2429,107 @@ def test_status_reports_auto_return_unknown_before_can_owner_starts() -> None:
     assert feedback["axes"]["1"]["latest"] is None
 
 
+@pytest.mark.parametrize(
+    ("capture_reserved", "expected_request_next"),
+    [(False, True), (True, False)],
+)
+def test_background_status_refresh_suppresses_poll_producer_only_during_capture(
+    monkeypatch: pytest.MonkeyPatch,
+    capture_reserved: bool,
+    expected_request_next: bool,
+) -> None:
+    api = bare_api()
+    api.io_lock = threading.Lock()
+    api.channel = "fake"
+    api.motor_power = SimpleNamespace(
+        read=lambda: GpioState(17, 1, True, "GPIO17 high")
+    )
+    api._control_priority = threading.Event()
+    api._axis_retry_after = {1: 0.0, 2: 0.0}
+    api._axis_status_cache = {}
+    api._axis_status_lock = threading.Lock()
+    api._active_speed_nodes = lambda: []
+    api._speed_safety_payload = lambda: {"axes": {}}
+    api._transport_lock = threading.Lock()
+    api._can_transport_state = "ready"
+    api._can_failure_streak = 0
+    api._can_last_success_at = 0.0
+    api._can_last_error = None
+    api._can_reopen_count = 0
+    api.bus_session = lambda: nullcontext(FakeStatusBus())
+    api._stationary_encoder_capture_reserved = capture_reserved
+    api._update_encoder_velocity = lambda *_args, **_kwargs: {
+        "state": "warming",
+        "sample_count": 1,
+        "window_seconds": 0.0,
+        "delta_counts": None,
+        "rpm": 0.0,
+        "degrees_per_second": 0.0,
+    }
+    requests: list[tuple[int, bool]] = []
+
+    class FakeStatusBus:
+        def read_enable(self, _node_id: int, *, timeout: float) -> bool:
+            return False
+
+        def read_multi_turn_encoder(self, node_id: int, *, timeout: float):
+            return SimpleNamespace(value=100, carry=0, cumulative_counts=100, cumulative_degrees=2.2)
+
+        def read_encoder(self, node_id: int, *, timeout: float):
+            return SimpleNamespace(axis=100, motor_degrees=2.2)
+
+        def read_speed(self, node_id: int, *, timeout: float):
+            return SimpleNamespace(rpm=0)
+
+        def read_angle_error(self, node_id: int, *, timeout: float) -> float:
+            return 0.0
+
+    def read_raw_observation(_bus, _owner, node_id, *, timeout, request_next, **_kwargs):
+        requests.append((node_id, request_next))
+        return {
+            "raw_counts_0x35": 100,
+            "received_at_monotonic_seconds": time.monotonic(),
+            "sequence": 1,
+        }
+
+    monkeypatch.setattr(control_api_module, "read_raw_encoder_observation", read_raw_observation)
+
+    snapshot = api.motor_status()
+
+    assert [request for _, request in requests] == [expected_request_next, expected_request_next]
+    assert [node_id for node_id, _ in requests] == [1, 2]
+    assert [axis["raw_encoder_counts"] for axis in snapshot["axes"]] == [100, 100]
+
+
+def test_reserved_status_read_preserves_prior_inflight_poll_sample(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A pre-reservation response remains observable without being paired to a new request."""
+    api = bare_api()
+    api._stationary_encoder_capture_reserved = True
+    calls: list[bool] = []
+    prior_sample = {
+        "node_id": 1,
+        "source": "poll",
+        "request_sequence": 17,
+        "sequence": 42,
+        "raw_encoder_counts": 100,
+    }
+
+    def read_raw_observation(_bus, _owner, _node_id, *, request_next, **_kwargs):
+        calls.append(request_next)
+        return prior_sample
+
+    monkeypatch.setattr(control_api_module, "read_raw_encoder_observation", read_raw_observation)
+
+    observed = api._raw_encoder_observation(
+        object(), 1, timeout=0.01, request_next=True
+    )
+
+    assert calls == [False]
+    assert observed["source"] == "poll"
+    assert observed["request_sequence"] == 17
+    assert observed["sequence"] == 42
+
+
 def test_api_main_routes_sigterm_through_cleanup_and_restores_handler(monkeypatch) -> None:
     events: list[str] = []
     installed_handlers: dict[int, object] = {}

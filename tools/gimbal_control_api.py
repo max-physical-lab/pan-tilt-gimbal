@@ -2331,6 +2331,14 @@ class ApiState:
     ) -> Any | None:
         """Return the received 0x35 sample and optionally request its successor."""
 
+        # While a stationary capture owns polling, its dedicated producer is
+        # the only caller allowed to request the next 0x35 frame. Keep reading
+        # the owner's latest sample here so status/velocity snapshots remain
+        # useful, but do not create a competing background poll stream.
+        request_next = request_next and not getattr(
+            self, "_stationary_encoder_capture_reserved", False
+        )
+
         return read_raw_encoder_observation(
             bus,
             getattr(self, "_can_owner", None),
