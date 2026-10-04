@@ -62,6 +62,7 @@ class Phase1StudyArchiveSealer:
         self._requested_state: Literal["complete", "partial"] | None = None
         self._requested_reason: str | None = None
         self._requested_reasons: tuple[str, ...] = ()
+        self._requested_metadata: dict[str, object] | None = None
         self._result: Phase1StudyArchiveSeal | None = None
 
     def seal(
@@ -72,6 +73,7 @@ class Phase1StudyArchiveSealer:
         capture_reasons: tuple[str, ...] = (),
         stationary_encoder_capture: bool = False,
         stationary_encoder_capture_required_axes: tuple[int, ...] = (),
+        session_metadata: Mapping[str, object] | None = None,
     ) -> Phase1StudyArchiveSeal:
         """Seal evidence, returning incomplete until all durable checks pass."""
 
@@ -86,6 +88,7 @@ class Phase1StudyArchiveSealer:
                 return self._result
             if self._requested_state is None:
                 self._requested_outcome = session_outcome
+                self._requested_metadata = None if session_metadata is None else dict(session_metadata)
                 reasons = list(capture_reasons)
                 if capture_result is None:
                     reasons.append("Encoder capture did not start or has no close result")
@@ -122,6 +125,8 @@ class Phase1StudyArchiveSealer:
                 self._requested_reason = "; ".join(self._requested_reasons) if reasons else None
             elif session_outcome != self._requested_outcome:
                 raise RuntimeError("archive finalization retry must preserve its original session outcome")
+            elif (None if session_metadata is None else dict(session_metadata)) != self._requested_metadata:
+                raise RuntimeError("archive finalization retry must preserve its original session metadata")
 
             if not self._close_event_attempted:
                 try:
@@ -150,11 +155,14 @@ class Phase1StudyArchiveSealer:
                 self._close_event_attempted = True
 
             try:
-                returned = self.archive.finalize(
-                    state=self._requested_state,
-                    reason=self._requested_reason,
-                    timeout_seconds=self.finalize_timeout_seconds,
-                )
+                finalize_kwargs: dict[str, Any] = {
+                    "state": self._requested_state,
+                    "reason": self._requested_reason,
+                    "timeout_seconds": self.finalize_timeout_seconds,
+                }
+                if self._requested_metadata is not None:
+                    finalize_kwargs["session_metadata"] = self._requested_metadata
+                returned = self.archive.finalize(**finalize_kwargs)
             except TimeoutError as error:
                 return Phase1StudyArchiveSeal(
                     sealed=False,

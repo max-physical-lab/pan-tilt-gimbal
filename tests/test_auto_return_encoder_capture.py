@@ -1,0 +1,248 @@
+from __future__ import annotations
+
+from collections import deque
+import json
+import threading
+import time
+from types import SimpleNamespace
+from typing import Mapping
+
+import pytest
+
+from gimbalctl.encoder_feedback import EncoderAxisSampleWindow, EncoderSample
+from gimbalctl.gimbal_can import CanFrame, checksum
+from gimbalctl.auto_return_encoder_capture import AutoReturnEncoderCaptureService
+from gimbalctl.phase1_study_evidence_session import Phase1StudyEvidenceSession
+
+
+class _Feedback:
+    axis_to_node = {1: 1, 2: 2}
+
+    def __init__(self, *, missing_axis: int | None = None, source: str = "auto_return") -> None:
+        self._lock = threading.Lock()
+        self._samples = {axis: deque(maxlen=8) for axis in self.axis_to_node}
+        self._sequence = {axis: 0 for axis in self.axis_to_node}
+        self._overwrites = {axis: 0 for axis in self.axis_to_node}
+        self._state = {axis: "disabled" for axis in self.axis_to_node}
+        self._period = {axis: None for axis in self.axis_to_node}
+        self._uncertain = {axis: False for axis in self.axis_to_node}
+        self.missing_axis = missing_axis
+        self.source = source
+        self.config_calls: list[tuple[int, int]] = []
+        self.fail_disable: set[int] = set()
+
+    def configure_auto_return(self, node_id: int, *, period_ms: int, timeout: float = 0.5) -> None:
+        assert timeout > 0
+        axis = node_id
+        self.config_calls.append((node_id, period_ms))
+        if period_ms == 0 and node_id in self.fail_disable:
+            self._uncertain[node_id] = True
+            self._state[node_id] = "uncertain"
+            raise TimeoutError("disable ACK missing")
+        with self._lock:
+            self._state[axis] = "disabled" if period_ms == 0 else "enabled"
+            self._period[axis] = None if period_ms == 0 else period_ms
+            self._uncertain[axis] = False
+        if period_ms and axis != self.missing_axis:
+            self.publish(axis)
+
+    def metrics(self):
+        with self._lock:
+            return SimpleNamespace(axes={
+                axis: SimpleNamespace(
+                    auto_return_state=self._state[axis],
+                    auto_return_period_ms=self._period[axis],
+                    auto_return_uncertain=self._uncertain[axis],
+                ) for axis in self.axis_to_node
+            })
+
+    def publish(self, axis: int) -> None:
+        with self._lock:
+            self._sequence[axis] += 1
+            sequence = self._sequence[axis]
+            node = self.axis_to_node[axis]
+            ring = self._samples[axis]
+            if len(ring) == ring.maxlen:
+                self._overwrites[axis] += 1
+            payload = bytes((0x35,)) + (1000 + sequence).to_bytes(6, "big", signed=True)
+            ring.append(EncoderSample(
+                axis=axis,
+                node_id=node,
+                sequence=sequence,
+                raw_counts=1000 + sequence,
+                received_at_utc=time.time(),
+                received_at_monotonic=time.monotonic(),
+                source=self.source,
+                request_sequence=None,
+                period_seconds=0.05,
+                raw_frame=CanFrame(node, payload + bytes((checksum(node, payload),))),
+            ))
+
+    def samples_since_sequences(self, cursors: Mapping[int, int]):
+        with self._lock:
+            result = []
+            for axis, node in self.axis_to_node.items():
+                cursor = cursors[axis]
+                ring = self._samples[axis]
+                retained = tuple(sample for sample in ring if sample.sequence > cursor)
+                latest = self._sequence[axis]
+                missing = max(0, retained[0].sequence - cursor - 1) if retained else max(0, latest - cursor)
+                result.append(EncoderAxisSampleWindow(
+                    axis=axis,
+                    node_id=node,
+                    after_sequence=cursor,
+                    oldest_sequence=ring[0].sequence if ring else None,
+                    latest_sequence=latest,
+                    ring_overwrites=self._overwrites[axis],
+                    missing_sequences=missing,
+                    samples=retained,
+                ))
+            return tuple(result)
+
+
+class _Owner:
+    running = True
+
+    def __init__(self, feedback: _Feedback | None = None) -> None:
+        self.encoder_feedback = feedback or _Feedback()
+        self.motor_commands: list[str] = []
+
+    def send_position(self, *_args, **_kwargs):
+        self.motor_commands.append("F5")
+
+    def send_speed(self, *_args, **_kwargs):
+        self.motor_commands.append("F6")
+
+
+def _service(tmp_path, owner_ref, *, ready=True):
+    return AutoReturnEncoderCaptureService(
+        archive_root=tmp_path,
+        preflight=lambda: {
+            "ready": ready,
+            "axes_to_node": {1: 1, 2: 2},
+            "axes": {"1": {"can_enabled": False, "speed_rpm": 0}, "2": {"can_enabled": False, "speed_rpm": 0}},
+            "auto_return": {"1": "disabled", "2": "disabled"},
+            "motor_commands_sent": False,
+        },
+        current_owner=lambda: owner_ref[0],
+    )
+
+
+def test_auto_return_capture_acknowledges_both_axes_records_raw_frames_then_disables(tmp_path) -> None:
+    owner = _Owner()
+    service = _service(tmp_path, [owner])
+    started = service.start(period_ms=50)
+    assert started.state == "capturing"
+    assert started.configuration_acknowledged == {1: True, 2: True}
+    completed = service.finalize()
+
+    assert completed.state == "completed"
+    assert completed.finalization is not None
+    assert completed.finalization["complete"] is True
+    assert owner.encoder_feedback.config_calls == [(1, 50), (2, 50), (1, 0), (2, 0)]
+    assert completed.disable_acknowledged == {1: True, 2: True}
+    assert owner.motor_commands == []
+    samples_path = tmp_path / started.session_id / "encoder-evidence" / started.session_id / "samples.jsonl"
+    rows = [json.loads(line)["data"] for line in samples_path.read_text(encoding="utf-8").splitlines()]
+    assert {row["node_id"] for row in rows} == {1, 2}
+    assert all(row["source"] == "auto_return" and row["request_sequence"] is None for row in rows)
+    assert all(bytes.fromhex(row["raw_frame_data_hex"])[0] == 0x35 for row in rows)
+
+
+def test_auto_return_source_confusion_seals_partial_and_disables_streams(tmp_path) -> None:
+    owner = _Owner(_Feedback(source="poll"))
+    service = _service(tmp_path, [owner])
+    service.start()
+    failed = service.finalize()
+
+    assert failed.state == "partial"
+    assert failed.finalization is not None and failed.finalization["complete"] is False
+    assert any("source confusion" in reason.lower() for reason in failed.finalization["reasons"])
+    assert owner.encoder_feedback.config_calls[-2:] == [(1, 0), (2, 0)]
+
+
+def test_auto_return_requires_each_axis_sample_and_partializes_start_failure(tmp_path) -> None:
+    owner = _Owner(_Feedback(missing_axis=2))
+    service = _service(tmp_path, [owner])
+    service.start()
+    failed = service.finalize()
+    assert failed.state == "partial"
+    assert failed.finalization is not None and failed.finalization["complete"] is False
+    assert any("axis 2" in reason and "no archived" in reason for reason in failed.finalization["reasons"])
+
+
+def test_preflight_refusal_does_not_configure_auto_return_or_create_archive(tmp_path) -> None:
+    owner = _Owner()
+    service = _service(tmp_path, [owner], ready=False)
+    with pytest.raises(RuntimeError, match="preflight"):
+        service.start()
+    assert owner.encoder_feedback.config_calls == []
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_owner_replacement_forces_partial_and_does_not_configure_replacement(tmp_path) -> None:
+    original, replacement = _Owner(), _Owner()
+    owner_ref = [original]
+    service = _service(tmp_path, owner_ref)
+    service.start()
+    owner_ref[0] = replacement
+    finished = service.finalize()
+    assert finished.state == "failed"
+    assert finished.finalization is not None and finished.finalization["complete"] is False
+    assert replacement.encoder_feedback.config_calls == []
+    assert original.encoder_feedback.config_calls[-2:] == [(1, 50), (2, 50)]
+
+
+def test_disable_ack_failure_is_recorded_in_partial_manifest(tmp_path) -> None:
+    owner = _Owner()
+    owner.encoder_feedback.fail_disable.add(2)
+    service = _service(tmp_path, [owner])
+    started = service.start()
+    failed = service.finalize()
+
+    assert failed.state == "failed"
+    assert failed.finalization is not None and failed.finalization["complete"] is False
+    manifest_path = tmp_path / started.session_id / "encoder-evidence" / started.session_id / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    assert manifest["state"] == "partial"
+    assert manifest["session_metadata"]["cleanup_confirmed"] is False
+    assert "disable unconfirmed" in manifest["reason"]
+
+
+def test_archive_event_failure_forces_partial_even_when_auto_return_cleanup_acks(monkeypatch, tmp_path) -> None:
+    original = Phase1StudyEvidenceSession.append_event
+
+    def fail_disable_event(self, name, *, monotonic_ns, data):
+        if name == "stationary_auto_return_axis_disabled":
+            raise OSError("archive event writer unavailable")
+        return original(self, name, monotonic_ns=monotonic_ns, data=data)
+
+    monkeypatch.setattr(Phase1StudyEvidenceSession, "append_event", fail_disable_event)
+    owner = _Owner()
+    service = _service(tmp_path, [owner])
+    started = service.start()
+    failed = service.finalize()
+
+    assert failed.state == "failed"
+    assert failed.finalization is not None and failed.finalization["complete"] is False
+    manifest_path = tmp_path / started.session_id / "encoder-evidence" / started.session_id / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    assert manifest["session_metadata"]["cleanup_confirmed"] is True
+    assert "archive event writer unavailable" in manifest["reason"]
+
+
+def test_failed_partial_configuration_still_attempts_disable_for_every_axis(tmp_path) -> None:
+    class _ConfigFailureFeedback(_Feedback):
+        def configure_auto_return(self, node_id: int, *, period_ms: int, timeout: float = 0.5) -> None:
+            if node_id == 2 and period_ms > 0:
+                self.config_calls.append((node_id, period_ms))
+                raise TimeoutError("enable ACK missing")
+            super().configure_auto_return(node_id, period_ms=period_ms, timeout=timeout)
+
+    owner = _Owner(_ConfigFailureFeedback())
+    service = _service(tmp_path, [owner])
+    with pytest.raises(RuntimeError, match="enable ACK missing"):
+        service.start()
+    assert owner.encoder_feedback.config_calls[-2:] == [(1, 0), (2, 0)]
+    assert service.status().finalization is not None
+    assert service.status().finalization["complete"] is False

@@ -75,6 +75,7 @@ class Phase1StudyEncoderCapture:
         feedback: EncoderSampleWindowSource,
         archive: Phase1StudyArchive,
         *,
+        expected_source: str | None = None,
         poll_interval_seconds: float = DEFAULT_CAPTURE_POLL_INTERVAL_SECONDS,
         close_timeout_seconds: float = DEFAULT_CAPTURE_CLOSE_TIMEOUT_SECONDS,
         monotonic: Callable[[], float] = time.monotonic,
@@ -93,6 +94,9 @@ class Phase1StudyEncoderCapture:
             raise ValueError("close_timeout_seconds must be positive and finite")
         self.feedback = feedback
         self.archive = archive
+        if expected_source is not None and (not isinstance(expected_source, str) or not expected_source):
+            raise ValueError("expected_source must be a non-empty string or None")
+        self.expected_source = expected_source
         self.poll_interval_seconds = poll_interval_seconds
         self.close_timeout_seconds = close_timeout_seconds
         self._monotonic = monotonic
@@ -221,6 +225,18 @@ class Phase1StudyEncoderCapture:
                 windows,
                 observed_at_monotonic_ns=seconds_to_ns(self._monotonic()),
             )
+            if self.expected_source is not None:
+                unexpected = sorted({
+                    sample.source
+                    for window in windows
+                    for sample in window.samples
+                    if sample.source != self.expected_source
+                })
+                if unexpected:
+                    self._add_incomplete_reason(
+                        "Encoder source confusion: expected "
+                        f"{self.expected_source!r}, received {', '.join(repr(x) for x in unexpected)}"
+                    )
             with self._lock:
                 for window in windows:
                     self._cursor[window.axis] = window.latest_sequence

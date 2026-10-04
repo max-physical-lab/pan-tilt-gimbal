@@ -25,7 +25,7 @@ import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Literal
+from typing import Literal, Mapping
 
 
 MANIFEST_SCHEMA = "pan-tilt-gimbal.phase1-study.manifest.v1"
@@ -119,6 +119,7 @@ class Phase1StudyArchive:
         self._stop_queued = False
         self._final_state: Literal["complete", "partial"] | None = None
         self._final_reason: str | None = None
+        self._final_metadata: dict[str, object] = {}
         self._finalization_error: Exception | None = None
         self._worker = threading.Thread(
             target=self._write_loop,
@@ -268,6 +269,7 @@ class Phase1StudyArchive:
         *,
         state: Literal["complete", "partial"] = "complete",
         reason: str | None = None,
+        session_metadata: Mapping[str, object] | None = None,
         timeout_seconds: float = DEFAULT_FINALIZE_TIMEOUT_SECONDS,
     ) -> dict[str, object]:
         """Drain writes within a deadline, checksum data, and seal metadata.
@@ -283,6 +285,11 @@ class Phase1StudyArchive:
             raise ValueError("partial finalization requires a reason")
         if state == "complete" and reason is not None:
             raise ValueError("complete finalization must not include a partial reason")
+        metadata = dict(session_metadata or {})
+        try:
+            json.dumps(metadata, sort_keys=True, allow_nan=False)
+        except (TypeError, ValueError) as error:
+            raise ValueError("session_metadata must contain finite JSON values") from error
         if (
             isinstance(timeout_seconds, bool)
             or not isinstance(timeout_seconds, (int, float))
@@ -292,12 +299,13 @@ class Phase1StudyArchive:
             raise ValueError("timeout_seconds must be positive and finite")
 
         with self._finalize_lock:
-            return self._finalize_with_deadline(state, reason, float(timeout_seconds))
+            return self._finalize_with_deadline(state, reason, metadata, float(timeout_seconds))
 
     def _finalize_with_deadline(
         self,
         state: Literal["complete", "partial"],
         reason: str | None,
+        session_metadata: Mapping[str, object],
         timeout_seconds: float,
     ) -> dict[str, object]:
         deadline = time.monotonic() + timeout_seconds
@@ -309,13 +317,18 @@ class Phase1StudyArchive:
             if self._finalized:
                 raise RuntimeError("archive has already been finalized")
             if self._finalizing:
-                if state != self._final_state or reason != self._final_reason:
+                if (
+                    state != self._final_state
+                    or reason != self._final_reason
+                    or dict(session_metadata) != self._final_metadata
+                ):
                     raise RuntimeError("archive finalization retry must preserve its original state and reason")
             else:
                 self._accepting = False
                 self._finalizing = True
                 self._final_state = state
                 self._final_reason = reason
+                self._final_metadata = dict(session_metadata)
             writer_error = self._writer_error
             stop_queued = self._stop_queued
 
@@ -394,6 +407,8 @@ class Phase1StudyArchive:
                 # Metadata files are intentionally excluded to avoid self-reference.
                 "artifacts": artifacts,
             }
+            if session_metadata:
+                manifest["session_metadata"] = dict(session_metadata)
             manifest_bytes = (json.dumps(manifest, sort_keys=True, indent=2, allow_nan=False) + "\n").encode("utf-8")
             _write_exclusive(self._directory_fd, "manifest.json", manifest_bytes)
             os.fsync(self._directory_fd)

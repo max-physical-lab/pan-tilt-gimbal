@@ -68,7 +68,9 @@ ARTIFACT_PATHS = (
     "src/gimbalctl/phase1_study_encoder_evidence.py",
     "src/gimbalctl/phase1_study_evidence_session.py",
     "src/gimbalctl/stationary_encoder_capture.py",
+    "src/gimbalctl/auto_return_encoder_capture.py",
     "tools/gimbal_control_api.py",
+    "tools/encoder_auto_return_capture_routes.py",
     "tools/gimbal_camera_host.py",
 )
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -144,7 +146,9 @@ ARTIFACTS = (
     "src/gimbalctl/phase1_study_encoder_evidence.py",
     "src/gimbalctl/phase1_study_evidence_session.py",
     "src/gimbalctl/stationary_encoder_capture.py",
+    "src/gimbalctl/auto_return_encoder_capture.py",
     "tools/gimbal_control_api.py",
+    "tools/encoder_auto_return_capture_routes.py",
     "tools/gimbal_camera_host.py",
 )
 DROPIN_MARKER = b"# Managed by the manifest-bound gimbal control-runtime release adapter.\n"

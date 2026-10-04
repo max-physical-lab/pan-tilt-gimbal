@@ -63,6 +63,7 @@ class Phase1StudyEvidenceSession:
         capture_close_timeout_seconds: float = 5.0,
         archive_finalize_timeout_seconds: float = 10.0,
         clock_anchor: ClockAnchor | None = None,
+        expected_encoder_source: str | None = None,
     ) -> None:
         if clock_anchor is not None and not isinstance(clock_anchor, ClockAnchor):
             raise TypeError("clock_anchor must be a ClockAnchor or None")
@@ -74,6 +75,7 @@ class Phase1StudyEvidenceSession:
         self.capture_close_timeout_seconds = capture_close_timeout_seconds
         self.archive_finalize_timeout_seconds = archive_finalize_timeout_seconds
         self._clock_anchor = clock_anchor
+        self.expected_encoder_source = expected_encoder_source
         self._lock = threading.RLock()
         self._lifecycle_lock = threading.Lock()
         self._archive: Phase1StudyArchive | None = None
@@ -109,6 +111,7 @@ class Phase1StudyEvidenceSession:
                 archive=archive,
                 current_feedback=self.current_feedback,
                 close_timeout_seconds=self.capture_close_timeout_seconds,
+                expected_encoder_source=self.expected_encoder_source,
             )
             self._sealer = Phase1StudyArchiveSealer(
                 archive,
@@ -143,6 +146,9 @@ class Phase1StudyEvidenceSession:
         cleanup_confirmed: bool,
         stationary_encoder_capture: bool = False,
         stationary_encoder_capture_required_axes: tuple[int, ...] = (),
+        allow_partial_cleanup_failure: bool = False,
+        session_metadata: Mapping[str, object] | None = None,
+        additional_reasons: tuple[str, ...] = (),
     ) -> Phase1StudyEvidenceFinalization:
         """Close capture then seal the archive; both steps are retryable.
 
@@ -151,12 +157,14 @@ class Phase1StudyEvidenceSession:
         reason so the caller can retain its motion lease and retry later.
         """
 
-        if not cleanup_confirmed:
+        if not cleanup_confirmed and not allow_partial_cleanup_failure:
             raise Phase1StudyCaptureError(
                 "cannot close or finalize Encoder evidence before motion cleanup is confirmed"
             )
         if not isinstance(session_outcome, str) or not session_outcome:
             raise ValueError("session_outcome must be a non-empty string")
+        if not cleanup_confirmed:
+            session_outcome = "cleanup_unconfirmed"
         with self._lifecycle_lock:
             with self._lock:
                 previous = self._finalization
@@ -183,6 +191,9 @@ class Phase1StudyEvidenceSession:
             else:
                 capture_snapshot = capture_session.snapshot()
                 capture_reasons = capture_snapshot.reasons
+                capture_reasons = (*capture_reasons, *additional_reasons)
+                if not cleanup_confirmed:
+                    capture_reasons = (*capture_reasons, "auto-return cleanup was not ACK/readback confirmed")
                 if start_error is not None:
                     capture_reasons = (*capture_reasons, f"Encoder capture did not start: {start_error}")
                 if capture_snapshot.started:
@@ -201,6 +212,11 @@ class Phase1StudyEvidenceSession:
                 capture_reasons=capture_reasons,
                 stationary_encoder_capture=stationary_encoder_capture,
                 stationary_encoder_capture_required_axes=stationary_encoder_capture_required_axes,
+                session_metadata=(
+                    {**dict(session_metadata or {}), "cleanup_confirmed": cleanup_confirmed}
+                    if session_metadata is not None or allow_partial_cleanup_failure
+                    else None
+                ),
             )
             final_reasons = tuple(dict.fromkeys((*capture_reasons, *seal.reasons)))
             result = Phase1StudyEvidenceFinalization(
@@ -214,6 +230,25 @@ class Phase1StudyEvidenceSession:
                 self._last_attempt = result
                 if result.sealed:
                     self._finalization = result
+            return result
+
+    def close_capture(self) -> EncoderCaptureResult:
+        """Stop ring draining while keeping the archive open for cleanup events."""
+
+        with self._lifecycle_lock:
+            with self._lock:
+                capture_session = self._capture_session
+            if capture_session is None:
+                raise RuntimeError("Encoder evidence capture has not started")
+            snapshot = capture_session.snapshot()
+            if not snapshot.started:
+                raise RuntimeError("Encoder evidence capture did not start")
+            if snapshot.closed:
+                assert snapshot.result is not None
+                return snapshot.result
+            result = capture_session.close()
+            with self._lock:
+                self._capture_closed = result.closed
             return result
 
     def append_event(self, name: str, *, monotonic_ns: int, data: dict[str, object]) -> int:

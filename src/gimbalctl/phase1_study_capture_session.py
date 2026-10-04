@@ -73,10 +73,12 @@ class Phase1StudyCaptureSession:
         archive: Phase1StudyArchive,
         current_feedback: Callable[[], EncoderSampleWindowSource | None],
         close_timeout_seconds: float = 5.0,
+        expected_encoder_source: str | None = None,
     ) -> None:
         self.archive = archive
         self.current_feedback = current_feedback
         self.close_timeout_seconds = close_timeout_seconds
+        self.expected_encoder_source = expected_encoder_source
         self._lock = threading.RLock()
         self._capture: Phase1StudyEncoderCapture | None = None
         self._pinned_feedback: EncoderSampleWindowSource | None = None
@@ -113,6 +115,7 @@ class Phase1StudyCaptureSession:
                 _PinnedFeedback(feedback, self.current_feedback),
                 self.archive,
                 close_timeout_seconds=self.close_timeout_seconds,
+                expected_source=self.expected_encoder_source,
             )
             with self._lock:
                 self._pinned_feedback = feedback

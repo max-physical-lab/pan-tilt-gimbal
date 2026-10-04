@@ -102,9 +102,11 @@ uv run python tools/phase1_encoder_archive_report.py /path/to/encoder-evidence/<
 
 已在既有 monolithic CAN owner 的 `ApiState.bus_session()` 接入 `CanOwnerRuntime`，由同一個 `SlcanBus` 組裝 RX dispatcher、`EncoderFeedback` 和 TX scheduler；F5 setpoint 與 0x35 query 走有界寫入介面。位置 tick 先記錄最新已收快照，再發 F5，最後才以每軸 20 ms 軟體間隔盡力輪詢；遇到 TX 忙碌或 tick 餘裕不足時丟棄 query，不排隊。輪詢寫入預算最多為週期 10%，並不超過下一 tick 餘裕的一半。此快照僅供 telemetry，沒有回饋到 trajectory planner。既有狀態、實驗讀值和速度估計改用 0x35 回覆的原始 counts、sequence 與實際接收時間，避免同一 opcode 同時被同步讀取及訂閱器消費。
 
-軟體接線、owner-bound auto-return 設定／讀回端點及 fake-bus/API contract tests 已存在。Encoder/CAN 模組 `can_owner_runtime.py`、`can_rx_dispatcher.py`、`can_tx_scheduler.py`、`encoder_feedback.py`、`encoder_velocity.py` 均已列入 canonical monolithic control-runtime artifact closure；`CONTROL_RUNTIME_ARTIFACTS`、本機與遠端 deployer 的有序檔案清單由 `tests/test_gimbal_release.py::test_control_runtime_artifact_closure_covers_api_imports_and_runtime_identity` 核對一致。這只證明目前 source 和發布清單涵蓋這些檔案，不代表它們已發布或正在 Lyra 上運行。
+軟體接線、owner-bound auto-return 設定／讀回端點及 fake-bus/API contract tests 已存在。Encoder/CAN 模組 `can_owner_runtime.py`、`can_rx_dispatcher.py`、`can_tx_scheduler.py`、`encoder_feedback.py`、`encoder_velocity.py` 均已列入 canonical monolithic control-runtime artifact closure。Lyra release `f0682202529fca4b971c83f5652759a4ebd32fb090e14515cbaf1e4c13fb1b32`（source `55bf658fae9ec49c850a31d06a771b9154f5a6c0`）包含 owner-bound `POST /api/motor/encoder-auto-return` 設定／讀回 endpoint；**auto-return 本身還沒有做實機 ACK、實際週期或 A/B 驗證**。此部署資訊不代表目前仍在運行該 release，除非另有 live runtime readback。
 
-Lyra 上已用 release `f0682202529fca4b971c83f5652759a4ebd32fb090e14515cbaf1e4c13fb1b32`（source `55bf658fae9ec49c850a31d06a771b9154f5a6c0`）完成一次 owner-backed 靜止 polling capture，實測細節見下方。尚未完成低速／運動中的 polling、雙軸負載下 TX/RX 頻率與 sample age、auto-return A/B 與實際週期／漏幀／停用清理。不得把設定間隔或 auto-return 請求週期當成實際收到的頻率。Poll 仍是 best-effort telemetry，不提供和每筆 F5 一對一的回讀，也不是 planner 閉迴路回授；本計畫維持未完成。
+Lyra 已完成一次 owner-backed 靜止 polling capture，實測細節見下方。另新增的靜止 auto-return raw-frame capture use-case 與端點目前仍是 source-only：只透過既有 CAN owner 逐軸設定 0x01、要求 ACK 和狀態讀回，使用同一個 RX ring 保存來源標記為 `auto_return` 的完整 0x35 frame，結束時 ACK 停用並確認 readback 後才封存 complete；poll/source 混淆、owner 變更、ring/archive gap、設定／停用或 worker 失敗都只能得到 partial。它沒有實機驗證，不改變既有 polling endpoint 行為，也不發馬達命令。此切片發布後仍需依工作包 C 做 auto-return 實機測量。
+
+尚未完成低速／運動中的 polling、雙軸負載下 TX/RX 頻率與 sample age、auto-return A/B 與實際週期／漏幀／停用清理。不得把設定間隔或 auto-return 請求週期當成實際收到的頻率。Poll 仍是 best-effort telemetry，不提供和每筆 F5 一對一的回讀，也不是 planner 閉迴路回授；本計畫維持未完成。
 
 ## Owner-backed 靜止 polling capture（已發布並完成一輪實機 canary）
 

@@ -1993,6 +1993,73 @@ def test_stationary_encoder_capture_http_lifecycle_and_mutation_replay() -> None
         server.server_close()
 
 
+def test_auto_return_capture_http_lifecycle_and_mutation_replay() -> None:
+    calls = []
+
+    class FakeCapture:
+        def start(self, *, period_ms=50):
+            calls.append(("start", period_ms))
+            return SimpleNamespace(as_dict=lambda: {"state": "capturing", "session_id": "auto-1"})
+
+        def status(self):
+            return SimpleNamespace(as_dict=lambda: {"state": "capturing", "session_id": "auto-1"})
+
+        def cancel(self):
+            calls.append(("cancel", None))
+            return SimpleNamespace(as_dict=lambda: {"state": "cancelled", "finalization": {"sealed": True}})
+
+        def finalize(self):
+            calls.append(("finalize", None))
+            return SimpleNamespace(as_dict=lambda: {"state": "completed", "finalization": {"sealed": True}})
+
+    state = SimpleNamespace(
+        auto_return_encoder_capture=FakeCapture(),
+        start_auto_return_encoder_capture=lambda period: state.auto_return_encoder_capture.start(
+            period_ms=period
+        ).as_dict(),
+        finish_auto_return_encoder_capture=lambda *, cancel: (
+            state.auto_return_encoder_capture.cancel()
+            if cancel
+            else state.auto_return_encoder_capture.finalize()
+        ).as_dict(),
+    )
+    server, thread, base_url = _serve_api(state)
+    try:
+        start = Request(
+            f"{base_url}/api/experiment/encoder-auto-return-capture",
+            data=b'{"action":"start","period_ms":50}',
+            headers=_mutation_headers(),
+            method="POST",
+        )
+        with urlopen(start, timeout=2) as response:
+            assert json.load(response)["capture"]["state"] == "capturing"
+        with urlopen(f"{base_url}/api/experiment/encoder-auto-return-capture/status", timeout=2) as response:
+            assert json.load(response)["capture"]["session_id"] == "auto-1"
+
+        headers = _mutation_headers()
+        request = Request(
+            f"{base_url}/api/experiment/encoder-auto-return-capture",
+            data=b'{"action":"finalize"}',
+            headers=headers,
+            method="POST",
+        )
+        with urlopen(request, timeout=2) as response:
+            assert json.load(response)["capture"]["finalization"]["sealed"] is True
+        replay = Request(
+            f"{base_url}/api/experiment/encoder-auto-return-capture",
+            data=b'{"action":"finalize"}',
+            headers=headers,
+            method="POST",
+        )
+        with urlopen(replay, timeout=2) as response:
+            assert json.load(response)["capture"]["state"] == "completed"
+        assert calls == [("start", 50), ("finalize", None)]
+    finally:
+        server.shutdown()
+        thread.join(timeout=2)
+        server.server_close()
+
+
 class _QuietHandler(Handler):
     def log_message(self, format: str, *args: object) -> None:
         pass

@@ -27,7 +27,7 @@ from datetime import datetime, timezone
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Mapping
 from urllib.parse import parse_qs, urlparse
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -52,6 +52,8 @@ from gimbalctl.can_tx_scheduler import PositionWriteReceipt  # noqa: E402
 from gimbalctl.encoder_velocity import EncoderVelocityEstimator, EncoderVelocityTracker  # noqa: E402
 from gimbalctl.encoder_feedback import AutoReturnCleanupError  # noqa: E402
 from gimbalctl.stationary_encoder_capture import StationaryEncoderCaptureService  # noqa: E402
+from gimbalctl.auto_return_encoder_capture import AutoReturnEncoderCaptureService  # noqa: E402
+import encoder_auto_return_capture_routes  # noqa: E402
 from gimbalctl.axis_calibration import (  # noqa: E402
     PAN_GEAR_REDUCTION_RATIO,
     motor_degrees_to_platform_degrees,
@@ -144,6 +146,8 @@ CONTROL_RUNTIME_ARTIFACT_PATHS = (
     ROOT / "src" / "gimbalctl" / "phase1_study_encoder_evidence.py",
     ROOT / "src" / "gimbalctl" / "phase1_study_evidence_session.py",
     ROOT / "src" / "gimbalctl" / "stationary_encoder_capture.py",
+    ROOT / "src" / "gimbalctl" / "auto_return_encoder_capture.py",
+    ROOT / "tools" / "encoder_auto_return_capture_routes.py",
     ROOT / "tools" / "gimbal_camera_host.py",
 )
 
@@ -558,6 +562,11 @@ class ApiState:
         self._experiment_motion_mode: str | None = None
         self._stationary_encoder_capture_reserved = False
         self.stationary_encoder_capture = StationaryEncoderCaptureService(
+            archive_root=EXPERIMENT_DATA_ROOT,
+            preflight=self._stationary_encoder_capture_preflight,
+            current_owner=lambda: self._can_owner,
+        )
+        self.auto_return_encoder_capture = AutoReturnEncoderCaptureService(
             archive_root=EXPERIMENT_DATA_ROOT,
             preflight=self._stationary_encoder_capture_preflight,
             current_owner=lambda: self._can_owner,
@@ -1381,6 +1390,40 @@ class ApiState:
                     self._stationary_encoder_capture_reserved = False
                 raise
 
+    def start_auto_return_encoder_capture(self, period_ms: int = 50) -> dict[str, Any]:
+        with self._motor_command_gate:
+            if getattr(self, "_stationary_encoder_capture_reserved", False):
+                raise RuntimeError("a stationary Encoder capture already owns CAN feedback")
+            self._stationary_encoder_capture_reserved = True
+            try:
+                return self.auto_return_encoder_capture.start(period_ms=period_ms).as_dict()
+            except Exception:
+                capture = self.auto_return_encoder_capture.status().as_dict()
+                finalization = capture.get("finalization")
+                if capture.get("evidence") is None or (
+                    isinstance(finalization, dict)
+                    and finalization.get("sealed") is True
+                    and all(capture.get("disable_acknowledged", {}).values())
+                ):
+                    self._stationary_encoder_capture_reserved = False
+                raise
+
+    def finish_auto_return_encoder_capture(self, *, cancel: bool) -> dict[str, Any]:
+        capture = (
+            self.auto_return_encoder_capture.cancel()
+            if cancel
+            else self.auto_return_encoder_capture.finalize()
+        ).as_dict()
+        finalization = capture.get("finalization")
+        if (
+            isinstance(finalization, dict)
+            and finalization.get("sealed") is True
+            and all(capture.get("disable_acknowledged", {}).values())
+        ):
+            with self._motor_command_gate:
+                self._stationary_encoder_capture_reserved = False
+        return capture
+
     def finish_stationary_encoder_capture(
         self, *, cancel: bool, emergency_stop: bool = False
     ) -> dict[str, Any]:
@@ -1399,7 +1442,7 @@ class ApiState:
         return result
 
     def stationary_capture_experiment_conflict(self) -> dict[str, str] | None:
-        """Reject experiment starts that would move a polling-only capture's axes."""
+        """Reject experiment starts while either stationary capture owns feedback."""
         with self._motor_command_gate:
             if getattr(self, "_stationary_encoder_capture_reserved", False):
                 return {
@@ -1414,7 +1457,11 @@ class ApiState:
         """Stop capture polling now and finalize evidence after the control action."""
         request_error = None
         try:
-            if source == "service_shutdown":
+            auto_service = getattr(self, "auto_return_encoder_capture", None)
+            auto_capture = auto_service.status().as_dict() if auto_service is not None else {}
+            if auto_service is not None and self._auto_return_capture_requires_finish(auto_capture):
+                auto_service.request_cancel_for_control_stop()
+            elif source == "service_shutdown":
                 self.stationary_encoder_capture.request_cancel_for_shutdown()
             else:
                 self.stationary_encoder_capture.request_cancel_for_control_stop()
@@ -1436,7 +1483,12 @@ class ApiState:
     def _finalize_stationary_capture_after_emergency_stop(self) -> None:
         source = self._stationary_capture_finalize_source or "emergency_stop"
         try:
-            capture = self.finish_stationary_encoder_capture(cancel=True)
+            auto_service = getattr(self, "auto_return_encoder_capture", None)
+            auto_capture = auto_service.status().as_dict() if auto_service is not None else {}
+            if auto_service is not None and self._auto_return_capture_requires_finish(auto_capture):
+                capture = self.finish_auto_return_encoder_capture(cancel=True)
+            else:
+                capture = self.finish_stationary_encoder_capture(cancel=True)
             request_error = self._stationary_capture_invalidation_request_error
             if request_error is not None:
                 self._record_event(
@@ -1451,10 +1503,25 @@ class ApiState:
                     "stationary_capture_cancel_finalize_failed",
                     source=f"{source}_background_finalizer",
                     reason=f"{type(error).__name__}: {error}",
-                    details={"capture": self.stationary_encoder_capture.status().as_dict()},
+                    details={"capture": (
+                        auto_service.status().as_dict()
+                        if auto_service is not None
+                        else self.stationary_encoder_capture.status().as_dict()
+                    )},
                 )
             except Exception:
                 pass
+        except Exception:
+            pass
+
+    @staticmethod
+    def _auto_return_capture_requires_finish(capture: Mapping[str, Any]) -> bool:
+        return capture.get("state") in {
+            "configuring", "capturing", "finalizing", "finalization_pending"
+        } or (
+            capture.get("session_id") is not None
+            and not all(capture.get("disable_acknowledged", {}).values())
+        )
 
     def capture_position_reference(
         self,
@@ -4190,18 +4257,24 @@ class ApiState:
         self._request_orderly_can_owner_close()
 
     def _stationary_capture_workers_running(self) -> bool:
-        service = getattr(self, "stationary_encoder_capture", None)
-        if service is None:
-            return False
-        try:
-            capture = service.status().as_dict()
-        except Exception:
-            return True
-        evidence = capture.get("evidence")
-        return isinstance(evidence, dict) and (
-            evidence.get("workers_running") is True
-            or evidence.get("poll_worker_running") is True
+        services = (
+            getattr(self, "stationary_encoder_capture", None),
+            getattr(self, "auto_return_encoder_capture", None),
         )
+        for service in services:
+            if service is None:
+                continue
+            try:
+                capture = service.status().as_dict()
+            except Exception:
+                return True
+            evidence = capture.get("evidence")
+            if isinstance(evidence, dict) and (
+                evidence.get("workers_running") is True
+                or evidence.get("poll_worker_running") is True
+            ):
+                return True
+        return False
 
     def _request_orderly_can_owner_close(self) -> None:
         deferred = False
@@ -5598,6 +5671,9 @@ class Handler(BaseHTTPRequestHandler):
                     "capture": self.state.stationary_encoder_capture.status().as_dict(),
                 })
                 return
+            if path == "/api/experiment/encoder-auto-return-capture/status":
+                self._json(HTTPStatus.OK, encoder_auto_return_capture_routes.status_response(self.state))
+                return
             if path in {
                 "/api/experiment/motion-duration-study",
                 "/api/experiment/motion-duration-study/status",
@@ -5851,6 +5927,10 @@ class Handler(BaseHTTPRequestHandler):
                     self._json(HTTPStatus.CONFLICT, {"status": "error", "message": str(error)})
                     return
                 self._json(HTTPStatus.OK, {"status": "ok", "capture": capture})
+                return
+            if path == "/api/experiment/encoder-auto-return-capture":
+                status, body = encoder_auto_return_capture_routes.post_response(self.state, payload)
+                self._json(status, body)
                 return
             if path == "/api/motor/encoder-auto-return":
                 with self.state._motor_command_gate:
