@@ -173,3 +173,14 @@ Lyra 已完成兩次 owner-backed 靜止 polling capture，實測細節見下方
 - **部署：**Lyra release `42baf870c44e1816ddc28d4a1e389df078cdfa03bed509b250acfd8a4c25174f`，來源 `ba75c8a`。正式 `verify --manifest` 通過；control API 與原先已 active 的 panel 均恢復 active。運行身分、release artifacts 和 API health 一致；部署未送 CAN／馬達命令，GPIO17 維持 low。之後的短 canary 是獨立操作。
 - **實機 canary：**2026-10-04 07:33:58.225–07:33:59.500 UTC。啟動前新鮮狀態確認 GPIO17 low、experiment idle、沒有 coordinated path。送出 power-on 後 API 回傳 `power_on_encoder_state=disabled_acknowledged`，確認兩軸 `0x01` auto-return disable ACK；約 1.22 秒後觀察到 CAN axis response。期間未送位置或速度命令，未啟動 polling capture。隨即以 manual power-off 收尾：Pan、Tilt 各自 F6 零速度後的速度讀回均為 0 RPM，各自 F3 disable ACK 收到 `[1]`，GPIO17 physical readback 為 low。canary 約 1.26 秒供電，沒有留在保持狀態。
 - **判讀邊界：**這次證明實機 power-on reconciliation 可在延遲 CAN 啟動期間恢復並取得兩軸 disable ACK，且安全收尾讀回成功；沒有 Encoder frame capture、polling rate 或 F5 運動負載，不代表 polling／auto-return A/B、資料新鮮度或移動中的 TX/RX 共存已驗證。下一步在相同受控前置條件下重試專用靜止 polling capture，且只有 endpoint 自己的 preflight 通過才開始保存樣本。
+
+### Polling capture 重試成功：靜止雙軸 50 ms canary（2026-10-04）
+
+- **部署與啟動狀態：**部署 source commit `4282b3f`，release ID `a2fd8abbdf763493eaab240779d204d58bc4deab63de63b4fdbee3922ebc6ba5`；線上 `verify` 通過，運行 PID `1737560`。部署期間 GPIO17 未被改動。power-on reconciliation 回報 `disabled_acknowledged`；兩軸 F3 disable 均收到 `[1]` ACK，`stop_readback_rpm` 均為 0，之後才啟動靜止 polling capture。
+- **Session 與封存完整度：**`stationary-encoder-aaab21f3941a4f00a64584b1a554d7be`，每軸 interval 設定 50 ms，UTC `2026-10-04T07:48:48.999428Z` 至 `07:49:31.342841Z`（約 42.34 秒）。Manifest 為 complete/sealed；1,547 個 Encoder samples accepted/written（Pan 842、Tilt 705），archive/ring gap 均為 0，檔案 checksum 和 `SHA256SUMS` 驗證通過。原始封存位於 gitignored 本機目錄 `experiments/research/stationary-encoder-aaab21f3941a4f00a64584b1a554d7be/encoder-evidence/stationary-encoder-aaab21f3941a4f00a64584b1a554d7be/`。
+- **Pan：**封存觀測率 19.904 Hz；接收間隔 p50／p95／p99／max 為 49.986／51.827／55.088／62.057 ms。匹配的軟體 poll-ticket 建立至 process RX 時間 p50／p95／p99／max 為 1.455／2.660／5.068／10.578 ms。
+- **Tilt：**封存觀測率 16.661 Hz；接收間隔 p50／p95／p99／max 為 50.639／100.446／102.003／110.845 ms。匹配的軟體 poll-ticket 建立至 process RX 時間 p50／p95／p99／max 為 1.446／2.815／4.818／10.104 ms。Capture poll-ticket 計數為 705 accepted、137 `rate_limit_not_due`。
+- **不可混用的另一組計數：**capture finalize 後 API cumulative Encoder feedback 計數為 Pan 899、Tilt 762，對應量測率 9.50／8.05 Hz；兩軸各 0 timeout、1 backpressure。這是 API 累積 feedback/rate-limit 計數，範圍與統計口徑不同於本 session 的 archive samples、capture poll-ticket accepted/skipped 計數；不可互相替代或合併計算。
+- **重試結果與判讀：**這是修正啟動時序並部署後，成功重試的完整靜止 polling capture。Tilt 仍有較低封存觀測率、約 100 ms 的常見間隔及 `rate_limit_not_due`；匹配回覆的軟體延遲則約數毫秒。完整封存和 checksum 只驗證應用程式觀察並寫入的資料，不證明 CAN 線上所有 frame 均已收到，也不等於實際馬達發送頻率。
+
+**未完成項目：**本次僅是靜止 50 ms polling canary。Polling/auto-return A/B、速率與 backpressure 成因、運動期間 Encoder freshness，以及動態 F5 TX/RX 共存仍未驗證；TODO/01 維持未完成。
