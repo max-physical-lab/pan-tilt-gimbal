@@ -73,6 +73,7 @@ class CanRxDispatcher:
         response_quarantine_seconds: float = DEFAULT_RESPONSE_QUARANTINE_SECONDS,
         oneway_readback_timeout_seconds: float = DEFAULT_ONEWAY_READBACK_TIMEOUT_SECONDS,
         clock: MonotonicClock = SYSTEM_MONOTONIC_CLOCK,
+        wait_timeout: Callable[[float], None] | None = None,
     ) -> None:
         if not math.isfinite(receive_timeout) or receive_timeout <= 0:
             raise ValueError("receive_timeout must be positive and finite")
@@ -88,6 +89,7 @@ class CanRxDispatcher:
         self.response_quarantine_seconds = response_quarantine_seconds
         self.oneway_readback_timeout_seconds = oneway_readback_timeout_seconds
         self._clock = clock
+        self._wait_timeout = wait_timeout
         self._condition = threading.Condition()
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
@@ -295,7 +297,7 @@ class CanRxDispatcher:
                             raise CanTimeout(
                                 f"no CAN response 0x{expected_code:02x} from ID 0x{frame.arbitration_id:03x}"
                             )
-                    self._condition.wait(remaining)
+                    self._wait_for_timeout_locked(remaining)
                     if transaction.replies and collect_window <= 0:
                         completed = True
                         return list(transaction.replies)
@@ -523,7 +525,21 @@ class CanRxDispatcher:
                     f"timed out waiting for CAN response ID 0x{key[0]:03x} "
                     f"code 0x{key[1]:02x} quarantine to expire"
                 )
-            self._condition.wait(min(remaining, wait_remaining))
+            self._wait_for_timeout_locked(min(remaining, wait_remaining))
+
+    def _wait_for_timeout_locked(self, timeout: float) -> None:
+        """Block until notified/timeout, independently of the logical clock.
+
+        Production uses Condition.wait so RX notifications wake a transaction
+        immediately. Tests may inject a waiter that advances a fake monotonic
+        clock; it is invoked with the dispatcher condition held and must return
+        after the requested logical wait interval.
+        """
+
+        if self._wait_timeout is None:
+            self._condition.wait(timeout)
+        else:
+            self._wait_timeout(timeout)
 
     def _quarantine_key_locked(
         self,

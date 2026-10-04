@@ -32,6 +32,20 @@ def _encoder_reply(node_id: int, counts: int) -> CanFrame:
     return _reply(node_id, 0x35, counts.to_bytes(6, byteorder="big", signed=True))
 
 
+class FakeMonotonicClock:
+    def __init__(self, initial_seconds: float = 10.0) -> None:
+        self.now = initial_seconds
+
+    def monotonic(self) -> float:
+        return self.now
+
+    def monotonic_ns(self) -> int:
+        return int(self.now * 1_000_000_000)
+
+    def advance(self, seconds: float) -> None:
+        self.now += seconds
+
+
 class FakeCanBus:
     """In-memory transport with one receive owner and deterministic responses."""
 
@@ -616,6 +630,75 @@ def test_delayed_transaction_ack_is_dropped_and_retry_waits_for_quarantine() -> 
         assert len(bus.sent) == 2
     finally:
         dispatcher.close()
+
+
+def test_request_many_no_response_times_out_with_injected_logical_waiter() -> None:
+    class SilentBus(FakeCanBus):
+        def send(
+            self,
+            frame: CanFrame,
+            *,
+            timeout: float = 1.0,
+            deadline_monotonic: float | None = None,
+        ) -> None:
+            del timeout, deadline_monotonic
+            self.sent.append(frame)
+
+    clock = FakeMonotonicClock()
+    waits: list[float] = []
+
+    def advance_logical_time(seconds: float) -> None:
+        waits.append(seconds)
+        clock.advance(seconds)
+
+    bus = SilentBus()
+    dispatcher = CanRxDispatcher(
+        bus,
+        receive_timeout=0.002,
+        clock=clock,
+        wait_timeout=advance_logical_time,
+    )
+    dispatcher.start()
+    try:
+        with pytest.raises(CanTimeout, match="no CAN response"):
+            dispatcher.request_many(
+                CanFrame(1, mks_command(1, 0x3A)),
+                expected_code=0x3A,
+                timeout=0.04,
+            )
+
+        assert clock.monotonic() == pytest.approx(10.04)
+        assert waits == [pytest.approx(0.04)]
+        assert len(bus.sent) == 1
+        assert dispatcher.metrics().active_quarantines == 1
+    finally:
+        dispatcher.close()
+
+
+def test_quarantine_wait_expires_using_injected_logical_time() -> None:
+    clock = FakeMonotonicClock()
+    waits: list[float] = []
+
+    def advance_logical_time(seconds: float) -> None:
+        waits.append(seconds)
+        clock.advance(seconds)
+
+    dispatcher = CanRxDispatcher(
+        FakeCanBus(),
+        clock=clock,
+        wait_timeout=advance_logical_time,
+    )
+    dispatcher.quarantine_response_key(1, 0x3A)
+    with dispatcher._condition:
+        dispatcher._wait_or_reject_quarantine_locked(
+            (1, 0x3A),
+            timeout=1.0,
+            wait=True,
+        )
+
+    assert waits == [pytest.approx(0.25)]
+    assert clock.monotonic() == pytest.approx(10.25)
+    assert dispatcher.metrics().active_quarantines == 0
 
 
 def test_delayed_oneway_readback_is_not_assigned_to_retry() -> None:

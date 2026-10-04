@@ -121,7 +121,7 @@ repo 內的 `pan-tilt-gimbal-api.service` 與 `pan-tilt-gimbal-control.service` 
 
 現有 monolithic `ApiState.bus_session()` 會在同一個 `SlcanBus` 上組裝並管理 `CanOwnerRuntime`、單一 `CanRxDispatcher`、`EncoderFeedback` 和有界 TX 入口；沒有新增 CAN process 或第二個序列埠讀取者。每個位置 tick 先記錄前一筆已收 Encoder 快照，再發最新 F5，最後才盡力排下一筆 0x35 輪詢。輪詢遇到 TX 忙碌會立即丟棄；輪詢寫入預算最多佔該 tick 週期 10%，並且不超過距下一 tick 餘裕的一半；每軸最多一筆輪詢待回覆。預算不足時不發 query。SLCAN 的 TX lock 等待和實際寫入共用 caller timeout。此快照是可追溯 telemetry，沒有回饋到 trajectory planner，不能稱作閉迴路控制。RX 執行緒持續分派 0x35，狀態與原始實驗讀值保留實收 UTC／monotonic 時間、序號、來源和 age。F5 和輪詢寫入耗時由 TX snapshot 分開統計。
 
-RX dispatcher、Encoder feedback、TX scheduler 與 owner 的 monotonic deadline 使用同一個可注入時鐘邊界；正式運行預設仍是系統 monotonic clock。這讓 deadline、回覆隔離窗、late-response 判定及寫入時間戳能在離線測試中以可控時間重現。被隔離的 response key 不會再送交任何訂閱者，隔離到期後才恢復分派；這不增加 SERVO42D 回覆的交易序號，也不改變實機協定。
+RX dispatcher、Encoder feedback、TX scheduler 與 owner 的 monotonic deadline 使用同一個可注入時鐘邊界；正式運行預設仍是系統 monotonic clock。這讓 deadline、回覆隔離窗、late-response 判定及寫入時間戳能在離線測試中以可控時間重現。執行緒的 condition wait 與邏輯 deadline 分開；測試可注入推進假時鐘的 waiter，無回覆 timeout 和 quarantine 到期仍會確定結束。被隔離的 response key 不會再送交任何訂閱者，隔離到期後才恢復分派；這不增加 SERVO42D 回覆的交易序號，也不改變實機協定。
 
 位置軸在移動期間也會把 owner ring 中新收到的 `EncoderSample` 寫入 motion encoder trace；同一 CAN owner 內依 0x35 sequence 去重，保留 CAN RX 的 `received_at_monotonic`，並另記程式觀察時間與非負 `sample_age_seconds`，不把延遲排隊的舊樣本偽裝成即時資料，也不設新鮮度拒收門檻。poll 與 auto-return 都走此接收路徑，trace 保留原始 `source` 和來源 sequence。這些 0x35 row 是另一種 telemetry：0x35 累計值不受 0x92 歸零影響，與 0x31 控制座標沒有已知偏移，因此只用相鄰 raw count 推算 Encoder 角速度，不計算位置誤差或速度跟隨誤差，也不參與 planner、到位或停穩判定。現有 0x31 讀回仍負責 endpoint correction 與 settle 確認；motion trace 的 `sample_kind` 用來區分兩種證據。
 
