@@ -2318,7 +2318,8 @@ def test_control_mutation_requires_valid_owner_key_and_replays_result() -> None:
         )
         with pytest.raises(HTTPError) as error:
             urlopen(conflicting_request, timeout=2)
-        assert error.value.code == HTTPStatus.CONFLICT
+        with error.value:
+            assert error.value.code == HTTPStatus.CONFLICT
         assert calls == [1]
     finally:
         server.shutdown()
@@ -2469,7 +2470,8 @@ def test_encoder_auto_return_api_rejects_invalid_axis_and_period(payload: bytes)
         )
         with pytest.raises(HTTPError) as error:
             urlopen(request, timeout=2)
-        assert error.value.code == HTTPStatus.BAD_REQUEST
+        with error.value:
+            assert error.value.code == HTTPStatus.BAD_REQUEST
         assert calls == []
     finally:
         server.shutdown()
