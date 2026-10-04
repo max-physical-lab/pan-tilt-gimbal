@@ -96,6 +96,20 @@ class FakeCanBus:
             raise TimeoutError("test did not release the F5 write")
 
 
+class FakeMonotonicClock:
+    def __init__(self, initial_seconds: float = 100.0) -> None:
+        self._nanoseconds = int(initial_seconds * 1_000_000_000)
+
+    def monotonic(self) -> float:
+        return self._nanoseconds / 1_000_000_000
+
+    def monotonic_ns(self) -> int:
+        return self._nanoseconds
+
+    def advance(self, seconds: float) -> None:
+        self._nanoseconds += int(seconds * 1_000_000_000)
+
+
 def _mark_disable_acknowledged_for_poll_test(owner: CanOwnerRuntime) -> None:
     owner.reconcile_auto_return_disabled()
     with owner.encoder_feedback._condition:
@@ -185,6 +199,55 @@ def test_rx_receives_0x35_while_f5_write_is_blocked_and_records_timestamps() -> 
         bus.allow_position_write.set()
         owner.close()
     assert bus.receive_owner is None
+
+
+def test_owner_shares_injected_clock_across_tx_deadline_rx_quarantine_and_encoder_age() -> None:
+    clock = FakeMonotonicClock()
+    bus = FakeCanBus()
+    owner = CanOwnerRuntime(bus, receive_timeout=0.002, clock=clock)
+    owner.start()
+    _mark_disable_acknowledged_for_poll_test(owner)
+    try:
+        ticket = owner.request_encoder_poll_if_due(1, write_timeout=0.02)
+        assert ticket is not None
+        assert ticket.requested_at_monotonic == clock.monotonic()
+        assert bus.send_deadlines == [clock.monotonic() + 0.02]
+
+        clock.advance(0.251)
+        late_at = clock.monotonic()
+        owner.dispatcher._dispatch(_encoder_reply(1, 123_456), late_at)
+
+        sample = owner.encoder_feedback.latest(1)
+        assert sample is not None
+        assert sample.received_at_monotonic == late_at
+        assert sample.source == "late_poll_response"
+        assert owner.encoder_feedback.metrics().axes[1].late_poll_responses == 1
+        snapshot = owner.latest_encoder_snapshot(1)
+        assert snapshot is not None
+        assert snapshot["age_seconds"] == 0
+
+        receipt = owner.send_latest_position(
+            node_id=1,
+            target_counts=456,
+            speed_rpm=30,
+            acceleration=16,
+            write_timeout=0.01,
+        )
+        assert receipt.requested_at_monotonic_ns == clock.monotonic_ns()
+        assert receipt.write_started_at_monotonic_ns == clock.monotonic_ns()
+        assert receipt.write_completed_at_monotonic_ns == clock.monotonic_ns()
+
+        owner.dispatcher.quarantine_response_key(1, 0x35)
+        quarantined_at = clock.monotonic()
+        owner.dispatcher._dispatch(_encoder_reply(1, 222_222), quarantined_at + 0.01)
+        assert owner.dispatcher.metrics().quarantined_frames == 1
+        assert owner.encoder_feedback.latest(1).raw_counts == 123_456
+
+        clock.advance(0.25)
+        owner.dispatcher._dispatch(_encoder_reply(1, 333_333), clock.monotonic())
+        assert owner.encoder_feedback.latest(1).raw_counts == 333_333
+    finally:
+        owner.close()
 
 
 def test_motion_tick_records_previous_encoder_snapshot_before_planner_feedback() -> None:

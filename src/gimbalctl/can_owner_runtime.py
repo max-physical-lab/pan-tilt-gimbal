@@ -7,13 +7,13 @@ from dataclasses import asdict
 from datetime import datetime, timezone
 import math
 import threading
-import time
 from typing import Any
 
 from .can_rx_dispatcher import CanRxDispatcher
 from .encoder_feedback import EncoderFeedback, PollTicket
 from .gimbal_can import EncoderReading, GimbalCanError, SlcanBus
 from .can_tx_scheduler import CanTxScheduler, PositionSetpoint, PositionWriteReceipt
+from .monotonic_clock import MonotonicClock, SYSTEM_MONOTONIC_CLOCK
 
 DEFAULT_ENCODER_POLL_INTERVAL_SECONDS = 0.02
 MOTION_TICK_POLL_BUDGET_FRACTION = 0.10
@@ -58,17 +58,20 @@ class CanOwnerRuntime:
         axis_to_node: dict[int, int] | None = None,
         receive_timeout: float = 0.005,
         sample_ring_capacity: int = 4096,
+        clock: MonotonicClock = SYSTEM_MONOTONIC_CLOCK,
     ) -> None:
         self.bus = bus
-        self.dispatcher = CanRxDispatcher(bus, receive_timeout=receive_timeout)
+        self._clock = clock
+        self.dispatcher = CanRxDispatcher(bus, receive_timeout=receive_timeout, clock=clock)
         self.encoder_feedback = EncoderFeedback(
             bus,
             axis_to_node=axis_to_node,
             dispatcher=self.dispatcher,
             ring_capacity=sample_ring_capacity,
             receive_timeout=receive_timeout,
+            monotonic=clock.monotonic,
         )
-        self.tx = CanTxScheduler(bus, self.encoder_feedback)
+        self.tx = CanTxScheduler(bus, self.encoder_feedback, clock=clock)
         self._started = False
         self._closed = False
         self._poll_lock = threading.Lock()
@@ -146,14 +149,14 @@ class CanOwnerRuntime:
         if not math.isfinite(write_timeout) or write_timeout <= 0:
             raise ValueError("encoder poll write timeout must be positive and finite")
         if deadline_monotonic is None:
-            deadline_monotonic = time.monotonic() + write_timeout
+            deadline_monotonic = self._clock.monotonic() + write_timeout
         elif not math.isfinite(deadline_monotonic):
             raise ValueError("encoder poll deadline must be finite")
-        remaining = deadline_monotonic - time.monotonic()
+        remaining = deadline_monotonic - self._clock.monotonic()
         if remaining <= 0 or not self._poll_lock.acquire(timeout=remaining):
             return None
         try:
-            actual_now = time.monotonic()
+            actual_now = self._clock.monotonic()
             if actual_now >= deadline_monotonic:
                 return None
             now = actual_now if now_monotonic is None else now_monotonic
@@ -226,7 +229,7 @@ class CanOwnerRuntime:
     ) -> dict[str, dict[str, Any]]:
         """Record the prior RX snapshot for a motion tick; this is telemetry only."""
 
-        now = time.monotonic() if observed_at_monotonic is None else observed_at_monotonic
+        now = self._clock.monotonic() if observed_at_monotonic is None else observed_at_monotonic
         if not math.isfinite(now):
             raise ValueError("motion tick time must be finite monotonic time")
         node_ids = sorted(set(node_ids))
@@ -310,7 +313,7 @@ class CanOwnerRuntime:
     def feedback_snapshot(self, *, now_monotonic: float | None = None) -> dict[str, Any]:
         """Return JSON-safe receive metrics and the newest timestamped raw sample."""
 
-        now = time.monotonic() if now_monotonic is None else now_monotonic
+        now = self._clock.monotonic() if now_monotonic is None else now_monotonic
         metrics = self.encoder_feedback.metrics()
         axes: dict[str, dict[str, Any]] = {}
         for axis, axis_metrics in metrics.axes.items():
@@ -328,9 +331,8 @@ class CanOwnerRuntime:
             "tx": asdict(self.tx.snapshot()),
         }
 
-    @staticmethod
-    def _sample_snapshot(sample, *, now_monotonic: float | None) -> dict[str, Any]:
-        now = time.monotonic() if now_monotonic is None else now_monotonic
+    def _sample_snapshot(self, sample, *, now_monotonic: float | None) -> dict[str, Any]:
+        now = self._clock.monotonic() if now_monotonic is None else now_monotonic
         return {
             "sequence": sample.sequence,
             "raw_counts_0x35": sample.raw_counts,

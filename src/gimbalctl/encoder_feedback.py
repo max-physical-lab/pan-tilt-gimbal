@@ -618,7 +618,7 @@ class EncoderFeedback:
             return tuple(windows)
 
     def metrics(self) -> FeedbackMetrics:
-        now = time.monotonic()
+        now = self._monotonic()
         with self._condition:
             axis_metrics: dict[int, AxisFeedbackMetrics] = {}
             for axis, state in self._axis_state.items():
