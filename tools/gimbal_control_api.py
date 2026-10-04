@@ -1385,16 +1385,18 @@ class ApiState:
         self, *, cancel: bool, emergency_stop: bool = False
     ) -> dict[str, Any]:
         with self._motor_command_gate:
+            capture_service = self.stationary_encoder_capture
             if emergency_stop:
-                capture_result = self.stationary_encoder_capture.invalidate_for_control_stop()
-            elif cancel:
-                capture_result = self.stationary_encoder_capture.cancel()
-            else:
-                capture_result = self.stationary_encoder_capture.finalize()
-            result = capture_result.as_dict()
-            if result.get("finalization", {}).get("sealed") is True:
+                capture_service.request_cancel_for_control_stop()
+        # Joining polling workers and sealing evidence can block on filesystem
+        # work. Keep the reservation active, but never hold the motor-command
+        # gate while waiting so emergency stop can enter and dispatch promptly.
+        capture_result = capture_service.cancel() if cancel or emergency_stop else capture_service.finalize()
+        result = capture_result.as_dict()
+        if result.get("finalization", {}).get("sealed") is True:
+            with self._motor_command_gate:
                 self._stationary_encoder_capture_reserved = False
-            return result
+        return result
 
     def stationary_capture_experiment_conflict(self) -> dict[str, str] | None:
         """Reject experiment starts that would move a polling-only capture's axes."""

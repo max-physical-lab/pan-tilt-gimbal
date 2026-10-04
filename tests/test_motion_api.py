@@ -151,6 +151,47 @@ def test_stationary_encoder_capture_reserves_commands_and_emergency_stop_invalid
     assert calls[-1] == ("finalize", {"cancel": True, "emergency_stop": False})
 
 
+def test_emergency_stop_passes_while_capture_archive_finalization_is_blocked() -> None:
+    api = bare_api()
+    api._stationary_encoder_capture_reserved = True
+    archive_started = threading.Event()
+    archive_release = threading.Event()
+    calls = []
+
+    class CaptureService:
+        def request_cancel_for_control_stop(self):
+            calls.append("cancel_requested")
+            return SimpleNamespace(state="finalizing")
+
+        def cancel(self):
+            archive_started.set()
+            assert archive_release.wait(timeout=2)
+            return SimpleNamespace(as_dict=lambda: {
+                "state": "cancelled",
+                "finalization": {"sealed": True, "complete": False},
+            })
+
+    api.stationary_encoder_capture = CaptureService()
+    api._invalidate_stationary_capture_for_emergency_stop()
+    assert archive_started.wait(timeout=1)
+
+    status, stopped = api.dispatch_motor_command(
+        "/api/motor/stop", 1,
+        lambda: calls.append("motor_stop") or {"status": "stopped"},
+    )
+
+    assert status == HTTPStatus.OK
+    assert stopped["status"] == "stopped"
+    assert calls == ["cancel_requested", "cancel_requested", "motor_stop"]
+    assert not archive_release.is_set()
+    archive_release.set()
+    finalizer = api._stationary_capture_finalize_thread
+    assert finalizer is not None
+    finalizer.join(timeout=1)
+    assert not finalizer.is_alive()
+    assert api._stationary_encoder_capture_reserved is False
+
+
 def test_emergency_stop_continues_when_capture_invalidation_raises() -> None:
     api = bare_api()
     api._stationary_encoder_capture_reserved = True
