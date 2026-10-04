@@ -292,6 +292,26 @@ class Phase1StudyEvidenceSession:
             raise RuntimeError("Phase 1 evidence archive has not started")
         return archive.append_sample(name, monotonic_ns=monotonic_ns, data=data)
 
+    def append_sample_with_backpressure(
+        self,
+        name: str,
+        *,
+        monotonic_ns: int,
+        data: dict[str, object],
+        deadline_monotonic: float,
+    ) -> int:
+        """Append a finite evidence batch row with bounded producer backpressure."""
+        with self._lock:
+            archive = self._archive
+        if archive is None:
+            raise RuntimeError("Phase 1 evidence archive has not started")
+        return archive.append_sample_with_backpressure(
+            name,
+            monotonic_ns=monotonic_ns,
+            data=data,
+            deadline_monotonic=deadline_monotonic,
+        )
+
     def snapshot(self) -> Phase1StudyEvidenceSnapshot:
         with self._lock:
             capture_session = self._capture_session

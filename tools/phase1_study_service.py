@@ -117,20 +117,37 @@ class Phase1StudyService:
         return {"status": "ok", "session": _snapshot_dict(session.cancel())}
 
     def recover_cleanup(self, session_id: str) -> dict[str, object]:
-        """Retry safe stop/reference/torque cleanup after a retained terminal lease."""
+        """Retry safe hardware cleanup and any pending archive finalization."""
         with self._lock:
             session = self._session
             if session is None or session.session_id != session_id:
                 raise RuntimeError("session_id does not match the retained Phase 1 study")
             if session.status().worker_running:
                 raise RuntimeError("wait for the active study worker before cleanup recovery")
-            if self._binding is None:
-                return {"status": "ok", "cleanup_recovered": True, "lease_retained": False}
-        recovered = self._cleanup_session(session_id)
-        with self._lock:
+            needs_cleanup = self._binding is not None
+            # Keep session admission serialized until hardware cleanup and
+            # archive retry are both resolved. Otherwise a replacement study
+            # could overwrite the retained application while it is sealing.
+            recovered = self._cleanup_session(session_id) if needs_cleanup else True
+            archive_sealed: bool | None = None
+            if recovered:
+                snapshot = session.status()
+                if snapshot.state.value == "finalization_pending":
+                    snapshot = session.retry_finalization()
+                if snapshot.state.value == "finalization_pending":
+                    archive_sealed = False
+                elif snapshot.finalization is not None:
+                    archive_sealed = snapshot.finalization.sealed
+                else:
+                    archive_sealed = snapshot.state.value in {"completed", "cancelled", "failed"}
             retained = self._binding is not None
-        return {"status": "ok" if recovered else "incomplete", "cleanup_recovered": recovered,
-                "lease_retained": retained}
+            complete = recovered and archive_sealed is not False
+            return {
+                "status": "ok" if complete else "incomplete",
+                "cleanup_recovered": recovered,
+                "archive_sealed": archive_sealed,
+                "lease_retained": retained,
+            }
 
     def snapshot(self) -> dict[str, object]:
         with self._lock:
@@ -139,7 +156,10 @@ class Phase1StudyService:
         experiment = None if session is None else _snapshot_dict(session.status())
         if experiment is not None:
             experiment["owner_lease_retained"] = lease_retained
-            experiment["cleanup_recovery_available"] = lease_retained and not experiment["worker_running"]
+            experiment["cleanup_recovery_available"] = (
+                not experiment["worker_running"]
+                and (lease_retained or experiment["state"] == "finalization_pending")
+            )
         return {"status": "ok", "experiment": experiment}
 
     def owner_close_blocked(self) -> bool:

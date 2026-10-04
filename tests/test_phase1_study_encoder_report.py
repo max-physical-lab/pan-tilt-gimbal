@@ -367,7 +367,7 @@ def test_incomplete_sample_and_malformed_jsonl_are_counted_without_inventing_seq
     report = build_report(directory)
     axis = report["axes"]["1"]
 
-    assert report["integrity"]["status"] == "verified"
+    assert report["integrity"]["status"] == "partial"
     assert report["input"]["malformed_sample_rows"] == 1
     assert report["input"]["invalid_sample_rows"] == 1
     assert report["input"]["incomplete_sample_rows"] == 1

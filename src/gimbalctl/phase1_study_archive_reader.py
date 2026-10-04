@@ -118,11 +118,16 @@ def read_phase1_archive(
         expected_state=expected_state,
     )
     verification_issues = [*verification.integrity_failures, *verification.completeness_issues]
+    malformed_files = sorted(name for name, count in malformed_counts.items() if count)
+    if malformed_files:
+        verification_issues.append(
+            "archive contains malformed JSONL records in " + ", ".join(malformed_files)
+        )
     if manifest is None:
         status = "unsealed"
     elif verification.integrity_failures:
         status = "failed"
-    elif verification.completeness_issues or manifest.get("state") == "partial":
+    elif verification.completeness_issues or malformed_files or manifest.get("state") == "partial":
         status = "partial"
     elif manifest.get("state") == "complete":
         status = "verified"

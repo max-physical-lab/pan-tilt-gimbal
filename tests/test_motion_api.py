@@ -587,6 +587,52 @@ def test_stationary_capture_owner_reaper_does_not_drop_bus_before_shutdown_worke
     assert api._can_owner_close_attempted is False
 
 
+def test_can_recycle_is_fenced_with_admission_and_deferred_during_workflow() -> None:
+    api = object.__new__(ApiState)
+    events = []
+    drops = []
+    api._motor_command_gate = threading.RLock()
+    api._experiment_lock = threading.RLock()
+    api._experiment_session_id = None
+    api._experiment_motion_mode = None
+    api._transport_lock = threading.Lock()
+    api._can_failure_streak = control_api_module.CAN_RECOVERY_FAILURES
+    api._can_transport_state = "degraded"
+    api.io_lock = threading.Lock()
+    api._record_event = lambda name, **kwargs: events.append((name, kwargs))
+    api._drop_bus = lambda: drops.append("drop")
+    payload = {
+        "motor_power": {"enabled": True},
+        "axes": [
+            {"online": False, "collision": False},
+            {"online": False, "collision": False},
+        ],
+    }
+
+    with api._motor_command_gate:
+        worker = threading.Thread(target=lambda: ApiState._recycle_bus_if_needed(api, payload))
+        worker.start()
+        # Admission publishes its lease under this same gate. Recovery must
+        # observe that lease after admission and defer owner replacement.
+        with api._experiment_lock:
+            api._experiment_session_id = "phase1-test-session"
+            api._experiment_motion_mode = "phase1_study"
+    worker.join(timeout=1)
+
+    assert not worker.is_alive()
+    assert drops == []
+    assert events[-1][0] == "can_bus_recycle_deferred"
+    assert api._can_failure_streak == control_api_module.CAN_RECOVERY_FAILURES
+
+    with api._motor_command_gate, api._experiment_lock:
+        api._experiment_session_id = None
+        api._experiment_motion_mode = None
+    ApiState._recycle_bus_if_needed(api, payload)
+
+    assert drops == ["drop"]
+    assert api._can_failure_streak == 0
+
+
 def test_stationary_capture_owner_reaper_does_not_retry_non_ack_close_errors() -> None:
     api = object.__new__(ApiState)
     events = []

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from datetime import datetime, timezone
+import math
 import threading
 import time
 from gimbalctl.phase1_study_coordinator_contracts import (
@@ -19,6 +20,7 @@ from gimbalctl.phase1_study_motion_acceptance import MotionAcceptanceEvidence, M
 from gimbalctl.phase1_study_path import CapturedEncoderReference
 from motion_trace_capture import MotionTraceCapture
 from gimbalctl.phase1_study_control import Phase1StudyControlPort
+from gimbalctl.pointing_geometry import PanTiltPointing, pan_tilt_coordinate_path_length_radians
 
 
 class Phase1RateTrialOperation:
@@ -129,7 +131,8 @@ class Phase1RateTrialOperation:
         current_path = self._wait_for_path()
         path_id = str(current_path["path_id"])
         self._path_id = path_id
-        deadline = time.monotonic() + max(30.0, self.request.t_ref_seconds * 4.0)
+        route_duration = _estimated_route_duration_seconds(self.request)
+        deadline = time.monotonic() + _motion_deadline_seconds(route_duration)
         settled = False
         while time.monotonic() < deadline:
             self._check_owner()
@@ -221,7 +224,7 @@ class Phase1RateTrialOperation:
     def _successful_writes_per_segment(self, rings: Mapping[int, MotionTraceCapture],
                                        path_id: str) -> tuple[int, ...]:
         segment_count = 2 * len(self.request.path.waypoints)
-        counts = [0] * segment_count
+        counts_by_axis = {axis: [0] * segment_count for axis in (1, 2)}
         for axis in (1, 2):
             for row in rings[axis].f5_rows:
                 if row.get("path_id") != path_id or row.get("hold") is True:
@@ -233,8 +236,14 @@ class Phase1RateTrialOperation:
                         or not 0 <= index < segment_count):
                     raise RuntimeError("F5 trace lacks valid planner segment attribution")
                 if row.get("write_status") == "success":
-                    counts[index] += 1
-        return tuple(counts)
+                    counts_by_axis[axis][index] += 1
+        # A planner segment is adequately sampled only when both axes have
+        # that many successful receipts. Never add independent axis writes as
+        # if they were distinct moments on the shared path timeline.
+        return tuple(
+            min(counts_by_axis[1][index], counts_by_axis[2][index])
+            for index in range(segment_count)
+        )
 
     def _build_axis_policy(self, axis: int, capture: MotionTraceCapture,
                            start_sequences: Mapping[int, int], reference_generation: int,
@@ -379,6 +388,31 @@ class Phase1RateTrialOperation:
 
 class _Cancelled(RuntimeError):
     pass
+
+
+def _estimated_route_duration_seconds(request: RateTrialRequest) -> float:
+    points = request.path.round_trip_waypoints
+    length = math.fsum(
+        pan_tilt_coordinate_path_length_radians((
+            PanTiltPointing(left.pan_degrees, left.tilt_degrees),
+            PanTiltPointing(right.pan_degrees, right.tilt_degrees),
+        ))
+        for left, right in zip(points, points[1:])
+    )
+    if length <= 0:
+        raise ValueError("rate trial route must have positive spherical length")
+    # T_ref is the time for pi radians. The runtime schedules this route using
+    # that same spherical path scale; using T_ref alone grossly overstates
+    # short-route deadlines.
+    estimate = request.t_ref_seconds * length / math.pi
+    if estimate <= 0 or not math.isfinite(estimate):
+        raise ValueError("rate trial route duration is not finite and positive")
+    return estimate
+
+
+def _motion_deadline_seconds(estimated_route_duration: float) -> float:
+    """Bound motion wait to 2x the plan plus 2s, with 5s/120s limits."""
+    return min(120.0, max(5.0, estimated_route_duration * 2.0 + 2.0))
 
 
 def _post_motion_endpoint_cycles(cycles, last_moving_f5_time: float):

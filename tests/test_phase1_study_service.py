@@ -199,13 +199,47 @@ def test_terminal_retained_lease_exposes_safe_cleanup_recovery(monkeypatch, tmp_
     app.snapshot = _snapshot(session_id, running=False)
 
     failed = service.recover_cleanup(session_id)
-    assert failed == {"status": "incomplete", "cleanup_recovered": False, "lease_retained": True}
+    assert failed == {"status": "incomplete", "cleanup_recovered": False,
+                      "archive_sealed": None, "lease_retained": True}
     assert service.snapshot()["experiment"]["cleanup_recovery_available"] is True
     assert service.owner_close_blocked() is True
 
     recovered = service.recover_cleanup(session_id)
-    assert recovered == {"status": "ok", "cleanup_recovered": True, "lease_retained": False}
+    assert recovered == {"status": "ok", "cleanup_recovered": True,
+                         "archive_sealed": True, "lease_retained": False}
     assert service.owner_close_blocked() is False
+
+
+def test_recover_cleanup_retries_real_application_archive_sealing(monkeypatch, tmp_path: Path) -> None:
+    from phase1_study_application_helpers import EmptyFeedback, FakeRatePort
+    from gimbalctl.phase1_study_application import Phase1StudyApplication
+
+    control = _Control()
+    control.disable_failures_remaining = 1
+    feedback = EmptyFeedback()
+    control.encoder_feedback_source = lambda _owner: feedback
+    monkeypatch.setattr(phase1_study_service, "Phase1RateTrialPort",
+                        lambda *_args: FakeRatePort())
+    service = phase1_study_service.Phase1StudyService(control, archive_root=tmp_path)
+
+    result = service.start(_path())
+    session_id = result["session"]["session_id"]
+    app = service._session
+    assert isinstance(app, Phase1StudyApplication)
+    terminal = app.wait(timeout_seconds=10)
+    assert terminal.state is Phase1StudySessionState.FINALIZATION_PENDING
+    assert terminal.finalization is None
+    assert service.snapshot()["experiment"]["cleanup_recovery_available"] is True
+
+    recovered = service.recover_cleanup(session_id)
+
+    assert recovered == {"status": "ok", "cleanup_recovered": True,
+                         "archive_sealed": True, "lease_retained": False}
+    sealed = app.status()
+    assert sealed.state is Phase1StudySessionState.COMPLETED
+    assert sealed.finalization is not None and sealed.finalization.sealed
+    assert sealed.finalization.manifest["state"] == "complete"
+    assert (sealed.archive_directory / "manifest.json").is_file()
 
 
 def test_service_abandons_reservation_when_owner_preflight_fails(monkeypatch, tmp_path: Path) -> None:

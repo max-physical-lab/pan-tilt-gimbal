@@ -27,6 +27,9 @@ from .phase1_study_search_policy import SampleResolutionDecision
 from .phase1_study_path import CapturedEncoderReference, Phase1StudyPath
 
 
+RAW_TRIAL_ARCHIVE_BACKPRESSURE_SECONDS = 30.0
+
+
 class Phase1StudySessionRecorder:
     """Translate typed workflow results into stable JSONL event schemas."""
 
@@ -123,7 +126,8 @@ class Phase1StudySessionRecorder:
     def _raw_rate_trial_evidence(
         self, request: RateTrialRequest, raw_trace_evidence_by_axis: Mapping[str, object]
     ) -> None:
-        """Persist replayable raw command and feedback rows as bounded JSONL records."""
+        """Persist a bounded raw trial batch with writer backpressure."""
+        archive_deadline = time.monotonic() + RAW_TRIAL_ARCHIVE_BACKPRESSURE_SECONDS
         for axis, evidence in raw_trace_evidence_by_axis.items():
             if not isinstance(evidence, Mapping):
                 raise ValueError("raw rate-trial evidence must be an object per axis")
@@ -135,9 +139,10 @@ class Phase1StudySessionRecorder:
                     if not isinstance(row, Mapping):
                         raise ValueError(f"raw rate-trial {family} row must be an object")
                     timestamp = _raw_row_monotonic_ns(family, row)
-                    self._evidence.append_sample(
+                    self._evidence.append_sample_with_backpressure(
                         "phase1_rate_trial_raw",
                         monotonic_ns=timestamp,
+                        deadline_monotonic=archive_deadline,
                         data={
                             "schema": "phase1.rate_trial_raw.v1",
                             "target_rate_hz": request.target_rate_hz,
@@ -199,21 +204,29 @@ class Phase1StudySessionRecorder:
 
 
 def _raw_row_monotonic_ns(family: str, row: Mapping[str, object]) -> int:
-    if family == "feedback_cycles":
-        for key in ("encoder_received_monotonic_ns", "cycle_started_monotonic_ns"):
-            value = row.get(key)
-            if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
-                return value
-    else:
-        for key in (
-            "write_completed_monotonic_seconds",
-            "attempt_completed_monotonic_seconds",
-            "received_at_monotonic_seconds",
-            "sampled_at_monotonic_seconds",
-        ):
-            value = row.get(key)
-            if isinstance(value, (int, float)) and not isinstance(value, bool) and value >= 0:
-                return int(value * 1_000_000_000)
+    nanosecond_keys = (
+        ("encoder_received_monotonic_ns", "cycle_started_monotonic_ns")
+        if family == "feedback_cycles"
+        else (
+            "received_monotonic_ns",
+            "encoder_received_monotonic_ns",
+            "speed_received_monotonic_ns",
+        )
+    )
+    for key in nanosecond_keys:
+        value = row.get(key)
+        if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+            return value
+    for key in (
+        "write_completed_monotonic_seconds",
+        "attempt_completed_monotonic_seconds",
+        "received_at_monotonic_seconds",
+        "sampled_at_monotonic_seconds",
+        "monotonic",
+    ):
+        value = row.get(key)
+        if isinstance(value, (int, float)) and not isinstance(value, bool) and value >= 0:
+            return int(value * 1_000_000_000)
     raise ValueError(f"raw {family} row has no monotonic timestamp")
 
 

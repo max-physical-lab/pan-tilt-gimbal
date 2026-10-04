@@ -103,6 +103,7 @@ class Phase1StudyArchive:
         self._anchor = anchor
         self._queue: queue.Queue[tuple[str, int, bytes] | object] = queue.Queue(maxsize=queue_capacity)
         self._lock = threading.Lock()
+        self._append_lock = threading.Lock()
         self._next_sequence = 1
         self._maximum_monotonic_ns = anchor.monotonic_ns
         self._written = 0
@@ -227,41 +228,87 @@ class Phase1StudyArchive:
 
         return self._append("sample", name, monotonic_ns, data)
 
-    def _append(self, kind: str, name: str, monotonic_ns: int, data: dict[str, object]) -> int:
-        with self._lock:
-            if not self._accepting:
-                raise RuntimeError("archive is already finalizing or finalized")
-            if self._writer_error is not None:
-                self._writer_failure_rejected += 1
-                self._writer_failure_by_kind[kind] += 1
-                raise ArchiveWriteError("archive writer has failed") from self._writer_error
-            if not isinstance(name, str) or not name.strip():
-                raise ValueError("record name must be a non-empty string")
-            if type(monotonic_ns) is not int or monotonic_ns < 0:
-                raise ValueError("record monotonic_ns must be a non-negative integer")
-            if not isinstance(data, dict):
-                raise ValueError("record data must be an object")
-            timestamp = self._anchor.utc_at(monotonic_ns)
-            sequence = self._next_sequence
-            record = {
-                "sequence": sequence,
-                "kind": kind,
-                "name": name,
-                "monotonic_ns": monotonic_ns,
-                "timestamp_utc": timestamp,
-                "data": data,
-            }
-            line = (json.dumps(record, sort_keys=True, separators=(",", ":"), allow_nan=False) + "\n").encode("utf-8")
-            if len(line) > _MAX_RECORD_BYTES:
-                raise ValueError(f"record exceeds {_MAX_RECORD_BYTES} bytes")
+    def append_sample_with_backpressure(
+        self,
+        name: str,
+        *,
+        monotonic_ns: int,
+        data: dict[str, object],
+        deadline_monotonic: float,
+    ) -> int:
+        """Wait for bounded writer capacity until one batch-wide deadline.
+
+        This is for finite raw-trial batches. It preserves the fixed queue
+        bound and applies producer backpressure; expiry is accounted as data
+        loss so finalization cannot incorrectly seal the archive as complete.
+        """
+        if not math.isfinite(deadline_monotonic):
+            raise ValueError("archive append deadline must be finite")
+        return self._append(
+            "sample", name, monotonic_ns, data,
+            deadline_monotonic=deadline_monotonic,
+        )
+
+    def _append(
+        self,
+        kind: str,
+        name: str,
+        monotonic_ns: int,
+        data: dict[str, object],
+        *,
+        deadline_monotonic: float | None = None,
+    ) -> int:
+        # Serialize producers while allowing the disk worker to acquire the
+        # state lock as it drains the bounded queue. Holding _lock while
+        # waiting for queue capacity would deadlock the worker at saturation.
+        with self._append_lock:
+            with self._lock:
+                if not self._accepting:
+                    raise RuntimeError("archive is already finalizing or finalized")
+                if self._writer_error is not None:
+                    self._writer_failure_rejected += 1
+                    self._writer_failure_by_kind[kind] += 1
+                    raise ArchiveWriteError("archive writer has failed") from self._writer_error
+                if not isinstance(name, str) or not name.strip():
+                    raise ValueError("record name must be a non-empty string")
+                if type(monotonic_ns) is not int or monotonic_ns < 0:
+                    raise ValueError("record monotonic_ns must be a non-negative integer")
+                if not isinstance(data, dict):
+                    raise ValueError("record data must be an object")
+                timestamp = self._anchor.utc_at(monotonic_ns)
+                sequence = self._next_sequence
+                record = {
+                    "sequence": sequence,
+                    "kind": kind,
+                    "name": name,
+                    "monotonic_ns": monotonic_ns,
+                    "timestamp_utc": timestamp,
+                    "data": data,
+                }
+                line = (json.dumps(record, sort_keys=True, separators=(",", ":"), allow_nan=False) + "\n").encode("utf-8")
+                if len(line) > _MAX_RECORD_BYTES:
+                    raise ValueError(f"record exceeds {_MAX_RECORD_BYTES} bytes")
             try:
-                self._queue.put_nowait((kind, sequence, line))
+                if deadline_monotonic is None:
+                    self._queue.put_nowait((kind, sequence, line))
+                else:
+                    remaining = deadline_monotonic - time.monotonic()
+                    if remaining <= 0:
+                        raise queue.Full
+                    self._queue.put((kind, sequence, line), timeout=remaining)
             except queue.Full as exc:
-                self._queue_overflow_rejected += 1
-                self._queue_overflow_by_kind[kind] += 1
-                raise ArchiveQueueFull("archive writer queue is full") from exc
-            self._next_sequence += 1
-            self._maximum_monotonic_ns = max(self._maximum_monotonic_ns, monotonic_ns)
+                with self._lock:
+                    self._queue_overflow_rejected += 1
+                    self._queue_overflow_by_kind[kind] += 1
+                message = (
+                    "archive writer queue did not accept the record before the backpressure deadline"
+                    if deadline_monotonic is not None
+                    else "archive writer queue is full"
+                )
+                raise ArchiveQueueFull(message) from exc
+            with self._lock:
+                self._next_sequence += 1
+                self._maximum_monotonic_ns = max(self._maximum_monotonic_ns, monotonic_ns)
             return sequence
 
     def finalize(
@@ -299,7 +346,8 @@ class Phase1StudyArchive:
             raise ValueError("timeout_seconds must be positive and finite")
 
         with self._finalize_lock:
-            return self._finalize_with_deadline(state, reason, metadata, float(timeout_seconds))
+            with self._append_lock:
+                return self._finalize_with_deadline(state, reason, metadata, float(timeout_seconds))
 
     def _finalize_with_deadline(
         self,

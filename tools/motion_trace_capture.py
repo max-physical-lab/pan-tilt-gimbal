@@ -9,6 +9,9 @@ from gimbalctl.motion_feedback_cycle import MotionFeedbackCycle, MotionReadbackC
 from gimbalctl.monolithic_can_owner_control import MonolithicCanOwnerControlPort
 
 
+MAX_CAPTURE_ROWS_PER_STREAM = 100_000
+
+
 @dataclass(frozen=True, slots=True)
 class MotionTraceCursors:
     f5_sequence: int
@@ -39,6 +42,7 @@ class MotionTraceCapture:
         self.speed_trace_rows: list[Mapping[str, Any]] = []
         self.cycles: list[MotionFeedbackCycle] = []
         self.gap: str | None = None
+        self.max_rows_per_stream = MAX_CAPTURE_ROWS_PER_STREAM
 
     def start(self, start_sequences: Mapping[int, int]) -> MotionTraceCursors:
         rows = self.control.encoder_samples_since_sequences(self.owner_instance_id, start_sequences)
@@ -118,6 +122,18 @@ class MotionTraceCapture:
                 or sequences != list(range(sequences[0], sequences[0] + len(sequences)))
             ):
                 gaps.append(f"{label} motion evidence sequence has a gap")
+        additions = (
+            ("F5", self.f5_rows, f5["samples"]),
+            ("encoder", self.encoder_trace_rows, encoder["samples"]),
+            ("speed", self.speed_trace_rows, speed["samples"]),
+            ("paired feedback", self.cycles, cycles["cycles"]),
+        )
+        for label, current, incoming in additions:
+            if len(current) + len(incoming) > self.max_rows_per_stream:
+                raise RuntimeError(
+                    f"{label} motion capture exceeded the bounded "
+                    f"{self.max_rows_per_stream}-row per-stream limit"
+                )
         self.f5_rows.extend(f5["samples"])
         self.encoder_trace_rows.extend(encoder["samples"])
         self.speed_trace_rows.extend(speed["samples"])

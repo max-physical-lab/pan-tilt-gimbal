@@ -98,6 +98,86 @@ def test_queue_saturation_is_fail_closed_and_allows_safety_stop_event(
         release.set()
 
 
+def test_backpressured_raw_batch_survives_high_rate_queue_pressure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import time
+
+    original_write = archive_module._write_data_line
+
+    def paced_write(fd: int, data: bytes) -> None:
+        time.sleep(0.0001)
+        original_write(fd, data)
+
+    monkeypatch.setattr(archive_module, "_write_data_line", paced_write)
+    archive = Phase1StudyArchive.create(
+        tmp_path, session_id="raw-backpressure", anchor=_anchor(), queue_capacity=8
+    )
+    deadline = time.monotonic() + 10.0
+    row_count = 2_000
+    for index in range(row_count):
+        archive.append_sample_with_backpressure(
+            "phase1_rate_trial_raw",
+            monotonic_ns=10_000_000_001 + index,
+            data={"row": index},
+            deadline_monotonic=deadline,
+        )
+
+    manifest = archive.finalize(timeout_seconds=10.0)
+
+    assert manifest["state"] == "complete"
+    assert manifest["records"]["accepted"] == row_count
+    assert manifest["records"]["written"] == row_count
+    assert manifest["data_loss_detected"] is False
+    rows = _read_jsonl(archive.directory / "samples.jsonl")
+    assert [row["data"]["row"] for row in rows] == list(range(row_count))
+
+
+def test_backpressure_deadline_preserves_partial_rows_and_marks_loss(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import time
+
+    started = threading.Event()
+    release = threading.Event()
+    original_write = archive_module._write_data_line
+
+    def blocked_write(fd: int, data: bytes) -> None:
+        started.set()
+        if not release.wait(timeout=5):
+            raise TimeoutError("test writer was not released")
+        original_write(fd, data)
+
+    monkeypatch.setattr(archive_module, "_write_data_line", blocked_write)
+    archive = Phase1StudyArchive.create(
+        tmp_path, session_id="raw-backpressure-timeout", anchor=_anchor(), queue_capacity=1
+    )
+    try:
+        archive.append_sample_with_backpressure(
+            "raw", monotonic_ns=10_000_000_001, data={"row": 1},
+            deadline_monotonic=time.monotonic() + 2,
+        )
+        assert started.wait(timeout=2)
+        archive.append_sample_with_backpressure(
+            "raw", monotonic_ns=10_000_000_002, data={"row": 2},
+            deadline_monotonic=time.monotonic() + 2,
+        )
+        with pytest.raises(ArchiveQueueFull, match="backpressure deadline"):
+            archive.append_sample_with_backpressure(
+                "raw", monotonic_ns=10_000_000_003, data={"row": 3},
+                deadline_monotonic=time.monotonic() + 0.01,
+            )
+        release.set()
+        manifest = archive.finalize(timeout_seconds=2)
+        assert manifest["state"] == "partial"
+        assert manifest["data_loss_detected"] is True
+        assert manifest["records"]["accepted"] == 2
+        assert manifest["records"]["written"] == 2
+        assert [row["data"]["row"] for row in _read_jsonl(archive.directory / "samples.jsonl")] == [1, 2]
+    finally:
+        release.set()
+
+
 def test_writer_error_is_synchronous_and_leaves_partial_manifest(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
