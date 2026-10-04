@@ -17,6 +17,7 @@ from gimbalctl.phase1_study_motion_acceptance import (
 from gimbalctl.phase1_study_rate_qualification import RateQualificationEvidence, assess_rate_qualification
 from gimbalctl.phase1_study_rate_workflow import Phase1RateQualificationWorkflow
 from gimbalctl.phase1_study_coordinator_contracts import RateLevelVerdict, StudyOutcome
+from phase1_study_contract_helpers import captured_reference, study_path
 
 
 class FakeRatePort:
@@ -40,6 +41,7 @@ def passing_trial(rate: int) -> RateTrialCompleted:
         ),
         passing_motion(),
         (6, 6),
+        captured_reference(),
     )
 
 
@@ -60,15 +62,17 @@ def passing_motion() -> MotionAcceptanceEvidence:
 
 
 def make_plan(minimum: float = 5.0) -> Phase1StudyPlan:
-    return Phase1StudyPlan(minimum, 3.141592653589793, (0.5, 0.5))
+    return Phase1StudyPlan(minimum, 3.141592653589793, (0.5, 0.5), study_path())
 
 
 def test_rate_workflow_runs_three_round_trips_in_fixed_rate_order() -> None:
     port = FakeRatePort()
-    result = Phase1RateQualificationWorkflow(plan=make_plan(), port=port).run()
+    study_plan = make_plan()
+    result = Phase1RateQualificationWorkflow(plan=study_plan, port=port).run()
 
     assert [call.target_rate_hz for call in port.calls] == ([100] * 3 + [200] * 3 + [500] * 3)
     assert [call.trial_number for call in port.calls] == [1, 2, 3] * 3
+    assert all(call.path is study_plan.path for call in port.calls)
     assert [level.verdict for level in result.rate_levels] == [
         RateLevelVerdict.QUALIFIED,
         RateLevelVerdict.QUALIFIED,
@@ -88,6 +92,7 @@ def test_rate_workflow_does_not_average_away_one_timing_failure() -> None:
             (AxisRateEvidence(MotionAxis.PAN, weak), completed.axis_evidence[1]),
             completed.motion_evidence,
             completed.successful_writes_per_segment,
+            completed.captured_reference,
         )
 
     port = FakeRatePort(behavior)
@@ -107,6 +112,7 @@ def test_encoder_feedback_shortfall_stops_before_next_rate() -> None:
             (AxisRateEvidence(MotionAxis.PAN, incomplete), completed.axis_evidence[1]),
             completed.motion_evidence,
             completed.successful_writes_per_segment,
+            completed.captured_reference,
         )
 
     port = FakeRatePort(behavior)
@@ -130,6 +136,7 @@ def test_f5_operational_failure_precedes_mixed_encoder_feedback_gap() -> None:
             completed.axis_evidence,
             mixed_motion,
             completed.successful_writes_per_segment,
+            completed.captured_reference,
         )
 
     port = FakeRatePort(behavior)
@@ -156,6 +163,7 @@ def test_f5_operational_failure_precedes_rate_evidence_feedback_gap() -> None:
             ),
             MotionAcceptanceEvidence(True, 1, completed.motion_evidence.axes),
             completed.successful_writes_per_segment,
+            completed.captured_reference,
         )
 
     port = FakeRatePort(behavior)
@@ -191,6 +199,7 @@ def test_missing_motion_endpoint_feedback_is_a_terminal_feedback_gap() -> None:
             completed.axis_evidence,
             motion,
             completed.successful_writes_per_segment,
+            completed.captured_reference,
         )
 
     port = FakeRatePort(behavior)
@@ -226,6 +235,7 @@ def test_missing_timing_metrics_are_not_relabelled_as_motion_failure() -> None:
             (AxisRateEvidence(MotionAxis.PAN, incomplete), good.axis_evidence[1]),
             good.motion_evidence,
             good.successful_writes_per_segment,
+            good.captured_reference,
         )
 
     port = FakeRatePort(behavior)

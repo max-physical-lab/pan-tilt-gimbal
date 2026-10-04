@@ -35,6 +35,7 @@ from gimbalctl.phase1_study_rate_qualification import (
 )
 from gimbalctl.phase1_study_search_policy import assess_sample_resolution
 from gimbalctl.phase1_study_tref_search import Phase1TRefSearchWorkflow
+from phase1_study_contract_helpers import captured_reference, study_path
 
 
 class FakeCandidatePort:
@@ -50,7 +51,7 @@ class FakeCandidatePort:
 
 
 def plan(minimum: float = 5.0) -> Phase1StudyPlan:
-    return Phase1StudyPlan(minimum, 3.141592653589793, (0.5, 0.5))
+    return Phase1StudyPlan(minimum, 3.141592653589793, (0.5, 0.5), study_path())
 
 
 def passing_motion() -> MotionAcceptanceEvidence:
@@ -66,7 +67,9 @@ def passing_motion() -> MotionAcceptanceEvidence:
 
 
 def passing_candidate() -> MotionCandidateCompleted:
-    return MotionCandidateCompleted(passing_motion(), (6, 6), passing_axis_rate_evidence())
+    return MotionCandidateCompleted(
+        passing_motion(), (6, 6), captured_reference(), passing_axis_rate_evidence()
+    )
 
 
 def passing_axis_rate_evidence(rate: int = 500) -> tuple[AxisRateEvidence, ...]:
@@ -85,6 +88,7 @@ def tracking_failure(*, feedback_gap: bool = False) -> MotionCandidateCompleted:
     return MotionCandidateCompleted(
         MotionAcceptanceEvidence(True, 0, (pan, pass_motion.axes[1])),
         (6, 6),
+        captured_reference(),
         passing_axis_rate_evidence(),
     )
 
@@ -129,12 +133,14 @@ def make_workflow(port: FakeCandidatePort, *, minimum: float = 5.0):
 
 def test_tref_search_obeys_geometric_candidate_order_and_candidate_limit() -> None:
     port = FakeCandidatePort()
-    result = make_workflow(port).run()
+    workflow = make_workflow(port)
+    result = workflow.run()
 
     assert [call.t_ref_seconds for call in port.calls[:9]] == pytest.approx(
         [10.0 * 0.8**power for power in range(1, 10)]
     )
     assert [call.purpose for call in port.calls[-3:]] == [CandidatePurpose.REPRODUCIBILITY] * 3
+    assert all(call.path is workflow.plan.path for call in port.calls)
     assert result.outcome is StudyOutcome.CANDIDATE_LIMIT_REACHED
     assert result.best_reproducible_t_ref_seconds == 10.0 * 0.8**9
 
@@ -266,6 +272,7 @@ def test_incomplete_motion_data_stops_without_becoming_a_quality_failure() -> No
         return MotionCandidateCompleted(
             MotionAcceptanceEvidence(None, None, passing_motion().axes),
             (6, 6),
+            captured_reference(),
             passing_axis_rate_evidence(),
         )
 
@@ -319,7 +326,7 @@ def test_f5_operational_failure_cannot_open_a_tref_bracket() -> None:
     )
 
     def behavior(request: MotionCandidateRequest):
-        return MotionCandidateCompleted(mixed_failure, (6, 6), passing_axis_rate_evidence())
+        return MotionCandidateCompleted(mixed_failure, (6, 6), captured_reference(), passing_axis_rate_evidence())
 
     port = FakeCandidatePort(behavior)
     result = make_workflow(port).run()
@@ -335,6 +342,7 @@ def test_global_f5_failure_precedes_missing_axis_endpoint_evidence() -> None:
         lambda _: MotionCandidateCompleted(
             pan_only_with_write_error,
             (6, 6),
+            captured_reference(),
             passing_axis_rate_evidence(),
         )
     )
@@ -351,7 +359,11 @@ def test_global_f5_failure_precedes_missing_axis_endpoint_evidence() -> None:
 
 
 def test_observed_short_write_counts_stop_search_without_a_motion_claim() -> None:
-    port = FakeCandidatePort(lambda _: MotionCandidateCompleted(passing_motion(), (4, 6), passing_axis_rate_evidence()))
+    port = FakeCandidatePort(
+        lambda _: MotionCandidateCompleted(
+            passing_motion(), (4, 6), captured_reference(), passing_axis_rate_evidence()
+        )
+    )
     result = make_workflow(port).run()
 
     assert len(port.calls) == 1
@@ -387,6 +399,7 @@ def test_candidate_cannot_pass_or_open_motion_bracket_when_f5_cadence_fails(fiel
         lambda _: MotionCandidateCompleted(
             passing_motion(),
             (6, 6),
+            captured_reference(),
             (AxisRateEvidence(MotionAxis.PAN, weaker), passing[1]),
         )
     )
@@ -401,7 +414,9 @@ def test_candidate_cannot_pass_or_open_motion_bracket_when_f5_cadence_fails(fiel
 
 
 def test_candidate_missing_cadence_is_insufficient_data_not_a_pass() -> None:
-    port = FakeCandidatePort(lambda _: MotionCandidateCompleted(passing_motion(), (6, 6)))
+    port = FakeCandidatePort(
+        lambda _: MotionCandidateCompleted(passing_motion(), (6, 6), captured_reference())
+    )
 
     result = make_workflow(port).run()
 
@@ -417,7 +432,7 @@ def test_reproducibility_requires_candidate_f5_cadence_to_remain_qualified() -> 
     def behavior(request: MotionCandidateRequest):
         if request.purpose is CandidatePurpose.REPRODUCIBILITY:
             return MotionCandidateCompleted(
-                passing_motion(), (6, 6), (AxisRateEvidence(MotionAxis.PAN, weak), passing[1])
+                passing_motion(), (6, 6), captured_reference(), (AxisRateEvidence(MotionAxis.PAN, weak), passing[1])
             )
         return passing_candidate()
 

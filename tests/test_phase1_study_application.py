@@ -38,6 +38,9 @@ def test_complete_session_persists_trial_verdicts_writes_and_matching_manifest(t
     assert done.result.outcome.value == "candidate_limit_reached"
     assert len(rate_port.calls) == 9
     assert len(candidate_port.calls) == 12
+    session_path = rate_port.calls[0].path
+    assert all(request.path is session_path for request in rate_port.calls)
+    assert all(request.path is session_path for request in candidate_port.calls)
     assert done.rate_trials_started == len(rate_port.calls)
     assert done.candidate_runs_started == len(candidate_port.calls)
     assert done.current_rate_trial is None
@@ -57,6 +60,19 @@ def test_complete_session_persists_trial_verdicts_writes_and_matching_manifest(t
     assert all(row["verdict"] == "passed" for row in rate_rows + candidate_rows)
     assert all(row["successful_writes_per_segment"] == [6, 7] for row in rate_rows)
     assert all(row["successful_writes_per_segment"] == [8, 9] for row in candidate_rows)
+    started_event = next(row["data"] for row in events if row["name"] == "study_session_started")
+    assert started_event["path"]["waypoints"] == [{"pan_degrees": 0.0, "tilt_degrees": 180.0}]
+    assert started_event["path"]["operator_torque_release_canary_acknowledged_at_utc"] == (
+        "2026-10-04T00:00:00+00:00"
+    )
+    assert started_event["path"]["operator_torque_release_canary_acknowledged"] is True
+    assert rate_rows[0]["captured_reference_0x31"] == {
+        "pan_0x31_coordinate_counts": 0,
+        "tilt_0x31_coordinate_counts": 0,
+        "captured_at_monotonic_seconds": 1.0,
+        "captured_at_utc": "2026-10-04T00:00:01+00:00",
+    }
+    assert candidate_rows[0]["captured_reference_0x31"] == rate_rows[0]["captured_reference_0x31"]
     assert all(len(row["assessment"]["successful_writes_per_segment"]) == 2 for row in rate_rows)
     expected_rate_verdicts = [trial.verdict.value for level in done.result.rate_levels for trial in level.trials]
     expected_candidate_verdicts = [

@@ -23,6 +23,7 @@ from .phase1_study_motion_acceptance import (
 )
 from .phase1_study_rate_qualification import RateQualificationEvidence, RateQualificationResult
 from .phase1_study_search_policy import SampleResolutionDecision
+from .phase1_study_path import CapturedEncoderReference, Phase1StudyPath
 
 
 class Phase1StudySessionRecorder:
@@ -35,12 +36,13 @@ class Phase1StudySessionRecorder:
     def started(self, plan: Phase1StudyPlan) -> None:
         self._event(
             "study_session_started",
-            "phase1.study_session_started.v1",
+            "phase1.study_session_started.v2",
             {
                 "session_id": self._session_id,
                 "planner_minimum_seconds": plan.planner_minimum_seconds,
                 "path_length_radians": plan.path_length_radians,
                 "segment_fractions": list(plan.segment_fractions),
+                "path": _study_path(plan.path),
             },
         )
 
@@ -49,7 +51,7 @@ class Phase1StudySessionRecorder:
             for trial in level.trials:
                 self._event(
                     "rate_trial_assessed",
-                    "phase1.rate_trial_assessed.v1",
+                    "phase1.rate_trial_assessed.v2",
                     {
                         "target_rate_hz": trial.target_rate_hz,
                         "trial_number": trial.trial_number,
@@ -57,23 +59,25 @@ class Phase1StudySessionRecorder:
                         "verdict": trial.verdict.value,
                         "reason": trial.reason,
                         "successful_writes_per_segment": _counts(trial.successful_writes_per_segment),
+                        "captured_reference_0x31": _captured_reference(trial.captured_reference),
                         "assessment": _trial_assessment(trial),
                     },
                 )
         for attempt in (*result.candidate_attempts, *result.reproducibility_attempts):
             self._event(
-                "candidate_attempt_assessed", "phase1.candidate_attempt_assessed.v1", _candidate_attempt_record(attempt)
+                "candidate_attempt_assessed", "phase1.candidate_attempt_assessed.v2", _candidate_attempt_record(attempt)
             )
 
     def rate_trial_started(self, request: RateTrialRequest) -> None:
         self._event(
             "rate_trial_started",
-            "phase1.rate_trial_started.v1",
+            "phase1.rate_trial_started.v2",
             {
                 "session_id": self._session_id,
                 "target_rate_hz": request.target_rate_hz,
                 "trial_number": request.trial_number,
                 "t_ref_seconds": request.t_ref_seconds,
+                "path": _study_path(request.path),
             },
         )
 
@@ -98,7 +102,7 @@ class Phase1StudySessionRecorder:
         status, reason, writes = _rate_trial_port_state(result, error)
         self._event(
             "rate_trial_port_finished",
-            "phase1.rate_trial_port_finished.v1",
+            "phase1.rate_trial_port_finished.v2",
             {
                 "session_id": self._session_id,
                 "target_rate_hz": request.target_rate_hz,
@@ -107,6 +111,9 @@ class Phase1StudySessionRecorder:
                 "status": status,
                 "reason": reason,
                 "successful_writes_per_segment": _counts(writes),
+                "captured_reference_0x31": _captured_reference(
+                    None if result is None else result.captured_reference
+                ),
             },
         )
 
@@ -159,7 +166,7 @@ class Phase1StudySessionRecorder:
 def _candidate_attempt_record(attempt: CandidateAttempt) -> dict[str, object]:
     baseline = attempt.baseline_rate_trial
     return {
-        "schema": "phase1.candidate_attempt_assessed.v1",
+        "schema": "phase1.candidate_attempt_assessed.v2",
         "request": _candidate_request(attempt.request) if attempt.request is not None else None,
         "baseline_rate_trial": None
         if baseline is None
@@ -171,6 +178,7 @@ def _candidate_attempt_record(attempt: CandidateAttempt) -> dict[str, object]:
         "verdict": attempt.verdict.value,
         "reason": attempt.reason,
         "successful_writes_per_segment": _counts(attempt.successful_writes_per_segment),
+        "captured_reference_0x31": _captured_reference(attempt.captured_reference),
         "motion_acceptance": _motion_result(attempt.motion_acceptance),
         "sample_resolution": _sample_resolution(attempt.sample_resolution),
         "axis_rate_results": [_axis_rate_assessment(item) for item in attempt.axis_rate_results],
@@ -187,6 +195,7 @@ def _trial_assessment(trial: RateTrialAssessment) -> dict[str, object]:
         "verdict": trial.verdict.value,
         "reason": trial.reason,
         "successful_writes_per_segment": _counts(trial.successful_writes_per_segment),
+        "captured_reference_0x31": _captured_reference(trial.captured_reference),
     }
 
 
@@ -248,6 +257,32 @@ def _candidate_request(item) -> dict[str, object]:
         "t_ref_seconds": item.t_ref_seconds,
         "purpose": item.purpose.value,
         "ordinal": item.ordinal,
+        "path": _study_path(item.path),
+    }
+
+
+def _study_path(path: Phase1StudyPath) -> dict[str, object]:
+    def waypoint(point) -> dict[str, float]:
+        return {"pan_degrees": float(point.pan_degrees), "tilt_degrees": float(point.tilt_degrees)}
+
+    return {
+        "waypoints": [waypoint(point) for point in path.waypoints],
+        "round_trip_waypoints": [waypoint(point) for point in path.round_trip_waypoints],
+        "operator_torque_release_canary_acknowledged": True,
+        "operator_torque_release_canary_acknowledged_at_utc": (
+            path.torque_release_canary.acknowledged_at_utc
+        ),
+    }
+
+
+def _captured_reference(reference: CapturedEncoderReference | None) -> dict[str, object] | None:
+    if reference is None:
+        return None
+    return {
+        "pan_0x31_coordinate_counts": reference.pan_coordinate_counts,
+        "tilt_0x31_coordinate_counts": reference.tilt_coordinate_counts,
+        "captured_at_monotonic_seconds": reference.captured_at_monotonic_seconds,
+        "captured_at_utc": reference.captured_at_utc,
     }
 
 

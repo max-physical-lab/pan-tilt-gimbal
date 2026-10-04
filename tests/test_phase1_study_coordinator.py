@@ -25,6 +25,7 @@ from gimbalctl.phase1_study_motion_acceptance import (
     MotionAxis,
 )
 from gimbalctl.phase1_study_rate_qualification import RateQualificationEvidence
+from phase1_study_contract_helpers import captured_reference, study_path
 
 
 class FakeRatePort:
@@ -60,6 +61,7 @@ def passing_rate_trial(rate: int) -> RateTrialCompleted:
         ),
         passing_motion_evidence(),
         (6, 6),
+        captured_reference(),
     )
 
 
@@ -80,6 +82,7 @@ def passing_candidate() -> MotionCandidateCompleted:
     return MotionCandidateCompleted(
         passing_motion_evidence(),
         (6, 6),
+        captured_reference(),
         tuple(AxisRateEvidence(axis, rate) for axis in (MotionAxis.PAN, MotionAxis.TILT)),
     )
 
@@ -96,12 +99,13 @@ def tracking_failure(*, feedback_gap: bool = False) -> MotionCandidateCompleted:
     return MotionCandidateCompleted(
         MotionAcceptanceEvidence(True, 0, (pan, evidence.axes[1])),
         (6, 6),
+        captured_reference(),
         tuple(AxisRateEvidence(axis, rate) for axis in (MotionAxis.PAN, MotionAxis.TILT)),
     )
 
 
 def make_plan(minimum: float = 5.0, fractions: tuple[float, ...] = (0.5, 0.5)) -> Phase1StudyPlan:
-    return Phase1StudyPlan(minimum, 3.141592653589793, fractions)
+    return Phase1StudyPlan(minimum, 3.141592653589793, fractions, study_path())
 
 
 def make_coordinator(*, rate_behavior=None, candidate_behavior=None, plan=None):
@@ -140,6 +144,7 @@ def test_top_level_picks_highest_rate_with_three_individual_passes() -> None:
             (AxisRateEvidence(MotionAxis.PAN, weak), good.axis_evidence[1]),
             good.motion_evidence,
             good.successful_writes_per_segment,
+            good.captured_reference,
         )
 
     sut, _, candidate_port = make_coordinator(rate_behavior=behavior)
@@ -158,6 +163,7 @@ def test_encoder_feedback_shortfall_stops_upgrade_and_search() -> None:
             (AxisRateEvidence(MotionAxis.PAN, missing), good.axis_evidence[1]),
             good.motion_evidence,
             good.successful_writes_per_segment,
+            good.captured_reference,
         )
 
     sut, rate_port, candidate_port = make_coordinator(rate_behavior=behavior)

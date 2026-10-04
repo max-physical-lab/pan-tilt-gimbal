@@ -20,6 +20,7 @@ from gimbalctl.phase1_study_motion_acceptance import (
     MotionAxis,
 )
 from gimbalctl.phase1_study_rate_qualification import RateQualificationEvidence
+from phase1_study_contract_helpers import captured_reference, study_path
 
 
 class EmptyFeedback:
@@ -116,6 +117,7 @@ def passing_rate_trial(rate: int) -> RateTrialCompleted:
         tuple(AxisRateEvidence(axis, evidence) for axis in (MotionAxis.PAN, MotionAxis.TILT)),
         _motion_evidence(),
         (6, 7),
+        captured_reference(),
     )
 
 
@@ -124,6 +126,7 @@ def passing_candidate() -> MotionCandidateCompleted:
     return MotionCandidateCompleted(
         _motion_evidence(),
         (8, 9),
+        captured_reference(),
         tuple(AxisRateEvidence(axis, evidence) for axis in (MotionAxis.PAN, MotionAxis.TILT)),
     )
 
@@ -140,7 +143,7 @@ def _application(
 ) -> Phase1StudyApplication:
     feedback_source = EmptyFeedback()
     return Phase1StudyApplication(
-        plan=Phase1StudyPlan(5.0, 3.141592653589793, (0.5, 0.5)),
+        plan=Phase1StudyPlan(5.0, 3.141592653589793, (0.5, 0.5), study_path()),
         rate_port=rate_port or FakeRatePort(),
         candidate_port=candidate_port or FakeCandidatePort(),
         archive_root=archive_root or tmp_path,

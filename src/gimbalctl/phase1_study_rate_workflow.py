@@ -39,6 +39,7 @@ from .phase1_study_search_policy import (
     t_ref_sample_floor_seconds,
     t_ref_start_seconds,
 )
+from .phase1_study_path import CapturedEncoderReference
 
 
 class Phase1RateQualificationWorkflow:
@@ -68,7 +69,7 @@ class Phase1RateQualificationWorkflow:
             terminal_outcome: StudyOutcome | None = None
             terminal_reason: str | None = None
             for number in range(1, RATE_TRIALS_PER_LEVEL + 1):
-                request = RateTrialRequest(rate, start_t_ref, number)
+                request = RateTrialRequest(rate, start_t_ref, number, self.plan.path)
                 try:
                     result = self.port.run_rate_trial(request)
                 except Exception as error:
@@ -146,6 +147,7 @@ class Phase1RateQualificationWorkflow:
             return _trial(
                 *args,
                 successful_writes_per_segment=result.successful_writes_per_segment,
+                captured_reference=result.captured_reference,
             )
 
         motion = None
@@ -393,6 +395,7 @@ def _trial(
     reason: str | None = None,
     *,
     successful_writes_per_segment: tuple[int, ...] | None = None,
+    captured_reference: CapturedEncoderReference | None = None,
 ) -> RateTrialAssessment:
     return RateTrialAssessment(
         request.target_rate_hz,
@@ -403,6 +406,7 @@ def _trial(
         verdict,
         reason,
         successful_writes_per_segment,
+        captured_reference,
     )
 
 

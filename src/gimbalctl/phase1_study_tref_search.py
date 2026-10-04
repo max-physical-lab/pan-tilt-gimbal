@@ -41,6 +41,7 @@ from .phase1_study_search_policy import (
     binary_refinement_candidate,
     descending_t_ref_candidates,
 )
+from .phase1_study_path import CapturedEncoderReference
 
 
 class Phase1TRefSearchWorkflow:
@@ -251,11 +252,17 @@ class Phase1TRefSearchWorkflow:
         ordinal: int,
         floor: float,
     ) -> tuple[CandidateAttempt, TRefCandidateResult | None, tuple[StudyOutcome, str] | None]:
-        request = MotionCandidateRequest(rate, t_ref, purpose, ordinal)
+        request = MotionCandidateRequest(rate, t_ref, purpose, ordinal, self.plan.path)
 
         def attempt(*args: object, **kwargs: object) -> CandidateAttempt:
             writes = getattr(result, "successful_writes_per_segment", None)
-            return _attempt(*args, successful_writes_per_segment=writes, **kwargs)
+            reference = getattr(result, "captured_reference", None)
+            return _attempt(
+                *args,
+                successful_writes_per_segment=writes,
+                captured_reference=reference,
+                **kwargs,
+            )
 
         try:
             result = self.port.run_candidate(request)
@@ -454,6 +461,7 @@ def _attempt(
     axis_rate_results: tuple[AxisRateAssessment, ...] = (),
     *,
     successful_writes_per_segment: tuple[int, ...] | None = None,
+    captured_reference: CapturedEncoderReference | None = None,
 ) -> CandidateAttempt:
     return CandidateAttempt(
         request=request,
@@ -463,6 +471,7 @@ def _attempt(
         reason=reason,
         axis_rate_results=axis_rate_results,
         successful_writes_per_segment=successful_writes_per_segment,
+        captured_reference=captured_reference,
     )
 
 
@@ -478,6 +487,7 @@ def _baseline_attempt(trial: RateTrialAssessment, t_ref: float) -> CandidateAtte
         baseline_rate_trial=BaselineRateTrialReference(trial.target_rate_hz, t_ref, trial),
         axis_rate_results=trial.axis_results,
         successful_writes_per_segment=trial.successful_writes_per_segment,
+        captured_reference=trial.captured_reference,
     )
 
 

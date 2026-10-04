@@ -17,6 +17,7 @@ from .phase1_study_rate_qualification import (
     RateQualificationResult,
 )
 from .phase1_study_search_policy import SampleResolutionDecision
+from .phase1_study_path import CapturedEncoderReference, Phase1StudyPath
 
 
 class StudyOutcome(StrEnum):
@@ -62,11 +63,23 @@ class CandidatePurpose(StrEnum):
 
 @dataclass(frozen=True, slots=True)
 class Phase1StudyPlan:
-    """Planner-supplied minimum time, path length, and normalized segments."""
+    """Planner inputs and the immutable operator-supplied route for one session."""
 
     planner_minimum_seconds: float
     path_length_radians: float
     segment_fractions: tuple[float, ...]
+    path: Phase1StudyPath
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.path, Phase1StudyPath):
+            raise ValueError("a reproducible Phase1StudyPath is required")
+        if not isinstance(self.segment_fractions, tuple):
+            raise ValueError("segment_fractions must be an immutable tuple")
+        expected_segments = 2 * len(self.path.waypoints)
+        if len(self.segment_fractions) != expected_segments:
+            raise ValueError(
+                f"segment_fractions must contain one entry for each of {expected_segments} round-trip segments"
+            )
 
 
 @dataclass(frozen=True, slots=True)
@@ -86,6 +99,11 @@ class RateTrialRequest:
     target_rate_hz: int
     t_ref_seconds: float
     trial_number: int
+    path: Phase1StudyPath
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.path, Phase1StudyPath):
+            raise ValueError("rate trial requires its session's immutable path")
 
 
 @dataclass(frozen=True, slots=True)
@@ -95,18 +113,31 @@ class RateTrialCompleted:
     axis_evidence: tuple[AxisRateEvidence, ...]
     motion_evidence: MotionAcceptanceEvidence | None
     successful_writes_per_segment: tuple[int, ...] | None
+    captured_reference: CapturedEncoderReference
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.captured_reference, CapturedEncoderReference):
+            raise ValueError("completed rate trial must return its actual 0x31 reference")
 
 
 @dataclass(frozen=True, slots=True)
 class RateTrialCancelled:
     reason: str
     successful_writes_per_segment: tuple[int, ...] | None = None
+    captured_reference: CapturedEncoderReference | None = None
+
+    def __post_init__(self) -> None:
+        _validate_optional_capture(self.captured_reference)
 
 
 @dataclass(frozen=True, slots=True)
 class RateTrialFailed:
     reason: str
     successful_writes_per_segment: tuple[int, ...] | None = None
+    captured_reference: CapturedEncoderReference | None = None
+
+    def __post_init__(self) -> None:
+        _validate_optional_capture(self.captured_reference)
 
 
 RateTrialPortResult: TypeAlias = RateTrialCompleted | RateTrialCancelled | RateTrialFailed
@@ -124,28 +155,51 @@ class MotionCandidateRequest:
     t_ref_seconds: float
     purpose: CandidatePurpose
     ordinal: int
+    path: Phase1StudyPath
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.path, Phase1StudyPath):
+            raise ValueError("motion candidate requires its session's immutable path")
 
 
 @dataclass(frozen=True, slots=True)
 class MotionCandidateCompleted:
     motion_evidence: MotionAcceptanceEvidence
     successful_writes_per_segment: tuple[int, ...] | None
+    captured_reference: CapturedEncoderReference
     axis_rate_evidence: tuple[AxisRateEvidence, ...] | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.captured_reference, CapturedEncoderReference):
+            raise ValueError("completed motion candidate must return its actual 0x31 reference")
 
 
 @dataclass(frozen=True, slots=True)
 class MotionCandidateCancelled:
     reason: str
     successful_writes_per_segment: tuple[int, ...] | None = None
+    captured_reference: CapturedEncoderReference | None = None
+
+    def __post_init__(self) -> None:
+        _validate_optional_capture(self.captured_reference)
 
 
 @dataclass(frozen=True, slots=True)
 class MotionCandidateFailed:
     reason: str
     successful_writes_per_segment: tuple[int, ...] | None = None
+    captured_reference: CapturedEncoderReference | None = None
+
+    def __post_init__(self) -> None:
+        _validate_optional_capture(self.captured_reference)
 
 
 MotionCandidatePortResult: TypeAlias = MotionCandidateCompleted | MotionCandidateCancelled | MotionCandidateFailed
+
+
+def _validate_optional_capture(reference: CapturedEncoderReference | None) -> None:
+    if reference is not None and not isinstance(reference, CapturedEncoderReference):
+        raise ValueError("captured_reference must be a CapturedEncoderReference")
 
 
 class MotionCandidatePort(Protocol):
@@ -171,6 +225,7 @@ class RateTrialAssessment:
     verdict: TrialVerdict
     reason: str | None = None
     successful_writes_per_segment: tuple[int, ...] | None = None
+    captured_reference: CapturedEncoderReference | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -237,6 +292,7 @@ class CandidateAttempt:
     baseline_rate_trial: BaselineRateTrialReference | None = None
     axis_rate_results: tuple[AxisRateAssessment, ...] = ()
     successful_writes_per_segment: tuple[int, ...] | None = None
+    captured_reference: CapturedEncoderReference | None = None
 
     def __post_init__(self) -> None:
         if self.request is not None and not isinstance(self.request, MotionCandidateRequest):
@@ -249,6 +305,10 @@ class CandidateAttempt:
             raise ValueError("candidate attempts require exactly one request or baseline rate-trial reference")
         if any(not isinstance(result, AxisRateAssessment) for result in self.axis_rate_results):
             raise ValueError("axis_rate_results must contain AxisRateAssessment values")
+        if self.captured_reference is not None and not isinstance(
+            self.captured_reference, CapturedEncoderReference
+        ):
+            raise ValueError("captured_reference must be a CapturedEncoderReference")
         if len({result.axis for result in self.axis_rate_results}) != len(self.axis_rate_results):
             raise ValueError("axis_rate_results must use distinct axes")
         if self.baseline_rate_trial is None:
@@ -267,6 +327,8 @@ class CandidateAttempt:
             raise ValueError("baseline reason must match its source assessment")
         if self.successful_writes_per_segment != source.successful_writes_per_segment:
             raise ValueError("baseline successful-write counts must match their source assessment")
+        if self.captured_reference != source.captured_reference:
+            raise ValueError("baseline captured reference must match its source assessment")
 
 
 @dataclass(frozen=True, slots=True)
