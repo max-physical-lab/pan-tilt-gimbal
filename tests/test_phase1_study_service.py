@@ -514,6 +514,7 @@ def test_power_cut_archive_recorder_distinguishes_pre_cut_ack_results(
     assert evidence.event is not None
     name, data = evidence.event
     assert name == "power_cut_cleanup_fallback"
+    assert data["schema"] == "phase1.power_cut_cleanup_fallback.v2"
     assert data["power_off_pre_cut_disable_ack_by_axis"] == expected_status
     assert data["can_disable_acknowledged"] is expected_aggregate
     assert data["drive_enable_readback"] == "unknown"

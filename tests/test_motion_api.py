@@ -8,7 +8,7 @@ import queue
 import signal
 import time
 import uuid
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from http import HTTPStatus
 from http.client import HTTPConnection
 from types import SimpleNamespace
@@ -2673,6 +2673,15 @@ def test_explicit_motor_power_on_reconciles_auto_return_through_existing_owner()
     api.motor_power = FakePower()
     api._clear_speed_leases = lambda **_kwargs: None
     api._publish_motor_power_observation = lambda *_args, **_kwargs: None
+    actual_bus_session = api.bus_session
+
+    @contextmanager
+    def assert_locked_bus_session():
+        assert api.io_lock.locked(), "power-on CAN owner reconciliation must hold io_lock"
+        with actual_bus_session() as active_bus:
+            yield active_bus
+
+    api.bus_session = assert_locked_bus_session
 
     result = api.set_motor_power(True)
 

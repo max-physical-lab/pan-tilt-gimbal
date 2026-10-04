@@ -5506,11 +5506,16 @@ class ApiState:
                 self._claim_speed(node_id)
         can_results: list[dict[str, Any]] = []
         encoder_auto_return_disable: dict[str, Any] | None = None
-        power_on_reconciliation: dict[str, Any] | None = None
         if not enabled:
             if self.io_lock.acquire(timeout=POWER_CUT_IO_LOCK_TIMEOUT):
                 try:
                     can_results, encoder_auto_return_disable = self._best_effort_power_cut_can_cleanup()
+                    return self._complete_motor_power_transition(
+                        enabled,
+                        manual_confirmation=manual_confirmation,
+                        can_results=can_results,
+                        encoder_auto_return_disable=encoder_auto_return_disable,
+                    )
                 finally:
                     self.io_lock.release()
             else:
@@ -5528,6 +5533,30 @@ class ApiState:
                     "state": "unknown",
                     "error": "CAN I/O lock was unavailable before the bounded power-cut deadline",
                 }
+        if enabled:
+            with self.io_lock:
+                return self._complete_motor_power_transition(
+                    enabled,
+                    manual_confirmation=manual_confirmation,
+                    can_results=can_results,
+                    encoder_auto_return_disable=encoder_auto_return_disable,
+                )
+        return self._complete_motor_power_transition(
+            enabled,
+            manual_confirmation=manual_confirmation,
+            can_results=can_results,
+            encoder_auto_return_disable=encoder_auto_return_disable,
+        )
+
+    def _complete_motor_power_transition(
+        self,
+        enabled: bool,
+        *,
+        manual_confirmation: bool,
+        can_results: list[dict[str, Any]],
+        encoder_auto_return_disable: dict[str, Any] | None,
+    ) -> dict[str, Any]:
+        power_on_reconciliation: dict[str, Any] | None = None
         try:
             gpio = self.motor_power.set(enabled)
         except GpioError as exc:

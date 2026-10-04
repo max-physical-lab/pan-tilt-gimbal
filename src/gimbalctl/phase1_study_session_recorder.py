@@ -222,7 +222,7 @@ class Phase1StudySessionRecorder:
             monotonic_ns=time.monotonic_ns(),
             deadline_monotonic=time.monotonic() + RAW_TRIAL_ARCHIVE_BACKPRESSURE_SECONDS,
             data={
-                "schema": "phase1.power_cut_cleanup_fallback.v1",
+                "schema": "phase1.power_cut_cleanup_fallback.v2",
                 "session_id": self._session_id,
                 "gpio17_off_readback": True,
                 "phase1_trial_cleanup_evidence": "recorded_separately_on_trial_event",
