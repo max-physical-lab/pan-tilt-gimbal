@@ -71,6 +71,7 @@ class Phase1StudyArchiveSealer:
         capture_result: EncoderCaptureResult | None,
         capture_reasons: tuple[str, ...] = (),
         stationary_encoder_capture: bool = False,
+        stationary_encoder_capture_required_axes: tuple[int, ...] = (),
     ) -> Phase1StudyArchiveSeal:
         """Seal evidence, returning incomplete until all durable checks pass."""
 
@@ -78,6 +79,8 @@ class Phase1StudyArchiveSealer:
             raise ValueError("session_outcome must be a non-empty string")
         if stationary_encoder_capture and session_outcome != STATIONARY_ENCODER_CAPTURE_COMPLETED:
             raise ValueError("stationary evidence completion requires its explicit outcome")
+        if stationary_encoder_capture and not stationary_encoder_capture_required_axes:
+            raise ValueError("stationary evidence completion requires configured axes")
         with self._lock:
             if self._result is not None:
                 return self._result
@@ -88,6 +91,13 @@ class Phase1StudyArchiveSealer:
                     reasons.append("Encoder capture did not start or has no close result")
                 else:
                     reasons.extend(capture_result.incomplete_reasons)
+                    if stationary_encoder_capture:
+                        samples_by_axis = capture_result.samples_accepted_by_axis
+                        for axis in stationary_encoder_capture_required_axes:
+                            if samples_by_axis.get(axis, 0) < 1:
+                                reasons.append(
+                                    f"no archived 0x35 response sample for configured axis {axis}"
+                                )
                     if capture_result.fatal_error is not None:
                         reasons.append(capture_result.fatal_error)
                     if not capture_result.closed:

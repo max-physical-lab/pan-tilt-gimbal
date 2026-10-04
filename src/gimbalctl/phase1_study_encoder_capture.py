@@ -53,6 +53,7 @@ class EncoderCaptureResult:
     start_sequences: Mapping[int, int]
     latest_sequences: Mapping[int, int]
     samples_accepted_by_archive: int
+    samples_accepted_by_axis: Mapping[int, int]
     ring_missing_sequences_by_axis: Mapping[int, int]
     archive_rejected_samples_by_axis: Mapping[int, int]
     archive_rejected_evidence_records: int
@@ -103,6 +104,7 @@ class Phase1StudyEncoderCapture:
         self._cursor: dict[int, int] = {}
         self._start_sequences: dict[int, int] = {}
         self._samples_accepted = 0
+        self._samples_accepted_by_axis: dict[int, int] = {}
         self._ring_missing: dict[int, int] = {}
         self._archive_rejected_samples: dict[int, int] = {}
         self._archive_rejected_evidence = 0
@@ -134,6 +136,7 @@ class Phase1StudyEncoderCapture:
             self._cursor = cursors
             self._start_sequences = dict(cursors)
             self._ring_missing = {axis: 0 for axis in cursors}
+            self._samples_accepted_by_axis = {axis: 0 for axis in cursors}
             self._archive_rejected_samples = {axis: 0 for axis in cursors}
             self._started = True
             self._worker = threading.Thread(
@@ -195,6 +198,7 @@ class Phase1StudyEncoderCapture:
             start_sequences=dict(self._start_sequences),
             latest_sequences=dict(self._cursor),
             samples_accepted_by_archive=self._samples_accepted,
+            samples_accepted_by_axis=dict(self._samples_accepted_by_axis),
             ring_missing_sequences_by_axis=dict(self._ring_missing),
             archive_rejected_samples_by_axis=dict(self._archive_rejected_samples),
             archive_rejected_evidence_records=self._archive_rejected_evidence,
@@ -256,6 +260,7 @@ class Phase1StudyEncoderCapture:
                     )
                     with self._lock:
                         self._samples_accepted += 1
+                        self._samples_accepted_by_axis[record.axis] += 1
                 else:
                     self.archive.append_event(
                         record.name,

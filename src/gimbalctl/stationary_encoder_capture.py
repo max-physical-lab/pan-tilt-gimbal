@@ -96,6 +96,7 @@ class StationaryEncoderCaptureSession:
         self._poll_error: str | None = None
         self._accepted: dict[int, int] = {}
         self._skipped: dict[int, int] = {}
+        self._required_axes: tuple[int, ...] = ()
         self._evidence: Phase1StudyEvidenceSession | None = None
         self._finalization: Phase1StudyEvidenceFinalization | None = None
         self._finish_outcome: str | None = None
@@ -118,6 +119,7 @@ class StationaryEncoderCaptureSession:
             if result.get("axes_to_node") != axes_to_node:
                 raise RuntimeError("preflight axes do not match the live Encoder feedback source")
             self._owner = owner
+            self._required_axes = tuple(axes_to_node)
             self._accepted = {node: 0 for node in axes_to_node.values()}
             self._skipped = {node: 0 for node in axes_to_node.values()}
             def current_feedback() -> EncoderSampleWindowSource | None:
@@ -178,6 +180,7 @@ class StationaryEncoderCaptureSession:
                 "capture_closed": snapshot.capture_closed,
                 "archive_finalized": snapshot.archive_finalized,
                 "workers_running": snapshot.workers_running,
+                "poll_worker_running": self._worker is not None and self._worker.is_alive(),
                 "complete": snapshot.complete,
                 "accepted_encoder_samples": snapshot.accepted_encoder_samples,
                 "written_encoder_samples": snapshot.written_encoder_samples,
@@ -258,21 +261,32 @@ class StationaryEncoderCaptureSession:
         evidence = self._evidence
         if evidence is None:
             raise RuntimeError("stationary Encoder capture has no evidence session")
+        event_errors: list[str] = []
         if poll_error is not None:
-            self._append_event("stationary_polling_failed", {"reason": poll_error})
-        self._append_event("stationary_polling_finished", {
+            error = self._try_append_event("stationary_polling_failed", {"reason": poll_error})
+            if error is not None:
+                event_errors.append(error)
+        error = self._try_append_event("stationary_polling_finished", {
             "outcome": outcome,
             "poll_requests_accepted": {str(k): v for k, v in self._accepted.items()},
             "poll_request_skips": {str(k): v for k, v in self._skipped.items()},
         })
+        if error is not None:
+            event_errors.append(error)
+        if event_errors:
+            outcome = "failed"
+            with self._lock:
+                self._finish_outcome = outcome
+                self._error = "; ".join(event_errors)
         result = evidence.finish(
             session_outcome=outcome,
             cleanup_confirmed=True,
             stationary_encoder_capture=outcome == STATIONARY_ENCODER_CAPTURE_COMPLETED,
+            stationary_encoder_capture_required_axes=self._required_axes,
         )
         with self._lock:
             self._finalization = result
-            if poll_error is not None:
+            if poll_error is not None or event_errors:
                 self._state = "failed"
             elif self._state != "failed":
                 self._state = (
@@ -285,15 +299,40 @@ class StationaryEncoderCaptureSession:
         return self.status()
 
     def invalidate_for_control_stop(self) -> StationaryCaptureSnapshot:
-        """Finalize as cancelled before an emergency stop changes the sample conditions."""
-        self._append_event("stationary_capture_invalidated_by_emergency_stop", {
+        """Best-effort partial finalization before an emergency stop."""
+        error = self._try_append_event("stationary_capture_invalidated_by_emergency_stop", {
             "reason": "motor stop command interrupted stationary capture conditions",
         })
-        return self.cancel()
+        if error is not None:
+            with self._lock:
+                self._error = error
+        try:
+            result = self.cancel()
+        except Exception as finalize_error:
+            with self._lock:
+                self._state = "failed"
+                self._error = "; ".join(
+                    part
+                    for part in (self._error, f"capture invalidation finalize failed: {finalize_error}")
+                    if part
+                )
+            raise
+        if error is not None and result.error is None:
+            with self._lock:
+                self._error = error
+            return self.status()
+        return result
 
     def _append_event(self, name: str, data: dict[str, Any]) -> None:
         if self._evidence is not None:
             self._evidence.append_event(name, monotonic_ns=time.monotonic_ns(), data=data)
+
+    def _try_append_event(self, name: str, data: dict[str, Any]) -> str | None:
+        try:
+            self._append_event(name, data)
+        except Exception as error:
+            return f"{name} archive event failed: {type(error).__name__}: {error}"
+        return None
 
 
 class StationaryEncoderCaptureService:

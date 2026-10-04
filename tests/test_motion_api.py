@@ -129,6 +129,145 @@ def test_stationary_encoder_capture_reserves_commands_and_emergency_stop_invalid
     ]
 
 
+def test_emergency_stop_continues_when_capture_invalidation_raises() -> None:
+    api = bare_api()
+    api._stationary_encoder_capture_reserved = True
+    calls = []
+
+    def fail_invalidation(**kwargs):
+        calls.append(("invalidate", kwargs))
+        raise OSError("archive queue unavailable")
+
+    api.finish_stationary_encoder_capture = fail_invalidation
+    api._record_event = lambda name, **kwargs: calls.append((name, kwargs))
+
+    status, result = api.dispatch_motor_command(
+        "/api/motor/stop", 1, lambda: calls.append(("stop", {})) or {"status": "stopped"}
+    )
+
+    assert status == HTTPStatus.OK
+    assert result == {"status": "stopped"}
+    assert calls[0] == ("invalidate", {"cancel": True, "emergency_stop": True})
+    assert calls[1][0] == "stationary_capture_emergency_invalidation_failed"
+    assert calls[2] == ("stop", {})
+
+
+def test_planned_position_emergency_stop_continues_when_capture_invalidation_raises() -> None:
+    api = bare_api()
+    api._stationary_encoder_capture_reserved = True
+    calls = []
+    api.finish_stationary_encoder_capture = lambda **_kwargs: (_ for _ in ()).throw(
+        OSError("archive queue unavailable")
+    )
+    api._record_event = lambda name, **kwargs: calls.append((name, kwargs))
+
+    status, result = api.dispatch_motion_command(
+        "/api/motion/position/stop", 1,
+        lambda: calls.append(("stop", {})) or {"status": "stopped"},
+    )
+
+    assert status == HTTPStatus.OK
+    assert result == {"status": "stopped"}
+    assert calls[0][0] == "stationary_capture_emergency_invalidation_failed"
+    assert calls[1] == ("stop", {})
+
+
+def test_stationary_capture_reservation_blocks_all_motion_experiment_starts() -> None:
+    calls = []
+
+    class Runtime:
+        def start(self, *args, **kwargs):
+            calls.append((args, kwargs))
+            return {"state": "preflight"}
+
+    guard_calls = []
+    state = SimpleNamespace(
+        _motor_command_gate=threading.RLock(),
+        stationary_capture_experiment_conflict=lambda: guard_calls.append(True) or {
+            "status": "error",
+            "message": "stationary Encoder capture owns CAN polling",
+        },
+        motion_duration_study_runtime=Runtime(),
+        motion_speed_ladder_runtime=Runtime(),
+        experiment_runtime=Runtime(),
+    )
+    server, thread, base_url = _serve_api(state)
+    starts = (
+        ("/api/experiment/motion-duration-study", {
+            "action": "start", "waypoints": [{"pan_degrees": 1, "tilt_degrees": 2}],
+        }),
+        ("/api/experiment/motion-speed-ladder", {"action": "start", "seed": 1}),
+        ("/api/experiment/sine-matrix", {"action": "start", "seed": 1}),
+    )
+    try:
+        for path, payload in starts:
+            request = Request(
+                f"{base_url}{path}",
+                data=json.dumps(payload).encode(),
+                headers=_mutation_headers(),
+                method="POST",
+            )
+            with pytest.raises(HTTPError) as error:
+                urlopen(request, timeout=2)
+            assert error.value.code == HTTPStatus.CONFLICT
+            assert json.loads(error.value.read())["message"] == "stationary Encoder capture owns CAN polling"
+        assert len(guard_calls) == len(starts)
+        assert calls == []
+    finally:
+        server.shutdown()
+        thread.join(timeout=2)
+        server.server_close()
+
+
+def test_api_state_experiment_guard_reads_capture_reservation_under_command_gate() -> None:
+    api = bare_api()
+    api._stationary_encoder_capture_reserved = True
+    conflict = api.stationary_capture_experiment_conflict()
+    assert conflict is not None
+    assert "stationary Encoder capture owns CAN polling" in conflict["message"]
+
+
+def test_api_close_cancels_capture_before_dropping_owner_and_retains_owner_if_worker_lives() -> None:
+    api = object.__new__(ApiState)
+    calls = []
+    api._shutdown_workers_stopped = False
+    api._stationary_encoder_capture_reserved = True
+    api.stationary_encoder_capture = SimpleNamespace(
+        status=lambda: SimpleNamespace(as_dict=lambda: {
+            "state": "cancelled",
+            "evidence": {"workers_running": True, "poll_worker_running": False},
+        })
+    )
+    api.finish_stationary_encoder_capture = lambda *, cancel: calls.append(("cancel", cancel)) or {
+        "finalization": {"sealed": False},
+    }
+    api.motion_speed_ladder_runtime = SimpleNamespace(close=lambda **_kwargs: None)
+    api.motion_duration_study_runtime = SimpleNamespace(close=lambda **_kwargs: None)
+    api.experiment_runtime = SimpleNamespace(close=lambda **_kwargs: None)
+    api.motion_runtime = SimpleNamespace(has_active_motion=lambda *_args: False)
+    api._record_event = lambda name, **kwargs: calls.append((name, kwargs))
+    api._motor_command_gate = threading.RLock()
+    api._position_setpoint_gate = threading.RLock()
+    for name in (
+        "_safety_stop", "_motor_power_stop", "_motion_control_stop", "_motion_trace_stop",
+        "_motion_trace_wakeup", "_status_stop", "_health_stop", "_status_wakeup",
+    ):
+        setattr(api, name, threading.Event())
+    for name in (
+        "_safety_thread", "_motor_power_thread", "_motion_control_thread", "_motion_trace_thread",
+        "_status_thread", "_health_thread",
+    ):
+        setattr(api, name, SimpleNamespace(join=lambda **_kwargs: None))
+    api.io_lock = threading.Lock()
+    api._drop_bus = lambda: calls.append(("drop_bus", {}))
+
+    api.close()
+
+    assert calls[0] == ("cancel", True)
+    assert calls[-1][0] == "stationary_capture_shutdown_owner_close_deferred"
+    assert not any(name == "drop_bus" for name, _ in calls)
+
+
 def test_stationary_capture_reservation_serializes_against_gpio_power_mutation() -> None:
     api = bare_api()
     attempted = threading.Event()
@@ -1520,6 +1659,7 @@ def test_motion_duration_study_http_start_translates_axis_waypoints() -> None:
 
     state = SimpleNamespace(
         _motor_command_gate=threading.RLock(),
+        stationary_capture_experiment_conflict=lambda: None,
         motion_duration_study_runtime=FakeRuntime(),
     )
     server, thread, base_url = _serve_api(state)
@@ -2182,6 +2322,7 @@ def test_speed_ladder_session_api_starts_cancels_and_reports_status() -> None:
 
     state = SimpleNamespace(
         _motor_command_gate=threading.RLock(),
+        stationary_capture_experiment_conflict=lambda: None,
         motion_speed_ladder_runtime=FakeRuntime(),
     )
     server, thread, base_url = _serve_api(state)

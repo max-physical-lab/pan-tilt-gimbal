@@ -75,13 +75,25 @@ class _Owner:
     def __init__(self) -> None:
         self.encoder_feedback = _Feedback()
         self.polls = {1: 0, 2: 0}
+        self.publish_nodes = {1, 2}
+        self.motor_commands = []
 
     def request_encoder_poll_if_due(self, node_id: int, *, interval_seconds: float, write_timeout: float):
         assert 0.02 <= interval_seconds <= 1.0
         assert write_timeout <= interval_seconds / 2
         self.polls[node_id] += 1
-        self.encoder_feedback.publish(node_id)
+        if node_id in self.publish_nodes:
+            self.encoder_feedback.publish(node_id)
         return object()
+
+    def send_position(self, *_args, **_kwargs):
+        self.motor_commands.append("F5")
+
+    def send_speed(self, *_args, **_kwargs):
+        self.motor_commands.append("F6")
+
+    def set_enabled(self, *_args, **_kwargs):
+        self.motor_commands.append("enable/disable")
 
 
 class _FailingOwner(_Owner):
@@ -153,6 +165,8 @@ def test_stationary_capture_polls_existing_owner_and_seals_raw_frames(tmp_path) 
     ]
     close_event = next(row for row in events if row["name"] == "encoder_capture_closed")
     assert close_event["data"]["session_outcome"] == "stationary_encoder_capture_completed"
+    assert owner.motor_commands == []
+    assert captured.poll_requests_accepted == {1: 2, 2: 2}
 
 
 def test_stationary_capture_refuses_unrelaxed_preflight_before_archive_creation(tmp_path) -> None:
@@ -204,6 +218,57 @@ def test_poll_scheduler_failure_cannot_be_finalized_as_complete(tmp_path) -> Non
     close = next(row for row in events if row["name"] == "encoder_capture_closed")
     assert failure["data"]["reason"] == "RuntimeError: poll scheduler disconnected"
     assert close["data"]["session_outcome"] == "failed"
+
+
+@pytest.mark.parametrize(
+    ("publish_nodes", "missing_axis"),
+    ((set(), 1), ({1}, 2)),
+)
+def test_stationary_capture_without_each_axes_actual_0x35_response_is_partial(
+    tmp_path,
+    publish_nodes,
+    missing_axis,
+) -> None:
+    owner = _Owner()
+    owner.publish_nodes = publish_nodes
+    service = _service(tmp_path, [owner])
+    started = service.start(poll_interval_ms=20)
+
+    result = service.finalize()
+
+    assert result.finalization is not None
+    assert result.finalization["sealed"] is True
+    assert result.finalization["complete"] is False
+    assert result.finalization["manifest_state"] == "partial"
+    assert result.evidence is not None
+    assert f"no archived 0x35 response sample for configured axis {missing_axis}" in str(
+        result.finalization["reasons"]
+    )
+    archive = tmp_path / started.session_id / "encoder-evidence" / started.session_id
+    manifest = json.loads((archive / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["state"] == "partial"
+
+
+def test_emergency_invalidation_event_failure_still_cancels_capture(tmp_path, monkeypatch) -> None:
+    owner = _Owner()
+    service = _service(tmp_path, [owner])
+    service.start(poll_interval_ms=20)
+    session = service._session
+    assert session is not None
+    append_event = session._append_event
+
+    def fail_invalidation(name, data):
+        if name == "stationary_capture_invalidated_by_emergency_stop":
+            raise OSError("archive queue unavailable")
+        append_event(name, data)
+
+    monkeypatch.setattr(session, "_append_event", fail_invalidation)
+    result = service.invalidate_for_control_stop()
+
+    assert result.state == "cancelled"
+    assert result.finalization is not None
+    assert result.finalization["complete"] is False
+    assert "archive queue unavailable" in (result.error or "")
 
 
 def test_ring_overwrite_is_archived_as_explicit_gap_and_partial(tmp_path) -> None:

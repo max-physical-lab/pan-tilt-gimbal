@@ -1219,7 +1219,7 @@ class ApiState:
                         "status": "error",
                         "message": "stationary Encoder capture owns CAN polling; finish or cancel it before motor commands",
                     }
-                self.finish_stationary_encoder_capture(cancel=True, emergency_stop=True)
+                self._invalidate_stationary_capture_for_emergency_stop()
             with self._experiment_lock:
                 active_mode = self._experiment_motion_mode
             if active_mode in {"motion_speed_ladder", "motion_duration_study"} and is_stop:
@@ -1284,7 +1284,7 @@ class ApiState:
                         "status": "error",
                         "message": "stationary Encoder capture owns CAN polling; finish or cancel it before motion commands",
                     }
-                self.finish_stationary_encoder_capture(cancel=True, emergency_stop=True)
+                self._invalidate_stationary_capture_for_emergency_stop()
             with self._experiment_lock:
                 if self._experiment_session_id is not None:
                     return HTTPStatus.CONFLICT, {
@@ -1384,6 +1384,31 @@ class ApiState:
             if result.get("finalization", {}).get("sealed") is True:
                 self._stationary_encoder_capture_reserved = False
             return result
+
+    def stationary_capture_experiment_conflict(self) -> dict[str, str] | None:
+        """Reject experiment starts that would move a polling-only capture's axes."""
+        with self._motor_command_gate:
+            if getattr(self, "_stationary_encoder_capture_reserved", False):
+                return {
+                    "status": "error",
+                    "message": "stationary Encoder capture owns CAN polling; finish or cancel it before starting a motion experiment",
+                }
+        return None
+
+    def _invalidate_stationary_capture_for_emergency_stop(self) -> None:
+        """Try to mark capture partial, but never let evidence I/O block a stop."""
+        try:
+            self.finish_stationary_encoder_capture(cancel=True, emergency_stop=True)
+        except Exception as error:
+            try:
+                self._record_event(
+                    "stationary_capture_emergency_invalidation_failed",
+                    source="emergency_stop",
+                    reason=f"{type(error).__name__}: {error}",
+                    details={"motor_stop_will_continue": True},
+                )
+            except Exception:
+                pass
 
     def capture_position_reference(
         self,
@@ -4065,6 +4090,24 @@ class ApiState:
 
     def close(self) -> None:
         if not getattr(self, "_shutdown_workers_stopped", False):
+            if getattr(self, "_stationary_encoder_capture_reserved", False):
+                try:
+                    capture = self.finish_stationary_encoder_capture(cancel=True)
+                    finalization = capture.get("finalization") if isinstance(capture, dict) else None
+                    if not isinstance(finalization, dict) or finalization.get("sealed") is not True:
+                        self._record_event(
+                            "stationary_capture_shutdown_finalize_incomplete",
+                            source="service_shutdown",
+                            reason="stationary capture did not seal before the bounded shutdown cleanup completed",
+                            details={"capture": capture},
+                        )
+                except Exception as error:
+                    self._record_event(
+                        "stationary_capture_shutdown_finalize_failed",
+                        source="service_shutdown",
+                        reason=f"{type(error).__name__}: {error}",
+                        details={"motor_power_cut": False},
+                    )
             self.motion_speed_ladder_runtime.close(timeout=API_SHUTDOWN_RUNTIME_CLOSE_TIMEOUT_SECONDS)
             self.motion_duration_study_runtime.close(timeout=API_SHUTDOWN_RUNTIME_CLOSE_TIMEOUT_SECONDS)
             self.experiment_runtime.close(timeout=API_SHUTDOWN_RUNTIME_CLOSE_TIMEOUT_SECONDS)
@@ -4108,6 +4151,20 @@ class ApiState:
             self._status_thread.join(timeout=status_join_timeout)
             self._health_thread.join(timeout=health_join_timeout)
             self._shutdown_workers_stopped = True
+        capture_status = self.stationary_encoder_capture.status().as_dict()
+        capture_evidence = capture_status.get("evidence")
+        capture_workers_running = isinstance(capture_evidence, dict) and (
+            capture_evidence.get("workers_running") is True
+            or capture_evidence.get("poll_worker_running") is True
+        )
+        if capture_workers_running:
+            self._record_event(
+                "stationary_capture_shutdown_owner_close_deferred",
+                source="service_shutdown",
+                reason="CAN owner retained because stationary capture workers are still active",
+                details={"capture": capture_status, "owner_retained": True},
+            )
+            return
         with self.io_lock:
             self._drop_bus()
 
@@ -5649,6 +5706,10 @@ class Handler(BaseHTTPRequestHandler):
                 action = payload.get("action")
                 with self.state._motor_command_gate:
                     if action == "start":
+                        conflict = self.state.stationary_capture_experiment_conflict()
+                        if conflict is not None:
+                            self._json(HTTPStatus.CONFLICT, conflict)
+                            return
                         raw_waypoints = payload.get("waypoints")
                         if not isinstance(raw_waypoints, list):
                             raise ValueError("waypoints must be a list")
@@ -5697,6 +5758,10 @@ class Handler(BaseHTTPRequestHandler):
                 action = payload.get("action")
                 with self.state._motor_command_gate:
                     if action == "start":
+                        conflict = self.state.stationary_capture_experiment_conflict()
+                        if conflict is not None:
+                            self._json(HTTPStatus.CONFLICT, conflict)
+                            return
                         try:
                             qualification_session_id = payload.get("qualification_session_id")
                             if qualification_session_id is not None and not isinstance(qualification_session_id, str):
@@ -5744,6 +5809,10 @@ class Handler(BaseHTTPRequestHandler):
                 action = payload.get("action")
                 with self.state._motor_command_gate:
                     if action == "start":
+                        conflict = self.state.stationary_capture_experiment_conflict()
+                        if conflict is not None:
+                            self._json(HTTPStatus.CONFLICT, conflict)
+                            return
                         seed = payload.get("seed", time.time_ns() % (2**31))
                         result = self.state.experiment_runtime.start(seed)
                     elif action == "cancel":
