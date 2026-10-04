@@ -134,10 +134,6 @@ class Phase1CandidateApiAdapter:
     def axis_state(self, axis: int) -> str:
         return str(self._api.motion_runtime.state_for_axis(axis))
 
-    def set_update_rate(self, update_rate_hz: int) -> None:
-        with self._api._motor_command_gate, self._api._position_setpoint_gate:
-            self._api.motion_runtime.set_update_rate(update_rate_hz)
-
     def start_path(
         self,
         session_id: str,

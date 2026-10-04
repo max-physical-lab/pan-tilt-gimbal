@@ -255,8 +255,6 @@ class Phase1CandidateOperation:
         with self._lock:
             if cancelled.is_set() or self._cancel_intent:
                 raise RuntimeError("candidate cancelled before motion admission")
-            if cancelled.is_set() or self._cancel_intent:
-                raise RuntimeError("candidate cancelled before motion admission")
             if self.owner is None:
                 raise RuntimeError("CAN owner is not pinned")
             self._motion_start = time.monotonic()
