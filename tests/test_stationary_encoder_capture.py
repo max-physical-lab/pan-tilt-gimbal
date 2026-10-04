@@ -84,6 +84,22 @@ class _Owner:
         return object()
 
 
+class _FailingOwner(_Owner):
+    def __init__(self) -> None:
+        super().__init__()
+        self.request_count = 0
+
+    def request_encoder_poll_if_due(self, node_id: int, *, interval_seconds: float, write_timeout: float):
+        self.request_count += 1
+        if self.request_count > 2:
+            raise RuntimeError("poll scheduler disconnected")
+        return super().request_encoder_poll_if_due(
+            node_id,
+            interval_seconds=interval_seconds,
+            write_timeout=write_timeout,
+        )
+
+
 def _service(tmp_path, owner_ref, *, ready=True):
     return StationaryEncoderCaptureService(
         archive_root=tmp_path,
@@ -165,6 +181,29 @@ def test_owner_replacement_stops_polling_and_seals_partial_archive(tmp_path) -> 
     assert failed.finalization["complete"] is False
     assert replacement.polls == {1: 0, 2: 0}
     assert (tmp_path / started.session_id / "encoder-evidence" / started.session_id / "manifest.json").exists()
+
+
+def test_poll_scheduler_failure_cannot_be_finalized_as_complete(tmp_path) -> None:
+    owner = _FailingOwner()
+    service = _service(tmp_path, [owner])
+    started = service.start(poll_interval_ms=20)
+    _wait_until(lambda: service.status().state == "failed")
+
+    result = service.finalize()
+
+    assert result.state == "failed"
+    assert result.error == "RuntimeError: poll scheduler disconnected"
+    assert result.finalization is not None
+    assert result.finalization["complete"] is False
+    assert result.finalization["manifest_state"] == "partial"
+    archive = tmp_path / started.session_id / "encoder-evidence" / started.session_id
+    manifest = json.loads((archive / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["state"] == "partial"
+    events = [json.loads(line) for line in (archive / "events.jsonl").read_text(encoding="utf-8").splitlines()]
+    failure = next(row for row in events if row["name"] == "stationary_polling_failed")
+    close = next(row for row in events if row["name"] == "encoder_capture_closed")
+    assert failure["data"]["reason"] == "RuntimeError: poll scheduler disconnected"
+    assert close["data"]["session_outcome"] == "failed"
 
 
 def test_ring_overwrite_is_archived_as_explicit_gap_and_partial(tmp_path) -> None:

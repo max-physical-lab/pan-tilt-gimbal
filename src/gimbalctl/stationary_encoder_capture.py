@@ -93,6 +93,7 @@ class StationaryEncoderCaptureSession:
         self._owner: PollingOwner | None = None
         self._state = "created"
         self._error: str | None = None
+        self._poll_error: str | None = None
         self._accepted: dict[int, int] = {}
         self._skipped: dict[int, int] = {}
         self._evidence: Phase1StudyEvidenceSession | None = None
@@ -222,8 +223,10 @@ class StationaryEncoderCaptureSession:
                 elapsed = self._monotonic() - cycle_started
                 self._stop.wait(max(0.001, interval_seconds - elapsed))
         except Exception as error:
+            poll_error = f"{type(error).__name__}: {error}"
             with self._lock:
-                self._error = f"{type(error).__name__}: {error}"
+                self._poll_error = poll_error
+                self._error = poll_error
                 self._state = "failed"
             self._stop.set()
 
@@ -247,9 +250,16 @@ class StationaryEncoderCaptureSession:
                     self._state = "finalization_pending"
                     self._error = "poll worker did not stop within 5 seconds; archive remains partial"
                 return self.status()
+        with self._lock:
+            poll_error = self._poll_error
+            if poll_error is not None:
+                outcome = "failed"
+                self._finish_outcome = outcome
         evidence = self._evidence
         if evidence is None:
             raise RuntimeError("stationary Encoder capture has no evidence session")
+        if poll_error is not None:
+            self._append_event("stationary_polling_failed", {"reason": poll_error})
         self._append_event("stationary_polling_finished", {
             "outcome": outcome,
             "poll_requests_accepted": {str(k): v for k, v in self._accepted.items()},
@@ -262,7 +272,9 @@ class StationaryEncoderCaptureSession:
         )
         with self._lock:
             self._finalization = result
-            if self._state != "failed":
+            if poll_error is not None:
+                self._state = "failed"
+            elif self._state != "failed":
                 self._state = (
                     "completed"
                     if outcome == STATIONARY_ENCODER_CAPTURE_COMPLETED and result.sealed
