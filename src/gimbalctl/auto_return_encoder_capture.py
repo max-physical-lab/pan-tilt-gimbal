@@ -432,12 +432,23 @@ class AutoReturnEncoderCaptureService:
         with self._lock:
             if self._session is not None:
                 prior = self._session.status()
-                sealed = bool(prior.finalization and prior.finalization.get("sealed") is True)
+                prior_archive_exists = bool(
+                    prior.session_id is not None
+                    and (self.archive_root / prior.session_id).exists()
+                )
+                retryable_preflight_failure = (
+                    prior.state == "failed"
+                    and prior.evidence is None
+                    and prior.finalization is None
+                    and not prior_archive_exists
+                    and not any(prior.configuration_acknowledged.values())
+                    and not prior.disable_acknowledged
+                )
                 cleanup_unconfirmed = prior.session_id is not None and not all(
                     prior.disable_acknowledged.values()
                 )
                 if prior.state in {"created", "configuring", "capturing", "finalizing", "finalization_pending"} or (
-                    prior.state == "failed" and not sealed
+                    prior.state == "failed" and not retryable_preflight_failure
                 ) or cleanup_unconfirmed:
                     raise RuntimeError("an auto-return Encoder capture session is already active")
             session = AutoReturnEncoderCaptureSession(

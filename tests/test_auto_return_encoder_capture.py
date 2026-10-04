@@ -180,6 +180,40 @@ def test_preflight_refusal_does_not_configure_auto_return_or_create_archive(tmp_
     assert list(tmp_path.iterdir()) == []
 
 
+def test_preflight_failure_without_evidence_can_be_retried(tmp_path) -> None:
+    owner = _Owner()
+    ready = [False]
+    service = AutoReturnEncoderCaptureService(
+        archive_root=tmp_path,
+        preflight=lambda: {
+            "ready": ready[0],
+            "axes_to_node": {1: 1, 2: 2},
+            "axes": {"1": {"can_enabled": False, "speed_rpm": 0}, "2": {"can_enabled": False, "speed_rpm": 0}},
+            "auto_return": {"1": "disabled", "2": "disabled"},
+            "motor_commands_sent": False,
+        },
+        current_owner=lambda: owner,
+    )
+
+    with pytest.raises(RuntimeError, match="preflight"):
+        service.start(period_ms=50)
+    failed = service.status()
+    assert failed.state == "failed"
+    assert failed.evidence is None
+    assert failed.finalization is None
+    assert failed.configuration_acknowledged == {}
+    assert failed.disable_acknowledged == {}
+    assert list(tmp_path.iterdir()) == []
+
+    ready[0] = True
+    started = service.start(period_ms=50)
+    assert started.state == "capturing"
+    assert started.configuration_acknowledged == {1: True, 2: True}
+    completed = service.finalize()
+    assert completed.finalization is not None
+    assert completed.finalization["sealed"] is True
+
+
 def test_owner_replacement_forces_partial_and_does_not_configure_replacement(tmp_path) -> None:
     original, replacement = _Owner(), _Owner()
     owner_ref = [original]
@@ -207,6 +241,9 @@ def test_disable_ack_failure_is_recorded_in_partial_manifest(tmp_path) -> None:
     assert manifest["state"] == "partial"
     assert manifest["session_metadata"]["cleanup_confirmed"] is False
     assert "disable unconfirmed" in manifest["reason"]
+    assert failed.disable_acknowledged == {1: True, 2: False}
+    with pytest.raises(RuntimeError, match="already active"):
+        service.start()
 
 
 def test_archive_event_failure_forces_partial_even_when_auto_return_cleanup_acks(monkeypatch, tmp_path) -> None:
@@ -244,5 +281,12 @@ def test_failed_partial_configuration_still_attempts_disable_for_every_axis(tmp_
     with pytest.raises(RuntimeError, match="enable ACK missing"):
         service.start()
     assert owner.encoder_feedback.config_calls[-2:] == [(1, 0), (2, 0)]
-    assert service.status().finalization is not None
-    assert service.status().finalization["complete"] is False
+    failed = service.status()
+    assert failed.evidence is not None
+    assert failed.finalization is not None
+    assert failed.finalization["complete"] is False
+    assert failed.configuration_acknowledged == {1: True, 2: False}
+    assert failed.disable_acknowledged == {1: True, 2: True}
+    assert (tmp_path / failed.session_id / "encoder-evidence" / failed.session_id).exists()
+    with pytest.raises(RuntimeError, match="already active"):
+        service.start()
