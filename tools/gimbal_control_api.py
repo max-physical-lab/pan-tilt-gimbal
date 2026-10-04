@@ -15,6 +15,7 @@ import os
 import re
 import signal
 import shutil
+import stat
 import subprocess
 import sys
 import threading
@@ -58,6 +59,9 @@ import encoder_poll_capture_routes  # noqa: E402
 import phase1_candidate_routes  # noqa: E402
 from phase1_candidate_api_adapter import Phase1CandidateApiAdapter  # noqa: E402
 from phase1_candidate_service import Phase1CandidateService  # noqa: E402
+import phase1_study_routes  # noqa: E402
+from phase1_study_api_adapter import Phase1StudyApiAdapter  # noqa: E402
+from phase1_study_service import Phase1StudyService  # noqa: E402
 from gimbalctl.axis_calibration import (  # noqa: E402
     PAN_GEAR_REDUCTION_RATIO,
     motor_degrees_to_platform_degrees,
@@ -147,6 +151,7 @@ CONTROL_RUNTIME_ARTIFACT_PATHS = (
     ROOT / "src" / "gimbalctl" / "mutation_idempotency.py",
     ROOT / "src" / "gimbalctl" / "release_identity.py",
     ROOT / "src" / "gimbalctl" / "phase1_study_archive.py",
+    ROOT / "src" / "gimbalctl" / "phase1_study_archive_reader.py",
     ROOT / "src" / "gimbalctl" / "phase1_study_archive_sealing.py",
     ROOT / "src" / "gimbalctl" / "phase1_study_archive_verification.py",
     ROOT / "src" / "gimbalctl" / "phase1_study_capture_session.py",
@@ -159,15 +164,29 @@ CONTROL_RUNTIME_ARTIFACT_PATHS = (
     ROOT / "src" / "gimbalctl" / "phase1_study_evidence_reducer.py",
     ROOT / "src" / "gimbalctl" / "phase1_study_motion_acceptance.py",
     ROOT / "src" / "gimbalctl" / "phase1_study_rate_qualification.py",
+    ROOT / "src" / "gimbalctl" / "phase1_study_rate_workflow.py",
+    ROOT / "src" / "gimbalctl" / "phase1_study_path.py",
+    ROOT / "src" / "gimbalctl" / "phase1_study_search_policy.py",
+    ROOT / "src" / "gimbalctl" / "phase1_study_session_ports.py",
+    ROOT / "src" / "gimbalctl" / "phase1_study_session_recorder.py",
     ROOT / "src" / "gimbalctl" / "phase1_candidate_session.py",
     ROOT / "src" / "gimbalctl" / "phase1_candidate_control.py",
+    ROOT / "src" / "gimbalctl" / "phase1_study_control.py",
+    ROOT / "src" / "gimbalctl" / "phase1_study_coordinator.py",
+    ROOT / "src" / "gimbalctl" / "phase1_study_coordinator_contracts.py",
+    ROOT / "src" / "gimbalctl" / "phase1_study_application.py",
     ROOT / "src" / "gimbalctl" / "stationary_encoder_capture.py",
     ROOT / "src" / "gimbalctl" / "stationary_capture_preflight_evidence.py",
     ROOT / "src" / "gimbalctl" / "auto_return_encoder_capture.py",
-    ROOT / "tools" / "encoder_poll_capture_routes.py",
+    ROOT / "tools" / "gimbal_control_api.py",
     ROOT / "tools" / "encoder_auto_return_capture_routes.py",
     ROOT / "tools" / "phase1_candidate_routes.py",
     ROOT / "tools" / "phase1_candidate_api_adapter.py",
+    ROOT / "tools" / "phase1_study_api_adapter.py",
+    ROOT / "tools" / "phase1_study_service.py",
+    ROOT / "tools" / "phase1_study_routes.py",
+    ROOT / "tools" / "phase1_rate_trial_port.py",
+    ROOT / "tools" / "phase1_rate_trial_operation.py",
     ROOT / "tools" / "phase1_candidate_service.py",
     ROOT / "tools" / "phase1_candidate_operation.py",
     ROOT / "tools" / "phase1_candidate_feedback.py",
@@ -175,6 +194,7 @@ CONTROL_RUNTIME_ARTIFACT_PATHS = (
     ROOT / "tools" / "phase1_candidate_capture.py",
     ROOT / "tools" / "phase1_candidate_window.py",
     ROOT / "tools" / "phase1_candidate_evidence.py",
+    ROOT / "tools" / "encoder_poll_capture_routes.py",
     ROOT / "tools" / "gimbal_camera_host.py",
 )
 
@@ -663,6 +683,10 @@ class ApiState:
         )
         self.phase1_candidate_service = Phase1CandidateService(
             Phase1CandidateApiAdapter(self),
+            archive_root=EXPERIMENT_DATA_ROOT,
+        )
+        self.phase1_study_service = Phase1StudyService(
+            Phase1StudyApiAdapter(self),
             archive_root=EXPERIMENT_DATA_ROOT,
         )
         self._status_payload = self._initial_status()
@@ -4276,6 +4300,27 @@ class ApiState:
             self._invalidate_stationary_capture_for_emergency_stop(source="service_shutdown")
         if not getattr(self, "_shutdown_workers_stopped", False):
             candidate_service = getattr(self, "phase1_candidate_service", None)
+            study_service = getattr(self, "phase1_study_service", None)
+            if study_service is not None:
+                try:
+                    study_stopped = study_service.close(
+                        timeout_seconds=3 * API_SHUTDOWN_RUNTIME_CLOSE_TIMEOUT_SECONDS
+                    )
+                except Exception as exc:
+                    study_stopped = False
+                    self._record_event(
+                        "phase1_study_shutdown_cancel_failed",
+                        source="service_shutdown",
+                        reason="study_cancel_or_join_failed",
+                        details={"error": f"{type(exc).__name__}: {exc}"},
+                    )
+                if not study_stopped:
+                    self._record_event(
+                        "phase1_study_shutdown_worker_retained",
+                        source="service_shutdown",
+                        reason="study_worker_not_terminal_before_shutdown_deadline",
+                        details={"worker_retained": True, "can_owner_close_deferred": True},
+                    )
             if candidate_service is not None:
                 try:
                     candidate_stopped = candidate_service.close(
@@ -4371,13 +4416,24 @@ class ApiState:
             return True
         return isinstance(snapshot, dict) and snapshot.get("worker_running") is True
 
+    def _phase1_study_worker_running(self) -> bool:
+        service = getattr(self, "phase1_study_service", None)
+        if service is None:
+            return False
+        try:
+            snapshot = service.snapshot().get("experiment")
+        except Exception:
+            return True
+        return isinstance(snapshot, dict) and snapshot.get("worker_running") is True
+
     def _request_orderly_can_owner_close(self) -> None:
         deferred = False
         with self._can_owner_close_lock:
             self._can_owner_close_requested = True
             if self._can_owner_close_complete or self._can_owner_close_attempted:
                 return
-            if self._stationary_capture_workers_running() or self._phase1_candidate_worker_running():
+            if (self._stationary_capture_workers_running() or self._phase1_candidate_worker_running()
+                    or self._phase1_study_worker_running()):
                 deferred = True
                 worker = self._can_owner_close_reaper
                 if worker is None or not worker.is_alive():
@@ -4404,7 +4460,8 @@ class ApiState:
         shutdown_started_at = self._shutdown_started_at or time.monotonic()
         deadline = shutdown_started_at + API_STATIONARY_CAPTURE_REAPER_TIMEOUT_SECONDS
         while True:
-            if self._stationary_capture_workers_running() or self._phase1_candidate_worker_running():
+            if (self._stationary_capture_workers_running() or self._phase1_candidate_worker_running()
+                    or self._phase1_study_worker_running()):
                 if time.monotonic() >= deadline:
                     with self._can_owner_close_lock:
                         if self._can_owner_close_attempted or self._can_owner_close_complete:
@@ -5772,6 +5829,35 @@ class Handler(BaseHTTPRequestHandler):
             }:
                 self._json(HTTPStatus.OK, phase1_candidate_routes.status_response(self.state))
                 return
+            if path in {"/api/experiment/phase1-rate-study", "/api/experiment/phase1-rate-study/status"}:
+                self._json(HTTPStatus.OK, phase1_study_routes.status_response(self.state))
+                return
+            if path == "/api/experiment/phase1-rate-study/archive":
+                query = parse_qs(urlparse(self.path).query, keep_blank_values=True)
+                session_id = query.get("session_id", [None])[0]
+                if session_id is None:
+                    self._json(HTTPStatus.BAD_REQUEST, {"status": "error", "message": "session_id is required"})
+                    return
+                status, body = phase1_study_routes.archive_response(self.state, session_id)
+                self._json(status, body)
+                return
+            if path == "/api/experiment/phase1-rate-study/archive/artifact":
+                query = parse_qs(urlparse(self.path).query, keep_blank_values=True)
+                session_id = query.get("session_id", [None])[0]
+                name = query.get("name", [None])[0]
+                if not isinstance(session_id, str) or not isinstance(name, str):
+                    self._json(HTTPStatus.BAD_REQUEST, {"status": "error", "message": "session_id and name are required"})
+                    return
+                try:
+                    artifact = self.state.phase1_study_service.archive_artifact_path(session_id, name)
+                except ValueError as error:
+                    self._json(HTTPStatus.BAD_REQUEST, {"status": "error", "message": str(error)})
+                    return
+                except FileNotFoundError as error:
+                    self._json(HTTPStatus.NOT_FOUND, {"status": "error", "message": str(error)})
+                    return
+                self._file(artifact)
+                return
             if path in {
                 "/api/experiment/motion-duration-study",
                 "/api/experiment/motion-duration-study/status",
@@ -6008,6 +6094,10 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if path == "/api/experiment/phase1-candidate":
                 status, body = phase1_candidate_routes.post_response(self.state, payload)
+                self._json(status, body)
+                return
+            if path == "/api/experiment/phase1-rate-study":
+                status, body = phase1_study_routes.post_response(self.state, payload)
                 self._json(status, body)
                 return
             if path == "/api/motor/encoder-auto-return":
@@ -6370,7 +6460,16 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def _file(self, path: Path) -> None:
-        size = path.stat().st_size
+        before = path.lstat()
+        if stat.S_ISLNK(before.st_mode) or not stat.S_ISREG(before.st_mode):
+            raise OSError("download path is not a regular file")
+        descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        source = os.fdopen(descriptor, "rb")
+        opened = os.fstat(source.fileno())
+        if (opened.st_dev, opened.st_ino) != (before.st_dev, before.st_ino):
+            source.close()
+            raise OSError("download path changed during open")
+        size = opened.st_size
         content_type = {
             ".json": "application/json; charset=utf-8",
             ".jsonl": "application/x-ndjson; charset=utf-8",
@@ -6384,7 +6483,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(size))
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
-        with path.open("rb") as source:
+        with source:
             shutil.copyfileobj(source, self.wfile, length=1024 * 1024)
 
     def log_message(self, format: str, *args: object) -> None:

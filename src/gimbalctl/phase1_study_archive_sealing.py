@@ -26,6 +26,7 @@ COMPLETED_STUDY_OUTCOMES = frozenset(
         "insufficient_feedback",
         "insufficient_command_samples",
         "phase1_single_candidate_completed",
+        "rate_qualification_completed",
     }
 )
 STATIONARY_ENCODER_CAPTURE_COMPLETED = "stationary_encoder_capture_completed"

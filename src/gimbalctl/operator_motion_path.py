@@ -194,6 +194,37 @@ def plan_operator_t_ref_path(
     )
 
 
+def minimum_planner_duration_seconds(
+    motion_snapshot: Mapping[str, Any],
+    waypoints: Sequence[Mapping[int, float]],
+) -> float:
+    """Return the configured-limit minimum for a captured-origin route.
+
+    This is a pure read of the current planner configuration. It constructs
+    the same coordinated polynomial planner used for motion, but does not
+    acquire motion ownership or send commands.
+    """
+
+    axes = motion_snapshot.get("axes")
+    if not isinstance(axes, Mapping):
+        raise ValueError("position-control axis configuration is unavailable")
+    limits_by_axis: dict[int, AxisLimits] = {}
+    for node_id in (1, 2):
+        axis_state = axes.get(str(node_id))
+        if not isinstance(axis_state, Mapping):
+            raise ValueError(f"configured limits for axis {node_id} are unavailable")
+        limits = _snapshot_axis_limits(axis_state)
+        if limits is None:
+            raise ValueError(f"configured limits for axis {node_id} are invalid")
+        limits_by_axis[node_id] = limits
+    planner = CoordinatedWaypointPlanner(
+        limits_by_axis,
+        {1: 0.0, 2: 0.0},
+        waypoints,
+    )
+    return planner.minimum_duration_seconds
+
+
 def start_operator_t_ref_path(
     runtime: CoordinatedMotionRuntimePort,
     waypoints: Sequence[Mapping[int, float]],

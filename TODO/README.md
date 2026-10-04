@@ -15,6 +15,8 @@ Phase 0 的角速度模式要保留為獨立模式。Phase 1 的姿態模式是�
 
 **Lyra 狀態快照（2026-10-04 14:45 UTC；歷史讀回）：**當時 control runtime 的 source 與載入中的程序皆為 `f36526f`，服務健康，64/64 個 runtime artifact 相符；candidate status endpoint 回報沒有進行中的 session。這只確認該時間點的部署與服務狀態。API 提供的是單軸、單次 A→B candidate slice；Phase 1 完整路徑、100／200／500 Hz 資格流程及 `T_ref` 搜尋仍未接到 production CAN workflow，也沒有 Phase 1 實機運動結果。當時軟體回報 GPIO17 為 high、兩軸 driver disabled；這些狀態讀回不證明實際供電、保持力矩或機械是否移動。實際行程及周邊淨空仍待現場確認，因此尚未開始運動實驗。此快照不代表 Lyra 現在的狀態，也不改變下方計畫的 TODO／DONE 分類。
 
+**2026-10-05 source milestone（尚待獨立審查與部署）：**新的 worktree 已把 rate-only 100／200／500 Hz qualification 接入既有 monolithic CAN owner 與 `Phase1StudyApplication`，提供 session start/status/cancel、伺服器推導 spherical route scale / planner minimum，以及 metadata 和原始 archive artifact 下載。這只是待驗收程式碼，尚未合併、部署或碰硬體；不能據此宣稱 rate workflow 已在線上、實機可跑或任一更新率已通過。`T_ref` search operation port 仍未接線，Phase 1 真實運動實驗仍待完成。
+
 ## 工作順序與依賴
 
 0. **已完成：清理 worktree 與分支**：[完成紀錄](DONE/00-worktree-and-branch-cleanup.md)。清理範圍、處置及限制記錄在已完成計畫中。
@@ -24,9 +26,10 @@ Phase 0 的角速度模式要保留為獨立模式。Phase 1 的姿態模式是�
 2. **Encoder/CAN 收發基礎設施**：保留單一 CAN owner，建立獨立接收與位置發送排程；先驗證 polling，再驗證 SERVO42D auto-return。先做到資料新鮮、收發可觀測和不互相阻塞，才用高刷新率數據判斷控制品質。
 3. **`T_ref` 路徑尺度**：固定同一規劃曲線，以單位球 `π` 弧度路徑時間作為速度尺度；先比較 100／200／500 Hz，再固定可用更新率逐步縮小 `T_ref`。不做速度 cap 階梯或 960°/s 達標要求；現有安全與可行性邊界不變。
 4. **已完成：分頁式控制面板**：[完成紀錄](DONE/03-panel-layout-and-control-modes.md)。操作與影像分頁、速度與姿態控制模式，以及後端 T_ref 契約已部署並完成運行讀回；證據與完成範圍見紀錄。
-5. **Phase 1 實機研究**：先固定一條可重現路徑，比較 100／200／500 Hz 位置命令更新率；選定可用值後固定更新率，逐步縮小 `T_ref`，用到位、停穩和重現結果找最快可用尺度。每組後解除保持力矩，遵守行程、driver／thermal、F5 座標與現有安全檢查。
-6. **Phase 1 泛化與封存**：用多條路徑、起返方向及雙軸目標重跑有效設定，完成資料完整性和可重現性檢查。
-7. **Phase 2/3 另立工作包**：Phase 2 直接 F5 位置串流以及 Phase 3 的追蹤／手機／搖桿輸入都必須重用同一套收發、資料時間戳與模式仲裁；不提前混入 Phase 1 的性能比較。
+5. **Phase 1 rate qualification 程式切片**：目前 source milestone 等待獨立審查、整合及受支援部署；通過後先驗證 production status/start/cancel/archive 契約，再依研究流程做實機 canary 與 100／200／500 Hz qualification。此項尚未完成。
+6. **Phase 1 `T_ref` 實機研究**：rate-only vertical slice 不包含 `T_ref` 候選搜尋 operation；須先完成該接線，再固定通過的更新率逐步縮小 `T_ref`，用到位、停穩和重現結果找最快可用尺度。每組後解除保持力矩，遵守行程、driver／thermal、F5 座標與現有安全檢查。
+7. **Phase 1 泛化與封存**：用多條路徑、起返方向及雙軸目標重跑有效設定，完成資料完整性和可重現性檢查。
+8. **Phase 2/3 另立工作包**：Phase 2 直接 F5 位置串流以及 Phase 3 的追蹤／手機／搖桿輸入都必須重用同一套收發、資料時間戳與模式仲裁；不提前混入 Phase 1 的性能比較。
 
 ## 計畫文件
 

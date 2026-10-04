@@ -11,7 +11,7 @@ from dataclasses import dataclass, replace
 from enum import StrEnum
 from pathlib import Path
 import threading
-from typing import Callable
+from typing import Callable, Mapping
 
 from .phase1_study_archive import ClockAnchor
 from .phase1_study_coordinator import Phase1StudyCoordinator
@@ -22,6 +22,7 @@ from .phase1_study_coordinator_contracts import (
     RateTrialPortResult,
     RateTrialRequest,
     StudyOutcome,
+    StudyStage,
 )
 from .phase1_study_evidence_session import (
     Phase1StudyEvidenceFinalization,
@@ -84,7 +85,7 @@ class Phase1StudyApplication:
         *,
         plan: Phase1StudyPlan,
         rate_port: RateTrialOperationPort,
-        candidate_port: MotionCandidateOperationPort,
+        candidate_port: MotionCandidateOperationPort | None = None,
         archive_root: Path,
         session_id: str,
         current_feedback: Callable[[], EncoderSampleWindowSource | None],
@@ -92,8 +93,13 @@ class Phase1StudyApplication:
         cancel_active: Callable[[], None] | None = None,
         queue_capacity: int = 512,
         clock_anchor: ClockAnchor | None = None,
+        expected_encoder_source: Mapping[int, str] | None = None,
     ) -> None:
         self.plan = plan
+        if plan.stage is StudyStage.RATE_AND_T_REF_SEARCH and candidate_port is None:
+            raise ValueError("rate-and-T_ref application requires a candidate operation port")
+        if plan.stage is StudyStage.RATE_QUALIFICATION_ONLY and candidate_port is not None:
+            raise ValueError("rate-only application must not receive a candidate operation port")
         self.session_id = session_id
         self._cancel_event = threading.Event()
         self._cancel_callback_done = threading.Event()
@@ -118,6 +124,7 @@ class Phase1StudyApplication:
             current_feedback=current_feedback,
             queue_capacity=queue_capacity,
             clock_anchor=clock_anchor,
+            expected_encoder_source=expected_encoder_source,
         )
         self._recorder = Phase1StudySessionRecorder(self._evidence, session_id)
         self._rate_port = CancellableRatePort(
@@ -130,14 +137,18 @@ class Phase1StudyApplication:
             self._rate_trial_finished,
             self._operation_finished,
         )
-        self._candidate_port = CancellableCandidatePort(
-            candidate_port,
-            self._cancel_event,
-            self._dispatch_lock,
-            self._ensure_evidence_healthy,
-            self._candidate_not_dispatched,
-            self._candidate_started,
-            self._operation_finished,
+        self._candidate_port = (
+            CancellableCandidatePort(
+                candidate_port,
+                self._cancel_event,
+                self._dispatch_lock,
+                self._ensure_evidence_healthy,
+                self._candidate_not_dispatched,
+                self._candidate_started,
+                self._operation_finished,
+            )
+            if candidate_port is not None
+            else None
         )
         self._coordinator = Phase1StudyCoordinator(
             plan=plan,
@@ -211,7 +222,9 @@ class Phase1StudyApplication:
                         callback
                         for callback in (
                             self._rate_port.cancel_active_locked(),
-                            self._candidate_port.cancel_active_locked(),
+                            self._candidate_port.cancel_active_locked()
+                            if self._candidate_port is not None
+                            else None,
                         )
                         if callback is not None
                     )

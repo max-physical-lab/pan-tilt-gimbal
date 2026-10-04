@@ -21,6 +21,7 @@ from .phase1_study_path import CapturedEncoderReference, Phase1StudyPath
 
 
 class StudyOutcome(StrEnum):
+    RATE_QUALIFICATION_COMPLETED = "rate_qualification_completed"
     FASTEST_REPRODUCIBLE_T_REF = "fastest_reproducible_t_ref"
     FASTEST_WITHIN_TESTED_FLOOR = "fastest_within_tested_floor"
     # Ten candidates ended before a tested floor or real-failure bracket. The
@@ -61,6 +62,13 @@ class CandidatePurpose(StrEnum):
     REPRODUCIBILITY = "reproducibility"
 
 
+class StudyStage(StrEnum):
+    """Explicit endpoint for one Phase 1 study session."""
+
+    RATE_QUALIFICATION_ONLY = "rate_qualification_only"
+    RATE_AND_T_REF_SEARCH = "rate_and_t_ref_search"
+
+
 @dataclass(frozen=True, slots=True)
 class Phase1StudyPlan:
     """Planner inputs and the immutable operator-supplied route for one session."""
@@ -69,10 +77,13 @@ class Phase1StudyPlan:
     path_length_radians: float
     segment_fractions: tuple[float, ...]
     path: Phase1StudyPath
+    stage: StudyStage = StudyStage.RATE_AND_T_REF_SEARCH
 
     def __post_init__(self) -> None:
         if not isinstance(self.path, Phase1StudyPath):
             raise ValueError("a reproducible Phase1StudyPath is required")
+        if not isinstance(self.stage, StudyStage):
+            raise ValueError("stage must be a StudyStage")
         if not isinstance(self.segment_fractions, tuple):
             raise ValueError("segment_fractions must be an immutable tuple")
         expected_segments = 2 * len(self.path.waypoints)

@@ -17,6 +17,7 @@ from gimbalctl.phase1_study_coordinator_contracts import (
     RateTrialCompleted,
     RateTrialRequest,
     StudyOutcome,
+    StudyStage,
 )
 from gimbalctl.phase1_study_motion_acceptance import (
     EndpointAxisEvidence,
@@ -132,6 +133,27 @@ def test_top_level_runs_qualification_before_search_and_reuses_start_trials() ->
     assert result.outcome is StudyOutcome.CANDIDATE_LIMIT_REACHED
     assert result.fastest_reproducible_t_ref_seconds is None
     assert result.best_reproducible_t_ref_seconds == pytest.approx(10.0 * 0.8**9)
+
+
+def test_rate_only_stage_completes_without_candidate_port() -> None:
+    plan = Phase1StudyPlan(
+        5.0, 3.141592653589793, (0.5, 0.5), study_path(),
+        stage=StudyStage.RATE_QUALIFICATION_ONLY,
+    )
+    rate_port = FakeRatePort()
+    result = Phase1StudyCoordinator(plan=plan, rate_port=rate_port).run()
+
+    assert len(rate_port.calls) == 9
+    assert result.outcome is StudyOutcome.RATE_QUALIFICATION_COMPLETED
+    assert result.selected_update_rate_hz == 500
+    assert result.candidate_attempts == ()
+    assert result.reproducibility_attempts == ()
+    assert result.best_reproducible_t_ref_seconds is None
+
+
+def test_full_stage_requires_candidate_port() -> None:
+    with pytest.raises(ValueError, match="requires a candidate"):
+        Phase1StudyCoordinator(plan=make_plan(), rate_port=FakeRatePort())
 
 
 def test_top_level_picks_highest_rate_with_three_individual_passes() -> None:

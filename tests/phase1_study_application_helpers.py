@@ -12,6 +12,7 @@ from gimbalctl.phase1_study_coordinator_contracts import (
     Phase1StudyPlan,
     RateTrialCompleted,
     RateTrialRequest,
+    StudyStage,
 )
 from gimbalctl.phase1_study_motion_acceptance import (
     EndpointAxisEvidence,
@@ -140,12 +141,15 @@ def _application(
     cancel_active=None,
     session_id="phase1-application-test",
     archive_root=None,
+    stage=StudyStage.RATE_AND_T_REF_SEARCH,
 ) -> Phase1StudyApplication:
     feedback_source = EmptyFeedback()
     return Phase1StudyApplication(
-        plan=Phase1StudyPlan(5.0, 3.141592653589793, (0.5, 0.5), study_path()),
+        plan=Phase1StudyPlan(
+            5.0, 3.141592653589793, (0.5, 0.5), study_path(), stage=stage
+        ),
         rate_port=rate_port or FakeRatePort(),
-        candidate_port=candidate_port or FakeCandidatePort(),
+        candidate_port=(candidate_port if stage is StudyStage.RATE_QUALIFICATION_ONLY else candidate_port or FakeCandidatePort()),
         archive_root=archive_root or tmp_path,
         session_id=session_id,
         current_feedback=lambda: feedback_source,

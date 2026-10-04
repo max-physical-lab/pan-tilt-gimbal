@@ -50,6 +50,7 @@ class AxisPositionState:
     target_deg: float | None = None
     intent_sequence: int = 0
     generation: int = 0
+    reference_generation: int = 0
     last_reference: MotionReference | None = None
     command_metrics: PositionCommandMetrics = field(default_factory=PositionCommandMetrics)
     position_trace: PositionSendTrace = field(default_factory=PositionSendTrace)
@@ -81,6 +82,7 @@ class AxisPositionState:
         """Commit a reference after the runtime has validated its envelope."""
 
         self.generation += 1
+        self.reference_generation += 1
         self.motor_subdivision = motor_subdivision
         self.intent_sequence = 0
         self.reference_coordinate_counts = coordinate_counts

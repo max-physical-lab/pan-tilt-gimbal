@@ -112,17 +112,26 @@ def inspect_phase1_study_archive(
             path = root / name
             if path.is_symlink() or not path.is_file():
                 raise OSError("missing or non-regular file")
-            raw = path.read_bytes()
+            digest_builder = hashlib.sha256()
+            size_bytes_actual = 0
+            newline_count = 0
+            last_byte = b""
+            with path.open("rb") as source:
+                while chunk := source.read(1024 * 1024):
+                    digest_builder.update(chunk)
+                    size_bytes_actual += len(chunk)
+                    newline_count += chunk.count(b"\n")
+                    last_byte = chunk[-1:]
         except OSError:
             failures.append(f"archive artifact {name} is not readable after finalization")
             continue
-        digest = hashlib.sha256(raw).hexdigest()
+        digest = digest_builder.hexdigest()
         size_bytes = metadata.get("size_bytes")
-        if metadata.get("sha256") != digest or not _nonnegative_integer(size_bytes) or size_bytes != len(raw):
+        if metadata.get("sha256") != digest or not _nonnegative_integer(size_bytes) or size_bytes != size_bytes_actual:
             failures.append(f"archive artifact {name} does not match its manifest hash and size")
-        if raw and not raw.endswith(b"\n"):
+        if size_bytes_actual and last_byte != b"\n":
             failures.append(f"archive artifact {name} ends with an incomplete JSONL record")
-        if len(raw.splitlines()) != written_by_kind[kind]:
+        if newline_count != written_by_kind[kind]:
             failures.append(f"archive artifact {name} line count differs from manifest")
 
     try:

@@ -10,6 +10,8 @@ from gimbalctl.phase1_study_coordinator_contracts import (
     RateTrialCancelled,
     RateTrialFailed,
     RateTrialRequest,
+    StudyOutcome,
+    StudyStage,
 )
 from phase1_study_application_helpers import (
     FakeCandidatePort,
@@ -87,6 +89,25 @@ def test_complete_session_persists_trial_verdicts_writes_and_matching_manifest(t
     assert manifest["records"]["written_by_kind"]["event"] == len(events)
     assert manifest["records"]["written_by_kind"]["sample"] == 0
     assert all(row["data"]["schema"].startswith("phase1.") for row in events)
+
+
+def test_rate_only_session_uses_same_archive_and_lifecycle_without_candidate_port(tmp_path) -> None:
+    rate_port = FakeRatePort()
+    app = _application(tmp_path, rate_port=rate_port, stage=StudyStage.RATE_QUALIFICATION_ONLY)
+
+    app.start()
+    done = app.wait(10)
+
+    assert done.state is Phase1StudySessionState.COMPLETED
+    assert done.result is not None
+    assert done.result.outcome is StudyOutcome.RATE_QUALIFICATION_COMPLETED
+    assert done.result.selected_update_rate_hz == 500
+    assert len(rate_port.calls) == 9
+    assert done.candidate_runs_started == 0
+    assert done.finalization is not None and done.finalization.complete
+    events = _read_events(done.archive_directory)
+    assert sum(row["name"] == "rate_trial_assessed" for row in events) == 9
+    assert not any("candidate" in row["name"] for row in events)
 
 
 @pytest.mark.parametrize(

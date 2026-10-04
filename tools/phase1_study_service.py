@@ -1,0 +1,232 @@
+"""Single-session owner and lifecycle composition for Phase 1 rate qualification."""
+
+from __future__ import annotations
+
+from dataclasses import asdict
+from pathlib import Path
+import threading
+import time
+import uuid
+import math
+
+from gimbalctl.phase1_study_application import Phase1StudyApplication, Phase1StudySessionSnapshot
+from gimbalctl.phase1_study_coordinator_contracts import Phase1StudyPlan, StudyStage
+from gimbalctl.phase1_study_control import Phase1StudyControlPort
+from gimbalctl.phase1_study_archive import ClockAnchor
+from gimbalctl.phase1_study_archive_reader import read_phase1_archive
+from gimbalctl.phase1_candidate_control import CandidateOwnerBinding
+from gimbalctl.phase1_study_path import Phase1StudyPath
+from gimbalctl.pointing_geometry import PanTiltPointing, pan_tilt_coordinate_path_length_radians
+
+from phase1_rate_trial_port import Phase1RateTrialPort
+
+
+class Phase1StudyService:
+    """Admit one study lease and share the application archive/cancel lifecycle."""
+
+    def __init__(self, control: Phase1StudyControlPort, *, archive_root: Path) -> None:
+        self.control = control
+        self.archive_root = Path(archive_root)
+        self._lock = threading.RLock()
+        self._session: Phase1StudyApplication | None = None
+        self._binding: CandidateOwnerBinding | None = None
+
+    def start(self, path: Phase1StudyPath) -> dict[str, object]:
+        if not isinstance(path, Phase1StudyPath):
+            raise TypeError("a validated Phase1StudyPath is required")
+        with self._lock:
+            if self._session is not None and self._session.status().worker_running:
+                raise RuntimeError("a Phase 1 study session is already running")
+            session_id = f"phase1-rate-{uuid.uuid4().hex}"
+            self.control.reserve_study(session_id)
+            try:
+                binding = self.control.pin_study_owner(session_id)
+                source = self.control.encoder_feedback_source(binding.instance_id)
+                if source is None:
+                    raise RuntimeError("pinned CAN owner has no live Encoder feedback source")
+                points = path.round_trip_waypoints
+                segments = tuple(
+                    pan_tilt_coordinate_path_length_radians((
+                        PanTiltPointing(left.pan_degrees, left.tilt_degrees),
+                        PanTiltPointing(right.pan_degrees, right.tilt_degrees),
+                    ))
+                    for left, right in zip(points, points[1:])
+                )
+                path_length = math.fsum(segments)
+                if path_length <= 0:
+                    raise ValueError("study route must have nonzero spherical path length")
+                planner_waypoints = [
+                    {1: point.pan_degrees, 2: point.tilt_degrees}
+                    for point in points[1:]
+                ]
+                planner_minimum = self.control.planner_minimum_duration_seconds(planner_waypoints)
+                if planner_minimum <= 0:
+                    raise RuntimeError("configured planner returned a non-positive path minimum")
+                plan = Phase1StudyPlan(
+                    planner_minimum,
+                    path_length,
+                    tuple(length / path_length for length in segments),
+                    path,
+                    stage=StudyStage.RATE_QUALIFICATION_ONLY,
+                )
+                application = Phase1StudyApplication(
+                    plan=plan,
+                    rate_port=Phase1RateTrialPort(self.control, session_id, binding),
+                    candidate_port=None,
+                    archive_root=self.archive_root,
+                    session_id=session_id,
+                    current_feedback=lambda: self.control.encoder_feedback_source(binding.instance_id),
+                    cleanup_confirmed=lambda: self._cleanup_session(session_id),
+                    cancel_active=self._cancel_motion,
+                    clock_anchor=ClockAnchor.capture(),
+                    expected_encoder_source=binding.encoder_sources_by_axis,
+                )
+            except Exception:
+                self.control.abandon_study_reservation(session_id)
+                raise
+            self._binding = binding
+            self._session = application
+            snapshot = application.start()
+            if snapshot.state.value == "failed" and not snapshot.worker_running:
+                if not self._cleanup_session(session_id):
+                    raise RuntimeError(
+                        "study worker failed to start and controller cleanup is unconfirmed; "
+                        "the study lease remains held"
+                    )
+                with self._lock:
+                    self._session = None
+                raise RuntimeError(snapshot.error or "study worker failed to start")
+            return {"status": "accepted", "session": _snapshot_dict(snapshot)}
+
+    def cancel(self, session_id: str | None = None) -> dict[str, object]:
+        with self._lock:
+            session = self._session
+            if session is None:
+                raise RuntimeError("there is no Phase 1 study session")
+            if session_id is not None and session_id != session.session_id:
+                raise RuntimeError("session_id does not match the active study")
+        return {"status": "ok", "session": _snapshot_dict(session.cancel())}
+
+    def snapshot(self) -> dict[str, object]:
+        with self._lock:
+            session = self._session
+        return {"status": "ok", "experiment": None if session is None else _snapshot_dict(session.status())}
+
+    def read_archive(self, session_id: str) -> dict[str, object]:
+        self._validate_session_id(session_id)
+        directory = self.archive_root / "encoder-evidence" / session_id
+        evidence_root = self.archive_root / "encoder-evidence"
+        root = evidence_root.resolve()
+        if evidence_root.is_symlink() or directory.is_symlink():
+            raise ValueError("session archive may not be a symlink")
+        if directory.resolve(strict=False).parent != root:
+            raise ValueError("session archive path escaped the evidence root")
+        diagnostics: list[dict[str, object]] = []
+        manifest, _rows, line_counts, malformed, integrity = read_phase1_archive(
+            directory, diagnostics, include_rows=False
+        )
+        if manifest is None:
+            raise FileNotFoundError(f"Phase 1 archive is unavailable: {session_id}")
+        return {
+            "status": "ok",
+            "session_id": session_id,
+            "manifest": manifest,
+            "integrity": integrity,
+            "line_counts": line_counts,
+            "malformed_counts": malformed,
+            "diagnostics": diagnostics,
+        }
+
+    def archive_artifact_path(self, session_id: str, name: str) -> Path:
+        if name not in {"manifest.json", "events.jsonl", "samples.jsonl", "SHA256SUMS"}:
+            raise ValueError("archive artifact name is not supported")
+        self._validate_session_id(session_id)
+        root = self.archive_root / "encoder-evidence"
+        directory = root / session_id
+        if root.is_symlink() or directory.is_symlink():
+            raise ValueError("session archive and artifacts may not be symlinks")
+        resolved_root = root.resolve()
+        artifact = directory / name
+        if artifact.resolve(strict=False).parent != resolved_root / session_id:
+            raise ValueError("session archive artifact path escaped its session directory")
+        if artifact.is_symlink() or not artifact.is_file():
+            raise FileNotFoundError(f"Phase 1 archive artifact is unavailable: {name}")
+        return artifact
+
+    @staticmethod
+    def _validate_session_id(session_id: str) -> None:
+        if (not isinstance(session_id, str) or not session_id.startswith("phase1-rate-")
+                or len(session_id) > 128 or any(char not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-" for char in session_id)):
+            raise ValueError("session_id is not a Phase 1 rate-study ID")
+
+    def close(self, *, timeout_seconds: float) -> bool:
+        with self._lock:
+            session = self._session
+            lease_retained = self._binding is not None
+        if session is None:
+            return not lease_retained
+        if not session.status().worker_running:
+            return not lease_retained
+        try:
+            session.cancel()
+        finally:
+            terminal = session.wait(timeout_seconds=timeout_seconds)
+        with self._lock:
+            lease_retained = self._binding is not None
+        return not terminal.worker_running and not lease_retained
+
+    def _cancel_motion(self) -> None:
+        if not self.control.has_active_motion():
+            return
+        result = self.control.request_stop(1)
+        if result.get("status") != "stopping":
+            raise RuntimeError(f"study stop was not accepted: {result}")
+
+    def _cleanup_session(self, session_id: str) -> bool:
+        with self._lock:
+            if self._binding is None:
+                return True
+        errors: list[str] = []
+        if self.control.has_active_motion():
+            try:
+                self._cancel_motion()
+                deadline = time.monotonic() + 30.0
+                while self.control.has_active_motion() and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                if self.control.has_active_motion():
+                    errors.append("planned motion did not settle after controlled stop")
+            except Exception as error:
+                errors.append(f"stop: {type(error).__name__}: {error}")
+            if self.control.has_active_motion():
+                return False
+        for axis in (1, 2):
+            try:
+                if self.control.has_reference(axis):
+                    released = self.control.release_position_reference(axis)
+                    if released.get("status") != "ok" or self.control.has_reference(axis):
+                        errors.append(f"axis {axis} position reference did not release")
+            except Exception as error:
+                errors.append(f"axis {axis} reference: {type(error).__name__}: {error}")
+        for axis in (1, 2):
+            try:
+                result = self.control.set_can_enabled(axis, False)
+                if result.get("status") != "ok" or result.get("enabled") is not False:
+                    errors.append(f"axis {axis} torque release was not confirmed")
+                elif not self.control.can_enable_confirmed(axis, False):
+                    errors.append(f"axis {axis} disabled readback was not confirmed")
+            except Exception as error:
+                errors.append(f"axis {axis} torque release: {type(error).__name__}: {error}")
+        if errors:
+            return False
+        released = self.control.release_study_lease_if_safe(session_id, cleanup_confirmed=True)
+        if released:
+            with self._lock:
+                self._binding = None
+        return released
+
+
+def _snapshot_dict(snapshot: Phase1StudySessionSnapshot) -> dict[str, object]:
+    result = asdict(snapshot)
+    result["state"] = snapshot.state.value
+    result["archive_directory"] = None if snapshot.archive_directory is None else str(snapshot.archive_directory)
+    return result

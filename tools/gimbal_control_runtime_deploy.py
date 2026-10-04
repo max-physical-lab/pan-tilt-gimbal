@@ -63,6 +63,7 @@ ARTIFACT_PATHS = (
     "src/gimbalctl/mutation_idempotency.py",
     "src/gimbalctl/release_identity.py",
     "src/gimbalctl/phase1_study_archive.py",
+    "src/gimbalctl/phase1_study_archive_reader.py",
     "src/gimbalctl/phase1_study_archive_sealing.py",
     "src/gimbalctl/phase1_study_archive_verification.py",
     "src/gimbalctl/phase1_study_capture_session.py",
@@ -75,8 +76,17 @@ ARTIFACT_PATHS = (
     "src/gimbalctl/phase1_study_evidence_reducer.py",
     "src/gimbalctl/phase1_study_motion_acceptance.py",
     "src/gimbalctl/phase1_study_rate_qualification.py",
+    "src/gimbalctl/phase1_study_rate_workflow.py",
+    "src/gimbalctl/phase1_study_path.py",
+    "src/gimbalctl/phase1_study_search_policy.py",
+    "src/gimbalctl/phase1_study_session_ports.py",
+    "src/gimbalctl/phase1_study_session_recorder.py",
     "src/gimbalctl/phase1_candidate_session.py",
     "src/gimbalctl/phase1_candidate_control.py",
+    "src/gimbalctl/phase1_study_control.py",
+    "src/gimbalctl/phase1_study_coordinator.py",
+    "src/gimbalctl/phase1_study_coordinator_contracts.py",
+    "src/gimbalctl/phase1_study_application.py",
     "src/gimbalctl/stationary_encoder_capture.py",
     "src/gimbalctl/stationary_capture_preflight_evidence.py",
     "src/gimbalctl/auto_return_encoder_capture.py",
@@ -84,6 +94,11 @@ ARTIFACT_PATHS = (
     "tools/encoder_auto_return_capture_routes.py",
     "tools/phase1_candidate_routes.py",
     "tools/phase1_candidate_api_adapter.py",
+    "tools/phase1_study_api_adapter.py",
+    "tools/phase1_study_service.py",
+    "tools/phase1_study_routes.py",
+    "tools/phase1_rate_trial_port.py",
+    "tools/phase1_rate_trial_operation.py",
     "tools/phase1_candidate_service.py",
     "tools/phase1_candidate_operation.py",
     "tools/phase1_candidate_feedback.py",
@@ -98,7 +113,7 @@ SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 COMMIT_RE = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
 
 
-REMOTE_SOURCE = r'''
+_REMOTE_SOURCE_TEMPLATE = r'''
 from __future__ import annotations
 import base64, fcntl, hashlib, ipaddress, json, os, re, shutil, socket, stat, subprocess, sys, tarfile, tempfile, time
 from datetime import datetime, timezone
@@ -126,74 +141,7 @@ OTHER_UNITS = ("pan-tilt-gimbal-fan-api.service", "pan-tilt-gimbal-imu-observer.
 ALL_UNITS = (API_UNIT, PANEL_UNIT, CONTROL_UNIT, *OLD_API_UNITS, *OTHER_UNITS)
 CAN_LINK = Path("/dev/serial/by-id/usb-Openlight_Labs_CANable2_b158aa7_github.com_normaldotcom_canable2.git_2064337C3630-if00")
 CAN_DEVICE = str(CAN_LINK.resolve())
-ARTIFACTS = (
-    "src/gimbalctl/__init__.py",
-    "src/gimbalctl/axis_calibration.py",
-    "src/gimbalctl/can_owner_runtime.py",
-    "src/gimbalctl/can_rx_dispatcher.py",
-    "src/gimbalctl/can_tx_scheduler.py",
-    "src/gimbalctl/encoder_feedback.py",
-    "src/gimbalctl/encoder_velocity.py",
-    "src/gimbalctl/gimbal_can.py",
-    "src/gimbalctl/gimbal_sweep.py",
-    "src/gimbalctl/gimbal_sweep_runtime.py",
-    "src/gimbalctl/gpio.py",
-    "src/gimbalctl/motion.py",
-    "src/gimbalctl/axis_planner.py",
-    "src/gimbalctl/coordinated_planner.py",
-    "src/gimbalctl/coordinated_path_planning.py",
-    "src/gimbalctl/axis_position_state.py",
-    "src/gimbalctl/motion_profiles.py",
-    "src/gimbalctl/motion_types.py",
-    "src/gimbalctl/motion_runtime.py",
-    "src/gimbalctl/motion_feedback_cycle.py",
-    "src/gimbalctl/motion_feedback_cycle_capture.py",
-    "src/gimbalctl/motion_axis_profiles.py",
-    "src/gimbalctl/position_feedback.py",
-    "src/gimbalctl/position_coordinates.py",
-    "src/gimbalctl/position_controller.py",
-    "src/gimbalctl/motion_snapshot.py",
-    "src/gimbalctl/motion_trace.py",
-    "src/gimbalctl/coordinated_retarget.py",
-    "src/gimbalctl/operator_motion_path.py",
-    "src/gimbalctl/pointing_geometry.py",
-    "src/gimbalctl/trajectory_polynomial.py",
-    "src/gimbalctl/motion_speed_ladder_runtime.py",
-    "src/gimbalctl/motion_duration_study_runtime.py",
-    "src/gimbalctl/mutation_idempotency.py",
-    "src/gimbalctl/release_identity.py",
-    "src/gimbalctl/phase1_study_archive.py",
-    "src/gimbalctl/phase1_study_archive_sealing.py",
-    "src/gimbalctl/phase1_study_archive_verification.py",
-    "src/gimbalctl/phase1_study_capture_session.py",
-    "src/gimbalctl/phase1_study_encoder_capture.py",
-    "src/gimbalctl/phase1_study_encoder_evidence.py",
-    "src/gimbalctl/phase1_study_evidence_session.py",
-    "src/gimbalctl/phase1_study_evidence_archive.py",
-    "src/gimbalctl/phase1_study_evidence_archive_schema.py",
-    "src/gimbalctl/phase1_study_evidence_window.py",
-    "src/gimbalctl/phase1_study_evidence_reducer.py",
-    "src/gimbalctl/phase1_study_motion_acceptance.py",
-    "src/gimbalctl/phase1_study_rate_qualification.py",
-    "src/gimbalctl/phase1_candidate_session.py",
-    "src/gimbalctl/phase1_candidate_control.py",
-    "src/gimbalctl/stationary_encoder_capture.py",
-    "src/gimbalctl/stationary_capture_preflight_evidence.py",
-    "src/gimbalctl/auto_return_encoder_capture.py",
-    "tools/gimbal_control_api.py",
-    "tools/encoder_auto_return_capture_routes.py",
-    "tools/phase1_candidate_routes.py",
-    "tools/phase1_candidate_api_adapter.py",
-    "tools/phase1_candidate_service.py",
-    "tools/phase1_candidate_operation.py",
-    "tools/phase1_candidate_feedback.py",
-    "tools/phase1_candidate_cleanup.py",
-    "tools/phase1_candidate_capture.py",
-    "tools/phase1_candidate_window.py",
-    "tools/phase1_candidate_evidence.py",
-    "tools/encoder_poll_capture_routes.py",
-    "tools/gimbal_camera_host.py",
-)
+ARTIFACTS = __CONTROL_RUNTIME_ARTIFACTS__
 DROPIN_MARKER = b"# Managed by the manifest-bound gimbal control-runtime release adapter.\n"
 FIREWALL_ARGS = ["-i", "tailscale0", "-p", "tcp", "-d", TAILNET_IP, "--dport", "8765", "-j", "DROP"]
 PREFLIGHT_CHECKS = (
@@ -961,6 +909,14 @@ except Exception as error:
     print(json.dumps({"status":"error", "error":f"{type(error).__name__}: {error}"}, sort_keys=True, separators=(",", ":")))
     raise SystemExit(2)
 '''
+
+_ARTIFACT_TUPLE_SOURCE = "(\n" + "".join(
+    f"    {json.dumps(path)},\n" for path in ARTIFACT_PATHS
+) + ")"
+REMOTE_SOURCE = _REMOTE_SOURCE_TEMPLATE.replace(
+    "__CONTROL_RUNTIME_ARTIFACTS__", _ARTIFACT_TUPLE_SOURCE, 1
+)
+
 
 
 class DeployError(RuntimeError):

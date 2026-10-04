@@ -1,12 +1,17 @@
 # `T_ref` 姿態路徑規劃與 Phase 1 研究
 
-## 2026-10-04 implementation status — verified at `f36526f`
+## 2026-10-05 implementation status — source milestone, deployment pending
 
-**Phase 1 is not complete.** The source and Lyra runtime now include a deployed single-candidate canary slice, but the full rate-qualification and `T_ref` search workflows are still offline-only and are not connected to a production CAN adapter or session API. No Phase 1 movement results have been established.
+**Phase 1 is not complete.** This worktree adds production wiring for the rate-qualification-only workflow through the existing monolithic API/CAN owner: validated coupled round-trip path input, server-derived spherical path scale and configured-limit planner minimum, the existing `Phase1StudyApplication` lifecycle, start/status/cancel, metadata read and streamed archive artifact download. Per-trial cleanup disables both drivers and confirms readback while the session lease remains held between trials. The API source, artifact identity, release adapter, and tests are being prepared for independent review. This is a source-only milestone: it has not been merged, deployed, or run against hardware, so it proves neither live endpoint availability nor any movement result.
 
-- The production API exposes `GET /api/experiment/phase1-candidate/status` and `POST /api/experiment/phase1-candidate` for starting or cancelling one candidate. This is a **single-axis, single A→B candidate**, not the planned round-trip path, multi-waypoint session, 100/200/500 Hz qualification, or `T_ref` search.
+- The rate-only stage runs the fixed 100/200/500 Hz qualification sequence and terminates normally after rate qualification; it does not start `T_ref` search.
+- The `T_ref` search workflow remains offline-only and has no production candidate operation adapter in this milestone.
+- Production trial code has fake-only tests. No physical motion, encoder-rate qualification, torque-release canary, or real archive was run; real-motion qualification remains incomplete.
+- The 2026-10-04 runtime snapshot below is historical context only. It does not establish the current Lyra source, process, API endpoints, or hardware state.
+
+- The production API previously exposed `GET /api/experiment/phase1-candidate/status` and `POST /api/experiment/phase1-candidate` for one single-axis candidate. The new rate-only session API is source-wired in this worktree but awaits review and deployment.
 - The candidate operation uses the existing monolithic CAN owner, captures fresh references and candidate feedback, performs controlled stop/settle and driver cleanup, and writes append-only evidence. The API accepts a boolean torque-release canary acknowledgement; it does not perform the planned multi-trial workflow on the operator's behalf.
-- `Phase1RateQualificationWorkflow`, `Phase1TRefSearchWorkflow`, and the coordinator/application exist as offline components and are tested with fake ports. No production adapter composes them with the live CAN owner.
+- `Phase1RateQualificationWorkflow` is now composed with the monolithic owner in source. `Phase1TRefSearchWorkflow` remains offline and unconnected.
 - The official Lyra status check at **2026-10-04 14:45 UTC** reported runtime source and loaded process at `f36526f`, 64 release artifacts with no differences, and a healthy control service. The candidate status endpoint reported no active session. This verifies deployment and endpoint availability only; it is not evidence that any candidate moved or passed.
 - At that same readback, both motor drivers reported disabled, GPIO17 reported high, and idle Encoder polling was approximately 1 Hz. These idle observations do not qualify moving-command or Encoder rates. GPIO state does not prove supply voltage or holding torque.
 - Physical path clearance remains unconfirmed. Before any movement trial, an operator must verify the actual mechanism, wiring, and surrounding clearance and complete the supervised torque-release canary. Until then, hardware motion, rate qualification, and `T_ref` search must not start. Offline workflow integration, fake-port testing, and read-only archive review can proceed.

@@ -1,0 +1,69 @@
+"""HTTP payload boundary for Phase 1 rate qualification sessions."""
+
+from __future__ import annotations
+
+from http import HTTPStatus
+from typing import Any, Mapping, Protocol
+
+from gimbalctl.phase1_study_path import PanTiltWaypoint, Phase1StudyPath, TorqueReleaseCanaryAcknowledgement
+
+
+class StudyApiState(Protocol):
+    phase1_study_service: Any
+
+
+def status_response(state: StudyApiState) -> dict[str, object]:
+    return state.phase1_study_service.snapshot()
+
+
+def archive_response(state: StudyApiState, session_id: str) -> tuple[HTTPStatus, dict[str, object]]:
+    try:
+        return HTTPStatus.OK, state.phase1_study_service.read_archive(session_id)
+    except ValueError as error:
+        return HTTPStatus.BAD_REQUEST, {"status": "error", "message": str(error)}
+    except FileNotFoundError as error:
+        return HTTPStatus.NOT_FOUND, {"status": "error", "message": str(error)}
+
+
+def post_response(
+    state: StudyApiState, payload: Mapping[str, Any]
+) -> tuple[HTTPStatus, dict[str, object]]:
+    action = payload.get("action")
+    try:
+        if action == "start":
+            expected = {
+                "action", "waypoints", "torque_release_canary_confirmation",
+                "torque_release_canary_acknowledged_at_utc",
+            }
+            if set(payload) != expected:
+                raise ValueError("start requires exactly the Phase 1 rate-study fields")
+            path = _path(payload)
+            return HTTPStatus.ACCEPTED, state.phase1_study_service.start(path)
+        if action == "cancel":
+            if set(payload) - {"action", "session_id"}:
+                raise ValueError("cancel accepts only action and optional session_id")
+            session_id = payload.get("session_id")
+            if session_id is not None and (not isinstance(session_id, str) or not session_id):
+                raise ValueError("session_id must be a non-empty string when provided")
+            return HTTPStatus.OK, state.phase1_study_service.cancel(session_id)
+        raise ValueError("action must be start or cancel")
+    except (TypeError, ValueError) as error:
+        return HTTPStatus.BAD_REQUEST, {"status": "error", "message": str(error)}
+    except RuntimeError as error:
+        return HTTPStatus.CONFLICT, {"status": "error", "message": str(error)}
+
+
+def _path(payload: Mapping[str, Any]) -> Phase1StudyPath:
+    raw_waypoints = payload["waypoints"]
+    if not isinstance(raw_waypoints, list):
+        raise ValueError("waypoints must be an array")
+    waypoints = []
+    for index, item in enumerate(raw_waypoints):
+        if not isinstance(item, Mapping) or set(item) != {"pan_degrees", "tilt_degrees"}:
+            raise ValueError(f"waypoints[{index}] requires pan_degrees and tilt_degrees")
+        waypoints.append(PanTiltWaypoint(item["pan_degrees"], item["tilt_degrees"]))
+    acknowledgement = TorqueReleaseCanaryAcknowledgement(
+        payload["torque_release_canary_confirmation"],
+        payload["torque_release_canary_acknowledged_at_utc"],
+    )
+    return Phase1StudyPath(tuple(waypoints), acknowledgement)

@@ -319,7 +319,9 @@ def test_control_runtime_artifact_closure_covers_api_imports_and_runtime_identit
     assert required_imports <= release_artifacts
 
     package_artifacts = tuple(path for path in release.CONTROL_RUNTIME_ARTIFACTS if path.startswith("src/gimbalctl/"))
+    assert _control_api_identity_paths() == release.CONTROL_RUNTIME_ARTIFACTS
     assert set(_control_api_identity_paths()) == set(package_artifacts) | {
+        "tools/gimbal_control_api.py",
         "tools/gimbal_camera_host.py",
         "tools/encoder_auto_return_capture_routes.py",
         "tools/encoder_poll_capture_routes.py",
@@ -332,6 +334,11 @@ def test_control_runtime_artifact_closure_covers_api_imports_and_runtime_identit
         "tools/phase1_candidate_capture.py",
         "tools/phase1_candidate_window.py",
         "tools/phase1_candidate_evidence.py",
+        "tools/phase1_study_api_adapter.py",
+        "tools/phase1_study_service.py",
+        "tools/phase1_study_routes.py",
+        "tools/phase1_rate_trial_port.py",
+        "tools/phase1_rate_trial_operation.py",
     }
     assert set(package_artifacts) <= release.CONTROL_RUNTIME_PATHS
     assert release.CONTROL_RUNTIME_ARTIFACTS == control_runtime_deploy.ARTIFACT_PATHS
@@ -730,7 +737,7 @@ def test_control_runtime_api_facade_and_local_panel_paths_have_explicit_owners()
     assert release.component_for_path("tools/gimbal_encoder_log_report.py") == "operator-tools"
     assert release.component_for_path("tools/motion_duration_study_report.py") == "operator-tools"
     assert release.component_for_path("tools/phase1_encoder_archive_report.py") == "operator-tools"
-    assert release.component_for_path("src/gimbalctl/phase1_study_coordinator.py") == "experiment-evidence"
+    assert release.component_for_path("src/gimbalctl/phase1_study_coordinator.py") == "gimbal-control-runtime"
     assert release.component_for_path("src/gimbalctl/position_stream_coordinator.py") == "experiment-evidence"
     assert release.COMPONENTS["experiment-evidence"]["supported"] is False
     assert release.COMPONENTS["gimbal-control-runtime"]["supported"] is True
@@ -909,6 +916,43 @@ def test_control_runtime_manifest_pins_exact_monolithic_artifacts_and_service(
         "src/gimbalctl/pointing_geometry.py",
         "tools/gimbal_control_api.py",
     }
+
+
+def test_control_runtime_verify_uses_only_monolithic_release_adapter(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / release.REPOSITORY_NAME
+    root.mkdir()
+    git, wrapper, engine = make_control_runtime_git()
+    monkeypatch.setattr(release, "APPROVED_CONTROL_RUNTIME_DEPLOYER_SHA256", hashlib.sha256(wrapper).hexdigest())
+    monkeypatch.setattr(release, "APPROVED_CONTROL_RUNTIME_ENGINE_SHA256", hashlib.sha256(engine).hexdigest())
+    manifest = release.build_manifest(
+        root, "base", git=git, selected_component="gimbal-control-runtime"
+    )
+    remote_result = {
+        "passed": True,
+        "checks": {"api_status_ready": True, "loaded_artifact_hashes_match": True},
+        "process": {"pid": 123, "release_id": "release-test"},
+        "api_status": {"status": "ok"},
+        "services": {"pan-tilt-gimbal-api.service": "active"},
+        "rollback_supported": True,
+    }
+    with (
+        patch.object(release, "revalidate_manifest"),
+        patch.object(release, "_run_control_runtime_adapter", return_value=remote_result) as adapter,
+        patch.object(
+            release.gimbal_release_status,
+            "collect_runtime_status",
+            side_effect=AssertionError("runtime comparison is not component verification"),
+        ),
+    ):
+        result = release.verify_release(root, manifest)
+
+    adapter.assert_called_once()
+    assert adapter.call_args.args[1] == "verify"
+    assert result["passed"] is True
+    assert result["components"][0]["id"] == "gimbal-control-runtime"
+    assert result["components"][0]["rollback_supported"] is True
 
 
 def make_control_runtime_preflight(manifest: dict) -> dict:

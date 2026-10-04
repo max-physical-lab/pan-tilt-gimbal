@@ -11,6 +11,7 @@ from .phase1_study_archive_verification import inspect_phase1_study_archive
 
 EXPECTED_FILES = {"event": "events.jsonl", "sample": "samples.jsonl"}
 MAX_DIAGNOSTICS = 100
+MAX_MANIFEST_BYTES = 1024 * 1024
 
 
 def diagnostic(diagnostics: list[dict[str, Any]], file: str, line: int, reason: str) -> None:
@@ -24,7 +25,7 @@ def _reject_json_constant(value: str) -> None:
 
 def _read_json(path: Path, diagnostics: list[dict[str, Any]]) -> dict[str, Any] | None:
     try:
-        if path.is_symlink() or not path.is_file():
+        if path.is_symlink() or not path.is_file() or path.stat().st_size > MAX_MANIFEST_BYTES:
             raise OSError("missing or non-regular file")
         value = json.loads(path.read_text(encoding="utf-8"), parse_constant=_reject_json_constant)
     except (OSError, UnicodeError, json.JSONDecodeError, ValueError) as error:
@@ -39,6 +40,8 @@ def _read_json(path: Path, diagnostics: list[dict[str, Any]]) -> dict[str, Any] 
 def _read_jsonl(
     path: Path,
     diagnostics: list[dict[str, Any]],
+    *,
+    collect_rows: bool,
 ) -> tuple[list[tuple[int, Any]], int, int]:
     rows: list[tuple[int, Any]] = []
     line_count = 0
@@ -55,7 +58,8 @@ def _read_jsonl(
                     malformed_count += 1
                     diagnostic(diagnostics, path.name, line_number, f"malformed JSONL row: {error}")
                     continue
-                rows.append((line_number, value))
+                if collect_rows:
+                    rows.append((line_number, value))
     except (OSError, UnicodeError) as error:
         diagnostic(diagnostics, path.name, 0, f"cannot read JSONL: {error}")
     return rows, line_count, malformed_count
@@ -64,6 +68,8 @@ def _read_jsonl(
 def read_phase1_archive(
     directory: Path,
     diagnostics: list[dict[str, Any]],
+    *,
+    include_rows: bool = True,
 ) -> tuple[
     dict[str, Any] | None,
     dict[str, list[tuple[int, Any]]],
@@ -79,7 +85,7 @@ def read_phase1_archive(
     malformed_counts: dict[str, int] = {}
     for kind, name in EXPECTED_FILES.items():
         rows_by_kind[kind], line_counts[name], malformed_counts[name] = _read_jsonl(
-            directory / name, diagnostics
+            directory / name, diagnostics, collect_rows=include_rows
         )
     expected_state = manifest.get("state") if isinstance(manifest, dict) else None
     if not isinstance(expected_state, str) or expected_state not in {"complete", "partial"}:
