@@ -9,6 +9,8 @@ from typing import Any, Callable, Mapping
 
 from .phase1_study_archive import ClockAnchor, Phase1StudyArchive
 from .phase1_study_archive_sealing import Phase1StudyArchiveSealer
+from .phase1_study_evidence_archive import archive_phase1_evidence_window
+from .phase1_study_evidence_window import Phase1EvidenceWindowBuild
 from .phase1_study_capture_session import (
     Phase1StudyCaptureError,
     Phase1StudyCaptureSession,
@@ -250,6 +252,27 @@ class Phase1StudyEvidenceSession:
             with self._lock:
                 self._capture_closed = result.closed
             return result
+
+    def append_evidence_window(
+        self,
+        build: Phase1EvidenceWindowBuild,
+        *,
+        window_id: str,
+        archived_at_monotonic_ns: int,
+    ) -> tuple[int, ...]:
+        """Append normalized source traces before final archive sealing."""
+        with self._lifecycle_lock:
+            with self._lock:
+                archive = self._archive
+                finalized = self._finalization is not None
+            if archive is None or finalized:
+                raise RuntimeError("Phase 1 evidence archive is unavailable or already sealed")
+            return archive_phase1_evidence_window(
+                archive,
+                build,
+                window_id=window_id,
+                archived_at_monotonic_ns=archived_at_monotonic_ns,
+            )
 
     def append_event(self, name: str, *, monotonic_ns: int, data: dict[str, object]) -> int:
         """Append a study lifecycle or assessment event to this session archive."""

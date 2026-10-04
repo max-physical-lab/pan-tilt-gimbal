@@ -108,12 +108,12 @@ def _sources() -> tuple[F5TraceSnapshot, RawEncoderSnapshot, SettleCycleSnapshot
             read_cycle_id=index,
             owner_instance_id="owner-1",
             status=MotionReadbackCycleStatus.COMPLETE,
-            cycle_started_monotonic_ns=int((10.0 + (index - 1) * 0.09) * 1e9),
-            encoder_request_started_monotonic_ns=int((10.0 + (index - 1) * 0.09) * 1e9),
-            encoder_received_monotonic_ns=int((10.0 + (index - 1) * 0.09 + 0.001) * 1e9),
+            cycle_started_monotonic_ns=int((10.13 + (index - 1) * 0.11) * 1e9),
+            encoder_request_started_monotonic_ns=int((10.13 + (index - 1) * 0.11) * 1e9),
+            encoder_received_monotonic_ns=int((10.13 + (index - 1) * 0.11 + 0.001) * 1e9),
             coordinate_counts=index * 100,
-            speed_request_started_monotonic_ns=int((10.0 + (index - 1) * 0.09 + 0.002) * 1e9),
-            speed_received_monotonic_ns=int((10.0 + (index - 1) * 0.09 + 0.003) * 1e9),
+            speed_request_started_monotonic_ns=int((10.13 + (index - 1) * 0.11 + 0.002) * 1e9),
+            speed_received_monotonic_ns=int((10.13 + (index - 1) * 0.11 + 0.003) * 1e9),
             speed_rpm=0,
         )
         for index in (1, 2, 3)
@@ -159,15 +159,19 @@ def test_builds_complete_window_from_receipts_raw_samples_and_paired_cycles() ->
     assert result.policy_evidence.rate.encoder_rate_hz is not None
     assert [row["read_cycle_id"] for row in result.window.settle_rows] == [1, 2, 3]
     assert len(result.policy_evidence.motion.axes[0].endpoint_samples) == 3
+    assert max(row["monotonic"] for row in result.window.settle_rows) > _request().window_end_monotonic_seconds
+    assert min(row["monotonic"] for row in result.window.settle_rows) > max(
+        row["write_completed_monotonic_seconds"] for row in result.window.f5_rows
+    )
     first_encoder = result.window.encoder_0x35_rows[0]
     assert first_encoder["raw_frame_data_hex"] == "35"
     assert first_encoder["request_sequence"] == 1
     first_31 = result.window.settle_rows[0]
     first_32 = result.window.speed_rows[0]
     assert first_31["coordinate_counts"] == 100
-    assert first_31["received_monotonic_ns"] == 10_001_000_000
+    assert first_31["received_monotonic_ns"] == 10_131_000_000
     assert first_32["speed_rpm"] == 0
-    assert first_32["received_monotonic_ns"] == 10_003_000_000
+    assert first_32["received_monotonic_ns"] == 10_133_000_000
 
 
 def test_owner_change_and_unpinned_owner_are_insufficient_provenance() -> None:
@@ -204,6 +208,30 @@ def test_feedback_cycle_owner_change_is_reported() -> None:
     result = build_phase1_evidence_window(_request(), f5=f5, raw_encoder=raw, settle=settle)
 
     assert "feedback_cycle_owner_mismatch" in result.integrity_gaps
+
+
+def test_settle_cycles_after_moving_window_are_accepted_but_pre_motion_cycles_fail_closed() -> None:
+    f5, raw, settle = _sources()
+    valid = build_phase1_evidence_window(_request(), f5=f5, raw_encoder=raw, settle=settle)
+    assert valid.complete
+    assert max(row["monotonic"] for row in valid.window.settle_rows) > _request().window_end_monotonic_seconds
+
+    early_cycles = tuple(
+        replace(
+            cycle,
+            cycle_started_monotonic_ns=int((10.0 + index * 0.01) * 1e9),
+            encoder_request_started_monotonic_ns=int((10.0 + index * 0.01) * 1e9),
+            encoder_received_monotonic_ns=int((10.0 + index * 0.01 + 0.001) * 1e9),
+            speed_request_started_monotonic_ns=int((10.0 + index * 0.01 + 0.002) * 1e9),
+            speed_received_monotonic_ns=int((10.0 + index * 0.01 + 0.003) * 1e9),
+        )
+        for index, cycle in enumerate(settle.cycles)
+    )
+    invalid = build_phase1_evidence_window(
+        _request(), f5=f5, raw_encoder=raw, settle=replace(settle, cycles=early_cycles)
+    )
+    assert not invalid.complete
+    assert "settle_feedback_precedes_last_moving_f5_receipt" in invalid.integrity_gaps
 
 
 def test_mixed_encoder_stream_generations_are_preserved_for_reducer() -> None:

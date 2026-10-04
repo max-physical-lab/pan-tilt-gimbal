@@ -55,6 +55,8 @@ from gimbalctl.stationary_encoder_capture import StationaryEncoderCaptureService
 from gimbalctl.auto_return_encoder_capture import AutoReturnEncoderCaptureService  # noqa: E402
 import encoder_auto_return_capture_routes  # noqa: E402
 import encoder_poll_capture_routes  # noqa: E402
+import phase1_candidate_routes  # noqa: E402
+from phase1_candidate_service import Phase1CandidateService  # noqa: E402
 from gimbalctl.axis_calibration import (  # noqa: E402
     PAN_GEAR_REDUCTION_RATIO,
     motor_degrees_to_platform_degrees,
@@ -150,11 +152,22 @@ CONTROL_RUNTIME_ARTIFACT_PATHS = (
     ROOT / "src" / "gimbalctl" / "phase1_study_encoder_capture.py",
     ROOT / "src" / "gimbalctl" / "phase1_study_encoder_evidence.py",
     ROOT / "src" / "gimbalctl" / "phase1_study_evidence_session.py",
+    ROOT / "src" / "gimbalctl" / "phase1_study_evidence_archive.py",
+    ROOT / "src" / "gimbalctl" / "phase1_study_evidence_archive_schema.py",
+    ROOT / "src" / "gimbalctl" / "phase1_study_evidence_window.py",
+    ROOT / "src" / "gimbalctl" / "phase1_study_evidence_reducer.py",
+    ROOT / "src" / "gimbalctl" / "phase1_study_motion_acceptance.py",
+    ROOT / "src" / "gimbalctl" / "phase1_study_rate_qualification.py",
+    ROOT / "src" / "gimbalctl" / "phase1_candidate_session.py",
     ROOT / "src" / "gimbalctl" / "stationary_encoder_capture.py",
     ROOT / "src" / "gimbalctl" / "stationary_capture_preflight_evidence.py",
     ROOT / "src" / "gimbalctl" / "auto_return_encoder_capture.py",
     ROOT / "tools" / "encoder_poll_capture_routes.py",
     ROOT / "tools" / "encoder_auto_return_capture_routes.py",
+    ROOT / "tools" / "phase1_candidate_routes.py",
+    ROOT / "tools" / "phase1_candidate_service.py",
+    ROOT / "tools" / "phase1_candidate_operation.py",
+    ROOT / "tools" / "phase1_candidate_evidence.py",
     ROOT / "tools" / "gimbal_camera_host.py",
 )
 
@@ -640,6 +653,10 @@ class ApiState:
                 axis, after_sequence=after, limit=limit
             ),
             runtime_identity=lambda: copy.deepcopy(getattr(self, "runtime_identity", None)),
+        )
+        self.phase1_candidate_service = Phase1CandidateService(
+            self,
+            archive_root=EXPERIMENT_DATA_ROOT,
         )
         self._status_payload = self._initial_status()
         self._record_event(
@@ -1797,12 +1814,13 @@ class ApiState:
         *,
         t_ref_seconds: float,
         update_rate_hz: int,
+        experiment_session_id: str | None = None,
     ) -> dict[str, Any]:
         """Scale one coupled operator path from its captured-reference coordinates."""
 
         with self._motor_command_gate:
             with self._experiment_lock:
-                if self._experiment_session_id is not None:
+                if self._experiment_session_id is not None and self._experiment_session_id != experiment_session_id:
                     return {
                         "status": "blocked",
                         "reason": "a CAN experiment owns the control channel",
@@ -4250,6 +4268,27 @@ class ApiState:
         if getattr(self, "_stationary_encoder_capture_reserved", False):
             self._invalidate_stationary_capture_for_emergency_stop(source="service_shutdown")
         if not getattr(self, "_shutdown_workers_stopped", False):
+            candidate_service = getattr(self, "phase1_candidate_service", None)
+            if candidate_service is not None:
+                try:
+                    candidate_stopped = candidate_service.close(
+                        timeout_seconds=3 * API_SHUTDOWN_RUNTIME_CLOSE_TIMEOUT_SECONDS
+                    )
+                except Exception as exc:
+                    candidate_stopped = False
+                    self._record_event(
+                        "phase1_candidate_shutdown_cancel_failed",
+                        source="service_shutdown",
+                        reason="candidate_cancel_or_join_failed",
+                        details={"error": f"{type(exc).__name__}: {exc}"},
+                    )
+                if not candidate_stopped:
+                    self._record_event(
+                        "phase1_candidate_shutdown_worker_retained",
+                        source="service_shutdown",
+                        reason="candidate_worker_not_terminal_before_shutdown_deadline",
+                        details={"worker_retained": True, "can_owner_close_deferred": True},
+                    )
             self.motion_speed_ladder_runtime.close(timeout=API_SHUTDOWN_RUNTIME_CLOSE_TIMEOUT_SECONDS)
             self.motion_duration_study_runtime.close(timeout=API_SHUTDOWN_RUNTIME_CLOSE_TIMEOUT_SECONDS)
             self.experiment_runtime.close(timeout=API_SHUTDOWN_RUNTIME_CLOSE_TIMEOUT_SECONDS)
@@ -4315,13 +4354,23 @@ class ApiState:
                 return True
         return False
 
+    def _phase1_candidate_worker_running(self) -> bool:
+        service = getattr(self, "phase1_candidate_service", None)
+        if service is None:
+            return False
+        try:
+            snapshot = service.snapshot().get("experiment")
+        except Exception:
+            return True
+        return isinstance(snapshot, dict) and snapshot.get("worker_running") is True
+
     def _request_orderly_can_owner_close(self) -> None:
         deferred = False
         with self._can_owner_close_lock:
             self._can_owner_close_requested = True
             if self._can_owner_close_complete or self._can_owner_close_attempted:
                 return
-            if self._stationary_capture_workers_running():
+            if self._stationary_capture_workers_running() or self._phase1_candidate_worker_running():
                 deferred = True
                 worker = self._can_owner_close_reaper
                 if worker is None or not worker.is_alive():
@@ -4336,8 +4385,8 @@ class ApiState:
                 self._record_event(
                     "stationary_capture_shutdown_owner_close_deferred",
                     source="service_shutdown",
-                    reason="CAN owner retained until stationary capture workers terminate",
-                    details={"owner_retained": True},
+                    reason="CAN owner retained until active capture and candidate workers terminate",
+                    details={"owner_retained": True, "candidate_worker_active": self._phase1_candidate_worker_running()},
                 )
             except Exception:
                 pass
@@ -4348,7 +4397,7 @@ class ApiState:
         shutdown_started_at = self._shutdown_started_at or time.monotonic()
         deadline = shutdown_started_at + API_STATIONARY_CAPTURE_REAPER_TIMEOUT_SECONDS
         while True:
-            if self._stationary_capture_workers_running():
+            if self._stationary_capture_workers_running() or self._phase1_candidate_worker_running():
                 if time.monotonic() >= deadline:
                     with self._can_owner_close_lock:
                         if self._can_owner_close_attempted or self._can_owner_close_complete:
@@ -5711,6 +5760,12 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(HTTPStatus.OK, encoder_auto_return_capture_routes.status_response(self.state))
                 return
             if path in {
+                "/api/experiment/phase1-candidate",
+                "/api/experiment/phase1-candidate/status",
+            }:
+                self._json(HTTPStatus.OK, phase1_candidate_routes.status_response(self.state))
+                return
+            if path in {
                 "/api/experiment/motion-duration-study",
                 "/api/experiment/motion-duration-study/status",
             }:
@@ -5942,6 +5997,10 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if path == "/api/experiment/encoder-auto-return-capture":
                 status, body = encoder_auto_return_capture_routes.post_response(self.state, payload)
+                self._json(status, body)
+                return
+            if path == "/api/experiment/phase1-candidate":
+                status, body = phase1_candidate_routes.post_response(self.state, payload)
                 self._json(status, body)
                 return
             if path == "/api/motor/encoder-auto-return":

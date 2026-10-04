@@ -1,5 +1,9 @@
 # `T_ref` 姿態路徑規劃與 Phase 1 研究
 
+## 2026-10-04 implementation status
+
+正在接入第一個單次受控實機 candidate vertical slice：API admission、現有 monolithic CAN owner adapter、受控 stop/settle、F5/0x35/paired feedback evidence 與 append-only archive。此切片只提供單軸 A→B canary，不代表 Phase 1 搜尋 workflow 已完成。API、release inventory、整合測試和取消/失敗封存路徑仍在實作與驗證；未部署、未操作 Lyra 或實機，勿由目前修改推論硬體實驗已可執行。完成此切片後仍需接回既有 Phase 1 offline application/coordinator，實作更新率資格和 T_ref 搜尋，再進入 release gate。
+
 本計畫把速度尺度定義為沿固定規劃曲線走完單位球上 `π` 弧度所需時間 `T_ref`。實驗先比較位置命令更新率，再固定通過的更新率、路徑與曲線，逐步縮短 `T_ref`，找出最快且可重現到位、停穩的尺度。
 
 > **現行政策：**不跑逐級速度 cap 階梯，也不要求實際峰值達到 960°/s。運動速度是固定曲線與 `T_ref` 共同產生的結果；硬體、行程、F5 座標可表示性、driver／thermal 及現有安全和規劃可行性檢查仍然有效，見「獨立安全與可行性邊界」。舊 cap 計畫只保留在文末作為已取代的歷史註記。

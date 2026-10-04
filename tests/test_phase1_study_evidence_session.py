@@ -116,6 +116,7 @@ FROZEN_COMPLETED_OUTCOMES = (
     "no_qualified_update_rate",
     "insufficient_feedback",
     "insufficient_command_samples",
+    "phase1_single_candidate_completed",
 )
 
 

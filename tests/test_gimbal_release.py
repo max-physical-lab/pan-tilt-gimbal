@@ -5,6 +5,7 @@ from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -205,6 +206,38 @@ def test_approved_control_runtime_adapter_hashes_and_remote_source_match() -> No
     assert release.CONTROL_RUNTIME_ARTIFACTS == control_runtime_deploy.ARTIFACT_PATHS
 
 
+def test_control_runtime_dropin_scopes_phase1_archive_write_access(tmp_path: Path) -> None:
+    remote_helpers = _load_control_runtime_remote_helpers("control_runtime_dropin", "phase1_archive_write_access_ready")
+    archive_root = tmp_path / "observer" / "experiments"
+    archive_root.mkdir(parents=True)
+    remote_helpers.update(
+        {
+            "DROPIN_MARKER": b"# managed\n",
+            "ARCHIVE_ROOT": archive_root,
+            "os": os,
+        }
+    )
+    dropin = remote_helpers["control_runtime_dropin"]("a" * 64, Path("/manifest.json"))
+    assert dropin.splitlines() == [
+        b"# managed",
+        b"[Service]",
+        f"ReadWritePaths={archive_root}".encode(),
+        b"Environment=GIMBAL_RELEASE_ID=" + b"a" * 64,
+        b"Environment=GIMBAL_RELEASE_ARTIFACTS_FILE=/manifest.json",
+    ]
+    service = {
+        "User": "chenliangyu",
+        "ReadWritePaths": str(archive_root),
+    }
+    assert remote_helpers["phase1_archive_write_access_ready"](service, dropin)
+    assert not remote_helpers["phase1_archive_write_access_ready"](
+        {**service, "ReadWritePaths": str(archive_root.parent)}, dropin
+    )
+    assert not remote_helpers["phase1_archive_write_access_ready"](
+        {**service, "User": "root"}, dropin
+    )
+
+
 def test_embedded_control_runtime_manifest_uses_its_pinned_adapter_version() -> None:
     remote_tree = ast.parse(control_runtime_deploy.REMOTE_SOURCE)
     version_assignment = next(
@@ -290,6 +323,10 @@ def test_control_runtime_artifact_closure_covers_api_imports_and_runtime_identit
         "tools/gimbal_camera_host.py",
         "tools/encoder_auto_return_capture_routes.py",
         "tools/encoder_poll_capture_routes.py",
+        "tools/phase1_candidate_routes.py",
+        "tools/phase1_candidate_service.py",
+        "tools/phase1_candidate_operation.py",
+        "tools/phase1_candidate_evidence.py",
     }
     assert set(package_artifacts) <= release.CONTROL_RUNTIME_PATHS
     assert release.CONTROL_RUNTIME_ARTIFACTS == control_runtime_deploy.ARTIFACT_PATHS
@@ -308,6 +345,13 @@ def test_control_runtime_artifact_closure_covers_api_imports_and_runtime_identit
         "src/gimbalctl/phase1_study_encoder_capture.py",
         "src/gimbalctl/phase1_study_encoder_evidence.py",
         "src/gimbalctl/phase1_study_evidence_session.py",
+        "src/gimbalctl/phase1_study_evidence_archive.py",
+        "src/gimbalctl/phase1_study_evidence_archive_schema.py",
+        "src/gimbalctl/phase1_study_evidence_window.py",
+        "src/gimbalctl/phase1_study_evidence_reducer.py",
+        "src/gimbalctl/phase1_study_motion_acceptance.py",
+        "src/gimbalctl/phase1_study_rate_qualification.py",
+        "src/gimbalctl/phase1_candidate_session.py",
         "src/gimbalctl/stationary_encoder_capture.py",
         "src/gimbalctl/stationary_capture_preflight_evidence.py",
         "src/gimbalctl/auto_return_encoder_capture.py",

@@ -25,7 +25,7 @@ from typing import Any
 
 
 TARGET = "chenliangyu@100.99.30.38"
-ADAPTER_VERSION = "3"
+ADAPTER_VERSION = "4"
 ARTIFACT_PATHS = (
     "src/gimbalctl/__init__.py",
     "src/gimbalctl/axis_calibration.py",
@@ -69,11 +69,22 @@ ARTIFACT_PATHS = (
     "src/gimbalctl/phase1_study_encoder_capture.py",
     "src/gimbalctl/phase1_study_encoder_evidence.py",
     "src/gimbalctl/phase1_study_evidence_session.py",
+    "src/gimbalctl/phase1_study_evidence_archive.py",
+    "src/gimbalctl/phase1_study_evidence_archive_schema.py",
+    "src/gimbalctl/phase1_study_evidence_window.py",
+    "src/gimbalctl/phase1_study_evidence_reducer.py",
+    "src/gimbalctl/phase1_study_motion_acceptance.py",
+    "src/gimbalctl/phase1_study_rate_qualification.py",
+    "src/gimbalctl/phase1_candidate_session.py",
     "src/gimbalctl/stationary_encoder_capture.py",
     "src/gimbalctl/stationary_capture_preflight_evidence.py",
     "src/gimbalctl/auto_return_encoder_capture.py",
     "tools/gimbal_control_api.py",
     "tools/encoder_auto_return_capture_routes.py",
+    "tools/phase1_candidate_routes.py",
+    "tools/phase1_candidate_service.py",
+    "tools/phase1_candidate_operation.py",
+    "tools/phase1_candidate_evidence.py",
     "tools/encoder_poll_capture_routes.py",
     "tools/gimbal_camera_host.py",
 )
@@ -90,13 +101,14 @@ from urllib.request import Request, urlopen
 
 TARGET_HOST = "Lyra"
 TAILNET_IP = "100.99.30.38"
-ADAPTER_VERSION = "3"
+ADAPTER_VERSION = "4"
 API_URL = "http://100.99.30.38:8765/api/status"
 ROOT = Path("/home/chenliangyu/pan-tilt-gimbal")
 RELEASES = ROOT / "releases"
 CURRENT = ROOT / "current"
 BACKUPS = RELEASES / "control-runtime-backups"
 MANIFEST_ROOT = Path("/var/lib/pan-tilt-gimbal-control/releases")
+ARCHIVE_ROOT = Path("/var/lib/pan-tilt-gimbal-imu-observer/experiments")
 DROPIN = Path("/etc/systemd/system/pan-tilt-gimbal-api.service.d/90-control-runtime-release.conf")
 LOCK = Path("/tmp/pan-tilt-gimbal-control-runtime-release.lock")
 API_UNIT = "pan-tilt-gimbal-api.service"
@@ -151,11 +163,22 @@ ARTIFACTS = (
     "src/gimbalctl/phase1_study_encoder_capture.py",
     "src/gimbalctl/phase1_study_encoder_evidence.py",
     "src/gimbalctl/phase1_study_evidence_session.py",
+    "src/gimbalctl/phase1_study_evidence_archive.py",
+    "src/gimbalctl/phase1_study_evidence_archive_schema.py",
+    "src/gimbalctl/phase1_study_evidence_window.py",
+    "src/gimbalctl/phase1_study_evidence_reducer.py",
+    "src/gimbalctl/phase1_study_motion_acceptance.py",
+    "src/gimbalctl/phase1_study_rate_qualification.py",
+    "src/gimbalctl/phase1_candidate_session.py",
     "src/gimbalctl/stationary_encoder_capture.py",
     "src/gimbalctl/stationary_capture_preflight_evidence.py",
     "src/gimbalctl/auto_return_encoder_capture.py",
     "tools/gimbal_control_api.py",
     "tools/encoder_auto_return_capture_routes.py",
+    "tools/phase1_candidate_routes.py",
+    "tools/phase1_candidate_service.py",
+    "tools/phase1_candidate_operation.py",
+    "tools/phase1_candidate_evidence.py",
     "tools/encoder_poll_capture_routes.py",
     "tools/gimbal_camera_host.py",
 )
@@ -166,6 +189,7 @@ PREFLIGHT_CHECKS = (
     "motor_power_gpio17_is_low", "gpio17_pin_readback_low", "speed_leases_idle", "experiment_runtime_idle", "motion_speed_ladder_idle", "motion_duration_study_idle",
     "planned_motion_is_idle", "no_imu_capture_active", "fixed_can_device_is_present", "can_device_has_no_foreign_owner",
     "split_control_core_is_inactive", "release_root_is_managed", "release_destination_is_unused",
+    "phase1_archive_root_is_real_and_user_writable",
     "runtime_dropin_is_absent_or_managed", "tailnet_api_listener_is_expected",
     "tailnet_gate_is_available", "panel_state_is_readable", "systemd_state_is_readable",
     "privileged_execution_available",
@@ -175,7 +199,8 @@ RUNTIME_CHECKS = (
     "loaded_artifact_hashes_match", "api_status_ready", "motion_speed_ladder_idle", "motion_duration_study_idle", "tilt_ratio_is_four_to_one",
     "planned_position_mode_is_100hz", "motor_power_gpio17_unchanged", "gpio17_pin_readback_low",
     "panel_service_restored", "imu_observer_unchanged", "imu_observer_ready", "other_services_unchanged",
-    "can_device_has_no_foreign_owner", "systemd_state_is_readable", "tailnet_api_listener_is_expected",
+    "phase1_archive_write_access_is_active", "can_device_has_no_foreign_owner",
+    "systemd_state_is_readable", "tailnet_api_listener_is_expected",
 )
 
 def run(args, *, input_bytes=None, timeout=20, required=True):
@@ -193,15 +218,36 @@ def sudo(*args, input_bytes=None, timeout=20, required=True):
     return run(["sudo", "-n", *args], input_bytes=input_bytes, timeout=timeout, required=required)
 
 def systemd(unit):
-    props = ("LoadState", "ActiveState", "SubState", "MainPID", "UnitFileState", "ExecStart", "DropInPaths", "Environment")
+    props = ("LoadState", "ActiveState", "SubState", "MainPID", "UnitFileState", "ExecStart", "DropInPaths", "Environment", "User", "Group", "ReadWritePaths")
     result = run(["systemctl", "show", unit, *(part for name in props for part in ("-p", name))], required=False)
     if result is None or result.returncode:
-        return {"LoadState": "query-error", "ActiveState": "unknown", "SubState": "unknown", "MainPID": "0", "UnitFileState": "unknown", "ExecStart": "", "DropInPaths": "", "Environment": ""}
+        return {"LoadState": "query-error", "ActiveState": "unknown", "SubState": "unknown", "MainPID": "0", "UnitFileState": "unknown", "ExecStart": "", "DropInPaths": "", "Environment": "", "User": "", "Group": "", "ReadWritePaths": ""}
     values = {}
     for line in result.stdout.decode("utf-8", "replace").splitlines():
         key, sep, value = line.partition("=")
         if sep: values[key] = value
     return values
+
+def control_runtime_dropin(release_id, manifest_path):
+    return (
+        DROPIN_MARKER
+        + b"[Service]\n"
+        + b"ReadWritePaths=" + str(ARCHIVE_ROOT).encode() + b"\n"
+        + b"Environment=GIMBAL_RELEASE_ID=" + release_id.encode() + b"\n"
+        + b"Environment=GIMBAL_RELEASE_ARTIFACTS_FILE=" + str(manifest_path).encode() + b"\n"
+    )
+
+def phase1_archive_write_access_ready(unit, dropin_bytes):
+    return (
+        unit.get("User") == "chenliangyu"
+        and ARCHIVE_ROOT.is_dir()
+        and not ARCHIVE_ROOT.is_symlink()
+        and os.access(ARCHIVE_ROOT, os.W_OK, effective_ids=True)
+        and str(ARCHIVE_ROOT) in unit.get("ReadWritePaths", "").split()
+        and dropin_bytes is not None
+        and dropin_bytes.startswith(DROPIN_MARKER)
+        and (b"ReadWritePaths=" + str(ARCHIVE_ROOT).encode() + b"\n") in dropin_bytes
+    )
 
 def normalized_exec_start(value):
     if not isinstance(value, str): return value
@@ -375,6 +421,12 @@ def preflight(rid, commit, hashes):
         "can_device_has_no_foreign_owner": True,
         "release_root_is_managed": managed_directory(ROOT, os.getuid()) and managed_directory(RELEASES, os.getuid()) and CURRENT.is_symlink() and CURRENT.resolve(strict=True).is_relative_to(RELEASES.resolve(strict=True)),
         "release_destination_is_unused": not (RELEASES / f"control-runtime-{rid[:12]}").exists(),
+        "phase1_archive_root_is_real_and_user_writable": (
+            ARCHIVE_ROOT.is_dir()
+            and not ARCHIVE_ROOT.is_symlink()
+            and os.access(ARCHIVE_ROOT, os.W_OK, effective_ids=True)
+            and api.get("User") == "chenliangyu"
+        ),
         "runtime_dropin_is_absent_or_managed": (not DROPIN.exists() and not DROPIN.is_symlink()) or (DROPIN.is_file() and not DROPIN.is_symlink() and DROPIN.read_bytes().startswith(DROPIN_MARKER)),
         "tailnet_api_listener_is_expected": f"{TAILNET_IP}:8765" in listeners and f"pid={pid}," in listeners,
         "tailnet_gate_is_available": (lambda result: result is not None and result.returncode == 1)(sudo("iptables", "-w", "-C", "INPUT", *FIREWALL_ARGS, required=False)),
@@ -398,6 +450,9 @@ def preflight(rid, commit, hashes):
         "experiment": g.get("experiment"),
         "imu": g.get("imu"),
         "dropin": str(DROPIN),
+        "phase1_archive_root": str(ARCHIVE_ROOT),
+        "api_service_user": api.get("User"),
+        "api_archive_write_policy_before_release": api.get("ReadWritePaths"),
     }
     return {"status": "success" if all(checks.values()) else "refused", "passed": all(checks.values()), "checks": checks, "evidence": evidence}
 
@@ -443,6 +498,10 @@ def check_release_runtime(rid, commit, hashes, *, baseline=None):
         "process_release_matches": unit.get("ActiveState") == "active" and Path(f"/proc/{pid}/cwd").resolve() == (RELEASES / f"control-runtime-{rid[:12]}").resolve(),
         "loaded_artifact_hashes_match": identity.get("release_id") == rid and identity.get("process_id") == (int(pid) if pid.isdigit() else None) and reported_artifacts == expected_artifacts,
         "api_status_ready": status.get("status") == "ok" and fresh and experiment.get("state") in {"idle", "complete", "completed", "cancelled", "failed"} and power.get("enabled") is False,
+        "phase1_archive_write_access_is_active": phase1_archive_write_access_ready(
+            unit,
+            DROPIN.read_bytes() if DROPIN.is_file() and not DROPIN.is_symlink() else None,
+        ),
         "motion_speed_ladder_idle": speed_ladder.get("state") in {"idle", "complete", "completed", "cancelled", "failed"},
         "motion_duration_study_idle": duration_study.get("state") in {"idle", "complete", "completed", "cancelled", "failed"},
         "tilt_ratio_is_four_to_one": tilt.get("platform_scale_configured") is True and tilt.get("gear_reduction_ratio_motor_rev_per_platform_rev") == 4.0,
@@ -721,7 +780,7 @@ def apply(rid, commit, hashes, data):
     api_stopped = False
     switched = False
     manifest_path = MANIFEST_ROOT / f"{rid}.json"
-    dropin = DROPIN_MARKER + b"[Service]\nEnvironment=GIMBAL_RELEASE_ID=" + rid.encode() + b"\nEnvironment=GIMBAL_RELEASE_ARTIFACTS_FILE=" + str(manifest_path).encode() + b"\n"
+    dropin = control_runtime_dropin(rid, manifest_path)
     try:
         gate_tailnet(True); gated = True
         if before_services[PANEL_UNIT]["active"] == "active":

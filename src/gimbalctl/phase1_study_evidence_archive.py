@@ -102,6 +102,11 @@ def archive_phase1_evidence_window(
             name: _provenance_to_json(provenance_by_source[name])
             for name in ("f5", "encoder_0x35", "settle")
         },
+        # The request window describes moving F5/0x35 capture. Paired settle
+        # cycles can occur later because the control loop deliberately avoids
+        # synchronous reads during the trajectory. Preserve both measured
+        # intervals explicitly in the append-only v1 manifest.
+        "phase_timing": _phase_timing(window),
         "capture_integrity_gaps": list(build.integrity_gaps),
         "row_counts": {family: len(rows) for family, rows in rows_by_family.items()},
         "chunk_counts": chunks_by_family,
@@ -139,6 +144,38 @@ def archive_phase1_evidence_window(
                 )
             )
     return tuple(sequences)
+
+
+def _phase_timing(window: Any) -> dict[str, object]:
+    moving_times = [
+        _finite_row_time(row, "write_completed_monotonic_seconds", "attempt_completed_monotonic_seconds")
+        for row in window.f5_rows
+        if row.get("hold") is not True
+        and row.get("write_status") == "success"
+        and row.get("velocity_degrees_per_second") != 0
+    ]
+    moving_times = [value for value in moving_times if value is not None]
+    settle_times = [
+        value
+        for row in window.settle_rows
+        if (value := _finite_row_time(row, "monotonic")) is not None
+    ]
+    return {
+        "moving_f5_receipt_start_monotonic_seconds": min(moving_times) if moving_times else None,
+        "moving_f5_receipt_end_monotonic_seconds": max(moving_times) if moving_times else None,
+        "post_motion_0x31_start_monotonic_seconds": min(settle_times) if settle_times else None,
+        "post_motion_0x31_end_monotonic_seconds": max(settle_times) if settle_times else None,
+    }
+
+
+def _finite_row_time(row: Mapping[str, Any], primary: str, fallback: str | None = None) -> float | None:
+    value = row.get(primary)
+    if value is None and fallback is not None:
+        value = row.get(fallback)
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    number = float(value)
+    return number if math.isfinite(number) else None
 
 
 def _request_to_json(request: Phase1EvidenceWindowRequest) -> dict[str, object]:

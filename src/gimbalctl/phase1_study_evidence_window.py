@@ -176,6 +176,7 @@ def build_phase1_evidence_window(
     settle_rows, speed_rows, settle_dropped, speed_dropped = _settle_rows(
         request, settle, gaps
     )
+    _validate_phase_causality(f5_rows, settle_rows, gaps)
 
     owner_id = f5.provenance.owner_end_instance_id or ""
     window = Phase1AxisEvidenceWindow(
@@ -205,6 +206,40 @@ def build_phase1_evidence_window(
         request=request,
         source_provenance=tuple((name, snapshot.provenance) for name, snapshot in sources),
     )
+
+
+def _validate_phase_causality(
+    f5_rows: tuple[Mapping[str, Any], ...],
+    settle_rows: tuple[Mapping[str, Any], ...],
+    gaps: list[str],
+) -> None:
+    """Ensure paired endpoint reads follow the last moving F5 receipt.
+
+    The moving request window intentionally ends with F5/0x35 evidence. The
+    controller performs synchronous 0x31/0x32 reads only after the trajectory
+    finishes, so settle rows may legitimately be later than that request end.
+    This checks source timestamps directly and never extends or rewrites the
+    moving window to make later settle reads look concurrent.
+    """
+    moving_receipts = [
+        value
+        for row in f5_rows
+        if row.get("hold") is not True
+        if (value := _finite_number(
+            row.get("write_completed_monotonic_seconds")
+            if row.get("write_completed_monotonic_seconds") is not None
+            else row.get("attempt_completed_monotonic_seconds")
+        )) is not None
+        and row.get("write_status") == "success"
+        and row.get("velocity_degrees_per_second") != 0
+    ]
+    settle_times = [
+        value
+        for row in settle_rows
+        if (value := _finite_number(row.get("monotonic"))) is not None
+    ]
+    if moving_receipts and settle_times and min(settle_times) < max(moving_receipts):
+        gaps.append("settle_feedback_precedes_last_moving_f5_receipt")
 
 
 def _validate_request(request: Phase1EvidenceWindowRequest, gaps: list[str]) -> None:

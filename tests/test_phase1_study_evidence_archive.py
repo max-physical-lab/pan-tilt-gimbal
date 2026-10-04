@@ -189,6 +189,19 @@ def test_archive_writer_and_reader_round_trip_recompute_reducer(tmp_path: Path) 
     ]
     assert any(record["name"] == WINDOW_RECORD_NAME for record in records)
     assert any(record["name"] == WINDOW_ROWS_RECORD_NAME for record in records)
+    archived_window = next(
+        record["data"] for record in records if record["name"] == WINDOW_RECORD_NAME
+    )
+    phase_timing = archived_window["phase_timing"]
+    assert phase_timing["moving_f5_receipt_end_monotonic_seconds"] == max(
+        row["write_completed_monotonic_seconds"] for row in build.window.f5_rows
+    )
+    assert phase_timing["post_motion_0x31_start_monotonic_seconds"] == min(
+        row["monotonic"] for row in build.window.settle_rows
+    )
+    assert phase_timing["post_motion_0x31_start_monotonic_seconds"] > phase_timing[
+        "moving_f5_receipt_end_monotonic_seconds"
+    ]
     archive_reader_rows = list(enumerate(records, start=1))
     replayed = replay_phase1_evidence_window("pan-rate-100-trial-1", archive_reader_rows)
 

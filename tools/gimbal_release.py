@@ -46,7 +46,7 @@ APPROVED_CAMERA_STREAM_ENGINE_SHA256 = "946dce7690303ee33bfc78eaed7bd7e051dcea27
 CONTROL_RUNTIME_DEPLOYER = "deploy/deploy-gimbal-control-runtime-release.sh"
 APPROVED_CONTROL_RUNTIME_DEPLOYER_SHA256 = "54f0ef9e665c717163405b1039d454c9af60901badb80cb45a4ab10f93c52e10"
 CONTROL_RUNTIME_ENGINE = "tools/gimbal_control_runtime_deploy.py"
-APPROVED_CONTROL_RUNTIME_ENGINE_SHA256 = "aa970cb9fdc85764cd1bf855722ea68a276860694b462d90f068d410042ff1c6"
+APPROVED_CONTROL_RUNTIME_ENGINE_SHA256 = "2329aecef807f8c34daf06f66f5c4d63b4fe0b91874f805bcc536f0adb52cf1a"
 CONTROL_RUNTIME_ARTIFACTS = (
     "src/gimbalctl/__init__.py",
     "src/gimbalctl/axis_calibration.py",
@@ -90,11 +90,22 @@ CONTROL_RUNTIME_ARTIFACTS = (
     "src/gimbalctl/phase1_study_encoder_capture.py",
     "src/gimbalctl/phase1_study_encoder_evidence.py",
     "src/gimbalctl/phase1_study_evidence_session.py",
+    "src/gimbalctl/phase1_study_evidence_archive.py",
+    "src/gimbalctl/phase1_study_evidence_archive_schema.py",
+    "src/gimbalctl/phase1_study_evidence_window.py",
+    "src/gimbalctl/phase1_study_evidence_reducer.py",
+    "src/gimbalctl/phase1_study_motion_acceptance.py",
+    "src/gimbalctl/phase1_study_rate_qualification.py",
+    "src/gimbalctl/phase1_candidate_session.py",
     "src/gimbalctl/stationary_encoder_capture.py",
     "src/gimbalctl/stationary_capture_preflight_evidence.py",
     "src/gimbalctl/auto_return_encoder_capture.py",
     "tools/gimbal_control_api.py",
     "tools/encoder_auto_return_capture_routes.py",
+    "tools/phase1_candidate_routes.py",
+    "tools/phase1_candidate_service.py",
+    "tools/phase1_candidate_operation.py",
+    "tools/phase1_candidate_evidence.py",
     "tools/encoder_poll_capture_routes.py",
     "tools/gimbal_camera_host.py",
 )
@@ -116,6 +127,7 @@ CONTROL_RUNTIME_PREFLIGHT_CHECKS = frozenset(
         "split_control_core_is_inactive",
         "release_root_is_managed",
         "release_destination_is_unused",
+        "phase1_archive_root_is_real_and_user_writable",
         "runtime_dropin_is_absent_or_managed",
         "tailnet_api_listener_is_expected",
         "tailnet_gate_is_available",
@@ -135,6 +147,7 @@ CONTROL_RUNTIME_RUNTIME_CHECKS = frozenset(
         "motion_duration_study_idle",
         "tilt_ratio_is_four_to_one",
         "planned_position_mode_is_100hz",
+        "phase1_archive_write_access_is_active",
         "motor_power_gpio17_unchanged",
         "gpio17_pin_readback_low",
         "panel_service_restored",
@@ -865,6 +878,13 @@ CONTROL_RUNTIME_PATHS = {
     "src/gimbalctl/phase1_study_encoder_capture.py",
     "src/gimbalctl/phase1_study_encoder_evidence.py",
     "src/gimbalctl/phase1_study_evidence_session.py",
+    "src/gimbalctl/phase1_study_evidence_archive.py",
+    "src/gimbalctl/phase1_study_evidence_archive_schema.py",
+    "src/gimbalctl/phase1_study_evidence_window.py",
+    "src/gimbalctl/phase1_study_evidence_reducer.py",
+    "src/gimbalctl/phase1_study_motion_acceptance.py",
+    "src/gimbalctl/phase1_study_rate_qualification.py",
+    "src/gimbalctl/phase1_candidate_session.py",
     "src/gimbalctl/stationary_encoder_capture.py",
     "src/gimbalctl/stationary_capture_preflight_evidence.py",
     "src/gimbalctl/auto_return_encoder_capture.py",
@@ -872,6 +892,10 @@ CONTROL_RUNTIME_PATHS = {
     "tools/encoder_auto_return_capture_routes.py",
     "tools/encoder_poll_capture_routes.py",
     "tools/gimbal_control_api.py",
+    "tools/phase1_candidate_routes.py",
+    "tools/phase1_candidate_service.py",
+    "tools/phase1_candidate_operation.py",
+    "tools/phase1_candidate_evidence.py",
     "tools/gimbal_camera_host.py",
 }
 GIMBAL_API_PATHS = {
