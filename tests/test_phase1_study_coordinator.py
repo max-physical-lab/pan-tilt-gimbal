@@ -76,7 +76,12 @@ def passing_motion_evidence() -> MotionAcceptanceEvidence:
 
 
 def passing_candidate() -> MotionCandidateCompleted:
-    return MotionCandidateCompleted(passing_motion_evidence(), (6, 6))
+    rate = passing_rate_evidence(500)
+    return MotionCandidateCompleted(
+        passing_motion_evidence(),
+        (6, 6),
+        tuple(AxisRateEvidence(axis, rate) for axis in (MotionAxis.PAN, MotionAxis.TILT)),
+    )
 
 
 def tracking_failure(*, feedback_gap: bool = False) -> MotionCandidateCompleted:
@@ -87,7 +92,12 @@ def tracking_failure(*, feedback_gap: bool = False) -> MotionCandidateCompleted:
         2.0,
         () if feedback_gap else evidence.axes[0].endpoint_samples,
     )
-    return MotionCandidateCompleted(MotionAcceptanceEvidence(True, 0, (pan, evidence.axes[1])), (6, 6))
+    rate = passing_rate_evidence(500)
+    return MotionCandidateCompleted(
+        MotionAcceptanceEvidence(True, 0, (pan, evidence.axes[1])),
+        (6, 6),
+        tuple(AxisRateEvidence(axis, rate) for axis in (MotionAxis.PAN, MotionAxis.TILT)),
+    )
 
 
 def make_plan(minimum: float = 5.0, fractions: tuple[float, ...] = (0.5, 0.5)) -> Phase1StudyPlan:

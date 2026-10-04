@@ -14,7 +14,7 @@ from gimbalctl.phase1_study_motion_acceptance import (
     MotionAcceptanceEvidence,
     MotionAxis,
 )
-from gimbalctl.phase1_study_rate_qualification import RateQualificationEvidence
+from gimbalctl.phase1_study_rate_qualification import RateQualificationEvidence, assess_rate_qualification
 from gimbalctl.phase1_study_rate_workflow import Phase1RateQualificationWorkflow
 from gimbalctl.phase1_study_coordinator_contracts import RateLevelVerdict, StudyOutcome
 
@@ -115,6 +115,59 @@ def test_encoder_feedback_shortfall_stops_before_next_rate() -> None:
     assert [call.target_rate_hz for call in port.calls] == [100]
     assert result.terminal_outcome is StudyOutcome.INSUFFICIENT_FEEDBACK
     assert result.selected_update_rate_hz is None
+
+
+def test_f5_operational_failure_precedes_mixed_encoder_feedback_gap() -> None:
+    def behavior(request: RateTrialRequest) -> RateTrialCompleted:
+        completed = passing_trial(request.target_rate_hz)
+        missing_pan = EndpointAxisEvidence(MotionAxis.PAN, 10, None, ())
+        mixed_motion = MotionAcceptanceEvidence(
+            True,
+            1,
+            (missing_pan, completed.motion_evidence.axes[1]),
+        )
+        return RateTrialCompleted(
+            completed.axis_evidence,
+            mixed_motion,
+            completed.successful_writes_per_segment,
+        )
+
+    port = FakeRatePort(behavior)
+    result = Phase1RateQualificationWorkflow(plan=make_plan(), port=port).run()
+
+    assert [call.target_rate_hz for call in port.calls] == [100]
+    assert result.terminal_outcome is StudyOutcome.FAILED
+    trial = result.rate_levels[0].trials[0]
+    assert trial.verdict.value == "failed"
+    assert trial.motion_acceptance is not None
+    assert trial.motion_acceptance.operational_failures
+    assert trial.motion_acceptance.feedback_gaps
+
+
+def test_f5_operational_failure_precedes_rate_evidence_feedback_gap() -> None:
+    missing_rate_feedback = RateQualificationEvidence(100, 95, 0.01, 0.0, None, None, None)
+
+    def behavior(request: RateTrialRequest) -> RateTrialCompleted:
+        completed = passing_trial(request.target_rate_hz)
+        return RateTrialCompleted(
+            (
+                AxisRateEvidence(MotionAxis.PAN, missing_rate_feedback),
+                completed.axis_evidence[1],
+            ),
+            MotionAcceptanceEvidence(True, 1, completed.motion_evidence.axes),
+            completed.successful_writes_per_segment,
+        )
+
+    port = FakeRatePort(behavior)
+    result = Phase1RateQualificationWorkflow(plan=make_plan(), port=port).run()
+
+    assert [call.target_rate_hz for call in port.calls] == [100]
+    assert result.terminal_outcome is StudyOutcome.FAILED
+    trial = result.rate_levels[0].trials[0]
+    assert trial.verdict.value == "failed"
+    assert trial.motion_acceptance is not None
+    assert trial.motion_acceptance.operational_failures
+    assert assess_rate_qualification(missing_rate_feedback).feedback_verdict == "insufficient_feedback"
 
 
 def test_resolution_floor_skips_a_rate_without_sending_motion() -> None:

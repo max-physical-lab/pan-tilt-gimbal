@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from .phase1_study_coordinator_contracts import (
+    AxisRateAssessment,
+    AxisRateEvidence,
     BaselineRateTrialReference,
     CandidateAttempt,
     CandidatePurpose,
@@ -26,7 +28,10 @@ from .phase1_study_motion_acceptance import (
     MotionAxis,
     assess_motion_acceptance,
 )
-from .phase1_study_rate_qualification import RATE_TRIALS_PER_LEVEL
+from .phase1_study_rate_qualification import (
+    RATE_TRIALS_PER_LEVEL,
+    assess_rate_qualification,
+)
 from .phase1_study_search_policy import (
     RefinementStopReason,
     SampleResolutionDecision,
@@ -85,6 +90,7 @@ class Phase1TRefSearchWorkflow:
         stop_reason: str | None = None
         terminal: tuple[StudyOutcome, str] | None = None
         found_motion_boundary = False
+        observed_motion_failure_bracket = False
         sequence = descending_t_ref_candidates(start)
 
         if start == floor:
@@ -119,6 +125,7 @@ class Phase1TRefSearchWorkflow:
                 )
                 break
 
+            observed_motion_failure_bracket = True
             failing = candidate
             refinements_used = 0
             while True:
@@ -156,6 +163,7 @@ class Phase1TRefSearchWorkflow:
                         stop_reason = "sample_floor_tested"
                         break
                 elif _eligible_failure(refined):
+                    observed_motion_failure_bracket = True
                     failing = refined
                 else:
                     terminal = (
@@ -174,7 +182,7 @@ class Phase1TRefSearchWorkflow:
         if terminal is not None:
             return TRefSearchRun(terminal[0], tuple(attempts), (), None, terminal[1])
 
-        if best_t_ref == start:
+        if best_t_ref == start and not observed_motion_failure_bracket:
             # The qualification trials are the frozen initial candidate. Reuse
             # those exact assessments instead of rerunning the same baseline;
             # each attempt retains its original rate-trial number for provenance.
@@ -264,6 +272,15 @@ class Phase1TRefSearchWorkflow:
                 None,
                 (StudyOutcome.INSUFFICIENT_DATA, reason),
             )
+        axis_rate_results, rate_failure = self._assess_axis_rate_evidence(rate, result.axis_rate_evidence)
+        motion = assess_motion_acceptance(result.motion_evidence)
+        if motion.operational_failures:
+            reason = "motion candidate reported an F5 operational failure"
+            return (
+                _attempt(request, motion, None, TrialVerdict.FAILED, reason, axis_rate_results),
+                None,
+                (StudyOutcome.FAILED, reason),
+            )
         axes = {axis.axis for axis in result.motion_evidence.axes}
         if axes != {MotionAxis.PAN, MotionAxis.TILT}:
             reason = "motion candidate must include both Pan and Tilt Encoder evidence"
@@ -273,21 +290,24 @@ class Phase1TRefSearchWorkflow:
                 (StudyOutcome.INSUFFICIENT_FEEDBACK, reason),
             )
 
-        motion = assess_motion_acceptance(result.motion_evidence)
         if motion.feedback_gaps:
             reason = "motion acceptance could not verify fresh Encoder feedback"
             return (
-                _attempt(request, motion, None, TrialVerdict.INSUFFICIENT_FEEDBACK, reason),
+                _attempt(
+                    request,
+                    motion,
+                    None,
+                    TrialVerdict.INSUFFICIENT_FEEDBACK,
+                    reason,
+                    axis_rate_results,
+                ),
                 None,
                 (StudyOutcome.INSUFFICIENT_FEEDBACK, reason),
             )
-        if motion.operational_failures:
-            reason = "motion candidate reported an F5 operational failure"
-            return _attempt(request, motion, None, TrialVerdict.FAILED, reason), None, (StudyOutcome.FAILED, reason)
         if motion.evidence_gaps:
             reason = "motion acceptance evidence is incomplete"
             return (
-                _attempt(request, motion, None, TrialVerdict.INSUFFICIENT_DATA, reason),
+                _attempt(request, motion, None, TrialVerdict.INSUFFICIENT_DATA, reason, axis_rate_results),
                 None,
                 (StudyOutcome.INSUFFICIENT_DATA, reason),
             )
@@ -296,14 +316,14 @@ class Phase1TRefSearchWorkflow:
         except (TypeError, ValueError) as error:
             reason = f"invalid successful-write evidence: {error}"
             return (
-                _attempt(request, motion, None, TrialVerdict.INSUFFICIENT_DATA, reason),
+                _attempt(request, motion, None, TrialVerdict.INSUFFICIENT_DATA, reason, axis_rate_results),
                 None,
                 (StudyOutcome.INSUFFICIENT_DATA, reason),
             )
         if resolution is None:
             reason = "successful F5 writes per planner segment are missing"
             return (
-                _attempt(request, motion, None, TrialVerdict.INSUFFICIENT_DATA, reason),
+                _attempt(request, motion, None, TrialVerdict.INSUFFICIENT_DATA, reason, axis_rate_results),
                 None,
                 (StudyOutcome.INSUFFICIENT_DATA, reason),
             )
@@ -313,13 +333,34 @@ class Phase1TRefSearchWorkflow:
         ):
             reason = "candidate did not provide five successful F5 writes per segment"
             return (
-                _attempt(request, motion, resolution, TrialVerdict.INSUFFICIENT_COMMAND_SAMPLES, reason),
+                _attempt(
+                    request,
+                    motion,
+                    resolution,
+                    TrialVerdict.INSUFFICIENT_COMMAND_SAMPLES,
+                    reason,
+                    axis_rate_results,
+                ),
                 None,
                 (StudyOutcome.INSUFFICIENT_COMMAND_SAMPLES, reason),
             )
+        if rate_failure is not None:
+            outcome, reason = rate_failure
+            verdict = (
+                TrialVerdict.INSUFFICIENT_FEEDBACK
+                if outcome is StudyOutcome.INSUFFICIENT_FEEDBACK
+                else TrialVerdict.INSUFFICIENT_DATA
+                if outcome is StudyOutcome.INSUFFICIENT_DATA
+                else TrialVerdict.FAILED
+            )
+            return _attempt(request, motion, resolution, verdict, reason, axis_rate_results), None, (outcome, reason)
         candidate = TRefCandidateResult(t_ref, motion_acceptance=motion)
         if motion.status is MotionAcceptanceStatus.PASSED:
-            return _attempt(request, motion, resolution, TrialVerdict.PASSED), candidate, None
+            return (
+                _attempt(request, motion, resolution, TrialVerdict.PASSED, axis_rate_results=axis_rate_results),
+                candidate,
+                None,
+            )
         if motion.refinement_eligible:
             return (
                 _attempt(
@@ -328,12 +369,45 @@ class Phase1TRefSearchWorkflow:
                     resolution,
                     TrialVerdict.MOTION_FAILED,
                     "complete evidence shows a real motion-quality failure",
+                    axis_rate_results,
                 ),
                 candidate,
                 None,
             )
         reason = "motion result is not eligible for T_ref refinement"
-        return _attempt(request, motion, resolution, TrialVerdict.FAILED, reason), None, (StudyOutcome.FAILED, reason)
+        return (
+            _attempt(request, motion, resolution, TrialVerdict.FAILED, reason, axis_rate_results),
+            None,
+            (StudyOutcome.FAILED, reason),
+        )
+
+    def _assess_axis_rate_evidence(
+        self,
+        target_rate_hz: int,
+        evidence: tuple[AxisRateEvidence, ...] | None,
+    ) -> tuple[tuple[AxisRateAssessment, ...], tuple[StudyOutcome, str] | None]:
+        if not isinstance(evidence, tuple) or any(not isinstance(item, AxisRateEvidence) for item in evidence):
+            return (), (StudyOutcome.INSUFFICIENT_DATA, "candidate F5 cadence evidence is missing or untyped")
+        by_axis = {item.axis: item.evidence for item in evidence}
+        if set(by_axis) != {MotionAxis.PAN, MotionAxis.TILT} or len(by_axis) != len(evidence):
+            return (), (StudyOutcome.INSUFFICIENT_DATA, "candidate F5 cadence requires one result per axis")
+        if any(item.target_rate_hz != target_rate_hz for item in by_axis.values()):
+            return (), (StudyOutcome.INSUFFICIENT_DATA, "candidate cadence evidence uses a different update rate")
+
+        assessments = tuple(
+            AxisRateAssessment(axis, by_axis[axis], assess_rate_qualification(by_axis[axis]))
+            for axis in (MotionAxis.PAN, MotionAxis.TILT)
+        )
+        if any(item.result.feedback_verdict != "qualified" for item in assessments):
+            return assessments, (
+                StudyOutcome.INSUFFICIENT_FEEDBACK,
+                "candidate Encoder rate, age, or gap evidence is insufficient",
+            )
+        if any(item.result.timing_missing for item in assessments):
+            return assessments, (StudyOutcome.INSUFFICIENT_DATA, "candidate F5 cadence metrics are incomplete")
+        if any(item.result.timing_failed for item in assessments):
+            return assessments, (StudyOutcome.FAILED, "candidate F5 cadence did not meet the selected-rate limits")
+        return assessments, None
 
     def _assess_writes(
         self,
@@ -372,8 +446,16 @@ def _attempt(
     resolution: SampleResolutionDecision | None,
     verdict: TrialVerdict,
     reason: str | None = None,
+    axis_rate_results: tuple[AxisRateAssessment, ...] = (),
 ) -> CandidateAttempt:
-    return CandidateAttempt(request, motion, resolution, verdict, reason)
+    return CandidateAttempt(
+        request=request,
+        motion_acceptance=motion,
+        sample_resolution=resolution,
+        verdict=verdict,
+        reason=reason,
+        axis_rate_results=axis_rate_results,
+    )
 
 
 def _baseline_attempt(trial: RateTrialAssessment, t_ref: float) -> CandidateAttempt:
@@ -386,6 +468,7 @@ def _baseline_attempt(trial: RateTrialAssessment, t_ref: float) -> CandidateAtte
         verdict=trial.verdict,
         reason=trial.reason,
         baseline_rate_trial=BaselineRateTrialReference(trial.target_rate_hz, t_ref, trial),
+        axis_rate_results=trial.axis_results,
     )
 
 

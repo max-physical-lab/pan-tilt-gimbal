@@ -100,13 +100,13 @@ class Phase1RateQualificationWorkflow:
                         f"invalid rate trial evidence: {error}",
                     )
                 trials.append(trial)
+                if trial.motion_acceptance is not None and trial.motion_acceptance.operational_failures:
+                    terminal_outcome = StudyOutcome.FAILED
+                    terminal_reason = "rate trial reported a typed F5 operational failure"
+                    break
                 if trial.verdict is TrialVerdict.INSUFFICIENT_FEEDBACK:
                     terminal_outcome = StudyOutcome.INSUFFICIENT_FEEDBACK
                     terminal_reason = trial.reason or "Encoder feedback was insufficient"
-                    break
-                if trial.reason == "operational failure":
-                    terminal_outcome = StudyOutcome.FAILED
-                    terminal_reason = "rate trial reported an F5 operational failure"
                     break
 
             if terminal_outcome is not None:
@@ -142,6 +142,12 @@ class Phase1RateQualificationWorkflow:
         result: RateTrialCompleted,
         floor: float,
     ) -> RateTrialAssessment:
+        motion = None
+        if isinstance(result.motion_evidence, MotionAcceptanceEvidence):
+            motion = assess_motion_acceptance(result.motion_evidence)
+            if motion.operational_failures:
+                return _trial(request, (), motion, None, TrialVerdict.FAILED, "operational failure")
+
         by_axis = {}
         for item in result.axis_evidence:
             if not isinstance(item, AxisRateEvidence):
@@ -186,16 +192,7 @@ class Phase1RateQualificationWorkflow:
             AxisRateAssessment(axis, by_axis[axis], assess_rate_qualification(by_axis[axis]))
             for axis in (MotionAxis.PAN, MotionAxis.TILT)
         )
-        if any(axis.result.feedback_verdict == "insufficient_feedback" for axis in axes):
-            return _trial(
-                request,
-                axes,
-                None,
-                None,
-                TrialVerdict.INSUFFICIENT_FEEDBACK,
-                "Encoder rate, age, or gap evidence is insufficient",
-            )
-        if not isinstance(result.motion_evidence, MotionAcceptanceEvidence):
+        if motion is None:
             return _trial(
                 request, axes, None, None, TrialVerdict.INSUFFICIENT_FEEDBACK, "motion Encoder evidence is missing"
             )
@@ -209,7 +206,15 @@ class Phase1RateQualificationWorkflow:
                 "motion acceptance requires Encoder evidence for both axes",
             )
 
-        motion = assess_motion_acceptance(result.motion_evidence)
+        if any(axis.result.feedback_verdict == "insufficient_feedback" for axis in axes):
+            return _trial(
+                request,
+                axes,
+                motion,
+                None,
+                TrialVerdict.INSUFFICIENT_FEEDBACK,
+                "Encoder rate, age, or gap evidence is insufficient",
+            )
         if motion.feedback_gaps:
             return _trial(
                 request,
@@ -219,8 +224,6 @@ class Phase1RateQualificationWorkflow:
                 TrialVerdict.INSUFFICIENT_FEEDBACK,
                 "motion acceptance could not verify fresh Encoder feedback",
             )
-        if motion.operational_failures:
-            return _trial(request, axes, motion, None, TrialVerdict.FAILED, "operational failure")
         if motion.evidence_gaps:
             return _trial(
                 request, axes, motion, None, TrialVerdict.INSUFFICIENT_DATA, "motion acceptance evidence is incomplete"

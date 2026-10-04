@@ -73,6 +73,12 @@ class AxisRateEvidence:
     axis: MotionAxis
     evidence: RateQualificationEvidence
 
+    def __post_init__(self) -> None:
+        if not isinstance(self.axis, MotionAxis):
+            raise ValueError("axis must identify Pan or Tilt with MotionAxis")
+        if not isinstance(self.evidence, RateQualificationEvidence):
+            raise ValueError("evidence must be RateQualificationEvidence")
+
 
 @dataclass(frozen=True, slots=True)
 class RateTrialRequest:
@@ -121,6 +127,7 @@ class MotionCandidateRequest:
 class MotionCandidateCompleted:
     motion_evidence: MotionAcceptanceEvidence
     successful_writes_per_segment: tuple[int, ...] | None
+    axis_rate_evidence: tuple[AxisRateEvidence, ...] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -222,6 +229,7 @@ class CandidateAttempt:
     verdict: TrialVerdict
     reason: str | None = None
     baseline_rate_trial: BaselineRateTrialReference | None = None
+    axis_rate_results: tuple[AxisRateAssessment, ...] = ()
 
     def __post_init__(self) -> None:
         if self.request is not None and not isinstance(self.request, MotionCandidateRequest):
@@ -232,10 +240,16 @@ class CandidateAttempt:
             raise ValueError("baseline_rate_trial must be a BaselineRateTrialReference")
         if (self.request is None) == (self.baseline_rate_trial is None):
             raise ValueError("candidate attempts require exactly one request or baseline rate-trial reference")
+        if any(not isinstance(result, AxisRateAssessment) for result in self.axis_rate_results):
+            raise ValueError("axis_rate_results must contain AxisRateAssessment values")
+        if len({result.axis for result in self.axis_rate_results}) != len(self.axis_rate_results):
+            raise ValueError("axis_rate_results must use distinct axes")
         if self.baseline_rate_trial is None:
             return
 
         source = self.baseline_rate_trial.assessment
+        if self.axis_rate_results is not source.axis_results:
+            raise ValueError("baseline axis_rate_results must reference its source assessment")
         if self.motion_acceptance is not source.motion_acceptance:
             raise ValueError("baseline motion_acceptance must reference its source assessment")
         if self.sample_resolution is not source.sample_resolution:

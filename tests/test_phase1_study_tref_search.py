@@ -6,6 +6,7 @@ import pytest
 
 from gimbalctl.phase1_study_coordinator_contracts import (
     AxisRateAssessment,
+    AxisRateEvidence,
     BaselineRateTrialReference,
     CandidateAttempt,
     CandidatePurpose,
@@ -45,7 +46,7 @@ class FakeCandidatePort:
         self.calls.append(request)
         if self.behavior is not None:
             return self.behavior(request)
-        return MotionCandidateCompleted(passing_motion(), (6, 6))
+        return passing_candidate()
 
 
 def plan(minimum: float = 5.0) -> Phase1StudyPlan:
@@ -65,7 +66,12 @@ def passing_motion() -> MotionAcceptanceEvidence:
 
 
 def passing_candidate() -> MotionCandidateCompleted:
-    return MotionCandidateCompleted(passing_motion(), (6, 6))
+    return MotionCandidateCompleted(passing_motion(), (6, 6), passing_axis_rate_evidence())
+
+
+def passing_axis_rate_evidence(rate: int = 500) -> tuple[AxisRateEvidence, ...]:
+    evidence = RateQualificationEvidence(rate, rate * 0.95, 1 / rate, 0.0, rate * 0.9, 1 / rate, 2 / rate)
+    return tuple(AxisRateEvidence(axis, evidence) for axis in (MotionAxis.PAN, MotionAxis.TILT))
 
 
 def tracking_failure(*, feedback_gap: bool = False) -> MotionCandidateCompleted:
@@ -76,7 +82,11 @@ def tracking_failure(*, feedback_gap: bool = False) -> MotionCandidateCompleted:
         2.0,
         () if feedback_gap else pass_motion.axes[0].endpoint_samples,
     )
-    return MotionCandidateCompleted(MotionAcceptanceEvidence(True, 0, (pan, pass_motion.axes[1])), (6, 6))
+    return MotionCandidateCompleted(
+        MotionAcceptanceEvidence(True, 0, (pan, pass_motion.axes[1])),
+        (6, 6),
+        passing_axis_rate_evidence(),
+    )
 
 
 def qualified_rate_run(*, minimum: float = 5.0) -> RateQualificationRun:
@@ -163,27 +173,21 @@ def test_baseline_at_floor_is_not_sent_as_a_duplicate_search_candidate() -> None
         assert attempt.verdict is trial.verdict
 
 
-def test_baseline_remains_best_after_lower_motion_failures_without_duplicate_runs() -> None:
-    port = FakeCandidatePort(lambda _: tracking_failure())
+def test_baseline_remains_best_after_motion_failure_bracket_and_gets_three_new_repeats() -> None:
+    def behavior(request: MotionCandidateRequest):
+        return passing_candidate() if request.purpose is CandidatePurpose.REPRODUCIBILITY else tracking_failure()
+
+    port = FakeCandidatePort(behavior)
     rate_run = qualified_rate_run(minimum=1.0)
     result = Phase1TRefSearchWorkflow(plan=plan(1.0), rate_run=rate_run, port=port).run()
 
-    assert [call.t_ref_seconds for call in port.calls] == pytest.approx([1.6, 1.8])
-    assert all(call.purpose is not CandidatePurpose.REPRODUCIBILITY for call in port.calls)
+    assert [call.t_ref_seconds for call in port.calls] == pytest.approx([1.6, 1.8, 2.0, 2.0, 2.0])
+    assert [call.purpose for call in port.calls[-3:]] == [CandidatePurpose.REPRODUCIBILITY] * 3
     assert result.outcome is StudyOutcome.FASTEST_REPRODUCIBLE_T_REF
     assert result.best_reproducible_t_ref_seconds == 2.0
-    baseline_trials = rate_run.rate_levels[0].trials
-    assert len(result.reproducibility_attempts) == len(baseline_trials) == 3
-    for attempt, trial in zip(result.reproducibility_attempts, baseline_trials, strict=True):
-        assert attempt.request is None
-        reference = attempt.baseline_rate_trial
-        assert reference is not None
-        assert reference.target_rate_hz == 500
-        assert reference.t_ref_seconds == 2.0
-        assert reference.assessment is trial
-        assert reference.assessment.axis_results == trial.axis_results
-        assert attempt.motion_acceptance is trial.motion_acceptance
-        assert attempt.sample_resolution is trial.sample_resolution
+    assert len(result.reproducibility_attempts) == 3
+    assert all(attempt.request is not None for attempt in result.reproducibility_attempts)
+    assert all(attempt.baseline_rate_trial is None for attempt in result.reproducibility_attempts)
 
 
 @pytest.mark.parametrize(
@@ -204,6 +208,7 @@ def test_baseline_attempt_rejects_summary_fields_that_disagree_with_source(field
         "sample_resolution": source.sample_resolution,
         "verdict": source.verdict,
         "reason": source.reason,
+        "axis_rate_results": source.axis_results,
         "baseline_rate_trial": BaselineRateTrialReference(
             source.target_rate_hz,
             rate_run.planner_start_t_ref_seconds,
@@ -258,7 +263,11 @@ def test_feedback_gap_with_motion_finding_cannot_form_bracket() -> None:
 
 def test_incomplete_motion_data_stops_without_becoming_a_quality_failure() -> None:
     def behavior(request: MotionCandidateRequest):
-        return MotionCandidateCompleted(MotionAcceptanceEvidence(None, None, passing_motion().axes), (6, 6))
+        return MotionCandidateCompleted(
+            MotionAcceptanceEvidence(None, None, passing_motion().axes),
+            (6, 6),
+            passing_axis_rate_evidence(),
+        )
 
     port = FakeCandidatePort(behavior)
     result = make_workflow(port).run()
@@ -300,9 +309,17 @@ def test_final_repeat_cancel_or_failure_prevents_reproducibility_claim() -> None
 
 def test_f5_operational_failure_cannot_open_a_tref_bracket() -> None:
     passing = passing_motion()
+    mixed_failure = MotionAcceptanceEvidence(
+        True,
+        1,
+        (
+            EndpointAxisEvidence(MotionAxis.PAN, 10, 0.5, ()),
+            passing.axes[1],
+        ),
+    )
 
     def behavior(request: MotionCandidateRequest):
-        return MotionCandidateCompleted(MotionAcceptanceEvidence(True, 1, passing.axes), (6, 6))
+        return MotionCandidateCompleted(mixed_failure, (6, 6), passing_axis_rate_evidence())
 
     port = FakeCandidatePort(behavior)
     result = make_workflow(port).run()
@@ -312,8 +329,29 @@ def test_f5_operational_failure_cannot_open_a_tref_bracket() -> None:
     assert result.reproducibility_attempts == ()
 
 
+def test_global_f5_failure_precedes_missing_axis_endpoint_evidence() -> None:
+    pan_only_with_write_error = MotionAcceptanceEvidence(True, 1, (passing_motion().axes[0],))
+    port = FakeCandidatePort(
+        lambda _: MotionCandidateCompleted(
+            pan_only_with_write_error,
+            (6, 6),
+            passing_axis_rate_evidence(),
+        )
+    )
+
+    result = make_workflow(port).run()
+
+    assert len(port.calls) == 1
+    assert result.outcome is StudyOutcome.FAILED
+    attempt = result.candidate_attempts[0]
+    assert attempt.verdict is TrialVerdict.FAILED
+    assert attempt.motion_acceptance is not None
+    assert attempt.motion_acceptance.operational_failures
+    assert result.reproducibility_attempts == ()
+
+
 def test_observed_short_write_counts_stop_search_without_a_motion_claim() -> None:
-    port = FakeCandidatePort(lambda _: MotionCandidateCompleted(passing_motion(), (4, 6)))
+    port = FakeCandidatePort(lambda _: MotionCandidateCompleted(passing_motion(), (4, 6), passing_axis_rate_evidence()))
     result = make_workflow(port).run()
 
     assert len(port.calls) == 1
@@ -332,3 +370,59 @@ def test_final_repeat_requires_all_three_passes_for_reproducibility() -> None:
     assert result.outcome is StudyOutcome.REPRODUCIBILITY_FAILED
     assert len(result.reproducibility_attempts) == 3
     assert result.best_reproducible_t_ref_seconds is None
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    (
+        ("moving_f5_average_rate_hz", 449.0),
+        ("write_interval_p95_seconds", 0.0031),
+        ("late_interval_ratio", 0.011),
+    ),
+)
+def test_candidate_cannot_pass_or_open_motion_bracket_when_f5_cadence_fails(field: str, value: float) -> None:
+    passing = passing_axis_rate_evidence()
+    weaker = replace(passing[0].evidence, **{field: value})
+    port = FakeCandidatePort(
+        lambda _: MotionCandidateCompleted(
+            passing_motion(),
+            (6, 6),
+            (AxisRateEvidence(MotionAxis.PAN, weaker), passing[1]),
+        )
+    )
+
+    result = make_workflow(port).run()
+
+    assert len(port.calls) == 1
+    assert result.outcome is StudyOutcome.FAILED
+    assert result.candidate_attempts[0].verdict is TrialVerdict.FAILED
+    assert result.candidate_attempts[0].axis_rate_results[0].result.timing_verdict == "failed"
+    assert result.reproducibility_attempts == ()
+
+
+def test_candidate_missing_cadence_is_insufficient_data_not_a_pass() -> None:
+    port = FakeCandidatePort(lambda _: MotionCandidateCompleted(passing_motion(), (6, 6)))
+
+    result = make_workflow(port).run()
+
+    assert len(port.calls) == 1
+    assert result.outcome is StudyOutcome.INSUFFICIENT_DATA
+    assert result.candidate_attempts[0].verdict is TrialVerdict.INSUFFICIENT_DATA
+
+
+def test_reproducibility_requires_candidate_f5_cadence_to_remain_qualified() -> None:
+    passing = passing_axis_rate_evidence()
+    weak = RateQualificationEvidence(500, 400, 1 / 500, 0.0, 450, 1 / 500, 2 / 500)
+
+    def behavior(request: MotionCandidateRequest):
+        if request.purpose is CandidatePurpose.REPRODUCIBILITY:
+            return MotionCandidateCompleted(
+                passing_motion(), (6, 6), (AxisRateEvidence(MotionAxis.PAN, weak), passing[1])
+            )
+        return passing_candidate()
+
+    result = make_workflow(FakeCandidatePort(behavior)).run()
+
+    assert result.outcome is StudyOutcome.FAILED
+    assert result.best_reproducible_t_ref_seconds is None
+    assert len(result.reproducibility_attempts) == 1
