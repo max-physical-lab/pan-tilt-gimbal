@@ -162,6 +162,35 @@ def test_noncompleted_or_unknown_outcome_seals_partial(tmp_path, outcome) -> Non
     assert outcome in str(result.manifest["reason"])
 
 
+def test_cancelled_candidate_outcome_is_persisted_with_reproducibility_metadata(tmp_path) -> None:
+    feedback = _Feedback()
+    session = _session(tmp_path, lambda: feedback)
+    session.start()
+
+    result = session.finish(
+        session_outcome="cancelled",
+        cleanup_confirmed=True,
+        session_metadata={
+            "session_outcome": "cancelled",
+            "candidate_terminal_outcome": "cancelled",
+            "cancel_requested": True,
+            "candidate_request": {"target_degrees": -12.5, "t_ref_seconds": 2.4},
+            "fresh_position_references": {"1": {"status": "ok", "coordinate_counts": 1234}},
+        },
+    )
+
+    assert result.sealed is True
+    assert result.complete is False
+    assert result.manifest["session_metadata"]["session_outcome"] == "cancelled"
+    assert result.manifest["session_metadata"]["candidate_request"]["target_degrees"] == -12.5
+    close_event = next(
+        record
+        for record in _read_jsonl(session.archive_directory / "events.jsonl")
+        if record["name"] == "encoder_capture_closed"
+    )
+    assert close_event["data"]["session_outcome"] == "cancelled"
+
+
 def test_stationary_capture_outcome_is_not_a_motion_study_verdict(tmp_path) -> None:
     feedback = _Feedback()
     session = _session(tmp_path, lambda: feedback)

@@ -18,8 +18,30 @@ class _Operation:
         assert cancelled.is_set()
         return {"status": "cancelled", "reason": "controlled_stop_completed"}
 
-    def cancel(self) -> None:
+    def cancel(self) -> str:
         self.cancelled.set()
+        return "stop_accepted"
+
+
+class _RejectedCancelOperation(_Operation):
+    def cancel(self) -> str:
+        raise RuntimeError("owner did not accept stop")
+
+
+class _FinalizingOperation(_Operation):
+    def __init__(self) -> None:
+        super().__init__()
+        self.finalization_ready = threading.Event()
+        self.finish_finalization = threading.Event()
+
+    def run(self, cancelled: threading.Event) -> dict[str, object]:
+        self.finalization_ready.set()
+        assert self.finish_finalization.wait(1.0)
+        assert not cancelled.is_set()
+        return {"status": "complete"}
+
+    def cancel(self) -> str:
+        return "too_late_finalizing"
 
 
 def test_candidate_session_cancel_waits_for_operation_terminal_result() -> None:
@@ -33,6 +55,42 @@ def test_candidate_session_cancel_waits_for_operation_terminal_result() -> None:
     assert terminal.state == CandidateState.CANCELLED
     assert terminal.worker_running is False
     assert terminal.result == {"status": "cancelled", "reason": "controlled_stop_completed"}
+    assert cancelling.cancellation_control_state == "stop_accepted"
+
+
+def test_candidate_session_does_not_claim_cancelling_before_stop_acceptance() -> None:
+    operation = _RejectedCancelOperation()
+    session = Phase1CandidateSession("phase1-test", operation)
+    session.start()
+
+    try:
+        session.cancel()
+    except RuntimeError as error:
+        assert "did not accept stop" in str(error)
+    else:
+        raise AssertionError("cancel must surface an unaccepted stop")
+
+    snapshot = session.status()
+    assert snapshot.state == CandidateState.RUNNING
+    assert snapshot.cancellation_requested is False
+    assert snapshot.cancellation_control_state is None
+    operation.cancelled.set()
+    session.wait(timeout_seconds=1.0)
+
+
+def test_candidate_session_cancel_during_finalization_is_a_no_op() -> None:
+    operation = _FinalizingOperation()
+    session = Phase1CandidateSession("phase1-test", operation)
+    session.start()
+    assert operation.finalization_ready.wait(1.0)
+
+    snapshot = session.cancel()
+
+    assert snapshot.state == CandidateState.RUNNING
+    assert snapshot.cancellation_requested is False
+    assert snapshot.cancellation_control_state == "too_late_finalizing"
+    operation.finish_finalization.set()
+    session.wait(timeout_seconds=1.0)
 
 
 def test_candidate_request_requires_supervised_safe_pan_target() -> None:

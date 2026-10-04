@@ -49,6 +49,7 @@ class Phase1CandidateEvidence:
         owner: Any,
         encoder_source: str,
         encoder_sources_by_axis: Mapping[int, str],
+        session_metadata: Mapping[str, object] | None = None,
     ) -> None:
         self.state = state
         self.request = request
@@ -60,6 +61,7 @@ class Phase1CandidateEvidence:
         self.anchor_id = f"{session_id}/monotonic-anchor"
         self.expected_encoder_source = encoder_source
         self.expected_encoder_sources = dict(encoder_sources_by_axis)
+        self.session_metadata: dict[str, object] = dict(session_metadata or {})
         self.session = Phase1StudyEvidenceSession(
             session_directory=archive_root / "phase1-candidates",
             session_id=session_id,
@@ -83,6 +85,9 @@ class Phase1CandidateEvidence:
         self._cycles: list[MotionFeedbackCycle] = []
         self._drain_gap: str | None = None
         self.start_sequences: dict[int, int] = {}
+
+    def update_session_metadata(self, metadata: Mapping[str, object]) -> None:
+        self.session_metadata.update(dict(metadata))
 
     def start(self) -> None:
         self.session.start()
@@ -212,6 +217,8 @@ class Phase1CandidateEvidence:
             session_outcome="phase1_single_candidate_completed",
             cleanup_confirmed=True,
             session_metadata={
+                **self.session_metadata,
+                "session_outcome": "phase1_single_candidate_completed",
                 "candidate_session_id": self.session_id,
                 "axis": self.axis,
                 "path_id": path_id,
@@ -226,7 +233,14 @@ class Phase1CandidateEvidence:
         )
         return self._result(build, finalization)
 
-    def fail_and_seal(self, reason: str, *, cleanup_confirmed: bool) -> dict[str, object]:
+    def fail_and_seal(
+        self,
+        reason: str,
+        *,
+        cleanup_confirmed: bool,
+        session_outcome: str = "failed",
+        cancel_requested: bool = False,
+    ) -> dict[str, object]:
         partial_reasons = [reason]
         partial_window_archived = False
         capture_result = None
@@ -274,20 +288,28 @@ class Phase1CandidateEvidence:
             partial_reasons.append(
                 f"partial evidence window could not be archived: {type(error).__name__}: {error}"
             )
+        recovery_required = not cleanup_confirmed
+        archived_outcome = "cleanup_unconfirmed" if recovery_required else session_outcome
         finalization = self.session.finish(
-            session_outcome="failed",
+            session_outcome=session_outcome,
             cleanup_confirmed=cleanup_confirmed,
             allow_partial_cleanup_failure=not cleanup_confirmed,
             additional_reasons=tuple(dict.fromkeys(partial_reasons)),
             session_metadata={
+                **self.session_metadata,
                 "candidate_session_id": self.session_id,
                 "owner_instance_id": self.owner_id,
-                "failed": True,
+                "session_outcome": archived_outcome,
+                "failed": session_outcome != "cancelled",
+                "cancel_requested": cancel_requested,
+                "candidate_terminal_outcome": "recovery_required" if recovery_required else session_outcome,
+                "recovery_required": recovery_required,
             },
         )
         return {
             "status": "failed",
             "reason": reason,
+            "session_outcome": archived_outcome,
             "archive_directory": str(self.session.archive_directory),
             "archive_sealed": finalization.sealed,
             "archive_complete": False,
@@ -343,6 +365,7 @@ class Phase1CandidateEvidence:
     def _result(self, build: Any, finalization: Phase1StudyEvidenceFinalization) -> dict[str, object]:
         return {
             "status": "complete" if finalization.sealed and finalization.complete else "failed",
+            "session_outcome": "phase1_single_candidate_completed",
             "archive_directory": str(self.session.archive_directory),
             "archive_sealed": finalization.sealed,
             "archive_complete": finalization.complete,

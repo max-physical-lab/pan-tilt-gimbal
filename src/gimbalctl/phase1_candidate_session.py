@@ -55,7 +55,7 @@ class CandidateState(StrEnum):
 class CandidateOperation(Protocol):
     def run(self, cancelled: threading.Event) -> dict[str, object]: ...
 
-    def cancel(self) -> None: ...
+    def cancel(self) -> str: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -64,6 +64,7 @@ class CandidateSnapshot:
     state: CandidateState
     started: bool
     cancellation_requested: bool
+    cancellation_control_state: str | None
     worker_running: bool
     result: dict[str, object] | None
     error: str | None
@@ -74,6 +75,7 @@ class CandidateSnapshot:
             "state": self.state.value,
             "started": self.started,
             "cancellation_requested": self.cancellation_requested,
+            "cancellation_control_state": self.cancellation_control_state,
             "worker_running": self.worker_running,
             "result": self.result,
             "error": self.error,
@@ -94,6 +96,7 @@ class Phase1CandidateSession:
         self._worker: threading.Thread | None = None
         self._result: dict[str, object] | None = None
         self._error: str | None = None
+        self._cancellation_control_state: str | None = None
 
     def start(self) -> CandidateSnapshot:
         with self._lock:
@@ -119,15 +122,17 @@ class Phase1CandidateSession:
                 return self._snapshot_locked()
             if self._worker is None:
                 raise RuntimeError("candidate session has not started")
-            first = not self._cancelled.is_set()
-            self._cancelled.set()
-            self._state = CandidateState.CANCELLING
-        if first:
-            try:
-                self._operation.cancel()
-            except Exception as error:
-                with self._lock:
-                    self._error = f"cancel_failed: {type(error).__name__}: {error}"
+            if not self._cancelled.is_set():
+                # The operation synchronizes with planner admission and does
+                # not return "stop_accepted" until the owner accepts a stop.
+                # Keep the session RUNNING if that request fails so callers
+                # cannot mistake an unaccepted stop for a successful cancel.
+                control_state = self._operation.cancel()
+                self._cancellation_control_state = control_state
+                if control_state == "too_late_finalizing":
+                    return self._snapshot_locked()
+                self._cancelled.set()
+                self._state = CandidateState.CANCELLING
         return self.status()
 
     def status(self) -> CandidateSnapshot:
@@ -166,6 +171,7 @@ class Phase1CandidateSession:
             state=self._state,
             started=worker is not None,
             cancellation_requested=self._cancelled.is_set(),
+            cancellation_control_state=self._cancellation_control_state,
             worker_running=worker is not None and worker.is_alive(),
             result=None if self._result is None else dict(self._result),
             error=self._error,

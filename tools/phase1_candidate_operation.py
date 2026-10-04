@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import asdict
 from pathlib import Path
 import threading
 import time
@@ -25,6 +26,11 @@ class Phase1CandidateOperation:
         self.evidence: Phase1CandidateEvidence | None = None
         self._lock = threading.RLock()
         self._motion_started = False
+        self._motion_admission_pending = False
+        self._cancel_intent = False
+        self._cancel_accepted = False
+        self._cancelled_event: threading.Event | None = None
+        self._finalizing = False
         self._stop_accepted = False
         self._cleanup_confirmed = False
         self._result: dict[str, object] | None = None
@@ -33,13 +39,22 @@ class Phase1CandidateOperation:
         self._reference_generation: int | None = None
         self.encoder_source = ""
         self.encoder_sources_by_axis: dict[int, str] = {}
+        self.reference_snapshots: dict[int, dict[str, Any]] = {}
+        self._path_diagnostics: dict[str, Any] | None = None
+        self.session_metadata: dict[str, object] = {}
 
     def run(self, cancelled: threading.Event) -> dict[str, object]:
+        with self._lock:
+            self._cancelled_event = cancelled
+            if self._cancel_accepted:
+                cancelled.set()
         reason: str | None = None
         try:
-            self._capture_references()
+            self._pin_owner()
             self._prepare_evidence()
-            if cancelled.is_set():
+            self._capture_references()
+            self._update_run_metadata()
+            if cancelled.is_set() or self._cancellation_requested():
                 reason = "cancelled_before_motion"
             else:
                 self._start_motion(cancelled)
@@ -50,6 +65,12 @@ class Phase1CandidateOperation:
             reason = f"{type(error).__name__}: {error}"
         finally:
             cleanup_error = self._controlled_cleanup(cancelled=cancelled)
+        with self._lock:
+            if reason is None and self._cancel_accepted:
+                reason = "cancelled_after_controlled_stop"
+            # Once archive finalization begins, a later cancel cannot revise
+            # the already selected terminal outcome.
+            self._finalizing = True
         if self.evidence is None:
             result = {"status": "failed", "reason": reason or "capture_setup_failed", "archive_sealed": False}
         elif reason is not None or cleanup_error is not None:
@@ -58,6 +79,12 @@ class Phase1CandidateOperation:
                 result = self.evidence.fail_and_seal(
                     message or "candidate_failed",
                     cleanup_confirmed=self._cleanup_confirmed,
+                    session_outcome=(
+                        "cancelled"
+                        if self._cancel_accepted and self._cleanup_confirmed
+                        else "failed"
+                    ),
+                    cancel_requested=self._cancel_accepted or self._cancel_intent,
                 )
             except Exception as error:
                 result = {
@@ -87,6 +114,7 @@ class Phase1CandidateOperation:
                     result = self.evidence.fail_and_seal(
                         f"evidence_build_or_archive_failed: {type(error).__name__}: {error}",
                         cleanup_confirmed=self._cleanup_confirmed,
+                        cancel_requested=self._cancel_accepted or self._cancel_intent,
                     )
                 except Exception as seal_error:
                     result = {
@@ -102,30 +130,56 @@ class Phase1CandidateOperation:
             result = {**result, "control_cleanup_confirmed": True}
             if not lease_released:
                 result["control_lease_retained"] = True
-            if cancelled.is_set() and result.get("archive_sealed") is True:
+            if (
+                self._cancel_accepted
+                and lease_released
+                and result.get("archive_sealed") is True
+                and result.get("session_outcome") == "cancelled"
+            ):
                 result["status"] = "cancelled"
+            elif self._cancel_accepted:
+                result["status"] = "failed"
+                result["recovery_required"] = not lease_released or result.get("archive_sealed") is not True
+                result["control_lease_retained"] = not lease_released
         else:
             result = {
                 **result,
                 "control_cleanup_confirmed": False,
                 "control_lease_retained": True,
+                "recovery_required": True,
+                "session_outcome": "cleanup_unconfirmed",
             }
         self._result = result
         return result
 
-    def cancel(self) -> None:
+    def cancel(self) -> str:
         """Request the planner's jerk-limited stop; completion is awaited by run()."""
         with self._lock:
-            if not self._motion_started or not self.state.motion_runtime.has_active_motion():
-                return
+            if self._finalizing:
+                return "too_late_finalizing"
+            self._cancel_intent = True
+            if not self._motion_started:
+                self._accept_cancel_request()
+                return "cancelled_before_motion"
+            if not self.state.motion_runtime.has_active_motion():
+                self._accept_cancel_request()
+                return "motion_already_settled"
             if self._stop_accepted:
-                return
+                self._accept_cancel_request()
+                return "stop_accepted"
             response = self.state.stop_planned_position(self.axis)
             if response.get("status") != "stopping":
                 raise RuntimeError(f"planned stop was not accepted: {response}")
             self._stop_accepted = True
+            self._accept_cancel_request()
+            return "stop_accepted"
 
-    def _capture_references(self) -> None:
+    def _accept_cancel_request(self) -> None:
+        self._cancel_accepted = True
+        if self._cancelled_event is not None:
+            self._cancelled_event.set()
+
+    def _pin_owner(self) -> None:
         state = self.state
         with state._motor_command_gate, state._experiment_lock:
             if state._experiment_session_id != self.session_id:
@@ -155,19 +209,49 @@ class Phase1CandidateOperation:
             self.owner = owner
             self.encoder_sources_by_axis = encoder_sources
             self.encoder_source = encoder_sources[self.axis]
-            for node_id in (1, 2):
-                bounds = (-60.0, 60.0) if node_id == 1 else (None, None)
-                result = state.capture_position_reference(
-                    node_id,
-                    minimum_angle_deg=bounds[0],
-                    maximum_angle_deg=bounds[1],
-                )
-                if result.get("status") != "ok":
-                    raise RuntimeError(f"fresh axis {node_id} reference failed: {result}")
+
+    def _capture_references(self) -> None:
+        for node_id in (1, 2):
+            bounds = (-60.0, 60.0) if node_id == 1 else (None, None)
+            result = self.state.capture_position_reference(
+                node_id,
+                minimum_angle_deg=bounds[0],
+                maximum_angle_deg=bounds[1],
+            )
+            if isinstance(result, dict):
+                self.reference_snapshots[node_id] = dict(result)
+                self._update_run_metadata()
+            if not isinstance(result, dict) or result.get("status") != "ok":
+                raise RuntimeError(f"fresh axis {node_id} reference failed: {result}")
+        configuration = self.state.motion_runtime.snapshot()
+        self.session_metadata["motion_configuration_before_path"] = configuration
+        if self.evidence is not None:
+            self.evidence.update_session_metadata(self.session_metadata)
+
+    def _update_run_metadata(self) -> None:
+        identity = getattr(self.state, "runtime_identity", None)
+        self.session_metadata.update(
+            {
+                "candidate_request": asdict(self.request),
+                "signed_target_degrees": float(self.request.target_degrees),
+                "requested_t_ref_seconds": float(self.request.t_ref_seconds),
+                "requested_update_rate_hz": int(self.request.update_rate_hz),
+                "axis_encoder_sources": {str(axis): source for axis, source in self.encoder_sources_by_axis.items()},
+                "owner_instance_id": getattr(self.owner, "instance_id", None),
+                "fresh_position_references": {
+                    str(axis): dict(snapshot)
+                    for axis, snapshot in self.reference_snapshots.items()
+                },
+                "runtime_identity": dict(identity) if isinstance(identity, dict) else None,
+            }
+        )
+        if self.evidence is not None:
+            self.evidence.update_session_metadata(self.session_metadata)
 
     def _prepare_evidence(self) -> None:
         if self.owner is None:
             raise RuntimeError("CAN owner was not pinned")
+        self._update_run_metadata()
         evidence = Phase1CandidateEvidence(
             self.state,
             self.request,
@@ -176,6 +260,7 @@ class Phase1CandidateOperation:
             owner=self.owner,
             encoder_source=self.encoder_source,
             encoder_sources_by_axis=self.encoder_sources_by_axis,
+            session_metadata=self.session_metadata,
         )
         self.evidence = evidence
         evidence.start()
@@ -184,10 +269,10 @@ class Phase1CandidateOperation:
     def _start_motion(self, cancelled: threading.Event) -> None:
         state = self.state
         with self._lock:
-            if cancelled.is_set():
+            if cancelled.is_set() or self._cancel_intent:
                 raise RuntimeError("candidate cancelled before motion admission")
             with state._motor_command_gate:
-                if cancelled.is_set():
+                if cancelled.is_set() or self._cancel_intent:
                     raise RuntimeError("candidate cancelled before motion admission")
                 if state._experiment_session_id != self.session_id:
                     raise RuntimeError("candidate lease changed before motion start")
@@ -198,19 +283,47 @@ class Phase1CandidateOperation:
                 self._motion_start = time.monotonic()
                 target = {1: 0.0, 2: 0.0}
                 target[self.axis] = float(self.request.target_degrees)
-                result = state.set_planned_t_ref_path(
-                    [target],
-                    t_ref_seconds=float(self.request.t_ref_seconds),
-                    update_rate_hz=self.request.update_rate_hz,
-                    experiment_session_id=self.session_id,
-                )
-                if result.get("status") not in {"ok", "already_at_target"}:
-                    raise RuntimeError(f"planner rejected candidate: {result}")
-                if result.get("status") == "already_at_target":
+                self._motion_admission_pending = True
+                try:
+                    result = state.set_planned_t_ref_path(
+                        [target],
+                        t_ref_seconds=float(self.request.t_ref_seconds),
+                        update_rate_hz=self.request.update_rate_hz,
+                        experiment_session_id=self.session_id,
+                    )
+                except Exception:
+                    self._reconcile_motion_admission()
+                    raise
+                status = result.get("status") if isinstance(result, dict) else None
+                path = result.get("path") if isinstance(result, dict) else None
+                if status == "accepted":
+                    # API admission is the linearization point. Keep the
+                    # operation marked active before any path/evidence parsing
+                    # can fail, so cleanup can always stop it.
+                    self._motion_started = True
+                    self._motion_admission_pending = False
+                    self._path_id = path.get("path_id") if isinstance(path, dict) else None
+                    if not self._path_id:
+                        self._reconcile_motion_admission()
+                    if not self._path_id:
+                        raise RuntimeError("planner accepted motion without a verifiable path identity")
+                    self._path_diagnostics = dict(path) if isinstance(path, dict) else None
+                    self.session_metadata["accepted_path"] = dict(path) if isinstance(path, dict) else None
+                    self.session_metadata["path_definition_relative_degrees"] = {
+                        "pan": float(target[1]),
+                        "tilt": float(target[2]),
+                    }
+                    self.session_metadata["derived_planned_duration_seconds"] = (
+                        path.get("duration_seconds") if isinstance(path, dict) else None
+                    )
+                    if self.evidence is not None:
+                        self.evidence.update_session_metadata(self.session_metadata)
+                elif status == "already_at_target":
+                    self._motion_admission_pending = False
                     raise RuntimeError("fresh reference produced no movement")
-                self._motion_started = True
-                path = result.get("path")
-                self._path_id = path.get("path_id") if isinstance(path, dict) else None
+                else:
+                    self._reconcile_motion_admission()
+                    raise RuntimeError(f"planner did not confirm path admission: {result}")
         if not self._path_id:
             self._path_id = self._wait_for_path_id()
         assert self.evidence is not None and self.evidence.cursors is not None
@@ -254,10 +367,14 @@ class Phase1CandidateOperation:
         deadline = time.monotonic() + max(30.0, float(self.request.t_ref_seconds) * 4.0)
         while time.monotonic() < deadline:
             self._check_owner()
-            if cancelled.is_set():
+            if cancelled.is_set() or self._cancellation_requested():
                 self.cancel()
                 self._wait_until_settled(deadline=time.monotonic() + 30.0)
-                return "cancelled_after_controlled_stop"
+                return (
+                    "cancelled_after_controlled_stop"
+                    if cancelled.is_set()
+                    else "stop_retry_after_rejected_cancel"
+                )
             snapshot = self.state.motion_runtime.snapshot()
             axis = snapshot["axes"][str(self.axis)]
             if axis.get("state") == "fault":
@@ -348,18 +465,48 @@ class Phase1CandidateOperation:
         if not self.owner.running:
             raise RuntimeError("monolithic CAN owner stopped during candidate")
 
+    def _cancellation_requested(self) -> bool:
+        with self._lock:
+            return self._cancel_intent
+
+    def _reconcile_motion_admission(self) -> None:
+        snapshot = self.state.motion_runtime.snapshot()
+        path = snapshot.get("coordinated_path") if isinstance(snapshot, dict) else None
+        path_id = path.get("path_id") if isinstance(path, dict) else None
+        if path_id:
+            self._path_id = str(path_id)
+        axes = snapshot.get("axes") if isinstance(snapshot, dict) else None
+        axis = axes.get(str(self.axis)) if isinstance(axes, dict) else None
+        axis_state = axis.get("state") if isinstance(axis, dict) else None
+        if self.state.motion_runtime.has_active_motion() or axis_state in {
+            "moving", "stopping", "settling", "fault"
+        }:
+            self._motion_started = True
+        self._motion_admission_pending = False
+
     def _controlled_cleanup(self, *, cancelled: threading.Event) -> str | None:
         failure: str | None = None
         try:
+            if self._motion_admission_pending:
+                try:
+                    self._reconcile_motion_admission()
+                except Exception as error:
+                    failure = f"motion_admission_reconciliation_failed: {type(error).__name__}: {error}"
+                if self._motion_admission_pending:
+                    failure = failure or "motion_admission_remains_unconfirmed"
+            if self._motion_started and not self.state.motion_runtime.has_active_motion():
+                settled_state = self.state.motion_runtime.state_for_axis(self.axis)
+                if settled_state not in {"settled", "ready"}:
+                    failure = failure or f"motion_terminal_state_unconfirmed: {settled_state}"
             if self._motion_started and self.state.motion_runtime.has_active_motion():
                 try:
                     self.cancel()
                 except Exception as error:
-                    failure = f"stop_request_failed: {type(error).__name__}: {error}"
+                    failure = failure or f"stop_request_failed: {type(error).__name__}: {error}"
                 try:
                     self._wait_until_settled(deadline=time.monotonic() + 30.0)
                 except Exception as error:
-                    failure = f"stop_completion_unconfirmed: {type(error).__name__}: {error}"
+                    failure = failure or f"stop_completion_unconfirmed: {type(error).__name__}: {error}"
             if failure is None:
                 self._release_references_and_disable()
                 self._cleanup_confirmed = True
@@ -373,10 +520,16 @@ class Phase1CandidateOperation:
                 released = self.state.release_position_reference(node_id)
                 if released.get("status") != "ok":
                     raise RuntimeError(f"axis {node_id} position reference release failed: {released}")
+            if self.state.motion_runtime.has_reference(node_id):
+                raise RuntimeError(f"axis {node_id} position reference remains active after release")
         for node_id in (1, 2):
             result = self.state.set_can_enable(node_id, False)
             if result.get("status") != "ok" or result.get("enabled") is not False:
                 raise RuntimeError(f"axis {node_id} torque release was not confirmed: {result}")
+            with self.state._speed_generation_lock:
+                cache_disabled = self.state._can_enabled_cache.get(node_id) is False
+            if not cache_disabled:
+                raise RuntimeError(f"axis {node_id} CAN disable readback cache is not confirmed false")
 
     def _release_lease_if_safe(self) -> bool:
         if not self._cleanup_confirmed or self.state.motion_runtime.has_active_motion():
