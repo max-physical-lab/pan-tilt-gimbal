@@ -75,7 +75,7 @@
 - T_ref 與 direct stream 是不同 gate：保留既有姿態路徑的規劃與 `T_ref` 合約；先讓 rate-study API 明確選用 combined rate-and-`T_ref` stage、接上 bounded search/candidate port，並驗證 multi-candidate archive/replay。現行 start payload 僅收路徑與 torque-release canary acknowledgement，service 固定設定 rate-only stage。Phase 2 僅在完整 Phase 1 workflow 驗收後開始；Phase 3 adapters 再依共同 position-stream contract 接入。
 - 正式 control-runtime release 仍只支援 legacy monolith。Source composition 或 artifact closure 不證明該版本已部署，也不證明 Lyra 有任何特定 runtime、Encoder 品質或硬體行為；此狀態更新不包含 release receipt 或硬體測試。
 
-## Current source and Lyra readback (`d252fbb`, 2026-10-05)
+## Historical source and Lyra readback (`d252fbb`, 2026-10-05)
 
 此節取代上方 `e060a4a` 快照中「Phase 1 study 尚無 production composition」的舊判斷；Phase 2/3 的未完成項目仍有效。control runtime 已由正式 release 部署至 Lyra，release ID 前綴 `3d5dff4b…`。fresh verify/status 回報 API commit `d252fbb`、86/86 artifacts match、health `ok`、GPIO17 `LOW`，且 CAN/motor commands 均為 `false`。這些結果確認當次部署與安全狀態，不表示馬達已移動或更新率已通過實測。
 
@@ -84,4 +84,14 @@
 - Phase 3 的 vision、手機及搖桿 adapters 仍未實作；它們必須只供應共同的 `PositionStreamIntent`，不能直接控制 CAN。
 - Phase 1 optional stage 的部署不會把此計畫標為完成，也不改變 Phase 2/3 須等 Phase 1 硬體 qualification 的順序。split API/core/RPC 仍不是受支援的 deploy target。
 
-2026-10-05：以 main `d252fbb` 與 Lyra fresh verify/status 更新 Phase 1 source、release 及硬體驗收邊界；Phase 2 sink、Phase 3 adapters 和實機 qualification 維持未完成。
+2026-10-05：以 main `d252fbb` 與 Lyra fresh verify/status 更新 Phase 1 source、release 及硬體驗收邊界；Phase 2 sink、Phase 3 adapters 和實機 qualification 維持未完成。此為歷史 snapshot，後由 c26fd35 readback 更新。
+
+## Latest source and Lyra readback (`c26fd35`, 2026-10-05)
+
+The supported control runtime is deployed from source/API commit `c26fd35`, release ID `29e78ebd669cc2b70c175935dad2e6ceeabdf61106068e4c4598c966f044db17`. Fresh verify/status reports 87/87 artifacts matching, health `ok`, API active, panel active/restored, GPIO17 `LOW`, experiment idle, and no CAN/motor commands. The exact UTC readback time was not included with the handoff. This is deployment/runtime status, not stream or motion acceptance.
+
+- Phase 1 still has the deployed optional `rate_and_t_ref_search` stage; omitting `stage` keeps the rate-only behavior. No motion, polling/auto-return rate capture, Phase 1 qualification, or `T_ref` result was produced in this latest status update.
+- TODO/01's typed auto-return preflight refusal evidence v2 is included in the deployed release. Its failure/capture path was not triggered during this readback. This does not add a Phase 2 consumer or an F5 stream sink.
+- Phase 2 still has only offline intent/mailbox/filter/coordinator primitives. There is no production stream use case or filtered-setpoint F5 sink, and Phase 3 vision/mobile/joystick adapters remain unimplemented. This plan remains open and gated on Phase 1 hardware qualification.
+
+2026-10-05: Replaced the d252fbb block as the latest readback with c26fd35; retained d252fbb as historical evidence. No Phase 2/3 implementation or hardware action occurred.

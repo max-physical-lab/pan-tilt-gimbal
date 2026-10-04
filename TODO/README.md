@@ -17,7 +17,9 @@ Phase 0 的角速度模式要保留為獨立模式。Phase 1 的姿態模式是�
 
 **2026-10-05 rate-qualification source/release node（歷史切片）：**rate-only 100／200／500 Hz qualification 已接入既有 monolithic CAN owner 與 `Phase1StudyApplication`，包含 session start/status/cancel/cleanup recovery、由同一實際 smooth planner curve 推導的最短時間／`T_ref` 路徑長度／planner segment-time fractions、raw success/partial-failure trace archive、metadata 與 artifact 下載。逐組 disable command、ACK、readback 和 monotonic 時間會封存；manual GPIO17 power-off 使用 gate 外 cancel/wait 與 admission barrier，超時後只在 GPIO17 off readback 確認時以物理隔離釋放 lease，並把 CAN disable/readback 記為 unknown。該版本只提供 rate-only stage；當時的 `T_ref` candidate search 尚未接線。此切片已透過正式 control-runtime release 部署並完成服務／artifact／安全狀態讀回，沒有做硬體移動；此紀錄不應當作目前 API stage 狀態。
 
-**目前 Lyra 狀態（2026-10-05；main `d252fbb`）：**control runtime 已透過正式 release 部署，release ID 前綴為 `3d5dff4b…`。fresh verify/status 回報 API commit `d252fbb`、86/86 artifacts match、health `ok`、GPIO17 `LOW`、CAN/motor commands `false`。這是部署、程序版本與安全狀態讀回，不是實機運動證據。程式現已支援 optional study stage：省略 stage 的舊 request 維持 rate-only；combined rate→`T_ref` search 使用同一 reservation、pinned owner binding、study session 與 archive。combined stage 雖已部署，尚未執行實機移動，也沒有 rate qualification 或 `T_ref` 搜尋結果。
+**歷史 Lyra 狀態（2026-10-05；main `d252fbb`）：**control runtime 當時部署 release `3d5dff4b…`，讀回 API commit `d252fbb`、86/86 artifacts match、health `ok`、GPIO17 `LOW`、CAN/motor commands `false`。combined rate→`T_ref` stage 已部署，但尚無實機移動、rate qualification 或 `T_ref` 搜尋結果。此快照保留為歷史，不代表最新狀態。
+
+**最新 Lyra readback（2026-10-05；runtime source `c26fd35`）：**control runtime release ID `29e78ebd669cc2b70c175935dad2e6ceeabdf61106068e4c4598c966f044db17`；fresh verify/status 回報 87/87 artifacts match、health `ok`、API active、panel active/restored、GPIO17 `LOW`、experiment idle、no CAN/motor commands。此讀回的 UTC 時刻未隨交接資料提供。TODO/01 的 typed standalone auto-return preflight-failure evidence v2 已包含在此部署；本次沒有觸發 capture 或 preflight failure，沒有做 polling／auto-return 速率 capture，也沒有馬達移動。此為發布和當次 runtime 狀態證據，不是 Encoder rate qualification、運動或 Phase 1 通過證據；TODO/01 與 Phase 1 仍未完成。
 
 ## 工作順序與依賴
 
@@ -25,7 +27,7 @@ Phase 0 的角速度模式要保留為獨立模式。Phase 1 的姿態模式是�
 0a. **先定模組邊界並拆解已知 god files**：[05 — 軟體架構與檔案責任](05-software-architecture-and-file-scope.md)。先盤點依賴及測試，再逐個抽離此次工作會碰到的職責；不在大 runtime 裡繼續加功能，也不做無關的全 repo 大重寫。
 0b. **五個運動控制大型模組深度盤點與重構順序**：[06 — 五模組重構深度盤點](06-five-module-refactor-deep-dive.md)。追清實際 callers、monolith 與 split API/RPC 的落差、測試及 release artifact，依賴順序拆分並退役過時研究政策。
 1. **已完成：固定研究資料範圍並重置歷史 session**：[清理紀錄](DONE/01-research-data-reset.md)。只刪除 `experiments/research/<session-id>/` 的 39 個已終止 session；程式、方法、工具、設定、部署收據與根目錄進度檔均保留。
-2. **Encoder/CAN 收發基礎設施**：保留單一 CAN owner，建立獨立接收與位置發送排程；先驗證 polling，再驗證 SERVO42D auto-return。先做到資料新鮮、收發可觀測和不互相阻塞，才用高刷新率數據判斷控制品質。
+2. **Encoder/CAN 收發基礎設施**：保留單一 CAN owner，建立獨立接收與位置發送排程；先驗證 polling，再驗證 SERVO42D auto-return。typed、可獨立保存的 auto-return preflight failure evidence v2 已部署，但尚未觸發驗證；polling／auto-return rate capture、動態 TX/RX 共存仍待實測。先做到資料新鮮、收發可觀測和不互相阻塞，才用高刷新率數據判斷控制品質。TODO/01 仍開啟。
 3. **`T_ref` 路徑尺度**：固定同一規劃曲線，以單位球 `π` 弧度路徑時間作為速度尺度；先比較 100／200／500 Hz，再固定可用更新率逐步縮小 `T_ref`。不做速度 cap 階梯或 960°/s 達標要求；現有安全與可行性邊界不變。
 4. **已完成：分頁式控制面板**：[完成紀錄](DONE/03-panel-layout-and-control-modes.md)。操作與影像分頁、速度與姿態控制模式，以及後端 T_ref 契約已部署並完成運行讀回；證據與完成範圍見紀錄。
 5. **Phase 1 study production stages**：rate-only 與 optional combined rate→`T_ref` stage 已接入同一個 production study lifecycle 並部署。接下來先完成操作員 clearance／torque-release canary，再用 status/start/cancel/archive 契約執行實機 qualification；目前沒有運動或速率資格結果。

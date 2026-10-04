@@ -478,7 +478,7 @@ The current supported release target remains the legacy monolith; split API/core
 
 The Phase 1 start contract now accepts `stage=rate_qualification_only` (default) or `stage=rate_and_t_ref_search`. For the combined stage, the service creates the candidate adapter from its existing lease, owner binding, session ID, and path. The coordinator only invokes the bounded `T_ref` workflow after rate qualification succeeds; both operations record into one application archive and use one cancel/finalization/cleanup path. Candidate evidence remains in the application recorder and includes raw trace families and per-axis torque-release evidence. Focused route, service, coordinator, application, candidate-port, and release-closure checks passed in this feature worktree. The ordered control-runtime artifact inventory, API identity, and pinned deploy-engine digest are updated here; main integration, supported deployment/readback, and all physical qualification remain pending. Historical `e060a4a` rows above retain the state of that earlier source snapshot.
 
-## Current source and Lyra readback (`d252fbb`, 2026-10-05)
+## Historical source and Lyra readback (`d252fbb`, 2026-10-05)
 
 This section supersedes the `e060a4a` main snapshot and the later feature-worktree-only status above. Source counts were recalculated from the `d252fbb` checkout. Deployment facts below come from the fresh Lyra verify/status readback for this commit; they describe that readback only and do not imply a motor experiment.
 
@@ -517,4 +517,48 @@ Line count is review evidence, not a gate. The very large API and legacy runners
 
 ### Evidence boundary and completion status
 
-The readback proves the named release, process identity, artifact match and reported idle/safety state at that time. `CAN/motor commands=false` means no such command was active in that readback; it is not movement or encoder evidence. No Phase 1 motion, update-rate qualification, bounded search, repeatability result or physical stop-quality acceptance has been recorded by this status update. Gate 4 and the overall TODO remain open, and nothing here is moved to DONE.
+The readback proves the named release, process identity, artifact match and reported idle/safety state at that time. `CAN/motor commands=false` means no such command was active in that readback; it is not movement or encoder evidence. No Phase 1 motion, update-rate qualification, bounded search, repeatability result or physical stop-quality acceptance had been recorded by this status update. Gate 4 and the overall TODO remained open, and nothing here was moved to DONE.
+
+## Latest source and Lyra readback (`c26fd35`, 2026-10-05)
+
+This section supersedes the d252fbb current snapshot above. The source counts below were recalculated from `c26fd35` with `wc -l`; the deployment fields are from the fresh Lyra verify/status readback supplied for this update. Exact UTC readback time was not included.
+
+The supported monolithic control runtime is deployed from source/API commit `c26fd35`, release ID `29e78ebd669cc2b70c175935dad2e6ceeabdf61106068e4c4598c966f044db17`. Fresh verify/status reports 87/87 artifacts matching, health `ok`, API active, panel active/restored, GPIO17 `LOW`, experiment idle and no CAN/motor commands. No capture/preflight failure was triggered, no polling/auto-return rate capture occurred, and no motor movement occurred. The readback establishes deployment and reported runtime state, not motion or Encoder qualification.
+
+### Current source inventory at `c26fd35`
+
+| File at `c26fd35` | Lines | Responsibility / status |
+|---|---:|---|
+| `tools/gimbal_control_api.py` | 6,721 | Supported monolithic composition root, sole CAN owner, motion loop, study wiring and HTTP routes. |
+| `src/gimbalctl/motion_speed_ladder_runtime.py` | 4,750 | Legacy cap-ladder policy, worker, trace and archive runner; still constructed and exposed by the API. |
+| `src/gimbalctl/motion_runtime.py` | 1,674 | Position validation, lifecycle, tick, feedback and snapshots; API loop still owns F5 writes/read scheduling. |
+| `src/gimbalctl/motion_duration_study_runtime.py` | 1,303 | Legacy duration-candidate runner; still constructed and exposed by the API. |
+| `src/gimbalctl/auto_return_encoder_capture.py` | 792 | Stationary auto-return capture lifecycle and admission checks. |
+| `src/gimbalctl/gimbal_can.py` | 1,256 | SERVO42D/SLCAN implementation behind the single owner. |
+| `web/gimbal_panel.html` | 3,199 | Panel entrypoint with three extracted modules; substantial shell/client and cross-module state/event/DOM ownership remain. |
+| `src/gimbalctl/axis_position_state.py` | 484 | Per-axis reference and position-state transitions. |
+| `src/gimbalctl/position_controller.py` | 518 | Coupled position target and setpoint lifecycle; inspect cohesion and ownership, not a numeric size threshold. |
+| `src/gimbalctl/coordinated_path_planning.py` | 183 | Coordinated path planning collaborator. |
+| `src/gimbalctl/phase1_study_application.py` | 426 | Study sequencing, cancellation, evidence recorder and one-session archive lifecycle. |
+| `tools/phase1_study_service.py` | 398 | Reserves one study session and pins its owner; defaults to rate-only or composes the combined stage. |
+| `tools/phase1_rate_trial_operation.py` | 447 | Performs one rate/candidate trial lifecycle, evidence capture and controlled cleanup. |
+| `tools/phase1_study_candidate_port.py` | 139 | Adapts candidates to the existing study reservation/binding/session. |
+| `tools/phase1_candidate_operation.py` | 412 | Separate single-candidate canary path, not the combined multi-candidate study. |
+| `tools/phase1_study_api_adapter.py` | 67 | Study-port composition adapter into the legacy API state. |
+| `src/gimbalctl/stationary_capture_preflight_evidence.py` | 303 | Typed v2 refusal-evidence schema, stable failure codes and immutable standalone record. |
+| `src/gimbalctl/stationary_capture_preflight_probe.py` | 186 | Owner-bound per-axis status reads with source and UTC/monotonic timing, preserving partial failures. |
+
+LOC is a responsibility-review signal, not a pass/fail threshold. A 200–300 LOC module can be healthier when it owns one independently changing responsibility; splitting a cohesive state machine solely to hit that range would add indirection. `position_controller.py` at 518 lines still warrants review by its state and caller boundaries, not a line-count-only split.
+
+### Reconciled gates at `c26fd35`
+
+| Gate | Current state | Still required |
+|---|---|---|
+| 0 — source, release and owner inventory | `c26fd35` source/API identity is aligned in the reported readback; 87/87 artifacts match, health is `ok`, API/panel are active, experiment is idle, GPIO17 is low, and no CAN/motor commands were active. | Re-read before any later deployment or hardware claim; this is not movement/feedback evidence. |
+| 1 — planner module ownership | Planner math is split into domain modules; `motion.py` remains a 20-line compatibility shim with production imports still to migrate. | Move production callers to owning modules, preserve public compatibility where needed, and verify import contracts. |
+| 2 — runtime and feedback boundary | Axis state, position controller, feedback, trace and correlated read-cycle collaborators exist. `motion_runtime.py` remains 1,674 lines, and the monolith still schedules ticks, sends F5 and coordinates readback. | Narrow caller/Protocol boundaries and verify the broader tick/write/readback contract; hardware freshness requires real measurements. |
+| 3 — API and service ownership | The monolithic API is still the supported release and CAN owner; split API/core/RPC remains apply-unsupported. | Continue extracting cohesive service and route responsibilities without changing owner; separately design and qualify any future split-owner handoff. |
+| 4 — study workflow and legacy runner retirement | Optional `rate_qualification_only` (default for old requests) and `rate_and_t_ref_search` share one reservation, pinned owner binding, study session and archive; both are deployed. The v2 auto-return preflight refusal record is also in this release. | Exercise the preflight evidence path, complete operator clearance/canary and actual Phase 1 qualification/search, then map old archive consumers before retiring hardware runners. Overall Phase 1 acceptance remains open. |
+| 5 — boundary and god-file guard | Import direction and reviewed CAN constructor locations are tested. | Add responsibility/caller ownership checks around stable boundaries; migrate the legacy facade only after all callers and supported release paths move. |
+
+The latest readback contains no hardware capture or movement result. Gate 4 and the overall TODO remain open; this status sync does not move any plan to DONE.

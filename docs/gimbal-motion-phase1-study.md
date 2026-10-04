@@ -1,12 +1,14 @@
 # Phase 1 姿態目標高速到位研究規程
 
-> **狀態（2026-10-05；main `d252fbb` 已部署）：**`POST /api/experiment/phase1-rate-study` start payload 可帶 `stage: "rate_qualification_only"` 或 `stage: "rate_and_t_ref_search"`；省略時維持 rate-only。Combined stage 與 rate-only 共用同一 reservation、pinned monolithic CAN owner、`Phase1StudyApplication`、study session、cleanup/recovery 與 append-only archive；只有 rate qualification 通過後才進入 bounded `T_ref` search。Lyra fresh verify/status 回報 release ID 前綴 `3d5dff4b…`、API commit `d252fbb`、86/86 artifacts match、health `ok`、GPIO17 `LOW`、CAN/motor command flags `false`。這是部署與 idle/safety readback，沒有實機移動、rate qualification 或 `T_ref` 搜尋結果。舊段落中尚未整合／部署的敘述是歷史狀態，請依此段和 TODO/02 判讀。
+> **最新狀態（2026-10-05；main `c26fd35` 已部署）：**`POST /api/experiment/phase1-rate-study` start payload 可帶 `stage: "rate_qualification_only"` 或 `stage: "rate_and_t_ref_search"`；省略時維持 rate-only。Combined stage 與 rate-only 共用同一 reservation、pinned monolithic CAN owner、`Phase1StudyApplication`、study session、cleanup/recovery 與 append-only archive；只有 rate qualification 通過後才進入 bounded `T_ref` search。Lyra fresh verify/status 回報 release ID `29e78ebd669cc2b70c175935dad2e6ceeabdf61106068e4c4598c966f044db17`、API commit `c26fd35`、87/87 artifacts match、health `ok`、API active、panel active/restored、GPIO17 `LOW`、experiment idle、no CAN/motor commands。UTC readback 時刻未隨交接資料提供。這是部署與當次 runtime readback，沒有實機移動、polling／auto-return rate capture、rate qualification 或 `T_ref` 搜尋結果；Phase 1 尚未通過硬體驗收。舊段落中尚未整合／部署的敘述是歷史狀態，較早的 `d252fbb` 部署快照也已由此段取代。
+
+> **歷史 readback（2026-10-05；main `d252fbb`）：**release ID 前綴 `3d5dff4b…`、API commit `d252fbb`、86/86 artifacts match、health `ok`、GPIO17 `LOW`、CAN/motor commands `false`。當時同樣沒有實機移動或 qualification 結果；此快照保留歷史身份，不代表最新狀態。
 
 靜態 operator 姿態路徑 contract `POST /api/motion/position/path` 使用 `t_ref_seconds` 和 `update_rate_hz`，只提交一次雙軸目標路徑，不建立研究 session。研究入口維持 `/api/experiment/phase1-rate-study`，不另加研究面板或第二 session lifecycle；`stage` 只選擇 rate-only 終止或 rate 通過後的 bounded search。
 
 Repository 仍保留舊的 `/api/experiment/motion-duration-study` source-level workflow，使用 duration-oriented 欄位和政策。它不是新的 `T_ref` Phase 1 workflow。舊 archive reader 僅作歷史資料相容用途；細節見「歷史 duration-study 相容性」。
 
-本文件記錄研究方法與目前證據，不會自行執行部署、CAN／馬達操作或實機實驗。每次報告需分開標示 source、release/readback 和實機試驗；此次 `d252fbb` readback 不代表任何運動 qualification 已完成。
+本文件記錄研究方法與目前證據，不會自行執行部署、CAN／馬達操作或實機實驗。每次報告需分開標示 source、release/readback 和實機試驗；最新 `c26fd35` readback 不代表任何運動 qualification 已完成，也沒有觸發 TODO/01 的 auto-return capture 或 preflight refusal。
 
 ## 研究問題與時間語義
 
@@ -76,11 +78,11 @@ Repository 仍保留舊的 `/api/experiment/motion-duration-study` source-level 
 
 ## Phase 1 研究介面與部署狀態
 
-已部署的 API 使用 monolithic owner 上的 `POST /api/experiment/phase1-rate-study`，status 由該路徑的 GET 取得；POST action 支援 `start`、`cancel`、`recover_cleanup`，另有 archive metadata/artifact routes。Start 可選 `stage`：`rate_qualification_only` 或 `rate_and_t_ref_search`；舊 payload 省略時仍 rate-only。操作者 torque-release canary 字串和 UTC timestamp 是啟動必要欄位，session archive 保存該聲明。Combined stage 已在 `d252fbb` 部署；當次 readback 是 API commit `d252fbb`、86/86 artifacts match、health `ok`、GPIO17 `LOW`、CAN/motor commands `false`。這些欄位不代表已做硬體移動或更新率 qualification。
+已部署的 API 使用 monolithic owner 上的 `POST /api/experiment/phase1-rate-study`，status 由該路徑的 GET 取得；POST action 支援 `start`、`cancel`、`recover_cleanup`，另有 archive metadata/artifact routes。Start 可選 `stage`：`rate_qualification_only` 或 `rate_and_t_ref_search`；舊 payload 省略時仍 rate-only。操作者 torque-release canary 字串和 UTC timestamp 是啟動必要欄位，session archive 保存該聲明。Combined stage 包含在目前 `c26fd35` release；最新 readback 回報 87/87 artifacts match、health `ok`、API active、panel active/restored、GPIO17 `LOW`、experiment idle、no CAN/motor commands。這些欄位不代表已做硬體移動或更新率 qualification。此 release 更新未觸發 capture，沒有做 polling／auto-return rate capture 或 `T_ref` 搜尋。
 
-本切片沒有新增 CLI 或 UI。`Phase1StudyCandidatePort` 只經由 start stage 選擇進入既有 application；它不取得第二個 owner lease，也不另建 archive。Combined stage 已 merge/deploy，仍未做實機 rate qualification 或 `T_ref` motion search。舊的 `2026-10-05` source-only／pending deployment 敘述均屬前一狀態，以上述 release/readback 為準。
+本切片沒有新增 CLI 或 UI。`Phase1StudyCandidatePort` 只經由 start stage 選擇進入既有 application；它不取得第二個 owner lease，也不另建 archive。Combined stage 已 merge/deploy，仍未做實機 rate qualification 或 `T_ref` motion search。`c26fd35` 同時部署了 TODO/01 的 auto-return preflight evidence v2，但本次沒有觸發其 refusal/capture path；它不代表 Phase 1 feedback 或 motion qualification。較早於 `d252fbb` 部署的 source-only／pending deployment 敘述均屬歷史狀態，`d252fbb` 本身則是已被 c26fd35 取代的歷史 release；目前依本文開頭的最新 readback 判讀。
 
-> **歷史狀態（`d252fbb` 發布前）：**部署中的 API 當時只有 rate-only stage；combined bounded `T_ref` search 已在功能分支接線，但尚待整合、部署與 runtime readback。那個狀態快照沒有記錄任何實機移動或 qualification 結果，現已由本文開頭的 `d252fbb` release/readback 取代。
+> **歷史狀態（`d252fbb` 發布前）：**部署中的 API 當時只有 rate-only stage；combined bounded `T_ref` search 已在功能分支接線，但尚待整合、部署與 runtime readback。那個狀態快照沒有記錄任何實機移動或 qualification 結果，之後由 `d252fbb` readback 取代；`d252fbb` 現也已是歷史，最新狀態見本文開頭的 `c26fd35` release/readback。
 
 舊的 `motion-duration-study` route/runtime 使用 `duration_start_seconds` 等舊 duration-policy 欄位；在新流程實作、替代有效且 consumer 遷移前，不因文件更新而刪除它。也不可把它當作新的 `T_ref` session API 呼叫。
 
