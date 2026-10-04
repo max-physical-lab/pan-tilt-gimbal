@@ -20,18 +20,14 @@
 - 保留現有 driver／motor 使用範圍、供電、CAN owner、fault、停止與讀回檢查。遵守實際 driver／motor 的熱限制；只有存在可信溫度量測時才可回報溫度，未量測不能宣稱通過 thermal 檢查。每組到位後按流程解除保持力矩，避免長時間閒置發熱；若讀回或安全狀態不確定，受控停止並先排除問題。
 - Driver 命令欄位的數值可表示範圍是協定／編碼邊界，不代表馬達能安全或實際達到該速度。研究不以此欄位上限當目標，也不繞過現有速度、加速度、jerk 或其他 runtime 可行性限制。
 
-## 目前程式狀態（main `f104eb2` source snapshot）
+## 目前程式狀態（main `f2f8414` source snapshot）
 
 - `pointing_geometry.py` 已提供 Pan/Tilt 視線路徑長度與 `T_ref × L / π` 換算；`operator_motion_path.py` 和現有位置路徑 API 有靜態姿態路徑契約，接受 `t_ref_seconds` 與 `update_rate_hz`。它是操作員指定姿態的控制路徑，不是 Phase 1 研究 session API。
-- Phase 1 的路徑契約、更新率資格政策、`T_ref` 搜尋、coordinator、離線 application/session lifecycle、archive/capture 元件與 evidence reducer 均已在 main source。`src/gimbalctl/phase1_study_evidence_reducer.py` 已納入 main；它目前沒有 production caller，只有測試呼叫，release 分類為不支援發布的 `experiment-evidence`，沒有 runtime service/artifact 閉包。
-- 離線 application 用 ports 組合 coordinator 和 capture/archive，並以 fake ports 測試。main 尚無 production hardware/CAN adapter 與唯一 CAN owner 的 Phase 1 composition，也沒有 Phase 1 session HTTP endpoint 或 CLI。現有 `POST /api/motion/position/path` 不會執行更新率資格、`T_ref` 搜尋或 session 封存。
-- 因此目前只有部分 source 與離線契約，Phase 1 研究尚不可由現有 runtime 實際啟動；沒有透過新 workflow 產生的 Phase 1 實機結果。舊 `motion-speed-ladder` 與 duration-study source/route 仍存在於專案，不能視為本計畫的實驗入口，也不在本計畫中增加功能。
-
-#### Read-cycle source follow-up（Phase 1 workflow 尚未接線）
-
-- 本 worktree 加入唯一 monolithic CAN owner 既有 position settle path 的 0x31/0x32 paired read-cycle evidence：每軸遞增 cycle ID、owner instance ID、CAN dispatcher request/RX monotonic timestamps、sample age/freshness，及 bounded immutable complete/partial/failed cycle records。0x31 settle row 與 0x32 speed row 共用 cycle ID；partial/failure 不會被轉成成功樣本。
-- 這只建立並驗證 evidence source，不等於 Phase 1 production workflow：尚無 Phase1StudyApplication 的 production CAN adapter/composition、session API/CLI、100/200/500 Hz qualification、`T_ref` search、append-only session archive consumer 或硬體實測。原有位置控制 loop 仍負責讀回與安全狀態機；沒有建立第二個 CAN owner。
-- 測試用現有 frozen evidence reducer 將 paired rows 還原並通過離線 motion acceptance；這是 source/schema contract evidence，不是實機結果。此 slice 尚待整合、部署及 Lyra readback；不可把它視為 TODO/02 完成。
+- Phase 1 的路徑契約、更新率資格政策、`T_ref` 搜尋、coordinator、離線 application/session lifecycle、capture/archive 元件與 evidence reducer 均已在 main source。離線 application 使用 ports 組合 workflow，並以 fake ports 測試；這些元件尚無 production caller。
+- `phase1_study_evidence_window.py` 可從明確提供的 F5 trace、Encoder 0x35 樣本及配對 settle/speed cycle snapshots 建立一個正規化 evidence window。`phase1_study_evidence_archive.py` 將 window manifest、capture request、來源 provenance、完整性缺口與分塊原始資料追加至 append-only sample writer；`phase1_study_evidence_archive_reader.py` 驗證 schema、分塊完整性及來源 provenance，再重建 window 並重新執行 reducer。新增測試涵蓋亂序分塊、未知／越界分塊及部分寫入失敗。
+- 上述 archive/replay 是**離線 evidence 基礎設施**：writer 接受已建好的 window 與通用 append-only sink，reader 接受 archive records；它們不負責連接 CAN，也不會自行擷取移動中的資料。`experiment-evidence` 在 release manifest 中分類為不支援部署的研究資料元件，沒有 runtime service/artifact 閉包。此切片沒有 Lyra 部署或實機讀回。
+- main 尚無把移動中的 F5、0x35 與 0x31/0x32 cycle snapshots 接入 Phase 1 workflow 的 production hardware/CAN adapter，也沒有由唯一 CAN owner 組裝的 Phase 1 application、session HTTP endpoint 或 CLI。現有 `POST /api/motion/position/path` 不會執行更新率資格、`T_ref` 搜尋或 Phase 1 session 封存。
+- 因此 Phase 1 研究目前仍無法由 runtime workflow 啟動；尚未用這套 workflow 實測 100/200/500 Hz、搜尋 `T_ref` 或產生實機研究結果。舊 `motion-speed-ladder` 與 duration-study source/route 仍存在於專案，不能視為本計畫的實驗入口，也不在本計畫中增加功能。**TODO/02 保持未完成。**
 
 ## `T_ref` 定義
 
