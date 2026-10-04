@@ -17,7 +17,9 @@ from gimbalctl.phase1_study_rate_qualification import (
 )
 
 
-def _window(*, encoder_source: str = "auto_return") -> Phase1AxisEvidenceWindow:
+def _window(
+    *, encoder_source: str = "auto_return", expected_encoder_source: str = "auto_return"
+) -> Phase1AxisEvidenceWindow:
     return Phase1AxisEvidenceWindow(
         axis=MotionAxis.PAN,
         target_rate_hz=100,
@@ -25,6 +27,7 @@ def _window(*, encoder_source: str = "auto_return") -> Phase1AxisEvidenceWindow:
         owner_instance_id="owner-7",
         expected_owner_instance_id="owner-7",
         path_id="candidate-1",
+        expected_encoder_source=expected_encoder_source,
         f5_rows=tuple(
             {
                 "sequence": sequence,
@@ -190,12 +193,27 @@ def test_0x35_stale_sample_and_generation_change_fail_closed() -> None:
 
 
 def test_poll_and_auto_return_are_each_accepted_as_separate_windows() -> None:
-    poll_result = reduce_axis_evidence(_window(encoder_source="poll"))
+    poll_result = reduce_axis_evidence(_window(encoder_source="poll", expected_encoder_source="poll"))
     auto_return_result = reduce_axis_evidence(_window(encoder_source="auto_return"))
 
     assert poll_result.integrity_gaps == ()
     assert auto_return_result.integrity_gaps == ()
+    assert poll_result.expected_encoder_source == "poll"
+    assert poll_result.observed_encoder_sources == ("poll",)
+    assert auto_return_result.expected_encoder_source == "auto_return"
+    assert auto_return_result.observed_encoder_sources == ("auto_return",)
     assert poll_result.rate.encoder_rate_hz == auto_return_result.rate.encoder_rate_hz == 100.0
+
+
+def test_rows_from_unexpected_single_source_fail_closed_and_preserve_provenance() -> None:
+    result = reduce_axis_evidence(_window(encoder_source="auto_return", expected_encoder_source="poll"))
+
+    assert "encoder_0x35_source_mismatch" in result.integrity_gaps
+    assert result.expected_encoder_source == "poll"
+    assert result.observed_encoder_sources == ("auto_return",)
+    assert result.rate.encoder_rate_hz is None
+    assert result.rate.encoder_sample_age_p95_seconds is None
+    assert assess_rate_qualification(result.rate).feedback_verdict == "insufficient_feedback"
 
 
 def test_mixed_poll_and_auto_return_samples_cannot_be_combined() -> None:
@@ -208,6 +226,7 @@ def test_mixed_poll_and_auto_return_samples_cannot_be_combined() -> None:
     assert result.rate.encoder_rate_hz is None
     assert result.rate.encoder_sample_age_p95_seconds is None
     assert result.rate.maximum_encoder_gap_seconds is None
+    assert result.observed_encoder_sources == ("auto_return", "poll")
 
 
 def test_owner_schema_path_cycle_and_drop_mismatches_fail_closed() -> None:
@@ -231,6 +250,15 @@ def test_owner_schema_path_cycle_and_drop_mismatches_fail_closed() -> None:
     assert result.rate.moving_f5_average_rate_hz is None
     assert result.motion.runtime_settled is None
     assert result.motion.axes[0].endpoint_samples == ()
+
+
+def test_malformed_encoder_row_preserves_expected_source_and_fails_closed() -> None:
+    result = reduce_axis_evidence(replace(_window(), encoder_0x35_rows=(None,)))
+
+    assert "encoder_0x35_rows_schema_mismatch" in result.integrity_gaps
+    assert result.expected_encoder_source == "auto_return"
+    assert result.observed_encoder_sources == ()
+    assert result.rate.encoder_rate_hz is None
 
 
 def test_unmatched_or_noncontiguous_read_cycles_never_form_endpoint_samples() -> None:

@@ -48,6 +48,7 @@ class Phase1AxisEvidenceWindow:
     owner_instance_id: str
     expected_owner_instance_id: str
     path_id: str
+    expected_encoder_source: str
     f5_rows: tuple[Mapping[str, Any], ...]
     encoder_0x35_rows: tuple[Mapping[str, Any], ...]
     settle_rows: tuple[Mapping[str, Any], ...]
@@ -66,6 +67,8 @@ class Phase1AxisPolicyEvidence:
 
     rate: RateQualificationEvidence
     motion: MotionAcceptanceEvidence
+    expected_encoder_source: str
+    observed_encoder_sources: tuple[str, ...]
     integrity_gaps: tuple[str, ...]
 
 
@@ -89,6 +92,11 @@ def reduce_axis_evidence(window: Phase1AxisEvidenceWindow) -> Phase1AxisPolicyEv
         raise ValueError("axis must identify Pan or Tilt with MotionAxis")
     if not _finite_nonnegative(window.maximum_absolute_target_offset_degrees):
         raise ValueError("maximum target offset must be finite and non-negative")
+    if not isinstance(window.expected_encoder_source, str) or window.expected_encoder_source not in {
+        "poll",
+        "auto_return",
+    }:
+        raise ValueError("expected_encoder_source must be poll or auto_return")
     gaps: list[str] = []
     envelope_ok = _validate_envelope(window, gaps)
 
@@ -119,7 +127,22 @@ def reduce_axis_evidence(window: Phase1AxisEvidenceWindow) -> Phase1AxisPolicyEv
         encoder_sample_age_p95_seconds=encoder_age_p95,
         maximum_encoder_gap_seconds=encoder_gap,
     )
-    return Phase1AxisPolicyEvidence(rate, motion, tuple(dict.fromkeys(gaps)))
+    observed_sources = tuple(
+        sorted(
+            {
+                source
+                for row in window.encoder_0x35_rows
+                if isinstance(row, Mapping) and isinstance((source := row.get("source")), str)
+            }
+        )
+    )
+    return Phase1AxisPolicyEvidence(
+        rate=rate,
+        motion=motion,
+        expected_encoder_source=window.expected_encoder_source,
+        observed_encoder_sources=observed_sources,
+        integrity_gaps=tuple(dict.fromkeys(gaps)),
+    )
 
 
 def _validate_envelope(window: Phase1AxisEvidenceWindow, gaps: list[str]) -> bool:
@@ -261,6 +284,9 @@ def _reduce_0x35(window: Phase1AxisEvidenceWindow, gaps: list[str]) -> tuple[flo
             invalid = True
         else:
             sources.add(source)
+            if source != window.expected_encoder_source:
+                gaps.append("encoder_0x35_source_mismatch")
+                invalid = True
         sequence = row.get("source_sequence")
         timestamp = _finite_nonnegative_number(row.get("received_at_monotonic_seconds"))
         age = _finite_nonnegative_number(row.get("sample_age_seconds"))
