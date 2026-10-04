@@ -606,6 +606,8 @@ def recover_failed_apply(rid, commit, hashes):
             raise RuntimeError("API, panel, or IMU service state changed during ingress-gate admission")
         for unit in (API_UNIT, PANEL_UNIT, IMU_UNIT):
             sudo("systemctl", "stop", unit, timeout=30)
+            if systemd(unit).get("ActiveState") == "failed":
+                sudo("systemctl", "reset-failed", unit, timeout=10)
             if not wait_unit(unit, False, 20):
                 raise RuntimeError(unit + " could not be fenced inactive under the ingress gate")
         # Re-read all mutable ownership and release facts after fencing and before switching the release.
@@ -621,16 +623,25 @@ def recover_failed_apply(rid, commit, hashes):
             runtime_manifest_path, runtime_after_gate, rid, commit, expected_runtime_artifacts
         )
         artifacts_after_gate_ok = runtime_artifacts_match(expected_new, hashes)
-        if (not gate_still_present
-                or api.get("ActiveState") != "inactive" or api.get("MainPID") != "0"
-                or not owners_after_fence_inactive
-                or gpio.get("level") != "low" or not holders_known or holders
-                or not CURRENT.is_symlink() or CURRENT.resolve(strict=True) != expected_new.resolve(strict=True)
-                or any(fenced_services.get(unit, {}).get("active") != "inactive"
-                       or fenced_services.get(unit, {}).get("pid") != "0"
-                       for unit in (API_UNIT, PANEL_UNIT, IMU_UNIT))
-                or not dropin_after_gate_ok or not runtime_after_gate_ok
-                or not artifacts_after_gate_ok):
+        fence_checks = {
+            "ingress_gate_still_present": gate_still_present,
+            "API_inactive_without_PID": api.get("ActiveState") == "inactive" and api.get("MainPID") == "0",
+            "split_and_legacy_owners_inactive": owners_after_fence_inactive,
+            "GPIO17_still_low": gpio.get("level") == "low",
+            "CAN_ownership_known_and_empty": holders_known and not holders,
+            "failed_release_link_unchanged": CURRENT.is_symlink()
+            and CURRENT.resolve(strict=True) == expected_new.resolve(strict=True),
+            "API_panel_IMU_fenced_inactive": all(
+                fenced_services.get(unit, {}).get("active") == "inactive"
+                and fenced_services.get(unit, {}).get("pid") == "0"
+                for unit in (API_UNIT, PANEL_UNIT, IMU_UNIT)
+            ),
+            "failed_release_dropin_unchanged": dropin_after_gate_ok,
+            "failed_runtime_manifest_unchanged": runtime_after_gate_ok,
+            "failed_release_artifacts_unchanged": artifacts_after_gate_ok,
+        }
+        evidence["post_fence_checks"] = fence_checks
+        if not all(fence_checks.values()):
             raise RuntimeError("service fencing, ingress gate, GPIO17, CAN ownership, or release evidence changed before switching")
         evidence["non_monolithic_owners_after_fence"] = owners_after_fence
         atomic_link(previous)

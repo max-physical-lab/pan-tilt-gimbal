@@ -684,8 +684,13 @@ def _run_remote_failed_apply_recovery(
             events.append("start:" + unit)
         elif args[:2] == ("systemctl", "stop"):
             unit = args[2]
-            units[unit].update(ActiveState="inactive", MainPID="0")
+            if not (unit == "pan-tilt-gimbal-api.service" and units[unit]["ActiveState"] == "failed"):
+                units[unit].update(ActiveState="inactive", MainPID="0")
             events.append("stop:" + unit)
+        elif args[:2] == ("systemctl", "reset-failed"):
+            unit = args[2]
+            units[unit].update(ActiveState="inactive", MainPID="0")
+            events.append("reset-failed:" + unit)
         elif args[:3] == ("iptables", "-w", "-I"):
             gate_state["present"] = gate_reinsert_ok
             events.append("gate:reinsert")
@@ -760,6 +765,7 @@ def test_failed_apply_recovery_restores_services_before_opening_ingress(tmp_path
     assert result["status"] == "recovered", result.get("evidence", {}).get("error") or result
     assert events.index("gate:on") < events.index("link:restore")
     assert events.index("gate:on") < events.index("stop:pan-tilt-gimbal-api.service")
+    assert events.index("stop:pan-tilt-gimbal-api.service") < events.index("reset-failed:pan-tilt-gimbal-api.service")
     assert events.index("stop:pan-tilt-gimbal-api.service") < events.index("stop:pan-tilt-gimbal-panel.service")
     assert events.index("stop:pan-tilt-gimbal-panel.service") < events.index("stop:pan-tilt-gimbal-imu-observer.service")
     assert events.index("stop:pan-tilt-gimbal-imu-observer.service") < events.index("link:restore")
