@@ -8,6 +8,11 @@ from collections.abc import Mapping, Sequence
 from .phase1_study_coordinator_contracts import (
     AxisRateAssessment,
     CandidateAttempt,
+    MotionCandidateCancelled,
+    MotionCandidateCompleted,
+    MotionCandidateFailed,
+    MotionCandidatePortResult,
+    MotionCandidateRequest,
     Phase1StudyPlan,
     Phase1StudyResult,
     RateTrialAssessment,
@@ -126,6 +131,40 @@ class Phase1StudySessionRecorder:
         if result is not None and result.raw_trace_evidence_by_axis:
             self._raw_rate_trial_evidence(request, result.raw_trace_evidence_by_axis)
 
+    def candidate_port_finished(
+        self,
+        request: MotionCandidateRequest,
+        result: MotionCandidatePortResult | None,
+        error: str | None,
+    ) -> None:
+        """Persist each candidate's raw evidence before search advances."""
+        status, reason = _candidate_port_state(result, error)
+        raw_evidence = None if result is None else result.raw_trace_evidence_by_axis
+        archived_raw_rows = self._raw_candidate_evidence(request, raw_evidence) if raw_evidence else 0
+        torque_evidence = None if result is None else result.torque_release_evidence_by_axis
+        self._event(
+            "candidate_port_finished",
+            "phase1.candidate_port_finished.v1",
+            {
+                "session_id": self._session_id,
+                "target_rate_hz": request.update_rate_hz,
+                "t_ref_seconds": request.t_ref_seconds,
+                "purpose": request.purpose.value,
+                "ordinal": request.ordinal,
+                "status": status,
+                "reason": reason,
+                "successful_writes_per_segment": _counts(
+                    None if result is None else result.successful_writes_per_segment
+                ),
+                "captured_reference_0x31": _captured_reference(None if result is None else result.captured_reference),
+                "torque_release_evidence_by_axis": torque_evidence,
+                "raw_trace_archive_status": (
+                    "archived" if archived_raw_rows else "empty" if raw_evidence else "unavailable"
+                ),
+                "raw_trace_rows_archived": archived_raw_rows,
+            },
+        )
+
     def _raw_rate_trial_evidence(
         self, request: RateTrialRequest, raw_trace_evidence_by_axis: Mapping[str, object]
     ) -> None:
@@ -159,6 +198,46 @@ class Phase1StudySessionRecorder:
                             "row": dict(row),
                         },
                     )
+
+    def _raw_candidate_evidence(
+        self,
+        request: MotionCandidateRequest,
+        evidence_by_axis: Mapping[str, object],
+    ) -> int:
+        archived_rows = 0
+        archive_deadline = time.monotonic() + RAW_TRIAL_ARCHIVE_BACKPRESSURE_SECONDS
+        for axis, evidence in evidence_by_axis.items():
+            if not isinstance(evidence, Mapping):
+                raise ValueError("raw candidate evidence must be an object per axis")
+            for family in ("f5_rows", "encoder_rows", "speed_rows", "feedback_cycles"):
+                rows = evidence.get(family, ())
+                if not isinstance(rows, (tuple, list)):
+                    raise ValueError(f"raw candidate {family} must be an array")
+                for row in rows:
+                    if not isinstance(row, Mapping):
+                        raise ValueError(f"raw candidate {family} row must be an object")
+                    timestamp = _raw_row_monotonic_ns(family, row)
+                    self._evidence.append_sample_with_backpressure(
+                        "phase1_candidate_raw",
+                        monotonic_ns=timestamp,
+                        deadline_monotonic=archive_deadline,
+                        data={
+                            "schema": "phase1.candidate_raw.v1",
+                            "target_rate_hz": request.update_rate_hz,
+                            "t_ref_seconds": request.t_ref_seconds,
+                            "ordinal": request.ordinal,
+                            "purpose": request.purpose.value,
+                            "axis": axis,
+                            "family": family,
+                            "owner_instance_id": evidence.get("owner_instance_id"),
+                            "path_id": evidence.get("path_id"),
+                            "reference_generation": evidence.get("reference_generation"),
+                            "encoder_source": evidence.get("encoder_source"),
+                            "row": dict(row),
+                        },
+                    )
+                    archived_rows += 1
+        return archived_rows
 
     def candidate_not_dispatched(self, request, status: str, reason: str) -> None:
         self._event(
@@ -405,6 +484,18 @@ def _rate_trial_port_state(result: RateTrialPortResult | None, error: str | None
     if isinstance(result, RateTrialFailed):
         return "failed", result.reason, result.successful_writes_per_segment
     return "invalid_result", "rate trial port returned an unsupported result", None
+
+
+def _candidate_port_state(result: MotionCandidatePortResult | None, error: str | None) -> tuple[str, str | None]:
+    if error is not None:
+        return "failed", error
+    if isinstance(result, MotionCandidateCompleted):
+        return "completed", None
+    if isinstance(result, MotionCandidateCancelled):
+        return "cancelled", result.reason
+    if isinstance(result, MotionCandidateFailed):
+        return "failed", result.reason
+    return "invalid_result", "candidate port returned an unsupported result"
 
 
 def _counts(value: tuple[int, ...] | None) -> list[int] | None:

@@ -186,6 +186,8 @@ class MotionCandidateCompleted:
     successful_writes_per_segment: tuple[int, ...] | None
     captured_reference: CapturedEncoderReference
     axis_rate_evidence: tuple[AxisRateEvidence, ...] | None = None
+    raw_trace_evidence_by_axis: Mapping[str, object] | None = None
+    torque_release_evidence_by_axis: Mapping[str, object] | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.captured_reference, CapturedEncoderReference):
@@ -197,6 +199,8 @@ class MotionCandidateCancelled:
     reason: str
     successful_writes_per_segment: tuple[int, ...] | None = None
     captured_reference: CapturedEncoderReference | None = None
+    raw_trace_evidence_by_axis: Mapping[str, object] | None = None
+    torque_release_evidence_by_axis: Mapping[str, object] | None = None
 
     def __post_init__(self) -> None:
         _validate_optional_capture(self.captured_reference)
@@ -207,6 +211,8 @@ class MotionCandidateFailed:
     reason: str
     successful_writes_per_segment: tuple[int, ...] | None = None
     captured_reference: CapturedEncoderReference | None = None
+    raw_trace_evidence_by_axis: Mapping[str, object] | None = None
+    torque_release_evidence_by_axis: Mapping[str, object] | None = None
 
     def __post_init__(self) -> None:
         _validate_optional_capture(self.captured_reference)

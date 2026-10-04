@@ -144,6 +144,7 @@ class CancellableCandidatePort:
         on_not_dispatched: Callable[[MotionCandidateRequest, str, str], None],
         on_start: Callable[[MotionCandidateRequest], None],
         on_finish: Callable[[], None],
+        on_result: Callable[[MotionCandidateRequest, MotionCandidatePortResult | None, str | None], None] | None = None,
     ) -> None:
         self._delegate = delegate
         self._cancelled = cancelled
@@ -152,10 +153,12 @@ class CancellableCandidatePort:
         self._on_not_dispatched = on_not_dispatched
         self._on_start = on_start
         self._on_finish = on_finish
+        self._on_result = on_result or (lambda _request, _result, _error: None)
         self._active: MotionCandidateOperation | None = None
         self._active_cancel_issued = False
 
     def run_candidate(self, request: MotionCandidateRequest) -> MotionCandidatePortResult:
+        start_error: Exception | None = None
         with self._dispatch_lock:
             if self._cancelled.is_set():
                 reason = "session cancellation requested"
@@ -171,16 +174,26 @@ class CancellableCandidatePort:
             try:
                 operation = self._delegate.start_candidate(request)
                 _validate_operation(operation, "motion candidate")
-            except Exception:
-                self._on_finish()
-                raise
-            self._active = operation
-            self._active_cancel_issued = False
+            except Exception as error:
+                start_error = error
+            else:
+                self._active = operation
+                self._active_cancel_issued = False
+
+        if start_error is not None:
+            self._on_finish()
+            self._on_result(request, None, f"{type(start_error).__name__}: {start_error}")
+            raise start_error
 
         try:
-            return operation.wait()
-        finally:
+            result = operation.wait()
+        except Exception as error:
             self._finish(operation)
+            self._on_result(request, None, f"{type(error).__name__}: {error}")
+            raise
+        self._finish(operation)
+        self._on_result(request, result, None)
+        return result
 
     def cancel_active_locked(self) -> Callable[[], None] | None:
         """Return a handle interrupt once; caller must hold the dispatch gate."""

@@ -146,6 +146,7 @@ class Phase1StudyApplication:
                 self._candidate_not_dispatched,
                 self._candidate_started,
                 self._operation_finished,
+                self._recorder.candidate_port_finished,
             )
             if candidate_port is not None
             else None
