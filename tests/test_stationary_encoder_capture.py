@@ -271,6 +271,62 @@ def test_emergency_invalidation_event_failure_still_cancels_capture(tmp_path, mo
     assert "archive queue unavailable" in (result.error or "")
 
 
+def test_emergency_cancel_wins_when_requested_before_atomic_seal_decision(tmp_path, monkeypatch) -> None:
+    owner_ref = [_Owner()]
+    service = _service(tmp_path, owner_ref)
+    service.start(poll_interval_ms=20)
+    session = service._session
+    assert session is not None
+    decision_entered = threading.Event()
+    allow_decision = threading.Event()
+    decide = session._decide_finish_outcome
+
+    def pause_before_decision(outcome):
+        decision_entered.set()
+        assert allow_decision.wait(timeout=2)
+        return decide(outcome)
+
+    monkeypatch.setattr(session, "_decide_finish_outcome", pause_before_decision)
+    result = []
+    finalizer = threading.Thread(target=lambda: result.append(service.finalize()))
+    finalizer.start()
+    assert decision_entered.wait(timeout=2)
+
+    request = service.request_cancel_for_control_stop()
+    assert request.state == "finalizing"
+    allow_decision.set()
+    finalizer.join(timeout=3)
+
+    assert not finalizer.is_alive()
+    assert result[0].finalization is not None
+    assert result[0].finalization["complete"] is False
+    assert result[0].state == "cancelled"
+
+
+def test_service_shutdown_cancellation_records_shutdown_reason(tmp_path) -> None:
+    owner = _Owner()
+    service = _service(tmp_path, [owner])
+    started = service.start(poll_interval_ms=20)
+    _wait_until(lambda: all(count >= 1 for count in owner.polls.values()))
+
+    service.request_cancel_for_shutdown()
+    result = service.cancel()
+
+    assert result.state == "cancelled"
+    assert result.finalization is not None
+    assert result.finalization["complete"] is False
+    archive = tmp_path / started.session_id / "encoder-evidence" / started.session_id
+    events = [
+        json.loads(line)
+        for line in (archive / "events.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    shutdown_event = next(
+        row for row in events if row["name"] == "stationary_capture_cancelled_by_service_shutdown"
+    )
+    assert shutdown_event["data"]["source"] == "service_shutdown"
+    assert "API shutdown" in shutdown_event["data"]["reason"]
+
+
 def test_ring_overwrite_is_archived_as_explicit_gap_and_partial(tmp_path) -> None:
     owner = _Owner()
     service = _service(tmp_path, [owner])

@@ -217,7 +217,7 @@ MANUAL_POWER_CUT_CONFIRMATION_FIELD = "manual_confirmation"
 MOTOR_POWER_GPIO = 17
 STATUS_REFRESH_INTERVAL = 0.8
 OFFLINE_AXIS_RETRY_INTERVAL = 5.0
-API_SHUTDOWN_AUTO_RETURN_RETRY_SECONDS = 3.0
+API_SHUTDOWN_AUTO_RETURN_RETRY_SECONDS = 2.5
 API_SHUTDOWN_AUTO_RETURN_RETRY_INTERVAL_SECONDS = 0.25
 API_SHUTDOWN_FIRST_AUTO_RETURN_DISABLE_TIMEOUT_SECONDS = 3.0
 # The final in-flight retry may pass the retry deadline; round the reviewed
@@ -536,6 +536,7 @@ class ApiState:
         self._stationary_capture_finalize_lock = threading.Lock()
         self._stationary_capture_finalize_thread: threading.Thread | None = None
         self._stationary_capture_invalidation_request_error: str | None = None
+        self._stationary_capture_finalize_source = "emergency_stop"
         self._can_owner_close_lock = threading.Lock()
         self._can_owner_close_requested = False
         self._can_owner_close_complete = False
@@ -1405,15 +1406,21 @@ class ApiState:
                 }
         return None
 
-    def _invalidate_stationary_capture_for_emergency_stop(self) -> None:
-        """Stop capture polling now and finalize its evidence after the safety command."""
+    def _invalidate_stationary_capture_for_emergency_stop(
+        self, *, source: str = "emergency_stop"
+    ) -> None:
+        """Stop capture polling now and finalize evidence after the control action."""
         request_error = None
         try:
-            self.stationary_encoder_capture.request_cancel_for_control_stop()
+            if source == "service_shutdown":
+                self.stationary_encoder_capture.request_cancel_for_shutdown()
+            else:
+                self.stationary_encoder_capture.request_cancel_for_control_stop()
         except Exception as error:
             request_error = f"{type(error).__name__}: {error}"
         with self._stationary_capture_finalize_lock:
             self._stationary_capture_invalidation_request_error = request_error
+            self._stationary_capture_finalize_source = source
             worker = self._stationary_capture_finalize_thread
             if worker is not None and worker.is_alive():
                 return
@@ -1425,21 +1432,22 @@ class ApiState:
             self._stationary_capture_finalize_thread.start()
 
     def _finalize_stationary_capture_after_emergency_stop(self) -> None:
+        source = self._stationary_capture_finalize_source or "emergency_stop"
         try:
             capture = self.finish_stationary_encoder_capture(cancel=True)
             request_error = self._stationary_capture_invalidation_request_error
             if request_error is not None:
                 self._record_event(
-                    "stationary_capture_emergency_invalidation_failed",
-                    source="emergency_stop_background_finalizer",
+                    "stationary_capture_cancel_request_failed",
+                    source=f"{source}_background_finalizer",
                     reason=request_error,
                     details={"capture": capture, "motor_stop_will_continue": True},
                 )
         except Exception as error:
             try:
                 self._record_event(
-                    "stationary_capture_emergency_finalize_failed",
-                    source="emergency_stop_background_finalizer",
+                    "stationary_capture_cancel_finalize_failed",
+                    source=f"{source}_background_finalizer",
                     reason=f"{type(error).__name__}: {error}",
                     details={"capture": self.stationary_encoder_capture.status().as_dict()},
                 )
@@ -4127,25 +4135,13 @@ class ApiState:
     def close(self) -> None:
         if self._shutdown_started_at is None:
             self._shutdown_started_at = time.monotonic()
+        # Request capture cancellation and start archival finalization before
+        # the other bounded shutdown work. Capture cleanup can take seconds,
+        # but must overlap runtime closes and worker joins rather than add to
+        # their stop budget.
+        if getattr(self, "_stationary_encoder_capture_reserved", False):
+            self._invalidate_stationary_capture_for_emergency_stop(source="service_shutdown")
         if not getattr(self, "_shutdown_workers_stopped", False):
-            if getattr(self, "_stationary_encoder_capture_reserved", False):
-                try:
-                    capture = self.finish_stationary_encoder_capture(cancel=True)
-                    finalization = capture.get("finalization") if isinstance(capture, dict) else None
-                    if not isinstance(finalization, dict) or finalization.get("sealed") is not True:
-                        self._record_event(
-                            "stationary_capture_shutdown_finalize_incomplete",
-                            source="service_shutdown",
-                            reason="stationary capture did not seal before the bounded shutdown cleanup completed",
-                            details={"capture": capture},
-                        )
-                except Exception as error:
-                    self._record_event(
-                        "stationary_capture_shutdown_finalize_failed",
-                        source="service_shutdown",
-                        reason=f"{type(error).__name__}: {error}",
-                        details={"motor_power_cut": False},
-                    )
             self.motion_speed_ladder_runtime.close(timeout=API_SHUTDOWN_RUNTIME_CLOSE_TIMEOUT_SECONDS)
             self.motion_duration_study_runtime.close(timeout=API_SHUTDOWN_RUNTIME_CLOSE_TIMEOUT_SECONDS)
             self.experiment_runtime.close(timeout=API_SHUTDOWN_RUNTIME_CLOSE_TIMEOUT_SECONDS)
@@ -4232,9 +4228,9 @@ class ApiState:
             except Exception:
                 pass
             return
-        self._reap_can_owner_after_capture()
+        self._reap_can_owner_after_capture(raise_cleanup_errors=True)
 
-    def _reap_can_owner_after_capture(self) -> None:
+    def _reap_can_owner_after_capture(self, *, raise_cleanup_errors: bool = False) -> None:
         shutdown_started_at = self._shutdown_started_at or time.monotonic()
         deadline = shutdown_started_at + API_STATIONARY_CAPTURE_REAPER_TIMEOUT_SECONDS
         while True:
@@ -4256,6 +4252,10 @@ class ApiState:
                         )
                     except Exception:
                         pass
+                    if raise_cleanup_errors:
+                        raise TimeoutError(
+                            "stationary capture workers remained active; CAN owner retained"
+                        )
                     return
                 time.sleep(0.025)
                 continue
@@ -4265,30 +4265,72 @@ class ApiState:
                     return
                 if not self._can_owner_close_requested:
                     return
+                if not self._shutdown_workers_stopped:
+                    return
                 if self._stationary_capture_workers_running():
                     continue
                 self._can_owner_close_attempted = True
-            try:
-                with self.io_lock:
-                    if self._stationary_capture_workers_running():
+            retry_deadline: float | None = None
+            while True:
+                try:
+                    with self.io_lock:
+                        if self._stationary_capture_workers_running():
+                            with self._can_owner_close_lock:
+                                self._can_owner_close_attempted = False
+                            break
+                        if not self._shutdown_workers_stopped:
+                            with self._can_owner_close_lock:
+                                self._can_owner_close_attempted = False
+                            break
+                        self._drop_bus()
+                except AutoReturnCleanupError as error:
+                    if raise_cleanup_errors:
                         with self._can_owner_close_lock:
                             self._can_owner_close_attempted = False
-                        continue
-                    self._drop_bus()
-            except Exception as error:
-                try:
-                    self._record_event(
-                        "stationary_capture_shutdown_owner_close_failed",
-                        source="service_shutdown_reaper",
-                        reason=f"{type(error).__name__}: {error}",
-                        details={"owner_retained": True},
-                    )
-                except Exception:
-                    pass
+                        raise
+                    now = time.monotonic()
+                    if retry_deadline is None:
+                        retry_deadline = min(
+                            deadline,
+                            now + API_SHUTDOWN_AUTO_RETURN_RETRY_SECONDS,
+                        )
+                    remaining = retry_deadline - now
+                    if remaining < 1.1:
+                        try:
+                            self._record_event(
+                                "stationary_capture_shutdown_owner_close_failed",
+                                source="service_shutdown_reaper",
+                                reason=f"{type(error).__name__}: {error}",
+                                details={"owner_retained": True, "retry_deadline": retry_deadline},
+                            )
+                        except Exception:
+                            pass
+                        return
+                    time.sleep(min(
+                        API_SHUTDOWN_AUTO_RETURN_RETRY_INTERVAL_SECONDS,
+                        remaining - 1.1,
+                    ))
+                    continue
+                except Exception as error:
+                    try:
+                        self._record_event(
+                            "stationary_capture_shutdown_owner_close_failed",
+                            source="service_shutdown_reaper",
+                            reason=f"{type(error).__name__}: {error}",
+                            details={"owner_retained": True},
+                        )
+                    except Exception:
+                        pass
+                    if raise_cleanup_errors:
+                        raise
+                    return
+                else:
+                    with self._can_owner_close_lock:
+                        self._can_owner_close_complete = True
+                    return
+            if time.monotonic() >= deadline:
                 return
-            with self._can_owner_close_lock:
-                self._can_owner_close_complete = True
-            return
+            continue
 
     def motor_status(self, *, allow_experiment_preflight: bool = False) -> dict[str, Any]:
         axes: list[dict[str, Any]] = []

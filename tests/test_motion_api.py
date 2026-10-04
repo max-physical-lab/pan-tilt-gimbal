@@ -87,6 +87,8 @@ def bare_api() -> ApiState:
     api._stationary_encoder_capture_reserved = False
     api._stationary_capture_finalize_lock = threading.Lock()
     api._stationary_capture_finalize_thread = None
+    api._stationary_capture_invalidation_request_error = None
+    api._stationary_capture_finalize_source = "emergency_stop"
     api._speed_generation_lock = threading.Lock()
     api._can_enabled_cache = {1: True, 2: True}
     api.motion_runtime = PlannedMotionRuntime()
@@ -177,7 +179,7 @@ def test_emergency_stop_continues_when_capture_invalidation_raises() -> None:
     assert calls[1] == ("stop", {})
     assert api._stationary_capture_finalize_thread is not None
     api._stationary_capture_finalize_thread.join(timeout=1)
-    assert calls[2][0] == "stationary_capture_emergency_invalidation_failed"
+    assert calls[2][0] == "stationary_capture_cancel_request_failed"
 
 
 def test_planned_position_emergency_stop_continues_when_capture_invalidation_raises() -> None:
@@ -203,7 +205,7 @@ def test_planned_position_emergency_stop_continues_when_capture_invalidation_rai
     assert calls[0] == ("stop", {})
     assert api._stationary_capture_finalize_thread is not None
     api._stationary_capture_finalize_thread.join(timeout=1)
-    assert calls[1][0] == "stationary_capture_emergency_invalidation_failed"
+    assert calls[1][0] == "stationary_capture_cancel_request_failed"
 
 
 def test_stationary_capture_reservation_blocks_all_motion_experiment_starts() -> None:
@@ -267,9 +269,13 @@ def test_api_close_cancels_capture_before_dropping_owner_and_retains_owner_if_wo
     workers_running = threading.Event()
     workers_running.set()
     bus_dropped = threading.Event()
+    finalize_started = threading.Event()
+    finalize_release = threading.Event()
     api._shutdown_workers_stopped = False
     api._stationary_encoder_capture_reserved = True
     api.stationary_encoder_capture = SimpleNamespace(
+        request_cancel_for_control_stop=lambda: calls.append(("request_cancel", {})),
+        request_cancel_for_shutdown=lambda: calls.append(("request_cancel", {})),
         status=lambda: SimpleNamespace(as_dict=lambda: {
             "state": "cancelled",
             "evidence": {
@@ -278,9 +284,15 @@ def test_api_close_cancels_capture_before_dropping_owner_and_retains_owner_if_wo
             },
         })
     )
-    api.finish_stationary_encoder_capture = lambda *, cancel: calls.append(("cancel", cancel)) or {
-        "finalization": {"sealed": False},
-    }
+
+    def finish_capture(*, cancel):
+        calls.append(("cancel", cancel))
+        finalize_started.set()
+        assert finalize_release.wait(timeout=2)
+        workers_running.clear()
+        return {"finalization": {"sealed": False}}
+
+    api.finish_stationary_encoder_capture = finish_capture
     api.motion_speed_ladder_runtime = SimpleNamespace(close=lambda **_kwargs: None)
     api.motion_duration_study_runtime = SimpleNamespace(close=lambda **_kwargs: None)
     api.experiment_runtime = SimpleNamespace(close=lambda **_kwargs: None)
@@ -294,6 +306,10 @@ def test_api_close_cancels_capture_before_dropping_owner_and_retains_owner_if_wo
     api._can_owner_close_attempted = False
     api._can_owner_close_reaper = None
     api._shutdown_started_at = time.monotonic()
+    api._stationary_capture_finalize_lock = threading.Lock()
+    api._stationary_capture_finalize_thread = None
+    api._stationary_capture_invalidation_request_error = None
+    api._stationary_capture_finalize_source = "service_shutdown"
     for name in (
         "_safety_stop", "_motor_power_stop", "_motion_control_stop", "_motion_trace_stop",
         "_motion_trace_wakeup", "_status_stop", "_health_stop", "_status_wakeup",
@@ -309,19 +325,147 @@ def test_api_close_cancels_capture_before_dropping_owner_and_retains_owner_if_wo
 
     api.close()
 
-    assert calls[0] == ("cancel", True)
+    assert calls[0] == ("request_cancel", {})
+    assert finalize_started.wait(timeout=1)
     assert calls[-1][0] == "stationary_capture_shutdown_owner_close_deferred"
     assert not any(name == "drop_bus" for name, _ in calls)
     reaper = api._can_owner_close_reaper
     assert reaper is not None and reaper.is_alive()
-    workers_running.clear()
+    finalize_release.set()
     assert bus_dropped.wait(timeout=1)
+    finalizer = api._stationary_capture_finalize_thread
+    assert finalizer is not None
+    finalizer.join(timeout=1)
+    assert not finalizer.is_alive()
     reaper.join(timeout=1)
     assert not reaper.is_alive()
     assert [name for name, _ in calls].count("drop_bus") == 1
 
     api.close()
     assert [name for name, _ in calls].count("drop_bus") == 1
+
+
+def test_stationary_capture_owner_reaper_retries_auto_return_ack_and_closes_once() -> None:
+    api = object.__new__(ApiState)
+    events = []
+    attempts = []
+    api._shutdown_started_at = time.monotonic()
+    api._shutdown_workers_stopped = True
+    api._can_owner_close_lock = threading.Lock()
+    api._can_owner_close_requested = True
+    api._can_owner_close_complete = False
+    api._can_owner_close_attempted = False
+    api._stationary_encoder_capture_reserved = False
+    api.stationary_encoder_capture = SimpleNamespace(
+        status=lambda: SimpleNamespace(as_dict=lambda: {
+            "evidence": {"workers_running": False, "poll_worker_running": False},
+        })
+    )
+    api.io_lock = threading.Lock()
+    api._record_event = lambda name, **kwargs: events.append((name, kwargs))
+
+    def drop_bus():
+        attempts.append("drop")
+        if len(attempts) == 1:
+            raise AutoReturnCleanupError("transient disable ACK timeout")
+
+    api._drop_bus = drop_bus
+    ApiState._reap_can_owner_after_capture(api)
+
+    assert attempts == ["drop", "drop"]
+    assert api._can_owner_close_complete is True
+    assert not any("owner_close_failed" in name for name, _ in events)
+
+
+def test_sync_shutdown_retries_auto_return_ack_through_existing_close_policy(monkeypatch) -> None:
+    api = object.__new__(ApiState)
+    attempts = []
+    api._shutdown_started_at = time.monotonic()
+    api._shutdown_workers_stopped = True
+    api._can_owner_close_lock = threading.Lock()
+    api._can_owner_close_requested = False
+    api._can_owner_close_complete = False
+    api._can_owner_close_attempted = False
+    api._stationary_encoder_capture_reserved = False
+    api.stationary_encoder_capture = SimpleNamespace(
+        status=lambda: SimpleNamespace(as_dict=lambda: {
+            "evidence": {"workers_running": False, "poll_worker_running": False},
+        })
+    )
+    api.io_lock = threading.Lock()
+    api._record_event = lambda *_args, **_kwargs: None
+
+    def drop_bus():
+        attempts.append("drop")
+        if len(attempts) == 1:
+            raise AutoReturnCleanupError("initial disable ACK timed out")
+
+    api._drop_bus = drop_bus
+    api.close = lambda: ApiState._request_orderly_can_owner_close(api)
+    monkeypatch.setattr(control_api_module.time, "sleep", lambda _seconds: None)
+
+    control_api_module._close_state_with_auto_return_retry(
+        api, timeout=2.5, retry_interval=0.0
+    )
+
+    assert attempts == ["drop", "drop"]
+    assert api._can_owner_close_complete is True
+
+
+def test_stationary_capture_owner_reaper_does_not_drop_bus_before_shutdown_workers_stop() -> None:
+    api = object.__new__(ApiState)
+    calls = []
+    api._shutdown_started_at = time.monotonic()
+    api._shutdown_workers_stopped = False
+    api._can_owner_close_lock = threading.Lock()
+    api._can_owner_close_requested = True
+    api._can_owner_close_complete = False
+    api._can_owner_close_attempted = False
+    api._stationary_encoder_capture_reserved = False
+    api.stationary_encoder_capture = SimpleNamespace(
+        status=lambda: SimpleNamespace(as_dict=lambda: {
+            "evidence": {"workers_running": False, "poll_worker_running": False},
+        })
+    )
+    api.io_lock = threading.Lock()
+    api._drop_bus = lambda: calls.append("drop")
+    api._record_event = lambda *_args, **_kwargs: None
+
+    ApiState._reap_can_owner_after_capture(api)
+
+    assert calls == []
+    assert api._can_owner_close_attempted is False
+
+
+def test_stationary_capture_owner_reaper_does_not_retry_non_ack_close_errors() -> None:
+    api = object.__new__(ApiState)
+    events = []
+    attempts = []
+    api._shutdown_started_at = time.monotonic()
+    api._shutdown_workers_stopped = True
+    api._can_owner_close_lock = threading.Lock()
+    api._can_owner_close_requested = True
+    api._can_owner_close_complete = False
+    api._can_owner_close_attempted = False
+    api._stationary_encoder_capture_reserved = False
+    api.stationary_encoder_capture = SimpleNamespace(
+        status=lambda: SimpleNamespace(as_dict=lambda: {
+            "evidence": {"workers_running": False, "poll_worker_running": False},
+        })
+    )
+    api.io_lock = threading.Lock()
+    api._record_event = lambda name, **kwargs: events.append((name, kwargs))
+
+    def drop_bus():
+        attempts.append("drop")
+        raise OSError("serial device disappeared")
+
+    api._drop_bus = drop_bus
+    api._reap_can_owner_after_capture()
+
+    assert attempts == ["drop"]
+    assert api._can_owner_close_complete is False
+    assert any(name == "stationary_capture_shutdown_owner_close_failed" for name, _ in events)
 
 
 def test_stationary_capture_reservation_serializes_against_gpio_power_mutation() -> None:
@@ -2291,15 +2435,19 @@ def test_control_service_templates_allow_the_explicit_shutdown_wait_budget() -> 
         assert len(values) == 1
         return int(values[0])
 
-    assert control_api_module.API_SHUTDOWN_EXPLICIT_WAIT_BUDGET_SECONDS == 75.5
+    assert control_api_module.API_SHUTDOWN_EXPLICIT_WAIT_BUDGET_SECONDS == 75.0
     assert all(stop_timeout_seconds(unit) == 90 for unit in units)
     assert all(
         stop_timeout_seconds(unit) > control_api_module.API_SHUTDOWN_EXPLICIT_WAIT_BUDGET_SECONDS
         for unit in units
     )
+    assert all(
+        stop_timeout_seconds(unit) - control_api_module.API_SHUTDOWN_EXPLICIT_WAIT_BUDGET_SECONDS >= 15
+        for unit in units
+    )
     docs = (root / "docs" / "gimbal-can.md").read_text(encoding="utf-8")
     assert "TimeoutStopSec=90" in docs
-    assert "75.5 秒" in docs
+    assert "75 秒" in docs
     assert "不證明 Lyra 現在安裝或運行哪個 owner／unit" in docs
     release_docs = (root / "docs" / "gimbal-release.md").read_text(encoding="utf-8")
     assert "outside the control-runtime adapter's exact artifact closure" in release_docs
