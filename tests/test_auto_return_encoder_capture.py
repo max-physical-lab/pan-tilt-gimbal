@@ -136,6 +136,8 @@ def test_auto_return_capture_acknowledges_both_axes_records_raw_frames_then_disa
     started = service.start(period_ms=50)
     assert started.state == "capturing"
     assert started.configuration_acknowledged == {1: True, 2: True}
+    owner.encoder_feedback.publish(1)
+    owner.encoder_feedback.publish(2)
     completed = service.finalize()
 
     assert completed.state == "completed"
@@ -151,6 +153,31 @@ def test_auto_return_capture_acknowledges_both_axes_records_raw_frames_then_disa
     assert all(bytes.fromhex(row["raw_frame_data_hex"])[0] == 0x35 for row in rows)
 
 
+def test_frames_received_during_axis_configuration_are_outside_evidence_window(tmp_path) -> None:
+    class _TransitionFeedback(_Feedback):
+        def configure_auto_return(self, node_id: int, *, period_ms: int, timeout: float = 0.5) -> None:
+            if period_ms > 0:
+                self.source = "unknown"
+                self.publish(node_id)
+                self.source = "auto_return"
+            super().configure_auto_return(node_id, period_ms=period_ms, timeout=timeout)
+
+    owner = _Owner(_TransitionFeedback())
+    service = _service(tmp_path, [owner])
+
+    started = service.start(period_ms=1)
+    owner.encoder_feedback.publish(1)
+    owner.encoder_feedback.publish(2)
+    completed = service.finalize()
+
+    assert completed.state == "completed"
+    assert completed.finalization is not None and completed.finalization["complete"] is True
+    samples_path = tmp_path / started.session_id / "encoder-evidence" / started.session_id / "samples.jsonl"
+    rows = [json.loads(line)["data"] for line in samples_path.read_text(encoding="utf-8").splitlines()]
+    assert len(rows) == 2
+    assert {row["source"] for row in rows} == {"auto_return"}
+
+
 @pytest.mark.parametrize("period_ms", [1, 5, 10, 20])
 def test_auto_return_capture_accepts_fast_positive_periods(tmp_path, period_ms: int) -> None:
     owner = _Owner()
@@ -161,6 +188,8 @@ def test_auto_return_capture_accepts_fast_positive_periods(tmp_path, period_ms: 
     assert started.state == "capturing"
     assert started.period_ms == period_ms
     assert owner.encoder_feedback.config_calls[:2] == [(1, period_ms), (2, period_ms)]
+    owner.encoder_feedback.publish(1)
+    owner.encoder_feedback.publish(2)
     completed = service.finalize()
     assert completed.state == "completed"
     assert owner.encoder_feedback.config_calls[-2:] == [(1, 0), (2, 0)]
@@ -188,6 +217,8 @@ def test_auto_return_source_confusion_seals_partial_and_disables_streams(tmp_pat
     owner = _Owner(_Feedback(source="poll"))
     service = _service(tmp_path, [owner])
     service.start()
+    owner.encoder_feedback.publish(1)
+    owner.encoder_feedback.publish(2)
     failed = service.finalize()
 
     assert failed.state == "partial"
@@ -200,6 +231,7 @@ def test_auto_return_requires_each_axis_sample_and_partializes_start_failure(tmp
     owner = _Owner(_Feedback(missing_axis=2))
     service = _service(tmp_path, [owner])
     service.start()
+    owner.encoder_feedback.publish(1)
     failed = service.finalize()
     assert failed.state == "partial"
     assert failed.finalization is not None and failed.finalization["complete"] is False
@@ -404,7 +436,8 @@ def test_failed_partial_configuration_still_attempts_disable_for_every_axis(tmp_
     class _ConfigFailureFeedback(_Feedback):
         def configure_auto_return(self, node_id: int, *, period_ms: int, timeout: float = 0.5) -> None:
             if node_id == 2 and period_ms > 0:
-                self.config_calls.append((node_id, period_ms))
+                # Model a lost ACK after the device applied the requested setting.
+                super().configure_auto_return(node_id, period_ms=period_ms, timeout=timeout)
                 raise TimeoutError("enable ACK missing")
             super().configure_auto_return(node_id, period_ms=period_ms, timeout=timeout)
 
@@ -414,11 +447,34 @@ def test_failed_partial_configuration_still_attempts_disable_for_every_axis(tmp_
         service.start()
     assert owner.encoder_feedback.config_calls[-2:] == [(1, 0), (2, 0)]
     failed = service.status()
-    assert failed.evidence is not None
-    assert failed.finalization is not None
-    assert failed.finalization["complete"] is False
+    assert failed.evidence is None
+    assert failed.finalization is None
     assert failed.configuration_acknowledged == {1: True, 2: False}
     assert failed.disable_acknowledged == {1: True, 2: True}
-    assert (tmp_path / failed.session_id / "encoder-evidence" / failed.session_id).exists()
+    assert not (tmp_path / failed.session_id).exists()
+    assert owner.encoder_feedback.config_calls == [(1, 50), (2, 50), (1, 0), (2, 0)]
     with pytest.raises(RuntimeError, match="already active"):
         service.start()
+
+
+def test_evidence_start_failure_disables_every_configured_axis(monkeypatch, tmp_path) -> None:
+    original_start = Phase1StudyEvidenceSession.start
+
+    def fail_after_capture_starts(self):
+        original_start(self)
+        raise OSError("evidence worker startup failed")
+
+    monkeypatch.setattr(Phase1StudyEvidenceSession, "start", fail_after_capture_starts)
+    owner = _Owner()
+    service = _service(tmp_path, [owner])
+
+    with pytest.raises(RuntimeError, match="evidence worker startup failed"):
+        service.start(period_ms=5)
+
+    failed = service.status()
+    assert failed.state == "failed"
+    assert failed.configuration_acknowledged == {1: True, 2: True}
+    assert failed.disable_acknowledged == {1: True, 2: True}
+    assert failed.finalization is not None and failed.finalization["complete"] is False
+    assert owner.encoder_feedback.config_calls == [(1, 5), (2, 5), (1, 0), (2, 0)]
+    assert (tmp_path / failed.session_id / "encoder-evidence" / failed.session_id / "manifest.json").exists()

@@ -155,6 +155,7 @@ class AutoReturnEncoderCaptureSession:
             self._required_axes = tuple(axis_to_node)
             self._configuration_acknowledged = {axis: False for axis in axis_to_node}
             self._disable_acknowledged = {axis: False for axis in axis_to_node}
+            configured_axes: list[tuple[int, int, str, int | None]] = []
 
             def current_feedback() -> EncoderSampleWindowSource | None:
                 active_owner = self.current_owner()
@@ -162,19 +163,6 @@ class AutoReturnEncoderCaptureSession:
                     return None
                 return active_owner.encoder_feedback
 
-            self._evidence = Phase1StudyEvidenceSession(
-                session_directory=self.archive_root / self.session_id,
-                session_id=self.session_id,
-                current_feedback=current_feedback,
-                expected_encoder_source="auto_return",
-            )
-            self._evidence.start()
-            self._append_event("stationary_auto_return_capture_starting", {
-                "period_ms": self.period_ms,
-                "axes_to_node": {str(axis): node for axis, node in axis_to_node.items()},
-                "stationary_preflight": preflight,
-                "motor_commands_sent": False,
-            })
             with self._lock:
                 self._state = "configuring"
             for axis, node_id in axis_to_node.items():
@@ -188,13 +176,33 @@ class AutoReturnEncoderCaptureSession:
                 ):
                     raise RuntimeError(f"axis {axis} auto-return ACK/readback did not match requested period")
                 self._configuration_acknowledged[axis] = True
+                configured_axes.append((axis, node_id, metric.auto_return_state, metric.auto_return_period_ms))
+
+            # Begin the evidence cursor only after every axis has ACK-confirmed
+            # auto-return. Frames emitted while axes transition from unknown to
+            # enabled stay outside the archive's required-source window.
+            self._require_pinned_owner()
+            self._evidence = Phase1StudyEvidenceSession(
+                session_directory=self.archive_root / self.session_id,
+                session_id=self.session_id,
+                current_feedback=current_feedback,
+                expected_encoder_source="auto_return",
+            )
+            self._evidence.start()
+            self._append_event("stationary_auto_return_capture_starting", {
+                "period_ms": self.period_ms,
+                "axes_to_node": {str(axis): node for axis, node in axis_to_node.items()},
+                "stationary_preflight": preflight,
+                "motor_commands_sent": False,
+            })
+            for axis, node_id, readback_state, readback_period_ms in configured_axes:
                 self._append_event("stationary_auto_return_axis_enabled", {
                     "axis": axis,
                     "node_id": node_id,
                     "period_ms": self.period_ms,
                     "acknowledged": True,
-                    "readback_state": metric.auto_return_state,
-                    "readback_period_ms": metric.auto_return_period_ms,
+                    "readback_state": readback_state,
+                    "readback_period_ms": readback_period_ms,
                 })
             with self._lock:
                 self._state = "capturing"
@@ -206,7 +214,34 @@ class AutoReturnEncoderCaptureSession:
                     self._finish_serialized("failed")
                 except Exception as finish_error:
                     self._set_error(finish_error)
+            else:
+                self._disable_before_evidence_start()
             raise RuntimeError(self._error or str(error)) from error
+
+    def _disable_before_evidence_start(self) -> None:
+        """Clean up any possibly enabled stream when setup fails before archive start."""
+
+        owner = self._owner
+        if not self._nodes_by_axis:
+            return
+        if owner is None or self.current_owner() is not owner or not owner.running:
+            self._set_error("CAN owner changed or stopped before auto-return setup cleanup")
+            return
+        feedback = owner.encoder_feedback
+        for axis, node_id in self._nodes_by_axis.items():
+            try:
+                feedback.configure_auto_return(node_id, period_ms=0)
+                metric = feedback.metrics().axes[axis]
+                confirmed = (
+                    metric.auto_return_state == "disabled"
+                    and not metric.auto_return_uncertain
+                    and metric.auto_return_period_ms is None
+                )
+                self._disable_acknowledged[axis] = confirmed
+                if not confirmed:
+                    raise RuntimeError("disable ACK/readback did not confirm disabled state")
+            except Exception as error:
+                self._set_error(f"axis {axis} auto-return setup cleanup unconfirmed: {type(error).__name__}: {error}")
 
     def status(self) -> AutoReturnCaptureSnapshot:
         with self._lock:
