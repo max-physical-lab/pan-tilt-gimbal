@@ -1466,7 +1466,7 @@ def main(argv: list[str] | None = None) -> int:
             raise DeployError("release id does not match the supplied source commit and artifacts")
     result = invoke_remote(args.mode, args.release_id, args.commit, hashes, backup=args.backup)
     print(json.dumps(result, ensure_ascii=False, sort_keys=True, separators=(",", ":")))
-    return 0 if result.get("passed") is True or result.get("status") in {"success", "rolled_back"} else 1
+    return 0 if result.get("passed") is True or result.get("status") in {"success", "rolled_back", "recovered"} else 1
 
 
 if __name__ == "__main__":

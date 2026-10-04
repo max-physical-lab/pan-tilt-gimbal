@@ -584,6 +584,19 @@ def test_failed_apply_recovery_adapter_uses_historical_artifact_set() -> None:
     assert "src/gimbalctl/stationary_encoder_capture.py=" in remote_command
 
 
+def test_local_recovery_wrapper_returns_success_for_recovered_status(capsys: pytest.CaptureFixture[str]) -> None:
+    commit = "c" * 40
+    hashes = {path: "a" * 64 for path in control_runtime_deploy.RECOVERY_ARTIFACT_PATHS}
+    release_id = control_runtime_deploy.recovery_release_identity(commit, hashes)
+    arguments = ["recover", release_id, commit, *(f"{path}={hashes[path]}" for path in hashes)]
+
+    with patch.object(control_runtime_deploy, "invoke_remote", return_value={"status": "recovered"}):
+        exit_code = control_runtime_deploy.main(arguments)
+
+    assert exit_code == 0
+    assert json.loads(capsys.readouterr().out) == {"status": "recovered"}
+
+
 def test_failed_apply_recovery_adapter_rejects_current_artifact_set() -> None:
     hashes = {path: "a" * 64 for path in control_runtime_deploy.ARTIFACT_PATHS}
 
