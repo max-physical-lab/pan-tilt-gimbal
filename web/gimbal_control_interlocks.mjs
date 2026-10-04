@@ -6,6 +6,13 @@ export function isControlStatusFresh(ageSeconds) {
     && ageSeconds <= CONTROL_STATUS_FRESHNESS_LIMIT_SECONDS;
 }
 
+export function controlStatusAgeSecondsAt(reportedAgeSeconds, receivedAtMonotonicMs, nowMonotonicMs) {
+  if (!Number.isFinite(reportedAgeSeconds) || reportedAgeSeconds < 0
+    || !Number.isFinite(receivedAtMonotonicMs) || !Number.isFinite(nowMonotonicMs)
+    || nowMonotonicMs < receivedAtMonotonicMs) return null;
+  return reportedAgeSeconds + (nowMonotonicMs - receivedAtMonotonicMs) / 1000;
+}
+
 export function axisReadbackPresentation({online, error, statusAgeSeconds}) {
   if (!isControlStatusFresh(statusAgeSeconds)) return {kind: 'stale'};
   if (error === 'status refresh in progress') return {kind: 'refreshing'};

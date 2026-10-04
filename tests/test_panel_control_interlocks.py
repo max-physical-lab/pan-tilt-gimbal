@@ -15,6 +15,7 @@ def test_stale_status_locks_torque_and_power_on_but_preserves_manual_cut() -> No
         axisStopControlState,
         axisTorqueControlState,
         bestEffortStopOutcome,
+        controlStatusAgeSecondsAt,
         isControlStatusFresh,
         motorPowerControlState,
       } from './web/gimbal_control_interlocks.mjs';
@@ -22,6 +23,12 @@ def test_stale_status_locks_torque_and_power_on_but_preserves_manual_cut() -> No
       assert.equal(isControlStatusFresh(2.5), true);
       assert.equal(isControlStatusFresh(2.5001), false);
       assert.equal(isControlStatusFresh(null), false);
+      const ageAtReceipt = controlStatusAgeSecondsAt(0.4, 1000, 1000);
+      const ageBeforeExpiry = controlStatusAgeSecondsAt(ageAtReceipt, 1000, 3000);
+      const ageAfterExpiry = controlStatusAgeSecondsAt(ageAtReceipt, 1000, 3101);
+      assert.equal(isControlStatusFresh(ageBeforeExpiry), true);
+      assert.equal(isControlStatusFresh(ageAfterExpiry), false, 'monotonic elapsed time expires a stalled status response');
+      assert.equal(controlStatusAgeSecondsAt(0.1, 1000, 999), null, 'invalid monotonic ordering fails closed');
 
       assert.deepEqual(axisReadbackPresentation({online: true, statusAgeSeconds: 0.1}), {kind: 'current'});
       assert.deepEqual(axisReadbackPresentation({online: true, statusAgeSeconds: 3}), {kind: 'stale'});
@@ -86,6 +93,7 @@ def test_stale_status_locks_torque_and_power_on_but_preserves_manual_cut() -> No
       assert.equal(stalePower.powerOnDisabled, true);
       assert.equal(stalePower.manualCutHidden, false);
       assert.equal(stalePower.manualCutDisabled, false);
+      assert.deepEqual(axisStopControlState(), {disabled: false}, 'stop remains available after freshness expires');
 
       const unavailablePower = motorPowerControlState({
         statusAvailable: false,

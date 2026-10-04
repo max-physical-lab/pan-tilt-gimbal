@@ -509,6 +509,7 @@
       axisStopControlState,
       axisTorqueControlState,
       bestEffortStopOutcome,
+      controlStatusAgeSecondsAt,
       isControlStatusFresh,
       motorPowerControlState,
     } from '/gimbal_control_interlocks.mjs';
@@ -688,7 +689,10 @@
     const latestMotionStatus = new Map();
     const controlMode = document.querySelector('#control-mode');
     let currentStatusAgeSeconds = null;
+    let controlStatusReportedAgeSeconds = null;
+    let controlStatusReceivedAtMonotonicMs = null;
     let currentMotorPowerOn = false;
+    let latestEncoderFeedback = null;
     const ENCODER_COUNTS_PER_MOTOR_REV = 16384;
     const ENCODER_MOTION_WINDOW_MS = 4000;
     const ENCODER_MOTION_STALE_SECONDS = 2.5;
@@ -1998,6 +2002,9 @@
       latestMotionStatus.clear();
       currentMotorPowerOn = false;
       currentStatusAgeSeconds = null;
+      controlStatusReportedAgeSeconds = null;
+      controlStatusReceivedAtMonotonicMs = null;
+      latestEncoderFeedback = null;
       recordTelemetryGap();
       const systemState = document.querySelector('[data-telemetry-panel="system"] [data-telemetry-state]');
       systemState.textContent = '無資料';
@@ -2052,6 +2059,44 @@
         const axisState = buildAxisControlStatus(latestAxisStatus.get(id), currentStatusAgeSeconds);
         field.textContent = axisState.label;
         field.className = `status-${axisState.tone}`;
+      }
+    }
+    function applyStaleControlStatus() {
+      const statusAgeSeconds = currentStatusAgeSeconds;
+      const ageLabel = formatFreshness(statusAgeSeconds);
+      document.querySelector('#status-freshness').textContent = `過期 · ${ageLabel}`;
+      document.querySelector('#motor-power-state').textContent = '資料過期';
+      document.querySelector('#motor-power-state').className = 'status-pill off';
+      controlMode.disabled = true;
+
+      for (const [id, axis] of latestAxisStatus) {
+        revokeBrowserSpeedIntent(id);
+        renderAxis(axis, currentMotorPowerOn, {}, {}, statusAgeSeconds, latestMotionStatus.get(id) || {});
+      }
+      renderControlStatusBar();
+      renderCanSchedulingDiagnostics(latestEncoderFeedback, statusAgeSeconds);
+      poseController?.render();
+      const powerControls = motorPowerControlState({
+        statusAvailable: true,
+        statusAgeSeconds,
+        motorPowerOn: currentMotorPowerOn,
+        actionBusy,
+      });
+      document.querySelector('[data-motor-power="true"]').hidden = powerControls.powerOnHidden;
+      document.querySelector('[data-motor-power="true"]').disabled = powerControls.powerOnDisabled;
+      document.querySelector('[data-motor-power="false"]').hidden = powerControls.manualCutHidden;
+      document.querySelector('[data-motor-power="false"]').disabled = powerControls.manualCutDisabled;
+    }
+    function refreshControlStatusAge() {
+      if (controlStatusReceivedAtMonotonicMs == null || currentStatusAgeSeconds == null) return;
+      const previousAgeSeconds = currentStatusAgeSeconds;
+      currentStatusAgeSeconds = controlStatusAgeSecondsAt(
+        controlStatusReportedAgeSeconds,
+        controlStatusReceivedAtMonotonicMs,
+        performance.now(),
+      );
+      if (isControlStatusFresh(previousAgeSeconds) && !isControlStatusFresh(currentStatusAgeSeconds)) {
+        applyStaleControlStatus();
       }
     }
     function renderCanSchedulingDiagnostics(feedback, statusAgeSeconds) {
@@ -2460,7 +2505,9 @@
         ? data.gimbal.motor_power.enabled : null;
       const motorPowerOn = powerReadback === true;
       currentMotorPowerOn = motorPowerOn;
-      currentStatusAgeSeconds = finiteNumber(data.gimbal.status_age_seconds);
+      controlStatusReportedAgeSeconds = finiteNumber(data.gimbal.status_age_seconds);
+      currentStatusAgeSeconds = controlStatusReportedAgeSeconds;
+      controlStatusReceivedAtMonotonicMs = performance.now();
       const controlStatusFresh = isControlStatusFresh(currentStatusAgeSeconds);
       const health = data.gimbal.system_health || {};
       telemetryGapRecorded = false;
@@ -2517,6 +2564,7 @@
       document.querySelector('#motor-control-state').textContent = readinessLabel;
       document.querySelector('#status-freshness').textContent = data.gimbal.status_refreshing
         ? '更新中' : formatFreshness(data.gimbal.status_age_seconds);
+      controlMode.disabled = actionBusy || !controlStatusFresh;
       renderFan(data.gimbal.fan || null, health.temperature_c);
       const leases = data.gimbal.safety?.axes || {};
       data.gimbal.axes.forEach(axis => renderAxis(
@@ -2531,7 +2579,8 @@
         controlMode.value = 'position';
       }
       renderControlStatusBar();
-      renderCanSchedulingDiagnostics(data.gimbal.encoder_feedback || null, data.gimbal.status_age_seconds);
+      latestEncoderFeedback = data.gimbal.encoder_feedback || null;
+      renderCanSchedulingDiagnostics(latestEncoderFeedback, currentStatusAgeSeconds);
       poseController?.render();
       const powerControls = motorPowerControlState({
         statusAvailable: true,
@@ -3130,6 +3179,7 @@
       }
     });
     refresh();
+    setInterval(refreshControlStatusAge, 100);
     setInterval(updateImuStreamReadout, 250);
     setInterval(refresh, 1500);
     setInterval(refreshMotionTrace, 1000);
