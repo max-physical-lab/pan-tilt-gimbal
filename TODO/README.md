@@ -21,7 +21,7 @@ Phase 0 的角速度模式要保留為獨立模式。Phase 1 的姿態模式是�
 1. **已完成：固定研究資料範圍並重置歷史 session**：[清理紀錄](DONE/01-research-data-reset.md)。只刪除 `experiments/research/<session-id>/` 的 39 個已終止 session；程式、方法、工具、設定、部署收據與根目錄進度檔均保留。
 2. **Encoder/CAN 收發基礎設施**：保留單一 CAN owner，建立獨立接收與位置發送排程；先驗證 polling，再驗證 SERVO42D auto-return。先做到資料新鮮、收發可觀測和不互相阻塞，才用高刷新率數據判斷控制品質。
 3. **`T_ref` 路徑尺度**：以路徑長度正規化運動時間，移除「每次動作時間 T」作為直接操作選項。離線驗證路徑距離、`T_ref` 對實際規劃時間及規劃峰值的換算。
-4. **分頁式控制面板**：把影像與操作放在同一頁；角速度模式仍分軸，姿態目標模式全機耦合；把電源、保持／放鬆、診斷分層呈現。
+4. **已完成：分頁式控制面板**：[完成紀錄](DONE/03-panel-layout-and-control-modes.md)。操作與影像分頁、速度與姿態控制模式，以及後端 T_ref 契約已部署並完成運行讀回；證據與完成範圍見紀錄。
 5. **Phase 1 實機研究**：先固定一條可重現路徑，比較 100／200／500 Hz 位置命令更新率；選定可用值後固定更新率，逐步縮小 `T_ref`。每組後解除保持力矩，避免閒置發熱。
 6. **Phase 1 泛化與封存**：用多條路徑、起返方向及雙軸目標重跑有效設定，完成資料完整性和可重現性檢查。
 7. **Phase 2/3 另立工作包**：Phase 2 直接 F5 位置串流以及 Phase 3 的追蹤／手機／搖桿輸入都必須重用同一套收發、資料時間戳與模式仲裁；不提前混入 Phase 1 的性能比較。
@@ -32,7 +32,6 @@ Phase 0 的角速度模式要保留為獨立模式。Phase 1 的姿態模式是�
 - [06 — 五模組重構深度盤點](06-five-module-refactor-deep-dive.md)
 - [01 — Encoder 回授、Polling 與 Auto-return](01-encoder-feedback-and-auto-return.md)
 - [02 — `T_ref` 姿態路徑規劃與 Phase 1 研究](02-tref-motion-planning-and-phase1.md)
-- [03 — 分頁式操作面板與控制模式](03-panel-layout-and-control-modes.md)
 - [04 — Phase 2 位置串流與 Phase 3 輸入來源](04-phase2-streaming-and-phase3-inputs.md)
 
 計畫優先順序：06 定義五個舊大型模組的依賴拆分、研究 runner 退役和發布邊界；02 定義 `T_ref` 與 Phase 1 研究方法。實作 Phase 1 coordinator 時，必須依 06 Gate 4 同步更新 `docs/gimbal-motion-phase1-study.md` 的舊 duration-study 操作契約。
@@ -41,6 +40,7 @@ Phase 0 的角速度模式要保留為獨立模式。Phase 1 的姿態模式是�
 
 - [完成計畫索引與驗收依據](DONE/README.md)
 - [01 — 歷史研究資料重置](DONE/01-research-data-reset.md)：39 個已終止 session 已清除；範圍、數量、容量及部署資料完整性核對均有紀錄。
+- [03 — 分頁式操作面板與控制模式](DONE/03-panel-layout-and-control-modes.md)：面板與控制 API 已發布至 Lyra，並完成服務、頁面、能力契約及 live DOM 讀回。這完成的是 UI/API 部署契約，不代表 Phase 1 的機械運動性能研究完成。
 
 ## 完成／回報規則
 

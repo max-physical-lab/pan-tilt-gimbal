@@ -1,6 +1,6 @@
 # 操作面板布局與控制模式
 
-本計畫只處理日常操作面板。實驗由獨立 API／CLI／研究流程執行，**面板不提供研究分頁、研究啟停按鈕或研究 session 操作**。程式責任與拆檔原則遵守 [05 — 軟體架構與檔案責任](05-software-architecture-and-file-scope.md)。
+本計畫只處理日常操作面板。實驗由獨立 API／CLI／研究流程執行，**面板不提供研究分頁、研究啟停按鈕或研究 session 操作**。程式責任與拆檔原則遵守 [05 — 軟體架構與檔案責任](../05-software-architecture-and-file-scope.md)。
 
 ## 目標
 
@@ -61,6 +61,16 @@
 - [x] 將姿態面板控制邏輯拆到 ES module；靜態服務與 release allowlist 登記該資產。
 - [x] 前端只有在後端明確宣告 `t_ref_path_scaling: true` 時才允許送出位置路徑；request payload 有獨立測試。
 - [x] 後端 API owner 已落實 `GET /api/motion/position/path/status` capability 與 `POST /api/motion/position/path` T_ref 請求契約；以 captured-reference unwrapped Pan/Tilt 軟體座標計算名義路徑尺度，回報 requested duration、planner minimum、是否低於 minimum 及必要的位置更新數門檻。該時間是請求尺度，不會被 clamp 成 planner minimum，也不代表實機已達成或安全可達。實作與契約測試見 `src/gimbalctl/operator_motion_path.py`、`tests/test_motion_api.py`。
-- [ ] 依正式發布流程部署面板並讀回實際 runtime。此工作樹任務不執行部署。
+- [x] 依正式發布流程部署面板及後端控制 API，並讀回實際 runtime；收據與當時檢查結果見下方「完成證據」。
 
-尚未完成面板部署與實際 runtime 回讀前，不把整份計畫移入 `TODO/DONE`，也不宣稱目標姿態控制已在實機驗證。
+## 完成證據與範圍
+
+截至 2026-10-04，本計畫所定義的面板與 API 部署驗收已完成：
+
+- 面板 release 收據 `/tmp/pan-tilt-gimbal-panel-receipt.json`：成功，release ID `f277f39e39cfebbd8cf7f053f002928acb5031299ad591464dd45e1ab14ee077`，面板來源 commit `b1cfbd0ffaa64612eeed31f7091392d99ea6f740`。只重啟 `pan-tilt-gimbal-panel.service`；沒有 CAN／馬達命令，GPIO 狀態不變。
+- 2026-10-04 02:38 UTC 的正式 runtime status：面板健康、運行來源 commit 為 `b1cfbd0`、`artifact_diff=0`。瀏覽器 live DOM 確認操作與影像分頁、診斷分頁均存在；刷新後兩軸顯示 online，並可讀到驅動器保持狀態。
+- 控制 runtime release 收據：成功，release ID `50daa75f4da7db167f5280617b67bf42528034142b3d1df4f967c71e126f2112`，來源 commit `109a2b955ead87a0c1fbc86cfc4c43f37b72c163`。只發布 `pan-tilt-gimbal-api.service`；面板服務恢復為 active。沒有 CAN／馬達命令；官方 control runtime verify 全部檢查通過。
+- 控制 API 直接讀取及經面板 proxy 讀取 `GET /api/motion/position/path/status` 均回報 `t_ref_path_scaling: true`、`latest_pose_retarget: true`、`active_retarget: false`、預設更新率 100 Hz，與本計畫姿態 UI 所需能力相符。
+- 在 commit `109a2b955ead87a0c1fbc86cfc4c43f37b72c163` 上完整測試為 `1230 passed`；Ruff 與 `git diff --check` 通過。測試驗證程式契約，不替代硬體動作測量。
+
+完成界線：這證明操作面板、能力協商、請求契約及部署後 runtime 已連通並可讀回；本次未執行實際 Pan／Tilt 姿態運動，因此不代表運動時間、平順度、跟隨誤差或可達性已驗證。這些屬於 [02 — `T_ref` 姿態路徑規劃與 Phase 1 研究](../02-tref-motion-planning-and-phase1.md)，仍須獨立完成。部署後的 100 Hz 是目前 API 預設值，不是經比較後選定的最佳刷新率。

@@ -6,3 +6,7 @@
 
 - [00 — Git 工作樹與分支清理](00-worktree-and-branch-cleanup.md)：依計畫內清理紀錄完成主線整合與舊分支／工作樹處置。核對依據：清理計畫記載的命令、整合提交、驗證結果及無 remote 的限制；封存時 Git refs 僅有 `main`，沒有 tag 或 remote，當前列出的額外 worktree 是後續工作使用的 checkout。
 - [01 — 歷史研究資料重置](01-research-data-reset.md)：刪除 39 個已終止的歷史研究 session（3,504 個檔案），保留研究方法、進度紀錄及部署收據；以刪除後路徑檢查和部署資料 SHA-256 樹快照確認範圍與保留資料。
+
+## 2026-10-04
+
+- [03 — 分頁式操作面板與控制模式](03-panel-layout-and-control-modes.md)：面板分頁、雙軸姿態 API 契約及相關前端／後端服務已發布並完成 Lyra runtime readback。部署收據與即時 API／頁面狀態列於計畫末尾；完成界線不包含實際運動品質研究。
