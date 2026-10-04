@@ -46,7 +46,7 @@ APPROVED_CAMERA_STREAM_ENGINE_SHA256 = "946dce7690303ee33bfc78eaed7bd7e051dcea27
 CONTROL_RUNTIME_DEPLOYER = "deploy/deploy-gimbal-control-runtime-release.sh"
 APPROVED_CONTROL_RUNTIME_DEPLOYER_SHA256 = "54f0ef9e665c717163405b1039d454c9af60901badb80cb45a4ab10f93c52e10"
 CONTROL_RUNTIME_ENGINE = "tools/gimbal_control_runtime_deploy.py"
-APPROVED_CONTROL_RUNTIME_ENGINE_SHA256 = "762d3926c254b4ef547df9d51ebc88294624dd2fd5fec478793533357b09a496"
+APPROVED_CONTROL_RUNTIME_ENGINE_SHA256 = "6878c13a49a49bd1133e611c9bc6ace6a26a1fc75a9e86b5091b610e655b9295"
 CONTROL_RUNTIME_ARTIFACTS = (
     "src/gimbalctl/__init__.py",
     "src/gimbalctl/axis_calibration.py",
@@ -108,6 +108,7 @@ CONTROL_RUNTIME_ARTIFACTS = (
     "src/gimbalctl/phase1_study_control.py",
     "src/gimbalctl/phase1_study_coordinator.py",
     "src/gimbalctl/phase1_study_coordinator_contracts.py",
+    "src/gimbalctl/phase1_study_tref_search.py",
     "src/gimbalctl/phase1_study_application.py",
     "src/gimbalctl/stationary_encoder_capture.py",
     "src/gimbalctl/stationary_capture_preflight_evidence.py",

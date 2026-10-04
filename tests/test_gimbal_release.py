@@ -39,25 +39,39 @@ def _load_control_runtime_remote_helpers(*names: str) -> dict:
     return namespace
 
 
-def _local_control_api_import_closure() -> set[str]:
-    """Return the API and every transitively imported project source module."""
-    root = Path(__file__).parents[1]
-    entrypoint = "tools/gimbal_control_api.py"
-    local_tool_modules = {"gimbal_camera_host": "tools/gimbal_camera_host.py"}
+def _local_control_api_import_closure(
+    entrypoint: str = "tools/gimbal_control_api.py", *, root: Path | None = None
+) -> set[str]:
+    """Return an entrypoint and every transitively imported project source module."""
+    root = root or Path(__file__).parents[1]
+    local_tool_modules = {
+        path.stem: path.relative_to(root).as_posix()
+        for path in (root / "tools").glob("*.py")
+    }
+    local_module_prefixes = ("encoder_", "gimbal_", "motion_", "monolithic_", "phase1_")
     pending = [entrypoint]
     visited: set[str] = set()
 
     def module_path(module_name: str) -> str | None:
         if module_name in local_tool_modules:
             relative = Path(local_tool_modules[module_name])
-            return relative.as_posix() if (root / relative).is_file() else None
+            if not (root / relative).is_file():
+                raise AssertionError(f"imported local module {module_name!r} is missing: {relative}")
+            return relative.as_posix()
+        if module_name.startswith(local_module_prefixes):
+            relative = Path("tools", f"{module_name}.py")
+            if not (root / relative).is_file():
+                raise AssertionError(f"imported local module {module_name!r} is missing: {relative}")
+            return relative.as_posix()
         if module_name == "gimbalctl":
             relative = Path("src/gimbalctl/__init__.py")
         elif module_name.startswith("gimbalctl."):
-            relative = Path("src", *module_name.split(".")[1:]).with_suffix(".py")
+            relative = Path("src", "gimbalctl", *module_name.split(".")[1:]).with_suffix(".py")
         else:
             return None
-        return relative.as_posix() if (root / relative).is_file() else None
+        if not (root / relative).is_file():
+            raise AssertionError(f"imported local module {module_name!r} is missing: {relative}")
+        return relative.as_posix()
 
     while pending:
         relative_path = pending.pop()
@@ -81,13 +95,20 @@ def _local_control_api_import_closure() -> set[str]:
                     if alias.name == "gimbalctl"
                     or alias.name.startswith("gimbalctl.")
                     or alias.name in local_tool_modules
+                    or alias.name.startswith(local_module_prefixes)
                 )
             elif isinstance(node, ast.ImportFrom):
                 if node.level == 0:
                     if node.module == "gimbalctl" or (node.module or "").startswith("gimbalctl."):
                         imported_modules.add(node.module or "gimbalctl")
                         if node.module == "gimbalctl":
-                            imported_modules.update("gimbalctl." + alias.name for alias in node.names)
+                            imported_modules.update(
+                                "gimbalctl." + alias.name
+                                for alias in node.names
+                                if (root / "src" / "gimbalctl" / f"{alias.name}.py").is_file()
+                            )
+                    elif node.module in local_tool_modules or (node.module or "").startswith(local_module_prefixes):
+                        imported_modules.add(node.module or "")
                 elif package_parts:
                     base_parts = package_parts[: len(package_parts) - node.level + 1]
                     if node.module:
@@ -102,6 +123,36 @@ def _local_control_api_import_closure() -> set[str]:
                     pending.append(relative)
 
     return visited
+
+
+def test_local_api_import_closure_fails_when_transitive_package_module_is_missing(tmp_path: Path) -> None:
+    (tmp_path / "tools").mkdir()
+    (tmp_path / "src" / "gimbalctl").mkdir(parents=True)
+    (tmp_path / "tools" / "gimbal_control_api.py").write_text(
+        "from gimbalctl.present import Present\n", encoding="utf-8"
+    )
+    (tmp_path / "src" / "gimbalctl" / "__init__.py").write_text("", encoding="utf-8")
+    (tmp_path / "src" / "gimbalctl" / "present.py").write_text(
+        "from .missing import Missing\n", encoding="utf-8"
+    )
+
+    with pytest.raises(AssertionError, match="gimbalctl.missing.*is missing"):
+        _local_control_api_import_closure(root=tmp_path)
+
+
+def test_local_api_import_closure_does_not_treat_package_exports_as_modules(tmp_path: Path) -> None:
+    (tmp_path / "tools").mkdir()
+    (tmp_path / "src" / "gimbalctl").mkdir(parents=True)
+    (tmp_path / "tools" / "gimbal_control_api.py").write_text(
+        "from gimbalctl import PublicSymbol\n", encoding="utf-8"
+    )
+    (tmp_path / "src" / "gimbalctl" / "__init__.py").write_text(
+        "PublicSymbol = object()\n", encoding="utf-8"
+    )
+
+    assert _local_control_api_import_closure(root=tmp_path) == {
+        "tools/gimbal_control_api.py", "src/gimbalctl/__init__.py",
+    }
 
 
 def _control_api_identity_paths() -> tuple[str, ...]:
@@ -317,6 +368,17 @@ def test_control_runtime_artifact_closure_covers_api_imports_and_runtime_identit
     required_imports = _local_control_api_import_closure()
     release_artifacts = set(release.CONTROL_RUNTIME_ARTIFACTS)
     assert required_imports <= release_artifacts
+
+    coordinator = "src/gimbalctl/phase1_study_coordinator.py"
+    coordinator_imports = _local_control_api_import_closure(coordinator)
+    runnable_phase1_coordinator_sources = {
+        coordinator,
+        "src/gimbalctl/phase1_study_coordinator_contracts.py",
+        "src/gimbalctl/phase1_study_rate_workflow.py",
+        "src/gimbalctl/phase1_study_tref_search.py",
+    }
+    assert runnable_phase1_coordinator_sources <= release_artifacts
+    assert coordinator_imports <= release_artifacts
 
     package_artifacts = tuple(path for path in release.CONTROL_RUNTIME_ARTIFACTS if path.startswith("src/gimbalctl/"))
     assert _control_api_identity_paths() == release.CONTROL_RUNTIME_ARTIFACTS

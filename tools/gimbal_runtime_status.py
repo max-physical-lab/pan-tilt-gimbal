@@ -104,6 +104,7 @@ COMPONENTS: dict[str, dict[str, Any]] = {
             "src/gimbalctl/phase1_study_control.py",
             "src/gimbalctl/phase1_study_coordinator.py",
             "src/gimbalctl/phase1_study_coordinator_contracts.py",
+            "src/gimbalctl/phase1_study_tref_search.py",
             "src/gimbalctl/phase1_study_application.py",
             "src/gimbalctl/stationary_encoder_capture.py",
             "src/gimbalctl/stationary_capture_preflight_evidence.py",

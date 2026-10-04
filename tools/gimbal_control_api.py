@@ -175,6 +175,7 @@ CONTROL_RUNTIME_ARTIFACT_PATHS = (
     ROOT / "src" / "gimbalctl" / "phase1_study_control.py",
     ROOT / "src" / "gimbalctl" / "phase1_study_coordinator.py",
     ROOT / "src" / "gimbalctl" / "phase1_study_coordinator_contracts.py",
+    ROOT / "src" / "gimbalctl" / "phase1_study_tref_search.py",
     ROOT / "src" / "gimbalctl" / "phase1_study_application.py",
     ROOT / "src" / "gimbalctl" / "stationary_encoder_capture.py",
     ROOT / "src" / "gimbalctl" / "stationary_capture_preflight_evidence.py",
