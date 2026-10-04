@@ -6,9 +6,8 @@
 
 `motion_duration_study_runtime.py`、`motion_runtime.py`、`motion_speed_ladder_runtime.py` 是目前明顯的反例，不可再延續其模式：
 
-- `motion_runtime.py` 初稿估計約 2,081 行；2026-10-04 source audit 為 1,568 行。`PlannedMotionRuntime` 同時管理設定／軸狀態、參考座標、路徑與停止、setpoint tick、feedback、endpoint correction、trace、健康摘要和 snapshot。
-- `motion_duration_study_runtime.py` 約 1,303 行。單一 runner 同時處理輸入驗證、session lifecycle、研究排程、group 執行、硬體準備／解除、endpoint 等待、trace 收集、判定、檔案讀寫與封存。
-- `motion_speed_ladder_runtime.py` 約 4,750 行。它把 cap screening、隨機路徑、resume、interlock、動作執行、readback guard、資料統計、級距判定與封存放在同一大型模組。
+- **行數是責任審視的線索，必須連同快照日期閱讀。** 這些檔案於 2026-10-04 的 `f36526f` source snapshot 分別為：`motion_runtime.py` 1,668 行（最初規劃估值約 2,081 行）、`motion_duration_study_runtime.py` 1,303 行、`motion_speed_ladder_runtime.py` 4,750 行。不得把規劃估值或較早快照稱為目前數值。
+- 在該快照中，`PlannedMotionRuntime` 同時管理設定／軸狀態、參考座標、路徑與停止、setpoint tick、feedback、endpoint correction、trace、健康摘要和 snapshot；duration-study runner 同時處理輸入驗證、session lifecycle、研究排程、group 執行、硬體準備／解除、endpoint 等待、trace 收集、判定、檔案讀寫與封存；speed-ladder runner 則把 cap screening、隨機路徑、resume、interlock、動作執行、readback guard、資料統計、級距判定與封存在同一大型模組。
 
 問題不是行數本身，而是多種責任與變更理由集中在同一個大類別／檔案，令局部改動需要理解並回歸大量不相關路徑。這三個模組不得再承接新職責；拆分依責任和依賴方向，不設定任意行數上限，也不以搬檔名代替真正的解耦。
 
@@ -18,10 +17,10 @@
 
 | 計畫 | 現有主要入口 | 預期的責任拆分 | 不應塞入的責任 |
 |---|---|---|---|
-| Encoder polling／auto-return | `src/gimbalctl/gimbal_can.py`（約 1,050 行）、`tools/gimbal_control_api.py` 的控制迴圈（約 5,013 行）、`tools/gimbal_control_core.py`、`src/gimbalctl/motion_runtime.py` | protocol codec、serial/CAN transport、RX dispatcher、TX scheduler、Encoder latest-sample cache／velocity estimator 分層；目前受支援的發布組裝仍由 legacy monolith 建立唯一 CAN owner | API handler 不收 CAN frame；motion planner 不輪詢 serial；不可產生第二個 CAN owner；split core source 尚不代表可發布的 owner |
-| `T_ref`／Phase 1 | `src/gimbalctl/motion.py`、`motion_runtime.py`、`motion_duration_study_runtime.py`、Phase 1 API／report | 球面幾何和時間尺度為純數學元件；運動狀態機與研究協調器分離；sample capture、acceptance、archive、report 分開 | planner 不管理 session、HTTP 或 JSONL；study runner 不實作 CAN／位置控制迴圈 |
-| 面板 | `web/gimbal_panel.html`（約 2,870 行）、`tools/gimbal_panel.py`、`tools/gimbal_tailnet_panel_deploy.py`、panel docs/tests | shell/layout、CSS、API client、速度控制、姿態控制、影像、研究狀態、診斷分模組；靜態資產及 release manifest 明確列舉 | JavaScript 不另造控制器；部署 adapter 不重啟 CAN owner；頁面不把後端實驗流程搬到瀏覽器 |
-| Phase 2/3 | `src/gimbalctl/motion.py`／`motion_runtime.py`、legacy API composition、面板 | 新增雙軸 position-stream intent、latest-wins mailbox、filter、source adapter、CAN sink；視覺／手機／搖桿共用來源中立契約 | 現有單軸 `MotionIntent` 不是 position stream；各來源不直連 CAN、不新增 owner、不重寫 planner、安全檢查或資料 schema；split core/facade/RPC 雖有 `T_ref` path source contract，目前仍不支援部署 |
+| Encoder polling／auto-return | `src/gimbalctl/gimbal_can.py`（`f36526f` 快照 1,256 行）、`tools/gimbal_control_api.py` 控制迴圈（6,453 行）、`tools/gimbal_control_core.py`、`src/gimbalctl/motion_runtime.py` | protocol codec、serial/CAN transport、RX dispatcher、TX scheduler、Encoder latest-sample cache／velocity estimator 分層；目前受支援的發布組裝仍由 legacy monolith 建立唯一 CAN owner | API handler 不收 CAN frame；motion planner 不輪詢 serial；不可產生第二個 CAN owner；split core source 尚不代表可發布的 owner |
+| `T_ref`／Phase 1 | `src/gimbalctl/motion.py`（20 行相容 re-export shim）、planner domain modules、`motion_runtime.py`、舊研究 runtime 與 Phase 1 candidate API | 球面幾何和時間尺度為純數學元件；運動狀態機與研究協調器分離；sample capture、acceptance、archive、report 分開 | planner 不管理 session、HTTP 或 JSONL；study runner 不實作 CAN／位置控制迴圈；單次 candidate endpoint 不等於完整研究 session |
+| 面板 | `web/gimbal_panel.html`（`f36526f` 快照 3,199 行）、`tools/gimbal_panel.py`、`tools/gimbal_tailnet_panel_deploy.py`、panel docs/tests | shell/layout、CSS、API client、速度控制、姿態控制、影像、研究狀態、診斷分模組；靜態資產及 release manifest 明確列舉 | UI/API 功能和部署讀回已由 DONE/03 完成；本計畫所列的 HTML/資產模組化拆分仍未完成。JavaScript 不另造控制器；部署 adapter 不重啟 CAN owner；頁面不把後端實驗流程搬到瀏覽器 |
+| Phase 2/3 | `src/gimbalctl/position_stream_*` domain primitives、legacy API composition、面板 | 已有 typed intent、latest-wins mailbox、input filter、stream coordinator 的 source/test slices；仍需 production use case、F5 sink、source adapters，讓視覺／手機／搖桿共用來源中立契約 | 目前沒有 production API/core consumer、F5 sink 或 vision/mobile/joystick adapter。現有單軸 `MotionIntent` 不是 position stream；各來源不得直連 CAN、新增 owner 或重寫安全檢查；split core/facade/RPC 雖有 `T_ref` path source contract，目前仍不支援部署 |
 | 舊研究流程收斂 | `motion_speed_ladder_runtime.py`、`motion_duration_study_runtime.py` 及相應 API/facade/tests | 共用 session primitive、group executor、capture、acceptance、archive、report；分階段撤除過時 cap-ladder 入口 | 不把舊 speed ladder 改名或合併成新的大 runtime；刪除前先確認 session 資料已另行處理並保有必要離線解讀能力 |
 
 ### 分層方向
@@ -65,25 +64,25 @@ SERVO42D / Pi GPIO / sensors
 - `src/gimbalctl/gimbal_can.py` 目前把 frame encode/decode 和 SLCAN request/response 放在一起；先抽離 protocol codec 與 transport/RX dispatch，再接 auto-return，不把 dispatcher 繼續加進該檔。
 - 新增獨立的 RX dispatcher、TX scheduler port、Encoder feedback sample/cache/estimator 元件；具體命名在 implementation design review 定案。
 - `motion_runtime` 消費 typed snapshot/event，不直接呼叫串列埠；目前唯一受支援的發布路徑由 legacy monolith 組裝 CAN owner。split core 可作 source-level 開發與測試，不得被文件或實作計畫描述為已部署或可透過正式 adapter 發布。
-- `tools/gimbal_control_api.py` 約 5,013 行，不能再累積新研究排程／frame parsing；保留 HTTP route/composition 邊界，必要時抽 route/use-case adapter。
+- `tools/gimbal_control_api.py` 在 `f36526f` source snapshot 為 6,453 行，不能再累積新研究排程／frame parsing；保留 HTTP route/composition 邊界，必要時抽 route/use-case adapter。更早的約 5,013 行是規劃盤點值，不是此快照的行數。
 - 測試分層：codec、transport parser、dispatcher、scheduler/fake clock、estimator、core contract；不要將所有新測試塞入 `test_gimbal_can.py`。
 
 ### 02 — `T_ref` 與 Phase 1
 
-- 單位球／姿態距離及 `T_ref` 換算在新的小型純數學 module；`src/gimbalctl/motion.py` 保持可單獨測試的 planner，不依賴 hardware/API。
+- 單位球／姿態距離及 `T_ref` 換算由純數學 domain modules 承擔；`src/gimbalctl/motion.py` 是 20 行相容 re-export shim，不是 planner 本體。保留它直到 production caller 遷移且相容契約另行審核。
 - 把 `motion_runtime.py` 目前混合的 profile/config、position state machine、feedback/settle、trace/metrics 拆成有 typed interface 的 collaborators；保留 facade 讓 callers 分階段遷移。
 - 把 `motion_duration_study_runtime.py` 拆為 session coordinator、rate qualification、group runner、capture、acceptance、archive、report 元件；runtime facade 留 lifecycle orchestration。
 - `motion_speed_ladder_runtime.py` 停止擴充；移除入口前確認歷史 session 處置、離線報表需要和 API tests，不將它搬家後原樣留存。
 
-### 03 — 操作面板
+### 03 — 操作面板程式模組化（UI/API 功能已完成；此拆分仍未完成）
 
-- 將 `web/gimbal_panel.html` 拆成頁面 shell、styles、API client、mode coordinator、速度控制、姿態控制、影像、研究狀態和 diagnostics 模組；以窄 event/store contract 溝通，不靠互相修改 DOM/global 狀態。
+- DONE/03 已完成面板功能改版及所需 API 的部署與 runtime readback；這項完成紀錄不代表本節要求的內部程式模組化也已完成。`web/gimbal_panel.html` 在 `f36526f` source snapshot 仍為 3,199 行單檔。後續才將它拆成頁面 shell、styles、API client、mode coordinator、速度控制、姿態控制、影像、研究狀態和 diagnostics 模組；以窄 event/store contract 溝通，不靠互相修改 DOM/global 狀態。
 - `tools/gimbal_panel.py` 限於靜態服務／routing；`tools/gimbal_tailnet_panel_deploy.py` 的 artifact allowlist、資產雜湊與 rollback 驗證同步涵蓋新資產。
 - 面板呼叫公開 use case；不在 HTML/JS 放研究 workflow 或控制安全判定。
 
 ### 04 — Phase 2/3
 
-- Phase 2 position stream 尚未實作。新增 typed 雙軸絕對位置 intent、latest-wins mailbox、input filter、source adapters、F5 sink；各層以 fake clock／fake CAN 獨立測試。現有單軸 `MotionIntent`／`IntentMailbox` 是 planner-domain 輸入（`ANGLE`／`CRUISE`／`TRACK`／`STOP`），不可算作此雙軸串流介面。
+- Phase 2 已有 typed 雙軸絕對位置 intent、latest-wins mailbox、input filter、stream coordinator 等 domain source/test primitives；目前缺 production consumer、F5 sink、source adapters 及完整串流控制用例。各層以 fake clock／fake CAN 獨立測試。現有單軸 `MotionIntent`／`IntentMailbox` 是 planner-domain 輸入（`ANGLE`／`CRUISE`／`TRACK`／`STOP`），不可算作此雙軸串流介面。
 - 新 use case 先經目前受支援的 legacy monolith 唯一 CAN owner 接入；split core/facade/RPC 現有 `T_ref` path 原始碼只構成 source contract。split owner 要等獨立 handoff、正式 release/rollback adapter 與運行驗證完成後，才可成為部署目標。
 - Vision、mobile、joystick 只實作 input adapter，使用共同 stream coordinator 管理 priority、TTL、handoff、stale-stop。
 - 即時 stream 與 Phase 1 archive 分開；研究 runner 不成為 runtime control bus。
@@ -94,16 +93,16 @@ SERVO42D / Pi GPIO / sensors
 
 ## Revision note
 
-2026-10-03：依目前 source 與 release policy 區分 legacy monolith 可發布的唯一 CAN owner，和已有部分 source contract、但尚不支援部署的 split core/facade/RPC；另明確記錄 Phase 2 position stream 尚未實作，且單軸 `MotionIntent` 不是該介面。
+2026-10-03：依目前 source 與 release policy 區分 legacy monolith 可發布的唯一 CAN owner，和已有部分 source contract、但尚不支援部署的 split core/facade/RPC；另明確記錄 Phase 2/3 尚無 production stream consumer/F5 sink，且單軸 `MotionIntent` 不是 position-stream interface。
 
 2026-10-03：新增 `motion_snapshot.py`，為既有普通 motion status dict 加上 V1 `TypedDict` 契約；runtime 原地建構、JSON 欄位和值不變，變更僅通過離線測試，尚未部署或實機驗證。
 
-## Current source snapshot (2026-10-04)
+## Historical source snapshot (`f36526f`, 2026-10-04)
 
-`wc -l` on the audited checkout reports `src/gimbalctl/motion_runtime.py` 1,568; `tools/gimbal_control_api.py` 6,386; `src/gimbalctl/motion_duration_study_runtime.py` 1,303; and `src/gimbalctl/motion_speed_ladder_runtime.py` 4,750 lines. The API still constructs, snapshots, closes, and serves the legacy duration-study and speed-ladder runtimes. These are active source paths, not merely historical files. The smaller line count of `motion_runtime.py` than the initial estimate does not mean its remaining responsibilities have been fully separated. Earlier approximate counts in the initial inventory are planning-time estimates, not current evidence.
+`wc -l` at this commit reports: `src/gimbalctl/motion.py` 20; `src/gimbalctl/gimbal_can.py` 1,256; `src/gimbalctl/motion_runtime.py` 1,668; `src/gimbalctl/motion_duration_study_runtime.py` 1,303; `src/gimbalctl/motion_speed_ladder_runtime.py` 4,750; `tools/gimbal_control_api.py` 6,453; and `web/gimbal_panel.html` 3,199 lines. These are dated source counts, not live-runtime facts or a health score. The API still constructs, snapshots, closes, and serves both legacy research runtimes. They are active source paths, not merely historical files.
 
-The Phase 1 study policy, coordinator, application, session evidence, and recorder have source/test slices, but no production `tools/` composition caller was found for `Phase1StudyApplication`; the API still wires the legacy duration-study and speed-ladder runners. Likewise, `position_stream_*` domain primitives have no production API/core consumer or F5 sink. Static modules and release-manifest entries are not proof of a live application caller or deployed operation.
+The Phase 1 study policy, coordinator, application, session evidence, and recorder have source/test slices, but no production `tools/` composition caller was found for `Phase1StudyApplication`; the API instead wires `Phase1CandidateService` for one single-axis, single-candidate A→B canary. That endpoint does not compose the full rate-qualification, repeat/multi-case, `T_ref` search, and study-archive workflow. The legacy duration-study and speed-ladder runners remain separately wired and exposed by the API. Likewise, `position_stream_*` domain primitives have tests but no production API/core consumer or F5 sink. Static modules and release-manifest entries are not proof of a live application caller or deployed operation.
 
 The split API/core and RPC surface remains deployment-unsupported according to the release contract; source-level classes and artifact registration do not change that boundary. The architecture test currently guards only (1) imports from `src/gimbalctl/` back into `tools`, `web`, or `deploy`, and (2) reviewed direct `CanOwnerRuntime` / `SlcanBus` construction sites, including selected local-import cases. It does not enforce production module responsibility/size, general dependency ownership, API/service decomposition, or removal of the legacy facade. Gate 5 therefore remains incomplete.
 
-These are repository-source findings as of 2026-10-04. They do not identify Lyra's running process/version or prove hardware behavior; obtain fresh runtime readback for those claims.
+These are repository-source findings at `f36526f`. DONE/03 records completion of the panel UI/API release and runtime readback; that work does not complete the panel module split described above. The source snapshot does not establish the current Lyra process/version or hardware behavior; obtain a fresh runtime readback for such claims.
