@@ -25,7 +25,7 @@ def test_failure_record_is_standalone_typed_and_content_addressed(tmp_path: Path
     evidence = _record(tmp_path)
     assert evidence.evidence_path is not None
     assert evidence.evidence_error is None
-    assert evidence.axes[0].failed_conditions == ("must_be_stopped",)
+    assert evidence.axes[0].failed_conditions == ("must_be_stopped", "auto_return_state_unknown")
     assert evidence.observation_finished_monotonic_ns >= evidence.observation_started_monotonic_ns
 
     path = Path(evidence.evidence_path)
@@ -54,4 +54,8 @@ def test_failure_record_refuses_overwrite_and_retains_original_bytes(tmp_path: P
 
 def test_bad_or_unknown_readbacks_are_reported_as_unknown(tmp_path: Path) -> None:
     evidence = _record(tmp_path, axes={"2": {"node_id": 2, "can_enabled": None, "speed_rpm": None}})
-    assert evidence.axes[0].failed_conditions == ("enable_state_unknown", "speed_state_unknown")
+    assert evidence.axes[0].failed_conditions == (
+        "enable_state_unknown",
+        "speed_state_unknown",
+        "auto_return_state_unknown",
+    )

@@ -207,16 +207,39 @@ class AutoReturnEncoderCaptureSession:
                 finished_ns=recheck_finished_ns,
                 finished_utc=recheck_finished_utc,
             )
-            if any(
-                axis not in metrics
-                or metrics[axis].auto_return_state != "disabled"
+            missing_metrics_axis = next((axis for axis in axis_to_node if axis not in metrics), None)
+            unknown_metrics_axis = next(
+                (
+                    axis for axis in axis_to_node
+                    if axis in metrics
+                    and (
+                        metrics[axis].auto_return_state is None
+                        or not isinstance(metrics[axis].auto_return_uncertain, bool)
+                    )
+                ),
+                None,
+            )
+            if missing_metrics_axis is not None:
+                reason_code = PreflightFailureCode.AUTO_RETURN_STATUS_UNAVAILABLE
+                reason = f"axis_{missing_metrics_axis}_auto_return_status_unavailable"
+            elif unknown_metrics_axis is not None:
+                reason_code = PreflightFailureCode.AUTO_RETURN_STATUS_UNKNOWN
+                reason = f"axis_{unknown_metrics_axis}_auto_return_status_unknown"
+            elif any(
+                metrics[axis].auto_return_state != "disabled"
                 or metrics[axis].auto_return_uncertain
                 or metrics[axis].auto_return_period_ms is not None
                 for axis in axis_to_node
             ):
+                reason_code = PreflightFailureCode.AUTO_RETURN_NOT_DISABLED
+                reason = "auto-return must be ACK-confirmed disabled on every axis before start"
+            else:
+                reason_code = None
+                reason = None
+            if reason is not None:
                 raise self._preflight_error(
-                    reason_code=PreflightFailureCode.AUTO_RETURN_NOT_DISABLED,
-                    reason="auto-return must be ACK-confirmed disabled on every axis before start",
+                    reason_code=reason_code,
+                    reason=reason,
                     preflight=preflight,
                     observation_started_ns=_observed_started_ns(preflight, observation_started_ns),
                     observation_started_at_utc=_observed_started_utc(preflight, observed_at_utc),
@@ -410,7 +433,7 @@ class AutoReturnEncoderCaptureSession:
             evidence = self._preflight_failure
         assert evidence is not None
         return AutoReturnPreflightError(
-            legacy_message=f"RuntimeError: {reason}",
+            legacy_message=reason,
             evidence=evidence,
         )
 
@@ -740,6 +763,18 @@ def _append_auto_return_recheck(
             "uncertain": metric.auto_return_uncertain,
             "period_ms": metric.auto_return_period_ms,
         }
+        missing_fields = []
+        if metric is not None and metric.auto_return_state is None:
+            missing_fields.append("state")
+        if metric is not None and not isinstance(metric.auto_return_uncertain, bool):
+            missing_fields.append("uncertain")
+        axis_error = error or (
+            f"axis {axis} missing from Encoder feedback metrics"
+            if metric is None
+            else "auto-return status fields unavailable: " + ", ".join(missing_fields)
+            if missing_fields
+            else None
+        )
         state["auto_return_recheck"] = value
         rows = state.get("readbacks")
         if not isinstance(rows, list):
@@ -753,5 +788,5 @@ def _append_auto_return_recheck(
             "started_monotonic_ns": started_ns,
             "finished_at_utc": finished_utc,
             "finished_monotonic_ns": finished_ns,
-            "error": error,
+            "error": axis_error,
         })

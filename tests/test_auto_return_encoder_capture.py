@@ -326,7 +326,7 @@ def test_preflight_failure_preserves_each_axis_condition_and_http_409_evidence(t
     status, response = post_response(State(), {"action": "start", "period_ms": 50})
 
     assert status.value == 409
-    assert response["message"] == "RuntimeError: axis_1_must_be_disabled_and_stopped"
+    assert response["message"] == "axis_1_must_be_disabled_and_stopped"
     assert response["error_code"] == "preflight_rejected"
     failure = response["preflight_failure"]
     assert failure["schema"] == "auto-return-capture-preflight-failure.v2"
@@ -342,7 +342,7 @@ def test_preflight_failure_preserves_each_axis_condition_and_http_409_evidence(t
             "auto_return_uncertain": None,
             "auto_return_period_ms": None,
             "readbacks": [],
-            "failed_conditions": ["must_be_stopped"],
+            "failed_conditions": ["must_be_stopped", "auto_return_state_unknown"],
         },
         {
             "axis": 2,
@@ -353,7 +353,7 @@ def test_preflight_failure_preserves_each_axis_condition_and_http_409_evidence(t
             "auto_return_uncertain": None,
             "auto_return_period_ms": None,
             "readbacks": [],
-            "failed_conditions": ["must_be_disabled"],
+            "failed_conditions": ["must_be_disabled", "auto_return_state_unknown"],
         },
     ]
     assert failure["observation_finished_monotonic_ns"] >= failure["observation_started_monotonic_ns"]
@@ -480,6 +480,50 @@ def test_post_callback_preflight_gates_also_write_typed_failure_evidence(
         recheck = next(row for row in axis_one["readbacks"] if row["field"] == "auto_return_status_recheck")
         assert recheck["value"]["state"] == "enabled"
         assert recheck["source"] == "owner.encoder_feedback.metrics.recheck"
+
+
+@pytest.mark.parametrize(
+    ("case", "expected_code", "expected_condition"),
+    [
+        ("missing_axis", "auto_return_status_axis_unavailable", "auto_return_status_unavailable"),
+        ("unknown_fields", "auto_return_status_unknown", "auto_return_state_unknown"),
+    ],
+)
+def test_missing_or_unknown_auto_return_metrics_are_explicitly_archived(
+    tmp_path, case: str, expected_code: str, expected_condition: str
+) -> None:
+    owner = _Owner()
+    valid = SimpleNamespace(
+        auto_return_state="disabled",
+        auto_return_uncertain=False,
+        auto_return_period_ms=None,
+    )
+    if case == "missing_axis":
+        axes = {1: valid}
+    else:
+        axes = {
+            1: SimpleNamespace(
+                auto_return_state=None,
+                auto_return_uncertain=None,
+                auto_return_period_ms=None,
+            ),
+            2: valid,
+        }
+    owner.encoder_feedback.metrics = lambda: SimpleNamespace(axes=axes)
+    service = _service(tmp_path, [owner])
+
+    with pytest.raises(RuntimeError):
+        service.start()
+
+    evidence = service.status().preflight_failure
+    assert evidence is not None
+    assert evidence["reason_code"] == expected_code
+    blocked_axis_id = 2 if case == "missing_axis" else 1
+    blocked_axis = next(axis for axis in evidence["axes"] if axis["axis"] == blocked_axis_id)
+    assert expected_condition in blocked_axis["failed_conditions"]
+    readback = next(row for row in blocked_axis["readbacks"] if row["field"] == "auto_return_status_recheck")
+    assert readback["source"] == "owner.encoder_feedback.metrics.recheck"
+    assert readback["error"] is not None
 
 
 def test_owner_replacement_forces_partial_and_does_not_configure_replacement(tmp_path) -> None:

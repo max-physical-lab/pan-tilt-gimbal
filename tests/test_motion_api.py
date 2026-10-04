@@ -161,6 +161,48 @@ def test_auto_return_preflight_preserves_partial_axis_reads_after_can_error() ->
 
 
 @pytest.mark.parametrize(
+    ("metrics", "expected_code", "blocked_axis"),
+    [
+        (
+            {1: SimpleNamespace(auto_return_state="disabled", auto_return_uncertain=False, auto_return_period_ms=None)},
+            "auto_return_status_axis_unavailable",
+            "2",
+        ),
+        (
+            {
+                1: SimpleNamespace(auto_return_state=None, auto_return_uncertain=None, auto_return_period_ms=None),
+                2: SimpleNamespace(auto_return_state="disabled", auto_return_uncertain=False, auto_return_period_ms=None),
+            },
+            "auto_return_status_unknown",
+            "1",
+        ),
+    ],
+)
+def test_auto_return_preflight_marks_missing_or_unknown_metrics(
+    metrics, expected_code: str, blocked_axis: str
+) -> None:
+    class FakeBus:
+        def read_enable(self, node_id: int, *, timeout: float) -> bool:
+            return False
+
+        def read_speed(self, node_id: int, *, timeout: float, collect_window: float):
+            return SimpleNamespace(rpm=0)
+
+    api = _preflight_api_with_fake_owner(FakeBus())
+    api._can_owner.encoder_feedback.metrics = lambda: SimpleNamespace(axes=metrics)
+
+    result = api._stationary_encoder_capture_preflight()
+
+    assert result["ready"] is False
+    assert result["reason_code"] == expected_code
+    row = result["axes"][blocked_axis]["readbacks"][-1]
+    assert row["field"] == "auto_return_status"
+    assert row["source"] == "owner.encoder_feedback.metrics"
+    assert row["error"] is not None
+    assert row["value"]["state"] is None
+
+
+@pytest.mark.parametrize(
     ("gate", "expected"),
     [
         ("power", "motor_power_gpio17_is_off"),

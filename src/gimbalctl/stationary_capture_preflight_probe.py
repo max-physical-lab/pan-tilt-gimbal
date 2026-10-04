@@ -102,13 +102,27 @@ def collect_stationary_preflight_probe(
     metrics_finished_ns = time.monotonic_ns()
     metrics_finished_utc = datetime.now(timezone.utc).isoformat()
     auto_return: dict[str, Any] = {}
+    missing_metrics_axis: int | None = None
+    unknown_metrics_axis: int | None = None
     for axis in axis_to_node:
         metric = metrics.get(axis)
+        missing_axis = metric is None
         value = {
             "state": None if metric is None else metric.auto_return_state,
             "uncertain": None if metric is None else metric.auto_return_uncertain,
             "period_ms": None if metric is None else metric.auto_return_period_ms,
         }
+        readback_error = metrics_error
+        if readback_error is None and missing_axis:
+            readback_error = f"axis {axis} missing from Encoder feedback metrics"
+            missing_metrics_axis = axis if missing_metrics_axis is None else missing_metrics_axis
+        elif readback_error is None and (value["state"] is None or not isinstance(value["uncertain"], bool)):
+            missing_fields = [
+                field for field in ("state", "uncertain")
+                if value[field] is None or (field == "uncertain" and not isinstance(value[field], bool))
+            ]
+            readback_error = "auto-return status fields unavailable: " + ", ".join(missing_fields)
+            unknown_metrics_axis = axis if unknown_metrics_axis is None else unknown_metrics_axis
         auto_return[str(axis)] = value["state"]
         axis_state[str(axis)]["auto_return"] = value
         axis_state[str(axis)]["readbacks"].append({
@@ -119,7 +133,7 @@ def collect_stationary_preflight_probe(
             "started_monotonic_ns": metrics_started_ns,
             "finished_at_utc": metrics_finished_utc,
             "finished_monotonic_ns": metrics_finished_ns,
-            "error": metrics_error,
+            "error": readback_error,
         })
 
     if failed_axis_read is not None:
@@ -142,6 +156,20 @@ def collect_stationary_preflight_probe(
             auto_return,
             "auto_return_status_read_failed",
             "auto_return_status_read_failed",
+        )
+    if missing_metrics_axis is not None:
+        return StationaryPreflightProbe(
+            axis_state,
+            auto_return,
+            f"axis_{missing_metrics_axis}_auto_return_status_unavailable",
+            "auto_return_status_axis_unavailable",
+        )
+    if unknown_metrics_axis is not None:
+        return StationaryPreflightProbe(
+            axis_state,
+            auto_return,
+            f"axis_{unknown_metrics_axis}_auto_return_status_unknown",
+            "auto_return_status_unknown",
         )
     if any(
         status["state"] != "disabled"

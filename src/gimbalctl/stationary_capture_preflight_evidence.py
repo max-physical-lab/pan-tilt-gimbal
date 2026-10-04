@@ -34,6 +34,8 @@ class PreflightFailureCode(StrEnum):
     AXIS_READBACK_FAILED = "axis_status_read_failed"
     AXIS_NOT_SAFE = "axis_must_be_disabled_and_stopped"
     AUTO_RETURN_STATUS_FAILED = "auto_return_status_read_failed"
+    AUTO_RETURN_STATUS_UNAVAILABLE = "auto_return_status_axis_unavailable"
+    AUTO_RETURN_STATUS_UNKNOWN = "auto_return_status_unknown"
     AUTO_RETURN_NOT_DISABLED = "auto_return_not_confirmed_disabled"
 
 
@@ -228,6 +230,14 @@ def _typed_axes(raw_axes: Mapping[str, Any]) -> tuple[PreflightAxisReadback, ...
         auto_state = auto_return.get("state")
         auto_uncertain = auto_return.get("uncertain")
         auto_period = auto_return.get("period_ms")
+        if auto_state is None or not isinstance(auto_uncertain, bool):
+            failed_conditions.append("auto_return_state_unknown")
+        if any(
+            readback.error is not None and readback.field.startswith("auto_return")
+            and "missing from" in readback.error
+            for readback in readbacks
+        ):
+            failed_conditions.append("auto_return_status_unavailable")
         if auto_state is not None and auto_state != "disabled":
             failed_conditions.append("auto_return_not_disabled")
         if auto_uncertain is True:
