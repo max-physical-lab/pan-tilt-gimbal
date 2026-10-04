@@ -20,9 +20,9 @@
 
 ### 1. `motion.py`：相容匯出 shim，planner 已拆至 domain modules
 
-`motion.py` 目前只有 20 行，是純相容匯出層，不含 planner 演算法。型別在 `motion_types.py`；曲線、單軸與雙軸 planner 分別在 `motion_profiles.py`、`axis_planner.py`、`coordinated_planner.py`。它仍被多個 production modules 用作舊 import path，故目前應視為待漸進遷移的 API 相容 shim，而非重構演算法本體。
+`motion.py` 目前只有 20 行，是純相容匯出層，不含 planner 演算法。型別在 `motion_types.py`；曲線、單軸與雙軸 planner 分別在 `motion_profiles.py`、`axis_planner.py`、`coordinated_planner.py`。Production callers 已遷移；此檔仍保留作為 public/legacy import compatibility shim，而非重構演算法本體。
 
-目前直接 production imports 僅有 `motion_runtime.py` 和 `motion_duration_study_runtime.py`；測試仍從相容匯出匯入的有 `test_motion_api.py`、`test_axis_position_state.py`、`test_coordinated_retarget.py`。`operator_motion_path.py`、`axis_position_state.py`、`coordinated_retarget.py`、`coordinated_path_planning.py` 和 `position_controller.py` 已不再直接使用 shim。`pointing_geometry.py` 依 planner 的正規化曲線取樣計算球面路徑長度。遷移需保住公開型別、normalized sampling 和 knot 邊界語意；完成 production caller 遷移與相容性驗證前，不移除 shim。
+Gate 1 已完成 production caller 遷移：`motion_runtime.py` 和 `motion_duration_study_runtime.py` 直接匯入各自的 planner owner modules，production code 不再匯入 shim。測試仍從相容匯出匯入的有 `test_motion_api.py`、`test_axis_position_state.py`、`test_coordinated_retarget.py`。`operator_motion_path.py`、`axis_position_state.py`、`coordinated_retarget.py`、`coordinated_path_planning.py` 和 `position_controller.py` 也不使用 shim。`pointing_geometry.py` 依 planner 的正規化曲線取樣計算球面路徑長度。`motion.py` 繼續保留為相容匯出；本 Gate 不要求刪除它。
 
 建議維持目前按責任拆分的 domain modules，逐批將 caller 改為直接匯入正確模組；不要把每個 dataclass 各自拆檔，也不要再把算法合回 shim。
 
@@ -157,10 +157,12 @@ Append-only study storage / manifest / offline report
 
 ### Gate 1：完成純規劃的 caller 遷移，保留相容匯出
 
-1. 型別、曲線基元、單軸 planner、雙軸 planner 已分別位於 `motion_types.py`、`motion_profiles.py`、`axis_planner.py`、`coordinated_planner.py`；本 Gate 的剩餘工作是把仍匯入 `motion.py` 的 production callers 漸進改到責任模組。
-2. 暫留 `motion.py` 舊 import path 相容匯出；production callers 遷移並驗證相容性後，才另行決定是否移除 shim。
+1. 型別、曲線基元、單軸 planner、雙軸 planner 已分別位於 `motion_types.py`、`motion_profiles.py`、`axis_planner.py`、`coordinated_planner.py`；production callers 已改用責任模組。
+2. 保留 `motion.py` 舊 import path 相容匯出；production caller 遷移與相容性驗證已完成，是否移除 shim 是獨立決策，不屬於 Gate 1 完成條件。
 3. `pointing_geometry.py` 使用 planner normalized sample 的精確導數與 knot boundaries；不要改成對 waypoint 直線距離近似實際曲線。
 4. 將 `T_ref` 幾何／尺度輸入輸出做成無硬體副作用的純 domain API。
+
+**Gate 1 acceptance — complete at main `7e44f4a`.** Both remaining production imports (`motion_runtime.py`, `motion_duration_study_runtime.py`) were migrated to the planner owner modules; production code has no import through the compatibility shim. The `motion.py` re-export remains available for compatibility, and legacy-path tests remain. Full `uv run pytest -q` passed (1,536 tests); Ruff and `git diff --check` passed. The `gimbal-control-runtime` release from source commit `7e44f4add4432c566a5dc417ce8e2ad653d30b33` passed verification, with matching artifact hashes and a fresh status readback at `2026-10-04T21:44:23Z` (release ID `63bbf4bdad4468e773d3130f7b8b1dba560c338941aa235809b020a3491e42ed`). Lyra reported API healthy/active, panel active/restored, GPIO17 physically LOW, both axes offline, experiment idle, no speed leases and no CAN/motor commands. No motor or Encoder experiment was performed. Evidence files are `/tmp/gimbal-gate1-release-receipt.json`, `/tmp/gimbal-gate1-verify.json` and `/tmp/gimbal-gate1-preflight.json`. Gate 2–5 and the overall TODO/06 plan remain open; nothing is moved to DONE.
 
 ### Gate 2：拆位置 runtime，重接一個控制協調器
 
@@ -332,7 +334,7 @@ main 已整合一個架構守門切片：`tests/test_architecture_boundaries.py`
 ## 已替計畫作的技術決定
 
 - 用行數提示責任可能混雜，不訂全域硬上限；優先考慮 200–300 行可獨立理解的模組，同時依責任內聚、state ownership 和跨層依賴決定真正邊界。
-- 保留 `motion.py` 相容匯出直到 production caller 遷移完成；純規劃算法已分置 domain modules，理由是仍有多個 caller 透過舊路徑匯入，需保護相容契約。
+- 純規劃算法已分置 domain modules，production callers 也已遷移；保留 `motion.py` 相容匯出供 public/legacy import 與相容測試使用，是否移除另行審核。
 - 不移植 speed-ladder 的整套程式；理由是它解的是舊 cap 階梯問題，且正式 split surface 未暴露此功能。
 - duration-study 的候選絕對時間策略退役，重新以 `T_ref` 定義 Phase 1；理由是舊 API 直接暴露的時間語意不等於使用者選定的正規化路徑尺度。
 - CAN owner 保持唯一且仍由目前支援發布的 legacy monolith 擁有；面板／研究 runner 不新增 CAN 存取。理由是 split core 雖有 source，release 文件仍不允許透過正式 adapter 部署或切換 owner。
@@ -519,9 +521,9 @@ Line count is review evidence, not a gate. The very large API and legacy runners
 
 The readback proves the named release, process identity, artifact match and reported idle/safety state at that time. `CAN/motor commands=false` means no such command was active in that readback; it is not movement or encoder evidence. No Phase 1 motion, update-rate qualification, bounded search, repeatability result or physical stop-quality acceptance had been recorded by this status update. Gate 4 and the overall TODO remained open, and nothing here was moved to DONE.
 
-## Latest source and Lyra readback (`c26fd35`, 2026-10-05)
+## Historical source and Lyra readback (`c26fd35`, 2026-10-05)
 
-This section supersedes the d252fbb current snapshot above. The source counts below were recalculated from `c26fd35` with `wc -l`; the deployment fields are from the fresh Lyra verify/status readback supplied for this update. Exact UTC readback time was not included.
+This section superseded the d252fbb current snapshot at the time it was recorded. The source counts below were recalculated from `c26fd35` with `wc -l`; deployment fields are from that fresh Lyra verify/status readback. A later `7e44f4a` release and Gate 1 acceptance are recorded at the end of this document.
 
 The supported monolithic control runtime is deployed from source/API commit `c26fd35`, release ID `29e78ebd669cc2b70c175935dad2e6ceeabdf61106068e4c4598c966f044db17`. Fresh verify/status reports 87/87 artifacts matching, health `ok`, API active, panel active/restored, GPIO17 `LOW`, experiment idle and no CAN/motor commands. No capture/preflight failure was triggered, no polling/auto-return rate capture occurred, and no motor movement occurred. The readback establishes deployment and reported runtime state, not motion or Encoder qualification.
 
@@ -561,4 +563,10 @@ LOC is a responsibility-review signal, not a pass/fail threshold. A 200–300 LO
 | 4 — study workflow and legacy runner retirement | Optional `rate_qualification_only` (default for old requests) and `rate_and_t_ref_search` share one reservation, pinned owner binding, study session and archive; both are deployed. The v2 auto-return preflight refusal record is also in this release. | Exercise the preflight evidence path, complete operator clearance/canary and actual Phase 1 qualification/search, then map old archive consumers before retiring hardware runners. Overall Phase 1 acceptance remains open. |
 | 5 — boundary and god-file guard | Import direction and reviewed CAN constructor locations are tested. | Add responsibility/caller ownership checks around stable boundaries; migrate the legacy facade only after all callers and supported release paths move. |
 
-The latest readback contains no hardware capture or movement result. Gate 4 and the overall TODO remain open; this status sync does not move any plan to DONE.
+That readback contained no hardware capture or movement result. Gate 4 and the overall TODO remained open; that status sync did not move any plan to DONE.
+
+## Latest source, Gate 1 acceptance and Lyra readback (`7e44f4a`)
+
+The production callers in `motion_runtime.py` and `motion_duration_study_runtime.py` now import from their owning planner modules; production code no longer imports through `motion.py`. The 20-line `motion.py` compatibility re-export remains, and legacy-import tests remain in place. Full `uv run pytest -q` passed (1,536 tests); Ruff and `git diff --check` passed. TODO/06 Gate 1 is complete for planner caller ownership, compatibility and release verification. Gates 2–5 and TODO/06 as a whole remain open.
+
+The `gimbal-control-runtime` release from main source commit `7e44f4add4432c566a5dc417ce8e2ad653d30b33` has release ID `63bbf4bdad4468e773d3130f7b8b1dba560c338941aa235809b020a3491e42ed`. Release verification passed with 87/87 artifact hashes matching. The Lyra status readback at `2026-10-04T21:44:23Z` confirmed source/resolved-source consistency, healthy/active API and active/restored panel. GPIO17 physical readback was LOW; both axes were offline, the experiment idle, no speed leases active, and no CAN/motor commands active. No motor or Encoder experiment was performed. Evidence receipts on this host: `/tmp/gimbal-gate1-release-receipt.json`, `/tmp/gimbal-gate1-verify.json`, and `/tmp/gimbal-gate1-preflight.json`. This runtime readback is not movement, Encoder-quality, or Phase 1 acceptance evidence; no plan was moved to DONE.

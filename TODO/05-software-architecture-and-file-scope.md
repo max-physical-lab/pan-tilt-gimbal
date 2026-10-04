@@ -2,7 +2,7 @@
 
 ## Phase 1 study source and release status
 
-Phase 1 service 有兩種明確 stage：舊 request 省略 `stage` 時維持 `rate_qualification_only`；`rate_and_t_ref_search` 使用相同 reservation、pinned CAN owner、application、session、取消／收尾生命週期與 archive。Combined stage 已併入 main 並包含在目前 `c26fd35` control-runtime release。Lyra fresh readback 與仍未完成的硬體／研究 gates 見文末最新快照；這不代表已做運動測試，也不會退役舊研究 runner 或完成整體 Phase 1 計畫。
+Phase 1 service 有兩種明確 stage：舊 request 省略 `stage` 時維持 `rate_qualification_only`；`rate_and_t_ref_search` 使用相同 reservation、pinned CAN owner、application、session、取消／收尾生命週期與 archive。Combined stage 已併入 main。最新 control-runtime release source 為 `7e44f4a`；Gate 1 的兩個 production caller 已遷移至 planner owner modules，`motion.py` 相容 shim 保留。Lyra release/readback 與仍未完成的硬體／研究 gates 見文末最新快照；部署不代表已做運動測試，也不會退役舊研究 runner 或完成整體 Phase 1 計畫。
 
 ## 目的
 
@@ -22,7 +22,7 @@ Phase 1 service 有兩種明確 stage：舊 request 省略 `stage` 時維持 `ra
 | 計畫 | 現有主要入口 | 預期的責任拆分 | 不應塞入的責任 |
 |---|---|---|---|
 | Encoder polling／auto-return | `src/gimbalctl/gimbal_can.py`（`f36526f` 快照 1,256 行）、`tools/gimbal_control_api.py` 控制迴圈（6,453 行）、`tools/gimbal_control_core.py`、`src/gimbalctl/motion_runtime.py` | protocol codec、serial/CAN transport、RX dispatcher、TX scheduler、Encoder latest-sample cache／velocity estimator 分層；目前受支援的發布組裝仍由 legacy monolith 建立唯一 CAN owner | API handler 不收 CAN frame；motion planner 不輪詢 serial；不可產生第二個 CAN owner；split core source 尚不代表可發布的 owner |
-| `T_ref`／Phase 1 | `src/gimbalctl/motion.py`（20 行相容 re-export shim）、planner domain modules、`motion_runtime.py`、舊研究 runtime 與 Phase 1 candidate API | 球面幾何和時間尺度為純數學元件；運動狀態機與研究協調器分離；sample capture、acceptance、archive、report 分開 | planner 不管理 session、HTTP 或 JSONL；study runner 不實作 CAN／位置控制迴圈；單次 candidate endpoint 不等於完整研究 session |
+| `T_ref`／Phase 1 | `src/gimbalctl/motion.py`（20 行相容 re-export shim；production callers 已遷移）、planner domain modules、`motion_runtime.py`、舊研究 runtime 與 Phase 1 candidate API | 球面幾何和時間尺度為純數學元件；運動狀態機與研究協調器分離；sample capture、acceptance、archive、report 分開 | planner 不管理 session、HTTP 或 JSONL；study runner 不實作 CAN／位置控制迴圈；單次 candidate endpoint 不等於完整研究 session |
 | 面板 | `web/gimbal_panel.html`（`f36526f` 快照 3,199 行）、`web/gimbal_pose_controls.mjs`、`web/gimbal_control_interlocks.mjs`、`web/gimbal_stop_requests.mjs`、`tools/gimbal_panel.py`、`tools/gimbal_tailnet_panel_deploy.py`、panel docs/tests | 已從 HTML entrypoint 抽出姿態控制、控制互鎖及停止請求佇列；後續再分 shell/layout、CSS、API client、速度控制、影像、研究狀態與 diagnostics，並釐清跨模組 state/event/DOM ownership | UI/API 功能和部署讀回已由 DONE/03 完成；模組化已部分完成但整體拆分仍未完成。JavaScript 不另造控制器；部署 adapter 不重啟 CAN owner；頁面不把後端實驗流程搬到瀏覽器 |
 | Phase 2/3 | `src/gimbalctl/position_stream_*` domain primitives、legacy API composition、面板 | 已有 typed intent、latest-wins mailbox、input filter、stream coordinator 的 source/test slices；仍需 production use case、F5 sink、source adapters，讓視覺／手機／搖桿共用來源中立契約 | 目前沒有 production API/core consumer、F5 sink 或 vision/mobile/joystick adapter。現有單軸 `MotionIntent` 不是 position stream；各來源不得直連 CAN、新增 owner 或重寫安全檢查；split core/facade/RPC 雖有 `T_ref` path source contract，目前仍不支援部署 |
 | 舊研究流程收斂 | `motion_speed_ladder_runtime.py`、`motion_duration_study_runtime.py` 及相應 API/facade/tests | 共用 session primitive、group executor、capture、acceptance、archive、report；分階段撤除過時 cap-ladder 入口 | 不把舊 speed ladder 改名或合併成新的大 runtime；刪除前先確認 session 資料已另行處理並保有必要離線解讀能力 |
@@ -73,7 +73,7 @@ SERVO42D / Pi GPIO / sensors
 
 ### 02 — `T_ref` 與 Phase 1
 
-- 單位球／姿態距離及 `T_ref` 換算由純數學 domain modules 承擔；`src/gimbalctl/motion.py` 是 20 行相容 re-export shim，不是 planner 本體。保留它直到 production caller 遷移且相容契約另行審核。
+- 單位球／姿態距離及 `T_ref` 換算由純數學 domain modules 承擔；`src/gimbalctl/motion.py` 是 20 行相容 re-export shim，不是 planner 本體。Production callers 已遷移；保留 shim 供 public/legacy import 與相容測試使用，移除與否另行審核。
 - 把 `motion_runtime.py` 目前混合的 profile/config、position state machine、feedback/settle、trace/metrics 拆成有 typed interface 的 collaborators；保留 facade 讓 callers 分階段遷移。
 - 把 `motion_duration_study_runtime.py` 拆為 session coordinator、rate qualification、group runner、capture、acceptance、archive、report 元件；runtime facade 留 lifecycle orchestration。
 - `motion_speed_ladder_runtime.py` 停止擴充；移除入口前確認歷史 session 處置、離線報表需要和 API tests，不將它搬家後原樣留存。
@@ -193,11 +193,11 @@ Counts are diagnostics, not caps. Review for cohesive ownership and independent 
 
 The fresh readback establishes deployed artifact identity and the listed idle/safety state only. It does not establish Encoder qualification, movement quality, or Phase 1 completion. Neither this snapshot nor the release moves this plan to DONE.
 
-## Latest source, release and gate snapshot (`c26fd35`, 2026-10-05)
+## Historical source, release and gate snapshot (`c26fd35`, 2026-10-05)
 
-This section supersedes the d252fbb snapshot above as the latest status. The source counts below were recalculated at `c26fd35` with `wc -l`; deployment facts are from the fresh Lyra verify/status readback supplied for this update. The exact UTC readback time was not supplied, so this evidence is identified by commit/release rather than an invented timestamp.
+This section superseded the d252fbb snapshot at the time it was recorded. The source counts below were recalculated at `c26fd35` with `wc -l`; deployment facts are from that fresh Lyra verify/status readback. The newer `7e44f4a` source, release and Gate 1 acceptance are recorded below.
 
-The supported monolithic control runtime is deployed from source/API commit `c26fd35`, release ID `29e78ebd669cc2b70c175935dad2e6ceeabdf61106068e4c4598c966f044db17`. Fresh verify/status reports 87/87 artifacts matching, health `ok`, API active, panel active/restored, GPIO17 `LOW`, experiment idle, and no CAN/motor commands. The Phase 1 combined stage remains deployed. The same release includes auto-return preflight failure evidence v2; no capture/preflight failure was triggered, no polling/auto-return rate capture was conducted, and no motor movement occurred. This readback does not establish physical clearance, encoder qualification, or Phase 1 motion acceptance.
+The supported monolithic control runtime was deployed from source/API commit `c26fd35`, release ID `29e78ebd669cc2b70c175935dad2e6ceeabdf61106068e4c4598c966f044db17`. Fresh verify/status reported 87/87 artifacts matching, health `ok`, API active, panel active/restored, GPIO17 `LOW`, experiment idle, and no CAN/motor commands. The Phase 1 combined stage remained deployed. The same release included auto-return preflight failure evidence v2; no capture/preflight failure was triggered, no polling/auto-return rate capture was conducted, and no motor movement occurred. This historical readback does not establish physical clearance, encoder qualification, or Phase 1 motion acceptance. The newer `7e44f4a` release and Gate 1 result are recorded below.
 
 ### Source counts at `c26fd35`
 
@@ -233,6 +233,12 @@ Counts are diagnostics, not caps. Review for cohesive ownership and independent 
 | Encoder polling/auto-return rate | Historical stationary captures exist in the ledger in TODO/01. | This release had no polling or auto-return rate capture and no moving F5/RX coexistence trial; historical rates are not current-release qualification. |
 | Legacy research runners | Duration and speed-ladder runtimes and their monolithic routes remain. Read/report consumers still need an explicit migration map. | Retire hardware execution only after mapping callers and archive readers; preserve required offline readers. |
 | Phase 2/3 position stream | `position_stream_*` remains domain/test primitives without a production consumer or filtered-setpoint F5 sink. No Phase 3 source adapters are wired. | Build and test an owner-bound production sink with safety, expiry and handoff semantics; then add vision, phone and joystick adapters against that contract. |
-| Architecture / API ownership | The architecture guard checks dependency direction and reviewed CAN constructor sites. The monolithic API remains the supported CAN owner and release target. | Gates 1–3 and 5 remain partial: migrate old imports, narrow tick/readback contracts, continue cohesive service/facade extraction, and add behavior-oriented ownership guards. Do not switch to unsupported split API/core/RPC deployment. |
+| Architecture / API ownership | The architecture guard checks dependency direction and reviewed CAN constructor sites. The monolithic API remains the supported CAN owner and release target. | At this snapshot Gate 1 was partial; later acceptance is recorded below. Gates 2–3 and 5 remain partial: narrow tick/readback contracts, continue cohesive service/facade extraction, and add behavior-oriented ownership guards. Do not switch to unsupported split API/core/RPC deployment. |
 
 The readback establishes deployed artifact identity and the listed idle/runtime state only. It does not establish physical clearance, Encoder qualification, movement quality, or Phase 1 completion. TODO/01 and the overall roadmap remain open; nothing here is moved to DONE.
+
+## Latest Gate 1 source and release readback (`7e44f4a`, 2026-10-04)
+
+The production imports in `motion_runtime.py` and `motion_duration_study_runtime.py` now use their owning planner modules. Production code no longer imports through `motion.py`; the compatibility shim remains for public/legacy imports and tests. Full `uv run pytest -q` passed (1,536 tests); Ruff and `git diff --check` passed. TODO/06 Gate 1's source/import-compatibility acceptance is complete, while this architecture plan and TODO/06 remain open.
+
+Lyra's `gimbal-control-runtime` release ID is `63bbf4bdad4468e773d3130f7b8b1dba560c338941aa235809b020a3491e42ed`. The verifier passed for source commit `7e44f4add4432c566a5dc417ce8e2ad653d30b33`. The status readback at `2026-10-04T21:44:23Z` confirmed source identity, 87/87 matching artifact hashes, healthy/active API and active/restored panel. GPIO17 physical readback was LOW, both axes were offline, experiment idle, speed leases absent, and no CAN/motor commands were active. No motor or Encoder experiment was performed. Evidence: `/tmp/gimbal-gate1-release-receipt.json`, `/tmp/gimbal-gate1-verify.json`, `/tmp/gimbal-gate1-preflight.json`. TODO/06 Gates 2–5 and physical Phase 1 qualification remain open; this architecture plan is not moved to DONE.

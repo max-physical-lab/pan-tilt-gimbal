@@ -19,13 +19,15 @@ Phase 0 的角速度模式要保留為獨立模式。Phase 1 的姿態模式是�
 
 **歷史 Lyra 狀態（2026-10-05；main `d252fbb`）：**control runtime 當時部署 release `3d5dff4b…`，讀回 API commit `d252fbb`、86/86 artifacts match、health `ok`、GPIO17 `LOW`、CAN/motor commands `false`。combined rate→`T_ref` stage 已部署，但尚無實機移動、rate qualification 或 `T_ref` 搜尋結果。此快照保留為歷史，不代表最新狀態。
 
-**最新 Lyra readback（2026-10-05；runtime source `c26fd35`）：**control runtime release ID `29e78ebd669cc2b70c175935dad2e6ceeabdf61106068e4c4598c966f044db17`；fresh verify/status 回報 87/87 artifacts match、health `ok`、API active、panel active/restored、GPIO17 `LOW`、experiment idle、no CAN/motor commands。此讀回的 UTC 時刻未隨交接資料提供。TODO/01 的 typed standalone auto-return preflight-failure evidence v2 已包含在此部署；本次沒有觸發 capture 或 preflight failure，沒有做 polling／auto-return 速率 capture，也沒有馬達移動。此為發布和當次 runtime 狀態證據，不是 Encoder rate qualification、運動或 Phase 1 通過證據；TODO/01 與 Phase 1 仍未完成。
+**歷史 Lyra readback（2026-10-05；runtime source `c26fd35`）：**control runtime release ID `29e78ebd669cc2b70c175935dad2e6ceeabdf61106068e4c4598c966f044db17`；fresh verify/status 回報 87/87 artifacts match、health `ok`、API active、panel active/restored、GPIO17 `LOW`、experiment idle、no CAN/motor commands。此讀回的 UTC 時刻未隨交接資料提供。TODO/01 的 typed standalone auto-return preflight-failure evidence v2 已包含在此部署；本次沒有觸發 capture 或 preflight failure，沒有做 polling／auto-return 速率 capture，也沒有馬達移動。此為發布和當次 runtime 狀態證據，不是 Encoder rate qualification、運動或 Phase 1 通過證據；TODO/01 與 Phase 1 仍未完成。
+
+**最新 Lyra readback（2026-10-04T21:44:23Z；runtime source `7e44f4a`）：**control runtime release ID `63bbf4bdad4468e773d3130f7b8b1dba560c338941aa235809b020a3491e42ed`；verifier 通過，source/resolved source 一致，87/87 artifacts hash 相符，API healthy/active、panel active/restored。GPIO17 實體 readback 為 LOW，兩軸 offline，experiment idle、沒有 speed leases 或 CAN/motor commands。此 release 完成 Gate 1 的 production import migration 與部署讀回；因馬達電源關閉且軸 offline，沒有執行任何馬達／Encoder 實驗。TODO/01、Phase 1 實機研究及 TODO/06 Gate 2–5 仍開啟，整體計畫沒有移入 DONE。證據：`/tmp/gimbal-gate1-release-receipt.json`、`/tmp/gimbal-gate1-verify.json`、`/tmp/gimbal-gate1-preflight.json`。
 
 ## 工作順序與依賴
 
 0. **已完成：清理 worktree 與分支**：[完成紀錄](DONE/00-worktree-and-branch-cleanup.md)。清理範圍、處置及限制記錄在已完成計畫中。
 0a. **先定模組邊界並拆解已知 god files**：[05 — 軟體架構與檔案責任](05-software-architecture-and-file-scope.md)。先盤點依賴及測試，再逐個抽離此次工作會碰到的職責；不在大 runtime 裡繼續加功能，也不做無關的全 repo 大重寫。
-0b. **五個運動控制大型模組深度盤點與重構順序**：[06 — 五模組重構深度盤點](06-five-module-refactor-deep-dive.md)。追清實際 callers、monolith 與 split API/RPC 的落差、測試及 release artifact，依賴順序拆分並退役過時研究政策。
+0b. **五個運動控制大型模組深度盤點與重構順序**：[06 — 五模組重構深度盤點](06-five-module-refactor-deep-dive.md)。Gate 1 的 production planner imports 已遷移、測試與 release readback 通過；Gate 2–5 仍待依賴順序拆分與驗收，整份計畫仍開啟。
 1. **已完成：固定研究資料範圍並重置歷史 session**：[清理紀錄](DONE/01-research-data-reset.md)。只刪除 `experiments/research/<session-id>/` 的 39 個已終止 session；程式、方法、工具、設定、部署收據與根目錄進度檔均保留。
 2. **Encoder/CAN 收發基礎設施**：保留單一 CAN owner，建立獨立接收與位置發送排程；先驗證 polling，再驗證 SERVO42D auto-return。typed、可獨立保存的 auto-return preflight failure evidence v2 已部署，但尚未觸發驗證；polling／auto-return rate capture、動態 TX/RX 共存仍待實測。先做到資料新鮮、收發可觀測和不互相阻塞，才用高刷新率數據判斷控制品質。TODO/01 仍開啟。
 3. **`T_ref` 路徑尺度**：固定同一規劃曲線，以單位球 `π` 弧度路徑時間作為速度尺度；先比較 100／200／500 Hz，再固定可用更新率逐步縮小 `T_ref`。不做速度 cap 階梯或 960°/s 達標要求；現有安全與可行性邊界不變。
