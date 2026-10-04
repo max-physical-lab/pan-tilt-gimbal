@@ -100,11 +100,13 @@ class RateTrialCompleted:
 @dataclass(frozen=True, slots=True)
 class RateTrialCancelled:
     reason: str
+    successful_writes_per_segment: tuple[int, ...] | None = None
 
 
 @dataclass(frozen=True, slots=True)
 class RateTrialFailed:
     reason: str
+    successful_writes_per_segment: tuple[int, ...] | None = None
 
 
 RateTrialPortResult: TypeAlias = RateTrialCompleted | RateTrialCancelled | RateTrialFailed
@@ -134,11 +136,13 @@ class MotionCandidateCompleted:
 @dataclass(frozen=True, slots=True)
 class MotionCandidateCancelled:
     reason: str
+    successful_writes_per_segment: tuple[int, ...] | None = None
 
 
 @dataclass(frozen=True, slots=True)
 class MotionCandidateFailed:
     reason: str
+    successful_writes_per_segment: tuple[int, ...] | None = None
 
 
 MotionCandidatePortResult: TypeAlias = MotionCandidateCompleted | MotionCandidateCancelled | MotionCandidateFailed

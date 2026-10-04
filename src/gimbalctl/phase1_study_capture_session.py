@@ -218,7 +218,19 @@ class Phase1StudyCaptureSession:
 
     def _append_event(self, name: str, data: dict[str, object]) -> None:
         try:
-            self.archive.append_event(name, monotonic_ns=time.monotonic_ns(), data=data)
+            schemas = {
+                "encoder_capture_started": "phase1.encoder_capture_started.v1",
+                "encoder_capture_start_failed": "phase1.encoder_capture_start_failed.v1",
+                "encoder_capture_incomplete": "phase1.encoder_capture_incomplete.v1",
+            }
+            schema = schemas.get(name)
+            if schema is None:
+                raise ValueError(f"unsupported capture event: {name}")
+            self.archive.append_event(
+                name,
+                monotonic_ns=time.monotonic_ns(),
+                data={"schema": schema, **data},
+            )
         except Exception:
             # Capture state remains failed even if the bounded archive queue
             # cannot accept its diagnostic; the archive itself records loss.

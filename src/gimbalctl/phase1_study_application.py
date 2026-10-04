@@ -21,6 +21,7 @@ from .phase1_study_coordinator_contracts import (
     Phase1StudyPlan,
     Phase1StudyResult,
     RateQualificationPort,
+    RateTrialPortResult,
     RateTrialRequest,
     StudyOutcome,
 )
@@ -69,8 +70,9 @@ class Phase1StudyApplication:
     ``cleanup_confirmed`` is called after the coordinator stops issuing work
     and before capture/archive finalization. A real adapter must make this a
     verified controller cleanup result; offline callers can inject a fake.
-    Cancellation prevents the next port operation. An active port operation
-    must be interrupted through ``cancel_active`` when its adapter supports it.
+    Cancellation is linearized at port boundaries: it waits for an already
+    dispatched synchronous port call, then prevents subsequent dispatch. An
+    adapter-specific ``cancel_active`` callback may request interruption.
     """
 
     def __init__(
@@ -90,6 +92,10 @@ class Phase1StudyApplication:
         self.plan = plan
         self.session_id = session_id
         self._cancel_event = threading.Event()
+        self._cancel_intent = threading.Event()
+        self._cancel_callback_done = threading.Event()
+        self._cancel_callback_done.set()
+        self._dispatch_lock = threading.Lock()
         self._lock = threading.RLock()
         self._cancel_active = cancel_active
         self._cleanup_confirmed = cleanup_confirmed
@@ -110,18 +116,25 @@ class Phase1StudyApplication:
             queue_capacity=queue_capacity,
             clock_anchor=clock_anchor,
         )
-        self._recorder = Phase1StudySessionRecorder(self._evidence)
+        self._recorder = Phase1StudySessionRecorder(self._evidence, session_id)
         self._coordinator = Phase1StudyCoordinator(
             plan=plan,
             rate_port=CancellableRatePort(
                 rate_port,
-                self._cancel_event,
+                self._cancel_intent,
+                self._dispatch_lock,
+                self._ensure_evidence_healthy,
+                self._rate_trial_not_dispatched,
                 self._rate_trial_started,
+                self._rate_trial_finished,
                 self._operation_finished,
             ),
             candidate_port=CancellableCandidatePort(
                 candidate_port,
-                self._cancel_event,
+                self._cancel_intent,
+                self._dispatch_lock,
+                self._ensure_evidence_healthy,
+                self._candidate_not_dispatched,
                 self._candidate_started,
                 self._operation_finished,
             ),
@@ -140,14 +153,22 @@ class Phase1StudyApplication:
         except Exception as error:
             self._finish_without_worker(error)
             return self.status()
+        thread_start_error: Exception | None = None
         with self._lock:
             self._state = Phase1StudySessionState.RUNNING
-            self._thread = threading.Thread(
+            worker = threading.Thread(
                 target=self._run,
                 name=f"phase1-study-{self.session_id}",
                 daemon=False,
             )
-            self._thread.start()
+            self._thread = worker
+            try:
+                worker.start()
+            except Exception as error:
+                self._thread = None
+                thread_start_error = error
+        if thread_start_error is not None:
+            self._finish_without_worker(thread_start_error)
         return self.status()
 
     def cancel(self) -> Phase1StudySessionSnapshot:
@@ -164,15 +185,21 @@ class Phase1StudyApplication:
                 return self._snapshot_locked()
             if not self._started:
                 raise RuntimeError("Phase 1 study session has not started")
-            self._cancel_event.set()
-            self._state = Phase1StudySessionState.CANCELLING
-            cancel_active = self._cancel_active
-        if cancel_active is not None:
+            self._cancel_intent.set()
+            self._cancel_callback_done.clear()
+        with self._dispatch_lock:
+            with self._lock:
+                self._cancel_event.set()
+                self._state = Phase1StudySessionState.CANCELLING
+                cancel_active = self._cancel_active
             try:
-                cancel_active()
+                if cancel_active is not None:
+                    cancel_active()
             except Exception as error:
                 with self._lock:
                     self._error = f"active operation cancellation failed: {type(error).__name__}: {error}"
+            finally:
+                self._cancel_callback_done.set()
         return self.status()
 
     def status(self) -> Phase1StudySessionSnapshot:
@@ -204,14 +231,19 @@ class Phase1StudyApplication:
     def _run(self) -> None:
         try:
             result = self._coordinator.run()
-            self._recorder.assessments(result)
+            if self._cancel_intent.is_set():
+                self._cancel_callback_done.wait()
             with self._lock:
-                if self._cancel_event.is_set() and result.outcome is not StudyOutcome.CANCELLED:
+                if self._error is not None:
+                    result = replace(result, outcome=StudyOutcome.FAILED, reason=self._error)
+                elif self._cancel_intent.is_set() and result.outcome is not StudyOutcome.CANCELLED:
                     result = replace(
                         result,
                         outcome=StudyOutcome.CANCELLED,
                         reason="session cancellation requested before completion was published",
                     )
+            self._recorder.assessments(result)
+            with self._lock:
                 self._result = result
                 self._state = Phase1StudySessionState.FINALIZING
             self._recorder.finished(result)
@@ -233,6 +265,10 @@ class Phase1StudyApplication:
     def _finish_without_worker(self, error: Exception) -> None:
         with self._lock:
             self._error = f"{type(error).__name__}: {error}"
+        if self._evidence.archive_directory is None:
+            with self._lock:
+                self._state = Phase1StudySessionState.FAILED
+            return
         try:
             self._recorder.failed(self._error)
         except Exception:
@@ -296,9 +332,27 @@ class Phase1StudyApplication:
         )
 
     def _rate_trial_started(self, request: RateTrialRequest) -> None:
+        self._recorder.rate_trial_started(request)
         with self._lock:
             self._rate_trials_started += 1
             self._current_rate_trial = request
+
+    def _rate_trial_finished(
+        self,
+        request: RateTrialRequest,
+        result: RateTrialPortResult | None,
+        error: str | None,
+    ) -> None:
+        self._recorder.rate_trial_port_finished(request, result, error)
+
+    def _rate_trial_not_dispatched(self, request: RateTrialRequest, status: str, reason: str) -> None:
+        self._recorder.rate_trial_not_dispatched(request, status, reason)
+
+    def _candidate_not_dispatched(self, request: MotionCandidateRequest, status: str, reason: str) -> None:
+        self._recorder.candidate_not_dispatched(request, status, reason)
+
+    def _ensure_evidence_healthy(self) -> None:
+        self._evidence.assert_healthy()
 
     def _candidate_started(self, request: MotionCandidateRequest) -> None:
         with self._lock:

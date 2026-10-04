@@ -1,30 +1,43 @@
-"""Persist typed Phase 1 application events into the evidence archive."""
+"""Persist explicitly versioned Phase 1 application events."""
 
 from __future__ import annotations
 
-from dataclasses import fields, is_dataclass
-from enum import Enum, StrEnum
 import time
 
 from .phase1_study_coordinator_contracts import (
+    AxisRateAssessment,
     CandidateAttempt,
     Phase1StudyPlan,
     Phase1StudyResult,
+    RateTrialAssessment,
+    RateTrialCancelled,
+    RateTrialCompleted,
+    RateTrialFailed,
+    RateTrialPortResult,
+    RateTrialRequest,
 )
 from .phase1_study_evidence_session import Phase1StudyEvidenceSession
+from .phase1_study_motion_acceptance import (
+    MotionAcceptanceResult,
+    MotionFinding,
+)
+from .phase1_study_rate_qualification import RateQualificationEvidence, RateQualificationResult
+from .phase1_study_search_policy import SampleResolutionDecision
 
 
 class Phase1StudySessionRecorder:
-    """Translate coordinator assessments to the versioned JSONL event shape."""
+    """Translate typed workflow results into stable JSONL event schemas."""
 
-    def __init__(self, evidence: Phase1StudyEvidenceSession) -> None:
+    def __init__(self, evidence: Phase1StudyEvidenceSession, session_id: str) -> None:
         self._evidence = evidence
+        self._session_id = session_id
 
     def started(self, plan: Phase1StudyPlan) -> None:
-        self._evidence.append_event(
+        self._event(
             "study_session_started",
-            monotonic_ns=time.monotonic_ns(),
-            data={
+            "phase1.study_session_started.v1",
+            {
+                "session_id": self._session_id,
                 "planner_minimum_seconds": plan.planner_minimum_seconds,
                 "path_length_radians": plan.path_length_radians,
                 "segment_fractions": list(plan.segment_fractions),
@@ -34,31 +47,91 @@ class Phase1StudySessionRecorder:
     def assessments(self, result: Phase1StudyResult) -> None:
         for level in result.rate_levels:
             for trial in level.trials:
-                self._evidence.append_event(
+                self._event(
                     "rate_trial_assessed",
-                    monotonic_ns=time.monotonic_ns(),
-                    data={
+                    "phase1.rate_trial_assessed.v1",
+                    {
                         "target_rate_hz": trial.target_rate_hz,
                         "trial_number": trial.trial_number,
                         "t_ref_seconds": result.planner_start_t_ref_seconds,
                         "verdict": trial.verdict.value,
                         "reason": trial.reason,
-                        "successful_writes_per_segment": trial.successful_writes_per_segment,
-                        "assessment": _json_value(trial),
+                        "successful_writes_per_segment": _counts(trial.successful_writes_per_segment),
+                        "assessment": _trial_assessment(trial),
                     },
                 )
         for attempt in (*result.candidate_attempts, *result.reproducibility_attempts):
-            self._evidence.append_event(
-                "candidate_attempt_assessed",
-                monotonic_ns=time.monotonic_ns(),
-                data=_candidate_attempt_record(attempt),
+            self._event(
+                "candidate_attempt_assessed", "phase1.candidate_attempt_assessed.v1", _candidate_attempt_record(attempt)
             )
 
+    def rate_trial_started(self, request: RateTrialRequest) -> None:
+        self._event(
+            "rate_trial_started",
+            "phase1.rate_trial_started.v1",
+            {
+                "session_id": self._session_id,
+                "target_rate_hz": request.target_rate_hz,
+                "trial_number": request.trial_number,
+                "t_ref_seconds": request.t_ref_seconds,
+            },
+        )
+
+    def rate_trial_not_dispatched(self, request: RateTrialRequest, status: str, reason: str) -> None:
+        self._event(
+            "rate_trial_not_dispatched",
+            "phase1.rate_trial_not_dispatched.v1",
+            {
+                "session_id": self._session_id,
+                "target_rate_hz": request.target_rate_hz,
+                "trial_number": request.trial_number,
+                "t_ref_seconds": request.t_ref_seconds,
+                "status": status,
+                "reason": reason,
+                "successful_writes_per_segment": None,
+            },
+        )
+
+    def rate_trial_port_finished(
+        self, request: RateTrialRequest, result: RateTrialPortResult | None, error: str | None
+    ) -> None:
+        status, reason, writes = _rate_trial_port_state(result, error)
+        self._event(
+            "rate_trial_port_finished",
+            "phase1.rate_trial_port_finished.v1",
+            {
+                "session_id": self._session_id,
+                "target_rate_hz": request.target_rate_hz,
+                "trial_number": request.trial_number,
+                "t_ref_seconds": request.t_ref_seconds,
+                "status": status,
+                "reason": reason,
+                "successful_writes_per_segment": _counts(writes),
+            },
+        )
+
+    def candidate_not_dispatched(self, request, status: str, reason: str) -> None:
+        self._event(
+            "candidate_not_dispatched",
+            "phase1.candidate_not_dispatched.v1",
+            {
+                "session_id": self._session_id,
+                "update_rate_hz": request.update_rate_hz,
+                "t_ref_seconds": request.t_ref_seconds,
+                "purpose": request.purpose.value,
+                "ordinal": request.ordinal,
+                "status": status,
+                "reason": reason,
+                "successful_writes_per_segment": None,
+            },
+        )
+
     def finished(self, result: Phase1StudyResult) -> None:
-        self._evidence.append_event(
+        self._event(
             "study_session_finished",
-            monotonic_ns=time.monotonic_ns(),
-            data={
+            "phase1.study_session_finished.v1",
+            {
+                "session_id": self._session_id,
                 "outcome": result.outcome.value,
                 "selected_update_rate_hz": result.selected_update_rate_hz,
                 "best_reproducible_t_ref_seconds": result.best_reproducible_t_ref_seconds,
@@ -70,47 +143,125 @@ class Phase1StudySessionRecorder:
         )
 
     def failed(self, error: str) -> None:
-        self._evidence.append_event(
+        self._event(
             "study_session_error",
-            monotonic_ns=time.monotonic_ns(),
-            data={"error": error},
+            "phase1.study_session_error.v1",
+            {
+                "session_id": self._session_id,
+                "error": error,
+            },
         )
+
+    def _event(self, name: str, schema: str, data: dict[str, object]) -> None:
+        self._evidence.append_event(name, monotonic_ns=time.monotonic_ns(), data={"schema": schema, **data})
 
 
 def _candidate_attempt_record(attempt: CandidateAttempt) -> dict[str, object]:
-    request = attempt.request
     baseline = attempt.baseline_rate_trial
     return {
-        "request": _json_value(request),
-        "baseline_rate_trial": (
-            None
-            if baseline is None
-            else {
-                "target_rate_hz": baseline.target_rate_hz,
-                "t_ref_seconds": baseline.t_ref_seconds,
-                "trial_number": baseline.assessment.trial_number,
-            }
-        ),
+        "schema": "phase1.candidate_attempt_assessed.v1",
+        "request": _candidate_request(attempt.request) if attempt.request is not None else None,
+        "baseline_rate_trial": None
+        if baseline is None
+        else {
+            "target_rate_hz": baseline.target_rate_hz,
+            "t_ref_seconds": baseline.t_ref_seconds,
+            "trial_number": baseline.assessment.trial_number,
+        },
         "verdict": attempt.verdict.value,
         "reason": attempt.reason,
-        "successful_writes_per_segment": attempt.successful_writes_per_segment,
-        "motion_acceptance": _json_value(attempt.motion_acceptance),
-        "sample_resolution": _json_value(attempt.sample_resolution),
-        "axis_rate_results": _json_value(attempt.axis_rate_results),
+        "successful_writes_per_segment": _counts(attempt.successful_writes_per_segment),
+        "motion_acceptance": _motion_result(attempt.motion_acceptance),
+        "sample_resolution": _sample_resolution(attempt.sample_resolution),
+        "axis_rate_results": [_axis_rate_assessment(item) for item in attempt.axis_rate_results],
     }
 
 
-def _json_value(value: object) -> object:
-    if value is None or isinstance(value, (str, int, float, bool)):
-        return value
-    if isinstance(value, StrEnum):
-        return value.value
-    if isinstance(value, Enum):
-        return value.value
-    if is_dataclass(value):
-        return {item.name: _json_value(getattr(value, item.name)) for item in fields(value)}
-    if isinstance(value, (tuple, list)):
-        return [_json_value(item) for item in value]
-    if isinstance(value, dict):
-        return {str(key): _json_value(item) for key, item in value.items()}
-    raise TypeError(f"cannot serialize Phase 1 evidence value of type {type(value).__name__}")
+def _trial_assessment(trial: RateTrialAssessment) -> dict[str, object]:
+    return {
+        "target_rate_hz": trial.target_rate_hz,
+        "trial_number": trial.trial_number,
+        "axis_results": [_axis_rate_assessment(item) for item in trial.axis_results],
+        "motion_acceptance": _motion_result(trial.motion_acceptance),
+        "sample_resolution": _sample_resolution(trial.sample_resolution),
+        "verdict": trial.verdict.value,
+        "reason": trial.reason,
+        "successful_writes_per_segment": _counts(trial.successful_writes_per_segment),
+    }
+
+
+def _axis_rate_assessment(item: AxisRateAssessment) -> dict[str, object]:
+    return {
+        "axis": item.axis.value,
+        "evidence": _rate_evidence(item.evidence),
+        "result": _rate_result(item.result),
+    }
+
+
+def _rate_evidence(item: RateQualificationEvidence) -> dict[str, object]:
+    return {
+        "target_rate_hz": item.target_rate_hz,
+        "moving_f5_average_rate_hz": item.moving_f5_average_rate_hz,
+        "write_interval_p95_seconds": item.write_interval_p95_seconds,
+        "late_interval_ratio": item.late_interval_ratio,
+        "encoder_rate_hz": item.encoder_rate_hz,
+        "encoder_sample_age_p95_seconds": item.encoder_sample_age_p95_seconds,
+        "maximum_encoder_gap_seconds": item.maximum_encoder_gap_seconds,
+    }
+
+
+def _rate_result(item: RateQualificationResult) -> dict[str, object]:
+    return {
+        "timing_verdict": item.timing_verdict,
+        "timing_missing": list(item.timing_missing),
+        "timing_failed": list(item.timing_failed),
+        "feedback_verdict": item.feedback_verdict,
+        "feedback_missing": list(item.feedback_missing),
+        "feedback_failed": list(item.feedback_failed),
+    }
+
+
+def _motion_result(item: MotionAcceptanceResult | None) -> dict[str, object] | None:
+    if item is None:
+        return None
+    return {
+        "motion_failures": [_finding(f) for f in item.motion_failures],
+        "operational_failures": [_finding(f) for f in item.operational_failures],
+        "feedback_gaps": list(item.feedback_gaps),
+        "evidence_gaps": list(item.evidence_gaps),
+    }
+
+
+def _finding(item: MotionFinding) -> dict[str, object]:
+    return {"category": item.category.value, "axis": item.axis.value if item.axis is not None else None}
+
+
+def _sample_resolution(item: SampleResolutionDecision | None) -> dict[str, object] | None:
+    if item is None:
+        return None
+    return {"status": item.status.value, "floor_seconds": item.floor_seconds}
+
+
+def _candidate_request(item) -> dict[str, object]:
+    return {
+        "update_rate_hz": item.update_rate_hz,
+        "t_ref_seconds": item.t_ref_seconds,
+        "purpose": item.purpose.value,
+        "ordinal": item.ordinal,
+    }
+
+
+def _rate_trial_port_state(result: RateTrialPortResult | None, error: str | None):
+    if error is not None:
+        return "failed", error, None
+    if isinstance(result, RateTrialCompleted):
+        return "completed", None, result.successful_writes_per_segment
+    if isinstance(result, RateTrialCancelled):
+        return "cancelled", result.reason, result.successful_writes_per_segment
+    if isinstance(result, RateTrialFailed):
+        return "failed", result.reason, result.successful_writes_per_segment
+    return "invalid_result", "rate trial port returned an unsupported result", None
+
+
+def _counts(value: tuple[int, ...] | None) -> list[int] | None:
+    return None if value is None else list(value)

@@ -1,8 +1,8 @@
 # Phase 1 姿態目標高速到位研究規程
 
-> **狀態：計畫中的研究流程。** 新的 Phase 1 session coordinator、session API、CLI 和 archive 尚未實作，也尚未部署或由 Lyra runtime 驗證。這份文件定義未來的研究方法，不是目前可呼叫的實驗操作手冊。
+> **狀態：離線 session lifecycle 已實作；操作入口與硬體整合未完成。** Source 已有 `Phase1StudyApplication`，以非同步 start/status/cancel 組合 coordinator 與 encoder evidence archive，支援終態／partial 封存及 finalization retry，並以 fake ports 測試。它是離線應用層，不含 HTTP、CLI、production hardware/capture adapter composition 或 CAN 執行；尚未部署或由 Lyra runtime 驗證。
 
-目前 source 有靜態 operator 姿態路徑 contract：`POST /api/motion/position/path` 使用 `t_ref_seconds` 和 `update_rate_hz`。它讓操作者提交一次雙軸目標路徑，不會建立或管理研究 session；source contract 也不證明 Lyra 正在運行該版本。TODO/06 提出的 `/api/experiment/phase1-motion-study` 及其 status、manifest、artifact 端點是**規劃中的 API**，尚不可視為已實作或已部署。
+目前 source 有靜態 operator 姿態路徑 contract：`POST /api/motion/position/path` 使用 `t_ref_seconds` 和 `update_rate_hz`。它讓操作者提交一次雙軸目標路徑，不會建立或管理研究 session；source contract 也不證明 Lyra 正在運行該版本。TODO/06 提出的 `/api/experiment/phase1-motion-study` 及其 status、manifest、artifact 端點仍是**規劃中的 API**，未接到此離線 session lifecycle，也未部署。
 
 Repository 仍保留舊的 `/api/experiment/motion-duration-study` source-level workflow，使用 duration-oriented 欄位和政策。它不是新的 `T_ref` Phase 1 workflow。舊 archive reader 僅作歷史資料相容用途；細節見「歷史 duration-study 相容性」。
 
@@ -76,7 +76,7 @@ Repository 仍保留舊的 `/api/experiment/motion-duration-study` source-level 
 
 ## 預計的研究介面（尚未實作）
 
-TODO/06 定義的預期研究入口為 legacy monolith 上的 `POST /api/experiment/phase1-motion-study`、`GET /api/experiment/phase1-motion-study/status`、`GET /api/experiment/phase1-motion-study/manifest?session_id=...` 和 `GET /api/experiment/phase1-motion-study/artifact?session_id=...&path=...`，以及只透過 HTTP 操作的 `tools/gimbal_phase1_study.py` CLI。這些名稱、schema 和行為目前都是設計契約，不代表 routes、CLI、session runner 或資料封存已存在。計畫中的 CLI 必須在操作者輸入精確字串 `TORQUE_RELEASE_CANARY_OK` 後，才向 start API 傳送 `torque_release_canary_acknowledged: true`；API 將該操作者聲明的 UTC 時間存入 manifest 欄位 `operator_torque_release_canary_acknowledged_at_utc`。新流程不加研究面板 UI。
+TODO/06 定義的預期研究入口為 legacy monolith 上的 `POST /api/experiment/phase1-motion-study`、`GET /api/experiment/phase1-motion-study/status`、`GET /api/experiment/phase1-motion-study/manifest?session_id=...` 和 `GET /api/experiment/phase1-motion-study/artifact?session_id=...&path=...`，以及只透過 HTTP 操作的 `tools/gimbal_phase1_study.py` CLI。這些 routes、CLI 與 production adapter composition 尚未實作；離線 session runner、capture/archive composition 已在 source 實作，但目前只以 fake ports 驗證。計畫中的 CLI 必須在操作者輸入精確字串 `TORQUE_RELEASE_CANARY_OK` 後，才向 start API 傳送 `torque_release_canary_acknowledged: true`；API 將該操作者聲明的 UTC 時間存入 manifest 欄位 `operator_torque_release_canary_acknowledged_at_utc`。新流程不加研究面板 UI。
 
 舊的 `motion-duration-study` route/runtime 使用 `duration_start_seconds` 等舊 duration-policy 欄位；在新流程實作、替代有效且 consumer 遷移前，不因文件更新而刪除它。也不可把它當作新的 `T_ref` session API 呼叫。
 

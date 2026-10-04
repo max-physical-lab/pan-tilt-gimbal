@@ -109,6 +109,7 @@ class Phase1StudyArchiveSealer:
                         "encoder_capture_closed",
                         monotonic_ns=time.monotonic_ns(),
                         data={
+                            "schema": "phase1.encoder_capture_closed.v1",
                             "session_outcome": self._requested_outcome,
                             "capture_started": capture_result is not None and capture_result.started,
                             "capture_closed": capture_result is not None and capture_result.closed,

@@ -17,6 +17,8 @@ from gimbalctl.phase1_study_coordinator_contracts import (
     MotionCandidateRequest,
     Phase1StudyPlan,
     RateTrialCompleted,
+    RateTrialCancelled,
+    RateTrialFailed,
     RateTrialRequest,
 )
 from gimbalctl.phase1_study_motion_acceptance import (
@@ -108,14 +110,16 @@ def _application(
     candidate_port=None,
     cleanup: Callable[[], bool] = lambda: True,
     cancel_active=None,
+    session_id="phase1-application-test",
+    archive_root=None,
 ) -> Phase1StudyApplication:
     feedback_source = EmptyFeedback()
     return Phase1StudyApplication(
         plan=Phase1StudyPlan(5.0, 3.141592653589793, (0.5, 0.5)),
         rate_port=rate_port or FakeRatePort(),
         candidate_port=candidate_port or FakeCandidatePort(),
-        archive_root=tmp_path,
-        session_id="phase1-application-test",
+        archive_root=archive_root or tmp_path,
+        session_id=session_id,
         current_feedback=lambda: feedback_source,
         cleanup_confirmed=cleanup,
         cancel_active=cancel_active,
@@ -177,6 +181,7 @@ def test_complete_session_persists_trial_verdicts_writes_and_matching_manifest(t
     assert manifest["records"]["accepted"] == len(events)
     assert manifest["records"]["written_by_kind"]["event"] == len(events)
     assert manifest["records"]["written_by_kind"]["sample"] == 0
+    assert all(row["data"]["schema"].startswith("phase1.") for row in events)
 
 
 def test_cancel_stops_next_port_call_and_seals_partial_archive(tmp_path) -> None:
@@ -200,9 +205,16 @@ def test_cancel_stops_next_port_call_and_seals_partial_archive(tmp_path) -> None
     running = app.status()
     assert running.current_rate_trial == rate_port.calls[0]
     assert running.rate_trials_started == 1
-    cancelling = app.cancel()
-    assert cancelling.state is Phase1StudySessionState.CANCELLING
+    cancel_done = threading.Event()
+    cancel_results = []
+    cancel_thread = threading.Thread(target=lambda: (cancel_results.append(app.cancel()), cancel_done.set()))
+    cancel_thread.start()
+    assert not cancel_done.wait(0.05)
     release.set()
+    assert cancel_done.wait(3)
+    cancel_thread.join(3)
+    cancelling = cancel_results[0]
+    assert cancelling.state is Phase1StudySessionState.CANCELLING
     done = app.wait(10)
 
     assert active_cancellations == [True]
@@ -212,6 +224,166 @@ def test_cancel_stops_next_port_call_and_seals_partial_archive(tmp_path) -> None
     assert not done.finalization.complete
     assert done.finalization.manifest is not None
     assert done.finalization.manifest["state"] == "partial"
+    events = _read_events(done.archive_directory)
+    terminal = next(row["data"] for row in events if row["name"] == "rate_trial_port_finished")
+    assert terminal["target_rate_hz"] == 100
+    assert terminal["trial_number"] == 1
+    assert terminal["successful_writes_per_segment"] == [6, 7]
+
+
+@pytest.mark.parametrize(
+    ("port_result", "status"),
+    [
+        (RateTrialCancelled("operator cancelled", (2, 3)), "cancelled"),
+        (RateTrialFailed("controller fault", (1, 4)), "failed"),
+    ],
+)
+def test_interrupted_rate_trial_provenance_and_partial_writes_are_archived(tmp_path, port_result, status) -> None:
+    app = _application(tmp_path, rate_port=FakeRatePort(lambda _request: port_result))
+    app.start()
+    done = app.wait(10)
+    assert done.archive_directory is not None
+    events = _read_events(done.archive_directory)
+    started = next(row["data"] for row in events if row["name"] == "rate_trial_started")
+    terminal = next(row["data"] for row in events if row["name"] == "rate_trial_port_finished")
+    assert started["session_id"] == done.session_id
+    assert started["target_rate_hz"] == terminal["target_rate_hz"] == 100
+    assert started["trial_number"] == terminal["trial_number"] == 1
+    assert terminal["status"] == status
+    assert terminal["successful_writes_per_segment"] == list(port_result.successful_writes_per_segment)
+
+
+def test_unhealthy_capture_blocks_rate_dispatch_and_archives_request(tmp_path, monkeypatch) -> None:
+    from gimbalctl.phase1_study_evidence_session import Phase1StudyEvidenceSession
+
+    calls = []
+
+    def unhealthy(_self):
+        raise RuntimeError("injected capture gap")
+
+    monkeypatch.setattr(Phase1StudyEvidenceSession, "assert_healthy", unhealthy)
+    port = FakeRatePort(lambda request: calls.append(request))
+    app = _application(tmp_path, rate_port=port)
+    app.start()
+    done = app.wait(10)
+    assert calls == []
+    assert port.calls == []
+    assert done.archive_directory is not None
+    events = _read_events(done.archive_directory)
+    skipped = next(row["data"] for row in events if row["name"] == "rate_trial_not_dispatched")
+    assert skipped["target_rate_hz"] == 100 and skipped["trial_number"] == 1
+    assert skipped["status"] == "failed"
+    assert "injected capture gap" in skipped["reason"]
+
+
+def test_unhealthy_capture_blocks_candidate_dispatch(tmp_path, monkeypatch) -> None:
+    from gimbalctl.phase1_study_evidence_session import Phase1StudyEvidenceSession
+
+    calls = 0
+
+    def unhealthy_on_candidate(_self):
+        nonlocal calls
+        calls += 1
+        if calls == 10:  # nine rate trials, then the first candidate boundary
+            raise RuntimeError("candidate capture gap")
+
+    monkeypatch.setattr(Phase1StudyEvidenceSession, "assert_healthy", unhealthy_on_candidate)
+    rate_port = FakeRatePort()
+    candidate_port = FakeCandidatePort()
+    app = _application(tmp_path, rate_port=rate_port, candidate_port=candidate_port)
+    app.start()
+    done = app.wait(10)
+    assert len(rate_port.calls) == 9
+    assert candidate_port.calls == []
+    events = _read_events(done.archive_directory)
+    skipped = next(row["data"] for row in events if row["name"] == "candidate_not_dispatched")
+    assert skipped["ordinal"] == 1 and skipped["status"] == "failed"
+    assert "candidate capture gap" in skipped["reason"]
+
+
+def test_candidate_cancellation_partial_write_counts_are_archived(tmp_path) -> None:
+    from gimbalctl.phase1_study_coordinator_contracts import MotionCandidateCancelled
+
+    app = _application(
+        tmp_path,
+        candidate_port=FakeCandidatePort(lambda _request: MotionCandidateCancelled("stopped", (2, 1))),
+    )
+    app.start()
+    done = app.wait(10)
+    rows = [row["data"] for row in _read_events(done.archive_directory) if row["name"] == "candidate_attempt_assessed"]
+    assert rows[0]["verdict"] == "cancelled"
+    assert rows[0]["successful_writes_per_segment"] == [2, 1]
+
+
+@pytest.mark.parametrize("root_kind", ["duplicate", "unwritable"])
+def test_archive_creation_failure_is_terminal_without_pending_finalization(tmp_path, root_kind) -> None:
+    if root_kind == "duplicate":
+        session_id = "already-used"
+        existing = tmp_path / "encoder-evidence" / session_id
+        existing.mkdir(parents=True)
+        marker = existing / "keep.txt"
+        marker.write_text("original archive")
+        archive_root = tmp_path
+    else:
+        session_id = "invalid-root"
+        archive_root = tmp_path / "regular-file"
+        archive_root.write_text("not a directory")
+        marker = archive_root
+    app = _application(tmp_path, archive_root=archive_root, session_id=session_id)
+    result = app.start()
+    assert result.state is Phase1StudySessionState.FAILED
+    assert result.archive_directory is None
+    assert result.finalization is None
+    assert not result.worker_running
+    assert marker.exists()
+
+
+def test_worker_thread_start_failure_finalizes_partial_archive(tmp_path, monkeypatch) -> None:
+    original_start = threading.Thread.start
+
+    def fail_study_worker(thread):
+        if thread.name.startswith("phase1-study-"):
+            raise RuntimeError("injected worker start failure")
+        return original_start(thread)
+
+    monkeypatch.setattr(threading.Thread, "start", fail_study_worker)
+    app = _application(tmp_path)
+    done = app.start()
+    assert done.state is Phase1StudySessionState.FAILED
+    assert done.archive_directory is not None
+    assert done.finalization is not None and done.finalization.sealed
+    assert done.finalization.manifest["state"] == "partial"
+
+
+def test_cancel_callback_failure_wins_terminal_outcome_and_archive(tmp_path) -> None:
+    entered = threading.Event()
+    release = threading.Event()
+
+    def first_trial(request):
+        entered.set()
+        assert release.wait(3)
+        return passing_rate_trial(request.target_rate_hz)
+
+    def fail_cancel():
+        raise OSError("stop request failed")
+
+    app = _application(tmp_path, rate_port=FakeRatePort(first_trial), cancel_active=fail_cancel)
+    app.start()
+    assert entered.wait(3)
+    cancel_thread = threading.Thread(target=app.cancel)
+    cancel_thread.start()
+    release.set()
+    cancel_thread.join(3)
+    done = app.wait(10)
+    assert done.state is Phase1StudySessionState.FAILED
+    assert done.result is not None and done.result.outcome.value == "failed"
+    assert "stop request failed" in done.result.reason
+    assert done.archive_directory is not None
+    finished = next(
+        row["data"] for row in _read_events(done.archive_directory) if row["name"] == "study_session_finished"
+    )
+    assert finished["outcome"] == "failed"
+    assert done.finalization is not None and done.finalization.manifest["state"] == "partial"
 
 
 def test_unconfirmed_cleanup_keeps_archive_unsealed_for_retry(tmp_path) -> None:
