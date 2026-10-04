@@ -212,6 +212,24 @@ class Phase1StudyEvidenceSession:
                     self._finalization = result
             return result
 
+    def append_event(self, name: str, *, monotonic_ns: int, data: dict[str, object]) -> int:
+        """Append a study lifecycle or assessment event to this session archive."""
+
+        with self._lock:
+            archive = self._archive
+        if archive is None:
+            raise RuntimeError("Phase 1 evidence archive has not started")
+        return archive.append_event(name, monotonic_ns=monotonic_ns, data=data)
+
+    def append_sample(self, name: str, *, monotonic_ns: int, data: dict[str, object]) -> int:
+        """Append a source sample without exposing the archive writer itself."""
+
+        with self._lock:
+            archive = self._archive
+        if archive is None:
+            raise RuntimeError("Phase 1 evidence archive has not started")
+        return archive.append_sample(name, monotonic_ns=monotonic_ns, data=data)
+
     def snapshot(self) -> Phase1StudyEvidenceSnapshot:
         with self._lock:
             capture_session = self._capture_session
@@ -245,9 +263,7 @@ class Phase1StudyEvidenceSession:
                 or (archive is not None and archive.writer_running)
             ),
             complete=finalization is not None and finalization.complete,
-            accepted_encoder_samples=(
-                0 if capture_result is None else capture_result.samples_accepted_by_archive
-            ),
+            accepted_encoder_samples=(0 if capture_result is None else capture_result.samples_accepted_by_archive),
             written_encoder_samples=(written_samples if isinstance(written_samples, int) else None),
             manifest_state=(
                 str(manifest.get("state"))

@@ -47,6 +47,7 @@ class RateLevelVerdict(StrEnum):
 class TrialVerdict(StrEnum):
     PASSED = "passed"
     FAILED = "failed"
+    CANCELLED = "cancelled"
     MOTION_FAILED = "motion_failed"
     INSUFFICIENT_FEEDBACK = "insufficient_feedback"
     INSUFFICIENT_DATA = "insufficient_data"
@@ -165,6 +166,7 @@ class RateTrialAssessment:
     sample_resolution: SampleResolutionDecision | None
     verdict: TrialVerdict
     reason: str | None = None
+    successful_writes_per_segment: tuple[int, ...] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -230,6 +232,7 @@ class CandidateAttempt:
     reason: str | None = None
     baseline_rate_trial: BaselineRateTrialReference | None = None
     axis_rate_results: tuple[AxisRateAssessment, ...] = ()
+    successful_writes_per_segment: tuple[int, ...] | None = None
 
     def __post_init__(self) -> None:
         if self.request is not None and not isinstance(self.request, MotionCandidateRequest):
@@ -258,6 +261,8 @@ class CandidateAttempt:
             raise ValueError("baseline verdict must match its source assessment")
         if self.reason != source.reason:
             raise ValueError("baseline reason must match its source assessment")
+        if self.successful_writes_per_segment != source.successful_writes_per_segment:
+            raise ValueError("baseline successful-write counts must match their source assessment")
 
 
 @dataclass(frozen=True, slots=True)

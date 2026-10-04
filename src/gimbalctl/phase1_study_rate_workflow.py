@@ -142,16 +142,22 @@ class Phase1RateQualificationWorkflow:
         result: RateTrialCompleted,
         floor: float,
     ) -> RateTrialAssessment:
+        def trial(*args: object) -> RateTrialAssessment:
+            return _trial(
+                *args,
+                successful_writes_per_segment=result.successful_writes_per_segment,
+            )
+
         motion = None
         if isinstance(result.motion_evidence, MotionAcceptanceEvidence):
             motion = assess_motion_acceptance(result.motion_evidence)
             if motion.operational_failures:
-                return _trial(request, (), motion, None, TrialVerdict.FAILED, "operational failure")
+                return trial(request, (), motion, None, TrialVerdict.FAILED, "operational failure")
 
         by_axis = {}
         for item in result.axis_evidence:
             if not isinstance(item, AxisRateEvidence):
-                return _trial(
+                return trial(
                     request,
                     (),
                     None,
@@ -160,7 +166,7 @@ class Phase1RateQualificationWorkflow:
                     "rate evidence contains an unsupported axis entry",
                 )
             if item.axis in by_axis:
-                return _trial(
+                return trial(
                     request,
                     (),
                     None,
@@ -169,7 +175,7 @@ class Phase1RateQualificationWorkflow:
                     f"duplicate {item.axis.value} rate evidence",
                 )
             if item.evidence.target_rate_hz != request.target_rate_hz:
-                return _trial(
+                return trial(
                     request,
                     (),
                     None,
@@ -179,7 +185,7 @@ class Phase1RateQualificationWorkflow:
                 )
             by_axis[item.axis] = item.evidence
         if set(by_axis) != {MotionAxis.PAN, MotionAxis.TILT}:
-            return _trial(
+            return trial(
                 request,
                 (),
                 None,
@@ -193,11 +199,11 @@ class Phase1RateQualificationWorkflow:
             for axis in (MotionAxis.PAN, MotionAxis.TILT)
         )
         if motion is None:
-            return _trial(
+            return trial(
                 request, axes, None, None, TrialVerdict.INSUFFICIENT_FEEDBACK, "motion Encoder evidence is missing"
             )
         if {axis.axis for axis in result.motion_evidence.axes} != {MotionAxis.PAN, MotionAxis.TILT}:
-            return _trial(
+            return trial(
                 request,
                 axes,
                 None,
@@ -207,7 +213,7 @@ class Phase1RateQualificationWorkflow:
             )
 
         if any(axis.result.feedback_verdict == "insufficient_feedback" for axis in axes):
-            return _trial(
+            return trial(
                 request,
                 axes,
                 motion,
@@ -216,7 +222,7 @@ class Phase1RateQualificationWorkflow:
                 "Encoder rate, age, or gap evidence is insufficient",
             )
         if motion.feedback_gaps:
-            return _trial(
+            return trial(
                 request,
                 axes,
                 motion,
@@ -225,13 +231,13 @@ class Phase1RateQualificationWorkflow:
                 "motion acceptance could not verify fresh Encoder feedback",
             )
         if motion.evidence_gaps:
-            return _trial(
+            return trial(
                 request, axes, motion, None, TrialVerdict.INSUFFICIENT_DATA, "motion acceptance evidence is incomplete"
             )
         try:
             resolution = self._assess_writes(request.t_ref_seconds, floor, result.successful_writes_per_segment)
         except (TypeError, ValueError) as error:
-            return _trial(
+            return trial(
                 request,
                 axes,
                 motion,
@@ -240,7 +246,7 @@ class Phase1RateQualificationWorkflow:
                 f"invalid successful-write evidence: {error}",
             )
         if resolution is None:
-            return _trial(
+            return trial(
                 request,
                 axes,
                 motion,
@@ -252,7 +258,7 @@ class Phase1RateQualificationWorkflow:
             SampleResolutionStatus.BELOW_FLOOR,
             SampleResolutionStatus.INSUFFICIENT_WRITES,
         ):
-            return _trial(
+            return trial(
                 request,
                 axes,
                 motion,
@@ -261,7 +267,7 @@ class Phase1RateQualificationWorkflow:
                 "trial did not provide five successful F5 writes per segment",
             )
         if motion.status is MotionAcceptanceStatus.INSUFFICIENT_EVIDENCE:
-            return _trial(
+            return trial(
                 request,
                 axes,
                 motion,
@@ -270,7 +276,7 @@ class Phase1RateQualificationWorkflow:
                 "motion acceptance evidence is incomplete",
             )
         if motion.status is MotionAcceptanceStatus.FAILED:
-            return _trial(
+            return trial(
                 request,
                 axes,
                 motion,
@@ -279,9 +285,9 @@ class Phase1RateQualificationWorkflow:
                 "motion acceptance did not pass at this update rate",
             )
         if any(axis.result.timing_verdict == "failed" for axis in axes):
-            return _trial(request, axes, motion, resolution, TrialVerdict.FAILED, "command timing threshold failed")
+            return trial(request, axes, motion, resolution, TrialVerdict.FAILED, "command timing threshold failed")
         if any(axis.result.timing_verdict != "qualified" for axis in axes):
-            return _trial(
+            return trial(
                 request,
                 axes,
                 motion,
@@ -289,7 +295,7 @@ class Phase1RateQualificationWorkflow:
                 TrialVerdict.INSUFFICIENT_DATA,
                 "command timing evidence is incomplete",
             )
-        return _trial(request, axes, motion, resolution, TrialVerdict.PASSED)
+        return trial(request, axes, motion, resolution, TrialVerdict.PASSED)
 
     def _assess_writes(
         self,
@@ -385,6 +391,8 @@ def _trial(
     resolution: SampleResolutionDecision | None,
     verdict: TrialVerdict,
     reason: str | None = None,
+    *,
+    successful_writes_per_segment: tuple[int, ...] | None = None,
 ) -> RateTrialAssessment:
     return RateTrialAssessment(
         request.target_rate_hz,
@@ -394,6 +402,7 @@ def _trial(
         resolution,
         verdict,
         reason,
+        successful_writes_per_segment,
     )
 
 

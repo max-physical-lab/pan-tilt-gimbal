@@ -1,0 +1,311 @@
+"""Session lifecycle for the offline Phase 1 study workflow.
+
+This application composes the pure coordinator and evidence session. Hardware
+adapters are injected through the existing typed ports; this module owns no
+CAN transport, HTTP surface, or controller state.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, replace
+from enum import StrEnum
+from pathlib import Path
+import threading
+from typing import Callable
+
+from .phase1_study_archive import ClockAnchor
+from .phase1_study_coordinator import Phase1StudyCoordinator
+from .phase1_study_coordinator_contracts import (
+    MotionCandidatePort,
+    MotionCandidateRequest,
+    Phase1StudyPlan,
+    Phase1StudyResult,
+    RateQualificationPort,
+    RateTrialRequest,
+    StudyOutcome,
+)
+from .phase1_study_evidence_session import (
+    Phase1StudyEvidenceFinalization,
+    Phase1StudyEvidenceSession,
+    Phase1StudyEvidenceSnapshot,
+)
+from .phase1_study_encoder_capture import EncoderSampleWindowSource
+from .phase1_study_session_recorder import Phase1StudySessionRecorder
+from .phase1_study_session_ports import CancellableCandidatePort, CancellableRatePort
+
+
+class Phase1StudySessionState(StrEnum):
+    CREATED = "created"
+    RUNNING = "running"
+    CANCELLING = "cancelling"
+    FINALIZING = "finalizing"
+    COMPLETED = "completed"
+    CANCELLED = "cancelled"
+    FAILED = "failed"
+    FINALIZATION_PENDING = "finalization_pending"
+
+
+@dataclass(frozen=True, slots=True)
+class Phase1StudySessionSnapshot:
+    session_id: str
+    state: Phase1StudySessionState
+    started: bool
+    cancellation_requested: bool
+    worker_running: bool
+    archive_directory: Path | None
+    rate_trials_started: int
+    candidate_runs_started: int
+    current_rate_trial: RateTrialRequest | None
+    current_candidate: MotionCandidateRequest | None
+    result: Phase1StudyResult | None
+    error: str | None
+    evidence: Phase1StudyEvidenceSnapshot | None
+    finalization: Phase1StudyEvidenceFinalization | None
+
+
+class Phase1StudyApplication:
+    """Own one asynchronous study session and its append-only evidence archive.
+
+    ``cleanup_confirmed`` is called after the coordinator stops issuing work
+    and before capture/archive finalization. A real adapter must make this a
+    verified controller cleanup result; offline callers can inject a fake.
+    Cancellation prevents the next port operation. An active port operation
+    must be interrupted through ``cancel_active`` when its adapter supports it.
+    """
+
+    def __init__(
+        self,
+        *,
+        plan: Phase1StudyPlan,
+        rate_port: RateQualificationPort,
+        candidate_port: MotionCandidatePort,
+        archive_root: Path,
+        session_id: str,
+        current_feedback: Callable[[], EncoderSampleWindowSource | None],
+        cleanup_confirmed: Callable[[], bool],
+        cancel_active: Callable[[], None] | None = None,
+        queue_capacity: int = 512,
+        clock_anchor: ClockAnchor | None = None,
+    ) -> None:
+        self.plan = plan
+        self.session_id = session_id
+        self._cancel_event = threading.Event()
+        self._lock = threading.RLock()
+        self._cancel_active = cancel_active
+        self._cleanup_confirmed = cleanup_confirmed
+        self._result: Phase1StudyResult | None = None
+        self._error: str | None = None
+        self._state = Phase1StudySessionState.CREATED
+        self._started = False
+        self._thread: threading.Thread | None = None
+        self._finalization: Phase1StudyEvidenceFinalization | None = None
+        self._rate_trials_started = 0
+        self._candidate_runs_started = 0
+        self._current_rate_trial: RateTrialRequest | None = None
+        self._current_candidate: MotionCandidateRequest | None = None
+        self._evidence = Phase1StudyEvidenceSession(
+            session_directory=archive_root,
+            session_id=session_id,
+            current_feedback=current_feedback,
+            queue_capacity=queue_capacity,
+            clock_anchor=clock_anchor,
+        )
+        self._recorder = Phase1StudySessionRecorder(self._evidence)
+        self._coordinator = Phase1StudyCoordinator(
+            plan=plan,
+            rate_port=CancellableRatePort(
+                rate_port,
+                self._cancel_event,
+                self._rate_trial_started,
+                self._operation_finished,
+            ),
+            candidate_port=CancellableCandidatePort(
+                candidate_port,
+                self._cancel_event,
+                self._candidate_started,
+                self._operation_finished,
+            ),
+        )
+
+    def start(self) -> Phase1StudySessionSnapshot:
+        """Start capture first, then launch exactly one coordinator worker."""
+
+        with self._lock:
+            if self._started:
+                raise RuntimeError("Phase 1 study session can only start once")
+            self._started = True
+        try:
+            self._evidence.start()
+            self._recorder.started(self.plan)
+        except Exception as error:
+            self._finish_without_worker(error)
+            return self.status()
+        with self._lock:
+            self._state = Phase1StudySessionState.RUNNING
+            self._thread = threading.Thread(
+                target=self._run,
+                name=f"phase1-study-{self.session_id}",
+                daemon=False,
+            )
+            self._thread.start()
+        return self.status()
+
+    def cancel(self) -> Phase1StudySessionSnapshot:
+        """Request cancellation and forward it to an active adapter if wired."""
+
+        with self._lock:
+            if self._state in {
+                Phase1StudySessionState.COMPLETED,
+                Phase1StudySessionState.CANCELLED,
+                Phase1StudySessionState.FAILED,
+                Phase1StudySessionState.FINALIZATION_PENDING,
+                Phase1StudySessionState.FINALIZING,
+            }:
+                return self._snapshot_locked()
+            if not self._started:
+                raise RuntimeError("Phase 1 study session has not started")
+            self._cancel_event.set()
+            self._state = Phase1StudySessionState.CANCELLING
+            cancel_active = self._cancel_active
+        if cancel_active is not None:
+            try:
+                cancel_active()
+            except Exception as error:
+                with self._lock:
+                    self._error = f"active operation cancellation failed: {type(error).__name__}: {error}"
+        return self.status()
+
+    def status(self) -> Phase1StudySessionSnapshot:
+        with self._lock:
+            return self._snapshot_locked()
+
+    def wait(self, timeout_seconds: float | None = None) -> Phase1StudySessionSnapshot:
+        """Join the study worker for tests and non-HTTP application callers."""
+
+        with self._lock:
+            worker = self._thread
+        if worker is not None:
+            worker.join(timeout_seconds)
+        return self.status()
+
+    def retry_finalization(self) -> Phase1StudySessionSnapshot:
+        """Retry cleanup confirmation and evidence sealing without rerunning."""
+
+        with self._lock:
+            worker = self._thread
+            state = self._state
+        if worker is not None and worker.is_alive():
+            raise RuntimeError("cannot retry evidence finalization while the study worker is running")
+        if state is not Phase1StudySessionState.FINALIZATION_PENDING:
+            raise RuntimeError("evidence finalization is not pending")
+        self._finalize()
+        return self.status()
+
+    def _run(self) -> None:
+        try:
+            result = self._coordinator.run()
+            self._recorder.assessments(result)
+            with self._lock:
+                if self._cancel_event.is_set() and result.outcome is not StudyOutcome.CANCELLED:
+                    result = replace(
+                        result,
+                        outcome=StudyOutcome.CANCELLED,
+                        reason="session cancellation requested before completion was published",
+                    )
+                self._result = result
+                self._state = Phase1StudySessionState.FINALIZING
+            self._recorder.finished(result)
+        except Exception as error:
+            with self._lock:
+                self._error = f"{type(error).__name__}: {error}"
+                if self._result is not None:
+                    self._result = replace(
+                        self._result,
+                        outcome=StudyOutcome.FAILED,
+                        reason=self._error,
+                    )
+            try:
+                self._recorder.failed(self._error)
+            except Exception:
+                pass
+        self._finalize()
+
+    def _finish_without_worker(self, error: Exception) -> None:
+        with self._lock:
+            self._error = f"{type(error).__name__}: {error}"
+        try:
+            self._recorder.failed(self._error)
+        except Exception:
+            pass
+        self._finalize(fallback_outcome=StudyOutcome.FAILED.value)
+
+    def _finalize(self, *, fallback_outcome: str | None = None) -> None:
+        try:
+            cleanup_confirmed = bool(self._cleanup_confirmed())
+        except Exception as error:
+            cleanup_confirmed = False
+            with self._lock:
+                suffix = f"cleanup confirmation failed: {type(error).__name__}: {error}"
+                self._error = "; ".join(filter(None, (self._error, suffix)))
+        with self._lock:
+            result = self._result
+            error = self._error
+        outcome = fallback_outcome or (result.outcome.value if result is not None else StudyOutcome.FAILED.value)
+        if not cleanup_confirmed:
+            with self._lock:
+                self._state = Phase1StudySessionState.FINALIZATION_PENDING
+            return
+        try:
+            finalization = self._evidence.finish(
+                session_outcome=outcome,
+                cleanup_confirmed=True,
+            )
+        except Exception as finalization_error:
+            finalization = None
+            with self._lock:
+                suffix = f"evidence finalization failed: {type(finalization_error).__name__}: {finalization_error}"
+                self._error = "; ".join(filter(None, (self._error, suffix)))
+        with self._lock:
+            self._finalization = finalization
+            if finalization is None or not finalization.sealed:
+                self._state = Phase1StudySessionState.FINALIZATION_PENDING
+            elif outcome == StudyOutcome.FAILED.value or error is not None:
+                self._state = Phase1StudySessionState.FAILED
+            elif outcome == StudyOutcome.CANCELLED.value:
+                self._state = Phase1StudySessionState.CANCELLED
+            else:
+                self._state = Phase1StudySessionState.COMPLETED
+
+    def _snapshot_locked(self) -> Phase1StudySessionSnapshot:
+        worker = self._thread
+        return Phase1StudySessionSnapshot(
+            session_id=self.session_id,
+            state=self._state,
+            started=self._started,
+            cancellation_requested=self._cancel_event.is_set(),
+            worker_running=worker is not None and worker.is_alive(),
+            archive_directory=self._evidence.archive_directory,
+            rate_trials_started=self._rate_trials_started,
+            candidate_runs_started=self._candidate_runs_started,
+            current_rate_trial=self._current_rate_trial,
+            current_candidate=self._current_candidate,
+            result=self._result,
+            error=self._error,
+            evidence=self._evidence.snapshot() if self._started else None,
+            finalization=self._finalization,
+        )
+
+    def _rate_trial_started(self, request: RateTrialRequest) -> None:
+        with self._lock:
+            self._rate_trials_started += 1
+            self._current_rate_trial = request
+
+    def _candidate_started(self, request: MotionCandidateRequest) -> None:
+        with self._lock:
+            self._candidate_runs_started += 1
+            self._current_candidate = request
+
+    def _operation_finished(self) -> None:
+        with self._lock:
+            self._current_rate_trial = None
+            self._current_candidate = None

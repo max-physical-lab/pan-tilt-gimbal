@@ -206,6 +206,9 @@ def test_candidate_cancel_or_failure_never_promotes_an_earlier_pass() -> None:
         result = sut.run()
         assert result.outcome is expected
         assert result.best_reproducible_t_ref_seconds is None
+        if isinstance(port_result, MotionCandidateCancelled):
+            attempts = (*result.candidate_attempts, *result.reproducibility_attempts)
+            assert any(attempt.verdict.value == "cancelled" for attempt in attempts)
 
 
 def test_failed_final_repeat_prevents_reproducibility_claim() -> None:

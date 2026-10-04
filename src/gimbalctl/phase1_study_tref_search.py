@@ -252,6 +252,11 @@ class Phase1TRefSearchWorkflow:
         floor: float,
     ) -> tuple[CandidateAttempt, TRefCandidateResult | None, tuple[StudyOutcome, str] | None]:
         request = MotionCandidateRequest(rate, t_ref, purpose, ordinal)
+
+        def attempt(*args: object, **kwargs: object) -> CandidateAttempt:
+            writes = getattr(result, "successful_writes_per_segment", None)
+            return _attempt(*args, successful_writes_per_segment=writes, **kwargs)
+
         try:
             result = self.port.run_candidate(request)
         except Exception as error:
@@ -259,16 +264,16 @@ class Phase1TRefSearchWorkflow:
             return _attempt(request, None, None, TrialVerdict.FAILED, reason), None, (StudyOutcome.FAILED, reason)
         if isinstance(result, MotionCandidateCancelled):
             reason = _reason(result.reason, "motion candidate cancelled")
-            return _attempt(request, None, None, TrialVerdict.FAILED, reason), None, (StudyOutcome.CANCELLED, reason)
+            return attempt(request, None, None, TrialVerdict.CANCELLED, reason), None, (StudyOutcome.CANCELLED, reason)
         if isinstance(result, MotionCandidateFailed):
             reason = _reason(result.reason, "motion candidate failed")
-            return _attempt(request, None, None, TrialVerdict.FAILED, reason), None, (StudyOutcome.FAILED, reason)
+            return attempt(request, None, None, TrialVerdict.FAILED, reason), None, (StudyOutcome.FAILED, reason)
         if not isinstance(result, MotionCandidateCompleted) or not isinstance(
             result.motion_evidence, MotionAcceptanceEvidence
         ):
             reason = "motion candidate port returned incomplete typed evidence"
             return (
-                _attempt(request, None, None, TrialVerdict.INSUFFICIENT_DATA, reason),
+                attempt(request, None, None, TrialVerdict.INSUFFICIENT_DATA, reason),
                 None,
                 (StudyOutcome.INSUFFICIENT_DATA, reason),
             )
@@ -277,7 +282,7 @@ class Phase1TRefSearchWorkflow:
         if motion.operational_failures:
             reason = "motion candidate reported an F5 operational failure"
             return (
-                _attempt(request, motion, None, TrialVerdict.FAILED, reason, axis_rate_results),
+                attempt(request, motion, None, TrialVerdict.FAILED, reason, axis_rate_results),
                 None,
                 (StudyOutcome.FAILED, reason),
             )
@@ -285,7 +290,7 @@ class Phase1TRefSearchWorkflow:
         if axes != {MotionAxis.PAN, MotionAxis.TILT}:
             reason = "motion candidate must include both Pan and Tilt Encoder evidence"
             return (
-                _attempt(request, None, None, TrialVerdict.INSUFFICIENT_FEEDBACK, reason),
+                attempt(request, None, None, TrialVerdict.INSUFFICIENT_FEEDBACK, reason),
                 None,
                 (StudyOutcome.INSUFFICIENT_FEEDBACK, reason),
             )
@@ -293,7 +298,7 @@ class Phase1TRefSearchWorkflow:
         if motion.feedback_gaps:
             reason = "motion acceptance could not verify fresh Encoder feedback"
             return (
-                _attempt(
+                attempt(
                     request,
                     motion,
                     None,
@@ -307,7 +312,7 @@ class Phase1TRefSearchWorkflow:
         if motion.evidence_gaps:
             reason = "motion acceptance evidence is incomplete"
             return (
-                _attempt(request, motion, None, TrialVerdict.INSUFFICIENT_DATA, reason, axis_rate_results),
+                attempt(request, motion, None, TrialVerdict.INSUFFICIENT_DATA, reason, axis_rate_results),
                 None,
                 (StudyOutcome.INSUFFICIENT_DATA, reason),
             )
@@ -316,14 +321,14 @@ class Phase1TRefSearchWorkflow:
         except (TypeError, ValueError) as error:
             reason = f"invalid successful-write evidence: {error}"
             return (
-                _attempt(request, motion, None, TrialVerdict.INSUFFICIENT_DATA, reason, axis_rate_results),
+                attempt(request, motion, None, TrialVerdict.INSUFFICIENT_DATA, reason, axis_rate_results),
                 None,
                 (StudyOutcome.INSUFFICIENT_DATA, reason),
             )
         if resolution is None:
             reason = "successful F5 writes per planner segment are missing"
             return (
-                _attempt(request, motion, None, TrialVerdict.INSUFFICIENT_DATA, reason, axis_rate_results),
+                attempt(request, motion, None, TrialVerdict.INSUFFICIENT_DATA, reason, axis_rate_results),
                 None,
                 (StudyOutcome.INSUFFICIENT_DATA, reason),
             )
@@ -333,7 +338,7 @@ class Phase1TRefSearchWorkflow:
         ):
             reason = "candidate did not provide five successful F5 writes per segment"
             return (
-                _attempt(
+                attempt(
                     request,
                     motion,
                     resolution,
@@ -353,17 +358,17 @@ class Phase1TRefSearchWorkflow:
                 if outcome is StudyOutcome.INSUFFICIENT_DATA
                 else TrialVerdict.FAILED
             )
-            return _attempt(request, motion, resolution, verdict, reason, axis_rate_results), None, (outcome, reason)
+            return attempt(request, motion, resolution, verdict, reason, axis_rate_results), None, (outcome, reason)
         candidate = TRefCandidateResult(t_ref, motion_acceptance=motion)
         if motion.status is MotionAcceptanceStatus.PASSED:
             return (
-                _attempt(request, motion, resolution, TrialVerdict.PASSED, axis_rate_results=axis_rate_results),
+                attempt(request, motion, resolution, TrialVerdict.PASSED, axis_rate_results=axis_rate_results),
                 candidate,
                 None,
             )
         if motion.refinement_eligible:
             return (
-                _attempt(
+                attempt(
                     request,
                     motion,
                     resolution,
@@ -376,7 +381,7 @@ class Phase1TRefSearchWorkflow:
             )
         reason = "motion result is not eligible for T_ref refinement"
         return (
-            _attempt(request, motion, resolution, TrialVerdict.FAILED, reason, axis_rate_results),
+            attempt(request, motion, resolution, TrialVerdict.FAILED, reason, axis_rate_results),
             None,
             (StudyOutcome.FAILED, reason),
         )
@@ -447,6 +452,8 @@ def _attempt(
     verdict: TrialVerdict,
     reason: str | None = None,
     axis_rate_results: tuple[AxisRateAssessment, ...] = (),
+    *,
+    successful_writes_per_segment: tuple[int, ...] | None = None,
 ) -> CandidateAttempt:
     return CandidateAttempt(
         request=request,
@@ -455,6 +462,7 @@ def _attempt(
         verdict=verdict,
         reason=reason,
         axis_rate_results=axis_rate_results,
+        successful_writes_per_segment=successful_writes_per_segment,
     )
 
 
@@ -469,6 +477,7 @@ def _baseline_attempt(trial: RateTrialAssessment, t_ref: float) -> CandidateAtte
         reason=trial.reason,
         baseline_rate_trial=BaselineRateTrialReference(trial.target_rate_hz, t_ref, trial),
         axis_rate_results=trial.axis_results,
+        successful_writes_per_segment=trial.successful_writes_per_segment,
     )
 
 
