@@ -616,6 +616,7 @@ def test_split_gimbal_api_paths_stay_unsupported_and_outside_monolithic_release(
 
     selected = release._selected_runtime_component(manifest)
     split = next(item for item in manifest["components"] if item["id"] == "gimbal-api")
+    assert release._runtime_components_for_operation(manifest, require_selection=True) == [selected]
     assert selected["services"] == [release._service("pan-tilt-gimbal-api.service", "restart")]
     assert set(selected["changed_paths"]).isdisjoint(split_paths)
     assert set(split["changed_paths"]) == split_paths
