@@ -383,6 +383,7 @@ def test_control_runtime_artifact_closure_covers_api_imports_and_runtime_identit
     package_artifacts = tuple(path for path in release.CONTROL_RUNTIME_ARTIFACTS if path.startswith("src/gimbalctl/"))
     assert _control_api_identity_paths() == release.CONTROL_RUNTIME_ARTIFACTS
     assert set(_control_api_identity_paths()) == set(package_artifacts) | {
+        "tools/position_command_writer.py",
         "tools/gimbal_control_api.py",
         "tools/gimbal_camera_host.py",
         "tools/encoder_auto_return_capture_routes.py",

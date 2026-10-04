@@ -261,6 +261,22 @@ def bare_api() -> ApiState:
     api._speed_generation_lock = threading.Lock()
     api._can_enabled_cache = {1: True, 2: True}
     api.motion_runtime = PlannedMotionRuntime()
+    api._position_command_writer = control_api_module.PositionCommandWriter(
+        is_current=lambda setpoint: api.motion_runtime.is_current(setpoint),
+        send_position=lambda bus, setpoint, timeout: api._send_position_setpoint(
+            bus,
+            node_id=setpoint.node_id,
+            target_counts=setpoint.target_coordinate_counts,
+            speed_rpm=setpoint.speed_limit_rpm,
+            acceleration=setpoint.acceleration,
+            write_timeout=timeout,
+        ),
+        record_attempt=lambda setpoint, attempt: api.motion_runtime.record_write_attempt(
+            setpoint,
+            attempt=attempt,
+        ),
+        monotonic_ns=lambda: control_api_module.time.monotonic_ns(),
+    )
     api._t_ref_path_diagnostics = None
     api.motor_power = SimpleNamespace(read=lambda: SimpleNamespace(logical_on=True))
     api.speed_claims = []

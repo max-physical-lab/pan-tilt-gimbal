@@ -64,6 +64,7 @@ from phase1_candidate_service import Phase1CandidateService  # noqa: E402
 import phase1_study_routes  # noqa: E402
 from phase1_study_api_adapter import Phase1StudyApiAdapter  # noqa: E402
 from phase1_study_service import Phase1StudyService  # noqa: E402
+from position_command_writer import PositionCommandWriter  # noqa: E402
 from gimbalctl.axis_calibration import (  # noqa: E402
     PAN_GEAR_REDUCTION_RATIO,
     motor_degrees_to_platform_degrees,
@@ -90,7 +91,6 @@ from gimbalctl.motion_runtime import (  # noqa: E402
 )
 from gimbalctl.motion_feedback_cycle import MotionReadbackCycleStatus  # noqa: E402
 from gimbalctl.motion_feedback_cycle_capture import capture_motion_feedback_cycle  # noqa: E402
-from gimbalctl.motion_trace import PositionWriteAttempt  # noqa: E402
 from gimbalctl.operator_motion_path import start_operator_t_ref_path  # noqa: E402
 from gimbalctl.release_identity import runtime_release_identity  # noqa: E402
 import gimbal_camera_host  # noqa: E402
@@ -183,6 +183,7 @@ CONTROL_RUNTIME_ARTIFACT_PATHS = (
     ROOT / "src" / "gimbalctl" / "stationary_capture_preflight_evidence.py",
     ROOT / "src" / "gimbalctl" / "stationary_capture_preflight_probe.py",
     ROOT / "src" / "gimbalctl" / "auto_return_encoder_capture.py",
+    ROOT / "tools" / "position_command_writer.py",
     ROOT / "tools" / "gimbal_control_api.py",
     ROOT / "tools" / "encoder_auto_return_capture_routes.py",
     ROOT / "tools" / "phase1_candidate_routes.py",
@@ -545,6 +546,22 @@ class ApiState:
         self._speed_generation_lock = threading.Lock()
         self._control_priority = threading.Event()
         self.motion_runtime = PlannedMotionRuntime()
+        self._position_command_writer = PositionCommandWriter(
+            is_current=lambda setpoint: self.motion_runtime.is_current(setpoint),
+            send_position=lambda bus, setpoint, timeout: self._send_position_setpoint(
+                bus,
+                node_id=setpoint.node_id,
+                target_counts=setpoint.target_coordinate_counts,
+                speed_rpm=setpoint.speed_limit_rpm,
+                acceleration=setpoint.acceleration,
+                write_timeout=timeout,
+            ),
+            record_attempt=lambda setpoint, attempt: self.motion_runtime.record_write_attempt(
+                setpoint,
+                attempt=attempt,
+            ),
+            monotonic_ns=lambda: time.monotonic_ns(),
+        )
         self._t_ref_path_diagnostics: dict[str, Any] | None = None
         self._position_speed_feedback_at = {node_id: 0.0 for node_id in AXES}
         self._last_position_speed_feedback_axis: int | None = None
@@ -2354,75 +2371,16 @@ class ApiState:
         successfully_sent_nodes: set[int] | None = None,
         attempted_nodes: set[int] | None = None,
     ) -> set[int]:
-        """Write a whole trajectory tick under one generation serialization gate."""
+        """Serialize a complete trajectory tick against retarget and stop."""
 
-        sent_nodes = successfully_sent_nodes if successfully_sent_nodes is not None else set()
-        traced_nodes = attempted_nodes if attempted_nodes is not None else set()
         with self._position_setpoint_gate:
-            for setpoint in setpoints:
-                if not self.motion_runtime.is_current(setpoint):
-                    continue
-                write_started = time.monotonic_ns()
-                try:
-                    receipt = self._send_position_setpoint(
-                        bus,
-                        node_id=setpoint.node_id,
-                        target_counts=setpoint.target_coordinate_counts,
-                        speed_rpm=setpoint.speed_limit_rpm,
-                        acceleration=setpoint.acceleration,
-                        write_timeout=EXPERIMENT_CAN_WRITE_TIMEOUT,
-                    )
-                except Exception as exc:
-                    attempt_completed = time.monotonic_ns()
-                    self.motion_runtime.record_write_attempt(
-                        setpoint,
-                        attempt=PositionWriteAttempt(
-                            attempt_started_monotonic_seconds=write_started / 1e9,
-                            attempt_completed_monotonic_seconds=attempt_completed / 1e9,
-                            status="write_error",
-                            attempt_duration_ms=(attempt_completed - write_started) / 1e6,
-                            timing_source="attempt_envelope",
-                            error_type=type(exc).__name__,
-                            error_message=str(exc)[:512],
-                        ),
-                    )
-                    traced_nodes.add(setpoint.node_id)
-                    raise
-                attempt_completed = time.monotonic_ns()
-                if receipt is None:
-                    actual_write_started = None
-                    actual_write_completed = None
-                    write_duration_ms = None
-                    timing_source = "attempt_envelope"
-                else:
-                    actual_write_started = receipt.write_started_at_monotonic_ns
-                    actual_write_completed = receipt.write_completed_at_monotonic_ns
-                    write_duration_ms = receipt.write_duration_ms
-                    timing_source = "can_tx_receipt"
-                self.motion_runtime.record_write_attempt(
-                    setpoint,
-                    attempt=PositionWriteAttempt(
-                        attempt_started_monotonic_seconds=write_started / 1e9,
-                        attempt_completed_monotonic_seconds=attempt_completed / 1e9,
-                        status="success",
-                        attempt_duration_ms=(attempt_completed - write_started) / 1e6,
-                        write_started_monotonic_seconds=(
-                            None
-                            if actual_write_started is None
-                            else actual_write_started / 1e9
-                        ),
-                        write_completed_monotonic_seconds=(
-                            None
-                            if actual_write_completed is None
-                            else actual_write_completed / 1e9
-                        ),
-                        can_write_duration_ms=write_duration_ms,
-                        timing_source=timing_source,
-                    ),
-                )
-                traced_nodes.add(setpoint.node_id)
-                sent_nodes.add(setpoint.node_id)
-        return sent_nodes
+            return self._position_command_writer.write_batch(
+                bus,
+                setpoints,
+                write_timeout=EXPERIMENT_CAN_WRITE_TIMEOUT,
+                successfully_sent_nodes=successfully_sent_nodes,
+                attempted_nodes=attempted_nodes,
+            )
 
     def _write_position_setpoint(self, bus: SlcanBus, setpoint: Any) -> bool:
         """Atomically validate, write, and acknowledge one hold F5."""
