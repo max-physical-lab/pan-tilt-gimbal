@@ -212,12 +212,26 @@ def test_stationary_capture_opt_in_requires_its_distinct_outcome(tmp_path) -> No
     session = _session(tmp_path, lambda: feedback)
     session.start()
 
-    with pytest.raises(ValueError, match="explicit outcome"):
-        session.finish(
-            session_outcome="candidate_limit_reached",
+    try:
+        with pytest.raises(ValueError, match="explicit outcome"):
+            session.finish(
+                session_outcome="candidate_limit_reached",
+                cleanup_confirmed=True,
+                stationary_encoder_capture=True,
+            )
+    finally:
+        # The rejected opt-in must not leave the archive's non-daemon writer
+        # blocked on queue.get(). Seal it through the valid stationary-capture
+        # outcome so the test still exercises the intended rejection first.
+        result = session.finish(
+            session_outcome=STATIONARY_ENCODER_CAPTURE_COMPLETED,
             cleanup_confirmed=True,
-            stationary_encoder_capture=True,
         )
+
+    assert result.sealed is True
+    assert result.manifest is not None
+    assert result.manifest["state"] == "partial"
+    assert session.workers_running is False
 
 
 def test_candidate_limit_outcome_with_capture_start_failure_seals_partial(tmp_path) -> None:
