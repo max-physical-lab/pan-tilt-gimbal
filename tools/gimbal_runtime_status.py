@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import re
+import selectors
 import socket
 import subprocess
 import time
@@ -18,6 +19,8 @@ from urllib.request import Request, urlopen
 
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 COMMIT_RE = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
+STARTUP_JOURNAL_MAX_BYTES = 16 * 1024
+STARTUP_JOURNAL_TIMEOUT_SECONDS = 1.5
 COMPONENTS: dict[str, dict[str, Any]] = {
     "tailnet-panel": {
         "unit": "pan-tilt-gimbal-panel.service",
@@ -196,10 +199,83 @@ def _run(args: list[str], timeout: float = 4.0) -> tuple[int, str]:
 
 
 def _unit(unit: str) -> dict[str, str]:
-    keys = ("LoadState", "ActiveState", "SubState", "MainPID", "UnitFileState", "ExecStart", "ActiveEnterTimestamp")
+    keys = (
+        "LoadState", "ActiveState", "SubState", "MainPID", "UnitFileState", "ExecStart",
+        "ActiveEnterTimestamp", "Result", "ExecMainStatus",
+    )
     code, output = _run(["systemctl", "show", unit, *(arg for key in keys for arg in ("-p", key)), "--no-pager"])
     values = dict(line.split("=", 1) for line in output.splitlines() if "=" in line) if code == 0 else {}
     return {key: values.get(key, "unknown") for key in keys}
+
+
+def _startup_journal(unit: str) -> dict[str, Any]:
+    """Read a bounded tail for startup failures without buffering arbitrary journal output."""
+    command = [
+        "journalctl", "--unit", unit, "--lines=80", "--no-pager", "--output=short-iso-precise",
+    ]
+    try:
+        process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    except OSError as error:
+        return {
+            "status": "unavailable", "unit": unit, "lines_requested": 80,
+            "max_bytes": STARTUP_JOURNAL_MAX_BYTES, "text": type(error).__name__,
+        }
+
+    assert process.stdout is not None
+    output = bytearray()
+    timed_out = False
+    truncated = False
+    deadline = time.monotonic() + STARTUP_JOURNAL_TIMEOUT_SECONDS
+    selector = selectors.DefaultSelector()
+    try:
+        selector.register(process.stdout, selectors.EVENT_READ)
+        while len(output) <= STARTUP_JOURNAL_MAX_BYTES:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                timed_out = process.poll() is None
+                break
+            if not selector.select(remaining):
+                timed_out = process.poll() is None
+                break
+            chunk = os.read(process.stdout.fileno(), min(4096, STARTUP_JOURNAL_MAX_BYTES + 1 - len(output)))
+            if not chunk:
+                break
+            output.extend(chunk)
+        if len(output) > STARTUP_JOURNAL_MAX_BYTES:
+            truncated = True
+            del output[STARTUP_JOURNAL_MAX_BYTES:]
+    finally:
+        selector.close()
+        if process.poll() is None:
+            process.terminate()
+        try:
+            process.wait(timeout=0.1)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait(timeout=0.1)
+        process.stdout.close()
+
+    if timed_out:
+        status = "timeout"
+    elif truncated:
+        status = "truncated"
+    elif process.returncode == 0:
+        status = "ok"
+    else:
+        status = "unavailable"
+    return {
+        "status": status,
+        "unit": unit,
+        "lines_requested": 80,
+        "max_bytes": STARTUP_JOURNAL_MAX_BYTES,
+        "text": output.decode("utf-8", "replace"),
+    }
+
+
+def _startup_diagnostic(component: str, unit: dict[str, str]) -> dict[str, Any] | None:
+    if component == "gimbal-control-runtime" and unit["ActiveState"] in {"inactive", "failed"}:
+        return _startup_journal(COMPONENTS[component]["unit"])
+    return None
 
 
 def _process(pid_text: str) -> dict[str, Any]:
@@ -494,7 +570,7 @@ def _component_status(component: str) -> dict[str, Any]:
         "loaded_artifacts_match_record": runtime_hashes_match if running and component != "camera-stream" else None,
     }
     consistent = all(value is True for value in consistency.values() if value is not None)
-    return {
+    result = {
         "component": component,
         "unit": config["unit"],
         "service": unit,
@@ -513,6 +589,10 @@ def _component_status(component: str) -> dict[str, Any]:
         "consistent": consistent,
         "health": _health(component, unit),
     }
+    startup_diagnostic = _startup_diagnostic(component, unit)
+    if startup_diagnostic is not None:
+        result["startup_journal"] = startup_diagnostic
+    return result
 
 
 def snapshot() -> dict[str, Any]:

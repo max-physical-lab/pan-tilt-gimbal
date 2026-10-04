@@ -3,6 +3,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import os
 from pathlib import Path
 import subprocess
 
@@ -205,6 +206,75 @@ def test_legacy_release_backtrace_requires_release_id_and_full_hashes() -> None:
 def test_status_helper_content_pin_matches_reviewed_source() -> None:
     helper = Path(__file__).parents[1] / release_status.RUNTIME_STATUS_HELPER
     assert hashlib.sha256(helper.read_bytes()).hexdigest() == release_status.RUNTIME_STATUS_HELPER_SHA256
+
+
+def test_unit_status_includes_systemd_start_failure_fields(monkeypatch) -> None:
+    monkeypatch.setattr(
+        runtime_status,
+        "_run",
+        lambda *_args: (
+            0,
+            "ActiveState=failed\nResult=exit-code\nExecMainStatus=1\n",
+        ),
+    )
+
+    status = runtime_status._unit("pan-tilt-gimbal-api.service")
+
+    assert status["ActiveState"] == "failed"
+    assert status["Result"] == "exit-code"
+    assert status["ExecMainStatus"] == "1"
+
+
+def test_startup_journal_is_only_requested_for_inactive_api(monkeypatch) -> None:
+    calls = []
+    monkeypatch.setattr(runtime_status, "_startup_journal", lambda unit: calls.append(unit) or {"status": "ok"})
+
+    assert runtime_status._startup_diagnostic(
+        "gimbal-control-runtime", {"ActiveState": "active"}
+    ) is None
+    assert runtime_status._startup_diagnostic("tailnet-panel", {"ActiveState": "failed"}) is None
+    assert runtime_status._startup_diagnostic(
+        "gimbal-control-runtime", {"ActiveState": "inactive"}
+    ) == {"status": "ok"}
+    assert calls == ["pan-tilt-gimbal-api.service"]
+
+
+def test_startup_journal_requests_80_lines_and_caps_output(monkeypatch) -> None:
+    read_fd, write_fd = os.pipe()
+    os.write(write_fd, b"x" * (runtime_status.STARTUP_JOURNAL_MAX_BYTES + 4096))
+    os.close(write_fd)
+
+    class CompletedProcess:
+        returncode = 0
+
+        def __init__(self):
+            self.stdout = os.fdopen(read_fd, "rb")
+
+        def poll(self):
+            return self.returncode
+
+        def wait(self, timeout=None):
+            return self.returncode
+
+    observed = {}
+
+    def fake_popen(args, **kwargs):
+        observed["args"] = args
+        observed["kwargs"] = kwargs
+        return CompletedProcess()
+
+    monkeypatch.setattr(runtime_status.subprocess, "Popen", fake_popen)
+
+    journal = runtime_status._startup_journal("pan-tilt-gimbal-api.service")
+
+    assert observed["args"] == [
+        "journalctl", "--unit", "pan-tilt-gimbal-api.service", "--lines=80", "--no-pager",
+        "--output=short-iso-precise",
+    ]
+    assert observed["kwargs"]["stderr"] == runtime_status.subprocess.DEVNULL
+    assert journal["status"] == "truncated"
+    assert journal["lines_requested"] == 80
+    assert len(journal["text"].encode("utf-8")) == runtime_status.STARTUP_JOURNAL_MAX_BYTES
 
 
 def test_status_refuses_unpinned_helper_before_invoking_ssh(tmp_path: Path, monkeypatch) -> None:
