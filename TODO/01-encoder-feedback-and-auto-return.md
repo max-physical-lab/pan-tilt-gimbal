@@ -135,6 +135,18 @@ Lyra 已完成兩次 owner-backed 靜止 polling capture，實測細節見下方
 
 **判讀限制與未完成項目：**Latency 是從軟體 `PollTicket` 建立時的 monotonic timestamp，到 control process 收到 0x35 frame 的 monotonic timestamp；它不是 wire-level exact RTT，因 SERVO42D `0x35` response 沒有 query sequence，配對依賴唯一 owner 內的軟體 pending ticket。Archived-observation rate 只描述封存樣本，不等於完整 CAN RX 率或馬達發送頻率。雖然這輪顯示已匹配 polling response 的 process latency 約為數毫秒，接收率仍落後 50 ms 目標，尤其 Tilt 有大量 scheduler skips、一次 timeout 和 425 request-sequence gap；目前不能把它歸因為某個單一硬體瓶頸。此靜止測量沒有 F5 運動負載，無法回答資料新鮮度及公平排程在位置命令並行時的表現。Polling 排程、freshness 和原因定位仍未解決；TODO/01 維持未完成。
 
+### 單一 polling producer 修正後的 50 ms 靜止 canary（2026-10-04）
+
+- 修正：擷取期間抑制背景 `motor_status` 更新呼叫 `request_next`，避免 status refresh 和 capture worker 同時當 polling producer；狀態端仍回報 owner 的最新 Encoder sample。部署 release `2788e462913475aed5575c22749c0e1fe73e98ea5b1d74bbbf3ec646f42d4f21`，source commit `e2b3d26f19a21767501c22e89ae237db46b111e7`；`verify --manifest` 通過。
+- Session：`stationary-encoder-b7fb8013a36c4c3e865c59301427748f`，UTC `2026-10-04 06:27:00.770` 至 `06:29:21.974`（約 141.2 秒），Pan／Tilt 輪詢間隔目標均為 50 ms。起始時 GPIO17 開啟、兩軸 driver disabled 且 0 RPM、auto-return disabled；沒有位置或速度命令。
+- 封存完整：manifest accepted/written 5,246/5,246（含 5,242 個 samples、4 個 events），無宣告遺失；下載的 `samples.jsonl`／`events.jsonl` SHA-256 與 manifest 相符，離線報告 integrity `verified`。
+- Pan：2,800 個 observation，19.824 Hz；間隔 p50／p95／p99／max 為 50.186／52.584／56.529／99.070 ms；匹配 software request-to-RX latency 為 1.515／3.419／6.281／13.742 ms。poll worker 接受／跳過 2,800／1。
+- Tilt：2,442 個 observation，17.295 Hz；間隔為 50.691／100.365／102.904／603.964 ms；匹配 latency 為 1.412／3.453／6.237／20.006 ms。poll worker 接受／跳過 2,443／358；另有一個 request sequence（1793）沒有出現在 archive，故 latency 證據為 partial。
+- 判讀：背景 status producer 被抑制後，Pan 幾乎達到 50 ms 設定週期；Tilt 仍有大量 worker skips 和一筆 request／response 對不上，因此第二個 producer 不是唯一原因。已匹配回覆的軟體延遲仍低，剩餘問題偏向排程／背壓造成的取樣機會缺失，並可能有一筆未觀測回覆；由於 0x35 沒有 query sequence，不能據此認定 CAN 線上丟幀或精確判定該筆回覆歸屬。完整復盤、原始證據和重算報告留在本機 gitignored 目錄 `experiments/research/stationary-encoder-b7fb8013a36c4c3e865c59301427748f/`。
+- 收尾：兩軸仍 disabled、0 RPM；手動關閉 GPIO17 後讀回 physical level low，關電前 F6 stop readback 均為 0 RPM、兩軸 disable ACK 成功、auto-return disable 已 ACK/readback。斷電後狀態 API 將 auto-return 標為 unknown，這是掉電後無法讀回的預期狀態，不代表關電前停用未確認。
+
+**後續：**下一步應針對 Tilt scheduler/backpressure 的跳過條件和單一 producer 下的 request／response 對應作小範圍量測；在釐清前，不把 50 ms polling 當成兩軸都穩定可用的讀取率，也不進入高頻位置閉迴路研究。此 canary 是靜止測量，尚未驗證 F5 TX/RX 共存、運動時資料新鮮度、polling／auto-return A/B 或 auto-return 重啟清理；TODO/01 維持未完成。
+
 ### 實機靜止 auto-return canary（2026-10-04）
 
 - 發布：Lyra control-runtime release `eeaf0fa…`；source commit `22dc9f47df27fa22871eb677d22b96d6ad19401c`。capture 由該版本的既有 monolithic CAN owner 執行。
