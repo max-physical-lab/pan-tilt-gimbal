@@ -1,16 +1,21 @@
-"""Lifecycle-aware decorators for the two Phase 1 coordinator ports."""
+"""Cancellable offline operation-start/wait adapters for Phase 1 ports.
+
+An adapter's ``start_*`` method is the short command-admission boundary. It
+must return a cancellable operation handle promptly and must not wait for the
+motion to finish. The shared gate serializes that start with cancellation;
+waiting for completion happens after releasing the gate.
+"""
 
 from __future__ import annotations
 
 import threading
-from typing import Callable
+from typing import Callable, Protocol
 
 from .phase1_study_coordinator_contracts import (
     MotionCandidateCancelled,
     MotionCandidateFailed,
-    MotionCandidatePort,
     MotionCandidateRequest,
-    RateQualificationPort,
+    MotionCandidatePortResult,
     RateTrialCancelled,
     RateTrialFailed,
     RateTrialPortResult,
@@ -18,12 +23,40 @@ from .phase1_study_coordinator_contracts import (
 )
 
 
+class RateTrialOperation(Protocol):
+    """One admitted rate trial, with a fast interrupt and blocking result wait."""
+
+    def cancel(self) -> None: ...
+
+    def wait(self) -> RateTrialPortResult: ...
+
+
+class RateTrialOperationPort(Protocol):
+    """Admit a trial promptly; return its handle before waiting for completion."""
+
+    def start_rate_trial(self, request: RateTrialRequest) -> RateTrialOperation: ...
+
+
+class MotionCandidateOperation(Protocol):
+    """One admitted candidate, with a fast interrupt and blocking result wait."""
+
+    def cancel(self) -> None: ...
+
+    def wait(self) -> MotionCandidatePortResult: ...
+
+
+class MotionCandidateOperationPort(Protocol):
+    """Admit a candidate promptly; return its handle before waiting for completion."""
+
+    def start_candidate(self, request: MotionCandidateRequest) -> MotionCandidateOperation: ...
+
+
 class CancellableRatePort:
-    """Track active rate trials and stop dispatching after cancellation."""
+    """Adapt operation handles to the coordinator's synchronous port contract."""
 
     def __init__(
         self,
-        delegate: RateQualificationPort,
+        delegate: RateTrialOperationPort,
         cancelled: threading.Event,
         dispatch_lock: threading.Lock,
         ensure_healthy: Callable[[], None],
@@ -40,8 +73,10 @@ class CancellableRatePort:
         self._on_start = on_start
         self._on_result = on_result
         self._on_finish = on_finish
+        self._active: RateTrialOperation | None = None
+        self._active_cancel_issued = False
 
-    def run_rate_trial(self, request: RateTrialRequest):
+    def run_rate_trial(self, request: RateTrialRequest) -> RateTrialPortResult:
         with self._dispatch_lock:
             if self._cancelled.is_set():
                 self._on_not_dispatched(request, "cancelled", "session cancellation requested")
@@ -52,8 +87,10 @@ class CancellableRatePort:
                 reason = f"evidence capture is unhealthy: {type(error).__name__}: {error}"
                 self._on_not_dispatched(request, "failed", reason)
                 return RateTrialFailed(reason)
+            self._on_start(request)
             try:
-                self._on_start(request)
+                operation = self._delegate.start_rate_trial(request)
+                _validate_operation(operation, "rate trial")
             except Exception as error:
                 reason = f"{type(error).__name__}: {error}"
                 try:
@@ -61,28 +98,46 @@ class CancellableRatePort:
                 finally:
                     self._on_finish()
                 raise
+            self._active = operation
+            self._active_cancel_issued = False
+
         try:
-            result = self._delegate.run_rate_trial(request)
+            result = operation.wait()
         except Exception as error:
             reason = f"{type(error).__name__}: {error}"
             try:
                 self._on_result(request, None, reason)
             finally:
-                self._on_finish()
+                self._finish(operation)
             raise
         try:
             self._on_result(request, result, None)
             return result
         finally:
-            self._on_finish()
+            self._finish(operation)
+
+    def cancel_active_locked(self) -> Callable[[], None] | None:
+        """Return a handle interrupt once; caller must hold the dispatch gate."""
+
+        if self._active is None or self._active_cancel_issued:
+            return None
+        self._active_cancel_issued = True
+        return self._active.cancel
+
+    def _finish(self, operation: RateTrialOperation) -> None:
+        with self._dispatch_lock:
+            if self._active is operation:
+                self._active = None
+                self._active_cancel_issued = False
+        self._on_finish()
 
 
 class CancellableCandidatePort:
-    """Track active motion candidates and stop dispatching after cancellation."""
+    """Adapt candidate operation handles to the coordinator's sync contract."""
 
     def __init__(
         self,
-        delegate: MotionCandidatePort,
+        delegate: MotionCandidateOperationPort,
         cancelled: threading.Event,
         dispatch_lock: threading.Lock,
         ensure_healthy: Callable[[], None],
@@ -97,13 +152,15 @@ class CancellableCandidatePort:
         self._on_not_dispatched = on_not_dispatched
         self._on_start = on_start
         self._on_finish = on_finish
+        self._active: MotionCandidateOperation | None = None
+        self._active_cancel_issued = False
 
-    def run_candidate(self, request: MotionCandidateRequest):
+    def run_candidate(self, request: MotionCandidateRequest) -> MotionCandidatePortResult:
         with self._dispatch_lock:
             if self._cancelled.is_set():
                 reason = "session cancellation requested"
                 self._on_not_dispatched(request, "cancelled", reason)
-                return MotionCandidateCancelled("session cancellation requested")
+                return MotionCandidateCancelled(reason)
             try:
                 self._ensure_healthy()
             except Exception as error:
@@ -111,7 +168,36 @@ class CancellableCandidatePort:
                 self._on_not_dispatched(request, "failed", reason)
                 return MotionCandidateFailed(reason)
             self._on_start(request)
+            try:
+                operation = self._delegate.start_candidate(request)
+                _validate_operation(operation, "motion candidate")
+            except Exception:
+                self._on_finish()
+                raise
+            self._active = operation
+            self._active_cancel_issued = False
+
         try:
-            return self._delegate.run_candidate(request)
+            return operation.wait()
         finally:
-            self._on_finish()
+            self._finish(operation)
+
+    def cancel_active_locked(self) -> Callable[[], None] | None:
+        """Return a handle interrupt once; caller must hold the dispatch gate."""
+
+        if self._active is None or self._active_cancel_issued:
+            return None
+        self._active_cancel_issued = True
+        return self._active.cancel
+
+    def _finish(self, operation: MotionCandidateOperation) -> None:
+        with self._dispatch_lock:
+            if self._active is operation:
+                self._active = None
+                self._active_cancel_issued = False
+        self._on_finish()
+
+
+def _validate_operation(operation: object, label: str) -> None:
+    if not callable(getattr(operation, "wait", None)) or not callable(getattr(operation, "cancel", None)):
+        raise TypeError(f"{label} start must return a handle with wait() and cancel()")

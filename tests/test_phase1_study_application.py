@@ -53,23 +53,56 @@ class EmptyFeedback:
 
 
 class FakeRatePort:
-    def __init__(self, behavior: Callable[[RateTrialRequest], object] | None = None) -> None:
+    def __init__(
+        self,
+        behavior: Callable[[RateTrialRequest], object] | None = None,
+        cancel_behavior: Callable[[], None] | None = None,
+    ) -> None:
         self.behavior = behavior
+        self.cancel_behavior = cancel_behavior
         self.calls: list[RateTrialRequest] = []
+        self.operations: list[_FakeOperation] = []
 
-    def run_rate_trial(self, request: RateTrialRequest):
+    def start_rate_trial(self, request: RateTrialRequest):
         self.calls.append(request)
-        return self.behavior(request) if self.behavior else passing_rate_trial(request.target_rate_hz)
+        operation = _FakeOperation(
+            lambda: self.behavior(request) if self.behavior else passing_rate_trial(request.target_rate_hz),
+            self.cancel_behavior,
+        )
+        self.operations.append(operation)
+        return operation
 
 
 class FakeCandidatePort:
-    def __init__(self, behavior: Callable[[MotionCandidateRequest], object] | None = None) -> None:
+    def __init__(
+        self,
+        behavior: Callable[[MotionCandidateRequest], object] | None = None,
+        cancel_behavior: Callable[[], None] | None = None,
+    ) -> None:
         self.behavior = behavior
+        self.cancel_behavior = cancel_behavior
         self.calls: list[MotionCandidateRequest] = []
 
-    def run_candidate(self, request: MotionCandidateRequest):
+    def start_candidate(self, request: MotionCandidateRequest):
         self.calls.append(request)
-        return self.behavior(request) if self.behavior else passing_candidate()
+        return _FakeOperation(
+            lambda: self.behavior(request) if self.behavior else passing_candidate(), self.cancel_behavior
+        )
+
+
+class _FakeOperation:
+    def __init__(self, wait_behavior: Callable[[], object], cancel_behavior: Callable[[], None] | None) -> None:
+        self._wait_behavior = wait_behavior
+        self._cancel_behavior = cancel_behavior
+        self.cancel_calls = 0
+
+    def wait(self):
+        return self._wait_behavior()
+
+    def cancel(self):
+        self.cancel_calls += 1
+        if self._cancel_behavior is not None:
+            self._cancel_behavior()
 
 
 def _rate_evidence(rate: int) -> RateQualificationEvidence:
@@ -196,7 +229,7 @@ def test_cancel_stops_next_port_call_and_seals_partial_archive(tmp_path) -> None
         return RateTrialCancelled("interrupted by active cancel", (2, 1))
 
     active_cancellations = []
-    rate_port = FakeRatePort(first_trial)
+    rate_port = FakeRatePort(first_trial, cancel_behavior=release.set)
 
     def interrupt_active():
         assert not delegate_returned.is_set()
@@ -378,7 +411,11 @@ def test_cancel_callback_failure_wins_terminal_outcome_and_archive(tmp_path) -> 
         release.set()
         raise OSError("stop request failed")
 
-    app = _application(tmp_path, rate_port=FakeRatePort(first_trial), cancel_active=fail_cancel)
+    app = _application(
+        tmp_path,
+        rate_port=FakeRatePort(first_trial, cancel_behavior=release.set),
+        cancel_active=fail_cancel,
+    )
     app.start()
     assert entered.wait(3)
     cancel_thread = threading.Thread(target=app.cancel)
@@ -394,6 +431,108 @@ def test_cancel_callback_failure_wins_terminal_outcome_and_archive(tmp_path) -> 
     )
     assert finished["outcome"] == "failed"
     assert done.finalization is not None and done.finalization.manifest["state"] == "partial"
+
+
+def test_cancel_during_operation_admission_interrupts_registered_handle(tmp_path) -> None:
+    on_start_entered = threading.Event()
+    release_on_start = threading.Event()
+    start_entered = threading.Event()
+    wait_entered = threading.Event()
+    interrupted = threading.Event()
+    operations = []
+
+    class AdmissionPort:
+        def start_rate_trial(self, request):
+            start_entered.set()
+
+            def wait_for_result():
+                wait_entered.set()
+                assert interrupted.wait(3)
+                return RateTrialCancelled("handle interrupted", (1, 0))
+
+            operation = _FakeOperation(wait_for_result, interrupted.set)
+            operations.append(operation)
+            return operation
+
+    app = _application(tmp_path, rate_port=AdmissionPort())
+    registered = app._rate_port._on_start
+
+    def pause_after_registration(request):
+        registered(request)
+        on_start_entered.set()
+        assert release_on_start.wait(3)
+
+    app._rate_port._on_start = pause_after_registration
+    app.start()
+    assert on_start_entered.wait(3)
+
+    cancel_started = threading.Event()
+    cancel_done = threading.Event()
+    cancel_thread = threading.Thread(target=lambda: (cancel_started.set(), app.cancel(), cancel_done.set()))
+    cancel_thread.start()
+    assert cancel_started.wait(3)
+    assert not cancel_done.wait(0.05)
+
+    # Cancellation cannot slip between registration and delegate admission.
+    # Releasing on_start admits the delegate and registers its handle under
+    # the same gate; cancel then interrupts that exact handle.
+    release_on_start.set()
+    assert start_entered.wait(3)
+    assert wait_entered.wait(3)
+    assert cancel_done.wait(3)
+    cancel_thread.join(3)
+    done = app.wait(10)
+
+    assert operations[0].cancel_calls == 1
+    assert done.state is Phase1StudySessionState.CANCELLED
+    assert done.archive_directory is not None
+    assert len([row for row in _read_events(done.archive_directory) if row["name"] == "rate_trial_started"]) == 1
+
+
+def test_overlapping_cancel_calls_interrupt_once_and_share_callback_completion(tmp_path) -> None:
+    entered = threading.Event()
+    release_cancel = threading.Event()
+    callback_entered = threading.Event()
+    wait_for_interrupt = threading.Event()
+
+    def make_port_result(request):
+        entered.set()
+        assert wait_for_interrupt.wait(3)
+        return RateTrialCancelled("cancelled", (1, 1))
+
+    def delayed_interrupt():
+        callback_entered.set()
+        assert release_cancel.wait(3)
+        wait_for_interrupt.set()
+
+    port = FakeRatePort(make_port_result, cancel_behavior=delayed_interrupt)
+    app = _application(tmp_path, rate_port=port)
+    app.start()
+    assert entered.wait(3)
+
+    first_done = threading.Event()
+    second_entered = threading.Event()
+    second_done = threading.Event()
+    first = threading.Thread(target=lambda: (app.cancel(), first_done.set()))
+    second = threading.Thread(target=lambda: (second_entered.set(), app.cancel(), second_done.set()))
+    first.start()
+    assert callback_entered.wait(3)
+    second.start()
+    assert second_entered.wait(3)
+    assert not second_done.wait(0.05)
+    assert not first_done.is_set()
+    assert len(port.calls) == 1
+
+    release_cancel.set()
+    assert first_done.wait(3)
+    assert second_done.wait(3)
+    first.join(3)
+    second.join(3)
+    done = app.wait(10)
+    assert done.state is Phase1StudySessionState.CANCELLED
+    # The fake handle receives one cancel even though two callers overlap.
+    # FakeRatePort retains the returned handle for this assertion.
+    assert port.operations[0].cancel_calls == 1
 
 
 def test_unconfirmed_cleanup_keeps_archive_unsealed_for_retry(tmp_path) -> None:

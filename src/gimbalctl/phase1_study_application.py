@@ -16,11 +16,9 @@ from typing import Callable
 from .phase1_study_archive import ClockAnchor
 from .phase1_study_coordinator import Phase1StudyCoordinator
 from .phase1_study_coordinator_contracts import (
-    MotionCandidatePort,
     MotionCandidateRequest,
     Phase1StudyPlan,
     Phase1StudyResult,
-    RateQualificationPort,
     RateTrialPortResult,
     RateTrialRequest,
     StudyOutcome,
@@ -32,7 +30,12 @@ from .phase1_study_evidence_session import (
 )
 from .phase1_study_encoder_capture import EncoderSampleWindowSource
 from .phase1_study_session_recorder import Phase1StudySessionRecorder
-from .phase1_study_session_ports import CancellableCandidatePort, CancellableRatePort
+from .phase1_study_session_ports import (
+    CancellableCandidatePort,
+    CancellableRatePort,
+    MotionCandidateOperationPort,
+    RateTrialOperationPort,
+)
 
 
 class Phase1StudySessionState(StrEnum):
@@ -70,17 +73,18 @@ class Phase1StudyApplication:
     ``cleanup_confirmed`` is called after the coordinator stops issuing work
     and before capture/archive finalization. A real adapter must make this a
     verified controller cleanup result; offline callers can inject a fake.
-    Cancellation is linearized at port boundaries: it waits for an already
-    dispatched synchronous port call, then prevents subsequent dispatch. An
-    adapter-specific ``cancel_active`` callback may request interruption.
+    Port adapters admit work through a short start method that returns a
+    cancellable handle. Cancellation is linearized with that admission, then
+    interrupts the registered handle exactly once while its result wait runs
+    outside the dispatch gate.
     """
 
     def __init__(
         self,
         *,
         plan: Phase1StudyPlan,
-        rate_port: RateQualificationPort,
-        candidate_port: MotionCandidatePort,
+        rate_port: RateTrialOperationPort,
+        candidate_port: MotionCandidateOperationPort,
         archive_root: Path,
         session_id: str,
         current_feedback: Callable[[], EncoderSampleWindowSource | None],
@@ -92,7 +96,6 @@ class Phase1StudyApplication:
         self.plan = plan
         self.session_id = session_id
         self._cancel_event = threading.Event()
-        self._cancel_intent = threading.Event()
         self._cancel_callback_done = threading.Event()
         self._cancel_callback_done.set()
         self._dispatch_lock = threading.Lock()
@@ -117,27 +120,29 @@ class Phase1StudyApplication:
             clock_anchor=clock_anchor,
         )
         self._recorder = Phase1StudySessionRecorder(self._evidence, session_id)
+        self._rate_port = CancellableRatePort(
+            rate_port,
+            self._cancel_event,
+            self._dispatch_lock,
+            self._ensure_evidence_healthy,
+            self._rate_trial_not_dispatched,
+            self._rate_trial_started,
+            self._rate_trial_finished,
+            self._operation_finished,
+        )
+        self._candidate_port = CancellableCandidatePort(
+            candidate_port,
+            self._cancel_event,
+            self._dispatch_lock,
+            self._ensure_evidence_healthy,
+            self._candidate_not_dispatched,
+            self._candidate_started,
+            self._operation_finished,
+        )
         self._coordinator = Phase1StudyCoordinator(
             plan=plan,
-            rate_port=CancellableRatePort(
-                rate_port,
-                self._cancel_intent,
-                self._dispatch_lock,
-                self._ensure_evidence_healthy,
-                self._rate_trial_not_dispatched,
-                self._rate_trial_started,
-                self._rate_trial_finished,
-                self._operation_finished,
-            ),
-            candidate_port=CancellableCandidatePort(
-                candidate_port,
-                self._cancel_intent,
-                self._dispatch_lock,
-                self._ensure_evidence_healthy,
-                self._candidate_not_dispatched,
-                self._candidate_started,
-                self._operation_finished,
-            ),
+            rate_port=self._rate_port,
+            candidate_port=self._candidate_port,
         )
 
     def start(self) -> Phase1StudySessionSnapshot:
@@ -172,7 +177,7 @@ class Phase1StudyApplication:
         return self.status()
 
     def cancel(self) -> Phase1StudySessionSnapshot:
-        """Request cancellation and forward it to an active adapter if wired."""
+        """Cancel once, interrupt the active handle, and share completion state."""
 
         with self._lock:
             if self._state in {
@@ -185,6 +190,8 @@ class Phase1StudyApplication:
                 return self._snapshot_locked()
             if not self._started:
                 raise RuntimeError("Phase 1 study session has not started")
+        first_caller = False
+        interrupts: tuple[Callable[[], None], ...] = ()
         with self._dispatch_lock:
             with self._lock:
                 if self._state in {
@@ -195,18 +202,39 @@ class Phase1StudyApplication:
                     Phase1StudySessionState.FINALIZING,
                 }:
                     return self._snapshot_locked()
-                self._cancel_intent.set()
-                self._cancel_event.set()
-                self._state = Phase1StudySessionState.CANCELLING
-                cancel_active = self._cancel_active
-                self._cancel_callback_done.clear()
+                if not self._cancel_event.is_set():
+                    self._cancel_event.set()
+                    self._state = Phase1StudySessionState.CANCELLING
+                    self._cancel_callback_done.clear()
+                    first_caller = True
+                    interrupts = tuple(
+                        callback
+                        for callback in (
+                            self._rate_port.cancel_active_locked(),
+                            self._candidate_port.cancel_active_locked(),
+                        )
+                        if callback is not None
+                    )
+        if not first_caller:
+            self._cancel_callback_done.wait()
+            return self.status()
+
+        errors: list[str] = []
         try:
-            if cancel_active is not None:
-                cancel_active()
-        except Exception as error:
-            with self._lock:
-                self._error = f"active operation cancellation failed: {type(error).__name__}: {error}"
+            for interrupt in interrupts:
+                try:
+                    interrupt()
+                except Exception as error:
+                    errors.append(f"operation handle: {type(error).__name__}: {error}")
+            if self._cancel_active is not None:
+                try:
+                    self._cancel_active()
+                except Exception as error:
+                    errors.append(f"adapter callback: {type(error).__name__}: {error}")
         finally:
+            if errors:
+                with self._lock:
+                    self._error = "active operation cancellation failed: " + "; ".join(errors)
             self._cancel_callback_done.set()
         return self.status()
 
@@ -239,12 +267,12 @@ class Phase1StudyApplication:
     def _run(self) -> None:
         try:
             result = self._coordinator.run()
-            if self._cancel_intent.is_set():
+            if self._cancel_event.is_set():
                 self._cancel_callback_done.wait()
             with self._lock:
                 if self._error is not None:
                     result = replace(result, outcome=StudyOutcome.FAILED, reason=self._error)
-                elif self._cancel_intent.is_set() and result.outcome is not StudyOutcome.CANCELLED:
+                elif self._cancel_event.is_set() and result.outcome is not StudyOutcome.CANCELLED:
                     result = replace(
                         result,
                         outcome=StudyOutcome.CANCELLED,

@@ -1,6 +1,6 @@
 # Phase 1 姿態目標高速到位研究規程
 
-> **狀態：離線 session lifecycle 已實作；操作入口與硬體整合未完成。** Source 已有 `Phase1StudyApplication`，以非同步 start/status/cancel 組合 coordinator 與 encoder evidence archive，支援終態／partial 封存及 finalization retry，並以 fake ports 測試。它是離線應用層，不含 HTTP、CLI、production hardware/capture adapter composition 或 CAN 執行；尚未部署或由 Lyra runtime 驗證。
+> **狀態：離線 session lifecycle 已實作；操作入口與硬體整合未完成。** Source 已有 `Phase1StudyApplication`，以非同步 start/status/cancel 組合 coordinator 與 encoder evidence archive，支援終態／partial 封存及 finalization retry，並以 fake ports 測試。離線 port contract 使用短暫 start admission 回傳 typed cancellable handle，再於 gate 外等待；production adapter 尚未實作，因此硬體 stop/start 排序與中斷效果未驗證。這裡不含 HTTP、CLI、CAN 執行或 Lyra runtime；也不是可呼叫的實驗操作手冊。
 
 目前 source 有靜態 operator 姿態路徑 contract：`POST /api/motion/position/path` 使用 `t_ref_seconds` 和 `update_rate_hz`。它讓操作者提交一次雙軸目標路徑，不會建立或管理研究 session；source contract 也不證明 Lyra 正在運行該版本。TODO/06 提出的 `/api/experiment/phase1-motion-study` 及其 status、manifest、artifact 端點仍是**規劃中的 API**，未接到此離線 session lifecycle，也未部署。
 
