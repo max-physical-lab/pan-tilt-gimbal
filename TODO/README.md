@@ -7,11 +7,13 @@
 | 階段 | 目標 | 本專案要交付的能力 |
 |---|---|---|
 | Phase 0 | 驗證馬達可用性 | 指定角速度，馬達依指令旋轉；確認方向、停止、放鬆／保持及實際讀回 |
-| Phase 1 | 驗證姿態規劃 | 指定 Pan/Tilt 姿態，以 `T_ref` 調整速度尺度，規劃器平順到位；找到更新率與最短可重現到位時間 |
+| Phase 1 | 驗證姿態規劃 | 固定路徑與規劃曲線；先量命令更新率，再固定更新率逐步縮小 `T_ref`，找到最快可重現到位、停穩的尺度 |
 | Phase 2 | 驗證直接位置串流 | 繞過 Pi 路徑規劃器，將濾波後的位置串流直接送入驅動器；最終探索 500 Hz 以上 |
 | Phase 3 | 提供即時目標來源 | 將物件追蹤，以及手機／搖桿操作接到 Phase 2 的同一個位置串流介面 |
 
-Phase 0 的角速度模式要保留為獨立模式。Phase 1 的姿態模式是雙軸耦合：一次指定 Pan、Tilt 目標、`T_ref` 和位置更新率。更新率是命令送出節奏；Encoder 回傳率是實際位置觀測節奏，兩者獨立設定、分開量測。
+Phase 0 的角速度模式要保留為獨立模式。Phase 1 的姿態模式是雙軸耦合：一次指定 Pan、Tilt 目標、`T_ref` 和位置更新率。更新率是命令送出節奏；Encoder 回傳率是實際位置觀測節奏，兩者獨立設定、分開量測。Phase 1 不再使用逐級速度 cap 階梯，也不要求達到 960°/s；機械行程、F5 座標可表示性、driver／thermal 和現有安全／規劃可行性檢查仍然保留，完整規程見 [02 — `T_ref` 與 Phase 1](02-tref-motion-planning-and-phase1.md)。
+
+**目前 source 狀態：**main 已有 `T_ref` 幾何、靜態 operator position-path API，以及 Phase 1 離線 workflow／archive／evidence 元件；`phase1_study_evidence_reducer.py` 已整合，但沒有 production caller。尚無 production hardware/CAN adapter、Phase 1 session HTTP API 或 CLI，所以研究仍不能從現有 runtime 啟動；source 和離線測試不代表已部署或完成實機研究。
 
 ## 工作順序與依賴
 
@@ -20,9 +22,9 @@ Phase 0 的角速度模式要保留為獨立模式。Phase 1 的姿態模式是�
 0b. **五個運動控制大型模組深度盤點與重構順序**：[06 — 五模組重構深度盤點](06-five-module-refactor-deep-dive.md)。追清實際 callers、monolith 與 split API/RPC 的落差、測試及 release artifact，依賴順序拆分並退役過時研究政策。
 1. **已完成：固定研究資料範圍並重置歷史 session**：[清理紀錄](DONE/01-research-data-reset.md)。只刪除 `experiments/research/<session-id>/` 的 39 個已終止 session；程式、方法、工具、設定、部署收據與根目錄進度檔均保留。
 2. **Encoder/CAN 收發基礎設施**：保留單一 CAN owner，建立獨立接收與位置發送排程；先驗證 polling，再驗證 SERVO42D auto-return。先做到資料新鮮、收發可觀測和不互相阻塞，才用高刷新率數據判斷控制品質。
-3. **`T_ref` 路徑尺度**：以路徑長度正規化運動時間，移除「每次動作時間 T」作為直接操作選項。離線驗證路徑距離、`T_ref` 對實際規劃時間及規劃峰值的換算。
+3. **`T_ref` 路徑尺度**：固定同一規劃曲線，以單位球 `π` 弧度路徑時間作為速度尺度；先比較 100／200／500 Hz，再固定可用更新率逐步縮小 `T_ref`。不做速度 cap 階梯或 960°/s 達標要求；現有安全與可行性邊界不變。
 4. **已完成：分頁式控制面板**：[完成紀錄](DONE/03-panel-layout-and-control-modes.md)。操作與影像分頁、速度與姿態控制模式，以及後端 T_ref 契約已部署並完成運行讀回；證據與完成範圍見紀錄。
-5. **Phase 1 實機研究**：先固定一條可重現路徑，比較 100／200／500 Hz 位置命令更新率；選定可用值後固定更新率，逐步縮小 `T_ref`。每組後解除保持力矩，避免閒置發熱。
+5. **Phase 1 實機研究**：先固定一條可重現路徑，比較 100／200／500 Hz 位置命令更新率；選定可用值後固定更新率，逐步縮小 `T_ref`，用到位、停穩和重現結果找最快可用尺度。每組後解除保持力矩，遵守行程、driver／thermal、F5 座標與現有安全檢查。
 6. **Phase 1 泛化與封存**：用多條路徑、起返方向及雙軸目標重跑有效設定，完成資料完整性和可重現性檢查。
 7. **Phase 2/3 另立工作包**：Phase 2 直接 F5 位置串流以及 Phase 3 的追蹤／手機／搖桿輸入都必須重用同一套收發、資料時間戳與模式仲裁；不提前混入 Phase 1 的性能比較。
 
