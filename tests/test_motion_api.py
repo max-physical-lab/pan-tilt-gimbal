@@ -84,6 +84,7 @@ def bare_api() -> ApiState:
     api._experiment_lock = threading.RLock()
     api._experiment_session_id = None
     api._experiment_motion_mode = None
+    api._stationary_encoder_capture_reserved = False
     api._speed_generation_lock = threading.Lock()
     api._can_enabled_cache = {1: True, 2: True}
     api.motion_runtime = PlannedMotionRuntime()
@@ -96,6 +97,55 @@ def bare_api() -> ApiState:
     api._record_event = lambda *args, **kwargs: None
     api.request_status_refresh = lambda: None
     return api
+
+
+def test_stationary_encoder_capture_reserves_commands_and_emergency_stop_invalidates_first() -> None:
+    api = bare_api()
+    api._stationary_encoder_capture_reserved = True
+    calls = []
+    api.finish_stationary_encoder_capture = lambda **kwargs: calls.append(("invalidate", kwargs)) or {
+        "finalization": {"sealed": True}
+    }
+
+    status, rejected = api.dispatch_motor_command(
+        "/api/motor/enable", 1, lambda: calls.append(("enable", {})) or {"status": "ok"}
+    )
+    assert status == HTTPStatus.CONFLICT
+    assert rejected["status"] == "error"
+    assert calls == []
+    power_result = api.set_motor_power(False, manual_confirmation=True)
+    assert power_result["status"] == "capture_owns_can"
+    assert power_result["enabled"] is True
+    assert calls == []
+
+    status, stopped = api.dispatch_motor_command(
+        "/api/motor/stop", 1, lambda: calls.append(("stop", {})) or {"status": "stopped"}
+    )
+    assert status == HTTPStatus.OK
+    assert stopped["status"] == "stopped"
+    assert calls == [
+        ("invalidate", {"cancel": True, "emergency_stop": True}),
+        ("stop", {}),
+    ]
+
+
+def test_stationary_capture_reservation_serializes_against_gpio_power_mutation() -> None:
+    api = bare_api()
+    attempted = threading.Event()
+    results = []
+    worker = threading.Thread(target=lambda: (
+        attempted.set(),
+        results.append(api.set_motor_power(False, manual_confirmation=True)),
+    ))
+    with api._motor_command_gate:
+        worker.start()
+        assert attempted.wait(timeout=1)
+        api._stationary_encoder_capture_reserved = True
+    worker.join(timeout=1)
+
+    assert not worker.is_alive()
+    assert results[0]["status"] == "capture_owns_can"
+    assert api.motor_power.read().logical_on is True
 
 
 def test_position_speed_feedback_due_axis_selection_is_round_robin() -> None:
@@ -1488,6 +1538,74 @@ def test_motion_duration_study_http_start_translates_axis_waypoints() -> None:
             assert response.status == 202
         assert payload["experiment"]["state"] == "preflight"
         assert calls == [[{1: -20, 2: 30}]]
+    finally:
+        server.shutdown()
+        thread.join(timeout=2)
+        server.server_close()
+
+
+def test_stationary_encoder_capture_http_lifecycle_and_mutation_replay() -> None:
+    calls = []
+
+    class FakeCapture:
+        def start(self, *, poll_interval_ms=50):
+            calls.append(("start", poll_interval_ms))
+            return SimpleNamespace(as_dict=lambda: {"state": "capturing", "session_id": "stationary-1"})
+
+        def status(self):
+            return SimpleNamespace(as_dict=lambda: {"state": "capturing", "session_id": "stationary-1"})
+
+        def cancel(self):
+            calls.append(("cancel", None))
+            return SimpleNamespace(as_dict=lambda: {"state": "cancelled", "finalization": {"sealed": True}})
+
+        def finalize(self):
+            calls.append(("finalize", None))
+            return SimpleNamespace(as_dict=lambda: {"state": "completed", "finalization": {"sealed": True}})
+
+    state = SimpleNamespace(
+        stationary_encoder_capture=FakeCapture(),
+        start_stationary_encoder_capture=lambda interval: state.stationary_encoder_capture.start(
+            poll_interval_ms=interval
+        ).as_dict(),
+        finish_stationary_encoder_capture=lambda *, cancel: (
+            state.stationary_encoder_capture.cancel()
+            if cancel
+            else state.stationary_encoder_capture.finalize()
+        ).as_dict(),
+    )
+    server, thread, base_url = _serve_api(state)
+    try:
+        start = Request(
+            f"{base_url}/api/experiment/encoder-poll-capture",
+            data=b'{"action":"start","poll_interval_ms":50}',
+            headers=_mutation_headers(),
+            method="POST",
+        )
+        with urlopen(start, timeout=2) as response:
+            assert json.load(response)["capture"]["state"] == "capturing"
+
+        with urlopen(f"{base_url}/api/experiment/encoder-poll-capture/status", timeout=2) as response:
+            assert json.load(response)["capture"]["session_id"] == "stationary-1"
+
+        final_headers = _mutation_headers()
+        final_request = Request(
+            f"{base_url}/api/experiment/encoder-poll-capture",
+            data=b'{"action":"finalize"}',
+            headers=final_headers,
+            method="POST",
+        )
+        with urlopen(final_request, timeout=2) as response:
+            assert json.load(response)["capture"]["finalization"]["sealed"] is True
+        replay = Request(
+            f"{base_url}/api/experiment/encoder-poll-capture",
+            data=b'{"action":"finalize"}',
+            headers=final_headers,
+            method="POST",
+        )
+        with urlopen(replay, timeout=2) as response:
+            assert json.load(response)["capture"]["state"] == "completed"
+        assert calls == [("start", 50), ("finalize", None)]
     finally:
         server.shutdown()
         thread.join(timeout=2)

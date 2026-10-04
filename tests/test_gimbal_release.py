@@ -294,6 +294,14 @@ def test_control_runtime_artifact_closure_covers_api_imports_and_runtime_identit
 
     required_encoder_and_planner_modules = {
         "src/gimbalctl/can_owner_runtime.py",
+        "src/gimbalctl/phase1_study_archive.py",
+        "src/gimbalctl/phase1_study_archive_sealing.py",
+        "src/gimbalctl/phase1_study_archive_verification.py",
+        "src/gimbalctl/phase1_study_capture_session.py",
+        "src/gimbalctl/phase1_study_encoder_capture.py",
+        "src/gimbalctl/phase1_study_encoder_evidence.py",
+        "src/gimbalctl/phase1_study_evidence_session.py",
+        "src/gimbalctl/stationary_encoder_capture.py",
         "src/gimbalctl/can_rx_dispatcher.py",
         "src/gimbalctl/can_tx_scheduler.py",
         "src/gimbalctl/encoder_feedback.py",
@@ -741,7 +749,12 @@ def test_phase1_study_sources_are_exact_no_service_evidence_paths() -> None:
 
     assert release.PHASE1_STUDY_SOURCE_PATHS == expected_paths
     for path in expected_paths:
-        assert release.component_for_path(path) == "experiment-evidence"
+        expected_component = (
+            "gimbal-control-runtime"
+            if path in release.CONTROL_RUNTIME_PATHS
+            else "experiment-evidence"
+        )
+        assert release.component_for_path(path) == expected_component
 
     component = release.COMPONENTS["experiment-evidence"]
     assert component["supported"] is False
@@ -773,7 +786,9 @@ def test_phase1_study_paths_remain_in_selected_runtime_manifest_inventory(tmp_pa
 
     assert manifest["runtime_selection"]["component_id"] == "gimbal-control-runtime"
     evidence = next(item for item in manifest["components"] if item["id"] == "experiment-evidence")
-    assert set(evidence["changed_paths"]) == release.PHASE1_STUDY_SOURCE_PATHS
+    assert set(evidence["changed_paths"]) == (
+        release.PHASE1_STUDY_SOURCE_PATHS - release.CONTROL_RUNTIME_PATHS
+    )
     assert evidence["services"] == []
     assert evidence["restart_set"] == []
     assert evidence["transfer_artifacts"] == []
@@ -782,7 +797,10 @@ def test_phase1_study_paths_remain_in_selected_runtime_manifest_inventory(tmp_pa
     selected = release._selected_runtime_component(manifest)
     assert selected["id"] == "gimbal-control-runtime"
     assert selected["services"] == [release._service("pan-tilt-gimbal-api.service", "restart")]
-    assert set(selected["changed_paths"]).issubset(set(release.CONTROL_RUNTIME_ARTIFACTS))
+    assert release.PHASE1_STUDY_SOURCE_PATHS & release.CONTROL_RUNTIME_PATHS <= set(
+        selected["changed_paths"]
+    )
+    assert set(selected["changed_paths"]) <= set(release.CONTROL_RUNTIME_ARTIFACTS)
 
 
 def test_control_runtime_manifest_pins_exact_monolithic_artifacts_and_service(

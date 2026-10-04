@@ -46,7 +46,7 @@ APPROVED_CAMERA_STREAM_ENGINE_SHA256 = "946dce7690303ee33bfc78eaed7bd7e051dcea27
 CONTROL_RUNTIME_DEPLOYER = "deploy/deploy-gimbal-control-runtime-release.sh"
 APPROVED_CONTROL_RUNTIME_DEPLOYER_SHA256 = "54f0ef9e665c717163405b1039d454c9af60901badb80cb45a4ab10f93c52e10"
 CONTROL_RUNTIME_ENGINE = "tools/gimbal_control_runtime_deploy.py"
-APPROVED_CONTROL_RUNTIME_ENGINE_SHA256 = "562a02cf8ef8164da6a04c9b0ed3ad7b9dbdd58aa430e67c002ab0cc16de1674"
+APPROVED_CONTROL_RUNTIME_ENGINE_SHA256 = "81f77b42f927bc739b99b6b3e728fccd5f46359ce9f45c9d1c3d73822ba27f9b"
 CONTROL_RUNTIME_ARTIFACTS = (
     "src/gimbalctl/__init__.py",
     "src/gimbalctl/axis_calibration.py",
@@ -81,6 +81,14 @@ CONTROL_RUNTIME_ARTIFACTS = (
     "src/gimbalctl/motion_duration_study_runtime.py",
     "src/gimbalctl/mutation_idempotency.py",
     "src/gimbalctl/release_identity.py",
+    "src/gimbalctl/phase1_study_archive.py",
+    "src/gimbalctl/phase1_study_archive_sealing.py",
+    "src/gimbalctl/phase1_study_archive_verification.py",
+    "src/gimbalctl/phase1_study_capture_session.py",
+    "src/gimbalctl/phase1_study_encoder_capture.py",
+    "src/gimbalctl/phase1_study_encoder_evidence.py",
+    "src/gimbalctl/phase1_study_evidence_session.py",
+    "src/gimbalctl/stationary_encoder_capture.py",
     "tools/gimbal_control_api.py",
     "tools/gimbal_camera_host.py",
 )
@@ -842,6 +850,14 @@ CONTROL_RUNTIME_PATHS = {
     "src/gimbalctl/motion_duration_study_runtime.py",
     "src/gimbalctl/mutation_idempotency.py",
     "src/gimbalctl/release_identity.py",
+    "src/gimbalctl/phase1_study_archive.py",
+    "src/gimbalctl/phase1_study_archive_sealing.py",
+    "src/gimbalctl/phase1_study_archive_verification.py",
+    "src/gimbalctl/phase1_study_capture_session.py",
+    "src/gimbalctl/phase1_study_encoder_capture.py",
+    "src/gimbalctl/phase1_study_encoder_evidence.py",
+    "src/gimbalctl/phase1_study_evidence_session.py",
+    "src/gimbalctl/stationary_encoder_capture.py",
     "tools/gimbal_control_start_guard.py",
     "tools/gimbal_control_api.py",
     "tools/gimbal_camera_host.py",

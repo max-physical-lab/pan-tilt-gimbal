@@ -1,0 +1,351 @@
+"""Owner-backed stationary polling and raw Encoder evidence capture.
+
+The service coordinates an existing CAN owner's 0x35 poll scheduler and the
+Phase 1 append-only evidence pipeline. It never opens CAN or changes motor
+state. A caller supplies the live owner, stationary preflight, and archive
+root.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import threading
+import time
+import uuid
+from pathlib import Path
+from typing import Any, Callable, Mapping, Protocol
+
+from .phase1_study_encoder_capture import EncoderSampleWindowSource
+from .phase1_study_evidence_session import (
+    Phase1StudyEvidenceFinalization,
+    Phase1StudyEvidenceSession,
+)
+
+
+class PollingOwner(Protocol):
+    """The minimal already-running CAN owner boundary needed for polling."""
+
+    @property
+    def running(self) -> bool: ...
+
+    @property
+    def encoder_feedback(self) -> EncoderSampleWindowSource: ...
+
+    def request_encoder_poll_if_due(
+        self, node_id: int, *, interval_seconds: float, write_timeout: float
+    ) -> object | None: ...
+
+
+Preflight = Callable[[], Mapping[str, Any]]
+CurrentOwner = Callable[[], PollingOwner | None]
+
+
+@dataclass(frozen=True, slots=True)
+class StationaryCaptureSnapshot:
+    session_id: str | None
+    state: str
+    poll_interval_ms: int | None
+    poll_requests_accepted: Mapping[int, int]
+    poll_request_skips: Mapping[int, int]
+    owner_identity_stable: bool | None
+    evidence: Mapping[str, Any] | None
+    finalization: Mapping[str, Any] | None
+    error: str | None
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "session_id": self.session_id,
+            "state": self.state,
+            "poll_interval_ms": self.poll_interval_ms,
+            "poll_requests_accepted": {str(k): v for k, v in self.poll_requests_accepted.items()},
+            "poll_request_skips": {str(k): v for k, v in self.poll_request_skips.items()},
+            "owner_identity_stable": self.owner_identity_stable,
+            "evidence": None if self.evidence is None else dict(self.evidence),
+            "finalization": None if self.finalization is None else dict(self.finalization),
+            "error": self.error,
+        }
+
+
+class StationaryEncoderCaptureSession:
+    """Poll and archive every ring sample while pinned to one relaxed owner."""
+
+    def __init__(
+        self,
+        *,
+        archive_root: Path,
+        preflight: Preflight,
+        current_owner: CurrentOwner,
+        poll_interval_ms: int = 50,
+        monotonic: Callable[[], float] = time.monotonic,
+    ) -> None:
+        if type(poll_interval_ms) is not int or not 20 <= poll_interval_ms <= 1000:
+            raise ValueError("poll_interval_ms must be an integer from 20 to 1000")
+        self.session_id = f"stationary-encoder-{uuid.uuid4().hex}"
+        self.archive_root = Path(archive_root)
+        self.preflight = preflight
+        self.current_owner = current_owner
+        self.poll_interval_ms = poll_interval_ms
+        self._monotonic = monotonic
+        self._lock = threading.RLock()
+        self._stop = threading.Event()
+        self._worker: threading.Thread | None = None
+        self._owner: PollingOwner | None = None
+        self._state = "created"
+        self._error: str | None = None
+        self._accepted: dict[int, int] = {}
+        self._skipped: dict[int, int] = {}
+        self._evidence: Phase1StudyEvidenceSession | None = None
+        self._finalization: Phase1StudyEvidenceFinalization | None = None
+        self._finish_outcome: str | None = None
+
+    def start(self) -> StationaryCaptureSnapshot:
+        with self._lock:
+            if self._state != "created":
+                raise RuntimeError("stationary Encoder capture can only start once")
+        try:
+            result = dict(self.preflight())
+            if result.get("ready") is not True:
+                raise RuntimeError(str(result.get("reason", "stationary capture preflight failed")))
+            owner = self.current_owner()
+            if owner is None or not owner.running:
+                raise RuntimeError("the existing CAN owner is not running")
+            feedback = owner.encoder_feedback
+            axes_to_node = dict(feedback.axis_to_node)
+            if not axes_to_node:
+                raise RuntimeError("the existing CAN owner has no configured Encoder axes")
+            if result.get("axes_to_node") != axes_to_node:
+                raise RuntimeError("preflight axes do not match the live Encoder feedback source")
+            self._owner = owner
+            self._accepted = {node: 0 for node in axes_to_node.values()}
+            self._skipped = {node: 0 for node in axes_to_node.values()}
+            def current_feedback() -> EncoderSampleWindowSource | None:
+                active_owner = self.current_owner()
+                return None if active_owner is None else active_owner.encoder_feedback
+
+            self._evidence = Phase1StudyEvidenceSession(
+                session_directory=self.archive_root / self.session_id,
+                session_id=self.session_id,
+                current_feedback=current_feedback,
+            )
+            self._evidence.start()
+            self._append_event("stationary_polling_started", {
+                "poll_interval_ms": self.poll_interval_ms,
+                "axes_to_node": {str(axis): node for axis, node in axes_to_node.items()},
+                "stationary_preflight": dict(result),
+            })
+            with self._lock:
+                self._state = "capturing"
+                self._worker = threading.Thread(
+                    target=self._poll_loop,
+                    name=f"stationary-encoder-{self.session_id[-12:]}",
+                    daemon=False,
+                )
+                self._worker.start()
+            return self.status()
+        except Exception as error:
+            with self._lock:
+                self._state = "failed"
+                self._error = f"{type(error).__name__}: {error}"
+            if self._evidence is not None:
+                try:
+                    self._finish("failed")
+                except Exception as finalize_error:
+                    self._error = f"{self._error}; finalize: {type(finalize_error).__name__}: {finalize_error}"
+            raise
+
+    def cancel(self) -> StationaryCaptureSnapshot:
+        return self._finish("cancelled")
+
+    def finalize(self) -> StationaryCaptureSnapshot:
+        return self._finish("completed")
+
+    def status(self) -> StationaryCaptureSnapshot:
+        with self._lock:
+            evidence_session = self._evidence
+            owner = self._owner
+            state = self._state
+            error = self._error
+            finalization = self._finalization
+            accepted = dict(self._accepted)
+            skipped = dict(self._skipped)
+        evidence_snapshot: Mapping[str, Any] | None = None
+        if evidence_session is not None:
+            snapshot = evidence_session.snapshot()
+            evidence_snapshot = {
+                "started": snapshot.started,
+                "capture_closed": snapshot.capture_closed,
+                "archive_finalized": snapshot.archive_finalized,
+                "workers_running": snapshot.workers_running,
+                "complete": snapshot.complete,
+                "accepted_encoder_samples": snapshot.accepted_encoder_samples,
+                "written_encoder_samples": snapshot.written_encoder_samples,
+                "manifest_state": snapshot.manifest_state,
+                "reasons": list(snapshot.reasons),
+                "archive_directory": str(evidence_session.archive_root / self.session_id),
+            }
+        owner_stable = None if owner is None else self.current_owner() is owner
+        return StationaryCaptureSnapshot(
+            session_id=self.session_id,
+            state=state,
+            poll_interval_ms=self.poll_interval_ms,
+            poll_requests_accepted=accepted,
+            poll_request_skips=skipped,
+            owner_identity_stable=owner_stable,
+            evidence=evidence_snapshot,
+            finalization=None if finalization is None else _finalization_dict(finalization),
+            error=error,
+        )
+
+    def _poll_loop(self) -> None:
+        assert self._owner is not None
+        interval_seconds = self.poll_interval_ms / 1000.0
+        nodes = tuple(self._owner.encoder_feedback.axis_to_node.values())
+        try:
+            while not self._stop.is_set():
+                if self.current_owner() is not self._owner:
+                    raise RuntimeError("CAN owner was replaced during stationary Encoder capture")
+                assert self._evidence is not None
+                self._evidence.assert_healthy()
+                cycle_started = self._monotonic()
+                for node_id in nodes:
+                    if self._stop.is_set():
+                        break
+                    ticket = self._owner.request_encoder_poll_if_due(
+                        node_id,
+                        interval_seconds=interval_seconds,
+                        write_timeout=min(0.02, interval_seconds / 2),
+                    )
+                    with self._lock:
+                        target = self._accepted if ticket is not None else self._skipped
+                        target[node_id] = target.get(node_id, 0) + 1
+                elapsed = self._monotonic() - cycle_started
+                self._stop.wait(max(0.001, interval_seconds - elapsed))
+        except Exception as error:
+            with self._lock:
+                self._error = f"{type(error).__name__}: {error}"
+                self._state = "failed"
+            self._stop.set()
+
+    def _finish(self, outcome: str) -> StationaryCaptureSnapshot:
+        with self._lock:
+            if self._finalization is not None:
+                return self.status()
+            if self._state == "created":
+                raise RuntimeError("stationary Encoder capture has not started")
+            if self._state not in {"failed", "completed", "cancelled"}:
+                self._state = "finalizing"
+            if self._finish_outcome is None:
+                self._finish_outcome = outcome
+            outcome = self._finish_outcome
+            self._stop.set()
+            worker = self._worker
+        if worker is not None:
+            worker.join(timeout=5.0)
+            if worker.is_alive():
+                with self._lock:
+                    self._state = "finalization_pending"
+                    self._error = "poll worker did not stop within 5 seconds; archive remains partial"
+                return self.status()
+        evidence = self._evidence
+        if evidence is None:
+            raise RuntimeError("stationary Encoder capture has no evidence session")
+        self._append_event("stationary_polling_finished", {
+            "outcome": outcome,
+            "poll_requests_accepted": {str(k): v for k, v in self._accepted.items()},
+            "poll_request_skips": {str(k): v for k, v in self._skipped.items()},
+        })
+        result = evidence.finish(session_outcome=outcome, cleanup_confirmed=True)
+        with self._lock:
+            self._finalization = result
+            if self._state != "failed":
+                self._state = outcome if result.sealed else "finalization_pending"
+            if result.reasons and self._error is None:
+                self._error = "; ".join(result.reasons)
+        return self.status()
+
+    def invalidate_for_control_stop(self) -> StationaryCaptureSnapshot:
+        """Finalize as cancelled before an emergency stop changes the sample conditions."""
+        self._append_event("stationary_capture_invalidated_by_emergency_stop", {
+            "reason": "motor stop command interrupted stationary capture conditions",
+        })
+        return self.cancel()
+
+    def _append_event(self, name: str, data: dict[str, Any]) -> None:
+        if self._evidence is not None:
+            self._evidence.append_event(name, monotonic_ns=time.monotonic_ns(), data=data)
+
+
+class StationaryEncoderCaptureService:
+    """Single-active-session manager for the API boundary."""
+
+    def __init__(
+        self,
+        *,
+        archive_root: Path,
+        preflight: Preflight,
+        current_owner: CurrentOwner,
+    ) -> None:
+        self.archive_root = Path(archive_root)
+        self.preflight = preflight
+        self.current_owner = current_owner
+        self._lock = threading.RLock()
+        self._session: StationaryEncoderCaptureSession | None = None
+
+    def start(self, *, poll_interval_ms: int = 50) -> StationaryCaptureSnapshot:
+        with self._lock:
+            if self._session is not None:
+                prior = self._session.status()
+                sealed = bool(prior.finalization and prior.finalization.get("sealed") is True)
+                if prior.state in {"created", "capturing", "finalizing", "finalization_pending"} or (
+                    prior.state == "failed" and not sealed
+                ):
+                    raise RuntimeError("a stationary Encoder capture session is already active")
+            session = StationaryEncoderCaptureSession(
+                archive_root=self.archive_root,
+                preflight=self.preflight,
+                current_owner=self.current_owner,
+                poll_interval_ms=poll_interval_ms,
+            )
+            self._session = session
+        return session.start()
+
+    def cancel(self) -> StationaryCaptureSnapshot:
+        return self._required_session().cancel()
+
+    def finalize(self) -> StationaryCaptureSnapshot:
+        return self._required_session().finalize()
+
+    def invalidate_for_control_stop(self) -> StationaryCaptureSnapshot:
+        return self._required_session().invalidate_for_control_stop()
+
+    def status(self) -> StationaryCaptureSnapshot:
+        with self._lock:
+            session = self._session
+        return StationaryCaptureSnapshot(
+            session_id=None,
+            state="idle",
+            poll_interval_ms=None,
+            poll_requests_accepted={},
+            poll_request_skips={},
+            owner_identity_stable=None,
+            evidence=None,
+            finalization=None,
+            error=None,
+        ) if session is None else session.status()
+
+    def _required_session(self) -> StationaryEncoderCaptureSession:
+        with self._lock:
+            session = self._session
+        if session is None:
+            raise RuntimeError("no stationary Encoder capture session exists")
+        return session
+
+
+def _finalization_dict(result: Phase1StudyEvidenceFinalization) -> dict[str, Any]:
+    manifest = result.manifest
+    return {
+        "sealed": result.sealed,
+        "complete": result.complete,
+        "manifest_state": None if manifest is None else manifest.get("state"),
+        "reasons": list(result.reasons),
+    }

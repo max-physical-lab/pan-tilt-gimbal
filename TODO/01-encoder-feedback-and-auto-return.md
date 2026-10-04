@@ -105,3 +105,9 @@ uv run python tools/phase1_encoder_archive_report.py /path/to/encoder-evidence/<
 軟體接線、owner-bound auto-return 設定／讀回端點及 fake-bus/API contract tests 已存在。Encoder/CAN 模組 `can_owner_runtime.py`、`can_rx_dispatcher.py`、`can_tx_scheduler.py`、`encoder_feedback.py`、`encoder_velocity.py` 均已列入 canonical monolithic control-runtime artifact closure；`CONTROL_RUNTIME_ARTIFACTS`、本機與遠端 deployer 的有序檔案清單由 `tests/test_gimbal_release.py::test_control_runtime_artifact_closure_covers_api_imports_and_runtime_identity` 核對一致。這只證明目前 source 和發布清單涵蓋這些檔案，不代表它們已發布或正在 Lyra 上運行。
 
 Lyra runtime readback 和實機 polling／auto-return 量測尚未進行：靜止、低速及雙軸 polling baseline、負載下 TX/RX 頻率與 sample age、auto-return 實際週期／漏幀／停用清理，以及可由實機 raw samples 重現的分析仍待完成。不得把 20 ms polling 設定或 auto-return 請求週期當成實際收到的頻率。Poll 仍是 best-effort telemetry，不提供和每筆 F5 一對一的回讀，也不是 planner 閉迴路回授；本計畫維持未完成。
+
+## Owner-backed 靜止 polling capture（軟體切片完成，未部署／未實機驗證）
+
+透過既有 monolithic CAN owner 增加 `POST /api/experiment/encoder-poll-capture`（`start`／`cancel`／`finalize`）及 `GET /api/experiment/encoder-poll-capture/status`。服務只向 owner 的有界 poll scheduler 提交 0x35 查詢，再由既有 RX ring 與 Phase 1 append-only evidence/archive 保存每筆實收 frame；不另開 CAN、也不切換馬達電源、使能或位置。預設每軸請求間隔 50 ms，可在 20–1000 ms 設定。起始檢查須讀回 GPIO17 開啟、兩軸 CAN disabled、RPM=0、沒有 position reference／motion／速度 lease，且每軸 auto-return 已確認 disabled。擷取期間保留單一 session，阻擋一般馬達、位置、auto-return 與 GPIO17 變更；安全 stop 會先寫入失效事件並以 cancelled outcome 封存為 partial，再送 stop。Owner 更換、capture ring 缺序和 archive 丟列會保留為明確 partial 原因。每筆 frame 保存收到時間、來源、process receive sequence、request sequence 與完整 0x35 frame bytes。
+
+**完成邊界：**此切片提供可重現的靜止 polling 原始資料工作流及 API contract，不是實機讀取率結果。程式與發行閉包測試通過後仍需發布 monolithic control runtime，再從 Lyra 以 relaxed motors 執行 session；實際 frame 間隔、請求回覆缺失、ring/archive gap 和 manifest 完整性須以生成的資料分析，之後才能進入 auto-return A/B 或運動中的交錯負載測試。資料會存於 observer 的現有實驗根目錄，API status 回傳 session archive path；離線報表可直接讀 manifest.v1 archive。

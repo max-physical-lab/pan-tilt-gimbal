@@ -25,7 +25,7 @@ from typing import Any
 
 
 TARGET = "chenliangyu@100.99.30.38"
-ADAPTER_VERSION = "2"
+ADAPTER_VERSION = "3"
 ARTIFACT_PATHS = (
     "src/gimbalctl/__init__.py",
     "src/gimbalctl/axis_calibration.py",
@@ -60,6 +60,14 @@ ARTIFACT_PATHS = (
     "src/gimbalctl/motion_duration_study_runtime.py",
     "src/gimbalctl/mutation_idempotency.py",
     "src/gimbalctl/release_identity.py",
+    "src/gimbalctl/phase1_study_archive.py",
+    "src/gimbalctl/phase1_study_archive_sealing.py",
+    "src/gimbalctl/phase1_study_archive_verification.py",
+    "src/gimbalctl/phase1_study_capture_session.py",
+    "src/gimbalctl/phase1_study_encoder_capture.py",
+    "src/gimbalctl/phase1_study_encoder_evidence.py",
+    "src/gimbalctl/phase1_study_evidence_session.py",
+    "src/gimbalctl/stationary_encoder_capture.py",
     "tools/gimbal_control_api.py",
     "tools/gimbal_camera_host.py",
 )
@@ -76,7 +84,7 @@ from urllib.request import Request, urlopen
 
 TARGET_HOST = "Lyra"
 TAILNET_IP = "100.99.30.38"
-ADAPTER_VERSION = "2"
+ADAPTER_VERSION = "3"
 API_URL = "http://100.99.30.38:8765/api/status"
 ROOT = Path("/home/chenliangyu/pan-tilt-gimbal")
 RELEASES = ROOT / "releases"

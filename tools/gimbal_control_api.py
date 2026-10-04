@@ -51,6 +51,7 @@ from gimbalctl.can_owner_runtime import (  # noqa: E402
 from gimbalctl.can_tx_scheduler import PositionWriteReceipt  # noqa: E402
 from gimbalctl.encoder_velocity import EncoderVelocityEstimator, EncoderVelocityTracker  # noqa: E402
 from gimbalctl.encoder_feedback import AutoReturnCleanupError  # noqa: E402
+from gimbalctl.stationary_encoder_capture import StationaryEncoderCaptureService  # noqa: E402
 from gimbalctl.axis_calibration import (  # noqa: E402
     PAN_GEAR_REDUCTION_RATIO,
     motor_degrees_to_platform_degrees,
@@ -135,6 +136,14 @@ CONTROL_RUNTIME_ARTIFACT_PATHS = (
     ROOT / "src" / "gimbalctl" / "motion_duration_study_runtime.py",
     ROOT / "src" / "gimbalctl" / "mutation_idempotency.py",
     ROOT / "src" / "gimbalctl" / "release_identity.py",
+    ROOT / "src" / "gimbalctl" / "phase1_study_archive.py",
+    ROOT / "src" / "gimbalctl" / "phase1_study_archive_sealing.py",
+    ROOT / "src" / "gimbalctl" / "phase1_study_archive_verification.py",
+    ROOT / "src" / "gimbalctl" / "phase1_study_capture_session.py",
+    ROOT / "src" / "gimbalctl" / "phase1_study_encoder_capture.py",
+    ROOT / "src" / "gimbalctl" / "phase1_study_encoder_evidence.py",
+    ROOT / "src" / "gimbalctl" / "phase1_study_evidence_session.py",
+    ROOT / "src" / "gimbalctl" / "stationary_encoder_capture.py",
     ROOT / "tools" / "gimbal_camera_host.py",
 )
 
@@ -536,6 +545,12 @@ class ApiState:
         self._experiment_lock = threading.RLock()
         self._experiment_session_id: str | None = None
         self._experiment_motion_mode: str | None = None
+        self._stationary_encoder_capture_reserved = False
+        self.stationary_encoder_capture = StationaryEncoderCaptureService(
+            archive_root=EXPERIMENT_DATA_ROOT,
+            preflight=self._stationary_encoder_capture_preflight,
+            current_owner=lambda: self._can_owner,
+        )
         self.experiment_runtime = SineSweepRuntime(
             experiment_root=EXPERIMENT_DATA_ROOT,
             preflight=self._experiment_preflight,
@@ -1198,6 +1213,13 @@ class ApiState:
             is_stop = path == "/api/motor/stop" or (
                 path == "/api/motor/speed" and speed_rpm == 0
             )
+            if getattr(self, "_stationary_encoder_capture_reserved", False):
+                if not is_stop:
+                    return HTTPStatus.CONFLICT, {
+                        "status": "error",
+                        "message": "stationary Encoder capture owns CAN polling; finish or cancel it before motor commands",
+                    }
+                self.finish_stationary_encoder_capture(cancel=True, emergency_stop=True)
             with self._experiment_lock:
                 active_mode = self._experiment_motion_mode
             if active_mode in {"motion_speed_ladder", "motion_duration_study"} and is_stop:
@@ -1256,6 +1278,13 @@ class ApiState:
 
         _validate_axis(node_id)
         with self._motor_command_gate:
+            if getattr(self, "_stationary_encoder_capture_reserved", False):
+                if path != "/api/motion/position/stop":
+                    return HTTPStatus.CONFLICT, {
+                        "status": "error",
+                        "message": "stationary Encoder capture owns CAN polling; finish or cancel it before motion commands",
+                    }
+                self.finish_stationary_encoder_capture(cancel=True, emergency_stop=True)
             with self._experiment_lock:
                 if self._experiment_session_id is not None:
                     return HTTPStatus.CONFLICT, {
@@ -1272,6 +1301,89 @@ class ApiState:
             ) or (isinstance(motion, dict) and motion.get("released") is False):
                 return HTTPStatus.CONFLICT, result
             return HTTPStatus.OK, result
+
+    def _stationary_encoder_capture_preflight(self) -> dict[str, Any]:
+        """Verify relaxed, stationary drives and disabled auto-return via the sole owner."""
+        if not self.motor_power.read().logical_on:
+            return {"ready": False, "reason": "motor_power_gpio17_is_off"}
+        if self.motion_runtime.has_active_motion() or any(
+            self.motion_runtime.has_reference(node_id) for node_id in AXES
+        ):
+            return {"ready": False, "reason": "planned_motion_or_reference_is_active"}
+        if self._active_speed_nodes():
+            return {"ready": False, "reason": "speed_control_lease_is_active"}
+        with self._experiment_lock:
+            if self._experiment_session_id is not None:
+                return {"ready": False, "reason": "another_experiment_owns_can"}
+        if not self.io_lock.acquire(timeout=CAN_COMMAND_TIMEOUT):
+            return {"ready": False, "reason": "can_control_channel_busy"}
+        try:
+            with self.bus_session() as bus:
+                owner = self._can_owner
+                if owner is None or not owner.running:
+                    return {"ready": False, "reason": "existing_can_owner_not_running"}
+                axis_to_node = dict(owner.encoder_feedback.axis_to_node)
+                axis_state: dict[str, dict[str, Any]] = {}
+                for axis, node_id in axis_to_node.items():
+                    enabled = bus.read_enable(node_id, timeout=CAN_STATUS_TIMEOUT)
+                    speed = bus.read_speed(node_id, timeout=CAN_STATUS_TIMEOUT, collect_window=0.0)
+                    axis_state[str(axis)] = {
+                        "node_id": node_id,
+                        "can_enabled": enabled,
+                        "speed_rpm": int(speed.rpm),
+                    }
+                    if enabled is not False or speed.rpm != 0:
+                        return {
+                            "ready": False,
+                            "reason": f"axis_{axis}_must_be_disabled_and_stopped",
+                            "axes": axis_state,
+                        }
+                metrics = owner.encoder_feedback.metrics().axes
+                auto_return = {str(axis): metrics[axis].auto_return_state for axis in axis_to_node}
+                if any(state != "disabled" for state in auto_return.values()):
+                    return {
+                        "ready": False,
+                        "reason": "auto_return_not_confirmed_disabled",
+                        "auto_return": auto_return,
+                    }
+                return {
+                    "ready": True,
+                    "axes_to_node": axis_to_node,
+                    "axes": axis_state,
+                    "auto_return": auto_return,
+                    "motor_power_gpio17_on": True,
+                    "motor_commands_sent": False,
+                }
+        finally:
+            self.io_lock.release()
+
+    def start_stationary_encoder_capture(self, poll_interval_ms: int = 50) -> dict[str, Any]:
+        with self._motor_command_gate:
+            if getattr(self, "_stationary_encoder_capture_reserved", False):
+                raise RuntimeError("a stationary Encoder capture already owns CAN polling")
+            self._stationary_encoder_capture_reserved = True
+            try:
+                return self.stationary_encoder_capture.start(poll_interval_ms=poll_interval_ms).as_dict()
+            except Exception:
+                capture = self.stationary_encoder_capture.status().as_dict()
+                if capture.get("evidence") is None:
+                    self._stationary_encoder_capture_reserved = False
+                raise
+
+    def finish_stationary_encoder_capture(
+        self, *, cancel: bool, emergency_stop: bool = False
+    ) -> dict[str, Any]:
+        with self._motor_command_gate:
+            if emergency_stop:
+                capture_result = self.stationary_encoder_capture.invalidate_for_control_stop()
+            elif cancel:
+                capture_result = self.stationary_encoder_capture.cancel()
+            else:
+                capture_result = self.stationary_encoder_capture.finalize()
+            result = capture_result.as_dict()
+            if result.get("finalization", {}).get("sealed") is True:
+                self._stationary_encoder_capture_reserved = False
+            return result
 
     def capture_position_reference(
         self,
@@ -1342,6 +1454,12 @@ class ApiState:
         if not self.motor_power.read().logical_on:
             return {"status": "blocked", "node_id": node_id, "reason": "motor_power_gpio17_is_off"}
         with self._motor_command_gate:
+            if getattr(self, "_stationary_encoder_capture_reserved", False):
+                return {
+                    "status": "blocked",
+                    "node_id": node_id,
+                    "reason": "stationary_encoder_capture_owns_can_polling",
+                }
             with self._experiment_lock:
                 if self._experiment_session_id is not None:
                     return {"status": "busy", "node_id": node_id, "reason": "experiment_owns_can"}
@@ -2162,6 +2280,12 @@ class ApiState:
             raise ValueError("period_ms must be an integer from 0 to 65535; zero disables auto-return")
 
         with self._motor_command_gate:
+            if getattr(self, "_stationary_encoder_capture_reserved", False):
+                return HTTPStatus.CONFLICT, {
+                    "status": "blocked",
+                    "node_id": node_id,
+                    "reason": "stationary_encoder_capture_owns_can_polling",
+                }
             with self._experiment_lock:
                 if self._experiment_session_id is not None:
                     return HTTPStatus.CONFLICT, {
@@ -4784,6 +4908,25 @@ class ApiState:
         *,
         manual_confirmation: bool = False,
     ) -> dict[str, Any]:
+        """Serialize GPIO17 changes against an active stationary capture."""
+        with self._motor_command_gate:
+            if getattr(self, "_stationary_encoder_capture_reserved", False):
+                return {
+                    "status": "capture_owns_can",
+                    "enabled": self.motor_power.read().logical_on,
+                    "reason": "finish or cancel the stationary Encoder capture before changing GPIO17",
+                }
+            return self._set_motor_power_unlocked(
+                enabled,
+                manual_confirmation=manual_confirmation,
+            )
+
+    def _set_motor_power_unlocked(
+        self,
+        enabled: bool,
+        *,
+        manual_confirmation: bool = False,
+    ) -> dict[str, Any]:
         """Control LR7843 power; physical OFF is an explicit manual action.
 
         Automatic recovery never calls this method with ``enabled=False``.
@@ -5226,6 +5369,12 @@ class Handler(BaseHTTPRequestHandler):
             if path in {"/api/experiment/sine-matrix", "/api/experiment/sine-matrix/status"}:
                 self._json(HTTPStatus.OK, {"status": "ok", "experiment": self.state.experiment_runtime.snapshot()})
                 return
+            if path == "/api/experiment/encoder-poll-capture/status":
+                self._json(HTTPStatus.OK, {
+                    "status": "ok",
+                    "capture": self.state.stationary_encoder_capture.status().as_dict(),
+                })
+                return
             if path in {
                 "/api/experiment/motion-duration-study",
                 "/api/experiment/motion-duration-study/status",
@@ -5452,7 +5601,42 @@ class Handler(BaseHTTPRequestHandler):
     def _dispatch_post_request(self, payload: dict[str, Any], path: str) -> None:
         client = self.client_address[0] if self.client_address else None
         try:
+            if path == "/api/experiment/encoder-poll-capture":
+                try:
+                    action = payload.get("action")
+                    if action == "start":
+                        if set(payload) - {"action", "poll_interval_ms"}:
+                            raise ValueError("start accepts action and optional poll_interval_ms")
+                        interval = payload.get("poll_interval_ms", 50)
+                        if type(interval) is not int:
+                            raise ValueError("poll_interval_ms must be an integer")
+                        capture = self.state.start_stationary_encoder_capture(interval)
+                    elif action == "cancel":
+                        if set(payload) != {"action"}:
+                            raise ValueError("cancel accepts only action")
+                        capture = self.state.finish_stationary_encoder_capture(cancel=True)
+                    elif action == "finalize":
+                        if set(payload) != {"action"}:
+                            raise ValueError("finalize accepts only action")
+                        capture = self.state.finish_stationary_encoder_capture(cancel=False)
+                    else:
+                        raise ValueError("action must be start, cancel, or finalize")
+                except ValueError as error:
+                    self._json(HTTPStatus.BAD_REQUEST, {"status": "error", "message": str(error)})
+                    return
+                except RuntimeError as error:
+                    self._json(HTTPStatus.CONFLICT, {"status": "error", "message": str(error)})
+                    return
+                self._json(HTTPStatus.OK, {"status": "ok", "capture": capture})
+                return
             if path == "/api/motor/encoder-auto-return":
+                with self.state._motor_command_gate:
+                    if getattr(self.state, "_stationary_encoder_capture_reserved", False):
+                        self._json(HTTPStatus.CONFLICT, {
+                            "status": "error",
+                            "message": "stationary Encoder capture owns CAN polling",
+                        })
+                        return
                 if set(payload) != {"node_id", "period_ms"}:
                     raise ValueError("payload must contain exactly node_id and period_ms")
                 status, result = self.state.set_encoder_auto_return(
@@ -5740,10 +5924,10 @@ class Handler(BaseHTTPRequestHandler):
                     if not enabled
                     else False
                 )
-                result = self.state.set_motor_power(
-                    enabled,
-                    manual_confirmation=manual_confirmation,
-                )
+                result = self.state.set_motor_power(enabled, manual_confirmation=manual_confirmation)
+                if result.get("status") == "capture_owns_can":
+                    self._json(HTTPStatus.CONFLICT, result)
+                    return
             elif path == "/api/power/fan":
                 result = self.state.set_fan(self._required_bool(payload, "enabled"))
             elif path == "/api/camera/power":
