@@ -80,7 +80,7 @@ uv run python tools/gimbal_encoder_log_report.py /path/to/run/encoder.jsonl --st
 
 **判讀限制：**既有 `encoder.jsonl` 記錄的是 API 當時取得的 latest sample snapshot，不保證封存每一個收到的 0x35 frame。因此報告頻率名稱是「archived-observation rate」，不能當成馬達完整 CAN RX 率；序號缺口表示該序號未出現在這份封存，不能據此宣稱 CAN 丟幀。Monotonic 時間只可在同一主機開機／session 範圍內比較。速度階梯工具的 `encoder-readbacks.jsonl` 是 0x31 motion trace，不是這個工具的輸入。
 
-這個離線工具與合成 fixture 測試完成，只完成可重算分析的軟體基礎。後續已在 Lyra 完成一輪 50 ms 設定的靜止 polling canary，結果記於下方「實機靜止 polling canary」；這只覆蓋單次靜止取樣，不代表 polling 最大速率、運動負載或 auto-return 已驗證。
+這個離線工具與合成 fixture 測試完成，只完成可重算分析的軟體基礎。Lyra 已完成兩輪 50 ms 設定的靜止 polling canary；第二輪新增 matched software poll request-to-receive latency 證據，記於下方。兩輪都不代表 polling 最大速率或運動負載已驗證。
 
 ## Phase 1 full-frame Encoder archive 報表（離線軟體切片完成）
 
@@ -96,7 +96,7 @@ uv run python tools/phase1_encoder_archive_report.py /path/to/encoder-evidence/<
 
 報表另外整理 `encoder_ring_gap`、`encoder_archive_incomplete` 的捕捉／寫檔失敗資訊、manifest 的 accepted/written 差額及跨兩個 JSONL 檔的 archive ingestion sequence 缺口。process sequence gap 和明確 ring-gap event 可能描述同一批缺列，不可把不同欄位直接相加。`software_receive_sequence` 是此控制 process 配發的接收樣本序號，不是 SERVO42D 裝置 frame counter；archive／ring 缺口表示軟體擷取或保存沒有留下某些記錄，不能單獨證明 CAN 線上丟包。即使 manifest 雜湊完整，封存觀測率也不是完整 CAN RX 頻率或驅動器實際發送頻率。
 
-**完成邊界：**這完成 manifest.v1 full-frame evidence 的離線完整性檢查和可重算統計工具，對合成的完整、partial、缺欄、錯誤 JSONL、缺 artifact、重複／倒退 timestamp、process/ring/archive gap cases 有專項測試。工作包 B 現有一輪 Lyra owner-backed 靜止 polling canary，但不包含運動中的 polling；工作包 C 的 auto-return 實際週期、A/B、停用與重啟清理，以及工作包 D 的低速／雙軸負載 RX/TX 交錯和資料新鮮度仍待實測。因此 TODO/01 仍未完成。
+**完成邊界：**這完成 manifest.v1 full-frame evidence 的離線完整性檢查和可重算統計工具，對合成的完整、partial、缺欄、錯誤 JSONL、缺 artifact、重複／倒退 timestamp、process/ring/archive gap cases 有專項測試。工作包 B 現有兩輪 Lyra owner-backed 靜止 polling canary，但不包含運動中的 polling；工作包 C 的 auto-return 實際週期、A/B、停用與重啟清理，以及工作包 D 的低速／雙軸負載 RX/TX 交錯和資料新鮮度仍待實測。因此 TODO/01 仍未完成。
 
 ## 軟體接線與發布閉包進度（更新 2026-10-04）
 
@@ -104,7 +104,7 @@ uv run python tools/phase1_encoder_archive_report.py /path/to/encoder-evidence/<
 
 軟體接線、owner-bound auto-return 設定／讀回端點及 fake-bus/API contract tests 已存在。Encoder/CAN 模組 `can_owner_runtime.py`、`can_rx_dispatcher.py`、`can_tx_scheduler.py`、`encoder_feedback.py`、`encoder_velocity.py` 均已列入 canonical monolithic control-runtime artifact closure。Lyra control-runtime release `eeaf0fa…`（source `22dc9f47df27fa22871eb677d22b96d6ad19401c`）包含 owner-bound `POST /api/motor/encoder-auto-return` 設定／讀回 endpoint，以及靜止 auto-return raw-frame capture API；該版本已完成一次 ACK-confirmed 靜止雙軸 canary。此證據只涵蓋本次設定、封存觀測和停用清理，不代表 polling/auto-return A/B、動態負載或最大回傳頻率已驗證。
 
-Lyra 已完成一次 owner-backed 靜止 polling capture，實測細節見下方。靜止 auto-return raw-frame capture API 也已發布：`POST /api/experiment/encoder-auto-return-capture`（start/cancel/finalize）及 `GET /api/experiment/encoder-auto-return-capture/status`。它只透過既有 CAN owner 設定 0x01、要求 ACK 和狀態讀回，使用同一個 RX ring 保存來源標記為 `auto_return` 的完整 0x35 frame，結束時 ACK 停用並確認 readback 後才封存 complete；poll/source 混淆、owner 變更、ring/archive gap、設定／停用或 worker 失敗都只能得到 partial。此 API 不發馬達命令。下方記錄一輪靜止雙軸 canary；它是工作包 C 的初始實機證據，不代表整個工作包完成。
+Lyra 已完成兩次 owner-backed 靜止 polling capture，實測細節見下方。靜止 auto-return raw-frame capture API 也已發布：`POST /api/experiment/encoder-auto-return-capture`（start/cancel/finalize）及 `GET /api/experiment/encoder-auto-return-capture/status`。它只透過既有 CAN owner 設定 0x01、要求 ACK 和狀態讀回，使用同一個 RX ring 保存來源標記為 `auto_return` 的完整 0x35 frame，結束時 ACK 停用並確認 readback 後才封存 complete；poll/source 混淆、owner 變更、ring/archive gap、設定／停用或 worker 失敗都只能得到 partial。此 API 不發馬達命令。下方另記錄一輪靜止雙軸 auto-return canary；它是工作包 C 的初始實機證據，不代表整個工作包完成。
 
 尚未完成低速／運動中的 polling 或 auto-return、雙軸 F5 負載下 TX/RX 頻率與 sample age、polling/auto-return A/B、auto-return 週期變更和控制服務重啟後的狀態驗證。不得把設定間隔或 auto-return 請求週期當成實際收到的頻率。Poll 和 auto-return 仍是 telemetry，不提供和每筆 F5 一對一的回讀，也不是 planner 閉迴路回授；本計畫維持未完成。
 
@@ -123,6 +123,17 @@ Lyra 已完成一次 owner-backed 靜止 polling capture，實測細節見下方
 - 資料目錄：`experiments/research/stationary-encoder-7c19e7c3128d470c8fa21c1fded38137/`，包含 `REPORT.md`、`REPORT.json` 與原始 `encoder-evidence/`。`experiments/` 受 `.gitignore` 排除，原始資料留在本機，不會隨本文件 commit。
 
 **判讀限制與未完成項目：**以上是控制 process 封存的觀測，不是 CAN 線上的完整 RX frame 總數，也不是馬達提供的裝置 frame counter；即使所有封存 raw frame 都通過 checksum，也不能由此證明沒有未被程式觀測到的線上 frame，或推定可達的最大 polling rate。此結果只代表一次靜止 50 ms polling canary，不能外推到運動期間。尚未完成 polling／auto-return A/B、auto-return 實際週期和停用／重啟清理驗證，也未完成低速運動或雙軸 TX/RX 負載測試；這些仍是本計畫後續工作。
+
+### 實機靜止 polling 延遲 canary（2026-10-04）
+
+- 發布：Lyra control-runtime release `87533709f2fc7f6097e7741a9a81e729fb7be42873c8a3f587890ff153b1de42`；source commit `2afa16f6745cc1d3c39d0107e73a9383c41850c1`。
+- Session：`stationary-encoder-95ffe73729a24baf99cf8bf7d205dc3b`，UTC `2026-10-04 06:06:01.381851` 至 `06:07:31.333147`（約 89.951 秒），每軸 poll 間隔目標 50 ms。開始前 GPIO17 開啟、兩軸 CAN disabled、0 RPM、auto-return disabled；沒有位置或速度命令。結束時兩軸仍為 disabled、0 RPM。
+- Manifest state `complete`，3,316 個 raw `0x35` samples（Pan 1,783、Tilt 1,533）全數封存。兩軸 raw frame checksum 均通過，archive/hash 完整性驗證通過；沒有 invalid/incomplete sample、frame checksum error、ring/archive gap 或 accepted-but-not-written 記錄。
+- Poll 排程接受／跳過：Pan 1,718／69；Tilt 1,481／306。Pan archived-observation rate 19.824 Hz，接收間隔 p50／p95／p99／max 為 50.033／54.500／75.723／121.118 ms。Tilt rate 17.051 Hz，間隔為 50.691／100.339／101.333／606.266 ms。
+- 新增的 matched software poll request-to-receive latency：Pan 1,783 個有效匹配，p50／p95／p99／max 為 1.458／2.927／5.250／8.502 ms；Tilt 1,533 個有效匹配，為 1.360／2.901／4.843／12.261 ms。Tilt request sequence 缺口為 425，且有一次 timeout，因此 latency 分類為 `partial`，即使所有已封存的樣本都可以驗證。此缺口與 timeout 是 poll 請求／回覆層的證據，不是 archive 丟列或 CAN 線上丟幀的直接證明。
+- 資料目錄：`experiments/research/stationary-encoder-95ffe73729a24baf99cf8bf7d205dc3b/`，含 analyzer 產生的 `REPORT.md`／`REPORT.json`、本次 `SESSION.md` 復盤摘要和原始 `encoder-evidence/`；`experiments/` 為 gitignored 本機研究資料。Worker 的 accepted/skipped 計數和封存樣本數是不同統計，不假定它們一對一。
+
+**判讀限制與未完成項目：**Latency 是從軟體 `PollTicket` 建立時的 monotonic timestamp，到 control process 收到 0x35 frame 的 monotonic timestamp；它不是 wire-level exact RTT，因 SERVO42D `0x35` response 沒有 query sequence，配對依賴唯一 owner 內的軟體 pending ticket。Archived-observation rate 只描述封存樣本，不等於完整 CAN RX 率或馬達發送頻率。雖然這輪顯示已匹配 polling response 的 process latency 約為數毫秒，接收率仍落後 50 ms 目標，尤其 Tilt 有大量 scheduler skips、一次 timeout 和 425 request-sequence gap；目前不能把它歸因為某個單一硬體瓶頸。此靜止測量沒有 F5 運動負載，無法回答資料新鮮度及公平排程在位置命令並行時的表現。Polling 排程、freshness 和原因定位仍未解決；TODO/01 維持未完成。
 
 ### 實機靜止 auto-return canary（2026-10-04）
 
