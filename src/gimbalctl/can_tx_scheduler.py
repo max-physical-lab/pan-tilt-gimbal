@@ -297,13 +297,17 @@ class CanTxScheduler:
             raise ValueError("auto-return scheduler accepts only 0x01 frames")
         if not math.isfinite(timeout) or timeout <= 0:
             raise ValueError("auto-return write timeout must be positive and finite")
-        deadline = self._clock.monotonic() + timeout
+        deadline = time.monotonic() + timeout
         acquired = False
         try:
-            acquired = self._acquire_write_slot(priority="auto_return", timeout=timeout)
+            acquired = self._acquire_write_slot(
+                priority="auto_return",
+                timeout=timeout,
+                deadline_monotonic=deadline,
+            )
             if not acquired:
                 raise TimeoutError("CAN TX scheduler timed out waiting for the write slot")
-            remaining = max(0.0, deadline - self._clock.monotonic())
+            remaining = max(0.0, deadline - time.monotonic())
             if remaining <= 0:
                 raise TimeoutError("CAN TX scheduler exceeded the auto-return write deadline")
             self._bus.send(frame, timeout=remaining)
@@ -311,10 +315,20 @@ class CanTxScheduler:
             if acquired:
                 self._release_write_slot()
 
-    def _acquire_write_slot(self, *, priority: str, timeout: float) -> bool:
+    def _acquire_write_slot(
+        self,
+        *,
+        priority: str,
+        timeout: float,
+        deadline_monotonic: float | None = None,
+    ) -> bool:
         """Arbitrate a bounded physical write slot: F5, 0x01, then discardable poll."""
 
-        wait_deadline = time.monotonic() + timeout
+        wait_deadline = (
+            time.monotonic() + timeout
+            if deadline_monotonic is None
+            else deadline_monotonic
+        )
         with self._write_condition:
             if priority == "position":
                 self._position_waiters += 1

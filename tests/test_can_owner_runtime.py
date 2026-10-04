@@ -697,7 +697,8 @@ def test_f5_can_write_while_auto_return_waits_for_acknowledgement() -> None:
 
 def test_auto_return_write_slot_timeout_preserves_uncertain_state_and_quarantines_ack() -> None:
     bus = FakeCanBus()
-    owner = CanOwnerRuntime(bus, receive_timeout=0.002)
+    frozen_clock = FakeMonotonicClock()
+    owner = CanOwnerRuntime(bus, receive_timeout=0.002, clock=frozen_clock)
     owner.start()
     _mark_disable_acknowledged_for_poll_test(owner)
     assert owner.tx._write_lock.acquire(timeout=0.1)
@@ -709,6 +710,7 @@ def test_auto_return_write_slot_timeout_preserves_uncertain_state_and_quarantine
         )
     )
     config.start()
+    started_at = time.monotonic()
     try:
         config.join(timeout=0.5)
     finally:
@@ -717,6 +719,8 @@ def test_auto_return_write_slot_timeout_preserves_uncertain_state_and_quarantine
             owner.tx._write_condition.notify_all()
     try:
         assert not config.is_alive()
+        assert time.monotonic() - started_at < 0.15
+        assert frozen_clock.monotonic() == 100.0
         assert len(failures) == 1 and isinstance(failures[0], TimeoutError)
         metrics = owner.encoder_feedback.metrics().axes[1]
         assert metrics.auto_return_state == "uncertain"
@@ -724,6 +728,7 @@ def test_auto_return_write_slot_timeout_preserves_uncertain_state_and_quarantine
         assert "0x01" not in bus.write_log
         assert owner.dispatcher.metrics().active_quarantines >= 1
     finally:
+        frozen_clock.advance(1.0)
         owner.close()
 
 
