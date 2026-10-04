@@ -23,10 +23,7 @@ from .axis_position_state import (
     POSITION_STOP_SPEED_EPSILON_DPS as POSITION_STOP_SPEED_EPSILON_DPS,
     AxisPositionState,
 )
-from .motion import (
-    AxisLimits,
-    MotionMode,
-)
+from .motion_types import AxisLimits, MotionMode
 from .motion_axis_profiles import (
     EXPERIMENT_F5_SPEED_COMMAND_SCALE as EXPERIMENT_F5_SPEED_COMMAND_SCALE,
     F5_SPEED_PARAMETER_BASE_SUBDIVISION,

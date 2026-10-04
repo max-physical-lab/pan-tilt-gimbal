@@ -13,7 +13,8 @@ import time
 from typing import Any, Callable
 import uuid
 
-from .motion import AxisLimits, CoordinatedWaypointPlanner
+from .coordinated_planner import CoordinatedWaypointPlanner
+from .motion_types import AxisLimits
 from .motion_runtime import SUPPORTED_POSITION_UPDATE_RATES_HZ
 
 
