@@ -48,6 +48,7 @@ class EncoderSample:
     request_sequence: int | None
     period_seconds: float | None
     raw_frame: CanFrame
+    poll_requested_at_monotonic_ns: int | None = None
 
     @property
     def motor_degrees(self) -> float:
@@ -59,6 +60,7 @@ class PollTicket:
     node_id: int
     request_sequence: int
     requested_at_monotonic: float
+    requested_at_monotonic_ns: int
 
 
 @dataclass(frozen=True)
@@ -354,7 +356,12 @@ class EncoderFeedback:
                 state.backpressure_events += 1
                 return None
             state.poll_sequence += 1
-            ticket = PollTicket(node_id, state.poll_sequence, now)
+            ticket = PollTicket(
+                node_id,
+                state.poll_sequence,
+                now,
+                int(now * 1_000_000_000),
+            )
             pending_poll = _PendingPoll(ticket)
             state.pending_poll = pending_poll
             state.poll_requests += 1
@@ -734,6 +741,9 @@ class EncoderFeedback:
                     request_sequence=ticket.request_sequence if ticket else None,
                     period_seconds=period,
                     raw_frame=frame,
+                    poll_requested_at_monotonic_ns=(
+                        ticket.requested_at_monotonic_ns if ticket else None
+                    ),
                 )
             )
             state.last_sample_monotonic = received_at

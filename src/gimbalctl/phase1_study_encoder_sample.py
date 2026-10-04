@@ -98,6 +98,18 @@ def sample_candidate(row: Any) -> tuple[dict[str, Any] | None, str | None]:
     if not provenance_valid:
         schema_reasons.append("sample has malformed protocol provenance fields")
 
+    poll_requested_at_monotonic_ns = data.get("poll_requested_at_monotonic_ns")
+    poll_request_timestamp_invalid = False
+    if poll_requested_at_monotonic_ns is not None and (
+        not _nonnegative_int(poll_requested_at_monotonic_ns)
+        or poll_requested_at_monotonic_ns > (1 << 63) - 1
+    ):
+        poll_requested_at_monotonic_ns = None
+        poll_request_timestamp_invalid = True
+        schema_reasons.append("poll request monotonic timestamp is missing or invalid")
+    elif source != "poll" and poll_requested_at_monotonic_ns is not None:
+        schema_reasons.append("non-poll sample must not have a poll request timestamp")
+
     frame_hex = data.get("raw_frame_data_hex")
     raw_frame: bytes | None = None
     if not isinstance(frame_hex, str) or len(frame_hex) != 16:
@@ -142,6 +154,9 @@ def sample_candidate(row: Any) -> tuple[dict[str, Any] | None, str | None]:
         "raw_counts": raw_counts,
         "frame_status": frame_status,
         "source": source,
+        "request_sequence": data.get("request_sequence"),
+        "poll_requested_at_monotonic_ns": poll_requested_at_monotonic_ns,
+        "poll_request_timestamp_invalid": poll_request_timestamp_invalid,
         "monotonic_ns": monotonic_ns,
         "timestamp_problem": timestamp_problem,
         "schema_incomplete": bool(schema_reasons),

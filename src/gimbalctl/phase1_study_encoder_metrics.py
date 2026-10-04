@@ -201,6 +201,108 @@ def axis_report(axis: int, candidates: list[dict[str, Any]]) -> dict[str, Any]:
             "scope": "rate of distinct archived process observations only; not complete CAN receive frequency",
         },
         "count_velocity": count_velocity_report,
+        "matched_poll_request_receive_latency": poll_request_receive_latency_report(candidates),
+    }
+
+
+def poll_request_receive_latency_report(candidates: list[dict[str, Any]]) -> dict[str, Any]:
+    """Summarize matched software poll request-to-receive latency.
+
+    Request sequence is assigned only to the one outstanding poll ticket consumed
+    by the RX dispatcher. Duplicate archived request sequences are ambiguous and
+    excluded. Missing timestamps in older archives remain compatible, but cannot
+    contribute latency samples.
+    """
+
+    poll_rows = [sample for sample in candidates if sample["source"] == "poll"]
+    non_poll_timestamps = sum(
+        sample["source"] != "poll" and sample["poll_requested_at_monotonic_ns"] is not None
+        for sample in candidates
+    )
+    by_request_sequence: dict[int, list[dict[str, Any]]] = defaultdict(list)
+    missing_request_sequence = 0
+    for sample in poll_rows:
+        request_sequence = sample["request_sequence"]
+        if not _is_int(request_sequence) or request_sequence < 1:
+            missing_request_sequence += 1
+            continue
+        by_request_sequence[request_sequence].append(sample)
+
+    duplicate_request_sequence_count = sum(len(rows) > 1 for rows in by_request_sequence.values())
+    ambiguous_request_rows = sum(len(rows) for rows in by_request_sequence.values() if len(rows) > 1)
+    conflicted_sequences = sum(
+        1
+        for rows in by_request_sequence.values()
+        if len({(row["poll_requested_at_monotonic_ns"], row["monotonic_ns"]) for row in rows}) > 1
+    )
+    unique_rows = [
+        rows[0]
+        for _sequence, rows in sorted(by_request_sequence.items())
+        if len(rows) == 1
+    ]
+    request_sequences = sorted(by_request_sequence)
+    missing_ranges, missing_total = _ranges_from_gaps(request_sequences)
+    valid_latencies_ms: list[float] = []
+    missing_request_timestamp = 0
+    invalid_request_timestamp = 0
+    missing_receive_timestamp = 0
+    nonmonotonic_pairs = 0
+    for sample in unique_rows:
+        request_ns = sample["poll_requested_at_monotonic_ns"]
+        response_ns = sample["monotonic_ns"]
+        if request_ns is None:
+            if sample["poll_request_timestamp_invalid"]:
+                invalid_request_timestamp += 1
+            else:
+                missing_request_timestamp += 1
+            continue
+        if response_ns is None:
+            missing_receive_timestamp += 1
+            continue
+        if request_ns >= response_ns:
+            nonmonotonic_pairs += 1
+            continue
+        valid_latencies_ms.append((response_ns - request_ns) / 1_000_000.0)
+
+    excluded_count = (
+        missing_request_sequence
+        + ambiguous_request_rows
+        + missing_request_timestamp
+        + invalid_request_timestamp
+        + missing_receive_timestamp
+        + nonmonotonic_pairs
+    )
+    has_gaps = bool(missing_total)
+    if not valid_latencies_ms:
+        status = "unavailable"
+        reason = "no uniquely matched poll response has valid request and receive monotonic timestamps"
+    elif excluded_count or has_gaps or non_poll_timestamps:
+        status = "partial"
+        reason = "poll request sequence or timestamp evidence is incomplete or ambiguous"
+    else:
+        status = "available"
+        reason = None
+    return {
+        "status": status,
+        "valid_response_count": len(valid_latencies_ms),
+        "poll_sample_count": len(poll_rows),
+        "latency_ms": _percentiles(valid_latencies_ms),
+        "missing_request_sequence_rows": missing_request_sequence,
+        "missing_request_timestamp_rows": missing_request_timestamp,
+        "invalid_request_timestamp_rows": invalid_request_timestamp,
+        "missing_receive_timestamp_rows": missing_receive_timestamp,
+        "nonmonotonic_timestamp_pairs": nonmonotonic_pairs,
+        "duplicate_request_sequences": duplicate_request_sequence_count,
+        "duplicate_request_sequence_rows": ambiguous_request_rows,
+        "conflicted_duplicate_request_sequences": conflicted_sequences,
+        "missing_request_sequence_count_in_archive": missing_total,
+        "missing_request_sequence_ranges": missing_ranges,
+        "non_poll_rows_with_request_timestamp": non_poll_timestamps,
+        "reason": reason,
+        "scope": (
+            "matched software poll ticket creation timestamp before bus send to process RX timestamp; "
+            "not wire-level exact RTT because 0x35 carries no query sequence; excludes auto-return and ambiguous matches"
+        ),
     }
 
 

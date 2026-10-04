@@ -34,6 +34,9 @@ def _sample(*, axis: int, sequence: int, received_at: float) -> EncoderSample:
         request_sequence=sequence if axis == 2 else None,
         period_seconds=0.002,
         raw_frame=CanFrame(node_id, bytes((0x35, 0, 0, 0, 0, 0, 0, 0))),
+        poll_requested_at_monotonic_ns=(
+            int((received_at - 0.001) * 1_000_000_000) if axis == 2 else None
+        ),
     )
 
 
@@ -136,8 +139,15 @@ def test_capture_drains_over_200_hz_samples_in_global_receive_time_order(tmp_pat
     assert first["software_sequence_semantics"] == "process_receive_sequence_not_device_frame_sequence"
     assert first["source"] in {"poll", "auto_return"}
     assert "request_sequence" in first and "period_seconds" in first
+    assert first["poll_requested_at_monotonic_ns"] is None
     assert "received_at_utc_unix_seconds" in first and "received_at_monotonic_seconds" in first
     assert len(str(first["raw_frame_data_hex"])) == 16
+    poll_rows = [row for row in samples if row["data"]["source"] == "poll"]
+    assert poll_rows
+    assert all(
+        row["data"]["poll_requested_at_monotonic_ns"] < row["monotonic_ns"]
+        for row in poll_rows
+    )
 
 
 def test_capture_archives_ring_overwrite_as_explicit_gap_and_partial_result(tmp_path: Path) -> None:

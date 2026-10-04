@@ -54,6 +54,30 @@ def render_markdown(report: Mapping[str, Any]) -> str:
             )
             + " |"
         )
+    lines.extend(("", "## Matched software poll request-to-receive latency", ""))
+    lines.append(
+        "Latency uses the matched software poll ticket creation timestamp before bus send and the process RX timestamp. "
+        "SERVO42D 0x35 responses carry no query sequence, so this is not a wire-level exact RTT; auto-return samples are excluded."
+    )
+    lines.append("")
+    lines.append("| Axis | Status | Valid matched responses | p50 / p95 / p99 / max (ms) | Missing request timestamps | Request-sequence gaps | Duplicate request sequences |")
+    lines.append("|---:|---|---:|---|---:|---:|---:|")
+    for axis, values in report.get("axes", {}).items():
+        latency = values.get("matched_poll_request_receive_latency", {})
+        lines.append(
+            "| " + " | ".join(
+                (
+                    str(axis),
+                    str(latency.get("status", "unavailable")),
+                    str(latency.get("valid_response_count", 0)),
+                    _percentile_cell(latency.get("latency_ms") or {}, status=latency.get("status")),
+                    str(latency.get("missing_request_timestamp_rows", 0)),
+                    str(latency.get("missing_request_sequence_count_in_archive", 0)),
+                    str(latency.get("duplicate_request_sequence_rows", 0)),
+                )
+            )
+            + " |"
+        )
     lines.extend(("", "## Capture and archive gaps", ""))
     gaps = report.get("gaps", {})
     process_gaps = gaps.get("process_receive", {}).get("explicit_events", {})

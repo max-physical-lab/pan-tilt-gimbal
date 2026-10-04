@@ -232,6 +232,8 @@ def test_polling_tracks_latest_samples_rate_and_backpressure() -> None:
         assert first_sample is not None
         assert first_sample.source == "poll"
         assert first_sample.request_sequence == first.request_sequence
+        assert first_sample.poll_requested_at_monotonic_ns == first.requested_at_monotonic_ns
+        assert first_sample.received_at_monotonic >= first.requested_at_monotonic
 
         second = feedback.request_poll(1)
         assert second is not None
@@ -380,13 +382,17 @@ def test_timed_out_poll_is_quarantined_against_late_response() -> None:
     feedback.start()
     _mark_disable_acknowledged_for_poll_test(feedback)
     try:
-        assert feedback.request_poll(1) is not None
+        timed_out_ticket = feedback.request_poll(1)
+        assert timed_out_ticket is not None
         _wait_for(lambda: feedback.metrics().axes[1].poll_timeouts == 1)
         assert feedback.request_poll(1) is None
 
         bus.frames.put(_encoder_reply(1, 123))
         _wait_for(lambda: feedback.latest(1) is not None)
-        assert feedback.latest(1).source == "late_poll_response"
+        late_sample = feedback.latest(1)
+        assert late_sample.source == "late_poll_response"
+        assert late_sample.request_sequence is None
+        assert late_sample.poll_requested_at_monotonic_ns is None
         assert feedback.metrics().axes[1].late_poll_responses == 1
     finally:
         feedback.close()
@@ -420,6 +426,8 @@ def test_auto_return_is_acknowledged_and_disabled_during_close() -> None:
     assert sample is not None
     assert sample.source == "auto_return"
     assert sample.raw_counts == 0x1234
+    assert sample.request_sequence is None
+    assert sample.poll_requested_at_monotonic_ns is None
     assert feedback.metrics().axes[1].auto_return_period_ms == 20
 
     feedback.close()
@@ -449,6 +457,7 @@ def test_auto_return_state_and_samples_are_isolated_per_axis() -> None:
         assert pan.node_id == 1 and pan.axis == 1 and pan.sequence == 1
         assert pan.received_at_monotonic > 0 and pan.received_at_utc > 0
         assert pan.request_sequence is None
+        assert pan.poll_requested_at_monotonic_ns is None
         assert tilt is not None and tilt.source == "unknown"
         assert tilt.node_id == 2 and tilt.axis == 2 and tilt.sequence == 1
         assert tilt.received_at_monotonic > 0 and tilt.received_at_utc > 0

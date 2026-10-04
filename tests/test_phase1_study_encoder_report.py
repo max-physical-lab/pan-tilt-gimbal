@@ -22,6 +22,8 @@ def _sample(
     counts: int | None = 100,
     monotonic_ns: int = 1_000_000_000,
     source: str = "poll",
+    request_sequence: int | None = None,
+    poll_requested_at_monotonic_ns: int | None = None,
 ) -> dict[str, Any]:
     data: dict[str, Any] = {
         "axis": axis,
@@ -30,7 +32,14 @@ def _sample(
         "software_sequence_semantics": _SEQUENCE_SEMANTICS,
         "raw_counts": counts,
         "source": source,
-        "request_sequence": sequence if source == "poll" else None,
+        "request_sequence": (sequence if source == "poll" else None)
+        if request_sequence is None
+        else request_sequence,
+        "poll_requested_at_monotonic_ns": (
+            monotonic_ns - 5_000_000
+            if source == "poll" and poll_requested_at_monotonic_ns is None
+            else poll_requested_at_monotonic_ns
+        ),
         "period_seconds": 0.01,
         "received_at_utc_unix_seconds": 1_800_000_000.0 + monotonic_ns / 1_000_000_000,
         "received_at_monotonic_seconds": monotonic_ns / 1_000_000_000,
@@ -75,6 +84,8 @@ def _sample_record(
     counts: int | None = 100,
     monotonic_ns: int = 1_000_000_000,
     source: str = "poll",
+    request_sequence: int | None = None,
+    poll_requested_at_monotonic_ns: int | None = None,
 ) -> dict[str, Any]:
     received_seconds = monotonic_ns / 1_000_000_000
     data = _sample(
@@ -83,6 +94,8 @@ def _sample_record(
         counts=counts,
         monotonic_ns=int(received_seconds * 1_000_000_000),
         source=source,
+        request_sequence=request_sequence,
+        poll_requested_at_monotonic_ns=poll_requested_at_monotonic_ns,
     )
     data["received_at_monotonic_seconds"] = received_seconds
     data["_monotonic_ns"] = int(received_seconds * 1_000_000_000)
@@ -154,13 +167,91 @@ def test_valid_archive_reports_per_axis_receive_timing_and_encoder_count_velocit
     assert axis1["count_velocity"]["counts_per_second"]["max"] == 15_000
     assert "motor_degrees_per_second" not in axis1["count_velocity"]
     assert axis1["count_velocity"]["status"] == "available"
+    latency = axis1["matched_poll_request_receive_latency"]
+    assert latency["status"] == "available"
+    assert latency["valid_response_count"] == 3
+    assert latency["latency_ms"]["p50"] == 5.0
     assert axis1["frame_validation"]["counts_by_status"] == {"verified": 3}
     assert report["axes"]["2"]["sources"] == {"auto_return": 2}
     assert report["axes"]["2"]["frame_validation"]["counts_by_status"] == {"verified": 2}
+    assert report["axes"]["2"]["matched_poll_request_receive_latency"]["status"] == "unavailable"
+    assert report["axes"]["2"]["matched_poll_request_receive_latency"]["valid_response_count"] == 0
     assert report["axes"]["1"]["receive_timing"]["scope"].endswith("not complete CAN receive frequency")
     markdown = render_markdown(report)
     assert "Archive evidence completeness: complete" in markdown
     assert "not the complete CAN receive stream" in markdown
+
+
+def test_poll_request_receive_latency_excludes_missing_timestamps_gaps_and_duplicates(tmp_path: Path) -> None:
+    rows = [
+        _sample_record(sequence=1, request_sequence=1, monotonic_ns=1_000_000_000),
+        _sample_record(sequence=2, request_sequence=3, monotonic_ns=1_020_000_000),
+        _sample_record(sequence=3, request_sequence=3, monotonic_ns=1_021_000_000),
+        _sample_record(sequence=4, request_sequence=5, monotonic_ns=1_040_000_000),
+    ]
+    rows[3].pop("poll_requested_at_monotonic_ns")
+    directory = _archive_samples(tmp_path, rows)
+
+    report = build_report(directory)
+    latency = report["axes"]["1"]["matched_poll_request_receive_latency"]
+
+    assert latency["status"] == "partial"
+    assert latency["valid_response_count"] == 1
+    assert latency["latency_ms"]["max"] == 5.0
+    assert latency["duplicate_request_sequences"] == 1
+    assert latency["duplicate_request_sequence_rows"] == 2
+    assert latency["missing_request_sequence_count_in_archive"] == 2
+    assert latency["missing_request_timestamp_rows"] == 1
+    assert report["archive_evidence"]["status"] == "complete"
+
+
+def test_legacy_poll_archive_without_request_timestamp_stays_complete(tmp_path: Path) -> None:
+    legacy = _sample_record(sequence=1, monotonic_ns=1_000_000_000)
+    legacy.pop("poll_requested_at_monotonic_ns")
+    report = build_report(_archive_samples(tmp_path, [legacy]))
+    latency = report["axes"]["1"]["matched_poll_request_receive_latency"]
+
+    assert report["archive_evidence"]["status"] == "complete"
+    assert latency["status"] == "unavailable"
+    assert latency["missing_request_timestamp_rows"] == 1
+
+
+def test_poll_latency_rejects_invalid_or_nonmonotonic_request_timestamp(tmp_path: Path) -> None:
+    invalid = _sample_record(
+        sequence=1,
+        request_sequence=1,
+        monotonic_ns=1_000_000_000,
+        poll_requested_at_monotonic_ns=-1,
+    )
+    nonmonotonic = _sample_record(
+        sequence=2,
+        request_sequence=2,
+        monotonic_ns=1_010_000_000,
+        poll_requested_at_monotonic_ns=1_010_000_000,
+    )
+    report = build_report(_archive_samples(tmp_path, [invalid, nonmonotonic]))
+    latency = report["axes"]["1"]["matched_poll_request_receive_latency"]
+
+    assert latency["status"] == "unavailable"
+    assert latency["valid_response_count"] == 0
+    assert latency["invalid_request_timestamp_rows"] == 1
+    assert latency["nonmonotonic_timestamp_pairs"] == 1
+
+
+def test_poll_request_timestamp_must_not_be_attached_to_auto_return_sample(tmp_path: Path) -> None:
+    auto_return = _sample_record(
+        sequence=1,
+        monotonic_ns=1_000_000_000,
+        source="auto_return",
+        poll_requested_at_monotonic_ns=990_000_000,
+    )
+    report = build_report(_archive_samples(tmp_path, [auto_return]))
+    latency = report["axes"]["1"]["matched_poll_request_receive_latency"]
+
+    assert latency["status"] == "unavailable"
+    assert latency["valid_response_count"] == 0
+    assert latency["non_poll_rows_with_request_timestamp"] == 1
+    assert report["input"]["incomplete_sample_rows"] == 1
 
 
 def test_process_ring_and_archive_gaps_are_reported_as_software_evidence(tmp_path: Path) -> None:

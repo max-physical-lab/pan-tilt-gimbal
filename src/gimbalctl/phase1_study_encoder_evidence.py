@@ -79,6 +79,7 @@ def sample_record(sample: EncoderSample) -> EncoderCaptureRecord:
             "raw_counts": sample.raw_counts,
             "source": sample.source,
             "request_sequence": sample.request_sequence,
+            "poll_requested_at_monotonic_ns": sample.poll_requested_at_monotonic_ns,
             "period_seconds": sample.period_seconds,
             "received_at_utc_unix_seconds": sample.received_at_utc,
             "received_at_monotonic_seconds": sample.received_at_monotonic,
