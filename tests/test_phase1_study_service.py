@@ -54,6 +54,8 @@ class _Control:
         self.disable_calls: list[int] = []
         self.active = False
         self.references: set[int] = set()
+        self.disable_failures_remaining = 0
+        self.enabled = {1: True, 2: True}
 
     def reserve_study(self, session_id):
         if self.reserved is not None:
@@ -74,6 +76,10 @@ class _Control:
         self.planner_waypoints = waypoints
         return 1.25
 
+    def planner_segment_duration_fractions(self, waypoints):
+        self.planner_waypoints = waypoints
+        return (0.4, 0.6)
+
     def has_active_motion(self):
         return self.active
 
@@ -91,10 +97,14 @@ class _Control:
     def set_can_enabled(self, axis, enabled):
         if not enabled:
             self.disable_calls.append(axis)
+            if self.disable_failures_remaining:
+                self.disable_failures_remaining -= 1
+                return {"status": "error", "enabled": True}
+        self.enabled[axis] = enabled
         return {"status": "ok", "enabled": enabled}
 
     def can_enable_confirmed(self, axis, enabled):
-        return True
+        return self.enabled[axis] is enabled
 
     def release_study_lease_if_safe(self, session_id, *, cleanup_confirmed):
         if cleanup_confirmed and self.reserved == session_id:
@@ -146,16 +156,56 @@ def test_service_composes_rate_only_application_and_holds_lease_until_cleanup(mo
     assert plan.path_length_radians == pytest.approx(expected)
     assert plan.path_length_radians != pytest.approx(planar_approximation)
     assert plan.planner_minimum_seconds == 1.25
+    assert plan.segment_fractions == (0.4, 0.6)
     assert control.planner_waypoints == [{1: 30, 2: 45}, {1: 0.0, 2: 0.0}]
     assert control.reserved == app.session_id
     assert control.released is None
+    assert service.owner_close_blocked() is True
     assert service.snapshot()["experiment"]["session_id"] == app.session_id
     with pytest.raises(RuntimeError, match="already running"):
         service.start(_path())
 
+    app.snapshot = _snapshot(app.session_id, running=False)
     assert app.kwargs["cleanup_confirmed"]() is True
     assert control.disable_calls == [1, 2]
     assert control.released == app.session_id
+    assert service.owner_close_blocked() is False
+
+
+def test_service_rejects_path_that_does_not_exercise_both_axes_before_reserving(tmp_path: Path) -> None:
+    control = _Control()
+    service = phase1_study_service.Phase1StudyService(control, archive_root=tmp_path)
+    pan_only = Phase1StudyPath(
+        (PanTiltWaypoint(30, 0),),
+        TorqueReleaseCanaryAcknowledgement(
+            TORQUE_RELEASE_CANARY_CONFIRMATION, "2026-10-05T00:00:00Z"
+        ),
+    )
+
+    with pytest.raises(ValueError, match="exercise both Pan and Tilt"):
+        service.start(pan_only)
+    assert control.reserved is None
+
+
+def test_terminal_retained_lease_exposes_safe_cleanup_recovery(monkeypatch, tmp_path: Path) -> None:
+    _Application.instances.clear()
+    monkeypatch.setattr(phase1_study_service, "Phase1StudyApplication", _Application)
+    control = _Control()
+    control.disable_failures_remaining = 1
+    service = phase1_study_service.Phase1StudyService(control, archive_root=tmp_path)
+    result = service.start(_path())
+    session_id = result["session"]["session_id"]
+    app = _Application.instances[-1]
+    app.snapshot = _snapshot(session_id, running=False)
+
+    failed = service.recover_cleanup(session_id)
+    assert failed == {"status": "incomplete", "cleanup_recovered": False, "lease_retained": True}
+    assert service.snapshot()["experiment"]["cleanup_recovery_available"] is True
+    assert service.owner_close_blocked() is True
+
+    recovered = service.recover_cleanup(session_id)
+    assert recovered == {"status": "ok", "cleanup_recovered": True, "lease_retained": False}
+    assert service.owner_close_blocked() is False
 
 
 def test_service_abandons_reservation_when_owner_preflight_fails(monkeypatch, tmp_path: Path) -> None:
@@ -213,6 +263,7 @@ def test_unsettled_motion_keeps_torque_and_owner_lease_for_recovery(monkeypatch,
     assert app.kwargs["cleanup_confirmed"]() is False
     assert control.disable_calls == []
     assert control.released is None
+    assert service.owner_close_blocked() is True
     assert service.close(timeout_seconds=0) is False
 
 

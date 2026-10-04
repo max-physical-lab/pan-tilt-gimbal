@@ -5,6 +5,7 @@ from pathlib import Path
 
 from gimbalctl.phase1_study_archive import Phase1StudyArchive
 from gimbalctl.phase1_study_archive_verification import verify_phase1_study_archive
+from gimbalctl.phase1_study_archive_reader import MAX_JSONL_RECORD_BYTES, _read_jsonl
 
 
 def test_verifier_rejects_unknown_schema_and_extra_artifact(tmp_path: Path) -> None:
@@ -73,3 +74,17 @@ def test_verifier_rejects_symlinked_archive_artifacts(tmp_path: Path) -> None:
     )
 
     assert "archive artifact samples.jsonl is not readable after finalization" in failures
+
+
+def test_jsonl_reader_bounds_oversized_row_then_continues(tmp_path: Path) -> None:
+    path = tmp_path / "oversized.jsonl"
+    path.write_bytes(b"{" + b"x" * (MAX_JSONL_RECORD_BYTES * 3) + b"}\n{\"ok\":true}\n")
+    diagnostics = []
+
+    rows, line_count, malformed = _read_jsonl(path, diagnostics, collect_rows=True)
+
+    assert rows == [(2, {"ok": True})]
+    assert line_count == 2
+    assert malformed == 1
+    assert diagnostics[0]["line"] == 1
+    assert "exceeds" in diagnostics[0]["reason"]

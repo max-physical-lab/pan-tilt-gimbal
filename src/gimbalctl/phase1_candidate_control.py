@@ -2,22 +2,12 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 from typing import Mapping, Protocol, Sequence
 
 from .encoder_feedback import EncoderAxisSampleWindow
+from .monolithic_can_owner_control import CanOwnerBinding as CandidateOwnerBinding
+from .monolithic_can_owner_control import JsonMapping
 from .phase1_study_encoder_capture import EncoderSampleWindowSource
-
-
-JsonMapping = Mapping[str, object]
-
-
-@dataclass(frozen=True, slots=True)
-class CandidateOwnerBinding:
-    """Stable identity and configured feedback sources for one existing owner."""
-
-    instance_id: str
-    encoder_sources_by_axis: Mapping[int, str]
 
 
 class Phase1CandidateControlPort(Protocol):

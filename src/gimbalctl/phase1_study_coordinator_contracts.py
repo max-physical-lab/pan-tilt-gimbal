@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from enum import StrEnum
 import math
-from typing import Protocol, TypeAlias
+from typing import Mapping, Protocol, TypeAlias
 
 from .phase1_study_motion_acceptance import (
     MotionAcceptanceEvidence,
@@ -125,6 +125,7 @@ class RateTrialCompleted:
     motion_evidence: MotionAcceptanceEvidence | None
     successful_writes_per_segment: tuple[int, ...] | None
     captured_reference: CapturedEncoderReference
+    raw_trace_evidence_by_axis: Mapping[str, object] | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.captured_reference, CapturedEncoderReference):
@@ -136,6 +137,7 @@ class RateTrialCancelled:
     reason: str
     successful_writes_per_segment: tuple[int, ...] | None = None
     captured_reference: CapturedEncoderReference | None = None
+    raw_trace_evidence_by_axis: Mapping[str, object] | None = None
 
     def __post_init__(self) -> None:
         _validate_optional_capture(self.captured_reference)
@@ -146,6 +148,7 @@ class RateTrialFailed:
     reason: str
     successful_writes_per_segment: tuple[int, ...] | None = None
     captured_reference: CapturedEncoderReference | None = None
+    raw_trace_evidence_by_axis: Mapping[str, object] | None = None
 
     def __post_init__(self) -> None:
         _validate_optional_capture(self.captured_reference)

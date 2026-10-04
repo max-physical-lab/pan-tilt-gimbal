@@ -46,7 +46,15 @@ def post_response(
             if session_id is not None and (not isinstance(session_id, str) or not session_id):
                 raise ValueError("session_id must be a non-empty string when provided")
             return HTTPStatus.OK, state.phase1_study_service.cancel(session_id)
-        raise ValueError("action must be start or cancel")
+        if action == "recover_cleanup":
+            if set(payload) != {"action", "session_id"}:
+                raise ValueError("recover_cleanup requires action and session_id")
+            session_id = payload.get("session_id")
+            if not isinstance(session_id, str) or not session_id:
+                raise ValueError("session_id must be a non-empty string")
+            result = state.phase1_study_service.recover_cleanup(session_id)
+            return (HTTPStatus.OK if result["cleanup_recovered"] else HTTPStatus.CONFLICT), result
+        raise ValueError("action must be start, cancel, or recover_cleanup")
     except (TypeError, ValueError) as error:
         return HTTPStatus.BAD_REQUEST, {"status": "error", "message": str(error)}
     except RuntimeError as error:

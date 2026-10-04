@@ -17,7 +17,7 @@ from gimbalctl.phase1_study_evidence_window import (
 )
 from gimbalctl.phase1_study_motion_acceptance import MotionAcceptanceEvidence, MotionAxis
 from gimbalctl.phase1_study_path import CapturedEncoderReference
-from phase1_candidate_capture import CandidateRingCapture
+from motion_trace_capture import MotionTraceCapture
 from gimbalctl.phase1_study_control import Phase1StudyControlPort
 
 
@@ -35,6 +35,9 @@ class Phase1RateTrialOperation:
         self._cancelled = threading.Event()
         self._motion_accepted = False
         self._reference: CapturedEncoderReference | None = None
+        self._rings: dict[int, MotionTraceCapture] = {}
+        self._path_id: str | None = None
+        self._reference_generations: dict[int, int] = {}
 
     def cancel(self) -> None:
         self._cancelled.set()
@@ -47,15 +50,18 @@ class Phase1RateTrialOperation:
         try:
             result = self._run()
         except _Cancelled as error:
-            result = RateTrialCancelled(str(error), captured_reference=self._reference)
+            result = RateTrialCancelled(str(error), captured_reference=self._reference,
+                                        raw_trace_evidence_by_axis=self._raw_trace_evidence())
         except Exception as error:
-            result = RateTrialFailed(f"{type(error).__name__}: {error}", captured_reference=self._reference)
+            result = RateTrialFailed(f"{type(error).__name__}: {error}", captured_reference=self._reference,
+                                     raw_trace_evidence_by_axis=self._raw_trace_evidence())
         try:
             self._cleanup_trial()
         except Exception as error:
             return RateTrialFailed(
                 f"trial cleanup failed: {type(error).__name__}: {error}",
                 captured_reference=self._reference,
+                raw_trace_evidence_by_axis=self._raw_trace_evidence(),
             )
         return result
 
@@ -92,19 +98,22 @@ class Phase1RateTrialOperation:
             datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
         )
         reference_generation = {axis: self.control.reference_generation(axis) for axis in (1, 2)}
+        self._reference_generations = reference_generation
         feedback = self.control.encoder_feedback_source(self.owner_id)
         if feedback is None:
             raise RuntimeError("pinned CAN owner's Encoder feedback source is unavailable")
         # Each axis has an independent software cursor, captured atomically.
         initial_windows = feedback.samples_since_sequences({1: 0, 2: 0})
         start_sequences = {window.axis: window.latest_sequence for window in initial_windows}
-        rings = {axis: CandidateRingCapture(self.control, self.owner_id, axis) for axis in (1, 2)}
+        rings = {axis: MotionTraceCapture(self.control, self.owner_id, axis) for axis in (1, 2)}
+        self._rings = rings
         for capture in rings.values():
             capture.start(start_sequences)
         self._check_cancelled()
         rate_result = self.control.set_update_rate(self.request.target_rate_hz)
         if rate_result.get("status") != "ok":
             raise RuntimeError(f"position update rate was not accepted: {rate_result}")
+        self._check_cancelled()
         waypoints = [
             {1: point.pan_degrees, 2: point.tilt_degrees}
             for point in self.request.path.round_trip_waypoints[1:]
@@ -119,6 +128,7 @@ class Phase1RateTrialOperation:
         self._motion_accepted = motion.get("status") == "accepted"
         current_path = self._wait_for_path()
         path_id = str(current_path["path_id"])
+        self._path_id = path_id
         deadline = time.monotonic() + max(30.0, self.request.t_ref_seconds * 4.0)
         settled = False
         while time.monotonic() < deadline:
@@ -175,11 +185,8 @@ class Phase1RateTrialOperation:
                 axis_policy.motion.axes[0] for axis_policy in (policy[1], policy[2])
             ),
         )
-        writes = tuple(
-            sum(row.get("write_status") == "success" and row.get("hold") is not True
-                for row in rings[axis].f5_rows)
-            for axis in (1, 2)
-        )
+        writes = self._successful_writes_per_segment(rings, path_id)
+        raw_trace_evidence = self._raw_trace_evidence()
         return RateTrialCompleted(
             tuple(AxisRateEvidence(
                 MotionAxis.PAN if axis == 1 else MotionAxis.TILT, policy[axis].rate
@@ -187,9 +194,49 @@ class Phase1RateTrialOperation:
             motion_evidence,
             writes,
             self._reference,
+            raw_trace_evidence,
         )
 
-    def _build_axis_policy(self, axis: int, capture: CandidateRingCapture,
+    def _raw_trace_evidence(self) -> dict[str, object]:
+        result: dict[str, object] = {}
+        for axis, capture in self._rings.items():
+            try:
+                capture.drain()
+            except Exception:
+                # Preserve what was already copied even if the live ring can
+                # no longer be drained during a failure/cancellation path.
+                pass
+            result[str(axis)] = {
+                "owner_instance_id": self.owner_id,
+                "path_id": self._path_id,
+                "reference_generation": self._reference_generations.get(axis),
+                "encoder_source": self.encoder_sources_by_axis.get(axis),
+                "f5_rows": list(capture.f5_rows),
+                "encoder_rows": list(capture.encoder_trace_rows),
+                "speed_rows": list(capture.speed_trace_rows),
+                "feedback_cycles": [cycle.as_dict() for cycle in capture.cycles],
+            }
+        return result
+
+    def _successful_writes_per_segment(self, rings: Mapping[int, MotionTraceCapture],
+                                       path_id: str) -> tuple[int, ...]:
+        segment_count = 2 * len(self.request.path.waypoints)
+        counts = [0] * segment_count
+        for axis in (1, 2):
+            for row in rings[axis].f5_rows:
+                if row.get("path_id") != path_id or row.get("hold") is True:
+                    continue
+                index = row.get("path_segment_index")
+                count = row.get("path_segment_count")
+                if (isinstance(index, bool) or not isinstance(index, int)
+                        or isinstance(count, bool) or count != segment_count
+                        or not 0 <= index < segment_count):
+                    raise RuntimeError("F5 trace lacks valid planner segment attribution")
+                if row.get("write_status") == "success":
+                    counts[index] += 1
+        return tuple(counts)
+
+    def _build_axis_policy(self, axis: int, capture: MotionTraceCapture,
                            start_sequences: Mapping[int, int], reference_generation: int,
                            path_id: str, start: float):
         capture.assert_healthy()
@@ -197,7 +244,6 @@ class Phase1RateTrialOperation:
         current_f5 = self.control.f5_trace(axis)
         current_cycles = self.control.feedback_cycles(axis)
         f5_cursor = capture.cursors.f5_sequence
-        cycle_cursor = capture.cursors.cycle_id
         provenance = TraceProvenance(
             self.owner_id, self.owner_id, True, f"{self.session_id}:clock", path_id,
             reference_generation,
@@ -234,6 +280,20 @@ class Phase1RateTrialOperation:
         if not moving_times:
             raise RuntimeError(f"axis {axis} has no moving F5 receipts")
         end = max(moving_times)
+        endpoint_cycles = _post_motion_endpoint_cycles(capture.cycles, end)
+        endpoint_ids = {cycle.read_cycle_id for cycle in endpoint_cycles}
+        if len(endpoint_cycles) < 3:
+            raise RuntimeError(f"axis {axis} lacks three post-motion endpoint cycles")
+        endpoint_settle_rows = tuple(
+            row for row in capture.encoder_trace_rows
+            if row.get("sample_kind") == "settle_feedback"
+            and row.get("read_cycle_id") in endpoint_ids
+        )
+        endpoint_speed_rows = tuple(
+            row for row in capture.speed_trace_rows
+            if row.get("sample_kind") == "speed_feedback"
+            and row.get("read_cycle_id") in endpoint_ids
+        )
         offset = max(
             abs(point.pan_degrees if axis == 1 else point.tilt_degrees)
             for point in self.request.path.waypoints
@@ -254,12 +314,11 @@ class Phase1RateTrialOperation:
                 axis_id, provenance, sample_window, time.monotonic(), metadata,
             ),
             settle=SettleCycleSnapshot(
-                axis_id, provenance, cycle_cursor,
-                int(capture.cycles[0].read_cycle_id) if capture.cycles else None,
-                int(current_cycles["latest_read_cycle_id"]),
+                axis_id, provenance, endpoint_cycles[0].read_cycle_id - 1,
+                endpoint_cycles[0].read_cycle_id,
+                endpoint_cycles[-1].read_cycle_id,
                 max(0, int(current_cycles["dropped_cycles"]) - capture.cursors.cycle_dropped),
-                tuple(capture.cycles), tuple(capture.encoder_trace_rows),
-                tuple(capture.speed_trace_rows),
+                endpoint_cycles, endpoint_settle_rows, endpoint_speed_rows,
             ),
         )
         return built.policy_evidence
@@ -294,7 +353,7 @@ class Phase1RateTrialOperation:
             time.sleep(0.01)
         raise RuntimeError("motion runtime did not publish path identity")
 
-    def _has_three_fresh_cycles(self, axis: int, capture: CandidateRingCapture) -> bool:
+    def _has_three_fresh_cycles(self, axis: int, capture: MotionTraceCapture) -> bool:
         result = self.control.feedback_cycles(axis, after_read_cycle_id=capture.cycle_after, limit=8192)
         cycles = [row for row in result["cycles"] if row.get("status") == "complete"
                   and row.get("encoder_received_monotonic_ns") is not None
@@ -320,3 +379,12 @@ class Phase1RateTrialOperation:
 
 class _Cancelled(RuntimeError):
     pass
+
+
+def _post_motion_endpoint_cycles(cycles, last_moving_f5_time: float):
+    """Use endpoint read cycles only after the final moving F5 receipt."""
+    return tuple(
+        cycle for cycle in cycles
+        if cycle.encoder_received_monotonic_ns is not None
+        and cycle.encoder_received_monotonic_ns / 1_000_000_000 >= last_moving_f5_time
+    )

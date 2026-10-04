@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+from collections.abc import Mapping
 
 from .phase1_study_coordinator_contracts import (
     AxisRateAssessment,
@@ -116,6 +117,40 @@ class Phase1StudySessionRecorder:
                 ),
             },
         )
+        if result is not None and result.raw_trace_evidence_by_axis:
+            self._raw_rate_trial_evidence(request, result.raw_trace_evidence_by_axis)
+
+    def _raw_rate_trial_evidence(
+        self, request: RateTrialRequest, raw_trace_evidence_by_axis: Mapping[str, object]
+    ) -> None:
+        """Persist replayable raw command and feedback rows as bounded JSONL records."""
+        for axis, evidence in raw_trace_evidence_by_axis.items():
+            if not isinstance(evidence, Mapping):
+                raise ValueError("raw rate-trial evidence must be an object per axis")
+            for family in ("f5_rows", "encoder_rows", "speed_rows", "feedback_cycles"):
+                rows = evidence.get(family, ())
+                if not isinstance(rows, (tuple, list)):
+                    raise ValueError(f"raw rate-trial {family} must be an array")
+                for row in rows:
+                    if not isinstance(row, Mapping):
+                        raise ValueError(f"raw rate-trial {family} row must be an object")
+                    timestamp = _raw_row_monotonic_ns(family, row)
+                    self._evidence.append_sample(
+                        "phase1_rate_trial_raw",
+                        monotonic_ns=timestamp,
+                        data={
+                            "schema": "phase1.rate_trial_raw.v1",
+                            "target_rate_hz": request.target_rate_hz,
+                            "trial_number": request.trial_number,
+                            "axis": axis,
+                            "family": family,
+                            "owner_instance_id": evidence.get("owner_instance_id"),
+                            "path_id": evidence.get("path_id"),
+                            "reference_generation": evidence.get("reference_generation"),
+                            "encoder_source": evidence.get("encoder_source"),
+                            "row": dict(row),
+                        },
+                    )
 
     def candidate_not_dispatched(self, request, status: str, reason: str) -> None:
         self._event(
@@ -161,6 +196,25 @@ class Phase1StudySessionRecorder:
 
     def _event(self, name: str, schema: str, data: dict[str, object]) -> None:
         self._evidence.append_event(name, monotonic_ns=time.monotonic_ns(), data={"schema": schema, **data})
+
+
+def _raw_row_monotonic_ns(family: str, row: Mapping[str, object]) -> int:
+    if family == "feedback_cycles":
+        for key in ("encoder_received_monotonic_ns", "cycle_started_monotonic_ns"):
+            value = row.get(key)
+            if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+                return value
+    else:
+        for key in (
+            "write_completed_monotonic_seconds",
+            "attempt_completed_monotonic_seconds",
+            "received_at_monotonic_seconds",
+            "sampled_at_monotonic_seconds",
+        ):
+            value = row.get(key)
+            if isinstance(value, (int, float)) and not isinstance(value, bool) and value >= 0:
+                return int(value * 1_000_000_000)
+    raise ValueError(f"raw {family} row has no monotonic timestamp")
 
 
 def _candidate_attempt_record(attempt: CandidateAttempt) -> dict[str, object]:

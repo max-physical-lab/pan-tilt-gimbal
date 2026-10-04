@@ -225,6 +225,28 @@ def minimum_planner_duration_seconds(
     return planner.minimum_duration_seconds
 
 
+def planner_segment_duration_fractions(
+    motion_snapshot: Mapping[str, Any],
+    waypoints: Sequence[Mapping[int, float]],
+) -> tuple[float, ...]:
+    """Return time fractions from the exact configured coordinated planner."""
+    axes = motion_snapshot.get("axes")
+    if not isinstance(axes, Mapping):
+        raise ValueError("position-control axis configuration is unavailable")
+    limits_by_axis: dict[int, AxisLimits] = {}
+    for node_id in (1, 2):
+        axis_state = axes.get(str(node_id))
+        if not isinstance(axis_state, Mapping):
+            raise ValueError(f"configured limits for axis {node_id} are unavailable")
+        limits = _snapshot_axis_limits(axis_state)
+        if limits is None:
+            raise ValueError(f"configured limits for axis {node_id} are invalid")
+        limits_by_axis[node_id] = limits
+    planner = CoordinatedWaypointPlanner(limits_by_axis, {1: 0.0, 2: 0.0}, waypoints)
+    total = planner.duration_seconds
+    return tuple(duration / total for duration in planner.segment_durations)
+
+
 def start_operator_t_ref_path(
     runtime: CoordinatedMotionRuntimePort,
     waypoints: Sequence[Mapping[int, float]],

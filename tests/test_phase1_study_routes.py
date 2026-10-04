@@ -24,6 +24,10 @@ class _Service:
     def snapshot(self):
         return {"status": "ok", "experiment": None}
 
+    def recover_cleanup(self, session_id):
+        return {"status": "ok", "session_id": session_id, "cleanup_recovered": True,
+                "lease_retained": False}
+
 
 class _State:
     def __init__(self) -> None:
@@ -87,3 +91,15 @@ def test_cancel_route_and_read_status_share_one_study_service() -> None:
     assert phase1_study_routes.status_response(state) == {
         "status": "ok", "experiment": None
     }
+
+
+def test_cleanup_recovery_route_requires_exact_retained_session_id() -> None:
+    state = _State()
+
+    status, body = phase1_study_routes.post_response(
+        state, {"action": "recover_cleanup", "session_id": "phase1-rate-test"}
+    )
+
+    assert status is HTTPStatus.OK
+    assert body["cleanup_recovered"] is True
+    assert state.phase1_study_service.recover_cleanup("phase1-rate-test") == body

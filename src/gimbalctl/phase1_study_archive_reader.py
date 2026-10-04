@@ -12,6 +12,9 @@ from .phase1_study_archive_verification import inspect_phase1_study_archive
 EXPECTED_FILES = {"event": "events.jsonl", "sample": "samples.jsonl"}
 MAX_DIAGNOSTICS = 100
 MAX_MANIFEST_BYTES = 1024 * 1024
+# Records are bounded by the writer; the reader enforces the same limit before
+# decoding so one malformed multi-gigabyte line cannot exhaust memory.
+MAX_JSONL_RECORD_BYTES = 1024 * 1024
 
 
 def diagnostic(diagnostics: list[dict[str, Any]], file: str, line: int, reason: str) -> None:
@@ -49,12 +52,26 @@ def _read_jsonl(
     try:
         if path.is_symlink() or not path.is_file():
             raise OSError("missing or non-regular file")
-        with path.open("r", encoding="utf-8") as stream:
-            for line_number, line in enumerate(stream, start=1):
+        with path.open("rb") as stream:
+            line_number = 0
+            while True:
+                raw = stream.readline(MAX_JSONL_RECORD_BYTES + 1)
+                if not raw:
+                    break
+                line_number += 1
                 line_count += 1
+                if len(raw) > MAX_JSONL_RECORD_BYTES:
+                    malformed_count += 1
+                    while not raw.endswith(b"\n"):
+                        raw = stream.readline(MAX_JSONL_RECORD_BYTES + 1)
+                        if not raw:
+                            break
+                    diagnostic(diagnostics, path.name, line_number,
+                               f"JSONL record exceeds {MAX_JSONL_RECORD_BYTES} bytes")
+                    continue
                 try:
-                    value = json.loads(line, parse_constant=_reject_json_constant)
-                except (json.JSONDecodeError, ValueError) as error:
+                    value = json.loads(raw.decode("utf-8"), parse_constant=_reject_json_constant)
+                except (UnicodeError, json.JSONDecodeError, ValueError) as error:
                     malformed_count += 1
                     diagnostic(diagnostics, path.name, line_number, f"malformed JSONL row: {error}")
                     continue

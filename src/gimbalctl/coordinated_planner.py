@@ -365,6 +365,10 @@ class CoordinatedWaypointPlanner:
             "time_scale": self.time_scale,
             "waypoint_count": len(self.points) - 1,
             "waypoints": [dict(point) for point in self.points[1:]],
+            "segment_durations_seconds": list(self.segment_durations),
+            "segment_duration_fractions": [
+                duration / self.duration_seconds for duration in self.segment_durations
+            ],
             "planned_peaks_by_axis": {
                 str(axis): {
                     "velocity_degrees_per_second": peaks[0],

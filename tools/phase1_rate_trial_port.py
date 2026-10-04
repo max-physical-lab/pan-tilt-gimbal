@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from gimbalctl.phase1_study_coordinator_contracts import RateTrialRequest
-from gimbalctl.phase1_candidate_control import CandidateOwnerBinding
+from gimbalctl.monolithic_can_owner_control import CanOwnerBinding
 from gimbalctl.phase1_study_session_ports import RateTrialOperation
 from gimbalctl.phase1_study_control import Phase1StudyControlPort
 from phase1_rate_trial_operation import Phase1RateTrialOperation
@@ -13,7 +13,7 @@ class Phase1RateTrialPort:
     """Create trial handles while one service-level owner lease remains held."""
 
     def __init__(self, control: Phase1StudyControlPort, session_id: str,
-                 binding: CandidateOwnerBinding) -> None:
+                 binding: CanOwnerBinding) -> None:
         self.control = control
         self.session_id = session_id
         self.binding = binding

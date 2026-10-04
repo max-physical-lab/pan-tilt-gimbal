@@ -14,7 +14,7 @@ from gimbalctl.phase1_study_coordinator_contracts import Phase1StudyPlan, StudyS
 from gimbalctl.phase1_study_control import Phase1StudyControlPort
 from gimbalctl.phase1_study_archive import ClockAnchor
 from gimbalctl.phase1_study_archive_reader import read_phase1_archive
-from gimbalctl.phase1_candidate_control import CandidateOwnerBinding
+from gimbalctl.monolithic_can_owner_control import CanOwnerBinding
 from gimbalctl.phase1_study_path import Phase1StudyPath
 from gimbalctl.pointing_geometry import PanTiltPointing, pan_tilt_coordinate_path_length_radians
 
@@ -29,11 +29,15 @@ class Phase1StudyService:
         self.archive_root = Path(archive_root)
         self._lock = threading.RLock()
         self._session: Phase1StudyApplication | None = None
-        self._binding: CandidateOwnerBinding | None = None
+        self._binding: CanOwnerBinding | None = None
 
     def start(self, path: Phase1StudyPath) -> dict[str, object]:
         if not isinstance(path, Phase1StudyPath):
             raise TypeError("a validated Phase1StudyPath is required")
+        if not any(point.pan_degrees for point in path.waypoints) or not any(
+            point.tilt_degrees for point in path.waypoints
+        ):
+            raise ValueError("rate qualification path must exercise both Pan and Tilt")
         with self._lock:
             if self._session is not None and self._session.status().worker_running:
                 raise RuntimeError("a Phase 1 study session is already running")
@@ -45,14 +49,14 @@ class Phase1StudyService:
                 if source is None:
                     raise RuntimeError("pinned CAN owner has no live Encoder feedback source")
                 points = path.round_trip_waypoints
-                segments = tuple(
+                spherical_segments = tuple(
                     pan_tilt_coordinate_path_length_radians((
                         PanTiltPointing(left.pan_degrees, left.tilt_degrees),
                         PanTiltPointing(right.pan_degrees, right.tilt_degrees),
                     ))
                     for left, right in zip(points, points[1:])
                 )
-                path_length = math.fsum(segments)
+                path_length = math.fsum(spherical_segments)
                 if path_length <= 0:
                     raise ValueError("study route must have nonzero spherical path length")
                 planner_waypoints = [
@@ -60,12 +64,17 @@ class Phase1StudyService:
                     for point in points[1:]
                 ]
                 planner_minimum = self.control.planner_minimum_duration_seconds(planner_waypoints)
+                segment_fractions = self.control.planner_segment_duration_fractions(planner_waypoints)
                 if planner_minimum <= 0:
                     raise RuntimeError("configured planner returned a non-positive path minimum")
+                if len(segment_fractions) != len(spherical_segments) or not math.isclose(
+                    math.fsum(segment_fractions), 1.0, rel_tol=1e-9, abs_tol=1e-9
+                ):
+                    raise RuntimeError("configured planner returned invalid segment duration fractions")
                 plan = Phase1StudyPlan(
                     planner_minimum,
                     path_length,
-                    tuple(length / path_length for length in segments),
+                    segment_fractions,
                     path,
                     stage=StudyStage.RATE_QUALIFICATION_ONLY,
                 )
@@ -107,10 +116,39 @@ class Phase1StudyService:
                 raise RuntimeError("session_id does not match the active study")
         return {"status": "ok", "session": _snapshot_dict(session.cancel())}
 
+    def recover_cleanup(self, session_id: str) -> dict[str, object]:
+        """Retry safe stop/reference/torque cleanup after a retained terminal lease."""
+        with self._lock:
+            session = self._session
+            if session is None or session.session_id != session_id:
+                raise RuntimeError("session_id does not match the retained Phase 1 study")
+            if session.status().worker_running:
+                raise RuntimeError("wait for the active study worker before cleanup recovery")
+            if self._binding is None:
+                return {"status": "ok", "cleanup_recovered": True, "lease_retained": False}
+        recovered = self._cleanup_session(session_id)
+        with self._lock:
+            retained = self._binding is not None
+        return {"status": "ok" if recovered else "incomplete", "cleanup_recovered": recovered,
+                "lease_retained": retained}
+
     def snapshot(self) -> dict[str, object]:
         with self._lock:
             session = self._session
-        return {"status": "ok", "experiment": None if session is None else _snapshot_dict(session.status())}
+            lease_retained = self._binding is not None
+        experiment = None if session is None else _snapshot_dict(session.status())
+        if experiment is not None:
+            experiment["owner_lease_retained"] = lease_retained
+            experiment["cleanup_recovery_available"] = lease_retained and not experiment["worker_running"]
+        return {"status": "ok", "experiment": experiment}
+
+    def owner_close_blocked(self) -> bool:
+        """Keep the monolithic owner alive while a study worker or lease remains."""
+        with self._lock:
+            if self._binding is not None:
+                return True
+            session = self._session
+        return session is not None and session.status().worker_running
 
     def read_archive(self, session_id: str) -> dict[str, object]:
         self._validate_session_id(session_id)

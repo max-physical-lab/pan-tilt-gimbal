@@ -171,6 +171,7 @@ CONTROL_RUNTIME_ARTIFACT_PATHS = (
     ROOT / "src" / "gimbalctl" / "phase1_study_session_recorder.py",
     ROOT / "src" / "gimbalctl" / "phase1_candidate_session.py",
     ROOT / "src" / "gimbalctl" / "phase1_candidate_control.py",
+    ROOT / "src" / "gimbalctl" / "monolithic_can_owner_control.py",
     ROOT / "src" / "gimbalctl" / "phase1_study_control.py",
     ROOT / "src" / "gimbalctl" / "phase1_study_coordinator.py",
     ROOT / "src" / "gimbalctl" / "phase1_study_coordinator_contracts.py",
@@ -182,6 +183,7 @@ CONTROL_RUNTIME_ARTIFACT_PATHS = (
     ROOT / "tools" / "encoder_auto_return_capture_routes.py",
     ROOT / "tools" / "phase1_candidate_routes.py",
     ROOT / "tools" / "phase1_candidate_api_adapter.py",
+    ROOT / "tools" / "monolithic_can_owner_adapter.py",
     ROOT / "tools" / "phase1_study_api_adapter.py",
     ROOT / "tools" / "phase1_study_service.py",
     ROOT / "tools" / "phase1_study_routes.py",
@@ -192,6 +194,7 @@ CONTROL_RUNTIME_ARTIFACT_PATHS = (
     ROOT / "tools" / "phase1_candidate_feedback.py",
     ROOT / "tools" / "phase1_candidate_cleanup.py",
     ROOT / "tools" / "phase1_candidate_capture.py",
+    ROOT / "tools" / "motion_trace_capture.py",
     ROOT / "tools" / "phase1_candidate_window.py",
     ROOT / "tools" / "phase1_candidate_evidence.py",
     ROOT / "tools" / "encoder_poll_capture_routes.py",
@@ -4421,6 +4424,9 @@ class ApiState:
         if service is None:
             return False
         try:
+            close_blocked = getattr(service, "owner_close_blocked", None)
+            if callable(close_blocked):
+                return bool(close_blocked())
             snapshot = service.snapshot().get("experiment")
         except Exception:
             return True
