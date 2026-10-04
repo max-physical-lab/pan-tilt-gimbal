@@ -205,6 +205,81 @@ def test_approved_control_runtime_adapter_hashes_and_remote_source_match() -> No
     assert release.CONTROL_RUNTIME_ARTIFACTS == control_runtime_deploy.ARTIFACT_PATHS
 
 
+def test_embedded_control_runtime_manifest_uses_its_pinned_adapter_version() -> None:
+    remote_tree = ast.parse(control_runtime_deploy.REMOTE_SOURCE)
+    version_assignment = next(
+        node
+        for node in remote_tree.body
+        if isinstance(node, ast.Assign)
+        and len(node.targets) == 1
+        and isinstance(node.targets[0], ast.Name)
+        and node.targets[0].id == "ADAPTER_VERSION"
+    )
+    assert ast.literal_eval(version_assignment.value) == control_runtime_deploy.ADAPTER_VERSION
+
+    selected = [
+        version_assignment,
+        *[
+            node
+            for node in remote_tree.body
+            if isinstance(node, ast.FunctionDef)
+            and node.name in {"seal", "runtime_manifest", "apply"}
+        ],
+    ]
+    assert {node.name for node in selected if isinstance(node, ast.FunctionDef)} == {
+        "seal",
+        "runtime_manifest",
+        "apply",
+    }
+    apply_function = next(node for node in selected if isinstance(node, ast.FunctionDef) and node.name == "apply")
+    assert any(
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "runtime_manifest"
+        for node in ast.walk(apply_function)
+    )
+
+    namespace = {"hashlib": hashlib, "json": json}
+    module = ast.Module(body=selected, type_ignores=[])
+    exec(compile(module, "<control-runtime-manifest>", "exec"), namespace)
+    hashes = {"src/gimbalctl/motion.py": "a" * 64}
+    manifest = namespace["runtime_manifest"](
+        "release-123",
+        "b" * 40,
+        hashes,
+        Path("/srv/releases/control-runtime-release-123"),
+        "2026-10-04T00:00:00Z",
+    )
+    assert manifest == {
+        "schema": "pan-tilt-gimbal.runtime-artifacts.v1",
+        "component": "gimbal-control-runtime",
+        "release_id": "release-123",
+        "source_commit": "b" * 40,
+        "adapter_version": control_runtime_deploy.ADAPTER_VERSION,
+        "published_at_utc": "2026-10-04T00:00:00Z",
+        "artifacts": {
+            "/srv/releases/control-runtime-release-123/src/gimbalctl/motion.py": "a" * 64
+        },
+        "manifest_sha256": hashlib.sha256(
+            json.dumps(
+                {
+                    "schema": "pan-tilt-gimbal.runtime-artifacts.v1",
+                    "component": "gimbal-control-runtime",
+                    "release_id": "release-123",
+                    "source_commit": "b" * 40,
+                    "adapter_version": control_runtime_deploy.ADAPTER_VERSION,
+                    "published_at_utc": "2026-10-04T00:00:00Z",
+                    "artifacts": {
+                        "/srv/releases/control-runtime-release-123/src/gimbalctl/motion.py": "a" * 64
+                    },
+                },
+                sort_keys=True,
+                separators=(",", ":"),
+            ).encode()
+        ).hexdigest(),
+    }
+
+
 def test_control_runtime_artifact_closure_covers_api_imports_and_runtime_identity() -> None:
     required_imports = _local_control_api_import_closure()
     release_artifacts = set(release.CONTROL_RUNTIME_ARTIFACTS)

@@ -76,6 +76,7 @@ from urllib.request import Request, urlopen
 
 TARGET_HOST = "Lyra"
 TAILNET_IP = "100.99.30.38"
+ADAPTER_VERSION = "2"
 API_URL = "http://100.99.30.38:8765/api/status"
 ROOT = Path("/home/chenliangyu/pan-tilt-gimbal")
 RELEASES = ROOT / "releases"
@@ -461,6 +462,18 @@ def seal(value, key):
     record[key] = hashlib.sha256(json.dumps({k:v for k,v in record.items() if k != key}, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
     return record
 
+def runtime_manifest(rid, commit, hashes, new_dir, published_at):
+    expected = {str(new_dir / path): digest for path, digest in hashes.items()}
+    return seal({
+        "schema":"pan-tilt-gimbal.runtime-artifacts.v1",
+        "component":"gimbal-control-runtime",
+        "release_id":rid,
+        "source_commit":commit,
+        "adapter_version":ADAPTER_VERSION,
+        "published_at_utc":published_at,
+        "artifacts":expected,
+    }, "manifest_sha256")
+
 def verify_seal(value, key):
     supplied = value.get(key)
     if not isinstance(supplied, str): return False
@@ -720,16 +733,13 @@ def apply(rid, commit, hashes, data):
         for path, digest in hashes.items():
             if hashlib.sha256((new_dir / path).read_bytes()).hexdigest() != digest: raise RuntimeError("staged artifact hash mismatch: " + path)
         if manifest_path.exists() or manifest_path.is_symlink(): raise RuntimeError("runtime artifact manifest already exists")
-        expected = {str(new_dir / path): digest for path, digest in hashes.items()}
-        manifest = seal({
-            "schema":"pan-tilt-gimbal.runtime-artifacts.v1",
-            "component":"gimbal-control-runtime",
-            "release_id":rid,
-            "source_commit":commit,
-            "adapter_version":ADAPTER_VERSION,
-            "published_at_utc":datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
-            "artifacts":expected,
-        }, "manifest_sha256")
+        manifest = runtime_manifest(
+            rid,
+            commit,
+            hashes,
+            new_dir,
+            datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
+        )
         manifest_bytes = (json.dumps(manifest, sort_keys=True, separators=(",", ":")) + "\n").encode()
         fd, local_manifest = tempfile.mkstemp(prefix="gimbal-runtime-manifest-")
         try:
