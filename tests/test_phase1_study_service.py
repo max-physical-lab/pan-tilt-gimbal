@@ -16,6 +16,7 @@ from gimbalctl.phase1_study_path import (
     Phase1StudyPath,
     TorqueReleaseCanaryAcknowledgement,
 )
+from gimbalctl.phase1_study_session_recorder import Phase1StudySessionRecorder
 from gimbalctl.operator_motion_path import planner_path_metrics
 from gimbalctl.pointing_geometry import PanTiltPointing, pan_tilt_coordinate_path_length_radians
 from tools import phase1_study_service
@@ -161,7 +162,7 @@ class _Application:
         self.snapshot = _snapshot(self.session_id, running=False)
         return self.snapshot
 
-    def record_power_cut_cleanup_fallback(self):
+    def record_power_cut_cleanup_fallback(self, _pre_cut_can_results=None):
         self.power_cut_fallback_recorded = True
 
 
@@ -466,7 +467,7 @@ def test_retried_power_cut_confirmation_records_one_fallback_event(monkeypatch, 
         def wait(self, timeout_seconds=None):
             return self.snapshot
 
-        def record_power_cut_cleanup_fallback(self):
+        def record_power_cut_cleanup_fallback(self, _pre_cut_can_results=None):
             self.fallback_record_count += 1
 
     _StillRunningApplication.instances.clear()
@@ -484,6 +485,39 @@ def test_retried_power_cut_confirmation_records_one_fallback_event(monkeypatch, 
     assert _StillRunningApplication.instances[-1].fallback_record_count == 1
     assert len(service._power_cut_sessions) == 1
     assert len(service._power_cut_events_recorded) == 1
+
+
+@pytest.mark.parametrize(
+    ("ack_rows", "expected_status", "expected_aggregate"),
+    [
+        ([{"node_id": 1, "disable_ack_statuses": ["ack"]},
+          {"node_id": 2, "disable_ack_statuses": ["ack"]}],
+         {"1": "acknowledged", "2": "acknowledged"}, True),
+        ([{"node_id": 1, "disable_ack_statuses": []},
+          {"node_id": 2, "disable_ack_statuses": []}],
+         {"1": "unacknowledged", "2": "unacknowledged"}, False),
+    ],
+)
+def test_power_cut_archive_recorder_distinguishes_pre_cut_ack_results(
+    ack_rows, expected_status, expected_aggregate
+) -> None:
+    class Evidence:
+        def __init__(self):
+            self.event = None
+
+        def append_event_with_backpressure(self, name, *, monotonic_ns, deadline_monotonic, data):
+            self.event = (name, data)
+
+    evidence = Evidence()
+    Phase1StudySessionRecorder(evidence, "session").power_cut_cleanup_fallback(ack_rows)
+
+    assert evidence.event is not None
+    name, data = evidence.event
+    assert name == "power_cut_cleanup_fallback"
+    assert data["power_off_pre_cut_disable_ack_by_axis"] == expected_status
+    assert data["can_disable_acknowledged"] is expected_aggregate
+    assert data["drive_enable_readback"] == "unknown"
+    assert data["phase1_trial_cleanup_evidence"] == "recorded_separately_on_trial_event"
 
 
 def test_manual_power_off_cancels_real_study_application_without_gate_deadlock(
@@ -552,12 +586,34 @@ def test_manual_power_off_cancels_real_study_application_without_gate_deadlock(
         def prepare_power_off(self, *, timeout_seconds):
             return real_prepare(timeout_seconds=0.0)
 
-        def confirm_power_cut(self, session_id, *, timeout_seconds):
-            return actual_service.confirm_power_cut(session_id, timeout_seconds=timeout_seconds)
+        def confirm_power_cut(self, session_id, *, timeout_seconds, pre_cut_can_results=None):
+            return actual_service.confirm_power_cut(
+                session_id,
+                timeout_seconds=timeout_seconds,
+                pre_cut_can_results=pre_cut_can_results,
+            )
 
     api.phase1_study_service = BoundedServiceProxy()
     api._set_motor_power_unlocked = lambda enabled, **_kwargs: (
-        gpio.__setitem__("on", enabled) or {"status": "ok", "enabled": enabled}
+        gpio.__setitem__("on", enabled)
+        or {
+            "status": "ok",
+            "enabled": enabled,
+            "can_before_manual_power_cut": [
+                {
+                    "node_id": 1,
+                    "stop_command": "one_way_f6",
+                    "stop_readback_rpm": 0,
+                    "disable_ack_statuses": ["acknowledged"],
+                },
+                {
+                    "node_id": 2,
+                    "stop_command": "one_way_f6",
+                    "stop_readback_rpm": 0,
+                    "disable_ack_statuses": [],
+                },
+            ],
+        }
     )
     actual_service.start(_path())
     app = actual_service._session
@@ -598,4 +654,10 @@ def test_manual_power_off_cancels_real_study_application_without_gate_deadlock(
     )
     assert fallback["gpio17_off_readback"] is True
     assert fallback["can_disable_acknowledged"] is False
+    assert fallback["power_off_pre_cut_disable_ack_by_axis"] == {
+        "1": "acknowledged",
+        "2": "unacknowledged",
+    }
+    assert fallback["power_off_pre_cut_can_results"][0]["stop_readback_rpm"] == 0
+    assert fallback["phase1_trial_cleanup_evidence"] == "recorded_separately_on_trial_event"
     assert fallback["drive_enable_readback"] == "unknown"

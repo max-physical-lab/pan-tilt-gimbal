@@ -209,6 +209,7 @@ CONTROL_RUNTIME_ARTIFACT_PATHS = (
 MAX_SPEED_RPM = 1500
 SPEED_ACCELERATION = 64
 POWER_CUT_CAN_TIMEOUT = 0.25
+POWER_CUT_IO_LOCK_TIMEOUT = 0.5
 CAN_STATUS_TIMEOUT = 0.25
 CAN_COMMAND_TIMEOUT = 0.45
 # High-rate F5 traffic can delay a 0x31 reply during endpoint confirmation.
@@ -5442,7 +5443,9 @@ class ApiState:
                 session_id = preparation.get("session_id")
                 if isinstance(session_id, str) and not self.motor_power.read().logical_on:
                     result["phase1_study_power_cut_resolution"] = study_service.confirm_power_cut(
-                        session_id, timeout_seconds=5.0
+                        session_id,
+                        timeout_seconds=5.0,
+                        pre_cut_can_results=result.get("can_before_manual_power_cut"),
                     )
                 if preparation.get("cancel_error") is not None:
                     result["phase1_study_cancel_error"] = preparation["cancel_error"]
@@ -5501,117 +5504,81 @@ class ApiState:
             self._clear_speed_leases(stop_trace=True)
             for node_id in AXES:
                 self._claim_speed(node_id)
-        with self.io_lock:
-            can_results: list[dict[str, Any]] = []
-            encoder_auto_return_disable: dict[str, Any] | None = None
-            power_on_reconciliation: dict[str, Any] | None = None
-            if not enabled:
+        can_results: list[dict[str, Any]] = []
+        encoder_auto_return_disable: dict[str, Any] | None = None
+        power_on_reconciliation: dict[str, Any] | None = None
+        if not enabled:
+            if self.io_lock.acquire(timeout=POWER_CUT_IO_LOCK_TIMEOUT):
                 try:
-                    with self.bus_session() as bus:
-                        owner = self._can_owner
-                        if owner is not None and owner.bus is bus and owner.running:
-                            try:
-                                owner.reconcile_auto_return_disabled(force=True)
-                                encoder_auto_return_disable = {
-                                    "state": "disabled_acknowledged",
-                                    "axes": [1, 2],
-                                }
-                            except (GimbalCanError, OSError) as exc:
-                                encoder_auto_return_disable = {
-                                    "state": "unknown",
-                                    "error": f"{type(exc).__name__}: {exc}",
-                                }
-                        for node_id in AXES:
-                            try:
-                                bus.send_speed(
-                                    node_id,
-                                    speed_rpm=0,
-                                    clockwise=False,
-                                    acceleration=SPEED_ACCELERATION,
-                                )
-                                stop_readback, stop_attempts = self._read_speed_with_retries(bus, node_id)
-                                disable_statuses = bus.enable(
-                                    node_id,
-                                    enabled=False,
-                                    timeout=POWER_CUT_CAN_TIMEOUT,
-                                )
-                                self._can_enabled_cache[node_id] = False if disable_statuses else None
-                                result = {
-                                    "node_id": node_id,
-                                    "stop_command": "one_way_f6",
-                                    "stop_readback_rpm": stop_readback.rpm,
-                                    "stop_verification_attempts": stop_attempts,
-                                    "disable_ack_statuses": disable_statuses,
-                                }
-                                if stop_readback.rpm != 0 or not disable_statuses:
-                                    result["status"] = "can_ack_unavailable_hardware_cut_continues"
-                                can_results.append(result)
-                            except (GimbalCanError, OSError) as exc:
-                                can_results.append(
-                                    {
-                                        "node_id": node_id,
-                                        "status": "can_relax_outcome_unknown",
-                                        "error": f"{type(exc).__name__}: {exc}",
-                                    }
-                                )
-                except (GimbalCanError, OSError) as exc:
-                    can_results.append({"status": "can_bus_unavailable", "error": str(exc)})
-                    encoder_auto_return_disable = {
-                        "state": "unknown",
-                        "error": f"{type(exc).__name__}: {exc}",
+                    can_results, encoder_auto_return_disable = self._best_effort_power_cut_can_cleanup()
+                finally:
+                    self.io_lock.release()
+            else:
+                can_results = [
+                    {
+                        "node_id": node_id,
+                        "status": "can_io_lock_timeout_hardware_cut_continues",
+                        "stop_command": "not_sent",
+                        "stop_readback_rpm": None,
+                        "disable_ack_statuses": None,
                     }
-            try:
-                gpio = self.motor_power.set(enabled)
-            except GpioError as exc:
-                self._record_event(
-                    "motor_power_change_failed",
-                    source="api",
-                    reason="explicit_motor_power_command",
-                    details={"enabled": enabled, "error": f"{type(exc).__name__}: {exc}"},
-                    power_transition=True,
-                )
-                raise
-            self._publish_motor_power_observation(gpio)
+                    for node_id in AXES
+                ]
+                encoder_auto_return_disable = {
+                    "state": "unknown",
+                    "error": "CAN I/O lock was unavailable before the bounded power-cut deadline",
+                }
+        try:
+            gpio = self.motor_power.set(enabled)
+        except GpioError as exc:
             self._record_event(
-                "motor_power_on" if enabled else "motor_power_off",
+                "motor_power_change_failed",
                 source="api",
-                reason="explicit_motor_power_command" if enabled else "explicit_manual_power_cut",
-                details={
-                    "requested_enabled": enabled,
-                    "manual_confirmation": manual_confirmation,
-                    "automatic_motor_power_cut": AUTOMATIC_MOTOR_POWER_CUT,
-                    "encoder_auto_return_state": (
-                        "unknown" if not gpio.logical_on else "reconcile_pending"
-                    ),
-                    "encoder_auto_return_disable": encoder_auto_return_disable,
-                },
-                gpio=gpio,
+                reason="explicit_motor_power_command",
+                details={"enabled": enabled, "error": f"{type(exc).__name__}: {exc}"},
                 power_transition=True,
             )
-            if enabled:
-                self._clear_speed_leases()
-            if enabled:
-                with self._speed_generation_lock:
-                    for node_id in AXES:
-                        self._can_enabled_cache[node_id] = None
-            if gpio.logical_on:
-                try:
-                    # If no owner exists this starts the existing sole owner;
-                    # bus_session reconciles unknown axes before yielding it.
-                    with self.bus_session():
-                        pass
-                    power_on_reconciliation = {"state": "disabled_acknowledged"}
-                except (GimbalCanError, GpioError, OSError) as exc:
-                    power_on_reconciliation = {
-                        "state": "unknown",
-                        "error": f"{type(exc).__name__}: {exc}",
-                    }
-                    self._record_event(
-                        "encoder_auto_return_reconcile_unconfirmed",
-                        source="motor_power_on",
-                        reason="polling_remains_inhibited_until_disable_ack",
-                        details=power_on_reconciliation,
-                    )
+            raise
+        self._publish_motor_power_observation(gpio)
+        self._record_event(
+            "motor_power_on" if enabled else "motor_power_off",
+            source="api",
+            reason="explicit_motor_power_command" if enabled else "explicit_manual_power_cut",
+            details={
+                "requested_enabled": enabled,
+                "manual_confirmation": manual_confirmation,
+                "automatic_motor_power_cut": AUTOMATIC_MOTOR_POWER_CUT,
+                "encoder_auto_return_state": (
+                    "unknown" if not gpio.logical_on else "reconcile_pending"
+                ),
+                "encoder_auto_return_disable": encoder_auto_return_disable,
+            },
+            gpio=gpio,
+            power_transition=True,
+        )
+        if enabled:
+            self._clear_speed_leases()
+            with self._speed_generation_lock:
+                for node_id in AXES:
+                    self._can_enabled_cache[node_id] = None
+        if gpio.logical_on:
+            try:
+                # If no owner exists this starts the existing sole owner;
+                # bus_session reconciles unknown axes before yielding it.
+                with self.bus_session():
+                    pass
+                power_on_reconciliation = {"state": "disabled_acknowledged"}
+            except (GimbalCanError, GpioError, OSError) as exc:
+                power_on_reconciliation = {
+                    "state": "unknown",
+                    "error": f"{type(exc).__name__}: {exc}",
+                }
+                self._record_event(
+                    "encoder_auto_return_reconcile_unconfirmed",
+                    source="motor_power_on",
+                    reason="polling_remains_inhibited_until_disable_ack",
+                    details=power_on_reconciliation,
+                )
         return {
             "status": (
                 "ok"
@@ -5626,6 +5593,73 @@ class ApiState:
             "encoder_auto_return_reconciliation": power_on_reconciliation,
             "meaning": "LR7843 GPIO17 motor supply" if enabled else "LR7843 GPIO17 motor supply manually cut",
         }
+
+    def _best_effort_power_cut_can_cleanup(self) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
+        """Try CAN stop/disable while bounded by the power-off I/O lock wait.
+
+        GPIO17 is still cut when the CAN owner is unavailable; the caller owns
+        and performs that physical isolation after this best-effort attempt.
+        """
+        can_results: list[dict[str, Any]] = []
+        encoder_auto_return_disable: dict[str, Any] | None = None
+        try:
+            with self.bus_session() as bus:
+                owner = self._can_owner
+                if owner is not None and owner.bus is bus and owner.running:
+                    try:
+                        owner.reconcile_auto_return_disabled(force=True)
+                        encoder_auto_return_disable = {
+                            "state": "disabled_acknowledged",
+                            "axes": [1, 2],
+                        }
+                    except (GimbalCanError, OSError) as exc:
+                        encoder_auto_return_disable = {
+                            "state": "unknown",
+                            "error": f"{type(exc).__name__}: {exc}",
+                        }
+                for node_id in AXES:
+                    try:
+                        bus.send_speed(
+                            node_id,
+                            speed_rpm=0,
+                            clockwise=False,
+                            acceleration=SPEED_ACCELERATION,
+                        )
+                        stop_readback, stop_attempts = self._read_speed_with_retries(bus, node_id)
+                        disable_statuses = bus.enable(
+                            node_id,
+                            enabled=False,
+                            timeout=POWER_CUT_CAN_TIMEOUT,
+                        )
+                        self._can_enabled_cache[node_id] = False if disable_statuses else None
+                        result = {
+                            "node_id": node_id,
+                            "stop_command": "one_way_f6",
+                            "stop_readback_rpm": stop_readback.rpm,
+                            "stop_verification_attempts": stop_attempts,
+                            "disable_ack_statuses": disable_statuses,
+                        }
+                        if stop_readback.rpm != 0 or not disable_statuses:
+                            result["status"] = "can_ack_unavailable_hardware_cut_continues"
+                        can_results.append(result)
+                    except (GimbalCanError, OSError) as exc:
+                        can_results.append(
+                            {
+                                "node_id": node_id,
+                                "status": "can_relax_outcome_unknown",
+                                "error": f"{type(exc).__name__}: {exc}",
+                                "stop_command": "unknown",
+                                "stop_readback_rpm": None,
+                                "disable_ack_statuses": None,
+                            }
+                        )
+        except (GimbalCanError, OSError) as exc:
+            can_results.append({"status": "can_bus_unavailable", "error": str(exc)})
+            encoder_auto_return_disable = {
+                "state": "unknown",
+                "error": f"{type(exc).__name__}: {exc}",
+            }
+        return can_results, encoder_auto_return_disable
 
     def set_fan(self, enabled: bool) -> dict[str, Any]:
         # Cooling is owned by the separate pan-tilt-gimbal-fan-api service; this motor

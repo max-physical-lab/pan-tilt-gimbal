@@ -150,7 +150,13 @@ class Phase1StudyService:
             "cancel_error": cancel_error,
         }
 
-    def confirm_power_cut(self, session_id: str, *, timeout_seconds: float = 5.0) -> dict[str, object]:
+    def confirm_power_cut(
+        self,
+        session_id: str,
+        *,
+        timeout_seconds: float = 5.0,
+        pre_cut_can_results: object = None,
+    ) -> dict[str, object]:
         """Resolve a timed-out trial after GPIO17 readback proves isolation."""
         self._validate_session_id(session_id)
         with self._lock:
@@ -169,7 +175,12 @@ class Phase1StudyService:
                     # Serialize this append against _cleanup_session: once its
                     # fallback lease release succeeds, the app may seal the
                     # archive immediately.
-                    session.record_power_cut_cleanup_fallback()
+                    normalized_can_results = None
+                    if isinstance(pre_cut_can_results, list) and all(
+                        isinstance(row, dict) for row in pre_cut_can_results
+                    ):
+                        normalized_can_results = pre_cut_can_results
+                    session.record_power_cut_cleanup_fallback(normalized_can_results)
                 except Exception:
                     self._power_cut_events_recorded.discard(session_id)
                     raise

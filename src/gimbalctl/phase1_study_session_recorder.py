@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import time
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 
 from .phase1_study_coordinator_contracts import (
     AxisRateAssessment,
@@ -202,8 +202,21 @@ class Phase1StudySessionRecorder:
             },
         )
 
-    def power_cut_cleanup_fallback(self) -> None:
-        """Record physical isolation used after CAN cleanup was unavailable."""
+    def power_cut_cleanup_fallback(
+        self, pre_cut_can_results: Sequence[Mapping[str, object]] | None = None
+    ) -> None:
+        """Record physical isolation and the separate pre-cut CAN evidence."""
+        raw_results = [dict(row) for row in pre_cut_can_results or ()]
+        acknowledgements: dict[str, str] = {}
+        for row in raw_results:
+            node_id = row.get("node_id")
+            if node_id not in (1, 2):
+                continue
+            statuses = row.get("disable_ack_statuses")
+            if isinstance(statuses, list):
+                acknowledgements[str(node_id)] = "acknowledged" if statuses else "unacknowledged"
+            else:
+                acknowledgements[str(node_id)] = "unknown"
         self._evidence.append_event_with_backpressure(
             "power_cut_cleanup_fallback",
             monotonic_ns=time.monotonic_ns(),
@@ -212,7 +225,17 @@ class Phase1StudySessionRecorder:
                 "schema": "phase1.power_cut_cleanup_fallback.v1",
                 "session_id": self._session_id,
                 "gpio17_off_readback": True,
-                "can_disable_acknowledged": False,
+                "phase1_trial_cleanup_evidence": "recorded_separately_on_trial_event",
+                "power_off_pre_cut_can_results": raw_results,
+                "power_off_pre_cut_disable_ack_by_axis": acknowledgements,
+                "can_disable_acknowledged": (
+                    True
+                    if len(acknowledgements) == 2
+                    and all(ack == "acknowledged" for ack in acknowledgements.values())
+                    else False
+                    if "unacknowledged" in acknowledgements.values()
+                    else None
+                ),
                 "drive_enable_readback": "unknown",
                 "owner_lease_release_basis": "confirmed_gpio17_power_isolation",
             },

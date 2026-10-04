@@ -11,7 +11,7 @@ from dataclasses import dataclass, replace
 from enum import StrEnum
 from pathlib import Path
 import threading
-from typing import Callable, Mapping
+from typing import Callable, Mapping, Sequence
 
 from .phase1_study_archive import ClockAnchor
 from .phase1_study_coordinator import Phase1StudyCoordinator
@@ -277,14 +277,16 @@ class Phase1StudyApplication:
         self._finalize()
         return self.status()
 
-    def record_power_cut_cleanup_fallback(self) -> None:
+    def record_power_cut_cleanup_fallback(
+        self, pre_cut_can_results: Sequence[Mapping[str, object]] | None = None
+    ) -> None:
         """Append confirmed GPIO isolation evidence before retrying a pending seal."""
         with self._lock:
             if not self._started or (
                 self._finalization is not None and self._finalization.sealed
             ):
                 raise RuntimeError("power-cut evidence cannot be appended to a sealed session")
-        self._recorder.power_cut_cleanup_fallback()
+        self._recorder.power_cut_cleanup_fallback(pre_cut_can_results)
 
     def _run(self) -> None:
         try:
