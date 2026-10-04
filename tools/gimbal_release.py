@@ -46,7 +46,10 @@ APPROVED_CAMERA_STREAM_ENGINE_SHA256 = "946dce7690303ee33bfc78eaed7bd7e051dcea27
 CONTROL_RUNTIME_DEPLOYER = "deploy/deploy-gimbal-control-runtime-release.sh"
 APPROVED_CONTROL_RUNTIME_DEPLOYER_SHA256 = "54f0ef9e665c717163405b1039d454c9af60901badb80cb45a4ab10f93c52e10"
 CONTROL_RUNTIME_ENGINE = "tools/gimbal_control_runtime_deploy.py"
-APPROVED_CONTROL_RUNTIME_ENGINE_SHA256 = "6878c13a49a49bd1133e611c9bc6ace6a26a1fc75a9e86b5091b610e655b9295"
+APPROVED_CONTROL_RUNTIME_ENGINE_SHA256 = "a4bd42a5d7c5b37d0942c424b0434d8d4f55690824b7f6dbbf8eaa716f972a66"
+FAILED_APPLY_OMITTED_CONTROL_ARTIFACT = "src/gimbalctl/phase1_study_tref_search.py"
+FAILED_APPLY_MANIFEST_SHA256 = "9bfdbbc51913968a3804b7fbf1c168144994c00229edfae5d979c523704f1d48"
+FAILED_APPLY_SOURCE_COMMIT = "6d29e955f03cc0c1d0e43d880aff0b43c9d90433"
 CONTROL_RUNTIME_ARTIFACTS = (
     "src/gimbalctl/__init__.py",
     "src/gimbalctl/axis_calibration.py",
@@ -2753,8 +2756,10 @@ def _run_control_runtime_adapter(
     mode: str,
     component: dict[str, Any],
     commit: str,
+    *,
+    release_id_override: str | None = None,
 ) -> dict[str, Any]:
-    if mode not in {"preflight", "apply", "verify"}:
+    if mode not in {"preflight", "apply", "verify", "recover"}:
         raise ReleaseError("Unsupported gimbal control-runtime adapter operation.")
     deployer = component.get("deployer")
     engine = component.get("adapter_engine")
@@ -2766,7 +2771,7 @@ def _run_control_runtime_adapter(
             not isinstance(artifact, dict)
             or artifact.get("path") != path
             or artifact.get("mode") != expected_mode
-            or artifact.get("sha256") != expected_hash
+            or (mode != "recover" and artifact.get("sha256") != expected_hash)
         ):
             raise ReleaseError(f"Manifest does not name the pinned control-runtime release {label}.")
     wrapper_path = root / CONTROL_RUNTIME_DEPLOYER
@@ -2776,13 +2781,14 @@ def _run_control_runtime_adapter(
         or hashlib.sha256(engine_path.read_bytes()).hexdigest() != APPROVED_CONTROL_RUNTIME_ENGINE_SHA256
     ):
         raise ReleaseError("Local control-runtime adapter files differ from their reviewed hashes.")
-    release_id = _release_id(component, commit)
+    release_id = release_id_override or _release_id(component, commit)
     pairs = [f"{item['path']}={item['sha256']}" for item in component["transfer_artifacts"]]
     completed = subprocess.run(
         ["bash", str(wrapper_path), mode, release_id, commit, *pairs],
         cwd=root,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
+        timeout=180 if mode in {"apply", "recover"} else 30,
         check=False,
     )
     stdout = _decode(completed.stdout)
@@ -2797,7 +2803,111 @@ def _run_control_runtime_adapter(
         raise ReleaseError("Lyra control-runtime adapter result must be a JSON object.")
     if completed.returncode not in {0, 1}:
         raise ReleaseError("Lyra control-runtime adapter failed: " + str(payload.get("error") or stderr.strip()))
+    if mode == "recover" and ((completed.returncode == 0) != (payload.get("status") == "recovered")):
+        raise ReleaseError("Control-runtime recovery adapter result and exit status disagree.")
     return payload
+
+
+FAILED_APPLY_RECOVERY_SCHEMA = "pan-tilt-gimbal.failed-apply-recovery.v1"
+
+
+def _failed_apply_release_identity(component: dict[str, Any], commit: str) -> str:
+    artifacts = component.get("transfer_artifacts")
+    expected_paths = tuple(
+        path for path in CONTROL_RUNTIME_ARTIFACTS
+        if path != FAILED_APPLY_OMITTED_CONTROL_ARTIFACT
+    )
+    if (
+        not isinstance(artifacts, list)
+        or tuple(item.get("path") for item in artifacts if isinstance(item, dict)) != expected_paths
+        or len(artifacts) != len(expected_paths)
+    ):
+        raise ReleaseError("Recovery supports only the sealed failed apply that omitted the Phase 1 T_ref module.")
+    digest = hashlib.sha256()
+    digest.update(f"source_commit={commit}\n".encode())
+    for item in artifacts:
+        path, artifact_hash = item.get("path"), item.get("sha256")
+        if not isinstance(artifact_hash, str) or not SHA256_RE.fullmatch(artifact_hash):
+            raise ReleaseError("Failed-apply manifest contains an invalid runtime artifact hash.")
+        digest.update(f"{path}={artifact_hash}\n".encode())
+    return digest.hexdigest()
+
+
+def recover_failed_control_runtime_apply(
+    manifest_path: Path,
+    *,
+    root: Path | None = None,
+    receipt_path: Path | None = None,
+) -> dict[str, Any]:
+    """Restore only the known failed control-runtime apply described by a pinned manifest."""
+    repository_root = (root or Path(__file__).resolve().parents[1]).resolve()
+    manifest = load_manifest(manifest_path)
+    revalidate_manifest(repository_root, manifest, check_dirty=False, for_verify=True)
+    if (
+        manifest.get("manifest_sha256") != FAILED_APPLY_MANIFEST_SHA256
+        or manifest.get("commit") != FAILED_APPLY_SOURCE_COMMIT
+    ):
+        raise ReleaseError("Recovery is restricted to the exact known failed apply manifest and source commit.")
+    components = _runtime_components_for_operation(manifest, require_selection=True)
+    if len(components) != 1 or components[0].get("id") != "gimbal-control-runtime":
+        raise ReleaseError("Failed-apply recovery accepts only one selected gimbal-control-runtime manifest.")
+    component = components[0]
+    release_id = _failed_apply_release_identity(component, manifest["commit"])
+    evidence_path = receipt_path or manifest_path.with_name(
+        f"{manifest_path.stem}.recovery-receipt.json"
+    )
+    if evidence_path.resolve() == manifest_path.resolve():
+        raise ReleaseError("Recovery receipt must not overwrite its source manifest.")
+    if (
+        not evidence_path.parent.is_dir()
+        or not os.access(evidence_path.parent, os.W_OK | os.X_OK)
+        or evidence_path.exists()
+        or evidence_path.is_symlink()
+    ):
+        raise ReleaseError("Recovery evidence path must be writable and unused before contacting the adapter.")
+    try:
+        payload = _run_control_runtime_adapter(
+            repository_root,
+            "recover",
+            component,
+            manifest["commit"],
+            release_id_override=release_id,
+        )
+        adapter_error = None
+    except (ReleaseError, OSError, subprocess.SubprocessError) as error:
+        payload = None
+        adapter_error = f"{type(error).__name__}: {error}"
+    adapter_status = payload.get("status") if isinstance(payload, dict) else "unknown"
+    if adapter_status not in {"recovered", "refused", "failed", "unknown"}:
+        adapter_status = "unknown"
+    if adapter_status == "recovered":
+        checks = payload.get("checks")
+        restored_checks = payload.get("restored_runtime_checks")
+        evidence = payload.get("evidence")
+        if (
+            payload.get("schema") != "pan-tilt-gimbal.failed-apply-recovery-result.v1"
+            or not isinstance(checks, dict) or not checks or not all(value is True for value in checks.values())
+            or not isinstance(restored_checks, dict) or not restored_checks
+            or not all(value is True for value in restored_checks.values())
+            or payload.get("ingress_gate_left_in_place") is not False
+            or not isinstance(evidence, dict)
+            or evidence.get("ingress_gate_removed_after_verification") is not True
+        ):
+            adapter_status = "unknown"
+    receipt: dict[str, Any] = {
+        "schema": FAILED_APPLY_RECOVERY_SCHEMA,
+        "status": adapter_status,
+        "created_at_utc": _now_utc(),
+        "manifest_sha256": manifest["manifest_sha256"],
+        "commit": manifest["commit"],
+        "component_id": "gimbal-control-runtime",
+        "failed_release_id": release_id,
+        "evidence": payload if isinstance(payload, dict) else {"adapter_error": adapter_error},
+        "receipt_sha256": "",
+    }
+    receipt["receipt_sha256"] = _record_digest(receipt, "receipt_sha256")
+    _atomic_write_new(evidence_path, (json.dumps(receipt, indent=2, sort_keys=True) + "\n").encode())
+    return {"receipt": receipt, "receipt_path": str(evidence_path)}
 
 
 def verify_release(root: Path, manifest: dict[str, Any], *, preflight: bool = False) -> dict[str, Any]:
@@ -3894,6 +4004,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     rollback = commands.add_parser("rollback", help="request rollback using an explicit recorded release receipt")
     rollback.add_argument("--receipt", type=Path, required=True)
+
+    recover = commands.add_parser(
+        "recover", help="restore the exact previous control-runtime release after the known failed apply"
+    )
+    recover.add_argument("--manifest", type=Path, required=True)
+    recover.add_argument("--receipt", type=Path, help="local recovery evidence path; defaults beside the manifest")
     return parser
 
 
@@ -3952,6 +4068,12 @@ def main(argv: list[str] | None = None, *, root: Path | None = None) -> int:
             if deployer_stdout:
                 print(deployer_stdout, end="")
             return 0
+        if args.command == "recover":
+            result = recover_failed_control_runtime_apply(
+                args.manifest, root=root, receipt_path=args.receipt
+            )
+            _print_json(result["receipt"])
+            return 0 if result["receipt"]["status"] == "recovered" else 1
     except (ReleaseError, gimbal_release_status.RuntimeStatusError) as error:
         print(f"Refusing release operation: {error}", file=sys.stderr)
         return 2

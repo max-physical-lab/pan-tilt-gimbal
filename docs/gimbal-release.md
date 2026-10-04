@@ -18,6 +18,14 @@ Older protected records without a source commit are resolved only when the relea
 
 `status --compare` is an inventory and comparison view, not deployment acceptance. `verify --manifest` validates the manifest against its own pinned commits, path list, schema, and hashes, then calls the matching component adapter's verifier and preserves all of that adapter's gates. For example, tailnet-panel verification also checks its systemd state, loaded release artifacts, local health endpoints, and exact Tailscale Serve route. Status health or version comparison cannot replace those checks. Verification does not reclassify historical paths using today's component map. `apply` retains its current candidate, hash, adapter, allowlist, and preflight gates; a manifest that can be verified is not thereby eligible to apply.
 
+`recover --manifest` is an emergency recovery path for one specifically reviewed failed control-runtime apply. It accepts only the sealed manifest whose digest and source commit are pinned in `tools/gimbal_release.py`; it is not a general rollback and does not accept an arbitrary release ID. The Lyra adapter independently confirms that the failed release is still the current symlink target, its managed drop-in/runtime manifest/artifacts and backup match, the API is failed with no PID, GPIO17 physically reads LOW, and no process holds the configured CAN device. It installs the Tailnet ingress gate, repeats mutable-state checks, restores the exact saved prior release/drop-in and prior API/panel/IMU states, then removes the gate only after health and runtime identity checks pass. Any unknown or partial result remains gated and is recorded as `unknown` or `failed`; the local receipt is evidence, not permission to retry through a different path.
+
+```sh
+bash deploy/release-gimbal.sh recover --manifest /path/to/the/original-failed-manifest.json
+```
+
+This command must not be used with a newly generated manifest. The manifest path must identify the original failed apply record, and its adjacent `.recovery-receipt.json` is created once without overwriting existing evidence. Recovery does not send GPIO or CAN commands.
+
 ```sh
 bash deploy/release-gimbal.sh plan --base <base-commit> > /tmp/gimbal-release.json
 bash deploy/release-gimbal.sh verify --manifest /tmp/gimbal-release.json --preflight > /tmp/gimbal-preflight.json

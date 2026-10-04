@@ -113,6 +113,8 @@ ARTIFACT_PATHS = (
     "tools/encoder_poll_capture_routes.py",
     "tools/gimbal_camera_host.py",
 )
+RECOVERY_OMITTED_ARTIFACT = "src/gimbalctl/phase1_study_tref_search.py"
+RECOVERY_ARTIFACT_PATHS = tuple(path for path in ARTIFACT_PATHS if path != RECOVERY_OMITTED_ARTIFACT)
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 COMMIT_RE = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
 
@@ -146,6 +148,8 @@ ALL_UNITS = (API_UNIT, PANEL_UNIT, CONTROL_UNIT, *OLD_API_UNITS, *OTHER_UNITS)
 CAN_LINK = Path("/dev/serial/by-id/usb-Openlight_Labs_CANable2_b158aa7_github.com_normaldotcom_canable2.git_2064337C3630-if00")
 CAN_DEVICE = str(CAN_LINK.resolve())
 ARTIFACTS = __CONTROL_RUNTIME_ARTIFACTS__
+RECOVERY_OMITTED_ARTIFACT = "src/gimbalctl/phase1_study_tref_search.py"
+RECOVERY_ARTIFACTS = tuple(path for path in ARTIFACTS if path != RECOVERY_OMITTED_ARTIFACT)
 DROPIN_MARKER = b"# Managed by the manifest-bound gimbal control-runtime release adapter.\n"
 FIREWALL_ARGS = ["-i", "tailscale0", "-p", "tcp", "-d", TAILNET_IP, "--dport", "8765", "-j", "DROP"]
 PREFLIGHT_CHECKS = (
@@ -323,6 +327,310 @@ def can_holders():
     holders = set(re.findall(r"(?<!\S)[0-9]+(?!\S)", output))
     return holders, True
 
+def physical_gpio17_readback():
+    result = run(["pinctrl", "get", "17"], timeout=2, required=False)
+    if result is None:
+        return {"level": "unknown", "status": "unavailable", "raw_output": ""}
+    raw = result.stdout[:512]
+    text = raw.decode("utf-8", "replace")
+    low = bool(re.search(r"(?<![A-Za-z0-9_])(?:lo|dl)(?![A-Za-z0-9_])", text, re.I))
+    high = bool(re.search(r"(?<![A-Za-z0-9_])(?:hi|dh)(?![A-Za-z0-9_])", text, re.I))
+    complete = result.returncode == 0 and len(result.stdout) <= 512
+    level = "low" if complete and low and not high else "high" if complete and high and not low else "unknown"
+    return {"level": level, "status": "ok" if complete else "failed_or_truncated", "raw_output": text}
+
+def recovery_backup(rid, commit):
+    try:
+        info = BACKUPS.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) & 0o077:
+            return None, "backup_root_unmanaged"
+        matches = list(BACKUPS.glob(f"*-{rid[:12]}.json"))
+        if len(matches) != 1:
+            return None, "backup_missing_or_ambiguous"
+        path = matches[0]
+        item = path.lstat()
+        if (not stat.S_ISREG(item.st_mode) or item.st_nlink != 1 or item.st_uid != os.getuid()
+                or stat.S_IMODE(item.st_mode) != 0o600 or path.is_symlink()
+                or not path.resolve().is_relative_to(BACKUPS.resolve())):
+            return None, "backup_file_unmanaged"
+        record = json.loads(path.read_text(encoding="utf-8"))
+        if (not isinstance(record, dict) or not verify_seal(record, "backup_sha256")
+                or record.get("schema") != "pan-tilt-gimbal-control-runtime-backup.v1"
+                or record.get("release_id") != rid or record.get("source_commit") != commit):
+            return None, "backup_seal_or_identity_invalid"
+        services = record.get("services_before")
+        if not isinstance(services, dict):
+            return None, "backup_service_snapshot_missing"
+        for unit in (API_UNIT, PANEL_UNIT, IMU_UNIT):
+            state = services.get(unit)
+            if not isinstance(state, dict) or state.get("active") not in {"active", "inactive"}:
+                return None, "backup_service_state_unknown"
+        if services[API_UNIT].get("active") != "active":
+            return None, "prior_api_was_not_active"
+        if record.get("panel_was_active") is not (services[PANEL_UNIT].get("active") == "active"):
+            return None, "backup_panel_state_mismatch"
+        previous = Path(record.get("previous_release", ""))
+        previous_info = previous.lstat()
+        if (not stat.S_ISDIR(previous_info.st_mode) or previous.is_symlink()
+                or previous.resolve().parent != RELEASES.resolve()
+                or not re.fullmatch(r"control-runtime-[0-9a-f]{12}", previous.name)):
+            return None, "backup_previous_release_unmanaged"
+        if record.get("prior_dropin_exists") is not True or not isinstance(record.get("prior_dropin_b64"), str):
+            return None, "prior_managed_dropin_missing"
+        old_dropin = base64.b64decode(record["prior_dropin_b64"], validate=True)
+        if (hashlib.sha256(old_dropin).hexdigest() != record.get("prior_dropin_sha256")
+                or not old_dropin.startswith(DROPIN_MARKER)):
+            return None, "prior_dropin_backup_invalid"
+        match = re.search(rb"(?m)^Environment=GIMBAL_RELEASE_ID=([0-9a-f]{64})$", old_dropin)
+        manifest_match = re.search(rb"(?m)^Environment=GIMBAL_RELEASE_ARTIFACTS_FILE=(.+)$", old_dropin)
+        if not match or not manifest_match:
+            return None, "prior_dropin_identity_missing"
+        prior_rid = match.group(1).decode("ascii")
+        prior_manifest = Path(manifest_match.group(1).decode("utf-8"))
+        if prior_manifest != MANIFEST_ROOT / f"{prior_rid}.json":
+            return None, "prior_manifest_path_unmanaged"
+        pinfo = prior_manifest.lstat()
+        prior_value = json.loads(prior_manifest.read_text(encoding="utf-8"))
+        if (not stat.S_ISREG(pinfo.st_mode) or pinfo.st_uid != 0 or pinfo.st_nlink != 1
+                or stat.S_IMODE(pinfo.st_mode) & 0o022 or prior_manifest.is_symlink()
+                or not verify_seal(prior_value, "manifest_sha256")
+                or prior_value.get("release_id") != prior_rid
+                or prior_value.get("component") != "gimbal-control-runtime"):
+            return None, "prior_runtime_manifest_invalid"
+        prior_artifacts = prior_value.get("artifacts")
+        if not isinstance(prior_artifacts, dict) or not prior_artifacts:
+            return None, "prior_runtime_artifacts_missing"
+        prior_hashes = {}
+        for absolute, digest in prior_artifacts.items():
+            artifact_path = Path(absolute)
+            if (not artifact_path.is_relative_to(previous) or artifact_path.is_symlink()
+                    or not re.fullmatch(r"[0-9a-f]{64}", digest)):
+                return None, "prior_runtime_artifact_path_invalid"
+            relative = artifact_path.relative_to(previous).as_posix()
+            if relative not in ARTIFACTS:
+                return None, "prior_runtime_artifact_not_allowlisted"
+            finfo = artifact_path.lstat()
+            if not stat.S_ISREG(finfo.st_mode) or hashlib.sha256(artifact_path.read_bytes()).hexdigest() != digest:
+                return None, "prior_runtime_artifact_hash_mismatch"
+            prior_hashes[relative] = digest
+        prior_identity = hashlib.sha256()
+        prior_identity.update(f"source_commit={prior_value.get('source_commit')}\n".encode())
+        for relative in (path for path in ARTIFACTS if path in prior_hashes):
+            prior_identity.update(f"{relative}={prior_hashes[relative]}\n".encode())
+        if prior_identity.hexdigest() != prior_rid:
+            return None, "prior_runtime_release_id_mismatch"
+        return {"path": str(path), "record": record, "previous_release": previous,
+                "prior_dropin": old_dropin, "prior_release_id": prior_rid,
+                "prior_commit": prior_value.get("source_commit"), "prior_hashes": prior_hashes}, None
+    except (OSError, ValueError, TypeError, KeyError, json.JSONDecodeError, base64.binascii.Error):
+        return None, "backup_or_previous_release_unreadable"
+
+def failed_apply_recovery_preconditions(rid, api, gpio, holders, holders_known, current_matches,
+                                        backup_ok, dropin_ok, runtime_manifest_ok, artifacts_ok,
+                                        prior_apply_services_known):
+    api_state = api.get("ActiveState")
+    api_pid = api.get("MainPID")
+    api_check = (api.get("LoadState") == "loaded" and api_state == "failed" and api_pid == "0") if (
+        api.get("LoadState") not in {None, "unknown", "query-error"}
+        and api_state not in {None, "unknown", "query-error"}
+        and api_pid not in {None, "unknown", "query-error"}
+    ) else None
+    gpio_check = None if gpio.get("level") == "unknown" else gpio.get("level") == "low"
+    can_check = None if not holders_known else not holders
+    checks = {
+        "api_failed_with_no_pid": api_check,
+        "gpio17_physical_low": gpio_check,
+        "can_ownership_known_and_empty": can_check,
+        "current_release_matches_failed_manifest": current_matches,
+        "sealed_backup_matches_failed_manifest": backup_ok,
+        "failed_release_dropin_is_managed": dropin_ok,
+        "failed_runtime_manifest_matches": runtime_manifest_ok,
+        "failed_release_artifacts_match": artifacts_ok,
+        "API_panel_IMU_states_are_readable": prior_apply_services_known,
+    }
+    return checks
+
+def root_managed_runtime_manifest(path, value, rid, commit, expected_artifacts):
+    try:
+        info = path.lstat()
+        return (
+            stat.S_ISREG(info.st_mode) and info.st_uid == 0 and info.st_nlink == 1
+            and not (stat.S_IMODE(info.st_mode) & 0o022) and not path.is_symlink()
+            and verify_seal(value, "manifest_sha256")
+            and value.get("component") == "gimbal-control-runtime"
+            and value.get("release_id") == rid and value.get("source_commit") == commit
+            and value.get("artifacts") == expected_artifacts
+        )
+    except (OSError, ValueError, TypeError):
+        return False
+
+def root_managed_dropin_matches(expected):
+    try:
+        info = DROPIN.lstat()
+        return (
+            stat.S_ISREG(info.st_mode) and info.st_uid == 0 and info.st_nlink == 1
+            and not (stat.S_IMODE(info.st_mode) & 0o022) and not DROPIN.is_symlink()
+            and DROPIN.read_bytes() == expected
+        )
+    except OSError:
+        return False
+
+def managed_release_directory(path):
+    try:
+        info = path.lstat()
+        return (
+            stat.S_ISDIR(info.st_mode) and not path.is_symlink()
+            and path.resolve().parent == RELEASES.resolve()
+            and re.fullmatch(r"control-runtime-[0-9a-f]{12}", path.name) is not None
+        )
+    except OSError:
+        return False
+
+def recover_failed_apply(rid, commit, hashes):
+    checks = {}
+    evidence = {"release_id": rid, "source_commit": commit}
+    try:
+        api = systemd(API_UNIT)
+        initial_services = service_snapshot()
+        panel_state = initial_services.get(PANEL_UNIT, {})
+        imu_state = initial_services.get(IMU_UNIT, {})
+        prior_apply_services_known = (
+            panel_state.get("load") == "loaded" and panel_state.get("active") in {"active", "inactive"}
+            and imu_state.get("load") == "loaded" and imu_state.get("active") in {"active", "inactive"}
+            and initial_services.get(API_UNIT, {}).get("active") == api.get("ActiveState")
+            and initial_services.get(API_UNIT, {}).get("pid") == api.get("MainPID")
+        )
+        gpio = physical_gpio17_readback()
+        holders, holders_known = can_holders()
+        expected_new = RELEASES / f"control-runtime-{rid[:12]}"
+        current_matches = (
+            managed_release_directory(expected_new) and CURRENT.is_symlink()
+            and CURRENT.resolve(strict=True) == expected_new.resolve(strict=True)
+        )
+        backups, backup_error = recovery_backup(rid, commit)
+        backup_ok = backups is not None
+        failed_dropin = control_runtime_dropin(rid, MANIFEST_ROOT / f"{rid}.json")
+        dropin_ok = root_managed_dropin_matches(failed_dropin)
+        runtime_manifest_path = MANIFEST_ROOT / f"{rid}.json"
+        runtime_manifest_value = json.loads(runtime_manifest_path.read_text(encoding="utf-8"))
+        expected_runtime_artifacts = {str(expected_new / path): digest for path, digest in hashes.items()}
+        runtime_manifest_ok = root_managed_runtime_manifest(
+            runtime_manifest_path, runtime_manifest_value, rid, commit, expected_runtime_artifacts
+        )
+        artifacts_ok = True
+        for path, digest in hashes.items():
+            target = expected_new / path
+            try:
+                finfo = target.lstat()
+                artifacts_ok = artifacts_ok and stat.S_ISREG(finfo.st_mode) and hashlib.sha256(target.read_bytes()).hexdigest() == digest
+            except OSError:
+                artifacts_ok = False
+        checks = failed_apply_recovery_preconditions(
+            rid, api, gpio, holders, holders_known, current_matches, backup_ok,
+            dropin_ok, runtime_manifest_ok, artifacts_ok, prior_apply_services_known,
+        )
+        evidence.update({"api_unit": api, "gpio17_physical_readback": gpio,
+                         "services_before_recovery": initial_services,
+                         "can_holders": sorted(holders), "can_holders_known": holders_known,
+                         "backup_path": backups["path"] if backups else None,
+                         "backup_validation_error": backup_error,
+                         "ingress_gate_present_before": firewall_present()})
+        if not all(checks.values()):
+            return {"schema":"pan-tilt-gimbal.failed-apply-recovery-result.v1", "status":"refused",
+                    "checks":checks, "evidence":evidence, "ingress_gate_left_in_place":firewall_present()}
+        record = backups["record"]
+        previous = backups["previous_release"]
+        services_before = record["services_before"]
+        gated_before = firewall_present()
+        if not gated_before:
+            gate_tailnet(True)
+        evidence["ingress_gate_created_by_recovery"] = not gated_before
+        evidence["ingress_gate_present_after_admission"] = firewall_present()
+        if not firewall_present():
+            raise RuntimeError("Tailnet ingress gate could not be confirmed")
+        # Re-read all mutable admission facts after the gate is installed and before changing release state.
+        api = systemd(API_UNIT)
+        gpio = physical_gpio17_readback()
+        holders, holders_known = can_holders()
+        gated_services = service_snapshot()
+        dropin_after_gate_ok = root_managed_dropin_matches(failed_dropin)
+        runtime_after_gate = json.loads(runtime_manifest_path.read_text(encoding="utf-8"))
+        runtime_after_gate_ok = root_managed_runtime_manifest(
+            runtime_manifest_path, runtime_after_gate, rid, commit, expected_runtime_artifacts
+        )
+        artifacts_after_gate_ok = True
+        for path, digest in hashes.items():
+            target = expected_new / path
+            try:
+                finfo = target.lstat()
+                artifacts_after_gate_ok = artifacts_after_gate_ok and stat.S_ISREG(finfo.st_mode) and hashlib.sha256(target.read_bytes()).hexdigest() == digest
+            except OSError:
+                artifacts_after_gate_ok = False
+        if (api.get("ActiveState") != "failed" or api.get("MainPID") != "0"
+                or gpio.get("level") != "low" or not holders_known or holders
+                or not CURRENT.is_symlink() or CURRENT.resolve(strict=True) != expected_new.resolve(strict=True)
+                or not same_service_state(gated_services.get(API_UNIT), initial_services.get(API_UNIT))
+                or not same_service_state(gated_services.get(PANEL_UNIT), initial_services.get(PANEL_UNIT))
+                or not same_service_state(gated_services.get(IMU_UNIT), initial_services.get(IMU_UNIT))
+                or not dropin_after_gate_ok or not runtime_after_gate_ok
+                or not artifacts_after_gate_ok):
+            raise RuntimeError("failed-owner, GPIO17, CAN ownership, or release link changed after gate admission")
+        atomic_link(previous)
+        if current_link := (CURRENT.is_symlink() and CURRENT.resolve(strict=True) == previous.resolve(strict=True)):
+            evidence["previous_release_link_restored"] = current_link
+        else:
+            raise RuntimeError("previous release link did not restore exactly")
+        install_managed_dropin(backups["prior_dropin"], rid[:12] + "-failed-apply-recovery")
+        if not DROPIN.is_file() or DROPIN.is_symlink() or DROPIN.read_bytes() != backups["prior_dropin"]:
+            raise RuntimeError("previous managed systemd drop-in did not restore exactly")
+        sudo("rm", "-f", str(runtime_manifest_path))
+        sudo("systemctl", "daemon-reload")
+        if services_before[API_UNIT]["active"] == "active":
+            sudo("systemctl", "start", API_UNIT, timeout=30)
+            if not wait_unit(API_UNIT, True, 20) or not wait_api():
+                raise RuntimeError("previous monolithic API did not become healthy")
+        else:
+            raise RuntimeError("prior API active state is unsupported for failed-apply recovery")
+        for unit in (IMU_UNIT, PANEL_UNIT):
+            should_be_active = services_before[unit]["active"] == "active"
+            now = systemd(unit).get("ActiveState")
+            if should_be_active and now != "active":
+                sudo("systemctl", "start", unit, timeout=30)
+            elif not should_be_active and now == "active":
+                sudo("systemctl", "stop", unit, timeout=30)
+            if not wait_unit(unit, should_be_active, 20):
+                raise RuntimeError(unit + " did not return to its prior active state")
+            if unit == IMU_UNIT and should_be_active and not wait_imu_observer():
+                raise RuntimeError("previously active IMU observer did not become healthy")
+        restored = check_release_runtime(
+            backups["prior_release_id"], backups["prior_commit"], backups["prior_hashes"],
+            baseline=services_before,
+        )
+        evidence["restored_runtime_checks"] = restored["checks"]
+        if not restored["passed"]:
+            raise RuntimeError("previous runtime or prior service states failed verification")
+        gate_tailnet(False)
+        evidence["ingress_gate_removed_after_verification"] = not firewall_present()
+        if firewall_present():
+            gate_tailnet(True)
+            raise RuntimeError("Tailnet ingress gate removal could not be confirmed")
+        return {"schema":"pan-tilt-gimbal.failed-apply-recovery-result.v1", "status":"recovered",
+                "checks":checks, "evidence":evidence, "restored_runtime_checks":restored["checks"],
+                "ingress_gate_left_in_place":False}
+    except Exception as error:
+        evidence["error"] = str(error)
+        try:
+            evidence["ingress_gate_left_in_place"] = firewall_present()
+        except Exception as gate_error:
+            evidence["ingress_gate_left_in_place"] = None
+            evidence["ingress_gate_readback_error"] = str(gate_error)
+        evidence["api_state_after_attempt"] = systemd(API_UNIT)
+        evidence["gpio17_after_attempt"] = physical_gpio17_readback()
+        evidence["can_holders_after_attempt"], evidence["can_holders_known_after_attempt"] = can_holders()
+        status = "unknown" if evidence["ingress_gate_left_in_place"] is None else "failed"
+        return {"schema":"pan-tilt-gimbal.failed-apply-recovery-result.v1", "status":status,
+                "checks":checks, "evidence":evidence, "ingress_gate_left_in_place":evidence["ingress_gate_left_in_place"]}
+
 def api_safety_checks(payload):
     g = api_gimbal(payload)
     power = g.get("motor_power") if isinstance(g.get("motor_power"), dict) else {}
@@ -422,7 +730,13 @@ def preflight(rid, commit, hashes):
 
 def firewall_present():
     result = sudo("iptables", "-w", "-C", "INPUT", *FIREWALL_ARGS, required=False)
-    return result is not None and result.returncode == 0
+    if result is None:
+        raise RuntimeError("Tailnet ingress gate state is unknown")
+    if result.returncode == 0:
+        return True
+    if result.returncode == 1:
+        return False
+    raise RuntimeError("Tailnet ingress gate readback failed")
 
 def gate_tailnet(enable):
     if enable:
@@ -871,7 +1185,7 @@ def main():
     args = sys.argv[1:]
     if len(args) < 3: raise RuntimeError("remote adapter expects mode, release id, and source commit")
     mode, rid, commit = args[:3]
-    if mode not in {"preflight", "apply", "verify", "rollback"} or not re.fullmatch(r"[0-9a-f]{64}", rid) or not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", commit):
+    if mode not in {"preflight", "apply", "verify", "rollback", "recover"} or not re.fullmatch(r"[0-9a-f]{64}", rid) or not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", commit):
         raise RuntimeError("invalid operation or release identity")
     hashes = {}
     backup = None
@@ -887,6 +1201,13 @@ def main():
         hashes[path] = digest
     if mode == "rollback":
         if hashes or not backup: raise RuntimeError("rollback requires its backup and does not accept artifacts")
+    elif mode == "recover":
+        if tuple(hashes) != RECOVERY_ARTIFACTS:
+            raise RuntimeError("recovery requires the exact known pre-T_ref artifact set")
+        identity = hashlib.sha256()
+        identity.update(f"source_commit={commit}\n".encode())
+        for path in RECOVERY_ARTIFACTS: identity.update(f"{path}={hashes[path]}\n".encode())
+        if identity.hexdigest() != rid: raise RuntimeError("failed-apply recovery id does not match its manifest")
     else:
         if tuple(hashes) != ARTIFACTS: raise RuntimeError("runtime artifact set or ordering differs from reviewed list")
         identity = hashlib.sha256()
@@ -899,6 +1220,7 @@ def main():
         if mode == "preflight": result = preflight(rid, commit, hashes)
         elif mode == "verify": result = verify(rid, commit, hashes)
         elif mode == "apply": result = apply(rid, commit, hashes, sys.stdin.buffer.read())
+        elif mode == "recover": result = recover_failed_apply(rid, commit, hashes)
         else:
             if not backup: raise RuntimeError("rollback requires its recorded backup directory")
             result = restore_previous(backup, rid)
@@ -939,6 +1261,30 @@ def parse_artifacts(values: list[str]) -> dict[str, str]:
     if tuple(artifacts) != ARTIFACT_PATHS:
         raise DeployError("control-runtime artifacts differ from the exact reviewed file set")
     return artifacts
+
+
+def parse_recovery_artifacts(values: list[str]) -> dict[str, str]:
+    artifacts: dict[str, str] = {}
+    for value in values:
+        path, separator, digest = value.partition("=")
+        if not separator or path not in RECOVERY_ARTIFACT_PATHS or not SHA256_RE.fullmatch(digest) or path in artifacts:
+            raise DeployError("invalid or unapproved failed-apply recovery artifact entry")
+        artifacts[path] = digest
+    if tuple(artifacts) != RECOVERY_ARTIFACT_PATHS:
+        raise DeployError("failed-apply recovery requires the exact known pre-T_ref artifact list")
+    return artifacts
+
+
+def recovery_release_identity(commit: str, hashes: dict[str, str]) -> str:
+    if not COMMIT_RE.fullmatch(commit) or tuple(hashes) != RECOVERY_ARTIFACT_PATHS:
+        raise DeployError("invalid failed-apply recovery release identity")
+    digest = hashlib.sha256()
+    digest.update(f"source_commit={commit}\n".encode())
+    for path in RECOVERY_ARTIFACT_PATHS:
+        if not SHA256_RE.fullmatch(hashes[path]):
+            raise DeployError("invalid failed-apply recovery artifact SHA-256")
+        digest.update(f"{path}={hashes[path]}\n".encode())
+    return digest.hexdigest()
 
 
 def release_identity(commit: str, hashes: dict[str, str]) -> str:
@@ -995,7 +1341,7 @@ def invoke_remote(mode: str, release_id: str, commit: str, hashes: dict[str, str
             input=payload,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            timeout=180 if mode == "apply" else 30,
+            timeout=180 if mode in {"apply", "recover"} else 30,
             check=False,
         )
     except (OSError, subprocess.TimeoutExpired) as error:
@@ -1016,7 +1362,7 @@ def invoke_remote(mode: str, release_id: str, commit: str, hashes: dict[str, str
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("preflight", "apply", "verify", "rollback"))
+    parser.add_argument("mode", choices=("preflight", "apply", "verify", "rollback", "recover"))
     parser.add_argument("release_id")
     parser.add_argument("commit")
     parser.add_argument("artifacts", nargs="*")
@@ -1026,6 +1372,10 @@ def main(argv: list[str] | None = None) -> int:
         hashes = {}
         if args.artifacts:
             raise DeployError("rollback does not accept artifact hashes")
+    elif args.mode == "recover":
+        hashes = parse_recovery_artifacts(args.artifacts)
+        if recovery_release_identity(args.commit, hashes) != args.release_id:
+            raise DeployError("recovery release id does not match the exact failed manifest")
     else:
         hashes = parse_artifacts(args.artifacts)
         if release_identity(args.commit, hashes) != args.release_id:
