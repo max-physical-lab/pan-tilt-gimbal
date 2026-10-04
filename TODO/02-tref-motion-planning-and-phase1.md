@@ -14,7 +14,7 @@
 - 舊速度 cap 階梯：`motion_speed_ladder_runtime.py` 停止新增功能；後端 route/facade、舊測試和 legacy artifact 相容性在確認資料清理與新 API 後分階段移除，不將原功能搬成另一個巨大 runtime。
 - API、面板及研究報表只依賴公開的 use-case/schema；不將 path geometry 或統計演算法複製到 `tools/gimbal_control_api.py`、面板 JS 或研究 orchestrator。
 
-## 目前程式進度（未部署、未做實機驗證）
+## 歷史整合快照（2026-10-04 main replay；其後有更新）
 
 **整合快照（2026-10-04；replayed main `a571c77d24d08b9a559b23b519cb7103daec9a6c`）**：雙軸 `PositionController`／coordinated-path lifecycle、camera host adapter、append-only Phase 1 archive writer 及 overflow 後固定 partial 語意均已整合。獨立 Phase 1 workflow branch 已有型別化 rate qualification、`T_ref` 搜尋及薄 coordinator；另有離線 `Phase1StudyApplication` session lifecycle，組合 coordinator 與 Encoder capture/archive，提供非同步 start/status/cancel、終態與 partial 封存、finalization retry，並以 fake ports 測試。session port contract 已拆成短暫 `start_*` admission 回傳 typed cancellable handle，worker 在 gate 外 `wait()`；commit `fe913ff` 加入 admission/cancel 共用 gate、active handle 單次中斷及 concurrent cancel single-flight。只有 production adapter 遵守此契約，才能保證 stop/start 排序。目前沒有 production adapter，因此不能聲稱硬體取消安全已驗證。lifecycle commits `6ab766a`、`19c81ac`、`fe913ff` 在 worktree `codex/phase1-session-application`，尚未整合至 main。此切片不含 HTTP/API、CLI、production hardware/CAN adapter 或 Lyra runtime composition；不可據此宣稱實機研究可執行。
 
@@ -112,3 +112,14 @@
 - 公布目前最高穩定更新率、最快可重現的 `T_ref`、對應路徑範圍和實際停穩時間；不外推到未測軸／路徑。
 - 新版實驗工具與 Phase 1 session API 目前仍是計畫；實作後才由現有受支援的 legacy monolith／唯一 CAN owner 執行。停止、取消、資料封存與組間解除保持均需可驗證讀回；source code 或 API contract 不代表已部署或實機完成。
 - 研究 runner 已是薄協調層；規劃、硬體動作、回授分析和 persistence 可由 fake clock/CAN/archive 分別測試，無新增 god file 或跨層 import。
+
+## Current acceptance snapshot (2026-10-04)
+
+This is a current-state addendum; the preceding commit-by-commit notes are retained as historical records and must not be read as the latest deployment or implementation status.
+
+- **Operator path:** The static `T_ref` position-path endpoint is present in the supported legacy monolith and has been deployed. This is the interactive static-pose path, not a Phase 1 research-session endpoint.
+- **Offline research components:** Current main contains source/test slices for the Phase 1 path contract, rate qualification policy, `T_ref` search, coordinator, application/session lifecycle, and evidence/archive primitives. They remain offline components: there is no production hardware adapter/composition caller, no Phase 1 session HTTP endpoint or CLI, and no connected end-to-end workflow that runs rate qualification, searches `T_ref`, or archives a complete motion study. No Phase 1 research result has therefore been produced by this workflow.
+- **Observed dynamic-limit mismatch (live observation, 2026-10-04 06:36 UTC):** the default planned maximum velocity was 15°/s; F5 command limits read Pan 14 RPM / 14°/s and Tilt 9 RPM / 13.5°/s. No Phase 1 configuration raises these command limits. This is a gating technical mismatch: the frozen research objective describes a 960°/s F5 ceiling and a scale search intended to test faster motion, while the currently observed default configuration remains around 14°/s. Until the implementation's effective command scaling/limits and the intended experiment contract are reconciled and freshly read back, the current configuration cannot substantiate that faster `T_ref` candidates reach their intended speed range. This finding records evidence; it does not choose a new user policy or authorize changing limits.
+- **Evidence boundary:** the numeric hardware/configuration observation above was read live at the stated UTC time; it may become stale after configuration or runtime changes. Re-read before a motion experiment. Source implementation, deployment of the static endpoint, and live effective limits are separate evidence.
+
+The plan remains incomplete. Required work includes a production adapter and safe composition through the existing sole CAN owner, a session endpoint/CLI, connected rate qualification and `T_ref` search, append-only motion study evidence/reporting, and measured reproducible results. Preserve the frozen acceptance contract until the command-limit mismatch is resolved through an explicit evidence-backed plan update.

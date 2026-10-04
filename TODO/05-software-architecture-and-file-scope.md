@@ -6,7 +6,7 @@
 
 `motion_duration_study_runtime.py`、`motion_runtime.py`、`motion_speed_ladder_runtime.py` 是目前明顯的反例，不可再延續其模式：
 
-- `motion_runtime.py` 約 2,081 行。`PlannedMotionRuntime` 同時管理設定／軸狀態、參考座標、路徑與停止、setpoint tick、feedback、endpoint correction、trace、健康摘要和 snapshot。
+- `motion_runtime.py` 初稿估計約 2,081 行；2026-10-04 source audit 為 1,568 行。`PlannedMotionRuntime` 同時管理設定／軸狀態、參考座標、路徑與停止、setpoint tick、feedback、endpoint correction、trace、健康摘要和 snapshot。
 - `motion_duration_study_runtime.py` 約 1,303 行。單一 runner 同時處理輸入驗證、session lifecycle、研究排程、group 執行、硬體準備／解除、endpoint 等待、trace 收集、判定、檔案讀寫與封存。
 - `motion_speed_ladder_runtime.py` 約 4,750 行。它把 cap screening、隨機路徑、resume、interlock、動作執行、readback guard、資料統計、級距判定與封存放在同一大型模組。
 
@@ -97,3 +97,13 @@ SERVO42D / Pi GPIO / sensors
 2026-10-03：依目前 source 與 release policy 區分 legacy monolith 可發布的唯一 CAN owner，和已有部分 source contract、但尚不支援部署的 split core/facade/RPC；另明確記錄 Phase 2 position stream 尚未實作，且單軸 `MotionIntent` 不是該介面。
 
 2026-10-03：新增 `motion_snapshot.py`，為既有普通 motion status dict 加上 V1 `TypedDict` 契約；runtime 原地建構、JSON 欄位和值不變，變更僅通過離線測試，尚未部署或實機驗證。
+
+## Current source snapshot (2026-10-04)
+
+`wc -l` on the audited checkout reports `src/gimbalctl/motion_runtime.py` 1,568; `tools/gimbal_control_api.py` 6,386; `src/gimbalctl/motion_duration_study_runtime.py` 1,303; and `src/gimbalctl/motion_speed_ladder_runtime.py` 4,750 lines. The API still constructs, snapshots, closes, and serves the legacy duration-study and speed-ladder runtimes. These are active source paths, not merely historical files. The smaller line count of `motion_runtime.py` than the initial estimate does not mean its remaining responsibilities have been fully separated. Earlier approximate counts in the initial inventory are planning-time estimates, not current evidence.
+
+The Phase 1 study policy, coordinator, application, session evidence, and recorder have source/test slices, but no production `tools/` composition caller was found for `Phase1StudyApplication`; the API still wires the legacy duration-study and speed-ladder runners. Likewise, `position_stream_*` domain primitives have no production API/core consumer or F5 sink. Static modules and release-manifest entries are not proof of a live application caller or deployed operation.
+
+The split API/core and RPC surface remains deployment-unsupported according to the release contract; source-level classes and artifact registration do not change that boundary. The architecture test currently guards only (1) imports from `src/gimbalctl/` back into `tools`, `web`, or `deploy`, and (2) reviewed direct `CanOwnerRuntime` / `SlcanBus` construction sites, including selected local-import cases. It does not enforce production module responsibility/size, general dependency ownership, API/service decomposition, or removal of the legacy facade. Gate 5 therefore remains incomplete.
+
+These are repository-source findings as of 2026-10-04. They do not identify Lyra's running process/version or prove hardware behavior; obtain fresh runtime readback for those claims.

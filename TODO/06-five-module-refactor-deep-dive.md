@@ -68,7 +68,7 @@ runner 透過大量 callback 注入硬體動作，沒有自行開 CAN，這是�
 
 ### 5. `gimbal_control_api.py`：名字像 API，實際仍是控制核心的大部分
 
-這個檔案約 5,110 行，含 `ApiState`（約 479–4,205 行）、CameraStatusCache／相機控制、HTTP `Handler`（約 4,552 行後）與 `main()`。`ApiState` 管理 CAN bus session、status/health、電源觀察、研究 callback adapters、速度 lease、位置 API、T_ref API、F5 運動迴圈、Encoder/速度輪詢、事件持久化、安全停止、motor/fan/power。Handler 還處理 JSON/HTTP、狀態查詢、trace/artifact 傳輸與命令驗證。這些責任有些已在 facade/core 分離，有些仍只存在舊單體路徑。
+早期靜態快照約 5,110 行；2026-10-04 的當前 source count 為 6,386 行，含 `ApiState`（約 479–4,205 行）、CameraStatusCache／相機控制、HTTP `Handler`（約 4,552 行後）與 `main()`。`ApiState` 管理 CAN bus session、status/health、電源觀察、研究 callback adapters、速度 lease、位置 API、T_ref API、F5 運動迴圈、Encoder/速度輪詢、事件持久化、安全停止、motor/fan/power。Handler 還處理 JSON/HTTP、狀態查詢、trace/artifact 傳輸與命令驗證。這些責任有些已在 facade/core 分離，有些仍只存在舊單體路徑。
 
 repository 同時有兩套不能混為一談的架構：split core/API 的 source files 和 systemd unit 已存在；但 `docs/gimbal-release.md` 明確說 split 架構目前 **不受 apply/deploy 支援**，受支援的 control runtime 發布仍更新舊 `pan-tilt-gimbal-api.service` monolith。Lyra 實際跑哪一套仍須讀取 runtime，不能由 unit 檔或 source 推定。
 
@@ -222,9 +222,9 @@ Append-only study storage / manifest / offline report
 #### Phase 1 archive writer（資料元件已整合，workflow 未接線）
 
 - Commits `cb33371`、`4bcee67` 新增 `src/gimbalctl/phase1_study_archive.py`：append-only events/samples、有界非同步 writer、UTC/monotonic timestamp anchor、sequence、manifest 和 SHA-256。queue overflow 與 writer error 都 fail closed；overflow 計數會黏著保留，終態必為 `partial`，即使後續 safety-stop event 成功寫入也不會被覆蓋成 complete。
-- Archive 專項測試 5 項、archive + legacy report focused set 27 項通過，獨立 review 通過。這是 storage collaborator，不是 coordinator/session API；目前只有測試呼叫它，production study runner 尚無 consumer，因此沒有執行實驗或呼叫 CAN。
+- Archive 專項測試 5 項、archive + legacy report focused set 27 項通過，獨立 review 通過。這是 storage collaborator，不是 coordinator/session API；`Phase1StudyApplication` source 會建立 evidence session，但目前沒有 production `tools/` composition caller；study workflow 尚未接到可執行的 production runner，因此沒有執行實驗或呼叫 CAN。
 
-#### Gate 狀態快照（main 基底 `d6c9732`，含本分支離線 policy slice）
+#### 歷史 Gate 狀態快照（main 基底 `d6c9732`；後續狀態見 2026-10-04 快照）
 
 - **Gate 1：完成 source slice。** 純 planner domain 已拆分並保留舊 import 相容層；不代表 deployment 或實機研究完成。
 - **Gate 2：進行中。** trace/store、座標、軸 profile、純 feedback、typed snapshot、metrics、per-axis state、雙軸 `position_controller.py`/coordinated-path slices、F5 success/error attempt evidence、planner-sourced path provenance，以及以 receipt completion 計算並明確標示資料不足的 moving CAN cadence 已有 source/offline test slices。`28f5b92` 已移除六個 path-state 欄位的 runtime 動態代理，production 跨模組 caller 為 0；本 worktree `655a577` 後的 tests 不再直接讀取 `PositionController`／planner 私有狀態。窄 Protocol 遷移及 tick/readback contract 尚待完成。F5 trace 尚未接 Phase 1 reducer/session，0x35 motion rows 仍是 telemetry，不取代 0x31 endpoint/settle feedback；0x31 read-cycle/freshness 實機證據亦未完成。
@@ -387,3 +387,16 @@ main 已整合一個架構守門切片：`tests/test_architecture_boundaries.py`
 - 尚未讀取 Lyra 的實際運行版本／unit；因此無法判定該機當下使用哪個 API process、panel pose client 是否對應運行版本、或 endpoint 實際是否可用。
 - `docs/gimbal-motion-phase1-study.md` 仍保留舊 duration-study endpoint/candidate 的歷史操作內容；`TODO/02-tref-motion-planning-and-phase1.md` 已記錄目前 Phase 1 的 `T_ref` 方法。Gate 4 前置是把操作文件標記為歷史相容並同步到現行流程；這份重構計畫不改研究門檻。
 - 本文件所列 A/B 是本地兩輪靜態自審，不能算獨立代理 review。之後整合的 metrics 與 AxisPositionState 程式切片另有代理 review；review 範圍和結果記於上方進度紀錄，不能倒推成這份計畫文件本身受過獨立審查。
+
+## Current source and gate snapshot (2026-10-04)
+
+The exact current line counts were read with `wc -l` from this checkout: `src/gimbalctl/motion_runtime.py` 1,568; `tools/gimbal_control_api.py` 6,386; `src/gimbalctl/motion_duration_study_runtime.py` 1,303; and `src/gimbalctl/motion_speed_ladder_runtime.py` 4,750. The API still constructs, snapshots, closes, and exposes the legacy duration-study and speed-ladder runners through HTTP routes. Both runners remain active source paths and retain their large, multi-responsibility workflow implementations.
+
+- **Gate 1: partial.** Planner types and algorithms are split into domain modules, while `motion.py` remains a compatibility re-export and several production callers still import through it. Caller migration and compatibility-layer retirement remain open.
+- **Gate 2: partial.** Metrics, coordinate/profile helpers, feedback calculations, axis state, coordinated path lifecycle, and trace collaborators have been extracted. `PlannedMotionRuntime` remains 1,568 lines and still owns important orchestration, validation, reference/lifecycle state, tick production, feedback integration, and snapshot responsibilities. Narrow caller Protocol migration and the tick/readback contract are incomplete.
+- **Gate 3: partial.** The camera host adapter is separated, but the 6,386-line API still composes CAN ownership, motor/position services, both legacy research runners, and HTTP routes. Split core/facade/RPC is not an approved deployment target.
+- **Gate 4: incomplete.** Offline Phase 1 policy, coordinator, application/session lifecycle, search, capture/evidence, and archive components exist. There is no production `tools/` caller for `Phase1StudyApplication`, no production hardware adapter/composition, no Phase 1 session API or CLI, and no connected rate-qualification/`T_ref` search/archive motion workflow. The API still exposes the old duration and speed-ladder runners.
+- **Gate 5: incomplete.** The current architecture test guards only domain-to-composition/UI/deployment import direction and reviewed direct `CanOwnerRuntime`/`SlcanBus` construction locations (with selected local-import checks). It does not broadly enforce module responsibility/size or complete caller/RPC/route migration, and does not retire the legacy facade.
+- **TODO/04: primitives only.** The `position_stream_*` domain modules are source/test slices; no API/core production consumer, F5 sink, or Phase 3 vision/mobile/joystick adapter was found.
+
+This snapshot is a repository-source audit, not a Lyra runtime/version readback. Historical commit IDs, test counts, and line counts above remain useful as dated evidence for their original slices only; they are not current-state measurements. No plan is marked complete by this status refresh.

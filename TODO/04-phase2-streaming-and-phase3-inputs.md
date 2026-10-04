@@ -8,11 +8,15 @@
 
 不可把 Phase 2 的 direct streaming 和 Phase 1 的靜態姿態目標混成一種控制模式；面板要能清楚顯示目前的控制來源及接手權。
 
-### 目前程式與發布邊界（2026-10-03 稽核）
+### 目前程式與發布邊界（2026-10-04 source audit）
 
-- Phase 2 的雙軸絕對位置串流尚未實作。`src/gimbalctl/motion.py` 的 `MotionIntent`／`IntentMailbox` 是單軸運動意圖模型，不能視為本計畫的 `PositionStreamIntent`，也沒有接成目前 F5 API 的 position-stream 入口。
+- 已有離線 domain primitives：`PositionStreamIntent`、latest-wins mailbox、input filter 與 `PositionStreamCoordinator`，分別位於 `src/gimbalctl/position_stream_{intent,mailbox,filter,coordinator}.py`，有獨立離線測試。它們只處理意圖、濾波、期限和來源 lease；coordinator 明確回傳決策，不送馬達命令。
+- Phase 2 production path 仍未實作：`tools/` 的 API/core/facade 中沒有這些 primitives 的 import 或 consumer，沒有 position-stream HTTP/RPC operation，也沒有把 filtered sample 轉成 F5 絕對座標並交給現有唯一 CAN owner 的 sink。Release 清單收錄 source 檔案只證明 artifact 閉包，不代表有可呼叫路徑或硬體控制已接線。
+- Phase 3 的視覺追蹤、手機及搖桿 adapters 均不存在；目前沒有對應來源 parser、timestamp/heartbeat adapter 或輸入裝置到共同 stream contract 的 production integration。
+- 現有 `src/gimbalctl/motion.py` 的 `MotionIntent`／`IntentMailbox` 是規劃器使用的單軸運動意圖模型，不能視為本計畫的雙軸 `PositionStreamIntent`。新的 position-stream primitives 也尚未被接成目前 F5 API 的入口。
 - 現有面板姿態路徑和 `retarget_latest` 仍經位置規劃器產生路徑；它們是 Phase 1 姿態控制，不是繞過規劃器的 F5 position stream。
-- `T_ref` path 在 legacy monolith 與 split core/facade/RPC 中都有 source-level contract。依目前 release policy，可發布的 control-runtime target 仍是持有唯一 CAN owner 的 legacy monolith；split API/Core 雖有相關原始碼，split deployment 尚不受支援。這份 source/release-policy 盤點不代表 Lyra 當下運行哪個版本。
+- Phase 1 operator `T_ref` path 在 legacy monolith 和 panel client 有 source-level contract；split core/facade/RPC 尚缺該操作。Phase 1 study policy/coordinator/application 有離線 source/test slices，但目前沒有 production API/tool composition caller 將其接成可執行的研究 workflow。依 release policy，可發布的 control-runtime target 仍是持有唯一 CAN owner 的 legacy monolith；split API/Core 的 source 和 release artifact 註冊不等於 split deployment 受支援或 Lyra 正在運行它。
+- 本節是 repository source/release-policy 證據，不是 Lyra process/version 或實機串流測試讀回。
 
 ## 初步檔案範圍
 
@@ -58,3 +62,5 @@
 ## Revision note
 
 2026-10-03：釐清單軸 `MotionIntent` 與雙軸 position stream 的差異，並固定目前的發布邊界：新 stream 先接入受支援的 legacy CAN owner；split source contract 不代表 split 可部署或已在實機運行。
+
+2026-10-04：更新 source audit。雙軸 stream 的 domain primitives 已存在且可離線測試，但沒有 production consumer、API operation、F5 sink 或 Phase 3 adapters；Phase 1 study application 也尚未接入 production composition。這些計畫仍未完成。
