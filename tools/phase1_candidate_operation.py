@@ -10,7 +10,9 @@ from typing import Any
 
 from gimbalctl.phase1_candidate_session import Phase1CandidateRequest
 
+from phase1_candidate_cleanup import Phase1CandidateCleanup
 from phase1_candidate_evidence import Phase1CandidateEvidence
+from phase1_candidate_feedback import Phase1CandidateFeedback
 
 
 class Phase1CandidateOperation:
@@ -22,6 +24,8 @@ class Phase1CandidateOperation:
         self.request = request
         self.archive_root = Path(archive_root)
         self.axis = request.axis
+        self.feedback = Phase1CandidateFeedback(state, self.axis)
+        self.cleanup = Phase1CandidateCleanup(state, session_id)
         self.owner: Any | None = None
         self.evidence: Phase1CandidateEvidence | None = None
         self._lock = threading.RLock()
@@ -330,140 +334,49 @@ class Phase1CandidateOperation:
         self._reference_generation = self._wait_for_f5_generation(cancelled)
 
     def _wait_for_f5_generation(self, cancelled: threading.Event) -> int:
-        assert self.evidence is not None and self.evidence.cursors is not None
-        deadline = time.monotonic() + 2.0
-        while time.monotonic() < deadline:
-            self._check_owner()
-            self.evidence.assert_healthy()
-            rows = self.state.motion_runtime.trace_snapshot(
-                self.axis,
-                after_sequence=self.evidence.cursors.f5_sequence,
-                limit=8,
-            )["samples"]
-            generations = [
-                row.get("generation") for row in rows
-                if row.get("path_id") == self._path_id
-                and isinstance(row.get("generation"), int)
-                and not isinstance(row.get("generation"), bool)
-            ]
-            if generations:
-                return int(generations[-1])
-            if cancelled.is_set():
-                raise RuntimeError("candidate cancelled before its first F5 receipt")
-            time.sleep(0.01)
-        raise RuntimeError("planner path has no F5 receipt generation")
+        assert self.evidence is not None
+        return self.feedback.wait_for_f5_generation(
+            owner=self.owner,
+            evidence=self.evidence,
+            path_id=self._path_id,
+            cancelled=cancelled,
+        )
 
     def _wait_for_path_id(self) -> str:
-        deadline = time.monotonic() + 1.0
-        while time.monotonic() < deadline:
-            self._check_owner()
-            path = self.state.motion_runtime.snapshot().get("coordinated_path")
-            if isinstance(path, dict) and path.get("path_id"):
-                return str(path["path_id"])
-            time.sleep(0.01)
-        raise RuntimeError("planner did not publish a path identity")
+        return self.feedback.wait_for_path_id(self.owner)
 
     def _wait_motion(self, cancelled: threading.Event) -> str | None:
-        deadline = time.monotonic() + max(30.0, float(self.request.t_ref_seconds) * 4.0)
-        while time.monotonic() < deadline:
-            self._check_owner()
-            if cancelled.is_set() or self._cancellation_requested():
-                self.cancel()
-                self._wait_until_settled(deadline=time.monotonic() + 30.0)
-                return (
-                    "cancelled_after_controlled_stop"
-                    if cancelled.is_set()
-                    else "stop_retry_after_rejected_cancel"
-                )
-            snapshot = self.state.motion_runtime.snapshot()
-            axis = snapshot["axes"][str(self.axis)]
-            if axis.get("state") == "fault":
-                self.cancel()
-                self._wait_until_settled(deadline=time.monotonic() + 30.0)
-                return f"motion_fault: {axis.get('write_error') or 'axis fault'}"
-            self.evidence.assert_healthy()
-            if not self.state.motion_runtime.has_active_motion():
-                if axis.get("state") != "settled":
-                    return f"motion_ended_without_settled_state: {axis.get('state')}"
-                if not axis.get("position_accuracy_within_tolerance"):
-                    return "endpoint_encoder_accuracy_not_confirmed"
-                return None
-            time.sleep(0.01)
-        self.cancel()
-        self._wait_until_settled(deadline=time.monotonic() + 30.0)
-        return "candidate_motion_timeout"
+        assert self.evidence is not None
+        return self.feedback.wait_motion(
+            owner=self.owner,
+            path_id=self._path_id,
+            evidence=self.evidence,
+            cancelled=cancelled,
+            cancellation_requested=self._cancellation_requested,
+            request_stop=self.cancel,
+            wait_until_settled=self._wait_until_settled,
+            t_ref_seconds=float(self.request.t_ref_seconds),
+        )
 
     def _wait_until_settled(self, *, deadline: float) -> None:
-        while time.monotonic() < deadline:
-            self._check_owner()
-            if not self.state.motion_runtime.has_active_motion():
-                state = self.state.motion_runtime.state_for_axis(self.axis)
-                if state in {"settled", "ready"}:
-                    return
-                if state == "fault":
-                    raise RuntimeError("motion runtime faulted before stop completion")
-            time.sleep(0.01)
-        raise RuntimeError("planner stop was accepted but did not reach settled state")
+        self.feedback.wait_until_settled(owner=self.owner, deadline=deadline)
 
     def _wait_for_settle_cycles(self, cancelled: threading.Event) -> None:
-        deadline = time.monotonic() + 5.0
-        while time.monotonic() < deadline:
-            self._check_owner()
-            if cancelled.is_set():
-                raise RuntimeError("cancelled while collecting post-motion settle cycles")
-            self.evidence.assert_healthy()
-            cycles = self.state.motion_runtime.feedback_cycle_snapshot(self.axis)
-            recent = [
-                row for row in cycles["cycles"]
-                if int(row.get("read_cycle_id", 0)) > self.evidence.cursors.cycle_id
-                if row.get("status") == "complete"
-                and row.get("encoder_received_monotonic_ns") is not None
-                and row.get("speed_received_monotonic_ns") is not None
-            ]
-            if len(recent) >= 3:
-                return
-            time.sleep(0.02)
-        raise RuntimeError("fresh post-motion 0x31/0x32 paired settle cycles were not observed")
+        assert self.evidence is not None
+        self.feedback.wait_for_settle_cycles(
+            owner=self.owner,
+            evidence=self.evidence,
+            cancelled=cancelled,
+        )
 
     def _last_moving_f5_time(self) -> float:
-        assert self._path_id is not None
-        rows = self.state.motion_runtime.trace_snapshot(self.axis, limit=2048)["samples"]
-        times = [
-            float(row.get("write_completed_monotonic_seconds") or row.get("attempt_completed_monotonic_seconds"))
-            for row in rows
-            if row.get("path_id") == self._path_id
-            and row.get("write_status") == "success"
-            and row.get("hold") is not True
-            and float(row.get("velocity_degrees_per_second", 0.0)) != 0.0
-            and (row.get("write_completed_monotonic_seconds") is not None
-                 or row.get("attempt_completed_monotonic_seconds") is not None)
-        ]
-        if not times:
-            raise RuntimeError("candidate has no successful moving F5 receipts")
-        return max(times)
+        return self.feedback.last_moving_f5_time(self._path_id)
 
     def _settle_time_bounds(self) -> tuple[float, float]:
-        assert self.evidence is not None and self.evidence.cursors is not None
-        cycles = self.state.motion_runtime.feedback_cycle_snapshot(
-            self.axis,
-            after_read_cycle_id=self.evidence.cursors.cycle_id,
-            limit=8192,
-        )["cycles"]
-        times = [
-            int(row[key]) / 1_000_000_000
-            for row in cycles if row.get("status") == "complete"
-            for key in ("cycle_started_monotonic_ns",)
-            if row.get(key) is not None
-        ]
-        if len(times) < 3:
-            raise RuntimeError("paired settle cycle timestamps are incomplete")
-        return min(times[-3:]), max(times[-3:])
+        return self.feedback.settle_time_bounds(self.evidence)
 
     def _check_owner(self) -> None:
-        if self.owner is None or getattr(self.state, "_can_owner", None) is not self.owner:
-            raise RuntimeError("monolithic CAN owner identity changed during candidate")
-        if not self.owner.running:
-            raise RuntimeError("monolithic CAN owner stopped during candidate")
+        self.feedback.check_owner(self.owner)
 
     def _cancellation_requested(self) -> bool:
         with self._lock:
@@ -515,42 +428,7 @@ class Phase1CandidateOperation:
         return failure
 
     def _release_references_and_disable(self) -> None:
-        for node_id in (1, 2):
-            if self.state.motion_runtime.has_reference(node_id):
-                released = self.state.release_position_reference(node_id)
-                if released.get("status") != "ok":
-                    raise RuntimeError(f"axis {node_id} position reference release failed: {released}")
-            if self.state.motion_runtime.has_reference(node_id):
-                raise RuntimeError(f"axis {node_id} position reference remains active after release")
-        for node_id in (1, 2):
-            result = self.state.set_can_enable(node_id, False)
-            if result.get("status") != "ok" or result.get("enabled") is not False:
-                raise RuntimeError(f"axis {node_id} torque release was not confirmed: {result}")
-            with self.state._speed_generation_lock:
-                cache_disabled = self.state._can_enabled_cache.get(node_id) is False
-            if not cache_disabled:
-                raise RuntimeError(f"axis {node_id} CAN disable readback cache is not confirmed false")
+        self.cleanup.release_references_and_disable()
 
     def _release_lease_if_safe(self) -> bool:
-        if not self._cleanup_confirmed or self.state.motion_runtime.has_active_motion():
-            return False
-        if any(self.state.motion_runtime.has_reference(node_id) for node_id in (1, 2)):
-            return False
-        with self.state._speed_generation_lock:
-            disabled = all(self.state._can_enabled_cache.get(node_id) is False for node_id in (1, 2))
-        if not disabled:
-            return False
-        state = self.state
-        with state._motor_command_gate, state._experiment_lock:
-            if state._experiment_session_id == self.session_id:
-                state._experiment_session_id = None
-                state._experiment_motion_mode = None
-                with state._speed_generation_lock:
-                    for node_id in (1, 2):
-                        state._speed_lease_until[node_id] = 0.0
-                        state._speed_lease_speed[node_id] = 0
-                        state._speed_last_command_at[node_id] = 0.0
-                        state._motion_sample_until[node_id] = 0.0
-                state._control_priority.clear()
-                return True
-            return False
+        return self.cleanup.release_lease_if_safe(cleanup_confirmed=self._cleanup_confirmed)
