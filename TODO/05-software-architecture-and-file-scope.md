@@ -1,5 +1,9 @@
 # 軟體架構與檔案責任
 
+## Latest Phase 1 source wiring
+
+The Phase 1 service now has two explicit stages. `rate_qualification_only` preserves the deployed rate-only behavior; `rate_and_t_ref_search` composes the study candidate adapter with the same service-reserved lease and pinned CAN owner. Routes validate the stage, while `Phase1StudyApplication` owns sequencing, cancellation, recorder callbacks, and finalization. Candidate raw evidence continues through the study recorder rather than being serialized by the adapter. This source slice updates the ordered runtime identity and release artifact closure; deployment and runtime readback remain pending integration. It does not complete Gate 4, retire legacy research runners, or mark any project TODO complete.
+
 ## 目的
 
 所有計畫都採最佳程式開發實踐：先確認職責和依賴，再修改小而明確的範圍，讓數學、控制、硬體 I/O、研究工作流、資料保存與 UI 可以分別理解、測試和替換。

@@ -1,10 +1,11 @@
-"""HTTP payload boundary for Phase 1 rate qualification sessions."""
+"""HTTP payload boundary for Phase 1 rate qualification and search sessions."""
 
 from __future__ import annotations
 
 from http import HTTPStatus
 from typing import Any, Mapping, Protocol
 
+from gimbalctl.phase1_study_coordinator_contracts import StudyStage
 from gimbalctl.phase1_study_path import PanTiltWaypoint, Phase1StudyPath, TorqueReleaseCanaryAcknowledgement
 
 
@@ -35,10 +36,15 @@ def post_response(
                 "action", "waypoints", "torque_release_canary_confirmation",
                 "torque_release_canary_acknowledged_at_utc",
             }
-            if set(payload) != expected:
-                raise ValueError("start requires exactly the Phase 1 rate-study fields")
+            if set(payload) not in (expected, expected | {"stage"}):
+                raise ValueError("start requires Phase 1 path fields and an optional stage")
             path = _path(payload)
-            return HTTPStatus.ACCEPTED, state.phase1_study_service.start(path)
+            stage = (
+                _stage(payload["stage"])
+                if "stage" in payload
+                else StudyStage.RATE_QUALIFICATION_ONLY
+            )
+            return HTTPStatus.ACCEPTED, state.phase1_study_service.start(path, stage=stage)
         if action == "cancel":
             if set(payload) - {"action", "session_id"}:
                 raise ValueError("cancel accepts only action and optional session_id")
@@ -75,3 +81,12 @@ def _path(payload: Mapping[str, Any]) -> Phase1StudyPath:
         payload["torque_release_canary_acknowledged_at_utc"],
     )
     return Phase1StudyPath(tuple(waypoints), acknowledgement)
+
+
+def _stage(value: Any) -> StudyStage:
+    if not isinstance(value, str):
+        raise ValueError("stage must be a supported Phase 1 study stage")
+    try:
+        return StudyStage(value)
+    except ValueError as error:
+        raise ValueError("stage must be rate_qualification_only or rate_and_t_ref_search") from error

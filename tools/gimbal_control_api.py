@@ -190,6 +190,7 @@ CONTROL_RUNTIME_ARTIFACT_PATHS = (
     ROOT / "tools" / "phase1_study_routes.py",
     ROOT / "tools" / "phase1_rate_trial_port.py",
     ROOT / "tools" / "phase1_rate_trial_operation.py",
+    ROOT / "tools" / "phase1_study_candidate_port.py",
     ROOT / "tools" / "phase1_candidate_service.py",
     ROOT / "tools" / "phase1_candidate_operation.py",
     ROOT / "tools" / "phase1_candidate_feedback.py",

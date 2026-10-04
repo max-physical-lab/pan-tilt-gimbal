@@ -10,6 +10,7 @@ from types import SimpleNamespace
 import pytest
 
 from gimbalctl.phase1_study_application import Phase1StudySessionSnapshot, Phase1StudySessionState
+from gimbalctl.phase1_study_coordinator_contracts import StudyStage
 from gimbalctl.phase1_study_path import (
     TORQUE_RELEASE_CANARY_CONFIRMATION,
     PanTiltWaypoint,
@@ -201,6 +202,42 @@ def test_service_composes_rate_only_application_and_holds_lease_until_cleanup(mo
     assert control.disable_calls == [1, 2]
     assert control.released == app.session_id
     assert service.owner_close_blocked() is False
+
+
+def test_service_composes_search_port_with_same_study_lease_and_path(monkeypatch, tmp_path: Path) -> None:
+    _Application.instances.clear()
+    monkeypatch.setattr(phase1_study_service, "Phase1StudyApplication", _Application)
+    control = _Control()
+    captured: dict[str, object] = {}
+
+    class _CandidatePort:
+        def __init__(self, owner, session_id, binding, path):
+            captured.update(owner=owner, session_id=session_id, binding=binding, path=path)
+
+    monkeypatch.setattr(phase1_study_service, "Phase1StudyCandidatePort", _CandidatePort)
+    service = phase1_study_service.Phase1StudyService(control, archive_root=tmp_path)
+
+    service.start(_path(), stage=StudyStage.RATE_AND_T_REF_SEARCH)
+
+    app = _Application.instances[-1]
+    assert app.kwargs["plan"].stage is StudyStage.RATE_AND_T_REF_SEARCH
+    assert isinstance(app.kwargs["candidate_port"], _CandidatePort)
+    assert captured["owner"] is control
+    assert captured["session_id"] == app.session_id == control.reserved
+    assert captured["binding"] is service._binding
+    assert captured["path"] is app.kwargs["plan"].path
+    assert app.kwargs["cleanup_confirmed"]() is True
+    assert control.released == app.session_id
+
+
+def test_service_rejects_unknown_stage_before_reserving_study_lease(tmp_path: Path) -> None:
+    control = _Control()
+    service = phase1_study_service.Phase1StudyService(control, archive_root=tmp_path)
+
+    with pytest.raises(TypeError, match="stage must be a StudyStage"):
+        service.start(_path(), stage="rate_and_t_ref_search")
+
+    assert control.reserved is None
 
 
 def test_multiaxis_waypoint_t_ref_uses_runtime_curve_length_not_coordinate_polyline(

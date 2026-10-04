@@ -46,7 +46,7 @@ APPROVED_CAMERA_STREAM_ENGINE_SHA256 = "946dce7690303ee33bfc78eaed7bd7e051dcea27
 CONTROL_RUNTIME_DEPLOYER = "deploy/deploy-gimbal-control-runtime-release.sh"
 APPROVED_CONTROL_RUNTIME_DEPLOYER_SHA256 = "54f0ef9e665c717163405b1039d454c9af60901badb80cb45a4ab10f93c52e10"
 CONTROL_RUNTIME_ENGINE = "tools/gimbal_control_runtime_deploy.py"
-APPROVED_CONTROL_RUNTIME_ENGINE_SHA256 = "2818bc7fa660d41a69717653214d79c5dee527faafdeeac7ee987dff20695c87"
+APPROVED_CONTROL_RUNTIME_ENGINE_SHA256 = "87a52814af1ae4e651ae8c5cb16939bd17397a0b724dce48d0f36b11b3803003"
 FAILED_APPLY_OMITTED_CONTROL_ARTIFACT = "src/gimbalctl/phase1_study_tref_search.py"
 FAILED_APPLY_MANIFEST_SHA256 = "9bfdbbc51913968a3804b7fbf1c168144994c00229edfae5d979c523704f1d48"
 FAILED_APPLY_SOURCE_COMMIT = "6d29e955f03cc0c1d0e43d880aff0b43c9d90433"
@@ -126,6 +126,7 @@ CONTROL_RUNTIME_ARTIFACTS = (
     "tools/phase1_study_routes.py",
     "tools/phase1_rate_trial_port.py",
     "tools/phase1_rate_trial_operation.py",
+    "tools/phase1_study_candidate_port.py",
     "tools/phase1_candidate_service.py",
     "tools/phase1_candidate_operation.py",
     "tools/phase1_candidate_feedback.py",

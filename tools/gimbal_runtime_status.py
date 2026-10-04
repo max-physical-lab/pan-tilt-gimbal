@@ -121,6 +121,7 @@ COMPONENTS: dict[str, dict[str, Any]] = {
             "tools/phase1_study_routes.py",
             "tools/phase1_rate_trial_port.py",
             "tools/phase1_rate_trial_operation.py",
+            "tools/phase1_study_candidate_port.py",
             "tools/phase1_candidate_service.py",
             "tools/phase1_candidate_operation.py",
             "tools/phase1_candidate_feedback.py",

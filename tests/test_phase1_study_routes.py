@@ -5,16 +5,19 @@ from http import HTTPStatus
 import pytest
 
 from gimbalctl.phase1_study_path import TORQUE_RELEASE_CANARY_CONFIRMATION
+from gimbalctl.phase1_study_coordinator_contracts import StudyStage
 from tools import phase1_study_routes
 
 
 class _Service:
     def __init__(self) -> None:
         self.path = None
+        self.stage = None
         self.cancelled = None
 
-    def start(self, path):
+    def start(self, path, *, stage):
         self.path = path
+        self.stage = stage
         return {"status": "accepted", "session": {"session_id": "phase1-rate-test"}}
 
     def cancel(self, session_id=None):
@@ -55,6 +58,18 @@ def test_start_route_builds_rate_only_coupled_round_trip_plan() -> None:
     path = state.phase1_study_service.path
     assert path.round_trip_waypoints[0].pan_degrees == 0
     assert path.round_trip_waypoints[-1].tilt_degrees == 0
+    assert state.phase1_study_service.stage is StudyStage.RATE_QUALIFICATION_ONLY
+
+
+def test_start_route_accepts_combined_rate_and_t_ref_stage() -> None:
+    state = _State()
+    payload = _payload()
+    payload["stage"] = StudyStage.RATE_AND_T_REF_SEARCH.value
+
+    status, _body = phase1_study_routes.post_response(state, payload)
+
+    assert status is HTTPStatus.ACCEPTED
+    assert state.phase1_study_service.stage is StudyStage.RATE_AND_T_REF_SEARCH
 
 
 @pytest.mark.parametrize(
@@ -64,6 +79,9 @@ def test_start_route_builds_rate_only_coupled_round_trip_plan() -> None:
         lambda payload: payload.update(torque_release_canary_confirmation=""),
         lambda payload: payload.update(torque_release_canary_acknowledged_at_utc="2026-10-05T00:00:00"),
         lambda payload: payload.update(planner_minimum_seconds=2.0),
+        lambda payload: payload.update(stage="unsupported"),
+        lambda payload: payload.update(stage=1),
+        lambda payload: payload.update(stage=None),
         lambda payload: payload.update(waypoints=[{"pan_degrees": 61, "tilt_degrees": 0}]),
     ],
 )

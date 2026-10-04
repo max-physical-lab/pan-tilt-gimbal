@@ -1,8 +1,8 @@
 # Phase 1 姿態目標高速到位研究規程
 
-> **狀態（2026-10-05）：rate-only production operation 已部署；硬體 qualification 與 `T_ref` search 尚未完成。** `Phase1StudyApplication` 已透過現有 monolithic API/CAN owner 接入 `/api/experiment/phase1-rate-study`，並提供 status、cancel、archive manifest 和 artifact routes；支援終態／partial 封存與 recovery。此操作只包含固定 100／200／500 Hz rate qualification workflow，沒有 production `T_ref` candidate-search operation。正式 release 後已做 service/artifact/safety readback，未執行馬達移動；因此沒有任何頻率級通過實機資格測試。歷史段落下方若仍標示 routes/adapter「尚未實作」，以本狀態及 TODO/02 最新紀錄為準。
+> **狀態（2026-10-05）：部署中的版本仍是 rate-only；最新 source slice 已接上可選的 bounded `T_ref` search，但尚待整合與部署。** `POST /api/experiment/phase1-rate-study` start payload 可帶 `stage: "rate_qualification_only"` 或 `stage: "rate_and_t_ref_search"`；省略時維持 rate-only。兩者共用同一 `Phase1StudyApplication`、monolithic CAN owner、session lease、cleanup/recovery 與 archive。Combined stage 只有在 rate qualification 選出合格更新率後才進入搜尋。此次 source/tests/release-closure 不代表已部署，也沒有實機移動或任何更新率資格結果。舊段落中尚未實作的敘述是歷史狀態，請依此段和 TODO/02 最新紀錄判讀。
 
-目前 source 也有靜態 operator 姿態路徑 contract：`POST /api/motion/position/path` 使用 `t_ref_seconds` 和 `update_rate_hz`。它讓操作者提交一次雙軸目標路徑，不會建立或管理研究 session。已部署的 `/api/experiment/phase1-rate-study` 僅負責固定 100／200／500 Hz 的 rate-only session；TODO/06 提出的完整 `/api/experiment/phase1-motion-study` 搜尋流程、manifest/artifact contract 及 CLI 仍未實作，亦未接到 rate-only application 的 `T_ref` candidate search。
+靜態 operator 姿態路徑 contract `POST /api/motion/position/path` 使用 `t_ref_seconds` 和 `update_rate_hz`，只提交一次雙軸目標路徑，不建立研究 session。研究入口維持 `/api/experiment/phase1-rate-study`，不另加研究面板或第二 session lifecycle；`stage` 只選擇 rate-only 終止或 rate 通過後的 bounded search。
 
 Repository 仍保留舊的 `/api/experiment/motion-duration-study` source-level workflow，使用 duration-oriented 欄位和政策。它不是新的 `T_ref` Phase 1 workflow。舊 archive reader 僅作歷史資料相容用途；細節見「歷史 duration-study 相容性」。
 
@@ -74,11 +74,11 @@ Repository 仍保留舊的 `/api/experiment/motion-duration-study` source-level 
 
 運動 tick 不可同步等待檔案 I/O。取消或 sample queue／磁碟／sequence 完整性失敗時走單一受控 stop；不能記錄 incomplete data 卻繼續下一組。規劃曲線、CAN write、Encoder 首次到達、settle 和 torque release 是不同的事件時間線。
 
-## 已部署的 rate-only 介面與尚缺的完整研究介面
+## Phase 1 研究介面與部署狀態
 
-目前部署的 rate-only 入口是 monolithic owner 上的 `POST /api/experiment/phase1-rate-study`，status 由該路徑的 GET 取得；POST action 支援 `start`、`cancel`、`recover_cleanup`，另有 `/api/experiment/phase1-rate-study/archive?session_id=...` 和 `/api/experiment/phase1-rate-study/archive/artifact?session_id=...&name=...`。啟動 payload 要有操作者確認字串和 UTC timestamp，session archive 保留該聲明。部署和 endpoint 存在不等於已做實機 qualification。
+部署中的 rate-only 版本使用 monolithic owner 上的 `POST /api/experiment/phase1-rate-study`，status 由該路徑的 GET 取得；POST action 支援 `start`、`cancel`、`recover_cleanup`，另有 archive metadata/artifact routes。最新 source 還加了可選 `stage` 欄位：`rate_qualification_only` 或 `rate_and_t_ref_search`；舊 payload 省略時沿用 rate-only。操作者 torque-release canary 字串和 UTC timestamp 仍是啟動必要欄位，session archive 保存該聲明。此 source increment 尚待 main 整合、正式 release 與 runtime readback。
 
-TODO/06 定義的完整研究入口仍規劃為 `/api/experiment/phase1-motion-study` routes 和只透過 HTTP 操作的 `tools/gimbal_phase1_study.py` CLI。這些完整 workflow routes/CLI 尚未實作；rate-only application、離線 runner、capture/archive composition 有 source 與 fake-port 測試，但沒有 production `T_ref` candidate-search adapter。計畫中的 CLI 必須先要求操作者輸入精確字串 `TORQUE_RELEASE_CANARY_OK`，再把 `torque_release_canary_acknowledged: true` 傳給 start API，並在 manifest 保存 `operator_torque_release_canary_acknowledged_at_utc`。新流程不加研究面板 UI。
+本切片沒有新增 CLI 或 UI。`Phase1StudyCandidatePort` 只經由 start stage 選擇進入既有 application；它不取得第二個 owner lease，也不另建 archive。source/release closure 和 fake-port tests 通過後，才可整合並部署；目前仍未做實機 rate qualification 或 `T_ref` motion search。
 
 舊的 `motion-duration-study` route/runtime 使用 `duration_start_seconds` 等舊 duration-policy 欄位；在新流程實作、替代有效且 consumer 遷移前，不因文件更新而刪除它。也不可把它當作新的 `T_ref` session API 呼叫。
 

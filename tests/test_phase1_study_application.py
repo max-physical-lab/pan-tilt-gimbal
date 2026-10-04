@@ -63,6 +63,8 @@ def test_complete_session_persists_trial_verdicts_writes_and_matching_manifest(t
     assert all(row["successful_writes_per_segment"] == [6, 7] for row in rate_rows)
     assert all(row["successful_writes_per_segment"] == [8, 9] for row in candidate_rows)
     started_event = next(row["data"] for row in events if row["name"] == "study_session_started")
+    assert started_event["schema"] == "phase1.study_session_started.v3"
+    assert started_event["stage"] == StudyStage.RATE_AND_T_REF_SEARCH.value
     assert started_event["path"]["waypoints"] == [{"pan_degrees": 0.0, "tilt_degrees": 180.0}]
     assert started_event["path"]["operator_torque_release_canary_acknowledged_at_utc"] == (
         "2026-10-04T00:00:00+00:00"
@@ -106,6 +108,9 @@ def test_rate_only_session_uses_same_archive_and_lifecycle_without_candidate_por
     assert done.candidate_runs_started == 0
     assert done.finalization is not None and done.finalization.complete
     events = _read_events(done.archive_directory)
+    started_event = next(row["data"] for row in events if row["name"] == "study_session_started")
+    assert started_event["schema"] == "phase1.study_session_started.v3"
+    assert started_event["stage"] == StudyStage.RATE_QUALIFICATION_ONLY.value
     assert sum(row["name"] == "rate_trial_assessed" for row in events) == 9
     assert not any("candidate" in row["name"] for row in events)
 

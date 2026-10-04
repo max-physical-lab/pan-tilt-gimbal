@@ -45,9 +45,10 @@ class Phase1StudySessionRecorder:
     def started(self, plan: Phase1StudyPlan) -> None:
         self._event(
             "study_session_started",
-            "phase1.study_session_started.v2",
+            "phase1.study_session_started.v3",
             {
                 "session_id": self._session_id,
+                "stage": plan.stage.value,
                 "planner_minimum_seconds": plan.planner_minimum_seconds,
                 "path_length_radians": plan.path_length_radians,
                 "segment_fractions": list(plan.segment_fractions),

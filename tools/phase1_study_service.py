@@ -1,4 +1,4 @@
-"""Single-session owner and lifecycle composition for Phase 1 rate qualification."""
+"""Single-session owner and lifecycle composition for Phase 1 study stages."""
 
 from __future__ import annotations
 
@@ -18,10 +18,11 @@ from gimbalctl.monolithic_can_owner_control import CanOwnerBinding
 from gimbalctl.phase1_study_path import Phase1StudyPath
 
 from phase1_rate_trial_port import Phase1RateTrialPort
+from phase1_study_candidate_port import Phase1StudyCandidatePort
 
 
 class Phase1StudyService:
-    """Admit one study lease and share the application archive/cancel lifecycle."""
+    """Admit one study lease and share its stage, archive, and cancel lifecycle."""
 
     def __init__(self, control: Phase1StudyControlPort, *, archive_root: Path) -> None:
         self.control = control
@@ -32,9 +33,16 @@ class Phase1StudyService:
         self._power_cut_sessions: set[str] = set()
         self._power_cut_events_recorded: set[str] = set()
 
-    def start(self, path: Phase1StudyPath) -> dict[str, object]:
+    def start(
+        self,
+        path: Phase1StudyPath,
+        *,
+        stage: StudyStage = StudyStage.RATE_QUALIFICATION_ONLY,
+    ) -> dict[str, object]:
         if not isinstance(path, Phase1StudyPath):
             raise TypeError("a validated Phase1StudyPath is required")
+        if not isinstance(stage, StudyStage):
+            raise TypeError("stage must be a StudyStage")
         if not any(point.pan_degrees for point in path.waypoints) or not any(
             point.tilt_degrees for point in path.waypoints
         ):
@@ -71,12 +79,17 @@ class Phase1StudyService:
                     path_length,
                     segment_fractions,
                     path,
-                    stage=StudyStage.RATE_QUALIFICATION_ONLY,
+                    stage=stage,
+                )
+                candidate_port = (
+                    Phase1StudyCandidatePort(self.control, session_id, binding, path)
+                    if stage is StudyStage.RATE_AND_T_REF_SEARCH
+                    else None
                 )
                 application = Phase1StudyApplication(
                     plan=plan,
                     rate_port=Phase1RateTrialPort(self.control, session_id, binding),
-                    candidate_port=None,
+                    candidate_port=candidate_port,
                     archive_root=self.archive_root,
                     session_id=session_id,
                     current_feedback=lambda: self.control.encoder_feedback_source(binding.instance_id),

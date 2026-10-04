@@ -403,6 +403,7 @@ def test_control_runtime_artifact_closure_covers_api_imports_and_runtime_identit
         "tools/phase1_study_routes.py",
         "tools/phase1_rate_trial_port.py",
         "tools/phase1_rate_trial_operation.py",
+        "tools/phase1_study_candidate_port.py",
     }
     assert set(package_artifacts) <= release.CONTROL_RUNTIME_PATHS
     assert release.CONTROL_RUNTIME_ARTIFACTS == control_runtime_deploy.ARTIFACT_PATHS
