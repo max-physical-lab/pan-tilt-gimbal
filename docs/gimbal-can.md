@@ -125,7 +125,7 @@ RX dispatcher、Encoder feedback、TX scheduler 與 owner 的 monotonic deadline
 
 位置軸在移動期間也會把 owner ring 中新收到的 `EncoderSample` 寫入 motion encoder trace；同一 CAN owner 內依 0x35 sequence 去重，保留 CAN RX 的 `received_at_monotonic`，並另記程式觀察時間與非負 `sample_age_seconds`，不把延遲排隊的舊樣本偽裝成即時資料，也不設新鮮度拒收門檻。poll 與 auto-return 都走此接收路徑，trace 保留原始 `source` 和來源 sequence。這些 0x35 row 是另一種 telemetry：0x35 累計值不受 0x92 歸零影響，與 0x31 控制座標沒有已知偏移，因此只用相鄰 raw count 推算 Encoder 角速度，不計算位置誤差或速度跟隨誤差，也不參與 planner、到位或停穩判定。現有 0x31 讀回仍負責 endpoint correction 與 settle 確認；motion trace 的 `sample_kind` 用來區分兩種證據。
 
-這些是軟體架構和測試契約，不代表 Lyra 上 0x35 polling 的實測率、CAN 頻寬餘裕或高刷新位置追蹤已通過。owner-backed `POST /api/motor/encoder-auto-return` 設定／讀回 endpoint 已包含在 Lyra control-runtime release `f0682202529fca4b971c83f5652759a4ebd32fb090e14515cbaf1e4c13fb1b32`（source `55bf658fae9ec49c850a31d06a771b9154f5a6c0`），但 auto-return 尚未做實機 ACK／週期／A-B 驗證。新增加的靜止 auto-return raw-frame capture API 仍是 source-only，尚未發布或實機驗證；軟體測試不能替代驅動器回覆和現場資料。
+這些是軟體架構和測試契約，不代表 Lyra 上 0x35 polling 的最大實測率、CAN 頻寬餘裕或高刷新位置追蹤已通過。owner-backed `POST /api/motor/encoder-auto-return` 設定／讀回 endpoint 和靜止 raw-frame capture API 已部署在 Lyra control-runtime release `eeaf0fa…`（source `22dc9f47df27fa22871eb677d22b96d6ad19401c`）。2026-10-04 已完成一輪靜止雙軸 50 ms auto-return capture；實測資料和限制見 [`TODO/01`](../TODO/01-encoder-feedback-and-auto-return.md) 的 canary 記錄。此結果只驗證該次靜止設定／接收封存／停用流程，不證明 CAN 線上完整 RX、動態 F5 負載或 polling/auto-return A/B。
 
 ### Auto-return 操作 API 與實際回讀
 
