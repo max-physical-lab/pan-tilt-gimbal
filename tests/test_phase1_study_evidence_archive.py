@@ -231,6 +231,88 @@ def test_missing_and_duplicate_chunks_fail_closed() -> None:
     assert duplicate.policy_evidence.rate.moving_f5_average_rate_hz is None
 
 
+def test_out_of_order_chunks_replay_in_declared_row_order() -> None:
+    writer = _archive_in_memory(rows_per_chunk=1)
+    f5_chunk_indices = [
+        index
+        for index, record in enumerate(writer.records)
+        if record["name"] == WINDOW_ROWS_RECORD_NAME
+        and record["data"]["family"] == "f5_rows"
+    ]
+    writer.records[f5_chunk_indices[0]], writer.records[f5_chunk_indices[1]] = (
+        writer.records[f5_chunk_indices[1]],
+        writer.records[f5_chunk_indices[0]],
+    )
+
+    replayed = replay_phase1_evidence_window("pan-rate-100-trial-1", writer.records)
+
+    assert replayed.window == _complete_build().window
+    assert replayed.complete
+
+
+def test_unknown_and_out_of_range_chunks_fail_closed() -> None:
+    unknown_writer = _archive_in_memory(rows_per_chunk=1)
+    unknown_chunk = next(
+        record
+        for record in unknown_writer.records
+        if record["name"] == WINDOW_ROWS_RECORD_NAME
+        and record["data"]["family"] == "f5_rows"
+    )
+    unknown_chunk["data"]["family"] = "unrecognized_rows"
+    unknown = replay_phase1_evidence_window("pan-rate-100-trial-1", unknown_writer.records)
+    assert not unknown.complete
+    assert "archive_unknown_row_family" in unknown.integrity_gaps
+    assert unknown.policy_evidence.rate.moving_f5_average_rate_hz is None
+
+    out_of_range_writer = _archive_in_memory(rows_per_chunk=1)
+    out_of_range_writer.records.append(
+        {
+            "name": WINDOW_ROWS_RECORD_NAME,
+            "monotonic_ns": 4_000_000_000,
+            "data": {
+                "schema": "phase1.evidence-window-archive.v1",
+                "window_id": "pan-rate-100-trial-1",
+                "family": "f5_rows",
+                "chunk_index": 3,
+                "chunk_count": 3,
+                "first_row_index": 3,
+                "rows": [],
+            },
+        }
+    )
+    out_of_range = replay_phase1_evidence_window(
+        "pan-rate-100-trial-1", out_of_range_writer.records
+    )
+    assert not out_of_range.complete
+    assert "archive_f5_rows_chunk_missing_or_unexpected" in out_of_range.integrity_gaps
+    assert out_of_range.policy_evidence.rate.moving_f5_average_rate_hz is None
+
+
+def test_writer_mid_append_failure_leaves_detectable_partial_window() -> None:
+    class FailAfterTwoWrites(MemoryWriter):
+        def append_sample(self, name: str, *, monotonic_ns: int, data: dict[str, object]) -> int:
+            if len(self.records) == 2:
+                raise OSError("simulated archive queue failure")
+            return super().append_sample(name, monotonic_ns=monotonic_ns, data=data)
+
+    writer = FailAfterTwoWrites()
+    with pytest.raises(OSError, match="simulated archive queue failure"):
+        archive_phase1_evidence_window(
+            writer,
+            _complete_build(),
+            window_id="partial-write-window",
+            archived_at_monotonic_ns=4_000_000_000,
+            rows_per_chunk=1,
+        )
+
+    replayed = replay_phase1_evidence_window("partial-write-window", writer.records)
+
+    assert len(writer.records) == 2
+    assert not replayed.complete
+    assert "archive_f5_rows_chunk_missing_or_unexpected" in replayed.integrity_gaps
+    assert replayed.policy_evidence.rate.moving_f5_average_rate_hz is None
+
+
 @pytest.mark.parametrize(
     "corrupt",
     (
