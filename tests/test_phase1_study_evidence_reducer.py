@@ -17,7 +17,7 @@ from gimbalctl.phase1_study_rate_qualification import (
 )
 
 
-def _window() -> Phase1AxisEvidenceWindow:
+def _window(*, encoder_source: str = "auto_return") -> Phase1AxisEvidenceWindow:
     return Phase1AxisEvidenceWindow(
         axis=MotionAxis.PAN,
         target_rate_hz=100,
@@ -46,7 +46,7 @@ def _window() -> Phase1AxisEvidenceWindow:
                 "position_metrics_available": False,
                 "source_sequence": sequence,
                 "stream_generation": 3,
-                "source": "auto_return",
+                "source": encoder_source,
                 "received_at_monotonic_seconds": 10.0 + sequence / 100.0,
                 "sample_age_seconds": 0.01,
                 "raw_encoder_counts_0x35": sequence * 100,
@@ -67,6 +67,7 @@ def _window() -> Phase1AxisEvidenceWindow:
         ),
         speed_rows=tuple(
             {
+                "sample_kind": "speed_feedback",
                 "status": "ok",
                 "read_cycle_id": cycle,
                 "velocity_degrees_per_second": 0.1,
@@ -104,12 +105,18 @@ def test_current_unenriched_31_32_trace_schema_fails_closed_without_guessing_cyc
         for index in range(3)
     )
     current_32 = tuple(
-        {"status": "ok", "monotonic": 20.0 + index / 10, "velocity_degrees_per_second": 0.1} for index in range(3)
+        {
+            "sample_kind": "speed_feedback",
+            "status": "ok",
+            "monotonic": 20.0 + index / 10,
+            "velocity_degrees_per_second": 0.1,
+        }
+        for index in range(3)
     )
     result = reduce_axis_evidence(replace(window, settle_rows=current_31, speed_rows=current_32))
 
     assert "settle_0x31_cycle_freshness_or_error_missing" in result.integrity_gaps
-    assert "speed_0x32_cycle_or_velocity_missing" in result.integrity_gaps
+    assert "speed_0x32_kind_cycle_or_velocity_missing" in result.integrity_gaps
     assert result.motion.axes[0].endpoint_samples == ()
     assert result.motion.axes[0].peak_tracking_error_degrees is None
     assert assess_motion_acceptance(result.motion).status is MotionAcceptanceStatus.INSUFFICIENT_FEEDBACK
@@ -182,6 +189,27 @@ def test_0x35_stale_sample_and_generation_change_fail_closed() -> None:
     assert result.rate.encoder_sample_age_p95_seconds is None
 
 
+def test_poll_and_auto_return_are_each_accepted_as_separate_windows() -> None:
+    poll_result = reduce_axis_evidence(_window(encoder_source="poll"))
+    auto_return_result = reduce_axis_evidence(_window(encoder_source="auto_return"))
+
+    assert poll_result.integrity_gaps == ()
+    assert auto_return_result.integrity_gaps == ()
+    assert poll_result.rate.encoder_rate_hz == auto_return_result.rate.encoder_rate_hz == 100.0
+
+
+def test_mixed_poll_and_auto_return_samples_cannot_be_combined() -> None:
+    window = _window()
+    rows = list(window.encoder_0x35_rows)
+    rows[2] = {**rows[2], "source": "poll"}
+    result = reduce_axis_evidence(replace(window, encoder_0x35_rows=tuple(rows)))
+
+    assert "encoder_0x35_mixed_sources" in result.integrity_gaps
+    assert result.rate.encoder_rate_hz is None
+    assert result.rate.encoder_sample_age_p95_seconds is None
+    assert result.rate.maximum_encoder_gap_seconds is None
+
+
 def test_owner_schema_path_cycle_and_drop_mismatches_fail_closed() -> None:
     window = _window()
     bad = replace(
@@ -215,6 +243,21 @@ def test_unmatched_or_noncontiguous_read_cycles_never_form_endpoint_samples() ->
     result = reduce_axis_evidence(replace(window, speed_rows=speed_rows, settle_rows=settle_rows))
 
     assert "settle_0x31_cycle_gap_or_reorder" in result.integrity_gaps
+    assert "speed_0x32_cycle_unmatched" in result.integrity_gaps
+    assert result.motion.axes[0].endpoint_samples == ()
+    assert assess_motion_acceptance(result.motion).status is MotionAcceptanceStatus.INSUFFICIENT_FEEDBACK
+
+
+def test_extra_unmatched_0x32_cycle_invalidates_endpoint_window() -> None:
+    window = _window()
+    extra_speed = {
+        "sample_kind": "speed_feedback",
+        "status": "ok",
+        "read_cycle_id": 99,
+        "velocity_degrees_per_second": 0.1,
+    }
+    result = reduce_axis_evidence(replace(window, speed_rows=window.speed_rows + (extra_speed,)))
+
     assert "speed_0x32_cycle_unmatched" in result.integrity_gaps
     assert result.motion.axes[0].endpoint_samples == ()
     assert assess_motion_acceptance(result.motion).status is MotionAcceptanceStatus.INSUFFICIENT_FEEDBACK

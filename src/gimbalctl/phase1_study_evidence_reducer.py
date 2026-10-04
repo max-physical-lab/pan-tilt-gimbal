@@ -245,6 +245,7 @@ def _reduce_0x35(window: Phase1AxisEvidenceWindow, gaps: list[str]) -> tuple[flo
     times: list[float] = []
     ages: list[float] = []
     generations: list[int] = []
+    sources: set[str] = set()
     invalid = False
     for row in rows:
         if row.get("sample_kind") != "raw_encoder_0x35_telemetry" or row.get("status") != "ok":
@@ -254,9 +255,12 @@ def _reduce_0x35(window: Phase1AxisEvidenceWindow, gaps: list[str]) -> tuple[flo
         if row.get("planner_feedback") is not False or row.get("position_metrics_available") is not False:
             gaps.append("encoder_0x35_source_semantics_mismatch")
             invalid = True
-        if row.get("source") not in {"poll", "auto_return"}:
+        source = row.get("source")
+        if source not in {"poll", "auto_return"}:
             gaps.append("encoder_0x35_source_missing_or_ambiguous")
             invalid = True
+        else:
+            sources.add(source)
         sequence = row.get("source_sequence")
         timestamp = _finite_nonnegative_number(row.get("received_at_monotonic_seconds"))
         age = _finite_nonnegative_number(row.get("sample_age_seconds"))
@@ -282,6 +286,9 @@ def _reduce_0x35(window: Phase1AxisEvidenceWindow, gaps: list[str]) -> tuple[flo
             invalid = True
     if len(set(generations)) > 1:
         gaps.append("encoder_0x35_stream_generation_mismatch")
+        invalid = True
+    if len(sources) > 1:
+        gaps.append("encoder_0x35_mixed_sources")
         invalid = True
     if len(sequences) < 2:
         gaps.append("encoder_0x35_insufficient_samples")
@@ -351,12 +358,20 @@ def _reduce_motion_axis(window: Phase1AxisEvidenceWindow, envelope_ok: bool, gap
     for row in speed_rows:
         cycle = row.get("read_cycle_id")
         velocity = _finite_number(row.get("velocity_degrees_per_second"))
-        if row.get("status") != "ok" or not _positive_int(cycle) or velocity is None:
-            cycle_errors.append("speed_0x32_cycle_or_velocity_missing")
+        if (
+            row.get("sample_kind") != "speed_feedback"
+            or row.get("status") != "ok"
+            or not _positive_int(cycle)
+            or velocity is None
+        ):
+            cycle_errors.append("speed_0x32_kind_cycle_or_velocity_missing")
             continue
         if cycle in speed_by_cycle:
             cycle_errors.append("speed_0x32_duplicate_cycle")
         speed_by_cycle[cycle] = row
+
+    if set(speed_by_cycle) - set(encoder_by_cycle):
+        cycle_errors.append("speed_0x32_cycle_unmatched")
 
     samples: list[EndpointSample] = []
     for cycle, row in encoder_by_cycle.items():
