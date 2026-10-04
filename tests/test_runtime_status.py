@@ -227,7 +227,12 @@ def test_unit_status_includes_systemd_start_failure_fields(monkeypatch) -> None:
 
 def test_startup_journal_is_only_requested_for_inactive_api(monkeypatch) -> None:
     calls = []
-    monkeypatch.setattr(runtime_status, "_startup_journal", lambda unit: calls.append(unit) or {"status": "ok"})
+    monkeypatch.setattr(runtime_status, "_startup_journal", lambda unit: calls.append(("journal", unit)) or {"status": "ok"})
+    monkeypatch.setattr(
+        runtime_status,
+        "_gpio17_physical_readback",
+        lambda: calls.append(("gpio17",)) or {"parsed_level": "low"},
+    )
 
     assert runtime_status._startup_diagnostic(
         "gimbal-control-runtime", {"ActiveState": "active"}
@@ -235,8 +240,58 @@ def test_startup_journal_is_only_requested_for_inactive_api(monkeypatch) -> None
     assert runtime_status._startup_diagnostic("tailnet-panel", {"ActiveState": "failed"}) is None
     assert runtime_status._startup_diagnostic(
         "gimbal-control-runtime", {"ActiveState": "inactive"}
-    ) == {"status": "ok"}
-    assert calls == ["pan-tilt-gimbal-api.service"]
+    ) == {"journal": {"status": "ok"}, "gpio17_physical_readback": {"parsed_level": "low"}}
+    assert calls == [("journal", "pan-tilt-gimbal-api.service"), ("gpio17",)]
+
+
+@pytest.mark.parametrize(
+    ("output", "expected_level"),
+    [(b"17: op dl // GPIO17 = output\n", "low"), (b"17: op dh // GPIO17 = output\n", "high"),
+     (b"17: ip pd // GPIO17 = input\n", "unknown"), (b"17: ip lo | hi\n", "unknown")],
+)
+def test_gpio17_readback_parses_only_unambiguous_physical_level(monkeypatch, output, expected_level) -> None:
+    calls = []
+
+    def fake_run(args, **kwargs):
+        calls.append((args, kwargs))
+        return subprocess.CompletedProcess(args, 0, output)
+
+    monkeypatch.setattr(runtime_status.subprocess, "run", fake_run)
+
+    result = runtime_status._gpio17_physical_readback()
+
+    assert result["parsed_level"] == expected_level
+    assert result["raw_output"] == output.decode()
+    assert result["status"] == "ok"
+    assert calls[0][0] == ["pinctrl", "get", "17"]
+    assert calls[0][1]["timeout"] == runtime_status.GPIO17_READBACK_TIMEOUT_SECONDS
+    assert calls[0][1]["stdout"] == subprocess.PIPE
+    assert calls[0][1]["stderr"] == subprocess.STDOUT
+
+
+def test_gpio17_readback_output_is_bounded_and_timeout_is_unknown(monkeypatch) -> None:
+    args_seen = []
+
+    def oversized_run(args, **kwargs):
+        args_seen.append(args)
+        return subprocess.CompletedProcess(args, 0, b"lo " + b"x" * runtime_status.GPIO17_READBACK_MAX_BYTES)
+
+    monkeypatch.setattr(runtime_status.subprocess, "run", oversized_run)
+    oversized = runtime_status._gpio17_physical_readback()
+    assert oversized["status"] == "truncated"
+    assert oversized["truncated"] is True
+    assert len(oversized["raw_output"].encode()) == runtime_status.GPIO17_READBACK_MAX_BYTES
+    assert oversized["parsed_level"] == "unknown"
+
+    def timeout_run(args, **kwargs):
+        raise subprocess.TimeoutExpired(args, kwargs["timeout"], output=b"17: ip")
+
+    monkeypatch.setattr(runtime_status.subprocess, "run", timeout_run)
+    timeout = runtime_status._gpio17_physical_readback()
+    assert timeout["status"] == "timeout"
+    assert timeout["parsed_level"] == "unknown"
+    assert timeout["raw_output"] == "17: ip"
+    assert args_seen == [["pinctrl", "get", "17"]]
 
 
 def test_startup_journal_requests_80_lines_and_caps_output(monkeypatch) -> None:

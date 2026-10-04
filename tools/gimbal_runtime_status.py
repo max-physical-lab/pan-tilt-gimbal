@@ -21,6 +21,8 @@ SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 COMMIT_RE = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
 STARTUP_JOURNAL_MAX_BYTES = 16 * 1024
 STARTUP_JOURNAL_TIMEOUT_SECONDS = 1.5
+GPIO17_READBACK_MAX_BYTES = 512
+GPIO17_READBACK_TIMEOUT_SECONDS = 1.0
 COMPONENTS: dict[str, dict[str, Any]] = {
     "tailnet-panel": {
         "unit": "pan-tilt-gimbal-panel.service",
@@ -275,8 +277,49 @@ def _startup_journal(unit: str) -> dict[str, Any]:
 
 def _startup_diagnostic(component: str, unit: dict[str, str]) -> dict[str, Any] | None:
     if component == "gimbal-control-runtime" and unit["ActiveState"] in {"inactive", "failed"}:
-        return _startup_journal(COMPONENTS[component]["unit"])
+        return {
+            "journal": _startup_journal(COMPONENTS[component]["unit"]),
+            "gpio17_physical_readback": _gpio17_physical_readback(),
+        }
     return None
+
+
+def _gpio17_physical_readback() -> dict[str, Any]:
+    """Read GPIO17's physical pin state with the fixed, read-only pinctrl query."""
+    command = ["pinctrl", "get", "17"]
+    try:
+        completed = subprocess.run(
+            command,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            timeout=GPIO17_READBACK_TIMEOUT_SECONDS,
+            check=False,
+        )
+        raw = completed.stdout[:GPIO17_READBACK_MAX_BYTES]
+        truncated = len(completed.stdout) > GPIO17_READBACK_MAX_BYTES
+        status = "truncated" if truncated else "ok" if completed.returncode == 0 else "unavailable"
+    except subprocess.TimeoutExpired as error:
+        stdout = error.stdout or b""
+        raw = stdout[:GPIO17_READBACK_MAX_BYTES]
+        truncated = len(stdout) > GPIO17_READBACK_MAX_BYTES
+        status = "timeout"
+    except OSError as error:
+        raw = type(error).__name__.encode("ascii", "replace")[:GPIO17_READBACK_MAX_BYTES]
+        truncated = False
+        status = "unavailable"
+
+    text = raw.decode("utf-8", "replace")
+    low = bool(re.search(r"(?<![A-Za-z0-9_])(?:lo|dl)(?![A-Za-z0-9_])", text, re.IGNORECASE))
+    high = bool(re.search(r"(?<![A-Za-z0-9_])(?:hi|dh)(?![A-Za-z0-9_])", text, re.IGNORECASE))
+    level = "low" if status == "ok" and low and not high else "high" if status == "ok" and high and not low else "unknown"
+    return {
+        "command": command,
+        "status": status,
+        "parsed_level": level,
+        "raw_output": text,
+        "max_bytes": GPIO17_READBACK_MAX_BYTES,
+        "truncated": truncated,
+    }
 
 
 def _process(pid_text: str) -> dict[str, Any]:
@@ -592,7 +635,8 @@ def _component_status(component: str) -> dict[str, Any]:
     }
     startup_diagnostic = _startup_diagnostic(component, unit)
     if startup_diagnostic is not None:
-        result["startup_journal"] = startup_diagnostic
+        result["startup_journal"] = startup_diagnostic["journal"]
+        result["gpio17_physical_readback"] = startup_diagnostic["gpio17_physical_readback"]
     return result
 
 
