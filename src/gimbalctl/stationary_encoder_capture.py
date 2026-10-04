@@ -15,6 +15,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Callable, Mapping, Protocol
 
+from .encoder_feedback import PollAttempt
 from .phase1_study_encoder_capture import EncoderSampleWindowSource
 from .phase1_study_evidence_session import (
     Phase1StudyEvidenceFinalization,
@@ -36,6 +37,10 @@ class PollingOwner(Protocol):
         self, node_id: int, *, interval_seconds: float, write_timeout: float
     ) -> object | None: ...
 
+    def request_encoder_poll_attempt(
+        self, node_id: int, *, interval_seconds: float, write_timeout: float
+    ) -> PollAttempt: ...
+
 
 Preflight = Callable[[], Mapping[str, Any]]
 CurrentOwner = Callable[[], PollingOwner | None]
@@ -48,6 +53,7 @@ class StationaryCaptureSnapshot:
     poll_interval_ms: int | None
     poll_requests_accepted: Mapping[int, int]
     poll_request_skips: Mapping[int, int]
+    poll_attempt_outcomes: Mapping[int, Mapping[str, int]]
     owner_identity_stable: bool | None
     evidence: Mapping[str, Any] | None
     finalization: Mapping[str, Any] | None
@@ -60,6 +66,9 @@ class StationaryCaptureSnapshot:
             "poll_interval_ms": self.poll_interval_ms,
             "poll_requests_accepted": {str(k): v for k, v in self.poll_requests_accepted.items()},
             "poll_request_skips": {str(k): v for k, v in self.poll_request_skips.items()},
+            "poll_attempt_outcomes": {
+                str(node): dict(outcomes) for node, outcomes in self.poll_attempt_outcomes.items()
+            },
             "owner_identity_stable": self.owner_identity_stable,
             "evidence": None if self.evidence is None else dict(self.evidence),
             "finalization": None if self.finalization is None else dict(self.finalization),
@@ -101,6 +110,7 @@ class StationaryEncoderCaptureSession:
         self._outcome_decided = False
         self._accepted: dict[int, int] = {}
         self._skipped: dict[int, int] = {}
+        self._attempt_outcomes: dict[int, dict[str, int]] = {}
         self._required_axes: tuple[int, ...] = ()
         self._evidence: Phase1StudyEvidenceSession | None = None
         self._finalization: Phase1StudyEvidenceFinalization | None = None
@@ -127,6 +137,7 @@ class StationaryEncoderCaptureSession:
             self._required_axes = tuple(axes_to_node)
             self._accepted = {node: 0 for node in axes_to_node.values()}
             self._skipped = {node: 0 for node in axes_to_node.values()}
+            self._attempt_outcomes = {node: {} for node in axes_to_node.values()}
             def current_feedback() -> EncoderSampleWindowSource | None:
                 active_owner = self.current_owner()
                 return None if active_owner is None else active_owner.encoder_feedback
@@ -177,6 +188,7 @@ class StationaryEncoderCaptureSession:
             finalization = self._finalization
             accepted = dict(self._accepted)
             skipped = dict(self._skipped)
+            outcomes = {node: dict(values) for node, values in self._attempt_outcomes.items()}
         evidence_snapshot: Mapping[str, Any] | None = None
         if evidence_session is not None:
             snapshot = evidence_session.snapshot()
@@ -200,6 +212,7 @@ class StationaryEncoderCaptureSession:
             poll_interval_ms=self.poll_interval_ms,
             poll_requests_accepted=accepted,
             poll_request_skips=skipped,
+            poll_attempt_outcomes=outcomes,
             owner_identity_stable=owner_stable,
             evidence=evidence_snapshot,
             finalization=None if finalization is None else _finalization_dict(finalization),
@@ -220,14 +233,44 @@ class StationaryEncoderCaptureSession:
                 for node_id in nodes:
                     if self._stop.is_set():
                         break
-                    ticket = self._owner.request_encoder_poll_if_due(
-                        node_id,
-                        interval_seconds=interval_seconds,
-                        write_timeout=min(0.02, interval_seconds / 2),
-                    )
+                    write_timeout = min(0.02, interval_seconds / 2)
+                    detailed_request = getattr(self._owner, "request_encoder_poll_attempt", None)
+                    if callable(detailed_request):
+                        attempt = detailed_request(
+                            node_id,
+                            interval_seconds=interval_seconds,
+                            write_timeout=write_timeout,
+                        )
+                        ticket = attempt.ticket
+                        reason = attempt.reason
+                        detail = attempt.detail
+                        attempted_at_ns = attempt.attempted_at_monotonic_ns
+                    else:
+                        ticket = self._owner.request_encoder_poll_if_due(
+                            node_id,
+                            interval_seconds=interval_seconds,
+                            write_timeout=write_timeout,
+                        )
+                        reason = None if ticket is not None else "legacy_none_unattributed"
+                        detail = None
+                        attempted_at_ns = int(self._monotonic() * 1_000_000_000)
+                    outcome = "ticket_returned" if ticket is not None else str(reason)
                     with self._lock:
                         target = self._accepted if ticket is not None else self._skipped
                         target[node_id] = target.get(node_id, 0) + 1
+                        counts = self._attempt_outcomes.setdefault(node_id, {})
+                        counts[outcome] = counts.get(outcome, 0) + 1
+                    self._append_event("stationary_encoder_poll_attempt", {
+                        "node_id": node_id,
+                        "attempted_at_monotonic_ns": attempted_at_ns,
+                        "outcome": "ticket_returned" if ticket is not None else "skipped",
+                        "reason": reason,
+                        "detail": detail,
+                        "request_sequence": None if ticket is None else getattr(ticket, "request_sequence", None),
+                        "ticket_requested_at_monotonic_ns": (
+                            None if ticket is None else getattr(ticket, "requested_at_monotonic_ns", None)
+                        ),
+                    })
                 elapsed = self._monotonic() - cycle_started
                 self._stop.wait(max(0.001, interval_seconds - elapsed))
         except Exception as error:
@@ -278,6 +321,9 @@ class StationaryEncoderCaptureSession:
         error = self._try_append_event("stationary_polling_finished", {
             "poll_requests_accepted": {str(k): v for k, v in accepted.items()},
             "poll_request_skips": {str(k): v for k, v in skipped.items()},
+            "poll_attempt_outcomes": {
+                str(node): dict(values) for node, values in self._attempt_outcomes.items()
+            },
         })
         if error is not None:
             event_errors.append(error)
@@ -450,6 +496,7 @@ class StationaryEncoderCaptureService:
             poll_interval_ms=None,
             poll_requests_accepted={},
             poll_request_skips={},
+            poll_attempt_outcomes={},
             owner_identity_stable=None,
             evidence=None,
             finalization=None,

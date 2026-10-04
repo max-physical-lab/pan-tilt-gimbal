@@ -201,6 +201,56 @@ def test_rx_receives_0x35_while_f5_write_is_blocked_and_records_timestamps() -> 
     assert bus.receive_owner is None
 
 
+def test_detailed_poll_attempt_classifies_rate_limit_tx_busy_and_deadline() -> None:
+    owner = CanOwnerRuntime(FakeCanBus(), receive_timeout=0.002)
+    owner.start()
+    _mark_disable_acknowledged_for_poll_test(owner)
+    try:
+        accepted = owner.request_encoder_poll_attempt(
+            1, interval_seconds=0.05, write_timeout=0.02
+        )
+        assert accepted.ticket is not None
+
+        pending = owner.request_encoder_poll_attempt(
+            1,
+            now_monotonic=accepted.ticket.requested_at_monotonic + 0.06,
+            interval_seconds=0.05,
+            write_timeout=0.02,
+        )
+        assert pending.reason == "response_pending"
+
+        rate_limited = owner.request_encoder_poll_attempt(
+            1, interval_seconds=0.05, write_timeout=0.02
+        )
+        assert rate_limited.reason == "rate_limit_not_due"
+
+        owner.tx._write_lock.acquire()
+        try:
+            busy = owner.request_encoder_poll_attempt(
+                2, interval_seconds=0.05, write_timeout=0.02
+            )
+        finally:
+            owner.tx._write_lock.release()
+        assert busy.reason == "tx_busy"
+
+        deadline = owner.request_encoder_poll_attempt(
+            2,
+            interval_seconds=0.05,
+            write_timeout=0.02,
+            deadline_monotonic=time.monotonic() - 1,
+        )
+        assert deadline.reason == "owner_poll_deadline"
+
+        tx_deadline = owner.tx.request_encoder_poll_attempt(
+            2,
+            write_timeout=0.02,
+            deadline_monotonic=time.monotonic() - 1,
+        )
+        assert tx_deadline.reason == "tx_deadline"
+    finally:
+        owner.close(auto_return_disable_required=False)
+
+
 def test_owner_shares_injected_clock_across_tx_deadline_rx_quarantine_and_encoder_age() -> None:
     clock = FakeMonotonicClock()
     bus = FakeCanBus()

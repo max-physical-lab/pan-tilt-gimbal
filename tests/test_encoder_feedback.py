@@ -172,6 +172,7 @@ def test_startup_unknown_blocks_polling_and_does_not_claim_encoder_source() -> N
         metrics = feedback.metrics().axes[1]
         assert metrics.auto_return_state == "unknown"
         assert feedback.request_poll(1) is None
+        assert feedback.request_poll_attempt(1).reason == "auto_return_backpressure"
         assert bus.sent == []
 
         bus.frames.put(_encoder_reply(1, 123))
@@ -227,6 +228,7 @@ def test_polling_tracks_latest_samples_rate_and_backpressure() -> None:
         first = feedback.request_poll(1)
         assert first is not None
         assert feedback.request_poll(1) is None
+        assert feedback.request_poll_attempt(1).reason == "response_pending"
         _wait_for(lambda: feedback.latest(1) is not None)
         first_sample = feedback.latest(1)
         assert first_sample is not None
@@ -253,10 +255,50 @@ def test_polling_tracks_latest_samples_rate_and_backpressure() -> None:
         assert metrics.measured_rate_hz is not None
         assert metrics.poll_requests == 3
         assert metrics.poll_responses == 3
-        assert metrics.backpressure_events == 1
+        assert metrics.backpressure_events == 2
         assert metrics.ring_overwrites == 1
     finally:
         feedback.close()
+
+
+def test_poll_attempt_reports_quarantine_and_auto_return_drain_reasons() -> None:
+    bus = FakeCanBus()
+    feedback = EncoderFeedback(bus, receive_timeout=0.003)
+    feedback.start()
+    _mark_disable_acknowledged_for_poll_test(feedback)
+    try:
+        now = time.monotonic()
+        with feedback._condition:
+            feedback._axis_state[1].poll_quarantine_until = now + 1
+        assert feedback.request_poll_attempt(1).reason == "response_quarantine"
+
+        with feedback._condition:
+            state = feedback._axis_state[1]
+            state.poll_quarantine_until = 0
+            state.auto_return_drain_until = time.monotonic() + 1
+        assert feedback.request_poll_attempt(1).reason == "auto_return_drain"
+    finally:
+        feedback.close()
+
+
+def test_poll_attempt_reports_write_failure_and_legacy_api_still_raises(monkeypatch) -> None:
+    bus = FakeCanBus()
+    feedback = EncoderFeedback(bus, receive_timeout=0.003)
+    feedback.start()
+    _mark_disable_acknowledged_for_poll_test(feedback)
+    try:
+        def fail_write(*_args, **_kwargs):
+            raise OSError("serial write failed")
+
+        monkeypatch.setattr(bus, "send", fail_write)
+        attempt = feedback.request_poll_attempt(1)
+        assert attempt.ticket is None
+        assert attempt.reason == "write_failure"
+        assert attempt.detail == "OSError: serial write failed"
+        with pytest.raises(OSError, match="serial write failed"):
+            feedback.request_poll(1)
+    finally:
+        feedback.close(auto_return_disable_required=False)
 
 
 def test_atomic_cursor_windows_report_ring_sequence_loss_without_claiming_device_sequences() -> None:

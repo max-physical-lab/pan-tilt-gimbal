@@ -10,7 +10,7 @@ import threading
 from typing import Any
 
 from .can_rx_dispatcher import CanRxDispatcher
-from .encoder_feedback import EncoderFeedback, PollTicket
+from .encoder_feedback import EncoderFeedback, PollAttempt, PollTicket
 from .gimbal_can import (
     SYSTEM_MONOTONIC_CLOCK,
     EncoderReading,
@@ -149,6 +149,30 @@ class CanOwnerRuntime:
     ) -> PollTicket | None:
         """Rate-limit per-axis polls and never wait for the returned sample."""
 
+        attempt = self.request_encoder_poll_attempt(
+            node_id,
+            now_monotonic=now_monotonic,
+            interval_seconds=interval_seconds,
+            write_timeout=write_timeout,
+            deadline_monotonic=deadline_monotonic,
+        )
+        if attempt.error is not None:
+            if attempt.reason == "tx_deadline":
+                return None
+            raise attempt.error
+        return attempt.ticket
+
+    def request_encoder_poll_attempt(
+        self,
+        node_id: int,
+        *,
+        now_monotonic: float | None = None,
+        interval_seconds: float = DEFAULT_ENCODER_POLL_INTERVAL_SECONDS,
+        write_timeout: float = 0.02,
+        deadline_monotonic: float | None = None,
+    ) -> PollAttempt:
+        """Return a ticket or a reason the current local polling attempt skipped."""
+
         if not math.isfinite(interval_seconds) or interval_seconds <= 0:
             raise ValueError("encoder poll interval must be positive and finite")
         if not math.isfinite(write_timeout) or write_timeout <= 0:
@@ -159,21 +183,31 @@ class CanOwnerRuntime:
             raise ValueError("encoder poll deadline must be finite")
         remaining = deadline_monotonic - self._clock.monotonic()
         if remaining <= 0 or not self._poll_lock.acquire(timeout=remaining):
-            return None
+            return PollAttempt(
+                int(self._clock.monotonic() * 1_000_000_000),
+                reason="owner_poll_deadline",
+            )
         try:
             actual_now = self._clock.monotonic()
             if actual_now >= deadline_monotonic:
-                return None
+                return PollAttempt(
+                    int(actual_now * 1_000_000_000),
+                    reason="owner_poll_deadline",
+                )
             now = actual_now if now_monotonic is None else now_monotonic
             last_requested = self._last_poll_requested_at.get(node_id)
             if last_requested is None:
                 raise ValueError(f"CAN node 0x{node_id:03x} has no configured encoder axis")
             if now - last_requested < interval_seconds:
-                return None
+                return PollAttempt(
+                    int(actual_now * 1_000_000_000),
+                    reason="rate_limit_not_due",
+                    detail=f"elapsed_seconds={max(0.0, now - last_requested):.9f}",
+                )
             self._last_poll_requested_at[node_id] = now
         finally:
             self._poll_lock.release()
-        return self.tx.request_encoder_poll(
+        return self.tx.request_encoder_poll_attempt(
             node_id,
             write_timeout=write_timeout,
             deadline_monotonic=deadline_monotonic,

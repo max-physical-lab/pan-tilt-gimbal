@@ -64,6 +64,21 @@ class PollTicket:
 
 
 @dataclass(frozen=True)
+class PollAttempt:
+    """Attributable result of one local request to poll an Encoder."""
+
+    attempted_at_monotonic_ns: int
+    ticket: PollTicket | None = None
+    reason: str | None = None
+    detail: str | None = None
+    error: Exception | None = None
+
+    def __post_init__(self) -> None:
+        if (self.ticket is None) == (self.reason is None):
+            raise ValueError("a poll attempt must contain either a ticket or a skip reason")
+
+
+@dataclass(frozen=True)
 class AxisFeedbackMetrics:
     axis: int
     node_id: int
@@ -325,6 +340,24 @@ class EncoderFeedback:
     ) -> PollTicket | None:
         """Send one non-blocking 0x35 poll; never queue duplicate requests."""
 
+        attempt = self.request_poll_attempt(
+            node_id,
+            write_timeout=write_timeout,
+            deadline_monotonic=deadline_monotonic,
+        )
+        if attempt.error is not None:
+            raise attempt.error
+        return attempt.ticket
+
+    def request_poll_attempt(
+        self,
+        node_id: int,
+        *,
+        write_timeout: float = 0.02,
+        deadline_monotonic: float | None = None,
+    ) -> PollAttempt:
+        """Return a ticket or the exact local reason this poll was not sent."""
+
         axis = self._axis_for_node(node_id)
         if not math.isfinite(write_timeout) or write_timeout <= 0:
             raise ValueError("write_timeout must be positive and finite")
@@ -333,13 +366,15 @@ class EncoderFeedback:
         elif not math.isfinite(deadline_monotonic):
             raise ValueError("deadline_monotonic must be finite")
 
-        remaining = deadline_monotonic - self._monotonic()
+        request_started = self._monotonic()
+        attempted_at_ns = int(request_started * 1_000_000_000)
+        remaining = deadline_monotonic - request_started
         if remaining <= 0 or not self._condition.acquire(timeout=remaining):
-            return None
+            return PollAttempt(attempted_at_ns, reason="feedback_deadline")
         try:
             now = self._monotonic()
             if now >= deadline_monotonic:
-                return None
+                return PollAttempt(attempted_at_ns, reason="feedback_deadline")
             if not self._started or self._closing:
                 raise GimbalCanError("encoder feedback service is not running")
             state = self._axis_state[axis]
@@ -347,14 +382,21 @@ class EncoderFeedback:
             if state.auto_return_state != "disabled":
                 state.backpressure_events += 1
                 state.last_error = f"poll rejected while auto-return state is {state.auto_return_state}"
-                return None
+                return PollAttempt(
+                    attempted_at_ns,
+                    reason="auto_return_backpressure",
+                    detail=state.auto_return_state,
+                )
             if now < state.auto_return_drain_until:
                 state.backpressure_events += 1
                 state.last_error = "poll rejected while draining encoder auto-return frames"
-                return None
-            if now < state.poll_quarantine_until or state.pending_poll is not None:
+                return PollAttempt(attempted_at_ns, reason="auto_return_drain")
+            if now < state.poll_quarantine_until:
                 state.backpressure_events += 1
-                return None
+                return PollAttempt(attempted_at_ns, reason="response_quarantine")
+            if state.pending_poll is not None:
+                state.backpressure_events += 1
+                return PollAttempt(attempted_at_ns, reason="response_pending")
             state.poll_sequence += 1
             ticket = PollTicket(
                 node_id,
@@ -375,7 +417,8 @@ class EncoderFeedback:
                 pending_poll,
                 definitely_not_sent=True,
             )
-            raise TimeoutError("encoder poll deadline expired before the CAN write")
+            error = TimeoutError("encoder poll deadline expired before the CAN write")
+            return PollAttempt(attempted_at_ns, reason="write_deadline", detail=str(error), error=error)
         try:
             self.bus.send(
                 CanFrame(node_id, mks_command(node_id, ENCODER_PARAMETER_CODE)),
@@ -389,8 +432,20 @@ class EncoderFeedback:
                 error=error,
                 definitely_not_sent=isinstance(error, TimeoutError),
             )
-            raise
-        return ticket
+            if isinstance(error, TimeoutError):
+                return PollAttempt(
+                    attempted_at_ns,
+                    reason="write_deadline",
+                    detail=str(error),
+                    error=error,
+                )
+            return PollAttempt(
+                attempted_at_ns,
+                reason="write_failure",
+                detail=f"{type(error).__name__}: {error}",
+                error=error,
+            )
+        return PollAttempt(attempted_at_ns, ticket=ticket)
 
     def _cleanup_failed_poll(
         self,

@@ -12,7 +12,7 @@ from dataclasses import dataclass
 import math
 import threading
 
-from .encoder_feedback import EncoderFeedback, PollTicket
+from .encoder_feedback import EncoderFeedback, PollAttempt, PollTicket
 from .gimbal_can import MonotonicClock, SlcanBus, SYSTEM_MONOTONIC_CLOCK
 
 
@@ -173,6 +173,26 @@ class CanTxScheduler:
     ) -> PollTicket | None:
         """Send one 0x35 query without waiting for its reply."""
 
+        attempt = self.request_encoder_poll_attempt(
+            node_id,
+            write_timeout=write_timeout,
+            deadline_monotonic=deadline_monotonic,
+        )
+        if attempt.error is not None:
+            if attempt.reason == "tx_deadline":
+                return None
+            raise attempt.error
+        return attempt.ticket
+
+    def request_encoder_poll_attempt(
+        self,
+        node_id: int,
+        *,
+        write_timeout: float,
+        deadline_monotonic: float | None = None,
+    ) -> PollAttempt:
+        """Return a ticket or an attributable reason the local poll was skipped."""
+
         if not math.isfinite(write_timeout) or write_timeout <= 0:
             raise ValueError("encoder poll write timeout must be positive and finite")
         requested_at = self._clock.monotonic_ns()
@@ -190,36 +210,60 @@ class CanTxScheduler:
                 with self._state_lock:
                     self._encoder_poll.skipped_busy += 1
                     self._encoder_poll.last_error = "poll dropped: CAN TX port is busy"
-                return None
+                return PollAttempt(requested_at, reason="tx_busy")
             started_at = self._clock.monotonic_ns()
             remaining = deadline - self._clock.monotonic()
             if remaining <= 0:
                 self._record_deadline_skip("poll dropped: encoder poll deadline expired before scheduling")
-                return None
-            ticket = self._encoder_feedback.request_poll(
+                return PollAttempt(requested_at, reason="tx_deadline")
+            attempt = self._encoder_feedback.request_poll_attempt(
                 node_id,
                 write_timeout=remaining,
                 deadline_monotonic=deadline,
             )
+            ticket = attempt.ticket
             if ticket is None:
-                if self._clock.monotonic() >= deadline:
+                if attempt.error is not None and isinstance(attempt.error, TimeoutError):
                     self._record_deadline_skip("poll dropped: encoder poll deadline expired before write")
-                else:
+                    return PollAttempt(
+                        requested_at,
+                        reason="tx_deadline",
+                        detail=attempt.detail,
+                        error=attempt.error,
+                    )
+                if attempt.error is not None:
                     with self._state_lock:
-                        self._encoder_poll.last_error = (
-                            "poll skipped: a response is pending or the axis is backpressured"
-                        )
-                return None
+                        self._encoder_poll.errors += 1
+                        self._encoder_poll.last_error = attempt.detail
+                    return PollAttempt(
+                        requested_at,
+                        reason="write_failure",
+                        detail=attempt.detail,
+                        error=attempt.error,
+                    )
+                if attempt.reason == "write_deadline":
+                    self._record_deadline_skip("poll dropped: encoder poll deadline expired before write")
+                    return PollAttempt(requested_at, reason="tx_deadline", detail=attempt.detail)
+                else:
+                    if attempt.reason == "feedback_deadline":
+                        self._record_deadline_skip("poll dropped: Encoder feedback reservation deadline expired")
+                    with self._state_lock:
+                        self._encoder_poll.last_error = f"poll skipped: {attempt.reason}"
+                return PollAttempt(
+                    requested_at,
+                    reason=attempt.reason or "feedback_backpressure",
+                    detail=attempt.detail,
+                )
             completed_at = self._clock.monotonic_ns()
             with self._state_lock:
                 self._record_write(self._encoder_poll, requested_at, started_at, completed_at)
                 self._encoder_poll.last_error = None
-            return ticket
+            return PollAttempt(requested_at, ticket=ticket)
         except Exception as error:
             completed_at = self._clock.monotonic_ns()
             if isinstance(error, TimeoutError) and self._clock.monotonic() >= deadline:
                 self._record_deadline_skip(f"poll dropped: {error}")
-                return None
+                return PollAttempt(requested_at, reason="tx_deadline", detail=str(error), error=error)
             with self._state_lock:
                 self._encoder_poll.errors += 1
                 self._record_write(
@@ -229,7 +273,12 @@ class CanTxScheduler:
                     completed_at,
                 )
                 self._encoder_poll.last_error = f"{type(error).__name__}: {error}"
-            raise
+            return PollAttempt(
+                requested_at,
+                reason="write_failure",
+                detail=f"{type(error).__name__}: {error}",
+                error=error,
+            )
         finally:
             if acquired:
                 self._write_lock.release()

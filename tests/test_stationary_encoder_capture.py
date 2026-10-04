@@ -8,7 +8,7 @@ from typing import Mapping
 
 import pytest
 
-from gimbalctl.encoder_feedback import EncoderAxisSampleWindow, EncoderSample
+from gimbalctl.encoder_feedback import EncoderAxisSampleWindow, EncoderSample, PollAttempt, PollTicket
 from gimbalctl.gimbal_can import CanFrame, checksum
 from gimbalctl.stationary_encoder_capture import StationaryEncoderCaptureService
 
@@ -167,6 +167,45 @@ def test_stationary_capture_polls_existing_owner_and_seals_raw_frames(tmp_path) 
     assert close_event["data"]["session_outcome"] == "stationary_encoder_capture_completed"
     assert owner.motor_commands == []
     assert captured.poll_requests_accepted == {1: 2, 2: 2}
+
+
+def test_stationary_capture_archives_each_ticket_and_categorized_skip(tmp_path) -> None:
+    class CategorizedOwner(_Owner):
+        def __init__(self) -> None:
+            super().__init__()
+            self.attempt_sequences = {1: 0, 2: 0}
+
+        def request_encoder_poll_attempt(self, node_id, *, interval_seconds, write_timeout):
+            assert interval_seconds == 0.02
+            assert write_timeout == 0.01
+            self.polls[node_id] += 1
+            self.attempt_sequences[node_id] += 1
+            now_ns = time.monotonic_ns()
+            if self.attempt_sequences[node_id] == 1:
+                return PollAttempt(now_ns, reason="rate_limit_not_due", detail="interval not elapsed")
+            self.encoder_feedback.publish(node_id)
+            ticket = PollTicket(node_id, self.attempt_sequences[node_id], now_ns / 1e9, now_ns)
+            return PollAttempt(now_ns, ticket=ticket)
+
+    owner = CategorizedOwner()
+    service = _service(tmp_path, [owner])
+    started = service.start(poll_interval_ms=20)
+    _wait_until(lambda: all(count >= 2 for count in owner.polls.values()))
+    result = service.finalize()
+
+    assert result.poll_attempt_outcomes == {
+        1: {"rate_limit_not_due": 1, "ticket_returned": 1},
+        2: {"rate_limit_not_due": 1, "ticket_returned": 1},
+    }
+    archive = tmp_path / started.session_id / "encoder-evidence" / started.session_id
+    events = [json.loads(line) for line in (archive / "events.jsonl").read_text().splitlines()]
+    attempts = [row["data"] for row in events if row["name"] == "stationary_encoder_poll_attempt"]
+    assert len(attempts) == 4
+    skips = [row for row in attempts if row["outcome"] == "skipped"]
+    tickets = [row for row in attempts if row["outcome"] == "ticket_returned"]
+    assert all(row["reason"] == "rate_limit_not_due" for row in skips)
+    assert all(row["request_sequence"] is not None for row in tickets)
+    assert all(row["ticket_requested_at_monotonic_ns"] is not None for row in tickets)
 
 
 def test_stationary_capture_refuses_unrelaxed_preflight_before_archive_creation(tmp_path) -> None:
