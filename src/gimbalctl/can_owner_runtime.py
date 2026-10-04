@@ -12,6 +12,7 @@ from typing import Any
 from .can_rx_dispatcher import CanRxDispatcher
 from .encoder_feedback import EncoderFeedback, PollAttempt, PollTicket
 from .gimbal_can import (
+    CanTimeout,
     SYSTEM_MONOTONIC_CLOCK,
     EncoderReading,
     GimbalCanError,
@@ -21,6 +22,9 @@ from .gimbal_can import (
 from .can_tx_scheduler import CanTxScheduler, PositionSetpoint, PositionWriteReceipt
 
 DEFAULT_ENCODER_POLL_INTERVAL_SECONDS = 0.02
+AUTO_RETURN_RECONCILIATION_MAX_TOTAL_SECONDS = 2.0
+AUTO_RETURN_RECONCILIATION_ACK_TIMEOUT_SECONDS = 0.5
+AUTO_RETURN_RECONCILIATION_MAX_ATTEMPTS = 2
 MOTION_TICK_POLL_BUDGET_FRACTION = 0.10
 MOTION_TICK_REMAINING_BUDGET_FRACTION = 0.5
 MIN_MOTION_POLL_WRITE_BUDGET_SECONDS = 0.0001
@@ -80,6 +84,9 @@ class CanOwnerRuntime:
         self._started = False
         self._closed = False
         self._poll_lock = threading.Lock()
+        self._auto_return_reconciliation_lock = threading.Lock()
+        self._auto_return_state_lock = threading.Lock()
+        self._auto_return_reconciliation_incomplete = True
         self._motion_tick_lock = threading.Lock()
         self._last_poll_requested_at = {
             node_id: float("-inf") for node_id in self.encoder_feedback.node_to_axis
@@ -128,15 +135,69 @@ class CanOwnerRuntime:
         self._closed = True
 
     def reconcile_auto_return_disabled(self, *, force: bool = False) -> None:
-        """Acknowledge 0x01 disable on every configured axis before polling."""
+        """Confirm disabled auto-return across axes before allowing any polling.
+
+        One ACK timeout receives one retry. Disable transactions quarantine
+        their unsequenced ``(node, 0x01)`` key for at least their timeout; the
+        feedback layer waits out that quarantine before retrying, so a delayed
+        ACK cannot complete the retry. Both axes share a two-second total
+        operation budget; dispatcher timeouts bound quarantine, write, and ACK
+        waits, with small scheduler or driver overhead possible.
+        """
 
         if not self.running:
             raise GimbalCanError("CAN owner runtime is not running")
-        for node_id in self.encoder_feedback.node_to_axis:
-            axis = self.encoder_feedback.node_to_axis[node_id]
-            state = self.encoder_feedback.metrics().axes[axis].auto_return_state
-            if force or state in {"unknown", "uncertain"}:
-                self.encoder_feedback.configure_auto_return(node_id, period_ms=0)
+        with self._auto_return_reconciliation_lock:
+            axes = self.encoder_feedback.metrics().axes
+            nodes_to_reconcile = [
+                node_id
+                for node_id, axis in self.encoder_feedback.node_to_axis.items()
+                if force or axes[axis].auto_return_state in {"unknown", "uncertain"}
+            ]
+            if not nodes_to_reconcile:
+                # Normal bus sessions often reconcile repeatedly. Do not
+                # interrupt polling when both ACKed states are already known.
+                with self._auto_return_state_lock:
+                    self._auto_return_reconciliation_incomplete = False
+                return
+            with self._auto_return_state_lock:
+                self._auto_return_reconciliation_incomplete = True
+            deadline = self._clock.monotonic() + AUTO_RETURN_RECONCILIATION_MAX_TOTAL_SECONDS
+            try:
+                for node_id in nodes_to_reconcile:
+                    self._reconcile_axis_auto_return_disabled(node_id, deadline=deadline)
+            except Exception:
+                # Preserve the barrier after any partial ACK or expired retry
+                # window. A later explicit reconciliation can recover it.
+                raise
+            with self._auto_return_state_lock:
+                self._auto_return_reconciliation_incomplete = False
+
+    def _reconcile_axis_auto_return_disabled(self, node_id: int, *, deadline: float) -> None:
+        for attempt_number in range(1, AUTO_RETURN_RECONCILIATION_MAX_ATTEMPTS + 1):
+            remaining = deadline - self._clock.monotonic()
+            if remaining <= 0:
+                raise CanTimeout(
+                    "encoder auto-return disable reconciliation exceeded its total time budget"
+                )
+            # request_many may spend up to `timeout` on quarantine, bus write,
+            # and ACK wait. Divide the remaining absolute budget across all
+            # three bounded phases so even the dispatcher's 250ms quarantine
+            # floor is capped by this operation's timeout.
+            timeout = min(AUTO_RETURN_RECONCILIATION_ACK_TIMEOUT_SECONDS, remaining / 3)
+            try:
+                self.encoder_feedback.configure_auto_return(
+                    node_id,
+                    period_ms=0,
+                    timeout=timeout,
+                )
+                return
+            except CanTimeout:
+                if (
+                    attempt_number >= AUTO_RETURN_RECONCILIATION_MAX_ATTEMPTS
+                    or self._clock.monotonic() >= deadline
+                ):
+                    raise
 
     def request_encoder_poll_if_due(
         self,
@@ -177,6 +238,14 @@ class CanOwnerRuntime:
             raise ValueError("encoder poll interval must be positive and finite")
         if not math.isfinite(write_timeout) or write_timeout <= 0:
             raise ValueError("encoder poll write timeout must be positive and finite")
+        with self._auto_return_state_lock:
+            reconciliation_incomplete = self._auto_return_reconciliation_incomplete
+        if reconciliation_incomplete:
+            return PollAttempt(
+                int(self._clock.monotonic() * 1_000_000_000),
+                reason="auto_return_reconciliation_incomplete",
+                detail="both-axis disable reconciliation has not completed",
+            )
         if deadline_monotonic is None:
             deadline_monotonic = self._clock.monotonic() + write_timeout
         elif not math.isfinite(deadline_monotonic):

@@ -15,7 +15,7 @@ from gimbalctl.can_owner_runtime import (
 )
 from gimbalctl.can_tx_scheduler import PositionSetpoint
 from gimbalctl.encoder_velocity import EncoderVelocityEstimator, EncoderVelocityTracker
-from gimbalctl.gimbal_can import CanFrame, CanReceiveOwnershipError
+from gimbalctl.gimbal_can import CanFrame, CanReceiveOwnershipError, CanTimeout
 from gimbalctl.motion_runtime import PlannedMotionRuntime
 from gimbal_control_api import ApiState
 
@@ -128,6 +128,139 @@ def _wait_until(predicate, *, timeout: float = 1.0) -> None:
             return
         time.sleep(0.001)
     raise AssertionError("condition did not become true before deadline")
+
+
+def _auto_return_ack(node_id: int, parameter_code: int = 0x35) -> CanFrame:
+    payload = bytes((0x01, parameter_code, 0x01))
+    return CanFrame(node_id, payload + bytes(((node_id + sum(payload)) & 0xFF,)))
+
+
+def _capture_exception(callback, errors: list[BaseException]) -> None:
+    try:
+        callback()
+    except BaseException as error:
+        errors.append(error)
+
+
+class DelayedRecoveryBus(FakeCanBus):
+    """Drops the first ACK, emits it during quarantine, then ACKs retry."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.node1_config_count = 0
+        self.node2_config_sent = threading.Event()
+        self.release_node2_ack = threading.Event()
+        self.timers: list[threading.Timer] = []
+
+    def send(self, frame: CanFrame, *, timeout: float = 1.0, deadline_monotonic: float | None = None) -> None:
+        if frame.data[0] != 0x01:
+            return super().send(frame, timeout=timeout, deadline_monotonic=deadline_monotonic)
+        self.sent.append(frame)
+        self.send_timeouts.append(timeout)
+        self.send_deadlines.append(deadline_monotonic)
+        self.write_log.append(f"0x{frame.data[0]:02x}")
+        if frame.arbitration_id == 1:
+            self.node1_config_count += 1
+            if self.node1_config_count == 1:
+                timer = threading.Timer(0.55, lambda: self.frames.put(_auto_return_ack(1)))
+                self.timers.append(timer)
+                timer.start()
+            else:
+                self.frames.put(_auto_return_ack(1))
+            return
+        self.node2_config_sent.set()
+        timer = threading.Timer(
+            0.2,
+            lambda: self.frames.put(_auto_return_ack(2)) if self.release_node2_ack.is_set() else None,
+        )
+        self.timers.append(timer)
+        timer.start()
+
+
+def test_reconciliation_retries_after_quarantine_and_holds_global_poll_barrier() -> None:
+    bus = DelayedRecoveryBus()
+    owner = CanOwnerRuntime(bus, receive_timeout=0.002)
+    owner.start()
+    failure: list[BaseException] = []
+    worker = threading.Thread(target=_capture_exception, args=(owner.reconcile_auto_return_disabled, failure))
+    worker.start()
+    try:
+        assert bus.node2_config_sent.wait(timeout=1.8)
+        assert owner.encoder_feedback.metrics().axes[1].auto_return_state == "disabled"
+        assert owner.encoder_feedback.metrics().axes[2].auto_return_state == "uncertain"
+        skipped = owner.request_encoder_poll_attempt(1, write_timeout=0.01)
+        assert skipped.reason == "auto_return_reconciliation_incomplete"
+        assert not any(frame.data[0] == 0x35 for frame in bus.sent)
+        bus.release_node2_ack.set()
+        worker.join(timeout=1.0)
+        assert not worker.is_alive()
+        assert not failure
+        assert bus.node1_config_count == 2
+        assert owner.dispatcher.metrics().quarantined_frames >= 1
+        assert owner.encoder_feedback.metrics().axes[2].auto_return_state == "disabled"
+        with owner.encoder_feedback._condition:
+            for state in owner.encoder_feedback._axis_state.values():
+                state.auto_return_drain_until = 0.0
+        available = owner.request_encoder_poll_attempt(1, write_timeout=0.01)
+        assert available.ticket is not None
+    finally:
+        bus.release_node2_ack.set()
+        for timer in bus.timers:
+            timer.cancel()
+        worker.join(timeout=0.5)
+        owner.close()
+
+
+def test_second_axis_timeout_keeps_both_axis_polling_blocked_at_deadline(monkeypatch) -> None:
+    import gimbalctl.can_owner_runtime as can_owner_runtime
+
+    monkeypatch.setattr(can_owner_runtime, "AUTO_RETURN_RECONCILIATION_MAX_TOTAL_SECONDS", 0.12)
+    monkeypatch.setattr(can_owner_runtime, "AUTO_RETURN_RECONCILIATION_ACK_TIMEOUT_SECONDS", 0.5)
+
+    class FirstAxisOnlyAckBus(FakeCanBus):
+        def send(self, frame: CanFrame, *, timeout: float = 1.0, deadline_monotonic: float | None = None) -> None:
+            if frame.data[0] != 0x01:
+                return super().send(frame, timeout=timeout, deadline_monotonic=deadline_monotonic)
+            self.sent.append(frame)
+            self.send_timeouts.append(timeout)
+            self.send_deadlines.append(deadline_monotonic)
+            self.write_log.append(f"0x{frame.data[0]:02x}")
+            if frame.arbitration_id == 1:
+                self.frames.put(_auto_return_ack(1))
+
+    bus = FirstAxisOnlyAckBus()
+    owner = CanOwnerRuntime(bus, receive_timeout=0.002)
+    owner.start()
+    started = time.monotonic()
+    try:
+        with pytest.raises(CanTimeout, match="quarantine|deadline|response"):
+            owner.reconcile_auto_return_disabled()
+        assert time.monotonic() - started < 0.3
+        states = owner.encoder_feedback.metrics().axes
+        assert states[1].auto_return_state == "disabled"
+        assert states[2].auto_return_state == "uncertain"
+        skipped = owner.request_encoder_poll_attempt(1, write_timeout=0.01)
+        assert skipped.reason == "auto_return_reconciliation_incomplete"
+        assert not any(frame.data[0] == 0x35 for frame in bus.sent)
+    finally:
+        owner.close(auto_return_disable_required=False)
+
+
+def test_repeated_reconcile_of_known_disabled_axes_does_not_raise_poll_barrier() -> None:
+    owner = CanOwnerRuntime(FakeCanBus(), receive_timeout=0.002)
+    owner.start()
+    try:
+        owner.reconcile_auto_return_disabled()
+        with owner.encoder_feedback._condition:
+            for state in owner.encoder_feedback._axis_state.values():
+                state.auto_return_drain_until = 0.0
+        owner.reconcile_auto_return_disabled()
+        assert owner._auto_return_reconciliation_incomplete is False
+        assert owner.request_encoder_poll_attempt(1, write_timeout=0.01).reason != (
+            "auto_return_reconciliation_incomplete"
+        )
+    finally:
+        owner.close(auto_return_disable_required=False)
 
 
 def test_rx_receives_0x35_while_f5_write_is_blocked_and_records_timestamps() -> None:
