@@ -182,7 +182,12 @@ class DelayedRecoveryBus(FakeCanBus):
         timer.start()
 
 
-def test_reconciliation_retries_after_quarantine_and_holds_global_poll_barrier() -> None:
+def test_reconciliation_retries_after_quarantine_and_holds_global_poll_barrier(monkeypatch) -> None:
+    import gimbalctl.can_owner_runtime as can_owner_runtime
+
+    # This test covers retry/quarantine/barrier behavior; the separate deadline
+    # test owns the two-second budget contract.
+    monkeypatch.setattr(can_owner_runtime, "AUTO_RETURN_RECONCILIATION_MAX_TOTAL_SECONDS", 5.0)
     bus = DelayedRecoveryBus()
     owner = CanOwnerRuntime(bus, receive_timeout=0.002)
     owner.start()
@@ -190,7 +195,7 @@ def test_reconciliation_retries_after_quarantine_and_holds_global_poll_barrier()
     worker = threading.Thread(target=_capture_exception, args=(owner.reconcile_auto_return_disabled, failure))
     worker.start()
     try:
-        assert bus.node2_config_sent.wait(timeout=1.8)
+        assert bus.node2_config_sent.wait(timeout=2.5)
         assert owner.encoder_feedback.metrics().axes[1].auto_return_state == "disabled"
         assert owner.encoder_feedback.metrics().axes[2].auto_return_state == "uncertain"
         skipped = owner.request_encoder_poll_attempt(1, write_timeout=0.01)
