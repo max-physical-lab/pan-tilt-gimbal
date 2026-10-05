@@ -16,7 +16,7 @@
 | 任務 | 唯一負責的交付 | 不在此任務驗收 | 依賴 |
 |---|---|---|---|
 | **P0-HW — 馬達基本能力基線** ([00](00-phase0-motor-baseline.md)) | 以現有程式確認 Pan／Tilt 的 F6 正反向、停止讀回、enable/disable 與安全保持／解除保持行為；先引用有效歷史證據，只補缺項。 | 不新增控制程式；不驗收高更新率、`0x35` 收件品質、路徑跟隨或 `T_ref`。 | 每次動作前新鮮 runtime/owner readback、現場機構／線材淨空與可立即停止位置。 |
-| **P1-SW — 舊研究動作流程退役** ([07](07-phase1-legacy-study-retirement.md)) | 移除舊 speed-ladder／duration-study 硬體執行入口；保留歷史 archive 唯讀與離線報告；更新測試、操作文件及受支援元件發布／runtime readback。 | 不做馬達動作；不宣稱 Phase 0 或 Phase 1 硬體驗收通過；不做 TODO/06 的通用 API/runtime 大拆分。 | 可獨立執行；須在 P1-HW 前完成並針對最終支援版本讀回，避免硬體研究中途改版。 |
+| ~~P1-SW — 舊研究動作流程退役~~ **已完成並發布（2026-10-05）** ([DONE/07](DONE/07-phase1-legacy-study-retirement.md)) | 舊 speed-ladder／duration-study 硬體入口已移除並發布到 Lyra；archive 唯讀保留。 | — | — |
 | **P1-HW — Phase 1 整合硬體 qualification** ([02](02-tref-motion-planning-and-phase1.md)) | 單一 Phase 1 驗收涵蓋動態 `0x35` polling／auto-return 收件品質與 F5 共存、100/200/500 Hz qualification、`0x31/0x32` 路徑／停穩證據，以及通過速率後的 bounded `T_ref` 搜尋和重現性。 | 不驗收 Phase 0 基本方向基線；不退役舊程式；不把同一份 capture 再算成 TODO/01 的獨立完成結果。 | P0-HW 通過、P1-SW 發布及 readback 完成；每次移動前都要 fresh preflight 和 clearance/canary。 |
 
 ### P1-HW 內部先後

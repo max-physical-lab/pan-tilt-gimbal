@@ -1,6 +1,6 @@
 # Phase 1 整合實機驗收：更新率與 `T_ref`
 
-> **唯一實機驗收任務（P1-HW）：**本計畫統籌 Phase 1 的完整硬體證據：運動期間 `0x35` polling／auto-return 資料品質和 F5 共存、100/200/500 Hz qualification、用 `0x31/0x32` 判定路徑位置與停穩，以及 rate 通過後的 bounded `T_ref` 搜尋與重現性。Encoder 子系統歷史、raw frame 限制及離線分析工具見 [01 證據附錄](01-encoder-feedback-and-auto-return.md)，但 TODO/01 不再有獨立動態驗收。Phase 0 基線須先通過；舊研究 runner 的程式退役及正式版本讀回由 [P1-SW](07-phase1-legacy-study-retirement.md) 負責。不得把 P1-HW 的同一 session/capture 重複列作其他任務通過。
+> **唯一實機驗收任務（P1-HW）：**本計畫統籌 Phase 1 的完整硬體證據：運動期間 `0x35` polling／auto-return 資料品質和 F5 共存、100/200/500 Hz qualification、用 `0x31/0x32` 判定路徑位置與停穩，以及 rate 通過後的 bounded `T_ref` 搜尋與重現性。Encoder 子系統歷史、raw frame 限制及離線分析工具見 [01 證據附錄](01-encoder-feedback-and-auto-return.md)，但 TODO/01 不再有獨立動態驗收。Phase 0 基線須先通過；舊研究 runner 的程式退役及正式版本讀回由 [P1-SW](DONE/07-phase1-legacy-study-retirement.md) 負責。不得把 P1-HW 的同一 session/capture 重複列作其他任務通過。
 
 ## 硬體驗收狀態（最後記錄的本計畫 readback：2026-10-05T01:31:54Z）
 

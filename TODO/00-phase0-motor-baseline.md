@@ -1,6 +1,6 @@
 # Phase 0 — 馬達基本能力基線
 
-> **任務邊界（P0-HW）：**本計畫只驗收現有 F6 控制路徑的基本馬達行為，不要求新增程式。它不測 0x35 接收品質、更新率、姿態路徑跟隨或 `T_ref`；後三者由 [P1-HW](02-tref-motion-planning-and-phase1.md) 單獨驗收。程式層舊研究流程整理由 [P1-SW](07-phase1-legacy-study-retirement.md) 負責。
+> **任務邊界（P0-HW）：**本計畫只驗收現有 F6 控制路徑的基本馬達行為，不要求新增程式。它不測 0x35 接收品質、更新率、姿態路徑跟隨或 `T_ref`；後三者由 [P1-HW](02-tref-motion-planning-and-phase1.md) 單獨驗收。程式層舊研究流程整理由 [P1-SW](DONE/07-phase1-legacy-study-retirement.md) 負責。
 
 ## 狀態
 

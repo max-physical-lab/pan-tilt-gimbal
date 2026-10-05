@@ -10,3 +10,7 @@
 ## 2026-10-04
 
 - [03 — 分頁式操作面板與控制模式](03-panel-layout-and-control-modes.md)：面板分頁、雙軸姿態 API 契約及相關前端／後端服務已發布並完成 Lyra runtime readback。部署收據與即時 API／頁面狀態列於計畫末尾；完成界線不包含實際運動品質研究。
+
+## 2026-10-05
+
+- [07 — Phase 1 舊研究動作流程退役](07-phase1-legacy-study-retirement.md)：speed-ladder 與 duration-study 硬體 runner 退役（舊路由回 `410 study_retired`），舊 session 保留唯讀 archive／報表；control-runtime（`79746c9`）與 IMU observer 已走正式 adapter 發布並讀回。完成界線不含 Phase 0／1 實機驗收。

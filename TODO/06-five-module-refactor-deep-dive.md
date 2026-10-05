@@ -1,6 +1,6 @@
 # 五個運動控制大型模組：依賴盤點與重構計畫
 
-> **任務歸屬：**本文件是較廣的架構盤點與 Gate 歷史，不是 Phase 0／1 任務清單。Phase 1 硬體方法只以 [TODO/02](02-tref-motion-planning-and-phase1.md) 為準；舊 speed-ladder／duration-study 動作程式的唯一執行計畫是 [P1-SW](07-phase1-legacy-study-retirement.md)。本文件 Gate 2、3、5 的一般 runtime/API 模組化可另行排程，不是 Phase 0／1 硬體測試的前置條件。以下標記為歷史的 Gate 內容保留設計理由與證據，不另形成重複 TODO。
+> **任務歸屬：**本文件是較廣的架構盤點與 Gate 歷史，不是 Phase 0／1 任務清單。Phase 1 硬體方法只以 [TODO/02](02-tref-motion-planning-and-phase1.md) 為準；舊 speed-ladder／duration-study 動作程式的唯一執行計畫是 [P1-SW](DONE/07-phase1-legacy-study-retirement.md)。本文件 Gate 2、3、5 的一般 runtime/API 模組化可另行排程，不是 Phase 0／1 硬體測試的前置條件。以下標記為歷史的 Gate 內容保留設計理由與證據，不另形成重複 TODO。
 
 ## 目的與判斷基準
 
@@ -265,7 +265,7 @@ main 已整合一個架構守門切片：`tests/test_architecture_boundaries.py`
 
 ### Gate 4：Phase 1 流程收斂（歷史設計；目前執行責任已拆清）
 
-Rate qualification 與 rate 通過後的 bounded `T_ref` workflow 已接入正式 monolithic CAN owner；它的硬體操作與驗收歸 [TODO/02](02-tref-motion-planning-and-phase1.md)（P1-HW）。舊研究 runner 退役、archive 唯讀保留、舊文件校正、測試與受支援發布已由 [TODO/07](07-phase1-legacy-study-retirement.md)（P1-SW）於 2026-10-05 完成並讀回。不得把下方歷史 Phase 1 實作契約解讀成第三份執行計畫。
+Rate qualification 與 rate 通過後的 bounded `T_ref` workflow 已接入正式 monolithic CAN owner；它的硬體操作與驗收歸 [TODO/02](02-tref-motion-planning-and-phase1.md)（P1-HW）。舊研究 runner 退役、archive 唯讀保留、舊文件校正、測試與受支援發布已由 [TODO/07](DONE/07-phase1-legacy-study-retirement.md)（P1-SW）於 2026-10-05 完成並讀回。不得把下方歷史 Phase 1 實作契約解讀成第三份執行計畫。
 
 保留歷史設計要求供 P1-SW 對照：舊 runner 不再能啟動硬體動作；有用的 archive/report 仍可唯讀讀取；新 Phase 1 workflow 保持使用既有唯一 owner、append-only evidence 與明確的取消／收尾生命週期。`TODO/02` 是數值與實機驗收門檻的唯一真相來源；此處不再複製或修改它的門檻。
 

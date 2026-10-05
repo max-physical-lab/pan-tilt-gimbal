@@ -1,6 +1,6 @@
 # P1-SW — 舊研究動作流程退役與唯讀資料保留
 
-> **唯一軟體任務：**本計畫只收斂 Phase 1 過時的研究執行程式與文件。Phase 0 不需要新增控制程式；Phase 0 硬體基線由 [P0-HW](00-phase0-motor-baseline.md) 驗收，Phase 1 動態行為由 [P1-HW](02-tref-motion-planning-and-phase1.md) 驗收。TODO/06 的一般 runtime/API 模組化不是此任務範圍。
+> **唯一軟體任務：**本計畫只收斂 Phase 1 過時的研究執行程式與文件。Phase 0 不需要新增控制程式；Phase 0 硬體基線由 [P0-HW](../00-phase0-motor-baseline.md) 驗收，Phase 1 動態行為由 [P1-HW](../02-tref-motion-planning-and-phase1.md) 驗收。TODO/06 的一般 runtime/API 模組化不是此任務範圍。
 
 ## 目標與範圍
 
@@ -15,7 +15,7 @@
 
 ## 現況判斷
 
-- Phase 0 是現有程式的實機基線驗收，沒有待新增的控制功能。歷史測試只部分覆蓋 Pan 的 F6 與兩軸的 F5，仍須依 [Phase 0 基線](00-phase0-motor-baseline.md) 對照後補實機缺項。
+- Phase 0 是現有程式的實機基線驗收，沒有待新增的控制功能。歷史測試只部分覆蓋 Pan 的 F6 與兩軸的 F5，仍須依 [Phase 0 基線](../00-phase0-motor-baseline.md) 對照後補實機缺項。
 - Phase 1 新流程已接入受支援的 monolithic CAN owner，涵蓋更新率資格、通過後的有界 `T_ref` 搜尋、取消、收尾和封存；尚無正式實機搜尋結果。
 - **（已完成，2026-10-05）** 舊 `motion-speed-ladder` 與 `motion-duration-study` 硬體 runner 已從 main 與 Lyra 運行版移除；兩者 base／status／POST 回 `410 study_retired`，舊文件已校正為「已退役」。
 - **（已完成）** `codex/retire-speed-ladder` 的三個提交已逐項 review 後 cherry-pick 進 main（僅 `gimbal_release_status.py` 的 helper 內容釘選有衝突，依合併後檔案重算）。F5 scale helper 因 duration-study 退役而一併移除，分支已刪除。
@@ -63,7 +63,7 @@
 
 ## 完成紀錄（2026-10-05）
 
-四個步驟皆已完成並發布；細節與 commit 清單見 [TODO/06 的「Legacy runner 退役完成紀錄」](06-five-module-refactor-deep-dive.md)。
+四個步驟皆已完成並發布；細節與 commit 清單見 [TODO/06 的「Legacy runner 退役完成紀錄」](../06-five-module-refactor-deep-dive.md)。
 
 - **步驟 1–3：** 入口與 consumer 盤點、speed-ladder 與 duration-study 退役、唯讀 reader／報表保留、文件校正（main `51f7114`）。
 - **步驟 4：** 完整 `uv run pytest -q`（1,789 項）、`uv run ruff check .`、`git diff --check` 與 release plan／preflight 通過後，依元件發布。實際受影響的是 `gimbal-control-runtime`（source `79746c9`，preflight 23/23、apply 成功、獨立 verify passed）與 `imu-observer`（preflight 17/17、apply 成功）；面板與風扇與本任務無關，未發布。發布期間馬達電源為 off、GPIO17 維持 low，沒有任何 CAN／馬達命令。
