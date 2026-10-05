@@ -68,6 +68,13 @@ class Phase1StudySessionSnapshot:
     finalization: Phase1StudyEvidenceFinalization | None
 
 
+# One finished trial persists its whole raw batch (tens of thousands of F5,
+# Encoder, speed and read-cycle rows) while the live capture worker keeps
+# appending without backpressure. The queue must hold the batch so the
+# non-blocking capture appends are never starved into ArchiveQueueFull.
+ARCHIVE_QUEUE_CAPACITY = 32768
+
+
 class Phase1StudyApplication:
     """Own one asynchronous study session and its append-only evidence archive.
 
@@ -91,7 +98,7 @@ class Phase1StudyApplication:
         current_feedback: Callable[[], EncoderSampleWindowSource | None],
         cleanup_confirmed: Callable[[], bool],
         cancel_active: Callable[[], None] | None = None,
-        queue_capacity: int = 512,
+        queue_capacity: int = ARCHIVE_QUEUE_CAPACITY,
         clock_anchor: ClockAnchor | None = None,
         expected_encoder_source: Mapping[int, str] | None = None,
     ) -> None:

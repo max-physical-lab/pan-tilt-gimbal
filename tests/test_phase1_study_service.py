@@ -736,3 +736,12 @@ def test_manual_power_off_cancels_real_study_application_without_gate_deadlock(
     assert fallback["power_off_pre_cut_can_results"][0]["stop_readback_rpm"] == 0
     assert fallback["phase1_trial_cleanup_evidence"] == "recorded_separately_on_trial_event"
     assert fallback["drive_enable_readback"] == "unknown"
+
+
+def test_study_archive_queue_holds_a_whole_raw_trial_batch() -> None:
+    import inspect
+
+    from gimbalctl.phase1_study_application import ARCHIVE_QUEUE_CAPACITY, Phase1StudyApplication
+
+    default = inspect.signature(Phase1StudyApplication).parameters["queue_capacity"].default
+    assert default == ARCHIVE_QUEUE_CAPACITY >= 16384
