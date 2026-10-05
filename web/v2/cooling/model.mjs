@@ -1,0 +1,56 @@
+import {createApi, latestWins} from '../core/api.mjs';
+import {openStream} from '../core/stream.mjs';
+import {createRing, createStore} from '../core/store.mjs';
+
+export const SAMPLE_CAPACITY = 3000; // five minutes of the 10 Hz stream
+
+/** Everything a cooling page knows: latest view, link state, sample history, and its commands. */
+export function createCoolingModel(kind, {base = '', api = createApi(base)} = {}) {
+  const path = action => `/api/cooling/${kind}/${action}`;
+  const view = createStore(null);
+  const link = createStore('connecting');
+  const error = createStore(null);
+  const samples = createRing(SAMPLE_CAPACITY);
+  let group = 0;
+  let stream;
+
+  function ingest(frame) {
+    if (frame.status !== 'ok') return error.set(frame.message || '後端回報錯誤');
+    const cooling = frame.cooling;
+    error.set(null);
+    view.set(cooling);
+    samples.push({
+      t: performance.now() / 1000,
+      group,
+      duty: cooling.duty_percent,
+      temp: cooling.temperature_c,
+      fg: Object.fromEntries(cooling.fans.map(fan => [fan.id, fan.fg_hz])),
+    });
+    return undefined;
+  }
+
+  const send = async (action, body) => {
+    try {
+      view.set((await api.post(path(action), body)).cooling);
+      error.set(null);
+    } catch (failure) {
+      error.set(failure.message);
+    }
+  };
+  const sendDuty = latestWins(
+    value => api.post(path('duty'), {duty_percent: value}).then(result => view.set(result.cooling)),
+    failure => error.set(failure.message),
+  );
+
+  return {
+    kind, view, link, error, samples,
+    start() { stream = openStream(base + path('stream'), {onMessage: ingest, onState: link.set}); },
+    stop() { stream?.close(); },
+    setMode: mode => send('mode', {mode}),
+    setDuty: sendDuty,
+    setFrequency: hz => send('frequency', {hz}),
+    saveSettings: settings => send('settings', settings),
+    newGroup() { group += 1; },
+    clear() { samples.clear(); group = 0; },
+  };
+}

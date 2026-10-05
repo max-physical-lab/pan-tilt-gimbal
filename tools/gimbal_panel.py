@@ -29,6 +29,7 @@ ROOT = Path(__file__).absolute().parents[1]
 SOURCE_ROOT = ROOT / "src"
 sys.path.insert(0, str(SOURCE_ROOT))
 from gimbalctl.panel_imu_stream import resolve_imu_stream_url  # noqa: E402
+from gimbalctl.panel_v2 import load_v2_assets  # noqa: E402
 from gimbalctl.release_identity import runtime_release_identity  # noqa: E402
 
 HTML_PATH = ROOT / "web" / "gimbal_panel.html"
@@ -47,8 +48,10 @@ TELEMETRY_HISTORY_PATH = ROOT / "web" / "gimbal_telemetry_history.mjs"
 TELEMETRY_HISTORY = TELEMETRY_HISTORY_PATH.read_bytes()
 DISPLAY_MIRROR_PATH = ROOT / "web" / "gimbal_display_mirror.mjs"
 DISPLAY_MIRROR = DISPLAY_MIRROR_PATH.read_bytes()
+V2_ASSETS = load_v2_assets()
 RELEASE_IDENTITY_PATH = SOURCE_ROOT / "gimbalctl" / "release_identity.py"
 IMU_STREAM_PATH = SOURCE_ROOT / "gimbalctl" / "panel_imu_stream.py"
+PANEL_V2_PATH = SOURCE_ROOT / "gimbalctl" / "panel_v2.py"
 PACKAGE_INIT_PATH = SOURCE_ROOT / "gimbalctl" / "__init__.py"
 DISPLAY_STATUS_PATH = Path("/run/pan-tilt-gimbal-tft-display/status.json")
 DISPLAY_FRAME_PATH = Path("/run/pan-tilt-gimbal-tft-display/frame.png")
@@ -244,7 +247,7 @@ def _invalidate_camera_status_cache() -> None:
 
 
 def _runtime_identity(component: str) -> dict[str, object]:
-    artifacts = [RELEASE_IDENTITY_PATH, PACKAGE_INIT_PATH, IMU_STREAM_PATH]
+    artifacts = [RELEASE_IDENTITY_PATH, PACKAGE_INIT_PATH, IMU_STREAM_PATH, PANEL_V2_PATH]
     if component == "tailnet-panel":
         artifacts.append(TAILNET_DEPLOYMENT_HELPER_PATH)
     return runtime_release_identity(
@@ -260,6 +263,7 @@ def _runtime_identity(component: str) -> dict[str, object]:
             API_CLIENT_PATH: API_CLIENT,
             TELEMETRY_HISTORY_PATH: TELEMETRY_HISTORY,
             DISPLAY_MIRROR_PATH: DISPLAY_MIRROR,
+            **{asset.path: asset.body for asset in V2_ASSETS.values()},
         },
     )
 
@@ -528,6 +532,9 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/gimbal_display_mirror.mjs":
             self._bytes(HTTPStatus.OK, "text/javascript; charset=utf-8", DISPLAY_MIRROR)
             return
+        if path in V2_ASSETS:
+            self._bytes(HTTPStatus.OK, V2_ASSETS[path].content_type, V2_ASSETS[path].body)
+            return
         if path == "/api/display/frame":
             self._display_frame()
             return
@@ -550,7 +557,10 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/imu/stream":
             self._proxy_event_stream(self.server.imu_stream_url)  # type: ignore[attr-defined]
             return
-        if path.startswith(("/api/fan/", "/api/nidec-fan/")):
+        if path.startswith("/api/cooling/") and path.endswith("/stream"):
+            self._proxy_event_stream(self.server.fan_url + path, "冷卻即時串流暫時無法連線")  # type: ignore[attr-defined]
+            return
+        if path.startswith(("/api/fan/", "/api/nidec-fan/", "/api/cooling/")):
             self._proxy("GET", self.server.fan_url)  # type: ignore[attr-defined]
             return
         if path.startswith("/api/"):
@@ -573,7 +583,7 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.close_connection = True
             return
-        if path.startswith(("/api/fan/", "/api/nidec-fan/")):
+        if path.startswith(("/api/fan/", "/api/nidec-fan/", "/api/cooling/")):
             self._proxy("POST", self.server.fan_url)  # type: ignore[attr-defined]
             return
         if path.startswith("/api/"):
@@ -744,7 +754,7 @@ class Handler(BaseHTTPRequestHandler):
                 )
             self._json(HTTPStatus.BAD_GATEWAY, payload)
 
-    def _proxy_event_stream(self, stream_url: str) -> None:
+    def _proxy_event_stream(self, stream_url: str, unavailable: str = "IMU 即時串流暫時無法連線") -> None:
         """Pipe SSE bytes immediately; buffering until EOF would freeze the UI."""
         endpoint = urlsplit(stream_url)
         query = _merge_stream_query(endpoint.query, urlsplit(self.path).query)
@@ -775,7 +785,7 @@ class Handler(BaseHTTPRequestHandler):
                 return
             self._json(
                 HTTPStatus.BAD_GATEWAY,
-                {"status": "error", "message": "IMU 即時串流暫時無法連線"},
+                {"status": "error", "message": unavailable},
             )
 
     def _display_frame(self) -> None:

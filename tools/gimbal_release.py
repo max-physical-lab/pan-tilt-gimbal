@@ -42,9 +42,10 @@ APPROVED_TAILNET_PANEL_DEPLOYER_SHA256 = "6702cbd1b2b50fbd312f69b7b1f1fbe2e3ecb8
 FAN_CONTROL_DEPLOYER = "deploy/deploy-gimbal-fan-api.sh"
 FAN_CONTROL_ENGINE = "tools/gimbal_fan_api_deploy.py"
 APPROVED_FAN_CONTROL_DEPLOYER_SHA256 = "8b15bd93d3a7f803400c7ea4385f3aedb5f51799a89ebb0a05fc244338261c72"
-APPROVED_FAN_CONTROL_ENGINE_SHA256 = "6741faf6f37a4ab8fd77056a26c6db1cfa92efbc004b0709671f9229b0a74a37"
+APPROVED_FAN_CONTROL_ENGINE_SHA256 = "49cbc25c08731aece4b1df7577de46b75099430bc6f956d7dd114e59ce248079"
 FAN_CONTROL_ARTIFACTS = (
     "src/gimbalctl/__init__.py",
+    "src/gimbalctl/cooling_api.py",
     "src/gimbalctl/fan.py",
     "src/gimbalctl/fan_pins.py",
     "src/gimbalctl/gpio.py",
@@ -355,7 +356,25 @@ TAILNET_PANEL_RUNTIME_ARTIFACTS = (
     "web/gimbal_control_api_client.mjs",
     "web/gimbal_telemetry_history.mjs",
     "web/gimbal_display_mirror.mjs",
+    "web/v2/cooling/control.mjs",
+    "web/v2/cooling/curve.mjs",
+    "web/v2/cooling/live.mjs",
+    "web/v2/cooling/model.mjs",
+    "web/v2/cooling/page.mjs",
+    "web/v2/cooling/readouts.mjs",
+    "web/v2/core/api.mjs",
+    "web/v2/core/store.mjs",
+    "web/v2/core/stream.mjs",
+    "web/v2/host-cooling.html",
+    "web/v2/motor-cooling.html",
+    "web/v2/shell.css",
+    "web/v2/shell.mjs",
+    "web/v2/ui/chart.mjs",
+    "web/v2/ui/controls.mjs",
+    "web/v2/ui/dom.mjs",
+    "web/v2/ui/format.mjs",
     "src/gimbalctl/panel_imu_stream.py",
+    "src/gimbalctl/panel_v2.py",
     "src/gimbalctl/release_identity.py",
     "src/gimbalctl/__init__.py",
     "tools/gimbal_tailnet_panel_deploy.py",
@@ -1074,6 +1093,7 @@ GIMBAL_API_PATHS = {
     "deploy/pan-tilt-gimbal-api.service.d/90-control-facade.conf",
 }
 FAN_PATHS = {
+    "src/gimbalctl/cooling_api.py",
     "src/gimbalctl/fan.py",
     "src/gimbalctl/fan_pins.py",
     "deploy/fan-pins.json",

@@ -15,11 +15,13 @@ from urllib.parse import urlparse
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
+from gimbalctl.cooling_api import COMMANDS, KINDS, apply_command, cooling_view  # noqa: E402
 from gimbalctl.fan import FanController, NidecFanController, PWM_PERIOD_NS  # noqa: E402
 from gimbalctl.gpio import GpioError  # noqa: E402
 from gimbalctl.release_identity import runtime_release_identity  # noqa: E402
 
 LISTENER_RETRY_SECONDS = 2.0
+STREAM_INTERVAL_SECONDS = 0.1
 RUNTIME_IDENTITY = runtime_release_identity(
     Path(__file__),
     component="fan-control",
@@ -41,6 +43,9 @@ class Handler(BaseHTTPRequestHandler):
         path = urlparse(self.path).path
         if path == "/api/fan/release":
             self._json(HTTPStatus.OK, {"status": "ok", "release": RUNTIME_IDENTITY})
+            return
+        if path.startswith("/api/cooling/"):
+            self._get_cooling(path)
             return
         if path == "/api/nidec-fan/status":
             controller = getattr(self.server, "nidec_controller", None)
@@ -66,6 +71,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         path = urlparse(self.path).path
+        if path.startswith("/api/cooling/"):
+            self._post_cooling(path)
+            return
         if path.startswith("/api/nidec-fan/"):
             self._post_nidec(path)
             return
@@ -87,6 +95,62 @@ class Handler(BaseHTTPRequestHandler):
                     raise TypeError("enabled must be a JSON boolean")
                 fan = self.server.controller.set_enabled(enabled)  # type: ignore[attr-defined]
             self._json(HTTPStatus.OK, {"status": "ok", "fan": fan})
+        except (UnicodeDecodeError, json.JSONDecodeError, TypeError, ValueError) as exc:
+            self._json(HTTPStatus.BAD_REQUEST, {"status": "error", "message": str(exc)})
+        except GpioError as exc:
+            self._json(HTTPStatus.SERVICE_UNAVAILABLE, {"status": "error", "message": str(exc)})
+
+    def _cooling(self, path: str) -> tuple[str, str, FanController] | None:
+        parts = path.split("/")  # ["", "api", "cooling", kind, action]
+        kind, action = (parts[3], parts[4]) if len(parts) == 5 else ("", "")
+        controller = getattr(self.server, "nidec_controller" if kind == "motor" else "controller", None)
+        if kind not in KINDS or controller is None or action not in {"status", "stream", *COMMANDS}:
+            self._json(HTTPStatus.NOT_FOUND, {"status": "error", "message": "not found"})
+            return None
+        return kind, action, controller
+
+    def _get_cooling(self, path: str) -> None:
+        found = self._cooling(path)
+        if found is None:
+            return
+        kind, action, controller = found
+        if action == "stream":
+            self._stream_cooling(kind, controller)
+            return
+        try:
+            self._json(HTTPStatus.OK, {"status": "ok", "cooling": cooling_view(kind, controller.status())})
+        except GpioError as exc:
+            self._json(HTTPStatus.SERVICE_UNAVAILABLE, {"status": "error", "message": str(exc)})
+
+    def _stream_cooling(self, kind: str, controller: FanController) -> None:
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Accel-Buffering", "no")
+        self.end_headers()
+        try:
+            while True:
+                try:
+                    payload = {"status": "ok", "cooling": cooling_view(kind, controller.status())}
+                except GpioError as exc:
+                    payload = {"status": "error", "message": str(exc)}
+                payload["server_time"] = time.time()
+                self.wfile.write(f"data: {json.dumps(payload, ensure_ascii=False)}\n\n".encode())
+                self.wfile.flush()
+                time.sleep(STREAM_INTERVAL_SECONDS)
+        except (BrokenPipeError, ConnectionResetError):
+            return
+
+    def _post_cooling(self, path: str) -> None:
+        found = self._cooling(path)
+        if found is None:
+            return
+        kind, action, controller = found
+        try:
+            fan = apply_command(kind, action, controller, self._read_object())
+            self._json(HTTPStatus.OK, {"status": "ok", "cooling": cooling_view(kind, fan)})
+        except LookupError:
+            self._json(HTTPStatus.NOT_FOUND, {"status": "error", "message": "not found"})
         except (UnicodeDecodeError, json.JSONDecodeError, TypeError, ValueError) as exc:
             self._json(HTTPStatus.BAD_REQUEST, {"status": "error", "message": str(exc)})
         except GpioError as exc:

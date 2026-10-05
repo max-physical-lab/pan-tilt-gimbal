@@ -498,16 +498,16 @@ def _use_gate_pwm_pins(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pins: di
     monkeypatch.setattr(deploy._PINS_MODULE, "NIDEC_SPEED_CONTROL", "gate_pwm")
 
 
-def test_shipped_wiring_needs_only_the_open_drain_pwm_overlay(tmp_path: Path) -> None:
+def test_shipped_wiring_routes_the_open_drain_pin_and_the_host_fan_gate(tmp_path: Path) -> None:
     config = tmp_path / "config.txt"
     config.write_text("dtparam=audio=on\n", encoding="utf-8")
 
     deploy._append_boot_config(config, w1_already_configured=False)
 
     text = config.read_text(encoding="utf-8")
-    assert deploy._hardware_pwm_overlay() is None
+    assert deploy._hardware_pwm_overlay() == ("pwm", {"pin": 18, "func": 2})
     assert "dtoverlay=gimbal-nidec-pwm,gpio=19" in text and "pwm-2chan" not in text
-    assert "dtoverlay=pwm," not in text
+    assert "dtoverlay=pwm,pin=18,func=2" in text
 
 
 def test_boot_config_routes_both_fan_pins_to_the_pwm_peripheral(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

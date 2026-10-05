@@ -54,6 +54,7 @@ COMMIT_RE = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
 
 ARTIFACT_PATHS = (
     "src/gimbalctl/__init__.py",
+    "src/gimbalctl/cooling_api.py",
     "src/gimbalctl/fan.py",
     "src/gimbalctl/fan_pins.py",
     "src/gimbalctl/gpio.py",

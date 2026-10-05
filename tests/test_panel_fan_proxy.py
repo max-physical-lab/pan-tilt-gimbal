@@ -16,6 +16,12 @@ from urllib.request import Request, urlopen
 
 from gimbal_panel import Handler as PanelHandler, _runtime_identity
 
+V2_PATHS = tuple(
+    f"web/v2/{path.relative_to(Path(__file__).parents[1] / 'web' / 'v2').as_posix()}"
+    for path in sorted((Path(__file__).parents[1] / "web" / "v2").rglob("*"))
+    if path.suffix in {".html", ".mjs", ".css"}
+)
+
 
 class UpstreamHandler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:
@@ -254,6 +260,8 @@ def test_tailnet_runtime_identity_covers_the_exact_deployed_source_set() -> None
         Path(__file__).parents[1] / "web" / "gimbal_telemetry_history.mjs",
         Path(__file__).parents[1] / "web" / "gimbal_display_mirror.mjs",
         Path(__file__).parents[1] / "src" / "gimbalctl" / "panel_imu_stream.py",
+        Path(__file__).parents[1] / "src" / "gimbalctl" / "panel_v2.py",
+        *(Path(__file__).parents[1] / relative for relative in V2_PATHS),
     }
     assert set(identity["artifacts"]) == {str(path.resolve()) for path in expected_paths}
 
@@ -274,6 +282,8 @@ def test_tailnet_service_starts_from_current_symlink_and_reports_verified_releas
         "web/gimbal_telemetry_history.mjs",
         "web/gimbal_display_mirror.mjs",
         "src/gimbalctl/panel_imu_stream.py",
+        "src/gimbalctl/panel_v2.py",
+        *V2_PATHS,
         "src/gimbalctl/release_identity.py",
         "src/gimbalctl/__init__.py",
         "tools/gimbal_tailnet_panel_deploy.py",

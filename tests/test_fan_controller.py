@@ -421,4 +421,4 @@ def test_pwm_status_rejects_an_external_period_or_polarity_change(tmp_path: Path
 
 
 def test_fan_control_code_uses_the_board_fan_gpio_and_never_references_motor_gpio() -> None:
-    assert FAN_GPIO == 26
+    assert FAN_GPIO == 18
