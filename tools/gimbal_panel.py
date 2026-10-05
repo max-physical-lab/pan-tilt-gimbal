@@ -27,6 +27,8 @@ from gimbalctl.release_identity import runtime_release_identity  # noqa: E402
 
 HTML_PATH = ROOT / "web" / "gimbal_panel.html"
 HTML = HTML_PATH.read_bytes()
+STYLESHEET_PATH = ROOT / "web" / "gimbal_panel.css"
+STYLESHEET = STYLESHEET_PATH.read_bytes()
 POSE_CONTROLS_PATH = ROOT / "web" / "gimbal_pose_controls.mjs"
 POSE_CONTROLS = POSE_CONTROLS_PATH.read_bytes()
 CONTROL_INTERLOCKS_PATH = ROOT / "web" / "gimbal_control_interlocks.mjs"
@@ -206,6 +208,7 @@ def _runtime_identity(component: str) -> dict[str, object]:
         artifact_paths=artifacts,
         loaded_artifacts={
             HTML_PATH: HTML,
+            STYLESHEET_PATH: STYLESHEET,
             POSE_CONTROLS_PATH: POSE_CONTROLS,
             CONTROL_INTERLOCKS_PATH: CONTROL_INTERLOCKS,
             STOP_REQUESTS_PATH: STOP_REQUESTS,
@@ -267,6 +270,9 @@ class Handler(BaseHTTPRequestHandler):
         path = urlsplit(self.path).path
         if path == "/" or path == "/index.html":
             self._bytes(HTTPStatus.OK, "text/html; charset=utf-8", HTML)
+            return
+        if path == "/gimbal_panel.css":
+            self._bytes(HTTPStatus.OK, "text/css; charset=utf-8", STYLESHEET)
             return
         if path == "/gimbal_pose_controls.mjs":
             self._bytes(HTTPStatus.OK, "text/javascript; charset=utf-8", POSE_CONTROLS)

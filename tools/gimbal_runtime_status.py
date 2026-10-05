@@ -31,6 +31,7 @@ COMPONENTS: dict[str, dict[str, Any]] = {
         "artifact_root": "/opt/pan-tilt-gimbal-panel/releases",
         "artifacts": (
             "tools/gimbal_panel.py", "web/gimbal_panel.html",
+            "web/gimbal_panel.css",
             "web/gimbal_pose_controls.mjs", "web/gimbal_control_interlocks.mjs",
             "web/gimbal_stop_requests.mjs",
             "src/gimbalctl/release_identity.py",

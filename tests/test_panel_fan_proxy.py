@@ -135,6 +135,7 @@ def test_panel_exposes_the_identity_loaded_by_its_current_process() -> None:
     assert identity["component"] == "local-panel"
     assert identity["process_id"] > 0
     assert identity["artifacts"][str((Path(__file__).parents[1] / "web" / "gimbal_panel.html").resolve())]
+    assert identity["artifacts"][str((Path(__file__).parents[1] / "web" / "gimbal_panel.css").resolve())]
     assert identity["artifacts"][str((Path(__file__).parents[1] / "web" / "gimbal_pose_controls.mjs").resolve())]
     assert identity["artifacts"][str((Path(__file__).parents[1] / "web" / "gimbal_control_interlocks.mjs").resolve())]
     assert identity["artifacts"][str((Path(__file__).parents[1] / "web" / "gimbal_stop_requests.mjs").resolve())]
@@ -148,6 +149,17 @@ def test_panel_serves_the_pose_control_module_as_a_pinned_runtime_asset() -> Non
 
     expected = (Path(__file__).parents[1] / "web" / "gimbal_pose_controls.mjs").read_bytes()
     assert content_type == "text/javascript"
+    assert body == expected
+
+
+def test_panel_serves_the_stylesheet_as_a_pinned_runtime_asset() -> None:
+    with running_server(PanelHandler) as panel:
+        with urlopen(f"http://127.0.0.1:{panel.server_port}/gimbal_panel.css", timeout=2) as response:
+            body = response.read()
+            content_type = response.headers.get_content_type()
+
+    expected = (Path(__file__).parents[1] / "web" / "gimbal_panel.css").read_bytes()
+    assert content_type == "text/css"
     assert body == expected
 
 
@@ -185,6 +197,7 @@ def test_tailnet_runtime_identity_covers_the_exact_deployed_source_set() -> None
         Path(__file__).parents[1] / "src" / "gimbalctl" / "release_identity.py",
         Path(__file__).parents[1] / "src" / "gimbalctl" / "__init__.py",
         Path(__file__).parents[1] / "web" / "gimbal_panel.html",
+        Path(__file__).parents[1] / "web" / "gimbal_panel.css",
         Path(__file__).parents[1] / "web" / "gimbal_pose_controls.mjs",
         Path(__file__).parents[1] / "web" / "gimbal_control_interlocks.mjs",
         Path(__file__).parents[1] / "web" / "gimbal_stop_requests.mjs",
@@ -200,6 +213,7 @@ def test_tailnet_service_starts_from_current_symlink_and_reports_verified_releas
     source_paths = (
         "tools/gimbal_panel.py",
         "web/gimbal_panel.html",
+        "web/gimbal_panel.css",
         "web/gimbal_pose_controls.mjs",
         "web/gimbal_control_interlocks.mjs",
         "web/gimbal_stop_requests.mjs",

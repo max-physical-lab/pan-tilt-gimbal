@@ -330,6 +330,7 @@ IMU_OBSERVER_PRESERVED_SERVICES = frozenset(
 TAILNET_PANEL_RUNTIME_ARTIFACTS = (
     "tools/gimbal_panel.py",
     "web/gimbal_panel.html",
+    "web/gimbal_panel.css",
     "web/gimbal_pose_controls.mjs",
     "web/gimbal_control_interlocks.mjs",
     "web/gimbal_stop_requests.mjs",

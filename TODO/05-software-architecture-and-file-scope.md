@@ -86,7 +86,7 @@ SERVO42D / Pi GPIO / sensors
 
 ### 03 — 操作面板程式模組化（UI/API 功能已完成；模組拆分進行中）
 
-- [DONE/03](DONE/03-panel-layout-and-control-modes.md) 已完成面板功能改版及所需 API 的部署與 runtime readback；這項完成紀錄不代表內部程式拆分已完成。面板已有三個實際 ES module：`web/gimbal_pose_controls.mjs`、`web/gimbal_control_interlocks.mjs`、`web/gimbal_stop_requests.mjs`；`web/gimbal_panel.html` 仍是 3,199 行的大型 entrypoint。後續要把其餘頁面 shell/layout、styles、API client、mode coordinator、速度控制、影像、研究狀態和 diagnostics 邊界逐步整理，並定義穩定的 state/event/DOM ownership contract，不讓模組互相修改全域 DOM 狀態。
+- [DONE/03](DONE/03-panel-layout-and-control-modes.md) 已完成面板功能改版及所需 API 的部署與 runtime readback；這項完成紀錄不代表內部程式拆分已完成。面板已有三個實際 ES module：`web/gimbal_pose_controls.mjs`、`web/gimbal_control_interlocks.mjs`、`web/gimbal_stop_requests.mjs`；presentation CSS 已抽至 `web/gimbal_panel.css`，panel server 將其作為獨立、雜湊納管的 runtime asset 提供。`web/gimbal_panel.html` 仍是大型 entrypoint；後續要把頁面 shell/layout、API client、mode coordinator、速度控制、影像、研究狀態和 diagnostics 邊界逐步整理，並定義穩定的 state/event/DOM ownership contract，不讓模組互相修改全域 DOM 狀態。
 - `tools/gimbal_panel.py` 限於靜態服務／routing；`tools/gimbal_tailnet_panel_deploy.py` 的 artifact allowlist、資產雜湊與 rollback 驗證同步涵蓋新資產。
 - 面板呼叫公開 use case；不在 HTML/JS 放研究 workflow 或控制安全判定。
 
@@ -106,6 +106,8 @@ SERVO42D / Pi GPIO / sensors
 2026-10-03：依目前 source 與 release policy 區分 legacy monolith 可發布的唯一 CAN owner，和已有部分 source contract、但尚不支援部署的 split core/facade/RPC；另明確記錄 Phase 2/3 尚無 production stream consumer/F5 sink，且單軸 `MotionIntent` 不是 position-stream interface。
 
 2026-10-03：新增 `motion_snapshot.py`，為既有普通 motion status dict 加上 V1 `TypedDict` 契約；runtime 原地建構、JSON 欄位和值不變，變更僅通過離線測試，尚未部署或實機驗證。
+
+2026-10-05：面板 CSS 從 `gimbal_panel.html` 抽至獨立 `gimbal_panel.css`，並加入面板服務、artifact allowlist、部署清單及 runtime-status 清單；此節點通過程式／部署驗收後只發布 `tailnet-panel`，不重啟 CAN owner。此拆分只建立 presentation 邊界，不代表面板其餘 client state/DOM 職責已整理完成。
 
 ## Historical source snapshot (`f36526f`, 2026-10-04)
 

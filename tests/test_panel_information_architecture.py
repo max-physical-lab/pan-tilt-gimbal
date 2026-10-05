@@ -13,6 +13,13 @@ def _operator_shell(html: str) -> str:
     return html.split('<main id="diagnostics-page"', 1)[0]
 
 
+def test_panel_loads_presentation_from_a_separate_stylesheet() -> None:
+    html = _panel()
+
+    assert '<link rel="stylesheet" href="/gimbal_panel.css">' in html
+    assert "<style>" not in html
+
+
 def test_operator_shell_answers_the_core_questions_without_backend_jargon() -> None:
     html = _panel()
     shell = _operator_shell(html)
@@ -53,6 +60,7 @@ def test_operator_shell_answers_the_core_questions_without_backend_jargon() -> N
 
 def test_sticky_status_bar_reports_mode_and_both_axis_states() -> None:
     html = _panel()
+    css = (PANEL.parent / "gimbal_panel.css").read_text(encoding="utf-8")
     shell = _operator_shell(html)
 
     assert re.search(
@@ -60,11 +68,11 @@ def test_sticky_status_bar_reports_mode_and_both_axis_states() -> None:
         shell,
     ), "status and power rows must share one sticky stack so wrapping cannot make them overlap"
     assert 'id="control-status-bar"' in shell
-    assert ".operator-status-stack { position: sticky; top: 0;" in html
-    assert ".power-panel { position: static;" in html
-    assert ".control-status-bar { display: flex;" in html
-    assert ".camera-panel { margin: 0; }" in html
-    assert ".camera-panel { position: sticky;" not in html
+    assert ".operator-status-stack { position: sticky; top: 0;" in css
+    assert ".power-panel { position: static;" in css
+    assert ".control-status-bar { display: flex;" in css
+    assert ".camera-panel { margin: 0; }" in css
+    assert ".camera-panel { position: sticky;" not in css
     assert 'id="log" class="operator-message" role="status" aria-live="polite" hidden' in html
     assert "log.hidden = false;" in html
     assert "outcomeMessage = error.message || '操作失敗';" in html
