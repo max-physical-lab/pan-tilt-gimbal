@@ -86,7 +86,7 @@ SERVO42D / Pi GPIO / sensors
 
 ### 03 — 操作面板程式模組化（UI/API 功能已完成；模組拆分進行中）
 
-- [DONE/03](DONE/03-panel-layout-and-control-modes.md) 已完成面板功能改版及所需 API 的部署與 runtime readback；這項完成紀錄不代表內部程式拆分已完成。面板已有三個實際 ES module：`web/gimbal_pose_controls.mjs`、`web/gimbal_control_interlocks.mjs`、`web/gimbal_stop_requests.mjs`；presentation CSS 已抽至 `web/gimbal_panel.css`，panel server 將其作為獨立、雜湊納管的 runtime asset 提供。`web/gimbal_panel.html` 仍是大型 entrypoint；後續要把頁面 shell/layout、API client、mode coordinator、速度控制、影像、研究狀態和 diagnostics 邊界逐步整理，並定義穩定的 state/event/DOM ownership contract，不讓模組互相修改全域 DOM 狀態。
+- [DONE/03](DONE/03-panel-layout-and-control-modes.md) 已完成面板功能改版及所需 API 的部署與 runtime readback；這項完成紀錄不代表內部程式拆分已完成。面板已抽出姿態控制、控制互鎖、停止請求、presentation CSS、HTTP API client，以及 `web/gimbal_telemetry_history.mjs` 瀏覽器資料／歷史模組；telemetry-store 節點以 source `78395e3` 整合，並透過 release receipt `dcfd063d231a9b7718079eb86330be0c50627489f74ea02af2eac74491baaafb` 僅發布及驗證 `tailnet-panel`。`web/gimbal_panel.html` 仍是大型 entrypoint；後續要把頁面 shell/layout、mode coordinator、速度控制、影像、研究狀態和 diagnostics 邊界逐步整理，並定義穩定的 state/event/DOM ownership contract，不讓模組互相修改全域 DOM 狀態。
 - `tools/gimbal_panel.py` 限於靜態服務／routing；`tools/gimbal_tailnet_panel_deploy.py` 的 artifact allowlist、資產雜湊與 rollback 驗證同步涵蓋新資產。
 - 面板呼叫公開 use case；不在 HTML/JS 放研究 workflow 或控制安全判定。
 
@@ -111,7 +111,7 @@ SERVO42D / Pi GPIO / sensors
 
 2026-10-05：瀏覽器 HTTP transport 與控制 owner/idempotency policy 抽至 `web/gimbal_control_api_client.mjs`。該模組持有一般 JSON API request timeout/error mapping、舊版 API 相容判斷、owner-clock 對時、控制 mutation idempotency/retry、camera facade 獨立 key，以及頁面隱藏時的 keepalive 雙軸緊急速度停止；HTML 保留 DOM/event 與速度控制狀態，並明確委派緊急停止事件。新模組加入面板服務快取、artifact allowlist、部署與 runtime-status closure，並測試 owner 尚未確認時 mutation 不發送、unknown outcome 沿用 key、camera key 不依賴 CAN owner，以及 emergency-stop key 生命週期。這只抽 transport/security identity，尚未拆除其餘大型頁面 state/render/event 協調。
 
-2026-10-05：系統健康與 IMU stream data/persistence 從 HTML 抽至 `web/gimbal_telemetry_history.mjs`。模組只負責樣本正規化、localStorage migration/retention、既有 IndexedDB v1 chunk persistence/query/downsampling、歷史/live merge 與 receive-rate/drop-gap 計算，不持有 DOM、SVG 或控制狀態；HTML 保留曲線渲染和視窗互動。新增模組加入面板 server、release allowlist、runtime status、雜湊 artifact closure 與 serving contract；runtime-status inventory 改動也更新受保護遠端 helper 的 SHA pin。測試鎖定 legacy key/schema、stale health gap、raw IMU、sequence/drop semantics、rate window、merge 和 IndexedDB 不可用時的降級。這是 source/test 節點；部署與 Lyra runtime readback 由整合者驗收。
+2026-10-05：系統健康與 IMU stream data/persistence 從 HTML 抽至 `web/gimbal_telemetry_history.mjs`。模組只負責樣本正規化、localStorage migration/retention、既有 IndexedDB v1 chunk persistence/query/downsampling、歷史/live merge 與 receive-rate/drop-gap 計算，不持有 DOM、SVG 或控制狀態；HTML 保留曲線渲染和視窗互動。新增模組加入面板 server、release allowlist、runtime status、雜湊 artifact closure 與 serving contract；runtime-status inventory 改動也更新受保護遠端 helper 的 SHA pin。測試鎖定 legacy key/schema、stale health gap、raw IMU、sequence/drop semantics、rate window、merge 和 IndexedDB v1 upgrade、同秒 chunk ordering、prune/query/downsample 等保留語義。source `78395e3` 已整合；release receipt `dcfd063d231a9b7718079eb86330be0c50627489f74ea02af2eac74491baaafb` 記錄僅發布並驗證 `tailnet-panel`。這只驗收面板軟體部署，不代表運動或硬體性能驗收。面板其餘 state/render/event 協調仍待整理。
 
 ## Historical source snapshot (`f36526f`, 2026-10-04)
 
