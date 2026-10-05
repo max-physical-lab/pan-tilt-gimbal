@@ -34,6 +34,22 @@ def test_panel_delegates_http_transport_and_retry_identity_to_api_client() -> No
     assert "Idempotency-Key" in client
 
 
+def test_panel_delegates_telemetry_state_and_persistence_to_data_module() -> None:
+    html = _panel()
+
+    assert "import {TelemetryHistoryStore} from '/gimbal_telemetry_history.mjs';" in html
+    assert "const telemetryHistoryStore = new TelemetryHistoryStore();" in html
+    assert "telemetryHistoryStore.appendSystemSample(health)" in html
+    assert "telemetryHistoryStore.ingestImu(payload)" in html
+    assert "function renderTelemetryPanel(panel, samples, referenceTime)" in html
+    assert "function renderTelemetryHistory()" in html
+    assert "indexedDB.open(" not in html
+    assert "localStorage.setItem('pan-tilt-gimbal.telemetry-history.v1'" not in html
+    module = (PANEL.parent / "gimbal_telemetry_history.mjs").read_text(encoding="utf-8")
+    assert "document." not in module
+    assert "indexedDB.open(IMU_HISTORY_DATABASE, IMU_HISTORY_DATABASE_VERSION)" in module
+
+
 def test_operator_shell_answers_the_core_questions_without_backend_jargon() -> None:
     html = _panel()
     shell = _operator_shell(html)

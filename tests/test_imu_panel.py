@@ -19,7 +19,7 @@ def test_panel_shows_live_imu_metrics_in_collapsed_diagnostics() -> None:
     assert "XYZ 是感測器本體座標" in diagnostics
     assert "renderImu(data.gimbal.imu || null)" in HTML
     assert "new EventSource(IMU_STREAM_URL)" in HTML
-    assert "addImuSampleToHistory(payload)" in HTML
+    assert "telemetryHistoryStore.ingestImu(payload)" in HTML
     assert "setInterval(updateImuStreamReadout, IMU_READOUT_REFRESH_INTERVAL_MS);" in HTML
     assert "metrics.gyro_mean_dps" not in HTML
     assert "metrics.accel_mean_g" not in HTML

@@ -21,6 +21,7 @@ def test_tailnet_panel_status_inventory_matches_release_artifacts() -> None:
     assert "web/gimbal_panel.css" in runtime_status.COMPONENTS["tailnet-panel"]["artifacts"]
     assert "web/gimbal_stop_requests.mjs" in runtime_status.COMPONENTS["tailnet-panel"]["artifacts"]
     assert "web/gimbal_control_api_client.mjs" in runtime_status.COMPONENTS["tailnet-panel"]["artifacts"]
+    assert "web/gimbal_telemetry_history.mjs" in runtime_status.COMPONENTS["tailnet-panel"]["artifacts"]
 
 
 def test_control_runtime_status_inventory_matches_release_artifacts() -> None:

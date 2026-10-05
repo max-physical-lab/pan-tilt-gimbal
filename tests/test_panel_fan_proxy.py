@@ -199,6 +199,17 @@ def test_panel_serves_control_api_client_as_a_pinned_runtime_asset() -> None:
     assert body == expected
 
 
+def test_panel_serves_telemetry_history_as_a_pinned_runtime_asset() -> None:
+    with running_server(PanelHandler) as panel:
+        with urlopen(f"http://127.0.0.1:{panel.server_port}/gimbal_telemetry_history.mjs", timeout=2) as response:
+            body = response.read()
+            content_type = response.headers.get_content_type()
+
+    expected = (Path(__file__).parents[1] / "web" / "gimbal_telemetry_history.mjs").read_bytes()
+    assert content_type == "text/javascript"
+    assert body == expected
+
+
 def test_tailnet_runtime_identity_covers_the_exact_deployed_source_set() -> None:
     identity = _runtime_identity("tailnet-panel")
 
@@ -214,6 +225,7 @@ def test_tailnet_runtime_identity_covers_the_exact_deployed_source_set() -> None
         Path(__file__).parents[1] / "web" / "gimbal_control_interlocks.mjs",
         Path(__file__).parents[1] / "web" / "gimbal_stop_requests.mjs",
         Path(__file__).parents[1] / "web" / "gimbal_control_api_client.mjs",
+        Path(__file__).parents[1] / "web" / "gimbal_telemetry_history.mjs",
     }
     assert set(identity["artifacts"]) == {str(path.resolve()) for path in expected_paths}
 
@@ -231,6 +243,7 @@ def test_tailnet_service_starts_from_current_symlink_and_reports_verified_releas
         "web/gimbal_control_interlocks.mjs",
         "web/gimbal_stop_requests.mjs",
         "web/gimbal_control_api_client.mjs",
+        "web/gimbal_telemetry_history.mjs",
         "src/gimbalctl/release_identity.py",
         "src/gimbalctl/__init__.py",
         "tools/gimbal_tailnet_panel_deploy.py",
