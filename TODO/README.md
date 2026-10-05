@@ -81,3 +81,7 @@ Phase 0 的角速度模式要保留為獨立模式。Phase 1 的姿態模式是�
 - 保留原始量測，摘要由原始時間序列重算。命令目標、驅動器 RPM、Encoder 位置及 Encoder 推導角速度是不同資料欄位。
 - 本輪聚焦高速、平順到位和可重現性；不以聲音、IMU 或震動分析作為 Phase 1 通過條件。相機只提供即時預覽，不錄影。
 - 研究中每組到位後應確認靜止並解除保持力矩；下一組開始前重新讀取位置參考和控制狀態。
+
+## 最新軟體節點（2026-10-05）
+
+main commit `e8521ca` 已把舊 speed-ladder archive 的安全讀取責任抽成 `MotionSpeedLadderArchiveReader`，通過獨立 review、1,614 項全套測試、Ruff 和 diff check，並部署到 Lyra control runtime。release `da8161a94845306f79935bc13a3cdbe65266e0f7a86bb0acab05509b62d10cdd` verifier 通過；2026-10-05T02:48:21Z fresh status 回報 API source/process 對齊、96/96 artifact 相符、API 與 panel healthy/active。GPIO17 LOW、兩軸離線、實驗 idle，沒有 CAN／馬達命令或運動。這只完成 archive reader 的軟體部署節點，舊 runner、執行 API 和 archive HTTP 路徑仍在；五份進行中的計畫都仍未完成。
