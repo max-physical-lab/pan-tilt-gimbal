@@ -25,6 +25,7 @@ from tools import phase1_study_service
 sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
 from gimbal_control_api import ApiState
 from motor_power_service import MotorPowerService, MotorPowerServicePorts
+from speed_lease_registry import SpeedLeaseRegistry
 
 
 def _path() -> Phase1StudyPath:
@@ -645,8 +646,8 @@ def test_manual_power_off_cancels_real_study_application_without_gate_deadlock(
             set_power_off_in_progress=lambda value: setattr(api, "_power_off_in_progress", value),
             phase1_study_service=lambda: api.phase1_study_service,
             prepare_runtime_power_off=lambda: None,
-            clear_speed_leases=lambda **_kwargs: None,
-            claim_speed=lambda _axis: None,
+            speed_lease_registry=SpeedLeaseRegistry((1, 2), lease_seconds=1.5),
+            clear_motion_sample_window=lambda: None,
             best_effort_power_cut_can_cleanup=lambda: (
                 [
                     {"node_id": 1, "stop_command": "one_way_f6", "stop_readback_rpm": 0,
