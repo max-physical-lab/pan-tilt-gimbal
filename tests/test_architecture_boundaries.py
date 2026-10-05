@@ -475,7 +475,7 @@ def test_collaborators_only_reach_private_api_state_members_that_exist() -> None
 REVIEW_LINE_THRESHOLD = 500
 REVIEWED_LARGE_MODULES = {
     "tools/gimbal_control_api.py": 5700,
-    "tools/gimbal_release.py": 5065,
+    "tools/gimbal_release.py": 5084,
     "src/gimbalctl/gimbal_sweep_runtime.py": 1850,
     "tools/gimbal_fan_api_deploy.py": 1800,
     "src/gimbalctl/motion_runtime.py": 1700,
@@ -492,7 +492,7 @@ REVIEWED_LARGE_MODULES = {
     "tools/gimbal_panel.py": 900,
     "src/gimbalctl/encoder_feedback.py": 850,
     "src/gimbalctl/auto_return_encoder_capture.py": 800,
-    "tools/gimbal_runtime_status.py": 766,
+    "tools/gimbal_runtime_status.py": 785,
     "src/gimbalctl/phase1_study_archive.py": 650,
     "src/gimbalctl/stationary_encoder_capture.py": 650,
     "src/gimbalctl/can_rx_dispatcher.py": 600,

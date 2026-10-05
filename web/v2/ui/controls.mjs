@@ -11,6 +11,9 @@ export function segmented(options, onSelect) {
     set(value) {
       for (const [key, button] of buttons) button.classList.toggle('on', key === value);
     },
+    setDisabled(disabled) {
+      for (const button of buttons.values()) button.disabled = disabled;
+    },
   };
 }
 

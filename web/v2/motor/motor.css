@@ -1,0 +1,31 @@
+.card-grid { display: grid; gap: 14px; margin-top: 14px; }
+@media (min-width: 720px) { .card-grid { grid-template-columns: 1fr 1fr; } }
+.row.spread { justify-content: space-between; align-items: center; }
+h3 { margin: 0; font-size: 16px; }
+.pill[data-state='bad'] { color: #fff; background: #b91c1c; }
+.pill[data-state='idle'] { color: var(--mut); }
+button.stop { background: #b91c1c; color: #fff; border-color: #b91c1c; }
+button.primary { background: var(--acc); color: #fff; border-color: var(--acc); }
+button[aria-pressed='true'] { outline: 2px solid var(--acc); }
+button:disabled, input:disabled, select:disabled { opacity: .45; cursor: not-allowed; }
+select { font: inherit; padding: 8px; border: 1px solid var(--grid); border-radius: 8px; background: var(--bg); color: var(--fg); width: 100%; }
+progress { width: 100%; height: 8px; accent-color: var(--acc); }
+.notice[data-tone='error'] { background: #fee2e2; color: #b91c1c; }
+.notice[data-tone='info'] { background: var(--card); color: var(--fg); }
+.camera-view { position: relative; aspect-ratio: 16 / 9; background: #000; border-radius: 10px; overflow: hidden; }
+.camera-frame { width: 100%; height: 100%; border: 0; display: block; }
+.camera-off { position: absolute; inset: 0; display: grid; place-items: center; color: #888; }
+.stack { display: grid; gap: 6px; }
+.reasons { margin: 0; padding-left: 18px; color: var(--warn); }
+.reasons:empty { display: none; }
+.jitter { position: relative; height: 8px; margin: 8px 0 4px; border-radius: 4px; background: var(--grid); }
+.jitter.off { opacity: .4; }
+.jitter .span { position: absolute; top: 0; bottom: 0; background: var(--acc); border-radius: 4px; opacity: .55; }
+.jitter .mean { position: absolute; top: -3px; bottom: -3px; width: 2px; background: var(--fg); }
+.raw { margin: 6px 0 0; font: 12px ui-monospace, monospace; color: var(--mut); white-space: pre-wrap; }
+details > summary { cursor: pointer; }
+.card .v { font-size: 22px; }
+.card .tile { background: transparent; padding: 4px 6px; }
+.card .tiles { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.tile .l { white-space: pre-line; }
+.tiles.three { grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); }

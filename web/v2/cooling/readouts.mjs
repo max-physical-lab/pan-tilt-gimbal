@@ -1,4 +1,4 @@
-import {h} from '../ui/dom.mjs';
+import {tile} from '../ui/tile.mjs';
 import {celsius, hertz, MODE_LABEL, percent, rpm} from '../ui/format.mjs';
 
 const FAILSAFE_TEXT = {
@@ -6,15 +6,6 @@ const FAILSAFE_TEXT = {
   cpu_temperature_unavailable: '主機溫度不可用，已全速保護',
   temperature_unavailable: '溫度不可用，已全速保護',
 };
-
-function tile(label) {
-  const value = h('div', {class: 'v'}, '—');
-  const sub = h('div', {class: 'l'});
-  return {
-    el: h('div', {class: 'tile'}, h('div', {class: 'l'}, label), value, sub),
-    set(text, note = '') { value.textContent = text; sub.textContent = note; },
-  };
-}
 
 /** Temperature, applied PWM, mode, and one FG tile per fan the backend reports. */
 export function mountReadouts(root, model) {
