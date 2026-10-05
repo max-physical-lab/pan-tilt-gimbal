@@ -158,6 +158,9 @@ ALL_UNITS = (API_UNIT, PANEL_UNIT, CONTROL_UNIT, *OLD_API_UNITS, *OTHER_UNITS)
 CAN_LINK = Path("/dev/serial/by-id/usb-Openlight_Labs_CANable2_b158aa7_github.com_normaldotcom_canable2.git_2064337C3630-if00")
 CAN_DEVICE = str(CAN_LINK.resolve())
 ARTIFACTS = __CONTROL_RUNTIME_ARTIFACTS__
+# Retired runner sources are dropped from the copied release; they are not part
+# of the transferred closure and no longer imported by the API.
+RETIRED_ARTIFACTS = __CONTROL_RUNTIME_RETIRED_ARTIFACTS__
 RECOVERY_OMITTED_ARTIFACT = "src/gimbalctl/phase1_study_tref_search.py"
 RECOVERY_ARTIFACTS = tuple(path for path in ARTIFACTS if path != RECOVERY_OMITTED_ARTIFACT)
 DROPIN_MARKER = b"# Managed by the manifest-bound gimbal control-runtime release adapter.\n"
@@ -1186,6 +1189,8 @@ def apply(rid, commit, hashes, data):
         if not holders_known or holders: raise RuntimeError("CANable is still open or unreadable after the legacy owner stopped: " + ",".join(sorted(holders)))
         shutil.copytree(original_link, new_dir, symlinks=True)
         remove_python_bytecode(new_dir)
+        for retired in RETIRED_ARTIFACTS:
+            (new_dir / retired).unlink(missing_ok=True)
         for path, content in candidate_files.items():
             write_staged_artifact(new_dir, path, content)
         for path, digest in hashes.items():
@@ -1329,12 +1334,19 @@ except Exception as error:
     raise SystemExit(2)
 '''
 
+RETIRED_ARTIFACT_PATHS = (
+    "src/gimbalctl/motion_speed_ladder_runtime.py",
+    "src/gimbalctl/motion_duration_study_runtime.py",
+)
+_RETIRED_TUPLE_SOURCE = "(\n" + "".join(
+    f"    {json.dumps(path)},\n" for path in RETIRED_ARTIFACT_PATHS
+) + ")"
 _ARTIFACT_TUPLE_SOURCE = "(\n" + "".join(
     f"    {json.dumps(path)},\n" for path in ARTIFACT_PATHS
 ) + ")"
 REMOTE_SOURCE = _REMOTE_SOURCE_TEMPLATE.replace(
     "__CONTROL_RUNTIME_ARTIFACTS__", _ARTIFACT_TUPLE_SOURCE, 1
-)
+).replace("__CONTROL_RUNTIME_RETIRED_ARTIFACTS__", _RETIRED_TUPLE_SOURCE, 1)
 
 
 

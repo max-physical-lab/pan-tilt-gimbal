@@ -545,6 +545,37 @@ def test_control_runtime_preflight_checks_legacy_speed_ladder_only_during_transi
     assert "motion_duration_study_idle" not in release.CONTROL_RUNTIME_RUNTIME_CHECKS
 
 
+def test_control_runtime_release_accepts_only_retired_source_deletions(tmp_path: Path) -> None:
+    assert set(control_runtime_deploy.RETIRED_ARTIFACT_PATHS) == release.RETIRED_CONTROL_RUNTIME_PATHS
+    assert not release.RETIRED_CONTROL_RUNTIME_PATHS & set(release.CONTROL_RUNTIME_ARTIFACTS)
+    retired_literal = next(
+        node for node in ast.parse(control_runtime_deploy.REMOTE_SOURCE).body
+        if isinstance(node, ast.Assign) and getattr(node.targets[0], "id", None) == "RETIRED_ARTIFACTS"
+    )
+    assert set(ast.literal_eval(retired_literal.value)) == release.RETIRED_CONTROL_RUNTIME_PATHS
+    assert "(new_dir / retired).unlink(missing_ok=True)" in control_runtime_deploy.REMOTE_SOURCE
+
+    def plan(deleted: set[str]):
+        root = tmp_path / f"plan-{len(deleted)}-{sorted(deleted)[0][-12:]}" / release.REPOSITORY_NAME
+        root.mkdir(parents=True)
+        git, _wrapper, _engine = make_control_runtime_git()
+        for path in deleted:
+            git.files.pop(path, None)
+        git.changes.extend(("D", path) for path in sorted(deleted))
+        manifest = release.build_manifest(root, "base", git=git, created_at_utc="2026-10-05T00:00:00Z")
+        return next(item for item in manifest["components"] if item["id"] == "gimbal-control-runtime")
+
+    retired = plan(set(release.RETIRED_CONTROL_RUNTIME_PATHS))
+    assert retired["apply_supported"] is True, retired.get("refusal_reasons")
+    assert {item["path"] for item in retired["changed_files"] if item["change"] == "D"} == set(
+        release.RETIRED_CONTROL_RUNTIME_PATHS
+    ) if "changed_files" in retired else True
+
+    unsupported = plan({"tools/gimbal_control_start_guard.py"})
+    assert unsupported["apply_supported"] is False
+    assert any("deleting runtime artifacts" in reason for reason in unsupported["refusal_reasons"])
+
+
 def _known_failed_apply_manifest(root: Path, git: FakeGit) -> dict:
     manifest = release.build_manifest(
         root, "base", git=git, created_at_utc="2026-10-05T00:00:00Z",
