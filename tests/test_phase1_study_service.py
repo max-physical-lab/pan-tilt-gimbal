@@ -572,6 +572,7 @@ def test_manual_power_off_cancels_real_study_application_without_gate_deadlock(
     api = SimpleNamespace(
         _motor_command_gate=threading.RLock(),
         _stationary_encoder_capture_reserved=False,
+        stationary_capture_reserved=lambda: False,
         _power_off_in_progress=False,
         motor_power=SimpleNamespace(read=lambda: SimpleNamespace(logical_on=gpio["on"])),
     )
@@ -639,7 +640,7 @@ def test_manual_power_off_cancels_real_study_application_without_gate_deadlock(
             motor_power=api.motor_power,
             motor_command_gate=api._motor_command_gate,
             io_lock=threading.Lock(),
-            capture_reserved=lambda: api._stationary_encoder_capture_reserved,
+            capture_reserved=api.stationary_capture_reserved,
             power_off_in_progress=lambda: api._power_off_in_progress,
             set_power_off_in_progress=lambda value: setattr(api, "_power_off_in_progress", value),
             phase1_study_service=lambda: api.phase1_study_service,

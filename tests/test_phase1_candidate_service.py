@@ -40,6 +40,9 @@ class _State:
         self._speed_generation_lock = threading.Lock()
         self._active_speed_nodes = lambda: []
 
+    def stationary_capture_reserved(self):
+        return self._stationary_encoder_capture_reserved
+
     def current_can_owner(self):
         return self._owner
 

@@ -272,11 +272,24 @@ def bare_api() -> ApiState:
     api._experiment_lock = threading.RLock()
     api._experiment_session_id = None
     api._experiment_motion_mode = None
-    api._stationary_encoder_capture_reserved = False
-    api._stationary_capture_finalize_lock = threading.Lock()
-    api._stationary_capture_finalize_thread = None
-    api._stationary_capture_invalidation_request_error = None
-    api._stationary_capture_finalize_source = "emergency_stop"
+    idle_capture = SimpleNamespace(
+        status=lambda: SimpleNamespace(as_dict=lambda: {
+            "state": "idle",
+            "evidence": None,
+            "finalization": None,
+            "disable_acknowledged": {},
+        })
+    )
+    api.stationary_encoder_capture = idle_capture
+    api.auto_return_encoder_capture = idle_capture
+    api.encoder_capture_coordinator = control_api_module.EncoderCaptureCoordinator(
+        control_api_module.EncoderCaptureCoordinatorPorts(
+            motor_command_gate=api._motor_command_gate,
+            polling_capture=lambda: api.stationary_encoder_capture,
+            auto_return_capture=lambda: api.auto_return_encoder_capture,
+            record_event=lambda *args, **kwargs: api._record_event(*args, **kwargs),
+        )
+    )
     api._can_session = FakeCanSession()
     api._speed_generation_lock = threading.Lock()
     api._can_enabled_cache = {1: True, 2: True}
@@ -426,19 +439,29 @@ def test_stationary_encoder_capture_reserves_commands_and_emergency_stop_invalid
     calls = []
     finalize_started = threading.Event()
     finalize_release = threading.Event()
-    api.stationary_encoder_capture = SimpleNamespace(
-        request_cancel_for_control_stop=lambda: calls.append(("invalidate_request", None))
-        or SimpleNamespace(state="finalizing")
-    )
+    class CaptureService:
+        def request_cancel_for_control_stop(self):
+            calls.append(("invalidate_request", None))
+            return SimpleNamespace(state="finalizing")
 
-    def finalize_capture(*, cancel, emergency_stop=False):
-        with api._motor_command_gate:
-            calls.append(("finalize", {"cancel": cancel, "emergency_stop": emergency_stop}))
+        def cancel(self):
+            assert not api._motor_command_gate._is_owned()
+            calls.append(("finalize", {"cancel": True, "emergency_stop": False}))
             finalize_started.set()
-            finalize_release.wait(timeout=2)
-            return {"state": "cancelled", "finalization": {"sealed": True, "complete": False}}
+            assert finalize_release.wait(timeout=2)
+            return SimpleNamespace(as_dict=lambda: {
+                "state": "cancelled",
+                "evidence": {"workers_running": False, "poll_worker_running": False},
+                "finalization": {"sealed": True, "complete": False},
+            })
 
-    api.finish_stationary_encoder_capture = finalize_capture
+        def status(self):
+            return SimpleNamespace(as_dict=lambda: {
+                "state": "finalizing",
+                "evidence": {"workers_running": True, "poll_worker_running": True},
+            })
+
+    api.stationary_encoder_capture = CaptureService()
 
     status, rejected = api.dispatch_motor_command(
         "/api/motor/enable", 1, lambda: calls.append(("enable", {})) or {"status": "ok"}
@@ -485,7 +508,14 @@ def test_emergency_stop_passes_while_capture_archive_finalization_is_blocked() -
             assert archive_release.wait(timeout=2)
             return SimpleNamespace(as_dict=lambda: {
                 "state": "cancelled",
+                "evidence": {"workers_running": False, "poll_worker_running": False},
                 "finalization": {"sealed": True, "complete": False},
+            })
+
+        def status(self):
+            return SimpleNamespace(as_dict=lambda: {
+                "state": "finalizing",
+                "evidence": {"workers_running": True, "poll_worker_running": True},
             })
 
     api.stationary_encoder_capture = CaptureService()
@@ -518,13 +548,24 @@ def test_emergency_stop_continues_when_capture_invalidation_raises() -> None:
         calls.append(("invalidate", kwargs))
         raise OSError("archive queue unavailable")
 
-    api.stationary_encoder_capture = SimpleNamespace(
-        request_cancel_for_control_stop=lambda: fail_invalidation()
-    )
-    api.finish_stationary_encoder_capture = lambda **_kwargs: (
-        api._motor_command_gate.acquire(),
-        api._motor_command_gate.release(),
-    )
+    class CaptureService:
+        def request_cancel_for_control_stop(self):
+            return fail_invalidation()
+
+        def cancel(self):
+            return SimpleNamespace(as_dict=lambda: {
+                "state": "cancelled",
+                "evidence": {"workers_running": False, "poll_worker_running": False},
+                "finalization": {"sealed": True},
+            })
+
+        def status(self):
+            return SimpleNamespace(as_dict=lambda: {
+                "state": "finalizing",
+                "evidence": {"workers_running": True, "poll_worker_running": True},
+            })
+
+    api.stationary_encoder_capture = CaptureService()
     api._record_event = lambda name, **kwargs: calls.append((name, kwargs))
 
     status, result = api.dispatch_motor_command(
@@ -544,13 +585,24 @@ def test_planned_position_emergency_stop_continues_when_capture_invalidation_rai
     api = bare_api()
     api._stationary_encoder_capture_reserved = True
     calls = []
-    api.stationary_encoder_capture = SimpleNamespace(
-        request_cancel_for_control_stop=lambda: (_ for _ in ()).throw(OSError("archive queue unavailable"))
-    )
-    api.finish_stationary_encoder_capture = lambda **_kwargs: (
-        api._motor_command_gate.acquire(),
-        api._motor_command_gate.release(),
-    )
+    class CaptureService:
+        def request_cancel_for_control_stop(self):
+            raise OSError("archive queue unavailable")
+
+        def cancel(self):
+            return SimpleNamespace(as_dict=lambda: {
+                "state": "cancelled",
+                "evidence": {"workers_running": False, "poll_worker_running": False},
+                "finalization": {"sealed": True},
+            })
+
+        def status(self):
+            return SimpleNamespace(as_dict=lambda: {
+                "state": "finalizing",
+                "evidence": {"workers_running": True, "poll_worker_running": True},
+            })
+
+    api.stationary_encoder_capture = CaptureService()
     api._record_event = lambda name, **kwargs: calls.append((name, kwargs))
 
     status, result = api.dispatch_motion_command(
@@ -630,27 +682,37 @@ def test_api_close_cancels_capture_before_dropping_owner_and_retains_owner_if_wo
     finalize_started = threading.Event()
     finalize_release = threading.Event()
     api._shutdown_workers_stopped = False
-    api._stationary_encoder_capture_reserved = True
-    api.stationary_encoder_capture = SimpleNamespace(
-        request_cancel_for_control_stop=lambda: calls.append(("request_cancel", {})),
-        request_cancel_for_shutdown=lambda: calls.append(("request_cancel", {})),
-        status=lambda: SimpleNamespace(as_dict=lambda: {
+    class CaptureService:
+        def request_cancel_for_control_stop(self):
+            calls.append(("request_cancel", {}))
+
+        def request_cancel_for_shutdown(self):
+            calls.append(("request_cancel", {}))
+
+        def status(self):
+            return SimpleNamespace(as_dict=lambda: {
             "state": "cancelled",
             "evidence": {
                 "workers_running": workers_running.is_set(),
                 "poll_worker_running": False,
             },
         })
+
+        def cancel(self):
+            calls.append(("cancel", True))
+            finalize_started.set()
+            assert finalize_release.wait(timeout=2)
+            workers_running.clear()
+            return SimpleNamespace(as_dict=lambda: {
+                "state": "cancelled",
+                "evidence": {"workers_running": False, "poll_worker_running": False},
+                "finalization": {"sealed": False},
+            })
+
+    api.stationary_encoder_capture = CaptureService()
+    api.auto_return_encoder_capture = SimpleNamespace(
+        status=lambda: SimpleNamespace(as_dict=lambda: {"state": "idle", "evidence": None})
     )
-
-    def finish_capture(*, cancel):
-        calls.append(("cancel", cancel))
-        finalize_started.set()
-        assert finalize_release.wait(timeout=2)
-        workers_running.clear()
-        return {"finalization": {"sealed": False}}
-
-    api.finish_stationary_encoder_capture = finish_capture
     api.motion_speed_ladder_runtime = SimpleNamespace(close=lambda **_kwargs: None)
     api.motion_duration_study_runtime = SimpleNamespace(close=lambda **_kwargs: None)
     api.experiment_runtime = SimpleNamespace(close=lambda **_kwargs: None)
@@ -664,10 +726,15 @@ def test_api_close_cancels_capture_before_dropping_owner_and_retains_owner_if_wo
     api._can_owner_close_attempted = False
     api._can_owner_close_reaper = None
     api._shutdown_started_at = time.monotonic()
-    api._stationary_capture_finalize_lock = threading.Lock()
-    api._stationary_capture_finalize_thread = None
-    api._stationary_capture_invalidation_request_error = None
-    api._stationary_capture_finalize_source = "service_shutdown"
+    api.encoder_capture_coordinator = control_api_module.EncoderCaptureCoordinator(
+        control_api_module.EncoderCaptureCoordinatorPorts(
+            motor_command_gate=api._motor_command_gate,
+            polling_capture=lambda: api.stationary_encoder_capture,
+            auto_return_capture=lambda: api.auto_return_encoder_capture,
+            record_event=lambda *args, **kwargs: api._record_event(*args, **kwargs),
+        )
+    )
+    api._stationary_encoder_capture_reserved = True
     for name in (
         "_safety_stop", "_motor_power_stop", "_motion_control_stop", "_motion_trace_stop",
         "_motion_trace_wakeup", "_status_stop", "_health_stop", "_status_wakeup",
@@ -713,7 +780,6 @@ def test_stationary_capture_owner_reaper_retries_auto_return_ack_and_closes_once
     api._can_owner_close_requested = True
     api._can_owner_close_complete = False
     api._can_owner_close_attempted = False
-    api._stationary_encoder_capture_reserved = False
     api.stationary_encoder_capture = SimpleNamespace(
         status=lambda: SimpleNamespace(as_dict=lambda: {
             "evidence": {"workers_running": False, "poll_worker_running": False},
@@ -744,7 +810,6 @@ def test_sync_shutdown_retries_auto_return_ack_through_existing_close_policy(mon
     api._can_owner_close_requested = False
     api._can_owner_close_complete = False
     api._can_owner_close_attempted = False
-    api._stationary_encoder_capture_reserved = False
     api.stationary_encoder_capture = SimpleNamespace(
         status=lambda: SimpleNamespace(as_dict=lambda: {
             "evidence": {"workers_running": False, "poll_worker_running": False},
@@ -779,7 +844,6 @@ def test_stationary_capture_owner_reaper_does_not_drop_bus_before_shutdown_worke
     api._can_owner_close_requested = True
     api._can_owner_close_complete = False
     api._can_owner_close_attempted = False
-    api._stationary_encoder_capture_reserved = False
     api.stationary_encoder_capture = SimpleNamespace(
         status=lambda: SimpleNamespace(as_dict=lambda: {
             "evidence": {"workers_running": False, "poll_worker_running": False},
@@ -851,7 +915,6 @@ def test_stationary_capture_owner_reaper_does_not_retry_non_ack_close_errors() -
     api._can_owner_close_requested = True
     api._can_owner_close_complete = False
     api._can_owner_close_attempted = False
-    api._stationary_encoder_capture_reserved = False
     api.stationary_encoder_capture = SimpleNamespace(
         status=lambda: SimpleNamespace(as_dict=lambda: {
             "evidence": {"workers_running": False, "poll_worker_running": False},

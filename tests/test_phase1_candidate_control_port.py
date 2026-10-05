@@ -72,6 +72,9 @@ class _ApiState:
         self.motor_power = _Power()
         self.runtime_identity = {"component": "gimbal-control-runtime"}
 
+    def stationary_capture_reserved(self):
+        return self._stationary_encoder_capture_reserved
+
     def current_can_owner(self):
         return self._owner
 

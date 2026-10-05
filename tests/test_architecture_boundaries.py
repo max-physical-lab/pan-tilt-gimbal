@@ -258,6 +258,44 @@ def test_function_local_can_constructor_import_is_rejected() -> None:
     ]
 
 
+def test_capture_reservation_state_has_one_production_owner() -> None:
+    api_path = ROOT / "tools/gimbal_control_api.py"
+    coordinator_path = ROOT / "tools/encoder_capture_coordinator.py"
+    legacy_reads = []
+    for path in ROOT.joinpath("tools").rglob("*.py"):
+        if path in {api_path, coordinator_path}:
+            continue
+        if "_stationary_encoder_capture_reserved" in path.read_text(encoding="utf-8"):
+            legacy_reads.append(path.relative_to(ROOT).as_posix())
+    assert not legacy_reads, (
+        "Production callers must use stationary_capture_reserved(); the old ApiState field is only a compatibility view: "
+        f"{', '.join(legacy_reads)}"
+    )
+
+    coordinator_tree = ast.parse(coordinator_path.read_text(encoding="utf-8"))
+    coordinator_names = {node.name for node in coordinator_tree.body if isinstance(node, ast.ClassDef)}
+    assert "EncoderCaptureCoordinator" in coordinator_names
+    assert not any(
+        isinstance(node, ast.Name) and node.id == "ApiState"
+        for node in ast.walk(coordinator_tree)
+    ), "The capture coordinator must receive narrow ports, never ApiState."
+
+    state_fields = {"_reserved", "_finalizer_thread", "_finalizer_lock", "_finalizer_source", "_finalizer_request_error"}
+    state_writers = []
+    for path in ROOT.joinpath("tools").rglob("*.py"):
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=path.as_posix())
+        for node in ast.walk(tree):
+            if not isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
+                continue
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            for target in targets:
+                if isinstance(target, ast.Attribute) and target.attr in state_fields:
+                    state_writers.append((path.relative_to(ROOT).as_posix(), target.attr))
+    assert state_writers and {path for path, _field in state_writers} == {
+        "tools/encoder_capture_coordinator.py"
+    }, f"Capture reservation/finalizer state must be owned by the coordinator: {state_writers}"
+
+
 def test_function_parameter_and_simple_local_shadow_module_constructor_aliases() -> None:
     tree = ast.parse(
         "from gimbalctl.gimbal_can import SlcanBus\n"

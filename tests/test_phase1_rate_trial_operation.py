@@ -48,6 +48,7 @@ def test_power_off_barrier_rejects_new_workflow_reservation() -> None:
         _experiment_session_id=None,
         _experiment_motion_mode=None,
         _stationary_encoder_capture_reserved=False,
+        stationary_capture_reserved=lambda: False,
         _power_off_in_progress=True,
     )
 

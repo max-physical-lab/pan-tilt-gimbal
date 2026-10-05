@@ -26,7 +26,7 @@ class MonolithicCanOwnerAdapter:
         with api._motor_command_gate, api._experiment_lock:
             if api._experiment_session_id is not None:
                 raise RuntimeError("another experiment owns the control channel")
-            if getattr(api, "_stationary_encoder_capture_reserved", False):
+            if api.stationary_capture_reserved():
                 raise RuntimeError("stationary encoder capture owns CAN polling")
             if getattr(api, "_power_off_in_progress", False):
                 raise RuntimeError("motor power-off transition blocks new workflow admission")
@@ -57,7 +57,7 @@ class MonolithicCanOwnerAdapter:
         with api._motor_command_gate, api._experiment_lock:
             if api._experiment_session_id != session_id or api._experiment_motion_mode != self._lease_mode:
                 raise RuntimeError("workflow lost its atomically acquired experiment lease")
-            if getattr(api, "_stationary_encoder_capture_reserved", False):
+            if api.stationary_capture_reserved():
                 raise RuntimeError("stationary encoder capture already owns CAN polling")
             owner = api.current_can_owner()
             if owner is None or not owner.running:

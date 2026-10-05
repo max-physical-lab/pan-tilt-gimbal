@@ -67,6 +67,10 @@ from phase1_study_service import Phase1StudyService  # noqa: E402
 from position_command_writer import PositionCommandWriter  # noqa: E402
 from motor_power_service import MotorPowerService, MotorPowerServicePorts  # noqa: E402
 from can_bus_session import CanBusSessionPorts, CanBusSessionService  # noqa: E402
+from encoder_capture_coordinator import (  # noqa: E402
+    EncoderCaptureCoordinator,
+    EncoderCaptureCoordinatorPorts,
+)
 from gimbalctl.axis_calibration import (  # noqa: E402
     PAN_GEAR_REDUCTION_RATIO,
     motor_degrees_to_platform_degrees,
@@ -187,6 +191,7 @@ CONTROL_RUNTIME_ARTIFACT_PATHS = (
     ROOT / "src" / "gimbalctl" / "stationary_capture_preflight_probe.py",
     ROOT / "src" / "gimbalctl" / "auto_return_encoder_capture.py",
     ROOT / "tools" / "can_bus_session.py",
+    ROOT / "tools" / "encoder_capture_coordinator.py",
     ROOT / "tools" / "position_command_writer.py",
     ROOT / "tools" / "motor_power_service.py",
     ROOT / "tools" / "control_event_journal.py",
@@ -632,10 +637,6 @@ class ApiState:
         self._status_stop = threading.Event()
         self._status_updated_at = 0.0
         self._shutdown_workers_stopped = False
-        self._stationary_capture_finalize_lock = threading.Lock()
-        self._stationary_capture_finalize_thread: threading.Thread | None = None
-        self._stationary_capture_invalidation_request_error: str | None = None
-        self._stationary_capture_finalize_source = "emergency_stop"
         self._can_owner_close_lock = threading.Lock()
         self._can_owner_close_requested = False
         self._can_owner_close_complete = False
@@ -656,7 +657,6 @@ class ApiState:
         self._experiment_lock = threading.RLock()
         self._experiment_session_id: str | None = None
         self._experiment_motion_mode: str | None = None
-        self._stationary_encoder_capture_reserved = False
         self.stationary_encoder_capture = StationaryEncoderCaptureService(
             archive_root=EXPERIMENT_DATA_ROOT,
             preflight=self._stationary_encoder_capture_preflight,
@@ -666,6 +666,14 @@ class ApiState:
             archive_root=EXPERIMENT_DATA_ROOT,
             preflight=self._stationary_encoder_capture_preflight,
             current_owner=self.current_can_owner,
+        )
+        self.encoder_capture_coordinator = EncoderCaptureCoordinator(
+            EncoderCaptureCoordinatorPorts(
+                motor_command_gate=self._motor_command_gate,
+                polling_capture=lambda: self.stationary_encoder_capture,
+                auto_return_capture=lambda: self.auto_return_encoder_capture,
+                record_event=self._record_event,
+            )
         )
         self.experiment_runtime = SineSweepRuntime(
             experiment_root=EXPERIMENT_DATA_ROOT,
@@ -1343,7 +1351,7 @@ class ApiState:
                     "status": "error",
                     "message": "motor power-off transition blocks new motor commands",
                 }
-            if getattr(self, "_stationary_encoder_capture_reserved", False):
+            if self.stationary_capture_reserved():
                 if not is_stop:
                     return HTTPStatus.CONFLICT, {
                         "status": "error",
@@ -1408,7 +1416,7 @@ class ApiState:
 
         _validate_axis(node_id)
         with self._motor_command_gate:
-            if getattr(self, "_stationary_encoder_capture_reserved", False):
+            if self.stationary_capture_reserved():
                 if path != "/api/motion/position/stop":
                     return HTTPStatus.CONFLICT, {
                         "status": "error",
@@ -1509,158 +1517,60 @@ class ApiState:
         *,
         poll_interval_us: int | None = None,
     ) -> dict[str, Any]:
-        if poll_interval_ms is not None and poll_interval_us is not None:
-            raise ValueError("provide only one of poll_interval_ms or poll_interval_us")
-        with self._motor_command_gate:
-            if getattr(self, "_stationary_encoder_capture_reserved", False):
-                raise RuntimeError("a stationary Encoder capture already owns CAN polling")
-            self._stationary_encoder_capture_reserved = True
-            try:
-                if poll_interval_us is not None:
-                    snapshot = self.stationary_encoder_capture.start(poll_interval_us=poll_interval_us)
-                elif poll_interval_ms is not None:
-                    snapshot = self.stationary_encoder_capture.start(poll_interval_ms=poll_interval_ms)
-                else:
-                    snapshot = self.stationary_encoder_capture.start()
-                return snapshot.as_dict()
-            except Exception:
-                capture = self.stationary_encoder_capture.status().as_dict()
-                if capture.get("evidence") is None:
-                    self._stationary_encoder_capture_reserved = False
-                raise
+        return self.encoder_capture_coordinator.start_polling(
+            poll_interval_ms,
+            poll_interval_us=poll_interval_us,
+        )
 
     def start_auto_return_encoder_capture(self, period_ms: int = 50) -> dict[str, Any]:
-        with self._motor_command_gate:
-            if getattr(self, "_stationary_encoder_capture_reserved", False):
-                raise RuntimeError("a stationary Encoder capture already owns CAN feedback")
-            self._stationary_encoder_capture_reserved = True
-            try:
-                return self.auto_return_encoder_capture.start(period_ms=period_ms).as_dict()
-            except Exception:
-                capture = self.auto_return_encoder_capture.status().as_dict()
-                finalization = capture.get("finalization")
-                if capture.get("evidence") is None or (
-                    isinstance(finalization, dict)
-                    and finalization.get("sealed") is True
-                    and all(capture.get("disable_acknowledged", {}).values())
-                ):
-                    self._stationary_encoder_capture_reserved = False
-                raise
+        return self.encoder_capture_coordinator.start_auto_return(period_ms)
 
     def finish_auto_return_encoder_capture(self, *, cancel: bool) -> dict[str, Any]:
-        capture = (
-            self.auto_return_encoder_capture.cancel()
-            if cancel
-            else self.auto_return_encoder_capture.finalize()
-        ).as_dict()
-        finalization = capture.get("finalization")
-        if (
-            isinstance(finalization, dict)
-            and finalization.get("sealed") is True
-            and all(capture.get("disable_acknowledged", {}).values())
-        ):
-            with self._motor_command_gate:
-                self._stationary_encoder_capture_reserved = False
-        return capture
+        return self.encoder_capture_coordinator.finish_auto_return(cancel=cancel)
 
     def finish_stationary_encoder_capture(
         self, *, cancel: bool, emergency_stop: bool = False
     ) -> dict[str, Any]:
-        with self._motor_command_gate:
-            capture_service = self.stationary_encoder_capture
-            if emergency_stop:
-                capture_service.request_cancel_for_control_stop()
-        # Joining polling workers and sealing evidence can block on filesystem
-        # work. Keep the reservation active, but never hold the motor-command
-        # gate while waiting so emergency stop can enter and dispatch promptly.
-        capture_result = capture_service.cancel() if cancel or emergency_stop else capture_service.finalize()
-        result = capture_result.as_dict()
-        if result.get("finalization", {}).get("sealed") is True:
-            with self._motor_command_gate:
-                self._stationary_encoder_capture_reserved = False
-        return result
+        return self.encoder_capture_coordinator.finish_polling(
+            cancel=cancel,
+            emergency_stop=emergency_stop,
+        )
 
     def stationary_capture_experiment_conflict(self) -> dict[str, str] | None:
         """Reject experiment starts while either stationary capture owns feedback."""
-        with self._motor_command_gate:
-            if getattr(self, "_stationary_encoder_capture_reserved", False):
-                return {
-                    "status": "error",
-                    "message": "stationary Encoder capture owns CAN polling; finish or cancel it before starting a motion experiment",
-                }
-        return None
+        return self.encoder_capture_coordinator.experiment_conflict()
 
     def _invalidate_stationary_capture_for_emergency_stop(
         self, *, source: str = "emergency_stop"
     ) -> None:
-        """Stop capture polling now and finalize evidence after the control action."""
-        request_error = None
-        try:
-            auto_service = getattr(self, "auto_return_encoder_capture", None)
-            auto_capture = auto_service.status().as_dict() if auto_service is not None else {}
-            if auto_service is not None and self._auto_return_capture_requires_finish(auto_capture):
-                auto_service.request_cancel_for_control_stop()
-            elif source == "service_shutdown":
-                self.stationary_encoder_capture.request_cancel_for_shutdown()
-            else:
-                self.stationary_encoder_capture.request_cancel_for_control_stop()
-        except Exception as error:
-            request_error = f"{type(error).__name__}: {error}"
-        with self._stationary_capture_finalize_lock:
-            self._stationary_capture_invalidation_request_error = request_error
-            self._stationary_capture_finalize_source = source
-            worker = self._stationary_capture_finalize_thread
-            if worker is not None and worker.is_alive():
-                return
-            self._stationary_capture_finalize_thread = threading.Thread(
-                target=self._finalize_stationary_capture_after_emergency_stop,
-                name="stationary-encoder-emergency-finalizer",
-                daemon=False,
-            )
-            self._stationary_capture_finalize_thread.start()
+        """Compatibility entrypoint; the coordinator owns capture cancellation."""
+        self.encoder_capture_coordinator.request_cancel_for_stop(source=source)
 
-    def _finalize_stationary_capture_after_emergency_stop(self) -> None:
-        source = self._stationary_capture_finalize_source or "emergency_stop"
-        try:
-            auto_service = getattr(self, "auto_return_encoder_capture", None)
-            auto_capture = auto_service.status().as_dict() if auto_service is not None else {}
-            if auto_service is not None and self._auto_return_capture_requires_finish(auto_capture):
-                capture = self.finish_auto_return_encoder_capture(cancel=True)
-            else:
-                capture = self.finish_stationary_encoder_capture(cancel=True)
-            request_error = self._stationary_capture_invalidation_request_error
-            if request_error is not None:
-                self._record_event(
-                    "stationary_capture_cancel_request_failed",
-                    source=f"{source}_background_finalizer",
-                    reason=request_error,
-                    details={"capture": capture, "motor_stop_will_continue": True},
-                )
-        except Exception as error:
-            try:
-                self._record_event(
-                    "stationary_capture_cancel_finalize_failed",
-                    source=f"{source}_background_finalizer",
-                    reason=f"{type(error).__name__}: {error}",
-                    details={"capture": (
-                        auto_service.status().as_dict()
-                        if auto_service is not None
-                        else self.stationary_encoder_capture.status().as_dict()
-                    )},
-                )
-            except Exception:
-                pass
-        except Exception:
-            pass
+    def stationary_capture_reserved(self) -> bool:
+        """Return whether either stationary Encoder mode owns shared feedback."""
+        coordinator = getattr(self, "encoder_capture_coordinator", None)
+        if coordinator is not None:
+            return coordinator.is_reserved()
+        return self._stationary_encoder_capture_reserved
 
-    @staticmethod
-    def _auto_return_capture_requires_finish(capture: Mapping[str, Any]) -> bool:
-        return capture.get("state") in {
-            "configuring", "capturing", "finalizing", "finalization_pending"
-        } or (
-            capture.get("session_id") is not None
-            and not all(capture.get("disable_acknowledged", {}).values())
-        )
+    @property
+    def _stationary_encoder_capture_reserved(self) -> bool:
+        """Deprecated field compatibility; production callers use the coordinator."""
+        coordinator = getattr(self, "encoder_capture_coordinator", None)
+        if coordinator is not None:
+            return coordinator.is_reserved()
+        return False
+
+    @_stationary_encoder_capture_reserved.setter
+    def _stationary_encoder_capture_reserved(self, value: bool) -> None:
+        coordinator = getattr(self, "encoder_capture_coordinator", None)
+        if coordinator is not None:
+            coordinator.set_reservation_for_compatibility(value)
+
+    @property
+    def _stationary_capture_finalize_thread(self) -> threading.Thread | None:
+        """Compatibility access for bounded shutdown/reaper tests."""
+        return self.encoder_capture_coordinator.finalizer_thread
 
     def capture_position_reference(
         self,
@@ -1731,7 +1641,7 @@ class ApiState:
         if not self.motor_power.read().logical_on:
             return {"status": "blocked", "node_id": node_id, "reason": "motor_power_gpio17_is_off"}
         with self._motor_command_gate:
-            if getattr(self, "_stationary_encoder_capture_reserved", False):
+            if self.stationary_capture_reserved():
                 return {
                     "status": "blocked",
                     "node_id": node_id,
@@ -2386,9 +2296,7 @@ class ApiState:
         # the only caller allowed to request the next 0x35 frame. Keep reading
         # the owner's latest sample here so status/velocity snapshots remain
         # useful, but do not create a competing background poll stream.
-        request_next = request_next and not getattr(
-            self, "_stationary_encoder_capture_reserved", False
-        )
+        request_next = request_next and not self.stationary_capture_reserved()
 
         return read_raw_encoder_observation(
             bus,
@@ -2477,7 +2385,7 @@ class ApiState:
             raise ValueError("period_ms must be an integer from 0 to 65535; zero disables auto-return")
 
         with self._motor_command_gate:
-            if getattr(self, "_stationary_encoder_capture_reserved", False):
+            if self.stationary_capture_reserved():
                 return HTTPStatus.CONFLICT, {
                     "status": "blocked",
                     "node_id": node_id,
@@ -4254,7 +4162,7 @@ class ApiState:
         # the other bounded shutdown work. Capture cleanup can take seconds,
         # but must overlap runtime closes and worker joins rather than add to
         # their stop budget.
-        if getattr(self, "_stationary_encoder_capture_reserved", False):
+        if self.stationary_capture_reserved():
             self._invalidate_stationary_capture_for_emergency_stop(source="service_shutdown")
         if not getattr(self, "_shutdown_workers_stopped", False):
             candidate_service = getattr(self, "phase1_candidate_service", None)
@@ -4344,20 +4252,23 @@ class ApiState:
             self._shutdown_workers_stopped = True
         self._request_orderly_can_owner_close()
 
-    def _stationary_capture_workers_running(self) -> bool:
-        services = (
+    def _stationary_capture_blocks_owner_close(self) -> bool:
+        coordinator = getattr(self, "encoder_capture_coordinator", None)
+        if coordinator is not None:
+            return coordinator.owner_close_blocked()
+        if self.stationary_capture_reserved():
+            return True
+        for capture_service in (
             getattr(self, "stationary_encoder_capture", None),
             getattr(self, "auto_return_encoder_capture", None),
-        )
-        for service in services:
-            if service is None:
+        ):
+            if capture_service is None:
                 continue
             try:
-                capture = service.status().as_dict()
+                evidence = capture_service.status().as_dict().get("evidence")
             except Exception:
                 return True
-            evidence = capture.get("evidence")
-            if isinstance(evidence, dict) and (
+            if isinstance(evidence, Mapping) and (
                 evidence.get("workers_running") is True
                 or evidence.get("poll_worker_running") is True
             ):
@@ -4393,7 +4304,7 @@ class ApiState:
             self._can_owner_close_requested = True
             if self._can_owner_close_complete or self._can_owner_close_attempted:
                 return
-            if (self._stationary_capture_workers_running() or self._phase1_candidate_worker_running()
+            if (self._stationary_capture_blocks_owner_close() or self._phase1_candidate_worker_running()
                     or self._phase1_study_worker_running()):
                 deferred = True
                 worker = self._can_owner_close_reaper
@@ -4421,7 +4332,7 @@ class ApiState:
         shutdown_started_at = self._shutdown_started_at or time.monotonic()
         deadline = shutdown_started_at + API_STATIONARY_CAPTURE_REAPER_TIMEOUT_SECONDS
         while True:
-            if (self._stationary_capture_workers_running() or self._phase1_candidate_worker_running()
+            if (self._stationary_capture_blocks_owner_close() or self._phase1_candidate_worker_running()
                     or self._phase1_study_worker_running()):
                 if time.monotonic() >= deadline:
                     with self._can_owner_close_lock:
@@ -4455,14 +4366,14 @@ class ApiState:
                     return
                 if not self._shutdown_workers_stopped:
                     return
-                if self._stationary_capture_workers_running():
+                if self._stationary_capture_blocks_owner_close():
                     continue
                 self._can_owner_close_attempted = True
             retry_deadline: float | None = None
             while True:
                 try:
                     with self.io_lock:
-                        if self._stationary_capture_workers_running():
+                        if self._stationary_capture_blocks_owner_close():
                             with self._can_owner_close_lock:
                                 self._can_owner_close_attempted = False
                             break
@@ -5330,7 +5241,7 @@ class ApiState:
                 motor_power=self.motor_power,
                 motor_command_gate=self._motor_command_gate,
                 io_lock=self.io_lock,
-                capture_reserved=lambda: getattr(self, "_stationary_encoder_capture_reserved", False),
+                capture_reserved=self.encoder_capture_coordinator.is_reserved,
                 power_off_in_progress=lambda: getattr(self, "_power_off_in_progress", False),
                 set_power_off_in_progress=lambda value: setattr(self, "_power_off_in_progress", value),
                 phase1_study_service=lambda: getattr(self, "phase1_study_service", None),
@@ -5993,7 +5904,7 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if path == "/api/motor/encoder-auto-return":
                 with self.state._motor_command_gate:
-                    if getattr(self.state, "_stationary_encoder_capture_reserved", False):
+                    if self.state.stationary_capture_reserved():
                         self._json(HTTPStatus.CONFLICT, {
                             "status": "error",
                             "message": "stationary Encoder capture owns CAN polling",

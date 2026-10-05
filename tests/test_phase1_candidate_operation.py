@@ -464,6 +464,9 @@ def test_archive_start_failure_never_starts_motion(monkeypatch):
             self.fail_reference_axis = None
             self.disable_fail_nodes = set()
 
+        def stationary_capture_reserved(self):
+            return self._stationary_encoder_capture_reserved
+
         def _active_speed_nodes(self):
             return []
 
@@ -555,6 +558,9 @@ def test_reference_startup_failure_and_unconfirmed_disable_retain_exclusive_leas
             self.fail_reference_axis = 2
             self.disabled = []
             self.path_starts = 0
+
+        def stationary_capture_reserved(self):
+            return self._stationary_encoder_capture_reserved
 
         def _active_speed_nodes(self):
             return []
