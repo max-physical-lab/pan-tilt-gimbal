@@ -727,9 +727,13 @@ def test_gate_pwm_output_scales_speed_by_conduction_fraction(tmp_path: Path) -> 
         assert fake_pwm.duty == 255  # the fan's own PWM input stays released
         status = controller.set_manual_pwm_duty_ns(10_000)
         assert status["mode"] == "manual"
-        # manual PWM leaves the gate cut off until /power enables it
-        assert status["power_gate"]["enabled"] is False  # type: ignore[index]
+        # moving the speed slider also runs the gate, so a stopped Q3 cannot swallow it
+        assert status["power_gate"]["enabled"] is True  # type: ignore[index]
+        assert status["duty_percent"] == 25.0
+        status = controller.set_power_enabled(False)
         assert status["duty_percent"] == 0.0
+        status = controller.set_manual_pwm_duty_ns(10_000)
+        assert status["power_gate"]["enabled"] is True and status["duty_percent"] == 25.0  # type: ignore[index]
         status = controller.set_power_enabled(True)
         assert status["power_gate"]["enabled"] is True  # type: ignore[index]
         assert status["duty_percent"] == 25.0 and status["pwm_duty_cycle_ns"] == 10_000

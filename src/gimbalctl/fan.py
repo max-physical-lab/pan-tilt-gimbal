@@ -1488,6 +1488,10 @@ class NidecFanController(FanController):
             self._manual_duty_percent = round(duty_ns * 100 / PWM_PERIOD_NS)
             self._requested_duty_percent = duty_ns * 100 / PWM_PERIOD_NS
             self._failsafe = False
+            if self._nidec_output is not None and self._speed_control() == "gate_pwm":
+                # Moving the slider means "run at this speed"; a stopped Q3
+                # would otherwise swallow the command silently.
+                self._nidec_output.set_power_enabled(True)
             self._apply_pwm_duty_ns_locked(duty_ns)
             self._last_updated_at = self._clock()
             return self.status()
