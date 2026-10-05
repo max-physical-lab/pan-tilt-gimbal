@@ -66,7 +66,7 @@ GPIO18 是轉速命令，GPIO21 是低側主電流切斷閘，兩者可獨立設
 - `GET /api/fan/status`、`POST /api/fan/mode`、`POST /api/fan/settings`：Pi 風扇。
 **目前以 Q3 閘極 PWM 調速（2026-10-05）：**實測風扇只要 Q3 導通就全速，風扇 PWM 輸入無效（GPIO23 的接腳無法被拉低），
 FG 只有不規則雜訊。因此 `fan.py` 的 `NIDEC_SPEED_CONTROL = "gate_pwm"`：在 Q3（LR7843）閘極 GPIO21 上用軟體 PWM 切斷風扇低側供電，
-預設 100 Hz（`NIDEC_GATE_PWM_HZ`，可由面板或 `POST /api/nidec-fan/gate-frequency {"hz":20..2000}` 即時調整，重啟後回到預設）。
+頻率為選單制（100／200／500／1000／2000 Hz，`NIDEC_GATE_PWM_HZ_CHOICES`），預設取最高的 2000 Hz，可由面板下拉選單或 `POST /api/nidec-fan/gate-frequency {"hz":…}` 即時切換，重啟後回到預設。
 占空比 0／100% 時閘極保持靜態；服務關閉或執行緒失敗時閘極驅動為高（全速），`ExecStopPost` 的 failsafe 以 `pinctrl` 強制 Q3 導通。
 `/pwm` 的 `duty_ns` 在此模式下代表 Q3 導通比例（0..40000 的正規化刻度），風扇自身的 PWM 輸入維持釋放。轉速回讀停用（`NIDEC_TACH_ENABLED = False`），
 狀態回報 `speed_control: "gate_pwm"`，面板顯示「未測量」。接線修好後可把 `NIDEC_SPEED_CONTROL` 改回 `"pwm_wire"`、`NIDEC_TACH_ENABLED` 改為 `True`；

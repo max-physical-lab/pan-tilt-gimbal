@@ -276,7 +276,13 @@
         <input id="nidec-pwm-slider" type="range" min="0" max="1000" step="1" value="1000" disabled>
       </label>
       <label id="nidec-gate-frequency-field">閘極 PWM 頻率（Hz）
-        <input id="nidec-gate-frequency" type="number" min="20" max="2000" step="1" value="100">
+        <select id="nidec-gate-frequency">
+          <option value="2000" selected>2000</option>
+          <option value="1000">1000</option>
+          <option value="500">500</option>
+          <option value="200">200</option>
+          <option value="100">100</option>
+        </select>
       </label>
     </div>
     <p id="nidec-fan-warning" class="fan-warning" hidden></p>
@@ -2566,13 +2572,10 @@
         .finally(() => { nidecSliderActive = false; });
     });
     const nidecFrequency = document.querySelector('#nidec-gate-frequency');
-    nidecFrequency.addEventListener('input', () => { nidecFrequencyDirty = true; });
     nidecFrequency.addEventListener('change', () => {
       const hz = Number(nidecFrequency.value);
-      if (!Number.isInteger(hz) || hz < 20 || hz > 2000) {
-        nidecFrequencyDirty = false;
-        return;
-      }
+      if (!Number.isInteger(hz)) return;
+      nidecFrequencyDirty = true;
       action(() => call('/api/nidec-fan/gate-frequency', {
         method: 'POST', body: JSON.stringify({hz})
       }), `閘極 PWM 頻率已設為 ${hz} Hz`)

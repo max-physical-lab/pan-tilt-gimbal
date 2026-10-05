@@ -603,6 +603,7 @@ def test_gate_pwm_toggles_at_the_requested_frequency_and_duty() -> None:
         assert status["thread_alive"] is True and status["error"] is None
         gate.set_frequency(500)
         assert gate.status()["frequency_hz"] == 500
+        assert gate.status()["frequency_choices_hz"] == [100, 200, 500, 1000, 2000]
     finally:
         gate.close()
 
@@ -616,13 +617,13 @@ def test_gate_pwm_validates_commands() -> None:
         for bad in (-0.1, 1.1, True, "x"):
             with pytest.raises(ValueError):
                 gate.set_duty(bad)  # type: ignore[arg-type]
-        for bad in (19, 2001, True, 100.0):
+        for bad in (19, 150, 2001, True, 100.0):
             with pytest.raises(ValueError):
                 gate.set_frequency(bad)  # type: ignore[arg-type]
     finally:
         gate.close()
     with pytest.raises(ValueError):
-        GatePwm(FakeGateLine(), frequency_hz=5, realtime=False)
+        GatePwm(FakeGateLine(), frequency_hz=150, realtime=False)
 
 
 def test_gate_pwm_close_leaves_the_fans_running_and_persists_the_gate() -> None:
@@ -710,9 +711,20 @@ def test_gate_pwm_auto_failsafe_runs_full_and_frequency_is_adjustable(tmp_path: 
         assert status["failsafe"] is True
         assert status["requested_duty_percent"] == 100 and status["duty_percent"] == 100.0
         assert status["power_gate"]["pwm"]["duty_fraction"] == 1.0  # type: ignore[index]
-        status = controller.set_gate_frequency(250)
-        assert status["power_gate"]["pwm"]["frequency_hz"] == 250  # type: ignore[index]
+        status = controller.set_gate_frequency(200)
+        assert status["power_gate"]["pwm"]["frequency_hz"] == 200  # type: ignore[index]
         with pytest.raises(ValueError):
-            controller.set_gate_frequency(10)
+            controller.set_gate_frequency(250)
     finally:
         controller.close()
+
+
+def test_gate_pwm_defaults_to_the_highest_frequency_choice() -> None:
+    from gimbalctl.fan import GatePwm, NIDEC_GATE_PWM_HZ, NIDEC_GATE_PWM_HZ_CHOICES
+
+    assert NIDEC_GATE_PWM_HZ == max(NIDEC_GATE_PWM_HZ_CHOICES) == 2000
+    gate = GatePwm(FakeGateLine(), persist=FakePowerGate([], enabled=False), realtime=False)  # type: ignore[arg-type]
+    try:
+        assert gate.status()["frequency_hz"] == 2000
+    finally:
+        gate.close()

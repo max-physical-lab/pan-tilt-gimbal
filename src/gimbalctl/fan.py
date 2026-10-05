@@ -53,8 +53,8 @@ NIDEC_TACH_PULSES_PER_REVOLUTION = 1
 NIDEC_SPEED_CONTROL = "gate_pwm"
 NIDEC_SPEED_CONTROL_MODES = ("gate_pwm", "pwm_wire", "on_off")
 NIDEC_TACH_ENABLED = False
-NIDEC_GATE_PWM_HZ = 100
-NIDEC_GATE_PWM_HZ_RANGE = (20, 2000)
+NIDEC_GATE_PWM_HZ_CHOICES = (100, 200, 500, 1000, 2000)
+NIDEC_GATE_PWM_HZ = max(NIDEC_GATE_PWM_HZ_CHOICES)
 NIDEC_FAN_COUNT = 2
 GPIO_OPEN_DRAIN_FLAGS = 0x6
 TACH_WINDOW_SECONDS = 2.0
@@ -458,9 +458,9 @@ class GatePwm:
 
     @staticmethod
     def _validated_frequency(frequency_hz: int) -> int:
-        low, high = NIDEC_GATE_PWM_HZ_RANGE
-        if isinstance(frequency_hz, bool) or not isinstance(frequency_hz, int) or not low <= frequency_hz <= high:
-            raise ValueError(f"gate PWM frequency must be an integer from {low} to {high} Hz")
+        if isinstance(frequency_hz, bool) or not isinstance(frequency_hz, int) or frequency_hz not in NIDEC_GATE_PWM_HZ_CHOICES:
+            choices = ", ".join(str(item) for item in NIDEC_GATE_PWM_HZ_CHOICES)
+            raise ValueError(f"gate PWM frequency must be one of: {choices} Hz")
         return frequency_hz
 
     def set_duty(self, duty: float) -> None:
@@ -484,6 +484,7 @@ class GatePwm:
                 "gpio": self._gpio,
                 "method": "software_gate_pwm",
                 "frequency_hz": self._frequency_hz,
+                "frequency_choices_hz": list(NIDEC_GATE_PWM_HZ_CHOICES),
                 "duty_fraction": self._duty,
                 "thread_alive": self._worker.is_alive(),
                 "realtime_priority": self._realtime_active,
