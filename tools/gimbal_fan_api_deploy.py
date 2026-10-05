@@ -1015,6 +1015,12 @@ def _atomic_service_file(source: Path) -> None:
     os.replace(temporary, UNIT_PATH)
 
 
+def _fan_service_activation_command(was_active: bool) -> list[str]:
+    if was_active:
+        return ["systemctl", "restart", "pan-tilt-gimbal-fan-api.service"]
+    return ["systemctl", "enable", "--now", "pan-tilt-gimbal-fan-api.service"]
+
+
 def _atomic_write_json(path: Path, payload: dict[str, Any], field: str = "record_sha256") -> None:
     _ensure_safe_parent(path)
     record = _seal(payload, field)
@@ -1276,10 +1282,11 @@ def _remote_apply(release_id: str, commit: str, hashes: dict[str, str], candidat
         state_tmp.chmod(0o600)
         os.replace(state_tmp, state_path)
         _run(["systemctl", "daemon-reload"], timeout=10)
-        result = _run(["systemctl", "enable", "--now", "pan-tilt-gimbal-fan-api.service"], timeout=25)
+        was_active = snapshots["fan_service_before"].get("active") == "active"
+        result = _run(_fan_service_activation_command(was_active), timeout=25)
         if result.returncode:
             detail = result.stderr.decode("utf-8", "replace").strip()
-            raise DeployError("systemd could not enable and start shared fan API: " + detail)
+            raise DeployError("systemd could not activate the shared fan API: " + detail)
         deadline = time.monotonic() + 35
         checks: dict[str, bool] = {}
         evidence: dict[str, Any] = {}

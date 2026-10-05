@@ -52,6 +52,20 @@ def test_fan_port_is_only_accepted_when_owned_by_a_managed_fan_service() -> None
     assert not deploy._fan_port_owned_by_fan_service(listener + "\n" + listener, {1234})
 
 
+def test_release_restarts_an_already_active_shared_fan_service() -> None:
+    assert deploy._fan_service_activation_command(True) == [
+        "systemctl",
+        "restart",
+        "pan-tilt-gimbal-fan-api.service",
+    ]
+    assert deploy._fan_service_activation_command(False) == [
+        "systemctl",
+        "enable",
+        "--now",
+        "pan-tilt-gimbal-fan-api.service",
+    ]
+
+
 def test_boot_config_update_preserves_existing_managed_one_wire_overlay(tmp_path: Path) -> None:
     config = tmp_path / "config.txt"
     config.write_text(
