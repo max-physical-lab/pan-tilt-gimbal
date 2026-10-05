@@ -43,6 +43,13 @@ CPU_THERMAL_TYPES = {"cpu-thermal", "cpu_thermal"}
 PWM_PERIOD_NS = 40_000  # 25 kHz, above audible switching frequency
 W1_DEVICES_ROOT = Path("/sys/bus/w1/devices")
 NIDEC_TACH_PULSES_PER_REVOLUTION = 1
+# Measured on the installed harness: the fan runs at full speed whenever Q3 is
+# on, the pad on the yellow wire cannot be pulled low, and the FG line carries
+# only irregular switching noise. Until the PWM and FG wires are repaired, Q3 is
+# the single control and no speed or RPM is claimed. Flip both flags together
+# once a duty sweep shows the fan speed following the PWM duty again.
+NIDEC_VARIABLE_SPEED = False
+NIDEC_TACH_ENABLED = False
 NIDEC_FAN_COUNT = 2
 GPIO_OPEN_DRAIN_FLAGS = 0x6
 TACH_WINDOW_SECONDS = 2.0
@@ -384,13 +391,15 @@ class NidecFanOutput:
     f"""25 kHz speed control plus GPIO{NIDEC_POWER_GPIO}'s independent fan-power cutoff."""
 
     driver = "linux_pwm_sysfs"
-    variable_speed = True
 
     def __init__(
         self,
         pwm: FanOutput | None = None,
         power_gate: PinctrlLine | None = None,
+        *,
+        variable_speed: bool = NIDEC_VARIABLE_SPEED,
     ) -> None:
+        self.variable_speed = variable_speed
         self._power_gate = power_gate if power_gate is not None else PinctrlLine(NIDEC_POWER_GPIO)
         self._lock = threading.RLock()
         self._set_power(False)
@@ -403,7 +412,9 @@ class NidecFanOutput:
                 require_open_drain=True,
             )
         )
-        self._pwm.set_duty(0)
+        # Without working speed control the PWM input stays released (full speed)
+        # and only Q3 decides whether the fans run.
+        self._pwm.set_duty(0 if variable_speed else 255)
 
     def _set_power(self, enabled: bool) -> None:
         try:
@@ -418,12 +429,17 @@ class NidecFanOutput:
         if isinstance(duty, bool) or not isinstance(duty, int) or not 0 <= duty <= 255:
             raise ValueError("Nidec PWM duty must be an integer from 0 to 255")
         with self._lock:
+            if not self.variable_speed:
+                self._set_power(duty > 0)
+                return 255 if duty > 0 else 0
             return self._pwm.set_duty(duty)
 
     def set_pwm_duty_ns(self, duty_ns: int) -> int:
         if isinstance(duty_ns, bool) or not isinstance(duty_ns, int) or not 0 <= duty_ns <= PWM_PERIOD_NS:
             raise ValueError(f"Nidec PWM duty must be an integer from 0 to {PWM_PERIOD_NS} ns")
         with self._lock:
+            if not self.variable_speed:
+                raise GpioError("Nidec speed control is unavailable; the fans only switch on and off")
             setter = getattr(self._pwm, "set_duty_ns", None)
             if setter is None:
                 raise GpioError("Nidec PWM backend does not support nanosecond duty control")
@@ -444,6 +460,8 @@ class NidecFanOutput:
 
     def read_duty(self) -> int:
         with self._lock:
+            if not self.variable_speed:
+                return 255 if self._power_gate.read().logical_on else 0
             return self._pwm.read_duty()
 
     def gate_status(self) -> dict[str, object]:
@@ -670,6 +688,36 @@ class TachometerMonitor:
                         if self._request is request:
                             self._request = None
             self._stop.wait(1.0)
+
+
+class DisabledTachometer:
+    """Placeholder that reports no RPM while the FG wire has no verified signal."""
+
+    def __init__(self, line: int = NIDEC_TACH_GPIO) -> None:
+        self._line = line
+
+    def start(self) -> None:
+        return None
+
+    def close(self) -> None:
+        return None
+
+    def status(self, *, now: float | None = None) -> dict[str, object]:
+        del now
+        return {
+            "gpio": self._line,
+            "available": False,
+            "rpm": None,
+            "pulse_count_2s": 0,
+            "measurement_window_seconds": TACH_WINDOW_SECONDS,
+            "pulses_per_revolution": NIDEC_TACH_PULSES_PER_REVOLUTION,
+            "age_seconds": None,
+            "error": "tachometer disabled: no verified FG signal on this harness",
+            "worker_alive": False,
+            "line_request_active": False,
+            "signal_level": None,
+            "signal_state": "disabled",
+        }
 
 
 class _UnavailableOutput:
@@ -1045,7 +1093,11 @@ class NidecFanController(FanController):
         startup_kick_seconds: float = 2.0,
     ) -> None:
         self._w1_source = W1TemperatureSource(w1_root)
-        self._tachometer = tachometer if tachometer is not None else TachometerMonitor()
+        self._tachometer = (
+            tachometer
+            if tachometer is not None
+            else TachometerMonitor() if NIDEC_TACH_ENABLED else DisabledTachometer()
+        )
         self._nidec_output: NidecFanOutput | None = None
         self._power_gate_line = PinctrlLine(NIDEC_POWER_GPIO)
         output_error: str | None = None
@@ -1097,6 +1149,8 @@ class NidecFanController(FanController):
     def set_manual_pwm_duty_ns(self, duty_ns: int) -> dict[str, object]:
         if isinstance(duty_ns, bool) or not isinstance(duty_ns, int) or not 0 <= duty_ns <= PWM_PERIOD_NS:
             raise ValueError(f"duty_ns must be an integer from 0 to {PWM_PERIOD_NS}")
+        if not self._variable_speed():
+            raise ValueError("PWM speed control is unavailable; use mode, duty or power for on/off control")
         with self._lock:
             self._mode = "manual"
             self._manual_pwm_duty_ns = duty_ns
@@ -1112,6 +1166,8 @@ class NidecFanController(FanController):
             raise TypeError("enabled must be a JSON boolean")
         if self._nidec_output is None:
             raise GpioError("Nidec Q3 power gate is unavailable")
+        if not self._variable_speed():
+            return self.set_manual_duty(100 if enabled else 0)
         with self._lock:
             # A direct Q3 command takes the cooling output into manual mode,
             # preserving the current PWM value so the automatic worker cannot
@@ -1124,6 +1180,9 @@ class NidecFanController(FanController):
                 self._requested_duty_percent = duty_ns * 100 / PWM_PERIOD_NS
             self._nidec_output.set_power_enabled(enabled)
             return self.status()
+
+    def _variable_speed(self) -> bool:
+        return bool(getattr(self._output, "variable_speed", False))
 
     def _apply_duty_locked(self, duty: int) -> None:
         super()._apply_duty_locked(duty)
@@ -1139,7 +1198,12 @@ class NidecFanController(FanController):
         status["fan_rpm"] = tachometer["rpm"]
         status["fan_rpm_available"] = tachometer["available"]
         status["rpm_measures"] = "Fan A only; fan B FG is not connected"
-        status["feedback"] = f"GPIO{NIDEC_PWM_GPIO} PWM read-back plus GPIO{NIDEC_TACH_GPIO} Fan A tachometer"
+        status["speed_control_available"] = self._variable_speed()
+        status["feedback"] = (
+            f"GPIO{NIDEC_PWM_GPIO} PWM read-back plus GPIO{NIDEC_TACH_GPIO} Fan A tachometer"
+            if self._variable_speed()
+            else f"GPIO{NIDEC_POWER_GPIO} Q3 gate read-back only; fan speed and RPM are not measured"
+        )
         status["manual_pwm_duty_ns"] = (
             self._manual_pwm_duty_ns if self._mode == "manual" else None
         )
@@ -1153,6 +1217,8 @@ class NidecFanController(FanController):
         duty_ns = status.get("pwm_duty_cycle_ns")
         if isinstance(duty_ns, int) and not isinstance(duty_ns, bool):
             status["duty_percent"] = round(duty_ns * 100 / PWM_PERIOD_NS, 6)
+        if not self._variable_speed() and isinstance(gate, dict) and isinstance(gate.get("enabled"), bool):
+            status["duty_percent"] = 100.0 if gate["enabled"] else 0.0
         applied_duty = status.get("duty_percent")
         status["enabled"] = (
             status["powered"]

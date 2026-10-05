@@ -248,7 +248,7 @@
     <div class="fan-readout">
       <div class="metric"><label>兩支探頭最高溫</label><span id="nidec-fan-temperature" class="value">—</span></div>
       <div class="metric"><label>風扇 A 實測轉速</label><span id="nidec-fan-rpm" class="value">—</span></div>
-      <div class="metric"><label>要求／PWM 回讀</label><span id="nidec-fan-duty" class="value">—</span></div>
+      <div class="metric"><label id="nidec-fan-duty-label">要求／PWM 回讀</label><span id="nidec-fan-duty" class="value">—</span></div>
       <div class="metric"><label>Q3 電源切斷 GPIO21</label><span id="nidec-fan-gate" class="value">—</span></div>
     </div>
     <div class="fan-mode-row" aria-label="馬達散熱模式">
@@ -259,7 +259,7 @@
     <div class="fan-settings" aria-label="馬達自動散熱曲線">
       <label>開始散熱（°C）<input id="nidec-start-temperature" type="number" min="0" max="120" step="0.5" placeholder="尚未設定"></label>
       <label>全速溫度（°C）<input id="nidec-target-temperature" type="number" min="2" max="125" step="0.5" placeholder="尚未設定"></label>
-      <label>最低 PWM（%）<input id="nidec-minimum-duty" type="number" min="20" max="90" step="1" placeholder="尚未設定"></label>
+      <label id="nidec-minimum-duty-field">最低 PWM（%）<input id="nidec-minimum-duty" type="number" min="20" max="90" step="1" placeholder="尚未設定"></label>
       <label>降溫回差（°C）<input id="nidec-hysteresis" type="number" min="0.5" max="20" step="0.5" placeholder="尚未設定"></label>
     </div>
     <div class="fan-settings-actions">
@@ -272,7 +272,7 @@
         <button type="button" data-nidec-power="off" class="secondary" disabled>停止</button>
         <button type="button" data-nidec-power="on" disabled>運轉</button>
       </div>
-      <label class="fan-slider">PWM 拉桿（低速端較細）<span id="nidec-pwm-readout" class="value">—</span>
+      <label class="fan-slider" id="nidec-pwm-control">PWM 拉桿（低速端較細）<span id="nidec-pwm-readout" class="value">—</span>
         <input id="nidec-pwm-slider" type="range" min="0" max="1000" step="1" value="1000" disabled>
       </label>
     </div>
@@ -1870,15 +1870,26 @@
       document.querySelector('#nidec-fan-temperature').textContent =
         fan?.temperature_available === true && Number.isFinite(Number(fan.temperature_c))
           ? `${Number(fan.temperature_c).toFixed(1)}°C` : '—';
-      const rpm = fan?.fan_rpm_available === true && Number.isFinite(Number(fan.fan_rpm))
-        ? `${Math.round(Number(fan.fan_rpm)).toLocaleString()} RPM`
-        : fan?.requested_duty_percent === 0 ? '停轉命令；未收到脈衝' : '未收到有效脈衝';
+      const onOffOnly = fan?.control_capability === 'on_off';
+      const rpm = onOffOnly ? '未測量（僅開／關）'
+        : fan?.fan_rpm_available === true && Number.isFinite(Number(fan.fan_rpm))
+          ? `${Math.round(Number(fan.fan_rpm)).toLocaleString()} RPM`
+          : fan?.requested_duty_percent === 0 ? '停轉命令；未收到脈衝' : '未收到有效脈衝';
       document.querySelector('#nidec-fan-rpm').textContent = rpm;
       const requested = Number.isFinite(Number(fan?.requested_duty_percent))
         ? `${Math.round(Number(fan.requested_duty_percent))}%` : '—';
       const applied = Number.isFinite(Number(fan?.duty_percent))
         ? `${Number(fan.duty_percent).toFixed(0)}%` : '—';
-      document.querySelector('#nidec-fan-duty').textContent = `${requested}／${applied}`;
+      document.querySelector('#nidec-fan-duty').textContent = onOffOnly
+        ? (fan?.powered === true ? '運轉' : fan?.powered === false ? '停止' : '—')
+        : `${requested}／${applied}`;
+      document.querySelector('#nidec-fan-duty-label').textContent = onOffOnly ? '風扇輸出' : '要求／PWM 回讀';
+      if (onOffOnly) {
+        const minimumInput = document.querySelector('#nidec-minimum-duty');
+        if (minimumInput.value === '') minimumInput.value = '45'; // unused without speed control, but the saved profile still stores it
+      }
+      document.querySelector('#nidec-pwm-control').hidden = onOffOnly;
+      document.querySelector('#nidec-minimum-duty-field').hidden = onOffOnly;
       const gate = fan?.power_gate;
       document.querySelector('#nidec-fan-gate').textContent = gate?.enabled === true ? '導通'
         : gate?.enabled === false ? '關閉' : '讀取失敗';
@@ -1929,8 +1940,8 @@
       if (!nidecSliderActive && Number.isFinite(duty)) {
         slider.value = String(Math.round(Math.sqrt(Math.min(Math.max(duty, 0), 100) / 100) * 1000));
       }
-      document.querySelector('#nidec-pwm-readout').textContent =
-        Number.isFinite(duty) ? `實際占空比 ${duty.toFixed(1).replace(/\.0$/, '')}%` : '—';
+      document.querySelector('#nidec-pwm-readout').textContent = onOffOnly ? '僅開／關'
+        : Number.isFinite(duty) ? `實際占空比 ${duty.toFixed(1).replace(/\.0$/, '')}%` : '—';
       const warning = fan?.output_error || fan?.hardware_status_error
         ? fan.output_error || fan.hardware_status_error
         : protectedAuto && fan?.failsafe_reason === 'temperature_curve_not_configured'

@@ -64,6 +64,11 @@ GPIO18 是轉速命令，GPIO21 是低側主電流切斷閘，兩者可獨立設
 ## API
 
 - `GET /api/fan/status`、`POST /api/fan/mode`、`POST /api/fan/settings`：Pi 風扇。
+**目前為開／關控制（2026-10-05 實測）：**風扇只要 Q3 導通就全速運轉；GPIO23 的接腳無法被拉低，GPIO18 的 FG 只有不規則雜訊。
+因此 `fan.py` 的 `NIDEC_VARIABLE_SPEED` 與 `NIDEC_TACH_ENABLED` 預設為 `False`：PWM 輸入維持釋放（全速），只由 Q3 決定運轉與否，
+狀態回報 `control_capability: "on_off"`、`duty_percent` 只會是 0 或 100，轉速回讀停用，面板隱藏 PWM 拉桿。`/pwm` 會回 400。
+接線修好、占空比掃描確認轉速隨 PWM 變化後，把兩個旗標改回 `True` 即可恢復調速與 RPM。
+
 - `GET /api/nidec-fan/status`：溫度探頭、曲線、要求／回讀 PWM、Q3 與 FG RPM 狀態。
 - `POST /api/nidec-fan/mode`：`auto`、`full` 或 `stop`；`stop` 會把 PWM 歸零並關閉 Q3。
 - `POST /api/nidec-fan/duty`：`{"duty_percent":0..100}` 相容的整數百分比手動 PWM；不更動 Q3。

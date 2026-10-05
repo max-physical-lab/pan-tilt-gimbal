@@ -113,7 +113,7 @@ def test_q3_is_a_separate_power_cutoff_and_pwm_changes_speed() -> None:
     pwm = FakePwm(events)
     gate = FakePowerGate(events, enabled=True)
 
-    output = NidecFanOutput(pwm=pwm, power_gate=gate)  # type: ignore[arg-type]
+    output = NidecFanOutput(pwm=pwm, power_gate=gate, variable_speed=True)  # type: ignore[arg-type]
     assert events == ["gpio21:off", "pwm:0"]
     assert gate.enabled is False
 
@@ -148,7 +148,7 @@ def test_power_gate_stays_on_for_nonzero_speed_updates() -> None:
     events: list[str] = []
     pwm = FakePwm(events)
     gate = FakePowerGate(events, enabled=False)
-    output = NidecFanOutput(pwm=pwm, power_gate=gate)  # type: ignore[arg-type]
+    output = NidecFanOutput(pwm=pwm, power_gate=gate, variable_speed=True)  # type: ignore[arg-type]
 
     events.clear()
     assert output.set_duty(255) == 255
@@ -163,7 +163,7 @@ def test_manual_pwm_and_power_gate_have_independent_controls(tmp_path: Path) -> 
     events: list[str] = []
     pwm = FakePwm(events)
     gate = FakePowerGate(events, enabled=True)
-    output = NidecFanOutput(pwm=pwm, power_gate=gate)  # type: ignore[arg-type]
+    output = NidecFanOutput(pwm=pwm, power_gate=gate, variable_speed=True)  # type: ignore[arg-type]
     output.set_power_enabled(True)
     controller = NidecFanController(
         state_path=tmp_path / "missing-profile.json",
@@ -202,7 +202,7 @@ def test_power_gate_command_preserves_pwm_and_takes_output_out_of_auto(tmp_path:
     events: list[str] = []
     pwm = FakePwm(events)
     gate = FakePowerGate(events, enabled=False)
-    output = NidecFanOutput(pwm=pwm, power_gate=gate)  # type: ignore[arg-type]
+    output = NidecFanOutput(pwm=pwm, power_gate=gate, variable_speed=True)  # type: ignore[arg-type]
     controller = NidecFanController(
         state_path=tmp_path / "missing-profile.json",
         w1_root=tmp_path / "w1",
@@ -443,3 +443,97 @@ def test_tachometer_reports_unexpected_worker_exception(monkeypatch) -> None:
     assert status["line_request_active"] is False
     assert str(status["error"]).startswith("AttributeError:")
     assert "LineSettings" in str(status["error"])
+
+
+def _on_off_controller(tmp_path: Path, events: list[str], *, gate_on: bool = False):
+    pwm = FakePwm(events)
+    gate = FakePowerGate(events, enabled=gate_on)
+    output = NidecFanOutput(pwm=pwm, power_gate=gate)  # type: ignore[arg-type]
+    controller = NidecFanController(
+        state_path=tmp_path / "missing-profile.json",
+        w1_root=tmp_path / "w1",
+        output=output,
+        tachometer=FakeTachometer(),  # type: ignore[arg-type]
+    )
+    return pwm, gate, controller
+
+
+def test_default_nidec_output_is_on_off_with_pwm_released_to_full(tmp_path: Path) -> None:
+    events: list[str] = []
+    pwm, gate, controller = _on_off_controller(tmp_path, events)
+    try:
+        assert pwm.duty == 255 and pwm.duty_ns == 40_000  # PWM input stays released
+        status = controller.set_manual_duty(0)
+        assert gate.enabled is False and pwm.duty == 255
+        assert status["control_capability"] == "on_off"
+        assert status["speed_control_available"] is False
+        assert status["duty_percent"] == 0.0 and status["enabled"] is False
+        status = controller.set_manual_duty(37)
+        assert gate.enabled is True and pwm.duty == 255
+        assert status["duty_percent"] == 100.0 and status["enabled"] is True
+        assert "not measured" in status["feedback"]
+    finally:
+        controller.close()
+
+
+def test_on_off_nidec_rejects_nanosecond_pwm_and_power_endpoint_switches_q3(tmp_path: Path) -> None:
+    events: list[str] = []
+    pwm, gate, controller = _on_off_controller(tmp_path, events, gate_on=True)
+    try:
+        with pytest.raises(ValueError, match="speed control is unavailable"):
+            controller.set_manual_pwm_duty_ns(8_000)
+        assert pwm.duty_ns == 40_000
+        status = controller.set_power_enabled(False)
+        assert gate.enabled is False and status["mode"] == "manual"
+        assert status["duty_percent"] == 0.0
+        status = controller.set_power_enabled(True)
+        assert gate.enabled is True and status["duty_percent"] == 100.0
+        assert status["output_error"] is None
+    finally:
+        controller.close()
+
+
+def test_on_off_nidec_auto_switches_q3_with_the_curve(tmp_path: Path) -> None:
+    events: list[str] = []
+    probes = tmp_path / "w1"
+    write_probe(probes, "28-000000000001", 30.0)
+    write_probe(probes, "28-000000000002", 31.0)
+    state = tmp_path / "nidec-settings.json"
+    state.write_text(
+        json.dumps(
+            {
+                "start_temperature_c": 40.0,
+                "target_temperature_c": 60.0,
+                "minimum_duty_percent": 45,
+                "hysteresis_c": 2.0,
+            }
+        ),
+        encoding="utf-8",
+    )
+    pwm = FakePwm(events)
+    gate = FakePowerGate(events, enabled=True)
+    controller = NidecFanController(
+        state_path=state,
+        w1_root=probes,
+        output=NidecFanOutput(pwm=pwm, power_gate=gate),  # type: ignore[arg-type]
+        tachometer=FakeTachometer(),  # type: ignore[arg-type]
+        startup_kick_seconds=0.0,
+    )
+    try:
+        status = controller.set_mode("auto")
+        assert gate.enabled is False and status["power_gate"]["enabled"] is False  # type: ignore[index]
+        (probes / "28-000000000001" / "w1_slave").write_text(
+            "aa bb cc : crc=5e YES\naa bb t=55000\n", encoding="ascii"
+        )
+        status = controller.set_mode("auto")
+        assert gate.enabled is True and pwm.duty == 255
+    finally:
+        controller.close()
+
+
+def test_disabled_tachometer_reports_no_rpm() -> None:
+    from gimbalctl.fan import DisabledTachometer
+
+    status = DisabledTachometer().status()
+    assert status["available"] is False and status["rpm"] is None
+    assert status["signal_state"] == "disabled" and "disabled" in status["error"]

@@ -139,6 +139,17 @@ assert.deepEqual(calls[0], ['/api/nidec-fan/power', {enabled: true}]);
 assert.deepEqual(calls[1], ['/api/nidec-fan/pwm', {duty_ns: 10000}]);
 assert.deepEqual(calls[2], ['/api/nidec-fan/pwm', {duty_ns: 400}]);
 assert.equal(calls.length, 3);
+// without speed control the PWM slider, minimum PWM and fake RPM are hidden
+app.renderNidecFan({...fan('manual', true, 100), control_capability: 'on_off', powered: true});
+assert.equal(q('#nidec-pwm-control').hidden, true);
+assert.equal(q('#nidec-minimum-duty-field').hidden, true);
+assert.equal(q('#nidec-fan-duty').textContent, '運轉');
+assert.equal(q('#nidec-fan-duty-label').textContent, '風扇輸出');
+assert.match(q('#nidec-fan-rpm').textContent, /未測量/);
+assert.equal(q('#nidec-pwm-readout').textContent, '僅開／關');
+assert.equal(q('#nidec-minimum-duty').value, '45');
+app.renderNidecFan({...fan('manual', false, 0), control_capability: 'on_off', powered: false});
+assert.equal(q('#nidec-fan-duty').textContent, '停止');
 // returning to auto uses the mode API and clears the manual override
 lists['[data-nidec-view]'][0].l.click();
 await new Promise(r => setImmediate(r));
