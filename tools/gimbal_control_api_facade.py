@@ -163,7 +163,7 @@ class GimbalFacade:
             try:
                 preview = {name: float(query[name][0]) for name in ("pan", "tilt", "t_ref", "rate")}
                 preview["points"] = float(query.get("points", ["400"])[0])
-            except (KeyError, IndexError, TypeError, ValueError) as error:
+            except (KeyError, IndexError, TypeError, ValueError):
                 return self._error(HTTPStatus.BAD_REQUEST, ValueError("pan, tilt, t_ref and rate must be numbers"))
             return self._call("motion_preview.snapshot", preview, request_id)
         if path == "/api/events":
