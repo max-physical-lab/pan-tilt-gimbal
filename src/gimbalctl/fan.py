@@ -43,6 +43,7 @@ W1_DEVICES_ROOT = Path("/sys/bus/w1/devices")
 NIDEC_TACH_PULSES_PER_REVOLUTION = 1
 NIDEC_FAN_COUNT = 2
 GPIO_OPEN_DRAIN_FLAGS = 0x6
+TACH_WINDOW_SECONDS = 2.0
 
 
 class FanOutput(Protocol):
@@ -543,7 +544,7 @@ class TachometerMonitor:
     def status(self, *, now: float | None = None) -> dict[str, object]:
         current = time.monotonic() if now is None else now
         with self._lock:
-            events = [event for event in self._events if current - event <= 2.0]
+            events = [event for event in self._events if current - event <= TACH_WINDOW_SECONDS]
             error = self._error
             request = self._request
             worker = self._worker
@@ -591,6 +592,7 @@ class TachometerMonitor:
             "available": fresh,
             "rpm": rpm,
             "pulse_count_2s": len(events),
+            "measurement_window_seconds": TACH_WINDOW_SECONDS,
             "pulses_per_revolution": self._pulses_per_revolution,
             "age_seconds": age,
             "error": error,
