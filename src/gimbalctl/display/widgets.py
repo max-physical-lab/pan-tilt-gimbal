@@ -18,6 +18,7 @@ ACCENT = (105, 225, 194)
 WARNING = (255, 190, 86)
 ERROR = (255, 111, 124)
 RULE = (41, 54, 76)
+GLYPH_ADVANCE = 6  # 5x7 font advance at scale 1
 
 
 def draw_sparkline(
@@ -221,13 +222,11 @@ def draw_system_charts(canvas: Canvas, snapshot: dict[str, object], layout: Scre
         ("LOAD1", "load_1m", "", 0.2, _number(host.get("load_1m"))),
     )
     for rect, (label, key, unit, minimum_span, current) in zip(layout.charts, specs, strict=True):
-        canvas.text(rect.x, rect.y + 1, label, SECONDARY)
         value = (
             _compact_load(current)
             if key == "load_1m"
             else _compact_metric(current, unit, max_chars=rect.width // 12)
         )
-        canvas.text(rect.x, rect.y + 10, value, FOREGROUND, scale=2)
         raw = histories.get(key)
         buckets = tuple(
             HistoryBucket(
@@ -242,8 +241,16 @@ def draw_system_charts(canvas: Canvas, snapshot: dict[str, object], layout: Scre
             values.append(current)
         display_range = robust_display_range(values, minimum_span=minimum_span)
         low_high = _extrema_label(display_range, decimals=2 if key == "load_1m" else 1)
-        canvas.text(rect.x, rect.y + 23, low_high, SECONDARY)
-        graph = Rect(rect.x, rect.y + 30, rect.width, 18)
+        room = rect.width - (len(label) + 1) * GLYPH_ADVANCE
+        if len(low_high) * GLYPH_ADVANCE > room:
+            low_high = _extrema_label(display_range, decimals=0)
+        if len(low_high) * GLYPH_ADVANCE > room:
+            low_high = low_high.split(" ", 1)[1]  # keep the high mark when both cannot fit
+        # Three separate bands: label + range on one line, value, then the trend.
+        canvas.text(rect.x, rect.y, label, SECONDARY)
+        canvas.text(rect.right - len(low_high) * GLYPH_ADVANCE, rect.y, low_high, SECONDARY)
+        canvas.text(rect.x, rect.y + 10, value, FOREGROUND, scale=2)
+        graph = Rect(rect.x, rect.y + 28, rect.width, 20)
         draw_sparkline(canvas, graph, buckets, minimum=display_range.minimum,
                        maximum=display_range.maximum, color=ACCENT)
         _draw_clipped_extrema(canvas, graph, display_range)

@@ -218,14 +218,24 @@ def test_dashboard_text_hierarchy_fits_worst_case_values_and_labels() -> None:
         for x, y, right, bottom, _ in canvas.text_bounds
     )
     metric_values = ("999M+%", "999M+°C", "-999M+%", "999M+")
-    for tile, expected in zip(layout.charts, metric_values, strict=True):
+    labels = ("CPU", "TEMP", "RAM", "LOAD1")
+    for tile, expected, label_text in zip(layout.charts, metric_values, labels, strict=True):
         value_bounds = next(bounds for bounds in canvas.text_bounds if bounds[4] == expected)
-        graph = Rect(tile.x, tile.y + 30, tile.width, 18)
+        label = next(bounds for bounds in canvas.text_bounds if bounds[4] == label_text and bounds[0] == tile.x)
+        extrema = next(
+            bounds
+            for bounds in canvas.text_bounds
+            if bounds[1] == tile.y and tile.x <= bounds[0] < tile.right and bounds[4] != label_text
+        )
+        graph = Rect(tile.x, tile.y + 28, tile.width, 20)
         assert value_bounds[0] == tile.x
         assert value_bounds[2] <= tile.right
-        assert graph.y >= value_bounds[3]
-        extrema_label = next(bounds for bounds in canvas.text_bounds if bounds[4].startswith("L") and bounds[1] == tile.y + 23)
-        assert extrema_label[2] <= tile.right
+        # Three separate bands: label + range, then the value, then the trend.
+        assert extrema[2] <= tile.right
+        assert label[2] < extrema[0], "label and range share a row without touching"
+        assert extrema[3] < value_bounds[1] and label[3] < value_bounds[1]
+        assert value_bounds[3] < graph.y
+        assert graph.bottom <= tile.bottom
 
 
 @pytest.mark.parametrize(
