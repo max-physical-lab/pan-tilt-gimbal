@@ -195,6 +195,16 @@ def test_boot_loaded_nidec_overlay_is_detected_from_open_drain_gpio18(monkeypatc
     assert not deploy._nidec_pwm_overlay_active()
 
 
+def test_boot_loaded_w1_gpio_overlay_is_detected_from_kernel_bus_master(monkeypatch) -> None:
+    monkeypatch.setattr(deploy, "_overlay_loaded", lambda name: False)
+    monkeypatch.setattr(deploy, "_w1_bus_master_present", lambda: True)
+
+    assert deploy._w1_gpio_overlay_active()
+
+    monkeypatch.setattr(deploy, "_w1_bus_master_present", lambda: False)
+    assert not deploy._w1_gpio_overlay_active()
+
+
 def test_live_pwm_overlay_is_preserved_if_compiled_bytes_match(tmp_path: Path, monkeypatch) -> None:
     source = tmp_path / "overlay.dts"
     destination = tmp_path / "overlay.dtbo"

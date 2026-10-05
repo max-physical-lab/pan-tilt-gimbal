@@ -984,6 +984,21 @@ def _nidec_pwm_overlay_active() -> bool:
     return len(chips) == 1 and chips[0].get("flags") == OPEN_DRAIN_FLAGS
 
 
+def _w1_gpio_overlay_active() -> bool:
+    """Recognize a boot-applied w1-gpio overlay through its kernel bus master."""
+
+    try:
+        if _overlay_loaded(W1_OVERLAY_NAME):
+            return True
+    except DeployError:
+        pass
+    return _w1_bus_master_present()
+
+
+def _w1_bus_master_present() -> bool:
+    return any(Path("/sys/bus/w1/devices").glob("w1_bus_master*"))
+
+
 def _write_release_files(release_dir: Path, commit: str, release_id: str, hashes: dict[str, str]) -> None:
     artifact_map = {str(release_dir / path): hashes[path] for path in ARTIFACT_PATHS}
     record = {
@@ -1113,7 +1128,7 @@ def _snapshot(release_id: str, config: Path, overlays: Path) -> tuple[str, dict[
     snapshots["cpu_settings_before"] = _cpu_settings(old_fan)
     snapshots["nidec_fan_status_before"] = _nidec_status()
     snapshots["nidec_overlay_loaded_before"] = _nidec_pwm_overlay_active()
-    snapshots["w1_overlay_loaded_before"] = _overlay_loaded(W1_OVERLAY_NAME)
+    snapshots["w1_overlay_loaded_before"] = _w1_gpio_overlay_active()
     record = _seal({"schema": "pan-tilt-gimbal.fan-release-backup.v1", "release_id": release_id, "snapshots": snapshots}, "record_sha256")
     (backup_dir / "snapshot.json").write_text(json.dumps(record, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     (backup_dir / "snapshot.json").chmod(0o600)
@@ -1224,7 +1239,9 @@ def _runtime_checks(release_id: str, commit: str, hashes: dict[str, str], state:
     try:
         config, overlays = _boot_paths()
         checks["nidec_pwm_overlay_is_loaded_and_persistent"] = _nidec_pwm_overlay_active() and _config_contains_overlay(config, OVERLAY_NAME) and (overlays / f"{OVERLAY_NAME}.dtbo").is_file()
-        checks["one_wire_overlay_is_persistent"] = _config_contains_overlay(config, W1_OVERLAY_NAME)
+        checks["one_wire_overlay_is_persistent"] = (
+            _w1_gpio_overlay_active() and _config_contains_overlay(config, W1_OVERLAY_NAME)
+        )
         evidence["boot_config"] = str(config)
         evidence["overlay_directory"] = str(overlays)
     except (DeployError, OSError):
@@ -1326,7 +1343,7 @@ def _remote_apply(release_id: str, commit: str, hashes: dict[str, str], candidat
         if not _nidec_pwm_overlay_active():
             _load_dtoverlay(OVERLAY_NAME, overlays, load=True)
             new_overlay_added = True
-        if not _overlay_loaded(W1_OVERLAY_NAME):
+        if not _w1_gpio_overlay_active():
             _load_dtoverlay(W1_OVERLAY_NAME, overlays, load=True)
             new_w1_overlay_added = True
         _set_profile_from_previous(current_profile)
@@ -1415,7 +1432,7 @@ def _remote_rollback_locked(release_id: str, backup_dir: str) -> dict[str, Any]:
     config, overlays = _boot_paths()
     if not snapshots.get("nidec_overlay_loaded_before") and _overlay_loaded(OVERLAY_NAME):
         _load_dtoverlay(OVERLAY_NAME, overlays, load=False)
-    if not snapshots.get("w1_overlay_loaded_before") and _overlay_loaded(W1_OVERLAY_NAME):
+    if not snapshots.get("w1_overlay_loaded_before") and _w1_gpio_overlay_active():
         _load_dtoverlay(W1_OVERLAY_NAME, overlays, load=False)
     backup_path = Path(backup_dir)
     path_map = {
