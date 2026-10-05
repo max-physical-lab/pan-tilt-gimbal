@@ -300,6 +300,8 @@ MOTION_TRACE_MAX_SAMPLES = 16384
 # watchdog even considers a recovery action.
 STATUS_FAILSAFE_STREAK = 5
 CAN_RECOVERY_FAILURES = 3
+# After a recycle that could not confirm the drive's 0x01 disable, wait before trying again.
+CAN_RECYCLE_RETRY_BACKOFF_SECONDS = 10.0
 STATUS_LOCK_WAIT = 0.01
 # F6 is intentionally one-way. A separate 0x32 readback verifies the latest
 # value, but a single missed read must not cut a healthy physical supply.
@@ -2519,6 +2521,8 @@ class ApiState:
             return
         if any(axis.get("collision") for axis in axes):
             return
+        if time.monotonic() < getattr(self, "_can_recycle_retry_after", 0.0):
+            return
         with self._transport_lock:
             should_recycle = self._can_failure_streak >= CAN_RECOVERY_FAILURES
         if not should_recycle:
@@ -2558,6 +2562,7 @@ class ApiState:
                     )
                     with self._transport_lock:
                         self._can_failure_streak = 0
+                    self._can_recycle_retry_after = time.monotonic() + CAN_RECYCLE_RETRY_BACKOFF_SECONDS
                     return
         with self._transport_lock:
             self._can_transport_state = "recovering"

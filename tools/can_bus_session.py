@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import time
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Callable, Iterator, Protocol
 
 from gimbalctl.can_owner_runtime import CanOwnerRuntime
-from gimbalctl.gimbal_can import SlcanBus
+from gimbalctl.gimbal_can import GimbalCanError, SlcanBus
 from gimbalctl.gpio import GpioError
 
 
@@ -20,6 +21,12 @@ class EventRecorder(Protocol):
         reason: str,
         details: dict[str, object],
     ) -> object: ...
+
+
+# A powered drive that does not acknowledge the 0x01 disable costs the whole reconcile budget on
+# every session entry. Retrying that on each telemetry sweep starves every readback, so an
+# unanswered reconcile is not repeated for this long; sessions fail fast in the meantime.
+RECONCILE_RETRY_BACKOFF_SECONDS = 4.0
 
 
 @dataclass(frozen=True)
@@ -42,8 +49,10 @@ class CanBusSessionService:
     dispatcher.
     """
 
-    def __init__(self, ports: CanBusSessionPorts) -> None:
+    def __init__(self, ports: CanBusSessionPorts, clock: Callable[[], float] = time.monotonic) -> None:
         self._ports = ports
+        self._clock = clock
+        self._reconcile_retry_after = 0.0
         self._bus: SlcanBus | None = None
         self._owner: CanOwnerRuntime | None = None
 
@@ -80,7 +89,16 @@ class CanBusSessionService:
         if self._ports.motor_power_is_on():
             # A process restart cannot infer the drive's retained 0x01 state.
             # Reconcile before yielding so no poll can precede its ACK.
-            owner.reconcile_auto_return_disabled()
+            if self._clock() < self._reconcile_retry_after:
+                raise GimbalCanError("drive 0x01 reconcile is backing off after an unanswered attempt")
+            try:
+                owner.reconcile_auto_return_disabled()
+            except Exception:
+                self._reconcile_retry_after = self._clock() + RECONCILE_RETRY_BACKOFF_SECONDS
+                raise
+            self._reconcile_retry_after = 0.0
+        else:
+            self._reconcile_retry_after = 0.0
         try:
             yield bus
         except OSError:

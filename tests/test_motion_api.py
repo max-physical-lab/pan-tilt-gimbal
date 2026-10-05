@@ -3126,3 +3126,34 @@ def test_failed_recycle_consumes_its_attempt_instead_of_retrying_every_refresh()
     assert drops == [1], "one failed attempt resets the streak; the next needs fresh failures"
     assert api._can_failure_streak == 0
     assert "can_bus_recycle_deferred" in events
+
+
+def test_failed_recycle_backs_off_before_the_next_attempt(monkeypatch) -> None:
+    api = object.__new__(ApiState)
+    api._transport_lock = threading.Lock()
+    api._can_failure_streak = control_api_module.CAN_RECOVERY_FAILURES
+    api._can_transport_state = "degraded"
+    api._motor_command_gate = threading.Lock()
+    api._experiment_lock = threading.Lock()
+    api._experiment_session_id = None
+    api._experiment_motion_mode = None
+    api.io_lock = threading.Lock()
+    api._record_event = lambda *_args, **_kwargs: None
+    drops = []
+
+    def drop_bus():
+        drops.append(1)
+        raise AutoReturnCleanupError("disable ACK unconfirmed")
+
+    api._drop_bus = drop_bus
+    payload = {"motor_power": {"enabled": True}, "axes": [{"online": False}]}
+    clock = [1000.0]
+    monkeypatch.setattr(control_api_module.time, "monotonic", lambda: clock[0])
+    api._recycle_bus_if_needed(payload)
+    api._can_failure_streak = control_api_module.CAN_RECOVERY_FAILURES
+    api._recycle_bus_if_needed(payload)
+    assert drops == [1], "inside the backoff window the recycle is not retried"
+    clock[0] += control_api_module.CAN_RECYCLE_RETRY_BACKOFF_SECONDS + 1
+    api._can_failure_streak = control_api_module.CAN_RECOVERY_FAILURES
+    api._recycle_bus_if_needed(payload)
+    assert drops == [1, 1]

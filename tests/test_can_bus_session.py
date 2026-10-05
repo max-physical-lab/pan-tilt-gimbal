@@ -279,3 +279,39 @@ def test_failed_powered_owner_close_retains_bus_and_owner_for_safe_retry(
     assert service.current_bus() is harness.bus
     assert harness.drop_count == 0
     assert not any(call[0] == "bus_close" for call in harness.calls)
+
+
+def test_unanswered_reconcile_backs_off_so_sweeps_fail_fast_then_retry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    harness = Harness(motor_power_on=True)
+    now = [100.0]
+    service = harness.service(monkeypatch)
+    service._clock = lambda: now[0]
+    attempts = []
+
+    def unanswered() -> None:
+        attempts.append(now[0])
+        raise OSError("disable ACK missing")
+
+    harness.owner.reconcile_auto_return_disabled = unanswered
+    with pytest.raises(OSError):
+        with service.session():
+            pass
+    now[0] += 1.0
+    with pytest.raises(can_bus_session.GimbalCanError, match="backing off"):
+        with service.session():
+            pass
+    assert attempts == [100.0], "no second reconcile inside the backoff window"
+
+    now[0] += can_bus_session.RECONCILE_RETRY_BACKOFF_SECONDS
+    harness.owner.reconcile_auto_return_disabled = lambda: harness.calls.append(("reconcile_ok", harness.owner))
+    with service.session():
+        pass
+    assert ("reconcile_ok", harness.owner) in harness.calls
+
+    harness.motor_power_on = False
+    now[0] += 1.0
+    with service.session():
+        pass
+    assert service._reconcile_retry_after == 0.0
