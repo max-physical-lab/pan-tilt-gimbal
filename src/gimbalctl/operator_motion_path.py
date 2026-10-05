@@ -418,9 +418,14 @@ def _snapshot_axis_limits(axis_state: Mapping[str, Any]) -> AxisLimits | None:
         or not isinstance(angle_range, Mapping)
     ):
         return None
-    minimum = _finite_snapshot_number(angle_range.get("minimum"))
-    maximum = _finite_snapshot_number(angle_range.get("maximum"))
-    if minimum is None or maximum is None:
+    raw_minimum, raw_maximum = angle_range.get("minimum"), angle_range.get("maximum")
+    minimum = _finite_snapshot_number(raw_minimum)
+    maximum = _finite_snapshot_number(raw_maximum)
+    # An axis whose reference is not yet captured (Tilt) has no software range;
+    # duration planning only needs its velocity/acceleration/jerk envelope.
+    if (raw_minimum is None) != (raw_maximum is None) or (
+        raw_minimum is not None and (minimum is None or maximum is None)
+    ):
         return None
     try:
         return AxisLimits(

@@ -111,3 +111,29 @@ def test_each_request_retains_the_same_immutable_session_path() -> None:
     plan = Phase1StudyPlan(2.0, 0.5, (0.5, 0.5), path)
     assert plan.path is path
     assert path.round_trip_waypoints[0] == path.round_trip_waypoints[-1]
+
+
+def test_planner_path_metrics_accept_axis_without_captured_range() -> None:
+    """Tilt reports no position range until its reference is captured."""
+
+    from gimbalctl.operator_motion_path import planner_path_metrics
+
+    def axis(minimum, maximum):
+        return {
+            "max_velocity_degrees_per_second": 15.0,
+            "max_acceleration_degrees_per_second_squared": 20.0,
+            "max_jerk_degrees_per_second_cubed": 80.0,
+            "position_range_degrees": {"minimum": minimum, "maximum": maximum},
+        }
+
+    snapshot = {"axes": {"1": axis(-90.0, 90.0), "2": axis(None, None)}}
+    metrics = planner_path_metrics(snapshot, [{1: 20.0, 2: 10.0}, {1: 0.0, 2: 0.0}])
+    assert metrics.minimum_duration_seconds > 0
+
+    half_range = {"axes": {"1": axis(-90.0, 90.0), "2": axis(None, 5.0)}}
+    try:
+        planner_path_metrics(half_range, [{1: 20.0, 2: 10.0}])
+    except ValueError as error:
+        assert "invalid" in str(error)
+    else:
+        raise AssertionError("a half-specified range must stay invalid")
