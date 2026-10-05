@@ -3157,3 +3157,50 @@ def test_failed_recycle_backs_off_before_the_next_attempt(monkeypatch) -> None:
     api._can_failure_streak = control_api_module.CAN_RECOVERY_FAILURES
     api._recycle_bus_if_needed(payload)
     assert drops == [1, 1]
+
+
+def test_limits_and_preview_routes_expose_the_runtime_and_apply_panel_changes() -> None:
+    api = bare_api()
+    _capture_both_position_references(api)
+    server, thread, base_url = _serve_api(api)
+    try:
+        with urlopen(f"{base_url}/api/motion/limits", timeout=2) as response:
+            overview = json.load(response)
+        pan = overview["axes"]["1"]
+        assert pan["editable"] is True and pan["current"]["max_velocity_dps"] == 15.0
+        assert pan["f5"]["driver_max_motor_rpm"] == 3000
+
+        request = Request(
+            f"{base_url}/api/motion/limits",
+            data=json.dumps({"node_id": 1, "max_acceleration_dps2": 60.0, "max_jerk_dps3": 300.0}).encode(),
+            headers=_mutation_headers(),
+            method="POST",
+        )
+        with urlopen(request, timeout=2) as response:
+            changed = json.load(response)
+        assert changed["status"] == "ok" and changed["max_acceleration_dps2"] == 60.0
+        with urlopen(f"{base_url}/api/motion/limits", timeout=2) as response:
+            assert json.load(response)["axes"]["1"]["current"]["max_jerk_dps3"] == 300.0
+
+        too_high = Request(
+            f"{base_url}/api/motion/limits",
+            data=json.dumps({"node_id": 1, "max_velocity_dps": 5000}).encode(),
+            headers=_mutation_headers(),
+            method="POST",
+        )
+        with pytest.raises(HTTPError) as rejected:
+            urlopen(too_high, timeout=2)
+        assert rejected.value.code in {400, 409}
+
+        with urlopen(f"{base_url}/api/motion/position/preview?pan=30&tilt=20&t_ref=60&rate=100&points=120", timeout=2) as response:
+            preview = json.load(response)
+        assert preview["status"] == "ok" and len(preview["time"]) == 120
+        assert preview["axes"]["1"]["limits"]["max_acceleration_dps2"] == 60.0, "the preview uses the live limits"
+        assert preview["axes"]["1"]["position"][-1] == pytest.approx(30.0, abs=1e-5)
+        with pytest.raises(HTTPError) as bad:
+            urlopen(f"{base_url}/api/motion/position/preview?pan=30&tilt=20&t_ref=60&rate=250", timeout=2)
+        assert bad.value.code == 400
+    finally:
+        server.shutdown()
+        thread.join(timeout=2)
+        server.server_close()

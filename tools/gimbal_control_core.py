@@ -152,6 +152,18 @@ class ControlOperations:
             return HTTPStatus.OK, {"status": "ok", **state.motion_trace_snapshot(limit=limit, node_id=node_id)}
         if operation == "motion_path.snapshot":
             return HTTPStatus.OK, state.motion_path_status_snapshot()
+        if operation == "motion_limits.snapshot":
+            return HTTPStatus.OK, state.motion_limits_snapshot()
+        if operation == "motion_preview.snapshot":
+            waypoints = api._parse_motion_waypoints(
+                [{"pan_degrees": payload["pan"], "tilt_degrees": payload["tilt"]}]
+            )
+            return HTTPStatus.OK, state.preview_t_ref_path(
+                waypoints,
+                t_ref_seconds=api._parse_t_ref_seconds(payload["t_ref"]),
+                update_rate_hz=int(payload["rate"]),
+                points=int(payload["points"]),
+            )
         if operation == "motion.path":
             action_name = payload.get("action")
             if action_name == "start":
@@ -311,6 +323,13 @@ class ControlOperations:
             status, result = state.dispatch_motor_command(path, node_id, action)
             if status not in {HTTPStatus.CONFLICT, HTTPStatus.ACCEPTED}:
                 state.request_status_refresh()
+            return status, result
+        if operation == "motion.limits":
+            node_id = _required_int(payload, "node_id")
+            limits = {key: value for key, value in payload.items() if key != "node_id"}
+            status, result = state.dispatch_motion_command(
+                "/api/motion/limits", node_id, lambda: state.set_motion_limits(node_id, limits)
+            )
             return status, result
         if operation in {"motion.reference", "motion.target", "motion.stop", "motion.release"}:
             node_id = _required_int(payload, "node_id")

@@ -51,6 +51,7 @@ MUTATING_OPERATIONS = frozenset(
         "motion.target",
         "motion.stop",
         "motion.release",
+        "motion.limits",
         "motion.path",
         "experiment.start",
         "experiment.cancel",
@@ -63,6 +64,8 @@ ALLOWED_OPERATIONS = MUTATING_OPERATIONS | frozenset(
         "events.snapshot",
         "motion_trace.snapshot",
         "motion_path.snapshot",
+        "motion_limits.snapshot",
+        "motion_preview.snapshot",
         "experiment.snapshot",
         "release.snapshot",
     }

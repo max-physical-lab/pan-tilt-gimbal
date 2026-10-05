@@ -1363,6 +1363,24 @@ class ApiState:
     def set_planned_position_update_rate(self, update_rate_hz: int) -> dict[str, Any]:
         return self.position_control_service.set_planned_position_update_rate(update_rate_hz)
 
+    def motion_limits_snapshot(self) -> dict[str, Any]:
+        return self.position_control_service.motion_limits_snapshot()
+
+    def set_motion_limits(self, node_id: int, limits: dict[str, float]) -> dict[str, Any]:
+        return self.position_control_service.set_motion_limits(node_id, limits)
+
+    def preview_t_ref_path(
+        self,
+        waypoints: list[dict[int, float]],
+        *,
+        t_ref_seconds: float,
+        update_rate_hz: int,
+        points: int,
+    ) -> dict[str, Any]:
+        return self.position_control_service.preview_t_ref_path(
+            waypoints, t_ref_seconds=t_ref_seconds, update_rate_hz=update_rate_hz, points=points
+        )
+
     def stop_planned_position(self, node_id: int) -> dict[str, Any]:
         return self.position_control_service.stop_planned_position(node_id)
 
@@ -4972,6 +4990,12 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/motion/position/path/status":
                 self._json(HTTPStatus.OK, self.state.motion_path_status_snapshot())
                 return
+            if path == "/api/motion/limits":
+                self._json(HTTPStatus.OK, self.state.motion_limits_snapshot())
+                return
+            if path == "/api/motion/position/preview":
+                self._json(HTTPStatus.OK, self._motion_preview(parse_qs(urlparse(self.path).query)))
+                return
             if path == "/api/events":
                 query = parse_qs(urlparse(self.path).query)
                 raw_limit = query.get("limit", [str(EVENT_STATUS_LIMIT)])[0]
@@ -4988,6 +5012,21 @@ class Handler(BaseHTTPRequestHandler):
                 HTTPStatus.SERVICE_UNAVAILABLE,
                 {"status": "error", "error": type(exc).__name__, "message": str(exc)},
             )
+
+    def _motion_preview(self, query: dict[str, list[str]]) -> dict[str, Any]:
+        def number(name: str) -> float:
+            try:
+                return float(query[name][0])
+            except (KeyError, IndexError, ValueError) as exc:
+                raise ValueError(f"{name} must be a number") from exc
+
+        waypoints = _parse_motion_waypoints([{"pan_degrees": number("pan"), "tilt_degrees": number("tilt")}])
+        return self.state.preview_t_ref_path(
+            waypoints,
+            t_ref_seconds=_parse_t_ref_seconds(number("t_ref")),
+            update_rate_hz=int(number("rate")),
+            points=int(query.get("points", ["400"])[0]),
+        )
 
     def do_POST(self) -> None:  # noqa: N802
         self._active_request_id = f"req-{time.time_ns():x}"
@@ -5194,6 +5233,17 @@ class Handler(BaseHTTPRequestHandler):
                     "/api/motor/speed/heartbeat",
                 }:
                     self.state.request_status_refresh()
+                self._json(status, result)
+                return
+            elif path == "/api/motion/limits":
+                node_id = int(payload.get("node_id"))
+                fields = ("max_velocity_dps", "max_acceleration_dps2", "max_jerk_dps3", "f5_speed_command_scale")
+                limits = {key: payload[key] for key in fields if payload.get(key) is not None}
+                if not limits:
+                    raise ValueError("send at least one limit to change")
+                status, result = self.state.dispatch_motion_command(
+                    path, node_id, lambda: self.state.set_motion_limits(node_id, limits)
+                )
                 self._json(status, result)
                 return
             elif path in {

@@ -157,6 +157,15 @@ class GimbalFacade:
             return self._call("motion_trace.snapshot", payload, request_id)
         if path == "/api/motion/position/path/status":
             return self._call("motion_path.snapshot", {}, request_id)
+        if path == "/api/motion/limits":
+            return self._call("motion_limits.snapshot", {}, request_id)
+        if path == "/api/motion/position/preview":
+            try:
+                preview = {name: float(query[name][0]) for name in ("pan", "tilt", "t_ref", "rate")}
+                preview["points"] = float(query.get("points", ["400"])[0])
+            except (KeyError, IndexError, TypeError, ValueError) as error:
+                return self._error(HTTPStatus.BAD_REQUEST, ValueError("pan, tilt, t_ref and rate must be numbers"))
+            return self._call("motion_preview.snapshot", preview, request_id)
         if path == "/api/events":
             try:
                 limit = int(query.get("limit", [str(api.EVENT_STATUS_LIMIT)])[0])
@@ -320,6 +329,14 @@ class GimbalFacade:
             elif path == "/api/motion/position/release":
                 control_payload = {"node_id": int(payload.get("node_id"))}
                 operation = "motion.release"
+            elif path == "/api/motion/limits":
+                control_payload = {"node_id": int(payload.get("node_id"))}
+                for key in ("max_velocity_dps", "max_acceleration_dps2", "max_jerk_dps3", "f5_speed_command_scale"):
+                    if payload.get(key) is not None:
+                        control_payload[key] = self._required_number(payload, key)
+                if len(control_payload) == 1:
+                    raise ValueError("send at least one limit to change")
+                operation = "motion.limits"
             elif path == "/api/power/motor":
                 enabled = self._required_bool(payload, "enabled")
                 control_payload = {"enabled": enabled}

@@ -12,7 +12,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any, Protocol
 
-from gimbalctl.operator_motion_path import start_operator_t_ref_path
+from gimbalctl.operator_motion_path import preview_operator_t_ref_path, start_operator_t_ref_path
 from speed_lease_registry import SpeedLeaseRegistry
 
 
@@ -36,6 +36,10 @@ class MotionRuntimePort(Protocol):
     def request_stop(self, node_id: int) -> dict[str, Any]: ...
 
     def release_reference(self, node_id: int) -> dict[str, Any]: ...
+
+    def set_axis_limits(self, node_id: int, **limits: float) -> dict[str, Any]: ...
+
+    def limits_overview(self) -> dict[str, Any]: ...
 
 
 class LockPort(Protocol):
@@ -294,6 +298,47 @@ class PositionControlService:
             details={"node_id": node_id, **result},
         )
         return {"status": "ok", "motion": result}
+
+
+    def motion_limits_snapshot(self) -> dict[str, Any]:
+        return {"status": "ok", **self._ports.motion_runtime.limits_overview()}
+
+    def set_motion_limits(self, node_id: int, limits: Mapping[str, float]) -> dict[str, Any]:
+        """Change one idle, referenced axis's planner limits; they last until its reference is released."""
+
+        ports = self._ports
+        _validate_axis(node_id, ports.axes)
+        with ports.position_setpoint_gate:
+            try:
+                result = ports.motion_runtime.set_axis_limits(node_id, **limits)
+            except ValueError as exc:
+                return {"status": "blocked", "node_id": node_id, "reason": str(exc)}
+        ports.record_event(
+            "planned_position_limits_changed",
+            source="operator_panel",
+            reason="idle_axis_limits_selected_from_panel",
+            details=result,
+        )
+        ports.request_status_refresh()
+        return {"status": "ok", **result}
+
+    def preview_t_ref_path(
+        self,
+        waypoints: list[dict[int, float]],
+        *,
+        t_ref_seconds: float,
+        update_rate_hz: int,
+        points: int,
+    ) -> dict[str, Any]:
+        """The planner's own curves for a T_ref path; read-only, never touches motion state."""
+
+        return preview_operator_t_ref_path(
+            self._ports.motion_runtime.snapshot(),
+            waypoints,
+            t_ref_seconds=t_ref_seconds,
+            update_rate_hz=update_rate_hz,
+            points=points,
+        )
 
 
 def _validate_axis(node_id: int, axes: tuple[int, ...]) -> None:

@@ -2243,3 +2243,91 @@ def test_trace_lifecycle_preserves_deactivate_and_capture_reset_semantics() -> N
     assert speed["first_available_sequence"] is None
     assert encoder["latest_sequence"] == encoder["dropped_samples"] == 0
     assert encoder["first_available_sequence"] is None
+
+
+def _referenced_runtime() -> PlannedMotionRuntime:
+    runtime = PlannedMotionRuntime()
+    for node_id in (1, 2):
+        runtime.capture_reference(
+            node_id,
+            coordinate_counts=0,
+            speed_rpm=0,
+            minimum_angle_deg=-90 if node_id == 1 else None,
+            maximum_angle_deg=90 if node_id == 1 else None,
+            now=0.0,
+        )
+    return runtime
+
+
+def test_axis_limits_change_independently_and_reject_values_above_the_ceilings() -> None:
+    runtime = _referenced_runtime()
+    result = runtime.set_axis_limits(1, max_acceleration_dps2=50.0, max_jerk_dps3=400.0)
+    assert (result["max_velocity_dps"], result["max_acceleration_dps2"], result["max_jerk_dps3"]) == (15.0, 50.0, 400.0)
+    assert result["previous_max_acceleration_dps2"] == 20.0
+    axis = runtime.snapshot()["axes"]["1"]
+    assert axis["max_acceleration_degrees_per_second_squared"] == 50.0 and axis["max_jerk_degrees_per_second_cubed"] == 400.0
+    assert runtime.snapshot()["axes"]["2"]["max_acceleration_degrees_per_second_squared"] == 20.0
+    for field, value in (("max_velocity_dps", 961.0), ("max_acceleration_dps2", 1001.0), ("max_jerk_dps3", 10001.0), ("max_jerk_dps3", 0.0)):
+        with pytest.raises(ValueError, match="at most|greater than 0"):
+            runtime.set_axis_limits(1, **{field: value})
+    with pytest.raises(ValueError, match="f5_speed_command_scale"):
+        runtime.set_axis_limits(1, f5_speed_command_scale=1.5)
+    runtime.release_reference(1, now=0.1)
+    assert runtime.snapshot()["axes"]["1"]["max_acceleration_degrees_per_second_squared"] == 20.0, "release restores the defaults"
+
+
+def test_axis_limits_require_a_reference_and_an_idle_axis() -> None:
+    runtime = PlannedMotionRuntime()
+    with pytest.raises(ValueError, match="capture the position reference"):
+        runtime.set_axis_limits(1, max_velocity_dps=30.0)
+    runtime = _referenced_runtime()
+    runtime.set_waypoints([{1: 5.0, 2: 10.0}])
+    with pytest.raises(ValueError, match="idle and settled"):
+        runtime.set_axis_limits(1, max_velocity_dps=30.0)
+
+
+def test_limits_overview_reports_current_defaults_ceilings_and_f5_granularity() -> None:
+    runtime = _referenced_runtime()
+    runtime.set_axis_limits(2, max_velocity_dps=30.0)
+    overview = runtime.limits_overview()["axes"]
+    pan, tilt = overview["1"], overview["2"]
+    assert pan["editable"] and tilt["editable"]
+    assert tilt["current"]["max_velocity_dps"] == 30.0 and tilt["defaults"]["max_velocity_dps"] == 15.0
+    assert pan["ceilings"]["max_velocity_dps"] == MAX_CONFIGURABLE_POSITION_SPEED_DPS
+    # one F5 rpm step is 6 / ratio platform degrees per second: 1 for Pan (6:1), 1.5 for Tilt (4:1)
+    assert (pan["f5"]["one_rpm_step_platform_dps"], tilt["f5"]["one_rpm_step_platform_dps"]) == (1.0, 1.5)
+    assert pan["f5"]["speed_field_rpm"] == 14 and pan["f5"]["effective_platform_dps"] == 14.0
+    assert pan["f5"]["driver_max_motor_rpm"] == 3000
+    assert PlannedMotionRuntime().limits_overview()["axes"]["1"]["editable"] is False
+
+
+def test_t_ref_preview_is_the_planner_curve_without_touching_runtime_state() -> None:
+    from gimbalctl.operator_motion_path import preview_operator_t_ref_path
+
+    runtime = _referenced_runtime()
+    before = runtime.snapshot()
+    preview = preview_operator_t_ref_path(runtime.snapshot(), [{1: 30.0, 2: 60.0}], t_ref_seconds=60.0, update_rate_hz=100, points=200)
+    assert preview["status"] == "ok" and len(preview["time"]) == 200
+    assert preview["time"][0] == 0.0 and preview["time"][-1] == pytest.approx(preview["duration_seconds"], abs=1e-5)
+    pan, tilt = preview["axes"]["1"], preview["axes"]["2"]
+    assert (pan["position"][0], pan["position"][-1]) == (0.0, 30.0) and tilt["position"][-1] == pytest.approx(60.0, abs=1e-5)
+    assert pan["velocity"][0] == 0.0 and pan["velocity"][-1] == 0.0, "rest to rest"
+    assert max(pan["velocity"]) <= pan["limits"]["max_velocity_dps"] * 1.002 + 1e-6, "a feasible T_ref respects the cap"
+    assert preview["below_minimum"] is False and runtime.snapshot() == before
+
+    fast = preview_operator_t_ref_path(runtime.snapshot(), [{1: 30.0, 2: 60.0}], t_ref_seconds=0.5, update_rate_hz=100)
+    assert fast["below_minimum"] is True
+    assert fast["axes"]["2"]["peaks"]["velocity_degrees_per_second"] > 15.0, "an infeasible T_ref is shown, not hidden"
+
+
+def test_t_ref_preview_blocks_without_references_and_rejects_bad_arguments() -> None:
+    from gimbalctl.operator_motion_path import preview_operator_t_ref_path
+
+    blocked = preview_operator_t_ref_path(PlannedMotionRuntime().snapshot(), [{1: 5.0, 2: 5.0}], t_ref_seconds=3.0, update_rate_hz=100)
+    assert blocked["status"] == "blocked" and "reference" in blocked["reason"]
+    runtime = _referenced_runtime()
+    assert preview_operator_t_ref_path(runtime.snapshot(), [{1: 0.0, 2: 0.0}], t_ref_seconds=3.0, update_rate_hz=100)["status"] == "already_at_target"
+    with pytest.raises(ValueError, match="update_rate_hz"):
+        preview_operator_t_ref_path(runtime.snapshot(), [{1: 5.0, 2: 5.0}], t_ref_seconds=3.0, update_rate_hz=250)
+    with pytest.raises(ValueError, match="points"):
+        preview_operator_t_ref_path(runtime.snapshot(), [{1: 5.0, 2: 5.0}], t_ref_seconds=3.0, update_rate_hz=100, points=1)

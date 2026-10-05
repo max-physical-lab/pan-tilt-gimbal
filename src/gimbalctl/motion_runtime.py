@@ -27,6 +27,8 @@ from .motion_types import AxisLimits, MotionMode
 from .motion_axis_profiles import (
     EXPERIMENT_F5_SPEED_COMMAND_SCALE as EXPERIMENT_F5_SPEED_COMMAND_SCALE,
     F5_SPEED_PARAMETER_BASE_SUBDIVISION,
+    MAX_CONFIGURABLE_POSITION_ACCELERATION_DPS2,
+    MAX_CONFIGURABLE_POSITION_JERK_DPS3,
     MAX_CONFIGURABLE_POSITION_SPEED_DPS,
     PAN_F5_SPEED_COMMAND_SCALE as PAN_F5_SPEED_COMMAND_SCALE,
     TILT_F5_SPEED_COMMAND_SCALE as TILT_F5_SPEED_COMMAND_SCALE,
@@ -278,21 +280,54 @@ class PlannedMotionRuntime:
     ) -> dict[str, Any]:
         """Change one referenced axis velocity cap while it is safely idle."""
 
+        return self.set_axis_limits(
+            node_id,
+            max_velocity_dps=max_velocity_dps,
+            f5_speed_command_scale=f5_speed_command_scale,
+        )
+
+    @staticmethod
+    def _bounded_limit(name: str, value: object, ceiling: float) -> float:
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError(f"{name} must be a finite positive number")
+        number = float(value)
+        if not math.isfinite(number) or not 0.0 < number <= ceiling:
+            raise ValueError(f"{name} must be greater than 0 and at most {ceiling:g}")
+        return number
+
+    def set_axis_limits(
+        self,
+        node_id: int,
+        *,
+        max_velocity_dps: float | None = None,
+        max_acceleration_dps2: float | None = None,
+        max_jerk_dps3: float | None = None,
+        f5_speed_command_scale: float | None = None,
+    ) -> dict[str, Any]:
+        """Change planner limits and the F5 speed scale of one axis while it is idle.
+
+        Omitted fields keep their current value. Changes live until the axis reference is released
+        (which restores the profile defaults), never past a service restart.
+        """
+
         self._axis(node_id)
-        if isinstance(max_velocity_dps, bool) or not isinstance(max_velocity_dps, (int, float)):
-            raise ValueError("max_velocity_dps must be a finite positive number")
-        value = float(max_velocity_dps)
-        if not math.isfinite(value) or not 0.0 < value <= MAX_CONFIGURABLE_POSITION_SPEED_DPS:
-            raise ValueError(
-                f"max_velocity_dps must be greater than 0 and at most {MAX_CONFIGURABLE_POSITION_SPEED_DPS:g}"
-            )
         with self._lock:
             state = self._axes[node_id]
-            scale = (
-                state.f5_speed_command_scale
-                if f5_speed_command_scale is None
-                else f5_speed_command_scale
+            previous = state.limits
+            if state.reference_coordinate_counts is None or state.planner is None or previous is None:
+                raise ValueError("capture the position reference before changing its limits")
+            if state.state not in {"ready", "settled"} or self._position_controller.owns_path:
+                raise ValueError("limits can only change while the axis is idle and settled")
+            velocity = previous.max_velocity_dps if max_velocity_dps is None else self._bounded_limit(
+                "max_velocity_dps", max_velocity_dps, MAX_CONFIGURABLE_POSITION_SPEED_DPS
             )
+            acceleration = previous.max_acceleration_dps2 if max_acceleration_dps2 is None else self._bounded_limit(
+                "max_acceleration_dps2", max_acceleration_dps2, MAX_CONFIGURABLE_POSITION_ACCELERATION_DPS2
+            )
+            jerk = previous.max_jerk_dps3 if max_jerk_dps3 is None else self._bounded_limit(
+                "max_jerk_dps3", max_jerk_dps3, MAX_CONFIGURABLE_POSITION_JERK_DPS3
+            )
+            scale = state.f5_speed_command_scale if f5_speed_command_scale is None else f5_speed_command_scale
             if (
                 isinstance(scale, bool)
                 or not isinstance(scale, (int, float))
@@ -301,27 +336,21 @@ class PlannedMotionRuntime:
             ):
                 raise ValueError("f5_speed_command_scale must be finite and in (0, 1]")
             scale = float(scale)
-            if state.reference_coordinate_counts is None or state.planner is None:
-                raise ValueError("capture the position reference before changing its velocity cap")
-            if state.state not in {"ready", "settled"} or self._position_controller.owns_path:
-                raise ValueError("velocity cap can only change while the axis is idle and settled")
-            previous = state.limits
-            assert previous is not None
             current_position = (
                 state.last_reference.position_deg
                 if state.last_reference is not None
                 else state.planner.position_deg
             )
             limits = AxisLimits(
-                max_velocity_dps=value,
-                max_acceleration_dps2=previous.max_acceleration_dps2,
-                max_jerk_dps3=previous.max_jerk_dps3,
+                max_velocity_dps=velocity,
+                max_acceleration_dps2=acceleration,
+                max_jerk_dps3=jerk,
                 minimum_angle_deg=previous.minimum_angle_deg,
                 maximum_angle_deg=previous.maximum_angle_deg,
             )
             limits.validate_angle(current_position)
             speed_command_value = _f5_speed_limit_rpm(
-                value,
+                velocity,
                 state.profile.gear_reduction_ratio,
                 motor_subdivision=state.motor_subdivision,
                 speed_command_scale=scale,
@@ -331,29 +360,70 @@ class PlannedMotionRuntime:
                 speed_command_scale=scale,
                 current_position=current_position,
             )
+            effective_rpm = speed_command_value * F5_SPEED_PARAMETER_BASE_SUBDIVISION / state.motor_subdivision
             return {
                 "node_id": node_id,
                 "previous_max_velocity_dps": previous.max_velocity_dps,
-                "max_velocity_dps": value,
-                "max_acceleration_dps2": limits.max_acceleration_dps2,
-                "max_jerk_dps3": limits.max_jerk_dps3,
+                "previous_max_acceleration_dps2": previous.max_acceleration_dps2,
+                "previous_max_jerk_dps3": previous.max_jerk_dps3,
+                "max_velocity_dps": velocity,
+                "max_acceleration_dps2": acceleration,
+                "max_jerk_dps3": jerk,
                 "f5_speed_limit_rpm": speed_command_value,
                 "f5_speed_command_value": speed_command_value,
                 "f5_speed_command_scale": state.f5_speed_command_scale,
                 "motor_subdivision": state.motor_subdivision,
-                "f5_effective_speed_limit_motor_rpm": (
-                    speed_command_value
-                    * F5_SPEED_PARAMETER_BASE_SUBDIVISION
-                    / state.motor_subdivision
-                ),
-                "f5_effective_speed_limit_degrees_per_second": (
-                    speed_command_value
-                    * F5_SPEED_PARAMETER_BASE_SUBDIVISION
-                    / state.motor_subdivision
-                    * 6.0
-                    / state.profile.gear_reduction_ratio
-                ),
+                "f5_effective_speed_limit_motor_rpm": effective_rpm,
+                "f5_effective_speed_limit_degrees_per_second": effective_rpm * 6.0 / state.profile.gear_reduction_ratio,
             }
+
+    def limits_overview(self) -> dict[str, Any]:
+        """Current, default and ceiling values per axis, with the F5 granularity they imply."""
+
+        with self._lock:
+            axes: dict[str, Any] = {}
+            for node_id, state in self._axes.items():
+                current = state.limits or state.profile.limits
+                default = state.profile.limits
+                speed_rpm = self._position_speed_limit_rpm(state)
+                ratio = state.profile.gear_reduction_ratio
+                axes[str(node_id)] = {
+                    "node_id": node_id,
+                    "editable": (
+                        state.reference_coordinate_counts is not None
+                        and state.state in {"ready", "settled"}
+                        and not self._position_controller.owns_path
+                    ),
+                    "reference_captured": state.reference_coordinate_counts is not None,
+                    "current": {
+                        "max_velocity_dps": current.max_velocity_dps,
+                        "max_acceleration_dps2": current.max_acceleration_dps2,
+                        "max_jerk_dps3": current.max_jerk_dps3,
+                        "f5_speed_command_scale": state.f5_speed_command_scale,
+                    },
+                    "defaults": {
+                        "max_velocity_dps": default.max_velocity_dps,
+                        "max_acceleration_dps2": default.max_acceleration_dps2,
+                        "max_jerk_dps3": default.max_jerk_dps3,
+                        "f5_speed_command_scale": state.profile.f5_speed_command_scale,
+                    },
+                    "ceilings": {
+                        "max_velocity_dps": MAX_CONFIGURABLE_POSITION_SPEED_DPS,
+                        "max_acceleration_dps2": MAX_CONFIGURABLE_POSITION_ACCELERATION_DPS2,
+                        "max_jerk_dps3": MAX_CONFIGURABLE_POSITION_JERK_DPS3,
+                        "f5_speed_command_scale": 1.0,
+                    },
+                    "f5": {
+                        "speed_field_rpm": speed_rpm,
+                        "effective_motor_rpm": speed_rpm * F5_SPEED_PARAMETER_BASE_SUBDIVISION / state.motor_subdivision,
+                        "effective_platform_dps": speed_rpm * F5_SPEED_PARAMETER_BASE_SUBDIVISION / state.motor_subdivision * 6.0 / ratio,
+                        "one_rpm_step_platform_dps": 6.0 / ratio,
+                        "driver_max_motor_rpm": 3000,
+                        "gear_reduction_ratio": ratio,
+                        "acceleration_parameter": POSITION_F5_ACCELERATION,
+                    },
+                }
+            return {"axes": axes}
 
     @staticmethod
     def _position_speed_limit_rpm(state: _AxisMotionState) -> int:

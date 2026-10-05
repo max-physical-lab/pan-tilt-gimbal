@@ -82,31 +82,11 @@ class CoordinatedMotionRuntimePort(Protocol):
     ) -> dict[str, Any]: ...
 
 
-def plan_operator_t_ref_path(
+def _captured_start_and_limits(
     motion_snapshot: Mapping[str, Any],
-    waypoints: Sequence[Mapping[int, float]],
-    *,
-    t_ref_seconds: float,
-) -> OperatorTRefPathScale:
-    """Derive a requested path duration from settled software coordinates.
-
-    This function does not change runtime or hardware state. Hardware safety,
-    control ownership, and update-rate selection stay in the API/control
-    adapter; the coordinated motion runtime remains responsible for validating
-    ranges and constructing the actual profile.
-    """
-
-    if (
-        isinstance(t_ref_seconds, bool)
-        or not isinstance(t_ref_seconds, (int, float))
-    ):
-        raise ValueError("t_ref_seconds must be a finite positive number")
-    try:
-        t_ref = float(t_ref_seconds)
-    except OverflowError as exc:
-        raise ValueError("t_ref_seconds must be a finite positive number") from exc
-    if not math.isfinite(t_ref) or t_ref <= 0.0:
-        raise ValueError("t_ref_seconds must be a finite positive number")
+    t_ref: float,
+) -> tuple[dict[int, float], dict[int, AxisLimits]] | OperatorTRefPathScale:
+    """Start coordinates and limits of both settled referenced axes, or the blocking reason."""
 
     axes = motion_snapshot.get("axes")
     if not isinstance(axes, Mapping):
@@ -157,6 +137,40 @@ def plan_operator_t_ref_path(
                 f"configured planner limits for axis {node_id} are unavailable",
             )
         limits_by_axis[node_id] = axis_limits
+
+    return start_coordinates, limits_by_axis
+
+
+def plan_operator_t_ref_path(
+    motion_snapshot: Mapping[str, Any],
+    waypoints: Sequence[Mapping[int, float]],
+    *,
+    t_ref_seconds: float,
+) -> OperatorTRefPathScale:
+    """Derive a requested path duration from settled software coordinates.
+
+    This function does not change runtime or hardware state. Hardware safety,
+    control ownership, and update-rate selection stay in the API/control
+    adapter; the coordinated motion runtime remains responsible for validating
+    ranges and constructing the actual profile.
+    """
+
+    if (
+        isinstance(t_ref_seconds, bool)
+        or not isinstance(t_ref_seconds, (int, float))
+    ):
+        raise ValueError("t_ref_seconds must be a finite positive number")
+    try:
+        t_ref = float(t_ref_seconds)
+    except OverflowError as exc:
+        raise ValueError("t_ref_seconds must be a finite positive number") from exc
+    if not math.isfinite(t_ref) or t_ref <= 0.0:
+        raise ValueError("t_ref_seconds must be a finite positive number")
+
+    captured = _captured_start_and_limits(motion_snapshot, t_ref)
+    if isinstance(captured, OperatorTRefPathScale):
+        return captured
+    start_coordinates, limits_by_axis = captured
 
     motor_coordinates_change = any(
         waypoint[node_id] != start_coordinates[node_id]
@@ -437,3 +451,78 @@ def _snapshot_axis_limits(axis_state: Mapping[str, Any]) -> AxisLimits | None:
         )
     except ValueError:
         return None
+
+
+PREVIEW_MAX_POINTS = 1000
+
+
+def _rounded(values: Sequence[float]) -> list[float]:
+    return [round(value, 6) for value in values]
+
+
+def preview_operator_t_ref_path(
+    motion_snapshot: Mapping[str, Any],
+    waypoints: Sequence[Mapping[int, float]],
+    *,
+    t_ref_seconds: float,
+    update_rate_hz: int,
+    points: int = 400,
+) -> dict[str, Any]:
+    """Plan the T_ref path exactly as it would run, without changing any state.
+
+    The result is the planner's own position, velocity, acceleration and jerk for both axes on a
+    uniform time grid, plus the limits and F5 granularity the drive will actually apply.
+    """
+
+    if isinstance(update_rate_hz, bool) or not isinstance(update_rate_hz, int) or update_rate_hz not in SUPPORTED_POSITION_UPDATE_RATES_HZ:
+        raise ValueError("update_rate_hz is not supported by the position runtime")
+    if isinstance(points, bool) or not isinstance(points, int) or not 2 <= points <= PREVIEW_MAX_POINTS:
+        raise ValueError(f"points must be an integer from 2 to {PREVIEW_MAX_POINTS}")
+    scale = plan_operator_t_ref_path(motion_snapshot, waypoints, t_ref_seconds=t_ref_seconds)
+    if scale.status == "blocked":
+        return {"status": "blocked", "reason": scale.reason}
+    if scale.status == "already_at_target":
+        return {"status": "already_at_target", "reason": "the target equals the current pose"}
+    captured = _captured_start_and_limits(motion_snapshot, scale.t_ref_seconds)
+    assert not isinstance(captured, OperatorTRefPathScale)
+    start, limits = captured
+    planner = CoordinatedWaypointPlanner(
+        limits, start, waypoints, requested_duration_seconds=scale.requested_duration_seconds
+    )
+    duration = planner.duration_seconds
+    times = [duration * index / (points - 1) for index in range(points)]
+    samples = [planner.sample(moment) for moment in times]
+    snapshot = planner.snapshot()
+    axes: dict[str, Any] = {}
+    for node_id in planner.axes:
+        state = motion_snapshot["axes"][str(node_id)]
+        axes[str(node_id)] = {
+            "start": start[node_id],
+            "target": planner.points[-1][node_id],
+            "position": _rounded([row[node_id][0] for row in samples]),
+            "velocity": _rounded([row[node_id][1] for row in samples]),
+            "acceleration": _rounded([row[node_id][2] for row in samples]),
+            "jerk": _rounded([row[node_id][3] for row in samples]),
+            "limits": {
+                "max_velocity_dps": limits[node_id].max_velocity_dps,
+                "max_acceleration_dps2": limits[node_id].max_acceleration_dps2,
+                "max_jerk_dps3": limits[node_id].max_jerk_dps3,
+            },
+            "f5_effective_velocity_dps": state.get("f5_effective_speed_limit_degrees_per_second"),
+            "f5_speed_limit_rpm": state.get("f5_speed_limit_rpm"),
+            "peaks": snapshot["planned_peaks_by_axis"][str(node_id)],
+        }
+    return {
+        "status": "ok",
+        "update_rate_hz": update_rate_hz,
+        "duration_seconds": duration,
+        "requested_duration_seconds": scale.requested_duration_seconds,
+        "minimum_duration_seconds": planner.minimum_duration_seconds,
+        "below_minimum": scale.requested_duration_seconds < planner.minimum_duration_seconds,
+        "time_scaling": scale.diagnostics(
+            update_rate_hz=update_rate_hz,
+            planner_minimum_duration_seconds=planner.minimum_duration_seconds,
+        ),
+        "time": _rounded(times),
+        "axes": axes,
+    }

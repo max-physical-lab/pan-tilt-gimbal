@@ -796,3 +796,29 @@ def test_http_retry_returns_first_rpc_result_and_conflicting_payload_never_repla
     assert "different operation or payload" in conflict_body["message"]
     assert len(control_actions) == 1
     assert control_actions[0][2] == key
+
+
+def test_limits_routes_proxy_one_read_and_one_mutation_and_preview_validates_its_query() -> None:
+    client = FakeRpcClient({"http_status": 200, "body": {"status": "ok"}, "runtime": {}})
+    facade = facade_module.GimbalFacade(client, {})
+
+    reply = facade.post(
+        "/api/motion/limits",
+        {"node_id": 1, "max_jerk_dps3": 250, "max_velocity_dps": None},
+        "limits-req-001",
+        "100.64.0.8",
+    )
+    assert reply.status == HTTPStatus.OK
+    operation, payload = client.calls[-1][0], client.calls[-1][1]
+    assert operation == "motion.limits" and payload == {"node_id": 1, "max_jerk_dps3": 250.0}
+
+    empty = facade.post("/api/motion/limits", {"node_id": 1}, "limits-req-002", "100.64.0.8")
+    assert empty.status == HTTPStatus.BAD_REQUEST
+
+    facade.get("/api/motion/limits", {}, "limits-req-003")
+    assert client.calls[-1][0] == "motion_limits.snapshot"
+    facade.get("/api/motion/position/preview", {"pan": ["30"], "tilt": ["20"], "t_ref": ["60"], "rate": ["100"]}, "limits-req-004")
+    assert client.calls[-1][0] == "motion_preview.snapshot"
+    assert client.calls[-1][1] == {"pan": 30.0, "tilt": 20.0, "t_ref": 60.0, "rate": 100.0, "points": 400.0}
+    bad = facade.get("/api/motion/position/preview", {"pan": ["x"]}, "limits-req-005")
+    assert bad.status == HTTPStatus.BAD_REQUEST
