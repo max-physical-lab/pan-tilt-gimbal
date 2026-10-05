@@ -301,6 +301,11 @@ class EncoderFeedback:
                 disable_failures.append(f"node 0x{node_id:03x}: {error}")
 
         if disable_failures:
+            # The service stays started with RX ownership, so it is not closed: leaving
+            # `_closing` set would make every later command fail with "is closing" and no
+            # reconcile could ever succeed once the drive answers again.
+            with self._condition:
+                self._closing = False
             raise AutoReturnCleanupError(
                 "auto-return disable is unconfirmed; RX ownership remains active for retry: "
                 + "; ".join(disable_failures)

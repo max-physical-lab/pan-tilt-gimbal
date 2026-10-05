@@ -2544,7 +2544,21 @@ class ApiState:
                 with self._experiment_lock:
                     if self._experiment_session_id is not None:
                         return
-                self._drop_bus()
+                try:
+                    self._drop_bus()
+                except AutoReturnCleanupError as error:
+                    # The drive cannot acknowledge the 0x01 disable (not booted, unpowered or
+                    # unwired). The owner keeps RX for a later reconcile, so this attempt is
+                    # spent: failures must accumulate again before the next recycle.
+                    self._record_event(
+                        "can_bus_recycle_deferred",
+                        source="transport",
+                        reason="auto_return_disable_unconfirmed",
+                        details={"error": str(error), "owner_retained": True},
+                    )
+                    with self._transport_lock:
+                        self._can_failure_streak = 0
+                    return
         with self._transport_lock:
             self._can_transport_state = "recovering"
             self._can_failure_streak = 0
@@ -3231,37 +3245,59 @@ class ApiState:
             if self._status_stop.is_set():
                 return
             try:
-                payload = self.motor_status()
-            except StatusBusy:
-                # Keep the last known-good snapshot. A slider/stop/enable
-                # command must not wait behind a full telemetry sweep.
-                continue
-            except (GimbalCanError, GpioError, OSError) as exc:
+                self._refresh_status_once()
+            except Exception as exc:  # noqa: BLE001 - a dead status thread freezes every readback
                 try:
-                    motor_power_payload = _gpio_payload(self.motor_power.read())
-                except GpioError as gpio_exc:
-                    motor_power_payload = _gpio_error_payload(MOTOR_POWER_GPIO, gpio_exc)
-                fan_payload = _fan_payload()
-                payload = {
-                    "channel": self.channel or "auto",
-                    "max_speed_rpm": MAX_SPEED_RPM,
-                    "motor_power": motor_power_payload,
-                    "fan": fan_payload,
-                    "axes": [_error_axis(node_id, metadata, exc) for node_id, metadata in AXES.items()],
-                    "encoder_feedback": self._encoder_feedback_payload(),
-                    "status_refreshing": False,
-                }
-                payload["readiness"] = _readiness_payload(payload["motor_power"], payload["axes"])
-            self._update_can_transport_health(payload)
+                    self._record_event(
+                        "status_refresh_failed",
+                        source="status_loop",
+                        reason=f"{type(exc).__name__}: {exc}",
+                        details={},
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
+
+    def _refresh_status_once(self) -> None:
+        try:
+            payload = self.motor_status()
+        except StatusBusy:
+            # Keep the last known-good snapshot. A slider/stop/enable
+            # command must not wait behind a full telemetry sweep.
+            return
+        except (GimbalCanError, GpioError, OSError) as exc:
+            try:
+                motor_power_payload = _gpio_payload(self.motor_power.read())
+            except GpioError as gpio_exc:
+                motor_power_payload = _gpio_error_payload(MOTOR_POWER_GPIO, gpio_exc)
+            fan_payload = _fan_payload()
+            payload = {
+                "channel": self.channel or "auto",
+                "max_speed_rpm": MAX_SPEED_RPM,
+                "motor_power": motor_power_payload,
+                "fan": fan_payload,
+                "axes": [_error_axis(node_id, metadata, exc) for node_id, metadata in AXES.items()],
+                "encoder_feedback": self._encoder_feedback_payload(),
+                "status_refreshing": False,
+            }
+            payload["readiness"] = _readiness_payload(payload["motor_power"], payload["axes"])
+        self._update_can_transport_health(payload)
+        try:
             self._recycle_bus_if_needed(payload)
-            self._observe_status_health(payload)
-            payload["safety"] = self._speed_safety_payload()
-            payload["can_transport"] = self._can_transport_payload()
-            payload["encoder_feedback"] = self._encoder_feedback_payload()
-            payload["status_refreshing"] = False
-            with self._status_lock:
-                self._status_payload = payload
-                self._status_updated_at = time.monotonic()
+        except Exception as exc:  # noqa: BLE001 - recovery trouble must not stop the readback
+            self._record_event(
+                "can_bus_recycle_failed",
+                source="transport",
+                reason=f"{type(exc).__name__}: {exc}",
+                details={},
+            )
+        self._observe_status_health(payload)
+        payload["safety"] = self._speed_safety_payload()
+        payload["can_transport"] = self._can_transport_payload()
+        payload["encoder_feedback"] = self._encoder_feedback_payload()
+        payload["status_refreshing"] = False
+        with self._status_lock:
+            self._status_payload = payload
+            self._status_updated_at = time.monotonic()
 
     def close(self) -> None:
         if self._shutdown_started_at is None:

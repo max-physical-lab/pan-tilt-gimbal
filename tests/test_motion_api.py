@@ -3051,3 +3051,78 @@ def test_speed_ladder_manifest_and_artifact_routes_remain_read_only(tmp_path: Pa
         server.shutdown()
         server.server_close()
         thread.join(timeout=2)
+
+
+def _status_loop_api(recycle):
+    api = object.__new__(ApiState)
+    api._status_stop = threading.Event()
+    api._status_wakeup = threading.Event()
+    api._status_lock = threading.Lock()
+    api._status_payload = None
+    api._status_updated_at = None
+    iterations = []
+
+    def motor_status():
+        iterations.append(len(iterations))
+        if len(iterations) >= 3:
+            api._status_stop.set()
+        return {"axes": [], "motor_power": {"enabled": True}}
+
+    api.motor_status = motor_status
+    api._update_can_transport_health = lambda payload: None
+    api._recycle_bus_if_needed = recycle
+    api._observe_status_health = lambda payload: None
+    api._speed_safety_payload = lambda: {}
+    api._can_transport_payload = lambda: {"state": "degraded"}
+    api._encoder_feedback_payload = lambda: {}
+    api._record_event = lambda *_args, **_kwargs: None
+    api._status_wakeup.set()
+    return api, iterations
+
+
+@pytest.mark.parametrize("failure", [AutoReturnCleanupError("disable ACK unconfirmed"), RuntimeError("unexpected")])
+def test_status_loop_survives_a_failing_bus_recycle(monkeypatch, failure) -> None:
+    """A dead status thread freezes every readback; a recycle failure must never kill it."""
+
+    def recycle(payload):
+        raise failure
+
+    api, iterations = _status_loop_api(recycle)
+    monkeypatch.setattr(control_api_module, "STATUS_REFRESH_INTERVAL", 0.001)
+    thread = threading.Thread(target=api._status_loop, daemon=True)
+    thread.start()
+    for _ in range(100):
+        api._status_wakeup.set()
+        thread.join(timeout=0.02)
+        if not thread.is_alive():
+            break
+    assert not thread.is_alive() and len(iterations) >= 3
+    assert api._status_payload is not None, "the loop kept publishing snapshots"
+
+
+def test_failed_recycle_consumes_its_attempt_instead_of_retrying_every_refresh() -> None:
+    api = object.__new__(ApiState)
+    api._transport_lock = threading.Lock()
+    api._can_failure_streak = control_api_module.CAN_RECOVERY_FAILURES
+    api._can_transport_state = "degraded"
+    api._motor_command_gate = threading.Lock()
+    api._experiment_lock = threading.Lock()
+    api._experiment_session_id = None
+    api._experiment_motion_mode = None
+    api.io_lock = threading.Lock()
+    events = []
+    api._record_event = lambda name, **kwargs: events.append(name)
+    drops = []
+
+    def drop_bus():
+        drops.append(1)
+        raise AutoReturnCleanupError("disable ACK unconfirmed")
+
+    api._drop_bus = drop_bus
+    payload = {"motor_power": {"enabled": True}, "axes": [{"online": False}]}
+    api._recycle_bus_if_needed(payload)
+    api._recycle_bus_if_needed(payload)
+
+    assert drops == [1], "one failed attempt resets the streak; the next needs fresh failures"
+    assert api._can_failure_streak == 0
+    assert "can_bus_recycle_deferred" in events

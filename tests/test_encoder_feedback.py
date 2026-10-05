@@ -1008,3 +1008,26 @@ def test_slcan_owner_mutation_waits_for_inflight_receive(monkeypatch, mutation: 
         assert bus._current_receive_owner() is owner
     else:
         assert bus._current_receive_owner() is None
+
+
+def test_failed_disable_cleanup_leaves_the_service_usable_for_a_later_retry() -> None:
+    """A drive that cannot answer yet must not wedge the owner as permanently 'closing'."""
+
+    from gimbalctl.encoder_feedback import AutoReturnCleanupError
+
+    bus = FakeCanBus()
+    feedback = EncoderFeedback(bus, axis_to_node={1: 1}, receive_timeout=0.003)
+    feedback.start()
+    bus.drop_disable_ack = True
+    with pytest.raises(AutoReturnCleanupError):
+        feedback.close()
+    assert bus.owner is not None, "RX ownership must remain for the retry"
+
+    # The drive wakes up: a normal reconcile must work again instead of raising "is closing".
+    bus.drop_disable_ack = False
+    time.sleep(0.2)  # the failed 0x01 key is quarantined for its timeout
+    feedback.configure_auto_return(1, period_ms=0, timeout=0.5)
+    assert feedback.metrics().axes[1].auto_return_state == "disabled"
+
+    feedback.close()
+    assert bus.owner is None
