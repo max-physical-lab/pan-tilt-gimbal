@@ -513,6 +513,8 @@ def test_control_runtime_preflight_checks_legacy_speed_ladder_only_during_transi
     for state in ("idle", "completed", "cancelled", "failed"):
         payload["gimbal"]["motion_speed_ladder"] = {"state": state}
         assert ladder_terminal(payload) is True
+    payload["gimbal"]["motion_speed_ladder"] = {}
+    assert ladder_terminal(payload) is False
     payload["gimbal"]["motion_speed_ladder"] = None
     assert ladder_terminal(payload) is False
     payload["gimbal"]["motion_speed_ladder"] = {"state": "running"}
@@ -1588,7 +1590,10 @@ def test_control_runtime_apply_requires_full_receipt_and_records_rollback_backup
     component = next(item for item in manifest["components"] if item["id"] == "gimbal-control-runtime")
     release_id = release._release_id(component, manifest["commit"])
     preflight_path = tmp_path / "preflight.json"
-    preflight_path.write_text(json.dumps(make_control_runtime_preflight(manifest)), encoding="utf-8")
+    preflight = make_control_runtime_preflight(manifest)
+    assert set(preflight["checks"]) == release.CONTROL_RUNTIME_PREFLIGHT_CHECKS
+    assert "motion_speed_ladder_idle" in preflight["checks"]
+    preflight_path.write_text(json.dumps(preflight), encoding="utf-8")
     receipt_path = tmp_path / "release.json"
     deployment = {
         "status": "success",
