@@ -49,3 +49,8 @@ def test_exact_zero_is_preserved_and_f6_limit_is_enforced() -> None:
 def test_non_finite_or_non_numeric_requests_are_rejected(value: object) -> None:
     with pytest.raises(ValueError):
         platform_rad_s_to_f6(1, value)  # type: ignore[arg-type]
+
+
+def test_huge_finite_request_is_rejected_before_quantization() -> None:
+    with pytest.raises(ValueError, match="outside the supported numeric range"):
+        platform_rad_s_to_f6(1, 1e308)

@@ -56,6 +56,8 @@ def platform_rad_s_to_f6(node_id: int, angular_velocity_rad_s: float) -> F6Speed
     if ratio is None:
         raise ValueError(f"axis {node_id} has no configured gear ratio")
     motor_rpm = requested * ratio * 60.0 / (2.0 * math.pi)
+    if not math.isfinite(motor_rpm):
+        raise ValueError("angular_velocity_rad_s is outside the supported numeric range")
     magnitude = int(math.floor(abs(motor_rpm) + 0.5))
     quantized = magnitude if motor_rpm >= 0 else -magnitude
     if requested != 0.0 and quantized == 0:
