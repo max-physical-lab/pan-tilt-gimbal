@@ -1,8 +1,10 @@
 # 軟體架構與檔案責任
 
-## 目前 Gate 摘要（Lyra readback：2026-10-05T03:08:32Z）
+## 最近記錄的 Gate / Lyra 摘要（2026-10-05T03:08:32Z）
 
-最新 readback 顯示 Lyra control runtime source/process `e8521ca`、panel `3fb1fb9`，兩者均 active/healthy、artifact 差異為 0。GPIO17 為 LOW、兩軸因供電關閉而 offline、experiment idle；這是閒置狀態而非硬體功能驗收。Gate 1 已完成；Gate 2–4 部分完成，Phase 1 實機 qualification、舊研究 runner 退役和後續 owner-bound stream 尚未完成。Gate 5 新增唯一 `CanBusSessionService` 建構位置 regression guard，但整體 responsibility/caller guard 仍不完整。TODO/06 末尾記錄各 gate 範圍。
+這是歷史閒置 readback，不是目前 runtime 狀態。本次 source 已更新至 main `9d629c4`，但沒有重新查詢 Lyra。
+
+該次 readback 顯示 Lyra control runtime source/process `e8521ca`、panel `3fb1fb9`，兩者均 active/healthy、artifact 差異為 0。GPIO17 為 LOW、兩軸因供電關閉而 offline、experiment idle；這是閒置狀態而非硬體功能驗收。Gate 1 已完成；Gate 2–4 部分完成，Phase 1 實機 qualification、舊研究 runner 退役和後續 owner-bound stream 尚未完成。Gate 5 新增唯一 `CanBusSessionService` 建構位置 regression guard，但整體 responsibility/caller guard 仍不完整。TODO/06 末尾記錄各 gate 範圍。
 
 Auto-return refusal evidence v2 曾在 Lyra 真實 API preflight refusal 路徑中觸發並保存（source `071c607`、release `0b389289`；詳見 [TODO/01](01-encoder-feedback-and-auto-return.md)）。後續某次 release readback 沒再次觸發 refusal，只描述該次操作，不能抹除先前 exercise；同樣也不能把拒絕路徑驗證當成 Encoder capture/rate 或運動期共存驗證。
 
@@ -29,7 +31,7 @@ Phase 1 service 有兩種明確 stage：舊 request 省略 `stage` 時維持 `ra
 |---|---|---|---|
 | Encoder polling／auto-return | `src/gimbalctl/gimbal_can.py`（`f36526f` 快照 1,256 行）、`tools/gimbal_control_api.py` 控制迴圈（6,453 行）、`tools/gimbal_control_core.py`、`src/gimbalctl/motion_runtime.py` | protocol codec、serial/CAN transport、RX dispatcher、TX scheduler、Encoder latest-sample cache／velocity estimator 分層；目前受支援的發布組裝仍由 legacy monolith 建立唯一 CAN owner | API handler 不收 CAN frame；motion planner 不輪詢 serial；不可產生第二個 CAN owner；split core source 尚不代表可發布的 owner |
 | `T_ref`／Phase 1 | `src/gimbalctl/motion.py`（20 行相容 re-export shim；production callers 已遷移）、planner domain modules、`motion_runtime.py`、舊研究 runtime 與 Phase 1 candidate API | 球面幾何和時間尺度為純數學元件；運動狀態機與研究協調器分離；sample capture、acceptance、archive、report 分開 | planner 不管理 session、HTTP 或 JSONL；study runner 不實作 CAN／位置控制迴圈；單次 candidate endpoint 不等於完整研究 session |
-| 面板 | `web/gimbal_panel.html`（`f36526f` 快照 3,199 行）、`web/gimbal_pose_controls.mjs`、`web/gimbal_control_interlocks.mjs`、`web/gimbal_stop_requests.mjs`、`web/gimbal_telemetry_history.mjs`、`tools/gimbal_panel.py`、`tools/gimbal_tailnet_panel_deploy.py`、panel docs/tests | 已從 HTML entrypoint 抽出姿態控制、控制互鎖、停止請求佇列、HTTP transport 與瀏覽器 telemetry data/persistence；HTML 保留結構、DOM、SVG 和互動協調。後續再分 shell/layout、速度控制、影像、研究狀態與 diagnostics，並釐清跨模組 state/event/DOM ownership | UI/API 功能和部署讀回已由 [DONE/03](DONE/03-panel-layout-and-control-modes.md) 完成；模組化已部分完成但整體拆分仍未完成。JavaScript 不另造控制器；部署 adapter 不重啟 CAN owner；頁面不把後端實驗流程搬到瀏覽器 |
+| 面板 | `web/gimbal_panel.html`（`f36526f` 快照 3,199 行）、`web/gimbal_panel.css`、`web/gimbal_pose_controls.mjs`、`web/gimbal_control_interlocks.mjs`、`web/gimbal_stop_requests.mjs`、`web/gimbal_control_api_client.mjs`、`web/gimbal_telemetry_history.mjs`、`tools/gimbal_panel.py`、`tools/gimbal_tailnet_panel_deploy.py`、panel docs/tests | 已從 HTML entrypoint 抽出姿態控制、控制互鎖、停止請求佇列、HTTP transport 與瀏覽器 telemetry data/persistence；HTML 保留結構、DOM、SVG 和互動協調。後續再分 shell/layout、速度控制、影像、研究狀態與 diagnostics，並釐清跨模組 state/event/DOM ownership | UI/API 功能和部署讀回已由 [DONE/03](DONE/03-panel-layout-and-control-modes.md) 完成；模組化已部分完成但整體拆分仍未完成。JavaScript 不另造控制器；部署 adapter 不重啟 CAN owner；頁面不把後端實驗流程搬到瀏覽器 |
 | Phase 2/3 | `src/gimbalctl/position_stream_*` domain primitives、legacy API composition、面板 | 已有 typed intent、latest-wins mailbox、input filter、stream coordinator 的 source/test slices；仍需 production use case、F5 sink、source adapters，讓視覺／手機／搖桿共用來源中立契約 | 離線 domain/contract 工作可先進行；production consumer、owner-bound F5 sink 與實機串流驗收仍等 Phase 1 硬體 qualification。Phase 3 vision/mobile/joystick adapters 等 Phase 2 contract/sink 通過驗收後再接入。現有單軸 `MotionIntent` 不是 position stream；各來源不得直連 CAN、新增 owner 或重寫安全檢查；split core/facade/RPC 雖有 `T_ref` path source contract，目前仍不支援部署 |
 | 舊研究流程收斂 | `motion_speed_ladder_runtime.py`、`motion_duration_study_runtime.py` 及相應 API/facade/tests | 共用 session primitive、group executor、capture、acceptance、archive、report；分階段撤除過時 cap-ladder 入口 | 不把舊 speed ladder 改名或合併成新的大 runtime；刪除前先確認 session 資料已另行處理並保有必要離線解讀能力 |
 
@@ -263,7 +265,7 @@ The production imports in `motion_runtime.py` and `motion_duration_study_runtime
 
 Lyra's `gimbal-control-runtime` release ID is `63bbf4bdad4468e773d3130f7b8b1dba560c338941aa235809b020a3491e42ed`. The verifier passed for source commit `7e44f4add4432c566a5dc417ce8e2ad653d30b33`. The status readback at `2026-10-04T21:44:23Z` confirmed source identity, 87/87 matching artifact hashes, healthy/active API and active/restored panel. GPIO17 physical readback was LOW, both axes were offline, experiment idle, speed leases absent, and no CAN/motor commands were active. No motor or Encoder experiment was performed. Evidence: `/tmp/gimbal-gate1-release-receipt.json`, `/tmp/gimbal-gate1-verify.json`, `/tmp/gimbal-gate1-preflight.json`. TODO/06 Gates 2–5 and physical Phase 1 qualification remain open; this architecture plan is not moved to DONE.
 
-## Latest TODO/01 TX arbitration source and release readback (`6891699`, 2026-10-04)
+## Recorded TODO/01 TX arbitration source and release readback (`6891699`, 2026-10-04)
 
 At source `68916994b7fab1c5b7fb36d004bb314d594b80e0`, auto-return `0x01` configuration/disable writes use the existing bounded TX arbitration path, with strict F5 > auto-return > discardable polling priority. ACK waiting remains outside the physical write slot. One absolute monotonic deadline is propagated through `CanTxScheduler` into the SLCAN transport; ACK, quarantine and uncertain-cleanup behavior is preserved. The change stays inside the existing scheduler and transport boundary: no new module, endpoint/schema, or CAN owner was introduced. Full `uv run pytest -q` passed (1,540 tests), Ruff and `git diff --check` passed, and independent review reported no P1/P2 findings.
 

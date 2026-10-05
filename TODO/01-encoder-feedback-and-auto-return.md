@@ -1,16 +1,22 @@
-# Encoder 回授、Polling 與 Auto-return
+# Encoder 證據與設計附錄：Polling 與 Auto-return
 
-## 目前狀態（2026-10-05）
+> **文件用途，不是獨立執行任務：**本文件保留 Encoder 收發設計、軟體接線、離線分析方法及歷史 capture。Phase 1 reducer 已把運動中 `0x35` rate/freshness/gap 指標列為更新率 qualification 的必要證據，並用 `0x31/0x32` 判讀位置與停穩；因此所有剩餘動態 capture、來源比較和驗收只由 [P1-HW](02-tref-motion-planning-and-phase1.md) 統籌。不得另排一個 TODO/01 動態實驗，也不得把同一 session 算成兩份完成證據。下方 dated status 文字保留各歷史時間點的判斷；目前執行歸屬以本說明及 TODO/README 為準。
+
+**目前狀態：**靜止 captures、RX/TX 軟體接線及分析工具都有歷史證據；缺少的是運動期間收件品質。這個缺口尚未完成，但現在是 P1-HW 的一個驗收部分，不是額外排程的 TODO。
+
+## 狀態摘要（證據整理至 2026-10-05）
+
+本節綜合 source 與歷史 capture，不是即時 Lyra status；本次整理未重讀運行中的服務。
 
 程式與部署節點已包含 polling／auto-return capture、拒絕證據保存及 `0x01` TX arbitration；TODO/06 記錄近期的 software extraction 與 release。Lyra 曾在 source `071c607`／release `0b389289` 真實觸發馬達電源關閉時的 auto-return preflight refusal，並讀回 v2 refusal evidence；這只驗證拒絕與證據保存，不是 Encoder capture。後續 `c26fd35`、`6891699` 等部署 readback 沒有執行 capture。最新有效的 refusal exercise 見本文末，較早的「尚未觸發」文字只描述各自 readback 當時狀態，不能代表目前累積證據。
 
-TODO/01 仍開啟：缺少 polling／auto-return 的即時收件率與 freshness capture、運動期 F5/RX 共存及回授跟隨量測。閒置背景 polling 約 1 Hz 和 auto-return 靜止 canary 不可替代上述資料。最新 Lyra release 狀態另見 [TODO/06 最新 Gate 摘要](06-five-module-refactor-deep-dive.md)。
+P1-HW 仍缺運動期間 polling／auto-return 的即時收件率、freshness 和 F5/RX 共存證據；閒置背景 polling 約 1 Hz 和 auto-return 靜止 canary 不能替代。此缺口集中由 [TODO/02](02-tref-motion-planning-and-phase1.md) 驗收。最近記錄的 Lyra release/readback 摘要見 [TODO/06](06-five-module-refactor-deep-dive.md)；它不是本次即時狀態。
 
 本計畫的檔案責任和共通架構門檻以 [05 — 軟體架構與檔案責任](05-software-architecture-and-file-scope.md) 為準。
 
-## 目的
+## 子系統目的與技術背景
 
-修復目前最重要的觀測缺口：Pi 可以高速送 F5 位置命令，但研究期間 Encoder 回讀稀疏且可能漏掉主要運動區段。目標是得到具實際接收時間戳、足夠新鮮、可重算的 Pan/Tilt 位置序列，並確保讀回不阻塞位置發送。
+修復目前最重要的觀測缺口：Pi 可以高速送 F5 位置命令，但研究期間 Encoder 回讀稀疏且可能漏掉主要運動區段。目標是取得有實際接收時間戳、足夠新鮮、可重算的原始 `0x35` telemetry，並確認讀回不阻塞位置發送。`0x35` 原始座標沒有與 `0x31` 位置參考對齊，不能當 Pan/Tilt 平台位置誤差或閉迴路 feedback；路徑與停穩由 P1-HW 以配對 `0x31/0x32` 判定。
 
 本工作首先改善**可觀測性**，不預先宣稱它會自動提高馬達速度或平順度。只有取得可信回授後，才評估是否用它修正外層軌跡。
 
@@ -30,7 +36,9 @@ TODO/01 仍開啟：缺少 polling／auto-return 的即時收件率與 freshness
 - 保存 raw count、frame 來源、CAN ID、控制器實際收件 monotonic timestamp、UTC、序號／缺口、有效性和接收錯誤。不得只存濾波後角度。
 - 將「規劃命令」、「F5 實際寫出」、「驅動器 `0x32` RPM」、「Encoder raw position」和「由 Encoder 時間差推導的速度」分開；不可互相代替。
 
-## 工作包 A — 收發排程基礎
+以下 A–D 是早期設計分包和技術背景，不代表四個仍待執行的工作；程式現況及缺少的實機證據分別見後面的工作包狀態與 P1-HW 唯一驗收計畫。
+
+## 歷史設計分包 A — 收發排程基礎
 
 1. 盤點 CAN backend 和控制核心的 TX、RX、SLCAN 序列埠讀取及鎖的所有者，畫出目前一筆 F5 和一筆 Encoder 的時序。
 2. 抽出單一 RX dispatcher：能同時辨認 polling response、auto-return frame、F5／`0x32` response 和錯誤 frame；以 CAN ID + opcode 分派給訂閱者。
@@ -39,14 +47,14 @@ TODO/01 仍開啟：缺少 polling／auto-return 的即時收件率與 freshness
 5. 設定樣本逾期、RX backlog、CAN 寫入逾時、連續漏讀等可觀測狀態。硬體錯誤需明確呈現，不得由估算值填補成看似連續的量測。
 6. RX dispatcher 和 TX scheduler 使用窄介面及注入的 clock/transport；解析、排程及 latest-sample 狀態各能單獨測試。控制 tick 不做檔案 I/O。
 
-## 工作包 B — Polling 基線
+## 歷史設計分包 B — Polling 基線
 
 1. 先在不動馬達時測兩軸輪詢；記錄每軸實際回讀率、往返延遲、timeout、讀回年齡、RX 排隊及對 CAN 位置命令可用時間的影響。
 2. 再做單軸低速短行程，逐步提高 query rate。Polling 回覆與位置命令交錯排程，禁止同步等待一筆回覆才允許下一筆 F5。
 3. 最後做雙軸輪詢及 F5 併行負載，確認每軸頻率、兩軸公平性和寫命令 deadline。以實收 frame 時間統計，不用設定值當結果。
 4. 建立 polling 回退模式，用於韌體不支援 auto-return 或 auto-return 失效時；回退需顯示資料新鮮度降低。
 
-## 工作包 C — Auto-return 驗證
+## 歷史設計分包 C — Auto-return 驗證
 
 1. 單軸靜止時以單一 CAN owner 設定 `0x01` 回傳 `0x35`，從保守週期開始；讀回每個 frame 的實收 monotonic 時間，確認實際週期、抖動、重複／漏幀和錯誤率。
 2. 測試回傳週期變更、停用、控制服務正常停止／重新啟動後的狀態。若設定會跨重啟或斷電保留，建立明確清理流程，避免下次 session 暗中沿用高速回傳。
@@ -54,7 +62,7 @@ TODO/01 仍開啟：缺少 polling／auto-return 的即時收件率與 freshness
 4. 對每軸個別測試後再開雙軸，從 20 ms（50 Hz）開始逐級縮短週期。只有實際資料率穩定、位置命令沒有被明顯擠壓、無連續錯誤時才升級。
 5. Polling 和同 opcode auto-return 的 A/B 比較分開執行，避免同一軸同時收到請求式及主動式重複 Encoder frame，混淆來源和時間。
 
-## 工作包 D — 位置讀寫節奏
+## 歷史設計分包 D — 位置讀寫節奏
 
 採事件驅動而非阻塞式「送出後等 Encoder 回覆」：
 
@@ -108,15 +116,15 @@ uv run python tools/phase1_encoder_archive_report.py /path/to/encoder-evidence/<
 
 `c26fd35` 已部署 auto-return preflight failure evidence v2：`stationary_capture_preflight_evidence.py` 保存獨立、不可覆寫的 v2 refusal record；`stationary_capture_preflight_probe.py` 透過既有 owner 對各軸分別讀 enable／speed，為每筆 readback 保存來源及 UTC／monotonic 起訖時間，並保留 partial read failures。一次 `EncoderFeedback.metrics()` 讀取也會帶時間與來源，再將各軸結果分別附入 evidence。穩定 `error_code` 與原有 HTTP `message` 相容欄位並存；missing auto-return axis metrics 和存在但未知／不完整的狀態會以不同錯誤碼診斷。這是程式與部署證據：本次沒有觸發 capture 或 preflight failure，沒有進行 polling／auto-return rate capture，也沒有馬達移動。它不證明 auto-return 速率或 Phase 1 qualification。
 
-**歷史狀態（`c26fd35` readback）：**該次部署沒有觸發 refusal exercise；此陳述已由本文末 `071c607`／`0b389289` 的實際拒絕讀回更新。TODO/01 仍未完成，因為該 exercise 沒有收集 Encoder frame，也沒有完成 polling／auto-return rate、freshness 或運動期 F5/RX 共存量測。以下截至 2026-10-04 的 raw capture 與重算結果保留為歷史量測，沒有被新 readback 取代或重新解讀。
+**歷史狀態（`c26fd35` readback）：**該次部署沒有觸發 refusal exercise；此陳述已由本文末 `071c607`／`0b389289` 的實際拒絕讀回更新。當時 Encoder 實機驗收仍未完成，因為 refusal exercise 沒有收集 Encoder frame，也沒有完成 polling／auto-return rate、freshness 或運動期 F5/RX 共存量測。以下截至 2026-10-04 的 raw capture 與重算結果保留為歷史量測，沒有被新 readback 取代或重新解讀。
 
-## 最新軟體 TX-arbitration release（2026-10-04T22:04:37Z；source `6891699`）
+## TX-arbitration software/release node（2026-10-04T22:04:37Z；source `6891699`）
 
 Auto-return `0x01` 設定與停用的實際 CAN write 已納入既有唯一 owner 的 bounded TX arbiter。實體 write-slot 優先序為 F5 位置命令 > `0x01` auto-return 設定 > 可丟棄的 `0x35` polling；等待 auto-return ACK 發生在 slot 外，因此不會佔住後續 F5 的傳送機會。單一 absolute monotonic deadline 從排程器一路傳給 SLCAN transport，避免在序列埠 write timeout 中重新延長期限；既有 ACK 判定、quarantine 和 uncertain cleanup 語義維持不變。此能力沿用 `CanTxScheduler`，沒有新增模組、API schema 或第二個 CAN owner。
 
 此 source node 為 `68916994b7fab1c5b7fb36d004bb314d594b80e0`；完整 `uv run pytest -q` 通過 1,540 tests，Ruff 與 `git diff --check` 通過，獨立 review 無 P1/P2。Lyra `gimbal-control-runtime` release `1e56d442e9ec5372692c72c6ebe6cb1bbc9af460c1a5f22c2c3374edb108867b` 已通過 verifier，87/87 artifacts hash 相符。2026-10-04T22:04:37Z fresh release status 對上 source `6891699`；API healthy/active、panel active/restored、GPIO17 實體 readback LOW、experiment idle、沒有 leases 或 CAN/motor commands。直接 API readback 為 `ok`；兩軸因馬達供電關閉而 offline，encoder feedback `not_started`、CAN transport `not_required`。收據與 verifier：`/tmp/gimbal-auto-return-arbitration-release-receipt.json`、`/tmp/gimbal-auto-return-arbitration-verify.json`、`/tmp/gimbal-auto-return-arbitration-preflight.json`。
 
-這次只驗收了 bounded TX arbitration 的程式、部署與閒置狀態讀回；該次 readback 沒有啟動 polling 或 auto-return capture，也沒有量測 Encoder rate／freshness、F5/RX 動態共存或移動馬達。auto-return preflight refusal evidence exercise 不在本次 readback 中，但後續已在 Lyra 實際完成，見下方 `071c607`／`0b389289` 記錄。因此本次不能證明回傳頻率、Encoder 資料新鮮度或馬達跟隨效果已改善。**TODO/01 保持開啟**：仍需完成 polling／auto-return 靜止和運動 capture、資料率／freshness 驗證、動態 F5/RX 互擾及資料完整性量測。
+這次只驗收了 bounded TX arbitration 的程式、部署與閒置狀態讀回；該次 readback 沒有啟動 polling 或 auto-return capture，也沒有量測 Encoder rate／freshness、F5/RX 動態共存或移動馬達。auto-return preflight refusal evidence exercise 不在本次 readback 中，但後續已在 Lyra 實際完成，見下方 `071c607`／`0b389289` 記錄。因此該次節點不能證明回傳頻率、Encoder 資料新鮮度或馬達跟隨效果已改善；依當時的計畫歸屬，這些實機缺項仍待補齊。
 
 ## 歷史實機與 source 證據 ledger（captures 截至 2026-10-04）
 
@@ -134,7 +142,7 @@ Auto-return `0x01` 設定與停用的實際 CAN write 已納入既有唯一 owne
 3. 下表的 **polling 與 auto-return captures 全是靜止、無 F5 位置負載**。實測率指控制 process 收到並封存的 host monotonic 0x35 observations，不是 CAN 線完整 RX 計數、硬體 timestamp 或位置回授率。
 4. **目前沒有實機運動中 0x35/F5 同步 capture**，因此沒有動態 TX/RX 競爭、位置跟隨或動態峰值的通過證據。polling 的結果不可代替 auto-return，auto-return 的結果也不可代替 polling。
 
-### 歷史 Lyra 只讀快照（2026-10-04；已被最新 readback 取代）
+### 歷史 Lyra 只讀快照（2026-10-04；後續 readback 見 TODO/06）
 
 - 下列是兩次分開執行、非原子且不可視為同一時刻的 Lyra 讀回快照，時間均為 **2026-10-04 UTC**：release status 在 **14:46:37 UTC**；API status 與 phase1-candidate status 在 **14:56:30 UTC**（相隔約 9 分 53 秒）。
 - **Release status 快照（14:46:37 UTC）：**`./deploy/release-gimbal.sh status --compare f36526f --json` 回報 `pan-tilt-gimbal-api.service` active/running，PID `2933021`，runtime source `f36526f`，64 個 control-runtime artifacts 全匹配、health `ok`，active release `09ec1851e7e3ccc59a75fb42f86bb835a17003574e22c94a9fe641d9fa898368`。
@@ -164,7 +172,7 @@ Auto-return capture startup race 已在 `772a376` 修正：兩軸 0x01 ACK/readb
 
 20 ms polling/auto-return A/B 的完整方法、間隔統計和 setup 記錄在 `experiments/research/20ms-encoder-readout-ab-20261004.md`。1–10 ms 階梯、burstiness、初次 partial 原因與修正後重測在 `experiments/research/auto-return-period-ladder-20261004.md`。原始 capture archives 分別在各 session 的 `raw/`；不可因這份摘要而覆寫或重建 raw data。
 
-### 工作包 A–D 完成邊界
+### A–D 分包的程式與實機狀態
 
 - **A 收發基礎：部分完成。**已實作並部署單一 monolithic owner、RX dispatcher、bounded latest-position／poll TX、raw ring、age/error metrics 和注入 clock tests。仍缺 auto-return `0x01` 在 TX scheduler 的獨立優先序、RX backlog 深度/延遲指標及完整時序圖。`F5` 以 TX write receipt 記錄，沒有逐筆 drive ACK 可供 RX 配對。
 - **B polling：靜止基線完成，整包部分完成。**完成多週期靜止 polling 與分軸統計；未做單軸運動、雙軸 F5 併行負載，也未驗收 auto-return 故障後顯示 freshness 降級的 polling fallback。
@@ -173,15 +181,13 @@ Auto-return capture startup race 已在 `772a376` 修正：兩軸 0x01 ACK/readb
 
 目前離線 archive analyzer 能核對 manifest/hash、raw-frame checksum、source、sequence/gap、receive interval/rate、matched polling request latency 與 motor-encoder counts/s。這不能換算平台角度/速度：0x35 raw 累計座標未與 0x31 歸零座標對齊；也不能聲稱有 CAN 線完整 frame count 或瞬時速度。動態 raw／filtered series、平台 tracking error、F5 deadline miss 與首次到位/停穩只能在取得對應動態 capture 後驗收。
 
-### 下一步與總驗收缺口
+### 尚待補齊的證據（執行歸屬：P1-HW）
 
-**最高資訊量的下一個實機實驗（clearance 通過後）：**使用已部署的單一候選端點 `POST /api/experiment/phase1-candidate` 做兩個分離 session：同一軸、同一短安全 A→B 路徑、相同保守 `T_ref` 與 100 Hz 位置更新率，一次選 polling 20 ms，另一次選 ACK-confirmed auto-return 20 ms。兩次開始前須把機構帶回同一起點並驗證 reference 可比；來源切換只能經既有 owner API，確認 auto-return disable ACK、drain 完成及最新 `0x35 source` 正確後才開始下一組。不可在同一軸同時開兩種來源。`phase1-candidate` 已透過同一 owner 的 bounded rings 封存 F5 write trace、raw `0x35`、`0x31/0x32` feedback cycles 和 gap/integrity；stationary capture endpoint 會占用 capture interlock，不能拿它在移動時並行錄取。這個 matched moving A/B 同時推進 B2、C3 與 D，能先回答靜止高讀取率是否能與 F5 共存；在結果完整前不升到雙軸或更短 auto-return period。
+歷史資料顯示靜止條件下 polling／auto-return 的讀取特性，也顯示 1 ms 設定可收到約 1 kHz 平均資料，但資料可能 bursty，不能外推成運動期間表現。剩餘問題是：動態 `0x35` 的實收時間、來源、freshness、間隔與缺口如何變化，以及同期間 F5 寫入時序是否受影響。
 
-開始前必須重新執行只讀 runtime status：核對 owner/runtime release、fresh driver readback、GPIO17、軸狀態和 capture idle；並先完成上節所列的機械／線路／周圍 clearance 與受監督 torque-release canary。即時狀態能核對軟體與讀回，不會自行解除物理 clearance gate。所有 capture 使用目前 monolithic owner 與 append-only raw archive。
+以上不另組 TODO/01 實驗。P1-HW 先核對本文件已有的靜止原始 evidence，再用正式 Phase 1 session 逐項收集動態 capture；polling 與 auto-return 必須在分開 session 設定，切換來源要經唯一 owner 確認停用 ACK 與狀態 drain。這一段只驗收 telemetry/TX 共存，不把 `0x35` raw counts 當成 `0x31` 平台位置、路徑跟隨誤差或停穩證據。
 
-尚缺的總驗收包括：單軸正反向／短行程／起停、雙軸同動、F5 TX/RX 共存與 deadline/freshness、auto-return↔polling 回復、服務重啟狀態，以及 raw 與明確 filter 設定的可重算速度序列。無動態 Encoder samples 不報動態峰值或跟隨誤差。每個動態結果都要保留設定／版本、原始 samples/events、summary 和雜湊；不得拿 runtime state/readback、設定週期或模擬測試替代實際移動證據。
-
-**結論：**TODO/01 未完成。現有實機結果證明靜止條件下 polling/auto-return 的讀取特性及 auto-return 1 ms 設定可收到約 1 kHz 平均資料，但尚未回答最重要的動態 F5 共存與位置控制回授品質。
+P1-HW 的後續 rate qualification 才判定各級更新率是否同時具備足夠 F5 時序、`0x35` 接收品質和 `0x31/0x32` 運動／端點證據；`T_ref` 搜尋只在 rate gate 通過後開始。每筆 capture 只在同一 Phase 1 session 中計算一次，不會再以 TODO/01 名義重複驗收。
 
 ## F5 command-writer extraction release (`071c607`, 2026-10-04T22:14:38Z)
 
@@ -189,7 +195,7 @@ Auto-return capture startup race 已在 `772a376` 修正：兩軸 0x01 ACK/readb
 
 Source commit `071c60746a8607ab60eb1c03f5d2c0656cfc84af` 的完整測試為 1,543 passed（68.73s），Ruff 與 `git diff --check` 通過，獨立 review 無 P1/P2。pytest 結束後的 Python threading teardown 卡住；在測試已回報通過後以 Ctrl-C 終止該清理階段。Lyra `gimbal-control-runtime` release `0b3892891f95ba34eb075b68c0c2ed0ae71b132ff312e340e03170615d76fb9c` verifier 通過，readback 時刻 `2026-10-04T22:14:38Z`，process `629171`／instance `9aad567de74747758f2c0a8c03db8a9d`，檢查全通過，87/87 artifact hashes 相符；新 writer 的 SHA-256 為 `9f41763e8fbff8aa25658839f8f4bd4a7139d1623d378baf5fab4f2474caabb7`。API active、panel active/restored，GPIO17 維持 LOW、experiment idle、沒有 CAN/motor commands，Encoder capture 未啟動。
 
-本節只驗收 writer 抽取的程式、release artifact 與閒置服務讀回。沒有 Encoder capture、動態 F5/RX 共存、位置跟隨或馬達運動，因此不構成 Encoder freshness/rate 或回授效果的實機驗證。TODO/01 仍開啟；後續仍須完成 polling／auto-return capture 與動態共存量測。
+本節只驗收 writer 抽取的程式、release artifact 與閒置服務讀回。沒有 Encoder capture、動態 F5/RX 共存、位置跟隨或馬達運動，因此不構成 Encoder freshness/rate 或回授效果的實機驗證。該時間點的動態缺口仍開啟；目前由 P1-HW 統籌補齊，不另開 TODO/01 硬體路線。
 
 ## Lyra auto-return capture preflight refusal readback（source `071c607`；release `0b389289`）
 
@@ -199,7 +205,7 @@ Source commit `071c60746a8607ab60eb1c03f5d2c0656cfc84af` 的完整測試為 1,54
 
 拒絕證據寫入 `/var/lib/pan-tilt-gimbal-imu-observer/experiments/auto-return-preflight-failures/stationary-auto-return-49d30f170a5845d985beb26833a39756.json`，session `stationary-auto-return-49d30f170a5845d985beb26833a39756`，SHA-256 `230eaa06dd2c99c6f36d9e8e94fd8eeabf8cc1600f570ecdb1d34bccc8a125eb`，`evidence_error=null`。請求後 fresh status 確認 owner/release 未變、GPIO17 仍 LOW、experiment idle、CAN `not_required`、encoder feedback `not_started`；capture state 為 failed（預期的拒絕結果），沒有 evidence capture stream。整個過程沒有 CAN／馬達命令，也沒有機械移動。
 
-因此只把 **preflight refusal 路徑與 v2 refusal evidence 保存**列為已實機觸發並讀回；它沒有驗證 auto-return frame、polling／auto-return 接收率或 freshness、capture stream，也沒有驗證動態 F5/RX 共存。**TODO/01 仍未完成**：上述靜止與運動 capture、資料率／新鮮度、動態位置命令互擾與位置跟隨仍待驗收。此前「refusal contract 尚未由實際 refusal exercise 驗證」的狀態已由本次結果更新；其餘歷史 capture 結果及限制維持不變。
+因此只把 **preflight refusal 路徑與 v2 refusal evidence 保存**列為已實機觸發並讀回；它沒有驗證 auto-return frame、polling／auto-return 接收率或 freshness、capture stream，也沒有驗證動態 F5/RX 共存。該次記錄時，靜止與運動 capture、資料率／新鮮度及動態命令共存仍待驗收；目前這些剩餘驗收統一歸入 P1-HW。此前「refusal contract 尚未由實際 refusal exercise 驗證」的狀態已由本次結果更新；其餘歷史 capture 結果及限制維持不變。
 
 ## EncoderCaptureCoordinator lifecycle extraction and Lyra release (`359afd8`)
 
@@ -207,4 +213,4 @@ Source commit `071c60746a8607ab60eb1c03f5d2c0656cfc84af` 的完整測試為 1,54
 
 Source commit `359afd881eb5aabedd1ca9b1f2486bcc00069666` 的完整 `uv run pytest -q` 通過（1,583 tests），獨立 review approved。Lyra `gimbal-control-runtime` release `d7f732f084ca509293de40d4a5e9c91e527db16c4613868b0b9bb3c2691ef530` verifier 通過，部署 runtime source commit/hash 對應 `359afd8`。部署時 GPIO17 physical readback 確認 LOW，沒有送出 CAN 或馬達命令。
 
-此節點只證明 capture lifecycle coordination 的程式測試、release 與部署期間安全狀態；**沒有**驗證 polling/auto-return 實際回傳率、CAN sampling、capture hardware qualification、capture worker 的實機收資料，或任何馬達移動。TODO/01 仍未完成；須另行完成實際 capture 與頻率／新鮮度量測，以及運動中 F5/RX 共存測試。
+此節點只證明 capture lifecycle coordination 的程式測試、release 與部署期間安全狀態；**沒有**驗證 polling/auto-return 實際回傳率、CAN sampling、capture hardware qualification、capture worker 的實機收資料，或任何馬達移動。依該時點計畫，實機收件率／新鮮度及運動中 F5/RX 共存仍待驗收；目前執行歸屬統一由 P1-HW 負責。

@@ -1,8 +1,8 @@
 # Phase 2 位置串流與 Phase 3 輸入來源
 
-## 目前狀態與階段依賴（2026-10-05）
+## 狀態摘要與階段依賴（source audit 2026-10-05）
 
-Lyra 最新記錄的 control-runtime source 為 `f2d4345`，healthy/active、0 個 artifact 差異；該閒置 readback 沒有做 Phase 1 運動驗收。Phase 1 production study 已有 rate-only 與 rate-qualified `T_ref` search stage，但實機 qualification 尚未完成。Phase 2 的 intent/mailbox/filter/coordinator 離線基礎已存在；production use case、唯一 CAN owner-bound F5 sink、expiry/safety/handoff 行為及端到端驗收仍未完成。獨立的離線 contract/domain 工作可先進行；production sink 接線及串流實機測試仍以 Phase 1 硬體 qualification 通過為前置。Phase 3 vision/mobile/joystick adapters 依賴驗收完成的 Phase 2 stream contract 與 sink，尚未開始。
+本計畫最後一次詳細記錄的 Lyra readback 是 source `f2d4345`；TODO/06 後來另記錄較晚的 control-runtime `e8521ca`／panel `3fb1fb9` 閒置 readback。兩者都不是本次的 live check，也沒有做 Phase 1 運動驗收。Phase 1 production study 已有 rate-only 與 rate-qualified `T_ref` search stage，但實機 qualification 尚未完成。Phase 2 的 intent/mailbox/filter/coordinator 與 F5 mapping 離線基礎已存在；production use case、唯一 CAN owner-bound F5 sink、expiry/safety/handoff 行為及端到端驗收仍未完成。獨立的離線 contract/domain 工作可先進行；production sink 接線及串流實機測試仍以 Phase 1 硬體 qualification 通過為前置。Phase 3 vision/mobile/joystick adapters 依賴驗收完成的 Phase 2 stream contract 與 sink，尚未開始。
 
 2026-10-05 離線 source milestone：新增 `position_stream_f5_mapping.py`，將 fresh ACTIVE filtered decision 與明確的雙軸 reference/profile snapshots 映射為 F5 座標。此純 collaborator 在雙軸都通過 reference identity/epoch、已配置 soft limits、目標限制與 F5 可表示性後才回傳結果；拒絕時不裁切、不回傳部分軸，並原樣保留 degraded quality metadata。Release classifier 將它歸為 unsupported `experiment-evidence`，且不屬於 runtime closure。此 milestone 沒有 production consumer、唯一 CAN owner sink、安全/handoff/expiry integration、實機測試或 Phase 3 adapter；Phase 2 production gate 仍未完成。
 
@@ -16,7 +16,7 @@ Phase 2 production sink 與實機串流驗收排在 Phase 1 硬體資格驗收�
 
 不可把 Phase 2 的 direct streaming 和 Phase 1 的靜態姿態目標混成一種控制模式；面板要能清楚顯示目前的控制來源及接手權。
 
-### 目前程式與發布邊界（2026-10-04 source audit）
+### Source 與發布邊界（2026-10-04 source snapshot）
 
 - 已有離線 domain primitives：`PositionStreamIntent`、latest-wins mailbox、input filter 與 `PositionStreamCoordinator`，分別位於 `src/gimbalctl/position_stream_{intent,mailbox,filter,coordinator}.py`，有獨立離線測試。它們只處理意圖、濾波、期限和來源 lease；coordinator 明確回傳決策，不送馬達命令。
 - Phase 2 production path 仍未實作：`tools/` 的 API/core/facade 中沒有這些 primitives 的 import 或 consumer，沒有 position-stream HTTP/RPC operation，也沒有把 filtered sample 轉成 F5 絕對座標並交給現有唯一 CAN owner 的 sink。Release 清單收錄 source 檔案只證明 artifact 閉包，不代表有可呼叫路徑或硬體控制已接線。
@@ -94,7 +94,7 @@ Phase 2 production sink 與實機串流驗收排在 Phase 1 硬體資格驗收�
 
 2026-10-05：以 main `d252fbb` 與 Lyra fresh verify/status 更新 Phase 1 source、release 及硬體驗收邊界；Phase 2 sink、Phase 3 adapters 和實機 qualification 維持未完成。此為歷史 snapshot，後由 c26fd35 readback 更新。
 
-## Latest source and Lyra readback (`c26fd35`, 2026-10-05)
+## Historical source and Lyra readback (`c26fd35`, 2026-10-05)
 
 The supported control runtime is deployed from source/API commit `c26fd35`, release ID `29e78ebd669cc2b70c175935dad2e6ceeabdf61106068e4c4598c966f044db17`. Fresh verify/status reports 87/87 artifacts matching, health `ok`, API active, panel active/restored, GPIO17 `LOW`, experiment idle, and no CAN/motor commands. The exact UTC readback time was not included with the handoff. This is deployment/runtime status, not stream or motion acceptance.
 
@@ -102,4 +102,4 @@ The supported control runtime is deployed from source/API commit `c26fd35`, rele
 - TODO/01's typed auto-return preflight refusal evidence v2 is included in the deployed release. Its failure/capture path was not triggered during this readback. This does not add a Phase 2 consumer or an F5 stream sink.
 - Phase 2 still has only offline intent/mailbox/filter/coordinator primitives. There is no production stream use case or filtered-setpoint F5 sink, and Phase 3 vision/mobile/joystick adapters remain unimplemented. This plan remains open and gated on Phase 1 hardware qualification.
 
-2026-10-05: At that time, replaced the d252fbb block as the latest readback with c26fd35 and retained d252fbb as historical evidence. Later Phase 1 workflow wiring and the `f2d4345` Lyra readback update current status; see this file's opening section. Those updates do not evidence a Phase 2 production sink or Phase 3 adapter.
+2026-10-05: At that time, replaced the d252fbb block with the then-later c26fd35 readback and retained d252fbb as historical evidence. Later Phase 1 workflow wiring and the `f2d4345` Lyra readback superseded that snapshot; TODO/06 records a still later idle readback. All are dated historical evidence, not current status. None evidences a Phase 2 production sink or Phase 3 adapter.
