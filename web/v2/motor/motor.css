@@ -29,4 +29,5 @@ details > summary { cursor: pointer; }
 .card .tiles { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .tile .l { white-space: pre-line; }
 .tiles.three { grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); }
-.findings { list-style: none; margin: 8px 0 0; padding: 10px 14px; flex-basis: 100%; display: grid; gap: 6px; }
+.findings { list-style: none; margin: 0; padding: 10px 14px; grid-column: 1 / -1; display: grid; gap: 6px; }
+.tiles > button { align-self: start; justify-self: start; }
