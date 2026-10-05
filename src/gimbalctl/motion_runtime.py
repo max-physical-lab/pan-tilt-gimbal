@@ -65,24 +65,10 @@ from .position_controller import (
 
 POSITION_UPDATE_RATE_HZ = 100
 POSITION_UPDATE_PERIOD_SECONDS = 1.0 / POSITION_UPDATE_RATE_HZ
-SUPPORTED_POSITION_UPDATE_RATES_HZ = (
-    100,
-    200,
-    500,
-    750,
-    1000,
-    1250,
-    1500,
-    1750,
-    2000,
-    2250,
-    2500,
-    2750,
-    3000,
-    3250,
-    3500,
-    3750,
-)
+# Measured on Lyra (SLCAN CANable, 500 kbit/s, two axes per tick): the sustained F5 write
+# rate saturates near 400 Hz (about 2 ms per two-axis tick) and rates of 1 kHz and above
+# end the path with "SLCAN write timed out". Offer only rates the link can actually deliver.
+SUPPORTED_POSITION_UPDATE_RATES_HZ = (100, 200, 300, 400, 500)
 POSITION_KEEPALIVE_SECONDS = 0.5
 # The drive's own speed ramp must respond quickly enough to track the Pi's
 # jerk-limited setpoints. With F5 acc=2, a 30 dps Pan canary reached only
