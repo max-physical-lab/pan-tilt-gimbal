@@ -507,6 +507,7 @@ def test_shipped_wiring_routes_the_open_drain_pin_and_the_host_fan_gate(tmp_path
     text = config.read_text(encoding="utf-8")
     assert deploy._hardware_pwm_overlay() == ("pwm", {"pin": 18, "func": 2})
     assert "dtoverlay=gimbal-nidec-pwm,gpio=19" in text and "pwm-2chan" not in text
+    assert "gpio=19=op,dl" in text and text.index("gpio=19=op,dl") < text.index("dtoverlay=gimbal-nidec-pwm"), "the PWM wire is held low from the firmware stage"
     assert "dtoverlay=pwm,pin=18,func=2" in text
 
 

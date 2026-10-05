@@ -72,6 +72,8 @@ class FanSettings:
     target_temperature_c: float = DEFAULT_TARGET_TEMPERATURE_C
     minimum_duty_percent: int = DEFAULT_MINIMUM_DUTY_PERCENT
     hysteresis_c: float = DEFAULT_HYSTERESIS_C
+    # Output while Auto cannot decide (no fresh temperature, or no curve): 100 keeps the safe default.
+    failsafe_duty_percent: int = 100
 
     @classmethod
     def parse(
@@ -90,6 +92,7 @@ class FanSettings:
             "target_temperature_c",
             "minimum_duty_percent",
             "hysteresis_c",
+            "failsafe_duty_percent",
         }
         unknown = set(raw) - allowed
         if unknown:
@@ -102,6 +105,9 @@ class FanSettings:
         target = _number(merged["target_temperature_c"], "target_temperature_c")
         minimum = merged["minimum_duty_percent"]
         hysteresis = _number(merged["hysteresis_c"], "hysteresis_c")
+        failsafe = merged["failsafe_duty_percent"]
+        if isinstance(failsafe, bool) or not isinstance(failsafe, int) or not 20 <= failsafe <= 100:
+            raise ValueError("failsafe_duty_percent must be an integer from 20 to 100")
         if not start_temperature_range[0] <= start <= start_temperature_range[1]:
             raise ValueError(
                 "start_temperature_c must be between "
@@ -121,7 +127,7 @@ class FanSettings:
                 f"hysteresis_c must be between {hysteresis_range[0]:g} and "
                 f"{hysteresis_range[1]:g}°C"
             )
-        return cls(start, target, minimum, hysteresis)
+        return cls(start, target, minimum, hysteresis, failsafe)
 
 
 def _number(value: object, field: str) -> float:
@@ -1320,7 +1326,7 @@ class FanController:
         elif self._mode == "manual":
             requested = self._manual_duty_percent
         elif not fresh or not profile_ready:
-            requested = 100
+            requested = self._settings.failsafe_duty_percent
         else:
             assert self._temperature_c is not None
             requested = auto_duty_percent(

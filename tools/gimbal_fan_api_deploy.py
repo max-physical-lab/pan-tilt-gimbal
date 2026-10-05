@@ -1113,7 +1113,9 @@ def _append_boot_config(config: Path, *, w1_already_configured: bool) -> None:
     begin = original.find(CONFIG_BEGIN)
     end = original.find(CONFIG_END)
     pins = _pins()
-    managed = [CONFIG_BEGIN, "[all]", f"dtoverlay={OVERLAY_NAME},gpio={pins.nidec_pwm}"]
+    # A floating PWM wire reads as 100 % to the fan's own pull-up, so the firmware drives it low from
+    # power-on; the open-drain driver and the service take over once they start.
+    managed = [CONFIG_BEGIN, "[all]", f"gpio={pins.nidec_pwm}=op,dl", f"dtoverlay={OVERLAY_NAME},gpio={pins.nidec_pwm}"]
     hardware = _hardware_pwm_overlay()
     if hardware is not None:
         managed.append(_overlay_line(*hardware))

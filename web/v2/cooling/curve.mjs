@@ -6,6 +6,7 @@ const FIELDS = [
   ['target_temperature_c', '全速溫度 °C', 0.5],
   ['minimum_duty_percent', '最低 PWM %', 1],
   ['hysteresis_c', '遲滯 °C', 0.5],
+  ['failsafe_duty_percent', '無溫度時風扇 %', 1],
 ];
 
 /** Auto-mode curve: off below start−hysteresis, minimum→100 % between start and target. */
@@ -19,7 +20,8 @@ export function mountCurve(root, model) {
   });
   let dirty = false;
   for (const input of Object.values(inputs)) input.addEventListener('input', () => { dirty = true; });
-  root.append(banner, form, apply);
+  const hint = h('div', {class: 'l'}, '「無溫度時風扇 %」：自動模式讀不到溫度（例如探頭未接）時使用的輸出；預設 100 % 全速保護，改低代表你接受沒有溫度保護。');
+  root.append(banner, form, hint, apply);
 
   model.view.subscribe(view => {
     if (!view?.settings) return;

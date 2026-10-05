@@ -422,3 +422,24 @@ def test_pwm_status_rejects_an_external_period_or_polarity_change(tmp_path: Path
 
 def test_fan_control_code_uses_the_board_fan_gpio_and_never_references_motor_gpio() -> None:
     assert FAN_GPIO == 18
+
+
+def test_failsafe_duty_is_configurable_and_defaults_to_full_speed(tmp_path: Path) -> None:
+    def unavailable() -> float:
+        raise OSError("sensor missing")
+
+    state = tmp_path / "settings.json"
+    controller = FanController(FakePWMOutput(), temperature_reader=unavailable, state_path=state, startup_kick_seconds=0)
+    assert controller.set_mode("auto")["duty_percent"] == 100.0
+    assert controller.update_settings({"failsafe_duty_percent": 40})["duty_percent"] == pytest.approx(40, abs=0.5)
+    status = controller.status()
+    assert status["failsafe"] is True and status["settings"]["failsafe_duty_percent"] == 40
+
+    restarted = FanController(FakePWMOutput(), temperature_reader=unavailable, state_path=state, startup_kick_seconds=0)
+    assert restarted.status()["settings"]["failsafe_duty_percent"] == 40, "the choice survives a restart"
+    assert restarted.set_mode("auto")["duty_percent"] == pytest.approx(40, abs=0.5)
+
+    for bad in (19, 101, 40.5, True, "40"):
+        with pytest.raises(ValueError, match="failsafe_duty_percent"):
+            controller.update_settings({"failsafe_duty_percent": bad})
+    assert FanSettings().failsafe_duty_percent == 100
