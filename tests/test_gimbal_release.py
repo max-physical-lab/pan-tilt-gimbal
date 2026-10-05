@@ -483,7 +483,7 @@ def test_control_runtime_artifact_closure_covers_api_imports_and_runtime_identit
     assert required_encoder_and_planner_modules <= release_artifacts
 
 
-def test_control_runtime_preflight_no_longer_tracks_retired_speed_ladder_state() -> None:
+def test_control_runtime_preflight_checks_legacy_speed_ladder_only_during_transition() -> None:
     payload = {
         "status": "ok",
         "gimbal": {
@@ -500,11 +500,26 @@ def test_control_runtime_preflight_no_longer_tracks_retired_speed_ladder_state()
         },
     }
 
-    remote_helpers = _load_control_runtime_remote_helpers("api_gimbal", "api_safety_checks")
-    checks = remote_helpers["api_safety_checks"]
-    assert "motion_speed_ladder_idle" not in checks(payload)
+    remote_helpers = _load_control_runtime_remote_helpers(
+        "api_gimbal", "api_safety_checks", "legacy_speed_ladder_terminal_check"
+    )
+    ladder_terminal = remote_helpers["legacy_speed_ladder_terminal_check"]
+    preflight_checks = remote_helpers["api_safety_checks"](payload)
+    assert "motion_speed_ladder_idle" not in preflight_checks
+    assert ladder_terminal(payload) is True  # New runtimes omit the retired field.
+    for state in ("preflight", "qualifying_update_rate", "running", "cancelling", "finalizing"):
+        payload["gimbal"]["motion_speed_ladder"] = {"state": state}
+        assert ladder_terminal(payload) is False
+    for state in ("idle", "completed", "cancelled", "failed"):
+        payload["gimbal"]["motion_speed_ladder"] = {"state": state}
+        assert ladder_terminal(payload) is True
+    payload["gimbal"]["motion_speed_ladder"] = None
+    assert ladder_terminal(payload) is False
     payload["gimbal"]["motion_speed_ladder"] = {"state": "running"}
-    assert "motion_speed_ladder_idle" not in checks(payload)
+    assert "motion_speed_ladder_idle" not in remote_helpers["api_safety_checks"](payload)
+
+    assert "motion_speed_ladder_idle" in release.CONTROL_RUNTIME_PREFLIGHT_CHECKS
+    assert "motion_speed_ladder_idle" not in release.CONTROL_RUNTIME_RUNTIME_CHECKS
 
 
 def _known_failed_apply_manifest(root: Path, git: FakeGit) -> dict:

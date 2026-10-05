@@ -165,7 +165,7 @@ DROPIN_MARKER = b"# Managed by the manifest-bound gimbal control-runtime release
 FIREWALL_ARGS = ["-i", "tailscale0", "-p", "tcp", "-d", TAILNET_IP, "--dport", "8765", "-j", "DROP"]
 PREFLIGHT_CHECKS = (
     "host_is_lyra", "legacy_monolith_is_active", "control_api_healthy",
-    "motor_power_gpio17_is_low", "gpio17_pin_readback_low", "speed_leases_idle", "experiment_runtime_idle", "motion_duration_study_idle",
+    "motor_power_gpio17_is_low", "gpio17_pin_readback_low", "speed_leases_idle", "experiment_runtime_idle", "motion_duration_study_idle", "motion_speed_ladder_idle",
     "planned_motion_is_idle", "no_imu_capture_active", "fixed_can_device_is_present", "can_device_has_no_foreign_owner",
     "split_control_core_is_inactive", "release_root_is_managed", "release_destination_is_unused",
     "phase1_archive_root_is_real_and_user_writable",
@@ -754,6 +754,16 @@ def api_safety_checks(payload):
         "planned_motion_is_idle": motion_idle,
     }
 
+def legacy_speed_ladder_terminal_check(payload):
+    """Gate upgrades from legacy APIs until any reported ladder session ends."""
+    g = api_gimbal(payload)
+    if "motion_speed_ladder" not in g:
+        return True
+    ladder = g.get("motion_speed_ladder")
+    return isinstance(ladder, dict) and ladder.get("state") in {
+        "idle", "completed", "cancelled", "failed",
+    }
+
 def preflight(rid, commit, hashes):
     host = socket.gethostname().casefold() == "lyra"
     api = systemd(API_UNIT)
@@ -795,6 +805,7 @@ def preflight(rid, commit, hashes):
         "privileged_execution_available": (lambda result: result is not None and result.returncode == 0)(sudo("true", required=False)),
     }
     checks.update(api_safety_checks(status))
+    checks["motion_speed_ladder_idle"] = legacy_speed_ladder_terminal_check(status)
     holders, holders_known = can_holders()
     checks["can_device_has_no_foreign_owner"] = holders_known and not (holders - {pid})
     evidence = {
