@@ -52,6 +52,43 @@ def test_fan_port_is_only_accepted_when_owned_by_a_managed_fan_service() -> None
     assert not deploy._fan_port_owned_by_fan_service(listener + "\n" + listener, {1234})
 
 
+def test_boot_config_update_preserves_existing_managed_one_wire_overlay(tmp_path: Path) -> None:
+    config = tmp_path / "config.txt"
+    config.write_text(
+        "[all]\n"
+        f"{deploy.CONFIG_BEGIN}\n"
+        "[all]\n"
+        "dtoverlay=gimbal-nidec-pwm\n"
+        "dtoverlay=w1-gpio,gpiopin=12\n"
+        f"{deploy.CONFIG_END}\n",
+        encoding="utf-8",
+    )
+
+    deploy._append_boot_config(config, w1_already_configured=True)
+
+    updated = config.read_text(encoding="utf-8")
+    assert updated.count("dtoverlay=w1-gpio,gpiopin=12") == 1
+    assert deploy._config_contains_overlay(config, "w1-gpio")
+
+
+def test_boot_config_update_does_not_duplicate_external_one_wire_overlay(tmp_path: Path) -> None:
+    config = tmp_path / "config.txt"
+    config.write_text(
+        "dtoverlay=w1-gpio,gpiopin=12\n"
+        f"{deploy.CONFIG_BEGIN}\n"
+        "[all]\n"
+        "dtoverlay=gimbal-nidec-pwm\n"
+        f"{deploy.CONFIG_END}\n",
+        encoding="utf-8",
+    )
+
+    deploy._append_boot_config(config, w1_already_configured=True)
+
+    updated = config.read_text(encoding="utf-8")
+    assert updated.count("dtoverlay=w1-gpio,gpiopin=12") == 1
+    assert deploy._config_contains_overlay(config, "w1-gpio")
+
+
 def test_auto_control_accepts_the_missing_sensor_full_speed_failsafe() -> None:
     status = _nidec_status(ready=False, failsafe=True, duty=100, gate_on=True)
 

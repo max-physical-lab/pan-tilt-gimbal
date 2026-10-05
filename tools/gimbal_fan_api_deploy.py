@@ -866,7 +866,19 @@ def _append_boot_config(config: Path, *, w1_already_configured: bool) -> None:
     begin = original.find(CONFIG_BEGIN)
     end = original.find(CONFIG_END)
     managed = [CONFIG_BEGIN, "[all]", f"dtoverlay={OVERLAY_NAME}"]
-    if not w1_already_configured:
+    existing_block = original[begin : end + len(CONFIG_END)] if begin >= 0 else ""
+    existing_w1_line = next(
+        (
+            raw.strip()
+            for raw in existing_block.splitlines()
+            if raw.split("#", 1)[0].strip().lower().startswith("dtoverlay=")
+            and raw.split("#", 1)[0].split("=", 1)[1].split(",", 1)[0].strip() == W1_OVERLAY_NAME
+        ),
+        None,
+    )
+    if existing_w1_line is not None:
+        managed.append(existing_w1_line)
+    elif not w1_already_configured:
         managed.append("dtoverlay=w1-gpio,gpiopin=12")
     managed.append(CONFIG_END)
     block = "\n".join(managed) + "\n"
