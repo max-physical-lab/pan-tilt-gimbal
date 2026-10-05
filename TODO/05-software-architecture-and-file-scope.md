@@ -1,5 +1,11 @@
 # 軟體架構與檔案責任
 
+## 目前 Gate 摘要（Lyra readback：2026-10-05T01:31:54Z）
+
+最新記錄的 runtime source 為 `f2d4345`，Lyra control API healthy/active、0 個 artifact 差異；閒置 readback 不是硬體功能驗收。Gate 1 planner caller migration 已完成；Gate 2 feedback/runtime boundary 與 Gate 3 API/service decomposition 仍部分完成；Gate 4 的 combined rate + `T_ref` production workflow 已接線，但實機 Phase 1 qualification 和 legacy runner retirement 未完成；Gate 5 architecture guard 仍不完整。TODO/06 末尾有逐 Gate 的範圍與證據。
+
+Auto-return refusal evidence v2 曾在 Lyra 真實 API preflight refusal 路徑中觸發並保存（source `071c607`、release `0b389289`；詳見 [TODO/01](01-encoder-feedback-and-auto-return.md)）。後續某次 release readback 沒再次觸發 refusal，只描述該次操作，不能抹除先前 exercise；同樣也不能把拒絕路徑驗證當成 Encoder capture/rate 或運動期共存驗證。
+
 ## Phase 1 study source and release status
 
 Phase 1 service 有兩種明確 stage：舊 request 省略 `stage` 時維持 `rate_qualification_only`；`rate_and_t_ref_search` 使用相同 reservation、pinned CAN owner、application、session、取消／收尾生命週期與 archive。Combined stage 已併入 main。Planner production caller migration 於 Gate 1 完成，`motion.py` 相容 shim 保留。後續 Gate 2/3 source、release 與 runtime 節點依各自 dated sections 記錄；Lyra 部署不代表已做運動測試，也不會退役舊研究 runner 或完成整體 Phase 1 計畫。
@@ -23,8 +29,8 @@ Phase 1 service 有兩種明確 stage：舊 request 省略 `stage` 時維持 `ra
 |---|---|---|---|
 | Encoder polling／auto-return | `src/gimbalctl/gimbal_can.py`（`f36526f` 快照 1,256 行）、`tools/gimbal_control_api.py` 控制迴圈（6,453 行）、`tools/gimbal_control_core.py`、`src/gimbalctl/motion_runtime.py` | protocol codec、serial/CAN transport、RX dispatcher、TX scheduler、Encoder latest-sample cache／velocity estimator 分層；目前受支援的發布組裝仍由 legacy monolith 建立唯一 CAN owner | API handler 不收 CAN frame；motion planner 不輪詢 serial；不可產生第二個 CAN owner；split core source 尚不代表可發布的 owner |
 | `T_ref`／Phase 1 | `src/gimbalctl/motion.py`（20 行相容 re-export shim；production callers 已遷移）、planner domain modules、`motion_runtime.py`、舊研究 runtime 與 Phase 1 candidate API | 球面幾何和時間尺度為純數學元件；運動狀態機與研究協調器分離；sample capture、acceptance、archive、report 分開 | planner 不管理 session、HTTP 或 JSONL；study runner 不實作 CAN／位置控制迴圈；單次 candidate endpoint 不等於完整研究 session |
-| 面板 | `web/gimbal_panel.html`（`f36526f` 快照 3,199 行）、`web/gimbal_pose_controls.mjs`、`web/gimbal_control_interlocks.mjs`、`web/gimbal_stop_requests.mjs`、`tools/gimbal_panel.py`、`tools/gimbal_tailnet_panel_deploy.py`、panel docs/tests | 已從 HTML entrypoint 抽出姿態控制、控制互鎖及停止請求佇列；後續再分 shell/layout、CSS、API client、速度控制、影像、研究狀態與 diagnostics，並釐清跨模組 state/event/DOM ownership | UI/API 功能和部署讀回已由 DONE/03 完成；模組化已部分完成但整體拆分仍未完成。JavaScript 不另造控制器；部署 adapter 不重啟 CAN owner；頁面不把後端實驗流程搬到瀏覽器 |
-| Phase 2/3 | `src/gimbalctl/position_stream_*` domain primitives、legacy API composition、面板 | 已有 typed intent、latest-wins mailbox、input filter、stream coordinator 的 source/test slices；仍需 production use case、F5 sink、source adapters，讓視覺／手機／搖桿共用來源中立契約 | 目前沒有 production API/core consumer、F5 sink 或 vision/mobile/joystick adapter。現有單軸 `MotionIntent` 不是 position stream；各來源不得直連 CAN、新增 owner 或重寫安全檢查；split core/facade/RPC 雖有 `T_ref` path source contract，目前仍不支援部署 |
+| 面板 | `web/gimbal_panel.html`（`f36526f` 快照 3,199 行）、`web/gimbal_pose_controls.mjs`、`web/gimbal_control_interlocks.mjs`、`web/gimbal_stop_requests.mjs`、`tools/gimbal_panel.py`、`tools/gimbal_tailnet_panel_deploy.py`、panel docs/tests | 已從 HTML entrypoint 抽出姿態控制、控制互鎖及停止請求佇列；後續再分 shell/layout、CSS、API client、速度控制、影像、研究狀態與 diagnostics，並釐清跨模組 state/event/DOM ownership | UI/API 功能和部署讀回已由 [DONE/03](DONE/03-panel-layout-and-control-modes.md) 完成；模組化已部分完成但整體拆分仍未完成。JavaScript 不另造控制器；部署 adapter 不重啟 CAN owner；頁面不把後端實驗流程搬到瀏覽器 |
+| Phase 2/3 | `src/gimbalctl/position_stream_*` domain primitives、legacy API composition、面板 | 已有 typed intent、latest-wins mailbox、input filter、stream coordinator 的 source/test slices；仍需 production use case、F5 sink、source adapters，讓視覺／手機／搖桿共用來源中立契約 | 離線 domain/contract 工作可先進行；production consumer、owner-bound F5 sink 與實機串流驗收仍等 Phase 1 硬體 qualification。Phase 3 vision/mobile/joystick adapters 等 Phase 2 contract/sink 通過驗收後再接入。現有單軸 `MotionIntent` 不是 position stream；各來源不得直連 CAN、新增 owner 或重寫安全檢查；split core/facade/RPC 雖有 `T_ref` path source contract，目前仍不支援部署 |
 | 舊研究流程收斂 | `motion_speed_ladder_runtime.py`、`motion_duration_study_runtime.py` 及相應 API/facade/tests | 共用 session primitive、group executor、capture、acceptance、archive、report；分階段撤除過時 cap-ladder 入口 | 不把舊 speed ladder 改名或合併成新的大 runtime；刪除前先確認 session 資料已另行處理並保有必要離線解讀能力 |
 
 ### 分層方向
@@ -80,7 +86,7 @@ SERVO42D / Pi GPIO / sensors
 
 ### 03 — 操作面板程式模組化（UI/API 功能已完成；模組拆分進行中）
 
-- DONE/03 已完成面板功能改版及所需 API 的部署與 runtime readback；這項完成紀錄不代表內部程式拆分已完成。面板已有三個實際 ES module：`web/gimbal_pose_controls.mjs`、`web/gimbal_control_interlocks.mjs`、`web/gimbal_stop_requests.mjs`；`web/gimbal_panel.html` 仍是 3,199 行的大型 entrypoint。後續要把其餘頁面 shell/layout、styles、API client、mode coordinator、速度控制、影像、研究狀態和 diagnostics 邊界逐步整理，並定義穩定的 state/event/DOM ownership contract，不讓模組互相修改全域 DOM 狀態。
+- [DONE/03](DONE/03-panel-layout-and-control-modes.md) 已完成面板功能改版及所需 API 的部署與 runtime readback；這項完成紀錄不代表內部程式拆分已完成。面板已有三個實際 ES module：`web/gimbal_pose_controls.mjs`、`web/gimbal_control_interlocks.mjs`、`web/gimbal_stop_requests.mjs`；`web/gimbal_panel.html` 仍是 3,199 行的大型 entrypoint。後續要把其餘頁面 shell/layout、styles、API client、mode coordinator、速度控制、影像、研究狀態和 diagnostics 邊界逐步整理，並定義穩定的 state/event/DOM ownership contract，不讓模組互相修改全域 DOM 狀態。
 - `tools/gimbal_panel.py` 限於靜態服務／routing；`tools/gimbal_tailnet_panel_deploy.py` 的 artifact allowlist、資產雜湊與 rollback 驗證同步涵蓋新資產。
 - 面板呼叫公開 use case；不在 HTML/JS 放研究 workflow 或控制安全判定。
 
@@ -229,7 +235,7 @@ Counts are diagnostics, not caps. Review for cohesive ownership and independent 
 | Area | Current source / release evidence | Remaining gate |
 |---|---|---|
 | Phase 1 study | Optional `rate_and_t_ref_search` remains production-wired through one reservation, owner binding, session and archive; omitted `stage` stays rate-only. | No motion, rate qualification, or `T_ref` search result. Operator clearance/canary and actual hardware qualification remain required. |
-| Auto-return preflight evidence | Typed v2 standalone refusal records preserve per-axis timed/source readbacks, partial errors, stable `error_code`, legacy `message`, and missing-versus-unknown metric reasons; included in deployed release. | No refusal/capture was triggered in this release update. Exercise the evidence path and review archived v2 record before claiming runtime behavior validated. |
+| Auto-return preflight evidence | Typed v2 standalone refusal records preserve per-axis timed/source readbacks, partial errors, stable `error_code`, legacy `message`, and missing-versus-unknown metric reasons. The real Lyra refusal path was exercised at source `071c607` / release `0b389289`; evidence details and hash are in TODO/01. | The later `c26fd35` readback did not trigger another refusal, which does not supersede the earlier successful exercise. No Encoder capture/rate or moving F5/RX coexistence was tested. |
 | Encoder polling/auto-return rate | Historical stationary captures exist in the ledger in TODO/01. | This release had no polling or auto-return rate capture and no moving F5/RX coexistence trial; historical rates are not current-release qualification. |
 | Legacy research runners | Duration and speed-ladder runtimes and their monolithic routes remain. Read/report consumers still need an explicit migration map. | Retire hardware execution only after mapping callers and archive readers; preserve required offline readers. |
 | Phase 2/3 position stream | `position_stream_*` remains domain/test primitives without a production consumer or filtered-setpoint F5 sink. No Phase 3 source adapters are wired. | Build and test an owner-bound production sink with safety, expiry and handoff semantics; then add vision, phone and joystick adapters against that contract. |

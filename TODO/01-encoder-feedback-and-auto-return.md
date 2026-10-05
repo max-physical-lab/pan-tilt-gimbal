@@ -1,5 +1,11 @@
 # Encoder 回授、Polling 與 Auto-return
 
+## 目前狀態（2026-10-05）
+
+程式與部署節點已包含 polling／auto-return capture、拒絕證據保存及 `0x01` TX arbitration；TODO/06 記錄近期的 software extraction 與 release。Lyra 曾在 source `071c607`／release `0b389289` 真實觸發馬達電源關閉時的 auto-return preflight refusal，並讀回 v2 refusal evidence；這只驗證拒絕與證據保存，不是 Encoder capture。後續 `c26fd35`、`6891699` 等部署 readback 沒有執行 capture。最新有效的 refusal exercise 見本文末，較早的「尚未觸發」文字只描述各自 readback 當時狀態，不能代表目前累積證據。
+
+TODO/01 仍開啟：缺少 polling／auto-return 的即時收件率與 freshness capture、運動期 F5/RX 共存及回授跟隨量測。閒置背景 polling 約 1 Hz 和 auto-return 靜止 canary 不可替代上述資料。最新 Lyra release 狀態另見 [TODO/06 最新 Gate 摘要](06-five-module-refactor-deep-dive.md)。
+
 本計畫的檔案責任和共通架構門檻以 [05 — 軟體架構與檔案責任](05-software-architecture-and-file-scope.md) 為準。
 
 ## 目的
@@ -102,7 +108,7 @@ uv run python tools/phase1_encoder_archive_report.py /path/to/encoder-evidence/<
 
 `c26fd35` 已部署 auto-return preflight failure evidence v2：`stationary_capture_preflight_evidence.py` 保存獨立、不可覆寫的 v2 refusal record；`stationary_capture_preflight_probe.py` 透過既有 owner 對各軸分別讀 enable／speed，為每筆 readback 保存來源及 UTC／monotonic 起訖時間，並保留 partial read failures。一次 `EncoderFeedback.metrics()` 讀取也會帶時間與來源，再將各軸結果分別附入 evidence。穩定 `error_code` 與原有 HTTP `message` 相容欄位並存；missing auto-return axis metrics 和存在但未知／不完整的狀態會以不同錯誤碼診斷。這是程式與部署證據：本次沒有觸發 capture 或 preflight failure，沒有進行 polling／auto-return rate capture，也沒有馬達移動。它不證明 auto-return 速率或 Phase 1 qualification。
 
-**TODO/01 仍未完成。**已部署的 refusal-evidence contract 尚未由實際 preflight refusal exercise 驗證；此外，既有 polling／auto-return 靜止量測不等於運動期間 F5 共存測試。以下截至 2026-10-04 的 raw capture 與重算結果保留為歷史量測，沒有被新 readback 取代或重新解讀。
+**歷史狀態（`c26fd35` readback）：**該次部署沒有觸發 refusal exercise；此陳述已由本文末 `071c607`／`0b389289` 的實際拒絕讀回更新。TODO/01 仍未完成，因為該 exercise 沒有收集 Encoder frame，也沒有完成 polling／auto-return rate、freshness 或運動期 F5/RX 共存量測。以下截至 2026-10-04 的 raw capture 與重算結果保留為歷史量測，沒有被新 readback 取代或重新解讀。
 
 ## 最新軟體 TX-arbitration release（2026-10-04T22:04:37Z；source `6891699`）
 
@@ -110,7 +116,7 @@ Auto-return `0x01` 設定與停用的實際 CAN write 已納入既有唯一 owne
 
 此 source node 為 `68916994b7fab1c5b7fb36d004bb314d594b80e0`；完整 `uv run pytest -q` 通過 1,540 tests，Ruff 與 `git diff --check` 通過，獨立 review 無 P1/P2。Lyra `gimbal-control-runtime` release `1e56d442e9ec5372692c72c6ebe6cb1bbc9af460c1a5f22c2c3374edb108867b` 已通過 verifier，87/87 artifacts hash 相符。2026-10-04T22:04:37Z fresh release status 對上 source `6891699`；API healthy/active、panel active/restored、GPIO17 實體 readback LOW、experiment idle、沒有 leases 或 CAN/motor commands。直接 API readback 為 `ok`；兩軸因馬達供電關閉而 offline，encoder feedback `not_started`、CAN transport `not_required`。收據與 verifier：`/tmp/gimbal-auto-return-arbitration-release-receipt.json`、`/tmp/gimbal-auto-return-arbitration-verify.json`、`/tmp/gimbal-auto-return-arbitration-preflight.json`。
 
-這次只驗收了 bounded TX arbitration 的程式、部署與閒置狀態讀回。沒有啟動 polling 或 auto-return capture，沒有量測 Encoder rate／freshness 或 F5/RX 動態共存，也沒有移動馬達；因此不能推論回傳頻率、Encoder 資料新鮮度或馬達跟隨效果已改善。**TODO/01 保持開啟**：仍需實際 capture refusal evidence、完成 polling／auto-return 靜止和運動資料驗證、測量動態 F5/RX 互擾及資料完整性。
+這次只驗收了 bounded TX arbitration 的程式、部署與閒置狀態讀回；該次 readback 沒有啟動 polling 或 auto-return capture，也沒有量測 Encoder rate／freshness、F5/RX 動態共存或移動馬達。auto-return preflight refusal evidence exercise 不在本次 readback 中，但後續已在 Lyra 實際完成，見下方 `071c607`／`0b389289` 記錄。因此本次不能證明回傳頻率、Encoder 資料新鮮度或馬達跟隨效果已改善。**TODO/01 保持開啟**：仍需完成 polling／auto-return 靜止和運動 capture、資料率／freshness 驗證、動態 F5/RX 互擾及資料完整性量測。
 
 ## 歷史實機與 source 證據 ledger（captures 截至 2026-10-04）
 
@@ -140,7 +146,7 @@ Auto-return `0x01` 設定與停用的實際 CAN write 已納入既有唯一 owne
 
 現行 monolithic `ApiState.bus_session()` 以單一 `SlcanBus` 組裝 `CanOwnerRuntime`、RX dispatcher、`EncoderFeedback` 和 bounded TX scheduler。RX 與 F5 寫入分離；motion telemetry 保留 raw 0x35、來源、sequence、接收時間與 age。這是 telemetry，不是 0x35 閉迴路 planner 回授。主程式與測試指標：`src/gimbalctl/can_owner_runtime.py`、`can_rx_dispatcher.py`、`can_tx_scheduler.py`、`encoder_feedback.py`、`motion_runtime.py`；相關測試在 `tests/test_can_owner_runtime.py`、`tests/test_encoder_feedback.py`、`tests/test_stationary_encoder_capture.py`。
 
-以下實作狀態按 source `c26fd35` 更新；其部署身分和 readback 見本節開頭。`stationary_capture_preflight_evidence.py` 定義獨立 `auto-return-capture-preflight-failure.v2` schema、typed reason code、逐軸 typed readback 與 create-exclusive evidence record。`stationary_capture_preflight_probe.py` 分別記錄每軸 enable／speed readback 的來源、UTC／monotonic 起訖時間與逐項錯誤；單次 `EncoderFeedback.metrics()` 讀取也保留時間、來源，再將每軸 metric 附入對應 evidence row，因此部分失敗仍可保留成功讀回欄位。HTTP 409 同時提供穩定 `error_code` 和既有相容 `message`。Auto-return metrics 缺少軸資料時回報 `auto_return_status_axis_unavailable`；軸資料存在但 state／uncertainty 不完整或未知時回報 `auto_return_status_unknown`。專屬測試涵蓋 schema 相容、raw readback、partial failures、重試及 create-exclusive 寫入（`tests/test_auto_return_encoder_capture.py`、`tests/test_stationary_capture_preflight_evidence.py`、`tests/test_motion_api.py`）。這份記錄仍是 preflight refusal evidence，不是 capture archive；新 v2 failure path 尚未在 Lyra 實際觸發。
+以下實作狀態按 source `c26fd35` 更新；其部署身分和 readback 見本節開頭。`stationary_capture_preflight_evidence.py` 定義獨立 `auto-return-capture-preflight-failure.v2` schema、typed reason code、逐軸 typed readback 與 create-exclusive evidence record。`stationary_capture_preflight_probe.py` 分別記錄每軸 enable／speed readback 的來源、UTC／monotonic 起訖時間與逐項錯誤；單次 `EncoderFeedback.metrics()` 讀取也保留時間、來源，再將每軸 metric 附入對應 evidence row，因此部分失敗仍可保留成功讀回欄位。HTTP 409 同時提供穩定 `error_code` 和既有相容 `message`。Auto-return metrics 缺少軸資料時回報 `auto_return_status_axis_unavailable`；軸資料存在但 state／uncertainty 不完整或未知時回報 `auto_return_status_unknown`。專屬測試涵蓋 schema 相容、raw readback、partial failures、重試及 create-exclusive 寫入（`tests/test_auto_return_encoder_capture.py`、`tests/test_stationary_capture_preflight_evidence.py`、`tests/test_motion_api.py`）。這份記錄仍是 preflight refusal evidence，不是 capture archive；**在 `c26fd35` 當次 readback 尚未於 Lyra 觸發，後續實際拒絕驗證見文末 `071c607`／`0b389289` 記錄。**
 
 Auto-return capture startup race 已在 `772a376` 修正：兩軸 0x01 ACK/readback 完成後才開啟 evidence cursor；setup/evidence startup 失敗會嘗試對所有已知 node 發送 disable 並確認讀回。嚴格的 `unknown` source 檢查維持不變。回歸測試在 `tests/test_auto_return_encoder_capture.py`，包括配置期間的 transition frame、setup 失敗清理與 evidence startup 失敗。
 

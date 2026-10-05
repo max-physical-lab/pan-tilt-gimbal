@@ -1,5 +1,11 @@
 # `T_ref` 姿態路徑規劃與 Phase 1 研究
 
+## 目前狀態（Lyra readback：2026-10-05T01:31:54Z）
+
+Phase 1 rate qualification 與 bounded `T_ref` search 已整合進 production study workflow，並由受支援的 monolithic CAN owner 提供；省略 stage 的舊請求仍是 rate-only。Lyra 當次部署 source `f2d4345`、control API healthy/active，0 個 artifact 差異；該讀回沒有運動或研究 session。實際路徑、更新率、`T_ref` 與停穩的硬體驗收尚未完成。早先 `c26fd35` readback 只描述該次部署，不能覆蓋本次讀回；兩者都不代表已通過實機研究。
+
+開始任何運動前仍須完成實際機構／線材淨空檢查及監督下 torque-release canary。當前沒有新的 clearance 或 canary 證據，因此目前只可把實作／離線工作視為已完成部分，不可宣稱 Phase 1 硬體試驗已開始。
+
 ## 2026-10-05 implementation and release status — combined workflow deployed; hardware qualification pending
 
 ### Current production wiring — combined rate qualification and bounded `T_ref` search

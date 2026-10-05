@@ -1,10 +1,16 @@
 # Phase 2 位置串流與 Phase 3 輸入來源
 
+## 目前狀態與階段依賴（2026-10-05）
+
+Lyra 最新記錄的 control-runtime source 為 `f2d4345`，healthy/active、0 個 artifact 差異；該閒置 readback 沒有做 Phase 1 運動驗收。Phase 1 production study 已有 rate-only 與 rate-qualified `T_ref` search stage，但實機 qualification 尚未完成。Phase 2 的 intent/mailbox/filter/coordinator 離線基礎已存在；production use case、唯一 CAN owner-bound F5 sink、expiry/safety/handoff 行為及端到端驗收仍未完成。獨立的離線 contract/domain 工作可先進行；production sink 接線及串流實機測試仍以 Phase 1 硬體 qualification 通過為前置。Phase 3 vision/mobile/joystick adapters 依賴驗收完成的 Phase 2 stream contract 與 sink，尚未開始。
+
+本文較早的 `c26fd35`、`d252fbb` 段落是當時 readback 的歷史快照；其中 Phase 1 study「尚無 production composition」等舊判斷已由後續部署取代。它們仍可作為各自時間點的證據，不應用來描述目前程式或部署狀態。
+
 依賴方向、模組責任與 review gate 遵守 [05 — 軟體架構與檔案責任](05-software-architecture-and-file-scope.md)。
 
 ## 位置
 
-本計畫排在 Phase 1 完成之後。Phase 1 由 Pi 規劃姿態路徑；Phase 2 刻意繞過該路徑規劃器，直接提供濾波後的連續位置 setpoint 給內部 F5／馬達位置控制路徑。Phase 3 才替同一個串流介面增加物件追蹤及手機／搖桿等目標供應來源。
+Phase 2 production sink 與實機串流驗收排在 Phase 1 硬體資格驗收之後；不依賴硬體的 domain contract、解析／filter 離線測試和 source-neutral design 可先進行。Phase 1 由 Pi 規劃姿態路徑；Phase 2 刻意繞過該路徑規劃器，直接提供濾波後的連續位置 setpoint 給內部 F5／馬達位置控制路徑。Phase 3 才替同一個串流介面增加物件追蹤及手機／搖桿等目標供應來源，並須等 Phase 2 共用 contract 與 sink 驗收完成。
 
 不可把 Phase 2 的 direct streaming 和 Phase 1 的靜態姿態目標混成一種控制模式；面板要能清楚顯示目前的控制來源及接手權。
 
@@ -94,4 +100,4 @@ The supported control runtime is deployed from source/API commit `c26fd35`, rele
 - TODO/01's typed auto-return preflight refusal evidence v2 is included in the deployed release. Its failure/capture path was not triggered during this readback. This does not add a Phase 2 consumer or an F5 stream sink.
 - Phase 2 still has only offline intent/mailbox/filter/coordinator primitives. There is no production stream use case or filtered-setpoint F5 sink, and Phase 3 vision/mobile/joystick adapters remain unimplemented. This plan remains open and gated on Phase 1 hardware qualification.
 
-2026-10-05: Replaced the d252fbb block as the latest readback with c26fd35; retained d252fbb as historical evidence. No Phase 2/3 implementation or hardware action occurred.
+2026-10-05: At that time, replaced the d252fbb block as the latest readback with c26fd35 and retained d252fbb as historical evidence. Later Phase 1 workflow wiring and the `f2d4345` Lyra readback update current status; see this file's opening section. Those updates do not evidence a Phase 2 production sink or Phase 3 adapter.

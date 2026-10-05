@@ -637,3 +637,18 @@ This is source/review/test/release/idle-readback evidence only; no motion, captu
 At source `f2d43450c8a8fe09e6d8e288c88b6c9980686f3a`, full tests passed (1,597), Ruff and diff check passed, and independent review approved. Lyra release `383423609986c3d2f6b6e6540c1f722b732eb5107e7dd55d5585dec75a6362d1` verified with matching runtime source, active/healthy API and zero artifact differences. GPIO17 was physically LOW; no CAN/motor commands were issued.
 
 This establishes only a software lease-registry milestone. No motor operation or Phase 0 hardware experiment ran; Phase 0 remains incomplete and no TODO moves to DONE.
+
+## 目前狀態整合（2026-10-05）
+
+本段以 main 已整合 source `f2d4345`、TODO progress ledger，以及 Lyra `2026-10-05T01:31:54Z` fresh status 為目前摘要；它取代上方 `c26fd35` gate matrix 作為現在狀態，但不改寫各段歷史 readback。Lyra control API 回報 healthy/active、release source 對應、0 個 runtime artifact 差異；panel healthy。GPIO17 為 LOW、experiment idle、沒有 CAN/motor command。這只是部署與閒置狀態讀回，沒有實際 Encoder capture 或 motor movement。
+
+| Gate | 目前判定 | 尚需完成 |
+|---|---|---|
+| 0 — source/release/owner inventory | 本次 source 與 Lyra runtime identity 對應；主 CAN owner 仍為 legacy monolith。 | 後續每個 release/硬體試驗仍需新的 status readback；閒置 readback 不算功能驗收。 |
+| 1 — planner module ownership | **完成**：production callers 已改由 owning planner modules import；`motion.py` 20 行相容 shim 保留，驗證與 release/readback 見 `7e44f4a` 段。 | 此 Gate 無其他要求；TODO/06 仍因其他 Gate 未完而保持 TODO。 |
+| 2 — runtime/feedback boundary | **部分完成**：position/controller/feedback/trace/read-cycle 等切片及 source tests 已存在；PositionControlService 已抽離部分 operator orchestration。 | caller/tick/readback 窄契約、Phase 1 evidence reducer/session 整合，以及實際 0x31/Encoder freshness 與運動期 feedback 證據。 |
+| 3 — API/service ownership | **部分完成**：ControlEventJournal、MotorPowerService、CAN session lifecycle、EncoderCaptureCoordinator、PositionControlService、SpeedLeaseRegistry 已各自有 source/test/review/release/idle-readback 節點。 | 這些都是局部抽取，不能合稱 Gate 3 完成；剩餘 API/route/service 邊界、caller ownership、研究 evidence wiring 仍待整理。legacy monolith 仍是受支援的唯一 CAN owner/release target。 |
+| 4 — study workflow and legacy runner retirement | **部分完成**：rate-only 與 `rate_and_t_ref_search` workflow 共用 reservation、owner binding、session/archive 並已部署。Auto-return refusal evidence 路徑也曾在 Lyra 真實觸發並讀回，細節見 TODO/01。 | 操作者機械淨空確認及監督 torque-release canary 尚無新證據；Phase 1 polling/回授、更新率及 `T_ref` 實機 qualification 未完成。需先區分舊硬體 runner 的執行 callers 與 archive readers，再退役硬體執行路徑。拒絕路徑測試不等同 Encoder capture。 |
+| 5 — boundary/god-file guard | **未完成**：現有 guard 僅覆蓋部分 import 方向及已審核 CAN constructor sites。 | 增加穩定責任邊界與 ownership/caller regression guards，涵蓋 API decomposition；不得只加行數上限或僅以搬檔算完成。 |
+
+下游依賴維持：Phase 2 可先推進不接硬體的 domain/contract 離線工作；production F5 sink 接線和串流實機驗收須等 Phase 1 硬體 qualification。Phase 3 adapters 等 Phase 2 共用 contract 與 sink 驗收後再接入。Phase 1 clearance/canary 尚未確認，因此不得從本次閒置 runtime status 推定可以開始運動。TODO/06、TODO/01、TODO/02、TODO/04、TODO/05 均仍未完整完成，沒有任何一份應移入 DONE。
