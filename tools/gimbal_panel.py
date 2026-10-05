@@ -15,6 +15,7 @@ import stat
 import struct
 import sys
 import time
+import ipaddress
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -235,6 +236,29 @@ def _runtime_identity(component: str) -> dict[str, object]:
             DISPLAY_MIRROR_PATH: DISPLAY_MIRROR,
         },
     )
+
+
+
+def classify_link(forwarded_for: str, peer: str, self_hosts: set[str]) -> dict[str, str]:
+    """Say how this browser reached the panel.
+
+    Tailscale Serve reports the originating tailnet address in X-Forwarded-For.
+    The direct-cable proxy runs on Lyra itself, so its clients arrive as Lyra's
+    own tailnet address instead of the operator Mac's.
+    """
+
+    client = forwarded_for.split(",")[0].strip()
+    if client and client in self_hosts:
+        return {"path": "cable", "client": client}
+    try:
+        address = ipaddress.ip_address(client) if client else None
+    except ValueError:
+        address = None
+    if address is not None and address in ipaddress.ip_network("100.64.0.0/10"):
+        return {"path": "tailnet", "client": client}
+    if not client and peer in ("127.0.0.1", "::1"):
+        return {"path": "local", "client": peer}
+    return {"path": "unknown", "client": client or peer}
 
 
 class DisplayMirrorUnavailable(RuntimeError):
@@ -469,6 +493,13 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == "/api/display/frame":
             self._display_frame()
+            return
+        if path == "/api/link":
+            pi_host = urlsplit(self.server.pi_url).hostname or ""  # type: ignore[attr-defined]
+            link = classify_link(
+                self.headers.get("X-Forwarded-For", ""), self.client_address[0], {pi_host}
+            )
+            self._json(HTTPStatus.OK, {"status": "ok", **link, "server_time": time.time()})
             return
         if path == "/api/diagnostics/local-release":
             identity = getattr(self.server, "runtime_identity", None)

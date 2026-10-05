@@ -19,6 +19,7 @@
       <span>模式 <strong id="active-control-mode">讀取中…</strong></span>
       <span>Pan <strong id="pan-control-state">讀取中…</strong></span>
       <span>Tilt <strong id="tilt-control-state">讀取中…</strong></span>
+      <span>連線 <strong id="link-state" class="status-pending">量測中…</strong></span>
     </aside>
     <p id="log" class="operator-message" role="status" aria-live="polite" hidden></p>
     <section class="power-panel" style="margin-bottom:0">
@@ -1131,6 +1132,7 @@
     let cameraAvailable = false;
     let cameraReason = 'service_not_installed';
     let cameraBusy = false;
+    const STATUS_POLL_INTERVAL_MS = 700;
     let actionBusy = false;
     let actionCyclePending = false;
     let actionCycleSettled = Promise.resolve();
@@ -2717,9 +2719,35 @@
     });
     refresh();
     mountDisplayMirror(document);
+    const LINK_PATH_LABELS = {cable: '有線', tailnet: '網路（Tailscale）', local: '本機', unknown: '未知路徑'};
+    const linkSamples = [];
+    async function refreshLinkState() {
+      const field = document.querySelector('#link-state');
+      try {
+        const result = await call('/api/link');
+        const rtt = finiteNumber(result._client_rtt_ms);
+        if (rtt != null) {
+          linkSamples.push(rtt);
+          if (linkSamples.length > 5) linkSamples.shift();
+        }
+        const sorted = [...linkSamples].sort((a, b) => a - b);
+        const median = sorted.length ? sorted[Math.floor(sorted.length / 2)] : null;
+        const label = LINK_PATH_LABELS[result.path] || LINK_PATH_LABELS.unknown;
+        field.textContent = median == null ? label : `${label} · ${Math.round(median)} ms`;
+        field.className = median != null && median > 300 ? 'status-off'
+          : result.path === 'cable' || result.path === 'local' ? 'status-on' : 'status-pending';
+      } catch (error) {
+        field.textContent = '連線中斷';
+        field.className = 'status-off';
+      }
+    }
+    setInterval(refreshLinkState, 3000);
+    refreshLinkState();
     setInterval(refreshControlStatusAge, 100);
     setInterval(updateImuStreamReadout, 250);
-    setInterval(refresh, 1500);
+    // The cached control status is up to ~0.9 s old when it is fetched, and the
+    // panel treats anything older than 2.5 s as stale, so poll well inside that.
+    setInterval(refresh, STATUS_POLL_INTERVAL_MS);
     setInterval(refreshMotionTrace, 1000);
   </script>
 </body>
