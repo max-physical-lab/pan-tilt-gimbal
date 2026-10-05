@@ -34,7 +34,7 @@ def test_fan_panel_has_user_adjustable_curve_and_50_degree_default() -> None:
     assert "'/api/fan/settings'" in page
 
 
-def test_nidec_panel_separates_power_cutoff_from_speed_and_shows_sensor_failsafe() -> None:
+def test_nidec_panel_separates_power_cutoff_from_speed() -> None:
     page = (Path(__file__).parents[1] / "web" / "gimbal_panel.html").read_text()
     render_nidec = page.split("function renderNidecFan(fan) {", 1)[1].split(
         "function render(data) {", 1
@@ -45,12 +45,110 @@ def test_nidec_panel_separates_power_cutoff_from_speed_and_shows_sensor_failsafe
     assert "Q3 共地開關" not in page
     assert "GPIO18 PWM" in render_nidec or "requested_duty_percent" in render_nidec
     assert "power_gate" in render_nidec
-    assert "temperature_sensors" in render_nidec
-    assert "4.7 kΩ 上拉電阻接妥前，自動模式會全速保護" in render_nidec
     assert "未設定馬達溫度門檻；自動模式會全速保護" in render_nidec
     assert "'/api/nidec-fan/status'" in page
     assert "'/api/nidec-fan/mode'" in page
-    assert "'/api/nidec-fan/duty'" in page
+    assert "'/api/nidec-fan/power'" in page
+    assert "'/api/nidec-fan/pwm'" in page
+
+
+def test_fan_cards_offer_auto_manual_and_hide_sensor_hints() -> None:
+    page = (Path(__file__).parents[1] / "web" / "gimbal_panel.html").read_text()
+    for text in ("DS18B20", "4.7 kΩ", "nidec-fan-sensors", "nidec-apply-duty", "nidec-manual-duty", "data-nidec-mode"):
+        assert text not in page
+    # Pi: auto/manual views; manual is stop/run through the existing mode API.
+    assert 'data-fan-view="auto"' in page and 'data-fan-view="manual"' in page
+    assert 'id="fan-manual-controls"' in page and 'id="fan-auto-controls"' in page
+    assert 'data-fan-mode="off"' in page and 'data-fan-mode="on"' in page
+    assert 'data-fan-mode="auto"' not in page
+    assert "call('/api/fan/mode'" in page
+    # Nidec: independent Q3 gate buttons plus an exponential PWM slider.
+    assert 'data-nidec-view="auto"' in page and 'data-nidec-view="manual"' in page
+    assert 'data-nidec-power="off"' in page and 'data-nidec-power="on"' in page
+    assert 'id="nidec-pwm-slider"' in page
+    assert "call('/api/nidec-fan/power'" in page
+    assert "** 2 * NIDEC_PWM_PERIOD_NS" in page
+    assert "Math.sqrt(" in page
+    assert "const NIDEC_PWM_PERIOD_NS = 40000" in page
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="Node.js is needed to exercise the inline browser logic")
+def test_fan_view_toggle_and_nidec_slider_curve_behaviour() -> None:
+    page = (Path(__file__).parents[1] / "web" / "gimbal_panel.html").read_text()
+    runtime = r"""
+const fs = require('node:fs');
+const assert = require('node:assert/strict');
+const page = fs.readFileSync(0, 'utf8');
+const start = page.indexOf('    function renderNidecFan(fan) {');
+const end = page.indexOf('    function render(data) {', start);
+const hs = page.lastIndexOf("    document.querySelectorAll('[data-fan-view]')");
+const he = page.indexOf("    document.querySelectorAll('#nidec-start-temperature");
+assert.ok(start >= 0 && end > start && hs >= 0 && he > hs);
+class El {
+  constructor() { this.hidden = false; this.disabled = false; this.value = ''; this.textContent = ''; this.dataset = {}; this.attrs = {}; this.l = {}; this.className = ''; }
+  setAttribute(k, v) { this.attrs[k] = v; }
+  addEventListener(n, f) { this.l[n] = f; }
+  get valueAsNumber() { return this.value === '' ? NaN : Number(this.value); }
+}
+const els = new Map();
+const q = sel => { if (!els.has(sel)) els.set(sel, new El()); return els.get(sel); };
+const mk = (key, val) => { const e = new El(); e.dataset[key] = val; return e; };
+const lists = {
+  '[data-nidec-view]': [mk('nidecView', 'auto'), mk('nidecView', 'manual')],
+  '[data-nidec-power]': [mk('nidecPower', 'off'), mk('nidecPower', 'on')],
+  '[data-fan-view]': [mk('fanView', 'auto'), mk('fanView', 'manual')],
+};
+const document = {querySelector: q, querySelectorAll: s => lists[s] || []};
+const calls = [];
+const action = fn => Promise.resolve().then(fn);
+const call = async (url, opts) => { calls.push([url, JSON.parse(opts.body)]); return {}; };
+const app = new Function('document', 'call', 'action', `
+  let actionBusy = false, nidecSettingsDirty = false, nidecViewOverride = null, nidecSliderActive = false;
+  let fanViewOverride = null, lastFanStatus = null, lastFanHostTemperature = null, lastNidecStatus = null;
+  const NIDEC_PWM_PERIOD_NS = 40000;
+  const renderFan = () => {};
+  ${page.slice(start, end)}
+  ${page.slice(hs, he)}
+  return {renderNidecFan};
+`)(document, call, action);
+const fan = (mode, gate, duty) => ({output_configured: true, mode, duty_percent: duty, power_gate: {enabled: gate}, settings: {}});
+
+app.renderNidecFan(fan('auto', true, 50));
+assert.equal(q('#nidec-auto-controls').hidden, false);
+assert.equal(q('#nidec-manual-controls').hidden, true);
+lists['[data-nidec-view]'][1].l.click();
+assert.equal(q('#nidec-manual-controls').hidden, false);
+assert.equal(q('#nidec-auto-controls').hidden, true);
+// slider position is the inverse of the squared curve; Q3 stopped still enables the slider
+app.renderNidecFan(fan('manual', false, 25));
+assert.equal(q('#nidec-pwm-slider').value, '500');
+assert.equal(q('#nidec-pwm-slider').disabled, false);
+assert.equal(lists['[data-nidec-power]'][0].disabled, true); // already stopped
+assert.equal(lists['[data-nidec-power]'][1].disabled, false);
+assert.match(q('#nidec-pwm-readout').textContent, /25%/);
+// Q3 buttons hit /power only
+lists['[data-nidec-power]'][1].l.click();
+// slider release posts duty_ns = (v/1000)^2 * period; low end finer than linear
+q('#nidec-pwm-slider').value = '500';
+q('#nidec-pwm-slider').l.input();
+q('#nidec-pwm-slider').l.change();
+q('#nidec-pwm-slider').value = '100';
+q('#nidec-pwm-slider').l.change();
+await new Promise(r => setImmediate(r));
+assert.deepEqual(calls[0], ['/api/nidec-fan/power', {enabled: true}]);
+assert.deepEqual(calls[1], ['/api/nidec-fan/pwm', {duty_ns: 10000}]);
+assert.deepEqual(calls[2], ['/api/nidec-fan/pwm', {duty_ns: 400}]);
+assert.equal(calls.length, 3);
+// returning to auto uses the mode API and clears the manual override
+lists['[data-nidec-view]'][0].l.click();
+await new Promise(r => setImmediate(r));
+assert.deepEqual(calls[3], ['/api/nidec-fan/mode', {mode: 'auto'}]);
+})().catch(e => { console.error(e); process.exitCode = 1; });
+""".replace("const fs = require", "(async () => {\nconst fs = require", 1)
+    result = subprocess.run(
+        [shutil.which("node") or "node", "-e", runtime], input=page, text=True, capture_output=True, check=False
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
 
 
 def test_panel_mutations_use_idempotency_and_reconcile_ambiguous_responses() -> None:

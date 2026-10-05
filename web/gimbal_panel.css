@@ -201,3 +201,7 @@ summary::marker { color: #62d8ba; }
 #tft-mirror-state[data-state="live"] { color: #7fe0c1; }
 #tft-mirror-state[data-state="stale"], #tft-mirror-state[data-state="error"] { color: #ffd38a; }
 @media (max-width: 560px) { .screen-mirror-layout { grid-template-columns: minmax(0, 1fr); } .screen-mirror-frame { width: min(100%, 240px); margin: auto; } }
+.fan-manual { margin-top: 12px; }
+.fan-slider { display: grid; gap: 6px; margin-top: 12px; color: #9eabc6; font-size: 13px; }
+.fan-slider input[type="range"] { width: 100%; }
+.fan-manual[hidden], #fan-auto-controls[hidden], #nidec-auto-controls[hidden], #nidec-manual-controls[hidden] { display: none; }
