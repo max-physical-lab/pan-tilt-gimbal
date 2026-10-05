@@ -1,0 +1,61 @@
+import json
+from pathlib import Path
+import subprocess
+import sys
+
+import pytest
+
+from gimbalctl.fan_pins import FanPins, PinConfigError, load_fan_pins, parse_fan_pins
+
+ROOT = Path(__file__).parents[1]
+VALID = {"cpu_fan": 26, "nidec_pwm": 18, "nidec_tach": 23, "nidec_power_gate": 21, "nidec_probes": 12}
+
+
+def test_shipped_pin_map_matches_wired_defaults() -> None:
+    assert load_fan_pins(ROOT / "deploy" / "fan-pins.json") == FanPins()
+
+
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [
+        ({"nidec_pwm": 23}, "both use GPIO23"),
+        ({"nidec_tach": 17}, "motor power switch"),
+        ({"nidec_tach": 2}, "IMU I2C SDA"),
+        ({"nidec_tach": 28}, "from 2 to 27"),
+        ({"nidec_tach": "23"}, "from 2 to 27"),
+        ({"nidec_tach": True}, "from 2 to 27"),
+        ({"extra": 5}, "unknown fan pin names"),
+    ],
+)
+def test_invalid_pin_maps_are_refused(change: dict, message: str) -> None:
+    with pytest.raises(PinConfigError, match=message):
+        parse_fan_pins({**VALID, **change})
+
+
+def test_missing_pin_name_is_refused() -> None:
+    raw = dict(VALID)
+    del raw["nidec_tach"]
+    with pytest.raises(PinConfigError, match="missing fan pin names: nidec_tach"):
+        parse_fan_pins(raw)
+
+
+def test_swapping_pwm_and_tach_pins_is_a_one_line_config_change(tmp_path: Path) -> None:
+    path = tmp_path / "pins.json"
+    path.write_text(json.dumps({**VALID, "nidec_pwm": 23, "nidec_tach": 18}))
+    code = (
+        "from gimbalctl import fan;"
+        "print(fan.NIDEC_PWM_GPIO, fan.NIDEC_TACH_GPIO, fan.NIDEC_POWER_GPIO)"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", code],
+        env={"GIMBAL_FAN_PINS_FILE": str(path), "PYTHONPATH": str(ROOT / "src"), "PATH": ""},
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert result.stdout.split() == ["23", "18", "21"]
+
+
+def test_explicit_pin_file_that_is_missing_fails_closed(tmp_path: Path) -> None:
+    with pytest.raises(PinConfigError, match="not found"):
+        load_fan_pins(tmp_path / "absent.json")

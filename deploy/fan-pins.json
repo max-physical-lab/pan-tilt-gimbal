@@ -1,0 +1,7 @@
+{
+  "cpu_fan": 26,
+  "nidec_pwm": 18,
+  "nidec_tach": 23,
+  "nidec_power_gate": 21,
+  "nidec_probes": 12
+}
