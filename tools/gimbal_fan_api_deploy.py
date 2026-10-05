@@ -42,7 +42,7 @@ BOOT_CONFIG_CANDIDATES = (Path("/boot/firmware/config.txt"), Path("/boot/config.
 OVERLAY_NAME = "gimbal-nidec-pwm"
 W1_OVERLAY_NAME = "w1-gpio"
 HARDWARE_PWM_OVERLAY_NAMES = ("pwm", "pwm-2chan")
-HARDWARE_PWM_DRIVER = "pwm-bcm2835"
+HARDWARE_PWM_DRIVER = "bcm2835-pwm"
 PWM_PERIOD_NS = 40_000
 OPEN_DRAIN_FLAGS = 0x6
 CONFIG_BEGIN = "# BEGIN Pan-Tilt Gimbal fan-control overlays"
@@ -122,6 +122,27 @@ PRESERVED_UNITS = (
     "pan-tilt-gimbal-imu-observer.service",
     "pan-tilt-gimbal-tft-display.service",
     "pan-tilt-gimbal-tft-backlight.service",
+)
+SNAPSHOT_KEYS = frozenset(
+    {
+        "unit",
+        "boot_config",
+        "release_env",
+        "board_settings",
+        "nidec_settings",
+        "nidec_overlay",
+        "current_link",
+        "fan_service_before",
+        "legacy_fan_service_before",
+        "preserved_services_before",
+        "motor_api_pid_before",
+        "gpio17_before",
+        "cpu_settings_before",
+        "nidec_fan_status_before",
+        "nidec_overlay_loaded_before",
+        "w1_overlay_loaded_before",
+        "hardware_pwm_overlay_loaded_before",
+    }
 )
 SNAPSHOT_FILES = {
     "unit": UNIT_PATH,
@@ -1378,24 +1399,7 @@ def _read_snapshot(backup_dir: str, release_id: str) -> dict[str, Any]:
     ):
         raise DeployError("fan rollback snapshot failed its integrity check")
     snapshots = record.get("snapshots")
-    required = {
-        "unit",
-        "boot_config",
-        "release_env",
-        "board_settings",
-        "nidec_settings",
-        "nidec_overlay",
-        "current_link",
-        "fan_service_before",
-        "legacy_fan_service_before",
-        "preserved_services_before",
-        "motor_api_pid_before",
-        "gpio17_before",
-        "cpu_settings_before",
-        "nidec_fan_status_before",
-        "nidec_overlay_loaded_before",
-        "w1_overlay_loaded_before",
-    }
+    required = SNAPSHOT_KEYS
     if not isinstance(snapshots, dict) or set(snapshots) != required:
         raise DeployError("fan rollback snapshot has no state map")
     return snapshots

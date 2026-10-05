@@ -420,6 +420,7 @@ def test_rollback_snapshot_must_be_sealed_for_release_and_direct_backup_child(tm
                 "nidec_fan_status_before": None,
                 "nidec_overlay_loaded_before": False,
                 "w1_overlay_loaded_before": False,
+                "hardware_pwm_overlay_loaded_before": False,
             },
         },
         "record_sha256",
@@ -535,3 +536,13 @@ def test_pwm_overlay_outside_the_managed_block_is_refused_and_the_stock_overlay_
 
 def test_hardware_pwm_overlay_is_a_required_runtime_check() -> None:
     assert "hardware_pwm_overlay_is_loaded_and_persistent" in deploy.RUNTIME_CHECKS
+
+
+def test_snapshot_writer_and_reader_agree_on_every_key() -> None:
+    import inspect
+    import re
+
+    source = inspect.getsource(deploy._snapshot)
+    written = set(re.findall(r'snapshots\["(\w+)"\]\s*=', source))
+    written |= set(re.findall(r'"(\w+)":\s*(?:UNIT_PATH|config|STATE_ROOT|overlays)', source))
+    assert written == deploy.SNAPSHOT_KEYS

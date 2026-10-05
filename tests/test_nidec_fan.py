@@ -564,7 +564,7 @@ def make_pwm(tmp_path: Path, **kwargs):
 
     chip = tmp_path / "pwmchip0"
     (chip / "device").mkdir(parents=True)
-    driver = tmp_path / "drivers" / "pwm-bcm2835"
+    driver = tmp_path / "drivers" / "bcm2835-pwm"
     driver.mkdir(parents=True)
     (chip / "device" / "driver").symlink_to(driver)
     (chip / "npwm").write_text("2\n")
