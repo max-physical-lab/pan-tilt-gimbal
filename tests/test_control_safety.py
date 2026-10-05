@@ -232,6 +232,7 @@ def bare_state() -> ApiState:
     state._event_lock = threading.Lock()
     state._event_journal = ControlEventJournal(None, history_limit=256, max_bytes=4 * 1024 * 1024)
     state._last_power_transition = None
+    state.position_control_service = state._build_position_control_service()
     return state
 
 

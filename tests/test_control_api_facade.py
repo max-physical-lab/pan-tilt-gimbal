@@ -344,6 +344,7 @@ def test_real_facade_rpc_core_path_supports_t_ref_conflict_and_latest_wins_runti
     state._set_speed_lease = lambda node_id, value: state.speed_leases.append((node_id, value))
     state._record_event = lambda *args, **kwargs: None
     state.request_status_refresh = lambda: None
+    state.position_control_service = state._build_position_control_service()
     for node_id, bounds in ((1, (-60, 60)), (2, (-180, 180))):
         state.motion_runtime.capture_reference(
             node_id,

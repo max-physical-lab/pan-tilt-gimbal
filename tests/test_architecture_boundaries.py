@@ -296,6 +296,47 @@ def test_capture_reservation_state_has_one_production_owner() -> None:
     }, f"Capture reservation/finalizer state must be owned by the coordinator: {state_writers}"
 
 
+def test_position_admission_is_owned_by_narrow_service_and_api_keeps_composition() -> None:
+    service_path = ROOT / "tools/position_control_service.py"
+    service_tree = ast.parse(service_path.read_text(encoding="utf-8"))
+    assert not any(
+        isinstance(node, ast.Name) and node.id == "ApiState"
+        for node in ast.walk(service_tree)
+    ), "Position control must receive narrow ports, never ApiState."
+    assert not any(
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr in {"RLock", "Lock"}
+        for node in ast.walk(service_tree)
+    ), "ApiState owns the admission locks; the service only receives them."
+
+    api_tree = ast.parse((ROOT / "tools/gimbal_control_api.py").read_text(encoding="utf-8"))
+    api_state = next(
+        node
+        for node in api_tree.body
+        if isinstance(node, ast.ClassDef) and node.name == "ApiState"
+    )
+    delegated_methods = {
+        "set_planned_position_target",
+        "set_planned_waypoints",
+        "set_latest_planned_pose",
+        "motion_path_status_snapshot",
+        "set_planned_t_ref_path",
+        "set_planned_position_update_rate",
+        "stop_planned_position",
+        "release_position_reference",
+    }
+    methods = {node.name: node for node in api_state.body if isinstance(node, ast.FunctionDef)}
+    for name in delegated_methods:
+        method = methods[name]
+        assert len(method.body) == 1 and isinstance(method.body[0], ast.Return)
+        call = method.body[0].value
+        assert isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute)
+        assert isinstance(call.func.value, ast.Attribute)
+        assert call.func.value.attr == "position_control_service"
+        assert call.func.attr == name
+
+
 def test_function_parameter_and_simple_local_shadow_module_constructor_aliases() -> None:
     tree = ast.parse(
         "from gimbalctl.gimbal_can import SlcanBus\n"

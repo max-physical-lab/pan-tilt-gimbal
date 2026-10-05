@@ -71,6 +71,10 @@ from encoder_capture_coordinator import (  # noqa: E402
     EncoderCaptureCoordinator,
     EncoderCaptureCoordinatorPorts,
 )
+from position_control_service import (  # noqa: E402
+    PositionControlService,
+    PositionControlServicePorts,
+)
 from gimbalctl.axis_calibration import (  # noqa: E402
     PAN_GEAR_REDUCTION_RATIO,
     motor_degrees_to_platform_degrees,
@@ -97,7 +101,6 @@ from gimbalctl.motion_runtime import (  # noqa: E402
 )
 from gimbalctl.motion_feedback_cycle import MotionReadbackCycleStatus  # noqa: E402
 from gimbalctl.motion_feedback_cycle_capture import capture_motion_feedback_cycle  # noqa: E402
-from gimbalctl.operator_motion_path import start_operator_t_ref_path  # noqa: E402
 from gimbalctl.release_identity import runtime_release_identity  # noqa: E402
 import gimbal_camera_host  # noqa: E402
 from control_event_journal import ControlEventJournal  # noqa: E402
@@ -192,6 +195,7 @@ CONTROL_RUNTIME_ARTIFACT_PATHS = (
     ROOT / "src" / "gimbalctl" / "auto_return_encoder_capture.py",
     ROOT / "tools" / "can_bus_session.py",
     ROOT / "tools" / "encoder_capture_coordinator.py",
+    ROOT / "tools" / "position_control_service.py",
     ROOT / "tools" / "position_command_writer.py",
     ROOT / "tools" / "motor_power_service.py",
     ROOT / "tools" / "control_event_journal.py",
@@ -657,6 +661,7 @@ class ApiState:
         self._experiment_lock = threading.RLock()
         self._experiment_session_id: str | None = None
         self._experiment_motion_mode: str | None = None
+        self.position_control_service = self._build_position_control_service()
         self.stationary_encoder_capture = StationaryEncoderCaptureService(
             archive_root=EXPERIMENT_DATA_ROOT,
             preflight=self._stationary_encoder_capture_preflight,
@@ -1682,31 +1687,42 @@ class ApiState:
             finally:
                 self.io_lock.release()
 
-    def set_planned_position_target(self, node_id: int, target_degrees: float) -> dict[str, Any]:
-        _validate_axis(node_id)
-        with self._motor_command_gate:
-            if getattr(self, "_power_off_in_progress", False):
-                return {"status": "blocked", "node_id": node_id,
-                        "reason": "motor_power_off_transition_in_progress"}
-            if not self.motor_power.read().logical_on:
-                return {"status": "blocked", "node_id": node_id, "reason": "motor_power_gpio17_is_off"}
-            with self._speed_generation_lock:
-                can_enabled = self._can_enabled_cache.get(node_id)
-            if can_enabled is not True:
-                return {
-                    "status": "blocked",
-                    "node_id": node_id,
-                    "reason": "CAN enable is not confirmed",
-                }
-            with self._position_setpoint_gate:
-                result = self.motion_runtime.set_target(node_id, target_degrees)
-            self._record_event(
-                "planned_position_target_accepted",
-                source="operator_panel",
-                reason="jerk_limited_absolute_target_accepted",
-                details={"node_id": node_id, **result},
+    def _position_control_can_enabled_snapshot(self) -> dict[int, bool | None]:
+        with self._speed_generation_lock:
+            return dict(self._can_enabled_cache)
+
+    def _build_position_control_service(self) -> PositionControlService:
+        """Compose the request service from this ApiState's current resources."""
+
+        return PositionControlService(
+            PositionControlServicePorts(
+                motion_runtime=self.motion_runtime,
+                motor_command_gate=self._motor_command_gate,
+                position_setpoint_gate=self._position_setpoint_gate,
+                experiment_gate=self._experiment_lock,
+                power_is_on=lambda: self.motor_power.read().logical_on,
+                power_off_in_progress=lambda: getattr(self, "_power_off_in_progress", False),
+                can_enabled_snapshot=self._position_control_can_enabled_snapshot,
+                experiment_owner=lambda: (
+                    self._experiment_session_id,
+                    self._experiment_motion_mode,
+                ),
+                assert_experiment_owner=self._assert_experiment_owner,
+                claim_speed=self._claim_speed,
+                set_speed_lease=self._set_speed_lease,
+                record_event=self._record_event,
+                request_status_refresh=self.request_status_refresh,
+                get_t_ref_diagnostics=lambda: self._t_ref_path_diagnostics,
+                set_t_ref_diagnostics=self._set_t_ref_path_diagnostics,
+                axes=tuple(AXES),
             )
-            return {"status": "accepted", "motion": result}
+        )
+
+    def _set_t_ref_path_diagnostics(self, diagnostics: dict[str, Any] | None) -> None:
+        self._t_ref_path_diagnostics = diagnostics
+
+    def set_planned_position_target(self, node_id: int, target_degrees: float) -> dict[str, Any]:
+        return self.position_control_service.set_planned_position_target(node_id, target_degrees)
 
     def set_planned_waypoints(
         self,
@@ -1716,115 +1732,18 @@ class ApiState:
         requested_duration_seconds: float | None = None,
         require_active_retarget: bool = False,
     ) -> dict[str, Any]:
-        """Start a synchronized, endpoint-stopped path through Pan/Tilt targets."""
-
-        with self._motor_command_gate:
-            if getattr(self, "_power_off_in_progress", False):
-                return {"status": "blocked", "reason": "motor_power_off_transition_in_progress"}
-            with self._experiment_lock:
-                owner_matches = (
-                    experiment_session_id is not None
-                    and self._experiment_session_id == experiment_session_id
-                    and self._experiment_motion_mode in {"motion_speed_ladder", "motion_duration_study"}
-                )
-                if requested_duration_seconds is not None and not owner_matches:
-                    return {
-                        "status": "blocked",
-                        "reason": "requested duration is only available to the active research session",
-                    }
-                if self._experiment_session_id is not None and not owner_matches:
-                    return {
-                        "status": "blocked",
-                        "reason": "a CAN experiment owns the control channel",
-                    }
-            if experiment_session_id is not None:
-                self._assert_experiment_owner(experiment_session_id)
-            if not self.motor_power.read().logical_on:
-                return {"status": "blocked", "reason": "motor_power_gpio17_is_off"}
-            with self._speed_generation_lock:
-                can_enabled = dict(self._can_enabled_cache)
-            if any(can_enabled.get(node_id) is not True for node_id in AXES):
-                return {
-                    "status": "blocked",
-                    "reason": "CAN enable must be confirmed for both axes",
-                }
-            with self._position_setpoint_gate:
-                if require_active_retarget:
-                    if requested_duration_seconds is not None or len(waypoints) != 1:
-                        raise ValueError(
-                            "latest-wins requires one static Pan/Tilt target and no absolute duration"
-                        )
-                    result = self.motion_runtime.retarget_latest_pose(waypoints[0])
-                else:
-                    result = self.motion_runtime.set_waypoints(
-                        waypoints,
-                        requested_duration_seconds=requested_duration_seconds,
-                        allow_retarget=experiment_session_id is None,
-                    )
-                if result.get("status") == "accepted":
-                    self._t_ref_path_diagnostics = None
-                if result.get("status") == "blocked":
-                    return result
-            for node_id in AXES:
-                self._claim_speed(node_id)
-                self._set_speed_lease(node_id, 0)
-        self._record_event(
-            "planned_waypoint_path_accepted",
-            source="operator_panel",
-            reason=(
-                "coordinated_latest_wins_pose_retarget_accepted"
-                if require_active_retarget
-                else "coordinated_jerk_limited_path_accepted"
-            ),
-            details=result.get("path", {}),
+        return self.position_control_service.set_planned_waypoints(
+            waypoints,
+            experiment_session_id=experiment_session_id,
+            requested_duration_seconds=requested_duration_seconds,
+            require_active_retarget=require_active_retarget,
         )
-        self.request_status_refresh()
-        return result
 
     def set_latest_planned_pose(self, waypoints: list[dict[int, float]]) -> dict[str, Any]:
-        """Replace the active coupled pose target without applying a time scale."""
-
-        if len(waypoints) != 1:
-            raise ValueError("retarget_latest requires exactly one coupled Pan/Tilt pose")
-        result = self.set_planned_waypoints(waypoints, require_active_retarget=True)
-        if result.get("status") == "accepted":
-            result = {
-                **result,
-                "control": {
-                    "mode": "latest_wins_static_pose",
-                    "time_policy": "shortest_feasible_under_configured_velocity_acceleration_and_jerk_limits",
-                    "t_ref_applied": False,
-                    "requested_duration_applied": False,
-                },
-            }
-        return result
+        return self.position_control_service.set_latest_planned_pose(waypoints)
 
     def motion_path_status_snapshot(self) -> dict[str, Any]:
-        """Return the public capability and active-path contract."""
-
-        motion = self.motion_runtime.snapshot()
-        coordinated_path = motion["coordinated_path"]
-        time_scaling_path = getattr(self, "_t_ref_path_diagnostics", None)
-        if (
-            isinstance(time_scaling_path, dict)
-            and time_scaling_path.get("state") == "already_at_target"
-        ):
-            coordinated_path = dict(time_scaling_path)
-        elif isinstance(coordinated_path, dict) and isinstance(time_scaling_path, dict):
-            coordinated_path = dict(coordinated_path)
-            coordinated_path["time_scaling"] = dict(
-                time_scaling_path.get("time_scaling", {})
-            )
-        return {
-            "status": "ok",
-            "capabilities": {
-                "t_ref_path_scaling": True,
-                "latest_pose_retarget": True,
-                "t_ref_active_retargeting": False,
-            },
-            "path": coordinated_path,
-            "motion": motion,
-        }
+        return self.position_control_service.motion_path_status_snapshot()
 
     def set_planned_t_ref_path(
         self,
@@ -1834,117 +1753,21 @@ class ApiState:
         update_rate_hz: int,
         experiment_session_id: str | None = None,
     ) -> dict[str, Any]:
-        """Scale one coupled operator path from its captured-reference coordinates."""
-
-        with self._motor_command_gate:
-            if getattr(self, "_power_off_in_progress", False):
-                return {"status": "blocked", "reason": "motor_power_off_transition_in_progress"}
-            with self._experiment_lock:
-                if self._experiment_session_id is not None and self._experiment_session_id != experiment_session_id:
-                    return {
-                        "status": "blocked",
-                        "reason": "a CAN experiment owns the control channel",
-                    }
-            if not self.motor_power.read().logical_on:
-                return {"status": "blocked", "reason": "motor_power_gpio17_is_off"}
-            with self._speed_generation_lock:
-                can_enabled = dict(self._can_enabled_cache)
-            if any(can_enabled.get(node_id) is not True for node_id in AXES):
-                return {
-                    "status": "blocked",
-                    "reason": "CAN enable must be confirmed for both axes",
-                }
-            with self._position_setpoint_gate:
-                result = start_operator_t_ref_path(
-                    self.motion_runtime,
-                    waypoints,
-                    t_ref_seconds=t_ref_seconds,
-                    update_rate_hz=update_rate_hz,
-                )
-            if result.get("status") == "blocked":
-                if "active targets cannot be retimed" in str(result.get("reason", "")):
-                    result = {
-                        **result,
-                        "error": "active_t_ref_target_not_supported",
-                        "message": (
-                            "T_ref only scales a path started from idle. This request did not "
-                            "replace the moving target. To replace it, send action=retarget_latest "
-                            "with one Pan/Tilt pose; that action uses the shortest feasible profile "
-                            "under the configured limits and does not apply T_ref."
-                        ),
-                        "available_action": "retarget_latest",
-                    }
-                return result
-            path = result.get("path")
-            if isinstance(path, dict):
-                self._t_ref_path_diagnostics = dict(path)
-            if result.get("status") == "already_at_target":
-                self._record_event(
-                    "planned_waypoint_path_already_at_target",
-                    source="operator_panel",
-                    reason="t_ref_scaled_coupled_path_has_no_motor_coordinate_motion",
-                    details=path if isinstance(path, dict) else {},
-                )
-                self.request_status_refresh()
-                return result
-            for node_id in AXES:
-                self._claim_speed(node_id)
-                self._set_speed_lease(node_id, 0)
-
-        self._record_event(
-            "planned_waypoint_path_accepted",
-            source="operator_panel",
-            reason="captured_reference_t_ref_scaled_path_accepted",
-            details=result.get("path", {}),
+        return self.position_control_service.set_planned_t_ref_path(
+            waypoints,
+            t_ref_seconds=t_ref_seconds,
+            update_rate_hz=update_rate_hz,
+            experiment_session_id=experiment_session_id,
         )
-        self.request_status_refresh()
-        return result
 
     def set_planned_position_update_rate(self, update_rate_hz: int) -> dict[str, Any]:
-        with self._motor_command_gate:
-            with self._experiment_lock:
-                if self._experiment_session_id is not None:
-                    return {
-                        "status": "blocked",
-                        "reason": "a CAN experiment owns the control channel",
-                    }
-            try:
-                with self._position_setpoint_gate:
-                    result = self.motion_runtime.set_update_rate(update_rate_hz)
-            except ValueError as exc:
-                return {"status": "blocked", "reason": str(exc)}
-        self._record_event(
-            "planned_position_update_rate_changed",
-            source="operator_panel",
-            reason="idle_update_rate_selected_for_measurement",
-            details=result,
-        )
-        self.request_status_refresh()
-        return {"status": "ok", **result}
+        return self.position_control_service.set_planned_position_update_rate(update_rate_hz)
 
     def stop_planned_position(self, node_id: int) -> dict[str, Any]:
-        _validate_axis(node_id)
-        with self._position_setpoint_gate:
-            result = self.motion_runtime.request_stop(node_id)
-        self._record_event(
-            "planned_position_stop_requested",
-            source="operator_panel",
-            reason="jerk_limited_stop_requested",
-            details={"node_id": node_id, **result},
-        )
-        return {"status": "stopping", "motion": result}
+        return self.position_control_service.stop_planned_position(node_id)
 
     def release_position_reference(self, node_id: int) -> dict[str, Any]:
-        _validate_axis(node_id)
-        with self._position_setpoint_gate:
-            result = self.motion_runtime.release_reference(node_id)
-        self._record_event(
-            "planned_position_reference_released",
-            source="operator_panel",
-            reason="returned_axis_to_speed_control_mode",
-            details={"node_id": node_id, **result},
-        )
-        return {"status": "ok", "motion": result}
+        return self.position_control_service.release_position_reference(node_id)
 
     def _assert_experiment_owner(self, session_id: str) -> None:
         with self._experiment_lock:

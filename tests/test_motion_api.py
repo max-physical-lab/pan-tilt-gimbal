@@ -270,6 +270,7 @@ def bare_api() -> ApiState:
     api._motor_command_gate = threading.RLock()
     api._position_setpoint_gate = threading.RLock()
     api._experiment_lock = threading.RLock()
+    api._power_off_in_progress = False
     api._experiment_session_id = None
     api._experiment_motion_mode = None
     idle_capture = SimpleNamespace(
@@ -320,6 +321,7 @@ def bare_api() -> ApiState:
     api._set_speed_lease = lambda node_id, value: api.speed_leases.append((node_id, value))
     api._record_event = lambda *args, **kwargs: None
     api.request_status_refresh = lambda: None
+    api.position_control_service = api._build_position_control_service()
     api._motor_power_service = api._build_motor_power_service()
     return api
 
@@ -1728,6 +1730,7 @@ def test_position_setpoint_write_serializes_generation_change(mutation: str) -> 
 
     gate = _ContendedRLock()
     api._position_setpoint_gate = gate
+    api.position_control_service = api._build_position_control_service()
     can_write_started = threading.Event()
     finish_can_write = threading.Event()
     mutation_finished = threading.Event()
@@ -1892,6 +1895,7 @@ def test_two_axis_trajectory_tick_finishes_both_old_writes_before_retarget() -> 
 
     gate = _ContendedRLock()
     api._position_setpoint_gate = gate
+    api.position_control_service = api._build_position_control_service()
     first_write_started = threading.Event()
     finish_first_write = threading.Event()
     mutation_finished = threading.Event()
@@ -2109,6 +2113,7 @@ def test_operator_t_ref_path_rejects_zero_sphere_length_motor_motion_without_fal
 
     runtime = PoleRuntime()
     api.motion_runtime = runtime
+    api.position_control_service = api._build_position_control_service()
 
     result = api.set_planned_t_ref_path(
         [{1: 360.0, 2: 90.0}],
@@ -2192,6 +2197,7 @@ def test_operator_t_ref_uses_fresh_settled_software_pose_as_path_origin() -> Non
 
     runtime = SettledRuntime()
     api.motion_runtime = runtime
+    api.position_control_service = api._build_position_control_service()
 
     result = api.set_planned_t_ref_path(
         [{1: 50.0, 2: 40.0}],
@@ -2242,6 +2248,7 @@ def test_operator_t_ref_path_rejects_stale_settled_encoder_feedback() -> None:
 
     runtime = StaleRuntime()
     api.motion_runtime = runtime
+    api.position_control_service = api._build_position_control_service()
 
     result = api.set_planned_t_ref_path(
         [{1: 11.0, 2: 1.0}],
