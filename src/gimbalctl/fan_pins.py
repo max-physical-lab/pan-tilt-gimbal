@@ -88,6 +88,7 @@ class FanPins:
     cpu_fan: int = 26
     nidec_pwm: int = 19
     nidec_tach: int = 21
+    nidec_tach_b: int = 20
     nidec_power_gate: int = 18
     nidec_probes: int = 16
 

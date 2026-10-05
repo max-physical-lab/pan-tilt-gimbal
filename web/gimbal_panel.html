@@ -249,6 +249,7 @@
     <div class="fan-readout">
       <div class="metric"><label>兩支探頭最高溫</label><span id="nidec-fan-temperature" class="value">—</span></div>
       <div class="metric"><label>風扇 A 實測轉速</label><span id="nidec-fan-rpm" class="value">—</span></div>
+      <div class="metric"><label>風扇 B 實測轉速</label><span id="nidec-fan-rpm-b" class="value">—</span></div>
       <div class="metric"><label id="nidec-fan-duty-label">要求／PWM 回讀</label><span id="nidec-fan-duty" class="value">—</span></div>
       <div class="metric"><label>Q3 電源切斷 GPIO18</label><span id="nidec-fan-gate" class="value">—</span></div>
     </div>
@@ -1891,12 +1892,14 @@
         fan?.temperature_available === true && Number.isFinite(Number(fan.temperature_c))
           ? `${Number(fan.temperature_c).toFixed(1)}°C` : '—';
       const onOffOnly = fan?.control_capability === 'on_off';
-      const rpm = onOffOnly ? '未測量（僅開／關）'
-        : fan?.tachometer?.signal_state === 'disabled' ? '未測量（無轉速回讀）'
-        : fan?.fan_rpm_available === true && Number.isFinite(Number(fan.fan_rpm))
-          ? `${Math.round(Number(fan.fan_rpm)).toLocaleString()} RPM`
+      const rpmText = (tachometer, available, value) => onOffOnly ? '未測量（僅開／關）'
+        : tachometer?.signal_state === 'disabled' ? '未測量（無轉速回讀）'
+        : available === true && Number.isFinite(Number(value))
+          ? `${Math.round(Number(value)).toLocaleString()} RPM`
           : fan?.requested_duty_percent === 0 ? '停轉命令；未收到脈衝' : '未收到有效脈衝';
-      document.querySelector('#nidec-fan-rpm').textContent = rpm;
+      document.querySelector('#nidec-fan-rpm').textContent = rpmText(fan?.tachometer, fan?.fan_rpm_available, fan?.fan_rpm);
+      document.querySelector('#nidec-fan-rpm-b').textContent =
+        rpmText(fan?.tachometer_b, fan?.fan_b_rpm_available, fan?.fan_b_rpm);
       const requested = Number.isFinite(Number(fan?.requested_duty_percent))
         ? `${Math.round(Number(fan.requested_duty_percent))}%` : '—';
       const applied = Number.isFinite(Number(fan?.duty_percent))

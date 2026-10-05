@@ -253,7 +253,7 @@ def _write_release_pins(directory: Path, pins: dict[str, int]) -> None:
     (directory / "deploy" / "fan-pins.json").write_text(json.dumps(pins), encoding="utf-8")
 
 
-SWAPPED = {"cpu_fan": 26, "nidec_pwm": 23, "nidec_tach": 18, "nidec_power_gate": 21, "nidec_probes": 12}
+SWAPPED = {"cpu_fan": 26, "nidec_pwm": 23, "nidec_tach": 18, "nidec_tach_b": 22, "nidec_power_gate": 21, "nidec_probes": 12}
 
 
 def test_pins_come_from_the_release_and_invalid_maps_are_refused(tmp_path: Path) -> None:
@@ -482,7 +482,14 @@ def test_release_tree_is_flushed_before_it_becomes_current(
     assert tree in synced and tree / "tools" in synced
 
 
-GATE_PWM_PINS = {"cpu_fan": 19, "nidec_pwm": 23, "nidec_tach": 18, "nidec_power_gate": 13, "nidec_probes": 16}
+GATE_PWM_PINS = {
+    "cpu_fan": 19,
+    "nidec_pwm": 23,
+    "nidec_tach": 18,
+    "nidec_tach_b": 22,
+    "nidec_power_gate": 13,
+    "nidec_probes": 16,
+}
 
 
 def _use_gate_pwm_pins(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pins: dict[str, int] = GATE_PWM_PINS) -> None:

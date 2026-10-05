@@ -10,6 +10,8 @@
 
 **網頁顯示的是「顯示程式輸出預覽」，不是 LCD 實際畫素回讀。** 它能回答「Pi 的顯示程式準備送出哪一張畫面」，不能回答「SPI 傳輸已完成、背光已亮或 LCD 玻璃上每個像素都正確」。目前面板唯寫，無法從面板取回實際顯示像素；要驗證實體畫面仍需目視或外部相機。Linux framebuffer 的擷取仍可作為人工診斷工具，但不拿它當網站預覽的真相來源。
 
+**寫入 framebuffer 成功 ≠ 面板在掃描。** 若 DRM CRTC 被關閉（`/sys/class/graphics/fb0/blank` 為 `4`、`/sys/class/drm/card0-SPI-1/enabled` 為 `disabled`），renderer 仍正常寫入、網頁預覽也有畫面，但實體 TFT 全黑。renderer 在開啟 framebuffer 時以 `FBIOBLANK` ioctl 主動 unblank，之後約每 5 秒檢查 `blank`，非 `0` 就再 unblank、強制整幀重畫並記錄 warning；次數在 status 的 `unblank_count`。用 ioctl 而非寫 sysfs，因為服務啟用 `ProtectKernelTunables`。實體不亮時先 `cat /sys/class/graphics/fb0/blank`。
+
 單一 renderer 是應用程式層的唯一畫面作者。所有本專案 renderer 入口共用 `/run/lock/pan-tilt-gimbal-tft-display-framebuffer.lock`，不依賴監控服務先啟動或其 RuntimeDirectory 尚存在；因此單次診斷繪圖也能使用同一把鎖。鎖檔位於 volatile `/run`，主機重開後自然消失，不寫入 SD 卡。服務的 status／PNG 仍放在自己的 RuntimeDirectory，僅在 systemd restart 期間保留。這是合作式 advisory lock，不會阻止不遵守協議的其他程式直接開啟 framebuffer；因此部署仍須檢查當下可寫程序，並解除 framebuffer console 綁定。若其他程式可能覆蓋畫面，應修正裝置權限／服務擁有權，而不是額外輪詢 `/dev/fb*` 假裝讀到了 LCD 實際輸出。
 
 發布前會確認 framebuffer console 已解除綁定，並掃描 `/proc/*/fd`，要求當下唯一以可寫模式開啟面板 framebuffer 的程序就是 TFT renderer；這是發布時點的檢查，不是核心層永久獨佔保證。`fbcon=map:1` 只在 `/proc/fb` 證明 ST7789 是唯一的 `fb0` 時才安全；否則發布拒絕，避免核心把 console 導向另一個 framebuffer 或 TFT。部署會安全備份並原子加入此參數，讓下次開機不把唯一的 `fb0` 交給 framebuffer console；這不會令目前這次開機即時改變，也不會自動重開機。收據分開標示目前 console 綁定、開機參數是否已保存，以及是否仍待重開驗證。若出現另一個 framebuffer writer、console 綁定或設定衝突，部署會拒絕套用。

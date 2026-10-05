@@ -34,6 +34,7 @@ FAN_GPIO = PINS.cpu_fan
 NIDEC_PWM_GPIO = PINS.nidec_pwm
 NIDEC_POWER_GPIO = PINS.nidec_power_gate
 NIDEC_TACH_GPIO = PINS.nidec_tach
+NIDEC_TACH_B_GPIO = PINS.nidec_tach_b
 DS18B20_GPIO = PINS.nidec_probes
 DEFAULT_OUTPUT_MODE = "gpio_on_off"
 DEFAULT_TARGET_TEMPERATURE_C = 50.0
@@ -61,6 +62,7 @@ HARDWARE_PWM_DRIVER = "bcm2835-pwm"
 NIDEC_FAN_COUNT = 2
 GPIO_OPEN_DRAIN_FLAGS = 0x6
 TACH_WINDOW_SECONDS = 2.0
+TACH_EVENT_BUFFER = 4096  # the 16-event kernel default overflows near 600 Hz and halves the reading
 
 
 class FanOutput(Protocol):
@@ -978,8 +980,9 @@ class TachometerMonitor:
                 )
                 request = gpiod.request_lines(
                     self._chip,
-                    consumer="pan-tilt-gimbal-nidec-tach",
+                    consumer=f"pan-tilt-gimbal-nidec-tach-gpio{self._line}",
                     config={self._line: settings},
+                    event_buffer_size=TACH_EVENT_BUFFER,
                 )
                 with self._lock:
                     self._request = request
@@ -1417,6 +1420,7 @@ class NidecFanController(FanController):
         w1_root: Path = W1_DEVICES_ROOT,
         output: FanOutput | None = None,
         tachometer: TachometerMonitor | None = None,
+        tachometer_b: TachometerMonitor | None = None,
         sample_interval: float = SAMPLE_INTERVAL_SECONDS,
         startup_kick_seconds: float = 2.0,
     ) -> None:
@@ -1425,6 +1429,10 @@ class NidecFanController(FanController):
             tachometer
             if tachometer is not None
             else TachometerMonitor() if NIDEC_TACH_ENABLED else DisabledTachometer()
+        )
+        live_b = tachometer is None and NIDEC_TACH_ENABLED
+        self._tachometer_b = tachometer_b or (
+            TachometerMonitor(line=NIDEC_TACH_B_GPIO) if live_b else DisabledTachometer(NIDEC_TACH_B_GPIO)
         )
         self._nidec_output: NidecFanOutput | None = None
         self._power_gate_line = PinctrlLine(NIDEC_POWER_GPIO)
@@ -1475,11 +1483,13 @@ class NidecFanController(FanController):
 
     def start(self) -> None:
         self._tachometer.start()
+        self._tachometer_b.start()
         super().start()
 
     def close(self) -> None:
         super().close()
         self._tachometer.close()
+        self._tachometer_b.close()
 
     def set_gate_frequency(self, frequency_hz: int) -> dict[str, object]:
         if self._nidec_output is None:
@@ -1546,11 +1556,14 @@ class NidecFanController(FanController):
         status["tachometer"] = tachometer
         status["fan_rpm"] = tachometer["rpm"]
         status["fan_rpm_available"] = tachometer["available"]
-        status["rpm_measures"] = "Fan A only; fan B FG is not connected"
+        status["tachometer_b"] = self._tachometer_b.status()
+        status["fan_b_rpm"] = status["tachometer_b"]["rpm"]
+        status["fan_b_rpm_available"] = status["tachometer_b"]["available"]
+        status["rpm_measures"] = f"Fan A FG on GPIO{NIDEC_TACH_GPIO}, fan B FG on GPIO{NIDEC_TACH_B_GPIO}"
         status["speed_control_available"] = self._variable_speed()
         status["speed_control"] = self._speed_control()
         if self._speed_control() == "pwm_wire":
-            status["feedback"] = f"GPIO{NIDEC_PWM_GPIO} PWM read-back plus GPIO{NIDEC_TACH_GPIO} Fan A tachometer"
+            status["feedback"] = f"GPIO{NIDEC_PWM_GPIO} PWM read-back plus GPIO{NIDEC_TACH_GPIO}/GPIO{NIDEC_TACH_B_GPIO} Fan A/B tachometers"
         elif self._speed_control() == "gate_pwm":
             status["feedback"] = f"GPIO{NIDEC_POWER_GPIO} Q3 gate PWM command only; fan speed and RPM are not measured"
         else:

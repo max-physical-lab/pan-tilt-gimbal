@@ -10,37 +10,37 @@
 <text x="55" y="64" class="title">Pan-Tilt Gimbal｜全系統電子元件與線路總覽</text>
 <text x="57" y="101" class="subtitle">以整機方式查看電源、控制器、致動器、感測器與外部資料線；端子細節與每一腳位請搭配「完整外部電路圖」。</text>
 <rect x="55" y="118" width="2690" height="48" rx="9" fill="#fff8e9" stroke="#e7bd62" stroke-width="1.5"/>
-<text x="75" y="148" class="small">紅 +20V　金 +5V_PI（Pi＋全部風扇）　紫 +3.3V　黑地網依 PSU−_SRC／GND_SYS 標籤區分　棕馬達　洋紅風扇控制　灰 LOAD−　藍 TFT　綠 IMU　青 DS18B20　橘/綠 CAN</text>
+<text x="75" y="148" class="small">紅 +20V　橘 +12V_NIDEC　金 +5V_PI（Pi＋3×3010）　紫 +3.3V　黑 GND_SYS 共地　棕馬達　洋紅風扇控制　灰 LOAD−　藍 TFT　綠 IMU　青 DS18B20　橘/綠 CAN</text>
 
 <!-- Power -->
 <rect x="45" y="185" width="735" height="820" rx="16" class="panel"/>
-<text x="75" y="226" class="section">1｜供電與負極切換</text>
+<text x="75" y="226" class="section">1｜供電與正極總開關</text>
 <rect x="75" y="260" width="215" height="110" rx="10" class="box"/>
 <text x="182" y="299" text-anchor="middle" class="head">USB-C PD 電源</text><text x="182" y="329" text-anchor="middle" class="body">20V 輸入</text>
 <path d="M290 315 H340" class="wire usb"/><circle cx="290" cy="315" r="5" class="terminal"/>
 <rect x="340" y="250" width="300" height="130" rx="10" class="box"/>
 <text x="490" y="288" text-anchor="middle" class="head">J1　PD 觸發板</text><text x="490" y="316" text-anchor="middle" class="small">USB-C 輸入 → 端子台輸出</text>
-<path d="M640 300 H705" class="wire w20"/><circle cx="640" cy="300" r="5" class="terminal"/><rect x="695" y="282" width="72" height="36" rx="7" class="tag"/><text x="731" y="305" text-anchor="middle" class="tagtext">+20V_PD</text>
-<path d="M640 345 H657 M657 345 V333 M657 389 V405 H705" class="wire gnd"/><circle cx="640" cy="345" r="5" class="terminal"/><circle cx="657" cy="333" r="4" class="terminal"/><circle cx="657" cy="389" r="4" class="terminal"/><path d="M657 333 L678 370" class="wire gnd"/><rect x="682" y="350" width="84" height="36" rx="7" class="gndTag"/><text x="724" y="373" text-anchor="middle" class="tagtext">GND_SYS</text><text x="567" y="379" class="tiny">SW1 總開關切負極</text>
+<path d="M640 300 H650 M680 300 H695" class="wire w20"/><circle cx="640" cy="300" r="5" class="terminal"/><circle cx="650" cy="300" r="4" class="terminal"/><circle cx="680" cy="300" r="4" class="terminal"/><path d="M650 300 L676 286" class="wire w20"/><rect x="695" y="282" width="72" height="36" rx="7" class="tag"/><text x="731" y="305" text-anchor="middle" class="tagtext">+20V_BUS</text><text x="640" y="278" text-anchor="end" class="tiny">+20V_PD</text>
+<path d="M640 345 H705" class="wire gnd"/><circle cx="640" cy="345" r="5" class="terminal"/><rect x="682" y="350" width="84" height="36" rx="7" class="gndTag"/><text x="724" y="373" text-anchor="middle" class="tagtext">GND_SYS</text><text x="567" y="404" class="tiny">SW1 串接 +20V 正線</text>
 
 <rect x="75" y="415" width="380" height="205" rx="10" class="box"/>
-<text x="265" y="450" text-anchor="middle" class="head">U2 XL4005</text><text x="265" y="475" text-anchor="middle" class="small">20V → 5V 共用供電</text>
-<text x="92" y="515" class="tiny">VIN +20V_BUS</text><text x="92" y="545" class="tiny">VIN− GND_SYS</text><text x="92" y="578" class="tiny" fill="#a77e00">OUT +5V_PI</text><text x="92" y="605" class="tiny">→ Pi Pin4、3×3010 與 2×Nidec 正極</text>
+<text x="265" y="450" text-anchor="middle" class="head">U2 XL4005</text><text x="265" y="475" text-anchor="middle" class="small">20V → 5V（Pi、3010）</text>
+<text x="92" y="515" class="tiny">VIN +20V_BUS</text><text x="92" y="545" class="tiny">VIN− GND_SYS</text><text x="92" y="578" class="tiny" fill="#a77e00">OUT +5V_PI</text><text x="92" y="605" class="tiny">→ Pi Pin4、3×3010 正極</text>
 <rect x="475" y="415" width="270" height="205" rx="10" class="box" style="fill:#f8f6ff;stroke:#6554c0;stroke-width:2.2"/>
 <text x="610" y="450" text-anchor="middle" class="head" style="fill:#5145a8">U5 INA226　整機量測</text>
-<text x="490" y="485" class="tiny">+20V_PD → RSH1 → +20V_BUS</text><path d="M490 500 H540" class="wire w20"/><rect x="540" y="486" width="70" height="28" rx="4" style="fill:#fff;stroke:#d53f42;stroke-width:2"/><text x="575" y="505" text-anchor="middle" class="tiny">RSH1</text><path d="M610 500 H725" class="wire w20"/>
+<text x="490" y="485" class="tiny">+20V_PD → SW1 → RSH1 → +20V_BUS</text><path d="M490 500 H510 M530 500 H540" class="wire w20"/><circle cx="510" cy="500" r="3.5" class="terminal"/><circle cx="530" cy="500" r="3.5" class="terminal"/><path d="M510 500 L527 491" class="wire w20"/><rect x="540" y="486" width="70" height="28" rx="4" style="fill:#fff;stroke:#d53f42;stroke-width:2"/><text x="575" y="505" text-anchor="middle" class="tiny">RSH1</text><path d="M610 500 H725" class="wire w20"/>
 <text x="490" y="541" class="tiny">IN+／IN−：RSH1 兩端</text><text x="490" y="565" class="tiny">VBUS：+20V_BUS</text>
 <text x="490" y="589" class="tiny">VCC→Pin1　GND→GND_SYS</text><text x="490" y="611" class="tiny">SDA→Pin3　SCL→Pin5</text>
 
 <rect x="70" y="675" width="215" height="220" rx="11" class="box"/>
-<text x="177" y="713" text-anchor="middle" class="head">Q1 馬達 MOSFET</text><text x="88" y="752" class="small">IN ← Pin11 / GPIO17</text><text x="88" y="785" class="small">GND → 跳線到 PSU−_SRC</text><text x="88" y="818" class="small">LOAD → MOTOR_LOAD</text><path d="M177 895 V930" class="wire gnd"/><circle cx="177" cy="895" r="4" class="terminal"/>
+<text x="177" y="713" text-anchor="middle" class="head">Q1 馬達 MOSFET</text><text x="88" y="752" class="small">IN ← Pin11 / GPIO17</text><text x="88" y="785" class="small">GND → GND_SYS 共地</text><text x="88" y="818" class="small">LOAD → MOTOR_LOAD</text><path d="M177 895 V930" class="wire gnd"/><circle cx="177" cy="895" r="4" class="terminal"/>
 <rect x="300" y="675" width="215" height="220" rx="11" class="box"/>
-<text x="407" y="713" text-anchor="middle" class="head">Q2 3010 MOSFET</text><text x="318" y="752" class="small">IN ← Pin37 / GPIO26</text><text x="318" y="785" class="small">GND → 跳線到 PSU−_SRC</text><text x="318" y="818" class="small">LOAD → FAN5_LOAD</text><path d="M407 895 V930" class="wire gnd"/><circle cx="407" cy="895" r="4" class="terminal"/>
+<text x="407" y="713" text-anchor="middle" class="head">Q2 3010 MOSFET</text><text x="318" y="752" class="small">IN ← Pin37 / GPIO26</text><text x="318" y="785" class="small">GND → GND_SYS 共地</text><text x="318" y="818" class="small">LOAD → FAN5_LOAD</text><path d="M407 895 V930" class="wire gnd"/><circle cx="407" cy="895" r="4" class="terminal"/>
 <rect x="530" y="675" width="215" height="220" rx="11" class="box"/>
-<text x="637" y="713" text-anchor="middle" class="head">Q3 Nidec MOSFET</text><text x="548" y="752" class="small">IN ← Pin40 / GPIO21</text><text x="548" y="785" class="small">GND → 跳線到 PSU−_SRC</text><text x="548" y="818" class="small">LOAD → NIDEC_LOAD</text><path d="M637 895 V930" class="wire gnd"/><circle cx="637" cy="895" r="4" class="terminal"/>
+<text x="637" y="713" text-anchor="middle" class="head">Q3 Nidec MOSFET</text><text x="548" y="752" class="small">IN ← Pin40 / GPIO21</text><text x="548" y="785" class="small">GND → GND_SYS 共地</text><text x="548" y="818" class="small">LOAD → NIDEC_LOAD</text><path d="M637 895 V930" class="wire gnd"/><circle cx="637" cy="895" r="4" class="terminal"/>
 <path d="M75 930 H755" class="wire gnd"/><circle cx="177" cy="930" r="4" class="dot"/><circle cx="407" cy="930" r="4" class="dot"/><circle cx="637" cy="930" r="4" class="dot"/>
-<text x="75" y="959" class="tiny">SW1 閉合時：PSU−_SRC → SW1 → GND_SYS；GND_SYS 接 Pi Pin6、兩組 XL4005、INA226。</text>
-<text x="75" y="983" class="tiny">Q1/Q2/Q3 的 GND 各自跳線回 PSU−_SRC（SW1 前）；Q1 接 SERVO42D V−，Q2 接 3010−，Q3 接 Nidec−。</text>
+<text x="75" y="959" class="tiny">SW1 串在 +20V_PD 正線，之後經 RSH1 到 +20V_BUS；GND_SYS 為共地、不經總開關。</text>
+<text x="75" y="983" class="tiny">GND_SYS 接 Pi Pin6、U2/U3、INA226 與 Q1/Q2/Q3；Q1 接 SERVO42D V−，Q2 接 3010−，Q3 接 Nidec−。</text>
 
 <!-- Raspberry Pi -->
 <rect x="805" y="185" width="755" height="820" rx="16" class="panel"/>
@@ -122,14 +122,14 @@
 <text x="1640" y="558" class="head">3× 3010　5V 風扇組</text>
 <text x="1640" y="600" class="small">+ → +5V_PI（與 Pi Pin4 共用）</text>
 <text x="1640" y="630" class="small">− → Q2 LOAD（Pin37 / GPIO26 控制）</text>
-<text x="1640" y="670" class="tiny">Q2 GND 以跳線接 PSU−_SRC（SW1前）</text>
+<text x="1640" y="670" class="tiny">Q2 GND → GND_SYS 共地</text>
 <rect x="2150" y="530" width="575" height="180" rx="10" class="box"/>
 <rect x="2150" y="530" width="575" height="42" rx="10" class="fanHead"/>
 <text x="2175" y="558" class="head">2× Nidec　四線風扇</text>
-<text x="2175" y="600" class="small">+ → +5V_PI　｜　− → Q3 LOAD</text>
-<text x="2175" y="630" class="small">Q3 IN ← Pin40（只開／關）；Q3 GND → PSU−_SRC（SW1前）</text>
-<text x="2175" y="660" class="small">PWM ← Pin12　｜　風扇 A FG → Pin16</text>
-<text x="2175" y="688" class="tiny">FG 上拉 R2 4.7 kΩ → +3V3；風扇 B FG 未接</text>
+<text x="2175" y="600" class="small">U3 XL4015：+20V_BUS → +12V_NIDEC → 兩顆正極</text>
+<text x="2175" y="630" class="small">風扇負極 → Q3 LOAD　｜　Q3 GND → GND_SYS</text>
+<text x="2175" y="660" class="small">Q3 IN ← Pin40（開／關）；PWM ← Pin12</text>
+<text x="2175" y="688" class="tiny">A FG → Pin16（R2 4.7k→+3V3）；B FG 未接</text>
 
 <rect x="1615" y="730" width="350" height="245" rx="10" class="box tftModule"/>
 <rect x="1615" y="730" width="350" height="42" rx="10" class="tftHead"/><text x="1640" y="758" class="head">TFT ST7789</text>
@@ -177,8 +177,8 @@
 <rect x="1710" y="1505" width="330" height="110" rx="9" class="box"/><text x="1875" y="1549" text-anchor="middle" class="head">MacBook Wi-Fi</text><text x="1875" y="1578" text-anchor="middle" class="small">無線網路</text>
 <rect x="2120" y="1360" width="540" height="255" rx="10" fill="#fff8e9" stroke="#e7bd62" stroke-width="1.5"/>
 <text x="2150" y="1400" class="head">供電與已確認腳位</text>
-<text x="2150" y="1440" class="body">Pi USB-C 電源孔：不接</text><text x="2150" y="1475" class="body">Pi 電源：GPIO Pin 4 / Pin 6</text><text x="2150" y="1510" class="body">Pin 9、39：NC；Pin 40：Nidec 開／關</text><text x="2150" y="1545" class="body">MOSFET GND：跳線到 PSU−_SRC（SW1前）</text><text x="2150" y="1585" class="tiny">CANable GND 另接 Pi Pin14 / GND_SYS</text>
+<text x="2150" y="1440" class="body">Pi USB-C 電源孔：不接</text><text x="2150" y="1475" class="body">Pi 電源：GPIO Pin 4 / Pin 6</text><text x="2150" y="1510" class="body">Pin 9、39：NC；Pin 40：Nidec 開／關</text><text x="2150" y="1545" class="body">總開關切 +20V；所有 MOSFET GND → GND_SYS</text><text x="2150" y="1585" class="tiny">CANable GND 另接 Pi Pin14 / GND_SYS</text>
 
 <text x="58" y="1760" class="tiny">INA226：RSH1 串入 +20V 主電源正線；測量整機輸入電壓與總電流，I²C 接 Pi Pin3/5。</text>
-<text x="58" y="1786" class="tiny">SW1 切 PSU−_SRC 與 GND_SYS；打開後 +20V 仍在下游，外部接地或 GPIO／MOSFET 輸入可能形成旁路回流。</text>
+<text x="58" y="1786" class="tiny">SW1 串接於 +20V_PD 正線；J1− 與所有電源、Pi、INA226、MOSFET 共接 GND_SYS。本圖未作現場電氣核驗。</text>
 </svg>

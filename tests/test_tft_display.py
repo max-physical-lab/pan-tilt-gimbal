@@ -722,3 +722,50 @@ def test_framebuffer_discovery_does_not_fall_back_to_wrong_display(tmp_path) -> 
     (devices / "fb0").touch()
     with pytest.raises(FileNotFoundError, match="spi0.0"):
         display.find_tft_framebuffer(graphics, devices)
+
+
+def _unblank_writer(tmp_path: Path) -> display.FramebufferWriter:
+    writer = display.FramebufferWriter.__new__(display.FramebufferWriter)
+    writer.path = tmp_path / "fb0"
+    writer.fd = 7
+    writer.previous = bytearray(b"stale")
+    return writer
+
+
+def test_ensure_unblanked_wakes_powered_down_panel_and_forces_full_redraw(tmp_path, monkeypatch) -> None:
+    calls: list[tuple[int, int, int]] = []
+    monkeypatch.setattr(display.fcntl, "ioctl", lambda fd, req, arg: calls.append((fd, req, arg)))
+    monkeypatch.setattr(display.Path, "read_text", lambda self, *a, **k: "4\n")
+    writer = _unblank_writer(tmp_path)
+
+    assert writer.ensure_unblanked() is True
+    assert calls == [(7, display.FBIOBLANK, display.FB_BLANK_UNBLANK)]
+    assert writer.previous is None
+
+
+def test_ensure_unblanked_is_idle_when_panel_is_awake_unless_forced(tmp_path, monkeypatch) -> None:
+    calls: list[int] = []
+    monkeypatch.setattr(display.fcntl, "ioctl", lambda fd, req, arg: calls.append(req))
+    monkeypatch.setattr(display.Path, "read_text", lambda self, *a, **k: "0\n")
+    writer = _unblank_writer(tmp_path)
+
+    assert writer.ensure_unblanked() is False
+    assert calls == []
+    assert writer.previous == bytearray(b"stale")
+    assert writer.ensure_unblanked(force=True) is True
+    assert calls == [display.FBIOBLANK]
+
+
+def test_ensure_unblanked_never_raises(tmp_path, monkeypatch) -> None:
+    def boom(*_args):
+        raise OSError("simulated ioctl failure")
+
+    def unreadable(self, *a, **k):
+        raise OSError("no sysfs")
+
+    monkeypatch.setattr(display.fcntl, "ioctl", boom)
+    monkeypatch.setattr(display.Path, "read_text", unreadable)
+    writer = _unblank_writer(tmp_path)
+
+    assert writer.ensure_unblanked() is False
+    assert writer.previous == bytearray(b"stale")

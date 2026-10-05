@@ -191,6 +191,9 @@ class _FbFixInfo(ctypes.Structure):
 
 FBIOGET_VSCREENINFO = 0x4600
 FBIOGET_FSCREENINFO = 0x4602
+FBIOBLANK = 0x4611
+FB_BLANK_UNBLANK = 0
+UNBLANK_CHECK_INTERVAL_S = 5.0
 
 
 def pack_channel(value: int, bitfield: _BitField) -> int:
@@ -422,6 +425,7 @@ class FramebufferWriter:
             self.mapping = mmap.mmap(self.fd, self.fixed.smem_len, access=mmap.ACCESS_WRITE)
             self.previous: bytearray | None = None
             self._closed = False
+            self.ensure_unblanked(force=True)
         except BaseException:
             if self.fd >= 0:
                 os.close(self.fd)
@@ -439,6 +443,29 @@ class FramebufferWriter:
                 os.close(self.fd)
             finally:
                 os.close(self.lock_fd)
+
+    def ensure_unblanked(self, *, force: bool = False) -> bool:
+        """Wake a blanked panel; a powered-down CRTC accepts writes but never scans them out.
+
+        Returns True when an unblank request was issued. Failures are logged, never raised,
+        so a diagnostic path cannot stop the renderer.
+        """
+        state = "?"
+        try:
+            state = Path("/sys/class/graphics", self.path.name, "blank").read_text().strip()
+        except OSError:
+            pass
+        if state == "0" and not force:
+            return False
+        try:
+            fcntl.ioctl(self.fd, FBIOBLANK, FB_BLANK_UNBLANK)
+        except OSError as exc:
+            LOG.warning("FBIOBLANK unblank failed for %s: %s", self.path, exc)
+            return False
+        self.previous = None  # force a full redraw after the panel wakes
+        if state != "0":
+            LOG.warning("TFT %s was blanked (blank=%s); unblanked", self.path.name, state)
+        return True
 
     def __enter__(self) -> FramebufferWriter:
         return self
@@ -1271,6 +1298,8 @@ def run_monitor(
     last_error = None
     render_count = 0
     full_frame_write_count = 0
+    unblank_count = 0
+    last_unblank_check = time.monotonic()
     last_mirror_attempt_monotonic: float | None = None
     mirror_has_unpublished_changes = True
     mirror_metadata: dict[str, Any] | None = None
@@ -1289,6 +1318,9 @@ def run_monitor(
                     if writer is not None:
                         writer.close()
                     writer = FramebufferWriter(framebuffer)
+                if time.monotonic() - last_unblank_check >= UNBLANK_CHECK_INTERVAL_S:
+                    last_unblank_check = time.monotonic()
+                    unblank_count += int(writer.ensure_unblanked())
                 composition = compositor.update(snapshot, now_monotonic=time.monotonic())
                 rgb_frame = composition.rgb
                 framebuffer_write = writer.write(
@@ -1317,6 +1349,7 @@ def run_monitor(
                     "attitude_render_count": composition.attitude_refresh_count,
                     "control_render_count": composition.control_refresh_count,
                     "full_frame_write_count": full_frame_write_count,
+                    "unblank_count": unblank_count,
                     "attitude_refresh": composition.attitude_refresh,
                     "control_refresh": composition.control_refresh,
                     "drawn_regions": composition.drawn_regions,
