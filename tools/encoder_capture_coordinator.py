@@ -189,10 +189,15 @@ class EncoderCaptureCoordinator:
             self._finalizer_thread.start()
 
     def owner_close_blocked(self) -> bool:
-        """Keep the CAN owner until capture workers/finalizer have exited."""
+        """Keep the CAN owner until an owned capture is safe to tear down."""
 
         worker = self.finalizer_thread
         if worker is not None and worker.is_alive():
+            return True
+        with self._state_lock:
+            reserved = self._reserved
+            reserved_mode = self._mode
+        if reserved and reserved_mode is None:
             return True
         try:
             captures = (
@@ -207,6 +212,26 @@ class EncoderCaptureCoordinator:
             except Exception:
                 return True
             evidence = state.get("evidence")
+            is_reserved_capture = reserved and reserved_mode == mode
+            if is_reserved_capture:
+                if not isinstance(evidence, Mapping):
+                    return True
+                if evidence.get("workers_running") is not False:
+                    return True
+                if mode == "polling" and evidence.get("poll_worker_running") is not False:
+                    return True
+                finalization = state.get("finalization")
+                if not isinstance(finalization, Mapping) or finalization.get("sealed") is not True:
+                    return True
+                if mode == "auto_return":
+                    acknowledged = state.get("disable_acknowledged")
+                    if (
+                        not isinstance(acknowledged, Mapping)
+                        or not acknowledged
+                        or not all(value is True for value in acknowledged.values())
+                    ):
+                        return True
+                continue
             if evidence is None:
                 continue
             if not isinstance(evidence, Mapping) or evidence.get("workers_running") is not False:

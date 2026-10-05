@@ -235,6 +235,7 @@ def test_auto_return_start_failure_requires_acknowledged_partial_cleanup() -> No
     with pytest.raises(RuntimeError, match="partial setup failed"):
         coordinator.start_auto_return()
     assert coordinator.is_reserved() is True
+    assert coordinator.owner_close_blocked() is True
 
 
 def test_auto_return_start_failure_releases_after_all_disables_acknowledged() -> None:

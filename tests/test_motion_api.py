@@ -683,6 +683,9 @@ def test_api_close_cancels_capture_before_dropping_owner_and_retains_owner_if_wo
     finalize_release = threading.Event()
     api._shutdown_workers_stopped = False
     class CaptureService:
+        def start(self, **_kwargs):
+            return self.status()
+
         def request_cancel_for_control_stop(self):
             calls.append(("request_cancel", {}))
 
@@ -691,11 +694,12 @@ def test_api_close_cancels_capture_before_dropping_owner_and_retains_owner_if_wo
 
         def status(self):
             return SimpleNamespace(as_dict=lambda: {
-            "state": "cancelled",
-            "evidence": {
-                "workers_running": workers_running.is_set(),
-                "poll_worker_running": False,
-            },
+                "state": "cancelled",
+                "evidence": {
+                    "workers_running": workers_running.is_set(),
+                    "poll_worker_running": False,
+                },
+                "finalization": {"sealed": not workers_running.is_set()},
         })
 
         def cancel(self):
@@ -706,7 +710,7 @@ def test_api_close_cancels_capture_before_dropping_owner_and_retains_owner_if_wo
             return SimpleNamespace(as_dict=lambda: {
                 "state": "cancelled",
                 "evidence": {"workers_running": False, "poll_worker_running": False},
-                "finalization": {"sealed": False},
+                "finalization": {"sealed": True},
             })
 
     api.stationary_encoder_capture = CaptureService()
@@ -734,7 +738,7 @@ def test_api_close_cancels_capture_before_dropping_owner_and_retains_owner_if_wo
             record_event=lambda *args, **kwargs: api._record_event(*args, **kwargs),
         )
     )
-    api._stationary_encoder_capture_reserved = True
+    api.encoder_capture_coordinator.start_polling()
     for name in (
         "_safety_stop", "_motor_power_stop", "_motion_control_stop", "_motion_trace_stop",
         "_motion_trace_wakeup", "_status_stop", "_health_stop", "_status_wakeup",
