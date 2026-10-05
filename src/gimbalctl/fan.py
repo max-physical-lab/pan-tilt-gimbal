@@ -545,12 +545,28 @@ class TachometerMonitor:
         with self._lock:
             events = [event for event in self._events if current - event <= 2.0]
             error = self._error
+            request = self._request
+            worker = self._worker
         age = round(max(0.0, current - events[-1]), 3) if events else None
         fresh = len(events) >= 2 and age is not None and age <= 1.5
         rpm = None
         if fresh:
             frequency = (len(events) - 1) / (events[-1] - events[0])
             rpm = round(frequency * 60 / self._pulses_per_revolution)
+        signal_level = None
+        signal_level_error = None
+        if request is not None:
+            try:
+                value = request.get_value(self._line)
+                value_name = getattr(value, "name", str(value).rsplit(".", 1)[-1])
+                if value_name == "ACTIVE":
+                    signal_level = 1
+                elif value_name == "INACTIVE":
+                    signal_level = 0
+                else:
+                    signal_level_error = f"unexpected GPIO value {value!r}"
+            except Exception as exc:
+                signal_level_error = f"{type(exc).__name__}: {exc}"
         return {
             "gpio": self._line,
             "available": fresh,
@@ -559,6 +575,10 @@ class TachometerMonitor:
             "pulses_per_revolution": self._pulses_per_revolution,
             "age_seconds": age,
             "error": error,
+            "worker_alive": bool(worker and worker.is_alive()),
+            "line_request_active": request is not None,
+            "signal_level": signal_level,
+            "signal_level_error": signal_level_error,
         }
 
     def _run(self) -> None:
@@ -567,7 +587,9 @@ class TachometerMonitor:
             try:
                 gpiod = importlib.import_module("gpiod")
                 line_api = importlib.import_module("gpiod.line")
-                settings = line_api.LineSettings(
+                # libgpiod 2.x exports LineSettings at the package root;
+                # direction, edge, bias, and clock enums live in gpiod.line.
+                settings = gpiod.LineSettings(
                     direction=line_api.Direction.INPUT,
                     edge_detection=line_api.Edge.FALLING,
                     bias=line_api.Bias.PULL_UP,
@@ -586,15 +608,16 @@ class TachometerMonitor:
                         for event in request.read_edge_events():
                             with self._lock:
                                 self._events.append(event.timestamp_ns / 1_000_000_000)
-            except (OSError, ImportError, RuntimeError, ValueError) as exc:
+            except Exception as exc:
                 with self._lock:
-                    self._error = str(exc)
+                    self._error = f"{type(exc).__name__}: {exc}"
             finally:
                 if request is not None:
                     try:
                         request.release()
-                    except (OSError, RuntimeError):
-                        pass
+                    except Exception as exc:
+                        with self._lock:
+                            self._error = f"{type(exc).__name__}: {exc}"
                     with self._lock:
                         if self._request is request:
                             self._request = None

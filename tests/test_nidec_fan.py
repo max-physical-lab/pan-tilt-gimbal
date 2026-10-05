@@ -3,6 +3,8 @@ from __future__ import annotations
 import json
 from collections import deque
 from pathlib import Path
+from types import SimpleNamespace
+import time
 
 import pytest
 
@@ -224,3 +226,99 @@ def test_tachometer_uses_one_pulse_per_revolution() -> None:
     assert status["pulses_per_revolution"] == 1
     assert status["rpm"] == 7200
     assert status["pulse_count_2s"] == 31
+
+
+def test_tachometer_requests_libgpiod_line_settings_and_reports_live_state(monkeypatch) -> None:
+    timestamps = [time.monotonic_ns() - 4_000_000, time.monotonic_ns()]
+
+    class FakeRequest:
+        emitted = False
+
+        def wait_edge_events(self, timeout) -> bool:
+            del timeout
+            if self.emitted:
+                time.sleep(0.001)
+                return False
+            self.emitted = True
+            return True
+
+        def read_edge_events(self) -> list[SimpleNamespace]:
+            return [SimpleNamespace(timestamp_ns=value) for value in timestamps]
+
+        def get_value(self, line: int) -> SimpleNamespace:
+            assert line == 23
+            return SimpleNamespace(name="ACTIVE")
+
+        def release(self) -> None:
+            pass
+
+    request = FakeRequest()
+    requested: dict[str, object] = {}
+    line_api = SimpleNamespace(
+        Direction=SimpleNamespace(INPUT="input"),
+        Edge=SimpleNamespace(FALLING="falling"),
+        Bias=SimpleNamespace(PULL_UP="pull_up"),
+        Clock=SimpleNamespace(MONOTONIC="monotonic"),
+    )
+    gpiod = SimpleNamespace(
+        LineSettings=lambda **kwargs: kwargs,
+        request_lines=lambda chip, **kwargs: requested.update(chip=chip, **kwargs) or request,
+    )
+    monkeypatch.setattr(
+        "gimbalctl.fan.importlib.import_module",
+        lambda name: gpiod if name == "gpiod" else line_api,
+    )
+
+    monitor = TachometerMonitor()
+    try:
+        monitor.start()
+        deadline = time.monotonic() + 1.0
+        status = monitor.status()
+        while status["pulse_count_2s"] < 2 and time.monotonic() < deadline:
+            time.sleep(0.005)
+            status = monitor.status()
+    finally:
+        monitor.close()
+
+    assert requested["chip"] == "/dev/gpiochip0"
+    assert requested["config"] == {23: {
+        "direction": "input",
+        "edge_detection": "falling",
+        "bias": "pull_up",
+        "event_clock": "monotonic",
+    }}
+    assert status["worker_alive"] is True
+    assert status["line_request_active"] is True
+    assert status["signal_level"] == 1
+    expected_rpm = round(60_000_000_000 / (timestamps[1] - timestamps[0]))
+    assert status["rpm"] == expected_rpm
+
+
+def test_tachometer_reports_unexpected_worker_exception(monkeypatch) -> None:
+    line_api = SimpleNamespace(
+        Direction=SimpleNamespace(INPUT="input"),
+        Edge=SimpleNamespace(FALLING="falling"),
+        Bias=SimpleNamespace(PULL_UP="pull_up"),
+        Clock=SimpleNamespace(MONOTONIC="monotonic"),
+    )
+    gpiod = SimpleNamespace()  # Missing top-level LineSettings must be visible in status.
+    monkeypatch.setattr(
+        "gimbalctl.fan.importlib.import_module",
+        lambda name: gpiod if name == "gpiod" else line_api,
+    )
+
+    monitor = TachometerMonitor()
+    try:
+        monitor.start()
+        deadline = time.monotonic() + 1.0
+        status = monitor.status()
+        while status["error"] is None and time.monotonic() < deadline:
+            time.sleep(0.005)
+            status = monitor.status()
+    finally:
+        monitor.close()
+
+    assert status["worker_alive"] is True
+    assert status["line_request_active"] is False
+    assert str(status["error"]).startswith("AttributeError:")
+    assert "LineSettings" in str(status["error"])
