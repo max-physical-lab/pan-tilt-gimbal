@@ -60,6 +60,7 @@ ARTIFACT_PATHS = (
     "src/gimbalctl/pointing_geometry.py",
     "src/gimbalctl/trajectory_polynomial.py",
     "src/gimbalctl/motion_speed_ladder_runtime.py",
+    "src/gimbalctl/motion_speed_ladder_archive.py",
     "src/gimbalctl/motion_duration_study_runtime.py",
     "src/gimbalctl/mutation_idempotency.py",
     "src/gimbalctl/release_identity.py",

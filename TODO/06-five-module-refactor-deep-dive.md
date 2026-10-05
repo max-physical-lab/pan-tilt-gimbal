@@ -652,3 +652,9 @@ This establishes only a software lease-registry milestone. No motor operation or
 | 5 — boundary/god-file guard | **未完成**：現有 guard 僅覆蓋部分 import 方向及已審核 CAN constructor sites。 | 增加穩定責任邊界與 ownership/caller regression guards，涵蓋 API decomposition；不得只加行數上限或僅以搬檔算完成。 |
 
 下游依賴維持：Phase 2 可先推進不接硬體的 domain/contract 離線工作；production F5 sink 接線和串流實機驗收須等 Phase 1 硬體 qualification。Phase 3 adapters 等 Phase 2 共用 contract 與 sink 驗收後再接入。Phase 1 clearance/canary 尚未確認，因此不得從本次閒置 runtime status 推定可以開始運動。TODO/06、TODO/01、TODO/02、TODO/04、TODO/05 均仍未完整完成，沒有任何一份應移入 DONE。
+
+## Gate 4 progress: legacy archive read boundary
+
+`MotionSpeedLadderArchiveReader` now owns session-directory resolution, finalized manifest reads, and manifest-allowlisted artifact path validation. It has no CAN, motor, experiment lifecycle, or runner dependency. The legacy runtime delegates its existing archive methods to this reader, preserving the current manifest/artifact response contract while creating a tested seam for retiring the obsolete speed-cap execution path. The production release closure and runtime-status artifact inventory include the new module; their source pins were updated to exact reviewed bytes.
+
+The focused archive/runtime tests passed (71), release/runtime-status tests passed (122), the full suite passed (1,614), Ruff passed, and `git diff --check` passed. This node is ready for source review and the supported monolithic control-runtime release/readback. **It does not disable or remove the old speed-ladder runner, entrypoints, or archive API, and does not constitute Gate 4 or TODO/06 completion.** Existing ignored `experiments/` data was not modified.

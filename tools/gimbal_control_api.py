@@ -166,6 +166,7 @@ CONTROL_RUNTIME_ARTIFACT_PATHS = (
     ROOT / "src" / "gimbalctl" / "pointing_geometry.py",
     ROOT / "src" / "gimbalctl" / "trajectory_polynomial.py",
     ROOT / "src" / "gimbalctl" / "motion_speed_ladder_runtime.py",
+    ROOT / "src" / "gimbalctl" / "motion_speed_ladder_archive.py",
     ROOT / "src" / "gimbalctl" / "motion_duration_study_runtime.py",
     ROOT / "src" / "gimbalctl" / "mutation_idempotency.py",
     ROOT / "src" / "gimbalctl" / "release_identity.py",
