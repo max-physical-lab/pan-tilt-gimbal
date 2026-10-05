@@ -152,10 +152,10 @@ app.renderNidecFan({...fan('manual', false, 0), control_capability: 'on_off', po
 assert.equal(q('#nidec-fan-duty').textContent, '停止');
 // gate PWM: slider stays, the frequency field appears with the live value, and no fake RPM is shown
 app.renderNidecFan({...fan('manual', true, 25), control_capability: 'variable_speed', speed_control: 'gate_pwm',
-  powered: true, tachometer: {signal_state: 'disabled'}, power_gate: {enabled: true, pwm: {frequency_hz: 500}}});
+  powered: true, tachometer: {signal_state: 'disabled'}, power_gate: {enabled: true, pwm: {frequency_hz: 10000}}});
 assert.equal(q('#nidec-pwm-control').hidden, false);
 assert.equal(q('#nidec-gate-frequency-field').hidden, false);
-assert.equal(q('#nidec-gate-frequency').value, '500');
+assert.equal(q('#nidec-gate-frequency').value, '10000');
 assert.equal(q('#nidec-fan-duty-label').textContent, '要求／Q3 導通比');
 assert.match(q('#nidec-fan-rpm').textContent, /未測量/);
 app.renderNidecFan({...fan('manual', true, 100), control_capability: 'on_off', powered: true});

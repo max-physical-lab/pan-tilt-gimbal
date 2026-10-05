@@ -379,7 +379,7 @@ def test_pwm_sysfs_output_rejects_a_pwm_chip_mapped_to_the_wrong_gpio(tmp_path: 
     root.mkdir()
     make_pwm_chip(root, "pwmchip0", driver="pwm-gpio", gpio=17)
 
-    with pytest.raises(GpioError, match="GPIO26 software PWM driver is missing"):
+    with pytest.raises(GpioError, match="GPIO19 software PWM driver is missing"):
         PwmSysfsOutput(root)
 
     with pytest.raises(GpioError, match="GPIO18 software PWM driver is missing"):
@@ -419,5 +419,5 @@ def test_pwm_status_rejects_an_external_period_or_polarity_change(tmp_path: Path
         output.read_duty()
 
 
-def test_fan_control_code_uses_gpio26_and_never_references_motor_gpio() -> None:
-    assert FAN_GPIO == 26
+def test_fan_control_code_uses_gpio19_and_never_references_motor_gpio() -> None:
+    assert FAN_GPIO == 19

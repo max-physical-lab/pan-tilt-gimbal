@@ -32,16 +32,48 @@ RESERVED_GPIO = {
 }
 
 
+# Raspberry Pi 4 hardware PWM: BCM GPIO -> (PWM0 channel, ALT function, `func=` value of the
+# stock pwm/pwm-2chan overlays). GPIO12 and GPIO18 share channel 0, GPIO13 and GPIO19 channel 1;
+# pins on one channel always carry the same waveform.
+HARDWARE_PWM_PINS: dict[int, tuple[int, int, int]] = {
+    12: (0, 0, 4),
+    13: (1, 0, 4),
+    18: (0, 5, 2),
+    19: (1, 5, 2),
+}
+
+
+def hardware_pwm_pin(pin: int) -> tuple[int, int, int] | None:
+    return HARDWARE_PWM_PINS.get(pin)
+
+
+def hardware_pwm_overlay(pins: "FanPins") -> tuple[str, dict[str, int]] | None:
+    """Stock overlay name and parameters that route the fan pins to the PWM0 peripheral."""
+
+    selected = [pin for pin in (pins.nidec_power_gate, pins.cpu_fan) if pin in HARDWARE_PWM_PINS]
+    if not selected:
+        return None
+    if len(selected) == 1:
+        return "pwm", {"pin": selected[0], "func": HARDWARE_PWM_PINS[selected[0]][2]}
+    first, second = selected
+    return "pwm-2chan", {
+        "pin": first,
+        "func": HARDWARE_PWM_PINS[first][2],
+        "pin2": second,
+        "func2": HARDWARE_PWM_PINS[second][2],
+    }
+
+
 class PinConfigError(ValueError):
     """The fan pin map is malformed or collides with another user of a GPIO."""
 
 
 @dataclass(frozen=True)
 class FanPins:
-    cpu_fan: int = 26
+    cpu_fan: int = 19
     nidec_pwm: int = 23
     nidec_tach: int = 18
-    nidec_power_gate: int = 21
+    nidec_power_gate: int = 13
     nidec_probes: int = 12
 
     def as_dict(self) -> dict[str, int]:

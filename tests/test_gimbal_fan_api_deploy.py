@@ -33,7 +33,7 @@ def _nidec_status(*, ready: bool, failsafe: bool, duty: float, gate_on: bool) ->
             "all_available": ready,
             "readings": readings,
         },
-        "power_gate": {"gpio": 21, "enabled": gate_on},
+        "power_gate": {"gpio": 13, "enabled": gate_on},
     }
 
 
@@ -318,10 +318,10 @@ def test_pin_move_on_a_live_overlay_is_reported_as_pending_reboot(tmp_path: Path
 
 
 def test_pending_reboot_failsafe_requires_no_pwm_output_and_q3_on() -> None:
-    status = {"output_configured": False, "power_gate": {"gpio": 21, "enabled": True}}
+    status = {"output_configured": False, "power_gate": {"gpio": 13, "enabled": True}}
     assert deploy._nidec_pending_reboot_failsafe_is_safe(status)
     assert not deploy._nidec_pending_reboot_failsafe_is_safe({**status, "output_configured": True})
-    assert not deploy._nidec_pending_reboot_failsafe_is_safe({**status, "power_gate": {"gpio": 21, "enabled": False}})
+    assert not deploy._nidec_pending_reboot_failsafe_is_safe({**status, "power_gate": {"gpio": 13, "enabled": False}})
     assert not deploy._nidec_pending_reboot_failsafe_is_safe(None)
 
 
@@ -330,7 +330,7 @@ def test_q3_check_follows_the_configured_gate_pin(tmp_path: Path) -> None:
     assert deploy._q3_tracks_required_output(status)
     _write_release_pins(tmp_path, {**SWAPPED, "nidec_power_gate": 20})
     deploy._set_pins(tmp_path)
-    assert not deploy._q3_tracks_required_output(status)  # status still reports GPIO21
+    assert not deploy._q3_tracks_required_output(status)  # status still reports GPIO13
     status["power_gate"]["gpio"] = 20
     assert deploy._q3_tracks_required_output(status)
 
@@ -478,3 +478,60 @@ def test_release_tree_is_flushed_before_it_becomes_current(
 
     assert tree / "tools" / "a.py" in synced
     assert tree in synced and tree / "tools" in synced
+
+
+def test_boot_config_routes_both_fan_pins_to_the_pwm_peripheral(tmp_path: Path) -> None:
+    config = tmp_path / "config.txt"
+    config.write_text("dtparam=audio=on\n", encoding="utf-8")
+
+    deploy._append_boot_config(config, w1_already_configured=False)
+
+    text = config.read_text(encoding="utf-8")
+    assert "dtoverlay=pwm-2chan,pin=13,func=4,pin2=19,func2=2" in text
+    assert text.index("gimbal-nidec-pwm") < text.index("pwm-2chan") < text.index("w1-gpio")
+    assert deploy._config_contains_overlay_params(config, "pwm-2chan", {"pin": 13, "func": 4, "pin2": 19, "func2": 2})
+    assert not deploy._config_contains_overlay_params(config, "pwm-2chan", {"pin": 12})
+    assert not deploy._config_contains_overlay_params(config, "pwm", {"pin": 13})
+
+
+def test_one_hardware_fan_pin_uses_the_single_channel_overlay(tmp_path: Path) -> None:
+    _write_release_pins(tmp_path, {**SWAPPED, "nidec_power_gate": 13})
+    deploy._set_pins(tmp_path)
+    assert deploy._hardware_pwm_overlay() == ("pwm", {"pin": 13, "func": 4})
+    config = tmp_path / "config.txt"
+    config.write_text("", encoding="utf-8")
+    deploy._append_boot_config(config, w1_already_configured=False)
+    assert "dtoverlay=pwm,pin=13,func=4" in config.read_text(encoding="utf-8")
+
+
+def test_no_hardware_fan_pin_needs_no_pwm_overlay(tmp_path: Path) -> None:
+    _write_release_pins(tmp_path, SWAPPED)
+    deploy._set_pins(tmp_path)
+    assert deploy._hardware_pwm_overlay() is None
+    config = tmp_path / "config.txt"
+    config.write_text("", encoding="utf-8")
+    deploy._append_boot_config(config, w1_already_configured=False)
+    assert "pwm-2chan" not in config.read_text(encoding="utf-8")
+    assert deploy._hardware_pwm_overlay_active() is True  # nothing is required
+
+
+def test_pwm_overlay_outside_the_managed_block_is_refused_and_the_stock_overlay_must_exist(tmp_path: Path) -> None:
+    config = tmp_path / "boot" / "config.txt"
+    overlays = tmp_path / "boot" / "overlays"
+    overlays.mkdir(parents=True)
+    config.write_text(
+        f"{deploy.CONFIG_BEGIN}\n[all]\ndtoverlay=pwm-2chan,pin=13,func=4,pin2=19,func2=2\n{deploy.CONFIG_END}\n",
+        encoding="utf-8",
+    )
+    deploy._validate_config(config, overlays)  # the managed block is ours to rewrite
+    config.write_text("dtoverlay=pwm,pin=18,func=2\n", encoding="utf-8")
+    with pytest.raises(deploy.DeployError, match="pwm overlay outside"):
+        deploy._validate_config(config, overlays)
+    with pytest.raises(deploy.DeployError, match="pwm-2chan overlay is not installed"):
+        deploy._validate_hardware_pwm_overlay(overlays)
+    (overlays / "pwm-2chan.dtbo").write_bytes(b"dtbo")
+    deploy._validate_hardware_pwm_overlay(overlays)
+
+
+def test_hardware_pwm_overlay_is_a_required_runtime_check() -> None:
+    assert "hardware_pwm_overlay_is_loaded_and_persistent" in deploy.RUNTIME_CHECKS

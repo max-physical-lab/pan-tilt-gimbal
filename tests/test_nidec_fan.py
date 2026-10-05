@@ -539,131 +539,177 @@ def test_disabled_tachometer_reports_no_rpm() -> None:
     assert status["signal_state"] == "disabled" and "disabled" in status["error"]
 
 
-class FakeGateLine:
-    def __init__(self) -> None:
-        self.levels: list[bool] = []
-        self.released = False
-        self.fail_after: int | None = None
+class FakeLine:
+    """PinctrlLine stand-in recording what the hardware PWM layer does to one pin."""
 
-    def set(self, level: bool) -> None:
-        if self.fail_after is not None and len(self.levels) >= self.fail_after:
-            raise OSError("gpio write failed")
-        self.levels.append(level)
+    def __init__(self, pin: int, log: list[str], functions: dict[int, str]) -> None:
+        self.pin = pin
+        self._log = log
+        self._functions = functions
 
-    def release(self) -> None:
-        self.released = True
+    def set(self, logical_on: bool) -> None:
+        self._log.append(f"gpio{self.pin}:{'high' if logical_on else 'low'}")
+        self._functions[self.pin] = "output"
 
+    def set_alt(self, alt: int) -> None:
+        self._log.append(f"gpio{self.pin}:a{alt}")
+        self._functions[self.pin] = f"PWM0_{1 if self.pin in (13, 19) else 0}"
 
-def _wait_for(predicate, timeout: float = 2.0) -> bool:
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        if predicate():
-            return True
-        time.sleep(0.005)
-    return False
+    def function(self) -> str:
+        return self._functions.get(self.pin, "input")
 
 
-def _gate_pwm(line: FakeGateLine, events: list[str] | None = None, **kwargs):
-    from gimbalctl.fan import GatePwm
+def make_pwm(tmp_path: Path, **kwargs):
+    from gimbalctl.fan import HardwarePwm
 
-    return GatePwm(line, persist=FakePowerGate(events if events is not None else [], enabled=False), realtime=False, **kwargs)  # type: ignore[arg-type]
-
-
-def test_gate_pwm_holds_static_levels_without_toggling() -> None:
-    line = FakeGateLine()
-    gate = _gate_pwm(line)
-    try:
-        gate.set_duty(1.0)
-        assert _wait_for(lambda: line.levels[-1] is True)
-        count = len(line.levels)
-        time.sleep(0.15)
-        assert len(line.levels) == count  # full speed costs no toggling
-        gate.set_duty(0.0)
-        assert _wait_for(lambda: line.levels[-1] is False)
-        count = len(line.levels)
-        time.sleep(0.15)
-        assert len(line.levels) == count
-    finally:
-        gate.close()
+    chip = tmp_path / "pwmchip0"
+    (chip / "device").mkdir(parents=True)
+    driver = tmp_path / "drivers" / "pwm-bcm2835"
+    driver.mkdir(parents=True)
+    (chip / "device" / "driver").symlink_to(driver)
+    (chip / "npwm").write_text("2\n")
+    for channel in (0, 1):
+        directory = chip / f"pwm{channel}"
+        directory.mkdir()
+        for name, value in (("period", "0"), ("duty_cycle", "0"), ("enable", "0")):
+            (directory / name).write_text(value + "\n")
+    log: list[str] = []
+    functions: dict[int, str] = {}
+    pwm = HardwarePwm(tmp_path, line_factory=lambda pin: FakeLine(pin, log, functions), **kwargs)  # type: ignore[arg-type]
+    return pwm, chip, log
 
 
-def test_gate_pwm_toggles_at_the_requested_frequency_and_duty() -> None:
-    line = FakeGateLine()
-    gate = _gate_pwm(line, frequency_hz=100)
-    try:
-        gate.set_duty(0.5)
-        start = time.monotonic()
-        time.sleep(0.5)
-        toggles = len(line.levels)
-        elapsed = time.monotonic() - start
-        # ~100 Hz means ~200 transitions per second, allowing scheduler slack
-        assert 0.6 * 200 * elapsed <= toggles <= 1.1 * 200 * elapsed + 4
-        status = gate.status()
-        assert status["frequency_hz"] == 100 and status["duty_fraction"] == 0.5
-        assert status["thread_alive"] is True and status["error"] is None
-        gate.set_frequency(500)
-        assert gate.status()["frequency_hz"] == 500
-        assert gate.status()["frequency_choices_hz"] == [100, 200, 500, 1000, 2000]
-    finally:
-        gate.close()
+def read_channel(chip: Path, channel: int) -> tuple[int, int, int]:
+    directory = chip / f"pwm{channel}"
+    return tuple(int((directory / name).read_text()) for name in ("period", "duty_cycle", "enable"))  # type: ignore[return-value]
 
 
-def test_gate_pwm_validates_commands() -> None:
-    from gimbalctl.fan import GatePwm
+def test_hardware_pwm_programs_the_channel_and_routes_the_pin(tmp_path: Path) -> None:
+    pwm, chip, log = make_pwm(tmp_path)
+    pwm.set_pin(13, 0.25)
+    assert read_channel(chip, 1) == (50_000, 12_500, 1)  # 20 kHz by default
+    assert log == ["gpio13:a0"]
+    status = pwm.pin_status(13)
+    assert status["mode"] == "pwm" and status["function"] == "PWM0_1" and status["channel"] == 1
+    assert status["frequency_hz"] == 20_000 and status["period_ns"] == 50_000
+    assert status["effective_fraction"] == 0.25 and status["error"] is None
+    pwm.set_pin(13, 1.0)
+    assert read_channel(chip, 1) == (50_000, 50_000, 1)
+    assert log == ["gpio13:a0"]  # already routed; no extra pinctrl call
 
-    line = FakeGateLine()
-    gate = _gate_pwm(line)
-    try:
-        for bad in (-0.1, 1.1, True, "x"):
-            with pytest.raises(ValueError):
-                gate.set_duty(bad)  # type: ignore[arg-type]
-        for bad in (19, 150, 2001, True, 100.0):
-            with pytest.raises(ValueError):
-                gate.set_frequency(bad)  # type: ignore[arg-type]
-    finally:
-        gate.close()
+
+def test_hardware_pwm_forces_a_zero_request_low_and_resumes_the_channel(tmp_path: Path) -> None:
+    pwm, chip, log = make_pwm(tmp_path)
+    pwm.set_pin(13, 0.5)
+    pwm.set_pin(13, 0.0)
+    assert log == ["gpio13:a0", "gpio13:low"]
+    assert pwm.pin_status(13)["mode"] == "low" and pwm.pin_status(13)["effective_fraction"] == 0.0
+    assert read_channel(chip, 1)[1] == 0
+    pwm.set_pin(13, 0.4)
+    assert log[-1] == "gpio13:a0" and read_channel(chip, 1)[1] == 20_000
+
+
+def test_pins_sharing_a_channel_run_at_the_larger_request_but_stop_independently(tmp_path: Path) -> None:
+    pwm, chip, log = make_pwm(tmp_path)
+    pwm.set_pin(13, 0.3)
+    pwm.set_pin(19, 0.8)
+    assert read_channel(chip, 1)[1] == 40_000  # the shared channel follows the larger demand
+    assert pwm.pin_status(13)["shared_with"] == [19]
+    assert pwm.pin_status(13)["effective_fraction"] == 0.8
+    pwm.set_pin(19, 0.0)  # stopping one pin drops only that pin
+    assert log[-1] == "gpio19:low" and read_channel(chip, 1)[1] == 15_000
+    pwm.set_pin(13, 0.0)
+    assert read_channel(chip, 1)[1] == 0 and pwm.pin_status(13)["mode"] == "low"
+
+
+def test_independent_channels_keep_independent_duty(tmp_path: Path) -> None:
+    pwm, chip, _ = make_pwm(tmp_path)
+    pwm.set_pin(18, 0.2)  # channel 0
+    pwm.set_pin(13, 0.9)  # channel 1
+    assert read_channel(chip, 0)[1] == 10_000 and read_channel(chip, 1)[1] == 45_000
+
+
+def test_hardware_pwm_frequency_menu_reprograms_every_active_channel(tmp_path: Path) -> None:
+    pwm, chip, _ = make_pwm(tmp_path)
+    pwm.set_pin(13, 0.5)
+    pwm.set_pin(18, 0.25)
+    pwm.set_frequency(1000)
+    assert read_channel(chip, 1) == (1_000_000, 500_000, 1)
+    assert read_channel(chip, 0) == (1_000_000, 250_000, 1)
+    pwm.set_frequency(25_000)
+    assert read_channel(chip, 1) == (40_000, 20_000, 1)
+    for bad in (100, 150, 30_000, True, 20_000.0, "20000"):
+        with pytest.raises(ValueError):
+            pwm.set_frequency(bad)  # type: ignore[arg-type]
+    assert pwm.frequency_hz == 25_000
+
+
+def test_hardware_pwm_validates_pins_and_duty_and_reports_a_missing_peripheral(tmp_path: Path) -> None:
+    pwm, _, _ = make_pwm(tmp_path)
+    for pin in (21, 26):
+        with pytest.raises(GpioError, match="no hardware PWM"):
+            pwm.set_pin(pin, 0.5)
+    for bad in (-0.1, 1.1, True, "x"):
+        with pytest.raises(ValueError):
+            pwm.set_pin(13, bad)  # type: ignore[arg-type]
+    from gimbalctl.fan import HardwarePwm
+
+    with pytest.raises(GpioError, match="peripheral is missing"):
+        HardwarePwm(tmp_path / "nothing").set_pin(13, 0.5)
+
+
+def test_hardware_pwm_detects_a_channel_that_does_not_read_back(tmp_path: Path) -> None:
+    pwm, chip, _ = make_pwm(tmp_path)
+    pwm.set_pin(13, 0.5)
+    (chip / "pwm1" / "enable").chmod(0o444)  # writes now fail
+    import os
+
+    if os.geteuid() == 0:
+        pytest.skip("read-only files are writable for root")
+    with pytest.raises(GpioError, match="cannot program"):
+        pwm.set_pin(13, 0.7)
+
+
+def test_hardware_pwm_pin_close_holds_full_output(tmp_path: Path) -> None:
+    from gimbalctl.fan import HardwarePwmPin
+
+    pwm, chip, log = make_pwm(tmp_path)
+    pin = HardwarePwmPin(13, pwm)
+    pin.set_duty(0.5)
+    pin.close()
+    assert log[-1] == "gpio13:high" and pwm.pin_status(13)["mode"] == "high"
+    pin.close()  # idempotent
+    with pytest.raises(GpioError, match="closed"):
+        pin.set_duty(0.2)
+    with pytest.raises(GpioError, match="no hardware PWM"):
+        HardwarePwmPin(21, pwm)
+
+
+def test_hardware_pwm_fan_output_scales_duty_and_starts_at_full(tmp_path: Path) -> None:
+    from gimbalctl.fan import HardwarePwmFanOutput
+
+    pwm, chip, log = make_pwm(tmp_path)
+    output = HardwarePwmFanOutput(19, pwm)
+    assert output.driver == "linux_pwm_sysfs" and output.variable_speed is True
+    assert output.read_duty() == 255 and read_channel(chip, 1)[1] == 50_000
+    assert output.set_duty(0) == 0 and log[-1] == "gpio19:low"
+    assert output.set_duty(51) == 51 and read_channel(chip, 1)[1] == 10_000
     with pytest.raises(ValueError):
-        GatePwm(FakeGateLine(), frequency_hz=150, realtime=False)
+        output.set_duty(256)
+    output.close()
+    assert log[-1] == "gpio19:high"
 
 
-def test_gate_pwm_close_leaves_the_fans_running_and_persists_the_gate() -> None:
-    line = FakeGateLine()
-    persist_events: list[str] = []
-    gate = _gate_pwm(line, persist_events)
-    gate.set_duty(0.5)
-    time.sleep(0.05)
-    gate.close()
-    assert line.levels[-1] is True and line.released is True
-    assert persist_events == ["gpio21:on"]  # the released line would otherwise fall back to off
-    with pytest.raises(GpioError):
-        gate.set_duty(0.3)
-    gate.close()  # idempotent
-    assert persist_events == ["gpio21:on"]
+def _gate_pwm_controller(tmp_path: Path, *, other_fan: bool = False):
+    from gimbalctl.fan import HardwarePwmPin
 
-
-def test_gate_pwm_thread_failure_drives_full_and_refuses_commands() -> None:
-    line = FakeGateLine()
-    gate = _gate_pwm(line, frequency_hz=200)
-    try:
-        line.fail_after = len(line.levels) + 3
-        gate.set_duty(0.5)
-        assert _wait_for(lambda: gate.status()["error"] is not None)
-        assert "OSError" in str(gate.status()["error"])
-        assert _wait_for(lambda: gate.status()["thread_alive"] is False)
-        with pytest.raises(GpioError, match="gate PWM unavailable"):
-            gate.set_duty(0.2)
-    finally:
-        line.fail_after = None
-        gate.close()
-
-
-def _gate_pwm_controller(tmp_path: Path, line: FakeGateLine, *, gate_on: bool = False):
+    pwm, chip, log = make_pwm(tmp_path)
     events: list[str] = []
-    pwm = FakePwm(events)
+    fake_pwm = FakePwm(events)
     output = NidecFanOutput(
-        pwm=pwm,  # type: ignore[arg-type]
-        power_gate=FakePowerGate(events, enabled=gate_on),  # type: ignore[arg-type]
-        gate_pwm=_gate_pwm(line, frequency_hz=100),
+        pwm=fake_pwm,  # type: ignore[arg-type]
+        power_gate=FakePowerGate(events, enabled=False),  # type: ignore[arg-type]
+        gate_pwm=HardwarePwmPin(13, pwm),
     )
     controller = NidecFanController(
         state_path=tmp_path / "missing-profile.json",
@@ -671,60 +717,68 @@ def _gate_pwm_controller(tmp_path: Path, line: FakeGateLine, *, gate_on: bool = 
         output=output,
         tachometer=FakeTachometer(),  # type: ignore[arg-type]
     )
-    return pwm, output, controller
+    return pwm, chip, log, fake_pwm, output, controller
 
 
 def test_gate_pwm_output_scales_speed_by_conduction_fraction(tmp_path: Path) -> None:
-    line = FakeGateLine()
-    pwm, output, controller = _gate_pwm_controller(tmp_path, line)
+    pwm, chip, log, fake_pwm, output, controller = _gate_pwm_controller(tmp_path)
     try:
         assert output.speed_control == "gate_pwm" and output.variable_speed is True
-        assert pwm.duty == 255  # the fan's own PWM input stays released
+        assert fake_pwm.duty == 255  # the fan's own PWM input stays released
         status = controller.set_manual_pwm_duty_ns(10_000)
-        assert controller is not None and status["mode"] == "manual"
+        assert status["mode"] == "manual"
         # manual PWM leaves the gate cut off until /power enables it
         assert status["power_gate"]["enabled"] is False  # type: ignore[index]
         assert status["duty_percent"] == 0.0
         status = controller.set_power_enabled(True)
         assert status["power_gate"]["enabled"] is True  # type: ignore[index]
         assert status["duty_percent"] == 25.0 and status["pwm_duty_cycle_ns"] == 10_000
-        assert status["control_capability"] == "variable_speed"
-        assert status["speed_control"] == "gate_pwm"
-        assert status["power_gate"]["pwm"]["duty_fraction"] == 0.25  # type: ignore[index]
+        assert read_channel(chip, 1) == (50_000, 12_500, 1)
+        assert status["control_capability"] == "variable_speed" and status["speed_control"] == "gate_pwm"
+        gate_pwm = status["power_gate"]["pwm"]  # type: ignore[index]
+        assert gate_pwm["function"] == "PWM0_1" and gate_pwm["frequency_hz"] == 20_000
         assert "not measured" in status["feedback"]
-        assert pwm.duty == 255 and pwm.duty_ns == 40_000
+        assert fake_pwm.duty == 255 and fake_pwm.duty_ns == 40_000
         status = controller.set_manual_pwm_duty_ns(40_000)
         assert status["duty_percent"] == 100.0
         status = controller.set_power_enabled(False)
         assert status["duty_percent"] == 0.0 and status["enabled"] is False
-        assert output.gate_status()["pwm"]["duty_fraction"] == 0.0  # type: ignore[index]
+        assert log[-1] == "gpio13:low"
     finally:
         controller.close()
-    assert line.levels[-1] is True  # closing the service leaves the fans on
+    assert log[-1] == "gpio13:high"  # closing the service leaves the fans on
 
 
-def test_gate_pwm_auto_failsafe_runs_full_and_frequency_is_adjustable(tmp_path: Path) -> None:
-    line = FakeGateLine()
-    _, output, controller = _gate_pwm_controller(tmp_path, line)
+def test_shared_channel_reports_the_duty_q3_actually_receives(tmp_path: Path) -> None:
+    from gimbalctl.fan import HardwarePwmFanOutput
+
+    pwm, chip, log, _, _, controller = _gate_pwm_controller(tmp_path)
+    cpu = HardwarePwmFanOutput(19, pwm)
+    try:
+        controller.set_manual_pwm_duty_ns(10_000)
+        status = controller.set_power_enabled(True)
+        assert status["duty_percent"] == 100.0  # the CPU fan started at full on the same channel
+        cpu.set_duty(51)
+        status = controller.status()
+        assert status["duty_percent"] == 25.0 and status["power_gate"]["pwm"]["shared_with"] == [19]  # type: ignore[index]
+        cpu.set_duty(255)
+        assert controller.status()["duty_percent"] == 100.0
+    finally:
+        cpu.close()
+        controller.close()
+
+
+def test_gate_pwm_auto_failsafe_runs_full_and_frequency_follows_the_menu(tmp_path: Path) -> None:
+    pwm, chip, _, _, _, controller = _gate_pwm_controller(tmp_path)
     try:
         status = controller.set_mode("auto")  # no probes and no curve
         assert status["failsafe"] is True
         assert status["requested_duty_percent"] == 100 and status["duty_percent"] == 100.0
-        assert status["power_gate"]["pwm"]["duty_fraction"] == 1.0  # type: ignore[index]
-        status = controller.set_gate_frequency(200)
-        assert status["power_gate"]["pwm"]["frequency_hz"] == 200  # type: ignore[index]
+        assert read_channel(chip, 1) == (50_000, 50_000, 1)
+        status = controller.set_gate_frequency(5000)
+        assert status["power_gate"]["pwm"]["frequency_hz"] == 5000  # type: ignore[index]
+        assert read_channel(chip, 1) == (200_000, 200_000, 1)
         with pytest.raises(ValueError):
             controller.set_gate_frequency(250)
     finally:
         controller.close()
-
-
-def test_gate_pwm_defaults_to_the_highest_frequency_choice() -> None:
-    from gimbalctl.fan import GatePwm, NIDEC_GATE_PWM_HZ, NIDEC_GATE_PWM_HZ_CHOICES
-
-    assert NIDEC_GATE_PWM_HZ == max(NIDEC_GATE_PWM_HZ_CHOICES) == 2000
-    gate = GatePwm(FakeGateLine(), persist=FakePowerGate([], enabled=False), realtime=False)  # type: ignore[arg-type]
-    try:
-        assert gate.status()["frequency_hz"] == 2000
-    finally:
-        gate.close()

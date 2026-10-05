@@ -58,6 +58,22 @@ class PinctrlLine:
         self._run("set", str(self.pin), "op", "dh" if physical_high else "dl")
         return self.read()
 
+    def set_alt(self, alt: int) -> None:
+        """Route the pin to ALT function ``alt`` with no pull (e.g. a hardware PWM output)."""
+
+        if isinstance(alt, bool) or not isinstance(alt, int) or not 0 <= alt <= 5:
+            raise ValueError("ALT function must be an integer from 0 to 5")
+        self._run("set", str(self.pin), f"a{alt}", "pn")
+
+    def function(self) -> str:
+        """The kernel's name for the pin's current function, e.g. ``PWM0_1`` or ``output``."""
+
+        output = self._run("get", str(self.pin)).stdout.strip()
+        match = re.search(r"//\s*GPIO\d+\s*=\s*(\S+)", output)
+        if match is None:
+            raise GpioError(f"cannot parse pinctrl function for GPIO{self.pin}: {output!r}")
+        return match.group(1)
+
     def _run(self, *args: str) -> subprocess.CompletedProcess[str]:
         try:
             result = subprocess.run(

@@ -72,3 +72,17 @@ def test_every_fan_artifact_list_agrees() -> None:
     assert tuple(gimbal_release.FAN_CONTROL_ARTIFACTS) == expected
     assert tuple(status_components["fan-control"]["artifacts"]) == expected
     assert {"src/gimbalctl/fan_pins.py", "deploy/fan-pins.json"} <= gimbal_release.FAN_PATHS
+
+
+def test_hardware_pwm_pins_map_to_channels_and_overlay_functions() -> None:
+    from gimbalctl.fan_pins import HARDWARE_PWM_PINS, FanPins, hardware_pwm_overlay, hardware_pwm_pin
+
+    assert hardware_pwm_pin(13) == (1, 0, 4) and hardware_pwm_pin(19) == (1, 5, 2)
+    assert hardware_pwm_pin(12) == (0, 0, 4) and hardware_pwm_pin(18) == (0, 5, 2)
+    assert hardware_pwm_pin(21) is None and set(HARDWARE_PWM_PINS) == {12, 13, 18, 19}
+    pins = FanPins()
+    assert (pins.cpu_fan, pins.nidec_power_gate) == (19, 13)
+    assert hardware_pwm_overlay(pins) == ("pwm-2chan", {"pin": 13, "func": 4, "pin2": 19, "func2": 2})
+    assert hardware_pwm_overlay(FanPins(nidec_power_gate=21, cpu_fan=26)) is None
+    assert hardware_pwm_overlay(FanPins(nidec_power_gate=18, cpu_fan=26)) == ("pwm", {"pin": 18, "func": 2})
+    assert hardware_pwm_overlay(FanPins(nidec_power_gate=21, cpu_fan=19)) == ("pwm", {"pin": 19, "func": 2})

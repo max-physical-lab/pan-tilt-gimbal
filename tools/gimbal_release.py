@@ -42,7 +42,7 @@ APPROVED_TAILNET_PANEL_DEPLOYER_SHA256 = "6702cbd1b2b50fbd312f69b7b1f1fbe2e3ecb8
 FAN_CONTROL_DEPLOYER = "deploy/deploy-gimbal-fan-api.sh"
 FAN_CONTROL_ENGINE = "tools/gimbal_fan_api_deploy.py"
 APPROVED_FAN_CONTROL_DEPLOYER_SHA256 = "8b15bd93d3a7f803400c7ea4385f3aedb5f51799a89ebb0a05fc244338261c72"
-APPROVED_FAN_CONTROL_ENGINE_SHA256 = "61573600908c551d4f4918052d4d1c05a98fb78ffd02a0de5a9353b6dcb6f096"
+APPROVED_FAN_CONTROL_ENGINE_SHA256 = "42339fafa55531cd8b752a3c3d77289c48f4ee488548c70cf4c58533cfa19bc9"
 FAN_CONTROL_ARTIFACTS = (
     "src/gimbalctl/__init__.py",
     "src/gimbalctl/fan.py",
@@ -445,6 +445,7 @@ FAN_CONTROL_RUNTIME_CHECKS = frozenset(
         "preserved_service_states_unchanged",
         "nidec_pwm_overlay_is_loaded_and_persistent",
         "one_wire_overlay_is_persistent",
+        "hardware_pwm_overlay_is_loaded_and_persistent",
         "reboot_was_not_performed",
     }
 )

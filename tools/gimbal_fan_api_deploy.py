@@ -41,6 +41,8 @@ LOCK_PATH = Path("/run/lock/pan-tilt-gimbal-fan-api-release.lock")
 BOOT_CONFIG_CANDIDATES = (Path("/boot/firmware/config.txt"), Path("/boot/config.txt"))
 OVERLAY_NAME = "gimbal-nidec-pwm"
 W1_OVERLAY_NAME = "w1-gpio"
+HARDWARE_PWM_OVERLAY_NAMES = ("pwm", "pwm-2chan")
+HARDWARE_PWM_DRIVER = "pwm-bcm2835"
 PWM_PERIOD_NS = 40_000
 OPEN_DRAIN_FLAGS = 0x6
 CONFIG_BEGIN = "# BEGIN Pan-Tilt Gimbal fan-control overlays"
@@ -109,6 +111,7 @@ RUNTIME_CHECKS = frozenset(
         "preserved_service_states_unchanged",
         "nidec_pwm_overlay_is_loaded_and_persistent",
         "one_wire_overlay_is_persistent",
+        "hardware_pwm_overlay_is_loaded_and_persistent",
         "reboot_was_not_performed",
     }
 )
@@ -135,12 +138,13 @@ class DeployError(RuntimeError):
 
 
 _PINS: Any = None
+_PINS_MODULE: Any = None
 
 
 def _set_pins(directory: Path) -> Any:
     """Load the release's fan pin map through its own, hash-verified validator."""
 
-    global _PINS
+    global _PINS, _PINS_MODULE
     module_path = directory / PINS_MODULE_RELATIVE_PATH
     spec = importlib.util.spec_from_file_location("gimbal_release_fan_pins", module_path)
     if spec is None or spec.loader is None:
@@ -150,6 +154,7 @@ def _set_pins(directory: Path) -> Any:
     try:
         spec.loader.exec_module(module)
         _PINS = module.load_fan_pins(directory / PINS_RELATIVE_PATH)
+        _PINS_MODULE = module
     except (OSError, ValueError, SyntaxError) as error:
         raise DeployError(f"invalid fan pin map in the release: {error}") from error
     return _PINS
@@ -159,6 +164,17 @@ def _pins() -> Any:
     if _PINS is None:
         raise DeployError("fan pin map has not been loaded for this operation")
     return _PINS
+
+
+def _hardware_pwm_overlay() -> tuple[str, dict[str, int]] | None:
+    """Stock overlay that routes the fan pins to the PWM0 peripheral, or None without hardware pins."""
+
+    _pins()
+    return _PINS_MODULE.hardware_pwm_overlay(_PINS)
+
+
+def _overlay_line(name: str, params: dict[str, int]) -> str:
+    return "dtoverlay=" + ",".join([name, *(f"{key}={value}" for key, value in params.items())])
 
 
 def _run(
@@ -587,12 +603,22 @@ def _validate_config(config: Path, overlays: Path) -> None:
         if not line.lower().startswith("dtoverlay="):
             continue
         value = line.split("=", 1)[1].strip()
+        if value.split(",", 1)[0].strip() in HARDWARE_PWM_OVERLAY_NAMES:
+            raise DeployError(
+                "a pwm overlay outside the fan-control block would conflict with the fan hardware PWM"
+            )
         if value.startswith("w1-gpio"):
             params = {item.partition("=")[0]: item.partition("=")[2] for item in value.split(",")[1:] if "=" in item}
             if params.get("gpiopin", "4") != str(_pins().nidec_probes):
                 raise DeployError(
                     f"an existing w1-gpio overlay does not use the two DS18B20s' GPIO{_pins().nidec_probes} line"
                 )
+
+
+def _validate_hardware_pwm_overlay(overlays: Path) -> None:
+    wanted = _hardware_pwm_overlay()
+    if wanted is not None and not (overlays / f"{wanted[0]}.dtbo").is_file():
+        raise DeployError(f"the stock {wanted[0]} overlay is not installed in {overlays}")
 
 
 def _candidate_archive_check(directory: Path) -> bool:
@@ -697,6 +723,7 @@ def _preflight_state(
     try:
         config, overlays = _boot_paths()
         _validate_config(config, overlays)
+        _validate_hardware_pwm_overlay(overlays)
         checks["boot_config_is_regular_and_safe"] = True
         checks["boot_overlay_directory_is_safe"] = True
         evidence["boot_config"] = str(config)
@@ -941,6 +968,23 @@ def _config_contains_overlay(config: Path, name: str, param: tuple[str, int] | N
     return False
 
 
+def _config_contains_overlay_params(config: Path, name: str, params: dict[str, int]) -> bool:
+    try:
+        for raw in config.read_text(encoding="utf-8").splitlines():
+            line = raw.split("#", 1)[0].strip()
+            if not line.lower().startswith("dtoverlay="):
+                continue
+            fields = line.split("=", 1)[1].split(",")
+            if fields[0].strip() != name:
+                continue
+            found = {item.partition("=")[0].strip(): item.partition("=")[2].strip() for item in fields[1:]}
+            if all(found.get(key) == str(value) for key, value in params.items()):
+                return True
+    except OSError:
+        return False
+    return False
+
+
 def _systemd_preset_service() -> tuple[bool, str]:
     result = _run(["systemctl", "preset", "--dry-run", "pan-tilt-gimbal-fan-api.service"], timeout=5)
     return result.returncode == 0, result.stdout.decode("utf-8", "replace").strip()
@@ -1041,6 +1085,9 @@ def _append_boot_config(config: Path, *, w1_already_configured: bool) -> None:
     end = original.find(CONFIG_END)
     pins = _pins()
     managed = [CONFIG_BEGIN, "[all]", f"dtoverlay={OVERLAY_NAME},gpio={pins.nidec_pwm}"]
+    hardware = _hardware_pwm_overlay()
+    if hardware is not None:
+        managed.append(_overlay_line(*hardware))
     existing_block = original[begin : end + len(CONFIG_END)] if begin >= 0 else ""
     existing_w1_in_block = any(
         raw.split("#", 1)[0].strip().lower().startswith("dtoverlay=")
@@ -1096,6 +1143,9 @@ def _load_dtoverlay(name: str, overlays: Path, *, load: bool) -> None:
             command.append(f"gpiopin={_pins().nidec_probes}")
         elif name == OVERLAY_NAME:
             command.append(f"gpio={_pins().nidec_pwm}")
+        elif name in HARDWARE_PWM_OVERLAY_NAMES:
+            wanted = _hardware_pwm_overlay()
+            command.extend(f"{key}={value}" for key, value in (wanted[1] if wanted else {}).items())
     result = _run(command, timeout=12)
     if result.returncode:
         message = result.stderr.decode("utf-8", "replace").strip() or result.stdout.decode("utf-8", "replace").strip()
@@ -1129,6 +1179,30 @@ def _w1_gpio_overlay_active() -> bool:
     except DeployError:
         pass
     return _w1_bus_master_present()
+
+
+def _hardware_pwm_chip_present() -> bool:
+    for chip in sorted(Path("/sys/class/pwm").glob("pwmchip*")):
+        try:
+            if (chip / "device" / "driver").resolve().name == HARDWARE_PWM_DRIVER:
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def _hardware_pwm_overlay_active() -> bool:
+    """Recognize a boot-applied pwm overlay through the kernel's PWM0 chip."""
+
+    wanted = _hardware_pwm_overlay()
+    if wanted is None:
+        return True
+    try:
+        if _overlay_loaded(wanted[0]):
+            return True
+    except DeployError:
+        pass
+    return _hardware_pwm_chip_present()
 
 
 def _w1_bus_master_present() -> bool:
@@ -1271,6 +1345,7 @@ def _snapshot(release_id: str, config: Path, overlays: Path) -> tuple[str, dict[
     snapshots["nidec_fan_status_before"] = _nidec_status()
     snapshots["nidec_overlay_loaded_before"] = _nidec_pwm_overlay_active()
     snapshots["w1_overlay_loaded_before"] = _w1_gpio_overlay_active()
+    snapshots["hardware_pwm_overlay_loaded_before"] = _hardware_pwm_overlay_active()
     record = _seal({"schema": "pan-tilt-gimbal.fan-release-backup.v1", "release_id": release_id, "snapshots": snapshots}, "record_sha256")
     (backup_dir / "snapshot.json").write_text(json.dumps(record, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     (backup_dir / "snapshot.json").chmod(0o600)
@@ -1403,11 +1478,18 @@ def _runtime_checks(release_id: str, commit: str, hashes: dict[str, str], state:
             _w1_gpio_overlay_active()
             and _config_contains_overlay(config, W1_OVERLAY_NAME, ("gpiopin", pins.nidec_probes))
         )
+        hardware = _hardware_pwm_overlay()
+        checks["hardware_pwm_overlay_is_loaded_and_persistent"] = hardware is None or (
+            _hardware_pwm_overlay_active()
+            and _config_contains_overlay_params(config, hardware[0], hardware[1])
+            and (overlays / f"{hardware[0]}.dtbo").is_file()
+        )
         evidence["boot_config"] = str(config)
         evidence["overlay_directory"] = str(overlays)
     except (DeployError, OSError):
         checks["nidec_pwm_overlay_is_loaded_and_persistent"] = False
         checks["one_wire_overlay_is_persistent"] = False
+        checks["hardware_pwm_overlay_is_loaded_and_persistent"] = False
     checks["reboot_was_not_performed"] = True
     evidence.update(
         {
@@ -1488,6 +1570,7 @@ def _remote_apply(release_id: str, commit: str, hashes: dict[str, str], candidat
     current_profile = snapshots.get("cpu_settings_before")
     new_overlay_added = False
     new_w1_overlay_added = False
+    new_hardware_overlay_added = False
     try:
         (Path(backup_dir) / "source_commit").write_text(commit + "\n", encoding="ascii")
         release_dir = _install_release(release_id, commit, hashes, candidate)
@@ -1503,6 +1586,10 @@ def _remote_apply(release_id: str, commit: str, hashes: dict[str, str], candidat
         if not _w1_gpio_overlay_active():
             _load_dtoverlay(W1_OVERLAY_NAME, overlays, load=True)
             new_w1_overlay_added = True
+        hardware = _hardware_pwm_overlay()
+        if hardware is not None and not _hardware_pwm_overlay_active():
+            _load_dtoverlay(hardware[0], overlays, load=True)
+            new_hardware_overlay_added = True
         _set_profile_from_previous(current_profile)
         _write_release_files(release_dir, commit, release_id, hashes)
         (STATE_ROOT / "release-history").mkdir(parents=True, exist_ok=True)
@@ -1530,6 +1617,7 @@ def _remote_apply(release_id: str, commit: str, hashes: dict[str, str], candidat
             raise DeployError("fan runtime verification failed: " + json.dumps(checks, sort_keys=True))
         evidence["new_nidec_overlay_loaded"] = new_overlay_added
         evidence["new_one_wire_overlay_loaded"] = new_w1_overlay_added
+        evidence["new_hardware_pwm_overlay_loaded"] = new_hardware_overlay_added
         evidence["overlay_file_replaced"] = overlay_file_replaced
         evidence["reboot_required_reasons"] = reboot_reasons
         return {
@@ -1595,6 +1683,13 @@ def _remote_rollback_locked(release_id: str, backup_dir: str) -> dict[str, Any]:
         _load_dtoverlay(OVERLAY_NAME, overlays, load=False)
     if not snapshots.get("w1_overlay_loaded_before") and _w1_gpio_overlay_active():
         _load_dtoverlay(W1_OVERLAY_NAME, overlays, load=False)
+    if snapshots.get("hardware_pwm_overlay_loaded_before") is False:
+        for name in HARDWARE_PWM_OVERLAY_NAMES:
+            try:
+                if _overlay_loaded(name):
+                    _load_dtoverlay(name, overlays, load=False)
+            except DeployError:
+                pass
     backup_path = Path(backup_dir)
     path_map = {
         "unit": UNIT_PATH,

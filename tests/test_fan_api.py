@@ -97,8 +97,8 @@ class FakeNidecFan:
         return self.status()
 
     def set_gate_frequency(self, hz: int) -> dict[str, object]:
-        if hz not in {100, 200, 500, 1000, 2000}:
-            raise ValueError("gate PWM frequency must be one of: 100, 200, 500, 1000, 2000 Hz")
+        if hz not in {500, 1000, 2000, 5000, 10000, 20000, 25000}:
+            raise ValueError("PWM frequency must be one of: 500, 1000, 2000, 5000, 10000, 20000, 25000 Hz")
         return {**self.status(), "gate_frequency_hz": hz}
 
     def update_settings(self, payload: dict[str, object]) -> dict[str, object]:
@@ -361,5 +361,5 @@ def test_invalid_commands_are_rejected(
 
 def test_nidec_gate_frequency_endpoint_applies_the_requested_frequency() -> None:
     with running_server(FakeFan(), FakeNidecFan()) as base_url:
-        result = post(base_url, "/api/nidec-fan/gate-frequency", {"hz": 500})
-    assert result["fan"]["gate_frequency_hz"] == 500  # type: ignore[index]
+        result = post(base_url, "/api/nidec-fan/gate-frequency", {"hz": 10000})
+    assert result["fan"]["gate_frequency_hz"] == 10000  # type: ignore[index]
