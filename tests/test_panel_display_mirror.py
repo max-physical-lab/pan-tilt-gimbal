@@ -13,11 +13,14 @@ import assert from 'node:assert/strict';
 import {pathToFileURL} from 'node:url';
 const mod = await import(pathToFileURL(process.argv[1]).href);
 
+const parentHidden = {value: false};
 function element() {
   const listeners = new Map();
   return {
     dataset: {}, hidden: false, src: 'about:blank', textContent: '',
-    closest() { return this.insideHidden ? {} : null; },
+    parentElement: {closest: () => (parentHidden.value ? {} : null)},
+    // real DOM semantics: closest() also matches the element itself
+    closest(selector) { return selector === '[hidden]' && this.hidden ? this : this.parentElement.closest(selector); },
     addEventListener(name, callback) { listeners.set(name, callback); },
     removeEventListener(name) { listeners.delete(name); },
     dispatch(name) { return listeners.get(name)?.(); },
@@ -189,12 +192,12 @@ def test_mirror_slows_when_page_or_tab_is_hidden_and_resumes_on_visibility() -> 
       assert.equal(loopDelays(h.timers).at(-1), 1000);
 
       h.doc.hidden = false;
-      h.nodes.get('#tft-mirror-image').insideHidden = true;   // control tab not shown
+      parentHidden.value = true;   // control tab not shown
       await mirror.refresh();
       assert.equal(h.requests.length, 0, 'a hidden tab panel also pauses fast polling');
       assert.equal(loopDelays(h.timers).at(-1), 1000);
 
-      h.nodes.get('#tft-mirror-image').insideHidden = false;
+      parentHidden.value = false;
       h.doc.listeners.get('visibilitychange')();
       await new Promise(resolve => setImmediate(resolve));
       assert.equal(h.requests.length, 1);

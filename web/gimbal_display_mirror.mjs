@@ -41,8 +41,9 @@ export function mountDisplayMirror(documentRef = document, {
   }
 
   function offscreen() {
-    // The control tab can be hidden while the browser tab is visible.
-    return Boolean(image.closest?.('[hidden]'));
+    // The control tab can be hidden while the browser tab is visible. Start at the
+    // parent: the image itself carries `hidden` until its first frame arrives.
+    return Boolean(image.parentElement?.closest?.('[hidden]'));
   }
 
   function updateTimes(response) {
