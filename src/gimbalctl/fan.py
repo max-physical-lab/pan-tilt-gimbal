@@ -20,7 +20,7 @@ from datetime import timedelta
 from pathlib import Path
 from typing import Callable, Protocol
 
-from gimbalctl.fan_pins import hardware_pwm_pin, load_fan_pins
+from gimbalctl.fan_pins import NIDEC_PROBE_COUNT, hardware_pwm_pin, load_fan_pins
 from gimbalctl.gpio import GpioError, PinctrlLine
 
 PINS = load_fan_pins()
@@ -782,11 +782,11 @@ class NidecFanOutput:
 
 
 class W1TemperatureSource:
-    """Read both expected DS18B20 probes and use their hottest valid reading."""
+    """Read the expected DS18B20 probes and use their hottest valid reading."""
 
-    source = "ds18b20_gpio12"
+    source = f"ds18b20_gpio{DS18B20_GPIO}"
 
-    def __init__(self, root: Path = W1_DEVICES_ROOT, expected_count: int = NIDEC_FAN_COUNT) -> None:
+    def __init__(self, root: Path = W1_DEVICES_ROOT, expected_count: int = NIDEC_PROBE_COUNT) -> None:
         self._root = root
         self._expected_count = expected_count
         self._lock = threading.Lock()
@@ -813,10 +813,7 @@ class W1TemperatureSource:
         values: list[float] = []
         for device in devices:
             try:
-                raw = (device / "w1_slave").read_text(encoding="ascii")
-                lines = raw.splitlines()
-                if len(lines) != 2 or not lines[0].rstrip().endswith("YES"):
-                    raise ValueError("1-Wire CRC check failed")
+                lines = self._read_crc_valid(device)
                 marker = "t="
                 if marker not in lines[1]:
                     raise ValueError("1-Wire temperature field is missing")
@@ -846,8 +843,20 @@ class W1TemperatureSource:
             "readings": readings,
             "all_available": len(readings) == self._expected_count
             and all(item["available"] is True for item in readings),
-            "aggregation": "maximum of both probes; both must pass CRC",
+            "aggregation": "maximum of the expected probes; every probe must pass CRC",
         }
+
+    @staticmethod
+    def _read_crc_valid(device: Path, attempts: int = 3) -> list[str]:
+        """Re-read a probe a few times: a bus glitch must not drop the fan to full cooling."""
+
+        for attempt in range(attempts):
+            lines = (device / "w1_slave").read_text(encoding="ascii").splitlines()
+            if len(lines) == 2 and lines[0].rstrip().endswith("YES"):
+                return lines
+            if attempt + 1 < attempts:
+                time.sleep(0.05)
+        raise ValueError("1-Wire CRC check failed")
 
     def _set_readings(self, readings: list[dict[str, object]]) -> None:
         with self._lock:

@@ -902,13 +902,13 @@ def _nidec_auto_control_is_safe(status: dict[str, Any] | None) -> bool:
     if not isinstance(status, dict) or status.get("mode") != "auto":
         return False
     sensors = status.get("temperature_sensors")
-    if not isinstance(sensors, dict) or sensors.get("expected_count") != 2:
+    if not isinstance(sensors, dict) or sensors.get("expected_count") != _PINS_MODULE.NIDEC_PROBE_COUNT:
         return False
     readings = sensors.get("readings")
     all_sensors_ready = (
         sensors.get("all_available") is True
         and isinstance(readings, list)
-        and len(readings) == 2
+        and len(readings) == _PINS_MODULE.NIDEC_PROBE_COUNT
         and all(isinstance(item, dict) and item.get("available") is True for item in readings)
     )
     requested = status.get("requested_duty_percent")

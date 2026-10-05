@@ -230,10 +230,10 @@ def test_power_gate_command_preserves_pwm_and_takes_output_out_of_auto(tmp_path:
         controller.close()
 
 
-def test_w1_source_requires_two_crc_valid_probes_and_uses_the_hottest(tmp_path: Path) -> None:
+def test_w1_source_uses_the_hottest_of_the_expected_probes(tmp_path: Path) -> None:
     write_probe(tmp_path, "28-000000000001", 46.25)
     write_probe(tmp_path, "28-000000000002", 52.5)
-    source = W1TemperatureSource(tmp_path)
+    source = W1TemperatureSource(tmp_path, expected_count=2)
 
     assert source() == 52.5
     status = source.status()
@@ -243,8 +243,17 @@ def test_w1_source_requires_two_crc_valid_probes_and_uses_the_hottest(tmp_path: 
     assert [item["temperature_c"] for item in status["readings"]] == [46.25, 52.5]
 
 
-def test_w1_source_fails_safe_when_a_probe_is_missing_or_crc_fails(tmp_path: Path) -> None:
+def test_w1_source_defaults_to_the_installed_probe_count(tmp_path: Path) -> None:
+    write_probe(tmp_path, "28-000000000001", 46.25)
     source = W1TemperatureSource(tmp_path)
+
+    assert source() == 46.25
+    assert source.status()["expected_count"] == 1
+    assert source.source == "ds18b20_gpio16"
+
+
+def test_w1_source_fails_safe_when_a_probe_is_missing_or_crc_fails(tmp_path: Path) -> None:
+    source = W1TemperatureSource(tmp_path, expected_count=2)
     with pytest.raises(ValueError, match="expected 2 DS18B20 probes"):
         source()
     assert source.status()["all_available"] is False
@@ -256,6 +265,20 @@ def test_w1_source_fails_safe_when_a_probe_is_missing_or_crc_fails(tmp_path: Pat
     status = source.status()
     assert status["all_available"] is False
     assert [item["available"] for item in status["readings"]] == [True, False]
+
+
+def test_w1_source_retries_a_transient_crc_failure(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    write_probe(tmp_path, "28-000000000001", 46.25, crc="NO")
+    probe = tmp_path / "28-000000000001" / "w1_slave"
+    good = probe.read_text(encoding="ascii").replace("NO", "YES")
+    reads = iter([probe.read_text(encoding="ascii"), good])
+    original = Path.read_text
+
+    def flaky(self: Path, *args: object, **kwargs: object) -> str:
+        return next(reads) if self == probe else original(self, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(Path, "read_text", flaky)
+    assert W1TemperatureSource(tmp_path)() == 46.25
 
 
 def test_nidec_auto_without_profile_or_sensors_requests_full_cooling(tmp_path: Path) -> None:
@@ -280,7 +303,7 @@ def test_nidec_auto_without_profile_or_sensors_requests_full_cooling(tmp_path: P
     assert status["temperature_available"] is False
 
 
-def test_nidec_uses_saved_curve_with_hottest_sensor(tmp_path: Path) -> None:
+def test_nidec_uses_saved_curve_with_the_probe_temperature(tmp_path: Path) -> None:
     profile_path = tmp_path / "nidec-settings.json"
     profile_path.write_text(
         json.dumps(
@@ -295,8 +318,7 @@ def test_nidec_uses_saved_curve_with_hottest_sensor(tmp_path: Path) -> None:
     )
     w1_root = tmp_path / "w1"
     w1_root.mkdir()
-    write_probe(w1_root, "28-000000000001", 65)
-    write_probe(w1_root, "28-000000000002", 75)
+    write_probe(w1_root, "28-000000000001", 75)
     output = FakeControllerOutput()
     controller = NidecFanController(
         state_path=profile_path,
@@ -497,7 +519,6 @@ def test_on_off_nidec_auto_switches_q3_with_the_curve(tmp_path: Path) -> None:
     events: list[str] = []
     probes = tmp_path / "w1"
     write_probe(probes, "28-000000000001", 30.0)
-    write_probe(probes, "28-000000000002", 31.0)
     state = tmp_path / "nidec-settings.json"
     state.write_text(
         json.dumps(

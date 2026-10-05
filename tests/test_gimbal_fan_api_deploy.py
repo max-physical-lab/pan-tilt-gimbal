@@ -19,7 +19,7 @@ def _repository_pin_map() -> None:
 def _nidec_status(*, ready: bool, failsafe: bool, duty: float, gate_on: bool) -> dict:
     readings = [
         {"id": f"28-00000000000{index}", "available": ready, "temperature_c": 25.0 if ready else None}
-        for index in (1, 2)
+        for index in range(1, deploy._PINS_MODULE.NIDEC_PROBE_COUNT + 1)
     ]
     return {
         "mode": "auto",
@@ -29,7 +29,7 @@ def _nidec_status(*, ready: bool, failsafe: bool, duty: float, gate_on: bool) ->
         "temperature_available": ready,
         "automatic_profile_configured": ready,
         "temperature_sensors": {
-            "expected_count": 2,
+            "expected_count": deploy._PINS_MODULE.NIDEC_PROBE_COUNT,
             "all_available": ready,
             "readings": readings,
         },
@@ -118,7 +118,7 @@ def test_auto_control_accepts_the_missing_sensor_full_speed_failsafe() -> None:
     assert deploy._q3_tracks_required_output(status)
 
 
-def test_auto_control_accepts_a_valid_two_sensor_temperature_curve() -> None:
+def test_auto_control_accepts_a_valid_sensor_temperature_curve() -> None:
     status = _nidec_status(ready=True, failsafe=False, duty=45, gate_on=True)
 
     assert deploy._nidec_auto_control_is_safe(status)
