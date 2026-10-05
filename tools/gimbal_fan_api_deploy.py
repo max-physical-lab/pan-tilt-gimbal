@@ -43,7 +43,7 @@ OVERLAY_NAME = "gimbal-nidec-pwm"
 W1_OVERLAY_NAME = "w1-gpio"
 HARDWARE_PWM_OVERLAY_NAMES = ("pwm", "pwm-2chan")
 HARDWARE_PWM_DRIVER = "bcm2835-pwm"
-PWM_PERIOD_NS = 40_000
+PWM_PERIOD_NS = 100_000_000  # 10 Hz, keeps the FG line free of PWM crosstalk
 OPEN_DRAIN_FLAGS = 0x6
 CONFIG_BEGIN = "# BEGIN Pan-Tilt Gimbal fan-control overlays"
 CONFIG_END = "# END Pan-Tilt Gimbal fan-control overlays"
@@ -99,7 +99,7 @@ RUNTIME_CHECKS = frozenset(
         "cpu_fan_api_healthy",
         "cpu_fan_profile_preserved",
         "nidec_fan_api_healthy",
-        "nidec_pwm_period_is_25khz",
+        "nidec_pwm_period_is_10hz",
         "nidec_pwm_gpio_is_open_drain",
         "nidec_auto_control_is_safe",
         "q3_tracks_required_cooling_output",
@@ -1448,7 +1448,7 @@ def _runtime_checks(release_id: str, commit: str, hashes: dict[str, str], state:
     checks["nidec_fan_api_healthy"] = nidec is not None and nidec.get("pin") == pins.nidec_pwm
     active_pwm = _active_pwm_pin()
     pwm = _pwm_readback(active_pwm if pending_reboot else pins.nidec_pwm) if (active_pwm is not None or not pending_reboot) else {"available": False}
-    checks["nidec_pwm_period_is_25khz"] = pwm.get("available") is True and pwm.get("period_ns") == PWM_PERIOD_NS and pwm.get("enabled") == 1
+    checks["nidec_pwm_period_is_10hz"] = pwm.get("available") is True and pwm.get("period_ns") == PWM_PERIOD_NS and pwm.get("enabled") == 1
     checks["nidec_pwm_gpio_is_open_drain"] = pwm.get("available") is True and pwm.get("gpio_flags") == OPEN_DRAIN_FLAGS
     if pending_reboot:
         # Configured pin has no PWM chip yet: the service must hold both fan groups at full

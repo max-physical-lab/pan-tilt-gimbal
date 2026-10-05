@@ -250,7 +250,7 @@
       <div class="metric"><label>兩支探頭最高溫</label><span id="nidec-fan-temperature" class="value">—</span></div>
       <div class="metric"><label>風扇 A 實測轉速</label><span id="nidec-fan-rpm" class="value">—</span></div>
       <div class="metric"><label id="nidec-fan-duty-label">要求／PWM 回讀</label><span id="nidec-fan-duty" class="value">—</span></div>
-      <div class="metric"><label>Q3 電源切斷 GPIO21</label><span id="nidec-fan-gate" class="value">—</span></div>
+      <div class="metric"><label>Q3 電源切斷 GPIO18</label><span id="nidec-fan-gate" class="value">—</span></div>
     </div>
     <div class="fan-mode-row" aria-label="馬達散熱模式">
       <button type="button" data-nidec-view="auto" disabled>自動</button>
@@ -273,7 +273,7 @@
         <button type="button" data-nidec-power="off" class="secondary" disabled>停止</button>
         <button type="button" data-nidec-power="on" disabled>運轉</button>
       </div>
-      <label class="fan-slider" id="nidec-pwm-control">速度拉桿（Q3 閘極 PWM，低速端較細）<span id="nidec-pwm-readout" class="value">—</span>
+      <label class="fan-slider" id="nidec-pwm-control">速度拉桿（風扇 PWM 線，10 Hz 開漏；低於約 12% 不轉）<span id="nidec-pwm-readout" class="value">—</span>
         <input id="nidec-pwm-slider" type="range" min="0" max="1000" step="1" value="1000" disabled>
       </label>
       <label id="nidec-gate-frequency-field">閘極 PWM 頻率（Hz）
@@ -1632,7 +1632,7 @@
     let lastFanStatus = null;
     let lastFanHostTemperature = null;
     let lastNidecStatus = null;
-    const NIDEC_PWM_PERIOD_NS = 40000;
+    const NIDEC_PWM_PERIOD_NS = 100000000; // 10 Hz open-drain wire PWM
     const FAN_SETTING_FIELDS = [
       ['#fan-start-temperature', 'start_temperature_c'],
       ['#fan-setting-target', 'target_temperature_c'],
@@ -1966,7 +1966,7 @@
       slider.disabled = !connected;
       const duty = Number(fan?.duty_percent);
       if (Number.isFinite(duty)) {
-        const position = String(Math.round(Math.sqrt(Math.min(Math.max(duty, 0), 100) / 100) * 1000));
+        const position = String(Math.round(Math.min(Math.max(duty, 0), 100) * 10));
         if (nidecLiveSlider) nidecLiveSlider.syncValue(position); else slider.value = position;
       }
       document.querySelector('#nidec-pwm-readout').textContent = onOffOnly ? '僅開／關'
@@ -2546,12 +2546,12 @@
     nidecLiveSlider = createLiveSlider(nidecSlider, {
       onInput(position) {
         nidecViewOverride = 'manual';
-        const percent = (position / 1000) ** 2 * 100;
+        const percent = position / 10;
         document.querySelector('#nidec-pwm-readout').textContent =
           `設定占空比 ${percent.toFixed(1).replace(/\.0$/, '')}%`;
       },
       send(position) {
-        const duty_ns = Math.round((position / 1000) ** 2 * NIDEC_PWM_PERIOD_NS);
+        const duty_ns = Math.round(position / 1000 * NIDEC_PWM_PERIOD_NS);
         return call('/api/nidec-fan/pwm', {method: 'POST', body: JSON.stringify({duty_ns})});
       },
       onError(error) {

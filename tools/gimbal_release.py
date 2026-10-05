@@ -42,7 +42,7 @@ APPROVED_TAILNET_PANEL_DEPLOYER_SHA256 = "6702cbd1b2b50fbd312f69b7b1f1fbe2e3ecb8
 FAN_CONTROL_DEPLOYER = "deploy/deploy-gimbal-fan-api.sh"
 FAN_CONTROL_ENGINE = "tools/gimbal_fan_api_deploy.py"
 APPROVED_FAN_CONTROL_DEPLOYER_SHA256 = "8b15bd93d3a7f803400c7ea4385f3aedb5f51799a89ebb0a05fc244338261c72"
-APPROVED_FAN_CONTROL_ENGINE_SHA256 = "795b93960079f07f858c9f9258e7276495c592ab2abad5b863379e2466ae57c8"
+APPROVED_FAN_CONTROL_ENGINE_SHA256 = "e13a9d35459006133922713c90dfd769979b4f98de7e256cb01f9ee2ab469d91"
 FAN_CONTROL_ARTIFACTS = (
     "src/gimbalctl/__init__.py",
     "src/gimbalctl/fan.py",
@@ -431,7 +431,7 @@ FAN_CONTROL_RUNTIME_CHECKS = frozenset(
         "cpu_fan_api_healthy",
         "cpu_fan_profile_preserved",
         "nidec_fan_api_healthy",
-        "nidec_pwm_period_is_25khz",
+        "nidec_pwm_period_is_10hz",
         "nidec_pwm_gpio_is_open_drain",
         "nidec_auto_control_is_safe",
         "q3_tracks_required_cooling_output",

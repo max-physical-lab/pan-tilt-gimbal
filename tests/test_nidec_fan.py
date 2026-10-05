@@ -11,6 +11,7 @@ import pytest
 from gimbalctl.fan import (
     NIDEC_TACH_GPIO,
     NIDEC_TACH_PULSES_PER_REVOLUTION,
+    PWM_PERIOD_NS,
     NidecFanController,
     NidecFanOutput,
     TachometerMonitor,
@@ -26,7 +27,7 @@ class FakePwm:
     def __init__(self, events: list[str]) -> None:
         self.events = events
         self.duty = 255
-        self.duty_ns = 40_000
+        self.duty_ns = PWM_PERIOD_NS
 
     def set_duty(self, duty: int) -> int:
         self.events.append(f"pwm:{duty}")
@@ -39,7 +40,7 @@ class FakePwm:
     def set_duty_ns(self, duty_ns: int) -> int:
         self.events.append(f"pwm_ns:{duty_ns}")
         self.duty_ns = duty_ns
-        self.duty = round(duty_ns * 255 / 40_000)
+        self.duty = round(duty_ns * 255 / PWM_PERIOD_NS)
         return duty_ns
 
     def read_duty_ns(self) -> int:
@@ -183,7 +184,7 @@ def test_manual_pwm_and_power_gate_have_independent_controls(tmp_path: Path) -> 
         status = controller.set_manual_pwm_duty_ns(1)
         assert events == ["pwm_ns:1"]
         assert status["power_gate"]["enabled"] is True  # type: ignore[index]
-        assert status["duty_percent"] == 0.0025
+        assert status["duty_percent"] == round(100 / PWM_PERIOD_NS, 6)
 
         events.clear()
         status = controller.set_power_enabled(False)
@@ -213,19 +214,19 @@ def test_power_gate_command_preserves_pwm_and_takes_output_out_of_auto(tmp_path:
         status = controller.set_mode("auto")
         assert status["requested_duty_percent"] == 100
         assert status["power_gate"]["enabled"] is True  # type: ignore[index]
-        assert pwm.duty_ns == 40_000
+        assert pwm.duty_ns == PWM_PERIOD_NS
 
         events.clear()
         status = controller.set_power_enabled(False)
         assert events == ["gpio21:off"]
         assert status["mode"] == "manual"
-        assert status["requested_pwm_duty_ns"] == 40_000
+        assert status["requested_pwm_duty_ns"] == PWM_PERIOD_NS
         assert status["power_gate"]["enabled"] is False  # type: ignore[index]
 
         events.clear()
         status = controller.set_power_enabled(True)
         assert events == ["gpio21:on"]
-        assert status["requested_pwm_duty_ns"] == 40_000
+        assert status["requested_pwm_duty_ns"] == PWM_PERIOD_NS
     finally:
         controller.close()
 
@@ -484,7 +485,7 @@ def test_default_nidec_output_is_on_off_with_pwm_released_to_full(tmp_path: Path
     events: list[str] = []
     pwm, gate, controller = _on_off_controller(tmp_path, events)
     try:
-        assert pwm.duty == 255 and pwm.duty_ns == 40_000  # PWM input stays released
+        assert pwm.duty == 255 and pwm.duty_ns == PWM_PERIOD_NS  # PWM input stays released
         status = controller.set_manual_duty(0)
         assert gate.enabled is False and pwm.duty == 255
         assert status["control_capability"] == "on_off"
@@ -504,7 +505,7 @@ def test_on_off_nidec_rejects_nanosecond_pwm_and_power_endpoint_switches_q3(tmp_
     try:
         with pytest.raises(ValueError, match="speed control is unavailable"):
             controller.set_manual_pwm_duty_ns(8_000)
-        assert pwm.duty_ns == 40_000
+        assert pwm.duty_ns == PWM_PERIOD_NS
         status = controller.set_power_enabled(False)
         assert gate.enabled is False and status["mode"] == "manual"
         assert status["duty_percent"] == 0.0
@@ -730,6 +731,7 @@ def _gate_pwm_controller(tmp_path: Path, *, other_fan: bool = False):
     output = NidecFanOutput(
         pwm=fake_pwm,  # type: ignore[arg-type]
         power_gate=FakePowerGate(events, enabled=False),  # type: ignore[arg-type]
+        speed_control="gate_pwm",
         gate_pwm=HardwarePwmPin(13, pwm),
     )
     controller = NidecFanController(
@@ -746,25 +748,25 @@ def test_gate_pwm_output_scales_speed_by_conduction_fraction(tmp_path: Path) -> 
     try:
         assert output.speed_control == "gate_pwm" and output.variable_speed is True
         assert fake_pwm.duty == 255  # the fan's own PWM input stays released
-        status = controller.set_manual_pwm_duty_ns(10_000)
+        status = controller.set_manual_pwm_duty_ns(PWM_PERIOD_NS // 4)
         assert status["mode"] == "manual"
         # moving the speed slider also runs the gate, so a stopped Q3 cannot swallow it
         assert status["power_gate"]["enabled"] is True  # type: ignore[index]
         assert status["duty_percent"] == 25.0
         status = controller.set_power_enabled(False)
         assert status["duty_percent"] == 0.0
-        status = controller.set_manual_pwm_duty_ns(10_000)
+        status = controller.set_manual_pwm_duty_ns(PWM_PERIOD_NS // 4)
         assert status["power_gate"]["enabled"] is True and status["duty_percent"] == 25.0  # type: ignore[index]
         status = controller.set_power_enabled(True)
         assert status["power_gate"]["enabled"] is True  # type: ignore[index]
-        assert status["duty_percent"] == 25.0 and status["pwm_duty_cycle_ns"] == 10_000
+        assert status["duty_percent"] == 25.0 and status["pwm_duty_cycle_ns"] == PWM_PERIOD_NS // 4
         assert read_channel(chip, 1) == (50_000, 12_500, 1)
         assert status["control_capability"] == "variable_speed" and status["speed_control"] == "gate_pwm"
         gate_pwm = status["power_gate"]["pwm"]  # type: ignore[index]
         assert gate_pwm["function"] == "PWM0_1" and gate_pwm["frequency_hz"] == 20_000
         assert "not measured" in status["feedback"]
-        assert fake_pwm.duty == 255 and fake_pwm.duty_ns == 40_000
-        status = controller.set_manual_pwm_duty_ns(40_000)
+        assert fake_pwm.duty == 255 and fake_pwm.duty_ns == PWM_PERIOD_NS
+        status = controller.set_manual_pwm_duty_ns(PWM_PERIOD_NS)
         assert status["duty_percent"] == 100.0
         status = controller.set_power_enabled(False)
         assert status["duty_percent"] == 0.0 and status["enabled"] is False
@@ -780,7 +782,7 @@ def test_shared_channel_reports_the_duty_q3_actually_receives(tmp_path: Path) ->
     pwm, chip, log, _, _, controller = _gate_pwm_controller(tmp_path)
     cpu = HardwarePwmFanOutput(19, pwm)
     try:
-        controller.set_manual_pwm_duty_ns(10_000)
+        controller.set_manual_pwm_duty_ns(PWM_PERIOD_NS // 4)
         status = controller.set_power_enabled(True)
         assert status["duty_percent"] == 100.0  # the CPU fan started at full on the same channel
         cpu.set_duty(51)

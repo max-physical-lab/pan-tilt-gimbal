@@ -41,7 +41,7 @@ def test_nidec_panel_separates_power_cutoff_from_speed() -> None:
     )[0]
 
     assert "2× Nidec W40S12BS4A5-07" in page
-    assert "Q3 電源切斷 GPIO21" in page
+    assert "Q3 電源切斷 GPIO18" in page
     assert "Q3 共地開關" not in page
     assert "GPIO18 PWM" in render_nidec or "requested_duty_percent" in render_nidec
     assert "power_gate" in render_nidec
@@ -62,14 +62,14 @@ def test_fan_cards_offer_auto_manual_and_hide_sensor_hints() -> None:
     assert 'data-fan-mode="off"' in page and 'data-fan-mode="on"' in page
     assert 'data-fan-mode="auto"' not in page
     assert "call('/api/fan/mode'" in page
-    # Nidec: independent Q3 gate buttons plus an exponential PWM slider.
+    # Nidec: independent Q3 gate buttons plus a linear PWM slider.
     assert 'data-nidec-view="auto"' in page and 'data-nidec-view="manual"' in page
     assert 'data-nidec-power="off"' in page and 'data-nidec-power="on"' in page
     assert 'id="nidec-pwm-slider"' in page
     assert "call('/api/nidec-fan/power'" in page
-    assert "** 2 * NIDEC_PWM_PERIOD_NS" in page
-    assert "Math.sqrt(" in page
-    assert "const NIDEC_PWM_PERIOD_NS = 40000" in page
+    assert "position / 1000 * NIDEC_PWM_PERIOD_NS" in page
+    assert "Math.sqrt(" not in page
+    assert "const NIDEC_PWM_PERIOD_NS = 100000000" in page
 
 
 @pytest.mark.skipif(shutil.which("node") is None, reason="Node.js is needed to exercise the inline browser logic")
@@ -107,7 +107,7 @@ const app = new Function('document', 'call', 'action', 'createLiveSlider', `
   const show = () => {};
   let actionBusy = false, nidecSettingsDirty = false, nidecViewOverride = null, nidecLiveSlider = null, nidecFrequencyDirty = false;
   let fanViewOverride = null, lastFanStatus = null, lastFanHostTemperature = null, lastNidecStatus = null;
-  const NIDEC_PWM_PERIOD_NS = 40000;
+  const NIDEC_PWM_PERIOD_NS = 100000000;
   const renderFan = () => {};
   ${page.slice(start, end)}
   ${page.slice(hs, he)}
@@ -121,16 +121,16 @@ assert.equal(q('#nidec-manual-controls').hidden, true);
 lists['[data-nidec-view]'][1].l.click();
 assert.equal(q('#nidec-manual-controls').hidden, false);
 assert.equal(q('#nidec-auto-controls').hidden, true);
-// slider position is the inverse of the squared curve; Q3 stopped still enables the slider
+// slider position is the duty in tenths of a percent; Q3 stopped still enables the slider
 app.renderNidecFan(fan('manual', false, 25));
-assert.equal(q('#nidec-pwm-slider').value, '500');
+assert.equal(q('#nidec-pwm-slider').value, '250');
 assert.equal(q('#nidec-pwm-slider').disabled, false);
 assert.equal(lists['[data-nidec-power]'][0].disabled, true); // already stopped
 assert.equal(lists['[data-nidec-power]'][1].disabled, false);
 assert.match(q('#nidec-pwm-readout').textContent, /25%/);
 // Q3 buttons hit /power only
 lists['[data-nidec-power]'][1].l.click();
-// dragging posts live (coalesced to the latest value); duty_ns = (v/1000)^2 * period; low end finer than linear
+// dragging posts live (coalesced to the latest value); duty_ns = v/1000 * period
 q('#nidec-pwm-slider').value = '500';
 q('#nidec-pwm-slider').l.input();
 q('#nidec-pwm-slider').l.change();
@@ -138,7 +138,7 @@ q('#nidec-pwm-slider').value = '100';
 q('#nidec-pwm-slider').l.change();
 for (let i = 0; i < 5; i++) await new Promise(r => setImmediate(r));
 assert.deepEqual(calls.filter(c => c[0].endsWith('/power')), [['/api/nidec-fan/power', {enabled: true}]]);
-assert.deepEqual(calls.filter(c => c[0].endsWith('/pwm')).map(c => c[1].duty_ns), [10000, 400]);
+assert.deepEqual(calls.filter(c => c[0].endsWith('/pwm')).map(c => c[1].duty_ns), [50000000, 10000000]);
 assert.equal(calls.length, 3);
 // without speed control the PWM slider, minimum PWM and fake RPM are hidden
 app.renderNidecFan({...fan('manual', true, 100), control_capability: 'on_off', powered: true});

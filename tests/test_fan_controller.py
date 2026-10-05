@@ -12,6 +12,7 @@ from gimbalctl.fan import (
     FanController,
     FanSettings,
     GpioOnOffOutput,
+    PWM_PERIOD_NS,
     PwmSysfsOutput,
     auto_duty_percent,
     default_fan_output,
@@ -305,11 +306,11 @@ def test_pwm_sysfs_output_selects_gpio_pwm_and_verifies_duty(tmp_path: Path) -> 
 
     output = PwmSysfsOutput(root)
     assert output.read_duty() == 255
-    assert (gpio_pwm / "period").read_text(encoding="ascii").strip() == "40000"
-    assert (gpio_pwm / "duty_cycle").read_text(encoding="ascii").strip() == "40000"
+    assert (gpio_pwm / "period").read_text(encoding="ascii").strip() == str(PWM_PERIOD_NS)
+    assert (gpio_pwm / "duty_cycle").read_text(encoding="ascii").strip() == str(PWM_PERIOD_NS)
     assert (gpio_pwm / "enable").read_text(encoding="ascii").strip() == "1"
     assert output.set_duty(128) == 128
-    assert (gpio_pwm / "duty_cycle").read_text(encoding="ascii").strip() == "20078"
+    assert (gpio_pwm / "duty_cycle").read_text(encoding="ascii").strip() == str(round(PWM_PERIOD_NS * 128 / 255))
     assert output.set_duty(0) == 0
     with pytest.raises(ValueError, match="0 to 255"):
         output.set_duty(256)
@@ -331,7 +332,7 @@ def test_nidec_pwm_starts_at_zero_before_power_gate_is_enabled(tmp_path: Path) -
     )
 
     assert output.read_duty() == 0
-    assert (gpio_pwm / "period").read_text(encoding="ascii").strip() == "40000"
+    assert (gpio_pwm / "period").read_text(encoding="ascii").strip() == str(PWM_PERIOD_NS)
     assert (gpio_pwm / "duty_cycle").read_text(encoding="ascii").strip() == "0"
     assert (gpio_pwm / "enable").read_text(encoding="ascii").strip() == "1"
 
@@ -355,9 +356,9 @@ def test_pwm_sysfs_output_uses_one_nanosecond_native_duty_steps(tmp_path: Path) 
 
     assert output.set_duty_ns(0) == 0
     assert output.read_duty_ns() == 0
-    assert output.set_duty_ns(40_000) == 40_000
-    with pytest.raises(ValueError, match="0 to 40000 ns"):
-        output.set_duty_ns(40_001)
+    assert output.set_duty_ns(PWM_PERIOD_NS) == PWM_PERIOD_NS
+    with pytest.raises(ValueError, match=f"0 to {PWM_PERIOD_NS} ns"):
+        output.set_duty_ns(PWM_PERIOD_NS + 1)
 
 
 def test_nidec_pwm_sysfs_output_rejects_push_pull_gpio(tmp_path: Path) -> None:
@@ -379,7 +380,7 @@ def test_pwm_sysfs_output_rejects_a_pwm_chip_mapped_to_the_wrong_gpio(tmp_path: 
     root.mkdir()
     make_pwm_chip(root, "pwmchip0", driver="pwm-gpio", gpio=17)
 
-    with pytest.raises(GpioError, match="GPIO19 software PWM driver is missing"):
+    with pytest.raises(GpioError, match=f"GPIO{FAN_GPIO} software PWM driver is missing"):
         PwmSysfsOutput(root)
 
     with pytest.raises(GpioError, match="GPIO18 software PWM driver is missing"):
@@ -419,5 +420,5 @@ def test_pwm_status_rejects_an_external_period_or_polarity_change(tmp_path: Path
         output.read_duty()
 
 
-def test_fan_control_code_uses_gpio19_and_never_references_motor_gpio() -> None:
-    assert FAN_GPIO == 19
+def test_fan_control_code_uses_the_board_fan_gpio_and_never_references_motor_gpio() -> None:
+    assert FAN_GPIO == 26

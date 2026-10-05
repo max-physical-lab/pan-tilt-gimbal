@@ -20,7 +20,7 @@ from datetime import timedelta
 from pathlib import Path
 from typing import Callable, Protocol
 
-from gimbalctl.fan_pins import NIDEC_PROBE_COUNT, hardware_pwm_pin, load_fan_pins
+from gimbalctl.fan_pins import NIDEC_PROBE_COUNT, NIDEC_SPEED_CONTROL, hardware_pwm_pin, load_fan_pins
 from gimbalctl.gpio import GpioError, PinctrlLine
 
 PINS = load_fan_pins()
@@ -40,19 +40,16 @@ STARTUP_KICK_SECONDS = 1.0
 PWM_ROOT = Path("/sys/class/pwm")
 THERMAL_ROOT = Path("/sys/class/thermal")
 CPU_THERMAL_TYPES = {"cpu-thermal", "cpu_thermal"}
-PWM_PERIOD_NS = 40_000  # 25 kHz, above audible switching frequency
+PWM_PERIOD_NS = 100_000_000  # 10 Hz: the fans' PWM input tracks it linearly, and a slow open-drain
+# waveform keeps the FG line free of PWM crosstalk
 W1_DEVICES_ROOT = Path("/sys/bus/w1/devices")
 NIDEC_TACH_PULSES_PER_REVOLUTION = 1
-# Measured on the installed harness: the fan runs at full speed whenever Q3 is
-# on, the pad on the yellow wire cannot be pulled low, and the FG line carries
-# only irregular switching noise, so neither the PWM wire nor the tach wire is
-# usable. Speed is therefore set by chopping the fan's low-side supply: a
-# software PWM on the Q3 (LR7843) gate, GPIO21. "pwm_wire" restores the fan's own
-# PWM input and "on_off" disables speed control; the tachometer stays off until
-# a verified FG signal exists.
-NIDEC_SPEED_CONTROL = "gate_pwm"
+# Bench result (2026-10-05 sweep and the live lab page): the fan's blue PWM input follows an
+# open-drain software PWM linearly even at 10 Hz, and the yellow FG line then carries a clean
+# tachometer signal. A push-pull hardware PWM edge couples into FG and reads as thousands of Hz,
+# so the speed command stays open-drain. The speed-control mode itself lives in fan_pins.
 NIDEC_SPEED_CONTROL_MODES = ("gate_pwm", "pwm_wire", "on_off")
-NIDEC_TACH_ENABLED = False
+NIDEC_TACH_ENABLED = True
 NIDEC_GATE_PWM_HZ_CHOICES = (500, 1000, 2000, 5000, 10000, 20000, 25000)
 NIDEC_GATE_PWM_HZ = 20000
 HARDWARE_PWM_DRIVER = "bcm2835-pwm"
@@ -637,7 +634,7 @@ class NidecFanOutput:
     f"""Speed control plus GPIO{NIDEC_POWER_GPIO}'s fan-power cutoff for both Nidec fans.
 
     ``gate_pwm`` modulates the Q3 gate (the only control that works on this
-    harness), ``pwm_wire`` drives the fan's 25 kHz PWM input and gates Q3
+    harness), ``pwm_wire`` drives the fan's 10 Hz open-drain PWM input and gates Q3
     separately, and ``on_off`` only switches Q3.
     """
 

@@ -14,6 +14,7 @@ from urllib.request import Request, urlopen
 import pytest
 
 import gimbal_fan_api
+from gimbalctl.fan import PWM_PERIOD_NS
 from gimbal_fan_api import Handler, serve_with_retry
 
 
@@ -58,7 +59,7 @@ class FakeNidecFan:
     def __init__(self) -> None:
         self.mode = "auto"
         self.duty = 100
-        self.duty_ns = 40_000
+        self.duty_ns = PWM_PERIOD_NS
         self.power_enabled = True
 
     def status(self) -> dict[str, object]:
@@ -203,7 +204,7 @@ def test_nidec_endpoints_report_status_and_map_power_cutoff_modes() -> None:
     ("path", "payload", "message"),
     [
         ("/api/nidec-fan/pwm", {"duty_ns": True}, "duty_ns must be an integer"),
-        ("/api/nidec-fan/pwm", {"duty_ns": 40_001}, "between 0 and 40000"),
+        ("/api/nidec-fan/pwm", {"duty_ns": PWM_PERIOD_NS + 1}, f"between 0 and {PWM_PERIOD_NS}"),
         ("/api/nidec-fan/power", {"enabled": 1}, "JSON boolean"),
         ("/api/nidec-fan/gate-frequency", {"hz": True}, "hz must be an integer"),
         ("/api/nidec-fan/gate-frequency", {"hz": 150}, "must be one of"),

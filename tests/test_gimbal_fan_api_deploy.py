@@ -33,7 +33,7 @@ def _nidec_status(*, ready: bool, failsafe: bool, duty: float, gate_on: bool) ->
             "all_available": ready,
             "readings": readings,
         },
-        "power_gate": {"gpio": 13, "enabled": gate_on},
+        "power_gate": {"gpio": deploy._pins().nidec_power_gate, "enabled": gate_on},
     }
 
 
@@ -318,10 +318,11 @@ def test_pin_move_on_a_live_overlay_is_reported_as_pending_reboot(tmp_path: Path
 
 
 def test_pending_reboot_failsafe_requires_no_pwm_output_and_q3_on() -> None:
-    status = {"output_configured": False, "power_gate": {"gpio": 13, "enabled": True}}
+    gate = deploy._pins().nidec_power_gate
+    status = {"output_configured": False, "power_gate": {"gpio": gate, "enabled": True}}
     assert deploy._nidec_pending_reboot_failsafe_is_safe(status)
     assert not deploy._nidec_pending_reboot_failsafe_is_safe({**status, "output_configured": True})
-    assert not deploy._nidec_pending_reboot_failsafe_is_safe({**status, "power_gate": {"gpio": 13, "enabled": False}})
+    assert not deploy._nidec_pending_reboot_failsafe_is_safe({**status, "power_gate": {"gpio": gate, "enabled": False}})
     assert not deploy._nidec_pending_reboot_failsafe_is_safe(None)
 
 
@@ -330,7 +331,7 @@ def test_q3_check_follows_the_configured_gate_pin(tmp_path: Path) -> None:
     assert deploy._q3_tracks_required_output(status)
     _write_release_pins(tmp_path, {**SWAPPED, "nidec_power_gate": 20})
     deploy._set_pins(tmp_path)
-    assert not deploy._q3_tracks_required_output(status)  # status still reports GPIO13
+    assert not deploy._q3_tracks_required_output(status)  # status still reports the shipped gate pin
     status["power_gate"]["gpio"] = 20
     assert deploy._q3_tracks_required_output(status)
 
@@ -481,7 +482,29 @@ def test_release_tree_is_flushed_before_it_becomes_current(
     assert tree in synced and tree / "tools" in synced
 
 
-def test_boot_config_routes_both_fan_pins_to_the_pwm_peripheral(tmp_path: Path) -> None:
+GATE_PWM_PINS = {"cpu_fan": 19, "nidec_pwm": 23, "nidec_tach": 18, "nidec_power_gate": 13, "nidec_probes": 16}
+
+
+def _use_gate_pwm_pins(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pins: dict[str, int] = GATE_PWM_PINS) -> None:
+    _write_release_pins(tmp_path / "release", pins)
+    deploy._set_pins(tmp_path / "release")
+    monkeypatch.setattr(deploy._PINS_MODULE, "NIDEC_SPEED_CONTROL", "gate_pwm")
+
+
+def test_shipped_wiring_needs_only_the_open_drain_pwm_overlay(tmp_path: Path) -> None:
+    config = tmp_path / "config.txt"
+    config.write_text("dtparam=audio=on\n", encoding="utf-8")
+
+    deploy._append_boot_config(config, w1_already_configured=False)
+
+    text = config.read_text(encoding="utf-8")
+    assert deploy._hardware_pwm_overlay() is None
+    assert "dtoverlay=gimbal-nidec-pwm,gpio=19" in text and "pwm-2chan" not in text
+    assert "dtoverlay=pwm," not in text
+
+
+def test_boot_config_routes_both_fan_pins_to_the_pwm_peripheral(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _use_gate_pwm_pins(tmp_path, monkeypatch)
     config = tmp_path / "config.txt"
     config.write_text("dtparam=audio=on\n", encoding="utf-8")
 
@@ -495,9 +518,8 @@ def test_boot_config_routes_both_fan_pins_to_the_pwm_peripheral(tmp_path: Path) 
     assert not deploy._config_contains_overlay_params(config, "pwm", {"pin": 13})
 
 
-def test_one_hardware_fan_pin_uses_the_single_channel_overlay(tmp_path: Path) -> None:
-    _write_release_pins(tmp_path, {**SWAPPED, "nidec_power_gate": 13})
-    deploy._set_pins(tmp_path)
+def test_one_hardware_fan_pin_uses_the_single_channel_overlay(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _use_gate_pwm_pins(tmp_path, monkeypatch, {**SWAPPED, "nidec_power_gate": 13})
     assert deploy._hardware_pwm_overlay() == ("pwm", {"pin": 13, "func": 4})
     config = tmp_path / "config.txt"
     config.write_text("", encoding="utf-8")
@@ -516,7 +538,10 @@ def test_no_hardware_fan_pin_needs_no_pwm_overlay(tmp_path: Path) -> None:
     assert deploy._hardware_pwm_overlay_active() is True  # nothing is required
 
 
-def test_pwm_overlay_outside_the_managed_block_is_refused_and_the_stock_overlay_must_exist(tmp_path: Path) -> None:
+def test_pwm_overlay_outside_the_managed_block_is_refused_and_the_stock_overlay_must_exist(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _use_gate_pwm_pins(tmp_path, monkeypatch)
     config = tmp_path / "boot" / "config.txt"
     overlays = tmp_path / "boot" / "overlays"
     overlays.mkdir(parents=True)

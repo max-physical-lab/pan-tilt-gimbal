@@ -47,10 +47,17 @@ def hardware_pwm_pin(pin: int) -> tuple[int, int, int] | None:
     return HARDWARE_PWM_PINS.get(pin)
 
 
+# How the Nidec fans' speed is commanded: ``pwm_wire`` drives the fan's own PWM input (open-drain
+# software PWM on ``nidec_pwm``), ``gate_pwm`` chops the Q3 gate with hardware PWM, ``on_off`` only
+# switches Q3. Bench result: the PWM input follows a 10 Hz open-drain waveform linearly.
+NIDEC_SPEED_CONTROL = "pwm_wire"
+
+
 def hardware_pwm_overlay(pins: "FanPins") -> tuple[str, dict[str, int]] | None:
     """Stock overlay name and parameters that route the fan pins to the PWM0 peripheral."""
 
-    selected = [pin for pin in (pins.nidec_power_gate, pins.cpu_fan) if pin in HARDWARE_PWM_PINS]
+    gate = (pins.nidec_power_gate,) if NIDEC_SPEED_CONTROL == "gate_pwm" else ()
+    selected = [pin for pin in (*gate, pins.cpu_fan) if pin in HARDWARE_PWM_PINS]
     if not selected:
         return None
     if len(selected) == 1:
@@ -75,10 +82,10 @@ class PinConfigError(ValueError):
 
 @dataclass(frozen=True)
 class FanPins:
-    cpu_fan: int = 19
-    nidec_pwm: int = 23
-    nidec_tach: int = 18
-    nidec_power_gate: int = 13
+    cpu_fan: int = 26
+    nidec_pwm: int = 19
+    nidec_tach: int = 21
+    nidec_power_gate: int = 18
     nidec_probes: int = 16
 
     def as_dict(self) -> dict[str, int]:
