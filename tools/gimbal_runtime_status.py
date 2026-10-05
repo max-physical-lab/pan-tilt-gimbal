@@ -41,6 +41,8 @@ COMPONENTS: dict[str, dict[str, Any]] = {
             "web/gimbal_stop_requests.mjs",
             "web/gimbal_control_api_client.mjs",
             "web/gimbal_telemetry_history.mjs",
+            "web/gimbal_display_mirror.mjs",
+            "src/gimbalctl/panel_imu_stream.py",
             "src/gimbalctl/release_identity.py",
             "src/gimbalctl/__init__.py", "tools/gimbal_tailnet_panel_deploy.py",
             "deploy/pan-tilt-gimbal-panel.service",

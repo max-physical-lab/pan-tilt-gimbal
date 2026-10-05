@@ -47,6 +47,50 @@ def test_init_firmware_has_valid_container_and_st7789_setup() -> None:
     assert commands[-2:] == [(0x29, b""), (0x00, b"\x14")]
 
 
+def test_tft_writer_lock_prevents_a_second_concurrent_writer(tmp_path: Path) -> None:
+    lock_path = tmp_path / "renderer.lock"
+    first = display.acquire_framebuffer_writer_lock(lock_path)
+    try:
+        with pytest.raises(RuntimeError, match="another TFT renderer"):
+            display.acquire_framebuffer_writer_lock(lock_path)
+    finally:
+        os.close(first)
+
+    second = display.acquire_framebuffer_writer_lock(lock_path)
+    os.close(second)
+
+
+def test_tft_writer_lock_is_outside_service_runtime_directory() -> None:
+    unit = (Path(__file__).parents[1] / "deploy" / "pan-tilt-gimbal-tft-display.service").read_text(
+        encoding="utf-8"
+    )
+
+    assert display.FRAMEBUFFER_LOCK_PATH == Path(
+        "/run/lock/pan-tilt-gimbal-tft-display-framebuffer.lock"
+    )
+    assert "RuntimeDirectoryPreserve=restart" in unit
+    assert "ReadWritePaths=/run/lock" in unit
+
+
+def test_tft_writer_releases_process_lock_if_framebuffer_close_fails(tmp_path: Path) -> None:
+    class BrokenMapping:
+        def close(self) -> None:
+            raise OSError("simulated mmap close failure")
+
+    lock_path = tmp_path / "renderer.lock"
+    writer = display.FramebufferWriter.__new__(display.FramebufferWriter)
+    writer.lock_fd = display.acquire_framebuffer_writer_lock(lock_path)
+    writer.fd = os.open(os.devnull, os.O_RDONLY)
+    writer.mapping = BrokenMapping()
+    writer._closed = False
+
+    with pytest.raises(OSError, match="simulated mmap close failure"):
+        writer.close()
+
+    retry = display.acquire_framebuffer_writer_lock(lock_path)
+    os.close(retry)
+
+
 def test_init_encoder_rejects_invalid_commands() -> None:
     with pytest.raises(ValueError, match="command byte"):
         display.encode_firmware(((256, b""),))
@@ -64,7 +108,7 @@ def test_status_frame_is_centered_and_uses_only_expected_colors() -> None:
     assert display.PANEL in colors
     assert display.FOREGROUND in colors
     assert display.ACCENT in colors
-    assert display.ERROR in colors
+    assert display.WARNING in colors
     assert tuple(frame[0:3]) == display.PANEL
 
 
@@ -79,6 +123,8 @@ def test_runtime_release_identity_is_computed_by_the_running_process(monkeypatch
     assert identity["artifact"] == Path(display.__file__).name
     assert identity["artifact_sha256"] == expected_hash
     assert identity["expected_artifact_sha256"] == expected_hash
+    assert len(identity["package_artifact_sha256"]) == 64
+    assert identity["expected_package_artifact_sha256"] is None
     assert isinstance(identity["process_started_at"], str)
 
 
@@ -123,6 +169,7 @@ def test_status_labels_gpio_outputs_and_unavailable_axes_explicitly(monkeypatch)
         "motor_power": True,
         "can_state": "ready",
         "fan_mode": "auto",
+        "fan_driver": "linux_pwm_sysfs",
         "fan_duty_percent": 45.0,
         "fan_failsafe": True,
         "fan_output_error": False,
@@ -133,9 +180,11 @@ def test_status_labels_gpio_outputs_and_unavailable_axes_explicitly(monkeypatch)
         "ages": {},
     })
 
-    assert "G17 ON CAN OK FAN AUTO !45%" in captured
-    assert any(line.startswith("TILT?") for line in captured)
-    assert "TILT REL* PAN~VERT" in captured
+    assert "MOT EN ON" in captured and "CAN OK" in captured
+    assert "FAN AUTO PWM 45%!" in captured
+    assert "TILT" in captured
+    assert "BASE TILT" in captured
+    assert "12:34" in captured
 
 
 def test_multi_turn_angle_format_stays_compact_and_rejects_nonfinite_values() -> None:
@@ -143,6 +192,28 @@ def test_multi_turn_angle_format_stays_compact_and_rejects_nonfinite_values() ->
     assert display._motor_angle(2345.6) == "+2346"
     assert display._motor_angle(123456.0) == "+123.5K"
     assert display._motor_angle(float("nan")) == "--"
+
+
+def test_frame_diff_scans_only_merged_canvas_damage_regions() -> None:
+    width, height = 8, 4
+    previous = bytearray(width * height * 3)
+    current = bytearray(previous)
+    offset = (1 * width + 2) * 3
+    current[offset : offset + 3] = bytes((10, 20, 30))
+
+    rectangles, changed, compared = display.changed_rectangles(
+        previous, current, width, height, ((1, 0, 4, 3), (3, 0, 3, 3))
+    )
+    empty_rectangles, empty_changed, empty_compared = display.changed_rectangles(
+        previous, current, width, height, ()
+    )
+
+    assert rectangles == ((2, 1, 1, 1),)
+    assert changed == 1
+    assert compared == 15
+    assert empty_rectangles == ()
+    assert empty_changed == 0
+    assert empty_compared == 0
 
 
 def test_cpu_usage_uses_counter_deltas_and_handles_first_sample() -> None:
@@ -181,6 +252,7 @@ def test_fan_failsafe_is_carried_to_tft_as_a_warning(tmp_path, monkeypatch) -> N
         "motor_power": None,
         "can_state": None,
         "fan_mode": "auto",
+        "fan_driver": "linux_pwm_sysfs",
         "fan_duty_percent": 100.0,
         "fan_failsafe": True,
         "axes": {},
@@ -189,7 +261,7 @@ def test_fan_failsafe_is_carried_to_tft_as_a_warning(tmp_path, monkeypatch) -> N
         "ages": {},
     })
 
-    assert any("FAN AUTO !100%" in text and color == display.ERROR for text, color in captured)
+    assert any("FAN AUTO PWM 100%!" in text and color == display.ERROR for text, color in captured)
 
 
 def test_fan_output_failure_is_not_rendered_as_a_valid_duty(tmp_path, monkeypatch) -> None:
@@ -216,6 +288,37 @@ def test_fan_output_failure_is_not_rendered_as_a_valid_duty(tmp_path, monkeypatc
     })
 
     assert any("FAN ERR" in text and color == display.ERROR for text, color in captured)
+
+
+def test_runtime_release_identity_fails_closed_on_package_hash_mismatch(monkeypatch) -> None:
+    monkeypatch.setenv("GIMBAL_RELEASE_PACKAGE_SHA256", "0" * 64)
+
+    with pytest.raises(RuntimeError, match="TFT display package hash mismatch"):
+        display.runtime_release_identity()
+
+
+def test_imu_error_reports_stream_failure_even_when_observer_status_is_fresh() -> None:
+    disconnected = SimpleNamespace(connected=False, error="connection reset")
+    connected = SimpleNamespace(connected=True, error=None)
+
+    assert display.imu_source_error(disconnected, True, "fresh") == "connection reset"
+    assert display.imu_source_error(connected, False, "fresh") == "observer_stale"
+    assert display.imu_source_error(connected, True, "stale") == "stream_stale"
+    assert display.imu_source_error(connected, True, "fresh") is None
+
+
+def test_display_layout_keeps_system_title_separate_from_charts() -> None:
+    from gimbalctl.display.layout import DEFAULT_LAYOUT
+
+    title_bottom = DEFAULT_LAYOUT.system.y + 7
+    assert title_bottom < DEFAULT_LAYOUT.charts[0].y
+    assert DEFAULT_LAYOUT.charts[-1].bottom <= DEFAULT_LAYOUT.system.bottom
+
+
+def test_warning_glyph_is_supported() -> None:
+    from gimbalctl.display.canvas import FONT_5X7
+
+    assert "!" in FONT_5X7
 
 
 def test_live_snapshot_uses_fresh_motor_fan_imu_and_health_data(tmp_path) -> None:
@@ -346,8 +449,45 @@ def test_digital_auto_fan_is_shown_as_gpio_state_not_pwm_percent(monkeypatch) ->
         "ages": {},
     })
 
-    assert "G17 ON CAN OK FAN AUTO ON" in captured
-    assert not any("FAN AUTO 100%" in line for line in captured)
+    assert "MOT EN ON" in captured and "CAN OK" in captured
+    assert "FAN AUTO ON" in captured
+    assert not any("100%" in line for line in captured)
+
+
+def test_fan_manual_modes_are_not_rendered_with_duplicate_state_words(monkeypatch) -> None:
+    captured = []
+
+    class RecordingCanvas(display.Canvas):
+        def text(self, x, y, text, color, scale=1):
+            captured.append(text)
+            super().text(x, y, text, color, scale)
+
+    monkeypatch.setattr(display, "Canvas", RecordingCanvas)
+    display.draw_status_frame({
+        "fan_mode": "off", "fan_driver": "gpio_on_off", "fan_duty_percent": 0,
+        "axes": {}, "imu": {"attitude": {"quality": "fresh"}}, "host": {},
+    })
+
+    assert "FAN OFF" in captured
+    assert "FAN OFF OFF" not in captured
+
+
+def test_fan_percent_requires_a_verified_pwm_driver(monkeypatch) -> None:
+    captured = []
+
+    class RecordingCanvas(display.Canvas):
+        def text(self, x, y, text, color, scale=1):
+            captured.append(text)
+            super().text(x, y, text, color, scale)
+
+    monkeypatch.setattr(display, "Canvas", RecordingCanvas)
+    display.draw_status_frame({
+        "fan_mode": "auto", "fan_driver": "unknown", "fan_duty_percent": 45,
+        "axes": {}, "imu": {"attitude": {"quality": "fresh"}}, "host": {},
+    })
+
+    assert "FAN AUTO --" in captured
+    assert not any("45%" in line for line in captured)
 
 
 def test_stale_sources_do_not_present_old_values_as_live(tmp_path) -> None:
@@ -409,7 +549,9 @@ def test_service_is_continuous_and_deployment_isolated_to_display(tmp_path) -> N
 
     assert "Type=simple" in service
     assert "Restart=always" in service
-    assert "monitor --interval 1" in service
+    assert "RuntimeDirectoryPreserve=restart" in service
+    assert "ReadWritePaths=/run/lock" in service
+    assert "monitor --interval 0.1" in service
     assert "RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6" in service
     assert "systemd-analyze verify \"$unit_verify\"" in deploy
     assert 'unit_verify="${unit_tmp%/*}/pan-tilt-gimbal-tft-display-verify-$$.service"' in deploy
@@ -434,6 +576,29 @@ def test_rgb565_channel_packing() -> None:
     assert display.unpack_pixel(struct.pack("<H", 0xF800), var) == (255, 0, 0)
     assert display.unpack_pixel(struct.pack("<H", 0x07E0), var) == (0, 255, 0)
     assert display.unpack_pixel(struct.pack("<H", 0x001F), var) == (0, 0, 255)
+
+
+def test_framebuffer_capture_decoder_reads_rgb565_visible_area_with_offsets() -> None:
+    var = display._FbVarInfo()
+    var.xres, var.yres = display.WIDTH, display.HEIGHT
+    var.xoffset, var.yoffset = 1, 1
+    var.bits_per_pixel = 16
+    for name, offset, length in (("red", 11, 5), ("green", 5, 6), ("blue", 0, 5)):
+        field = getattr(var, name)
+        field.offset, field.length, field.msb_right = offset, length, 0
+    fixed = display._FbFixInfo()
+    fixed.line_length = (display.WIDTH + 2) * 2
+    fixed.smem_len = (display.HEIGHT + 2) * fixed.line_length
+    framebuffer = bytearray(struct.pack("<H", 0xF800) * (fixed.smem_len // 2))
+    first_visible = fixed.line_length + var.xoffset * 2
+    last_visible = (var.yoffset + var.yres - 1) * fixed.line_length + (var.xoffset + var.xres - 1) * 2
+    framebuffer[first_visible : first_visible + 2] = struct.pack("<H", 0x07E0)
+    framebuffer[last_visible : last_visible + 2] = struct.pack("<H", 0x001F)
+
+    pixels = display._read_visible_framebuffer_rgb(framebuffer, var, fixed)
+
+    assert pixels[:3] == bytes((0, 255, 0))
+    assert pixels[-3:] == bytes((0, 0, 255))
 
 
 def test_framebuffer_capture_reads_rgb565_visible_area_without_writing(tmp_path, monkeypatch) -> None:

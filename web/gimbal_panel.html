@@ -177,6 +177,22 @@
     </div>
     <button id="camera-toggle" type="button" class="primary" disabled>開啟鏡頭</button>
   </section>
+  <section class="screen-mirror-panel" aria-labelledby="screen-mirror-title">
+    <div class="section-heading">
+      <div><p class="kicker">實體螢幕</p><h2 id="screen-mirror-title">Pi 螢幕輸出預覽</h2></div>
+      <span id="tft-mirror-state" class="status-pill off" data-state="waiting" aria-live="polite">等待畫面…</span>
+    </div>
+    <div class="screen-mirror-layout">
+      <div class="screen-mirror-frame">
+        <img id="tft-mirror-image" alt="Pi TFT 顯示程式輸出的畫面預覽" width="240" height="320" hidden>
+        <div id="tft-mirror-empty" class="screen-mirror-empty">等待 Lyra 螢幕更新</div>
+      </div>
+      <div class="screen-mirror-caption">
+        <p>顯示 Pi TFT 程式寫入螢幕的同一份像素；這是程式輸出，不是對 LCD 發光的光學拍攝。</p>
+        <p id="tft-mirror-updated">尚未收到畫面</p>
+      </div>
+    </div>
+  </section>
     </div>
   </main>
   <main id="diagnostics-page" class="tab-page" role="tabpanel" aria-labelledby="diagnostics-tab" hidden>
@@ -356,6 +372,7 @@
     import {createAxisStopRequestQueue} from '/gimbal_stop_requests.mjs';
     import {createGimbalControlApiClient} from '/gimbal_control_api_client.mjs';
     import {TelemetryHistoryStore} from '/gimbal_telemetry_history.mjs';
+    import {mountDisplayMirror} from '/gimbal_display_mirror.mjs';
     const log = document.querySelector('#log');
     const show = (value, tone = 'info') => {
       log.textContent = typeof value === 'string' ? value : JSON.stringify(value, null, 2);
@@ -2611,6 +2628,7 @@
       }
     });
     refresh();
+    mountDisplayMirror(document);
     setInterval(refreshControlStatusAge, 100);
     setInterval(updateImuStreamReadout, 250);
     setInterval(refresh, 1500);

@@ -24,6 +24,7 @@ Lyra / Raspberry Pi
 ```
 
 控制核心是目標架構中唯一 CAN 裝置擁有者；面板/API facade 不應各自打開 CAN 序列埠。發布文件會區分預期架構與實際運行版本。
+`docs/display-pipeline.md`：TFT 資料來源、刷新、網頁輸出預覽與實機驗證界線。
 
 `src/gimbalctl/` 放 CAN、GPIO、運動規劃和研究流程；`tools/` 放 API、診斷與實驗工具；`web/` 放面板；`deploy/` 放發布工具；`docs/servo42d/` 放 SERVO42D 參考；`cad/` 放機構與齒輪產生器。
 

@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+from datetime import datetime
 import hashlib
 import json
 import os
@@ -11,7 +12,9 @@ import re
 import shutil
 import subprocess
 import stat
+import struct
 import sys
+import time
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -23,6 +26,7 @@ from urllib.request import Request, urlopen
 ROOT = Path(__file__).absolute().parents[1]
 SOURCE_ROOT = ROOT / "src"
 sys.path.insert(0, str(SOURCE_ROOT))
+from gimbalctl.panel_imu_stream import resolve_imu_stream_url  # noqa: E402
 from gimbalctl.release_identity import runtime_release_identity  # noqa: E402
 
 HTML_PATH = ROOT / "web" / "gimbal_panel.html"
@@ -39,8 +43,18 @@ API_CLIENT_PATH = ROOT / "web" / "gimbal_control_api_client.mjs"
 API_CLIENT = API_CLIENT_PATH.read_bytes()
 TELEMETRY_HISTORY_PATH = ROOT / "web" / "gimbal_telemetry_history.mjs"
 TELEMETRY_HISTORY = TELEMETRY_HISTORY_PATH.read_bytes()
+DISPLAY_MIRROR_PATH = ROOT / "web" / "gimbal_display_mirror.mjs"
+DISPLAY_MIRROR = DISPLAY_MIRROR_PATH.read_bytes()
 RELEASE_IDENTITY_PATH = SOURCE_ROOT / "gimbalctl" / "release_identity.py"
+IMU_STREAM_PATH = SOURCE_ROOT / "gimbalctl" / "panel_imu_stream.py"
 PACKAGE_INIT_PATH = SOURCE_ROOT / "gimbalctl" / "__init__.py"
+DISPLAY_STATUS_PATH = Path("/run/pan-tilt-gimbal-tft-display/status.json")
+DISPLAY_FRAME_PATH = Path("/run/pan-tilt-gimbal-tft-display/frame.png")
+DISPLAY_FRAME_MAX_AGE_SECONDS = 5.0
+DISPLAY_FRAME_MAX_BYTES = 512 * 1024
+DISPLAY_STATUS_MAX_BYTES = 256 * 1024
+DISPLAY_MIRROR_READ_ATTEMPTS = 3
+DISPLAY_MIRROR_RETRY_DELAY_SECONDS = 0.002
 TAILNET_DEPLOYMENT_HELPER_PATH = ROOT / "tools" / "gimbal_tailnet_panel_deploy.py"
 CAMERA_UNIT = "pan-tilt-gimbal-camera.service"
 CAMERA_UNIT_PATH = Path("/etc/systemd/system") / CAMERA_UNIT
@@ -203,7 +217,7 @@ def _camera_runtime_status() -> dict[str, object]:
 
 
 def _runtime_identity(component: str) -> dict[str, object]:
-    artifacts = [RELEASE_IDENTITY_PATH, PACKAGE_INIT_PATH]
+    artifacts = [RELEASE_IDENTITY_PATH, PACKAGE_INIT_PATH, IMU_STREAM_PATH]
     if component == "tailnet-panel":
         artifacts.append(TAILNET_DEPLOYMENT_HELPER_PATH)
     return runtime_release_identity(
@@ -216,10 +230,165 @@ def _runtime_identity(component: str) -> dict[str, object]:
             POSE_CONTROLS_PATH: POSE_CONTROLS,
             CONTROL_INTERLOCKS_PATH: CONTROL_INTERLOCKS,
             STOP_REQUESTS_PATH: STOP_REQUESTS,
-        API_CLIENT_PATH: API_CLIENT,
-        TELEMETRY_HISTORY_PATH: TELEMETRY_HISTORY,
+            API_CLIENT_PATH: API_CLIENT,
+            TELEMETRY_HISTORY_PATH: TELEMETRY_HISTORY,
+            DISPLAY_MIRROR_PATH: DISPLAY_MIRROR,
         },
     )
+
+
+class DisplayMirrorUnavailable(RuntimeError):
+    """The renderer preview cannot be served; ``reason`` tells the UI why."""
+
+    def __init__(self, reason: str, message: str = "螢幕影像尚未就緒或同步中") -> None:
+        super().__init__(message)
+        self.reason = reason
+
+
+def _read_regular_file(path: Path, maximum_bytes: int) -> bytes:
+    flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+    descriptor = os.open(path, flags)
+    try:
+        info = os.fstat(descriptor)
+        if not stat.S_ISREG(info.st_mode) or info.st_size < 1 or info.st_size > maximum_bytes:
+            raise ValueError("file is not a bounded regular file")
+        chunks = bytearray()
+        while len(chunks) <= maximum_bytes:
+            chunk = os.read(descriptor, min(65536, maximum_bytes + 1 - len(chunks)))
+            if not chunk:
+                break
+            chunks.extend(chunk)
+        if len(chunks) != info.st_size or len(chunks) > maximum_bytes:
+            raise ValueError("file changed while being read")
+        return bytes(chunks)
+    finally:
+        os.close(descriptor)
+
+
+def _display_mirror_fields(status: object) -> dict[str, object]:
+    display = status.get("display") if isinstance(status, dict) else None
+    mirror = display.get("mirror") if isinstance(display, dict) else None
+    runtime = status.get("runtime_release") if isinstance(status, dict) else None
+    if not isinstance(display, dict) or not isinstance(mirror, dict):
+        raise ValueError("TFT mirror metadata is unavailable")
+    sequence = mirror.get("sequence")
+    digest = mirror.get("sha256")
+    rendered_at = mirror.get("rendered_at")
+    heartbeat_at = mirror.get("heartbeat_at")
+    if (
+        display.get("state") != "rendered"
+        or (display.get("width"), display.get("height")) != (240, 320)
+        or type(sequence) is not int
+        or sequence < 1
+        or not isinstance(digest, str)
+        or re.fullmatch(r"[0-9a-f]{64}", digest) is None
+        or not isinstance(rendered_at, str)
+        or not isinstance(heartbeat_at, str)
+        or mirror.get("source") != "renderer-output"
+    ):
+        raise ValueError("TFT mirror metadata is unavailable")
+    for stamp in (rendered_at, heartbeat_at):
+        if datetime.fromisoformat(stamp).tzinfo is None:
+            raise ValueError("TFT mirror timestamp has no timezone")
+    release_id = runtime.get("release_id") if isinstance(runtime, dict) else None
+    return {
+        "sequence": sequence,
+        "sha256": digest,
+        "rendered_at": rendered_at,
+        "heartbeat_at": heartbeat_at,
+        "source": "renderer-output",
+        "release_id": release_id if isinstance(release_id, str) else "unknown",
+        "heartbeat_monotonic_ns": mirror.get("heartbeat_monotonic_ns"),
+    }
+
+
+def _display_mirror_is_fresh(heartbeat_monotonic_ns: object, *, now_monotonic_ns: int | None = None) -> bool:
+    if type(heartbeat_monotonic_ns) is not int or heartbeat_monotonic_ns < 0:
+        return False
+    current = time.monotonic_ns() if now_monotonic_ns is None else now_monotonic_ns
+    return 0 <= current - heartbeat_monotonic_ns <= int(DISPLAY_FRAME_MAX_AGE_SECONDS * 1_000_000_000)
+
+
+def load_display_mirror(
+    status_path: Path,
+    frame_path: Path,
+    *,
+    now_monotonic_ns: int | None = None,
+) -> tuple[bytes, dict[str, str]]:
+    """Read a matching, recent renderer-output preview without TFT device access.
+
+    The renderer replaces frame and status separately, so a frame is accepted
+    only when the digest, sequence and release identity agree before and after
+    the image read. Brief skew is retried; anything else maps to a stable reason.
+    """
+    reason = "not_ready"
+    for attempt in range(DISPLAY_MIRROR_READ_ATTEMPTS):
+        try:
+            initial = _display_mirror_fields(json.loads(_read_regular_file(status_path, DISPLAY_STATUS_MAX_BYTES)))
+            image = _read_regular_file(frame_path, DISPLAY_FRAME_MAX_BYTES)
+            if (
+                len(image) < 24
+                or not image.startswith(b"\x89PNG\r\n\x1a\n")
+                or image[12:16] != b"IHDR"
+                or struct.unpack(">II", image[16:24]) != (240, 320)
+                or hashlib.sha256(image).hexdigest() != initial["sha256"]
+            ):
+                reason = "syncing"
+            else:
+                confirmed = _display_mirror_fields(json.loads(_read_regular_file(status_path, DISPLAY_STATUS_MAX_BYTES)))
+                if any(confirmed[key] != initial[key] for key in ("sequence", "sha256", "source", "release_id")):
+                    reason = "syncing"
+                elif not _display_mirror_is_fresh(
+                    confirmed["heartbeat_monotonic_ns"], now_monotonic_ns=now_monotonic_ns
+                ):
+                    raise DisplayMirrorUnavailable("stale", "螢幕影像已過期，渲染程式可能已停止")
+                else:
+                    return image, {
+                        "sequence": str(confirmed["sequence"]),
+                        "rendered_at": str(confirmed["rendered_at"]),
+                        "heartbeat_at": str(confirmed["heartbeat_at"]),
+                        "sha256": str(confirmed["sha256"]),
+                        "source": str(confirmed["source"]),
+                        "release_id": str(confirmed["release_id"]),
+                    }
+        except (ValueError, TypeError, json.JSONDecodeError):
+            raise DisplayMirrorUnavailable("invalid") from None
+        except OSError:
+            raise DisplayMirrorUnavailable("not_ready") from None
+        if attempt + 1 < DISPLAY_MIRROR_READ_ATTEMPTS:
+            time.sleep(DISPLAY_MIRROR_RETRY_DELAY_SECONDS)
+    raise DisplayMirrorUnavailable(reason)
+
+
+def _if_none_match_matches(header: str, etag: str) -> bool:
+    """Apply RFC weak comparison semantics for GET's If-None-Match header."""
+    for value in header.split(","):
+        candidate = value.strip()
+        if candidate == "*":
+            return True
+        if candidate.startswith("W/"):
+            candidate = candidate[2:].strip()
+        if candidate == etag:
+            return True
+    return False
+
+
+def _merge_stream_query(configured_query: str, request_query: str) -> str:
+    """Preserve configured query bytes exactly; otherwise forward browser options unchanged."""
+    return configured_query or request_query
+
+
+def _safe_endpoint_label(value: str) -> str:
+    """Return an endpoint authority without userinfo, path, or query credentials."""
+    parts = urlsplit(value)
+    hostname = parts.hostname or ""
+    if ":" in hostname:
+        hostname = f"[{hostname}]"
+    try:
+        port = f":{parts.port}" if parts.port is not None else ""
+    except ValueError:
+        port = ""
+    return urlunsplit((parts.scheme, f"{hostname}{port}", "", "", ""))
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -295,6 +464,12 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/gimbal_telemetry_history.mjs":
             self._bytes(HTTPStatus.OK, "text/javascript; charset=utf-8", TELEMETRY_HISTORY)
             return
+        if path == "/gimbal_display_mirror.mjs":
+            self._bytes(HTTPStatus.OK, "text/javascript; charset=utf-8", DISPLAY_MIRROR)
+            return
+        if path == "/api/display/frame":
+            self._display_frame()
+            return
         if path == "/api/diagnostics/local-release":
             identity = getattr(self.server, "runtime_identity", None)
             if identity is None:
@@ -302,7 +477,7 @@ class Handler(BaseHTTPRequestHandler):
             self._json(HTTPStatus.OK, {"status": "ok", "release": identity})
             return
         if path == "/api/imu/stream":
-            self._proxy_event_stream(self.server.imu_url)  # type: ignore[attr-defined]
+            self._proxy_event_stream(self.server.imu_stream_url)  # type: ignore[attr-defined]
             return
         if path.startswith(("/api/fan/", "/api/nidec-fan/")):
             self._proxy("GET", self.server.fan_url)  # type: ignore[attr-defined]
@@ -319,6 +494,14 @@ class Handler(BaseHTTPRequestHandler):
         if not self._request_allowed(mutation=True):
             return
         path = urlsplit(self.path).path
+        if path.startswith("/api/display/"):
+            self.send_response(HTTPStatus.METHOD_NOT_ALLOWED)
+            self.send_header("Allow", "GET")
+            self.send_header("Connection", "close")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            self.close_connection = True
+            return
         if path.startswith(("/api/fan/", "/api/nidec-fan/")):
             self._proxy("POST", self.server.fan_url)  # type: ignore[attr-defined]
             return
@@ -409,7 +592,7 @@ class Handler(BaseHTTPRequestHandler):
                 return
             camera_enabled = payload["enabled"]
             camera_state = _camera_runtime_status()
-            if camera_state.get("available") is not True:
+            if camera_enabled and camera_state.get("available") is not True:
                 reason = str(camera_state.get("reason", "camera_unavailable"))
                 self._json(
                     HTTPStatus.SERVICE_UNAVAILABLE,
@@ -483,10 +666,11 @@ class Handler(BaseHTTPRequestHandler):
                 )
             self._json(HTTPStatus.BAD_GATEWAY, payload)
 
-    def _proxy_event_stream(self, base_url: str) -> None:
+    def _proxy_event_stream(self, stream_url: str) -> None:
         """Pipe SSE bytes immediately; buffering until EOF would freeze the UI."""
-        parts = urlsplit(self.path)
-        target = urlunsplit((urlsplit(base_url).scheme, urlsplit(base_url).netloc, "/stream", parts.query, ""))
+        endpoint = urlsplit(stream_url)
+        query = _merge_stream_query(endpoint.query, urlsplit(self.path).query)
+        target = urlunsplit((endpoint.scheme, endpoint.netloc, endpoint.path or "/stream", query, ""))
         request = Request(target, method="GET", headers={"Accept": "text/event-stream"})
         headers_sent = False
         try:
@@ -515,6 +699,35 @@ class Handler(BaseHTTPRequestHandler):
                 HTTPStatus.BAD_GATEWAY,
                 {"status": "error", "message": "IMU 即時串流暫時無法連線"},
             )
+
+    def _display_frame(self) -> None:
+        try:
+            image, metadata = load_display_mirror(
+                getattr(self.server, "display_status_path", DISPLAY_STATUS_PATH),
+                getattr(self.server, "display_frame_path", DISPLAY_FRAME_PATH),
+            )
+        except DisplayMirrorUnavailable as error:
+            self._json(
+                HTTPStatus.SERVICE_UNAVAILABLE,
+                {"status": "unavailable", "reason": error.reason, "message": str(error)},
+            )
+            return
+        etag = f'"{metadata["sha256"]}"'
+        not_modified = _if_none_match_matches(self.headers.get("If-None-Match", ""), etag)
+        self.send_response(HTTPStatus.NOT_MODIFIED if not_modified else HTTPStatus.OK)
+        if not not_modified:
+            self.send_header("Content-Type", "image/png")
+            self.send_header("Content-Length", str(len(image)))
+        self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
+        self.send_header("ETag", etag)
+        self.send_header("X-Display-Sequence", metadata["sequence"])
+        self.send_header("X-Display-Rendered-At", metadata["rendered_at"])
+        self.send_header("X-Display-Heartbeat-At", metadata["heartbeat_at"])
+        self.send_header("X-Display-Source", metadata["source"])
+        self.send_header("X-Display-Release-ID", metadata["release_id"])
+        self.end_headers()
+        if not not_modified:
+            self.wfile.write(image)
 
     def _camera_unavailable(self) -> None:
         body = """<!doctype html>
@@ -561,7 +774,11 @@ def main() -> int:
     parser.add_argument("--pi-url", default="http://100.99.30.38:8765")
     parser.add_argument("--fan-url", default="http://100.99.30.38:8766")
     parser.add_argument("--camera-url", default="http://100.99.30.38:8889")
-    parser.add_argument("--imu-url", default="http://127.0.0.1:8767")
+    parser.add_argument(
+        "--imu-url",
+        default="http://127.0.0.1:8767",
+        help="IMU observer origin or explicit SSE endpoint (defaults to the loopback observer on port 8767)",
+    )
     parser.add_argument("--component", choices=("local-panel", "tailnet-panel"), default=os.environ.get("GIMBAL_PANEL_COMPONENT", "local-panel"))
     parser.add_argument("--expected-origin", default=None)
     parser.add_argument("--expected-host", action="append", default=[])
@@ -570,13 +787,15 @@ def main() -> int:
     server.pi_url = args.pi_url.rstrip("/")  # type: ignore[attr-defined]
     server.fan_url = args.fan_url.rstrip("/")  # type: ignore[attr-defined]
     server.camera_url = args.camera_url.rstrip("/")  # type: ignore[attr-defined]
-    server.imu_url = args.imu_url.rstrip("/")  # type: ignore[attr-defined]
+    server.imu_stream_url = resolve_imu_stream_url(args.imu_url)  # type: ignore[attr-defined]
+    server.display_status_path = DISPLAY_STATUS_PATH  # type: ignore[attr-defined]
+    server.display_frame_path = DISPLAY_FRAME_PATH  # type: ignore[attr-defined]
     server.camera_contract_enabled = args.component == "tailnet-panel"  # type: ignore[attr-defined]
     server.expected_origin = args.expected_origin  # type: ignore[attr-defined]
     server.allowed_hosts = {value.lower() for value in args.expected_host}  # type: ignore[attr-defined]
     server.runtime_identity = _runtime_identity(args.component)  # type: ignore[attr-defined]
     print(
-        f"gimbal panel: http://{args.host}:{args.port} -> {server.pi_url}; fan {server.fan_url}; camera {server.camera_url}; imu {server.imu_url} "
+        f"gimbal panel: http://{args.host}:{args.port} -> {server.pi_url}; fan {server.fan_url}; camera {server.camera_url}; imu {_safe_endpoint_label(server.imu_stream_url)} "
         f"runtime={json.dumps(server.runtime_identity, sort_keys=True, separators=(',', ':'))}",
         flush=True,
     )

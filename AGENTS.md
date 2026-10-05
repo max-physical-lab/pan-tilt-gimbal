@@ -23,6 +23,7 @@ GPIO17 是馬達電源閘，GPIO26（實體 Pin 37）是 Pi 主機板風扇；GP
 - Python 版本與依賴一律使用 `uv`（Python 3.13）；不用裸 `python`／`python3`。
 - 任務完成不是「改好檔案」：完成實作和測試後，同一任務內發布受影響元件並做運行讀回，前提是有通過測試、範圍明確且支援的發布路徑。不要每存一次檔就部署。若發布入口拒絕該元件，補足安全、可回復的發布路徑；若仍有客觀阻礙，說明是「已測試但未部署」，不可稱作已完成。
 - [`deploy/release-gimbal.sh`](deploy/release-gimbal.sh) 是發布清單入口；目前只接受它明確列為支援的元件。先讀 [`docs/gimbal-release.md`](docs/gimbal-release.md)，不可拿舊 deploy helper 繞過拒絕條件。核心/CAN owner 交接與一般網頁更新是不同風險等級，需按該文件選正確流程。
+- TFT 顯示資料流、唯一 framebuffer writer、網頁輸出預覽與姿態可信度邊界，以 [`docs/display-pipeline.md`](docs/display-pipeline.md) 為交接正本；新顯示功能接在既有 renderer，不新增平行硬體讀取者。
 - 實驗原始資料是不可覆寫證據。`experiments/` 與 `cad/local-work/` 是忽略的本機資料，不一定存在於新 clone/worktree；先確認本機資料再判斷缺件，保留原檔，不混入合成或推測資料。
 - 除非使用者要求，不自行 commit、push、刪除或重排有意義的資料。變更專案名稱、GPIO/API 契約或狀態文案時，同步更新相關文件與測試。
 

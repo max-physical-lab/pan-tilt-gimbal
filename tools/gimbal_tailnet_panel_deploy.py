@@ -14,6 +14,7 @@ import re
 import shutil
 import socket
 import stat
+import struct
 import subprocess
 import sys
 import tarfile
@@ -40,6 +41,11 @@ MAX_ARTIFACT_BYTES = 2 * 1024 * 1024
 MAX_ARTIFACT_BUNDLE_BYTES = 4 * 1024 * 1024
 PANEL_READY_TIMEOUT_SECONDS = 15.0
 PANEL_READY_POLL_SECONDS = 0.2
+DISPLAY_STATUS_PATH = Path("/run/pan-tilt-gimbal-tft-display/status.json")
+DISPLAY_FRAME_PATH = Path("/run/pan-tilt-gimbal-tft-display/frame.png")
+DISPLAY_FRAME_MAX_BYTES = 512 * 1024
+DISPLAY_STATUS_MAX_BYTES = 256 * 1024
+DISPLAY_FRAME_MAX_AGE_NS = 5_000_000_000
 RUNTIME_PATHS = (
     "tools/gimbal_panel.py",
     "web/gimbal_panel.html",
@@ -49,6 +55,8 @@ RUNTIME_PATHS = (
     "web/gimbal_stop_requests.mjs",
     "web/gimbal_control_api_client.mjs",
     "web/gimbal_telemetry_history.mjs",
+    "web/gimbal_display_mirror.mjs",
+    "src/gimbalctl/panel_imu_stream.py",
     "src/gimbalctl/release_identity.py",
     "src/gimbalctl/__init__.py",
     "tools/gimbal_tailnet_panel_deploy.py",
@@ -181,13 +189,24 @@ def _apply_local(rid: str, commit: str, hashes: dict[str, str]) -> dict[str, Any
         if result.returncode:
             raise DeployError("could not create commit-pinned panel bundle")
         remote_archive = f"/tmp/pan-tilt-gimbal-panel-{rid}-{os.getpid()}.tar"
-        copied = _run(["scp", "-q", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", str(archive), f"{TARGET}:{remote_archive}"])
-        if copied.returncode:
-            raise DeployError("could not transfer the panel release bundle to Lyra")
         try:
+            copied = _run(
+                ["scp", "-q", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", str(archive), f"{TARGET}:{remote_archive}"],
+                timeout=60,
+            )
+            if copied.returncode:
+                raise DeployError("could not transfer the panel release bundle to Lyra")
             return _ssh_remote("apply", rid, commit, hashes, remote_archive)
         finally:
-            _run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", TARGET, "rm", "-f", "--", remote_archive])
+            try:
+                _run(
+                    ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", TARGET, "rm", "-f", "--", remote_archive],
+                    timeout=20,
+                )
+            except DeployError:
+                # Preserve the primary transfer/deploy outcome. The destination
+                # is a unique, exact /tmp filename and is harmless to retry.
+                pass
 
 
 def _output_json(value: dict[str, Any]) -> None:
@@ -418,6 +437,109 @@ def _active_panel_identity() -> dict[str, Any] | None:
     return identity if isinstance(identity, dict) else None
 
 
+def _read_bounded_regular_file(path: Path, maximum_bytes: int) -> bytes:
+    flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+    descriptor = os.open(path, flags)
+    try:
+        info = os.fstat(descriptor)
+        if not stat.S_ISREG(info.st_mode) or info.st_size < 1 or info.st_size > maximum_bytes:
+            raise ValueError("file is not a bounded regular file")
+        content = bytearray()
+        while len(content) <= maximum_bytes:
+            chunk = os.read(descriptor, min(65536, maximum_bytes + 1 - len(content)))
+            if not chunk:
+                break
+            content.extend(chunk)
+        if len(content) != info.st_size or len(content) > maximum_bytes:
+            raise ValueError("file changed while being read")
+        return bytes(content)
+    finally:
+        os.close(descriptor)
+
+
+def _tft_renderer_preview_ready(*, attempts: int = 3) -> bool:
+    """Require a fresh, internally consistent renderer frame before panel release."""
+    for _attempt in range(attempts):
+        try:
+            initial = json.loads(_read_bounded_regular_file(DISPLAY_STATUS_PATH, DISPLAY_STATUS_MAX_BYTES))
+            display = initial.get("display") if isinstance(initial, dict) else None
+            mirror = display.get("mirror") if isinstance(display, dict) else None
+            runtime = initial.get("runtime_release") if isinstance(initial, dict) else None
+            sequence = mirror.get("sequence") if isinstance(mirror, dict) else None
+            digest = mirror.get("sha256") if isinstance(mirror, dict) else None
+            heartbeat = mirror.get("heartbeat_monotonic_ns") if isinstance(mirror, dict) else None
+            if (
+                not isinstance(display, dict)
+                or display.get("state") != "rendered"
+                or (display.get("width"), display.get("height")) != (240, 320)
+                or not isinstance(mirror, dict)
+                or mirror.get("source") != "renderer-output"
+                or type(sequence) is not int
+                or sequence < 1
+                or not isinstance(digest, str)
+                or re.fullmatch(r"[0-9a-f]{64}", digest) is None
+                or type(heartbeat) is not int
+                or not isinstance(runtime, dict)
+                or not isinstance(runtime.get("release_id"), str)
+            ):
+                return False
+            age = time.monotonic_ns() - heartbeat
+            if not 0 <= age <= DISPLAY_FRAME_MAX_AGE_NS:
+                return False
+            image = _read_bounded_regular_file(DISPLAY_FRAME_PATH, DISPLAY_FRAME_MAX_BYTES)
+            if (
+                len(image) < 24
+                or not image.startswith(b"\x89PNG\r\n\x1a\n")
+                or image[12:16] != b"IHDR"
+                or struct.unpack(">II", image[16:24]) != (240, 320)
+                or hashlib.sha256(image).hexdigest() != digest
+            ):
+                continue
+            confirmed = json.loads(_read_bounded_regular_file(DISPLAY_STATUS_PATH, DISPLAY_STATUS_MAX_BYTES))
+            confirmed_display = confirmed.get("display") if isinstance(confirmed, dict) else None
+            confirmed_mirror = confirmed_display.get("mirror") if isinstance(confirmed_display, dict) else None
+            confirmed_runtime = confirmed.get("runtime_release") if isinstance(confirmed, dict) else None
+            if (
+                isinstance(confirmed_display, dict)
+                and confirmed_display.get("state") == "rendered"
+                and (confirmed_display.get("width"), confirmed_display.get("height")) == (240, 320)
+                and isinstance(confirmed_mirror, dict)
+                and confirmed_mirror.get("source") == "renderer-output"
+                and confirmed_mirror.get("sequence") == sequence
+                and confirmed_mirror.get("sha256") == digest
+                and isinstance(confirmed_runtime, dict)
+                and isinstance(confirmed_runtime.get("release_id"), str)
+                and confirmed_runtime.get("release_id") == runtime.get("release_id")
+                and type(confirmed_mirror.get("heartbeat_monotonic_ns")) is int
+                and 0 <= time.monotonic_ns() - confirmed_mirror["heartbeat_monotonic_ns"] <= DISPLAY_FRAME_MAX_AGE_NS
+            ):
+                return True
+        except (OSError, ValueError, TypeError, KeyError, json.JSONDecodeError):
+            return False
+    return False
+
+
+def _display_preview_endpoint_healthy() -> bool:
+    request = Request("http://127.0.0.1:8787/api/display/frame", headers={"Host": "127.0.0.1:8787"})
+    try:
+        with urlopen(request, timeout=3) as response:
+            image = response.read(DISPLAY_FRAME_MAX_BYTES + 1)
+            etag = f'"{hashlib.sha256(image).hexdigest()}"'
+            return (
+                response.status == 200
+                and response.headers.get_content_type() == "image/png"
+                and response.headers.get("X-Display-Source") == "renderer-output"
+                and response.headers.get("ETag") == etag
+                and len(image) <= DISPLAY_FRAME_MAX_BYTES
+                and len(image) >= 24
+                and image.startswith(b"\x89PNG\r\n\x1a\n")
+                and image[12:16] == b"IHDR"
+                and struct.unpack(">II", image[16:24]) == (240, 320)
+            )
+    except (OSError, URLError, TimeoutError, ValueError):
+        return False
+
+
 def _base_preflight() -> tuple[dict[str, bool], dict[str, Any]]:
     try:
         model = Path("/proc/device-tree/model").read_bytes().decode("utf-8", "replace").replace("\0", "").strip()
@@ -495,6 +617,7 @@ def _base_preflight() -> tuple[dict[str, bool], dict[str, Any]]:
         "tailnet_https_ready": cert_ready,
         "motor_api_healthy": motor_healthy,
         "fan_api_healthy": fan_healthy,
+        "tft_renderer_preview_ready": _tft_renderer_preview_ready(),
         "panel_port_available_or_managed": port_ok,
         "serve_config_empty_or_managed": serve_ok,
         "managed_unit_or_absent": unit_managed,
@@ -736,6 +859,7 @@ def _runtime_checks(rid: str, hashes: dict[str, str]) -> dict[str, bool]:
         "process_release_matches": identity.get("component") == "tailnet-panel" and identity.get("release_id") == rid,
         "loaded_artifact_hashes_match": all(artifacts.get(path) == digest for path, digest in expected_paths.items()),
         "page_served": _page_health(),
+        "display_preview_endpoint_healthy": _display_preview_endpoint_healthy(),
         "motor_api_proxy_healthy": api_status.get("status") == "ok",
         "fan_api_proxy_healthy": fan_status.get("status") == "ok",
         "tailscale_https_route_ready": serve_ok,

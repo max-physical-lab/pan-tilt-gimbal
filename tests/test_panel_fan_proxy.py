@@ -252,6 +252,8 @@ def test_tailnet_runtime_identity_covers_the_exact_deployed_source_set() -> None
         Path(__file__).parents[1] / "web" / "gimbal_stop_requests.mjs",
         Path(__file__).parents[1] / "web" / "gimbal_control_api_client.mjs",
         Path(__file__).parents[1] / "web" / "gimbal_telemetry_history.mjs",
+        Path(__file__).parents[1] / "web" / "gimbal_display_mirror.mjs",
+        Path(__file__).parents[1] / "src" / "gimbalctl" / "panel_imu_stream.py",
     }
     assert set(identity["artifacts"]) == {str(path.resolve()) for path in expected_paths}
 
@@ -270,6 +272,8 @@ def test_tailnet_service_starts_from_current_symlink_and_reports_verified_releas
         "web/gimbal_stop_requests.mjs",
         "web/gimbal_control_api_client.mjs",
         "web/gimbal_telemetry_history.mjs",
+        "web/gimbal_display_mirror.mjs",
+        "src/gimbalctl/panel_imu_stream.py",
         "src/gimbalctl/release_identity.py",
         "src/gimbalctl/__init__.py",
         "tools/gimbal_tailnet_panel_deploy.py",

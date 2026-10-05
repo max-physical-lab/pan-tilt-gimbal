@@ -190,3 +190,14 @@ summary::marker { color: #62d8ba; }
   .pose-fields { grid-template-columns: 1fr 1fr; }
   .pose-actions button { flex: 1 1 42%; }
 }
+.screen-mirror-panel { margin: 12px 0; }
+.screen-mirror-layout { display: grid; grid-template-columns: minmax(140px, 280px) minmax(0, 1fr); align-items: center; gap: 18px; }
+.screen-mirror-frame { position: relative; width: 100%; aspect-ratio: 3 / 4; overflow: hidden; border: 1px solid #303b55; border-radius: 10px; background: #080b12; }
+.screen-mirror-frame img { display: block; width: 100%; height: 100%; object-fit: contain; image-rendering: pixelated; }
+.screen-mirror-frame img[hidden], .screen-mirror-empty[hidden] { display: none; }
+.screen-mirror-empty { position: absolute; inset: 0; display: grid; place-items: center; padding: 14px; box-sizing: border-box; color: #9eabc6; text-align: center; }
+.screen-mirror-caption { color: #9eabc6; line-height: 1.5; }
+.screen-mirror-caption p { margin: 8px 0; }
+#tft-mirror-state[data-state="live"] { color: #7fe0c1; }
+#tft-mirror-state[data-state="stale"], #tft-mirror-state[data-state="error"] { color: #ffd38a; }
+@media (max-width: 560px) { .screen-mirror-layout { grid-template-columns: minmax(0, 1fr); } .screen-mirror-frame { width: min(100%, 240px); margin: auto; } }
