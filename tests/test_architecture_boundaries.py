@@ -395,3 +395,40 @@ def test_function_parameter_and_simple_local_shadow_module_constructor_aliases()
     assert [(site.scope[-1], site.line) for site in sites["gimbalctl.gimbal_can.SlcanBus"]] == [
         ("real_constructor", 8)
     ]
+
+
+def test_api_state_init_only_references_defined_private_members() -> None:
+    """A callback wired in __init__ must exist, or the service fails at startup."""
+
+    tree = ast.parse((ROOT / "tools" / "gimbal_control_api.py").read_text(encoding="utf-8"))
+    api_state = next(
+        node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "ApiState"
+    )
+    defined = {
+        node.name for node in api_state.body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+    }
+    for node in ast.walk(api_state):
+        targets = node.targets if isinstance(node, ast.Assign) else [getattr(node, "target", None)]
+        for target in targets:
+            if (
+                isinstance(target, ast.Attribute)
+                and isinstance(target.value, ast.Name)
+                and target.value.id == "self"
+            ):
+                defined.add(target.attr)
+    init = next(
+        node for node in api_state.body if isinstance(node, ast.FunctionDef) and node.name == "__init__"
+    )
+    missing = sorted(
+        {
+            node.attr
+            for node in ast.walk(init)
+            if isinstance(node, ast.Attribute)
+            and isinstance(node.ctx, ast.Load)
+            and isinstance(node.value, ast.Name)
+            and node.value.id == "self"
+            and node.attr.startswith("_")
+            and node.attr not in defined
+        }
+    )
+    assert missing == []

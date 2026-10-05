@@ -379,7 +379,9 @@ def test_control_runtime_artifact_closure_covers_api_imports_and_runtime_identit
     assert required_imports <= release_artifacts
     assert "src/gimbalctl/motion_speed_ladder_runtime.py" not in release_artifacts
     assert "src/gimbalctl/motion_speed_ladder_archive.py" in release_artifacts
-    assert "src/gimbalctl/f5_speed_scale.py" in release_artifacts
+    assert "src/gimbalctl/motion_duration_study_runtime.py" not in release_artifacts
+    assert "src/gimbalctl/f5_speed_scale.py" not in release_artifacts
+    assert "src/gimbalctl/motion_duration_study_archive.py" in release_artifacts
 
     coordinator = "src/gimbalctl/phase1_study_coordinator.py"
     coordinator_imports = _local_control_api_import_closure(coordinator)
@@ -522,6 +524,22 @@ def test_control_runtime_preflight_checks_legacy_speed_ladder_only_during_transi
 
     assert "motion_speed_ladder_idle" in release.CONTROL_RUNTIME_PREFLIGHT_CHECKS
     assert "motion_speed_ladder_idle" not in release.CONTROL_RUNTIME_RUNTIME_CHECKS
+
+    # The legacy duration-study guard accepts a retired runtime that omits the
+    # field, but any running or malformed legacy report blocks the upgrade.
+    gimbal = payload["gimbal"]
+    gimbal.pop("motion_speed_ladder", None)
+    assert remote_helpers["api_safety_checks"](payload)["motion_duration_study_idle"] is True
+    for state in ("preflight", "running", "cancelling", "finalizing"):
+        gimbal["motion_duration_study"] = {"state": state}
+        assert remote_helpers["api_safety_checks"](payload)["motion_duration_study_idle"] is False
+    for state in ("idle", "complete", "completed", "cancelled", "failed"):
+        gimbal["motion_duration_study"] = {"state": state}
+        assert remote_helpers["api_safety_checks"](payload)["motion_duration_study_idle"] is True
+    gimbal["motion_duration_study"] = None
+    assert remote_helpers["api_safety_checks"](payload)["motion_duration_study_idle"] is False
+    assert "motion_duration_study_idle" in release.CONTROL_RUNTIME_PREFLIGHT_CHECKS
+    assert "motion_duration_study_idle" not in release.CONTROL_RUNTIME_RUNTIME_CHECKS
 
 
 def _known_failed_apply_manifest(root: Path, git: FakeGit) -> dict:

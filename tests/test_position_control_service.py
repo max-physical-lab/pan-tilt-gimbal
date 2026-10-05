@@ -80,7 +80,6 @@ def make_service(*, power_on: bool = True, enabled: dict[int, bool | None] | Non
             power_off_in_progress=lambda: state["power_off"],
             can_enabled_snapshot=lambda: dict(state["enabled"]),
             experiment_owner=lambda: state["experiment"],
-            assert_experiment_owner=lambda session_id: None,
             speed_lease_registry=lease_registry,
             record_event=record_event,
             request_status_refresh=lambda: events.append("refresh"),

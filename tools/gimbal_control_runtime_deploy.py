@@ -60,8 +60,7 @@ ARTIFACT_PATHS = (
     "src/gimbalctl/pointing_geometry.py",
     "src/gimbalctl/trajectory_polynomial.py",
     "src/gimbalctl/motion_speed_ladder_archive.py",
-    "src/gimbalctl/f5_speed_scale.py",
-    "src/gimbalctl/motion_duration_study_runtime.py",
+    "src/gimbalctl/motion_duration_study_archive.py",
     "src/gimbalctl/mutation_idempotency.py",
     "src/gimbalctl/release_identity.py",
     "src/gimbalctl/phase1_study_archive.py",
@@ -175,7 +174,7 @@ PREFLIGHT_CHECKS = (
 )
 RUNTIME_CHECKS = (
     "api_service_active", "current_release_matches", "process_release_matches",
-    "loaded_artifact_hashes_match", "api_status_ready", "motion_duration_study_idle", "tilt_ratio_is_four_to_one",
+    "loaded_artifact_hashes_match", "api_status_ready", "tilt_ratio_is_four_to_one",
     "planned_position_mode_is_100hz", "motor_power_gpio17_unchanged", "gpio17_pin_readback_low",
     "panel_service_restored", "imu_observer_unchanged", "imu_observer_ready", "other_services_unchanged",
     "phase1_archive_write_access_is_active", "can_device_has_no_foreign_owner",
@@ -862,7 +861,6 @@ def check_release_runtime(rid, commit, hashes, *, baseline=None):
     age = g.get("status_age_seconds")
     fresh = isinstance(age, (int, float)) and not isinstance(age, bool) and 0 <= age < 3.0
     experiment = g.get("experiment") if isinstance(g.get("experiment"), dict) else {}
-    duration_study = g.get("motion_duration_study") if isinstance(g.get("motion_duration_study"), dict) else {}
     power = g.get("motor_power") if isinstance(g.get("motor_power"), dict) else {}
     services = service_snapshot()
     listener_result = run(["ss", "-lntp"], required=False)
@@ -877,7 +875,6 @@ def check_release_runtime(rid, commit, hashes, *, baseline=None):
             unit,
             DROPIN.read_bytes() if DROPIN.is_file() and not DROPIN.is_symlink() else None,
         ),
-        "motion_duration_study_idle": duration_study.get("state") in {"idle", "complete", "completed", "cancelled", "failed"},
         "tilt_ratio_is_four_to_one": tilt.get("platform_scale_configured") is True and tilt.get("gear_reduction_ratio_motor_rev_per_platform_rev") == 4.0,
         "planned_position_mode_is_100hz": motion.get("requested_update_rate_hz") == 100 and set(axes) == {"1", "2"} and axes.get("2", {}).get("gear_reduction_ratio_motor_rev_per_platform_rev") == 4.0,
         "motor_power_gpio17_unchanged": power.get("physical_level") == 0 and power.get("enabled") is False,

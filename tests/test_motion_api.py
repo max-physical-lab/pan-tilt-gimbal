@@ -641,14 +641,10 @@ def test_stationary_capture_reservation_blocks_all_motion_experiment_starts() ->
             "status": "error",
             "message": "stationary Encoder capture owns CAN polling",
         },
-        motion_duration_study_runtime=Runtime(),
         experiment_runtime=Runtime(),
     )
     server, thread, base_url = _serve_api(state)
     starts = (
-        ("/api/experiment/motion-duration-study", {
-            "action": "start", "waypoints": [{"pan_degrees": 1, "tilt_degrees": 2}],
-        }),
         ("/api/experiment/sine-matrix", {"action": "start", "seed": 1}),
     )
     try:
@@ -723,7 +719,6 @@ def test_api_close_cancels_capture_before_dropping_owner_and_retains_owner_if_wo
     api.auto_return_encoder_capture = SimpleNamespace(
         status=lambda: SimpleNamespace(as_dict=lambda: {"state": "idle", "evidence": None})
     )
-    api.motion_duration_study_runtime = SimpleNamespace(close=lambda **_kwargs: None)
     api.experiment_runtime = SimpleNamespace(close=lambda **_kwargs: None)
     api.motion_runtime = SimpleNamespace(has_active_motion=lambda *_args: False)
     api._record_event = lambda name, **kwargs: calls.append((name, kwargs))
@@ -1208,50 +1203,6 @@ def test_motor_power_observation_time_starts_after_gpio_read(
     assert api._motion_motor_power_state(now=10.2) == (True, None)
 
 
-def test_duration_study_preserves_f5_speed_scale_compensation() -> None:
-    api = bare_api()
-    api._experiment_session_id = "session"
-    api._experiment_motion_mode = "motion_duration_study"
-    calls: list[tuple[int, float, float]] = []
-
-    class _MotionRuntime:
-        @staticmethod
-        def snapshot() -> dict[str, object]:
-            return {
-                "axes": {
-                    "1": {"motor_subdivision": 16},
-                    "2": {"motor_subdivision": 16},
-                },
-            }
-
-        @staticmethod
-        def set_velocity_cap(
-            node_id: int,
-            velocity_cap_dps: float,
-            *,
-            f5_speed_command_scale: float,
-        ) -> dict[str, object]:
-            calls.append((node_id, velocity_cap_dps, f5_speed_command_scale))
-            return {"node_id": node_id, "f5_speed_command_scale": f5_speed_command_scale}
-
-    api.motion_runtime = _MotionRuntime()
-
-    result = api._motion_duration_study_set_velocity_caps("session", {1: 15.0, 2: 15.0})
-
-    assert calls == [(1, 15.0, 1.0), (2, 15.0, 0.9)]
-    assert result["axes"]["2"]["f5_speed_command_scale"] == 0.9
-
-    calls.clear()
-    result = api._motion_duration_study_set_velocity_caps(
-        "session",
-        {1: 30.0, 2: 15.0},
-        command_scale_by_axis={1: 0.966667},
-    )
-
-    assert calls == [(1, 30.0, 0.966667), (2, 15.0, 0.9)]
-    assert result["axes"]["1"]["f5_speed_command_scale"] == 0.966667
-
-
 def test_api_starts_path_under_one_owner_and_clears_both_speed_leases() -> None:
     api = bare_api()
     for node_id in (1, 2):
@@ -1277,70 +1228,6 @@ def test_api_refuses_new_waypoint_path_while_another_experiment_owns_can() -> No
     result = api.set_planned_waypoints([{1: 10.0, 2: 20.0}])
     assert result == {"status": "blocked", "reason": "a CAN experiment owns the control channel"}
     assert not api.motion_runtime.has_active_motion()
-
-
-def test_api_allows_requested_path_duration_only_for_active_research_owner() -> None:
-    api = bare_api()
-    for node_id in (1, 2):
-        api.motion_runtime.capture_reference(
-            node_id,
-            coordinate_counts=0,
-            speed_rpm=0,
-            minimum_angle_deg=-60,
-            maximum_angle_deg=60,
-            now=0.0,
-        )
-    api._experiment_session_id = "session-1"
-    api._experiment_motion_mode = "motion_duration_study"
-
-    result = api.set_planned_waypoints(
-        [{1: 10.0, 2: 10.0}],
-        experiment_session_id="session-1",
-        requested_duration_seconds=1.0,
-    )
-
-    assert result["status"] == "accepted"
-    assert result["path"]["duration_seconds"] == pytest.approx(1.0)
-
-
-def test_experiment_owner_cannot_replace_an_active_research_path_with_latest_target() -> None:
-    api = bare_api()
-    for node_id in (1, 2):
-        api.motion_runtime.capture_reference(
-            node_id,
-            coordinate_counts=0,
-            speed_rpm=0,
-            minimum_angle_deg=-60,
-            maximum_angle_deg=60,
-            now=0.0,
-        )
-    api._experiment_session_id = "session-1"
-    api._experiment_motion_mode = "motion_duration_study"
-    accepted = api.set_planned_waypoints(
-        [{1: 20.0, 2: 10.0}], experiment_session_id="session-1"
-    )
-    assert accepted["status"] == "accepted"
-    active_path = api.motion_runtime.snapshot()["coordinated_path"]
-
-    with pytest.raises(ValueError, match="disabled for experiment-owned motion"):
-        api.set_planned_waypoints(
-            [{1: -10.0, 2: -5.0}], experiment_session_id="session-1"
-        )
-
-    assert api.motion_runtime.snapshot()["coordinated_path"] == active_path
-    assert active_path["waypoints"] == [{1: 20.0, 2: 10.0}]
-
-
-def test_api_rejects_requested_path_duration_without_active_research_owner() -> None:
-    api = bare_api()
-    result = api.set_planned_waypoints(
-        [{1: 10.0, 2: 10.0}],
-        requested_duration_seconds=1.0,
-    )
-    assert result == {
-        "status": "blocked",
-        "reason": "requested duration is only available to the active research session",
-    }
 
 
 def test_api_selects_update_rate_without_changing_f6_speed_path() -> None:
@@ -2244,144 +2131,6 @@ def test_operator_t_ref_adapter_explicitly_rejects_retiming_an_active_target() -
     assert api.motion_runtime.snapshot()["requested_update_rate_hz"] == 500
 
 
-@pytest.mark.parametrize(
-    ("path_state", "axis_states", "expected_stops", "expected_status"),
-    (
-        (
-            "complete",
-            {"1": {"state": "settled", "reference_captured": True},
-             "2": {"state": "moving", "reference_captured": True}},
-            [2],
-            None,
-        ),
-        (
-            "running",
-            {"1": {"state": "moving", "reference_captured": True},
-             "2": {"state": "moving", "reference_captured": True}},
-            [1],
-            None,
-        ),
-        (
-            "awaiting_encoder_settle",
-            {
-                "1": {
-                    "state": "settling",
-                    "reference_captured": True,
-                    "tracking_error_degrees": 8.0,
-                    "tracking_speed_degrees_per_second": 30.0,
-                },
-                "2": {"state": "settling", "reference_captured": True},
-            },
-            [1, 2],
-            None,
-        ),
-        (
-            "awaiting_encoder_settle",
-            {"1": {"state": "settled", "reference_captured": True},
-             "2": {"state": "ready", "reference_captured": True}},
-            [],
-            "already_at_endpoint_awaiting_encoder_settle",
-        ),
-    ),
-)
-def test_duration_study_stop_uses_live_path_state_not_stale_path_summary(
-    path_state: str,
-    axis_states: dict[str, dict[str, object]],
-    expected_stops: list[int],
-    expected_status: str | None,
-) -> None:
-    api = bare_api()
-    api._experiment_session_id = "session"
-    api._experiment_motion_mode = "motion_duration_study"
-    api.motion_runtime = SimpleNamespace(
-        snapshot=lambda: {
-            "coordinated_path": {"state": path_state},
-            "axes": axis_states,
-        },
-        has_active_motion=lambda node_id: (
-            axis_states[str(node_id)]["state"] in {"moving", "stopping", "settling"}
-        ),
-    )
-    calls: list[int] = []
-    api.stop_planned_position = lambda node_id: calls.append(node_id) or {"node_id": node_id}
-
-    result = api._motion_duration_study_stop_motion("session")
-
-    assert calls == expected_stops
-    if expected_status is not None:
-        assert result["status"] == expected_status
-
-
-
-def test_motion_duration_study_preflight_does_not_depend_on_imu() -> None:
-    api = bare_api()
-    api._experiment_session_id = "duration-session"
-    api._experiment_motion_mode = "motion_duration_study"
-    api.system_health_snapshot = lambda: {
-        "age_seconds": 1.0,
-        "undervoltage_now": False,
-        "throttled_now": False,
-        "temperature_c": 45.0,
-    }
-    api.experiment_runtime = SimpleNamespace(snapshot=lambda: {"state": "idle"})
-    api.motor_status = lambda **kwargs: {
-        "axes": [
-            {"node_id": axis, "online": True, "can_enabled": False, "collision": False, "speed_rpm": 0}
-            for axis in (1, 2)
-        ]
-    }
-
-    result = api._motion_duration_study_preflight()
-    assert result["ready"] is True
-    assert result["imu_used_for_acceptance"] is False
-
-    for age, temperature in ((float("nan"), 45.0), (True, 45.0), (1.0, float("nan")), (1.0, True)):
-        api.system_health_snapshot = lambda age=age, temperature=temperature: {
-            "age_seconds": age,
-            "undervoltage_now": False,
-            "throttled_now": False,
-            "temperature_c": temperature,
-        }
-        result = api._motion_duration_study_preflight()
-        assert result["ready"] is False
-        assert result["reason"] == "system_health_interlock_not_clear"
-
-
-def test_motion_duration_study_http_start_translates_axis_waypoints() -> None:
-    calls = []
-
-    class FakeRuntime:
-        def start(self, route):
-            calls.append(route)
-            return {"state": "preflight", "session_id": "session-id"}
-
-    state = SimpleNamespace(
-        _motor_command_gate=threading.RLock(),
-        stationary_capture_experiment_conflict=lambda: None,
-        motion_duration_study_runtime=FakeRuntime(),
-    )
-    server, thread, base_url = _serve_api(state)
-    try:
-        request = Request(
-            f"{base_url}/api/experiment/motion-duration-study",
-            data=json.dumps({
-                "action": "start",
-                "waypoints": [{"pan_degrees": -20, "tilt_degrees": 30}],
-            }).encode(),
-            headers=_mutation_headers(),
-            method="POST",
-        )
-        with urlopen(request, timeout=2) as response:
-            payload = json.load(response)
-            assert response.status == 202
-        assert payload["experiment"]["state"] == "preflight"
-        assert calls == [[{1: -20, 2: 30}]]
-    finally:
-        server.shutdown()
-        thread.join(timeout=2)
-        server.server_close()
-
-
 def test_stationary_encoder_capture_http_lifecycle_and_mutation_replay() -> None:
     calls = []
 
@@ -2562,7 +2311,6 @@ def test_status_snapshot_exposes_owner_epoch_and_clock(monkeypatch) -> None:
     api.system_health_snapshot = lambda: {}
     api.observability_snapshot = lambda: {}
     api.experiment_runtime = SimpleNamespace(snapshot=lambda: {})
-    api.motion_duration_study_runtime = SimpleNamespace(snapshot=lambda: {})
     expected_motion_snapshot = PlannedMotionRuntime().snapshot()
     api.motion_runtime = SimpleNamespace(
         has_active_motion=lambda: False,
@@ -3195,7 +2943,8 @@ def test_motor_subdivision_diagnostic_route_returns_axis_readback() -> None:
         thread.join(timeout=2)
 
 
-def test_retired_speed_ladder_routes_cannot_start_or_cancel_motion() -> None:
+@pytest.mark.parametrize("study", ("motion-speed-ladder", "motion-duration-study"))
+def test_retired_study_routes_return_gone_and_cannot_start_or_cancel_motion(study: str) -> None:
     calls: list[object] = []
     state = SimpleNamespace(
         _motor_command_gate=threading.RLock(),
@@ -3203,26 +2952,65 @@ def test_retired_speed_ladder_routes_cannot_start_or_cancel_motion() -> None:
     )
     server, thread, base_url = _serve_api(state)
     try:
-        for action in ("start", "cancel"):
-            request = Request(
-                f"{base_url}/api/experiment/motion-speed-ladder",
-                data=json.dumps({"action": action, "seed": 7}).encode(),
-                headers=_mutation_headers(),
-                method="POST",
-            )
-            with pytest.raises(HTTPError) as error:
-                urlopen(request, timeout=2)
-            assert error.value.code == HTTPStatus.NOT_FOUND
-            assert json.loads(error.value.read())["message"] == "not found"
-
-        for route in (
-            "/api/experiment/motion-speed-ladder",
-            "/api/experiment/motion-speed-ladder/status",
-        ):
+        for route in (f"/api/experiment/{study}", f"/api/experiment/{study}/status"):
+            for action in ("start", "cancel"):
+                for headers in (_mutation_headers(), {"Content-Type": "application/json"}):
+                    request = Request(
+                        f"{base_url}{route}",
+                        data=json.dumps({"action": action, "seed": 7}).encode(),
+                        headers=headers,
+                        method="POST",
+                    )
+                    with pytest.raises(HTTPError) as error:
+                        urlopen(request, timeout=2)
+                    assert error.value.code == HTTPStatus.GONE
+                    body = json.loads(error.value.read())
+                    assert body["error"] == "study_retired"
+                    assert body["replacement"] == "/api/experiment/phase1-rate-study"
             with pytest.raises(HTTPError) as error:
                 urlopen(f"{base_url}{route}", timeout=2)
-            assert error.value.code == HTTPStatus.NOT_FOUND
+            assert error.value.code == HTTPStatus.GONE
+            assert json.loads(error.value.read())["error"] == "study_retired"
         assert calls == []
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+
+def test_duration_study_manifest_and_artifact_routes_remain_read_only(tmp_path: Path) -> None:
+    from gimbalctl.motion_duration_study_archive import MotionDurationStudyArchiveReader
+
+    session_id = "0b8cf2f1-6b0e-4a0c-9d2f-3f6c9d6a1e11"
+    session = tmp_path / f"motion-duration-20261005T000000Z-{session_id}"
+    session.mkdir()
+    (session / "summary.json").write_text('{"historical": true}\n', encoding="utf-8")
+    manifest = {
+        "schema": "pan-tilt-gimbal.motion-duration-study.manifest.v1",
+        "session_id": session_id,
+        "artifacts": {"summary.json": {"sha256": "x"}},
+    }
+    (session / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    state = SimpleNamespace(motion_duration_study_archive=MotionDurationStudyArchiveReader(tmp_path))
+    server, thread, base_url = _serve_api(state)
+    try:
+        with urlopen(
+            f"{base_url}/api/experiment/motion-duration-study/manifest?session_id={session_id}",
+            timeout=2,
+        ) as response:
+            assert json.load(response)["manifest"] == manifest
+        with urlopen(
+            f"{base_url}/api/experiment/motion-duration-study/artifact?session_id={session_id}&path=summary.json",
+            timeout=2,
+        ) as response:
+            assert response.read() == b'{"historical": true}\n'
+        with pytest.raises(HTTPError) as error:
+            urlopen(
+                f"{base_url}/api/experiment/motion-duration-study/artifact?session_id={session_id}&path=other.json",
+                timeout=2,
+            )
+        assert error.value.code == HTTPStatus.NOT_FOUND
+        assert not hasattr(state, "motion_duration_study_runtime")
     finally:
         server.shutdown()
         server.server_close()

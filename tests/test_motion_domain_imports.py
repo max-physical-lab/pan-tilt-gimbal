@@ -17,7 +17,6 @@ from gimbalctl.motion_types import (
 ROOT = Path(__file__).parents[1]
 MIGRATED_CALLERS = (
     "src/gimbalctl/motion_runtime.py",
-    "src/gimbalctl/motion_duration_study_runtime.py",
     "src/gimbalctl/coordinated_retarget.py",
     "src/gimbalctl/axis_position_state.py",
     "src/gimbalctl/coordinated_path_planning.py",

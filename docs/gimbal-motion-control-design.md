@@ -126,7 +126,7 @@ IMU 本身不會讓雲台變順。目前 LSM6DS3 固定在 Pan 平台，會跟�
 
 ## Phase 1 姿態研究
 
-- runner 使用 `POST /api/experiment/motion-duration-study` 與 status、manifest、artifact 端點。先固定路徑比較 100／200／500 Hz，再固定通過的刷新率逐步縮短路徑時間；不提供面板 UI，也不評估聲音、IMU 或震動。流程見 [`gimbal-motion-phase1-study.md`](gimbal-motion-phase1-study.md)。
+- 舊 duration-policy runner（`/api/experiment/motion-duration-study`，先固定路徑比較 100／200／500 Hz，再逐步縮短路徑時間）已退役：base/status/POST 回 `410 Gone`，只保留歷史 session 的 manifest／artifact 唯讀 GET。現行研究入口為 `/api/experiment/phase1-rate-study`。背景流程見 [`gimbal-motion-phase1-study.md`](gimbal-motion-phase1-study.md)。
 - 每個候選組別都在 session 內保存位置命令、Encoder、驅動器速度讀回、UTC／monotonic 時間戳、組別摘要及 SHA-256。失敗和取消時也保留已取得的資料。
 - 每組結束先確認零速，再停用兩軸 CAN 以降低閒置保持發熱；若停止或卸力讀回失敗，保留 owner 並停止後續研究。
 - 新研究程式已合併，目前尚未部署；實機研究 session 尚未開始。

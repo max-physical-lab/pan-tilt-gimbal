@@ -56,7 +56,6 @@ class PositionControlServicePorts:
     power_off_in_progress: Callable[[], bool]
     can_enabled_snapshot: Callable[[], Mapping[int, bool | None]]
     experiment_owner: Callable[[], tuple[str | None, str | None]]
-    assert_experiment_owner: Callable[[str], None]
     speed_lease_registry: SpeedLeaseRegistry
     record_event: Callable[..., Any]
     request_status_refresh: Callable[[], None]
@@ -103,8 +102,6 @@ class PositionControlService:
         self,
         waypoints: list[dict[int, float]],
         *,
-        experiment_session_id: str | None = None,
-        requested_duration_seconds: float | None = None,
         require_active_retarget: bool = False,
     ) -> dict[str, Any]:
         """Start a synchronized, endpoint-stopped path through Pan/Tilt targets."""
@@ -114,21 +111,9 @@ class PositionControlService:
             if ports.power_off_in_progress():
                 return {"status": "blocked", "reason": "motor_power_off_transition_in_progress"}
             with ports.experiment_gate:
-                owner_id, owner_mode = ports.experiment_owner()
-                owner_matches = (
-                    experiment_session_id is not None
-                    and owner_id == experiment_session_id
-                    and owner_mode == "motion_duration_study"
-                )
-                if requested_duration_seconds is not None and not owner_matches:
-                    return {
-                        "status": "blocked",
-                        "reason": "requested duration is only available to the active research session",
-                    }
-                if owner_id is not None and not owner_matches:
+                owner_id, _owner_mode = ports.experiment_owner()
+                if owner_id is not None:
                     return {"status": "blocked", "reason": "a CAN experiment owns the control channel"}
-            if experiment_session_id is not None:
-                ports.assert_experiment_owner(experiment_session_id)
             if not ports.power_is_on():
                 return {"status": "blocked", "reason": "motor_power_gpio17_is_off"}
             enabled = ports.can_enabled_snapshot()
@@ -136,17 +121,13 @@ class PositionControlService:
                 return {"status": "blocked", "reason": "CAN enable must be confirmed for both axes"}
             with ports.position_setpoint_gate:
                 if require_active_retarget:
-                    if requested_duration_seconds is not None or len(waypoints) != 1:
+                    if len(waypoints) != 1:
                         raise ValueError(
                             "latest-wins requires one static Pan/Tilt target and no absolute duration"
                         )
                     result = ports.motion_runtime.retarget_latest_pose(waypoints[0])
                 else:
-                    result = ports.motion_runtime.set_waypoints(
-                        waypoints,
-                        requested_duration_seconds=requested_duration_seconds,
-                        allow_retarget=experiment_session_id is None,
-                    )
+                    result = ports.motion_runtime.set_waypoints(waypoints, allow_retarget=True)
                 if result.get("status") == "accepted":
                     ports.set_t_ref_diagnostics(None)
                 if result.get("status") == "blocked":

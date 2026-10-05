@@ -4,7 +4,7 @@
 
 靜態 operator 姿態路徑 contract `POST /api/motion/position/path` 使用 `t_ref_seconds` 和 `update_rate_hz`，提交雙軸目標路徑，不建立研究 session。研究 session 使用 `/api/experiment/phase1-rate-study`；另有單次單軸 canary endpoint `/api/experiment/phase1-candidate`，兩者用途與請求格式不同。所有 `/api/experiment/` POST mutation 都須帶一個 `Idempotency-Key` header。
 
-舊的 `/api/experiment/motion-duration-study` 硬體 workflow 仍在目前 source 中接線，不能稱為已退役，也不能當作現行 `T_ref` Phase 1 研究方法。它只在下方以歷史相容性註記描述；TODO/06 Gate 4 仍要求退役這條舊 duration-policy 操作流程並核對 consumers。舊 archive report/reader 是另一項唯讀相容用途。
+舊的 `/api/experiment/motion-duration-study` 硬體 workflow 已退役，不能當作現行 `T_ref` Phase 1 研究方法；只在下方以歷史相容性註記描述。舊 archive report/reader 是另一項唯讀相容用途。
 
 本文件說明研究方法與 source/API 契約。Source、部署/readback 和實機試驗需分開報告；repository 內容與歷史 readback 都不能證明目前 Lyra 的版本或 Phase 1 硬體驗收已通過。
 
@@ -95,7 +95,7 @@ TODO/02 最新記錄的 Lyra readback（`f2d4345`, 2026-10-05T01:31:54Z）只描
 
 `tools/motion_duration_study_report.py` 和 `src/gimbalctl/motion_study_archive.py` 是舊 archive 的離線 reader/report path，不是新的 Phase 1 runner。歷史 session 沒保存操作者輸入的 `T_ref` 時，報表最多在所需原始欄位仍存在時提供 `derived_scale_equivalent`；該值不能冒充原始 `T_ref`、規劃輸入或實機到位時間。2026-10-03 已清除舊 session 原始目錄，保留的歷史摘要不能由現存 raw trace 重算，也不能作為新流程通過證據。
 
-目前 source 仍保留 legacy `motion-duration-study` hardware route/runtime：GET base 或 `/status` 回傳 snapshot；GET `/manifest?session_id=…` 與 `/artifact?session_id=…&path=…` 讀取 session 資料；POST 支援 `action: "start"` 與 `action: "cancel"`。Legacy start 必須帶 `waypoints`，並可帶 `update_rate_candidates_hz`、`duration_start_seconds`、`max_duration_candidates`、`reuse_update_rate_from_session_id`；這些是 duration-policy 相容欄位。因為該 route 仍能啟動舊 runner，它不是唯讀 archive route，也不是目前研究步驟。TODO/06 Gate 4 將 duration candidate policy 和舊硬體 runner 退役列為未完成工作；在 source route / service 和其餘 callers 尚未移除前，記錄其存在不代表批准使用。
+Legacy `motion-duration-study` 的 runner 已從 source 移除（含 `start`／`cancel`、duration candidate policy 與其硬體 callback）。其 base、`/status` 與 POST 一律回 `410 Gone`，body 為 `{"status":"error","error":"study_retired","replacement":"/api/experiment/phase1-rate-study"}`；GET `/manifest?session_id=…` 與 `/artifact?session_id=…&path=…` 由唯讀的 `MotionDurationStudyArchiveReader`（`src/gimbalctl/motion_duration_study_archive.py`）繼續服務舊 session，manifest schema 與 artifact allowlist 不變。舊 `motion-speed-ladder` 的 base／status／POST 同樣回 `410 Gone`。
 
 ## 分開判定實作、發布與實驗
 
