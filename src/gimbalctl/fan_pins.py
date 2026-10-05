@@ -51,6 +51,9 @@ def hardware_pwm_pin(pin: int) -> tuple[int, int, int] | None:
 # software PWM on ``nidec_pwm``), ``gate_pwm`` chops the Q3 gate with hardware PWM, ``on_off`` only
 # switches Q3. Bench result: the PWM input follows a 10 Hz open-drain waveform linearly.
 NIDEC_SPEED_CONTROL = "pwm_wire"
+# Period of the open-drain PWM on the fan's control wire: 10 Hz tracks the duty linearly and keeps
+# the FG line free of PWM crosstalk. The release deployer verifies the live chip against this value.
+NIDEC_PWM_PERIOD_NS = 100_000_000
 
 
 def hardware_pwm_overlay(pins: "FanPins") -> tuple[str, dict[str, int]] | None:

@@ -74,6 +74,26 @@ def test_every_fan_artifact_list_agrees() -> None:
     assert {"src/gimbalctl/fan_pins.py", "deploy/fan-pins.json"} <= gimbal_release.FAN_PATHS
 
 
+def test_service_and_deployer_share_one_pwm_period(tmp_path: Path) -> None:
+    from gimbalctl import fan, fan_pins
+    from tools import gimbal_fan_api_deploy as deploy
+
+    assert fan.PWM_PERIOD_NS == fan_pins.NIDEC_PWM_PERIOD_NS == 100_000_000
+    deploy._set_pins(ROOT)
+    assert deploy._expected_pwm_period_ns() == fan_pins.NIDEC_PWM_PERIOD_NS
+    legacy = tmp_path / "legacy"
+    (legacy / "src" / "gimbalctl").mkdir(parents=True)
+    (legacy / "deploy").mkdir()
+    source = (ROOT / "src" / "gimbalctl" / "fan_pins.py").read_text(encoding="utf-8")
+    (legacy / "src" / "gimbalctl" / "fan_pins.py").write_text(
+        "\n".join(line for line in source.splitlines() if "NIDEC_PWM_PERIOD_NS" not in line), encoding="utf-8"
+    )
+    (legacy / "deploy" / "fan-pins.json").write_text((ROOT / "deploy" / "fan-pins.json").read_text(), encoding="utf-8")
+    deploy._set_pins(legacy)
+    assert deploy._expected_pwm_period_ns() == deploy.LEGACY_PWM_PERIOD_NS == 40_000
+    deploy._set_pins(ROOT)
+
+
 def test_hardware_pwm_pins_map_to_channels_and_overlay_functions(monkeypatch: pytest.MonkeyPatch) -> None:
     from gimbalctl import fan_pins
     from gimbalctl.fan_pins import HARDWARE_PWM_PINS, FanPins, hardware_pwm_overlay, hardware_pwm_pin

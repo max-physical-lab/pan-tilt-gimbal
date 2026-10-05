@@ -20,7 +20,13 @@ from datetime import timedelta
 from pathlib import Path
 from typing import Callable, Protocol
 
-from gimbalctl.fan_pins import NIDEC_PROBE_COUNT, NIDEC_SPEED_CONTROL, hardware_pwm_pin, load_fan_pins
+from gimbalctl.fan_pins import (
+    NIDEC_PROBE_COUNT,
+    NIDEC_PWM_PERIOD_NS,
+    NIDEC_SPEED_CONTROL,
+    hardware_pwm_pin,
+    load_fan_pins,
+)
 from gimbalctl.gpio import GpioError, PinctrlLine
 
 PINS = load_fan_pins()
@@ -40,8 +46,7 @@ STARTUP_KICK_SECONDS = 1.0
 PWM_ROOT = Path("/sys/class/pwm")
 THERMAL_ROOT = Path("/sys/class/thermal")
 CPU_THERMAL_TYPES = {"cpu-thermal", "cpu_thermal"}
-PWM_PERIOD_NS = 100_000_000  # 10 Hz: the fans' PWM input tracks it linearly, and a slow open-drain
-# waveform keeps the FG line free of PWM crosstalk
+PWM_PERIOD_NS = NIDEC_PWM_PERIOD_NS
 W1_DEVICES_ROOT = Path("/sys/bus/w1/devices")
 NIDEC_TACH_PULSES_PER_REVOLUTION = 1
 # Bench result (2026-10-05 sweep and the live lab page): the fan's blue PWM input follows an
