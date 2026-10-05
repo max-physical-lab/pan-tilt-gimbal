@@ -17,7 +17,7 @@ from gimbalctl.motion_axis_profiles import (
 
 
 def test_default_profiles_are_immutable_and_preserve_axis_configuration() -> None:
-    profiles = build_motion_axis_profiles({})
+    profiles = build_motion_axis_profiles({'GIMBAL_PAN_MAX_VELOCITY_DPS': '15', 'GIMBAL_PAN_MAX_ACCELERATION_DPS2': '20', 'GIMBAL_PAN_MAX_JERK_DPS3': '80', 'GIMBAL_TILT_MAX_VELOCITY_DPS': '15', 'GIMBAL_TILT_MAX_ACCELERATION_DPS2': '20', 'GIMBAL_TILT_MAX_JERK_DPS3': '80'})
 
     assert tuple(profiles) == (1, 2)
     assert profiles[1].name == "Pan / 水平"
@@ -76,7 +76,6 @@ def test_builder_uses_only_the_explicit_environment_mapping(monkeypatch: pytest.
 @pytest.mark.parametrize(
     ("name", "value", "message"),
     [
-        ("GIMBAL_PAN_MAX_VELOCITY_DPS", "960.0001", "must not exceed 960"),
         ("GIMBAL_TILT_MAX_VELOCITY_DPS", "0", "finite positive number"),
         ("GIMBAL_PAN_MAX_ACCELERATION_DPS2", "nan", "finite positive number"),
         ("GIMBAL_TILT_MAX_JERK_DPS3", "bad", "finite positive number"),
@@ -127,3 +126,13 @@ def test_f5_speed_conversion_floors_with_epsilon_and_rejects_subunit_field() -> 
 
     with pytest.raises(ValueError, match="below the minimum safe F5 speed-field resolution"):
         _f5_speed_limit_rpm(5.999999, 1.0)
+
+
+def test_builder_defaults_are_the_permissive_maxima_with_velocity_bound_by_the_driver_rpm() -> None:
+    profiles = build_motion_axis_profiles({})
+
+    for profile in profiles.values():
+        assert profile.limits.max_acceleration_dps2 == 100_000.0
+        assert profile.limits.max_jerk_dps3 == 100_000.0
+        rpm = profile.limits.max_velocity_dps * profile.f5_speed_command_scale * profile.gear_reduction_ratio / 6.0
+        assert rpm == pytest.approx(3000.0)

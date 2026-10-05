@@ -33,6 +33,16 @@ F5_SPEED_PARAMETER_BASE_SUBDIVISION = 16
 PAN_F5_SPEED_COMMAND_SCALE = 0.97
 TILT_F5_SPEED_COMMAND_SCALE = 0.97
 EXPERIMENT_F5_SPEED_COMMAND_SCALE = 1.0
+# Acceleration and jerk have no protocol bound; the defaults are simply very large.
+DEFAULT_MAX_ACCELERATION_DPS2 = 100_000.0
+DEFAULT_MAX_JERK_DPS3 = 100_000.0
+
+
+def _driver_max_velocity_dps(gear_reduction_ratio: float, f5_speed_command_scale: float) -> float:
+    """Platform speed at which the F5 field reaches the driver's 3000 rpm bound."""
+
+    return DRIVER_MAX_MOTOR_RPM * 6.0 / gear_reduction_ratio / f5_speed_command_scale
+
 
 
 def _f5_speed_limit_rpm(
@@ -192,18 +202,18 @@ def build_motion_axis_profiles(
                 max_velocity_dps=_positive_limit_from_environment(
                     environment,
                     "GIMBAL_PAN_MAX_VELOCITY_DPS",
-                    15.0,
-                    maximum=MAX_CONFIGURABLE_POSITION_SPEED_DPS,
+                    _driver_max_velocity_dps(PAN_GEAR_REDUCTION_RATIO, PAN_F5_SPEED_COMMAND_SCALE),
+                    maximum=None,
                 ),
                 max_acceleration_dps2=_positive_limit_from_environment(
                     environment,
                     "GIMBAL_PAN_MAX_ACCELERATION_DPS2",
-                    20.0,
+                    DEFAULT_MAX_ACCELERATION_DPS2,
                 ),
                 max_jerk_dps3=_positive_limit_from_environment(
                     environment,
                     "GIMBAL_PAN_MAX_JERK_DPS3",
-                    80.0,
+                    DEFAULT_MAX_JERK_DPS3,
                 ),
                 minimum_angle_deg=_optional_angle_from_environment(
                     environment,
@@ -226,18 +236,18 @@ def build_motion_axis_profiles(
                 max_velocity_dps=_positive_limit_from_environment(
                     environment,
                     "GIMBAL_TILT_MAX_VELOCITY_DPS",
-                    15.0,
-                    maximum=MAX_CONFIGURABLE_POSITION_SPEED_DPS,
+                    _driver_max_velocity_dps(TILT_GEAR_REDUCTION_RATIO, TILT_F5_SPEED_COMMAND_SCALE),
+                    maximum=None,
                 ),
                 max_acceleration_dps2=_positive_limit_from_environment(
                     environment,
                     "GIMBAL_TILT_MAX_ACCELERATION_DPS2",
-                    20.0,
+                    DEFAULT_MAX_ACCELERATION_DPS2,
                 ),
                 max_jerk_dps3=_positive_limit_from_environment(
                     environment,
                     "GIMBAL_TILT_MAX_JERK_DPS3",
-                    80.0,
+                    DEFAULT_MAX_JERK_DPS3,
                 ),
                 minimum_angle_deg=_optional_angle_from_environment(
                     environment,
