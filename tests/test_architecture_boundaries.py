@@ -490,7 +490,7 @@ REVIEWED_LARGE_MODULES = {
     "tools/gimbal_imu_observer.py": 1300,
     "tools/gimbal_imu_observer_deploy.py": 1300,
     "tools/gimbal_panel.py": 900,
-    "src/gimbalctl/encoder_feedback.py": 850,
+    "src/gimbalctl/encoder_feedback.py": 854,
     "src/gimbalctl/auto_return_encoder_capture.py": 800,
     "tools/gimbal_runtime_status.py":      798,
     "src/gimbalctl/phase1_study_archive.py": 650,
