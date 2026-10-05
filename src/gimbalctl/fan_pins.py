@@ -39,8 +39,8 @@ class PinConfigError(ValueError):
 @dataclass(frozen=True)
 class FanPins:
     cpu_fan: int = 26
-    nidec_pwm: int = 18
-    nidec_tach: int = 23
+    nidec_pwm: int = 23
+    nidec_tach: int = 18
     nidec_power_gate: int = 21
     nidec_probes: int = 12
 
