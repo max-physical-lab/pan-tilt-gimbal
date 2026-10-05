@@ -264,6 +264,10 @@ CAN_COMMAND_TIMEOUT = 0.45
 # Allow two retries after the first timed-out request, but still fault closed
 # unless one of the three reads returns a fresh encoder coordinate.
 POSITION_ENCODER_TIMEOUT_RETRIES = 2
+# After the trajectory the held F5 target is already delivered, so a drive that stays silent
+# for a few reads is not a reason to fault (a fault needs a motor power cycle to clear).
+# Keep retrying the endpoint readback for this long before failing closed.
+POSITION_SETTLE_FEEDBACK_GRACE_SECONDS = 3.0
 POSITION_SPEED_FEEDBACK_INTERVAL_SECONDS = 0.1
 POSITION_SPEED_FEEDBACK_TIMEOUT_SECONDS = 0.25
 POSITION_ENCODER_CAPTURE_INTERVAL_SECONDS = 0.1
@@ -2085,6 +2089,7 @@ class ApiState:
         encoder_stream_generation = 0
         last_encoder_sample_sequence = {node_id: 0 for node_id in AXES}
         pending_speed_feedback: tuple[int, float] | None = None
+        feedback_failing_since: dict[int, float] = {}
         while not self._motion_control_stop.is_set():
             period_seconds = self.motion_runtime.update_period_seconds
             owner = self.current_can_owner()
@@ -2323,14 +2328,28 @@ class ApiState:
                             owner_id = str(
                                 getattr(owner, "instance_id", self.runtime_identity["process_instance_id"])
                             )
-                            coordinate, speed, readback_cycle = capture_motion_feedback_cycle(
-                                self.motion_runtime,
-                                bus,
-                                node_id,
-                                owner_instance_id=owner_id,
-                                timeout_seconds=CAN_STATUS_TIMEOUT,
-                                encoder_timeout_retries=POSITION_ENCODER_TIMEOUT_RETRIES,
-                            )
+                            try:
+                                coordinate, speed, readback_cycle = capture_motion_feedback_cycle(
+                                    self.motion_runtime,
+                                    bus,
+                                    node_id,
+                                    owner_instance_id=owner_id,
+                                    timeout_seconds=CAN_STATUS_TIMEOUT,
+                                    encoder_timeout_retries=POSITION_ENCODER_TIMEOUT_RETRIES,
+                                )
+                            except CanTimeout as exc:
+                                failing_since = feedback_failing_since.setdefault(node_id, now)
+                                if now - failing_since >= POSITION_SETTLE_FEEDBACK_GRACE_SECONDS:
+                                    raise
+                                last_feedback_at[node_id] = now
+                                self._record_event(
+                                    "planned_position_feedback_retrying",
+                                    source="position_controller",
+                                    reason="endpoint_readback_silent_holding_target",
+                                    details={"node_id": node_id, "error": str(exc)},
+                                )
+                                continue
+                            feedback_failing_since.pop(node_id, None)
                             if coordinate.request_attempts > 1:
                                 self._record_event(
                                     "planned_position_encoder_feedback_retry_succeeded",
