@@ -288,3 +288,11 @@ At source commit `52e4bf7b01e79e83fc3972fe8b090ae6397b35ac`, full `uv run pytest
 The official `gimbal-control-runtime` release `d0ee42ef26dccc52a7c5bb7a40f10dcba803b54348a2d5912264f1badb838ce7` used source `52e4bf7` and passed verification. The deployed module hash was `0fa0c18cc92010874939e5c0771e0755870b2be27dbac5adda3c9c39a44e66ac`. API PID `806071` / instance `1292932f036e4f53b30933bfa7761f50` was active and the panel was active. GPIO17 physical readback remained LOW before/after release; experiment idle, CAN `not_required`, Encoder feedback `not_started`, and no CAN/motor commands or movement/capture.
 
 This is source/test/review/deploy/idle-readback evidence only. It does not demonstrate powered auto-return reconciliation or runtime CAN RX/TX behavior. TODO/01 and TODO/06 Gate 3 remain open; the session lifecycle extraction does not complete the surrounding CAN feedback or API decomposition work, and no plan is moved to DONE.
+
+## EncoderCaptureCoordinator extraction source and release readback (`359afd8`)
+
+`tools/encoder_capture_coordinator.py` owns lifecycle coordination shared by stationary polling and auto-return capture: exclusive reservation, mode-specific start/finalize/cancel dispatch, stop/shutdown cancellation, and admission for closing the existing CAN owner. It fails closed while capture workers are active, evidence is not sealed, or auto-return disable acknowledgement is incomplete, retaining the owner for safe cleanup. The capture engines retain sampling and evidence responsibilities; the monolithic API remains composition root and sole owner builder.
+
+At source `359afd881eb5aabedd1ca9b1f2486bcc00069666`, full `uv run pytest -q` passed (1,583 tests), and independent review approved. Lyra `gimbal-control-runtime` release `d7f732f084ca509293de40d4a5e9c91e527db16c4613868b0b9bb3c2691ef530` passed verification with the deployed runtime source identity matching `359afd8`. During deployment, GPIO17 was confirmed physically LOW and no CAN/motor commands were sent.
+
+This is lifecycle-coordination source/test/review/release evidence only. It does not establish polling or auto-return rates, CAN sampling behavior, capture hardware qualification, or motor-motion behavior. TODO/01 and TODO/06 Gate 3 remain open; nothing is moved to DONE.

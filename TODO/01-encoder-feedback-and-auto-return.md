@@ -194,3 +194,11 @@ Source commit `071c60746a8607ab60eb1c03f5d2c0656cfc84af` 的完整測試為 1,54
 拒絕證據寫入 `/var/lib/pan-tilt-gimbal-imu-observer/experiments/auto-return-preflight-failures/stationary-auto-return-49d30f170a5845d985beb26833a39756.json`，session `stationary-auto-return-49d30f170a5845d985beb26833a39756`，SHA-256 `230eaa06dd2c99c6f36d9e8e94fd8eeabf8cc1600f570ecdb1d34bccc8a125eb`，`evidence_error=null`。請求後 fresh status 確認 owner/release 未變、GPIO17 仍 LOW、experiment idle、CAN `not_required`、encoder feedback `not_started`；capture state 為 failed（預期的拒絕結果），沒有 evidence capture stream。整個過程沒有 CAN／馬達命令，也沒有機械移動。
 
 因此只把 **preflight refusal 路徑與 v2 refusal evidence 保存**列為已實機觸發並讀回；它沒有驗證 auto-return frame、polling／auto-return 接收率或 freshness、capture stream，也沒有驗證動態 F5/RX 共存。**TODO/01 仍未完成**：上述靜止與運動 capture、資料率／新鮮度、動態位置命令互擾與位置跟隨仍待驗收。此前「refusal contract 尚未由實際 refusal exercise 驗證」的狀態已由本次結果更新；其餘歷史 capture 結果及限制維持不變。
+
+## EncoderCaptureCoordinator lifecycle extraction and Lyra release (`359afd8`)
+
+新增 `tools/encoder_capture_coordinator.py` 作為 polling 與 auto-return stationary capture 的共同 lifecycle coordinator。它集中管理 capture reservation、模式 start/finalize/cancel、stop/shutdown cancellation，以及 owner-close admission：若 worker 尚未結束、archive 尚未 sealed，或 auto-return disable ACK 尚未確認，維持 fail-closed 並阻止 CAN owner 關閉。Polling/auto-return capture engines 仍各自負責取樣和 evidence；API 仍組裝唯一 owner 與 service，不新增 CAN reader/owner。
+
+Source commit `359afd881eb5aabedd1ca9b1f2486bcc00069666` 的完整 `uv run pytest -q` 通過（1,583 tests），獨立 review approved。Lyra `gimbal-control-runtime` release `d7f732f084ca509293de40d4a5e9c91e527db16c4613868b0b9bb3c2691ef530` verifier 通過，部署 runtime source commit/hash 對應 `359afd8`。部署時 GPIO17 physical readback 確認 LOW，沒有送出 CAN 或馬達命令。
+
+此節點只證明 capture lifecycle coordination 的程式測試、release 與部署期間安全狀態；**沒有**驗證 polling/auto-return 實際回傳率、CAN sampling、capture hardware qualification、capture worker 的實機收資料，或任何馬達移動。TODO/01 仍未完成；須另行完成實際 capture 與頻率／新鮮度量測，以及運動中 F5/RX 共存測試。
