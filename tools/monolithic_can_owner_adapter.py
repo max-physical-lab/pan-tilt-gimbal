@@ -198,22 +198,32 @@ class MonolithicCanOwnerAdapter:
         identity = getattr(self._api, "runtime_identity", None)
         return dict(identity) if isinstance(identity, Mapping) else None
 
+    @staticmethod
+    def _limit_kwargs(limit: int | None) -> dict[str, int]:
+        # An omitted limit means "use the runtime default"; the runtime
+        # snapshots reject an explicit None.
+        return {} if limit is None else {"limit": limit}
+
     def f5_trace(self, axis: int, *, after_sequence: int = 0, limit: int | None = None) -> JsonMapping:
-        return self._api.motion_runtime.trace_snapshot(axis, after_sequence=after_sequence, limit=limit)
+        return self._api.motion_runtime.trace_snapshot(
+            axis, after_sequence=after_sequence, **self._limit_kwargs(limit)
+        )
 
     def encoder_trace(
         self, axis: int, *, after_sequence: int = 0, limit: int | None = None
     ) -> JsonMapping:
         return self._api.motion_runtime.encoder_trace_snapshot(
-            axis, after_sequence=after_sequence, limit=limit
+            axis, after_sequence=after_sequence, **self._limit_kwargs(limit)
         )
 
     def speed_trace(self, axis: int, *, after_sequence: int = 0, limit: int | None = None) -> JsonMapping:
-        return self._api.motion_runtime.speed_trace_snapshot(axis, after_sequence=after_sequence, limit=limit)
+        return self._api.motion_runtime.speed_trace_snapshot(
+            axis, after_sequence=after_sequence, **self._limit_kwargs(limit)
+        )
 
     def feedback_cycles(
         self, axis: int, *, after_read_cycle_id: int = 0, limit: int | None = None
     ) -> JsonMapping:
         return self._api.motion_runtime.feedback_cycle_snapshot(
-            axis, after_read_cycle_id=after_read_cycle_id, limit=limit
+            axis, after_read_cycle_id=after_read_cycle_id, **self._limit_kwargs(limit)
         )
