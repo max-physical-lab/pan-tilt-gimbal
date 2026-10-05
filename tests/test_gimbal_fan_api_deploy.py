@@ -137,6 +137,45 @@ def test_q3_must_match_the_applied_output_not_only_the_requested_duty() -> None:
     assert not deploy._q3_tracks_required_output(status)
 
 
+def test_motor_owner_accepts_confirmed_power_off_with_idle_axes() -> None:
+    motor = {
+        "can_transport": {"state": "not_required"},
+        "motor_power": {"enabled": False},
+        "readiness": {
+            "state": "off",
+            "reason": "motor_power_gpio17_is_off",
+            "power_evidence": {"state": "off", "gpio17_high": False},
+        },
+        "safety": {
+            "watchdog": "armed",
+            "axes": {"1": {"active": False}, "2": {"active": False}},
+        },
+    }
+
+    assert deploy._motor_can_owner_is_safe(motor)
+
+
+def test_motor_owner_rejects_unconfirmed_not_required_or_active_axis() -> None:
+    motor = {
+        "can_transport": {"state": "not_required"},
+        "motor_power": {"enabled": False},
+        "readiness": {
+            "state": "off",
+            "reason": "motor_power_gpio17_is_off",
+            "power_evidence": {"state": "off", "gpio17_high": False},
+        },
+        "safety": {
+            "watchdog": "armed",
+            "axes": {"1": {"active": False}, "2": {"active": True}},
+        },
+    }
+
+    assert not deploy._motor_can_owner_is_safe(motor)
+    motor["safety"]["axes"]["2"]["active"] = False  # type: ignore[index]
+    motor["readiness"]["power_evidence"]["gpio17_high"] = True  # type: ignore[index]
+    assert not deploy._motor_can_owner_is_safe(motor)
+
+
 def test_previous_cpu_fan_profile_is_read_without_reinterpreting_values() -> None:
     fan = {
         "settings": {

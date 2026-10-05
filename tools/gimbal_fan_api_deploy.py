@@ -409,6 +409,42 @@ def _motor_status() -> dict[str, Any] | None:
     return gimbal if isinstance(gimbal, dict) else None
 
 
+def _motor_can_owner_is_safe(motor: dict[str, Any] | None) -> bool:
+    """Accept a ready CAN owner or a positively confirmed motor-power-off state."""
+
+    if motor is None or not isinstance(motor.get("can_transport"), dict):
+        return False
+    transport = motor["can_transport"]
+    if transport.get("state") == "ready":
+        return True
+    if transport.get("state") != "not_required":
+        return False
+    motor_power = motor.get("motor_power")
+    readiness = motor.get("readiness")
+    safety = motor.get("safety")
+    if not isinstance(motor_power, dict) or motor_power.get("enabled") is not False:
+        return False
+    if not isinstance(readiness, dict) or readiness.get("state") != "off":
+        return False
+    if readiness.get("reason") != "motor_power_gpio17_is_off":
+        return False
+    power_evidence = readiness.get("power_evidence")
+    if (
+        not isinstance(power_evidence, dict)
+        or power_evidence.get("state") != "off"
+        or power_evidence.get("gpio17_high") is not False
+    ):
+        return False
+    if not isinstance(safety, dict) or safety.get("watchdog") != "armed":
+        return False
+    axes = safety.get("axes")
+    return (
+        isinstance(axes, dict)
+        and set(axes) == {"1", "2"}
+        and all(isinstance(axis, dict) and axis.get("active") is False for axis in axes.values())
+    )
+
+
 def _cpu_settings(fan: dict[str, Any] | None) -> dict[str, Any] | None:
     if not isinstance(fan, dict):
         return None
@@ -637,11 +673,7 @@ def _preflight_state(
     checks["fan_api_is_healthy_and_cpu_settings_are_readable"] = old_fan is not None and old_settings is not None
     checks["cpu_fan_settings_are_valid_for_migration"] = old_settings is not None
     motor = _motor_status()
-    checks["motor_api_is_healthy_and_can_owner_is_ready"] = (
-        motor is not None
-        and isinstance(motor.get("can_transport"), dict)
-        and motor["can_transport"].get("state") == "ready"
-    )
+    checks["motor_api_is_healthy_and_can_owner_is_ready"] = _motor_can_owner_is_safe(motor)
     motor_unit = _unit_state("pan-tilt-gimbal-api.service")
     checks["motor_api_pid_is_readable"] = motor_unit["active"] == "active" and isinstance(motor_unit["pid"], int) and motor_unit["pid"] > 0
     gpio17 = _gpio17_state(motor)
@@ -1163,7 +1195,7 @@ def _runtime_checks(release_id: str, commit: str, hashes: dict[str, str], state:
         motor_unit["active"] == state.get("preserved_services_before", {}).get("pan-tilt-gimbal-api.service", {}).get("active")
     )
     checks["motor_api_pid_unchanged"] = motor_unit.get("pid") == state.get("motor_api_pid_before")
-    checks["motor_can_owner_is_healthy"] = isinstance(motor, dict) and isinstance(motor.get("can_transport"), dict) and motor["can_transport"].get("state") == "ready"
+    checks["motor_can_owner_is_healthy"] = _motor_can_owner_is_safe(motor)
     gpio17 = _gpio17_state(motor)
     checks["gpio17_physical_state_unchanged"] = gpio17 == state.get("gpio17_before") and gpio17 is not None
     services_now = _preserved_service_snapshot()
@@ -1407,11 +1439,7 @@ def _remote_rollback_locked(release_id: str, backup_dir: str) -> dict[str, Any]:
     fan_status = _api_status()
     cpu_settings_restored = fan_status is not None and _cpu_settings(fan_status) == snapshots.get("cpu_settings_before")
     preserved_services_restored = _preserved_service_snapshot() == snapshots.get("preserved_services_before")
-    can_owner_healthy = (
-        isinstance(restored_motor, dict)
-        and isinstance(restored_motor.get("can_transport"), dict)
-        and restored_motor["can_transport"].get("state") == "ready"
-    )
+    can_owner_healthy = _motor_can_owner_is_safe(restored_motor)
     passed = (
         prior_fan_service_restored
         and cpu_settings_restored
