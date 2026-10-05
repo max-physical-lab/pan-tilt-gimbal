@@ -859,6 +859,22 @@ class ApiState:
             self._experiment_session_id = session_id
             self._control_priority.set()
 
+    def _set_motion_study_active(self, session_id: str | None, mode: str) -> None:
+        """Reserve or release the CAN control channel for a workflow session."""
+
+        with self._motor_command_gate, self._experiment_lock:
+            if session_id is None:
+                if self._experiment_motion_mode != mode:
+                    raise SweepRuntimeError(f"{mode} session no longer owns the control channel")
+                self._experiment_session_id = None
+                self._experiment_motion_mode = None
+                self._clear_speed_leases(stop_trace=True)
+                return
+            if self._experiment_session_id not in {None, session_id}:
+                raise SweepRuntimeError("another experiment already owns the CAN control channel")
+            self._experiment_session_id = session_id
+            self._experiment_motion_mode = mode
+
     def _experiment_relax_after_use(
         self,
         session_id: str,

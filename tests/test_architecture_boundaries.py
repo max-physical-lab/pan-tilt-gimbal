@@ -434,6 +434,41 @@ def test_api_state_init_only_references_defined_private_members() -> None:
     assert missing == []
 
 
+def test_collaborators_only_reach_private_api_state_members_that_exist() -> None:
+    """Adapters reach ApiState privates by name; a removed member must fail here, not on hardware."""
+
+    tree = ast.parse((ROOT / "tools" / "gimbal_control_api.py").read_text(encoding="utf-8"))
+    api_state = next(
+        node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "ApiState"
+    )
+    defined = {
+        node.name for node in api_state.body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+    }
+    for node in ast.walk(api_state):
+        if (
+            isinstance(node, ast.Attribute)
+            and isinstance(node.ctx, ast.Store)
+            and isinstance(node.value, ast.Name)
+            and node.value.id == "self"
+        ):
+            defined.add(node.attr)
+    missing = []
+    for path in ROOT.joinpath("tools").glob("*.py"):
+        # The facade/core bind ``api`` to the module, not an ApiState instance.
+        if path.name in {"gimbal_control_api.py", "gimbal_control_api_facade.py", "gimbal_control_core.py"}:
+            continue
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            if not (isinstance(node, ast.Attribute) and node.attr.startswith("_")):
+                continue
+            holder = node.value
+            is_api = (isinstance(holder, ast.Name) and holder.id == "api") or (
+                isinstance(holder, ast.Attribute) and holder.attr == "_api"
+            )
+            if is_api and node.attr not in defined:
+                missing.append(f"{path.name}:{node.lineno} {node.attr}")
+    assert missing == []
+
+
 # Gate 5 size review: files above this length need a recorded ceiling. The
 # ceiling is a ratchet, not an architecture verdict; lower it when a file shrinks
 # and split a file when a new owner, reason to change or test boundary appears.
