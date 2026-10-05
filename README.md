@@ -1,6 +1,6 @@
 # Pan-Tilt Gimbal
 
-Raspberry Pi 雲台專案：兩軸 SERVO42D 控制、即時狀態、IMU 觀測、Pi 主機板散熱、TFT 狀態畫面，以及可選的 Raspberry Pi Camera Module 即時畫面。相機模組不錄影。
+Raspberry Pi 雲台專案：兩軸 SERVO42D 控制、即時狀態、IMU 觀測、Pi 主機板與 Nidec 馬達散熱、TFT 狀態畫面，以及可選的 Raspberry Pi Camera Module 即時畫面。相機模組不錄影。
 
 這不是 Nikon P900 機身控制專案。P900 的 USB/PTP、Wi-Fi 與韌體研究在 [`../nikon-p900-re`](../nikon-p900-re)。
 
@@ -19,7 +19,7 @@ Lyra / Raspberry Pi
     │                                    └─ camera service ── Pi Camera Module（裝有模組時）
     ├─ HTTP API facade ── Unix socket ── 控制核心 ── CANable ── SERVO42D ID 1 / ID 2
     ├─ IMU observer ── I²C1 / LSM6DS3；約 52 Hz 樣本經 SSE 直送面板，健康摘要另每秒更新
-    ├─ 風扇控制器 ── GPIO26 / Pi 主機板散熱
+    ├─ 共用熱管理 API ── GPIO26 / Pi 風扇；GPIO18、21、23 / 兩顆 Nidec；GPIO12 / 兩支 DS18B20
     └─ TFT renderer ── SPI / 本機狀態畫面
 ```
 

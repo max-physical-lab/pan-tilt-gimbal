@@ -219,6 +219,39 @@
     </div>
     <p id="fan-warning" class="fan-warning" hidden></p>
   </section>
+  <section class="fan-panel" aria-label="馬達散熱風扇">
+    <div class="section-heading">
+      <div><p class="kicker">馬達散熱</p><h2>2× Nidec W40S12BS4A5-07</h2></div>
+      <strong id="nidec-fan-mode-state" class="status-pill">讀取中…</strong>
+    </div>
+    <div class="fan-readout">
+      <div class="metric"><label>兩支探頭最高溫</label><span id="nidec-fan-temperature" class="value">—</span></div>
+      <div class="metric"><label>風扇 A 實測轉速</label><span id="nidec-fan-rpm" class="value">—</span></div>
+      <div class="metric"><label>要求／PWM 回讀</label><span id="nidec-fan-duty" class="value">—</span></div>
+      <div class="metric"><label>Q3 電源切斷 GPIO21</label><span id="nidec-fan-gate" class="value">—</span></div>
+    </div>
+    <p id="nidec-fan-sensors" class="fan-note" aria-live="polite">讀取 DS18B20 狀態…</p>
+    <div class="fan-mode-row" aria-label="馬達散熱模式">
+      <button type="button" data-nidec-mode="auto" disabled>自動溫控</button>
+      <button type="button" data-nidec-mode="full" disabled>全速</button>
+      <button type="button" data-nidec-mode="stop" class="secondary" disabled>停止風扇</button>
+    </div>
+    <div class="fan-settings" aria-label="馬達自動散熱曲線">
+      <label>開始散熱（°C）<input id="nidec-start-temperature" type="number" min="0" max="120" step="0.5" placeholder="尚未設定"></label>
+      <label>全速溫度（°C）<input id="nidec-target-temperature" type="number" min="2" max="125" step="0.5" placeholder="尚未設定"></label>
+      <label>最低 PWM（%）<input id="nidec-minimum-duty" type="number" min="20" max="90" step="1" placeholder="尚未設定"></label>
+      <label>降溫回差（°C）<input id="nidec-hysteresis" type="number" min="0.5" max="20" step="0.5" placeholder="尚未設定"></label>
+    </div>
+    <div class="fan-settings-actions">
+      <button type="button" id="nidec-save-settings" disabled>儲存自動曲線</button>
+      <p id="nidec-fan-settings-status" class="fan-settings-status" role="status" aria-live="polite">尚未設定馬達溫度門檻；自動模式會全速保護。</p>
+    </div>
+    <div class="fan-settings" aria-label="馬達散熱手動轉速">
+      <label>手動 PWM（%）<input id="nidec-manual-duty" type="number" min="0" max="100" step="1" value="100"></label>
+      <button type="button" id="nidec-apply-duty" disabled>套用手動輸出</button>
+    </div>
+    <p id="nidec-fan-warning" class="fan-warning" hidden></p>
+  </section>
   <section class="diagnostics" aria-labelledby="diagnostics-title">
     <h2 id="diagnostics-title" class="diagnostics-title">診斷與歷史</h2>
     <div class="diagnostics-content">
@@ -1545,6 +1578,7 @@
     let fanSettingsSaved = false;
     let fanSettingsCanSave = false;
     let fanSettingsLegacyGpio = false;
+    let nidecSettingsDirty = false;
     const FAN_SETTING_FIELDS = [
       ['#fan-start-temperature', 'start_temperature_c'],
       ['#fan-setting-target', 'target_temperature_c'],
@@ -1778,6 +1812,83 @@
       warning.textContent = warningText;
       warning.hidden = !warningText;
     }
+    function renderNidecFan(fan) {
+      const connected = Boolean(fan && fan.output_configured === true);
+      const labels = {auto: '自動', manual: '手動', on: '全速'};
+      const state = document.querySelector('#nidec-fan-mode-state');
+      const protectedAuto = fan?.mode === 'auto' && fan?.failsafe === true;
+      state.textContent = !fan ? '狀態未確認'
+        : !connected ? 'PWM 未就緒'
+          : protectedAuto ? '自動保護全速'
+            : labels[fan.mode] || '未連線';
+      state.className = `status-pill ${!connected || protectedAuto ? 'off' : 'on'}`;
+      document.querySelector('#nidec-fan-temperature').textContent =
+        fan?.temperature_available === true && Number.isFinite(Number(fan.temperature_c))
+          ? `${Number(fan.temperature_c).toFixed(1)}°C` : '—';
+      const rpm = fan?.fan_rpm_available === true && Number.isFinite(Number(fan.fan_rpm))
+        ? `${Math.round(Number(fan.fan_rpm)).toLocaleString()} RPM`
+        : fan?.requested_duty_percent === 0 ? '停轉命令；未收到脈衝' : '未收到有效脈衝';
+      document.querySelector('#nidec-fan-rpm').textContent = rpm;
+      const requested = Number.isFinite(Number(fan?.requested_duty_percent))
+        ? `${Math.round(Number(fan.requested_duty_percent))}%` : '—';
+      const applied = Number.isFinite(Number(fan?.duty_percent))
+        ? `${Number(fan.duty_percent).toFixed(0)}%` : '—';
+      document.querySelector('#nidec-fan-duty').textContent = `${requested}／${applied}`;
+      const gate = fan?.power_gate;
+      document.querySelector('#nidec-fan-gate').textContent = gate?.enabled === true ? '導通'
+        : gate?.enabled === false ? '關閉' : '讀取失敗';
+      const sensors = fan?.temperature_sensors;
+      const readings = Array.isArray(sensors?.readings) ? sensors.readings : [];
+      document.querySelector('#nidec-fan-sensors').textContent = readings.length
+        ? readings.map(item => `${item.id}: ${item.available && Number.isFinite(Number(item.temperature_c))
+          ? `${Number(item.temperature_c).toFixed(1)}°C` : `不可用（${item.error || '未讀到'}）`}`).join('；')
+        : '尚未讀到 2 支 DS18B20（GPIO12）。4.7 kΩ 上拉電阻接妥前，自動模式會全速保護。';
+      const inputs = [
+        ['#nidec-start-temperature', 'start_temperature_c'],
+        ['#nidec-target-temperature', 'target_temperature_c'],
+        ['#nidec-minimum-duty', 'minimum_duty_percent'],
+        ['#nidec-hysteresis', 'hysteresis_c'],
+      ];
+      const settings = fan?.settings || {};
+      if (fan?.automatic_profile_configured === true && !nidecSettingsDirty) {
+        for (const [selector, key] of inputs) {
+          const input = document.querySelector(selector);
+          if (settings[key] != null && Number.isFinite(Number(settings[key]))) {
+            input.value = String(settings[key]);
+          }
+        }
+      }
+      const profileReady = fan?.automatic_profile_configured === true;
+      document.querySelector('#nidec-fan-settings-status').textContent = profileReady
+        ? '馬達自動溫度曲線已保存。'
+        : fan?.profile_error || '尚未設定馬達溫度門檻；自動模式會全速保護。';
+      const start = document.querySelector('#nidec-start-temperature').valueAsNumber;
+      const target = document.querySelector('#nidec-target-temperature').valueAsNumber;
+      const minDuty = document.querySelector('#nidec-minimum-duty').valueAsNumber;
+      const hysteresis = document.querySelector('#nidec-hysteresis').valueAsNumber;
+      const settingsValid = Number.isFinite(start) && start >= 0 && start <= 120
+        && Number.isFinite(target) && target >= start + 2 && target <= 125
+        && Number.isInteger(minDuty) && minDuty >= 20 && minDuty <= 90
+        && Number.isFinite(hysteresis) && hysteresis >= 0.5 && hysteresis <= 20;
+      document.querySelector('#nidec-save-settings').disabled = actionBusy || !fan || !settingsValid;
+      document.querySelectorAll('[data-nidec-mode]').forEach(button => {
+        button.disabled = actionBusy || !connected || button.dataset.nidecMode ===
+          (fan?.mode === 'auto' ? 'auto' : fan?.mode === 'on' ? 'full' : '');
+        button.setAttribute('aria-pressed', String(button.dataset.nidecMode ===
+          (fan?.mode === 'auto' ? 'auto' : fan?.mode === 'on' ? 'full' : '')));
+      });
+      document.querySelector('#nidec-apply-duty').disabled = actionBusy || !connected;
+      const warning = fan?.output_error || fan?.hardware_status_error
+        ? fan.output_error || fan.hardware_status_error
+        : protectedAuto && fan?.failsafe_reason === 'temperature_curve_not_configured'
+          ? '尚未設定馬達溫度門檻，自動模式已要求全速。'
+          : protectedAuto ? '溫度探頭讀取失敗或資料過期，自動模式已要求全速。'
+            : fan?.tachometer?.error ? `轉速回讀不可用：${fan.tachometer.error}`
+              : fan?.over_target ? '馬達溫度達到全速設定點。' : '';
+      const warningNode = document.querySelector('#nidec-fan-warning');
+      warningNode.textContent = warning;
+      warningNode.hidden = !warning;
+    }
     function render(data) {
       renderedStatusRevision += 1;
       const powerReadback = typeof data.gimbal.motor_power?.enabled === 'boolean'
@@ -1883,10 +1994,13 @@
       load: () => Promise.allSettled([
         call('/api/status'),
         call('/api/fan/status'),
+        call('/api/nidec-fan/status'),
         call('/api/motion/position/path/status'),
       ]),
-      apply: ([gimbalResult, fanResult, pathResult]) => {
+      apply: ([gimbalResult, fanResult, nidecFanResult, pathResult]) => {
         const fan = fanResult.status === 'fulfilled' ? fanResult.value.fan : null;
+        const nidecFan = nidecFanResult.status === 'fulfilled' ? nidecFanResult.value.fan : null;
+        renderNidecFan(nidecFan);
         if (pathResult.status === 'fulfilled') poseController?.updatePathStatus(pathResult.value);
         else poseController?.updatePathStatus(null);
         if (gimbalResult.status === 'fulfilled') {
@@ -2332,6 +2446,56 @@
         method: 'POST', body: JSON.stringify({mode})
       }), `風扇已切換為${{auto: '自動', on: '全速', off: '關閉'}[mode]}`);
     }));
+    document.querySelectorAll('[data-nidec-mode]').forEach(button => button.addEventListener('click', () => {
+      const mode = button.dataset.nidecMode;
+      action(() => call('/api/nidec-fan/mode', {
+        method: 'POST', body: JSON.stringify({mode})
+      }), `馬達風扇已切換為${{auto: '自動', full: '全速', stop: '停止'}[mode]}`);
+    }));
+    document.querySelectorAll('#nidec-start-temperature, #nidec-target-temperature, #nidec-minimum-duty, #nidec-hysteresis')
+      .forEach(input => input.addEventListener('input', () => {
+        nidecSettingsDirty = true;
+        const start = document.querySelector('#nidec-start-temperature').valueAsNumber;
+        const target = document.querySelector('#nidec-target-temperature').valueAsNumber;
+        const minimum = document.querySelector('#nidec-minimum-duty').valueAsNumber;
+        const hysteresis = document.querySelector('#nidec-hysteresis').valueAsNumber;
+        const valid = Number.isFinite(start) && start >= 0 && start <= 120
+          && Number.isFinite(target) && target >= start + 2 && target <= 125
+          && Number.isInteger(minimum) && minimum >= 20 && minimum <= 90
+          && Number.isFinite(hysteresis) && hysteresis >= 0.5 && hysteresis <= 20;
+        document.querySelector('#nidec-save-settings').disabled = actionBusy || !valid;
+        document.querySelector('#nidec-fan-settings-status').textContent = valid
+          ? '門檻尚未儲存；儲存後自動模式才會採用此曲線。'
+          : '請設定有效門檻：全速點至少高於起始點 2°C。';
+      }));
+    document.querySelector('#nidec-save-settings').addEventListener('click', () => {
+      const settings = {
+        start_temperature_c: document.querySelector('#nidec-start-temperature').valueAsNumber,
+        target_temperature_c: document.querySelector('#nidec-target-temperature').valueAsNumber,
+        minimum_duty_percent: document.querySelector('#nidec-minimum-duty').valueAsNumber,
+        hysteresis_c: document.querySelector('#nidec-hysteresis').valueAsNumber,
+      };
+      action(async () => {
+        const response = await call('/api/nidec-fan/settings', {
+          method: 'POST', body: JSON.stringify(settings)
+        });
+        if (response?.fan?.automatic_profile_configured !== true) {
+          throw new Error(response?.fan?.profile_error || '控制器沒有確認自動溫度曲線');
+        }
+        nidecSettingsDirty = false;
+        return '馬達自動曲線已儲存；溫度探頭可用後才會退出全速保護。';
+      }, '馬達自動曲線已儲存');
+    });
+    document.querySelector('#nidec-apply-duty').addEventListener('click', () => {
+      const input = document.querySelector('#nidec-manual-duty');
+      if (!input.validity.valid || !Number.isInteger(input.valueAsNumber)) {
+        show('手動 PWM 必須是 0 到 100 的整數。', 'warning');
+        return;
+      }
+      action(() => call('/api/nidec-fan/duty', {
+        method: 'POST', body: JSON.stringify({duty_percent: input.valueAsNumber})
+      }), `已要求手動 PWM ${input.valueAsNumber}%`);
+    });
     FAN_SETTING_FIELDS.forEach(([selector]) => {
       document.querySelector(selector).addEventListener('input', () => {
         validateFanSettingsRelation();

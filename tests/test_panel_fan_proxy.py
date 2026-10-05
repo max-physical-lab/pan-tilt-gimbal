@@ -107,6 +107,32 @@ def test_panel_routes_fan_api_separately_from_motor_api() -> None:
     ]
 
 
+def test_panel_routes_nidec_status_and_commands_to_shared_fan_api() -> None:
+    with running_server(UpstreamHandler, "motor") as motor, running_server(
+        UpstreamHandler, "fan"
+    ) as fan, running_server(PanelHandler) as panel:
+        panel.pi_url = f"http://127.0.0.1:{motor.server_port}"  # type: ignore[attr-defined]
+        panel.fan_url = f"http://127.0.0.1:{fan.server_port}"  # type: ignore[attr-defined]
+        base_url = f"http://127.0.0.1:{panel.server_port}"
+
+        with urlopen(f"{base_url}/api/nidec-fan/status", timeout=2) as response:
+            status = json.load(response)
+        request = Request(
+            f"{base_url}/api/nidec-fan/mode",
+            data=b'{"mode":"stop"}',
+            headers={"Content-Type": "application/json", "Idempotency-Key": "nidec-stop-key"},
+            method="POST",
+        )
+        with urlopen(request, timeout=2) as response:
+            command = json.load(response)
+
+    assert status["upstream"] == "fan"
+    assert status["path"] == "/api/nidec-fan/status"
+    assert command["upstream"] == "fan"
+    assert command["path"] == "/api/nidec-fan/mode"
+    assert command["idempotency_key"] == "nidec-stop-key"
+
+
 def test_panel_preserves_motor_idempotency_key_through_proxy() -> None:
     with running_server(UpstreamHandler, "motor") as motor, running_server(PanelHandler) as panel:
         panel.pi_url = f"http://127.0.0.1:{motor.server_port}"  # type: ignore[attr-defined]

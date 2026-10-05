@@ -23,7 +23,7 @@ Camera power is controlled through `POST /api/camera/power` on the existing gimb
 
 - `pan-tilt-gimbal-panel.service` serves the page and proxies its API requests. It has no CAN, GPIO, or motor-device access.
 - `pan-tilt-gimbal-api.service` remains the existing CAN-owning API. Do not restart it for a panel-only release: its startup path can clear control state and issue CAN stop/disable operations.
-- `p900-fan-api.service`, the IMU observer, and TFT display are not changed by panel deployment.
+- The shared `pan-tilt-gimbal-fan-api.service`, IMU observer, and TFT display are not changed by panel deployment.
 - The camera stream is an isolated, on-demand systemd component. Camera status is surfaced by the panel, and its media endpoints do not replace or expose the gimbal control API.
 
 ## Deploy, verify, and recover

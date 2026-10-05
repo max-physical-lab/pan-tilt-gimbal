@@ -304,7 +304,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/imu/stream":
             self._proxy_event_stream(self.server.imu_url)  # type: ignore[attr-defined]
             return
-        if path.startswith("/api/fan/"):
+        if path.startswith(("/api/fan/", "/api/nidec-fan/")):
             self._proxy("GET", self.server.fan_url)  # type: ignore[attr-defined]
             return
         if path.startswith("/api/"):
@@ -319,7 +319,7 @@ class Handler(BaseHTTPRequestHandler):
         if not self._request_allowed(mutation=True):
             return
         path = urlsplit(self.path).path
-        if path.startswith("/api/fan/"):
+        if path.startswith(("/api/fan/", "/api/nidec-fan/")):
             self._proxy("POST", self.server.fan_url)  # type: ignore[attr-defined]
             return
         if path.startswith("/api/"):

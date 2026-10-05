@@ -270,12 +270,19 @@ def test_controller_retries_full_speed_after_a_partial_output_failure() -> None:
     assert output.writes[-1] == 255
 
 
-def make_pwm_chip(root: Path, name: str, *, driver: str, gpio: int = FAN_GPIO) -> Path:
+def make_pwm_chip(
+    root: Path,
+    name: str,
+    *,
+    driver: str,
+    gpio: int = FAN_GPIO,
+    gpio_flags: int = 0,
+) -> Path:
     chip = root / name
     (chip / "device").mkdir(parents=True)
     of_node = chip / "device" / "of_node"
     of_node.mkdir()
-    (of_node / "gpios").write_bytes(struct.pack(">III", 1, gpio, 0))
+    (of_node / "gpios").write_bytes(struct.pack(">III", 1, gpio, gpio_flags))
     driver_dir = root / "drivers" / driver
     driver_dir.mkdir(parents=True, exist_ok=True)
     (chip / "device" / "driver").symlink_to(driver_dir)
@@ -308,6 +315,36 @@ def test_pwm_sysfs_output_selects_gpio_pwm_and_verifies_duty(tmp_path: Path) -> 
         output.set_duty(256)
 
 
+def test_nidec_pwm_starts_at_zero_before_power_gate_is_enabled(tmp_path: Path) -> None:
+    root = tmp_path / "pwm"
+    root.mkdir()
+    gpio_pwm = make_pwm_chip(
+        root,
+        "pwmchip0",
+        driver="pwm-gpio",
+        gpio=18,
+        gpio_flags=0x6,
+    )
+
+    output = PwmSysfsOutput(
+        root, gpio=18, initial_duty=0, require_open_drain=True
+    )
+
+    assert output.read_duty() == 0
+    assert (gpio_pwm / "period").read_text(encoding="ascii").strip() == "40000"
+    assert (gpio_pwm / "duty_cycle").read_text(encoding="ascii").strip() == "0"
+    assert (gpio_pwm / "enable").read_text(encoding="ascii").strip() == "1"
+
+
+def test_nidec_pwm_sysfs_output_rejects_push_pull_gpio(tmp_path: Path) -> None:
+    root = tmp_path / "pwm"
+    root.mkdir()
+    make_pwm_chip(root, "pwmchip0", driver="pwm-gpio", gpio=18)
+
+    with pytest.raises(GpioError, match="not configured as open drain"):
+        PwmSysfsOutput(root, gpio=18, initial_duty=0, require_open_drain=True)
+
+
 def test_pwm_sysfs_output_fails_closed_if_overlay_is_missing(tmp_path: Path) -> None:
     with pytest.raises(GpioError, match="verify the dedicated pwm-gpio overlay"):
         PwmSysfsOutput(tmp_path)
@@ -320,6 +357,9 @@ def test_pwm_sysfs_output_rejects_a_pwm_chip_mapped_to_the_wrong_gpio(tmp_path: 
 
     with pytest.raises(GpioError, match="GPIO26 software PWM driver is missing"):
         PwmSysfsOutput(root)
+
+    with pytest.raises(GpioError, match="GPIO18 software PWM driver is missing"):
+        PwmSysfsOutput(root, gpio=18)
 
 
 def test_pwm_sysfs_output_rejects_an_unverifiable_device_tree_pin(tmp_path: Path) -> None:

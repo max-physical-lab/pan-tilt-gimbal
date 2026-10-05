@@ -37,10 +37,12 @@ def test_systemd_runs_full_cooling_failsafe_when_api_stops() -> None:
         Path(__file__).parents[1] / "deploy" / "pan-tilt-gimbal-fan-api.service"
     ).read_text(encoding="utf-8")
 
-    assert "ExecStopPost=/usr/bin/python3 /home/chenliangyu/pan-tilt-gimbal/tools/gimbal_fan_failsafe.py" in service
+    assert "ExecStopPost=/usr/bin/python3 /opt/pan-tilt-gimbal-fan-api/current/tools/gimbal_fan_failsafe.py --all" in service
     assert "PrivateDevices=true" not in service
     assert "SupplementaryGroups=gpio" in service
     assert "Environment=GIMBAL_FAN_OUTPUT=gpio_on_off" in service
+    assert "User=root" in service
+    assert "Conflicts=p900-fan-api.service" in service
     assert "CapabilityBoundingSet=" in service
     assert "RestrictAddressFamilies=AF_INET AF_UNIX" in service
     assert "AF_CAN" not in service

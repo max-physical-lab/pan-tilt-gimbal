@@ -1,6 +1,6 @@
 [Unit]
 Description=Pan-Tilt Gimbal tailnet operator panel
-After=network-online.target tailscaled.service pan-tilt-gimbal-api.service p900-fan-api.service
+After=network-online.target tailscaled.service pan-tilt-gimbal-api.service pan-tilt-gimbal-fan-api.service
 Wants=network-online.target
 StartLimitIntervalSec=60
 StartLimitBurst=5

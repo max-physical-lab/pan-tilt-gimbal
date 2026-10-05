@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import hashlib
 import sys
 import threading
 from collections.abc import Iterator
@@ -17,9 +18,10 @@ from gimbal_fan_api import Handler, serve_with_retry
 
 
 @contextmanager
-def running_server(controller: object) -> Iterator[str]:
+def running_server(controller: object, nidec_controller: object | None = None) -> Iterator[str]:
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     server.controller = controller  # type: ignore[attr-defined]
+    server.nidec_controller = nidec_controller  # type: ignore[attr-defined]
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
@@ -52,6 +54,28 @@ class FakeFan:
         return self.status()
 
 
+class FakeNidecFan:
+    def __init__(self) -> None:
+        self.mode = "auto"
+        self.duty = 100
+
+    def status(self) -> dict[str, object]:
+        return {"pin": 18, "mode": self.mode, "requested_duty_percent": self.duty}
+
+    def set_mode(self, mode: str) -> dict[str, object]:
+        self.mode = "on" if mode == "on" else mode
+        self.duty = 100 if mode in {"on", "auto"} else self.duty
+        return self.status()
+
+    def set_manual_duty(self, duty: int) -> dict[str, object]:
+        self.mode = "manual"
+        self.duty = duty
+        return self.status()
+
+    def update_settings(self, payload: dict[str, object]) -> dict[str, object]:
+        return {**self.status(), "settings": payload}
+
+
 def post(base_url: str, path: str, payload: object) -> dict[str, object]:
     request = Request(
         f"{base_url}{path}",
@@ -73,6 +97,19 @@ def test_status_returns_current_pi_cooling_controller_state() -> None:
         "status": "ok",
         "fan": {"pin": 26, "mode": "auto", "duty_percent": 100.0},
     }
+
+
+def test_release_endpoint_reports_the_loaded_fan_runtime_artifacts() -> None:
+    with running_server(FakeFan()) as base_url, urlopen(
+        f"{base_url}/api/fan/release", timeout=2
+    ) as response:
+        release = json.load(response)["release"]
+
+    service_path = Path(__file__).parents[1] / "deploy" / "pan-tilt-gimbal-fan-api.service"
+    service_digest = hashlib.sha256(service_path.read_bytes()).hexdigest()
+    assert release["component"] == "fan-control"
+    assert release["process_id"] > 0
+    assert release["artifacts"][str(service_path.resolve())] == service_digest
 
 
 def test_mode_endpoint_supports_auto_on_off() -> None:
@@ -104,6 +141,43 @@ def test_legacy_power_endpoint_maps_to_manual_modes() -> None:
     with running_server(fan) as base_url:
         assert post(base_url, "/api/fan/power", {"enabled": True})["fan"]["mode"] == "on"
         assert post(base_url, "/api/fan/power", {"enabled": False})["fan"]["mode"] == "off"
+
+
+def test_nidec_endpoints_report_status_and_map_power_cutoff_modes() -> None:
+    fan = FakeNidecFan()
+    with running_server(FakeFan(), fan) as base_url:
+        with urlopen(f"{base_url}/api/nidec-fan/status", timeout=2) as response:
+            status = json.load(response)
+        full = post(base_url, "/api/nidec-fan/mode", {"mode": "full"})
+        stopped = post(base_url, "/api/nidec-fan/mode", {"mode": "stop"})
+        manual = post(base_url, "/api/nidec-fan/duty", {"duty_percent": 37})
+        automatic = post(base_url, "/api/nidec-fan/mode", {"mode": "auto"})
+
+    assert status["fan"]["pin"] == 18
+    assert full["fan"]["mode"] == "on"
+    assert full["fan"]["requested_duty_percent"] == 100
+    assert stopped["fan"]["mode"] == "manual"
+    assert stopped["fan"]["requested_duty_percent"] == 0
+    assert manual["fan"]["requested_duty_percent"] == 37
+    assert automatic["fan"]["mode"] == "auto"
+
+
+@pytest.mark.parametrize("duty", [True, -1, 101, 1.5, "50"])
+def test_nidec_manual_duty_rejects_values_outside_integer_percent(duty: object) -> None:
+    with running_server(FakeFan(), FakeNidecFan()) as base_url:
+        request = Request(
+            f"{base_url}/api/nidec-fan/duty",
+            data=json.dumps({"duty_percent": duty}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            urlopen(request, timeout=2)
+        except HTTPError as exc:
+            assert exc.code == 400
+            assert "integer from 0 to 100" in json.load(exc)["message"]
+        else:
+            raise AssertionError("invalid Nidec duty was accepted")
 
 
 def test_listener_retries_address_errors_without_stopping_temperature_control() -> None:
@@ -162,12 +236,16 @@ def test_main_starts_local_temperature_control_before_network_listener(monkeypat
         def close(self):
             events.append("close")
 
+    class NidecController(Controller):
+        pass
+
     def serve(controller, host, port):
         assert events[-1] == "start"
         events.append(("serve", host, port))
         return 0
 
     monkeypatch.setattr(gimbal_fan_api, "FanController", Controller)
+    monkeypatch.setattr(gimbal_fan_api, "NidecFanController", NidecController)
     monkeypatch.setattr(gimbal_fan_api, "serve_with_retry", serve)
     monkeypatch.setattr(
         sys,
@@ -178,8 +256,11 @@ def test_main_starts_local_temperature_control_before_network_listener(monkeypat
     assert gimbal_fan_api.main() == 0
     assert [event if isinstance(event, str) else event[0] for event in events] == [
         "create",
+        "create",
+        "start",
         "start",
         "serve",
+        "close",
         "close",
     ]
 

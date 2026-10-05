@@ -13,6 +13,7 @@ ARTIFACT_VARIABLES = {
     "tailnet-panel": "TAILNET_PANEL_ARTIFACTS",
     "gimbal-control-runtime": "CONTROL_RUNTIME_ARTIFACTS",
     "imu-observer": "IMU_OBSERVER_ARTIFACTS",
+    "fan-control": "FAN_CONTROL_ARTIFACTS",
     "camera-stream": "CAMERA_STREAM_ARTIFACTS",
 }
 

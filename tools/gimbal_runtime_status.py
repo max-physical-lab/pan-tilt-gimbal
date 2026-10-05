@@ -169,6 +169,24 @@ COMPONENTS: dict[str, dict[str, Any]] = {
         "status_file": "/run/pan-tilt-gimbal-imu-observer/status.json",
         "health_kind": "imu",
     },
+    "fan-control": {
+        "unit": "pan-tilt-gimbal-fan-api.service",
+        "current": "/opt/pan-tilt-gimbal-fan-api/current",
+        "record_root": "/var/lib/pan-tilt-gimbal-fan-api/release-history",
+        "artifact_root": "/opt/pan-tilt-gimbal-fan-api/releases",
+        "artifacts": (
+            "src/gimbalctl/__init__.py",
+            "src/gimbalctl/fan.py",
+            "src/gimbalctl/gpio.py",
+            "src/gimbalctl/release_identity.py",
+            "tools/gimbal_fan_api.py",
+            "tools/gimbal_fan_failsafe.py",
+            "tools/gimbal_fan_api_deploy.py",
+            "deploy/pan-tilt-gimbal-fan-api.service",
+            "deploy/gimbal-nidec-pwm-overlay.dts",
+        ),
+        "health_kind": "fan",
+    },
     "camera-stream": {
         "unit": "pan-tilt-gimbal-camera.service",
         "record_file": "/var/lib/pan-tilt-gimbal-camera-stream/current-release.json",
@@ -447,6 +465,8 @@ def _read_deployment_record(component: str, release_id: str | None) -> tuple[dic
     config = COMPONENTS[component]
     if component == "tailnet-panel" and release_id:
         return _read_protected_json(Path(config["record_root"]) / f"{release_id}.json")
+    if component == "fan-control" and release_id:
+        return _read_protected_json(Path(config["record_root"]) / f"{release_id}.json")
     if component == "camera-stream":
         return _read_protected_json(Path(config["record_file"]))
     return None, "legacy deployment record not persisted for this component"
@@ -497,6 +517,16 @@ def _health(component: str, unit: dict[str, str]) -> dict[str, Any]:
         api = _http_json(COMPONENTS[component]["health_url"])
         healthy = api.get("status") == "ok"
         return {"healthy": healthy, "status": api.get("status", "unreachable")}
+    if kind == "fan":
+        board = _http_json("http://100.99.30.38:8766/api/fan/status")
+        nidec = _http_json("http://100.99.30.38:8766/api/nidec-fan/status")
+        healthy = board.get("status") == "ok" and nidec.get("status") == "ok"
+        return {
+            "healthy": healthy,
+            "status": "ok" if healthy else "failed",
+            "pi_fan": board.get("fan") if isinstance(board.get("fan"), dict) else {},
+            "nidec_fans": nidec.get("fan") if isinstance(nidec.get("fan"), dict) else {},
+        }
     if kind == "imu":
         try:
             status = json.loads(Path(COMPONENTS[component]["status_file"]).read_text(encoding="utf-8"))
@@ -630,6 +660,9 @@ def _component_status(component: str) -> dict[str, Any]:
         except (OSError, json.JSONDecodeError):
             status = {}
         process_identity = status.get("runtime_release") if isinstance(status.get("runtime_release"), dict) else None
+    elif component == "fan-control":
+        response = _http_json("http://100.99.30.38:8766/api/fan/release")
+        process_identity = response.get("release") if isinstance(response.get("release"), dict) else None
     process_release = process.get("release_id") or (process_identity or {}).get("release_id")
     raw_loaded = (process_identity or {}).get("artifacts", {})
     loaded = raw_loaded if isinstance(raw_loaded, dict) else {}

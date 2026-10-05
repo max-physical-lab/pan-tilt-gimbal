@@ -34,6 +34,25 @@ def test_fan_panel_has_user_adjustable_curve_and_50_degree_default() -> None:
     assert "'/api/fan/settings'" in page
 
 
+def test_nidec_panel_separates_power_cutoff_from_speed_and_shows_sensor_failsafe() -> None:
+    page = (Path(__file__).parents[1] / "web" / "gimbal_panel.html").read_text()
+    render_nidec = page.split("function renderNidecFan(fan) {", 1)[1].split(
+        "function render(data) {", 1
+    )[0]
+
+    assert "2× Nidec W40S12BS4A5-07" in page
+    assert "Q3 電源切斷 GPIO21" in page
+    assert "Q3 共地開關" not in page
+    assert "GPIO18 PWM" in render_nidec or "requested_duty_percent" in render_nidec
+    assert "power_gate" in render_nidec
+    assert "temperature_sensors" in render_nidec
+    assert "4.7 kΩ 上拉電阻接妥前，自動模式會全速保護" in render_nidec
+    assert "未設定馬達溫度門檻；自動模式會全速保護" in render_nidec
+    assert "'/api/nidec-fan/status'" in page
+    assert "'/api/nidec-fan/mode'" in page
+    assert "'/api/nidec-fan/duty'" in page
+
+
 def test_panel_mutations_use_idempotency_and_reconcile_ambiguous_responses() -> None:
     page = (Path(__file__).parents[1] / "web" / "gimbal_panel.html").read_text()
     client = (Path(__file__).parents[1] / "web" / "gimbal_control_api_client.mjs").read_text()

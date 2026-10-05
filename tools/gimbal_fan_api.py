@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Pi mainboard cooling fan API, isolated from the gimbal motor/CAN controller."""
+"""Shared Pi and Nidec thermal fan API, isolated from motor control and CAN."""
 
 from __future__ import annotations
 
@@ -15,29 +15,60 @@ from urllib.parse import urlparse
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from gimbalctl.fan import FanController  # noqa: E402
+from gimbalctl.fan import FanController, NidecFanController  # noqa: E402
 from gimbalctl.gpio import GpioError  # noqa: E402
+from gimbalctl.release_identity import runtime_release_identity  # noqa: E402
 
 LISTENER_RETRY_SECONDS = 2.0
+RUNTIME_IDENTITY = runtime_release_identity(
+    Path(__file__),
+    component="fan-control",
+    artifact_paths=(
+        ROOT / "src/gimbalctl/fan.py",
+        ROOT / "src/gimbalctl/gpio.py",
+        ROOT / "src/gimbalctl/release_identity.py",
+        ROOT / "tools/gimbal_fan_failsafe.py",
+        ROOT / "deploy/pan-tilt-gimbal-fan-api.service",
+        ROOT / "deploy/gimbal-nidec-pwm-overlay.dts",
+    ),
+)
 
 
 class Handler(BaseHTTPRequestHandler):
     server_version = "Pan-Tilt GimbalFanAPI/2.0"
 
     def do_GET(self) -> None:
-        if urlparse(self.path).path != "/api/fan/status":
-            self._json(HTTPStatus.NOT_FOUND, {"status": "error", "message": "not found"})
+        path = urlparse(self.path).path
+        if path == "/api/fan/release":
+            self._json(HTTPStatus.OK, {"status": "ok", "release": RUNTIME_IDENTITY})
             return
-        try:
-            self._json(
-                HTTPStatus.OK,
-                {"status": "ok", "fan": self.server.controller.status()},  # type: ignore[attr-defined]
-            )
-        except GpioError as exc:
-            self._json(HTTPStatus.SERVICE_UNAVAILABLE, {"status": "error", "message": str(exc)})
+        if path == "/api/nidec-fan/status":
+            controller = getattr(self.server, "nidec_controller", None)
+            if controller is None:
+                self._json(HTTPStatus.SERVICE_UNAVAILABLE, {"status": "error", "message": "Nidec controller unavailable"})
+                return
+            try:
+                self._json(HTTPStatus.OK, {"status": "ok", "fan": controller.status()})
+            except GpioError as exc:
+                self._json(HTTPStatus.SERVICE_UNAVAILABLE, {"status": "error", "message": str(exc)})
+            return
+        if path == "/api/fan/status":
+            try:
+                self._json(
+                    HTTPStatus.OK,
+                    {"status": "ok", "fan": self.server.controller.status()},  # type: ignore[attr-defined]
+                )
+            except GpioError as exc:
+                self._json(HTTPStatus.SERVICE_UNAVAILABLE, {"status": "error", "message": str(exc)})
+            return
+        self._json(HTTPStatus.NOT_FOUND, {"status": "error", "message": "not found"})
+        return
 
     def do_POST(self) -> None:
         path = urlparse(self.path).path
+        if path.startswith("/api/nidec-fan/"):
+            self._post_nidec(path)
+            return
         if path not in {"/api/fan/mode", "/api/fan/settings", "/api/fan/power"}:
             self._json(HTTPStatus.NOT_FOUND, {"status": "error", "message": "not found"})
             return
@@ -55,6 +86,41 @@ class Handler(BaseHTTPRequestHandler):
                 if not isinstance(enabled, bool):
                     raise TypeError("enabled must be a JSON boolean")
                 fan = self.server.controller.set_enabled(enabled)  # type: ignore[attr-defined]
+            self._json(HTTPStatus.OK, {"status": "ok", "fan": fan})
+        except (UnicodeDecodeError, json.JSONDecodeError, TypeError, ValueError) as exc:
+            self._json(HTTPStatus.BAD_REQUEST, {"status": "error", "message": str(exc)})
+        except GpioError as exc:
+            self._json(HTTPStatus.SERVICE_UNAVAILABLE, {"status": "error", "message": str(exc)})
+
+    def _post_nidec(self, path: str) -> None:
+        controller = getattr(self.server, "nidec_controller", None)
+        if controller is None:
+            self._json(HTTPStatus.SERVICE_UNAVAILABLE, {"status": "error", "message": "Nidec controller unavailable"})
+            return
+        if path not in {"/api/nidec-fan/mode", "/api/nidec-fan/duty", "/api/nidec-fan/settings"}:
+            self._json(HTTPStatus.NOT_FOUND, {"status": "error", "message": "not found"})
+            return
+        try:
+            payload = self._read_object()
+            if path == "/api/nidec-fan/mode":
+                mode = payload.get("mode")
+                if mode == "auto":
+                    fan = controller.set_mode("auto")
+                elif mode == "full":
+                    fan = controller.set_mode("on")
+                elif mode == "stop":
+                    fan = controller.set_manual_duty(0)
+                else:
+                    raise ValueError("mode must be one of: auto, full, stop")
+            elif path == "/api/nidec-fan/duty":
+                duty = payload.get("duty_percent")
+                if isinstance(duty, bool) or not isinstance(duty, int):
+                    raise TypeError("duty_percent must be an integer from 0 to 100")
+                if not 0 <= duty <= 100:
+                    raise ValueError("duty_percent must be an integer from 0 to 100")
+                fan = controller.set_manual_duty(duty)
+            else:
+                fan = controller.update_settings(payload)
             self._json(HTTPStatus.OK, {"status": "ok", "fan": fan})
         except (UnicodeDecodeError, json.JSONDecodeError, TypeError, ValueError) as exc:
             self._json(HTTPStatus.BAD_REQUEST, {"status": "error", "message": str(exc)})
@@ -91,12 +157,16 @@ def main() -> int:
     args = parser.parse_args()
 
     controller = FanController(state_path=args.state_dir / "settings.json")
+    nidec_controller = NidecFanController(state_path=args.state_dir / "nidec-settings.json")
+    controller.nidec_controller = nidec_controller  # type: ignore[attr-defined]
     try:
         # Start local CPU-temperature control before waiting for the network-only
         # HTTP listener. The Tailscale address may not exist yet during boot.
         controller.start()
+        nidec_controller.start()
         return serve_with_retry(controller, args.host, args.port)
     finally:
+        nidec_controller.close()
         controller.close()
 
 
@@ -115,8 +185,9 @@ def serve_with_retry(
         try:
             server = server_factory((host, port), Handler)
             server.controller = controller  # type: ignore[attr-defined]
+            server.nidec_controller = getattr(controller, "nidec_controller", None)  # type: ignore[attr-defined]
             print(
-                f"Pi board-cooling fan API listening on http://{host}:{port}; "
+                f"Shared cooling API listening on http://{host}:{port}; "
                 "GPIO17/CAN are not used",
                 flush=True,
             )

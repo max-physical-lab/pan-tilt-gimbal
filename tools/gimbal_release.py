@@ -37,6 +37,21 @@ MIGRATION_DEPLOYER = "deploy/migrate-legacy-tft.sh"
 MIGRATION_LOCK = "/run/lock/pan-tilt-gimbal-tft-migration.lock"
 TAILNET_PANEL_DEPLOYER = "deploy/deploy-gimbal-tailnet-panel.sh"
 APPROVED_TAILNET_PANEL_DEPLOYER_SHA256 = "6702cbd1b2b50fbd312f69b7b1f1fbe2e3ecb894cae52f646d336a8878fac30a"
+FAN_CONTROL_DEPLOYER = "deploy/deploy-gimbal-fan-api.sh"
+FAN_CONTROL_ENGINE = "tools/gimbal_fan_api_deploy.py"
+APPROVED_FAN_CONTROL_DEPLOYER_SHA256 = "8b15bd93d3a7f803400c7ea4385f3aedb5f51799a89ebb0a05fc244338261c72"
+APPROVED_FAN_CONTROL_ENGINE_SHA256 = "beba3b89bf4bcbcaca9a2a56aadb6a4e850da7239862f356c19115d3ff389185"
+FAN_CONTROL_ARTIFACTS = (
+    "src/gimbalctl/__init__.py",
+    "src/gimbalctl/fan.py",
+    "src/gimbalctl/gpio.py",
+    "src/gimbalctl/release_identity.py",
+    "tools/gimbal_fan_api.py",
+    "tools/gimbal_fan_failsafe.py",
+    FAN_CONTROL_ENGINE,
+    "deploy/pan-tilt-gimbal-fan-api.service",
+    "deploy/gimbal-nidec-pwm-overlay.dts",
+)
 IMU_OBSERVER_DEPLOYER = "deploy/deploy-gimbal-imu-observer-release.sh"
 APPROVED_IMU_OBSERVER_DEPLOYER_SHA256 = "99ad2e50e0ec53405f15bf5d0788a92d0c80c2ecdc7bf0693cf27994ecfbd7d2"
 CAMERA_STREAM_DEPLOYER = "deploy/deploy-gimbal-camera-stream-release.sh"
@@ -379,6 +394,61 @@ TAILNET_PANEL_PRESERVED_SERVICES = frozenset(
         "pan-tilt-gimbal-tft-display.service",
     }
 )
+FAN_CONTROL_PREFLIGHT_CHECKS = frozenset(
+    {
+        "host_is_lyra",
+        "target_is_raspberry_pi_4",
+        "privileged_tools_available",
+        "boot_config_is_regular_and_safe",
+        "boot_overlay_directory_is_safe",
+        "candidate_archive_and_unit_validate",
+        "fan_api_is_healthy_and_cpu_settings_are_readable",
+        "cpu_fan_settings_are_valid_for_migration",
+        "motor_api_is_healthy_and_can_owner_is_ready",
+        "motor_api_pid_is_readable",
+        "gpio17_state_is_readable",
+        "fan_service_paths_are_absent_or_managed",
+        "fan_pwm_pin_is_absent_or_open_drain_gpio18",
+        "service_port_is_available_or_owned_by_fan_api",
+        "preserved_service_states_are_readable",
+        "release_lock_is_available",
+    }
+)
+FAN_CONTROL_RUNTIME_CHECKS = frozenset(
+    {
+        "fan_service_active",
+        "fan_service_enabled",
+        "active_release_link_matches",
+        "runtime_release_id_matches",
+        "runtime_artifact_hashes_match",
+        "cpu_fan_api_healthy",
+        "cpu_fan_profile_preserved",
+        "nidec_fan_api_healthy",
+        "nidec_pwm_period_is_25khz",
+        "nidec_pwm_gpio_is_open_drain_gpio18",
+        "nidec_auto_control_is_safe",
+        "q3_tracks_required_cooling_output",
+        "legacy_p900_fan_service_is_inactive",
+        "motor_api_service_unchanged",
+        "motor_api_pid_unchanged",
+        "motor_can_owner_is_healthy",
+        "gpio17_physical_state_unchanged",
+        "preserved_service_states_unchanged",
+        "nidec_pwm_overlay_is_loaded_and_persistent",
+        "one_wire_overlay_is_persistent",
+        "reboot_was_not_performed",
+    }
+)
+FAN_CONTROL_PRESERVED_SERVICES = frozenset(
+    {
+        "pan-tilt-gimbal-api.service",
+        "pan-tilt-gimbal-control.service",
+        "pan-tilt-gimbal-panel.service",
+        "pan-tilt-gimbal-imu-observer.service",
+        "pan-tilt-gimbal-tft-display.service",
+        "pan-tilt-gimbal-tft-backlight.service",
+    }
+)
 MIGRATION_ARTIFACTS = (
     "tools/gimbal_tft_display.py",
     "deploy/pan-tilt-gimbal-tft-display.service",
@@ -481,16 +551,21 @@ COMPONENTS: dict[str, dict[str, Any]] = {
         "reason": None,
     },
     "fan-control": {
-        "description": "Cooling fan API and GPIO26 control",
+        "description": "Shared Pi and Nidec fan API, PWM, power gate, and temperature inputs",
         "host": LYRA_HOST,
         "target": LYRA_TARGET,
-        "services": [_service("pan-tilt-gimbal-fan-api.service", "restart")],
-        "deployer": "deploy/deploy-gimbal-fan-control.sh",
-        "artifact_paths": [],
+        "services": [
+            _service("p900-fan-api.service", "stop"),
+            _service("pan-tilt-gimbal-fan-api.service", "enable-and-start"),
+        ],
+        "deployer": FAN_CONTROL_DEPLOYER,
+        "artifact_paths": list(FAN_CONTROL_ARTIFACTS),
         "generated_artifacts": [],
-        "deployer_sha256": None,
-        "supported": False,
-        "reason": "No release adapter is approved for fan wiring and GPIO configuration.",
+        "deployer_sha256": APPROVED_FAN_CONTROL_DEPLOYER_SHA256,
+        "adapter_engine": FAN_CONTROL_ENGINE,
+        "adapter_engine_sha256": APPROVED_FAN_CONTROL_ENGINE_SHA256,
+        "supported": True,
+        "reason": None,
     },
     "camera-stream": {
         "description": "Raspberry Pi Camera Module stream",
@@ -770,7 +845,12 @@ SERVICE_ACTION_ALLOWLIST: dict[str, frozenset[tuple[str, str]]] = {
         }
     ),
     "imu-observer": frozenset({("pan-tilt-gimbal-imu-observer.service", "restart")}),
-    "fan-control": frozenset({("pan-tilt-gimbal-fan-api.service", "restart")}),
+    "fan-control": frozenset(
+        {
+            ("p900-fan-api.service", "stop"),
+            ("pan-tilt-gimbal-fan-api.service", "enable-and-start"),
+        }
+    ),
     "camera-stream": frozenset({("pan-tilt-gimbal-camera.service", "install-disabled")}),
     "gpio-safety": frozenset({("p900-gpio-safe-off.service", "never-restart")}),
     "network-watchdog": frozenset(
@@ -893,8 +973,11 @@ GIMBAL_API_PATHS = {
 FAN_PATHS = {
     "src/gimbalctl/fan.py",
     "tools/gimbal_fan_api.py",
+    FAN_CONTROL_ENGINE,
     "tools/gimbal_fan_failsafe.py",
     "deploy/pan-tilt-gimbal-fan-api.service",
+    "deploy/gimbal-nidec-pwm-overlay.dts",
+    FAN_CONTROL_DEPLOYER,
     "deploy/deploy-gimbal-fan-control.sh",
 }
 OBSERVER_PATHS = {
@@ -1427,6 +1510,32 @@ def _component_supported(
             reasons.append("The complete five-file migration artifact set is unavailable.")
         if firmware_hash is None:
             reasons.append("A deterministic generated firmware hash could not be established.")
+    elif component_id == "fan-control":
+        if commit != head_at_plan:
+            reasons.append("The fan-control adapter reads checked-out HEAD; candidate must be HEAD.")
+        if (
+            deployer is None
+            or deployer.get("path") != FAN_CONTROL_DEPLOYER
+            or deployer.get("sha256") != APPROVED_FAN_CONTROL_DEPLOYER_SHA256
+            or deployer.get("mode") != "100755"
+        ):
+            reasons.append("The shared fan-control release wrapper is absent or does not match its pinned hash.")
+        if (
+            adapter_engine_record is None
+            or adapter_engine_record.get("path") != FAN_CONTROL_ENGINE
+            or adapter_engine_record.get("sha256") != APPROVED_FAN_CONTROL_ENGINE_SHA256
+            or adapter_engine_record.get("mode") != "100644"
+        ):
+            reasons.append("The shared fan-control release engine is absent or does not match its pinned hash.")
+        if any(item["change"] == "D" for item in changed):
+            reasons.append("The shared fan-control adapter does not support deleting runtime artifacts.")
+        if [item.get("path") for item in artifacts] != list(FAN_CONTROL_ARTIFACTS) or any(
+            item.get("sha256") is None for item in artifacts
+        ):
+            reasons.append("The exact shared fan-control artifact closure is unavailable.")
+        changed_paths = {item["path"] for item in changed}
+        if not changed_paths.issubset(set(FAN_CONTROL_ARTIFACTS) | {FAN_CONTROL_DEPLOYER}):
+            reasons.append("The fan-control release contains paths outside its reviewed runtime closure.")
     elif component_id == "tailnet-panel":
         if commit != head_at_plan:
             reasons.append("The tailnet panel deployer reads the checked-out HEAD; candidate must be HEAD.")
@@ -1596,6 +1705,29 @@ def build_manifest(
                         "derived_from": "tools/gimbal_tft_display.py",
                     }
                 )
+        elif component_id == "fan-control":
+            closure = set(FAN_CONTROL_ARTIFACTS) | {FAN_CONTROL_DEPLOYER}
+            dirty_closure = sorted(dirty.intersection(candidate_paths | closure))
+            if dirty_closure:
+                raise ReleaseError("Dirty candidate or shared fan-control artifact path(s): " + ", ".join(dirty_closure))
+            for path in FAN_CONTROL_ARTIFACTS:
+                artifact_records.append(_artifact_record(git, commit, path))
+            deployer_file = git.file_at(commit, FAN_CONTROL_DEPLOYER)
+            if deployer_file is not None:
+                mode, content = deployer_file
+                deployer_record = {
+                    "path": FAN_CONTROL_DEPLOYER,
+                    "mode": mode,
+                    "sha256": hashlib.sha256(content).hexdigest(),
+                }
+            engine_file = git.file_at(commit, FAN_CONTROL_ENGINE)
+            if engine_file is not None:
+                mode, content = engine_file
+                adapter_engine_record = {
+                    "path": FAN_CONTROL_ENGINE,
+                    "mode": mode,
+                    "sha256": hashlib.sha256(content).hexdigest(),
+                }
         elif component_id == "tailnet-panel":
             closure = set(TAILNET_PANEL_ARTIFACTS) | {TAILNET_PANEL_DEPLOYER}
             dirty_closure = sorted(dirty.intersection(candidate_paths | closure))
@@ -1705,13 +1837,13 @@ def build_manifest(
                 ],
                 "deployer": deployer_record,
                 "transfer_artifacts": artifact_records
-                if component_id in {"legacy-tft-migration", "gimbal-control-runtime", "tailnet-panel", "imu-observer", "camera-stream"}
+                if component_id in {"legacy-tft-migration", "gimbal-control-runtime", "tailnet-panel", "imu-observer", "camera-stream", "fan-control"}
                 else [],
                 "apply_supported": supported,
                 "refusal_reasons": refusal_reasons,
                 "introduced_by": spec.get("introduced_by"),
             }
-        if component_id in {"gimbal-control-runtime", "camera-stream"}:
+        if component_id in {"gimbal-control-runtime", "camera-stream", "fan-control"}:
             component_record["adapter_engine"] = adapter_engine_record
         component_records.append(component_record)
 
@@ -1945,6 +2077,7 @@ def _load_preflight(path: Path, manifest: dict[str, Any], *, now: datetime | Non
     expected_checks = {
         "legacy-tft-migration": MIGRATION_PREFLIGHT_CHECKS,
         "gimbal-control-runtime": CONTROL_RUNTIME_PREFLIGHT_CHECKS,
+        "fan-control": FAN_CONTROL_PREFLIGHT_CHECKS,
         "tailnet-panel": TAILNET_PANEL_PREFLIGHT_CHECKS,
         "imu-observer": IMU_OBSERVER_PREFLIGHT_CHECKS,
         "camera-stream": CAMERA_STREAM_PREFLIGHT_CHECKS,
@@ -1970,6 +2103,13 @@ def _tailnet_panel_component(manifest: dict[str, Any]) -> dict[str, Any]:
     matches = [component for component in manifest["components"] if component["id"] == "tailnet-panel"]
     if len(matches) != 1:
         raise ReleaseError("This operation requires exactly one Lyra tailnet-panel component.")
+    return matches[0]
+
+
+def _fan_control_component(manifest: dict[str, Any]) -> dict[str, Any]:
+    matches = [component for component in manifest["components"] if component["id"] == "fan-control"]
+    if len(matches) != 1:
+        raise ReleaseError("This operation requires exactly one shared fan-control component.")
     return matches[0]
 
 
@@ -2002,6 +2142,10 @@ def _release_id(component: dict[str, Any], commit: str) -> str:
         if set(files) != set(MIGRATION_ARTIFACTS) | {GENERATED_FIRMWARE_PATH}:
             raise ReleaseError("Migration transfer set differs from the reviewed exact artifact list.")
         paths = (*MIGRATION_ARTIFACTS, GENERATED_FIRMWARE_PATH)
+    elif component.get("id") == "fan-control":
+        if set(files) != set(FAN_CONTROL_ARTIFACTS):
+            raise ReleaseError("Fan-control transfer set differs from the reviewed exact artifact list.")
+        paths = FAN_CONTROL_ARTIFACTS
     elif component.get("id") == "tailnet-panel":
         if set(files) != set(TAILNET_PANEL_ARTIFACTS):
             raise ReleaseError("Lyra panel transfer set differs from the reviewed exact artifact list.")
@@ -2607,6 +2751,92 @@ def _control_runtime_preflight_receipt(manifest: dict[str, Any], remote: dict[st
     return receipt
 
 
+def _fan_control_preflight_receipt(manifest: dict[str, Any], remote: dict[str, Any]) -> dict[str, Any]:
+    checks = remote.get("checks")
+    if not isinstance(checks, dict):
+        raise ReleaseError("Lyra shared fan-control preflight returned no checks.")
+    receipt = {
+        "schema": PREFLIGHT_SCHEMA,
+        "manifest_sha256": manifest["manifest_sha256"],
+        "selection_sha256": manifest["runtime_selection"]["selection_sha256"],
+        "ancillary_service_effects": _selected_runtime_component(manifest)["ancillary_service_effects"],
+        "created_at_utc": _now_utc(),
+        "host": LYRA_HOST,
+        "target": LYRA_TARGET,
+        "component_id": "fan-control",
+        "passed": remote.get("passed") is True
+        and set(checks) == FAN_CONTROL_PREFLIGHT_CHECKS
+        and all(value is True for value in checks.values()),
+        "checks": checks,
+        "evidence": remote.get("evidence", {}),
+    }
+    receipt["preflight_sha256"] = _record_digest(receipt, "preflight_sha256")
+    return receipt
+
+
+def _run_fan_control_adapter(
+    root: Path,
+    mode: str,
+    component: dict[str, Any],
+    commit: str,
+    *,
+    backup: str | None = None,
+) -> dict[str, Any]:
+    if mode not in {"preflight", "apply", "verify", "rollback"}:
+        raise ReleaseError("Unsupported shared fan-control adapter operation.")
+    deployer = component.get("deployer")
+    engine = component.get("adapter_engine")
+    if (
+        not isinstance(deployer, dict)
+        or deployer.get("path") != FAN_CONTROL_DEPLOYER
+        or deployer.get("sha256") != APPROVED_FAN_CONTROL_DEPLOYER_SHA256
+        or not isinstance(engine, dict)
+        or engine.get("path") != FAN_CONTROL_ENGINE
+        or engine.get("sha256") != APPROVED_FAN_CONTROL_ENGINE_SHA256
+    ):
+        raise ReleaseError("Manifest does not name the reviewed shared fan-control adapter.")
+    wrapper_path = root / FAN_CONTROL_DEPLOYER
+    engine_path = root / FAN_CONTROL_ENGINE
+    if (
+        not wrapper_path.is_file()
+        or not os.access(wrapper_path, os.X_OK)
+        or hashlib.sha256(wrapper_path.read_bytes()).hexdigest() != APPROVED_FAN_CONTROL_DEPLOYER_SHA256
+        or not engine_path.is_file()
+        or hashlib.sha256(engine_path.read_bytes()).hexdigest() != APPROVED_FAN_CONTROL_ENGINE_SHA256
+    ):
+        raise ReleaseError("Local shared fan-control adapter files differ from their reviewed hashes.")
+    release_id = _release_id(component, commit)
+    if mode == "rollback":
+        if not backup:
+            raise ReleaseError("Shared fan-control rollback requires its receipt-bound backup directory.")
+        arguments = ["bash", str(wrapper_path), mode, release_id, "-", "-", backup]
+    else:
+        pairs = [f"{item['path']}={item['sha256']}" for item in component["transfer_artifacts"]]
+        arguments = ["bash", str(wrapper_path), mode, release_id, commit, "-", "-", *pairs]
+    try:
+        completed = subprocess.run(
+            arguments,
+            cwd=root,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=180,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise ReleaseError(f"Shared fan-control adapter could not complete: {error}") from error
+    stdout = _decode(completed.stdout)
+    stderr = _decode(completed.stderr)
+    try:
+        payload = json.loads(stdout)
+    except json.JSONDecodeError as error:
+        raise ReleaseError(f"Shared fan-control adapter returned malformed JSON: {stderr.strip() or stdout.strip()}") from error
+    if not isinstance(payload, dict):
+        raise ReleaseError("Shared fan-control adapter result must be a JSON object.")
+    if completed.returncode not in ({0, 1} if mode in {"preflight", "verify"} else {0}):
+        raise ReleaseError("Shared fan-control adapter failed: " + str(payload.get("error") or stderr.strip()))
+    return payload
+
+
 def _run_tailnet_panel_adapter(
     root: Path,
     mode: str,
@@ -2941,6 +3171,7 @@ def verify_release(root: Path, manifest: dict[str, Any], *, preflight: bool = Fa
         if len(runtime_components) != 1 or runtime_components[0]["id"] not in {
             "legacy-tft-migration",
             "gimbal-control-runtime",
+            "fan-control",
             "tailnet-panel",
             "imu-observer",
             "camera-stream",
@@ -2953,6 +3184,8 @@ def verify_release(root: Path, manifest: dict[str, Any], *, preflight: bool = Fa
             if runtime_components[0]["id"] == "legacy-tft-migration"
             else _control_runtime_component(manifest)
             if runtime_components[0]["id"] == "gimbal-control-runtime"
+            else _fan_control_component(manifest)
+            if runtime_components[0]["id"] == "fan-control"
             else _tailnet_panel_component(manifest)
             if runtime_components[0]["id"] == "tailnet-panel"
             else _camera_stream_component(manifest)
@@ -2970,6 +3203,9 @@ def verify_release(root: Path, manifest: dict[str, Any], *, preflight: bool = Fa
         elif component["id"] == "gimbal-control-runtime":
             remote = _run_control_runtime_adapter(root, "preflight", component, manifest["commit"])
             result = _control_runtime_preflight_receipt(manifest, remote)
+        elif component["id"] == "fan-control":
+            remote = _run_fan_control_adapter(root, "preflight", component, manifest["commit"])
+            result = _fan_control_preflight_receipt(manifest, remote)
         elif component["id"] == "camera-stream":
             remote = _run_camera_stream_adapter(root, "preflight", component, manifest["commit"])
             result = _camera_stream_preflight_receipt(manifest, remote)
@@ -3019,6 +3255,26 @@ def verify_release(root: Path, manifest: dict[str, Any], *, preflight: bool = Fa
                 "running_release_identity": remote.get("process", {}),
                 "api_status": remote.get("api_status", {}),
                 "services": remote.get("services", {}),
+                "rollback_supported": remote.get("rollback_supported") is True,
+            }
+        elif component["id"] == "fan-control":
+            remote = _run_fan_control_adapter(root, "verify", component, manifest["commit"])
+            report = {
+                "id": component["id"],
+                "host": component["host"],
+                "expected_release_identity": _release_id(component, manifest["commit"]),
+                "source_commit": manifest["commit"],
+                "passed": remote.get("passed") is True,
+                "checks": remote.get("checks", {}),
+                "running_release_identity": remote.get("evidence", {}).get("runtime_release", {}),
+                "fan_status": {
+                    "pi_board": remote.get("evidence", {}).get("board_fan", {}),
+                    "nidec_pair": remote.get("evidence", {}).get("nidec_fan", {}),
+                    "gpio18_pwm": remote.get("evidence", {}).get("pwm", {}),
+                },
+                "motor_api": remote.get("evidence", {}).get("motor_api", {}),
+                "gpio17": remote.get("evidence", {}).get("gpio17", {}),
+                "preserved_services": remote.get("evidence", {}).get("preserved_services", {}),
                 "rollback_supported": remote.get("rollback_supported") is True,
             }
         elif component["id"] == "tailnet-panel":
@@ -3192,6 +3448,88 @@ def _apply_tailnet_panel_release(
             "gpio17_unchanged": True,
             "temporary_experiments_stopped": False,
             "can_or_motor_commands_sent": False,
+        },
+    }
+    receipt["receipt_sha256"] = _record_digest(receipt, "receipt_sha256")
+    _atomic_write_new(receipt_path, (json.dumps(receipt, indent=2, sort_keys=True) + "\n").encode("utf-8"))
+    return {"receipt": receipt, "deployer_result": payload}
+
+
+def _apply_fan_control_release(
+    root: Path,
+    manifest: dict[str, Any],
+    preflight_path: Path,
+    receipt_path: Path,
+) -> dict[str, Any]:
+    component = _fan_control_component(manifest)
+    if not component["apply_supported"]:
+        raise ReleaseError("Shared fan-control apply is not supported: " + "; ".join(component["refusal_reasons"]))
+    runtime_components = _runtime_components_for_operation(manifest, require_selection=True)
+    if len(runtime_components) != 1 or runtime_components[0]["id"] != "fan-control":
+        raise ReleaseError("Fan-control apply requires exactly one runtime component and no mixed service release.")
+    if [item.get("path") for item in component["transfer_artifacts"]] != list(FAN_CONTROL_ARTIFACTS):
+        raise ReleaseError("Manifest does not contain the exact shared fan-control artifact closure.")
+    preflight = _load_preflight(preflight_path, manifest)
+    if preflight.get("component_id") != "fan-control":
+        raise ReleaseError("Preflight receipt is not for the shared fan-control component.")
+    if not receipt_path.parent.is_dir() or not os.access(receipt_path.parent, os.W_OK | os.X_OK):
+        raise ReleaseError(f"Receipt parent directory is not writable: {receipt_path.parent}")
+    if receipt_path.exists() or receipt_path.is_symlink():
+        raise ReleaseError(f"Receipt already exists; refusing to overwrite it: {receipt_path}")
+
+    payload = _run_fan_control_adapter(root, "apply", component, manifest["commit"])
+    checks = payload.get("checks")
+    release_id = _release_id(component, manifest["commit"])
+    if (
+        payload.get("status") != "success"
+        or payload.get("release_id") != release_id
+        or payload.get("rollback_supported") is not True
+        or payload.get("gpio17_or_can_commands_sent") is not False
+        or payload.get("reboot_performed") is not False
+        or payload.get("boot_persistence_verified") is not False
+        or not isinstance(checks, dict)
+        or set(checks) != FAN_CONTROL_RUNTIME_CHECKS
+        or not all(value is True for value in checks.values())
+    ):
+        failed_checks = sorted(key for key, value in checks.items() if value is not True) if isinstance(checks, dict) else None
+        raise ReleaseError(
+            "Lyra fan adapter returned success without the exact cooling, open-drain PWM, motor-state-preservation, "
+            "and service-interference receipt. "
+            + json.dumps({"failed_checks": failed_checks, "error": str(payload.get("error", ""))[:500]}, sort_keys=True)
+        )
+    backup_directory = payload.get("backup_directory")
+    if (
+        not isinstance(backup_directory, str)
+        or re.fullmatch(
+            rf"/var/backups/pan-tilt-gimbal-fan-api/[0-9]{{8}}T[0-9]{{6}}Z-{release_id[:12]}",
+            backup_directory,
+        ) is None
+    ):
+        raise ReleaseError("Lyra fan adapter returned no valid rollback backup directory.")
+    preserved = payload.get("preserved_services")
+    if not isinstance(preserved, dict) or set(preserved) != FAN_CONTROL_PRESERVED_SERVICES:
+        raise ReleaseError("Lyra fan adapter returned an incomplete preserved-service snapshot.")
+
+    receipt = {
+        "schema": RECEIPT_SCHEMA,
+        "status": "success",
+        "created_at_utc": _now_utc(),
+        "manifest_sha256": manifest["manifest_sha256"],
+        "selection_sha256": manifest["runtime_selection"]["selection_sha256"],
+        "commit": manifest["commit"],
+        "component_ids": ["fan-control"],
+        "release_id": release_id,
+        "target": LYRA_TARGET,
+        "service_actions": component["services"],
+        "backup": {"known": True, "directory": backup_directory},
+        "rollback_supported": True,
+        "reboot_performed": False,
+        "boot_persistence_verified": False,
+        "safety_receipts": {
+            "gpio17_unchanged": True,
+            "can_or_motor_commands_sent": False,
+            "cpu_fan_profile_preserved": True,
+            "both_fan_groups_controlled_by_shared_service": True,
         },
     }
     receipt["receipt_sha256"] = _record_digest(receipt, "receipt_sha256")
@@ -3489,6 +3827,8 @@ def apply_release(
     runtime_components = _runtime_components_for_operation(manifest, require_selection=True)
     if len(runtime_components) == 1 and runtime_components[0]["id"] == "gimbal-control-runtime":
         return _apply_control_runtime_release(root, manifest, preflight_path, receipt_path)
+    if len(runtime_components) == 1 and runtime_components[0]["id"] == "fan-control":
+        return _apply_fan_control_release(root, manifest, preflight_path, receipt_path)
     if len(runtime_components) == 1 and runtime_components[0]["id"] == "tailnet-panel":
         return _apply_tailnet_panel_release(root, manifest, preflight_path, receipt_path)
     if len(runtime_components) == 1 and runtime_components[0]["id"] == "imu-observer":
@@ -3662,7 +4002,7 @@ def _validate_success_receipt(receipt: dict[str, Any]) -> None:
     if receipt.get("status") != "success":
         raise ReleaseError("Rollback requires a successful, verified release receipt.")
     component_ids = receipt.get("component_ids")
-    if component_ids not in (["legacy-tft-migration"], ["gimbal-control-runtime"], ["tailnet-panel"], ["imu-observer"], ["camera-stream"]):
+    if component_ids not in (["legacy-tft-migration"], ["gimbal-control-runtime"], ["tailnet-panel"], ["imu-observer"], ["camera-stream"], ["fan-control"]):
         raise ReleaseError("Rollback is supported only for component_ids naming one approved Lyra runtime component.")
     component_id = component_ids[0]
     if component_id == "gimbal-control-runtime" and "selection_sha256" in receipt:
@@ -3714,6 +4054,8 @@ def _validate_success_receipt(receipt: dict[str, Any]) -> None:
         if component_id == "legacy-tft-migration"
         else "/home/chenliangyu/pan-tilt-gimbal/releases/control-runtime-backups"
         if component_id == "gimbal-control-runtime"
+        else "/var/backups/pan-tilt-gimbal-fan-api"
+        if component_id == "fan-control"
         else "/var/backups/pan-tilt-gimbal-imu-observer"
         if component_id == "imu-observer"
         else "/var/backups/pan-tilt-gimbal-camera-stream"
@@ -3742,6 +4084,11 @@ def _validate_success_receipt(receipt: dict[str, Any]) -> None:
         "recording_enabled": False,
         "can_or_motor_commands_sent": False,
     } if component_id == "camera-stream" else {
+        "gpio17_unchanged": True,
+        "can_or_motor_commands_sent": False,
+        "cpu_fan_profile_preserved": True,
+        "both_fan_groups_controlled_by_shared_service": True,
+    } if component_id == "fan-control" else {
         "gpio17_unchanged": True,
         "temporary_experiments_stopped": False,
         "can_or_motor_commands_sent": False,
@@ -3846,6 +4193,26 @@ def rollback_release(receipt_path: Path, *, root: Path | None = None) -> dict[st
                 "--backup",
                 receipt_value["backup"]["directory"],
             ]
+        elif component_id == "fan-control":
+            wrapper_path = repository_root / FAN_CONTROL_DEPLOYER
+            engine_path = repository_root / FAN_CONTROL_ENGINE
+            if (
+                not wrapper_path.is_file()
+                or not os.access(wrapper_path, os.X_OK)
+                or hashlib.sha256(wrapper_path.read_bytes()).hexdigest() != APPROVED_FAN_CONTROL_DEPLOYER_SHA256
+                or not engine_path.is_file()
+                or hashlib.sha256(engine_path.read_bytes()).hexdigest() != APPROVED_FAN_CONTROL_ENGINE_SHA256
+            ):
+                raise ReleaseError("Shared fan-control rollback adapter files differ from their reviewed hashes.")
+            command = [
+                "bash",
+                str(wrapper_path),
+                "rollback",
+                receipt_value["release_id"],
+                "-",
+                "-",
+                receipt_value["backup"]["directory"],
+            ]
         elif component_id == "imu-observer":
             backup = receipt_value["backup"]["directory"]
             command = [
@@ -3885,12 +4252,12 @@ def rollback_release(receipt_path: Path, *, root: Path | None = None) -> dict[st
                 check=False,
             )
         except OSError as error:
-            label = "Legacy TFT" if component_id == "legacy-tft-migration" else "Gimbal control runtime" if component_id == "gimbal-control-runtime" else "Camera stream" if component_id == "camera-stream" else "IMU observer" if component_id == "imu-observer" else "Lyra panel"
+            label = "Legacy TFT" if component_id == "legacy-tft-migration" else "Gimbal control runtime" if component_id == "gimbal-control-runtime" else "Camera stream" if component_id == "camera-stream" else "shared fan control" if component_id == "fan-control" else "IMU observer" if component_id == "imu-observer" else "Lyra panel"
             raise ReleaseError(f"{label} rollback deployer could not be started: {error}") from error
         if completed.returncode != 0:
             stdout = _decode(completed.stdout) if isinstance(completed.stdout, bytes) else str(completed.stdout)
             stderr = _decode(completed.stderr) if isinstance(completed.stderr, bytes) else str(completed.stderr)
-            label = "Legacy TFT" if component_id == "legacy-tft-migration" else "Gimbal control runtime" if component_id == "gimbal-control-runtime" else "Camera stream" if component_id == "camera-stream" else "IMU observer" if component_id == "imu-observer" else "Lyra panel"
+            label = "Legacy TFT" if component_id == "legacy-tft-migration" else "Gimbal control runtime" if component_id == "gimbal-control-runtime" else "Camera stream" if component_id == "camera-stream" else "shared fan control" if component_id == "fan-control" else "IMU observer" if component_id == "imu-observer" else "Lyra panel"
             raise ReleaseError(
                 f"{label} rollback deployer failed; the local receipt was not changed.\n"
                 + (stderr.strip() or stdout.strip())
@@ -3933,6 +4300,23 @@ def rollback_release(receipt_path: Path, *, root: Path | None = None) -> dict[st
                 or rollback_result.get("can_or_motor_commands_sent") is not False
             ):
                 raise ReleaseError("Camera-stream rollback output was ambiguous; receipt was not changed.")
+        elif component_id == "fan-control":
+            try:
+                rollback_result = json.loads(_decode(completed.stdout))
+            except json.JSONDecodeError as error:
+                raise ReleaseError("Shared fan-control rollback output was malformed; receipt was not changed.") from error
+            if (
+                not isinstance(rollback_result, dict)
+                or rollback_result.get("status") != "rolled_back"
+                or rollback_result.get("passed") is not True
+                or rollback_result.get("release_id") != receipt_value["release_id"]
+                or rollback_result.get("gpio17_unchanged") is not True
+                or rollback_result.get("can_or_motor_commands_sent") is not False
+                or rollback_result.get("prior_fan_service_restored") is not True
+                or rollback_result.get("cpu_settings_restored") is not True
+                or rollback_result.get("preserved_services_restored") is not True
+            ):
+                raise ReleaseError("Shared fan-control rollback output was ambiguous; receipt was not changed.")
         elif component_id == "gimbal-control-runtime":
             try:
                 rollback_result = json.loads(_decode(completed.stdout))
@@ -4055,6 +4439,7 @@ def main(argv: list[str] | None = None, *, root: Path | None = None) -> int:
                     "tailnet-panel": TAILNET_PANEL_ARTIFACTS,
                     "gimbal-control-runtime": CONTROL_RUNTIME_ARTIFACTS,
                     "imu-observer": IMU_OBSERVER_ARTIFACTS,
+                    "fan-control": FAN_CONTROL_ARTIFACTS,
                     "camera-stream": CAMERA_STREAM_ARTIFACTS,
                 },
             )

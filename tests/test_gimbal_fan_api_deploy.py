@@ -1,0 +1,184 @@
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+from tools import gimbal_fan_api_deploy as deploy
+
+
+def _nidec_status(*, ready: bool, failsafe: bool, duty: float, gate_on: bool) -> dict:
+    readings = [
+        {"id": f"28-00000000000{index}", "available": ready, "temperature_c": 25.0 if ready else None}
+        for index in (1, 2)
+    ]
+    return {
+        "mode": "auto",
+        "failsafe": failsafe,
+        "requested_duty_percent": int(duty),
+        "duty_percent": duty,
+        "temperature_available": ready,
+        "automatic_profile_configured": ready,
+        "temperature_sensors": {
+            "expected_count": 2,
+            "all_available": ready,
+            "readings": readings,
+        },
+        "power_gate": {"gpio": 21, "enabled": gate_on},
+    }
+
+
+def test_artifact_parser_requires_exact_ordered_runtime_closure() -> None:
+    values = [f"{path}={'a' * 64}" for path in deploy.ARTIFACT_PATHS]
+
+    assert tuple(deploy._parse_artifacts(values)) == deploy.ARTIFACT_PATHS
+
+    try:
+        deploy._parse_artifacts(values[:-1])
+    except deploy.DeployError as error:
+        assert "exact artifact closure" in str(error)
+    else:
+        raise AssertionError("an incomplete artifact closure must be refused")
+
+
+def test_fan_port_is_only_accepted_when_owned_by_previous_fan_service() -> None:
+    listener = 'LISTEN 0 5 100.99.30.38:8766 0.0.0.0:* users:(("python3",pid=1234,fd=3))'
+
+    assert deploy._fan_port_owned_by_previous_service("", None)
+    assert deploy._fan_port_owned_by_previous_service(listener, 1234)
+    assert not deploy._fan_port_owned_by_previous_service(listener, 1235)
+    assert not deploy._fan_port_owned_by_previous_service(listener.replace("pid=1234", "pid=1234"), None)
+    assert not deploy._fan_port_owned_by_previous_service(listener + "\n" + listener.replace("8766", "8766"), 1234)
+
+
+def test_auto_control_accepts_the_missing_sensor_full_speed_failsafe() -> None:
+    status = _nidec_status(ready=False, failsafe=True, duty=100, gate_on=True)
+
+    assert deploy._nidec_auto_control_is_safe(status)
+    assert deploy._q3_tracks_required_output(status)
+
+
+def test_auto_control_accepts_a_valid_two_sensor_temperature_curve() -> None:
+    status = _nidec_status(ready=True, failsafe=False, duty=45, gate_on=True)
+
+    assert deploy._nidec_auto_control_is_safe(status)
+    assert deploy._q3_tracks_required_output(status)
+
+
+def test_auto_control_rejects_missing_sensor_without_full_speed_failsafe() -> None:
+    status = _nidec_status(ready=False, failsafe=True, duty=55, gate_on=True)
+
+    assert not deploy._nidec_auto_control_is_safe(status)
+
+
+def test_auto_control_rejects_ready_sensor_set_with_stale_temperature() -> None:
+    status = _nidec_status(ready=True, failsafe=False, duty=0, gate_on=False)
+    status["temperature_available"] = False
+
+    assert not deploy._nidec_auto_control_is_safe(status)
+    assert deploy._q3_tracks_required_output(status)
+
+
+def test_q3_must_match_the_applied_output_not_only_the_requested_duty() -> None:
+    status = _nidec_status(ready=True, failsafe=False, duty=0, gate_on=True)
+
+    assert not deploy._q3_tracks_required_output(status)
+
+
+def test_previous_cpu_fan_profile_is_read_without_reinterpreting_values() -> None:
+    fan = {
+        "settings": {
+            "start_temperature_c": 60,
+            "target_temperature_c": 70,
+            "minimum_duty_percent": 45,
+            "hysteresis_c": 5,
+        }
+    }
+
+    assert deploy._cpu_settings(fan) == fan["settings"]
+
+
+def _patch_managed_paths(monkeypatch, root: Path) -> tuple[Path, Path]:
+    release_root = root / "opt" / "fan"
+    unit_path = root / "etc" / "systemd" / "system" / "pan-tilt-gimbal-fan-api.service"
+    state_root = root / "var" / "lib" / "fan"
+    backup_root = root / "var" / "backups" / "fan"
+    lock_path = root / "run" / "lock" / "fan.lock"
+    for path in (release_root.parent, unit_path.parent, state_root.parent, backup_root.parent, lock_path.parent):
+        path.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(deploy, "RELEASE_ROOT", release_root)
+    monkeypatch.setattr(deploy, "UNIT_PATH", unit_path)
+    monkeypatch.setattr(deploy, "STATE_ROOT", state_root)
+    monkeypatch.setattr(deploy, "BACKUP_ROOT", backup_root)
+    monkeypatch.setattr(deploy, "LOCK_PATH", lock_path)
+    return release_root, backup_root
+
+
+def test_managed_service_paths_allow_only_current_symlink_into_releases(tmp_path: Path, monkeypatch) -> None:
+    release_root, _ = _patch_managed_paths(monkeypatch, tmp_path)
+    releases = release_root / "releases"
+    releases.mkdir(parents=True)
+    release_id = "a" * 64
+    (releases / release_id).mkdir()
+
+    assert deploy._service_paths_safe()
+    (release_root / "current").symlink_to(releases / release_id)
+    assert deploy._service_paths_safe()
+
+    (release_root / "current").unlink()
+    (release_root / "current").symlink_to(tmp_path / "outside")
+    assert not deploy._service_paths_safe()
+
+
+def test_managed_service_paths_reject_symlinked_roots_and_units(tmp_path: Path, monkeypatch) -> None:
+    release_root, _ = _patch_managed_paths(monkeypatch, tmp_path)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    release_root.symlink_to(outside)
+    assert not deploy._service_paths_safe()
+
+    release_root.unlink()
+    release_root.mkdir()
+    unit_path = deploy.UNIT_PATH
+    unit_path.symlink_to(tmp_path / "unit")
+    assert not deploy._service_paths_safe()
+
+
+def test_rollback_snapshot_must_be_sealed_for_release_and_direct_backup_child(tmp_path: Path, monkeypatch) -> None:
+    _, backup_root = _patch_managed_paths(monkeypatch, tmp_path)
+    release_id = "b" * 64
+    backup_dir = backup_root / f"20261005T000000Z-{release_id[:12]}"
+    backup_dir.mkdir(parents=True)
+    record = deploy._seal(
+        {
+            "schema": "pan-tilt-gimbal.fan-release-backup.v1",
+            "release_id": release_id,
+            "snapshots": {
+                "unit": {"kind": "absent"},
+                "boot_config": {"kind": "absent"},
+                "release_env": {"kind": "absent"},
+                "board_settings": {"kind": "absent"},
+                "nidec_settings": {"kind": "absent"},
+                "nidec_overlay": {"kind": "absent"},
+                "current_link": {"kind": "absent"},
+                "fan_service_before": {},
+                "legacy_fan_service_before": {},
+                "preserved_services_before": {},
+                "motor_api_pid_before": None,
+                "gpio17_before": None,
+                "cpu_settings_before": None,
+                "nidec_fan_status_before": None,
+                "nidec_overlay_loaded_before": False,
+                "w1_overlay_loaded_before": False,
+            },
+        },
+        "record_sha256",
+    )
+    (backup_dir / "snapshot.json").write_text(json.dumps(record), encoding="utf-8")
+
+    assert deploy._read_snapshot(str(backup_dir), release_id) == record["snapshots"]
+    with pytest.raises(deploy.DeployError, match="direct-child"):
+        deploy._read_snapshot(str(backup_dir), "c" * 64)
+    with pytest.raises(deploy.DeployError, match="direct-child"):
+        deploy._read_snapshot(str(backup_dir / ".." / "backup"), release_id)

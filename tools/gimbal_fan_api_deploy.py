@@ -1,0 +1,1420 @@
+#!/usr/bin/env python3
+"""Manifest-bound, reversible Lyra release adapter for shared fan control."""
+
+from __future__ import annotations
+
+import argparse
+from datetime import datetime, timezone
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path, PurePosixPath
+import re
+import shutil
+import socket
+import stat
+import struct
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+from typing import Any
+from urllib.error import HTTPError, URLError
+from urllib.request import urlopen
+
+
+TARGET = "chenliangyu@100.99.30.38"
+HOST_NAME = "Lyra"
+TAILNET_IP = "100.99.30.38"
+API_PORT = 8766
+MOTOR_API_URL = "http://100.99.30.38:8765/api/status"
+FAN_API_URL = f"http://{TAILNET_IP}:{API_PORT}"
+RELEASE_ROOT = Path("/opt/pan-tilt-gimbal-fan-api")
+UNIT_PATH = Path("/etc/systemd/system/pan-tilt-gimbal-fan-api.service")
+STATE_ROOT = Path("/var/lib/pan-tilt-gimbal-fan-api")
+BACKUP_ROOT = Path("/var/backups/pan-tilt-gimbal-fan-api")
+LOCK_PATH = Path("/run/lock/pan-tilt-gimbal-fan-api-release.lock")
+BOOT_CONFIG_CANDIDATES = (Path("/boot/firmware/config.txt"), Path("/boot/config.txt"))
+OVERLAY_NAME = "gimbal-nidec-pwm"
+W1_OVERLAY_NAME = "w1-gpio"
+PWM_PERIOD_NS = 40_000
+OPEN_DRAIN_FLAGS = 0x6
+CONFIG_BEGIN = "# BEGIN Pan-Tilt Gimbal fan-control overlays"
+CONFIG_END = "# END Pan-Tilt Gimbal fan-control overlays"
+RUNTIME_ARTIFACTS_SCHEMA = "pan-tilt-gimbal.runtime-artifacts.v1"
+MAX_ARCHIVE_BYTES = 16 * 1024 * 1024
+SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+COMMIT_RE = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
+
+ARTIFACT_PATHS = (
+    "src/gimbalctl/__init__.py",
+    "src/gimbalctl/fan.py",
+    "src/gimbalctl/gpio.py",
+    "src/gimbalctl/release_identity.py",
+    "tools/gimbal_fan_api.py",
+    "tools/gimbal_fan_failsafe.py",
+    "tools/gimbal_fan_api_deploy.py",
+    "deploy/pan-tilt-gimbal-fan-api.service",
+    "deploy/gimbal-nidec-pwm-overlay.dts",
+)
+UNIT_RELATIVE_PATH = "deploy/pan-tilt-gimbal-fan-api.service"
+OVERLAY_RELATIVE_PATH = "deploy/gimbal-nidec-pwm-overlay.dts"
+PREFLIGHT_CHECKS = frozenset(
+    {
+        "host_is_lyra",
+        "target_is_raspberry_pi_4",
+        "privileged_tools_available",
+        "boot_config_is_regular_and_safe",
+        "boot_overlay_directory_is_safe",
+        "candidate_archive_and_unit_validate",
+        "fan_api_is_healthy_and_cpu_settings_are_readable",
+        "cpu_fan_settings_are_valid_for_migration",
+        "motor_api_is_healthy_and_can_owner_is_ready",
+        "motor_api_pid_is_readable",
+        "gpio17_state_is_readable",
+        "fan_service_paths_are_absent_or_managed",
+        "fan_pwm_pin_is_absent_or_open_drain_gpio18",
+        "service_port_is_available_or_owned_by_fan_api",
+        "preserved_service_states_are_readable",
+        "release_lock_is_available",
+    }
+)
+RUNTIME_CHECKS = frozenset(
+    {
+        "fan_service_active",
+        "fan_service_enabled",
+        "active_release_link_matches",
+        "runtime_release_id_matches",
+        "runtime_artifact_hashes_match",
+        "cpu_fan_api_healthy",
+        "cpu_fan_profile_preserved",
+        "nidec_fan_api_healthy",
+        "nidec_pwm_period_is_25khz",
+        "nidec_pwm_gpio_is_open_drain_gpio18",
+        "nidec_auto_control_is_safe",
+        "q3_tracks_required_cooling_output",
+        "legacy_p900_fan_service_is_inactive",
+        "motor_api_service_unchanged",
+        "motor_api_pid_unchanged",
+        "motor_can_owner_is_healthy",
+        "gpio17_physical_state_unchanged",
+        "preserved_service_states_unchanged",
+        "nidec_pwm_overlay_is_loaded_and_persistent",
+        "one_wire_overlay_is_persistent",
+        "reboot_was_not_performed",
+    }
+)
+PRESERVED_UNITS = (
+    "pan-tilt-gimbal-api.service",
+    "pan-tilt-gimbal-control.service",
+    "pan-tilt-gimbal-panel.service",
+    "pan-tilt-gimbal-imu-observer.service",
+    "pan-tilt-gimbal-tft-display.service",
+    "pan-tilt-gimbal-tft-backlight.service",
+)
+SNAPSHOT_FILES = {
+    "unit": UNIT_PATH,
+    "boot_config": None,
+    "release_env": STATE_ROOT / "release.env",
+    "board_settings": STATE_ROOT / "settings.json",
+    "nidec_settings": STATE_ROOT / "nidec-settings.json",
+    "nidec_overlay": None,
+}
+
+
+class DeployError(RuntimeError):
+    """Fail-closed fan release or rollback error."""
+
+
+def _run(
+    args: list[str],
+    *,
+    timeout: float = 12,
+    input_bytes: bytes | None = None,
+    cwd: Path | None = None,
+) -> subprocess.CompletedProcess[bytes]:
+    try:
+        return subprocess.run(args, input=input_bytes, capture_output=True, timeout=timeout, check=False, cwd=cwd)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise DeployError(f"command failed to run: {args[0]}: {error}") from error
+
+
+def _json_bytes(value: Any) -> bytes:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+
+
+def _seal(value: dict[str, Any], field: str) -> dict[str, Any]:
+    result = dict(value)
+    result.pop(field, None)
+    result[field] = hashlib.sha256(_json_bytes(result)).hexdigest()
+    return result
+
+
+def _is_sealed(value: object, field: str) -> bool:
+    if not isinstance(value, dict):
+        return False
+    supplied = value.get(field)
+    return isinstance(supplied, str) and SHA256_RE.fullmatch(supplied) is not None and _seal(value, field)[field] == supplied
+
+
+def _parse_artifacts(values: list[str]) -> dict[str, str]:
+    result: dict[str, str] = {}
+    for value in values:
+        path, separator, digest = value.partition("=")
+        if not separator or path not in ARTIFACT_PATHS or SHA256_RE.fullmatch(digest) is None or path in result:
+            raise DeployError("invalid, duplicate, or unapproved fan artifact entry")
+        result[path] = digest
+    if tuple(result) != ARTIFACT_PATHS:
+        raise DeployError("fan artifact list differs from the reviewed exact artifact closure")
+    return result
+
+
+def release_identity(commit: str, hashes: dict[str, str]) -> str:
+    if not COMMIT_RE.fullmatch(commit) or tuple(hashes) != ARTIFACT_PATHS:
+        raise DeployError("invalid source commit or fan release artifact closure")
+    digest = hashlib.sha256()
+    digest.update(f"source_commit={commit}\n".encode())
+    for path in ARTIFACT_PATHS:
+        if not SHA256_RE.fullmatch(hashes[path]):
+            raise DeployError("invalid fan artifact hash")
+        digest.update(f"{path}={hashes[path]}\n".encode())
+    return digest.hexdigest()
+
+
+def _git_blob(commit: str, path: str) -> bytes:
+    result = _run(["git", "show", f"{commit}:{path}"], timeout=10)
+    if result.returncode:
+        raise DeployError(f"cannot read committed release artifact: {path}")
+    return result.stdout
+
+
+def _assert_source(commit: str, hashes: dict[str, str], *, require_head: bool) -> None:
+    if require_head:
+        head = _run(["git", "rev-parse", "HEAD"])
+        if head.returncode or head.stdout.decode().strip() != commit:
+            raise DeployError("fan deployment source must be the checked-out commit")
+    for path in ARTIFACT_PATHS:
+        if hashlib.sha256(_git_blob(commit, path)).hexdigest() != hashes[path]:
+            raise DeployError(f"committed fan artifact hash mismatch: {path}")
+
+
+def _make_archive(commit: str, path: Path) -> None:
+    result = _run(["git", "archive", "--format=tar", "-o", str(path), commit, *ARTIFACT_PATHS], timeout=30)
+    if result.returncode or not path.is_file() or path.stat().st_size > MAX_ARCHIVE_BYTES:
+        raise DeployError("could not create the bounded commit-pinned fan bundle")
+
+
+def _remote_command(
+    mode: str,
+    release_id: str,
+    commit: str,
+    hashes: dict[str, str],
+    *,
+    archive: str = "-",
+    backup: str = "-",
+) -> dict[str, Any]:
+    if mode not in {"preflight", "apply", "verify", "rollback"}:
+        raise DeployError("unsupported remote fan release operation")
+    script = Path(__file__).read_bytes()
+    command = [
+        "ssh",
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "ConnectTimeout=8",
+        TARGET,
+        "sudo",
+        "-n",
+        "/usr/bin/python3",
+        "-",
+        "--remote",
+        mode,
+        release_id,
+        commit or "-",
+        archive,
+        backup,
+        *((f"{path}={hashes[path]}" for path in ARTIFACT_PATHS) if hashes else ()),
+    ]
+    completed = _run(command, timeout=150, input_bytes=script)
+    try:
+        payload = json.loads(completed.stdout.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        detail = completed.stderr.decode("utf-8", "replace").strip()
+        raise DeployError(f"Lyra returned malformed fan-release JSON: {detail}") from error
+    if not isinstance(payload, dict):
+        raise DeployError("Lyra fan-release response is not a JSON object")
+    allowed_codes = {0, 1} if mode in {"preflight", "verify"} else {0}
+    if completed.returncode not in allowed_codes:
+        raise DeployError(str(payload.get("error") or completed.stderr.decode("utf-8", "replace").strip()))
+    return payload
+
+
+def _local_call(mode: str, release_id: str, commit: str, hashes: dict[str, str], backup: str = "-") -> dict[str, Any]:
+    if mode == "rollback":
+        if not backup.startswith(str(BACKUP_ROOT) + "/"):
+            raise DeployError("rollback requires the exact recorded fan backup directory")
+        return _remote_command(mode, release_id, "-", {}, backup=backup)
+    _assert_source(commit, hashes, require_head=mode in {"preflight", "apply"})
+    if release_identity(commit, hashes) != release_id:
+        raise DeployError("fan release identity does not match the commit and artifacts")
+    if mode == "verify":
+        return _remote_command(mode, release_id, commit, hashes)
+    with tempfile.TemporaryDirectory(prefix="gimbal-fan-release-") as temporary:
+        archive_path = Path(temporary) / "fan.tar"
+        _make_archive(commit, archive_path)
+        remote_archive = f"/tmp/gimbal-fan-control-{release_id[:12]}-{os.getpid()}.tar"
+        copy = _run(
+            ["scp", "-q", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", str(archive_path), f"{TARGET}:{remote_archive}"],
+            timeout=60,
+        )
+        if copy.returncode:
+            raise DeployError("could not transfer the pinned fan artifact bundle to Lyra")
+        try:
+            return _remote_command(mode, release_id, commit, hashes, archive=remote_archive)
+        finally:
+            _run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", TARGET, "rm", "-f", "--", remote_archive])
+
+
+def _parse_args(argv: list[str]) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--remote", action="store_true")
+    parser.add_argument("mode", choices=("preflight", "apply", "verify", "rollback"))
+    parser.add_argument("release_id")
+    parser.add_argument("commit")
+    parser.add_argument("archive")
+    parser.add_argument("backup")
+    parser.add_argument("artifacts", nargs="*")
+    return parser.parse_args(argv)
+
+
+def _output(value: dict[str, Any]) -> None:
+    print(json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False))
+
+
+def main(argv: list[str] | None = None) -> int:
+    try:
+        args = _parse_args(sys.argv[1:] if argv is None else argv)
+        if args.remote:
+            payload = _remote_main(args)
+        else:
+            hashes = _parse_artifacts(args.artifacts) if args.mode != "rollback" else {}
+            payload = _local_call(args.mode, args.release_id, args.commit, hashes, args.backup)
+        _output(payload)
+        return 0 if payload.get("passed", payload.get("status") == "success") else 1
+    except (DeployError, OSError, ValueError, json.JSONDecodeError, tarfile.TarError) as error:
+        _output({"status": "error", "passed": False, "error": str(error)})
+        return 1
+
+
+def _remote_main(args: argparse.Namespace) -> dict[str, Any]:
+    if os.geteuid() != 0:
+        raise DeployError("remote fan adapter must run as root")
+    if args.mode == "rollback":
+        return _remote_rollback(args.release_id, args.backup)
+    if not COMMIT_RE.fullmatch(args.commit):
+        raise DeployError("invalid fan release source commit")
+    hashes = _parse_artifacts(args.artifacts)
+    if release_identity(args.commit, hashes) != args.release_id:
+        raise DeployError("remote fan release identity mismatch")
+    if args.mode in {"preflight", "apply"}:
+        if args.archive == "-":
+            raise DeployError("preflight/apply requires the pinned artifact bundle")
+        temporary = Path(tempfile.mkdtemp(prefix="gimbal-fan-bundle-"))
+        try:
+            _extract_and_verify_archive(Path(args.archive), temporary, hashes)
+            if args.mode == "preflight":
+                return _remote_preflight(args.release_id, args.commit, hashes, temporary)
+            return _remote_apply(args.release_id, args.commit, hashes, temporary)
+        finally:
+            shutil.rmtree(temporary, ignore_errors=True)
+    return _remote_verify(args.release_id, args.commit, hashes)
+
+
+def _extract_and_verify_archive(archive_path: Path, destination: Path, hashes: dict[str, str]) -> None:
+    if not archive_path.is_file() or archive_path.stat().st_size > MAX_ARCHIVE_BYTES:
+        raise DeployError("fan bundle is missing or exceeds its size limit")
+    with tarfile.open(archive_path, "r:") as archive:
+        seen: set[str] = set()
+        for member in archive.getmembers():
+            pure = PurePosixPath(member.name)
+            if pure.is_absolute() or any(part in {"", ".", ".."} for part in pure.parts):
+                raise DeployError("fan bundle contains an unsafe path")
+            if member.isdir():
+                continue
+            if not member.isfile() or member.name not in hashes or member.name in seen:
+                raise DeployError("fan bundle contains an unapproved, duplicate, or non-regular artifact")
+            if member.size > 4 * 1024 * 1024:
+                raise DeployError("fan artifact exceeds the per-file size limit")
+            source = archive.extractfile(member)
+            if source is None:
+                raise DeployError("fan bundle contains an unreadable artifact")
+            target = destination.joinpath(*pure.parts)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            content = source.read(member.size + 1)
+            if len(content) != member.size or hashlib.sha256(content).hexdigest() != hashes[member.name]:
+                raise DeployError(f"fan artifact hash differs from its release manifest: {member.name}")
+            target.write_bytes(content)
+            target.chmod(0o755 if member.name.endswith(".sh") else 0o644)
+            seen.add(member.name)
+    if seen != set(hashes):
+        raise DeployError("fan bundle does not contain the exact reviewed artifact closure")
+
+
+def _command_ok(args: list[str], *, timeout: float = 8) -> tuple[bool, str]:
+    result = _run(args, timeout=timeout)
+    return result.returncode == 0, result.stdout.decode("utf-8", "replace").strip()
+
+
+def _unit_state(unit: str) -> dict[str, Any]:
+    active_ok, active = _command_ok(["systemctl", "is-active", unit])
+    enabled_ok, enabled = _command_ok(["systemctl", "is-enabled", unit])
+    pid_ok, pid = _command_ok(["systemctl", "show", "--property=MainPID", "--value", unit])
+    if not pid_ok:
+        pid = "0"
+    return {
+        "active": active if active_ok else "inactive" if active in {"", "inactive", "failed", "unknown"} else active,
+        "enabled": enabled if enabled_ok else "disabled" if enabled in {"", "disabled", "not-found", "static"} else enabled,
+        "pid": int(pid) if pid.isdigit() else None,
+    }
+
+
+def _http_json(url: str, *, timeout: float = 2.0, allow_http_error: bool = False) -> tuple[int, dict[str, Any] | None]:
+    try:
+        with urlopen(url, timeout=timeout) as response:
+            payload = json.loads(response.read(1024 * 1024).decode("utf-8"))
+            return response.status, payload if isinstance(payload, dict) else None
+    except HTTPError as error:
+        if allow_http_error:
+            return error.code, None
+        return error.code, None
+    except (URLError, TimeoutError, OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return 0, None
+
+
+def _api_status(url: str = f"{FAN_API_URL}/api/fan/status") -> dict[str, Any] | None:
+    code, payload = _http_json(url)
+    if code != 200 or not isinstance(payload, dict) or payload.get("status") != "ok":
+        return None
+    fan = payload.get("fan")
+    return fan if isinstance(fan, dict) else None
+
+
+def _motor_status() -> dict[str, Any] | None:
+    code, payload = _http_json(MOTOR_API_URL)
+    if code != 200 or not isinstance(payload, dict) or payload.get("status") != "ok":
+        return None
+    gimbal = payload.get("gimbal")
+    return gimbal if isinstance(gimbal, dict) else None
+
+
+def _cpu_settings(fan: dict[str, Any] | None) -> dict[str, Any] | None:
+    if not isinstance(fan, dict):
+        return None
+    settings = fan.get("settings")
+    if not isinstance(settings, dict):
+        return None
+    required = {"start_temperature_c", "target_temperature_c", "minimum_duty_percent", "hysteresis_c"}
+    if set(settings) != required:
+        return None
+    try:
+        start = float(settings["start_temperature_c"])
+        target = float(settings["target_temperature_c"])
+        hysteresis = float(settings["hysteresis_c"])
+        minimum = settings["minimum_duty_percent"]
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if (
+        not 30 <= start <= 65
+        or not 35 <= target <= 75
+        or target < start + 2
+        or isinstance(minimum, bool)
+        or not isinstance(minimum, int)
+        or not 20 <= minimum <= 90
+        or not 0.5 <= hysteresis <= 5
+    ):
+        return None
+    return {
+        "start_temperature_c": start,
+        "target_temperature_c": target,
+        "minimum_duty_percent": minimum,
+        "hysteresis_c": hysteresis,
+    }
+
+
+def _gpio17_state(motor: dict[str, Any] | None) -> dict[str, Any] | None:
+    power = motor.get("motor_power") if isinstance(motor, dict) else None
+    if not isinstance(power, dict) or power.get("pin") != 17 or not isinstance(power.get("physical_level"), int):
+        return None
+    raw = power.get("raw")
+    if not isinstance(raw, str) or "GPIO17" not in raw:
+        return None
+    return {"physical_level": power["physical_level"], "enabled": power.get("enabled"), "raw": raw}
+
+
+def _fan_port_owned_by_previous_service(output: str, previous_pid: int | None) -> bool:
+    listeners: list[int | None] = []
+    for line in output.splitlines():
+        fields = line.split()
+        if len(fields) < 4 or fields[0] != "LISTEN":
+            continue
+        if fields[3].rsplit(":", 1)[-1] != str(API_PORT):
+            continue
+        users = " ".join(fields[4:])
+        match = re.search(r"pid=(\d+)", users)
+        listeners.append(int(match.group(1)) if match else None)
+    return not listeners or (
+        len(listeners) == 1
+        and isinstance(previous_pid, int)
+        and not isinstance(previous_pid, bool)
+        and listeners[0] == previous_pid
+    )
+
+
+def _gpio_pwm_chips(gpio: int) -> list[dict[str, Any]]:
+    result = []
+    for chip in sorted(Path("/sys/class/pwm").glob("pwmchip*")):
+        try:
+            driver = (chip / "device" / "driver").resolve().name
+        except OSError:
+            continue
+        if driver != "pwm-gpio":
+            continue
+        node = (chip / "device" / "of_node").resolve()
+        try:
+            specifier = (node / "gpios").read_bytes()
+        except OSError:
+            continue
+        if len(specifier) != 12:
+            continue
+        _, offset, flags = struct.unpack(">III", specifier)
+        if offset == gpio:
+            result.append({"chip": str(chip), "gpio": offset, "flags": flags})
+    return result
+
+
+def _boot_paths() -> tuple[Path, Path]:
+    config = next((path for path in BOOT_CONFIG_CANDIDATES if path.is_file()), None)
+    if config is None:
+        raise DeployError("Raspberry Pi boot config.txt was not found")
+    overlays = config.parent / "overlays"
+    return config, overlays
+
+
+def _validate_config(config: Path, overlays: Path) -> None:
+    if config.is_symlink() or not config.is_file() or not os.access(config, os.R_OK | os.W_OK):
+        raise DeployError("boot config.txt is not a regular, writable file")
+    if overlays.is_symlink() or not overlays.is_dir() or not os.access(overlays, os.R_OK | os.W_OK | os.X_OK):
+        raise DeployError("boot overlays directory is not a regular writable directory")
+    if not _existing_path_has_expected_type(overlays / f"{OVERLAY_NAME}.dtbo", "file"):
+        raise DeployError("fan PWM overlay destination is not absent or a regular file")
+    content = config.read_text(encoding="utf-8")
+    if content.count(CONFIG_BEGIN) != content.count(CONFIG_END) or content.count(CONFIG_BEGIN) > 1:
+        raise DeployError("fan-control boot-config markers are malformed or duplicated")
+    for raw in content.splitlines():
+        line = raw.split("#", 1)[0].strip()
+        if not line.lower().startswith("dtoverlay="):
+            continue
+        value = line.split("=", 1)[1].strip()
+        if value.startswith("w1-gpio"):
+            params = {item.partition("=")[0]: item.partition("=")[2] for item in value.split(",")[1:] if "=" in item}
+            if params.get("gpiopin", "4") != "12":
+                raise DeployError("an existing w1-gpio overlay does not use the two DS18B20s' GPIO12 line")
+
+
+def _candidate_archive_check(directory: Path) -> bool:
+    unit = directory / UNIT_RELATIVE_PATH
+    overlay = directory / OVERLAY_RELATIVE_PATH
+    if not unit.is_file() or not overlay.is_file():
+        return False
+    with tempfile.NamedTemporaryFile("wb", suffix=".service", delete=False) as temporary:
+        temporary.write(unit.read_bytes())
+        temp_path = Path(temporary.name)
+    try:
+        unit_ok, _ = _command_ok(["systemd-analyze", "verify", str(temp_path)], timeout=10)
+        with tempfile.NamedTemporaryFile(prefix="gimbal-fan-overlay-check-", suffix=".dtbo", delete=False) as compiled:
+            compiled_path = Path(compiled.name)
+        try:
+            overlay_ok, _ = _command_ok(
+                ["dtc", "-q", "-@", "-I", "dts", "-O", "dtb", "-o", str(compiled_path), str(overlay)],
+                timeout=15,
+            )
+            return unit_ok and overlay_ok and compiled_path.is_file() and compiled_path.stat().st_size > 0
+        finally:
+            compiled_path.unlink(missing_ok=True)
+    finally:
+        temp_path.unlink(missing_ok=True)
+
+
+def _existing_path_has_expected_type(path: Path, expected: str) -> bool:
+    """Reject symlinked managed paths and unexpected objects before root writes."""
+    if path.is_symlink():
+        return False
+    if not path.exists():
+        return True
+    if expected == "directory":
+        return path.is_dir()
+    if expected == "file":
+        return path.is_file()
+    raise ValueError(f"unsupported managed path type: {expected}")
+
+
+def _service_paths_safe() -> bool:
+    directory_paths = (
+        RELEASE_ROOT.parent,
+        RELEASE_ROOT,
+        RELEASE_ROOT / "releases",
+        UNIT_PATH.parent,
+        STATE_ROOT.parent,
+        STATE_ROOT,
+        BACKUP_ROOT.parent,
+        BACKUP_ROOT,
+        LOCK_PATH.parent,
+    )
+    if not all(_existing_path_has_expected_type(path, "directory") for path in directory_paths):
+        return False
+    if not _existing_path_has_expected_type(UNIT_PATH, "file"):
+        return False
+    if not _existing_path_has_expected_type(LOCK_PATH, "file"):
+        return False
+    if not all(
+        _existing_path_has_expected_type(path, "file")
+        for path in (
+            STATE_ROOT / "release.env",
+            STATE_ROOT / "settings.json",
+            STATE_ROOT / "nidec-settings.json",
+        )
+    ):
+        return False
+    current = RELEASE_ROOT / "current"
+    if current.is_symlink():
+        releases = (RELEASE_ROOT / "releases").resolve()
+        try:
+            resolved = current.resolve(strict=True)
+        except OSError:
+            return False
+        if resolved.parent != releases or not SHA256_RE.fullmatch(resolved.name):
+            return False
+        if not resolved.is_dir():
+            return False
+    elif current.exists():
+        return False
+    return True
+
+
+def _preflight_state(
+    release_id: str,
+    commit: str,
+    hashes: dict[str, str],
+    candidate: Path,
+    *,
+    check_lock: bool = True,
+) -> dict[str, Any]:
+    checks: dict[str, bool] = {}
+    evidence: dict[str, Any] = {}
+    model_path = Path("/proc/device-tree/model")
+    try:
+        model = model_path.read_bytes().rstrip(b"\0").decode("ascii", "replace")
+    except OSError:
+        model = ""
+    checks["host_is_lyra"] = socket.gethostname().split(".", 1)[0] == HOST_NAME
+    checks["target_is_raspberry_pi_4"] = "Raspberry Pi 4" in model
+    checks["privileged_tools_available"] = all(shutil.which(name) for name in ("dtc", "dtoverlay", "pinctrl", "systemctl", "curl"))
+    try:
+        config, overlays = _boot_paths()
+        _validate_config(config, overlays)
+        checks["boot_config_is_regular_and_safe"] = True
+        checks["boot_overlay_directory_is_safe"] = True
+        evidence["boot_config"] = str(config)
+        evidence["overlay_directory"] = str(overlays)
+    except (DeployError, OSError) as error:
+        checks["boot_config_is_regular_and_safe"] = False
+        checks["boot_overlay_directory_is_safe"] = False
+        evidence["boot_config_error"] = str(error)
+        config, overlays = None, None
+    checks["candidate_archive_and_unit_validate"] = _candidate_archive_check(candidate)
+    old_fan = _api_status()
+    old_settings = _cpu_settings(old_fan)
+    checks["fan_api_is_healthy_and_cpu_settings_are_readable"] = old_fan is not None and old_settings is not None
+    checks["cpu_fan_settings_are_valid_for_migration"] = old_settings is not None
+    motor = _motor_status()
+    checks["motor_api_is_healthy_and_can_owner_is_ready"] = (
+        motor is not None
+        and isinstance(motor.get("can_transport"), dict)
+        and motor["can_transport"].get("state") == "ready"
+    )
+    motor_unit = _unit_state("pan-tilt-gimbal-api.service")
+    checks["motor_api_pid_is_readable"] = motor_unit["active"] == "active" and isinstance(motor_unit["pid"], int) and motor_unit["pid"] > 0
+    gpio17 = _gpio17_state(motor)
+    checks["gpio17_state_is_readable"] = gpio17 is not None
+    if gpio17 is not None:
+        evidence["gpio17_before"] = gpio17
+    checks["fan_service_paths_are_absent_or_managed"] = _service_paths_safe()
+    pwm18 = _gpio_pwm_chips(18)
+    checks["fan_pwm_pin_is_absent_or_open_drain_gpio18"] = not pwm18 or (
+        len(pwm18) == 1 and pwm18[0]["flags"] == OPEN_DRAIN_FLAGS
+    )
+    evidence["gpio18_pwm"] = pwm18
+    listener = _run(["ss", "-ltnpH"], timeout=5)
+    old_service = _unit_state("p900-fan-api.service")
+    listener_owned = listener.returncode == 0 and _fan_port_owned_by_previous_service(
+        listener.stdout.decode("utf-8", "replace"),
+        old_service.get("pid") if old_service.get("active") == "active" else None,
+    )
+    checks["service_port_is_available_or_owned_by_fan_api"] = listener.returncode == 0 and listener_owned
+    preserved = {unit: _unit_state(unit) for unit in PRESERVED_UNITS}
+    checks["preserved_service_states_are_readable"] = all(
+        item["active"] in {"active", "inactive", "failed"} and item["enabled"] in {"enabled", "disabled", "static", "not-found", "enabled-runtime", "masked"}
+        for item in preserved.values()
+    )
+    evidence["preserved_services_before"] = preserved
+    if check_lock:
+        lock_fd = -1
+        try:
+            LOCK_PATH.parent.mkdir(parents=True, exist_ok=True)
+            lock_fd = os.open(LOCK_PATH, os.O_CREAT | os.O_RDWR, 0o600)
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            checks["release_lock_is_available"] = True
+        except (BlockingIOError, OSError):
+            checks["release_lock_is_available"] = False
+        finally:
+            if lock_fd >= 0:
+                os.close(lock_fd)
+    else:
+        checks["release_lock_is_available"] = True
+    evidence["source_commit"] = commit
+    evidence["release_id"] = release_id
+    evidence["cpu_fan_settings"] = old_settings
+    evidence["old_fan_status"] = old_fan
+    evidence["fan_service_before"] = _unit_state("pan-tilt-gimbal-fan-api.service")
+    evidence["legacy_fan_service_before"] = _unit_state("p900-fan-api.service")
+    return {
+        "status": "preflight",
+        "passed": set(checks) == PREFLIGHT_CHECKS and all(checks.values()),
+        "release_id": release_id,
+        "checks": checks,
+        "evidence": evidence,
+    }
+
+
+def _remote_preflight(release_id: str, commit: str, hashes: dict[str, str], candidate: Path) -> dict[str, Any]:
+    result = _preflight_state(release_id, commit, hashes, candidate)
+    return result
+
+
+def _read_overlay_flags() -> list[dict[str, Any]]:
+    return _gpio_pwm_chips(18)
+
+
+def _find_pwm_chip(gpio: int) -> Path | None:
+    chips = _gpio_pwm_chips(gpio)
+    return Path(chips[0]["chip"]) if len(chips) == 1 else None
+
+
+def _pwm_readback() -> dict[str, Any]:
+    chip = _find_pwm_chip(18)
+    if chip is None:
+        return {"available": False}
+    pwm = chip / "pwm0"
+    try:
+        period = int((pwm / "period").read_text(encoding="ascii").strip())
+        duty = int((pwm / "duty_cycle").read_text(encoding="ascii").strip())
+        enabled = int((pwm / "enable").read_text(encoding="ascii").strip())
+        flags = next(item["flags"] for item in _read_overlay_flags() if item["gpio"] == 18)
+    except (OSError, ValueError, StopIteration):
+        return {"available": False}
+    return {"available": True, "chip": str(chip), "period_ns": period, "duty_ns": duty, "enabled": enabled, "gpio_flags": flags}
+
+
+def _api_release() -> dict[str, Any] | None:
+    code, payload = _http_json(f"{FAN_API_URL}/api/fan/release")
+    return payload if code == 200 else None
+
+
+def _nidec_status() -> dict[str, Any] | None:
+    code, payload = _http_json(f"{FAN_API_URL}/api/nidec-fan/status")
+    if code != 200 or not isinstance(payload, dict) or payload.get("status") != "ok":
+        return None
+    fan = payload.get("fan")
+    return fan if isinstance(fan, dict) else None
+
+
+def _nidec_auto_control_is_safe(status: dict[str, Any] | None) -> bool:
+    if not isinstance(status, dict) or status.get("mode") != "auto":
+        return False
+    sensors = status.get("temperature_sensors")
+    if not isinstance(sensors, dict) or sensors.get("expected_count") != 2:
+        return False
+    readings = sensors.get("readings")
+    all_sensors_ready = (
+        sensors.get("all_available") is True
+        and isinstance(readings, list)
+        and len(readings) == 2
+        and all(isinstance(item, dict) and item.get("available") is True for item in readings)
+    )
+    requested = status.get("requested_duty_percent")
+    duty = status.get("duty_percent")
+    if (
+        isinstance(requested, bool)
+        or not isinstance(requested, int)
+        or not 0 <= requested <= 100
+        or isinstance(duty, bool)
+        or not isinstance(duty, (int, float))
+        or not 0 <= duty <= 100
+    ):
+        return False
+    if status.get("failsafe") is True:
+        return not all_sensors_ready and requested == 100 and duty == 100
+    return (
+        status.get("failsafe") is False
+        and all_sensors_ready
+        and status.get("temperature_available") is True
+        and status.get("automatic_profile_configured") is True
+    )
+
+
+def _q3_tracks_required_output(status: dict[str, Any] | None) -> bool:
+    if not isinstance(status, dict):
+        return False
+    gate = status.get("power_gate")
+    duty = status.get("duty_percent")
+    return (
+        isinstance(gate, dict)
+        and gate.get("gpio") == 21
+        and isinstance(duty, (int, float))
+        and not isinstance(duty, bool)
+        and 0 <= duty <= 100
+        and gate.get("enabled") is (duty > 0)
+    )
+
+
+def _current_release_state(release_id: str) -> dict[str, Any] | None:
+    path = STATE_ROOT / "release-history" / f"{release_id}.json"
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    return value if _is_sealed(value, "record_sha256") else None
+
+
+def _config_contains_overlay(config: Path, name: str) -> bool:
+    try:
+        for raw in config.read_text(encoding="utf-8").splitlines():
+            line = raw.split("#", 1)[0].strip()
+            if line.lower().startswith("dtoverlay=") and line.split("=", 1)[1].split(",", 1)[0].strip() == name:
+                return True
+    except OSError:
+        return False
+    return False
+
+
+def _systemd_preset_service() -> tuple[bool, str]:
+    result = _run(["systemctl", "preset", "--dry-run", "pan-tilt-gimbal-fan-api.service"], timeout=5)
+    return result.returncode == 0, result.stdout.decode("utf-8", "replace").strip()
+
+
+def _ensure_safe_parent(path: Path) -> None:
+    parent = path.parent
+    if parent.exists() and (parent.is_symlink() or not parent.is_dir()):
+        raise DeployError(f"release parent is not a real directory: {parent}")
+    parent.mkdir(parents=True, exist_ok=True)
+    if parent.is_symlink():
+        raise DeployError(f"release parent unexpectedly became a symlink: {parent}")
+
+
+def _copy_snapshot(path: Path, destination: Path) -> dict[str, Any]:
+    if path.is_symlink():
+        return {"kind": "symlink", "target": os.readlink(path)}
+    if not path.exists():
+        return {"kind": "absent"}
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise DeployError(f"refusing to snapshot a non-regular or multiply-linked path: {path}")
+    shutil.copy2(path, destination)
+    return {"kind": "file", "sha256": hashlib.sha256(path.read_bytes()).hexdigest(), "mode": stat.S_IMODE(info.st_mode)}
+
+
+def _restore_snapshot(path: Path, backup_file: Path, state: dict[str, Any]) -> None:
+    kind = state.get("kind")
+    if kind == "absent":
+        path.unlink(missing_ok=True)
+    elif kind == "symlink":
+        temporary = path.with_name(path.name + ".rollback")
+        temporary.unlink(missing_ok=True)
+        os.symlink(str(state["target"]), temporary)
+        os.replace(temporary, path)
+    elif kind == "file":
+        if not backup_file.is_file() or hashlib.sha256(backup_file.read_bytes()).hexdigest() != state.get("sha256"):
+            raise DeployError(f"rollback snapshot failed its content hash check: {path}")
+        _ensure_safe_parent(path)
+        temporary = path.with_name(path.name + ".rollback")
+        shutil.copy2(backup_file, temporary)
+        temporary.chmod(int(state.get("mode", 0o600)))
+        os.replace(temporary, path)
+    else:
+        raise DeployError(f"rollback snapshot has an unsupported state for {path}")
+
+
+def _append_boot_config(config: Path, *, w1_already_configured: bool) -> None:
+    original = config.read_text(encoding="utf-8")
+    begin = original.find(CONFIG_BEGIN)
+    end = original.find(CONFIG_END)
+    managed = [CONFIG_BEGIN, "[all]", f"dtoverlay={OVERLAY_NAME}"]
+    if not w1_already_configured:
+        managed.append("dtoverlay=w1-gpio,gpiopin=12")
+    managed.append(CONFIG_END)
+    block = "\n".join(managed) + "\n"
+    if begin >= 0:
+        end += len(CONFIG_END)
+        updated = original[:begin] + block.rstrip("\n") + original[end:]
+    else:
+        updated = original.rstrip() + "\n\n" + block
+    if updated == original:
+        return
+    temporary = config.with_name(config.name + ".gimbal-new")
+    temporary.write_text(updated, encoding="utf-8")
+    temporary.chmod(stat.S_IMODE(config.stat().st_mode))
+    os.replace(temporary, config)
+
+
+def _compile_overlay(source: Path, destination: Path) -> None:
+    with tempfile.NamedTemporaryFile(prefix="gimbal-nidec-overlay-", suffix=".dtbo", delete=False) as temporary:
+        output = Path(temporary.name)
+    try:
+        result = _run(["dtc", "-q", "-@", "-I", "dts", "-O", "dtb", "-o", str(output), str(source)], timeout=15)
+        if result.returncode or not output.is_file() or output.stat().st_size == 0:
+            raise DeployError("dtc could not compile the Nidec open-drain PWM overlay")
+        _ensure_safe_parent(destination)
+        staged = destination.with_name(destination.name + ".gimbal-new")
+        shutil.copyfile(output, staged)
+        staged.chmod(0o644)
+        os.replace(staged, destination)
+    finally:
+        output.unlink(missing_ok=True)
+
+
+def _load_dtoverlay(name: str, overlays: Path, *, load: bool) -> None:
+    command = ["dtoverlay", "-d", str(overlays)]
+    if not load:
+        command.extend(["-r", name])
+    else:
+        command.append(name)
+        if name == W1_OVERLAY_NAME:
+            command.append("gpiopin=12")
+    result = _run(command, timeout=12)
+    if result.returncode:
+        message = result.stderr.decode("utf-8", "replace").strip() or result.stdout.decode("utf-8", "replace").strip()
+        raise DeployError(f"dtoverlay {'load' if load else 'remove'} failed for {name}: {message}")
+
+
+def _overlay_loaded(name: str) -> bool:
+    result = _run(["dtoverlay", "-l"], timeout=5)
+    if result.returncode:
+        raise DeployError("cannot read the currently loaded runtime overlays")
+    return any(re.search(rf"(?:^|[\s_]){re.escape(name)}(?:$|[\s,])", line) for line in result.stdout.decode("utf-8", "replace").splitlines())
+
+
+def _write_release_files(release_dir: Path, commit: str, release_id: str, hashes: dict[str, str]) -> None:
+    artifact_map = {str(release_dir / path): hashes[path] for path in ARTIFACT_PATHS}
+    record = {
+        "schema": RUNTIME_ARTIFACTS_SCHEMA,
+        "component": "fan-control",
+        "release_id": release_id,
+        "source_commit": commit,
+        "artifacts": artifact_map,
+    }
+    record["manifest_sha256"] = hashlib.sha256(_json_bytes(record)).hexdigest()
+    manifest_path = release_dir / "runtime-artifacts.json"
+    manifest_path.write_text(json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n", encoding="utf-8")
+    manifest_path.chmod(0o600)
+    env_path = STATE_ROOT / "release.env"
+    env_path.parent.mkdir(parents=True, exist_ok=True)
+    temp = env_path.with_name(env_path.name + ".gimbal-new")
+    temp.write_text(
+        f"GIMBAL_RELEASE_ID={release_id}\nGIMBAL_RELEASE_ARTIFACTS_FILE={RELEASE_ROOT}/current/runtime-artifacts.json\n",
+        encoding="ascii",
+    )
+    temp.chmod(0o600)
+    os.replace(temp, env_path)
+
+
+def _install_release(release_id: str, commit: str, hashes: dict[str, str], candidate: Path) -> Path:
+    _ensure_safe_parent(RELEASE_ROOT / "current")
+    releases = RELEASE_ROOT / "releases"
+    if releases.is_symlink() or (releases.exists() and not releases.is_dir()):
+        raise DeployError("fan releases path is not a real directory")
+    releases.mkdir(parents=True, exist_ok=True)
+    release_dir = releases / release_id
+    if release_dir.is_symlink():
+        raise DeployError("release destination already exists as a symlink")
+    if release_dir.exists():
+        if release_dir.is_symlink() or not release_dir.is_dir():
+            raise DeployError("release destination already exists and is not a real directory")
+        for path, digest in hashes.items():
+            installed = release_dir / path
+            if (
+                installed.is_symlink()
+                or not installed.is_file()
+                or installed.stat().st_nlink != 1
+                or hashlib.sha256(installed.read_bytes()).hexdigest() != digest
+            ):
+                raise DeployError("existing release directory does not match the sealed artifact hashes")
+    else:
+        staging = releases / f".{release_id}.staging"
+        if staging.exists() or staging.is_symlink():
+            raise DeployError("stale fan release staging path exists; manual review is required")
+        shutil.copytree(candidate, staging)
+        (staging / "runtime-artifacts.json").unlink(missing_ok=True)
+        for path in ARTIFACT_PATHS:
+            installed = staging / path
+            if not installed.is_file() or hashlib.sha256(installed.read_bytes()).hexdigest() != hashes[path]:
+                raise DeployError(f"staged artifact failed its hash check: {path}")
+        os.replace(staging, release_dir)
+    _write_release_files(release_dir, commit, release_id, hashes)
+    current = RELEASE_ROOT / "current"
+    temporary = RELEASE_ROOT / f".current-{release_id[:12]}"
+    temporary.unlink(missing_ok=True)
+    os.symlink(str(release_dir), temporary)
+    os.replace(temporary, current)
+    return release_dir
+
+
+def _set_profile_from_previous(old_settings: dict[str, Any] | None) -> None:
+    if old_settings is None:
+        return
+    path = STATE_ROOT / "settings.json"
+    STATE_ROOT.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(path.name + ".gimbal-migration")
+    temporary.write_text(json.dumps(old_settings, sort_keys=True, separators=(",", ":")) + "\n", encoding="utf-8")
+    temporary.chmod(0o600)
+    os.replace(temporary, path)
+
+
+def _atomic_service_file(source: Path) -> None:
+    temporary = UNIT_PATH.with_name(UNIT_PATH.name + ".gimbal-new")
+    shutil.copyfile(source, temporary)
+    temporary.chmod(0o644)
+    os.replace(temporary, UNIT_PATH)
+
+
+def _atomic_write_json(path: Path, payload: dict[str, Any], field: str = "record_sha256") -> None:
+    _ensure_safe_parent(path)
+    record = _seal(payload, field)
+    temporary = path.with_name(path.name + ".gimbal-new")
+    temporary.write_text(json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n", encoding="utf-8")
+    temporary.chmod(0o600)
+    os.replace(temporary, path)
+
+
+def _snapshot(release_id: str, config: Path, overlays: Path) -> tuple[str, dict[str, Any]]:
+    timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    backup_dir = BACKUP_ROOT / f"{timestamp}-{release_id[:12]}"
+    if BACKUP_ROOT.is_symlink() or (BACKUP_ROOT.exists() and not BACKUP_ROOT.is_dir()):
+        raise DeployError("fan rollback root is not a real directory")
+    if STATE_ROOT.is_symlink() or (STATE_ROOT.exists() and not STATE_ROOT.is_dir()):
+        raise DeployError("fan state root is not a real directory")
+    BACKUP_ROOT.mkdir(parents=True, mode=0o700, exist_ok=True)
+    backup_dir.mkdir(parents=True, mode=0o700, exist_ok=False)
+    snapshots: dict[str, Any] = {}
+    paths = {
+        "unit": UNIT_PATH,
+        "boot_config": config,
+        "release_env": STATE_ROOT / "release.env",
+        "board_settings": STATE_ROOT / "settings.json",
+        "nidec_settings": STATE_ROOT / "nidec-settings.json",
+        "nidec_overlay": overlays / f"{OVERLAY_NAME}.dtbo",
+    }
+    for key, path in paths.items():
+        snapshots[key] = _copy_snapshot(path, backup_dir / key)
+    snapshots["current_link"] = _copy_snapshot(RELEASE_ROOT / "current", backup_dir / "current_link")
+    snapshots["fan_service_before"] = _unit_state("pan-tilt-gimbal-fan-api.service")
+    snapshots["legacy_fan_service_before"] = _unit_state("p900-fan-api.service")
+    snapshots["preserved_services_before"] = {unit: _unit_state(unit) for unit in PRESERVED_UNITS}
+    motor = _motor_status()
+    snapshots["motor_api_pid_before"] = _unit_state("pan-tilt-gimbal-api.service").get("pid")
+    snapshots["gpio17_before"] = _gpio17_state(motor)
+    old_fan = _api_status()
+    snapshots["cpu_settings_before"] = _cpu_settings(old_fan)
+    snapshots["nidec_fan_status_before"] = _nidec_status()
+    snapshots["nidec_overlay_loaded_before"] = _overlay_loaded(OVERLAY_NAME)
+    snapshots["w1_overlay_loaded_before"] = _overlay_loaded(W1_OVERLAY_NAME)
+    record = _seal({"schema": "pan-tilt-gimbal.fan-release-backup.v1", "release_id": release_id, "snapshots": snapshots}, "record_sha256")
+    (backup_dir / "snapshot.json").write_text(json.dumps(record, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    (backup_dir / "snapshot.json").chmod(0o600)
+    return str(backup_dir), snapshots
+
+
+def _read_snapshot(backup_dir: str, release_id: str) -> dict[str, Any]:
+    directory = Path(backup_dir)
+    if (
+        BACKUP_ROOT.is_symlink()
+        or directory.parent != BACKUP_ROOT
+        or directory.is_symlink()
+        or not directory.is_dir()
+        or not re.fullmatch(rf"\d{{8}}T\d{{6}}Z-{re.escape(release_id[:12])}", directory.name)
+    ):
+        raise DeployError("fan rollback snapshot path is outside the approved direct-child backup directory")
+    path = directory / "snapshot.json"
+    if not path.is_file() or path.is_symlink():
+        raise DeployError("fan rollback snapshot is missing or not a regular file")
+    if path.stat().st_nlink != 1:
+        raise DeployError("fan rollback snapshot has an unexpected hard-link count")
+    try:
+        record = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as error:
+        raise DeployError(f"cannot read fan rollback snapshot: {error}") from error
+    if (
+        not _is_sealed(record, "record_sha256")
+        or record.get("schema") != "pan-tilt-gimbal.fan-release-backup.v1"
+        or record.get("release_id") != release_id
+    ):
+        raise DeployError("fan rollback snapshot failed its integrity check")
+    snapshots = record.get("snapshots")
+    required = {
+        "unit",
+        "boot_config",
+        "release_env",
+        "board_settings",
+        "nidec_settings",
+        "nidec_overlay",
+        "current_link",
+        "fan_service_before",
+        "legacy_fan_service_before",
+        "preserved_services_before",
+        "motor_api_pid_before",
+        "gpio17_before",
+        "cpu_settings_before",
+        "nidec_fan_status_before",
+        "nidec_overlay_loaded_before",
+        "w1_overlay_loaded_before",
+    }
+    if not isinstance(snapshots, dict) or set(snapshots) != required:
+        raise DeployError("fan rollback snapshot has no state map")
+    return snapshots
+
+
+def _preserved_service_snapshot() -> dict[str, dict[str, Any]]:
+    return {unit: _unit_state(unit) for unit in PRESERVED_UNITS}
+
+
+def _runtime_checks(release_id: str, commit: str, hashes: dict[str, str], state: dict[str, Any]) -> tuple[dict[str, bool], dict[str, Any]]:
+    evidence: dict[str, Any] = {}
+    checks: dict[str, bool] = {}
+    service = _unit_state("pan-tilt-gimbal-fan-api.service")
+    release_dir = RELEASE_ROOT / "releases" / release_id
+    current = RELEASE_ROOT / "current"
+    resolved_current = str(current.resolve()) if current.exists() else None
+    api_release = _api_release()
+    expected_files = {str(release_dir / path): hashes[path] for path in ARTIFACT_PATHS}
+    identity = api_release.get("release") if isinstance(api_release, dict) else None
+    runtime_files = identity.get("artifacts", {}) if isinstance(identity, dict) else {}
+    checks["fan_service_active"] = service["active"] == "active"
+    checks["fan_service_enabled"] = service["enabled"] == "enabled"
+    checks["active_release_link_matches"] = resolved_current == str(release_dir)
+    checks["runtime_release_id_matches"] = (
+        isinstance(identity, dict)
+        and identity.get("release_id") == release_id
+        and identity.get("component") == "fan-control"
+    )
+    release_identity = identity if isinstance(identity, dict) else {}
+    checks["runtime_artifact_hashes_match"] = isinstance(runtime_files, dict) and runtime_files == expected_files and all(
+        (release_dir / path).is_file() and hashlib.sha256((release_dir / path).read_bytes()).hexdigest() == digest
+        for path, digest in hashes.items()
+    )
+    board = _api_status()
+    old_settings = state.get("cpu_settings_before")
+    checks["cpu_fan_api_healthy"] = board is not None and board.get("pin") == 26 and board.get("mode") == "auto"
+    checks["cpu_fan_profile_preserved"] = isinstance(board, dict) and board.get("settings") == old_settings
+    nidec = _nidec_status()
+    checks["nidec_fan_api_healthy"] = nidec is not None and nidec.get("pin") == 18
+    pwm = _pwm_readback()
+    checks["nidec_pwm_period_is_25khz"] = pwm.get("available") is True and pwm.get("period_ns") == PWM_PERIOD_NS and pwm.get("enabled") == 1
+    checks["nidec_pwm_gpio_is_open_drain_gpio18"] = pwm.get("available") is True and pwm.get("gpio_flags") == OPEN_DRAIN_FLAGS
+    checks["nidec_auto_control_is_safe"] = _nidec_auto_control_is_safe(nidec)
+    checks["q3_tracks_required_cooling_output"] = _q3_tracks_required_output(nidec)
+    checks["legacy_p900_fan_service_is_inactive"] = _unit_state("p900-fan-api.service")["active"] != "active"
+    motor = _motor_status()
+    motor_unit = _unit_state("pan-tilt-gimbal-api.service")
+    checks["motor_api_service_unchanged"] = (
+        motor_unit["active"] == state.get("preserved_services_before", {}).get("pan-tilt-gimbal-api.service", {}).get("active")
+    )
+    checks["motor_api_pid_unchanged"] = motor_unit.get("pid") == state.get("motor_api_pid_before")
+    checks["motor_can_owner_is_healthy"] = isinstance(motor, dict) and isinstance(motor.get("can_transport"), dict) and motor["can_transport"].get("state") == "ready"
+    gpio17 = _gpio17_state(motor)
+    checks["gpio17_physical_state_unchanged"] = gpio17 == state.get("gpio17_before") and gpio17 is not None
+    services_now = _preserved_service_snapshot()
+    before = state.get("preserved_services_before")
+    checks["preserved_service_states_unchanged"] = isinstance(before, dict) and services_now == before
+    try:
+        config, overlays = _boot_paths()
+        checks["nidec_pwm_overlay_is_loaded_and_persistent"] = _overlay_loaded(OVERLAY_NAME) and _config_contains_overlay(config, OVERLAY_NAME) and (overlays / f"{OVERLAY_NAME}.dtbo").is_file()
+        checks["one_wire_overlay_is_persistent"] = _config_contains_overlay(config, W1_OVERLAY_NAME)
+        evidence["boot_config"] = str(config)
+        evidence["overlay_directory"] = str(overlays)
+    except (DeployError, OSError):
+        checks["nidec_pwm_overlay_is_loaded_and_persistent"] = False
+        checks["one_wire_overlay_is_persistent"] = False
+    checks["reboot_was_not_performed"] = True
+    evidence.update(
+        {
+            "service": service,
+            "runtime_release": release_identity,
+            "board_fan": board,
+            "nidec_fan": nidec,
+            "pwm": pwm,
+            "motor_api": motor_unit,
+            "gpio17": gpio17,
+            "preserved_services": services_now,
+            "rollback_supported": True,
+        }
+    )
+    return checks, evidence
+
+
+def _runtime_state_record(release_id: str, commit: str, hashes: dict[str, str], backup_dir: str, snapshots: dict[str, Any]) -> dict[str, Any]:
+    return _seal(
+        {
+            "schema": "pan-tilt-gimbal.fan-release-state.v1",
+            "release_id": release_id,
+            "source_commit": commit,
+            "artifact_hashes": hashes,
+            "backup_directory": backup_dir,
+            "motor_api_pid_before": snapshots.get("motor_api_pid_before"),
+            "gpio17_before": snapshots.get("gpio17_before"),
+            "cpu_settings_before": snapshots.get("cpu_settings_before"),
+            "preserved_services_before": snapshots.get("preserved_services_before"),
+        },
+        "record_sha256",
+    )
+
+
+def _state_for_verify(release_id: str, commit: str, hashes: dict[str, str]) -> dict[str, Any]:
+    state = _current_release_state(release_id)
+    if (
+        not isinstance(state, dict)
+        or state.get("release_id") != release_id
+        or state.get("source_commit") != commit
+        or state.get("artifact_hashes") != hashes
+    ):
+        raise DeployError("sealed fan runtime state does not match this release manifest")
+    return state
+
+
+def _remote_verify(release_id: str, commit: str, hashes: dict[str, str]) -> dict[str, Any]:
+    state = _state_for_verify(release_id, commit, hashes)
+    checks, evidence = _runtime_checks(release_id, commit, hashes, state)
+    return {
+        "status": "success" if all(checks.values()) else "failed",
+        "passed": set(checks) == RUNTIME_CHECKS and all(checks.values()),
+        "release_id": release_id,
+        "checks": checks,
+        "evidence": evidence,
+        "rollback_supported": True,
+    }
+
+
+def _remote_apply(release_id: str, commit: str, hashes: dict[str, str], candidate: Path) -> dict[str, Any]:
+    LOCK_PATH.parent.mkdir(parents=True, exist_ok=True)
+    lock = LOCK_PATH.open("a+b")
+    try:
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except (BlockingIOError, OSError) as error:
+        lock.close()
+        raise DeployError("another fan release operation holds the deployment lock") from error
+    try:
+        config, overlays = _boot_paths()
+        _validate_config(config, overlays)
+        preflight = _preflight_state(release_id, commit, hashes, candidate, check_lock=False)
+        if not preflight.get("passed"):
+            raise DeployError("fan release preflight no longer passes: " + json.dumps(preflight.get("checks"), sort_keys=True))
+        backup_dir, snapshots = _snapshot(release_id, config, overlays)
+    except Exception:
+        lock.close()
+        raise
+    current_profile = snapshots.get("cpu_settings_before")
+    new_overlay_added = False
+    new_w1_overlay_added = False
+    try:
+        (Path(backup_dir) / "source_commit").write_text(commit + "\n", encoding="ascii")
+        release_dir = _install_release(release_id, commit, hashes, candidate)
+        _atomic_service_file(candidate / UNIT_RELATIVE_PATH)
+        overlay_path = overlays / f"{OVERLAY_NAME}.dtbo"
+        _compile_overlay(candidate / OVERLAY_RELATIVE_PATH, overlay_path)
+        w1_existing = _config_contains_overlay(config, W1_OVERLAY_NAME)
+        _append_boot_config(config, w1_already_configured=w1_existing)
+        if not _overlay_loaded(OVERLAY_NAME):
+            _load_dtoverlay(OVERLAY_NAME, overlays, load=True)
+            new_overlay_added = True
+        if not _overlay_loaded(W1_OVERLAY_NAME):
+            _load_dtoverlay(W1_OVERLAY_NAME, overlays, load=True)
+            new_w1_overlay_added = True
+        _set_profile_from_previous(current_profile)
+        _write_release_files(release_dir, commit, release_id, hashes)
+        (STATE_ROOT / "release-history").mkdir(parents=True, exist_ok=True)
+        state = _runtime_state_record(release_id, commit, hashes, backup_dir, snapshots)
+        state_path = STATE_ROOT / "release-history" / f"{release_id}.json"
+        state_tmp = state_path.with_name(state_path.name + ".gimbal-new")
+        state_tmp.write_text(json.dumps(state, sort_keys=True, separators=(",", ":")) + "\n", encoding="utf-8")
+        state_tmp.chmod(0o600)
+        os.replace(state_tmp, state_path)
+        _run(["systemctl", "daemon-reload"], timeout=10)
+        result = _run(["systemctl", "enable", "--now", "pan-tilt-gimbal-fan-api.service"], timeout=25)
+        if result.returncode:
+            detail = result.stderr.decode("utf-8", "replace").strip()
+            raise DeployError("systemd could not enable and start shared fan API: " + detail)
+        deadline = time.monotonic() + 35
+        checks: dict[str, bool] = {}
+        evidence: dict[str, Any] = {}
+        while time.monotonic() < deadline:
+            checks, evidence = _runtime_checks(release_id, commit, hashes, state)
+            if set(checks) == RUNTIME_CHECKS and all(checks.values()):
+                break
+            time.sleep(1)
+        if set(checks) != RUNTIME_CHECKS or not all(checks.values()):
+            raise DeployError("fan runtime verification failed: " + json.dumps(checks, sort_keys=True))
+        evidence["new_nidec_overlay_loaded"] = new_overlay_added
+        evidence["new_one_wire_overlay_loaded"] = new_w1_overlay_added
+        return {
+            "status": "success",
+            "passed": True,
+            "release_id": release_id,
+            "source_commit": commit,
+            "backup_directory": backup_dir,
+            "checks": checks,
+            "evidence": evidence,
+            "preserved_services": snapshots["preserved_services_before"],
+            "rollback_supported": True,
+            "gpio17_or_can_commands_sent": False,
+            "reboot_performed": False,
+            "boot_persistence_verified": False,
+        }
+    except Exception as error:
+        try:
+            _remote_rollback_locked(release_id, backup_dir)
+            rolled_back = True
+        except Exception as rollback_error:
+            rolled_back = False
+            error = DeployError(f"{error}; automatic fan rollback also failed: {rollback_error}")
+        raise DeployError(f"fan release failed; automatic rollback {'verified' if rolled_back else 'FAILED'}: {error}") from error
+    finally:
+        lock.close()
+
+
+def _remote_rollback(release_id: str, backup_dir: str) -> dict[str, Any]:
+    LOCK_PATH.parent.mkdir(parents=True, exist_ok=True)
+    lock = LOCK_PATH.open("a+b")
+    try:
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except (BlockingIOError, OSError) as error:
+        lock.close()
+        raise DeployError("another fan release operation holds the deployment lock") from error
+    try:
+        return _remote_rollback_locked(release_id, backup_dir)
+    finally:
+        lock.close()
+
+
+def _remote_rollback_locked(release_id: str, backup_dir: str) -> dict[str, Any]:
+    snapshots = _read_snapshot(backup_dir, release_id)
+    current = RELEASE_ROOT / "current"
+    unit_state = snapshots["fan_service_before"]
+    # The service's stop hook deliberately leaves both fan groups at full output.
+    _run(["systemctl", "stop", "pan-tilt-gimbal-fan-api.service"], timeout=20)
+    if _unit_state("pan-tilt-gimbal-fan-api.service")["active"] == "active":
+        raise DeployError("shared fan API remained active during rollback")
+    pwm = _pwm_readback()
+    if pwm.get("available"):
+        pwm_dir = Path(pwm["chip"]) / "pwm0"
+        try:
+            (pwm_dir / "enable").write_text("0", encoding="ascii")
+            (Path(pwm["chip"]) / "unexport").write_text("0", encoding="ascii")
+        except OSError:
+            pass
+    config, overlays = _boot_paths()
+    if not snapshots.get("nidec_overlay_loaded_before") and _overlay_loaded(OVERLAY_NAME):
+        _load_dtoverlay(OVERLAY_NAME, overlays, load=False)
+    if not snapshots.get("w1_overlay_loaded_before") and _overlay_loaded(W1_OVERLAY_NAME):
+        _load_dtoverlay(W1_OVERLAY_NAME, overlays, load=False)
+    backup_path = Path(backup_dir)
+    path_map = {
+        "unit": UNIT_PATH,
+        "boot_config": config,
+        "release_env": STATE_ROOT / "release.env",
+        "board_settings": STATE_ROOT / "settings.json",
+        "nidec_settings": STATE_ROOT / "nidec-settings.json",
+        "nidec_overlay": overlays / f"{OVERLAY_NAME}.dtbo",
+    }
+    for key, path in path_map.items():
+        _restore_snapshot(path, backup_path / key, snapshots[key])
+    _restore_snapshot(current, backup_path / "current_link", snapshots["current_link"])
+    _run(["systemctl", "daemon-reload"], timeout=10)
+    for unit, old in (("pan-tilt-gimbal-fan-api.service", unit_state), ("p900-fan-api.service", snapshots["legacy_fan_service_before"])):
+        if old.get("enabled") in {"enabled", "enabled-runtime"}:
+            _run(["systemctl", "enable", unit], timeout=10)
+        else:
+            _run(["systemctl", "disable", unit], timeout=10)
+    # The prior fan service is restored first; the new service remains stopped.
+    if snapshots["legacy_fan_service_before"].get("active") == "active":
+        result = _run(["systemctl", "start", "p900-fan-api.service"], timeout=20)
+        if result.returncode:
+            raise DeployError("could not restore the previously active P900-labelled Pi fan API")
+    elif unit_state.get("active") == "active" and current.exists():
+        result = _run(["systemctl", "start", "pan-tilt-gimbal-fan-api.service"], timeout=20)
+        if result.returncode:
+            raise DeployError("could not restore the previously active shared fan API")
+    restored_motor = _motor_status()
+    restored_gpio = _gpio17_state(restored_motor)
+    restored_motor_unit = _unit_state("pan-tilt-gimbal-api.service")
+    if (
+        restored_motor_unit.get("pid") != snapshots.get("motor_api_pid_before")
+        or restored_gpio != snapshots.get("gpio17_before")
+    ):
+        raise DeployError("motor API PID or GPIO17 changed during fan rollback")
+    restored_legacy = _unit_state("p900-fan-api.service")
+    restored_shared = _unit_state("pan-tilt-gimbal-fan-api.service")
+    prior_legacy = snapshots["legacy_fan_service_before"]
+    prior_shared = snapshots["fan_service_before"]
+    prior_fan_service_restored = all(
+        now.get(key) == before.get(key)
+        for now, before in ((restored_legacy, prior_legacy), (restored_shared, prior_shared))
+        for key in ("active", "enabled")
+    )
+    fan_status = _api_status()
+    cpu_settings_restored = fan_status is not None and _cpu_settings(fan_status) == snapshots.get("cpu_settings_before")
+    preserved_services_restored = _preserved_service_snapshot() == snapshots.get("preserved_services_before")
+    can_owner_healthy = (
+        isinstance(restored_motor, dict)
+        and isinstance(restored_motor.get("can_transport"), dict)
+        and restored_motor["can_transport"].get("state") == "ready"
+    )
+    passed = (
+        prior_fan_service_restored
+        and cpu_settings_restored
+        and preserved_services_restored
+        and can_owner_healthy
+        and restored_motor_unit.get("pid") == snapshots.get("motor_api_pid_before")
+        and restored_gpio == snapshots.get("gpio17_before")
+    )
+    if not passed:
+        raise DeployError("fan rollback did not restore its recorded fan, CPU profile, or preserved-service state")
+    return {
+        "status": "rolled_back",
+        "passed": True,
+        "release_id": release_id,
+        "gpio17_unchanged": True,
+        "can_or_motor_commands_sent": False,
+        "prior_fan_service_restored": prior_fan_service_restored,
+        "cpu_settings_restored": cpu_settings_restored,
+        "preserved_services_restored": preserved_services_restored,
+    }
+
+
+def _remote_verify_for_apply(release_id: str, commit: str, hashes: dict[str, str]) -> dict[str, Any]:
+    state = _state_for_verify(release_id, commit, hashes)
+    checks, evidence = _runtime_checks(release_id, commit, hashes, state)
+    return {"status": "success" if all(checks.values()) else "failed", "passed": set(checks) == RUNTIME_CHECKS and all(checks.values()), "release_id": release_id, "checks": checks, "evidence": evidence, "rollback_supported": True}
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

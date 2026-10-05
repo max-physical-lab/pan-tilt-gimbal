@@ -16,6 +16,7 @@ import pytest
 from tools import gimbal_imu_observer_deploy as imu_observer_deploy
 from tools import gimbal_camera_stream_deploy as camera_stream_deploy
 from tools import gimbal_control_runtime_deploy as control_runtime_deploy
+from tools import gimbal_fan_api_deploy as fan_control_deploy
 from tools import gimbal_release as release
 
 
@@ -1235,6 +1236,68 @@ def test_control_runtime_api_facade_and_local_panel_paths_have_explicit_owners()
     assert release.COMPONENTS["gimbal-api"]["supported"] is False
     assert release.COMPONENTS["local-panel"]["supported"] is False
     assert release.COMPONENTS["tailnet-panel"]["supported"] is True
+
+
+def test_shared_fan_control_has_a_pinned_exact_release_closure() -> None:
+    release.validate_component_map()
+    assert release.COMPONENTS["fan-control"]["supported"] is True
+    assert release.component_for_path("tools/gimbal_fan_api.py") == "fan-control"
+    assert release.component_for_path(release.FAN_CONTROL_ENGINE) == "fan-control"
+    assert release.component_for_path(release.FAN_CONTROL_DEPLOYER) == "fan-control"
+    assert release.FAN_CONTROL_ARTIFACTS == fan_control_deploy.ARTIFACT_PATHS
+    assert release.FAN_CONTROL_PREFLIGHT_CHECKS == fan_control_deploy.PREFLIGHT_CHECKS
+    assert release.FAN_CONTROL_RUNTIME_CHECKS == fan_control_deploy.RUNTIME_CHECKS
+    assert release.SERVICE_ACTION_ALLOWLIST["fan-control"] == frozenset(
+        {
+            ("p900-fan-api.service", "stop"),
+            ("pan-tilt-gimbal-fan-api.service", "enable-and-start"),
+        }
+    )
+
+
+def test_shared_fan_control_release_identity_matches_remote_adapter_order() -> None:
+    hashes = {path: hashlib.sha256(path.encode()).hexdigest() for path in release.FAN_CONTROL_ARTIFACTS}
+    component = {
+        "id": "fan-control",
+        "transfer_artifacts": [
+            {"path": path, "sha256": digest} for path, digest in hashes.items()
+        ],
+    }
+
+    assert release._release_id(component, COMMIT) == fan_control_deploy.release_identity(COMMIT, hashes)
+
+
+def test_shared_fan_control_component_rejects_unreviewed_paths() -> None:
+    changed = [{"path": "tools/gimbal_fan_api.py", "change": "M"}]
+    artifacts = [{"path": path, "sha256": "a" * 64} for path in release.FAN_CONTROL_ARTIFACTS]
+    wrapper = {
+        "path": release.FAN_CONTROL_DEPLOYER,
+        "mode": "100755",
+        "sha256": release.APPROVED_FAN_CONTROL_DEPLOYER_SHA256,
+    }
+    engine = {
+        "path": release.FAN_CONTROL_ENGINE,
+        "mode": "100644",
+        "sha256": release.APPROVED_FAN_CONTROL_ENGINE_SHA256,
+    }
+
+    supported, reasons = release._component_supported(
+        "fan-control", COMMIT, COMMIT, changed, artifacts, wrapper, None, engine
+    )
+    assert supported, reasons
+
+    unsupported, reasons = release._component_supported(
+        "fan-control",
+        COMMIT,
+        COMMIT,
+        [{"path": "src/gimbalctl/unknown_fan_dependency.py", "change": "M"}],
+        artifacts,
+        wrapper,
+        None,
+        engine,
+    )
+    assert not unsupported
+    assert any("outside its reviewed runtime closure" in reason for reason in reasons)
 
 
 def test_split_gimbal_api_paths_stay_unsupported_and_outside_monolithic_release(tmp_path: Path) -> None:
