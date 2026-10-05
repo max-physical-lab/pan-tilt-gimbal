@@ -337,6 +337,45 @@ def test_position_admission_is_owned_by_narrow_service_and_api_keeps_composition
         assert call.func.attr == name
 
 
+def test_speed_lease_authoritative_fields_are_owned_by_registry() -> None:
+    owner = ROOT / "tools/speed_lease_registry.py"
+    forbidden_fields = {
+        "_speed_generation",
+        "_speed_lease_until",
+        "_speed_lease_speed",
+        "_speed_heartbeat_at",
+        "_speed_last_command_at",
+    }
+    violations = []
+    for path in _project_files():
+        if path == owner:
+            continue
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=path.as_posix())
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Attribute) and node.attr in forbidden_fields:
+                violations.append(f"{path.relative_to(ROOT).as_posix()}:{node.lineno} {node.attr}")
+    assert not violations, (
+        "SpeedLeaseRegistry is the sole owner of generation, lease, expiry, heartbeat, and last-command state; "
+        f"raw field accesses: {', '.join(violations)}"
+    )
+
+
+def test_can_enabled_cache_is_accessed_only_through_api_owner() -> None:
+    api_path = ROOT / "tools/gimbal_control_api.py"
+    violations = []
+    for path in ROOT.joinpath("tools").rglob("*.py"):
+        if path == api_path:
+            continue
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=path.as_posix())
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Attribute) and node.attr == "_can_enabled_cache":
+                violations.append(f"{path.relative_to(ROOT).as_posix()}:{node.lineno}")
+    assert not violations, (
+        "The CAN-enable observation cache belongs to ApiState; callers must use its snapshot/read methods: "
+        f"{', '.join(violations)}"
+    )
+
+
 def test_function_parameter_and_simple_local_shadow_module_constructor_aliases() -> None:
     tree = ast.parse(
         "from gimbalctl.gimbal_can import SlcanBus\n"

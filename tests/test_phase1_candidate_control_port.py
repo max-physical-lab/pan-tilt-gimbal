@@ -5,6 +5,7 @@ from pathlib import Path
 import threading
 
 from tools.phase1_candidate_api_adapter import Phase1CandidateApiAdapter
+from tools.speed_lease_registry import SpeedLeaseRegistry
 
 
 ROOT = Path(__file__).parents[1]
@@ -57,16 +58,18 @@ class _ApiState:
         self._motor_command_gate = threading.RLock()
         self._position_setpoint_gate = threading.RLock()
         self._experiment_lock = threading.RLock()
-        self._speed_generation_lock = threading.Lock()
+        self._can_enabled_lock = threading.Lock()
         self._experiment_session_id = None
         self._experiment_motion_mode = None
         self._stationary_encoder_capture_reserved = False
         self._owner = _Owner()
         self._can_enabled_cache = {1: True, 2: True}
-        self._speed_lease_until = {1: 1.0, 2: 1.0}
-        self._speed_lease_speed = {1: 1, 2: 1}
-        self._speed_last_command_at = {1: 1.0, 2: 1.0}
+        self.speed_lease_registry = SpeedLeaseRegistry((1, 2), lease_seconds=1.5)
+        for axis in (1, 2):
+            self.speed_lease_registry.claim(axis)
+            self.speed_lease_registry.set_command(axis, 1, now=0.0)
         self._motion_sample_until = {1: 1.0, 2: 1.0}
+        self._motion_sample_lock = threading.Lock()
         self._control_priority = threading.Event()
         self.motion_runtime = _Motion()
         self.motor_power = _Power()
@@ -77,6 +80,15 @@ class _ApiState:
 
     def current_can_owner(self):
         return self._owner
+
+    def can_enabled_snapshot(self):
+        return dict(self._can_enabled_cache)
+
+    def can_enabled(self, axis):
+        return self._can_enabled_cache.get(axis)
+
+    def _clear_can_enabled_cache(self):
+        self._can_enabled_cache.update({1: None, 2: None})
 
     def _active_speed_nodes(self):
         return []
@@ -118,8 +130,8 @@ def test_candidate_lease_release_requires_confirmed_safe_state():
     assert control.release_candidate_lease_if_safe("candidate-2", cleanup_confirmed=True) is True
     assert state._experiment_session_id is None
     assert state._experiment_motion_mode is None
-    assert state._speed_lease_until == {1: 0.0, 2: 0.0}
-    assert state._speed_lease_speed == {1: 0, 2: 0}
+    assert all(state.speed_lease_registry.snapshot(axis).expires_at == 0 for axis in (1, 2))
+    assert all(state.speed_lease_registry.snapshot(axis).speed_rpm == 0 for axis in (1, 2))
     assert not state._control_priority.is_set()
 
 

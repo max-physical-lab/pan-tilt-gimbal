@@ -292,8 +292,15 @@ def bare_api() -> ApiState:
         )
     )
     api._can_session = FakeCanSession()
-    api._speed_generation_lock = threading.Lock()
+    api._can_enabled_lock = threading.Lock()
     api._can_enabled_cache = {1: True, 2: True}
+    api.speed_lease_registry = control_api_module.SpeedLeaseRegistry(
+        control_api_module.AXES,
+        lease_seconds=control_api_module.SPEED_LEASE_SECONDS,
+    )
+    api._motion_sample_until = {1: 0.0, 2: 0.0}
+    api._motion_sample_lock = threading.Lock()
+    api._motion_trace_wakeup = threading.Event()
     api.motion_runtime = PlannedMotionRuntime()
     api._position_command_writer = control_api_module.PositionCommandWriter(
         is_current=lambda setpoint: api.motion_runtime.is_current(setpoint),
@@ -1308,8 +1315,8 @@ def test_api_starts_path_under_one_owner_and_clears_both_speed_leases() -> None:
 
     result = api.set_planned_waypoints([{1: 10.0, 2: 20.0}])
     assert result["status"] == "accepted"
-    assert api.speed_claims == [1, 2]
-    assert api.speed_leases == [(1, 0), (2, 0)]
+    assert [api.speed_lease_registry.snapshot(axis).generation for axis in (1, 2)] == [1, 1]
+    assert all(api.speed_lease_registry.snapshot(axis).expires_at == 0 for axis in (1, 2))
     assert api.motion_runtime.has_active_motion()
 
 
@@ -1549,7 +1556,7 @@ def test_operator_t_ref_path_is_one_coupled_request_and_reports_scale_diagnostic
                 )
             elapsed = next_elapsed
         assert api.motion_runtime.snapshot()["requested_update_rate_hz"] == 500
-        assert api.speed_claims == [1, 2]
+        assert [api.speed_lease_registry.snapshot(axis).generation for axis in (1, 2)] == [1, 1]
         assert api.motion_runtime.has_active_motion()
         assert result["path"]["state"] == "running"
         assert result["path"]["time_scaling"]["requested_duration_seconds"] == pytest.approx(

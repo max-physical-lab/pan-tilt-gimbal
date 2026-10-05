@@ -13,6 +13,7 @@ from gimbalctl.phase1_candidate_control import CandidateOwnerBinding
 from tools import phase1_candidate_operation
 from tools.phase1_candidate_api_adapter import Phase1CandidateApiAdapter
 from tools.phase1_candidate_operation import Phase1CandidateOperation
+from tools.speed_lease_registry import SpeedLeaseRegistry
 
 
 class _Motion:
@@ -57,12 +58,7 @@ class _State:
         self.disabled = []
         self.owner = _Owner()
         self._can_owner = self.owner
-        self._speed_generation_lock = threading.Lock()
         self._can_enabled_cache = {1: False, 2: False}
-        self._speed_lease_until = {1: 0.0, 2: 0.0}
-        self._speed_lease_speed = {1: 0, 2: 0}
-        self._speed_last_command_at = {1: 0.0, 2: 0.0}
-        self._motion_sample_until = {1: 0.0, 2: 0.0}
         self._control_priority = threading.Event()
         self._experiment_session_id = "phase1-test"
         self._experiment_motion_mode = "phase1_candidate"
@@ -92,6 +88,24 @@ class _OperationTestAdapter(Phase1CandidateApiAdapter):
 
 
 def _control(state):
+    if not hasattr(state, "__dict__"):
+        state = type("MinimalApiState", (), {})()
+    if not hasattr(state, "_can_enabled_cache"):
+        state._can_enabled_cache = {1: False, 2: False}
+    if not hasattr(state, "can_enabled_snapshot"):
+        state.can_enabled_snapshot = lambda: dict(state._can_enabled_cache)
+    if not hasattr(state, "can_enabled"):
+        state.can_enabled = lambda axis: state._can_enabled_cache.get(axis)
+    if not hasattr(state, "_clear_can_enabled_cache"):
+        state._clear_can_enabled_cache = lambda: state._can_enabled_cache.update({1: None, 2: None})
+    if not hasattr(state, "speed_lease_registry"):
+        state.speed_lease_registry = SpeedLeaseRegistry((1, 2), lease_seconds=1.5)
+    if not hasattr(state, "_motion_sample_lock"):
+        state._motion_sample_lock = threading.Lock()
+    if not hasattr(state, "_motion_sample_until"):
+        state._motion_sample_until = {1: 0.0, 2: 0.0}
+    if not hasattr(state, "_can_enabled_lock"):
+        state._can_enabled_lock = threading.Lock()
     return _OperationTestAdapter(state)
 
 
@@ -152,7 +166,6 @@ def test_cancel_before_start_never_calls_planner():
 
 def test_cleanup_releases_references_and_torque_only_after_settled():
     state = _State(active=False)
-    state._speed_generation_lock = threading.Lock()
     state._can_enabled_cache = {1: True, 2: True}
     operation = _operation(state)
     operation.owner = CandidateOwnerBinding("owner-1", {1: "poll", 2: "poll"})
@@ -172,7 +185,6 @@ def test_real_planner_accepted_response_marks_path_admitted():
             self._experiment_session_id = "phase1-test"
             self._experiment_motion_mode = "phase1_candidate"
             self._can_enabled_cache = {1: True, 2: True}
-            self._speed_generation_lock = threading.Lock()
             self.owner = _Owner()
             self._can_owner = self.owner
 
@@ -231,7 +243,6 @@ def test_unexpected_planner_response_reconciles_active_motion_before_error():
     state._position_setpoint_gate = threading.RLock()
     state._experiment_session_id = "phase1-test"
     state._can_enabled_cache = {1: True, 2: True}
-    state._speed_generation_lock = threading.Lock()
     state.set_planned_t_ref_path = lambda *_args, **_kwargs: {"status": "unknown"}
     operation = _operation(state)
     operation.owner = CandidateOwnerBinding("owner-1", {1: "poll", 2: "poll"})
@@ -446,16 +457,11 @@ def test_archive_start_failure_never_starts_motion(monkeypatch):
             self._motor_command_gate = threading.RLock()
             self._experiment_lock = threading.RLock()
             self._position_setpoint_gate = threading.RLock()
-            self._speed_generation_lock = threading.Lock()
             self._experiment_session_id = "phase1-test"
             self._experiment_motion_mode = "phase1_candidate"
             self._can_owner = _Owner()
             self._stationary_encoder_capture_reserved = False
             self._can_enabled_cache = {1: True, 2: True}
-            self._speed_lease_until = {1: 0.0, 2: 0.0}
-            self._speed_lease_speed = {1: 0, 2: 0}
-            self._speed_last_command_at = {1: 0.0, 2: 0.0}
-            self._motion_sample_until = {1: 0.0, 2: 0.0}
             self._control_priority = threading.Event()
             self.motor_power = _Power()
             self.motion_runtime = _CaptureMotion()
@@ -542,16 +548,11 @@ def test_reference_startup_failure_and_unconfirmed_disable_retain_exclusive_leas
             self._motor_command_gate = threading.RLock()
             self._experiment_lock = threading.RLock()
             self._position_setpoint_gate = threading.RLock()
-            self._speed_generation_lock = threading.Lock()
             self._experiment_session_id = "phase1-test"
             self._experiment_motion_mode = "phase1_candidate"
             self._can_owner = _Owner()
             self._stationary_encoder_capture_reserved = False
             self._can_enabled_cache = {1: True, 2: True}
-            self._speed_lease_until = {1: 0.0, 2: 0.0}
-            self._speed_lease_speed = {1: 0, 2: 0}
-            self._speed_last_command_at = {1: 0.0, 2: 0.0}
-            self._motion_sample_until = {1: 0.0, 2: 0.0}
             self._control_priority = threading.Event()
             self.motor_power = _Power()
             self.motion_runtime = _CaptureMotion()

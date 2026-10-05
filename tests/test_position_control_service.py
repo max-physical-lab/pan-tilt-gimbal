@@ -6,6 +6,7 @@ from typing import Any
 import pytest
 
 from tools import position_control_service as module
+from tools.speed_lease_registry import SpeedLeaseRegistry
 
 
 class RecordingLock:
@@ -64,6 +65,7 @@ def make_service(*, power_on: bool = True, enabled: dict[int, bool | None] | Non
         "experiment": (None, None),
         "diagnostics": None,
     }
+    lease_registry = SpeedLeaseRegistry((1, 2), lease_seconds=1.5)
 
     def record_event(name: str, **_kwargs: Any) -> None:
         events.append(f"event:{name}")
@@ -79,8 +81,7 @@ def make_service(*, power_on: bool = True, enabled: dict[int, bool | None] | Non
             can_enabled_snapshot=lambda: dict(state["enabled"]),
             experiment_owner=lambda: state["experiment"],
             assert_experiment_owner=lambda session_id: None,
-            claim_speed=lambda axis: events.append(f"claim:{axis}"),
-            set_speed_lease=lambda axis, speed: events.append(f"lease:{axis}:{speed}"),
+            speed_lease_registry=lease_registry,
             record_event=record_event,
             request_status_refresh=lambda: events.append("refresh"),
             get_t_ref_diagnostics=lambda: state["diagnostics"],
@@ -88,6 +89,7 @@ def make_service(*, power_on: bool = True, enabled: dict[int, bool | None] | Non
             axes=(1, 2),
         )
     )
+    state["speed_lease_registry"] = lease_registry
     return service, runtime, state, events
 
 
@@ -136,15 +138,9 @@ def test_waypoint_and_latest_pose_admission_preserve_experiment_and_lease_policy
     accepted = service.set_latest_planned_pose([{1: 10.0, 2: 20.0}])
     assert accepted["status"] == "accepted"
     assert accepted["control"]["mode"] == "latest_wins_static_pose"
-    assert events[-7:] == [
-        "claim:1",
-        "lease:1:0",
-        "claim:2",
-        "lease:2:0",
-        "motor:exit",
-        "event:planned_waypoint_path_accepted",
-        "refresh",
-    ]
+    assert events[-3:] == ["motor:exit", "event:planned_waypoint_path_accepted", "refresh"]
+    assert [state["speed_lease_registry"].snapshot(axis).generation for axis in (1, 2)] == [1, 1]
+    assert all(state["speed_lease_registry"].snapshot(axis).expires_at == 0 for axis in (1, 2))
     with pytest.raises(ValueError, match="exactly one"):
         service.set_latest_planned_pose([{}, {}])
 
@@ -173,15 +169,7 @@ def test_t_ref_path_translation_and_diagnostics(monkeypatch: pytest.MonkeyPatch)
     )
     assert result["status"] == "accepted"
     assert state["diagnostics"] == result["path"]
-    assert events[-7:] == [
-        "claim:1",
-        "lease:1:0",
-        "claim:2",
-        "lease:2:0",
-        "motor:exit",
-        "event:planned_waypoint_path_accepted",
-        "refresh",
-    ]
+    assert events[-3:] == ["motor:exit", "event:planned_waypoint_path_accepted", "refresh"]
 
 
 def test_stop_and_reference_release_use_position_gate_and_journal_after_mutation() -> None:

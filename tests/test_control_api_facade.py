@@ -333,8 +333,14 @@ def test_real_facade_rpc_core_path_supports_t_ref_conflict_and_latest_wins_runti
     state._experiment_lock = threading.RLock()
     state._experiment_session_id = None
     state._experiment_motion_mode = None
-    state._speed_generation_lock = threading.Lock()
+    state._can_enabled_lock = threading.Lock()
     state._can_enabled_cache = {1: True, 2: True}
+    state.speed_lease_registry = facade_module.api.SpeedLeaseRegistry(
+        facade_module.api.AXES,
+        lease_seconds=facade_module.api.SPEED_LEASE_SECONDS,
+    )
+    state._motion_sample_until = {1: 0.0, 2: 0.0}
+    state._motion_sample_lock = threading.Lock()
     state.motion_runtime = PlannedMotionRuntime()
     state._t_ref_path_diagnostics = None
     state.motor_power = SimpleNamespace(read=lambda: SimpleNamespace(logical_on=True))

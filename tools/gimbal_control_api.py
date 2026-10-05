@@ -75,6 +75,7 @@ from position_control_service import (  # noqa: E402
     PositionControlService,
     PositionControlServicePorts,
 )
+from speed_lease_registry import SpeedLeaseRegistry  # noqa: E402
 from gimbalctl.axis_calibration import (  # noqa: E402
     PAN_GEAR_REDUCTION_RATIO,
     motor_degrees_to_platform_degrees,
@@ -195,6 +196,7 @@ CONTROL_RUNTIME_ARTIFACT_PATHS = (
     ROOT / "src" / "gimbalctl" / "auto_return_encoder_capture.py",
     ROOT / "tools" / "can_bus_session.py",
     ROOT / "tools" / "encoder_capture_coordinator.py",
+    ROOT / "tools" / "speed_lease_registry.py",
     ROOT / "tools" / "position_control_service.py",
     ROOT / "tools" / "position_command_writer.py",
     ROOT / "tools" / "motor_power_service.py",
@@ -562,8 +564,11 @@ class ApiState:
         self._can_last_error: str | None = None
         self._can_failure_streak = 0
         self._can_reopen_count = 0
-        self._speed_generation = {node_id: 0 for node_id in AXES}
-        self._speed_generation_lock = threading.Lock()
+        self.speed_lease_registry = SpeedLeaseRegistry(
+            AXES,
+            lease_seconds=SPEED_LEASE_SECONDS,
+        )
+        self._can_enabled_lock = threading.RLock()
         self._control_priority = threading.Event()
         self.motion_runtime = PlannedMotionRuntime()
         self._position_command_writer = PositionCommandWriter(
@@ -585,11 +590,8 @@ class ApiState:
         self._t_ref_path_diagnostics: dict[str, Any] | None = None
         self._position_speed_feedback_at = {node_id: 0.0 for node_id in AXES}
         self._last_position_speed_feedback_axis: int | None = None
-        self._speed_lease_until = {node_id: 0.0 for node_id in AXES}
-        self._speed_lease_speed = {node_id: 0 for node_id in AXES}
-        self._speed_heartbeat_at = {node_id: 0.0 for node_id in AXES}
         self._motion_sample_until = {node_id: 0.0 for node_id in AXES}
-        self._speed_last_command_at = {node_id: 0.0 for node_id in AXES}
+        self._motion_sample_lock = threading.Lock()
         self._can_enabled_cache: dict[int, bool | None] = {node_id: None for node_id in AXES}
         self._axis_status_lock = threading.Lock()
         self._axis_status_cache: dict[int, dict[str, Any]] = {}
@@ -890,10 +892,8 @@ class ApiState:
             if session_id is None:
                 self._experiment_session_id = None
                 self._experiment_motion_mode = None
-                with self._speed_generation_lock:
-                    self._speed_lease_until[1] = 0.0
-                    self._speed_lease_speed[1] = 0
-                    self._speed_last_command_at[1] = 0.0
+                self.speed_lease_registry.clear((1,))
+                with self._motion_sample_lock:
                     self._motion_sample_until[1] = 0.0
                 self._control_priority.clear()
                 return
@@ -917,12 +917,7 @@ class ApiState:
                     raise SweepRuntimeError(f"{mode} session no longer owns the control channel")
                 self._experiment_session_id = None
                 self._experiment_motion_mode = None
-                with self._speed_generation_lock:
-                    for node_id in AXES:
-                        self._speed_lease_until[node_id] = 0.0
-                        self._speed_lease_speed[node_id] = 0
-                        self._speed_last_command_at[node_id] = 0.0
-                        self._motion_sample_until[node_id] = 0.0
+                self._clear_speed_leases(stop_trace=True)
                 return
             if self._experiment_session_id not in {None, session_id}:
                 raise SweepRuntimeError("another experiment already owns the CAN control channel")
@@ -1589,8 +1584,7 @@ class ApiState:
         _validate_axis(node_id)
         if not self.motor_power.read().logical_on:
             return {"status": "blocked", "node_id": node_id, "reason": "motor_power_gpio17_is_off"}
-        with self._speed_generation_lock:
-            can_enabled = self._can_enabled_cache.get(node_id)
+        can_enabled = self._get_can_enabled(node_id)
         if can_enabled is not True:
             return {
                 "status": "blocked",
@@ -1606,7 +1600,7 @@ class ApiState:
                 with self.bus_session() as bus:
                     enabled = bus.read_enable(node_id, timeout=CAN_STATUS_TIMEOUT)
                     if enabled is not True:
-                        self._can_enabled_cache[node_id] = enabled
+                        self._set_can_enabled(node_id, enabled)
                         return {
                             "status": "blocked",
                             "node_id": node_id,
@@ -1616,7 +1610,7 @@ class ApiState:
                     coordinate = bus.read_encoder(node_id, timeout=CAN_STATUS_TIMEOUT)
                     speed = bus.read_speed(node_id, timeout=CAN_STATUS_TIMEOUT)
                     subdivision = bus.read_subdivision(node_id, timeout=CAN_STATUS_TIMEOUT)
-                self._can_enabled_cache[node_id] = True
+                self._set_can_enabled(node_id, True)
                 with self._position_setpoint_gate:
                     result = self.motion_runtime.capture_reference(
                         node_id,
@@ -1688,8 +1682,22 @@ class ApiState:
                 self.io_lock.release()
 
     def _position_control_can_enabled_snapshot(self) -> dict[int, bool | None]:
-        with self._speed_generation_lock:
+        return self.can_enabled_snapshot()
+
+    def can_enabled_snapshot(self) -> dict[int, bool | None]:
+        with self._can_enabled_lock:
             return dict(self._can_enabled_cache)
+
+    def can_enabled(self, node_id: int) -> bool | None:
+        return self._get_can_enabled(node_id)
+
+    def _get_can_enabled(self, node_id: int) -> bool | None:
+        with self._can_enabled_lock:
+            return self._can_enabled_cache.get(node_id)
+
+    def _set_can_enabled(self, node_id: int, enabled: bool | None) -> None:
+        with self._can_enabled_lock:
+            self._can_enabled_cache[node_id] = enabled
 
     def _build_position_control_service(self) -> PositionControlService:
         """Compose the request service from this ApiState's current resources."""
@@ -1708,8 +1716,7 @@ class ApiState:
                     self._experiment_motion_mode,
                 ),
                 assert_experiment_owner=self._assert_experiment_owner,
-                claim_speed=self._claim_speed,
-                set_speed_lease=self._set_speed_lease,
+                speed_lease_registry=self.speed_lease_registry,
                 record_event=self._record_event,
                 request_status_refresh=self.request_status_refresh,
                 get_t_ref_diagnostics=lambda: self._t_ref_path_diagnostics,
@@ -1806,7 +1813,7 @@ class ApiState:
                 enabled = bus.read_enable(1, timeout=EXPERIMENT_CAN_READ_TIMEOUT)
                 coordinate = bus.read_encoder(1, timeout=EXPERIMENT_CAN_READ_TIMEOUT)
                 speed = bus.read_speed(1, timeout=EXPERIMENT_CAN_READ_TIMEOUT)
-                self._can_enabled_cache[1] = enabled
+                self._set_can_enabled(1, enabled)
                 return {
                     **state,
                     "pan_online": True,
@@ -1987,12 +1994,13 @@ class ApiState:
     def _experiment_renew_lease(self, session_id: str, speed_rpm: int | None) -> None:
         self._assert_experiment_owner(session_id)
         now = time.monotonic()
-        with self._speed_generation_lock:
-            self._speed_last_command_at[1] = now
-            self._speed_lease_speed[1] = int(speed_rpm or 0)
-            self._speed_lease_until[1] = (
-                now + EXPERIMENT_SPEED_LEASE_SECONDS if speed_rpm else 0.0
-            )
+        self.speed_lease_registry.set_command(
+            1,
+            int(speed_rpm or 0),
+            now=now,
+            lease_seconds=EXPERIMENT_SPEED_LEASE_SECONDS,
+        )
+        with self._motion_sample_lock:
             self._motion_sample_until[1] = 0.0
 
     def _experiment_imu_capture(
@@ -2981,8 +2989,7 @@ class ApiState:
         except (GimbalCanError, OSError) as exc:
             self._mark_can_failure(f"{type(exc).__name__}: {exc}")
             return None
-        with self._speed_generation_lock:
-            self._can_enabled_cache[node_id] = readback
+        self._set_can_enabled(node_id, readback)
         with self._axis_status_lock:
             self._axis_retry_after[node_id] = 0.0
         self._mark_can_success()
@@ -3027,22 +3034,15 @@ class ApiState:
             self._can_failure_streak = 0
 
     def _claim_speed(self, node_id: int) -> int:
-        with self._speed_generation_lock:
-            self._speed_generation[node_id] += 1
-            return self._speed_generation[node_id]
+        return self.speed_lease_registry.claim(node_id)
 
     def _speed_is_current(self, node_id: int, generation: int) -> bool:
-        with self._speed_generation_lock:
-            return self._speed_generation[node_id] == generation
+        return self.speed_lease_registry.is_current(node_id, generation)
 
     def _set_speed_lease(self, node_id: int, speed_rpm: int) -> None:
         now = time.monotonic()
-        with self._speed_generation_lock:
-            self._speed_last_command_at[node_id] = now
-            self._speed_lease_speed[node_id] = speed_rpm
-            self._speed_lease_until[node_id] = (
-                now + SPEED_LEASE_SECONDS if speed_rpm else 0.0
-            )
+        self.speed_lease_registry.set_command(node_id, speed_rpm, now=now)
+        with self._motion_sample_lock:
             if speed_rpm:
                 self._motion_sample_until[node_id] = (
                     now + SPEED_LEASE_SECONDS + MOTION_TRACE_STOP_TAIL_SECONDS
@@ -3050,42 +3050,23 @@ class ApiState:
         self._motion_trace_wakeup.set()
 
     def _clear_speed_leases(self, *, stop_trace: bool = False) -> None:
-        with self._speed_generation_lock:
-            for node_id in AXES:
-                self._speed_lease_until[node_id] = 0.0
-                self._speed_lease_speed[node_id] = 0
-                self._speed_last_command_at[node_id] = 0.0
-                if stop_trace:
-                    self._motion_sample_until[node_id] = 0.0
+        self.speed_lease_registry.clear(AXES)
         if stop_trace:
-            self._motion_trace_wakeup.set()
+            self._clear_motion_sample_window()
+
+    def _clear_motion_sample_window(self) -> None:
+        with self._motion_sample_lock:
+            for node_id in AXES:
+                self._motion_sample_until[node_id] = 0.0
+        self._motion_trace_wakeup.set()
 
     def _active_speed_nodes(self, now: float | None = None) -> list[int]:
         now = time.monotonic() if now is None else now
-        with self._speed_generation_lock:
-            return [
-                node_id
-                for node_id in AXES
-                if self._speed_lease_until[node_id] > now
-            ]
+        return self.speed_lease_registry.active_axes(now=now)
 
     def _speed_safety_payload(self, now: float | None = None) -> dict[str, Any]:
         now = time.monotonic() if now is None else now
-        with self._speed_generation_lock:
-            axes = {
-                str(node_id): {
-                    "active": self._speed_lease_until[node_id] > now,
-                    "remaining_seconds": round(
-                        max(0.0, self._speed_lease_until[node_id] - now), 3
-                    ),
-                    "last_command_age_seconds": (
-                        None
-                        if not self._speed_last_command_at[node_id]
-                        else round(max(0.0, now - self._speed_last_command_at[node_id]), 3)
-                    ),
-                }
-                for node_id in AXES
-            }
+        axes = self.speed_lease_registry.safety_payload(now=now)
         return {
             "speed_lease_seconds": SPEED_LEASE_SECONDS,
             "watchdog": "armed",
@@ -3236,19 +3217,21 @@ class ApiState:
         targets: list[tuple[int, int, bool, float | None]] = []
         with self._motion_trace_lock:
             retry_after = dict(self._motion_trace_retry_after)
-        with self._speed_generation_lock:
-            for node_id in AXES:
-                remaining = self._speed_lease_until[node_id] - now
-                active = remaining > 0
-                if (active or self._motion_sample_until[node_id] > now) and now >= retry_after[node_id]:
-                    targets.append(
-                        (
-                            node_id,
-                            self._speed_lease_speed[node_id] if active else 0,
-                            active,
-                            round(remaining, 3) if active else 0.0,
-                        )
+        with self._motion_sample_lock:
+            sample_until = dict(self._motion_sample_until)
+        for node_id in AXES:
+            state = self.speed_lease_registry.snapshot(node_id)
+            remaining = state.expires_at - now
+            active = remaining > 0
+            if (active or sample_until[node_id] > now) and now >= retry_after[node_id]:
+                targets.append(
+                    (
+                        node_id,
+                        state.speed_rpm if active else 0,
+                        active,
+                        round(remaining, 3) if active else 0.0,
                     )
+                )
         return targets
 
     def _sample_motion_encoder(
@@ -3745,13 +3728,7 @@ class ApiState:
 
         while not self._safety_stop.wait(SPEED_WATCHDOG_INTERVAL):
             now = time.monotonic()
-            with self._speed_generation_lock:
-                expired = [
-                    node_id
-                    for node_id in AXES
-                    if self._speed_lease_until[node_id]
-                    and self._speed_lease_until[node_id] <= now
-                ]
+            expired = self.speed_lease_registry.expired_axes(now=now)
             try:
                 motor_power_on = self.motor_power.read().logical_on
             except GpioError as exc:
@@ -4265,7 +4242,7 @@ class ApiState:
                     estimator.reset()
                 else:
                     tracker.reset(node_id)
-            with self._speed_generation_lock:
+            with self._can_enabled_lock:
                 for node_id in AXES:
                     self._can_enabled_cache[node_id] = None
             with self._axis_status_lock:
@@ -4338,7 +4315,7 @@ class ApiState:
                             node_id,
                             timeout=OFFLINE_AXIS_PROBE_TIMEOUT if is_offline_probe else CAN_STATUS_TIMEOUT,
                         )
-                        self._can_enabled_cache[node_id] = can_enabled
+                        self._set_can_enabled(node_id, can_enabled)
                         # 0x30: absolute single-turn encoder + MCU turn carry.
                         absolute = read_status_value(
                             bus.read_multi_turn_encoder, node_id, timeout=CAN_STATUS_TIMEOUT
@@ -4474,7 +4451,7 @@ class ApiState:
                             self._encoder_velocity_estimators[node_id].reset()
                         else:
                             tracker.reset(node_id)
-                        self._can_enabled_cache[node_id] = None
+                        self._set_can_enabled(node_id, None)
                         axis_payload = {
                                 "node_id": node_id,
                                 "name": metadata["name"],
@@ -4591,7 +4568,7 @@ class ApiState:
                 "reason": "motor_power_gpio17_is_off",
             }
         generation = self._claim_speed(node_id)
-        with self._speed_generation_lock:
+        with self._can_enabled_lock:
             can_enabled = self._can_enabled_cache[node_id]
         if can_enabled is None and speed_rpm != 0:
             can_enabled = self._refresh_can_enabled(node_id)
@@ -4856,31 +4833,31 @@ class ApiState:
             }
 
         now = time.monotonic()
-        with self._speed_generation_lock:
-            if self._speed_generation[node_id] != lease_generation:
-                return {
-                    "status": "stale",
-                    "node_id": node_id,
-                    "reason": "a_newer_speed_command_exists",
-                }
-            if self._speed_lease_speed[node_id] != speed_rpm:
-                return {
-                    "status": "stale",
-                    "node_id": node_id,
-                    "reason": "speed_target_changed",
-                }
-            if self._speed_lease_until[node_id] <= now:
-                return {
-                    "status": "expired",
-                    "node_id": node_id,
-                    "reason": "speed_lease_expired",
-                }
-            self._speed_lease_until[node_id] = now + SPEED_LEASE_SECONDS
-            self._speed_heartbeat_at[node_id] = now
+        lease_result, remaining = self.speed_lease_registry.renew(
+            node_id, speed_rpm, lease_generation, now=now
+        )
+        if lease_result == "stale_generation":
+            return {
+                "status": "stale",
+                "node_id": node_id,
+                "reason": "a_newer_speed_command_exists",
+            }
+        if lease_result == "stale_target":
+            return {
+                "status": "stale",
+                "node_id": node_id,
+                "reason": "speed_target_changed",
+            }
+        if lease_result == "expired":
+            return {
+                "status": "expired",
+                "node_id": node_id,
+                "reason": "speed_lease_expired",
+            }
+        with self._motion_sample_lock:
             self._motion_sample_until[node_id] = (
                 now + SPEED_LEASE_SECONDS + MOTION_TRACE_STOP_TAIL_SECONDS
             )
-            remaining = self._speed_lease_until[node_id] - now
         self._motion_trace_wakeup.set()
 
         return {
@@ -4989,7 +4966,7 @@ class ApiState:
                             return {
                                 "status": "blocked",
                                 "node_id": node_id,
-                                "enabled": self._can_enabled_cache.get(node_id),
+                                "enabled": self._get_can_enabled(node_id),
                                 "stop_readback_rpm": int(stop_readback.rpm),
                                 "reason": "motor_is_still_moving",
                                 "recovery": "keep_can_enabled_and_retry_after_verified_stop",
@@ -5035,7 +5012,7 @@ class ApiState:
                         "error": "CAN enable command received no acknowledgement",
                         "recovery": "retry_can_disable_or_manual_power_cut" if not enabled else "read_status_before_any_retry",
                     }
-        self._can_enabled_cache[node_id] = readback
+        self._set_can_enabled(node_id, readback)
         self._mark_can_success()
         return {
             "status": "ok",
@@ -5069,8 +5046,8 @@ class ApiState:
                 set_power_off_in_progress=lambda value: setattr(self, "_power_off_in_progress", value),
                 phase1_study_service=lambda: getattr(self, "phase1_study_service", None),
                 prepare_runtime_power_off=self._prepare_runtime_for_power_off,
-                clear_speed_leases=self._clear_speed_leases,
-                claim_speed=self._claim_speed,
+                speed_lease_registry=self.speed_lease_registry,
+                clear_motion_sample_window=self._clear_motion_sample_window,
                 best_effort_power_cut_can_cleanup=self._best_effort_power_cut_can_cleanup,
                 publish_motor_power_observation=self._publish_motor_power_observation,
                 record_event=self._record_event,
@@ -5099,7 +5076,7 @@ class ApiState:
                 motion_runtime.deactivate_all()
 
     def _clear_can_enabled_cache(self) -> None:
-        with self._speed_generation_lock:
+        with self._can_enabled_lock:
             for node_id in AXES:
                 self._can_enabled_cache[node_id] = None
 
@@ -5140,7 +5117,7 @@ class ApiState:
                             enabled=False,
                             timeout=POWER_CUT_CAN_TIMEOUT,
                         )
-                        self._can_enabled_cache[node_id] = False if disable_statuses else None
+                        self._set_can_enabled(node_id, False if disable_statuses else None)
                         result = {
                             "node_id": node_id,
                             "stop_command": "one_way_f6",

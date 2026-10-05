@@ -39,8 +39,7 @@ class MonolithicCanOwnerAdapter:
                 raise RuntimeError("motion or speed lease is active")
             if any(api.motion_runtime.has_reference(axis) for axis in (1, 2)):
                 raise RuntimeError("release planned-position references before starting a workflow")
-            with api._speed_generation_lock:
-                enabled = dict(api._can_enabled_cache)
+            enabled = api.can_enabled_snapshot()
             if any(enabled.get(axis) is not True for axis in (1, 2)):
                 raise RuntimeError("both drives must be confirmed enabled before workflow admission")
             api._set_motion_study_active(session_id, self._lease_mode)
@@ -68,8 +67,7 @@ class MonolithicCanOwnerAdapter:
                 raise RuntimeError("motion or speed lease is already active")
             if any(api.motion_runtime.has_reference(axis) for axis in (1, 2)):
                 raise RuntimeError("both axes must be in speed mode before acquiring fresh references")
-            with api._speed_generation_lock:
-                enabled = dict(api._can_enabled_cache)
+            enabled = api.can_enabled_snapshot()
             if any(enabled.get(axis) is not True for axis in (1, 2)):
                 raise RuntimeError("both CAN drives must already be confirmed enabled")
             axes = owner.encoder_feedback.metrics().axes
@@ -142,8 +140,7 @@ class MonolithicCanOwnerAdapter:
         return self._api.set_can_enable(axis, enabled)
 
     def can_enable_confirmed(self, axis: int, enabled: bool) -> bool:
-        with self._api._speed_generation_lock:
-            return self._api._can_enabled_cache.get(axis) is enabled
+        return self._api.can_enabled(axis) is enabled
 
     def release_workflow_lease_if_safe(
         self, session_id: str, *, cleanup_confirmed: bool
@@ -153,20 +150,22 @@ class MonolithicCanOwnerAdapter:
             return False
         if any(api.motion_runtime.has_reference(axis) for axis in (1, 2)):
             return False
-        with api._speed_generation_lock:
-            disabled = all(api._can_enabled_cache.get(axis) is False for axis in (1, 2))
+        enabled = api.can_enabled_snapshot()
+        disabled = all(enabled.get(axis) is False for axis in (1, 2))
         if not disabled:
             return False
         with api._motor_command_gate, api._experiment_lock:
             if api._experiment_session_id != session_id or api._experiment_motion_mode != self._lease_mode:
                 return False
+            lease_snapshots = {
+                axis: api.speed_lease_registry.snapshot(axis) for axis in (1, 2)
+            }
+            if not api.speed_lease_registry.clear_many_if_unchanged(lease_snapshots):
+                return False
             api._experiment_session_id = None
             api._experiment_motion_mode = None
-            with api._speed_generation_lock:
+            with api._motion_sample_lock:
                 for axis in (1, 2):
-                    api._speed_lease_until[axis] = 0.0
-                    api._speed_lease_speed[axis] = 0
-                    api._speed_last_command_at[axis] = 0.0
                     api._motion_sample_until[axis] = 0.0
             api._control_priority.clear()
             self._pinned_owner = None
@@ -184,15 +183,17 @@ class MonolithicCanOwnerAdapter:
                 return False
             if api._experiment_session_id != session_id or api._experiment_motion_mode != self._lease_mode:
                 return False
+            lease_snapshots = {
+                axis: api.speed_lease_registry.snapshot(axis) for axis in (1, 2)
+            }
+            if not api.speed_lease_registry.clear_many_if_unchanged(lease_snapshots):
+                return False
             api._experiment_session_id = None
             api._experiment_motion_mode = None
-            with api._speed_generation_lock:
+            with api._motion_sample_lock:
                 for axis in (1, 2):
-                    api._speed_lease_until[axis] = 0.0
-                    api._speed_lease_speed[axis] = 0
-                    api._speed_last_command_at[axis] = 0.0
                     api._motion_sample_until[axis] = 0.0
-                    api._can_enabled_cache[axis] = None
+            api._clear_can_enabled_cache()
             api._control_priority.clear()
             self._pinned_owner = None
             return True

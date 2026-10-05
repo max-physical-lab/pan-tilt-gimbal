@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from typing import Any, Protocol
 
 from gimbalctl.operator_motion_path import start_operator_t_ref_path
+from speed_lease_registry import SpeedLeaseRegistry
 
 
 class MotionRuntimePort(Protocol):
@@ -56,8 +57,7 @@ class PositionControlServicePorts:
     can_enabled_snapshot: Callable[[], Mapping[int, bool | None]]
     experiment_owner: Callable[[], tuple[str | None, str | None]]
     assert_experiment_owner: Callable[[str], None]
-    claim_speed: Callable[[int], None]
-    set_speed_lease: Callable[[int, int], None]
+    speed_lease_registry: SpeedLeaseRegistry
     record_event: Callable[..., Any]
     request_status_refresh: Callable[[], None]
     get_t_ref_diagnostics: Callable[[], dict[str, Any] | None]
@@ -151,9 +151,7 @@ class PositionControlService:
                     ports.set_t_ref_diagnostics(None)
                 if result.get("status") == "blocked":
                     return result
-            for axis in ports.axes:
-                ports.claim_speed(axis)
-                ports.set_speed_lease(axis, 0)
+            ports.speed_lease_registry.supersede_many_with_zero(ports.axes)
         ports.record_event(
             "planned_waypoint_path_accepted",
             source="operator_panel",
@@ -259,9 +257,7 @@ class PositionControlService:
                 )
                 ports.request_status_refresh()
                 return result
-            for axis in ports.axes:
-                ports.claim_speed(axis)
-                ports.set_speed_lease(axis, 0)
+            ports.speed_lease_registry.supersede_many_with_zero(ports.axes)
         ports.record_event(
             "planned_waypoint_path_accepted",
             source="operator_panel",

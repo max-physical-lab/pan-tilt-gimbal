@@ -14,6 +14,7 @@ from typing import Any, Protocol
 
 from gimbalctl.gpio import GpioError, GpioState
 from gimbalctl.gimbal_can import GimbalCanError
+from speed_lease_registry import SpeedLeaseRegistry
 
 
 class MotorPowerLine(Protocol):
@@ -56,8 +57,8 @@ class MotorPowerServicePorts:
     set_power_off_in_progress: Callable[[bool], None]
     phase1_study_service: Callable[[], Phase1PowerOffPort | None]
     prepare_runtime_power_off: Callable[[], None]
-    clear_speed_leases: Callable[..., None]
-    claim_speed: Callable[[int], None]
+    speed_lease_registry: SpeedLeaseRegistry
+    clear_motion_sample_window: Callable[[], None]
     best_effort_power_cut_can_cleanup: Callable[
         [], tuple[list[dict[str, Any]], dict[str, Any] | None]
     ]
@@ -169,9 +170,8 @@ class MotorPowerService:
 
         if not enabled:
             ports.prepare_runtime_power_off()
-            ports.clear_speed_leases(stop_trace=True)
-            for node_id in ports.axes:
-                ports.claim_speed(node_id)
+            ports.speed_lease_registry.supersede_many_with_zero(ports.axes)
+            ports.clear_motion_sample_window()
 
         can_results: list[dict[str, Any]] = []
         encoder_auto_return_disable: dict[str, Any] | None = None
@@ -252,7 +252,7 @@ class MotorPowerService:
             power_transition=True,
         )
         if enabled:
-            ports.clear_speed_leases()
+            ports.speed_lease_registry.clear(ports.axes)
             ports.clear_can_enabled_cache()
         power_on_reconciliation: dict[str, Any] | None = None
         if gpio.logical_on:

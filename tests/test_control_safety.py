@@ -163,14 +163,14 @@ def bare_state() -> ApiState:
     )
     state.motion_runtime = PlannedMotionRuntime()
     state.io_lock = threading.Lock()
-    state._speed_generation = {node_id: 0 for node_id in AXES}
-    state._speed_generation_lock = threading.Lock()
-    state._speed_lease_until = {node_id: 0.0 for node_id in AXES}
-    state._speed_lease_speed = {node_id: 0 for node_id in AXES}
-    state._speed_heartbeat_at = {node_id: 0.0 for node_id in AXES}
+    state.speed_lease_registry = control_api_module.SpeedLeaseRegistry(
+        AXES,
+        lease_seconds=control_api_module.SPEED_LEASE_SECONDS,
+    )
     state._motion_sample_until = {node_id: 0.0 for node_id in AXES}
-    state._speed_last_command_at = {node_id: 0.0 for node_id in AXES}
+    state._motion_sample_lock = threading.Lock()
     state._can_enabled_cache = {node_id: None for node_id in AXES}
+    state._can_enabled_lock = threading.Lock()
     state.motor_power = SimpleNamespace(
         read=lambda: SimpleNamespace(
             pin=MOTOR_POWER_GPIO,
@@ -283,7 +283,7 @@ def test_position_reference_capture_reads_encoder_without_zero_or_motion_command
     assert result["status"] == "ok"
     assert result["motion"]["reference_coordinate_counts"] == 150_000
     assert bus.calls == ["read_enable", "read_encoder", "read_speed", "read_subdivision"]
-    assert state._speed_lease_until[2] == 0.0
+    assert state.speed_lease_registry.snapshot(2).expires_at == 0.0
 
 
 def test_speed_zero_is_arbitrated_to_planned_stop_and_nonzero_speed_is_blocked() -> None:
@@ -324,14 +324,14 @@ def test_experiment_zero_rpm_clears_motion_lease() -> None:
     state._experiment_session_id = "session-1"
 
     state._experiment_renew_lease("session-1", 5)
-    assert state._speed_lease_until[1] > time.monotonic()
+    assert state.speed_lease_registry.snapshot(1).expires_at > time.monotonic()
 
     state._experiment_renew_lease("session-1", 0)
-    assert state._speed_lease_speed[1] == 0
-    assert state._speed_lease_until[1] == 0.0
+    assert state.speed_lease_registry.snapshot(1).speed_rpm == 0
+    assert state.speed_lease_registry.snapshot(1).expires_at == 0.0
 
     state._experiment_renew_lease("session-1", None)
-    assert state._speed_lease_until[1] == 0.0
+    assert state.speed_lease_registry.snapshot(1).expires_at == 0.0
 
 
 def test_encoder_velocity_estimator_resolves_sub_integer_rpm_motion() -> None:
@@ -468,7 +468,9 @@ def test_speed_lease_expires_without_heartbeat() -> None:
     assert state._active_speed_nodes()
     assert state._speed_safety_payload()["axes"]["1"]["active"] is True
 
-    state._speed_lease_until[1] = time.monotonic() - 0.001
+    state.speed_lease_registry.set_command(
+        1, 12, now=time.monotonic() - control_api_module.SPEED_LEASE_SECONDS - 0.001
+    )
     assert state._active_speed_nodes() == []
     assert state._speed_safety_payload()["axes"]["1"]["remaining_seconds"] == 0.0
     assert SPEED_LEASE_SECONDS == 1.5
@@ -479,29 +481,32 @@ def test_live_speed_heartbeat_renews_lease_without_a_new_can_command() -> None:
     generation = state._claim_speed(1)
     state._set_speed_lease(1, 12)
     previous_deadline = time.monotonic() + 0.05
-    state._speed_lease_until[1] = previous_deadline
-    last_command_at = state._speed_last_command_at[1]
+    state.speed_lease_registry.set_command(1, 12, now=previous_deadline - control_api_module.SPEED_LEASE_SECONDS)
+    last_command_at = state.speed_lease_registry.snapshot(1).last_command_at
 
     result = state.renew_speed_lease(1, 12, generation)
 
     assert result["status"] == "renewed"
     assert result["can_command_sent"] is False
     assert result["lease_generation"] == generation
-    assert state._speed_generation[1] == generation
-    assert state._speed_lease_until[1] > previous_deadline
-    assert state._speed_last_command_at[1] == last_command_at
+    renewed = state.speed_lease_registry.snapshot(1)
+    assert renewed.generation == generation
+    assert renewed.expires_at > previous_deadline
+    assert renewed.last_command_at == last_command_at
 
 
 def test_speed_heartbeat_cannot_revive_expired_lease() -> None:
     state = bare_state()
     generation = state._claim_speed(1)
     state._set_speed_lease(1, 12)
-    state._speed_lease_until[1] = time.monotonic() - 0.001
+    state.speed_lease_registry.set_command(
+        1, 12, now=time.monotonic() - control_api_module.SPEED_LEASE_SECONDS - 0.001
+    )
 
     result = state.renew_speed_lease(1, 12, generation)
 
     assert result["status"] == "expired"
-    assert state._speed_lease_until[1] < time.monotonic()
+    assert state.speed_lease_registry.snapshot(1).expires_at < time.monotonic()
 
 
 def test_speed_heartbeat_rejects_stale_generation_and_wrong_target() -> None:
@@ -511,7 +516,9 @@ def test_speed_heartbeat_rejects_stale_generation_and_wrong_target() -> None:
     state._claim_speed(1)
 
     stale = state.renew_speed_lease(1, 12, generation)
-    wrong_target = state.renew_speed_lease(1, 13, state._speed_generation[1])
+    wrong_target = state.renew_speed_lease(
+        1, 13, state.speed_lease_registry.snapshot(1).generation
+    )
 
     assert stale["status"] == "stale"
     assert stale["reason"] == "a_newer_speed_command_exists"
@@ -531,7 +538,7 @@ def test_speed_heartbeat_is_blocked_when_motor_power_is_off() -> None:
 
     assert result["status"] == "blocked"
     assert result["reason"] == "motor_power_gpio17_is_off"
-    assert state._speed_lease_until[1] == 0.0
+    assert state.speed_lease_registry.snapshot(1).expires_at == 0.0
 
 
 def test_status_loss_during_leased_motion_attempts_can_stop_without_physical_cut() -> None:

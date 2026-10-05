@@ -47,6 +47,22 @@ do not prove process-level exclusion, deployment handoff safety, or live CAN
 ownership. Those remain responsibilities of the release/startup guards and
 fresh host readback documented in [the release guide](gimbal-release.md).
 
+## Speed-lease state ownership
+
+`SpeedLeaseRegistry` owns each axis's speed-command generation, target RPM,
+lease expiry, heartbeat time, and last-command time. It is a thread-safe state
+owner only: it never sends F6/CAN commands and does not decide API admission,
+fault handling, or stop policy. `ApiState` remains the composition root and
+keeps command dispatch and hardware transactions. Position and motor-power
+services receive the registry explicitly when their lifecycle transitions
+must invalidate a speed generation and clear its lease. The motion-trace sample
+tail and CAN-enable observation cache remain separate API-owned state.
+
+The architecture guard rejects direct access to the old raw lease fields from
+production modules and keeps the CAN-enable cache behind `ApiState` accessors.
+Mutations continue to follow the established motor-command gate and experiment
+lock order; the registry uses its own narrow lock for atomic per-axis updates.
+
 ## Change rule
 
 When a new supported CAN owner is introduced, first implement and review an

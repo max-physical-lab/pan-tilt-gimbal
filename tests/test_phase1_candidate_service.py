@@ -37,7 +37,7 @@ class _State:
         self.motor_power = _Power()
         self.motion_runtime = _Motion()
         self._can_enabled_cache = {1: True, 2: True}
-        self._speed_generation_lock = threading.Lock()
+        self._can_enabled_lock = threading.Lock()
         self._active_speed_nodes = lambda: []
 
     def stationary_capture_reserved(self):
@@ -45,6 +45,15 @@ class _State:
 
     def current_can_owner(self):
         return self._owner
+
+    def can_enabled_snapshot(self):
+        return dict(self._can_enabled_cache)
+
+    def can_enabled(self, axis):
+        return self._can_enabled_cache.get(axis)
+
+    def _clear_can_enabled_cache(self):
+        self._can_enabled_cache.update({1: None, 2: None})
 
     def _set_motion_study_active(self, session_id, mode):
         with self._motor_command_gate, self._experiment_lock:
