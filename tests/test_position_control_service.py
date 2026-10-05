@@ -85,6 +85,7 @@ def make_service(*, power_on: bool = True, enabled: dict[int, bool | None] | Non
             request_status_refresh=lambda: events.append("refresh"),
             get_t_ref_diagnostics=lambda: state["diagnostics"],
             set_t_ref_diagnostics=lambda value: state.__setitem__("diagnostics", value),
+            refresh_settled_feedback=lambda: events.append("refresh_settled"),
             axes=(1, 2),
         )
     )

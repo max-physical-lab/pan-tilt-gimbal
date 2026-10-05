@@ -103,6 +103,7 @@ from gimbalctl.motion_runtime import (  # noqa: E402
     PlannedMotionRuntime,
 )
 from gimbalctl.motion_feedback_cycle import MotionReadbackCycleStatus  # noqa: E402
+from gimbalctl.position_controller import POSITION_STOPPED_FEEDBACK_MAX_AGE_SECONDS  # noqa: E402
 from gimbalctl.motion_feedback_cycle_capture import capture_motion_feedback_cycle  # noqa: E402
 from gimbalctl.release_identity import runtime_release_identity  # noqa: E402
 import gimbal_camera_host  # noqa: E402
@@ -1318,9 +1319,55 @@ class ApiState:
                 request_status_refresh=self.request_status_refresh,
                 get_t_ref_diagnostics=lambda: self._t_ref_path_diagnostics,
                 set_t_ref_diagnostics=self._set_t_ref_path_diagnostics,
+                refresh_settled_feedback=self._refresh_settled_axis_feedback,
                 axes=tuple(AXES),
             )
         )
+
+    def _refresh_settled_axis_feedback(self) -> None:
+        """Take one fresh encoder/speed read of idle settled axes before a path is admitted.
+
+        Settled axes are not polled by the (motion-only) position loop, so their
+        feedback age otherwise only grows and every follow-up path would be blocked.
+        """
+
+        motion_axes = self.motion_runtime.snapshot()["axes"]
+        due = [
+            node_id
+            for node_id in AXES
+            if motion_axes[str(node_id)]["state"] == "settled"
+            and (
+                motion_axes[str(node_id)]["feedback_age_seconds"] is None
+                or motion_axes[str(node_id)]["feedback_age_seconds"] > POSITION_STOPPED_FEEDBACK_MAX_AGE_SECONDS / 2
+            )
+        ]
+        if not due or not self.io_lock.acquire(timeout=CAN_COMMAND_TIMEOUT):
+            return
+        try:
+            owner = self.current_can_owner()
+            owner_id = str(getattr(owner, "instance_id", self.runtime_identity["process_instance_id"]))
+            with self.bus_session() as bus:
+                for node_id in due:
+                    coordinate, speed, cycle = capture_motion_feedback_cycle(
+                        self.motion_runtime,
+                        bus,
+                        node_id,
+                        owner_instance_id=owner_id,
+                        timeout_seconds=CAN_STATUS_TIMEOUT,
+                        encoder_timeout_retries=POSITION_ENCODER_TIMEOUT_RETRIES,
+                    )
+                    with self._position_setpoint_gate:
+                        self.motion_runtime.update_feedback(
+                            node_id,
+                            coordinate_counts=coordinate.axis,
+                            speed_rpm=int(speed.rpm),
+                            now=time.monotonic(),
+                            readback_cycle=cycle if cycle.status is MotionReadbackCycleStatus.COMPLETE else None,
+                        )
+        except (GimbalCanError, GpioError, OSError, TimeoutError, ValueError):
+            return  # admission then reports the stale feedback itself
+        finally:
+            self.io_lock.release()
 
     def _set_t_ref_path_diagnostics(self, diagnostics: dict[str, Any] | None) -> None:
         self._t_ref_path_diagnostics = diagnostics

@@ -65,6 +65,7 @@ class PositionControlServicePorts:
     request_status_refresh: Callable[[], None]
     get_t_ref_diagnostics: Callable[[], dict[str, Any] | None]
     set_t_ref_diagnostics: Callable[[dict[str, Any] | None], None]
+    refresh_settled_feedback: Callable[[], None]
     axes: tuple[int, ...]
 
 
@@ -209,6 +210,7 @@ class PositionControlService:
             enabled = ports.can_enabled_snapshot()
             if any(enabled.get(axis) is not True for axis in ports.axes):
                 return {"status": "blocked", "reason": "CAN enable must be confirmed for both axes"}
+            ports.refresh_settled_feedback()
             with ports.position_setpoint_gate:
                 result = start_operator_t_ref_path(
                     ports.motion_runtime,

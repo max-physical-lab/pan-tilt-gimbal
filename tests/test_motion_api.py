@@ -2096,6 +2096,7 @@ def test_operator_t_ref_path_rejects_stale_settled_encoder_feedback() -> None:
 
     runtime = StaleRuntime()
     api.motion_runtime = runtime
+    api._refresh_settled_axis_feedback = lambda: None  # the fresh read failed or is unavailable
     api.position_control_service = api._build_position_control_service()
 
     result = api.set_planned_t_ref_path(
