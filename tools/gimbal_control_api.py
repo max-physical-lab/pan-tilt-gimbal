@@ -260,7 +260,6 @@ POSITION_ENCODER_TIMEOUT_RETRIES = 2
 POSITION_SPEED_FEEDBACK_INTERVAL_SECONDS = 0.1
 POSITION_SPEED_FEEDBACK_TIMEOUT_SECONDS = 0.25
 POSITION_ENCODER_CAPTURE_INTERVAL_SECONDS = 0.1
-POSITION_ENCODER_CAPTURE_TIMEOUT_SECONDS = 0.25
 ENCODER_FEEDBACK_POLL_INTERVAL_SECONDS = 0.02
 MOTOR_POWER_OBSERVATION_INTERVAL_SECONDS = 0.05
 MOTION_POWER_OBSERVATION_MAX_AGE_SECONDS = 0.15
@@ -1995,13 +1994,10 @@ class ApiState:
         last_step_at: float | None = None
         next_deadline = time.monotonic()
         last_feedback_at = {node_id: 0.0 for node_id in AXES}
-        last_encoder_capture_at = {node_id: 0.0 for node_id in AXES}
         last_encoder_owner: object = object()
         encoder_stream_generation = 0
         last_encoder_sample_sequence = {node_id: 0 for node_id in AXES}
         pending_speed_feedback: tuple[int, float] | None = None
-        pending_encoder_feedback: tuple[int, float] | None = None
-        last_motion_readback_kind: str | None = None
         while not self._motion_control_stop.is_set():
             period_seconds = self.motion_runtime.update_period_seconds
             owner = self.current_can_owner()
@@ -2012,7 +2008,6 @@ class ApiState:
             if not self.motion_runtime.has_active_motion():
                 last_step_at = None
                 pending_speed_feedback = None
-                pending_encoder_feedback = None
                 if owner is not None and owner.running:
                     # Do not backfill idle-time telemetry into a later motion
                     # trace; retain only the RX sequence as the next cursor.
@@ -2218,45 +2213,9 @@ class ApiState:
                                 )
                                 pending_speed_feedback = None
 
-                    elif pending_encoder_feedback is not None:
-                        node_id, requested_at = pending_encoder_feedback
-                        sampled_at = time.monotonic()
-                        try:
-                            encoder = bus.poll_encoder_readback(node_id)
-                        except (GimbalCanError, OSError, TimeoutError, ValueError) as exc:
-                            with self._position_setpoint_gate:
-                                self.motion_runtime.record_motion_encoder_readback_error(
-                                    node_id,
-                                    error=f"{type(exc).__name__}: {exc}",
-                                    now=sampled_at,
-                                )
-                            pending_encoder_feedback = None
-                        else:
-                            if encoder is not None:
-                                with self._position_setpoint_gate:
-                                    self.motion_runtime.record_motion_encoder_readback(
-                                        node_id,
-                                        coordinate_counts=int(encoder.axis),
-                                        now=sampled_at,
-                                    )
-                                pending_encoder_feedback = None
-                            elif sampled_at - requested_at >= POSITION_ENCODER_CAPTURE_TIMEOUT_SECONDS:
-                                with self._position_setpoint_gate:
-                                    self.motion_runtime.record_motion_encoder_readback_error(
-                                        node_id,
-                                        error=(
-                                            "CanTimeout: no encoder response from CAN "
-                                            f"ID 0x{node_id:03x} within "
-                                            f"{POSITION_ENCODER_CAPTURE_TIMEOUT_SECONDS:g}s"
-                                        ),
-                                        now=sampled_at,
-                                    )
-                                pending_encoder_feedback = None
-
                     feedback_reads_allowed = (
                         not self.motion_runtime.has_trajectory_in_progress()
                         and pending_speed_feedback is None
-                        and pending_encoder_feedback is None
                     )
 
                     for node_id in awaiting_feedback:
@@ -2312,7 +2271,7 @@ class ApiState:
                     # Poll drive speed at 10 Hz per active axis, but do not
                     # wait in this loop for its reply. Other synchronous
                     # endpoint feedback starts only after this request resolves.
-                    if pending_speed_feedback is None and pending_encoder_feedback is None:
+                    if pending_speed_feedback is None:
                         feedback_now = time.monotonic()
                         due_axes = [
                             node_id
@@ -2324,28 +2283,7 @@ class ApiState:
                             due_axes,
                             self._last_position_speed_feedback_axis,
                         )
-                        # In-motion 0x31 trace sampling belonged to the retired
-                        # duration-study runner; no active workflow requests it.
-                        due_encoder_axes: list[int] = []
-                        encoder_node_id = (
-                            min(due_encoder_axes, key=lambda axis: last_encoder_capture_at[axis])
-                            if due_encoder_axes
-                            else None
-                        )
-                        select_encoder = (
-                            encoder_node_id is not None
-                            and (node_id is None or last_motion_readback_kind == "speed")
-                        )
-                        if select_encoder:
-                            assert encoder_node_id is not None
-                            requested_at = bus.start_encoder_readback(
-                                encoder_node_id,
-                                write_timeout=EXPERIMENT_CAN_WRITE_TIMEOUT,
-                            )
-                            last_encoder_capture_at[encoder_node_id] = requested_at
-                            pending_encoder_feedback = (encoder_node_id, requested_at)
-                            last_motion_readback_kind = "encoder"
-                        elif node_id is not None:
+                        if node_id is not None:
                             self._last_position_speed_feedback_axis = node_id
                             try:
                                 requested_at = bus.start_speed_readback(
@@ -2362,7 +2300,6 @@ class ApiState:
                             else:
                                 self._position_speed_feedback_at[node_id] = requested_at
                                 pending_speed_feedback = (node_id, requested_at)
-                                last_motion_readback_kind = "speed"
             except (GimbalCanError, GpioError, OSError, TimeoutError, ValueError) as exc:
                 error = f"{type(exc).__name__}: {exc}"
                 failed_nodes = [point.node_id for point in setpoints]
