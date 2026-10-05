@@ -64,10 +64,13 @@ GPIO18 是轉速命令，GPIO21 是低側主電流切斷閘，兩者可獨立設
 ## API
 
 - `GET /api/fan/status`、`POST /api/fan/mode`、`POST /api/fan/settings`：Pi 風扇。
-**目前為開／關控制（2026-10-05 實測）：**風扇只要 Q3 導通就全速運轉；GPIO23 的接腳無法被拉低，GPIO18 的 FG 只有不規則雜訊。
-因此 `fan.py` 的 `NIDEC_VARIABLE_SPEED` 與 `NIDEC_TACH_ENABLED` 預設為 `False`：PWM 輸入維持釋放（全速），只由 Q3 決定運轉與否，
-狀態回報 `control_capability: "on_off"`、`duty_percent` 只會是 0 或 100，轉速回讀停用，面板隱藏 PWM 拉桿。`/pwm` 會回 400。
-接線修好、占空比掃描確認轉速隨 PWM 變化後，把兩個旗標改回 `True` 即可恢復調速與 RPM。
+**目前以 Q3 閘極 PWM 調速（2026-10-05）：**實測風扇只要 Q3 導通就全速，風扇 PWM 輸入無效（GPIO23 的接腳無法被拉低），
+FG 只有不規則雜訊。因此 `fan.py` 的 `NIDEC_SPEED_CONTROL = "gate_pwm"`：在 Q3（LR7843）閘極 GPIO21 上用軟體 PWM 切斷風扇低側供電，
+預設 100 Hz（`NIDEC_GATE_PWM_HZ`，可由面板或 `POST /api/nidec-fan/gate-frequency {"hz":20..2000}` 即時調整，重啟後回到預設）。
+占空比 0／100% 時閘極保持靜態；服務關閉或執行緒失敗時閘極驅動為高（全速），`ExecStopPost` 的 failsafe 以 `pinctrl` 強制 Q3 導通。
+`/pwm` 的 `duty_ns` 在此模式下代表 Q3 導通比例（0..40000 的正規化刻度），風扇自身的 PWM 輸入維持釋放。轉速回讀停用（`NIDEC_TACH_ENABLED = False`），
+狀態回報 `speed_control: "gate_pwm"`，面板顯示「未測量」。接線修好後可把 `NIDEC_SPEED_CONTROL` 改回 `"pwm_wire"`、`NIDEC_TACH_ENABLED` 改為 `True`；
+`"on_off"` 則只切換 Q3。
 
 - `GET /api/nidec-fan/status`：溫度探頭、曲線、要求／回讀 PWM、Q3 與 FG RPM 狀態。
 - `POST /api/nidec-fan/mode`：`auto`、`full` 或 `stop`；`stop` 會把 PWM 歸零並關閉 Q3。

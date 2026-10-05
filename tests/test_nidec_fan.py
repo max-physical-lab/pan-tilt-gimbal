@@ -16,7 +16,7 @@ from gimbalctl.fan import (
     TachometerMonitor,
     W1TemperatureSource,
 )
-from gimbalctl.gpio import GpioState
+from gimbalctl.gpio import GpioError, GpioState
 
 
 class FakePwm:
@@ -113,7 +113,7 @@ def test_q3_is_a_separate_power_cutoff_and_pwm_changes_speed() -> None:
     pwm = FakePwm(events)
     gate = FakePowerGate(events, enabled=True)
 
-    output = NidecFanOutput(pwm=pwm, power_gate=gate, variable_speed=True)  # type: ignore[arg-type]
+    output = NidecFanOutput(pwm=pwm, power_gate=gate, speed_control="pwm_wire")  # type: ignore[arg-type]
     assert events == ["gpio21:off", "pwm:0"]
     assert gate.enabled is False
 
@@ -148,7 +148,7 @@ def test_power_gate_stays_on_for_nonzero_speed_updates() -> None:
     events: list[str] = []
     pwm = FakePwm(events)
     gate = FakePowerGate(events, enabled=False)
-    output = NidecFanOutput(pwm=pwm, power_gate=gate, variable_speed=True)  # type: ignore[arg-type]
+    output = NidecFanOutput(pwm=pwm, power_gate=gate, speed_control="pwm_wire")  # type: ignore[arg-type]
 
     events.clear()
     assert output.set_duty(255) == 255
@@ -163,7 +163,7 @@ def test_manual_pwm_and_power_gate_have_independent_controls(tmp_path: Path) -> 
     events: list[str] = []
     pwm = FakePwm(events)
     gate = FakePowerGate(events, enabled=True)
-    output = NidecFanOutput(pwm=pwm, power_gate=gate, variable_speed=True)  # type: ignore[arg-type]
+    output = NidecFanOutput(pwm=pwm, power_gate=gate, speed_control="pwm_wire")  # type: ignore[arg-type]
     output.set_power_enabled(True)
     controller = NidecFanController(
         state_path=tmp_path / "missing-profile.json",
@@ -202,7 +202,7 @@ def test_power_gate_command_preserves_pwm_and_takes_output_out_of_auto(tmp_path:
     events: list[str] = []
     pwm = FakePwm(events)
     gate = FakePowerGate(events, enabled=False)
-    output = NidecFanOutput(pwm=pwm, power_gate=gate, variable_speed=True)  # type: ignore[arg-type]
+    output = NidecFanOutput(pwm=pwm, power_gate=gate, speed_control="pwm_wire")  # type: ignore[arg-type]
     controller = NidecFanController(
         state_path=tmp_path / "missing-profile.json",
         w1_root=tmp_path / "w1",
@@ -448,7 +448,7 @@ def test_tachometer_reports_unexpected_worker_exception(monkeypatch) -> None:
 def _on_off_controller(tmp_path: Path, events: list[str], *, gate_on: bool = False):
     pwm = FakePwm(events)
     gate = FakePowerGate(events, enabled=gate_on)
-    output = NidecFanOutput(pwm=pwm, power_gate=gate)  # type: ignore[arg-type]
+    output = NidecFanOutput(pwm=pwm, power_gate=gate, speed_control="on_off")  # type: ignore[arg-type]
     controller = NidecFanController(
         state_path=tmp_path / "missing-profile.json",
         w1_root=tmp_path / "w1",
@@ -515,7 +515,7 @@ def test_on_off_nidec_auto_switches_q3_with_the_curve(tmp_path: Path) -> None:
     controller = NidecFanController(
         state_path=state,
         w1_root=probes,
-        output=NidecFanOutput(pwm=pwm, power_gate=gate),  # type: ignore[arg-type]
+        output=NidecFanOutput(pwm=pwm, power_gate=gate, speed_control="on_off"),  # type: ignore[arg-type]
         tachometer=FakeTachometer(),  # type: ignore[arg-type]
         startup_kick_seconds=0.0,
     )
@@ -537,3 +537,182 @@ def test_disabled_tachometer_reports_no_rpm() -> None:
     status = DisabledTachometer().status()
     assert status["available"] is False and status["rpm"] is None
     assert status["signal_state"] == "disabled" and "disabled" in status["error"]
+
+
+class FakeGateLine:
+    def __init__(self) -> None:
+        self.levels: list[bool] = []
+        self.released = False
+        self.fail_after: int | None = None
+
+    def set(self, level: bool) -> None:
+        if self.fail_after is not None and len(self.levels) >= self.fail_after:
+            raise OSError("gpio write failed")
+        self.levels.append(level)
+
+    def release(self) -> None:
+        self.released = True
+
+
+def _wait_for(predicate, timeout: float = 2.0) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(0.005)
+    return False
+
+
+def _gate_pwm(line: FakeGateLine, events: list[str] | None = None, **kwargs):
+    from gimbalctl.fan import GatePwm
+
+    return GatePwm(line, persist=FakePowerGate(events if events is not None else [], enabled=False), realtime=False, **kwargs)  # type: ignore[arg-type]
+
+
+def test_gate_pwm_holds_static_levels_without_toggling() -> None:
+    line = FakeGateLine()
+    gate = _gate_pwm(line)
+    try:
+        gate.set_duty(1.0)
+        assert _wait_for(lambda: line.levels[-1] is True)
+        count = len(line.levels)
+        time.sleep(0.15)
+        assert len(line.levels) == count  # full speed costs no toggling
+        gate.set_duty(0.0)
+        assert _wait_for(lambda: line.levels[-1] is False)
+        count = len(line.levels)
+        time.sleep(0.15)
+        assert len(line.levels) == count
+    finally:
+        gate.close()
+
+
+def test_gate_pwm_toggles_at_the_requested_frequency_and_duty() -> None:
+    line = FakeGateLine()
+    gate = _gate_pwm(line, frequency_hz=100)
+    try:
+        gate.set_duty(0.5)
+        start = time.monotonic()
+        time.sleep(0.5)
+        toggles = len(line.levels)
+        elapsed = time.monotonic() - start
+        # ~100 Hz means ~200 transitions per second, allowing scheduler slack
+        assert 0.6 * 200 * elapsed <= toggles <= 1.1 * 200 * elapsed + 4
+        status = gate.status()
+        assert status["frequency_hz"] == 100 and status["duty_fraction"] == 0.5
+        assert status["thread_alive"] is True and status["error"] is None
+        gate.set_frequency(500)
+        assert gate.status()["frequency_hz"] == 500
+    finally:
+        gate.close()
+
+
+def test_gate_pwm_validates_commands() -> None:
+    from gimbalctl.fan import GatePwm
+
+    line = FakeGateLine()
+    gate = _gate_pwm(line)
+    try:
+        for bad in (-0.1, 1.1, True, "x"):
+            with pytest.raises(ValueError):
+                gate.set_duty(bad)  # type: ignore[arg-type]
+        for bad in (19, 2001, True, 100.0):
+            with pytest.raises(ValueError):
+                gate.set_frequency(bad)  # type: ignore[arg-type]
+    finally:
+        gate.close()
+    with pytest.raises(ValueError):
+        GatePwm(FakeGateLine(), frequency_hz=5, realtime=False)
+
+
+def test_gate_pwm_close_leaves_the_fans_running_and_persists_the_gate() -> None:
+    line = FakeGateLine()
+    persist_events: list[str] = []
+    gate = _gate_pwm(line, persist_events)
+    gate.set_duty(0.5)
+    time.sleep(0.05)
+    gate.close()
+    assert line.levels[-1] is True and line.released is True
+    assert persist_events == ["gpio21:on"]  # the released line would otherwise fall back to off
+    with pytest.raises(GpioError):
+        gate.set_duty(0.3)
+    gate.close()  # idempotent
+    assert persist_events == ["gpio21:on"]
+
+
+def test_gate_pwm_thread_failure_drives_full_and_refuses_commands() -> None:
+    line = FakeGateLine()
+    gate = _gate_pwm(line, frequency_hz=200)
+    try:
+        line.fail_after = len(line.levels) + 3
+        gate.set_duty(0.5)
+        assert _wait_for(lambda: gate.status()["error"] is not None)
+        assert "OSError" in str(gate.status()["error"])
+        assert _wait_for(lambda: gate.status()["thread_alive"] is False)
+        with pytest.raises(GpioError, match="gate PWM unavailable"):
+            gate.set_duty(0.2)
+    finally:
+        line.fail_after = None
+        gate.close()
+
+
+def _gate_pwm_controller(tmp_path: Path, line: FakeGateLine, *, gate_on: bool = False):
+    events: list[str] = []
+    pwm = FakePwm(events)
+    output = NidecFanOutput(
+        pwm=pwm,  # type: ignore[arg-type]
+        power_gate=FakePowerGate(events, enabled=gate_on),  # type: ignore[arg-type]
+        gate_pwm=_gate_pwm(line, frequency_hz=100),
+    )
+    controller = NidecFanController(
+        state_path=tmp_path / "missing-profile.json",
+        w1_root=tmp_path / "w1",
+        output=output,
+        tachometer=FakeTachometer(),  # type: ignore[arg-type]
+    )
+    return pwm, output, controller
+
+
+def test_gate_pwm_output_scales_speed_by_conduction_fraction(tmp_path: Path) -> None:
+    line = FakeGateLine()
+    pwm, output, controller = _gate_pwm_controller(tmp_path, line)
+    try:
+        assert output.speed_control == "gate_pwm" and output.variable_speed is True
+        assert pwm.duty == 255  # the fan's own PWM input stays released
+        status = controller.set_manual_pwm_duty_ns(10_000)
+        assert controller is not None and status["mode"] == "manual"
+        # manual PWM leaves the gate cut off until /power enables it
+        assert status["power_gate"]["enabled"] is False  # type: ignore[index]
+        assert status["duty_percent"] == 0.0
+        status = controller.set_power_enabled(True)
+        assert status["power_gate"]["enabled"] is True  # type: ignore[index]
+        assert status["duty_percent"] == 25.0 and status["pwm_duty_cycle_ns"] == 10_000
+        assert status["control_capability"] == "variable_speed"
+        assert status["speed_control"] == "gate_pwm"
+        assert status["power_gate"]["pwm"]["duty_fraction"] == 0.25  # type: ignore[index]
+        assert "not measured" in status["feedback"]
+        assert pwm.duty == 255 and pwm.duty_ns == 40_000
+        status = controller.set_manual_pwm_duty_ns(40_000)
+        assert status["duty_percent"] == 100.0
+        status = controller.set_power_enabled(False)
+        assert status["duty_percent"] == 0.0 and status["enabled"] is False
+        assert output.gate_status()["pwm"]["duty_fraction"] == 0.0  # type: ignore[index]
+    finally:
+        controller.close()
+    assert line.levels[-1] is True  # closing the service leaves the fans on
+
+
+def test_gate_pwm_auto_failsafe_runs_full_and_frequency_is_adjustable(tmp_path: Path) -> None:
+    line = FakeGateLine()
+    _, output, controller = _gate_pwm_controller(tmp_path, line)
+    try:
+        status = controller.set_mode("auto")  # no probes and no curve
+        assert status["failsafe"] is True
+        assert status["requested_duty_percent"] == 100 and status["duty_percent"] == 100.0
+        assert status["power_gate"]["pwm"]["duty_fraction"] == 1.0  # type: ignore[index]
+        status = controller.set_gate_frequency(250)
+        assert status["power_gate"]["pwm"]["frequency_hz"] == 250  # type: ignore[index]
+        with pytest.raises(ValueError):
+            controller.set_gate_frequency(10)
+    finally:
+        controller.close()

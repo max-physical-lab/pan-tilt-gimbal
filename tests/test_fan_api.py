@@ -96,6 +96,11 @@ class FakeNidecFan:
         self.power_enabled = enabled
         return self.status()
 
+    def set_gate_frequency(self, hz: int) -> dict[str, object]:
+        if not 20 <= hz <= 2000:
+            raise ValueError("gate PWM frequency must be an integer from 20 to 2000 Hz")
+        return {**self.status(), "gate_frequency_hz": hz}
+
     def update_settings(self, payload: dict[str, object]) -> dict[str, object]:
         return {**self.status(), "settings": payload}
 
@@ -200,6 +205,8 @@ def test_nidec_endpoints_report_status_and_map_power_cutoff_modes() -> None:
         ("/api/nidec-fan/pwm", {"duty_ns": True}, "duty_ns must be an integer"),
         ("/api/nidec-fan/pwm", {"duty_ns": 40_001}, "between 0 and 40000"),
         ("/api/nidec-fan/power", {"enabled": 1}, "JSON boolean"),
+        ("/api/nidec-fan/gate-frequency", {"hz": True}, "hz must be an integer"),
+        ("/api/nidec-fan/gate-frequency", {"hz": 10}, "from 20 to 2000"),
     ],
 )
 def test_nidec_independent_control_endpoints_validate_input(
@@ -350,3 +357,9 @@ def test_invalid_commands_are_rejected(
             assert message in json.load(exc)["message"]
         else:
             raise AssertionError("invalid fan command was accepted")
+
+
+def test_nidec_gate_frequency_endpoint_applies_the_requested_frequency() -> None:
+    with running_server(FakeFan(), FakeNidecFan()) as base_url:
+        result = post(base_url, "/api/nidec-fan/gate-frequency", {"hz": 250})
+    assert result["fan"]["gate_frequency_hz"] == 250  # type: ignore[index]

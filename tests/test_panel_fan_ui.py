@@ -103,7 +103,7 @@ const calls = [];
 const action = fn => Promise.resolve().then(fn);
 const call = async (url, opts) => { calls.push([url, JSON.parse(opts.body)]); return {}; };
 const app = new Function('document', 'call', 'action', `
-  let actionBusy = false, nidecSettingsDirty = false, nidecViewOverride = null, nidecSliderActive = false;
+  let actionBusy = false, nidecSettingsDirty = false, nidecViewOverride = null, nidecSliderActive = false, nidecFrequencyDirty = false;
   let fanViewOverride = null, lastFanStatus = null, lastFanHostTemperature = null, lastNidecStatus = null;
   const NIDEC_PWM_PERIOD_NS = 40000;
   const renderFan = () => {};
@@ -150,6 +150,16 @@ assert.equal(q('#nidec-pwm-readout').textContent, '僅開／關');
 assert.equal(q('#nidec-minimum-duty').value, '45');
 app.renderNidecFan({...fan('manual', false, 0), control_capability: 'on_off', powered: false});
 assert.equal(q('#nidec-fan-duty').textContent, '停止');
+// gate PWM: slider stays, the frequency field appears with the live value, and no fake RPM is shown
+app.renderNidecFan({...fan('manual', true, 25), control_capability: 'variable_speed', speed_control: 'gate_pwm',
+  powered: true, tachometer: {signal_state: 'disabled'}, power_gate: {enabled: true, pwm: {frequency_hz: 250}}});
+assert.equal(q('#nidec-pwm-control').hidden, false);
+assert.equal(q('#nidec-gate-frequency-field').hidden, false);
+assert.equal(q('#nidec-gate-frequency').value, '250');
+assert.equal(q('#nidec-fan-duty-label').textContent, '要求／Q3 導通比');
+assert.match(q('#nidec-fan-rpm').textContent, /未測量/);
+app.renderNidecFan({...fan('manual', true, 100), control_capability: 'on_off', powered: true});
+assert.equal(q('#nidec-gate-frequency-field').hidden, true);
 // returning to auto uses the mode API and clears the manual override
 lists['[data-nidec-view]'][0].l.click();
 await new Promise(r => setImmediate(r));
