@@ -431,3 +431,50 @@ def test_rollback_snapshot_must_be_sealed_for_release_and_direct_backup_child(tm
         deploy._read_snapshot(str(backup_dir), "c" * 64)
     with pytest.raises(deploy.DeployError, match="direct-child"):
         deploy._read_snapshot(str(backup_dir / ".." / "backup"), release_id)
+
+
+def test_boot_config_and_overlay_are_flushed_before_and_after_the_rename(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A prompt reboot after apply once left /boot/firmware/config.txt empty."""
+    events: list[str] = []
+    real_fsync = deploy.os.fsync
+    real_replace = deploy.os.replace
+
+    def fsync(descriptor: int) -> None:
+        events.append("fsync")
+        real_fsync(descriptor)
+
+    def replace(source: object, destination: object) -> None:
+        events.append("replace")
+        real_replace(source, destination)
+
+    monkeypatch.setattr(deploy.os, "fsync", fsync)
+    monkeypatch.setattr(deploy.os, "replace", replace)
+    config = tmp_path / "config.txt"
+    config.write_text("dtparam=spi=on\n", encoding="utf-8")
+
+    deploy._append_boot_config(config, w1_already_configured=True)
+
+    assert config.read_text(encoding="utf-8").startswith("dtparam=spi=on")
+    assert "dtoverlay=" in config.read_text(encoding="utf-8")
+    replace_at = events.index("replace")
+    assert events[:replace_at].count("fsync") >= 2, "file content is flushed (write + pre-rename) before the rename"
+    assert "fsync" in events[replace_at + 1 :], "the directory entry is flushed after the rename"
+    assert not list(tmp_path.glob("*.gimbal-new"))
+
+
+def test_release_tree_is_flushed_before_it_becomes_current(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    synced: list[Path] = []
+    monkeypatch.setattr(deploy, "_fsync_file", lambda path: synced.append(Path(path)))
+    monkeypatch.setattr(deploy, "_fsync_directory", lambda path: synced.append(Path(path)))
+    tree = tmp_path / "tree"
+    (tree / "tools").mkdir(parents=True)
+    (tree / "tools" / "a.py").write_text("x", encoding="utf-8")
+
+    deploy._fsync_tree(tree)
+
+    assert tree / "tools" / "a.py" in synced
+    assert tree in synced and tree / "tools" in synced

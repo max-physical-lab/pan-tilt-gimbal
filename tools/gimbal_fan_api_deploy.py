@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import errno
 from datetime import datetime, timezone
 import fcntl
 import hashlib
@@ -966,6 +967,52 @@ def _copy_snapshot(path: Path, destination: Path) -> dict[str, Any]:
     return {"kind": "file", "sha256": hashlib.sha256(path.read_bytes()).hexdigest(), "mode": stat.S_IMODE(info.st_mode)}
 
 
+def _fsync_file(path: Path) -> None:
+    descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def _fsync_directory(path: Path) -> None:
+    descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    try:
+        os.fsync(descriptor)
+    except OSError as error:
+        if error.errno != errno.EINVAL:  # a filesystem without directory fsync has nothing to flush
+            raise
+    finally:
+        os.close(descriptor)
+
+
+def _durable_replace(source: Path, destination: Path) -> None:
+    """Flush the new file, rename it into place, then flush the directory entry.
+
+    Boot files live on vfat and releases on ext4; without these flushes a prompt
+    reboot can leave the renamed file empty (as happened to /boot/firmware/config.txt).
+    """
+    _fsync_file(source)
+    os.replace(source, destination)
+    _fsync_directory(destination.parent)
+
+
+def _durable_write_bytes(path: Path, content: bytes) -> None:
+    with open(path, "wb") as handle:
+        handle.write(content)
+        handle.flush()
+        os.fsync(handle.fileno())
+
+
+def _fsync_tree(root: Path) -> None:
+    for directory, _names, files in os.walk(root):
+        for name in files:
+            candidate = Path(directory) / name
+            if not candidate.is_symlink():
+                _fsync_file(candidate)
+        _fsync_directory(Path(directory))
+
+
 def _restore_snapshot(path: Path, backup_file: Path, state: dict[str, Any]) -> None:
     kind = state.get("kind")
     if kind == "absent":
@@ -975,6 +1022,7 @@ def _restore_snapshot(path: Path, backup_file: Path, state: dict[str, Any]) -> N
         temporary.unlink(missing_ok=True)
         os.symlink(str(state["target"]), temporary)
         os.replace(temporary, path)
+        _fsync_directory(path.parent)
     elif kind == "file":
         if not backup_file.is_file() or hashlib.sha256(backup_file.read_bytes()).hexdigest() != state.get("sha256"):
             raise DeployError(f"rollback snapshot failed its content hash check: {path}")
@@ -982,7 +1030,7 @@ def _restore_snapshot(path: Path, backup_file: Path, state: dict[str, Any]) -> N
         temporary = path.with_name(path.name + ".rollback")
         shutil.copy2(backup_file, temporary)
         temporary.chmod(int(state.get("mode", 0o600)))
-        os.replace(temporary, path)
+        _durable_replace(temporary, path)
     else:
         raise DeployError(f"rollback snapshot has an unsupported state for {path}")
 
@@ -1011,9 +1059,9 @@ def _append_boot_config(config: Path, *, w1_already_configured: bool) -> None:
     if updated == original:
         return
     temporary = config.with_name(config.name + ".gimbal-new")
-    temporary.write_text(updated, encoding="utf-8")
+    _durable_write_bytes(temporary, updated.encode("utf-8"))
     temporary.chmod(stat.S_IMODE(config.stat().st_mode))
-    os.replace(temporary, config)
+    _durable_replace(temporary, config)
 
 
 def _compile_overlay(source: Path, destination: Path) -> bool:
@@ -1030,9 +1078,9 @@ def _compile_overlay(source: Path, destination: Path) -> bool:
             return False
         _ensure_safe_parent(destination)
         staged = destination.with_name(destination.name + ".gimbal-new")
-        staged.write_bytes(compiled)
+        _durable_write_bytes(staged, compiled)
         staged.chmod(0o644)
-        os.replace(staged, destination)
+        _durable_replace(staged, destination)
         return True
     finally:
         output.unlink(missing_ok=True)
@@ -1098,17 +1146,19 @@ def _write_release_files(release_dir: Path, commit: str, release_id: str, hashes
     }
     record["manifest_sha256"] = hashlib.sha256(_json_bytes(record)).hexdigest()
     manifest_path = release_dir / "runtime-artifacts.json"
-    manifest_path.write_text(json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n", encoding="utf-8")
+    _durable_write_bytes(
+        manifest_path, (json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
+    )
     manifest_path.chmod(0o600)
     env_path = STATE_ROOT / "release.env"
     env_path.parent.mkdir(parents=True, exist_ok=True)
     temp = env_path.with_name(env_path.name + ".gimbal-new")
-    temp.write_text(
-        f"GIMBAL_RELEASE_ID={release_id}\nGIMBAL_RELEASE_ARTIFACTS_FILE={RELEASE_ROOT}/current/runtime-artifacts.json\n",
-        encoding="ascii",
+    _durable_write_bytes(
+        temp,
+        f"GIMBAL_RELEASE_ID={release_id}\nGIMBAL_RELEASE_ARTIFACTS_FILE={RELEASE_ROOT}/current/runtime-artifacts.json\n".encode("ascii"),
     )
     temp.chmod(0o600)
-    os.replace(temp, env_path)
+    _durable_replace(temp, env_path)
 
 
 def _install_release(release_id: str, commit: str, hashes: dict[str, str], candidate: Path) -> Path:
@@ -1142,13 +1192,17 @@ def _install_release(release_id: str, commit: str, hashes: dict[str, str], candi
             installed = staging / path
             if not installed.is_file() or hashlib.sha256(installed.read_bytes()).hexdigest() != hashes[path]:
                 raise DeployError(f"staged artifact failed its hash check: {path}")
+        _fsync_tree(staging)
         os.replace(staging, release_dir)
+        _fsync_directory(releases)
     _write_release_files(release_dir, commit, release_id, hashes)
     current = RELEASE_ROOT / "current"
     temporary = RELEASE_ROOT / f".current-{release_id[:12]}"
     temporary.unlink(missing_ok=True)
     os.symlink(str(release_dir), temporary)
     os.replace(temporary, current)
+    _fsync_directory(RELEASE_ROOT)
+    os.sync()
     return release_dir
 
 
