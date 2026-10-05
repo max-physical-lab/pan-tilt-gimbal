@@ -579,3 +579,12 @@ def test_snapshot_writer_and_reader_agree_on_every_key() -> None:
     written = set(re.findall(r'snapshots\["(\w+)"\]\s*=', source))
     written |= set(re.findall(r'"(\w+)":\s*(?:UNIT_PATH|config|STATE_ROOT|overlays)', source))
     assert written == deploy.SNAPSHOT_KEYS
+
+
+def test_cpu_curve_comparison_ignores_the_separate_failsafe_preference() -> None:
+    curve = {"start_temperature_c": 55.0, "target_temperature_c": 70.0, "minimum_duty_percent": 50, "hysteresis_c": 1.0}
+    old = deploy._cpu_settings({"settings": curve})
+    new = deploy._cpu_settings({"settings": {**curve, "failsafe_duty_percent": 100}})
+    assert old is not None and new == old
+    assert deploy._cpu_settings({"settings": {**curve, "unexpected": 1}}) is None
+    assert deploy._cpu_settings({"settings": {k: v for k, v in curve.items() if k != "hysteresis_c"}}) is None

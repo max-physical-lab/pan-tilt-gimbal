@@ -530,7 +530,9 @@ def _cpu_settings(fan: dict[str, Any] | None) -> dict[str, Any] | None:
     if not isinstance(settings, dict):
         return None
     required = {"start_temperature_c", "target_temperature_c", "minimum_duty_percent", "hysteresis_c"}
-    if set(settings) != required:
+    # failsafe_duty_percent arrived after the curve; it is a separate preference, not part of the curve
+    # a release must preserve, so releases with and without it compare equal.
+    if not required <= set(settings) <= required | {"failsafe_duty_percent"}:
         return None
     try:
         start = float(settings["start_temperature_c"])
@@ -1453,7 +1455,7 @@ def _runtime_checks(release_id: str, commit: str, hashes: dict[str, str], state:
     board = _api_status()
     old_settings = state.get("cpu_settings_before")
     checks["cpu_fan_api_healthy"] = board is not None and board.get("pin") == pins.cpu_fan and board.get("mode") == "auto"
-    checks["cpu_fan_profile_preserved"] = isinstance(board, dict) and board.get("settings") == old_settings
+    checks["cpu_fan_profile_preserved"] = isinstance(board, dict) and _cpu_settings(board) == old_settings
     nidec = _nidec_status()
     checks["nidec_fan_api_healthy"] = nidec is not None and nidec.get("pin") == pins.nidec_pwm
     active_pwm = _active_pwm_pin()
