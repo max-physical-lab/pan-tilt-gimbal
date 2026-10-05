@@ -1,7 +1,9 @@
 import {motorPowerControlState} from '/gimbal_control_interlocks.mjs';
 import {button} from '../ui/controls.mjs';
 import {fixed} from '../ui/format.mjs';
+import {h} from '../ui/dom.mjs';
 import {tile} from '../ui/tile.mjs';
+import {diagnose, readinessReason} from './diagnose.mjs';
 
 const TRANSPORT = {ready: '正常', degraded: '連線異常', recovering: '重新連線中', not_required: '待機'};
 const READINESS = {off: '關閉', starting: '啟動中', partial: '部分在線', ready: '可控制'};
@@ -17,14 +19,18 @@ export function mountPowerBar(root, {model}) {
     if (!window.confirm('確定要關閉馬達電源嗎？')) return;
     model.run(() => model.call('/api/power/motor', {method: 'POST', body: JSON.stringify({enabled: false, manual_confirmation: true})}), '電源已關閉');
   }, {class: 'stop'});
-  root.append(power.el, link.el, ready.el, age.el, on, off);
+  const findings = h('ul', {class: 'notice findings', hidden: true});
+  root.append(power.el, link.el, ready.el, age.el, on, off, findings);
 
   function render() {
     const snapshot = model.snapshot.get();
     const known = snapshot.available && snapshot.fresh && snapshot.powerKnown;
     power.set(!snapshot.available ? '無法讀取' : !snapshot.fresh ? '資料過期' : !snapshot.powerKnown ? '未確認' : snapshot.powerOn ? '開啟' : '關閉', 'GPIO17');
-    link.set(TRANSPORT[snapshot.transport?.state] || '—', snapshot.transport?.last_error || '');
-    ready.set(READINESS[snapshot.readiness?.state] || '—', snapshot.readiness?.reason || '');
+    link.set(TRANSPORT[snapshot.transport?.state] || '—', snapshot.transport?.state === 'ready' ? '' : '詳見下方診斷');
+    ready.set(READINESS[snapshot.readiness?.state] || '—', readinessReason(snapshot));
+    const reasons = diagnose(snapshot);
+    findings.replaceChildren(...reasons.map(text => h('li', {}, text)));
+    findings.hidden = reasons.length === 0;
     age.set(snapshot.ageSeconds == null ? '—' : `${fixed(snapshot.ageSeconds, 1)} s`, snapshot.fresh ? (snapshot.refreshing ? '更新中' : '新鮮') : '過期');
     const controls = motorPowerControlState({
       statusAvailable: snapshot.available,

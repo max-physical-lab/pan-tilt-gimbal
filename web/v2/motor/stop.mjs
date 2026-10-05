@@ -63,10 +63,15 @@ export function createStopController({model, speed}) {
     });
   }
 
-  /** Page hidden or closing: revoke every intent and send keep-alive zero-speed requests. */
+  /**
+   * Page hidden or closing: revoke every intent and, only if this page had commanded motion,
+   * send keep-alive zero-speed requests. Sending them blindly would add failed writes (each one
+   * counts toward the controller's escalation threshold) while a degraded link cannot honour them.
+   */
   function emergencyStopAll() {
+    const commanded = AXIS_IDS.some(id => speed.hasIntent(id));
     for (const id of AXIS_IDS) speed.revoke(id);
-    model.api.emergencyStopAll();
+    if (commanded) model.api.emergencyStopAll();
   }
 
   return {request, emergencyStopAll, isBlocked: queue.isBlocked, interlock};

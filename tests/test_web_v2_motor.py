@@ -96,6 +96,53 @@ const sent = calls.length;
 await sleep(700);
 assert.equal(calls.length, sent, 'no heartbeat after the intent is revoked');
 speed.revoke(1);
+
+// diagnosis: the wedged encoder service and a silent bus are named, and a healthy page says nothing
+const {{diagnose, readinessReason}} = await load('diagnose.mjs');
+const healthy = {{available: true, fresh: true, powerOn: true, readiness: {{}}, transport: {{state: 'ready'}}}};
+assert.deepEqual(diagnose(healthy), []);
+const wedged = {{...healthy, fresh: false, ageSeconds: 122.6, readiness: {{reason: 'waiting_for_servo42d_boot_and_can_response', power_evidence: {{state: 'gpio_high_can_silent'}}}},
+  transport: {{state: 'degraded', last_error: 'GimbalCanError: encoder feedback service is closing'}}}};
+const findings = diagnose(wedged);
+assert.equal(findings.length, 3);
+assert.match(findings[1], /LR7843/);
+assert.match(findings[2], /重啟 pan-tilt-gimbal-api/);
+assert.equal(readinessReason(wedged), '等待驅動器開機並回應 CAN');
+assert.equal(diagnose({{available: false}}).length, 1);
+
+// leaving the page only sends keep-alive stops when this page commanded motion
+const {{createStopController}} = await load('stop.mjs');
+let keepAlives = 0;
+const stopModel = {{...model, api: {{clearEmergencyStopKey() {{}}, emergencyStopAll: () => {{ keepAlives += 1; }}}}}};
+blocked = false;
+const speed2 = createSpeedController({{model: stopModel, isBlocked: () => false, onTarget() {{}}, onReset() {{}}}});
+const stops = createStopController({{model: stopModel, speed: speed2}});
+stops.emergencyStopAll();
+assert.equal(keepAlives, 0, 'no intent, no keep-alive stop');
+speed2.command(2, 0.3);
+await sleep(150);
+stops.emergencyStopAll();
+assert.equal(keepAlives, 1);
+
+// system verdict: each failure is named in operator words; a quiet system is "ok"
+const {{assessSystem}} = await import('file://{WEB}/v2/system/verdict.mjs');
+const good = {{
+  status: {{gimbal: {{status_age_seconds: 0.4, motor_power: {{enabled: true}}, can_transport: {{state: 'ready'}}, imu: {{fresh: true}}, camera: {{enabled: false}},
+    system_health: {{age_seconds: 1, temperature_c: 50, load_1m: 0.5, tailscale_backend: 'Running'}}}}}},
+  link: {{ok: true, path: 'tailnet', medianMs: 60}}, cooling: {{motor: {{duty_percent: 40}}, host: {{duty_percent: 30}}}}, display: 'live',
+}};
+assert.equal(assessSystem(good).level, 'ok');
+assert.equal(assessSystem({{...good, link: {{ok: true, path: 'tailnet', medianMs: 900}}}}).level, 'warn');
+assert.equal(assessSystem({{...good, link: {{ok: false, error: '無法連線'}}}}).level, 'bad');
+const stale = assessSystem({{...good, status: {{gimbal: {{...good.status.gimbal, status_age_seconds: 137}}}}}});
+assert.equal(stale.level, 'bad');
+assert.match(stale.reasons[0], /讀回過期 137 秒/);
+const hot = structuredClone(good); hot.status.gimbal.system_health.temperature_c = 82;
+assert.equal(assessSystem(hot).level, 'bad');
+assert.equal(assessSystem({{...good, status: null}}).level, 'bad', 'no status at all is bad, not silently ok');
+assert.equal(assessSystem({{...good, display: 'error'}}).level, 'warn');
+const idleCan = structuredClone(good); idleCan.status.gimbal.can_transport = {{state: 'not_required'}}; idleCan.status.gimbal.motor_power.enabled = false;
+assert.equal(assessSystem(idleCan).level, 'ok', 'motors off is idle, not a fault');
 console.log('ok');
 process.exit(0);
 """

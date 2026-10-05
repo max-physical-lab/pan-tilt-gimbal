@@ -1,0 +1,34 @@
+.card-grid { display: grid; gap: 14px; margin-top: 14px; }
+@media (min-width: 720px) { .card-grid { grid-template-columns: 1fr 1fr; } }
+.row.spread { display: flex; justify-content: space-between; align-items: center; }
+h3 { margin: 0 0 6px; font-size: 16px; }
+.card { margin-top: 14px; }
+.card-grid .card { margin-top: 0; }
+.pill[data-state='bad'], .pill[data-state='error'] { color: #fff; background: #b91c1c; }
+.pill[data-state='live'] { color: var(--ok); }
+.pill[data-state='idle'], .pill[data-state='waiting'] { color: var(--mut); }
+.pill[data-state='stale'] { color: var(--warn); }
+.checks { margin-top: 12px; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); }
+.check .v { font-size: 15px; word-break: break-word; }
+.check.ok { border-left: 4px solid var(--ok); }
+.check.warn { border-left: 4px solid var(--warn); }
+.check.bad { border-left: 4px solid #b91c1c; }
+.check.idle { border-left: 4px solid var(--grid); }
+.reasons { margin: 8px 0 0; padding-left: 18px; color: var(--warn); }
+.reasons:empty { display: none; }
+.screen { display: grid; place-items: center; min-height: 320px; background: #000; border-radius: 10px; }
+.screen img { image-rendering: pixelated; max-width: 100%; height: auto; }
+.screen .l { color: #888; }
+.chart.short { height: 150px; }
+.stack { display: grid; gap: 6px; }
+.release { display: grid; grid-template-columns: 6em 8em 1fr; gap: 8px; align-items: baseline; }
+.release code { font: 13px ui-monospace, monospace; color: var(--acc); }
+.event { display: grid; grid-template-columns: 5.5em 12em 1fr; gap: 8px; align-items: baseline; padding: 4px 0; border-bottom: 1px solid var(--grid); }
+.event.bad strong { color: #b91c1c; }
+.event.on strong { color: var(--ok); }
+.event details { grid-column: 1 / -1; }
+.raw { margin: 4px 0 0; font: 12px ui-monospace, monospace; color: var(--mut); white-space: pre-wrap; overflow-x: auto; }
+@media (max-width: 600px) { .release, .event { grid-template-columns: 1fr; } }
+.card .v { font-size: 20px; word-break: break-word; }
+.card .tile { background: transparent; padding: 4px 6px; }
+.card .tiles { grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); }

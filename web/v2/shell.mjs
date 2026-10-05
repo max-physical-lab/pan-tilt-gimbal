@@ -1,6 +1,7 @@
 import {h} from './ui/dom.mjs';
 
 const NAV = [
+  {href: 'system.html', label: '系統總覽'},
   {href: 'motor.html', label: '馬達控制'},
   {href: 'motor-cooling.html', label: '馬達散熱'},
   {href: 'host-cooling.html', label: '主機散熱器'},
