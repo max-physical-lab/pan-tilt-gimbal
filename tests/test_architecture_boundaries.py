@@ -432,3 +432,63 @@ def test_api_state_init_only_references_defined_private_members() -> None:
         }
     )
     assert missing == []
+
+
+# Gate 5 size review: files above this length need a recorded ceiling. The
+# ceiling is a ratchet, not an architecture verdict; lower it when a file shrinks
+# and split a file when a new owner, reason to change or test boundary appears.
+REVIEW_LINE_THRESHOLD = 500
+REVIEWED_LARGE_MODULES = {
+    "tools/gimbal_control_api.py": 5700,
+    "tools/gimbal_release.py": 5050,
+    "src/gimbalctl/gimbal_sweep_runtime.py": 1850,
+    "tools/gimbal_fan_api_deploy.py": 1800,
+    "src/gimbalctl/motion_runtime.py": 1700,
+    "src/gimbalctl/fan.py": 1650,
+    "tools/gimbal_camera_stream_deploy.py": 1600,
+    "tools/gimbal_control_runtime_deploy.py": 1550,
+    "tools/gimbal_tft_display.py": 1550,
+    "tools/gimbal_tft_status_deploy.py": 1500,
+    "tools/gimbal_tailnet_panel_deploy.py": 1400,
+    "src/gimbalctl/gimbal_can.py": 1300,
+    "tools/gimbal_imu_motion_test.py": 1300,
+    "tools/gimbal_imu_observer.py": 1300,
+    "tools/gimbal_imu_observer_deploy.py": 1300,
+    "tools/gimbal_panel.py": 900,
+    "src/gimbalctl/encoder_feedback.py": 850,
+    "src/gimbalctl/auto_return_encoder_capture.py": 800,
+    "tools/gimbal_runtime_status.py": 750,
+    "src/gimbalctl/phase1_study_archive.py": 650,
+    "src/gimbalctl/stationary_encoder_capture.py": 650,
+    "src/gimbalctl/can_rx_dispatcher.py": 600,
+    "src/gimbalctl/motion_trace.py": 600,
+    "src/gimbalctl/phase1_study_evidence_window.py": 600,
+    "tools/gimbal_encoder_log_report.py": 600,
+    "src/gimbalctl/can_owner_runtime.py": 550,
+    "src/gimbalctl/phase1_study_session_recorder.py": 550,
+    "src/gimbalctl/pointing_geometry.py": 550,
+    "src/gimbalctl/position_controller.py": 550,
+    "tools/gimbal_sweep_report.py": 550,
+}
+
+
+def _line_count(path: str) -> int:
+    return len(ROOT.joinpath(path).read_text(encoding="utf-8").splitlines())
+
+
+def test_large_production_modules_stay_within_reviewed_ceilings() -> None:
+    large = {
+        path.relative_to(ROOT).as_posix(): _line_count(path.relative_to(ROOT).as_posix())
+        for path in _project_files()
+        if _line_count(path.relative_to(ROOT).as_posix()) > REVIEW_LINE_THRESHOLD
+    }
+    unreviewed = sorted(set(large) - set(REVIEWED_LARGE_MODULES))
+    over_ceiling = sorted(
+        f"{path} ({lines} > {REVIEWED_LARGE_MODULES[path]})"
+        for path, lines in large.items()
+        if path in REVIEWED_LARGE_MODULES and lines > REVIEWED_LARGE_MODULES[path]
+    )
+    stale = sorted(set(REVIEWED_LARGE_MODULES) - set(large))
+    assert not unreviewed, f"new modules above {REVIEW_LINE_THRESHOLD} lines need a reviewed ceiling: {unreviewed}"
+    assert not over_ceiling, f"modules grew past their reviewed ceiling: {over_ceiling}"
+    assert not stale, f"drop entries for modules now within the threshold or removed: {stale}"
