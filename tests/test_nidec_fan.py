@@ -9,6 +9,7 @@ import time
 import pytest
 
 from gimbalctl.fan import (
+    NIDEC_TACH_GPIO,
     NIDEC_TACH_PULSES_PER_REVOLUTION,
     NidecFanController,
     NidecFanOutput,
@@ -72,7 +73,7 @@ class FakeTachometer:
         pass
 
     def status(self) -> dict[str, object]:
-        return {"gpio": 23, "available": False, "rpm": None, "error": None}
+        return {"gpio": NIDEC_TACH_GPIO, "available": False, "rpm": None, "error": None}
 
 
 class FakeControllerOutput:
@@ -348,7 +349,7 @@ def test_tachometer_requests_libgpiod_line_settings_and_reports_live_state(monke
             return [SimpleNamespace(timestamp_ns=value) for value in timestamps]
 
         def get_value(self, line: int) -> SimpleNamespace:
-            assert line == 23
+            assert line == NIDEC_TACH_GPIO
             return SimpleNamespace(name="ACTIVE")
 
         def release(self) -> None:
@@ -383,7 +384,7 @@ def test_tachometer_requests_libgpiod_line_settings_and_reports_live_state(monke
         monitor.close()
 
     assert requested["chip"] == "/dev/gpiochip0"
-    assert requested["config"] == {23: {
+    assert requested["config"] == {NIDEC_TACH_GPIO: {
         "direction": "input",
         "edge_detection": "falling",
         "bias": "pull_up",
