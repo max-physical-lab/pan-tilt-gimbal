@@ -20,6 +20,20 @@ def test_panel_loads_presentation_from_a_separate_stylesheet() -> None:
     assert "<style>" not in html
 
 
+def test_panel_delegates_http_transport_and_retry_identity_to_api_client() -> None:
+    html = _panel()
+
+    assert "import {createGimbalControlApiClient} from '/gimbal_control_api_client.mjs';" in html
+    assert "const apiClient = createGimbalControlApiClient();" in html
+    assert "const call = (...args) => apiClient.call(...args);" in html
+    assert "const setControlOwnerFromStatus = data => apiClient.observeStatus(data);" in html
+    assert "fetch(" not in html
+    client = (PANEL.parent / "gimbal_control_api_client.mjs").read_text(encoding="utf-8")
+    assert "pendingMutationKeys" in client
+    assert "retry_requires_new_key" in client
+    assert "Idempotency-Key" in client
+
+
 def test_operator_shell_answers_the_core_questions_without_backend_jargon() -> None:
     html = _panel()
     shell = _operator_shell(html)

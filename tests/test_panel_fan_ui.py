@@ -36,42 +36,33 @@ def test_fan_panel_has_user_adjustable_curve_and_50_degree_default() -> None:
 
 def test_panel_mutations_use_idempotency_and_reconcile_ambiguous_responses() -> None:
     page = (Path(__file__).parents[1] / "web" / "gimbal_panel.html").read_text()
-    assert "headers.set('Idempotency-Key', idempotencyKey)" in page
-    assert "pending?.owner === ownerAtSubmit" in page
-    assert "controlOwnerInstanceId" in page
-    assert "retry_requires_new_key" in page
-    assert "control_owner_instance_id" in page
-    assert "重做相同操作會沿用" in page
-    assert "keepalive: true" in page
+    client = (Path(__file__).parents[1] / "web" / "gimbal_control_api_client.mjs").read_text()
+    assert "headers.set('Idempotency-Key', idempotencyKey)" in client
+    assert "pending?.owner === ownerAtSubmit" in client
+    assert "controlOwnerInstanceId" in client
+    assert "retry_requires_new_key" in client
+    assert "control_owner_instance_id" in client
+    assert "重做相同操作會沿用" in client
+    assert "keepalive: true" in client
+    assert "apiClient.emergencyStopAll();" in page
     assert "navigator.sendBeacon('/api/motor/speed'" not in page
 
 
-@pytest.mark.skipif(shutil.which("node") is None, reason="Node.js is needed to exercise the inline browser logic")
+@pytest.mark.skipif(shutil.which("node") is None, reason="Node.js is needed to exercise the browser API module")
 def test_non_motor_and_legacy_controls_have_scoped_idempotency() -> None:
-    page = (Path(__file__).parents[1] / "web" / "gimbal_panel.html").read_text()
+    client_path = Path(__file__).parents[1] / "web" / "gimbal_control_api_client.mjs"
     runtime = r"""
-const fs = require('node:fs');
 const assert = require('node:assert/strict');
-const page = fs.readFileSync(0, 'utf8');
-const start = page.indexOf('    const pendingMutationKeys = new Map();');
-const end = page.indexOf('    const fmt =', start);
-assert.ok(start >= 0 && end > start);
-const requestCode = page.slice(start, end);
-const createClient = new Function('fetchImpl', `
-  const fetch = fetchImpl;
-  ${requestCode}
-  return {
-    call,
-    setStatus: data => setControlOwnerFromStatus({...data, _client_rtt_ms: 2}),
-  };
-`);
+const {pathToFileURL} = require('node:url');
 const requests = [];
-const client = createClient(async (path, options) => {
-  requests.push({path, options});
-  return {ok: true, status: 200, headers: new Headers(), json: async () => ({status: 'ok'})};
-});
-
+const response = () => ({ok: true, status: 200, headers: new Headers(), json: async () => ({status: 'ok'})});
 (async () => {
+  const {createGimbalControlApiClient} = await import(pathToFileURL(process.argv[1]).href);
+  const client = createGimbalControlApiClient({fetchImpl: async (path, options) => {
+    requests.push({path, options});
+    return response();
+  }});
+  const setStatus = data => client.observeStatus({...data, _client_rtt_ms: 2});
   await client.call('/api/fan/mode', {method: 'POST', body: JSON.stringify({mode: 'on'})});
   await client.call('/api/camera/power', {method: 'POST', body: JSON.stringify({enabled: true})});
   assert.equal(requests[0].options.headers.get('Idempotency-Key'), null);
@@ -82,18 +73,18 @@ const client = createClient(async (path, options) => {
   );
   assert.equal(requests.length, 2); // fail closed before any CAN mutation request
 
-  client.setStatus({status: 'ok', gimbal: {axes: []}}); // confirmed legacy monolith response shape
+  setStatus({status: 'ok', gimbal: {axes: []}}); // confirmed legacy monolith response shape
   await client.call('/api/motor/stop', {method: 'POST', body: JSON.stringify({node_id: 1})});
   assert.equal(requests[2].options.headers.get('Idempotency-Key'), null);
 
-  client.setStatus({status: 'ok', gimbal: {control_owner_instance_id: null}}); // new facade capability, incomplete identity
+  setStatus({status: 'ok', gimbal: {control_owner_instance_id: null}}); // new facade capability, incomplete identity
   await assert.rejects(
     client.call('/api/motor/stop', {method: 'POST', body: JSON.stringify({node_id: 1})}),
     /控制服務狀態尚未就緒/,
   );
   assert.equal(requests.length, 3); // a broken new facade must not downgrade to legacy
 
-  client.setStatus({
+  setStatus({
     status: 'ok',
     gimbal: {
       control_owner_instance_id: 'a'.repeat(32),
@@ -105,9 +96,7 @@ const client = createClient(async (path, options) => {
 })().catch(error => { console.error(error); process.exitCode = 1; });
 """
     subprocess.run(
-        [shutil.which("node") or "node", "-e", runtime],
-        input=page,
-        text=True,
+        [shutil.which("node") or "node", "-e", runtime, str(client_path)],
         check=True,
         timeout=5,
     )

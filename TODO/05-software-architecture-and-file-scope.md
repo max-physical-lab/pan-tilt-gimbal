@@ -109,6 +109,8 @@ SERVO42D / Pi GPIO / sensors
 
 2026-10-05：面板 CSS 從 `gimbal_panel.html` 抽至獨立 `gimbal_panel.css`，並加入面板服務、artifact allowlist、部署清單及 runtime-status 清單；此節點通過程式／部署驗收後只發布 `tailnet-panel`，不重啟 CAN owner。此拆分只建立 presentation 邊界，不代表面板其餘 client state/DOM 職責已整理完成。
 
+2026-10-05：瀏覽器 HTTP transport 與控制 owner/idempotency policy 抽至 `web/gimbal_control_api_client.mjs`。該模組持有一般 JSON API request timeout/error mapping、舊版 API 相容判斷、owner-clock 對時、控制 mutation idempotency/retry、camera facade 獨立 key，以及頁面隱藏時的 keepalive 雙軸緊急速度停止；HTML 保留 DOM/event 與速度控制狀態，並明確委派緊急停止事件。新模組加入面板服務快取、artifact allowlist、部署與 runtime-status closure，並測試 owner 尚未確認時 mutation 不發送、unknown outcome 沿用 key、camera key 不依賴 CAN owner，以及 emergency-stop key 生命週期。這只抽 transport/security identity，尚未拆除其餘大型頁面 state/render/event 協調。
+
 ## Historical source snapshot (`f36526f`, 2026-10-04)
 
 `wc -l` at this commit reports: `src/gimbalctl/motion.py` 20; `src/gimbalctl/gimbal_can.py` 1,256; `src/gimbalctl/motion_runtime.py` 1,668; `src/gimbalctl/motion_duration_study_runtime.py` 1,303; `src/gimbalctl/motion_speed_ladder_runtime.py` 4,750; `tools/gimbal_control_api.py` 6,453; and `web/gimbal_panel.html` 3,199 lines. These are dated source counts, not live-runtime facts or a health score. The API still constructs, snapshots, closes, and serves both legacy research runtimes. They are active source paths, not merely historical files.

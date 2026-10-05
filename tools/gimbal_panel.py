@@ -35,6 +35,8 @@ CONTROL_INTERLOCKS_PATH = ROOT / "web" / "gimbal_control_interlocks.mjs"
 CONTROL_INTERLOCKS = CONTROL_INTERLOCKS_PATH.read_bytes()
 STOP_REQUESTS_PATH = ROOT / "web" / "gimbal_stop_requests.mjs"
 STOP_REQUESTS = STOP_REQUESTS_PATH.read_bytes()
+API_CLIENT_PATH = ROOT / "web" / "gimbal_control_api_client.mjs"
+API_CLIENT = API_CLIENT_PATH.read_bytes()
 RELEASE_IDENTITY_PATH = SOURCE_ROOT / "gimbalctl" / "release_identity.py"
 PACKAGE_INIT_PATH = SOURCE_ROOT / "gimbalctl" / "__init__.py"
 TAILNET_DEPLOYMENT_HELPER_PATH = ROOT / "tools" / "gimbal_tailnet_panel_deploy.py"
@@ -212,6 +214,7 @@ def _runtime_identity(component: str) -> dict[str, object]:
             POSE_CONTROLS_PATH: POSE_CONTROLS,
             CONTROL_INTERLOCKS_PATH: CONTROL_INTERLOCKS,
             STOP_REQUESTS_PATH: STOP_REQUESTS,
+            API_CLIENT_PATH: API_CLIENT,
         },
     )
 
@@ -282,6 +285,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == "/gimbal_stop_requests.mjs":
             self._bytes(HTTPStatus.OK, "text/javascript; charset=utf-8", STOP_REQUESTS)
+            return
+        if path == "/gimbal_control_api_client.mjs":
+            self._bytes(HTTPStatus.OK, "text/javascript; charset=utf-8", API_CLIENT)
             return
         if path == "/api/diagnostics/local-release":
             identity = getattr(self.server, "runtime_identity", None)

@@ -47,6 +47,7 @@ RUNTIME_PATHS = (
     "web/gimbal_pose_controls.mjs",
     "web/gimbal_control_interlocks.mjs",
     "web/gimbal_stop_requests.mjs",
+    "web/gimbal_control_api_client.mjs",
     "src/gimbalctl/release_identity.py",
     "src/gimbalctl/__init__.py",
     "tools/gimbal_tailnet_panel_deploy.py",
