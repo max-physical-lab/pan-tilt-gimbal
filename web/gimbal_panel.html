@@ -1620,6 +1620,7 @@
     let fanViewOverride = null;
     let nidecViewOverride = null;
     let nidecSliderActive = false;
+    let nidecSliderHoldUntil = 0;
     let nidecFrequencyDirty = false;
     let lastFanStatus = null;
     let lastFanHostTemperature = null;
@@ -1955,9 +1956,9 @@
         button.setAttribute('aria-pressed', String(selected));
       });
       const slider = document.querySelector('#nidec-pwm-slider');
-      slider.disabled = actionBusy || !connected;
+      slider.disabled = !connected;
       const duty = Number(fan?.duty_percent);
-      if (!nidecSliderActive && Number.isFinite(duty)) {
+      if (!nidecSliderActive && Date.now() > nidecSliderHoldUntil && Number.isFinite(duty)) {
         slider.value = String(Math.round(Math.sqrt(Math.min(Math.max(duty, 0), 100) / 100) * 1000));
       }
       document.querySelector('#nidec-pwm-readout').textContent = onOffOnly ? '僅開／關'
@@ -2559,20 +2560,39 @@
       }), enabled ? '馬達風扇電源已運轉' : '馬達風扇電源已停止');
     }));
     const nidecSlider = document.querySelector('#nidec-pwm-slider');
-    nidecSlider.addEventListener('input', () => {
-      nidecSliderActive = true;
-      const percent = (Number(nidecSlider.value) / 1000) ** 2 * 100;
-      document.querySelector('#nidec-pwm-readout').textContent =
-        `設定占空比 ${percent.toFixed(1).replace(/\.0$/, '')}%`;
-    });
-    nidecSlider.addEventListener('change', () => {
-      const duty_ns = Math.round((Number(nidecSlider.value) / 1000) ** 2 * NIDEC_PWM_PERIOD_NS);
+    let nidecSliderPending = null;
+    let nidecSliderSending = false;
+    async function flushNidecSlider() {
+      if (nidecSliderSending) return;
+      nidecSliderSending = true;
+      try {
+        while (nidecSliderPending !== null) {
+          const duty_ns = nidecSliderPending;
+          nidecSliderPending = null;
+          try {
+            await call('/api/nidec-fan/pwm', {method: 'POST', body: JSON.stringify({duty_ns})});
+          } catch (error) {
+            console.error(error);
+            show(error.message || '馬達風扇 PWM 設定失敗', 'error');
+          }
+        }
+      } finally {
+        nidecSliderSending = false;
+        nidecSliderHoldUntil = Date.now() + 2500;
+      }
+    }
+    function sendNidecSlider() {
       nidecViewOverride = 'manual';
-      action(() => call('/api/nidec-fan/pwm', {
-        method: 'POST', body: JSON.stringify({duty_ns})
-      }), `馬達風扇 PWM 已設為 ${(duty_ns * 100 / NIDEC_PWM_PERIOD_NS).toFixed(1)}%`)
-        .finally(() => { nidecSliderActive = false; });
-    });
+      nidecSliderHoldUntil = Date.now() + 2500;
+      const fraction = (Number(nidecSlider.value) / 1000) ** 2;
+      document.querySelector('#nidec-pwm-readout').textContent =
+        `設定占空比 ${(fraction * 100).toFixed(1).replace(/\.0$/, '')}%`;
+      nidecSliderPending = Math.round(fraction * NIDEC_PWM_PERIOD_NS);
+      flushNidecSlider();
+    }
+    nidecSlider.addEventListener('pointerdown', () => { nidecSliderActive = true; });
+    nidecSlider.addEventListener('input', () => { nidecSliderActive = true; sendNidecSlider(); });
+    nidecSlider.addEventListener('change', () => { nidecSliderActive = false; sendNidecSlider(); });
     const nidecFrequency = document.querySelector('#nidec-gate-frequency');
     nidecFrequency.addEventListener('change', () => {
       const hz = Number(nidecFrequency.value);

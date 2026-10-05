@@ -67,7 +67,7 @@ def test_fan_cards_offer_auto_manual_and_hide_sensor_hints() -> None:
     assert 'data-nidec-power="off"' in page and 'data-nidec-power="on"' in page
     assert 'id="nidec-pwm-slider"' in page
     assert "call('/api/nidec-fan/power'" in page
-    assert "** 2 * NIDEC_PWM_PERIOD_NS" in page
+    assert "** 2;" in page and "NIDEC_PWM_PERIOD_NS" in page
     assert "Math.sqrt(" in page
     assert "const NIDEC_PWM_PERIOD_NS = 40000" in page
 
@@ -103,7 +103,8 @@ const calls = [];
 const action = fn => Promise.resolve().then(fn);
 const call = async (url, opts) => { calls.push([url, JSON.parse(opts.body)]); return {}; };
 const app = new Function('document', 'call', 'action', `
-  let actionBusy = false, nidecSettingsDirty = false, nidecViewOverride = null, nidecSliderActive = false, nidecFrequencyDirty = false;
+  const show = () => {};
+  let actionBusy = false, nidecSettingsDirty = false, nidecViewOverride = null, nidecSliderActive = false, nidecSliderHoldUntil = 0, nidecFrequencyDirty = false;
   let fanViewOverride = null, lastFanStatus = null, lastFanHostTemperature = null, lastNidecStatus = null;
   const NIDEC_PWM_PERIOD_NS = 40000;
   const renderFan = () => {};
@@ -128,16 +129,15 @@ assert.equal(lists['[data-nidec-power]'][1].disabled, false);
 assert.match(q('#nidec-pwm-readout').textContent, /25%/);
 // Q3 buttons hit /power only
 lists['[data-nidec-power]'][1].l.click();
-// slider release posts duty_ns = (v/1000)^2 * period; low end finer than linear
+// dragging posts live (coalesced to the latest value); duty_ns = (v/1000)^2 * period; low end finer than linear
 q('#nidec-pwm-slider').value = '500';
 q('#nidec-pwm-slider').l.input();
 q('#nidec-pwm-slider').l.change();
 q('#nidec-pwm-slider').value = '100';
 q('#nidec-pwm-slider').l.change();
-await new Promise(r => setImmediate(r));
-assert.deepEqual(calls[0], ['/api/nidec-fan/power', {enabled: true}]);
-assert.deepEqual(calls[1], ['/api/nidec-fan/pwm', {duty_ns: 10000}]);
-assert.deepEqual(calls[2], ['/api/nidec-fan/pwm', {duty_ns: 400}]);
+for (let i = 0; i < 5; i++) await new Promise(r => setImmediate(r));
+assert.deepEqual(calls.filter(c => c[0].endsWith('/power')), [['/api/nidec-fan/power', {enabled: true}]]);
+assert.deepEqual(calls.filter(c => c[0].endsWith('/pwm')).map(c => c[1].duty_ns), [10000, 400]);
 assert.equal(calls.length, 3);
 // without speed control the PWM slider, minimum PWM and fake RPM are hidden
 app.renderNidecFan({...fan('manual', true, 100), control_capability: 'on_off', powered: true});
