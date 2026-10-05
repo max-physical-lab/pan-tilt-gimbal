@@ -20,13 +20,15 @@ from datetime import timedelta
 from pathlib import Path
 from typing import Callable, Protocol
 
+from gimbalctl.fan_pins import load_fan_pins
 from gimbalctl.gpio import GpioError, PinctrlLine
 
-FAN_GPIO = 26
-NIDEC_PWM_GPIO = 18
-NIDEC_POWER_GPIO = 21
-NIDEC_TACH_GPIO = 23
-DS18B20_GPIO = 12
+PINS = load_fan_pins()
+FAN_GPIO = PINS.cpu_fan
+NIDEC_PWM_GPIO = PINS.nidec_pwm
+NIDEC_POWER_GPIO = PINS.nidec_power_gate
+NIDEC_TACH_GPIO = PINS.nidec_tach
+DS18B20_GPIO = PINS.nidec_probes
 DEFAULT_OUTPUT_MODE = "gpio_on_off"
 DEFAULT_TARGET_TEMPERATURE_C = 50.0
 DEFAULT_START_TEMPERATURE_C = 42.0
@@ -351,7 +353,7 @@ class PwmSysfsOutput:
 
 
 class GpioOnOffOutput:
-    """Drive the existing GPIO26 fan switch without pretending it is PWM."""
+    f"""Drive the existing GPIO{FAN_GPIO} fan switch without pretending it is PWM."""
 
     driver = "gpio_on_off"
     variable_speed = False
@@ -379,7 +381,7 @@ class GpioOnOffOutput:
 
 
 class NidecFanOutput:
-    """25 kHz speed control plus GPIO21's independent fan-power cutoff."""
+    f"""25 kHz speed control plus GPIO{NIDEC_POWER_GPIO}'s independent fan-power cutoff."""
 
     driver = "linux_pwm_sysfs"
     variable_speed = True
@@ -453,7 +455,7 @@ class NidecFanOutput:
             "gpio": NIDEC_POWER_GPIO,
             "enabled": state.logical_on,
             "physical_level": state.physical_level,
-            "role": "Q3 GPIO21 low-side power cutoff for both Nidec fans",
+            "role": f"Q3 GPIO{NIDEC_POWER_GPIO} low-side power cutoff for both Nidec fans",
         }
 
 
@@ -531,7 +533,7 @@ class W1TemperatureSource:
 
 
 class TachometerMonitor:
-    """Count GPIO23 falling edges through the installed libgpiod v2 bindings."""
+    f"""Count GPIO{NIDEC_TACH_GPIO} falling edges through the installed libgpiod v2 bindings."""
 
     def __init__(
         self,
@@ -1053,7 +1055,7 @@ class NidecFanController(FanController):
                 selected_output: FanOutput = self._nidec_output
             except GpioError as exc:
                 output_error = str(exc)
-                # With GPIO18 unavailable its open-circuit PWM input requests
+                # With the PWM GPIO unavailable its open-circuit PWM input requests
                 # full speed; turn Q3 on so that this independent fallback works.
                 try:
                     self._power_gate_line.set(True)
@@ -1137,7 +1139,7 @@ class NidecFanController(FanController):
         status["fan_rpm"] = tachometer["rpm"]
         status["fan_rpm_available"] = tachometer["available"]
         status["rpm_measures"] = "Fan A only; fan B FG is not connected"
-        status["feedback"] = "GPIO18 PWM read-back plus GPIO23 Fan A tachometer"
+        status["feedback"] = f"GPIO{NIDEC_PWM_GPIO} PWM read-back plus GPIO{NIDEC_TACH_GPIO} Fan A tachometer"
         status["manual_pwm_duty_ns"] = (
             self._manual_pwm_duty_ns if self._mode == "manual" else None
         )
@@ -1158,8 +1160,8 @@ class NidecFanController(FanController):
             and not isinstance(applied_duty, bool)
             and applied_duty > 0
         )
-        status["power_cutoff"] = "GPIO21 Q3 opens the shared low-side motor-current return for both fans"
-        status["duty_feedback"] = "GPIO18 duty-cycle nanoseconds, gate state, and Fan A FG are read back separately"
+        status["power_cutoff"] = f"GPIO{NIDEC_POWER_GPIO} Q3 opens the shared low-side motor-current return for both fans"
+        status["duty_feedback"] = f"GPIO{NIDEC_PWM_GPIO} duty-cycle nanoseconds, gate state, and Fan A FG are read back separately"
         return status
 
     def _hardware_status(self) -> dict[str, object]:
@@ -1181,7 +1183,7 @@ class NidecFanController(FanController):
                     "gpio": NIDEC_POWER_GPIO,
                     "enabled": state.logical_on,
                     "physical_level": state.physical_level,
-                    "role": "Q3 GPIO21 low-side motor-current-return cutoff for both Nidec fans",
+                    "role": f"Q3 GPIO{NIDEC_POWER_GPIO} low-side motor-current-return cutoff for both Nidec fans",
                 }
             except GpioError as exc:
                 hardware["power_gate"] = {"gpio": NIDEC_POWER_GPIO, "enabled": None, "error": str(exc)}

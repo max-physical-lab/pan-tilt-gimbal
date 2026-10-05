@@ -7,6 +7,7 @@ import argparse
 from datetime import datetime, timezone
 import fcntl
 import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -51,6 +52,7 @@ COMMIT_RE = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
 ARTIFACT_PATHS = (
     "src/gimbalctl/__init__.py",
     "src/gimbalctl/fan.py",
+    "src/gimbalctl/fan_pins.py",
     "src/gimbalctl/gpio.py",
     "src/gimbalctl/release_identity.py",
     "tools/gimbal_fan_api.py",
@@ -58,7 +60,10 @@ ARTIFACT_PATHS = (
     "tools/gimbal_fan_api_deploy.py",
     "deploy/pan-tilt-gimbal-fan-api.service",
     "deploy/gimbal-nidec-pwm-overlay.dts",
+    "deploy/fan-pins.json",
 )
+PINS_RELATIVE_PATH = "deploy/fan-pins.json"
+PINS_MODULE_RELATIVE_PATH = "src/gimbalctl/fan_pins.py"
 UNIT_RELATIVE_PATH = "deploy/pan-tilt-gimbal-fan-api.service"
 OVERLAY_RELATIVE_PATH = "deploy/gimbal-nidec-pwm-overlay.dts"
 PREFLIGHT_CHECKS = frozenset(
@@ -75,7 +80,7 @@ PREFLIGHT_CHECKS = frozenset(
         "motor_api_pid_is_readable",
         "gpio17_state_is_readable",
         "fan_service_paths_are_absent_or_managed",
-        "fan_pwm_pin_is_absent_or_open_drain_gpio18",
+        "fan_pwm_pin_is_absent_or_open_drain",
         "service_port_is_available_or_owned_by_fan_api",
         "preserved_service_states_are_readable",
         "release_lock_is_available",
@@ -92,7 +97,7 @@ RUNTIME_CHECKS = frozenset(
         "cpu_fan_profile_preserved",
         "nidec_fan_api_healthy",
         "nidec_pwm_period_is_25khz",
-        "nidec_pwm_gpio_is_open_drain_gpio18",
+        "nidec_pwm_gpio_is_open_drain",
         "nidec_auto_control_is_safe",
         "q3_tracks_required_cooling_output",
         "legacy_p900_fan_service_is_inactive",
@@ -126,6 +131,33 @@ SNAPSHOT_FILES = {
 
 class DeployError(RuntimeError):
     """Fail-closed fan release or rollback error."""
+
+
+_PINS: Any = None
+
+
+def _set_pins(directory: Path) -> Any:
+    """Load the release's fan pin map through its own, hash-verified validator."""
+
+    global _PINS
+    module_path = directory / PINS_MODULE_RELATIVE_PATH
+    spec = importlib.util.spec_from_file_location("gimbal_release_fan_pins", module_path)
+    if spec is None or spec.loader is None:
+        raise DeployError("the release's fan pin module cannot be loaded")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    try:
+        spec.loader.exec_module(module)
+        _PINS = module.load_fan_pins(directory / PINS_RELATIVE_PATH)
+    except (OSError, ValueError, SyntaxError) as error:
+        raise DeployError(f"invalid fan pin map in the release: {error}") from error
+    return _PINS
+
+
+def _pins() -> Any:
+    if _PINS is None:
+        raise DeployError("fan pin map has not been loaded for this operation")
+    return _PINS
 
 
 def _run(
@@ -506,7 +538,7 @@ def _fan_port_owned_by_fan_service(output: str, allowed_pids: set[int]) -> bool:
     )
 
 
-def _gpio_pwm_chips(gpio: int) -> list[dict[str, Any]]:
+def _gpio_pwm_chips(gpio: int | None) -> list[dict[str, Any]]:
     result = []
     for chip in sorted(Path("/sys/class/pwm").glob("pwmchip*")):
         try:
@@ -523,7 +555,7 @@ def _gpio_pwm_chips(gpio: int) -> list[dict[str, Any]]:
         if len(specifier) != 12:
             continue
         _, offset, flags = struct.unpack(">III", specifier)
-        if offset == gpio:
+        if gpio is None or offset == gpio:
             result.append({"chip": str(chip), "gpio": offset, "flags": flags})
     return result
 
@@ -546,15 +578,20 @@ def _validate_config(config: Path, overlays: Path) -> None:
     content = config.read_text(encoding="utf-8")
     if content.count(CONFIG_BEGIN) != content.count(CONFIG_END) or content.count(CONFIG_BEGIN) > 1:
         raise DeployError("fan-control boot-config markers are malformed or duplicated")
-    for raw in content.splitlines():
+    managed_begin = content.find(CONFIG_BEGIN)
+    managed_end = content.find(CONFIG_END)
+    unmanaged = content if managed_begin < 0 else content[:managed_begin] + content[managed_end + len(CONFIG_END):]
+    for raw in unmanaged.splitlines():
         line = raw.split("#", 1)[0].strip()
         if not line.lower().startswith("dtoverlay="):
             continue
         value = line.split("=", 1)[1].strip()
         if value.startswith("w1-gpio"):
             params = {item.partition("=")[0]: item.partition("=")[2] for item in value.split(",")[1:] if "=" in item}
-            if params.get("gpiopin", "4") != "12":
-                raise DeployError("an existing w1-gpio overlay does not use the two DS18B20s' GPIO12 line")
+            if params.get("gpiopin", "4") != str(_pins().nidec_probes):
+                raise DeployError(
+                    f"an existing w1-gpio overlay does not use the two DS18B20s' GPIO{_pins().nidec_probes} line"
+                )
 
 
 def _candidate_archive_check(directory: Path) -> bool:
@@ -647,6 +684,7 @@ def _preflight_state(
 ) -> dict[str, Any]:
     checks: dict[str, bool] = {}
     evidence: dict[str, Any] = {}
+    _set_pins(candidate)
     model_path = Path("/proc/device-tree/model")
     try:
         model = model_path.read_bytes().rstrip(b"\0").decode("ascii", "replace")
@@ -681,11 +719,13 @@ def _preflight_state(
     if gpio17 is not None:
         evidence["gpio17_before"] = gpio17
     checks["fan_service_paths_are_absent_or_managed"] = _service_paths_safe()
-    pwm18 = _gpio_pwm_chips(18)
-    checks["fan_pwm_pin_is_absent_or_open_drain_gpio18"] = not pwm18 or (
-        len(pwm18) == 1 and pwm18[0]["flags"] == OPEN_DRAIN_FLAGS
+    pwm_chips = _gpio_pwm_chips(_pins().nidec_pwm)
+    checks["fan_pwm_pin_is_absent_or_open_drain"] = not pwm_chips or (
+        len(pwm_chips) == 1 and pwm_chips[0]["flags"] == OPEN_DRAIN_FLAGS
     )
-    evidence["gpio18_pwm"] = pwm18
+    evidence["pwm_pin_chips"] = pwm_chips
+    evidence["configured_pins"] = _pins().as_dict()
+    evidence["pending_reboot_reasons"] = _pending_reboot_reasons()
     listener = _run(["ss", "-ltnpH"], timeout=5)
     old_service = _unit_state("p900-fan-api.service")
     shared_service = _unit_state("pan-tilt-gimbal-fan-api.service")
@@ -741,7 +781,38 @@ def _remote_preflight(release_id: str, commit: str, hashes: dict[str, str], cand
 
 
 def _read_overlay_flags() -> list[dict[str, Any]]:
-    return _gpio_pwm_chips(18)
+    return _gpio_pwm_chips(None)
+
+
+def _active_pwm_pin() -> int | None:
+    """GPIO of the live open-drain Nidec software-PWM chip, whatever pin it was booted on."""
+
+    chips = [item for item in _gpio_pwm_chips(None) if item.get("flags") == OPEN_DRAIN_FLAGS]
+    return chips[0]["gpio"] if len(chips) == 1 else None
+
+
+def _active_w1_pin() -> int | None:
+    """GPIO of the live 1-Wire master; the kernel names its node ``onewire@<hex gpio>``."""
+
+    for node in sorted(Path("/proc/device-tree").glob("onewire@*")):
+        try:
+            return int(node.name.partition("@")[2], 16)
+        except ValueError:
+            continue
+    return None
+
+
+def _pending_reboot_reasons() -> list[str]:
+    """Boot-applied overlays cannot move at runtime; a changed pin map needs a reboot."""
+
+    reasons = []
+    active_pwm = _active_pwm_pin()
+    if active_pwm is not None and active_pwm != _pins().nidec_pwm:
+        reasons.append(f"Nidec PWM overlay is live on GPIO{active_pwm}; configured GPIO{_pins().nidec_pwm}")
+    active_w1 = _active_w1_pin()
+    if active_w1 is not None and active_w1 != _pins().nidec_probes:
+        reasons.append(f"1-Wire overlay is live on GPIO{active_w1}; configured GPIO{_pins().nidec_probes}")
+    return reasons
 
 
 def _find_pwm_chip(gpio: int) -> Path | None:
@@ -749,8 +820,9 @@ def _find_pwm_chip(gpio: int) -> Path | None:
     return Path(chips[0]["chip"]) if len(chips) == 1 else None
 
 
-def _pwm_readback() -> dict[str, Any]:
-    chip = _find_pwm_chip(18)
+def _pwm_readback(gpio: int | None = None) -> dict[str, Any]:
+    gpio = _pins().nidec_pwm if gpio is None else gpio
+    chip = _find_pwm_chip(gpio)
     if chip is None:
         return {"available": False}
     pwm = chip / "pwm0"
@@ -758,7 +830,7 @@ def _pwm_readback() -> dict[str, Any]:
         period = int((pwm / "period").read_text(encoding="ascii").strip())
         duty = int((pwm / "duty_cycle").read_text(encoding="ascii").strip())
         enabled = int((pwm / "enable").read_text(encoding="ascii").strip())
-        flags = next(item["flags"] for item in _read_overlay_flags() if item["gpio"] == 18)
+        flags = next(item["flags"] for item in _read_overlay_flags() if item["gpio"] == gpio)
     except (OSError, ValueError, StopIteration):
         return {"available": False}
     return {"available": True, "chip": str(chip), "period_ns": period, "duty_ns": duty, "enabled": enabled, "gpio_flags": flags}
@@ -811,6 +883,20 @@ def _nidec_auto_control_is_safe(status: dict[str, Any] | None) -> bool:
     )
 
 
+def _nidec_pending_reboot_failsafe_is_safe(status: dict[str, Any] | None) -> bool:
+    """With the PWM overlay awaiting its reboot, safe means: no PWM output, Q3 conducting."""
+
+    if not isinstance(status, dict):
+        return False
+    gate = status.get("power_gate")
+    return (
+        status.get("output_configured") is False
+        and isinstance(gate, dict)
+        and gate.get("gpio") == _pins().nidec_power_gate
+        and gate.get("enabled") is True
+    )
+
+
 def _q3_tracks_required_output(status: dict[str, Any] | None) -> bool:
     if not isinstance(status, dict):
         return False
@@ -818,7 +904,7 @@ def _q3_tracks_required_output(status: dict[str, Any] | None) -> bool:
     duty = status.get("duty_percent")
     return (
         isinstance(gate, dict)
-        and gate.get("gpio") == 21
+        and gate.get("gpio") == _pins().nidec_power_gate
         and isinstance(duty, (int, float))
         and not isinstance(duty, bool)
         and 0 <= duty <= 100
@@ -835,11 +921,19 @@ def _current_release_state(release_id: str) -> dict[str, Any] | None:
     return value if _is_sealed(value, "record_sha256") else None
 
 
-def _config_contains_overlay(config: Path, name: str) -> bool:
+def _config_contains_overlay(config: Path, name: str, param: tuple[str, int] | None = None) -> bool:
     try:
         for raw in config.read_text(encoding="utf-8").splitlines():
             line = raw.split("#", 1)[0].strip()
-            if line.lower().startswith("dtoverlay=") and line.split("=", 1)[1].split(",", 1)[0].strip() == name:
+            if not line.lower().startswith("dtoverlay="):
+                continue
+            fields = line.split("=", 1)[1].split(",")
+            if fields[0].strip() != name:
+                continue
+            if param is None:
+                return True
+            params = {item.partition("=")[0].strip(): item.partition("=")[2].strip() for item in fields[1:]}
+            if params.get(param[0]) == str(param[1]):
                 return True
     except OSError:
         return False
@@ -897,21 +991,16 @@ def _append_boot_config(config: Path, *, w1_already_configured: bool) -> None:
     original = config.read_text(encoding="utf-8")
     begin = original.find(CONFIG_BEGIN)
     end = original.find(CONFIG_END)
-    managed = [CONFIG_BEGIN, "[all]", f"dtoverlay={OVERLAY_NAME}"]
+    pins = _pins()
+    managed = [CONFIG_BEGIN, "[all]", f"dtoverlay={OVERLAY_NAME},gpio={pins.nidec_pwm}"]
     existing_block = original[begin : end + len(CONFIG_END)] if begin >= 0 else ""
-    existing_w1_line = next(
-        (
-            raw.strip()
-            for raw in existing_block.splitlines()
-            if raw.split("#", 1)[0].strip().lower().startswith("dtoverlay=")
-            and raw.split("#", 1)[0].split("=", 1)[1].split(",", 1)[0].strip() == W1_OVERLAY_NAME
-        ),
-        None,
+    existing_w1_in_block = any(
+        raw.split("#", 1)[0].strip().lower().startswith("dtoverlay=")
+        and raw.split("#", 1)[0].split("=", 1)[1].split(",", 1)[0].strip() == W1_OVERLAY_NAME
+        for raw in existing_block.splitlines()
     )
-    if existing_w1_line is not None:
-        managed.append(existing_w1_line)
-    elif not w1_already_configured:
-        managed.append("dtoverlay=w1-gpio,gpiopin=12")
+    if existing_w1_in_block or not w1_already_configured:
+        managed.append(f"dtoverlay={W1_OVERLAY_NAME},gpiopin={pins.nidec_probes}")
     managed.append(CONFIG_END)
     block = "\n".join(managed) + "\n"
     if begin >= 0:
@@ -927,7 +1016,9 @@ def _append_boot_config(config: Path, *, w1_already_configured: bool) -> None:
     os.replace(temporary, config)
 
 
-def _compile_overlay(source: Path, destination: Path, *, preserve_active: bool = False) -> bool:
+def _compile_overlay(source: Path, destination: Path) -> bool:
+    """Install the boot-time overlay file; a boot-applied overlay only changes at the next reboot."""
+
     with tempfile.NamedTemporaryFile(prefix="gimbal-nidec-overlay-", suffix=".dtbo", delete=False) as temporary:
         output = Path(temporary.name)
     try:
@@ -937,10 +1028,6 @@ def _compile_overlay(source: Path, destination: Path, *, preserve_active: bool =
         compiled = output.read_bytes()
         if destination.is_file() and destination.read_bytes() == compiled:
             return False
-        if preserve_active:
-            raise DeployError(
-                "the active Nidec PWM overlay differs from the candidate; refusing to replace its live device tree"
-            )
         _ensure_safe_parent(destination)
         staged = destination.with_name(destination.name + ".gimbal-new")
         staged.write_bytes(compiled)
@@ -958,7 +1045,9 @@ def _load_dtoverlay(name: str, overlays: Path, *, load: bool) -> None:
     else:
         command.append(name)
         if name == W1_OVERLAY_NAME:
-            command.append("gpiopin=12")
+            command.append(f"gpiopin={_pins().nidec_probes}")
+        elif name == OVERLAY_NAME:
+            command.append(f"gpio={_pins().nidec_pwm}")
     result = _run(command, timeout=12)
     if result.returncode:
         message = result.stderr.decode("utf-8", "replace").strip() or result.stdout.decode("utf-8", "replace").strip()
@@ -980,8 +1069,7 @@ def _nidec_pwm_overlay_active() -> bool:
             return True
     except DeployError:
         pass
-    chips = _gpio_pwm_chips(18)
-    return len(chips) == 1 and chips[0].get("flags") == OPEN_DRAIN_FLAGS
+    return _active_pwm_pin() is not None
 
 
 def _w1_gpio_overlay_active() -> bool:
@@ -1193,6 +1281,13 @@ def _runtime_checks(release_id: str, commit: str, hashes: dict[str, str], state:
     checks: dict[str, bool] = {}
     service = _unit_state("pan-tilt-gimbal-fan-api.service")
     release_dir = RELEASE_ROOT / "releases" / release_id
+    _set_pins(release_dir)
+    pins = _pins()
+    # A pin move on a boot-applied overlay cannot take effect until reboot. Until then the
+    # service is in its full-speed failsafe, so only the persisted configuration is checked.
+    pending_reboot = bool(_pending_reboot_reasons())
+    evidence["pending_reboot_reasons"] = _pending_reboot_reasons()
+    evidence["configured_pins"] = pins.as_dict()
     current = RELEASE_ROOT / "current"
     resolved_current = str(current.resolve()) if current.exists() else None
     api_release = _api_release()
@@ -1214,15 +1309,22 @@ def _runtime_checks(release_id: str, commit: str, hashes: dict[str, str], state:
     )
     board = _api_status()
     old_settings = state.get("cpu_settings_before")
-    checks["cpu_fan_api_healthy"] = board is not None and board.get("pin") == 26 and board.get("mode") == "auto"
+    checks["cpu_fan_api_healthy"] = board is not None and board.get("pin") == pins.cpu_fan and board.get("mode") == "auto"
     checks["cpu_fan_profile_preserved"] = isinstance(board, dict) and board.get("settings") == old_settings
     nidec = _nidec_status()
-    checks["nidec_fan_api_healthy"] = nidec is not None and nidec.get("pin") == 18
-    pwm = _pwm_readback()
+    checks["nidec_fan_api_healthy"] = nidec is not None and nidec.get("pin") == pins.nidec_pwm
+    active_pwm = _active_pwm_pin()
+    pwm = _pwm_readback(active_pwm if pending_reboot else pins.nidec_pwm) if (active_pwm is not None or not pending_reboot) else {"available": False}
     checks["nidec_pwm_period_is_25khz"] = pwm.get("available") is True and pwm.get("period_ns") == PWM_PERIOD_NS and pwm.get("enabled") == 1
-    checks["nidec_pwm_gpio_is_open_drain_gpio18"] = pwm.get("available") is True and pwm.get("gpio_flags") == OPEN_DRAIN_FLAGS
-    checks["nidec_auto_control_is_safe"] = _nidec_auto_control_is_safe(nidec)
-    checks["q3_tracks_required_cooling_output"] = _q3_tracks_required_output(nidec)
+    checks["nidec_pwm_gpio_is_open_drain"] = pwm.get("available") is True and pwm.get("gpio_flags") == OPEN_DRAIN_FLAGS
+    if pending_reboot:
+        # Configured pin has no PWM chip yet: the service must hold both fan groups at full
+        # output with Q3 on, which is the safe state until the reboot applies the new overlay.
+        checks["nidec_auto_control_is_safe"] = _nidec_pending_reboot_failsafe_is_safe(nidec)
+        checks["q3_tracks_required_cooling_output"] = checks["nidec_auto_control_is_safe"]
+    else:
+        checks["nidec_auto_control_is_safe"] = _nidec_auto_control_is_safe(nidec)
+        checks["q3_tracks_required_cooling_output"] = _q3_tracks_required_output(nidec)
     checks["legacy_p900_fan_service_is_inactive"] = _unit_state("p900-fan-api.service")["active"] != "active"
     motor = _motor_status()
     motor_unit = _unit_state("pan-tilt-gimbal-api.service")
@@ -1238,9 +1340,14 @@ def _runtime_checks(release_id: str, commit: str, hashes: dict[str, str], state:
     checks["preserved_service_states_unchanged"] = isinstance(before, dict) and services_now == before
     try:
         config, overlays = _boot_paths()
-        checks["nidec_pwm_overlay_is_loaded_and_persistent"] = _nidec_pwm_overlay_active() and _config_contains_overlay(config, OVERLAY_NAME) and (overlays / f"{OVERLAY_NAME}.dtbo").is_file()
+        checks["nidec_pwm_overlay_is_loaded_and_persistent"] = (
+            _nidec_pwm_overlay_active()
+            and _config_contains_overlay(config, OVERLAY_NAME, ("gpio", pins.nidec_pwm))
+            and (overlays / f"{OVERLAY_NAME}.dtbo").is_file()
+        )
         checks["one_wire_overlay_is_persistent"] = (
-            _w1_gpio_overlay_active() and _config_contains_overlay(config, W1_OVERLAY_NAME)
+            _w1_gpio_overlay_active()
+            and _config_contains_overlay(config, W1_OVERLAY_NAME, ("gpiopin", pins.nidec_probes))
         )
         evidence["boot_config"] = str(config)
         evidence["overlay_directory"] = str(overlays)
@@ -1332,12 +1439,8 @@ def _remote_apply(release_id: str, commit: str, hashes: dict[str, str], candidat
         release_dir = _install_release(release_id, commit, hashes, candidate)
         _atomic_service_file(candidate / UNIT_RELATIVE_PATH)
         overlay_path = overlays / f"{OVERLAY_NAME}.dtbo"
-        nidec_overlay_active = _nidec_pwm_overlay_active()
-        _compile_overlay(
-            candidate / OVERLAY_RELATIVE_PATH,
-            overlay_path,
-            preserve_active=nidec_overlay_active,
-        )
+        reboot_reasons = _pending_reboot_reasons()
+        overlay_file_replaced = _compile_overlay(candidate / OVERLAY_RELATIVE_PATH, overlay_path)
         w1_existing = _config_contains_overlay(config, W1_OVERLAY_NAME)
         _append_boot_config(config, w1_already_configured=w1_existing)
         if not _nidec_pwm_overlay_active():
@@ -1373,6 +1476,8 @@ def _remote_apply(release_id: str, commit: str, hashes: dict[str, str], candidat
             raise DeployError("fan runtime verification failed: " + json.dumps(checks, sort_keys=True))
         evidence["new_nidec_overlay_loaded"] = new_overlay_added
         evidence["new_one_wire_overlay_loaded"] = new_w1_overlay_added
+        evidence["overlay_file_replaced"] = overlay_file_replaced
+        evidence["reboot_required_reasons"] = reboot_reasons
         return {
             "status": "success",
             "passed": True,
@@ -1385,6 +1490,7 @@ def _remote_apply(release_id: str, commit: str, hashes: dict[str, str], candidat
             "rollback_supported": True,
             "gpio17_or_can_commands_sent": False,
             "reboot_performed": False,
+            "reboot_required": bool(reboot_reasons),
             "boot_persistence_verified": False,
         }
     except Exception as error:
@@ -1421,7 +1527,8 @@ def _remote_rollback_locked(release_id: str, backup_dir: str) -> dict[str, Any]:
     _run(["systemctl", "stop", "pan-tilt-gimbal-fan-api.service"], timeout=20)
     if _unit_state("pan-tilt-gimbal-fan-api.service")["active"] == "active":
         raise DeployError("shared fan API remained active during rollback")
-    pwm = _pwm_readback()
+    live_pwm_pin = _active_pwm_pin()
+    pwm = _pwm_readback(live_pwm_pin) if live_pwm_pin is not None else {"available": False}
     if pwm.get("available"):
         pwm_dir = Path(pwm["chip"]) / "pwm0"
         try:

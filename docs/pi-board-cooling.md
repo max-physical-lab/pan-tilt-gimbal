@@ -45,6 +45,22 @@ GPIO18 是轉速命令，GPIO21 是低側主電流切斷閘，兩者可獨立設
 的讀回是控制線狀態，並非風扇電流或 Q3 漏電流的量測。若要求確認負載端完全無電，需在
 風扇供電回路直接量測；本軟體只確認 GPIO 控制狀態、PWM 回讀與可取得的 FG 脈衝。
 
+## 更換腳位
+
+風扇子系統的所有 BCM GPIO 只在 `deploy/fan-pins.json` 宣告一次（`cpu_fan`、`nidec_pwm`、
+`nidec_tach`、`nidec_power_gate`、`nidec_probes`）。服務（`src/gimbalctl/fan_pins.py` 驗證後匯入 `fan.py`）、
+`gimbal-nidec-pwm` overlay 的 `gpio=` 參數、1-Wire 的 `gpiopin=`，以及發布器的各項檢查，全都由它推導。
+驗證會拒絕重複腳位，以及已被其他裝置佔用的腳位（IMU I²C／INT1、TFT SPI／DC／RES／背光、馬達電源 GPIO17）。
+
+改法：編輯該檔、commit，走一般 `fan-control` 發布流程。
+
+- **`nidec_tach`、`nidec_power_gate`、`cpu_fan`：**服務重啟即生效，不需重開機。
+- **`nidec_pwm`、`nidec_probes`：**兩者由開機時套用的 overlay 決定。發布器會寫入新的 `config.txt` 參數與
+  overlay，但即時核心上的 overlay 仍在舊腳位，所以回報 `reboot_required: true`。重開機前服務處於全速保護
+  （PWM 輸出未就緒、Q3 導通），之後重新執行 `verify` 才會用嚴格檢查確認新腳位。發布器不會自行重開機。
+
+互換 PWM 與 FG 腳位的例子：把 `nidec_pwm` 與 `nidec_tach` 對調、發布、重開機、`verify`。
+
 ## API
 
 - `GET /api/fan/status`、`POST /api/fan/mode`、`POST /api/fan/settings`：Pi 風扇。

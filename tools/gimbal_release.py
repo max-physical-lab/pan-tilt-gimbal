@@ -42,10 +42,11 @@ APPROVED_TAILNET_PANEL_DEPLOYER_SHA256 = "6702cbd1b2b50fbd312f69b7b1f1fbe2e3ecb8
 FAN_CONTROL_DEPLOYER = "deploy/deploy-gimbal-fan-api.sh"
 FAN_CONTROL_ENGINE = "tools/gimbal_fan_api_deploy.py"
 APPROVED_FAN_CONTROL_DEPLOYER_SHA256 = "8b15bd93d3a7f803400c7ea4385f3aedb5f51799a89ebb0a05fc244338261c72"
-APPROVED_FAN_CONTROL_ENGINE_SHA256 = "3859bec190e7b1947a3f967adc76af53341f48793ec8c9b2bd564fe3bf69ffd5"
+APPROVED_FAN_CONTROL_ENGINE_SHA256 = "d9dc7fbe9bdf8ef3ac445391ce2b1d8b51875327eb203ad8001002847b4e213b"
 FAN_CONTROL_ARTIFACTS = (
     "src/gimbalctl/__init__.py",
     "src/gimbalctl/fan.py",
+    "src/gimbalctl/fan_pins.py",
     "src/gimbalctl/gpio.py",
     "src/gimbalctl/release_identity.py",
     "tools/gimbal_fan_api.py",
@@ -53,6 +54,7 @@ FAN_CONTROL_ARTIFACTS = (
     FAN_CONTROL_ENGINE,
     "deploy/pan-tilt-gimbal-fan-api.service",
     "deploy/gimbal-nidec-pwm-overlay.dts",
+    "deploy/fan-pins.json",
 )
 APPROVED_TFT_STATUS_DEPLOYER_SHA256 = "98f8c67ff4e384416d21ce355d19e2438a7894c795aeef58dc28e9cd99e32ebf"
 IMU_OBSERVER_DEPLOYER = "deploy/deploy-gimbal-imu-observer-release.sh"
@@ -415,7 +417,7 @@ FAN_CONTROL_PREFLIGHT_CHECKS = frozenset(
         "motor_api_pid_is_readable",
         "gpio17_state_is_readable",
         "fan_service_paths_are_absent_or_managed",
-        "fan_pwm_pin_is_absent_or_open_drain_gpio18",
+        "fan_pwm_pin_is_absent_or_open_drain",
         "service_port_is_available_or_owned_by_fan_api",
         "preserved_service_states_are_readable",
         "release_lock_is_available",
@@ -432,7 +434,7 @@ FAN_CONTROL_RUNTIME_CHECKS = frozenset(
         "cpu_fan_profile_preserved",
         "nidec_fan_api_healthy",
         "nidec_pwm_period_is_25khz",
-        "nidec_pwm_gpio_is_open_drain_gpio18",
+        "nidec_pwm_gpio_is_open_drain",
         "nidec_auto_control_is_safe",
         "q3_tracks_required_cooling_output",
         "legacy_p900_fan_service_is_inactive",
@@ -1067,6 +1069,8 @@ GIMBAL_API_PATHS = {
 }
 FAN_PATHS = {
     "src/gimbalctl/fan.py",
+    "src/gimbalctl/fan_pins.py",
+    "deploy/fan-pins.json",
     "tools/gimbal_fan_api.py",
     FAN_CONTROL_ENGINE,
     "tools/gimbal_fan_failsafe.py",
@@ -3646,7 +3650,9 @@ def verify_release(root: Path, manifest: dict[str, Any], *, preflight: bool = Fa
                 "fan_status": {
                     "pi_board": remote.get("evidence", {}).get("board_fan", {}),
                     "nidec_pair": remote.get("evidence", {}).get("nidec_fan", {}),
-                    "gpio18_pwm": remote.get("evidence", {}).get("pwm", {}),
+                    "nidec_pwm": remote.get("evidence", {}).get("pwm", {}),
+                    "configured_pins": remote.get("evidence", {}).get("configured_pins", {}),
+                    "pending_reboot_reasons": remote.get("evidence", {}).get("pending_reboot_reasons", []),
                 },
                 "motor_api": remote.get("evidence", {}).get("motor_api", {}),
                 "gpio17": remote.get("evidence", {}).get("gpio17", {}),

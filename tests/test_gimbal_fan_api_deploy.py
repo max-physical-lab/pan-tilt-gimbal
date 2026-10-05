@@ -8,6 +8,13 @@ import pytest
 
 from tools import gimbal_fan_api_deploy as deploy
 
+ROOT = Path(__file__).parents[1]
+
+
+@pytest.fixture(autouse=True)
+def _repository_pin_map() -> None:
+    deploy._set_pins(ROOT)
+
 
 def _nidec_status(*, ready: bool, failsafe: bool, duty: float, gate_on: bool) -> dict:
     readings = [
@@ -73,7 +80,7 @@ def test_boot_config_update_preserves_existing_managed_one_wire_overlay(tmp_path
         "[all]\n"
         f"{deploy.CONFIG_BEGIN}\n"
         "[all]\n"
-        "dtoverlay=gimbal-nidec-pwm\n"
+        "dtoverlay=gimbal-nidec-pwm,gpio=18\n"
         "dtoverlay=w1-gpio,gpiopin=12\n"
         f"{deploy.CONFIG_END}\n",
         encoding="utf-8",
@@ -177,20 +184,21 @@ def test_motor_owner_rejects_unconfirmed_not_required_or_active_axis() -> None:
     assert not deploy._motor_can_owner_is_safe(motor)
 
 
-def test_boot_loaded_nidec_overlay_is_detected_from_open_drain_gpio18(monkeypatch) -> None:
+def test_boot_loaded_nidec_overlay_is_detected_from_open_drain_pwm_chip(monkeypatch) -> None:
     monkeypatch.setattr(deploy, "_overlay_loaded", lambda name: False)
     monkeypatch.setattr(
         deploy,
         "_gpio_pwm_chips",
-        lambda gpio: [{"chip": "/sys/class/pwm/pwmchip0", "gpio": gpio, "flags": 6}],
+        lambda gpio: [{"chip": "/sys/class/pwm/pwmchip0", "gpio": 18, "flags": 6}],
     )
 
     assert deploy._nidec_pwm_overlay_active()
+    assert deploy._active_pwm_pin() == 18
 
     monkeypatch.setattr(
         deploy,
         "_gpio_pwm_chips",
-        lambda gpio: [{"chip": "/sys/class/pwm/pwmchip0", "gpio": gpio, "flags": 0}],
+        lambda gpio: [{"chip": "/sys/class/pwm/pwmchip0", "gpio": 18, "flags": 0}],
     )
     assert not deploy._nidec_pwm_overlay_active()
 
@@ -205,41 +213,126 @@ def test_boot_loaded_w1_gpio_overlay_is_detected_from_kernel_bus_master(monkeypa
     assert not deploy._w1_gpio_overlay_active()
 
 
-def test_live_pwm_overlay_is_preserved_if_compiled_bytes_match(tmp_path: Path, monkeypatch) -> None:
+def _fake_dtc(monkeypatch, payload: bytes) -> None:
+    def compile_overlay(args: list[str], *, timeout: float) -> SimpleNamespace:
+        del timeout
+        Path(args[args.index("-o") + 1]).write_bytes(payload)
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(deploy, "_run", compile_overlay)
+
+
+def test_overlay_file_is_left_alone_when_compiled_bytes_match(tmp_path: Path, monkeypatch) -> None:
     source = tmp_path / "overlay.dts"
     destination = tmp_path / "overlay.dtbo"
     source.write_text("/dts-v1/;", encoding="ascii")
     destination.write_bytes(b"same-overlay")
+    _fake_dtc(monkeypatch, b"same-overlay")
 
-    def compile_overlay(args: list[str], *, timeout: float) -> SimpleNamespace:
-        del timeout
-        output = Path(args[args.index("-o") + 1])
-        output.write_bytes(b"same-overlay")
-        return SimpleNamespace(returncode=0)
-
-    monkeypatch.setattr(deploy, "_run", compile_overlay)
-
-    assert not deploy._compile_overlay(source, destination, preserve_active=True)
+    assert not deploy._compile_overlay(source, destination)
     assert destination.read_bytes() == b"same-overlay"
 
 
-def test_live_pwm_overlay_refuses_to_replace_changed_device_tree(tmp_path: Path, monkeypatch) -> None:
+def test_changed_overlay_file_is_replaced_for_the_next_boot(tmp_path: Path, monkeypatch) -> None:
     source = tmp_path / "overlay.dts"
     destination = tmp_path / "overlay.dtbo"
     source.write_text("/dts-v1/;", encoding="ascii")
     destination.write_bytes(b"old-overlay")
+    _fake_dtc(monkeypatch, b"new-overlay")
 
-    def compile_overlay(args: list[str], *, timeout: float) -> SimpleNamespace:
-        del timeout
-        output = Path(args[args.index("-o") + 1])
-        output.write_bytes(b"new-overlay")
-        return SimpleNamespace(returncode=0)
+    assert deploy._compile_overlay(source, destination)
+    assert destination.read_bytes() == b"new-overlay"
 
-    monkeypatch.setattr(deploy, "_run", compile_overlay)
 
-    with pytest.raises(deploy.DeployError, match="refusing to replace its live device tree"):
-        deploy._compile_overlay(source, destination, preserve_active=True)
-    assert destination.read_bytes() == b"old-overlay"
+def _write_release_pins(directory: Path, pins: dict[str, int]) -> None:
+    (directory / "src" / "gimbalctl").mkdir(parents=True)
+    (directory / "deploy").mkdir()
+    (directory / "src" / "gimbalctl" / "fan_pins.py").write_bytes(
+        (ROOT / "src" / "gimbalctl" / "fan_pins.py").read_bytes()
+    )
+    (directory / "deploy" / "fan-pins.json").write_text(json.dumps(pins), encoding="utf-8")
+
+
+SWAPPED = {"cpu_fan": 26, "nidec_pwm": 23, "nidec_tach": 18, "nidec_power_gate": 21, "nidec_probes": 12}
+
+
+def test_pins_come_from_the_release_and_invalid_maps_are_refused(tmp_path: Path) -> None:
+    _write_release_pins(tmp_path, SWAPPED)
+    assert deploy._set_pins(tmp_path).nidec_pwm == 23
+
+    bad = tmp_path / "bad"
+    _write_release_pins(bad, {**SWAPPED, "nidec_tach": 23})
+    with pytest.raises(deploy.DeployError, match="both use GPIO23"):
+        deploy._set_pins(bad)
+
+
+def test_boot_config_renders_overlay_parameters_from_the_pin_map(tmp_path: Path) -> None:
+    _write_release_pins(tmp_path / "release", {**SWAPPED, "nidec_probes": 16})
+    deploy._set_pins(tmp_path / "release")
+    config = tmp_path / "config.txt"
+    config.write_text(
+        f"{deploy.CONFIG_BEGIN}\n[all]\ndtoverlay=gimbal-nidec-pwm,gpio=18\ndtoverlay=w1-gpio,gpiopin=12\n{deploy.CONFIG_END}\n",
+        encoding="utf-8",
+    )
+
+    deploy._append_boot_config(config, w1_already_configured=True)
+
+    text = config.read_text(encoding="utf-8")
+    assert "dtoverlay=gimbal-nidec-pwm,gpio=23" in text
+    assert "dtoverlay=w1-gpio,gpiopin=16" in text
+    assert "gpiopin=12" not in text and "gpio=18" not in text
+    assert deploy._config_contains_overlay(config, "gimbal-nidec-pwm", ("gpio", 23))
+    assert not deploy._config_contains_overlay(config, "gimbal-nidec-pwm", ("gpio", 18))
+
+
+def test_managed_one_wire_line_at_an_old_pin_does_not_block_a_pin_move(tmp_path: Path, monkeypatch) -> None:
+    _write_release_pins(tmp_path / "release", {**SWAPPED, "nidec_probes": 16})
+    deploy._set_pins(tmp_path / "release")
+    config = tmp_path / "boot" / "config.txt"
+    overlays = tmp_path / "boot" / "overlays"
+    overlays.mkdir(parents=True)
+    config.write_text(
+        f"{deploy.CONFIG_BEGIN}\n[all]\ndtoverlay=w1-gpio,gpiopin=12\n{deploy.CONFIG_END}\n",
+        encoding="utf-8",
+    )
+    deploy._validate_config(config, overlays)  # managed block is ours to rewrite
+
+    config.write_text("dtoverlay=w1-gpio,gpiopin=12\n", encoding="utf-8")
+    with pytest.raises(deploy.DeployError, match="GPIO16"):
+        deploy._validate_config(config, overlays)  # someone else's 1-Wire overlay is not
+
+
+def test_pin_move_on_a_live_overlay_is_reported_as_pending_reboot(tmp_path: Path, monkeypatch) -> None:
+    _write_release_pins(tmp_path, SWAPPED)
+    deploy._set_pins(tmp_path)
+    monkeypatch.setattr(deploy, "_active_pwm_pin", lambda: 18)
+    monkeypatch.setattr(deploy, "_active_w1_pin", lambda: 12)
+
+    reasons = deploy._pending_reboot_reasons()
+    assert len(reasons) == 1 and "GPIO18" in reasons[0] and "GPIO23" in reasons[0]
+
+    monkeypatch.setattr(deploy, "_active_pwm_pin", lambda: 23)
+    assert deploy._pending_reboot_reasons() == []
+    monkeypatch.setattr(deploy, "_active_pwm_pin", lambda: None)  # nothing live: loaded at runtime, no reboot
+    assert deploy._pending_reboot_reasons() == []
+
+
+def test_pending_reboot_failsafe_requires_no_pwm_output_and_q3_on() -> None:
+    status = {"output_configured": False, "power_gate": {"gpio": 21, "enabled": True}}
+    assert deploy._nidec_pending_reboot_failsafe_is_safe(status)
+    assert not deploy._nidec_pending_reboot_failsafe_is_safe({**status, "output_configured": True})
+    assert not deploy._nidec_pending_reboot_failsafe_is_safe({**status, "power_gate": {"gpio": 21, "enabled": False}})
+    assert not deploy._nidec_pending_reboot_failsafe_is_safe(None)
+
+
+def test_q3_check_follows_the_configured_gate_pin(tmp_path: Path) -> None:
+    status = _nidec_status(ready=True, failsafe=False, duty=40, gate_on=True)
+    assert deploy._q3_tracks_required_output(status)
+    _write_release_pins(tmp_path, {**SWAPPED, "nidec_power_gate": 20})
+    deploy._set_pins(tmp_path)
+    assert not deploy._q3_tracks_required_output(status)  # status still reports GPIO21
+    status["power_gate"]["gpio"] = 20
+    assert deploy._q3_tracks_required_output(status)
 
 
 def test_previous_cpu_fan_profile_is_read_without_reinterpreting_values() -> None:

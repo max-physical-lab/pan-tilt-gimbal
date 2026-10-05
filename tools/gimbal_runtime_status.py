@@ -179,6 +179,7 @@ COMPONENTS: dict[str, dict[str, Any]] = {
         "artifacts": (
             "src/gimbalctl/__init__.py",
             "src/gimbalctl/fan.py",
+            "src/gimbalctl/fan_pins.py",
             "src/gimbalctl/gpio.py",
             "src/gimbalctl/release_identity.py",
             "tools/gimbal_fan_api.py",
@@ -186,6 +187,7 @@ COMPONENTS: dict[str, dict[str, Any]] = {
             "tools/gimbal_fan_api_deploy.py",
             "deploy/pan-tilt-gimbal-fan-api.service",
             "deploy/gimbal-nidec-pwm-overlay.dts",
+            "deploy/fan-pins.json",
         ),
         "health_kind": "fan",
     },

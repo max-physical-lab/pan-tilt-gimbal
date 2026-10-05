@@ -1,0 +1,94 @@
+"""Single source of truth for the fan subsystem's BCM GPIO assignment.
+
+``deploy/fan-pins.json`` is shipped inside each fan-control release. The service,
+the release deployer, and the boot overlay parameters all derive their pin
+numbers from it, so moving a signal to another GPIO is a one-line edit.
+"""
+
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass
+import json
+import os
+from pathlib import Path
+
+PINS_ENV = "GIMBAL_FAN_PINS_FILE"
+PINS_RELATIVE_PATH = "deploy/fan-pins.json"
+USABLE_GPIO = range(2, 28)
+# Pins owned by something else on this gimbal: IMU I2C and INT1 (2, 3, 27),
+# the TFT's SPI0, DC, RES and backlight (8-11, 24, 25), and the motor power
+# switch (17). A fan signal assigned here would fight those users.
+RESERVED_GPIO = {
+    2: "IMU I2C SDA",
+    3: "IMU I2C SCL",
+    8: "TFT SPI chip select",
+    9: "TFT backlight",
+    10: "TFT SPI MOSI",
+    11: "TFT SPI clock",
+    17: "motor power switch",
+    24: "TFT DC",
+    25: "TFT reset",
+    27: "IMU INT1",
+}
+
+
+class PinConfigError(ValueError):
+    """The fan pin map is malformed or collides with another user of a GPIO."""
+
+
+@dataclass(frozen=True)
+class FanPins:
+    cpu_fan: int = 26
+    nidec_pwm: int = 18
+    nidec_tach: int = 23
+    nidec_power_gate: int = 21
+    nidec_probes: int = 12
+
+    def as_dict(self) -> dict[str, int]:
+        return asdict(self)
+
+
+def parse_fan_pins(raw: object) -> FanPins:
+    fields = FanPins.__dataclass_fields__
+    if not isinstance(raw, dict):
+        raise PinConfigError("fan pin map must be a JSON object")
+    unknown = sorted(set(raw) - set(fields))
+    if unknown:
+        raise PinConfigError(f"unknown fan pin names: {', '.join(unknown)}")
+    missing = sorted(set(fields) - set(raw))
+    if missing:
+        raise PinConfigError(f"missing fan pin names: {', '.join(missing)}")
+    seen: dict[int, str] = {}
+    for name in fields:
+        pin = raw[name]
+        if isinstance(pin, bool) or not isinstance(pin, int) or pin not in USABLE_GPIO:
+            raise PinConfigError(f"{name} must be a BCM GPIO number from 2 to 27")
+        if pin in RESERVED_GPIO:
+            raise PinConfigError(f"{name} cannot use GPIO{pin}: it is the {RESERVED_GPIO[pin]}")
+        if pin in seen:
+            raise PinConfigError(f"{name} and {seen[pin]} both use GPIO{pin}")
+        seen[pin] = name
+    return FanPins(**{name: raw[name] for name in fields})
+
+
+def pins_file_path() -> Path:
+    override = os.environ.get(PINS_ENV)
+    if override:
+        return Path(override)
+    return Path(__file__).resolve().parents[2] / PINS_RELATIVE_PATH
+
+
+def load_fan_pins(path: Path | None = None) -> FanPins:
+    source = path if path is not None else pins_file_path()
+    try:
+        text = source.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        if path is None and not os.environ.get(PINS_ENV):
+            return FanPins()  # a bare source checkout without the deploy directory
+        raise PinConfigError(f"fan pin map not found: {source}") from None
+    except OSError as exc:
+        raise PinConfigError(f"cannot read fan pin map {source}: {exc}") from exc
+    try:
+        return parse_fan_pins(json.loads(text))
+    except json.JSONDecodeError as exc:
+        raise PinConfigError(f"fan pin map {source} is not valid JSON: {exc}") from exc
