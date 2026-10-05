@@ -296,6 +296,7 @@ def test_auto_return_keeps_reservation_when_disable_ack_is_unconfirmed() -> None
 
     coordinator.finish_auto_return(cancel=True)
     assert coordinator.is_reserved() is True
+    assert coordinator.owner_close_blocked() is True
 
 
 def test_emergency_cancel_request_precedes_background_finalize_and_gate_is_free() -> None:
@@ -331,6 +332,28 @@ def test_capture_request_cancel_failure_is_reported_and_still_finalized() -> Non
     assert not finalizer.is_alive()
     assert coordinator.is_reserved() is False
     assert any(name == "stationary_capture_cancel_request_failed" for name, _ in events)
+
+
+def test_finalize_failure_event_preserves_capture_status_and_owner_retention() -> None:
+    gate = Gate()
+    coordinator, polling, _auto_return, events = build_coordinator(gate)
+    coordinator.start_polling()
+    polling.cancel = lambda: (_ for _ in ()).throw(OSError("archive finalization failed"))
+
+    coordinator.request_cancel_for_stop(source="emergency_stop")
+    finalizer = coordinator.finalizer_thread
+    assert finalizer is not None
+    finalizer.join(timeout=1)
+    assert not finalizer.is_alive()
+    assert coordinator.is_reserved() is True
+
+    event = next(
+        data for name, data in events
+        if name == "stationary_capture_cancel_finalize_failed"
+    )
+    assert event["details"]["capture"]["state"] == "finalizing"
+    assert event["details"]["capture"]["evidence"]["workers_running"] is True
+    assert event["details"]["owner_retained"] is True
 
 
 def test_owner_close_is_blocked_until_capture_finalization_and_reservation_release() -> None:

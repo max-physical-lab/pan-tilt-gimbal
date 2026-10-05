@@ -294,6 +294,7 @@ class EncoderCaptureCoordinator:
 
     def _finalize_after_stop(self) -> None:
         source = self._finalizer_source
+        mode: str | None = None
         try:
             mode = self._active_mode()
             if mode == "auto_return":
@@ -313,8 +314,28 @@ class EncoderCaptureCoordinator:
                 "stationary_capture_cancel_finalize_failed",
                 source=f"{source}_background_finalizer",
                 reason=f"{type(error).__name__}: {error}",
-                details={"owner_retained": self.is_reserved()},
+                details={
+                    "capture": self._capture_status_snapshot(mode),
+                    "owner_retained": self.is_reserved(),
+                },
             )
+
+    def _capture_status_snapshot(self, mode: str | None) -> dict[str, Any]:
+        """Preserve the failing capture's latest status in the event journal."""
+
+        try:
+            active_mode = mode or self._active_mode()
+            capture = (
+                self._ports.auto_return_capture()
+                if active_mode == "auto_return"
+                else self._ports.polling_capture()
+            )
+            return capture.status().as_dict()
+        except Exception as error:
+            return {
+                "status_error": f"{type(error).__name__}: {error}",
+                "capture_mode": mode,
+            }
 
     def _record_finalizer_event(self, event: str, **kwargs: Any) -> None:
         try:
