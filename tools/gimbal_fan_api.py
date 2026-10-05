@@ -15,7 +15,7 @@ from urllib.parse import urlparse
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from gimbalctl.fan import FanController, NidecFanController  # noqa: E402
+from gimbalctl.fan import FanController, NidecFanController, PWM_PERIOD_NS  # noqa: E402
 from gimbalctl.gpio import GpioError  # noqa: E402
 from gimbalctl.release_identity import runtime_release_identity  # noqa: E402
 
@@ -97,7 +97,13 @@ class Handler(BaseHTTPRequestHandler):
         if controller is None:
             self._json(HTTPStatus.SERVICE_UNAVAILABLE, {"status": "error", "message": "Nidec controller unavailable"})
             return
-        if path not in {"/api/nidec-fan/mode", "/api/nidec-fan/duty", "/api/nidec-fan/settings"}:
+        if path not in {
+            "/api/nidec-fan/mode",
+            "/api/nidec-fan/duty",
+            "/api/nidec-fan/pwm",
+            "/api/nidec-fan/power",
+            "/api/nidec-fan/settings",
+        }:
             self._json(HTTPStatus.NOT_FOUND, {"status": "error", "message": "not found"})
             return
         try:
@@ -109,7 +115,7 @@ class Handler(BaseHTTPRequestHandler):
                 elif mode == "full":
                     fan = controller.set_mode("on")
                 elif mode == "stop":
-                    fan = controller.set_manual_duty(0)
+                    fan = controller.set_mode("off")
                 else:
                     raise ValueError("mode must be one of: auto, full, stop")
             elif path == "/api/nidec-fan/duty":
@@ -119,6 +125,18 @@ class Handler(BaseHTTPRequestHandler):
                 if not 0 <= duty <= 100:
                     raise ValueError("duty_percent must be an integer from 0 to 100")
                 fan = controller.set_manual_duty(duty)
+            elif path == "/api/nidec-fan/pwm":
+                duty_ns = payload.get("duty_ns")
+                if isinstance(duty_ns, bool) or not isinstance(duty_ns, int):
+                    raise TypeError("duty_ns must be an integer number of nanoseconds")
+                if not 0 <= duty_ns <= PWM_PERIOD_NS:
+                    raise ValueError(f"duty_ns must be between 0 and {PWM_PERIOD_NS}")
+                fan = controller.set_manual_pwm_duty_ns(duty_ns)
+            elif path == "/api/nidec-fan/power":
+                enabled = payload.get("enabled")
+                if not isinstance(enabled, bool):
+                    raise TypeError("enabled must be a JSON boolean")
+                fan = controller.set_power_enabled(enabled)
             else:
                 fan = controller.update_settings(payload)
             self._json(HTTPStatus.OK, {"status": "ok", "fan": fan})

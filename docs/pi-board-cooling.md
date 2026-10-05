@@ -17,12 +17,15 @@ GPIO17、馬達電源、CAN 或馬達命令。
 本機接線是兩顆 Nidec W40S12BS4A5-07：XL4015 將經總開關的 +20V 降為 +12V；兩顆風扇
 共用 GPIO18（實體 Pin 12）的 25 kHz 開漏 PWM；GPIO23（實體 Pin 16）只回讀風扇 A 的 FG；
 風扇 B 的 FG 不接。GPIO21（實體 Pin 40）控制 Q3，切斷兩顆風扇共用的低側馬達電流回路。
-GPIO18 是轉速命令，GPIO21 是低側主電流切斷閘，兩者的狀態分開回報。Q3 關閉時，風扇
+GPIO18 是轉速命令，GPIO21 是低側主電流切斷閘，兩者可獨立設定並分開回報。Q3 關閉時，風扇
 +12 V 正極及 PWM／FG 訊號線仍連接；這是中斷預期的馬達供電回流路徑，不代表四條線都
 完成電氣隔離或已有零漏電流的量測證明。
 
-- 要求 0% 時先把 PWM 設為 0，再讓 GPIO21 關閉 Q3；要求非零時先維持 PWM 0，打開 Q3，
-  再送出目標 PWM。Q3 中斷主電流回流，GPIO18 負責調速。
+- GPIO18 的 PWM 設定與 GPIO21 的 Q3 閘門是獨立控制。手動 PWM=0 不會改變 Q3；需用電源閘 API
+  明確開關 Q3。自動／全速模式會按目標輸出管理 Q3，停止模式先把 PWM 歸零再關閉 Q3。
+- PWM 週期是 40,000 ns（25 kHz）。底層 Linux PWM sysfs 使用整數奈秒，精細控制 API 接受
+  0–40,000 ns、每步 1 ns；理論輸入步進為 0.0025 個百分點。讀回反映核心 PWM sysfs 值，
+  不等於示波器量到的實際邊緣精度；GPIO 軟體 PWM 的實際抖動／最小可重複脈寬仍需量測。
 - GPIO18 由專用 `gimbal-nidec-pwm` Device Tree overlay 建立軟體 PWM，GPIO 描述子必須帶
   `GPIO_OPEN_DRAIN` 旗標；服務也會檢查該旗標，不接受一般推挽 PWM。控制線只下拉或釋放，
   不會由 Pi 把高電位推送進風扇訊號腳。Nidec 公開的相近 W40 型號資料採 OD/OC 控制；本機
@@ -46,8 +49,11 @@ GPIO18 是轉速命令，GPIO21 是低側主電流切斷閘，兩者的狀態分
 
 - `GET /api/fan/status`、`POST /api/fan/mode`、`POST /api/fan/settings`：Pi 風扇。
 - `GET /api/nidec-fan/status`：溫度探頭、曲線、要求／回讀 PWM、Q3 與 FG RPM 狀態。
-- `POST /api/nidec-fan/mode`：`auto`、`full` 或 `stop`。
-- `POST /api/nidec-fan/duty`：`{"duty_percent":0..100}` 手動輸出；0 會關閉 Q3。
+- `POST /api/nidec-fan/mode`：`auto`、`full` 或 `stop`；`stop` 會把 PWM 歸零並關閉 Q3。
+- `POST /api/nidec-fan/duty`：`{"duty_percent":0..100}` 相容的整數百分比手動 PWM；不更動 Q3。
+- `POST /api/nidec-fan/pwm`：`{"duty_ns":0..40000}` 直接設定 GPIO18 的 PWM 高電位脈寬，整數奈秒步進；不更動 Q3。
+- `POST /api/nidec-fan/power`：`{"enabled":true|false}` 獨立切換 GPIO21/Q3；不更動 PWM。直接控制 Q3 會將風扇控制切到手動，保留當前 PWM 並避免自動模式在下一個取樣週期改回閘門狀態。
+- 狀態回報 `pwm_period_ns`、`pwm_duty_cycle_ns`、`pwm_sysfs_resolution_ns` 與 `power_gate`，分開表示設定值和讀回值。
 - `POST /api/nidec-fan/settings`：儲存 Nidec 自動曲線。
 - `GET /api/fan/release`：目前程序的 release ID 與載入檔案雜湊。
 

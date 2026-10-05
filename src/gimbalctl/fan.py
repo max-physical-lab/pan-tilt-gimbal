@@ -288,17 +288,29 @@ class PwmSysfsOutput:
         self._configure_duty_locked(255)
 
     def _configure_duty_locked(self, duty: int) -> None:
+        raw_duty = round(self._period_ns * duty / 255)
+        self._configure_duty_ns_locked(raw_duty)
+
+    def _configure_duty_ns_locked(self, duty_ns: int) -> None:
         if int(self._enable_path.read_text(encoding="ascii").strip()) != 0:
             self._enable_path.write_text("0", encoding="ascii")
         self._polarity_path.write_text("normal", encoding="ascii")
         self._period_path.write_text(str(self._period_ns), encoding="ascii")
-        raw_duty = round(self._period_ns * duty / 255)
-        self._duty_path.write_text(str(raw_duty), encoding="ascii")
+        self._duty_path.write_text(str(duty_ns), encoding="ascii")
         self._enable_path.write_text("1", encoding="ascii")
 
     def set_duty(self, duty: int) -> int:
         if isinstance(duty, bool) or not isinstance(duty, int) or not 0 <= duty <= 255:
             raise ValueError("PWM duty must be an integer from 0 to 255")
+        duty_ns = round(self._period_ns * duty / 255)
+        self.set_duty_ns(duty_ns)
+        return round(duty_ns * 255 / self._period_ns)
+
+    def set_duty_ns(self, duty_ns: int) -> int:
+        """Set the kernel PWM sysfs duty in its native integer-nanosecond unit."""
+
+        if isinstance(duty_ns, bool) or not isinstance(duty_ns, int) or not 0 <= duty_ns <= self._period_ns:
+            raise ValueError(f"PWM duty must be an integer from 0 to {self._period_ns} ns")
         with self._lock:
             try:
                 enabled = int(self._enable_path.read_text(encoding="ascii").strip())
@@ -309,18 +321,20 @@ class PwmSysfsOutput:
                 if enabled != 1 or period != self._period_ns or polarity != "normal":
                     self._configure_full_locked()
                 period = int(self._period_path.read_text(encoding="ascii").strip())
-                raw_duty = round(period * duty / 255)
-                self._duty_path.write_text(str(raw_duty), encoding="ascii")
-                actual = self.read_duty()
+                self._duty_path.write_text(str(duty_ns), encoding="ascii")
+                actual = self.read_duty_ns()
             except (OSError, ValueError) as exc:
                 raise GpioError(f"cannot set GPIO{self._gpio} PWM duty: {exc}") from exc
-            if actual != duty:
+            if actual != duty_ns:
                 raise GpioError(
-                    f"GPIO{self._gpio} PWM read-back mismatch: requested {duty}, got {actual}"
+                    f"GPIO{self._gpio} PWM read-back mismatch: requested {duty_ns} ns, got {actual} ns"
                 )
             return actual
 
     def read_duty(self) -> int:
+        return round(self.read_duty_ns() * 255 / self._period_ns)
+
+    def read_duty_ns(self) -> int:
         with self._lock:
             try:
                 period = int(self._period_path.read_text(encoding="ascii").strip())
@@ -331,7 +345,7 @@ class PwmSysfsOutput:
                     raise ValueError("PWM period, enable, or polarity differs from configuration")
                 if period <= 0 or not 0 <= raw_duty <= period:
                     raise ValueError("PWM read-back is outside its configured range")
-                return round(raw_duty * 255 / period)
+                return raw_duty
             except (OSError, ValueError) as exc:
                 raise GpioError(f"cannot read GPIO{self._gpio} PWM duty: {exc}") from exc
 
@@ -402,20 +416,29 @@ class NidecFanOutput:
         if isinstance(duty, bool) or not isinstance(duty, int) or not 0 <= duty <= 255:
             raise ValueError("Nidec PWM duty must be an integer from 0 to 255")
         with self._lock:
-            if duty == 0:
-                # Stop the rotor first, then interrupt the shared low-side
-                # motor-current return. The +12 V lead and signal wires remain
-                # electrically connected, so this is not galvanic isolation.
-                applied = self._pwm.set_duty(0)
-                self._set_power(False)
-                return applied
-            powered = self._power_gate.read().logical_on
-            if not powered:
-                # Keep the PWM control line low until Q3 reconnects the fan's
-                # supply return, then apply the requested speed.
-                self._pwm.set_duty(0)
-                self._set_power(True)
             return self._pwm.set_duty(duty)
+
+    def set_pwm_duty_ns(self, duty_ns: int) -> int:
+        if isinstance(duty_ns, bool) or not isinstance(duty_ns, int) or not 0 <= duty_ns <= PWM_PERIOD_NS:
+            raise ValueError(f"Nidec PWM duty must be an integer from 0 to {PWM_PERIOD_NS} ns")
+        with self._lock:
+            setter = getattr(self._pwm, "set_duty_ns", None)
+            if setter is None:
+                raise GpioError("Nidec PWM backend does not support nanosecond duty control")
+            return setter(duty_ns)
+
+    def read_pwm_duty_ns(self) -> int:
+        with self._lock:
+            reader = getattr(self._pwm, "read_duty_ns", None)
+            if reader is None:
+                raise GpioError("Nidec PWM backend does not report nanosecond duty")
+            return reader()
+
+    def set_power_enabled(self, enabled: bool) -> None:
+        if not isinstance(enabled, bool):
+            raise TypeError("power enabled state must be a boolean")
+        with self._lock:
+            self._set_power(enabled)
 
     def read_duty(self) -> int:
         with self._lock:
@@ -724,6 +747,7 @@ class FanController:
         # restart. Persistent Manual Off must never silently disable cooling.
         self._mode = "auto"
         self._manual_duty_percent = 0
+        self._manual_pwm_duty_ns: int | None = None
         self._temperature_c: float | None = None
         self._temperature_at: float | None = None
         self._temperature_error: str | None = None
@@ -839,6 +863,7 @@ class FanController:
             raise ValueError("mode must be one of: auto, on, off")
         with self._lock:
             self._mode = mode
+            self._manual_pwm_duty_ns = None
             self._sample_and_apply_locked()
             return self.status()
 
@@ -857,8 +882,13 @@ class FanController:
         with self._lock:
             self._mode = "manual"
             self._manual_duty_percent = duty_percent
+            self._manual_pwm_duty_ns = None
             self._sample_and_apply_locked()
             return self.status()
+
+    def set_manual_pwm_duty_ns(self, duty_ns: int) -> dict[str, object]:
+        del duty_ns
+        raise GpioError("nanosecond PWM control is available only for the Nidec output")
 
     def update_settings(self, raw: object) -> dict[str, object]:
         with self._lock:
@@ -903,6 +933,11 @@ class FanController:
         )
         profile_ready = self._profile_configured
         self._failsafe = self._mode == "auto" and (not fresh or not profile_ready)
+        if self._mode == "manual" and self._manual_pwm_duty_ns is not None:
+            self._requested_duty_percent = self._manual_pwm_duty_ns * 100 / PWM_PERIOD_NS
+            self._apply_pwm_duty_ns_locked(self._manual_pwm_duty_ns)
+            self._last_updated_at = now
+            return
         was_running = self._desired_duty > 0
         if self._mode == "on":
             requested = 100
@@ -925,6 +960,18 @@ class FanController:
         self._requested_duty_percent = requested
         self._apply_duty_locked(round(requested * 255 / 100))
         self._last_updated_at = now
+
+    def _apply_pwm_duty_ns_locked(self, duty_ns: int) -> None:
+        setter = getattr(self._output, "set_pwm_duty_ns", None)
+        if setter is None:
+            self._output_error = "PWM backend does not support nanosecond duty control"
+            return
+        try:
+            applied_ns = setter(duty_ns)
+            self._desired_duty = round(applied_ns * 255 / PWM_PERIOD_NS)
+            self._output_error = None
+        except (GpioError, OSError, ValueError) as exc:
+            self._output_error = str(exc)
 
     def _apply_duty_locked(self, duty: int) -> None:
         try:
@@ -1045,6 +1092,44 @@ class NidecFanController(FanController):
         super().close()
         self._tachometer.close()
 
+    def set_manual_pwm_duty_ns(self, duty_ns: int) -> dict[str, object]:
+        if isinstance(duty_ns, bool) or not isinstance(duty_ns, int) or not 0 <= duty_ns <= PWM_PERIOD_NS:
+            raise ValueError(f"duty_ns must be an integer from 0 to {PWM_PERIOD_NS}")
+        with self._lock:
+            self._mode = "manual"
+            self._manual_pwm_duty_ns = duty_ns
+            self._manual_duty_percent = round(duty_ns * 100 / PWM_PERIOD_NS)
+            self._requested_duty_percent = duty_ns * 100 / PWM_PERIOD_NS
+            self._failsafe = False
+            self._apply_pwm_duty_ns_locked(duty_ns)
+            self._last_updated_at = self._clock()
+            return self.status()
+
+    def set_power_enabled(self, enabled: bool) -> dict[str, object]:
+        if not isinstance(enabled, bool):
+            raise TypeError("enabled must be a JSON boolean")
+        if self._nidec_output is None:
+            raise GpioError("Nidec Q3 power gate is unavailable")
+        with self._lock:
+            # A direct Q3 command takes the cooling output into manual mode,
+            # preserving the current PWM value so the automatic worker cannot
+            # immediately undo an independent gate request.
+            if self._mode != "manual" or self._manual_pwm_duty_ns is None:
+                duty_ns = self._nidec_output.read_pwm_duty_ns()
+                self._mode = "manual"
+                self._manual_pwm_duty_ns = duty_ns
+                self._manual_duty_percent = round(duty_ns * 100 / PWM_PERIOD_NS)
+                self._requested_duty_percent = duty_ns * 100 / PWM_PERIOD_NS
+            self._nidec_output.set_power_enabled(enabled)
+            return self.status()
+
+    def _apply_duty_locked(self, duty: int) -> None:
+        super()._apply_duty_locked(duty)
+        # Auto/full/stop retain their safe power policy. Manual PWM changes
+        # deliberately leave Q3 untouched; /power owns that gate separately.
+        if self._mode != "manual" and self._nidec_output is not None:
+            self._nidec_output.set_power_enabled(self._desired_duty > 0)
+
     def status(self) -> dict[str, object]:
         status = super().status()
         tachometer = self._tachometer.status()
@@ -1053,8 +1138,19 @@ class NidecFanController(FanController):
         status["fan_rpm_available"] = tachometer["available"]
         status["rpm_measures"] = "Fan A only; fan B FG is not connected"
         status["feedback"] = "GPIO18 PWM read-back plus GPIO23 Fan A tachometer"
+        status["manual_pwm_duty_ns"] = (
+            self._manual_pwm_duty_ns if self._mode == "manual" else None
+        )
+        status["requested_pwm_duty_ns"] = (
+            self._manual_pwm_duty_ns
+            if self._mode == "manual" and self._manual_pwm_duty_ns is not None
+            else round(PWM_PERIOD_NS * self._requested_duty_percent / 100)
+        )
         gate = status.get("power_gate")
         status["powered"] = isinstance(gate, dict) and gate.get("enabled") is True
+        duty_ns = status.get("pwm_duty_cycle_ns")
+        if isinstance(duty_ns, int) and not isinstance(duty_ns, bool):
+            status["duty_percent"] = round(duty_ns * 100 / PWM_PERIOD_NS, 6)
         applied_duty = status.get("duty_percent")
         status["enabled"] = (
             status["powered"]
@@ -1063,21 +1159,32 @@ class NidecFanController(FanController):
             and applied_duty > 0
         )
         status["power_cutoff"] = "GPIO21 Q3 opens the shared low-side motor-current return for both fans"
-        status["duty_feedback"] = "Requested duty and GPIO18 PWM sysfs read-back are reported separately"
+        status["duty_feedback"] = "GPIO18 duty-cycle nanoseconds, gate state, and Fan A FG are read back separately"
         return status
 
     def _hardware_status(self) -> dict[str, object]:
-        hardware: dict[str, object] = {"temperature_sensors": self._w1_source.status()}
-        try:
-            state = self._power_gate_line.read()
-            hardware["power_gate"] = {
-                "gpio": NIDEC_POWER_GPIO,
-                "enabled": state.logical_on,
-                "physical_level": state.physical_level,
-                "role": "Q3 GPIO21 low-side motor-current-return cutoff for both Nidec fans",
-            }
-        except GpioError as exc:
-            hardware["power_gate"] = {"gpio": NIDEC_POWER_GPIO, "enabled": None, "error": str(exc)}
+        hardware: dict[str, object] = {
+            "temperature_sensors": self._w1_source.status(),
+            "pwm_period_ns": PWM_PERIOD_NS,
+            "pwm_sysfs_resolution_ns": 1 if self._nidec_output is not None else None,
+        }
+        if self._nidec_output is not None:
+            try:
+                hardware["pwm_duty_cycle_ns"] = self._nidec_output.read_pwm_duty_ns()
+            except GpioError as exc:
+                hardware["pwm_readback_error"] = str(exc)
+            hardware["power_gate"] = self._nidec_output.gate_status()
+        else:
+            try:
+                state = self._power_gate_line.read()
+                hardware["power_gate"] = {
+                    "gpio": NIDEC_POWER_GPIO,
+                    "enabled": state.logical_on,
+                    "physical_level": state.physical_level,
+                    "role": "Q3 GPIO21 low-side motor-current-return cutoff for both Nidec fans",
+                }
+            except GpioError as exc:
+                hardware["power_gate"] = {"gpio": NIDEC_POWER_GPIO, "enabled": None, "error": str(exc)}
         return hardware
 
 

@@ -336,6 +336,30 @@ def test_nidec_pwm_starts_at_zero_before_power_gate_is_enabled(tmp_path: Path) -
     assert (gpio_pwm / "enable").read_text(encoding="ascii").strip() == "1"
 
 
+def test_pwm_sysfs_output_uses_one_nanosecond_native_duty_steps(tmp_path: Path) -> None:
+    root = tmp_path / "pwm"
+    root.mkdir()
+    gpio_pwm = make_pwm_chip(
+        root,
+        "pwmchip0",
+        driver="pwm-gpio",
+        gpio=18,
+        gpio_flags=0x6,
+    )
+    output = PwmSysfsOutput(root, gpio=18, initial_duty=0, require_open_drain=True)
+
+    assert output.set_duty_ns(1) == 1
+    assert output.read_duty_ns() == 1
+    assert output.read_duty() == 0
+    assert (gpio_pwm / "duty_cycle").read_text(encoding="ascii").strip() == "1"
+
+    assert output.set_duty_ns(0) == 0
+    assert output.read_duty_ns() == 0
+    assert output.set_duty_ns(40_000) == 40_000
+    with pytest.raises(ValueError, match="0 to 40000 ns"):
+        output.set_duty_ns(40_001)
+
+
 def test_nidec_pwm_sysfs_output_rejects_push_pull_gpio(tmp_path: Path) -> None:
     root = tmp_path / "pwm"
     root.mkdir()

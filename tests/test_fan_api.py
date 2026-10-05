@@ -58,18 +58,42 @@ class FakeNidecFan:
     def __init__(self) -> None:
         self.mode = "auto"
         self.duty = 100
+        self.duty_ns = 40_000
+        self.power_enabled = True
 
     def status(self) -> dict[str, object]:
-        return {"pin": 18, "mode": self.mode, "requested_duty_percent": self.duty}
+        return {
+            "pin": 18,
+            "mode": self.mode,
+            "requested_duty_percent": self.duty,
+            "requested_pwm_duty_ns": self.duty_ns,
+            "power_enabled": self.power_enabled,
+        }
 
     def set_mode(self, mode: str) -> dict[str, object]:
         self.mode = "on" if mode == "on" else mode
-        self.duty = 100 if mode in {"on", "auto"} else self.duty
+        self.duty = 100 if mode in {"on", "auto"} else 0 if mode == "off" else self.duty
+        self.duty_ns = self.duty * 400
+        if mode == "off":
+            self.power_enabled = False
+        elif mode in {"on", "auto"}:
+            self.power_enabled = True
         return self.status()
 
     def set_manual_duty(self, duty: int) -> dict[str, object]:
         self.mode = "manual"
         self.duty = duty
+        self.duty_ns = duty * 400
+        return self.status()
+
+    def set_manual_pwm_duty_ns(self, duty_ns: int) -> dict[str, object]:
+        self.mode = "manual"
+        self.duty_ns = duty_ns
+        self.duty = round(duty_ns / 400)
+        return self.status()
+
+    def set_power_enabled(self, enabled: bool) -> dict[str, object]:
+        self.power_enabled = enabled
         return self.status()
 
     def update_settings(self, payload: dict[str, object]) -> dict[str, object]:
@@ -151,15 +175,50 @@ def test_nidec_endpoints_report_status_and_map_power_cutoff_modes() -> None:
         full = post(base_url, "/api/nidec-fan/mode", {"mode": "full"})
         stopped = post(base_url, "/api/nidec-fan/mode", {"mode": "stop"})
         manual = post(base_url, "/api/nidec-fan/duty", {"duty_percent": 37})
+        gate_on = post(base_url, "/api/nidec-fan/power", {"enabled": True})
+        fine_pwm = post(base_url, "/api/nidec-fan/pwm", {"duty_ns": 1})
+        gate_off = post(base_url, "/api/nidec-fan/power", {"enabled": False})
         automatic = post(base_url, "/api/nidec-fan/mode", {"mode": "auto"})
 
     assert status["fan"]["pin"] == 18
     assert full["fan"]["mode"] == "on"
     assert full["fan"]["requested_duty_percent"] == 100
-    assert stopped["fan"]["mode"] == "manual"
+    assert stopped["fan"]["mode"] == "off"
     assert stopped["fan"]["requested_duty_percent"] == 0
     assert manual["fan"]["requested_duty_percent"] == 37
+    assert gate_on["fan"]["power_enabled"] is True
+    assert fine_pwm["fan"]["requested_pwm_duty_ns"] == 1
+    assert fine_pwm["fan"]["power_enabled"] is True
+    assert gate_off["fan"]["requested_pwm_duty_ns"] == 1
+    assert gate_off["fan"]["power_enabled"] is False
     assert automatic["fan"]["mode"] == "auto"
+
+
+@pytest.mark.parametrize(
+    ("path", "payload", "message"),
+    [
+        ("/api/nidec-fan/pwm", {"duty_ns": True}, "duty_ns must be an integer"),
+        ("/api/nidec-fan/pwm", {"duty_ns": 40_001}, "between 0 and 40000"),
+        ("/api/nidec-fan/power", {"enabled": 1}, "JSON boolean"),
+    ],
+)
+def test_nidec_independent_control_endpoints_validate_input(
+    path: str, payload: dict[str, object], message: str
+) -> None:
+    with running_server(FakeFan(), FakeNidecFan()) as base_url:
+        request = Request(
+            f"{base_url}{path}",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            urlopen(request, timeout=2)
+        except HTTPError as exc:
+            assert exc.code == 400
+            assert message in json.load(exc)["message"]
+        else:
+            raise AssertionError("invalid Nidec control value was accepted")
 
 
 @pytest.mark.parametrize("duty", [True, -1, 101, 1.5, "50"])

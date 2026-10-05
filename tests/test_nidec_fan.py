@@ -25,6 +25,7 @@ class FakePwm:
     def __init__(self, events: list[str]) -> None:
         self.events = events
         self.duty = 255
+        self.duty_ns = 40_000
 
     def set_duty(self, duty: int) -> int:
         self.events.append(f"pwm:{duty}")
@@ -33,6 +34,15 @@ class FakePwm:
 
     def read_duty(self) -> int:
         return self.duty
+
+    def set_duty_ns(self, duty_ns: int) -> int:
+        self.events.append(f"pwm_ns:{duty_ns}")
+        self.duty_ns = duty_ns
+        self.duty = round(duty_ns * 255 / 40_000)
+        return duty_ns
+
+    def read_duty_ns(self) -> int:
+        return self.duty_ns
 
 
 class FakePowerGate:
@@ -72,6 +82,7 @@ class FakeControllerOutput:
     def __init__(self) -> None:
         self.duty = 0
         self.writes: list[int] = []
+        self.duty_ns = 0
 
     def set_duty(self, duty: int) -> int:
         self.duty = duty
@@ -80,6 +91,10 @@ class FakeControllerOutput:
 
     def read_duty(self) -> int:
         return self.duty
+
+    def set_pwm_duty_ns(self, duty_ns: int) -> int:
+        self.duty_ns = duty_ns
+        return duty_ns
 
 
 def write_probe(root: Path, rom_id: str, temperature_c: float, *, crc: str = "YES") -> None:
@@ -103,13 +118,28 @@ def test_q3_is_a_separate_power_cutoff_and_pwm_changes_speed() -> None:
 
     events.clear()
     assert output.set_duty(128) == 128
-    assert events == ["pwm:0", "gpio21:on", "pwm:128"]
+    assert events == ["pwm:128"]
+    assert gate.enabled is False
+
+    events.clear()
+    assert output.set_pwm_duty_ns(0) == 0
+    assert events == ["pwm_ns:0"]
+    assert gate.enabled is False
+
+    events.clear()
+    output.set_power_enabled(True)
+    assert events == ["gpio21:on"]
     assert gate.enabled is True
 
     events.clear()
-    assert output.set_duty(0) == 0
-    assert events == ["pwm:0", "gpio21:off"]
-    assert gate.enabled is False
+    assert output.set_pwm_duty_ns(1) == 1
+    assert events == ["pwm_ns:1"]
+    assert gate.enabled is True
+
+    events.clear()
+    output.set_power_enabled(False)
+    assert events == ["gpio21:off"]
+    assert pwm.duty_ns == 1
     assert output.gate_status()["enabled"] is False
 
 
@@ -121,10 +151,82 @@ def test_power_gate_stays_on_for_nonzero_speed_updates() -> None:
 
     events.clear()
     assert output.set_duty(255) == 255
-    assert events == ["pwm:0", "gpio21:on", "pwm:255"]
+    assert events == ["pwm:255"]
+    assert gate.enabled is False
     events.clear()
     assert output.set_duty(64) == 64
     assert events == ["pwm:64"]
+
+
+def test_manual_pwm_and_power_gate_have_independent_controls(tmp_path: Path) -> None:
+    events: list[str] = []
+    pwm = FakePwm(events)
+    gate = FakePowerGate(events, enabled=True)
+    output = NidecFanOutput(pwm=pwm, power_gate=gate)  # type: ignore[arg-type]
+    output.set_power_enabled(True)
+    controller = NidecFanController(
+        state_path=tmp_path / "missing-profile.json",
+        w1_root=tmp_path / "w1",
+        output=output,
+        tachometer=FakeTachometer(),  # type: ignore[arg-type]
+    )
+    try:
+        events.clear()
+        status = controller.set_manual_pwm_duty_ns(0)
+        assert events == ["pwm_ns:0"]
+        assert status["power_gate"]["enabled"] is True  # type: ignore[index]
+        assert status["pwm_duty_cycle_ns"] == 0
+        assert status["duty_percent"] == 0
+
+        events.clear()
+        status = controller.set_manual_pwm_duty_ns(1)
+        assert events == ["pwm_ns:1"]
+        assert status["power_gate"]["enabled"] is True  # type: ignore[index]
+        assert status["duty_percent"] == 0.0025
+
+        events.clear()
+        status = controller.set_power_enabled(False)
+        assert events == ["gpio21:off"]
+        assert status["pwm_duty_cycle_ns"] == 1
+
+        events.clear()
+        status = controller.set_power_enabled(True)
+        assert events == ["gpio21:on"]
+        assert status["pwm_duty_cycle_ns"] == 1
+    finally:
+        controller.close()
+
+
+def test_power_gate_command_preserves_pwm_and_takes_output_out_of_auto(tmp_path: Path) -> None:
+    events: list[str] = []
+    pwm = FakePwm(events)
+    gate = FakePowerGate(events, enabled=False)
+    output = NidecFanOutput(pwm=pwm, power_gate=gate)  # type: ignore[arg-type]
+    controller = NidecFanController(
+        state_path=tmp_path / "missing-profile.json",
+        w1_root=tmp_path / "w1",
+        output=output,
+        tachometer=FakeTachometer(),  # type: ignore[arg-type]
+    )
+    try:
+        status = controller.set_mode("auto")
+        assert status["requested_duty_percent"] == 100
+        assert status["power_gate"]["enabled"] is True  # type: ignore[index]
+        assert pwm.duty_ns == 40_000
+
+        events.clear()
+        status = controller.set_power_enabled(False)
+        assert events == ["gpio21:off"]
+        assert status["mode"] == "manual"
+        assert status["requested_pwm_duty_ns"] == 40_000
+        assert status["power_gate"]["enabled"] is False  # type: ignore[index]
+
+        events.clear()
+        status = controller.set_power_enabled(True)
+        assert events == ["gpio21:on"]
+        assert status["requested_pwm_duty_ns"] == 40_000
+    finally:
+        controller.close()
 
 
 def test_w1_source_requires_two_crc_valid_probes_and_uses_the_hottest(tmp_path: Path) -> None:
