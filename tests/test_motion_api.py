@@ -297,9 +297,6 @@ def bare_api() -> ApiState:
         control_api_module.AXES,
         lease_seconds=control_api_module.SPEED_LEASE_SECONDS,
     )
-    api._motion_sample_until = {1: 0.0, 2: 0.0}
-    api._motion_sample_lock = threading.Lock()
-    api._motion_trace_wakeup = threading.Event()
     api.motion_runtime = PlannedMotionRuntime()
     api._position_command_writer = control_api_module.PositionCommandWriter(
         is_current=lambda setpoint: api.motion_runtime.is_current(setpoint),
@@ -329,6 +326,7 @@ def bare_api() -> ApiState:
     api.request_status_refresh = lambda: None
     api.position_control_service = api._build_position_control_service()
     api._motor_power_service = api._build_motor_power_service()
+    api._speed_trace = api._build_speed_motion_trace()
     return api
 
 
@@ -740,15 +738,20 @@ def test_api_close_cancels_capture_before_dropping_owner_and_retains_owner_if_wo
     )
     api.encoder_capture_coordinator.start_polling()
     for name in (
-        "_safety_stop", "_motor_power_stop", "_motion_control_stop", "_motion_trace_stop",
-        "_motion_trace_wakeup", "_status_stop", "_health_stop", "_status_wakeup",
+        "_safety_stop", "_motor_power_stop", "_motion_control_stop",
+        "_status_stop", "_health_stop", "_status_wakeup",
     ):
         setattr(api, name, threading.Event())
     for name in (
-        "_safety_thread", "_motor_power_thread", "_motion_control_thread", "_motion_trace_thread",
+        "_safety_thread", "_motor_power_thread", "_motion_control_thread",
         "_status_thread", "_health_thread",
     ):
         setattr(api, name, SimpleNamespace(join=lambda **_kwargs: None))
+    api._speed_trace = SimpleNamespace(
+        request_stop=lambda: None,
+        join=lambda *_args, **_kwargs: None,
+        clear_sample_window=lambda *_args, **_kwargs: None,
+    )
     api.io_lock = threading.Lock()
     api._drop_bus = lambda: (calls.append(("drop_bus", {})), bus_dropped.set())
 

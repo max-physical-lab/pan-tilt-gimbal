@@ -107,6 +107,11 @@ from gimbalctl.motion_feedback_cycle_capture import capture_motion_feedback_cycl
 from gimbalctl.release_identity import runtime_release_identity  # noqa: E402
 import gimbal_camera_host  # noqa: E402
 from control_event_journal import ControlEventJournal  # noqa: E402
+from speed_motion_trace import (  # noqa: E402
+    SpeedMotionTrace,
+    SpeedMotionTraceConfig,
+    SpeedMotionTracePorts,
+)
 
 
 AXES = {
@@ -219,6 +224,7 @@ CONTROL_RUNTIME_ARTIFACT_PATHS = (
     ROOT / "tools" / "position_command_writer.py",
     ROOT / "tools" / "motor_power_service.py",
     ROOT / "tools" / "control_event_journal.py",
+    ROOT / "tools" / "speed_motion_trace.py",
     ROOT / "tools" / "gimbal_control_api.py",
     ROOT / "tools" / "encoder_auto_return_capture_routes.py",
     ROOT / "tools" / "phase1_candidate_routes.py",
@@ -608,8 +614,6 @@ class ApiState:
         self._t_ref_path_diagnostics: dict[str, Any] | None = None
         self._position_speed_feedback_at = {node_id: 0.0 for node_id in AXES}
         self._last_position_speed_feedback_axis: int | None = None
-        self._motion_sample_until = {node_id: 0.0 for node_id in AXES}
-        self._motion_sample_lock = threading.Lock()
         self._can_enabled_cache: dict[int, bool | None] = {node_id: None for node_id in AXES}
         self._axis_status_lock = threading.Lock()
         self._axis_status_cache: dict[int, dict[str, Any]] = {}
@@ -620,15 +624,6 @@ class ApiState:
         self._encoder_velocity_tracker = EncoderVelocityTracker(self._encoder_velocity_estimators)
         self._motion_health_lock = threading.Lock()
         self._motion_health = {node_id: MotionHealth() for node_id in AXES}
-        self._motion_trace_lock = threading.Lock()
-        self._motion_trace: deque[dict[str, Any]] = deque(maxlen=MOTION_TRACE_MAX_SAMPLES)
-        self._motion_trace_dropped = 0
-        self._motion_trace_previous: dict[int, tuple[float, int, int | None]] = {}
-        self._motion_trace_retry_after = {node_id: 0.0 for node_id in AXES}
-        self._motion_trace_session_id = f"{os.getpid()}-{time.time_ns():x}"
-        self._motion_trace_started_at = time.monotonic()
-        self._motion_trace_sequence = 0
-        self._motion_trace_metrics = {"encoder_samples": 0, "busy_skips": 0, "read_errors": 0}
         self.motor_power = PinctrlLine(MOTOR_POWER_GPIO, active_high=True)
         self._can_session = CanBusSessionService(
             CanBusSessionPorts(
@@ -732,13 +727,7 @@ class ApiState:
         self._safety_stop = threading.Event()
         self._motor_power_stop = threading.Event()
         self._motion_control_stop = threading.Event()
-        self._motion_trace_stop = threading.Event()
-        self._motion_trace_wakeup = threading.Event()
-        self._motion_trace_thread = threading.Thread(
-            target=self._motion_trace_loop,
-            name="gimbal-motion-trace",
-            daemon=True,
-        )
+        self._speed_trace = self._build_speed_motion_trace()
         self._safety_thread = threading.Thread(
             target=self._safety_loop,
             name="gimbal-safety-watchdog",
@@ -778,7 +767,7 @@ class ApiState:
         self._safety_thread.start()
         self._motor_power_thread.start()
         self._motion_control_thread.start()
-        self._motion_trace_thread.start()
+        self._speed_trace.start()
         self._status_thread.start()
         self._health_thread.start()
         self._status_wakeup.set()
@@ -862,8 +851,7 @@ class ApiState:
                 self._experiment_session_id = None
                 self._experiment_motion_mode = None
                 self.speed_lease_registry.clear((1,))
-                with self._motion_sample_lock:
-                    self._motion_sample_until[1] = 0.0
+                self._speed_trace.clear_sample_window((1,))
                 self._control_priority.clear()
                 return
             if self._experiment_session_id not in {None, session_id}:
@@ -1588,8 +1576,7 @@ class ApiState:
             angular_velocity_rad_s=motor_rpm_to_platform_rad_s(1, int(speed_rpm or 0)),
             lease_seconds=EXPERIMENT_SPEED_LEASE_SECONDS,
         )
-        with self._motion_sample_lock:
-            self._motion_sample_until[1] = 0.0
+        self._speed_trace.clear_sample_window((1,))
 
     def _experiment_imu_capture(
         self,
@@ -2570,12 +2557,10 @@ class ApiState:
                 else angular_velocity_rad_s
             ),
         )
-        with self._motion_sample_lock:
-            if speed_rpm:
-                self._motion_sample_until[node_id] = (
-                    now + SPEED_LEASE_SECONDS + MOTION_TRACE_STOP_TAIL_SECONDS
-                )
-        self._motion_trace_wakeup.set()
+        if speed_rpm:
+            self._speed_trace.extend_sample_window(node_id, now)
+        else:
+            self._speed_trace.wake()
 
     def _clear_speed_leases(self, *, stop_trace: bool = False) -> None:
         self.speed_lease_registry.clear(AXES)
@@ -2583,10 +2568,7 @@ class ApiState:
             self._clear_motion_sample_window()
 
     def _clear_motion_sample_window(self) -> None:
-        with self._motion_sample_lock:
-            for node_id in AXES:
-                self._motion_sample_until[node_id] = 0.0
-        self._motion_trace_wakeup.set()
+        self._speed_trace.clear_sample_window()
 
     def _active_speed_nodes(self, now: float | None = None) -> list[int]:
         now = time.monotonic() if now is None else now
@@ -2690,263 +2672,40 @@ class ApiState:
             )
         return sample
 
-    def _append_motion_trace(self, sample: dict[str, Any]) -> None:
-        with self._motion_trace_lock:
-            self._motion_trace_sequence += 1
-            sample["trace_sequence"] = self._motion_trace_sequence
-            sample["session_id"] = self._motion_trace_session_id
-            if len(self._motion_trace) == self._motion_trace.maxlen:
-                self._motion_trace_dropped += 1
-            self._motion_trace.append(sample)
-
-    def _record_speed_command_trace(
-        self,
-        node_id: int,
-        speed_rpm: int,
-        result: dict[str, Any],
-        *,
-        request_id: str | None,
-        client: str | None,
-        started_at: float,
-        error: str | None = None,
-    ) -> None:
-        now = time.monotonic()
-        timing = result.get("command_timing")
-        sent_at = result.get("command_sent_monotonic")
-        event_at = sent_at if isinstance(sent_at, (int, float)) else now
-        self._append_motion_trace(
-            {
-                "kind": "command",
-                "timestamp": datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
-                "monotonic": round(event_at, 6),
-                "request_monotonic": round(started_at, 6),
-                "command_sent_monotonic": sent_at,
-                "response_monotonic": round(now, 6),
-                "command_transmitted": sent_at is not None,
-                "node_id": node_id,
-                "target_rpm": speed_rpm,
-                "target_platform_degrees_per_second": motor_rpm_to_platform_degrees_per_second(
-                    node_id, speed_rpm
+    def _build_speed_motion_trace(self) -> SpeedMotionTrace:
+        return SpeedMotionTrace(
+            SpeedMotionTracePorts(
+                axes=tuple(AXES),
+                lease_snapshot=lambda node_id: self.speed_lease_registry.snapshot(node_id),
+                experiment_active=self._experiment_active,
+                motion_active=lambda: self.motion_runtime.has_active_motion(),
+                control_priority_is_set=lambda: self._control_priority.is_set(),
+                io_lock=self.io_lock,
+                bus_session=lambda: self.bus_session(),
+                raw_encoder_observation=lambda *args, **kwargs: self._raw_encoder_observation(
+                    *args, **kwargs
                 ),
-                "driver_rpm": result.get("speed_readback_rpm"),
-                "driver_platform_degrees_per_second": motor_rpm_to_platform_degrees_per_second(
-                    node_id, result.get("speed_readback_rpm")
-                ),
-                "command_sequence": result.get("command_sequence"),
-                "request_id": request_id,
-                "client": client,
-                "status": result.get("status", "error" if error else "unknown"),
-                "verification": result.get("verification"),
-                "command_transport": result.get("command_transport"),
-                "latency_ms": round((now - started_at) * 1000.0, 1),
-                "command_timing": copy.deepcopy(timing) if isinstance(timing, dict) else None,
-                "error": error or result.get("error"),
-            }
+                rpm_to_platform_degrees_per_second=motor_rpm_to_platform_degrees_per_second,
+                platform_scale_payload=platform_scale_payload,
+                validate_axis=_validate_axis,
+            ),
+            SpeedMotionTraceConfig(
+                sample_interval_seconds=MOTION_TRACE_SAMPLE_INTERVAL,
+                stop_tail_seconds=MOTION_TRACE_STOP_TAIL_SECONDS,
+                speed_lease_seconds=SPEED_LEASE_SECONDS,
+                read_error_backoff_seconds=MOTION_TRACE_READ_ERROR_BACKOFF_SECONDS,
+                max_samples=MOTION_TRACE_MAX_SAMPLES,
+                can_status_timeout_seconds=CAN_STATUS_TIMEOUT,
+                encoder_counts_per_revolution=DEFAULT_ENCODER_COUNTS_PER_REVOLUTION,
+            ),
         )
 
-    def _motion_trace_targets(self, now: float) -> list[tuple[int, int, bool, float | None]]:
-        targets: list[tuple[int, int, bool, float | None]] = []
-        with self._motion_trace_lock:
-            retry_after = dict(self._motion_trace_retry_after)
-        with self._motion_sample_lock:
-            sample_until = dict(self._motion_sample_until)
-        for node_id in AXES:
-            state = self.speed_lease_registry.snapshot(node_id)
-            remaining = state.expires_at - now
-            active = remaining > 0
-            if (active or sample_until[node_id] > now) and now >= retry_after[node_id]:
-                targets.append(
-                    (
-                        node_id,
-                        state.speed_rpm if active else 0,
-                        active,
-                        round(remaining, 3) if active else 0.0,
-                    )
-                )
-        return targets
-
-    def _sample_motion_encoder(
-        self,
-        node_id: int,
-        target_rpm: int,
-        lease_active: bool,
-        lease_remaining: float | None,
-    ) -> None:
-        started_at = time.monotonic()
-        if (
-            self._control_priority.is_set()
-            or self.motion_runtime.has_active_motion()
-            or not self.io_lock.acquire(blocking=False)
-        ):
-            with self._motion_trace_lock:
-                self._motion_trace_metrics["busy_skips"] += 1
-            self._append_motion_trace(
-                {
-                    "kind": "encoder",
-                    "timestamp": datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
-                    "monotonic": round(started_at, 6),
-                    "node_id": node_id,
-                    "target_rpm": target_rpm,
-                    "target_platform_degrees_per_second": motor_rpm_to_platform_degrees_per_second(
-                        node_id, target_rpm
-                    ),
-                    "lease_active": lease_active,
-                    "lease_remaining_seconds": lease_remaining,
-                    "status": "skipped_control_busy",
-                }
-            )
-            return
-
-        raw_counts: int | None = None
-        raw_received_at: float | None = None
-        raw_sequence: int | None = None
-        raw_source: str | None = None
-        error: str | None = None
-        try:
-            if self._control_priority.is_set():
-                status = "skipped_control_busy"
-            else:
-                with self.bus_session() as bus:
-                    reading = self._raw_encoder_observation(
-                        bus,
-                        node_id,
-                        timeout=CAN_STATUS_TIMEOUT,
-                        request_next=True,
-                    )
-                if reading is None:
-                    status = "sample_unavailable"
-                elif isinstance(reading, dict):
-                    raw_counts = int(reading["raw_counts_0x35"])
-                    raw_received_at = reading["received_at_monotonic_seconds"]
-                    raw_sequence = reading["sequence"]
-                    raw_source = reading["source"]
-                    status = "ok"
-                else:
-                    raw_counts = int(reading.axis)
-                    raw_received_at = time.monotonic()
-                    status = "ok"
-        except (GimbalCanError, OSError) as exc:
-            status = "read_error"
-            error = f"{type(exc).__name__}: {exc}"
-        finally:
-            self.io_lock.release()
-
-        observed_at = time.monotonic()
-        elapsed_ms = round((observed_at - started_at) * 1000.0, 1)
-        encoder_rpm: float | None = None
-        delta_counts: int | None = None
-        sample_gap_ms: float | None = None
-        if raw_counts is not None:
-            with self._motion_trace_lock:
-                self._motion_trace_retry_after[node_id] = 0.0
-            previous = self._motion_trace_previous.get(node_id)
-            is_new_sample = previous is None or raw_sequence is None or previous[2] != raw_sequence
-            sample_at = observed_at if raw_received_at is None else raw_received_at
-            if is_new_sample:
-                self._motion_trace_previous[node_id] = (sample_at, raw_counts, raw_sequence)
-            else:
-                status = "duplicate_sample"
-            if previous is not None and is_new_sample:
-                previous_at, previous_counts, _previous_sequence = previous
-                span = sample_at - previous_at
-                sample_gap_ms = round(span * 1000.0, 1)
-                if 0 < span <= 1.0:
-                    delta_counts = raw_counts - previous_counts
-                    encoder_rpm = round(
-                        delta_counts * 60.0 / DEFAULT_ENCODER_COUNTS_PER_REVOLUTION / span,
-                        3,
-                    )
-            if is_new_sample:
-                with self._motion_trace_lock:
-                    self._motion_trace_metrics["encoder_samples"] += 1
-        elif status == "read_error":
-            with self._motion_trace_lock:
-                self._motion_trace_metrics["read_errors"] += 1
-                self._motion_trace_retry_after[node_id] = (
-                    observed_at + MOTION_TRACE_READ_ERROR_BACKOFF_SECONDS
-                )
-        else:
-            with self._motion_trace_lock:
-                self._motion_trace_metrics["busy_skips"] += 1
-
-        self._append_motion_trace(
-            {
-                "kind": "encoder",
-                "timestamp": datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
-                "monotonic": round(observed_at, 6),
-                "node_id": node_id,
-                "target_rpm": target_rpm,
-                "target_platform_degrees_per_second": motor_rpm_to_platform_degrees_per_second(
-                    node_id, target_rpm
-                ),
-                "lease_active": lease_active,
-                "lease_remaining_seconds": lease_remaining,
-                "status": status,
-                "encoder_counts": raw_counts,
-                "encoder_sample_sequence": raw_sequence,
-                "encoder_sample_source": raw_source,
-                "encoder_received_monotonic": raw_received_at,
-                "encoder_age_seconds": (
-                    None if raw_received_at is None else max(0.0, observed_at - raw_received_at)
-                ),
-                "encoder_delta_counts": delta_counts,
-                "encoder_rpm": encoder_rpm,
-                "platform_degrees_per_second": motor_rpm_to_platform_degrees_per_second(
-                    node_id, encoder_rpm
-                ),
-                "sample_gap_ms": sample_gap_ms,
-                "read_ms": elapsed_ms,
-                "error": error,
-            }
-        )
-
-    def _motion_trace_loop(self) -> None:
-        while not self._motion_trace_stop.is_set():
-            self._motion_trace_wakeup.clear()
-            with self._experiment_lock:
-                experiment_active = self._experiment_session_id is not None
-            if experiment_active or self.motion_runtime.has_active_motion():
-                self._motion_trace_wakeup.wait(MOTION_TRACE_SAMPLE_INTERVAL)
-                continue
-            started_at = time.monotonic()
-            targets = self._motion_trace_targets(started_at)
-            if not targets:
-                self._motion_trace_wakeup.wait(1.0)
-                continue
-            for node_id, target_rpm, lease_active, lease_remaining in targets:
-                self._sample_motion_encoder(node_id, target_rpm, lease_active, lease_remaining)
-            elapsed = time.monotonic() - started_at
-            self._motion_trace_wakeup.wait(max(0.0, MOTION_TRACE_SAMPLE_INTERVAL - elapsed))
+    def _experiment_active(self) -> bool:
+        with self._experiment_lock:
+            return self._experiment_session_id is not None
 
     def motion_trace_snapshot(self, *, limit: int = 512, node_id: int | None = None) -> dict[str, Any]:
-        safe_limit = max(1, min(4096, int(limit)))
-        if node_id is not None:
-            _validate_axis(node_id)
-        calibration = platform_scale_payload(node_id) if node_id is not None else {}
-        with self._motion_trace_lock:
-            samples = [
-                copy.deepcopy(sample)
-                for sample in self._motion_trace
-                if node_id is None or sample.get("node_id") == node_id
-            ][-safe_limit:]
-            metrics = dict(self._motion_trace_metrics)
-            dropped = self._motion_trace_dropped
-            retained = len(self._motion_trace)
-        return {
-            **calibration,
-            "samples": samples,
-            "sample_interval_ms": round(MOTION_TRACE_SAMPLE_INTERVAL * 1000),
-            "capacity": MOTION_TRACE_MAX_SAMPLES,
-            "retained": retained,
-            "dropped": dropped,
-            "metrics": metrics,
-            "session_id": self._motion_trace_session_id,
-            "latest_sequence": self._motion_trace_sequence,
-            "session_age_seconds": round(time.monotonic() - self._motion_trace_started_at, 1),
-            "server_monotonic": round(time.monotonic(), 6),
-            "server_timestamp": datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
-            "storage": "RAM only; sampled during motion and stop tail; no SD writes",
-        }
+        return self._speed_trace.snapshot(limit=limit, node_id=node_id)
 
     def _begin_speed_command(
         self,
@@ -3561,8 +3320,7 @@ class ApiState:
             self._safety_stop.set()
             self._motor_power_stop.set()
             self._motion_control_stop.set()
-            self._motion_trace_stop.set()
-            self._motion_trace_wakeup.set()
+            self._speed_trace.request_stop()
             self._status_stop.set()
             self._health_stop.set()
             self._status_wakeup.set()
@@ -3577,7 +3335,7 @@ class ApiState:
             self._safety_thread.join(timeout=safety_join_timeout)
             self._motor_power_thread.join(timeout=motor_power_join_timeout)
             self._motion_control_thread.join(timeout=motion_control_join_timeout)
-            self._motion_trace_thread.join(timeout=motion_trace_join_timeout)
+            self._speed_trace.join(motion_trace_join_timeout)
             self._status_thread.join(timeout=status_join_timeout)
             self._health_thread.join(timeout=health_join_timeout)
             self._shutdown_workers_stopped = True
@@ -4074,7 +3832,7 @@ class ApiState:
                     acceleration=acceleration,
                 )
         except (GimbalCanError, GpioError, OSError, ValueError) as exc:
-            self._record_speed_command_trace(
+            self._speed_trace.record_command(
                 node_id,
                 command.motor_rpm,
                 {"status": "error"},
@@ -4084,7 +3842,7 @@ class ApiState:
                 error=f"{type(exc).__name__}: {exc}",
             )
             raise
-        self._record_speed_command_trace(
+        self._speed_trace.record_command(
             node_id,
             command.motor_rpm,
             result,
@@ -4453,11 +4211,7 @@ class ApiState:
                 "node_id": node_id,
                 "reason": "speed_lease_expired",
             }
-        with self._motion_sample_lock:
-            self._motion_sample_until[node_id] = (
-                now + SPEED_LEASE_SECONDS + MOTION_TRACE_STOP_TAIL_SECONDS
-            )
-        self._motion_trace_wakeup.set()
+        self._speed_trace.extend_sample_window(node_id, now)
 
         return {
             "status": "renewed",

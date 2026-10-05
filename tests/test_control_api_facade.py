@@ -31,6 +31,15 @@ from gimbalctl.motion_runtime import PlannedMotionRuntime
 TEST_OWNER_ID = "d" * 32
 
 
+def _noop_speed_trace() -> SimpleNamespace:
+    return SimpleNamespace(
+        extend_sample_window=lambda *args, **kwargs: None,
+        clear_sample_window=lambda *args, **kwargs: None,
+        wake=lambda: None,
+    )
+
+
+
 def control_key(value: str) -> str:
     timestamp_ms = time.time_ns() // 1_000_000
     timestamp = ""
@@ -362,8 +371,7 @@ def test_real_facade_rpc_core_path_supports_t_ref_conflict_and_latest_wins_runti
         facade_module.api.AXES,
         lease_seconds=facade_module.api.SPEED_LEASE_SECONDS,
     )
-    state._motion_sample_until = {1: 0.0, 2: 0.0}
-    state._motion_sample_lock = threading.Lock()
+    state._speed_trace = _noop_speed_trace()
     state.motion_runtime = PlannedMotionRuntime()
     state._t_ref_path_diagnostics = None
     state.motor_power = SimpleNamespace(read=lambda: SimpleNamespace(logical_on=True))

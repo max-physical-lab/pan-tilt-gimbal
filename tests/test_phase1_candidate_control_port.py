@@ -3,12 +3,22 @@ from __future__ import annotations
 import ast
 from pathlib import Path
 import threading
+from types import SimpleNamespace
 
 from tools.phase1_candidate_api_adapter import Phase1CandidateApiAdapter
 from tools.speed_lease_registry import SpeedLeaseRegistry
 
 
 ROOT = Path(__file__).parents[1]
+
+
+def _noop_speed_trace() -> SimpleNamespace:
+    return SimpleNamespace(
+        extend_sample_window=lambda *args, **kwargs: None,
+        clear_sample_window=lambda *args, **kwargs: None,
+        wake=lambda: None,
+    )
+
 
 
 class _Motion:
@@ -70,12 +80,14 @@ class _ApiState:
             self.speed_lease_registry.set_command(
                 axis, 1, now=0.0, angular_velocity_rad_s=0.01
             )
-        self._motion_sample_until = {1: 1.0, 2: 1.0}
-        self._motion_sample_lock = threading.Lock()
+        self._speed_trace = _noop_speed_trace()
         self._control_priority = threading.Event()
         self.motion_runtime = _Motion()
         self.motor_power = _Power()
         self.runtime_identity = {"component": "gimbal-control-runtime"}
+
+    def _clear_motion_sample_window(self) -> None:
+        self._speed_trace.clear_sample_window()
 
     def stationary_capture_reserved(self):
         return self._stationary_encoder_capture_reserved

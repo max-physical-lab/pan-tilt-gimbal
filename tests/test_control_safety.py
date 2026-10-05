@@ -3,7 +3,6 @@ from __future__ import annotations
 import threading
 import time
 from http import HTTPStatus
-from collections import deque
 from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
@@ -16,7 +15,6 @@ from gimbal_control_api import (  # noqa: E402
     AUTOMATIC_MOTOR_POWER_CUT,
     MAX_SPEED_RPM,
     MOTOR_POWER_GPIO,
-    MOTION_TRACE_MAX_SAMPLES,
     MOTION_TRACE_READ_ERROR_BACKOFF_SECONDS,
     OFFLINE_AXIS_PROBE_TIMEOUT,
     OFFLINE_AXIS_RETRY_INTERVAL,
@@ -167,8 +165,6 @@ def bare_state() -> ApiState:
         AXES,
         lease_seconds=control_api_module.SPEED_LEASE_SECONDS,
     )
-    state._motion_sample_until = {node_id: 0.0 for node_id in AXES}
-    state._motion_sample_lock = threading.Lock()
     state._can_enabled_cache = {node_id: None for node_id in AXES}
     state._can_enabled_lock = threading.Lock()
     state.motor_power = SimpleNamespace(
@@ -212,16 +208,7 @@ def bare_state() -> ApiState:
     from gimbal_control_api import MotionHealth
 
     state._motion_health = {node_id: MotionHealth() for node_id in AXES}
-    state._motion_trace_lock = threading.Lock()
-    state._motion_trace_wakeup = threading.Event()
-    state._motion_trace = deque(maxlen=MOTION_TRACE_MAX_SAMPLES)
-    state._motion_trace_dropped = 0
-    state._motion_trace_previous = {}
-    state._motion_trace_retry_after = {node_id: 0.0 for node_id in AXES}
-    state._motion_trace_session_id = "test-session"
-    state._motion_trace_started_at = time.monotonic()
-    state._motion_trace_sequence = 0
-    state._motion_trace_metrics = {"encoder_samples": 0, "busy_skips": 0, "read_errors": 0}
+    state._speed_trace = state._build_speed_motion_trace()
     state._transport_lock = threading.Lock()
     state._can_transport_state = "not_required"
     state._can_last_success_at = 0.0
@@ -837,7 +824,8 @@ def test_speed_command_trace_correlates_requested_and_driver_speed() -> None:
     assert command["command_sent_monotonic"] == result["command_sent_monotonic"]
     assert command["request_monotonic"] <= command["command_sent_monotonic"]
     assert command["command_sent_monotonic"] <= command["response_monotonic"]
-    assert command["session_id"] == trace["session_id"] == "test-session"
+    assert command["session_id"] == trace["session_id"]
+    assert trace["session_id"]
     assert command["trace_sequence"] == trace["latest_sequence"] == 1
 
 
@@ -876,10 +864,10 @@ def test_motion_trace_encoder_speed_uses_real_sample_interval() -> None:
     bus = EncoderBus()
     state = speed_state_with_fake_bus(bus)
 
-    state._sample_motion_encoder(1, 6, True, 1.0)
+    state._speed_trace.sample_encoder(1, 6, True, 1.0)
     time.sleep(0.05)
     bus.value += 100
-    state._sample_motion_encoder(1, 6, True, 0.8)
+    state._speed_trace.sample_encoder(1, 6, True, 0.8)
     samples = state.motion_trace_snapshot(node_id=1)["samples"]
     measured = samples[-1]
 
@@ -904,10 +892,10 @@ def test_tilt_motion_trace_converts_encoder_rpm_to_platform_rate() -> None:
     bus = EncoderBus()
     state = speed_state_with_fake_bus(bus)
 
-    state._sample_motion_encoder(2, 6, True, 1.0)
+    state._speed_trace.sample_encoder(2, 6, True, 1.0)
     time.sleep(0.05)
     bus.value += 100
-    state._sample_motion_encoder(2, 6, True, 0.8)
+    state._speed_trace.sample_encoder(2, 6, True, 0.8)
     trace = state.motion_trace_snapshot(node_id=2)
     measured = trace["samples"][-1]
 
@@ -929,19 +917,19 @@ def test_motion_trace_backs_off_after_encoder_read_error() -> None:
 
     state = speed_state_with_fake_bus(OfflineEncoderBus())
     state._set_speed_lease(1, 12)
-    state._sample_motion_encoder(1, 12, True, 1.0)
+    state._speed_trace.sample_encoder(1, 12, True, 1.0)
 
     snapshot = state.motion_trace_snapshot(node_id=1)
     failed_sample = snapshot["samples"][-1]
     assert failed_sample["status"] == "read_error"
     assert snapshot["metrics"]["read_errors"] == 1
-    assert state._motion_trace_retry_after[1] >= (
+    assert state._speed_trace._retry_after[1] >= (
         time.monotonic() + MOTION_TRACE_READ_ERROR_BACKOFF_SECONDS - 0.05
     )
-    assert state._motion_trace_targets(time.monotonic()) == []
+    assert state._speed_trace.targets(time.monotonic()) == []
 
-    state._motion_trace_retry_after[1] = time.monotonic() - 0.01
-    assert [target[0] for target in state._motion_trace_targets(time.monotonic())] == [1]
+    state._speed_trace._retry_after[1] = time.monotonic() - 0.01
+    assert [target[0] for target in state._speed_trace.targets(time.monotonic())] == [1]
 
 
 def test_offline_idle_axis_uses_backoff_but_active_axis_stays_fully_observed() -> None:

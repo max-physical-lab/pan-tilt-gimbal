@@ -66,7 +66,7 @@ APPROVED_CAMERA_STREAM_ENGINE_SHA256 = "946dce7690303ee33bfc78eaed7bd7e051dcea27
 CONTROL_RUNTIME_DEPLOYER = "deploy/deploy-gimbal-control-runtime-release.sh"
 APPROVED_CONTROL_RUNTIME_DEPLOYER_SHA256 = "54f0ef9e665c717163405b1039d454c9af60901badb80cb45a4ab10f93c52e10"
 CONTROL_RUNTIME_ENGINE = "tools/gimbal_control_runtime_deploy.py"
-APPROVED_CONTROL_RUNTIME_ENGINE_SHA256 = "aeb0cc564b86581e9be0c81b909324505ec023372bc75d628688b0a0395c2247"
+APPROVED_CONTROL_RUNTIME_ENGINE_SHA256 = "b31484f02826612b2e2af5cf8190d615b773526ee962dd819c620fa33a72519f"
 FAILED_APPLY_OMITTED_CONTROL_ARTIFACT = "src/gimbalctl/phase1_study_tref_search.py"
 FAILED_APPLY_MANIFEST_SHA256 = "9bfdbbc51913968a3804b7fbf1c168144994c00229edfae5d979c523704f1d48"
 FAILED_APPLY_SOURCE_COMMIT = "6d29e955f03cc0c1d0e43d880aff0b43c9d90433"
@@ -145,6 +145,7 @@ CONTROL_RUNTIME_ARTIFACTS = (
     "tools/position_command_writer.py",
     "tools/motor_power_service.py",
     "tools/control_event_journal.py",
+    "tools/speed_motion_trace.py",
     "tools/gimbal_control_api.py",
     "tools/encoder_auto_return_capture_routes.py",
     "tools/phase1_candidate_routes.py",

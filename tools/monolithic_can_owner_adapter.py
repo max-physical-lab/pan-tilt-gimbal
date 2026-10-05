@@ -164,9 +164,7 @@ class MonolithicCanOwnerAdapter:
                 return False
             api._experiment_session_id = None
             api._experiment_motion_mode = None
-            with api._motion_sample_lock:
-                for axis in (1, 2):
-                    api._motion_sample_until[axis] = 0.0
+            api._clear_motion_sample_window()
             api._control_priority.clear()
             self._pinned_owner = None
             return True
@@ -190,9 +188,7 @@ class MonolithicCanOwnerAdapter:
                 return False
             api._experiment_session_id = None
             api._experiment_motion_mode = None
-            with api._motion_sample_lock:
-                for axis in (1, 2):
-                    api._motion_sample_until[axis] = 0.0
+            api._clear_motion_sample_window()
             api._clear_can_enabled_cache()
             api._control_priority.clear()
             self._pinned_owner = None

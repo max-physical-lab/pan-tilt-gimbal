@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import threading
+from types import SimpleNamespace
 import time
 
 import pytest
@@ -14,6 +15,15 @@ from tools import phase1_candidate_operation
 from tools.phase1_candidate_api_adapter import Phase1CandidateApiAdapter
 from tools.phase1_candidate_operation import Phase1CandidateOperation
 from tools.speed_lease_registry import SpeedLeaseRegistry
+
+
+def _noop_speed_trace() -> SimpleNamespace:
+    return SimpleNamespace(
+        extend_sample_window=lambda *args, **kwargs: None,
+        clear_sample_window=lambda *args, **kwargs: None,
+        wake=lambda: None,
+    )
+
 
 
 class _Motion:
@@ -100,10 +110,10 @@ def _control(state):
         state._clear_can_enabled_cache = lambda: state._can_enabled_cache.update({1: None, 2: None})
     if not hasattr(state, "speed_lease_registry"):
         state.speed_lease_registry = SpeedLeaseRegistry((1, 2), lease_seconds=1.5)
-    if not hasattr(state, "_motion_sample_lock"):
-        state._motion_sample_lock = threading.Lock()
-    if not hasattr(state, "_motion_sample_until"):
-        state._motion_sample_until = {1: 0.0, 2: 0.0}
+    if not hasattr(state, "_clear_motion_sample_window"):
+        state._clear_motion_sample_window = lambda: None
+    if not hasattr(state, "_speed_trace"):
+        state._speed_trace = _noop_speed_trace()
     if not hasattr(state, "_can_enabled_lock"):
         state._can_enabled_lock = threading.Lock()
     return _OperationTestAdapter(state)
