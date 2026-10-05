@@ -1,8 +1,8 @@
 # 軟體架構與檔案責任
 
-## 目前 Gate 摘要（Lyra readback：2026-10-05T01:31:54Z）
+## 目前 Gate 摘要（Lyra readback：2026-10-05T03:08:32Z）
 
-最新記錄的 runtime source 為 `f2d4345`，Lyra control API healthy/active、0 個 artifact 差異；閒置 readback 不是硬體功能驗收。Gate 1 planner caller migration 已完成；Gate 2 feedback/runtime boundary 與 Gate 3 API/service decomposition 仍部分完成；Gate 4 的 combined rate + `T_ref` production workflow 已接線，但實機 Phase 1 qualification 和 legacy runner retirement 未完成；Gate 5 architecture guard 仍不完整。TODO/06 末尾有逐 Gate 的範圍與證據。
+最新 readback 顯示 Lyra control runtime source/process `e8521ca`、panel `3fb1fb9`，兩者均 active/healthy、artifact 差異為 0。GPIO17 為 LOW、兩軸因供電關閉而 offline、experiment idle；這是閒置狀態而非硬體功能驗收。Gate 1 已完成；Gate 2–4 部分完成，Phase 1 實機 qualification、舊研究 runner 退役和後續 owner-bound stream 尚未完成。Gate 5 新增唯一 `CanBusSessionService` 建構位置 regression guard，但整體 responsibility/caller guard 仍不完整。TODO/06 末尾記錄各 gate 範圍。
 
 Auto-return refusal evidence v2 曾在 Lyra 真實 API preflight refusal 路徑中觸發並保存（source `071c607`、release `0b389289`；詳見 [TODO/01](01-encoder-feedback-and-auto-return.md)）。後續某次 release readback 沒再次觸發 refusal，只描述該次操作，不能抹除先前 exercise；同樣也不能把拒絕路徑驗證當成 Encoder capture/rate 或運動期共存驗證。
 

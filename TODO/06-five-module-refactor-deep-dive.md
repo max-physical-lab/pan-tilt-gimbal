@@ -640,7 +640,7 @@ This establishes only a software lease-registry milestone. No motor operation or
 
 ## 目前狀態整合（2026-10-05）
 
-本段以 main 已整合 source `f2d4345`、TODO progress ledger，以及 Lyra `2026-10-05T01:31:54Z` fresh status 為目前摘要；它取代上方 `c26fd35` gate matrix 作為現在狀態，但不改寫各段歷史 readback。Lyra control API 回報 healthy/active、release source 對應、0 個 runtime artifact 差異；panel healthy。GPIO17 為 LOW、experiment idle、沒有 CAN/motor command。這只是部署與閒置狀態讀回，沒有實際 Encoder capture 或 motor movement。
+本段以 main 已整合 source `6e76721`、TODO progress ledger，以及 Lyra `2026-10-05T03:08:32Z` fresh status 為目前摘要；它取代上方較舊的 gate matrix 作為目前 source/runtime 狀態，但不改寫各段歷史 readback。Lyra control runtime `e8521ca` 與 panel `3fb1fb9` 均 healthy/active、各自 artifact 差異為 0。GPIO17 為 LOW、兩軸 offline、experiment idle；沒有 Encoder capture 或 motor movement。這只是部署與閒置狀態讀回。
 
 | Gate | 目前判定 | 尚需完成 |
 |---|---|---|
@@ -649,7 +649,7 @@ This establishes only a software lease-registry milestone. No motor operation or
 | 2 — runtime/feedback boundary | **部分完成**：position/controller/feedback/trace/read-cycle 等切片及 source tests 已存在；PositionControlService 已抽離部分 operator orchestration。 | caller/tick/readback 窄契約、Phase 1 evidence reducer/session 整合，以及實際 0x31/Encoder freshness 與運動期 feedback 證據。 |
 | 3 — API/service ownership | **部分完成**：ControlEventJournal、MotorPowerService、CAN session lifecycle、EncoderCaptureCoordinator、PositionControlService、SpeedLeaseRegistry 已各自有 source/test/review/release/idle-readback 節點。 | 這些都是局部抽取，不能合稱 Gate 3 完成；剩餘 API/route/service 邊界、caller ownership、研究 evidence wiring 仍待整理。legacy monolith 仍是受支援的唯一 CAN owner/release target。 |
 | 4 — study workflow and legacy runner retirement | **部分完成**：rate-only 與 `rate_and_t_ref_search` workflow 共用 reservation、owner binding、session/archive 並已部署。Auto-return refusal evidence 路徑也曾在 Lyra 真實觸發並讀回，細節見 TODO/01。 | 操作者機械淨空確認及監督 torque-release canary 尚無新證據；Phase 1 polling/回授、更新率及 `T_ref` 實機 qualification 未完成。需先區分舊硬體 runner 的執行 callers 與 archive readers，再退役硬體執行路徑。拒絕路徑測試不等同 Encoder capture。 |
-| 5 — boundary/god-file guard | **未完成**：現有 guard 僅覆蓋部分 import 方向及已審核 CAN constructor sites。 | 增加穩定責任邊界與 ownership/caller regression guards，涵蓋 API decomposition；不得只加行數上限或僅以搬檔算完成。 |
+| 5 — boundary/god-file guard | **部分完成**：除既有 import/CAN constructor guard 外，測試現在要求 `CanBusSessionService` 只在 `ApiState.__init__` 建構一次（main `6e76721`）。 | 仍需為更多經 review 的 owner/caller seams 加行為導向 guard，覆蓋 API decomposition；不得只加行數上限或僅以搬檔算完成。 |
 
 下游依賴維持：Phase 2 可先推進不接硬體的 domain/contract 離線工作；production F5 sink 接線和串流實機驗收須等 Phase 1 硬體 qualification。Phase 3 adapters 等 Phase 2 共用 contract 與 sink 驗收後再接入。Phase 1 clearance/canary 尚未確認，因此不得從本次閒置 runtime status 推定可以開始運動。TODO/06、TODO/01、TODO/02、TODO/04、TODO/05 均仍未完整完成，沒有任何一份應移入 DONE。
 
@@ -658,3 +658,9 @@ This establishes only a software lease-registry milestone. No motor operation or
 `MotionSpeedLadderArchiveReader` now owns session-directory resolution, finalized manifest reads, and manifest-allowlisted artifact path validation. It has no CAN, motor, experiment lifecycle, or runner dependency. The legacy runtime delegates its existing archive methods to this reader, preserving the current manifest/artifact response contract while creating a tested seam for retiring the obsolete speed-cap execution path. The production release closure and runtime-status artifact inventory include the new module; their source pins were updated to exact reviewed bytes.
 
 The focused archive/runtime tests passed (71), release/runtime-status tests passed (122), the full suite passed (1,614), Ruff passed, and `git diff --check` passed. Independent review approved with no findings. Commit `e8521ca6f6139ef83f2b786ae4b7facffc2e5d80` was released through the supported monolithic control-runtime adapter as release `da8161a94845306f79935bc13a3cdbe65266e0f7a86bb0acab05509b62d10cdd`; apply and component verifier passed. Fresh Lyra status at `2026-10-05T02:48:21Z` reports source/process commit `e8521ca`, API healthy/active (PID `1215435`), 96/96 runtime artifacts matching, and panel healthy/active. API readback reports GPIO17 LOW, both axes offline with motor power off, experiment idle, and CAN `not_required`; release receipt confirms no CAN/motor commands and GPIO17 unchanged. No capture or movement was performed. **This does not disable or remove the old speed-ladder runner, entrypoints, or archive API, and does not constitute Gate 4 or TODO/06 completion.** Existing ignored `experiments/` data was not modified.
+
+## Gate 5 progress: CAN session construction ownership guard (`6e76721`, 2026-10-05)
+
+`tests/test_architecture_boundaries.py` now recognizes `CanBusSessionService` as a CAN-owner lifecycle constructor and asserts that its single production construction site remains `ApiState.__init__`. This complements the exact `CanOwnerRuntime` and `SlcanBus` constructor allowlists; it prevents the API from accidentally creating multiple bus-session services. It changes no runtime code and has no deployment target.
+
+The focused architecture suite passed (8 tests), Ruff on the changed test passed, and `git diff --check` passed. Commit `6e76721bd9a6fd0d8f76a25c52c1e83f616b961e` was rebased (no-op) onto current main and fast-forward integrated. The guard is deliberately specific and does not claim to trace indirect/dynamic factories or complete Gate 5. Gate 5, TODO/06 and the overall plan remain open.
