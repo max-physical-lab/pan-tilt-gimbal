@@ -234,24 +234,54 @@ class ControlOperations:
 
         if operation == "motor.speed":
             node_id = _required_int(payload, "node_id")
-            speed_rpm = _required_int(payload, "speed_rpm")
             client = payload.get("client")
             client_name = client[:128] if isinstance(client, str) else None
+            if "angular_velocity_rad_s" in payload:
+                if "speed_rpm" in payload:
+                    raise ValueError("send angular_velocity_rad_s or legacy speed_rpm, not both")
+                requested_rate = _required_number(payload, "angular_velocity_rad_s")
+                command = api.platform_rad_s_to_f6(node_id, requested_rate)
+                speed_rpm = command.motor_rpm
 
-            def command() -> dict[str, Any]:
-                return state.set_speed(node_id, speed_rpm, request_id=request_id, client=client_name)
+                def command_speed() -> dict[str, Any]:
+                    return state.set_platform_angular_velocity_rad_s(
+                        node_id,
+                        requested_rate,
+                        request_id=request_id,
+                        client=client_name,
+                        f6_command=command,
+                    )
+            else:
+                speed_rpm = _required_int(payload, "speed_rpm")
+
+                def command_speed() -> dict[str, Any]:
+                    return state.set_speed(
+                        node_id, speed_rpm, request_id=request_id, client=client_name
+                    )
 
             status, result = state.dispatch_motor_command(
-                "/api/motor/speed", node_id, command, speed_rpm=speed_rpm
+                "/api/motor/speed", node_id, command_speed, speed_rpm=speed_rpm
             )
             return status, result
         if operation == "motor.speed_heartbeat":
             node_id = _required_int(payload, "node_id")
-            speed_rpm = _required_int(payload, "speed_rpm")
             generation = _required_int(payload, "lease_generation")
+            if "angular_velocity_rad_s" in payload:
+                if "speed_rpm" in payload:
+                    raise ValueError("send angular_velocity_rad_s or legacy speed_rpm, not both")
+                requested_rate = _required_number(payload, "angular_velocity_rad_s")
+                command = api.platform_rad_s_to_f6(node_id, requested_rate)
+                speed_rpm = command.motor_rpm
 
-            def heartbeat() -> dict[str, Any]:
-                return state.renew_speed_lease(node_id, speed_rpm, generation)
+                def heartbeat() -> dict[str, Any]:
+                    return state.renew_platform_speed_lease_rad_s(
+                        node_id, requested_rate, generation, f6_command=command
+                    )
+            else:
+                speed_rpm = _required_int(payload, "speed_rpm")
+
+                def heartbeat() -> dict[str, Any]:
+                    return state.renew_speed_lease(node_id, speed_rpm, generation)
 
             status, result = state.dispatch_motor_command(
                 "/api/motor/speed/heartbeat", node_id, heartbeat

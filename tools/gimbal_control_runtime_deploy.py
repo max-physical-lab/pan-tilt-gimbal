@@ -29,6 +29,7 @@ ADAPTER_VERSION = "4"
 ARTIFACT_PATHS = (
     "src/gimbalctl/__init__.py",
     "src/gimbalctl/axis_calibration.py",
+    "src/gimbalctl/speed_units.py",
     "src/gimbalctl/can_owner_runtime.py",
     "src/gimbalctl/can_rx_dispatcher.py",
     "src/gimbalctl/can_tx_scheduler.py",

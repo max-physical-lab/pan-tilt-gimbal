@@ -69,6 +69,14 @@ class FakeState:
         self.calls.append(("heartbeat", node_id, speed_rpm, generation))
         return {"status": "renewed"}
 
+    def set_platform_angular_velocity_rad_s(self, node_id, rate, *, request_id=None, client=None, f6_command=None):
+        self.calls.append(("speed_rate", node_id, rate, request_id, client, f6_command.motor_rpm))
+        return {"status": "ok", "requested_angular_velocity_rad_s": rate}
+
+    def renew_platform_speed_lease_rad_s(self, node_id, rate, generation, *, f6_command=None):
+        self.calls.append(("heartbeat_rate", node_id, rate, generation, f6_command.motor_rpm))
+        return {"status": "renewed"}
+
     def stop(self, node_id):
         self.calls.append(("stop", node_id))
         return {"status": "stopped"}
@@ -162,6 +170,42 @@ def test_speed_heartbeat_obeys_experiment_owner_arbitration() -> None:
     assert state.calls == [
         ("dispatch", "/api/motor/speed/heartbeat", 1, None),
         ("heartbeat", 1, 100, 3),
+    ]
+
+
+def test_canonical_speed_rpc_keeps_platform_rad_s_through_dispatch() -> None:
+    state = FakeState()
+    operations = core.ControlOperations(state, {})
+    rate = 10 * 2 * 3.141592653589793 / 360
+
+    response = operations(
+        "motor.speed",
+        {"node_id": 1, "angular_velocity_rad_s": rate, "client": "panel"},
+        "speed-rate-001",
+    )
+
+    assert response.http_status == HTTPStatus.OK
+    assert state.calls == [
+        ("dispatch", "/api/motor/speed", 1, 10),
+        ("speed_rate", 1, rate, "speed-rate-001", "panel", 10),
+    ]
+
+
+def test_canonical_speed_heartbeat_matches_exact_platform_rad_s() -> None:
+    state = FakeState()
+    operations = core.ControlOperations(state, {})
+    rate = -10 * 2 * 3.141592653589793 / 360
+
+    response = operations(
+        "motor.speed_heartbeat",
+        {"node_id": 1, "angular_velocity_rad_s": rate, "lease_generation": 2},
+        "speed-rate-heartbeat-1",
+    )
+
+    assert response.http_status == HTTPStatus.OK
+    assert state.calls == [
+        ("dispatch", "/api/motor/speed/heartbeat", 1, None),
+        ("heartbeat_rate", 1, rate, 2, -10),
     ]
 
 

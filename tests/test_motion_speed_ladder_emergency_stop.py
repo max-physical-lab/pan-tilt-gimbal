@@ -22,6 +22,7 @@ def test_set_speed_forwards_emergency_acceleration_to_core() -> None:
         node_id: int,
         speed_rpm: int,
         *,
+        requested_angular_velocity_rad_s: float,
         request_id: str | None = None,
         client: str | None = None,
         acceleration: int,
@@ -35,7 +36,9 @@ def test_set_speed_forwards_emergency_acceleration_to_core() -> None:
 
     result = state.set_speed(2, 0, acceleration=0)
 
-    assert result == {"status": "ok"}
+    assert result["status"] == "ok"
+    assert result["requested_angular_velocity_rad_s"] == 0.0
+    assert result["f6_speed_field_rpm"] == 0
     assert forwarded == [(2, 0, 0)]
 
 

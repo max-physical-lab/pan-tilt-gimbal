@@ -294,10 +294,10 @@
       </div>
       <div class="axis-control speed-control">
         <h3>角速度控制</h3>
-        <label><span data-field="target-label">平台目標角速度</span> <strong class="value" data-field="target">0°/s</strong></label>
+        <label><span data-field="target-label">平台目標角速度</span> <strong class="value" data-field="target">0 rad/s</strong></label>
         <input data-speed data-hold-to-run type="range" min="-1000" max="1000" step="1" value="0" aria-label="水平目標速度" aria-describedby="rate-hint-1" disabled>
         <div class="range-labels"><span>反轉</span><span>停止</span><span>正轉</span></div>
-        <p class="hint rate-hint" id="rate-hint-1">按住並拖動；放開、滑鼠離開或切到背景時會送出停止命令。</p>
+        <p class="hint rate-hint" id="rate-hint-1">單位為平台 rad/s；F6 最後仍以整數馬達 RPM 執行。按住並拖動；放開、滑鼠離開或切到背景時會送出停止命令。</p>
       </div>
       <button class="stop" data-stop disabled>停止</button>
       <p class="stop-interlock" data-stop-interlock role="status" aria-live="polite" hidden></p>
@@ -337,10 +337,10 @@
       </div>
       <div class="axis-control speed-control">
         <h3>角速度控制</h3>
-        <label><span data-field="target-label">平台目標角速度</span> <strong class="value" data-field="target">0°/s</strong></label>
+        <label><span data-field="target-label">平台目標角速度</span> <strong class="value" data-field="target">0 rad/s</strong></label>
         <input data-speed data-hold-to-run type="range" min="-1000" max="1000" step="1" value="0" aria-label="垂直目標速度" aria-describedby="rate-hint-2" disabled>
         <div class="range-labels"><span>反轉</span><span>停止</span><span>正轉</span></div>
-        <p class="hint rate-hint" id="rate-hint-2">按住並拖動；放開、滑鼠離開或切到背景時會送出停止命令。</p>
+        <p class="hint rate-hint" id="rate-hint-2">單位為平台 rad/s；F6 最後仍以整數馬達 RPM 執行。按住並拖動；放開、滑鼠離開或切到背景時會送出停止命令。</p>
       </div>
       <button class="stop" data-stop disabled>停止</button>
       <p class="stop-interlock" data-stop-interlock role="status" aria-live="polite" hidden></p>
@@ -829,16 +829,20 @@
         && Date.now() - localState.lastCommandAt <= 5000
         && (localState.commandSequence == null || motionHealth.command_sequence == null
           || Number(motionHealth.command_sequence) <= Number(localState.commandSequence)));
-      const requestedRpm = localCommandRecent
+      const requestedRate = localCommandRecent
         ? finiteNumber(localState.desired)
-        : commandActive ? finiteNumber(motionHealth.last_requested_speed_rpm) : 0;
+        : commandActive
+          ? finiteNumber(motionHealth.last_requested_angular_velocity_rad_s)
+            ?? (finiteNumber(motionHealth.last_requested_speed_rpm) ?? 0)
+              * 2 * Math.PI / (60 * speedRatio(axis))
+          : 0;
       const observation = observeEncoderMotion(
         axis,
         motorPowerOn,
         statusAgeSeconds,
         commandActive && finiteNumber(motionHealth.last_requested_speed_rpm) !== 0,
       );
-      const command = requestedRpm == null ? '—' : `${requestedRpm} RPM`;
+      const command = requestedRate == null ? '—' : `${fmt(requestedRate, 3)} rad/s`;
       const driverSpeed = axis.online && finiteNumber(axis.speed_rpm) != null
         ? `${axis.speed_rpm} RPM` : '無讀值';
       field.textContent = `最近命令 ${command}／CAN ${commandTransmissionLabel(motionHealth, commandActive, localState, localCommandRecent)}／驅動器 ${driverSpeed}／Encoder ${encoderMotionLabel(observation)}`;
@@ -1669,26 +1673,36 @@
     const MAX_SPEED_RPM = 1500;
     const SPEED_SLIDER_MAX = 1000;
     const SPEED_CURVE = 4;
-    function sliderToRpm(rawValue) {
+    function speedRatio(axisOrId) {
+      const axis = typeof axisOrId === 'number' ? latestAxisStatus.get(axisOrId) : axisOrId;
+      const configured = finiteNumber(axis?.gear_reduction_ratio_motor_rev_per_platform_rev);
+      return configured ?? ((axis?.node_id ?? axisOrId) === 2 ? 4 : 6);
+    }
+    function maxPlatformRateRadS(axisOrId) {
+      return MAX_SPEED_RPM * 2 * Math.PI / (60 * speedRatio(axisOrId));
+    }
+    function sliderToRadS(rawValue, axisOrId) {
       const normalized = Math.max(-1, Math.min(1, Number(rawValue) / SPEED_SLIDER_MAX));
       const magnitude = Math.abs(normalized);
       if (magnitude < 0.0005) return 0;
       const curved = Math.expm1(SPEED_CURVE * magnitude) / Math.expm1(SPEED_CURVE);
-      return Math.sign(normalized) * Math.max(1, Math.round(curved * MAX_SPEED_RPM));
+      const minRate = 2 * Math.PI / (60 * speedRatio(axisOrId));
+      const maxRate = maxPlatformRateRadS(axisOrId);
+      return Math.sign(normalized) * (minRate + (maxRate - minRate) * curved);
     }
-    function rpmToSlider(rpm) {
-      const value = Math.max(-MAX_SPEED_RPM, Math.min(MAX_SPEED_RPM, Number(rpm) || 0));
-      const magnitude = Math.abs(value) / MAX_SPEED_RPM;
-      if (magnitude < 0.0005) return 0;
-      const normalized = Math.log1p(magnitude * Math.expm1(SPEED_CURVE)) / SPEED_CURVE;
-      return Math.round(Math.sign(value) * normalized * SPEED_SLIDER_MAX);
+    function radSToSlider(rate, axisOrId) {
+      const minRate = 2 * Math.PI / (60 * speedRatio(axisOrId));
+      const maxRate = maxPlatformRateRadS(axisOrId);
+      const value = Math.max(-maxRate, Math.min(maxRate, Number(rate) || 0));
+      if (value === 0) return 0;
+      const magnitude = (Math.abs(value) - minRate) / (maxRate - minRate);
+      const curved = Math.max(0, Math.min(1, magnitude));
+      const normalized = Math.log1p(curved * Math.expm1(SPEED_CURVE)) / SPEED_CURVE;
+      return Math.sign(value) * Math.max(1, Math.round(normalized * SPEED_SLIDER_MAX));
     }
     function commandSpeedLabel(command, axisOrId) {
-      const axis = typeof axisOrId === 'number' ? latestAxisStatus.get(axisOrId) : axisOrId;
-      const rpm = finiteNumber(command) ?? 0;
-      const degrees = motorRpmToPlatformDegreesPerSecond(axis, rpm);
-      if (degrees == null) return `${rpm > 0 ? '+' : ''}${fmt(rpm, 0)} RPM`;
-      return `${degrees > 0 ? '+' : ''}${fmt(degrees, 0)}°/s`;
+      const rate = finiteNumber(command) ?? 0;
+      return `${rate > 0 ? '+' : ''}${fmt(rate, 3)} rad/s`;
     }
     function formatUptime(seconds) {
       if (seconds == null) return '—';
@@ -1974,11 +1988,15 @@
         && Date.now() - localState.lastCommandAt <= 5000
         && (localState.commandSequence == null || motionHealth.command_sequence == null
           || Number(motionHealth.command_sequence) <= Number(localState.commandSequence)));
-      const commandRpm = localCommandRecent
+      const commandRate = localCommandRecent
         ? finiteNumber(localState.desired) ?? 0
-        : lease.active === true ? finiteNumber(motionHealth.last_requested_speed_rpm) ?? 0 : 0;
-      if (document.activeElement !== speed) speed.value = rpmToSlider(commandRpm);
-      card.querySelector('[data-field="target"]').textContent = commandSpeedLabel(commandRpm, axis);
+        : lease.active === true
+          ? finiteNumber(motionHealth.last_requested_angular_velocity_rad_s)
+            ?? (finiteNumber(motionHealth.last_requested_speed_rpm) ?? 0)
+              * 2 * Math.PI / (60 * speedRatio(axis))
+          : 0;
+      if (document.activeElement !== speed) speed.value = radSToSlider(commandRate, axis);
+      card.querySelector('[data-field="target"]').textContent = commandSpeedLabel(commandRate, axis);
       speed.disabled = positionMode || actionBusy || !statusFresh || !motorPowerOn
         || !axis.can_enabled || axisStopRequests.isBlocked(id);
       const holdButton = card.querySelector('[data-enable]');
@@ -2834,7 +2852,7 @@
         const request = call(heartbeat ? '/api/motor/speed/heartbeat' : '/api/motor/speed', {
           method: 'POST', body: JSON.stringify({
             node_id: id,
-            speed_rpm: value,
+            angular_velocity_rad_s: value,
             ...(heartbeat ? {lease_generation: state.leaseGeneration} : {})
           })
         }, 2500);
@@ -2919,24 +2937,24 @@
         renderStopInterlock(id);
         return false;
       }
-      const rpm = sliderToRpm(value);
-      card.querySelector('[data-field="target"]').textContent = commandSpeedLabel(rpm, id);
+      const rate = sliderToRadS(value, id);
+      card.querySelector('[data-field="target"]').textContent = commandSpeedLabel(rate, id);
       const state = speedState.get(id) || {
         desired: null, timer: null, inFlight: false, heartbeatTimer: null,
         leaseGeneration: null, leaseSpeed: null, lastCommandStartedAt: null,
         inFlightRequest: null, inFlightValue: null, suppressNextSpeedFlush: false,
       };
       speedState.set(id, state);
-      state.desired = rpm;
+      state.desired = rate;
       state.lastCommandAt = Date.now();
       state.commandRevision = (state.commandRevision || 0) + 1;
-      if (Number(rpm) !== 0) emergencyStopKeys.delete(id);
+      if (Number(rate) !== 0) emergencyStopKeys.delete(id);
       state.lastCommandStatus = 'sending';
       if (state.desired === 0) {
         state.leaseGeneration = null;
         stopSpeedHeartbeat(id);
       }
-      scheduleSpeedFlush(id, rpm === 0);
+      scheduleSpeedFlush(id, rate === 0);
       if (state.desired !== 0) startSpeedHeartbeat(id);
       return true;
     }

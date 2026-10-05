@@ -82,6 +82,11 @@ from gimbalctl.axis_calibration import (  # noqa: E402
     motor_rpm_to_platform_degrees_per_second,
     platform_scale_payload,
 )
+from gimbalctl.speed_units import (  # noqa: E402
+    F6SpeedCommand,
+    motor_rpm_to_platform_rad_s,
+    platform_rad_s_to_f6,
+)
 from gimbalctl.gpio import GpioError, GpioState, PinctrlLine  # noqa: E402
 from gimbalctl.gimbal_sweep_runtime import (  # noqa: E402
     EXPERIMENT_SPEED_LEASE_SECONDS,
@@ -130,6 +135,7 @@ def _is_control_mutation_path(path: str) -> bool:
 CONTROL_RUNTIME_ARTIFACT_PATHS = (
     ROOT / "src" / "gimbalctl" / "__init__.py",
     ROOT / "src" / "gimbalctl" / "axis_calibration.py",
+    ROOT / "src" / "gimbalctl" / "speed_units.py",
     ROOT / "src" / "gimbalctl" / "can_owner_runtime.py",
     ROOT / "src" / "gimbalctl" / "can_rx_dispatcher.py",
     ROOT / "src" / "gimbalctl" / "can_tx_scheduler.py",
@@ -362,6 +368,7 @@ class MotionHealth:
     last_command_at: float = 0.0
     last_command_sent_at: float = 0.0
     last_requested_speed_rpm: int = 0
+    last_requested_angular_velocity_rad_s: float = 0.0
     last_verified_speed_rpm: int | None = None
     last_verified_at: float = 0.0
     verification_failure_streak: int = 0
@@ -1998,6 +2005,7 @@ class ApiState:
             1,
             int(speed_rpm or 0),
             now=now,
+            angular_velocity_rad_s=motor_rpm_to_platform_rad_s(1, int(speed_rpm or 0)),
             lease_seconds=EXPERIMENT_SPEED_LEASE_SECONDS,
         )
         with self._motion_sample_lock:
@@ -3039,9 +3047,24 @@ class ApiState:
     def _speed_is_current(self, node_id: int, generation: int) -> bool:
         return self.speed_lease_registry.is_current(node_id, generation)
 
-    def _set_speed_lease(self, node_id: int, speed_rpm: int) -> None:
+    def _set_speed_lease(
+        self,
+        node_id: int,
+        speed_rpm: int,
+        *,
+        angular_velocity_rad_s: float | None = None,
+    ) -> None:
         now = time.monotonic()
-        self.speed_lease_registry.set_command(node_id, speed_rpm, now=now)
+        self.speed_lease_registry.set_command(
+            node_id,
+            speed_rpm,
+            now=now,
+            angular_velocity_rad_s=(
+                motor_rpm_to_platform_rad_s(node_id, speed_rpm)
+                if angular_velocity_rad_s is None
+                else angular_velocity_rad_s
+            ),
+        )
         with self._motion_sample_lock:
             if speed_rpm:
                 self._motion_sample_until[node_id] = (
@@ -3085,6 +3108,9 @@ class ApiState:
                 str(node_id): {
                     "command_sequence": health.command_sequence,
                     "last_requested_speed_rpm": health.last_requested_speed_rpm,
+                    "last_requested_angular_velocity_rad_s": (
+                        health.last_requested_angular_velocity_rad_s
+                    ),
                     "last_verified_speed_rpm": health.last_verified_speed_rpm,
                     "verification_state": health.verification_state,
                     "verification_failure_streak": health.verification_failure_streak,
@@ -3422,6 +3448,7 @@ class ApiState:
         node_id: int,
         speed_rpm: int,
         *,
+        requested_angular_velocity_rad_s: float | None = None,
         request_id: str | None = None,
         client: str | None = None,
     ) -> tuple[int, float]:
@@ -3431,6 +3458,9 @@ class ApiState:
             health.command_sequence += 1
             health.last_command_at = started_at
             health.last_requested_speed_rpm = speed_rpm
+            health.last_requested_angular_velocity_rad_s = (
+                requested_angular_velocity_rad_s
+            )
             health.verification_state = "sending"
             health.last_error = None
             health.last_request_id = request_id
@@ -4510,12 +4540,50 @@ class ApiState:
         client: str | None = None,
         acceleration: int = SPEED_ACCELERATION,
     ) -> dict[str, Any]:
+        """Compatibility entry point for callers that still provide motor RPM."""
+        if isinstance(speed_rpm, bool) or not isinstance(speed_rpm, int):
+            raise ValueError("legacy speed_rpm must be an integer")
+        rate = motor_rpm_to_platform_rad_s(node_id, speed_rpm)
+        return self.set_platform_angular_velocity_rad_s(
+            node_id,
+            rate,
+            request_id=request_id,
+            client=client,
+            acceleration=acceleration,
+        )
+
+    def set_platform_angular_velocity_rad_s(
+        self,
+        node_id: int,
+        angular_velocity_rad_s: float,
+        *,
+        request_id: str | None = None,
+        client: str | None = None,
+        acceleration: int = SPEED_ACCELERATION,
+        f6_command: F6SpeedCommand | None = None,
+    ) -> dict[str, Any]:
+        """Set an F6 speed using the public platform-side rad/s unit."""
+        command = f6_command or platform_rad_s_to_f6(node_id, angular_velocity_rad_s)
+        if (
+            command.node_id != node_id
+            or command.requested_platform_rad_s != angular_velocity_rad_s
+        ):
+            raise ValueError("precomputed F6 command does not match angular_velocity_rad_s")
+        if abs(command.motor_rpm) > MAX_SPEED_RPM:
+            max_rate = motor_rpm_to_platform_rad_s(
+                node_id, MAX_SPEED_RPM if command.motor_rpm > 0 else -MAX_SPEED_RPM
+            )
+            raise ValueError(
+                "angular_velocity_rad_s exceeds the configured command limit "
+                f"of {max_rate:.6g} rad/s for axis {node_id}"
+            )
         started_at = time.monotonic()
         try:
             with self._control_command():
                 result = self._set_speed(
                     node_id,
-                    speed_rpm,
+                    command.motor_rpm,
+                    requested_angular_velocity_rad_s=command.requested_platform_rad_s,
                     request_id=request_id,
                     client=client,
                     acceleration=acceleration,
@@ -4523,7 +4591,7 @@ class ApiState:
         except (GimbalCanError, GpioError, OSError, ValueError) as exc:
             self._record_speed_command_trace(
                 node_id,
-                speed_rpm,
+                command.motor_rpm,
                 {"status": "error"},
                 request_id=request_id,
                 client=client,
@@ -4533,11 +4601,29 @@ class ApiState:
             raise
         self._record_speed_command_trace(
             node_id,
-            speed_rpm,
+            command.motor_rpm,
             result,
             request_id=request_id,
             client=client,
             started_at=started_at,
+        )
+        result.update(
+            {
+                "requested_angular_velocity_rad_s": command.requested_platform_rad_s,
+                "f6_speed_field_rpm": command.speed_field_rpm,
+                "f6_motor_speed_rpm": command.motor_rpm,
+                "effective_commanded_platform_angular_velocity_rad_s": (
+                    command.effective_platform_rad_s
+                ),
+                "driver_readback_speed_rpm": result.get("speed_readback_rpm"),
+                "readback_platform_angular_velocity_rad_s": (
+                    None
+                    if result.get("speed_readback_rpm") is None
+                    else motor_rpm_to_platform_rad_s(
+                        node_id, result["speed_readback_rpm"]
+                    )
+                ),
+            }
         )
         return result
 
@@ -4546,11 +4632,16 @@ class ApiState:
         node_id: int,
         speed_rpm: int,
         *,
+        requested_angular_velocity_rad_s: float | None = None,
         request_id: str | None = None,
         client: str | None = None,
         acceleration: int = SPEED_ACCELERATION,
     ) -> dict[str, Any]:
         _validate_axis(node_id)
+        if requested_angular_velocity_rad_s is None:
+            requested_angular_velocity_rad_s = motor_rpm_to_platform_rad_s(
+                node_id, speed_rpm
+            )
         motion_runtime = getattr(self, "motion_runtime", None)
         if motion_runtime is not None and motion_runtime.has_reference(node_id):
             raise ValueError("release planned-position mode before issuing a speed command")
@@ -4606,6 +4697,7 @@ class ApiState:
         command_sequence, started_at = self._begin_speed_command(
             node_id,
             speed_rpm,
+            requested_angular_velocity_rad_s=requested_angular_velocity_rad_s,
             request_id=request_id,
             client=client,
         )
@@ -4647,7 +4739,11 @@ class ApiState:
                     # A successful local write is enough to renew the browser
                     # lease.  Readback is evidence, not a prerequisite for
                     # keeping a command stream alive during one lost frame.
-                    self._set_speed_lease(node_id, speed_rpm)
+                    self._set_speed_lease(
+                        node_id,
+                        speed_rpm,
+                        angular_velocity_rad_s=requested_angular_velocity_rad_s,
+                    )
                     readback_started_at = time.monotonic()
                     try:
                         speed_readback, verification_attempts = self._read_speed_with_retries(
@@ -4792,6 +4888,7 @@ class ApiState:
             "requested_speed_rpm": speed_rpm,
             "command_sequence": command_sequence,
             "requested_angular_velocity_degrees_per_second": speed_rpm * 6.0,
+            "requested_angular_velocity_rad_s": requested_angular_velocity_rad_s,
             "requested_platform_angular_velocity_degrees_per_second": (
                 motor_rpm_to_platform_degrees_per_second(node_id, speed_rpm)
             ),
@@ -4812,16 +4909,29 @@ class ApiState:
         speed_rpm: int,
         lease_generation: int,
     ) -> dict[str, Any]:
-        """Renew a live browser lease without sending another CAN command.
+        """Compatibility heartbeat for a legacy motor-RPM caller."""
+        rate = motor_rpm_to_platform_rad_s(node_id, speed_rpm)
+        return self.renew_platform_speed_lease_rad_s(node_id, rate, lease_generation)
 
-        A lease heartbeat is accepted only for the exact latest, still-active
-        speed command.  It never resurrects an expired command or lets a stale
-        browser renew a newer target.
-        """
-
+    def renew_platform_speed_lease_rad_s(
+        self,
+        node_id: int,
+        angular_velocity_rad_s: float,
+        lease_generation: int,
+        *,
+        f6_command: F6SpeedCommand | None = None,
+    ) -> dict[str, Any]:
+        """Renew a lease only for the exact requested rate and generation."""
         _validate_axis(node_id)
-        if not 0 < abs(speed_rpm) <= MAX_SPEED_RPM:
-            raise ValueError("lease heartbeat requires a nonzero in-range speed")
+        command = f6_command or platform_rad_s_to_f6(node_id, angular_velocity_rad_s)
+        if (
+            command.node_id != node_id
+            or command.requested_platform_rad_s != angular_velocity_rad_s
+        ):
+            raise ValueError("precomputed F6 command does not match angular_velocity_rad_s")
+        speed_rpm = command.motor_rpm
+        if speed_rpm == 0 or abs(speed_rpm) > MAX_SPEED_RPM:
+            raise ValueError("heartbeat requires a nonzero in-range F6 speed field")
         if lease_generation < 1:
             raise ValueError("lease_generation must be positive")
         if not self.motor_power.read().logical_on:
@@ -4834,7 +4944,11 @@ class ApiState:
 
         now = time.monotonic()
         lease_result, remaining = self.speed_lease_registry.renew(
-            node_id, speed_rpm, lease_generation, now=now
+            node_id,
+            angular_velocity_rad_s,
+            speed_rpm,
+            lease_generation,
+            now=now,
         )
         if lease_result == "stale_generation":
             return {
@@ -4863,7 +4977,11 @@ class ApiState:
         return {
             "status": "renewed",
             "node_id": node_id,
-            "speed_rpm": speed_rpm,
+            "requested_angular_velocity_rad_s": angular_velocity_rad_s,
+            "f6_speed_field_rpm": abs(speed_rpm),
+            "effective_commanded_platform_angular_velocity_rad_s": (
+                command.effective_platform_rad_s
+            ),
             "lease_generation": lease_generation,
             "remaining_seconds": round(remaining, 3),
             "can_command_sent": False,
@@ -5843,22 +5961,43 @@ class Handler(BaseHTTPRequestHandler):
                 "/api/motor/enable",
             }:
                 node_id = int(payload.get("node_id"))
-                speed_rpm = int(payload.get("speed_rpm")) if path == "/api/motor/speed" else None
+                canonical_rate = None
+                speed_rpm = None
+                if path in {"/api/motor/speed", "/api/motor/speed/heartbeat"}:
+                    if "angular_velocity_rad_s" in payload:
+                        if "speed_rpm" in payload:
+                            raise ValueError(
+                                "send angular_velocity_rad_s or legacy speed_rpm, not both"
+                        )
+                        canonical_rate = payload["angular_velocity_rad_s"]
+                        f6_command = platform_rad_s_to_f6(node_id, canonical_rate)
+                        speed_rpm = f6_command.motor_rpm
+                    else:
+                        speed_rpm = int(payload.get("speed_rpm"))
+                        canonical_rate = motor_rpm_to_platform_rad_s(node_id, speed_rpm)
+                        f6_command = platform_rad_s_to_f6(node_id, canonical_rate)
+                        speed_rpm = f6_command.motor_rpm
 
                 def command() -> dict[str, Any]:
                     if path == "/api/motor/speed":
-                        return self.state.set_speed(
-                            node_id,
-                            int(payload.get("speed_rpm")),
-                            request_id=self._active_request_id,
-                            client=client,
-                        )
+                        if canonical_rate is not None:
+                            return self.state.set_platform_angular_velocity_rad_s(
+                                node_id,
+                                canonical_rate,
+                                request_id=self._active_request_id,
+                                client=client,
+                                f6_command=f6_command,
+                            )
+                        raise ValueError("speed request was not normalized")
                     if path == "/api/motor/speed/heartbeat":
-                        return self.state.renew_speed_lease(
-                            node_id,
-                            int(payload.get("speed_rpm")),
-                            int(payload.get("lease_generation")),
-                        )
+                        if canonical_rate is not None:
+                            return self.state.renew_platform_speed_lease_rad_s(
+                                node_id,
+                                canonical_rate,
+                                int(payload.get("lease_generation")),
+                                f6_command=f6_command,
+                            )
+                        raise ValueError("heartbeat request was not normalized")
                     if path == "/api/motor/stop":
                         return self.state.stop(node_id)
                     if path == "/api/motor/zero":

@@ -150,7 +150,7 @@ def test_manual_power_off_preserves_phase1_handshake_and_gate_order() -> None:
     generations = {}
     for axis in (1, 2):
         generations[axis] = registry.claim(axis)
-        registry.set_command(axis, 10, now=10.0)
+        registry.set_command(axis, 10, now=10.0, angular_velocity_rad_s=0.1)
 
     result = service.set_power(False, manual_confirmation=True)
 

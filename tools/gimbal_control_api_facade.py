@@ -195,19 +195,36 @@ class GimbalFacade:
                 return self._call(operation, control_payload, request_id)
 
             if path == "/api/motor/speed":
-                control_payload = {
-                    "node_id": int(payload.get("node_id")),
-                    "speed_rpm": int(payload.get("speed_rpm")),
-                    "client": client,
-                }
+                control_payload = {"node_id": int(payload.get("node_id")), "client": client}
+                if "angular_velocity_rad_s" in payload:
+                    if "speed_rpm" in payload:
+                        raise ValueError("send angular_velocity_rad_s or legacy speed_rpm, not both")
+                    control_payload["angular_velocity_rad_s"] = payload["angular_velocity_rad_s"]
+                else:
+                    legacy_rpm = int(payload.get("speed_rpm"))
+                    control_payload["angular_velocity_rad_s"] = (
+                        api.motor_rpm_to_platform_rad_s(
+                            control_payload["node_id"], legacy_rpm
+                        )
+                    )
                 operation = "motor.speed"
             elif path == "/api/motor/speed/heartbeat":
                 control_payload = {
                     "node_id": int(payload.get("node_id")),
-                    "speed_rpm": int(payload.get("speed_rpm")),
                     "lease_generation": int(payload.get("lease_generation")),
                     "client": client,
                 }
+                if "angular_velocity_rad_s" in payload:
+                    if "speed_rpm" in payload:
+                        raise ValueError("send angular_velocity_rad_s or legacy speed_rpm, not both")
+                    control_payload["angular_velocity_rad_s"] = payload["angular_velocity_rad_s"]
+                else:
+                    legacy_rpm = int(payload.get("speed_rpm"))
+                    control_payload["angular_velocity_rad_s"] = (
+                        api.motor_rpm_to_platform_rad_s(
+                            control_payload["node_id"], legacy_rpm
+                        )
+                    )
                 operation = "motor.speed_heartbeat"
             elif path == "/api/motor/stop":
                 control_payload = {"node_id": int(payload.get("node_id"))}

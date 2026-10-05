@@ -49,11 +49,13 @@ fresh host readback documented in [the release guide](gimbal-release.md).
 
 ## Speed-lease state ownership
 
-`SpeedLeaseRegistry` owns each axis's speed-command generation, target RPM,
-lease expiry, heartbeat time, and last-command time. It is a thread-safe state
-owner only: it never sends F6/CAN commands and does not decide API admission,
-fault handling, or stop policy. `ApiState` remains the composition root and
-keeps command dispatch and hardware transactions. Position and motor-power
+`SpeedLeaseRegistry` owns each axis's speed-command generation, requested
+platform angular velocity in rad/s, quantized F6 motor-RPM field, lease expiry,
+heartbeat time, and last-command time. A heartbeat must match generation,
+requested rate, and F6 field exactly. It is a thread-safe state owner only: it
+never sends F6/CAN commands and does not decide API admission, fault handling,
+or stop policy. `ApiState` remains the composition root and keeps command
+dispatch and hardware transactions. Position and motor-power
 services receive the registry explicitly when their lifecycle transitions
 must invalidate a speed generation and clear its lease. The motion-trace sample
 tail and CAN-enable observation cache remain separate API-owned state.

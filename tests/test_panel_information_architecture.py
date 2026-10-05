@@ -178,7 +178,7 @@ def test_speed_slider_uses_latest_value_throttle_instead_of_trailing_debounce() 
     assert "const SPEED_COMMAND_MIN_INTERVAL_MS = 50;" in html
     assert "function scheduleSpeedFlush(id, urgent = false)" in html
     assert "performance.now() - state.lastCommandStartedAt" in html
-    assert "scheduleSpeedFlush(id, rpm === 0);" in html
+    assert "scheduleSpeedFlush(id, rate === 0);" in html
     assert "setTimeout(() => flushSpeed(id), 55)" not in html
 
     # Keep lease renewal tied to the last accepted target, not a slider value
@@ -210,8 +210,8 @@ def test_speed_command_readback_and_encoder_motion_are_distinct_evidence() -> No
     assert "verified: '已確認'" not in html
     assert "command_without_motion" in html
     assert "位置穩定 ≥" in html
-    assert "lease.active === true ? finiteNumber(motionHealth.last_requested_speed_rpm)" in html
-    assert "commandSpeedLabel(commandRpm, axis)" in html
+    assert "motionHealth.last_requested_angular_velocity_rad_s" in html
+    assert "commandSpeedLabel(commandRate, axis)" in html
     assert "state.lastCommandStatus = 'unknown'" in html
     assert "ENCODER_MOTION_STALE_SECONDS = 2.5" in html
     assert "ENCODER_SETTLED_WINDOW_MS = 2400" in html

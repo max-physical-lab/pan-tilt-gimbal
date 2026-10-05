@@ -182,10 +182,33 @@ def test_motor_speed_route_passes_exact_request_identity_once() -> None:
     assert client.calls == [
         (
             "motor.speed",
-            {"node_id": 1, "speed_rpm": 125, "client": "100.64.0.8"},
+            {
+                "node_id": 1,
+                "client": "100.64.0.8",
+                "angular_velocity_rad_s": pytest.approx(125 * 2 * 3.141592653589793 / 360),
+            },
             "speed-req-abc",
         )
     ]
+
+
+def test_motor_speed_route_passes_canonical_platform_rate_unchanged() -> None:
+    client = FakeRpcClient({"http_status": 200, "body": {"status": "ok"}, "runtime": {}})
+    facade = facade_module.GimbalFacade(client, {})
+
+    reply = facade.post(
+        "/api/motor/speed",
+        {"node_id": 2, "angular_velocity_rad_s": -0.25},
+        "speed-req-rads-01",
+        None,
+    )
+
+    assert reply.status == HTTPStatus.OK
+    operation, payload, request_id = client.calls[0]
+    assert operation == "motor.speed"
+    assert payload["angular_velocity_rad_s"] == -0.25
+    assert payload["node_id"] == 2
+    assert request_id == "speed-req-rads-01"
 
 
 @pytest.mark.parametrize(

@@ -469,7 +469,10 @@ def test_speed_lease_expires_without_heartbeat() -> None:
     assert state._speed_safety_payload()["axes"]["1"]["active"] is True
 
     state.speed_lease_registry.set_command(
-        1, 12, now=time.monotonic() - control_api_module.SPEED_LEASE_SECONDS - 0.001
+        1,
+        12,
+        now=time.monotonic() - control_api_module.SPEED_LEASE_SECONDS - 0.001,
+        angular_velocity_rad_s=control_api_module.motor_rpm_to_platform_rad_s(1, 12),
     )
     assert state._active_speed_nodes() == []
     assert state._speed_safety_payload()["axes"]["1"]["remaining_seconds"] == 0.0
@@ -481,7 +484,12 @@ def test_live_speed_heartbeat_renews_lease_without_a_new_can_command() -> None:
     generation = state._claim_speed(1)
     state._set_speed_lease(1, 12)
     previous_deadline = time.monotonic() + 0.05
-    state.speed_lease_registry.set_command(1, 12, now=previous_deadline - control_api_module.SPEED_LEASE_SECONDS)
+    state.speed_lease_registry.set_command(
+        1,
+        12,
+        now=previous_deadline - control_api_module.SPEED_LEASE_SECONDS,
+        angular_velocity_rad_s=control_api_module.motor_rpm_to_platform_rad_s(1, 12),
+    )
     last_command_at = state.speed_lease_registry.snapshot(1).last_command_at
 
     result = state.renew_speed_lease(1, 12, generation)
@@ -500,7 +508,10 @@ def test_speed_heartbeat_cannot_revive_expired_lease() -> None:
     generation = state._claim_speed(1)
     state._set_speed_lease(1, 12)
     state.speed_lease_registry.set_command(
-        1, 12, now=time.monotonic() - control_api_module.SPEED_LEASE_SECONDS - 0.001
+        1,
+        12,
+        now=time.monotonic() - control_api_module.SPEED_LEASE_SECONDS - 0.001,
+        angular_velocity_rad_s=control_api_module.motor_rpm_to_platform_rad_s(1, 12),
     )
 
     result = state.renew_speed_lease(1, 12, generation)

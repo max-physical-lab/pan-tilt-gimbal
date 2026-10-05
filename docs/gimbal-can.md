@@ -158,9 +158,18 @@ RX dispatcher、Encoder feedback、TX scheduler 與 owner 的 monotonic deadline
 
 CLI 呼叫者要先取 status、用 owner epoch 和 status 時鐘偏移生成 key，再送一次 POST；不要重試成新 key。`tools/gimbal_imu_motion_test.py` 已遵循此 key 格式並對控制命令產生唯一 nonce。面板與 API 共用同一 owner-bound 規則。這些欄位與 gate 必須同一版部署，避免只更新客戶端或只更新 server。
 
-滑桿使用指數曲線輸出 SERVO42D `0xF6` 速度命令值；程式端速度上限、驅動器工作模式與
-機構額定速度是不同事項。實際 RPM 以新鮮的 `0x32` 回讀為準，不把命令值直接冒充成 RPM；
-實機安全速度需依當前驅動器設定與機構限制判定，不能從滑桿端點推定。
+F6 單軸速度 API 的正式命令單位是帶正負號的平台角速度 `angular_velocity_rad_s`。例如
+`POST /api/motor/speed` 接受 `{"node_id":1,"angular_velocity_rad_s":0.5}`；心跳使用相同速率
+和 `lease_generation`。舊版 `speed_rpm` 輸入仍可用，但只作相容入口，服務會立即換算成平台
+rad/s。Pan／Tilt 分別按已確認的 6:1／4:1 齒輪比轉成馬達軸 RPM。
+
+SERVO42D F6 只能接收整數 RPM，最大欄位為 3000 RPM；目前應用命令上限仍是 1500 motor RPM。
+服務只在送 F6 前量化一次，採最接近整數、半格遠離零；精確零仍是停止。非零請求若小於
+半個 RPM、量化後為零會拒絕，避免微小移動意圖被誤當停止。回應分開提供請求的
+`requested_angular_velocity_rad_s`、`f6_speed_field_rpm`、`speed_readback_rpm`（`0x32`）與
+依讀回 RPM 和齒輪比換算的 `readback_platform_angular_velocity_rad_s`。面板控制值以 rad/s
+表示；這不會提高馬達 F6 或 `0x32` 的 1 RPM 物理解析度。驅動器工作模式與機構額定速度
+仍須另行確認，不能由軟體命令上限推定。
 「目前位置設為 0°」使用 `0x92`，是軟體座標歸零，不會尋找限位或移動馬達。
 
 面板另有獨立的「平滑位置規劃」模式：操作者先擷取當前 `0x31` 作為相對參考點，再在伺服器設定的軟體行程內選擇目標。Pi 本機以 jerk-limited 軌跡按目標 100 Hz 送 `0xF5` signed 24-bit 絕對座標；這條流程不使用 `0x92`、不歸位，也不把瀏覽器刷新率當成馬達更新率。F5 不等待逐筆 ACK，軌跡結束後用 `0x31` 座標與 `0x32` 速度回讀確認到位。UI 顯示實際更新率；100 Hz 是目前用來降低 CAN 壓力的排程目標，仍須以本次實機回讀與完整路徑測試驗收平順度和噪音改善。

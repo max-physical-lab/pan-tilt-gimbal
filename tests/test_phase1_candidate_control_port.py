@@ -67,7 +67,9 @@ class _ApiState:
         self.speed_lease_registry = SpeedLeaseRegistry((1, 2), lease_seconds=1.5)
         for axis in (1, 2):
             self.speed_lease_registry.claim(axis)
-            self.speed_lease_registry.set_command(axis, 1, now=0.0)
+            self.speed_lease_registry.set_command(
+                axis, 1, now=0.0, angular_velocity_rad_s=0.01
+            )
         self._motion_sample_until = {1: 1.0, 2: 1.0}
         self._motion_sample_lock = threading.Lock()
         self._control_priority = threading.Event()
