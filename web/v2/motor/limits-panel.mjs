@@ -14,7 +14,7 @@ const FIELDS = [
 const HELP = [
   'F5 是 SERVO42D 的絕對位置命令：Pi 每個更新週期送一個目標座標，命令裡的「速度」欄位是驅動器趕往該座標時允許的馬達轉速上限（整數 rpm）。',
   '平台最大速度會換成這個欄位：欄位 ＝ 平台速度 × 減速比 ÷ 6 × 係數，再無條件捨去成整數，所以實際上限是 rpm 階梯（Pan 每 1 rpm ＝ 1.0 °/s，Tilt 每 1 rpm ＝ 1.5 °/s）。',
-  '驅動器硬體上限是 3000 rpm（平台約 Pan 3000 °/s、Tilt 4500 °/s），那是硬體的最大值，不是我們的限制；規劃器預設的 15 °/s 是保守的軟體上限，這裡可調到 960 °/s。',
+  '驅動器的 F5 速度欄位最大是 3000 rpm（平台約 Pan 3000 °/s、Tilt 4500 °/s，再除以速度係數），超過驅動器會拒收，所以最大速度只受這個協定上限限制；最大加速度與 jerk 沒有上限，只需是正數。規劃器預設的 15 °/s、20 °/s²、80 °/s³ 只是保守的起始值。',
   '改動只對閒置、已擷取參考的軸生效，立刻用於下一次規劃；解除參考或重啟服務會回到預設值。',
 ];
 
@@ -63,8 +63,10 @@ function axisColumn(id, {model, limits, onApplied}) {
         const input = inputs[field.key];
         if (!dirty && document.activeElement !== input) input.value = entry.current[field.key];
         input.disabled = !editable;
-        input.max = entry.ceilings[field.key];
-        hints[field.key].textContent = `預設 ${entry.defaults[field.key]} · 上限 ${entry.ceilings[field.key]}`;
+        const ceiling = entry.ceilings[field.key];
+        if (ceiling == null) input.removeAttribute('max');
+        else input.max = ceiling;
+        hints[field.key].textContent = `預設 ${entry.defaults[field.key]} · ${ceiling == null ? '無上限' : `${field.key === 'max_velocity_dps' ? '驅動器上限 ' : '上限 '}${fixed(ceiling, ceiling < 10 ? 2 : 0)}`}`;
       }
       apply.disabled = !editable;
       restore.disabled = !editable;

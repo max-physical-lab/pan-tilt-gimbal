@@ -27,10 +27,8 @@ from .position_coordinates import (
 
 
 MAX_CONFIGURABLE_POSITION_SPEED_DPS = 960.0
-# Runtime (panel) ceilings for the planner's other limits: far above the defaults (20 / 80) so an
-# operator can explore, but finite so a typo cannot ask for an instantaneous move.
-MAX_CONFIGURABLE_POSITION_ACCELERATION_DPS2 = 1000.0
-MAX_CONFIGURABLE_POSITION_JERK_DPS3 = 10000.0
+# SERVO42D's F5 speed field is at most 3000 rpm at the motor; the drive rejects anything above it.
+DRIVER_MAX_MOTOR_RPM = 3000
 F5_SPEED_PARAMETER_BASE_SUBDIVISION = 16
 PAN_F5_SPEED_COMMAND_SCALE = 0.97
 TILT_F5_SPEED_COMMAND_SCALE = 0.97

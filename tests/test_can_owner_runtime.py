@@ -1108,3 +1108,19 @@ def test_velocity_tracker_does_not_turn_repeated_sample_into_a_new_measurement()
     assert tracker.latest_result(1) == second
     assert second["state"] == "valid"
     assert second["delta_counts"] == 16_384
+
+
+def test_slcan_synchronous_request_waits_out_quarantine_instead_of_failing() -> None:
+    from gimbalctl.gimbal_can import CanFrame, SlcanBus
+
+    seen: dict[str, object] = {}
+
+    class Owner:
+        def request_many(self, frame, **kwargs):
+            seen.update(kwargs)
+            return []
+
+    bus = SlcanBus.__new__(SlcanBus)
+    bus._current_receive_owner = lambda: Owner()  # type: ignore[method-assign]
+    bus.request_many(CanFrame(2, b"\x02\x32\x00"), expected_code=0x32, timeout=0.1)
+    assert seen["wait_for_quarantine"] is True

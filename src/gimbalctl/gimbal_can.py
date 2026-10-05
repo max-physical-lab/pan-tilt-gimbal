@@ -830,6 +830,9 @@ class SlcanBus:
                 expected_code=expected_code,
                 timeout=timeout,
                 collect_window=collect_window,
+                # A synchronous caller waits out an ambiguous earlier request
+                # (bounded by its own timeout) instead of failing the motion.
+                wait_for_quarantine=True,
             )
         self._flush_input()
         request_started_at = time.monotonic()

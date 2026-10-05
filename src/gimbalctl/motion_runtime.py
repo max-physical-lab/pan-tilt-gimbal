@@ -27,9 +27,8 @@ from .motion_types import AxisLimits, MotionMode
 from .motion_axis_profiles import (
     EXPERIMENT_F5_SPEED_COMMAND_SCALE as EXPERIMENT_F5_SPEED_COMMAND_SCALE,
     F5_SPEED_PARAMETER_BASE_SUBDIVISION,
-    MAX_CONFIGURABLE_POSITION_ACCELERATION_DPS2,
-    MAX_CONFIGURABLE_POSITION_JERK_DPS3,
-    MAX_CONFIGURABLE_POSITION_SPEED_DPS,
+    DRIVER_MAX_MOTOR_RPM,
+    MAX_CONFIGURABLE_POSITION_SPEED_DPS as MAX_CONFIGURABLE_POSITION_SPEED_DPS,
     PAN_F5_SPEED_COMMAND_SCALE as PAN_F5_SPEED_COMMAND_SCALE,
     TILT_F5_SPEED_COMMAND_SCALE as TILT_F5_SPEED_COMMAND_SCALE,
     MotionAxisProfile,
@@ -287,12 +286,12 @@ class PlannedMotionRuntime:
         )
 
     @staticmethod
-    def _bounded_limit(name: str, value: object, ceiling: float) -> float:
+    def _positive_limit(name: str, value: object) -> float:
         if isinstance(value, bool) or not isinstance(value, (int, float)):
             raise ValueError(f"{name} must be a finite positive number")
         number = float(value)
-        if not math.isfinite(number) or not 0.0 < number <= ceiling:
-            raise ValueError(f"{name} must be greater than 0 and at most {ceiling:g}")
+        if not math.isfinite(number) or number <= 0.0:
+            raise ValueError(f"{name} must be a finite positive number")
         return number
 
     def set_axis_limits(
@@ -318,15 +317,9 @@ class PlannedMotionRuntime:
                 raise ValueError("capture the position reference before changing its limits")
             if state.state not in {"ready", "settled"} or self._position_controller.owns_path:
                 raise ValueError("limits can only change while the axis is idle and settled")
-            velocity = previous.max_velocity_dps if max_velocity_dps is None else self._bounded_limit(
-                "max_velocity_dps", max_velocity_dps, MAX_CONFIGURABLE_POSITION_SPEED_DPS
-            )
-            acceleration = previous.max_acceleration_dps2 if max_acceleration_dps2 is None else self._bounded_limit(
-                "max_acceleration_dps2", max_acceleration_dps2, MAX_CONFIGURABLE_POSITION_ACCELERATION_DPS2
-            )
-            jerk = previous.max_jerk_dps3 if max_jerk_dps3 is None else self._bounded_limit(
-                "max_jerk_dps3", max_jerk_dps3, MAX_CONFIGURABLE_POSITION_JERK_DPS3
-            )
+            velocity = previous.max_velocity_dps if max_velocity_dps is None else self._positive_limit("max_velocity_dps", max_velocity_dps)
+            acceleration = previous.max_acceleration_dps2 if max_acceleration_dps2 is None else self._positive_limit("max_acceleration_dps2", max_acceleration_dps2)
+            jerk = previous.max_jerk_dps3 if max_jerk_dps3 is None else self._positive_limit("max_jerk_dps3", max_jerk_dps3)
             scale = state.f5_speed_command_scale if f5_speed_command_scale is None else f5_speed_command_scale
             if (
                 isinstance(scale, bool)
@@ -355,6 +348,11 @@ class PlannedMotionRuntime:
                 motor_subdivision=state.motor_subdivision,
                 speed_command_scale=scale,
             )
+            if speed_command_value > DRIVER_MAX_MOTOR_RPM:
+                raise ValueError(
+                    f"max_velocity_dps needs an F5 speed field of {speed_command_value}, above the "
+                    f"driver's {DRIVER_MAX_MOTOR_RPM} rpm limit"
+                )
             state.configure_velocity_cap(
                 limits=limits,
                 speed_command_scale=scale,
@@ -407,10 +405,14 @@ class PlannedMotionRuntime:
                         "max_jerk_dps3": default.max_jerk_dps3,
                         "f5_speed_command_scale": state.profile.f5_speed_command_scale,
                     },
+                    # Only the drive's own 3000 rpm F5 limit bounds velocity; a and j have no ceiling.
                     "ceilings": {
-                        "max_velocity_dps": MAX_CONFIGURABLE_POSITION_SPEED_DPS,
-                        "max_acceleration_dps2": MAX_CONFIGURABLE_POSITION_ACCELERATION_DPS2,
-                        "max_jerk_dps3": MAX_CONFIGURABLE_POSITION_JERK_DPS3,
+                        "max_velocity_dps": (
+                            DRIVER_MAX_MOTOR_RPM * 6.0 / ratio / state.f5_speed_command_scale
+                            * state.motor_subdivision / F5_SPEED_PARAMETER_BASE_SUBDIVISION
+                        ),
+                        "max_acceleration_dps2": None,
+                        "max_jerk_dps3": None,
                         "f5_speed_command_scale": 1.0,
                     },
                     "f5": {

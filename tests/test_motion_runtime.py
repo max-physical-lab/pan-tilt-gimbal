@@ -2259,7 +2259,7 @@ def _referenced_runtime() -> PlannedMotionRuntime:
     return runtime
 
 
-def test_axis_limits_change_independently_and_reject_values_above_the_ceilings() -> None:
+def test_axis_limits_have_no_ceiling_except_the_drivers_3000_rpm_f5_field() -> None:
     runtime = _referenced_runtime()
     result = runtime.set_axis_limits(1, max_acceleration_dps2=50.0, max_jerk_dps3=400.0)
     assert (result["max_velocity_dps"], result["max_acceleration_dps2"], result["max_jerk_dps3"]) == (15.0, 50.0, 400.0)
@@ -2267,9 +2267,15 @@ def test_axis_limits_change_independently_and_reject_values_above_the_ceilings()
     axis = runtime.snapshot()["axes"]["1"]
     assert axis["max_acceleration_degrees_per_second_squared"] == 50.0 and axis["max_jerk_degrees_per_second_cubed"] == 400.0
     assert runtime.snapshot()["axes"]["2"]["max_acceleration_degrees_per_second_squared"] == 20.0
-    for field, value in (("max_velocity_dps", 961.0), ("max_acceleration_dps2", 1001.0), ("max_jerk_dps3", 10001.0), ("max_jerk_dps3", 0.0)):
-        with pytest.raises(ValueError, match="at most|greater than 0"):
+    huge = runtime.set_axis_limits(2, max_acceleration_dps2=1_000_000.0, max_jerk_dps3=50_000_000.0)
+    assert (huge["max_acceleration_dps2"], huge["max_jerk_dps3"]) == (1_000_000.0, 50_000_000.0)
+    fast = runtime.set_axis_limits(1, max_velocity_dps=961.0)
+    assert fast["f5_speed_limit_rpm"] == 932
+    for field, value in (("max_jerk_dps3", 0.0), ("max_acceleration_dps2", -1.0), ("max_velocity_dps", float("inf")), ("max_jerk_dps3", float("nan"))):
+        with pytest.raises(ValueError, match="finite positive"):
             runtime.set_axis_limits(1, **{field: value})
+    with pytest.raises(ValueError, match="3000 rpm"):
+        runtime.set_axis_limits(1, max_velocity_dps=4000.0)
     with pytest.raises(ValueError, match="f5_speed_command_scale"):
         runtime.set_axis_limits(1, f5_speed_command_scale=1.5)
     runtime.release_reference(1, now=0.1)
@@ -2293,7 +2299,8 @@ def test_limits_overview_reports_current_defaults_ceilings_and_f5_granularity() 
     pan, tilt = overview["1"], overview["2"]
     assert pan["editable"] and tilt["editable"]
     assert tilt["current"]["max_velocity_dps"] == 30.0 and tilt["defaults"]["max_velocity_dps"] == 15.0
-    assert pan["ceilings"]["max_velocity_dps"] == MAX_CONFIGURABLE_POSITION_SPEED_DPS
+    assert pan["ceilings"]["max_acceleration_dps2"] is None and pan["ceilings"]["max_jerk_dps3"] is None
+    assert pan["ceilings"]["max_velocity_dps"] == pytest.approx(3000 * 6 / 6 / PAN_F5_SPEED_COMMAND_SCALE)
     # one F5 rpm step is 6 / ratio platform degrees per second: 1 for Pan (6:1), 1.5 for Tilt (4:1)
     assert (pan["f5"]["one_rpm_step_platform_dps"], tilt["f5"]["one_rpm_step_platform_dps"]) == (1.0, 1.5)
     assert pan["f5"]["speed_field_rpm"] == 14 and pan["f5"]["effective_platform_dps"] == 14.0
