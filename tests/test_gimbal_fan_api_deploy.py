@@ -42,14 +42,14 @@ def test_artifact_parser_requires_exact_ordered_runtime_closure() -> None:
         raise AssertionError("an incomplete artifact closure must be refused")
 
 
-def test_fan_port_is_only_accepted_when_owned_by_previous_fan_service() -> None:
+def test_fan_port_is_only_accepted_when_owned_by_a_managed_fan_service() -> None:
     listener = 'LISTEN 0 5 100.99.30.38:8766 0.0.0.0:* users:(("python3",pid=1234,fd=3))'
 
-    assert deploy._fan_port_owned_by_previous_service("", None)
-    assert deploy._fan_port_owned_by_previous_service(listener, 1234)
-    assert not deploy._fan_port_owned_by_previous_service(listener, 1235)
-    assert not deploy._fan_port_owned_by_previous_service(listener.replace("pid=1234", "pid=1234"), None)
-    assert not deploy._fan_port_owned_by_previous_service(listener + "\n" + listener.replace("8766", "8766"), 1234)
+    assert deploy._fan_port_owned_by_fan_service("", set())
+    assert deploy._fan_port_owned_by_fan_service(listener, {1234})
+    assert not deploy._fan_port_owned_by_fan_service(listener, {1235})
+    assert not deploy._fan_port_owned_by_fan_service(listener, set())
+    assert not deploy._fan_port_owned_by_fan_service(listener + "\n" + listener, {1234})
 
 
 def test_auto_control_accepts_the_missing_sensor_full_speed_failsafe() -> None:

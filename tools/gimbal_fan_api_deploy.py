@@ -453,7 +453,7 @@ def _gpio17_state(motor: dict[str, Any] | None) -> dict[str, Any] | None:
     return {"physical_level": power["physical_level"], "enabled": power.get("enabled"), "raw": raw}
 
 
-def _fan_port_owned_by_previous_service(output: str, previous_pid: int | None) -> bool:
+def _fan_port_owned_by_fan_service(output: str, allowed_pids: set[int]) -> bool:
     listeners: list[int | None] = []
     for line in output.splitlines():
         fields = line.split()
@@ -466,9 +466,7 @@ def _fan_port_owned_by_previous_service(output: str, previous_pid: int | None) -
         listeners.append(int(match.group(1)) if match else None)
     return not listeners or (
         len(listeners) == 1
-        and isinstance(previous_pid, int)
-        and not isinstance(previous_pid, bool)
-        and listeners[0] == previous_pid
+        and listeners[0] in allowed_pids
     )
 
 
@@ -658,9 +656,16 @@ def _preflight_state(
     evidence["gpio18_pwm"] = pwm18
     listener = _run(["ss", "-ltnpH"], timeout=5)
     old_service = _unit_state("p900-fan-api.service")
-    listener_owned = listener.returncode == 0 and _fan_port_owned_by_previous_service(
-        listener.stdout.decode("utf-8", "replace"),
-        old_service.get("pid") if old_service.get("active") == "active" else None,
+    shared_service = _unit_state("pan-tilt-gimbal-fan-api.service")
+    allowed_pids = {
+        pid
+        for service in (old_service, shared_service)
+        if service.get("active") == "active"
+        for pid in (service.get("pid"),)
+        if isinstance(pid, int) and not isinstance(pid, bool) and pid > 0
+    }
+    listener_owned = listener.returncode == 0 and _fan_port_owned_by_fan_service(
+        listener.stdout.decode("utf-8", "replace"), allowed_pids
     )
     checks["service_port_is_available_or_owned_by_fan_api"] = listener.returncode == 0 and listener_owned
     preserved = {unit: _unit_state(unit) for unit in PRESERVED_UNITS}
@@ -687,8 +692,8 @@ def _preflight_state(
     evidence["release_id"] = release_id
     evidence["cpu_fan_settings"] = old_settings
     evidence["old_fan_status"] = old_fan
-    evidence["fan_service_before"] = _unit_state("pan-tilt-gimbal-fan-api.service")
-    evidence["legacy_fan_service_before"] = _unit_state("p900-fan-api.service")
+    evidence["fan_service_before"] = shared_service
+    evidence["legacy_fan_service_before"] = old_service
     return {
         "status": "preflight",
         "passed": set(checks) == PREFLIGHT_CHECKS and all(checks.values()),
