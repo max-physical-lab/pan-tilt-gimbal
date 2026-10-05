@@ -631,7 +631,7 @@ class ApiState:
         self._can_session = CanBusSessionService(
             CanBusSessionPorts(
                 open_bus=self.open_bus,
-                motor_power_is_on=lambda: self.motor_power.read().logical_on,
+                motor_power_is_on=self._session_motor_power_is_on,
                 record_event=self._record_event,
                 mark_transport_recovering=self._mark_can_transport_recovering,
             )
@@ -827,6 +827,23 @@ class ApiState:
         if age < 0.0 or age > MOTION_POWER_OBSERVATION_MAX_AGE_SECONDS:
             return None, "GPIO17 power observation is stale"
         return state.logical_on, None
+
+    def _session_motor_power_is_on(self) -> bool:
+        """Power state for every bus-session entry (once per motion tick).
+
+        A fresh cached 'on' observation is trusted; anything else (off, stale,
+        unavailable) pays one real `pinctrl` read, because a wrongly assumed 'off'
+        would skip the drive 0x01 reconcile while a wrongly assumed 'on' only
+        retries it.
+        """
+
+        try:
+            on, _ = self._motion_motor_power_state()
+        except AttributeError:  # observation state not built yet (construction)
+            on = None
+        if on is True:
+            return True
+        return self.motor_power.read().logical_on
 
     def _motor_power_observation_loop(self) -> None:
         while not self._motor_power_stop.wait(MOTOR_POWER_OBSERVATION_INTERVAL_SECONDS):
@@ -2291,7 +2308,7 @@ class ApiState:
                     for node_id in awaiting_feedback:
                         if not self.motion_runtime.has_active_motion(node_id):
                             continue
-                        axis_snapshot = self.motion_runtime.snapshot()["axes"][str(node_id)]
+                        axis_snapshot = self.motion_runtime.axis_snapshot(node_id)
                         feedback_due = now - last_feedback_at[node_id] >= POSITION_FEEDBACK_INTERVAL_SECONDS
                         keepalive_due = (
                             axis_snapshot["last_send_age_seconds"] is None

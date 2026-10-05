@@ -251,8 +251,9 @@ class PlannedMotionRuntime:
 
     @property
     def update_period_seconds(self) -> float:
-        with self._lock:
-            return 1.0 / self._update_rate_hz
+        # Read once per control tick; a plain int read is atomic, and taking the
+        # runtime lock here would stall the loop behind every status snapshot.
+        return 1.0 / self._update_rate_hz
 
     def set_update_rate(self, update_rate_hz: int) -> dict[str, Any]:
         """Set the Pi planner tick while idle; F6 speed control is unaffected."""
@@ -1585,6 +1586,16 @@ class PlannedMotionRuntime:
         self._axis(node_id)
         with self._lock:
             return self._axes[node_id].state
+
+    def axis_snapshot(self, node_id: int, *, now: float | None = None) -> MotionAxisSnapshotV1:
+        """One axis of :meth:`snapshot` without building the rest of the status."""
+
+        self._axis(node_id)
+        now = time.monotonic() if now is None else now
+        if not math.isfinite(now):
+            raise ValueError("motion time must be finite monotonic time")
+        with self._lock:
+            return self._snapshot_axis(self._axes[node_id], now)
 
     def snapshot(self, *, now: float | None = None) -> MotionStatusSnapshotV1:
         now = time.monotonic() if now is None else now
