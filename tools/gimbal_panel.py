@@ -241,9 +241,11 @@ def _runtime_identity(component: str) -> dict[str, object]:
 
 # Point-to-point Ethernet between the operator Mac (192.168.77.1) and Lyra (192.168.77.2).
 DIRECT_CABLE_NETWORK = ipaddress.ip_network("192.168.77.0/29")
+# Plain-HTTP listener bound to Lyra's cable address only (see gimbal-direct-panel.socket).
+DIRECT_CABLE_HOST = "192.168.77.2:8788"
 
 
-def classify_link(forwarded_for: str, peer: str, self_hosts: set[str]) -> dict[str, str]:
+def classify_link(forwarded_for: str, peer: str, self_hosts: set[str], host: str = "") -> dict[str, str]:
     """Say how this browser reached the panel.
 
     Tailscale Serve reports the originating tailnet address in X-Forwarded-For.
@@ -253,6 +255,8 @@ def classify_link(forwarded_for: str, peer: str, self_hosts: set[str]) -> dict[s
     """
 
     client = forwarded_for.split(",")[0].strip()
+    if host.lower() == DIRECT_CABLE_HOST:
+        return {"path": "cable", "client": client or peer}
     if client and client in self_hosts:
         return {"path": "cable", "client": client}
     try:
@@ -504,7 +508,10 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/link":
             pi_host = urlsplit(self.server.pi_url).hostname or ""  # type: ignore[attr-defined]
             link = classify_link(
-                self.headers.get("X-Forwarded-For", ""), self.client_address[0], {pi_host}
+                self.headers.get("X-Forwarded-For", ""),
+                self.client_address[0],
+                {pi_host},
+                self.headers.get("Host", ""),
             )
             self._json(HTTPStatus.OK, {"status": "ok", **link, "server_time": time.time()})
             return
@@ -582,6 +589,12 @@ class Handler(BaseHTTPRequestHandler):
         self._json(HTTPStatus.NOT_FOUND, {"status": "error", "message": "not found"})
 
     def _request_allowed(self, *, mutation: bool) -> bool:
+        if self.headers.get("Host", "").lower() == DIRECT_CABLE_HOST:
+            origin = self.headers.get("Origin")
+            if origin and origin.rstrip("/") != f"http://{DIRECT_CABLE_HOST}":
+                self._json(HTTPStatus.FORBIDDEN, {"status": "error", "message": "invalid origin"})
+                return False
+            return True
         allowed_hosts = getattr(self.server, "allowed_hosts", None)
         if allowed_hosts:
             host = self.headers.get("Host", "").lower()

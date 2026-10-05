@@ -6,7 +6,7 @@ import sys
 ROOT = Path(__file__).parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 
-from gimbal_panel import classify_link  # noqa: E402
+from gimbal_panel import DIRECT_CABLE_HOST, classify_link  # noqa: E402
 
 SELF = {"100.99.30.38"}
 
@@ -40,3 +40,8 @@ def test_panel_shows_link_type_and_latency_and_polls_inside_the_freshness_limit(
     limit = float(interlocks.split("CONTROL_STATUS_FRESHNESS_LIMIT_SECONDS = ")[1].split(";")[0])
     interval = int(html.split("const STATUS_POLL_INTERVAL_MS = ")[1].split(";")[0]) / 1000
     assert 1.0 + interval + 0.5 < limit
+
+
+def test_direct_cable_listener_is_recognised_by_its_host_header() -> None:
+    assert classify_link("", "127.0.0.1", SELF, DIRECT_CABLE_HOST)["path"] == "cable"
+    assert classify_link("", "127.0.0.1", SELF, "lyra-monitor.tail8c391d.ts.net")["path"] == "local"

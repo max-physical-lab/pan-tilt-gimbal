@@ -453,3 +453,26 @@ def test_tailnet_panel_rejects_unexpected_host_headers() -> None:
             raise AssertionError("unexpected Host header was not rejected")
 
     assert payload["message"] == "invalid host"
+
+
+def test_direct_cable_host_is_allowed_with_its_own_origin_only() -> None:
+    from urllib.error import HTTPError
+
+    import gimbal_panel
+
+    cable = gimbal_panel.DIRECT_CABLE_HOST
+    with running_server(PanelHandler) as panel:
+        panel.pi_url = "http://100.99.30.38:8765"  # type: ignore[attr-defined]
+        panel.expected_origin = "https://lyra-monitor.tail8c391d.ts.net"  # type: ignore[attr-defined]
+        panel.allowed_hosts = {"lyra-monitor.tail8c391d.ts.net"}  # type: ignore[attr-defined]
+        base = f"http://127.0.0.1:{panel.server_port}/api/link"
+        with urlopen(Request(base, headers={"Host": cable}), timeout=2) as response:
+            assert json.load(response)["path"] == "cable"
+        with urlopen(Request(base, headers={"Host": cable, "Origin": f"http://{cable}"}), timeout=2) as response:
+            assert response.status == 200
+        try:
+            urlopen(Request(base, headers={"Host": cable, "Origin": "http://evil.example"}), timeout=2)
+        except HTTPError as error:
+            assert error.code == 403
+        else:
+            raise AssertionError("foreign origin was accepted on the cable listener")
