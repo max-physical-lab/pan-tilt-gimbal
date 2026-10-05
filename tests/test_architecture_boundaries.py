@@ -11,6 +11,7 @@ ROOT = Path(__file__).parents[1]
 CONSTRUCTORS = {
     "gimbalctl.can_owner_runtime.CanOwnerRuntime",
     "gimbalctl.gimbal_can.SlcanBus",
+    "can_bus_session.CanBusSessionService",
 }
 CONSTRUCTOR_MODULES = {target.rpartition(".")[0] for target in CONSTRUCTORS}
 
@@ -236,6 +237,7 @@ def test_can_constructors_use_only_reviewed_module_level_imports_and_sites() -> 
     sites, imports = _construction_sites()
     assert not imports, f"CAN constructor imports must be module-level: {'; '.join(imports)}"
     api_owner = ("tools/can_bus_session.py", ("CanBusSessionService", "session"))
+    api_session = ("tools/gimbal_control_api.py", ("ApiState", "__init__"))
     api_bus = ("tools/gimbal_control_api.py", ("ApiState", "open_bus"))
     probe = ("tools/gimbal_can_probe.py", ("main",))
     _assert_construction_sites(
@@ -243,6 +245,12 @@ def test_can_constructors_use_only_reviewed_module_level_imports_and_sites() -> 
     )
     _assert_construction_sites(
         "SlcanBus", sites["gimbalctl.gimbal_can.SlcanBus"], {api_bus, probe}, {api_bus: 1, probe: 1}
+    )
+    _assert_construction_sites(
+        "CanBusSessionService",
+        sites["can_bus_session.CanBusSessionService"],
+        {api_session},
+        {api_session: 1},
     )
 
 
