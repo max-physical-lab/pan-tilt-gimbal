@@ -20,13 +20,8 @@ from datetime import timedelta
 from pathlib import Path
 from typing import Callable, Protocol
 
-from gimbalctl.fan_pins import (
-    NIDEC_PROBE_COUNT,
-    NIDEC_PWM_PERIOD_NS,
-    NIDEC_SPEED_CONTROL,
-    hardware_pwm_pin,
-    load_fan_pins,
-)
+from gimbalctl.fan_pins import NIDEC_PROBE_COUNT, NIDEC_PWM_PERIOD_NS, NIDEC_SPEED_CONTROL
+from gimbalctl.fan_pins import hardware_pwm_pin, load_fan_pins
 from gimbalctl.gpio import GpioError, PinctrlLine
 
 PINS = load_fan_pins()
@@ -50,10 +45,8 @@ CPU_THERMAL_TYPES = {"cpu-thermal", "cpu_thermal"}
 PWM_PERIOD_NS = NIDEC_PWM_PERIOD_NS
 W1_DEVICES_ROOT = Path("/sys/bus/w1/devices")
 NIDEC_TACH_PULSES_PER_REVOLUTION = 1
-# Bench result (2026-10-05 sweep and the live lab page): the fan's blue PWM input follows an
-# open-drain software PWM linearly even at 10 Hz, and the yellow FG line then carries a clean
-# tachometer signal. A push-pull hardware PWM edge couples into FG and reads as thousands of Hz,
-# so the speed command stays open-drain. The speed-control mode itself lives in fan_pins.
+# Bench result: the fan's blue PWM input follows a 10 Hz open-drain PWM linearly and FG stays clean;
+# push-pull hardware PWM edges couple into FG. The speed-control mode lives in fan_pins.
 NIDEC_SPEED_CONTROL_MODES = ("gate_pwm", "pwm_wire", "on_off")
 NIDEC_TACH_ENABLED = True
 NIDEC_GATE_PWM_HZ_CHOICES = (500, 1000, 2000, 5000, 10000, 20000, 25000)

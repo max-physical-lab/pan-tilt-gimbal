@@ -9,9 +9,11 @@ import time
 import pytest
 
 from gimbalctl.fan import (
+    NIDEC_TACH_B_GPIO,
     NIDEC_TACH_GPIO,
     NIDEC_TACH_PULSES_PER_REVOLUTION,
     PWM_PERIOD_NS,
+    TACH_EVENT_BUFFER,
     NidecFanController,
     NidecFanOutput,
     TachometerMonitor,
@@ -407,6 +409,8 @@ def test_tachometer_requests_libgpiod_line_settings_and_reports_live_state(monke
         monitor.close()
 
     assert requested["chip"] == "/dev/gpiochip0"
+    assert requested["event_buffer_size"] == TACH_EVENT_BUFFER >= 1024  # a 16-event buffer drops edges near 600 Hz
+    assert requested["consumer"] == f"pan-tilt-gimbal-nidec-tach-gpio{NIDEC_TACH_GPIO}"
     assert requested["config"] == {NIDEC_TACH_GPIO: {
         "direction": "input",
         "edge_detection": "falling",
@@ -549,6 +553,50 @@ def test_on_off_nidec_auto_switches_q3_with_the_curve(tmp_path: Path) -> None:
         )
         status = controller.set_mode("auto")
         assert gate.enabled is True and pwm.duty == 255
+    finally:
+        controller.close()
+
+
+def test_each_fan_reports_its_own_tachometer(tmp_path: Path) -> None:
+    class Tach:
+        def __init__(self, line: int, rpm: int) -> None:
+            self.line, self.rpm = line, rpm
+
+        def start(self) -> None:
+            pass
+
+        def close(self) -> None:
+            pass
+
+        def status(self) -> dict[str, object]:
+            return {"gpio": self.line, "available": True, "rpm": self.rpm, "error": None}
+
+    assert NIDEC_TACH_GPIO != NIDEC_TACH_B_GPIO
+    controller = NidecFanController(
+        state_path=tmp_path / "missing-profile.json",
+        w1_root=tmp_path / "w1",
+        output=FakeControllerOutput(),  # type: ignore[arg-type]
+        tachometer=Tach(NIDEC_TACH_GPIO, 4000),  # type: ignore[arg-type]
+        tachometer_b=Tach(NIDEC_TACH_B_GPIO, 5200),  # type: ignore[arg-type]
+    )
+    try:
+        status = controller.status()
+        assert (status["fan_rpm"], status["fan_b_rpm"]) == (4000, 5200)
+        assert status["tachometer"]["gpio"] == NIDEC_TACH_GPIO and status["tachometer_b"]["gpio"] == NIDEC_TACH_B_GPIO
+        assert status["fan_rpm_available"] is True and status["fan_b_rpm_available"] is True
+    finally:
+        controller.close()
+
+
+def test_injected_tachometer_leaves_the_second_fan_unmonitored(tmp_path: Path) -> None:
+    controller = NidecFanController(
+        state_path=tmp_path / "missing-profile.json",
+        w1_root=tmp_path / "w1",
+        output=FakeControllerOutput(),  # type: ignore[arg-type]
+        tachometer=FakeTachometer(),  # type: ignore[arg-type]
+    )
+    try:
+        assert controller.status()["tachometer_b"]["signal_state"] == "disabled"
     finally:
         controller.close()
 
