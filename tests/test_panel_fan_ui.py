@@ -67,7 +67,7 @@ def test_fan_cards_offer_auto_manual_and_hide_sensor_hints() -> None:
     assert 'data-nidec-power="off"' in page and 'data-nidec-power="on"' in page
     assert 'id="nidec-pwm-slider"' in page
     assert "call('/api/nidec-fan/power'" in page
-    assert "** 2;" in page and "NIDEC_PWM_PERIOD_NS" in page
+    assert "** 2 * NIDEC_PWM_PERIOD_NS" in page
     assert "Math.sqrt(" in page
     assert "const NIDEC_PWM_PERIOD_NS = 40000" in page
 
@@ -102,16 +102,17 @@ const document = {querySelector: q, querySelectorAll: s => lists[s] || []};
 const calls = [];
 const action = fn => Promise.resolve().then(fn);
 const call = async (url, opts) => { calls.push([url, JSON.parse(opts.body)]); return {}; };
-const app = new Function('document', 'call', 'action', `
+const {createLiveSlider} = await import('file://__MJS__');
+const app = new Function('document', 'call', 'action', 'createLiveSlider', `
   const show = () => {};
-  let actionBusy = false, nidecSettingsDirty = false, nidecViewOverride = null, nidecSliderActive = false, nidecSliderHoldUntil = 0, nidecFrequencyDirty = false;
+  let actionBusy = false, nidecSettingsDirty = false, nidecViewOverride = null, nidecLiveSlider = null, nidecFrequencyDirty = false;
   let fanViewOverride = null, lastFanStatus = null, lastFanHostTemperature = null, lastNidecStatus = null;
   const NIDEC_PWM_PERIOD_NS = 40000;
   const renderFan = () => {};
   ${page.slice(start, end)}
   ${page.slice(hs, he)}
   return {renderNidecFan};
-`)(document, call, action);
+`)(document, call, action, createLiveSlider);
 const fan = (mode, gate, duty) => ({output_configured: true, mode, duty_percent: duty, power_gate: {enabled: gate}, settings: {}});
 
 app.renderNidecFan(fan('auto', true, 50));
@@ -165,7 +166,9 @@ lists['[data-nidec-view]'][0].l.click();
 await new Promise(r => setImmediate(r));
 assert.deepEqual(calls[3], ['/api/nidec-fan/mode', {mode: 'auto'}]);
 })().catch(e => { console.error(e); process.exitCode = 1; });
-""".replace("const fs = require", "(async () => {\nconst fs = require", 1)
+""".replace("const fs = require", "(async () => {\nconst fs = require", 1).replace(
+        "__MJS__", str(Path(__file__).parents[1] / "web" / "gimbal_control_interlocks.mjs")
+    )
     result = subprocess.run(
         [shutil.which("node") or "node", "-e", runtime], input=page, text=True, capture_output=True, check=False
     )

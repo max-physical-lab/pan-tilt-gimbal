@@ -109,3 +109,80 @@ export function motorPowerControlState({
     manualCutDisabled: actionBusy,
   };
 }
+
+export const LIVE_SLIDER_HOLD_MS = 2500;
+
+/**
+ * Shared behaviour of every continuous control slider: each movement is sent
+ * immediately (one request in flight, only the newest value queued behind it),
+ * the slider stays wherever the user leaves it, and polled status may not move
+ * it while it is held or for a short window after the last edit.
+ */
+export function createLiveSlider(input, {
+  send,
+  onInput = () => {},
+  onError = () => {},
+  holdMs = LIVE_SLIDER_HOLD_MS,
+  now = () => Date.now(),
+}) {
+  let active = false;
+  let holdUntil = 0;
+  let pending = null;
+  let sending = false;
+  const view = input.ownerDocument?.defaultView ?? globalThis.window;
+
+  async function flush() {
+    if (sending) return;
+    sending = true;
+    try {
+      while (pending !== null) {
+        const value = pending;
+        pending = null;
+        try {
+          await send(value);
+        } catch (error) {
+          onError(error);
+        }
+      }
+    } finally {
+      sending = false;
+      holdUntil = now() + holdMs;
+    }
+  }
+
+  function edit() {
+    holdUntil = now() + holdMs;
+    onInput(Number(input.value));
+    pending = Number(input.value);
+    return flush();
+  }
+
+  input.addEventListener('pointerdown', () => { active = true; });
+  input.addEventListener('keydown', () => { active = true; });
+  input.addEventListener('keyup', () => { active = false; });
+  for (const name of ['pointerup', 'pointercancel']) {
+    view?.addEventListener?.(name, () => {
+      if (active) holdUntil = now() + holdMs;
+      active = false;
+    }, true);
+  }
+  input.addEventListener('input', () => { active = true; edit(); });
+  input.addEventListener('change', () => { active = false; edit(); });
+
+  return {
+    isActive: () => active,
+    shouldSync: () => !active && now() >= holdUntil,
+    syncValue(value) {
+      if (!this.shouldSync()) return false;
+      input.value = String(value);
+      return true;
+    },
+    /** Discard local intent and force the slider to a value (stop, power loss). */
+    reset(value) {
+      active = false;
+      pending = null;
+      holdUntil = 0;
+      input.value = String(value);
+    },
+  };
+}

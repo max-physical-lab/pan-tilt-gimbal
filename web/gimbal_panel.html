@@ -102,9 +102,9 @@
       <div class="axis-control speed-control">
         <h3>角速度控制</h3>
         <label><span data-field="target-label">平台目標角速度</span> <strong class="value" data-field="target">0 rad/s</strong></label>
-        <input data-speed data-hold-to-run type="range" min="-1000" max="1000" step="1" value="0" aria-label="水平目標速度" aria-describedby="rate-hint-1" disabled>
+        <input data-speed type="range" min="-1000" max="1000" step="1" value="0" aria-label="水平目標速度" aria-describedby="rate-hint-1" disabled>
         <div class="range-labels"><span>反轉</span><span>停止</span><span>正轉</span></div>
-        <p class="hint rate-hint" id="rate-hint-1">單位為平台 rad/s；F6 最後仍以整數馬達 RPM 執行。按住並拖動；放開、滑鼠離開或切到背景時會送出停止命令。</p>
+        <p class="hint rate-hint" id="rate-hint-1">單位為平台 rad/s；F6 最後仍以整數馬達 RPM 執行。拖動即時生效並停在放開的位置；按「停止」、切到背景、關閉頁面或失去續租時會停止。</p>
       </div>
       <button class="stop" data-stop disabled>停止</button>
       <p class="stop-interlock" data-stop-interlock role="status" aria-live="polite" hidden></p>
@@ -145,9 +145,9 @@
       <div class="axis-control speed-control">
         <h3>角速度控制</h3>
         <label><span data-field="target-label">平台目標角速度</span> <strong class="value" data-field="target">0 rad/s</strong></label>
-        <input data-speed data-hold-to-run type="range" min="-1000" max="1000" step="1" value="0" aria-label="垂直目標速度" aria-describedby="rate-hint-2" disabled>
+        <input data-speed type="range" min="-1000" max="1000" step="1" value="0" aria-label="垂直目標速度" aria-describedby="rate-hint-2" disabled>
         <div class="range-labels"><span>反轉</span><span>停止</span><span>正轉</span></div>
-        <p class="hint rate-hint" id="rate-hint-2">單位為平台 rad/s；F6 最後仍以整數馬達 RPM 執行。按住並拖動；放開、滑鼠離開或切到背景時會送出停止命令。</p>
+        <p class="hint rate-hint" id="rate-hint-2">單位為平台 rad/s；F6 最後仍以整數馬達 RPM 執行。拖動即時生效並停在放開的位置；按「停止」、切到背景、關閉頁面或失去續租時會停止。</p>
       </div>
       <button class="stop" data-stop disabled>停止</button>
       <p class="stop-interlock" data-stop-interlock role="status" aria-live="polite" hidden></p>
@@ -387,6 +387,7 @@
       axisTorqueControlState,
       bestEffortStopOutcome,
       controlStatusAgeSecondsAtResponse,
+      createLiveSlider,
       isControlStatusFresh,
       motorPowerControlState,
     } from '/gimbal_control_interlocks.mjs';
@@ -1231,8 +1232,9 @@
         card.querySelector(`[data-field="${field}"]`).textContent = '—';
       }
       card.querySelector('[data-field="target-label"]').textContent = '目標速度';
-      card.querySelector('[data-speed]').value = '0';
-      card.querySelector('[data-speed]').disabled = true;
+      // The slider keeps the commanded position: a late status poll must neither
+      // reset it nor cancel a drag in progress.
+      card.querySelector('[data-speed]').disabled = !speedLiveSliders.get(Number(card.dataset.axis))?.isActive();
       card.querySelector('[data-enable]').disabled = true;
       card.querySelector('[data-disable]').disabled = true;
       card.querySelector('[data-enable]').setAttribute('aria-pressed', 'false');
@@ -1316,10 +1318,14 @@
             ?? (finiteNumber(motionHealth.last_requested_speed_rpm) ?? 0)
               * 2 * Math.PI / (60 * speedRatio(axis))
           : 0;
-      if (document.activeElement !== speed) speed.value = radSToSlider(commandRate, axis);
+      const liveSpeed = speedLiveSliders.get(axis.node_id);
+      const sliderPosition = radSToSlider(commandRate, axis);
+      if (liveSpeed) liveSpeed.syncValue(sliderPosition); else speed.value = sliderPosition;
       card.querySelector('[data-field="target"]').textContent = commandSpeedLabel(commandRate, axis);
-      speed.disabled = positionMode || actionBusy || !statusFresh || !motorPowerOn
-        || !axis.can_enabled || axisStopRequests.isBlocked(id);
+      // A drag in progress is never cancelled by a late status poll.
+      speed.disabled = !(liveSpeed?.isActive())
+        && (positionMode || actionBusy || !statusFresh || !motorPowerOn
+          || !axis.can_enabled || axisStopRequests.isBlocked(id));
       const holdButton = card.querySelector('[data-enable]');
       const releaseButton = card.querySelector('[data-disable]');
       const torqueControls = axisTorqueControlState({
@@ -1619,8 +1625,7 @@
     let nidecSettingsDirty = false;
     let fanViewOverride = null;
     let nidecViewOverride = null;
-    let nidecSliderActive = false;
-    let nidecSliderHoldUntil = 0;
+    let nidecLiveSlider = null;
     let nidecFrequencyDirty = false;
     let lastFanStatus = null;
     let lastFanHostTemperature = null;
@@ -1958,8 +1963,9 @@
       const slider = document.querySelector('#nidec-pwm-slider');
       slider.disabled = !connected;
       const duty = Number(fan?.duty_percent);
-      if (!nidecSliderActive && Date.now() > nidecSliderHoldUntil && Number.isFinite(duty)) {
-        slider.value = String(Math.round(Math.sqrt(Math.min(Math.max(duty, 0), 100) / 100) * 1000));
+      if (Number.isFinite(duty)) {
+        const position = String(Math.round(Math.sqrt(Math.min(Math.max(duty, 0), 100) / 100) * 1000));
+        if (nidecLiveSlider) nidecLiveSlider.syncValue(position); else slider.value = position;
       }
       document.querySelector('#nidec-pwm-readout').textContent = onOffOnly ? '僅開／關'
         : Number.isFinite(duty) ? `實際占空比 ${duty.toFixed(1).replace(/\.0$/, '')}%` : '—';
@@ -2143,6 +2149,15 @@
       return succeeded;
     }
     const speedState = new Map();
+    const speedLiveSliders = new Map();
+    function zeroSpeedSlider(id) {
+      const live = speedLiveSliders.get(id);
+      if (live) live.reset(0);
+      else {
+        const control = axisCard(id)?.querySelector('[data-speed]');
+        if (control) control.value = '0';
+      }
+    }
     const stopInterlockMessages = new Map();
     const SPEED_HEARTBEAT_MS = 500;
     const SPEED_COMMAND_MIN_INTERVAL_MS = 50;
@@ -2165,8 +2180,7 @@
         state.leaseGeneration = null;
         stopSpeedHeartbeat(id);
       }
-      const control = axisCard(id)?.querySelector('[data-speed]');
-      if (control) control.value = '0';
+      zeroSpeedSlider(id);
       const target = axisCard(id)?.querySelector('[data-field="target"]');
       if (target) target.textContent = commandSpeedLabel(0, id);
     }
@@ -2325,8 +2339,7 @@
             state.leaseSpeed = null;
             stopSpeedHeartbeat(id);
             if (state.desired === value) {
-              const speedControl = axisCard(id)?.querySelector('[data-speed]');
-              if (speedControl) speedControl.value = '0';
+              zeroSpeedSlider(id);
               sendSpeed(id, 0);
               show('連線逾時，馬達已停止；重新操作速度滑桿可繼續');
             }
@@ -2386,7 +2399,7 @@
         const state = speedState.get(id);
         if (state) revokeBrowserSpeedIntent(id);
         else {
-          card.querySelector('[data-speed]').value = '0';
+          zeroSpeedSlider(id);
           card.querySelector('[data-field="target"]').textContent = commandSpeedLabel(0, id);
         }
         renderStopInterlock(id);
@@ -2443,8 +2456,7 @@
         localSpeed.leaseSpeed = null;
         localSpeed.leaseGeneration = null;
         stopSpeedHeartbeat(nodeId);
-        const control = axisCard(nodeId)?.querySelector('[data-speed]');
-        if (control) control.value = '0';
+        zeroSpeedSlider(nodeId);
         const target = axisCard(nodeId)?.querySelector('[data-field="target"]');
         if (target) target.textContent = commandSpeedLabel(0, latestAxisStatus.get(nodeId) || nodeId);
       },
@@ -2453,39 +2465,9 @@
     document.querySelectorAll('.axis').forEach(card => {
       const id = Number(card.dataset.axis);
       const speedControl = card.querySelector('[data-speed]');
-      let heldInput = null;
-      const releaseHeldInput = (kind, event) => {
-        if (!heldInput || heldInput.kind !== kind) return;
-        if (kind === 'pointer' && event?.pointerId !== heldInput.pointerId) return;
-        if (kind === 'keyboard' && event?.key !== heldInput.key) return;
-        heldInput = null;
-        speedControl.value = 0;
-        sendSpeed(id, 0);
-      };
-      const releaseAnyHeldInput = () => {
-        if (!heldInput) return;
-        heldInput = null;
-        speedControl.value = 0;
-        sendSpeed(id, 0);
-      };
-      speedControl.addEventListener('input', event => sendSpeed(id, event.target.value));
-      if (speedControl.hasAttribute('data-hold-to-run')) {
-        speedControl.addEventListener('pointerdown', event => {
-          if (event.button === 0) heldInput = {kind: 'pointer', pointerId: event.pointerId};
-        });
-        for (const eventName of ['pointerup', 'pointercancel']) {
-          window.addEventListener(eventName, event => releaseHeldInput('pointer', event), true);
-        }
-        speedControl.addEventListener('lostpointercapture', event => releaseHeldInput('pointer', event));
-        speedControl.addEventListener('keydown', event => {
-          if (['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) {
-            heldInput = {kind: 'keyboard', key: event.key};
-          }
-        });
-        window.addEventListener('keyup', event => releaseHeldInput('keyboard', event), true);
-        speedControl.addEventListener('blur', releaseAnyHeldInput);
-        window.addEventListener('blur', releaseAnyHeldInput);
-      }
+      speedLiveSliders.set(id, createLiveSlider(speedControl, {
+        send: position => sendSpeed(id, position),
+      }));
       card.querySelector('[data-stop]').addEventListener('click', () => {
         requestAxisStop(id);
       });
@@ -2501,8 +2483,7 @@
     });
     function emergencyStopAll() {
       for (const id of [1, 2]) {
-        const speedControl = axisCard(id)?.querySelector('[data-speed]');
-        if (speedControl) speedControl.value = 0;
+        zeroSpeedSlider(id);
         const state = speedState.get(id);
         if (state) {
           state.desired = 0;
@@ -2560,39 +2541,22 @@
       }), enabled ? '馬達風扇電源已運轉' : '馬達風扇電源已停止');
     }));
     const nidecSlider = document.querySelector('#nidec-pwm-slider');
-    let nidecSliderPending = null;
-    let nidecSliderSending = false;
-    async function flushNidecSlider() {
-      if (nidecSliderSending) return;
-      nidecSliderSending = true;
-      try {
-        while (nidecSliderPending !== null) {
-          const duty_ns = nidecSliderPending;
-          nidecSliderPending = null;
-          try {
-            await call('/api/nidec-fan/pwm', {method: 'POST', body: JSON.stringify({duty_ns})});
-          } catch (error) {
-            console.error(error);
-            show(error.message || '馬達風扇 PWM 設定失敗', 'error');
-          }
-        }
-      } finally {
-        nidecSliderSending = false;
-        nidecSliderHoldUntil = Date.now() + 2500;
-      }
-    }
-    function sendNidecSlider() {
-      nidecViewOverride = 'manual';
-      nidecSliderHoldUntil = Date.now() + 2500;
-      const fraction = (Number(nidecSlider.value) / 1000) ** 2;
-      document.querySelector('#nidec-pwm-readout').textContent =
-        `設定占空比 ${(fraction * 100).toFixed(1).replace(/\.0$/, '')}%`;
-      nidecSliderPending = Math.round(fraction * NIDEC_PWM_PERIOD_NS);
-      flushNidecSlider();
-    }
-    nidecSlider.addEventListener('pointerdown', () => { nidecSliderActive = true; });
-    nidecSlider.addEventListener('input', () => { nidecSliderActive = true; sendNidecSlider(); });
-    nidecSlider.addEventListener('change', () => { nidecSliderActive = false; sendNidecSlider(); });
+    nidecLiveSlider = createLiveSlider(nidecSlider, {
+      onInput(position) {
+        nidecViewOverride = 'manual';
+        const percent = (position / 1000) ** 2 * 100;
+        document.querySelector('#nidec-pwm-readout').textContent =
+          `設定占空比 ${percent.toFixed(1).replace(/\.0$/, '')}%`;
+      },
+      send(position) {
+        const duty_ns = Math.round((position / 1000) ** 2 * NIDEC_PWM_PERIOD_NS);
+        return call('/api/nidec-fan/pwm', {method: 'POST', body: JSON.stringify({duty_ns})});
+      },
+      onError(error) {
+        console.error(error);
+        show(error.message || '馬達風扇 PWM 設定失敗', 'error');
+      },
+    });
     const nidecFrequency = document.querySelector('#nidec-gate-frequency');
     nidecFrequency.addEventListener('change', () => {
       const hz = Number(nidecFrequency.value);

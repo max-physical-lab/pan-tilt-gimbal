@@ -199,15 +199,21 @@ def test_hardware_controls_start_locked_until_a_fresh_status_arrives() -> None:
     assert "狀態暫時無法更新" in html
 
 
-def test_rate_controls_stop_when_pointer_or_key_is_released() -> None:
+def test_rate_controls_latch_where_released_and_share_the_live_slider() -> None:
     html = _panel()
+    interlocks = (PANEL.parent / "gimbal_control_interlocks.mjs").read_text(encoding="utf-8")
 
-    assert html.count(' data-hold-to-run') == 2
-    assert html.count('放開、滑鼠離開或切到背景時會送出停止命令') == 2
-    assert "pointerup" in html
-    assert "pointercancel" in html
-    assert "releaseHeldInput('keyboard', event)" in html
-    assert "sendSpeed(id, 0)" in html
+    assert "data-hold-to-run" not in html
+    assert "放開、滑鼠離開或切到背景時會送出停止命令" not in html
+    assert html.count("拖動即時生效並停在放開的位置") == 2
+    # one implementation serves the fan slider and both axis sliders
+    assert "export function createLiveSlider" in interlocks
+    assert html.count("createLiveSlider(") == 2  # fan slider and the shared axis loop
+    assert "speedLiveSliders.get(axis.node_id)" in html
+    assert "document.activeElement !== speed" not in html
+    # stop / pagehide / background still zero the slider and the lease
+    assert "window.addEventListener('pagehide', emergencyStopAll)" in html
+    assert "zeroSpeedSlider(id)" in html
 
 
 def test_speed_slider_uses_latest_value_throttle_instead_of_trailing_debounce() -> None:
@@ -293,7 +299,7 @@ def test_control_modes_are_global_and_pose_intent_is_one_coupled_request() -> No
     pose = (PANEL.parent / "gimbal_pose_controls.mjs").read_text(encoding="utf-8")
 
     assert html.count('id="control-mode"') == 1
-    assert html.count('data-speed data-hold-to-run') == 2
+    assert html.count('<input data-speed type="range"') == 2
     assert 'id="pose-pan-target"' in html
     assert 'id="pose-tilt-target"' in html
     assert 'id="pose-t-ref"' in html
