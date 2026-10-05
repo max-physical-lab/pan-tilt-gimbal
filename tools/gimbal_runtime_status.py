@@ -499,7 +499,7 @@ def _health(component: str, unit: dict[str, str]) -> dict[str, Any]:
     if kind == "imu":
         try:
             status = json.loads(Path(COMPONENTS[component]["status_file"]).read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
             status = {}
         if not isinstance(status, dict):
             status = {}

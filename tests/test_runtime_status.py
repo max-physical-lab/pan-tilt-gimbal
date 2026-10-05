@@ -246,6 +246,18 @@ def test_imu_runtime_health_uses_observer_writer_schema_and_deploy_freshness_rul
     assert runtime_status._health("imu-observer", {"ActiveState": "active"})["healthy"] is False
 
 
+def test_imu_runtime_health_treats_invalid_utf8_status_as_unavailable(
+    tmp_path: Path, monkeypatch
+) -> None:
+    status_path = tmp_path / "observer-status.json"
+    status_path.write_bytes(b'{"state":"sampling_52hz",\xff}')
+    monkeypatch.setitem(runtime_status.COMPONENTS["imu-observer"], "status_file", str(status_path))
+
+    assert runtime_status._health("imu-observer", {"ActiveState": "active"}) == {
+        "healthy": False, "status": "unavailable", "fresh": False,
+    }
+
+
 def test_unit_status_includes_systemd_start_failure_fields(monkeypatch) -> None:
     monkeypatch.setattr(
         runtime_status,
