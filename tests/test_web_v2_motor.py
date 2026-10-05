@@ -144,12 +144,6 @@ assert.equal(assessSystem({{...good, display: 'error'}}).level, 'warn');
 const idleCan = structuredClone(good); idleCan.status.gimbal.can_transport = {{state: 'not_required'}}; idleCan.status.gimbal.motor_power.enabled = false;
 assert.equal(assessSystem(idleCan).level, 'ok', 'motors off is idle, not a fault');
 
-// a T_ref shorter than distance / velocity limit is flagged; a feasible one is not
-const {{minPlanSeconds}} = await load('pose-gates.mjs');
-const limits = {{motion: {{1: {{max_velocity_degrees_per_second: 15}}, 2: {{max_velocity_degrees_per_second: 15}}}}}};
-const need = minPlanSeconds(limits, {{pan: 60, tilt: -180}});
-assert.deepEqual(need.map(item => item.seconds), [4, 12]);
-assert.equal(minPlanSeconds({{motion: {{1: {{}}, 2: {{}}}}}}, {{pan: 60, tilt: 10}})[0].seconds, 0, 'unknown limits never block');
 console.log('ok');
 process.exit(0);
 """

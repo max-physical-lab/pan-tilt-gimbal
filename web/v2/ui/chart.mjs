@@ -3,7 +3,10 @@
  * series: {axis: 'left'|'right', color, points: [{x, y}], marker?: 'circle'|'square'|null}
  * axes:   {x: {label, range?}, left: {label, range?, zero?}, right?: {label, range?, zero?}}
  * A series draws a line when marker is null, otherwise markers only. Colours come from CSS tokens.
+ * Optional: series {dash, width, over: {limit, color}} (segments beyond ±limit are redrawn in the
+ * alert colour); spec {hlines: [{axis, y, color, dash, label}], vlines: [{x, color, label}]}.
  */
+export const ALERT_COLOR = '#d62728';
 export const GROUP_COLORS = ['#0173B2', '#DE8F05', '#029E73', '#CC78BC', '#CA9161', '#949494'];
 
 function niceTicks(min, max, count = 5) {
@@ -42,7 +45,8 @@ function marker(ctx, shape, x, y, color) {
   }
 }
 
-export function drawChart(canvas, {series, axes}) {
+export function drawChart(canvas, spec) {
+  const {series, axes} = spec;
   const style = getComputedStyle(canvas);
   const ink = style.getPropertyValue('--mut').trim() || '#666';
   const grid = style.getPropertyValue('--grid').trim() || '#ddd';
@@ -85,20 +89,46 @@ export function drawChart(canvas, {series, axes}) {
 
   ctx.save();
   ctx.beginPath(); ctx.rect(box.l, box.t, w, h); ctx.clip();
-  for (const s of series) {
-    ctx.lineWidth = 1.6;
-    ctx.strokeStyle = s.color;
-    let pen = false;
-    ctx.beginPath();
-    for (const p of s.points) {
-      if (p.y == null) { pen = false; continue; }
-      const x = px(p.x);
-      const y = py(s.axis, p.y);
-      if (s.marker) marker(ctx, s.marker, x, y, s.color);
-      else if (pen) ctx.lineTo(x, y);
-      else { ctx.moveTo(x, y); pen = true; }
-    }
-    if (!s.marker) ctx.stroke();
+  for (const line of spec.hlines || []) {
+    const y = py(line.axis || 'left', line.y);
+    ctx.strokeStyle = line.color; ctx.setLineDash(line.dash || [6, 4]); ctx.lineDashOffset = line.dashOffset || 0; ctx.lineWidth = 1;
+    ctx.beginPath(); ctx.moveTo(box.l, y); ctx.lineTo(box.l + w, y); ctx.stroke();
+    if (line.label) { ctx.fillStyle = line.color; ctx.textAlign = 'left'; ctx.fillText(line.label, box.l + 4 + (line.dx || 0), y - 3); }
   }
+  for (const line of spec.vlines || []) {
+    ctx.strokeStyle = line.color; ctx.setLineDash([2, 3]); ctx.lineWidth = 1;
+    ctx.beginPath(); ctx.moveTo(px(line.x), box.t); ctx.lineTo(px(line.x), box.t + h); ctx.stroke();
+  }
+  ctx.setLineDash([]);
+  ctx.lineDashOffset = 0;
+  for (const s of series) drawSeries(ctx, s, px, py);
   ctx.restore();
+}
+
+function drawSeries(ctx, s, px, py) {
+  ctx.lineWidth = s.width || 1.6;
+  ctx.strokeStyle = s.color;
+  ctx.setLineDash(s.dash || []);
+  let pen = false;
+  ctx.beginPath();
+  for (const p of s.points) {
+    if (p.y == null) { pen = false; continue; }
+    const x = px(p.x);
+    const y = py(s.axis, p.y);
+    if (s.marker) marker(ctx, s.marker, x, y, s.color);
+    else if (pen) ctx.lineTo(x, y);
+    else { ctx.moveTo(x, y); pen = true; }
+  }
+  if (!s.marker) ctx.stroke();
+  if (!s.over || s.marker) return;
+  ctx.strokeStyle = s.over.color || ALERT_COLOR;
+  ctx.setLineDash([]);
+  ctx.beginPath();
+  s.points.forEach((p, index) => {
+    const q = s.points[index - 1];
+    if (index === 0 || p.y == null || q?.y == null || (Math.abs(p.y) <= s.over.limit && Math.abs(q.y) <= s.over.limit)) return;
+    ctx.moveTo(px(q.x), py(s.axis, q.y));
+    ctx.lineTo(px(p.x), py(s.axis, p.y));
+  });
+  ctx.stroke();
 }

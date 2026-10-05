@@ -36,7 +36,7 @@ export function poseGates(snapshot, busy) {
 
 function poseText(snapshot, {captured, referenced, faulted, pathState, path}) {
   const seconds = value => (Number.isFinite(value) ? `${value.toFixed(1)} 秒` : null);
-  if (faulted) return snapshot.fresh ? '姿態控制回報故障，已鎖定新目標。請到診斷頁確認；兩軸恢復 ready／settled 後才能解除參考並重新擷取。' : '最後讀回回報姿態控制故障，且資料已過期。';
+  if (faulted) return snapshot.fresh ? '姿態控制回報故障，已鎖定新目標。故障只會在「關閉再開啟馬達電源」後清除（關電時力矩會放鬆，先確認機構不會因重力擺動）。' : '最後讀回回報姿態控制故障，且資料已過期。';
   if (snapshot.capabilities.t_ref_path_scaling !== true) return '控制服務尚未確認支援 T_ref 姿態路徑；移動按鈕已鎖定。';
   if (!snapshot.fresh) return '位置狀態過期或失聯；恢復新鮮回讀後才可操作。';
   if (referenced.length && !captured) return '參考點只建立了一軸；請解除後重新擷取兩軸。';

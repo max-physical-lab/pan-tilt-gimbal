@@ -6,10 +6,13 @@ import {mountCanPanel} from './can-panel.mjs';
 import {createModeController} from './mode.mjs';
 import {createMotorModel} from './model.mjs';
 import {createPoseController} from './pose.mjs';
+import {mountLimitsPanel} from './limits-panel.mjs';
 import {mountPosePanel} from './pose-panel.mjs';
 import {mountPowerBar} from './power-bar.mjs';
 import {createSpeedController} from './speed.mjs';
 import {createStopController} from './stop.mjs';
+import {createTrajectoryModel} from './trajectory-model.mjs';
+import {mountTrajectoryCharts} from './trajectory-charts.mjs';
 import {AXIS_IDS} from './snapshot.mjs';
 
 const NOTICE_MS = 6000;
@@ -38,13 +41,15 @@ export function mountMotorPage(root) {
   const stopAll = button('全部停止', () => AXIS_IDS.forEach(id => stop.request(id)), {class: 'stop'});
   const axes = h('section', {class: 'card-grid'});
   const poseCard = h('section', {class: 'card'});
+  const chartsCard = h('section', {class: 'card'});
+  const limitsCard = h('section', {class: 'card'});
   const camera = h('section', {class: 'card'});
   const can = h('section', {class: 'card'});
 
   root.append(
     h('header', {class: 'bar'}, h('h1', {}, '馬達控制')), notice, power,
     h('h2', {}, '模式'), h('div', {class: 'row spread'}, modeSwitch.el, modeLabel, stopAll),
-    axes, poseCard,
+    axes, poseCard, chartsCard, limitsCard,
     h('h2', {}, '鏡頭'), camera,
     h('h2', {}, '排程'), can,
   );
@@ -54,7 +59,25 @@ export function mountMotorPage(root) {
     axes.append(card);
     cards[id] = mountAxisCard(card, id, {model, speed, stop, mode: modes.mode});
   }
-  mountPosePanel(poseCard, {model, pose, mode: modes.mode});
+  const trajectory = createTrajectoryModel({model});
+  const limits = mountLimitsPanel(limitsCard, {model, onApplied: () => trajectory.refresh()});
+  let lastParams = '';
+  mountPosePanel(poseCard, {
+    model, pose, mode: modes.mode,
+    hooks: {
+      onParams(values, ready) {
+        const key = JSON.stringify([values, ready]);
+        if (key === lastParams) return;
+        lastParams = key;
+        trajectory.request(values, {ready});
+      },
+      beforeMove: () => trajectory.beginRun(),
+      moveFailed: () => { trajectory.abortRun(); lastParams = ''; },
+      retargeted: () => trajectory.note('已替換為新目標：規劃曲線是原目標的規劃，實測曲線是實際走過的軌跡。'),
+    },
+  });
+  mountTrajectoryCharts(chartsCard, {trajectory});
+  model.snapshot.subscribe(snapshot => trajectory.observe(snapshot));
   mountCamera(camera, {model});
   mountCanPanel(can, {model});
 
@@ -65,6 +88,7 @@ export function mountMotorPage(root) {
     modeSwitch.set(modes.mode.get());
     modeSwitch.setDisabled(!modes.canSwitch());
     axes.hidden = modes.mode.get() === 'pose';
+    chartsCard.hidden = limitsCard.hidden = modes.mode.get() !== 'pose';
   };
   for (const store of [modes.mode, model.snapshot, model.busy, pose.transition]) store.subscribe(renderMode);
 

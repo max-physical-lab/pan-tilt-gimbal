@@ -7,7 +7,11 @@ const numberInput = (props, value) => h('input', {type: 'number', value, ...prop
 const field = (label, input) => h('label', {}, h('span', {class: 'l'}, label), input);
 
 /** Mode B panel: target angles, the speed scale (1/T_ref), the update rate, and the path buttons. */
-export function mountPosePanel(root, {model, pose, mode}) {
+/**
+ * hooks: onParams(values, ready) when the plan inputs change; beforeMove() -> Promise<boolean> to
+ * freeze the preview; moveFailed(); retargeted().
+ */
+export function mountPosePanel(root, {model, pose, mode, hooks = {}}) {
   const pan = numberInput({step: 0.1}, 0);
   const tilt = numberInput({step: 0.1}, 0);
   const tRef = numberInput({min: 0.05, max: 3600, step: 0.05}, 3);
@@ -17,15 +21,20 @@ export function mountPosePanel(root, {model, pose, mode}) {
   const progress = h('progress', {max: 1, value: 0});
   const values = () => ({pan: Number(pan.value), tilt: Number(tilt.value), tRef: Number(tRef.value), rate: Number(rate.value)});
   const capture = button('擷取參考位置', () => pose.capture());
-  const move = button('開始', () => pose.move(values()), {class: 'primary'});
-  const retarget = button('替換目標', () => pose.retarget(values()));
+  const move = button('開始', async () => {
+    await hooks.beforeMove?.();
+    if (!(await pose.move(values()))) hooks.moveFailed?.();
+  }, {class: 'primary'});
+  const retarget = button('替換目標', async () => {
+    if (await pose.retarget(values())) hooks.retargeted?.();
+  });
   const cancel = button('平滑停止', () => pose.cancel(), {class: 'stop'});
   const release = button('解除參考', () => pose.release());
   root.append(
     h('div', {class: 'fields'}, field('Pan 相對目標 °', pan), field('Tilt 相對目標 °', tilt), field('T_ref 秒', tRef), field('位置更新率', rate)),
     scale, progress, h('div', {class: 'row'}, capture, move, retarget, cancel, release), text,
   );
-  tRef.addEventListener('input', renderScale);
+  for (const input of [pan, tilt, tRef, rate]) input.addEventListener('input', () => { renderScale(); hooks.onParams?.(values(), true); });
 
   function renderScale() {
     const seconds = Number(tRef.value);
@@ -64,6 +73,7 @@ export function mountPosePanel(root, {model, pose, mode}) {
     progress.hidden = !(gates.active && Number.isFinite(path?.duration_seconds) && path.duration_seconds > 0);
     progress.value = progress.hidden ? 0 : Math.min(1, (path.elapsed_seconds || 0) / path.duration_seconds);
     text.textContent = gates.text;
+    hooks.onParams?.(values(), gates.captured && !gates.active && !gates.faulted);
   }
 
   renderScale();

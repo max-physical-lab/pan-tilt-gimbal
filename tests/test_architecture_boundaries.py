@@ -475,7 +475,7 @@ def test_collaborators_only_reach_private_api_state_members_that_exist() -> None
 REVIEW_LINE_THRESHOLD = 500
 REVIEWED_LARGE_MODULES = {
     "tools/gimbal_control_api.py": 5700,
-    "tools/gimbal_release.py":     5097,
+    "tools/gimbal_release.py":     5102,
     "src/gimbalctl/gimbal_sweep_runtime.py": 1850,
     "tools/gimbal_fan_api_deploy.py": 1800,
     "src/gimbalctl/motion_runtime.py": 1750,
@@ -484,7 +484,7 @@ REVIEWED_LARGE_MODULES = {
     "tools/gimbal_control_runtime_deploy.py": 1550,
     "tools/gimbal_tft_display.py": 1550,
     "tools/gimbal_tft_status_deploy.py": 1500,
-    "tools/gimbal_tailnet_panel_deploy.py":     1401,
+    "tools/gimbal_tailnet_panel_deploy.py":     1406,
     "src/gimbalctl/gimbal_can.py": 1300,
     "tools/gimbal_imu_motion_test.py": 1300,
     "tools/gimbal_imu_observer.py": 1300,
@@ -492,7 +492,7 @@ REVIEWED_LARGE_MODULES = {
     "tools/gimbal_panel.py": 900,
     "src/gimbalctl/encoder_feedback.py": 854,
     "src/gimbalctl/auto_return_encoder_capture.py": 800,
-    "tools/gimbal_runtime_status.py":      798,
+    "tools/gimbal_runtime_status.py":      803,
     "src/gimbalctl/operator_motion_path.py": 540,
     "src/gimbalctl/phase1_study_archive.py": 650,
     "src/gimbalctl/stationary_encoder_capture.py": 650,
