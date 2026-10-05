@@ -382,6 +382,9 @@ def test_control_runtime_artifact_closure_covers_api_imports_and_runtime_identit
     assert "src/gimbalctl/motion_duration_study_runtime.py" not in release_artifacts
     assert "src/gimbalctl/f5_speed_scale.py" not in release_artifacts
     assert "src/gimbalctl/motion_duration_study_archive.py" in release_artifacts
+    for retired in release.RETIRED_CONTROL_RUNTIME_PATHS:
+        assert retired not in release_artifacts
+        assert release.component_for_path(retired) == "gimbal-control-runtime"
 
     coordinator = "src/gimbalctl/phase1_study_coordinator.py"
     coordinator_imports = _local_control_api_import_closure(coordinator)

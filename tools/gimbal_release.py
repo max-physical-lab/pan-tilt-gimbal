@@ -1052,7 +1052,14 @@ REMOTE_UNIT_ALLOWLIST = frozenset(
     for unit, _action in allowed
 )
 
-CONTROL_RUNTIME_PATHS = set(CONTROL_RUNTIME_ARTIFACTS) | {
+# Source files deleted from the control-runtime closure. They are never
+# transferred; they stay classified so a plan whose base predates their
+# retirement can still describe the deletion instead of refusing as unmapped.
+RETIRED_CONTROL_RUNTIME_PATHS = frozenset({
+    "src/gimbalctl/motion_speed_ladder_runtime.py",
+    "src/gimbalctl/motion_duration_study_runtime.py",
+})
+CONTROL_RUNTIME_PATHS = set(CONTROL_RUNTIME_ARTIFACTS) | RETIRED_CONTROL_RUNTIME_PATHS | {
     # Read-only API startup guard is interpreted by the runtime release tool
     # but is not transferred as an application artifact.
     "tools/gimbal_control_start_guard.py",
