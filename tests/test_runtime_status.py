@@ -12,6 +12,7 @@ import pytest
 from tools import gimbal_release as release
 from tools import gimbal_release_status as release_status
 from tools import gimbal_release_status_identity as status_identity
+from tools import gimbal_imu_observer_deploy as observer_deploy
 from tools import gimbal_runtime_status as runtime_status
 
 
@@ -208,6 +209,41 @@ def test_legacy_release_backtrace_requires_release_id_and_full_hashes() -> None:
 def test_status_helper_content_pin_matches_reviewed_source() -> None:
     helper = Path(__file__).parents[1] / release_status.RUNTIME_STATUS_HELPER
     assert hashlib.sha256(helper.read_bytes()).hexdigest() == release_status.RUNTIME_STATUS_HELPER_SHA256
+
+
+def test_imu_runtime_health_uses_observer_writer_schema_and_deploy_freshness_rules(
+    tmp_path: Path, monkeypatch
+) -> None:
+    status_path = tmp_path / "observer-status.json"
+    monkeypatch.setitem(runtime_status.COMPONENTS["imu-observer"], "status_file", str(status_path))
+    monkeypatch.setattr(runtime_status.time, "monotonic", lambda: 100.0)
+    assert runtime_status.IMU_MIN_SAMPLE_RATE_HZ == observer_deploy.MIN_SAMPLE_RATE_HZ
+    assert runtime_status.IMU_MAX_SAMPLE_RATE_HZ == observer_deploy.MAX_SAMPLE_RATE_HZ
+    assert runtime_status.IMU_MAX_SAMPLE_AGE_SECONDS == 0.15
+    assert runtime_status.IMU_MAX_STATUS_AGE_SECONDS == 2.5
+
+    status = {
+        "state": "sampling_52hz",
+        "status_monotonic": 99.0,
+        "sample_age_seconds": 0.02,
+        "latest": {"metrics": {"gyro_sample_rate_hz": 52.7, "accel_sample_rate_hz": 53.0}},
+    }
+    status_path.write_text(json.dumps(status), encoding="utf-8")
+    health = runtime_status._health("imu-observer", {"ActiveState": "active"})
+    assert health == {"healthy": True, "status": "sampling_52hz", "fresh": True}
+
+    # The status writer does not publish a top-level `fresh`; health must be
+    # derived from its status/sample timestamps and measured channel rates.
+    status["sample_age_seconds"] = 0.16
+    status_path.write_text(json.dumps(status), encoding="utf-8")
+    assert runtime_status._health("imu-observer", {"ActiveState": "active"}) == {
+        "healthy": False, "status": "sampling_52hz", "fresh": False,
+    }
+
+    status["sample_age_seconds"] = 0.02
+    status["latest"]["metrics"]["gyro_sample_rate_hz"] = 10.0
+    status_path.write_text(json.dumps(status), encoding="utf-8")
+    assert runtime_status._health("imu-observer", {"ActiveState": "active"})["healthy"] is False
 
 
 def test_unit_status_includes_systemd_start_failure_fields(monkeypatch) -> None:

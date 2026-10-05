@@ -6,6 +6,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -23,6 +24,10 @@ STARTUP_JOURNAL_MAX_BYTES = 16 * 1024
 STARTUP_JOURNAL_TIMEOUT_SECONDS = 1.5
 GPIO17_READBACK_MAX_BYTES = 512
 GPIO17_READBACK_TIMEOUT_SECONDS = 1.0
+IMU_MIN_SAMPLE_RATE_HZ = 45.0
+IMU_MAX_SAMPLE_RATE_HZ = 58.0
+IMU_MAX_SAMPLE_AGE_SECONDS = 0.15
+IMU_MAX_STATUS_AGE_SECONDS = 2.5
 COMPONENTS: dict[str, dict[str, Any]] = {
     "tailnet-panel": {
         "unit": "pan-tilt-gimbal-panel.service",
@@ -496,9 +501,41 @@ def _health(component: str, unit: dict[str, str]) -> dict[str, Any]:
             status = json.loads(Path(COMPONENTS[component]["status_file"]).read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
             status = {}
+        if not isinstance(status, dict):
+            status = {}
         state = status.get("state")
-        fresh = status.get("fresh") is True
-        healthy = state == "sampling_52hz" and fresh
+        latest = status.get("latest")
+        metrics = latest.get("metrics") if isinstance(latest, dict) else None
+        metrics = metrics if isinstance(metrics, dict) else {}
+        gyro_rate = metrics.get("gyro_sample_rate_hz")
+        accel_rate = metrics.get("accel_sample_rate_hz")
+        sample_age = status.get("sample_age_seconds")
+        status_monotonic = status.get("status_monotonic")
+        now = time.monotonic()
+        status_age = (
+            now - status_monotonic
+            if isinstance(status_monotonic, (int, float))
+            and not isinstance(status_monotonic, bool)
+            and math.isfinite(status_monotonic)
+            else float("inf")
+        )
+        fresh = (
+            state == "sampling_52hz"
+            and isinstance(sample_age, (int, float))
+            and not isinstance(sample_age, bool)
+            and math.isfinite(sample_age)
+            and 0 <= sample_age <= IMU_MAX_SAMPLE_AGE_SECONDS
+            and 0 <= status_age <= IMU_MAX_STATUS_AGE_SECONDS
+            and isinstance(gyro_rate, (int, float))
+            and not isinstance(gyro_rate, bool)
+            and math.isfinite(gyro_rate)
+            and IMU_MIN_SAMPLE_RATE_HZ <= gyro_rate <= IMU_MAX_SAMPLE_RATE_HZ
+            and isinstance(accel_rate, (int, float))
+            and not isinstance(accel_rate, bool)
+            and math.isfinite(accel_rate)
+            and IMU_MIN_SAMPLE_RATE_HZ <= accel_rate <= IMU_MAX_SAMPLE_RATE_HZ
+        )
+        healthy = fresh
         return {"healthy": healthy, "status": state or "unavailable", "fresh": fresh}
     if kind == "camera":
         try:
