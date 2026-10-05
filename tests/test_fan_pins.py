@@ -59,3 +59,16 @@ def test_swapping_pwm_and_tach_pins_is_a_one_line_config_change(tmp_path: Path) 
 def test_explicit_pin_file_that_is_missing_fails_closed(tmp_path: Path) -> None:
     with pytest.raises(PinConfigError, match="not found"):
         load_fan_pins(tmp_path / "absent.json")
+
+
+def test_every_fan_artifact_list_agrees() -> None:
+    from tools import gimbal_fan_api_deploy, gimbal_release, gimbal_runtime_status
+
+    status_components = next(
+        value for name, value in vars(gimbal_runtime_status).items()
+        if isinstance(value, dict) and "fan-control" in value
+    )
+    expected = tuple(gimbal_fan_api_deploy.ARTIFACT_PATHS)
+    assert tuple(gimbal_release.FAN_CONTROL_ARTIFACTS) == expected
+    assert tuple(status_components["fan-control"]["artifacts"]) == expected
+    assert {"src/gimbalctl/fan_pins.py", "deploy/fan-pins.json"} <= gimbal_release.FAN_PATHS
