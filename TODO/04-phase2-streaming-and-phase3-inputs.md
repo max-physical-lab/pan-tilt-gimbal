@@ -4,6 +4,8 @@
 
 Lyra 最新記錄的 control-runtime source 為 `f2d4345`，healthy/active、0 個 artifact 差異；該閒置 readback 沒有做 Phase 1 運動驗收。Phase 1 production study 已有 rate-only 與 rate-qualified `T_ref` search stage，但實機 qualification 尚未完成。Phase 2 的 intent/mailbox/filter/coordinator 離線基礎已存在；production use case、唯一 CAN owner-bound F5 sink、expiry/safety/handoff 行為及端到端驗收仍未完成。獨立的離線 contract/domain 工作可先進行；production sink 接線及串流實機測試仍以 Phase 1 硬體 qualification 通過為前置。Phase 3 vision/mobile/joystick adapters 依賴驗收完成的 Phase 2 stream contract 與 sink，尚未開始。
 
+2026-10-05 離線 source milestone：新增 `position_stream_f5_mapping.py`，將 fresh ACTIVE filtered decision 與明確的雙軸 reference/profile snapshots 映射為 F5 座標。此純 collaborator 在雙軸都通過 reference identity/epoch、已配置 soft limits、目標限制與 F5 可表示性後才回傳結果；拒絕時不裁切、不回傳部分軸，並原樣保留 degraded quality metadata。Release classifier 將它歸為 unsupported `experiment-evidence`，且不屬於 runtime closure。此 milestone 沒有 production consumer、唯一 CAN owner sink、安全/handoff/expiry integration、實機測試或 Phase 3 adapter；Phase 2 production gate 仍未完成。
+
 本文較早的 `c26fd35`、`d252fbb` 段落是當時 readback 的歷史快照；其中 Phase 1 study「尚無 production composition」等舊判斷已由後續部署取代。它們仍可作為各自時間點的證據，不應用來描述目前程式或部署狀態。
 
 依賴方向、模組責任與 review gate 遵守 [05 — 軟體架構與檔案責任](05-software-architecture-and-file-scope.md)。

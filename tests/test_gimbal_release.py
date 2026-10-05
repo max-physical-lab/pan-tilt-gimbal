@@ -1227,6 +1227,9 @@ def test_control_runtime_api_facade_and_local_panel_paths_have_explicit_owners()
     assert release.component_for_path("tools/phase1_encoder_archive_report.py") == "operator-tools"
     assert release.component_for_path("src/gimbalctl/phase1_study_coordinator.py") == "gimbal-control-runtime"
     assert release.component_for_path("src/gimbalctl/position_stream_coordinator.py") == "experiment-evidence"
+    assert release.component_for_path("src/gimbalctl/position_stream_f5_mapping.py") == "experiment-evidence"
+    assert "src/gimbalctl/position_stream_f5_mapping.py" not in release.CONTROL_RUNTIME_ARTIFACTS
+    assert "src/gimbalctl/position_stream_f5_mapping.py" not in release.CONTROL_RUNTIME_PATHS
     assert release.COMPONENTS["experiment-evidence"]["supported"] is False
     assert release.COMPONENTS["gimbal-control-runtime"]["supported"] is True
     assert release.COMPONENTS["gimbal-api"]["supported"] is False

@@ -951,6 +951,7 @@ EXPERIMENT_SOURCE_PATHS = {
     "src/gimbalctl/motion_study_archive.py",
     "src/gimbalctl/motion_study_metrics.py",
     "src/gimbalctl/position_stream_coordinator.py",
+    "src/gimbalctl/position_stream_f5_mapping.py",
     "src/gimbalctl/position_stream_filter.py",
     "src/gimbalctl/position_stream_intent.py",
     "src/gimbalctl/position_stream_mailbox.py",
