@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -174,6 +175,61 @@ def test_motor_owner_rejects_unconfirmed_not_required_or_active_axis() -> None:
     motor["safety"]["axes"]["2"]["active"] = False  # type: ignore[index]
     motor["readiness"]["power_evidence"]["gpio17_high"] = True  # type: ignore[index]
     assert not deploy._motor_can_owner_is_safe(motor)
+
+
+def test_boot_loaded_nidec_overlay_is_detected_from_open_drain_gpio18(monkeypatch) -> None:
+    monkeypatch.setattr(deploy, "_overlay_loaded", lambda name: False)
+    monkeypatch.setattr(
+        deploy,
+        "_gpio_pwm_chips",
+        lambda gpio: [{"chip": "/sys/class/pwm/pwmchip0", "gpio": gpio, "flags": 6}],
+    )
+
+    assert deploy._nidec_pwm_overlay_active()
+
+    monkeypatch.setattr(
+        deploy,
+        "_gpio_pwm_chips",
+        lambda gpio: [{"chip": "/sys/class/pwm/pwmchip0", "gpio": gpio, "flags": 0}],
+    )
+    assert not deploy._nidec_pwm_overlay_active()
+
+
+def test_live_pwm_overlay_is_preserved_if_compiled_bytes_match(tmp_path: Path, monkeypatch) -> None:
+    source = tmp_path / "overlay.dts"
+    destination = tmp_path / "overlay.dtbo"
+    source.write_text("/dts-v1/;", encoding="ascii")
+    destination.write_bytes(b"same-overlay")
+
+    def compile_overlay(args: list[str], *, timeout: float) -> SimpleNamespace:
+        del timeout
+        output = Path(args[args.index("-o") + 1])
+        output.write_bytes(b"same-overlay")
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(deploy, "_run", compile_overlay)
+
+    assert not deploy._compile_overlay(source, destination, preserve_active=True)
+    assert destination.read_bytes() == b"same-overlay"
+
+
+def test_live_pwm_overlay_refuses_to_replace_changed_device_tree(tmp_path: Path, monkeypatch) -> None:
+    source = tmp_path / "overlay.dts"
+    destination = tmp_path / "overlay.dtbo"
+    source.write_text("/dts-v1/;", encoding="ascii")
+    destination.write_bytes(b"old-overlay")
+
+    def compile_overlay(args: list[str], *, timeout: float) -> SimpleNamespace:
+        del timeout
+        output = Path(args[args.index("-o") + 1])
+        output.write_bytes(b"new-overlay")
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(deploy, "_run", compile_overlay)
+
+    with pytest.raises(deploy.DeployError, match="refusing to replace its live device tree"):
+        deploy._compile_overlay(source, destination, preserve_active=True)
+    assert destination.read_bytes() == b"old-overlay"
 
 
 def test_previous_cpu_fan_profile_is_read_without_reinterpreting_values() -> None:

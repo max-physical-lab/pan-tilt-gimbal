@@ -927,18 +927,26 @@ def _append_boot_config(config: Path, *, w1_already_configured: bool) -> None:
     os.replace(temporary, config)
 
 
-def _compile_overlay(source: Path, destination: Path) -> None:
+def _compile_overlay(source: Path, destination: Path, *, preserve_active: bool = False) -> bool:
     with tempfile.NamedTemporaryFile(prefix="gimbal-nidec-overlay-", suffix=".dtbo", delete=False) as temporary:
         output = Path(temporary.name)
     try:
         result = _run(["dtc", "-q", "-@", "-I", "dts", "-O", "dtb", "-o", str(output), str(source)], timeout=15)
         if result.returncode or not output.is_file() or output.stat().st_size == 0:
             raise DeployError("dtc could not compile the Nidec open-drain PWM overlay")
+        compiled = output.read_bytes()
+        if destination.is_file() and destination.read_bytes() == compiled:
+            return False
+        if preserve_active:
+            raise DeployError(
+                "the active Nidec PWM overlay differs from the candidate; refusing to replace its live device tree"
+            )
         _ensure_safe_parent(destination)
         staged = destination.with_name(destination.name + ".gimbal-new")
-        shutil.copyfile(output, staged)
+        staged.write_bytes(compiled)
         staged.chmod(0o644)
         os.replace(staged, destination)
+        return True
     finally:
         output.unlink(missing_ok=True)
 
@@ -962,6 +970,18 @@ def _overlay_loaded(name: str) -> bool:
     if result.returncode:
         raise DeployError("cannot read the currently loaded runtime overlays")
     return any(re.search(rf"(?:^|[\s_]){re.escape(name)}(?:$|[\s,])", line) for line in result.stdout.decode("utf-8", "replace").splitlines())
+
+
+def _nidec_pwm_overlay_active() -> bool:
+    """Recognize both runtime dtoverlay entries and boot-applied PWM devices."""
+
+    try:
+        if _overlay_loaded(OVERLAY_NAME):
+            return True
+    except DeployError:
+        pass
+    chips = _gpio_pwm_chips(18)
+    return len(chips) == 1 and chips[0].get("flags") == OPEN_DRAIN_FLAGS
 
 
 def _write_release_files(release_dir: Path, commit: str, release_id: str, hashes: dict[str, str]) -> None:
@@ -1092,7 +1112,7 @@ def _snapshot(release_id: str, config: Path, overlays: Path) -> tuple[str, dict[
     old_fan = _api_status()
     snapshots["cpu_settings_before"] = _cpu_settings(old_fan)
     snapshots["nidec_fan_status_before"] = _nidec_status()
-    snapshots["nidec_overlay_loaded_before"] = _overlay_loaded(OVERLAY_NAME)
+    snapshots["nidec_overlay_loaded_before"] = _nidec_pwm_overlay_active()
     snapshots["w1_overlay_loaded_before"] = _overlay_loaded(W1_OVERLAY_NAME)
     record = _seal({"schema": "pan-tilt-gimbal.fan-release-backup.v1", "release_id": release_id, "snapshots": snapshots}, "record_sha256")
     (backup_dir / "snapshot.json").write_text(json.dumps(record, indent=2, sort_keys=True) + "\n", encoding="utf-8")
@@ -1203,7 +1223,7 @@ def _runtime_checks(release_id: str, commit: str, hashes: dict[str, str], state:
     checks["preserved_service_states_unchanged"] = isinstance(before, dict) and services_now == before
     try:
         config, overlays = _boot_paths()
-        checks["nidec_pwm_overlay_is_loaded_and_persistent"] = _overlay_loaded(OVERLAY_NAME) and _config_contains_overlay(config, OVERLAY_NAME) and (overlays / f"{OVERLAY_NAME}.dtbo").is_file()
+        checks["nidec_pwm_overlay_is_loaded_and_persistent"] = _nidec_pwm_overlay_active() and _config_contains_overlay(config, OVERLAY_NAME) and (overlays / f"{OVERLAY_NAME}.dtbo").is_file()
         checks["one_wire_overlay_is_persistent"] = _config_contains_overlay(config, W1_OVERLAY_NAME)
         evidence["boot_config"] = str(config)
         evidence["overlay_directory"] = str(overlays)
@@ -1295,10 +1315,15 @@ def _remote_apply(release_id: str, commit: str, hashes: dict[str, str], candidat
         release_dir = _install_release(release_id, commit, hashes, candidate)
         _atomic_service_file(candidate / UNIT_RELATIVE_PATH)
         overlay_path = overlays / f"{OVERLAY_NAME}.dtbo"
-        _compile_overlay(candidate / OVERLAY_RELATIVE_PATH, overlay_path)
+        nidec_overlay_active = _nidec_pwm_overlay_active()
+        _compile_overlay(
+            candidate / OVERLAY_RELATIVE_PATH,
+            overlay_path,
+            preserve_active=nidec_overlay_active,
+        )
         w1_existing = _config_contains_overlay(config, W1_OVERLAY_NAME)
         _append_boot_config(config, w1_already_configured=w1_existing)
-        if not _overlay_loaded(OVERLAY_NAME):
+        if not _nidec_pwm_overlay_active():
             _load_dtoverlay(OVERLAY_NAME, overlays, load=True)
             new_overlay_added = True
         if not _overlay_loaded(W1_OVERLAY_NAME):
