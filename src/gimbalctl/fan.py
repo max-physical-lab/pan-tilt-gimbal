@@ -570,6 +570,22 @@ class TachometerMonitor:
                     signal_level_error = f"unexpected GPIO value {value!r}"
             except Exception as exc:
                 signal_level_error = f"{type(exc).__name__}: {exc}"
+        if error is not None:
+            signal_state = "monitor_error"
+        elif not worker or not worker.is_alive():
+            signal_state = "worker_stopped"
+        elif request is None:
+            signal_state = "line_not_acquired"
+        elif fresh:
+            signal_state = "pulses_detected"
+        elif events:
+            signal_state = "pulses_stale"
+        elif signal_level == 1:
+            signal_state = "high_without_falling_edges"
+        elif signal_level == 0:
+            signal_state = "low_without_falling_edges"
+        else:
+            signal_state = "signal_level_unavailable"
         return {
             "gpio": self._line,
             "available": fresh,
@@ -583,6 +599,7 @@ class TachometerMonitor:
             "signal_level": signal_level,
             "signal_level_name": signal_level_name,
             "signal_level_error": signal_level_error,
+            "signal_state": signal_state,
         }
 
     def _run(self) -> None:
