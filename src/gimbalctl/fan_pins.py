@@ -74,7 +74,7 @@ class FanPins:
     nidec_pwm: int = 23
     nidec_tach: int = 18
     nidec_power_gate: int = 13
-    nidec_probes: int = 12
+    nidec_probes: int = 16
 
     def as_dict(self) -> dict[str, int]:
         return asdict(self)

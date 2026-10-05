@@ -11,7 +11,7 @@ StateDirectory=pan-tilt-gimbal-fan-api
 StateDirectoryMode=0700
 WorkingDirectory=/opt/pan-tilt-gimbal-fan-api/current
 EnvironmentFile=/var/lib/pan-tilt-gimbal-fan-api/release.env
-Environment=GIMBAL_FAN_OUTPUT=gpio_on_off
+Environment=GIMBAL_FAN_OUTPUT=hardware_pwm
 ExecStartPre=/usr/bin/test -s /opt/pan-tilt-gimbal-fan-api/current/tools/gimbal_fan_api.py
 ExecStart=/usr/bin/python3 /opt/pan-tilt-gimbal-fan-api/current/tools/gimbal_fan_api.py --host 100.99.30.38 --port 8766 --state-dir /var/lib/pan-tilt-gimbal-fan-api
 ExecStopPost=/usr/bin/python3 /opt/pan-tilt-gimbal-fan-api/current/tools/gimbal_fan_failsafe.py --all

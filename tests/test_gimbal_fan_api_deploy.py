@@ -81,7 +81,7 @@ def test_boot_config_update_preserves_existing_managed_one_wire_overlay(tmp_path
         f"{deploy.CONFIG_BEGIN}\n"
         "[all]\n"
         "dtoverlay=gimbal-nidec-pwm,gpio=18\n"
-        "dtoverlay=w1-gpio,gpiopin=12\n"
+        "dtoverlay=w1-gpio,gpiopin=16\n"
         f"{deploy.CONFIG_END}\n",
         encoding="utf-8",
     )
@@ -89,14 +89,14 @@ def test_boot_config_update_preserves_existing_managed_one_wire_overlay(tmp_path
     deploy._append_boot_config(config, w1_already_configured=True)
 
     updated = config.read_text(encoding="utf-8")
-    assert updated.count("dtoverlay=w1-gpio,gpiopin=12") == 1
+    assert updated.count("dtoverlay=w1-gpio,gpiopin=16") == 1
     assert deploy._config_contains_overlay(config, "w1-gpio")
 
 
 def test_boot_config_update_does_not_duplicate_external_one_wire_overlay(tmp_path: Path) -> None:
     config = tmp_path / "config.txt"
     config.write_text(
-        "dtoverlay=w1-gpio,gpiopin=12\n"
+        "dtoverlay=w1-gpio,gpiopin=16\n"
         f"{deploy.CONFIG_BEGIN}\n"
         "[all]\n"
         "dtoverlay=gimbal-nidec-pwm\n"
@@ -107,7 +107,7 @@ def test_boot_config_update_does_not_duplicate_external_one_wire_overlay(tmp_pat
     deploy._append_boot_config(config, w1_already_configured=True)
 
     updated = config.read_text(encoding="utf-8")
-    assert updated.count("dtoverlay=w1-gpio,gpiopin=12") == 1
+    assert updated.count("dtoverlay=w1-gpio,gpiopin=16") == 1
     assert deploy._config_contains_overlay(config, "w1-gpio")
 
 

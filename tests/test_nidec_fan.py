@@ -237,7 +237,7 @@ def test_w1_source_requires_two_crc_valid_probes_and_uses_the_hottest(tmp_path: 
 
     assert source() == 52.5
     status = source.status()
-    assert status["gpio"] == 12
+    assert status["gpio"] == 16
     assert status["expected_count"] == 2
     assert status["all_available"] is True
     assert [item["temperature_c"] for item in status["readings"]] == [46.25, 52.5]
