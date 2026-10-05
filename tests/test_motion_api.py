@@ -31,7 +31,6 @@ import gimbal_control_api as control_api_module
 from gimbal_control_api import (
     ApiState,
     Handler,
-    SweepRuntimeError,
     _next_due_position_speed_axis,
     _parse_motion_waypoints,
 )
@@ -643,7 +642,6 @@ def test_stationary_capture_reservation_blocks_all_motion_experiment_starts() ->
             "message": "stationary Encoder capture owns CAN polling",
         },
         motion_duration_study_runtime=Runtime(),
-        motion_speed_ladder_runtime=Runtime(),
         experiment_runtime=Runtime(),
     )
     server, thread, base_url = _serve_api(state)
@@ -651,7 +649,6 @@ def test_stationary_capture_reservation_blocks_all_motion_experiment_starts() ->
         ("/api/experiment/motion-duration-study", {
             "action": "start", "waypoints": [{"pan_degrees": 1, "tilt_degrees": 2}],
         }),
-        ("/api/experiment/motion-speed-ladder", {"action": "start", "seed": 1}),
         ("/api/experiment/sine-matrix", {"action": "start", "seed": 1}),
     )
     try:
@@ -726,7 +723,6 @@ def test_api_close_cancels_capture_before_dropping_owner_and_retains_owner_if_wo
     api.auto_return_encoder_capture = SimpleNamespace(
         status=lambda: SimpleNamespace(as_dict=lambda: {"state": "idle", "evidence": None})
     )
-    api.motion_speed_ladder_runtime = SimpleNamespace(close=lambda **_kwargs: None)
     api.motion_duration_study_runtime = SimpleNamespace(close=lambda **_kwargs: None)
     api.experiment_runtime = SimpleNamespace(close=lambda **_kwargs: None)
     api.motion_runtime = SimpleNamespace(has_active_motion=lambda *_args: False)
@@ -1212,10 +1208,10 @@ def test_motor_power_observation_time_starts_after_gpio_read(
     assert api._motion_motor_power_state(now=10.2) == (True, None)
 
 
-def test_speed_ladder_compensates_empirical_tilt_rpm_bias() -> None:
+def test_duration_study_preserves_f5_speed_scale_compensation() -> None:
     api = bare_api()
     api._experiment_session_id = "session"
-    api._experiment_motion_mode = "motion_speed_ladder"
+    api._experiment_motion_mode = "motion_duration_study"
     calls: list[tuple[int, float, float]] = []
 
     class _MotionRuntime:
@@ -1240,13 +1236,13 @@ def test_speed_ladder_compensates_empirical_tilt_rpm_bias() -> None:
 
     api.motion_runtime = _MotionRuntime()
 
-    result = api._motion_speed_ladder_set_velocity_caps("session", {1: 15.0, 2: 15.0})
+    result = api._motion_duration_study_set_velocity_caps("session", {1: 15.0, 2: 15.0})
 
     assert calls == [(1, 15.0, 1.0), (2, 15.0, 0.9)]
     assert result["axes"]["2"]["f5_speed_command_scale"] == 0.9
 
     calls.clear()
-    result = api._motion_speed_ladder_set_velocity_caps(
+    result = api._motion_duration_study_set_velocity_caps(
         "session",
         {1: 30.0, 2: 15.0},
         command_scale_by_axis={1: 0.966667},
@@ -1254,51 +1250,6 @@ def test_speed_ladder_compensates_empirical_tilt_rpm_bias() -> None:
 
     assert calls == [(1, 30.0, 0.966667), (2, 15.0, 0.9)]
     assert result["axes"]["1"]["f5_speed_command_scale"] == 0.966667
-
-
-@pytest.mark.parametrize(
-    ("can_enabled", "expected_ready"),
-    [(True, True), (False, True), (None, False)],
-)
-def test_speed_ladder_preflight_accepts_relaxed_idle_drives_and_rejects_unknown_state(
-    monkeypatch: pytest.MonkeyPatch,
-    can_enabled: bool | None,
-    expected_ready: bool,
-) -> None:
-    api = bare_api()
-    api._experiment_session_id = "session"
-    api._experiment_motion_mode = "motion_speed_ladder"
-    api.experiment_runtime = SimpleNamespace(snapshot=lambda: {"state": "idle"})
-    api.system_health_snapshot = lambda: {
-        "age_seconds": 0.1,
-        "undervoltage_now": False,
-        "throttled_now": False,
-        "temperature_c": 58.0,
-    }
-    monkeypatch.setattr(
-        "gimbal_control_api._read_imu_observer_status",
-        lambda: {"fresh": True, "gyro_data_fresh": True, "accel_data_fresh": True},
-    )
-    api.motor_status = lambda **kwargs: {
-        "axes": [
-            {
-                "node_id": node_id,
-                "online": True,
-                "can_enabled": can_enabled,
-                "collision": False,
-                "speed_rpm": 0,
-            }
-            for node_id in (1, 2)
-        ]
-    }
-
-    result = api._motion_speed_ladder_preflight()
-
-    assert result["ready"] is expected_ready
-    if can_enabled is False:
-        assert result["initially_disabled_axes"] == [1, 2]
-    if can_enabled is None:
-        assert result["reason"] == "axis_1_is_not_idle_or_state_unknown"
 
 
 def test_api_starts_path_under_one_owner_and_clears_both_speed_leases() -> None:
@@ -1340,7 +1291,7 @@ def test_api_allows_requested_path_duration_only_for_active_research_owner() -> 
             now=0.0,
         )
     api._experiment_session_id = "session-1"
-    api._experiment_motion_mode = "motion_speed_ladder"
+    api._experiment_motion_mode = "motion_duration_study"
 
     result = api.set_planned_waypoints(
         [{1: 10.0, 2: 10.0}],
@@ -2333,7 +2284,7 @@ def test_operator_t_ref_adapter_explicitly_rejects_retiming_an_active_target() -
         ),
     ),
 )
-def test_experiment_stop_uses_live_path_state_not_stale_path_summary(
+def test_duration_study_stop_uses_live_path_state_not_stale_path_summary(
     path_state: str,
     axis_states: dict[str, dict[str, object]],
     expected_stops: list[int],
@@ -2341,7 +2292,7 @@ def test_experiment_stop_uses_live_path_state_not_stale_path_summary(
 ) -> None:
     api = bare_api()
     api._experiment_session_id = "session"
-    api._experiment_motion_mode = "motion_speed_ladder"
+    api._experiment_motion_mode = "motion_duration_study"
     api.motion_runtime = SimpleNamespace(
         snapshot=lambda: {
             "coordinated_path": {"state": path_state},
@@ -2354,41 +2305,12 @@ def test_experiment_stop_uses_live_path_state_not_stale_path_summary(
     calls: list[int] = []
     api.stop_planned_position = lambda node_id: calls.append(node_id) or {"node_id": node_id}
 
-    result = api._motion_speed_ladder_stop_motion("session")
+    result = api._motion_duration_study_stop_motion("session")
 
     assert calls == expected_stops
     if expected_status is not None:
         assert result["status"] == expected_status
 
-
-def test_motion_speed_ladder_runtime_monitor_rechecks_power_imu_and_system_health(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    api = bare_api()
-    api._experiment_session_id = "session"
-    api._experiment_motion_mode = "motion_speed_ladder"
-    api.system_health_snapshot = lambda: {
-        "age_seconds": 1.0,
-        "undervoltage_now": False,
-        "throttled_now": False,
-        "temperature_c": 50.0,
-    }
-    monkeypatch.setattr(
-        "gimbal_control_api._read_imu_observer_status",
-        lambda: {"fresh": True, "gyro_data_fresh": True, "accel_data_fresh": True},
-    )
-
-    assert api._motion_speed_ladder_monitor("session")["ready"] is True
-
-    api.system_health_snapshot = lambda: {
-        "age_seconds": 1.0,
-        "undervoltage_now": True,
-        "throttled_now": False,
-        "temperature_c": 50.0,
-    }
-    result = api._motion_speed_ladder_monitor("session")
-    assert result["ready"] is False
-    assert result["reason"] == "system_health_interlock_not_clear"
 
 
 def test_motion_duration_study_preflight_does_not_depend_on_imu() -> None:
@@ -2640,7 +2562,6 @@ def test_status_snapshot_exposes_owner_epoch_and_clock(monkeypatch) -> None:
     api.system_health_snapshot = lambda: {}
     api.observability_snapshot = lambda: {}
     api.experiment_runtime = SimpleNamespace(snapshot=lambda: {})
-    api.motion_speed_ladder_runtime = SimpleNamespace(snapshot=lambda: {})
     api.motion_duration_study_runtime = SimpleNamespace(snapshot=lambda: {})
     expected_motion_snapshot = PlannedMotionRuntime().snapshot()
     api.motion_runtime = SimpleNamespace(
@@ -3274,177 +3195,67 @@ def test_motor_subdivision_diagnostic_route_returns_axis_readback() -> None:
         thread.join(timeout=2)
 
 
-def test_speed_ladder_session_api_starts_cancels_and_reports_status() -> None:
-    calls: list[tuple[str, object]] = []
-
-    class FakeRuntime:
-        fail_start = False
-        cancel_state = "cancelling"
-
-        def snapshot(self) -> dict[str, str]:
-            return {"state": "running"}
-
-        def start(
-            self,
-            seed: int | None,
-            *,
-            qualification_session_id: str | None = None,
-            resume_session_id: str | None = None,
-            screening: dict[str, object] | None = None,
-        ) -> dict[str, object]:
-            if self.fail_start:
-                raise SweepRuntimeError("a motion speed-ladder session is already active")
-            arguments = (seed, qualification_session_id, resume_session_id)
-            if screening is not None:
-                arguments += (screening,)
-            calls.append(("start", arguments))
-            return {
-                "state": "preflight",
-                "seed": seed,
-                "qualification_session_id": qualification_session_id,
-            }
-
-        def cancel(self) -> dict[str, str]:
-            calls.append(("cancel", None))
-            return {"state": self.cancel_state}
-
+def test_retired_speed_ladder_routes_cannot_start_or_cancel_motion() -> None:
+    calls: list[object] = []
     state = SimpleNamespace(
         _motor_command_gate=threading.RLock(),
-        stationary_capture_experiment_conflict=lambda: None,
-        motion_speed_ladder_runtime=FakeRuntime(),
+        stationary_capture_experiment_conflict=lambda: calls.append("preflight") or None,
     )
     server, thread, base_url = _serve_api(state)
     try:
-        request = Request(
-            f"{base_url}/api/experiment/motion-speed-ladder",
-            data=json.dumps({"action": "start", "seed": 123}).encode(),
-            headers=_mutation_headers(),
-            method="POST",
-        )
-        with urlopen(request, timeout=2) as response:
-            started = json.load(response)
-            assert response.status == 202
-        assert started["experiment"]["state"] == "preflight"
-        assert calls == [("start", (123, None, None))]
+        for action in ("start", "cancel"):
+            request = Request(
+                f"{base_url}/api/experiment/motion-speed-ladder",
+                data=json.dumps({"action": action, "seed": 7}).encode(),
+                headers=_mutation_headers(),
+                method="POST",
+            )
+            with pytest.raises(HTTPError) as error:
+                urlopen(request, timeout=2)
+            assert error.value.code == HTTPStatus.NOT_FOUND
+            assert json.loads(error.value.read())["message"] == "not found"
 
-        reuse_request = Request(
-            f"{base_url}/api/experiment/motion-speed-ladder",
-            data=json.dumps({
-                "action": "start",
-                "seed": 124,
-                "qualification_session_id": "57e59ca7-b56f-4afd-9438-c18ae6d6b100",
-            }).encode(),
-            headers=_mutation_headers(),
-            method="POST",
-        )
-        with urlopen(reuse_request, timeout=2) as response:
-            reused = json.load(response)
-            assert response.status == 202
-        assert reused["experiment"]["qualification_session_id"] == "57e59ca7-b56f-4afd-9438-c18ae6d6b100"
-        assert calls[-1] == (
-            "start",
-            (124, "57e59ca7-b56f-4afd-9438-c18ae6d6b100", None),
-        )
+        for route in (
+            "/api/experiment/motion-speed-ladder",
+            "/api/experiment/motion-speed-ladder/status",
+        ):
+            with pytest.raises(HTTPError) as error:
+                urlopen(f"{base_url}{route}", timeout=2)
+            assert error.value.code == HTTPStatus.NOT_FOUND
+        assert calls == []
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
 
-        resume_request = Request(
-            f"{base_url}/api/experiment/motion-speed-ladder",
-            data=json.dumps({
-                "action": "start",
-                "resume_session_id": "61b97834-b46a-47c5-83ac-52252226b112",
-            }).encode(),
-            headers=_mutation_headers(),
-            method="POST",
-        )
-        with urlopen(resume_request, timeout=2) as response:
-            assert response.status == 202
-        assert calls[-1] == (
-            "start",
-            (None, None, "61b97834-b46a-47c5-83ac-52252226b112"),
-        )
 
-        screening_plan = {
-            "axis": 1,
-            "velocity_cap_dps": 30,
-            "start_degrees": -58,
-            "end_degrees": 58,
-            "repetitions": 2,
-            "update_rate_hz": 100,
-        }
-        screening_request = Request(
-            f"{base_url}/api/experiment/motion-speed-ladder",
-            data=json.dumps({"action": "start", "screening": screening_plan}).encode(),
-            headers=_mutation_headers(),
-            method="POST",
-        )
-        with urlopen(screening_request, timeout=2) as response:
-            assert response.status == 202
-        assert calls[-1] == ("start", (None, None, None, screening_plan))
+def test_speed_ladder_manifest_and_artifact_routes_remain_read_only(tmp_path: Path) -> None:
+    from gimbalctl.motion_speed_ladder_archive import MotionSpeedLadderArchiveReader
 
-        invalid_reuse_request = Request(
-            f"{base_url}/api/experiment/motion-speed-ladder",
-            data=json.dumps({"action": "start", "qualification_session_id": 123}).encode(),
-            headers=_mutation_headers(),
-            method="POST",
-        )
-        with pytest.raises(HTTPError) as error:
-            urlopen(invalid_reuse_request, timeout=2)
-        assert error.value.code == 400
-
-        invalid_resume_request = Request(
-            f"{base_url}/api/experiment/motion-speed-ladder",
-            data=json.dumps({"action": "start", "resume_session_id": 123}).encode(),
-            headers=_mutation_headers(),
-            method="POST",
-        )
-        with pytest.raises(HTTPError) as error:
-            urlopen(invalid_resume_request, timeout=2)
-        assert error.value.code == 400
-
-        state.motion_speed_ladder_runtime.fail_start = True
-        with urlopen(request, timeout=2) as response:
-            replayed_start = json.load(response)
-            assert response.status == 202
-        assert replayed_start == started
-        new_failed_start = Request(
-            f"{base_url}/api/experiment/motion-speed-ladder",
-            data=json.dumps({"action": "start", "seed": 123}).encode(),
-            headers=_mutation_headers(),
-            method="POST",
-        )
-        with pytest.raises(HTTPError) as error:
-            urlopen(new_failed_start, timeout=2)
-        assert error.value.code == 409
-        assert json.loads(error.value.read())["message"] == "a motion speed-ladder session is already active"
-
-        status_url = f"{base_url}/api/experiment/motion-speed-ladder/status"
-        with urlopen(status_url, timeout=2) as response:
-            assert json.load(response)["experiment"]["state"] == "running"
-
-        request = Request(
-            f"{base_url}/api/experiment/motion-speed-ladder",
-            data=json.dumps({"action": "cancel"}).encode(),
-            headers=_mutation_headers(),
-            method="POST",
-        )
-        with urlopen(request, timeout=2) as response:
-            cancelled = json.load(response)
-            assert response.status == 202
-        assert cancelled["experiment"]["state"] == "cancelling"
-        assert calls[-1] == ("cancel", None)
-
-        state.motion_speed_ladder_runtime.cancel_state = "finalizing"
-        repeated_cancel = Request(
-            f"{base_url}/api/experiment/motion-speed-ladder",
-            data=json.dumps({"action": "cancel"}).encode(),
-            headers=_mutation_headers(),
-            method="POST",
-        )
-        with pytest.raises(HTTPError) as error:
-            urlopen(repeated_cancel, timeout=2)
-        assert error.value.code == 409
-        rejected = json.loads(error.value.read())
-        assert rejected["error"] == "session_not_cancellable"
-        assert rejected["experiment"]["state"] == "finalizing"
+    session_id = "f55d8d38-8ebf-4b55-87bf-9c75d06a5fd9"
+    session = tmp_path / f"motion-speed-ladder-20261005T000000Z-{session_id}"
+    session.mkdir()
+    (session / "summary.json").write_text('{"historical": true}\n', encoding="utf-8")
+    manifest = {
+        "schema": "pan-tilt-gimbal.motion-speed-ladder.archive.v1",
+        "session_id": session_id,
+        "files": [{"path": "summary.json"}],
+    }
+    (session / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    state = SimpleNamespace(motion_speed_ladder_archive=MotionSpeedLadderArchiveReader(tmp_path))
+    server, thread, base_url = _serve_api(state)
+    try:
+        with urlopen(
+            f"{base_url}/api/experiment/motion-speed-ladder/manifest?session_id={session_id}",
+            timeout=2,
+        ) as response:
+            assert json.load(response)["manifest"] == manifest
+        with urlopen(
+            f"{base_url}/api/experiment/motion-speed-ladder/artifact?session_id={session_id}&path=summary.json",
+            timeout=2,
+        ) as response:
+            assert response.read() == b'{"historical": true}\n'
+        assert not hasattr(state, "motion_speed_ladder_runtime")
     finally:
         server.shutdown()
         server.server_close()

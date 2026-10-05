@@ -95,11 +95,9 @@ from gimbalctl.gimbal_sweep_runtime import (  # noqa: E402
     SineSweepRuntime,
     SweepRuntimeError,
 )
-from gimbalctl.motion_speed_ladder_runtime import (  # noqa: E402
-    MotionSpeedLadderRuntime,
-    motion_speed_ladder_f5_command_scale,
-)
+from gimbalctl.motion_speed_ladder_archive import MotionSpeedLadderArchiveReader  # noqa: E402
 from gimbalctl.motion_duration_study_runtime import MotionDurationStudyRuntime  # noqa: E402
+from gimbalctl.f5_speed_scale import duration_study_f5_command_scale  # noqa: E402
 from gimbalctl.motion_runtime import (  # noqa: E402
     POSITION_FEEDBACK_INTERVAL_SECONDS,
     POSITION_KEEPALIVE_SECONDS,
@@ -165,8 +163,8 @@ CONTROL_RUNTIME_ARTIFACT_PATHS = (
     ROOT / "src" / "gimbalctl" / "operator_motion_path.py",
     ROOT / "src" / "gimbalctl" / "pointing_geometry.py",
     ROOT / "src" / "gimbalctl" / "trajectory_polynomial.py",
-    ROOT / "src" / "gimbalctl" / "motion_speed_ladder_runtime.py",
     ROOT / "src" / "gimbalctl" / "motion_speed_ladder_archive.py",
+    ROOT / "src" / "gimbalctl" / "f5_speed_scale.py",
     ROOT / "src" / "gimbalctl" / "motion_duration_study_runtime.py",
     ROOT / "src" / "gimbalctl" / "mutation_idempotency.py",
     ROOT / "src" / "gimbalctl" / "release_identity.py",
@@ -702,45 +700,20 @@ class ApiState:
             relax_after_use=self._experiment_relax_after_use,
             imu_capture=self._experiment_imu_capture,
         )
-        self.motion_speed_ladder_runtime = MotionSpeedLadderRuntime(
-            experiment_root=EXPERIMENT_DATA_ROOT,
-            preflight=self._motion_speed_ladder_preflight,
-            monitor=self._motion_speed_ladder_monitor,
-            set_active=self._motion_speed_ladder_set_active,
-            capture_reference=self._motion_speed_ladder_capture_reference,
-            set_can_enabled=self._motion_speed_ladder_set_can_enabled,
-            set_velocity_caps=self._motion_speed_ladder_set_velocity_caps,
-            set_update_rate=self._motion_speed_ladder_set_update_rate,
-            move_target=self._motion_speed_ladder_move_target,
-            move_waypoints=self._motion_speed_ladder_move_waypoints,
-            stop_motion=self._motion_speed_ladder_stop_motion,
-            emergency_stop=self._motion_speed_ladder_emergency_stop,
-            release_references=self._motion_speed_ladder_release_references,
-            motion_snapshot=self.motion_runtime.snapshot,
-            command_trace=lambda axis, after, limit: self.motion_runtime.trace_snapshot(
-                axis, after_sequence=after, limit=limit
-            ),
-            speed_trace=lambda axis, after, limit: self.motion_runtime.speed_trace_snapshot(
-                axis, after_sequence=after, limit=limit
-            ),
-            encoder_trace=lambda axis, after, limit: self.motion_runtime.encoder_trace_snapshot(
-                axis, after_sequence=after, limit=limit
-            ),
-            imu_capture=self._experiment_imu_capture,
-        )
+        self.motion_speed_ladder_archive = MotionSpeedLadderArchiveReader(EXPERIMENT_DATA_ROOT)
         self.motion_duration_study_runtime = MotionDurationStudyRuntime(
             experiment_root=EXPERIMENT_DATA_ROOT,
             preflight=self._motion_duration_study_preflight,
             monitor=self._motion_duration_study_monitor,
             set_active=self._motion_duration_study_set_active,
-            capture_reference=self._motion_speed_ladder_capture_reference,
-            set_can_enabled=self._motion_speed_ladder_set_can_enabled,
-            set_velocity_caps=self._motion_speed_ladder_set_velocity_caps,
-            set_update_rate=self._motion_speed_ladder_set_update_rate,
-            move_waypoints=self._motion_speed_ladder_move_waypoints,
-            stop_motion=self._motion_speed_ladder_stop_motion,
-            emergency_stop=self._motion_speed_ladder_emergency_stop,
-            release_references=self._motion_speed_ladder_release_references,
+            capture_reference=self._motion_study_capture_reference,
+            set_can_enabled=self._motion_study_set_can_enabled,
+            set_velocity_caps=self._motion_study_set_velocity_caps,
+            set_update_rate=self._motion_study_set_update_rate,
+            move_waypoints=self._motion_study_move_waypoints,
+            stop_motion=self._motion_study_stop_motion,
+            emergency_stop=self._motion_study_emergency_stop,
+            release_references=self._motion_study_release_references,
             motion_snapshot=self.motion_runtime.snapshot,
             command_trace=lambda axis, after, limit: self.motion_runtime.trace_snapshot(
                 axis, after_sequence=after, limit=limit
@@ -910,11 +883,6 @@ class ApiState:
             self._experiment_session_id = session_id
             self._control_priority.set()
 
-    def _motion_speed_ladder_set_active(self, session_id: str | None) -> None:
-        """Claim the shared CAN owner without pausing planned-position ticks."""
-
-        self._set_motion_study_active(session_id, "motion_speed_ladder")
-
     def _motion_duration_study_set_active(self, session_id: str | None) -> None:
         self._set_motion_study_active(session_id, "motion_duration_study")
 
@@ -1001,122 +969,27 @@ class ApiState:
             return {"ready": False, "reason": "system_health_interlock_not_clear", "health": health}
         return {"ready": True, "motor_power_gpio17_enabled": True, "health": health}
 
-    def _motion_speed_ladder_preflight(self) -> dict[str, Any]:
-        """Check fresh interlocks before the runner enables drives and moves."""
-
-        owner = self._experiment_session_id
-        if owner is None or self._experiment_motion_mode != "motion_speed_ladder":
-            return {"ready": False, "reason": "motion speed-ladder does not own the CAN control channel"}
-        if not self.motor_power.read().logical_on:
-            return {"ready": False, "reason": "motor_power_gpio17_is_off"}
-        if self.motion_runtime.has_active_motion() or any(
-            self.motion_runtime.has_reference(node_id) for node_id in AXES
-        ):
-            return {"ready": False, "reason": "planned_position_mode_or_motion_is_already_active"}
-        if self.experiment_runtime.snapshot().get("state") in {"preflight", "calibrating", "running", "stopping"}:
-            return {"ready": False, "reason": "sine_matrix_session_is_active"}
-        imu = _read_imu_observer_status()
-        if not imu.get("fresh") or not imu.get("gyro_data_fresh") or not imu.get("accel_data_fresh"):
-            return {"ready": False, "reason": "imu_observer_is_not_fresh", "imu": imu}
-        health = self.system_health_snapshot()
-        if (
-            health.get("age_seconds", math.inf) > 6.0
-            or health.get("undervoltage_now") is not False
-            or health.get("throttled_now") is not False
-            or not isinstance(health.get("temperature_c"), (int, float))
-            or health["temperature_c"] >= 75.0
-        ):
-            return {"ready": False, "reason": "system_health_interlock_not_clear", "health": health}
-        # The ladder owns the control channel before preflight starts, so the
-        # background telemetry guard is already set. Treat this one fresh
-        # status sweep as an explicit owner read; ordinary telemetry must
-        # still yield while the owner is active.
-        status = self.motor_status(allow_experiment_preflight=True)
-        axis_states = {int(axis["node_id"]): axis for axis in status.get("axes", [])}
-        initially_disabled_axes = []
-        for node_id in AXES:
-            axis = axis_states.get(node_id, {})
-            can_enabled = axis.get("can_enabled")
-            if (
-                axis.get("online") is not True
-                or (can_enabled is not True and can_enabled is not False)
-                or axis.get("collision") is True
-                or axis.get("speed_rpm") != 0
-            ):
-                return {"ready": False, "reason": f"axis_{node_id}_is_not_idle_or_state_unknown", "axes": axis_states}
-            if can_enabled is False:
-                initially_disabled_axes.append(node_id)
-        return {
-            "ready": True,
-            "motor_power_gpio17_enabled": True,
-            "axes": axis_states,
-            "initially_disabled_axes": initially_disabled_axes,
-            "imu_state": imu.get("state"),
-            "health": health,
-            "update_rate_hz": self.motion_runtime.update_rate_hz,
-            "gpio17_changed": False,
-            "encoder_zero_changed": False,
-        }
-
-    def _motion_speed_ladder_monitor(self, session_id: str) -> dict[str, Any]:
-        """Recheck environmental interlocks throughout every research group."""
-
-        try:
-            self._assert_experiment_owner(session_id)
-        except SweepRuntimeError as exc:
-            return {"ready": False, "reason": str(exc)}
-        power_enabled = self.motor_power.read().logical_on
-        if not power_enabled:
-            return {"ready": False, "reason": "motor_power_gpio17_is_off"}
-        imu = _read_imu_observer_status()
-        if not imu.get("fresh") or not imu.get("gyro_data_fresh") or not imu.get("accel_data_fresh"):
-            return {"ready": False, "reason": "imu_observer_is_not_fresh", "imu": imu}
-        health = self.system_health_snapshot()
-        age = health.get("age_seconds")
-        temperature = health.get("temperature_c")
-        if (
-            not isinstance(age, (int, float))
-            or isinstance(age, bool)
-            or not math.isfinite(age)
-            or age < 0
-            or age > 6.0
-            or health.get("undervoltage_now") is not False
-            or health.get("throttled_now") is not False
-            or not isinstance(temperature, (int, float))
-            or isinstance(temperature, bool)
-            or not math.isfinite(temperature)
-            or temperature >= 75.0
-        ):
-            return {"ready": False, "reason": "system_health_interlock_not_clear", "health": health}
-        return {
-            "ready": True,
-            "motor_power_gpio17_enabled": power_enabled,
-            "imu_state": imu.get("state"),
-            "imu_sample_age_seconds": imu.get("sample_age_seconds"),
-            "health": health,
-        }
-
-    def _motion_speed_ladder_capture_reference(self, session_id: str, node_id: int) -> dict[str, Any]:
+    def _motion_duration_study_capture_reference(self, session_id: str, node_id: int) -> dict[str, Any]:
         self._assert_experiment_owner(session_id)
-        if self._experiment_motion_mode not in {"motion_speed_ladder", "motion_duration_study"}:
-            raise SweepRuntimeError("motion speed-ladder no longer owns position control")
+        if self._experiment_motion_mode != "motion_duration_study":
+            raise SweepRuntimeError("motion duration study no longer owns position control")
         return self.capture_position_reference(node_id)
 
-    def _motion_speed_ladder_set_can_enabled(
+    def _motion_duration_study_set_can_enabled(
         self,
         session_id: str,
         node_id: int,
         enabled: bool,
     ) -> dict[str, Any]:
         self._assert_experiment_owner(session_id)
-        if self._experiment_motion_mode not in {"motion_speed_ladder", "motion_duration_study"}:
-            raise SweepRuntimeError("motion speed-ladder no longer owns position control")
+        if self._experiment_motion_mode != "motion_duration_study":
+            raise SweepRuntimeError("motion duration study no longer owns position control")
         if not isinstance(enabled, bool):
             raise ValueError("CAN enable state must be a boolean")
         with self._motor_command_gate:
             return self.set_can_enable(node_id, enabled)
 
-    def _motion_speed_ladder_set_velocity_caps(
+    def _motion_duration_study_set_velocity_caps(
         self,
         session_id: str,
         caps_by_axis: dict[int, float],
@@ -1125,11 +998,11 @@ class ApiState:
     ) -> dict[str, Any]:
         self._assert_experiment_owner(session_id)
         if set(caps_by_axis) != set(AXES):
-            raise ValueError("speed-ladder cap update must specify both axes")
+            raise ValueError("duration-study cap update must specify both axes")
         with self._motor_command_gate:
             current_axes = self.motion_runtime.snapshot().get("axes")
             if not isinstance(current_axes, dict):
-                raise SweepRuntimeError("position-control axis state is unavailable for the speed ladder")
+                raise SweepRuntimeError("position-control axis state is unavailable for the duration study")
             axes = {}
             for node_id in AXES:
                 axis_state = current_axes.get(str(node_id))
@@ -1139,7 +1012,7 @@ class ApiState:
                 if node_id == 2 and (
                     isinstance(subdivision, bool) or not isinstance(subdivision, int)
                 ):
-                    raise SweepRuntimeError("Tilt motor subdivision is unavailable for the speed ladder")
+                    raise SweepRuntimeError("Tilt motor subdivision is unavailable for the duration study")
                 policy = (command_policy_by_axis or {}).get(node_id, "conservative")
                 if command_scale_by_axis is not None and node_id in command_scale_by_axis:
                     scale = command_scale_by_axis[node_id]
@@ -1151,7 +1024,7 @@ class ApiState:
                     ):
                         raise ValueError(f"axis {node_id} F5 speed scale must be finite and positive")
                 else:
-                    scale = motion_speed_ladder_f5_command_scale(
+                    scale = duration_study_f5_command_scale(
                         node_id,
                         caps_by_axis[node_id],
                         subdivision if isinstance(subdivision, int) else 1,
@@ -1164,22 +1037,13 @@ class ApiState:
                 )
         return {"status": "ok", "axes": axes}
 
-    def _motion_speed_ladder_set_update_rate(self, session_id: str, update_rate_hz: int) -> dict[str, Any]:
+    def _motion_duration_study_set_update_rate(self, session_id: str, update_rate_hz: int) -> dict[str, Any]:
         self._assert_experiment_owner(session_id)
         with self._motor_command_gate:
             with self._position_setpoint_gate:
                 return {"status": "ok", **self.motion_runtime.set_update_rate(update_rate_hz)}
 
-    def _motion_speed_ladder_move_target(
-        self,
-        session_id: str,
-        node_id: int,
-        target_degrees: float,
-    ) -> dict[str, Any]:
-        self._assert_experiment_owner(session_id)
-        return self.set_planned_position_target(node_id, target_degrees)
-
-    def _motion_speed_ladder_move_waypoints(
+    def _motion_duration_study_move_waypoints(
         self,
         session_id: str,
         waypoints: list[dict[int, float]],
@@ -1197,7 +1061,7 @@ class ApiState:
                 return {"status": "blocked", "reason": str(exc)}
             raise
 
-    def _motion_speed_ladder_stop_motion(self, session_id: str) -> dict[str, Any]:
+    def _motion_duration_study_stop_motion(self, session_id: str) -> dict[str, Any]:
         self._assert_experiment_owner(session_id)
         snapshot = self.motion_runtime.snapshot()
         path = snapshot.get("coordinated_path") or {}
@@ -1233,7 +1097,7 @@ class ApiState:
             },
         }
 
-    def _motion_speed_ladder_emergency_stop(self, session_id: str) -> dict[str, Any]:
+    def _motion_duration_study_emergency_stop(self, session_id: str) -> dict[str, Any]:
         """Invalidate stale F5 targets, then verify F6 zero through the CAN owner."""
 
         self._assert_experiment_owner(session_id)
@@ -1259,7 +1123,7 @@ class ApiState:
             "fallback": "immediate F6 zero command with 0x32 zero-RPM readback verification",
         }
 
-    def _motion_speed_ladder_release_references(self, session_id: str) -> dict[str, Any]:
+    def _motion_duration_study_release_references(self, session_id: str) -> dict[str, Any]:
         self._assert_experiment_owner(session_id)
         with self._motor_command_gate:
             results = {
@@ -1368,13 +1232,8 @@ class ApiState:
                 self._invalidate_stationary_capture_for_emergency_stop()
             with self._experiment_lock:
                 active_mode = self._experiment_motion_mode
-            if active_mode in {"motion_speed_ladder", "motion_duration_study"} and is_stop:
-                runtime = (
-                    self.motion_duration_study_runtime
-                    if active_mode == "motion_duration_study"
-                    else self.motion_speed_ladder_runtime
-                )
-                result = runtime.cancel()
+            if active_mode == "motion_duration_study" and is_stop:
+                result = self.motion_duration_study_runtime.cancel()
                 return HTTPStatus.ACCEPTED, {
                     "status": "cancelling_experiment",
                     "experiment": result,
@@ -2746,7 +2605,7 @@ class ApiState:
                         )
                         with self._experiment_lock:
                             capture_encoder_trace = (
-                                self._experiment_motion_mode in {"motion_speed_ladder", "motion_duration_study"}
+                                self._experiment_motion_mode == "motion_duration_study"
                             )
                         encoder_axes = set(self.motion_runtime.axes_in_trajectory())
                         encoder_axes.update(self.motion_runtime.axes_awaiting_feedback())
@@ -3935,7 +3794,6 @@ class ApiState:
             payload["observability"] = self.observability_snapshot()
             payload["imu"] = _read_imu_observer_status()
             payload["experiment"] = self.experiment_runtime.snapshot()
-            payload["motion_speed_ladder"] = self.motion_speed_ladder_runtime.snapshot()
             payload["motion_duration_study"] = self.motion_duration_study_runtime.snapshot()
             payload["motion_control"] = self.motion_runtime.snapshot()
             payload["encoder_feedback"] = self._encoder_feedback_payload()
@@ -4038,7 +3896,6 @@ class ApiState:
                         reason="candidate_worker_not_terminal_before_shutdown_deadline",
                         details={"worker_retained": True, "can_owner_close_deferred": True},
                     )
-            self.motion_speed_ladder_runtime.close(timeout=API_SHUTDOWN_RUNTIME_CLOSE_TIMEOUT_SECONDS)
             self.motion_duration_study_runtime.close(timeout=API_SHUTDOWN_RUNTIME_CLOSE_TIMEOUT_SECONDS)
             self.experiment_runtime.close(timeout=API_SHUTDOWN_RUNTIME_CLOSE_TIMEOUT_SECONDS)
             for node_id in AXES:
@@ -4295,10 +4152,10 @@ class ApiState:
             }
         if allow_experiment_preflight and not (
             self._experiment_session_id is not None
-            and self._experiment_motion_mode in {"motion_speed_ladder", "motion_duration_study"}
+            and self._experiment_motion_mode == "motion_duration_study"
             and not self.motion_runtime.has_active_motion()
         ):
-            raise RuntimeError("fresh preflight status is only allowed to the idle motion speed-ladder owner")
+            raise RuntimeError("fresh preflight status is only allowed to the idle motion duration-study owner")
         control_owner_preflight = allow_experiment_preflight
         if (
             (self._control_priority.is_set() and not control_owner_preflight)
@@ -5181,11 +5038,7 @@ class ApiState:
         )
 
     def _prepare_runtime_for_power_off(self) -> None:
-        for runtime_name in (
-            "experiment_runtime",
-            "motion_speed_ladder_runtime",
-            "motion_duration_study_runtime",
-        ):
+        for runtime_name in ("experiment_runtime", "motion_duration_study_runtime"):
             runtime = getattr(self, runtime_name, None)
             if runtime is not None:
                 runtime.cancel()
@@ -5515,7 +5368,6 @@ class Handler(BaseHTTPRequestHandler):
                         "observability": snapshot.get("observability"),
                         "system_health": snapshot.get("system_health"),
                         "experiment": snapshot.get("experiment"),
-                        "motion_speed_ladder": snapshot.get("motion_speed_ladder"),
                         "status_age_seconds": snapshot.get("status_age_seconds"),
                     },
                 )
@@ -5612,20 +5464,11 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 self._file(artifact_path)
                 return
-            if path in {
-                "/api/experiment/motion-speed-ladder",
-                "/api/experiment/motion-speed-ladder/status",
-            }:
-                self._json(
-                    HTTPStatus.OK,
-                    {"status": "ok", "experiment": self.state.motion_speed_ladder_runtime.snapshot()},
-                )
-                return
             if path == "/api/experiment/motion-speed-ladder/manifest":
                 query = parse_qs(urlparse(self.path).query, keep_blank_values=True)
                 raw_session_id = query.get("session_id", [None])[0]
                 try:
-                    manifest = self.state.motion_speed_ladder_runtime.read_manifest(raw_session_id)
+                    manifest = self.state.motion_speed_ladder_archive.read_manifest(raw_session_id)
                 except FileNotFoundError as exc:
                     self._json(HTTPStatus.NOT_FOUND, {"status": "error", "message": str(exc)})
                     return
@@ -5638,7 +5481,7 @@ class Handler(BaseHTTPRequestHandler):
                 if not isinstance(session_id, str) or not isinstance(artifact, str):
                     raise ValueError("session_id and path are required")
                 try:
-                    artifact_path = self.state.motion_speed_ladder_runtime.artifact_path(
+                    artifact_path = self.state.motion_speed_ladder_archive.artifact_path(
                         session_id,
                         artifact,
                     )
@@ -5883,57 +5726,6 @@ class Handler(BaseHTTPRequestHandler):
                                 "message": "the motion duration study is no longer cancellable",
                                 "experiment": result,
                             })
-                            return
-                        status = HTTPStatus.ACCEPTED
-                    else:
-                        raise ValueError("action must be 'start' or 'cancel'")
-                self._json(status, {"status": "accepted", "experiment": result})
-                return
-            if path == "/api/experiment/motion-speed-ladder":
-                action = payload.get("action")
-                with self.state._motor_command_gate:
-                    if action == "start":
-                        conflict = self.state.stationary_capture_experiment_conflict()
-                        if conflict is not None:
-                            self._json(HTTPStatus.CONFLICT, conflict)
-                            return
-                        try:
-                            qualification_session_id = payload.get("qualification_session_id")
-                            if qualification_session_id is not None and not isinstance(qualification_session_id, str):
-                                raise ValueError("qualification_session_id must be a session UUID string")
-                            resume_session_id = payload.get("resume_session_id")
-                            if resume_session_id is not None and not isinstance(resume_session_id, str):
-                                raise ValueError("resume_session_id must be a session UUID string")
-                            screening = payload.get("screening")
-                            start_options: dict[str, Any] = {
-                                "qualification_session_id": qualification_session_id,
-                                "resume_session_id": resume_session_id,
-                            }
-                            if screening is not None:
-                                start_options["screening"] = screening
-                            result = self.state.motion_speed_ladder_runtime.start(
-                                payload.get("seed"),
-                                **start_options,
-                            )
-                        except SweepRuntimeError as exc:
-                            self._json(
-                                HTTPStatus.CONFLICT,
-                                {"status": "error", "error": type(exc).__name__, "message": str(exc)},
-                            )
-                            return
-                        status = HTTPStatus.ACCEPTED
-                    elif action == "cancel":
-                        result = self.state.motion_speed_ladder_runtime.cancel()
-                        if result.get("state") != "cancelling":
-                            self._json(
-                                HTTPStatus.CONFLICT,
-                                {
-                                    "status": "conflict",
-                                    "error": "session_not_cancellable",
-                                    "message": "the motion speed-ladder session is no longer cancellable",
-                                    "experiment": result,
-                                },
-                            )
                             return
                         status = HTTPStatus.ACCEPTED
                     else:

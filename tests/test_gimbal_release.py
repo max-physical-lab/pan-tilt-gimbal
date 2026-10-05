@@ -377,6 +377,9 @@ def test_control_runtime_artifact_closure_covers_api_imports_and_runtime_identit
     required_imports = _local_control_api_import_closure()
     release_artifacts = set(release.CONTROL_RUNTIME_ARTIFACTS)
     assert required_imports <= release_artifacts
+    assert "src/gimbalctl/motion_speed_ladder_runtime.py" not in release_artifacts
+    assert "src/gimbalctl/motion_speed_ladder_archive.py" in release_artifacts
+    assert "src/gimbalctl/f5_speed_scale.py" in release_artifacts
 
     coordinator = "src/gimbalctl/phase1_study_coordinator.py"
     coordinator_imports = _local_control_api_import_closure(coordinator)
@@ -480,7 +483,7 @@ def test_control_runtime_artifact_closure_covers_api_imports_and_runtime_identit
     assert required_encoder_and_planner_modules <= release_artifacts
 
 
-def test_control_runtime_preflight_treats_absent_ladder_as_legacy_idle_only() -> None:
+def test_control_runtime_preflight_no_longer_tracks_retired_speed_ladder_state() -> None:
     payload = {
         "status": "ok",
         "gimbal": {
@@ -499,11 +502,9 @@ def test_control_runtime_preflight_treats_absent_ladder_as_legacy_idle_only() ->
 
     remote_helpers = _load_control_runtime_remote_helpers("api_gimbal", "api_safety_checks")
     checks = remote_helpers["api_safety_checks"]
-    assert checks(payload)["motion_speed_ladder_idle"] is True
+    assert "motion_speed_ladder_idle" not in checks(payload)
     payload["gimbal"]["motion_speed_ladder"] = {"state": "running"}
-    assert checks(payload)["motion_speed_ladder_idle"] is False
-    payload["gimbal"]["motion_speed_ladder"] = {"state": "idle"}
-    assert checks(payload)["motion_speed_ladder_idle"] is True
+    assert "motion_speed_ladder_idle" not in checks(payload)
 
 
 def _known_failed_apply_manifest(root: Path, git: FakeGit) -> dict:

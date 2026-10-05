@@ -118,7 +118,7 @@ class PositionControlService:
                 owner_matches = (
                     experiment_session_id is not None
                     and owner_id == experiment_session_id
-                    and owner_mode in {"motion_speed_ladder", "motion_duration_study"}
+                    and owner_mode == "motion_duration_study"
                 )
                 if requested_duration_seconds is not None and not owner_matches:
                     return {

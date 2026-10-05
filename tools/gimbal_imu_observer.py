@@ -547,10 +547,6 @@ class Observer:
                 "experiment",
                 {"preflight", "calibrating", "running", "stopping"},
             ),
-            (
-                "motion_speed_ladder",
-                {"preflight", "qualifying_update_rate", "running", "cancelling", "finalizing"},
-            ),
         )
         matching_owner: tuple[str, str] | None = None
         for owner_key, active_states in owners:

@@ -6,24 +6,13 @@ import time
 import uuid
 from pathlib import Path
 
-import pytest
-
 from gimbal_control_api import ApiState
 from gimbal_imu_observer import ImuSample, Observer
 
 
-@pytest.mark.parametrize(
-    ("owner_key", "owner_state"),
-    [
-        ("experiment", "running"),
-        ("motion_speed_ladder", "qualifying_update_rate"),
-    ],
-)
 def test_api_and_observer_complete_request_id_bound_capture_handshake(
     tmp_path: Path,
     monkeypatch,
-    owner_key: str,
-    owner_state: str,
 ) -> None:
     runtime_dir = tmp_path / "runtime"
     capture_root = tmp_path / "captures"
@@ -49,9 +38,7 @@ def test_api_and_observer_complete_request_id_bound_capture_handshake(
     observer.api.latest = {
         "received_monotonic": time.monotonic(),
         "gimbal": {
-            "experiment": {"session_id": None, "state": "idle"},
-            "motion_speed_ladder": {"session_id": None, "state": "idle"},
-            owner_key: {"session_id": session_id, "state": owner_state},
+            "experiment": {"session_id": session_id, "state": "running"},
         },
     }
     metadata = {"purpose": "capture-handshake-test"}
@@ -180,4 +167,39 @@ def test_capture_rejects_a_different_active_api_session(tmp_path: Path) -> None:
     status = json.loads((runtime_dir / "experiment-capture-status.json").read_text())
     assert status["state"] == "error"
     assert "another experiment session" in status["error"]
+    assert not experiment_root.exists()
+
+
+def test_retired_speed_ladder_status_does_not_authorize_new_imu_capture(tmp_path: Path) -> None:
+    runtime_dir = tmp_path / "runtime"
+    experiment_root = tmp_path / "captures"
+    observer = Observer(
+        api_url="http://unused.invalid",
+        journal_path=tmp_path / "observer-events.jsonl",
+        runtime_dir=runtime_dir,
+        status_path=runtime_dir / "status.json",
+        experiment_root=experiment_root,
+    )
+    session_id = str(uuid.uuid4())
+    observer.api.latest = {
+        "received_monotonic": time.monotonic(),
+        "gimbal": {
+            "motion_speed_ladder": {
+                "session_id": session_id,
+                "state": "running",
+            },
+        },
+    }
+    observer.capture_request_path.parent.mkdir(parents=True)
+    observer.capture_request_path.write_text(json.dumps({
+        "request_id": str(uuid.uuid4()),
+        "action": "start",
+        "run_id": str(uuid.uuid4()),
+        "session_id": session_id,
+    }), encoding="utf-8")
+
+    observer._handle_capture_request()
+
+    capture_status = json.loads((runtime_dir / "experiment-capture-status.json").read_text())
+    assert capture_status["state"] == "waiting_for_api_status"
     assert not experiment_root.exists()

@@ -59,8 +59,8 @@ ARTIFACT_PATHS = (
     "src/gimbalctl/operator_motion_path.py",
     "src/gimbalctl/pointing_geometry.py",
     "src/gimbalctl/trajectory_polynomial.py",
-    "src/gimbalctl/motion_speed_ladder_runtime.py",
     "src/gimbalctl/motion_speed_ladder_archive.py",
+    "src/gimbalctl/f5_speed_scale.py",
     "src/gimbalctl/motion_duration_study_runtime.py",
     "src/gimbalctl/mutation_idempotency.py",
     "src/gimbalctl/release_identity.py",
@@ -165,7 +165,7 @@ DROPIN_MARKER = b"# Managed by the manifest-bound gimbal control-runtime release
 FIREWALL_ARGS = ["-i", "tailscale0", "-p", "tcp", "-d", TAILNET_IP, "--dport", "8765", "-j", "DROP"]
 PREFLIGHT_CHECKS = (
     "host_is_lyra", "legacy_monolith_is_active", "control_api_healthy",
-    "motor_power_gpio17_is_low", "gpio17_pin_readback_low", "speed_leases_idle", "experiment_runtime_idle", "motion_speed_ladder_idle", "motion_duration_study_idle",
+    "motor_power_gpio17_is_low", "gpio17_pin_readback_low", "speed_leases_idle", "experiment_runtime_idle", "motion_duration_study_idle",
     "planned_motion_is_idle", "no_imu_capture_active", "fixed_can_device_is_present", "can_device_has_no_foreign_owner",
     "split_control_core_is_inactive", "release_root_is_managed", "release_destination_is_unused",
     "phase1_archive_root_is_real_and_user_writable",
@@ -175,7 +175,7 @@ PREFLIGHT_CHECKS = (
 )
 RUNTIME_CHECKS = (
     "api_service_active", "current_release_matches", "process_release_matches",
-    "loaded_artifact_hashes_match", "api_status_ready", "motion_speed_ladder_idle", "motion_duration_study_idle", "tilt_ratio_is_four_to_one",
+    "loaded_artifact_hashes_match", "api_status_ready", "motion_duration_study_idle", "tilt_ratio_is_four_to_one",
     "planned_position_mode_is_100hz", "motor_power_gpio17_unchanged", "gpio17_pin_readback_low",
     "panel_service_restored", "imu_observer_unchanged", "imu_observer_ready", "other_services_unchanged",
     "phase1_archive_write_access_is_active", "can_device_has_no_foreign_owner",
@@ -729,7 +729,6 @@ def api_safety_checks(payload):
     safety = g.get("safety") if isinstance(g.get("safety"), dict) else {}
     leases = safety.get("axes") if isinstance(safety.get("axes"), dict) else {}
     experiment = g.get("experiment") if isinstance(g.get("experiment"), dict) else {}
-    speed_ladder = g.get("motion_speed_ladder") if isinstance(g.get("motion_speed_ladder"), dict) else {}
     duration_study = g.get("motion_duration_study") if isinstance(g.get("motion_duration_study"), dict) else {}
     motion = g.get("motion_control") if isinstance(g.get("motion_control"), dict) else None
     motion_idle = True
@@ -748,10 +747,6 @@ def api_safety_checks(payload):
         "motor_power_gpio17_is_low": power.get("enabled") is False and power.get("physical_level") == 0,
         "speed_leases_idle": set(leases) == {"1", "2"} and all(isinstance(v, dict) and v.get("active") is False for v in leases.values()),
         "experiment_runtime_idle": experiment.get("state") in {"idle", "complete", "completed", "cancelled", "failed"},
-        "motion_speed_ladder_idle": (
-            "motion_speed_ladder" not in g
-            or speed_ladder.get("state") in {"idle", "complete", "completed", "cancelled", "failed"}
-        ),
         "motion_duration_study_idle": (
             "motion_duration_study" not in g
             or duration_study.get("state") in {"idle", "complete", "completed", "cancelled", "failed"}
@@ -856,7 +851,6 @@ def check_release_runtime(rid, commit, hashes, *, baseline=None):
     age = g.get("status_age_seconds")
     fresh = isinstance(age, (int, float)) and not isinstance(age, bool) and 0 <= age < 3.0
     experiment = g.get("experiment") if isinstance(g.get("experiment"), dict) else {}
-    speed_ladder = g.get("motion_speed_ladder") if isinstance(g.get("motion_speed_ladder"), dict) else {}
     duration_study = g.get("motion_duration_study") if isinstance(g.get("motion_duration_study"), dict) else {}
     power = g.get("motor_power") if isinstance(g.get("motor_power"), dict) else {}
     services = service_snapshot()
@@ -872,7 +866,6 @@ def check_release_runtime(rid, commit, hashes, *, baseline=None):
             unit,
             DROPIN.read_bytes() if DROPIN.is_file() and not DROPIN.is_symlink() else None,
         ),
-        "motion_speed_ladder_idle": speed_ladder.get("state") in {"idle", "complete", "completed", "cancelled", "failed"},
         "motion_duration_study_idle": duration_study.get("state") in {"idle", "complete", "completed", "cancelled", "failed"},
         "tilt_ratio_is_four_to_one": tilt.get("platform_scale_configured") is True and tilt.get("gear_reduction_ratio_motor_rev_per_platform_rev") == 4.0,
         "planned_position_mode_is_100hz": motion.get("requested_update_rate_hz") == 100 and set(axes) == {"1", "2"} and axes.get("2", {}).get("gear_reduction_ratio_motor_rev_per_platform_rev") == 4.0,
