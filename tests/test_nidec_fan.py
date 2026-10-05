@@ -290,6 +290,7 @@ def test_tachometer_requests_libgpiod_line_settings_and_reports_live_state(monke
     assert status["worker_alive"] is True
     assert status["line_request_active"] is True
     assert status["signal_level"] == 1
+    assert status["signal_level_name"] == "HIGH"
     expected_rpm = round(60_000_000_000 / (timestamps[1] - timestamps[0]))
     assert status["rpm"] == expected_rpm
 

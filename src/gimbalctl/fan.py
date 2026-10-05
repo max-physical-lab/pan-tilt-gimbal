@@ -554,6 +554,7 @@ class TachometerMonitor:
             frequency = (len(events) - 1) / (events[-1] - events[0])
             rpm = round(frequency * 60 / self._pulses_per_revolution)
         signal_level = None
+        signal_level_name = None
         signal_level_error = None
         if request is not None:
             try:
@@ -561,8 +562,10 @@ class TachometerMonitor:
                 value_name = getattr(value, "name", str(value).rsplit(".", 1)[-1])
                 if value_name == "ACTIVE":
                     signal_level = 1
+                    signal_level_name = "HIGH"
                 elif value_name == "INACTIVE":
                     signal_level = 0
+                    signal_level_name = "LOW"
                 else:
                     signal_level_error = f"unexpected GPIO value {value!r}"
             except Exception as exc:
@@ -578,6 +581,7 @@ class TachometerMonitor:
             "worker_alive": bool(worker and worker.is_alive()),
             "line_request_active": request is not None,
             "signal_level": signal_level,
+            "signal_level_name": signal_level_name,
             "signal_level_error": signal_level_error,
         }
 
