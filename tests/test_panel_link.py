@@ -45,3 +45,17 @@ def test_panel_shows_link_type_and_latency_and_polls_inside_the_freshness_limit(
 def test_direct_cable_listener_is_recognised_by_its_host_header() -> None:
     assert classify_link("", "127.0.0.1", SELF, DIRECT_CABLE_HOST)["path"] == "cable"
     assert classify_link("", "127.0.0.1", SELF, "lyra-monitor.tail8c391d.ts.net")["path"] == "local"
+
+
+def test_status_polls_share_one_camera_readiness_probe(monkeypatch) -> None:
+    import gimbal_panel
+
+    calls: list[int] = []
+    monkeypatch.setattr(gimbal_panel, "_camera_runtime_status", lambda: calls.append(1) or {"state": "active"})
+    gimbal_panel._invalidate_camera_status_cache()
+    for _ in range(5):
+        assert gimbal_panel._camera_runtime_status_cached() == {"state": "active"}
+    assert len(calls) == 1
+    gimbal_panel._invalidate_camera_status_cache()
+    gimbal_panel._camera_runtime_status_cached()
+    assert len(calls) == 2

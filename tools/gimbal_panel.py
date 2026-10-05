@@ -14,6 +14,7 @@ import subprocess
 import stat
 import struct
 import sys
+import threading
 import time
 import ipaddress
 from http import HTTPStatus
@@ -215,6 +216,31 @@ def _camera_runtime_status() -> dict[str, object]:
     if active == "inactive":
         return {"available": True, "enabled": False, "state": "inactive", "reason": "camera_stopped"}
     return {"available": False, "enabled": False, "state": "unavailable", "reason": "service_state_unknown"}
+
+
+# /api/status is polled every 0.7 s, and the full camera readiness check forks
+# mediamtx, tailscale and systemctl (about 95 ms, with 1 s stalls on a loaded Pi).
+# Camera readiness changes on human timescales, so share one result between polls.
+CAMERA_STATUS_CACHE_SECONDS = 3.0
+_camera_status_cache: tuple[float, dict[str, object]] | None = None
+_camera_status_lock = threading.Lock()
+
+
+def _camera_runtime_status_cached() -> dict[str, object]:
+    global _camera_status_cache
+    with _camera_status_lock:
+        now = time.monotonic()
+        if _camera_status_cache is not None and now - _camera_status_cache[0] < CAMERA_STATUS_CACHE_SECONDS:
+            return dict(_camera_status_cache[1])
+        status = _camera_runtime_status()
+        _camera_status_cache = (time.monotonic(), status)
+        return dict(status)
+
+
+def _invalidate_camera_status_cache() -> None:
+    global _camera_status_cache
+    with _camera_status_lock:
+        _camera_status_cache = None
 
 
 def _runtime_identity(component: str) -> dict[str, object]:
@@ -450,7 +476,7 @@ class Handler(BaseHTTPRequestHandler):
         if not isinstance(camera, dict):
             camera = {}
             payload["gimbal"]["camera"] = camera
-        camera.update(_camera_runtime_status())
+        camera.update(_camera_runtime_status_cached())
         return json.dumps(payload, ensure_ascii=False).encode("utf-8")
 
     def _camera_power_error(self, enabled: bool, upstream_body: bytes, request_id: str | None) -> None:
@@ -642,6 +668,7 @@ class Handler(BaseHTTPRequestHandler):
                 )
                 return
             camera_enabled = payload["enabled"]
+            _invalidate_camera_status_cache()  # a camera power change must be visible in the next status
             camera_state = _camera_runtime_status()
             if camera_enabled and camera_state.get("available") is not True:
                 reason = str(camera_state.get("reason", "camera_unavailable"))
