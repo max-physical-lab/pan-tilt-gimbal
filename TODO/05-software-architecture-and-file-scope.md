@@ -304,3 +304,11 @@ This is lifecycle-coordination source/test/review/release evidence only. It does
 At source commit `18828f3f867b70354b3acac037ff198a3240718a`, full `uv run pytest -q` passed (1,590 tests), Ruff and diff check passed, and independent review approved. Lyra release `50ea5f59118a8f0f611ebd327af8ed7b3420358dd326e313ecc0f987935ec006` passed verification; runtime source matched the commit, API was active/healthy, and artifact differences were zero. GPIO17 physical state was LOW, with no CAN or motor commands.
 
 This accepts the position-request service extraction and source/review/test/release/readback node only. No motion, capture or feedback measurement was performed. Gate 3 and the overall architecture TODO remain open; nothing is moved to DONE.
+
+## SpeedLeaseRegistry extraction source and release readback (`f2d4345`)
+
+`tools/speed_lease_registry.py` centralizes per-axis manual-speed lease bookkeeping: command generations, lease expiry, heartbeat timestamps and conditional clearing of unchanged snapshots. It owns lease state only. The existing F6 CAN transaction, `speed_rpm` contract and motor protocol remain unchanged; this registry neither sends CAN nor defines motor behavior.
+
+At source commit `f2d43450c8a8fe09e6d8e288c88b6c9980686f3a`, full `uv run pytest -q` passed (1,597 tests); Ruff and diff check passed, and independent review approved. Lyra release `383423609986c3d2f6b6e6540c1f722b732eb5107e7dd55d5585dec75a6362d1` passed verification with runtime source matched, API active/healthy, and zero artifact differences. GPIO17 was physically LOW and no CAN or motor commands were issued.
+
+This closes only the lease-state extraction source/test/review/release/readback node. No motor or Phase 0 hardware experiment was performed, so Phase 0 and the overall TODO remain open; nothing is moved to DONE.

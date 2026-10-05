@@ -629,3 +629,11 @@ This closes only the source/test/review/release lifecycle-coordination node. No 
 At source `18828f3f867b70354b3acac037ff198a3240718a`, full tests passed (1,590), Ruff and diff check passed, and independent review approved. Lyra release `50ea5f59118a8f0f611ebd327af8ed7b3420358dd326e313ecc0f987935ec006` verified with running source identity matched, API active/healthy, and zero artifact differences. GPIO17 was physically LOW and no CAN/motor commands were sent.
 
 This is source/review/test/release/idle-readback evidence only; no motion, capture, or feedback measurement occurred. Gate 3 remains open for remaining service/API responsibility boundaries, and TODO/06 and the overall TODO are not complete or moved to DONE.
+
+## Gate 3 progress: SpeedLeaseRegistry extraction (`f2d4345`)
+
+`tools/speed_lease_registry.py` centralizes per-axis F6 manual-speed lease generation, expiry, heartbeat and guarded-clear state. It does not own command execution: the F6 CAN transaction, `speed_rpm` contract and motor protocol are unchanged, and the registry itself sends no CAN.
+
+At source `f2d43450c8a8fe09e6d8e288c88b6c9980686f3a`, full tests passed (1,597), Ruff and diff check passed, and independent review approved. Lyra release `383423609986c3d2f6b6e6540c1f722b732eb5107e7dd55d5585dec75a6362d1` verified with matching runtime source, active/healthy API and zero artifact differences. GPIO17 was physically LOW; no CAN/motor commands were issued.
+
+This establishes only a software lease-registry milestone. No motor operation or Phase 0 hardware experiment ran; Phase 0 remains incomplete and no TODO moves to DONE.
