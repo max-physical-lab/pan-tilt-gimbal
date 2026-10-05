@@ -239,12 +239,17 @@ def _runtime_identity(component: str) -> dict[str, object]:
 
 
 
+# Point-to-point Ethernet between the operator Mac (192.168.77.1) and Lyra (192.168.77.2).
+DIRECT_CABLE_NETWORK = ipaddress.ip_network("192.168.77.0/29")
+
+
 def classify_link(forwarded_for: str, peer: str, self_hosts: set[str]) -> dict[str, str]:
     """Say how this browser reached the panel.
 
     Tailscale Serve reports the originating tailnet address in X-Forwarded-For.
     The direct-cable proxy runs on Lyra itself, so its clients arrive as Lyra's
-    own tailnet address instead of the operator Mac's.
+    own tailnet address instead of the operator Mac's; a Mac that routes Lyra's
+    tailnet address over the cable arrives as its cable address.
     """
 
     client = forwarded_for.split(",")[0].strip()
@@ -254,6 +259,8 @@ def classify_link(forwarded_for: str, peer: str, self_hosts: set[str]) -> dict[s
         address = ipaddress.ip_address(client) if client else None
     except ValueError:
         address = None
+    if address is not None and address in DIRECT_CABLE_NETWORK:
+        return {"path": "cable", "client": client}
     if address is not None and address in ipaddress.ip_network("100.64.0.0/10"):
         return {"path": "tailnet", "client": client}
     if not client and peer in ("127.0.0.1", "::1"):

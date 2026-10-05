@@ -15,6 +15,10 @@ def test_cable_clients_arrive_as_the_panel_hosts_own_tailnet_address() -> None:
     assert classify_link("100.99.30.38", "127.0.0.1", SELF) == {"path": "cable", "client": "100.99.30.38"}
 
 
+def test_clients_that_route_the_tailnet_address_over_the_cable_arrive_with_their_cable_address() -> None:
+    assert classify_link("192.168.77.1", "127.0.0.1", SELF) == {"path": "cable", "client": "192.168.77.1"}
+
+
 def test_tailnet_clients_arrive_as_their_own_tailnet_address() -> None:
     assert classify_link("100.79.106.79, 100.99.30.38", "127.0.0.1", SELF)["path"] == "tailnet"
 
