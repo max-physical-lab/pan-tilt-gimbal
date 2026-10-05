@@ -453,6 +453,27 @@ def test_framebuffer_console_state_reads_only_the_framebuffer_vt_binding(
     assert deploy._framebuffer_console_state()["bound"] is True
 
 
+def test_framebuffer_console_absent_after_boot_exclusion_counts_as_unbound(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "vtconsole"
+    dummy = root / "vtcon0"
+    dummy.mkdir(parents=True)
+    (dummy / "name").write_text("(S) dummy device\n", encoding="ascii")
+    (dummy / "bind").write_text("1\n", encoding="ascii")
+    monkeypatch.setattr(deploy, "VTCONSOLE_ROOT", root)
+
+    assert deploy._framebuffer_console_state() == {"path": None, "bound": False}
+
+    for number in (1, 2):
+        extra = root / f"vtcon{number}"
+        extra.mkdir()
+        (extra / "name").write_text("(M) frame buffer device\n", encoding="ascii")
+        (extra / "bind").write_text("0\n", encoding="ascii")
+    with pytest.raises(deploy.DeployError, match="at most one"):
+        deploy._framebuffer_console_state()
+
+
 @pytest.mark.parametrize(
     ("flags", "writable"),
     [("0100000", False), ("0100001", True), ("0100002", True)],

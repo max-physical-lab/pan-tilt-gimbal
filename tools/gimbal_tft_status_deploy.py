@@ -469,8 +469,12 @@ def _framebuffer_console_state() -> dict[str, Any]:
         ]
     except OSError as error:
         raise DeployError("cannot identify the framebuffer console") from error
-    if len(candidates) != 1:
-        raise DeployError("expected exactly one framebuffer virtual console")
+    if len(candidates) > 1:
+        raise DeployError("expected at most one framebuffer virtual console")
+    if not candidates:
+        # With fbcon=map:1 effective and fb0 as the only framebuffer, the kernel
+        # registers no framebuffer console at all: nothing can draw on the TFT.
+        return {"path": None, "bound": False}
     try:
         binding = (candidates[0] / "bind").read_text(encoding="ascii").strip()
     except OSError as error:

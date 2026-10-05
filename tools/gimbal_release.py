@@ -54,7 +54,7 @@ FAN_CONTROL_ARTIFACTS = (
     "deploy/pan-tilt-gimbal-fan-api.service",
     "deploy/gimbal-nidec-pwm-overlay.dts",
 )
-APPROVED_TFT_STATUS_DEPLOYER_SHA256 = "bea9e9b9d619d7c0b0b6bd828a22505975b63717eeeaccef4cd34f87dcb5bcdd"
+APPROVED_TFT_STATUS_DEPLOYER_SHA256 = "98f8c67ff4e384416d21ce355d19e2438a7894c795aeef58dc28e9cd99e32ebf"
 IMU_OBSERVER_DEPLOYER = "deploy/deploy-gimbal-imu-observer-release.sh"
 APPROVED_IMU_OBSERVER_DEPLOYER_SHA256 = "99ad2e50e0ec53405f15bf5d0788a92d0c80c2ecdc7bf0693cf27994ecfbd7d2"
 CAMERA_STREAM_DEPLOYER = "deploy/deploy-gimbal-camera-stream-release.sh"
