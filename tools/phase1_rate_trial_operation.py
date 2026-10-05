@@ -393,7 +393,12 @@ class Phase1RateTrialOperation:
         raise RuntimeError("motion runtime did not publish path identity")
 
     def _has_three_fresh_cycles(self, axis: int, capture: MotionTraceCapture) -> bool:
-        result = self.control.feedback_cycles(axis, after_read_cycle_id=capture.cycle_after, limit=8192)
+        # Count from the cursor taken at capture start, not ``cycle_after``:
+        # drain() advances that to the newest row it consumed, which would hide
+        # the endpoint cycles already drained before this wait.
+        result = self.control.feedback_cycles(
+            axis, after_read_cycle_id=capture.cursors.cycle_id, limit=8192
+        )
         cycles = [row for row in result["cycles"] if row.get("status") == "complete"
                   and row.get("encoder_received_monotonic_ns") is not None
                   and row.get("speed_received_monotonic_ns") is not None]

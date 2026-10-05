@@ -611,3 +611,23 @@ def test_rate_trial_archive_recovers_raw_f5_encoder_and_read_cycle_rows(tmp_path
         ("1", "f5_rows"), ("2", "f5_rows"), ("1", "encoder_rows"),
         ("2", "encoder_rows"), ("1", "feedback_cycles"), ("2", "feedback_cycles"),
     }
+
+
+def test_fresh_endpoint_cycle_count_ignores_the_drain_cursor() -> None:
+    requested = []
+
+    class Control:
+        def feedback_cycles(self, axis, *, after_read_cycle_id, limit):
+            requested.append(after_read_cycle_id)
+            row = {
+                "status": "complete",
+                "encoder_received_monotonic_ns": 1,
+                "speed_received_monotonic_ns": 2,
+            }
+            return {"cycles": [row, row, row]}
+
+    capture = SimpleNamespace(cycle_after=99, cursors=SimpleNamespace(cycle_id=4))
+    operation = Phase1RateTrialOperation(Control(), "session", "owner", _request(), {1: "poll"})
+
+    assert operation._has_three_fresh_cycles(1, capture) is True
+    assert requested == [4]
