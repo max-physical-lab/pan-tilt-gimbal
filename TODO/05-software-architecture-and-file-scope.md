@@ -296,3 +296,11 @@ This is source/test/review/deploy/idle-readback evidence only. It does not demon
 At source `359afd881eb5aabedd1ca9b1f2486bcc00069666`, full `uv run pytest -q` passed (1,583 tests), and independent review approved. Lyra `gimbal-control-runtime` release `d7f732f084ca509293de40d4a5e9c91e527db16c4613868b0b9bb3c2691ef530` passed verification with the deployed runtime source identity matching `359afd8`. During deployment, GPIO17 was confirmed physically LOW and no CAN/motor commands were sent.
 
 This is lifecycle-coordination source/test/review/release evidence only. It does not establish polling or auto-return rates, CAN sampling behavior, capture hardware qualification, or motor-motion behavior. TODO/01 and TODO/06 Gate 3 remain open; nothing is moved to DONE.
+
+## PositionControlService extraction source and release readback (`18828f3`)
+
+`tools/position_control_service.py` owns operator position-control request admission/orchestration, including static targets, coordinated waypoints, `T_ref` paths and update-rate requests. `ApiState` remains responsible for lock ownership, CAN-enabled cache, leases/event journal and sole owner composition. The service calls the existing motion runtime through explicit ports; trajectory math and F5 transmission remain in their existing owners.
+
+At source commit `18828f3f867b70354b3acac037ff198a3240718a`, full `uv run pytest -q` passed (1,590 tests), Ruff and diff check passed, and independent review approved. Lyra release `50ea5f59118a8f0f611ebd327af8ed7b3420358dd326e313ecc0f987935ec006` passed verification; runtime source matched the commit, API was active/healthy, and artifact differences were zero. GPIO17 physical state was LOW, with no CAN or motor commands.
+
+This accepts the position-request service extraction and source/review/test/release/readback node only. No motion, capture or feedback measurement was performed. Gate 3 and the overall architecture TODO remain open; nothing is moved to DONE.

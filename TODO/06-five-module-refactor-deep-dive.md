@@ -621,3 +621,11 @@ This records the software lifecycle extraction and safe idle deployment readback
 Source `359afd881eb5aabedd1ca9b1f2486bcc00069666` passed the full test suite (1,583 passed) and independent review approved. Lyra `gimbal-control-runtime` release `d7f732f084ca509293de40d4a5e9c91e527db16c4613868b0b9bb3c2691ef530` passed verification with runtime source identity matching the commit. GPIO17 was physically confirmed LOW during deployment; no CAN/motor commands were sent.
 
 This closes only the source/test/review/release lifecycle-coordination node. No polling or auto-return rate, CAN sampling, capture hardware qualification, or motor motion was tested. TODO/01 and Gate 3 remain open; TODO/06 and the overall plan are not complete and nothing moves to DONE.
+
+## Gate 3 progress: PositionControlService extraction (`18828f3`)
+
+`tools/position_control_service.py` separates operator position admission/orchestration from the monolithic API handler. It coordinates static position targets, coupled waypoints, `T_ref` paths and position update-rate requests via narrow ports. `ApiState` retains locks, CAN-enabled cache, leases/event journal and owner composition; planner math and F5 transmission remain with their existing owners.
+
+At source `18828f3f867b70354b3acac037ff198a3240718a`, full tests passed (1,590), Ruff and diff check passed, and independent review approved. Lyra release `50ea5f59118a8f0f611ebd327af8ed7b3420358dd326e313ecc0f987935ec006` verified with running source identity matched, API active/healthy, and zero artifact differences. GPIO17 was physically LOW and no CAN/motor commands were sent.
+
+This is source/review/test/release/idle-readback evidence only; no motion, capture, or feedback measurement occurred. Gate 3 remains open for remaining service/API responsibility boundaries, and TODO/06 and the overall TODO are not complete or moved to DONE.
