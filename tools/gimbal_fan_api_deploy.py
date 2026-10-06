@@ -930,7 +930,11 @@ def _nidec_auto_control_is_safe(status: dict[str, Any] | None) -> bool:
     ):
         return False
     if status.get("failsafe") is True:
-        return not any_sensor_ready and requested == 100 and duty == 100
+        settings = status.get("settings")
+        failsafe_duty = settings.get("failsafe_duty_percent") if isinstance(settings, dict) else None
+        if isinstance(failsafe_duty, bool) or not isinstance(failsafe_duty, int):
+            failsafe_duty = 100
+        return not any_sensor_ready and requested == failsafe_duty and duty == failsafe_duty
     return (
         status.get("failsafe") is False
         and any_sensor_ready

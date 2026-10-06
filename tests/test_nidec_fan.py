@@ -566,12 +566,22 @@ def test_on_off_nidec_auto_switches_q3_with_the_curve(tmp_path: Path) -> None:
         tachometer=FakeTachometer(),  # type: ignore[arg-type]
         startup_kick_seconds=0.0,
     )
+    def wait_for_probe(celsius: float) -> None:
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            if [r["temperature_c"] for r in controller._w1_source.status()["readings"]] == [celsius]:  # type: ignore[attr-defined]
+                return
+            time.sleep(0.01)
+        raise AssertionError("the background probe poll did not pick up the reading")
+
     try:
+        wait_for_probe(30.0)
         status = controller.set_mode("auto")
         assert gate.enabled is False and status["power_gate"]["enabled"] is False  # type: ignore[index]
         (probes / "28-000000000001" / "w1_slave").write_text(
             "aa bb cc : crc=5e YES\naa bb t=55000\n", encoding="ascii"
         )
+        wait_for_probe(55.0)
         status = controller.set_mode("auto")
         assert gate.enabled is True and pwm.duty == 255
     finally:

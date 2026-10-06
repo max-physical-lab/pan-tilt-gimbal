@@ -785,23 +785,57 @@ class NidecFanOutput:
 
 
 class W1TemperatureSource:
-    """Hottest reading among the DS18B20 probes currently answering; a missing or failing probe is skipped."""
+    """Hottest reading among the DS18B20 probes currently answering; a missing or failing probe is skipped.
+
+    A DS18B20 read blocks for ~1-2 s (a dead probe longer), so the live controller polls from a
+    background thread (``poll=True``) and ``__call__`` only returns the latest cached maximum.
+    """
 
     source = f"ds18b20_gpio{DS18B20_GPIO}"
 
-    def __init__(self, root: Path = W1_DEVICES_ROOT) -> None:
+    def __init__(self, root: Path = W1_DEVICES_ROOT, *, poll: bool = False, max_age: float = 4.0) -> None:
         self._root = root
         self._lock = threading.Lock()
         self._readings: list[dict[str, object]] = []
+        self._max_age = max_age
+        self._sampled_at: float | None = None
+        self._stop = threading.Event()
+        self._first_sample = threading.Event()
+        self._thread = threading.Thread(target=self._poll, name="ds18b20-poll", daemon=True) if poll else None
+        if self._thread is not None:
+            self._thread.start()
+
+    def close(self) -> None:
+        self._stop.set()
+
+    def wait_first_sample(self, timeout: float) -> None:
+        self._first_sample.wait(timeout)
+
+    def _poll(self) -> None:
+        while not self._stop.is_set():
+            self._sample()
 
     def __call__(self) -> float:
+        if self._thread is None:
+            self._sample()
+        with self._lock:
+            readings = [dict(item) for item in self._readings]
+            age = None if self._sampled_at is None else time.monotonic() - self._sampled_at
+        if age is None or age > self._max_age:
+            raise ValueError(f"no recent DS18B20 sample on GPIO{DS18B20_GPIO}")
+        values = [item["temperature_c"] for item in readings if item["available"]]
+        if not values:
+            raise ValueError(f"no DS18B20 probe readable on GPIO{DS18B20_GPIO}")
+        return max(values)  # type: ignore[type-var]
+
+    def _sample(self) -> None:
         try:
             devices = sorted(self._root.glob("28-*"))
-        except OSError as exc:
-            self._set_readings([])
-            raise ValueError(f"cannot inspect DS18B20 bus on GPIO{DS18B20_GPIO}: {exc}") from exc
-        readings: list[dict[str, object]] = []
-        for device in devices:
+        except OSError:
+            devices = []
+        results: dict[str, dict[str, object]] = {}
+
+        def read(device: Path) -> None:
             try:
                 lines = self._read_crc_valid(device)
                 marker = "t="
@@ -810,18 +844,21 @@ class W1TemperatureSource:
                 temperature = int(lines[1].rsplit(marker, 1)[1].strip()) / 1000.0
                 if not math.isfinite(temperature) or not -55.0 <= temperature <= 125.0:
                     raise ValueError("DS18B20 temperature is outside −55..125°C")
-                readings.append(
-                    {"id": device.name, "temperature_c": round(temperature, 2), "available": True, "error": None}
-                )
+                results[device.name] = {"temperature_c": round(temperature, 2), "available": True, "error": None}
             except (OSError, UnicodeDecodeError, ValueError) as exc:
-                readings.append(
-                    {"id": device.name, "temperature_c": None, "available": False, "error": str(exc)}
-                )
-        self._set_readings(readings)
-        values = [item["temperature_c"] for item in readings if item["available"]]
-        if not values:
-            raise ValueError(f"no DS18B20 probe readable on GPIO{DS18B20_GPIO}")
-        return max(values)  # type: ignore[type-var]
+                results[device.name] = {"temperature_c": None, "available": False, "error": str(exc)}
+
+        # Probes are read in parallel so one dead probe cannot stretch the whole cycle.
+        workers = [threading.Thread(target=read, args=(device,), daemon=True) for device in devices]
+        for worker in workers:
+            worker.start()
+        for worker in workers:
+            worker.join()
+        readings = [{"id": device.name, **results[device.name]} for device in devices]
+        with self._lock:
+            self._readings = readings
+            self._sampled_at = time.monotonic()
+        self._first_sample.set()
 
     def status(self) -> dict[str, object]:
         with self._lock:
@@ -842,13 +879,12 @@ class W1TemperatureSource:
             lines = (device / "w1_slave").read_text(encoding="ascii").splitlines()
             if len(lines) == 2 and lines[0].rstrip().endswith("YES"):
                 return lines
+            if len(lines) < 2:  # a dead probe answers nothing and each read costs ~2 s: do not repeat it
+                break
             if attempt + 1 < attempts:
                 time.sleep(0.05)
         raise ValueError("1-Wire CRC check failed")
 
-    def _set_readings(self, readings: list[dict[str, object]]) -> None:
-        with self._lock:
-            self._readings = readings
 
 
 class TachometerMonitor:
@@ -1408,7 +1444,7 @@ class NidecFanController(FanController):
         sample_interval: float = SAMPLE_INTERVAL_SECONDS,
         startup_kick_seconds: float = 2.0,
     ) -> None:
-        self._w1_source = W1TemperatureSource(w1_root)
+        self._w1_source = W1TemperatureSource(w1_root, poll=True)
         self._tachometer = (
             tachometer
             if tachometer is not None
@@ -1468,10 +1504,12 @@ class NidecFanController(FanController):
     def start(self) -> None:
         self._tachometer.start()
         self._tachometer_b.start()
+        self._w1_source.wait_first_sample(5.0)
         super().start()
 
     def close(self) -> None:
         super().close()
+        self._w1_source.close()
         self._tachometer.close()
         self._tachometer_b.close()
 
