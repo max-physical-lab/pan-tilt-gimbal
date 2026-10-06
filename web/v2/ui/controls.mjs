@@ -117,3 +117,13 @@ export function thin(samples, read, buckets = 600) {
   }
   return [...sums.entries()].sort((a, b) => a[0] - b[0]).map(([, b]) => ({t: b.t, y: b.count ? b.total / b.count : null}));
 }
+
+/** Break a series where samples are missing for long (service restart, link loss) instead of drawing a false straight line. */
+export function withGaps(points, maxGap) {
+  const out = [];
+  points.forEach((point, index) => {
+    if (index && point.t - points[index - 1].t > maxGap) out.push({t: (point.t + points[index - 1].t) / 2, y: null});
+    out.push(point);
+  });
+  return out;
+}

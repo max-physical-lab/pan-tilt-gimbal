@@ -1,5 +1,5 @@
 import {h} from '../ui/dom.mjs';
-import {button, mountTimeWindowControl, segmented, thin, timeAxis, timeWindow} from '../ui/controls.mjs';
+import {button, mountTimeWindowControl, segmented, thin, timeAxis, timeWindow, withGaps} from '../ui/controls.mjs';
 import {drawChart, GROUP_COLORS} from '../ui/chart.mjs';
 import {probeLabel} from '../ui/format.mjs';
 
@@ -8,7 +8,8 @@ const PWM_COLOR = GROUP_COLORS[5];
 const MIN_TEMP_SPAN = 4; // °C: never magnify sensor quantisation noise into a mountain range
 const CURVE_REACH = 8; // °C: pull a curve threshold into the range only once the data is this close to it
 
-const pick = (samples, now, read) => thin(samples, read).map(point => ({x: point.t - now, y: point.y}));
+const GAP_SECONDS = 20; // longer than any normal sample spacing, shorter than a restart
+const pick = (samples, now, read) => withGaps(thin(samples, read), Math.max(GAP_SECONDS, timeWindow.get() / 40)).map(point => ({x: point.t - now, y: point.y}));
 const xAxis = (windowS, hidden) => ({...timeAxis(windowS), hidden});
 
 /** PWM lane shared by every time view: what was asked (dashed) against what the output applied. */

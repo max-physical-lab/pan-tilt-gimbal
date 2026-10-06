@@ -53,6 +53,11 @@ assert.ok(mixedThin.length <= 600);
 assert.ok(mixedThin.every((p, i) => i === 0 || p.t > mixedThin[i - 1].t));
 assert.equal(mixedThin.at(-1).y, 20); // the dense tail is not diluted by the sparse head
 
+// a long silence (restart) becomes a gap, normal spacing does not
+const gapped = tw.withGaps([{{t: 0, y: 1}}, {{t: 4, y: 1}}, {{t: 400, y: 1}}], 20);
+assert.deepEqual(gapped.map(p => p.y), [1, 1, null, 1]);
+assert.equal(tw.withGaps([{{t: 0, y: 1}}, {{t: 4, y: 1}}], 20).length, 2);
+
 // temperature range: min span, and a curve line only once the data is near it
 assert.deepEqual(live.temperatureRange([28, 28.2], {{start_temperature_c: 42, target_temperature_c: 50}}).map(Math.round), [26, 30]);
 const near = live.temperatureRange([36, 37], {{start_temperature_c: 42, target_temperature_c: 50}});

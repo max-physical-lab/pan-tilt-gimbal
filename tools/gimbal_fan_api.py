@@ -269,7 +269,10 @@ def main() -> int:
         # HTTP listener. The Tailscale address may not exist yet during boot.
         controller.start()
         nidec_controller.start()
-        histories = {"host": CoolingHistory("host", controller), "motor": CoolingHistory("motor", nidec_controller)}
+        histories = {
+            "host": CoolingHistory("host", controller, path=args.state_dir / "cooling-history-host.jsonl"),
+            "motor": CoolingHistory("motor", nidec_controller, path=args.state_dir / "cooling-history-motor.jsonl"),
+        }
         controller.cooling_histories = histories  # type: ignore[attr-defined]
         for history in histories.values():
             history.start()

@@ -170,3 +170,57 @@ def test_history_ring_is_bounded_and_a_failing_controller_leaves_a_gap() -> None
         ok.record()
         clock.now += 1
     assert len(ok._samples) == 3
+
+
+def test_history_survives_a_restart_through_the_disk_file(tmp_path) -> None:
+    import json as _json
+
+    from gimbalctl.cooling_api import CoolingHistory
+
+    path = tmp_path / "state" / "history.jsonl"
+    clock, controller = SteppedClock(), ProbeController()
+    first = CoolingHistory("motor", controller, interval=0.5, seconds=3600, clock=clock, path=path)
+    for index in range(60):  # 30 s of samples
+        controller.temp = 30.0 + index * 0.1
+        first.record()
+        clock.now += 0.5
+    first.close()  # the final flush on shutdown
+    assert path.exists() and 1 <= len(path.read_text().splitlines()) <= 8  # thinned to 5 s points
+
+    clock.now += 120  # the service is down for two minutes
+    second = CoolingHistory("motor", ProbeController(), interval=0.5, seconds=3600, clock=clock, path=path)
+    restored = second.snapshot(window=3600, max_points=900)["samples"]
+    assert restored and all(point["age"] >= 120 for point in restored)
+    assert restored[0]["probes"]["28-a"] is not None and restored[0]["probes"]["28-b"] is None
+    assert restored[0]["fg"]["A"] == 10.0
+
+    # points older than the retained window are dropped on load
+    clock.now += 7200
+    assert CoolingHistory("motor", ProbeController(), interval=0.5, seconds=3600, clock=clock, path=path).snapshot()["samples"] == []
+
+    # a torn last line (power cut) and garbage lines cost only themselves
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write('{"t": 1, "du')
+    assert isinstance(CoolingHistory("motor", ProbeController(), clock=clock, path=path).snapshot()["samples"], list)
+    _json.loads(path.read_text().splitlines()[0])
+
+
+def test_history_file_trims_itself_and_an_unwritable_path_never_raises(tmp_path) -> None:
+    from gimbalctl.cooling_api import CoolingHistory
+
+    clock, controller = SteppedClock(), ProbeController()
+    path = tmp_path / "h.jsonl"
+    history = CoolingHistory("motor", controller, interval=1, seconds=60, clock=clock, path=path, flush_seconds=1)
+    for _ in range(400):  # far more than the 60 s window holds at 5 s resolution
+        history.record()
+        clock.now += 1
+        if int(clock.now) % 5 == 0:
+            history.flush()
+    history.flush()
+    assert len(path.read_text().splitlines()) <= 2 * 60 / 5 + 6
+
+    blocked = tmp_path / "file-not-dir"
+    blocked.write_text("x")
+    broken = CoolingHistory("motor", controller, interval=1, seconds=60, clock=clock, path=blocked / "h.jsonl")
+    broken.record()
+    broken.flush()  # must only warn
