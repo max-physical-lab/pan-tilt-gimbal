@@ -19,7 +19,7 @@ def _repository_pin_map() -> None:
 def _nidec_status(*, ready: bool, failsafe: bool, duty: float, gate_on: bool) -> dict:
     readings = [
         {"id": f"28-00000000000{index}", "available": ready, "temperature_c": 25.0 if ready else None}
-        for index in range(1, deploy._PINS_MODULE.NIDEC_PROBE_COUNT + 1)
+        for index in range(1, 3)
     ]
     return {
         "mode": "auto",
@@ -29,7 +29,7 @@ def _nidec_status(*, ready: bool, failsafe: bool, duty: float, gate_on: bool) ->
         "temperature_available": ready,
         "automatic_profile_configured": ready,
         "temperature_sensors": {
-            "expected_count": deploy._PINS_MODULE.NIDEC_PROBE_COUNT,
+            "count": 2,
             "all_available": ready,
             "readings": readings,
         },

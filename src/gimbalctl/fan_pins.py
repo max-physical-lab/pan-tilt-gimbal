@@ -74,11 +74,6 @@ def hardware_pwm_overlay(pins: "FanPins") -> tuple[str, dict[str, int]] | None:
     }
 
 
-# DS18B20 probes physically installed on the Nidec 1-Wire bus; the controller
-# fails safe to full cooling unless exactly this many are readable.
-NIDEC_PROBE_COUNT = 1
-
-
 class PinConfigError(ValueError):
     """The fan pin map is malformed or collides with another user of a GPIO."""
 

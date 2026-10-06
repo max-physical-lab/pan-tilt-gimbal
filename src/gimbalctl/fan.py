@@ -20,7 +20,7 @@ from datetime import timedelta
 from pathlib import Path
 from typing import Callable, Protocol
 
-from gimbalctl.fan_pins import NIDEC_PROBE_COUNT, NIDEC_PWM_PERIOD_NS, NIDEC_SPEED_CONTROL
+from gimbalctl.fan_pins import NIDEC_PWM_PERIOD_NS, NIDEC_SPEED_CONTROL
 from gimbalctl.fan_pins import hardware_pwm_pin, load_fan_pins
 from gimbalctl.gpio import GpioError, PinctrlLine
 
@@ -785,15 +785,15 @@ class NidecFanOutput:
 
 
 class W1TemperatureSource:
-    """Read the expected DS18B20 probes and use their hottest valid reading."""
+    """Hottest reading of every DS18B20 on the bus (any count ≥ 1); a probe seen earlier that vanishes is a fault."""
 
     source = f"ds18b20_gpio{DS18B20_GPIO}"
 
-    def __init__(self, root: Path = W1_DEVICES_ROOT, expected_count: int = NIDEC_PROBE_COUNT) -> None:
+    def __init__(self, root: Path = W1_DEVICES_ROOT) -> None:
         self._root = root
-        self._expected_count = expected_count
         self._lock = threading.Lock()
         self._readings: list[dict[str, object]] = []
+        self._seen: set[str] = set()
 
     def __call__(self) -> float:
         try:
@@ -801,16 +801,15 @@ class W1TemperatureSource:
         except OSError as exc:
             self._set_readings([])
             raise ValueError(f"cannot inspect DS18B20 bus on GPIO{DS18B20_GPIO}: {exc}") from exc
-        if len(devices) != self._expected_count:
-            readings = [
-                {"id": device.name, "temperature_c": None, "available": False, "error": "sample_not_read"}
-                for device in devices
-            ]
-            self._set_readings(readings)
-            raise ValueError(
-                f"expected {self._expected_count} DS18B20 probes on GPIO{DS18B20_GPIO}, "
-                f"found {len(devices)}"
+        missing = sorted(self._seen - {device.name for device in devices})
+        if not devices or missing:
+            self._set_readings(
+                [{"id": d.name, "temperature_c": None, "available": False, "error": "sample_not_read"} for d in devices]
             )
+            if not devices:
+                raise ValueError(f"no DS18B20 probe found on GPIO{DS18B20_GPIO}")
+            raise ValueError(f"DS18B20 probe disappeared from GPIO{DS18B20_GPIO}: " + ", ".join(missing))
+        self._seen.update(device.name for device in devices)
 
         readings: list[dict[str, object]] = []
         values: list[float] = []
@@ -832,7 +831,7 @@ class W1TemperatureSource:
                     {"id": device.name, "temperature_c": None, "available": False, "error": str(exc)}
                 )
         self._set_readings(readings)
-        if len(values) != self._expected_count:
+        if len(values) != len(devices):
             unavailable = [str(item["id"]) for item in readings if not item["available"]]
             raise ValueError("DS18B20 probe unavailable or CRC-invalid: " + ", ".join(unavailable))
         return max(values)
@@ -842,11 +841,10 @@ class W1TemperatureSource:
             readings = [dict(item) for item in self._readings]
         return {
             "gpio": DS18B20_GPIO,
-            "expected_count": self._expected_count,
+            "count": len(readings),
             "readings": readings,
-            "all_available": len(readings) == self._expected_count
-            and all(item["available"] is True for item in readings),
-            "aggregation": "maximum of the expected probes; every probe must pass CRC",
+            "all_available": bool(readings) and all(item["available"] is True for item in readings),
+            "aggregation": "maximum of all probes on the bus; every probe must pass CRC",
         }
 
     @staticmethod

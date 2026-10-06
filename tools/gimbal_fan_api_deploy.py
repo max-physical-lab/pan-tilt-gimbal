@@ -642,7 +642,7 @@ def _validate_config(config: Path, overlays: Path) -> None:
             params = {item.partition("=")[0]: item.partition("=")[2] for item in value.split(",")[1:] if "=" in item}
             if params.get("gpiopin", "4") != str(_pins().nidec_probes):
                 raise DeployError(
-                    f"an existing w1-gpio overlay does not use the two DS18B20s' GPIO{_pins().nidec_probes} line"
+                    f"an existing w1-gpio overlay does not use the DS18B20 bus GPIO{_pins().nidec_probes} line"
                 )
 
 
@@ -912,13 +912,13 @@ def _nidec_auto_control_is_safe(status: dict[str, Any] | None) -> bool:
     if not isinstance(status, dict) or status.get("mode") != "auto":
         return False
     sensors = status.get("temperature_sensors")
-    if not isinstance(sensors, dict) or sensors.get("expected_count") != _PINS_MODULE.NIDEC_PROBE_COUNT:
+    if not isinstance(sensors, dict):
         return False
     readings = sensors.get("readings")
     all_sensors_ready = (
         sensors.get("all_available") is True
         and isinstance(readings, list)
-        and len(readings) == _PINS_MODULE.NIDEC_PROBE_COUNT
+        and len(readings) >= 1
         and all(isinstance(item, dict) and item.get("available") is True for item in readings)
     )
     requested = status.get("requested_duty_percent")

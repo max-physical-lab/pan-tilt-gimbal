@@ -236,28 +236,28 @@ def test_power_gate_command_preserves_pwm_and_takes_output_out_of_auto(tmp_path:
 def test_w1_source_uses_the_hottest_of_the_expected_probes(tmp_path: Path) -> None:
     write_probe(tmp_path, "28-000000000001", 46.25)
     write_probe(tmp_path, "28-000000000002", 52.5)
-    source = W1TemperatureSource(tmp_path, expected_count=2)
+    source = W1TemperatureSource(tmp_path)
 
     assert source() == 52.5
     status = source.status()
     assert status["gpio"] == 16
-    assert status["expected_count"] == 2
+    assert status["count"] == 2
     assert status["all_available"] is True
     assert [item["temperature_c"] for item in status["readings"]] == [46.25, 52.5]
 
 
-def test_w1_source_defaults_to_the_installed_probe_count(tmp_path: Path) -> None:
+def test_w1_source_supports_a_single_probe(tmp_path: Path) -> None:
     write_probe(tmp_path, "28-000000000001", 46.25)
     source = W1TemperatureSource(tmp_path)
 
     assert source() == 46.25
-    assert source.status()["expected_count"] == 1
+    assert source.status()["count"] == 1
     assert source.source == "ds18b20_gpio16"
 
 
 def test_w1_source_fails_safe_when_a_probe_is_missing_or_crc_fails(tmp_path: Path) -> None:
-    source = W1TemperatureSource(tmp_path, expected_count=2)
-    with pytest.raises(ValueError, match="expected 2 DS18B20 probes"):
+    source = W1TemperatureSource(tmp_path)
+    with pytest.raises(ValueError, match="no DS18B20 probe"):
         source()
     assert source.status()["all_available"] is False
 
@@ -268,6 +268,20 @@ def test_w1_source_fails_safe_when_a_probe_is_missing_or_crc_fails(tmp_path: Pat
     status = source.status()
     assert status["all_available"] is False
     assert [item["available"] for item in status["readings"]] == [True, False]
+
+
+def test_w1_source_supports_any_probe_count_and_faults_when_a_seen_probe_disappears(tmp_path: Path) -> None:
+    for index, temp in enumerate((30.0, 41.5, 38.0, 35.0), start=1):
+        write_probe(tmp_path, f"28-00000000000{index}", temp)
+    source = W1TemperatureSource(tmp_path)
+    assert source() == 41.5
+    assert source.status()["count"] == 4
+
+    import shutil
+
+    shutil.rmtree(tmp_path / "28-000000000002")
+    with pytest.raises(ValueError, match="disappeared.*28-000000000002"):
+        source()
 
 
 def test_w1_source_retries_a_transient_crc_failure(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
