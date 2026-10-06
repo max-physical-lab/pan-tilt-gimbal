@@ -888,3 +888,21 @@ def test_gate_pwm_auto_failsafe_runs_full_and_frequency_follows_the_menu(tmp_pat
             controller.set_gate_frequency(250)
     finally:
         controller.close()
+
+
+def test_w1_poll_is_paced_instead_of_reading_back_to_back(tmp_path: Path) -> None:
+    write_probe(tmp_path, "28-000000000001", 40.0)
+    source = W1TemperatureSource(tmp_path, poll=True, period=0.2)
+    samples: list[float] = []
+    original = source._sample
+
+    def counted() -> None:
+        samples.append(time.monotonic())
+        original()
+
+    source._sample = counted  # type: ignore[method-assign]
+    try:
+        time.sleep(1.1)
+    finally:
+        source.close()
+    assert 3 <= len(samples) <= 7  # ~5 cycles at 0.2 s; an unpaced loop would run thousands of times

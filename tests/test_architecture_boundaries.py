@@ -479,7 +479,7 @@ REVIEWED_LARGE_MODULES = {
     "src/gimbalctl/gimbal_sweep_runtime.py": 1850,
     "tools/gimbal_fan_api_deploy.py": 1800,
     "src/gimbalctl/motion_runtime.py": 1760,
-    "src/gimbalctl/fan.py": 1685,
+    "src/gimbalctl/fan.py":     1688,
     "tools/gimbal_camera_stream_deploy.py": 1600,
     "tools/gimbal_control_runtime_deploy.py": 1550,
     "tools/gimbal_tft_display.py": 1550,

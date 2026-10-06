@@ -793,8 +793,11 @@ class W1TemperatureSource:
 
     source = f"ds18b20_gpio{DS18B20_GPIO}"
 
-    def __init__(self, root: Path = W1_DEVICES_ROOT, *, poll: bool = False, max_age: float = 4.0) -> None:
+    def __init__(
+        self, root: Path = W1_DEVICES_ROOT, *, poll: bool = False, max_age: float = 4.0, period: float = 1.0
+    ) -> None:
         self._root = root
+        self._period = period
         self._lock = threading.Lock()
         self._readings: list[dict[str, object]] = []
         self._max_age = max_age
@@ -812,8 +815,12 @@ class W1TemperatureSource:
         self._first_sample.wait(timeout)
 
     def _poll(self) -> None:
+        # One conversion per probe per cycle; reading back-to-back would keep the bus and the sensors
+        # permanently busy (self-heating, and it starves kernel teardown of the 1-Wire master).
         while not self._stop.is_set():
+            started = time.monotonic()
             self._sample()
+            self._stop.wait(max(0.0, self._period - (time.monotonic() - started)))
 
     def __call__(self) -> float:
         if self._thread is None:
