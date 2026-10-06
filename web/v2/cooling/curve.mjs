@@ -20,7 +20,7 @@ export function mountCurve(root, model) {
   });
   let dirty = false;
   for (const input of Object.values(inputs)) input.addEventListener('input', () => { dirty = true; });
-  const hint = h('div', {class: 'l'}, '「無溫度時風扇 %」：自動模式讀不到溫度（例如探頭未接）時使用的輸出；預設 100 % 全速保護，改低代表你接受沒有溫度保護。');
+  const hint = h('div', {class: 'l'}, '「無溫度時風扇 %」：自動模式讀不到溫度（例如探頭未接）時使用的輸出；馬達預設 20 %；調高較保守，調低代表你接受沒有溫度時散熱不足。');
   root.append(banner, form, hint, apply);
 
   model.view.subscribe(view => {

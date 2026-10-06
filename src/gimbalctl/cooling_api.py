@@ -47,11 +47,19 @@ def cooling_view(kind: str, fan: dict[str, Any]) -> dict[str, Any]:
     view.update({key: fan.get(key) for key in keys})
     sensors = fan.get("temperature_sensors")
     readings = sensors.get("readings") if isinstance(sensors, dict) else None
-    view["probes"] = [
-        {"id": item["id"], "temperature_c": item.get("temperature_c") if item.get("available") else None}
+    probes = [
+        {
+            "id": item["id"],
+            "available": item.get("available") is True,
+            "temperature_c": item.get("temperature_c") if item.get("available") is True else None,
+            "error": None if item.get("available") is True else item.get("error"),
+        }
         for item in readings or []
         if isinstance(item, dict) and "id" in item
     ]
+    live = [probe for probe in probes if probe["available"]]
+    view["probes"] = probes
+    view["controlling_probe"] = max(live, key=lambda probe: probe["temperature_c"])["id"] if live else None
     if kind == "motor":
         view.update(
             actuator="pwm_wire", gpio=NIDEC_PWM_GPIO, frequency_hz=round(1e9 / PWM_PERIOD_NS, 3),

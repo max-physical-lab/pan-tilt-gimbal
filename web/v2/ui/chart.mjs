@@ -4,7 +4,7 @@
  * axes:   {x: {label, range?}, left: {label, range?, zero?}, right?: {label, range?, zero?}}
  * A series draws a line when marker is null, otherwise markers only. Colours come from CSS tokens.
  * Optional: series {dash, width, over: {limit, color}} (segments beyond ±limit are redrawn in the
- * alert colour); spec {hlines: [{axis, y, color, dash, label}], vlines: [{x, color, label}]}.
+ * alert colour); axes.x.hidden drops the x ticks/label (stacked panels); spec {hlines: [{axis, y, color, dash, label}], vlines: [{x, color, label}]}.
  */
 export const ALERT_COLOR = '#d62728';
 export const GROUP_COLORS = ['#0173B2', '#DE8F05', '#029E73', '#CC78BC', '#CA9161', '#949494'];
@@ -60,7 +60,7 @@ export function drawChart(canvas, spec) {
   const ctx = canvas.getContext('2d');
   ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
   ctx.clearRect(0, 0, width, height);
-  const box = {l: 52, r: axes.right ? 52 : 14, t: 12, b: 34};
+  const box = {l: 52, r: axes.right ? 52 : 14, t: 12, b: axes.x.hidden ? 8 : 34};
   const w = width - box.l - box.r;
   const h = height - box.t - box.b;
   const xr = axes.x.range || extent(series, 'left', 'x');
@@ -82,8 +82,10 @@ export function drawChart(canvas, spec) {
     for (const t of niceTicks(...yr.right)) ctx.fillText(String(t), box.l + w + 6, py('right', t) + 4);
   }
   ctx.textAlign = 'center';
-  for (const t of niceTicks(...xr)) ctx.fillText(String(t), px(t), box.t + h + 16);
-  ctx.fillText(axes.x.label, box.l + w / 2, height - 4);
+  if (!axes.x.hidden) {
+    for (const t of niceTicks(...xr)) ctx.fillText(String(t), px(t), box.t + h + 16);
+    ctx.fillText(axes.x.label, box.l + w / 2, height - 4);
+  }
   ctx.save(); ctx.translate(12, box.t + h / 2); ctx.rotate(-Math.PI / 2); ctx.fillText(axes.left.label, 0, 0); ctx.restore();
   if (axes.right) { ctx.save(); ctx.translate(width - 8, box.t + h / 2); ctx.rotate(Math.PI / 2); ctx.fillText(axes.right.label, 0, 0); ctx.restore(); }
 

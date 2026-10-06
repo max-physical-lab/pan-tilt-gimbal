@@ -104,5 +104,9 @@ def test_motor_view_lists_each_probe_and_blanks_the_unreadable_ones() -> None:
         {"id": "28-b", "temperature_c": None, "available": False},
     ]}
     view = cooling_view("motor", {"mode": "auto", "temperature_sensors": sensors})
-    assert view["probes"] == [{"id": "28-a", "temperature_c": 31.5}, {"id": "28-b", "temperature_c": None}]
-    assert cooling_view("host", {"mode": "off"})["probes"] == []
+    assert [(p["id"], p["available"], p["temperature_c"]) for p in view["probes"]] == [
+        ("28-a", True, 31.5), ("28-b", False, None),
+    ]
+    assert view["controlling_probe"] == "28-a"
+    host = cooling_view("host", {"mode": "off"})
+    assert host["probes"] == [] and host["controlling_probe"] is None

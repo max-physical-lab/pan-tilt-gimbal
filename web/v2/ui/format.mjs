@@ -15,3 +15,4 @@ export const duration = seconds => {
   return days ? `${days} 天 ${hours} 小時` : hours ? `${hours} 小時 ${minutes} 分` : `${minutes} 分 ${total % 60} 秒`;
 };
 export const ago = seconds => (missing(seconds) ? '—' : Number(seconds) < 2 ? '剛剛' : `${Math.round(Number(seconds))} 秒前`);
+export const probeLabel = id => `探針 ${String(id).slice(-4)}`;

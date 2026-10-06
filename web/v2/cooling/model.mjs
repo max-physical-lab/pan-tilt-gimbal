@@ -12,6 +12,7 @@ export function createCoolingModel(kind, {base = '', api = createApi(base)} = {}
   const error = createStore(null);
   const samples = createRing(SAMPLE_CAPACITY);
   let group = 0;
+  const probeOrder = [];
   let stream;
 
   function ingest(frame) {
@@ -19,10 +20,12 @@ export function createCoolingModel(kind, {base = '', api = createApi(base)} = {}
     const cooling = frame.cooling;
     error.set(null);
     view.set(cooling);
+    for (const probe of cooling.probes || []) if (!probeOrder.includes(probe.id)) probeOrder.push(probe.id);
     samples.push({
       t: performance.now() / 1000,
       group,
       duty: cooling.duty_percent,
+      requested: cooling.requested_duty_percent,
       temp: cooling.temperature_c,
       probes: Object.fromEntries((cooling.probes || []).map(probe => [probe.id, probe.temperature_c])),
       fg: Object.fromEntries(cooling.fans.map(fan => [fan.id, fan.fg_hz])),
@@ -45,6 +48,7 @@ export function createCoolingModel(kind, {base = '', api = createApi(base)} = {}
 
   return {
     kind, view, link, error, samples,
+    probeIds: () => [...probeOrder], // first-seen order: a probe keeps its colour for the whole session
     start() { stream = openStream(base + path('stream'), {onMessage: ingest, onState: link.set}); },
     stop() { stream?.close(); },
     setMode: mode => send('mode', {mode}),
