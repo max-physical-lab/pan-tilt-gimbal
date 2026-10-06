@@ -785,7 +785,7 @@ class NidecFanOutput:
 
 
 class W1TemperatureSource:
-    """Hottest reading of every DS18B20 on the bus (any count ≥ 1); a probe seen earlier that vanishes is a fault."""
+    """Hottest reading among the DS18B20 probes currently answering; a missing or failing probe is skipped."""
 
     source = f"ds18b20_gpio{DS18B20_GPIO}"
 
@@ -793,7 +793,6 @@ class W1TemperatureSource:
         self._root = root
         self._lock = threading.Lock()
         self._readings: list[dict[str, object]] = []
-        self._seen: set[str] = set()
 
     def __call__(self) -> float:
         try:
@@ -801,18 +800,7 @@ class W1TemperatureSource:
         except OSError as exc:
             self._set_readings([])
             raise ValueError(f"cannot inspect DS18B20 bus on GPIO{DS18B20_GPIO}: {exc}") from exc
-        missing = sorted(self._seen - {device.name for device in devices})
-        if not devices or missing:
-            self._set_readings(
-                [{"id": d.name, "temperature_c": None, "available": False, "error": "sample_not_read"} for d in devices]
-            )
-            if not devices:
-                raise ValueError(f"no DS18B20 probe found on GPIO{DS18B20_GPIO}")
-            raise ValueError(f"DS18B20 probe disappeared from GPIO{DS18B20_GPIO}: " + ", ".join(missing))
-        self._seen.update(device.name for device in devices)
-
         readings: list[dict[str, object]] = []
-        values: list[float] = []
         for device in devices:
             try:
                 lines = self._read_crc_valid(device)
@@ -822,7 +810,6 @@ class W1TemperatureSource:
                 temperature = int(lines[1].rsplit(marker, 1)[1].strip()) / 1000.0
                 if not math.isfinite(temperature) or not -55.0 <= temperature <= 125.0:
                     raise ValueError("DS18B20 temperature is outside −55..125°C")
-                values.append(temperature)
                 readings.append(
                     {"id": device.name, "temperature_c": round(temperature, 2), "available": True, "error": None}
                 )
@@ -831,10 +818,10 @@ class W1TemperatureSource:
                     {"id": device.name, "temperature_c": None, "available": False, "error": str(exc)}
                 )
         self._set_readings(readings)
-        if len(values) != len(devices):
-            unavailable = [str(item["id"]) for item in readings if not item["available"]]
-            raise ValueError("DS18B20 probe unavailable or CRC-invalid: " + ", ".join(unavailable))
-        return max(values)
+        values = [item["temperature_c"] for item in readings if item["available"]]
+        if not values:
+            raise ValueError(f"no DS18B20 probe readable on GPIO{DS18B20_GPIO}")
+        return max(values)  # type: ignore[type-var]
 
     def status(self) -> dict[str, object]:
         with self._lock:
@@ -842,9 +829,9 @@ class W1TemperatureSource:
         return {
             "gpio": DS18B20_GPIO,
             "count": len(readings),
+            "available_count": sum(item["available"] is True for item in readings),
             "readings": readings,
-            "all_available": bool(readings) and all(item["available"] is True for item in readings),
-            "aggregation": "maximum of all probes on the bus; every probe must pass CRC",
+            "aggregation": "maximum of the probes that currently read validly",
         }
 
     @staticmethod

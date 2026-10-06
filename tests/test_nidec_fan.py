@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 from collections import deque
 from pathlib import Path
 from types import SimpleNamespace
@@ -242,7 +243,7 @@ def test_w1_source_uses_the_hottest_of_the_expected_probes(tmp_path: Path) -> No
     status = source.status()
     assert status["gpio"] == 16
     assert status["count"] == 2
-    assert status["all_available"] is True
+    assert status["available_count"] == 2
     assert [item["temperature_c"] for item in status["readings"]] == [46.25, 52.5]
 
 
@@ -255,33 +256,39 @@ def test_w1_source_supports_a_single_probe(tmp_path: Path) -> None:
     assert source.source == "ds18b20_gpio16"
 
 
-def test_w1_source_fails_safe_when_a_probe_is_missing_or_crc_fails(tmp_path: Path) -> None:
+def test_w1_source_faults_only_when_no_probe_is_readable(tmp_path: Path) -> None:
     source = W1TemperatureSource(tmp_path)
-    with pytest.raises(ValueError, match="no DS18B20 probe"):
+    with pytest.raises(ValueError, match="no DS18B20 probe readable"):
         source()
-    assert source.status()["all_available"] is False
+    assert source.status()["count"] == 0
 
-    write_probe(tmp_path, "28-000000000001", 46.25)
-    write_probe(tmp_path, "28-000000000002", 52.5, crc="NO")
-    with pytest.raises(ValueError, match="CRC-invalid"):
+    write_probe(tmp_path, "28-000000000001", 46.25, crc="NO")
+    with pytest.raises(ValueError, match="no DS18B20 probe readable"):
         source()
-    status = source.status()
-    assert status["all_available"] is False
-    assert [item["available"] for item in status["readings"]] == [True, False]
+    assert source.status()["available_count"] == 0
 
 
-def test_w1_source_supports_any_probe_count_and_faults_when_a_seen_probe_disappears(tmp_path: Path) -> None:
+def test_w1_source_skips_a_failing_or_vanished_probe_and_resumes_when_it_returns(tmp_path: Path) -> None:
     for index, temp in enumerate((30.0, 41.5, 38.0, 35.0), start=1):
         write_probe(tmp_path, f"28-00000000000{index}", temp)
     source = W1TemperatureSource(tmp_path)
     assert source() == 41.5
     assert source.status()["count"] == 4
 
-    import shutil
+    probe = tmp_path / "28-000000000002"
+    saved = (probe / "w1_slave").read_text()
+    (probe / "w1_slave").write_text(saved.replace("YES", "NO"))
+    assert source() == 38.0
+    status = source.status()
+    assert status["available_count"] == 3
+    assert [item["available"] for item in status["readings"]] == [True, False, True, True]
 
-    shutil.rmtree(tmp_path / "28-000000000002")
-    with pytest.raises(ValueError, match="disappeared.*28-000000000002"):
-        source()
+    shutil.rmtree(probe)
+    assert source() == 38.0
+    assert source.status()["count"] == 3
+
+    write_probe(tmp_path, "28-000000000002", 41.5)
+    assert source() == 41.5
 
 
 def test_w1_source_retries_a_transient_crc_failure(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

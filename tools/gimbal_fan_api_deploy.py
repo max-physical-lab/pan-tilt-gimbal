@@ -915,11 +915,8 @@ def _nidec_auto_control_is_safe(status: dict[str, Any] | None) -> bool:
     if not isinstance(sensors, dict):
         return False
     readings = sensors.get("readings")
-    all_sensors_ready = (
-        sensors.get("all_available") is True
-        and isinstance(readings, list)
-        and len(readings) >= 1
-        and all(isinstance(item, dict) and item.get("available") is True for item in readings)
+    any_sensor_ready = isinstance(readings, list) and any(
+        isinstance(item, dict) and item.get("available") is True for item in readings
     )
     requested = status.get("requested_duty_percent")
     duty = status.get("duty_percent")
@@ -933,10 +930,10 @@ def _nidec_auto_control_is_safe(status: dict[str, Any] | None) -> bool:
     ):
         return False
     if status.get("failsafe") is True:
-        return not all_sensors_ready and requested == 100 and duty == 100
+        return not any_sensor_ready and requested == 100 and duty == 100
     return (
         status.get("failsafe") is False
-        and all_sensors_ready
+        and any_sensor_ready
         and status.get("temperature_available") is True
         and status.get("automatic_profile_configured") is True
     )

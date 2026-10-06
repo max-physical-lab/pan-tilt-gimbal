@@ -24,6 +24,7 @@ export function createCoolingModel(kind, {base = '', api = createApi(base)} = {}
       group,
       duty: cooling.duty_percent,
       temp: cooling.temperature_c,
+      probes: Object.fromEntries((cooling.probes || []).map(probe => [probe.id, probe.temperature_c])),
       fg: Object.fromEntries(cooling.fans.map(fan => [fan.id, fan.fg_hz])),
     });
     return undefined;

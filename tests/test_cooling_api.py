@@ -96,3 +96,13 @@ def test_stream_emits_server_sent_status_events() -> None:
         assert response.headers["Content-Type"] == "text/event-stream"
         line = response.readline().decode()
         assert line.startswith("data: ") and json.loads(line[6:])["cooling"]["id"] == "host"
+
+
+def test_motor_view_lists_each_probe_and_blanks_the_unreadable_ones() -> None:
+    sensors = {"readings": [
+        {"id": "28-a", "temperature_c": 31.5, "available": True},
+        {"id": "28-b", "temperature_c": None, "available": False},
+    ]}
+    view = cooling_view("motor", {"mode": "auto", "temperature_sensors": sensors})
+    assert view["probes"] == [{"id": "28-a", "temperature_c": 31.5}, {"id": "28-b", "temperature_c": None}]
+    assert cooling_view("host", {"mode": "off"})["probes"] == []

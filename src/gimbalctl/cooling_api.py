@@ -45,6 +45,13 @@ def cooling_view(kind: str, fan: dict[str, Any]) -> dict[str, Any]:
     )
     view: dict[str, Any] = {"id": kind, "mode": MODE_NAMES.get(fan.get("mode"), fan.get("mode"))}
     view.update({key: fan.get(key) for key in keys})
+    sensors = fan.get("temperature_sensors")
+    readings = sensors.get("readings") if isinstance(sensors, dict) else None
+    view["probes"] = [
+        {"id": item["id"], "temperature_c": item.get("temperature_c") if item.get("available") else None}
+        for item in readings or []
+        if isinstance(item, dict) and "id" in item
+    ]
     if kind == "motor":
         view.update(
             actuator="pwm_wire", gpio=NIDEC_PWM_GPIO, frequency_hz=round(1e9 / PWM_PERIOD_NS, 3),

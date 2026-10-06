@@ -30,7 +30,6 @@ def _nidec_status(*, ready: bool, failsafe: bool, duty: float, gate_on: bool) ->
         "automatic_profile_configured": ready,
         "temperature_sensors": {
             "count": 2,
-            "all_available": ready,
             "readings": readings,
         },
         "power_gate": {"gpio": deploy._pins().nidec_power_gate, "enabled": gate_on},

@@ -10,11 +10,15 @@ const pick = (samples, now, read) => samples.map(s => ({x: s.t - now, y: read(s)
 /** Each view maps samples to series; the page offers only the views the backend's data supports. */
 const VIEWS = {
   temp: {label: 'PWM / 溫度', needs: () => true, build(samples, now, view) {
+    // One line per probe ever seen in the window; a probe that drops out leaves a gap until it answers again.
+    const probeIds = [...new Set(samples.flatMap(s => Object.keys(s.probes)))].sort();
+    const temperature = probeIds.length
+      ? probeIds.map((id, index) => ({
+        axis: 'right', color: GROUP_COLORS[(index + 1) % GROUP_COLORS.length], points: pick(samples, now, s => s.probes[id]),
+      }))
+      : [{axis: 'right', color: SERIES_COLORS.right, points: pick(samples, now, s => s.temp)}];
     return {
-      series: [
-        {axis: 'left', color: SERIES_COLORS.duty, points: pick(samples, now, s => s.duty)},
-        {axis: 'right', color: SERIES_COLORS.right, points: pick(samples, now, s => s.temp)},
-      ],
+      series: [{axis: 'left', color: SERIES_COLORS.duty, points: pick(samples, now, s => s.duty)}, ...temperature],
       axes: {x: {label: '秒（相對現在）', range: [-WINDOW_S, 0]}, left: {label: 'PWM %', range: [0, 100]}, right: {label: '°C'}},
     };
   }},
