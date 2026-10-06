@@ -70,18 +70,18 @@ export function mountTrajectoryCharts(root, {trajectory}) {
     const control = legend(WINDOW_ITEMS, () => render());
     return {def, canvas, control, el: h('div', {class: 'traj-block'}, h('div', {class: 'l'}, `${def.title}（${def.unit}）— 上限線在圖高 ${CAP_FRACTION * 100}% 處`), canvas, control.el)};
   });
-  root.append(h('details', {class: 'limits'}, h('summary', {}, '軌跡圖（jerk／加速度／速度）'), notice, ...blocks.map(block => block.el), info));
+  const hint = h('span', {class: 'l traj-hint'});
+  root.append(h('details', {class: 'limits'}, h('summary', {}, '軌跡圖（jerk／加速度／速度）', hint), notice, ...blocks.map(block => block.el), info));
 
   function render() {
     const current = trajectory.state.get();
     const plan = current.plan || current.preview;
-    notice.hidden = Boolean(plan);
-    notice.textContent = current.error || '尚無規劃資料：設定目標姿態與 T_ref 後會顯示規劃曲線。';
+    // No plan: one small hint on the summary line; never a banner or empty charts that resize the card.
+    hint.textContent = plan ? '' : ` · ${current.error || '尚無規劃資料'}`;
+    notice.hidden = true;
+    for (const block of blocks) block.el.hidden = !plan;
     info.replaceChildren(...(plan ? [...summary(plan), ...(current.note ? [current.note] : [])] : []).map(text => h('div', {}, text)));
-    if (!plan) {
-      for (const block of blocks) drawChart(block.canvas, {series: [], hlines: [], vlines: [], axes: {x: {label: '時間 (s)', range: [0, 1]}, left: {label: `${block.def.title} (${block.def.unit})`, range: [-1, 1]}}});
-      return;
-    }
+    if (!plan) return;
     const hasMeasured = AXIS_IDS.some(id => current.measured[id]);
     for (const block of blocks) {
       for (const label of block.control.el.querySelectorAll('.legend-item')) {
