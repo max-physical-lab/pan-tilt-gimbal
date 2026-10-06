@@ -2,15 +2,15 @@ import {h} from '../ui/dom.mjs';
 import {button, segmented} from '../ui/controls.mjs';
 import {drawChart, GROUP_COLORS} from '../ui/chart.mjs';
 import {probeLabel} from '../ui/format.mjs';
+import {mountTimeWindowControl, thin, timeAxis, timeWindow} from '../ui/timewindow.mjs';
 
 export const probeColor = index => GROUP_COLORS[index % (GROUP_COLORS.length - 1)];
 const PWM_COLOR = GROUP_COLORS[5];
-const WINDOWS = [{value: 60, label: '1 分'}, {value: 300, label: '5 分'}];
 const MIN_TEMP_SPAN = 4; // °C: never magnify sensor quantisation noise into a mountain range
 const CURVE_REACH = 8; // °C: pull a curve threshold into the range only once the data is this close to it
 
-const pick = (samples, now, read) => samples.map(s => ({x: s.t - now, y: read(s)}));
-const xAxis = (windowS, hidden) => ({label: '秒（相對現在）', range: [-windowS, 0], hidden});
+const pick = (samples, now, read) => thin(samples, read).map(point => ({x: point.t - now, y: point.y}));
+const xAxis = (windowS, hidden) => ({...timeAxis(windowS), hidden});
 
 /** PWM lane shared by every time view: what was asked (dashed) against what the output applied. */
 function pwmPanel(samples, now, windowS) {
@@ -101,19 +101,15 @@ function probeLegend(root) {
 
 export function mountLive(root, model) {
   let active = 'temp';
-  let windowS = 300;
   const views = segmented(Object.entries(VIEWS).map(([value, {label}]) => ({value, label})), value => { active = value; views.set(value); paint(); });
-  const spans = segmented(WINDOWS, value => { windowS = value; spans.set(value); paint(); });
   views.set(active);
-  spans.set(windowS);
   const legendRow = h('div', {class: 'probe-legend'});
   const legendView = probeLegend(legendRow);
   const stack = h('div', {class: 'stack'});
-  root.append(
-    h('div', {class: 'row'}, views.el, spans.el, button('換色', () => model.newGroup()), button('清空', () => model.clear())),
-    legendRow,
-    stack,
-  );
+  const windowControl = h('div');
+  const toolbar = h('div', {class: 'row'}, views.el, button('換色', () => model.newGroup()), button('清空', () => model.clear()));
+  root.append(toolbar, windowControl, legendRow, stack);
+  mountTimeWindowControl(windowControl);
   const canvases = [];
 
   function paint() {
@@ -121,7 +117,8 @@ export function mountLive(root, model) {
     if (!view) return;
     if (!VIEWS[active].needs(view)) active = 'temp';
     views.set(active);
-    spans.el.hidden = active === 'xy';
+    windowControl.hidden = active === 'xy'; // the scatter has no time axis
+    const windowS = timeWindow.get();
     const samples = model.samples.items();
     const now = performance.now() / 1000;
     const recent = active === 'xy' ? samples : samples.filter(s => now - s.t <= windowS);
@@ -137,7 +134,9 @@ export function mountLive(root, model) {
       drawChart(canvas, panels[index].spec);
     });
   }
-  const frame = () => { paint(); requestAnimationFrame(frame); };
-  requestAnimationFrame(frame);
+  // Redraw when data, the shared window, the layout, or the colour scheme changes — not on every animation frame.
+  model.view.subscribe(paint);
+  timeWindow.subscribe(paint);
+  new ResizeObserver(paint).observe(stack);
   matchMedia('(prefers-color-scheme: dark)').addEventListener('change', paint);
 }

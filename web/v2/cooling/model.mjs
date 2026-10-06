@@ -2,7 +2,7 @@ import {createApi, latestWins} from '../core/api.mjs';
 import {openStream} from '../core/stream.mjs';
 import {createRing, createStore} from '../core/store.mjs';
 
-export const SAMPLE_CAPACITY = 3000; // five minutes of the 10 Hz stream
+export const SAMPLE_CAPACITY = 36000; // one hour of the 10 Hz stream (the longest shared chart window)
 
 /** Everything a cooling page knows: latest view, link state, sample history, and its commands. */
 export function createCoolingModel(kind, {base = '', api = createApi(base)} = {}) {

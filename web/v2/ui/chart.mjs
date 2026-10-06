@@ -4,7 +4,7 @@
  * axes:   {x: {label, range?}, left: {label, range?, zero?}, right?: {label, range?, zero?}}
  * A series draws a line when marker is null, otherwise markers only. Colours come from CSS tokens.
  * Optional: series {dash, width, over: {limit, color}} (segments beyond ±limit are redrawn in the
- * alert colour); axes.x.hidden drops the x ticks/label (stacked panels); spec {hlines: [{axis, y, color, dash, label}], vlines: [{x, color, label}]}.
+ * alert colour); axes.x.ticks/format override the x tick positions and labels; axes.x.hidden drops the x ticks/label (stacked panels); spec {hlines: [{axis, y, color, dash, label}], vlines: [{x, color, label}]}.
  */
 export const ALERT_COLOR = '#d62728';
 export const GROUP_COLORS = ['#0173B2', '#DE8F05', '#029E73', '#CC78BC', '#CA9161', '#949494'];
@@ -83,7 +83,7 @@ export function drawChart(canvas, spec) {
   }
   ctx.textAlign = 'center';
   if (!axes.x.hidden) {
-    for (const t of niceTicks(...xr)) ctx.fillText(String(t), px(t), box.t + h + 16);
+    for (const t of axes.x.ticks || niceTicks(...xr)) ctx.fillText(axes.x.format ? axes.x.format(t) : String(t), px(t), box.t + h + 16);
     ctx.fillText(axes.x.label, box.l + w / 2, height - 4);
   }
   ctx.save(); ctx.translate(12, box.t + h / 2); ctx.rotate(-Math.PI / 2); ctx.fillText(axes.left.label, 0, 0); ctx.restore();
