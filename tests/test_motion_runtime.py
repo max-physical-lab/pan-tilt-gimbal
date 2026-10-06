@@ -2339,3 +2339,13 @@ def test_t_ref_preview_blocks_without_references_and_rejects_bad_arguments() -> 
         preview_operator_t_ref_path(runtime.snapshot(), [{1: 5.0, 2: 5.0}], t_ref_seconds=3.0, update_rate_hz=250)
     with pytest.raises(ValueError, match="points"):
         preview_operator_t_ref_path(runtime.snapshot(), [{1: 5.0, 2: 5.0}], t_ref_seconds=3.0, update_rate_hz=100, points=1)
+
+
+def test_t_ref_preview_ignores_stale_settled_feedback_that_blocks_a_real_start() -> None:
+    from gimbalctl.operator_motion_path import plan_operator_t_ref_path, preview_operator_t_ref_path
+
+    snapshot = _referenced_runtime().snapshot()
+    snapshot = {**snapshot, "axes": {key: {**axis, "state": "settled", "planned_position_degrees": 0.0, "feedback_age_seconds": 90.0} for key, axis in snapshot["axes"].items()}}
+    waypoints = [{1: 30.0, 2: 60.0}]
+    assert plan_operator_t_ref_path(snapshot, waypoints, t_ref_seconds=5.0).status == "blocked"
+    assert preview_operator_t_ref_path(snapshot, waypoints, t_ref_seconds=5.0, update_rate_hz=100)["status"] == "ok"

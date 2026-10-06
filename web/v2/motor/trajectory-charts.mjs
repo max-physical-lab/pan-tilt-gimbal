@@ -70,16 +70,18 @@ export function mountTrajectoryCharts(root, {trajectory}) {
     const control = legend(WINDOW_ITEMS, () => render());
     return {def, canvas, control, el: h('div', {class: 'traj-block'}, h('div', {class: 'l'}, `${def.title}（${def.unit}）— 上限線在圖高 ${CAP_FRACTION * 100}% 處`), canvas, control.el)};
   });
-  root.append(notice, ...blocks.map(block => block.el), info);
+  root.append(h('details', {class: 'limits'}, h('summary', {}, '軌跡圖（jerk／加速度／速度）'), notice, ...blocks.map(block => block.el), info));
 
   function render() {
     const current = trajectory.state.get();
     const plan = current.plan || current.preview;
-    notice.hidden = Boolean(plan) ;
-    notice.textContent = current.error || '等待規劃資料…';
-    for (const block of blocks) block.el.hidden = !plan;
+    notice.hidden = Boolean(plan);
+    notice.textContent = current.error || '尚無規劃資料：設定目標姿態與 T_ref 後會顯示規劃曲線。';
     info.replaceChildren(...(plan ? [...summary(plan), ...(current.note ? [current.note] : [])] : []).map(text => h('div', {}, text)));
-    if (!plan) return;
+    if (!plan) {
+      for (const block of blocks) drawChart(block.canvas, {series: [], hlines: [], vlines: [], axes: {x: {label: '時間 (s)', range: [0, 1]}, left: {label: `${block.def.title} (${block.def.unit})`, range: [-1, 1]}}});
+      return;
+    }
     const hasMeasured = AXIS_IDS.some(id => current.measured[id]);
     for (const block of blocks) {
       for (const label of block.control.el.querySelectorAll('.legend-item')) {

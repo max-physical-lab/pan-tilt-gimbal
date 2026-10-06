@@ -85,8 +85,14 @@ class CoordinatedMotionRuntimePort(Protocol):
 def _captured_start_and_limits(
     motion_snapshot: Mapping[str, Any],
     t_ref: float,
+    *,
+    require_fresh_feedback: bool = True,
 ) -> tuple[dict[int, float], dict[int, AxisLimits]] | OperatorTRefPathScale:
-    """Start coordinates and limits of both settled referenced axes, or the blocking reason."""
+    """Start coordinates and limits of both settled referenced axes, or the blocking reason.
+
+    A read-only preview passes ``require_fresh_feedback=False``: it only draws the plan from the
+    held pose, so an old encoder read must not hide it.
+    """
 
     axes = motion_snapshot.get("axes")
     if not isinstance(axes, Mapping):
@@ -114,7 +120,7 @@ def _captured_start_and_limits(
             start_coordinates[node_id] = 0.0
         else:
             feedback_age = _finite_snapshot_number(axis_state.get("feedback_age_seconds"))
-            if (
+            if require_fresh_feedback and (
                 feedback_age is None
                 or feedback_age > POSITION_STOPPED_FEEDBACK_MAX_AGE_SECONDS
             ):
@@ -146,6 +152,7 @@ def plan_operator_t_ref_path(
     waypoints: Sequence[Mapping[int, float]],
     *,
     t_ref_seconds: float,
+    require_fresh_feedback: bool = True,
 ) -> OperatorTRefPathScale:
     """Derive a requested path duration from settled software coordinates.
 
@@ -167,7 +174,9 @@ def plan_operator_t_ref_path(
     if not math.isfinite(t_ref) or t_ref <= 0.0:
         raise ValueError("t_ref_seconds must be a finite positive number")
 
-    captured = _captured_start_and_limits(motion_snapshot, t_ref)
+    captured = _captured_start_and_limits(
+        motion_snapshot, t_ref, require_fresh_feedback=require_fresh_feedback
+    )
     if isinstance(captured, OperatorTRefPathScale):
         return captured
     start_coordinates, limits_by_axis = captured
@@ -478,12 +487,14 @@ def preview_operator_t_ref_path(
         raise ValueError("update_rate_hz is not supported by the position runtime")
     if isinstance(points, bool) or not isinstance(points, int) or not 2 <= points <= PREVIEW_MAX_POINTS:
         raise ValueError(f"points must be an integer from 2 to {PREVIEW_MAX_POINTS}")
-    scale = plan_operator_t_ref_path(motion_snapshot, waypoints, t_ref_seconds=t_ref_seconds)
+    scale = plan_operator_t_ref_path(
+        motion_snapshot, waypoints, t_ref_seconds=t_ref_seconds, require_fresh_feedback=False
+    )
     if scale.status == "blocked":
         return {"status": "blocked", "reason": scale.reason}
     if scale.status == "already_at_target":
         return {"status": "already_at_target", "reason": "the target equals the current pose"}
-    captured = _captured_start_and_limits(motion_snapshot, scale.t_ref_seconds)
+    captured = _captured_start_and_limits(motion_snapshot, scale.t_ref_seconds, require_fresh_feedback=False)
     assert not isinstance(captured, OperatorTRefPathScale)
     start, limits = captured
     planner = CoordinatedWaypointPlanner(
