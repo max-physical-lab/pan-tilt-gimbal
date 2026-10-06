@@ -1619,20 +1619,25 @@ class NidecFanController(FanController):
         return hardware
 
 
+# Motor cooling with no readable probe holds a low airflow instead of full speed.
+NIDEC_DEFAULT_SETTINGS = FanSettings(failsafe_duty_percent=20)
+
+
 def _load_nidec_profile(path: Path) -> tuple[FanSettings, bool, str | None]:
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
-        return FanSettings(), False, "motor temperature curve has not been configured"
+        return NIDEC_DEFAULT_SETTINGS, False, "motor temperature curve has not been configured"
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-        return FanSettings(), False, f"cannot read saved motor temperature curve: {exc}"
+        return NIDEC_DEFAULT_SETTINGS, False, f"cannot read saved motor temperature curve: {exc}"
     try:
         settings = FanSettings.parse(
             payload,
+            base=NIDEC_DEFAULT_SETTINGS,
             start_temperature_range=(0.0, 120.0),
             target_temperature_range=(2.0, 125.0),
             hysteresis_range=(0.5, 20.0),
         )
     except ValueError as exc:
-        return FanSettings(), False, f"saved motor temperature curve is invalid: {exc}"
+        return NIDEC_DEFAULT_SETTINGS, False, f"saved motor temperature curve is invalid: {exc}"
     return settings, True, None

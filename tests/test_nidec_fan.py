@@ -215,9 +215,9 @@ def test_power_gate_command_preserves_pwm_and_takes_output_out_of_auto(tmp_path:
     )
     try:
         status = controller.set_mode("auto")
-        assert status["requested_duty_percent"] == 100
+        assert status["requested_duty_percent"] == 20  # no probe: the low failsafe airflow
         assert status["power_gate"]["enabled"] is True  # type: ignore[index]
-        assert pwm.duty_ns == PWM_PERIOD_NS
+        assert pwm.duty_ns == PWM_PERIOD_NS  # the 2 s startup kick still spins the fans at full first
 
         events.clear()
         status = controller.set_power_enabled(False)
@@ -869,11 +869,11 @@ def test_gate_pwm_auto_failsafe_runs_full_and_frequency_follows_the_menu(tmp_pat
     try:
         status = controller.set_mode("auto")  # no probes and no curve
         assert status["failsafe"] is True
-        assert status["requested_duty_percent"] == 100 and status["duty_percent"] == 100.0
-        assert read_channel(chip, 1) == (50_000, 50_000, 1)
+        assert status["requested_duty_percent"] == 20 and status["duty_percent"] == 20.0
+        assert read_channel(chip, 1) == (50_000, 10_000, 1)
         status = controller.set_gate_frequency(5000)
         assert status["power_gate"]["pwm"]["frequency_hz"] == 5000  # type: ignore[index]
-        assert read_channel(chip, 1) == (200_000, 200_000, 1)
+        assert read_channel(chip, 1) == (200_000, 40_000, 1)
         with pytest.raises(ValueError):
             controller.set_gate_frequency(250)
     finally:
