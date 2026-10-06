@@ -10,7 +10,7 @@ V2 = Path(__file__).parents[1] / "web" / "v2"
 
 SCRIPT = f"""
 import assert from 'node:assert/strict';
-const tw = await import('file://{V2}/ui/timewindow.mjs');
+const tw = await import('file://{V2}/ui/controls.mjs');
 const live = await import('file://{V2}/cooling/live.mjs');
 
 // log slider: ends map to the bounds and the mapping round-trips within one step

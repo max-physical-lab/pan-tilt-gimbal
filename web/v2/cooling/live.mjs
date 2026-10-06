@@ -1,8 +1,7 @@
 import {h} from '../ui/dom.mjs';
-import {button, segmented} from '../ui/controls.mjs';
+import {button, mountTimeWindowControl, segmented, thin, timeAxis, timeWindow} from '../ui/controls.mjs';
 import {drawChart, GROUP_COLORS} from '../ui/chart.mjs';
 import {probeLabel} from '../ui/format.mjs';
-import {mountTimeWindowControl, thin, timeAxis, timeWindow} from '../ui/timewindow.mjs';
 
 export const probeColor = index => GROUP_COLORS[index % (GROUP_COLORS.length - 1)];
 const PWM_COLOR = GROUP_COLORS[5];

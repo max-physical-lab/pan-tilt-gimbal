@@ -1,4 +1,5 @@
 import {h} from './dom.mjs';
+import {createStore} from '../core/store.mjs';
 
 const HOLD_MS = 1200;
 
@@ -37,4 +38,78 @@ export function slider({min = 0, max = 100, step = 1, onChange}) {
 
 export function button(label, onClick, props = {}) {
   return h('button', {type: 'button', onclick: onClick, ...props}, label);
+}
+
+/**
+ * One time window shared by every rolling chart on every page: a continuous, exponential
+ * (log-scaled) span so a few seconds and a full hour are each a short drag away.
+ */
+export const WINDOW_MIN_S = 5;
+export const WINDOW_MAX_S = 3600;
+const STORAGE_KEY = 'gimbal.chartWindowSeconds';
+const RESOLUTION = 1000;
+const PRESETS = [30, 300, 1800, 3600];
+
+export const secondsToPosition = seconds => Math.round((Math.log(seconds / WINDOW_MIN_S) / Math.log(WINDOW_MAX_S / WINDOW_MIN_S)) * RESOLUTION);
+export const positionToSeconds = position => WINDOW_MIN_S * (WINDOW_MAX_S / WINDOW_MIN_S) ** (position / RESOLUTION);
+
+/** Human label for a span: 45 秒, 5 分, 60 分. */
+export const spanLabel = seconds => (seconds < 90 ? `${Math.round(seconds)} 秒` : `${Math.round(seconds / 60)} 分`);
+
+const STEPS = [1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600];
+/** Axis ticks (negative seconds, aligned to round clock steps) and their labels for a window ending now. */
+export function timeAxis(windowS) {
+  const step = STEPS.find(candidate => windowS / candidate <= 6) ?? STEPS.at(-1);
+  const unit = windowS >= 150 ? 60 : 1;
+  const ticks = [];
+  for (let t = 0; t >= -windowS - 1e-9; t -= step) ticks.push(-Math.abs(t));
+  return {
+    label: unit === 60 ? '分（相對現在）' : '秒（相對現在）',
+    range: [-windowS, 0],
+    ticks,
+    format: t => String(Number((t / unit).toFixed(2))),
+  };
+}
+
+function load() {
+  try {
+    const stored = Number(localStorage.getItem(STORAGE_KEY));
+    if (Number.isFinite(stored) && stored >= WINDOW_MIN_S && stored <= WINDOW_MAX_S) return stored;
+  } catch { /* storage can be blocked; the default window is fine */ }
+  return 300;
+}
+
+export const timeWindow = createStore(load());
+
+export function setTimeWindow(seconds) {
+  const clamped = Math.min(WINDOW_MAX_S, Math.max(WINDOW_MIN_S, seconds));
+  timeWindow.set(clamped);
+  try { localStorage.setItem(STORAGE_KEY, String(clamped)); } catch { /* per-viewer convenience only */ }
+}
+
+/** The control itself: log slider, live readout, and round-number shortcuts. Mount it next to any rolling chart. */
+export function mountTimeWindowControl(root) {
+  const readout = h('span', {class: 'v small'});
+  const slider = h('input', {type: 'range', min: 0, max: RESOLUTION, step: 1, 'aria-label': '圖表時間範圍'});
+  slider.addEventListener('input', () => setTimeWindow(positionToSeconds(Number(slider.value))));
+  const shortcuts = PRESETS.map(seconds => h('button', {type: 'button', onclick: () => setTimeWindow(seconds)}, spanLabel(seconds)));
+  root.append(h('div', {class: 'timewin'}, h('span', {class: 'l'}, '時間範圍 ', readout), slider, h('div', {class: 'row'}, ...shortcuts)));
+  return timeWindow.subscribe(seconds => {
+    readout.textContent = spanLabel(seconds);
+    if (document.activeElement !== slider) slider.value = secondsToPosition(seconds);
+    PRESETS.forEach((preset, index) => shortcuts[index].classList.toggle('on', Math.abs(seconds - preset) < 0.5));
+  });
+}
+
+/** Bucket-average samples so a 1 h window draws ~a pixel per point instead of 36 000. `read` may return null. */
+export function thin(samples, read, buckets = 600) {
+  if (samples.length <= buckets * 2) return samples.map(sample => ({t: sample.t, y: read(sample)}));
+  const size = samples.length / buckets;
+  const points = [];
+  for (let b = 0; b < buckets; b++) {
+    const slice = samples.slice(Math.floor(b * size), Math.floor((b + 1) * size));
+    const values = slice.map(read).filter(value => value != null);
+    points.push({t: slice.at(-1).t, y: values.length ? values.reduce((a, c) => a + c, 0) / values.length : null});
+  }
+  return points;
 }
