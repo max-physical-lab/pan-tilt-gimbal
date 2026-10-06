@@ -48,7 +48,6 @@ export const WINDOW_MIN_S = 5;
 export const WINDOW_MAX_S = 3600;
 const STORAGE_KEY = 'gimbal.chartWindowSeconds';
 const RESOLUTION = 1000;
-const PRESETS = [30, 300, 1800, 3600];
 
 export const secondsToPosition = seconds => Math.round((Math.log(seconds / WINDOW_MIN_S) / Math.log(WINDOW_MAX_S / WINDOW_MIN_S)) * RESOLUTION);
 export const positionToSeconds = position => WINDOW_MIN_S * (WINDOW_MAX_S / WINDOW_MIN_S) ** (position / RESOLUTION);
@@ -87,17 +86,15 @@ export function setTimeWindow(seconds) {
   try { localStorage.setItem(STORAGE_KEY, String(clamped)); } catch { /* per-viewer convenience only */ }
 }
 
-/** The control itself: log slider, live readout, and round-number shortcuts. Mount it next to any rolling chart. */
+/** The control itself: one log slider with a live readout. Mount it next to any rolling chart. */
 export function mountTimeWindowControl(root) {
   const readout = h('span', {class: 'v small'});
   const slider = h('input', {type: 'range', min: 0, max: RESOLUTION, step: 1, 'aria-label': '圖表時間範圍'});
   slider.addEventListener('input', () => setTimeWindow(positionToSeconds(Number(slider.value))));
-  const shortcuts = PRESETS.map(seconds => h('button', {type: 'button', onclick: () => setTimeWindow(seconds)}, spanLabel(seconds)));
-  root.append(h('div', {class: 'timewin'}, h('span', {class: 'l'}, '時間範圍 ', readout), slider, h('div', {class: 'row'}, ...shortcuts)));
+  root.append(h('div', {class: 'timewin'}, h('span', {class: 'l'}, '時間範圍 ', readout), slider));
   return timeWindow.subscribe(seconds => {
     readout.textContent = spanLabel(seconds);
     if (document.activeElement !== slider) slider.value = secondsToPosition(seconds);
-    PRESETS.forEach((preset, index) => shortcuts[index].classList.toggle('on', Math.abs(seconds - preset) < 0.5));
   });
 }
 
