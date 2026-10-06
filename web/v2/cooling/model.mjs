@@ -15,6 +15,19 @@ export function createCoolingModel(kind, {base = '', api = createApi(base)} = {}
   const probeOrder = [];
   let stream;
 
+  /** Server-kept history: older points arrive with their age, so they land on this page's own clock. */
+  async function loadHistory() {
+    try {
+      const history = await api.get(`${path('history')}?window=${SAMPLE_CAPACITY / 10}&max_points=900`);
+      const now = performance.now() / 1000;
+      for (const point of history.samples) {
+        samples.push({t: now - point.age, group: 0, duty: point.duty, requested: point.requested, temp: point.temp, probes: point.probes, fg: point.fg});
+      }
+    } catch {
+      // No history (older backend, or unreachable): the page simply starts filling from now.
+    }
+  }
+
   function ingest(frame) {
     if (frame.status !== 'ok') return error.set(frame.message || '後端回報錯誤');
     const cooling = frame.cooling;
@@ -49,7 +62,10 @@ export function createCoolingModel(kind, {base = '', api = createApi(base)} = {}
   return {
     kind, view, link, error, samples,
     probeIds: () => [...probeOrder], // first-seen order: a probe keeps its colour for the whole session
-    start() { stream = openStream(base + path('stream'), {onMessage: ingest, onState: link.set}); },
+    async start() {
+      await loadHistory();
+      stream = openStream(base + path('stream'), {onMessage: ingest, onState: link.set});
+    },
     stop() { stream?.close(); },
     setMode: mode => send('mode', {mode}),
     setDuty: sendDuty,

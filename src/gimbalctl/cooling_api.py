@@ -6,7 +6,10 @@ Both controllers expose the same status/mode/duty/settings contract here; Q3 is 
 
 from __future__ import annotations
 
-from typing import Any
+import threading
+import time
+from collections import deque
+from typing import Any, Callable
 
 from gimbalctl.fan import (
     NIDEC_GATE_PWM_HZ_CHOICES,
@@ -21,6 +24,9 @@ MOTOR_STALL_PERCENT = 12  # bench: the Nidec fans stop at or below ~10-12 % duty
 MODES = {"auto": "auto", "full": "on", "stop": "off"}
 MODE_NAMES = {"on": "full", "off": "stop"}
 COMMANDS = ("mode", "duty", "settings", "frequency")
+HISTORY_SECONDS = 3600.0
+HISTORY_INTERVAL_SECONDS = 0.5
+HISTORY_MAX_POINTS = 900
 
 
 def _fan_view(label: str, tach: dict[str, Any]) -> dict[str, Any]:
@@ -101,3 +107,90 @@ def apply_command(kind: str, action: str, controller: FanController, payload: di
         hardware_pwm().set_frequency(hz)
         return controller.status()
     raise LookupError("not found")
+
+
+def _compact(view: dict[str, Any], at: float) -> dict[str, Any]:
+    return {
+        "t": at,
+        "duty": view.get("duty_percent"),
+        "requested": view.get("requested_duty_percent"),
+        "temp": view.get("temperature_c"),
+        "probes": {probe["id"]: probe["temperature_c"] for probe in view.get("probes") or []},
+        "fg": {fan["id"]: fan["fg_hz"] for fan in view.get("fans") or []},
+    }
+
+
+def _mean(values: list[Any]) -> float | None:
+    numbers = [value for value in values if isinstance(value, (int, float)) and not isinstance(value, bool)]
+    return round(sum(numbers) / len(numbers), 3) if numbers else None
+
+
+class CoolingHistory:
+    """Server-side sample ring for one cooling kind, so a page reload keeps its charts.
+
+    Samples are recorded from the controller on a fixed cadence, independent of any viewer, and
+    served bucket-averaged with ``age`` (seconds before ``server_time``), so clocks never need to agree.
+    """
+
+    def __init__(
+        self,
+        kind: str,
+        controller: Any,
+        *,
+        interval: float = HISTORY_INTERVAL_SECONDS,
+        seconds: float = HISTORY_SECONDS,
+        clock: Callable[[], float] = time.time,
+    ) -> None:
+        self._kind = kind
+        self._controller = controller
+        self._interval = interval
+        self._seconds = seconds
+        self._clock = clock
+        self._samples: deque[dict[str, Any]] = deque(maxlen=max(1, int(seconds / interval)))
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, name=f"cooling-history-{kind}", daemon=True)
+
+    def start(self) -> None:
+        self._thread.start()
+
+    def close(self) -> None:
+        self._stop.set()
+
+    def _run(self) -> None:
+        while not self._stop.wait(self._interval):
+            self.record()
+
+    def record(self) -> None:
+        try:
+            view = cooling_view(self._kind, self._controller.status())
+        except Exception:  # noqa: BLE001 - a failed sample is a gap in the history, never a crash of the sampler
+            return
+        sample = _compact(view, self._clock())
+        with self._lock:
+            self._samples.append(sample)
+
+    def snapshot(self, window: float = HISTORY_SECONDS, max_points: int = HISTORY_MAX_POINTS) -> dict[str, Any]:
+        now = self._clock()
+        window = min(max(window, 1.0), self._seconds)
+        max_points = max(2, min(max_points, HISTORY_MAX_POINTS))
+        with self._lock:
+            recent = [sample for sample in self._samples if now - sample["t"] <= window]
+        width = window / max_points
+        buckets: dict[int, list[dict[str, Any]]] = {}
+        for sample in recent:
+            buckets.setdefault(min(int((now - sample["t"]) // width), max_points - 1), []).append(sample)
+        points = []
+        for index in sorted(buckets, reverse=True):  # oldest first
+            group = buckets[index]
+            probe_ids = {key for sample in group for key in sample["probes"]}
+            fan_ids = {key for sample in group for key in sample["fg"]}
+            points.append({
+                "age": round(now - group[-1]["t"], 3),
+                "duty": _mean([sample["duty"] for sample in group]),
+                "requested": _mean([sample["requested"] for sample in group]),
+                "temp": _mean([sample["temp"] for sample in group]),
+                "probes": {key: _mean([sample["probes"].get(key) for sample in group]) for key in sorted(probe_ids)},
+                "fg": {key: _mean([sample["fg"].get(key) for sample in group]) for key in sorted(fan_ids)},
+            })
+        return {"server_time": now, "window": window, "samples": points}

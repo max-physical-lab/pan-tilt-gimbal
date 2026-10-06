@@ -364,3 +364,37 @@ def test_nidec_gate_frequency_endpoint_applies_the_requested_frequency() -> None
     with running_server(FakeFan(), FakeNidecFan()) as base_url:
         result = post(base_url, "/api/nidec-fan/gate-frequency", {"hz": 10000})
     assert result["fan"]["gate_frequency_hz"] == 10000  # type: ignore[index]
+
+
+def test_cooling_history_endpoint_serves_snapshots_and_rejects_bad_queries() -> None:
+    from gimbalctl.cooling_api import CoolingHistory
+
+    class Stub:
+        def status(self) -> dict[str, object]:
+            return {"mode": "auto", "duty_percent": 5.0, "requested_duty_percent": 5, "temperature_c": 31.0}
+
+    host = FakeFan()
+    server_history = CoolingHistory("host", Stub(), interval=1)
+    server_history.record()
+    with running_server(host, FakeNidecFan()) as base:
+        # the handler reads histories from its server; running_server has none, so it answers unavailable
+        with pytest.raises(HTTPError) as unavailable:
+            urlopen(base + "/api/cooling/host/history")
+        assert unavailable.value.code == 503
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server.controller, server.nidec_controller = host, None  # type: ignore[attr-defined]
+    server.cooling_histories = {"host": server_history}  # type: ignore[attr-defined]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        url = f"http://127.0.0.1:{server.server_port}/api/cooling/host/history"
+        with urlopen(url + "?window=60&max_points=10") as response:
+            body = json.load(response)
+        assert body["status"] == "ok" and body["samples"][0]["duty"] == 5.0
+        with pytest.raises(HTTPError) as bad:
+            urlopen(url + "?window=abc")
+        assert bad.value.code == 400
+    finally:
+        server.shutdown()
+        thread.join(timeout=1)
+        server.server_close()

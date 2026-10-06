@@ -43,6 +43,16 @@ assert.equal(thinned.length, 600);
 assert.equal(thinned[0].y, null);
 assert.equal(tw.thin(samples.slice(0, 50), s => s.v).length, 50);
 
+// mixed densities (sparse server history, then the dense live stream) keep their real time spacing
+const mixed = [
+  ...Array.from({{length: 900}}, (_, i) => ({{t: i * 4, v: 10}})),
+  ...Array.from({{length: 3000}}, (_, i) => ({{t: 3600 + i * 0.1, v: 20}})),
+];
+const mixedThin = tw.thin(mixed, s => s.v, 600);
+assert.ok(mixedThin.length <= 600);
+assert.ok(mixedThin.every((p, i) => i === 0 || p.t > mixedThin[i - 1].t));
+assert.equal(mixedThin.at(-1).y, 20); // the dense tail is not diluted by the sparse head
+
 // temperature range: min span, and a curve line only once the data is near it
 assert.deepEqual(live.temperatureRange([28, 28.2], {{start_temperature_c: 42, target_temperature_c: 50}}).map(Math.round), [26, 30]);
 const near = live.temperatureRange([36, 37], {{start_temperature_c: 42, target_temperature_c: 50}});

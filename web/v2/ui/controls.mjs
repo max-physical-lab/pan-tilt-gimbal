@@ -98,15 +98,22 @@ export function mountTimeWindowControl(root) {
   });
 }
 
-/** Bucket-average samples so a 1 h window draws ~a pixel per point instead of 36 000. `read` may return null. */
+/**
+ * Bucket-average samples by time so a 1 h window draws ~a pixel per point instead of 36 000, whatever
+ * the density (server history is sparse, the live stream dense). `read` may return null; an all-null bucket stays a gap.
+ */
 export function thin(samples, read, buckets = 600) {
   if (samples.length <= buckets * 2) return samples.map(sample => ({t: sample.t, y: read(sample)}));
-  const size = samples.length / buckets;
-  const points = [];
-  for (let b = 0; b < buckets; b++) {
-    const slice = samples.slice(Math.floor(b * size), Math.floor((b + 1) * size));
-    const values = slice.map(read).filter(value => value != null);
-    points.push({t: slice.at(-1).t, y: values.length ? values.reduce((a, c) => a + c, 0) / values.length : null});
+  const first = samples[0].t;
+  const width = (samples.at(-1).t - first) / buckets || 1;
+  const sums = new Map();
+  for (const sample of samples) {
+    const index = Math.min(buckets - 1, Math.floor((sample.t - first) / width));
+    const value = read(sample);
+    const bucket = sums.get(index) || {t: sample.t, total: 0, count: 0};
+    bucket.t = sample.t;
+    if (value != null) { bucket.total += value; bucket.count += 1; }
+    sums.set(index, bucket);
   }
-  return points;
+  return [...sums.entries()].sort((a, b) => a[0] - b[0]).map(([, b]) => ({t: b.t, y: b.count ? b.total / b.count : null}));
 }

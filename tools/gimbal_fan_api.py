@@ -10,12 +10,12 @@ import time
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from gimbalctl.cooling_api import COMMANDS, KINDS, apply_command, cooling_view  # noqa: E402
+from gimbalctl.cooling_api import COMMANDS, KINDS, CoolingHistory, apply_command, cooling_view  # noqa: E402
 from gimbalctl.fan import FanController, NidecFanController, PWM_PERIOD_NS  # noqa: E402
 from gimbalctl.gpio import GpioError  # noqa: E402
 from gimbalctl.release_identity import runtime_release_identity  # noqa: E402
@@ -104,7 +104,7 @@ class Handler(BaseHTTPRequestHandler):
         parts = path.split("/")  # ["", "api", "cooling", kind, action]
         kind, action = (parts[3], parts[4]) if len(parts) == 5 else ("", "")
         controller = getattr(self.server, "nidec_controller" if kind == "motor" else "controller", None)
-        if kind not in KINDS or controller is None or action not in {"status", "stream", *COMMANDS}:
+        if kind not in KINDS or controller is None or action not in {"status", "stream", "history", *COMMANDS}:
             self._json(HTTPStatus.NOT_FOUND, {"status": "error", "message": "not found"})
             return None
         return kind, action, controller
@@ -117,10 +117,27 @@ class Handler(BaseHTTPRequestHandler):
         if action == "stream":
             self._stream_cooling(kind, controller)
             return
+        if action == "history":
+            self._cooling_history(kind)
+            return
         try:
             self._json(HTTPStatus.OK, {"status": "ok", "cooling": cooling_view(kind, controller.status())})
         except GpioError as exc:
             self._json(HTTPStatus.SERVICE_UNAVAILABLE, {"status": "error", "message": str(exc)})
+
+    def _cooling_history(self, kind: str) -> None:
+        history = (getattr(self.server, "cooling_histories", None) or {}).get(kind)
+        if history is None:
+            self._json(HTTPStatus.SERVICE_UNAVAILABLE, {"status": "error", "message": "cooling history unavailable"})
+            return
+        query = parse_qs(urlparse(self.path).query)
+        try:
+            window = float(query.get("window", ["3600"])[0])
+            max_points = int(query.get("max_points", ["900"])[0])
+        except ValueError:
+            self._json(HTTPStatus.BAD_REQUEST, {"status": "error", "message": "window and max_points must be numbers"})
+            return
+        self._json(HTTPStatus.OK, {"status": "ok", **history.snapshot(window, max_points)})
 
     def _stream_cooling(self, kind: str, controller: FanController) -> None:
         self.send_response(HTTPStatus.OK)
@@ -252,8 +269,14 @@ def main() -> int:
         # HTTP listener. The Tailscale address may not exist yet during boot.
         controller.start()
         nidec_controller.start()
+        histories = {"host": CoolingHistory("host", controller), "motor": CoolingHistory("motor", nidec_controller)}
+        controller.cooling_histories = histories  # type: ignore[attr-defined]
+        for history in histories.values():
+            history.start()
         return serve_with_retry(controller, args.host, args.port)
     finally:
+        for history in getattr(controller, "cooling_histories", {}).values():
+            history.close()
         nidec_controller.close()
         controller.close()
 
@@ -274,6 +297,7 @@ def serve_with_retry(
             server = server_factory((host, port), Handler)
             server.controller = controller  # type: ignore[attr-defined]
             server.nidec_controller = getattr(controller, "nidec_controller", None)  # type: ignore[attr-defined]
+            server.cooling_histories = getattr(controller, "cooling_histories", {})  # type: ignore[attr-defined]
             print(
                 f"Shared cooling API listening on http://{host}:{port}; "
                 "GPIO17/CAN are not used",

@@ -110,3 +110,63 @@ def test_motor_view_lists_each_probe_and_blanks_the_unreadable_ones() -> None:
     assert view["controlling_probe"] == "28-a"
     host = cooling_view("host", {"mode": "off"})
     assert host["probes"] == [] and host["controlling_probe"] is None
+
+
+class SteppedClock:
+    def __init__(self) -> None:
+        self.now = 1000.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+class ProbeController:
+    def __init__(self) -> None:
+        self.temp = 30.0
+
+    def status(self) -> dict:
+        return {
+            "mode": "auto", "duty_percent": 10.0, "requested_duty_percent": 10, "temperature_c": self.temp,
+            "temperature_sensors": {"readings": [
+                {"id": "28-a", "temperature_c": self.temp, "available": True},
+                {"id": "28-b", "temperature_c": None, "available": False},
+            ]},
+            "tachometer": {"available": True, "rpm": 600, "pulses_per_revolution": 1, "gpio": 21},
+            "tachometer_b": {"available": False, "gpio": 20},
+        }
+
+
+def test_history_records_ages_and_bucket_averages_per_probe_and_fan() -> None:
+    from gimbalctl.cooling_api import CoolingHistory
+
+    clock, controller = SteppedClock(), ProbeController()
+    history = CoolingHistory("motor", controller, interval=0.5, seconds=100, clock=clock)
+    for index in range(40):
+        controller.temp = 30.0 + index * 0.1
+        history.record()
+        clock.now += 0.5
+    snap = history.snapshot(window=20, max_points=4)
+    assert len(snap["samples"]) <= 4 and snap["samples"][0]["age"] > snap["samples"][-1]["age"]  # oldest first
+    first = snap["samples"][0]
+    assert first["probes"]["28-a"] is not None and first["probes"]["28-b"] is None  # a dead probe stays a gap
+    assert first["fg"]["A"] == 10.0 and first["fg"]["B"] is None
+    # the ring is bounded by its configured span, and old samples fall out of a short window
+    assert len(history.snapshot(window=5, max_points=900)["samples"]) <= 11
+
+
+def test_history_ring_is_bounded_and_a_failing_controller_leaves_a_gap() -> None:
+    from gimbalctl.cooling_api import CoolingHistory
+
+    class Broken:
+        def status(self) -> dict:
+            raise RuntimeError("boom")
+
+    clock = SteppedClock()
+    history = CoolingHistory("motor", Broken(), interval=1, seconds=3, clock=clock)
+    history.record()
+    assert history.snapshot()["samples"] == []
+    ok = CoolingHistory("motor", ProbeController(), interval=1, seconds=3, clock=clock)
+    for _ in range(10):
+        ok.record()
+        clock.now += 1
+    assert len(ok._samples) == 3
