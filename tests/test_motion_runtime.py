@@ -2352,6 +2352,8 @@ def test_t_ref_preview_ignores_stale_settled_feedback_that_blocks_a_real_start()
 
 
 def test_coordinated_path_streams_velocity_feedforward_f5_frames() -> None:
+    from gimbalctl.f5_feedforward import stream_lead_seconds
+
     runtime = PlannedMotionRuntime(update_rate_hz=500)
     for node_id in (1, 2):
         runtime.capture_reference(
@@ -2377,8 +2379,8 @@ def test_coordinated_path_streams_velocity_feedforward_f5_frames() -> None:
     planned_motor_rpm = abs(peak.velocity_dps) * 6.0 / 360.0 * 60.0
     # The speed field is the planned velocity, not the axis cap.
     assert peak.speed_limit_rpm == pytest.approx(planned_motor_rpm, rel=0.05, abs=2)
-    # Each target leads the current reference by two update periods.
-    lead_counts = peak.velocity_dps * 2 * runtime.update_period_seconds * 6.0 / 360.0 * 16384
+    # Each target leads the current reference by the feedforward lead time.
+    lead_counts = peak.velocity_dps * stream_lead_seconds(500) * 6.0 / 360.0 * 16384
     current_counts = 10_000 + peak.position_deg * 6.0 / 360.0 * 16384
     assert abs(peak.target_coordinate_counts - current_counts) == pytest.approx(abs(lead_counts), rel=0.05)
     final = frames[-1]

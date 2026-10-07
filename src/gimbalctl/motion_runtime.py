@@ -43,10 +43,10 @@ from .motion_feedback_cycle import MotionFeedbackCycle, MotionReadbackCycleStatu
 from .encoder_feedback import EncoderSample
 from .f5_feedforward import (
     F5_STREAM_ACCELERATION,
-    F5_STREAM_LEAD_PERIODS,
     F5FeedforwardFollower,
     F5StreamCommand,
     extrapolated_lead_position_deg,
+    stream_lead_seconds,
 )
 from .position_feedback import (
     F6_RPM_TO_COORDINATE_DIRECTION as F6_RPM_TO_COORDINATE_DIRECTION,
@@ -703,7 +703,7 @@ class PlannedMotionRuntime:
             raise ValueError("motion time must be finite monotonic time")
         outputs: list[PositionSetpoint] = []
         with self._lock:
-            lead_seconds = F5_STREAM_LEAD_PERIODS / self._update_rate_hz
+            lead_seconds = stream_lead_seconds(self._update_rate_hz)
             path_tick = self._position_controller.advance(
                 dt_seconds,
                 self._axes,

@@ -35,9 +35,18 @@ from .motion_types import MotionReference
 # Acceleration field 0 disables the drive's internal ramp: the speed field takes
 # effect at once, so the drive follows the streamed feedforward speed exactly.
 F5_STREAM_ACCELERATION = 0
-# Aim two update periods ahead: the drive never reaches its target before the
-# next frame, and one late frame still leaves a full period of travel.
+# Aim at least two update periods ahead so the drive never reaches its target
+# before the next frame. The floor absorbs host jitter: in the API process at
+# 500 Hz, 8-12 % of frame intervals exceeded 4 ms (p99 6-8 ms); leads of 4-16 ms
+# measured the same smoothness standalone, so a 10 ms floor costs nothing.
 F5_STREAM_LEAD_PERIODS = 2.0
+F5_STREAM_MIN_LEAD_SECONDS = 0.010
+
+
+def stream_lead_seconds(update_rate_hz: float) -> float:
+    """Feedforward lead for one update rate."""
+
+    return max(F5_STREAM_LEAD_PERIODS / update_rate_hz, F5_STREAM_MIN_LEAD_SECONDS)
 
 
 def extrapolated_lead_position_deg(reference: MotionReference, lead_seconds: float) -> float:

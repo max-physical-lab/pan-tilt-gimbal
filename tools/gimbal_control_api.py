@@ -279,6 +279,9 @@ SPEED_LEASE_SECONDS = 1.5
 SPEED_WATCHDOG_INTERVAL = 0.2
 MOTION_TRACE_SAMPLE_INTERVAL = 0.2
 POSITION_CONTROL_SPIN_WINDOW_SECONDS = 0.00025
+# CPython lets a running thread keep the GIL for 5 ms by default, which delayed the
+# F5 control thread behind HTTP/status work (500 Hz frame interval p99 6-8 ms).
+GIL_SWITCH_INTERVAL_SECONDS = 0.0005
 
 
 def _next_due_position_speed_axis(
@@ -5583,6 +5586,7 @@ def main() -> int:
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--channel", default=os.environ.get("GIMBAL_CAN_CHANNEL"))
     args = parser.parse_args()
+    sys.setswitchinterval(GIL_SWITCH_INTERVAL_SECONDS)
     server = ThreadingHTTPServer((args.host, args.port), Handler)
     server.state = ApiState(channel=args.channel)  # type: ignore[attr-defined]
     _CAMERA_STATUS_CACHE.start()
