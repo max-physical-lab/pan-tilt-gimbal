@@ -2317,12 +2317,10 @@ class ApiState:
                     for node_id in awaiting_feedback:
                         if not self.motion_runtime.has_active_motion(node_id):
                             continue
-                        axis_snapshot = self.motion_runtime.axis_snapshot(node_id)
+                        # A full axis snapshot here cost ~23 % of the 500 Hz loop.
+                        send_age = self.motion_runtime.last_send_age_seconds(node_id, now=time.monotonic())
                         feedback_due = now - last_feedback_at[node_id] >= POSITION_FEEDBACK_INTERVAL_SECONDS
-                        keepalive_due = (
-                            axis_snapshot["last_send_age_seconds"] is None
-                            or axis_snapshot["last_send_age_seconds"] >= POSITION_KEEPALIVE_SECONDS
-                        )
+                        keepalive_due = send_age is None or send_age >= POSITION_KEEPALIVE_SECONDS
                         if keepalive_due:
                             hold = self.motion_runtime.hold_setpoint(node_id)
                             if hold is not None:

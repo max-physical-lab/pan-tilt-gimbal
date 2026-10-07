@@ -61,6 +61,19 @@ def _parser() -> argparse.ArgumentParser:
     set_id.add_argument("--new-node-id", type=lambda x: int(x, 0), required=True)
     set_id.add_argument("--execute", action="store_true", help="required acknowledgement for persistent write")
 
+    response = sub.add_parser(
+        "set-response",
+        help="persist whether F4/F5/F6 motion commands are acknowledged (0x8C)",
+    )
+    response.add_argument("--node-id", type=lambda x: int(x, 0), required=True)
+    response.add_argument(
+        "--mode",
+        choices=("none", "ack", "ack-and-completion"),
+        required=True,
+        help="none: no motion replies (high-rate F5 streams); ack-and-completion is the factory default",
+    )
+    response.add_argument("--execute", action="store_true", help="required acknowledgement for persistent write")
+
     mode = sub.add_parser("set-mode", help="persist one driver's work mode")
     mode.add_argument("--node-id", type=lambda x: int(x, 0), required=True)
     mode.add_argument("--mode", type=int, default=5, help="5 = SR_vFOC serial closed-loop")
@@ -150,6 +163,26 @@ def main() -> int:
                 )
                 return 0
 
+            if args.command == "set-response":
+                if not args.execute:
+                    raise ValueError("persistent response-mode change is blocked unless --execute is supplied")
+                acknowledge = args.mode != "none"
+                report_completion = args.mode == "ack-and-completion"
+                statuses = bus.set_response_mode(
+                    args.node_id, acknowledge=acknowledge, report_completion=report_completion
+                )
+                readback = bus.read_response_mode(args.node_id)
+                _json(
+                    {
+                        "status": "ok" if readback == (acknowledge, report_completion) else "readback_mismatch",
+                        "node_id": args.node_id,
+                        "requested_mode": args.mode,
+                        "ack_statuses": statuses,
+                        "readback": {"acknowledge": readback[0], "report_completion": readback[1]},
+                    }
+                )
+                return 0
+
             if args.command == "set-mode":
                 if not args.execute:
                     raise ValueError("persistent work-mode change is blocked unless --execute is supplied")
@@ -179,6 +212,7 @@ def main() -> int:
                 )
                 before = bus.read_encoder(args.node_id, timeout=0.6)
                 before_error = bus.read_angle_error(args.node_id, timeout=0.6)
+                acknowledged, _ = bus.read_response_mode(args.node_id)
                 try:
                     ack_statuses = bus.move_relative(
                         args.node_id,
@@ -186,6 +220,7 @@ def main() -> int:
                         speed_rpm=args.speed_rpm,
                         acceleration=args.acceleration,
                         timeout=args.timeout,
+                        require_acknowledgement=acknowledged,
                     )
                 except GimbalCanError as error:
                     _json(

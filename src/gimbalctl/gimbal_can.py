@@ -400,6 +400,22 @@ def set_can_id_command(can_id: int, new_can_id: int) -> CanFrame:
     return CanFrame(can_id, mks_command(can_id, *body))
 
 
+def set_response_mode_command(
+    can_id: int, *, acknowledge: bool, report_completion: bool
+) -> CanFrame:
+    """Build 0x8C: whether F4/F5/F6 motion commands are acknowledged.
+
+    Measured on Lyra (2026-10-07): with acknowledge=False the drives still answer
+    reads, 0xF3 enable and configuration writes; only motion-command replies
+    stop. The setting persists across power cycles.
+    """
+
+    _validate_can_id(can_id)
+    if report_completion and not acknowledge:
+        raise ValueError("completion reports require acknowledgements")
+    return CanFrame(can_id, mks_command(can_id, 0x8C, int(acknowledge), int(report_completion)))
+
+
 def set_mode_command(can_id: int, mode: int = 5) -> CanFrame:
     """Build the MKS work-mode command; mode 5 is serial closed-loop vFOC."""
 
@@ -1076,8 +1092,14 @@ class SlcanBus:
         speed_rpm: int = 30,
         acceleration: int = 32,
         timeout: float = 5.0,
+        require_acknowledgement: bool = True,
     ) -> list[int]:
-        """Move only after proving that the target ID is unambiguous."""
+        """Move only after proving that the target ID is unambiguous.
+
+        Pass ``require_acknowledgement=False`` for a drive configured not to
+        acknowledge motion commands (0x8C); the caller must then verify motion
+        from encoder readback.
+        """
 
         # This read is an intentional safety interlock.  Two drivers sharing an
         # ID would both receive the motion frame.
@@ -1088,6 +1110,9 @@ class SlcanBus:
             acceleration=acceleration,
             counts=counts,
         )
+        if not require_acknowledgement:
+            self.send(command)
+            return []
         replies = self.request_many(command, expected_code=0xF4, timeout=timeout)
         statuses = [reply.data[1] for reply in replies if len(reply.data) >= 3]
         if not statuses:
@@ -1194,6 +1219,21 @@ class SlcanBus:
         command = set_can_id_command(node_id, new_can_id)
         replies = self.request_many(command, expected_code=0x8B, timeout=1.0)
         return [reply.data[1] for reply in replies if len(reply.data) >= 3]
+
+    def set_response_mode(
+        self, node_id: int, *, acknowledge: bool, report_completion: bool
+    ) -> list[int]:
+        command = set_response_mode_command(
+            node_id, acknowledge=acknowledge, report_completion=report_completion
+        )
+        replies = self.request_many(command, expected_code=0x8C, timeout=1.0)
+        return [reply.data[1] for reply in replies if len(reply.data) >= 3]
+
+    def read_response_mode(self, node_id: int, *, timeout: float = 0.25) -> tuple[bool, bool]:
+        """Return (acknowledge, report_completion) from the 0x8C parameter."""
+
+        value = self.read_system_parameter(node_id, 0x8C, timeout=timeout)
+        return bool(value >> 8), bool(value & 0xFF)
 
     def set_mode(self, node_id: int, mode: int = 5) -> list[int]:
         command = set_mode_command(node_id, mode=mode)

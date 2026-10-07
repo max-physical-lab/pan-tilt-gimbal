@@ -1611,6 +1611,13 @@ class PlannedMotionRuntime:
         with self._lock:
             return self._axes[node_id].state
 
+    def last_send_age_seconds(self, node_id: int, *, now: float) -> float | None:
+        """Age of the last current-generation F5 write; cheap enough for every tick."""
+
+        with self._lock:
+            sent_at = self._axes[node_id].command_metrics.last_sent_at
+        return None if not sent_at else max(0.0, now - sent_at)
+
     def axis_snapshot(self, node_id: int, *, now: float | None = None) -> MotionAxisSnapshotV1:
         """One axis of :meth:`snapshot` without building the rest of the status."""
 

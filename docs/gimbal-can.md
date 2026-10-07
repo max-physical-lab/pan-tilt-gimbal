@@ -81,6 +81,15 @@ repo 定義兩種互相獨立的馬達控制：
   已接 IMU 的 INT1；目前 IMU observer 尚未使用這條中斷線，軟體不得把 GPIO27 設成輸出。
 - 每顆 SERVO42D 另有 CAN `0xF3` 使能／放鬆：`0x01` 是保持力矩，`0x00`
   是放鬆。這個控制只在 GPIO17 已供電時可用。
+- 運動命令回覆模式（`0x8C`）：兩軸設為不回覆（`none`）。2026-10-07 實測：此模式只停掉
+  F4/F5/F6（含其停止形式）的 ACK／完成回報；讀取、`0xF3`、`0x01`、`0x82`、`0x8C` 仍回覆；
+  設定寫入快閃記憶體、GPIO17 斷電重開後仍保留，因此是一次性設定，不可在每條路徑前後切換。
+  原因：SERVO42D 回覆與主機命令同 CAN ID，高頻 F5 串流時兩者同時起送會在資料段碰撞、
+  重傳再碰撞，錯誤計數累積到 CANable bus-off（實驗中 RX/TX 整段中斷、軸停在半途）。
+  控制 runtime 不依賴運動 ACK（F5／F6 皆單向送出，以 Encoder／`0x32` 讀回驗證）；
+  只有 `tools/gimbal_can_probe.py move` 會先讀 `0x8C`，不回覆時改以前後 Encoder 讀數判定。
+  換新驅動器或恢復原廠設定後需在 CAN owner 停止時重設：
+  `gimbal_can_probe.py set-response --node-id <1|2> --mode none --execute`（會讀回確認）。
 
 repo 提供 `pan-tilt-gimbal-gpio-safe-off.service`，預期在開機時把 GPIO17 設為低電位；unit
 只宣告它排在 API 前，Pi 上是否已啟用、是否確實先執行，必須從當下 systemd 狀態確認。

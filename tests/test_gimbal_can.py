@@ -529,3 +529,30 @@ def test_parser_rejects_bad_dlc() -> None:
 def test_counts_for_degrees() -> None:
     assert counts_for_degrees(90) == 0x1000
     assert counts_for_degrees(-1) == -46
+
+
+def test_response_mode_command_encodes_acknowledgement_flags() -> None:
+    from gimbalctl.gimbal_can import set_response_mode_command
+
+    assert set_response_mode_command(1, acknowledge=False, report_completion=False).data == bytes([0x8C, 0, 0, 0x8D])
+    assert set_response_mode_command(2, acknowledge=True, report_completion=True).data == bytes([0x8C, 1, 1, 0x90])
+    with pytest.raises(ValueError):
+        set_response_mode_command(1, acknowledge=False, report_completion=True)
+
+
+def test_read_response_mode_decodes_both_flag_bytes(monkeypatch) -> None:
+    bus = SlcanBus("/dev/null")
+    monkeypatch.setattr(bus, "read_system_parameter", lambda node_id, code, timeout=0.25: 0x0100)
+    assert bus.read_response_mode(1) == (True, False)
+    monkeypatch.setattr(bus, "read_system_parameter", lambda node_id, code, timeout=0.25: 0x0000)
+    assert bus.read_response_mode(1) == (False, False)
+
+
+def test_unacknowledged_relative_move_sends_once_without_waiting(monkeypatch) -> None:
+    bus = SlcanBus("/dev/null")
+    sent = []
+    monkeypatch.setattr(bus, "read_encoder", lambda node_id, timeout=0.6: None)
+    monkeypatch.setattr(bus, "send", lambda frame, **_: sent.append(frame))
+    monkeypatch.setattr(bus, "request_many", lambda *a, **k: pytest.fail("must not wait for an ACK"))
+    assert bus.move_relative(1, counts=100, require_acknowledgement=False) == []
+    assert len(sent) == 1 and sent[0].data[0] == 0xF4
