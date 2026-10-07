@@ -67,7 +67,7 @@ APPROVED_CAMERA_STREAM_ENGINE_SHA256 = "946dce7690303ee33bfc78eaed7bd7e051dcea27
 CONTROL_RUNTIME_DEPLOYER = "deploy/deploy-gimbal-control-runtime-release.sh"
 APPROVED_CONTROL_RUNTIME_DEPLOYER_SHA256 = "54f0ef9e665c717163405b1039d454c9af60901badb80cb45a4ab10f93c52e10"
 CONTROL_RUNTIME_ENGINE = "tools/gimbal_control_runtime_deploy.py"
-APPROVED_CONTROL_RUNTIME_ENGINE_SHA256 = "b31484f02826612b2e2af5cf8190d615b773526ee962dd819c620fa33a72519f"
+APPROVED_CONTROL_RUNTIME_ENGINE_SHA256 = "369f5f60073bb9ef169048a202ac8a2566f0471f1e54e80b41e30adc1a82e784"
 FAILED_APPLY_OMITTED_CONTROL_ARTIFACT = "src/gimbalctl/phase1_study_tref_search.py"
 FAILED_APPLY_MANIFEST_SHA256 = "9bfdbbc51913968a3804b7fbf1c168144994c00229edfae5d979c523704f1d48"
 FAILED_APPLY_SOURCE_COMMIT = "6d29e955f03cc0c1d0e43d880aff0b43c9d90433"
@@ -104,6 +104,7 @@ CONTROL_RUNTIME_ARTIFACTS = (
     "src/gimbalctl/operator_motion_path.py",
     "src/gimbalctl/pointing_geometry.py",
     "src/gimbalctl/trajectory_polynomial.py",
+    "src/gimbalctl/f5_feedforward.py",
     "src/gimbalctl/motion_speed_ladder_archive.py",
     "src/gimbalctl/motion_duration_study_archive.py",
     "src/gimbalctl/mutation_idempotency.py",

@@ -183,6 +183,7 @@ CONTROL_RUNTIME_ARTIFACT_PATHS = (
     ROOT / "src" / "gimbalctl" / "operator_motion_path.py",
     ROOT / "src" / "gimbalctl" / "pointing_geometry.py",
     ROOT / "src" / "gimbalctl" / "trajectory_polynomial.py",
+    ROOT / "src" / "gimbalctl" / "f5_feedforward.py",
     ROOT / "src" / "gimbalctl" / "motion_speed_ladder_archive.py",
     ROOT / "src" / "gimbalctl" / "motion_duration_study_archive.py",
     ROOT / "src" / "gimbalctl" / "mutation_idempotency.py",

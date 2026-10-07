@@ -41,6 +41,13 @@ from .motion_snapshot import MotionAxisSnapshotV1, MotionStatusSnapshotV1
 from .motion_trace import PositionWriteAttempt, distribution, samples_after
 from .motion_feedback_cycle import MotionFeedbackCycle, MotionReadbackCycleStatus
 from .encoder_feedback import EncoderSample
+from .f5_feedforward import (
+    F5_STREAM_ACCELERATION,
+    F5_STREAM_LEAD_PERIODS,
+    F5FeedforwardFollower,
+    F5StreamCommand,
+    extrapolated_lead_position_deg,
+)
 from .position_feedback import (
     F6_RPM_TO_COORDINATE_DIRECTION as F6_RPM_TO_COORDINATE_DIRECTION,
     POSITION_SETTLE_VELOCITY_EPSILON_DPS as POSITION_SETTLE_VELOCITY_EPSILON_DPS,
@@ -70,14 +77,9 @@ POSITION_UPDATE_PERIOD_SECONDS = 1.0 / POSITION_UPDATE_RATE_HZ
 # end the path with "SLCAN write timed out". Offer only rates the link can actually deliver.
 SUPPORTED_POSITION_UPDATE_RATES_HZ = (100, 200, 300, 400, 500)
 POSITION_KEEPALIVE_SECONDS = 0.5
-# The drive's own speed ramp must respond quickly enough to track the Pi's
-# jerk-limited setpoints. With F5 acc=2, a 30 dps Pan canary reached only
-# 26 dps and the 0x32 speed readback lagged the planner by about a second.
-# Keep a slow ramp only for passive endpoint keepalives.
-# F5 is refreshed from the smooth host-planned trajectory; use the drive's
-# supported maximum acceleration so its internal follower does not lag that
-# reference. Trajectory acceleration and jerk remain governed by AxisLimits.
-POSITION_F5_ACCELERATION = 255
+# Streamed trajectory frames use velocity feedforward with no drive-side ramp
+# (see f5_feedforward). Keep a slow ramp only for passive endpoint keepalives.
+POSITION_F5_ACCELERATION = F5_STREAM_ACCELERATION
 POSITION_F5_HOLD_ACCELERATION = 2
 # The experiment keeps a strict 0.20-degree accuracy verdict. The controller
 # settles within 0.25 degrees; a stationary residual above that threshold gets
@@ -162,6 +164,7 @@ class PlannedMotionRuntime:
             for node_id, profile in MOTION_AXIS_PROFILES.items()
         }
         self._position_controller = PositionController()
+        self._f5_followers = {node_id: F5FeedforwardFollower() for node_id in self._axes}
         self._encoder_telemetry_cursors = {
             node_id: _MotionEncoderTelemetryCursor() for node_id in self._axes
         }
@@ -526,6 +529,7 @@ class PlannedMotionRuntime:
                     "reduce speed and retry"
                 )
 
+            self._f5_followers[node_id].reset()
             state.capture_reference(
                 coordinate_counts=coordinate_counts,
                 motor_subdivision=motor_subdivision,
@@ -688,6 +692,7 @@ class PlannedMotionRuntime:
                 raise ValueError("position controller fault must be resolved before release")
             self._position_controller.on_axis_released(node_id)
             state.release_reference()
+            self._f5_followers[node_id].reset()
             return {"released": True, **self._snapshot_axis(state, now)}
 
     def step(self, dt_seconds: float, *, now: float | None = None) -> list[PositionSetpoint]:
@@ -698,7 +703,12 @@ class PlannedMotionRuntime:
             raise ValueError("motion time must be finite monotonic time")
         outputs: list[PositionSetpoint] = []
         with self._lock:
-            path_tick = self._position_controller.advance(dt_seconds, self._axes)
+            lead_seconds = F5_STREAM_LEAD_PERIODS / self._update_rate_hz
+            path_tick = self._position_controller.advance(
+                dt_seconds,
+                self._axes,
+                lead_seconds=lead_seconds,
+            )
             if path_tick is not None:
                 setpoint_axes: set[int] = set()
                 for node_id in path_tick.moving_axes:
@@ -710,18 +720,16 @@ class PlannedMotionRuntime:
                             invalidate_generation=False,
                         )
                         continue
-                    target_coordinate = state.profile.target_coordinate(
-                        state.reference_coordinate_counts,
-                        reference.position_deg,
+                    command = self._f5_stream_command(
+                        state, now, reference.position_deg, path_tick.lead_positions[node_id], lead_seconds
                     )
-                    if not state.profile.coordinate_is_representable(target_coordinate):
-                        state.fail("F5 target exceeds the signed 24-bit coordinate range")
+                    if command is None:
                         continue
                     outputs.append(
                         PositionSetpoint(
                             node_id=state.profile.node_id,
-                            target_coordinate_counts=target_coordinate,
-                            speed_limit_rpm=self._position_speed_limit_rpm(state),
+                            target_coordinate_counts=command.target_counts,
+                            speed_limit_rpm=command.speed_field,
                             acceleration=POSITION_F5_ACCELERATION,
                             generation=state.generation,
                             mode=reference.active_mode,
@@ -747,18 +755,20 @@ class PlannedMotionRuntime:
                 reference = state.advance(dt_seconds, now=now)
                 if reference is None:
                     continue
-                target_coordinate = state.profile.target_coordinate(
-                    state.reference_coordinate_counts or 0,
+                command = self._f5_stream_command(
+                    state,
+                    now,
                     reference.position_deg,
+                    extrapolated_lead_position_deg(reference, lead_seconds),
+                    lead_seconds,
                 )
-                if not state.profile.coordinate_is_representable(target_coordinate):
-                    state.fail("F5 target exceeds the signed 24-bit coordinate range")
+                if command is None:
                     continue
                 outputs.append(
                     PositionSetpoint(
                         node_id=state.profile.node_id,
-                        target_coordinate_counts=target_coordinate,
-                        speed_limit_rpm=self._position_speed_limit_rpm(state),
+                        target_coordinate_counts=command.target_counts,
+                        speed_limit_rpm=command.speed_field,
                         acceleration=POSITION_F5_ACCELERATION,
                         generation=state.generation,
                         mode=reference.active_mode,
@@ -771,6 +781,34 @@ class PlannedMotionRuntime:
                 if self._reference_is_settled(reference):
                     state.mark_trajectory_settling(reference)
         return outputs
+
+    def _f5_stream_command(
+        self,
+        state: _AxisMotionState,
+        now: float,
+        position_deg: float,
+        lead_position_deg: float,
+        lead_seconds: float,
+    ) -> F5StreamCommand | None:
+        """Feedforward F5 command, or None after failing an unrepresentable target."""
+
+        reference_counts = state.reference_coordinate_counts or 0
+        current = state.profile.target_coordinate(reference_counts, position_deg)
+        lead = state.profile.target_coordinate(reference_counts, lead_position_deg)
+        if not (
+            state.profile.coordinate_is_representable(current)
+            and state.profile.coordinate_is_representable(lead)
+        ):
+            state.fail("F5 target exceeds the signed 24-bit coordinate range")
+            return None
+        return self._f5_followers[state.profile.node_id].command(
+            now=now,
+            current_counts=current,
+            lead_counts=lead,
+            lead_seconds=lead_seconds,
+            motor_subdivision=state.motor_subdivision,
+            max_speed_field=self._position_speed_limit_rpm(state),
+        )
 
     @staticmethod
     def _reference_is_settled(reference: Any) -> bool:

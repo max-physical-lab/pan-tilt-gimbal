@@ -46,6 +46,7 @@ class CoordinatedPathTick:
     path_axes: tuple[int, ...]
     moving_axes: tuple[int, ...]
     references: Mapping[int, MotionReference]
+    lead_positions: Mapping[int, float]
     targets: Mapping[int, float]
     duration_seconds: float
     remaining_seconds: float
@@ -306,8 +307,14 @@ class PositionController:
         self,
         dt_seconds: float,
         axes: Mapping[int, AxisPositionState],
+        *,
+        lead_seconds: float = 0.0,
     ) -> CoordinatedPathTick | None:
-        """Advance the active shared curve and update each moving axis reference."""
+        """Advance the active shared curve and update each moving axis reference.
+
+        ``lead_positions`` samples the same curve ``lead_seconds`` ahead (held
+        at the endpoint) for feedforward F5 targets; it does not advance time.
+        """
 
         planner = self._waypoint_planner
         if planner is None:
@@ -319,6 +326,13 @@ class PositionController:
             self._waypoint_elapsed_seconds + dt_seconds,
         )
         samples = planner.sample(self._waypoint_elapsed_seconds)
+        lead_samples = (
+            samples
+            if lead_seconds <= 0.0
+            else planner.sample(
+                min(planner.duration_seconds, self._waypoint_elapsed_seconds + lead_seconds)
+            )
+        )
         remaining = max(0.0, planner.duration_seconds - self._waypoint_elapsed_seconds)
         normalized_progress = min(
             1.0,
@@ -370,6 +384,9 @@ class PositionController:
             path_axes=self._coordinated_path_axes or (),
             moving_axes=self._coordinated_path_moving_axes or (),
             references=references,
+            lead_positions={
+                node_id: lead_samples[node_id][0] for node_id in references
+            },
             targets=targets,
             duration_seconds=planner.duration_seconds,
             remaining_seconds=remaining,

@@ -2349,3 +2349,37 @@ def test_t_ref_preview_ignores_stale_settled_feedback_that_blocks_a_real_start()
     waypoints = [{1: 30.0, 2: 60.0}]
     assert plan_operator_t_ref_path(snapshot, waypoints, t_ref_seconds=5.0).status == "blocked"
     assert preview_operator_t_ref_path(snapshot, waypoints, t_ref_seconds=5.0, update_rate_hz=100)["status"] == "ok"
+
+
+def test_coordinated_path_streams_velocity_feedforward_f5_frames() -> None:
+    runtime = PlannedMotionRuntime(update_rate_hz=500)
+    for node_id in (1, 2):
+        runtime.capture_reference(
+            node_id,
+            coordinate_counts=10_000,
+            speed_rpm=0,
+            minimum_angle_deg=-60,
+            maximum_angle_deg=60,
+            now=0.0,
+        )
+    assert runtime.set_waypoints([{1: 40.0, 2: 0.0}], now=0.0)["status"] == "accepted"
+
+    now = 0.0
+    frames = []
+    for _ in range(20_000):
+        now += runtime.update_period_seconds
+        frames.extend(runtime.step(runtime.update_period_seconds, now=now))
+        if runtime.state_for_axis(1) == "settling":
+            break
+
+    assert frames and all(frame.acceleration == POSITION_F5_ACCELERATION == 0 for frame in frames)
+    peak = max(frames, key=lambda frame: abs(frame.velocity_dps))
+    planned_motor_rpm = abs(peak.velocity_dps) * 6.0 / 360.0 * 60.0
+    # The speed field is the planned velocity, not the axis cap.
+    assert peak.speed_limit_rpm == pytest.approx(planned_motor_rpm, rel=0.05, abs=2)
+    # Each target leads the current reference by two update periods.
+    lead_counts = peak.velocity_dps * 2 * runtime.update_period_seconds * 6.0 / 360.0 * 16384
+    current_counts = 10_000 + peak.position_deg * 6.0 / 360.0 * 16384
+    assert abs(peak.target_coordinate_counts - current_counts) == pytest.approx(abs(lead_counts), rel=0.05)
+    final = frames[-1]
+    assert final.target_coordinate_counts == round(10_000 + 40.0 * 6.0 / 360.0 * 16384)
