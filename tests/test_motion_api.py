@@ -1810,6 +1810,58 @@ def test_two_axis_trajectory_tick_finishes_both_old_writes_before_retarget() -> 
         ]
 
 
+def test_control_loop_writes_the_planned_tick_before_planning_the_next() -> None:
+    api = bare_api()
+    _capture_both_position_references(api)
+    api.motion_runtime.set_update_rate(500)
+    api.motion_runtime.set_waypoints([{1: 20.0, 2: 10.0}])
+    api._motion_control_stop = threading.Event()
+    api._control_priority = threading.Event()
+    api.current_can_owner = lambda: None
+    api._motion_motor_power_state = lambda **_kwargs: (True, None)
+    # No 0x32 speed readback falls due inside this short window.
+    api._position_speed_feedback_at = {1: math.inf, 2: math.inf}
+    api._last_position_speed_feedback_axis = None
+    events: list[tuple] = []
+    runtime_step = api.motion_runtime.step
+
+    def step(dt: float, *, now: float):
+        setpoints = runtime_step(dt, now=now)
+        events.append(("step", now, time.monotonic(), tuple(setpoints)))
+        return setpoints
+
+    def write(_bus, setpoints, *_args) -> set[int]:
+        events.append(("write", time.monotonic(), tuple(setpoints)))
+        if sum(event[0] == "write" for event in events) == 6:
+            api._motion_control_stop.set()
+        return {setpoint.node_id for setpoint in setpoints}
+
+    api.motion_runtime.step = step
+    api._write_position_setpoints = write
+    loop = threading.Thread(target=api._motion_control_loop, daemon=True)
+    loop.start()
+    loop.join(timeout=5)
+    assert not loop.is_alive()
+
+    # Tick 1 has nothing prepared, so it plans for now and writes at once.
+    assert [event[0] for event in events[:2]] == ["step", "write"]
+    assert events[1][2] == events[0][3]
+    # Every later tick opens with the write of the setpoints planned at the
+    # end of the previous tick, for that tick's scheduled deadline.
+    for index in range(2, len(events) - 1, 2):
+        planned, written = events[index], events[index + 1]
+        assert planned[0] == "step" and written[0] == "write"
+        assert written[2] == planned[3]
+        assert written[1] >= planned[1] - 0.001
+    # Planned deadlines lie on the update grid (a loaded host may skip slots).
+    period = api.motion_runtime.update_period_seconds
+    deadlines = [event[1] for event in events if event[0] == "step"][1:]
+    for earlier, later in zip(deadlines, deadlines[1:]):
+        slots = (later - earlier) / period
+        assert slots >= 1 - 1e-6
+    assert any(event[1] > event[2] for event in events if event[0] == "step")
+
+
 @pytest.mark.parametrize(
     ("overrides", "message"),
     [

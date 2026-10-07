@@ -36,11 +36,14 @@ from .motion_types import MotionReference
 # effect at once, so the drive follows the streamed feedforward speed exactly.
 F5_STREAM_ACCELERATION = 0
 # Aim at least two update periods ahead so the drive never reaches its target
-# before the next frame. The floor absorbs host jitter: in the API process at
-# 500 Hz, 8-12 % of frame intervals exceeded 4 ms (p99 6-8 ms); leads of 4-16 ms
-# measured the same smoothness standalone, so a 10 ms floor costs nothing.
+# before the next frame. The floor absorbs host jitter: a frame that arrives
+# while the drive is within a few ms of its previous target makes it dip
+# (Lyra 2026-10-07, constant 300 rpm stream replaying API frame intervals up
+# to 8.9 ms: 10-40 Hz ripple 2.9 % at a 10 ms lead, 0.27 % at 20 ms, equal to
+# perfectly regular frames). Full T_ref paths under replayed intervals: about
+# 10 % at 10 ms, 5 % at 30 ms; with regular frames 10-50 ms all measured alike.
 F5_STREAM_LEAD_PERIODS = 2.0
-F5_STREAM_MIN_LEAD_SECONDS = 0.010
+F5_STREAM_MIN_LEAD_SECONDS = 0.030
 
 
 def stream_lead_seconds(update_rate_hz: float) -> float:

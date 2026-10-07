@@ -2093,6 +2093,7 @@ class ApiState:
         encoder_stream_generation = 0
         last_encoder_sample_sequence = {node_id: 0 for node_id in AXES}
         pending_speed_feedback: tuple[int, float] | None = None
+        prepared_setpoints: list[Any] | None = None
         feedback_failing_since: dict[int, float] = {}
         while not self._motion_control_stop.is_set():
             period_seconds = self.motion_runtime.update_period_seconds
@@ -2103,6 +2104,7 @@ class ApiState:
                 last_encoder_sample_sequence = {node_id: 0 for node_id in AXES}
             if not self.motion_runtime.has_active_motion():
                 last_step_at = None
+                prepared_setpoints = None
                 pending_speed_feedback = None
                 if owner is not None and owner.running:
                     # Do not backfill idle-time telemetry into a later motion
@@ -2180,14 +2182,34 @@ class ApiState:
 
                 with self.bus_session() as bus:
                     now = time.monotonic()
-                    dt = (
-                        period_seconds
-                        if last_step_at is None
-                        else min(0.05, max(period_seconds, now - last_step_at))
+                    if prepared_setpoints is None:
+                        # First tick of a motion: nothing was planned ahead.
+                        dt = (
+                            period_seconds
+                            if last_step_at is None
+                            else min(0.05, max(period_seconds, now - last_step_at))
+                        )
+                        with self._position_setpoint_gate:
+                            setpoints = self.motion_runtime.step(dt, now=now)
+                        last_step_at = now
+                    else:
+                        setpoints = prepared_setpoints
+                        prepared_setpoints = None
+                    # Write first. Every other step of this tick releases and
+                    # re-waits for the GIL behind the HTTP and RX threads; run
+                    # before the write, they made F5 intervals irregular (p90
+                    # 3.4 ms, max 9 ms at 500 Hz), and each long interval holds
+                    # a stale speed field while the path accelerates. The
+                    # writer still drops setpoints whose generation changed
+                    # (stop, cancel, retarget) since they were planned.
+                    self._write_position_setpoints(
+                        bus,
+                        setpoints,
+                        successfully_sent_nodes,
+                        attempted_nodes,
                     )
-                    # Capture the previously received telemetry before planning
-                    # and issuing this tick's setpoints. It is recorded for
-                    # analysis only and is not used as planner feedback.
+                    # Record telemetry received before this tick's write. It is
+                    # for analysis only and is not used as planner feedback.
                     owner = self.current_can_owner()
                     if owner is not last_encoder_owner:
                         last_encoder_owner = owner
@@ -2208,24 +2230,9 @@ class ApiState:
                             stream_generation=encoder_stream_generation,
                         )
 
-                    with self._position_setpoint_gate:
-                        setpoints = self.motion_runtime.step(dt, now=now)
-                    last_step_at = now
                     awaiting_feedback = self.motion_runtime.axes_awaiting_feedback()
                     feedback_axes = set(self.motion_runtime.axes_in_trajectory())
                     feedback_axes.update(awaiting_feedback)
-                    owner = self.current_can_owner()
-                    if owner is not last_encoder_owner:
-                        last_encoder_owner = owner
-                        encoder_stream_generation += 1
-                        last_encoder_sample_sequence = {node_id: 0 for node_id in AXES}
-
-                    self._write_position_setpoints(
-                        bus,
-                        setpoints,
-                        successfully_sent_nodes,
-                        attempted_nodes,
-                    )
 
                     # Poll after the newest F5 writes. 0x35 requests have one
                     # in-flight slot per axis. Poll writes are low priority and
@@ -2408,7 +2415,17 @@ class ApiState:
                             else:
                                 self._position_speed_feedback_at[node_id] = requested_at
                                 pending_speed_feedback = (node_id, requested_at)
+
+                    # Plan the next tick for its scheduled deadline so that
+                    # tick starts with the write.
+                    if self.motion_runtime.has_active_motion():
+                        step_at = max(next_deadline + period_seconds, time.monotonic())
+                        dt = min(0.05, max(period_seconds, step_at - last_step_at))
+                        with self._position_setpoint_gate:
+                            prepared_setpoints = self.motion_runtime.step(dt, now=step_at)
+                        last_step_at = step_at
             except (GimbalCanError, GpioError, OSError, TimeoutError, ValueError) as exc:
+                prepared_setpoints = None
                 error = f"{type(exc).__name__}: {exc}"
                 failed_nodes = [point.node_id for point in setpoints]
                 if not failed_nodes:

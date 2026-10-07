@@ -151,5 +151,6 @@ def test_extrapolated_lead_never_passes_an_approached_target() -> None:
 
 
 def test_lead_is_two_periods_with_a_jitter_floor() -> None:
-    assert stream_lead_seconds(100) == pytest.approx(0.020)
-    assert stream_lead_seconds(500) == pytest.approx(0.010)
+    assert stream_lead_seconds(10) == pytest.approx(0.200)
+    assert stream_lead_seconds(100) == pytest.approx(0.030)
+    assert stream_lead_seconds(500) == pytest.approx(0.030)
