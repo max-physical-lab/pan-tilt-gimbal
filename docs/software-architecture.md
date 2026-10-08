@@ -27,6 +27,15 @@ The supported legacy API composes one `CanOwnerRuntime` inside
 protocol, scheduling, feedback, and motion helpers use the injected owner/bus
 and must not open another transport.
 
+`ApiState._start_f5_pacer()` is the only production `F5Pacer` construction
+site. It is the session's `start_tx_pacer` port, called through
+`CanBusSessionService.ensure_pacer()` at most once per opened bus, and only by
+the motion loop when a trajectory needs paced frames (opening a bus never waits
+for a child). The child process inherits that bus's tty descriptor, becomes its sole writer
+(`SlcanBus.send` relays through it), and is closed before the owner and the bus
+in `CanBusSessionService.drop()`. The child never constructs an `SlcanBus` and
+imports only the standard library.
+
 `ApiState.open_bus()` is the only production SLCAN construction site. The
 standalone `tools/gimbal_can_probe.py` is the explicit diagnostic exception:
 it opens a transport only when run as a separate diagnostic process, after the

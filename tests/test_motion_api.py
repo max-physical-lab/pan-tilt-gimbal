@@ -4,6 +4,7 @@ import threading
 import sys
 import json
 import math
+import os
 import queue
 import signal
 import time
@@ -23,6 +24,14 @@ import pytest
 sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
 
 from gimbalctl.gimbal_can import CanFrame
+from gimbalctl.f5_pacer import (
+    F5_PACER_PLAN_AHEAD_SECONDS,
+    STATUS_FENCED,
+    STATUS_SENT,
+    F5PacerError,
+    FrameReceipt,
+    StreamFrame,
+)
 from gimbalctl.can_tx_scheduler import PositionWriteReceipt
 from gimbalctl.gpio import GpioState
 from gimbalctl.encoder_feedback import AutoReturnCleanupError
@@ -51,6 +60,12 @@ class FakeCanSession:
 
     def current_bus(self):
         return self.bus
+
+    def current_pacer(self):
+        return None
+
+    def ensure_pacer(self):
+        return None
 
     def session(self):
         return nullcontext(self.bus)
@@ -298,6 +313,7 @@ def bare_api() -> ApiState:
         lease_seconds=control_api_module.SPEED_LEASE_SECONDS,
     )
     api.motion_runtime = PlannedMotionRuntime()
+    api._f5_stream = control_api_module.PacedF5Stream(api.motion_runtime, api._position_setpoint_gate)
     api._position_command_writer = control_api_module.PositionCommandWriter(
         is_current=lambda setpoint: api.motion_runtime.is_current(setpoint),
         send_position=lambda bus, setpoint, timeout: api._send_position_setpoint(
@@ -1860,6 +1876,218 @@ def test_control_loop_writes_the_planned_tick_before_planning_the_next() -> None
         slots = (later - earlier) / period
         assert slots >= 1 - 1e-6
     assert any(event[1] > event[2] for event in events if event[0] == "step")
+
+
+class LoopPacer:
+    """In-process stand-in for the pacer child: emits a frame once its deadline passed."""
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.pending: list[StreamFrame] = []
+        self.schedules: list[tuple[int, list[StreamFrame]]] = []
+        self.fences: list[int | None] = []
+        self.fenced: list[FrameReceipt] = []
+        self.hold = False
+        self.fail_schedule: Exception | None = None
+        self.running = True
+
+    def schedule(self, frames: list[StreamFrame]) -> None:
+        if self.fail_schedule is not None:
+            raise self.fail_schedule
+        with self.lock:
+            self.schedules.append((time.monotonic_ns(), list(frames)))
+            self.pending.extend(frames)
+
+    def fence(self, node_id: int | None) -> None:
+        with self.lock:
+            self.fences.append(node_id)
+            dropped = [frame for frame in self.pending if node_id is None or frame.node_id == node_id]
+            self.pending = [frame for frame in self.pending if frame not in dropped]
+            self.fenced.extend(FrameReceipt(f.frame_id, f.node_id, STATUS_FENCED, 0, 0) for f in dropped)
+
+    def drain_receipts(self) -> list[FrameReceipt]:
+        now = time.monotonic_ns()
+        with self.lock:
+            receipts, self.fenced = self.fenced, []
+            if self.hold:
+                return receipts
+            due = [frame for frame in self.pending if frame.deadline_ns <= now]
+            self.pending = [frame for frame in self.pending if frame.deadline_ns > now]
+        return receipts + [
+            FrameReceipt(f.frame_id, f.node_id, STATUS_SENT, f.deadline_ns + 10_000, f.deadline_ns + 40_000)
+            for f in due
+        ]
+
+
+def _paced_api(pacer: LoopPacer) -> ApiState:
+    api = bare_api()
+    _capture_both_position_references(api)
+    api.motion_runtime.set_update_rate(500)
+    api._motion_control_stop = threading.Event()
+    api._control_priority = threading.Event()
+    api.current_can_owner = lambda: None
+    api._motion_motor_power_state = lambda **_kwargs: (True, None)
+    api._position_speed_feedback_at = {1: math.inf, 2: math.inf}
+    api._last_position_speed_feedback_axis = None
+    # Like the real session, the pacer exists only once the loop asked for it.
+    attached: list[LoopPacer] = []
+    api._can_session.ensure_pacer = lambda: attached.append(pacer) or pacer
+    api._can_session.current_pacer = lambda: pacer if attached else None
+
+    def inline_write(*_args):
+        raise AssertionError("with a pacer attached no F5 may be written inline")
+
+    api._write_position_setpoints = inline_write
+    return api
+
+
+def _run_loop_until(api: ApiState, condition, *, timeout: float = 5.0) -> None:
+    loop = threading.Thread(target=api._motion_control_loop, daemon=True)
+    loop.start()
+    deadline = time.monotonic() + timeout
+    try:
+        while not condition() and time.monotonic() < deadline:
+            time.sleep(0.002)
+        assert condition(), "control loop did not reach the expected state"
+    finally:
+        api._motion_control_stop.set()
+        loop.join(timeout=5)
+    assert not loop.is_alive()
+
+
+@pytest.mark.parametrize(("rate_hz", "needed"), [(500, 120), (100, 40)])
+def test_paced_loop_plans_ahead_on_an_exact_grid_and_records_wire_receipts(rate_hz: int, needed: int) -> None:
+    pacer = LoopPacer()
+    api = _paced_api(pacer)
+    api.motion_runtime.set_update_rate(rate_hz)
+    api.motion_runtime.set_waypoints([{1: 20.0, 2: 10.0}])
+    _run_loop_until(api, lambda: sum(len(batch) for _at, batch in pacer.schedules) >= needed)
+
+    period_ns = round(api.motion_runtime.update_period_seconds * 1e9)
+    horizon_ns = round(F5_PACER_PLAN_AHEAD_SECONDS * 1e9)
+    for submitted_at, frames in pacer.schedules:
+        # Never planned into the past, never beyond the horizon.
+        assert max(frame.deadline_ns for frame in frames) <= submitted_at + horizon_ns
+    for node_id in (1, 2):
+        deadlines = [frame.deadline_ns for _at, frames in pacer.schedules for frame in frames if frame.node_id == node_id]
+        gaps = [later - earlier for earlier, later in zip(deadlines, deadlines[1:])]
+        # One frame per grid slot; a loaded host may skip whole slots only.
+        assert gaps and all(gap > 0 and gap % period_ns == 0 for gap in gaps)
+        trace = api.motion_runtime.trace_snapshot(node_id, limit=2048)["samples"]
+        assert trace and all(sample["write_timing_source"] == "can_tx_receipt" for sample in trace)
+        assert [sample["write_status"] for sample in trace] == ["success"] * len(trace)
+    axis = api.motion_runtime.snapshot()["axes"]["1"]
+    assert axis["scheduled_tick_count"] >= needed // 2
+
+
+def test_paced_loop_holds_endpoint_readback_until_the_last_frame_left(monkeypatch) -> None:
+    pacer = LoopPacer()
+    pacer.hold = True
+    api = _paced_api(pacer)
+    holds: list[object] = []
+    captures: list[int] = []
+    api._write_position_setpoint = lambda _bus, setpoint: holds.append(setpoint) or True
+    api.runtime_identity = {"process_instance_id": TEST_CONTROL_OWNER_ID}
+
+    def capture(_runtime, _bus, node_id, **_kwargs):
+        with pacer.lock:
+            captures.append(len(pacer.pending))
+        api._motion_control_stop.set()
+        raise control_api_module.CanTimeout("stop the test loop")
+
+    monkeypatch.setattr(control_api_module, "capture_motion_feedback_cycle", capture)
+    api.motion_runtime.set_waypoints([{1: 0.5, 2: 0.5}], requested_duration_seconds=0.2)
+    loop = threading.Thread(target=api._motion_control_loop, daemon=True)
+    loop.start()
+    try:
+        deadline = time.monotonic() + 5
+        while api.motion_runtime.has_trajectory_in_progress() and time.monotonic() < deadline:
+            time.sleep(0.002)
+        assert not api.motion_runtime.has_trajectory_in_progress()
+        time.sleep(0.15)
+        # The planner finished, but its last frames are still queued for the drive.
+        assert pacer.pending and holds == [] and captures == []
+        pacer.hold = False
+        loop.join(timeout=5)
+    finally:
+        api._motion_control_stop.set()
+        loop.join(timeout=5)
+    assert not loop.is_alive()
+    assert captures and set(captures) == {0}
+    assert holds == []
+
+
+def test_paced_loop_fences_queued_frames_when_motor_power_drops() -> None:
+    pacer = LoopPacer()
+    pacer.hold = True
+    api = _paced_api(pacer)
+    events: list[tuple[str, str]] = []
+    api._record_event = lambda event, **kwargs: events.append((event, kwargs["reason"]))
+    api.motion_runtime.set_waypoints([{1: 20.0, 2: 10.0}])
+    loop = threading.Thread(target=api._motion_control_loop, daemon=True)
+    loop.start()
+    try:
+        deadline = time.monotonic() + 5
+        while not pacer.pending and time.monotonic() < deadline:
+            time.sleep(0.002)
+        assert pacer.pending
+        api._motion_motor_power_state = lambda **_kwargs: (False, "GPIO17 motor power became unavailable")
+        while pacer.fences != [None] and time.monotonic() < deadline:
+            time.sleep(0.002)
+        time.sleep(0.1)
+    finally:
+        api._motion_control_stop.set()
+        loop.join(timeout=5)
+    assert not loop.is_alive()
+    assert pacer.fences == [None] and pacer.pending == []
+    assert {api.motion_runtime.state_for_axis(node_id) for node_id in (1, 2)} == {"fault"}
+    assert events == [("planned_position_fault", "motor_power_unavailable_during_motion")]
+    assert not api._f5_stream.has_inflight()
+    # The next stream anchors afresh instead of "catching up" since the cut.
+    assert api._f5_stream._next_deadline_ns is None
+
+
+def test_paced_loop_fails_streaming_axes_and_stops_them_when_the_pacer_fails() -> None:
+    pacer = LoopPacer()
+    api = _paced_api(pacer)
+    stops: list[int] = []
+    failures: list[str] = []
+    events: list[str] = []
+    bus = SimpleNamespace(send_speed=lambda node_id, **_kwargs: stops.append(node_id))
+    api.bus_session = lambda: nullcontext(bus)
+    api._mark_can_failure = failures.append
+    api._record_event = lambda event, **kwargs: events.append(kwargs["reason"])
+    api.motion_runtime.set_waypoints([{1: 20.0, 2: 10.0}])
+    pacer.fail_schedule = F5PacerError(32, "F5 pacer control write failed")
+    _run_loop_until(api, lambda: sorted(stops) == [1, 2])
+    assert {api.motion_runtime.state_for_axis(node_id) for node_id in (1, 2)} == {"fault"}
+    assert failures and "F5PacerError" in failures[0]
+    assert "can_position_update_failed" in events
+
+
+def test_pacer_start_honours_the_kill_switch_and_records_its_scheduling(monkeypatch) -> None:
+    api = bare_api()
+    events: list[tuple[str, dict]] = []
+    api._record_event = lambda event, **kwargs: events.append((event, kwargs["details"]))
+    read_fd, write_fd = os.pipe()
+    bus = SimpleNamespace(fileno=lambda: write_fd)
+    try:
+        monkeypatch.setenv(control_api_module.F5_PACER_ENV, "0")
+        assert api._start_f5_pacer(bus) is None
+        monkeypatch.delenv(control_api_module.F5_PACER_ENV)
+        pacer = api._start_f5_pacer(bus)
+        assert pacer is not None
+        try:
+            assert pacer.status()["state"] == "running"
+        finally:
+            pacer.close()
+    finally:
+        os.close(read_fd)
+        os.close(write_fd)
+    assert [event for event, _details in events] == ["f5_pacer_started"]
+    details = events[0][1]
+    assert details["pid"] == pacer.pid and details["plan_ahead_ms"] == F5_PACER_PLAN_AHEAD_SECONDS * 1000
+    assert details["sched_policy"] in {"SCHED_FIFO", "SCHED_OTHER"}
 
 
 @pytest.mark.parametrize(

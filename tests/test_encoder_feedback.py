@@ -246,6 +246,12 @@ def test_polling_tracks_latest_samples_rate_and_backpressure() -> None:
 
         retained = feedback.samples(1)
         assert [sample.sequence for sample in retained] == [2, 3]
+        # Cursor reads return the retained samples after the cursor, oldest first.
+        assert feedback.samples(1, after_sequence=1) == retained
+        assert feedback.samples(1, after_sequence=2) == retained[1:]
+        assert feedback.samples(1, after_sequence=3) == ()
+        assert feedback.samples(1, after_sequence=99) == ()
+        assert feedback.samples(1, limit=1) == retained[:1]
         assert retained[-1].period_seconds is not None
         metrics = feedback.metrics().axes[1]
         assert metrics.sample_count == 3

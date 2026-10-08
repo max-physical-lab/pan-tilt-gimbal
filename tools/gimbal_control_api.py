@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import errno
 import json
 import math
 import os
@@ -50,6 +51,8 @@ from gimbalctl.can_owner_runtime import (  # noqa: E402
     send_position_setpoint,
 )
 from gimbalctl.can_tx_scheduler import PositionWriteReceipt  # noqa: E402
+from gimbalctl.f5_pacer import F5Pacer, F5PacerError  # noqa: E402
+from gimbalctl.f5_pacer_stream import F5_PACER_REFILL_SECONDS, PacedF5Stream  # noqa: E402
 from gimbalctl.encoder_velocity import EncoderVelocityEstimator, EncoderVelocityTracker  # noqa: E402
 from gimbalctl.encoder_feedback import AutoReturnCleanupError  # noqa: E402
 from gimbalctl.stationary_encoder_capture import StationaryEncoderCaptureService  # noqa: E402
@@ -184,6 +187,8 @@ CONTROL_RUNTIME_ARTIFACT_PATHS = (
     ROOT / "src" / "gimbalctl" / "pointing_geometry.py",
     ROOT / "src" / "gimbalctl" / "trajectory_polynomial.py",
     ROOT / "src" / "gimbalctl" / "f5_feedforward.py",
+    ROOT / "src" / "gimbalctl" / "f5_pacer.py",
+    ROOT / "src" / "gimbalctl" / "f5_pacer_stream.py",
     ROOT / "src" / "gimbalctl" / "motion_speed_ladder_archive.py",
     ROOT / "src" / "gimbalctl" / "motion_duration_study_archive.py",
     ROOT / "src" / "gimbalctl" / "mutation_idempotency.py",
@@ -282,6 +287,8 @@ POSITION_CONTROL_SPIN_WINDOW_SECONDS = 0.00025
 # CPython lets a running thread keep the GIL for 5 ms by default, which delayed the
 # F5 control thread behind HTTP/status work (500 Hz frame interval p99 6-8 ms).
 GIL_SWITCH_INTERVAL_SECONDS = 0.0005
+# "0" keeps every F5 write in this process (the pre-pacer write-first loop).
+F5_PACER_ENV = "GIMBAL_F5_PACER"
 
 
 def _next_due_position_speed_axis(
@@ -642,6 +649,7 @@ class ApiState:
                 motor_power_is_on=self._session_motor_power_is_on,
                 record_event=self._record_event,
                 mark_transport_recovering=self._mark_can_transport_recovering,
+                start_tx_pacer=self._start_f5_pacer,
             )
         )
         self._motor_power_observation_lock = threading.Lock()
@@ -684,6 +692,8 @@ class ApiState:
         # Callers hold this only around runtime mutations; the motion writer
         # acquires the CAN channel before entering this gate.
         self._position_setpoint_gate = threading.RLock()
+        # Plans paced F5 frames ahead; only the motion control thread uses it.
+        self._f5_stream = PacedF5Stream(self.motion_runtime, self._position_setpoint_gate)
         self._experiment_lock = threading.RLock()
         self._experiment_session_id: str | None = None
         self._experiment_motion_mode: str | None = None
@@ -1736,6 +1746,75 @@ class ApiState:
     def _drop_bus(self) -> None:
         self._can_session.drop()
 
+    def _start_f5_pacer(self, bus: SlcanBus) -> F5Pacer | None:
+        """Spawn the F5 pacer child that becomes the bus's sole writer."""
+
+        if os.environ.get(F5_PACER_ENV, "1") == "0":
+            return None
+        pacer = F5Pacer(bus.fileno())
+        pacer.start()
+        try:
+            status = pacer.status()
+            self._record_event(
+                "f5_pacer_started",
+                source="can_bus_session",
+                reason="bus_opened",
+                details={
+                    key: status[key]
+                    for key in ("pid", "sched_policy", "sched_priority", "sched_note", "plan_ahead_ms")
+                },
+            )
+        except BaseException:
+            # A live child holds the tty's open file description (flock and
+            # TIOCEXCL); never leave one behind that no session owns.
+            pacer.close()
+            raise
+        return pacer
+
+    def current_f5_pacer(self) -> F5Pacer | None:
+        return self._can_session.current_pacer()
+
+    def _bind_f5_stream(self) -> None:
+        """Follow the session's current pacer; report frames lost with the old one."""
+
+        orphaned = self._f5_stream.bind(self.current_f5_pacer())
+        if orphaned:
+            # Like inline ticks missed during a reopen: the path continues
+            # on the new bus, minus the frames the closed child still held.
+            self._record_event(
+                "f5_pacer_frames_orphaned",
+                source="position_controller",
+                reason="bus_dropped_with_frames_queued",
+                details={"nodes": sorted(orphaned)},
+            )
+
+    def _fence_f5_stream(self) -> frozenset[int]:
+        """Drop every queued paced F5 frame; return the nodes that had any."""
+
+        stream = self._f5_stream
+        try:
+            nodes = stream.fence_all()
+        except OSError:
+            # The pacer is gone; its frames died with it. The bus fails on
+            # its next write and the session replaces both.
+            return stream.bind(None)
+        stream.collect_receipts()
+        return nodes
+
+    def _advance_paced_f5_stream(self, period_seconds: float) -> list[Any]:
+        """Account emitted frames, fence stopped axes, and plan the horizon."""
+
+        stream = self._f5_stream
+        failures = stream.collect_receipts()
+        if failures:
+            first = failures[0]
+            raise F5PacerError(
+                first.error or errno.EIO,
+                f"F5 pacer could not emit {len(failures)} frame(s): {first.status_name}",
+            )
+        stream.fence_inactive_axes()
+        return stream.plan(period_seconds=period_seconds)
+
     def current_can_owner(self) -> CanOwnerRuntime | None:
         """Expose the live owner to typed in-process control collaborators."""
 
@@ -2084,8 +2163,16 @@ class ApiState:
                 sequence_cursors[node_id] = sample.sequence
 
     def _motion_control_loop(self) -> None:
-        """Stream jerk-limited F5 targets from the Pi, never from the browser."""
+        """Stream jerk-limited F5 targets from the Pi, never from the browser.
 
+        With an F5 pacer attached, each pass plans the frames due within the
+        pacer horizon and the child emits them on an exact grid; the pass's
+        own timing no longer reaches the wire. Without one, each pass writes
+        one planned tick itself (write first, then plan the next).
+        """
+
+        stream = self._f5_stream
+        last_paced = False
         last_step_at: float | None = None
         next_deadline = time.monotonic()
         last_feedback_at = {node_id: 0.0 for node_id in AXES}
@@ -2102,7 +2189,18 @@ class ApiState:
                 last_encoder_owner = owner
                 encoder_stream_generation += 1
                 last_encoder_sample_sequence = {node_id: 0 for node_id in AXES}
-            if not self.motion_runtime.has_active_motion():
+            self._bind_f5_stream()
+            paced = stream.bound
+            if paced != last_paced:
+                # Never carry an inline plan across a paced stretch, or back.
+                last_paced = paced
+                prepared_setpoints = None
+                last_step_at = None
+            # Paced passes only refill the pacer's horizon, so they must come
+            # often enough to keep it full even at low update rates.
+            pass_period = min(period_seconds, F5_PACER_REFILL_SECONDS) if paced else period_seconds
+            if not self.motion_runtime.has_active_motion() and not stream.has_inflight():
+                stream.reset_grid()
                 last_step_at = None
                 prepared_setpoints = None
                 pending_speed_feedback = None
@@ -2123,7 +2221,11 @@ class ApiState:
             now = time.monotonic()
             if now < next_deadline:
                 remaining = next_deadline - now
-                if remaining > POSITION_CONTROL_SPIN_WINDOW_SECONDS:
+                if paced:
+                    # The pacer meets the wire deadlines; a pass only has to
+                    # refill the horizon, so it never spins.
+                    self._motion_control_stop.wait(remaining)
+                elif remaining > POSITION_CONTROL_SPIN_WINDOW_SECONDS:
                     self._motion_control_stop.wait(
                         remaining - POSITION_CONTROL_SPIN_WINDOW_SECONDS
                     )
@@ -2138,21 +2240,24 @@ class ApiState:
                     ):
                         pass
                 continue
-            lateness = now - next_deadline
-            if lateness >= period_seconds:
-                missed = int(lateness / period_seconds)
-                self.motion_runtime.note_missed_deadline(max(1, missed))
-                next_deadline += missed * period_seconds
-
-            self.motion_runtime.note_scheduled_tick()
+            if not paced:
+                # Paced grid slots are accounted by the stream when planned.
+                lateness = now - next_deadline
+                if lateness >= period_seconds:
+                    missed = int(lateness / period_seconds)
+                    self.motion_runtime.note_missed_deadline(max(1, missed))
+                    next_deadline += missed * period_seconds
+                self.motion_runtime.note_scheduled_tick()
 
             if self._control_priority.is_set():
-                self.motion_runtime.note_busy_tick()
-                next_deadline = time.monotonic() + period_seconds
+                if not paced:
+                    self.motion_runtime.note_busy_tick()
+                next_deadline = time.monotonic() + pass_period
                 continue
             if not self.io_lock.acquire(blocking=False):
-                self.motion_runtime.note_busy_tick()
-                next_deadline = time.monotonic() + period_seconds
+                if not paced:
+                    self.motion_runtime.note_busy_tick()
+                next_deadline = time.monotonic() + pass_period
                 continue
 
             setpoints = []
@@ -2161,13 +2266,18 @@ class ApiState:
             try:
                 motor_power_on, motor_power_error = self._motion_motor_power_state()
                 if motor_power_on is not True:
-                    for node_id in AXES:
-                        if self.motion_runtime.has_active_motion(node_id):
-                            with self._position_setpoint_gate:
-                                self.motion_runtime.fail(
-                                    node_id,
-                                    motor_power_error or "GPIO17 motor power became unavailable",
-                                )
+                    # Stop emission before anything else: queued frames were
+                    # planned for powered drives.
+                    self._fence_f5_stream()
+                    failed_axes = [node_id for node_id in AXES if self.motion_runtime.has_active_motion(node_id)]
+                    for node_id in failed_axes:
+                        with self._position_setpoint_gate:
+                            self.motion_runtime.fail(
+                                node_id,
+                                motor_power_error or "GPIO17 motor power became unavailable",
+                            )
+                    if not failed_axes:
+                        continue
                     self._record_event(
                         "planned_position_fault",
                         source="position_controller",
@@ -2182,7 +2292,20 @@ class ApiState:
 
                 with self.bus_session() as bus:
                     now = time.monotonic()
-                    if prepared_setpoints is None:
+                    if self.motion_runtime.has_trajectory_in_progress():
+                        # The first paced stream on a (re)opened bus starts
+                        # its pacer child; other sessions never wait for one.
+                        self._can_session.ensure_pacer()
+                    # Opening the session may have replaced the bus and pacer.
+                    self._bind_f5_stream()
+                    if stream.bound != last_paced:
+                        paced = last_paced = stream.bound
+                        prepared_setpoints = None
+                        last_step_at = None
+                    if paced:
+                        setpoints = self._advance_paced_f5_stream(period_seconds)
+                        attempted_nodes.update(point.node_id for point in setpoints)
+                    elif prepared_setpoints is None:
                         # First tick of a motion: nothing was planned ahead.
                         dt = (
                             period_seconds
@@ -2195,19 +2318,21 @@ class ApiState:
                     else:
                         setpoints = prepared_setpoints
                         prepared_setpoints = None
-                    # Write first. Every other step of this tick releases and
-                    # re-waits for the GIL behind the HTTP and RX threads; run
-                    # before the write, they made F5 intervals irregular (p90
-                    # 3.4 ms, max 9 ms at 500 Hz), and each long interval holds
-                    # a stale speed field while the path accelerates. The
-                    # writer still drops setpoints whose generation changed
-                    # (stop, cancel, retarget) since they were planned.
-                    self._write_position_setpoints(
-                        bus,
-                        setpoints,
-                        successfully_sent_nodes,
-                        attempted_nodes,
-                    )
+                    if not paced:
+                        # Write first. Every other step of this tick releases
+                        # and re-waits for the GIL behind the HTTP and RX
+                        # threads; run before the write, they made F5 intervals
+                        # irregular (p90 3.4 ms, max 9 ms at 500 Hz), and each
+                        # long interval holds a stale speed field while the
+                        # path accelerates. The writer still drops setpoints
+                        # whose generation changed (stop, cancel, retarget)
+                        # since they were planned.
+                        self._write_position_setpoints(
+                            bus,
+                            setpoints,
+                            successfully_sent_nodes,
+                            attempted_nodes,
+                        )
                     # Record telemetry received before this tick's write. It is
                     # for analysis only and is not used as planner feedback.
                     owner = self.current_can_owner()
@@ -2316,13 +2441,18 @@ class ApiState:
                                 )
                                 pending_speed_feedback = None
 
+                    # Paced frames still queued are the path's last targets on
+                    # their way to the drive: no endpoint readback or hold for
+                    # that axis until its final receipt arrived.
+                    draining = stream.inflight_nodes
                     feedback_reads_allowed = (
                         not self.motion_runtime.has_trajectory_in_progress()
                         and pending_speed_feedback is None
+                        and not draining
                     )
 
                     for node_id in awaiting_feedback:
-                        if not self.motion_runtime.has_active_motion(node_id):
+                        if not self.motion_runtime.has_active_motion(node_id) or node_id in draining:
                             continue
                         # A full axis snapshot here cost ~23 % of the 500 Hz loop.
                         send_age = self.motion_runtime.last_send_age_seconds(node_id, now=time.monotonic())
@@ -2418,7 +2548,7 @@ class ApiState:
 
                     # Plan the next tick for its scheduled deadline so that
                     # tick starts with the write.
-                    if self.motion_runtime.has_active_motion():
+                    if not paced and self.motion_runtime.has_active_motion():
                         step_at = max(next_deadline + period_seconds, time.monotonic())
                         dt = min(0.05, max(period_seconds, step_at - last_step_at))
                         with self._position_setpoint_gate:
@@ -2427,9 +2557,18 @@ class ApiState:
             except (GimbalCanError, GpioError, OSError, TimeoutError, ValueError) as exc:
                 prepared_setpoints = None
                 error = f"{type(exc).__name__}: {exc}"
-                failed_nodes = [point.node_id for point in setpoints]
-                if not failed_nodes:
-                    failed_nodes = self.motion_runtime.axes_awaiting_feedback()
+                if paced:
+                    # Queued frames of every streaming axis are now unconfirmed
+                    # (each F6 below fences its own node's queue).
+                    failed_nodes = [
+                        node_id
+                        for node_id in AXES
+                        if self.motion_runtime.has_active_motion(node_id) or node_id in stream.inflight_nodes
+                    ]
+                else:
+                    failed_nodes = [point.node_id for point in setpoints]
+                    if not failed_nodes:
+                        failed_nodes = self.motion_runtime.axes_awaiting_feedback()
                 for node_id in set(failed_nodes) - successfully_sent_nodes - attempted_nodes:
                     with self._position_setpoint_gate:
                         self.motion_runtime.note_write_error(node_id)
@@ -2457,16 +2596,18 @@ class ApiState:
             finally:
                 self.io_lock.release()
 
-            next_deadline += period_seconds
+            next_deadline += pass_period
             now = time.monotonic()
             if next_deadline <= now:
-                skipped = int((now - next_deadline) / period_seconds) + 1
-                self.motion_runtime.note_missed_deadline(skipped)
-                next_deadline += skipped * period_seconds
+                skipped = int((now - next_deadline) / pass_period) + 1
+                if not paced:
+                    self.motion_runtime.note_missed_deadline(skipped)
+                next_deadline += skipped * pass_period
 
     def _can_transport_payload(self) -> dict[str, Any]:
         now = time.monotonic()
         bus = self.current_can_bus()
+        pacer = self.current_f5_pacer()
         with self._transport_lock:
             channel = getattr(self, "channel", None) or os.environ.get("GIMBAL_CAN_CHANNEL") or "auto"
             resolved_channel = None
@@ -2488,6 +2629,7 @@ class ApiState:
                 "channel": channel,
                 "resolved_channel": resolved_channel,
                 "exclusive_claimed": bool(bus and getattr(bus, "exclusive_claimed", False)),
+                "f5_pacer": {"state": "inline"} if pacer is None else pacer.status(),
             }
 
     def _record_event(

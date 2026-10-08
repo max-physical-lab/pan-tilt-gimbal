@@ -144,6 +144,8 @@ COMPONENTS: dict[str, dict[str, Any]] = {
             "src/gimbalctl/pointing_geometry.py",
             "src/gimbalctl/trajectory_polynomial.py",
             "src/gimbalctl/f5_feedforward.py",
+            "src/gimbalctl/f5_pacer.py",
+            "src/gimbalctl/f5_pacer_stream.py",
             "src/gimbalctl/motion_speed_ladder_archive.py",
             "src/gimbalctl/motion_duration_study_archive.py",
             "src/gimbalctl/mutation_idempotency.py",

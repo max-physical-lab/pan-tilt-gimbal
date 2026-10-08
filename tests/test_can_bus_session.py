@@ -3,6 +3,7 @@ from __future__ import annotations
 import pytest
 
 import can_bus_session
+from gimbalctl.encoder_feedback import AutoReturnCleanupError
 from gimbalctl.gpio import GpioError
 
 
@@ -315,3 +316,163 @@ def test_unanswered_reconcile_backs_off_so_sweeps_fail_fast_then_retry(
     with service.session():
         pass
     assert service._reconcile_retry_after == 0.0
+
+
+class FakePacer:
+    def __init__(self, calls: list[tuple[str, object]]) -> None:
+        self.calls = calls
+
+    def relay(self, *_args: object) -> None:
+        raise AssertionError("not used by the session")
+
+    def close(self) -> None:
+        self.calls.append(("pacer_close", self))
+
+
+def _pacer_service(monkeypatch: pytest.MonkeyPatch, harness: Harness, start):
+    service = harness.service(monkeypatch)
+    harness.bus.set_tx_route = lambda route: harness.calls.append(("tx_route", route))
+    ports = service._ports
+    service._ports = can_bus_session.CanBusSessionPorts(
+        open_bus=ports.open_bus,
+        motor_power_is_on=ports.motor_power_is_on,
+        record_event=ports.record_event,
+        mark_transport_recovering=ports.mark_transport_recovering,
+        start_tx_pacer=start,
+    )
+    return service
+
+
+def test_opening_the_bus_never_waits_for_a_pacer(monkeypatch: pytest.MonkeyPatch) -> None:
+    harness = Harness()
+
+    def start(_bus):
+        raise AssertionError("only the motion loop may start a pacer")
+
+    service = _pacer_service(monkeypatch, harness, start)
+    # Stop, cleanup and power-cut sessions on a fresh bus write at once.
+    with service.session():
+        assert service.current_pacer() is None
+    assert [name for name, _ in harness.calls] == ["bus_enter", "owner_start"]
+
+
+def test_pacer_becomes_the_bus_writer_once_and_leaves_before_the_owner(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    harness = Harness()
+    pacer = FakePacer(harness.calls)
+
+    def start(bus):
+        harness.calls.append(("pacer_start", bus))
+        return pacer
+
+    service = _pacer_service(monkeypatch, harness, start)
+    assert service.ensure_pacer() is None  # no bus yet
+    with service.session():
+        assert service.ensure_pacer() is pacer
+        assert service.ensure_pacer() is pacer
+        assert service.current_pacer() is pacer
+    assert harness.calls == [
+        ("bus_enter", harness.bus),
+        ("owner_start", harness.owner),
+        ("pacer_start", harness.bus),
+        ("tx_route", pacer.relay),
+    ]
+    service.drop()
+    # Owner shutdown frames (0x01) go direct, and the bus can only be
+    # reopened once the child released its copy of the tty descriptor.
+    assert [call for call in harness.calls[4:] if call[0] != "auto_return_unknown"] == [
+        ("tx_route", None),
+        ("pacer_close", pacer),
+        ("owner_close", False),
+        ("bus_close", harness.bus),
+    ]
+    assert service.current_pacer() is None
+
+
+def test_pacer_spawn_failure_keeps_writes_inline_and_is_not_retried_per_pass(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    harness = Harness()
+    attempts: list[object] = []
+
+    def start(bus):
+        attempts.append(bus)
+        raise OSError(12, "Cannot allocate memory")
+
+    service = _pacer_service(monkeypatch, harness, start)
+    with service.session() as bus:
+        assert service.ensure_pacer() is None
+        assert service.ensure_pacer() is None
+        assert bus is harness.bus
+    assert attempts == [harness.bus]
+    assert not [call for call in harness.calls if call[0] == "tx_route"]
+    assert harness.events == [
+        (
+            "f5_pacer_unavailable",
+            "can_bus_session",
+            "OSError",
+            {"error": "[Errno 12] Cannot allocate memory", "f5_writes": "inline"},
+        )
+    ]
+
+
+def test_disabled_pacer_leaves_the_bus_untouched(monkeypatch: pytest.MonkeyPatch) -> None:
+    harness = Harness()
+    service = _pacer_service(monkeypatch, harness, lambda _bus: None)
+    with service.session():
+        assert service.ensure_pacer() is None
+    service.drop()
+    assert service.current_pacer() is None
+    assert [name for name, _ in harness.calls if name != "auto_return_unknown"] == [
+        "bus_enter",
+        "owner_start",
+        "owner_close",
+        "bus_close",
+    ]
+
+
+def test_transport_failure_replaces_the_pacer_with_the_bus(monkeypatch: pytest.MonkeyPatch) -> None:
+    harness = Harness()
+    pacers: list[FakePacer] = []
+
+    def start(_bus):
+        pacers.append(FakePacer(harness.calls))
+        return pacers[-1]
+
+    service = _pacer_service(monkeypatch, harness, start)
+    with pytest.raises(OSError):
+        with service.session():
+            service.ensure_pacer()
+            raise OSError(5, "pacer write failed")
+    assert ("pacer_close", pacers[0]) in harness.calls
+    with service.session():
+        assert service.current_pacer() is None
+        assert service.ensure_pacer() is pacers[1]
+
+
+def test_bus_kept_after_failed_owner_cleanup_gets_a_new_pacer(monkeypatch: pytest.MonkeyPatch) -> None:
+    harness = Harness()
+    pacers: list[FakePacer] = []
+
+    def start(_bus):
+        pacers.append(FakePacer(harness.calls))
+        return pacers[-1]
+
+    service = _pacer_service(monkeypatch, harness, start)
+
+    def failing_close(*, auto_return_disable_required: bool) -> None:
+        harness.calls.append(("owner_close_failed", auto_return_disable_required))
+        raise AutoReturnCleanupError("disable ACK missing")
+
+    with service.session():
+        service.ensure_pacer()
+    harness.owner.close = failing_close
+    with pytest.raises(AutoReturnCleanupError):
+        service.drop()
+    # The bus and owner stay (RX must remain), the old child is gone.
+    assert service.current_bus() is harness.bus and service.current_pacer() is None
+    assert ("pacer_close", pacers[0]) in harness.calls
+    with service.session():
+        assert service.ensure_pacer() is pacers[1]
+    assert harness.calls[-1] == ("tx_route", pacers[1].relay)

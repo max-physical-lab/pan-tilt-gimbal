@@ -6,7 +6,7 @@ from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import pwd
 import re
 import subprocess
@@ -41,6 +41,19 @@ def _load_control_runtime_remote_helpers(*names: str) -> dict:
     module = ast.Module(body=selected, type_ignores=[])
     exec(compile(module, "<control-runtime-remote-helpers>", "exec"), namespace)
     return namespace
+
+
+def _control_runtime_remote_constants(*names: str) -> dict:
+    constants = {
+        node.targets[0].id: ast.literal_eval(node.value)
+        for node in ast.parse(control_runtime_deploy.REMOTE_SOURCE).body
+        if isinstance(node, ast.Assign)
+        and len(node.targets) == 1
+        and isinstance(node.targets[0], ast.Name)
+        and node.targets[0].id in names
+    }
+    assert set(constants) == set(names)
+    return constants
 
 
 def _local_control_api_import_closure(
@@ -275,6 +288,7 @@ def test_control_runtime_dropin_scopes_phase1_archive_write_access(tmp_path: Pat
             "DROPIN_MARKER": b"# managed\n",
             "ARCHIVE_ROOT": archive_root,
             "os": os,
+            **_control_runtime_remote_constants("F5_PACER_RTPRIO"),
         }
     )
     dropin = remote_helpers["control_runtime_dropin"]("a" * 64, Path("/manifest.json"))
@@ -282,6 +296,9 @@ def test_control_runtime_dropin_scopes_phase1_archive_write_access(tmp_path: Pat
         b"# managed",
         b"[Service]",
         f"ReadWritePaths={archive_root}".encode(),
+        b"LimitRTPRIO=30",
+        b"RestrictRealtime=no",
+        b"KillMode=control-group",
         b"Environment=GIMBAL_RELEASE_ID=" + b"a" * 64,
         b"Environment=GIMBAL_RELEASE_ARTIFACTS_FILE=/manifest.json",
     ]
@@ -296,6 +313,210 @@ def test_control_runtime_dropin_scopes_phase1_archive_write_access(tmp_path: Pat
     assert not remote_helpers["phase1_archive_write_access_ready"](
         {**service, "User": "root"}, dropin
     )
+
+
+def test_control_runtime_check_sets_match_release_cli_independently_of_pins() -> None:
+    remote = _control_runtime_remote_constants("ARTIFACTS", "PREFLIGHT_CHECKS", "RUNTIME_CHECKS")
+    assert tuple(remote["ARTIFACTS"]) == release.CONTROL_RUNTIME_ARTIFACTS
+    assert len(remote["RUNTIME_CHECKS"]) == len(set(remote["RUNTIME_CHECKS"]))
+    assert frozenset(remote["RUNTIME_CHECKS"]) == release.CONTROL_RUNTIME_RUNTIME_CHECKS
+    assert frozenset(remote["PREFLIGHT_CHECKS"]) == release.CONTROL_RUNTIME_PREFLIGHT_CHECKS
+    pacer_checks = {"realtime_priority_limit_is_active", "api_kill_mode_is_control_group"}
+    assert pacer_checks <= release.CONTROL_RUNTIME_RUNTIME_CHECKS
+    # Preflight runs the new adapter against the old runtime, which has no RT drop-in yet.
+    assert not pacer_checks & release.CONTROL_RUNTIME_PREFLIGHT_CHECKS
+    pacer = release.CONTROL_RUNTIME_ARTIFACTS.index("src/gimbalctl/f5_pacer.py")
+    assert release.CONTROL_RUNTIME_ARTIFACTS[pacer - 1] == "src/gimbalctl/f5_feedforward.py"
+
+
+def test_control_runtime_rtprio_grant_matches_the_f5_pacer_request() -> None:
+    from gimbalctl import f5_pacer  # lazy: the pacer module ships in the same change
+
+    granted = _control_runtime_remote_constants("F5_PACER_RTPRIO")["F5_PACER_RTPRIO"]
+    assert granted == f5_pacer.F5_PACER_SCHED_PRIORITY
+
+
+def test_control_runtime_dropin_grants_pacer_realtime_limit_and_control_group_kill(tmp_path: Path) -> None:
+    remote = _load_control_runtime_remote_helpers(
+        "control_runtime_dropin", "realtime_priority_limit_ready", "control_group_kill_mode_ready"
+    )
+    remote.update(_control_runtime_remote_constants("DROPIN_MARKER", "F5_PACER_RTPRIO"))
+    remote["ARCHIVE_ROOT"] = tmp_path
+    dropin = remote["control_runtime_dropin"]("a" * 64, Path("/manifest.json"))
+    lines = dropin.splitlines()
+    assert {b"LimitRTPRIO=30", b"RestrictRealtime=no", b"KillMode=control-group"} <= set(lines)
+    assert not any(line.startswith(b"CPUScheduling") for line in lines)
+    old_dropin = b"".join(
+        line + b"\n" for line in lines
+        if line not in {b"LimitRTPRIO=30", b"RestrictRealtime=no", b"KillMode=control-group"}
+    )
+    unit = {"LimitRTPRIO": "30", "LimitRTPRIOSoft": "30", "RestrictRealtime": "no", "KillMode": "control-group"}
+    limits = (
+        "Limit                     Soft Limit           Hard Limit           Units     \n"
+        "Max nice priority         0                    0                    \n"
+        "Max realtime priority     30                   30                   \n"
+        "Max realtime timeout      unlimited            unlimited            us        \n"
+    )
+    ready = remote["realtime_priority_limit_ready"]
+    assert ready(unit, dropin, limits)
+    assert not ready(unit, old_dropin, limits)
+    assert not ready(unit, None, limits)
+    assert not ready(unit, dropin, None)
+    assert not ready(unit, dropin, limits.replace("30                   30", "0                    0"))
+    assert not ready(unit, dropin, limits.replace("30                   30", "0                    30"))
+    assert not ready({**unit, "LimitRTPRIOSoft": "0"}, dropin, limits)
+    assert not ready({**unit, "LimitRTPRIO": "infinity"}, dropin, limits)
+    assert not ready({**unit, "RestrictRealtime": "yes"}, dropin, limits)
+    kill_mode = remote["control_group_kill_mode_ready"]
+    assert kill_mode(unit, dropin)
+    assert not kill_mode({**unit, "KillMode": "mixed"}, dropin)
+    assert not kill_mode(unit, old_dropin)
+    assert not kill_mode(unit, None)
+
+
+def _pacer_holder_helpers(proc: dict[tuple[str, str], str]) -> dict:
+    remote = _load_control_runtime_remote_helpers("running_api_can_holders", "f5_pacer_child_verified")
+    remote.update(_control_runtime_remote_constants("API_UNIT", "F5_PACER_MODULE"))
+    remote.update({"PurePosixPath": PurePosixPath, "proc_text": lambda pid, name: proc.get((pid, name))})
+    return remote
+
+
+def _pacer_child_proc(pid: str, *, ppid: str = "100", cgroup: str | None = None, argv: tuple[str, ...] | None = None) -> dict:
+    argv = argv or ("/usr/bin/python3", "-m", "gimbalctl.f5_pacer", "--tty-fd", "3", "--control-fd", "4", "--priority", "30")
+    return {
+        (pid, "status"): f"Name:\tpython3\nState:\tS (sleeping)\nTgid:\t{pid}\nPid:\t{pid}\nPPid:\t{ppid}\n",
+        (pid, "cgroup"): cgroup or "0::/system.slice/pan-tilt-gimbal-api.service\n",
+        (pid, "cmdline"): "\0".join(argv) + "\0",
+    }
+
+
+def test_running_api_can_holders_accept_main_pid_and_one_verified_pacer_child() -> None:
+    holders = _pacer_holder_helpers({**_pacer_child_proc("101"), **_pacer_child_proc("102")})["running_api_can_holders"]
+    assert holders(set(), "100") == (True, {})
+    assert holders({"100"}, "100") == (True, {"100": "api_main_pid"})
+    assert holders({"100", "101"}, "100") == (True, {"100": "api_main_pid", "101": "f5_pacer_child"})
+    assert holders({"101"}, "100") == (True, {"101": "f5_pacer_child"})
+    # A second pacer child is never an allowed holder.
+    assert holders({"100", "101", "102"}, "100") == (
+        False, {"100": "api_main_pid", "101": "f5_pacer_child", "102": "f5_pacer_child"}
+    )
+    # A stopped or unknown API cannot vouch for any holder.
+    assert holders({"101"}, "0") == (False, {"101": "foreign"})
+    assert holders({"0"}, "0") == (False, {"0": "foreign"})
+
+
+@pytest.mark.parametrize(
+    "child",
+    [
+        _pacer_child_proc("101", ppid="1"),
+        _pacer_child_proc("101", cgroup="0::/user.slice/user-1000.slice/session-3.scope\n"),
+        _pacer_child_proc("101", cgroup="0::/system.slice/pan-tilt-gimbal-api.service.evil\n"),
+        _pacer_child_proc("101", argv=("/usr/bin/python3", "-m", "gimbalctl.f5_pacer_tool")),
+        _pacer_child_proc("101", argv=("/usr/bin/python3", "-c", "import gimbalctl.f5_pacer")),
+        _pacer_child_proc("101", argv=("/usr/bin/socat", "gimbalctl.f5_pacer", "-m")),
+        {key: value for key, value in _pacer_child_proc("101").items() if key[1] != "cgroup"},
+        {key: value for key, value in _pacer_child_proc("101").items() if key[1] != "cmdline"},
+        {},
+    ],
+    ids=[
+        "wrong-parent", "other-cgroup", "lookalike-cgroup", "lookalike-module", "not-module-launch",
+        "argv-order", "unreadable-cgroup", "vanished-cmdline", "unrelated-unreadable",
+    ],
+)
+def test_running_api_can_holders_reject_unverified_children(child: dict) -> None:
+    holders = _pacer_holder_helpers(child)["running_api_can_holders"]
+    assert holders({"100", "101"}, "100") == (False, {"100": "api_main_pid", "101": "foreign"})
+
+
+def test_control_runtime_proc_reader_treats_invalid_or_missing_pids_as_unreadable() -> None:
+    remote = _load_control_runtime_remote_helpers("proc_text")
+    remote["Path"] = Path
+    for pid in ("0", "", "-1", "1/../2", None, "999999999"):
+        assert remote["proc_text"](pid, "status") is None
+
+
+def test_only_running_api_holder_checks_admit_the_pacer_child() -> None:
+    functions = {
+        node.name: node
+        for node in ast.parse(control_runtime_deploy.REMOTE_SOURCE).body
+        if isinstance(node, ast.FunctionDef)
+    }
+
+    def calls(name: str, callee: str) -> int:
+        return sum(
+            isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == callee
+            for node in ast.walk(functions[name])
+        )
+
+    def source(name: str) -> str:
+        return ast.get_source_segment(control_runtime_deploy.REMOTE_SOURCE, functions[name]) or ""
+
+    admitting = {name for name in functions if calls(name, "running_api_can_holders")}
+    assert admitting == {"preflight", "apply", "check_release_runtime"}
+    assert calls("apply", "running_api_can_holders") == 1
+    # Once the API is stopped (post-stop, in-place recovery, rollback, failed-apply
+    # recovery) KillMode=control-group has reaped the pacer, so ownership must be empty.
+    assert source("apply").count("if not holders_known or holders: raise RuntimeError") == 2
+    assert "if holders_known and not holders: break" in source("apply")
+    assert "if not holders_known or holders: raise RuntimeError" in source("restore_previous")
+    assert '"CAN_ownership_known_and_empty": holders_known and not holders' in source("recover_failed_apply")
+    assert "can_check = None if not holders_known else not holders" in source("failed_apply_recovery_preconditions")
+
+
+def test_control_runtime_verification_reports_pacer_holder_roles_and_realtime_policy(tmp_path: Path) -> None:
+    remote = _load_control_runtime_remote_helpers(
+        "check_release_runtime", "api_gimbal", "running_api_can_holders", "f5_pacer_child_verified",
+        "control_runtime_dropin", "phase1_archive_write_access_ready", "realtime_priority_limit_ready",
+        "control_group_kill_mode_ready",
+    )
+    remote.update(_control_runtime_remote_constants(
+        "API_UNIT", "PANEL_UNIT", "IMU_UNIT", "TAILNET_IP", "DROPIN_MARKER", "F5_PACER_RTPRIO", "F5_PACER_MODULE",
+    ))
+    archive_root = tmp_path / "experiments"
+    archive_root.mkdir()
+    dropin_path = tmp_path / "90-control-runtime-release.conf"
+    remote.update({"ARCHIVE_ROOT": archive_root, "DROPIN": dropin_path, "os": os, "Path": Path, "PurePosixPath": PurePosixPath})
+    dropin_path.write_bytes(remote["control_runtime_dropin"]("a" * 64, Path("/manifest.json")))
+    unit = {
+        "LoadState": "loaded", "ActiveState": "active", "MainPID": "100", "User": "chenliangyu",
+        "ReadWritePaths": str(archive_root), "LimitRTPRIO": "30", "LimitRTPRIOSoft": "30",
+        "RestrictRealtime": "no", "KillMode": "control-group",
+    }
+    proc = {**_pacer_child_proc("101"), ("100", "limits"): "Max realtime priority     30                   30\n"}
+    holders = {"value": {"100", "101"}}
+    services = {name: {"load": "loaded", "active": "active"} for name in (remote["PANEL_UNIT"], remote["IMU_UNIT"])}
+    remote.update({
+        "api_status": lambda: {"status": "ok", "gimbal": {}},
+        "systemd": lambda _unit: unit,
+        "can_holders": lambda: (holders["value"], True),
+        "proc_text": lambda pid, name: proc.get((pid, name)),
+        "service_snapshot": lambda: services,
+        "run": lambda *_args, **_kwargs: None,
+        "gpio17_is_low": lambda _status: True,
+        "imu_observer_ready": lambda _status: True,
+        "same_service_state": lambda left, right, **_kwargs: left == right,
+        "CURRENT": tmp_path / "current", "RELEASES": tmp_path / "releases",
+    })
+    verify = remote["check_release_runtime"]
+
+    result = verify("a" * 64, "b" * 40, {}, baseline=services)
+    assert result["can_holder_roles"] == {"100": "api_main_pid", "101": "f5_pacer_child"}
+    assert result["checks"]["can_device_has_no_foreign_owner"] is True
+    assert result["checks"]["realtime_priority_limit_is_active"] is True
+    assert result["checks"]["api_kill_mode_is_control_group"] is True
+    assert result["checks"]["phase1_archive_write_access_is_active"] is True
+    assert set(result["checks"]) == release.CONTROL_RUNTIME_RUNTIME_CHECKS
+
+    holders["value"] = {"100", "101", "555"}
+    result = verify("a" * 64, "b" * 40, {}, baseline=services)
+    assert result["can_holder_roles"]["555"] == "foreign"
+    assert result["checks"]["can_device_has_no_foreign_owner"] is False
+
+    holders["value"] = {"100"}
+    proc[("100", "limits")] = "Max realtime priority     0                    0\n"
+    result = verify("a" * 64, "b" * 40, {}, baseline=services)
+    assert result["checks"]["can_device_has_no_foreign_owner"] is True
+    assert result["checks"]["realtime_priority_limit_is_active"] is False
 
 
 def test_embedded_control_runtime_manifest_uses_its_pinned_adapter_version() -> None:
@@ -478,6 +699,8 @@ def test_control_runtime_artifact_closure_covers_api_imports_and_runtime_identit
         "src/gimbalctl/motion_snapshot.py",
         "src/gimbalctl/trajectory_polynomial.py",
         "src/gimbalctl/f5_feedforward.py",
+        "src/gimbalctl/f5_pacer.py",
+        "src/gimbalctl/f5_pacer_stream.py",
         "src/gimbalctl/axis_position_state.py",
         "src/gimbalctl/axis_planner.py",
         "src/gimbalctl/coordinated_planner.py",

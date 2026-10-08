@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from typing import Callable, Iterator, Protocol
 
 from gimbalctl.can_owner_runtime import CanOwnerRuntime
+from gimbalctl.f5_pacer import F5Pacer
 from gimbalctl.gimbal_can import GimbalCanError, SlcanBus
 from gimbalctl.gpio import GpioError
 
@@ -37,6 +38,9 @@ class CanBusSessionPorts:
     motor_power_is_on: Callable[[], bool]
     record_event: EventRecorder
     mark_transport_recovering: Callable[[], None]
+    # Spawns the F5 pacer child for a freshly opened bus; ``None`` (or a
+    # ``None`` result) keeps every write inline in this process.
+    start_tx_pacer: Callable[[SlcanBus], F5Pacer | None] | None = None
 
 
 class CanBusSessionService:
@@ -55,6 +59,10 @@ class CanBusSessionService:
         self._reconcile_retry_after = 0.0
         self._bus: SlcanBus | None = None
         self._owner: CanOwnerRuntime | None = None
+        self._pacer: F5Pacer | None = None
+        # The bus a pacer start was last attempted for: at most one spawn per
+        # opened bus, so a failing spawn cannot cost every control pass.
+        self._pacer_attempted_for: SlcanBus | None = None
 
     def current_owner(self) -> CanOwnerRuntime | None:
         """Return the owner for already-serialized hardware collaborators."""
@@ -65,6 +73,55 @@ class CanBusSessionService:
         """Return the currently open bus for status reporting."""
 
         return self._bus
+
+    def current_pacer(self) -> F5Pacer | None:
+        """Return the F5 pacer that is the sole writer of the current bus."""
+
+        return self._pacer
+
+    def ensure_pacer(self) -> F5Pacer | None:
+        """Make a pacer child the open bus's sole writer, once per bus.
+
+        Callers hold the API's ``io_lock`` (as for ``session()``). Only the
+        motion loop calls this, when a trajectory needs paced frames: opening
+        or reopening the bus never waits for a child to start, so stop, cleanup
+        and power-cut writes on a fresh bus go out at once. A pacer that fails
+        later fails the bus (its relay raises ``OSError``); the reopened bus
+        gets a new one on the next paced stream.
+        """
+
+        bus = self._bus
+        if bus is None or self._pacer is not None or self._pacer_attempted_for is bus:
+            return self._pacer
+        self._pacer_attempted_for = bus
+        start = self._ports.start_tx_pacer
+        if start is None:
+            return None
+        try:
+            pacer = start(bus)
+        except Exception as exc:
+            self._ports.record_event(
+                "f5_pacer_unavailable",
+                source="can_bus_session",
+                reason=type(exc).__name__,
+                details={"error": str(exc), "f5_writes": "inline"},
+            )
+            return None
+        if pacer is None:
+            return None
+        bus.set_tx_route(pacer.relay)
+        self._pacer = pacer
+        return pacer
+
+    def _detach_pacer(self, bus: SlcanBus) -> None:
+        pacer = self._pacer
+        if pacer is None:
+            return
+        self._pacer = None
+        # Later writes (owner shutdown, auto-return cleanup) go direct; the
+        # child drops any frames it still queued and releases its fd copy.
+        bus.set_tx_route(None)
+        pacer.close()
 
     @contextmanager
     def session(self) -> Iterator[SlcanBus]:
@@ -112,6 +169,11 @@ class CanBusSessionService:
         if bus is None:
             return
 
+        # Owner shutdown writes go direct: they must not depend on a child
+        # that may be the reason for this drop. If the owner cleanup fails,
+        # the bus stays open and may be given a new pacer.
+        self._detach_pacer(bus)
+        self._pacer_attempted_for = None
         owner = self._owner
         if owner is not None:
             try:

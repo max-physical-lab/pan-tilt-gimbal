@@ -12,6 +12,7 @@ CONSTRUCTORS = {
     "gimbalctl.can_owner_runtime.CanOwnerRuntime",
     "gimbalctl.gimbal_can.SlcanBus",
     "can_bus_session.CanBusSessionService",
+    "gimbalctl.f5_pacer.F5Pacer",
 }
 CONSTRUCTOR_MODULES = {target.rpartition(".")[0] for target in CONSTRUCTORS}
 
@@ -252,6 +253,10 @@ def test_can_constructors_use_only_reviewed_module_level_imports_and_sites() -> 
         {api_session},
         {api_session: 1},
     )
+    # The pacer child shares the bus fd, so only the session's start port
+    # may spawn one (once per opened bus).
+    api_pacer = ("tools/gimbal_control_api.py", ("ApiState", "_start_f5_pacer"))
+    _assert_construction_sites("F5Pacer", sites["gimbalctl.f5_pacer.F5Pacer"], {api_pacer}, {api_pacer: 1})
 
 
 def test_function_local_can_constructor_import_is_rejected() -> None:
@@ -474,25 +479,26 @@ def test_collaborators_only_reach_private_api_state_members_that_exist() -> None
 # and split a file when a new owner, reason to change or test boundary appears.
 REVIEW_LINE_THRESHOLD = 500
 REVIEWED_LARGE_MODULES = {
-    "tools/gimbal_control_api.py": 5700,
-    "tools/gimbal_release.py":     5103,
+    "tools/gimbal_control_api.py": 5770,
+    "tools/gimbal_release.py":     5108,
     "src/gimbalctl/gimbal_sweep_runtime.py": 1850,
     "tools/gimbal_fan_api_deploy.py": 1800,
     "src/gimbalctl/motion_runtime.py": 1790,
     "src/gimbalctl/fan.py":     1688,
     "tools/gimbal_camera_stream_deploy.py": 1600,
-    "tools/gimbal_control_runtime_deploy.py": 1550,
+    "tools/gimbal_control_runtime_deploy.py": 1568,
     "tools/gimbal_tft_display.py": 1550,
     "tools/gimbal_tft_status_deploy.py": 1500,
     "tools/gimbal_tailnet_panel_deploy.py":     1406,
-    "src/gimbalctl/gimbal_can.py": 1300,
+    "src/gimbalctl/gimbal_can.py": 1320,
     "tools/gimbal_imu_motion_test.py": 1300,
     "tools/gimbal_imu_observer.py": 1300,
     "tools/gimbal_imu_observer_deploy.py": 1300,
     "tools/gimbal_panel.py": 900,
-    "src/gimbalctl/encoder_feedback.py": 854,
+    "src/gimbalctl/encoder_feedback.py": 858,
+    "src/gimbalctl/f5_pacer.py": 850,
     "src/gimbalctl/auto_return_encoder_capture.py": 800,
-    "tools/gimbal_runtime_status.py":      804,
+    "tools/gimbal_runtime_status.py":      806,
     "src/gimbalctl/operator_motion_path.py": 540,
     "src/gimbalctl/phase1_study_archive.py": 650,
     "src/gimbalctl/stationary_encoder_capture.py": 650,

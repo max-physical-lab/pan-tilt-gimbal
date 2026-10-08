@@ -158,6 +158,7 @@ def bare_state() -> ApiState:
     state._can_session = SimpleNamespace(
         current_owner=lambda: None,
         current_bus=lambda: None,
+        current_pacer=lambda: None,
     )
     state.motion_runtime = PlannedMotionRuntime()
     state.io_lock = threading.Lock()
@@ -1237,3 +1238,4 @@ def test_can_transport_health_recovers_after_a_valid_axis_reply() -> None:
     payload = state._can_transport_payload()
     assert payload["state"] == "ready"
     assert payload["failure_streak"] == 0
+    assert payload["f5_pacer"] == {"state": "inline"}

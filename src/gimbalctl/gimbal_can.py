@@ -27,7 +27,7 @@ import termios
 import time
 from dataclasses import dataclass, field, replace
 from enum import Enum
-from typing import Iterable, Protocol
+from typing import Callable, Iterable, Protocol
 
 
 DEFAULT_SERIAL_BAUD = 460800
@@ -540,6 +540,9 @@ class SlcanBus:
         self._exclusive_claimed = False
         self._protocol_access_claimed = False
         self._tx_lock = threading.Lock()
+        # While an F5 pacer child shares this fd it is the only writer; send()
+        # relays (payload, CAN ID, opcode, deadline) through it instead.
+        self._tx_route: Callable[[bytes, int, int | None, float], None] | None = None
         # Owner changes and fd reads must be serialized as one critical
         # section; checking ownership before select()/read() alone is racy.
         self._rx_read_lock = threading.RLock()
@@ -600,10 +603,24 @@ class SlcanBus:
                     self._slcan_command("C")
                 except OSError:
                     pass
+            self._tx_route = None
             os.close(self._fd)
             self._fd = None
             self._exclusive_claimed = False
             self._protocol_access_claimed = False
+
+    def fileno(self) -> int:
+        """The open tty fd, for a child process that inherits it."""
+
+        self._require_open()
+        assert self._fd is not None
+        return self._fd
+
+    def set_tx_route(self, route: Callable[[bytes, int, int | None, float], None] | None) -> None:
+        """Relay every later send() through ``route`` (``None`` restores direct writes)."""
+
+        with self._tx_lock:
+            self._tx_route = route
 
     @property
     def exclusive_claimed(self) -> bool:
@@ -651,6 +668,9 @@ class SlcanBus:
         if not self._tx_lock.acquire(timeout=lock_timeout):
             raise TimeoutError("SLCAN write timed out waiting for the transmit lock")
         try:
+            if self._tx_route is not None:
+                self._tx_route(encode_slcan(frame), frame.arbitration_id, frame.data[0] if frame.data else None, deadline)
+                return
             payload = memoryview(encode_slcan(frame))
             while payload:
                 remaining = max(0.0, deadline - time.monotonic())

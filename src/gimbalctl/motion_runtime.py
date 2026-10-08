@@ -1093,6 +1093,7 @@ class PlannedMotionRuntime:
         positional offset from the 0x31 trajectory coordinate. This path
         records the raw count and offset-invariant velocity only. The separate
         0x31 endpoint and settle reads remain authoritative for arrival.
+        Returns a copy of the recorded trace row, or None for a rejected sample.
         """
 
         self._axis(node_id)
@@ -1163,7 +1164,7 @@ class PlannedMotionRuntime:
                     planned_velocity_degrees_per_second=None,
                 )
             )
-            state.encoder_trace.append({
+            row = state.encoder_trace.append({
                 "sample_kind": "raw_encoder_0x35_telemetry",
                 "status": "ok",
                 "monotonic": received_at,
@@ -1196,7 +1197,9 @@ class PlannedMotionRuntime:
                 ),
             })
             cursor.received_at_monotonic = received_at
-            return self._snapshot_axis(state, observed_at)
+            # The recorded row, not an axis snapshot: this runs for every 0x35
+            # sample inside the control loop.
+            return dict(row)
 
     def record_motion_encoder_readback_error(
         self,

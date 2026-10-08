@@ -81,8 +81,21 @@ F5 的 speed 欄位不是上限而是驅動器內部參考的移動速度。舊�
 
 - 驅動器在「新幀到達時已接近上一個目標」會短暫掉速。以 API 程序實際的 F5 間隔（p90 3.4 ms、最大 8.9 ms）重播 300 rpm 等速串流，前置 10 ms 時 10–40 Hz 頓挫為 2.9 %；前置 20 ms 為 0.27 %，與完全規律幀相同。因此前置下限取 30 ms。規律幀下 10–50 ms 前置的平順度無差別，代價只是驅動器相對規劃曲線提前約半個前置時間。
 - 每幀的 speed 欄位會持續到下一幀才更新。間隔 g 期間若路徑在加速 a，速度就落後 a·g，前置再長也無法消除。整條 T_ref 路徑重播 API 間隔時，前置 30 ms 約 5 %，規律幀約 3 %。
-- 控制迴圈因此改為「先寫後算」：tick 一開始就寫出上一 tick 結尾、依本 tick 排定時間規劃好的 setpoint，之後才處理遙測、輪詢與下一 tick 的規劃。這些步驟每次釋放 GIL 都要排在 HTTP／RX 執行緒之後才能取回；放在寫入前，就會把每幀的寫出時間拖晚。
-- 已規劃的 setpoint 若在寫出前遇到 stop、cancel 或 retarget，會因 generation 改變而被 writer 丟棄。
+- 單一程序內的「先寫後算」（tick 一開始寫出上一 tick 規劃好的 setpoint）無法消除抖動：API 程序的 HTTP／RX／status 執行緒共用一個 GIL，迴圈整個 tick 被跳過，500 Hz 幀間隔仍落在 2／4／6 ms（p90 3.9 ms、最大 9 ms）。這條路徑保留為無定時子程序時的 inline 後備。
+
+### F5 定時子程序（`src/gimbalctl/f5_pacer.py`、`src/gimbalctl/f5_pacer_stream.py`）
+
+F5 的寫出時刻改由獨立子程序負責，與 API 的 GIL 脫鉤：
+
+- 已開啟的 bus 上第一段需要串流的軌跡，由控制迴圈呼叫 `CanBusSessionService.ensure_pacer()`（每個 bus 只嘗試一次），以 `python3 -m gimbalctl.f5_pacer` 啟動子程序（Lyra 約 180 ms）。開啟或重開 bus 本身從不等子程序，所以停止、清理、斷電前的寫入在新 bus 上都立即以 inline 送出。子程序透過 `pass_fds` 繼承已開啟的 SLCAN fd（TIOCEXCL＋flock 禁止重開），以 AF_UNIX socketpair 通訊。子程序要求 `SCHED_FIFO` 30（低於 IRQ 執行緒的 50；unit drop-in 給 `LimitRTPRIO=30`，被拒時降回 SCHED_OTHER 並在 status 註明）。select 睡到 deadline 前 200 µs，spin 到 deadline，同一 deadline 的兩軸幀以一次 `os.write` 寫出。Lyra 實測 FIFO 子程序 2 ms deadline 最大延遲 19 µs（一般程序 1.4 ms）。
+- 控制迴圈每趟把 `F5_PACER_PLAN_AHEAD_SECONDS`（12 ms）內的精確格點全部規劃好：在每個格點以 `step(period, now=deadline)` 推進 runtime，送出帶 deadline 的幀。runtime 的前饋模型與路徑時鐘因此與驅動器實際收到的完全一致；迴圈本身的醒來抖動不再影響線上時序，也不再 spin。迴圈停頓超過 horizon 時，格點重新錨定，跳過的格點計為 missed deadline。新串流從 now＋1 ms 起算，但不早於上一串流最後一幀之後一格，所以不會插隊到舊串流尾端之前。串流被斷電或 fault 截斷、迴圈轉為 idle 時，錨點會清掉，下一段路徑不會把停機期間算成「漏掉的格點」去追。4 ms 內到期的幀規劃完就立即送出，不等整個 horizon 規劃完；這在 Pi 上避免起始幀晚到。paced 迴圈至少每 3 ms（horizon／4）補一次佇列，不受更新率影響（100 Hz 時 10 ms 的週期不夠）。
+- 已排入的幀是軌跡的過去式，stop、cancel、retarget 和新路徑都不丟棄它們，變更從下一個規劃格點生效，命令軌跡保持連續。代價是 stop／retarget 相對 inline 多最多一個 horizon（12 ms）的延遲。只有 fence 會丟棄已排入的幀：軸 fault／離開串流狀態、GPIO17 斷電、迴圈例外，以及任何非唯讀的 relay 寫入。
+- 子程序是 bus 唯一的寫入者。`SlcanBus.send` 把其他所有幀（0x35 輪詢、0x32、hold、F6 停止、0x01 設定…）relay 給子程序，並同步等待回覆。opcode 不是 0x00、0x01、0x30–0x3F 的 relay 寫入，會先 fence 該節點的佇列；CAN ID 0 則 fence 全部。所以停止、停用或歸零之後，不會再出現較舊的串流目標，線上順序是單一全序。
+- 子程序的 TX receipt（deadline、實際寫出起訖 ns）依寫出順序轉成 runtime 的 write attempt，`timing_source="can_tx_receipt"`，attempt 起點取 deadline。被 fence 的幀不產生 attempt。處理 receipt 時若 generation 已改變，該筆記為 `stale_generation_at_completion`；這是合法狀態，因為寫入發生在變更之前。
+- 排空屏障：某軸還有幀在佇列中時，不做 endpoint 讀回、keepalive hold，也不判為 idle。runtime 會比線上提早最多一個 horizon 進入 settling，此時驅動器還在接收路徑最後幾幀。
+- 子程序寫入失敗後會進入 failed 狀態，佇列中所有幀回報 ERROR，之後所有請求都被拒。父程序將此視為 CAN 寫入失敗（`F5PacerError` 是 `OSError` 子類），沿用既有路徑：fail 串流中的軸、逐軸送 F6 0（若 bus 已被 drop，F6 在重開的 bus 上直接寫出，不等新的子程序）。子程序死亡，或任何已排入的幀超過 1 s（`F5_PACER_REPLY_GRACE_SECONDS`）仍沒有 receipt，也走同一條失敗路徑，不會讓排空屏障無限期卡住 settling。請求的回覆寬限同為 1 s：Lyra 上觀察到 API 程序有 50–60 ms 的 GC／GIL 停頓，太短的寬限會把健康的子程序誤殺；逾時的 relay 寫入由子程序自己拒寫，所以晚到的回覆仍然正確。
+- bus 被其他執行緒 drop 時，舊子程序佇列中的幀隨之消失，事件記為 `f5_pacer_frames_orphaned`。路徑在新 bus 上從下一個格點繼續，等同 inline 在重開期間漏掉的 tick。若 `drop()` 因 auto-return 清理失敗而保留 bus 與 owner，下一段串流會替這個 bus 再啟動一個子程序。
+- 子程序忽略 SIGTERM／SIGINT／SIGHUP，因為 systemd 停止服務時會對整個 cgroup 送訊號，而 API 的有序收尾仍要靠它串流停止曲線。它在 SHUTDOWN 或控制 socket EOF（父程序消失）時結束；`drop()` 會先關子程序，再關 owner 和 bus。環境變數 `GIMBAL_F5_PACER=0` 可停用子程序；啟動失敗會記錄 `f5_pacer_unavailable` 事件，並改回 inline 後備。執行狀態見 `/api/status` 的 `can_transport.f5_pacer`：排程類別、計數、emission lateness p50／p99／max。
 
 這是有依據的首選，不是未實測就保證的結論：SERVO42D 手冊寫有 F5 移動中可更新目標，但 Pan-Tilt Gimbal 實際有 CANable、SLCAN、Pi 排程和機構負載，必須驗證新目標是否造成內部減速重啟、跟隨誤差或共振。第一個硬體階段要用相同低速短行程比較 F5 連續更新與 F6 速度回授；若 F5 在同等條件下較差，保留同一 Intent API 和軌跡器，只替換 adapter。
 

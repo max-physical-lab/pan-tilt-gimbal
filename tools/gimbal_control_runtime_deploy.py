@@ -25,7 +25,7 @@ from typing import Any
 
 
 TARGET = "chenliangyu@100.99.30.38"
-ADAPTER_VERSION = "4"
+ADAPTER_VERSION = "5"
 ARTIFACT_PATHS = (
     "src/gimbalctl/__init__.py",
     "src/gimbalctl/axis_calibration.py",
@@ -60,6 +60,8 @@ ARTIFACT_PATHS = (
     "src/gimbalctl/pointing_geometry.py",
     "src/gimbalctl/trajectory_polynomial.py",
     "src/gimbalctl/f5_feedforward.py",
+    "src/gimbalctl/f5_pacer.py",
+    "src/gimbalctl/f5_pacer_stream.py",
     "src/gimbalctl/motion_speed_ladder_archive.py",
     "src/gimbalctl/motion_duration_study_archive.py",
     "src/gimbalctl/mutation_idempotency.py",
@@ -140,7 +142,7 @@ from urllib.request import Request, urlopen
 
 TARGET_HOST = "Lyra"
 TAILNET_IP = "100.99.30.38"
-ADAPTER_VERSION = "4"
+ADAPTER_VERSION = "5"
 API_URL = "http://100.99.30.38:8765/api/status"
 ROOT = Path("/home/chenliangyu/pan-tilt-gimbal")
 RELEASES = ROOT / "releases"
@@ -166,6 +168,9 @@ RETIRED_ARTIFACTS = __CONTROL_RUNTIME_RETIRED_ARTIFACTS__
 RECOVERY_OMITTED_ARTIFACT = "src/gimbalctl/phase1_study_tref_search.py"
 RECOVERY_ARTIFACTS = tuple(path for path in ARTIFACTS if path != RECOVERY_OMITTED_ARTIFACT)
 DROPIN_MARKER = b"# Managed by the manifest-bound gimbal control-runtime release adapter.\n"
+# The API's F5 pacer child requests SCHED_FIFO at this priority; the drop-in grants exactly it.
+F5_PACER_RTPRIO = 30
+F5_PACER_MODULE = "gimbalctl.f5_pacer"
 FIREWALL_ARGS = ["-i", "tailscale0", "-p", "tcp", "-d", TAILNET_IP, "--dport", "8765", "-j", "DROP"]
 PREFLIGHT_CHECKS = (
     "host_is_lyra", "legacy_monolith_is_active", "control_api_healthy",
@@ -182,7 +187,8 @@ RUNTIME_CHECKS = (
     "loaded_artifact_hashes_match", "api_status_ready", "tilt_ratio_is_four_to_one",
     "planned_position_mode_is_100hz", "motor_power_gpio17_unchanged", "gpio17_pin_readback_low",
     "panel_service_restored", "imu_observer_unchanged", "imu_observer_ready", "other_services_unchanged",
-    "phase1_archive_write_access_is_active", "can_device_has_no_foreign_owner",
+    "phase1_archive_write_access_is_active", "realtime_priority_limit_is_active",
+    "api_kill_mode_is_control_group", "can_device_has_no_foreign_owner",
     "systemd_state_is_readable", "tailnet_api_listener_is_expected",
 )
 
@@ -201,10 +207,10 @@ def sudo(*args, input_bytes=None, timeout=20, required=True):
     return run(["sudo", "-n", *args], input_bytes=input_bytes, timeout=timeout, required=required)
 
 def systemd(unit):
-    props = ("LoadState", "ActiveState", "SubState", "MainPID", "UnitFileState", "ExecStart", "DropInPaths", "Environment", "User", "Group", "ReadWritePaths")
+    props = ("LoadState", "ActiveState", "SubState", "MainPID", "UnitFileState", "ExecStart", "DropInPaths", "Environment", "User", "Group", "ReadWritePaths", "LimitRTPRIO", "LimitRTPRIOSoft", "RestrictRealtime", "KillMode")
     result = run(["systemctl", "show", unit, *(part for name in props for part in ("-p", name))], required=False)
     if result is None or result.returncode:
-        return {"LoadState": "query-error", "ActiveState": "unknown", "SubState": "unknown", "MainPID": "0", "UnitFileState": "unknown", "ExecStart": "", "DropInPaths": "", "Environment": "", "User": "", "Group": "", "ReadWritePaths": ""}
+        return {"LoadState": "query-error", "ActiveState": "unknown", "SubState": "unknown", "MainPID": "0", "UnitFileState": "unknown", "ExecStart": "", "DropInPaths": "", "Environment": "", "User": "", "Group": "", "ReadWritePaths": "", "LimitRTPRIO": "", "LimitRTPRIOSoft": "", "RestrictRealtime": "", "KillMode": ""}
     values = {}
     for line in result.stdout.decode("utf-8", "replace").splitlines():
         key, sep, value = line.partition("=")
@@ -216,6 +222,9 @@ def control_runtime_dropin(release_id, manifest_path):
         DROPIN_MARKER
         + b"[Service]\n"
         + b"ReadWritePaths=" + str(ARCHIVE_ROOT).encode() + b"\n"
+        + b"LimitRTPRIO=" + str(F5_PACER_RTPRIO).encode() + b"\n"
+        + b"RestrictRealtime=no\n"
+        + b"KillMode=control-group\n"
         + b"Environment=GIMBAL_RELEASE_ID=" + release_id.encode() + b"\n"
         + b"Environment=GIMBAL_RELEASE_ARTIFACTS_FILE=" + str(manifest_path).encode() + b"\n"
     )
@@ -231,6 +240,55 @@ def phase1_archive_write_access_ready(unit, dropin_bytes):
         and dropin_bytes.startswith(DROPIN_MARKER)
         and (b"ReadWritePaths=" + str(ARCHIVE_ROOT).encode() + b"\n") in dropin_bytes
     )
+
+def realtime_priority_limit_ready(unit, dropin_bytes, limits_text):
+    expected = str(F5_PACER_RTPRIO)
+    limit = re.search(r"(?m)^Max realtime priority[ \t]+(\S+)[ \t]+(\S+)", limits_text or "")
+    return (
+        unit.get("LimitRTPRIO") == expected
+        and unit.get("LimitRTPRIOSoft") == expected
+        and unit.get("RestrictRealtime") == "no"
+        and limit is not None and limit.groups() == (expected, expected)
+        and dropin_bytes is not None and dropin_bytes.startswith(DROPIN_MARKER)
+        and (b"\nLimitRTPRIO=" + expected.encode() + b"\n") in dropin_bytes
+        and b"\nRestrictRealtime=no\n" in dropin_bytes
+    )
+
+def control_group_kill_mode_ready(unit, dropin_bytes):
+    return (
+        unit.get("KillMode") == "control-group"
+        and dropin_bytes is not None and dropin_bytes.startswith(DROPIN_MARKER)
+        and b"\nKillMode=control-group\n" in dropin_bytes
+    )
+
+def proc_text(pid, name):
+    if not (isinstance(pid, str) and pid.isdigit() and int(pid) > 0): return None
+    try: return Path(f"/proc/{pid}/{name}").read_bytes().decode("utf-8", "replace")
+    except OSError: return None
+
+def f5_pacer_child_verified(pid, main_pid):
+    # A vanished or unreadable /proc entry is never an allowed pacer.
+    status, cgroup, cmdline = (proc_text(pid, name) for name in ("status", "cgroup", "cmdline"))
+    if status is None or cgroup is None or cmdline is None: return False
+    parent = re.search(r"(?m)^PPid:[ \t]*([0-9]+)[ \t]*$", status)
+    argv = cmdline.split("\0")
+    return (
+        parent is not None and parent.group(1) == main_pid
+        and any(line.count(":") >= 2 and PurePosixPath(line.split(":", 2)[2]).name == API_UNIT for line in cgroup.splitlines())
+        and any(argv[index] == "-m" and argv[index + 1] == F5_PACER_MODULE for index in range(len(argv) - 1))
+    )
+
+def running_api_can_holders(holders, main_pid):
+    """A running API holds the CANable itself and through at most one verified F5 pacer child."""
+    main_known = isinstance(main_pid, str) and main_pid.isdigit() and int(main_pid) > 0
+    roles = {
+        holder: "api_main_pid" if main_known and holder == main_pid
+        else "f5_pacer_child" if main_known and f5_pacer_child_verified(holder, main_pid)
+        else "foreign"
+        for holder in sorted(holders)
+    }
+    allowed = "foreign" not in roles.values() and list(roles.values()).count("f5_pacer_child") <= 1
+    return allowed, roles
 
 def normalized_exec_start(value):
     if not isinstance(value, str): return value
@@ -811,7 +869,8 @@ def preflight(rid, commit, hashes):
     checks.update(api_safety_checks(status))
     checks["motion_speed_ladder_idle"] = legacy_speed_ladder_terminal_check(status)
     holders, holders_known = can_holders()
-    checks["can_device_has_no_foreign_owner"] = holders_known and not (holders - {pid})
+    holders_allowed, holder_roles = running_api_can_holders(holders, pid)
+    checks["can_device_has_no_foreign_owner"] = holders_known and holders_allowed
     evidence = {
         "hostname": socket.gethostname(),
         "api_unit": api,
@@ -819,6 +878,7 @@ def preflight(rid, commit, hashes):
         "control_unit": control,
         "can_device": CAN_DEVICE,
         "can_holders": sorted(holders),
+        "can_holder_roles": holder_roles,
         "current_release": str(CURRENT.resolve()) if CURRENT.exists() else None,
         "gpio17": g.get("motor_power"),
         "experiment": g.get("experiment"),
@@ -863,6 +923,8 @@ def check_release_runtime(rid, commit, hashes, *, baseline=None):
     expected_artifacts = {str(CURRENT.resolve() / path): digest for path, digest in hashes.items()}
     reported_artifacts = identity.get("artifacts") if isinstance(identity.get("artifacts"), dict) else {}
     holders, holders_known = can_holders()
+    holders_allowed, holder_roles = running_api_can_holders(holders, pid)
+    dropin_bytes = DROPIN.read_bytes() if DROPIN.is_file() and not DROPIN.is_symlink() else None
     age = g.get("status_age_seconds")
     fresh = isinstance(age, (int, float)) and not isinstance(age, bool) and 0 <= age < 3.0
     experiment = g.get("experiment") if isinstance(g.get("experiment"), dict) else {}
@@ -876,15 +938,14 @@ def check_release_runtime(rid, commit, hashes, *, baseline=None):
         "process_release_matches": unit.get("ActiveState") == "active" and Path(f"/proc/{pid}/cwd").resolve() == (RELEASES / f"control-runtime-{rid[:12]}").resolve(),
         "loaded_artifact_hashes_match": identity.get("release_id") == rid and identity.get("process_id") == (int(pid) if pid.isdigit() else None) and reported_artifacts == expected_artifacts,
         "api_status_ready": status.get("status") == "ok" and fresh and experiment.get("state") in {"idle", "complete", "completed", "cancelled", "failed"} and power.get("enabled") is False,
-        "phase1_archive_write_access_is_active": phase1_archive_write_access_ready(
-            unit,
-            DROPIN.read_bytes() if DROPIN.is_file() and not DROPIN.is_symlink() else None,
-        ),
+        "phase1_archive_write_access_is_active": phase1_archive_write_access_ready(unit, dropin_bytes),
+        "realtime_priority_limit_is_active": realtime_priority_limit_ready(unit, dropin_bytes, proc_text(pid, "limits")),
+        "api_kill_mode_is_control_group": control_group_kill_mode_ready(unit, dropin_bytes),
         "tilt_ratio_is_four_to_one": tilt.get("platform_scale_configured") is True and tilt.get("gear_reduction_ratio_motor_rev_per_platform_rev") == 4.0,
         "planned_position_mode_is_100hz": motion.get("requested_update_rate_hz") == 100 and set(axes) == {"1", "2"} and axes.get("2", {}).get("gear_reduction_ratio_motor_rev_per_platform_rev") == 4.0,
         "motor_power_gpio17_unchanged": power.get("physical_level") == 0 and power.get("enabled") is False,
         "gpio17_pin_readback_low": gpio17_is_low(status),
-        "can_device_has_no_foreign_owner": holders_known and not (holders - {pid}),
+        "can_device_has_no_foreign_owner": holders_known and holders_allowed,
         "systemd_state_is_readable": all(state.get("load") in {"loaded", "not-found"} for state in services.values()),
         "tailnet_api_listener_is_expected": f"{TAILNET_IP}:8765" in listeners and f"pid={pid}," in listeners,
     }
@@ -918,7 +979,7 @@ def check_release_runtime(rid, commit, hashes, *, baseline=None):
         )
         ignored = {API_UNIT, PANEL_UNIT, IMU_UNIT}
         checks["other_services_unchanged"] = all(now[key] == value for key, value in baseline.items() if key not in ignored)
-    return {"status": "success" if all(checks.values()) else "failed", "passed": all(checks.values()), "release_id": rid, "source_commit": commit, "checks": checks, "process": identity, "services": now, "api_status": g, "rollback_supported": True}
+    return {"status": "success" if all(checks.values()) else "failed", "passed": all(checks.values()), "release_id": rid, "source_commit": commit, "checks": checks, "process": identity, "services": now, "api_status": g, "can_holder_roles": holder_roles, "rollback_supported": True}
 
 def seal(value, key):
     record = dict(value)
@@ -1168,6 +1229,7 @@ def apply(rid, commit, hashes, data):
         fresh_unit = systemd(API_UNIT)
         holders, holders_known = can_holders()
         before_pid = initial["evidence"]["api_unit"].get("MainPID")
+        holders_allowed, holder_roles = running_api_can_holders(holders, before_pid)
         if (
             CURRENT.resolve(strict=True) != original_link
             or fresh_unit.get("ActiveState") != "active"
@@ -1175,10 +1237,10 @@ def apply(rid, commit, hashes, data):
             or not all(fresh_checks.values())
             or not idle_capture()
             or not holders_known
-            or holders - {before_pid}
+            or not holders_allowed
             or not gpio17_is_low(fresh)
         ):
-            raise RuntimeError("live release, API, GPIO17, capture, or CAN-owner state changed after ingress gate")
+            raise RuntimeError("live release, API, GPIO17, capture, or CAN-owner state changed after ingress gate: " + json.dumps(holder_roles, sort_keys=True))
         sudo("systemctl", "stop", API_UNIT, timeout=100)
         api_stopped = True
         if not wait_unit(API_UNIT, False, 10): raise RuntimeError("legacy CAN owner did not stop")
@@ -1228,7 +1290,7 @@ def apply(rid, commit, hashes, data):
         gate_tailnet(False); gated = False
         checks = check_release_runtime(rid, commit, hashes, baseline=before_services)
         if not checks["passed"]: raise RuntimeError("post-gate runtime verification failed: " + json.dumps(checks["checks"], sort_keys=True))
-        return {"status":"success", "release_id":rid, "source_commit":commit, "checks":checks["checks"], "process":checks["process"], "services_before":before_services, "services_after":checks["services"], "backup_directory":str(backup_path), "rollback_supported":True, "gpio17_or_can_commands_sent":False, "api_pid":new_api.get("MainPID"), "panel_restored":True}
+        return {"status":"success", "release_id":rid, "source_commit":commit, "checks":checks["checks"], "process":checks["process"], "can_holder_roles":checks["can_holder_roles"], "services_before":before_services, "services_after":checks["services"], "backup_directory":str(backup_path), "rollback_supported":True, "gpio17_or_can_commands_sent":False, "api_pid":new_api.get("MainPID"), "panel_restored":True}
     except Exception as exc:
         recovery = {"api_restored":False, "panel_restored":False, "imu_observer_restored":False, "firewall_gate_removed":False}
         try:

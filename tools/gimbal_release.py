@@ -67,7 +67,7 @@ APPROVED_CAMERA_STREAM_ENGINE_SHA256 = "946dce7690303ee33bfc78eaed7bd7e051dcea27
 CONTROL_RUNTIME_DEPLOYER = "deploy/deploy-gimbal-control-runtime-release.sh"
 APPROVED_CONTROL_RUNTIME_DEPLOYER_SHA256 = "54f0ef9e665c717163405b1039d454c9af60901badb80cb45a4ab10f93c52e10"
 CONTROL_RUNTIME_ENGINE = "tools/gimbal_control_runtime_deploy.py"
-APPROVED_CONTROL_RUNTIME_ENGINE_SHA256 = "369f5f60073bb9ef169048a202ac8a2566f0471f1e54e80b41e30adc1a82e784"
+APPROVED_CONTROL_RUNTIME_ENGINE_SHA256 = "ca92695c62c6b813e6efbc096c85e9361d15ce1c8d11eb94e6a6df1872bbdcb7"
 FAILED_APPLY_OMITTED_CONTROL_ARTIFACT = "src/gimbalctl/phase1_study_tref_search.py"
 FAILED_APPLY_MANIFEST_SHA256 = "9bfdbbc51913968a3804b7fbf1c168144994c00229edfae5d979c523704f1d48"
 FAILED_APPLY_SOURCE_COMMIT = "6d29e955f03cc0c1d0e43d880aff0b43c9d90433"
@@ -105,6 +105,8 @@ CONTROL_RUNTIME_ARTIFACTS = (
     "src/gimbalctl/pointing_geometry.py",
     "src/gimbalctl/trajectory_polynomial.py",
     "src/gimbalctl/f5_feedforward.py",
+    "src/gimbalctl/f5_pacer.py",
+    "src/gimbalctl/f5_pacer_stream.py",
     "src/gimbalctl/motion_speed_ladder_archive.py",
     "src/gimbalctl/motion_duration_study_archive.py",
     "src/gimbalctl/mutation_idempotency.py",
@@ -207,6 +209,8 @@ CONTROL_RUNTIME_RUNTIME_CHECKS = frozenset(
         "tilt_ratio_is_four_to_one",
         "planned_position_mode_is_100hz",
         "phase1_archive_write_access_is_active",
+        "realtime_priority_limit_is_active",
+        "api_kill_mode_is_control_group",
         "motor_power_gpio17_unchanged",
         "gpio17_pin_readback_low",
         "panel_service_restored",
@@ -3699,6 +3703,7 @@ def verify_release(root: Path, manifest: dict[str, Any], *, preflight: bool = Fa
                 "running_release_identity": remote.get("process", {}),
                 "api_status": remote.get("api_status", {}),
                 "services": remote.get("services", {}),
+                "can_holder_roles": remote.get("can_holder_roles", {}),
                 "rollback_supported": remote.get("rollback_supported") is True,
             }
         elif component["id"] == "fan-control":
