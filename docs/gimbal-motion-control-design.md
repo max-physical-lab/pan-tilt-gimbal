@@ -156,3 +156,8 @@ IMU 本身不會讓雲台變順。目前 LSM6DS3 固定在 Pan 平台，會跟�
 - 每個候選組別都在 session 內保存位置命令、Encoder、驅動器速度讀回、UTC／monotonic 時間戳、組別摘要及 SHA-256。失敗和取消時也保留已取得的資料。
 - 每組結束先確認零速，再停用兩軸 CAN 以降低閒置保持發熱；若停止或卸力讀回失敗，保留 owner 並停止後續研究。
 - 新研究程式已合併，目前尚未部署；實機研究 session 尚未開始。
+
+### 實機操作備註（F5 定時子程序）
+
+- 驅動器在 `enable` 後會短暫自行回位；立刻擷取 position reference 會抓到移動中的座標，軸停在 `settling` 並反覆出現 `no CAN response 0x31/0x32`。`enable` 後等約 5 s 再擷取。
+- 同一個 commit 的 release 目錄已存在時（例如 rollback 後想重新部署），`verify --preflight` 的 `release_destination_is_unused` 會失敗；需要新的 commit 才能重新部署。
