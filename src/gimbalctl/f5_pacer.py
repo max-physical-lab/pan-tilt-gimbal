@@ -56,11 +56,11 @@ from pathlib import Path
 # drop-in grants exactly this value as LimitRTPRIO.
 F5_PACER_SCHED_PRIORITY = 30
 # How far ahead the API plans stream frames. It is the longest API stall the
-# stream absorbs without a missed slot (observed stalls: 2-9 ms) and the extra
+# stream absorbs without a missed slot (observed stalls on Lyra: 2-15 ms; a 12 ms horizon left holes) and the extra
 # latency of a stop or retarget relative to inline writes. Keep it below the
 # feedforward lead (30 ms) so the last queued frames always already aim at the
 # path end.
-F5_PACER_PLAN_AHEAD_SECONDS = 0.012
+F5_PACER_PLAN_AHEAD_SECONDS = 0.020
 # The first frame of a stream is due this long after it is planned.
 F5_PACER_FIRST_FRAME_MARGIN_SECONDS = 0.001
 # The child stops sleeping this long before a deadline and spins to it.

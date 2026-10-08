@@ -90,7 +90,7 @@ def test_plan_fills_the_horizon_on_an_exact_grid_stepping_at_each_deadline() -> 
     deadlines = sorted({frame.deadline_ns for frame in pacer.scheduled})
     assert deadlines[0] == clock.now_ns + MS
     assert all(b - a == PERIOD_NS for a, b in zip(deadlines, deadlines[1:]))
-    assert deadlines[-1] <= clock.now_ns + 12 * MS < deadlines[-1] + PERIOD_NS
+    assert deadlines[-1] <= clock.now_ns + 20 * MS < deadlines[-1] + PERIOD_NS
     assert [now for _dt, now in stepped] == [deadline / 1e9 for deadline in deadlines]
     assert all(dt == pytest.approx(PERIOD) for dt, _now in stepped)
     # Both axes per slot, payloads are the exact F5 frames of the planned setpoints.
