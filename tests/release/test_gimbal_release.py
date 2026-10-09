@@ -3541,3 +3541,23 @@ def test_control_runtime_staging_creates_new_package_directories_but_never_follo
     with pytest.raises(RuntimeError, match="not a real directory"):
         write(root, "src/gimbalctl/motion/runtime.py", b"escapes")
     assert not (outside / "runtime.py").exists()
+
+
+def test_control_api_starts_from_a_tree_holding_only_its_release_artifacts(tmp_path: Path) -> None:
+    """The deployed tree is exactly the artifact list, so anything missing from it fails on Lyra."""
+    import shutil
+    import sys
+
+    root = Path(__file__).parents[2]
+    for artifact in release.CONTROL_RUNTIME_ARTIFACTS:
+        destination = tmp_path / artifact
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(root / artifact, destination)
+
+    result = subprocess.run(
+        [sys.executable, "-E", "-s", "tools/gimbal_control_api.py", "--help"],
+        cwd=tmp_path, capture_output=True, text=True, check=False,
+    )
+
+    assert result.returncode == 0, result.stderr[-1500:]
+    assert result.stdout.startswith("usage: gimbal_control_api.py")
