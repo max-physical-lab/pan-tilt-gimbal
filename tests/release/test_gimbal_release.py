@@ -394,7 +394,7 @@ def test_control_runtime_dropin_grants_pacer_realtime_limit_and_control_group_ki
 
 def _pacer_holder_helpers(proc: dict[tuple[str, str], str]) -> dict:
     remote = _load_control_runtime_remote_helpers("running_api_can_holders", "f5_pacer_child_verified")
-    remote.update(_control_runtime_remote_constants("API_UNIT", "F5_PACER_MODULE"))
+    remote.update(_control_runtime_remote_constants("API_UNIT", "F5_PACER_MODULE", "LEGACY_F5_PACER_MODULE"))
     remote.update({"PurePosixPath": PurePosixPath, "proc_text": lambda pid, name: proc.get((pid, name))})
     return remote
 
@@ -421,6 +421,12 @@ def test_running_api_can_holders_accept_main_pid_and_one_verified_pacer_child() 
     # A stopped or unknown API cannot vouch for any holder.
     assert holders({"101"}, "0") == (False, {"101": "foreign"})
     assert holders({"0"}, "0") == (False, {"0": "foreign"})
+
+
+def test_running_api_can_holders_recognise_the_pacer_of_a_pre_restructuring_release() -> None:
+    legacy = _pacer_child_proc("101", argv=("/usr/bin/python3", "-m", "gimbalctl.f5_pacer", "--priority", "30"))
+    holders = _pacer_holder_helpers(legacy)["running_api_can_holders"]
+    assert holders({"100", "101"}, "100") == (True, {"100": "api_main_pid", "101": "f5_pacer_child"})
 
 
 @pytest.mark.parametrize(
@@ -489,6 +495,7 @@ def test_control_runtime_verification_reports_pacer_holder_roles_and_realtime_po
     )
     remote.update(_control_runtime_remote_constants(
         "API_UNIT", "PANEL_UNIT", "IMU_UNIT", "TAILNET_IP", "DROPIN_MARKER", "F5_PACER_RTPRIO", "F5_PACER_MODULE",
+        "LEGACY_F5_PACER_MODULE",
     ))
     archive_root = tmp_path / "experiments"
     archive_root.mkdir()
@@ -3513,3 +3520,24 @@ def test_byte_identical_move_of_a_component_file_does_not_leave_the_runtime_clos
     edited = plan(b"[Service]\nExecStart=/observer --changed\n")
     assert edited["apply_supported"] is False
     assert any("outside its reviewed runtime closure" in reason for reason in edited["refusal_reasons"])
+
+
+def test_control_runtime_staging_creates_new_package_directories_but_never_follows_links(tmp_path: Path) -> None:
+    namespace = _load_control_runtime_remote_helpers("write_staged_artifact")
+    namespace.update(
+        {"os": os, "stat": stat, "tempfile": __import__("tempfile"), "Path": Path, "PurePosixPath": PurePosixPath}
+    )
+    write = namespace["write_staged_artifact"]
+    root = tmp_path / "release"
+    (root / "src" / "gimbalctl").mkdir(parents=True)
+
+    write(root, "src/gimbalctl/can/bus.py", b"new package directory")
+
+    assert (root / "src" / "gimbalctl" / "can" / "bus.py").read_bytes() == b"new package directory"
+    assert stat.S_IMODE((root / "src" / "gimbalctl" / "can").stat().st_mode) == 0o755
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (root / "src" / "gimbalctl" / "motion").symlink_to(outside)
+    with pytest.raises(RuntimeError, match="not a real directory"):
+        write(root, "src/gimbalctl/motion/runtime.py", b"escapes")
+    assert not (outside / "runtime.py").exists()

@@ -186,6 +186,9 @@ DROPIN_MARKER = b"# Managed by the manifest-bound gimbal control-runtime release
 # The API's F5 pacer child requests SCHED_FIFO at this priority; the drop-in grants exactly it.
 F5_PACER_RTPRIO = 30
 F5_PACER_MODULE = "gimbalctl.can.f5_pacer"
+# Releases published before the package restructuring spawn the pacer under its flat module name;
+# upgrade and rollback verification must still recognise that child.
+LEGACY_F5_PACER_MODULE = "gimbalctl.f5_pacer"
 FIREWALL_ARGS = ["-i", "tailscale0", "-p", "tcp", "-d", TAILNET_IP, "--dport", "8765", "-j", "DROP"]
 PREFLIGHT_CHECKS = (
     "host_is_lyra", "legacy_monolith_is_active", "control_api_healthy",
@@ -290,7 +293,7 @@ def f5_pacer_child_verified(pid, main_pid):
     return (
         parent is not None and parent.group(1) == main_pid
         and any(line.count(":") >= 2 and PurePosixPath(line.split(":", 2)[2]).name == API_UNIT for line in cgroup.splitlines())
-        and any(argv[index] == "-m" and argv[index + 1] == F5_PACER_MODULE for index in range(len(argv) - 1))
+        and any(argv[index] == "-m" and argv[index + 1] in (F5_PACER_MODULE, LEGACY_F5_PACER_MODULE) for index in range(len(argv) - 1))
     )
 
 def running_api_can_holders(holders, main_pid):
@@ -1073,7 +1076,13 @@ def write_staged_artifact(root, relative_path, content):
     parent = root
     for part in relative.parts[:-1]:
         parent = parent / part
-        info = parent.lstat()
+        try:
+            info = parent.lstat()
+        except FileNotFoundError:
+            # A restructured release adds package directories the copied release does not have yet.
+            parent.mkdir()
+            parent.chmod(0o755)
+            info = parent.lstat()
         if not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode):
             raise RuntimeError("staged artifact parent is not a real directory: " + relative_path)
     destination = parent / relative.parts[-1]
