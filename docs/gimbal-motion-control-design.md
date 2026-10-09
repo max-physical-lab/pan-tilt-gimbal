@@ -132,7 +132,7 @@ IMU 本身不會讓雲台變順。目前 LSM6DS3 固定在 Pan 平台，會跟�
 
 ## 本輪已知缺陷與範圍
 
-- 已新增 `src/gimbalctl/motion.py` 作為**離線、純數學的軌跡核心**：共用 `MotionIntent`（angle / cruise / track / stop）、每軸遞增序號 latest-wins mailbox、角度更新用七次多項式接續位置／速度／加速度／jerk，巡航用五次速度曲線；新軌跡要通過速度、加速度、jerk、軟限位的數值檢查才會建立。`tests/test_motion.py` 覆蓋軌跡限制、重定目標連續性、過期輸入減速與限位。
+- 已新增 `src/gimbalctl/motion_types.py`、`axis_planner.py`、`coordinated_planner.py` 作為**離線、純數學的軌跡核心**：共用 `MotionIntent`（angle / cruise / track / stop）、每軸遞增序號 latest-wins mailbox、角度更新用七次多項式接續位置／速度／加速度／jerk，巡航用五次速度曲線；新軌跡要通過速度、加速度、jerk、軟限位的數值檢查才會建立。`tests/test_motion.py` 覆蓋軌跡限制、重定目標連續性、過期輸入減速與限位。
 - **第一版已接到 API、CAN 擁有者與網頁的獨立位置模式。** Pi 控制 worker 目前以 100 Hz 排程逐筆輸出 F5，速度／加速度／jerk 受伺服端設定限制；行程末端用 Encoder 與速度回讀確認，而不是把軌跡參考值當成實際到位。200 Hz pilot 的 F5 寫入約 180–189 Hz、出現 16–18 次 deadline miss，並在 0x31 到位回讀逾時。100 Hz 實機兩次測試的 F5 軌跡約 92–100 Hz，已完成 pilot 與各 2–3 組隨機往返，端點誤差不超過 0.11°；兩次也都在長 Tilt 轉動後遇到一次 Pan `0x001` Encoder 無回覆。這證明路徑和定位可運作，但 CAN 回讀耐受度仍不足，不能宣稱完整測試、震動或噪音驗收通過。現在只在位置模式的到位回讀對單次 `0x31` timeout 重試一次，並記錄成功重試；再次無回覆仍進入 fault。
 - 舊滑桿採 55 ms 尾端 debounce，使用者持續拖動時會不斷重設計時器，因此可能要停手才真的送速度命令。本輪改為最新值優先、最多 20 Hz 的節流，零速停止不等一般節流；這只修正輸入傳輸，不等於本文件的本地軌跡器已完成。
 - 目前 API 每個速度請求同步送 `0xF6` 並讀 `0x32`；已量過的一次低速命令 CAN 寫入約 0.2 ms、回讀約 13.8 ms、總計約 14.1 ms。回讀證明不是馬達控制頻率，應與控制寫入分離排程。

@@ -167,7 +167,6 @@ CONTROL_RUNTIME_ARTIFACT_PATHS = (
     ROOT / "src" / "gimbalctl" / "gimbal_sweep.py",
     ROOT / "src" / "gimbalctl" / "gimbal_sweep_runtime.py",
     ROOT / "src" / "gimbalctl" / "gpio.py",
-    ROOT / "src" / "gimbalctl" / "motion.py",
     ROOT / "src" / "gimbalctl" / "axis_planner.py",
     ROOT / "src" / "gimbalctl" / "coordinated_planner.py",
     ROOT / "src" / "gimbalctl" / "coordinated_path_planning.py",

@@ -4,7 +4,7 @@ import pytest
 
 from gimbalctl.coordinated_retarget import CoordinatedRetargetPlanner
 from gimbalctl.coordinated_retarget import _unit_interval_roots
-from gimbalctl.motion import AxisLimits
+from gimbalctl.motion_types import AxisLimits
 
 
 def axis_limits() -> AxisLimits:

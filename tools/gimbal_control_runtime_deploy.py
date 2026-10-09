@@ -39,7 +39,6 @@ ARTIFACT_PATHS = (
     "src/gimbalctl/gimbal_sweep.py",
     "src/gimbalctl/gimbal_sweep_runtime.py",
     "src/gimbalctl/gpio.py",
-    "src/gimbalctl/motion.py",
     "src/gimbalctl/axis_planner.py",
     "src/gimbalctl/coordinated_planner.py",
     "src/gimbalctl/coordinated_path_planning.py",
@@ -1402,6 +1401,7 @@ except Exception as error:
 RETIRED_ARTIFACT_PATHS = (
     "src/gimbalctl/motion_speed_ladder_runtime.py",
     "src/gimbalctl/motion_duration_study_runtime.py",
+    "src/gimbalctl/motion.py",
 )
 _RETIRED_TUPLE_SOURCE = "(\n" + "".join(
     f"    {json.dumps(path)},\n" for path in RETIRED_ARTIFACT_PATHS

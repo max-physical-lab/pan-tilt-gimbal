@@ -123,7 +123,6 @@ COMPONENTS: dict[str, dict[str, Any]] = {
             "src/gimbalctl/gimbal_sweep.py",
             "src/gimbalctl/gimbal_sweep_runtime.py",
             "src/gimbalctl/gpio.py",
-            "src/gimbalctl/motion.py",
             "src/gimbalctl/axis_planner.py",
             "src/gimbalctl/coordinated_planner.py",
             "src/gimbalctl/coordinated_path_planning.py",

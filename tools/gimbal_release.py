@@ -42,7 +42,7 @@ APPROVED_TAILNET_PANEL_DEPLOYER_SHA256 = "6702cbd1b2b50fbd312f69b7b1f1fbe2e3ecb8
 FAN_CONTROL_DEPLOYER = "deploy/deploy-gimbal-fan-api.sh"
 FAN_CONTROL_ENGINE = "tools/gimbal_fan_api_deploy.py"
 APPROVED_FAN_CONTROL_DEPLOYER_SHA256 = "8b15bd93d3a7f803400c7ea4385f3aedb5f51799a89ebb0a05fc244338261c72"
-APPROVED_FAN_CONTROL_ENGINE_SHA256 = "36d84d48ce674608e336df6e13ce76c36a8c38994909275cebc688fc44a7fe9b"
+APPROVED_FAN_CONTROL_ENGINE_SHA256 = "74509b528c5e191de1ebedcc719380aad8b6828ce8bcba685696e96811521aa3"
 FAN_CONTROL_ARTIFACTS = (
     "src/gimbalctl/__init__.py",
     "src/gimbalctl/cooling_api.py",
@@ -67,7 +67,7 @@ APPROVED_CAMERA_STREAM_ENGINE_SHA256 = "946dce7690303ee33bfc78eaed7bd7e051dcea27
 CONTROL_RUNTIME_DEPLOYER = "deploy/deploy-gimbal-control-runtime-release.sh"
 APPROVED_CONTROL_RUNTIME_DEPLOYER_SHA256 = "54f0ef9e665c717163405b1039d454c9af60901badb80cb45a4ab10f93c52e10"
 CONTROL_RUNTIME_ENGINE = "tools/gimbal_control_runtime_deploy.py"
-APPROVED_CONTROL_RUNTIME_ENGINE_SHA256 = "fb3381b3f77edb44b3c912b5867d526e72693b1747b38c6d7d6a6263586021c8"
+APPROVED_CONTROL_RUNTIME_ENGINE_SHA256 = "6c14f0f65c67cd25d44ea53540d4aabee3e9abcebf610866c4c9542ead0c029e"
 FAILED_APPLY_OMITTED_CONTROL_ARTIFACT = "src/gimbalctl/phase1_study_tref_search.py"
 FAILED_APPLY_MANIFEST_SHA256 = "9bfdbbc51913968a3804b7fbf1c168144994c00229edfae5d979c523704f1d48"
 FAILED_APPLY_SOURCE_COMMIT = "6d29e955f03cc0c1d0e43d880aff0b43c9d90433"
@@ -84,7 +84,6 @@ CONTROL_RUNTIME_ARTIFACTS = (
     "src/gimbalctl/gimbal_sweep.py",
     "src/gimbalctl/gimbal_sweep_runtime.py",
     "src/gimbalctl/gpio.py",
-    "src/gimbalctl/motion.py",
     "src/gimbalctl/axis_planner.py",
     "src/gimbalctl/coordinated_planner.py",
     "src/gimbalctl/coordinated_path_planning.py",
@@ -1121,6 +1120,7 @@ REMOTE_UNIT_ALLOWLIST = frozenset(
 RETIRED_CONTROL_RUNTIME_PATHS = frozenset({
     "src/gimbalctl/motion_speed_ladder_runtime.py",
     "src/gimbalctl/motion_duration_study_runtime.py",
+    "src/gimbalctl/motion.py",
 })
 CONTROL_RUNTIME_PATHS = set(CONTROL_RUNTIME_ARTIFACTS) | RETIRED_CONTROL_RUNTIME_PATHS | {
     # Read-only API startup guard is interpreted by the runtime release tool

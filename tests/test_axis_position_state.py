@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from gimbalctl.axis_position_state import AxisPositionState
-from gimbalctl.motion import MotionReference
+from gimbalctl.motion_types import MotionReference
 from gimbalctl.position_feedback import SettleFeedbackResult
 from gimbalctl.motion_runtime import MOTION_AXIS_PROFILES
 

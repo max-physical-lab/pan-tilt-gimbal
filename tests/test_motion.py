@@ -4,7 +4,6 @@ import math
 
 import pytest
 
-from gimbalctl import motion as legacy_motion
 from gimbalctl.axis_planner import JerkLimitedAxisPlanner
 from gimbalctl.coordinated_planner import CoordinatedWaypointPlanner
 from gimbalctl.motion_types import (
@@ -12,18 +11,7 @@ from gimbalctl.motion_types import (
     IntentMailbox,
     MotionIntent,
     MotionMode,
-    MotionReference,
 )
-
-
-def test_legacy_motion_import_path_reexports_split_domain_contract() -> None:
-    assert legacy_motion.AxisLimits is AxisLimits
-    assert legacy_motion.IntentMailbox is IntentMailbox
-    assert legacy_motion.MotionIntent is MotionIntent
-    assert legacy_motion.MotionMode is MotionMode
-    assert legacy_motion.MotionReference is MotionReference
-    assert legacy_motion.JerkLimitedAxisPlanner is JerkLimitedAxisPlanner
-    assert legacy_motion.CoordinatedWaypointPlanner is CoordinatedWaypointPlanner
 
 
 def limits(**overrides: float) -> AxisLimits:

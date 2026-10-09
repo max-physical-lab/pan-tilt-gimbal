@@ -556,7 +556,7 @@ def test_embedded_control_runtime_manifest_uses_its_pinned_adapter_version() -> 
     namespace = {"hashlib": hashlib, "json": json}
     module = ast.Module(body=selected, type_ignores=[])
     exec(compile(module, "<control-runtime-manifest>", "exec"), namespace)
-    hashes = {"src/gimbalctl/motion.py": "a" * 64}
+    hashes = {"src/gimbalctl/motion_types.py": "a" * 64}
     manifest = namespace["runtime_manifest"](
         "release-123",
         "b" * 40,
@@ -572,7 +572,7 @@ def test_embedded_control_runtime_manifest_uses_its_pinned_adapter_version() -> 
         "adapter_version": control_runtime_deploy.ADAPTER_VERSION,
         "published_at_utc": "2026-10-04T00:00:00Z",
         "artifacts": {
-            "/srv/releases/control-runtime-release-123/src/gimbalctl/motion.py": "a" * 64
+            "/srv/releases/control-runtime-release-123/src/gimbalctl/motion_types.py": "a" * 64
         },
         "manifest_sha256": hashlib.sha256(
             json.dumps(
@@ -584,7 +584,7 @@ def test_embedded_control_runtime_manifest_uses_its_pinned_adapter_version() -> 
                     "adapter_version": control_runtime_deploy.ADAPTER_VERSION,
                     "published_at_utc": "2026-10-04T00:00:00Z",
                     "artifacts": {
-                        "/srv/releases/control-runtime-release-123/src/gimbalctl/motion.py": "a" * 64
+                        "/srv/releases/control-runtime-release-123/src/gimbalctl/motion_types.py": "a" * 64
                     },
                 },
                 sort_keys=True,

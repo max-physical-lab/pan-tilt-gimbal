@@ -43,7 +43,8 @@ from gimbal_control_api import (
     _next_due_position_speed_axis,
     _parse_motion_waypoints,
 )
-from gimbalctl.motion import AxisLimits, CoordinatedWaypointPlanner
+from gimbalctl.coordinated_planner import CoordinatedWaypointPlanner
+from gimbalctl.motion_types import AxisLimits
 from gimbalctl.motion_runtime import PlannedMotionRuntime
 
 
