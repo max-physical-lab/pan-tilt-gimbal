@@ -153,14 +153,7 @@ class PlannedMotionRuntime:
         *,
         update_rate_hz: int = POSITION_UPDATE_RATE_HZ,
         feedback_cycle_capacity: int = 8192,
-        f5_follow_mode: str = "lead",
     ) -> None:
-        if f5_follow_mode not in {"lead", "diff"}:
-            raise ValueError("f5_follow_mode must be 'lead' or 'diff'")
-        # "lead": speed = gap to the plan one lead (30 ms) ahead / lead (a 5 Hz
-        # low-pass of the plan). "diff": speed = deadbeat difference to the plan
-        # one frame ahead; the lead position only fences a late frame.
-        self._f5_follow_mode = f5_follow_mode
         self._validate_update_rate(update_rate_hz)
         if isinstance(feedback_cycle_capacity, bool) or not isinstance(feedback_cycle_capacity, int) or feedback_cycle_capacity < 1:
             raise ValueError("feedback_cycle_capacity must be a positive integer")
@@ -728,12 +721,7 @@ class PlannedMotionRuntime:
                         )
                         continue
                     command = self._f5_stream_command(
-                        state,
-                        now,
-                        reference.position_deg,
-                        path_tick.lead_positions[node_id],
-                        lead_seconds,
-                        next_position_deg=path_tick.next_positions[node_id],
+                        state, now, reference.position_deg, path_tick.lead_positions[node_id], lead_seconds
                     )
                     if command is None:
                         continue
@@ -773,7 +761,6 @@ class PlannedMotionRuntime:
                     reference.position_deg,
                     extrapolated_lead_position_deg(reference, lead_seconds),
                     lead_seconds,
-                    next_position_deg=extrapolated_lead_position_deg(reference, self.update_period_seconds),
                 )
                 if command is None:
                     continue
@@ -802,8 +789,6 @@ class PlannedMotionRuntime:
         position_deg: float,
         lead_position_deg: float,
         lead_seconds: float,
-        *,
-        next_position_deg: float | None = None,
     ) -> F5StreamCommand | None:
         """Feedforward F5 command, or None after failing an unrepresentable target."""
 
@@ -816,11 +801,6 @@ class PlannedMotionRuntime:
         ):
             state.fail("F5 target exceeds the signed 24-bit coordinate range")
             return None
-        track = None
-        if self._f5_follow_mode == "diff" and next_position_deg is not None:
-            track = state.profile.target_coordinate(reference_counts, next_position_deg)
-            if not state.profile.coordinate_is_representable(track):
-                track = None
         return self._f5_followers[state.profile.node_id].command(
             now=now,
             current_counts=current,
@@ -828,8 +808,6 @@ class PlannedMotionRuntime:
             lead_seconds=lead_seconds,
             motor_subdivision=state.motor_subdivision,
             max_speed_field=self._position_speed_limit_rpm(state),
-            track_counts=track,
-            track_seconds=None if track is None else self.update_period_seconds,
         )
 
     @staticmethod
