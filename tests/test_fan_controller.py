@@ -6,7 +6,7 @@ import struct
 
 import pytest
 
-from gimbalctl.fan import (
+from gimbalctl.hardware.fan import (
     DEFAULT_TARGET_TEMPERATURE_C,
     FAN_GPIO,
     FanController,
@@ -19,7 +19,7 @@ from gimbalctl.fan import (
     find_cpu_temperature_path,
     read_cpu_temperature,
 )
-from gimbalctl.gpio import GpioError
+from gimbalctl.hardware.gpio import GpioError
 
 
 class FakePWMOutput:
@@ -112,7 +112,7 @@ def test_default_fan_output_uses_verified_gpio_switch_unless_pwm_is_explicit(
     class FakePWM:
         driver = "test_pwm"
 
-    monkeypatch.setattr("gimbalctl.fan.PwmSysfsOutput", FakePWM)
+    monkeypatch.setattr("gimbalctl.hardware.fan.PwmSysfsOutput", FakePWM)
     monkeypatch.setenv("GIMBAL_FAN_OUTPUT", "pwm_sysfs")
     assert default_fan_output().driver == "test_pwm"
 

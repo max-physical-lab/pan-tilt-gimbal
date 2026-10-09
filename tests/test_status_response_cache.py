@@ -4,7 +4,7 @@ import gzip
 import json
 import threading
 
-from gimbalctl.status_response_cache import StatusResponseCache
+from gimbalctl.service.status_response_cache import StatusResponseCache
 
 
 class Clock:

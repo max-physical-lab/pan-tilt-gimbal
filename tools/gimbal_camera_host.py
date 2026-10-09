@@ -14,7 +14,7 @@ from typing import Any
 from urllib.error import URLError
 from urllib.request import urlopen
 
-from gimbalctl.gpio import GpioError
+from gimbalctl.hardware.gpio import GpioError
 
 
 CAMERA_SERVICE = "pan-tilt-gimbal-camera.service"

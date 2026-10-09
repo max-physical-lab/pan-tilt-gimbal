@@ -12,7 +12,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from gimbalctl.gimbal_can import (  # noqa: E402
+from gimbalctl.can.bus import (  # noqa: E402
     DEFAULT_CAN_BITRATE,
     DEFAULT_ENCODER_COUNTS_PER_REVOLUTION,
     DEFAULT_SERIAL_BAUD,

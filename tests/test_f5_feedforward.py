@@ -4,13 +4,13 @@ import math
 
 import pytest
 
-from gimbalctl.f5_feedforward import (
+from gimbalctl.motion.f5_feedforward import (
     COUNTS_PER_MOTOR_REVOLUTION,
     F5FeedforwardFollower,
     extrapolated_lead_position_deg,
     stream_lead_seconds,
 )
-from gimbalctl.motion_types import MotionMode, MotionReference
+from gimbalctl.motion.value_types import MotionMode, MotionReference
 
 
 def _septic(tau: float) -> float:

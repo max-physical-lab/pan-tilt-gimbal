@@ -4,8 +4,8 @@ import hashlib
 import json
 from datetime import datetime, timezone
 
-from gimbalctl.phase1_study_archive import ClockAnchor, Phase1StudyArchive
-from gimbalctl.phase1_study_archive_reader import read_phase1_archive
+from gimbalctl.phase1.archive.store import ClockAnchor, Phase1StudyArchive
+from gimbalctl.phase1.archive.reader import read_phase1_archive
 
 
 def _anchor() -> ClockAnchor:

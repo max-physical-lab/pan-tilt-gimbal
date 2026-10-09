@@ -9,14 +9,14 @@ from typing import Mapping
 
 import pytest
 
-from gimbalctl.encoder_feedback import EncoderAxisSampleWindow, EncoderSample
-from gimbalctl.gimbal_can import CanFrame
-from gimbalctl.phase1_study_archive import ClockAnchor, Phase1StudyArchive
-from gimbalctl.phase1_study_archive_sealing import (
+from gimbalctl.encoder.feedback import EncoderAxisSampleWindow, EncoderSample
+from gimbalctl.can.bus import CanFrame
+from gimbalctl.phase1.archive.store import ClockAnchor, Phase1StudyArchive
+from gimbalctl.phase1.archive.sealing import (
     COMPLETED_STUDY_OUTCOMES,
     STATIONARY_ENCODER_CAPTURE_COMPLETED,
 )
-from gimbalctl.phase1_study_evidence_session import (
+from gimbalctl.phase1.evidence.session import (
     Phase1StudyEvidenceError,
     Phase1StudyEvidenceSession,
 )
@@ -436,7 +436,7 @@ def test_persisted_manifest_and_counts_are_checked_after_finalize(tmp_path, monk
 
 
 def test_directory_fsync_failure_is_terminal_unsealed_and_never_complete(tmp_path, monkeypatch) -> None:
-    from gimbalctl import phase1_study_archive as archive_module
+    from gimbalctl.phase1.archive import store as archive_module
 
     feedback = _Feedback()
     session = _session(tmp_path, lambda: feedback)
@@ -468,7 +468,7 @@ def test_directory_fsync_failure_is_terminal_unsealed_and_never_complete(tmp_pat
 
 
 def test_directory_close_failure_is_terminal_unsealed_and_never_complete(tmp_path, monkeypatch) -> None:
-    from gimbalctl import phase1_study_archive as archive_module
+    from gimbalctl.phase1.archive import store as archive_module
 
     feedback = _Feedback()
     session = _session(tmp_path, lambda: feedback)
@@ -506,7 +506,7 @@ def test_capture_queue_overflow_produces_partial_archive_and_failure_reason(
     tmp_path,
     monkeypatch,
 ) -> None:
-    from gimbalctl import phase1_study_archive as archive_module
+    from gimbalctl.phase1.archive import store as archive_module
 
     writer_started = threading.Event()
     release_writer = threading.Event()
@@ -542,7 +542,7 @@ def test_capture_queue_overflow_produces_partial_archive_and_failure_reason(
 
 
 def test_archive_writer_timeout_remains_retryable_without_manifest(tmp_path, monkeypatch) -> None:
-    from gimbalctl import phase1_study_archive as archive_module
+    from gimbalctl.phase1.archive import store as archive_module
 
     writer_started = threading.Event()
     release_writer = threading.Event()
@@ -593,7 +593,7 @@ def test_manifest_visible_after_directory_durability_error_is_still_unsealed(
     tmp_path,
     monkeypatch,
 ) -> None:
-    from gimbalctl import phase1_study_archive as archive_module
+    from gimbalctl.phase1.archive import store as archive_module
 
     original_write_exclusive = archive_module._write_exclusive
 

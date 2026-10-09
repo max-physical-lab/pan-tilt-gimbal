@@ -7,7 +7,7 @@ from pathlib import Path
 import sys
 
 
-IDENTITY_PATH = Path(__file__).parents[1] / "src" / "gimbalctl" / "release_identity.py"
+IDENTITY_PATH = Path(__file__).parents[1] / "src" / "gimbalctl" / "service" / "release_identity.py"
 SPEC = importlib.util.spec_from_file_location("gimbal_release_identity_test", IDENTITY_PATH)
 assert SPEC is not None and SPEC.loader is not None
 identity_module = importlib.util.module_from_spec(SPEC)

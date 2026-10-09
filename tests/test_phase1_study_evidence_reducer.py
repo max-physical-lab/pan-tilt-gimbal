@@ -2,17 +2,17 @@ from __future__ import annotations
 
 from dataclasses import replace
 
-from gimbalctl.phase1_study_evidence_reducer import (
+from gimbalctl.phase1.evidence.reducer import (
     Phase1AxisEvidenceWindow,
     reduce_axis_evidence,
 )
-from gimbalctl.phase1_study_motion_acceptance import (
+from gimbalctl.phase1.motion_acceptance import (
     MotionOperationalFailure,
     MotionAcceptanceStatus,
     MotionAxis,
     assess_motion_acceptance,
 )
-from gimbalctl.phase1_study_rate_qualification import (
+from gimbalctl.phase1.rate.qualification import (
     assess_rate_qualification,
 )
 

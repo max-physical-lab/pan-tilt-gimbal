@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from gimbalctl.phase1_study_coordinator_contracts import (
+from gimbalctl.phase1.coordinator_contracts import (
     AxisRateEvidence,
     Phase1StudyPlan,
     RateTrialCancelled,
@@ -8,15 +8,15 @@ from gimbalctl.phase1_study_coordinator_contracts import (
     RateTrialFailed,
     RateTrialRequest,
 )
-from gimbalctl.phase1_study_motion_acceptance import (
+from gimbalctl.phase1.motion_acceptance import (
     EndpointAxisEvidence,
     EndpointSample,
     MotionAcceptanceEvidence,
     MotionAxis,
 )
-from gimbalctl.phase1_study_rate_qualification import RateQualificationEvidence, assess_rate_qualification
-from gimbalctl.phase1_study_rate_workflow import Phase1RateQualificationWorkflow
-from gimbalctl.phase1_study_coordinator_contracts import RateLevelVerdict, StudyOutcome
+from gimbalctl.phase1.rate.qualification import RateQualificationEvidence, assess_rate_qualification
+from gimbalctl.phase1.rate.workflow import Phase1RateQualificationWorkflow
+from gimbalctl.phase1.coordinator_contracts import RateLevelVerdict, StudyOutcome
 from phase1_study_contract_helpers import captured_reference, study_path
 
 

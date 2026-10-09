@@ -4,7 +4,7 @@ import math
 
 import pytest
 
-from gimbalctl.gimbal_sweep import (
+from gimbalctl.sweep.analysis import (
     ANGULAR_FREQUENCIES_RAD_S,
     AMPLITUDES_DEG,
     COMMAND_UPDATE_RATES_HZ,

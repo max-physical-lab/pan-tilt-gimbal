@@ -6,8 +6,8 @@ from pathlib import Path
 import threading
 import uuid
 
-from gimbalctl.phase1_candidate_control import Phase1CandidateControlPort
-from gimbalctl.phase1_candidate_session import Phase1CandidateRequest, Phase1CandidateSession
+from gimbalctl.phase1.candidate.control import Phase1CandidateControlPort
+from gimbalctl.phase1.candidate.session import Phase1CandidateRequest, Phase1CandidateSession
 
 from phase1_candidate_operation import Phase1CandidateOperation
 

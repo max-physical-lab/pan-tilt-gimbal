@@ -23,8 +23,8 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
 
-from gimbalctl.gimbal_can import CanFrame
-from gimbalctl.f5_pacer import (
+from gimbalctl.can.bus import CanFrame
+from gimbalctl.can.f5_pacer import (
     F5_PACER_PLAN_AHEAD_SECONDS,
     STATUS_FENCED,
     STATUS_SENT,
@@ -32,10 +32,10 @@ from gimbalctl.f5_pacer import (
     FrameReceipt,
     StreamFrame,
 )
-from gimbalctl.can_tx_scheduler import PositionWriteReceipt
-from gimbalctl.gpio import GpioState
-from gimbalctl.encoder_feedback import AutoReturnCleanupError
-from gimbalctl.mutation_idempotency import MutationIdempotencyGate
+from gimbalctl.can.tx_scheduler import PositionWriteReceipt
+from gimbalctl.hardware.gpio import GpioState
+from gimbalctl.encoder.feedback import AutoReturnCleanupError
+from gimbalctl.service.mutation_idempotency import MutationIdempotencyGate
 import gimbal_control_api as control_api_module
 from gimbal_control_api import (
     ApiState,
@@ -43,9 +43,9 @@ from gimbal_control_api import (
     _next_due_position_speed_axis,
     _parse_motion_waypoints,
 )
-from gimbalctl.coordinated_planner import CoordinatedWaypointPlanner
-from gimbalctl.motion_types import AxisLimits
-from gimbalctl.motion_runtime import PlannedMotionRuntime
+from gimbalctl.motion.coordinated_planner import CoordinatedWaypointPlanner
+from gimbalctl.motion.value_types import AxisLimits
+from gimbalctl.motion.runtime import PlannedMotionRuntime
 
 
 TEST_CONTROL_OWNER_ID = "0123456789abcdef0123456789abcdef"
@@ -3265,7 +3265,7 @@ def test_retired_study_routes_return_gone_and_cannot_start_or_cancel_motion(stud
 
 
 def test_duration_study_manifest_and_artifact_routes_remain_read_only(tmp_path: Path) -> None:
-    from gimbalctl.motion_duration_study_archive import MotionDurationStudyArchiveReader
+    from gimbalctl.motion.studies.duration_archive import MotionDurationStudyArchiveReader
 
     session_id = "0b8cf2f1-6b0e-4a0c-9d2f-3f6c9d6a1e11"
     session = tmp_path / f"motion-duration-20261005T000000Z-{session_id}"
@@ -3304,7 +3304,7 @@ def test_duration_study_manifest_and_artifact_routes_remain_read_only(tmp_path: 
 
 
 def test_speed_ladder_manifest_and_artifact_routes_remain_read_only(tmp_path: Path) -> None:
-    from gimbalctl.motion_speed_ladder_archive import MotionSpeedLadderArchiveReader
+    from gimbalctl.motion.studies.speed_ladder_archive import MotionSpeedLadderArchiveReader
 
     session_id = "f55d8d38-8ebf-4b55-87bf-9c75d06a5fd9"
     session = tmp_path / f"motion-speed-ladder-20261005T000000Z-{session_id}"

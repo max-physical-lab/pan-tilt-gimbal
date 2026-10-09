@@ -7,27 +7,27 @@ from typing import Any
 
 import pytest
 
-from gimbalctl.phase1_study_archive import ClockAnchor, Phase1StudyArchive
-from gimbalctl.encoder_feedback import EncoderAxisSampleWindow
-from gimbalctl.phase1_study_evidence_session import Phase1StudyEvidenceFinalization
-from gimbalctl.phase1_study_evidence_archive import (
+from gimbalctl.phase1.archive.store import ClockAnchor, Phase1StudyArchive
+from gimbalctl.encoder.feedback import EncoderAxisSampleWindow
+from gimbalctl.phase1.evidence.session import Phase1StudyEvidenceFinalization
+from gimbalctl.phase1.archive.evidence import (
     archive_phase1_evidence_window,
 )
-from gimbalctl.phase1_study_evidence_archive_reader import (
+from gimbalctl.phase1.archive.evidence_reader import (
     WINDOW_RECORD_NAME,
     WINDOW_ROWS_RECORD_NAME,
     replay_phase1_evidence_window,
 )
-from gimbalctl.phase1_study_evidence_reducer import (
+from gimbalctl.phase1.evidence.reducer import (
     Phase1AxisEvidenceWindow,
     reduce_axis_evidence,
 )
-from gimbalctl.phase1_study_evidence_window import (
+from gimbalctl.phase1.evidence.window import (
     Phase1EvidenceWindowBuild,
     Phase1EvidenceWindowRequest,
     TraceProvenance,
 )
-from gimbalctl.phase1_study_motion_acceptance import MotionAxis
+from gimbalctl.phase1.motion_acceptance import MotionAxis
 from tools import phase1_candidate_evidence
 from tools.phase1_candidate_evidence import CandidateRingCursors, Phase1CandidateEvidence
 

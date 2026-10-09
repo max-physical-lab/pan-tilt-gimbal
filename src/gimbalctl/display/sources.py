@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from ..telemetry.imu_sse import ImuSseClient, ImuStreamStatus
-from .model import finite_number
+from gimbalctl.telemetry.imu_sse import ImuSseClient, ImuStreamStatus
+from gimbalctl.display.model import finite_number
 
 __all__ = ["ImuSseClient", "ImuStreamStatus", "PanRateTracker"]
 

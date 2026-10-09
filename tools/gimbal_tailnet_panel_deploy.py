@@ -110,9 +110,9 @@ RUNTIME_PATHS = (
     "web/v2/ui/format.mjs",
     "web/v2/ui/legend.mjs",
     "web/v2/ui/tile.mjs",
-    "src/gimbalctl/panel_imu_stream.py",
-    "src/gimbalctl/panel_v2.py",
-    "src/gimbalctl/release_identity.py",
+    "src/gimbalctl/panel/imu_stream.py",
+    "src/gimbalctl/panel/v2_assets.py",
+    "src/gimbalctl/service/release_identity.py",
     "src/gimbalctl/__init__.py",
     "tools/gimbal_tailnet_panel_deploy.py",
 )

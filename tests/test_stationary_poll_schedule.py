@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from gimbalctl.stationary_encoder_capture import _PerAxisPollSchedule
+from gimbalctl.encoder.stationary_capture import _PerAxisPollSchedule
 
 
 class _FakeOwnerPollGuard:

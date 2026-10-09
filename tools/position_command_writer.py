@@ -13,9 +13,9 @@ from __future__ import annotations
 import time
 from collections.abc import Callable, Iterable
 
-from gimbalctl.can_tx_scheduler import PositionWriteReceipt
-from gimbalctl.motion_trace import PositionWriteAttempt
-from gimbalctl.motion_runtime import PositionSetpoint
+from gimbalctl.can.tx_scheduler import PositionWriteReceipt
+from gimbalctl.motion.send_trace import PositionWriteAttempt
+from gimbalctl.motion.runtime import PositionSetpoint
 
 
 class PositionCommandWriter:

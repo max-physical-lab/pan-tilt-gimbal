@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import threading
 
-from gimbalctl.phase1_candidate_session import (
+from gimbalctl.phase1.candidate.session import (
     CandidateState,
     Phase1CandidateRequest,
     Phase1CandidateSession,

@@ -2,8 +2,8 @@ from __future__ import annotations
 
 import threading
 
-from gimbalctl.phase1_study_application import Phase1StudySessionState
-from gimbalctl.phase1_study_coordinator_contracts import RateTrialCancelled, RateTrialRequest
+from gimbalctl.phase1.application import Phase1StudySessionState
+from gimbalctl.phase1.coordinator_contracts import RateTrialCancelled, RateTrialRequest
 from phase1_study_application_helpers import (
     FakeRatePort,
     _FakeOperation,

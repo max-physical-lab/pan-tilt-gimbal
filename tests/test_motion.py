@@ -4,9 +4,9 @@ import math
 
 import pytest
 
-from gimbalctl.axis_planner import JerkLimitedAxisPlanner
-from gimbalctl.coordinated_planner import CoordinatedWaypointPlanner
-from gimbalctl.motion_types import (
+from gimbalctl.motion.axis_planner import JerkLimitedAxisPlanner
+from gimbalctl.motion.coordinated_planner import CoordinatedWaypointPlanner
+from gimbalctl.motion.value_types import (
     AxisLimits,
     IntentMailbox,
     MotionIntent,

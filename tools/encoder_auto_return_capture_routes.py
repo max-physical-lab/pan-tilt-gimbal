@@ -5,7 +5,7 @@ from __future__ import annotations
 from http import HTTPStatus
 from typing import Any, Mapping, Protocol
 
-from gimbalctl.stationary_capture_preflight_evidence import AutoReturnPreflightError
+from gimbalctl.encoder.stationary_preflight_evidence import AutoReturnPreflightError
 
 
 class AutoReturnCaptureApiState(Protocol):

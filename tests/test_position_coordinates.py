@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from gimbalctl.position_coordinates import (
+from gimbalctl.motion.position_coordinates import (
     F5_COORDINATE_LIMIT_EXCLUSIVE,
     F5_COORDINATE_LIMIT_SYMMETRIC,
     f5_coordinate_to_platform_degrees,

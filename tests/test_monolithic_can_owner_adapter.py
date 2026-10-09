@@ -4,7 +4,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from gimbalctl.motion_runtime import PlannedMotionRuntime
+from gimbalctl.motion.runtime import PlannedMotionRuntime
 from monolithic_can_owner_adapter import MonolithicCanOwnerAdapter
 
 

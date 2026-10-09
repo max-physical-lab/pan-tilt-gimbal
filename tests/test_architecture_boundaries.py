@@ -9,10 +9,10 @@ from pathlib import Path
 
 ROOT = Path(__file__).parents[1]
 CONSTRUCTORS = {
-    "gimbalctl.can_owner_runtime.CanOwnerRuntime",
-    "gimbalctl.gimbal_can.SlcanBus",
+    "gimbalctl.can.owner_runtime.CanOwnerRuntime",
+    "gimbalctl.can.bus.SlcanBus",
     "can_bus_session.CanBusSessionService",
-    "gimbalctl.f5_pacer.F5Pacer",
+    "gimbalctl.can.f5_pacer.F5Pacer",
 }
 CONSTRUCTOR_MODULES = {target.rpartition(".")[0] for target in CONSTRUCTORS}
 
@@ -242,10 +242,10 @@ def test_can_constructors_use_only_reviewed_module_level_imports_and_sites() -> 
     api_bus = ("tools/gimbal_control_api.py", ("ApiState", "open_bus"))
     probe = ("tools/gimbal_can_probe.py", ("main",))
     _assert_construction_sites(
-        "CanOwnerRuntime", sites["gimbalctl.can_owner_runtime.CanOwnerRuntime"], {api_owner}, {api_owner: 1}
+        "CanOwnerRuntime", sites["gimbalctl.can.owner_runtime.CanOwnerRuntime"], {api_owner}, {api_owner: 1}
     )
     _assert_construction_sites(
-        "SlcanBus", sites["gimbalctl.gimbal_can.SlcanBus"], {api_bus, probe}, {api_bus: 1, probe: 1}
+        "SlcanBus", sites["gimbalctl.can.bus.SlcanBus"], {api_bus, probe}, {api_bus: 1, probe: 1}
     )
     _assert_construction_sites(
         "CanBusSessionService",
@@ -256,18 +256,18 @@ def test_can_constructors_use_only_reviewed_module_level_imports_and_sites() -> 
     # The pacer child shares the bus fd, so only the session's start port
     # may spawn one (once per opened bus).
     api_pacer = ("tools/gimbal_control_api.py", ("ApiState", "_start_f5_pacer"))
-    _assert_construction_sites("F5Pacer", sites["gimbalctl.f5_pacer.F5Pacer"], {api_pacer}, {api_pacer: 1})
+    _assert_construction_sites("F5Pacer", sites["gimbalctl.can.f5_pacer.F5Pacer"], {api_pacer}, {api_pacer: 1})
 
 
 def test_function_local_can_constructor_import_is_rejected() -> None:
     tree = ast.parse(
-        "def open_bus():\n    from gimbalctl.gimbal_can import SlcanBus as Bus\n    return Bus()\n"
-        "def open_alias():\n    import gimbalctl.gimbal_can as can\n    return can.SlcanBus()\n"
+        "def open_bus():\n    from gimbalctl.can.bus import SlcanBus as Bus\n    return Bus()\n"
+        "def open_alias():\n    import gimbalctl.can.bus as can\n    return can.SlcanBus()\n"
     )
     _, imports = _inspect_tree(tree, ROOT / "tools/example.py")
     assert imports == [
-        "tools/example.py:2 local import of gimbalctl.gimbal_can.SlcanBus",
-        "tools/example.py:5 local import of gimbalctl.gimbal_can",
+        "tools/example.py:2 local import of gimbalctl.can.bus.SlcanBus",
+        "tools/example.py:5 local import of gimbalctl.can.bus",
     ]
 
 
@@ -391,13 +391,13 @@ def test_can_enabled_cache_is_accessed_only_through_api_owner() -> None:
 
 def test_function_parameter_and_simple_local_shadow_module_constructor_aliases() -> None:
     tree = ast.parse(
-        "from gimbalctl.gimbal_can import SlcanBus\n"
+        "from gimbalctl.can.bus import SlcanBus\n"
         "def parameter(SlcanBus):\n    return SlcanBus()\n"
         "def local():\n    SlcanBus = factory\n    return SlcanBus()\n"
         "def real_constructor():\n    return SlcanBus()\n"
     )
     sites, _ = _inspect_tree(tree, ROOT / "tools/example.py")
-    assert [(site.scope[-1], site.line) for site in sites["gimbalctl.gimbal_can.SlcanBus"]] == [
+    assert [(site.scope[-1], site.line) for site in sites["gimbalctl.can.bus.SlcanBus"]] == [
         ("real_constructor", 8)
     ]
 
@@ -480,36 +480,36 @@ def test_collaborators_only_reach_private_api_state_members_that_exist() -> None
 REVIEW_LINE_THRESHOLD = 500
 REVIEWED_LARGE_MODULES = {
     "tools/gimbal_control_api.py": 5840,
-    "tools/gimbal_release.py":     5109,
-    "src/gimbalctl/gimbal_sweep_runtime.py": 1850,
+    "tools/gimbal_release.py": 5120,
+    "src/gimbalctl/sweep/runtime.py": 1850,
     "tools/gimbal_fan_api_deploy.py": 1800,
-    "src/gimbalctl/motion_runtime.py": 1790,
-    "src/gimbalctl/fan.py":     1688,
+    "src/gimbalctl/motion/runtime.py": 1790,
+    "src/gimbalctl/hardware/fan.py":     1688,
     "tools/gimbal_camera_stream_deploy.py": 1600,
-    "tools/gimbal_control_runtime_deploy.py": 1569,
+    "tools/gimbal_control_runtime_deploy.py": 1640,
     "tools/gimbal_tft_display.py": 1550,
     "tools/gimbal_tft_status_deploy.py": 1500,
     "tools/gimbal_tailnet_panel_deploy.py":     1406,
-    "src/gimbalctl/gimbal_can.py": 1320,
+    "src/gimbalctl/can/bus.py": 1320,
     "tools/gimbal_imu_motion_test.py": 1300,
     "tools/gimbal_imu_observer.py": 1300,
     "tools/gimbal_imu_observer_deploy.py": 1300,
     "tools/gimbal_panel.py": 1000,
-    "src/gimbalctl/encoder_feedback.py": 871,
-    "src/gimbalctl/f5_pacer.py": 850,
-    "src/gimbalctl/auto_return_encoder_capture.py": 800,
+    "src/gimbalctl/encoder/feedback.py": 871,
+    "src/gimbalctl/can/f5_pacer.py": 850,
+    "src/gimbalctl/encoder/auto_return_capture.py": 800,
     "tools/gimbal_runtime_status.py":      807,
-    "src/gimbalctl/operator_motion_path.py": 540,
-    "src/gimbalctl/phase1_study_archive.py": 650,
-    "src/gimbalctl/stationary_encoder_capture.py": 650,
-    "src/gimbalctl/can_rx_dispatcher.py": 600,
-    "src/gimbalctl/motion_trace.py": 600,
-    "src/gimbalctl/phase1_study_evidence_window.py": 600,
+    "src/gimbalctl/motion/operator_path.py": 540,
+    "src/gimbalctl/phase1/archive/store.py": 650,
+    "src/gimbalctl/encoder/stationary_capture.py": 650,
+    "src/gimbalctl/can/rx_dispatcher.py": 600,
+    "src/gimbalctl/motion/send_trace.py": 600,
+    "src/gimbalctl/phase1/evidence/window.py": 600,
     "tools/gimbal_encoder_log_report.py": 600,
-    "src/gimbalctl/can_owner_runtime.py": 550,
-    "src/gimbalctl/phase1_study_session_recorder.py": 550,
-    "src/gimbalctl/pointing_geometry.py": 550,
-    "src/gimbalctl/position_controller.py": 550,
+    "src/gimbalctl/can/owner_runtime.py": 550,
+    "src/gimbalctl/phase1/session_recorder.py": 550,
+    "src/gimbalctl/motion/pointing_geometry.py": 550,
+    "src/gimbalctl/motion/position_controller.py": 550,
     "tools/gimbal_sweep_report.py": 550,
 }
 

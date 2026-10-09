@@ -3,7 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 from types import SimpleNamespace
 
-from gimbalctl.phase1_candidate_session import Phase1CandidateRequest
+from gimbalctl.phase1.candidate.session import Phase1CandidateRequest
 from tools import phase1_candidate_evidence
 from tools.phase1_candidate_evidence import CandidateRingCursors, Phase1CandidateEvidence
 

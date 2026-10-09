@@ -4,19 +4,19 @@ from dataclasses import replace
 
 import pytest
 
-from gimbalctl.motion_axis_profiles import MotionAxisProfile
-from gimbalctl.motion_types import AxisLimits
-from gimbalctl.position_stream_coordinator import (
+from gimbalctl.motion.axis_profiles import MotionAxisProfile
+from gimbalctl.motion.value_types import AxisLimits
+from gimbalctl.position_stream.coordinator import (
     PositionStreamCoordinator,
     PositionStreamDecisionKind,
 )
-from gimbalctl.position_stream_f5_mapping import (
+from gimbalctl.position_stream.f5_mapping import (
     PositionStreamAxisSnapshot,
     PositionStreamF5MappingError,
     PositionStreamF5MappingFailure,
     map_position_stream_decision_to_f5,
 )
-from gimbalctl.position_stream_intent import PositionStreamIntent, PositionStreamQuality
+from gimbalctl.position_stream.intent import PositionStreamIntent, PositionStreamQuality
 
 
 def make_profile(axis: int, *, minimum: float | None = -90.0, maximum: float | None = 90.0):

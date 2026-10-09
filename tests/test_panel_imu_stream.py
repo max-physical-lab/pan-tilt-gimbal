@@ -16,8 +16,8 @@ sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT / "tools"))
 
 from gimbal_panel import Handler, _safe_endpoint_label  # noqa: E402
-from gimbalctl.imu import ImuSample  # noqa: E402
-from gimbalctl.imu_stream import ImuSampleBroadcaster, create_imu_stream_server  # noqa: E402
+from gimbalctl.hardware.imu import ImuSample  # noqa: E402
+from gimbalctl.hardware.imu_stream import ImuSampleBroadcaster, create_imu_stream_server  # noqa: E402
 
 
 @pytest.mark.parametrize(

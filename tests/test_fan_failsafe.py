@@ -3,7 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import gimbal_fan_failsafe
-from gimbalctl.gpio import GpioError
+from gimbalctl.hardware.gpio import GpioError
 
 
 def test_failsafe_requests_full_cooling(monkeypatch, capsys) -> None:

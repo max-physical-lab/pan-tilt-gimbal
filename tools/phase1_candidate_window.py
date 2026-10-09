@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Any, Callable, Mapping
 import time
 
-from gimbalctl.phase1_study_evidence_window import (
+from gimbalctl.phase1.evidence.window import (
     EncoderSampleMetadata,
     F5TraceSnapshot,
     Phase1EvidenceWindowRequest,
@@ -14,8 +14,8 @@ from gimbalctl.phase1_study_evidence_window import (
     TraceProvenance,
     build_phase1_evidence_window,
 )
-from gimbalctl.phase1_study_motion_acceptance import MotionAxis
-from gimbalctl.phase1_candidate_control import Phase1CandidateControlPort
+from gimbalctl.phase1.motion_acceptance import MotionAxis
+from gimbalctl.phase1.candidate.control import Phase1CandidateControlPort
 from phase1_candidate_capture import CandidateRingCapture
 
 

@@ -4,10 +4,10 @@ import math
 
 import pytest
 
-from gimbalctl.encoder_feedback import EncoderSample
-from gimbalctl.gimbal_can import CanFrame
-from gimbalctl.motion_trace import PositionWriteAttempt
-from gimbalctl.motion_runtime import (
+from gimbalctl.encoder.feedback import EncoderSample
+from gimbalctl.can.bus import CanFrame
+from gimbalctl.motion.send_trace import PositionWriteAttempt
+from gimbalctl.motion.runtime import (
     MAX_CONFIGURABLE_POSITION_SPEED_DPS,
     MotionAxisProfile,
     PositionSetpoint,
@@ -21,7 +21,7 @@ from gimbalctl.motion_runtime import (
     TILT_F5_SPEED_COMMAND_SCALE,
     _positive_limit_from_environment,
 )
-from gimbalctl.motion_types import MotionMode
+from gimbalctl.motion.value_types import MotionMode
 
 
 def _raw_encoder_sample(
@@ -2305,7 +2305,7 @@ def test_limits_overview_reports_current_defaults_ceilings_and_f5_granularity() 
 
 
 def test_t_ref_preview_is_the_planner_curve_without_touching_runtime_state() -> None:
-    from gimbalctl.operator_motion_path import preview_operator_t_ref_path
+    from gimbalctl.motion.operator_path import preview_operator_t_ref_path
 
     runtime = _referenced_runtime()
     before = runtime.snapshot()
@@ -2324,7 +2324,7 @@ def test_t_ref_preview_is_the_planner_curve_without_touching_runtime_state() -> 
 
 
 def test_t_ref_preview_blocks_without_references_and_rejects_bad_arguments() -> None:
-    from gimbalctl.operator_motion_path import preview_operator_t_ref_path
+    from gimbalctl.motion.operator_path import preview_operator_t_ref_path
 
     blocked = preview_operator_t_ref_path(PlannedMotionRuntime().snapshot(), [{1: 5.0, 2: 5.0}], t_ref_seconds=3.0, update_rate_hz=100)
     assert blocked["status"] == "blocked" and "reference" in blocked["reason"]
@@ -2337,7 +2337,7 @@ def test_t_ref_preview_blocks_without_references_and_rejects_bad_arguments() -> 
 
 
 def test_t_ref_preview_ignores_stale_settled_feedback_that_blocks_a_real_start() -> None:
-    from gimbalctl.operator_motion_path import plan_operator_t_ref_path, preview_operator_t_ref_path
+    from gimbalctl.motion.operator_path import plan_operator_t_ref_path, preview_operator_t_ref_path
 
     snapshot = _referenced_runtime().snapshot()
     snapshot = {**snapshot, "axes": {key: {**axis, "state": "settled", "planned_position_degrees": 0.0, "feedback_age_seconds": 90.0} for key, axis in snapshot["axes"].items()}}
@@ -2347,7 +2347,7 @@ def test_t_ref_preview_ignores_stale_settled_feedback_that_blocks_a_real_start()
 
 
 def test_coordinated_path_streams_velocity_feedforward_f5_frames() -> None:
-    from gimbalctl.f5_feedforward import stream_lead_seconds
+    from gimbalctl.motion.f5_feedforward import stream_lead_seconds
 
     runtime = PlannedMotionRuntime(update_rate_hz=500)
     for node_id in (1, 2):

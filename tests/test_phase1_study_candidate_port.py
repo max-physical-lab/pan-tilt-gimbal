@@ -8,8 +8,8 @@ import time
 
 import pytest
 
-from gimbalctl.monolithic_can_owner_control import CanOwnerBinding
-from gimbalctl.phase1_study_coordinator_contracts import (
+from gimbalctl.can.owner_control import CanOwnerBinding
+from gimbalctl.phase1.coordinator_contracts import (
     CandidatePurpose,
     MotionCandidateCancelled,
     MotionCandidateCompleted,
@@ -20,9 +20,9 @@ from gimbalctl.phase1_study_coordinator_contracts import (
     RateTrialFailed,
     StudyStage,
 )
-from gimbalctl.phase1_study_application import Phase1StudyApplication
-from gimbalctl.phase1_study_path import PanTiltWaypoint, Phase1StudyPath
-from gimbalctl.phase1_study_session_ports import MotionCandidateOperationPort
+from gimbalctl.phase1.application import Phase1StudyApplication
+from gimbalctl.phase1.path import PanTiltWaypoint, Phase1StudyPath
+from gimbalctl.phase1.session_ports import MotionCandidateOperationPort
 from phase1_study_candidate_port import Phase1StudyCandidatePort
 from phase1_study_application_helpers import EmptyFeedback, FakeRatePort, passing_rate_trial
 from phase1_study_contract_helpers import captured_reference, study_path
@@ -172,7 +172,7 @@ def test_candidate_operation_does_not_promote_incomplete_trial_to_completed(monk
         captured_reference=captured_reference(),
     )
     # Use the real result type to exercise its optional evidence contract.
-    from gimbalctl.phase1_study_coordinator_contracts import RateTrialCompleted
+    from gimbalctl.phase1.coordinator_contracts import RateTrialCompleted
 
     fake = SimpleNamespace(wait=lambda: RateTrialCompleted((), **incomplete.__dict__), cancel=lambda: None)
     monkeypatch.setattr("phase1_study_candidate_port.Phase1RateTrialOperation", lambda *_: fake)
@@ -421,7 +421,7 @@ def test_candidate_archive_failure_stops_search_and_seals_partial(tmp_path, monk
 
     monkeypatch.setattr("phase1_study_candidate_port.Phase1RateTrialOperation", create_operation)
     monkeypatch.setattr(
-        "gimbalctl.phase1_study_session_recorder.Phase1StudySessionRecorder.candidate_port_finished",
+        "gimbalctl.phase1.session_recorder.Phase1StudySessionRecorder.candidate_port_finished",
         fail_candidate_archive,
     )
     app = Phase1StudyApplication(

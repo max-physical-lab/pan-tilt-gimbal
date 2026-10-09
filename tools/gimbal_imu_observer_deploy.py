@@ -63,9 +63,9 @@ COMMIT_RE = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
 
 ARTIFACT_PATHS = (
     "src/gimbalctl/__init__.py",
-    "src/gimbalctl/imu.py",
-    "src/gimbalctl/imu_stream.py",
-    "src/gimbalctl/release_identity.py",
+    "src/gimbalctl/hardware/imu.py",
+    "src/gimbalctl/hardware/imu_stream.py",
+    "src/gimbalctl/service/release_identity.py",
     "tools/gimbal_imu_observer.py",
     "tools/gimbal_imu_observer_deploy.py",
     "deploy/pan-tilt-gimbal-imu-observer-release.conf",

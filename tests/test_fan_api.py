@@ -14,7 +14,7 @@ from urllib.request import Request, urlopen
 import pytest
 
 import gimbal_fan_api
-from gimbalctl.fan import PWM_PERIOD_NS
+from gimbalctl.hardware.fan import PWM_PERIOD_NS
 from gimbal_fan_api import Handler, serve_with_retry
 
 
@@ -367,7 +367,7 @@ def test_nidec_gate_frequency_endpoint_applies_the_requested_frequency() -> None
 
 
 def test_cooling_history_endpoint_serves_snapshots_and_rejects_bad_queries() -> None:
-    from gimbalctl.cooling_api import CoolingHistory
+    from gimbalctl.hardware.cooling_api import CoolingHistory
 
     class Stub:
         def status(self) -> dict[str, object]:

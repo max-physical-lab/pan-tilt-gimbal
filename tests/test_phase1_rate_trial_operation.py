@@ -8,8 +8,8 @@ from pathlib import Path
 
 import pytest
 
-from gimbalctl.phase1_study_coordinator_contracts import RateTrialRequest
-from gimbalctl.phase1_study_path import (
+from gimbalctl.phase1.coordinator_contracts import RateTrialRequest
+from gimbalctl.phase1.path import (
     TORQUE_RELEASE_CANARY_CONFIRMATION,
     PanTiltWaypoint,
     Phase1StudyPath,
@@ -18,11 +18,11 @@ from gimbalctl.phase1_study_path import (
 from phase1_rate_trial_operation import Phase1RateTrialOperation, _post_motion_endpoint_cycles
 from phase1_candidate_api_adapter import Phase1CandidateApiAdapter
 from phase1_study_api_adapter import Phase1StudyApiAdapter
-from gimbalctl.phase1_study_archive import ClockAnchor, Phase1StudyArchive
-from gimbalctl.phase1_study_archive_reader import read_phase1_archive
-from gimbalctl.phase1_study_coordinator_contracts import RateTrialCompleted
-from gimbalctl.phase1_study_path import CapturedEncoderReference
-from gimbalctl.phase1_study_session_recorder import Phase1StudySessionRecorder
+from gimbalctl.phase1.archive.store import ClockAnchor, Phase1StudyArchive
+from gimbalctl.phase1.archive.reader import read_phase1_archive
+from gimbalctl.phase1.coordinator_contracts import RateTrialCompleted
+from gimbalctl.phase1.path import CapturedEncoderReference
+from gimbalctl.phase1.session_recorder import Phase1StudySessionRecorder
 
 
 def _request() -> RateTrialRequest:
@@ -273,10 +273,10 @@ def test_operation_sends_the_full_fixed_round_trip_to_the_existing_path_adapter(
 
 
 def test_operation_happy_path_reduces_full_feedback_and_returns_raw_archive_rows(monkeypatch, tmp_path) -> None:
-    from gimbalctl.encoder_feedback import EncoderAxisSampleWindow, EncoderSample
-    from gimbalctl.gimbal_can import CanFrame
-    from gimbalctl.motion_feedback_cycle import MotionFeedbackCycle, MotionReadbackCycleStatus
-    from gimbalctl.phase1_study_evidence_window import (
+    from gimbalctl.encoder.feedback import EncoderAxisSampleWindow, EncoderSample
+    from gimbalctl.can.bus import CanFrame
+    from gimbalctl.motion.feedback_cycle import MotionFeedbackCycle, MotionReadbackCycleStatus
+    from gimbalctl.phase1.evidence.window import (
         build_phase1_evidence_window,
     )
     import phase1_rate_trial_operation as operation_module

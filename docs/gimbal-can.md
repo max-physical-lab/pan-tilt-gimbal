@@ -1,6 +1,6 @@
 # SERVO42D 雲台 CAN 控制
 
-`src/gimbalctl/gimbal_can.py` 與 `tools/gimbal_can_probe.py` 是 Pi 端的最小控制層，
+`src/gimbalctl/can/bus.py` 與 `tools/gimbal_can_probe.py` 是 Pi 端的最小控制層，
 使用 CANable 的 SLCAN 介面，不依賴 `can-utils` 或 `python-can`。
 
 ## 連線狀態與 CAN 擁有者
@@ -116,7 +116,7 @@ repo 提供 `pan-tilt-gimbal-gpio-safe-off.service`，預期在開機時把 GPIO
 
 ### 單一 CAN 接收分派器與高頻 Encoder 基礎設施
 
-`src/gimbalctl/can_rx_dispatcher.py` 提供唯一的 CAN 接收執行緒，將同一個 `SlcanBus` 的回覆分派給同步交易、非阻塞 0x31／0x32 讀回和訂閱者。`src/gimbalctl/encoder_feedback.py` 在此之上管理 0x35 原始累計 Encoder 樣本：每軸保留帶 UTC／monotonic 時戳、序號、回覆來源與相鄰取樣間隔的有限 ring，並統計讀取週期、資料年齡、逾時、錯誤、回壓和 ring 覆寫。這是未扣 0x92 零點偏移的馬達軸原始計數；它不會自行轉換成平台角度或補償齒輪比。
+`src/gimbalctl/can/rx_dispatcher.py` 提供唯一的 CAN 接收執行緒，將同一個 `SlcanBus` 的回覆分派給同步交易、非阻塞 0x31／0x32 讀回和訂閱者。`src/gimbalctl/encoder/feedback.py` 在此之上管理 0x35 原始累計 Encoder 樣本：每軸保留帶 UTC／monotonic 時戳、序號、回覆來源與相鄰取樣間隔的有限 ring，並統計讀取週期、資料年齡、逾時、錯誤、回壓和 ring 覆寫。這是未扣 0x92 零點偏移的馬達軸原始計數；它不會自行轉換成平台角度或補償齒輪比。
 
 輪詢由控制擁有者呼叫 `EncoderFeedback.request_poll(node_id)`；它只送出一次 0x35 查詢，不等待回覆。每軸最多保留一筆尚未回覆的查詢；控制迴圈可先讀 `latest()`，再送位置命令，最後要求下一筆 Encoder 查詢。同步交易與 0x31／0x32 單向讀回若逾時、遇到格式錯誤，或寫入結果不確定，會把相同 `(CAN ID, 回覆碼)` 隔離至少 250 ms，且不允許立即重試；隔離期間到達的晚回覆會被丟棄並計入 `quarantined_frames`。清理 auto-return 時可等待隔離到期後再送停用命令。SERVO42D 回覆沒有交易序號，隔離只能涵蓋已設定的延遲範圍；超過隔離窗才到的舊回覆仍無法精確分辨，不能宣稱協定有精確交易配對。
 
@@ -128,7 +128,7 @@ SIGTERM 會進入與 KeyboardInterrupt 相同的收尾路徑。關閉一開始�
 
 repo 內的 `pan-tilt-gimbal-api.service` 與 `pan-tilt-gimbal-control.service` 範本都設為 `TimeoutStopSec=90`，為上述 75 秒的保守明確等待留出至少 15 秒餘裕。API 範本目前啟動 facade，control 範本目前啟動 split core；支援的 monolithic release 也可能由 API service 執行同一份 `ApiState.close()`。兩份範本的設定只說明 repo 交付的停止期限，不證明 Lyra 現在安裝或運行哪個 owner／unit。這兩個 unit 檔目前不在受支援 control-runtime release 的精確 artifact closure 內，且 API component 的 apply 不受支援；本次 unit 變更只更新 repo source，不能經目前 release 流程部署。90 秒也不是硬上限：systemd 到期強制終止，或 lock、在途 CAN transaction、HTTP worker drain 超時，都不代表 clean close。GPIO17 低時則記錄並保留 `unknown` 後釋放 RX／bus，不聲稱裝置設定已確認停用。重試期限用完仍沒有 ACK，shutdown 結果是不確定。自動回傳頻率受驅動器、CAN 仲裁和其他同 ID 回覆影響，設定週期不等於實際收到週期。
 
-現有 monolithic `ApiState.bus_session()` 會在同一個 `SlcanBus` 上組裝並管理 `CanOwnerRuntime`、單一 `CanRxDispatcher`、`EncoderFeedback` 和有界 TX 入口；沒有第二個序列埠讀取者。唯一的額外程序是 F5 定時子程序（`src/gimbalctl/f5_pacer.py`）：它繼承同一個 tty fd，只負責寫入；附掛期間是唯一的寫入者，`SlcanBus.send` 會把每一幀 relay 給它。非唯讀 opcode（0x00、0x01、0x30–0x3F 以外）會先 fence 該節點已排入的串流幀。子程序在 `drop()` 中先於 owner 與 bus 關閉，因為它持有 fd 的期間 flock 不會釋放，bus 無法重開。設計與失效語意見 [`gimbal-motion-control-design.md`](gimbal-motion-control-design.md)。無子程序時（`GIMBAL_F5_PACER=0` 或啟動失敗），每個位置 tick 先發最新 F5，再記錄前一筆已收 Encoder 快照，最後才盡力排下一筆 0x35 輪詢；有子程序時，F5 已提前排入，迴圈每趟只做遙測與輪詢。輪詢遇到 TX 忙碌會立即丟棄；輪詢寫入預算最多佔該 tick 週期 10%，並且不超過距下一 tick 餘裕的一半；每軸最多一筆輪詢待回覆。預算不足時不發 query。SLCAN 的 TX lock 等待和實際寫入共用 caller timeout。此快照是可追溯 telemetry，沒有回饋到 trajectory planner，不能稱作閉迴路控制。RX 執行緒持續分派 0x35，狀態與原始實驗讀值保留實收 UTC／monotonic 時間、序號、來源和 age。F5 和輪詢寫入耗時由 TX snapshot 分開統計。
+現有 monolithic `ApiState.bus_session()` 會在同一個 `SlcanBus` 上組裝並管理 `CanOwnerRuntime`、單一 `CanRxDispatcher`、`EncoderFeedback` 和有界 TX 入口；沒有第二個序列埠讀取者。唯一的額外程序是 F5 定時子程序（`src/gimbalctl/can/f5_pacer.py`）：它繼承同一個 tty fd，只負責寫入；附掛期間是唯一的寫入者，`SlcanBus.send` 會把每一幀 relay 給它。非唯讀 opcode（0x00、0x01、0x30–0x3F 以外）會先 fence 該節點已排入的串流幀。子程序在 `drop()` 中先於 owner 與 bus 關閉，因為它持有 fd 的期間 flock 不會釋放，bus 無法重開。設計與失效語意見 [`gimbal-motion-control-design.md`](gimbal-motion-control-design.md)。無子程序時（`GIMBAL_F5_PACER=0` 或啟動失敗），每個位置 tick 先發最新 F5，再記錄前一筆已收 Encoder 快照，最後才盡力排下一筆 0x35 輪詢；有子程序時，F5 已提前排入，迴圈每趟只做遙測與輪詢。輪詢遇到 TX 忙碌會立即丟棄；輪詢寫入預算最多佔該 tick 週期 10%，並且不超過距下一 tick 餘裕的一半；每軸最多一筆輪詢待回覆。預算不足時不發 query。SLCAN 的 TX lock 等待和實際寫入共用 caller timeout。此快照是可追溯 telemetry，沒有回饋到 trajectory planner，不能稱作閉迴路控制。RX 執行緒持續分派 0x35，狀態與原始實驗讀值保留實收 UTC／monotonic 時間、序號、來源和 age。F5 和輪詢寫入耗時由 TX snapshot 分開統計。
 
 RX dispatcher、Encoder feedback、TX scheduler 與 owner 的 monotonic deadline 使用同一個可注入時鐘邊界；正式運行預設仍是系統 monotonic clock。這讓 deadline、回覆隔離窗、late-response 判定及寫入時間戳能在離線測試中以可控時間重現。執行緒的 condition wait 與邏輯 deadline 分開；測試可注入推進假時鐘的 waiter，無回覆 timeout 和 quarantine 到期仍會確定結束。被隔離的 response key 不會再送交任何訂閱者，隔離到期後才恢復分派；這不增加 SERVO42D 回覆的交易序號，也不改變實機協定。
 

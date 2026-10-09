@@ -5,13 +5,13 @@ from dataclasses import replace
 
 import pytest
 
-from gimbalctl.position_stream_filter import (
+from gimbalctl.position_stream.filter import (
     FilterResetReason,
     PositionStreamInputFilter,
     PositionStreamJumpRejected,
 )
-from gimbalctl.position_stream_intent import PositionStreamIntent, PositionStreamQuality
-from gimbalctl.position_stream_mailbox import LatestPositionStreamMailbox
+from gimbalctl.position_stream.intent import PositionStreamIntent, PositionStreamQuality
+from gimbalctl.position_stream.mailbox import LatestPositionStreamMailbox
 
 
 def intent(

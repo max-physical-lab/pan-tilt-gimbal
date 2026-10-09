@@ -7,7 +7,7 @@ import time
 from collections.abc import Callable
 from typing import TYPE_CHECKING
 
-from gimbalctl.phase1_candidate_control import Phase1CandidateControlPort
+from gimbalctl.phase1.candidate.control import Phase1CandidateControlPort
 
 if TYPE_CHECKING:
     from phase1_candidate_evidence import Phase1CandidateEvidence

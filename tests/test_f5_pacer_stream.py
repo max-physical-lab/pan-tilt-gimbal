@@ -4,10 +4,10 @@ import threading
 
 import pytest
 
-from gimbalctl.f5_pacer import F5_PACER_PLAN_AHEAD_SECONDS, STATUS_ERROR, STATUS_FENCED, STATUS_SENT, F5PacerError, FrameReceipt, StreamFrame
-from gimbalctl.f5_pacer_stream import PacedF5Stream, encode_setpoint
-from gimbalctl.gimbal_can import absolute_motion_command, parse_slcan
-from gimbalctl.motion_runtime import PlannedMotionRuntime
+from gimbalctl.can.f5_pacer import F5_PACER_PLAN_AHEAD_SECONDS, STATUS_ERROR, STATUS_FENCED, STATUS_SENT, F5PacerError, FrameReceipt, StreamFrame
+from gimbalctl.can.f5_pacer_stream import PacedF5Stream, encode_setpoint
+from gimbalctl.can.bus import absolute_motion_command, parse_slcan
+from gimbalctl.motion.runtime import PlannedMotionRuntime
 
 MS = 1_000_000
 PERIOD = 0.002

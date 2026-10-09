@@ -3,9 +3,9 @@ from __future__ import annotations
 import hashlib
 from pathlib import Path
 
-from gimbalctl.phase1_study_archive import Phase1StudyArchive
-from gimbalctl.phase1_study_archive_verification import verify_phase1_study_archive
-from gimbalctl.phase1_study_archive_reader import MAX_JSONL_RECORD_BYTES, _read_jsonl
+from gimbalctl.phase1.archive.store import Phase1StudyArchive
+from gimbalctl.phase1.archive.verification import verify_phase1_study_archive
+from gimbalctl.phase1.archive.reader import MAX_JSONL_RECORD_BYTES, _read_jsonl
 
 
 def test_verifier_rejects_unknown_schema_and_extra_artifact(tmp_path: Path) -> None:

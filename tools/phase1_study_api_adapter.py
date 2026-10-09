@@ -4,8 +4,8 @@ from __future__ import annotations
 
 from typing import Any
 
-from gimbalctl.monolithic_can_owner_control import CanOwnerBinding, JsonMapping
-from gimbalctl.operator_motion_path import (
+from gimbalctl.can.owner_control import CanOwnerBinding, JsonMapping
+from gimbalctl.motion.operator_path import (
     PlannerPathMetrics,
     planner_path_metrics,
 )

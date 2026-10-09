@@ -4,7 +4,7 @@ import subprocess
 
 import pytest
 
-from gimbalctl.gpio import PinctrlLine
+from gimbalctl.hardware.gpio import PinctrlLine
 
 
 def test_pinctrl_line_reads_active_high_level(monkeypatch) -> None:
@@ -14,7 +14,7 @@ def test_pinctrl_line_reads_active_high_level(monkeypatch) -> None:
             args, 0, stdout="GPIO27 : op dh | hi // GPIO27 = 1\n", stderr=""
         )
 
-    monkeypatch.setattr("gimbalctl.gpio.subprocess.run", fake_run)
+    monkeypatch.setattr("gimbalctl.hardware.gpio.subprocess.run", fake_run)
     state = PinctrlLine(27, executable="/fake/pinctrl").read()
     assert state.pin == 27
     assert state.physical_level == 1
@@ -32,7 +32,7 @@ def test_pinctrl_line_sets_active_high_low(monkeypatch) -> None:
             )
         return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
 
-    monkeypatch.setattr("gimbalctl.gpio.subprocess.run", fake_run)
+    monkeypatch.setattr("gimbalctl.hardware.gpio.subprocess.run", fake_run)
     state = PinctrlLine(17, executable="/fake/pinctrl").set(False)
     assert state.logical_on is False
     assert calls == [["/fake/pinctrl", "set", "17", "op", "dl"], ["/fake/pinctrl", "get", "17"]]

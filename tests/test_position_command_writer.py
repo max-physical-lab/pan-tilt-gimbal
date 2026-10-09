@@ -4,7 +4,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from gimbalctl.can_tx_scheduler import PositionWriteReceipt
+from gimbalctl.can.tx_scheduler import PositionWriteReceipt
 from position_command_writer import PositionCommandWriter
 
 

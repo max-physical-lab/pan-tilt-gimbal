@@ -4,8 +4,8 @@ from http import HTTPStatus
 
 import pytest
 
-from gimbalctl.phase1_study_path import TORQUE_RELEASE_CANARY_CONFIRMATION
-from gimbalctl.phase1_study_coordinator_contracts import StudyStage
+from gimbalctl.phase1.path import TORQUE_RELEASE_CANARY_CONFIRMATION
+from gimbalctl.phase1.coordinator_contracts import StudyStage
 from tools import phase1_study_routes
 
 

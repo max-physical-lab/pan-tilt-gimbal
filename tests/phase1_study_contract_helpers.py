@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from gimbalctl.phase1_study_path import (
+from gimbalctl.phase1.path import (
     CapturedEncoderReference,
     PanTiltWaypoint,
     Phase1StudyPath,

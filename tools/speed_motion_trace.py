@@ -19,7 +19,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Protocol
 
-from gimbalctl.gimbal_can import GimbalCanError
+from gimbalctl.can.bus import GimbalCanError
 
 
 class LeaseState(Protocol):

@@ -6,7 +6,7 @@ from dataclasses import dataclass
 import math
 from typing import TypeAlias
 
-from .model import finite_number
+from gimbalctl.display.model import finite_number
 
 
 Vector3: TypeAlias = tuple[float, float, float]

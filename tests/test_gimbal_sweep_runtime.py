@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from gimbalctl.gimbal_sweep_runtime import SineSweepRuntime, SweepRuntimeError
+from gimbalctl.sweep.runtime import SineSweepRuntime, SweepRuntimeError
 
 
 def _runtime(
@@ -542,7 +542,7 @@ def test_runtime_allows_one_stale_imu_check_but_fails_on_second_and_resets(tmp_p
 
 
 def test_pilot_speed_lease_is_renewed_throughout_pulse(tmp_path: Path, monkeypatch) -> None:
-    import gimbalctl.gimbal_sweep_runtime as sweep_runtime
+    import gimbalctl.sweep.runtime as sweep_runtime
 
     runtime, sent, _active = _runtime(tmp_path)
     renewals: list[int | None] = []
@@ -561,7 +561,7 @@ def test_f5_position_pilot_renews_short_lease_while_waiting_for_encoder(
 ) -> None:
     import time
 
-    import gimbalctl.gimbal_sweep_runtime as sweep_runtime
+    import gimbalctl.sweep.runtime as sweep_runtime
 
     runtime, _sent, _active = _runtime(tmp_path)
     monkeypatch.setattr(sweep_runtime, "PILOT_LEASE_RENEW_INTERVAL_SECONDS", 0.01)

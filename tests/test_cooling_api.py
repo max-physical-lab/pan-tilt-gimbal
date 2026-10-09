@@ -6,8 +6,8 @@ from urllib.request import Request, urlopen
 
 import pytest
 
-from gimbalctl.cooling_api import cooling_view
-from gimbalctl.fan import PWM_PERIOD_NS
+from gimbalctl.hardware.cooling_api import cooling_view
+from gimbalctl.hardware.fan import PWM_PERIOD_NS
 from test_fan_api import running_server
 
 
@@ -137,7 +137,7 @@ class ProbeController:
 
 
 def test_history_records_ages_and_bucket_averages_per_probe_and_fan() -> None:
-    from gimbalctl.cooling_api import CoolingHistory
+    from gimbalctl.hardware.cooling_api import CoolingHistory
 
     clock, controller = SteppedClock(), ProbeController()
     history = CoolingHistory("motor", controller, interval=0.5, seconds=100, clock=clock)
@@ -155,7 +155,7 @@ def test_history_records_ages_and_bucket_averages_per_probe_and_fan() -> None:
 
 
 def test_history_ring_is_bounded_and_a_failing_controller_leaves_a_gap() -> None:
-    from gimbalctl.cooling_api import CoolingHistory
+    from gimbalctl.hardware.cooling_api import CoolingHistory
 
     class Broken:
         def status(self) -> dict:
@@ -175,7 +175,7 @@ def test_history_ring_is_bounded_and_a_failing_controller_leaves_a_gap() -> None
 def test_history_survives_a_restart_through_the_disk_file(tmp_path) -> None:
     import json as _json
 
-    from gimbalctl.cooling_api import CoolingHistory
+    from gimbalctl.hardware.cooling_api import CoolingHistory
 
     path = tmp_path / "state" / "history.jsonl"
     clock, controller = SteppedClock(), ProbeController()
@@ -206,7 +206,7 @@ def test_history_survives_a_restart_through_the_disk_file(tmp_path) -> None:
 
 
 def test_history_file_trims_itself_and_an_unwritable_path_never_raises(tmp_path) -> None:
-    from gimbalctl.cooling_api import CoolingHistory
+    from gimbalctl.hardware.cooling_api import CoolingHistory
 
     clock, controller = SteppedClock(), ProbeController()
     path = tmp_path / "h.jsonl"

@@ -3,8 +3,8 @@ from __future__ import annotations
 import pytest
 
 import can_bus_session
-from gimbalctl.encoder_feedback import AutoReturnCleanupError
-from gimbalctl.gpio import GpioError
+from gimbalctl.encoder.feedback import AutoReturnCleanupError
+from gimbalctl.hardware.gpio import GpioError
 
 
 class FakeBus:

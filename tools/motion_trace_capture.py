@@ -5,8 +5,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Mapping
 
-from gimbalctl.motion_feedback_cycle import MotionFeedbackCycle, MotionReadbackCycleStatus
-from gimbalctl.monolithic_can_owner_control import MonolithicCanOwnerControlPort
+from gimbalctl.motion.feedback_cycle import MotionFeedbackCycle, MotionReadbackCycleStatus
+from gimbalctl.can.owner_control import MonolithicCanOwnerControlPort
 
 
 MAX_CAPTURE_ROWS_PER_STREAM = 100_000

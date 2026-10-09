@@ -11,7 +11,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from gimbalctl.motion_speed_ladder_archive import MotionSpeedLadderArchiveReader  # noqa: E402
+from gimbalctl.motion.studies.speed_ladder_archive import MotionSpeedLadderArchiveReader  # noqa: E402
 
 
 def _session(root: Path) -> tuple[MotionSpeedLadderArchiveReader, str, Path]:

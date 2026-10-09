@@ -35,7 +35,7 @@ from urllib.parse import parse_qs, urlparse
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from gimbalctl.gimbal_can import (  # noqa: E402
+from gimbalctl.can.bus import (  # noqa: E402
     DEFAULT_ENCODER_COUNTS_PER_REVOLUTION,
     CanProtocolError,
     CanTimeout,
@@ -43,23 +43,23 @@ from gimbalctl.gimbal_can import (  # noqa: E402
     SlcanBus,
     find_canable_channel,
 )
-from gimbalctl.mutation_idempotency import MutationIdempotencyGate, validate_idempotency_key  # noqa: E402
-from gimbalctl.can_owner_runtime import (  # noqa: E402
+from gimbalctl.service.mutation_idempotency import MutationIdempotencyGate, validate_idempotency_key  # noqa: E402
+from gimbalctl.can.owner_runtime import (  # noqa: E402
     CanOwnerRuntime,
     encoder_poll_write_budget_seconds,
     read_raw_encoder_observation,
     send_position_setpoint,
 )
-from gimbalctl.can_tx_scheduler import PositionWriteReceipt  # noqa: E402
-from gimbalctl.f5_pacer import F5Pacer, F5PacerError  # noqa: E402
-from gimbalctl.f5_pacer_stream import F5_PACER_REFILL_SECONDS, PacedF5Stream  # noqa: E402
-from gimbalctl.status_response_cache import StatusResponseCache  # noqa: E402
-from gimbalctl.encoder_velocity import EncoderVelocityEstimator, EncoderVelocityTracker  # noqa: E402
-from gimbalctl.encoder_feedback import AutoReturnCleanupError  # noqa: E402
-from gimbalctl.stationary_encoder_capture import StationaryEncoderCaptureService  # noqa: E402
-from gimbalctl.auto_return_encoder_capture import AutoReturnEncoderCaptureService  # noqa: E402
-from gimbalctl.stationary_capture_preflight_evidence import PreflightFailureCode  # noqa: E402
-from gimbalctl.stationary_capture_preflight_probe import collect_stationary_preflight_probe  # noqa: E402
+from gimbalctl.can.tx_scheduler import PositionWriteReceipt  # noqa: E402
+from gimbalctl.can.f5_pacer import F5Pacer, F5PacerError  # noqa: E402
+from gimbalctl.can.f5_pacer_stream import F5_PACER_REFILL_SECONDS, PacedF5Stream  # noqa: E402
+from gimbalctl.service.status_response_cache import StatusResponseCache  # noqa: E402
+from gimbalctl.encoder.velocity import EncoderVelocityEstimator, EncoderVelocityTracker  # noqa: E402
+from gimbalctl.encoder.feedback import AutoReturnCleanupError  # noqa: E402
+from gimbalctl.encoder.stationary_capture import StationaryEncoderCaptureService  # noqa: E402
+from gimbalctl.encoder.auto_return_capture import AutoReturnEncoderCaptureService  # noqa: E402
+from gimbalctl.encoder.stationary_preflight_evidence import PreflightFailureCode  # noqa: E402
+from gimbalctl.encoder.stationary_preflight_probe import collect_stationary_preflight_probe  # noqa: E402
 import encoder_auto_return_capture_routes  # noqa: E402
 import encoder_poll_capture_routes  # noqa: E402
 import phase1_candidate_routes  # noqa: E402
@@ -80,36 +80,36 @@ from position_control_service import (  # noqa: E402
     PositionControlServicePorts,
 )
 from speed_lease_registry import SpeedLeaseRegistry  # noqa: E402
-from gimbalctl.axis_calibration import (  # noqa: E402
+from gimbalctl.motion.axis_calibration import (  # noqa: E402
     PAN_GEAR_REDUCTION_RATIO,
     motor_degrees_to_platform_degrees,
     motor_rpm_to_platform_degrees_per_second,
     platform_scale_payload,
 )
-from gimbalctl.speed_units import (  # noqa: E402
+from gimbalctl.motion.speed_units import (  # noqa: E402
     F6SpeedCommand,
     motor_rpm_to_platform_rad_s,
     platform_rad_s_to_f6,
 )
-from gimbalctl.gpio import GpioError, GpioState, PinctrlLine  # noqa: E402
-from gimbalctl.gimbal_sweep_runtime import (  # noqa: E402
+from gimbalctl.hardware.gpio import GpioError, GpioState, PinctrlLine  # noqa: E402
+from gimbalctl.sweep.runtime import (  # noqa: E402
     EXPERIMENT_SPEED_LEASE_SECONDS,
     F5_ACCELERATION,
     F6_ACCELERATION,
     SineSweepRuntime,
     SweepRuntimeError,
 )
-from gimbalctl.motion_speed_ladder_archive import MotionSpeedLadderArchiveReader  # noqa: E402
-from gimbalctl.motion_duration_study_archive import MotionDurationStudyArchiveReader  # noqa: E402
-from gimbalctl.motion_runtime import (  # noqa: E402
+from gimbalctl.motion.studies.speed_ladder_archive import MotionSpeedLadderArchiveReader  # noqa: E402
+from gimbalctl.motion.studies.duration_archive import MotionDurationStudyArchiveReader  # noqa: E402
+from gimbalctl.motion.runtime import (  # noqa: E402
     POSITION_FEEDBACK_INTERVAL_SECONDS,
     POSITION_KEEPALIVE_SECONDS,
     PlannedMotionRuntime,
 )
-from gimbalctl.motion_feedback_cycle import MotionReadbackCycleStatus  # noqa: E402
-from gimbalctl.position_controller import POSITION_STOPPED_FEEDBACK_MAX_AGE_SECONDS  # noqa: E402
-from gimbalctl.motion_feedback_cycle_capture import capture_motion_feedback_cycle  # noqa: E402
-from gimbalctl.release_identity import runtime_release_identity  # noqa: E402
+from gimbalctl.motion.feedback_cycle import MotionReadbackCycleStatus  # noqa: E402
+from gimbalctl.motion.position_controller import POSITION_STOPPED_FEEDBACK_MAX_AGE_SECONDS  # noqa: E402
+from gimbalctl.motion.feedback_cycle_capture import capture_motion_feedback_cycle  # noqa: E402
+from gimbalctl.service.release_identity import runtime_release_identity  # noqa: E402
 import gimbal_camera_host  # noqa: E402
 from control_event_journal import ControlEventJournal  # noqa: E402
 from speed_motion_trace import (  # noqa: E402
@@ -156,75 +156,75 @@ def _is_control_mutation_path(path: str) -> bool:
 
 CONTROL_RUNTIME_ARTIFACT_PATHS = (
     ROOT / "src" / "gimbalctl" / "__init__.py",
-    ROOT / "src" / "gimbalctl" / "axis_calibration.py",
-    ROOT / "src" / "gimbalctl" / "speed_units.py",
-    ROOT / "src" / "gimbalctl" / "can_owner_runtime.py",
-    ROOT / "src" / "gimbalctl" / "can_rx_dispatcher.py",
-    ROOT / "src" / "gimbalctl" / "can_tx_scheduler.py",
-    ROOT / "src" / "gimbalctl" / "encoder_feedback.py",
-    ROOT / "src" / "gimbalctl" / "encoder_velocity.py",
-    ROOT / "src" / "gimbalctl" / "gimbal_can.py",
-    ROOT / "src" / "gimbalctl" / "gimbal_sweep.py",
-    ROOT / "src" / "gimbalctl" / "gimbal_sweep_runtime.py",
-    ROOT / "src" / "gimbalctl" / "gpio.py",
-    ROOT / "src" / "gimbalctl" / "axis_planner.py",
-    ROOT / "src" / "gimbalctl" / "coordinated_planner.py",
-    ROOT / "src" / "gimbalctl" / "coordinated_path_planning.py",
-    ROOT / "src" / "gimbalctl" / "axis_position_state.py",
-    ROOT / "src" / "gimbalctl" / "motion_profiles.py",
-    ROOT / "src" / "gimbalctl" / "motion_types.py",
-    ROOT / "src" / "gimbalctl" / "motion_runtime.py",
-    ROOT / "src" / "gimbalctl" / "motion_feedback_cycle.py",
-    ROOT / "src" / "gimbalctl" / "motion_feedback_cycle_capture.py",
-    ROOT / "src" / "gimbalctl" / "motion_axis_profiles.py",
-    ROOT / "src" / "gimbalctl" / "position_feedback.py",
-    ROOT / "src" / "gimbalctl" / "position_coordinates.py",
-    ROOT / "src" / "gimbalctl" / "position_controller.py",
-    ROOT / "src" / "gimbalctl" / "motion_snapshot.py",
-    ROOT / "src" / "gimbalctl" / "motion_trace.py",
-    ROOT / "src" / "gimbalctl" / "coordinated_retarget.py",
-    ROOT / "src" / "gimbalctl" / "operator_motion_path.py",
-    ROOT / "src" / "gimbalctl" / "pointing_geometry.py",
-    ROOT / "src" / "gimbalctl" / "trajectory_polynomial.py",
-    ROOT / "src" / "gimbalctl" / "f5_feedforward.py",
-    ROOT / "src" / "gimbalctl" / "f5_pacer.py",
-    ROOT / "src" / "gimbalctl" / "f5_pacer_stream.py",
-    ROOT / "src" / "gimbalctl" / "status_response_cache.py",
-    ROOT / "src" / "gimbalctl" / "motion_speed_ladder_archive.py",
-    ROOT / "src" / "gimbalctl" / "motion_duration_study_archive.py",
-    ROOT / "src" / "gimbalctl" / "mutation_idempotency.py",
-    ROOT / "src" / "gimbalctl" / "release_identity.py",
-    ROOT / "src" / "gimbalctl" / "phase1_study_archive.py",
-    ROOT / "src" / "gimbalctl" / "phase1_study_archive_reader.py",
-    ROOT / "src" / "gimbalctl" / "phase1_study_archive_sealing.py",
-    ROOT / "src" / "gimbalctl" / "phase1_study_archive_verification.py",
-    ROOT / "src" / "gimbalctl" / "phase1_study_capture_session.py",
-    ROOT / "src" / "gimbalctl" / "phase1_study_encoder_capture.py",
-    ROOT / "src" / "gimbalctl" / "phase1_study_encoder_evidence.py",
-    ROOT / "src" / "gimbalctl" / "phase1_study_evidence_session.py",
-    ROOT / "src" / "gimbalctl" / "phase1_study_evidence_archive.py",
-    ROOT / "src" / "gimbalctl" / "phase1_study_evidence_archive_schema.py",
-    ROOT / "src" / "gimbalctl" / "phase1_study_evidence_window.py",
-    ROOT / "src" / "gimbalctl" / "phase1_study_evidence_reducer.py",
-    ROOT / "src" / "gimbalctl" / "phase1_study_motion_acceptance.py",
-    ROOT / "src" / "gimbalctl" / "phase1_study_rate_qualification.py",
-    ROOT / "src" / "gimbalctl" / "phase1_study_rate_workflow.py",
-    ROOT / "src" / "gimbalctl" / "phase1_study_path.py",
-    ROOT / "src" / "gimbalctl" / "phase1_study_search_policy.py",
-    ROOT / "src" / "gimbalctl" / "phase1_study_session_ports.py",
-    ROOT / "src" / "gimbalctl" / "phase1_study_session_recorder.py",
-    ROOT / "src" / "gimbalctl" / "phase1_candidate_session.py",
-    ROOT / "src" / "gimbalctl" / "phase1_candidate_control.py",
-    ROOT / "src" / "gimbalctl" / "monolithic_can_owner_control.py",
-    ROOT / "src" / "gimbalctl" / "phase1_study_control.py",
-    ROOT / "src" / "gimbalctl" / "phase1_study_coordinator.py",
-    ROOT / "src" / "gimbalctl" / "phase1_study_coordinator_contracts.py",
-    ROOT / "src" / "gimbalctl" / "phase1_study_tref_search.py",
-    ROOT / "src" / "gimbalctl" / "phase1_study_application.py",
-    ROOT / "src" / "gimbalctl" / "stationary_encoder_capture.py",
-    ROOT / "src" / "gimbalctl" / "stationary_capture_preflight_evidence.py",
-    ROOT / "src" / "gimbalctl" / "stationary_capture_preflight_probe.py",
-    ROOT / "src" / "gimbalctl" / "auto_return_encoder_capture.py",
+    ROOT / "src" / "gimbalctl" / "motion" / "axis_calibration.py",
+    ROOT / "src" / "gimbalctl" / "motion" / "speed_units.py",
+    ROOT / "src" / "gimbalctl" / "can" / "owner_runtime.py",
+    ROOT / "src" / "gimbalctl" / "can" / "rx_dispatcher.py",
+    ROOT / "src" / "gimbalctl" / "can" / "tx_scheduler.py",
+    ROOT / "src" / "gimbalctl" / "encoder" / "feedback.py",
+    ROOT / "src" / "gimbalctl" / "encoder" / "velocity.py",
+    ROOT / "src" / "gimbalctl" / "can" / "bus.py",
+    ROOT / "src" / "gimbalctl" / "sweep" / "analysis.py",
+    ROOT / "src" / "gimbalctl" / "sweep" / "runtime.py",
+    ROOT / "src" / "gimbalctl" / "hardware" / "gpio.py",
+    ROOT / "src" / "gimbalctl" / "motion" / "axis_planner.py",
+    ROOT / "src" / "gimbalctl" / "motion" / "coordinated_planner.py",
+    ROOT / "src" / "gimbalctl" / "motion" / "coordinated_path_planning.py",
+    ROOT / "src" / "gimbalctl" / "motion" / "axis_position_state.py",
+    ROOT / "src" / "gimbalctl" / "motion" / "profiles.py",
+    ROOT / "src" / "gimbalctl" / "motion" / "value_types.py",
+    ROOT / "src" / "gimbalctl" / "motion" / "runtime.py",
+    ROOT / "src" / "gimbalctl" / "motion" / "feedback_cycle.py",
+    ROOT / "src" / "gimbalctl" / "motion" / "feedback_cycle_capture.py",
+    ROOT / "src" / "gimbalctl" / "motion" / "axis_profiles.py",
+    ROOT / "src" / "gimbalctl" / "motion" / "position_feedback.py",
+    ROOT / "src" / "gimbalctl" / "motion" / "position_coordinates.py",
+    ROOT / "src" / "gimbalctl" / "motion" / "position_controller.py",
+    ROOT / "src" / "gimbalctl" / "motion" / "snapshot.py",
+    ROOT / "src" / "gimbalctl" / "motion" / "send_trace.py",
+    ROOT / "src" / "gimbalctl" / "motion" / "coordinated_retarget.py",
+    ROOT / "src" / "gimbalctl" / "motion" / "operator_path.py",
+    ROOT / "src" / "gimbalctl" / "motion" / "pointing_geometry.py",
+    ROOT / "src" / "gimbalctl" / "motion" / "trajectory_polynomial.py",
+    ROOT / "src" / "gimbalctl" / "motion" / "f5_feedforward.py",
+    ROOT / "src" / "gimbalctl" / "can" / "f5_pacer.py",
+    ROOT / "src" / "gimbalctl" / "can" / "f5_pacer_stream.py",
+    ROOT / "src" / "gimbalctl" / "service" / "status_response_cache.py",
+    ROOT / "src" / "gimbalctl" / "motion" / "studies" / "speed_ladder_archive.py",
+    ROOT / "src" / "gimbalctl" / "motion" / "studies" / "duration_archive.py",
+    ROOT / "src" / "gimbalctl" / "service" / "mutation_idempotency.py",
+    ROOT / "src" / "gimbalctl" / "service" / "release_identity.py",
+    ROOT / "src" / "gimbalctl" / "phase1" / "archive" / "store.py",
+    ROOT / "src" / "gimbalctl" / "phase1" / "archive" / "reader.py",
+    ROOT / "src" / "gimbalctl" / "phase1" / "archive" / "sealing.py",
+    ROOT / "src" / "gimbalctl" / "phase1" / "archive" / "verification.py",
+    ROOT / "src" / "gimbalctl" / "phase1" / "capture_session.py",
+    ROOT / "src" / "gimbalctl" / "phase1" / "encoder" / "capture.py",
+    ROOT / "src" / "gimbalctl" / "phase1" / "encoder" / "evidence.py",
+    ROOT / "src" / "gimbalctl" / "phase1" / "evidence" / "session.py",
+    ROOT / "src" / "gimbalctl" / "phase1" / "archive" / "evidence.py",
+    ROOT / "src" / "gimbalctl" / "phase1" / "archive" / "evidence_schema.py",
+    ROOT / "src" / "gimbalctl" / "phase1" / "evidence" / "window.py",
+    ROOT / "src" / "gimbalctl" / "phase1" / "evidence" / "reducer.py",
+    ROOT / "src" / "gimbalctl" / "phase1" / "motion_acceptance.py",
+    ROOT / "src" / "gimbalctl" / "phase1" / "rate" / "qualification.py",
+    ROOT / "src" / "gimbalctl" / "phase1" / "rate" / "workflow.py",
+    ROOT / "src" / "gimbalctl" / "phase1" / "path.py",
+    ROOT / "src" / "gimbalctl" / "phase1" / "search_policy.py",
+    ROOT / "src" / "gimbalctl" / "phase1" / "session_ports.py",
+    ROOT / "src" / "gimbalctl" / "phase1" / "session_recorder.py",
+    ROOT / "src" / "gimbalctl" / "phase1" / "candidate" / "session.py",
+    ROOT / "src" / "gimbalctl" / "phase1" / "candidate" / "control.py",
+    ROOT / "src" / "gimbalctl" / "can" / "owner_control.py",
+    ROOT / "src" / "gimbalctl" / "phase1" / "control.py",
+    ROOT / "src" / "gimbalctl" / "phase1" / "coordinator.py",
+    ROOT / "src" / "gimbalctl" / "phase1" / "coordinator_contracts.py",
+    ROOT / "src" / "gimbalctl" / "phase1" / "tref_search.py",
+    ROOT / "src" / "gimbalctl" / "phase1" / "application.py",
+    ROOT / "src" / "gimbalctl" / "encoder" / "stationary_capture.py",
+    ROOT / "src" / "gimbalctl" / "encoder" / "stationary_preflight_evidence.py",
+    ROOT / "src" / "gimbalctl" / "encoder" / "stationary_preflight_probe.py",
+    ROOT / "src" / "gimbalctl" / "encoder" / "auto_return_capture.py",
     ROOT / "tools" / "can_bus_session.py",
     ROOT / "tools" / "encoder_capture_coordinator.py",
     ROOT / "tools" / "speed_lease_registry.py",

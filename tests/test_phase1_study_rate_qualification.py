@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import pytest
 
-from gimbalctl.phase1_study_rate_qualification import (
+from gimbalctl.phase1.rate.qualification import (
     RATE_TRIALS_PER_LEVEL,
     RateQualificationEvidence,
     assess_rate_qualification,

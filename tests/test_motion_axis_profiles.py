@@ -5,7 +5,7 @@ import math
 
 import pytest
 
-from gimbalctl.motion_axis_profiles import (
+from gimbalctl.motion.axis_profiles import (
     EXPERIMENT_F5_SPEED_COMMAND_SCALE,
     F5_SPEED_PARAMETER_BASE_SUBDIVISION,
     MAX_CONFIGURABLE_POSITION_SPEED_DPS,

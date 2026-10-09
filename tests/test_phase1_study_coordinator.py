@@ -4,8 +4,8 @@ from collections.abc import Callable
 
 import pytest
 
-from gimbalctl.phase1_study_coordinator import Phase1StudyCoordinator
-from gimbalctl.phase1_study_coordinator_contracts import (
+from gimbalctl.phase1.coordinator import Phase1StudyCoordinator
+from gimbalctl.phase1.coordinator_contracts import (
     AxisRateEvidence,
     CandidatePurpose,
     MotionCandidateCancelled,
@@ -19,13 +19,13 @@ from gimbalctl.phase1_study_coordinator_contracts import (
     StudyOutcome,
     StudyStage,
 )
-from gimbalctl.phase1_study_motion_acceptance import (
+from gimbalctl.phase1.motion_acceptance import (
     EndpointAxisEvidence,
     EndpointSample,
     MotionAcceptanceEvidence,
     MotionAxis,
 )
-from gimbalctl.phase1_study_rate_qualification import RateQualificationEvidence
+from gimbalctl.phase1.rate.qualification import RateQualificationEvidence
 from phase1_study_contract_helpers import captured_reference, study_path
 
 

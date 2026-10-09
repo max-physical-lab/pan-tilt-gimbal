@@ -4,7 +4,7 @@ import math
 
 import pytest
 
-from gimbalctl.phase1_study_search_policy import (
+from gimbalctl.phase1.search_policy import (
     RefinementStopReason,
     SampleResolutionStatus,
     TRefCandidateFailure,
@@ -15,7 +15,7 @@ from gimbalctl.phase1_study_search_policy import (
     t_ref_sample_floor_seconds,
     t_ref_start_seconds,
 )
-from gimbalctl.phase1_study_motion_acceptance import (
+from gimbalctl.phase1.motion_acceptance import (
     MotionAcceptanceResult,
     MotionAxis,
     MotionFinding,

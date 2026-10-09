@@ -2,9 +2,9 @@ from __future__ import annotations
 
 import pytest
 
-from gimbalctl.coordinated_retarget import CoordinatedRetargetPlanner
-from gimbalctl.coordinated_retarget import _unit_interval_roots
-from gimbalctl.motion_types import AxisLimits
+from gimbalctl.motion.coordinated_retarget import CoordinatedRetargetPlanner
+from gimbalctl.motion.coordinated_retarget import _unit_interval_roots
+from gimbalctl.motion.value_types import AxisLimits
 
 
 def axis_limits() -> AxisLimits:

@@ -12,8 +12,8 @@ import time
 
 import pytest
 
-from gimbalctl import f5_pacer
-from gimbalctl.f5_pacer import (
+from gimbalctl.can import f5_pacer
+from gimbalctl.can.f5_pacer import (
     FENCE_ALL,
     FENCE_NONE,
     STATUS_ERROR,
@@ -33,7 +33,7 @@ from gimbalctl.f5_pacer import (
     fence_code_for,
     write_all,
 )
-from gimbalctl.gimbal_can import (
+from gimbalctl.can.bus import (
     CanFrame,
     SlcanBus,
     absolute_motion_command,

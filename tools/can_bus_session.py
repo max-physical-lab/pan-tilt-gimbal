@@ -7,10 +7,10 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Callable, Iterator, Protocol
 
-from gimbalctl.can_owner_runtime import CanOwnerRuntime
-from gimbalctl.f5_pacer import F5Pacer
-from gimbalctl.gimbal_can import GimbalCanError, SlcanBus
-from gimbalctl.gpio import GpioError
+from gimbalctl.can.owner_runtime import CanOwnerRuntime
+from gimbalctl.can.f5_pacer import F5Pacer
+from gimbalctl.can.bus import GimbalCanError, SlcanBus
+from gimbalctl.hardware.gpio import GpioError
 
 
 class EventRecorder(Protocol):

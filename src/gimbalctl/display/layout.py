@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass
 
-from .canvas import Rect
+from gimbalctl.display.canvas import Rect
 
 
 @dataclass(frozen=True, slots=True)

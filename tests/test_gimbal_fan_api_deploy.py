@@ -244,10 +244,10 @@ def test_changed_overlay_file_is_replaced_for_the_next_boot(tmp_path: Path, monk
 
 
 def _write_release_pins(directory: Path, pins: dict[str, int]) -> None:
-    (directory / "src" / "gimbalctl").mkdir(parents=True)
+    (directory / "src" / "gimbalctl" / "hardware").mkdir(parents=True)
     (directory / "deploy").mkdir()
-    (directory / "src" / "gimbalctl" / "fan_pins.py").write_bytes(
-        (ROOT / "src" / "gimbalctl" / "fan_pins.py").read_bytes()
+    (directory / "src" / "gimbalctl" / "hardware" / "fan_pins.py").write_bytes(
+        (ROOT / "src" / "gimbalctl" / "hardware" / "fan_pins.py").read_bytes()
     )
     (directory / "deploy" / "fan-pins.json").write_text(json.dumps(pins), encoding="utf-8")
 

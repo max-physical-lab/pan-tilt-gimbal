@@ -5,7 +5,7 @@ from __future__ import annotations
 from http import HTTPStatus
 from typing import Any, Mapping, Protocol
 
-from gimbalctl.phase1_candidate_session import Phase1CandidateRequest
+from gimbalctl.phase1.candidate.session import Phase1CandidateRequest
 
 
 class CandidateApiState(Protocol):

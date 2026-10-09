@@ -4,7 +4,7 @@ import math
 
 import pytest
 
-from gimbalctl.speed_units import (
+from gimbalctl.motion.speed_units import (
     F6_MAX_SPEED_RPM,
     motor_rpm_to_platform_rad_s,
     platform_rad_s_to_f6,

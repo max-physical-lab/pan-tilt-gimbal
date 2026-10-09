@@ -9,8 +9,8 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from gimbalctl.monolithic_can_owner_control import CanOwnerBinding, JsonMapping
-from gimbalctl.phase1_study_encoder_capture import EncoderSampleWindowSource
+from gimbalctl.can.owner_control import CanOwnerBinding, JsonMapping
+from gimbalctl.phase1.encoder.capture import EncoderSampleWindowSource
 
 
 class MonolithicCanOwnerAdapter:

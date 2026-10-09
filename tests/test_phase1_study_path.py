@@ -2,13 +2,13 @@ from __future__ import annotations
 
 import pytest
 
-from gimbalctl.motion_axis_profiles import build_motion_axis_profiles
-from gimbalctl.phase1_study_coordinator_contracts import (
+from gimbalctl.motion.axis_profiles import build_motion_axis_profiles
+from gimbalctl.phase1.coordinator_contracts import (
     MotionCandidateCompleted,
     Phase1StudyPlan,
     RateTrialCompleted,
 )
-from gimbalctl.phase1_study_path import (
+from gimbalctl.phase1.path import (
     CapturedEncoderReference,
     PanTiltWaypoint,
     Phase1StudyPath,
@@ -116,7 +116,7 @@ def test_each_request_retains_the_same_immutable_session_path() -> None:
 def test_planner_path_metrics_accept_axis_without_captured_range() -> None:
     """Tilt reports no position range until its reference is captured."""
 
-    from gimbalctl.operator_motion_path import planner_path_metrics
+    from gimbalctl.motion.operator_path import planner_path_metrics
 
     def axis(minimum, maximum):
         return {

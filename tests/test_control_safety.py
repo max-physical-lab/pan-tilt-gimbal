@@ -32,11 +32,11 @@ from gimbal_control_api import (  # noqa: E402
     _readiness_payload,
 )
 from control_event_journal import ControlEventJournal  # noqa: E402
-from gimbalctl.axis_calibration import (  # noqa: E402
+from gimbalctl.motion.axis_calibration import (  # noqa: E402
     PAN_GEAR_REDUCTION_RATIO,
     TILT_GEAR_REDUCTION_RATIO,
 )
-from gimbalctl.motion_runtime import PlannedMotionRuntime  # noqa: E402
+from gimbalctl.motion.runtime import PlannedMotionRuntime  # noqa: E402
 
 
 def test_web_speed_ceiling_matches_servo42d_command_ceiling() -> None:
@@ -757,7 +757,7 @@ def test_one_lost_speed_readback_does_not_cut_motor_power() -> None:
         def read_speed(self, node_id: int, *, timeout: float) -> object:
             self.reads += 1
             if self.reads <= SPEED_VERIFY_ATTEMPTS:
-                from gimbalctl.gimbal_can import CanTimeout
+                from gimbalctl.can.bus import CanTimeout
 
                 raise CanTimeout("injected one-shot readback loss")
             return SimpleNamespace(rpm=120)
@@ -912,7 +912,7 @@ def test_tilt_motion_trace_converts_encoder_rpm_to_platform_rate() -> None:
 def test_motion_trace_backs_off_after_encoder_read_error() -> None:
     class OfflineEncoderBus:
         def read_raw_encoder(self, node_id: int, *, timeout: float) -> object:
-            from gimbalctl.gimbal_can import CanTimeout
+            from gimbalctl.can.bus import CanTimeout
 
             raise CanTimeout("axis temporarily offline")
 
@@ -941,7 +941,7 @@ def test_offline_idle_axis_uses_backoff_but_active_axis_stays_fully_observed() -
         def read_enable(self, node_id: int, *, timeout: float) -> bool:
             self.enable_reads.append((node_id, timeout))
             if node_id == 2:
-                from gimbalctl.gimbal_can import CanTimeout
+                from gimbalctl.can.bus import CanTimeout
 
                 raise CanTimeout("axis not connected")
             return True
@@ -1053,7 +1053,7 @@ def test_repeated_speed_readback_loss_attempts_stop_but_keeps_power_on() -> None
             return None
 
         def read_speed(self, node_id: int, *, timeout: float) -> object:
-            from gimbalctl.gimbal_can import CanTimeout
+            from gimbalctl.can.bus import CanTimeout
 
             raise CanTimeout("injected persistent readback loss")
 
@@ -1079,7 +1079,7 @@ def test_threshold_prefers_verified_stop_and_keeps_power_on() -> None:
             return None
 
         def read_speed(self, node_id: int, *, timeout: float) -> object:
-            from gimbalctl.gimbal_can import CanTimeout
+            from gimbalctl.can.bus import CanTimeout
 
             self.reads += 1
             if self.reads <= SPEED_VERIFY_ATTEMPTS * SPEED_VERIFY_FAILURE_LIMIT:

@@ -4,7 +4,7 @@ from collections import deque
 
 import pytest
 
-from gimbalctl.motion_trace import (
+from gimbalctl.motion.send_trace import (
     FEEDBACK_TRACE_CAPACITY,
     EncoderFeedbackTrace,
     PositionCommandMetrics,

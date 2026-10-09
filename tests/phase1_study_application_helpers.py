@@ -3,9 +3,9 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping
 import json
 
-from gimbalctl.encoder_feedback import EncoderAxisSampleWindow
-from gimbalctl.phase1_study_application import Phase1StudyApplication
-from gimbalctl.phase1_study_coordinator_contracts import (
+from gimbalctl.encoder.feedback import EncoderAxisSampleWindow
+from gimbalctl.phase1.application import Phase1StudyApplication
+from gimbalctl.phase1.coordinator_contracts import (
     AxisRateEvidence,
     MotionCandidateCompleted,
     MotionCandidateRequest,
@@ -14,13 +14,13 @@ from gimbalctl.phase1_study_coordinator_contracts import (
     RateTrialRequest,
     StudyStage,
 )
-from gimbalctl.phase1_study_motion_acceptance import (
+from gimbalctl.phase1.motion_acceptance import (
     EndpointAxisEvidence,
     EndpointSample,
     MotionAcceptanceEvidence,
     MotionAxis,
 )
-from gimbalctl.phase1_study_rate_qualification import RateQualificationEvidence
+from gimbalctl.phase1.rate.qualification import RateQualificationEvidence
 from phase1_study_contract_helpers import captured_reference, study_path
 
 

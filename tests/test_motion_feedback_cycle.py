@@ -2,17 +2,17 @@ from dataclasses import FrozenInstanceError
 
 import pytest
 
-from gimbalctl.motion_feedback_cycle import MotionFeedbackCycle, MotionReadbackCycleStatus
-from gimbalctl.phase1_study_evidence_reducer import (
+from gimbalctl.motion.feedback_cycle import MotionFeedbackCycle, MotionReadbackCycleStatus
+from gimbalctl.phase1.evidence.reducer import (
     Phase1AxisEvidenceWindow,
     reduce_axis_evidence,
 )
-from gimbalctl.phase1_study_motion_acceptance import (
+from gimbalctl.phase1.motion_acceptance import (
     MotionAcceptanceStatus,
     MotionAxis,
     assess_motion_acceptance,
 )
-from gimbalctl.motion_runtime import PlannedMotionRuntime
+from gimbalctl.motion.runtime import PlannedMotionRuntime
 
 
 def _cycle(runtime: PlannedMotionRuntime, *, node_id: int = 1, age_ns: int = 10_000_000):

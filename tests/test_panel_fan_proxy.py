@@ -249,7 +249,7 @@ def test_tailnet_runtime_identity_covers_the_exact_deployed_source_set() -> None
     expected_paths = {
         Path(__file__).parents[1] / "tools" / "gimbal_panel.py",
         Path(__file__).parents[1] / "tools" / "gimbal_tailnet_panel_deploy.py",
-        Path(__file__).parents[1] / "src" / "gimbalctl" / "release_identity.py",
+        Path(__file__).parents[1] / "src" / "gimbalctl" / "service" / "release_identity.py",
         Path(__file__).parents[1] / "src" / "gimbalctl" / "__init__.py",
         Path(__file__).parents[1] / "web" / "gimbal_panel.html",
         Path(__file__).parents[1] / "web" / "gimbal_panel.css",
@@ -259,8 +259,8 @@ def test_tailnet_runtime_identity_covers_the_exact_deployed_source_set() -> None
         Path(__file__).parents[1] / "web" / "gimbal_control_api_client.mjs",
         Path(__file__).parents[1] / "web" / "gimbal_telemetry_history.mjs",
         Path(__file__).parents[1] / "web" / "gimbal_display_mirror.mjs",
-        Path(__file__).parents[1] / "src" / "gimbalctl" / "panel_imu_stream.py",
-        Path(__file__).parents[1] / "src" / "gimbalctl" / "panel_v2.py",
+        Path(__file__).parents[1] / "src" / "gimbalctl" / "panel" / "imu_stream.py",
+        Path(__file__).parents[1] / "src" / "gimbalctl" / "panel" / "v2_assets.py",
         *(Path(__file__).parents[1] / relative for relative in V2_PATHS),
     }
     assert set(identity["artifacts"]) == {str(path.resolve()) for path in expected_paths}
@@ -281,10 +281,10 @@ def test_tailnet_service_starts_from_current_symlink_and_reports_verified_releas
         "web/gimbal_control_api_client.mjs",
         "web/gimbal_telemetry_history.mjs",
         "web/gimbal_display_mirror.mjs",
-        "src/gimbalctl/panel_imu_stream.py",
-        "src/gimbalctl/panel_v2.py",
+        "src/gimbalctl/panel/imu_stream.py",
+        "src/gimbalctl/panel/v2_assets.py",
         *V2_PATHS,
-        "src/gimbalctl/release_identity.py",
+        "src/gimbalctl/service/release_identity.py",
         "src/gimbalctl/__init__.py",
         "tools/gimbal_tailnet_panel_deploy.py",
     )

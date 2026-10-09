@@ -5,7 +5,7 @@ from http import HTTPStatus
 from pathlib import Path
 import sys
 
-from gimbalctl.control_rpc import MUTATING_OPERATIONS, RpcReply
+from gimbalctl.service.control_rpc import MUTATING_OPERATIONS, RpcReply
 
 
 CORE_PATH = Path(__file__).parents[1] / "tools" / "gimbal_control_core.py"

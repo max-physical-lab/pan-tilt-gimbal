@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-from gimbalctl.phase1_study_coordinator_contracts import RateTrialRequest
-from gimbalctl.monolithic_can_owner_control import CanOwnerBinding
-from gimbalctl.phase1_study_session_ports import RateTrialOperation
-from gimbalctl.phase1_study_control import Phase1StudyControlPort
+from gimbalctl.phase1.coordinator_contracts import RateTrialRequest
+from gimbalctl.can.owner_control import CanOwnerBinding
+from gimbalctl.phase1.session_ports import RateTrialOperation
+from gimbalctl.phase1.control import Phase1StudyControlPort
 from phase1_rate_trial_operation import Phase1RateTrialOperation
 
 

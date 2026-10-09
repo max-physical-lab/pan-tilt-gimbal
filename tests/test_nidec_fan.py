@@ -9,7 +9,7 @@ import time
 
 import pytest
 
-from gimbalctl.fan import (
+from gimbalctl.hardware.fan import (
     NIDEC_TACH_B_GPIO,
     NIDEC_TACH_GPIO,
     NIDEC_TACH_PULSES_PER_REVOLUTION,
@@ -20,7 +20,7 @@ from gimbalctl.fan import (
     TachometerMonitor,
     W1TemperatureSource,
 )
-from gimbalctl.gpio import GpioError, GpioState
+from gimbalctl.hardware.gpio import GpioError, GpioState
 
 
 class FakePwm:
@@ -414,7 +414,7 @@ def test_tachometer_requests_libgpiod_line_settings_and_reports_live_state(monke
         request_lines=lambda chip, **kwargs: requested.update(chip=chip, **kwargs) or request,
     )
     monkeypatch.setattr(
-        "gimbalctl.fan.importlib.import_module",
+        "gimbalctl.hardware.fan.importlib.import_module",
         lambda name: gpiod if name == "gpiod" else line_api,
     )
 
@@ -472,7 +472,7 @@ def test_tachometer_reports_unexpected_worker_exception(monkeypatch) -> None:
     )
     gpiod = SimpleNamespace()  # Missing top-level LineSettings must be visible in status.
     monkeypatch.setattr(
-        "gimbalctl.fan.importlib.import_module",
+        "gimbalctl.hardware.fan.importlib.import_module",
         lambda name: gpiod if name == "gpiod" else line_api,
     )
 
@@ -633,7 +633,7 @@ def test_injected_tachometer_leaves_the_second_fan_unmonitored(tmp_path: Path) -
 
 
 def test_disabled_tachometer_reports_no_rpm() -> None:
-    from gimbalctl.fan import DisabledTachometer
+    from gimbalctl.hardware.fan import DisabledTachometer
 
     status = DisabledTachometer().status()
     assert status["available"] is False and status["rpm"] is None
@@ -661,7 +661,7 @@ class FakeLine:
 
 
 def make_pwm(tmp_path: Path, **kwargs):
-    from gimbalctl.fan import HardwarePwm
+    from gimbalctl.hardware.fan import HardwarePwm
 
     chip = tmp_path / "pwmchip0"
     (chip / "device").mkdir(parents=True)
@@ -753,7 +753,7 @@ def test_hardware_pwm_validates_pins_and_duty_and_reports_a_missing_peripheral(t
     for bad in (-0.1, 1.1, True, "x"):
         with pytest.raises(ValueError):
             pwm.set_pin(13, bad)  # type: ignore[arg-type]
-    from gimbalctl.fan import HardwarePwm
+    from gimbalctl.hardware.fan import HardwarePwm
 
     with pytest.raises(GpioError, match="peripheral is missing"):
         HardwarePwm(tmp_path / "nothing").set_pin(13, 0.5)
@@ -772,7 +772,7 @@ def test_hardware_pwm_detects_a_channel_that_does_not_read_back(tmp_path: Path) 
 
 
 def test_hardware_pwm_pin_close_holds_full_output(tmp_path: Path) -> None:
-    from gimbalctl.fan import HardwarePwmPin
+    from gimbalctl.hardware.fan import HardwarePwmPin
 
     pwm, chip, log = make_pwm(tmp_path)
     pin = HardwarePwmPin(13, pwm)
@@ -787,7 +787,7 @@ def test_hardware_pwm_pin_close_holds_full_output(tmp_path: Path) -> None:
 
 
 def test_hardware_pwm_fan_output_scales_duty_and_starts_at_full(tmp_path: Path) -> None:
-    from gimbalctl.fan import HardwarePwmFanOutput
+    from gimbalctl.hardware.fan import HardwarePwmFanOutput
 
     pwm, chip, log = make_pwm(tmp_path)
     output = HardwarePwmFanOutput(19, pwm)
@@ -802,7 +802,7 @@ def test_hardware_pwm_fan_output_scales_duty_and_starts_at_full(tmp_path: Path) 
 
 
 def _gate_pwm_controller(tmp_path: Path, *, other_fan: bool = False):
-    from gimbalctl.fan import HardwarePwmPin
+    from gimbalctl.hardware.fan import HardwarePwmPin
 
     pwm, chip, log = make_pwm(tmp_path)
     events: list[str] = []
@@ -856,7 +856,7 @@ def test_gate_pwm_output_scales_speed_by_conduction_fraction(tmp_path: Path) -> 
 
 
 def test_shared_channel_reports_the_duty_q3_actually_receives(tmp_path: Path) -> None:
-    from gimbalctl.fan import HardwarePwmFanOutput
+    from gimbalctl.hardware.fan import HardwarePwmFanOutput
 
     pwm, chip, log, _, _, controller = _gate_pwm_controller(tmp_path)
     cpu = HardwarePwmFanOutput(19, pwm)

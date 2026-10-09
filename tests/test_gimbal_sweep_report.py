@@ -11,7 +11,7 @@ from xml.etree import ElementTree
 import pytest
 
 from gimbal_sweep_report import ReportError, verify_session, write_report
-from gimbalctl.gimbal_sweep import make_sweep_plan
+from gimbalctl.sweep.analysis import make_sweep_plan
 
 
 def _sealed_session(

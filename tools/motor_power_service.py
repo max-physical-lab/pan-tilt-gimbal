@@ -12,8 +12,8 @@ from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from typing import Any, Protocol
 
-from gimbalctl.gpio import GpioError, GpioState
-from gimbalctl.gimbal_can import GimbalCanError
+from gimbalctl.hardware.gpio import GpioError, GpioState
+from gimbalctl.can.bus import GimbalCanError
 from speed_lease_registry import SpeedLeaseRegistry
 
 

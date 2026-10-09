@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from gimbalctl.operator_motion_path import planner_segment_duration_fractions
+from gimbalctl.motion.operator_path import planner_segment_duration_fractions
 
 
 def test_study_sample_resolution_uses_actual_planner_segment_time_fractions() -> None:

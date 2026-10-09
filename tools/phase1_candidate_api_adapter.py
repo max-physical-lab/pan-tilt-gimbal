@@ -4,8 +4,8 @@ from __future__ import annotations
 
 from typing import Any
 
-from gimbalctl.monolithic_can_owner_control import CanOwnerBinding, JsonMapping
-from gimbalctl.phase1_candidate_control import CandidateOwnerBinding
+from gimbalctl.can.owner_control import CanOwnerBinding, JsonMapping
+from gimbalctl.phase1.candidate.control import CandidateOwnerBinding
 from monolithic_can_owner_adapter import MonolithicCanOwnerAdapter
 
 

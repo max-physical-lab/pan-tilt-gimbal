@@ -6,9 +6,9 @@ import time
 
 import pytest
 
-from gimbalctl.encoder_feedback import EncoderFeedback
-from gimbalctl.can_rx_dispatcher import CanRxDispatcher
-from gimbalctl.gimbal_can import (
+from gimbalctl.encoder.feedback import EncoderFeedback
+from gimbalctl.can.rx_dispatcher import CanRxDispatcher
+from gimbalctl.can.bus import (
     AutoReturnAckStatus,
     CanFrame,
     CanProtocolError,
@@ -887,7 +887,7 @@ def test_sync_request_api_routes_through_dispatcher_and_preserves_readback_api()
 
 
 def test_only_one_receive_owner_can_read_and_sync_bus_api_routes_to_it(monkeypatch) -> None:
-    from gimbalctl.gimbal_can import SlcanBus
+    from gimbalctl.can.bus import SlcanBus
 
     bus = SlcanBus(channel="/dev/fake")
     bus._fd = 7
@@ -956,8 +956,8 @@ def test_only_one_receive_owner_can_read_and_sync_bus_api_routes_to_it(monkeypat
 
 @pytest.mark.parametrize("mutation", ["claim", "release"])
 def test_slcan_owner_mutation_waits_for_inflight_receive(monkeypatch, mutation: str) -> None:
-    from gimbalctl import gimbal_can
-    from gimbalctl.gimbal_can import SlcanBus
+    from gimbalctl.can import bus as gimbal_can
+    from gimbalctl.can.bus import SlcanBus
 
     bus = SlcanBus(channel="/dev/fake")
     bus._fd = 7
@@ -1019,7 +1019,7 @@ def test_slcan_owner_mutation_waits_for_inflight_receive(monkeypatch, mutation: 
 def test_failed_disable_cleanup_leaves_the_service_usable_for_a_later_retry() -> None:
     """A drive that cannot answer yet must not wedge the owner as permanently 'closing'."""
 
-    from gimbalctl.encoder_feedback import AutoReturnCleanupError
+    from gimbalctl.encoder.feedback import AutoReturnCleanupError
 
     bus = FakeCanBus()
     feedback = EncoderFeedback(bus, axis_to_node={1: 1}, receive_timeout=0.003)

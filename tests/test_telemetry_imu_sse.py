@@ -5,8 +5,8 @@ import time
 
 import pytest
 
-from gimbalctl.imu_stream import ImuSampleBroadcaster, create_imu_stream_server
-from gimbalctl.panel_imu_stream import resolve_imu_stream_url
+from gimbalctl.hardware.imu_stream import ImuSampleBroadcaster, create_imu_stream_server
+from gimbalctl.panel.imu_stream import resolve_imu_stream_url
 from gimbalctl.telemetry.imu_sse import DEFAULT_IMU_STREAM_URL, ImuSseClient
 
 

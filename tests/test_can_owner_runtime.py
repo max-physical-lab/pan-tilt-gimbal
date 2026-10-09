@@ -7,16 +7,16 @@ from types import SimpleNamespace
 
 import pytest
 
-from gimbalctl.can_owner_runtime import (
+from gimbalctl.can.owner_runtime import (
     CanOwnerRuntime,
     encoder_poll_write_budget_seconds,
     read_raw_encoder_observation,
     send_position_setpoint,
 )
-from gimbalctl.can_tx_scheduler import PositionSetpoint
-from gimbalctl.encoder_velocity import EncoderVelocityEstimator, EncoderVelocityTracker
-from gimbalctl.gimbal_can import CanFrame, CanReceiveOwnershipError, CanTimeout
-from gimbalctl.motion_runtime import PlannedMotionRuntime
+from gimbalctl.can.tx_scheduler import PositionSetpoint
+from gimbalctl.encoder.velocity import EncoderVelocityEstimator, EncoderVelocityTracker
+from gimbalctl.can.bus import CanFrame, CanReceiveOwnershipError, CanTimeout
+from gimbalctl.motion.runtime import PlannedMotionRuntime
 from gimbal_control_api import ApiState
 from can_bus_session import CanBusSessionPorts, CanBusSessionService
 
@@ -185,7 +185,7 @@ class DelayedRecoveryBus(FakeCanBus):
 
 
 def test_reconciliation_retries_after_quarantine_and_holds_global_poll_barrier(monkeypatch) -> None:
-    import gimbalctl.can_owner_runtime as can_owner_runtime
+    import gimbalctl.can.owner_runtime as can_owner_runtime
 
     # This test covers retry/quarantine/barrier behavior; the separate deadline
     # test owns the two-second budget contract.
@@ -224,7 +224,7 @@ def test_reconciliation_retries_after_quarantine_and_holds_global_poll_barrier(m
 
 
 def test_second_axis_timeout_keeps_both_axis_polling_blocked_at_deadline(monkeypatch) -> None:
-    import gimbalctl.can_owner_runtime as can_owner_runtime
+    import gimbalctl.can.owner_runtime as can_owner_runtime
 
     monkeypatch.setattr(can_owner_runtime, "AUTO_RETURN_RECONCILIATION_MAX_TOTAL_SECONDS", 0.12)
     monkeypatch.setattr(can_owner_runtime, "AUTO_RETURN_RECONCILIATION_ACK_TIMEOUT_SECONDS", 0.5)
@@ -1111,7 +1111,7 @@ def test_velocity_tracker_does_not_turn_repeated_sample_into_a_new_measurement()
 
 
 def test_slcan_synchronous_request_waits_out_quarantine_instead_of_failing() -> None:
-    from gimbalctl.gimbal_can import CanFrame, SlcanBus
+    from gimbalctl.can.bus import CanFrame, SlcanBus
 
     seen: dict[str, object] = {}
 

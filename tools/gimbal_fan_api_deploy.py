@@ -54,11 +54,11 @@ COMMIT_RE = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
 
 ARTIFACT_PATHS = (
     "src/gimbalctl/__init__.py",
-    "src/gimbalctl/cooling_api.py",
-    "src/gimbalctl/fan.py",
-    "src/gimbalctl/fan_pins.py",
-    "src/gimbalctl/gpio.py",
-    "src/gimbalctl/release_identity.py",
+    "src/gimbalctl/hardware/cooling_api.py",
+    "src/gimbalctl/hardware/fan.py",
+    "src/gimbalctl/hardware/fan_pins.py",
+    "src/gimbalctl/hardware/gpio.py",
+    "src/gimbalctl/service/release_identity.py",
     "tools/gimbal_fan_api.py",
     "tools/gimbal_fan_failsafe.py",
     "tools/gimbal_fan_api_deploy.py",
@@ -67,7 +67,7 @@ ARTIFACT_PATHS = (
     "deploy/fan-pins.json",
 )
 PINS_RELATIVE_PATH = "deploy/fan-pins.json"
-PINS_MODULE_RELATIVE_PATH = "src/gimbalctl/fan_pins.py"
+PINS_MODULE_RELATIVE_PATH = "src/gimbalctl/hardware/fan_pins.py"
 UNIT_RELATIVE_PATH = "deploy/pan-tilt-gimbal-fan-api.service"
 OVERLAY_RELATIVE_PATH = "deploy/gimbal-nidec-pwm-overlay.dts"
 PREFLIGHT_CHECKS = frozenset(

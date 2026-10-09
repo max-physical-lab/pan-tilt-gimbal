@@ -6,7 +6,7 @@ import time
 
 import pytest
 
-from gimbalctl.gimbal_can import (
+from gimbalctl.can.bus import (
     absolute_motion_command,
     CAN_BITRATE_COMMANDS,
     CanFrame,
@@ -36,8 +36,8 @@ from gimbalctl.gimbal_can import (
 
 def test_canable_discovery_never_falls_back_to_generic_tty(monkeypatch) -> None:
     monkeypatch.delenv("GIMBAL_CAN_CHANNEL", raising=False)
-    monkeypatch.setattr("gimbalctl.gimbal_can.os.path.exists", lambda path: path == "/dev/ttyACM0")
-    monkeypatch.setattr("gimbalctl.gimbal_can.glob.glob", lambda _pattern: [])
+    monkeypatch.setattr("gimbalctl.can.bus.os.path.exists", lambda path: path == "/dev/ttyACM0")
+    monkeypatch.setattr("gimbalctl.can.bus.glob.glob", lambda _pattern: [])
 
     with pytest.raises(RuntimeError, match="refusing generic /dev/ttyACM0 fallback"):
         find_canable_channel()
@@ -46,7 +46,7 @@ def test_canable_discovery_never_falls_back_to_generic_tty(monkeypatch) -> None:
 def test_canable_discovery_honors_explicit_stable_channel(monkeypatch) -> None:
     configured = "/dev/serial/by-id/usb-Openlight_Labs_CANable2-if00"
     monkeypatch.setenv("GIMBAL_CAN_CHANNEL", configured)
-    monkeypatch.setattr("gimbalctl.gimbal_can.os.path.exists", lambda path: path == configured)
+    monkeypatch.setattr("gimbalctl.can.bus.os.path.exists", lambda path: path == configured)
 
     assert find_canable_channel() == configured
 
@@ -69,11 +69,11 @@ def test_slcan_send_does_not_write_after_absolute_deadline(monkeypatch) -> None:
     bus._fd = 17
     monkeypatch.setattr(bus, "_require_open", lambda: None)
     monkeypatch.setattr(
-        "gimbalctl.gimbal_can.select.select",
+        "gimbalctl.can.bus.select.select",
         lambda _read, write, _error, _timeout: ([], write, []),
     )
     writes: list[bytes] = []
-    monkeypatch.setattr("gimbalctl.gimbal_can.os.write", lambda _fd, payload: writes.append(bytes(payload)) or len(payload))
+    monkeypatch.setattr("gimbalctl.can.bus.os.write", lambda _fd, payload: writes.append(bytes(payload)) or len(payload))
 
     with pytest.raises(TimeoutError, match="deadline expired"):
         bus.send(
@@ -90,7 +90,7 @@ def test_slcan_rechecks_shared_deadline_after_tx_lock_and_select(monkeypatch) ->
     monkeypatch.setattr(bus, "_require_open", lambda: None)
     assert bus._tx_lock.acquire(timeout=0.1)
     writes: list[bytes] = []
-    monkeypatch.setattr("gimbalctl.gimbal_can.os.write", lambda _fd, payload: writes.append(bytes(payload)) or len(payload))
+    monkeypatch.setattr("gimbalctl.can.bus.os.write", lambda _fd, payload: writes.append(bytes(payload)) or len(payload))
     started_at = time.monotonic()
     try:
         with pytest.raises(TimeoutError, match="transmit lock"):
@@ -110,7 +110,7 @@ def test_slcan_rechecks_shared_deadline_after_tx_lock_and_select(monkeypatch) ->
         time.sleep(max(0.0, deadline - time.monotonic()) + 0.002)
         return [], write, []
 
-    monkeypatch.setattr("gimbalctl.gimbal_can.select.select", select_after_deadline)
+    monkeypatch.setattr("gimbalctl.can.bus.select.select", select_after_deadline)
     with pytest.raises(TimeoutError, match="timed out"):
         bus.send(
             CanFrame(1, b"\x35\0\0\0\0\0\0\0"),
@@ -176,14 +176,14 @@ def test_nonblocking_receive_retries_eagain(monkeypatch) -> None:
     bus._fd = 17
     reads = iter(["eagain", b"t00123132\r"])
 
-    monkeypatch.setattr("gimbalctl.gimbal_can.select.select", lambda *_args: ([17], [], []))
+    monkeypatch.setattr("gimbalctl.can.bus.select.select", lambda *_args: ([17], [], []))
     def fake_read(*_args):
         value = next(reads)
         if value == "eagain":
             raise BlockingIOError()
         return value
 
-    monkeypatch.setattr("gimbalctl.gimbal_can.os.read", fake_read)
+    monkeypatch.setattr("gimbalctl.can.bus.os.read", fake_read)
 
     frame = bus.receive(timeout=0.05)
 
@@ -193,9 +193,9 @@ def test_nonblocking_receive_retries_eagain(monkeypatch) -> None:
 def test_zero_timeout_receive_polls_buffered_can_frame(monkeypatch) -> None:
     bus = SlcanBus(channel="/dev/fake")
     bus._fd = 17
-    monkeypatch.setattr("gimbalctl.gimbal_can.select.select", lambda *_args: ([17], [], []))
+    monkeypatch.setattr("gimbalctl.can.bus.select.select", lambda *_args: ([17], [], []))
     monkeypatch.setattr(
-        "gimbalctl.gimbal_can.os.read",
+        "gimbalctl.can.bus.os.read",
         lambda *_args: b"t001432FFF628\r",
     )
 
@@ -207,12 +207,12 @@ def test_zero_timeout_receive_polls_buffered_can_frame(monkeypatch) -> None:
 def test_zero_timeout_receive_returns_on_spurious_readiness(monkeypatch) -> None:
     bus = SlcanBus(channel="/dev/fake")
     bus._fd = 17
-    monkeypatch.setattr("gimbalctl.gimbal_can.select.select", lambda *_args: ([17], [], []))
+    monkeypatch.setattr("gimbalctl.can.bus.select.select", lambda *_args: ([17], [], []))
 
     def no_data(_fd, _size):
         raise BlockingIOError()
 
-    monkeypatch.setattr("gimbalctl.gimbal_can.os.read", no_data)
+    monkeypatch.setattr("gimbalctl.can.bus.os.read", no_data)
 
     assert bus.receive(timeout=0.0) is None
 
@@ -532,7 +532,7 @@ def test_counts_for_degrees() -> None:
 
 
 def test_response_mode_command_encodes_acknowledgement_flags() -> None:
-    from gimbalctl.gimbal_can import set_response_mode_command
+    from gimbalctl.can.bus import set_response_mode_command
 
     assert set_response_mode_command(1, acknowledge=False, report_completion=False).data == bytes([0x8C, 0, 0, 0x8D])
     assert set_response_mode_command(2, acknowledge=True, report_completion=True).data == bytes([0x8C, 1, 1, 0x90])

@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import math
 
-from gimbalctl.monolithic_can_owner_control import CanOwnerBinding
-from gimbalctl.phase1_study_control import Phase1StudyControlPort
-from gimbalctl.phase1_study_coordinator_contracts import (
+from gimbalctl.can.owner_control import CanOwnerBinding
+from gimbalctl.phase1.control import Phase1StudyControlPort
+from gimbalctl.phase1.coordinator_contracts import (
     MotionCandidateCancelled,
     MotionCandidateCompleted,
     MotionCandidateFailed,
@@ -17,8 +17,8 @@ from gimbalctl.phase1_study_coordinator_contracts import (
     RateTrialFailed,
     RateTrialRequest,
 )
-from gimbalctl.phase1_study_path import Phase1StudyPath
-from gimbalctl.phase1_study_session_ports import MotionCandidateOperationPort
+from gimbalctl.phase1.path import Phase1StudyPath
+from gimbalctl.phase1.session_ports import MotionCandidateOperationPort
 from phase1_rate_trial_operation import Phase1RateTrialOperation
 
 

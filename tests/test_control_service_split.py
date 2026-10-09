@@ -92,7 +92,7 @@ def test_control_core_is_only_service_granted_the_can_serial_device() -> None:
 def test_core_and_http_facade_use_distinct_runtime_identities_and_socket() -> None:
     core = (ROOT / "tools" / "gimbal_control_core.py").read_text(encoding="utf-8")
     facade = (ROOT / "tools" / "gimbal_control_api_facade.py").read_text(encoding="utf-8")
-    rpc = (ROOT / "src" / "gimbalctl" / "control_rpc.py").read_text(encoding="utf-8")
+    rpc = (ROOT / "src" / "gimbalctl" / "service" / "control_rpc.py").read_text(encoding="utf-8")
 
     assert 'component="gimbal-control-core"' in core
     assert 'component="gimbal-api-facade"' in facade

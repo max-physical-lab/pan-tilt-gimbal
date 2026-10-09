@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import pytest
 
-from gimbalctl.phase1_study_motion_acceptance import (
+from gimbalctl.phase1.motion_acceptance import (
     EndpointAxisEvidence,
     EndpointSample,
     MotionAcceptanceEvidence,

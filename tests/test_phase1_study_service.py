@@ -10,17 +10,17 @@ from types import SimpleNamespace
 
 import pytest
 
-from gimbalctl.phase1_study_application import Phase1StudySessionSnapshot, Phase1StudySessionState
-from gimbalctl.phase1_study_coordinator_contracts import StudyStage
-from gimbalctl.phase1_study_path import (
+from gimbalctl.phase1.application import Phase1StudySessionSnapshot, Phase1StudySessionState
+from gimbalctl.phase1.coordinator_contracts import StudyStage
+from gimbalctl.phase1.path import (
     TORQUE_RELEASE_CANARY_CONFIRMATION,
     PanTiltWaypoint,
     Phase1StudyPath,
     TorqueReleaseCanaryAcknowledgement,
 )
-from gimbalctl.phase1_study_session_recorder import Phase1StudySessionRecorder
-from gimbalctl.operator_motion_path import planner_path_metrics
-from gimbalctl.pointing_geometry import PanTiltPointing, pan_tilt_coordinate_path_length_radians
+from gimbalctl.phase1.session_recorder import Phase1StudySessionRecorder
+from gimbalctl.motion.operator_path import planner_path_metrics
+from gimbalctl.motion.pointing_geometry import PanTiltPointing, pan_tilt_coordinate_path_length_radians
 from tools import phase1_study_service
 sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
 from gimbal_control_api import ApiState
@@ -277,7 +277,7 @@ def test_multiaxis_waypoint_t_ref_uses_runtime_curve_length_not_coordinate_polyl
 def test_reviewed_full_range_multiaxis_route_admits_with_runtime_curve_scale(
     monkeypatch, tmp_path: Path
 ) -> None:
-    from gimbalctl.phase1_study_search_policy import t_ref_start_seconds
+    from gimbalctl.phase1.search_policy import t_ref_start_seconds
 
     _Application.instances.clear()
     monkeypatch.setattr(phase1_study_service, "Phase1StudyApplication", _Application)
@@ -345,7 +345,7 @@ def test_terminal_retained_lease_exposes_safe_cleanup_recovery(monkeypatch, tmp_
 
 def test_recover_cleanup_retries_real_application_archive_sealing(monkeypatch, tmp_path: Path) -> None:
     from phase1_study_application_helpers import EmptyFeedback, FakeRatePort
-    from gimbalctl.phase1_study_application import Phase1StudyApplication
+    from gimbalctl.phase1.application import Phase1StudyApplication
 
     control = _Control()
     control.disable_failures_remaining = 1
@@ -564,9 +564,9 @@ def test_power_cut_archive_recorder_distinguishes_pre_cut_ack_results(
 def test_manual_power_off_cancels_real_study_application_without_gate_deadlock(
     monkeypatch, tmp_path: Path,
 ) -> None:
-    from gimbalctl.phase1_study_application import Phase1StudyApplication
-    from gimbalctl.phase1_study_coordinator_contracts import RateTrialFailed
-    from gimbalctl.phase1_study_archive_reader import read_phase1_archive
+    from gimbalctl.phase1.application import Phase1StudyApplication
+    from gimbalctl.phase1.coordinator_contracts import RateTrialFailed
+    from gimbalctl.phase1.archive.reader import read_phase1_archive
     from phase1_study_application_helpers import EmptyFeedback
 
     gpio = {"on": True}
@@ -741,7 +741,7 @@ def test_manual_power_off_cancels_real_study_application_without_gate_deadlock(
 def test_study_archive_queue_holds_a_whole_raw_trial_batch() -> None:
     import inspect
 
-    from gimbalctl.phase1_study_application import ARCHIVE_QUEUE_CAPACITY, Phase1StudyApplication
+    from gimbalctl.phase1.application import ARCHIVE_QUEUE_CAPACITY, Phase1StudyApplication
 
     default = inspect.signature(Phase1StudyApplication).parameters["queue_capacity"].default
     assert default == ARCHIVE_QUEUE_CAPACITY >= 16384

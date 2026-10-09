@@ -5,8 +5,8 @@ from __future__ import annotations
 from http import HTTPStatus
 from typing import Any, Mapping, Protocol
 
-from gimbalctl.phase1_study_coordinator_contracts import StudyStage
-from gimbalctl.phase1_study_path import PanTiltWaypoint, Phase1StudyPath, TorqueReleaseCanaryAcknowledgement
+from gimbalctl.phase1.coordinator_contracts import StudyStage
+from gimbalctl.phase1.path import PanTiltWaypoint, Phase1StudyPath, TorqueReleaseCanaryAcknowledgement
 
 
 class StudyApiState(Protocol):

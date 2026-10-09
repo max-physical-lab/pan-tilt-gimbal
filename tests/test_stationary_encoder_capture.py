@@ -8,9 +8,9 @@ from typing import Mapping
 
 import pytest
 
-from gimbalctl.encoder_feedback import EncoderAxisSampleWindow, EncoderSample, PollAttempt, PollTicket
-from gimbalctl.gimbal_can import CanFrame, checksum
-from gimbalctl.stationary_encoder_capture import (
+from gimbalctl.encoder.feedback import EncoderAxisSampleWindow, EncoderSample, PollAttempt, PollTicket
+from gimbalctl.can.bus import CanFrame, checksum
+from gimbalctl.encoder.stationary_capture import (
     StationaryEncoderCaptureService,
     StationaryEncoderCaptureSession,
 )

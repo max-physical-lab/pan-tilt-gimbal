@@ -93,9 +93,9 @@
 
 ## 歷史 duration-study 相容性
 
-`tools/motion_duration_study_report.py` 和 `src/gimbalctl/motion_study_archive.py` 是舊 archive 的離線 reader/report path，不是新的 Phase 1 runner。歷史 session 沒保存操作者輸入的 `T_ref` 時，報表最多在所需原始欄位仍存在時提供 `derived_scale_equivalent`；該值不能冒充原始 `T_ref`、規劃輸入或實機到位時間。2026-10-03 已清除舊 session 原始目錄，保留的歷史摘要不能由現存 raw trace 重算，也不能作為新流程通過證據。
+`tools/motion_duration_study_report.py` 和 `src/gimbalctl/motion/studies/archive.py` 是舊 archive 的離線 reader/report path，不是新的 Phase 1 runner。歷史 session 沒保存操作者輸入的 `T_ref` 時，報表最多在所需原始欄位仍存在時提供 `derived_scale_equivalent`；該值不能冒充原始 `T_ref`、規劃輸入或實機到位時間。2026-10-03 已清除舊 session 原始目錄，保留的歷史摘要不能由現存 raw trace 重算，也不能作為新流程通過證據。
 
-Legacy `motion-duration-study` 的 runner 已從 source 移除（含 `start`／`cancel`、duration candidate policy 與其硬體 callback）。其 base、`/status` 與 POST 一律回 `410 Gone`，body 為 `{"status":"error","error":"study_retired","replacement":"/api/experiment/phase1-rate-study"}`；GET `/manifest?session_id=…` 與 `/artifact?session_id=…&path=…` 由唯讀的 `MotionDurationStudyArchiveReader`（`src/gimbalctl/motion_duration_study_archive.py`）繼續服務舊 session，manifest schema 與 artifact allowlist 不變。舊 `motion-speed-ladder` 的 base／status／POST 同樣回 `410 Gone`。
+Legacy `motion-duration-study` 的 runner 已從 source 移除（含 `start`／`cancel`、duration candidate policy 與其硬體 callback）。其 base、`/status` 與 POST 一律回 `410 Gone`，body 為 `{"status":"error","error":"study_retired","replacement":"/api/experiment/phase1-rate-study"}`；GET `/manifest?session_id=…` 與 `/artifact?session_id=…&path=…` 由唯讀的 `MotionDurationStudyArchiveReader`（`src/gimbalctl/motion/studies/duration_archive.py`）繼續服務舊 session，manifest schema 與 artifact allowlist 不變。舊 `motion-speed-ladder` 的 base／status／POST 同樣回 `410 Gone`。
 
 ## 分開判定實作、發布與實驗
 

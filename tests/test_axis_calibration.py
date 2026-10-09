@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import pytest
 
-from gimbalctl.axis_calibration import (
+from gimbalctl.motion.axis_calibration import (
     AXIS_GEAR_REDUCTION_RATIOS,
     PAN_GEAR_REDUCTION_RATIO,
     TILT_GEAR_REDUCTION_RATIO,

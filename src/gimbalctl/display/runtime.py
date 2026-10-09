@@ -7,9 +7,9 @@ from datetime import datetime
 import math
 import time
 
-from .canvas import Canvas, Rect
-from .layout import DEFAULT_LAYOUT, ScreenLayout
-from .widgets import (
+from gimbalctl.display.canvas import Canvas, Rect
+from gimbalctl.display.layout import DEFAULT_LAYOUT, ScreenLayout
+from gimbalctl.display.widgets import (
     BACKGROUND,
     draw_attitude,
     draw_dashboard,

@@ -22,7 +22,7 @@ repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 target="${1:-chenliangyu@100.99.30.38}"
 panel_label="gui/$(id -u)/com.chenliangyu.pan-tilt-gimbal-panel"
 sources=(
-  "$repo_root/src/gimbalctl/fan.py"
+  "$repo_root/src/gimbalctl/hardware/fan.py"
   "$repo_root/tools/gimbal_fan_api.py"
   "$repo_root/tools/gimbal_fan_failsafe.py"
   "$repo_root/deploy/pan-tilt-gimbal-fan-api.service"
@@ -56,7 +56,7 @@ hash_failsafe=$7
 hash_service=$8
 output_mode=$9
 root=/home/chenliangyu/pan-tilt-gimbal
-live_fan=$root/src/gimbalctl/fan.py
+live_fan=$root/src/gimbalctl/hardware/fan.py
 live_api=$root/tools/gimbal_fan_api.py
 live_failsafe=$root/tools/gimbal_fan_failsafe.py
 live_service=/etc/systemd/system/pan-tilt-gimbal-fan-api.service

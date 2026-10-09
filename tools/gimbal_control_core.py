@@ -20,8 +20,8 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT / "tools"))
 
-from gimbalctl.control_rpc import RpcReply, UnixJsonRpcServer  # noqa: E402
-from gimbalctl.release_identity import runtime_release_identity  # noqa: E402
+from gimbalctl.service.control_rpc import RpcReply, UnixJsonRpcServer  # noqa: E402
+from gimbalctl.service.release_identity import runtime_release_identity  # noqa: E402
 import gimbal_control_api as api  # noqa: E402
 
 

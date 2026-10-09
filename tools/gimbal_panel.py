@@ -32,9 +32,9 @@ from urllib.request import Request, urlopen
 ROOT = Path(__file__).absolute().parents[1]
 SOURCE_ROOT = ROOT / "src"
 sys.path.insert(0, str(SOURCE_ROOT))
-from gimbalctl.panel_imu_stream import resolve_imu_stream_url  # noqa: E402
-from gimbalctl.panel_v2 import load_v2_assets  # noqa: E402
-from gimbalctl.release_identity import runtime_release_identity  # noqa: E402
+from gimbalctl.panel.imu_stream import resolve_imu_stream_url  # noqa: E402
+from gimbalctl.panel.v2_assets import load_v2_assets  # noqa: E402
+from gimbalctl.service.release_identity import runtime_release_identity  # noqa: E402
 
 HTML_PATH = ROOT / "web" / "gimbal_panel.html"
 HTML = HTML_PATH.read_bytes()
@@ -53,9 +53,9 @@ TELEMETRY_HISTORY = TELEMETRY_HISTORY_PATH.read_bytes()
 DISPLAY_MIRROR_PATH = ROOT / "web" / "gimbal_display_mirror.mjs"
 DISPLAY_MIRROR = DISPLAY_MIRROR_PATH.read_bytes()
 V2_ASSETS = load_v2_assets()
-RELEASE_IDENTITY_PATH = SOURCE_ROOT / "gimbalctl" / "release_identity.py"
-IMU_STREAM_PATH = SOURCE_ROOT / "gimbalctl" / "panel_imu_stream.py"
-PANEL_V2_PATH = SOURCE_ROOT / "gimbalctl" / "panel_v2.py"
+RELEASE_IDENTITY_PATH = SOURCE_ROOT / "gimbalctl" / "service" / "release_identity.py"
+IMU_STREAM_PATH = SOURCE_ROOT / "gimbalctl" / "panel" / "imu_stream.py"
+PANEL_V2_PATH = SOURCE_ROOT / "gimbalctl" / "panel" / "v2_assets.py"
 PACKAGE_INIT_PATH = SOURCE_ROOT / "gimbalctl" / "__init__.py"
 DISPLAY_STATUS_PATH = Path("/run/pan-tilt-gimbal-tft-display/status.json")
 DISPLAY_FRAME_PATH = Path("/run/pan-tilt-gimbal-tft-display/frame.png")

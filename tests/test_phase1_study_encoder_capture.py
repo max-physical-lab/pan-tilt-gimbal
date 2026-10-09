@@ -10,15 +10,15 @@ from typing import Mapping
 
 import pytest
 
-from gimbalctl.encoder_feedback import EncoderAxisSampleWindow, EncoderSample
-from gimbalctl.gimbal_can import CanFrame
-from gimbalctl.phase1_study_archive import (
+from gimbalctl.encoder.feedback import EncoderAxisSampleWindow, EncoderSample
+from gimbalctl.can.bus import CanFrame
+from gimbalctl.phase1.archive.store import (
     ArchiveQueueFull,
     ArchiveWriteError,
     ClockAnchor,
     Phase1StudyArchive,
 )
-from gimbalctl.phase1_study_encoder_capture import Phase1StudyEncoderCapture
+from gimbalctl.phase1.encoder.capture import Phase1StudyEncoderCapture
 
 
 def _sample(*, axis: int, sequence: int, received_at: float) -> EncoderSample:

@@ -6,11 +6,11 @@ import time
 
 import pytest
 
-from gimbalctl.phase1_candidate_session import Phase1CandidateRequest
-from gimbalctl.phase1_candidate_session import CandidateState, Phase1CandidateSession
-from gimbalctl.motion_runtime import PlannedMotionRuntime
-from gimbalctl.operator_motion_path import start_operator_t_ref_path
-from gimbalctl.phase1_candidate_control import CandidateOwnerBinding
+from gimbalctl.phase1.candidate.session import Phase1CandidateRequest
+from gimbalctl.phase1.candidate.session import CandidateState, Phase1CandidateSession
+from gimbalctl.motion.runtime import PlannedMotionRuntime
+from gimbalctl.motion.operator_path import start_operator_t_ref_path
+from gimbalctl.phase1.candidate.control import CandidateOwnerBinding
 from tools import phase1_candidate_operation
 from tools.phase1_candidate_api_adapter import Phase1CandidateApiAdapter
 from tools.phase1_candidate_operation import Phase1CandidateOperation

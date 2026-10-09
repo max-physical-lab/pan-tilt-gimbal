@@ -5,7 +5,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any
 
-from gimbalctl.gpio import GpioError, GpioState
+from gimbalctl.hardware.gpio import GpioError, GpioState
 from motor_power_service import MotorPowerService, MotorPowerServicePorts
 from tools.speed_lease_registry import SpeedLeaseRegistry
 

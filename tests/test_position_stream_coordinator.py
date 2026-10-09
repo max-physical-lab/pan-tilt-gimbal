@@ -4,14 +4,14 @@ from dataclasses import replace
 
 import pytest
 
-from gimbalctl.position_stream_coordinator import (
+from gimbalctl.position_stream.coordinator import (
     PositionStreamCoordinator,
     PositionStreamDecisionKind,
     PositionStreamRejectReason,
     PositionStreamStopReason,
 )
-from gimbalctl.position_stream_filter import FilterResetReason
-from gimbalctl.position_stream_intent import PositionStreamIntent
+from gimbalctl.position_stream.filter import FilterResetReason
+from gimbalctl.position_stream.intent import PositionStreamIntent
 
 
 def make_intent(

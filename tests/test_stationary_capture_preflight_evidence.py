@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 import stat
 
-from gimbalctl.stationary_capture_preflight_evidence import record_preflight_failure
+from gimbalctl.encoder.stationary_preflight_evidence import record_preflight_failure
 
 
 def _record(root: Path, *, session_id: str = "session-1", axes: dict | None = None):

@@ -17,7 +17,7 @@ from urllib.request import Request, urlopen
 
 import pytest
 
-from gimbalctl.control_rpc import (
+from gimbalctl.service.control_rpc import (
     ControlRpcNotSent,
     ControlRpcOutcomeUnknown,
     ControlRpcTimeout,
@@ -25,7 +25,7 @@ from gimbalctl.control_rpc import (
     UnixJsonRpcClient,
     UnixJsonRpcServer,
 )
-from gimbalctl.motion_runtime import PlannedMotionRuntime
+from gimbalctl.motion.runtime import PlannedMotionRuntime
 
 
 TEST_OWNER_ID = "d" * 32

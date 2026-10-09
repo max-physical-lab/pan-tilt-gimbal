@@ -6,9 +6,9 @@ import json
 from pathlib import Path
 from typing import Any
 
-from gimbalctl.phase1_study_archive import ClockAnchor, Phase1StudyArchive
-from gimbalctl.phase1_study_encoder_report import build_report
-from gimbalctl.gimbal_can import checksum
+from gimbalctl.phase1.archive.store import ClockAnchor, Phase1StudyArchive
+from gimbalctl.phase1.encoder.report import build_report
+from gimbalctl.can.bus import checksum
 from phase1_encoder_archive_report import render_markdown
 
 

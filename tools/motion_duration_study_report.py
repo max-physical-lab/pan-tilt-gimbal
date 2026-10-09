@@ -16,7 +16,7 @@ from typing import Any
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from gimbalctl.motion_study_archive import build_report  # noqa: E402
+from gimbalctl.motion.studies.archive import build_report  # noqa: E402
 
 
 def render_markdown(report: Mapping[str, Any]) -> str:

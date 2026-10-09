@@ -51,7 +51,7 @@ Pi 的 GND 共地，否則 PWM 與 FG 都沒有共同參考。Q3 關閉時，風
 ## 更換腳位
 
 風扇子系統的所有 BCM GPIO 只在 `deploy/fan-pins.json` 宣告一次（`cpu_fan`、`nidec_pwm`、
-`nidec_tach`、`nidec_power_gate`、`nidec_probes`）。服務（`src/gimbalctl/fan_pins.py` 驗證後匯入 `fan.py`）、
+`nidec_tach`、`nidec_power_gate`、`nidec_probes`）。服務（`src/gimbalctl/hardware/fan_pins.py` 驗證後匯入 `fan.py`）、
 `gimbal-nidec-pwm` overlay 的 `gpio=` 參數、1-Wire 的 `gpiopin=`，以及發布器的各項檢查，全都由它推導。
 驗證會拒絕重複腳位，以及已被其他裝置佔用的腳位（IMU I²C／INT1、TFT SPI／DC／RES／背光、馬達電源 GPIO17）。
 

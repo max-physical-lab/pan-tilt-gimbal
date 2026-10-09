@@ -2,8 +2,8 @@ from __future__ import annotations
 
 from typing import get_type_hints
 
-from gimbalctl.motion_runtime import PlannedMotionRuntime
-from gimbalctl.motion_snapshot import (
+from gimbalctl.motion.runtime import PlannedMotionRuntime
+from gimbalctl.motion.snapshot import (
     MotionAxisSnapshotV1,
     MotionDistributionV1,
     MotionPositionRangeV1,

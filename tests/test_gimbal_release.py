@@ -325,12 +325,12 @@ def test_control_runtime_check_sets_match_release_cli_independently_of_pins() ->
     assert pacer_checks <= release.CONTROL_RUNTIME_RUNTIME_CHECKS
     # Preflight runs the new adapter against the old runtime, which has no RT drop-in yet.
     assert not pacer_checks & release.CONTROL_RUNTIME_PREFLIGHT_CHECKS
-    pacer = release.CONTROL_RUNTIME_ARTIFACTS.index("src/gimbalctl/f5_pacer.py")
-    assert release.CONTROL_RUNTIME_ARTIFACTS[pacer - 1] == "src/gimbalctl/f5_feedforward.py"
+    pacer = release.CONTROL_RUNTIME_ARTIFACTS.index("src/gimbalctl/can/f5_pacer.py")
+    assert release.CONTROL_RUNTIME_ARTIFACTS[pacer - 1] == "src/gimbalctl/motion/f5_feedforward.py"
 
 
 def test_control_runtime_rtprio_grant_matches_the_f5_pacer_request() -> None:
-    from gimbalctl import f5_pacer  # lazy: the pacer module ships in the same change
+    from gimbalctl.can import f5_pacer  # lazy: the pacer module ships in the same change
 
     granted = _control_runtime_remote_constants("F5_PACER_RTPRIO")["F5_PACER_RTPRIO"]
     assert granted == f5_pacer.F5_PACER_SCHED_PRIORITY
@@ -382,7 +382,7 @@ def _pacer_holder_helpers(proc: dict[tuple[str, str], str]) -> dict:
 
 
 def _pacer_child_proc(pid: str, *, ppid: str = "100", cgroup: str | None = None, argv: tuple[str, ...] | None = None) -> dict:
-    argv = argv or ("/usr/bin/python3", "-m", "gimbalctl.f5_pacer", "--tty-fd", "3", "--control-fd", "4", "--priority", "30")
+    argv = argv or ("/usr/bin/python3", "-m", "gimbalctl.can.f5_pacer", "--tty-fd", "3", "--control-fd", "4", "--priority", "30")
     return {
         (pid, "status"): f"Name:\tpython3\nState:\tS (sleeping)\nTgid:\t{pid}\nPid:\t{pid}\nPPid:\t{ppid}\n",
         (pid, "cgroup"): cgroup or "0::/system.slice/pan-tilt-gimbal-api.service\n",
@@ -412,8 +412,8 @@ def test_running_api_can_holders_accept_main_pid_and_one_verified_pacer_child() 
         _pacer_child_proc("101", cgroup="0::/user.slice/user-1000.slice/session-3.scope\n"),
         _pacer_child_proc("101", cgroup="0::/system.slice/pan-tilt-gimbal-api.service.evil\n"),
         _pacer_child_proc("101", argv=("/usr/bin/python3", "-m", "gimbalctl.f5_pacer_tool")),
-        _pacer_child_proc("101", argv=("/usr/bin/python3", "-c", "import gimbalctl.f5_pacer")),
-        _pacer_child_proc("101", argv=("/usr/bin/socat", "gimbalctl.f5_pacer", "-m")),
+        _pacer_child_proc("101", argv=("/usr/bin/python3", "-c", "import gimbalctl.can.f5_pacer")),
+        _pacer_child_proc("101", argv=("/usr/bin/socat", "gimbalctl.can.f5_pacer", "-m")),
         {key: value for key, value in _pacer_child_proc("101").items() if key[1] != "cgroup"},
         {key: value for key, value in _pacer_child_proc("101").items() if key[1] != "cmdline"},
         {},
@@ -556,7 +556,7 @@ def test_embedded_control_runtime_manifest_uses_its_pinned_adapter_version() -> 
     namespace = {"hashlib": hashlib, "json": json}
     module = ast.Module(body=selected, type_ignores=[])
     exec(compile(module, "<control-runtime-manifest>", "exec"), namespace)
-    hashes = {"src/gimbalctl/motion_types.py": "a" * 64}
+    hashes = {"src/gimbalctl/motion/value_types.py": "a" * 64}
     manifest = namespace["runtime_manifest"](
         "release-123",
         "b" * 40,
@@ -572,7 +572,7 @@ def test_embedded_control_runtime_manifest_uses_its_pinned_adapter_version() -> 
         "adapter_version": control_runtime_deploy.ADAPTER_VERSION,
         "published_at_utc": "2026-10-04T00:00:00Z",
         "artifacts": {
-            "/srv/releases/control-runtime-release-123/src/gimbalctl/motion_types.py": "a" * 64
+            "/srv/releases/control-runtime-release-123/src/gimbalctl/motion/value_types.py": "a" * 64
         },
         "manifest_sha256": hashlib.sha256(
             json.dumps(
@@ -584,7 +584,7 @@ def test_embedded_control_runtime_manifest_uses_its_pinned_adapter_version() -> 
                     "adapter_version": control_runtime_deploy.ADAPTER_VERSION,
                     "published_at_utc": "2026-10-04T00:00:00Z",
                     "artifacts": {
-                        "/srv/releases/control-runtime-release-123/src/gimbalctl/motion_types.py": "a" * 64
+                        "/srv/releases/control-runtime-release-123/src/gimbalctl/motion/value_types.py": "a" * 64
                     },
                 },
                 sort_keys=True,
@@ -599,21 +599,21 @@ def test_control_runtime_artifact_closure_covers_api_imports_and_runtime_identit
     release_artifacts = set(release.CONTROL_RUNTIME_ARTIFACTS)
     assert required_imports <= release_artifacts
     assert "src/gimbalctl/motion_speed_ladder_runtime.py" not in release_artifacts
-    assert "src/gimbalctl/motion_speed_ladder_archive.py" in release_artifacts
+    assert "src/gimbalctl/motion/studies/speed_ladder_archive.py" in release_artifacts
     assert "src/gimbalctl/motion_duration_study_runtime.py" not in release_artifacts
     assert "src/gimbalctl/f5_speed_scale.py" not in release_artifacts
-    assert "src/gimbalctl/motion_duration_study_archive.py" in release_artifacts
+    assert "src/gimbalctl/motion/studies/duration_archive.py" in release_artifacts
     for retired in release.RETIRED_CONTROL_RUNTIME_PATHS:
         assert retired not in release_artifacts
         assert release.component_for_path(retired) == "gimbal-control-runtime"
 
-    coordinator = "src/gimbalctl/phase1_study_coordinator.py"
+    coordinator = "src/gimbalctl/phase1/coordinator.py"
     coordinator_imports = _local_control_api_import_closure(coordinator)
     runnable_phase1_coordinator_sources = {
         coordinator,
-        "src/gimbalctl/phase1_study_coordinator_contracts.py",
-        "src/gimbalctl/phase1_study_rate_workflow.py",
-        "src/gimbalctl/phase1_study_tref_search.py",
+        "src/gimbalctl/phase1/coordinator_contracts.py",
+        "src/gimbalctl/phase1/rate/workflow.py",
+        "src/gimbalctl/phase1/tref_search.py",
     }
     assert runnable_phase1_coordinator_sources <= release_artifacts
     assert coordinator_imports <= release_artifacts
@@ -653,63 +653,63 @@ def test_control_runtime_artifact_closure_covers_api_imports_and_runtime_identit
     }
     assert set(package_artifacts) <= release.CONTROL_RUNTIME_PATHS
     assert release.CONTROL_RUNTIME_ARTIFACTS == control_runtime_deploy.ARTIFACT_PATHS
-    preflight_evidence = "src/gimbalctl/stationary_capture_preflight_evidence.py"
+    preflight_evidence = "src/gimbalctl/encoder/stationary_preflight_evidence.py"
     assert release.component_for_path(preflight_evidence) == "gimbal-control-runtime"
     assert package_artifacts[package_artifacts.index(preflight_evidence) : package_artifacts.index(
-        "src/gimbalctl/auto_return_encoder_capture.py"
+        "src/gimbalctl/encoder/auto_return_capture.py"
     )] == (
         preflight_evidence,
-        "src/gimbalctl/stationary_capture_preflight_probe.py",
+        "src/gimbalctl/encoder/stationary_preflight_probe.py",
     )
 
     required_encoder_and_planner_modules = {
-        "src/gimbalctl/can_owner_runtime.py",
-        "src/gimbalctl/phase1_study_archive.py",
-        "src/gimbalctl/phase1_study_archive_sealing.py",
-        "src/gimbalctl/phase1_study_archive_verification.py",
-        "src/gimbalctl/phase1_study_capture_session.py",
-        "src/gimbalctl/phase1_study_encoder_capture.py",
-        "src/gimbalctl/phase1_study_encoder_evidence.py",
-        "src/gimbalctl/phase1_study_evidence_session.py",
-        "src/gimbalctl/phase1_study_evidence_archive.py",
-        "src/gimbalctl/phase1_study_evidence_archive_schema.py",
-        "src/gimbalctl/phase1_study_evidence_window.py",
-        "src/gimbalctl/phase1_study_evidence_reducer.py",
-        "src/gimbalctl/phase1_study_motion_acceptance.py",
-        "src/gimbalctl/phase1_study_rate_qualification.py",
-        "src/gimbalctl/phase1_candidate_session.py",
-        "src/gimbalctl/phase1_candidate_control.py",
-        "src/gimbalctl/monolithic_can_owner_control.py",
-        "src/gimbalctl/stationary_encoder_capture.py",
-        "src/gimbalctl/stationary_capture_preflight_evidence.py",
-        "src/gimbalctl/stationary_capture_preflight_probe.py",
-        "src/gimbalctl/auto_return_encoder_capture.py",
+        "src/gimbalctl/can/owner_runtime.py",
+        "src/gimbalctl/phase1/archive/store.py",
+        "src/gimbalctl/phase1/archive/sealing.py",
+        "src/gimbalctl/phase1/archive/verification.py",
+        "src/gimbalctl/phase1/capture_session.py",
+        "src/gimbalctl/phase1/encoder/capture.py",
+        "src/gimbalctl/phase1/encoder/evidence.py",
+        "src/gimbalctl/phase1/evidence/session.py",
+        "src/gimbalctl/phase1/archive/evidence.py",
+        "src/gimbalctl/phase1/archive/evidence_schema.py",
+        "src/gimbalctl/phase1/evidence/window.py",
+        "src/gimbalctl/phase1/evidence/reducer.py",
+        "src/gimbalctl/phase1/motion_acceptance.py",
+        "src/gimbalctl/phase1/rate/qualification.py",
+        "src/gimbalctl/phase1/candidate/session.py",
+        "src/gimbalctl/phase1/candidate/control.py",
+        "src/gimbalctl/can/owner_control.py",
+        "src/gimbalctl/encoder/stationary_capture.py",
+        "src/gimbalctl/encoder/stationary_preflight_evidence.py",
+        "src/gimbalctl/encoder/stationary_preflight_probe.py",
+        "src/gimbalctl/encoder/auto_return_capture.py",
         "tools/encoder_auto_return_capture_routes.py",
         "tools/encoder_poll_capture_routes.py",
-        "src/gimbalctl/can_rx_dispatcher.py",
-        "src/gimbalctl/can_tx_scheduler.py",
-        "src/gimbalctl/encoder_feedback.py",
-        "src/gimbalctl/encoder_velocity.py",
-        "src/gimbalctl/pointing_geometry.py",
-        "src/gimbalctl/operator_motion_path.py",
-        "src/gimbalctl/coordinated_retarget.py",
-        "src/gimbalctl/motion_trace.py",
-        "src/gimbalctl/position_coordinates.py",
-        "src/gimbalctl/position_controller.py",
-        "src/gimbalctl/motion_snapshot.py",
-        "src/gimbalctl/trajectory_polynomial.py",
-        "src/gimbalctl/f5_feedforward.py",
-        "src/gimbalctl/f5_pacer.py",
-        "src/gimbalctl/f5_pacer_stream.py",
-        "src/gimbalctl/status_response_cache.py",
-        "src/gimbalctl/axis_position_state.py",
-        "src/gimbalctl/axis_planner.py",
-        "src/gimbalctl/coordinated_planner.py",
-        "src/gimbalctl/coordinated_path_planning.py",
-        "src/gimbalctl/motion_profiles.py",
-        "src/gimbalctl/motion_types.py",
-        "src/gimbalctl/motion_axis_profiles.py",
-        "src/gimbalctl/position_feedback.py",
+        "src/gimbalctl/can/rx_dispatcher.py",
+        "src/gimbalctl/can/tx_scheduler.py",
+        "src/gimbalctl/encoder/feedback.py",
+        "src/gimbalctl/encoder/velocity.py",
+        "src/gimbalctl/motion/pointing_geometry.py",
+        "src/gimbalctl/motion/operator_path.py",
+        "src/gimbalctl/motion/coordinated_retarget.py",
+        "src/gimbalctl/motion/send_trace.py",
+        "src/gimbalctl/motion/position_coordinates.py",
+        "src/gimbalctl/motion/position_controller.py",
+        "src/gimbalctl/motion/snapshot.py",
+        "src/gimbalctl/motion/trajectory_polynomial.py",
+        "src/gimbalctl/motion/f5_feedforward.py",
+        "src/gimbalctl/can/f5_pacer.py",
+        "src/gimbalctl/can/f5_pacer_stream.py",
+        "src/gimbalctl/service/status_response_cache.py",
+        "src/gimbalctl/motion/axis_position_state.py",
+        "src/gimbalctl/motion/axis_planner.py",
+        "src/gimbalctl/motion/coordinated_planner.py",
+        "src/gimbalctl/motion/coordinated_path_planning.py",
+        "src/gimbalctl/motion/profiles.py",
+        "src/gimbalctl/motion/value_types.py",
+        "src/gimbalctl/motion/axis_profiles.py",
+        "src/gimbalctl/motion/position_feedback.py",
     }
     assert required_encoder_and_planner_modules <= release_artifacts
 
@@ -896,9 +896,9 @@ def test_failed_apply_recovery_adapter_uses_historical_artifact_set() -> None:
     assert payload == {"status": "recovered"}
     command = remote.call_args.args[0]
     remote_command = command[-1]
-    assert "src/gimbalctl/phase1_study_tref_search.py=" not in remote_command
-    assert "src/gimbalctl/phase1_study_coordinator.py=" in remote_command
-    assert "src/gimbalctl/stationary_encoder_capture.py=" in remote_command
+    assert "src/gimbalctl/phase1/tref_search.py=" not in remote_command
+    assert "src/gimbalctl/phase1/coordinator.py=" in remote_command
+    assert "src/gimbalctl/encoder/stationary_capture.py=" in remote_command
 
 
 def test_local_recovery_wrapper_returns_success_for_recovered_status(capsys: pytest.CaptureFixture[str]) -> None:
@@ -1368,8 +1368,8 @@ def make_imu_observer_git(*, dirty: set[str] | None = None) -> tuple[FakeGit, by
     deployer_bytes = (repository / release.IMU_OBSERVER_DEPLOYER).read_bytes()
     files[release.IMU_OBSERVER_DEPLOYER] = ("100755", deployer_bytes)
     changed_paths = {
-        "src/gimbalctl/imu.py",
-        "src/gimbalctl/imu_stream.py",
+        "src/gimbalctl/hardware/imu.py",
+        "src/gimbalctl/hardware/imu_stream.py",
         "tools/gimbal_imu_observer.py",
         "tools/gimbal_imu_observer_deploy.py",
         "deploy/pan-tilt-gimbal-imu-observer-release.conf",
@@ -1403,17 +1403,17 @@ def make_control_runtime_git(*, dirty: set[str] | None = None) -> tuple[FakeGit,
     files[release.CONTROL_RUNTIME_DEPLOYER] = ("100755", wrapper)
     files[release.CONTROL_RUNTIME_ENGINE] = ("100644", engine)
     changed = (
-        "src/gimbalctl/axis_calibration.py",
-        "src/gimbalctl/speed_units.py",
-        "src/gimbalctl/operator_motion_path.py",
-        "src/gimbalctl/pointing_geometry.py",
-        "src/gimbalctl/motion_runtime.py",
-        "src/gimbalctl/position_controller.py",
-        "src/gimbalctl/coordinated_path_planning.py",
-        "src/gimbalctl/motion_axis_profiles.py",
-        "src/gimbalctl/position_feedback.py",
-        "src/gimbalctl/position_coordinates.py",
-        "src/gimbalctl/motion_snapshot.py",
+        "src/gimbalctl/motion/axis_calibration.py",
+        "src/gimbalctl/motion/speed_units.py",
+        "src/gimbalctl/motion/operator_path.py",
+        "src/gimbalctl/motion/pointing_geometry.py",
+        "src/gimbalctl/motion/runtime.py",
+        "src/gimbalctl/motion/position_controller.py",
+        "src/gimbalctl/motion/coordinated_path_planning.py",
+        "src/gimbalctl/motion/axis_profiles.py",
+        "src/gimbalctl/motion/position_feedback.py",
+        "src/gimbalctl/motion/position_coordinates.py",
+        "src/gimbalctl/motion/snapshot.py",
         "tools/control_event_journal.py",
         "tools/speed_motion_trace.py",
         "tools/speed_lease_registry.py",
@@ -1540,7 +1540,7 @@ def test_control_runtime_api_facade_and_local_panel_paths_have_explicit_owners()
     assert release.component_for_path("tools/encoder_auto_return_capture_routes.py") == "gimbal-control-runtime"
     assert release.component_for_path("tools/encoder_poll_capture_routes.py") == "gimbal-control-runtime"
     assert release.component_for_path("tools/gimbal_camera_host.py") == "gimbal-control-runtime"
-    assert release.component_for_path("src/gimbalctl/control_rpc.py") == "gimbal-api"
+    assert release.component_for_path("src/gimbalctl/service/control_rpc.py") == "gimbal-api"
     assert release.component_for_path("deploy/pan-tilt-gimbal-control.service") == "gimbal-api"
     assert release.component_for_path("tools/gimbal_control_api_facade.py") == "gimbal-api"
     assert release.component_for_path("deploy/pan-tilt-gimbal-api.service.d/90-control-facade.conf") == "gimbal-api"
@@ -1552,11 +1552,11 @@ def test_control_runtime_api_facade_and_local_panel_paths_have_explicit_owners()
     assert release.component_for_path("tools/gimbal_encoder_log_report.py") == "operator-tools"
     assert release.component_for_path("tools/motion_duration_study_report.py") == "operator-tools"
     assert release.component_for_path("tools/phase1_encoder_archive_report.py") == "operator-tools"
-    assert release.component_for_path("src/gimbalctl/phase1_study_coordinator.py") == "gimbal-control-runtime"
-    assert release.component_for_path("src/gimbalctl/position_stream_coordinator.py") == "experiment-evidence"
-    assert release.component_for_path("src/gimbalctl/position_stream_f5_mapping.py") == "experiment-evidence"
-    assert "src/gimbalctl/position_stream_f5_mapping.py" not in release.CONTROL_RUNTIME_ARTIFACTS
-    assert "src/gimbalctl/position_stream_f5_mapping.py" not in release.CONTROL_RUNTIME_PATHS
+    assert release.component_for_path("src/gimbalctl/phase1/coordinator.py") == "gimbal-control-runtime"
+    assert release.component_for_path("src/gimbalctl/position_stream/coordinator.py") == "experiment-evidence"
+    assert release.component_for_path("src/gimbalctl/position_stream/f5_mapping.py") == "experiment-evidence"
+    assert "src/gimbalctl/position_stream/f5_mapping.py" not in release.CONTROL_RUNTIME_ARTIFACTS
+    assert "src/gimbalctl/position_stream/f5_mapping.py" not in release.CONTROL_RUNTIME_PATHS
     assert release.COMPONENTS["experiment-evidence"]["supported"] is False
     assert release.COMPONENTS["gimbal-control-runtime"]["supported"] is True
     assert release.COMPONENTS["gimbal-api"]["supported"] is False
@@ -1628,7 +1628,7 @@ def test_shared_fan_control_component_rejects_unreviewed_paths() -> None:
 
 def test_split_gimbal_api_paths_stay_unsupported_and_outside_monolithic_release(tmp_path: Path) -> None:
     split_paths = {
-        "src/gimbalctl/control_rpc.py",
+        "src/gimbalctl/service/control_rpc.py",
         "tools/gimbal_control_core.py",
         "deploy/pan-tilt-gimbal-control.service",
     }
@@ -1673,33 +1673,33 @@ def test_split_gimbal_api_paths_stay_unsupported_and_outside_monolithic_release(
 
 def test_phase1_study_sources_are_exact_no_service_evidence_paths() -> None:
     expected_paths = {
-        "src/gimbalctl/phase1_study_application.py",
-        "src/gimbalctl/phase1_study_archive.py",
-        "src/gimbalctl/phase1_study_archive_reader.py",
-        "src/gimbalctl/phase1_study_archive_sealing.py",
-        "src/gimbalctl/phase1_study_archive_verification.py",
-        "src/gimbalctl/phase1_study_capture_session.py",
-        "src/gimbalctl/phase1_study_coordinator.py",
-        "src/gimbalctl/phase1_study_coordinator_contracts.py",
-        "src/gimbalctl/phase1_study_encoder_capture.py",
-        "src/gimbalctl/phase1_study_encoder_evidence.py",
-        "src/gimbalctl/phase1_study_encoder_metrics.py",
-        "src/gimbalctl/phase1_study_encoder_report.py",
-        "src/gimbalctl/phase1_study_encoder_sample.py",
-        "src/gimbalctl/phase1_study_evidence_reducer.py",
-        "src/gimbalctl/phase1_study_evidence_archive.py",
-        "src/gimbalctl/phase1_study_evidence_archive_reader.py",
-        "src/gimbalctl/phase1_study_evidence_archive_schema.py",
-        "src/gimbalctl/phase1_study_evidence_window.py",
-        "src/gimbalctl/phase1_study_evidence_session.py",
-        "src/gimbalctl/phase1_study_motion_acceptance.py",
-        "src/gimbalctl/phase1_study_path.py",
-        "src/gimbalctl/phase1_study_rate_qualification.py",
-        "src/gimbalctl/phase1_study_rate_workflow.py",
-        "src/gimbalctl/phase1_study_search_policy.py",
-        "src/gimbalctl/phase1_study_session_ports.py",
-        "src/gimbalctl/phase1_study_session_recorder.py",
-        "src/gimbalctl/phase1_study_tref_search.py",
+        "src/gimbalctl/phase1/application.py",
+        "src/gimbalctl/phase1/archive/store.py",
+        "src/gimbalctl/phase1/archive/reader.py",
+        "src/gimbalctl/phase1/archive/sealing.py",
+        "src/gimbalctl/phase1/archive/verification.py",
+        "src/gimbalctl/phase1/capture_session.py",
+        "src/gimbalctl/phase1/coordinator.py",
+        "src/gimbalctl/phase1/coordinator_contracts.py",
+        "src/gimbalctl/phase1/encoder/capture.py",
+        "src/gimbalctl/phase1/encoder/evidence.py",
+        "src/gimbalctl/phase1/encoder/metrics.py",
+        "src/gimbalctl/phase1/encoder/report.py",
+        "src/gimbalctl/phase1/encoder/sample.py",
+        "src/gimbalctl/phase1/evidence/reducer.py",
+        "src/gimbalctl/phase1/archive/evidence.py",
+        "src/gimbalctl/phase1/archive/evidence_reader.py",
+        "src/gimbalctl/phase1/archive/evidence_schema.py",
+        "src/gimbalctl/phase1/evidence/window.py",
+        "src/gimbalctl/phase1/evidence/session.py",
+        "src/gimbalctl/phase1/motion_acceptance.py",
+        "src/gimbalctl/phase1/path.py",
+        "src/gimbalctl/phase1/rate/qualification.py",
+        "src/gimbalctl/phase1/rate/workflow.py",
+        "src/gimbalctl/phase1/search_policy.py",
+        "src/gimbalctl/phase1/session_ports.py",
+        "src/gimbalctl/phase1/session_recorder.py",
+        "src/gimbalctl/phase1/tref_search.py",
     }
 
     assert release.PHASE1_STUDY_SOURCE_PATHS == expected_paths
@@ -1784,17 +1784,17 @@ def test_control_runtime_manifest_pins_exact_monolithic_artifacts_and_service(
     }
     assert component["services"] == [release._service("pan-tilt-gimbal-api.service", "restart")]
     assert set(component["changed_paths"]) == {
-        "src/gimbalctl/axis_calibration.py",
-        "src/gimbalctl/speed_units.py",
-        "src/gimbalctl/motion_runtime.py",
-        "src/gimbalctl/position_controller.py",
-        "src/gimbalctl/coordinated_path_planning.py",
-        "src/gimbalctl/motion_axis_profiles.py",
-        "src/gimbalctl/position_feedback.py",
-        "src/gimbalctl/position_coordinates.py",
-        "src/gimbalctl/motion_snapshot.py",
-        "src/gimbalctl/operator_motion_path.py",
-        "src/gimbalctl/pointing_geometry.py",
+        "src/gimbalctl/motion/axis_calibration.py",
+        "src/gimbalctl/motion/speed_units.py",
+        "src/gimbalctl/motion/runtime.py",
+        "src/gimbalctl/motion/position_controller.py",
+        "src/gimbalctl/motion/coordinated_path_planning.py",
+        "src/gimbalctl/motion/axis_profiles.py",
+        "src/gimbalctl/motion/position_feedback.py",
+        "src/gimbalctl/motion/position_coordinates.py",
+        "src/gimbalctl/motion/snapshot.py",
+        "src/gimbalctl/motion/operator_path.py",
+        "src/gimbalctl/motion/pointing_geometry.py",
         "tools/control_event_journal.py",
         "tools/speed_motion_trace.py",
         "tools/speed_lease_registry.py",
@@ -2803,7 +2803,7 @@ def test_plan_rejects_dirty_candidate_path_but_ignores_unrelated_dirty_files(tmp
     with pytest.raises(release.ReleaseError, match="Dirty candidate"):
         release.build_manifest(root, "base", git=dirty_candidate)
 
-    unrelated_dirty = FakeGit(files, changed, dirty={"src/gimbalctl/gimbal_can.py"})
+    unrelated_dirty = FakeGit(files, changed, dirty={"src/gimbalctl/can/bus.py"})
     plan = release.build_manifest(root, "base", git=unrelated_dirty)
     assert plan["changed_files"][0]["path"] == "docs/release-note.md"
 

@@ -4,10 +4,10 @@ from __future__ import annotations
 
 import math
 
-from .canvas import Canvas, Rect
-from .history import HistoryBucket
-from .layout import DEFAULT_LAYOUT, ScreenLayout
-from .scaling import DisplayRange, robust_display_range
+from gimbalctl.display.canvas import Canvas, Rect
+from gimbalctl.display.history import HistoryBucket
+from gimbalctl.display.layout import DEFAULT_LAYOUT, ScreenLayout
+from gimbalctl.display.scaling import DisplayRange, robust_display_range
 
 
 BACKGROUND = (7, 11, 20)

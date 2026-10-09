@@ -4,7 +4,7 @@ from dataclasses import FrozenInstanceError
 
 import pytest
 
-from gimbalctl.position_feedback import (
+from gimbalctl.motion.position_feedback import (
     MotionEncoderInput,
     SettleFeedbackInput,
     calculate_motion_encoder_readback,

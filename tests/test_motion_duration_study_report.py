@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from gimbalctl.motion_study_archive import build_report
+from gimbalctl.motion.studies.archive import build_report
 from motion_duration_study_report import main, render_markdown
 
 

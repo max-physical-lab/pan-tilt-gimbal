@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import pytest
 
-from gimbalctl.motion_runtime import PlannedMotionRuntime
+from gimbalctl.motion.runtime import PlannedMotionRuntime
 
 
 def test_motion_runtime_public_snapshot_reports_coordinated_path_lifecycle() -> None:

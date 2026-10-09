@@ -31,7 +31,7 @@ from urllib.request import Request, urlopen
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from gimbalctl.axis_calibration import motor_rpm_to_platform_degrees_per_second  # noqa: E402
+from gimbalctl.motion.axis_calibration import motor_rpm_to_platform_degrees_per_second  # noqa: E402
 
 
 NODE_ID = 1

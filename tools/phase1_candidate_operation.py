@@ -8,8 +8,8 @@ import threading
 import time
 from collections.abc import Mapping
 
-from gimbalctl.phase1_candidate_control import CandidateOwnerBinding, Phase1CandidateControlPort
-from gimbalctl.phase1_candidate_session import Phase1CandidateRequest
+from gimbalctl.phase1.candidate.control import CandidateOwnerBinding, Phase1CandidateControlPort
+from gimbalctl.phase1.candidate.session import Phase1CandidateRequest
 
 from phase1_candidate_cleanup import Phase1CandidateCleanup
 from phase1_candidate_evidence import Phase1CandidateEvidence

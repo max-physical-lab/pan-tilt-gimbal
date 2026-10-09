@@ -7,8 +7,8 @@ import time
 
 import pytest
 
-from gimbalctl.imu import ImuSample
-from gimbalctl.imu_stream import ImuSampleBroadcaster, StreamUnavailable, create_imu_stream_server
+from gimbalctl.hardware.imu import ImuSample
+from gimbalctl.hardware.imu_stream import ImuSampleBroadcaster, StreamUnavailable, create_imu_stream_server
 
 
 def _sample(timestamp: float) -> ImuSample:

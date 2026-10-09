@@ -32,8 +32,8 @@ from urllib.request import Request, urlopen
 
 SOURCE_ROOT = Path(__file__).resolve().parents[1] / "src"
 sys.path.insert(0, str(SOURCE_ROOT))
-from gimbalctl import imu as imu_domain  # noqa: E402
-from gimbalctl.imu import (  # noqa: E402
+from gimbalctl.hardware import imu as imu_domain  # noqa: E402
+from gimbalctl.hardware.imu import (  # noqa: E402
     ENCODER_MOTION_COUNTS,
     IMU_ODR_HZ,
     ImuSample,
@@ -47,7 +47,7 @@ from gimbalctl.imu import (  # noqa: E402
 )
 
 # Keep the historical observer module constants importable while the shared
-# domain implementation now lives in gimbalctl.imu.
+# domain implementation now lives in gimbalctl.hardware.imu.
 ACCEL_ACTIVITY_G = imu_domain.ACCEL_ACTIVITY_G
 ACCEL_G_PER_LSB = imu_domain.ACCEL_G_PER_LSB
 GYRO_ACTIVITY_DPS = imu_domain.GYRO_ACTIVITY_DPS
@@ -56,8 +56,8 @@ MAX_SAMPLE_AGE_SECONDS = imu_domain.MAX_SAMPLE_AGE_SECONDS
 MIN_FRESH_SAMPLES_PER_WINDOW = imu_domain.MIN_FRESH_SAMPLES_PER_WINDOW
 TILT_ACTIVITY_DEGREES = imu_domain.TILT_ACTIVITY_DEGREES
 UNBASELINED_GYRO_VARIATION_DPS = imu_domain.UNBASELINED_GYRO_VARIATION_DPS
-from gimbalctl.release_identity import runtime_release_identity  # noqa: E402
-from gimbalctl.imu_stream import (  # noqa: E402
+from gimbalctl.service.release_identity import runtime_release_identity  # noqa: E402
+from gimbalctl.hardware.imu_stream import (  # noqa: E402
     DEFAULT_STREAM_HOST,
     DEFAULT_STREAM_PORT,
     ImuSampleBroadcaster,
@@ -92,9 +92,9 @@ JOURNAL_MAX_BYTES = 4 * 1024 * 1024
 JOURNAL_KEEP_RECORDS = 256
 RUNTIME_ARTIFACT_PATHS = (
     SOURCE_ROOT / "gimbalctl" / "__init__.py",
-    SOURCE_ROOT / "gimbalctl" / "imu.py",
-    SOURCE_ROOT / "gimbalctl" / "imu_stream.py",
-    SOURCE_ROOT / "gimbalctl" / "release_identity.py",
+    SOURCE_ROOT / "gimbalctl" / "hardware" / "imu.py",
+    SOURCE_ROOT / "gimbalctl" / "hardware" / "imu_stream.py",
+    SOURCE_ROOT / "gimbalctl" / "service" / "release_identity.py",
 )
 
 

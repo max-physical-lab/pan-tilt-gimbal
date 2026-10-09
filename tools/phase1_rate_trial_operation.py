@@ -8,19 +8,19 @@ import math
 import threading
 import time
 from dataclasses import replace
-from gimbalctl.phase1_study_coordinator_contracts import (
+from gimbalctl.phase1.coordinator_contracts import (
     AxisRateEvidence, RateTrialCancelled, RateTrialCompleted, RateTrialFailed,
     RateTrialPortResult, RateTrialRequest,
 )
-from gimbalctl.phase1_study_evidence_window import (
+from gimbalctl.phase1.evidence.window import (
     EncoderSampleMetadata, F5TraceSnapshot, Phase1EvidenceWindowRequest,
     RawEncoderSnapshot, SettleCycleSnapshot, TraceProvenance,
     build_phase1_evidence_window,
 )
-from gimbalctl.phase1_study_motion_acceptance import MotionAcceptanceEvidence, MotionAxis
-from gimbalctl.phase1_study_path import CapturedEncoderReference
+from gimbalctl.phase1.motion_acceptance import MotionAcceptanceEvidence, MotionAxis
+from gimbalctl.phase1.path import CapturedEncoderReference
 from motion_trace_capture import MotionTraceCapture
-from gimbalctl.phase1_study_control import Phase1StudyControlPort
+from gimbalctl.phase1.control import Phase1StudyControlPort
 
 
 class Phase1RateTrialOperation:

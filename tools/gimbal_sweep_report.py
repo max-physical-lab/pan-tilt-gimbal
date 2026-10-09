@@ -24,7 +24,7 @@ from typing import Any
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from gimbalctl.gimbal_sweep import (  # noqa: E402
+from gimbalctl.sweep.analysis import (  # noqa: E402
     AMPLITUDES_DEG,
     ANGULAR_FREQUENCIES_RAD_S,
     COMMAND_UPDATE_RATES_HZ,

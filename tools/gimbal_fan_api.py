@@ -15,10 +15,10 @@ from urllib.parse import parse_qs, urlparse
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from gimbalctl.cooling_api import COMMANDS, KINDS, CoolingHistory, apply_command, cooling_view  # noqa: E402
-from gimbalctl.fan import FanController, NidecFanController, PWM_PERIOD_NS  # noqa: E402
-from gimbalctl.gpio import GpioError  # noqa: E402
-from gimbalctl.release_identity import runtime_release_identity  # noqa: E402
+from gimbalctl.hardware.cooling_api import COMMANDS, KINDS, CoolingHistory, apply_command, cooling_view  # noqa: E402
+from gimbalctl.hardware.fan import FanController, NidecFanController, PWM_PERIOD_NS  # noqa: E402
+from gimbalctl.hardware.gpio import GpioError  # noqa: E402
+from gimbalctl.service.release_identity import runtime_release_identity  # noqa: E402
 
 LISTENER_RETRY_SECONDS = 2.0
 STREAM_INTERVAL_SECONDS = 0.1
@@ -26,9 +26,9 @@ RUNTIME_IDENTITY = runtime_release_identity(
     Path(__file__),
     component="fan-control",
     artifact_paths=(
-        ROOT / "src/gimbalctl/fan.py",
-        ROOT / "src/gimbalctl/gpio.py",
-        ROOT / "src/gimbalctl/release_identity.py",
+        ROOT / "src/gimbalctl/hardware/fan.py",
+        ROOT / "src/gimbalctl/hardware/gpio.py",
+        ROOT / "src/gimbalctl/service/release_identity.py",
         ROOT / "tools/gimbal_fan_failsafe.py",
         ROOT / "deploy/pan-tilt-gimbal-fan-api.service",
         ROOT / "deploy/gimbal-nidec-pwm-overlay.dts",

@@ -13,7 +13,7 @@ from collections import OrderedDict
 
 import pytest
 
-from gimbalctl.control_rpc import (
+from gimbalctl.service.control_rpc import (
     ControlRpcNotSent,
     ControlRpcOutcomeUnknown,
     ControlRpcTimeout,
@@ -338,7 +338,7 @@ def test_client_reset_after_send_is_outcome_unknown_and_never_retried(monkeypatc
         def close(self):
             pass
 
-    monkeypatch.setattr("gimbalctl.control_rpc.socket.socket", lambda *_args: ResetAfterSendSocket())
+    monkeypatch.setattr("gimbalctl.service.control_rpc.socket.socket", lambda *_args: ResetAfterSendSocket())
     client = UnixJsonRpcClient(tmp_path / "unused.sock")
 
     with pytest.raises(ControlRpcOutcomeUnknown) as error:
@@ -367,7 +367,7 @@ def test_client_connect_error_is_explicitly_not_sent(monkeypatch, tmp_path: Path
         def close(self):
             pass
 
-    monkeypatch.setattr("gimbalctl.control_rpc.socket.socket", lambda *_args: RefusedSocket())
+    monkeypatch.setattr("gimbalctl.service.control_rpc.socket.socket", lambda *_args: RefusedSocket())
     client = UnixJsonRpcClient(tmp_path / "unused.sock")
 
     with pytest.raises(ControlRpcNotSent) as error:
@@ -407,7 +407,7 @@ def test_client_protocol_failure_after_send_is_outcome_unknown(monkeypatch, tmp_
         def close(self):
             pass
 
-    monkeypatch.setattr("gimbalctl.control_rpc.socket.socket", lambda *_args: InvalidResponseSocket())
+    monkeypatch.setattr("gimbalctl.service.control_rpc.socket.socket", lambda *_args: InvalidResponseSocket())
     client = UnixJsonRpcClient(tmp_path / "unused.sock")
 
     with pytest.raises(ControlRpcOutcomeUnknown) as error:

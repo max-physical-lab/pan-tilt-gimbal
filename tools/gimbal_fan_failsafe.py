@@ -10,8 +10,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from gimbalctl.fan import NidecFanOutput, default_fan_output  # noqa: E402
-from gimbalctl.gpio import GpioError  # noqa: E402
+from gimbalctl.hardware.fan import NidecFanOutput, default_fan_output  # noqa: E402
+from gimbalctl.hardware.gpio import GpioError  # noqa: E402
 
 
 def main(argv: list[str] | None = None) -> int:

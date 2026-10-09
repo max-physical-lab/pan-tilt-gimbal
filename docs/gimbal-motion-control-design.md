@@ -29,7 +29,7 @@
 
 ## Runtime 狀態摘要契約
 
-`src/gimbalctl/motion_snapshot.py` 以 `MotionStatusSnapshotV1`、`MotionAxisSnapshotV1` 和 `MotionPositionRangeV1` 描述既有 motion status 字典。它們是 `TypedDict` 型別；runtime 仍在原有 lock 內直接建立普通 Python dict，保留時計、統計與協調路徑狀態的既有所有權。此 V1 是內部型別版本，不新增 JSON `schema_version` 欄位。動態 planner path 摘要保留為 `dict[str, object] | None`，避免把不同 planner 的欄位誤稱為封閉 schema。現有路由沿用標準 JSON 序列化；欄位和值、插入順序都由契約測試鎖定。
+`src/gimbalctl/motion/snapshot.py` 以 `MotionStatusSnapshotV1`、`MotionAxisSnapshotV1` 和 `MotionPositionRangeV1` 描述既有 motion status 字典。它們是 `TypedDict` 型別；runtime 仍在原有 lock 內直接建立普通 Python dict，保留時計、統計與協調路徑狀態的既有所有權。此 V1 是內部型別版本，不新增 JSON `schema_version` 欄位。動態 planner path 摘要保留為 `dict[str, object] | None`，避免把不同 planner 的欄位誤稱為封閉 schema。現有路由沿用標準 JSON 序列化；欄位和值、插入順序都由契約測試鎖定。
 
 ## 同一介面的命令語意
 
@@ -71,7 +71,7 @@ motor_counts_target = zero_counts + direction × platform_degrees / 360 × 16384
 
 齒輪比、方向和零點分軸配置。軌跡器每個固定 tick 產生 `(q_ref, v_ref, a_ref)`，Pi 的單一 CAN worker 按實測可承受的頻率送最新 F5 座標；驅動器的 FOC／位置迴路負責更快的內環。Pi 不等待每一次 HTTP 請求來充當時鐘。
 
-### F5 串流：速度前饋（`src/gimbalctl/f5_feedforward.py`）
+### F5 串流：速度前饋（`src/gimbalctl/motion/f5_feedforward.py`）
 
 F5 的 speed 欄位不是上限而是驅動器內部參考的移動速度。舊做法每 tick 送「目前參考位置 + 固定 3000 rpm + acc 255」：驅動器衝向每個新目標再煞車；acc≠0 時只要煞車距離超過一 tick 的前置量就提早減速，更新率越高前置量越小、反而越卡。2026-10-07 Lyra 實測（SR_CLOSE、T_ref 0.5 s、Pan 40°／Tilt 180°、0x31 auto-return 2 ms）：100 Hz 舊做法速度漣波達規劃峰值的 106 %（Pan）／39 %（Tilt），中段 10–25 % 樣本近乎停頓。
 
@@ -83,11 +83,11 @@ F5 的 speed 欄位不是上限而是驅動器內部參考的移動速度。舊�
 - 每幀的 speed 欄位會持續到下一幀才更新。間隔 g 期間若路徑在加速 a，速度就落後 a·g，前置再長也無法消除。整條 T_ref 路徑重播 API 間隔時，前置 30 ms 約 5 %，規律幀約 3 %。
 - 單一程序內的「先寫後算」（tick 一開始寫出上一 tick 規劃好的 setpoint）無法消除抖動：API 程序的 HTTP／RX／status 執行緒共用一個 GIL，迴圈整個 tick 被跳過，500 Hz 幀間隔仍落在 2／4／6 ms（p90 3.9 ms、最大 9 ms）。這條路徑保留為無定時子程序時的 inline 後備。
 
-### F5 定時子程序（`src/gimbalctl/f5_pacer.py`、`src/gimbalctl/f5_pacer_stream.py`）
+### F5 定時子程序（`src/gimbalctl/can/f5_pacer.py`、`src/gimbalctl/can/f5_pacer_stream.py`）
 
 F5 的寫出時刻改由獨立子程序負責，與 API 的 GIL 脫鉤：
 
-- 已開啟的 bus 上第一段需要串流的軌跡，由控制迴圈呼叫 `CanBusSessionService.ensure_pacer()`（每個 bus 只嘗試一次），以 `python3 -m gimbalctl.f5_pacer` 啟動子程序（Lyra 約 180 ms）。開啟或重開 bus 本身從不等子程序，所以停止、清理、斷電前的寫入在新 bus 上都立即以 inline 送出。子程序透過 `pass_fds` 繼承已開啟的 SLCAN fd（TIOCEXCL＋flock 禁止重開），以 AF_UNIX socketpair 通訊。子程序要求 `SCHED_FIFO` 30（低於 IRQ 執行緒的 50；unit drop-in 給 `LimitRTPRIO=30`，被拒時降回 SCHED_OTHER 並在 status 註明）。select 睡到 deadline 前 200 µs，spin 到 deadline，同一 deadline 的兩軸幀以一次 `os.write` 寫出。Lyra 實測 FIFO 子程序 2 ms deadline 最大延遲 19 µs（一般程序 1.4 ms）。
+- 已開啟的 bus 上第一段需要串流的軌跡，由控制迴圈呼叫 `CanBusSessionService.ensure_pacer()`（每個 bus 只嘗試一次），以 `python3 -m gimbalctl.can.f5_pacer` 啟動子程序（Lyra 約 180 ms）。開啟或重開 bus 本身從不等子程序，所以停止、清理、斷電前的寫入在新 bus 上都立即以 inline 送出。子程序透過 `pass_fds` 繼承已開啟的 SLCAN fd（TIOCEXCL＋flock 禁止重開），以 AF_UNIX socketpair 通訊。子程序要求 `SCHED_FIFO` 30（低於 IRQ 執行緒的 50；unit drop-in 給 `LimitRTPRIO=30`，被拒時降回 SCHED_OTHER 並在 status 註明）。select 睡到 deadline 前 200 µs，spin 到 deadline，同一 deadline 的兩軸幀以一次 `os.write` 寫出。Lyra 實測 FIFO 子程序 2 ms deadline 最大延遲 19 µs（一般程序 1.4 ms）。
 - 控制迴圈每趟把 `F5_PACER_PLAN_AHEAD_SECONDS`（50 ms）內的精確格點全部規劃好：在每個格點以 `step(period, now=deadline)` 推進 runtime，送出帶 deadline 的幀。runtime 的前饋模型與路徑時鐘因此與驅動器實際收到的完全一致；迴圈本身的醒來抖動不再影響線上時序，也不再 spin。迴圈停頓超過 horizon 時，格點重新錨定，跳過的格點計為 missed deadline。新串流從 now＋1 ms 起算，但不早於上一串流最後一幀之後一格，所以不會插隊到舊串流尾端之前。串流被斷電或 fault 截斷、迴圈轉為 idle 時，錨點會清掉，下一段路徑不會把停機期間算成「漏掉的格點」去追。4 ms 內到期的幀規劃完就立即送出，不等整個 horizon 規劃完；這在 Pi 上避免起始幀晚到。paced 迴圈至少每 12.5 ms（horizon／4）補一次佇列，不受更新率影響（100 Hz 時 10 ms 的週期不夠）。
 - 已排入的幀是軌跡的過去式，stop、cancel、retarget 和新路徑都不丟棄它們，變更從下一個規劃格點生效，命令軌跡保持連續。代價是 stop／retarget 相對 inline 多最多一個 horizon（50 ms）的延遲。只有 fence 會丟棄已排入的幀：軸 fault／離開串流狀態、GPIO17 斷電、迴圈例外，以及任何非唯讀的 relay 寫入。
 - 子程序是 bus 唯一的寫入者。`SlcanBus.send` 把其他所有幀（0x35 輪詢、0x32、hold、F6 停止、0x01 設定…）relay 給子程序，並同步等待回覆。opcode 不是 0x00、0x01、0x30–0x3F 的 relay 寫入，會先 fence 該節點的佇列；CAN ID 0 則 fence 全部。所以停止、停用或歸零之後，不會再出現較舊的串流目標，線上順序是單一全序。
@@ -132,7 +132,7 @@ IMU 本身不會讓雲台變順。目前 LSM6DS3 固定在 Pan 平台，會跟�
 
 ## 本輪已知缺陷與範圍
 
-- 已新增 `src/gimbalctl/motion_types.py`、`axis_planner.py`、`coordinated_planner.py` 作為**離線、純數學的軌跡核心**：共用 `MotionIntent`（angle / cruise / track / stop）、每軸遞增序號 latest-wins mailbox、角度更新用七次多項式接續位置／速度／加速度／jerk，巡航用五次速度曲線；新軌跡要通過速度、加速度、jerk、軟限位的數值檢查才會建立。`tests/test_motion.py` 覆蓋軌跡限制、重定目標連續性、過期輸入減速與限位。
+- 已新增 `src/gimbalctl/motion/value_types.py`、`axis_planner.py`、`coordinated_planner.py` 作為**離線、純數學的軌跡核心**：共用 `MotionIntent`（angle / cruise / track / stop）、每軸遞增序號 latest-wins mailbox、角度更新用七次多項式接續位置／速度／加速度／jerk，巡航用五次速度曲線；新軌跡要通過速度、加速度、jerk、軟限位的數值檢查才會建立。`tests/test_motion.py` 覆蓋軌跡限制、重定目標連續性、過期輸入減速與限位。
 - **第一版已接到 API、CAN 擁有者與網頁的獨立位置模式。** Pi 控制 worker 目前以 100 Hz 排程逐筆輸出 F5，速度／加速度／jerk 受伺服端設定限制；行程末端用 Encoder 與速度回讀確認，而不是把軌跡參考值當成實際到位。200 Hz pilot 的 F5 寫入約 180–189 Hz、出現 16–18 次 deadline miss，並在 0x31 到位回讀逾時。100 Hz 實機兩次測試的 F5 軌跡約 92–100 Hz，已完成 pilot 與各 2–3 組隨機往返，端點誤差不超過 0.11°；兩次也都在長 Tilt 轉動後遇到一次 Pan `0x001` Encoder 無回覆。這證明路徑和定位可運作，但 CAN 回讀耐受度仍不足，不能宣稱完整測試、震動或噪音驗收通過。現在只在位置模式的到位回讀對單次 `0x31` timeout 重試一次，並記錄成功重試；再次無回覆仍進入 fault。
 - 舊滑桿採 55 ms 尾端 debounce，使用者持續拖動時會不斷重設計時器，因此可能要停手才真的送速度命令。本輪改為最新值優先、最多 20 Hz 的節流，零速停止不等一般節流；這只修正輸入傳輸，不等於本文件的本地軌跡器已完成。
 - 目前 API 每個速度請求同步送 `0xF6` 並讀 `0x32`；已量過的一次低速命令 CAN 寫入約 0.2 ms、回讀約 13.8 ms、總計約 14.1 ms。回讀證明不是馬達控制頻率，應與控制寫入分離排程。

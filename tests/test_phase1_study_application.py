@@ -5,8 +5,8 @@ import threading
 
 import pytest
 
-from gimbalctl.phase1_study_application import Phase1StudySessionState
-from gimbalctl.phase1_study_coordinator_contracts import (
+from gimbalctl.phase1.application import Phase1StudySessionState
+from gimbalctl.phase1.coordinator_contracts import (
     RateTrialCancelled,
     RateTrialFailed,
     RateTrialRequest,
@@ -138,7 +138,7 @@ def test_interrupted_rate_trial_provenance_and_partial_writes_are_archived(tmp_p
 
 
 def test_unhealthy_capture_blocks_rate_dispatch_and_archives_request(tmp_path, monkeypatch) -> None:
-    from gimbalctl.phase1_study_evidence_session import Phase1StudyEvidenceSession
+    from gimbalctl.phase1.evidence.session import Phase1StudyEvidenceSession
 
     calls = []
 
@@ -161,7 +161,7 @@ def test_unhealthy_capture_blocks_rate_dispatch_and_archives_request(tmp_path, m
 
 
 def test_unhealthy_capture_blocks_candidate_dispatch(tmp_path, monkeypatch) -> None:
-    from gimbalctl.phase1_study_evidence_session import Phase1StudyEvidenceSession
+    from gimbalctl.phase1.evidence.session import Phase1StudyEvidenceSession
 
     calls = 0
 
@@ -186,7 +186,7 @@ def test_unhealthy_capture_blocks_candidate_dispatch(tmp_path, monkeypatch) -> N
 
 
 def test_candidate_cancellation_partial_write_counts_are_archived(tmp_path) -> None:
-    from gimbalctl.phase1_study_coordinator_contracts import MotionCandidateCancelled
+    from gimbalctl.phase1.coordinator_contracts import MotionCandidateCancelled
 
     app = _application(
         tmp_path,

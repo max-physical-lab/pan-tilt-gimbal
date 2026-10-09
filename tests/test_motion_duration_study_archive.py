@@ -11,7 +11,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from gimbalctl.motion_duration_study_archive import MotionDurationStudyArchiveReader  # noqa: E402
+from gimbalctl.motion.studies.duration_archive import MotionDurationStudyArchiveReader  # noqa: E402
 
 MANIFEST = {
     "schema": "pan-tilt-gimbal.motion-duration-study.manifest.v1",

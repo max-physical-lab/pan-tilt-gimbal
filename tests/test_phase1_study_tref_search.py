@@ -4,7 +4,7 @@ from dataclasses import replace
 
 import pytest
 
-from gimbalctl.phase1_study_coordinator_contracts import (
+from gimbalctl.phase1.coordinator_contracts import (
     AxisRateAssessment,
     AxisRateEvidence,
     BaselineRateTrialReference,
@@ -22,19 +22,19 @@ from gimbalctl.phase1_study_coordinator_contracts import (
     StudyOutcome,
     TrialVerdict,
 )
-from gimbalctl.phase1_study_motion_acceptance import (
+from gimbalctl.phase1.motion_acceptance import (
     EndpointAxisEvidence,
     EndpointSample,
     MotionAcceptanceEvidence,
     MotionAxis,
     assess_motion_acceptance,
 )
-from gimbalctl.phase1_study_rate_qualification import (
+from gimbalctl.phase1.rate.qualification import (
     RateQualificationEvidence,
     assess_rate_qualification,
 )
-from gimbalctl.phase1_study_search_policy import assess_sample_resolution
-from gimbalctl.phase1_study_tref_search import Phase1TRefSearchWorkflow
+from gimbalctl.phase1.search_policy import assess_sample_resolution
+from gimbalctl.phase1.tref_search import Phase1TRefSearchWorkflow
 from phase1_study_contract_helpers import captured_reference, study_path
 
 

@@ -9,13 +9,13 @@ import time
 import uuid
 import math
 
-from gimbalctl.phase1_study_application import Phase1StudyApplication, Phase1StudySessionSnapshot
-from gimbalctl.phase1_study_coordinator_contracts import Phase1StudyPlan, StudyStage
-from gimbalctl.phase1_study_control import Phase1StudyControlPort
-from gimbalctl.phase1_study_archive import ClockAnchor
-from gimbalctl.phase1_study_archive_reader import read_phase1_archive
-from gimbalctl.monolithic_can_owner_control import CanOwnerBinding
-from gimbalctl.phase1_study_path import Phase1StudyPath
+from gimbalctl.phase1.application import Phase1StudyApplication, Phase1StudySessionSnapshot
+from gimbalctl.phase1.coordinator_contracts import Phase1StudyPlan, StudyStage
+from gimbalctl.phase1.control import Phase1StudyControlPort
+from gimbalctl.phase1.archive.store import ClockAnchor
+from gimbalctl.phase1.archive.reader import read_phase1_archive
+from gimbalctl.can.owner_control import CanOwnerBinding
+from gimbalctl.phase1.path import Phase1StudyPath
 
 from phase1_rate_trial_port import Phase1RateTrialPort
 from phase1_study_candidate_port import Phase1StudyCandidatePort

@@ -13,7 +13,7 @@ from typing import Any
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from gimbalctl.phase1_study_encoder_report import build_report  # noqa: E402
+from gimbalctl.phase1.encoder.report import build_report  # noqa: E402
 
 
 def render_markdown(report: Mapping[str, Any]) -> str:

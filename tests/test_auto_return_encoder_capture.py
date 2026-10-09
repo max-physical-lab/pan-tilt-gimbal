@@ -10,10 +10,10 @@ from typing import Mapping
 
 import pytest
 
-from gimbalctl.encoder_feedback import EncoderAxisSampleWindow, EncoderSample
-from gimbalctl.gimbal_can import CanFrame, checksum
-from gimbalctl.auto_return_encoder_capture import AutoReturnEncoderCaptureService
-from gimbalctl.phase1_study_evidence_session import Phase1StudyEvidenceSession
+from gimbalctl.encoder.feedback import EncoderAxisSampleWindow, EncoderSample
+from gimbalctl.can.bus import CanFrame, checksum
+from gimbalctl.encoder.auto_return_capture import AutoReturnEncoderCaptureService
+from gimbalctl.phase1.evidence.session import Phase1StudyEvidenceSession
 from tools.encoder_auto_return_capture_routes import post_response
 
 
@@ -411,7 +411,7 @@ def test_preflight_failure_v2_keeps_legacy_reader_fields(tmp_path) -> None:
 
 
 def test_preflight_failure_archive_write_error_is_reported_without_capture(tmp_path, monkeypatch) -> None:
-    import gimbalctl.stationary_capture_preflight_evidence as evidence_module
+    import gimbalctl.encoder.stationary_preflight_evidence as evidence_module
 
     service = _service(tmp_path, [_Owner()], ready=False)
 

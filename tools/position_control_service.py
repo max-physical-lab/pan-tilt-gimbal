@@ -12,7 +12,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any, Protocol
 
-from gimbalctl.operator_motion_path import preview_operator_t_ref_path, start_operator_t_ref_path
+from gimbalctl.motion.operator_path import preview_operator_t_ref_path, start_operator_t_ref_path
 from speed_lease_registry import SpeedLeaseRegistry
 
 

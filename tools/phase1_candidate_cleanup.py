@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from gimbalctl.phase1_candidate_control import Phase1CandidateControlPort
+from gimbalctl.phase1.candidate.control import Phase1CandidateControlPort
 
 
 class Phase1CandidateCleanup:

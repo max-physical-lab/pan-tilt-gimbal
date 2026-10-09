@@ -5,7 +5,7 @@ import sys
 
 import pytest
 
-from gimbalctl.fan_pins import FanPins, PinConfigError, load_fan_pins, parse_fan_pins
+from gimbalctl.hardware.fan_pins import FanPins, PinConfigError, load_fan_pins, parse_fan_pins
 
 ROOT = Path(__file__).parents[1]
 VALID = {"cpu_fan": 26, "nidec_pwm": 18, "nidec_tach": 23, "nidec_tach_b": 22, "nidec_power_gate": 21, "nidec_probes": 12}
@@ -43,7 +43,7 @@ def test_swapping_pwm_and_tach_pins_is_a_one_line_config_change(tmp_path: Path) 
     path = tmp_path / "pins.json"
     path.write_text(json.dumps({**VALID, "nidec_pwm": 23, "nidec_tach": 18}))
     code = (
-        "from gimbalctl import fan;"
+        "from gimbalctl.hardware import fan;"
         "print(fan.NIDEC_PWM_GPIO, fan.NIDEC_TACH_GPIO, fan.NIDEC_POWER_GPIO)"
     )
     result = subprocess.run(
@@ -71,21 +71,22 @@ def test_every_fan_artifact_list_agrees() -> None:
     expected = tuple(gimbal_fan_api_deploy.ARTIFACT_PATHS)
     assert tuple(gimbal_release.FAN_CONTROL_ARTIFACTS) == expected
     assert tuple(status_components["fan-control"]["artifacts"]) == expected
-    assert {"src/gimbalctl/fan_pins.py", "deploy/fan-pins.json"} <= gimbal_release.FAN_PATHS
+    assert {"src/gimbalctl/hardware/fan_pins.py", "deploy/fan-pins.json"} <= gimbal_release.FAN_PATHS
 
 
 def test_service_and_deployer_share_one_pwm_period(tmp_path: Path) -> None:
-    from gimbalctl import fan, fan_pins
+    from gimbalctl.hardware import fan
+    from gimbalctl.hardware import fan_pins
     from tools import gimbal_fan_api_deploy as deploy
 
     assert fan.PWM_PERIOD_NS == fan_pins.NIDEC_PWM_PERIOD_NS == 100_000_000
     deploy._set_pins(ROOT)
     assert deploy._expected_pwm_period_ns() == fan_pins.NIDEC_PWM_PERIOD_NS
     legacy = tmp_path / "legacy"
-    (legacy / "src" / "gimbalctl").mkdir(parents=True)
+    (legacy / "src" / "gimbalctl" / "hardware").mkdir(parents=True)
     (legacy / "deploy").mkdir()
-    source = (ROOT / "src" / "gimbalctl" / "fan_pins.py").read_text(encoding="utf-8")
-    (legacy / "src" / "gimbalctl" / "fan_pins.py").write_text(
+    source = (ROOT / "src" / "gimbalctl" / "hardware" / "fan_pins.py").read_text(encoding="utf-8")
+    (legacy / "src" / "gimbalctl" / "hardware" / "fan_pins.py").write_text(
         "\n".join(line for line in source.splitlines() if "NIDEC_PWM_PERIOD_NS" not in line), encoding="utf-8"
     )
     (legacy / "deploy" / "fan-pins.json").write_text((ROOT / "deploy" / "fan-pins.json").read_text(), encoding="utf-8")
@@ -95,8 +96,8 @@ def test_service_and_deployer_share_one_pwm_period(tmp_path: Path) -> None:
 
 
 def test_hardware_pwm_pins_map_to_channels_and_overlay_functions(monkeypatch: pytest.MonkeyPatch) -> None:
-    from gimbalctl import fan_pins
-    from gimbalctl.fan_pins import HARDWARE_PWM_PINS, FanPins, hardware_pwm_overlay, hardware_pwm_pin
+    from gimbalctl.hardware import fan_pins
+    from gimbalctl.hardware.fan_pins import HARDWARE_PWM_PINS, FanPins, hardware_pwm_overlay, hardware_pwm_pin
 
     assert hardware_pwm_pin(13) == (1, 0, 4) and hardware_pwm_pin(19) == (1, 5, 2)
     assert hardware_pwm_pin(12) == (0, 0, 4) and hardware_pwm_pin(18) == (0, 5, 2)

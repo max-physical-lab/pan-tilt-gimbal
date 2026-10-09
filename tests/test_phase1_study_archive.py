@@ -9,8 +9,8 @@ from pathlib import Path
 
 import pytest
 
-from gimbalctl import phase1_study_archive as archive_module
-from gimbalctl.phase1_study_archive import (
+from gimbalctl.phase1.archive import store as archive_module
+from gimbalctl.phase1.archive.store import (
     ArchiveFinalizationError,
     ArchiveQueueFull,
     ArchiveWriteError,
