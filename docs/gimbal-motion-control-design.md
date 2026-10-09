@@ -161,3 +161,16 @@ IMU 本身不會讓雲台變順。目前 LSM6DS3 固定在 Pan 平台，會跟�
 
 - 驅動器在 `enable` 後會短暫自行回位；立刻擷取 position reference 會抓到移動中的座標，軸停在 `settling` 並反覆出現 `no CAN response 0x31/0x32`。`enable` 後等約 5 s 再擷取。
 - 同一個 commit 的 release 目錄已存在時（例如 rollback 後想重新部署），`verify --preflight` 的 `release_destination_is_unused` 會失敗；需要新的 commit 才能重新部署。
+
+### 狀態讀取與網頁延遲（`status_response_cache.py`）
+
+- `/api/status`、`/api/health` 由 API 內共用一份已序列化的回應（TTL 1 s，任何寫入操作或記錄的事件都會立即讓它失效，所以寫後讀不會讀到舊值）。之前每個請求都重算 68 KB：deep copy、持有規劃器鎖的 runtime snapshot、JSON 編碼，約 3.4 次/s（面板、TFT、風扇、IMU 各自輪詢），每次占 GIL 約 100 ms，使控制迴圈單趟拉長到 15–38 ms，也使網頁卡頓。
+- API 改用 HTTP/1.1 keep-alive；回應帶 ETag（`If-None-Match` → 304）並在客戶端接受時回 gzip。面板代理對 Pi 服務保持上游連線（閒置 20 s 後丟棄，只有 GET 會在陳舊連線上自動重試，POST 結果不明時照舊回報給呼叫端），並對網頁資源與 `/api/*` GET 做 gzip 與 ETag 重驗證。
+- 實測（經 Tailscale HTTPS）：`/api/status` 300–520 ms／68 KB → 約 80 ms／13 KB；首頁 677 ms／153 KB → 約 90 ms／44 KB。F5 單趟最大間隔中位數 16 ms → 2.0 ms。
+
+### 已否決：deadbeat 速度欄位（2026-10-09 實機 A/B）
+
+- 假設：現行速度欄位 = 到規劃 30 ms 後位置的缺口 ÷ 30 ms，等於把規劃做一階低通（約 5 Hz）並讓驅動器參考在加速時超前 ½·a·L²（Tilt 峰值約 2 度），所以殘差與加速度成正比。改成「到規劃下一幀位置的有限差分」（deadbeat，30 ms 點只當柵欄），模擬中參考誤差降到 1 count 以下（現行約 370 counts）。
+- 實機（Lyra，T_ref 0.5 s，500 Hz，A-B-A-B 各 16 條，面板正常輪詢）：deadbeat 在兩輪、兩軸都**更差**。Pan 高頻殘差中位數 86→219、55→94 mdeg，Tilt p90 1203→3248、648→2571 mdeg，10–40 Hz 頻帶與殘差 jerk 也上升。
+- 解讀（推論）：模型是開環，與驅動器實際的內部參考有落差；deadbeat 的增益是 1/dt，把每幀的模型誤差放大成速度指令的抖動。現行的「遠前置＋低通」反而因為不追模型誤差而平滑。程式已移除，需要時從 git 歷史（`cab1eb8`）取回。
+- 殘差與加速度成正比這一點仍成立（Tilt 加速／減速段約 200–280 mdeg，等速中段約 100 mdeg），原因待查：驅動器本身的加速度相關轉矩雜訊、機構共振，或量測基準（`cmd_pos` 為規劃位置，包含 lead 模式的追蹤動態）。
