@@ -37,6 +37,7 @@ RELEASE_ROOT = Path("/opt/pan-tilt-gimbal-imu-observer")
 RELEASES_ROOT = RELEASE_ROOT / "releases"
 CURRENT_LINK = RELEASE_ROOT / "current"
 DROPIN_PATH = Path("/etc/systemd/system/pan-tilt-gimbal-imu-observer.service.d/90-release.conf")
+DROPIN_ARTIFACT_NAME = "pan-tilt-gimbal-imu-observer-release.conf"
 BACKUP_ROOT = Path("/var/backups/pan-tilt-gimbal-imu-observer")
 LOCK_PATH = Path("/run/lock/pan-tilt-gimbal-imu-observer-release.lock")
 STREAM_HEALTH_URL = "http://127.0.0.1:8767/healthz"
@@ -282,13 +283,44 @@ def _run_as_observer_user(user: str, flag: str, path: Path) -> bool:
     return result.returncode == 0
 
 
+def _recorded_artifacts(root: Path) -> dict[str, str]:
+    """Artifacts a published release recorded in its own manifest, keyed by absolute path.
+
+    Source paths move between releases, so an installed release is judged by what it was
+    published with, not by the candidate's artifact list.
+    """
+    try:
+        manifest = json.loads((root / "runtime-artifacts.json").read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    artifacts = manifest.get("artifacts") if isinstance(manifest, dict) else None
+    if not isinstance(artifacts, dict):
+        return {}
+    base = root.resolve()
+    return {
+        path: digest
+        for path, digest in artifacts.items()
+        if isinstance(path, str) and isinstance(digest, str) and base in Path(path).resolve().parents
+    }
+
+
+def _release_dropin(root: Path) -> Path:
+    """Locate the managed drop-in inside a release, wherever that release laid it out."""
+    for recorded in _recorded_artifacts(root):
+        if Path(recorded).name == DROPIN_ARTIFACT_NAME:
+            return Path(recorded)
+    return root / "deploy" / "units" / DROPIN_ARTIFACT_NAME
+
+
 def _release_tree_accessible_by_service(root: Path, user: str) -> bool:
     """Check real DAC access as the systemd account, including ancestors."""
     if user != "chenliangyu" or root.is_symlink() or not root.is_dir():
         return False
     directories = [Path("/opt"), RELEASE_ROOT, RELEASES_ROOT, root]
     directories.extend(path for path in root.rglob("*") if path.is_dir())
-    files = [root.joinpath(*PurePosixPath(path).parts) for path in ARTIFACT_PATHS]
+    files = [Path(path) for path in _recorded_artifacts(root)] or [
+        root.joinpath(*PurePosixPath(path).parts) for path in ARTIFACT_PATHS
+    ]
     files.extend((root / "runtime-artifacts.json", root / "release.env"))
     return (
         all(_run_as_observer_user(user, "-x", directory) for directory in directories)
@@ -609,14 +641,12 @@ def _make_release_tree_traversable(root: Path) -> None:
 
 def _active_dropin_matches_release(current: Path) -> bool:
     """Verify the active managed unit drop-in is byte-identical to its release."""
-    dropin = current / "deploy" / "units" / "pan-tilt-gimbal-imu-observer-release.conf"
+    dropin = _release_dropin(current)
     try:
         content = dropin.read_bytes()
-        manifest = json.loads((current / "runtime-artifacts.json").read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    except OSError:
         return False
-    artifacts = manifest.get("artifacts") if isinstance(manifest, dict) else None
-    expected_digest = artifacts.get(str(dropin.resolve())) if isinstance(artifacts, dict) else None
+    expected_digest = _recorded_artifacts(current).get(str(dropin))
     return (
         isinstance(expected_digest, str)
         and SHA256_RE.fullmatch(expected_digest) is not None
@@ -1081,7 +1111,7 @@ def remote_rollback(rid: str, backup_path: str) -> dict[str, Any]:
         current = _current_target()
         if current is None or current.name != rid:
             raise DeployError("active observer release does not match the requested rollback")
-        active_dropin = current / "deploy" / "units" / "pan-tilt-gimbal-imu-observer-release.conf"
+        active_dropin = _release_dropin(current)
         if (
             DROPIN_PATH.is_symlink()
             or not DROPIN_PATH.is_file()

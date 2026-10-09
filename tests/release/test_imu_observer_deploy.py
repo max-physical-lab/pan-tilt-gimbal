@@ -211,3 +211,31 @@ def test_local_and_remote_cli_parse_rollback_as_an_explicit_backup_operation() -
     ) as remote_rollback:
         assert deploy.main(["--remote", "rollback", release_id, "--backup", backup]) == 0
     remote_rollback.assert_called_once_with(release_id, backup)
+
+
+def test_an_installed_release_is_judged_by_its_own_recorded_layout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Preflight runs the new adapter against a release published before files moved."""
+    root = tmp_path / "release"
+    legacy_conf = root / "deploy" / "pan-tilt-gimbal-imu-observer-release.conf"  # pre-move layout
+    legacy_module = root / "src" / "gimbalctl" / "imu.py"
+    contents = {legacy_conf: b"[Service]\n# managed\n", legacy_module: b"legacy"}
+    for path, payload in contents.items():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(payload)
+    for name in ("release.env",):
+        (root / name).write_bytes(b"x")
+    (root / "runtime-artifacts.json").write_text(
+        json.dumps({"artifacts": {str(path): hashlib.sha256(payload).hexdigest() for path, payload in contents.items()}}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(deploy, "_run", lambda *_args, **_kwargs: __import__("subprocess").CompletedProcess([], 0))
+
+    assert not (root / "src" / "gimbalctl" / "hardware" / "imu.py").exists()
+    assert deploy._release_tree_accessible_by_service(root, "chenliangyu")
+    assert deploy._release_dropin(root) == legacy_conf
+    assert deploy._active_dropin_matches_release(root)
+    legacy_conf.write_bytes(b"[Service]\n# tampered\n")
+    assert not deploy._active_dropin_matches_release(root)
+    assert deploy._release_dropin(tmp_path / "unrecorded") == (
+        tmp_path / "unrecorded" / "deploy" / "units" / "pan-tilt-gimbal-imu-observer-release.conf"
+    )
