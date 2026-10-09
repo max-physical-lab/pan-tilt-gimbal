@@ -480,7 +480,7 @@ def test_collaborators_only_reach_private_api_state_members_that_exist() -> None
 REVIEW_LINE_THRESHOLD = 500
 REVIEWED_LARGE_MODULES = {
     "tools/gimbal_control_api.py": 5860,
-    "tools/release/gimbal_release.py": 5150,
+    "tools/release/gimbal_release.py": 5190,
     "src/gimbalctl/sweep/runtime.py": 1850,
     "tools/release/deploy_fan_api.py": 1800,
     "src/gimbalctl/motion/runtime.py": 1790,

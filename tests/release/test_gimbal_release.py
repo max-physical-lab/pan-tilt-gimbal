@@ -3490,3 +3490,26 @@ def test_staged_release_adapters_tolerate_retired_path_deletions_only(
         refused = plan([live_path])
         assert refused["apply_supported"] is False
         assert any("deleting runtime artifacts" in reason for reason in refused["refusal_reasons"])
+
+
+def test_byte_identical_move_of_a_component_file_does_not_leave_the_runtime_closure(tmp_path: Path) -> None:
+    moved = "deploy/units/pan-tilt-gimbal-imu-observer.service"  # owned by imu-observer, not a deployed artifact
+    old_path = "deploy/pan-tilt-gimbal-imu-observer.service"
+    assert release.RETIRED_PATH_COMPONENTS[old_path] == "imu-observer"
+    assert moved not in release.IMU_OBSERVER_ARTIFACTS
+
+    def plan(new_bytes: bytes) -> dict:
+        root = tmp_path / f"move-{len(new_bytes)}" / release.REPOSITORY_NAME
+        root.mkdir(parents=True)
+        git, _deployer = make_imu_observer_git()
+        git.base_files = dict(git.files)
+        git.base_files[old_path] = ("100644", b"[Service]\nExecStart=/observer\n")
+        git.files[moved] = ("100644", new_bytes)
+        git.changes.extend([("D", old_path), ("A", moved)])
+        manifest = release.build_manifest(root, "base", git=git, created_at_utc="2026-10-05T00:00:00Z")
+        return next(item for item in manifest["components"] if item["id"] == "imu-observer")
+
+    assert plan(b"[Service]\nExecStart=/observer\n")["apply_supported"] is True
+    edited = plan(b"[Service]\nExecStart=/observer --changed\n")
+    assert edited["apply_supported"] is False
+    assert any("outside its reviewed runtime closure" in reason for reason in edited["refusal_reasons"])

@@ -19,7 +19,7 @@ import subprocess
 import sys
 import tempfile
 import tomllib
-from typing import Any
+from typing import Any, Callable
 
 if __package__:
     from . import status as gimbal_release_status
@@ -1695,9 +1695,20 @@ def _component_supported(
     expected_current_renderer_sha256: str | None = None,
     expected_current_unit_sha256: str | None = None,
     allow_historical_camera_engine: bool = False,
+    is_pure_move: Callable[[str], bool] = lambda _path: False,
 ) -> tuple[bool, list[str]]:
     spec = COMPONENTS[component_id]
     reasons: list[str] = []
+
+    def closure_changes() -> set[str]:
+        """Changed paths that can alter deployed bytes: registered deletions and byte-identical moves do not."""
+        return {
+            item["path"]
+            for item in changed
+            if item["path"] not in RETIRED_PATH_COMPONENTS
+            and not (item["change"] == "A" and is_pure_move(item["path"]))
+        }
+
     if not spec["supported"]:
         reasons.append(spec["reason"])
     if component_id == "legacy-tft-migration":
@@ -1738,7 +1749,7 @@ def _component_supported(
             item.get("sha256") is None for item in artifacts
         ):
             reasons.append("The exact shared fan-control artifact closure is unavailable.")
-        changed_paths = {item["path"] for item in changed if item["path"] not in RETIRED_PATH_COMPONENTS}
+        changed_paths = closure_changes()
         if not changed_paths.issubset(set(FAN_CONTROL_ARTIFACTS) | {FAN_CONTROL_DEPLOYER}):
             reasons.append("The fan-control release contains paths outside its reviewed runtime closure.")
     elif component_id == "tailnet-panel":
@@ -1767,7 +1778,7 @@ def _component_supported(
             reasons.append("The IMU observer release adapter does not support deleting runtime artifacts.")
         if len(artifacts) != len(IMU_OBSERVER_ARTIFACTS) or any(item.get("sha256") is None for item in artifacts):
             reasons.append("The complete seven-file IMU observer artifact set is unavailable.")
-        changed_paths = {item["path"] for item in changed if item["path"] not in RETIRED_PATH_COMPONENTS}
+        changed_paths = closure_changes()
         if not changed_paths.issubset(set(IMU_OBSERVER_ARTIFACTS) | {IMU_OBSERVER_DEPLOYER}):
             reasons.append("The IMU observer release contains paths outside its reviewed runtime closure.")
     elif component_id == "tft-status-deployer":
@@ -1781,7 +1792,7 @@ def _component_supported(
             reasons.append("The TFT status release adapter does not support deleting runtime artifacts.")
         if len(artifacts) != len(TFT_STATUS_ARTIFACTS) or any(item.get("sha256") is None for item in artifacts):
             reasons.append("The complete TFT renderer release artifact set is unavailable.")
-        changed_paths = {item["path"] for item in changed if item["path"] not in RETIRED_PATH_COMPONENTS}
+        changed_paths = closure_changes()
         if not changed_paths.issubset(set(TFT_STATUS_ARTIFACTS)):
             reasons.append("The TFT status release contains paths outside its reviewed runtime closure.")
         if expected_current_renderer_sha256 is None:
@@ -1840,11 +1851,39 @@ def _component_supported(
             item.get("sha256") is None for item in artifacts
         ):
             reasons.append("The exact camera unit and MediaMTX configuration artifact set is unavailable.")
-        changed_paths = {item["path"] for item in changed if item["path"] not in RETIRED_PATH_COMPONENTS}
+        changed_paths = closure_changes()
         allowed_paths = set(CAMERA_STREAM_ARTIFACTS) | {CAMERA_STREAM_DEPLOYER, CAMERA_STREAM_ENGINE}
         if not changed_paths.issubset(allowed_paths):
             reasons.append("The camera-stream release contains paths outside its reviewed runtime closure.")
     return not reasons, reasons
+
+
+def _pure_move_checker(
+    git: GitRepository, base: str, commit: str, changes: list[tuple[str, str]]
+) -> Callable[[str], bool]:
+    """Return a predicate for added paths whose bytes equal a registered retired path at the base.
+
+    A restructuring shows up as a delete of the old path plus an add of the new one; when the bytes are
+    unchanged nothing deployable changed, so it must not trip a component's runtime-closure check.
+    """
+    retired = [path for status, path in changes if status == "D" and path in RETIRED_PATH_COMPONENTS]
+    base_digests: set[str] = set()
+    loaded = False
+
+    def is_pure_move(path: str) -> bool:
+        nonlocal loaded
+        if not retired:
+            return False
+        if not loaded:
+            for old_path in retired:
+                entry = git.file_at(base, old_path)
+                if entry is not None:
+                    base_digests.add(hashlib.sha256(entry[1]).hexdigest())
+            loaded = True
+        entry = git.file_at(commit, path)
+        return entry is not None and hashlib.sha256(entry[1]).hexdigest() in base_digests
+
+    return is_pure_move
 
 
 def build_manifest(
@@ -1881,6 +1920,7 @@ def build_manifest(
 
     changes = sorted(git.changed_paths(base, commit), key=lambda entry: entry[1])
     changed_records = [_file_record(git, commit, path, status) for status, path in changes]
+    pure_move_checker = _pure_move_checker(git, base, commit, changes)
     path_components: dict[str, str] = {record["path"]: component_for_path(record["path"]) for record in changed_records}
     component_ids = sorted(set(path_components.values()))
     for record in changed_records:
@@ -2072,6 +2112,7 @@ def build_manifest(
             expected_current_renderer_sha256=expected_current_renderer_sha256,
             expected_current_unit_sha256=expected_current_unit_sha256,
             allow_historical_camera_engine=allow_historical_camera_engine,
+            is_pure_move=pure_move_checker,
         )
         service_actions = [dict(item) for item in spec["services"]]
         component_record = {
