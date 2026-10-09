@@ -78,6 +78,28 @@ export function bestEffortStopOutcome(result) {
   return {accepted: false, message: '停止結果未確認，請讀取最新狀態並查看診斷。'};
 }
 
+/**
+ * A control mutation resets the server's status to a "refreshing" placeholder until the next CAN
+ * sweep lands (hundreds of ms). One immediate read often catches that placeholder, so confirmation
+ * re-reads for a bounded time before declaring the post-stop state unconfirmed.
+ *
+ * `check()` returns true once a post-mutation, current readback has been rendered.
+ */
+export async function confirmFreshReadback({
+  check,
+  refresh,
+  attempts = 12,
+  delayMs = 250,
+  sleep = ms => new Promise(resolve => setTimeout(resolve, ms)),
+}) {
+  for (let attempt = 0; attempt < attempts; attempt += 1) {
+    if (check()) return true;
+    await sleep(delayMs);
+    await refresh();
+  }
+  return check();
+}
+
 export function axisTorqueControlState({
   statusAgeSeconds,
   motorPowerOn,

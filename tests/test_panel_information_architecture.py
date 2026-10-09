@@ -339,7 +339,8 @@ def test_motor_actions_use_freshness_interlocks_and_keep_stop_manual_cut_availab
     assert "submit: submitAxisStop" in html
     assert "const succeeded = await action(async () => {" in html
     assert "return await requestBestEffortAxisStop(id)" in html
-    assert "const hasFreshPostStopReadback = renderedStatusRevision > revisionBeforeStop" in html
+    assert "const hasFreshPostStopReadback = await confirmFreshReadback({" in html
+    assert "return renderedStatusRevision > revisionBeforeStop && latest" in html
     assert "axisStopRequests.isBlocked(id)" in html
     assert "card.querySelector('[data-stop]').addEventListener('click', () => {\n        requestAxisStop(id);" in html
     assert "requestAxisStop(id);" in html

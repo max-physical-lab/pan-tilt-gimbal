@@ -180,7 +180,8 @@ def test_panel_guards_every_speed_dispatch_entry_during_stop_recovery() -> None:
     assert "axisStopRequests.isBlocked(id)" in function_body("sendSpeed", "const poseController = createPoseControlPanel")
     assert "positionMode || actionBusy || !statusFresh || !motorPowerOn" in source
     assert "speed.disabled = !(liveSpeed?.isActive())" in source
-    assert "&& readback.kind === 'current'" in source
+    assert "await confirmFreshReadback({" in source
+    assert "}).kind === 'current'" in source
     assert "停止請求已回應，本軸狀態已更新且在線；此狀態不代表機構已完全停穩。" in source
     assert "停止已確認，已取得停止後的最新本軸狀態。" not in source
     assert "角速度控制已鎖定；再次按「停止」可重試。" in source

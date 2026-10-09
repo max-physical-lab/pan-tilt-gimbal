@@ -3485,6 +3485,7 @@ class ApiState:
         with self._status_lock:
             self._status_payload = self._initial_status()
             self._status_updated_at = time.monotonic()
+        self.invalidate_status_response()
         self._status_wakeup.set()
 
     def status_snapshot(self) -> dict[str, Any]:
@@ -3592,6 +3593,9 @@ class ApiState:
         with self._status_lock:
             self._status_payload = payload
             self._status_updated_at = time.monotonic()
+        # The cached response may still hold the post-mutation "loading" placeholder; a
+        # reader asking right after a stop must see this sweep, not wait out the cache TTL.
+        self.invalidate_status_response()
 
     def close(self) -> None:
         if self._shutdown_started_at is None:

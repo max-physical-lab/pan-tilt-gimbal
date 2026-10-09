@@ -1,4 +1,4 @@
-import {axisReadbackPresentation, bestEffortStopOutcome} from '/gimbal_control_interlocks.mjs';
+import {axisReadbackPresentation, bestEffortStopOutcome, confirmFreshReadback} from '/gimbal_control_interlocks.mjs';
 import {createAxisStopRequestQueue} from '/gimbal_stop_requests.mjs';
 import {createStore} from '../core/store.mjs';
 import {AXIS_IDS} from './snapshot.mjs';
@@ -34,10 +34,16 @@ export function createStopController({model, speed}) {
     let failure = null;
     const ok = await model.run(() => bestEffort(id).catch(error => { failure = error; throw error; }));
     if (!ok) throw failure || new Error('停止請求失敗，速度控制保持鎖定。');
-    const snapshot = model.snapshot.get();
-    const axis = snapshot.axes[id];
-    const readback = axis ? axisReadbackPresentation({online: axis.online, error: axis.error, statusAgeSeconds: snapshot.ageSeconds}) : {kind: 'unavailable'};
-    if (model.revision() <= before || readback.kind !== 'current') throw new Error(UNCONFIRMED);
+    const confirmed = await confirmFreshReadback({
+      check() {
+        const snapshot = model.snapshot.get();
+        const axis = snapshot.axes[id];
+        const readback = axis ? axisReadbackPresentation({online: axis.online, error: axis.error, statusAgeSeconds: snapshot.ageSeconds}) : {kind: 'unavailable'};
+        return model.revision() > before && readback.kind === 'current';
+      },
+      refresh: () => model.refresh().catch(() => {}),
+    });
+    if (!confirmed) throw new Error(UNCONFIRMED);
     return true;
   }
 

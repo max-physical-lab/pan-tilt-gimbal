@@ -385,6 +385,7 @@
     } from '/gimbal_pose_controls.mjs';
     import {
       axisReadbackPresentation,
+      confirmFreshReadback,
       axisStopControlState,
       axisTorqueControlState,
       bestEffortStopOutcome,
@@ -2234,14 +2235,18 @@
         }
       });
       if (!succeeded) throw stopError || new Error('停止請求失敗，速度控制保持鎖定。');
-      const axis = latestAxisStatus.get(id);
-      const readback = axis ? axisReadbackPresentation({
-        online: axis.online,
-        error: axis.error,
-        statusAgeSeconds: currentStatusAgeSeconds,
-      }) : {kind: 'unavailable'};
-      const hasFreshPostStopReadback = renderedStatusRevision > revisionBeforeStop
-        && readback.kind === 'current';
+      const hasFreshPostStopReadback = await confirmFreshReadback({
+        check: () => {
+          const latest = latestAxisStatus.get(id);
+          return renderedStatusRevision > revisionBeforeStop && latest
+            && axisReadbackPresentation({
+              online: latest.online,
+              error: latest.error,
+              statusAgeSeconds: currentStatusAgeSeconds,
+            }).kind === 'current';
+        },
+        refresh,
+      });
       if (!hasFreshPostStopReadback) {
         throw new Error('停止命令已回應，但停止後的本軸狀態仍未確認；角速度控制保持鎖定，請按「停止」重試。');
       }

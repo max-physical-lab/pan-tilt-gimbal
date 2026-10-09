@@ -164,7 +164,7 @@ IMU 本身不會讓雲台變順。目前 LSM6DS3 固定在 Pan 平台，會跟�
 
 ### 狀態讀取與網頁延遲（`status_response_cache.py`）
 
-- `/api/status`、`/api/health` 由 API 內共用一份已序列化的回應（TTL 1 s，任何寫入操作或記錄的事件都會立即讓它失效，所以寫後讀不會讀到舊值）。之前每個請求都重算 68 KB：deep copy、持有規劃器鎖的 runtime snapshot、JSON 編碼，約 3.4 次/s（面板、TFT、風扇、IMU 各自輪詢），每次占 GIL 約 100 ms，使控制迴圈單趟拉長到 15–38 ms，也使網頁卡頓。
+- `/api/status`、`/api/health` 由 API 內共用一份已序列化的回應（TTL 1 s，任何寫入操作、記錄的事件、以及每次 CAN 狀態掃描發布結果（含寫入後被重置的「refreshing」占位）都會立即讓它失效，所以寫後讀不會讀到舊值，也不會把占位多留一個 TTL）。之前每個請求都重算 68 KB：deep copy、持有規劃器鎖的 runtime snapshot、JSON 編碼，約 3.4 次/s（面板、TFT、風扇、IMU 各自輪詢），每次占 GIL 約 100 ms，使控制迴圈單趟拉長到 15–38 ms，也使網頁卡頓。
 - API 改用 HTTP/1.1 keep-alive；回應帶 ETag（`If-None-Match` → 304）並在客戶端接受時回 gzip。面板代理對 Pi 服務保持上游連線（閒置 20 s 後丟棄，只有 GET 會在陳舊連線上自動重試，POST 結果不明時照舊回報給呼叫端），並對網頁資源與 `/api/*` GET 做 gzip 與 ETag 重驗證。
 - 實測（經 Tailscale HTTPS）：`/api/status` 300–520 ms／68 KB → 約 80 ms／13 KB；首頁 677 ms／153 KB → 約 90 ms／44 KB。F5 單趟最大間隔中位數 16 ms → 2.0 ms。
 

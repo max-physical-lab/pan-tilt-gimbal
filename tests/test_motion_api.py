@@ -3545,3 +3545,32 @@ def test_events_and_mutations_invalidate_the_shared_status(monkeypatch) -> None:
     api.invalidate_status_response()
     api.status_response()
     assert len(builds) == 2
+
+
+def test_a_published_status_sweep_and_the_post_mutation_placeholder_both_invalidate_the_cache(monkeypatch) -> None:
+    import threading
+
+    api, builds = _status_api(monkeypatch, pad=10)
+    api._status_lock = threading.Lock()
+    api._status_wakeup = threading.Event()
+    api._initial_status = lambda: {"status_refreshing": True}
+    api.status_response()
+    assert len(builds) == 1
+    # A stop wipes the readback to the placeholder: readers must rebuild, not reuse the old body.
+    api.request_status_refresh()
+    api.status_response()
+    assert len(builds) == 2
+    api.status_response()
+    assert len(builds) == 2
+
+    # The sweep that replaces the placeholder is visible immediately, not after the cache TTL.
+    api.motor_status = lambda: {"axes": [], "status_refreshing": False}
+    api._update_can_transport_health = lambda payload: None
+    api._recycle_bus_if_needed = lambda payload: None
+    api._observe_status_health = lambda payload: None
+    api._speed_safety_payload = lambda: {}
+    api._can_transport_payload = lambda: {}
+    api._encoder_feedback_payload = lambda: {}
+    api._refresh_status_once()
+    api.status_response()
+    assert len(builds) == 3

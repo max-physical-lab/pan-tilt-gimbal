@@ -165,3 +165,48 @@ def test_panel_render_uses_conservative_status_age_for_controls_and_label() -> N
         "axis control interlocks must receive the RTT-adjusted age, not raw server age"
     )
     assert "currentStatusAgeSeconds,\n        data.gimbal.motion_control" in render
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="Node.js is needed to run the panel control-policy contract")
+def test_post_stop_confirmation_waits_out_the_refreshing_placeholder() -> None:
+    source = r"""
+      import assert from 'node:assert/strict';
+      import {confirmFreshReadback} from './web/gimbal_control_interlocks.mjs';
+
+      // The first reads land on the server's "status refresh in progress" placeholder.
+      let reads = 0;
+      let refreshes = 0;
+      const slept = [];
+      const ok = await confirmFreshReadback({
+        check: () => reads >= 3,
+        refresh: async () => { refreshes += 1; reads += 1; },
+        sleep: async ms => { slept.push(ms); },
+      });
+      assert.equal(ok, true);
+      assert.equal(refreshes, 3);
+      assert.deepEqual(slept, [250, 250, 250]);
+
+      // A readback that never turns current is still reported as unconfirmed, after a bounded wait.
+      let calls = 0;
+      const never = await confirmFreshReadback({
+        check: () => false,
+        refresh: async () => { calls += 1; },
+        sleep: async () => {},
+        attempts: 4,
+      });
+      assert.equal(never, false);
+      assert.equal(calls, 4);
+
+      // An already-current readback needs no extra reads.
+      let extra = 0;
+      assert.equal(await confirmFreshReadback({check: () => true, refresh: async () => { extra += 1; }}), true);
+      assert.equal(extra, 0);
+    """
+    result = subprocess.run(
+        ["node", "--input-type=module", "-e", source],
+        cwd=Path(__file__).parents[1],
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr or result.stdout
