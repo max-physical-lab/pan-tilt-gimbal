@@ -1171,7 +1171,6 @@ FAN_PATHS = {
     "deploy/units/pan-tilt-gimbal-fan-api.service",
     "deploy/config/gimbal-nidec-pwm-overlay.dts",
     FAN_CONTROL_DEPLOYER,
-    "deploy/installers/deploy-gimbal-fan-control.sh",
 }
 OBSERVER_PATHS = {
     "src/gimbalctl/hardware/imu.py",
