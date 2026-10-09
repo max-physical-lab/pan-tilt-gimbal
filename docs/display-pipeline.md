@@ -29,7 +29,7 @@
 | `src/gimbalctl/display/history.py` | 有界、記憶體內歷史與缺樣標記 | 不持續寫 SD 卡 |
 | `src/gimbalctl/display/layout.py`, `canvas.py`, `widgets.py`, `scaling.py` | 240×320 幾何、純函式穩健縮放、像素繪圖與畫面區塊 | 不讀來源或做硬體控制 |
 | `src/gimbalctl/display/runtime.py` | 分區更新排程、共用畫布與重畫區診斷 | 不擁有外部設備 |
-| `tools/gimbal_panel.py`, `web/assets/js/display-mirror.mjs`, `web/gimbal_panel.html` | 面板驗證 renderer-output PNG、同源 HTTP；瀏覽器模組管理預覽資源，HTML 僅提供頁面結構 | 不開 framebuffer／SPI，不回寫 Pi 顯示器 |
+| `tools/gimbal_panel.py`, `web/gimbal_display_mirror.mjs`, `web/gimbal_panel.html` | 面板驗證 renderer-output PNG、同源 HTTP；瀏覽器模組管理預覽資源，HTML 僅提供頁面結構 | 不開 framebuffer／SPI，不回寫 Pi 顯示器 |
 
 一般變更要同步維護對應模組、測試與本文件；部署時 TFT release 必須包含 renderer 直接匯入的完整 `src/gimbalctl/display/` 模組集合，並由執行程序回報模組來源與整體雜湊。
 

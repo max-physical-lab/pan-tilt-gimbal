@@ -1,6 +1,6 @@
 # Phase 1 姿態目標高速到位研究規程
 
-> **Source/API 契約核對（repository `main` `3a9e5d9`）：**本文件的 API 欄位與路徑依此 source snapshot 核對，不代表 Lyra 正在執行這個版本。TODO/02 記錄的 Lyra readback 為 `f2d4345`（2026-10-05T01:31:54Z），只能證明該次部署與閒置狀態；之後 source 有更新，本文不據此推定目前運行版本。該次及本文引用的研究紀錄都沒有實機移動、rate qualification 或 `T_ref` 搜尋結果。Phase 1 硬體驗收仍未完成；開始運動前仍需新的機構／線材淨空檢查與監督 torque-release canary 證據。
+> **Source/API 契約核對（repository `main` `3a9e5d9`）：**本文件的 API 欄位與路徑依此 source snapshot 核對，不代表 Lyra 正在執行這個版本；之後 source 有更新且行為有改變（例如 Pan 自 commit 651d3a8 起不再具有預設的 ±90° 包絡），因此程式碼而非本快照為準。前述文件（已在 commit d1b4545 移除，可從 git 歷史復原）記錄的 Lyra readback 為 `f2d4345`（2026-10-05T01:31:54Z），只能證明該次部署與閒置狀態；本文不據此推定目前運行版本。該次及本文引用的研究紀錄都沒有實機移動、rate qualification 或 `T_ref` 搜尋結果。Phase 1 硬體驗收仍未完成；開始運動前仍需新的機構／線材淨空檢查與監督 torque-release canary 證據。
 
 靜態 operator 姿態路徑 contract `POST /api/motion/position/path` 使用 `t_ref_seconds` 和 `update_rate_hz`，提交雙軸目標路徑，不建立研究 session。研究 session 使用 `/api/experiment/phase1-rate-study`；另有單次單軸 canary endpoint `/api/experiment/phase1-candidate`，兩者用途與請求格式不同。所有 `/api/experiment/` POST mutation 都須帶一個 `Idempotency-Key` header。
 
@@ -70,7 +70,7 @@
 
 ## 時間戳、原始資料與摘要
 
-目前 Phase 1 archive event/sample schema 會保存 study stage、planner minimum、球面路徑長度、waypoints、canary 聲明、各次 rate／`T_ref` 候選與 verdict、capture samples、read-cycle feedback、cleanup 和封存完整性資料。`T_ref` 候選記在對應 trial/candidate events；不可假設所有欄位都集中在 session-start event。UTC／monotonic anchor、append-only raw records、manifest 和 SHA-256 由 archive lifecycle 管理；失敗、取消及資料不完整也會保留為非 complete 的封存結果。具體欄位以現行 versioned event/sample schema 和 TODO/02 為準，不能把計畫清單當成已驗收的實機資料。
+目前 Phase 1 archive event/sample schema 會保存 study stage、planner minimum、球面路徑長度、waypoints、canary 聲明、各次 rate／`T_ref` 候選與 verdict、capture samples、read-cycle feedback、cleanup 和封存完整性資料。`T_ref` 候選記在對應 trial/candidate events；不可假設所有欄位都集中在 session-start event。UTC／monotonic anchor、append-only raw records、manifest 和 SHA-256 由 archive lifecycle 管理；失敗、取消及資料不完整也會保留為非 complete 的封存結果。具體欄位以現行 versioned event/sample schema 和前述文件（已在 commit d1b4545 移除，可從 git 歷史復原）為準，不能把計畫清單當成已驗收的實機資料。
 
 運動 tick 不可同步等待檔案 I/O。取消或 sample queue／磁碟／sequence 完整性失敗時走單一受控 stop；不能記錄 incomplete data 卻繼續下一組。規劃曲線、CAN write、Encoder 首次到達、settle 和 torque release 是不同的事件時間線。
 
@@ -89,7 +89,7 @@
 
 所有上述 POST 都走 control mutation idempotency gate，必須提供且只提供一個 `Idempotency-Key` header。Study start 的 canary 字串／UTC timestamp 與 candidate start 的 boolean 不是可互換欄位。
 
-TODO/02 最新記錄的 Lyra readback（`f2d4345`, 2026-10-05T01:31:54Z）只描述當次部署：當時 API healthy/active、0 個 artifact 差異、沒有運動或研究 session。這是有時間戳的歷史 readback；本文件不宣稱它是目前運行版本。它沒有證明機械空間、canary、實際命令／回讀頻率或任何運動品質。尚未取得 clearance/canary 與實機 rate qualification、`T_ref` 搜尋結果；因此不能宣稱 Phase 1 硬體研究通過。
+前述文件（已在 commit d1b4545 移除，可從 git 歷史復原）最新記錄的 Lyra readback（`f2d4345`, 2026-10-05T01:31:54Z）只描述當次部署：當時 API healthy/active、0 個 artifact 差異、沒有運動或研究 session。這是有時間戳的歷史 readback；本文件不宣稱它是目前運行版本。它沒有證明機械空間、canary、實際命令／回讀頻率或任何運動品質。尚未取得 clearance/canary 與實機 rate qualification、`T_ref` 搜尋結果；因此不能宣稱 Phase 1 硬體研究通過。
 
 ## 歷史 duration-study 相容性
 

@@ -141,7 +141,7 @@ IMU 本身不會讓雲台變順。目前 LSM6DS3 固定在 Pan 平台，會跟�
 
 ### Phase 1 工具實作狀態
 
-- Pan、Tilt 各有獨立 velocity／acceleration／jerk 與角度包絡設定；透過 `GIMBAL_PAN_*`、`GIMBAL_TILT_*` 程序環境變數設定。速度上限不能超過 960°/s；未設定時沿用原有 15°/s、20°/s²、80°/s³；Pan 與 Tilt 同一套模型，包絡預設皆由 F5 signed 24-bit 座標推導（Pan 可無限旋轉）。此設定不改變既有 F6 單軸速度模式。
+- Pan、Tilt 各有獨立 velocity／acceleration／jerk 與角度包絡設定；透過 `GIMBAL_PAN_MAX_VELOCITY_DPS`、`GIMBAL_PAN_MAX_ACCELERATION_DPS2`、`GIMBAL_PAN_MAX_JERK_DPS3`、`GIMBAL_TILT_MAX_VELOCITY_DPS`、`GIMBAL_TILT_MAX_ACCELERATION_DPS2`、`GIMBAL_TILT_MAX_JERK_DPS3` 程序環境變數覆蓋。速度上限不能超過 960°/s；未設定時，速度默認由驅動器最大 RPM（3000）與齒輪比計算（Pan 約 3093°/s，Tilt 約 4639°/s），加速度與 jerk 默認各為 100,000°/s²、100,000°/s³（測試環境在 conftest.py 緊縮至 15°/s、20°/s²、80°/s³）；Pan 與 Tilt 同一套模型，包絡預設皆由 F5 signed 24-bit 座標推導（Pan 可無限旋轉）。此設定不改變既有 F6 單軸速度模式。
 - F5 速度欄位與 `0x32` 速度讀回以整數馬達 RPM 表示。速度階梯現在使用 1.0 命令比例，避免原 0.97 比例加上向下取整，讓 30°/s 在 Pan 只得到 29°/s、Tilt 只得到 28.5°/s 的人為上限。每組都記錄規劃 cap、F5 RPM 欄位及 `0x32` 讀回；實測峰值要落在 cap ±1°/s 才算達標，30°/s 因此明確要求 29–31°/s。讀回超過 cap+1°/s 會受控停止；峰值未達 cap−1°/s 會記錄結果並繼續後續安全組別。
 - 每級速度 cap 同時是該級的即時上限：安全包絡使用「當級 cap + 1°/s 讀回容差」，不可借用更高速級的全輪上限。15°/s Tilt 若讀到 16.5°/s，超出 16°/s 邊界，必須停止且不進下一級。舊版曾將此結果記為失敗、但仍因 31°/s 全輪安全上限而續跑；此行為已修正。
 - 位置迴圈保留 100 Hz 預設，閒置時可選 100／200／500 Hz；它量測每軸 F5 寫入間隔、F5 CAN 寫入耗時、排程 tick、忙碌 tick、missed deadline，另以 10 Hz 的 `0x32` 讀回紀錄驅動器速度。200／500 Hz 是可選的排程目標，尚無本分支實機結果。
@@ -152,7 +152,7 @@ IMU 本身不會讓雲台變順。目前 LSM6DS3 固定在 Pan 平台，會跟�
 
 ## Phase 1 姿態研究
 
-- 舊 duration-policy runner（`/api/experiment/motion-duration-study`，先固定路徑比較 100／200／500 Hz，再逐步縮短路徑時間）已退役：base/status/POST 回 `410 Gone`，只保留歷史 session 的 manifest／artifact 唯讀 GET。現行研究入口為 `/api/experiment/phase1-rate-study`。背景流程見 [`gimbal-motion-phase1-study.md`](gimbal-motion-phase1-study.md)。
+- 舊 duration-policy runner（`/api/experiment/motion-duration-study`，先固定路徑比較 100／200／500 Hz，再逐步縮短路徑時間）已退役：base/status/POST 回 `410 Gone`，只保留歷史 session 的 manifest／artifact 唯讀 GET。現行研究入口為 `/api/experiment/phase1-rate-study`。背景流程見 [`gimbal-motion-phase1-study.md`](./gimbal-motion-phase1-study.md)。
 - 每個候選組別都在 session 內保存位置命令、Encoder、驅動器速度讀回、UTC／monotonic 時間戳、組別摘要及 SHA-256。失敗和取消時也保留已取得的資料。
 - 每組結束先確認零速，再停用兩軸 CAN 以降低閒置保持發熱；若停止或卸力讀回失敗，保留 owner 並停止後續研究。
 - 新研究程式已合併，目前尚未部署；實機研究 session 尚未開始。

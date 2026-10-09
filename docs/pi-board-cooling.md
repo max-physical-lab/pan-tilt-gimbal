@@ -6,7 +6,7 @@ GPIO17、馬達電源、CAN 或馬達命令。
 
 ## Pi 主機板風扇
 
-- GPIO26（實體 Pin 37）控制三顆 3010 風扇的 Q2 開／關輸出。
+- GPIO18（實體 Pin 12）控制三顆 3010 風扇的 Q2 開／關輸出。
 - 自動模式讀 Pi CPU 溫度；沿用實機目前讀回的設定：60°C 開始、70°C 全速、回差 5°C、最低
   轉速 45%。正式發布會把這組既有設定遷移到共用服務，不會改變目前 CPU 風扇的觸發點。
 - CPU 溫度失效時自動要求全速。服務停止時，systemd 的停止後保護也會要求全速。
@@ -16,13 +16,13 @@ GPIO17、馬達電源、CAN 或馬達命令。
 
 本機接線是兩顆 Nidec W40S12BS4A5-07：XL4015 將經總開關的 +20V 降為 +12V；兩顆風扇
 共用 GPIO19（實體 Pin 35，藍線）的 10 Hz 開漏 PWM；GPIO21（實體 Pin 40，黃線）回讀風扇 A 的 FG，
-GPIO20（實體 Pin 38）回讀風扇 B 的 FG。GPIO18（實體 Pin 12）控制 Q3，切斷兩顆風扇共用的低側馬達電流回路。
-GPIO19 是轉速命令，GPIO18 是低側主電流切斷閘，兩者可獨立設定並分開回報。風扇的負極必須和
+GPIO20（實體 Pin 38）回讀風扇 B 的 FG。GPIO26（實體 Pin 37）控制 Q3，切斷兩顆風扇共用的低側馬達電流回路。
+GPIO19 是轉速命令，GPIO26 是低側主電流切斷閘，兩者可獨立設定並分開回報。風扇的負極必須和
 Pi 的 GND 共地，否則 PWM 與 FG 都沒有共同參考。Q3 關閉時，風扇
 +12 V 正極及 PWM／FG 訊號線仍連接；這是中斷預期的馬達供電回流路徑，不代表四條線都
 完成電氣隔離或已有零漏電流的量測證明。
 
-- GPIO19 的 PWM 設定與 GPIO18 的 Q3 閘門是獨立控制。手動 PWM=0 不會改變 Q3；需用電源閘 API
+- GPIO19 的 PWM 設定與 GPIO26 的 Q3 閘門是獨立控制。手動 PWM=0 不會改變 Q3；需用電源閘 API
   明確開關 Q3。自動／全速模式會按目標輸出管理 Q3，停止模式先把 PWM 歸零再關閉 Q3。
 - PWM 週期是 100,000,000 ns（10 Hz）。實驗（`docs/measurements/2026-10-05-fan-pwm-ds18b20`）與
   現場實驗頁都顯示風扇的 PWM 輸入在 10 Hz 下占空比與 FG 近乎線性，約 12% 以下不轉；推挽的
@@ -42,9 +42,9 @@ Pi 的 GND 共地，否則 PWM 與 FG 都沒有共同參考。Q3 關閉時，風
 - 4.7 kΩ 的 R1 是 GPIO16 的 DS18B20 DQ 上拉；缺少它時不可預期 1-Wire 探頭能正常讀取。
   這不會阻止控制軟體啟動，卻會讓自動模式停留在全速保護。
 
-韌體讀值分開呈現要求 PWM、核心 PWM sysfs 回讀、GPIO18 Q3 狀態及風扇 A 的 FG 轉速。GPIO
+韌體讀值分開呈現要求 PWM、核心 PWM sysfs 回讀、GPIO26 Q3 狀態及風扇 A 的 FG 轉速。GPIO
 與 PWM 的數位讀回只證明軟體輸出狀態；各風扇只有自己的 FG 腳（A：GPIO21、B：GPIO20）有新鮮脈衝時才顯示實測 RPM。兩顆風扇
-共用供電與 PWM，但各自回讀，彼此不能代替。GPIO18
+共用供電與 PWM，但各自回讀，彼此不能代替。GPIO26
 的讀回是控制線狀態，並非風扇電流或 Q3 漏電流的量測。若要求確認負載端完全無電，需在
 風扇供電回路直接量測；本軟體只確認 GPIO 控制狀態、PWM 回讀與可取得的 FG 脈衝。
 
@@ -72,14 +72,14 @@ Pi 的 GND 共地，否則 PWM 與 FG 都沒有共同參考。Q3 關閉時，風
 `NIDEC_TACH_ENABLED = True`。先前「風扇 PWM 輸入無效、FG 只有雜訊」的診斷來自風扇與 Pi 沒有共地以及推挽
 PWM 邊緣串擾，不是風扇本身壞了；共地並改用低頻開漏 PWM 後曲線近乎線性。`"gate_pwm"`（Q3 閘極硬體 PWM）與
 `"on_off"` 仍可選，但 `gate_pwm` 會讓 deployer 另外寫入硬體 PWM 的 `pwm`／`pwm-2chan` overlay。
-Q3（GPIO18，Pin 12）在 `pwm_wire` 下只作電源切斷閘。若風扇改為直接接穩定 12 V、不經 Q3，「停止」要靠
+Q3（GPIO26，Pin 37）在 `pwm_wire` 下只作電源切斷閘。若風扇改為直接接穩定 12 V、不經 Q3，「停止」要靠
 速度拉桿拉到約 12% 以下（風扇不轉）。服務停止時 `ExecStopPost` 的 failsafe 把 PWM 線放開（全速）並導通 Q3。
 
 - `GET /api/nidec-fan/status`：溫度探頭、曲線、要求／回讀 PWM、Q3 與 FG RPM 狀態。
 - `POST /api/nidec-fan/mode`：`auto`、`full` 或 `stop`；`stop` 會把 PWM 歸零並關閉 Q3。
 - `POST /api/nidec-fan/duty`：`{"duty_percent":0..100}` 相容的整數百分比手動 PWM；不更動 Q3。
 - `POST /api/nidec-fan/pwm`：`{"duty_ns":0..100000000}` 直接設定 GPIO19 的 PWM 高電位脈寬，整數奈秒步進；不更動 Q3。
-- `POST /api/nidec-fan/power`：`{"enabled":true|false}` 獨立切換 GPIO18/Q3；不更動 PWM。直接控制 Q3 會將風扇控制切到手動，保留當前 PWM 並避免自動模式在下一個取樣週期改回閘門狀態。
+- `POST /api/nidec-fan/power`：`{"enabled":true|false}` 獨立切換 GPIO26/Q3；不更動 PWM。直接控制 Q3 會將風扇控制切到手動，保留當前 PWM 並避免自動模式在下一個取樣週期改回閘門狀態。
 - 狀態回報 `pwm_period_ns`、`pwm_duty_cycle_ns`、`pwm_sysfs_resolution_ns` 與 `power_gate`，分開表示設定值和讀回值。
 - `POST /api/nidec-fan/settings`：儲存 Nidec 自動曲線。
 - `GET /api/fan/release`：目前程序的 release ID 與載入檔案雜湊。

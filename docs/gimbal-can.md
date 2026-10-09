@@ -11,7 +11,7 @@
 是程式設定，不證明現場目前值；驅動器工作模式也不能只靠網頁或磁碟設定宣稱已讀回。
 
 split 架構下，`pan-tilt-gimbal-control.service` 是 CAN owner；舊版單體 API 仍可能持有
-CANable。以當下程序與服務讀回為準。`gimbal_can_probe.py` 會直接開啟 SLCAN 序列埠，不能與
+CANable。以當下程序與服務讀回為準。`tools/gimbal_can_probe.py` 會直接開啟 SLCAN 序列埠，不能與
 API／控制核心同時執行。一般狀態確認不需要另開 probe；直接診斷時先停止唯一 CAN owner，
 再讓單一診斷程序取得裝置。
 
@@ -73,7 +73,7 @@ repo 定義兩種互相獨立的馬達控制：
   把 GPIO17 置低。自動 watchdog、CAN 逾時、讀值失敗、API 重啟與自動恢復流程都
   **不會**改變 GPIO17；它們只會嘗試 CAN 停止、清除速度租約並記錄「停止未確認」。
   恢復 GPIO17 只恢復供電，不會偷偷使能馬達。
-- GPIO26（實體 Pin 37）控制的是 Raspberry Pi 主機板散熱風扇，不是馬達風扇。
+- GPIO18（實體 Pin 12）控制的是 Raspberry Pi 主機板散熱風扇，不是馬達風扇。
   控制方式、預設 50°C 全速點、失效保護、PWM 限制與部署狀態見
   [`docs/pi-board-cooling.md`](./pi-board-cooling.md)。不讀馬達溫度、不操作 GPIO17、
   馬達電源或 CAN；兩者完全分開。
@@ -89,7 +89,7 @@ repo 定義兩種互相獨立的馬達控制：
   控制 runtime 不依賴運動 ACK（F5／F6 皆單向送出，以 Encoder／`0x32` 讀回驗證）；
   只有 `tools/gimbal_can_probe.py move` 會先讀 `0x8C`，不回覆時改以前後 Encoder 讀數判定。
   換新驅動器或恢復原廠設定後需在 CAN owner 停止時重設：
-  `gimbal_can_probe.py set-response --node-id <1|2> --mode none --execute`（會讀回確認）。
+  `tools/gimbal_can_probe.py set-response --node-id <1|2> --mode none --execute`（會讀回確認）。
 
 repo 提供 `pan-tilt-gimbal-gpio-safe-off.service`，預期在開機時把 GPIO17 設為低電位；unit
 只宣告它排在 API 前，Pi 上是否已啟用、是否確實先執行，必須從當下 systemd 狀態確認。
@@ -102,7 +102,7 @@ repo 提供 `pan-tilt-gimbal-gpio-safe-off.service`，預期在開機時把 GPIO
 
 `tools/gimbal_control_api.py` 在 Pi 上提供固定的兩軸 SERVO42D 控制 API，
 `tools/gimbal_panel.py` 在 Oscar 上提供網頁並透過 Tailscale 轉送 API。
-頁面包含：通常保持開啟的馬達電源（維護選項中才提供明確斷電）、Pi 主機板散熱模式（GPIO26 獨立服務）、
+頁面包含：通常保持開啟的馬達電源（維護選項中才提供明確斷電）、Pi 主機板散熱模式（GPIO18 獨立服務）、
 每軸 CAN 保持／放鬆、角速度與靜態目標位置兩種互斥操作模式、停止、目前位置設為座標零點、狀態讀取，
 以及不錄影的 camera module 即時畫面開／關。目標位置模式使用 Pi 端位置規劃器；研究 session 不由面板啟動。
 它不控制 Nikon Pan-Tilt Gimbal；camera module 只提供 live view。
@@ -134,7 +134,7 @@ RX dispatcher、Encoder feedback、TX scheduler 與 owner 的 monotonic deadline
 
 位置軸在移動期間也會把 owner ring 中新收到的 `EncoderSample` 寫入 motion encoder trace；同一 CAN owner 內依 0x35 sequence 去重，保留 CAN RX 的 `received_at_monotonic`，並另記程式觀察時間與非負 `sample_age_seconds`，不把延遲排隊的舊樣本偽裝成即時資料，也不設新鮮度拒收門檻。poll 與 auto-return 都走此接收路徑，trace 保留原始 `source` 和來源 sequence。這些 0x35 row 是另一種 telemetry：0x35 累計值不受 0x92 歸零影響，與 0x31 控制座標沒有已知偏移，因此只用相鄰 raw count 推算 Encoder 角速度，不計算位置誤差或速度跟隨誤差，也不參與 planner、到位或停穩判定。現有 0x31 讀回仍負責 endpoint correction 與 settle 確認；motion trace 的 `sample_kind` 用來區分兩種證據。
 
-這些是軟體架構和測試契約，不代表 Lyra 上 0x35 polling 的最大實測率、CAN 頻寬餘裕或高刷新位置追蹤已通過。owner-backed `POST /api/motor/encoder-auto-return` 設定／讀回 endpoint 和靜止 raw-frame capture API 已部署在 Lyra control-runtime release `eeaf0fa…`（source `22dc9f47df27fa22871eb677d22b96d6ad19401c`）。2026-10-04 已完成一輪靜止雙軸 50 ms auto-return capture；實測資料和限制見 [`TODO/01`](../TODO/01-encoder-feedback-and-auto-return.md) 的 canary 記錄。此結果只驗證該次靜止設定／接收封存／停用流程，不證明 CAN 線上完整 RX、動態 F5 負載或 polling/auto-return A/B。
+這些是軟體架構和測試契約，不代表 Lyra 上 0x35 polling 的最大實測率、CAN 頻寬餘裕或高刷新位置追蹤已通過。owner-backed `POST /api/motor/encoder-auto-return` 設定／讀回 endpoint 和靜止 raw-frame capture API 已部署在 Lyra control-runtime release `eeaf0fa…`（source `22dc9f47df27fa22871eb677d22b96d6ad19401c`）。2026-10-04 已完成一輪靜止雙軸 50 ms auto-return capture；實測資料和限制見 `TODO/01`（已在 commit d1b4545 移除，可從 git history 查詢）的 canary 記錄。此結果只驗證該次靜止設定／接收封存／停用流程，不證明 CAN 線上完整 RX、動態 F5 負載或 polling/auto-return A/B。
 
 ### Auto-return 操作 API 與實際回讀
 
