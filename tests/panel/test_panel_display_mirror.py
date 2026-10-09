@@ -7,7 +7,7 @@ import subprocess
 import pytest
 
 
-MIRROR = Path(__file__).parents[2] / "web" / "gimbal_display_mirror.mjs"
+MIRROR = Path(__file__).parents[2] / "web" / "system" / "display-mirror.mjs"
 HELPERS = r"""
 import assert from 'node:assert/strict';
 import {pathToFileURL} from 'node:url';

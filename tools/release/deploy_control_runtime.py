@@ -98,6 +98,7 @@ ARTIFACT_PATHS = (
     "src/gimbalctl/phase1/rate/workflow.py",
     "src/gimbalctl/phase1/path.py",
     "src/gimbalctl/phase1/search_policy.py",
+    "src/gimbalctl/phase1/validation.py",
     "src/gimbalctl/phase1/session_ports.py",
     "src/gimbalctl/phase1/session_recorder.py",
     "src/gimbalctl/phase1/candidate/session.py",

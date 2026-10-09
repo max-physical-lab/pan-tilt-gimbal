@@ -1,4 +1,4 @@
-import {buildLatestPoseRetargetRequest, buildPosePathRequest} from '/gimbal_pose_controls.mjs';
+import {buildLatestPoseRetargetRequest, buildPosePathRequest} from './pose-controls.mjs';
 import {createStore} from '../core/store.mjs';
 import {AXIS_IDS, AXIS_NAMES} from './snapshot.mjs';
 import {poseGates} from './pose-gates.mjs';

@@ -844,14 +844,14 @@ def test_panel_uses_weak_comparison_for_get_if_none_match(panel_server) -> None:
 
 
 def test_panel_mirror_is_truthfully_labeled_and_module_is_present() -> None:
-    html = (ROOT / "web" / "gimbal_panel.html").read_text(encoding="utf-8")
+    display_card = (ROOT / "web" / "system" / "display-card.mjs").read_text(encoding="utf-8")
 
-    assert "螢幕輸出預覽" in html
-    assert 'alt="Pi TFT 顯示程式輸出的畫面預覽"' in html
-    assert "螢幕本身不會回傳畫面" not in html
-    assert 'id="tft-mirror-state"' in html
-    assert 'id="tft-mirror-image"' in html
-    assert (ROOT / "web" / "gimbal_display_mirror.mjs").is_file()
+    assert "Pi 螢幕輸出" in display_card
+    assert "alt: 'Pi TFT 顯示程式輸出的畫面預覽'" in display_card
+    assert "螢幕本身不會回傳畫面" not in display_card
+    assert "id: 'tft-mirror-state'" in display_card
+    assert "id: 'tft-mirror-image'" in display_card
+    assert (ROOT / "web" / "system" / "display-mirror.mjs").is_file()
 
 
 def test_panel_refuses_to_serve_stale_framebuffer_snapshot(panel_server) -> None:

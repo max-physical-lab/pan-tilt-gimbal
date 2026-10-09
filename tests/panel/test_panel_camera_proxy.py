@@ -217,11 +217,6 @@ def test_camera_start_failure_is_translated_to_safe_503_message(monkeypatch: pyt
     assert "private path" not in payload["message"]
 
 
-def test_panel_keeps_safe_stop_available_until_camera_can_start() -> None:
-    page = (Path(__file__).parents[2] / "web" / "gimbal_panel.html").read_text(encoding="utf-8")
-    assert 'id="camera-toggle" type="button" class="primary" disabled>開啟鏡頭</button>' in page
-
-
 def test_camera_runtime_status_reports_missing_service_and_configuration(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     unit = tmp_path / "pan-tilt-gimbal-camera.service"
     config = tmp_path / "mediamtx-camera.yml"

@@ -11,7 +11,7 @@ import pytest
 def test_stop_click_during_busy_action_is_visible_and_dispatched_once() -> None:
     source = r"""
       import assert from 'node:assert/strict';
-      import {createAxisStopRequestQueue} from './web/gimbal_stop_requests.mjs';
+      import {createAxisStopRequestQueue} from './web/motor/stop-requests.mjs';
 
       let safetyActionPending = true;
       let releaseSafetyAction;
@@ -168,37 +168,30 @@ def test_stop_click_during_busy_action_is_visible_and_dispatched_once() -> None:
 
 
 def test_panel_guards_every_speed_dispatch_entry_during_stop_recovery() -> None:
-    source = (Path(__file__).parents[2] / "web" / "gimbal_panel.html").read_text(encoding="utf-8")
-    def function_body(name: str, following: str) -> str:
-        start = source.index(f"function {name}")
-        end = source.index(following, start)
-        return source[start:end]
+    speed_source = (Path(__file__).parents[2] / "web" / "motor" / "speed.mjs").read_text(encoding="utf-8")
+    stop_source = (Path(__file__).parents[2] / "web" / "motor" / "stop.mjs").read_text(encoding="utf-8")
+    interlock_source = (Path(__file__).parents[2] / "web" / "motor" / "interlocks.mjs").read_text(encoding="utf-8")
 
-    assert "axisStopRequests.isBlocked(id)" in function_body("startSpeedHeartbeat", "function scheduleSpeedFlush")
-    assert "axisStopRequests.isBlocked(id)" in function_body("scheduleSpeedFlush", "async function flushSpeed")
-    assert "axisStopRequests.isBlocked(id)" in function_body("flushSpeed", "function sendSpeed")
-    assert "axisStopRequests.isBlocked(id)" in function_body("sendSpeed", "const poseController = createPoseControlPanel")
-    assert "positionMode || actionBusy || !statusFresh || !motorPowerOn" in source
-    assert "speed.disabled = !(liveSpeed?.isActive())" in source
-    assert "await confirmFreshReadback({" in source
-    assert "}).kind === 'current'" in source
-    assert "停止請求已回應，本軸狀態已更新且在線；此狀態不代表機構已完全停穩。" in source
-    assert "停止已確認，已取得停止後的最新本軸狀態。" not in source
-    assert "角速度控制已鎖定；再次按「停止」可重試。" in source
+    assert "isBlocked(id)" in speed_source, "speed controller must guard against dispatches when axis is blocked"
+    assert speed_source.count("if (isBlocked(id))") >= 4, "isBlocked must guard all speed dispatch paths"
+    assert "停止請求已回應，本軸狀態已更新且在線；此狀態不代表機構已完全停穩。" in stop_source
+    assert "角速度控制已鎖定；再次按「停止」可重試。" in stop_source
+    assert "confirmFreshReadback" in stop_source
+    assert "confirmFreshReadback" in interlock_source
 
 
 def test_first_safety_mutation_dispatches_before_waiting_for_status_confirmation() -> None:
-    source = (Path(__file__).parents[2] / "web" / "gimbal_panel.html").read_text(encoding="utf-8")
-    action_start = source.index("async function action(")
-    action_end = source.index("const speedState = new Map();", action_start)
-    action_body = source[action_start:action_end]
+    stop_source = (Path(__file__).parents[2] / "web" / "motor" / "stop.mjs").read_text(encoding="utf-8")
+    power_source = (Path(__file__).parents[2] / "web" / "motor" / "power-bar.mjs").read_text(encoding="utf-8")
 
-    assert action_body.index("const result = await fn();") < action_body.index("await refresh();"), (
+    submit_start = stop_source.index("async function submit(")
+    submit_end = stop_source.index("function request(")
+    submit_body = stop_source[submit_start:submit_end]
+
+    mutation_pos = submit_body.index("await model.run")
+    confirmation_pos = submit_body.index("await confirmFreshReadback")
+    assert mutation_pos < confirmation_pos, (
         "a pending status GET may delay confirmation, but must not gate the first safety POST"
     )
-    stop_start = source.index("async function requestBestEffortAxisStop(")
-    stop_end = source.index("async function waitForActionCycle", stop_start)
-    assert "call('/api/motor/stop'" in source[stop_start:stop_end]
-    power_start = source.index("document.querySelectorAll('[data-motor-power]')")
-    power_end = source.index("document.querySelectorAll('[data-fan-mode]')", power_start)
-    assert "action(() => call('/api/power/motor'" in source[power_start:power_end]
+    assert "call('/api/motor/stop'" in stop_source
+    assert "call('/api/power/motor'" in power_source

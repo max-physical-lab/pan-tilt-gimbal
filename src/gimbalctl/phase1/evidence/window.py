@@ -46,6 +46,7 @@ from gimbalctl.phase1.evidence.reducer import (
 )
 from gimbalctl.phase1.motion_acceptance import MotionAxis
 from gimbalctl.phase1.rate.qualification import QUALIFICATION_UPDATE_RATES_HZ
+from gimbalctl.phase1.validation import is_nonnegative_int, is_positive_int, nonnegative_int_or_zero
 
 
 @dataclass(frozen=True, slots=True)
@@ -309,14 +310,14 @@ def _f5_rows(
             gaps.append("f5_candidate_timestamp_missing")
         elif request.window_start_monotonic_seconds <= timestamp <= request.window_end_monotonic_seconds:
             generation = row.get("generation")
-            if _is_nonnegative_int(generation):
+            if is_nonnegative_int(generation):
                 motion_generations.add(generation)
             else:
                 gaps.append("f5_motion_generation_missing_or_invalid")
             selected.append(dict(row))
     if len(motion_generations) > 1:
         gaps.append("f5_motion_generation_changed_within_path")
-    dropped = _nonnegative_int(snapshot.dropped_rows_in_window)
+    dropped = nonnegative_int_or_zero(snapshot.dropped_rows_in_window)
     _check_time_coverage(
         "f5", selected, "write_completed_monotonic_seconds",
         "attempt_completed_monotonic_seconds", request, 1.5, gaps,
@@ -366,7 +367,7 @@ def _encoder_rows(
         if age is not None and age < 0:
             gaps.append("encoder_0x35_receive_age_invalid")
             age = None
-        if not _is_nonnegative_int(generation):
+        if not is_nonnegative_int(generation):
             gaps.append("encoder_0x35_stream_generation_missing")
         if observed is None:
             gaps.append("encoder_0x35_snapshot_monotonic_anchor_missing")
@@ -391,7 +392,7 @@ def _encoder_rows(
             "raw_encoder_counts_0x35": sample.raw_counts,
             "raw_frame_data_hex": sample.raw_frame.data.hex(),
         })
-    dropped = _nonnegative_int(capture.missing_sequences)
+    dropped = nonnegative_int_or_zero(capture.missing_sequences)
     if not rows or not times:
         gaps.append("encoder_0x35_candidate_window_empty")
     else:
@@ -416,12 +417,12 @@ def _settle_rows(
     settle_by_cycle = {
         row.get("read_cycle_id"): row
         for row in snapshot.settle_rows
-        if isinstance(row, Mapping) and _positive_int(row.get("read_cycle_id"))
+        if isinstance(row, Mapping) and is_positive_int(row.get("read_cycle_id"))
     }
     speed_by_cycle = {
         row.get("read_cycle_id"): row
         for row in snapshot.speed_rows
-        if isinstance(row, Mapping) and _positive_int(row.get("read_cycle_id"))
+        if isinstance(row, Mapping) and is_positive_int(row.get("read_cycle_id"))
     }
     normalized_31: list[Mapping[str, Any]] = []
     normalized_32: list[Mapping[str, Any]] = []
@@ -489,8 +490,8 @@ def _settle_rows(
         gaps.append("feedback_cycle_sequence_gap_or_reorder")
     return (
         tuple(normalized_31), tuple(normalized_32),
-        _nonnegative_int(snapshot.dropped_cycles_in_window),
-        _nonnegative_int(snapshot.dropped_cycles_in_window),
+        nonnegative_int_or_zero(snapshot.dropped_cycles_in_window),
+        nonnegative_int_or_zero(snapshot.dropped_cycles_in_window),
     )
 
 
@@ -509,7 +510,7 @@ def _check_sequence_envelope(
         gaps.append(f"{name}_first_available_sequence_missing")
     elif latest >= after + 1 and first_available > after + 1:
         gaps.append(f"{name}_sequence_window_overwritten")
-    if not _is_nonnegative_int(dropped):
+    if not is_nonnegative_int(dropped):
         gaps.append(f"{name}_window_drop_count_missing_or_invalid")
     elif dropped:
         gaps.append(f"{name}_window_rows_dropped")
@@ -552,14 +553,3 @@ def _finite_nonnegative(value: object) -> bool:
     number = _finite_number(value)
     return number is not None and number >= 0
 
-
-def _nonnegative_int(value: object) -> int:
-    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else 0
-
-
-def _is_nonnegative_int(value: object) -> bool:
-    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
-
-
-def _positive_int(value: object) -> bool:
-    return isinstance(value, int) and not isinstance(value, bool) and value > 0

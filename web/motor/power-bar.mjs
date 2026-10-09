@@ -1,4 +1,4 @@
-import {motorPowerControlState} from '/gimbal_control_interlocks.mjs';
+import {motorPowerControlState} from './interlocks.mjs';
 import {button} from '../ui/controls.mjs';
 import {fixed} from '../ui/format.mjs';
 import {h} from '../ui/dom.mjs';

@@ -9,6 +9,7 @@ from typing import Any
 from gimbalctl.phase1.archive.reader import diagnostic, read_phase1_archive
 from gimbalctl.phase1.encoder.metrics import axis_report, sequence_gap_ranges
 from gimbalctl.phase1.encoder.sample import SEQUENCE_SEMANTICS, sample_candidate
+from gimbalctl.phase1.validation import is_int, is_nonnegative_int
 
 
 REPORT_SCHEMA = "pan-tilt-gimbal.phase1-study-encoder-report.v1"
@@ -33,11 +34,11 @@ def _gap_report(events: list[tuple[int, Any]]) -> dict[str, Any]:
             end = data.get("missing_sequence_end")
             count = data.get("missing_count")
             if (
-                not _is_int(axis)
+                not is_int(axis)
                 or axis < 1
-                or not _is_int(start)
-                or not _is_int(end)
-                or not _is_int(count)
+                or not is_int(start)
+                or not is_int(end)
+                or not is_int(count)
                 or start < 1
                 or end < start
                 or count != end - start + 1
@@ -68,7 +69,7 @@ def _gap_report(events: list[tuple[int, Any]]) -> dict[str, Any]:
                     "ring_missing_sequences_by_axis": data.get("ring_missing_sequences_by_axis"),
                 }
             )
-            if _nonnegative_int(data.get("rejected_record_count")):
+            if is_nonnegative_int(data.get("rejected_record_count")):
                 rejected_records += data["rejected_record_count"]
             for field, target in (
                 ("rejected_samples_by_axis", rejected_samples_by_axis),
@@ -77,7 +78,7 @@ def _gap_report(events: list[tuple[int, Any]]) -> dict[str, Any]:
                 reported = data.get(field)
                 if isinstance(reported, dict):
                     for axis, count in reported.items():
-                        if isinstance(axis, str) and axis.isdigit() and _nonnegative_int(count):
+                        if isinstance(axis, str) and axis.isdigit() and is_nonnegative_int(count):
                             target[axis] += count
 
     counts_by_axis: dict[str, int] = defaultdict(int)
@@ -96,20 +97,12 @@ def _gap_report(events: list[tuple[int, Any]]) -> dict[str, Any]:
     }
 
 
-def _is_int(value: object) -> bool:
-    return type(value) is int
-
-
-def _nonnegative_int(value: object) -> bool:
-    return _is_int(value) and value >= 0
-
-
 def _archive_sequence_gaps(rows_by_kind: dict[str, list[tuple[int, Any]]]) -> dict[str, Any]:
     sequences: list[int] = []
     invalid = 0
     for rows in rows_by_kind.values():
         for _line, row in rows:
-            if not isinstance(row, dict) or not _is_int(row.get("sequence")) or row["sequence"] < 1:
+            if not isinstance(row, dict) or not is_int(row.get("sequence")) or row["sequence"] < 1:
                 invalid += 1
             else:
                 sequences.append(row["sequence"])
@@ -176,7 +169,7 @@ def build_report(archive_directory: Path) -> dict[str, Any]:
         if not isinstance(row, dict) or row.get("kind") != "event" or not isinstance(row.get("data"), dict):
             invalid_event_envelopes += 1
             diagnostic(diagnostics, "events.jsonl", line, "event envelope is incomplete or malformed")
-        elif not _is_int(row.get("sequence")) or row["sequence"] < 1:
+        elif not is_int(row.get("sequence")) or row["sequence"] < 1:
             invalid_event_envelopes += 1
             diagnostic(diagnostics, "events.jsonl", line, "archive sequence is missing or invalid")
 
@@ -192,12 +185,12 @@ def build_report(archive_directory: Path) -> dict[str, Any]:
     written = records.get("written") if isinstance(records, dict) else None
     accepted_not_written = (
         accepted - written
-        if _nonnegative_int(accepted) and _nonnegative_int(written) and accepted >= written
+        if is_nonnegative_int(accepted) and is_nonnegative_int(written) and accepted >= written
         else None
     )
     accepted_written_difference = (
         accepted - written
-        if _nonnegative_int(accepted) and _nonnegative_int(written)
+        if is_nonnegative_int(accepted) and is_nonnegative_int(written)
         else None
     )
     archive_status_reasons: list[str] = []

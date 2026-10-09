@@ -7,6 +7,7 @@ from enum import StrEnum
 import math
 
 from gimbalctl.phase1.motion_acceptance import MotionAcceptanceResult, MotionAcceptanceStatus
+from gimbalctl.phase1.validation import finite_float
 
 
 T_REF_INITIAL_MULTIPLIER = 2.0
@@ -209,16 +210,8 @@ def assess_sample_resolution(
     return SampleResolutionDecision(status, floor)
 
 def _positive_finite(name: str, value: float) -> float:
-    result = _finite(name, value)
+    result = finite_float(name, value)
     if result <= 0.0:
         raise ValueError(f"{name} must be positive")
     return result
 
-
-def _finite(name: str, value: float) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise ValueError(f"{name} must be a finite number")
-    result = float(value)
-    if not math.isfinite(result):
-        raise ValueError(f"{name} must be a finite number")
-    return result

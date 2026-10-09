@@ -8,6 +8,7 @@ from collections import defaultdict
 from typing import Any
 
 from gimbalctl.phase1.encoder.sample import SEQUENCE_SEMANTICS
+from gimbalctl.phase1.validation import is_int
 
 
 def _percentiles(values: list[float]) -> dict[str, float | int] | None:
@@ -104,7 +105,7 @@ def axis_report(axis: int, candidates: list[dict[str, Any]]) -> dict[str, Any]:
             continue
         delta_seconds = (later - earlier) / 1_000_000_000.0
         valid_intervals.append(delta_seconds)
-        if not _is_int(previous["raw_counts"]) or not _is_int(current["raw_counts"]):
+        if not is_int(previous["raw_counts"]) or not is_int(current["raw_counts"]):
             invalid_velocity_count += 1
             continue
         delta_counts = current["raw_counts"] - previous["raw_counts"]
@@ -144,7 +145,7 @@ def axis_report(axis: int, candidates: list[dict[str, Any]]) -> dict[str, Any]:
         if invalid_velocity_count or missing_sequences or schema_incomplete or duplicate_rows
         else "available"
     )
-    nodes = sorted({sample["node_id"] for sample in candidates if _is_int(sample["node_id"])})
+    nodes = sorted({sample["node_id"] for sample in candidates if is_int(sample["node_id"])})
     sources: dict[str, int] = defaultdict(int)
     frame_statuses: dict[str, int] = defaultdict(int)
     for sample in candidates:
@@ -223,7 +224,7 @@ def poll_request_receive_latency_report(candidates: list[dict[str, Any]]) -> dic
     missing_request_sequence = 0
     for sample in poll_rows:
         request_sequence = sample["request_sequence"]
-        if not _is_int(request_sequence) or request_sequence < 1:
+        if not is_int(request_sequence) or request_sequence < 1:
             missing_request_sequence += 1
             continue
         by_request_sequence[request_sequence].append(sample)
@@ -305,6 +306,3 @@ def poll_request_receive_latency_report(candidates: list[dict[str, Any]]) -> dic
         ),
     }
 
-
-def _is_int(value: object) -> bool:
-    return type(value) is int

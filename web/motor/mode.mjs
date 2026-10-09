@@ -1,4 +1,4 @@
-import {buildControlModeStatus} from '/gimbal_pose_controls.mjs';
+import {buildControlModeStatus} from './pose-controls.mjs';
 import {createStore} from '../core/store.mjs';
 import {AXIS_IDS} from './snapshot.mjs';
 import {poseGates} from './pose-gates.mjs';

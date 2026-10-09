@@ -14,7 +14,7 @@ const blankState = () => ({
 /**
  * Mode A: per-axis angular-rate commands under a server lease. A command goes out at most every
  * 50 ms, only the newest value queues behind one in flight, and a 500 ms heartbeat renews the
- * lease; the server expiring or superseding it zeroes the intent here. Behaviour matches v1.
+ * lease; the server expiring or superseding it zeroes the intent here.
  */
 export function createSpeedController({model, isBlocked, onTarget, onReset}) {
   const states = new Map(AXIS_IDS.map(id => [id, blankState()]));

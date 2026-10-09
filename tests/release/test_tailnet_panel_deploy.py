@@ -20,9 +20,9 @@ from tools.release import gimbal_release as release
 
 def test_panel_deployer_and_release_share_the_exact_artifact_closure() -> None:
     assert deploy.ARTIFACT_PATHS == release.TAILNET_PANEL_ARTIFACTS
-    assert "web/gimbal_stop_requests.mjs" in deploy.ARTIFACT_PATHS
-    assert "web/gimbal_control_api_client.mjs" in deploy.ARTIFACT_PATHS
-    assert "web/gimbal_telemetry_history.mjs" in deploy.ARTIFACT_PATHS
+    assert "web/motor/stop-requests.mjs" in deploy.ARTIFACT_PATHS
+    assert "web/core/control-client.mjs" in deploy.ARTIFACT_PATHS
+    assert "src/gimbalctl/panel/web_assets.py" in deploy.ARTIFACT_PATHS
 
 
 def _hashes() -> dict[str, str]:

@@ -26,6 +26,7 @@ from gimbalctl.phase1.rate.qualification import (
     QUALIFICATION_UPDATE_RATES_HZ,
     RateQualificationEvidence,
 )
+from gimbalctl.phase1.validation import is_int, is_positive_int
 
 
 WINDOW_SCHEMA = "phase1.evidence-window.v1"
@@ -200,13 +201,13 @@ def _reduce_f5(
     prior_sequence: int | None = None
     for row in rows:
         sequence = row.get("sequence")
-        if not _positive_int(sequence):
+        if not is_positive_int(sequence):
             gaps.append("f5_sequence_missing_or_invalid")
             invalid = True
         elif prior_sequence is not None and sequence != prior_sequence + 1:
             gaps.append("f5_sequence_gap_or_reorder")
             invalid = True
-        if _positive_int(sequence):
+        if is_positive_int(sequence):
             prior_sequence = sequence
         if row.get("path_id") != window.path_id:
             gaps.append("f5_path_identity_mismatch")
@@ -293,11 +294,11 @@ def _reduce_0x35(window: Phase1AxisEvidenceWindow, gaps: list[str]) -> tuple[flo
         raw_counts = row.get("raw_encoder_counts_0x35")
         generation = row.get("stream_generation")
         if (
-            not _positive_int(sequence)
+            not is_positive_int(sequence)
             or timestamp is None
             or age is None
-            or not _is_int(raw_counts)
-            or not _is_int(generation)
+            or not is_int(raw_counts)
+            or not is_int(generation)
             or generation < 0
         ):
             gaps.append("encoder_0x35_sample_fields_missing_or_invalid")
@@ -359,7 +360,7 @@ def _reduce_motion_axis(window: Phase1AxisEvidenceWindow, envelope_ok: bool, gap
         age = _finite_nonnegative_number(row.get("sample_age_seconds"))
         fresh = row.get("is_fresh")
         error = _finite_number(row.get("tracking_error_degrees"))
-        if not _positive_int(cycle) or age is None or not isinstance(fresh, bool) or error is None:
+        if not is_positive_int(cycle) or age is None or not isinstance(fresh, bool) or error is None:
             cycle_errors.append("settle_0x31_cycle_freshness_or_error_missing")
             continue
         if not fresh:
@@ -387,7 +388,7 @@ def _reduce_motion_axis(window: Phase1AxisEvidenceWindow, envelope_ok: bool, gap
         if (
             row.get("sample_kind") != "speed_feedback"
             or row.get("status") != "ok"
-            or not _positive_int(cycle)
+            or not is_positive_int(cycle)
             or velocity is None
         ):
             cycle_errors.append("speed_0x32_kind_cycle_or_velocity_missing")
@@ -440,14 +441,6 @@ def _reduce_motion_axis(window: Phase1AxisEvidenceWindow, envelope_ok: bool, gap
 def _percentile95(values: list[float]) -> float:
     ordered = sorted(values)
     return ordered[max(0, math.ceil(0.95 * len(ordered)) - 1)]
-
-
-def _is_int(value: object) -> bool:
-    return isinstance(value, int) and not isinstance(value, bool)
-
-
-def _positive_int(value: object) -> bool:
-    return _is_int(value) and value > 0
 
 
 def _finite_number(value: object) -> float | None:

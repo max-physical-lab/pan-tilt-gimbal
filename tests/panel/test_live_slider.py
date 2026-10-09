@@ -6,7 +6,7 @@ import subprocess
 
 import pytest
 
-MODULE = Path(__file__).parents[2] / "web" / "gimbal_control_interlocks.mjs"
+MODULE = Path(__file__).parents[2] / "web" / "motor" / "interlocks.mjs"
 
 RUNTIME = r"""
 (async () => {

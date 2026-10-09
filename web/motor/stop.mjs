@@ -1,5 +1,5 @@
-import {axisReadbackPresentation, bestEffortStopOutcome, confirmFreshReadback} from '/gimbal_control_interlocks.mjs';
-import {createAxisStopRequestQueue} from '/gimbal_stop_requests.mjs';
+import {axisReadbackPresentation, bestEffortStopOutcome, confirmFreshReadback} from './interlocks.mjs';
+import {createAxisStopRequestQueue} from './stop-requests.mjs';
 import {createStore} from '../core/store.mjs';
 import {AXIS_IDS} from './snapshot.mjs';
 

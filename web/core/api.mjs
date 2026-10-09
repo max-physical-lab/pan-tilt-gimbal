@@ -1,4 +1,4 @@
-/** The only place the v2 pages touch fetch: JSON in, JSON out, one error type. */
+/** The only place the pages touch fetch: JSON in, JSON out, one error type. */
 export class ApiError extends Error {
   constructor(message, status = 0) {
     super(message);

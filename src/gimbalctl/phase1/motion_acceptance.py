@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import StrEnum
-import math
+from gimbalctl.phase1.validation import finite_float
 
 
 ENDPOINT_SAMPLE_COUNT = 3
@@ -30,9 +30,9 @@ class EndpointSample:
     def __post_init__(self) -> None:
         if isinstance(self.read_cycle_id, bool) or not isinstance(self.read_cycle_id, int):
             raise ValueError("read_cycle_id must be an integer")
-        _finite("monotonic_seconds", self.monotonic_seconds)
-        _finite("error_degrees", self.error_degrees)
-        _finite("driver_speed_dps", self.driver_speed_dps)
+        finite_float("monotonic_seconds", self.monotonic_seconds)
+        finite_float("error_degrees", self.error_degrees)
+        finite_float("driver_speed_dps", self.driver_speed_dps)
         _nonnegative_finite("sample_age_seconds", self.sample_age_seconds)
         if not isinstance(self.is_fresh, bool):
             raise ValueError("is_fresh must be a boolean")
@@ -243,16 +243,8 @@ def assess_motion_acceptance(evidence: MotionAcceptanceEvidence) -> MotionAccept
 
 
 def _nonnegative_finite(name: str, value: float) -> float:
-    result = _finite(name, value)
+    result = finite_float(name, value)
     if result < 0.0:
         raise ValueError(f"{name} must be non-negative")
     return result
 
-
-def _finite(name: str, value: float) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise ValueError(f"{name} must be a finite number")
-    result = float(value)
-    if not math.isfinite(result):
-        raise ValueError(f"{name} must be a finite number")
-    return result

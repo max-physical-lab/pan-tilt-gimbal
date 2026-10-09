@@ -97,20 +97,23 @@ def test_proxied_requests_reuse_one_upstream_connection_and_clients_get_gzip_and
 
 
 def test_static_assets_are_compressed_and_revalidated() -> None:
+    asset_path = "/motor/pose-controls.mjs"
+    body = gimbal_panel.WEB_ASSETS[asset_path].body
+    assert len(body) >= 1024
     with running_panel() as (panel, _upstream):
         connection = HTTPConnection("127.0.0.1", panel.server_port, timeout=3)
-        connection.request("GET", "/", headers={"Accept-Encoding": "gzip"})
+        connection.request("GET", asset_path, headers={"Accept-Encoding": "gzip"})
         first = connection.getresponse()
         raw = first.read()
         assert first.status == 200 and first.getheader("Content-Encoding") == "gzip"
-        assert len(raw) < len(gimbal_panel.HTML) / 2 and gzip.decompress(raw) == gimbal_panel.HTML
-        connection.request("GET", "/", headers={"If-None-Match": first.getheader("ETag")})
+        assert len(raw) < len(body) / 2 and gzip.decompress(raw) == body
+        connection.request("GET", asset_path, headers={"If-None-Match": first.getheader("ETag")})
         second = connection.getresponse()
         assert second.status == 304 and second.read() == b""
         # No gzip offered: plain bytes.
-        connection.request("GET", "/")
+        connection.request("GET", asset_path)
         plain = connection.getresponse()
-        assert plain.getheader("Content-Encoding") is None and plain.read() == gimbal_panel.HTML
+        assert plain.getheader("Content-Encoding") is None and plain.read() == body
         connection.close()
 
 

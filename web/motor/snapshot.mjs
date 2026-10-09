@@ -1,4 +1,4 @@
-import {controlStatusAgeSecondsAtResponse, isControlStatusFresh} from '/gimbal_control_interlocks.mjs';
+import {controlStatusAgeSecondsAtResponse, isControlStatusFresh} from './interlocks.mjs';
 
 export const AXIS_IDS = [1, 2];
 export const AXIS_NAMES = {1: 'Pan 水平', 2: 'Tilt 俯仰'};

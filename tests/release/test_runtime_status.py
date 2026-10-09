@@ -18,10 +18,10 @@ from tools.release import runtime_status
 
 def test_tailnet_panel_status_inventory_matches_release_artifacts() -> None:
     assert runtime_status.COMPONENTS["tailnet-panel"]["artifacts"] == release.TAILNET_PANEL_ARTIFACTS
-    assert "web/gimbal_panel.css" in runtime_status.COMPONENTS["tailnet-panel"]["artifacts"]
-    assert "web/gimbal_stop_requests.mjs" in runtime_status.COMPONENTS["tailnet-panel"]["artifacts"]
-    assert "web/gimbal_control_api_client.mjs" in runtime_status.COMPONENTS["tailnet-panel"]["artifacts"]
-    assert "web/gimbal_telemetry_history.mjs" in runtime_status.COMPONENTS["tailnet-panel"]["artifacts"]
+    assert "web/system.html" in runtime_status.COMPONENTS["tailnet-panel"]["artifacts"]
+    assert "web/motor/stop-requests.mjs" in runtime_status.COMPONENTS["tailnet-panel"]["artifacts"]
+    assert "web/core/control-client.mjs" in runtime_status.COMPONENTS["tailnet-panel"]["artifacts"]
+    assert "src/gimbalctl/panel/web_assets.py" in runtime_status.COMPONENTS["tailnet-panel"]["artifacts"]
 
 
 def test_control_runtime_status_inventory_matches_release_artifacts() -> None:

@@ -1,5 +1,5 @@
-import {axisReadbackPresentation, axisTorqueControlState, axisStopControlState, createLiveSlider} from '/gimbal_control_interlocks.mjs';
-import {buildAxisControlStatus} from '/gimbal_pose_controls.mjs';
+import {axisReadbackPresentation, axisTorqueControlState, axisStopControlState, createLiveSlider} from './interlocks.mjs';
+import {buildAxisControlStatus} from './pose-controls.mjs';
 import {h} from '../ui/dom.mjs';
 import {button} from '../ui/controls.mjs';
 import {fixed} from '../ui/format.mjs';

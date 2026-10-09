@@ -30,15 +30,16 @@ def test_direct_loopback_requests_are_local_and_anything_else_is_unknown() -> No
 
 
 def test_panel_shows_link_type_and_latency_and_polls_inside_the_freshness_limit() -> None:
-    html = (ROOT / "web" / "gimbal_panel.html").read_text(encoding="utf-8")
-    interlocks = (ROOT / "web" / "gimbal_control_interlocks.mjs").read_text(encoding="utf-8")
+    link_card = (ROOT / "web" / "system" / "link-card.mjs").read_text(encoding="utf-8")
+    system_model = (ROOT / "web" / "system" / "model.mjs").read_text(encoding="utf-8")
+    motor_model = (ROOT / "web" / "motor" / "model.mjs").read_text(encoding="utf-8")
+    interlocks = (ROOT / "web" / "motor" / "interlocks.mjs").read_text(encoding="utf-8")
 
-    assert 'id="link-state"' in html
-    assert "call('/api/link')" in html
-    assert "有線" in html and "網路（Tailscale）" in html and " ms" in html
+    assert "api.get('/api/link')" in system_model
+    assert "有線" in link_card and " ms" in link_card
     # worst status age = backend sample age (<1 s) + poll interval + round trip
     limit = float(interlocks.split("CONTROL_STATUS_FRESHNESS_LIMIT_SECONDS = ")[1].split(";")[0])
-    interval = int(html.split("const STATUS_POLL_INTERVAL_MS = ")[1].split(";")[0]) / 1000
+    interval = int(motor_model.split("const POLL_MS = ")[1].split(";")[0]) / 1000
     assert 1.0 + interval + 0.5 < limit
 
 

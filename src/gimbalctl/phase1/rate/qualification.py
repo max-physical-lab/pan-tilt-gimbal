@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-import math
 from typing import Literal
+from gimbalctl.phase1.validation import finite_float
 
 
 QUALIFICATION_UPDATE_RATES_HZ = (100, 200, 500)
@@ -230,16 +230,8 @@ def _verdict(
 
 
 def _nonnegative_finite(name: str, value: float) -> float:
-    result = _finite(name, value)
+    result = finite_float(name, value)
     if result < 0.0:
         raise ValueError(f"{name} must be non-negative")
     return result
 
-
-def _finite(name: str, value: float) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise ValueError(f"{name} must be a finite number")
-    result = float(value)
-    if not math.isfinite(result):
-        raise ValueError(f"{name} must be a finite number")
-    return result

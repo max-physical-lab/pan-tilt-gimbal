@@ -6,12 +6,12 @@ from pathlib import Path
 
 import pytest
 
-from test_web_v2_motor import LOADER, V2
+from test_web_motor import LOADER, MOTOR
 
 # Pure logic behind the three trajectory charts and the limits panel, run under node.
 SCRIPT = f"""
 import assert from 'node:assert/strict';
-const load = name => import('file://{V2}/' + name);
+const load = name => import('file://{MOTOR}/' + name);
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 // derivative of a smooth velocity gives acceleration; noise is averaged, constants stay constant

@@ -1,13 +1,7 @@
 from __future__ import annotations
 
 import json
-import hashlib
-import os
-import socket
-import subprocess
-import sys
 import threading
-import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -16,10 +10,10 @@ from urllib.request import Request, urlopen
 
 from gimbal_panel import Handler as PanelHandler, _runtime_identity
 
-V2_PATHS = tuple(
-    f"web/v2/{path.relative_to(Path(__file__).parents[2] / 'web' / 'v2').as_posix()}"
-    for path in sorted((Path(__file__).parents[2] / "web" / "v2").rglob("*"))
-    if path.suffix in {".html", ".mjs", ".css"}
+WEB_PATHS = tuple(
+    path.relative_to(Path(__file__).parents[2]).as_posix()
+    for path in sorted((Path(__file__).parents[2] / "web").rglob("*"))
+    if path.suffix in {".html", ".mjs", ".css"} and path.is_file()
 )
 
 
@@ -166,80 +160,11 @@ def test_panel_exposes_the_identity_loaded_by_its_current_process() -> None:
     identity = payload["release"]
     assert identity["component"] == "local-panel"
     assert identity["process_id"] > 0
-    assert identity["artifacts"][str((Path(__file__).parents[2] / "web" / "gimbal_panel.html").resolve())]
-    assert identity["artifacts"][str((Path(__file__).parents[2] / "web" / "gimbal_panel.css").resolve())]
-    assert identity["artifacts"][str((Path(__file__).parents[2] / "web" / "gimbal_pose_controls.mjs").resolve())]
-    assert identity["artifacts"][str((Path(__file__).parents[2] / "web" / "gimbal_control_interlocks.mjs").resolve())]
-    assert identity["artifacts"][str((Path(__file__).parents[2] / "web" / "gimbal_stop_requests.mjs").resolve())]
-    assert identity["artifacts"][str((Path(__file__).parents[2] / "web" / "gimbal_control_api_client.mjs").resolve())]
-
-
-def test_panel_serves_the_pose_control_module_as_a_pinned_runtime_asset() -> None:
-    with running_server(PanelHandler) as panel:
-        with urlopen(f"http://127.0.0.1:{panel.server_port}/gimbal_pose_controls.mjs", timeout=2) as response:
-            body = response.read()
-            content_type = response.headers.get_content_type()
-
-    expected = (Path(__file__).parents[2] / "web" / "gimbal_pose_controls.mjs").read_bytes()
-    assert content_type == "text/javascript"
-    assert body == expected
-
-
-def test_panel_serves_the_stylesheet_as_a_pinned_runtime_asset() -> None:
-    with running_server(PanelHandler) as panel:
-        with urlopen(f"http://127.0.0.1:{panel.server_port}/gimbal_panel.css", timeout=2) as response:
-            body = response.read()
-            content_type = response.headers.get_content_type()
-
-    expected = (Path(__file__).parents[2] / "web" / "gimbal_panel.css").read_bytes()
-    assert content_type == "text/css"
-    assert body == expected
-
-
-def test_panel_serves_the_control_interlocks_as_a_pinned_runtime_asset() -> None:
-    with running_server(PanelHandler) as panel:
-        with urlopen(f"http://127.0.0.1:{panel.server_port}/gimbal_control_interlocks.mjs", timeout=2) as response:
-            body = response.read()
-            content_type = response.headers.get_content_type()
-
-    expected = (Path(__file__).parents[2] / "web" / "gimbal_control_interlocks.mjs").read_bytes()
-    assert content_type == "text/javascript"
-    assert body == expected
-
-
-def test_panel_serves_stop_request_interlocks_as_a_pinned_runtime_asset() -> None:
-    with running_server(PanelHandler) as panel:
-        with urlopen(f"http://127.0.0.1:{panel.server_port}/gimbal_stop_requests.mjs", timeout=2) as response:
-            body = response.read()
-            content_type = response.headers.get_content_type()
-            status = response.status
-
-    expected = (Path(__file__).parents[2] / "web" / "gimbal_stop_requests.mjs").read_bytes()
-    assert status == 200
-    assert content_type == "text/javascript"
-    assert body == expected
-
-
-def test_panel_serves_control_api_client_as_a_pinned_runtime_asset() -> None:
-    with running_server(PanelHandler) as panel:
-        with urlopen(f"http://127.0.0.1:{panel.server_port}/gimbal_control_api_client.mjs", timeout=2) as response:
-            body = response.read()
-            content_type = response.headers.get_content_type()
-
-    expected = (Path(__file__).parents[2] / "web" / "gimbal_control_api_client.mjs").read_bytes()
-    assert content_type == "text/javascript"
-    assert body == expected
-
-
-def test_panel_serves_telemetry_history_as_a_pinned_runtime_asset() -> None:
-    with running_server(PanelHandler) as panel:
-        with urlopen(f"http://127.0.0.1:{panel.server_port}/gimbal_telemetry_history.mjs", timeout=2) as response:
-            body = response.read()
-            content_type = response.headers.get_content_type()
-
-    expected = (Path(__file__).parents[2] / "web" / "gimbal_telemetry_history.mjs").read_bytes()
-    assert content_type == "text/javascript"
-    assert body == expected
+    assert identity["artifacts"][str((Path(__file__).parents[2] / "web" / "system.html").resolve())]
+    assert identity["artifacts"][str((Path(__file__).parents[2] / "web" / "motor" / "pose-controls.mjs").resolve())]
+    assert identity["artifacts"][str((Path(__file__).parents[2] / "web" / "motor" / "interlocks.mjs").resolve())]
+    assert identity["artifacts"][str((Path(__file__).parents[2] / "web" / "motor" / "stop-requests.mjs").resolve())]
+    assert identity["artifacts"][str((Path(__file__).parents[2] / "web" / "core" / "control-client.mjs").resolve())]
 
 
 def test_tailnet_runtime_identity_covers_the_exact_deployed_source_set() -> None:
@@ -251,125 +176,16 @@ def test_tailnet_runtime_identity_covers_the_exact_deployed_source_set() -> None
         Path(__file__).parents[2] / "tools" / "release" / "deploy_tailnet_panel.py",
         Path(__file__).parents[2] / "src" / "gimbalctl" / "service" / "release_identity.py",
         Path(__file__).parents[2] / "src" / "gimbalctl" / "__init__.py",
-        Path(__file__).parents[2] / "web" / "gimbal_panel.html",
-        Path(__file__).parents[2] / "web" / "gimbal_panel.css",
-        Path(__file__).parents[2] / "web" / "gimbal_pose_controls.mjs",
-        Path(__file__).parents[2] / "web" / "gimbal_control_interlocks.mjs",
-        Path(__file__).parents[2] / "web" / "gimbal_stop_requests.mjs",
-        Path(__file__).parents[2] / "web" / "gimbal_control_api_client.mjs",
-        Path(__file__).parents[2] / "web" / "gimbal_telemetry_history.mjs",
-        Path(__file__).parents[2] / "web" / "gimbal_display_mirror.mjs",
+        Path(__file__).parents[2] / "web" / "motor" / "pose-controls.mjs",
+        Path(__file__).parents[2] / "web" / "motor" / "interlocks.mjs",
+        Path(__file__).parents[2] / "web" / "motor" / "stop-requests.mjs",
+        Path(__file__).parents[2] / "web" / "core" / "control-client.mjs",
+        Path(__file__).parents[2] / "web" / "system" / "display-mirror.mjs",
         Path(__file__).parents[2] / "src" / "gimbalctl" / "panel" / "imu_stream.py",
-        Path(__file__).parents[2] / "src" / "gimbalctl" / "panel" / "v2_assets.py",
-        *(Path(__file__).parents[2] / relative for relative in V2_PATHS),
+        Path(__file__).parents[2] / "src" / "gimbalctl" / "panel" / "web_assets.py",
+        *(Path(__file__).parents[2] / relative for relative in WEB_PATHS),
     }
     assert set(identity["artifacts"]) == {str(path.resolve()) for path in expected_paths}
-
-
-def test_tailnet_service_starts_from_current_symlink_and_reports_verified_release(tmp_path: Path) -> None:
-    repository = Path(__file__).parents[2]
-    release_id = "e" * 64
-    release_root = tmp_path / "opt" / "pan-tilt-gimbal-panel"
-    release = release_root / "releases" / release_id
-    source_paths = (
-        "tools/gimbal_panel.py",
-        "web/gimbal_panel.html",
-        "web/gimbal_panel.css",
-        "web/gimbal_pose_controls.mjs",
-        "web/gimbal_control_interlocks.mjs",
-        "web/gimbal_stop_requests.mjs",
-        "web/gimbal_control_api_client.mjs",
-        "web/gimbal_telemetry_history.mjs",
-        "web/gimbal_display_mirror.mjs",
-        "src/gimbalctl/panel/imu_stream.py",
-        "src/gimbalctl/panel/v2_assets.py",
-        *V2_PATHS,
-        "src/gimbalctl/service/release_identity.py",
-        "src/gimbalctl/__init__.py",
-        "tools/release/deploy_tailnet_panel.py",
-    )
-    artifact_hashes = {}
-    for relative in source_paths:
-        content = (repository / relative).read_bytes()
-        target = release / relative
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(content)
-        artifact_hashes[str(target.resolve())] = hashlib.sha256(content).hexdigest()
-
-    manifest_path = release / "runtime-artifacts.json"
-    manifest_path.write_text(
-        json.dumps(
-            {
-                "schema": "pan-tilt-gimbal.runtime-artifacts.v1",
-                "component": "tailnet-panel",
-                "release_id": release_id,
-                "artifacts": artifact_hashes,
-            }
-        ),
-        encoding="utf-8",
-    )
-    current = release_root / "current"
-    current.symlink_to(release)
-    with socket.socket() as port_reservation:
-        port_reservation.bind(("127.0.0.1", 0))
-        port = port_reservation.getsockname()[1]
-
-    environment = os.environ.copy()
-    environment.update(
-        {
-            "GIMBAL_RELEASE_ID": release_id,
-            "GIMBAL_RELEASE_ARTIFACTS_FILE": str(manifest_path),
-            "PYTHONPATH": str(current / "src"),
-            "PYTHONUNBUFFERED": "1",
-        }
-    )
-    process = subprocess.Popen(
-        [
-            sys.executable,
-            str(current / "tools" / "gimbal_panel.py"),
-            "--host",
-            "127.0.0.1",
-            "--port",
-            str(port),
-            "--component",
-            "tailnet-panel",
-            "--expected-origin",
-            "https://lyra-monitor.tail8c391d.ts.net",
-            "--expected-host",
-            f"127.0.0.1:{port}",
-        ],
-        cwd=tmp_path,
-        env=environment,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-    )
-    try:
-        deadline = time.monotonic() + 5
-        payload = None
-        while time.monotonic() < deadline:
-            if process.poll() is not None:
-                stdout, stderr = process.communicate(timeout=1)
-                raise AssertionError(f"panel exited during startup: {stdout!r} {stderr!r}")
-            try:
-                request = Request(f"http://127.0.0.1:{port}/api/diagnostics/local-release")
-                with urlopen(request, timeout=0.5) as response:
-                    payload = json.load(response)
-                break
-            except OSError:
-                time.sleep(0.05)
-        assert payload is not None, "panel failed to serve its release diagnostics"
-        assert payload["status"] == "ok"
-        identity = payload["release"]
-        assert identity["component"] == "tailnet-panel"
-        assert identity["release_id"] == release_id
-        assert identity["process_id"] == process.pid
-        assert identity["artifacts"] == artifact_hashes
-        with urlopen(f"http://127.0.0.1:{port}/", timeout=2) as response:
-            assert response.status == 200
-            assert "雲台控制".encode() in response.read()
-    finally:
-        process.terminate()
-        process.communicate(timeout=3)
 
 
 

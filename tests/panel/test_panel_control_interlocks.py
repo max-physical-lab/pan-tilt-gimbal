@@ -20,7 +20,7 @@ def test_stale_status_locks_torque_and_power_on_but_preserves_manual_cut() -> No
         controlStatusAgeSecondsAtResponse,
         isControlStatusFresh,
         motorPowerControlState,
-      } from './web/gimbal_control_interlocks.mjs';
+      } from './web/motor/interlocks.mjs';
 
       assert.equal(isControlStatusFresh(2.5), true);
       assert.equal(isControlStatusFresh(2.5001), false);
@@ -152,26 +152,11 @@ def test_stale_status_locks_torque_and_power_on_but_preserves_manual_cut() -> No
     assert result.returncode == 0, result.stderr
 
 
-def test_panel_render_uses_conservative_status_age_for_controls_and_label() -> None:
-    panel = Path(__file__).parents[2] / "web" / "gimbal_panel.html"
-    source = panel.read_text(encoding="utf-8")
-    render_start = source.index("function render(data) {")
-    render_end = source.index("const controlStatusRefresh =", render_start)
-    render = source[render_start:render_end]
-
-    assert "formatFreshness(currentStatusAgeSeconds)" in render
-    assert "`過期 · ${formatFreshness(currentStatusAgeSeconds)}`" in render
-    assert "data.gimbal.status_age_seconds," not in render, (
-        "axis control interlocks must receive the RTT-adjusted age, not raw server age"
-    )
-    assert "currentStatusAgeSeconds,\n        data.gimbal.motion_control" in render
-
-
 @pytest.mark.skipif(shutil.which("node") is None, reason="Node.js is needed to run the panel control-policy contract")
 def test_post_stop_confirmation_waits_out_the_refreshing_placeholder() -> None:
     source = r"""
       import assert from 'node:assert/strict';
-      import {confirmFreshReadback} from './web/gimbal_control_interlocks.mjs';
+      import {confirmFreshReadback} from './web/motor/interlocks.mjs';
 
       // The first reads land on the server's "status refresh in progress" placeholder.
       let reads = 0;

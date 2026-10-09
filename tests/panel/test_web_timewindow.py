@@ -6,12 +6,12 @@ from pathlib import Path
 
 import pytest
 
-V2 = Path(__file__).parents[2] / "web" / "v2"
+WEB = Path(__file__).parents[2] / "web"
 
 SCRIPT = f"""
 import assert from 'node:assert/strict';
-const tw = await import('file://{V2}/ui/controls.mjs');
-const live = await import('file://{V2}/cooling/live.mjs');
+const tw = await import('file://{WEB}/ui/controls.mjs');
+const live = await import('file://{WEB}/cooling/live.mjs');
 
 // log slider: ends map to the bounds and the mapping round-trips within one step
 assert.equal(tw.positionToSeconds(0), tw.WINDOW_MIN_S);

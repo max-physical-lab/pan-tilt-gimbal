@@ -1572,8 +1572,9 @@ def test_control_runtime_api_facade_and_local_panel_paths_have_explicit_owners()
     assert release.component_for_path("tools/gimbal_control_api_facade.py") == "gimbal-api"
     assert release.component_for_path("deploy/units/pan-tilt-gimbal-api.service.d/90-control-facade.conf") == "gimbal-api"
     assert release.component_for_path("deploy/config/com.chenliangyu.pan-tilt-gimbal-panel.plist") == "local-panel"
-    assert release.component_for_path("web/gimbal_panel.html") == "tailnet-panel"
-    assert release.component_for_path("web/gimbal_stop_requests.mjs") == "tailnet-panel"
+    assert release.component_for_path("web/system.html") == "tailnet-panel"
+    assert release.component_for_path("web/motor/stop-requests.mjs") == "tailnet-panel"
+    assert release.component_for_path("web/gimbal_panel.html") == "tailnet-panel"  # retired path stays classified
     assert release.component_for_path("tools/reports/motion_speed_ladder_fetch.py") == "operator-tools"
     assert release.component_for_path("tools/reports/position_experiment_report.py") == "operator-tools"
     assert release.component_for_path("tools/reports/encoder_log_report.py") == "operator-tools"
@@ -1724,6 +1725,7 @@ def test_phase1_study_sources_are_exact_no_service_evidence_paths() -> None:
         "src/gimbalctl/phase1/rate/qualification.py",
         "src/gimbalctl/phase1/rate/workflow.py",
         "src/gimbalctl/phase1/search_policy.py",
+        "src/gimbalctl/phase1/validation.py",
         "src/gimbalctl/phase1/session_ports.py",
         "src/gimbalctl/phase1/session_recorder.py",
         "src/gimbalctl/phase1/tref_search.py",

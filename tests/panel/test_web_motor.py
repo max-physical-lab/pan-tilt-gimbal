@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 WEB = Path(__file__).parents[2] / "web"
-V2 = WEB / "v2" / "motor"
+MOTOR = WEB / "motor"
 
 LOADER = f"""
 import {{register}} from 'node:module';
@@ -21,7 +21,7 @@ register('data:text/javascript,' + encodeURIComponent(`
 # Node assertions over the motor page's pure and safety-critical modules (no DOM needed).
 SCRIPT = f"""
 import assert from 'node:assert/strict';
-const load = name => import('file://{V2}/' + name);
+const load = name => import('file://{MOTOR}/' + name);
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 // slider <-> rate is a bijection within one slider step, for both gear ratios
@@ -125,7 +125,7 @@ stops.emergencyStopAll();
 assert.equal(keepAlives, 1);
 
 // system verdict: each failure is named in operator words; a quiet system is "ok"
-const {{assessSystem}} = await import('file://{WEB}/v2/system/verdict.mjs');
+const {{assessSystem}} = await import('file://{WEB}/system/verdict.mjs');
 const good = {{
   status: {{gimbal: {{status_age_seconds: 0.4, motor_power: {{enabled: true}}, can_transport: {{state: 'ready'}}, imu: {{fresh: true}}, camera: {{enabled: false}},
     system_health: {{age_seconds: 1, temperature_c: 50, load_1m: 0.5, tailscale_backend: 'Running'}}}}}},

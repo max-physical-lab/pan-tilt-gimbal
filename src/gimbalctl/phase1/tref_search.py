@@ -42,6 +42,7 @@ from gimbalctl.phase1.search_policy import (
     descending_t_ref_candidates,
 )
 from gimbalctl.phase1.path import CapturedEncoderReference
+from gimbalctl.phase1.validation import reason_or
 
 
 class Phase1TRefSearchWorkflow:
@@ -270,10 +271,10 @@ class Phase1TRefSearchWorkflow:
             reason = f"motion candidate port raised: {type(error).__name__}: {error}"
             return _attempt(request, None, None, TrialVerdict.FAILED, reason), None, (StudyOutcome.FAILED, reason)
         if isinstance(result, MotionCandidateCancelled):
-            reason = _reason(result.reason, "motion candidate cancelled")
+            reason = reason_or(result.reason, "motion candidate cancelled")
             return attempt(request, None, None, TrialVerdict.CANCELLED, reason), None, (StudyOutcome.CANCELLED, reason)
         if isinstance(result, MotionCandidateFailed):
-            reason = _reason(result.reason, "motion candidate failed")
+            reason = reason_or(result.reason, "motion candidate failed")
             return attempt(request, None, None, TrialVerdict.FAILED, reason), None, (StudyOutcome.FAILED, reason)
         if not isinstance(result, MotionCandidateCompleted) or not isinstance(
             result.motion_evidence, MotionAcceptanceEvidence
@@ -490,6 +491,3 @@ def _baseline_attempt(trial: RateTrialAssessment, t_ref: float) -> CandidateAtte
         captured_reference=trial.captured_reference,
     )
 
-
-def _reason(reason: str, fallback: str) -> str:
-    return reason.strip() if isinstance(reason, str) and reason.strip() else fallback

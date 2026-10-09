@@ -33,29 +33,14 @@ ROOT = Path(__file__).absolute().parents[1]
 SOURCE_ROOT = ROOT / "src"
 sys.path.insert(0, str(SOURCE_ROOT))
 from gimbalctl.panel.imu_stream import resolve_imu_stream_url  # noqa: E402
-from gimbalctl.panel.v2_assets import load_v2_assets  # noqa: E402
+from gimbalctl.panel.web_assets import load_web_assets  # noqa: E402
 from gimbalctl.service.release_identity import runtime_release_identity  # noqa: E402
 
-HTML_PATH = ROOT / "web" / "gimbal_panel.html"
-HTML = HTML_PATH.read_bytes()
-STYLESHEET_PATH = ROOT / "web" / "gimbal_panel.css"
-STYLESHEET = STYLESHEET_PATH.read_bytes()
-POSE_CONTROLS_PATH = ROOT / "web" / "gimbal_pose_controls.mjs"
-POSE_CONTROLS = POSE_CONTROLS_PATH.read_bytes()
-CONTROL_INTERLOCKS_PATH = ROOT / "web" / "gimbal_control_interlocks.mjs"
-CONTROL_INTERLOCKS = CONTROL_INTERLOCKS_PATH.read_bytes()
-STOP_REQUESTS_PATH = ROOT / "web" / "gimbal_stop_requests.mjs"
-STOP_REQUESTS = STOP_REQUESTS_PATH.read_bytes()
-API_CLIENT_PATH = ROOT / "web" / "gimbal_control_api_client.mjs"
-API_CLIENT = API_CLIENT_PATH.read_bytes()
-TELEMETRY_HISTORY_PATH = ROOT / "web" / "gimbal_telemetry_history.mjs"
-TELEMETRY_HISTORY = TELEMETRY_HISTORY_PATH.read_bytes()
-DISPLAY_MIRROR_PATH = ROOT / "web" / "gimbal_display_mirror.mjs"
-DISPLAY_MIRROR = DISPLAY_MIRROR_PATH.read_bytes()
-V2_ASSETS = load_v2_assets()
+WEB_ASSETS = load_web_assets()
+HOME_PAGE = "/system.html"
 RELEASE_IDENTITY_PATH = SOURCE_ROOT / "gimbalctl" / "service" / "release_identity.py"
 IMU_STREAM_PATH = SOURCE_ROOT / "gimbalctl" / "panel" / "imu_stream.py"
-PANEL_V2_PATH = SOURCE_ROOT / "gimbalctl" / "panel" / "v2_assets.py"
+WEB_ASSETS_PATH = SOURCE_ROOT / "gimbalctl" / "panel" / "web_assets.py"
 PACKAGE_INIT_PATH = SOURCE_ROOT / "gimbalctl" / "__init__.py"
 DISPLAY_STATUS_PATH = Path("/run/pan-tilt-gimbal-tft-display/status.json")
 DISPLAY_FRAME_PATH = Path("/run/pan-tilt-gimbal-tft-display/frame.png")
@@ -251,24 +236,14 @@ def _invalidate_camera_status_cache() -> None:
 
 
 def _runtime_identity(component: str) -> dict[str, object]:
-    artifacts = [RELEASE_IDENTITY_PATH, PACKAGE_INIT_PATH, IMU_STREAM_PATH, PANEL_V2_PATH]
+    artifacts = [RELEASE_IDENTITY_PATH, PACKAGE_INIT_PATH, IMU_STREAM_PATH, WEB_ASSETS_PATH]
     if component == "tailnet-panel":
         artifacts.append(TAILNET_DEPLOYMENT_HELPER_PATH)
     return runtime_release_identity(
         Path(__file__),
         component=component,
         artifact_paths=artifacts,
-        loaded_artifacts={
-            HTML_PATH: HTML,
-            STYLESHEET_PATH: STYLESHEET,
-            POSE_CONTROLS_PATH: POSE_CONTROLS,
-            CONTROL_INTERLOCKS_PATH: CONTROL_INTERLOCKS,
-            STOP_REQUESTS_PATH: STOP_REQUESTS,
-            API_CLIENT_PATH: API_CLIENT,
-            TELEMETRY_HISTORY_PATH: TELEMETRY_HISTORY,
-            DISPLAY_MIRROR_PATH: DISPLAY_MIRROR,
-            **{asset.path: asset.body for asset in V2_ASSETS.values()},
-        },
+        loaded_artifacts={asset.path: asset.body for asset in WEB_ASSETS.values()},
     )
 
 
@@ -576,32 +551,14 @@ class Handler(BaseHTTPRequestHandler):
         if not self._request_allowed(mutation=False):
             return
         path = urlsplit(self.path).path
-        if path == "/" or path == "/index.html":
-            self._bytes(HTTPStatus.OK, "text/html; charset=utf-8", HTML, revalidate=True)
+        if path in ("/", "/index.html"):
+            path = HOME_PAGE
+        if path in WEB_ASSETS:
+            asset = WEB_ASSETS[path]
+            self._bytes(HTTPStatus.OK, asset.content_type, asset.body, revalidate=True)
             return
-        if path == "/gimbal_panel.css":
-            self._bytes(HTTPStatus.OK, "text/css; charset=utf-8", STYLESHEET, revalidate=True)
-            return
-        if path == "/gimbal_pose_controls.mjs":
-            self._bytes(HTTPStatus.OK, "text/javascript; charset=utf-8", POSE_CONTROLS, revalidate=True)
-            return
-        if path == "/gimbal_control_interlocks.mjs":
-            self._bytes(HTTPStatus.OK, "text/javascript; charset=utf-8", CONTROL_INTERLOCKS, revalidate=True)
-            return
-        if path == "/gimbal_stop_requests.mjs":
-            self._bytes(HTTPStatus.OK, "text/javascript; charset=utf-8", STOP_REQUESTS, revalidate=True)
-            return
-        if path == "/gimbal_control_api_client.mjs":
-            self._bytes(HTTPStatus.OK, "text/javascript; charset=utf-8", API_CLIENT, revalidate=True)
-            return
-        if path == "/gimbal_telemetry_history.mjs":
-            self._bytes(HTTPStatus.OK, "text/javascript; charset=utf-8", TELEMETRY_HISTORY, revalidate=True)
-            return
-        if path == "/gimbal_display_mirror.mjs":
-            self._bytes(HTTPStatus.OK, "text/javascript; charset=utf-8", DISPLAY_MIRROR, revalidate=True)
-            return
-        if path in V2_ASSETS:
-            self._bytes(HTTPStatus.OK, V2_ASSETS[path].content_type, V2_ASSETS[path].body, revalidate=True)
+        if path.startswith("/v2/") and path.removeprefix("/v2") in WEB_ASSETS:
+            self._bytes(HTTPStatus.PERMANENT_REDIRECT, "text/plain; charset=utf-8", b"", location=path.removeprefix("/v2"))
             return
         if path == "/api/display/frame":
             self._display_frame()

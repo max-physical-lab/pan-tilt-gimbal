@@ -7,7 +7,7 @@ import subprocess
 import pytest
 
 
-CLIENT = Path(__file__).parents[2] / "web" / "gimbal_control_api_client.mjs"
+CLIENT = Path(__file__).parents[2] / "web" / "core" / "control-client.mjs"
 
 
 @pytest.mark.skipif(shutil.which("node") is None, reason="Node.js is required for browser module contract tests")

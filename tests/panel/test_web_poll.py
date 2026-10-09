@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-V2 = Path(__file__).parents[2] / "web" / "v2"
+WEB = Path(__file__).parents[2] / "web"
 
 SCRIPT = f"""
 import assert from 'node:assert/strict';
@@ -17,8 +17,8 @@ globalThis.document = {{
   addEventListener: (type, fn) => listeners.push([type, fn]),
   removeEventListener: (type, fn) => {{ const i = listeners.findIndex(l => l[0] === type && l[1] === fn); if (i >= 0) listeners.splice(i, 1); }},
 }};
-const {{createPoller}} = await import('file://{V2}/core/poll.mjs');
-const {{createApi}} = await import('file://{V2}/core/api.mjs');
+const {{createPoller}} = await import('file://{WEB}/core/poll.mjs');
+const {{createApi}} = await import('file://{WEB}/core/api.mjs');
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 let calls = 0;

@@ -29,6 +29,7 @@ from gimbalctl.phase1.evidence.window import (
     TraceProvenance,
 )
 from gimbalctl.phase1.motion_acceptance import MotionAxis
+from gimbalctl.phase1.validation import nonnegative_int_or_none
 
 def replay_phase1_evidence_window(
     window_id: str,
@@ -51,7 +52,7 @@ def replay_phase1_evidence_window(
         if (
             isinstance(archived_record, tuple)
             and len(archived_record) == 2
-            and _nonnegative_int(archived_record[0]) is not None
+            and nonnegative_int_or_none(archived_record[0]) is not None
         ):
             record = archived_record[1]
         if not isinstance(record, Mapping):
@@ -106,8 +107,8 @@ def replay_phase1_evidence_window(
     rows_by_family: dict[str, tuple[Mapping[str, Any], ...]] = {}
     dropped_by_family: dict[str, int] = {}
     for family in ROW_FAMILIES:
-        expected_rows = _nonnegative_int(row_counts.get(family))
-        expected_chunks = _nonnegative_int(chunk_counts.get(family))
+        expected_rows = nonnegative_int_or_none(row_counts.get(family))
+        expected_chunks = nonnegative_int_or_none(chunk_counts.get(family))
         if expected_rows is None or expected_chunks is None:
             raise ValueError(f"evidence window manifest has invalid {family} counts")
         family_chunks = [
@@ -145,8 +146,8 @@ def replay_phase1_evidence_window(
         family = chunk.get("family")
         if family not in ROW_FAMILIES:
             continue
-        expected_chunks = _nonnegative_int(chunk_counts.get(family))
-        expected_rows = _nonnegative_int(row_counts.get(family))
+        expected_chunks = nonnegative_int_or_none(chunk_counts.get(family))
+        expected_rows = nonnegative_int_or_none(row_counts.get(family))
         assert expected_chunks is not None and expected_rows is not None
         _validated_chunk(chunk, family, expected_chunks, expected_rows, rows_per_chunk)
 
@@ -304,9 +305,9 @@ def _validated_chunk(
     if (
         chunk.get("schema") != WINDOW_SCHEMA
         or chunk.get("family") != family
-        or _nonnegative_int(chunk.get("chunk_index")) is None
-        or _nonnegative_int(chunk.get("chunk_count")) != expected_chunk_count
-        or _nonnegative_int(chunk.get("first_row_index")) is None
+        or nonnegative_int_or_none(chunk.get("chunk_index")) is None
+        or nonnegative_int_or_none(chunk.get("chunk_count")) != expected_chunk_count
+        or nonnegative_int_or_none(chunk.get("first_row_index")) is None
         or not isinstance(chunk.get("rows"), list)
         or any(not isinstance(row, Mapping) for row in chunk["rows"])
     ):
@@ -352,12 +353,6 @@ def _restore_window(
     return window
 
 
-def _nonnegative_int(value: object) -> int | None:
-    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
-        return None
-    return value
-
-
 def _finite_number(value: object) -> bool:
     return (
         not isinstance(value, bool)
@@ -379,7 +374,7 @@ def _optional_bool(value: object) -> bool:
 
 
 def _optional_nonnegative_int(value: object) -> bool:
-    return value is None or _nonnegative_int(value) is not None
+    return value is None or nonnegative_int_or_none(value) is not None
 
 
 def _string_list(value: object) -> bool:

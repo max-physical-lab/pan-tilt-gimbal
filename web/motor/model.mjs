@@ -1,6 +1,6 @@
 import {createControlApi} from '../core/control-api.mjs';
 import {createStore} from '../core/store.mjs';
-import {createControlStatusRefreshCoordinator} from '/gimbal_pose_controls.mjs';
+import {createControlStatusRefreshCoordinator} from './pose-controls.mjs';
 import {buildSnapshot, withAge} from './snapshot.mjs';
 import {onBecameVisible, pageVisible} from '../core/poll.mjs';
 
@@ -10,7 +10,7 @@ const STATUS_TIMEOUT_MS = 2500;
 
 /**
  * The page's single source of truth: a polled snapshot, a serialised action runner and a notice.
- * `run` keeps the v1 contract: one mutation at a time, a fresh status read after every one, and
+ * `run` guarantees: one mutation at a time, a fresh status read after every one, and
  * no confirmation shown until that read has landed.
  */
 export function createMotorModel() {

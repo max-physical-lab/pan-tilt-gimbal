@@ -1,4 +1,4 @@
-/** Slider position <-> platform angular rate. Same curve and limits as the v1 panel. */
+/** Slider position <-> platform angular rate. One curve and one set of limits for every speed control. */
 export const MAX_SPEED_RPM = 1500;
 export const SLIDER_MAX = 1000;
 const CURVE = 4;

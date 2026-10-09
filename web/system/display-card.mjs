@@ -1,8 +1,8 @@
-import {mountDisplayMirror} from '/gimbal_display_mirror.mjs';
+import {mountDisplayMirror} from './display-mirror.mjs';
 import {h} from '../ui/dom.mjs';
 
 /**
- * Pi TFT preview. The reviewed v1 mirror module drives the frame loop (ETag, backoff, staleness) and
+ * Pi TFT preview. The reviewed mirror module drives the frame loop (ETag, backoff, staleness) and
  * expects fixed element ids, so the card provides exactly those and reports its state to the model.
  */
 export function mountDisplayCard(root, {model}) {

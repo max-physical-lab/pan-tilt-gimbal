@@ -40,6 +40,7 @@ from gimbalctl.phase1.search_policy import (
     t_ref_start_seconds,
 )
 from gimbalctl.phase1.path import CapturedEncoderReference
+from gimbalctl.phase1.validation import reason_or
 
 
 class Phase1RateQualificationWorkflow:
@@ -80,11 +81,11 @@ class Phase1RateQualificationWorkflow:
                     break
                 if isinstance(result, RateTrialCancelled):
                     terminal_outcome = StudyOutcome.CANCELLED
-                    terminal_reason = _reason(result.reason, "rate trial cancelled")
+                    terminal_reason = reason_or(result.reason, "rate trial cancelled")
                     break
                 if isinstance(result, RateTrialFailed):
                     terminal_outcome = StudyOutcome.FAILED
-                    terminal_reason = _reason(result.reason, "rate trial failed")
+                    terminal_reason = reason_or(result.reason, "rate trial failed")
                     break
                 if not isinstance(result, RateTrialCompleted):
                     terminal_outcome = StudyOutcome.FAILED
@@ -410,10 +411,6 @@ def _trial(
         successful_writes_per_segment,
         captured_reference,
     )
-
-
-def _reason(reason: str, fallback: str) -> str:
-    return reason.strip() if isinstance(reason, str) and reason.strip() else fallback
 
 
 def _exception_reason(prefix: str, error: Exception) -> str:

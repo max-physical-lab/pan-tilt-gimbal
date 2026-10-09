@@ -226,6 +226,7 @@ CONTROL_RUNTIME_ARTIFACT_PATHS = (
     ROOT / "src" / "gimbalctl" / "phase1" / "rate" / "workflow.py",
     ROOT / "src" / "gimbalctl" / "phase1" / "path.py",
     ROOT / "src" / "gimbalctl" / "phase1" / "search_policy.py",
+    ROOT / "src" / "gimbalctl" / "phase1" / "validation.py",
     ROOT / "src" / "gimbalctl" / "phase1" / "session_ports.py",
     ROOT / "src" / "gimbalctl" / "phase1" / "session_recorder.py",
     ROOT / "src" / "gimbalctl" / "phase1" / "candidate" / "session.py",
