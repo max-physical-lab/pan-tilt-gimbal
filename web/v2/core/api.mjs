@@ -13,7 +13,8 @@ export function createApi(base = '', {timeoutMs = 4000} = {}) {
     try {
       const response = await fetch(base + path, {
         method,
-        cache: 'no-store',
+        // GETs revalidate (ETag -> 304 when unchanged); a mutation is never cached.
+        cache: method === 'GET' ? 'no-cache' : 'no-store',
         signal: abort.signal,
         headers: body === undefined ? undefined : {'Content-Type': 'application/json'},
         body: body === undefined ? undefined : JSON.stringify(body),

@@ -3,8 +3,8 @@ import {createStore} from '../core/store.mjs';
 import {AXIS_IDS, AXIS_NAMES} from './snapshot.mjs';
 import {poseGates} from './pose-gates.mjs';
 
-// Reference capture bounds the Pan axis to ±60° around the captured pose; Tilt is unbounded.
-const REFERENCE_BOUNDS = {1: {minimum_angle_deg: -60, maximum_angle_deg: 60}, 2: {minimum_angle_deg: null, maximum_angle_deg: null}};
+// Both axes share one model: no angle bound around the captured pose (Pan has a slip ring).
+const REFERENCE_BOUNDS = {1: {minimum_angle_deg: null, maximum_angle_deg: null}, 2: {minimum_angle_deg: null, maximum_angle_deg: null}};
 const post = (model, path, body) => model.call(path, {method: 'POST', body: JSON.stringify(body)});
 
 /**

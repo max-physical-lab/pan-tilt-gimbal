@@ -2,6 +2,7 @@ import {createControlApi} from '../core/control-api.mjs';
 import {createStore} from '../core/store.mjs';
 import {createControlStatusRefreshCoordinator} from '/gimbal_pose_controls.mjs';
 import {buildSnapshot, withAge} from './snapshot.mjs';
+import {onBecameVisible, pageVisible} from '../core/poll.mjs';
 
 const POLL_MS = 700;
 const AGE_TICK_MS = 250;
@@ -23,6 +24,7 @@ export function createMotorModel() {
   let cycleSettled = Promise.resolve();
   let timer;
   let ageTimer;
+  let unsubscribeVisible = () => {};
 
   const show = (text, tone = 'info') => notice.set({text, tone, at: Date.now()});
 
@@ -92,12 +94,14 @@ export function createMotorModel() {
     revision: () => revision,
     start() {
       const poll = async () => {
-        await coordinator.refresh().catch(() => {});
+        clearTimeout(timer);
+        if (pageVisible()) await coordinator.refresh().catch(() => {});
         timer = setTimeout(poll, POLL_MS);
       };
+      unsubscribeVisible = onBecameVisible(poll);
       poll();
       ageTimer = setInterval(() => snapshot.set(withAge(base)), AGE_TICK_MS);
     },
-    stop() { clearTimeout(timer); clearInterval(ageTimer); },
+    stop() { clearTimeout(timer); clearInterval(ageTimer); unsubscribeVisible(); },
   };
 }

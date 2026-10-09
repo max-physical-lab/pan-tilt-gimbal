@@ -215,15 +215,15 @@ def build_motion_axis_profiles(
                     "GIMBAL_PAN_MAX_JERK_DPS3",
                     DEFAULT_MAX_JERK_DPS3,
                 ),
+                # Same model as Tilt: no angle bound (a slip ring makes Pan
+                # continuous); only the signed 24-bit F5 coordinate range limits it.
                 minimum_angle_deg=_optional_angle_from_environment(
                     environment,
                     "GIMBAL_PAN_MINIMUM_ANGLE_DEG",
-                    -90.0,
                 ),
                 maximum_angle_deg=_optional_angle_from_environment(
                     environment,
                     "GIMBAL_PAN_MAXIMUM_ANGLE_DEG",
-                    90.0,
                 ),
             ),
         ),

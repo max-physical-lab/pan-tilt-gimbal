@@ -62,7 +62,7 @@
         <div id="pose-controls" class="pose-controls" hidden>
           <p class="hint">先擷取兩軸目前 Encoder 位置作為軟體參考點。目標角度是相對參考點的軸座標，不代表絕對方位角、仰角或實際視線角距。T_ref 是名義尺度：單位球路徑角距 π 對應的時間；換算時間不保證馬達實際跟上。控制服務明確支援此請求格式後，才會開放送出。</p>
           <div class="pose-fields">
-            <label>Pan 相對目標（°）<input id="pose-pan-target" type="number" min="-60" max="60" step="0.1" value="0" disabled></label>
+            <label>Pan 相對目標（°）<input id="pose-pan-target" type="number" step="0.1" value="0" disabled></label>
             <label>Tilt 相對目標（°）<input id="pose-tilt-target" type="number" step="0.1" value="0" disabled></label>
             <label>T_ref（秒）<input id="pose-t-ref" type="number" min="0.05" max="3600" step="0.05" value="3" disabled></label>
             <label>位置更新率<select id="pose-update-rate" disabled><option value="100">100 Hz</option><option value="200">200 Hz（待實測）</option><option value="500">500 Hz（待實測）</option></select></label>
@@ -2744,14 +2744,20 @@
         field.className = 'status-off';
       }
     }
-    setInterval(refreshLinkState, 3000);
+    // Polling pauses while the tab is hidden and catches up the moment it returns;
+    // the speed-lease heartbeats are separate timers and keep running.
+    const whenVisible = fn => () => { if (!document.hidden) fn(); };
+    setInterval(whenVisible(refreshLinkState), 3000);
     refreshLinkState();
     setInterval(refreshControlStatusAge, 100);
     setInterval(updateImuStreamReadout, 250);
     // The cached control status is up to ~0.9 s old when it is fetched, and the
     // panel treats anything older than 2.5 s as stale, so poll well inside that.
-    setInterval(refresh, STATUS_POLL_INTERVAL_MS);
-    setInterval(refreshMotionTrace, 1000);
+    setInterval(whenVisible(refresh), STATUS_POLL_INTERVAL_MS);
+    setInterval(whenVisible(refreshMotionTrace), 1000);
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden) { void refresh(); void refreshLinkState(); void refreshMotionTrace(); }
+    });
   </script>
 </body>
 </html>

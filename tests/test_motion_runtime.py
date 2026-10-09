@@ -771,15 +771,10 @@ def test_tilt_without_requested_limits_uses_full_signed_f5_range() -> None:
 
 def test_capture_rejects_ranges_outside_envelope_or_f5_coordinate() -> None:
     runtime = PlannedMotionRuntime()
-    with pytest.raises(ValueError, match="configured axis envelope"):
-        runtime.capture_reference(
-            1,
-            coordinate_counts=0,
-            speed_rpm=0,
-            minimum_angle_deg=-91,
-            maximum_angle_deg=45,
-            now=1.0,
-        )
+    # Pan has no angle envelope any more (same model as Tilt): a full-turn range is accepted.
+    runtime.capture_reference(
+        1, coordinate_counts=0, speed_rpm=0, minimum_angle_deg=-720, maximum_angle_deg=720, now=1.0
+    )
 
     with pytest.raises(ValueError, match="signed 24-bit F5"):
         runtime.capture_reference(
@@ -2385,3 +2380,17 @@ def test_coordinated_path_streams_velocity_feedforward_f5_frames() -> None:
     assert abs(peak.target_coordinate_counts - current_counts) == pytest.approx(abs(lead_counts), rel=0.05)
     final = frames[-1]
     assert final.target_coordinate_counts == round(10_000 + 40.0 * 6.0 / 360.0 * 16384)
+
+
+def test_pan_targets_wrap_freely_past_a_full_turn_like_tilt() -> None:
+    runtime = PlannedMotionRuntime()
+    for node_id in (1, 2):
+        runtime.capture_reference(
+            node_id, coordinate_counts=0, speed_rpm=0, minimum_angle_deg=None, maximum_angle_deg=None, now=0.0
+        )
+    # 450 degrees on Pan is one and a quarter turns of continuous rotation.
+    result = runtime.set_target(1, 450.0, now=0.0)
+    assert result["state"] == "moving" and result["mode"] == "planned_position"
+    # The only bound left is the signed 24-bit F5 coordinate range (about 85 platform turns each way).
+    span = runtime.snapshot()["axes"]["1"]["position_range_degrees"]
+    assert span["minimum"] < -30_000 and span["maximum"] > 30_000

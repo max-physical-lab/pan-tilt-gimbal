@@ -25,8 +25,9 @@ def test_default_profiles_are_immutable_and_preserve_axis_configuration() -> Non
     assert profiles[1].limits.max_velocity_dps == 15.0
     assert profiles[1].limits.max_acceleration_dps2 == 20.0
     assert profiles[1].limits.max_jerk_dps3 == 80.0
-    assert profiles[1].limits.minimum_angle_deg == -90.0
-    assert profiles[1].limits.maximum_angle_deg == 90.0
+    # Pan shares Tilt's model: no angle bound, only the F5 coordinate range limits it.
+    assert profiles[1].limits.minimum_angle_deg is None
+    assert profiles[1].limits.maximum_angle_deg is None
     assert profiles[1].f5_speed_command_scale == PAN_F5_SPEED_COMMAND_SCALE == 0.97
     assert profiles[1].position_speed_limit_rpm == 14
 

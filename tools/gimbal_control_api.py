@@ -3507,7 +3507,7 @@ class ApiState:
             payload["experiment"] = self.experiment_runtime.snapshot()
             payload["motion_control"] = self.motion_runtime.snapshot()
             payload["encoder_feedback"] = self._encoder_feedback_payload()
-            payload["runtime_release"] = copy.deepcopy(getattr(self, "runtime_identity", None))
+            payload["runtime_release"] = getattr(self, "runtime_identity", None)
             identity = payload["runtime_release"]
             payload["control_owner_instance_id"] = (
                 identity.get("process_instance_id") if isinstance(identity, dict) else None

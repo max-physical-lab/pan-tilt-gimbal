@@ -389,7 +389,7 @@ export function createPoseControlPanel({
           throw new Error('未能確認兩軸速度命令已停止，未擷取姿態參考。');
         }
         for (const [nodeId, bounds] of [
-          [1, {minimum_angle_deg: -60, maximum_angle_deg: 60}],
+          [1, {minimum_angle_deg: null, maximum_angle_deg: null}],
           [2, {minimum_angle_deg: null, maximum_angle_deg: null}],
         ]) {
           await call('/api/motion/position/reference', {
