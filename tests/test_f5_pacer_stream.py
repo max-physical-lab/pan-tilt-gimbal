@@ -4,7 +4,7 @@ import threading
 
 import pytest
 
-from gimbalctl.f5_pacer import STATUS_ERROR, STATUS_FENCED, STATUS_SENT, F5PacerError, FrameReceipt, StreamFrame
+from gimbalctl.f5_pacer import F5_PACER_PLAN_AHEAD_SECONDS, STATUS_ERROR, STATUS_FENCED, STATUS_SENT, F5PacerError, FrameReceipt, StreamFrame
 from gimbalctl.f5_pacer_stream import PacedF5Stream, encode_setpoint
 from gimbalctl.gimbal_can import absolute_motion_command, parse_slcan
 from gimbalctl.motion_runtime import PlannedMotionRuntime
@@ -90,7 +90,7 @@ def test_plan_fills_the_horizon_on_an_exact_grid_stepping_at_each_deadline() -> 
     deadlines = sorted({frame.deadline_ns for frame in pacer.scheduled})
     assert deadlines[0] == clock.now_ns + MS
     assert all(b - a == PERIOD_NS for a, b in zip(deadlines, deadlines[1:]))
-    assert deadlines[-1] <= clock.now_ns + 20 * MS < deadlines[-1] + PERIOD_NS
+    assert deadlines[-1] <= clock.now_ns + round(F5_PACER_PLAN_AHEAD_SECONDS * 1e9) < deadlines[-1] + PERIOD_NS
     assert [now for _dt, now in stepped] == [deadline / 1e9 for deadline in deadlines]
     assert all(dt == pytest.approx(PERIOD) for dt, _now in stepped)
     # Both axes per slot, payloads are the exact F5 frames of the planned setpoints.
@@ -125,7 +125,7 @@ def test_stall_past_the_horizon_counts_missed_slots_and_resumes_on_the_grid() ->
     runtime, stream, pacer, clock = make_stream()
     stream.plan(period_seconds=PERIOD)
     last = max(frame.deadline_ns for frame in pacer.scheduled)
-    clock.now_ns += 40 * MS
+    clock.now_ns += 150 * MS
     pacer.scheduled.clear()
     stream.plan(period_seconds=PERIOD)
     first_new = min(frame.deadline_ns for frame in pacer.scheduled)

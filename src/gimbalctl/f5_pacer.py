@@ -55,12 +55,13 @@ from pathlib import Path
 # and timer interrupts still preempt the pacer. The control-runtime release
 # drop-in grants exactly this value as LimitRTPRIO.
 F5_PACER_SCHED_PRIORITY = 30
-# How far ahead the API plans stream frames. It is the longest API stall the
-# stream absorbs without a missed slot (observed stalls on Lyra: 2-15 ms; a 12 ms horizon left holes) and the extra
-# latency of a stop or retarget relative to inline writes. Keep it below the
-# feedforward lead (30 ms) so the last queued frames always already aim at the
-# path end.
-F5_PACER_PLAN_AHEAD_SECONDS = 0.020
+# How far ahead the API plans stream frames: the longest API stall the stream
+# absorbs without a missed slot, and the extra latency of a planner stop or
+# retarget (an emergency F6 stop is not delayed: it fences the queue). Control
+# passes stretch to 15-38 ms on Lyra when HTTP/status threads hold the GIL
+# (12 and 20 ms horizons both left holes), so 50 ms. Frames planned this far
+# ahead are still the trajectory's past; the feedforward lead is independent.
+F5_PACER_PLAN_AHEAD_SECONDS = 0.050
 # The first frame of a stream is due this long after it is planned.
 F5_PACER_FIRST_FRAME_MARGIN_SECONDS = 0.001
 # The child stops sleeping this long before a deadline and spins to it.
