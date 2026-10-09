@@ -37,7 +37,7 @@ Phase 1 姿態到位研究流程見 [`docs/gimbal-motion-phase1-study.md`](docs/
 | [`AGENTS.md`](AGENTS.md) | 新 agent 的接手順序、操作授權、資料保留與完成標準 |
 | [`docs/README.md`](docs/README.md) | 架構責任圖、子系統文件入口、實機狀態判讀方式 |
 | `src/gimbalctl/` | 領域邏輯，依子套件分層：`can/`、`encoder/`、`motion/`、`phase1/`、`position_stream/`、`sweep/`、`hardware/`、`service/`、`panel/`、`display/`、`telemetry/` |
-| `tools/` | systemd 直接啟動的服務入口（`gimbal_*.py`）與其子套件：`control_runtime/`、`phase1_api/`（API 協作者）、`release/`（發布工具）、`reports/`（離線報表）、`diagnostics/`（硬體診斷） |
+| `tools/` | systemd 直接啟動的服務入口（`gimbal_*.py`）與其子套件：`control_runtime/`、`imu_observer/`、`phase1_api/`（API 協作者）、`release/`（發布工具）、`reports/`（離線報表）、`diagnostics/`（硬體診斷） |
 | `web/` | Lyra tailnet 面板與 Oscar 本機預覽共用的頁面 |
 | `deploy/` | `release-gimbal.sh` 發布入口；`units/`（systemd）、`installers/`、`host-scripts/`、`config/` |
 | `tests/` | 硬體隔離的單元、協定、API 與部署閘門測試；子目錄鏡像 `src/gimbalctl/` 與 `tools/` 的領域 |
