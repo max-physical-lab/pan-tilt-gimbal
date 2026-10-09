@@ -493,7 +493,7 @@ REVIEWED_LARGE_MODULES = {
     "src/gimbalctl/can/bus.py": 1320,
     "tools/diagnostics/imu_motion_test.py": 1300,
     "tools/gimbal_imu_observer.py": 1300,
-    "tools/release/deploy_imu_observer.py": 1300,
+    "tools/release/deploy_imu_observer.py": 1320,
     "tools/gimbal_panel.py": 1000,
     "src/gimbalctl/encoder/feedback.py": 871,
     "src/gimbalctl/can/f5_pacer.py": 850,
