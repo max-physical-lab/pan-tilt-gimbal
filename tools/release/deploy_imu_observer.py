@@ -70,6 +70,11 @@ ARTIFACT_PATHS = (
     "src/gimbalctl/hardware/imu_stream.py",
     "src/gimbalctl/service/release_identity.py",
     "tools/gimbal_imu_observer.py",
+    "tools/imu_observer/__init__.py",
+    "tools/imu_observer/config.py",
+    "tools/imu_observer/i2c_driver.py",
+    "tools/imu_observer/observation_support.py",
+    "tools/imu_observer/capture.py",
     "tools/release/deploy_imu_observer.py",
     "deploy/units/pan-tilt-gimbal-imu-observer-release.conf",
 )

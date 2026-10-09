@@ -31,6 +31,11 @@ def _project_files() -> list[Path]:
     return sorted((*ROOT.joinpath("src/gimbalctl").rglob("*.py"), *ROOT.joinpath("tools").rglob("*.py")))
 
 
+def _api_state_modules() -> list[Path]:
+    """ApiState is assembled from mixins; every state_*.py under control_runtime is part of its implementation."""
+    return sorted(ROOT.joinpath("tools/control_runtime").glob("state_*.py"))
+
+
 def _forbidden_package_imports() -> list[str]:
     violations = []
     for path in ROOT.joinpath("src/gimbalctl").rglob("*.py"):
@@ -255,7 +260,7 @@ def test_can_constructors_use_only_reviewed_module_level_imports_and_sites() -> 
     )
     # The pacer child shares the bus fd, so only the session's start port
     # may spawn one (once per opened bus).
-    api_pacer = ("tools/gimbal_control_api.py", ("ApiState", "_start_f5_pacer"))
+    api_pacer = ("tools/control_runtime/state_f5_stream.py", ("ApiStateF5StreamMixin", "_start_f5_pacer"))
     _assert_construction_sites("F5Pacer", sites["gimbalctl.can.f5_pacer.F5Pacer"], {api_pacer}, {api_pacer: 1})
 
 
@@ -276,7 +281,7 @@ def test_capture_reservation_state_has_one_production_owner() -> None:
     coordinator_path = ROOT / "tools/control_runtime/encoder_capture_coordinator.py"
     legacy_reads = []
     for path in ROOT.joinpath("tools").rglob("*.py"):
-        if path in {api_path, coordinator_path}:
+        if path in {api_path, coordinator_path, *_api_state_modules()}:
             continue
         if "_stationary_encoder_capture_reserved" in path.read_text(encoding="utf-8"):
             legacy_reads.append(path.relative_to(ROOT).as_posix())
@@ -329,6 +334,15 @@ def test_position_admission_is_owned_by_narrow_service_and_api_keeps_composition
         for node in api_tree.body
         if isinstance(node, ast.ClassDef) and node.name == "ApiState"
     )
+    # Check position reference mixin as well
+    position_reference_mixin_path = ROOT / "tools/control_runtime/state_position_reference.py"
+    position_mixin_tree = ast.parse(position_reference_mixin_path.read_text(encoding="utf-8"))
+    position_mixin = next(
+        node
+        for node in position_mixin_tree.body
+        if isinstance(node, ast.ClassDef) and node.name == "ApiStatePositionReferenceMixin"
+    )
+
     delegated_methods = {
         "set_planned_position_target",
         "set_planned_waypoints",
@@ -339,9 +353,13 @@ def test_position_admission_is_owned_by_narrow_service_and_api_keeps_composition
         "stop_planned_position",
         "release_position_reference",
     }
-    methods = {node.name: node for node in api_state.body if isinstance(node, ast.FunctionDef)}
+
+    # Collect methods from both ApiState and the mixin
+    all_methods = {node.name: node for node in api_state.body if isinstance(node, ast.FunctionDef)}
+    all_methods.update({node.name: node for node in position_mixin.body if isinstance(node, ast.FunctionDef)})
+
     for name in delegated_methods:
-        method = methods[name]
+        method = all_methods[name]
         assert len(method.body) == 1 and isinstance(method.body[0], ast.Return)
         call = method.body[0].value
         assert isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute)
@@ -377,7 +395,7 @@ def test_can_enabled_cache_is_accessed_only_through_api_owner() -> None:
     api_path = ROOT / "tools/gimbal_control_api.py"
     violations = []
     for path in ROOT.joinpath("tools").rglob("*.py"):
-        if path == api_path:
+        if path == api_path or path in _api_state_modules():
             continue
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=path.as_posix())
         for node in ast.walk(tree):
@@ -421,6 +439,30 @@ def test_api_state_init_only_references_defined_private_members() -> None:
                 and target.value.id == "self"
             ):
                 defined.add(target.attr)
+
+    # ApiState's methods and attributes also come from its mixin classes.
+    for mixin_path in _api_state_modules():
+        mixin_tree = ast.parse(mixin_path.read_text(encoding="utf-8"))
+        for node in mixin_tree.body:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                defined.add(node.name)
+            elif isinstance(node, ast.ClassDef):
+                # Collect methods from mixin classes
+                for subnode in node.body:
+                    if isinstance(subnode, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                        defined.add(subnode.name)
+                # Also collect attributes assigned to self in the mixin
+                for subnode in ast.walk(node):
+                    if isinstance(subnode, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
+                        targets = subnode.targets if isinstance(subnode, ast.Assign) else [getattr(subnode, "target", None)]
+                        for target in targets:
+                            if (
+                                isinstance(target, ast.Attribute)
+                                and isinstance(target.value, ast.Name)
+                                and target.value.id == "self"
+                            ):
+                                defined.add(target.attr)
+
     init = next(
         node for node in api_state.body if isinstance(node, ast.FunctionDef) and node.name == "__init__"
     )
@@ -479,30 +521,33 @@ def test_collaborators_only_reach_private_api_state_members_that_exist() -> None
 # and split a file when a new owner, reason to change or test boundary appears.
 REVIEW_LINE_THRESHOLD = 500
 REVIEWED_LARGE_MODULES = {
-    "tools/gimbal_control_api.py": 5880,
-    "tools/release/gimbal_release.py": 5210,
+    "tools/release/gimbal_release.py": 5250,
     "tools/release/deploy_fan_api.py": 1780,
-    "tools/release/deploy_control_runtime.py": 1720,
-    "src/gimbalctl/hardware/fan.py": 1690,
+    "tools/release/deploy_control_runtime.py": 1740,
     "tools/release/deploy_camera_stream.py": 1570,
+    "tools/gimbal_control_api.py": 1540,
     "tools/gimbal_tft_display.py": 1510,
     "tools/release/deploy_tft_status.py": 1480,
     "tools/release/deploy_tailnet_panel.py": 1410,
-    "tools/release/deploy_imu_observer.py": 1310,
-    "tools/diagnostics/imu_motion_test.py": 1290,
-    "tools/gimbal_imu_observer.py": 1260,
+    "tools/release/deploy_imu_observer.py": 1320,
     "tools/gimbal_panel.py": 960,
-    "tools/release/runtime_status.py": 860,
+    "tools/release/runtime_status.py": 890,
     "src/gimbalctl/encoder/auto_return_capture.py": 800,
+    "src/gimbalctl/hardware/fan.py": 770,
+    "tools/gimbal_imu_observer.py": 670,
+    "src/gimbalctl/hardware/fan_outputs.py": 660,
     "src/gimbalctl/encoder/stationary_capture.py": 650,
     "src/gimbalctl/phase1/archive/store.py": 620,
+    "tools/control_runtime/state_motion_loop.py": 590,
     "tools/reports/encoder_log_report.py": 590,
     "src/gimbalctl/can/rx_dispatcher.py": 580,
     "src/gimbalctl/motion/send_trace.py": 560,
     "src/gimbalctl/phase1/evidence/window.py": 560,
     "src/gimbalctl/sweep/runtime_cells.py": 550,
+    "tools/control_runtime/state_speed_safety.py": 550,
     "src/gimbalctl/motion/position_controller.py": 540,
     "tools/reports/sweep_report.py": 540,
+    "tools/control_runtime/state_position_reference.py": 530,
     "src/gimbalctl/can/owner_runtime.py": 520,
     "src/gimbalctl/motion/runtime_telemetry.py": 520,
     "src/gimbalctl/motion/operator_path.py": 510,

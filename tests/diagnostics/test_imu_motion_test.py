@@ -9,22 +9,32 @@ import time
 
 import pytest
 
-_MODULE_PATH = Path(__file__).parents[2] / "tools" / "diagnostics" / "imu_motion_test.py"
+_DIAGNOSTICS_PATH = Path(__file__).parents[2] / "tools" / "diagnostics"
+_TOOLS_PATH = Path(__file__).parents[2] / "tools"
+sys.path.insert(0, str(_DIAGNOSTICS_PATH))
+sys.path.insert(0, str(_TOOLS_PATH / "src"))
+
+_MODULE_PATH = _DIAGNOSTICS_PATH / "imu_motion_test.py"
 _SPEC = importlib.util.spec_from_file_location("gimbal_imu_motion_test", _MODULE_PATH)
 assert _SPEC is not None and _SPEC.loader is not None
 _MODULE = importlib.util.module_from_spec(_SPEC)
 sys.modules[_SPEC.name] = _MODULE
 _SPEC.loader.exec_module(_MODULE)
-Sample = _MODULE.Sample
-YawIntegrator = _MODULE.YawIntegrator
-decode_sensor_bytes = _MODULE.decode_sensor_bytes
-estimate_stationary = _MODULE.estimate_stationary
-near_zero_speed = _MODULE.near_zero_speed
-stop_readbacks_confirmed = _MODULE.stop_readbacks_confirmed
-classify_motion_evidence = _MODULE.classify_motion_evidence
-vector_angle_degrees = _MODULE.vector_angle_degrees
-periodic_rate_summary = _MODULE.periodic_rate_summary
-GimbalApi = _MODULE.GimbalApi
+
+# Import directly from the imu_motion package (which is now in tools/diagnostics)
+from imu_motion.definitions import Sample  # noqa: E402
+from imu_motion.motion_analysis import (  # noqa: E402
+    YawIntegrator,
+    estimate_stationary,
+    near_zero_speed,
+    decode_sensor_bytes,
+    classify_motion_evidence,
+    vector_angle_degrees,
+)
+from imu_motion import gimbal_api  # noqa: E402
+from imu_motion.gimbal_api import GimbalApi  # noqa: E402
+from imu_motion.readiness_checks import stop_readbacks_confirmed  # noqa: E402
+from imu_motion.steady_speed_test import periodic_rate_summary  # noqa: E402
 
 
 def test_decode_sensor_bytes_uses_signed_little_endian_words() -> None:
@@ -160,7 +170,7 @@ def test_motion_test_mutations_use_live_owner_epoch_and_server_time(monkeypatch)
             })
         return FakeResponse({"status": "ok", "verification": "verified"})
 
-    monkeypatch.setattr(_MODULE, "urlopen", fake_urlopen)
+    monkeypatch.setattr(gimbal_api, "urlopen", fake_urlopen)
 
     assert api.speed(125)["status"] == "ok"
 

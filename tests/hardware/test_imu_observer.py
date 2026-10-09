@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 import ctypes
-import json
+import hashlib
 import importlib.util
+import json
 import math
 import sys
 import time
@@ -11,12 +12,61 @@ from pathlib import Path
 
 import pytest
 
-_MODULE_PATH = Path(__file__).parents[2] / "tools" / "gimbal_imu_observer.py"
+_TOOLS_PATH = Path(__file__).parents[2] / "tools"
+sys.path.insert(0, str(_TOOLS_PATH))
+
+_MODULE_PATH = _TOOLS_PATH / "gimbal_imu_observer.py"
 _SPEC = importlib.util.spec_from_file_location("gimbal_imu_observer", _MODULE_PATH)
 assert _SPEC is not None and _SPEC.loader is not None
 observer = importlib.util.module_from_spec(_SPEC)
 sys.modules[_SPEC.name] = observer
 _SPEC.loader.exec_module(observer)
+
+# noqa: E402 imports below depend on sys.path setup
+from gimbalctl.hardware.imu import decode_ready_sample  # noqa: E402
+from imu_observer import observation_support  # noqa: E402
+from imu_observer.config import (  # noqa: E402
+    CAPTURE_OWNER_MAX_AGE_SECONDS,
+    CTRL1_XL,
+    CTRL2_G,
+    CTRL3_C,
+    I2C_ADDRESS,
+    I2C_M_RD,
+    I2C_RDWR,
+    IMU_CONFIGURATION,
+    JOURNAL_KEEP_RECORDS,
+    JOURNAL_MAX_BYTES,
+    OUTX_L_G,
+    OUTX_L_XL,
+    STATUS_REGISTER,
+    WHO_AM_I_LSM6DS3,
+    WHO_AM_I_REGISTER,
+)
+from imu_observer.i2c_driver import I2CDevice, I2CRdwrData, LSM6DS3, _LIBC  # noqa: E402
+
+# Re-export constants and classes from moved modules for test compatibility
+observer.I2C_ADDRESS = I2C_ADDRESS
+observer.I2C_RDWR = I2C_RDWR
+observer.I2C_M_RD = I2C_M_RD
+observer.STATUS_REGISTER = STATUS_REGISTER
+observer.OUTX_L_G = OUTX_L_G
+observer.OUTX_L_XL = OUTX_L_XL
+observer.CTRL1_XL = CTRL1_XL
+observer.CTRL2_G = CTRL2_G
+observer.CTRL3_C = CTRL3_C
+observer.WHO_AM_I_REGISTER = WHO_AM_I_REGISTER
+observer.WHO_AM_I_LSM6DS3 = WHO_AM_I_LSM6DS3
+observer.IMU_CONFIGURATION = IMU_CONFIGURATION
+observer.CAPTURE_OWNER_MAX_AGE_SECONDS = CAPTURE_OWNER_MAX_AGE_SECONDS
+observer.JOURNAL_MAX_BYTES = JOURNAL_MAX_BYTES
+observer.JOURNAL_KEEP_RECORDS = JOURNAL_KEEP_RECORDS
+observer.I2CDevice = I2CDevice
+observer.I2CRdwrData = I2CRdwrData
+observer.LSM6DS3 = LSM6DS3
+observer._LIBC = _LIBC
+observer.decode_ready_sample = decode_ready_sample
+observer.EventJournal = observation_support.EventJournal
+observer.hashlib = hashlib
 
 
 def _sensor_block(words: list[int]) -> bytes:
@@ -810,8 +860,8 @@ def test_encoder_event_keeps_triggering_delta_samples_and_data_gaps(tmp_path: Pa
 
 
 def test_journal_retention_is_bounded_by_bytes_and_record_count(tmp_path: Path, monkeypatch) -> None:
-    monkeypatch.setattr(observer, "JOURNAL_MAX_BYTES", 500)
-    monkeypatch.setattr(observer, "JOURNAL_KEEP_RECORDS", 3)
+    monkeypatch.setattr(observation_support, "JOURNAL_MAX_BYTES", 500)
+    monkeypatch.setattr(observation_support, "JOURNAL_KEEP_RECORDS", 3)
     journal = observer.EventJournal(tmp_path / "events.jsonl")
 
     for index in range(12):

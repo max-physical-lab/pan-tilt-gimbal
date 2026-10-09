@@ -6,6 +6,7 @@ import sys
 import pytest
 
 from gimbalctl.hardware.fan_pins import FanPins, PinConfigError, load_fan_pins, parse_fan_pins
+from gimbalctl.hardware import fan_constants
 
 ROOT = Path(__file__).parents[2]
 VALID = {"cpu_fan": 26, "nidec_pwm": 18, "nidec_tach": 23, "nidec_tach_b": 22, "nidec_power_gate": 21, "nidec_probes": 12}
@@ -77,11 +78,10 @@ def test_every_fan_artifact_list_agrees() -> None:
 
 
 def test_service_and_deployer_share_one_pwm_period(tmp_path: Path) -> None:
-    from gimbalctl.hardware import fan
     from gimbalctl.hardware import fan_pins
     from tools.release import deploy_fan_api as deploy
 
-    assert fan.PWM_PERIOD_NS == fan_pins.NIDEC_PWM_PERIOD_NS == 100_000_000
+    assert fan_constants.PWM_PERIOD_NS == fan_pins.NIDEC_PWM_PERIOD_NS == 100_000_000
     deploy._set_pins(ROOT)
     assert deploy._expected_pwm_period_ns() == fan_pins.NIDEC_PWM_PERIOD_NS
     legacy = tmp_path / "legacy"

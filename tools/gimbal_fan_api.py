@@ -16,7 +16,8 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from gimbalctl.hardware.cooling_api import COMMANDS, KINDS, CoolingHistory, apply_command, cooling_view  # noqa: E402
-from gimbalctl.hardware.fan import FanController, NidecFanController, PWM_PERIOD_NS  # noqa: E402
+from gimbalctl.hardware.fan import FanController, NidecFanController  # noqa: E402
+from gimbalctl.hardware.fan_constants import PWM_PERIOD_NS  # noqa: E402
 from gimbalctl.hardware.gpio import GpioError  # noqa: E402
 from gimbalctl.service.release_identity import runtime_release_identity  # noqa: E402
 

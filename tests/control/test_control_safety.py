@@ -10,33 +10,35 @@ from types import SimpleNamespace
 import pytest
 import gimbal_control_api as control_api_module
 
-from gimbal_control_api import (  # noqa: E402
-    AXES,
+from control_runtime.state_constants import (  # noqa: E402
     AUTOMATIC_MOTOR_POWER_CUT,
+    AXES,
     MAX_SPEED_RPM,
-    MOTOR_POWER_GPIO,
     MOTION_TRACE_READ_ERROR_BACKOFF_SECONDS,
+    MOTOR_POWER_GPIO,
     OFFLINE_AXIS_PROBE_TIMEOUT,
     OFFLINE_AXIS_RETRY_INTERVAL,
-    STATUS_FAILSAFE_STREAK,
-    SPEED_VERIFY_FAILURE_LIMIT,
-    SPEED_VERIFY_ATTEMPTS,
-    SPEED_VERIFY_STALE_SECONDS,
     SPEED_LEASE_SECONDS,
-    ApiState,
-    EncoderVelocityEstimator,
+    SPEED_VERIFY_ATTEMPTS,
+    SPEED_VERIFY_FAILURE_LIMIT,
+    SPEED_VERIFY_STALE_SECONDS,
+    STATUS_FAILSAFE_STREAK,
+)
+from control_runtime.state_helpers import (  # noqa: E402
     StatusBusy,
     _fan_payload,
     _loading_axis,
     _power_off_axis,
     _readiness_payload,
 )
+from gimbal_control_api import ApiState, EncoderVelocityEstimator  # noqa: E402
 from control_runtime.control_event_journal import ControlEventJournal  # noqa: E402
 from gimbalctl.motion.axis_calibration import (  # noqa: E402
     PAN_GEAR_REDUCTION_RATIO,
     TILT_GEAR_REDUCTION_RATIO,
 )
 from gimbalctl.motion.runtime import PlannedMotionRuntime  # noqa: E402
+from control_runtime import state_constants  # noqa: E402
 
 
 def test_web_speed_ceiling_matches_servo42d_command_ceiling() -> None:
@@ -164,7 +166,7 @@ def bare_state() -> ApiState:
     state.io_lock = threading.Lock()
     state.speed_lease_registry = control_api_module.SpeedLeaseRegistry(
         AXES,
-        lease_seconds=control_api_module.SPEED_LEASE_SECONDS,
+        lease_seconds=state_constants.SPEED_LEASE_SECONDS,
     )
     state._can_enabled_cache = {node_id: None for node_id in AXES}
     state._can_enabled_lock = threading.Lock()
@@ -206,7 +208,7 @@ def bare_state() -> ApiState:
         node_id: EncoderVelocityEstimator() for node_id in AXES
     }
     state._motion_health_lock = threading.Lock()
-    from gimbal_control_api import MotionHealth
+    from control_runtime.state_helpers import MotionHealth
 
     state._motion_health = {node_id: MotionHealth() for node_id in AXES}
     state._speed_trace = state._build_speed_motion_trace()
@@ -463,7 +465,7 @@ def test_speed_lease_expires_without_heartbeat() -> None:
     state.speed_lease_registry.set_command(
         1,
         12,
-        now=time.monotonic() - control_api_module.SPEED_LEASE_SECONDS - 0.001,
+        now=time.monotonic() - state_constants.SPEED_LEASE_SECONDS - 0.001,
         angular_velocity_rad_s=control_api_module.motor_rpm_to_platform_rad_s(1, 12),
     )
     assert state._active_speed_nodes() == []
@@ -479,7 +481,7 @@ def test_live_speed_heartbeat_renews_lease_without_a_new_can_command() -> None:
     state.speed_lease_registry.set_command(
         1,
         12,
-        now=previous_deadline - control_api_module.SPEED_LEASE_SECONDS,
+        now=previous_deadline - state_constants.SPEED_LEASE_SECONDS,
         angular_velocity_rad_s=control_api_module.motor_rpm_to_platform_rad_s(1, 12),
     )
     last_command_at = state.speed_lease_registry.snapshot(1).last_command_at
@@ -502,7 +504,7 @@ def test_speed_heartbeat_cannot_revive_expired_lease() -> None:
     state.speed_lease_registry.set_command(
         1,
         12,
-        now=time.monotonic() - control_api_module.SPEED_LEASE_SECONDS - 0.001,
+        now=time.monotonic() - state_constants.SPEED_LEASE_SECONDS - 0.001,
         angular_velocity_rad_s=control_api_module.motor_rpm_to_platform_rad_s(1, 12),
     )
 

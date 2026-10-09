@@ -14,7 +14,7 @@ from urllib.request import Request, urlopen
 import pytest
 
 import gimbal_fan_api
-from gimbalctl.hardware.fan import PWM_PERIOD_NS
+from gimbalctl.hardware.fan_constants import PWM_PERIOD_NS
 from gimbal_fan_api import Handler, serve_with_retry
 
 

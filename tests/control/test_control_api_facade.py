@@ -611,7 +611,7 @@ def test_camera_power_error_keeps_legacy_gpio_error_name(monkeypatch) -> None:
 
 def test_fan_route_remains_owned_by_separate_fan_service(monkeypatch) -> None:
     client = FakeRpcClient()
-    monkeypatch.setattr(facade_module.api, "_fan_payload", lambda: {"mode": "auto"})
+    monkeypatch.setattr(facade_module.state_helpers, "_fan_payload", lambda: {"mode": "auto"})
     facade = facade_module.GimbalFacade(client, {})
 
     reply = facade.post("/api/power/fan", {"enabled": True}, "fan-req-001", None)

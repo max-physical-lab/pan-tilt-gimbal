@@ -23,6 +23,8 @@ sys.path.insert(0, str(ROOT / "tools"))
 from gimbalctl.service.control_rpc import RpcReply, UnixJsonRpcServer  # noqa: E402
 from gimbalctl.service.release_identity import runtime_release_identity  # noqa: E402
 import gimbal_control_api as api  # noqa: E402
+from control_runtime import state_constants  # noqa: E402
+from control_runtime import state_helpers  # noqa: E402
 
 
 HANDOFF_TOKEN = b"preflighted-one-time-control-owner-handoff-v1\n"
@@ -144,7 +146,7 @@ class ControlOperations:
             state.request_status_refresh()
             return HTTPStatus.OK, state.status_snapshot()
         if operation == "events.snapshot":
-            limit = _required_int(payload, "limit") if "limit" in payload else api.EVENT_STATUS_LIMIT
+            limit = _required_int(payload, "limit") if "limit" in payload else state_constants.EVENT_STATUS_LIMIT
             return HTTPStatus.OK, {"status": "ok", **state.events_snapshot(limit)}
         if operation == "motion_trace.snapshot":
             limit = _required_int(payload, "limit") if "limit" in payload else 512
@@ -155,12 +157,12 @@ class ControlOperations:
         if operation == "motion_limits.snapshot":
             return HTTPStatus.OK, state.motion_limits_snapshot()
         if operation == "motion_preview.snapshot":
-            waypoints = api._parse_motion_waypoints(
+            waypoints = state_helpers._parse_motion_waypoints(
                 [{"pan_degrees": payload["pan"], "tilt_degrees": payload["tilt"]}]
             )
             return HTTPStatus.OK, state.preview_t_ref_path(
                 waypoints,
-                t_ref_seconds=api._parse_t_ref_seconds(payload["t_ref"]),
+                t_ref_seconds=state_helpers._parse_t_ref_seconds(payload["t_ref"]),
                 update_rate_hz=int(payload["rate"]),
                 points=int(payload["points"]),
             )
@@ -175,8 +177,8 @@ class ControlOperations:
                     raise ValueError(
                         "experiment_session_id is not accepted by the operator path API"
                     )
-                waypoints = api._parse_motion_waypoints(payload.get("waypoints"))
-                t_ref_seconds = api._parse_t_ref_seconds(payload.get("t_ref_seconds"))
+                waypoints = state_helpers._parse_motion_waypoints(payload.get("waypoints"))
+                t_ref_seconds = state_helpers._parse_t_ref_seconds(payload.get("t_ref_seconds"))
                 update_rate_hz = payload.get("update_rate_hz")
                 if isinstance(update_rate_hz, bool) or not isinstance(update_rate_hz, int):
                     raise ValueError("update_rate_hz must be an integer")
@@ -202,7 +204,7 @@ class ControlOperations:
                     raise ValueError(
                         "experiment_session_id is not accepted by the operator path API"
                     )
-                waypoints = api._parse_motion_waypoints(payload.get("waypoints"))
+                waypoints = state_helpers._parse_motion_waypoints(payload.get("waypoints"))
                 if len(waypoints) != 1:
                     raise ValueError(
                         "retarget_latest requires exactly one coupled Pan/Tilt pose"
@@ -376,7 +378,7 @@ class ControlOperations:
             return status, result
         if operation == "motor.power":
             enabled = _required_bool(payload, "enabled")
-            confirmed = _required_bool(payload, api.MANUAL_POWER_CUT_CONFIRMATION_FIELD) if not enabled else False
+            confirmed = _required_bool(payload, state_constants.MANUAL_POWER_CUT_CONFIRMATION_FIELD) if not enabled else False
             result = state.set_motor_power(enabled, manual_confirmation=confirmed)
             state.request_status_refresh()
             return HTTPStatus.OK, result

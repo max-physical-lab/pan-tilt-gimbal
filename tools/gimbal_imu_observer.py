@@ -11,14 +11,8 @@ from __future__ import annotations
 
 import argparse
 import ctypes
-import errno
 import json
-import hashlib
-import math
-import os
-import re
 import signal
-import statistics
 import sys
 import threading
 import time
@@ -26,22 +20,16 @@ from collections import deque
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
-from urllib.error import URLError
-from urllib.request import Request, urlopen
-
 
 SOURCE_ROOT = Path(__file__).resolve().parents[1] / "src"
+TOOLS_ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(SOURCE_ROOT))
 from gimbalctl.hardware import imu as imu_domain  # noqa: E402
 from gimbalctl.hardware.imu import (  # noqa: E402
-    ENCODER_MOTION_COUNTS,
     IMU_ODR_HZ,
     ImuSample,
-    angle_between_degrees,
     classify_evidence,
-    decode_ready_sample,
     imu_channel_is_fresh,
-    mean_vector,
     summarize_window,
     vector_norm,
 )
@@ -54,7 +42,6 @@ GYRO_ACTIVITY_DPS = imu_domain.GYRO_ACTIVITY_DPS
 GYRO_DPS_PER_LSB = imu_domain.GYRO_DPS_PER_LSB
 MAX_SAMPLE_AGE_SECONDS = imu_domain.MAX_SAMPLE_AGE_SECONDS
 MIN_FRESH_SAMPLES_PER_WINDOW = imu_domain.MIN_FRESH_SAMPLES_PER_WINDOW
-TILT_ACTIVITY_DEGREES = imu_domain.TILT_ACTIVITY_DEGREES
 UNBASELINED_GYRO_VARIATION_DPS = imu_domain.UNBASELINED_GYRO_VARIATION_DPS
 from gimbalctl.service.release_identity import runtime_release_identity  # noqa: E402
 from gimbalctl.hardware.imu_stream import (  # noqa: E402
@@ -64,32 +51,25 @@ from gimbalctl.hardware.imu_stream import (  # noqa: E402
     create_imu_stream_server,
 )
 
+from imu_observer.capture import CaptureHandlerMixin  # noqa: E402
+from imu_observer.config import BASELINE_WINDOW_SECONDS, IMU_CONFIGURATION  # noqa: E402
+from imu_observer.i2c_driver import I2CDevice, LSM6DS3, _LIBC  # noqa: E402
+from imu_observer.observation_support import (  # noqa: E402
+    ApiStatusPoller,
+    EventJournal,
+    _actuator_context,
+    _fresh_gimbal,
+    _pan,
+    _stationary_baseline,
+)
 
-I2C_RDWR = 0x0707
-I2C_M_RD = 0x0001
-I2C_ADDRESS = 0x6B
-WHO_AM_I_REGISTER = 0x0F
-CTRL1_XL = 0x10
-CTRL2_G = 0x11
-CTRL3_C = 0x12
-STATUS_REGISTER = 0x1E
-OUTX_L_G = 0x22
-OUTX_L_XL = 0x28
-WHO_AM_I_LSM6DS3 = 0x69
-IMU_CONFIGURATION = {CTRL1_XL: 0x30, CTRL2_G: 0x30, CTRL3_C: 0x44}
+
 SAMPLE_POLL_SECONDS = 1.0 / (IMU_ODR_HZ * 2)
 SUMMARY_PERIOD_SECONDS = 1.0
 SENSOR_STARTUP_SETTLE_SECONDS = 0.2
-API_POLL_SECONDS = 0.8
-API_TIMEOUT_SECONDS = 1.5
-CAPTURE_OWNER_MAX_AGE_SECONDS = 3.0
-BASELINE_WINDOW_SECONDS = 5.0
-BASELINE_MIN_SAMPLES = 150
 BASELINE_GYRO_RATE_AMBIGUITY_DPS = 3.0
 EVENT_QUIET_SECONDS = 2.0
 HEARTBEAT_SECONDS = 60.0
-JOURNAL_MAX_BYTES = 4 * 1024 * 1024
-JOURNAL_KEEP_RECORDS = 256
 RUNTIME_ARTIFACT_PATHS = (
     SOURCE_ROOT / "gimbalctl" / "__init__.py",
     SOURCE_ROOT / "gimbalctl" / "hardware" / "__init__.py",
@@ -97,337 +77,19 @@ RUNTIME_ARTIFACT_PATHS = (
     SOURCE_ROOT / "gimbalctl" / "hardware" / "imu.py",
     SOURCE_ROOT / "gimbalctl" / "hardware" / "imu_stream.py",
     SOURCE_ROOT / "gimbalctl" / "service" / "release_identity.py",
+    TOOLS_ROOT / "imu_observer" / "__init__.py",
+    TOOLS_ROOT / "imu_observer" / "capture.py",
+    TOOLS_ROOT / "imu_observer" / "config.py",
+    TOOLS_ROOT / "imu_observer" / "i2c_driver.py",
+    TOOLS_ROOT / "imu_observer" / "observation_support.py",
 )
 
 
-class I2CMessage(ctypes.Structure):
-    _fields_ = [
-        ("addr", ctypes.c_uint16),
-        ("flags", ctypes.c_uint16),
-        ("length", ctypes.c_uint16),
-        ("buffer", ctypes.POINTER(ctypes.c_uint8)),
-    ]
-
-
-class I2CRdwrData(ctypes.Structure):
-    _fields_ = [("messages", ctypes.POINTER(I2CMessage)), ("count", ctypes.c_uint32)]
-
-
-_LIBC = ctypes.CDLL(None, use_errno=True)
 _LIBC.ioctl.argtypes = [ctypes.c_int, ctypes.c_ulong, ctypes.c_void_p]
 _LIBC.ioctl.restype = ctypes.c_int
 
 
-class I2CDevice:
-    """Minimal I2C_RDWR access, using only Python's standard library."""
-
-    def __init__(self, path: str = "/dev/i2c-1", address: int = I2C_ADDRESS) -> None:
-        self.path = path
-        self.address = address
-        self.fd = os.open(path, os.O_RDWR | os.O_CLOEXEC)
-
-    def _transfer(self, messages: Any) -> None:
-        request = I2CRdwrData(messages, len(messages))
-        result = _LIBC.ioctl(self.fd, I2C_RDWR, ctypes.byref(request))
-        if result < 0:
-            error = ctypes.get_errno()
-            raise OSError(error, os.strerror(error), self.path)
-        if result != len(messages):
-            raise OSError(errno.EIO, f"short I2C transfer: {result}/{len(messages)}", self.path)
-
-    def read_registers(self, register: int, length: int) -> bytes:
-        address_buffer = (ctypes.c_uint8 * 1)(register)
-        read_buffer = (ctypes.c_uint8 * length)()
-        messages = (I2CMessage * 2)(
-            I2CMessage(self.address, 0, 1, address_buffer),
-            I2CMessage(self.address, I2C_M_RD, length, read_buffer),
-        )
-        self._transfer(messages)
-        return bytes(read_buffer)
-
-    def write_register(self, register: int, value: int) -> None:
-        write_buffer = (ctypes.c_uint8 * 2)(register, value)
-        messages = (I2CMessage * 1)(I2CMessage(self.address, 0, 2, write_buffer))
-        self._transfer(messages)
-
-    def close(self) -> None:
-        if self.fd >= 0:
-            os.close(self.fd)
-            self.fd = -1
-
-
-class LSM6DS3:
-    def __init__(self, i2c: I2CDevice, runtime_dir: Path) -> None:
-        self.i2c = i2c
-        self.runtime_dir = runtime_dir
-        self.state_path = runtime_dir / "saved-registers.json"
-        self.original_registers: dict[int, int] = {}
-        self.identity: int | None = None
-        self.configured = False
-
-    def configure(self) -> None:
-        self.identity = self.i2c.read_registers(WHO_AM_I_REGISTER, 1)[0]
-        if self.identity != WHO_AM_I_LSM6DS3:
-            raise RuntimeError(f"unexpected LSM6DS3 WHO_AM_I: 0x{self.identity:02x}")
-        self.runtime_dir.mkdir(parents=True, exist_ok=True)
-        if self.state_path.exists():
-            saved = json.loads(self.state_path.read_text(encoding="utf-8"))
-            if saved.get("who_am_i") != WHO_AM_I_LSM6DS3:
-                raise RuntimeError("saved IMU register state has a different sensor identity")
-            self.original_registers = {
-                int(register): int(value) for register, value in saved["registers"].items()
-            }
-        else:
-            self.original_registers = {
-                register: self.i2c.read_registers(register, 1)[0]
-                for register in IMU_CONFIGURATION
-            }
-            temporary = self.state_path.with_suffix(".tmp")
-            temporary.write_text(
-                json.dumps({
-                    "who_am_i": self.identity,
-                    "registers": {str(key): value for key, value in self.original_registers.items()},
-                }) + "\n",
-                encoding="utf-8",
-            )
-            temporary.replace(self.state_path)
-        # Enable block-data-update and address auto-increment, then 52 Hz
-        # accelerometer (±2 g) and gyroscope (±245 dps) sampling.
-        for register in (CTRL3_C, CTRL1_XL, CTRL2_G):
-            self.i2c.write_register(register, IMU_CONFIGURATION[register])
-        actual = {
-            register: self.i2c.read_registers(register, 1)[0]
-            for register in IMU_CONFIGURATION
-        }
-        if actual != IMU_CONFIGURATION:
-            raise RuntimeError(f"IMU configuration readback mismatch: {actual}")
-        self.configured = True
-
-    def read_sample(self) -> ImuSample | None:
-        started = time.monotonic()
-        status = self.i2c.read_registers(STATUS_REGISTER, 1)[0]
-        gyro_block = self.i2c.read_registers(OUTX_L_G, 6) if status & 0x02 else None
-        gyro_time = time.monotonic() if gyro_block is not None else None
-        accel_block = self.i2c.read_registers(OUTX_L_XL, 6) if status & 0x01 else None
-        accel_time = time.monotonic() if accel_block is not None else None
-        finished = time.monotonic()
-        return decode_ready_sample(
-            status,
-            gyro_block,
-            accel_block,
-            gyro_monotonic=gyro_time,
-            accel_monotonic=accel_time,
-            i2c_read_seconds=finished - started,
-        )
-
-    def restore(self) -> None:
-        if not self.original_registers:
-            return
-        # Stop new measurements before returning CTRL3_C to its original mode.
-        for register in (CTRL1_XL, CTRL2_G, CTRL3_C):
-            if register in self.original_registers:
-                self.i2c.write_register(register, self.original_registers[register])
-        self.state_path.unlink(missing_ok=True)
-        self.configured = False
-
-
-class ApiStatusPoller:
-    """Independent, low-rate read-only poller; never blocks IMU sampling."""
-
-    def __init__(self, url: str, stop_event: threading.Event) -> None:
-        self.url = url
-        self.stop_event = stop_event
-        self.lock = threading.Lock()
-        self.latest: dict[str, Any] | None = None
-        self.history: deque[dict[str, Any]] = deque(maxlen=32)
-        self.error: str | None = None
-        self.thread = threading.Thread(target=self._run, name="imu-api-readback", daemon=True)
-
-    def start(self) -> None:
-        self.thread.start()
-
-    def _run(self) -> None:
-        while not self.stop_event.is_set():
-            try:
-                request = Request(self.url, headers={"Cache-Control": "no-cache"}, method="GET")
-                with urlopen(request, timeout=API_TIMEOUT_SECONDS) as response:
-                    payload = json.loads(response.read())
-                gimbal = payload.get("gimbal")
-                if payload.get("status") != "ok" or not isinstance(gimbal, dict):
-                    raise ValueError("gimbal API returned an invalid status document")
-                observation = {"received_monotonic": time.monotonic(), "gimbal": gimbal}
-                with self.lock:
-                    self.latest = observation
-                    self.history.append(observation)
-                    self.error = None
-            except (OSError, URLError, TimeoutError, ValueError, json.JSONDecodeError) as exc:
-                with self.lock:
-                    self.error = f"{type(exc).__name__}: {exc}"
-            self.stop_event.wait(API_POLL_SECONDS)
-
-    def snapshot(self) -> tuple[dict[str, Any] | None, list[dict[str, Any]], str | None]:
-        with self.lock:
-            return self.latest, list(self.history), self.error
-
-
-class EventJournal:
-    def __init__(self, path: Path) -> None:
-        self.path = path
-        self.lock = threading.Lock()
-
-    def append(self, event: str, details: dict[str, Any]) -> dict[str, Any]:
-        record = {
-            "timestamp": datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
-            "monotonic": round(time.monotonic(), 6),
-            "event": event,
-            "source": "gimbal_imu_observer",
-            "details": details,
-        }
-        encoded = json.dumps(record, ensure_ascii=False, separators=(",", ":"))
-        with self.lock:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            with self.path.open("a", encoding="utf-8") as handle:
-                handle.write(encoded + "\n")
-            if self.path.stat().st_size > JOURNAL_MAX_BYTES:
-                lines = self.path.read_text(encoding="utf-8").splitlines()
-                retained: list[str] = []
-                retained_bytes = 0
-                for line in reversed(lines):
-                    line_bytes = len(line.encode("utf-8")) + 1
-                    if retained and (
-                        retained_bytes + line_bytes > JOURNAL_MAX_BYTES
-                        or len(retained) >= JOURNAL_KEEP_RECORDS
-                    ):
-                        break
-                    retained.append(line)
-                    retained_bytes += line_bytes
-                temporary = self.path.with_suffix(".jsonl.tmp")
-                temporary.write_text("\n".join(reversed(retained)) + "\n", encoding="utf-8")
-                temporary.replace(self.path)
-        print(f"[gimbal-imu] {encoded}", file=sys.stdout, flush=True)
-        return record
-
-
-def _fresh_gimbal(observation: dict[str, Any] | None, *, max_age: float = 1.5) -> dict[str, Any] | None:
-    if observation is None:
-        return None
-    gimbal = observation.get("gimbal")
-    received = observation.get("received_monotonic")
-    api_age = gimbal.get("status_age_seconds") if isinstance(gimbal, dict) else None
-    receive_age = time.monotonic() - received if isinstance(received, (int, float)) else None
-    if not isinstance(receive_age, (int, float)) or not 0 <= receive_age <= max_age:
-        return None
-    if not isinstance(api_age, (int, float)) or not 0 <= api_age or receive_age + api_age > max_age:
-        return None
-    return gimbal
-
-
-def _fresh_at_capture(observation: dict[str, Any], *, max_age: float = 1.5) -> bool:
-    """Validate a stored API sample using the server age recorded at receipt.
-
-    Historical poller entries naturally become old in wall time. They are
-    still valid evidence for a past baseline if the API snapshot itself was
-    fresh when captured.
-    """
-    gimbal = observation.get("gimbal")
-    api_age = gimbal.get("status_age_seconds") if isinstance(gimbal, dict) else None
-    return isinstance(api_age, (int, float)) and 0 <= api_age <= max_age
-
-
-def _pan(gimbal: dict[str, Any] | None) -> dict[str, Any] | None:
-    if gimbal is None:
-        return None
-    return next((axis for axis in gimbal.get("axes", []) if axis.get("node_id") == 1), None)
-
-
-def _actuator_context(
-    gimbal: dict[str, Any] | None,
-    axis: dict[str, Any] | None,
-) -> dict[str, Any] | None:
-    if gimbal is None:
-        return None
-    safety_axis = gimbal.get("safety", {}).get("axes", {}).get("1", {})
-    motion_health = gimbal.get("safety", {}).get("motion_health", {}).get("1", {})
-    return {
-        "can_enabled": axis.get("can_enabled") if axis else None,
-        "speed_rpm": axis.get("speed_rpm") if axis else None,
-        "gpio17_motor_power_enabled": gimbal.get("motor_power", {}).get("enabled"),
-        "last_speed_command_age_seconds": safety_axis.get("last_command_age_seconds"),
-        "motion_command_sequence": motion_health.get("command_sequence"),
-        "last_requested_speed_rpm": motion_health.get("last_requested_speed_rpm"),
-        "last_request_id": motion_health.get("last_request_id"),
-        "can_transport_state": gimbal.get("can_transport", {}).get("state"),
-    }
-
-
-def _stationary_baseline(
-    samples: list[ImuSample],
-    api_history: list[dict[str, Any]],
-) -> tuple[tuple[float, float, float], tuple[float, float, float]] | None:
-    gyro_samples = [sample for sample in samples if sample.gyro_dps is not None]
-    accel_samples = [sample for sample in samples if sample.accel_g is not None]
-    if len(gyro_samples) < BASELINE_MIN_SAMPLES or len(accel_samples) < BASELINE_MIN_SAMPLES:
-        return None
-    sample_start = samples[0].monotonic
-    sample_end = samples[-1].monotonic
-    recent_api = [
-        item
-        for item in api_history
-        if isinstance(item.get("received_monotonic"), (int, float))
-        and sample_start - API_POLL_SECONDS <= item["received_monotonic"] <= sample_end + API_POLL_SECONDS
-        and _fresh_at_capture(item)
-    ]
-    if len(recent_api) < 4:
-        return None
-    stationary_axes: dict[int, list[dict[str, Any]]] = {1: [], 2: []}
-    for item in recent_api:
-        gimbal = item["gimbal"]
-        by_id = {axis.get("node_id"): axis for axis in gimbal.get("axes", [])}
-        if any(
-            by_id.get(node_id) is None
-            or by_id[node_id].get("online") is not True
-            or not isinstance(by_id[node_id].get("speed_rpm"), int)
-            or abs(by_id[node_id]["speed_rpm"]) > 1
-            or gimbal.get("safety", {}).get("axes", {}).get(str(node_id), {}).get("active")
-            for node_id in (1, 2)
-        ):
-            return None
-        for node_id in (1, 2):
-            stationary_axes[node_id].append(by_id[node_id])
-    for node_id, axes in stationary_axes.items():
-        counts = [axis.get("encoder_cumulative_counts") for axis in axes]
-        if not all(isinstance(value, int) for value in counts):
-            return None
-        if max(counts) - min(counts) > ENCODER_MOTION_COUNTS:
-            return None
-    span = samples[-1].monotonic - samples[0].monotonic
-    if span < BASELINE_WINDOW_SECONDS * 0.8:
-        return None
-    gyro_sigma = [
-        statistics.pstdev(sample.gyro_dps[index] for sample in gyro_samples if sample.gyro_dps is not None)
-        for index in range(3)
-    ]
-    if max(gyro_sigma) > 1.5:
-        return None
-    gravity_start = mean_vector([
-        sample.accel_g for sample in accel_samples[: min(40, len(accel_samples))]
-        if sample.accel_g is not None
-    ])
-    gravity_end = mean_vector([
-        sample.accel_g for sample in accel_samples[-min(40, len(accel_samples)):]
-        if sample.accel_g is not None
-    ])
-    tilt = angle_between_degrees(gravity_start, gravity_end)
-    if tilt is None or tilt > TILT_ACTIVITY_DEGREES:
-        return None
-    gyro_mean = mean_vector([sample.gyro_dps for sample in gyro_samples if sample.gyro_dps is not None])
-    gravity_mean = mean_vector([sample.accel_g for sample in accel_samples if sample.accel_g is not None])
-    if gyro_mean is None or gravity_mean is None:
-        return None
-    return gyro_mean, gravity_mean
-
-
-class Observer:
+class Observer(CaptureHandlerMixin):
     def __init__(
         self,
         *,
@@ -505,257 +167,6 @@ class Observer:
         }
         temporary.write_text(json.dumps(payload, ensure_ascii=False) + "\n", encoding="utf-8")
         temporary.replace(self.status_path)
-
-    def _write_capture_status(self, state: str, **details: Any) -> None:
-        self.capture_status_path.parent.mkdir(parents=True, exist_ok=True)
-        temporary = self.capture_status_path.with_name(
-            f".{self.capture_status_path.name}.{os.getpid()}.tmp"
-        )
-        payload = {
-            "state": state,
-            "request_id": self._capture_request_id,
-            "run_id": self._capture_run_id,
-            "session_id": self._capture_session_id,
-            "sample_count": self._capture_samples,
-            "path": str(self._capture_path) if self._capture_path else None,
-            "status_monotonic": time.monotonic(),
-            **details,
-        }
-        temporary.write_text(json.dumps(payload, ensure_ascii=False) + "\n", encoding="utf-8")
-        temporary.replace(self.capture_status_path)
-
-    @staticmethod
-    def _valid_capture_run_id(value: object) -> bool:
-        return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}", value) is not None
-
-    @staticmethod
-    def _valid_capture_request_id(value: object) -> bool:
-        return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}", value) is not None
-
-    def _capture_owner_state(self, session_id: str) -> tuple[str, str]:
-        latest, _history, error = self.api.snapshot()
-        if not isinstance(latest, dict):
-            return "unknown", error or "gimbal API has not produced a status sample"
-        received = latest.get("received_monotonic")
-        age = time.monotonic() - received if isinstance(received, (int, float)) else math.inf
-        if not math.isfinite(age) or age < 0 or age > CAPTURE_OWNER_MAX_AGE_SECONDS:
-            return "unknown", "gimbal API session status is stale"
-        gimbal = latest.get("gimbal")
-        if not isinstance(gimbal, dict):
-            return "unknown", "gimbal API has not yet published experiment ownership"
-
-        owners = (
-            (
-                "experiment",
-                {"preflight", "calibrating", "running", "stopping"},
-            ),
-        )
-        matching_owner: tuple[str, str] | None = None
-        for owner_key, active_states in owners:
-            owner = gimbal.get(owner_key)
-            if not isinstance(owner, dict):
-                continue
-            owner_session_id = owner.get("session_id")
-            owner_state = owner.get("state")
-            if owner_session_id == session_id:
-                if owner_state not in active_states:
-                    return "inactive", f"{owner_key} is not active: {owner_state}"
-                matching_owner = (owner_key, str(owner_state))
-            elif owner_state in active_states:
-                return "inactive", "another experiment session owns the active capture channel"
-
-        if matching_owner is not None:
-            return "active", ""
-        return "unknown", "gimbal API has not yet observed the requested experiment session"
-
-    def _read_capture_request(self) -> dict[str, Any] | None:
-        try:
-            if self.capture_request_path.stat().st_size > 4096:
-                raise ValueError("experiment capture request exceeds size limit")
-            request = json.loads(self.capture_request_path.read_text(encoding="utf-8"))
-        except FileNotFoundError:
-            return None
-        except (OSError, ValueError, json.JSONDecodeError) as exc:
-            self._write_capture_status("error", error=f"invalid_request: {type(exc).__name__}: {exc}")
-            return None
-        return request if isinstance(request, dict) else None
-
-    def _handle_capture_request(self) -> None:
-        request = self._read_capture_request()
-        if request is None:
-            return
-        request_id = request.get("request_id")
-        if not self._valid_capture_request_id(request_id) or request_id == self._capture_request_id:
-            return
-        action = request.get("action")
-        run_id = request.get("run_id")
-        session_id = request.get("session_id")
-        if action not in {"start", "stop"}:
-            self._capture_request_id = request_id
-            self._write_capture_status("error", request_id=request_id, error="unsupported_action")
-            return
-        if not self._valid_capture_run_id(run_id):
-            self._capture_request_id = request_id
-            self._write_capture_status("error", request_id=request_id, error="invalid_run_id")
-            return
-        if not self._valid_capture_run_id(session_id):
-            self._capture_request_id = request_id
-            self._write_capture_status("error", request_id=request_id, error="invalid_session_id")
-            return
-        if action == "start":
-            if self._capture_file is not None:
-                self._capture_request_id = request_id
-                self._write_capture_status(
-                    "error",
-                    request_id=request_id,
-                    requested_run_id=run_id,
-                    error="another_capture_is_active",
-                )
-                return
-            owner_state, owner_reason = self._capture_owner_state(session_id)
-            if owner_state == "unknown":
-                now = time.monotonic()
-                if (
-                    self._capture_pending_request_id != request_id
-                    or now - self._capture_pending_status_at >= 0.5
-                ):
-                    self._capture_pending_request_id = request_id
-                    self._capture_pending_status_at = now
-                    self._write_capture_status(
-                        "waiting_for_api_status",
-                        request_id=request_id,
-                        requested_run_id=run_id,
-                        session_id=session_id,
-                        error=owner_reason,
-                    )
-                return
-            if owner_state != "active":
-                self._capture_request_id = request_id
-                self._capture_pending_request_id = None
-                self._write_capture_status(
-                    "error",
-                    request_id=request_id,
-                    requested_run_id=run_id,
-                    session_id=session_id,
-                    error=f"capture_owner_inactive: {owner_reason}",
-                )
-                return
-            self._capture_request_id = request_id
-            self._capture_pending_request_id = None
-            self.experiment_root.mkdir(parents=True, exist_ok=True)
-            run_dir = self.experiment_root / run_id
-            try:
-                run_dir.mkdir(mode=0o700, parents=False, exist_ok=False)
-                (run_dir / "request.json").write_text(
-                    json.dumps(request, ensure_ascii=False, sort_keys=True) + "\n",
-                    encoding="utf-8",
-                )
-                self._capture_file = (run_dir / "imu.jsonl").open("xb")
-            except OSError as exc:
-                self._write_capture_status(
-                    "error",
-                    requested_run_id=run_id,
-                    error=f"capture_open_failed: {type(exc).__name__}: {exc}",
-                )
-                return
-            self._capture_run_id = run_id
-            self._capture_session_id = session_id
-            self._capture_path = run_dir / "imu.jsonl"
-            self._capture_samples = 0
-            self._capture_buffered_samples = 0
-            self._capture_error = None
-            self._write_capture_status(
-                "capturing",
-                request_id=request_id,
-                started_at_utc=datetime.now(timezone.utc).isoformat(),
-            )
-            return
-        if action == "stop":
-            self._capture_request_id = request_id
-            self._capture_pending_request_id = None
-            if (
-                self._capture_file is None
-                or self._capture_run_id != run_id
-                or self._capture_session_id != session_id
-            ):
-                self._write_capture_status(
-                    "error",
-                    request_id=request_id,
-                    requested_run_id=run_id,
-                    session_id=session_id,
-                    error="capture_run_or_session_not_active",
-                )
-                return
-            self._finalize_capture("complete")
-            return
-
-    def _close_orphaned_capture_if_needed(self) -> None:
-        if self._capture_file is None or self._capture_session_id is None:
-            return
-        owner_state, reason = self._capture_owner_state(self._capture_session_id)
-        # A transiently stale/unavailable API snapshot is not proof that the
-        # experiment ended. Keep collecting until the owner is explicitly
-        # observed as inactive; the runner's stop request finalizes normally.
-        if owner_state == "inactive":
-            self._finalize_capture("orphaned", error=f"capture owner is no longer live: {reason}")
-
-    def _capture_imu_sample(self, sample: ImuSample) -> None:
-        if self._capture_file is None:
-            return
-        record = {
-            "monotonic": sample.monotonic,
-            "gyro_monotonic": sample.gyro_monotonic,
-            "gyro_raw": sample.gyro_raw,
-            "gyro_dps": sample.gyro_dps,
-            "accel_monotonic": sample.accel_monotonic,
-            "accel_raw": sample.accel_raw,
-            "accel_g": sample.accel_g,
-            "i2c_read_seconds": sample.i2c_read_seconds,
-        }
-        try:
-            self._capture_file.write(
-                (json.dumps(record, separators=(",", ":"), allow_nan=False) + "\n").encode("utf-8")
-            )
-            self._capture_samples += 1
-            self._capture_buffered_samples += 1
-            if self._capture_buffered_samples >= 52:
-                self._capture_file.flush()
-                self._capture_buffered_samples = 0
-                self._write_capture_status("capturing")
-        except (OSError, ValueError) as exc:
-            self._capture_error = f"capture_write_failed: {type(exc).__name__}: {exc}"
-            self._finalize_capture("error")
-
-    def _finalize_capture(self, state: str, *, error: str | None = None) -> None:
-        capture_file = self._capture_file
-        capture_path = self._capture_path
-        self._capture_file = None
-        self._capture_path = None
-        error = self._capture_error or error
-        digest = None
-        try:
-            if capture_file is not None:
-                capture_file.flush()
-                os.fsync(capture_file.fileno())
-                capture_file.close()
-            if capture_path is not None and capture_path.exists():
-                digest = hashlib.sha256(capture_path.read_bytes()).hexdigest()
-        except OSError as exc:
-            state = "error"
-            error = f"capture_finalize_failed: {type(exc).__name__}: {exc}"
-        self._write_capture_status(
-            state,
-            path=str(capture_path) if capture_path else None,
-            ended_at_utc=datetime.now(timezone.utc).isoformat(),
-            sha256=digest,
-            error=error,
-        )
-        self._capture_run_id = None
-        self._capture_session_id = None
-        self._capture_samples = 0
-        self._capture_buffered_samples = 0
-        self._capture_error = None
-
 
     def _record_motion_start(
         self,

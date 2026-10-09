@@ -32,6 +32,8 @@ from gimbalctl.service.control_rpc import (  # noqa: E402
 from gimbalctl.service.release_identity import runtime_release_identity  # noqa: E402
 import gimbal_control_api as api  # noqa: E402
 import gimbal_camera_host  # noqa: E402
+from control_runtime import state_constants  # noqa: E402
+from control_runtime import state_helpers  # noqa: E402
 
 
 @dataclass(frozen=True)
@@ -168,7 +170,7 @@ class GimbalFacade:
             return self._call("motion_preview.snapshot", preview, request_id)
         if path == "/api/events":
             try:
-                limit = int(query.get("limit", [str(api.EVENT_STATUS_LIMIT)])[0])
+                limit = int(query.get("limit", [str(state_constants.EVENT_STATUS_LIMIT)])[0])
             except (TypeError, ValueError) as error:
                 return self._error(HTTPStatus.BAD_REQUEST, error)
             return self._call("events.snapshot", {"limit": limit}, request_id)
@@ -265,7 +267,7 @@ class GimbalFacade:
                         raise ValueError(
                             "experiment_session_id is not accepted by the operator path API"
                         )
-                    waypoints = api._parse_motion_waypoints(payload.get("waypoints"))
+                    waypoints = state_helpers._parse_motion_waypoints(payload.get("waypoints"))
                     update_rate_hz = payload.get("update_rate_hz")
                     if isinstance(update_rate_hz, bool) or not isinstance(update_rate_hz, int):
                         raise ValueError("update_rate_hz must be an integer")
@@ -275,7 +277,7 @@ class GimbalFacade:
                             {"pan_degrees": point[1], "tilt_degrees": point[2]}
                             for point in waypoints
                         ],
-                        "t_ref_seconds": api._parse_t_ref_seconds(payload.get("t_ref_seconds")),
+                        "t_ref_seconds": state_helpers._parse_t_ref_seconds(payload.get("t_ref_seconds")),
                         "update_rate_hz": update_rate_hz,
                     }
                 elif action == "retarget_latest":
@@ -297,7 +299,7 @@ class GimbalFacade:
                         raise ValueError(
                             "experiment_session_id is not accepted by the operator path API"
                         )
-                    waypoints = api._parse_motion_waypoints(payload.get("waypoints"))
+                    waypoints = state_helpers._parse_motion_waypoints(payload.get("waypoints"))
                     if len(waypoints) != 1:
                         raise ValueError(
                             "retarget_latest requires exactly one coupled Pan/Tilt pose"
@@ -341,8 +343,8 @@ class GimbalFacade:
                 enabled = self._required_bool(payload, "enabled")
                 control_payload = {"enabled": enabled}
                 if not enabled:
-                    control_payload[api.MANUAL_POWER_CUT_CONFIRMATION_FIELD] = self._required_bool(
-                        payload, api.MANUAL_POWER_CUT_CONFIRMATION_FIELD
+                    control_payload[state_constants.MANUAL_POWER_CUT_CONFIRMATION_FIELD] = self._required_bool(
+                        payload, state_constants.MANUAL_POWER_CUT_CONFIRMATION_FIELD
                     )
                 operation = "motor.power"
             elif path == "/api/power/fan":
@@ -351,7 +353,7 @@ class GimbalFacade:
                     {
                         "status": "blocked",
                         "enabled": None,
-                        "fan": api._fan_payload(),
+                        "fan": state_helpers._fan_payload(),
                         "reason": "fan_control_is_owned_by_gimbal_fan_api",
                         "meaning": "use the separate Pi board-cooling fan API",
                     },

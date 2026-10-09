@@ -44,13 +44,16 @@ APPROVED_TAILNET_PANEL_DEPLOYER_SHA256 = "0183189412f7af6dca422e032f64df24bf07a5
 FAN_CONTROL_DEPLOYER = "deploy/installers/deploy-gimbal-fan-api.sh"
 FAN_CONTROL_ENGINE = "tools/release/deploy_fan_api.py"
 APPROVED_FAN_CONTROL_DEPLOYER_SHA256 = "8aa261e1833fbde5da17dd22fe54e2a3527a0ec67ce73f3b4737e319d9a21f47"
-APPROVED_FAN_CONTROL_ENGINE_SHA256 = "53118fcd800a9fc042f50c591760c4d4b21ee76cf58f6bcfa31ab4dc07a4ea17"
+APPROVED_FAN_CONTROL_ENGINE_SHA256 = "7f74ea09c45253dfe74d1e9e7ff2d8cc0e2676c698324c0352ba671800610be6"
 FAN_CONTROL_ARTIFACTS = (
     "src/gimbalctl/__init__.py",
     "src/gimbalctl/hardware/__init__.py",
     "src/gimbalctl/service/__init__.py",
     "src/gimbalctl/hardware/cooling_api.py",
     "src/gimbalctl/hardware/fan.py",
+    "src/gimbalctl/hardware/fan_constants.py",
+    "src/gimbalctl/hardware/fan_outputs.py",
+    "src/gimbalctl/hardware/fan_sensors.py",
     "src/gimbalctl/hardware/fan_pins.py",
     "src/gimbalctl/hardware/gpio.py",
     "src/gimbalctl/service/release_identity.py",
@@ -71,7 +74,7 @@ APPROVED_CAMERA_STREAM_ENGINE_SHA256 = "5f4ee03c34dfa4aac946d7aabb3acafc88bf9dcc
 CONTROL_RUNTIME_DEPLOYER = "deploy/installers/deploy-gimbal-control-runtime-release.sh"
 APPROVED_CONTROL_RUNTIME_DEPLOYER_SHA256 = "b5b537d5b3aabde5f15ae0c15a74f8dd38ab96d33c8977c5c6c713f4db5a3a19"
 CONTROL_RUNTIME_ENGINE = "tools/release/deploy_control_runtime.py"
-APPROVED_CONTROL_RUNTIME_ENGINE_SHA256 = "2834ef90235f900e2fed093d1b6532d01ef3b6fd7562373926d003e07f64fa0a"
+APPROVED_CONTROL_RUNTIME_ENGINE_SHA256 = "af39a4f00018019adb572107b63de110608c8c6fdf040181bcd8bebb05ed4cbf"
 FAILED_APPLY_OMITTED_CONTROL_ARTIFACT = "src/gimbalctl/phase1_study_tref_search.py"
 FAILED_APPLY_MANIFEST_SHA256 = "9bfdbbc51913968a3804b7fbf1c168144994c00229edfae5d979c523704f1d48"
 FAILED_APPLY_SOURCE_COMMIT = "6d29e955f03cc0c1d0e43d880aff0b43c9d90433"
@@ -201,6 +204,21 @@ CONTROL_RUNTIME_ARTIFACTS = (
     "tools/control_runtime/control_event_journal.py",
     "tools/control_runtime/speed_motion_trace.py",
     "tools/gimbal_control_api.py",
+    "tools/control_runtime/state_constants.py",
+    "tools/control_runtime/state_helpers.py",
+    "tools/control_runtime/state_diagnostics.py",
+    "tools/control_runtime/state_speed_commands.py",
+    "tools/control_runtime/state_speed_safety.py",
+    "tools/control_runtime/state_motion_loop.py",
+    "tools/control_runtime/state_position_reference.py",
+    "tools/control_runtime/state_power.py",
+    "tools/control_runtime/state_can_transport.py",
+    "tools/control_runtime/state_experiment_capture.py",
+    "tools/control_runtime/state_stationary_capture.py",
+    "tools/control_runtime/state_f5_stream.py",
+    "tools/control_runtime/state_status_health.py",
+    "tools/control_runtime/state_shutdown.py",
+    "tools/control_runtime/state_motor_status.py",
     "tools/control_runtime/encoder_auto_return_capture_routes.py",
     "tools/phase1_api/candidate_routes.py",
     "tools/phase1_api/candidate_api_adapter.py",
@@ -343,6 +361,11 @@ IMU_OBSERVER_ARTIFACTS = (
     "src/gimbalctl/hardware/imu_stream.py",
     "src/gimbalctl/service/release_identity.py",
     "tools/gimbal_imu_observer.py",
+    "tools/imu_observer/__init__.py",
+    "tools/imu_observer/config.py",
+    "tools/imu_observer/i2c_driver.py",
+    "tools/imu_observer/observation_support.py",
+    "tools/imu_observer/capture.py",
     "tools/release/deploy_imu_observer.py",
     "deploy/units/pan-tilt-gimbal-imu-observer-release.conf",
 )
@@ -1191,6 +1214,9 @@ GIMBAL_API_PATHS = {
 FAN_PATHS = {
     "src/gimbalctl/hardware/cooling_api.py",
     "src/gimbalctl/hardware/fan.py",
+    "src/gimbalctl/hardware/fan_constants.py",
+    "src/gimbalctl/hardware/fan_outputs.py",
+    "src/gimbalctl/hardware/fan_sensors.py",
     "src/gimbalctl/hardware/fan_pins.py",
     "deploy/config/fan-pins.json",
     "tools/gimbal_fan_api.py",
@@ -1204,6 +1230,11 @@ OBSERVER_PATHS = {
     "src/gimbalctl/hardware/imu.py",
     "src/gimbalctl/hardware/imu_stream.py",
     "tools/gimbal_imu_observer.py",
+    "tools/imu_observer/__init__.py",
+    "tools/imu_observer/config.py",
+    "tools/imu_observer/i2c_driver.py",
+    "tools/imu_observer/observation_support.py",
+    "tools/imu_observer/capture.py",
     "tools/release/deploy_imu_observer.py",
     "deploy/units/pan-tilt-gimbal-imu-observer.service",
     "deploy/units/pan-tilt-gimbal-imu-observer-release.conf",
@@ -1218,6 +1249,15 @@ OPERATOR_TOOL_PATHS = {
     "tools/diagnostics/can_probe.py",
     "tools/reports/encoder_log_report.py",
     "tools/diagnostics/imu_motion_test.py",
+    "tools/diagnostics/imu_motion/__init__.py",
+    "tools/diagnostics/imu_motion/definitions.py",
+    "tools/diagnostics/imu_motion/sensor_io.py",
+    "tools/diagnostics/imu_motion/motion_analysis.py",
+    "tools/diagnostics/imu_motion/gimbal_api.py",
+    "tools/diagnostics/imu_motion/readiness_checks.py",
+    "tools/diagnostics/imu_motion/motion_execution.py",
+    "tools/diagnostics/imu_motion/observer.py",
+    "tools/diagnostics/imu_motion/steady_speed_test.py",
     "tools/reports/motion_speed_ladder_fetch.py",
     "tools/reports/position_experiment_report.py",
     "tools/reports/sweep_report.py",

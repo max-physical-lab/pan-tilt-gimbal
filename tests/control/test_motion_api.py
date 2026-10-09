@@ -31,15 +31,16 @@ from gimbalctl.hardware.gpio import GpioState
 from gimbalctl.encoder.feedback_models import AutoReturnCleanupError
 from gimbalctl.service.mutation_idempotency import MutationIdempotencyGate
 import gimbal_control_api as control_api_module
-from gimbal_control_api import (
-    ApiState,
-    Handler,
-    _next_due_position_speed_axis,
-    _parse_motion_waypoints,
-)
+from control_runtime.state_helpers import _next_due_position_speed_axis, _parse_motion_waypoints
+from gimbal_control_api import ApiState, Handler
 from gimbalctl.motion.coordinated_planner import CoordinatedWaypointPlanner
 from gimbalctl.motion.value_types import AxisLimits
 from gimbalctl.motion.runtime import PlannedMotionRuntime
+from control_runtime import state_constants
+from control_runtime import state_diagnostics
+from control_runtime import state_helpers
+from control_runtime import state_motion_loop
+from control_runtime import state_power
 
 
 TEST_CONTROL_OWNER_ID = "0123456789abcdef0123456789abcdef"
@@ -304,8 +305,8 @@ def bare_api() -> ApiState:
     api._can_enabled_lock = threading.Lock()
     api._can_enabled_cache = {1: True, 2: True}
     api.speed_lease_registry = control_api_module.SpeedLeaseRegistry(
-        control_api_module.AXES,
-        lease_seconds=control_api_module.SPEED_LEASE_SECONDS,
+        state_constants.AXES,
+        lease_seconds=state_constants.SPEED_LEASE_SECONDS,
     )
     api.motion_runtime = PlannedMotionRuntime()
     api._f5_stream = control_api_module.PacedF5Stream(api.motion_runtime, api._position_setpoint_gate)
@@ -396,7 +397,7 @@ def test_position_feedback_cycle_uses_single_api_owner_and_source_timestamps() -
             )
 
     bus = TimedBus()
-    coordinate, speed, cycle = control_api_module.capture_motion_feedback_cycle(
+    coordinate, speed, cycle = state_motion_loop.capture_motion_feedback_cycle(
         api.motion_runtime,
         bus,
         1,
@@ -431,10 +432,10 @@ def test_position_feedback_cycle_keeps_partial_encoder_when_speed_fails() -> Non
             )
 
         def read_speed(self, node_id, **kwargs):
-            raise control_api_module.CanTimeout("speed response missing")
+            raise state_motion_loop.CanTimeout("speed response missing")
 
-    with pytest.raises(control_api_module.CanTimeout, match="speed response missing"):
-        control_api_module.capture_motion_feedback_cycle(
+    with pytest.raises(state_motion_loop.CanTimeout, match="speed response missing"):
+        state_motion_loop.capture_motion_feedback_cycle(
             api.motion_runtime,
             SpeedFailureBus(),
             2,
@@ -886,7 +887,7 @@ def test_can_recycle_is_fenced_with_admission_and_deferred_during_workflow() -> 
     api._experiment_session_id = None
     api._experiment_motion_mode = None
     api._transport_lock = threading.Lock()
-    api._can_failure_streak = control_api_module.CAN_RECOVERY_FAILURES
+    api._can_failure_streak = state_constants.CAN_RECOVERY_FAILURES
     api._can_transport_state = "degraded"
     api.io_lock = threading.Lock()
     api._record_event = lambda name, **kwargs: events.append((name, kwargs))
@@ -912,7 +913,7 @@ def test_can_recycle_is_fenced_with_admission_and_deferred_during_workflow() -> 
     assert not worker.is_alive()
     assert drops == []
     assert events[-1][0] == "can_bus_recycle_deferred"
-    assert api._can_failure_streak == control_api_module.CAN_RECOVERY_FAILURES
+    assert api._can_failure_streak == state_constants.CAN_RECOVERY_FAILURES
 
     with api._motor_command_gate, api._experiment_lock:
         api._experiment_session_id = None
@@ -1036,7 +1037,7 @@ def test_manual_power_off_cuts_gpio_when_can_io_lock_is_stuck(monkeypatch) -> No
     api.motion_runtime = SimpleNamespace(deactivate_all=lambda: None)
     api._motor_power_service = api._build_motor_power_service()
     api.io_lock.acquire()
-    monkeypatch.setattr(control_api_module, "POWER_CUT_IO_LOCK_TIMEOUT", 0.01)
+    monkeypatch.setattr(state_constants, "POWER_CUT_IO_LOCK_TIMEOUT", 0.01)
     try:
         result = api._motor_power_service._set_power_unlocked(False, manual_confirmation=True)
     finally:
@@ -1207,7 +1208,7 @@ def test_motor_power_observation_time_starts_after_gpio_read(
             _Clock.now += 0.2
             return GpioState(pin=17, physical_level=1, logical_on=True, raw="GPIO17 high")
 
-    monkeypatch.setattr(control_api_module, "time", _Clock)
+    monkeypatch.setattr(state_power, "time", _Clock)
     api._motor_power_stop = _StopAfterOneRead()
     api.motor_power = _SlowGpio()
 
@@ -1988,9 +1989,9 @@ def test_paced_loop_holds_endpoint_readback_until_the_last_frame_left(monkeypatc
         with pacer.lock:
             captures.append(len(pacer.pending))
         api._motion_control_stop.set()
-        raise control_api_module.CanTimeout("stop the test loop")
+        raise state_motion_loop.CanTimeout("stop the test loop")
 
-    monkeypatch.setattr(control_api_module, "capture_motion_feedback_cycle", capture)
+    monkeypatch.setattr(state_motion_loop, "capture_motion_feedback_cycle", capture)
     api.motion_runtime.set_waypoints([{1: 0.5, 2: 0.5}], requested_duration_seconds=0.2)
     loop = threading.Thread(target=api._motion_control_loop, daemon=True)
     loop.start()
@@ -2067,9 +2068,9 @@ def test_pacer_start_honours_the_kill_switch_and_records_its_scheduling(monkeypa
     read_fd, write_fd = os.pipe()
     bus = SimpleNamespace(fileno=lambda: write_fd)
     try:
-        monkeypatch.setenv(control_api_module.F5_PACER_ENV, "0")
+        monkeypatch.setenv(state_constants.F5_PACER_ENV, "0")
         assert api._start_f5_pacer(bus) is None
-        monkeypatch.delenv(control_api_module.F5_PACER_ENV)
+        monkeypatch.delenv(state_constants.F5_PACER_ENV)
         pacer = api._start_f5_pacer(bus)
         assert pacer is not None
         try:
@@ -2597,7 +2598,7 @@ def test_status_snapshot_exposes_owner_epoch_and_clock(monkeypatch) -> None:
     )
     api._encoder_feedback_payload = lambda: {}
     api.runtime_identity = {"process_instance_id": TEST_CONTROL_OWNER_ID}
-    monkeypatch.setattr(control_api_module, "_read_imu_observer_status", lambda: {})
+    monkeypatch.setattr(state_diagnostics, "_read_imu_observer_status", lambda: {})
 
     snapshot = api.status_snapshot()
 
@@ -2608,7 +2609,7 @@ def test_status_snapshot_exposes_owner_epoch_and_clock(monkeypatch) -> None:
 
     api.status_snapshot = lambda: dict(snapshot)
     api._status_response_cache = control_api_module.StatusResponseCache(api._build_status_response, ttl_seconds=0.0)
-    monkeypatch.setattr(control_api_module, "camera_status", lambda: {})
+    monkeypatch.setattr(state_helpers, "camera_status", lambda: {})
     server, thread, base_url = _serve_api(api)
     try:
         with urlopen(f"{base_url}/api/status", timeout=2) as response:
@@ -3016,7 +3017,7 @@ def test_background_status_refresh_suppresses_poll_producer_only_during_capture(
             "sequence": 1,
         }
 
-    monkeypatch.setattr(control_api_module, "read_raw_encoder_observation", read_raw_observation)
+    monkeypatch.setattr(state_motion_loop, "read_raw_encoder_observation", read_raw_observation)
 
     snapshot = api.motor_status()
 
@@ -3042,7 +3043,7 @@ def test_reserved_status_read_preserves_prior_inflight_poll_sample(monkeypatch: 
         calls.append(request_next)
         return prior_sample
 
-    monkeypatch.setattr(control_api_module, "read_raw_encoder_observation", read_raw_observation)
+    monkeypatch.setattr(state_motion_loop, "read_raw_encoder_observation", read_raw_observation)
 
     observed = api._raw_encoder_observation(
         object(), 1, timeout=0.01, request_next=True
@@ -3365,7 +3366,7 @@ def test_status_loop_survives_a_failing_bus_recycle(monkeypatch, failure) -> Non
         raise failure
 
     api, iterations = _status_loop_api(recycle)
-    monkeypatch.setattr(control_api_module, "STATUS_REFRESH_INTERVAL", 0.001)
+    monkeypatch.setattr(state_constants, "STATUS_REFRESH_INTERVAL", 0.001)
     thread = threading.Thread(target=api._status_loop, daemon=True)
     thread.start()
     for _ in range(100):
@@ -3380,7 +3381,7 @@ def test_status_loop_survives_a_failing_bus_recycle(monkeypatch, failure) -> Non
 def test_failed_recycle_consumes_its_attempt_instead_of_retrying_every_refresh() -> None:
     api = object.__new__(ApiState)
     api._transport_lock = threading.Lock()
-    api._can_failure_streak = control_api_module.CAN_RECOVERY_FAILURES
+    api._can_failure_streak = state_constants.CAN_RECOVERY_FAILURES
     api._can_transport_state = "degraded"
     api._motor_command_gate = threading.Lock()
     api._experiment_lock = threading.Lock()
@@ -3408,7 +3409,7 @@ def test_failed_recycle_consumes_its_attempt_instead_of_retrying_every_refresh()
 def test_failed_recycle_backs_off_before_the_next_attempt(monkeypatch) -> None:
     api = object.__new__(ApiState)
     api._transport_lock = threading.Lock()
-    api._can_failure_streak = control_api_module.CAN_RECOVERY_FAILURES
+    api._can_failure_streak = state_constants.CAN_RECOVERY_FAILURES
     api._can_transport_state = "degraded"
     api._motor_command_gate = threading.Lock()
     api._experiment_lock = threading.Lock()
@@ -3427,11 +3428,11 @@ def test_failed_recycle_backs_off_before_the_next_attempt(monkeypatch) -> None:
     clock = [1000.0]
     monkeypatch.setattr(control_api_module.time, "monotonic", lambda: clock[0])
     api._recycle_bus_if_needed(payload)
-    api._can_failure_streak = control_api_module.CAN_RECOVERY_FAILURES
+    api._can_failure_streak = state_constants.CAN_RECOVERY_FAILURES
     api._recycle_bus_if_needed(payload)
     assert drops == [1], "inside the backoff window the recycle is not retried"
-    clock[0] += control_api_module.CAN_RECYCLE_RETRY_BACKOFF_SECONDS + 1
-    api._can_failure_streak = control_api_module.CAN_RECOVERY_FAILURES
+    clock[0] += state_constants.CAN_RECYCLE_RETRY_BACKOFF_SECONDS + 1
+    api._can_failure_streak = state_constants.CAN_RECOVERY_FAILURES
     api._recycle_bus_if_needed(payload)
     assert drops == [1, 1]
 
@@ -3493,7 +3494,7 @@ def _status_api(monkeypatch, pad: int = 4000):
 
     api.status_snapshot = snapshot
     api._status_response_cache = control_api_module.StatusResponseCache(api._build_status_response, ttl_seconds=60.0)
-    monkeypatch.setattr(control_api_module, "camera_status", lambda: {})
+    monkeypatch.setattr(state_helpers, "camera_status", lambda: {})
     return api, builds
 
 

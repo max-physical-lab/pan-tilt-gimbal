@@ -8,6 +8,7 @@ from pathlib import Path
 
 from gimbal_control_api import ApiState
 from gimbal_imu_observer import ImuSample, Observer
+from control_runtime import state_experiment_capture
 
 
 def test_api_and_observer_complete_request_id_bound_capture_handshake(
@@ -18,10 +19,10 @@ def test_api_and_observer_complete_request_id_bound_capture_handshake(
     capture_root = tmp_path / "captures"
     request_path = runtime_dir / "experiment-capture-request.json"
     status_path = runtime_dir / "experiment-capture-status.json"
-    monkeypatch.setattr("gimbal_control_api.IMU_EXPERIMENT_CAPTURE_REQUEST_PATH", request_path)
-    monkeypatch.setattr("gimbal_control_api.IMU_EXPERIMENT_CAPTURE_STATUS_PATH", status_path)
-    monkeypatch.setattr("gimbal_control_api.EXPERIMENT_CAPTURE_COMMAND_TIMEOUT", 1.0)
-    monkeypatch.setattr("gimbal_control_api.EXPERIMENT_CAPTURE_POLL_SECONDS", 0.001)
+    monkeypatch.setattr(state_experiment_capture, "IMU_EXPERIMENT_CAPTURE_REQUEST_PATH", request_path)
+    monkeypatch.setattr(state_experiment_capture, "IMU_EXPERIMENT_CAPTURE_STATUS_PATH", status_path)
+    monkeypatch.setattr(state_experiment_capture, "EXPERIMENT_CAPTURE_COMMAND_TIMEOUT", 1.0)
+    monkeypatch.setattr(state_experiment_capture, "EXPERIMENT_CAPTURE_POLL_SECONDS", 0.001)
 
     api = object.__new__(ApiState)
     api._experiment_lock = threading.RLock()

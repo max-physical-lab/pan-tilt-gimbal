@@ -14,13 +14,9 @@ from collections import deque
 from pathlib import Path
 from typing import Any, Callable
 
-from gimbalctl.hardware.fan import (
-    NIDEC_GATE_PWM_HZ_CHOICES,
-    NIDEC_PWM_GPIO,
-    PWM_PERIOD_NS,
-    FanController,
-    hardware_pwm,
-)
+from gimbalctl.hardware.fan import FanController
+from gimbalctl.hardware.fan_constants import NIDEC_GATE_PWM_HZ_CHOICES, NIDEC_PWM_GPIO, PWM_PERIOD_NS
+from gimbalctl.hardware.fan_outputs import hardware_pwm
 
 KINDS = ("motor", "host")
 MOTOR_STALL_PERCENT = 12  # bench: the Nidec fans stop at or below ~10-12 % duty

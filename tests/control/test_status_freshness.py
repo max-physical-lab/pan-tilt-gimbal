@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import pytest
 
-from gimbal_control_api import _status_refreshing_snapshot
+from control_runtime.state_helpers import _status_refreshing_snapshot
 
 
 @pytest.mark.parametrize(

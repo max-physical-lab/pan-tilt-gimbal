@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from gimbal_control_api import _read_imu_observer_status  # noqa: E402
+from control_runtime.state_diagnostics import _read_imu_observer_status  # noqa: E402
 
 
 def _status_payload(status_monotonic: float) -> dict[str, object]:
