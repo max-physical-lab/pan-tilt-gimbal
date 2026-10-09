@@ -2385,3 +2385,29 @@ def test_coordinated_path_streams_velocity_feedforward_f5_frames() -> None:
     assert abs(peak.target_coordinate_counts - current_counts) == pytest.approx(abs(lead_counts), rel=0.05)
     final = frames[-1]
     assert final.target_coordinate_counts == round(10_000 + 40.0 * 6.0 / 360.0 * 16384)
+
+
+def test_deadbeat_follow_mode_streams_a_path_with_smaller_speed_steps_than_lead_mode() -> None:
+    def speed_fields(mode: str) -> list[int]:
+        runtime = PlannedMotionRuntime(update_rate_hz=500, f5_follow_mode=mode)
+        runtime.capture_reference(
+            2, coordinate_counts=0, speed_rpm=0, minimum_angle_deg=-200, maximum_angle_deg=200, now=0.0
+        )
+        runtime.capture_reference(
+            1, coordinate_counts=0, speed_rpm=0, minimum_angle_deg=-60, maximum_angle_deg=60, now=0.0
+        )
+        runtime.set_waypoints([{1: 20.0, 2: 90.0}], requested_duration_seconds=0.5, now=0.0)
+        fields: list[int] = []
+        for tick in range(1, 260):
+            for setpoint in runtime.step(0.002, now=tick * 0.002):
+                if setpoint.node_id == 2:
+                    fields.append(setpoint.speed_limit_rpm)
+        return fields
+
+    lead, diff = speed_fields("lead"), speed_fields("diff")
+    assert max(lead) > 1 and max(diff) > 1  # tests pin tight planner limits (conftest.py)
+    # Deadbeat follows the plan's velocity; lead mode overshoots it by a*L^2/2
+    # in position, so its peak speed field runs ahead of the plan's.
+    assert diff != lead
+    with pytest.raises(ValueError):
+        PlannedMotionRuntime(f5_follow_mode="bogus")

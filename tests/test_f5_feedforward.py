@@ -154,3 +154,70 @@ def test_lead_is_two_periods_with_a_jitter_floor() -> None:
     assert stream_lead_seconds(10) == pytest.approx(0.200)
     assert stream_lead_seconds(100) == pytest.approx(0.030)
     assert stream_lead_seconds(500) == pytest.approx(0.030)
+
+
+def _simulate(mode: str, *, total_counts: float = 40_000.0, duration: float = 0.5, rate: float = 500.0):
+    """Drive a follower along a quintic plan; return the modelled reference error series."""
+
+    from gimbalctl.f5_feedforward import F5FeedforwardFollower, stream_lead_seconds
+
+    def plan(t: float) -> float:
+        s = min(1.0, max(0.0, t / duration))
+        return total_counts * (10 * s**3 - 15 * s**4 + 6 * s**5)
+
+    follower = F5FeedforwardFollower()
+    period = 1.0 / rate
+    lead = stream_lead_seconds(rate)
+    errors = []
+    for k in range(int((duration + 0.2) * rate)):
+        t = k * period
+        if follower.modelled_position_counts is not None:
+            follower._advance_model(t)  # noqa: SLF001 - read the model at the frame start
+        reference = follower.modelled_position_counts
+        errors.append(0.0 if reference is None else reference - plan(t))
+        kwargs = {}
+        if mode == "diff":
+            kwargs = {"track_counts": plan(t + period), "track_seconds": period}
+        follower.command(
+            now=t,
+            current_counts=plan(t),
+            lead_counts=plan(t + lead),
+            lead_seconds=lead,
+            motor_subdivision=16,
+            max_speed_field=3000,
+            **kwargs,
+        )
+    return errors
+
+
+def test_deadbeat_mode_keeps_the_drive_reference_on_the_plan_where_lead_mode_runs_ahead() -> None:
+    lead_error = max(abs(e) for e in _simulate("lead"))
+    diff_error = max(abs(e) for e in _simulate("diff"))
+    # Lead mode overshoots by about a*L^2/2 at peak acceleration; deadbeat only
+    # carries the integer-rpm quantization (under a count out of 40 000).
+    assert lead_error > 300
+    assert diff_error < 5
+
+
+def test_deadbeat_mode_stops_exactly_at_the_end_and_never_runs_past_the_fence() -> None:
+    from gimbalctl.f5_feedforward import F5FeedforwardFollower
+
+    follower = F5FeedforwardFollower()
+    command = follower.command(
+        now=0.0, current_counts=0.0, lead_counts=2000.0, lead_seconds=0.03,
+        motor_subdivision=16, max_speed_field=3000, track_counts=100.0, track_seconds=0.002,
+    )
+    assert command.target_counts == 2000  # the fence is the 30 ms point
+    # Tracked point behind the model (reversal): aim at the point, not at the fence.
+    reverse = follower.command(
+        now=0.002, current_counts=0.0, lead_counts=2000.0, lead_seconds=0.03,
+        motor_subdivision=16, max_speed_field=3000, track_counts=-50.0, track_seconds=0.002,
+    )
+    assert reverse.target_counts == -50
+    # At rest on the target: nothing to chase.
+    follower.note_stationary_target(500, now=1.0)
+    rest = follower.command(
+        now=1.002, current_counts=500.0, lead_counts=500.0, lead_seconds=0.03,
+        motor_subdivision=16, max_speed_field=3000, track_counts=500.0, track_seconds=0.002,
+    )
+    assert rest.target_counts == 500 and follower._velocity == 0.0  # noqa: SLF001

@@ -130,6 +130,8 @@ class F5FeedforwardFollower:
         lead_seconds: float,
         motor_subdivision: int,
         max_speed_field: int,
+        track_counts: float | None = None,
+        track_seconds: float | None = None,
     ) -> F5StreamCommand:
         """Return this tick's F5 target and integer speed field.
 
@@ -138,6 +140,13 @@ class F5FeedforwardFollower:
         The speed field is quantized exactly as the drive receives it (motor
         RPM x subdivision / 16, at least 1, at most ``max_speed_field``) and
         the model integrates that quantized speed.
+
+        ``track_counts`` / ``track_seconds`` select the deadbeat mode: the
+        speed field is the finite difference that carries the modelled drive
+        reference onto the planner position ``track_seconds`` ahead (one frame),
+        so the reference follows the plan instead of low-pass filtering it;
+        ``lead_counts`` then only serves as a fence the drive stops at if the
+        next frame is late.
         """
 
         if not (math.isfinite(now) and math.isfinite(current_counts) and math.isfinite(lead_counts)):
@@ -160,7 +169,14 @@ class F5FeedforwardFollower:
             self._advance_model(now)
         target = round(lead_counts)
         gap = target - self._position
-        desired_rpm = abs(gap) / lead_seconds * 60.0 / COUNTS_PER_MOTOR_REVOLUTION
+        speed_gap, speed_seconds = gap, lead_seconds
+        if track_counts is not None and track_seconds is not None and track_seconds > 0:
+            speed_gap, speed_seconds = track_counts - self._position, track_seconds
+            if not (speed_gap * gap > 0 and abs(gap) >= abs(speed_gap)):
+                # The fence must lie beyond the tracked point in the same
+                # direction; otherwise (reversal, rounding) aim at the point.
+                target = round(track_counts)
+        desired_rpm = abs(speed_gap) / speed_seconds * 60.0 / COUNTS_PER_MOTOR_REVOLUTION
         speed_field = min(
             max_speed_field,
             max(1, round(desired_rpm * motor_subdivision / F5_SPEED_PARAMETER_BASE_SUBDIVISION)),
@@ -168,6 +184,6 @@ class F5FeedforwardFollower:
         motor_rpm = speed_field * F5_SPEED_PARAMETER_BASE_SUBDIVISION / motor_subdivision
         self._target = float(target)
         self._velocity = (
-            math.copysign(motor_rpm * COUNTS_PER_MOTOR_REVOLUTION / 60.0, gap) if gap else 0.0
+            math.copysign(motor_rpm * COUNTS_PER_MOTOR_REVOLUTION / 60.0, speed_gap) if speed_gap else 0.0
         )
         return F5StreamCommand(target_counts=target, speed_field=speed_field)

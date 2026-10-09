@@ -291,6 +291,8 @@ POSITION_CONTROL_SPIN_WINDOW_SECONDS = 0.00025
 GIL_SWITCH_INTERVAL_SECONDS = 0.0005
 # "0" keeps every F5 write in this process (the pre-pacer write-first loop).
 F5_PACER_ENV = "GIMBAL_F5_PACER"
+# "diff" selects the deadbeat F5 speed field (see PlannedMotionRuntime); default "lead".
+F5_FOLLOW_ENV = "GIMBAL_F5_FOLLOW"
 # One serialized /api/status shared by every poller (panel, TFT, fan, IMU); any
 # mutation or recorded event invalidates it, so reads after writes are fresh.
 STATUS_RESPONSE_TTL_SECONDS = 1.0
@@ -617,7 +619,7 @@ class ApiState:
         )
         self._can_enabled_lock = threading.RLock()
         self._control_priority = threading.Event()
-        self.motion_runtime = PlannedMotionRuntime()
+        self.motion_runtime = PlannedMotionRuntime(f5_follow_mode=os.environ.get(F5_FOLLOW_ENV, "lead"))
         self._position_command_writer = PositionCommandWriter(
             is_current=lambda setpoint: self.motion_runtime.is_current(setpoint),
             send_position=lambda bus, setpoint, timeout: self._send_position_setpoint(

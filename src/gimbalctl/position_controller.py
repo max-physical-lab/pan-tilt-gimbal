@@ -47,6 +47,8 @@ class CoordinatedPathTick:
     moving_axes: tuple[int, ...]
     references: Mapping[int, MotionReference]
     lead_positions: Mapping[int, float]
+    # The same curve one step (the tick's dt) ahead, for deadbeat F5 speed fields.
+    next_positions: Mapping[int, float]
     targets: Mapping[int, float]
     duration_seconds: float
     remaining_seconds: float
@@ -333,6 +335,9 @@ class PositionController:
                 min(planner.duration_seconds, self._waypoint_elapsed_seconds + lead_seconds)
             )
         )
+        next_samples = planner.sample(
+            min(planner.duration_seconds, self._waypoint_elapsed_seconds + dt_seconds)
+        )
         remaining = max(0.0, planner.duration_seconds - self._waypoint_elapsed_seconds)
         normalized_progress = min(
             1.0,
@@ -386,6 +391,9 @@ class PositionController:
             references=references,
             lead_positions={
                 node_id: lead_samples[node_id][0] for node_id in references
+            },
+            next_positions={
+                node_id: next_samples[node_id][0] for node_id in references
             },
             targets=targets,
             duration_seconds=planner.duration_seconds,
