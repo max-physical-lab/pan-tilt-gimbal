@@ -26,7 +26,7 @@ ROOT = Path(__file__).parents[2]
 sys.path.insert(0, str(ROOT / "tools"))
 from gimbal_panel import Handler  # noqa: E402
 from tools.release import deploy_tft_status as deploy  # noqa: E402
-from tools.release import gimbal_release as release  # noqa: E402
+from tools.release import release_paths  # noqa: E402
 
 
 _SPEC = importlib.util.spec_from_file_location("gimbal_tft_display_mirror_test", ROOT / "tools" / "gimbal_tft_display.py")
@@ -55,7 +55,7 @@ def _png_chunks(payload: bytes) -> list[tuple[bytes, bytes]]:
 
 
 def test_tft_runtime_package_closure_imports_all_transitive_renderer_modules(tmp_path: Path) -> None:
-    assert release.TFT_DISPLAY_PACKAGE_ARTIFACTS == deploy.DISPLAY_PACKAGE_ARTIFACTS
+    assert release_paths.TFT_DISPLAY_PACKAGE_ARTIFACTS == deploy.DISPLAY_PACKAGE_ARTIFACTS
     for artifact in deploy.DISPLAY_PACKAGE_ARTIFACTS:
         relative_path = PurePosixPath(artifact).relative_to("src")
         destination = tmp_path / relative_path
@@ -540,7 +540,7 @@ def test_tft_package_hash_covers_every_runtime_module() -> None:
     ).encode("ascii")).hexdigest()
     assert package_hash == expected
     assert set(deploy.DISPLAY_PACKAGE_ARTIFACTS).issubset(deploy.ARTIFACT_PATHS)
-    assert release.TFT_DISPLAY_PACKAGE_ARTIFACTS == deploy.DISPLAY_PACKAGE_ARTIFACTS
+    assert release_paths.TFT_DISPLAY_PACKAGE_ARTIFACTS == deploy.DISPLAY_PACKAGE_ARTIFACTS
 
 
 def test_renderer_reports_the_same_package_hash_as_the_release_adapter() -> None:

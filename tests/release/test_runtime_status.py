@@ -9,15 +9,19 @@ import subprocess
 
 import pytest
 
-from tools.release import gimbal_release as release
 from tools.release import status as release_status
 from tools.release import status_identity
 from tools.release import deploy_imu_observer as observer_deploy
 from tools.release import runtime_status
+from tools.release import release_components
+from tools.release import release_helpers
+from tools.release import release_manifest
+from tools.release import release_paths
+from release_namespace import set_release
 
 
 def test_tailnet_panel_status_inventory_matches_release_artifacts() -> None:
-    assert runtime_status.COMPONENTS["tailnet-panel"]["artifacts"] == release.TAILNET_PANEL_ARTIFACTS
+    assert runtime_status.COMPONENTS["tailnet-panel"]["artifacts"] == release_paths.TAILNET_PANEL_ARTIFACTS
     assert "web/system.html" in runtime_status.COMPONENTS["tailnet-panel"]["artifacts"]
     assert "web/motor/stop-requests.mjs" in runtime_status.COMPONENTS["tailnet-panel"]["artifacts"]
     assert "web/core/control-client.mjs" in runtime_status.COMPONENTS["tailnet-panel"]["artifacts"]
@@ -39,7 +43,7 @@ def test_control_runtime_status_inventory_matches_release_artifacts() -> None:
     assert "src/gimbalctl/service/status_response_cache.py" in artifacts
     assert "tools/gimbal_camera_host.py" in artifacts
     assert "tools/control_runtime/encoder_poll_capture_routes.py" in artifacts
-    assert artifacts == release.CONTROL_RUNTIME_ARTIFACTS
+    assert artifacts == release_paths.CONTROL_RUNTIME_ARTIFACTS
 
 
 def _git(root: Path, *args: str) -> str:
@@ -165,6 +169,15 @@ TAILNET_PANEL_ARTIFACTS = (*TAILNET_PANEL_RUNTIME_ARTIFACTS, TAILNET_PANEL_UNIT)
     assert status_identity.artifact_order_from_source(source, "tailnet-panel") == (
         "src/gimbalctl/__init__.py", "tools/panel.py", "deploy/panel.service",
     )
+
+
+def test_release_artifact_order_resolves_constants_defined_in_a_companion_module() -> None:
+    pins = b'FAN_CONTROL_ENGINE = "tools/release/deploy_fan_api.py"\n'
+    paths = b'FAN_CONTROL_ARTIFACTS = ("tools/gimbal_fan_api.py", FAN_CONTROL_ENGINE)\n'
+    assert status_identity.artifact_order_from_source(paths, "fan-control", pins) == (
+        "tools/gimbal_fan_api.py", "tools/release/deploy_fan_api.py",
+    )
+    assert status_identity.artifact_order_from_source(paths, "fan-control") is None
 
 
 def test_legacy_release_backtrace_requires_release_id_and_full_hashes() -> None:
@@ -456,7 +469,7 @@ def test_status_sends_the_exact_pinned_helper_bytes_to_sudo(tmp_path: Path, monk
 def test_old_manifest_verify_uses_its_pinned_git_snapshot_not_current_path_map(
     tmp_path: Path, monkeypatch
 ) -> None:
-    root = tmp_path / release.REPOSITORY_NAME
+    root = tmp_path / release_components.REPOSITORY_NAME
     files = {"docs/old-release.md": ("100644", b"historical\n")}
     git = type("FakeGitForPinnedVerify", (), {
         "resolve_commit": lambda _self, value: "a" * 40 if value == "base" else "b" * 40,
@@ -465,8 +478,8 @@ def test_old_manifest_verify_uses_its_pinned_git_snapshot_not_current_path_map(
         "changed_paths": lambda _self, _base, _commit: [("A", "docs/old-release.md")],
         "file_at": lambda _self, _commit, path: files.get(path),
     })()
-    manifest = release.build_manifest(root, "base", git=git, created_at_utc="2026-10-03T00:00:00Z")
-    monkeypatch.setattr(release, "GitRepository", lambda _root: git)
-    monkeypatch.setattr(release, "component_for_path", lambda _path: (_ for _ in ()).throw(release.ReleaseError("new path map")))
+    manifest = release_manifest.build_manifest(root, "base", git=git, created_at_utc="2026-10-03T00:00:00Z")
+    set_release(monkeypatch, "GitRepository", lambda _root: git)
+    set_release(monkeypatch, "component_for_path", lambda _path: (_ for _ in ()).throw(release_helpers.ReleaseError("new path map")))
 
-    release.revalidate_manifest(root, manifest, check_dirty=False, for_verify=True, git=git)
+    release_manifest.revalidate_manifest(root, manifest, check_dirty=False, for_verify=True, git=git)

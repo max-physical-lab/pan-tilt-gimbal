@@ -22,9 +22,25 @@ from tools.release import deploy_fan_api as fan_control_deploy
 from tools.release import gimbal_release as release
 from tools.release import deploy_tft_status as gimbal_tft_status_deploy
 from gimbalctl.can import f5_pacer_constants
+from tools.release import release_adapters
+from tools.release import release_apply
+from tools.release import release_components
+from tools.release import release_firmware
+from tools.release import release_git
+from tools.release import release_helpers
+from tools.release import release_manifest
+from tools.release import release_paths
+from tools.release import release_pins
+from tools.release import release_preflight
+from tools.release import release_recovery
+from tools.release import release_remote
+from tools.release import release_rollback
+from tools.release import release_verify
+from tools.release import retired_paths
+from release_namespace import patch_release, set_release
 
 
-COMMIT = release.APPROVED_MIGRATION_COMMIT
+COMMIT = release_pins.APPROVED_MIGRATION_COMMIT
 BASE = "0" * 40
 OTHER_COMMIT = "b" * 40
 OTHER_HEAD = "c" * 40
@@ -238,47 +254,47 @@ def _index_constant(root: Path, path: str, name: str) -> str:
 
 
 def test_approved_tft_migration_deployer_hash_matches_repository_source() -> None:
-    deployer = Path(__file__).parents[2] / release.MIGRATION_DEPLOYER
-    assert hashlib.sha256(deployer.read_bytes()).hexdigest() == release.APPROVED_MIGRATION_DEPLOYER_SHA256
+    deployer = Path(__file__).parents[2] / release_pins.MIGRATION_DEPLOYER
+    assert hashlib.sha256(deployer.read_bytes()).hexdigest() == release_pins.APPROVED_MIGRATION_DEPLOYER_SHA256
 
 
 def test_approved_tailnet_panel_deployer_hash_matches_repository_source() -> None:
-    deployer = Path(__file__).parents[2] / release.TAILNET_PANEL_DEPLOYER
-    assert hashlib.sha256(deployer.read_bytes()).hexdigest() == release.APPROVED_TAILNET_PANEL_DEPLOYER_SHA256
+    deployer = Path(__file__).parents[2] / release_pins.TAILNET_PANEL_DEPLOYER
+    assert hashlib.sha256(deployer.read_bytes()).hexdigest() == release_pins.APPROVED_TAILNET_PANEL_DEPLOYER_SHA256
 
 
 def test_approved_imu_observer_release_wrapper_hash_matches_repository_source() -> None:
-    deployer = Path(__file__).parents[2] / release.IMU_OBSERVER_DEPLOYER
-    assert hashlib.sha256(deployer.read_bytes()).hexdigest() == release.APPROVED_IMU_OBSERVER_DEPLOYER_SHA256
+    deployer = Path(__file__).parents[2] / release_pins.IMU_OBSERVER_DEPLOYER
+    assert hashlib.sha256(deployer.read_bytes()).hexdigest() == release_pins.APPROVED_IMU_OBSERVER_DEPLOYER_SHA256
 
 
 def test_approved_tft_status_adapter_hash_matches_repository_source() -> None:
-    deployer = Path(__file__).parents[2] / release.TFT_STATUS_DEPLOYER
-    assert hashlib.sha256(deployer.read_bytes()).hexdigest() == release.APPROVED_TFT_STATUS_DEPLOYER_SHA256
+    deployer = Path(__file__).parents[2] / release_pins.TFT_STATUS_DEPLOYER
+    assert hashlib.sha256(deployer.read_bytes()).hexdigest() == release_pins.APPROVED_TFT_STATUS_DEPLOYER_SHA256
 
 
 def test_approved_camera_stream_adapter_hashes_match_candidate_index() -> None:
     root = Path(__file__).parents[2]
-    wrapper = _index_blob(root, release.CAMERA_STREAM_DEPLOYER)
-    engine = _index_blob(root, release.CAMERA_STREAM_ENGINE)
-    approved_wrapper = _index_constant(root, "tools/release/gimbal_release.py", "APPROVED_CAMERA_STREAM_DEPLOYER_SHA256")
-    approved_engine = _index_constant(root, "tools/release/gimbal_release.py", "APPROVED_CAMERA_STREAM_ENGINE_SHA256")
-    assert approved_wrapper == release.APPROVED_CAMERA_STREAM_DEPLOYER_SHA256
-    assert approved_engine == release.APPROVED_CAMERA_STREAM_ENGINE_SHA256
+    wrapper = _index_blob(root, release_pins.CAMERA_STREAM_DEPLOYER)
+    engine = _index_blob(root, release_pins.CAMERA_STREAM_ENGINE)
+    approved_wrapper = _index_constant(root, "tools/release/release_pins.py", "APPROVED_CAMERA_STREAM_DEPLOYER_SHA256")
+    approved_engine = _index_constant(root, "tools/release/release_pins.py", "APPROVED_CAMERA_STREAM_ENGINE_SHA256")
+    assert approved_wrapper == release_pins.APPROVED_CAMERA_STREAM_DEPLOYER_SHA256
+    assert approved_engine == release_pins.APPROVED_CAMERA_STREAM_ENGINE_SHA256
     assert hashlib.sha256(wrapper).hexdigest() == approved_wrapper
     assert hashlib.sha256(engine).hexdigest() == approved_engine
-    assert release.CAMERA_STREAM_RUNTIME_CHECKS == camera_stream_deploy.RUNTIME_CHECKS
-    assert release.CAMERA_STREAM_PREFLIGHT_CHECKS == camera_stream_deploy.PREFLIGHT_CHECKS
+    assert release_components.CAMERA_STREAM_RUNTIME_CHECKS == camera_stream_deploy.RUNTIME_CHECKS
+    assert release_components.CAMERA_STREAM_PREFLIGHT_CHECKS == camera_stream_deploy.PREFLIGHT_CHECKS
 
 
 def test_approved_control_runtime_adapter_hashes_and_remote_source_match() -> None:
     root = Path(__file__).parents[2]
-    wrapper = _index_blob(root, release.CONTROL_RUNTIME_DEPLOYER)
-    engine = _index_blob(root, release.CONTROL_RUNTIME_ENGINE)
-    approved_wrapper = _index_constant(root, "tools/release/gimbal_release.py", "APPROVED_CONTROL_RUNTIME_DEPLOYER_SHA256")
-    approved_engine = _index_constant(root, "tools/release/gimbal_release.py", "APPROVED_CONTROL_RUNTIME_ENGINE_SHA256")
-    assert approved_wrapper == release.APPROVED_CONTROL_RUNTIME_DEPLOYER_SHA256
-    assert approved_engine == release.APPROVED_CONTROL_RUNTIME_ENGINE_SHA256
+    wrapper = _index_blob(root, release_pins.CONTROL_RUNTIME_DEPLOYER)
+    engine = _index_blob(root, release_pins.CONTROL_RUNTIME_ENGINE)
+    approved_wrapper = _index_constant(root, "tools/release/release_pins.py", "APPROVED_CONTROL_RUNTIME_DEPLOYER_SHA256")
+    approved_engine = _index_constant(root, "tools/release/release_pins.py", "APPROVED_CONTROL_RUNTIME_ENGINE_SHA256")
+    assert approved_wrapper == release_pins.APPROVED_CONTROL_RUNTIME_DEPLOYER_SHA256
+    assert approved_engine == release_pins.APPROVED_CONTROL_RUNTIME_ENGINE_SHA256
     assert hashlib.sha256(wrapper).hexdigest() == approved_wrapper
     assert hashlib.sha256(engine).hexdigest() == approved_engine
     compile(control_runtime_deploy.REMOTE_SOURCE, "<control-runtime-remote>", "exec")
@@ -291,12 +307,12 @@ def test_approved_control_runtime_adapter_hashes_and_remote_source_match() -> No
         and isinstance(node.targets[0], ast.Name)
         and node.targets[0].id in {"ARTIFACTS", "PREFLIGHT_CHECKS", "RUNTIME_CHECKS"}
     }
-    assert tuple(ast.literal_eval(constants["ARTIFACTS"])) == release.CONTROL_RUNTIME_ARTIFACTS
+    assert tuple(ast.literal_eval(constants["ARTIFACTS"])) == release_paths.CONTROL_RUNTIME_ARTIFACTS
     remote_prefight = ast.literal_eval(constants["PREFLIGHT_CHECKS"])
     remote_runtime = ast.literal_eval(constants["RUNTIME_CHECKS"])
-    assert release.CONTROL_RUNTIME_PREFLIGHT_CHECKS == frozenset(remote_prefight)
-    assert release.CONTROL_RUNTIME_RUNTIME_CHECKS == frozenset(remote_runtime)
-    assert release.CONTROL_RUNTIME_ARTIFACTS == control_runtime_deploy.ARTIFACT_PATHS
+    assert release_components.CONTROL_RUNTIME_PREFLIGHT_CHECKS == frozenset(remote_prefight)
+    assert release_components.CONTROL_RUNTIME_RUNTIME_CHECKS == frozenset(remote_runtime)
+    assert release_paths.CONTROL_RUNTIME_ARTIFACTS == control_runtime_deploy.ARTIFACT_PATHS
 
 
 def test_control_runtime_dropin_scopes_phase1_archive_write_access(tmp_path: Path) -> None:
@@ -337,16 +353,16 @@ def test_control_runtime_dropin_scopes_phase1_archive_write_access(tmp_path: Pat
 
 def test_control_runtime_check_sets_match_release_cli_independently_of_pins() -> None:
     remote = _control_runtime_remote_constants("ARTIFACTS", "PREFLIGHT_CHECKS", "RUNTIME_CHECKS")
-    assert tuple(remote["ARTIFACTS"]) == release.CONTROL_RUNTIME_ARTIFACTS
+    assert tuple(remote["ARTIFACTS"]) == release_paths.CONTROL_RUNTIME_ARTIFACTS
     assert len(remote["RUNTIME_CHECKS"]) == len(set(remote["RUNTIME_CHECKS"]))
-    assert frozenset(remote["RUNTIME_CHECKS"]) == release.CONTROL_RUNTIME_RUNTIME_CHECKS
-    assert frozenset(remote["PREFLIGHT_CHECKS"]) == release.CONTROL_RUNTIME_PREFLIGHT_CHECKS
+    assert frozenset(remote["RUNTIME_CHECKS"]) == release_components.CONTROL_RUNTIME_RUNTIME_CHECKS
+    assert frozenset(remote["PREFLIGHT_CHECKS"]) == release_components.CONTROL_RUNTIME_PREFLIGHT_CHECKS
     pacer_checks = {"realtime_priority_limit_is_active", "api_kill_mode_is_control_group"}
-    assert pacer_checks <= release.CONTROL_RUNTIME_RUNTIME_CHECKS
+    assert pacer_checks <= release_components.CONTROL_RUNTIME_RUNTIME_CHECKS
     # Preflight runs the new adapter against the old runtime, which has no RT drop-in yet.
-    assert not pacer_checks & release.CONTROL_RUNTIME_PREFLIGHT_CHECKS
-    pacer = release.CONTROL_RUNTIME_ARTIFACTS.index("src/gimbalctl/can/f5_pacer.py")
-    assert release.CONTROL_RUNTIME_ARTIFACTS[pacer - 1] == "src/gimbalctl/motion/f5_feedforward.py"
+    assert not pacer_checks & release_components.CONTROL_RUNTIME_PREFLIGHT_CHECKS
+    pacer = release_paths.CONTROL_RUNTIME_ARTIFACTS.index("src/gimbalctl/can/f5_pacer.py")
+    assert release_paths.CONTROL_RUNTIME_ARTIFACTS[pacer - 1] == "src/gimbalctl/motion/f5_feedforward.py"
 
 
 def test_control_runtime_rtprio_grant_matches_the_f5_pacer_request() -> None:
@@ -531,7 +547,7 @@ def test_control_runtime_verification_reports_pacer_holder_roles_and_realtime_po
     assert result["checks"]["realtime_priority_limit_is_active"] is True
     assert result["checks"]["api_kill_mode_is_control_group"] is True
     assert result["checks"]["phase1_archive_write_access_is_active"] is True
-    assert set(result["checks"]) == release.CONTROL_RUNTIME_RUNTIME_CHECKS
+    assert set(result["checks"]) == release_components.CONTROL_RUNTIME_RUNTIME_CHECKS
 
     holders["value"] = {"100", "101", "555"}
     result = verify("a" * 64, "b" * 40, {}, baseline=services)
@@ -622,16 +638,16 @@ def test_embedded_control_runtime_manifest_uses_its_pinned_adapter_version() -> 
 
 def test_control_runtime_artifact_closure_covers_api_imports_and_runtime_identity() -> None:
     required_imports = _local_control_api_import_closure()
-    release_artifacts = set(release.CONTROL_RUNTIME_ARTIFACTS)
+    release_artifacts = set(release_paths.CONTROL_RUNTIME_ARTIFACTS)
     assert required_imports <= release_artifacts
     assert "src/gimbalctl/motion_speed_ladder_runtime.py" not in release_artifacts
     assert "src/gimbalctl/motion/studies/speed_ladder_archive.py" in release_artifacts
     assert "src/gimbalctl/motion_duration_study_runtime.py" not in release_artifacts
     assert "src/gimbalctl/f5_speed_scale.py" not in release_artifacts
     assert "src/gimbalctl/motion/studies/duration_archive.py" in release_artifacts
-    for retired in release.RETIRED_CONTROL_RUNTIME_PATHS:
+    for retired in release_paths.RETIRED_CONTROL_RUNTIME_PATHS:
         assert retired not in release_artifacts
-        assert release.component_for_path(retired) == "gimbal-control-runtime"
+        assert release_paths.component_for_path(retired) == "gimbal-control-runtime"
 
     coordinator = "src/gimbalctl/phase1/coordinator.py"
     coordinator_imports = _local_control_api_import_closure(coordinator)
@@ -644,8 +660,8 @@ def test_control_runtime_artifact_closure_covers_api_imports_and_runtime_identit
     assert runnable_phase1_coordinator_sources <= release_artifacts
     assert coordinator_imports <= release_artifacts
 
-    package_artifacts = tuple(path for path in release.CONTROL_RUNTIME_ARTIFACTS if path.startswith("src/gimbalctl/"))
-    assert _control_api_identity_paths() == release.CONTROL_RUNTIME_ARTIFACTS
+    package_artifacts = tuple(path for path in release_paths.CONTROL_RUNTIME_ARTIFACTS if path.startswith("src/gimbalctl/"))
+    assert _control_api_identity_paths() == release_paths.CONTROL_RUNTIME_ARTIFACTS
     assert set(_control_api_identity_paths()) == set(package_artifacts) | {
         "tools/control_runtime/__init__.py",
         "tools/phase1_api/__init__.py",
@@ -694,10 +710,10 @@ def test_control_runtime_artifact_closure_covers_api_imports_and_runtime_identit
         "tools/phase1_api/rate_trial_operation.py",
         "tools/phase1_api/study_candidate_port.py",
     }
-    assert set(package_artifacts) <= release.CONTROL_RUNTIME_PATHS
-    assert release.CONTROL_RUNTIME_ARTIFACTS == control_runtime_deploy.ARTIFACT_PATHS
+    assert set(package_artifacts) <= release_paths.CONTROL_RUNTIME_PATHS
+    assert release_paths.CONTROL_RUNTIME_ARTIFACTS == control_runtime_deploy.ARTIFACT_PATHS
     preflight_evidence = "src/gimbalctl/encoder/stationary_preflight_evidence.py"
-    assert release.component_for_path(preflight_evidence) == "gimbal-control-runtime"
+    assert release_paths.component_for_path(preflight_evidence) == "gimbal-control-runtime"
     assert package_artifacts[package_artifacts.index(preflight_evidence) : package_artifacts.index(
         "src/gimbalctl/encoder/auto_return_capture.py"
     )] == (
@@ -801,8 +817,8 @@ def test_control_runtime_preflight_checks_legacy_speed_ladder_only_during_transi
     payload["gimbal"]["motion_speed_ladder"] = {"state": "running"}
     assert "motion_speed_ladder_idle" not in remote_helpers["api_safety_checks"](payload)
 
-    assert "motion_speed_ladder_idle" in release.CONTROL_RUNTIME_PREFLIGHT_CHECKS
-    assert "motion_speed_ladder_idle" not in release.CONTROL_RUNTIME_RUNTIME_CHECKS
+    assert "motion_speed_ladder_idle" in release_components.CONTROL_RUNTIME_PREFLIGHT_CHECKS
+    assert "motion_speed_ladder_idle" not in release_components.CONTROL_RUNTIME_RUNTIME_CHECKS
 
     # The legacy duration-study guard accepts a retired runtime that omits the
     # field, but any running or malformed legacy report blocks the upgrade.
@@ -817,34 +833,34 @@ def test_control_runtime_preflight_checks_legacy_speed_ladder_only_during_transi
         assert remote_helpers["api_safety_checks"](payload)["motion_duration_study_idle"] is True
     gimbal["motion_duration_study"] = None
     assert remote_helpers["api_safety_checks"](payload)["motion_duration_study_idle"] is False
-    assert "motion_duration_study_idle" in release.CONTROL_RUNTIME_PREFLIGHT_CHECKS
-    assert "motion_duration_study_idle" not in release.CONTROL_RUNTIME_RUNTIME_CHECKS
+    assert "motion_duration_study_idle" in release_components.CONTROL_RUNTIME_PREFLIGHT_CHECKS
+    assert "motion_duration_study_idle" not in release_components.CONTROL_RUNTIME_RUNTIME_CHECKS
 
 
 def test_control_runtime_release_accepts_only_retired_source_deletions(tmp_path: Path) -> None:
-    assert set(control_runtime_deploy.RETIRED_ARTIFACT_PATHS) == release.RETIRED_CONTROL_RUNTIME_PATHS
-    assert not release.RETIRED_CONTROL_RUNTIME_PATHS & set(release.CONTROL_RUNTIME_ARTIFACTS)
+    assert set(control_runtime_deploy.RETIRED_ARTIFACT_PATHS) == release_paths.RETIRED_CONTROL_RUNTIME_PATHS
+    assert not release_paths.RETIRED_CONTROL_RUNTIME_PATHS & set(release_paths.CONTROL_RUNTIME_ARTIFACTS)
     retired_literal = next(
         node for node in ast.parse(control_runtime_deploy.REMOTE_SOURCE).body
         if isinstance(node, ast.Assign) and getattr(node.targets[0], "id", None) == "RETIRED_ARTIFACTS"
     )
-    assert set(ast.literal_eval(retired_literal.value)) == release.RETIRED_CONTROL_RUNTIME_PATHS
+    assert set(ast.literal_eval(retired_literal.value)) == release_paths.RETIRED_CONTROL_RUNTIME_PATHS
     assert "(new_dir / retired).unlink(missing_ok=True)" in control_runtime_deploy.REMOTE_SOURCE
 
     def plan(deleted: set[str]):
-        root = tmp_path / f"plan-{len(deleted)}-{sorted(deleted)[0][-12:]}" / release.REPOSITORY_NAME
+        root = tmp_path / f"plan-{len(deleted)}-{sorted(deleted)[0][-12:]}" / release_components.REPOSITORY_NAME
         root.mkdir(parents=True)
         git, _wrapper, _engine = make_control_runtime_git()
         for path in deleted:
             git.files.pop(path, None)
         git.changes.extend(("D", path) for path in sorted(deleted))
-        manifest = release.build_manifest(root, "base", git=git, created_at_utc="2026-10-05T00:00:00Z")
+        manifest = release_manifest.build_manifest(root, "base", git=git, created_at_utc="2026-10-05T00:00:00Z")
         return next(item for item in manifest["components"] if item["id"] == "gimbal-control-runtime")
 
-    retired = plan(set(release.RETIRED_CONTROL_RUNTIME_PATHS))
+    retired = plan(set(release_paths.RETIRED_CONTROL_RUNTIME_PATHS))
     assert retired["apply_supported"] is True, retired.get("refusal_reasons")
     assert {item["path"] for item in retired["changed_files"] if item["change"] == "D"} == set(
-        release.RETIRED_CONTROL_RUNTIME_PATHS
+        release_paths.RETIRED_CONTROL_RUNTIME_PATHS
     ) if "changed_files" in retired else True
 
     unsupported = plan({"tools/gimbal_control_start_guard.py"})
@@ -853,36 +869,36 @@ def test_control_runtime_release_accepts_only_retired_source_deletions(tmp_path:
 
 
 def _known_failed_apply_manifest(root: Path, git: FakeGit) -> dict:
-    manifest = release.build_manifest(
+    manifest = release_manifest.build_manifest(
         root, "base", git=git, created_at_utc="2026-10-05T00:00:00Z",
         selected_component="gimbal-control-runtime",
     )
     component = next(item for item in manifest["components"] if item["id"] == "gimbal-control-runtime")
     component["transfer_artifacts"] = [
         item for item in component["transfer_artifacts"]
-        if item["path"] != release.FAILED_APPLY_OMITTED_CONTROL_ARTIFACT
+        if item["path"] != release_pins.FAILED_APPLY_OMITTED_CONTROL_ARTIFACT
     ]
     selection = manifest["runtime_selection"]
-    component_sha = hashlib.sha256(release._canonical_json(component)).hexdigest()
+    component_sha = hashlib.sha256(release_helpers._canonical_json(component)).hexdigest()
     selection["component_sha256"] = component_sha
     selection["selection_sha256"] = hashlib.sha256(
-        release._canonical_json({"component_id": "gimbal-control-runtime", "component_sha256": component_sha})
+        release_helpers._canonical_json({"component_id": "gimbal-control-runtime", "component_sha256": component_sha})
     ).hexdigest()
-    manifest["manifest_sha256"] = release._manifest_digest(manifest)
+    manifest["manifest_sha256"] = release_helpers._manifest_digest(manifest)
     return manifest
 
 
 def test_failed_apply_recovery_accepts_only_exact_manifest_and_writes_typed_receipt(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    root = tmp_path / release.REPOSITORY_NAME
+    root = tmp_path / release_components.REPOSITORY_NAME
     root.mkdir()
     git, wrapper, engine = make_control_runtime_git()
-    monkeypatch.setattr(release, "APPROVED_CONTROL_RUNTIME_DEPLOYER_SHA256", hashlib.sha256(wrapper).hexdigest())
-    monkeypatch.setattr(release, "APPROVED_CONTROL_RUNTIME_ENGINE_SHA256", hashlib.sha256(engine).hexdigest())
+    set_release(monkeypatch, "APPROVED_CONTROL_RUNTIME_DEPLOYER_SHA256", hashlib.sha256(wrapper).hexdigest())
+    set_release(monkeypatch, "APPROVED_CONTROL_RUNTIME_ENGINE_SHA256", hashlib.sha256(engine).hexdigest())
     manifest = _known_failed_apply_manifest(root, git)
-    monkeypatch.setattr(release, "FAILED_APPLY_MANIFEST_SHA256", manifest["manifest_sha256"])
-    monkeypatch.setattr(release, "FAILED_APPLY_SOURCE_COMMIT", manifest["commit"])
+    set_release(monkeypatch, "FAILED_APPLY_MANIFEST_SHA256", manifest["manifest_sha256"])
+    set_release(monkeypatch, "FAILED_APPLY_SOURCE_COMMIT", manifest["commit"])
     manifest_path = tmp_path / "failed-apply.json"
     manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
     remote_result = {
@@ -894,43 +910,43 @@ def test_failed_apply_recovery_accepts_only_exact_manifest_and_writes_typed_rece
         "ingress_gate_left_in_place": False,
     }
     with (
-        patch.object(release, "GitRepository", return_value=git),
-        patch.object(release, "_run_control_runtime_adapter", return_value=remote_result) as adapter,
+        patch_release("GitRepository", return_value=git),
+        patch_release("_run_control_runtime_adapter", return_value=remote_result) as adapter,
     ):
-        result = release.recover_failed_control_runtime_apply(manifest_path, root=root)
+        result = release_recovery.recover_failed_control_runtime_apply(manifest_path, root=root)
 
     component = next(item for item in manifest["components"] if item["id"] == "gimbal-control-runtime")
-    expected_rid = release._failed_apply_release_identity(component, manifest["commit"])
+    expected_rid = release_recovery._failed_apply_release_identity(component, manifest["commit"])
     adapter.assert_called_once_with(
         root.resolve(), "recover", component, manifest["commit"], release_id_override=expected_rid
     )
     receipt = result["receipt"]
-    assert receipt["schema"] == release.FAILED_APPLY_RECOVERY_SCHEMA
+    assert receipt["schema"] == release_recovery.FAILED_APPLY_RECOVERY_SCHEMA
     assert receipt["status"] == "recovered"
     assert receipt["failed_release_id"] == expected_rid
-    assert receipt["receipt_sha256"] == release._record_digest(receipt, "receipt_sha256")
+    assert receipt["receipt_sha256"] == release_helpers._record_digest(receipt, "receipt_sha256")
     assert json.loads(Path(result["receipt_path"]).read_text())["receipt_sha256"] == receipt["receipt_sha256"]
 
 
 def test_failed_apply_recovery_refuses_unrecognized_manifest_before_adapter(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    root = tmp_path / release.REPOSITORY_NAME
+    root = tmp_path / release_components.REPOSITORY_NAME
     root.mkdir()
     git, wrapper, engine = make_control_runtime_git()
-    monkeypatch.setattr(release, "APPROVED_CONTROL_RUNTIME_DEPLOYER_SHA256", hashlib.sha256(wrapper).hexdigest())
-    monkeypatch.setattr(release, "APPROVED_CONTROL_RUNTIME_ENGINE_SHA256", hashlib.sha256(engine).hexdigest())
+    set_release(monkeypatch, "APPROVED_CONTROL_RUNTIME_DEPLOYER_SHA256", hashlib.sha256(wrapper).hexdigest())
+    set_release(monkeypatch, "APPROVED_CONTROL_RUNTIME_ENGINE_SHA256", hashlib.sha256(engine).hexdigest())
     manifest = _known_failed_apply_manifest(root, git)
-    monkeypatch.setattr(release, "FAILED_APPLY_MANIFEST_SHA256", "f" * 64)
-    monkeypatch.setattr(release, "FAILED_APPLY_SOURCE_COMMIT", "e" * 40)
+    set_release(monkeypatch, "FAILED_APPLY_MANIFEST_SHA256", "f" * 64)
+    set_release(monkeypatch, "FAILED_APPLY_SOURCE_COMMIT", "e" * 40)
     manifest_path = tmp_path / "other-manifest.json"
     manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
     with (
-        patch.object(release, "GitRepository", return_value=git),
-        patch.object(release, "_run_control_runtime_adapter") as adapter,
-        pytest.raises(release.ReleaseError, match="exact known failed apply"),
+        patch_release("GitRepository", return_value=git),
+        patch_release("_run_control_runtime_adapter") as adapter,
+        pytest.raises(release_helpers.ReleaseError, match="exact known failed apply"),
     ):
-        release.recover_failed_control_runtime_apply(manifest_path, root=root)
+        release_recovery.recover_failed_control_runtime_apply(manifest_path, root=root)
     adapter.assert_not_called()
 
 
@@ -1040,7 +1056,7 @@ def _run_remote_failed_apply_recovery(
     runtime_manifest = manifests / f"{rid}.json"
     sealed_manifest = {"component": "gimbal-control-runtime", "release_id": rid,
                        "source_commit": commit, "artifacts": {str(artifact): digest}}
-    sealed_manifest["manifest_sha256"] = release._record_digest(sealed_manifest, "manifest_sha256")
+    sealed_manifest["manifest_sha256"] = release_helpers._record_digest(sealed_manifest, "manifest_sha256")
     runtime_manifest.write_text(json.dumps(sealed_manifest), encoding="utf-8")
     dropin = root / "control-runtime.conf"
     dropin.write_bytes(b"failed managed drop-in")
@@ -1122,7 +1138,7 @@ def _run_remote_failed_apply_recovery(
         "failed_apply_recovery_preconditions": _load_control_runtime_remote_helpers(
             "failed_apply_recovery_preconditions"
         )["failed_apply_recovery_preconditions"],
-        "verify_seal": lambda value, field: value.get(field) == release._record_digest(value, field),
+        "verify_seal": lambda value, field: value.get(field) == release_helpers._record_digest(value, field),
         "same_service_state": lambda left, right: left == right,
         "root_managed_runtime_manifest": lambda path, value, expected_rid, expected_commit, expected_artifacts: (
             path.is_file() and value.get("release_id") == expected_rid
@@ -1240,22 +1256,22 @@ def test_remote_recovery_reports_success_exit_code_for_recovered_result() -> Non
 
 
 def test_failed_apply_recovery_timeout_is_recorded_unknown(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    root = tmp_path / release.REPOSITORY_NAME
+    root = tmp_path / release_components.REPOSITORY_NAME
     root.mkdir()
     git, wrapper, engine = make_control_runtime_git()
-    monkeypatch.setattr(release, "APPROVED_CONTROL_RUNTIME_DEPLOYER_SHA256", hashlib.sha256(wrapper).hexdigest())
-    monkeypatch.setattr(release, "APPROVED_CONTROL_RUNTIME_ENGINE_SHA256", hashlib.sha256(engine).hexdigest())
+    set_release(monkeypatch, "APPROVED_CONTROL_RUNTIME_DEPLOYER_SHA256", hashlib.sha256(wrapper).hexdigest())
+    set_release(monkeypatch, "APPROVED_CONTROL_RUNTIME_ENGINE_SHA256", hashlib.sha256(engine).hexdigest())
     manifest = _known_failed_apply_manifest(root, git)
-    monkeypatch.setattr(release, "FAILED_APPLY_MANIFEST_SHA256", manifest["manifest_sha256"])
-    monkeypatch.setattr(release, "FAILED_APPLY_SOURCE_COMMIT", manifest["commit"])
+    set_release(monkeypatch, "FAILED_APPLY_MANIFEST_SHA256", manifest["manifest_sha256"])
+    set_release(monkeypatch, "FAILED_APPLY_SOURCE_COMMIT", manifest["commit"])
     manifest_path = tmp_path / "failed-apply-timeout.json"
     manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
     timeout = subprocess.TimeoutExpired("adapter", 180)
     with (
-        patch.object(release, "GitRepository", return_value=git),
-        patch.object(release, "_run_control_runtime_adapter", side_effect=timeout),
+        patch_release("GitRepository", return_value=git),
+        patch_release("_run_control_runtime_adapter", side_effect=timeout),
     ):
-        result = release.recover_failed_control_runtime_apply(manifest_path, root=root)
+        result = release_recovery.recover_failed_control_runtime_apply(manifest_path, root=root)
 
     assert result["receipt"]["status"] == "unknown"
     assert result["receipt"]["evidence"] == {"adapter_error": "TimeoutExpired: Command 'adapter' timed out after 180 seconds"}
@@ -1290,8 +1306,8 @@ def test_control_runtime_requires_fresh_52hz_imu_after_service_restart() -> None
 
 
 def test_imu_observer_release_gate_matches_all_adapter_runtime_checks() -> None:
-    assert release.IMU_OBSERVER_RUNTIME_CHECKS == imu_observer_deploy.RUNTIME_CHECKS
-    assert release.IMU_OBSERVER_PREFLIGHT_CHECKS == imu_observer_deploy.PREFLIGHT_CHECKS
+    assert release_components.IMU_OBSERVER_RUNTIME_CHECKS == imu_observer_deploy.RUNTIME_CHECKS
+    assert release_components.IMU_OBSERVER_PREFLIGHT_CHECKS == imu_observer_deploy.PREFLIGHT_CHECKS
 
 
 VALID_TFT_SOURCE = b"""\
@@ -1374,39 +1390,39 @@ class FakeGit:
 
 def make_migration_git(*, dirty: set[str] | None = None) -> tuple[FakeGit, bytes]:
     deployer_bytes = b"#!/usr/bin/env bash\n# reviewed fixture\n"
-    files = {path: ("100644", (f"fixture artifact: {path}\n".encode())) for path in release.MIGRATION_ARTIFACTS}
+    files = {path: ("100644", (f"fixture artifact: {path}\n".encode())) for path in release_paths.MIGRATION_ARTIFACTS}
     files["tools/gimbal_tft_display.py"] = ("100644", VALID_TFT_SOURCE)
-    files[release.MIGRATION_DEPLOYER] = ("100755", deployer_bytes)
-    paths = [path for path in release.MIGRATION_ARTIFACTS if path not in release.TFT_STATUS_PATHS]
-    paths.append(release.MIGRATION_DEPLOYER)
+    files[release_pins.MIGRATION_DEPLOYER] = ("100755", deployer_bytes)
+    paths = [path for path in release_paths.MIGRATION_ARTIFACTS if path not in release_paths.TFT_STATUS_PATHS]
+    paths.append(release_pins.MIGRATION_DEPLOYER)
     changes = [("M", path) for path in paths]
     return FakeGit(files, changes, dirty=dirty), deployer_bytes
 
 
 def make_tft_status_git(*, dirty: set[str] | None = None) -> tuple[FakeGit, bytes]:
     repository = Path(__file__).parents[2]
-    files = {path: ("100644", (repository / path).read_bytes()) for path in release.TFT_STATUS_ARTIFACTS}
+    files = {path: ("100644", (repository / path).read_bytes()) for path in release_paths.TFT_STATUS_ARTIFACTS}
     base_files = {
         "tools/gimbal_tft_display.py": ("100644", b"previous committed TFT renderer\n"),
         "deploy/units/pan-tilt-gimbal-tft-display.service": ("100644", b"previous committed TFT unit\n"),
     }
-    changes = [("M", path) for path in release.TFT_STATUS_ARTIFACTS]
-    adapter = files[release.TFT_STATUS_DEPLOYER][1]
+    changes = [("M", path) for path in release_paths.TFT_STATUS_ARTIFACTS]
+    adapter = files[release_pins.TFT_STATUS_DEPLOYER][1]
     return FakeGit(files, changes, dirty=dirty, base_files=base_files), adapter
 
 
 def make_tailnet_panel_git(*, dirty: set[str] | None = None) -> tuple[FakeGit, bytes]:
     repository = Path(__file__).parents[2]
-    files = {path: ("100644", (repository / path).read_bytes()) for path in release.TAILNET_PANEL_ARTIFACTS}
-    deployer_bytes = (repository / release.TAILNET_PANEL_DEPLOYER).read_bytes()
-    files[release.TAILNET_PANEL_DEPLOYER] = ("100755", deployer_bytes)
+    files = {path: ("100644", (repository / path).read_bytes()) for path in release_paths.TAILNET_PANEL_ARTIFACTS}
+    deployer_bytes = (repository / release_pins.TAILNET_PANEL_DEPLOYER).read_bytes()
+    files[release_pins.TAILNET_PANEL_DEPLOYER] = ("100755", deployer_bytes)
     changes = [
         ("M", path)
         for path in (
             "tools/gimbal_panel.py",
             "tools/release/deploy_tailnet_panel.py",
-            release.TAILNET_PANEL_UNIT,
-            release.TAILNET_PANEL_DEPLOYER,
+            release_paths.TAILNET_PANEL_UNIT,
+            release_pins.TAILNET_PANEL_DEPLOYER,
         )
     ]
     return FakeGit(files, changes, dirty=dirty), deployer_bytes
@@ -1414,9 +1430,9 @@ def make_tailnet_panel_git(*, dirty: set[str] | None = None) -> tuple[FakeGit, b
 
 def make_imu_observer_git(*, dirty: set[str] | None = None) -> tuple[FakeGit, bytes]:
     repository = Path(__file__).parents[2]
-    files = {path: ("100644", (repository / path).read_bytes()) for path in release.IMU_OBSERVER_ARTIFACTS}
-    deployer_bytes = (repository / release.IMU_OBSERVER_DEPLOYER).read_bytes()
-    files[release.IMU_OBSERVER_DEPLOYER] = ("100755", deployer_bytes)
+    files = {path: ("100644", (repository / path).read_bytes()) for path in release_paths.IMU_OBSERVER_ARTIFACTS}
+    deployer_bytes = (repository / release_pins.IMU_OBSERVER_DEPLOYER).read_bytes()
+    files[release_pins.IMU_OBSERVER_DEPLOYER] = ("100755", deployer_bytes)
     changed_paths = {
         "src/gimbalctl/hardware/imu.py",
         "src/gimbalctl/hardware/imu_stream.py",
@@ -1428,7 +1444,7 @@ def make_imu_observer_git(*, dirty: set[str] | None = None) -> tuple[FakeGit, by
         "tools/imu_observer/capture.py",
         "tools/release/deploy_imu_observer.py",
         "deploy/units/pan-tilt-gimbal-imu-observer-release.conf",
-        release.IMU_OBSERVER_DEPLOYER,
+        release_pins.IMU_OBSERVER_DEPLOYER,
     }
     return FakeGit(files, [("M", path) for path in sorted(changed_paths)], dirty=dirty), deployer_bytes
 
@@ -1437,13 +1453,13 @@ def make_camera_stream_git(*, dirty: set[str] | None = None) -> tuple[FakeGit, b
     repository = Path(__file__).parents[2]
     files = {
         path: ("100644", (repository / path).read_bytes())
-        for path in release.CAMERA_STREAM_ARTIFACTS
+        for path in release_paths.CAMERA_STREAM_ARTIFACTS
     }
-    wrapper = _index_blob(repository, release.CAMERA_STREAM_DEPLOYER)
-    engine = _index_blob(repository, release.CAMERA_STREAM_ENGINE)
-    files[release.CAMERA_STREAM_DEPLOYER] = ("100755", wrapper)
-    files[release.CAMERA_STREAM_ENGINE] = ("100644", engine)
-    paths = (*release.CAMERA_STREAM_ARTIFACTS, release.CAMERA_STREAM_DEPLOYER, release.CAMERA_STREAM_ENGINE)
+    wrapper = _index_blob(repository, release_pins.CAMERA_STREAM_DEPLOYER)
+    engine = _index_blob(repository, release_pins.CAMERA_STREAM_ENGINE)
+    files[release_pins.CAMERA_STREAM_DEPLOYER] = ("100755", wrapper)
+    files[release_pins.CAMERA_STREAM_ENGINE] = ("100644", engine)
+    paths = (*release_paths.CAMERA_STREAM_ARTIFACTS, release_pins.CAMERA_STREAM_DEPLOYER, release_pins.CAMERA_STREAM_ENGINE)
     return FakeGit(files, [("M", path) for path in paths], dirty=dirty), wrapper
 
 
@@ -1451,12 +1467,12 @@ def make_control_runtime_git(*, dirty: set[str] | None = None) -> tuple[FakeGit,
     repository = Path(__file__).parents[2]
     files = {
         path: ("100644", (repository / path).read_bytes())
-        for path in release.CONTROL_RUNTIME_ARTIFACTS
+        for path in release_paths.CONTROL_RUNTIME_ARTIFACTS
     }
-    wrapper = (repository / release.CONTROL_RUNTIME_DEPLOYER).read_bytes()
-    engine = (repository / release.CONTROL_RUNTIME_ENGINE).read_bytes()
-    files[release.CONTROL_RUNTIME_DEPLOYER] = ("100755", wrapper)
-    files[release.CONTROL_RUNTIME_ENGINE] = ("100644", engine)
+    wrapper = (repository / release_pins.CONTROL_RUNTIME_DEPLOYER).read_bytes()
+    engine = (repository / release_pins.CONTROL_RUNTIME_ENGINE).read_bytes()
+    files[release_pins.CONTROL_RUNTIME_DEPLOYER] = ("100755", wrapper)
+    files[release_pins.CONTROL_RUNTIME_ENGINE] = ("100644", engine)
     changed = (
         "src/gimbalctl/motion/axis_calibration.py",
         "src/gimbalctl/motion/speed_units.py",
@@ -1496,8 +1512,8 @@ def make_control_runtime_git(*, dirty: set[str] | None = None) -> tuple[FakeGit,
         "tools/control_runtime/state_status_health.py",
         "tools/control_runtime/state_shutdown.py",
         "tools/control_runtime/state_motor_status.py",
-        release.CONTROL_RUNTIME_DEPLOYER,
-        release.CONTROL_RUNTIME_ENGINE,
+        release_pins.CONTROL_RUNTIME_DEPLOYER,
+        release_pins.CONTROL_RUNTIME_ENGINE,
     )
     return FakeGit(files, [("M", path) for path in changed], dirty=dirty), wrapper, engine
 
@@ -1512,15 +1528,13 @@ def make_panel_and_control_git() -> tuple[FakeGit, bytes, bytes, bytes]:
 
 @pytest.fixture
 def migration_release(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    root = tmp_path / release.REPOSITORY_NAME
+    root = tmp_path / release_components.REPOSITORY_NAME
     root.mkdir()
     git, deployer_bytes = make_migration_git()
-    monkeypatch.setattr(
-        release,
-        "APPROVED_MIGRATION_DEPLOYER_SHA256",
+    set_release(monkeypatch, "APPROVED_MIGRATION_DEPLOYER_SHA256",
         hashlib.sha256(deployer_bytes).hexdigest(),
     )
-    manifest = release.build_manifest(root, "base", git=git, created_at_utc="2026-09-28T00:00:00Z")
+    manifest = release_manifest.build_manifest(root, "base", git=git, created_at_utc="2026-09-28T00:00:00Z")
     return root, git, manifest
 
 
@@ -1545,35 +1559,35 @@ def make_preflight(manifest: dict, *, checks: dict[str, bool] | None = None, cre
         "privileged_read_checks_available",
     }
     result = {
-        "schema": release.PREFLIGHT_SCHEMA,
+        "schema": release_components.PREFLIGHT_SCHEMA,
         "manifest_sha256": manifest["manifest_sha256"],
         "selection_sha256": manifest["runtime_selection"]["selection_sha256"],
-        "ancillary_service_effects": release._selected_runtime_component(manifest)["ancillary_service_effects"],
+        "ancillary_service_effects": release_manifest._selected_runtime_component(manifest)["ancillary_service_effects"],
         "created_at_utc": (created or datetime.now(timezone.utc)).isoformat().replace("+00:00", "Z"),
-        "host": release.LYRA_HOST,
-        "target": release.LYRA_TARGET,
+        "host": release_pins.LYRA_HOST,
+        "target": release_pins.LYRA_TARGET,
         "component_id": "legacy-tft-migration",
         "passed": True,
         "checks": checks if checks is not None else {key: True for key in required},
     }
-    result["preflight_sha256"] = release._record_digest(result, "preflight_sha256")
+    result["preflight_sha256"] = release_helpers._record_digest(result, "preflight_sha256")
     return result
 
 
 def make_success_receipt(manifest: dict) -> dict:
     component = manifest["components"][0]
-    release_id = release._release_id(component, manifest["commit"])
+    release_id = release_adapters._release_id(component, manifest["commit"])
     receipt = {
-        "schema": release.RECEIPT_SCHEMA,
+        "schema": release_components.RECEIPT_SCHEMA,
         "status": "success",
-        "created_at_utc": release._now_utc(),
+        "created_at_utc": release_helpers._now_utc(),
         "manifest_sha256": manifest["manifest_sha256"],
         "selection_sha256": manifest["runtime_selection"]["selection_sha256"],
         "commit": manifest["commit"],
         "component_ids": ["legacy-tft-migration"],
         "release_id": release_id,
-        "target": release.LYRA_TARGET,
-        "service_actions": deepcopy(release.COMPONENTS["legacy-tft-migration"]["services"]),
+        "target": release_pins.LYRA_TARGET,
+        "service_actions": deepcopy(release_components.COMPONENTS["legacy-tft-migration"]["services"]),
         "backup": {
             "known": True,
             "directory": f"/var/backups/pan-tilt-gimbal-tft-migrations/20260928T010203Z-{release_id[:12]}",
@@ -1586,72 +1600,72 @@ def make_success_receipt(manifest: dict) -> dict:
             "can_or_motor_commands_sent": False,
         },
     }
-    receipt["receipt_sha256"] = release._record_digest(receipt, "receipt_sha256")
+    receipt["receipt_sha256"] = release_helpers._record_digest(receipt, "receipt_sha256")
     return receipt
 
 
 def seal_receipt(receipt: dict) -> dict:
-    receipt["receipt_sha256"] = release._record_digest(receipt, "receipt_sha256")
+    receipt["receipt_sha256"] = release_helpers._record_digest(receipt, "receipt_sha256")
     return receipt
 
 
 def test_component_map_pins_migration_and_refuses_initial_tft_deployers():
-    release.validate_component_map()
-    assert release.COMPONENTS["legacy-tft-migration"]["introduced_by"] == COMMIT
-    assert release.component_for_path("tools/gimbal_tft_display.py") == "tft-status-deployer"
-    assert release.component_for_path("deploy/installers/migrate-legacy-tft.sh") == "legacy-tft-migration"
-    assert release.component_for_path(release.TFT_STATUS_DEPLOYER) == "tft-status-deployer"
-    assert release.COMPONENTS["tft-status-deployer"]["supported"] is True
+    release_components.validate_component_map()
+    assert release_components.COMPONENTS["legacy-tft-migration"]["introduced_by"] == COMMIT
+    assert release_paths.component_for_path("tools/gimbal_tft_display.py") == "tft-status-deployer"
+    assert release_paths.component_for_path("deploy/installers/migrate-legacy-tft.sh") == "legacy-tft-migration"
+    assert release_paths.component_for_path(release_pins.TFT_STATUS_DEPLOYER) == "tft-status-deployer"
+    assert release_components.COMPONENTS["tft-status-deployer"]["supported"] is True
     for path, component_id in (
         ("deploy/installers/deploy-gimbal-tft-display.sh", "tft-display-deployer"),
         ("deploy/installers/deploy-gimbal-tft-status.sh", "tft-status-deployer"),
     ):
-        assert release.component_for_path(path) == component_id
-    assert release.COMPONENTS["tft-display-deployer"]["supported"] is False
+        assert release_paths.component_for_path(path) == component_id
+    assert release_components.COMPONENTS["tft-display-deployer"]["supported"] is False
 
 
 def test_control_runtime_api_facade_and_local_panel_paths_have_explicit_owners() -> None:
-    release.validate_component_map()
-    assert release.component_for_path("tools/gimbal_control_core.py") == "gimbal-api"
-    assert release.component_for_path("tools/gimbal_control_start_guard.py") == "gimbal-control-runtime"
-    assert release.component_for_path("tools/control_runtime/encoder_auto_return_capture_routes.py") == "gimbal-control-runtime"
-    assert release.component_for_path("tools/control_runtime/encoder_poll_capture_routes.py") == "gimbal-control-runtime"
-    assert release.component_for_path("tools/gimbal_camera_host.py") == "gimbal-control-runtime"
-    assert release.component_for_path("src/gimbalctl/service/control_rpc.py") == "gimbal-api"
-    assert release.component_for_path("deploy/units/pan-tilt-gimbal-control.service") == "gimbal-api"
-    assert release.component_for_path("tools/gimbal_control_api_facade.py") == "gimbal-api"
-    assert release.component_for_path("deploy/units/pan-tilt-gimbal-api.service.d/90-control-facade.conf") == "gimbal-api"
-    assert release.component_for_path("deploy/config/com.chenliangyu.pan-tilt-gimbal-panel.plist") == "local-panel"
-    assert release.component_for_path("web/system.html") == "tailnet-panel"
-    assert release.component_for_path("web/motor/stop-requests.mjs") == "tailnet-panel"
-    assert release.component_for_path("web/gimbal_panel.html") == "tailnet-panel"  # retired path stays classified
-    assert release.component_for_path("tools/reports/motion_speed_ladder_fetch.py") == "operator-tools"
-    assert release.component_for_path("tools/reports/position_experiment_report.py") == "operator-tools"
-    assert release.component_for_path("tools/reports/encoder_log_report.py") == "operator-tools"
-    assert release.component_for_path("tools/reports/motion_duration_study_report.py") == "operator-tools"
-    assert release.component_for_path("tools/reports/phase1_encoder_archive_report.py") == "operator-tools"
-    assert release.component_for_path("src/gimbalctl/phase1/coordinator.py") == "gimbal-control-runtime"
-    assert release.component_for_path("src/gimbalctl/position_stream/coordinator.py") == "experiment-evidence"
-    assert release.component_for_path("src/gimbalctl/position_stream/f5_mapping.py") == "experiment-evidence"
-    assert "src/gimbalctl/position_stream/f5_mapping.py" not in release.CONTROL_RUNTIME_ARTIFACTS
-    assert "src/gimbalctl/position_stream/f5_mapping.py" not in release.CONTROL_RUNTIME_PATHS
-    assert release.COMPONENTS["experiment-evidence"]["supported"] is False
-    assert release.COMPONENTS["gimbal-control-runtime"]["supported"] is True
-    assert release.COMPONENTS["gimbal-api"]["supported"] is False
-    assert release.COMPONENTS["local-panel"]["supported"] is False
-    assert release.COMPONENTS["tailnet-panel"]["supported"] is True
+    release_components.validate_component_map()
+    assert release_paths.component_for_path("tools/gimbal_control_core.py") == "gimbal-api"
+    assert release_paths.component_for_path("tools/gimbal_control_start_guard.py") == "gimbal-control-runtime"
+    assert release_paths.component_for_path("tools/control_runtime/encoder_auto_return_capture_routes.py") == "gimbal-control-runtime"
+    assert release_paths.component_for_path("tools/control_runtime/encoder_poll_capture_routes.py") == "gimbal-control-runtime"
+    assert release_paths.component_for_path("tools/gimbal_camera_host.py") == "gimbal-control-runtime"
+    assert release_paths.component_for_path("src/gimbalctl/service/control_rpc.py") == "gimbal-api"
+    assert release_paths.component_for_path("deploy/units/pan-tilt-gimbal-control.service") == "gimbal-api"
+    assert release_paths.component_for_path("tools/gimbal_control_api_facade.py") == "gimbal-api"
+    assert release_paths.component_for_path("deploy/units/pan-tilt-gimbal-api.service.d/90-control-facade.conf") == "gimbal-api"
+    assert release_paths.component_for_path("deploy/config/com.chenliangyu.pan-tilt-gimbal-panel.plist") == "local-panel"
+    assert release_paths.component_for_path("web/system.html") == "tailnet-panel"
+    assert release_paths.component_for_path("web/motor/stop-requests.mjs") == "tailnet-panel"
+    assert release_paths.component_for_path("web/gimbal_panel.html") == "tailnet-panel"  # retired path stays classified
+    assert release_paths.component_for_path("tools/reports/motion_speed_ladder_fetch.py") == "operator-tools"
+    assert release_paths.component_for_path("tools/reports/position_experiment_report.py") == "operator-tools"
+    assert release_paths.component_for_path("tools/reports/encoder_log_report.py") == "operator-tools"
+    assert release_paths.component_for_path("tools/reports/motion_duration_study_report.py") == "operator-tools"
+    assert release_paths.component_for_path("tools/reports/phase1_encoder_archive_report.py") == "operator-tools"
+    assert release_paths.component_for_path("src/gimbalctl/phase1/coordinator.py") == "gimbal-control-runtime"
+    assert release_paths.component_for_path("src/gimbalctl/position_stream/coordinator.py") == "experiment-evidence"
+    assert release_paths.component_for_path("src/gimbalctl/position_stream/f5_mapping.py") == "experiment-evidence"
+    assert "src/gimbalctl/position_stream/f5_mapping.py" not in release_paths.CONTROL_RUNTIME_ARTIFACTS
+    assert "src/gimbalctl/position_stream/f5_mapping.py" not in release_paths.CONTROL_RUNTIME_PATHS
+    assert release_components.COMPONENTS["experiment-evidence"]["supported"] is False
+    assert release_components.COMPONENTS["gimbal-control-runtime"]["supported"] is True
+    assert release_components.COMPONENTS["gimbal-api"]["supported"] is False
+    assert release_components.COMPONENTS["local-panel"]["supported"] is False
+    assert release_components.COMPONENTS["tailnet-panel"]["supported"] is True
 
 
 def test_shared_fan_control_has_a_pinned_exact_release_closure() -> None:
-    release.validate_component_map()
-    assert release.COMPONENTS["fan-control"]["supported"] is True
-    assert release.component_for_path("tools/gimbal_fan_api.py") == "fan-control"
-    assert release.component_for_path(release.FAN_CONTROL_ENGINE) == "fan-control"
-    assert release.component_for_path(release.FAN_CONTROL_DEPLOYER) == "fan-control"
-    assert release.FAN_CONTROL_ARTIFACTS == fan_control_deploy.ARTIFACT_PATHS
-    assert release.FAN_CONTROL_PREFLIGHT_CHECKS == fan_control_deploy.PREFLIGHT_CHECKS
-    assert release.FAN_CONTROL_RUNTIME_CHECKS == fan_control_deploy.RUNTIME_CHECKS
-    assert release.SERVICE_ACTION_ALLOWLIST["fan-control"] == frozenset(
+    release_components.validate_component_map()
+    assert release_components.COMPONENTS["fan-control"]["supported"] is True
+    assert release_paths.component_for_path("tools/gimbal_fan_api.py") == "fan-control"
+    assert release_paths.component_for_path(release_pins.FAN_CONTROL_ENGINE) == "fan-control"
+    assert release_paths.component_for_path(release_pins.FAN_CONTROL_DEPLOYER) == "fan-control"
+    assert release_paths.FAN_CONTROL_ARTIFACTS == fan_control_deploy.ARTIFACT_PATHS
+    assert release_components.FAN_CONTROL_PREFLIGHT_CHECKS == fan_control_deploy.PREFLIGHT_CHECKS
+    assert release_components.FAN_CONTROL_RUNTIME_CHECKS == fan_control_deploy.RUNTIME_CHECKS
+    assert release_components.SERVICE_ACTION_ALLOWLIST["fan-control"] == frozenset(
         {
             ("p900-fan-api.service", "stop"),
             ("pan-tilt-gimbal-fan-api.service", "enable-and-start"),
@@ -1660,7 +1674,7 @@ def test_shared_fan_control_has_a_pinned_exact_release_closure() -> None:
 
 
 def test_shared_fan_control_release_identity_matches_remote_adapter_order() -> None:
-    hashes = {path: hashlib.sha256(path.encode()).hexdigest() for path in release.FAN_CONTROL_ARTIFACTS}
+    hashes = {path: hashlib.sha256(path.encode()).hexdigest() for path in release_paths.FAN_CONTROL_ARTIFACTS}
     component = {
         "id": "fan-control",
         "transfer_artifacts": [
@@ -1668,29 +1682,29 @@ def test_shared_fan_control_release_identity_matches_remote_adapter_order() -> N
         ],
     }
 
-    assert release._release_id(component, COMMIT) == fan_control_deploy.release_identity(COMMIT, hashes)
+    assert release_adapters._release_id(component, COMMIT) == fan_control_deploy.release_identity(COMMIT, hashes)
 
 
 def test_shared_fan_control_component_rejects_unreviewed_paths() -> None:
     changed = [{"path": "tools/gimbal_fan_api.py", "change": "M"}]
-    artifacts = [{"path": path, "sha256": "a" * 64} for path in release.FAN_CONTROL_ARTIFACTS]
+    artifacts = [{"path": path, "sha256": "a" * 64} for path in release_paths.FAN_CONTROL_ARTIFACTS]
     wrapper = {
-        "path": release.FAN_CONTROL_DEPLOYER,
+        "path": release_pins.FAN_CONTROL_DEPLOYER,
         "mode": "100755",
-        "sha256": release.APPROVED_FAN_CONTROL_DEPLOYER_SHA256,
+        "sha256": release_pins.APPROVED_FAN_CONTROL_DEPLOYER_SHA256,
     }
     engine = {
-        "path": release.FAN_CONTROL_ENGINE,
+        "path": release_pins.FAN_CONTROL_ENGINE,
         "mode": "100644",
-        "sha256": release.APPROVED_FAN_CONTROL_ENGINE_SHA256,
+        "sha256": release_pins.APPROVED_FAN_CONTROL_ENGINE_SHA256,
     }
 
-    supported, reasons = release._component_supported(
+    supported, reasons = release_manifest._component_supported(
         "fan-control", COMMIT, COMMIT, changed, artifacts, wrapper, None, engine
     )
     assert supported, reasons
 
-    unsupported, reasons = release._component_supported(
+    unsupported, reasons = release_manifest._component_supported(
         "fan-control",
         COMMIT,
         COMMIT,
@@ -1710,14 +1724,14 @@ def test_split_gimbal_api_paths_stay_unsupported_and_outside_monolithic_release(
         "tools/gimbal_control_core.py",
         "deploy/units/pan-tilt-gimbal-control.service",
     }
-    root = tmp_path / release.REPOSITORY_NAME
+    root = tmp_path / release_components.REPOSITORY_NAME
     root.mkdir()
     git, _wrapper, _engine = make_control_runtime_git()
     for path in split_paths:
         git.files[path] = ("100644", f"split API/core source: {path}\n".encode())
     git.changes.extend(("M", path) for path in sorted(split_paths))
 
-    manifest = release.build_manifest(
+    manifest = release_manifest.build_manifest(
         root,
         "base",
         git=git,
@@ -1725,22 +1739,22 @@ def test_split_gimbal_api_paths_stay_unsupported_and_outside_monolithic_release(
         created_at_utc="2026-10-04T00:00:00Z",
     )
 
-    selected = release._selected_runtime_component(manifest)
+    selected = release_manifest._selected_runtime_component(manifest)
     split = next(item for item in manifest["components"] if item["id"] == "gimbal-api")
-    assert release._runtime_components_for_operation(manifest, require_selection=True) == [selected]
-    assert selected["services"] == [release._service("pan-tilt-gimbal-api.service", "restart")]
+    assert release_manifest._runtime_components_for_operation(manifest, require_selection=True) == [selected]
+    assert selected["services"] == [release_helpers._service("pan-tilt-gimbal-api.service", "restart")]
     assert set(selected["changed_paths"]).isdisjoint(split_paths)
     assert set(split["changed_paths"]) == split_paths
     assert split["services"] == [
-        release._service("pan-tilt-gimbal-control.service", "restart"),
-        release._service("pan-tilt-gimbal-api.service", "restart"),
+        release_helpers._service("pan-tilt-gimbal-control.service", "restart"),
+        release_helpers._service("pan-tilt-gimbal-api.service", "restart"),
     ]
     assert split["apply_supported"] is False
     assert split["deployer"] is None
     assert split["transfer_artifacts"] == []
 
-    with pytest.raises(release.ReleaseError, match="Selected runtime component is unsupported for release apply: gimbal-api"):
-        release.build_manifest(
+    with pytest.raises(release_helpers.ReleaseError, match="Selected runtime component is unsupported for release apply: gimbal-api"):
+        release_manifest.build_manifest(
             root,
             "base",
             git=git,
@@ -1781,16 +1795,16 @@ def test_phase1_study_sources_are_exact_no_service_evidence_paths() -> None:
         "src/gimbalctl/phase1/tref_search.py",
     }
 
-    assert release.PHASE1_STUDY_SOURCE_PATHS == expected_paths
+    assert release_paths.PHASE1_STUDY_SOURCE_PATHS == expected_paths
     for path in expected_paths:
         expected_component = (
             "gimbal-control-runtime"
-            if path in release.CONTROL_RUNTIME_PATHS
+            if path in release_paths.CONTROL_RUNTIME_PATHS
             else "experiment-evidence"
         )
-        assert release.component_for_path(path) == expected_component
+        assert release_paths.component_for_path(path) == expected_component
 
-    component = release.COMPONENTS["experiment-evidence"]
+    component = release_components.COMPONENTS["experiment-evidence"]
     assert component["supported"] is False
     assert component["services"] == []
     assert component["artifact_paths"] == []
@@ -1798,19 +1812,19 @@ def test_phase1_study_sources_are_exact_no_service_evidence_paths() -> None:
         "src/gimbalctl/phase1_study_future.py",
         "src/gimbalctl/phase1_study/new_module.py",
     ):
-        with pytest.raises(release.ReleaseError, match="Unmapped changed path"):
-            release.component_for_path(path)
+        with pytest.raises(release_helpers.ReleaseError, match="Unmapped changed path"):
+            release_paths.component_for_path(path)
 
 
 def test_phase1_study_paths_remain_in_selected_runtime_manifest_inventory(tmp_path: Path) -> None:
-    root = tmp_path / release.REPOSITORY_NAME
+    root = tmp_path / release_components.REPOSITORY_NAME
     root.mkdir()
     git, _wrapper, _engine = make_control_runtime_git()
-    for path in release.PHASE1_STUDY_SOURCE_PATHS:
+    for path in release_paths.PHASE1_STUDY_SOURCE_PATHS:
         git.files[path] = ("100644", f"offline evidence module: {path}\n".encode())
-    git.changes.extend(("M", path) for path in sorted(release.PHASE1_STUDY_SOURCE_PATHS))
+    git.changes.extend(("M", path) for path in sorted(release_paths.PHASE1_STUDY_SOURCE_PATHS))
 
-    manifest = release.build_manifest(
+    manifest = release_manifest.build_manifest(
         root,
         "base",
         git=git,
@@ -1821,47 +1835,47 @@ def test_phase1_study_paths_remain_in_selected_runtime_manifest_inventory(tmp_pa
     assert manifest["runtime_selection"]["component_id"] == "gimbal-control-runtime"
     evidence = next(item for item in manifest["components"] if item["id"] == "experiment-evidence")
     assert set(evidence["changed_paths"]) == (
-        release.PHASE1_STUDY_SOURCE_PATHS - release.CONTROL_RUNTIME_PATHS
+        release_paths.PHASE1_STUDY_SOURCE_PATHS - release_paths.CONTROL_RUNTIME_PATHS
     )
     assert evidence["services"] == []
     assert evidence["restart_set"] == []
     assert evidence["transfer_artifacts"] == []
     assert evidence["apply_supported"] is False
 
-    selected = release._selected_runtime_component(manifest)
+    selected = release_manifest._selected_runtime_component(manifest)
     assert selected["id"] == "gimbal-control-runtime"
-    assert selected["services"] == [release._service("pan-tilt-gimbal-api.service", "restart")]
-    assert release.PHASE1_STUDY_SOURCE_PATHS & release.CONTROL_RUNTIME_PATHS <= set(
+    assert selected["services"] == [release_helpers._service("pan-tilt-gimbal-api.service", "restart")]
+    assert release_paths.PHASE1_STUDY_SOURCE_PATHS & release_paths.CONTROL_RUNTIME_PATHS <= set(
         selected["changed_paths"]
     )
-    assert set(selected["changed_paths"]) <= set(release.CONTROL_RUNTIME_ARTIFACTS)
+    assert set(selected["changed_paths"]) <= set(release_paths.CONTROL_RUNTIME_ARTIFACTS)
 
 
 def test_control_runtime_manifest_pins_exact_monolithic_artifacts_and_service(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    root = tmp_path / release.REPOSITORY_NAME
+    root = tmp_path / release_components.REPOSITORY_NAME
     root.mkdir()
     git, wrapper, engine = make_control_runtime_git()
-    monkeypatch.setattr(release, "APPROVED_CONTROL_RUNTIME_DEPLOYER_SHA256", hashlib.sha256(wrapper).hexdigest())
-    monkeypatch.setattr(release, "APPROVED_CONTROL_RUNTIME_ENGINE_SHA256", hashlib.sha256(engine).hexdigest())
+    set_release(monkeypatch, "APPROVED_CONTROL_RUNTIME_DEPLOYER_SHA256", hashlib.sha256(wrapper).hexdigest())
+    set_release(monkeypatch, "APPROVED_CONTROL_RUNTIME_ENGINE_SHA256", hashlib.sha256(engine).hexdigest())
 
-    manifest = release.build_manifest(root, "base", git=git, created_at_utc="2026-09-30T00:00:00Z")
+    manifest = release_manifest.build_manifest(root, "base", git=git, created_at_utc="2026-09-30T00:00:00Z")
     component = next(item for item in manifest["components"] if item["id"] == "gimbal-control-runtime")
 
     assert component["apply_supported"] is True
-    assert [item["path"] for item in component["transfer_artifacts"]] == list(release.CONTROL_RUNTIME_ARTIFACTS)
+    assert [item["path"] for item in component["transfer_artifacts"]] == list(release_paths.CONTROL_RUNTIME_ARTIFACTS)
     assert component["deployer"] == {
-        "path": release.CONTROL_RUNTIME_DEPLOYER,
+        "path": release_pins.CONTROL_RUNTIME_DEPLOYER,
         "mode": "100755",
         "sha256": hashlib.sha256(wrapper).hexdigest(),
     }
     assert component["adapter_engine"] == {
-        "path": release.CONTROL_RUNTIME_ENGINE,
+        "path": release_pins.CONTROL_RUNTIME_ENGINE,
         "mode": "100644",
         "sha256": hashlib.sha256(engine).hexdigest(),
     }
-    assert component["services"] == [release._service("pan-tilt-gimbal-api.service", "restart")]
+    assert component["services"] == [release_helpers._service("pan-tilt-gimbal-api.service", "restart")]
     assert set(component["changed_paths"]) == {
         "src/gimbalctl/motion/axis_calibration.py",
         "src/gimbalctl/motion/speed_units.py",
@@ -1907,12 +1921,12 @@ def test_control_runtime_manifest_pins_exact_monolithic_artifacts_and_service(
 def test_control_runtime_verify_uses_only_monolithic_release_adapter(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    root = tmp_path / release.REPOSITORY_NAME
+    root = tmp_path / release_components.REPOSITORY_NAME
     root.mkdir()
     git, wrapper, engine = make_control_runtime_git()
-    monkeypatch.setattr(release, "APPROVED_CONTROL_RUNTIME_DEPLOYER_SHA256", hashlib.sha256(wrapper).hexdigest())
-    monkeypatch.setattr(release, "APPROVED_CONTROL_RUNTIME_ENGINE_SHA256", hashlib.sha256(engine).hexdigest())
-    manifest = release.build_manifest(
+    set_release(monkeypatch, "APPROVED_CONTROL_RUNTIME_DEPLOYER_SHA256", hashlib.sha256(wrapper).hexdigest())
+    set_release(monkeypatch, "APPROVED_CONTROL_RUNTIME_ENGINE_SHA256", hashlib.sha256(engine).hexdigest())
+    manifest = release_manifest.build_manifest(
         root, "base", git=git, selected_component="gimbal-control-runtime"
     )
     remote_result = {
@@ -1924,15 +1938,15 @@ def test_control_runtime_verify_uses_only_monolithic_release_adapter(
         "rollback_supported": True,
     }
     with (
-        patch.object(release, "revalidate_manifest"),
-        patch.object(release, "_run_control_runtime_adapter", return_value=remote_result) as adapter,
+        patch_release("revalidate_manifest"),
+        patch_release("_run_control_runtime_adapter", return_value=remote_result) as adapter,
         patch.object(
             release.gimbal_release_status,
             "collect_runtime_status",
             side_effect=AssertionError("runtime comparison is not component verification"),
         ),
     ):
-        result = release.verify_release(root, manifest)
+        result = release_verify.verify_release(root, manifest)
 
     adapter.assert_called_once()
     assert adapter.call_args.args[1] == "verify"
@@ -1943,36 +1957,36 @@ def test_control_runtime_verify_uses_only_monolithic_release_adapter(
 
 def make_control_runtime_preflight(manifest: dict) -> dict:
     receipt = {
-        "schema": release.PREFLIGHT_SCHEMA,
+        "schema": release_components.PREFLIGHT_SCHEMA,
         "manifest_sha256": manifest["manifest_sha256"],
         "selection_sha256": manifest["runtime_selection"]["selection_sha256"],
-        "ancillary_service_effects": release._selected_runtime_component(manifest)["ancillary_service_effects"],
-        "created_at_utc": release._now_utc(),
-        "host": release.LYRA_HOST,
-        "target": release.LYRA_TARGET,
+        "ancillary_service_effects": release_manifest._selected_runtime_component(manifest)["ancillary_service_effects"],
+        "created_at_utc": release_helpers._now_utc(),
+        "host": release_pins.LYRA_HOST,
+        "target": release_pins.LYRA_TARGET,
         "component_id": "gimbal-control-runtime",
         "passed": True,
-        "checks": {key: True for key in release.CONTROL_RUNTIME_PREFLIGHT_CHECKS},
+        "checks": {key: True for key in release_components.CONTROL_RUNTIME_PREFLIGHT_CHECKS},
         "evidence": {"gpio17": {"physical_level": 0, "enabled": False}},
     }
-    receipt["preflight_sha256"] = release._record_digest(receipt, "preflight_sha256")
+    receipt["preflight_sha256"] = release_helpers._record_digest(receipt, "preflight_sha256")
     return receipt
 
 
 def test_control_runtime_apply_requires_full_receipt_and_records_rollback_backup(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    root = tmp_path / release.REPOSITORY_NAME
+    root = tmp_path / release_components.REPOSITORY_NAME
     root.mkdir()
     git, wrapper, engine = make_control_runtime_git()
-    monkeypatch.setattr(release, "APPROVED_CONTROL_RUNTIME_DEPLOYER_SHA256", hashlib.sha256(wrapper).hexdigest())
-    monkeypatch.setattr(release, "APPROVED_CONTROL_RUNTIME_ENGINE_SHA256", hashlib.sha256(engine).hexdigest())
-    manifest = release.build_manifest(root, "base", git=git, created_at_utc="2026-09-30T00:00:00Z")
+    set_release(monkeypatch, "APPROVED_CONTROL_RUNTIME_DEPLOYER_SHA256", hashlib.sha256(wrapper).hexdigest())
+    set_release(monkeypatch, "APPROVED_CONTROL_RUNTIME_ENGINE_SHA256", hashlib.sha256(engine).hexdigest())
+    manifest = release_manifest.build_manifest(root, "base", git=git, created_at_utc="2026-09-30T00:00:00Z")
     component = next(item for item in manifest["components"] if item["id"] == "gimbal-control-runtime")
-    release_id = release._release_id(component, manifest["commit"])
+    release_id = release_adapters._release_id(component, manifest["commit"])
     preflight_path = tmp_path / "preflight.json"
     preflight = make_control_runtime_preflight(manifest)
-    assert set(preflight["checks"]) == release.CONTROL_RUNTIME_PREFLIGHT_CHECKS
+    assert set(preflight["checks"]) == release_components.CONTROL_RUNTIME_PREFLIGHT_CHECKS
     assert "motion_speed_ladder_idle" in preflight["checks"]
     preflight_path.write_text(json.dumps(preflight), encoding="utf-8")
     receipt_path = tmp_path / "release.json"
@@ -1988,71 +2002,71 @@ def test_control_runtime_apply_requires_full_receipt_and_records_rollback_backup
             "/home/chenliangyu/pan-tilt-gimbal/releases/control-runtime-backups/"
             f"20260930T010203Z-{release_id[:12]}.json"
         ),
-        "checks": {key: True for key in release.CONTROL_RUNTIME_RUNTIME_CHECKS},
+        "checks": {key: True for key in release_components.CONTROL_RUNTIME_RUNTIME_CHECKS},
     }
     with (
-        patch.object(release, "GitRepository", return_value=git),
-        patch.object(release, "_run_control_runtime_adapter", return_value=deployment) as adapter,
+        patch_release("GitRepository", return_value=git),
+        patch_release("_run_control_runtime_adapter", return_value=deployment) as adapter,
     ):
-        result = release.apply_release(root, manifest, preflight_path, receipt_path)
+        result = release_apply.apply_release(root, manifest, preflight_path, receipt_path)
 
     adapter.assert_called_once_with(root, "apply", component, manifest["commit"])
     assert result["receipt"]["component_ids"] == ["gimbal-control-runtime"]
     assert result["receipt"]["ancillary_effect_receipts"] == [
         {
-            **release.COMPONENT_ANCILLARY_SERVICE_EFFECTS["gimbal-control-runtime"][0],
+            **release_components.COMPONENT_ANCILLARY_SERVICE_EFFECTS["gimbal-control-runtime"][0],
             "verified": True,
             "active_before": "active",
             "active_after": "active",
         }
     ]
     assert result["receipt"]["backup"]["directory"] == deployment["backup_directory"]
-    release._validate_success_receipt(result["receipt"])
+    release_rollback._validate_success_receipt(result["receipt"])
 
     missing_ancillary = deepcopy(result["receipt"])
     missing_ancillary.pop("ancillary_effect_receipts")
     seal_receipt(missing_ancillary)
-    with pytest.raises(release.ReleaseError, match="omits proof of its ancillary panel"):
-        release._validate_success_receipt(missing_ancillary)
+    with pytest.raises(release_helpers.ReleaseError, match="omits proof of its ancillary panel"):
+        release_rollback._validate_success_receipt(missing_ancillary)
 
     invalid_receipt = deepcopy(result["receipt"])
     invalid_receipt["safety_receipts"]["gpio17_unchanged"] = False
     seal_receipt(invalid_receipt)
-    with pytest.raises(release.ReleaseError, match="safety evidence"):
-        release._validate_success_receipt(invalid_receipt)
+    with pytest.raises(release_helpers.ReleaseError, match="safety evidence"):
+        release_rollback._validate_success_receipt(invalid_receipt)
 
     incomplete_panel_receipt = dict(deployment)
     incomplete_panel_receipt.pop("panel_restored")
     incomplete_path = tmp_path / "release-without-panel-proof.json"
     with (
-        patch.object(release, "GitRepository", return_value=git),
-        patch.object(release, "_run_control_runtime_adapter", return_value=incomplete_panel_receipt),
-        pytest.raises(release.ReleaseError, match="ancillary panel lifecycle effect"),
+        patch_release("GitRepository", return_value=git),
+        patch_release("_run_control_runtime_adapter", return_value=incomplete_panel_receipt),
+        pytest.raises(release_helpers.ReleaseError, match="ancillary panel lifecycle effect"),
     ):
-        release.apply_release(root, manifest, preflight_path, incomplete_path)
+        release_apply.apply_release(root, manifest, preflight_path, incomplete_path)
     assert not incomplete_path.exists()
 
 
 def test_unknown_deploy_path_fails_closed():
-    with pytest.raises(release.ReleaseError, match="Unmapped changed path"):
-        release.component_for_path("deploy/unreviewed-helper.sh")
+    with pytest.raises(release_helpers.ReleaseError, match="Unmapped changed path"):
+        release_paths.component_for_path("deploy/unreviewed-helper.sh")
 
 
 def test_only_todo_markdown_plans_are_no_service_documentation(tmp_path: Path) -> None:
-    assert release.component_for_path("TODO/01-plan.md") == "documentation"
-    assert release.component_for_path("TODO/DONE/README.md") == "documentation"
+    assert release_paths.component_for_path("TODO/01-plan.md") == "documentation"
+    assert release_paths.component_for_path("TODO/DONE/README.md") == "documentation"
     for path in (
         "TODO/new.py",
         "TODO/data.json",
         "TODO/script.sh",
     ):
-        with pytest.raises(release.ReleaseError, match="Unmapped changed path"):
-            release.component_for_path(path)
+        with pytest.raises(release_helpers.ReleaseError, match="Unmapped changed path"):
+            release_paths.component_for_path(path)
 
-    root = tmp_path / release.REPOSITORY_NAME
+    root = tmp_path / release_components.REPOSITORY_NAME
     root.mkdir()
     git = FakeGit({"TODO/01-plan.md": ("100644", b"plan\n")}, [("A", "TODO/01-plan.md")])
-    manifest = release.build_manifest(root, "base", git=git)
+    manifest = release_manifest.build_manifest(root, "base", git=git)
     assert [record["path"] for record in manifest["changed_files"]] == ["TODO/01-plan.md"]
     assert manifest["changed_files"][0]["component_id"] == "documentation"
     assert manifest["runtime_selection"]["component_id"] is None
@@ -2064,38 +2078,38 @@ def test_runtime_selection_is_required_sealed_and_bound_to_preflight(migration_r
     assert manifest["runtime_selection"]["component_id"] == "legacy-tft-migration"
     modified = deepcopy(manifest)
     modified["runtime_selection"]["selection_sha256"] = "0" * 64
-    modified = release._seal_manifest(modified)
-    with pytest.raises(release.ReleaseError, match="selector digest mismatch"):
-        release.revalidate_manifest(root, modified, check_dirty=False, git=git)
+    modified = release_manifest._seal_manifest(modified)
+    with pytest.raises(release_helpers.ReleaseError, match="selector digest mismatch"):
+        release_manifest.revalidate_manifest(root, modified, check_dirty=False, git=git)
 
     preflight = make_preflight(manifest)
     preflight["component_id"] = "tailnet-panel"
-    preflight["preflight_sha256"] = release._record_digest(preflight, "preflight_sha256")
+    preflight["preflight_sha256"] = release_helpers._record_digest(preflight, "preflight_sha256")
     path = tmp_path / "wrong-selection-preflight.json"
     path.write_text(json.dumps(preflight), encoding="utf-8")
-    with pytest.raises(release.ReleaseError, match="sealed runtime component selection"):
-        release._load_preflight(path, manifest)
+    with pytest.raises(release_helpers.ReleaseError, match="sealed runtime component selection"):
+        release_preflight._load_preflight(path, manifest)
 
 
 def test_component_selection_rejects_unknown_unsupported_and_unchanged_components(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    root = tmp_path / release.REPOSITORY_NAME
+    root = tmp_path / release_components.REPOSITORY_NAME
     root.mkdir()
     panel_git, panel_wrapper = make_tailnet_panel_git()
-    monkeypatch.setattr(release, "APPROVED_TAILNET_PANEL_DEPLOYER_SHA256", hashlib.sha256(panel_wrapper).hexdigest())
+    set_release(monkeypatch, "APPROVED_TAILNET_PANEL_DEPLOYER_SHA256", hashlib.sha256(panel_wrapper).hexdigest())
 
-    with pytest.raises(release.ReleaseError, match="Unknown runtime component selection"):
-        release.build_manifest(root, "base", git=panel_git, selected_component="not-a-component")
-    with pytest.raises(release.ReleaseError, match="not changed"):
-        release.build_manifest(root, "base", git=panel_git, selected_component="camera-stream")
+    with pytest.raises(release_helpers.ReleaseError, match="Unknown runtime component selection"):
+        release_manifest.build_manifest(root, "base", git=panel_git, selected_component="not-a-component")
+    with pytest.raises(release_helpers.ReleaseError, match="not changed"):
+        release_manifest.build_manifest(root, "base", git=panel_git, selected_component="camera-stream")
 
     unsupported_git = FakeGit(
         {"tools/gimbal_control_api_facade.py": ("100644", b"facade\n")},
         [("A", "tools/gimbal_control_api_facade.py")],
     )
-    with pytest.raises(release.ReleaseError, match="unsupported for release apply"):
-        release.build_manifest(root, "base", git=unsupported_git, selected_component="gimbal-api")
+    with pytest.raises(release_helpers.ReleaseError, match="unsupported for release apply"):
+        release_manifest.build_manifest(root, "base", git=unsupported_git, selected_component="gimbal-api")
 
 
 def test_plan_cli_refuses_repeated_component_selection(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -2110,17 +2124,17 @@ def test_plan_cli_refuses_repeated_component_selection(tmp_path: Path, monkeypat
             "--component",
             "gimbal-control-runtime",
         ],
-        root=tmp_path / release.REPOSITORY_NAME,
+        root=tmp_path / release_components.REPOSITORY_NAME,
     )
     assert result == 2
 
 
 def test_component_service_allowlist_rejects_unknown_unit():
-    altered = deepcopy(release.COMPONENTS["gimbal-api"])
+    altered = deepcopy(release_components.COMPONENTS["gimbal-api"])
     altered["services"][0]["unit"] = "unknown-dangerous.service"
-    with patch.dict(release.COMPONENTS, {"gimbal-api": altered}):
-        with pytest.raises(release.ReleaseError, match="allowlist"):
-            release.validate_component_map()
+    with patch.dict(release_components.COMPONENTS, {"gimbal-api": altered}):
+        with pytest.raises(release_helpers.ReleaseError, match="allowlist"):
+            release_components.validate_component_map()
 
 
 def test_plan_has_exact_artifact_hashes_and_only_migration_service_actions(migration_release):
@@ -2130,13 +2144,13 @@ def test_plan_has_exact_artifact_hashes_and_only_migration_service_actions(migra
 
     assert component["id"] == "legacy-tft-migration"
     assert component["apply_supported"] is True
-    assert component["deployer"]["path"] == release.MIGRATION_DEPLOYER
+    assert component["deployer"]["path"] == release_pins.MIGRATION_DEPLOYER
     assert all(item["component_id"] == component["id"] for item in manifest["changed_files"])
-    assert all(item["host"] == release.LYRA_HOST for item in manifest["changed_files"])
+    assert all(item["host"] == release_pins.LYRA_HOST for item in manifest["changed_files"])
     assert all(item["service_actions"] == component["services"] for item in manifest["changed_files"])
-    assert [item["path"] for item in transfers] == [*release.MIGRATION_ARTIFACTS, release.GENERATED_FIRMWARE_PATH]
-    assert all(release.SHA256_RE.fullmatch(item["sha256"]) for item in transfers)
-    assert set(component["changed_paths"]) == (set(release.MIGRATION_ARTIFACTS) - release.TFT_STATUS_PATHS) | {release.MIGRATION_DEPLOYER}
+    assert [item["path"] for item in transfers] == [*release_paths.MIGRATION_ARTIFACTS, release_pins.GENERATED_FIRMWARE_PATH]
+    assert all(release_pins.SHA256_RE.fullmatch(item["sha256"]) for item in transfers)
+    assert set(component["changed_paths"]) == (set(release_paths.MIGRATION_ARTIFACTS) - release_paths.TFT_STATUS_PATHS) | {release_pins.MIGRATION_DEPLOYER}
     assert {entry["unit"] for entry in manifest["restart_set"]} == {
         "pan-tilt-gimbal-tft-display.service",
         "pan-tilt-gimbal-tft-backlight.service",
@@ -2147,47 +2161,46 @@ def test_plan_has_exact_artifact_hashes_and_only_migration_service_actions(migra
 def test_tft_status_plan_pins_exact_files_and_preexisting_renderer_identity(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    root = tmp_path / release.REPOSITORY_NAME
+    root = tmp_path / release_components.REPOSITORY_NAME
     root.mkdir()
     git, adapter = make_tft_status_git()
-    monkeypatch.setattr(release, "APPROVED_TFT_STATUS_DEPLOYER_SHA256", hashlib.sha256(adapter).hexdigest())
+    set_release(monkeypatch, "APPROVED_TFT_STATUS_DEPLOYER_SHA256", hashlib.sha256(adapter).hexdigest())
 
-    manifest = release.build_manifest(root, "base", git=git, created_at_utc="2026-09-28T00:00:00Z")
-    component = release._tft_status_component(manifest)
+    manifest = release_manifest.build_manifest(root, "base", git=git, created_at_utc="2026-09-28T00:00:00Z")
+    component = release_preflight._tft_status_component(manifest)
 
     assert component["apply_supported"] is True
-    assert component["deployer"]["path"] == release.TFT_STATUS_DEPLOYER
+    assert component["deployer"]["path"] == release_pins.TFT_STATUS_DEPLOYER
     assert component["expected_current_renderer_sha256"] == hashlib.sha256(b"previous committed TFT renderer\n").hexdigest()
     assert component["expected_current_unit_sha256"] == hashlib.sha256(b"previous committed TFT unit\n").hexdigest()
-    assert [item["path"] for item in component["transfer_artifacts"]] == list(release.TFT_STATUS_ARTIFACTS)
-    assert component["services"] == [release._service("pan-tilt-gimbal-tft-display.service", "restart")]
-    release_id = release._release_id(component, manifest["commit"])
+    assert [item["path"] for item in component["transfer_artifacts"]] == list(release_paths.TFT_STATUS_ARTIFACTS)
+    assert component["services"] == [release_helpers._service("pan-tilt-gimbal-tft-display.service", "restart")]
+    release_id = release_adapters._release_id(component, manifest["commit"])
     assert release_id
     altered_baseline = deepcopy(component)
     altered_baseline["expected_current_unit_sha256"] = "f" * 64
-    assert release._release_id(altered_baseline, manifest["commit"]) != release_id
+    assert release_adapters._release_id(altered_baseline, manifest["commit"]) != release_id
 
 
 def test_multi_component_commit_can_be_planned_as_separate_sealed_releases(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    root = tmp_path / release.REPOSITORY_NAME
+    root = tmp_path / release_components.REPOSITORY_NAME
     root.mkdir()
     tft_git, tft_adapter = make_tft_status_git()
     panel_git, panel_deployer = make_tailnet_panel_git()
-    monkeypatch.setattr(release, "APPROVED_TFT_STATUS_DEPLOYER_SHA256", hashlib.sha256(tft_adapter).hexdigest())
-    monkeypatch.setattr(
-        release, "APPROVED_TAILNET_PANEL_DEPLOYER_SHA256", hashlib.sha256(panel_deployer).hexdigest()
+    set_release(monkeypatch, "APPROVED_TFT_STATUS_DEPLOYER_SHA256", hashlib.sha256(tft_adapter).hexdigest())
+    set_release(monkeypatch, "APPROVED_TAILNET_PANEL_DEPLOYER_SHA256", hashlib.sha256(panel_deployer).hexdigest()
     )
     files = {**tft_git.files, **panel_git.files}
     base_files = {**files, **tft_git.base_files}
     changes = sorted(set(tft_git.changes + panel_git.changes))
     git = FakeGit(files, changes, base_files=base_files)
 
-    tft_manifest = release.build_manifest(
+    tft_manifest = release_manifest.build_manifest(
         root, "base", git=git, selected_component="tft-status-deployer", created_at_utc="2026-09-28T00:00:00Z"
     )
-    panel_manifest = release.build_manifest(
+    panel_manifest = release_manifest.build_manifest(
         root, "base", git=git, selected_component="tailnet-panel", created_at_utc="2026-09-28T00:00:00Z"
     )
 
@@ -2197,32 +2210,32 @@ def test_multi_component_commit_can_be_planned_as_separate_sealed_releases(
     for manifest in (tft_manifest, panel_manifest):
         assert {item["id"] for item in manifest["components"]} == {"tft-status-deployer", "tailnet-panel"}
         assert len(manifest["changed_files"]) == len(git.changes)
-    assert [item["id"] for item in release._runtime_components_for_operation(tft_manifest, require_selection=True)] == [
+    assert [item["id"] for item in release_manifest._runtime_components_for_operation(tft_manifest, require_selection=True)] == [
         "tft-status-deployer"
     ]
-    assert [item["id"] for item in release._runtime_components_for_operation(panel_manifest, require_selection=True)] == [
+    assert [item["id"] for item in release_manifest._runtime_components_for_operation(panel_manifest, require_selection=True)] == [
         "tailnet-panel"
     ]
-    release.revalidate_manifest(root, tft_manifest, check_dirty=True, git=git)
-    release.revalidate_manifest(root, panel_manifest, check_dirty=True, git=git)
+    release_manifest.revalidate_manifest(root, tft_manifest, check_dirty=True, git=git)
+    release_manifest.revalidate_manifest(root, panel_manifest, check_dirty=True, git=git)
 
 
 def test_tft_migration_and_renderer_releases_share_one_target_transaction_lock() -> None:
     script = (Path(__file__).parents[2] / "deploy" / "installers" / "migrate-legacy-tft.sh").read_text(encoding="utf-8")
-    lock = release.TFT_OPERATION_LOCK
+    lock = release_pins.TFT_OPERATION_LOCK
 
     assert str(gimbal_tft_status_deploy.LOCK_PATH) == lock
     assert "exec 9>>\"$operation_lock\"" in script
     assert "exec 9>>\"$lock\"" in script
     assert f"lock={lock}" in script
-    assert "def lock_is_clear():" in release._remote_script().decode()
-    assert "stat.S_IMODE(lock_stat.st_mode) != 0o660" in release._remote_script().decode()
-    assert "pwd.getpwnam(\"chenliangyu\").pw_gid" in release._remote_script().decode()
+    assert "def lock_is_clear():" in release_remote._remote_script().decode()
+    assert "stat.S_IMODE(lock_stat.st_mode) != 0o660" in release_remote._remote_script().decode()
+    assert "pwd.getpwnam(\"chenliangyu\").pw_gid" in release_remote._remote_script().decode()
     assert "pan-tilt-gimbal-tft-migration.lock" not in script
 
 
 def test_migration_preflight_rejects_dangling_operation_lock_symlink(tmp_path: Path) -> None:
-    remote_source = release._remote_script().decode("utf-8")
+    remote_source = release_remote._remote_script().decode("utf-8")
     start = remote_source.index("def lock_is_clear():")
     end = remote_source.index("\ndef migration_preflight():", start)
     namespace = {
@@ -2241,7 +2254,7 @@ def test_migration_preflight_rejects_dangling_operation_lock_symlink(tmp_path: P
 
 
 def test_migration_preflight_checks_framebuffer_bind_writability_as_root_without_mutating_it() -> None:
-    remote_script = release._remote_script().decode("utf-8")
+    remote_script = release_remote._remote_script().decode("utf-8")
 
     assert 'command(["sudo", "-n", "/usr/bin/test", "-w", str(framebuffer_console_path / "bind")])' in remote_script
     assert 'os.access(framebuffer_console_path / "bind", os.W_OK)' not in remote_script
@@ -2253,51 +2266,51 @@ def test_release_plan_accepts_worktree_directory_using_project_identity(tmp_path
     (root / "pyproject.toml").write_text('[project]\nname = "pan-tilt-gimbal"\n', encoding="utf-8")
     git = FakeGit({}, [])
 
-    manifest = release.build_manifest(root, "base", git=git, created_at_utc="2026-09-28T00:00:00Z")
+    manifest = release_manifest.build_manifest(root, "base", git=git, created_at_utc="2026-09-28T00:00:00Z")
 
-    assert manifest["repository"] == release.REPOSITORY_NAME
+    assert manifest["repository"] == release_components.REPOSITORY_NAME
 
 
 def _make_tft_status_preflight(manifest: dict) -> dict:
     receipt = {
-        "schema": release.PREFLIGHT_SCHEMA,
+        "schema": release_components.PREFLIGHT_SCHEMA,
         "manifest_sha256": manifest["manifest_sha256"],
         "selection_sha256": manifest["runtime_selection"]["selection_sha256"],
-        "ancillary_service_effects": release._selected_runtime_component(manifest)["ancillary_service_effects"],
-        "created_at_utc": release._now_utc(),
-        "host": release.LYRA_HOST,
-        "target": release.LYRA_TARGET,
+        "ancillary_service_effects": release_manifest._selected_runtime_component(manifest)["ancillary_service_effects"],
+        "created_at_utc": release_helpers._now_utc(),
+        "host": release_pins.LYRA_HOST,
+        "target": release_pins.LYRA_TARGET,
         "component_id": "tft-status-deployer",
         "passed": True,
-        "checks": {key: True for key in release.TFT_STATUS_PREFLIGHT_CHECKS},
+        "checks": {key: True for key in release_components.TFT_STATUS_PREFLIGHT_CHECKS},
         "state": {},
     }
-    receipt["preflight_sha256"] = release._record_digest(receipt, "preflight_sha256")
+    receipt["preflight_sha256"] = release_helpers._record_digest(receipt, "preflight_sha256")
     return receipt
 
 
 def test_tft_status_apply_requires_live_frame_and_noninterference_receipt(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    root = tmp_path / release.REPOSITORY_NAME
+    root = tmp_path / release_components.REPOSITORY_NAME
     root.mkdir()
     git, adapter = make_tft_status_git()
-    monkeypatch.setattr(release, "APPROVED_TFT_STATUS_DEPLOYER_SHA256", hashlib.sha256(adapter).hexdigest())
-    manifest = release.build_manifest(
+    set_release(monkeypatch, "APPROVED_TFT_STATUS_DEPLOYER_SHA256", hashlib.sha256(adapter).hexdigest())
+    manifest = release_manifest.build_manifest(
         root, "base", git=git, selected_component="tft-status-deployer", created_at_utc="2026-09-28T00:00:00Z"
     )
-    component = release._tft_status_component(manifest)
-    release_id = release._release_id(component, manifest["commit"])
+    component = release_preflight._tft_status_component(manifest)
+    release_id = release_adapters._release_id(component, manifest["commit"])
     preflight_path = tmp_path / "preflight.json"
     preflight_path.write_text(json.dumps(_make_tft_status_preflight(manifest)), encoding="utf-8")
     receipt_path = tmp_path / "release.json"
-    preserved = {name: {"active": "active", "pid": "123"} for name in release.TFT_STATUS_PRESERVED_SERVICES}
+    preserved = {name: {"active": "active", "pid": "123"} for name in release_components.TFT_STATUS_PRESERVED_SERVICES}
     deployment_result = {
         "status": "success",
         "release_id": release_id,
         "backup_directory": f"/var/backups/pan-tilt-gimbal-tft-status/20260928T010203Z-{release_id[:12]}",
         "rollback_supported": True,
-        "checks": {key: True for key in release.TFT_STATUS_RUNTIME_CHECKS},
+        "checks": {key: True for key in release_components.TFT_STATUS_RUNTIME_CHECKS},
         "preserved_services": preserved,
         "gpio17_unchanged": True,
         "boot_console_isolation": {
@@ -2311,44 +2324,44 @@ def test_tft_status_apply_requires_live_frame_and_noninterference_receipt(
         "can_or_motor_commands_sent": False,
     }
     with (
-        patch.object(release, "GitRepository", return_value=git),
-        patch.object(release, "_run_tft_status_adapter", return_value=deployment_result) as adapter_call,
+        patch_release("GitRepository", return_value=git),
+        patch_release("_run_tft_status_adapter", return_value=deployment_result) as adapter_call,
     ):
-        result = release.apply_release(root, manifest, preflight_path, receipt_path)
+        result = release_apply.apply_release(root, manifest, preflight_path, receipt_path)
 
     adapter_call.assert_called_once_with(root, "apply", component, manifest["commit"])
     assert result["receipt"]["component_ids"] == ["tft-status-deployer"]
     assert result["receipt"]["service_actions"] == component["services"]
     assert result["receipt"]["boot_console_isolation"]["reboot_required"] is True
-    release._validate_success_receipt(result["receipt"])
+    release_rollback._validate_success_receipt(result["receipt"])
     assert json.loads(receipt_path.read_text(encoding="utf-8"))["release_id"] == release_id
 
 
 def test_tailnet_panel_release_plan_pins_exact_runtime_artifacts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    root = tmp_path / release.REPOSITORY_NAME
+    root = tmp_path / release_components.REPOSITORY_NAME
     root.mkdir()
     git, deployer = make_tailnet_panel_git()
-    monkeypatch.setattr(release, "APPROVED_TAILNET_PANEL_DEPLOYER_SHA256", hashlib.sha256(deployer).hexdigest())
+    set_release(monkeypatch, "APPROVED_TAILNET_PANEL_DEPLOYER_SHA256", hashlib.sha256(deployer).hexdigest())
 
-    manifest = release.build_manifest(root, "base", git=git, created_at_utc="2026-09-28T00:00:00Z")
+    manifest = release_manifest.build_manifest(root, "base", git=git, created_at_utc="2026-09-28T00:00:00Z")
     component = manifest["components"][0]
 
     assert component["id"] == "tailnet-panel"
     assert component["apply_supported"] is True
-    assert [item["path"] for item in component["transfer_artifacts"]] == list(release.TAILNET_PANEL_ARTIFACTS)
-    assert component["deployer"]["path"] == release.TAILNET_PANEL_DEPLOYER
-    assert all(release.SHA256_RE.fullmatch(item["sha256"]) for item in component["transfer_artifacts"])
-    assert component["services"] == [release._service("pan-tilt-gimbal-panel.service", "restart")]
+    assert [item["path"] for item in component["transfer_artifacts"]] == list(release_paths.TAILNET_PANEL_ARTIFACTS)
+    assert component["deployer"]["path"] == release_pins.TAILNET_PANEL_DEPLOYER
+    assert all(release_pins.SHA256_RE.fullmatch(item["sha256"]) for item in component["transfer_artifacts"])
+    assert component["services"] == [release_helpers._service("pan-tilt-gimbal-panel.service", "restart")]
 
 
 def test_verify_uses_panel_adapter_gates_and_never_status_comparison(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    root = tmp_path / release.REPOSITORY_NAME
+    root = tmp_path / release_components.REPOSITORY_NAME
     root.mkdir()
     git, deployer = make_tailnet_panel_git()
-    monkeypatch.setattr(release, "APPROVED_TAILNET_PANEL_DEPLOYER_SHA256", hashlib.sha256(deployer).hexdigest())
-    manifest = release.build_manifest(root, "base", git=git)
+    set_release(monkeypatch, "APPROVED_TAILNET_PANEL_DEPLOYER_SHA256", hashlib.sha256(deployer).hexdigest())
+    manifest = release_manifest.build_manifest(root, "base", git=git)
     adapter_result = {
         "passed": False,
         "checks": {"service_active": False, "tailscale_https_route_ready": False},
@@ -2356,15 +2369,15 @@ def test_verify_uses_panel_adapter_gates_and_never_status_comparison(
         "tailnet_url": None,
     }
     with (
-        patch.object(release, "revalidate_manifest"),
-        patch.object(release, "_run_tailnet_panel_adapter", return_value=adapter_result) as adapter,
+        patch_release("revalidate_manifest"),
+        patch_release("_run_tailnet_panel_adapter", return_value=adapter_result) as adapter,
         patch.object(
             release.gimbal_release_status,
             "collect_runtime_status",
             side_effect=AssertionError("status --compare is not a verifier"),
         ),
     ):
-        result = release.verify_release(root, manifest)
+        result = release_verify.verify_release(root, manifest)
 
     adapter.assert_called_once()
     assert adapter.call_args.args[1] == "verify"
@@ -2374,45 +2387,45 @@ def test_verify_uses_panel_adapter_gates_and_never_status_comparison(
 
 def _make_imu_observer_preflight(manifest: dict) -> dict:
     receipt = {
-        "schema": release.PREFLIGHT_SCHEMA,
+        "schema": release_components.PREFLIGHT_SCHEMA,
         "manifest_sha256": manifest["manifest_sha256"],
         "selection_sha256": manifest["runtime_selection"]["selection_sha256"],
-        "ancillary_service_effects": release._selected_runtime_component(manifest)["ancillary_service_effects"],
-        "created_at_utc": release._now_utc(),
-        "host": release.LYRA_HOST,
-        "target": release.LYRA_TARGET,
+        "ancillary_service_effects": release_manifest._selected_runtime_component(manifest)["ancillary_service_effects"],
+        "created_at_utc": release_helpers._now_utc(),
+        "host": release_pins.LYRA_HOST,
+        "target": release_pins.LYRA_TARGET,
         "component_id": "imu-observer",
         "passed": True,
-        "checks": {key: True for key in release.IMU_OBSERVER_PREFLIGHT_CHECKS},
+        "checks": {key: True for key in release_components.IMU_OBSERVER_PREFLIGHT_CHECKS},
         "state": {},
     }
-    receipt["preflight_sha256"] = release._record_digest(receipt, "preflight_sha256")
+    receipt["preflight_sha256"] = release_helpers._record_digest(receipt, "preflight_sha256")
     return receipt
 
 
 def test_imu_observer_plan_pins_only_observer_artifacts_and_exact_service(tmp_path: Path) -> None:
-    root = tmp_path / release.REPOSITORY_NAME
+    root = tmp_path / release_components.REPOSITORY_NAME
     root.mkdir()
     git, _deployer = make_imu_observer_git()
-    manifest = release.build_manifest(root, "base", git=git, created_at_utc="2026-09-28T00:00:00Z")
-    component = release._imu_observer_component(manifest)
+    manifest = release_manifest.build_manifest(root, "base", git=git, created_at_utc="2026-09-28T00:00:00Z")
+    component = release_preflight._imu_observer_component(manifest)
 
     assert component["apply_supported"] is True
-    assert component["deployer"]["path"] == release.IMU_OBSERVER_DEPLOYER
-    assert [item["path"] for item in component["transfer_artifacts"]] == list(release.IMU_OBSERVER_ARTIFACTS)
-    assert component["services"] == [release._service("pan-tilt-gimbal-imu-observer.service", "restart")]
-    assert release.component_for_path("tools/release/deploy_imu_observer.py") == "imu-observer"
+    assert component["deployer"]["path"] == release_pins.IMU_OBSERVER_DEPLOYER
+    assert [item["path"] for item in component["transfer_artifacts"]] == list(release_paths.IMU_OBSERVER_ARTIFACTS)
+    assert component["services"] == [release_helpers._service("pan-tilt-gimbal-imu-observer.service", "restart")]
+    assert release_paths.component_for_path("tools/release/deploy_imu_observer.py") == "imu-observer"
 
 
 def test_imu_observer_apply_requires_52hz_stream_receipt_and_writes_rollback_receipt(
     tmp_path: Path,
 ) -> None:
-    root = tmp_path / release.REPOSITORY_NAME
+    root = tmp_path / release_components.REPOSITORY_NAME
     root.mkdir()
     git, _deployer = make_imu_observer_git()
-    manifest = release.build_manifest(root, "base", git=git, created_at_utc="2026-09-28T00:00:00Z")
-    component = release._imu_observer_component(manifest)
-    release_id = release._release_id(component, manifest["commit"])
+    manifest = release_manifest.build_manifest(root, "base", git=git, created_at_utc="2026-09-28T00:00:00Z")
+    component = release_preflight._imu_observer_component(manifest)
+    release_id = release_adapters._release_id(component, manifest["commit"])
     preflight_path = tmp_path / "preflight.json"
     preflight_path.write_text(json.dumps(_make_imu_observer_preflight(manifest)), encoding="utf-8")
     receipt_path = tmp_path / "release.json"
@@ -2421,62 +2434,62 @@ def test_imu_observer_apply_requires_52hz_stream_receipt_and_writes_rollback_rec
         "release_id": release_id,
         "backup_directory": f"/var/backups/pan-tilt-gimbal-imu-observer/20260928T010203Z-{release_id[:12]}",
         "rollback_supported": True,
-        "checks": {key: True for key in release.IMU_OBSERVER_RUNTIME_CHECKS},
+        "checks": {key: True for key in release_components.IMU_OBSERVER_RUNTIME_CHECKS},
         "preserved_services": {
             name: {"active": "inactive" if name == "p900-imu-observer.service" else "active", "pid": "123"}
-            for name in release.IMU_OBSERVER_PRESERVED_SERVICES
+            for name in release_components.IMU_OBSERVER_PRESERVED_SERVICES
         },
         "gpio17_or_can_commands_sent": False,
     }
     with (
-        patch.object(release, "GitRepository", return_value=git),
-        patch.object(release, "_run_imu_observer_adapter", return_value=deployment_result) as adapter,
+        patch_release("GitRepository", return_value=git),
+        patch_release("_run_imu_observer_adapter", return_value=deployment_result) as adapter,
     ):
-        result = release.apply_release(root, manifest, preflight_path, receipt_path)
+        result = release_apply.apply_release(root, manifest, preflight_path, receipt_path)
 
     adapter.assert_called_once_with(root, "apply", component, manifest["commit"])
     assert result["receipt"]["component_ids"] == ["imu-observer"]
     assert result["receipt"]["service_actions"] == component["services"]
-    release._validate_success_receipt(result["receipt"])
+    release_rollback._validate_success_receipt(result["receipt"])
     assert json.loads(receipt_path.read_text(encoding="utf-8"))["release_id"] == release_id
 
 
 def _make_camera_preflight(manifest: dict) -> dict:
     receipt = {
-        "schema": release.PREFLIGHT_SCHEMA,
+        "schema": release_components.PREFLIGHT_SCHEMA,
         "manifest_sha256": manifest["manifest_sha256"],
         "selection_sha256": manifest["runtime_selection"]["selection_sha256"],
-        "ancillary_service_effects": release._selected_runtime_component(manifest)["ancillary_service_effects"],
-        "created_at_utc": release._now_utc(),
-        "host": release.LYRA_HOST,
-        "target": release.LYRA_TARGET,
+        "ancillary_service_effects": release_manifest._selected_runtime_component(manifest)["ancillary_service_effects"],
+        "created_at_utc": release_helpers._now_utc(),
+        "host": release_pins.LYRA_HOST,
+        "target": release_pins.LYRA_TARGET,
         "component_id": "camera-stream",
         "passed": True,
-        "checks": {key: True for key in release.CAMERA_STREAM_PREFLIGHT_CHECKS},
+        "checks": {key: True for key in release_components.CAMERA_STREAM_PREFLIGHT_CHECKS},
         "state": {},
     }
-    receipt["preflight_sha256"] = release._record_digest(receipt, "preflight_sha256")
+    receipt["preflight_sha256"] = release_helpers._record_digest(receipt, "preflight_sha256")
     return receipt
 
 
 def test_camera_stream_plan_registers_exact_files_and_leaves_camera_disabled(tmp_path: Path) -> None:
-    root = tmp_path / release.REPOSITORY_NAME
+    root = tmp_path / release_components.REPOSITORY_NAME
     root.mkdir()
     git, _wrapper = make_camera_stream_git()
-    manifest = release.build_manifest(root, "base", git=git, created_at_utc="2026-09-28T00:00:00Z")
-    component = release._camera_stream_component(manifest)
+    manifest = release_manifest.build_manifest(root, "base", git=git, created_at_utc="2026-09-28T00:00:00Z")
+    component = release_preflight._camera_stream_component(manifest)
 
     assert component["apply_supported"] is True
-    assert [item["path"] for item in component["transfer_artifacts"]] == list(release.CAMERA_STREAM_ARTIFACTS)
-    assert component["services"] == [release._service("pan-tilt-gimbal-camera.service", "install-disabled")]
+    assert [item["path"] for item in component["transfer_artifacts"]] == list(release_paths.CAMERA_STREAM_ARTIFACTS)
+    assert component["services"] == [release_helpers._service("pan-tilt-gimbal-camera.service", "install-disabled")]
     assert component["restart_set"] == []
-    assert release.component_for_path(release.CAMERA_STREAM_ENGINE) == "camera-stream"
+    assert release_paths.component_for_path(release_pins.CAMERA_STREAM_ENGINE) == "camera-stream"
 
 
 def test_camera_verify_accepts_pinned_historical_adapter_from_source_commit(tmp_path: Path) -> None:
     repository = Path(__file__).parents[2]
     root = tmp_path
-    for path in (release.CAMERA_STREAM_DEPLOYER, release.CAMERA_STREAM_ENGINE):
+    for path in (release_pins.CAMERA_STREAM_DEPLOYER, release_pins.CAMERA_STREAM_ENGINE):
         committed = _index_blob(repository, path)
         destination = root / path
         destination.parent.mkdir(parents=True, exist_ok=True)
@@ -2484,8 +2497,8 @@ def test_camera_verify_accepts_pinned_historical_adapter_from_source_commit(tmp_
     old_wrapper = b"historical camera wrapper"
     old_engine = b"historical camera engine"
     old_artifacts = {
-        release.CAMERA_STREAM_DEPLOYER: ("100755", old_wrapper),
-        release.CAMERA_STREAM_ENGINE: ("100644", old_engine),
+        release_pins.CAMERA_STREAM_DEPLOYER: ("100755", old_wrapper),
+        release_pins.CAMERA_STREAM_ENGINE: ("100644", old_engine),
     }
 
     class HistoricalGit:
@@ -2496,7 +2509,7 @@ def test_camera_verify_accepts_pinned_historical_adapter_from_source_commit(tmp_
             return old_artifacts.get(path)
 
     transfer_artifacts = []
-    for path in release.CAMERA_STREAM_ARTIFACTS:
+    for path in release_paths.CAMERA_STREAM_ARTIFACTS:
         source = repository / path
         transfer_artifacts.append(
             {"path": path, "mode": "100644", "sha256": hashlib.sha256(source.read_bytes()).hexdigest()}
@@ -2504,12 +2517,12 @@ def test_camera_verify_accepts_pinned_historical_adapter_from_source_commit(tmp_
     component = {
         "id": "camera-stream",
         "deployer": {
-            "path": release.CAMERA_STREAM_DEPLOYER,
+            "path": release_pins.CAMERA_STREAM_DEPLOYER,
             "mode": "100755",
             "sha256": hashlib.sha256(old_wrapper).hexdigest(),
         },
         "adapter_engine": {
-            "path": release.CAMERA_STREAM_ENGINE,
+            "path": release_pins.CAMERA_STREAM_ENGINE,
             "mode": "100644",
             "sha256": hashlib.sha256(old_engine).hexdigest(),
         },
@@ -2517,38 +2530,38 @@ def test_camera_verify_accepts_pinned_historical_adapter_from_source_commit(tmp_
     }
     stdout = b'{"passed":true,"status":"verified"}'
     with (
-        patch.object(release, "GitRepository", HistoricalGit),
+        patch_release("GitRepository", HistoricalGit),
         patch.object(
-            release.subprocess,
+            release_git.subprocess,
             "run",
             return_value=subprocess.CompletedProcess([], 0, stdout=stdout, stderr=b""),
         ) as run,
     ):
-        result = release._run_camera_stream_adapter(root, "verify", component, "a" * 40)
+        result = release_adapters._run_camera_stream_adapter(root, "verify", component, "a" * 40)
 
     assert result["passed"] is True
     assert run.call_count == 1
-    component["deployer"]["sha256"] = release.APPROVED_CAMERA_STREAM_DEPLOYER_SHA256
-    with patch.object(release, "GitRepository", HistoricalGit):
-        with pytest.raises(release.ReleaseError, match="pinned camera-stream release engine"):
-            release._run_camera_stream_adapter(root, "apply", component, "a" * 40)
+    component["deployer"]["sha256"] = release_pins.APPROVED_CAMERA_STREAM_DEPLOYER_SHA256
+    with patch_release("GitRepository", HistoricalGit):
+        with pytest.raises(release_helpers.ReleaseError, match="pinned camera-stream release engine"):
+            release_adapters._run_camera_stream_adapter(root, "apply", component, "a" * 40)
 
 
 def test_camera_stream_apply_receipt_and_rollback_are_pinned_to_the_camera_adapter(
     tmp_path: Path,
 ) -> None:
-    root = tmp_path / release.REPOSITORY_NAME
+    root = tmp_path / release_components.REPOSITORY_NAME
     root.mkdir()
     git, _wrapper = make_camera_stream_git()
-    manifest = release.build_manifest(root, "base", git=git, created_at_utc="2026-09-28T00:00:00Z")
-    component = release._camera_stream_component(manifest)
-    release_id = release._release_id(component, manifest["commit"])
+    manifest = release_manifest.build_manifest(root, "base", git=git, created_at_utc="2026-09-28T00:00:00Z")
+    component = release_preflight._camera_stream_component(manifest)
+    release_id = release_adapters._release_id(component, manifest["commit"])
     preflight_path = tmp_path / "preflight.json"
     preflight_path.write_text(json.dumps(_make_camera_preflight(manifest)), encoding="utf-8")
     receipt_path = tmp_path / "camera-release.json"
     preserved = {
         name: {"load": "loaded", "active": "active", "pid": "123", "enabled": "enabled"}
-        for name in release.CAMERA_STREAM_PRESERVED_SERVICES
+        for name in release_components.CAMERA_STREAM_PRESERVED_SERVICES
     }
     deployment_result = {
         "status": "success",
@@ -2560,19 +2573,19 @@ def test_camera_stream_apply_receipt_and_rollback_are_pinned_to_the_camera_adapt
         "reboot_performed": False,
         "recording_enabled": False,
         "can_or_motor_commands_sent": False,
-        "checks": {key: True for key in release.CAMERA_STREAM_RUNTIME_CHECKS},
+        "checks": {key: True for key in release_components.CAMERA_STREAM_RUNTIME_CHECKS},
         "preserved_services": preserved,
     }
     with (
-        patch.object(release, "GitRepository", return_value=git),
-        patch.object(release, "_run_camera_stream_adapter", return_value=deployment_result) as adapter,
+        patch_release("GitRepository", return_value=git),
+        patch_release("_run_camera_stream_adapter", return_value=deployment_result) as adapter,
     ):
-        result = release.apply_release(root, manifest, preflight_path, receipt_path)
+        result = release_apply.apply_release(root, manifest, preflight_path, receipt_path)
 
     adapter.assert_called_once_with(root, "apply", component, manifest["commit"])
     assert result["receipt"]["component_ids"] == ["camera-stream"]
     assert result["receipt"]["service_actions"] == component["services"]
-    release._validate_success_receipt(result["receipt"])
+    release_rollback._validate_success_receipt(result["receipt"])
 
     rollback_stdout = json.dumps(
         {
@@ -2584,16 +2597,16 @@ def test_camera_stream_apply_receipt_and_rollback_are_pinned_to_the_camera_adapt
         }
     ).encode() + b"\n"
     with patch.object(
-        release.subprocess,
+        release_git.subprocess,
         "run",
         return_value=subprocess.CompletedProcess([], 0, stdout=rollback_stdout, stderr=b""),
     ) as run:
-        rolled_back = release.rollback_release(receipt_path, root=root)
+        rolled_back = release_rollback.rollback_release(receipt_path, root=root)
 
     command = run.call_args.args[0]
     assert command == [
         "bash",
-        str(root / release.CAMERA_STREAM_DEPLOYER),
+        str(root / release_pins.CAMERA_STREAM_DEPLOYER),
         "rollback",
         release_id,
         "--backup",
@@ -2604,67 +2617,67 @@ def test_camera_stream_apply_receipt_and_rollback_are_pinned_to_the_camera_adapt
 
 def _make_tailnet_preflight(manifest: dict) -> dict:
     receipt = {
-        "schema": release.PREFLIGHT_SCHEMA,
+        "schema": release_components.PREFLIGHT_SCHEMA,
         "manifest_sha256": manifest["manifest_sha256"],
         "selection_sha256": manifest["runtime_selection"]["selection_sha256"],
-        "ancillary_service_effects": release._selected_runtime_component(manifest)["ancillary_service_effects"],
-        "created_at_utc": release._now_utc(),
-        "host": release.LYRA_HOST,
-        "target": release.LYRA_TARGET,
+        "ancillary_service_effects": release_manifest._selected_runtime_component(manifest)["ancillary_service_effects"],
+        "created_at_utc": release_helpers._now_utc(),
+        "host": release_pins.LYRA_HOST,
+        "target": release_pins.LYRA_TARGET,
         "component_id": "tailnet-panel",
         "passed": True,
-        "checks": {key: True for key in release.TAILNET_PANEL_PREFLIGHT_CHECKS},
+        "checks": {key: True for key in release_components.TAILNET_PANEL_PREFLIGHT_CHECKS},
         "state": {},
         "tailnet_url": "https://lyra-monitor.tail8c391d.ts.net",
     }
-    receipt["preflight_sha256"] = release._record_digest(receipt, "preflight_sha256")
+    receipt["preflight_sha256"] = release_helpers._record_digest(receipt, "preflight_sha256")
     return receipt
 
 
 def test_tailnet_panel_apply_requires_full_runtime_receipt_and_creates_rollback_receipt(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    root = tmp_path / release.REPOSITORY_NAME
+    root = tmp_path / release_components.REPOSITORY_NAME
     root.mkdir()
     git, deployer = make_tailnet_panel_git()
-    monkeypatch.setattr(release, "APPROVED_TAILNET_PANEL_DEPLOYER_SHA256", hashlib.sha256(deployer).hexdigest())
-    manifest = release.build_manifest(root, "base", git=git, created_at_utc="2026-09-28T00:00:00Z")
+    set_release(monkeypatch, "APPROVED_TAILNET_PANEL_DEPLOYER_SHA256", hashlib.sha256(deployer).hexdigest())
+    manifest = release_manifest.build_manifest(root, "base", git=git, created_at_utc="2026-09-28T00:00:00Z")
     component = manifest["components"][0]
-    release_id = release._release_id(component, manifest["commit"])
+    release_id = release_adapters._release_id(component, manifest["commit"])
     preflight_path = tmp_path / "preflight.json"
     preflight_path.write_text(json.dumps(_make_tailnet_preflight(manifest)), encoding="utf-8")
     receipt_path = tmp_path / "release.json"
-    preserved = {name: {"active": "active", "pid": "123"} for name in release.TAILNET_PANEL_PRESERVED_SERVICES}
+    preserved = {name: {"active": "active", "pid": "123"} for name in release_components.TAILNET_PANEL_PRESERVED_SERVICES}
     deployment_result = {
         "status": "success",
         "release_id": release_id,
         "backup_directory": f"/var/backups/pan-tilt-gimbal-panel/20260928T010203Z-{release_id[:12]}",
         "rollback_supported": True,
         "tailnet_url": "https://lyra-monitor.tail8c391d.ts.net",
-        "checks": {key: True for key in release.TAILNET_PANEL_RUNTIME_CHECKS},
+        "checks": {key: True for key in release_components.TAILNET_PANEL_RUNTIME_CHECKS},
         "preserved_services": preserved,
     }
     with (
-        patch.object(release, "GitRepository", return_value=git),
-        patch.object(release, "_run_tailnet_panel_adapter", return_value=deployment_result) as adapter,
+        patch_release("GitRepository", return_value=git),
+        patch_release("_run_tailnet_panel_adapter", return_value=deployment_result) as adapter,
     ):
-        result = release.apply_release(root, manifest, preflight_path, receipt_path)
+        result = release_apply.apply_release(root, manifest, preflight_path, receipt_path)
 
     adapter.assert_called_once_with(root, "apply", component, manifest["commit"])
     assert result["receipt"]["component_ids"] == ["tailnet-panel"]
     assert result["receipt"]["boot_persistence_verified"] is False
-    release._validate_success_receipt(result["receipt"])
+    release_rollback._validate_success_receipt(result["receipt"])
     assert json.loads(receipt_path.read_text(encoding="utf-8"))["release_id"] == release_id
 
     rollback_stdout = json.dumps(
         {"status": "rolled_back", "release_id": release_id, "serve_restored": True}
     ).encode() + b"\n"
     with patch.object(
-        release.subprocess,
+        release_git.subprocess,
         "run",
         return_value=subprocess.CompletedProcess([], 0, stdout=rollback_stdout, stderr=b""),
     ) as run:
-        rolled_back = release.rollback_release(receipt_path, root=root)
+        rolled_back = release_rollback.rollback_release(receipt_path, root=root)
     command = run.call_args.args[0]
     assert command[0] == "ssh"
     assert command[-3:] == ["--remote", "rollback", release_id]
@@ -2675,16 +2688,15 @@ def test_tailnet_panel_apply_requires_full_runtime_receipt_and_creates_rollback_
 def test_mixed_manifest_preflights_and_applies_only_selected_panel(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    root = tmp_path / release.REPOSITORY_NAME
+    root = tmp_path / release_components.REPOSITORY_NAME
     root.mkdir()
     git, panel_wrapper, control_wrapper, control_engine = make_panel_and_control_git()
-    monkeypatch.setattr(release, "APPROVED_TAILNET_PANEL_DEPLOYER_SHA256", hashlib.sha256(panel_wrapper).hexdigest())
-    monkeypatch.setattr(
-        release, "APPROVED_CONTROL_RUNTIME_DEPLOYER_SHA256", hashlib.sha256(control_wrapper).hexdigest()
+    set_release(monkeypatch, "APPROVED_TAILNET_PANEL_DEPLOYER_SHA256", hashlib.sha256(panel_wrapper).hexdigest())
+    set_release(monkeypatch, "APPROVED_CONTROL_RUNTIME_DEPLOYER_SHA256", hashlib.sha256(control_wrapper).hexdigest()
     )
-    monkeypatch.setattr(release, "APPROVED_CONTROL_RUNTIME_ENGINE_SHA256", hashlib.sha256(control_engine).hexdigest())
+    set_release(monkeypatch, "APPROVED_CONTROL_RUNTIME_ENGINE_SHA256", hashlib.sha256(control_engine).hexdigest())
 
-    manifest = release.build_manifest(
+    manifest = release_manifest.build_manifest(
         root, "base", git=git, selected_component="tailnet-panel", created_at_utc="2026-09-28T00:00:00Z"
     )
     panel = next(item for item in manifest["components"] if item["id"] == "tailnet-panel")
@@ -2694,38 +2706,38 @@ def test_mixed_manifest_preflights_and_applies_only_selected_panel(
     assert {item["path"] for item in manifest["changed_files"]} == {path for _status, path in git.changes}
     assert manifest["runtime_selection"]["component_id"] == "tailnet-panel"
     assert panel["ancillary_service_effects"] == []
-    assert release._runtime_components_for_operation(manifest, require_selection=True) == [panel]
-    assert control["services"] == [release._service("pan-tilt-gimbal-api.service", "restart")]
+    assert release_manifest._runtime_components_for_operation(manifest, require_selection=True) == [panel]
+    assert control["services"] == [release_helpers._service("pan-tilt-gimbal-api.service", "restart")]
 
     preflight_remote = {
         "passed": True,
-        "checks": {key: True for key in release.TAILNET_PANEL_PREFLIGHT_CHECKS},
+        "checks": {key: True for key in release_components.TAILNET_PANEL_PREFLIGHT_CHECKS},
         "state": {},
         "tailnet_url": "https://lyra-monitor.tail8c391d.ts.net",
     }
-    release_id = release._release_id(panel, manifest["commit"])
-    preserved = {name: {"active": "active", "pid": "123"} for name in release.TAILNET_PANEL_PRESERVED_SERVICES}
+    release_id = release_adapters._release_id(panel, manifest["commit"])
+    preserved = {name: {"active": "active", "pid": "123"} for name in release_components.TAILNET_PANEL_PRESERVED_SERVICES}
     apply_remote = {
         "status": "success",
         "release_id": release_id,
         "backup_directory": f"/var/backups/pan-tilt-gimbal-panel/20260928T010203Z-{release_id[:12]}",
         "rollback_supported": True,
         "tailnet_url": "https://lyra-monitor.tail8c391d.ts.net",
-        "checks": {key: True for key in release.TAILNET_PANEL_RUNTIME_CHECKS},
+        "checks": {key: True for key in release_components.TAILNET_PANEL_RUNTIME_CHECKS},
         "preserved_services": preserved,
     }
     with (
-        patch.object(release, "GitRepository", return_value=git),
-        patch.object(release, "_run_tailnet_panel_adapter", side_effect=[preflight_remote, apply_remote]) as adapter,
-        patch.object(release, "_run_control_runtime_adapter") as control_adapter,
+        patch_release("GitRepository", return_value=git),
+        patch_release("_run_tailnet_panel_adapter", side_effect=[preflight_remote, apply_remote]) as adapter,
+        patch_release("_run_control_runtime_adapter") as control_adapter,
     ):
-        preflight = release.verify_release(root, manifest, preflight=True)
+        preflight = release_verify.verify_release(root, manifest, preflight=True)
         assert preflight["component_id"] == "tailnet-panel"
         assert preflight["selection_sha256"] == manifest["runtime_selection"]["selection_sha256"]
         preflight_path = tmp_path / "panel-preflight.json"
         preflight_path.write_text(json.dumps(preflight), encoding="utf-8")
         receipt_path = tmp_path / "panel-release.json"
-        result = release.apply_release(root, manifest, preflight_path, receipt_path)
+        result = release_apply.apply_release(root, manifest, preflight_path, receipt_path)
 
     assert [call.args[1] for call in adapter.call_args_list] == ["preflight", "apply"]
     assert all(call.args[2]["id"] == "tailnet-panel" for call in adapter.call_args_list)
@@ -2739,16 +2751,15 @@ def test_mixed_manifest_preflights_and_applies_only_selected_panel(
 def test_mixed_manifest_preflights_and_applies_only_selected_control_runtime(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    root = tmp_path / release.REPOSITORY_NAME
+    root = tmp_path / release_components.REPOSITORY_NAME
     root.mkdir()
     git, panel_wrapper, control_wrapper, control_engine = make_panel_and_control_git()
-    monkeypatch.setattr(release, "APPROVED_TAILNET_PANEL_DEPLOYER_SHA256", hashlib.sha256(panel_wrapper).hexdigest())
-    monkeypatch.setattr(
-        release, "APPROVED_CONTROL_RUNTIME_DEPLOYER_SHA256", hashlib.sha256(control_wrapper).hexdigest()
+    set_release(monkeypatch, "APPROVED_TAILNET_PANEL_DEPLOYER_SHA256", hashlib.sha256(panel_wrapper).hexdigest())
+    set_release(monkeypatch, "APPROVED_CONTROL_RUNTIME_DEPLOYER_SHA256", hashlib.sha256(control_wrapper).hexdigest()
     )
-    monkeypatch.setattr(release, "APPROVED_CONTROL_RUNTIME_ENGINE_SHA256", hashlib.sha256(control_engine).hexdigest())
+    set_release(monkeypatch, "APPROVED_CONTROL_RUNTIME_ENGINE_SHA256", hashlib.sha256(control_engine).hexdigest())
 
-    manifest = release.build_manifest(
+    manifest = release_manifest.build_manifest(
         root,
         "base",
         git=git,
@@ -2758,19 +2769,19 @@ def test_mixed_manifest_preflights_and_applies_only_selected_control_runtime(
     panel = next(item for item in manifest["components"] if item["id"] == "tailnet-panel")
     control = next(item for item in manifest["components"] if item["id"] == "gimbal-control-runtime")
     assert manifest["runtime_selection"]["component_id"] == "gimbal-control-runtime"
-    assert control["ancillary_service_effects"] == release.COMPONENT_ANCILLARY_SERVICE_EFFECTS[
+    assert control["ancillary_service_effects"] == release_components.COMPONENT_ANCILLARY_SERVICE_EFFECTS[
         "gimbal-control-runtime"
     ]
     assert len(manifest["changed_files"]) == len(git.changes)
-    assert release._runtime_components_for_operation(manifest, require_selection=True) == [control]
-    assert panel["services"] == [release._service("pan-tilt-gimbal-panel.service", "restart")]
+    assert release_manifest._runtime_components_for_operation(manifest, require_selection=True) == [control]
+    assert panel["services"] == [release_helpers._service("pan-tilt-gimbal-panel.service", "restart")]
 
     preflight_remote = {
         "passed": True,
-        "checks": {key: True for key in release.CONTROL_RUNTIME_PREFLIGHT_CHECKS},
+        "checks": {key: True for key in release_components.CONTROL_RUNTIME_PREFLIGHT_CHECKS},
         "evidence": {"gpio17": {"physical_level": 0, "enabled": False}},
     }
-    release_id = release._release_id(control, manifest["commit"])
+    release_id = release_adapters._release_id(control, manifest["commit"])
     apply_remote = {
         "status": "success",
         "release_id": release_id,
@@ -2783,19 +2794,19 @@ def test_mixed_manifest_preflights_and_applies_only_selected_control_runtime(
             "/home/chenliangyu/pan-tilt-gimbal/releases/control-runtime-backups/"
             f"20260928T010203Z-{release_id[:12]}.json"
         ),
-        "checks": {key: True for key in release.CONTROL_RUNTIME_RUNTIME_CHECKS},
+        "checks": {key: True for key in release_components.CONTROL_RUNTIME_RUNTIME_CHECKS},
     }
     with (
-        patch.object(release, "GitRepository", return_value=git),
-        patch.object(release, "_run_control_runtime_adapter", side_effect=[preflight_remote, apply_remote]) as adapter,
-        patch.object(release, "_run_tailnet_panel_adapter") as panel_adapter,
+        patch_release("GitRepository", return_value=git),
+        patch_release("_run_control_runtime_adapter", side_effect=[preflight_remote, apply_remote]) as adapter,
+        patch_release("_run_tailnet_panel_adapter") as panel_adapter,
     ):
-        preflight = release.verify_release(root, manifest, preflight=True)
+        preflight = release_verify.verify_release(root, manifest, preflight=True)
         assert preflight["component_id"] == "gimbal-control-runtime"
         preflight_path = tmp_path / "control-preflight.json"
         preflight_path.write_text(json.dumps(preflight), encoding="utf-8")
         receipt_path = tmp_path / "control-release.json"
-        result = release.apply_release(root, manifest, preflight_path, receipt_path)
+        result = release_apply.apply_release(root, manifest, preflight_path, receipt_path)
 
     assert [call.args[1] for call in adapter.call_args_list] == ["preflight", "apply"]
     assert all(call.args[2]["id"] == "gimbal-control-runtime" for call in adapter.call_args_list)
@@ -2817,20 +2828,20 @@ def test_tailnet_panel_verify_preserves_rollback_support_evidence(
     reported_rollback_support: bool | None,
     expected_rollback_support: bool | None,
 ) -> None:
-    root = tmp_path / release.REPOSITORY_NAME
+    root = tmp_path / release_components.REPOSITORY_NAME
     root.mkdir()
     git, deployer = make_tailnet_panel_git()
-    monkeypatch.setattr(release, "APPROVED_TAILNET_PANEL_DEPLOYER_SHA256", hashlib.sha256(deployer).hexdigest())
-    manifest = release.build_manifest(root, "base", git=git, created_at_utc="2026-09-28T00:00:00Z")
+    set_release(monkeypatch, "APPROVED_TAILNET_PANEL_DEPLOYER_SHA256", hashlib.sha256(deployer).hexdigest())
+    manifest = release_manifest.build_manifest(root, "base", git=git, created_at_utc="2026-09-28T00:00:00Z")
     remote_result: dict[str, object] = {"passed": True, "checks": {}, "process": {}}
     if reported_rollback_support is not None:
         remote_result["rollback_supported"] = reported_rollback_support
 
     with (
-        patch.object(release, "GitRepository", return_value=git),
-        patch.object(release, "_run_tailnet_panel_adapter", return_value=remote_result),
+        patch_release("GitRepository", return_value=git),
+        patch_release("_run_tailnet_panel_adapter", return_value=remote_result),
     ):
-        result = release.verify_release(root, manifest)
+        result = release_verify.verify_release(root, manifest)
 
     assert result["components"][0]["rollback_supported"] is expected_rollback_support
 
@@ -2838,9 +2849,9 @@ def test_tailnet_panel_verify_preserves_rollback_support_evidence(
 def test_apply_cli_accepts_component_result_without_legacy_deployer_stdout(tmp_path: Path) -> None:
     receipt = {"status": "success", "component_ids": ["tailnet-panel"]}
     with (
-        patch.object(release, "load_manifest", return_value={"manifest": "fixture"}),
-        patch.object(release, "apply_release", return_value={"receipt": receipt}) as apply,
-        patch.object(release, "_print_json") as print_json,
+        patch_release("load_manifest", return_value={"manifest": "fixture"}),
+        patch_release("apply_release", return_value={"receipt": receipt}) as apply,
+        patch_release("_print_json") as print_json,
     ):
         result = release.main(
             [
@@ -2866,15 +2877,15 @@ def test_apply_cli_accepts_component_result_without_legacy_deployer_stdout(tmp_p
 
 
 def test_firmware_builder_reads_static_ast_and_rejects_changed_encoder():
-    assert release.firmware_bytes_from_source(VALID_TFT_SOURCE) == b"MG\x01\x01\x01\xaa"
+    assert release_firmware.firmware_bytes_from_source(VALID_TFT_SOURCE) == b"MG\x01\x01\x01\xaa"
     changed = VALID_TFT_SOURCE.replace(b"encoded.append(FIRMWARE_VERSION)", b"encoded.append(0)")
-    with pytest.raises(release.ReleaseError, match="encoder changed"):
-        release.firmware_bytes_from_source(changed)
+    with pytest.raises(release_helpers.ReleaseError, match="encoder changed"):
+        release_firmware.firmware_bytes_from_source(changed)
 
 
 def test_git_repository_uses_mocked_shell_free_git_calls(tmp_path: Path):
     runner = Mock(return_value=subprocess.CompletedProcess(["git"], 0, stdout=(COMMIT + "\n").encode(), stderr=b""))
-    git = release.GitRepository(tmp_path, runner=runner)
+    git = release_git.GitRepository(tmp_path, runner=runner)
 
     assert git.resolve_commit("HEAD") == COMMIT
     runner.assert_called_once()
@@ -2884,83 +2895,79 @@ def test_git_repository_uses_mocked_shell_free_git_calls(tmp_path: Path):
 
 
 def test_non_head_plan_requires_explicit_read_only_override(tmp_path: Path):
-    root = tmp_path / release.REPOSITORY_NAME
+    root = tmp_path / release_components.REPOSITORY_NAME
     files = {"docs/release-note.md": ("100644", b"note\n")}
     git = FakeGit(files, [("A", "docs/release-note.md")], commit=OTHER_COMMIT, head=OTHER_HEAD)
 
-    with pytest.raises(release.ReleaseError, match="not HEAD"):
-        release.build_manifest(root, "base", "candidate", git=git)
-    plan = release.build_manifest(root, "base", "candidate", allow_non_head=True, git=git)
+    with pytest.raises(release_helpers.ReleaseError, match="not HEAD"):
+        release_manifest.build_manifest(root, "base", "candidate", git=git)
+    plan = release_manifest.build_manifest(root, "base", "candidate", allow_non_head=True, git=git)
     assert plan["non_head_override"] is True
     assert plan["components"][0]["id"] == "documentation"
 
 
 def test_plan_rejects_dirty_candidate_path_but_ignores_unrelated_dirty_files(tmp_path: Path):
-    root = tmp_path / release.REPOSITORY_NAME
+    root = tmp_path / release_components.REPOSITORY_NAME
     root.mkdir()
     files = {"docs/release-note.md": ("100644", b"note\n")}
     changed = [("A", "docs/release-note.md")]
     dirty_candidate = FakeGit(files, changed, dirty={"docs/release-note.md"})
-    with pytest.raises(release.ReleaseError, match="Dirty candidate"):
-        release.build_manifest(root, "base", git=dirty_candidate)
+    with pytest.raises(release_helpers.ReleaseError, match="Dirty candidate"):
+        release_manifest.build_manifest(root, "base", git=dirty_candidate)
 
     unrelated_dirty = FakeGit(files, changed, dirty={"src/gimbalctl/can/bus.py"})
-    plan = release.build_manifest(root, "base", git=unrelated_dirty)
+    plan = release_manifest.build_manifest(root, "base", git=unrelated_dirty)
     assert plan["changed_files"][0]["path"] == "docs/release-note.md"
 
 
 def test_plan_refuses_dirty_migration_artifact_closure(migration_release, monkeypatch: pytest.MonkeyPatch):
     root, _git, _manifest = migration_release
     dirty_git, _ = make_migration_git(dirty={"tools/gimbal_tft_display.py"})
-    monkeypatch.setattr(
-        release,
-        "APPROVED_MIGRATION_DEPLOYER_SHA256",
-        hashlib.sha256(dirty_git.files[release.MIGRATION_DEPLOYER][1]).hexdigest(),
+    set_release(monkeypatch, "APPROVED_MIGRATION_DEPLOYER_SHA256",
+        hashlib.sha256(dirty_git.files[release_pins.MIGRATION_DEPLOYER][1]).hexdigest(),
     )
-    with pytest.raises(release.ReleaseError, match="Dirty candidate"):
-        release.build_manifest(root, "base", git=dirty_git)
+    with pytest.raises(release_helpers.ReleaseError, match="Dirty candidate"):
+        release_manifest.build_manifest(root, "base", git=dirty_git)
 
 
 def test_plan_refuses_dirty_artifact_even_when_not_in_candidate_diff(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    root = tmp_path / release.REPOSITORY_NAME
+    root = tmp_path / release_components.REPOSITORY_NAME
     root.mkdir()
-    git, deployer_bytes = make_migration_git(dirty={release.MIGRATION_ARTIFACTS[0]})
-    git.changes = [("M", release.MIGRATION_DEPLOYER)]
-    monkeypatch.setattr(
-        release,
-        "APPROVED_MIGRATION_DEPLOYER_SHA256",
+    git, deployer_bytes = make_migration_git(dirty={release_paths.MIGRATION_ARTIFACTS[0]})
+    git.changes = [("M", release_pins.MIGRATION_DEPLOYER)]
+    set_release(monkeypatch, "APPROVED_MIGRATION_DEPLOYER_SHA256",
         hashlib.sha256(deployer_bytes).hexdigest(),
     )
-    with pytest.raises(release.ReleaseError, match="migration artifact"):
-        release.build_manifest(root, "base", git=git)
+    with pytest.raises(release_helpers.ReleaseError, match="migration artifact"):
+        release_manifest.build_manifest(root, "base", git=git)
 
 
 def test_manifest_revalidation_detects_candidate_hash_change(migration_release):
     root, git, manifest = migration_release
-    path = release.MIGRATION_ARTIFACTS[-1]
+    path = release_paths.MIGRATION_ARTIFACTS[-1]
     mode, content = git.files[path]
     git.files[path] = (mode, content + b"changed")
-    with pytest.raises(release.ReleaseError, match="no longer match Git"):
-        release.revalidate_manifest(root, manifest, check_dirty=False, git=git)
+    with pytest.raises(release_helpers.ReleaseError, match="no longer match Git"):
+        release_manifest.revalidate_manifest(root, manifest, check_dirty=False, git=git)
 
 
 def test_camera_historical_engine_manifest_is_read_only_verifiable(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    root = tmp_path / release.REPOSITORY_NAME
+    root = tmp_path / release_components.REPOSITORY_NAME
     root.mkdir()
     git, _wrapper = make_camera_stream_git()
     historical_engine = b"historical, reviewed camera verifier engine\n"
-    git.files[release.CAMERA_STREAM_ENGINE] = ("100644", historical_engine)
+    git.files[release_pins.CAMERA_STREAM_ENGINE] = ("100644", historical_engine)
     historical_hash = hashlib.sha256(historical_engine).hexdigest()
-    current_hash = release.APPROVED_CAMERA_STREAM_ENGINE_SHA256
-    monkeypatch.setattr(release, "APPROVED_CAMERA_STREAM_ENGINE_SHA256", historical_hash)
-    manifest = release.build_manifest(root, "base", git=git, created_at_utc="2026-09-28T00:00:00Z")
+    current_hash = release_pins.APPROVED_CAMERA_STREAM_ENGINE_SHA256
+    set_release(monkeypatch, "APPROVED_CAMERA_STREAM_ENGINE_SHA256", historical_hash)
+    manifest = release_manifest.build_manifest(root, "base", git=git, created_at_utc="2026-09-28T00:00:00Z")
     assert manifest["components"][0]["apply_supported"] is True
 
-    monkeypatch.setattr(release, "APPROVED_CAMERA_STREAM_ENGINE_SHA256", current_hash)
-    with pytest.raises(release.ReleaseError, match="no longer match Git"):
-        release.revalidate_manifest(root, manifest, check_dirty=False, git=git)
+    set_release(monkeypatch, "APPROVED_CAMERA_STREAM_ENGINE_SHA256", current_hash)
+    with pytest.raises(release_helpers.ReleaseError, match="no longer match Git"):
+        release_manifest.revalidate_manifest(root, manifest, check_dirty=False, git=git)
 
-    release.revalidate_manifest(root, manifest, check_dirty=False, git=git, for_verify=True)
+    release_manifest.revalidate_manifest(root, manifest, check_dirty=False, git=git, for_verify=True)
 
 
 def test_saved_manifest_digest_detects_tampering(migration_release, tmp_path: Path):
@@ -2969,8 +2976,8 @@ def test_saved_manifest_digest_detects_tampering(migration_release, tmp_path: Pa
     altered["commit"] = OTHER_COMMIT
     path = tmp_path / "release.json"
     path.write_text(json.dumps(altered), encoding="utf-8")
-    with pytest.raises(release.ReleaseError, match="SHA-256 mismatch"):
-        release.load_manifest(path)
+    with pytest.raises(release_helpers.ReleaseError, match="SHA-256 mismatch"):
+        release_manifest.load_manifest(path)
 
 
 def test_preflight_requires_all_checks_matching_manifest_and_fresh_timestamp(migration_release, tmp_path: Path):
@@ -2978,27 +2985,27 @@ def test_preflight_requires_all_checks_matching_manifest_and_fresh_timestamp(mig
     preflight = make_preflight(manifest)
     path = tmp_path / "preflight.json"
     path.write_text(json.dumps(preflight), encoding="utf-8")
-    assert release._load_preflight(path, manifest)["passed"] is True
+    assert release_preflight._load_preflight(path, manifest)["passed"] is True
 
     conflicted_checks = dict(preflight["checks"], migration_lock_clear=False)
     conflicted = make_preflight(manifest, checks=conflicted_checks)
     path.write_text(json.dumps(conflicted), encoding="utf-8")
-    with pytest.raises(release.ReleaseError, match="passing check"):
-        release._load_preflight(path, manifest)
+    with pytest.raises(release_helpers.ReleaseError, match="passing check"):
+        release_preflight._load_preflight(path, manifest)
 
     stale = make_preflight(manifest, created=datetime.now(timezone.utc) - timedelta(minutes=6))
     path.write_text(json.dumps(stale), encoding="utf-8")
-    with pytest.raises(release.ReleaseError, match="stale"):
-        release._load_preflight(path, manifest)
+    with pytest.raises(release_helpers.ReleaseError, match="stale"):
+        release_preflight._load_preflight(path, manifest)
 
 
 def test_apply_missing_preflight_never_invokes_deployer(migration_release, tmp_path: Path):
     root, git, manifest = migration_release
     missing_preflight = tmp_path / "missing-preflight.json"
     receipt = tmp_path / "release-receipt.json"
-    with patch.object(release, "GitRepository", return_value=git), patch.object(release.subprocess, "run") as run:
-        with pytest.raises(release.ReleaseError, match="Cannot read preflight"):
-            release.apply_release(root, manifest, missing_preflight, receipt)
+    with patch_release("GitRepository", return_value=git), patch.object(release_git.subprocess, "run") as run:
+        with pytest.raises(release_helpers.ReleaseError, match="Cannot read preflight"):
+            release_apply.apply_release(root, manifest, missing_preflight, receipt)
     run.assert_not_called()
 
 
@@ -3008,7 +3015,7 @@ def test_apply_invokes_only_the_pinned_migration_deployer_when_mocked(migration_
     preflight_path.write_text(json.dumps(make_preflight(manifest)), encoding="utf-8")
     receipt_path = tmp_path / "receipt.json"
     component = manifest["components"][0]
-    release_id = release._release_id(component, manifest["commit"])
+    release_id = release_adapters._release_id(component, manifest["commit"])
     output = (
         f"TFT_MIGRATION_RUNTIME_OK release_id={release_id} driver=panel-mipi-dbi-spi render_count=3\n"
         f"PERSISTENCE_PENDING reboot_required=yes reboot_performed=no "
@@ -3017,12 +3024,12 @@ def test_apply_invokes_only_the_pinned_migration_deployer_when_mocked(migration_
     ).encode()
     completed = subprocess.CompletedProcess([], 0, stdout=output, stderr=b"")
     with (
-        patch.object(release, "GitRepository", return_value=git),
-        patch.object(release.subprocess, "run", return_value=completed) as run,
+        patch_release("GitRepository", return_value=git),
+        patch.object(release_git.subprocess, "run", return_value=completed) as run,
     ):
-        result = release.apply_release(root, manifest, preflight_path, receipt_path)
+        result = release_apply.apply_release(root, manifest, preflight_path, receipt_path)
 
-    assert run.call_args.args[0] == ["bash", str(root / release.MIGRATION_DEPLOYER), release.LYRA_TARGET]
+    assert run.call_args.args[0] == ["bash", str(root / release_pins.MIGRATION_DEPLOYER), release_pins.LYRA_TARGET]
     assert result["receipt"]["status"] == "success"
     assert result["receipt"]["rollback_supported"] is True
     assert result["receipt"]["safety_receipts"]["gpio17_unchanged"] is True
@@ -3031,20 +3038,20 @@ def test_apply_invokes_only_the_pinned_migration_deployer_when_mocked(migration_
 
 
 def test_apply_unsupported_component_never_invokes_deployer(tmp_path: Path):
-    root = tmp_path / release.REPOSITORY_NAME
+    root = tmp_path / release_components.REPOSITORY_NAME
     root.mkdir()
     files = {"tools/gimbal_control_api_facade.py": ("100644", b"source\n")}
     git = FakeGit(files, [("M", "tools/gimbal_control_api_facade.py")])
-    manifest = release.build_manifest(root, "base", git=git)
-    with patch.object(release, "GitRepository", return_value=git), patch.object(release.subprocess, "run") as run:
-        with pytest.raises(release.ReleaseError, match="unsupported for release apply"):
-            release.apply_release(root, manifest, tmp_path / "unused", tmp_path / "receipt")
+    manifest = release_manifest.build_manifest(root, "base", git=git)
+    with patch_release("GitRepository", return_value=git), patch.object(release_git.subprocess, "run") as run:
+        with pytest.raises(release_helpers.ReleaseError, match="unsupported for release apply"):
+            release_apply.apply_release(root, manifest, tmp_path / "unused", tmp_path / "receipt")
     run.assert_not_called()
 
 
 def test_verify_reports_process_identity_only_and_preserves_unknown(migration_release):
     root, git, manifest = migration_release
-    expected_release = release._release_id(manifest["components"][0], manifest["commit"])
+    expected_release = release_adapters._release_id(manifest["components"][0], manifest["commit"])
     checks = {"migration_receipt_matches_release": False, "rollback_backup_present": False}
     remote_result = {
         "passed": False,
@@ -3056,17 +3063,17 @@ def test_verify_reports_process_identity_only_and_preserves_unknown(migration_re
         "status_release_id_cross_check": "unknown",
     }
     with (
-        patch.object(release, "GitRepository", return_value=git),
-        patch.object(release, "_run_remote", return_value=remote_result) as remote,
+        patch_release("GitRepository", return_value=git),
+        patch_release("_run_remote", return_value=remote_result) as remote,
     ):
-        result = release.verify_release(root, manifest)
+        result = release_verify.verify_release(root, manifest)
     assert result["components"][0]["running_release_identity"] == "unknown"
     assert result["components"][0]["running_release_identity_source"] is None
     assert result["components"][0]["expected_release_identity"] == expected_release
     assert result["components"][0]["source_commit"] == manifest["commit"]
     assert result["components"][0]["checks"] == checks
     assert remote.call_args.args[1] == "verify"
-    remote_source = release._remote_script().decode()
+    remote_source = release_remote._remote_script().decode()
     assert 'Path("/proc", pid, "environ").read_bytes()' in remote_source
     assert 'command(["sudo", "-n", "cat", str(RECEIPT)])' in remote_source
     assert "_migration_backup_status(" in remote_source
@@ -3125,7 +3132,7 @@ def test_tft_rollback_support_requires_every_real_backup_snapshot():
             return {"kind": "missing"}
         return {"kind": "file", "nlink": 1, "sha256": digest}
 
-    verified = release._migration_backup_status(
+    verified = release_remote._migration_backup_status(
         backup, receipt, release_id, inspect, backup_root=backup_root
     )
     assert verified["passed"] is True
@@ -3145,7 +3152,7 @@ def test_tft_rollback_support_requires_every_real_backup_snapshot():
             return {"kind": "missing"}
         return {"kind": "file", "nlink": 1, "sha256": digest}
 
-    legacy_verified = release._migration_backup_status(
+    legacy_verified = release_remote._migration_backup_status(
         backup, legacy_receipt, release_id, inspect_legacy, backup_root=backup_root
     )
     assert legacy_verified["passed"] is True
@@ -3153,14 +3160,14 @@ def test_tft_rollback_support_requires_every_real_backup_snapshot():
     assert "framebuffer-console.txt" not in legacy_verified["checks"]
 
     partial_receipt = {**legacy_receipt, "framebuffer_console_binding_after": "0"}
-    partial = release._migration_backup_status(
+    partial = release_remote._migration_backup_status(
         backup, partial_receipt, release_id, inspect_legacy, backup_root=backup_root
     )
     assert partial["passed"] is False
     assert partial["checks"]["framebuffer_console_receipt_schema"] is False
 
     del files["p900-st7789.bin"]
-    missing_snapshot = release._migration_backup_status(
+    missing_snapshot = release_remote._migration_backup_status(
         backup, receipt, release_id, inspect, backup_root=backup_root
     )
     assert missing_snapshot["passed"] is False
@@ -3168,7 +3175,7 @@ def test_tft_rollback_support_requires_every_real_backup_snapshot():
     assert missing_snapshot["backup_dir"] is None
 
     files["p900-st7789.bin"] = "f" * 64
-    corrupt_snapshot = release._migration_backup_status(
+    corrupt_snapshot = release_remote._migration_backup_status(
         backup, receipt, release_id, inspect, backup_root=backup_root
     )
     assert corrupt_snapshot["passed"] is False
@@ -3181,7 +3188,7 @@ def test_tft_rollback_backup_rejects_symlinked_directory_and_unscoped_path(tmp_p
     backup = f"{root}/20260928T010203Z-{release_id[:12]}"
     receipt = {}
 
-    symlink = release._migration_backup_status(
+    symlink = release_remote._migration_backup_status(
         backup,
         receipt,
         release_id,
@@ -3195,11 +3202,11 @@ def test_tft_rollback_backup_rejects_symlinked_directory_and_unscoped_path(tmp_p
     real_directory.mkdir()
     symlinked_backup = tmp_path / f"20260928T010203Z-{release_id[:12]}"
     symlinked_backup.symlink_to(real_directory, target_is_directory=True)
-    actual_symlink = release._migration_backup_status(
+    actual_symlink = release_remote._migration_backup_status(
         str(symlinked_backup),
         receipt,
         release_id,
-        release._inspect_migration_backup_path,
+        release_remote._inspect_migration_backup_path,
         backup_root=str(tmp_path),
     )
     assert actual_symlink["passed"] is False
@@ -3211,7 +3218,7 @@ def test_tft_rollback_backup_rejects_symlinked_directory_and_unscoped_path(tmp_p
         calls.append(path)
         return {"kind": "directory"}
 
-    unscoped = release._migration_backup_status(
+    unscoped = release_remote._migration_backup_status(
         f"{root}/../outside",
         receipt,
         release_id,
@@ -3230,14 +3237,14 @@ def test_migration_backup_inspector_hashes_regular_file_and_rejects_links(tmp_pa
     hardlink = tmp_path / "snapshot-hardlink"
     hardlink.hardlink_to(source)
 
-    inspected = release._inspect_migration_backup_path(source, True)
+    inspected = release_remote._inspect_migration_backup_path(source, True)
     assert inspected == {
         "kind": "file",
         "nlink": 2,
     }
     assert "sha256" not in inspected
-    assert release._inspect_migration_backup_path(symlink, True) == {"kind": "other"}
-    assert release._inspect_migration_backup_path(hardlink, True) == {
+    assert release_remote._inspect_migration_backup_path(symlink, True) == {"kind": "other"}
+    assert release_remote._inspect_migration_backup_path(hardlink, True) == {
         "kind": "file",
         "nlink": 2,
     }
@@ -3253,9 +3260,9 @@ def test_migration_backup_inspector_hashes_regular_file_and_rejects_links(tmp_pa
     def inspect_backup(path: Path, include_hash: bool):
         if path == backup_path:
             return {"kind": "directory"}
-        return release._inspect_migration_backup_path(path, include_hash)
+        return release_remote._inspect_migration_backup_path(path, include_hash)
 
-    full_snapshot = release._migration_backup_status(
+    full_snapshot = release_remote._migration_backup_status(
         backup,
         {
             "boot_config_before_sha256": hashlib.sha256(b"boot config\n").hexdigest(),
@@ -3275,32 +3282,32 @@ def test_migration_backup_inspector_hashes_regular_file_and_rejects_links(tmp_pa
     assert full_snapshot["checks"]["config.txt"] is False
 
     hardlink.unlink()
-    inspected = release._inspect_migration_backup_path(source, True)
+    inspected = release_remote._inspect_migration_backup_path(source, True)
     assert inspected["kind"] == "file"
     assert inspected["nlink"] == 1
     assert inspected["sha256"] == hashlib.sha256(source.read_bytes()).hexdigest()
-    assert release._inspect_migration_backup_path(tmp_path / "missing", True) == {"kind": "missing"}
+    assert release_remote._inspect_migration_backup_path(tmp_path / "missing", True) == {"kind": "missing"}
 
 
 def test_remote_query_rejects_unknown_units_before_ssh():
-    with patch.object(release.subprocess, "run") as run:
-        with pytest.raises(release.ReleaseError, match="unknown or unsafe systemd unit"):
-            release._run_remote(release.LYRA_TARGET, "snapshot", "", ["reboot.service"])
+    with patch.object(release_git.subprocess, "run") as run:
+        with pytest.raises(release_helpers.ReleaseError, match="unknown or unsafe systemd unit"):
+            release_remote._run_remote(release_pins.LYRA_TARGET, "snapshot", "", ["reboot.service"])
     run.assert_not_called()
 
 
 def test_remote_query_rejects_invalid_release_identity_before_ssh():
-    with patch.object(release.subprocess, "run") as run:
-        with pytest.raises(release.ReleaseError, match="invalid release identity"):
-            release._run_remote(release.LYRA_TARGET, "verify", "not-a-sha256")
+    with patch.object(release_git.subprocess, "run") as run:
+        with pytest.raises(release_helpers.ReleaseError, match="invalid release identity"):
+            release_remote._run_remote(release_pins.LYRA_TARGET, "verify", "not-a-sha256")
     run.assert_not_called()
 
 
 def test_remote_query_uses_mocked_read_only_ssh():
     completed = subprocess.CompletedProcess([], 0, stdout=b'{"passed":true}', stderr=b"")
-    with patch.object(release.subprocess, "run", return_value=completed) as run:
-        result = release._run_remote(
-            release.LYRA_TARGET,
+    with patch.object(release_git.subprocess, "run", return_value=completed) as run:
+        result = release_remote._run_remote(
+            release_pins.LYRA_TARGET,
             "snapshot",
             "",
             ["pan-tilt-gimbal-api.service"],
@@ -3308,13 +3315,13 @@ def test_remote_query_uses_mocked_read_only_ssh():
     assert result == {"passed": True}
     command = run.call_args.args[0]
     assert command[0] == "ssh"
-    assert release.LYRA_TARGET in command
+    assert release_pins.LYRA_TARGET in command
     assert "snapshot" in command
     assert b"systemctl" in run.call_args.kwargs["input"]
 
 
 def test_embedded_remote_python_is_syntactically_valid_and_reads_pid_environment():
-    script = release._remote_script().decode("utf-8")
+    script = release_remote._remote_script().decode("utf-8")
     remote_python = script.split("<<'PY'\n", maxsplit=1)[1].split("\nPY\n", maxsplit=1)[0]
     ast.parse(remote_python)
     assert 'Path("/proc", pid, "environ").read_bytes()' in remote_python
@@ -3330,16 +3337,16 @@ def test_embedded_remote_python_is_syntactically_valid_and_reads_pid_environment
 def test_rollback_requires_explicit_receipt_and_refuses_unsupported_restore(migration_release, tmp_path: Path):
     _root, _git, _manifest = migration_release
     missing = tmp_path / "no-receipt.json"
-    with pytest.raises(release.ReleaseError, match="Cannot safely open release receipt"):
-        release.rollback_release(missing)
+    with pytest.raises(release_helpers.ReleaseError, match="Cannot safely open release receipt"):
+        release_rollback.rollback_release(missing)
 
     receipt = make_success_receipt(_manifest)
     receipt["rollback_supported"] = False
     seal_receipt(receipt)
     path = tmp_path / "receipt.json"
     path.write_text(json.dumps(receipt), encoding="utf-8")
-    with pytest.raises(release.ReleaseError, match="Rollback is not supported"):
-        release.rollback_release(path)
+    with pytest.raises(release_helpers.ReleaseError, match="Rollback is not supported"):
+        release_rollback.rollback_release(path)
 
 
 def test_rollback_dispatches_exact_fixed_target_free_argv_and_reseals_receipt(migration_release, tmp_path: Path):
@@ -3353,22 +3360,22 @@ def test_rollback_dispatches_exact_fixed_target_free_argv_and_reseals_receipt(mi
     ).encode()
     completed = subprocess.CompletedProcess([], 0, stdout=success_line, stderr=b"")
 
-    with patch.object(release.subprocess, "run", return_value=completed) as run:
-        result = release.rollback_release(path, root=root)
+    with patch.object(release_git.subprocess, "run", return_value=completed) as run:
+        result = release_rollback.rollback_release(path, root=root)
 
     assert run.call_args.args[0] == [
         "bash",
-        str(root / release.MIGRATION_DEPLOYER),
+        str(root / release_pins.MIGRATION_DEPLOYER),
         "--rollback",
         original["release_id"],
     ]
     assert run.call_args.kwargs["cwd"] == root
-    assert release.LYRA_TARGET not in run.call_args.args[0]
+    assert release_pins.LYRA_TARGET not in run.call_args.args[0]
     saved = json.loads(path.read_text(encoding="utf-8"))
     assert saved["status"] == "rolled_back"
     assert saved["rollback"]["output_sha256"] == hashlib.sha256(success_line).hexdigest()
     datetime.fromisoformat(saved["rollback"]["rolled_back_at_utc"].replace("Z", "+00:00"))
-    assert saved["receipt_sha256"] == release._record_digest(saved, "receipt_sha256")
+    assert saved["receipt_sha256"] == release_helpers._record_digest(saved, "receipt_sha256")
     assert result["receipt"] == saved
     assert result["deployer_stdout"] == success_line.decode()
     assert not list(tmp_path.glob(f".{path.name}.*"))
@@ -3415,9 +3422,9 @@ def test_rollback_failure_or_ambiguous_output_never_changes_receipt(
     before = path.read_bytes()
     completed = subprocess.CompletedProcess([], returncode, stdout=stdout, stderr=stderr)
 
-    with patch.object(release.subprocess, "run", return_value=completed):
-        with pytest.raises(release.ReleaseError, match=error):
-            release.rollback_release(path, root=tmp_path)
+    with patch.object(release_git.subprocess, "run", return_value=completed):
+        with pytest.raises(release_helpers.ReleaseError, match=error):
+            release_rollback.rollback_release(path, root=tmp_path)
 
     assert path.read_bytes() == before
 
@@ -3444,9 +3451,9 @@ def test_rollback_refuses_tampered_unverified_or_unsupported_receipts(
     path = tmp_path / "receipt.json"
     path.write_text(json.dumps(receipt), encoding="utf-8")
 
-    with patch.object(release.subprocess, "run") as run:
-        with pytest.raises(release.ReleaseError, match=error):
-            release.rollback_release(path, root=tmp_path)
+    with patch.object(release_git.subprocess, "run") as run:
+        with pytest.raises(release_helpers.ReleaseError, match=error):
+            release_rollback.rollback_release(path, root=tmp_path)
     run.assert_not_called()
 
 
@@ -3458,9 +3465,9 @@ def test_rollback_refuses_symlink_receipt_without_touching_target(migration_rele
     link.symlink_to(target)
     before = target.read_bytes()
 
-    with patch.object(release.subprocess, "run") as run:
-        with pytest.raises(release.ReleaseError, match="safely open"):
-            release.rollback_release(link, root=tmp_path)
+    with patch.object(release_git.subprocess, "run") as run:
+        with pytest.raises(release_helpers.ReleaseError, match="safely open"):
+            release_rollback.rollback_release(link, root=tmp_path)
     run.assert_not_called()
     assert target.read_bytes() == before
 
@@ -3482,9 +3489,9 @@ def test_rollback_does_not_overwrite_receipt_replaced_during_deployer(migration_
         replacement.replace(path)
         return completed
 
-    with patch.object(release.subprocess, "run", side_effect=replace_receipt):
-        with pytest.raises(release.ReleaseError, match="replaced during rollback"):
-            release.rollback_release(path, root=tmp_path)
+    with patch.object(release_git.subprocess, "run", side_effect=replace_receipt):
+        with pytest.raises(release_helpers.ReleaseError, match="replaced during rollback"):
+            release_rollback.rollback_release(path, root=tmp_path)
 
     assert path.read_text(encoding="utf-8") == '{"owned_by":"concurrent_writer"}\n'
     assert not replacement.exists()
@@ -3492,8 +3499,8 @@ def test_rollback_does_not_overwrite_receipt_replaced_during_deployer(migration_
 
 def test_read_only_plan_does_not_use_subprocess(migration_release):
     root, git, _manifest = migration_release
-    with patch.object(release.subprocess, "run", side_effect=AssertionError("unexpected subprocess")):
-        plan = release.build_manifest(root, "base", git=git)
+    with patch.object(release_git.subprocess, "run", side_effect=AssertionError("unexpected subprocess")):
+        plan = release_manifest.build_manifest(root, "base", git=git)
     assert plan["commit"] == COMMIT
 
 
@@ -3506,8 +3513,8 @@ def test_every_tracked_path_is_assigned_to_a_release_component() -> None:
     unmapped = []
     for path in filter(None, tracked):
         try:
-            release.component_for_path(path)
-        except release.ReleaseError:
+            release_paths.component_for_path(path)
+        except release_helpers.ReleaseError:
             unmapped.append(path)
     assert not unmapped, f"tracked paths without a release component: {unmapped}"
 
@@ -3525,7 +3532,7 @@ def test_every_tracked_path_is_assigned_to_a_release_component() -> None:
 def test_artifact_lists_ship_the_package_initialisers_of_every_python_module(artifacts_name: str) -> None:
     """Deployed trees must contain each package's __init__.py, not rely on namespace packages."""
     root = Path(__file__).parents[2]
-    artifacts = set(getattr(release, artifacts_name))
+    artifacts = set(getattr(release_paths, artifacts_name))
     missing = set()
     for artifact in artifacts:
         path = PurePosixPath(artifact)
@@ -3552,18 +3559,18 @@ def test_staged_release_adapters_tolerate_retired_path_deletions_only(
     tmp_path: Path, factory, component_id: str, live_path: str | None
 ) -> None:
     """Fresh-directory adapters never inherit old files, so a historical move must not block them."""
-    retired = sorted(path for path, owner in release.RETIRED_PATH_COMPONENTS.items() if owner == component_id)
+    retired = sorted(path for path, owner in retired_paths.RETIRED_PATH_COMPONENTS.items() if owner == component_id)
     assert retired, f"no retired paths recorded for {component_id}"
 
     def plan(deleted: list[str]) -> dict:
-        root = tmp_path / f"{component_id}-{len(deleted)}-{deleted[0][-10:]}" / release.REPOSITORY_NAME
+        root = tmp_path / f"{component_id}-{len(deleted)}-{deleted[0][-10:]}" / release_components.REPOSITORY_NAME
         root.mkdir(parents=True)
         git, _deployer = factory()
         for path in deleted:
             git.files.pop(path, None)
         git.changes[:] = [change for change in git.changes if change[1] not in deleted]
         git.changes.extend(("D", path) for path in deleted)
-        manifest = release.build_manifest(root, "base", git=git, created_at_utc="2026-10-05T00:00:00Z")
+        manifest = release_manifest.build_manifest(root, "base", git=git, created_at_utc="2026-10-05T00:00:00Z")
         return next(item for item in manifest["components"] if item["id"] == component_id)
 
     assert plan(retired)["apply_supported"] is True
@@ -3576,18 +3583,18 @@ def test_staged_release_adapters_tolerate_retired_path_deletions_only(
 def test_byte_identical_move_of_a_component_file_does_not_leave_the_runtime_closure(tmp_path: Path) -> None:
     moved = "deploy/units/pan-tilt-gimbal-imu-observer.service"  # owned by imu-observer, not a deployed artifact
     old_path = "deploy/pan-tilt-gimbal-imu-observer.service"
-    assert release.RETIRED_PATH_COMPONENTS[old_path] == "imu-observer"
-    assert moved not in release.IMU_OBSERVER_ARTIFACTS
+    assert retired_paths.RETIRED_PATH_COMPONENTS[old_path] == "imu-observer"
+    assert moved not in release_paths.IMU_OBSERVER_ARTIFACTS
 
     def plan(new_bytes: bytes) -> dict:
-        root = tmp_path / f"move-{len(new_bytes)}" / release.REPOSITORY_NAME
+        root = tmp_path / f"move-{len(new_bytes)}" / release_components.REPOSITORY_NAME
         root.mkdir(parents=True)
         git, _deployer = make_imu_observer_git()
         git.base_files = dict(git.files)
         git.base_files[old_path] = ("100644", b"[Service]\nExecStart=/observer\n")
         git.files[moved] = ("100644", new_bytes)
         git.changes.extend([("D", old_path), ("A", moved)])
-        manifest = release.build_manifest(root, "base", git=git, created_at_utc="2026-10-05T00:00:00Z")
+        manifest = release_manifest.build_manifest(root, "base", git=git, created_at_utc="2026-10-05T00:00:00Z")
         return next(item for item in manifest["components"] if item["id"] == "imu-observer")
 
     assert plan(b"[Service]\nExecStart=/observer\n")["apply_supported"] is True
@@ -3623,7 +3630,7 @@ def test_control_api_starts_from_a_tree_holding_only_its_release_artifacts(tmp_p
     import sys
 
     root = Path(__file__).parents[2]
-    for artifact in release.CONTROL_RUNTIME_ARTIFACTS:
+    for artifact in release_paths.CONTROL_RUNTIME_ARTIFACTS:
         destination = tmp_path / artifact
         destination.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(root / artifact, destination)

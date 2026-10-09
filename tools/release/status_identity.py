@@ -16,6 +16,12 @@ ARTIFACT_VARIABLES = {
     "fan-control": "FAN_CONTROL_ARTIFACTS",
     "camera-stream": "CAMERA_STREAM_ARTIFACTS",
 }
+# Modules that have held the artifact tuples and the constants they name, oldest layout first.
+ARTIFACT_INVENTORY_SOURCES = (
+    "tools/release/gimbal_release.py",
+    "tools/release/release_pins.py",
+    "tools/release/release_paths.py",
+)
 
 
 class GitIdentityReader(Protocol):
@@ -45,23 +51,29 @@ def _static_python_value(node: ast.AST, names: dict[str, Any]) -> Any:
     raise ValueError("non-literal adapter artifact list")
 
 
-def artifact_order_from_source(source_bytes: bytes, component: str) -> tuple[str, ...] | None:
-    """Read only literal top-level artifact tuples from a historical release CLI."""
+def artifact_order_from_source(
+    source_bytes: bytes, component: str, *companion_sources: bytes
+) -> tuple[str, ...] | None:
+    """Read only literal top-level artifact tuples from a historical release CLI.
+
+    Companion sources supply constants the tuples name once the CLI is split across modules.
+    """
     variable = ARTIFACT_VARIABLES.get(component)
     if variable is None:
         return None
-    try:
-        module = ast.parse(source_bytes.decode("utf-8"))
-    except (UnicodeDecodeError, SyntaxError):
-        return None
     assignments: dict[str, ast.AST] = {}
-    for node in module.body:
-        if isinstance(node, ast.Assign):
-            for target in node.targets:
-                if isinstance(target, ast.Name):
-                    assignments[target.id] = node.value
-        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.value is not None:
-            assignments[node.target.id] = node.value
+    for blob in (*companion_sources, source_bytes):
+        try:
+            module = ast.parse(blob.decode("utf-8"))
+        except (UnicodeDecodeError, SyntaxError):
+            return None
+        for node in module.body:
+            if isinstance(node, ast.Assign):
+                for target in node.targets:
+                    if isinstance(target, ast.Name):
+                        assignments[target.id] = node.value
+            elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.value is not None:
+                assignments[node.target.id] = node.value
     values: dict[str, Any] = {}
     for _ in range(len(assignments) + 1):
         changed = False
@@ -88,11 +100,11 @@ def _artifact_order_candidates(
     current_artifacts: dict[str, tuple[str, ...]],
 ) -> list[tuple[str, ...]]:
     candidates: set[tuple[str, ...]] = set()
-    for commit in git.commits_touching("tools/release/gimbal_release.py"):
-        source = git.file_at(commit, "tools/release/gimbal_release.py")
-        if source is None:
+    for commit in git.commits_touching(*ARTIFACT_INVENTORY_SOURCES):
+        blobs = [item[1] for item in (git.file_at(commit, path) for path in ARTIFACT_INVENTORY_SOURCES) if item]
+        if not blobs:
             continue
-        paths = artifact_order_from_source(source[1], component)
+        paths = artifact_order_from_source(blobs[-1], component, *blobs[:-1])
         if paths is not None and set(paths) == set(hashes):
             candidates.add(paths)
     current_paths = current_artifacts.get(component, ())

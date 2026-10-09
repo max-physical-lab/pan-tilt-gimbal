@@ -7,6 +7,7 @@ import pytest
 
 from gimbalctl.hardware.fan_pins import FanPins, PinConfigError, load_fan_pins, parse_fan_pins
 from gimbalctl.hardware import fan_constants
+from tools.release import release_paths
 
 ROOT = Path(__file__).parents[2]
 VALID = {"cpu_fan": 26, "nidec_pwm": 18, "nidec_tach": 23, "nidec_tach_b": 22, "nidec_power_gate": 21, "nidec_probes": 12}
@@ -64,7 +65,6 @@ def test_explicit_pin_file_that_is_missing_fails_closed(tmp_path: Path) -> None:
 
 def test_every_fan_artifact_list_agrees() -> None:
     from tools.release import deploy_fan_api as gimbal_fan_api_deploy
-    from tools.release import gimbal_release
     from tools.release import runtime_status as gimbal_runtime_status
 
     status_components = next(
@@ -72,9 +72,9 @@ def test_every_fan_artifact_list_agrees() -> None:
         if isinstance(value, dict) and "fan-control" in value
     )
     expected = tuple(gimbal_fan_api_deploy.ARTIFACT_PATHS)
-    assert tuple(gimbal_release.FAN_CONTROL_ARTIFACTS) == expected
+    assert tuple(release_paths.FAN_CONTROL_ARTIFACTS) == expected
     assert tuple(status_components["fan-control"]["artifacts"]) == expected
-    assert {"src/gimbalctl/hardware/fan_pins.py", "deploy/config/fan-pins.json"} <= gimbal_release.FAN_PATHS
+    assert {"src/gimbalctl/hardware/fan_pins.py", "deploy/config/fan-pins.json"} <= release_paths.FAN_PATHS
 
 
 def test_service_and_deployer_share_one_pwm_period(tmp_path: Path) -> None:
