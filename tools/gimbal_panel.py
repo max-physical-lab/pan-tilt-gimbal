@@ -5,7 +5,11 @@ from __future__ import annotations
 
 import argparse
 from datetime import datetime
+import functools
+import gzip
 import hashlib
+import http.client
+import io
 import json
 import os
 import re
@@ -456,6 +460,70 @@ def _safe_endpoint_label(value: str) -> str:
     return urlunsplit((parts.scheme, f"{hostname}{port}", "", "", ""))
 
 
+COMPRESSIBLE_TYPES = ("text/", "application/json", "application/javascript", "image/svg+xml")
+UPSTREAM_IDLE_SECONDS = 20.0
+
+
+@functools.lru_cache(maxsize=64)
+def _gzip_bytes(body: bytes) -> bytes:
+    """Compressed static assets are computed once; level 1 keeps live JSON cheap."""
+
+    return gzip.compress(body, compresslevel=1, mtime=0)
+
+
+class UpstreamPool:
+    """Keep-alive connections to the Pi services, one set per proxy thread.
+
+    ``urlopen`` opened a new TCP connection for every proxied request. A kept
+    connection is dropped after ``UPSTREAM_IDLE_SECONDS`` (the API closes idle
+    ones after 60 s). Only a GET may be retried on a stale connection; a POST
+    whose outcome is unknown must reach the caller as an error.
+    """
+
+    def __init__(self, clock=time.monotonic) -> None:
+        self._local = threading.local()
+        self._clock = clock
+
+    def request(self, method: str, target: str, body: bytes | None, headers: dict[str, str], timeout: float):
+        parts = urlsplit(target)
+        key = (parts.scheme, parts.netloc)
+        connections = self._local.__dict__.setdefault("connections", {})
+        path = parts.path + (f"?{parts.query}" if parts.query else "")
+        for attempt in (0, 1):
+            entry = connections.pop(key, None)
+            reused = False
+            if entry is not None and self._clock() - entry[1] < UPSTREAM_IDLE_SECONDS:
+                connection, reused = entry[0], True
+            else:
+                if entry is not None:
+                    entry[0].close()
+                factory = http.client.HTTPSConnection if parts.scheme == "https" else http.client.HTTPConnection
+                connection = factory(parts.hostname, parts.port, timeout=timeout)
+            try:
+                connection.timeout = timeout
+                if connection.sock is not None:
+                    connection.sock.settimeout(timeout)
+                connection.request(method, path, body=body, headers=headers)
+                response = connection.getresponse()
+                data = response.read()
+            except (OSError, http.client.HTTPException) as exc:
+                connection.close()
+                if reused and method == "GET" and attempt == 0:
+                    continue
+                if isinstance(exc, http.client.HTTPException):
+                    raise OSError(f"upstream protocol error: {exc}") from exc
+                raise
+            if response.will_close:
+                connection.close()
+            else:
+                connections[key] = (connection, self._clock())
+            return response.status, response.headers, data
+        raise OSError("upstream request failed")  # pragma: no cover - loop always returns or raises
+
+
+UPSTREAM = UpstreamPool()
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "Pan-Tilt GimbalPanel/0.1"
     protocol_version = "HTTP/1.1"
@@ -509,31 +577,31 @@ class Handler(BaseHTTPRequestHandler):
             return
         path = urlsplit(self.path).path
         if path == "/" or path == "/index.html":
-            self._bytes(HTTPStatus.OK, "text/html; charset=utf-8", HTML)
+            self._bytes(HTTPStatus.OK, "text/html; charset=utf-8", HTML, revalidate=True)
             return
         if path == "/gimbal_panel.css":
-            self._bytes(HTTPStatus.OK, "text/css; charset=utf-8", STYLESHEET)
+            self._bytes(HTTPStatus.OK, "text/css; charset=utf-8", STYLESHEET, revalidate=True)
             return
         if path == "/gimbal_pose_controls.mjs":
-            self._bytes(HTTPStatus.OK, "text/javascript; charset=utf-8", POSE_CONTROLS)
+            self._bytes(HTTPStatus.OK, "text/javascript; charset=utf-8", POSE_CONTROLS, revalidate=True)
             return
         if path == "/gimbal_control_interlocks.mjs":
-            self._bytes(HTTPStatus.OK, "text/javascript; charset=utf-8", CONTROL_INTERLOCKS)
+            self._bytes(HTTPStatus.OK, "text/javascript; charset=utf-8", CONTROL_INTERLOCKS, revalidate=True)
             return
         if path == "/gimbal_stop_requests.mjs":
-            self._bytes(HTTPStatus.OK, "text/javascript; charset=utf-8", STOP_REQUESTS)
+            self._bytes(HTTPStatus.OK, "text/javascript; charset=utf-8", STOP_REQUESTS, revalidate=True)
             return
         if path == "/gimbal_control_api_client.mjs":
-            self._bytes(HTTPStatus.OK, "text/javascript; charset=utf-8", API_CLIENT)
+            self._bytes(HTTPStatus.OK, "text/javascript; charset=utf-8", API_CLIENT, revalidate=True)
             return
         if path == "/gimbal_telemetry_history.mjs":
-            self._bytes(HTTPStatus.OK, "text/javascript; charset=utf-8", TELEMETRY_HISTORY)
+            self._bytes(HTTPStatus.OK, "text/javascript; charset=utf-8", TELEMETRY_HISTORY, revalidate=True)
             return
         if path == "/gimbal_display_mirror.mjs":
-            self._bytes(HTTPStatus.OK, "text/javascript; charset=utf-8", DISPLAY_MIRROR)
+            self._bytes(HTTPStatus.OK, "text/javascript; charset=utf-8", DISPLAY_MIRROR, revalidate=True)
             return
         if path in V2_ASSETS:
-            self._bytes(HTTPStatus.OK, V2_ASSETS[path].content_type, V2_ASSETS[path].body)
+            self._bytes(HTTPStatus.OK, V2_ASSETS[path].content_type, V2_ASSETS[path].body, revalidate=True)
             return
         if path == "/api/display/frame":
             self._display_frame()
@@ -697,20 +765,23 @@ class Handler(BaseHTTPRequestHandler):
             value = self.headers.get(header)
             if value:
                 request_headers[header] = value
-        request = Request(target, data=body, method=method, headers=request_headers)
         try:
             proxy_timeout = 25 if camera_power else 8
-            with urlopen(request, timeout=proxy_timeout) as response:
-                response_body = response.read()
-                if self._camera_contract_enabled() and method == "GET" and parts.path == "/api/status":
-                    response_body = self._camera_status_response(response_body)
-                self._bytes(
-                    HTTPStatus(response.status),
-                    response.headers.get("Content-Type", "application/octet-stream"),
-                    response_body,
-                    location=response.headers.get("Location"),
-                    request_id=response.headers.get("X-Request-ID"),
-                )
+            upstream_status, upstream_headers, response_body = UPSTREAM.request(
+                method, target, body, request_headers, proxy_timeout
+            )
+            if upstream_status >= 400:
+                raise HTTPError(target, upstream_status, "", upstream_headers, io.BytesIO(response_body))
+            if self._camera_contract_enabled() and method == "GET" and parts.path == "/api/status":
+                response_body = self._camera_status_response(response_body)
+            self._bytes(
+                HTTPStatus(upstream_status),
+                upstream_headers.get("Content-Type", "application/octet-stream"),
+                response_body,
+                location=upstream_headers.get("Location"),
+                request_id=upstream_headers.get("X-Request-ID"),
+                revalidate=method == "GET" and parts.path.startswith("/api/"),
+            )
         except HTTPError as exc:
             error_body = exc.read()
             request_id = exc.headers.get("X-Request-ID")
@@ -836,11 +907,37 @@ class Handler(BaseHTTPRequestHandler):
         *,
         location: str | None = None,
         request_id: str | None = None,
+        revalidate: bool = False,
     ) -> None:
+        """Send a response; ``revalidate`` adds an ETag so a repeat GET is a 304."""
+
+        etag = None
+        if revalidate and status == HTTPStatus.OK:
+            etag = '"' + hashlib.blake2b(body, digest_size=8).hexdigest() + '"'
+            if etag in (self.headers.get("If-None-Match") or ""):
+                self.send_response(HTTPStatus.NOT_MODIFIED)
+                self.send_header("ETag", etag)
+                self.send_header("Cache-Control", "no-cache")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+        encoded = False
+        if (
+            len(body) >= 1024
+            and content_type.lower().startswith(COMPRESSIBLE_TYPES)
+            and "gzip" in (self.headers.get("Accept-Encoding") or "").lower()
+        ):
+            body = _gzip_bytes(body)
+            encoded = True
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
+        self.send_header("Cache-Control", "no-cache" if etag else "no-store")
+        self.send_header("Vary", "Accept-Encoding")
+        if etag:
+            self.send_header("ETag", etag)
+        if encoded:
+            self.send_header("Content-Encoding", "gzip")
         if location:
             self.send_header("Location", location)
         if request_id:

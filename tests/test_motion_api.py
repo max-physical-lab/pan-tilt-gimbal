@@ -2612,6 +2612,7 @@ def test_status_snapshot_exposes_owner_epoch_and_clock(monkeypatch) -> None:
     assert snapshot["motion_control"] == expected_motion_snapshot
 
     api.status_snapshot = lambda: dict(snapshot)
+    api._status_response_cache = control_api_module.StatusResponseCache(api._build_status_response, ttl_seconds=0.0)
     monkeypatch.setattr(control_api_module, "camera_status", lambda: {})
     server, thread, base_url = _serve_api(api)
     try:
@@ -3485,3 +3486,62 @@ def test_limits_and_preview_routes_expose_the_runtime_and_apply_panel_changes() 
         server.shutdown()
         thread.join(timeout=2)
         server.server_close()
+
+
+def _status_api(monkeypatch, pad: int = 4000):
+    api = object.__new__(ApiState)
+    builds: list[int] = []
+
+    def snapshot():
+        builds.append(1)
+        return {"n": len(builds), "pad": "x" * pad}
+
+    api.status_snapshot = snapshot
+    api._status_response_cache = control_api_module.StatusResponseCache(api._build_status_response, ttl_seconds=60.0)
+    monkeypatch.setattr(control_api_module, "camera_status", lambda: {})
+    return api, builds
+
+
+def test_status_is_built_once_for_many_pollers_and_served_with_etag_and_gzip(monkeypatch) -> None:
+    import gzip
+    from http.client import HTTPConnection
+
+    api, builds = _status_api(monkeypatch)
+    server, thread, base_url = _serve_api(api)
+    try:
+        host, port = base_url.removeprefix("http://").split(":")
+        connection = HTTPConnection(host, int(port), timeout=3)
+        # Several requests reuse one TCP connection (keep-alive).
+        connection.request("GET", "/api/status", headers={"Accept-Encoding": "gzip"})
+        first = connection.getresponse()
+        raw = first.read()
+        socket_before = connection.sock
+        assert first.getheader("Content-Encoding") == "gzip" and len(raw) < 1000
+        payload = json.loads(gzip.decompress(raw))
+        assert payload["gimbal"]["n"] == 1
+        etag = first.getheader("ETag")
+        connection.request("GET", "/api/status", headers={"If-None-Match": etag})
+        second = connection.getresponse()
+        assert second.status == 304 and second.read() == b""
+        connection.request("GET", "/api/status")
+        third = connection.getresponse()
+        assert json.loads(third.read())["gimbal"]["n"] == 1 and third.getheader("Content-Encoding") is None
+        assert connection.sock is socket_before and len(builds) == 1
+        # Health reuses the same build.
+        connection.request("GET", "/api/health")
+        assert connection.getresponse().read() and len(builds) == 1
+        connection.close()
+    finally:
+        server.shutdown()
+        thread.join(2)
+        server.server_close()
+
+
+def test_events_and_mutations_invalidate_the_shared_status(monkeypatch) -> None:
+    api, builds = _status_api(monkeypatch, pad=10)
+    api.status_response()
+    api.status_response()
+    assert len(builds) == 1
+    api.invalidate_status_response()
+    api.status_response()
+    assert len(builds) == 2

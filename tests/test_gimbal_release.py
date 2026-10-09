@@ -701,6 +701,7 @@ def test_control_runtime_artifact_closure_covers_api_imports_and_runtime_identit
         "src/gimbalctl/f5_feedforward.py",
         "src/gimbalctl/f5_pacer.py",
         "src/gimbalctl/f5_pacer_stream.py",
+        "src/gimbalctl/status_response_cache.py",
         "src/gimbalctl/axis_position_state.py",
         "src/gimbalctl/axis_planner.py",
         "src/gimbalctl/coordinated_planner.py",

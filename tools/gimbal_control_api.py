@@ -53,6 +53,7 @@ from gimbalctl.can_owner_runtime import (  # noqa: E402
 from gimbalctl.can_tx_scheduler import PositionWriteReceipt  # noqa: E402
 from gimbalctl.f5_pacer import F5Pacer, F5PacerError  # noqa: E402
 from gimbalctl.f5_pacer_stream import F5_PACER_REFILL_SECONDS, PacedF5Stream  # noqa: E402
+from gimbalctl.status_response_cache import StatusResponseCache  # noqa: E402
 from gimbalctl.encoder_velocity import EncoderVelocityEstimator, EncoderVelocityTracker  # noqa: E402
 from gimbalctl.encoder_feedback import AutoReturnCleanupError  # noqa: E402
 from gimbalctl.stationary_encoder_capture import StationaryEncoderCaptureService  # noqa: E402
@@ -189,6 +190,7 @@ CONTROL_RUNTIME_ARTIFACT_PATHS = (
     ROOT / "src" / "gimbalctl" / "f5_feedforward.py",
     ROOT / "src" / "gimbalctl" / "f5_pacer.py",
     ROOT / "src" / "gimbalctl" / "f5_pacer_stream.py",
+    ROOT / "src" / "gimbalctl" / "status_response_cache.py",
     ROOT / "src" / "gimbalctl" / "motion_speed_ladder_archive.py",
     ROOT / "src" / "gimbalctl" / "motion_duration_study_archive.py",
     ROOT / "src" / "gimbalctl" / "mutation_idempotency.py",
@@ -289,6 +291,9 @@ POSITION_CONTROL_SPIN_WINDOW_SECONDS = 0.00025
 GIL_SWITCH_INTERVAL_SECONDS = 0.0005
 # "0" keeps every F5 write in this process (the pre-pacer write-first loop).
 F5_PACER_ENV = "GIMBAL_F5_PACER"
+# One serialized /api/status shared by every poller (panel, TFT, fan, IMU); any
+# mutation or recorded event invalidates it, so reads after writes are fresh.
+STATUS_RESPONSE_TTL_SECONDS = 1.0
 
 
 def _next_due_position_speed_axis(
@@ -698,6 +703,9 @@ class ApiState:
         self._experiment_session_id: str | None = None
         self._experiment_motion_mode: str | None = None
         self.position_control_service = self._build_position_control_service()
+        self._status_response_cache = StatusResponseCache(
+            self._build_status_response, ttl_seconds=STATUS_RESPONSE_TTL_SECONDS
+        )
         self.stationary_encoder_capture = StationaryEncoderCaptureService(
             archive_root=EXPERIMENT_DATA_ROOT,
             preflight=self._stationary_encoder_capture_preflight,
@@ -2679,6 +2687,8 @@ class ApiState:
             if power_transition:
                 self._last_power_transition = copy.deepcopy(record)
         print(f"[gimbal-event] {json.dumps(record, ensure_ascii=False, sort_keys=True)}", file=sys.stderr, flush=True)
+        # An event is a state change: pollers must not see the pre-event status.
+        self.invalidate_status_response()
         return record
 
     def _restore_last_power_transition(self) -> None:
@@ -3504,6 +3514,23 @@ class ApiState:
             )
             payload["control_owner_time_unix_ms"] = time.time_ns() // 1_000_000
             return payload
+
+    def _build_status_response(self) -> tuple[dict[str, Any], bytes]:
+        gimbal = self.status_snapshot()
+        gimbal["camera"] = camera_status()
+        gimbal["recording"] = {"enabled": False, "state": "錄影功能已移除"}
+        payload = {"status": "ok", "gimbal": gimbal}
+        return payload, json.dumps(payload, ensure_ascii=False).encode("utf-8")
+
+    def status_response(self) -> Any:
+        """Shared, pre-serialized ``/api/status`` (see ``StatusResponseCache``)."""
+
+        return self._status_response_cache.get()
+
+    def invalidate_status_response(self) -> None:
+        cache = getattr(self, "_status_response_cache", None)
+        if cache is not None:
+            cache.invalidate()
 
     def _status_loop(self) -> None:
         while not self._status_stop.is_set():
@@ -5045,6 +5072,11 @@ def _error_axis(node_id: int, metadata: dict[str, Any], error: Exception) -> dic
 
 class Handler(BaseHTTPRequestHandler):
     server_version = "SERVO42DGimbal/0.2"
+    # Keep-alive: every poller used to open a fresh TCP connection per request.
+    # Each response carries Content-Length; a request whose body was not read
+    # closes its connection (see do_POST).
+    protocol_version = "HTTP/1.1"
+    timeout = 60
 
     @property
     def state(self) -> ApiState:
@@ -5055,7 +5087,7 @@ class Handler(BaseHTTPRequestHandler):
         path = urlparse(self.path).path
         try:
             if path == "/api/health":
-                snapshot = self.state.status_snapshot()
+                snapshot = self.state.status_response().value["gimbal"]
                 self._json(
                     HTTPStatus.OK,
                     {
@@ -5073,10 +5105,7 @@ class Handler(BaseHTTPRequestHandler):
                 )
                 return
             if path == "/api/status":
-                gimbal = self.state.status_snapshot()
-                gimbal["camera"] = camera_status()
-                gimbal["recording"] = {"enabled": False, "state": "錄影功能已移除"}
-                self._json(HTTPStatus.OK, {"status": "ok", "gimbal": gimbal})
+                self._send_cached(self.state.status_response())
                 return
             if path == "/api/diagnostics/motor-subdivision":
                 query = parse_qs(urlparse(self.path).query, keep_blank_values=True)
@@ -5273,6 +5302,18 @@ class Handler(BaseHTTPRequestHandler):
         )
 
     def do_POST(self) -> None:  # noqa: N802
+        self._body_read = False
+        try:
+            self._do_post()
+        finally:
+            # A mutation changes state: the next poll must rebuild the status.
+            self.state.invalidate_status_response()
+            if int(self.headers.get("Content-Length") or 0) > 0 and not self._body_read:
+                # Unread request bytes would corrupt the next request on a
+                # kept-alive connection.
+                self.close_connection = True
+
+    def _do_post(self) -> None:
         self._active_request_id = f"req-{time.time_ns():x}"
         path = urlparse(self.path).path
         if path in RETIRED_STUDY_PATHS:
@@ -5646,6 +5687,7 @@ class Handler(BaseHTTPRequestHandler):
         if length > 4096:
             raise ValueError("request body too large")
         raw = self.rfile.read(length) if length else b"{}"
+        self._body_read = True
         value = json.loads(raw.decode("utf-8"))
         if not isinstance(value, dict):
             raise ValueError("request body must be a JSON object")
@@ -5669,6 +5711,31 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
         self.wfile.write(body)
+
+    def _send_cached(self, cached: Any) -> None:
+        """Serve a shared status response: ETag/304, gzip when accepted."""
+
+        etag = cached.etag
+        request_id = getattr(self, "_active_request_id", None)
+        if etag in (self.headers.get("If-None-Match") or ""):
+            self.send_response(HTTPStatus.NOT_MODIFIED)
+            body = b""
+        else:
+            self.send_response(HTTPStatus.OK)
+            accepts_gzip = "gzip" in (self.headers.get("Accept-Encoding") or "").lower()
+            body = cached.gzip_body if accepts_gzip and cached.gzip_body else cached.body
+            if body is cached.gzip_body:
+                self.send_header("Content-Encoding", "gzip")
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+        if request_id:
+            self.send_header("X-Request-ID", request_id)
+        self.send_header("ETag", etag)
+        self.send_header("Vary", "Accept-Encoding")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        if body:
+            self.wfile.write(body)
 
     def _file(self, path: Path) -> None:
         before = path.lstat()

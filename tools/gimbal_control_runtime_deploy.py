@@ -62,6 +62,7 @@ ARTIFACT_PATHS = (
     "src/gimbalctl/f5_feedforward.py",
     "src/gimbalctl/f5_pacer.py",
     "src/gimbalctl/f5_pacer_stream.py",
+    "src/gimbalctl/status_response_cache.py",
     "src/gimbalctl/motion_speed_ladder_archive.py",
     "src/gimbalctl/motion_duration_study_archive.py",
     "src/gimbalctl/mutation_idempotency.py",

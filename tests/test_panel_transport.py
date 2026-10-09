@@ -1,0 +1,143 @@
+from __future__ import annotations
+
+import gzip
+import json
+import threading
+from contextlib import contextmanager
+from http import HTTPStatus
+from http.client import HTTPConnection
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import pytest
+
+from tools import gimbal_panel
+
+
+class CountingUpstream(ThreadingHTTPServer):
+    def __init__(self) -> None:
+        self.connections = 0
+        self.requests: list[tuple[str, str]] = []
+        super().__init__(("127.0.0.1", 0), UpstreamHandler)
+
+    def get_request(self):  # count accepted TCP connections
+        request = super().get_request()
+        self.connections += 1
+        return request
+
+
+class UpstreamHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def do_GET(self) -> None:  # noqa: N802
+        self.server.requests.append(("GET", self.path))  # type: ignore[attr-defined]
+        body = json.dumps({"status": "ok", "gimbal": {"pad": "x" * 5000}}).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_POST(self) -> None:  # noqa: N802
+        length = int(self.headers.get("Content-Length", "0"))
+        self.rfile.read(length)
+        self.server.requests.append(("POST", self.path))  # type: ignore[attr-defined]
+        body = b'{"status":"ok"}'
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *_args: object) -> None:
+        return
+
+
+@contextmanager
+def running_panel():
+    upstream = CountingUpstream()
+    panel = ThreadingHTTPServer(("127.0.0.1", 0), gimbal_panel.Handler)
+    threads = [threading.Thread(target=server.serve_forever, daemon=True) for server in (upstream, panel)]
+    for thread in threads:
+        thread.start()
+    panel.pi_url = panel.fan_url = panel.camera_url = panel.imu_url = f"http://127.0.0.1:{upstream.server_port}"
+    panel.expected_origin = None
+    panel.allowed_hosts = set()
+    panel.camera_contract_enabled = False
+    try:
+        yield panel, upstream
+    finally:
+        panel.shutdown()
+        upstream.shutdown()
+        panel.server_close()
+        upstream.server_close()
+        for thread in threads:
+            thread.join(2)
+
+
+def test_proxied_requests_reuse_one_upstream_connection_and_clients_get_gzip_and_304() -> None:
+    with running_panel() as (panel, upstream):
+        connection = HTTPConnection("127.0.0.1", panel.server_port, timeout=3)
+        for _ in range(5):
+            connection.request("GET", "/api/status", headers={"Accept-Encoding": "gzip"})
+            response = connection.getresponse()
+            raw = response.read()
+            assert response.status == 200 and response.getheader("Content-Encoding") == "gzip"
+            assert json.loads(gzip.decompress(raw))["status"] == "ok" and len(raw) < 500
+        assert len(upstream.requests) == 5 and upstream.connections == 1
+        etag = response.getheader("ETag")
+        connection.request("GET", "/api/status", headers={"If-None-Match": etag})
+        revalidated = connection.getresponse()
+        assert revalidated.status == 304 and revalidated.read() == b""
+        # A POST uses the same kept upstream connection and is never replayed.
+        connection.request("POST", "/api/motion/limits", body=b"{}", headers={"Content-Type": "application/json"})
+        assert connection.getresponse().read() == b'{"status":"ok"}'
+        assert [method for method, _ in upstream.requests].count("POST") == 1
+        assert upstream.connections == 1
+        connection.close()
+
+
+def test_static_assets_are_compressed_and_revalidated() -> None:
+    with running_panel() as (panel, _upstream):
+        connection = HTTPConnection("127.0.0.1", panel.server_port, timeout=3)
+        connection.request("GET", "/", headers={"Accept-Encoding": "gzip"})
+        first = connection.getresponse()
+        raw = first.read()
+        assert first.status == 200 and first.getheader("Content-Encoding") == "gzip"
+        assert len(raw) < len(gimbal_panel.HTML) / 2 and gzip.decompress(raw) == gimbal_panel.HTML
+        connection.request("GET", "/", headers={"If-None-Match": first.getheader("ETag")})
+        second = connection.getresponse()
+        assert second.status == 304 and second.read() == b""
+        # No gzip offered: plain bytes.
+        connection.request("GET", "/")
+        plain = connection.getresponse()
+        assert plain.getheader("Content-Encoding") is None and plain.read() == gimbal_panel.HTML
+        connection.close()
+
+
+def test_a_stale_kept_connection_is_retried_for_get_but_not_for_post() -> None:
+    clock = [0.0]
+    pool = gimbal_panel.UpstreamPool(clock=lambda: clock[0])
+    upstream = CountingUpstream()
+    thread = threading.Thread(target=upstream.serve_forever, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{upstream.server_port}"
+    try:
+        assert pool.request("GET", base + "/a", None, {}, 2)[0] == 200
+        # Idle beyond the keep-alive limit: a fresh connection, not the old one.
+        clock[0] = gimbal_panel.UPSTREAM_IDLE_SECONDS + 1
+        assert pool.request("GET", base + "/b", None, {}, 2)[0] == 200
+        assert upstream.connections == 2
+        # The server drops the kept connection; GET retries transparently.
+        for connection, _ in pool._local.connections.values():
+            connection.sock.close()
+        assert pool.request("GET", base + "/c", None, {}, 2)[0] == 200
+        for connection, _ in pool._local.connections.values():
+            connection.sock.close()
+        with pytest.raises(OSError):
+            pool.request("POST", base + "/d", b"{}", {"Content-Type": "application/json"}, 2)
+        assert ("POST", "/d") not in upstream.requests
+    finally:
+        upstream.shutdown()
+        upstream.server_close()
+        thread.join(2)
+    assert HTTPStatus(200)
