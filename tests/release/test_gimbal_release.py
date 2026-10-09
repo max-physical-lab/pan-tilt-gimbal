@@ -3458,3 +3458,35 @@ def test_artifact_lists_ship_the_package_initialisers_of_every_python_module(art
             if (root / initialiser).is_file() and initialiser not in artifacts:
                 missing.add(initialiser)
     assert not missing, f"{artifacts_name} lacks package initialisers: {sorted(missing)}"
+
+
+@pytest.mark.parametrize(
+    ("factory", "component_id", "live_path"),
+    [
+        (make_imu_observer_git, "imu-observer", "deploy/installers/deploy-gimbal-imu-observer.sh"),
+        (make_tailnet_panel_git, "tailnet-panel", None),
+    ],
+)
+def test_staged_release_adapters_tolerate_retired_path_deletions_only(
+    tmp_path: Path, factory, component_id: str, live_path: str | None
+) -> None:
+    """Fresh-directory adapters never inherit old files, so a historical move must not block them."""
+    retired = sorted(path for path, owner in release.RETIRED_PATH_COMPONENTS.items() if owner == component_id)
+    assert retired, f"no retired paths recorded for {component_id}"
+
+    def plan(deleted: list[str]) -> dict:
+        root = tmp_path / f"{component_id}-{len(deleted)}-{deleted[0][-10:]}" / release.REPOSITORY_NAME
+        root.mkdir(parents=True)
+        git, _deployer = factory()
+        for path in deleted:
+            git.files.pop(path, None)
+        git.changes[:] = [change for change in git.changes if change[1] not in deleted]
+        git.changes.extend(("D", path) for path in deleted)
+        manifest = release.build_manifest(root, "base", git=git, created_at_utc="2026-10-05T00:00:00Z")
+        return next(item for item in manifest["components"] if item["id"] == component_id)
+
+    assert plan(retired)["apply_supported"] is True
+    if live_path is not None:  # a component-owned path that is not a recorded move still blocks apply
+        refused = plan([live_path])
+        assert refused["apply_supported"] is False
+        assert any("deleting runtime artifacts" in reason for reason in refused["refusal_reasons"])

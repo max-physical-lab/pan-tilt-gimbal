@@ -1709,7 +1709,7 @@ def _component_supported(
             reasons.append("The dedicated migration deployer hash is not in the reviewed allowlist.")
         elif deployer["mode"] != "100755":
             reasons.append("The dedicated migration deployer is not executable in the selected commit.")
-        if any(item["change"] == "D" for item in changed):
+        if any(item["change"] == "D" and item["path"] not in RETIRED_PATH_COMPONENTS for item in changed):
             reasons.append("The migration deployer does not support deleting runtime artifacts.")
         if len(artifacts) != len(MIGRATION_ARTIFACTS) or any(item.get("sha256") is None for item in artifacts):
             reasons.append("The complete five-file migration artifact set is unavailable.")
@@ -1732,13 +1732,13 @@ def _component_supported(
             or adapter_engine_record.get("mode") != "100644"
         ):
             reasons.append("The shared fan-control release engine is absent or does not match its pinned hash.")
-        if any(item["change"] == "D" for item in changed):
+        if any(item["change"] == "D" and item["path"] not in RETIRED_PATH_COMPONENTS for item in changed):
             reasons.append("The shared fan-control adapter does not support deleting runtime artifacts.")
         if [item.get("path") for item in artifacts] != list(FAN_CONTROL_ARTIFACTS) or any(
             item.get("sha256") is None for item in artifacts
         ):
             reasons.append("The exact shared fan-control artifact closure is unavailable.")
-        changed_paths = {item["path"] for item in changed}
+        changed_paths = {item["path"] for item in changed if item["path"] not in RETIRED_PATH_COMPONENTS}
         if not changed_paths.issubset(set(FAN_CONTROL_ARTIFACTS) | {FAN_CONTROL_DEPLOYER}):
             reasons.append("The fan-control release contains paths outside its reviewed runtime closure.")
     elif component_id == "tailnet-panel":
@@ -1750,7 +1750,7 @@ def _component_supported(
             reasons.append("The Lyra panel deployer hash is not in the reviewed allowlist.")
         elif deployer["mode"] != "100755":
             reasons.append("The Lyra panel deployer is not executable in the selected commit.")
-        if any(item["change"] == "D" for item in changed):
+        if any(item["change"] == "D" and item["path"] not in RETIRED_PATH_COMPONENTS for item in changed):
             reasons.append("The Lyra panel deployer does not support deleting runtime artifacts.")
         if len(artifacts) != len(TAILNET_PANEL_ARTIFACTS) or any(item.get("sha256") is None for item in artifacts):
             reasons.append("The complete Lyra panel artifact set is unavailable.")
@@ -1763,11 +1763,11 @@ def _component_supported(
             reasons.append("The dedicated IMU observer release wrapper hash is not in the reviewed allowlist.")
         elif deployer["mode"] != "100755":
             reasons.append("The dedicated IMU observer release wrapper is not executable in the selected commit.")
-        if any(item["change"] == "D" for item in changed):
+        if any(item["change"] == "D" and item["path"] not in RETIRED_PATH_COMPONENTS for item in changed):
             reasons.append("The IMU observer release adapter does not support deleting runtime artifacts.")
         if len(artifacts) != len(IMU_OBSERVER_ARTIFACTS) or any(item.get("sha256") is None for item in artifacts):
             reasons.append("The complete seven-file IMU observer artifact set is unavailable.")
-        changed_paths = {item["path"] for item in changed}
+        changed_paths = {item["path"] for item in changed if item["path"] not in RETIRED_PATH_COMPONENTS}
         if not changed_paths.issubset(set(IMU_OBSERVER_ARTIFACTS) | {IMU_OBSERVER_DEPLOYER}):
             reasons.append("The IMU observer release contains paths outside its reviewed runtime closure.")
     elif component_id == "tft-status-deployer":
@@ -1777,11 +1777,11 @@ def _component_supported(
             reasons.append("The dedicated TFT status release adapter is absent from the selected commit.")
         elif deployer.get("sha256") != APPROVED_TFT_STATUS_DEPLOYER_SHA256:
             reasons.append("The dedicated TFT status release adapter hash is not in the reviewed allowlist.")
-        if any(item["change"] == "D" for item in changed):
+        if any(item["change"] == "D" and item["path"] not in RETIRED_PATH_COMPONENTS for item in changed):
             reasons.append("The TFT status release adapter does not support deleting runtime artifacts.")
         if len(artifacts) != len(TFT_STATUS_ARTIFACTS) or any(item.get("sha256") is None for item in artifacts):
             reasons.append("The complete TFT renderer release artifact set is unavailable.")
-        changed_paths = {item["path"] for item in changed}
+        changed_paths = {item["path"] for item in changed if item["path"] not in RETIRED_PATH_COMPONENTS}
         if not changed_paths.issubset(set(TFT_STATUS_ARTIFACTS)):
             reasons.append("The TFT status release contains paths outside its reviewed runtime closure.")
         if expected_current_renderer_sha256 is None:
@@ -1834,13 +1834,13 @@ def _component_supported(
             or adapter_engine_record.get("mode") != "100644"
         ):
             reasons.append("The camera-stream release engine is absent or does not match its approved source.")
-        if any(item["change"] == "D" for item in changed):
+        if any(item["change"] == "D" and item["path"] not in RETIRED_PATH_COMPONENTS for item in changed):
             reasons.append("The camera-stream adapter does not support deleting runtime artifacts.")
         if [item.get("path") for item in artifacts] != list(CAMERA_STREAM_ARTIFACTS) or any(
             item.get("sha256") is None for item in artifacts
         ):
             reasons.append("The exact camera unit and MediaMTX configuration artifact set is unavailable.")
-        changed_paths = {item["path"] for item in changed}
+        changed_paths = {item["path"] for item in changed if item["path"] not in RETIRED_PATH_COMPONENTS}
         allowed_paths = set(CAMERA_STREAM_ARTIFACTS) | {CAMERA_STREAM_DEPLOYER, CAMERA_STREAM_ENGINE}
         if not changed_paths.issubset(allowed_paths):
             reasons.append("The camera-stream release contains paths outside its reviewed runtime closure.")
