@@ -848,7 +848,7 @@ def _page_health(*, timeout: float = 4) -> bool:
             return (
                 response.status == 200
                 and response.headers.get_content_type() == "text/html"
-                and "雲台控制".encode("utf-8") in body
+                and "系統總覽".encode("utf-8") in body
             )
     except (OSError, URLError, TimeoutError):
         return False
