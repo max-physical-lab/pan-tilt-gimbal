@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Mapping, Protocol, Sequence
 
-from gimbalctl.encoder.feedback import EncoderAxisSampleWindow
+from gimbalctl.encoder.feedback_models import EncoderAxisSampleWindow
 from gimbalctl.can.owner_control import CanOwnerBinding as CandidateOwnerBinding
 from gimbalctl.can.owner_control import JsonMapping
 from gimbalctl.phase1.encoder.capture import EncoderSampleWindowSource

@@ -12,15 +12,13 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "src"))
 
-from gimbalctl.can.bus import (  # noqa: E402
+from gimbalctl.can.bus import SlcanBus, find_canable_channel  # noqa: E402
+from gimbalctl.can.codec import counts_for_degrees, encoder_delta  # noqa: E402
+from gimbalctl.can.errors import GimbalCanError  # noqa: E402
+from gimbalctl.can.frames import (  # noqa: E402
     DEFAULT_CAN_BITRATE,
     DEFAULT_ENCODER_COUNTS_PER_REVOLUTION,
     DEFAULT_SERIAL_BAUD,
-    GimbalCanError,
-    SlcanBus,
-    counts_for_degrees,
-    encoder_delta,
-    find_canable_channel,
 )
 
 

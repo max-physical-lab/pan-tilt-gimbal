@@ -273,8 +273,8 @@ def test_operation_sends_the_full_fixed_round_trip_to_the_existing_path_adapter(
 
 
 def test_operation_happy_path_reduces_full_feedback_and_returns_raw_archive_rows(monkeypatch, tmp_path) -> None:
-    from gimbalctl.encoder.feedback import EncoderAxisSampleWindow, EncoderSample
-    from gimbalctl.can.bus import CanFrame
+    from gimbalctl.encoder.feedback_models import EncoderAxisSampleWindow, EncoderSample
+    from gimbalctl.can.frames import CanFrame
     from gimbalctl.motion.feedback_cycle import MotionFeedbackCycle, MotionReadbackCycleStatus
     from gimbalctl.phase1.evidence.window import (
         build_phase1_evidence_window,

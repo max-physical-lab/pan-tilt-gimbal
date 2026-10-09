@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import math
 
-from gimbalctl.encoder.feedback import EncoderAxisSampleWindow, EncoderSample
+from gimbalctl.encoder.feedback_models import EncoderAxisSampleWindow, EncoderSample
 
 
 @dataclass(frozen=True)

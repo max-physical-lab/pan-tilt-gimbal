@@ -21,6 +21,7 @@ from tools.release import deploy_control_runtime as control_runtime_deploy
 from tools.release import deploy_fan_api as fan_control_deploy
 from tools.release import gimbal_release as release
 from tools.release import deploy_tft_status as gimbal_tft_status_deploy
+from gimbalctl.can import f5_pacer_constants
 
 
 COMMIT = release.APPROVED_MIGRATION_COMMIT
@@ -348,10 +349,9 @@ def test_control_runtime_check_sets_match_release_cli_independently_of_pins() ->
 
 
 def test_control_runtime_rtprio_grant_matches_the_f5_pacer_request() -> None:
-    from gimbalctl.can import f5_pacer  # lazy: the pacer module ships in the same change
 
     granted = _control_runtime_remote_constants("F5_PACER_RTPRIO")["F5_PACER_RTPRIO"]
-    assert granted == f5_pacer.F5_PACER_SCHED_PRIORITY
+    assert granted == f5_pacer_constants.F5_PACER_SCHED_PRIORITY
 
 
 def test_control_runtime_dropin_grants_pacer_realtime_limit_and_control_group_kill(tmp_path: Path) -> None:
@@ -716,6 +716,9 @@ def test_control_runtime_artifact_closure_covers_api_imports_and_runtime_identit
         "src/gimbalctl/can/rx_dispatcher.py",
         "src/gimbalctl/can/tx_scheduler.py",
         "src/gimbalctl/encoder/feedback.py",
+        "src/gimbalctl/encoder/feedback_models.py",
+        "src/gimbalctl/encoder/feedback_polling.py",
+        "src/gimbalctl/encoder/feedback_auto_return.py",
         "src/gimbalctl/encoder/velocity.py",
         "src/gimbalctl/motion/pointing_geometry.py",
         "src/gimbalctl/motion/operator_path.py",
@@ -727,6 +730,10 @@ def test_control_runtime_artifact_closure_covers_api_imports_and_runtime_identit
         "src/gimbalctl/motion/trajectory_polynomial.py",
         "src/gimbalctl/motion/f5_feedforward.py",
         "src/gimbalctl/can/f5_pacer.py",
+        "src/gimbalctl/can/f5_pacer_constants.py",
+        "src/gimbalctl/can/f5_pacer_protocol.py",
+        "src/gimbalctl/can/f5_pacer_core.py",
+        "src/gimbalctl/can/f5_pacer_runner.py",
         "src/gimbalctl/can/f5_pacer_stream.py",
         "src/gimbalctl/service/status_response_cache.py",
         "src/gimbalctl/motion/axis_position_state.py",
@@ -1435,6 +1442,13 @@ def make_control_runtime_git(*, dirty: set[str] | None = None) -> tuple[FakeGit,
         "src/gimbalctl/motion/operator_path.py",
         "src/gimbalctl/motion/pointing_geometry.py",
         "src/gimbalctl/motion/runtime.py",
+        "src/gimbalctl/motion/runtime_model.py",
+        "src/gimbalctl/motion/runtime_configuration.py",
+        "src/gimbalctl/motion/runtime_references.py",
+        "src/gimbalctl/motion/runtime_execution.py",
+        "src/gimbalctl/motion/runtime_feedback_cycles.py",
+        "src/gimbalctl/motion/runtime_telemetry.py",
+        "src/gimbalctl/motion/runtime_diagnostics.py",
         "src/gimbalctl/motion/position_controller.py",
         "src/gimbalctl/motion/coordinated_path_planning.py",
         "src/gimbalctl/motion/axis_profiles.py",
@@ -1816,6 +1830,13 @@ def test_control_runtime_manifest_pins_exact_monolithic_artifacts_and_service(
         "src/gimbalctl/motion/axis_calibration.py",
         "src/gimbalctl/motion/speed_units.py",
         "src/gimbalctl/motion/runtime.py",
+        "src/gimbalctl/motion/runtime_model.py",
+        "src/gimbalctl/motion/runtime_configuration.py",
+        "src/gimbalctl/motion/runtime_references.py",
+        "src/gimbalctl/motion/runtime_execution.py",
+        "src/gimbalctl/motion/runtime_feedback_cycles.py",
+        "src/gimbalctl/motion/runtime_telemetry.py",
+        "src/gimbalctl/motion/runtime_diagnostics.py",
         "src/gimbalctl/motion/position_controller.py",
         "src/gimbalctl/motion/coordinated_path_planning.py",
         "src/gimbalctl/motion/axis_profiles.py",

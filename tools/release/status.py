@@ -20,7 +20,7 @@ LYRA_TARGET = "chenliangyu@100.99.30.38"
 RUNTIME_STATUS_HELPER = "tools/release/runtime_status.py"
 # Privileged status queries execute only this reviewed source payload. Updating
 # the helper requires a deliberate content-pin review in the same change.
-RUNTIME_STATUS_HELPER_SHA256 = "72bb5c960cc97f0b7d20d62883d1d9f695c695e1da01c5d07a4b1ec14e4eee79"
+RUNTIME_STATUS_HELPER_SHA256 = "97bca1c0740b88578c0e080d9581795d1dba3f4ba50800c2bd1901f86487ba8d"
 STATUS_SCHEMA = "pan-tilt-gimbal.release-status.v1"
 REMOTE_SCHEMA = "pan-tilt-gimbal.runtime-status.v1"
 COMMIT_RE = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")

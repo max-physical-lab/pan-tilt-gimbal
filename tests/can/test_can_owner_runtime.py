@@ -15,7 +15,8 @@ from gimbalctl.can.owner_runtime import (
 )
 from gimbalctl.can.tx_scheduler import PositionSetpoint
 from gimbalctl.encoder.velocity import EncoderVelocityEstimator, EncoderVelocityTracker
-from gimbalctl.can.bus import CanFrame, CanReceiveOwnershipError, CanTimeout
+from gimbalctl.can.errors import CanReceiveOwnershipError, CanTimeout
+from gimbalctl.can.frames import CanFrame
 from gimbalctl.motion.runtime import PlannedMotionRuntime
 from gimbal_control_api import ApiState
 from control_runtime.can_bus_session import CanBusSessionPorts, CanBusSessionService
@@ -1111,7 +1112,8 @@ def test_velocity_tracker_does_not_turn_repeated_sample_into_a_new_measurement()
 
 
 def test_slcan_synchronous_request_waits_out_quarantine_instead_of_failing() -> None:
-    from gimbalctl.can.bus import CanFrame, SlcanBus
+    from gimbalctl.can.bus import SlcanBus
+    from gimbalctl.can.frames import CanFrame
 
     seen: dict[str, object] = {}
 

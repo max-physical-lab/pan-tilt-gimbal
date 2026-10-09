@@ -10,8 +10,9 @@ from typing import Mapping
 
 import pytest
 
-from gimbalctl.encoder.feedback import EncoderAxisSampleWindow, EncoderSample
-from gimbalctl.can.bus import CanFrame, checksum
+from gimbalctl.encoder.feedback_models import EncoderAxisSampleWindow, EncoderSample
+from gimbalctl.can.codec import checksum
+from gimbalctl.can.frames import CanFrame
 from gimbalctl.encoder.auto_return_capture import AutoReturnEncoderCaptureService
 from gimbalctl.phase1.evidence.session import Phase1StudyEvidenceSession
 from tools.control_runtime.encoder_auto_return_capture_routes import post_response

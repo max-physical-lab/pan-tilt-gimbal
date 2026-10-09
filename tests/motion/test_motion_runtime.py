@@ -4,21 +4,23 @@ import math
 
 import pytest
 
-from gimbalctl.encoder.feedback import EncoderSample
-from gimbalctl.can.bus import CanFrame
+from gimbalctl.encoder.feedback_models import EncoderSample
+from gimbalctl.can.frames import CanFrame
 from gimbalctl.motion.send_trace import PositionWriteAttempt
 from gimbalctl.motion.runtime import (
     MAX_CONFIGURABLE_POSITION_SPEED_DPS,
-    MotionAxisProfile,
-    PositionSetpoint,
     PAN_F5_SPEED_COMMAND_SCALE,
-    POSITION_F5_ACCELERATION,
-    POSITION_TRACKING_TOLERANCE_DEGREES,
     POSITION_TRACKING_SETTLE_TOLERANCE_DEGREES,
-    POSITION_UPDATE_PERIOD_SECONDS,
-    POSITION_UPDATE_RATE_HZ,
     PlannedMotionRuntime,
     TILT_F5_SPEED_COMMAND_SCALE,
+)
+from gimbalctl.motion.runtime_model import (
+    MotionAxisProfile,
+    POSITION_F5_ACCELERATION,
+    POSITION_TRACKING_TOLERANCE_DEGREES,
+    POSITION_UPDATE_PERIOD_SECONDS,
+    POSITION_UPDATE_RATE_HZ,
+    PositionSetpoint,
     _positive_limit_from_environment,
 )
 from gimbalctl.motion.value_types import MotionMode

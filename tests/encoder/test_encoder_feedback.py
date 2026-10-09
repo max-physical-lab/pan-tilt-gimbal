@@ -8,19 +8,16 @@ import pytest
 
 from gimbalctl.encoder.feedback import EncoderFeedback
 from gimbalctl.can.rx_dispatcher import CanRxDispatcher
-from gimbalctl.can.bus import (
-    AutoReturnAckStatus,
-    CanFrame,
-    CanProtocolError,
-    CanReceiveOwnershipError,
-    CanTimeout,
-    GimbalCanError,
+from gimbalctl.can.codec import (
     auto_return_command,
     decode_auto_return_ack,
     decode_raw_encoder,
     encode_slcan,
     mks_command,
 )
+from gimbalctl.can.errors import CanProtocolError, CanReceiveOwnershipError, CanTimeout, GimbalCanError
+from gimbalctl.can.frames import AutoReturnAckStatus, CanFrame
+from gimbalctl.can import bus_io
 
 
 def _reply(node_id: int, code: int, body: bytes = b"") -> CanFrame:
@@ -980,7 +977,7 @@ def test_slcan_owner_mutation_waits_for_inflight_receive(monkeypatch, mutation: 
             raise AssertionError("test did not release the simulated SLCAN read")
         return [7], [], []
 
-    monkeypatch.setattr(gimbal_can.select, "select", blocking_select)
+    monkeypatch.setattr(bus_io.select, "select", blocking_select)
     monkeypatch.setattr(gimbal_can.os, "read", lambda _fd, _size: encode_slcan(frame))
 
     receiver = threading.Thread(
@@ -1019,7 +1016,7 @@ def test_slcan_owner_mutation_waits_for_inflight_receive(monkeypatch, mutation: 
 def test_failed_disable_cleanup_leaves_the_service_usable_for_a_later_retry() -> None:
     """A drive that cannot answer yet must not wedge the owner as permanently 'closing'."""
 
-    from gimbalctl.encoder.feedback import AutoReturnCleanupError
+    from gimbalctl.encoder.feedback_models import AutoReturnCleanupError
 
     bus = FakeCanBus()
     feedback = EncoderFeedback(bus, axis_to_node={1: 1}, receive_timeout=0.003)

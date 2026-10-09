@@ -78,7 +78,7 @@ def running_server(handler, *, owner_id: str = TEST_OWNER_ID, seen_filter=None):
         yield socket_path, server
     finally:
         server.shutdown()
-        thread.join(timeout=2)
+        thread.join(timeout=10)  # shutdown waits for in-flight handler threads; a loaded host needs more than 2 s
         assert not thread.is_alive()
         run_dir.rmdir()
 

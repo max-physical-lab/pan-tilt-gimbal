@@ -23,18 +23,12 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).parents[2] / "tools"))
 
-from gimbalctl.can.bus import CanFrame
-from gimbalctl.can.f5_pacer import (
-    F5_PACER_PLAN_AHEAD_SECONDS,
-    STATUS_FENCED,
-    STATUS_SENT,
-    F5PacerError,
-    FrameReceipt,
-    StreamFrame,
-)
+from gimbalctl.can.frames import CanFrame
+from gimbalctl.can.f5_pacer_constants import F5_PACER_PLAN_AHEAD_SECONDS, STATUS_FENCED, STATUS_SENT
+from gimbalctl.can.f5_pacer_protocol import F5PacerError, FrameReceipt, StreamFrame
 from gimbalctl.can.tx_scheduler import PositionWriteReceipt
 from gimbalctl.hardware.gpio import GpioState
-from gimbalctl.encoder.feedback import AutoReturnCleanupError
+from gimbalctl.encoder.feedback_models import AutoReturnCleanupError
 from gimbalctl.service.mutation_idempotency import MutationIdempotencyGate
 import gimbal_control_api as control_api_module
 from gimbal_control_api import (

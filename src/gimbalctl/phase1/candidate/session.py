@@ -12,7 +12,7 @@ import math
 import threading
 from typing import Any, Protocol
 
-from gimbalctl.motion.runtime import SUPPORTED_POSITION_UPDATE_RATES_HZ
+from gimbalctl.motion.runtime_model import SUPPORTED_POSITION_UPDATE_RATES_HZ
 
 
 @dataclass(frozen=True, slots=True)

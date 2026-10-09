@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Mapping, Protocol
 
-from gimbalctl.encoder.feedback import EncoderAxisSampleWindow
+from gimbalctl.encoder.feedback_models import EncoderAxisSampleWindow
 from gimbalctl.phase1.encoder.capture import EncoderSampleWindowSource
 
 JsonMapping = Mapping[str, object]

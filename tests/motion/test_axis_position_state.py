@@ -3,7 +3,7 @@ from __future__ import annotations
 from gimbalctl.motion.axis_position_state import AxisPositionState
 from gimbalctl.motion.value_types import MotionReference
 from gimbalctl.motion.position_feedback import SettleFeedbackResult
-from gimbalctl.motion.runtime import MOTION_AXIS_PROFILES
+from gimbalctl.motion.runtime_model import MOTION_AXIS_PROFILES
 
 
 def _ready_axis() -> AxisPositionState:

@@ -9,10 +9,8 @@ from typing import Any, Literal, Protocol
 
 from gimbalctl.motion.coordinated_planner import CoordinatedWaypointPlanner
 from gimbalctl.motion.value_types import AxisLimits
-from gimbalctl.motion.runtime import (
-    POSITION_STOPPED_FEEDBACK_MAX_AGE_SECONDS,
-    SUPPORTED_POSITION_UPDATE_RATES_HZ,
-)
+from gimbalctl.motion.runtime import POSITION_STOPPED_FEEDBACK_MAX_AGE_SECONDS
+from gimbalctl.motion.runtime_model import SUPPORTED_POSITION_UPDATE_RATES_HZ
 from gimbalctl.motion.pointing_geometry import (
     normalized_pan_tilt_curve_length_radians,
     path_duration_from_reference,

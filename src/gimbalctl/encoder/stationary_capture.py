@@ -15,7 +15,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Callable, Mapping, Protocol
 
-from gimbalctl.encoder.feedback import PollAttempt
+from gimbalctl.encoder.feedback_models import PollAttempt
 from gimbalctl.phase1.encoder.capture import EncoderSampleWindowSource
 from gimbalctl.phase1.evidence.session import (
     Phase1StudyEvidenceFinalization,

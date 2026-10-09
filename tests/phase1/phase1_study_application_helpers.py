@@ -3,7 +3,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping
 import json
 
-from gimbalctl.encoder.feedback import EncoderAxisSampleWindow
+from gimbalctl.encoder.feedback_models import EncoderAxisSampleWindow
 from gimbalctl.phase1.application import Phase1StudyApplication
 from gimbalctl.phase1.coordinator_contracts import (
     AxisRateEvidence,

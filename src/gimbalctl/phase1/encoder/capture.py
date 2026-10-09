@@ -13,7 +13,7 @@ import threading
 import time
 from typing import Callable, Mapping, Protocol
 
-from gimbalctl.encoder.feedback import EncoderAxisSampleWindow
+from gimbalctl.encoder.feedback_models import EncoderAxisSampleWindow
 from gimbalctl.phase1.archive.store import ArchiveQueueFull, ArchiveWriteError, Phase1StudyArchive
 from gimbalctl.phase1.encoder.evidence import (
     EncoderCaptureRecord,

@@ -9,7 +9,7 @@ from typing import Callable, Mapping
 from types import MappingProxyType
 
 from gimbalctl.phase1.archive.store import Phase1StudyArchive
-from gimbalctl.encoder.feedback import EncoderAxisSampleWindow
+from gimbalctl.encoder.feedback_models import EncoderAxisSampleWindow
 from gimbalctl.phase1.encoder.capture import (
     EncoderCaptureResult,
     EncoderSampleWindowSource,

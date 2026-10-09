@@ -15,7 +15,7 @@ from collections.abc import Callable, Iterable
 
 from gimbalctl.can.tx_scheduler import PositionWriteReceipt
 from gimbalctl.motion.send_trace import PositionWriteAttempt
-from gimbalctl.motion.runtime import PositionSetpoint
+from gimbalctl.motion.runtime_model import PositionSetpoint
 
 
 class PositionCommandWriter:

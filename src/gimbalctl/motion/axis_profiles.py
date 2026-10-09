@@ -14,7 +14,7 @@ import math
 from types import MappingProxyType
 
 from gimbalctl.motion.axis_calibration import PAN_GEAR_REDUCTION_RATIO, TILT_GEAR_REDUCTION_RATIO
-from gimbalctl.can.bus import DEFAULT_ENCODER_COUNTS_PER_REVOLUTION
+from gimbalctl.can.frames import DEFAULT_ENCODER_COUNTS_PER_REVOLUTION
 from gimbalctl.motion.value_types import AxisLimits
 from gimbalctl.motion.position_coordinates import (
     f5_coordinate_to_platform_degrees,

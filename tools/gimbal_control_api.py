@@ -35,14 +35,9 @@ from urllib.parse import parse_qs, urlparse
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from gimbalctl.can.bus import (  # noqa: E402
-    DEFAULT_ENCODER_COUNTS_PER_REVOLUTION,
-    CanProtocolError,
-    CanTimeout,
-    GimbalCanError,
-    SlcanBus,
-    find_canable_channel,
-)
+from gimbalctl.can.bus import SlcanBus, find_canable_channel  # noqa: E402
+from gimbalctl.can.errors import CanProtocolError, CanTimeout, GimbalCanError  # noqa: E402
+from gimbalctl.can.frames import DEFAULT_ENCODER_COUNTS_PER_REVOLUTION  # noqa: E402
 from gimbalctl.service.mutation_idempotency import MutationIdempotencyGate, validate_idempotency_key  # noqa: E402
 from gimbalctl.can.owner_runtime import (  # noqa: E402
     CanOwnerRuntime,
@@ -51,11 +46,12 @@ from gimbalctl.can.owner_runtime import (  # noqa: E402
     send_position_setpoint,
 )
 from gimbalctl.can.tx_scheduler import PositionWriteReceipt  # noqa: E402
-from gimbalctl.can.f5_pacer import F5Pacer, F5PacerError  # noqa: E402
+from gimbalctl.can.f5_pacer import F5Pacer  # noqa: E402
+from gimbalctl.can.f5_pacer_protocol import F5PacerError  # noqa: E402
 from gimbalctl.can.f5_pacer_stream import F5_PACER_REFILL_SECONDS, PacedF5Stream  # noqa: E402
 from gimbalctl.service.status_response_cache import StatusResponseCache  # noqa: E402
 from gimbalctl.encoder.velocity import EncoderVelocityEstimator, EncoderVelocityTracker  # noqa: E402
-from gimbalctl.encoder.feedback import AutoReturnCleanupError  # noqa: E402
+from gimbalctl.encoder.feedback_models import AutoReturnCleanupError  # noqa: E402
 from gimbalctl.encoder.stationary_capture import StationaryEncoderCaptureService  # noqa: E402
 from gimbalctl.encoder.auto_return_capture import AutoReturnEncoderCaptureService  # noqa: E402
 from gimbalctl.encoder.stationary_preflight_evidence import PreflightFailureCode  # noqa: E402
@@ -92,20 +88,17 @@ from gimbalctl.motion.speed_units import (  # noqa: E402
     platform_rad_s_to_f6,
 )
 from gimbalctl.hardware.gpio import GpioError, GpioState, PinctrlLine  # noqa: E402
-from gimbalctl.sweep.runtime import (  # noqa: E402
+from gimbalctl.sweep.runtime import SineSweepRuntime  # noqa: E402
+from gimbalctl.sweep.runtime_limits import (  # noqa: E402
     EXPERIMENT_SPEED_LEASE_SECONDS,
     F5_ACCELERATION,
     F6_ACCELERATION,
-    SineSweepRuntime,
-    SweepRuntimeError,
 )
+from gimbalctl.sweep.runtime_records import SweepRuntimeError  # noqa: E402
 from gimbalctl.motion.studies.speed_ladder_archive import MotionSpeedLadderArchiveReader  # noqa: E402
 from gimbalctl.motion.studies.duration_archive import MotionDurationStudyArchiveReader  # noqa: E402
-from gimbalctl.motion.runtime import (  # noqa: E402
-    POSITION_FEEDBACK_INTERVAL_SECONDS,
-    POSITION_KEEPALIVE_SECONDS,
-    PlannedMotionRuntime,
-)
+from gimbalctl.motion.runtime import PlannedMotionRuntime  # noqa: E402
+from gimbalctl.motion.runtime_model import POSITION_FEEDBACK_INTERVAL_SECONDS, POSITION_KEEPALIVE_SECONDS  # noqa: E402
 from gimbalctl.motion.feedback_cycle import MotionReadbackCycleStatus  # noqa: E402
 from gimbalctl.motion.position_controller import POSITION_STOPPED_FEEDBACK_MAX_AGE_SECONDS  # noqa: E402
 from gimbalctl.motion.feedback_cycle_capture import capture_motion_feedback_cycle  # noqa: E402
@@ -177,10 +170,29 @@ CONTROL_RUNTIME_ARTIFACT_PATHS = (
     ROOT / "src" / "gimbalctl" / "can" / "rx_dispatcher.py",
     ROOT / "src" / "gimbalctl" / "can" / "tx_scheduler.py",
     ROOT / "src" / "gimbalctl" / "encoder" / "feedback.py",
+    ROOT / "src" / "gimbalctl" / "encoder" / "feedback_models.py",
+    ROOT / "src" / "gimbalctl" / "encoder" / "feedback_polling.py",
+    ROOT / "src" / "gimbalctl" / "encoder" / "feedback_auto_return.py",
     ROOT / "src" / "gimbalctl" / "encoder" / "velocity.py",
     ROOT / "src" / "gimbalctl" / "can" / "bus.py",
+    ROOT / "src" / "gimbalctl" / "can" / "errors.py",
+    ROOT / "src" / "gimbalctl" / "can" / "clock.py",
+    ROOT / "src" / "gimbalctl" / "can" / "frames.py",
+    ROOT / "src" / "gimbalctl" / "can" / "codec.py",
+    ROOT / "src" / "gimbalctl" / "can" / "bus_io.py",
+    ROOT / "src" / "gimbalctl" / "can" / "bus_readers.py",
+    ROOT / "src" / "gimbalctl" / "can" / "bus_commands.py",
     ROOT / "src" / "gimbalctl" / "sweep" / "analysis.py",
     ROOT / "src" / "gimbalctl" / "sweep" / "runtime.py",
+    ROOT / "src" / "gimbalctl" / "sweep" / "runtime_limits.py",
+    ROOT / "src" / "gimbalctl" / "sweep" / "runtime_records.py",
+    ROOT / "src" / "gimbalctl" / "sweep" / "runtime_signal.py",
+    ROOT / "src" / "gimbalctl" / "sweep" / "runtime_health.py",
+    ROOT / "src" / "gimbalctl" / "sweep" / "runtime_motion.py",
+    ROOT / "src" / "gimbalctl" / "sweep" / "runtime_setup.py",
+    ROOT / "src" / "gimbalctl" / "sweep" / "runtime_cells.py",
+    ROOT / "src" / "gimbalctl" / "sweep" / "runtime_session.py",
+    ROOT / "src" / "gimbalctl" / "sweep" / "runtime_run.py",
     ROOT / "src" / "gimbalctl" / "hardware" / "gpio.py",
     ROOT / "src" / "gimbalctl" / "motion" / "axis_planner.py",
     ROOT / "src" / "gimbalctl" / "motion" / "coordinated_planner.py",
@@ -189,6 +201,13 @@ CONTROL_RUNTIME_ARTIFACT_PATHS = (
     ROOT / "src" / "gimbalctl" / "motion" / "profiles.py",
     ROOT / "src" / "gimbalctl" / "motion" / "value_types.py",
     ROOT / "src" / "gimbalctl" / "motion" / "runtime.py",
+    ROOT / "src" / "gimbalctl" / "motion" / "runtime_model.py",
+    ROOT / "src" / "gimbalctl" / "motion" / "runtime_configuration.py",
+    ROOT / "src" / "gimbalctl" / "motion" / "runtime_references.py",
+    ROOT / "src" / "gimbalctl" / "motion" / "runtime_execution.py",
+    ROOT / "src" / "gimbalctl" / "motion" / "runtime_feedback_cycles.py",
+    ROOT / "src" / "gimbalctl" / "motion" / "runtime_telemetry.py",
+    ROOT / "src" / "gimbalctl" / "motion" / "runtime_diagnostics.py",
     ROOT / "src" / "gimbalctl" / "motion" / "feedback_cycle.py",
     ROOT / "src" / "gimbalctl" / "motion" / "feedback_cycle_capture.py",
     ROOT / "src" / "gimbalctl" / "motion" / "axis_profiles.py",
@@ -203,6 +222,10 @@ CONTROL_RUNTIME_ARTIFACT_PATHS = (
     ROOT / "src" / "gimbalctl" / "motion" / "trajectory_polynomial.py",
     ROOT / "src" / "gimbalctl" / "motion" / "f5_feedforward.py",
     ROOT / "src" / "gimbalctl" / "can" / "f5_pacer.py",
+    ROOT / "src" / "gimbalctl" / "can" / "f5_pacer_constants.py",
+    ROOT / "src" / "gimbalctl" / "can" / "f5_pacer_protocol.py",
+    ROOT / "src" / "gimbalctl" / "can" / "f5_pacer_core.py",
+    ROOT / "src" / "gimbalctl" / "can" / "f5_pacer_runner.py",
     ROOT / "src" / "gimbalctl" / "can" / "f5_pacer_stream.py",
     ROOT / "src" / "gimbalctl" / "service" / "status_response_cache.py",
     ROOT / "src" / "gimbalctl" / "motion" / "studies" / "speed_ladder_archive.py",

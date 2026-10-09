@@ -28,7 +28,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 
-from gimbalctl.can.bus import DEFAULT_ENCODER_COUNTS_PER_REVOLUTION as COUNTS_PER_MOTOR_REVOLUTION
+from gimbalctl.can.frames import DEFAULT_ENCODER_COUNTS_PER_REVOLUTION as COUNTS_PER_MOTOR_REVOLUTION
 from gimbalctl.motion.axis_profiles import F5_SPEED_PARAMETER_BASE_SUBDIVISION
 from gimbalctl.motion.value_types import MotionReference
 

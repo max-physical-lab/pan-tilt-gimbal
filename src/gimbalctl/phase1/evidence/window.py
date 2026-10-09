@@ -37,7 +37,7 @@ from dataclasses import dataclass
 import math
 from typing import Any
 
-from gimbalctl.encoder.feedback import EncoderAxisSampleWindow
+from gimbalctl.encoder.feedback_models import EncoderAxisSampleWindow
 from gimbalctl.motion.feedback_cycle import MotionFeedbackCycle, MotionReadbackCycleStatus
 from gimbalctl.phase1.evidence.reducer import (
     Phase1AxisEvidenceWindow,

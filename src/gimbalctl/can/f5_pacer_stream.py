@@ -32,18 +32,17 @@ from collections.abc import Callable
 from contextlib import AbstractContextManager
 from typing import Protocol
 
-from gimbalctl.can.f5_pacer import (
+from gimbalctl.can.f5_pacer_constants import (
     F5_PACER_FIRST_FRAME_MARGIN_SECONDS,
     F5_PACER_PLAN_AHEAD_SECONDS,
     F5_PACER_REPLY_GRACE_SECONDS,
     STATUS_FENCED,
     STATUS_SENT,
-    F5PacerError,
-    FrameReceipt,
-    StreamFrame,
 )
-from gimbalctl.can.bus import absolute_motion_command, encode_slcan
-from gimbalctl.motion.runtime import PlannedMotionRuntime, PositionSetpoint
+from gimbalctl.can.f5_pacer_protocol import F5PacerError, FrameReceipt, StreamFrame
+from gimbalctl.can.codec import absolute_motion_command, encode_slcan
+from gimbalctl.motion.runtime import PlannedMotionRuntime
+from gimbalctl.motion.runtime_model import PositionSetpoint
 from gimbalctl.motion.send_trace import PositionWriteAttempt
 
 # Runtime states whose already-planned frames are still the commanded motion.

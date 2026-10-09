@@ -71,7 +71,7 @@ APPROVED_CAMERA_STREAM_ENGINE_SHA256 = "5f4ee03c34dfa4aac946d7aabb3acafc88bf9dcc
 CONTROL_RUNTIME_DEPLOYER = "deploy/installers/deploy-gimbal-control-runtime-release.sh"
 APPROVED_CONTROL_RUNTIME_DEPLOYER_SHA256 = "b5b537d5b3aabde5f15ae0c15a74f8dd38ab96d33c8977c5c6c713f4db5a3a19"
 CONTROL_RUNTIME_ENGINE = "tools/release/deploy_control_runtime.py"
-APPROVED_CONTROL_RUNTIME_ENGINE_SHA256 = "e1f620dcbb3389d99368a80ac0733de73c88d7bab119a8c0b71836b9bfca1e42"
+APPROVED_CONTROL_RUNTIME_ENGINE_SHA256 = "2834ef90235f900e2fed093d1b6532d01ef3b6fd7562373926d003e07f64fa0a"
 FAILED_APPLY_OMITTED_CONTROL_ARTIFACT = "src/gimbalctl/phase1_study_tref_search.py"
 FAILED_APPLY_MANIFEST_SHA256 = "9bfdbbc51913968a3804b7fbf1c168144994c00229edfae5d979c523704f1d48"
 FAILED_APPLY_SOURCE_COMMIT = "6d29e955f03cc0c1d0e43d880aff0b43c9d90433"
@@ -98,10 +98,29 @@ CONTROL_RUNTIME_ARTIFACTS = (
     "src/gimbalctl/can/rx_dispatcher.py",
     "src/gimbalctl/can/tx_scheduler.py",
     "src/gimbalctl/encoder/feedback.py",
+    "src/gimbalctl/encoder/feedback_models.py",
+    "src/gimbalctl/encoder/feedback_polling.py",
+    "src/gimbalctl/encoder/feedback_auto_return.py",
     "src/gimbalctl/encoder/velocity.py",
     "src/gimbalctl/can/bus.py",
+    "src/gimbalctl/can/errors.py",
+    "src/gimbalctl/can/clock.py",
+    "src/gimbalctl/can/frames.py",
+    "src/gimbalctl/can/codec.py",
+    "src/gimbalctl/can/bus_io.py",
+    "src/gimbalctl/can/bus_readers.py",
+    "src/gimbalctl/can/bus_commands.py",
     "src/gimbalctl/sweep/analysis.py",
     "src/gimbalctl/sweep/runtime.py",
+    "src/gimbalctl/sweep/runtime_limits.py",
+    "src/gimbalctl/sweep/runtime_records.py",
+    "src/gimbalctl/sweep/runtime_signal.py",
+    "src/gimbalctl/sweep/runtime_health.py",
+    "src/gimbalctl/sweep/runtime_motion.py",
+    "src/gimbalctl/sweep/runtime_setup.py",
+    "src/gimbalctl/sweep/runtime_cells.py",
+    "src/gimbalctl/sweep/runtime_session.py",
+    "src/gimbalctl/sweep/runtime_run.py",
     "src/gimbalctl/hardware/gpio.py",
     "src/gimbalctl/motion/axis_planner.py",
     "src/gimbalctl/motion/coordinated_planner.py",
@@ -110,6 +129,13 @@ CONTROL_RUNTIME_ARTIFACTS = (
     "src/gimbalctl/motion/profiles.py",
     "src/gimbalctl/motion/value_types.py",
     "src/gimbalctl/motion/runtime.py",
+    "src/gimbalctl/motion/runtime_model.py",
+    "src/gimbalctl/motion/runtime_configuration.py",
+    "src/gimbalctl/motion/runtime_references.py",
+    "src/gimbalctl/motion/runtime_execution.py",
+    "src/gimbalctl/motion/runtime_feedback_cycles.py",
+    "src/gimbalctl/motion/runtime_telemetry.py",
+    "src/gimbalctl/motion/runtime_diagnostics.py",
     "src/gimbalctl/motion/feedback_cycle.py",
     "src/gimbalctl/motion/feedback_cycle_capture.py",
     "src/gimbalctl/motion/axis_profiles.py",
@@ -124,6 +150,10 @@ CONTROL_RUNTIME_ARTIFACTS = (
     "src/gimbalctl/motion/trajectory_polynomial.py",
     "src/gimbalctl/motion/f5_feedforward.py",
     "src/gimbalctl/can/f5_pacer.py",
+    "src/gimbalctl/can/f5_pacer_constants.py",
+    "src/gimbalctl/can/f5_pacer_protocol.py",
+    "src/gimbalctl/can/f5_pacer_core.py",
+    "src/gimbalctl/can/f5_pacer_runner.py",
     "src/gimbalctl/can/f5_pacer_stream.py",
     "src/gimbalctl/service/status_response_cache.py",
     "src/gimbalctl/motion/studies/speed_ladder_archive.py",

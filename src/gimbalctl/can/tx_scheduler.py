@@ -13,8 +13,11 @@ import math
 import threading
 import time
 
-from gimbalctl.encoder.feedback import EncoderFeedback, PollAttempt, PollTicket
-from gimbalctl.can.bus import CanFrame, MonotonicClock, SlcanBus, SYSTEM_MONOTONIC_CLOCK
+from gimbalctl.encoder.feedback import EncoderFeedback
+from gimbalctl.encoder.feedback_models import PollAttempt, PollTicket
+from gimbalctl.can.bus import SlcanBus
+from gimbalctl.can.clock import MonotonicClock, SYSTEM_MONOTONIC_CLOCK
+from gimbalctl.can.frames import CanFrame
 
 
 @dataclass(frozen=True)

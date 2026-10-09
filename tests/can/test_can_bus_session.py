@@ -3,7 +3,7 @@ from __future__ import annotations
 import pytest
 
 import control_runtime.can_bus_session as can_bus_session
-from gimbalctl.encoder.feedback import AutoReturnCleanupError
+from gimbalctl.encoder.feedback_models import AutoReturnCleanupError
 from gimbalctl.hardware.gpio import GpioError
 
 

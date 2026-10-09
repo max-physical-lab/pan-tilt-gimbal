@@ -5,7 +5,9 @@ from __future__ import annotations
 import math
 from typing import Any
 
-from gimbalctl.can.bus import CanFrame, CanProtocolError, decode_raw_encoder
+from gimbalctl.can.codec import decode_raw_encoder
+from gimbalctl.can.errors import CanProtocolError
+from gimbalctl.can.frames import CanFrame
 from gimbalctl.phase1.validation import is_int, is_nonnegative_int
 
 

@@ -8,7 +8,7 @@ from typing import Any
 
 from gimbalctl.phase1.archive.store import ClockAnchor, Phase1StudyArchive
 from gimbalctl.phase1.encoder.report import build_report
-from gimbalctl.can.bus import checksum
+from gimbalctl.can.codec import checksum
 from reports.phase1_encoder_archive_report import render_markdown
 
 

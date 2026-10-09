@@ -9,7 +9,8 @@ from typing import Callable, Iterator, Protocol
 
 from gimbalctl.can.owner_runtime import CanOwnerRuntime
 from gimbalctl.can.f5_pacer import F5Pacer
-from gimbalctl.can.bus import GimbalCanError, SlcanBus
+from gimbalctl.can.bus import SlcanBus
+from gimbalctl.can.errors import GimbalCanError
 from gimbalctl.hardware.gpio import GpioError
 
 

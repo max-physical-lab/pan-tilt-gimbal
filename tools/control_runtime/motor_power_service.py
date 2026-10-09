@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from typing import Any, Protocol
 
 from gimbalctl.hardware.gpio import GpioError, GpioState
-from gimbalctl.can.bus import GimbalCanError
+from gimbalctl.can.errors import GimbalCanError
 from control_runtime.speed_lease_registry import SpeedLeaseRegistry
 
 

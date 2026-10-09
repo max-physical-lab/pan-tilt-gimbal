@@ -11,15 +11,12 @@ import uuid
 from typing import Any
 
 from gimbalctl.can.rx_dispatcher import CanRxDispatcher
-from gimbalctl.encoder.feedback import EncoderFeedback, PollAttempt, PollTicket
-from gimbalctl.can.bus import (
-    CanTimeout,
-    SYSTEM_MONOTONIC_CLOCK,
-    EncoderReading,
-    GimbalCanError,
-    MonotonicClock,
-    SlcanBus,
-)
+from gimbalctl.encoder.feedback import EncoderFeedback
+from gimbalctl.encoder.feedback_models import PollAttempt, PollTicket
+from gimbalctl.can.bus import SlcanBus
+from gimbalctl.can.clock import MonotonicClock, SYSTEM_MONOTONIC_CLOCK
+from gimbalctl.can.errors import CanTimeout, GimbalCanError
+from gimbalctl.can.frames import EncoderReading
 from gimbalctl.can.tx_scheduler import CanTxScheduler, PositionSetpoint, PositionWriteReceipt
 
 DEFAULT_ENCODER_POLL_INTERVAL_SECONDS = 0.02

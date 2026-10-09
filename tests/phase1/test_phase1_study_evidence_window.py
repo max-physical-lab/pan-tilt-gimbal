@@ -1,8 +1,8 @@
 from __future__ import annotations
 
 from dataclasses import replace
-from gimbalctl.encoder.feedback import EncoderAxisSampleWindow, EncoderSample
-from gimbalctl.can.bus import CanFrame
+from gimbalctl.encoder.feedback_models import EncoderAxisSampleWindow, EncoderSample
+from gimbalctl.can.frames import CanFrame
 from gimbalctl.motion.feedback_cycle import MotionFeedbackCycle, MotionReadbackCycleStatus
 from gimbalctl.phase1.evidence.window import (
     EncoderSampleMetadata,

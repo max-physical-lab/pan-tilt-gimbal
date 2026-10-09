@@ -7,7 +7,7 @@ import copy
 import math
 from typing import Any
 
-from gimbalctl.can.bus import DEFAULT_ENCODER_COUNTS_PER_REVOLUTION
+from gimbalctl.can.frames import DEFAULT_ENCODER_COUNTS_PER_REVOLUTION
 
 
 ENCODER_VELOCITY_WINDOW_SECONDS = 1.6

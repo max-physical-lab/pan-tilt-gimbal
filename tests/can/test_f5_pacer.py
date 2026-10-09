@@ -13,34 +13,32 @@ import time
 import pytest
 
 from gimbalctl.can import f5_pacer
-from gimbalctl.can.f5_pacer import (
+from gimbalctl.can.f5_pacer import F5Pacer
+from gimbalctl.can.f5_pacer_constants import (
     FENCE_ALL,
     FENCE_NONE,
     STATUS_ERROR,
     STATUS_EXPIRED,
     STATUS_FENCED,
     STATUS_SENT,
-    F5Pacer,
+)
+from gimbalctl.can.f5_pacer_core import PacerCore
+from gimbalctl.can.f5_pacer_protocol import (
     F5PacerError,
     FrameReceipt,
     MessageReader,
-    PacerCore,
     StreamFrame,
     decode_receipts,
     decode_schedule,
     encode_receipts,
     encode_schedule,
     fence_code_for,
-    write_all,
 )
-from gimbalctl.can.bus import (
-    CanFrame,
-    SlcanBus,
-    absolute_motion_command,
-    encode_slcan,
-    parse_slcan,
-    speed_command,
-)
+from gimbalctl.can.f5_pacer_runner import write_all
+from gimbalctl.can.bus import SlcanBus
+from gimbalctl.can.codec import absolute_motion_command, encode_slcan, parse_slcan, speed_command
+from gimbalctl.can.frames import CanFrame
+from gimbalctl.can import f5_pacer_runner
 
 # macOS has no B460800; the pty ignores the rate either way.
 PORTABLE_BAUD = 230400 if sys.platform == "darwin" else 460800
@@ -171,7 +169,7 @@ def test_write_all_finishes_partial_and_blocked_writes(monkeypatch: pytest.Monke
         return len(chunk)
 
     monkeypatch.setattr(f5_pacer.os, "write", fake_write)
-    monkeypatch.setattr(f5_pacer.select, "select", lambda r, w, x, t: (r, w, x))
+    monkeypatch.setattr(f5_pacer_runner.select, "select", lambda r, w, x, t: (r, w, x))
     write_all(99, b"t0018F5\r")
     assert b"".join(written) == b"t0018F5\r"
 
@@ -181,7 +179,7 @@ def test_write_all_times_out_instead_of_leaving_a_partial_line(monkeypatch: pyte
         raise BlockingIOError
 
     monkeypatch.setattr(f5_pacer.os, "write", blocked)
-    monkeypatch.setattr(f5_pacer.select, "select", lambda r, w, x, t: ([], [], []))
+    monkeypatch.setattr(f5_pacer_runner.select, "select", lambda r, w, x, t: ([], [], []))
     with pytest.raises(TimeoutError):
         write_all(99, b"t001\r", timeout_seconds=0.001)
 
@@ -193,7 +191,7 @@ def test_realtime_refusal_is_reported_not_fatal(monkeypatch: pytest.MonkeyPatch)
     monkeypatch.setattr(f5_pacer.os, "sched_setscheduler", refuse, raising=False)
     monkeypatch.setattr(f5_pacer.os, "sched_getscheduler", lambda _pid: 0, raising=False)
     monkeypatch.setattr(f5_pacer.os, "sched_param", lambda priority: priority, raising=False)
-    policy, priority, error, note = f5_pacer._set_realtime(30)
+    policy, priority, error, note = f5_pacer_runner._set_realtime(30)
     assert (policy, priority, error) == (0, 0, errno.EPERM)
     assert note.startswith("SCHED_FIFO refused")
 

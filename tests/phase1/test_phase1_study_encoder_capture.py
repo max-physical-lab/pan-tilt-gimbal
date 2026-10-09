@@ -10,8 +10,8 @@ from typing import Mapping
 
 import pytest
 
-from gimbalctl.encoder.feedback import EncoderAxisSampleWindow, EncoderSample
-from gimbalctl.can.bus import CanFrame
+from gimbalctl.encoder.feedback_models import EncoderAxisSampleWindow, EncoderSample
+from gimbalctl.can.frames import CanFrame
 from gimbalctl.phase1.archive.store import (
     ArchiveQueueFull,
     ArchiveWriteError,

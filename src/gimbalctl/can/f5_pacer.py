@@ -33,13 +33,9 @@ from __future__ import annotations
 
 import argparse
 import errno
-import gc
-import heapq
 import itertools
 import math
 import os
-import select
-import signal
 import socket
 import struct
 import subprocess
@@ -47,456 +43,44 @@ import sys
 import threading
 import time
 from collections import deque
-from collections.abc import Callable, Iterable, Sequence
-from dataclasses import dataclass
+from collections.abc import Callable, Sequence
 from pathlib import Path
 
-# Below the kernel's threaded IRQ handlers (SCHED_FIFO 50), so USB completion
-# and timer interrupts still preempt the pacer. The control-runtime release
-# drop-in grants exactly this value as LimitRTPRIO.
-F5_PACER_SCHED_PRIORITY = 30
-# How far ahead the API plans stream frames: the longest API stall the stream
-# absorbs without a missed slot, and the extra latency of a planner stop or
-# retarget (an emergency F6 stop is not delayed: it fences the queue). Control
-# passes stretch to 15-38 ms on Lyra when HTTP/status threads hold the GIL
-# (12 and 20 ms horizons both left holes), so 50 ms. Frames planned this far
-# ahead are still the trajectory's past; the feedforward lead is independent.
-F5_PACER_PLAN_AHEAD_SECONDS = 0.050
-# The first frame of a stream is due this long after it is planned.
-F5_PACER_FIRST_FRAME_MARGIN_SECONDS = 0.001
-# The child stops sleeping this long before a deadline and spins to it.
-F5_PACER_SPIN_SECONDS = 0.0002
-F5_PACER_START_TIMEOUT_SECONDS = 5.0
-F5_PACER_STOP_TIMEOUT_SECONDS = 0.5
-# A request the child has not answered this long after its deadline means the
-# child is wedged; the parent kills it and fails the transport. The child itself
-# refuses a relayed write past its deadline, so a late answer is still correct;
-# the grace only has to outlast parent-side stalls (GC pauses and GIL waits of
-# 50-60 ms were observed on Lyra) by a wide margin.
-F5_PACER_REPLY_GRACE_SECONDS = 1.0
-# Upper bound for one complete write in the child (same budget as the API's
-# synchronous CAN writes).
-F5_PACER_WRITE_TIMEOUT_SECONDS = 0.02
-F5_PACER_LATENESS_WINDOW = 2048
-F5_PACER_MODULE = "gimbalctl.can.f5_pacer"
-_CLOSED_REASON = "pacer closed"
-
-READ_ONLY_OPCODES = frozenset({0x00, 0x01, *range(0x30, 0x40)})
-
-FENCE_NONE = 0
-FENCE_ALL = 255
-
-STATUS_SENT = 0
-STATUS_FENCED = 1
-STATUS_ERROR = 2
-STATUS_EXPIRED = 3
-STATUS_NAMES = {
-    STATUS_SENT: "sent",
-    STATUS_FENCED: "fenced",
-    STATUS_ERROR: "error",
-    STATUS_EXPIRED: "expired",
-}
-
-MSG_SCHEDULE = 1
-MSG_WRITE = 2
-MSG_FENCE = 3
-MSG_SHUTDOWN = 4
-MSG_HELLO = 101
-MSG_RECEIPTS = 102
-MSG_REPLY = 103
-
-_LENGTH = struct.Struct("<I")
-_TYPE = struct.Struct("<B")
-_SCHEDULE_HEADER = struct.Struct("<BH")
-_SCHEDULE_ENTRY = struct.Struct("<QBqB")
-_WRITE = struct.Struct("<BQBqB")
-_FENCE = struct.Struct("<BQB")
-_SHUTDOWN = struct.Struct("<BQ")
-_HELLO = struct.Struct("<Biiii")
-_RECEIPTS_HEADER = struct.Struct("<BH")
-_RECEIPT = struct.Struct("<QBBqqi")
-_REPLY = struct.Struct("<BQBqqi")
-_MAX_MESSAGE_BYTES = 1 << 16
-
-
-class F5PacerError(OSError):
-    """The pacer cannot transmit; callers treat it like any CAN write failure."""
-
-
-@dataclass(frozen=True, slots=True)
-class StreamFrame:
-    frame_id: int
-    node_id: int
-    deadline_ns: int
-    payload: bytes
-
-
-@dataclass(frozen=True, slots=True)
-class FrameReceipt:
-    frame_id: int
-    node_id: int
-    status: int
-    write_started_ns: int
-    write_completed_ns: int
-    error: int = 0
-
-    @property
-    def status_name(self) -> str:
-        return STATUS_NAMES.get(self.status, "unknown")
-
-
-@dataclass(frozen=True, slots=True)
-class WriteReply:
-    request_id: int
-    status: int
-    write_started_ns: int
-    write_completed_ns: int
-    error: int = 0
-
-
-def fence_code_for(can_id: int, opcode: int | None) -> int:
-    """Return which node's stream a relayed frame must fence, if any."""
-
-    if opcode is not None and opcode in READ_ONLY_OPCODES:
-        return FENCE_NONE
-    if can_id == 0:
-        return FENCE_ALL
-    if not 1 <= can_id < FENCE_ALL:
-        return FENCE_ALL
-    return can_id
-
-
-def _pack(body: bytes) -> bytes:
-    if len(body) > _MAX_MESSAGE_BYTES:
-        raise ValueError("pacer message is too large")
-    return _LENGTH.pack(len(body)) + body
-
-
-def encode_schedule(frames: Sequence[StreamFrame]) -> bytes:
-    if not 1 <= len(frames) <= 0xFFFF:
-        raise ValueError("a schedule message carries 1 to 65535 frames")
-    parts = [_SCHEDULE_HEADER.pack(MSG_SCHEDULE, len(frames))]
-    for frame in frames:
-        if not 1 <= frame.node_id < FENCE_ALL or len(frame.payload) > 0xFF:
-            raise ValueError("invalid stream frame")
-        parts.append(
-            _SCHEDULE_ENTRY.pack(frame.frame_id, frame.node_id, frame.deadline_ns, len(frame.payload))
-        )
-        parts.append(frame.payload)
-    return _pack(b"".join(parts))
-
-
-def encode_write(request_id: int, payload: bytes, *, fence: int, not_after_ns: int) -> bytes:
-    if len(payload) > 0xFF:
-        raise ValueError("relayed payload is too large")
-    return _pack(_WRITE.pack(MSG_WRITE, request_id, fence, not_after_ns, len(payload)) + payload)
-
-
-def encode_fence(request_id: int, fence: int) -> bytes:
-    return _pack(_FENCE.pack(MSG_FENCE, request_id, fence))
-
-
-def encode_shutdown(request_id: int) -> bytes:
-    return _pack(_SHUTDOWN.pack(MSG_SHUTDOWN, request_id))
-
-
-def encode_hello(*, pid: int, policy: int, priority: int, sched_errno: int, note: str) -> bytes:
-    return _pack(_HELLO.pack(MSG_HELLO, pid, policy, priority, sched_errno) + note.encode("utf-8"))
-
-
-def encode_receipts(receipts: Sequence[FrameReceipt]) -> bytes:
-    parts = [_RECEIPTS_HEADER.pack(MSG_RECEIPTS, len(receipts))]
-    for receipt in receipts:
-        parts.append(
-            _RECEIPT.pack(
-                receipt.frame_id,
-                receipt.node_id,
-                receipt.status,
-                receipt.write_started_ns,
-                receipt.write_completed_ns,
-                receipt.error,
-            )
-        )
-    return _pack(b"".join(parts))
-
-
-def encode_reply(reply: WriteReply) -> bytes:
-    return _pack(
-        _REPLY.pack(
-            MSG_REPLY,
-            reply.request_id,
-            reply.status,
-            reply.write_started_ns,
-            reply.write_completed_ns,
-            reply.error,
-        )
-    )
-
-
-class MessageReader:
-    """Split a byte stream into length-prefixed messages."""
-
-    def __init__(self) -> None:
-        self._buffer = bytearray()
-
-    def feed(self, data: bytes) -> list[bytes]:
-        self._buffer.extend(data)
-        messages: list[bytes] = []
-        while len(self._buffer) >= _LENGTH.size:
-            (length,) = _LENGTH.unpack_from(self._buffer)
-            if length == 0 or length > _MAX_MESSAGE_BYTES:
-                raise ValueError("corrupt pacer message length")
-            end = _LENGTH.size + length
-            if len(self._buffer) < end:
-                break
-            messages.append(bytes(self._buffer[_LENGTH.size:end]))
-            del self._buffer[:end]
-        return messages
-
-
-def decode_schedule(body: bytes) -> list[StreamFrame]:
-    _type, count = _SCHEDULE_HEADER.unpack_from(body)
-    offset = _SCHEDULE_HEADER.size
-    frames: list[StreamFrame] = []
-    for _ in range(count):
-        frame_id, node_id, deadline_ns, length = _SCHEDULE_ENTRY.unpack_from(body, offset)
-        offset += _SCHEDULE_ENTRY.size
-        payload = body[offset:offset + length]
-        if len(payload) != length:
-            raise ValueError("truncated stream frame")
-        offset += length
-        frames.append(StreamFrame(frame_id, node_id, deadline_ns, payload))
-    if offset != len(body):
-        raise ValueError("trailing bytes in schedule message")
-    return frames
-
-
-def decode_receipts(body: bytes) -> list[FrameReceipt]:
-    _type, count = _RECEIPTS_HEADER.unpack_from(body)
-    if len(body) != _RECEIPTS_HEADER.size + count * _RECEIPT.size:
-        raise ValueError("malformed receipts message")
-    return [
-        FrameReceipt(*_RECEIPT.unpack_from(body, _RECEIPTS_HEADER.size + index * _RECEIPT.size))
-        for index in range(count)
-    ]
-
-
-def write_all(fd: int, data: bytes, *, timeout_seconds: float = F5_PACER_WRITE_TIMEOUT_SECONDS) -> None:
-    """Write every byte or raise; never return with a partial SLCAN line.
-
-    No select() precedes the first attempt: on cdc-acm a pending URB makes the
-    tty report "not writable" for about one USB frame even though the write
-    would be accepted, which would cap the frame rate near 1 kHz.
-    """
-
-    deadline = time.monotonic() + timeout_seconds
-    view = memoryview(data)
-    while view:
-        try:
-            written = os.write(fd, view)
-        except BlockingIOError:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise TimeoutError("SLCAN write timed out in the F5 pacer") from None
-            select.select([], [fd], [], remaining)
-            continue
-        if written <= 0:
-            raise OSError("SLCAN write returned no progress")
-        view = view[written:]
-
-
-@dataclass(slots=True)
-class _Queued:
-    deadline_ns: int
-    sequence: int
-    frame: StreamFrame
-
-    def __lt__(self, other: _Queued) -> bool:
-        return (self.deadline_ns, self.sequence) < (other.deadline_ns, other.sequence)
-
-
-class PacerCore:
-    """Deadline queue and write policy of the child, free of process concerns.
-
-    ``write`` performs one complete write; ``clock_ns`` is CLOCK_MONOTONIC.
-    After a write error the core is failed: queued frames are reported with
-    STATUS_ERROR and every later request is refused, because the tty may hold a
-    partial line and only a fresh bus can be trusted again.
-    """
-
-    def __init__(self, write: Callable[[bytes], None], clock_ns: Callable[[], int] = time.monotonic_ns) -> None:
-        self._write = write
-        self._clock_ns = clock_ns
-        self._queue: list[_Queued] = []
-        self._sequence = itertools.count()
-        self.failed_errno: int | None = None
-
-    @property
-    def queued(self) -> int:
-        return len(self._queue)
-
-    def next_deadline_ns(self) -> int | None:
-        return self._queue[0].deadline_ns if self._queue else None
-
-    def _receipt(self, frame: StreamFrame, status: int, started: int = 0, completed: int = 0) -> FrameReceipt:
-        error = (self.failed_errno or errno.EIO) if status == STATUS_ERROR else 0
-        return FrameReceipt(frame.frame_id, frame.node_id, status, started, completed, error)
-
-    def schedule(self, frames: Iterable[StreamFrame]) -> list[FrameReceipt]:
-        if self.failed_errno is not None:
-            return [self._receipt(frame, STATUS_ERROR) for frame in frames]
-        for frame in frames:
-            heapq.heappush(self._queue, _Queued(frame.deadline_ns, next(self._sequence), frame))
-        return []
-
-    def fence(self, fence: int) -> list[FrameReceipt]:
-        if fence == FENCE_NONE or not self._queue:
-            return []
-        kept: list[_Queued] = []
-        dropped: list[_Queued] = []
-        for entry in self._queue:
-            if fence == FENCE_ALL or entry.frame.node_id == fence:
-                dropped.append(entry)
-            else:
-                kept.append(entry)
-        if not dropped:
-            return []
-        heapq.heapify(kept)
-        self._queue = kept
-        dropped.sort()
-        return [self._receipt(entry.frame, STATUS_FENCED) for entry in dropped]
-
-    def _fail(self, exc: BaseException, in_flight: Sequence[StreamFrame] = ()) -> list[FrameReceipt]:
-        """Enter the failed state; report the frames in flight, then the queue."""
-
-        self.failed_errno = getattr(exc, "errno", None) or errno.EIO
-        remaining = [entry.frame for entry in sorted(self._queue)]
-        self._queue = []
-        return [self._receipt(frame, STATUS_ERROR) for frame in (*in_flight, *remaining)]
-
-    def emit_due(self) -> list[FrameReceipt]:
-        """Write every frame whose deadline has passed, in one write."""
-
-        now = self._clock_ns()
-        due: list[StreamFrame] = []
-        while self._queue and self._queue[0].deadline_ns <= now:
-            due.append(heapq.heappop(self._queue).frame)
-        if not due:
-            return []
-        started = self._clock_ns()
-        try:
-            self._write(b"".join(frame.payload for frame in due))
-        except OSError as exc:
-            return self._fail(exc, due)
-        completed = self._clock_ns()
-        return [self._receipt(frame, STATUS_SENT, started, completed) for frame in due]
-
-    def write_now(
-        self,
-        request_id: int,
-        payload: bytes,
-        *,
-        fence: int,
-        not_after_ns: int,
-    ) -> tuple[WriteReply, list[FrameReceipt]]:
-        """Fence, then write one relayed frame unless its deadline passed."""
-
-        if self.failed_errno is not None:
-            return WriteReply(request_id, STATUS_ERROR, 0, 0, self.failed_errno), []
-        fenced = self.fence(fence)
-        if not_after_ns and self._clock_ns() > not_after_ns:
-            return WriteReply(request_id, STATUS_EXPIRED, 0, 0), fenced
-        started = self._clock_ns()
-        try:
-            self._write(payload)
-        except OSError as exc:
-            failed = self._fail(exc)
-            reply = WriteReply(request_id, STATUS_ERROR, started, self._clock_ns(), self.failed_errno or errno.EIO)
-            return reply, [*fenced, *failed]
-        return WriteReply(request_id, STATUS_SENT, started, self._clock_ns()), fenced
-
-
-def _set_realtime(priority: int) -> tuple[int, int, int, str]:
-    """Return (policy, priority, errno, note) after trying SCHED_FIFO."""
-
-    setter = getattr(os, "sched_setscheduler", None)
-    if setter is None:
-        return 0, 0, errno.ENOSYS, "platform has no sched_setscheduler"
-    try:
-        setter(0, os.SCHED_FIFO, os.sched_param(priority))
-    except OSError as exc:
-        return os.sched_getscheduler(0), 0, exc.errno or errno.EPERM, f"SCHED_FIFO refused: {exc}"
-    return os.sched_getscheduler(0), os.sched_getparam(0).sched_priority, 0, "SCHED_FIFO"
-
-
-def run_child(
-    tty_fd: int,
-    control: socket.socket,
-    *,
-    priority: int,
-    set_realtime: Callable[[int], tuple[int, int, int, str]] = _set_realtime,
-) -> int:
-    """Serve one parent until SHUTDOWN or until its socket closes."""
-
-    for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
-        # systemd signals the whole cgroup on stop; the API still needs this
-        # process to stream its stop trajectory and then closes it itself.
-        signal.signal(signum, signal.SIG_IGN)
-    policy, granted, sched_errno, note = set_realtime(priority)
-    gc.disable()
-    core = PacerCore(lambda data: write_all(tty_fd, data))
-    control.setblocking(True)
-    control.sendall(
-        encode_hello(pid=os.getpid(), policy=policy, priority=granted, sched_errno=sched_errno, note=note)
-    )
-    reader = MessageReader()
-    spin_ns = int(F5_PACER_SPIN_SECONDS * 1e9)
-    while True:
-        deadline = core.next_deadline_ns()
-        timeout = None if deadline is None else max(0.0, (deadline - time.monotonic_ns() - spin_ns) / 1e9)
-        readable, _, _ = select.select([control], [], [], timeout)
-        if readable:
-            data = control.recv(_MAX_MESSAGE_BYTES)
-            if not data:
-                return 0
-            for body in reader.feed(data):
-                kind = body[0]
-                if kind == MSG_SCHEDULE:
-                    receipts = core.schedule(decode_schedule(body))
-                    if receipts:
-                        control.sendall(encode_receipts(receipts))
-                elif kind == MSG_WRITE:
-                    _type, request_id, fence, not_after_ns, length = _WRITE.unpack_from(body)
-                    payload = body[_WRITE.size:_WRITE.size + length]
-                    reply, receipts = core.write_now(request_id, payload, fence=fence, not_after_ns=not_after_ns)
-                    if receipts:
-                        control.sendall(encode_receipts(receipts))
-                    control.sendall(encode_reply(reply))
-                elif kind == MSG_FENCE:
-                    _type, request_id, fence = _FENCE.unpack(body)
-                    receipts = core.fence(fence)
-                    if receipts:
-                        control.sendall(encode_receipts(receipts))
-                    control.sendall(encode_reply(WriteReply(request_id, STATUS_SENT, 0, 0)))
-                elif kind == MSG_SHUTDOWN:
-                    _type, request_id = _SHUTDOWN.unpack(body)
-                    receipts = core.fence(FENCE_ALL)
-                    if receipts:
-                        control.sendall(encode_receipts(receipts))
-                    control.sendall(encode_reply(WriteReply(request_id, STATUS_SENT, 0, 0)))
-                    return 0
-                else:
-                    raise ValueError(f"unknown pacer message type {kind}")
-        deadline = core.next_deadline_ns()
-        if deadline is None:
-            continue
-        if deadline - time.monotonic_ns() > spin_ns:
-            continue
-        while time.monotonic_ns() < deadline:
-            pass
-        receipts = core.emit_due()
-        if receipts:
-            control.sendall(encode_receipts(receipts))
+from gimbalctl.can.f5_pacer_constants import (
+    F5_PACER_LATENESS_WINDOW,
+    F5_PACER_MODULE,
+    F5_PACER_PLAN_AHEAD_SECONDS,
+    F5_PACER_REPLY_GRACE_SECONDS,
+    F5_PACER_SCHED_PRIORITY,
+    F5_PACER_START_TIMEOUT_SECONDS,
+    F5_PACER_STOP_TIMEOUT_SECONDS,
+    FENCE_ALL,
+    FENCE_NONE,
+    MSG_HELLO,
+    MSG_RECEIPTS,
+    MSG_REPLY,
+    STATUS_EXPIRED,
+    STATUS_FENCED,
+    STATUS_SENT,
+    _CLOSED_REASON,
+    _HELLO,
+    _MAX_MESSAGE_BYTES,
+    _REPLY,
+)
+from gimbalctl.can.f5_pacer_protocol import (
+    F5PacerError,
+    FrameReceipt,
+    MessageReader,
+    StreamFrame,
+    WriteReply,
+    decode_receipts,
+    encode_fence,
+    encode_schedule,
+    encode_shutdown,
+    encode_write,
+    fence_code_for,
+)
+from gimbalctl.can.f5_pacer_runner import run_child
 
 
 def main(argv: Sequence[str] | None = None) -> int:

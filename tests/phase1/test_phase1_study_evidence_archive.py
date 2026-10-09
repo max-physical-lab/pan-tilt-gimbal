@@ -8,7 +8,7 @@ from typing import Any
 import pytest
 
 from gimbalctl.phase1.archive.store import ClockAnchor, Phase1StudyArchive
-from gimbalctl.encoder.feedback import EncoderAxisSampleWindow
+from gimbalctl.encoder.feedback_models import EncoderAxisSampleWindow
 from gimbalctl.phase1.evidence.session import Phase1StudyEvidenceFinalization
 from gimbalctl.phase1.archive.evidence import (
     archive_phase1_evidence_window,

@@ -7,7 +7,11 @@ from pathlib import Path
 
 import pytest
 
-from gimbalctl.sweep.runtime import SineSweepRuntime, SweepRuntimeError
+from gimbalctl.sweep.runtime import SineSweepRuntime
+from gimbalctl.sweep.runtime_records import SweepRuntimeError
+from gimbalctl.sweep import runtime_limits
+from gimbalctl.sweep import runtime_motion
+from gimbalctl.sweep import runtime_setup
 
 
 def _runtime(
@@ -541,17 +545,22 @@ def test_runtime_allows_one_stale_imu_check_but_fails_on_second_and_resets(tmp_p
     assert runtime._consecutive_stale_imu_checks == 0
 
 
+def _renew_leases_every_10_ms(monkeypatch) -> None:
+    # Both modules that wait between renewals bind the constant at import time.
+    for module in (runtime_motion, runtime_setup):
+        monkeypatch.setattr(module, "PILOT_LEASE_RENEW_INTERVAL_SECONDS", 0.01)
+
+
 def test_pilot_speed_lease_is_renewed_throughout_pulse(tmp_path: Path, monkeypatch) -> None:
-    import gimbalctl.sweep.runtime as sweep_runtime
 
     runtime, sent, _active = _runtime(tmp_path)
     renewals: list[int | None] = []
     runtime.renew_lease = lambda _session, speed: renewals.append(speed)
-    monkeypatch.setattr(sweep_runtime, "PILOT_LEASE_RENEW_INTERVAL_SECONDS", 0.01)
+    _renew_leases_every_10_ms(monkeypatch)
 
     runtime._hold_pilot_speed("session-test", 0.055)
 
-    assert sent == [("session-test", 2, sweep_runtime.F6_ACCELERATION)]
+    assert sent == [("session-test", 2, runtime_limits.F6_ACCELERATION)]
     assert len(renewals) >= 4
     assert set(renewals) == {2}
 
@@ -561,10 +570,8 @@ def test_f5_position_pilot_renews_short_lease_while_waiting_for_encoder(
 ) -> None:
     import time
 
-    import gimbalctl.sweep.runtime as sweep_runtime
-
     runtime, _sent, _active = _runtime(tmp_path)
-    monkeypatch.setattr(sweep_runtime, "PILOT_LEASE_RENEW_INTERVAL_SECONDS", 0.01)
+    _renew_leases_every_10_ms(monkeypatch)
     session_dir = tmp_path / "session"
     session_dir.mkdir()
     (session_dir / "pilot").mkdir()
@@ -604,7 +611,7 @@ def test_f5_position_pilot_renews_short_lease_while_waiting_for_encoder(
         "encoder_final": read_encoder(_session_id),
     }
     monkeypatch.setattr(
-        sweep_runtime,
+        runtime_setup,
         "_archive_capture",
         lambda _source, destination, _capture_end: {
             "path": str(destination),

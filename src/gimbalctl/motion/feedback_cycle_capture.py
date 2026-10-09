@@ -6,7 +6,8 @@ import math
 import time
 from typing import Any
 
-from gimbalctl.can.bus import GimbalCanError, SlcanBus
+from gimbalctl.can.bus import SlcanBus
+from gimbalctl.can.errors import GimbalCanError
 from gimbalctl.motion.feedback_cycle import MotionFeedbackCycle, MotionReadbackCycleStatus
 from gimbalctl.motion.runtime import PlannedMotionRuntime
 
