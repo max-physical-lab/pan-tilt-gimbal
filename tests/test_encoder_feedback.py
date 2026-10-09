@@ -1037,3 +1037,12 @@ def test_failed_disable_cleanup_leaves_the_service_usable_for_a_later_retry() ->
 
     feedback.close()
     assert bus.owner is None
+
+
+def test_auto_return_states_matches_the_metrics_view_without_building_it() -> None:
+    feedback = EncoderFeedback(FakeCanBus(), ring_capacity=2, receive_timeout=0.005)
+    assert feedback.auto_return_states() == {
+        axis: metrics.auto_return_state for axis, metrics in feedback.metrics().axes.items()
+    }
+    assert set(feedback.auto_return_states().values()) == {"unknown"}
+    feedback.close()

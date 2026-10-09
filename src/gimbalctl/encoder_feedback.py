@@ -706,6 +706,19 @@ class EncoderFeedback:
                 )
             return tuple(windows)
 
+    def auto_return_states(self) -> dict[int, str]:
+        """Per-axis auto-return state without building the full metrics.
+
+        Every bus session entry (once per 500 Hz control pass) asks this; the
+        full ``metrics()`` snapshot cost ~16 % of all interpreter time.
+        """
+
+        now = self._monotonic()
+        with self._condition:
+            for state in self._axis_state.values():
+                self._expire_poll_locked(state, now)
+            return {axis: state.auto_return_state for axis, state in self._axis_state.items()}
+
     def metrics(self) -> FeedbackMetrics:
         now = self._monotonic()
         with self._condition:

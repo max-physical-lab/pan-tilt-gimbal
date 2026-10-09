@@ -151,11 +151,11 @@ class CanOwnerRuntime:
         if not self.running:
             raise GimbalCanError("CAN owner runtime is not running")
         with self._auto_return_reconciliation_lock:
-            axes = self.encoder_feedback.metrics().axes
+            states = self.encoder_feedback.auto_return_states()
             nodes_to_reconcile = [
                 node_id
                 for node_id, axis in self.encoder_feedback.node_to_axis.items()
-                if force or axes[axis].auto_return_state in {"unknown", "uncertain"}
+                if force or states[axis] in {"unknown", "uncertain"}
             ]
             if not nodes_to_reconcile:
                 # Normal bus sessions often reconcile repeatedly. Do not
