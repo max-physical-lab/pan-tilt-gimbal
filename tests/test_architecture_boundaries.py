@@ -11,7 +11,7 @@ ROOT = Path(__file__).parents[1]
 CONSTRUCTORS = {
     "gimbalctl.can.owner_runtime.CanOwnerRuntime",
     "gimbalctl.can.bus.SlcanBus",
-    "can_bus_session.CanBusSessionService",
+    "control_runtime.can_bus_session.CanBusSessionService",
     "gimbalctl.can.f5_pacer.F5Pacer",
 }
 CONSTRUCTOR_MODULES = {target.rpartition(".")[0] for target in CONSTRUCTORS}
@@ -237,10 +237,10 @@ def test_gimbalctl_does_not_import_composition_ui_or_deployment_layers() -> None
 def test_can_constructors_use_only_reviewed_module_level_imports_and_sites() -> None:
     sites, imports = _construction_sites()
     assert not imports, f"CAN constructor imports must be module-level: {'; '.join(imports)}"
-    api_owner = ("tools/can_bus_session.py", ("CanBusSessionService", "session"))
+    api_owner = ("tools/control_runtime/can_bus_session.py", ("CanBusSessionService", "session"))
     api_session = ("tools/gimbal_control_api.py", ("ApiState", "__init__"))
     api_bus = ("tools/gimbal_control_api.py", ("ApiState", "open_bus"))
-    probe = ("tools/gimbal_can_probe.py", ("main",))
+    probe = ("tools/diagnostics/can_probe.py", ("main",))
     _assert_construction_sites(
         "CanOwnerRuntime", sites["gimbalctl.can.owner_runtime.CanOwnerRuntime"], {api_owner}, {api_owner: 1}
     )
@@ -249,7 +249,7 @@ def test_can_constructors_use_only_reviewed_module_level_imports_and_sites() -> 
     )
     _assert_construction_sites(
         "CanBusSessionService",
-        sites["can_bus_session.CanBusSessionService"],
+        sites["control_runtime.can_bus_session.CanBusSessionService"],
         {api_session},
         {api_session: 1},
     )
@@ -273,7 +273,7 @@ def test_function_local_can_constructor_import_is_rejected() -> None:
 
 def test_capture_reservation_state_has_one_production_owner() -> None:
     api_path = ROOT / "tools/gimbal_control_api.py"
-    coordinator_path = ROOT / "tools/encoder_capture_coordinator.py"
+    coordinator_path = ROOT / "tools/control_runtime/encoder_capture_coordinator.py"
     legacy_reads = []
     for path in ROOT.joinpath("tools").rglob("*.py"):
         if path in {api_path, coordinator_path}:
@@ -305,12 +305,12 @@ def test_capture_reservation_state_has_one_production_owner() -> None:
                 if isinstance(target, ast.Attribute) and target.attr in state_fields:
                     state_writers.append((path.relative_to(ROOT).as_posix(), target.attr))
     assert state_writers and {path for path, _field in state_writers} == {
-        "tools/encoder_capture_coordinator.py"
+        "tools/control_runtime/encoder_capture_coordinator.py"
     }, f"Capture reservation/finalizer state must be owned by the coordinator: {state_writers}"
 
 
 def test_position_admission_is_owned_by_narrow_service_and_api_keeps_composition() -> None:
-    service_path = ROOT / "tools/position_control_service.py"
+    service_path = ROOT / "tools/control_runtime/position_control_service.py"
     service_tree = ast.parse(service_path.read_text(encoding="utf-8"))
     assert not any(
         isinstance(node, ast.Name) and node.id == "ApiState"
@@ -351,7 +351,7 @@ def test_position_admission_is_owned_by_narrow_service_and_api_keeps_composition
 
 
 def test_speed_lease_authoritative_fields_are_owned_by_registry() -> None:
-    owner = ROOT / "tools/speed_lease_registry.py"
+    owner = ROOT / "tools/control_runtime/speed_lease_registry.py"
     forbidden_fields = {
         "_speed_generation",
         "_speed_lease_until",
@@ -479,38 +479,38 @@ def test_collaborators_only_reach_private_api_state_members_that_exist() -> None
 # and split a file when a new owner, reason to change or test boundary appears.
 REVIEW_LINE_THRESHOLD = 500
 REVIEWED_LARGE_MODULES = {
-    "tools/gimbal_control_api.py": 5840,
-    "tools/gimbal_release.py": 5120,
+    "tools/gimbal_control_api.py": 5860,
+    "tools/release/gimbal_release.py": 5140,
     "src/gimbalctl/sweep/runtime.py": 1850,
-    "tools/gimbal_fan_api_deploy.py": 1800,
+    "tools/release/deploy_fan_api.py": 1800,
     "src/gimbalctl/motion/runtime.py": 1790,
-    "src/gimbalctl/hardware/fan.py":     1688,
-    "tools/gimbal_camera_stream_deploy.py": 1600,
-    "tools/gimbal_control_runtime_deploy.py": 1640,
+    "src/gimbalctl/hardware/fan.py": 1688,
+    "tools/release/deploy_camera_stream.py": 1600,
+    "tools/release/deploy_control_runtime.py": 1690,
     "tools/gimbal_tft_display.py": 1550,
-    "tools/gimbal_tft_status_deploy.py": 1500,
-    "tools/gimbal_tailnet_panel_deploy.py":     1406,
+    "tools/release/deploy_tft_status.py": 1500,
+    "tools/release/deploy_tailnet_panel.py": 1410,
     "src/gimbalctl/can/bus.py": 1320,
-    "tools/gimbal_imu_motion_test.py": 1300,
+    "tools/diagnostics/imu_motion_test.py": 1300,
     "tools/gimbal_imu_observer.py": 1300,
-    "tools/gimbal_imu_observer_deploy.py": 1300,
+    "tools/release/deploy_imu_observer.py": 1300,
     "tools/gimbal_panel.py": 1000,
     "src/gimbalctl/encoder/feedback.py": 871,
     "src/gimbalctl/can/f5_pacer.py": 850,
     "src/gimbalctl/encoder/auto_return_capture.py": 800,
-    "tools/gimbal_runtime_status.py":      807,
+    "tools/release/runtime_status.py": 830,
     "src/gimbalctl/motion/operator_path.py": 540,
     "src/gimbalctl/phase1/archive/store.py": 650,
     "src/gimbalctl/encoder/stationary_capture.py": 650,
     "src/gimbalctl/can/rx_dispatcher.py": 600,
     "src/gimbalctl/motion/send_trace.py": 600,
     "src/gimbalctl/phase1/evidence/window.py": 600,
-    "tools/gimbal_encoder_log_report.py": 600,
+    "tools/reports/encoder_log_report.py": 600,
     "src/gimbalctl/can/owner_runtime.py": 550,
     "src/gimbalctl/phase1/session_recorder.py": 550,
     "src/gimbalctl/motion/pointing_geometry.py": 550,
     "src/gimbalctl/motion/position_controller.py": 550,
-    "tools/gimbal_sweep_report.py": 550,
+    "tools/reports/sweep_report.py": 550,
 }
 
 

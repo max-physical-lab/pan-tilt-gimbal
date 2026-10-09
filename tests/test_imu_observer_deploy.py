@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 import pytest
 
-from tools import gimbal_imu_observer_deploy as deploy
+from tools.release import deploy_imu_observer as deploy
 
 
 def _hashes() -> dict[str, str]:

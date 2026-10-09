@@ -18,7 +18,7 @@ from gimbalctl.encoder.velocity import EncoderVelocityEstimator, EncoderVelocity
 from gimbalctl.can.bus import CanFrame, CanReceiveOwnershipError, CanTimeout
 from gimbalctl.motion.runtime import PlannedMotionRuntime
 from gimbal_control_api import ApiState
-from can_bus_session import CanBusSessionPorts, CanBusSessionService
+from control_runtime.can_bus_session import CanBusSessionPorts, CanBusSessionService
 
 
 def _encoder_reply(node_id: int, raw_counts: int) -> CanFrame:

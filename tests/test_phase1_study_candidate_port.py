@@ -23,7 +23,7 @@ from gimbalctl.phase1.coordinator_contracts import (
 from gimbalctl.phase1.application import Phase1StudyApplication
 from gimbalctl.phase1.path import PanTiltWaypoint, Phase1StudyPath
 from gimbalctl.phase1.session_ports import MotionCandidateOperationPort
-from phase1_study_candidate_port import Phase1StudyCandidatePort
+from phase1_api.study_candidate_port import Phase1StudyCandidatePort
 from phase1_study_application_helpers import EmptyFeedback, FakeRatePort, passing_rate_trial
 from phase1_study_contract_helpers import captured_reference, study_path
 
@@ -65,7 +65,7 @@ def test_candidate_adapter_uses_runtime_path_metrics_and_existing_study_binding(
         created.append(args)
         return trial_operation
 
-    monkeypatch.setattr("phase1_study_candidate_port.Phase1RateTrialOperation", create_operation)
+    monkeypatch.setattr("phase1_api.study_candidate_port.Phase1RateTrialOperation", create_operation)
     port = Phase1StudyCandidatePort(control, "study-session", binding, path)
 
     operation = port.start_candidate(_request(path))
@@ -95,7 +95,7 @@ def test_candidate_adapter_rejects_owner_loss_before_planning_or_operation(monke
     control = _Control(current_owner=False)
     port = Phase1StudyCandidatePort(control, "study-session", CanOwnerBinding("stale-owner", {}), study_path())
     monkeypatch.setattr(
-        "phase1_study_candidate_port.Phase1RateTrialOperation",
+        "phase1_api.study_candidate_port.Phase1RateTrialOperation",
         lambda *_args: pytest.fail("must not construct a trial after owner loss"),
     )
 
@@ -141,7 +141,7 @@ def test_candidate_adapter_rejects_a_different_path_before_owner_access() -> Non
 )
 def test_candidate_operation_maps_cancel_and_failure(trial_result, expected_type, monkeypatch) -> None:
     fake = SimpleNamespace(wait=lambda: trial_result, cancel=lambda: None)
-    monkeypatch.setattr("phase1_study_candidate_port.Phase1RateTrialOperation", lambda *_: fake)
+    monkeypatch.setattr("phase1_api.study_candidate_port.Phase1RateTrialOperation", lambda *_: fake)
     port = Phase1StudyCandidatePort(_Control(), "study-session", CanOwnerBinding("owner-1", {}), study_path())
 
     result = port.start_candidate(_request()).wait()
@@ -157,7 +157,7 @@ def test_candidate_operation_maps_cancel_and_failure(trial_result, expected_type
 def test_candidate_operation_cancel_delegates_to_the_same_rate_trial(monkeypatch) -> None:
     calls: list[str] = []
     fake = SimpleNamespace(wait=lambda: RateTrialCancelled("cancelled"), cancel=lambda: calls.append("cancel"))
-    monkeypatch.setattr("phase1_study_candidate_port.Phase1RateTrialOperation", lambda *_: fake)
+    monkeypatch.setattr("phase1_api.study_candidate_port.Phase1RateTrialOperation", lambda *_: fake)
     port = Phase1StudyCandidatePort(_Control(), "study-session", CanOwnerBinding("owner-1", {}), study_path())
 
     port.start_candidate(_request()).cancel()
@@ -175,7 +175,7 @@ def test_candidate_operation_does_not_promote_incomplete_trial_to_completed(monk
     from gimbalctl.phase1.coordinator_contracts import RateTrialCompleted
 
     fake = SimpleNamespace(wait=lambda: RateTrialCompleted((), **incomplete.__dict__), cancel=lambda: None)
-    monkeypatch.setattr("phase1_study_candidate_port.Phase1RateTrialOperation", lambda *_: fake)
+    monkeypatch.setattr("phase1_api.study_candidate_port.Phase1RateTrialOperation", lambda *_: fake)
     port = Phase1StudyCandidatePort(_Control(), "study-session", CanOwnerBinding("owner-1", {}), study_path())
 
     result = port.start_candidate(_request()).wait()
@@ -242,7 +242,7 @@ def test_application_archives_candidate_raw_evidence_and_cleans_once(
 
         return Operation()
 
-    monkeypatch.setattr("phase1_study_candidate_port.Phase1RateTrialOperation", create_operation)
+    monkeypatch.setattr("phase1_api.study_candidate_port.Phase1RateTrialOperation", create_operation)
     candidate_port: MotionCandidateOperationPort = Phase1StudyCandidatePort(control, "study-session", binding, path)
     cleanup_calls: list[str] = []
     feedback = EmptyFeedback()
@@ -334,7 +334,7 @@ def test_application_cancel_interrupts_candidate_once_and_archives_partial_trace
 
         return Operation()
 
-    monkeypatch.setattr("phase1_study_candidate_port.Phase1RateTrialOperation", create_operation)
+    monkeypatch.setattr("phase1_api.study_candidate_port.Phase1RateTrialOperation", create_operation)
     app = Phase1StudyApplication(
         plan=Phase1StudyPlan(5.0, 3.141592653589793, (0.5, 0.5), path, stage=StudyStage.RATE_AND_T_REF_SEARCH),
         rate_port=FakeRatePort(),
@@ -369,7 +369,7 @@ def test_candidate_start_owner_loss_archives_terminal_unavailable_evidence(tmp_p
     cleanup_calls: list[str] = []
     feedback = EmptyFeedback()
     monkeypatch.setattr(
-        "phase1_study_candidate_port.Phase1RateTrialOperation",
+        "phase1_api.study_candidate_port.Phase1RateTrialOperation",
         lambda *_args: pytest.fail("must not construct a trial after owner loss"),
     )
     app = Phase1StudyApplication(
@@ -419,7 +419,7 @@ def test_candidate_archive_failure_stops_search_and_seals_partial(tmp_path, monk
     def fail_candidate_archive(*_args, **_kwargs):
         raise RuntimeError("injected candidate archive backpressure failure")
 
-    monkeypatch.setattr("phase1_study_candidate_port.Phase1RateTrialOperation", create_operation)
+    monkeypatch.setattr("phase1_api.study_candidate_port.Phase1RateTrialOperation", create_operation)
     monkeypatch.setattr(
         "gimbalctl.phase1.session_recorder.Phase1StudySessionRecorder.candidate_port_finished",
         fail_candidate_archive,

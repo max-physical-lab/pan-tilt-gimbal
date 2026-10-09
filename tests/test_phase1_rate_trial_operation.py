@@ -15,9 +15,9 @@ from gimbalctl.phase1.path import (
     Phase1StudyPath,
     TorqueReleaseCanaryAcknowledgement,
 )
-from phase1_rate_trial_operation import Phase1RateTrialOperation, _post_motion_endpoint_cycles
-from phase1_candidate_api_adapter import Phase1CandidateApiAdapter
-from phase1_study_api_adapter import Phase1StudyApiAdapter
+from phase1_api.rate_trial_operation import Phase1RateTrialOperation, _post_motion_endpoint_cycles
+from phase1_api.candidate_api_adapter import Phase1CandidateApiAdapter
+from phase1_api.study_api_adapter import Phase1StudyApiAdapter
 from gimbalctl.phase1.archive.store import ClockAnchor, Phase1StudyArchive
 from gimbalctl.phase1.archive.reader import read_phase1_archive
 from gimbalctl.phase1.coordinator_contracts import RateTrialCompleted
@@ -279,7 +279,7 @@ def test_operation_happy_path_reduces_full_feedback_and_returns_raw_archive_rows
     from gimbalctl.phase1.evidence.window import (
         build_phase1_evidence_window,
     )
-    import phase1_rate_trial_operation as operation_module
+    import phase1_api.rate_trial_operation as operation_module
 
     class Capture:
         def __init__(self, control, owner, axis):
@@ -495,7 +495,7 @@ def test_unconfirmed_torque_release_is_failed_and_archive_keeps_partial_ack_evid
 
 
 def test_operation_times_out_with_controlled_stop_and_cleanup(monkeypatch) -> None:
-    import phase1_rate_trial_operation as operation_module
+    import phase1_api.rate_trial_operation as operation_module
 
     now = [100.0]
     monkeypatch.setattr(operation_module.time, "monotonic", lambda: now[0])
@@ -513,7 +513,7 @@ def test_operation_times_out_with_controlled_stop_and_cleanup(monkeypatch) -> No
 
 
 def test_short_route_motion_deadline_uses_route_scale_and_is_bounded() -> None:
-    from phase1_rate_trial_operation import (
+    from phase1_api.rate_trial_operation import (
         _estimated_route_duration_seconds,
         _motion_deadline_seconds,
     )
@@ -532,7 +532,7 @@ def test_short_route_motion_deadline_uses_route_scale_and_is_bounded() -> None:
 
 
 def test_motion_trace_capture_refuses_unbounded_accumulation() -> None:
-    from motion_trace_capture import MotionTraceCapture
+    from control_runtime.motion_trace_capture import MotionTraceCapture
 
     class Control:
         def encoder_samples_since_sequences(self, _owner, _sequences):

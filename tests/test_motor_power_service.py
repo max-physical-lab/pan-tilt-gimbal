@@ -6,8 +6,8 @@ from dataclasses import dataclass
 from typing import Any
 
 from gimbalctl.hardware.gpio import GpioError, GpioState
-from motor_power_service import MotorPowerService, MotorPowerServicePorts
-from tools.speed_lease_registry import SpeedLeaseRegistry
+from control_runtime.motor_power_service import MotorPowerService, MotorPowerServicePorts
+from tools.control_runtime.speed_lease_registry import SpeedLeaseRegistry
 
 
 @dataclass

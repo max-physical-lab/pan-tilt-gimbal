@@ -28,8 +28,8 @@ from gimbalctl.phase1.evidence.window import (
     TraceProvenance,
 )
 from gimbalctl.phase1.motion_acceptance import MotionAxis
-from tools import phase1_candidate_evidence
-from tools.phase1_candidate_evidence import CandidateRingCursors, Phase1CandidateEvidence
+from tools.phase1_api import candidate_evidence as phase1_candidate_evidence
+from tools.phase1_api.candidate_evidence import CandidateRingCursors, Phase1CandidateEvidence
 
 
 class MemoryWriter:

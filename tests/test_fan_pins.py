@@ -62,7 +62,9 @@ def test_explicit_pin_file_that_is_missing_fails_closed(tmp_path: Path) -> None:
 
 
 def test_every_fan_artifact_list_agrees() -> None:
-    from tools import gimbal_fan_api_deploy, gimbal_release, gimbal_runtime_status
+    from tools.release import deploy_fan_api as gimbal_fan_api_deploy
+    from tools.release import gimbal_release
+    from tools.release import runtime_status as gimbal_runtime_status
 
     status_components = next(
         value for name, value in vars(gimbal_runtime_status).items()
@@ -77,7 +79,7 @@ def test_every_fan_artifact_list_agrees() -> None:
 def test_service_and_deployer_share_one_pwm_period(tmp_path: Path) -> None:
     from gimbalctl.hardware import fan
     from gimbalctl.hardware import fan_pins
-    from tools import gimbal_fan_api_deploy as deploy
+    from tools.release import deploy_fan_api as deploy
 
     assert fan.PWM_PERIOD_NS == fan_pins.NIDEC_PWM_PERIOD_NS == 100_000_000
     deploy._set_pins(ROOT)

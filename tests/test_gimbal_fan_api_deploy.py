@@ -6,7 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from tools import gimbal_fan_api_deploy as deploy
+from tools.release import deploy_fan_api as deploy
 
 ROOT = Path(__file__).parents[1]
 

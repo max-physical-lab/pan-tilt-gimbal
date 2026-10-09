@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 
 from gimbalctl.motion.studies.archive import build_report
-from motion_duration_study_report import main, render_markdown
+from reports.motion_duration_study_report import main, render_markdown
 
 
 def _write_json(path: Path, value: object) -> None:

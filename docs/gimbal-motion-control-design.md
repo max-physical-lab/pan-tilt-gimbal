@@ -148,7 +148,7 @@ IMU 本身不會讓雲台變順。目前 LSM6DS3 固定在 Pan 平台，會跟�
 - `POST /api/motion/position/path` 的 operator start request 為 `{action:"start", waypoints:[{pan_degrees, tilt_degrees}], t_ref_seconds, update_rate_hz}`；服務以兩軸 settled software reference pose 和 unwrapped 目標座標計算單位球座標路徑長 `L`，按 `T_ref × L / π` 將時間尺度交給既有協調 planner。response/status 的 `time_scaling` 診斷包含 `L`、requested duration、planner configured-limit minimum 及兩者比較；requested duration 不是安全時間，也不是實機到位時間。一般 operator request 不接受 `requested_duration_seconds`，該欄位仍限既有研究 owner 內部使用。
 - 完全相同的 motor coordinates 回傳 `already_at_target`，不建立零時長 planner；若單位球路徑長為零但 motor coordinates 變動（例如球極純 Pan 旋轉），回傳明確 blocked 原因，不套用替代尺度。`GET /api/motion/position/path/status` 回傳 `capabilities.t_ref_path_scaling`，並附規劃與進度；`POST` 的 `action:"cancel"` 保留既有 payload。`POST /api/motion/position/update-rate` 設閒置更新率；`GET /api/motion/position/speed-trace?axis=1|2` 讀回 `0x32` 速度樣本。F6 單軸操作保持原樣。
 - 更新率與速度上限分開控制。變更 100／200／500 Hz 不會改變 Pan／Tilt 的速度 cap；提高速度 cap 也不會自動提高命令更新率。
-- `tools/gimbal_position_experiment_report.py` 會先驗證 `SHA256SUMS-FINAL`，再從位置 trace、segment 與 IMU JSONL 重算摘要。它唯讀來源目錄；校驗失敗時不輸出報告。
+- `tools/reports/position_experiment_report.py` 會先驗證 `SHA256SUMS-FINAL`，再從位置 trace、segment 與 IMU JSONL 重算摘要。它唯讀來源目錄；校驗失敗時不輸出報告。
 
 ## Phase 1 姿態研究
 

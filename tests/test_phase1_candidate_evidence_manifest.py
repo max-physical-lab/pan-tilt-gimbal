@@ -4,8 +4,8 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from gimbalctl.phase1.candidate.session import Phase1CandidateRequest
-from tools import phase1_candidate_evidence
-from tools.phase1_candidate_evidence import CandidateRingCursors, Phase1CandidateEvidence
+from tools.phase1_api import candidate_evidence as phase1_candidate_evidence
+from tools.phase1_api.candidate_evidence import CandidateRingCursors, Phase1CandidateEvidence
 
 
 class _Session:

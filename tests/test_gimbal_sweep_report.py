@@ -10,7 +10,7 @@ from xml.etree import ElementTree
 
 import pytest
 
-from gimbal_sweep_report import ReportError, verify_session, write_report
+from reports.sweep_report import ReportError, verify_session, write_report
 from gimbalctl.sweep.analysis import make_sweep_plan
 
 

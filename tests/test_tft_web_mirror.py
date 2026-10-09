@@ -25,8 +25,8 @@ import pytest
 ROOT = Path(__file__).parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 from gimbal_panel import Handler  # noqa: E402
-from tools import gimbal_tft_status_deploy as deploy  # noqa: E402
-from tools import gimbal_release as release  # noqa: E402
+from tools.release import deploy_tft_status as deploy  # noqa: E402
+from tools.release import gimbal_release as release  # noqa: E402
 
 
 _SPEC = importlib.util.spec_from_file_location("gimbal_tft_display_mirror_test", ROOT / "tools" / "gimbal_tft_display.py")

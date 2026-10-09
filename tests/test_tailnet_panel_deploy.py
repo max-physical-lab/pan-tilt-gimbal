@@ -14,8 +14,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from tools import gimbal_tailnet_panel_deploy as deploy
-from tools import gimbal_release as release
+from tools.release import deploy_tailnet_panel as deploy
+from tools.release import gimbal_release as release
 
 
 def test_panel_deployer_and_release_share_the_exact_artifact_closure() -> None:
@@ -82,8 +82,8 @@ def _rollback_fixture(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[s
     previous_release = release_root / "releases" / ("d" * 64)
     current_release.mkdir(parents=True)
     previous_release.mkdir()
-    current_script = current_release / "tools" / "gimbal_tailnet_panel_deploy.py"
-    current_script.parent.mkdir()
+    current_script = current_release / "tools" / "release" / "deploy_tailnet_panel.py"
+    current_script.parent.mkdir(parents=True)
     current_script.write_bytes(b"pinned rollback adapter")
     previous_unit = b"[Service]\nExecStart=/previous\n"
     current_unit = b"[Service]\nExecStart=/current\n"
@@ -108,7 +108,7 @@ def _rollback_fixture(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[s
         "release_id": release_id,
         "status": "success",
         "artifact_hashes": {
-            "tools/gimbal_tailnet_panel_deploy.py": hashlib.sha256(current_script.read_bytes()).hexdigest()
+            "tools/release/deploy_tailnet_panel.py": hashlib.sha256(current_script.read_bytes()).hexdigest()
         },
         "installed_unit_sha256": hashlib.sha256(current_unit).hexdigest(),
         "backup_directory": str(backup_dir),

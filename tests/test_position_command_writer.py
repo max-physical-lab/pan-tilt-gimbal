@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import pytest
 
 from gimbalctl.can.tx_scheduler import PositionWriteReceipt
-from position_command_writer import PositionCommandWriter
+from control_runtime.position_command_writer import PositionCommandWriter
 
 
 def _setpoint(node_id: int, generation: int = 1) -> SimpleNamespace:

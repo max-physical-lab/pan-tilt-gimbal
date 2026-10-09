@@ -10,7 +10,7 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
 
-from gimbal_position_experiment_report import build_report, render_markdown
+from reports.position_experiment_report import build_report, render_markdown
 
 
 def _write_json(path: Path, value: object) -> None:

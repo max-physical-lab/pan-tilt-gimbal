@@ -21,11 +21,11 @@ from gimbalctl.phase1.path import (
 from gimbalctl.phase1.session_recorder import Phase1StudySessionRecorder
 from gimbalctl.motion.operator_path import planner_path_metrics
 from gimbalctl.motion.pointing_geometry import PanTiltPointing, pan_tilt_coordinate_path_length_radians
-from tools import phase1_study_service
+from tools.phase1_api import study_service as phase1_study_service
 sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
 from gimbal_control_api import ApiState
-from motor_power_service import MotorPowerService, MotorPowerServicePorts
-from speed_lease_registry import SpeedLeaseRegistry
+from control_runtime.motor_power_service import MotorPowerService, MotorPowerServicePorts
+from control_runtime.speed_lease_registry import SpeedLeaseRegistry
 
 
 def _path() -> Phase1StudyPath:

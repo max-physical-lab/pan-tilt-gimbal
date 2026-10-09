@@ -9,11 +9,11 @@ import subprocess
 
 import pytest
 
-from tools import gimbal_release as release
-from tools import gimbal_release_status as release_status
-from tools import gimbal_release_status_identity as status_identity
-from tools import gimbal_imu_observer_deploy as observer_deploy
-from tools import gimbal_runtime_status as runtime_status
+from tools.release import gimbal_release as release
+from tools.release import status as release_status
+from tools.release import status_identity
+from tools.release import deploy_imu_observer as observer_deploy
+from tools.release import runtime_status
 
 
 def test_tailnet_panel_status_inventory_matches_release_artifacts() -> None:
@@ -38,7 +38,7 @@ def test_control_runtime_status_inventory_matches_release_artifacts() -> None:
     assert "src/gimbalctl/can/f5_pacer_stream.py" in artifacts
     assert "src/gimbalctl/service/status_response_cache.py" in artifacts
     assert "tools/gimbal_camera_host.py" in artifacts
-    assert "tools/encoder_poll_capture_routes.py" in artifacts
+    assert "tools/control_runtime/encoder_poll_capture_routes.py" in artifacts
     assert artifacts == release.CONTROL_RUNTIME_ARTIFACTS
 
 

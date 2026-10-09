@@ -5,8 +5,8 @@ from typing import Any
 
 import pytest
 
-from tools import position_control_service as module
-from tools.speed_lease_registry import SpeedLeaseRegistry
+from tools.control_runtime import position_control_service as module
+from tools.control_runtime.speed_lease_registry import SpeedLeaseRegistry
 
 
 class RecordingLock:

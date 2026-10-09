@@ -9,7 +9,7 @@ import time
 
 import pytest
 
-_MODULE_PATH = Path(__file__).parents[1] / "tools" / "gimbal_imu_motion_test.py"
+_MODULE_PATH = Path(__file__).parents[1] / "tools" / "diagnostics" / "imu_motion_test.py"
 _SPEC = importlib.util.spec_from_file_location("gimbal_imu_motion_test", _MODULE_PATH)
 assert _SPEC is not None and _SPEC.loader is not None
 _MODULE = importlib.util.module_from_spec(_SPEC)

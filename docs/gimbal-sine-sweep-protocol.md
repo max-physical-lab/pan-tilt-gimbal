@@ -64,10 +64,10 @@
 
 ## 分析與圖表
 
-`tools/gimbal_sweep_report.py` 先驗證封存目錄內部的 SHA-256 與 byte 數，再輸出一張 SVG（依 `A` 分區、每區包含四種指標熱圖）及逐 run CSV。單靠同一封存目錄內的雜湊，只能證明內容彼此一致，不能證明整份封存未被一併改寫；若要驗證封存來源，執行時提供事先存於封存目錄外的 `manifest.sha256` 檔案雜湊。每格標示有效重複數與非有效次數；只有 `outcome=valid` 的 run 會進入平均，未執行、無摘要、失敗及無效資料皆保留並標出，不以補值掩蓋。原始 JSONL 不改寫。執行方式：
+`tools/reports/sweep_report.py` 先驗證封存目錄內部的 SHA-256 與 byte 數，再輸出一張 SVG（依 `A` 分區、每區包含四種指標熱圖）及逐 run CSV。單靠同一封存目錄內的雜湊，只能證明內容彼此一致，不能證明整份封存未被一併改寫；若要驗證封存來源，執行時提供事先存於封存目錄外的 `manifest.sha256` 檔案雜湊。每格標示有效重複數與非有效次數；只有 `outcome=valid` 的 run 會進入平均，未執行、無摘要、失敗及無效資料皆保留並標出，不以補值掩蓋。原始 JSONL 不改寫。執行方式：
 
 ```sh
-uv run python tools/gimbal_sweep_report.py /path/to/session-<id>
+uv run python tools/reports/sweep_report.py /path/to/session-<id>
 ```
 
 有外部保存的摘要雜湊時，可加上 `--trusted-manifest-sha256 <64位十六進位雜湊>`；報表會標示 `externally_anchored`。未提供時標示 `self_consistent_only`，不能當成防止整包竄改的證明。

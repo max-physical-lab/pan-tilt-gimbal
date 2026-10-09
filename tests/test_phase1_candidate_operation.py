@@ -11,10 +11,10 @@ from gimbalctl.phase1.candidate.session import CandidateState, Phase1CandidateSe
 from gimbalctl.motion.runtime import PlannedMotionRuntime
 from gimbalctl.motion.operator_path import start_operator_t_ref_path
 from gimbalctl.phase1.candidate.control import CandidateOwnerBinding
-from tools import phase1_candidate_operation
-from tools.phase1_candidate_api_adapter import Phase1CandidateApiAdapter
-from tools.phase1_candidate_operation import Phase1CandidateOperation
-from tools.speed_lease_registry import SpeedLeaseRegistry
+from tools.phase1_api import candidate_operation as phase1_candidate_operation
+from tools.phase1_api.candidate_api_adapter import Phase1CandidateApiAdapter
+from tools.phase1_api.candidate_operation import Phase1CandidateOperation
+from tools.control_runtime.speed_lease_registry import SpeedLeaseRegistry
 
 
 def _noop_speed_trace() -> SimpleNamespace:

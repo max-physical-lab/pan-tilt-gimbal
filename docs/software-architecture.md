@@ -37,7 +37,7 @@ in `CanBusSessionService.drop()`. The child never constructs an `SlcanBus` and
 imports only the standard library.
 
 `ApiState.open_bus()` is the only production SLCAN construction site. The
-standalone `tools/gimbal_can_probe.py` is the explicit diagnostic exception:
+standalone `tools/diagnostics/can_probe.py` is the explicit diagnostic exception:
 it opens a transport only when run as a separate diagnostic process, after the
 active CAN owner has been stopped. It must never run concurrently with the
 API/control service. The guard resolves module-scope imports for direct

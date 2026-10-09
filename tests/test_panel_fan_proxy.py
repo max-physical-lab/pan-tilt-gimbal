@@ -248,7 +248,7 @@ def test_tailnet_runtime_identity_covers_the_exact_deployed_source_set() -> None
     assert identity["component"] == "tailnet-panel"
     expected_paths = {
         Path(__file__).parents[1] / "tools" / "gimbal_panel.py",
-        Path(__file__).parents[1] / "tools" / "gimbal_tailnet_panel_deploy.py",
+        Path(__file__).parents[1] / "tools" / "release" / "deploy_tailnet_panel.py",
         Path(__file__).parents[1] / "src" / "gimbalctl" / "service" / "release_identity.py",
         Path(__file__).parents[1] / "src" / "gimbalctl" / "__init__.py",
         Path(__file__).parents[1] / "web" / "gimbal_panel.html",
@@ -286,7 +286,7 @@ def test_tailnet_service_starts_from_current_symlink_and_reports_verified_releas
         *V2_PATHS,
         "src/gimbalctl/service/release_identity.py",
         "src/gimbalctl/__init__.py",
-        "tools/gimbal_tailnet_panel_deploy.py",
+        "tools/release/deploy_tailnet_panel.py",
     )
     artifact_hashes = {}
     for relative in source_paths:

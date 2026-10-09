@@ -15,12 +15,12 @@ from unittest.mock import Mock, patch
 
 import pytest
 
-from tools import gimbal_imu_observer_deploy as imu_observer_deploy
-from tools import gimbal_camera_stream_deploy as camera_stream_deploy
-from tools import gimbal_control_runtime_deploy as control_runtime_deploy
-from tools import gimbal_fan_api_deploy as fan_control_deploy
-from tools import gimbal_release as release
-from tools import gimbal_tft_status_deploy
+from tools.release import deploy_imu_observer as imu_observer_deploy
+from tools.release import deploy_camera_stream as camera_stream_deploy
+from tools.release import deploy_control_runtime as control_runtime_deploy
+from tools.release import deploy_fan_api as fan_control_deploy
+from tools.release import gimbal_release as release
+from tools.release import deploy_tft_status as gimbal_tft_status_deploy
 
 
 COMMIT = release.APPROVED_MIGRATION_COMMIT
@@ -61,34 +61,54 @@ def _local_control_api_import_closure(
 ) -> set[str]:
     """Return an entrypoint and every transitively imported project source module."""
     root = root or Path(__file__).parents[1]
+    # Dotted module name -> repository path for every tools module; a package
+    # directory resolves to its __init__.py, which Python executes on import.
     local_tool_modules = {
-        path.stem: path.relative_to(root).as_posix()
-        for path in (root / "tools").glob("*.py")
+        ".".join(path.relative_to(root / "tools").with_suffix("").parts).removesuffix(".__init__"):
+            path.relative_to(root).as_posix()
+        for path in (root / "tools").rglob("*.py")
     }
-    local_module_prefixes = ("encoder_", "gimbal_", "motion_", "monolithic_", "phase1_")
+    local_module_prefixes = (
+        "control_runtime", "phase1_api", "encoder_", "gimbal_", "motion_", "monolithic_", "phase1_",
+    )
     pending = [entrypoint]
     visited: set[str] = set()
 
-    def module_path(module_name: str) -> str | None:
+    def package_inits(parts: list[str], base: Path) -> list[str]:
+        """Return the __init__.py of every package directory on a dotted path."""
+        inits = []
+        for depth in range(1, len(parts) + 1):
+            candidate = base.joinpath(*parts[:depth], "__init__.py")
+            if (root / candidate).is_file():
+                inits.append(candidate.as_posix())
+        return inits
+
+    def module_paths(module_name: str) -> list[str]:
         if module_name in local_tool_modules:
-            relative = Path(local_tool_modules[module_name])
-            if not (root / relative).is_file():
-                raise AssertionError(f"imported local module {module_name!r} is missing: {relative}")
-            return relative.as_posix()
+            return [local_tool_modules[module_name]]
         if module_name.startswith(local_module_prefixes):
-            relative = Path("tools", f"{module_name}.py")
+            relative = Path("tools", *module_name.split(".")).with_suffix(".py")
             if not (root / relative).is_file():
                 raise AssertionError(f"imported local module {module_name!r} is missing: {relative}")
-            return relative.as_posix()
+            return [
+                relative.as_posix(),
+                *package_inits(module_name.split(".")[:-1], Path("tools")),
+            ]
         if module_name == "gimbalctl":
             relative = Path("src/gimbalctl/__init__.py")
+            parts: list[str] = []
         elif module_name.startswith("gimbalctl."):
-            relative = Path("src", "gimbalctl", *module_name.split(".")[1:]).with_suffix(".py")
+            parts = module_name.split(".")[1:]
+            relative = Path("src", "gimbalctl", *parts).with_suffix(".py")
+            if not (root / relative).is_file():
+                package_init = relative.with_suffix("") / "__init__.py"
+                if (root / package_init).is_file():
+                    relative = package_init
         else:
-            return None
+            return []
         if not (root / relative).is_file():
             raise AssertionError(f"imported local module {module_name!r} is missing: {relative}")
-        return relative.as_posix()
+        return [relative.as_posix(), *package_inits(parts[:-1], Path("src", "gimbalctl"))]
 
     while pending:
         relative_path = pending.pop()
@@ -135,9 +155,7 @@ def _local_control_api_import_closure(
                         imported_modules.update(".".join((*base_parts, alias.name)) for alias in node.names)
 
             for imported_module in imported_modules:
-                relative = module_path(imported_module)
-                if relative is not None:
-                    pending.append(relative)
+                pending.extend(module_paths(imported_module))
 
     return visited
 
@@ -241,8 +259,8 @@ def test_approved_camera_stream_adapter_hashes_match_candidate_index() -> None:
     root = Path(__file__).parents[1]
     wrapper = _index_blob(root, release.CAMERA_STREAM_DEPLOYER)
     engine = _index_blob(root, release.CAMERA_STREAM_ENGINE)
-    approved_wrapper = _index_constant(root, "tools/gimbal_release.py", "APPROVED_CAMERA_STREAM_DEPLOYER_SHA256")
-    approved_engine = _index_constant(root, "tools/gimbal_release.py", "APPROVED_CAMERA_STREAM_ENGINE_SHA256")
+    approved_wrapper = _index_constant(root, "tools/release/gimbal_release.py", "APPROVED_CAMERA_STREAM_DEPLOYER_SHA256")
+    approved_engine = _index_constant(root, "tools/release/gimbal_release.py", "APPROVED_CAMERA_STREAM_ENGINE_SHA256")
     assert approved_wrapper == release.APPROVED_CAMERA_STREAM_DEPLOYER_SHA256
     assert approved_engine == release.APPROVED_CAMERA_STREAM_ENGINE_SHA256
     assert hashlib.sha256(wrapper).hexdigest() == approved_wrapper
@@ -255,8 +273,8 @@ def test_approved_control_runtime_adapter_hashes_and_remote_source_match() -> No
     root = Path(__file__).parents[1]
     wrapper = _index_blob(root, release.CONTROL_RUNTIME_DEPLOYER)
     engine = _index_blob(root, release.CONTROL_RUNTIME_ENGINE)
-    approved_wrapper = _index_constant(root, "tools/gimbal_release.py", "APPROVED_CONTROL_RUNTIME_DEPLOYER_SHA256")
-    approved_engine = _index_constant(root, "tools/gimbal_release.py", "APPROVED_CONTROL_RUNTIME_ENGINE_SHA256")
+    approved_wrapper = _index_constant(root, "tools/release/gimbal_release.py", "APPROVED_CONTROL_RUNTIME_DEPLOYER_SHA256")
+    approved_engine = _index_constant(root, "tools/release/gimbal_release.py", "APPROVED_CONTROL_RUNTIME_ENGINE_SHA256")
     assert approved_wrapper == release.APPROVED_CONTROL_RUNTIME_DEPLOYER_SHA256
     assert approved_engine == release.APPROVED_CONTROL_RUNTIME_ENGINE_SHA256
     assert hashlib.sha256(wrapper).hexdigest() == approved_wrapper
@@ -621,35 +639,37 @@ def test_control_runtime_artifact_closure_covers_api_imports_and_runtime_identit
     package_artifacts = tuple(path for path in release.CONTROL_RUNTIME_ARTIFACTS if path.startswith("src/gimbalctl/"))
     assert _control_api_identity_paths() == release.CONTROL_RUNTIME_ARTIFACTS
     assert set(_control_api_identity_paths()) == set(package_artifacts) | {
-        "tools/position_command_writer.py",
-        "tools/motor_power_service.py",
-        "tools/can_bus_session.py",
-        "tools/control_event_journal.py",
-        "tools/speed_motion_trace.py",
-        "tools/encoder_capture_coordinator.py",
-        "tools/speed_lease_registry.py",
-        "tools/position_control_service.py",
+        "tools/control_runtime/__init__.py",
+        "tools/phase1_api/__init__.py",
+        "tools/control_runtime/position_command_writer.py",
+        "tools/control_runtime/motor_power_service.py",
+        "tools/control_runtime/can_bus_session.py",
+        "tools/control_runtime/control_event_journal.py",
+        "tools/control_runtime/speed_motion_trace.py",
+        "tools/control_runtime/encoder_capture_coordinator.py",
+        "tools/control_runtime/speed_lease_registry.py",
+        "tools/control_runtime/position_control_service.py",
         "tools/gimbal_control_api.py",
         "tools/gimbal_camera_host.py",
-        "tools/encoder_auto_return_capture_routes.py",
-        "tools/encoder_poll_capture_routes.py",
-        "tools/phase1_candidate_routes.py",
-        "tools/phase1_candidate_api_adapter.py",
-        "tools/monolithic_can_owner_adapter.py",
-        "tools/phase1_candidate_service.py",
-        "tools/phase1_candidate_operation.py",
-        "tools/phase1_candidate_feedback.py",
-        "tools/phase1_candidate_cleanup.py",
-        "tools/phase1_candidate_capture.py",
-        "tools/motion_trace_capture.py",
-        "tools/phase1_candidate_window.py",
-        "tools/phase1_candidate_evidence.py",
-        "tools/phase1_study_api_adapter.py",
-        "tools/phase1_study_service.py",
-        "tools/phase1_study_routes.py",
-        "tools/phase1_rate_trial_port.py",
-        "tools/phase1_rate_trial_operation.py",
-        "tools/phase1_study_candidate_port.py",
+        "tools/control_runtime/encoder_auto_return_capture_routes.py",
+        "tools/control_runtime/encoder_poll_capture_routes.py",
+        "tools/phase1_api/candidate_routes.py",
+        "tools/phase1_api/candidate_api_adapter.py",
+        "tools/control_runtime/monolithic_can_owner_adapter.py",
+        "tools/phase1_api/candidate_service.py",
+        "tools/phase1_api/candidate_operation.py",
+        "tools/phase1_api/candidate_feedback.py",
+        "tools/phase1_api/candidate_cleanup.py",
+        "tools/phase1_api/candidate_capture.py",
+        "tools/control_runtime/motion_trace_capture.py",
+        "tools/phase1_api/candidate_window.py",
+        "tools/phase1_api/candidate_evidence.py",
+        "tools/phase1_api/study_api_adapter.py",
+        "tools/phase1_api/study_service.py",
+        "tools/phase1_api/study_routes.py",
+        "tools/phase1_api/rate_trial_port.py",
+        "tools/phase1_api/rate_trial_operation.py",
+        "tools/phase1_api/study_candidate_port.py",
     }
     assert set(package_artifacts) <= release.CONTROL_RUNTIME_PATHS
     assert release.CONTROL_RUNTIME_ARTIFACTS == control_runtime_deploy.ARTIFACT_PATHS
@@ -684,8 +704,8 @@ def test_control_runtime_artifact_closure_covers_api_imports_and_runtime_identit
         "src/gimbalctl/encoder/stationary_preflight_evidence.py",
         "src/gimbalctl/encoder/stationary_preflight_probe.py",
         "src/gimbalctl/encoder/auto_return_capture.py",
-        "tools/encoder_auto_return_capture_routes.py",
-        "tools/encoder_poll_capture_routes.py",
+        "tools/control_runtime/encoder_auto_return_capture_routes.py",
+        "tools/control_runtime/encoder_poll_capture_routes.py",
         "src/gimbalctl/can/rx_dispatcher.py",
         "src/gimbalctl/can/tx_scheduler.py",
         "src/gimbalctl/encoder/feedback.py",
@@ -1354,7 +1374,7 @@ def make_tailnet_panel_git(*, dirty: set[str] | None = None) -> tuple[FakeGit, b
         ("M", path)
         for path in (
             "tools/gimbal_panel.py",
-            "tools/gimbal_tailnet_panel_deploy.py",
+            "tools/release/deploy_tailnet_panel.py",
             release.TAILNET_PANEL_UNIT,
             release.TAILNET_PANEL_DEPLOYER,
         )
@@ -1371,7 +1391,7 @@ def make_imu_observer_git(*, dirty: set[str] | None = None) -> tuple[FakeGit, by
         "src/gimbalctl/hardware/imu.py",
         "src/gimbalctl/hardware/imu_stream.py",
         "tools/gimbal_imu_observer.py",
-        "tools/gimbal_imu_observer_deploy.py",
+        "tools/release/deploy_imu_observer.py",
         "deploy/pan-tilt-gimbal-imu-observer-release.conf",
         release.IMU_OBSERVER_DEPLOYER,
     }
@@ -1414,10 +1434,10 @@ def make_control_runtime_git(*, dirty: set[str] | None = None) -> tuple[FakeGit,
         "src/gimbalctl/motion/position_feedback.py",
         "src/gimbalctl/motion/position_coordinates.py",
         "src/gimbalctl/motion/snapshot.py",
-        "tools/control_event_journal.py",
-        "tools/speed_motion_trace.py",
-        "tools/speed_lease_registry.py",
-        "tools/motor_power_service.py",
+        "tools/control_runtime/control_event_journal.py",
+        "tools/control_runtime/speed_motion_trace.py",
+        "tools/control_runtime/speed_lease_registry.py",
+        "tools/control_runtime/motor_power_service.py",
         "tools/gimbal_control_api.py",
         release.CONTROL_RUNTIME_DEPLOYER,
         release.CONTROL_RUNTIME_ENGINE,
@@ -1537,8 +1557,8 @@ def test_control_runtime_api_facade_and_local_panel_paths_have_explicit_owners()
     release.validate_component_map()
     assert release.component_for_path("tools/gimbal_control_core.py") == "gimbal-api"
     assert release.component_for_path("tools/gimbal_control_start_guard.py") == "gimbal-control-runtime"
-    assert release.component_for_path("tools/encoder_auto_return_capture_routes.py") == "gimbal-control-runtime"
-    assert release.component_for_path("tools/encoder_poll_capture_routes.py") == "gimbal-control-runtime"
+    assert release.component_for_path("tools/control_runtime/encoder_auto_return_capture_routes.py") == "gimbal-control-runtime"
+    assert release.component_for_path("tools/control_runtime/encoder_poll_capture_routes.py") == "gimbal-control-runtime"
     assert release.component_for_path("tools/gimbal_camera_host.py") == "gimbal-control-runtime"
     assert release.component_for_path("src/gimbalctl/service/control_rpc.py") == "gimbal-api"
     assert release.component_for_path("deploy/pan-tilt-gimbal-control.service") == "gimbal-api"
@@ -1547,11 +1567,11 @@ def test_control_runtime_api_facade_and_local_panel_paths_have_explicit_owners()
     assert release.component_for_path("deploy/com.chenliangyu.pan-tilt-gimbal-panel.plist") == "local-panel"
     assert release.component_for_path("web/gimbal_panel.html") == "tailnet-panel"
     assert release.component_for_path("web/gimbal_stop_requests.mjs") == "tailnet-panel"
-    assert release.component_for_path("tools/gimbal_motion_speed_ladder_fetch.py") == "operator-tools"
-    assert release.component_for_path("tools/gimbal_position_experiment_report.py") == "operator-tools"
-    assert release.component_for_path("tools/gimbal_encoder_log_report.py") == "operator-tools"
-    assert release.component_for_path("tools/motion_duration_study_report.py") == "operator-tools"
-    assert release.component_for_path("tools/phase1_encoder_archive_report.py") == "operator-tools"
+    assert release.component_for_path("tools/reports/motion_speed_ladder_fetch.py") == "operator-tools"
+    assert release.component_for_path("tools/reports/position_experiment_report.py") == "operator-tools"
+    assert release.component_for_path("tools/reports/encoder_log_report.py") == "operator-tools"
+    assert release.component_for_path("tools/reports/motion_duration_study_report.py") == "operator-tools"
+    assert release.component_for_path("tools/reports/phase1_encoder_archive_report.py") == "operator-tools"
     assert release.component_for_path("src/gimbalctl/phase1/coordinator.py") == "gimbal-control-runtime"
     assert release.component_for_path("src/gimbalctl/position_stream/coordinator.py") == "experiment-evidence"
     assert release.component_for_path("src/gimbalctl/position_stream/f5_mapping.py") == "experiment-evidence"
@@ -1795,10 +1815,10 @@ def test_control_runtime_manifest_pins_exact_monolithic_artifacts_and_service(
         "src/gimbalctl/motion/snapshot.py",
         "src/gimbalctl/motion/operator_path.py",
         "src/gimbalctl/motion/pointing_geometry.py",
-        "tools/control_event_journal.py",
-        "tools/speed_motion_trace.py",
-        "tools/speed_lease_registry.py",
-        "tools/motor_power_service.py",
+        "tools/control_runtime/control_event_journal.py",
+        "tools/control_runtime/speed_motion_trace.py",
+        "tools/control_runtime/speed_lease_registry.py",
+        "tools/control_runtime/motor_power_service.py",
         "tools/gimbal_control_api.py",
     }
 
@@ -2300,7 +2320,7 @@ def test_imu_observer_plan_pins_only_observer_artifacts_and_exact_service(tmp_pa
     assert component["deployer"]["path"] == release.IMU_OBSERVER_DEPLOYER
     assert [item["path"] for item in component["transfer_artifacts"]] == list(release.IMU_OBSERVER_ARTIFACTS)
     assert component["services"] == [release._service("pan-tilt-gimbal-imu-observer.service", "restart")]
-    assert release.component_for_path("tools/gimbal_imu_observer_deploy.py") == "imu-observer"
+    assert release.component_for_path("tools/release/deploy_imu_observer.py") == "imu-observer"
 
 
 def test_imu_observer_apply_requires_52hz_stream_receipt_and_writes_rollback_receipt(
@@ -2567,7 +2587,7 @@ def test_tailnet_panel_apply_requires_full_runtime_receipt_and_creates_rollback_
     command = run.call_args.args[0]
     assert command[0] == "ssh"
     assert command[-3:] == ["--remote", "rollback", release_id]
-    assert str(Path("/opt/pan-tilt-gimbal-panel/releases") / release_id / "tools/gimbal_tailnet_panel_deploy.py") in command
+    assert str(Path("/opt/pan-tilt-gimbal-panel/releases") / release_id / "tools/release/deploy_tailnet_panel.py") in command
     assert rolled_back["receipt"]["status"] == "rolled_back"
 
 

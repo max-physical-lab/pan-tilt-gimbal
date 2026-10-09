@@ -11,7 +11,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
 
-import gimbal_motion_speed_ladder_fetch as fetch  # noqa: E402
+import reports.motion_speed_ladder_fetch as fetch  # noqa: E402
 
 
 def _archive_fixture(session_id: str) -> tuple[dict, dict[str, bytes]]:

@@ -8,7 +8,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
 
-from gimbal_encoder_log_report import analyze_rows, build_report, main, render_markdown
+from reports.encoder_log_report import analyze_rows, build_report, main, render_markdown
 
 
 def _sample(

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import pytest
 
-from tools.speed_lease_registry import SpeedLeaseRegistry
+from tools.control_runtime.speed_lease_registry import SpeedLeaseRegistry
 
 
 def make_registry() -> SpeedLeaseRegistry:

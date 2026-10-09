@@ -4,7 +4,7 @@ import json
 import threading
 from pathlib import Path
 
-from control_event_journal import ControlEventJournal
+from control_runtime.control_event_journal import ControlEventJournal
 
 
 def _record(sequence: int, *, marker: str = "event") -> dict[str, object]:

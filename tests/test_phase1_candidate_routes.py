@@ -5,7 +5,8 @@ from http import HTTPStatus
 import pytest
 
 from gimbalctl.phase1.candidate.session import Phase1CandidateRequest
-from tools import gimbal_control_api, phase1_candidate_routes
+from tools import gimbal_control_api
+from tools.phase1_api import candidate_routes as phase1_candidate_routes
 
 
 class _Service:

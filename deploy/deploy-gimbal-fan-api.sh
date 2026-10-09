@@ -2,4 +2,4 @@
 set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-exec uv run --no-project --python 3.13 python "$repo_root/tools/gimbal_fan_api_deploy.py" "$@"
+exec uv run --no-project --python 3.13 python "$repo_root/tools/release/deploy_fan_api.py" "$@"

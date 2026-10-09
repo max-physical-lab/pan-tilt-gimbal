@@ -5,8 +5,8 @@ import threading
 import pytest
 
 from gimbalctl.phase1.candidate.session import Phase1CandidateRequest
-from tools import phase1_candidate_service
-from tools.phase1_candidate_api_adapter import Phase1CandidateApiAdapter
+from tools.phase1_api import candidate_service as phase1_candidate_service
+from tools.phase1_api.candidate_api_adapter import Phase1CandidateApiAdapter
 
 
 class _Power:

@@ -5,8 +5,8 @@ from pathlib import Path
 import threading
 from types import SimpleNamespace
 
-from tools.phase1_candidate_api_adapter import Phase1CandidateApiAdapter
-from tools.speed_lease_registry import SpeedLeaseRegistry
+from tools.phase1_api.candidate_api_adapter import Phase1CandidateApiAdapter
+from tools.control_runtime.speed_lease_registry import SpeedLeaseRegistry
 
 
 ROOT = Path(__file__).parents[1]
@@ -151,16 +151,16 @@ def test_candidate_lease_release_requires_confirmed_safe_state():
 
 def test_candidate_use_case_collaborators_do_not_import_or_store_api_state():
     collaborators = (
-        "phase1_candidate_operation.py",
-        "phase1_candidate_feedback.py",
-        "phase1_candidate_cleanup.py",
-        "phase1_candidate_evidence.py",
-        "phase1_candidate_capture.py",
-        "phase1_candidate_window.py",
-        "phase1_candidate_service.py",
+        "candidate_operation.py",
+        "candidate_feedback.py",
+        "candidate_cleanup.py",
+        "candidate_evidence.py",
+        "candidate_capture.py",
+        "candidate_window.py",
+        "candidate_service.py",
     )
     for name in collaborators:
-        source = (ROOT / "tools" / name).read_text(encoding="utf-8")
+        source = (ROOT / "tools" / "phase1_api" / name).read_text(encoding="utf-8")
         tree = ast.parse(source)
         assert "self.state" not in source, name
         assert "state._can_owner" not in source, name

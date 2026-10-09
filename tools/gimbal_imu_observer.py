@@ -92,6 +92,8 @@ JOURNAL_MAX_BYTES = 4 * 1024 * 1024
 JOURNAL_KEEP_RECORDS = 256
 RUNTIME_ARTIFACT_PATHS = (
     SOURCE_ROOT / "gimbalctl" / "__init__.py",
+    SOURCE_ROOT / "gimbalctl" / "hardware" / "__init__.py",
+    SOURCE_ROOT / "gimbalctl" / "service" / "__init__.py",
     SOURCE_ROOT / "gimbalctl" / "hardware" / "imu.py",
     SOURCE_ROOT / "gimbalctl" / "hardware" / "imu_stream.py",
     SOURCE_ROOT / "gimbalctl" / "service" / "release_identity.py",

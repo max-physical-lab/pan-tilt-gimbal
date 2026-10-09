@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from http import HTTPStatus
 
-import encoder_poll_capture_routes
+import control_runtime.encoder_poll_capture_routes as encoder_poll_capture_routes
 
 
 class _Capture:

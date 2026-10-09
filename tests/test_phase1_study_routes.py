@@ -6,7 +6,7 @@ import pytest
 
 from gimbalctl.phase1.path import TORQUE_RELEASE_CANARY_CONFIRMATION
 from gimbalctl.phase1.coordinator_contracts import StudyStage
-from tools import phase1_study_routes
+from tools.phase1_api import study_routes as phase1_study_routes
 
 
 class _Service:

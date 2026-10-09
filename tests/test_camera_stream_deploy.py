@@ -9,7 +9,7 @@ import tarfile
 
 import pytest
 
-from tools import gimbal_camera_stream_deploy as deploy
+from tools.release import deploy_camera_stream as deploy
 
 
 ROOT = Path(__file__).parents[1]

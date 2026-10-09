@@ -31,7 +31,7 @@ from gimbal_control_api import (  # noqa: E402
     _power_off_axis,
     _readiness_payload,
 )
-from control_event_journal import ControlEventJournal  # noqa: E402
+from control_runtime.control_event_journal import ControlEventJournal  # noqa: E402
 from gimbalctl.motion.axis_calibration import (  # noqa: E402
     PAN_GEAR_REDUCTION_RATIO,
     TILT_GEAR_REDUCTION_RATIO,

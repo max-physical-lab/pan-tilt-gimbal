@@ -1,6 +1,6 @@
 # SERVO42D 雲台 CAN 控制
 
-`src/gimbalctl/can/bus.py` 與 `tools/gimbal_can_probe.py` 是 Pi 端的最小控制層，
+`src/gimbalctl/can/bus.py` 與 `tools/diagnostics/can_probe.py` 是 Pi 端的最小控制層，
 使用 CANable 的 SLCAN 介面，不依賴 `can-utils` 或 `python-can`。
 
 ## 連線狀態與 CAN 擁有者
@@ -11,7 +11,7 @@
 是程式設定，不證明現場目前值；驅動器工作模式也不能只靠網頁或磁碟設定宣稱已讀回。
 
 split 架構下，`pan-tilt-gimbal-control.service` 是 CAN owner；舊版單體 API 仍可能持有
-CANable。以當下程序與服務讀回為準。`tools/gimbal_can_probe.py` 會直接開啟 SLCAN 序列埠，不能與
+CANable。以當下程序與服務讀回為準。`tools/diagnostics/can_probe.py` 會直接開啟 SLCAN 序列埠，不能與
 API／控制核心同時執行。一般狀態確認不需要另開 probe；直接診斷時先停止唯一 CAN owner，
 再讓單一診斷程序取得裝置。
 
@@ -29,7 +29,7 @@ API／控制核心同時執行。一般狀態確認不需要另開 probe；直�
 的驅動器設為 `0x02`，再斷電接回 CAN H/L。另一台保留 `0x01`。
 
 ```bash
-uv run --python 3.13 python tools/gimbal_can_probe.py \
+uv run --python 3.13 python tools/diagnostics/can_probe.py \
   set-id --node-id 1 --new-node-id 2 --execute
 ```
 
@@ -42,7 +42,7 @@ ID 分離後不代表必須重設驅動器工作模式。模式設定是寫入�
 才使用手冊定義的命令；SERVO42D 不提供可依賴的模式讀回時，需保留外部設定／實驗證據。
 
 ```sh
-uv run --python 3.13 python tools/gimbal_can_probe.py \
+uv run --python 3.13 python tools/diagnostics/can_probe.py \
   set-mode --node-id 1 --mode 4 --execute
 ```
 
@@ -51,7 +51,7 @@ uv run --python 3.13 python tools/gimbal_can_probe.py \
 只有在兩個 ID 不撞號、且雲台機械範圍已確認後才可執行：
 
 ```bash
-uv run --python 3.13 python tools/gimbal_can_probe.py \
+uv run --python 3.13 python tools/diagnostics/can_probe.py \
   move --node-id 1 --degrees 1 --speed-rpm 10 --acceleration 32 --execute
 ```
 
@@ -87,9 +87,9 @@ repo 定義兩種互相獨立的馬達控制：
   原因：SERVO42D 回覆與主機命令同 CAN ID，高頻 F5 串流時兩者同時起送會在資料段碰撞、
   重傳再碰撞，錯誤計數累積到 CANable bus-off（實驗中 RX/TX 整段中斷、軸停在半途）。
   控制 runtime 不依賴運動 ACK（F5／F6 皆單向送出，以 Encoder／`0x32` 讀回驗證）；
-  只有 `tools/gimbal_can_probe.py move` 會先讀 `0x8C`，不回覆時改以前後 Encoder 讀數判定。
+  只有 `tools/diagnostics/can_probe.py move` 會先讀 `0x8C`，不回覆時改以前後 Encoder 讀數判定。
   換新驅動器或恢復原廠設定後需在 CAN owner 停止時重設：
-  `tools/gimbal_can_probe.py set-response --node-id <1|2> --mode none --execute`（會讀回確認）。
+  `tools/diagnostics/can_probe.py set-response --node-id <1|2> --mode none --execute`（會讀回確認）。
 
 repo 提供 `pan-tilt-gimbal-gpio-safe-off.service`，預期在開機時把 GPIO17 設為低電位；unit
 只宣告它排在 API 前，Pi 上是否已啟用、是否確實先執行，必須從當下 systemd 狀態確認。
@@ -165,7 +165,7 @@ RX dispatcher、Encoder feedback、TX scheduler 與 owner 的 monotonic deadline
 
 缺少 header 回 `428`；key 格式錯誤或 timestamp 超出有效視窗回 400/409；舊 owner epoch 回 `409 stale_control_owner`。相同 key、路徑與 payload 會重播首個 HTTP status/body，不會再執行一次 CAN/馬達動作；相同 key 配不同路徑或 payload 回 409。重播 key 不可在 timeout 後換成新動作：先讀取 `/api/status` 核對結果，再用新 epoch 時鐘和 nonce 發起新操作。`/api/power/fan` 與 `/api/camera/power` 屬獨立服務契約，不使用 gimbal motor-owner epoch。
 
-CLI 呼叫者要先取 status、用 owner epoch 和 status 時鐘偏移生成 key，再送一次 POST；不要重試成新 key。`tools/gimbal_imu_motion_test.py` 已遵循此 key 格式並對控制命令產生唯一 nonce。面板與 API 共用同一 owner-bound 規則。這些欄位與 gate 必須同一版部署，避免只更新客戶端或只更新 server。
+CLI 呼叫者要先取 status、用 owner epoch 和 status 時鐘偏移生成 key，再送一次 POST；不要重試成新 key。`tools/diagnostics/imu_motion_test.py` 已遵循此 key 格式並對控制命令產生唯一 nonce。面板與 API 共用同一 owner-bound 規則。這些欄位與 gate 必須同一版部署，避免只更新客戶端或只更新 server。
 
 F6 單軸速度 API 的正式命令單位是帶正負號的平台角速度 `angular_velocity_rad_s`。例如
 `POST /api/motor/speed` 接受 `{"node_id":1,"angular_velocity_rad_s":0.5}`；心跳使用相同速率

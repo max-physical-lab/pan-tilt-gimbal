@@ -60,26 +60,26 @@ from gimbalctl.encoder.stationary_capture import StationaryEncoderCaptureService
 from gimbalctl.encoder.auto_return_capture import AutoReturnEncoderCaptureService  # noqa: E402
 from gimbalctl.encoder.stationary_preflight_evidence import PreflightFailureCode  # noqa: E402
 from gimbalctl.encoder.stationary_preflight_probe import collect_stationary_preflight_probe  # noqa: E402
-import encoder_auto_return_capture_routes  # noqa: E402
-import encoder_poll_capture_routes  # noqa: E402
-import phase1_candidate_routes  # noqa: E402
-from phase1_candidate_api_adapter import Phase1CandidateApiAdapter  # noqa: E402
-from phase1_candidate_service import Phase1CandidateService  # noqa: E402
-import phase1_study_routes  # noqa: E402
-from phase1_study_api_adapter import Phase1StudyApiAdapter  # noqa: E402
-from phase1_study_service import Phase1StudyService  # noqa: E402
-from position_command_writer import PositionCommandWriter  # noqa: E402
-from motor_power_service import MotorPowerService, MotorPowerServicePorts  # noqa: E402
-from can_bus_session import CanBusSessionPorts, CanBusSessionService  # noqa: E402
-from encoder_capture_coordinator import (  # noqa: E402
+import control_runtime.encoder_auto_return_capture_routes as encoder_auto_return_capture_routes  # noqa: E402
+import control_runtime.encoder_poll_capture_routes as encoder_poll_capture_routes  # noqa: E402
+import phase1_api.candidate_routes as phase1_candidate_routes  # noqa: E402
+from phase1_api.candidate_api_adapter import Phase1CandidateApiAdapter  # noqa: E402
+from phase1_api.candidate_service import Phase1CandidateService  # noqa: E402
+import phase1_api.study_routes as phase1_study_routes  # noqa: E402
+from phase1_api.study_api_adapter import Phase1StudyApiAdapter  # noqa: E402
+from phase1_api.study_service import Phase1StudyService  # noqa: E402
+from control_runtime.position_command_writer import PositionCommandWriter  # noqa: E402
+from control_runtime.motor_power_service import MotorPowerService, MotorPowerServicePorts  # noqa: E402
+from control_runtime.can_bus_session import CanBusSessionPorts, CanBusSessionService  # noqa: E402
+from control_runtime.encoder_capture_coordinator import (  # noqa: E402
     EncoderCaptureCoordinator,
     EncoderCaptureCoordinatorPorts,
 )
-from position_control_service import (  # noqa: E402
+from control_runtime.position_control_service import (  # noqa: E402
     PositionControlService,
     PositionControlServicePorts,
 )
-from speed_lease_registry import SpeedLeaseRegistry  # noqa: E402
+from control_runtime.speed_lease_registry import SpeedLeaseRegistry  # noqa: E402
 from gimbalctl.motion.axis_calibration import (  # noqa: E402
     PAN_GEAR_REDUCTION_RATIO,
     motor_degrees_to_platform_degrees,
@@ -111,8 +111,8 @@ from gimbalctl.motion.position_controller import POSITION_STOPPED_FEEDBACK_MAX_A
 from gimbalctl.motion.feedback_cycle_capture import capture_motion_feedback_cycle  # noqa: E402
 from gimbalctl.service.release_identity import runtime_release_identity  # noqa: E402
 import gimbal_camera_host  # noqa: E402
-from control_event_journal import ControlEventJournal  # noqa: E402
-from speed_motion_trace import (  # noqa: E402
+from control_runtime.control_event_journal import ControlEventJournal  # noqa: E402
+from control_runtime.speed_motion_trace import (  # noqa: E402
     SpeedMotionTrace,
     SpeedMotionTraceConfig,
     SpeedMotionTracePorts,
@@ -156,6 +156,21 @@ def _is_control_mutation_path(path: str) -> bool:
 
 CONTROL_RUNTIME_ARTIFACT_PATHS = (
     ROOT / "src" / "gimbalctl" / "__init__.py",
+    ROOT / "src" / "gimbalctl" / "can" / "__init__.py",
+    ROOT / "src" / "gimbalctl" / "encoder" / "__init__.py",
+    ROOT / "src" / "gimbalctl" / "hardware" / "__init__.py",
+    ROOT / "src" / "gimbalctl" / "motion" / "__init__.py",
+    ROOT / "src" / "gimbalctl" / "motion" / "studies" / "__init__.py",
+    ROOT / "src" / "gimbalctl" / "phase1" / "__init__.py",
+    ROOT / "src" / "gimbalctl" / "phase1" / "archive" / "__init__.py",
+    ROOT / "src" / "gimbalctl" / "phase1" / "candidate" / "__init__.py",
+    ROOT / "src" / "gimbalctl" / "phase1" / "encoder" / "__init__.py",
+    ROOT / "src" / "gimbalctl" / "phase1" / "evidence" / "__init__.py",
+    ROOT / "src" / "gimbalctl" / "phase1" / "rate" / "__init__.py",
+    ROOT / "src" / "gimbalctl" / "service" / "__init__.py",
+    ROOT / "src" / "gimbalctl" / "sweep" / "__init__.py",
+    ROOT / "tools" / "control_runtime" / "__init__.py",
+    ROOT / "tools" / "phase1_api" / "__init__.py",
     ROOT / "src" / "gimbalctl" / "motion" / "axis_calibration.py",
     ROOT / "src" / "gimbalctl" / "motion" / "speed_units.py",
     ROOT / "src" / "gimbalctl" / "can" / "owner_runtime.py",
@@ -225,34 +240,34 @@ CONTROL_RUNTIME_ARTIFACT_PATHS = (
     ROOT / "src" / "gimbalctl" / "encoder" / "stationary_preflight_evidence.py",
     ROOT / "src" / "gimbalctl" / "encoder" / "stationary_preflight_probe.py",
     ROOT / "src" / "gimbalctl" / "encoder" / "auto_return_capture.py",
-    ROOT / "tools" / "can_bus_session.py",
-    ROOT / "tools" / "encoder_capture_coordinator.py",
-    ROOT / "tools" / "speed_lease_registry.py",
-    ROOT / "tools" / "position_control_service.py",
-    ROOT / "tools" / "position_command_writer.py",
-    ROOT / "tools" / "motor_power_service.py",
-    ROOT / "tools" / "control_event_journal.py",
-    ROOT / "tools" / "speed_motion_trace.py",
+    ROOT / "tools" / "control_runtime" / "can_bus_session.py",
+    ROOT / "tools" / "control_runtime" / "encoder_capture_coordinator.py",
+    ROOT / "tools" / "control_runtime" / "speed_lease_registry.py",
+    ROOT / "tools" / "control_runtime" / "position_control_service.py",
+    ROOT / "tools" / "control_runtime" / "position_command_writer.py",
+    ROOT / "tools" / "control_runtime" / "motor_power_service.py",
+    ROOT / "tools" / "control_runtime" / "control_event_journal.py",
+    ROOT / "tools" / "control_runtime" / "speed_motion_trace.py",
     ROOT / "tools" / "gimbal_control_api.py",
-    ROOT / "tools" / "encoder_auto_return_capture_routes.py",
-    ROOT / "tools" / "phase1_candidate_routes.py",
-    ROOT / "tools" / "phase1_candidate_api_adapter.py",
-    ROOT / "tools" / "monolithic_can_owner_adapter.py",
-    ROOT / "tools" / "phase1_study_api_adapter.py",
-    ROOT / "tools" / "phase1_study_service.py",
-    ROOT / "tools" / "phase1_study_routes.py",
-    ROOT / "tools" / "phase1_rate_trial_port.py",
-    ROOT / "tools" / "phase1_rate_trial_operation.py",
-    ROOT / "tools" / "phase1_study_candidate_port.py",
-    ROOT / "tools" / "phase1_candidate_service.py",
-    ROOT / "tools" / "phase1_candidate_operation.py",
-    ROOT / "tools" / "phase1_candidate_feedback.py",
-    ROOT / "tools" / "phase1_candidate_cleanup.py",
-    ROOT / "tools" / "phase1_candidate_capture.py",
-    ROOT / "tools" / "motion_trace_capture.py",
-    ROOT / "tools" / "phase1_candidate_window.py",
-    ROOT / "tools" / "phase1_candidate_evidence.py",
-    ROOT / "tools" / "encoder_poll_capture_routes.py",
+    ROOT / "tools" / "control_runtime" / "encoder_auto_return_capture_routes.py",
+    ROOT / "tools" / "phase1_api" / "candidate_routes.py",
+    ROOT / "tools" / "phase1_api" / "candidate_api_adapter.py",
+    ROOT / "tools" / "control_runtime" / "monolithic_can_owner_adapter.py",
+    ROOT / "tools" / "phase1_api" / "study_api_adapter.py",
+    ROOT / "tools" / "phase1_api" / "study_service.py",
+    ROOT / "tools" / "phase1_api" / "study_routes.py",
+    ROOT / "tools" / "phase1_api" / "rate_trial_port.py",
+    ROOT / "tools" / "phase1_api" / "rate_trial_operation.py",
+    ROOT / "tools" / "phase1_api" / "study_candidate_port.py",
+    ROOT / "tools" / "phase1_api" / "candidate_service.py",
+    ROOT / "tools" / "phase1_api" / "candidate_operation.py",
+    ROOT / "tools" / "phase1_api" / "candidate_feedback.py",
+    ROOT / "tools" / "phase1_api" / "candidate_cleanup.py",
+    ROOT / "tools" / "phase1_api" / "candidate_capture.py",
+    ROOT / "tools" / "control_runtime" / "motion_trace_capture.py",
+    ROOT / "tools" / "phase1_api" / "candidate_window.py",
+    ROOT / "tools" / "phase1_api" / "candidate_evidence.py",
+    ROOT / "tools" / "control_runtime" / "encoder_poll_capture_routes.py",
     ROOT / "tools" / "gimbal_camera_host.py",
 )
 

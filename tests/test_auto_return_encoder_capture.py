@@ -14,7 +14,7 @@ from gimbalctl.encoder.feedback import EncoderAxisSampleWindow, EncoderSample
 from gimbalctl.can.bus import CanFrame, checksum
 from gimbalctl.encoder.auto_return_capture import AutoReturnEncoderCaptureService
 from gimbalctl.phase1.evidence.session import Phase1StudyEvidenceSession
-from tools.encoder_auto_return_capture_routes import post_response
+from tools.control_runtime.encoder_auto_return_capture_routes import post_response
 
 
 class _Feedback:

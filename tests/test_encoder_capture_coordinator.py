@@ -5,7 +5,7 @@ from typing import Any
 
 import pytest
 
-from tools.encoder_capture_coordinator import (
+from tools.control_runtime.encoder_capture_coordinator import (
     EncoderCaptureCoordinator,
     EncoderCaptureCoordinatorPorts,
 )
