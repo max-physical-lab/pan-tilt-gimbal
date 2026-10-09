@@ -1186,6 +1186,8 @@ OBSERVER_PATHS = {
 LOCAL_PANEL_PATHS = {"deploy/config/com.chenliangyu.pan-tilt-gimbal-panel.plist"}
 TAILNET_PANEL_PATHS = set(TAILNET_PANEL_ARTIFACTS) | {TAILNET_PANEL_DEPLOYER}
 OPERATOR_TOOL_PATHS = {
+    "tools/diagnostics/__init__.py",
+    "tools/reports/__init__.py",
     "tools/diagnostics/can_probe.py",
     "tools/reports/encoder_log_report.py",
     "tools/diagnostics/imu_motion_test.py",
@@ -1227,6 +1229,7 @@ PHASE1_STUDY_SOURCE_PATHS = {
 EXPERIMENT_SOURCE_PATHS = {
     "src/gimbalctl/motion/studies/archive.py",
     "src/gimbalctl/motion/studies/metrics.py",
+    "src/gimbalctl/position_stream/__init__.py",
     "src/gimbalctl/position_stream/coordinator.py",
     "src/gimbalctl/position_stream/f5_mapping.py",
     "src/gimbalctl/position_stream/filter.py",
@@ -1257,6 +1260,7 @@ RELEASE_TOOLING_PATHS = {
     "deploy/installers/deploy-gimbal-serial-isolation.sh",
     CONTROL_RUNTIME_DEPLOYER,
     CONTROL_RUNTIME_ENGINE,
+    "tools/release/__init__.py",
     "tools/release/gimbal_release.py",
     "tools/release/status.py",
     "tools/release/status_identity.py",

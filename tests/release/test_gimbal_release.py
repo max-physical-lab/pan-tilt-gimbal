@@ -3414,3 +3414,47 @@ def test_read_only_plan_does_not_use_subprocess(migration_release):
     with patch.object(release.subprocess, "run", side_effect=AssertionError("unexpected subprocess")):
         plan = release.build_manifest(root, "base", git=git)
     assert plan["commit"] == COMMIT
+
+
+def test_every_tracked_path_is_assigned_to_a_release_component() -> None:
+    """A new file without a component would make every later release plan fail closed."""
+    root = Path(__file__).parents[2]
+    tracked = subprocess.run(
+        ["git", "ls-files", "-z"], cwd=root, check=True, stdout=subprocess.PIPE
+    ).stdout.decode("utf-8").split("\0")
+    unmapped = []
+    for path in filter(None, tracked):
+        try:
+            release.component_for_path(path)
+        except release.ReleaseError:
+            unmapped.append(path)
+    assert not unmapped, f"tracked paths without a release component: {unmapped}"
+
+
+@pytest.mark.parametrize(
+    "artifacts_name",
+    [
+        "FAN_CONTROL_ARTIFACTS",
+        "CONTROL_RUNTIME_ARTIFACTS",
+        "IMU_OBSERVER_ARTIFACTS",
+        "TAILNET_PANEL_RUNTIME_ARTIFACTS",
+        "TFT_STATUS_ARTIFACTS",
+    ],
+)
+def test_artifact_lists_ship_the_package_initialisers_of_every_python_module(artifacts_name: str) -> None:
+    """Deployed trees must contain each package's __init__.py, not rely on namespace packages."""
+    root = Path(__file__).parents[2]
+    artifacts = set(getattr(release, artifacts_name))
+    missing = set()
+    for artifact in artifacts:
+        path = PurePosixPath(artifact)
+        if path.suffix != ".py" or path.parts[0] not in {"src", "tools"}:
+            continue
+        if path.parts[:2] == ("tools", "release"):
+            continue  # deployers run as standalone scripts on the Pi, never imported as a package
+        package_root = 2 if path.parts[0] == "src" else 1
+        for depth in range(package_root + 1, len(path.parts)):
+            initialiser = PurePosixPath(*path.parts[:depth], "__init__.py").as_posix()
+            if (root / initialiser).is_file() and initialiser not in artifacts:
+                missing.add(initialiser)
+    assert not missing, f"{artifacts_name} lacks package initialisers: {sorted(missing)}"
