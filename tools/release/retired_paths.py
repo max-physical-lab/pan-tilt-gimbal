@@ -133,6 +133,7 @@ RETIRED_PATH_COMPONENTS: dict[str, str] = {
     "src/gimbalctl/stationary_encoder_capture.py": "gimbal-control-runtime",
     "src/gimbalctl/status_response_cache.py": "gimbal-control-runtime",
     "src/gimbalctl/trajectory_polynomial.py": "gimbal-control-runtime",
+    "tests/test_gimbal_release.py": "release-tooling",
     "tools/can_bus_session.py": "gimbal-control-runtime",
     "tools/control_event_journal.py": "gimbal-control-runtime",
     "tools/encoder_auto_return_capture_routes.py": "gimbal-control-runtime",

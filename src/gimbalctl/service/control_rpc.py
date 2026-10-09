@@ -195,7 +195,12 @@ class UnixJsonRpcServer:
             allow_reuse_address = False
             block_on_close = False
 
-        server = UnixServer(str(self.socket_path), RequestHandler)
+        # Bind under a private umask so the socket never exists with wider access than 0o600.
+        previous_umask = os.umask(0o177)
+        try:
+            server = UnixServer(str(self.socket_path), RequestHandler)
+        finally:
+            os.umask(previous_umask)
         self._server = server
         os.chmod(self.socket_path, 0o600)
         try:

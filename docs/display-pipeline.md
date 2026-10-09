@@ -70,7 +70,7 @@
 
 ## 修改與驗收
 
-- 純邏輯測試：`uv run pytest -q tests/test_display_attitude.py tests/test_tft_display.py tests/test_tft_web_mirror.py`。
+- 純邏輯測試：`uv run pytest -q tests/display/test_display_attitude.py tests/display/test_tft_display.py tests/display/test_tft_web_mirror.py`。
 - 全專案品質檢查：`uv run pytest -q`、`uv run ruff check .`、`git diff --check`。
 - 預覽測試要涵蓋：只接受 renderer-output 來源、PNG 雜湊／尺寸、原子一致性、ETag 304、新畫面合併節流、靜止畫面的 1 秒心跳不重寫 PNG、過期拒絕、瀏覽器前景／背景輪詢。人工 framebuffer 擷取另行測試，不作為網站預覽來源。
 - 實機發布另確認正在跑的 renderer 入口與所有 display module 雜湊、framebuffer 仍屬於 `spi0.0` 且為 240×320、renderer-output 的 frame sequence 持續前進、靜止時 `pixels_compared` 接近零且姿態更新時僅比較姿態損傷區、其他服務與 GPIO 狀態不變。

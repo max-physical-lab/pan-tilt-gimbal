@@ -1262,7 +1262,7 @@ RELEASE_TOOLING_PATHS = {
     "tools/release/status_identity.py",
     "tools/release/retired_paths.py",
     "tools/release/runtime_status.py",
-    "tests/test_gimbal_release.py",
+    "tests/release/test_gimbal_release.py",
     "docs/gimbal-release.md",
 }
 TFT_DISPLAY_DEPLOYER_PATHS = {"deploy/installers/deploy-gimbal-tft-display.sh"}

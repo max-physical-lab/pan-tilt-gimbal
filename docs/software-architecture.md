@@ -15,7 +15,7 @@ release machinery (`deploy/`). Executables and adapters depend on the package;
 the package does not reach back into its callers. Keep hardware-specific
 dependencies behind a small port when a lower-level component needs them.
 
-`tests/test_architecture_boundaries.py` checks Python imports in
+`tests/architecture/test_architecture_boundaries.py` checks Python imports in
 `src/gimbalctl/` with the AST and reports each forbidden import with its source
 location. It does not infer dependency direction from filenames or enforce an
 arbitrary module-size threshold.

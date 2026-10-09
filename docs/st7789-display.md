@@ -93,7 +93,7 @@ renderer／背光、還原舊 `config.txt` 和 `cmdline.txt`，再啟動舊 rend
 
 ## 驗證方式
 
-1. `uv run pytest -q tests/test_tft_display.py` 驗證初始化韌體格式、ST7789 基本命令、
+1. `uv run pytest -q tests/display/test_tft_display.py` 驗證初始化韌體格式、ST7789 基本命令、
    文字畫面與 RGB565／XRGB 像素轉換。
 2. 部署後確認 SPI 面板綁到 `panel-mipi-dbi`，核心沒有 firmware／probe 錯誤，
    背光由面板驅動控制，並找到屬於 `spi0.0` 的 240×320 framebuffer。
