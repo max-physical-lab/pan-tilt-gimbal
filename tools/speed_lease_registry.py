@@ -63,17 +63,6 @@ class SpeedLeaseRegistry:
             )
             return generation
 
-    def supersede_with_zero(self, axis: int, *, now: float | None = None) -> int:
-        """Atomically invalidate the prior target and clear its live lease."""
-        timestamp = time.monotonic() if now is None else now
-        with self._lock:
-            state = self._require(axis)
-            generation = state.generation + 1
-            self._axes[axis] = SpeedLease(
-                generation=generation,
-                last_command_at=timestamp,
-            )
-            return generation
 
     def supersede_many_with_zero(
         self, axes: Iterable[int], *, now: float | None = None
@@ -134,14 +123,6 @@ class SpeedLeaseRegistry:
                     generation=state.generation,
                 )
 
-    def clear_if_unchanged(self, axis: int, expected: SpeedLease) -> bool:
-        """Clear one lease only if no command/heartbeat changed its snapshot."""
-        with self._lock:
-            self._require(axis)
-            if self._axes[axis] != expected:
-                return False
-            self._axes[axis] = SpeedLease(generation=expected.generation)
-            return True
 
     def clear_many_if_unchanged(self, expected: dict[int, SpeedLease]) -> bool:
         """Atomically clear a set only when every lease still matches."""

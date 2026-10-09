@@ -1,7 +1,5 @@
 # Product Specs & Working Modes
 
-> 🗺️ [[servo-can-hub|CAN 文檔總覽]] · 🔀 42ES 對應 [[servo42es/02-specs-and-modes|42ES Product Specs & Working Modes]]
-
 ## Hardware Parameters
 
 | Parameter | SERVO42D V1.0 | SERVO57D V1.2 |
@@ -22,7 +20,7 @@
 | CAN bit rate | 125K/250K/500K/1M | 125K/250K/500K/1M |
 | CAN ID range | 1 broadcast + 2047 slave | 1 broadcast + 2047 slave |
 
-> 🔀 **vs 42ES：** 功率/控制平台全面不同——[[servo42es/02-specs-and-modes|42ES]] 改用 **STM32F302** MCU（42D=N32L40x）、**MT6826** 編碼器（42D=MT6816 14-bit）、**20-48V / 60V·56A MOSFET**（42D=12-24V / 40V·20A）、max pulse **300 kHz**（42D=160 kHz），並新增 **RS485 + MODBUS-RTU** 介面。CAN 應用層位元組仍相容。
+> 🔀 **vs 42ES：** 功率/控制平台全面不同——42ES 改用 **STM32F302** MCU（42D=N32L40x）、**MT6826** 編碼器（42D=MT6816 14-bit）、**20-48V / 60V·56A MOSFET**（42D=12-24V / 40V·20A）、max pulse **300 kHz**（42D=160 kHz），並新增 **RS485 + MODBUS-RTU** 介面。CAN 應用層位元組仍相容。
 
 ## Working Modes
 
@@ -37,7 +35,7 @@
 
 Bus control commands (0xF1-0xFF, 0xF4-0xF6, 0xFD-0xFE) only valid in SR_OPEN/SR_CLOSE/SR_vFOC.
 
-> 🔀 **vs 42ES：** mode 值映射不同，**勿沿用本表的數字**。[[servo42es/02-specs-and-modes|42ES]] 改用 encoder-presence 分組（With/No encoder）+ 描述式命名，且本專案的 bus closed-loop FOC 在 42ES 是 **05H**（同號）、但 default 變為 `03H` Pulse+Direction Closed-Loop（42D default=02H CR_vFOC）；42ES 另增 `10H/11H/14H` No-encoder 群組。設值前對照 42ES 0x82 表。
+> 🔀 **vs 42ES：** mode 值映射不同，**勿沿用本表的數字**。42ES 改用 encoder-presence 分組（With/No encoder）+ 描述式命名，且本專案的 bus closed-loop FOC 在 42ES 是 **05H**（同號）、但 default 變為 `03H` Pulse+Direction Closed-Loop（42D default=02H CR_vFOC）；42ES 另增 `10H/11H/14H` No-encoder 群組。設值前對照 42ES 0x82 表。
 
 ## Speed Parameters
 
@@ -75,4 +73,4 @@ After 0x9E limit remapping: IN_1/IN_2 invalid → En=left-limit, Dir=right-limit
 | 7 | S35D_RS485 |
 | 8 | S35D_CAN |
 
-> 🔀 **vs 42ES — 設定持久化：** 42D 文檔集無顯式 SAVE 指令。[[servo42es/02-specs-and-modes|42ES]] 統一改為「先 write、後 `0x60` commit」模型——working mode / current / subdivision / speed / acc 等寫入後須執行一次 0x60 才存盤，否則下電丟失。移植到 42ES 時務必補 0x60。
+> 🔀 **vs 42ES — 設定持久化：** 42D 文檔集無顯式 SAVE 指令。42ES 統一改為「先 write、後 `0x60` commit」模型——working mode / current / subdivision / speed / acc 等寫入後須執行一次 0x60 才存盤，否則下電丟失。移植到 42ES 時務必補 0x60。

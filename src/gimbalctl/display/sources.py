@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-import math
 from ..telemetry.imu_sse import ImuSseClient, ImuStreamStatus
+from .model import finite_number
 
 __all__ = ["ImuSseClient", "ImuStreamStatus", "PanRateTracker"]
 
@@ -29,8 +29,8 @@ class PanRateTracker:
         self.error: str | None = "encoder_unavailable"
 
     def update(self, angle_degrees: object, sample_monotonic: object) -> float | None:
-        angle = _finite(angle_degrees)
-        sampled = _finite(sample_monotonic)
+        angle = finite_number(angle_degrees)
+        sampled = finite_number(sample_monotonic)
         if angle is None or sampled is None:
             self._previous = None
             self.rate_dps = None
@@ -70,15 +70,8 @@ class PanRateTracker:
         return (self.rate_dps if fresh else None), fresh
 
 
-def _finite(value: object) -> float | None:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return None
-    number = float(value)
-    return number if math.isfinite(number) else None
-
-
 def _valid_sample(payload: dict[str, object]) -> bool:
-    source_id, sequence, monotonic = payload.get("source_id"), payload.get("sequence"), _finite(payload.get("monotonic"))
+    source_id, sequence, monotonic = payload.get("source_id"), payload.get("sequence"), finite_number(payload.get("monotonic"))
     gyro = payload.get("gyro_dps")
     accel = payload.get("accel_g")
     if not isinstance(source_id, str) or not source_id or not isinstance(sequence, int) or sequence < 1 or monotonic is None:
@@ -90,5 +83,5 @@ def _valid_vector(value: object) -> bool:
     return (
         isinstance(value, (tuple, list))
         and len(value) == 3
-        and all(_finite(component) is not None for component in value)
+        and all(finite_number(component) is not None for component in value)
     )

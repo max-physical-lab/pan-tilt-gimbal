@@ -6,6 +6,8 @@ from dataclasses import dataclass
 import math
 from typing import TypeAlias
 
+from .model import finite_number
+
 
 Vector3: TypeAlias = tuple[float, float, float]
 Quaternion: TypeAlias = tuple[float, float, float, float]
@@ -192,10 +194,10 @@ class RelativeAttitudeEstimator:
     ) -> AttitudeResult:
         source_id = sample.get("source_id")
         sequence = sample.get("sequence")
-        timestamp = _finite(sample.get("gyro_monotonic"))
+        timestamp = finite_number(sample.get("gyro_monotonic"))
         gyro = _vector(sample.get("gyro_dps"))
         accel = _vector(sample.get("accel_g"))
-        accel_timestamp = _finite(sample.get("accel_monotonic"))
+        accel_timestamp = finite_number(sample.get("accel_monotonic"))
         if (
             not isinstance(source_id, str)
             or not source_id
@@ -345,17 +347,10 @@ class RelativeAttitudeEstimator:
                               self.last_sequence, self.dropped_samples, self._pan_compensated)
 
 
-def _finite(value: object) -> float | None:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return None
-    number = float(value)
-    return number if math.isfinite(number) else None
-
-
 def _vector(value: object) -> Vector3 | None:
     if not isinstance(value, (list, tuple)) or len(value) != 3:
         return None
-    normalized = tuple(_finite(component) for component in value)
+    normalized = tuple(finite_number(component) for component in value)
     if any(component is None for component in normalized):
         return None
     return normalized  # type: ignore[return-value]

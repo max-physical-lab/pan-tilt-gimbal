@@ -17,7 +17,6 @@ from .axis_calibration import PAN_GEAR_REDUCTION_RATIO, TILT_GEAR_REDUCTION_RATI
 from .gimbal_can import DEFAULT_ENCODER_COUNTS_PER_REVOLUTION
 from .motion_types import AxisLimits
 from .position_coordinates import (
-    f5_count_delta_to_platform_degrees,
     f5_coordinate_to_platform_degrees,
     f5_relative_platform_degree_range,
     is_f5_coordinate_representable,
@@ -119,12 +118,6 @@ class MotionAxisProfile:
             gear_reduction_ratio=self.gear_reduction_ratio,
         )
 
-    def count_delta_degrees(self, count_delta: int) -> float:
-        return f5_count_delta_to_platform_degrees(
-            count_delta,
-            encoder_counts_per_revolution=DEFAULT_ENCODER_COUNTS_PER_REVOLUTION,
-            gear_reduction_ratio=self.gear_reduction_ratio,
-        )
 
     def coordinate_degrees(self, coordinate_counts: int, reference_counts: int) -> float:
         return f5_coordinate_to_platform_degrees(

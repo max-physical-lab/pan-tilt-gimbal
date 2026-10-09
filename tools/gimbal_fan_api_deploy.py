@@ -1017,11 +1017,6 @@ def _config_contains_overlay_params(config: Path, name: str, params: dict[str, i
     return False
 
 
-def _systemd_preset_service() -> tuple[bool, str]:
-    result = _run(["systemctl", "preset", "--dry-run", "pan-tilt-gimbal-fan-api.service"], timeout=5)
-    return result.returncode == 0, result.stdout.decode("utf-8", "replace").strip()
-
-
 def _ensure_safe_parent(path: Path) -> None:
     parent = path.parent
     if parent.exists() and (parent.is_symlink() or not parent.is_dir()):
@@ -1336,15 +1331,6 @@ def _fan_service_activation_command(was_active: bool) -> list[str]:
     if was_active:
         return ["systemctl", "restart", "pan-tilt-gimbal-fan-api.service"]
     return ["systemctl", "enable", "--now", "pan-tilt-gimbal-fan-api.service"]
-
-
-def _atomic_write_json(path: Path, payload: dict[str, Any], field: str = "record_sha256") -> None:
-    _ensure_safe_parent(path)
-    record = _seal(payload, field)
-    temporary = path.with_name(path.name + ".gimbal-new")
-    temporary.write_text(json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n", encoding="utf-8")
-    temporary.chmod(0o600)
-    os.replace(temporary, path)
 
 
 def _snapshot(release_id: str, config: Path, overlays: Path) -> tuple[str, dict[str, Any]]:
@@ -1778,12 +1764,6 @@ def _remote_rollback_locked(release_id: str, backup_dir: str) -> dict[str, Any]:
         "cpu_settings_restored": cpu_settings_restored,
         "preserved_services_restored": preserved_services_restored,
     }
-
-
-def _remote_verify_for_apply(release_id: str, commit: str, hashes: dict[str, str]) -> dict[str, Any]:
-    state = _state_for_verify(release_id, commit, hashes)
-    checks, evidence = _runtime_checks(release_id, commit, hashes, state)
-    return {"status": "success" if all(checks.values()) else "failed", "passed": set(checks) == RUNTIME_CHECKS and all(checks.values()), "release_id": release_id, "checks": checks, "evidence": evidence, "rollback_supported": True}
 
 
 if __name__ == "__main__":

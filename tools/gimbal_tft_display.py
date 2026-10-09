@@ -116,12 +116,6 @@ def encode_firmware(commands: Iterable[tuple[int, bytes]] = INIT_COMMANDS) -> by
     return bytes(encoded)
 
 
-def _display_number(value: Any, digits: int = 1, signed: bool = False) -> str:
-    if not isinstance(value, (int, float)) or not math.isfinite(value):
-        return "--"
-    return f"{value:+.{digits}f}" if signed else f"{value:.{digits}f}"
-
-
 def _motor_angle(value: Any) -> str:
     if not isinstance(value, (int, float)) or not math.isfinite(value):
         return "--"

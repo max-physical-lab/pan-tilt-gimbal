@@ -27,7 +27,7 @@ import termios
 import time
 from dataclasses import dataclass, field, replace
 from enum import Enum
-from typing import Callable, Iterable, Protocol
+from typing import Callable, Protocol
 
 
 DEFAULT_SERIAL_BAUD = 460800
@@ -226,11 +226,6 @@ def parse_slcan(line: bytes | str) -> CanFrame:
 def _validate_can_id(can_id: int) -> None:
     if not 0 <= can_id <= 0x7FF:
         raise ValueError(f"standard CAN ID out of range: {can_id}")
-
-
-def _signed(value: int, bits: int) -> int:
-    sign = 1 << (bits - 1)
-    return value - (1 << bits) if value & sign else value
 
 
 def _validate_reply(frame: CanFrame, expected_code: int) -> None:
@@ -1308,12 +1303,3 @@ def counts_for_degrees(
 ) -> int:
     return round(degrees * counts_per_revolution / 360.0)
 
-
-def unique_readings(readings: Iterable[EncoderReading]) -> list[EncoderReading]:
-    result: list[EncoderReading] = []
-    seen: set[int] = set()
-    for reading in readings:
-        if reading.axis not in seen:
-            seen.add(reading.axis)
-            result.append(reading)
-    return result

@@ -1832,9 +1832,3 @@ class SineSweepRuntime:
         with (session_dir / "manifest.sha256").open("rb") as output:
             os.fsync(output.fileno())
 
-
-def _peak_profile_velocity(cell: SweepCell, samples: int = 20_001) -> float:
-    return max(
-        abs(sine_position_and_velocity(cell, cell.duration_seconds * index / (samples - 1))[1])
-        for index in range(samples)
-    )

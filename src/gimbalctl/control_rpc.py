@@ -287,21 +287,6 @@ class UnixJsonRpcServer:
                 )
             self._write_response(writer, response)
 
-    def _begin_mutation(
-        self,
-        request_id: str,
-        fingerprint: str,
-        request_timestamp_ms: int,
-        now_epoch_ms: int,
-    ) -> dict[str, Any] | None:
-        _claim, response = self._mutation_gate.begin_fingerprint(
-            request_id,
-            fingerprint,
-            request_timestamp_ms,
-            now_epoch_ms,
-            lambda status, body: self._response(request_id, status, body),
-        )
-        return response
 
     def _conflicting_key_response(self, request_id: str) -> dict[str, Any]:
         return MutationIdempotencyGate._conflicting_key_response(
@@ -309,8 +294,6 @@ class UnixJsonRpcServer:
             lambda status, body: self._response(request_id, status, body),
         )
 
-    def _finish_mutation(self, request_id: str, fingerprint: str, response: dict[str, Any]) -> None:
-        self._mutation_gate.finish(MutationClaim(request_id, fingerprint), response)
 
     def _expire_cache(self, now: float) -> None:
         self._mutation_gate.expire_cache(now)

@@ -41,51 +41,6 @@ class Metric:
         return cls(None, unit, DataQuality.UNAVAILABLE, None, source, reason)
 
 
-@dataclass(frozen=True, slots=True)
-class AxisTelemetry:
-    """Read-only motor data; encoder angle is not camera pointing direction."""
-
-    node_id: int
-    encoder_angle: Metric
-    encoder_absolute: Metric
-    encoder_turns: Metric
-    speed_rpm: Metric
-    holding: Metric
-
-
-@dataclass(frozen=True, slots=True)
-class AttitudeTelemetry:
-    roll: Metric
-    pitch: Metric
-    sample_rate_hz: Metric
-    age_seconds: Metric
-    dropped_samples: int
-
-
-@dataclass(frozen=True, slots=True)
-class HostTelemetry:
-    cpu_percent: Metric
-    temperature_c: Metric
-    memory_percent: Metric
-    load_1m: Metric
-    uptime_seconds: Metric
-
-
-@dataclass(frozen=True, slots=True)
-class DisplaySnapshot:
-    """Immutable rendering input assembled from independent, read-only sources."""
-
-    sampled_monotonic: float
-    clock: str
-    motor_power: Metric
-    can_state: Metric
-    axes: tuple[AxisTelemetry, ...]
-    fan_mode: Metric
-    fan_output: Metric
-    imu: AttitudeTelemetry
-    host: HostTelemetry
-
-
 def finite_number(value: object) -> float | None:
     """Accept only real finite numeric values; booleans are not measurements."""
     if isinstance(value, bool) or not isinstance(value, (int, float)):

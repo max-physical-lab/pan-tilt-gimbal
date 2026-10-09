@@ -40,11 +40,6 @@ class AutoReturnCapturePort(Protocol):
     def request_cancel_for_control_stop(self) -> CaptureSnapshot: ...
 
 
-class CommandGate(Protocol):
-    def __enter__(self) -> object: ...
-    def __exit__(self, exc_type: object, exc: object, traceback: object) -> bool | None: ...
-
-
 EventRecorder = Callable[..., Any]
 
 

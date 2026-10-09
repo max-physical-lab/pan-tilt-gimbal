@@ -754,16 +754,6 @@ class Observer:
         self._capture_buffered_samples = 0
         self._capture_error = None
 
-    def _current_pan_context(self) -> tuple[dict[str, Any] | None, dict[str, Any] | None, int | None]:
-        latest, _history, error = self.api.snapshot()
-        gimbal = _fresh_gimbal(latest)
-        axis = _pan(gimbal)
-        if gimbal is None:
-            self.api_error = error or "encoder status is stale"
-            return None, None, None
-        self.api_error = None
-        count = axis.get("encoder_cumulative_counts") if axis else None
-        return gimbal, axis, count if isinstance(count, int) else None
 
     def _record_motion_start(
         self,
