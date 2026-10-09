@@ -19,7 +19,7 @@ GPIO17 是馬達電源閘，GPIO18（實體 Pin 12）是 Pi 主機板風扇（GP
 
 ## 來源、測試與發布
 
-- `src/gimbalctl/` 放硬體協定、控制核心、風扇、軸校正與運動／實驗邏輯；`tools/` 放服務入口、面板代理、診斷與資料工具；`web/` 放面板；`deploy/` 放 systemd、啟動設定與發布工具。完整責任表在 [`docs/README.md`](docs/README.md)。
+- `src/gimbalctl/` 按領域分子套件（`can/`、`encoder/`、`motion/`、`phase1/`、`hardware/` …）；`tools/` 頂層只放 systemd 直接啟動的服務入口，其協作者、發布工具、報表與診斷在 `control_runtime/`、`phase1_api/`、`release/`、`reports/`、`diagnostics/`；`web/` 放面板；`deploy/` 以 `units/`、`installers/`、`host-scripts/`、`config/` 分類，入口是 `release-gimbal.sh`；`tests/` 子目錄鏡像上述領域。完整責任表在 [`docs/README.md`](docs/README.md)。移動或刪除檔案時，舊路徑須登記到 `tools/release/retired_paths.py`，否則舊 base 的發布計畫會以「Unmapped changed path」fail closed。
 - Python 版本與依賴一律使用 `uv`（Python 3.13）；不用裸 `python`／`python3`。
 - 任務完成不是「改好檔案」：完成實作和測試後，同一任務內發布受影響元件並做運行讀回，前提是有通過測試、範圍明確且支援的發布路徑。不要每存一次檔就部署。若發布入口拒絕該元件，補足安全、可回復的發布路徑；若仍有客觀阻礙，說明是「已測試但未部署」，不可稱作已完成。
 - [`deploy/release-gimbal.sh`](deploy/release-gimbal.sh) 是發布清單入口；目前只接受它明確列為支援的元件。先讀 [`docs/gimbal-release.md`](docs/gimbal-release.md)，不可拿舊 deploy helper 繞過拒絕條件。核心/CAN owner 交接與一般網頁更新是不同風險等級，需按該文件選正確流程。

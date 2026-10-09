@@ -6,6 +6,6 @@
 
 Lyra 的 `/var/lib/pan-tilt-gimbal-imu-observer/experiments/` 原有 230 個 session 目錄、1,506 個檔案、6,249,512,442 bytes（約 6.2 GB）；現在只剩空資料根目錄。兩邊合計清除約 12.7 GB 研究原始資料與報表。
 
-保留 Oscar `experiments/deployments/` 發布收據及 Lyra 的 control program，因為它們用於識別已安裝來源及安全回復，不屬於運動研究 session。Oscar 的 session 輸出目錄已重建為空的 `experiments/research/`。新的實驗方法以 [`gimbal-motion-phase1-study.md`](gimbal-motion-phase1-study.md) 為準。
+保留 Oscar `experiments/deployments/` 發布收據及 Lyra 的 control program，因為它們用於識別已安裝來源及安全回復，不屬於運動研究 session。Oscar 的 session 輸出目錄已重建為空的 `experiments/research/`。新的實驗方法以 [`gimbal-motion-phase1-study.md`](../gimbal-motion-phase1-study.md) 為準。
 
 移除舊 9:31 分析報告、速度 cap screening 規程與低速震動調查文件；它們依賴已刪除的非穩態 session 或已取消的研究方向，不作為新研究基線。

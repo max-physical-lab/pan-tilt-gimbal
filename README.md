@@ -26,7 +26,7 @@ Lyra / Raspberry Pi
 控制核心是目標架構中唯一 CAN 裝置擁有者；面板/API facade 不應各自打開 CAN 序列埠。發布文件會區分預期架構與實際運行版本。
 `docs/display-pipeline.md`：TFT 資料來源、刷新、網頁輸出預覽與實機驗證界線。
 
-`src/gimbalctl/` 放 CAN、GPIO、運動規劃和研究流程；`tools/` 放 API、診斷與實驗工具；`web/` 放面板；`deploy/` 放發布工具；`docs/servo42d/` 放 SERVO42D 參考；`cad/` 放機構與齒輪產生器。
+`src/gimbalctl/` 放 CAN、GPIO、運動規劃和研究流程；`tools/` 放服務入口與其協作者、發布工具、報表、診斷；`web/` 放面板；`deploy/` 放 systemd units 與發布工具；`docs/servo42d/` 放 SERVO42D 參考；`cad/` 放機構與齒輪產生器。
 
 Phase 1 姿態到位研究流程見 [`docs/gimbal-motion-phase1-study.md`](docs/gimbal-motion-phase1-study.md)：固定路徑先比較更新率，再固定更新率縮短 `T_ref`。目前 repository 的 operator path API 已提供 `T_ref` 換算與更新率 request contract；這只代表程式實作，不代表已發布或實機驗證。本階段不分析聲音、IMU 或震動，研究流程不增加面板入口。
 
@@ -36,12 +36,14 @@ Phase 1 姿態到位研究流程見 [`docs/gimbal-motion-phase1-study.md`](docs/
 |---|---|
 | [`AGENTS.md`](AGENTS.md) | 新 agent 的接手順序、操作授權、資料保留與完成標準 |
 | [`docs/README.md`](docs/README.md) | 架構責任圖、子系統文件入口、實機狀態判讀方式 |
-| `src/gimbalctl/` | CAN 協定、控制 RPC、安全控制、GPIO、風扇、運動規劃與實驗 runtime |
-| `tools/` | API／控制核心／observer／面板服務入口、診斷、實驗分析與 TFT renderer |
+| `src/gimbalctl/` | 領域邏輯，依子套件分層：`can/`、`encoder/`、`motion/`、`phase1/`、`position_stream/`、`sweep/`、`hardware/`、`service/`、`panel/`、`display/`、`telemetry/` |
+| `tools/` | systemd 直接啟動的服務入口（`gimbal_*.py`）與其子套件：`control_runtime/`、`phase1_api/`（API 協作者）、`release/`（發布工具）、`reports/`（離線報表）、`diagnostics/`（硬體診斷） |
 | `web/` | Lyra tailnet 面板與 Oscar 本機預覽共用的頁面 |
-| `deploy/` | systemd、主機啟動設定與 manifest-based 發布工具 |
-| `tests/` | 硬體隔離的單元、協定、API 與部署閘門測試 |
+| `deploy/` | `release-gimbal.sh` 發布入口；`units/`（systemd）、`installers/`、`host-scripts/`、`config/` |
+| `tests/` | 硬體隔離的單元、協定、API 與部署閘門測試；子目錄鏡像 `src/gimbalctl/` 與 `tools/` 的領域 |
 | `docs/servo42d/` | SERVO42D 手冊索引與協定參考 |
+| `docs/wiring/` | 接線圖（SVG／PNG） |
+| `docs/history/` | 特定日期的歷史紀錄；數值與狀態不代表現況 |
 | `cad/` | 雲台機構 STEP 資產與獨立的直齒／人字齒輪產生器 |
 | `experiments/` | 本機保存的 Pi 實驗原始資料與衍生報表；目前被 Git 忽略，見下方資料保留說明 |
 
