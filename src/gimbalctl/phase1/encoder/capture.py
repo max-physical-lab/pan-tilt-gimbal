@@ -1,7 +1,7 @@
 """Background, loss-explicit capture of raw Phase 1 encoder feedback.
 
 The capture worker drains bounded in-memory encoder rings and submits records
-to :mod:`phase1_study_archive`'s non-blocking queue. It never runs on the CAN
+to :mod:`gimbalctl.phase1.archive.store`'s non-blocking queue. It never runs on the CAN
 receive callback or motion-control tick and does not own either lifecycle.
 """
 

@@ -3,7 +3,7 @@
 The builder consumes an explicit environment mapping so profile policy can be
 tested without depending on process-global environment state. Runtime motion
 state and the decisions that mutate active limits remain in
-``motion_runtime``.
+``gimbalctl.motion.runtime``.
 """
 
 from __future__ import annotations

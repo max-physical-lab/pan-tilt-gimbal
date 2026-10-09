@@ -8,7 +8,7 @@ Responsibility map:
   and software receive-sequence loss. Device frames do not contain a sequence.
 * ``MotionRuntime.feedback_cycle_snapshot`` owns paired 0x31/0x32 read cycles;
   settle/speed traces contribute the planner error and platform-speed values.
-* ``phase1_study_evidence_reducer`` remains the sole owner of qualification and
+* ``gimbalctl.phase1.evidence.reducer`` remains the sole owner of qualification and
   endpoint policy. This module only normalizes source schemas, checks the
   capture envelope, and reports why a candidate window is incomplete.
 

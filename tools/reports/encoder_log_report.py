@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Summarize archived 0x35 Encoder observations without accessing hardware.
 
-This reader targets ``gimbal_sweep_runtime``'s ``encoder.jsonl`` wrapper. It
+This reader targets ``gimbalctl.sweep.runtime``'s ``encoder.jsonl`` wrapper. It
 does not accept 0x31 motion-trace archives and never modifies its input.
 Reported rates describe distinct samples present in this archive, not the
 motor's complete CAN receive rate.
@@ -546,7 +546,7 @@ def render_markdown(report: dict[str, Any]) -> str:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("input", type=Path, help="gimbal_sweep_runtime encoder.jsonl")
+    parser.add_argument("input", type=Path, help="gimbalctl.sweep.runtime encoder.jsonl")
     parser.add_argument("--stale-after-ms", type=float, required=True)
     parser.add_argument("--format", choices=("markdown", "json"), default="markdown")
     parser.add_argument("--output", type=Path, help="write outside the source directory")
