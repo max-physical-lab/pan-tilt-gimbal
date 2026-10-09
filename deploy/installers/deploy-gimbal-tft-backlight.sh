@@ -3,10 +3,10 @@ set -euo pipefail
 
 # Persist the verified TFT backlight signal on Lyra without changing any
 # motor-control GPIOs or the existing API service.
-repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 target="${1:-chenliangyu@100.99.30.38}"
-helper="$repo_root/deploy/pan-tilt-gimbal-tft-backlight-on.sh"
-unit="$repo_root/deploy/pan-tilt-gimbal-tft-backlight.service"
+helper="$repo_root/deploy/host-scripts/pan-tilt-gimbal-tft-backlight-on.sh"
+unit="$repo_root/deploy/units/pan-tilt-gimbal-tft-backlight.service"
 helper_hash="$(shasum -a 256 "$helper" | awk '{print $1}')"
 unit_hash="$(shasum -a 256 "$unit" | awk '{print $1}')"
 remote_helper="/tmp/pan-tilt-gimbal-tft-backlight-on.deploy.$$"

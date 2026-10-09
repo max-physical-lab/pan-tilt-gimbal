@@ -501,8 +501,8 @@ def test_sensor_configuration_is_restored_on_clean_exit(tmp_path: Path) -> None:
 
 def test_deployment_isolated_from_motor_api_and_gpio() -> None:
     repo_root = Path(__file__).parents[1]
-    service = (repo_root / "deploy" / "pan-tilt-gimbal-imu-observer.service").read_text(encoding="utf-8")
-    deploy = (repo_root / "deploy" / "deploy-gimbal-imu-observer.sh").read_text(encoding="utf-8")
+    service = (repo_root / "deploy" / "units" / "pan-tilt-gimbal-imu-observer.service").read_text(encoding="utf-8")
+    deploy = (repo_root / "deploy" / "installers" / "deploy-gimbal-imu-observer.sh").read_text(encoding="utf-8")
 
     assert "/home/chenliangyu/pan-tilt-gimbal/current/tools/gimbal_imu_observer.py" in service
     assert "/dev/i2c-1" in service
@@ -827,7 +827,7 @@ def test_journal_retention_is_bounded_by_bytes_and_record_count(tmp_path: Path, 
 
 def test_observer_deployment_uses_atomic_runtime_and_never_cuts_gpio17() -> None:
     repo_root = Path(__file__).parents[1]
-    deploy = (repo_root / "deploy" / "deploy-gimbal-imu-observer.sh").read_text(encoding="utf-8")
+    deploy = (repo_root / "deploy" / "installers" / "deploy-gimbal-imu-observer.sh").read_text(encoding="utf-8")
 
     assert "Refusing legacy observer deployment" in deploy
     assert "exit 64" in deploy

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 target="${1:-chenliangyu@100.99.30.38}"
 suffix="$$"
 remote_display="/tmp/pan-tilt-gimbal-tft-display.status.${suffix}"
@@ -13,9 +13,9 @@ cleanup_remote() {
 trap cleanup_remote EXIT
 
 display_hash="$(shasum -a 256 "$repo_root/tools/gimbal_tft_display.py" | awk '{print $1}')"
-unit_hash="$(shasum -a 256 "$repo_root/deploy/pan-tilt-gimbal-tft-display.service" | awk '{print $1}')"
+unit_hash="$(shasum -a 256 "$repo_root/deploy/units/pan-tilt-gimbal-tft-display.service" | awk '{print $1}')"
 scp -q "$repo_root/tools/gimbal_tft_display.py" "$target:$remote_display"
-scp -q "$repo_root/deploy/pan-tilt-gimbal-tft-display.service" "$target:$remote_unit"
+scp -q "$repo_root/deploy/units/pan-tilt-gimbal-tft-display.service" "$target:$remote_unit"
 
 ssh -o BatchMode=yes -o ConnectTimeout=8 "$target" bash -s -- \
   "$remote_display" "$remote_unit" "$display_hash" "$unit_hash" <<'REMOTE'

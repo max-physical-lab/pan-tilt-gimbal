@@ -245,11 +245,11 @@ def test_changed_overlay_file_is_replaced_for_the_next_boot(tmp_path: Path, monk
 
 def _write_release_pins(directory: Path, pins: dict[str, int]) -> None:
     (directory / "src" / "gimbalctl" / "hardware").mkdir(parents=True)
-    (directory / "deploy").mkdir()
+    (directory / "deploy" / "config").mkdir(parents=True)
     (directory / "src" / "gimbalctl" / "hardware" / "fan_pins.py").write_bytes(
         (ROOT / "src" / "gimbalctl" / "hardware" / "fan_pins.py").read_bytes()
     )
-    (directory / "deploy" / "fan-pins.json").write_text(json.dumps(pins), encoding="utf-8")
+    (directory / "deploy" / "config" / "fan-pins.json").write_text(json.dumps(pins), encoding="utf-8")
 
 
 SWAPPED = {"cpu_fan": 26, "nidec_pwm": 23, "nidec_tach": 18, "nidec_tach_b": 22, "nidec_power_gate": 21, "nidec_probes": 12}

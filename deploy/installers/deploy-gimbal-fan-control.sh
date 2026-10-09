@@ -18,14 +18,14 @@ case "$fan_output_mode" in
     ;;
 esac
 
-repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 target="${1:-chenliangyu@100.99.30.38}"
 panel_label="gui/$(id -u)/com.chenliangyu.pan-tilt-gimbal-panel"
 sources=(
   "$repo_root/src/gimbalctl/hardware/fan.py"
   "$repo_root/tools/gimbal_fan_api.py"
   "$repo_root/tools/gimbal_fan_failsafe.py"
-  "$repo_root/deploy/pan-tilt-gimbal-fan-api.service"
+  "$repo_root/deploy/units/pan-tilt-gimbal-fan-api.service"
 )
 hashes=()
 remotes=()

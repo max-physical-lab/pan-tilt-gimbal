@@ -9,7 +9,7 @@ from pathlib import Path
 
 
 REPO_ROOT = Path(__file__).parents[1]
-MIGRATION = REPO_ROOT / "deploy" / "migrate-legacy-tft.sh"
+MIGRATION = REPO_ROOT / "deploy" / "installers" / "migrate-legacy-tft.sh"
 
 
 def test_legacy_tft_migration_script_parses_without_running_hardware() -> None:

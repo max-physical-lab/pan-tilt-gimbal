@@ -64,14 +64,14 @@ ARTIFACT_PATHS = (
     "tools/gimbal_fan_api.py",
     "tools/gimbal_fan_failsafe.py",
     "tools/release/deploy_fan_api.py",
-    "deploy/pan-tilt-gimbal-fan-api.service",
-    "deploy/gimbal-nidec-pwm-overlay.dts",
-    "deploy/fan-pins.json",
+    "deploy/units/pan-tilt-gimbal-fan-api.service",
+    "deploy/config/gimbal-nidec-pwm-overlay.dts",
+    "deploy/config/fan-pins.json",
 )
-PINS_RELATIVE_PATH = "deploy/fan-pins.json"
+PINS_RELATIVE_PATH = "deploy/config/fan-pins.json"
 PINS_MODULE_RELATIVE_PATH = "src/gimbalctl/hardware/fan_pins.py"
-UNIT_RELATIVE_PATH = "deploy/pan-tilt-gimbal-fan-api.service"
-OVERLAY_RELATIVE_PATH = "deploy/gimbal-nidec-pwm-overlay.dts"
+UNIT_RELATIVE_PATH = "deploy/units/pan-tilt-gimbal-fan-api.service"
+OVERLAY_RELATIVE_PATH = "deploy/config/gimbal-nidec-pwm-overlay.dts"
 PREFLIGHT_CHECKS = frozenset(
     {
         "host_is_lyra",

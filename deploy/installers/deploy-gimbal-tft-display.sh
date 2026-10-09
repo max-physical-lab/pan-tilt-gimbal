@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$repo_root"
 target="${1:-chenliangyu@100.99.30.38}"
 stage="$(mktemp -d "${TMPDIR:-/tmp}/gimbal-tft-deploy.XXXXXX")"
@@ -9,8 +9,8 @@ trap 'rm -rf "$stage"' EXIT
 
 uv run python "$repo_root/tools/gimbal_tft_display.py" build-init "$stage/gimbal-st7789.bin"
 display_hash="$(shasum -a 256 "$repo_root/tools/gimbal_tft_display.py" | awk '{print $1}')"
-unit_hash="$(shasum -a 256 "$repo_root/deploy/pan-tilt-gimbal-tft-display.service" | awk '{print $1}')"
-config_hash="$(shasum -a 256 "$repo_root/deploy/pan-tilt-gimbal-st7789-config.txt" | awk '{print $1}')"
+unit_hash="$(shasum -a 256 "$repo_root/deploy/units/pan-tilt-gimbal-tft-display.service" | awk '{print $1}')"
+config_hash="$(shasum -a 256 "$repo_root/deploy/config/pan-tilt-gimbal-st7789-config.txt" | awk '{print $1}')"
 firmware_hash="$(shasum -a 256 "$stage/gimbal-st7789.bin" | awk '{print $1}')"
 remote_display="/tmp/pan-tilt-gimbal-tft-display.deploy.$$"
 remote_unit="/tmp/pan-tilt-gimbal-tft-display-deploy-$$.service"
@@ -18,8 +18,8 @@ remote_config="/tmp/pan-tilt-gimbal-st7789-config.txt.deploy.$$"
 remote_firmware="/tmp/gimbal-st7789.bin.deploy.$$"
 
 scp -q "$repo_root/tools/gimbal_tft_display.py" "$target:$remote_display"
-scp -q "$repo_root/deploy/pan-tilt-gimbal-tft-display.service" "$target:$remote_unit"
-scp -q "$repo_root/deploy/pan-tilt-gimbal-st7789-config.txt" "$target:$remote_config"
+scp -q "$repo_root/deploy/units/pan-tilt-gimbal-tft-display.service" "$target:$remote_unit"
+scp -q "$repo_root/deploy/config/pan-tilt-gimbal-st7789-config.txt" "$target:$remote_config"
 scp -q "$stage/gimbal-st7789.bin" "$target:$remote_firmware"
 
 ssh -o BatchMode=yes -o ConnectTimeout=8 "$target" bash -s -- "$remote_display" "$remote_unit" "$remote_config" "$remote_firmware" "$display_hash" "$unit_hash" "$config_hash" "$firmware_hash" <<'REMOTE'

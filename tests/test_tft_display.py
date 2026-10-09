@@ -61,7 +61,7 @@ def test_tft_writer_lock_prevents_a_second_concurrent_writer(tmp_path: Path) -> 
 
 
 def test_tft_writer_lock_is_outside_service_runtime_directory() -> None:
-    unit = (Path(__file__).parents[1] / "deploy" / "pan-tilt-gimbal-tft-display.service").read_text(
+    unit = (Path(__file__).parents[1] / "deploy" / "units" / "pan-tilt-gimbal-tft-display.service").read_text(
         encoding="utf-8"
     )
 
@@ -544,8 +544,8 @@ def test_stale_sources_do_not_present_old_values_as_live(tmp_path) -> None:
 
 def test_service_is_continuous_and_deployment_isolated_to_display(tmp_path) -> None:
     repo_root = Path(__file__).parents[1]
-    service = (repo_root / "deploy" / "pan-tilt-gimbal-tft-display.service").read_text(encoding="utf-8")
-    deploy = (repo_root / "deploy" / "deploy-gimbal-tft-status.sh").read_text(encoding="utf-8")
+    service = (repo_root / "deploy" / "units" / "pan-tilt-gimbal-tft-display.service").read_text(encoding="utf-8")
+    deploy = (repo_root / "deploy" / "installers" / "deploy-gimbal-tft-status.sh").read_text(encoding="utf-8")
 
     assert "Type=simple" in service
     assert "Restart=always" in service

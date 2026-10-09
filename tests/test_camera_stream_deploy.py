@@ -25,7 +25,7 @@ HASHES = {
 
 def _make_archive(path: Path, files: dict[str, bytes]) -> None:
     with tarfile.open(path, "w") as archive:
-        parents = {PurePosixPath(name).parent.as_posix() for name in files}
+        parents = {parent.as_posix() for name in files for parent in PurePosixPath(name).parents}
         for parent in sorted(parents - {"."}):
             directory = tarfile.TarInfo(parent + "/")
             directory.type = tarfile.DIRTYPE
@@ -478,7 +478,7 @@ def test_archive_rejects_extra_or_hash_mismatched_artifacts(tmp_path: Path) -> N
 def test_archive_accepts_the_parent_directory_entries_from_git_archive(tmp_path: Path) -> None:
     archive_path = tmp_path / "camera.tar"
     with tarfile.open(archive_path, "w") as archive:
-        for name in ("deploy/", "tools/"):
+        for name in ("deploy/", "deploy/config/", "deploy/units/", "tools/"):
             directory = tarfile.TarInfo(name)
             directory.type = tarfile.DIRTYPE
             archive.addfile(directory)

@@ -1,6 +1,6 @@
 """Single source of truth for the fan subsystem's BCM GPIO assignment.
 
-``deploy/fan-pins.json`` is shipped inside each fan-control release. The service,
+``deploy/config/fan-pins.json`` is shipped inside each fan-control release. The service,
 the release deployer, and the boot overlay parameters all derive their pin
 numbers from it, so moving a signal to another GPIO is a one-line edit.
 """
@@ -13,7 +13,7 @@ import os
 from pathlib import Path
 
 PINS_ENV = "GIMBAL_FAN_PINS_FILE"
-PINS_RELATIVE_PATH = "deploy/fan-pins.json"
+PINS_RELATIVE_PATH = "deploy/config/fan-pins.json"
 USABLE_GPIO = range(2, 28)
 # Pins owned by something else on this gimbal: IMU I2C and INT1 (2, 3, 27),
 # the TFT's SPI0, DC, RES and backlight (8-11, 24, 25), and the motor power

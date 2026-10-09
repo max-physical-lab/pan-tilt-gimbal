@@ -70,7 +70,7 @@ ARTIFACT_PATHS = (
     "src/gimbalctl/service/release_identity.py",
     "tools/gimbal_imu_observer.py",
     "tools/release/deploy_imu_observer.py",
-    "deploy/pan-tilt-gimbal-imu-observer-release.conf",
+    "deploy/units/pan-tilt-gimbal-imu-observer-release.conf",
 )
 
 PRESERVED_UNITS = (
@@ -609,7 +609,7 @@ def _make_release_tree_traversable(root: Path) -> None:
 
 def _active_dropin_matches_release(current: Path) -> bool:
     """Verify the active managed unit drop-in is byte-identical to its release."""
-    dropin = current / "deploy" / "pan-tilt-gimbal-imu-observer-release.conf"
+    dropin = current / "deploy" / "units" / "pan-tilt-gimbal-imu-observer-release.conf"
     try:
         content = dropin.read_bytes()
         manifest = json.loads((current / "runtime-artifacts.json").read_text(encoding="utf-8"))
@@ -986,7 +986,7 @@ def remote_apply(rid: str, commit: str, hashes: dict[str, str], archive_path: st
             if staging.exists():
                 shutil.rmtree(staging)
 
-        dropin_content = artifacts["deploy/pan-tilt-gimbal-imu-observer-release.conf"]
+        dropin_content = artifacts["deploy/units/pan-tilt-gimbal-imu-observer-release.conf"]
         if DROPIN_MARKER not in dropin_content:
             raise DeployError("release drop-in lacks the reviewed ownership marker")
         # Capture requests require an active experiment owner. Recheck after
@@ -1081,7 +1081,7 @@ def remote_rollback(rid: str, backup_path: str) -> dict[str, Any]:
         current = _current_target()
         if current is None or current.name != rid:
             raise DeployError("active observer release does not match the requested rollback")
-        active_dropin = current / "deploy" / "pan-tilt-gimbal-imu-observer-release.conf"
+        active_dropin = current / "deploy" / "units" / "pan-tilt-gimbal-imu-observer-release.conf"
         if (
             DROPIN_PATH.is_symlink()
             or not DROPIN_PATH.is_file()

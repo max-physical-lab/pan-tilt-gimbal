@@ -30,8 +30,8 @@ RUNTIME_IDENTITY = runtime_release_identity(
         ROOT / "src/gimbalctl/hardware/gpio.py",
         ROOT / "src/gimbalctl/service/release_identity.py",
         ROOT / "tools/gimbal_fan_failsafe.py",
-        ROOT / "deploy/pan-tilt-gimbal-fan-api.service",
-        ROOT / "deploy/gimbal-nidec-pwm-overlay.dts",
+        ROOT / "deploy/units/pan-tilt-gimbal-fan-api.service",
+        ROOT / "deploy/config/gimbal-nidec-pwm-overlay.dts",
     ),
 )
 

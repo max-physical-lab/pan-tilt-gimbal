@@ -12,7 +12,7 @@ VALID = {"cpu_fan": 26, "nidec_pwm": 18, "nidec_tach": 23, "nidec_tach_b": 22, "
 
 
 def test_shipped_pin_map_matches_wired_defaults() -> None:
-    assert load_fan_pins(ROOT / "deploy" / "fan-pins.json") == FanPins()
+    assert load_fan_pins(ROOT / "deploy" / "config" / "fan-pins.json") == FanPins()
 
 
 @pytest.mark.parametrize(
@@ -73,7 +73,7 @@ def test_every_fan_artifact_list_agrees() -> None:
     expected = tuple(gimbal_fan_api_deploy.ARTIFACT_PATHS)
     assert tuple(gimbal_release.FAN_CONTROL_ARTIFACTS) == expected
     assert tuple(status_components["fan-control"]["artifacts"]) == expected
-    assert {"src/gimbalctl/hardware/fan_pins.py", "deploy/fan-pins.json"} <= gimbal_release.FAN_PATHS
+    assert {"src/gimbalctl/hardware/fan_pins.py", "deploy/config/fan-pins.json"} <= gimbal_release.FAN_PATHS
 
 
 def test_service_and_deployer_share_one_pwm_period(tmp_path: Path) -> None:
@@ -86,12 +86,12 @@ def test_service_and_deployer_share_one_pwm_period(tmp_path: Path) -> None:
     assert deploy._expected_pwm_period_ns() == fan_pins.NIDEC_PWM_PERIOD_NS
     legacy = tmp_path / "legacy"
     (legacy / "src" / "gimbalctl" / "hardware").mkdir(parents=True)
-    (legacy / "deploy").mkdir()
+    (legacy / "deploy" / "config").mkdir(parents=True)
     source = (ROOT / "src" / "gimbalctl" / "hardware" / "fan_pins.py").read_text(encoding="utf-8")
     (legacy / "src" / "gimbalctl" / "hardware" / "fan_pins.py").write_text(
         "\n".join(line for line in source.splitlines() if "NIDEC_PWM_PERIOD_NS" not in line), encoding="utf-8"
     )
-    (legacy / "deploy" / "fan-pins.json").write_text((ROOT / "deploy" / "fan-pins.json").read_text(), encoding="utf-8")
+    (legacy / "deploy" / "config" / "fan-pins.json").write_text((ROOT / "deploy" / "config" / "fan-pins.json").read_text(), encoding="utf-8")
     deploy._set_pins(legacy)
     assert deploy._expected_pwm_period_ns() == deploy.LEGACY_PWM_PERIOD_NS == 40_000
     deploy._set_pins(ROOT)

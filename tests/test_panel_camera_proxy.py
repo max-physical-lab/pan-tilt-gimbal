@@ -295,8 +295,8 @@ def test_camera_runtime_status_distinguishes_installed_camera_service_states(
     config = tmp_path / "mediamtx-camera.yml"
     supervisor = tmp_path / "pan-tilt-gimbal-camera-stream-supervisor.py"
     mediamtx = tmp_path / "mediamtx"
-    unit.write_bytes((root / "deploy/pan-tilt-gimbal-camera.service").read_bytes())
-    config.write_bytes((root / "deploy/pan-tilt-gimbal-camera-mediamtx.yml").read_bytes())
+    unit.write_bytes((root / "deploy/units/pan-tilt-gimbal-camera.service").read_bytes())
+    config.write_bytes((root / "deploy/config/pan-tilt-gimbal-camera-mediamtx.yml").read_bytes())
     supervisor.write_bytes((root / "tools/gimbal_camera_stream_supervisor.py").read_bytes())
     mediamtx.touch()
     monkeypatch.setattr(gimbal_panel, "CAMERA_UNIT_PATH", unit)

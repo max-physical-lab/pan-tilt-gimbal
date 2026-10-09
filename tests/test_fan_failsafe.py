@@ -34,7 +34,7 @@ def test_failsafe_reports_unavailable_driver(monkeypatch, capsys) -> None:
 
 def test_systemd_runs_full_cooling_failsafe_when_api_stops() -> None:
     service = (
-        Path(__file__).parents[1] / "deploy" / "pan-tilt-gimbal-fan-api.service"
+        Path(__file__).parents[1] / "deploy" / "units" / "pan-tilt-gimbal-fan-api.service"
     ).read_text(encoding="utf-8")
 
     assert "ExecStopPost=/usr/bin/python3 /opt/pan-tilt-gimbal-fan-api/current/tools/gimbal_fan_failsafe.py --all" in service

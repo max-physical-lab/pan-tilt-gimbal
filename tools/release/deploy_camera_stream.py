@@ -29,8 +29,8 @@ TARGET = "chenliangyu@100.99.30.38"
 ADAPTER_VERSION = "2"
 TAILSCALE_IPV4 = "100.99.30.38"
 UNIT = "pan-tilt-gimbal-camera.service"
-UNIT_ARTIFACT = "deploy/pan-tilt-gimbal-camera.service"
-CONFIG_ARTIFACT = "deploy/pan-tilt-gimbal-camera-mediamtx.yml"
+UNIT_ARTIFACT = "deploy/units/pan-tilt-gimbal-camera.service"
+CONFIG_ARTIFACT = "deploy/config/pan-tilt-gimbal-camera-mediamtx.yml"
 SUPERVISOR_ARTIFACT = "tools/gimbal_camera_stream_supervisor.py"
 ARTIFACT_PATHS = (UNIT_ARTIFACT, CONFIG_ARTIFACT, SUPERVISOR_ARTIFACT)
 APPROVED_ARTIFACT_SHA256 = {
@@ -716,7 +716,12 @@ def _find_archive(archive_path: str, expected: dict[str, str]) -> dict[str, byte
             directories = [item for item in members if item.isdir()]
             file_names = [item.name for item in files]
             directory_names = [item.name.rstrip("/") for item in directories]
-            expected_directories = {PurePosixPath(name).parent.as_posix() for name in ARTIFACT_PATHS}
+            expected_directories = {
+                parent.as_posix()
+                for name in ARTIFACT_PATHS
+                for parent in PurePosixPath(name).parents
+                if parent.as_posix() != "."
+            }
             expected_directory_entries = {
                 entry for name in expected_directories for entry in (name, name + "/")
             }

@@ -3161,8 +3161,8 @@ def test_shutdown_retry_window_starts_after_slow_initial_cleanup(monkeypatch) ->
 def test_control_service_templates_allow_the_explicit_shutdown_wait_budget() -> None:
     root = Path(__file__).parents[1]
     units = (
-        root / "deploy" / "pan-tilt-gimbal-api.service",
-        root / "deploy" / "pan-tilt-gimbal-control.service",
+        root / "deploy" / "units" / "pan-tilt-gimbal-api.service",
+        root / "deploy" / "units" / "pan-tilt-gimbal-control.service",
     )
 
     def stop_timeout_seconds(path: Path) -> int:

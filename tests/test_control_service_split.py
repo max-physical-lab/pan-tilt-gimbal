@@ -6,9 +6,9 @@ import sys
 
 
 ROOT = Path(__file__).parents[1]
-CORE_UNIT = ROOT / "deploy" / "pan-tilt-gimbal-control.service"
-OBSERVER_UNIT = ROOT / "deploy" / "pan-tilt-gimbal-imu-observer.service"
-FACADE_DROPIN = ROOT / "deploy" / "pan-tilt-gimbal-api.service.d" / "90-control-facade.conf"
+CORE_UNIT = ROOT / "deploy" / "units" / "pan-tilt-gimbal-control.service"
+OBSERVER_UNIT = ROOT / "deploy" / "units" / "pan-tilt-gimbal-imu-observer.service"
+FACADE_DROPIN = ROOT / "deploy" / "units" / "pan-tilt-gimbal-api.service.d" / "90-control-facade.conf"
 GUARD_PATH = ROOT / "tools" / "gimbal_control_start_guard.py"
 GUARD_SPEC = importlib.util.spec_from_file_location("gimbal_control_start_guard_test", GUARD_PATH)
 assert GUARD_SPEC is not None and GUARD_SPEC.loader is not None
@@ -32,7 +32,7 @@ def _section_values(text: str, section: str, key: str) -> list[str]:
 def test_control_core_is_only_service_granted_the_can_serial_device() -> None:
     core = CORE_UNIT.read_text(encoding="utf-8")
     observer = OBSERVER_UNIT.read_text(encoding="utf-8")
-    api_base = (ROOT / "deploy" / "pan-tilt-gimbal-api.service").read_text(encoding="utf-8")
+    api_base = (ROOT / "deploy" / "units" / "pan-tilt-gimbal-api.service").read_text(encoding="utf-8")
     facade = FACADE_DROPIN.read_text(encoding="utf-8")
 
     assert "SupplementaryGroups=dialout gpio" in core

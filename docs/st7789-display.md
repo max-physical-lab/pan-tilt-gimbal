@@ -54,7 +54,7 @@ TFT renderer。正式遷移與一般 TFT 發布會備份並原子寫入此參數
 
 ## 從舊 P900 螢幕服務遷移
 
-`deploy/migrate-legacy-tft.sh` 是一次性的舊服務遷移器，不是一般畫面更新工具。
+`deploy/installers/migrate-legacy-tft.sh` 是一次性的舊服務遷移器，不是一般畫面更新工具。
 正式執行應透過 `deploy/release-gimbal.sh` 的 `plan` → `verify --preflight` → `apply`
 → `verify` 流程，讓來源 commit、五個部署檔及產生的面板初始化韌體都被固定與核對；
 直接呼叫底層遷移器只用於受控維護／除錯，不代表完成正式發布。

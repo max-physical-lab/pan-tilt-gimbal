@@ -103,7 +103,7 @@ COMPONENTS: dict[str, dict[str, Any]] = {
             "src/gimbalctl/panel/__init__.py",
             "src/gimbalctl/service/__init__.py",
             "tools/release/deploy_tailnet_panel.py",
-            "deploy/pan-tilt-gimbal-panel.service",
+            "deploy/units/pan-tilt-gimbal-panel.service",
         ),
         "health_url": "http://127.0.0.1:8787/api/diagnostics/local-release",
         "health_kind": "panel",
@@ -245,7 +245,7 @@ COMPONENTS: dict[str, dict[str, Any]] = {
             "src/gimbalctl/hardware/imu.py", "src/gimbalctl/hardware/imu_stream.py",
             "src/gimbalctl/service/release_identity.py", "tools/gimbal_imu_observer.py",
             "tools/release/deploy_imu_observer.py",
-            "deploy/pan-tilt-gimbal-imu-observer-release.conf",
+            "deploy/units/pan-tilt-gimbal-imu-observer-release.conf",
         ),
         "status_file": "/run/pan-tilt-gimbal-imu-observer/status.json",
         "health_kind": "imu",
@@ -267,9 +267,9 @@ COMPONENTS: dict[str, dict[str, Any]] = {
             "tools/gimbal_fan_api.py",
             "tools/gimbal_fan_failsafe.py",
             "tools/release/deploy_fan_api.py",
-            "deploy/pan-tilt-gimbal-fan-api.service",
-            "deploy/gimbal-nidec-pwm-overlay.dts",
-            "deploy/fan-pins.json",
+            "deploy/units/pan-tilt-gimbal-fan-api.service",
+            "deploy/config/gimbal-nidec-pwm-overlay.dts",
+            "deploy/config/fan-pins.json",
         ),
         "health_kind": "fan",
     },
@@ -277,13 +277,13 @@ COMPONENTS: dict[str, dict[str, Any]] = {
         "unit": "pan-tilt-gimbal-camera.service",
         "record_file": "/var/lib/pan-tilt-gimbal-camera-stream/current-release.json",
         "artifact_paths": {
-            "deploy/pan-tilt-gimbal-camera.service": "/etc/systemd/system/pan-tilt-gimbal-camera.service",
-            "deploy/pan-tilt-gimbal-camera-mediamtx.yml": "/etc/pan-tilt-gimbal/mediamtx-camera.yml",
+            "deploy/units/pan-tilt-gimbal-camera.service": "/etc/systemd/system/pan-tilt-gimbal-camera.service",
+            "deploy/config/pan-tilt-gimbal-camera-mediamtx.yml": "/etc/pan-tilt-gimbal/mediamtx-camera.yml",
             "tools/gimbal_camera_stream_supervisor.py": "/usr/local/libexec/pan-tilt-gimbal-camera-stream-supervisor.py",
         },
         "artifacts": (
-            "deploy/pan-tilt-gimbal-camera.service",
-            "deploy/pan-tilt-gimbal-camera-mediamtx.yml",
+            "deploy/units/pan-tilt-gimbal-camera.service",
+            "deploy/config/pan-tilt-gimbal-camera-mediamtx.yml",
             "tools/gimbal_camera_stream_supervisor.py",
         ),
         "health_kind": "camera",
@@ -760,7 +760,7 @@ def _component_status(component: str) -> dict[str, Any]:
     runtime_hashes_match = bool(hashes) and all(
         normalized.get(path) == digest
         for path, digest in hashes.items()
-        if path != "deploy/pan-tilt-gimbal-panel.service"
+        if path != "deploy/units/pan-tilt-gimbal-panel.service"
     )
     files_match = bool(hashes)
     for relative, digest in hashes.items():

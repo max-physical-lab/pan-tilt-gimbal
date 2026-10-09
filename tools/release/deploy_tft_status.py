@@ -62,7 +62,7 @@ DISPLAY_PACKAGE_ARTIFACTS = (
 ARTIFACT_PATHS = (
     "tools/gimbal_tft_display.py",
     "tools/release/deploy_tft_status.py",
-    "deploy/pan-tilt-gimbal-tft-display.service",
+    "deploy/units/pan-tilt-gimbal-tft-display.service",
     *DISPLAY_PACKAGE_ARTIFACTS,
 )
 PRESERVED_UNITS = (
@@ -1081,7 +1081,7 @@ def remote_apply(
             before["state"]["cmdline_sha256"], before["state"]["framebuffer"]
         )
         _atomic_write(PROGRAM_PATH, extracted["tools/gimbal_tft_display.py"], 0o755)
-        _atomic_write(UNIT_PATH, extracted["deploy/pan-tilt-gimbal-tft-display.service"], 0o644)
+        _atomic_write(UNIT_PATH, extracted["deploy/units/pan-tilt-gimbal-tft-display.service"], 0o644)
         dropin = (
             "# Managed by the manifest-bound TFT status release adapter.\n"
             f"[Service]\nEnvironment=GIMBAL_RELEASE_ID={rid}\n"
@@ -1112,7 +1112,7 @@ def remote_apply(
                 and post_status.get("runtime_release", {}).get("artifact_sha256") == release_hash
             ),
             "unit_matches_candidate": hashlib.sha256(UNIT_PATH.read_bytes()).hexdigest()
-            == hashes["deploy/pan-tilt-gimbal-tft-display.service"],
+            == hashes["deploy/units/pan-tilt-gimbal-tft-display.service"],
             "loaded_display_package_hash_matches": (
                 post_status.get("runtime_release", {}).get("package_artifact_sha256") == package_hash
                 and post_status.get("runtime_release", {}).get("expected_package_artifact_sha256") == package_hash
@@ -1245,7 +1245,7 @@ def remote_verify(
             == hashlib.sha256(PROGRAM_PATH.read_bytes()).hexdigest()
         ),
         "unit_matches_candidate": (
-            hashlib.sha256(UNIT_PATH.read_bytes()).hexdigest() == hashes["deploy/pan-tilt-gimbal-tft-display.service"]
+            hashlib.sha256(UNIT_PATH.read_bytes()).hexdigest() == hashes["deploy/units/pan-tilt-gimbal-tft-display.service"]
         ),
         "loaded_display_package_hash_matches": (
             record.get("display_package_sha256") == runtime.get("package_artifact_sha256")

@@ -1358,7 +1358,7 @@ def make_tft_status_git(*, dirty: set[str] | None = None) -> tuple[FakeGit, byte
     files = {path: ("100644", (repository / path).read_bytes()) for path in release.TFT_STATUS_ARTIFACTS}
     base_files = {
         "tools/gimbal_tft_display.py": ("100644", b"previous committed TFT renderer\n"),
-        "deploy/pan-tilt-gimbal-tft-display.service": ("100644", b"previous committed TFT unit\n"),
+        "deploy/units/pan-tilt-gimbal-tft-display.service": ("100644", b"previous committed TFT unit\n"),
     }
     changes = [("M", path) for path in release.TFT_STATUS_ARTIFACTS]
     adapter = files[release.TFT_STATUS_DEPLOYER][1]
@@ -1392,7 +1392,7 @@ def make_imu_observer_git(*, dirty: set[str] | None = None) -> tuple[FakeGit, by
         "src/gimbalctl/hardware/imu_stream.py",
         "tools/gimbal_imu_observer.py",
         "tools/release/deploy_imu_observer.py",
-        "deploy/pan-tilt-gimbal-imu-observer-release.conf",
+        "deploy/units/pan-tilt-gimbal-imu-observer-release.conf",
         release.IMU_OBSERVER_DEPLOYER,
     }
     return FakeGit(files, [("M", path) for path in sorted(changed_paths)], dirty=dirty), deployer_bytes
@@ -1542,12 +1542,12 @@ def test_component_map_pins_migration_and_refuses_initial_tft_deployers():
     release.validate_component_map()
     assert release.COMPONENTS["legacy-tft-migration"]["introduced_by"] == COMMIT
     assert release.component_for_path("tools/gimbal_tft_display.py") == "tft-status-deployer"
-    assert release.component_for_path("deploy/migrate-legacy-tft.sh") == "legacy-tft-migration"
+    assert release.component_for_path("deploy/installers/migrate-legacy-tft.sh") == "legacy-tft-migration"
     assert release.component_for_path(release.TFT_STATUS_DEPLOYER) == "tft-status-deployer"
     assert release.COMPONENTS["tft-status-deployer"]["supported"] is True
     for path, component_id in (
-        ("deploy/deploy-gimbal-tft-display.sh", "tft-display-deployer"),
-        ("deploy/deploy-gimbal-tft-status.sh", "tft-status-deployer"),
+        ("deploy/installers/deploy-gimbal-tft-display.sh", "tft-display-deployer"),
+        ("deploy/installers/deploy-gimbal-tft-status.sh", "tft-status-deployer"),
     ):
         assert release.component_for_path(path) == component_id
     assert release.COMPONENTS["tft-display-deployer"]["supported"] is False
@@ -1561,10 +1561,10 @@ def test_control_runtime_api_facade_and_local_panel_paths_have_explicit_owners()
     assert release.component_for_path("tools/control_runtime/encoder_poll_capture_routes.py") == "gimbal-control-runtime"
     assert release.component_for_path("tools/gimbal_camera_host.py") == "gimbal-control-runtime"
     assert release.component_for_path("src/gimbalctl/service/control_rpc.py") == "gimbal-api"
-    assert release.component_for_path("deploy/pan-tilt-gimbal-control.service") == "gimbal-api"
+    assert release.component_for_path("deploy/units/pan-tilt-gimbal-control.service") == "gimbal-api"
     assert release.component_for_path("tools/gimbal_control_api_facade.py") == "gimbal-api"
-    assert release.component_for_path("deploy/pan-tilt-gimbal-api.service.d/90-control-facade.conf") == "gimbal-api"
-    assert release.component_for_path("deploy/com.chenliangyu.pan-tilt-gimbal-panel.plist") == "local-panel"
+    assert release.component_for_path("deploy/units/pan-tilt-gimbal-api.service.d/90-control-facade.conf") == "gimbal-api"
+    assert release.component_for_path("deploy/config/com.chenliangyu.pan-tilt-gimbal-panel.plist") == "local-panel"
     assert release.component_for_path("web/gimbal_panel.html") == "tailnet-panel"
     assert release.component_for_path("web/gimbal_stop_requests.mjs") == "tailnet-panel"
     assert release.component_for_path("tools/reports/motion_speed_ladder_fetch.py") == "operator-tools"
@@ -1650,7 +1650,7 @@ def test_split_gimbal_api_paths_stay_unsupported_and_outside_monolithic_release(
     split_paths = {
         "src/gimbalctl/service/control_rpc.py",
         "tools/gimbal_control_core.py",
-        "deploy/pan-tilt-gimbal-control.service",
+        "deploy/units/pan-tilt-gimbal-control.service",
     }
     root = tmp_path / release.REPOSITORY_NAME
     root.mkdir()
@@ -2127,7 +2127,7 @@ def test_multi_component_commit_can_be_planned_as_separate_sealed_releases(
 
 
 def test_tft_migration_and_renderer_releases_share_one_target_transaction_lock() -> None:
-    script = (Path(__file__).parents[1] / "deploy" / "migrate-legacy-tft.sh").read_text(encoding="utf-8")
+    script = (Path(__file__).parents[1] / "deploy" / "installers" / "migrate-legacy-tft.sh").read_text(encoding="utf-8")
     lock = release.TFT_OPERATION_LOCK
 
     assert str(gimbal_tft_status_deploy.LOCK_PATH) == lock

@@ -4,7 +4,7 @@ import subprocess
 
 
 def test_fan_deployment_defaults_to_digital_mode_and_gates_supply_pwm() -> None:
-    script = Path(__file__).parents[1] / "deploy" / "deploy-gimbal-fan-control.sh"
+    script = Path(__file__).parents[1] / "deploy" / "installers" / "deploy-gimbal-fan-control.sh"
     text = script.read_text(encoding="utf-8")
 
     guard = 'GIMBAL_FAN_WIRING_CONFIRMED:-'
@@ -32,7 +32,7 @@ def test_fan_deployment_defaults_to_digital_mode_and_gates_supply_pwm() -> None:
 
 
 def test_fan_deployment_checks_motor_isolation_without_sampling_pwm_pin() -> None:
-    script = Path(__file__).parents[1] / "deploy" / "deploy-gimbal-fan-control.sh"
+    script = Path(__file__).parents[1] / "deploy" / "installers" / "deploy-gimbal-fan-control.sh"
     text = script.read_text(encoding="utf-8")
 
     assert "pinctrl get 17" in text
@@ -46,12 +46,12 @@ def test_fan_deployment_checks_motor_isolation_without_sampling_pwm_pin() -> Non
 
 
 def test_fan_deployment_script_has_valid_bash_syntax() -> None:
-    script = Path(__file__).parents[1] / "deploy" / "deploy-gimbal-fan-control.sh"
+    script = Path(__file__).parents[1] / "deploy" / "installers" / "deploy-gimbal-fan-control.sh"
     subprocess.run(["bash", "-n", str(script)], check=True)
 
 
 def test_pwm_deployment_refuses_without_fan_model_and_wiring_acknowledgement() -> None:
-    script = Path(__file__).parents[1] / "deploy" / "deploy-gimbal-fan-control.sh"
+    script = Path(__file__).parents[1] / "deploy" / "installers" / "deploy-gimbal-fan-control.sh"
     environment = os.environ.copy()
     environment.pop("GIMBAL_FAN_WIRING_CONFIRMED", None)
     environment["GIMBAL_FAN_OUTPUT"] = "pwm_sysfs"

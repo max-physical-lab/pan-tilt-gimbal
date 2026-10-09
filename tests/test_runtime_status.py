@@ -121,7 +121,7 @@ def test_runtime_status_requires_process_release_and_loaded_hashes_to_agree(
     loaded = {
         str(release_root / relative): digest
         for relative, digest in hashes.items()
-        if relative != "deploy/pan-tilt-gimbal-panel.service"
+        if relative != "deploy/units/pan-tilt-gimbal-panel.service"
     }
 
     monkeypatch.setattr(runtime_status, "COMPONENTS", configs)

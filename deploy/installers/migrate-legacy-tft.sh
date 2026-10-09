@@ -3,7 +3,7 @@ set -euo pipefail
 
 # One-time, reversible migration from the installed P900-labelled TFT stack to
 # the Pan-Tilt stack. This never touches CAN, GPIO17, motor commands, or reboots.
-repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 expected_target="chenliangyu@100.99.30.38"
 mode=apply
 target="$expected_target"
@@ -27,11 +27,11 @@ if [[ "$target" != "$expected_target" ]]; then
 fi
 
 cd "$repo_root"
-if [[ -n "$(git status --porcelain -- deploy/migrate-legacy-tft.sh)" ]]; then
+if [[ -n "$(git status --porcelain -- deploy/installers/migrate-legacy-tft.sh)" ]]; then
   printf 'Refusing to execute an uncommitted TFT migration deployer.\n' >&2
   exit 2
 fi
-git ls-files --error-unmatch deploy/migrate-legacy-tft.sh >/dev/null
+git ls-files --error-unmatch deploy/installers/migrate-legacy-tft.sh >/dev/null
 
 if [[ "$mode" == rollback ]]; then
   ssh -o BatchMode=yes -o ConnectTimeout=8 "$target" bash -s -- "$rollback_release_id" <<'REMOTE_ROLLBACK'
@@ -571,12 +571,12 @@ fi
 
 artifacts=(
   tools/gimbal_tft_display.py
-  deploy/pan-tilt-gimbal-tft-display.service
-  deploy/pan-tilt-gimbal-tft-backlight-on.sh
-  deploy/pan-tilt-gimbal-tft-backlight.service
-  deploy/pan-tilt-gimbal-st7789-config.txt
+  deploy/units/pan-tilt-gimbal-tft-display.service
+  deploy/host-scripts/pan-tilt-gimbal-tft-backlight-on.sh
+  deploy/units/pan-tilt-gimbal-tft-backlight.service
+  deploy/config/pan-tilt-gimbal-st7789-config.txt
 )
-for path in "${artifacts[@]}" deploy/migrate-legacy-tft.sh; do
+for path in "${artifacts[@]}" deploy/installers/migrate-legacy-tft.sh; do
   if [[ -n "$(git status --porcelain -- "$path")" ]]; then
     printf 'Refusing to deploy uncommitted TFT artifact: %s\n' "$path" >&2
     exit 2

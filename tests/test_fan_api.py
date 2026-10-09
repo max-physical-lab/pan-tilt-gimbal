@@ -135,7 +135,7 @@ def test_release_endpoint_reports_the_loaded_fan_runtime_artifacts() -> None:
     ) as response:
         release = json.load(response)["release"]
 
-    service_path = Path(__file__).parents[1] / "deploy" / "pan-tilt-gimbal-fan-api.service"
+    service_path = Path(__file__).parents[1] / "deploy" / "units" / "pan-tilt-gimbal-fan-api.service"
     service_digest = hashlib.sha256(service_path.read_bytes()).hexdigest()
     assert release["component"] == "fan-control"
     assert release["process_id"] > 0
@@ -282,7 +282,7 @@ def test_listener_retries_address_errors_without_stopping_temperature_control() 
 
 
 def test_fan_service_does_not_wait_for_network_or_tailscale_before_cooling() -> None:
-    service = (Path(__file__).parents[1] / "deploy" / "pan-tilt-gimbal-fan-api.service").read_text()
+    service = (Path(__file__).parents[1] / "deploy" / "units" / "pan-tilt-gimbal-fan-api.service").read_text()
     unit = service.split("[Service]", 1)[0]
 
     assert "After=local-fs.target systemd-modules-load.service" in unit

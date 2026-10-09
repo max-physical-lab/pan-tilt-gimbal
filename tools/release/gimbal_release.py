@@ -34,17 +34,17 @@ MANIFEST_SCHEMA = "pan-tilt-gimbal.release-manifest.v1"
 PREFLIGHT_SCHEMA = "pan-tilt-gimbal.release-preflight.v1"
 RECEIPT_SCHEMA = "pan-tilt-gimbal.release-receipt.v1"
 APPROVED_MIGRATION_COMMIT = "0da4b072d5a98b4a03a8f68528c6bd3863cfd8a7"
-APPROVED_MIGRATION_DEPLOYER_SHA256 = "5ec27399de71919f8c0c9b53311f8801830aa182c5b5c7b1d8e471244beae009"
+APPROVED_MIGRATION_DEPLOYER_SHA256 = "09abbb240d6fd93d0f255e38b6dd98a6d91fc8ccd63e33ff681230d6e13f0cf4"
 LYRA_HOST = "Lyra"
 LYRA_TARGET = "chenliangyu@100.99.30.38"
-MIGRATION_DEPLOYER = "deploy/migrate-legacy-tft.sh"
+MIGRATION_DEPLOYER = "deploy/installers/migrate-legacy-tft.sh"
 TFT_OPERATION_LOCK = "/run/lock/pan-tilt-gimbal-tft-operation.lock"
-TAILNET_PANEL_DEPLOYER = "deploy/deploy-gimbal-tailnet-panel.sh"
-APPROVED_TAILNET_PANEL_DEPLOYER_SHA256 = "56fec9d7f7519e0367a710bb06ce72b6947b738d4fc027b90bddf2174b40c89a"
-FAN_CONTROL_DEPLOYER = "deploy/deploy-gimbal-fan-api.sh"
+TAILNET_PANEL_DEPLOYER = "deploy/installers/deploy-gimbal-tailnet-panel.sh"
+APPROVED_TAILNET_PANEL_DEPLOYER_SHA256 = "0183189412f7af6dca422e032f64df24bf07a5b1d947d4877c0b2e00a9168f09"
+FAN_CONTROL_DEPLOYER = "deploy/installers/deploy-gimbal-fan-api.sh"
 FAN_CONTROL_ENGINE = "tools/release/deploy_fan_api.py"
-APPROVED_FAN_CONTROL_DEPLOYER_SHA256 = "fd6f3d6310a5cfd168a49eae6459ba442c2211b6f23560c8e1fcbb2add84d0cb"
-APPROVED_FAN_CONTROL_ENGINE_SHA256 = "344f72023b7ee8b1b35747fbbf70ee61d61fe733b558a407b1169c18db23e691"
+APPROVED_FAN_CONTROL_DEPLOYER_SHA256 = "8aa261e1833fbde5da17dd22fe54e2a3527a0ec67ce73f3b4737e319d9a21f47"
+APPROVED_FAN_CONTROL_ENGINE_SHA256 = "53118fcd800a9fc042f50c591760c4d4b21ee76cf58f6bcfa31ab4dc07a4ea17"
 FAN_CONTROL_ARTIFACTS = (
     "src/gimbalctl/__init__.py",
     "src/gimbalctl/hardware/__init__.py",
@@ -57,19 +57,19 @@ FAN_CONTROL_ARTIFACTS = (
     "tools/gimbal_fan_api.py",
     "tools/gimbal_fan_failsafe.py",
     FAN_CONTROL_ENGINE,
-    "deploy/pan-tilt-gimbal-fan-api.service",
-    "deploy/gimbal-nidec-pwm-overlay.dts",
-    "deploy/fan-pins.json",
+    "deploy/units/pan-tilt-gimbal-fan-api.service",
+    "deploy/config/gimbal-nidec-pwm-overlay.dts",
+    "deploy/config/fan-pins.json",
 )
-APPROVED_TFT_STATUS_DEPLOYER_SHA256 = "6e99217426369cc59282b9bbe4c4cc5f9ffbd906e491ec8947eadbd861c68c73"
-IMU_OBSERVER_DEPLOYER = "deploy/deploy-gimbal-imu-observer-release.sh"
-APPROVED_IMU_OBSERVER_DEPLOYER_SHA256 = "b40b06abd8cd15cedd0e7011d57f5af688b8237965cea6ed10862ed83ae613e5"
-CAMERA_STREAM_DEPLOYER = "deploy/deploy-gimbal-camera-stream-release.sh"
-APPROVED_CAMERA_STREAM_DEPLOYER_SHA256 = "fb876e817f826ce5f5e3a6bf9eae59c19428103cd2d020db806498f97acc1b45"
+APPROVED_TFT_STATUS_DEPLOYER_SHA256 = "bb9cf47d8b9728fda65d2c34531dadde4e5a649615a31b72d8806b016ab2d3fc"
+IMU_OBSERVER_DEPLOYER = "deploy/installers/deploy-gimbal-imu-observer-release.sh"
+APPROVED_IMU_OBSERVER_DEPLOYER_SHA256 = "d482eb7017396bf4df1d629b4cccbf1aeddcf5b68f92fc178d83d88169d88dd5"
+CAMERA_STREAM_DEPLOYER = "deploy/installers/deploy-gimbal-camera-stream-release.sh"
+APPROVED_CAMERA_STREAM_DEPLOYER_SHA256 = "f7aeafde82b0cd14ab3b80eaf6a76529b624f82545365b3c24dcd07132bfa6e8"
 CAMERA_STREAM_ENGINE = "tools/release/deploy_camera_stream.py"
-APPROVED_CAMERA_STREAM_ENGINE_SHA256 = "946dce7690303ee33bfc78eaed7bd7e051dcea27efcb3ba47fc8d7d14964aabf"
-CONTROL_RUNTIME_DEPLOYER = "deploy/deploy-gimbal-control-runtime-release.sh"
-APPROVED_CONTROL_RUNTIME_DEPLOYER_SHA256 = "ce8fe3e52d5a15ff726826416d4014982199f43b62fe245e4583732cb14002e1"
+APPROVED_CAMERA_STREAM_ENGINE_SHA256 = "5f4ee03c34dfa4aac946d7aabb3acafc88bf9dcce49d858b1b3ba6eaa702bf26"
+CONTROL_RUNTIME_DEPLOYER = "deploy/installers/deploy-gimbal-control-runtime-release.sh"
+APPROVED_CONTROL_RUNTIME_DEPLOYER_SHA256 = "b5b537d5b3aabde5f15ae0c15a74f8dd38ab96d33c8977c5c6c713f4db5a3a19"
 CONTROL_RUNTIME_ENGINE = "tools/release/deploy_control_runtime.py"
 APPROVED_CONTROL_RUNTIME_ENGINE_SHA256 = "f896d04baff58d7c5dc2e0f9c23c24d1c181c08a1fb5bdb734ccf1b9727ab306"
 FAILED_APPLY_OMITTED_CONTROL_ARTIFACT = "src/gimbalctl/phase1_study_tref_search.py"
@@ -242,8 +242,8 @@ CONTROL_RUNTIME_RUNTIME_CHECKS = frozenset(
     }
 )
 CAMERA_STREAM_ARTIFACTS = (
-    "deploy/pan-tilt-gimbal-camera.service",
-    "deploy/pan-tilt-gimbal-camera-mediamtx.yml",
+    "deploy/units/pan-tilt-gimbal-camera.service",
+    "deploy/config/pan-tilt-gimbal-camera-mediamtx.yml",
     "tools/gimbal_camera_stream_supervisor.py",
 )
 CAMERA_STREAM_PREFLIGHT_CHECKS = frozenset(
@@ -313,7 +313,7 @@ IMU_OBSERVER_ARTIFACTS = (
     "src/gimbalctl/service/release_identity.py",
     "tools/gimbal_imu_observer.py",
     "tools/release/deploy_imu_observer.py",
-    "deploy/pan-tilt-gimbal-imu-observer-release.conf",
+    "deploy/units/pan-tilt-gimbal-imu-observer-release.conf",
 )
 IMU_OBSERVER_PREFLIGHT_CHECKS = frozenset(
     {
@@ -444,7 +444,7 @@ TAILNET_PANEL_RUNTIME_ARTIFACTS = (
     "src/gimbalctl/service/__init__.py",
     "tools/release/deploy_tailnet_panel.py",
 )
-TAILNET_PANEL_UNIT = "deploy/pan-tilt-gimbal-panel.service"
+TAILNET_PANEL_UNIT = "deploy/units/pan-tilt-gimbal-panel.service"
 TAILNET_PANEL_ARTIFACTS = (*TAILNET_PANEL_RUNTIME_ARTIFACTS, TAILNET_PANEL_UNIT)
 TAILNET_PANEL_PREFLIGHT_CHECKS = frozenset(
     {
@@ -543,10 +543,10 @@ FAN_CONTROL_PRESERVED_SERVICES = frozenset(
 )
 MIGRATION_ARTIFACTS = (
     "tools/gimbal_tft_display.py",
-    "deploy/pan-tilt-gimbal-tft-display.service",
-    "deploy/pan-tilt-gimbal-tft-backlight-on.sh",
-    "deploy/pan-tilt-gimbal-tft-backlight.service",
-    "deploy/pan-tilt-gimbal-st7789-config.txt",
+    "deploy/units/pan-tilt-gimbal-tft-display.service",
+    "deploy/host-scripts/pan-tilt-gimbal-tft-backlight-on.sh",
+    "deploy/units/pan-tilt-gimbal-tft-backlight.service",
+    "deploy/config/pan-tilt-gimbal-st7789-config.txt",
 )
 TFT_STATUS_DEPLOYER = "tools/release/deploy_tft_status.py"
 TFT_DISPLAY_PACKAGE_ARTIFACTS = (
@@ -567,7 +567,7 @@ TFT_DISPLAY_PACKAGE_ARTIFACTS = (
 TFT_STATUS_ARTIFACTS = (
     "tools/gimbal_tft_display.py",
     TFT_STATUS_DEPLOYER,
-    "deploy/pan-tilt-gimbal-tft-display.service",
+    "deploy/units/pan-tilt-gimbal-tft-display.service",
     *TFT_DISPLAY_PACKAGE_ARTIFACTS,
 )
 TFT_STATUS_PREFLIGHT_CHECKS = frozenset(
@@ -1156,34 +1156,34 @@ GIMBAL_API_PATHS = {
     "src/gimbalctl/service/control_rpc.py",
     "tools/gimbal_control_core.py",
     "tools/gimbal_control_api_facade.py",
-    "deploy/pan-tilt-gimbal-control.service",
-    "deploy/pan-tilt-gimbal-api.service",
-    "deploy/pan-tilt-gimbal-api.service.d/90-control-facade.conf",
+    "deploy/units/pan-tilt-gimbal-control.service",
+    "deploy/units/pan-tilt-gimbal-api.service",
+    "deploy/units/pan-tilt-gimbal-api.service.d/90-control-facade.conf",
 }
 FAN_PATHS = {
     "src/gimbalctl/hardware/cooling_api.py",
     "src/gimbalctl/hardware/fan.py",
     "src/gimbalctl/hardware/fan_pins.py",
-    "deploy/fan-pins.json",
+    "deploy/config/fan-pins.json",
     "tools/gimbal_fan_api.py",
     FAN_CONTROL_ENGINE,
     "tools/gimbal_fan_failsafe.py",
-    "deploy/pan-tilt-gimbal-fan-api.service",
-    "deploy/gimbal-nidec-pwm-overlay.dts",
+    "deploy/units/pan-tilt-gimbal-fan-api.service",
+    "deploy/config/gimbal-nidec-pwm-overlay.dts",
     FAN_CONTROL_DEPLOYER,
-    "deploy/deploy-gimbal-fan-control.sh",
+    "deploy/installers/deploy-gimbal-fan-control.sh",
 }
 OBSERVER_PATHS = {
     "src/gimbalctl/hardware/imu.py",
     "src/gimbalctl/hardware/imu_stream.py",
     "tools/gimbal_imu_observer.py",
     "tools/release/deploy_imu_observer.py",
-    "deploy/pan-tilt-gimbal-imu-observer.service",
-    "deploy/pan-tilt-gimbal-imu-observer-release.conf",
+    "deploy/units/pan-tilt-gimbal-imu-observer.service",
+    "deploy/units/pan-tilt-gimbal-imu-observer-release.conf",
     IMU_OBSERVER_DEPLOYER,
-    "deploy/deploy-gimbal-imu-observer.sh",
+    "deploy/installers/deploy-gimbal-imu-observer.sh",
 }
-LOCAL_PANEL_PATHS = {"deploy/com.chenliangyu.pan-tilt-gimbal-panel.plist"}
+LOCAL_PANEL_PATHS = {"deploy/config/com.chenliangyu.pan-tilt-gimbal-panel.plist"}
 TAILNET_PANEL_PATHS = set(TAILNET_PANEL_ARTIFACTS) | {TAILNET_PANEL_DEPLOYER}
 OPERATOR_TOOL_PATHS = {
     "tools/diagnostics/can_probe.py",
@@ -1234,27 +1234,27 @@ EXPERIMENT_SOURCE_PATHS = {
     "src/gimbalctl/position_stream/mailbox.py",
 } | PHASE1_STUDY_SOURCE_PATHS
 GPIO_SAFETY_PATHS = {
-    "deploy/pan-tilt-gimbal-gpio-safe-off.service",
-    "deploy/pan-tilt-gimbal-gpio-safe-off.sh",
+    "deploy/units/pan-tilt-gimbal-gpio-safe-off.service",
+    "deploy/host-scripts/pan-tilt-gimbal-gpio-safe-off.sh",
 }
 NETWORK_WATCHDOG_PATHS = {
-    "deploy/pan-tilt-gimbal-network-watchdog.service",
-    "deploy/pan-tilt-gimbal-network-watchdog.timer",
-    "deploy/pan-tilt-gimbal-network-watchdog.sh",
+    "deploy/units/pan-tilt-gimbal-network-watchdog.service",
+    "deploy/units/pan-tilt-gimbal-network-watchdog.timer",
+    "deploy/host-scripts/pan-tilt-gimbal-network-watchdog.sh",
 }
 TAILSCALE_WATCHDOG_PATHS = {
-    "deploy/pan-tilt-gimbal-tailscale-watchdog.service",
-    "deploy/pan-tilt-gimbal-tailscale-watchdog.timer",
-    "deploy/pan-tilt-gimbal-tailscale-watchdog.sh",
+    "deploy/units/pan-tilt-gimbal-tailscale-watchdog.service",
+    "deploy/units/pan-tilt-gimbal-tailscale-watchdog.timer",
+    "deploy/host-scripts/pan-tilt-gimbal-tailscale-watchdog.sh",
 }
 CAMERA_PATHS = set(CAMERA_STREAM_ARTIFACTS) | {CAMERA_STREAM_DEPLOYER, CAMERA_STREAM_ENGINE}
 TFT_STATUS_PATHS = set(TFT_STATUS_ARTIFACTS)
 TFT_MIGRATION_PATHS = (set(MIGRATION_ARTIFACTS) - TFT_STATUS_PATHS) | {MIGRATION_DEPLOYER}
 RELEASE_TOOLING_PATHS = {
     "deploy/release-gimbal.sh",
-    "deploy/deploy-gimbal-api-atomic.sh",
-    "deploy/deploy-gimbal-imu-observer.sh",
-    "deploy/deploy-gimbal-serial-isolation.sh",
+    "deploy/installers/deploy-gimbal-api-atomic.sh",
+    "deploy/installers/deploy-gimbal-imu-observer.sh",
+    "deploy/installers/deploy-gimbal-serial-isolation.sh",
     CONTROL_RUNTIME_DEPLOYER,
     CONTROL_RUNTIME_ENGINE,
     "tools/release/gimbal_release.py",
@@ -1265,9 +1265,9 @@ RELEASE_TOOLING_PATHS = {
     "tests/test_gimbal_release.py",
     "docs/gimbal-release.md",
 }
-TFT_DISPLAY_DEPLOYER_PATHS = {"deploy/deploy-gimbal-tft-display.sh"}
-TFT_STATUS_DEPLOYER_PATHS = {"deploy/deploy-gimbal-tft-status.sh"}
-TFT_BACKLIGHT_DEPLOYER_PATHS = {"deploy/deploy-gimbal-tft-backlight.sh"}
+TFT_DISPLAY_DEPLOYER_PATHS = {"deploy/installers/deploy-gimbal-tft-display.sh"}
+TFT_STATUS_DEPLOYER_PATHS = {"deploy/installers/deploy-gimbal-tft-status.sh"}
+TFT_BACKLIGHT_DEPLOYER_PATHS = {"deploy/installers/deploy-gimbal-tft-backlight.sh"}
 RUNTIME_CONFIG_PATHS = {"pyproject.toml", "uv.lock"}
 REPOSITORY_METADATA_PATHS = {
     "AGENTS.md",
@@ -2004,7 +2004,7 @@ def build_manifest(
             base_renderer = git.file_at(base, "tools/gimbal_tft_display.py")
             if base_renderer is not None:
                 expected_current_renderer_sha256 = hashlib.sha256(base_renderer[1]).hexdigest()
-            base_unit = git.file_at(base, "deploy/pan-tilt-gimbal-tft-display.service")
+            base_unit = git.file_at(base, "deploy/units/pan-tilt-gimbal-tft-display.service")
             if base_unit is not None:
                 expected_current_unit_sha256 = hashlib.sha256(base_unit[1]).hexdigest()
         elif component_id == "gimbal-control-runtime":
