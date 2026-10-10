@@ -1,0 +1,228 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Barrel Phased Array Sim</title>
+<style>
+  body{margin:0;background:#111;color:#ddd;font:14px/1.4 system-ui,sans-serif}
+  #wrap{max-width:1100px;margin:0 auto;padding:12px}
+  canvas{width:100%;display:block;background:#000;cursor:crosshair}
+  #axial{cursor:default;margin-top:6px}
+  .row{display:flex;flex-wrap:wrap;gap:8px 24px;align-items:center;margin-top:10px}
+  label{display:flex;gap:8px;align-items:center}
+  input[type=range]{width:320px}
+  select{background:#2a2a2a;color:#ddd;border:1px solid #555;padding:4px 10px;border-radius:4px}
+  #metrics{margin-top:8px;font:13px ui-monospace,monospace;color:#fc4}
+  #info{color:#8ab;margin-top:6px}
+</style>
+</head>
+<body>
+<div id="wrap">
+  <canvas id="cv"></canvas>
+  <canvas id="axial" height="90"></canvas>
+  <div class="row">
+    <label>Focus x <input type="range" id="fx" min="175" max="280" value="200"><b id="fxv"></b></label>
+    <label>View <select id="view"><option value="energy">Peak energy</option><option value="field">Wave field</option></select></label>
+  </div>
+  <div id="metrics"></div>
+  <div id="info"></div>
+</div>
+<script>
+// Axisymmetric (x, r) FDTD: u_tt = c^2 (u_xx + u_rr + u_r / r). Axis is r = 0; view is mirrored.
+// Barrel along +x. Each layer is a disc of concentric ring elements (acoustically transparent).
+// The only user input is the focus position on the axis; everything else comes from design().
+const W = 400, H = 110, S = 2.5;
+const C = 0.5, K = C * C;
+const BX0 = 30, BX1 = 150, R = 60, WALL = 3;   // barrel rear / muzzle x, inner radius (fixed), wall thickness
+const RMAX_EL = R - 3;                         // outermost ring radius
+const PERIOD = 1400, SP = 28;
+
+// Auto-tuned design (offline search with the same solver; see per-focus scan):
+//  - f at the grid's upper limit: shortest wavelength = tightest spot
+//  - front layer flush with the muzzle: shortest focal distance = smallest F/D at the fixed diameter
+//  - amplitude ramps from 0 (rear layer) to 2 (front layer): rear layers are the farthest, so they get the least weight
+//  - quadratic phase ("Defocus") pre-compensates the low-Fresnel-number focal shift; tuned per focus position
+//  - 5 % wavelength spread from centre ring to outer ring flattens the sidelobes
+const DF_KNOTS = [[175, -1.5], [180, -1.75], [190, -3.25], [200, -4.5], [260, -4.5], [280, -4.75]];
+function design(fx) {
+  let df = DF_KNOTS[DF_KNOTS.length - 1][1];
+  for (let i = 1; i < DF_KNOTS.length; i++) {
+    const [x0, v0] = DF_KNOTS[i - 1], [x1, v1] = DF_KNOTS[i];
+    if (fx <= x1) { df = v0 + (v1 - v0) * Math.max(0, (fx - x0) / (x1 - x0)); break; }
+  }
+  return { f: 0.08, layers: 4, rings: 28, gap: 7, xFront: BX1 - 2, tilt: 1, defocus: df, ringSpread: 0.05 };
+}
+
+const cv = document.getElementById('cv'), ax = document.getElementById('axial');
+cv.width = W * S; cv.height = 2 * H * S;
+const ctx = cv.getContext('2d'), actx = ax.getContext('2d');
+const off = document.createElement('canvas'); off.width = W; off.height = 2 * H;
+const octx = off.getContext('2d'), img = octx.createImageData(W, 2 * H);
+
+const damp = new Float32Array(W * H), solid = new Uint8Array(W * H);
+for (let j = 0; j < H; j++) for (let x = 0; x < W; x++) {
+  const d = Math.min(x, W - 1 - x, H - 1 - j);
+  damp[j * W + x] = 1 - (d < SP ? 0.06 * Math.pow((SP - d) / SP, 2) : 0);
+  const inBack = x <= BX0 && j <= R + WALL - 1;
+  const inWall = x >= BX0 && x <= BX1 && j >= R && j < R + WALL;
+  if (inBack || inWall) solid[j * W + x] = 1;
+}
+
+const $ = id => document.getElementById(id);
+let u, up, un, energy, t, els = [], metrics = null;
+function reset() {
+  u = new Float32Array(W * H); up = new Float32Array(W * H); un = new Float32Array(W * H);
+  energy = new Float32Array(W * H); t = 0; metrics = null;
+}
+reset();
+
+function buildElements(fx) {
+  const p = design(fx), out = [];
+  for (let l = 0; l < p.layers; l++) {
+    const seen = new Set(), lf = 2 * l / (p.layers - 1) - 1;   // -1 rear .. +1 front
+    for (let i = 0; i < p.rings; i++) {
+      const j = Math.max(1, Math.round((i + 0.5) * RMAX_EL / p.rings));
+      if (seen.has(j)) continue; seen.add(j);
+      const rho = j / RMAX_EL;
+      out.push({
+        x: p.xFront - (p.layers - 1 - l) * p.gap, j,
+        a: Math.max(0, 1 + p.tilt * lf),
+        ph: p.defocus * rho * rho,
+        f: p.f * (1 + p.ringSpread * (2 * rho - 1)),
+      });
+    }
+  }
+  let dmax = 0;
+  for (const e of out) { e.dist = Math.hypot(fx - e.x, e.j); dmax = Math.max(dmax, e.dist); }
+  for (const e of out) e.d = (dmax - e.dist) / C;   // farthest elements fire first
+  return out;
+}
+
+function source(tau, f, ph) {
+  if (tau < 0) return 0;
+  const sg = 1.2 / f, t0 = 3 * sg;
+  return Math.sin(2 * Math.PI * f * tau + ph) * Math.exp(-Math.pow((tau - t0) / sg, 2));
+}
+
+// focal-spot metrics from the peak-hold energy map (amplitude = sqrt(energy)), sub-cell FWHM
+function computeMetrics() {
+  const a = i => Math.sqrt(energy[i]), x0 = BX1 + 8, x1 = W - SP - 1;
+  let m = 0, px = x0;
+  for (let x = x0; x <= x1; x++) if (a(x) > m) { m = a(x); px = x; }
+  if (m < 1e-6) return null;
+  const half = m / 2;
+  let xa = px, xb = px;
+  while (xa > x0 && a(xa) > half) xa--;
+  while (xb < x1 && a(xb) > half) xb++;
+  const xl = xa + (half - a(xa)) / (a(xa + 1) - a(xa) + 1e-12), xr = xb - (half - a(xb)) / (a(xb - 1) - a(xb) + 1e-12);
+  let j = 0; while (j < H - SP - 1 && a(j * W + px) > half) j++;
+  const lat = 2 * (j - 1 + (a((j - 1) * W + px) - half) / (a((j - 1) * W + px) - a(j * W + px) + 1e-12));
+  let k = j; while (k < H - SP - 1 && a((k + 1) * W + px) <= a(k * W + px)) k++;   // first null
+  let side = 0; for (let jj = k; jj < H - SP; jj++) side = Math.max(side, a(jj * W + px));
+  return { peak: m, px, axial: xr - xl, lateral: lat, side: 20 * Math.log10(Math.max(side, 1e-9) / m) };
+}
+
+function step() {
+  for (let j = 0; j < H - 1; j++) {
+    const row = j * W;
+    for (let x = 1; x < W - 1; x++) {
+      const i = row + x;
+      if (solid[i]) { un[i] = 0; continue; }
+      const lx = u[i - 1] + u[i + 1] - 2 * u[i];
+      const lr = j === 0 ? 4 * (u[i + W] - u[i])
+        : (u[i + W] - 2 * u[i] + u[i - W]) + (u[i + W] - u[i - W]) / (2 * j);
+      un[i] = (2 * u[i] - up[i] + K * (lx + lr)) * damp[i];
+    }
+  }
+  const tt = t % PERIOD;
+  if (tt === 0) { if (t > 0) metrics = computeMetrics(); energy.fill(0); }
+  for (const e of els) un[e.j * W + e.x] += 0.5 * e.a * source(tt - e.d, e.f, e.ph);
+  for (let i = 0; i < u.length; i++) {
+    const v = un[i] * un[i], d = energy[i] * 0.9995;
+    energy[i] = v > d ? v : d;
+  }
+  const tmp = up; up = u; u = un; un = tmp; t++;
+}
+
+function render(view) {
+  const d = img.data;
+  let emax = 1e-6;
+  if (view === 'energy') for (let j = 0; j < H; j++) for (let x = BX1 + 3; x < W - SP; x++) emax = Math.max(emax, energy[j * W + x]);
+  for (let y = 0; y < 2 * H; y++) {
+    const j = y < H ? H - 1 - y : y - H;
+    for (let x = 0; x < W; x++) {
+      const i = j * W + x, p = (y * W + x) * 4;
+      let r, g, b;
+      if (solid[i]) { r = g = b = 80; }
+      else if (view === 'field') {
+        const v = Math.max(-1, Math.min(1, u[i] * 2));
+        if (v >= 0) { r = 255 * v; g = 60 * v; b = 0; } else { r = 0; g = 90 * -v; b = 255 * -v; }
+      } else {
+        const v = Math.min(1, Math.sqrt(energy[i] / emax));
+        r = Math.min(255, v * 765); g = Math.min(255, Math.max(0, v * 3 - 1) * 255); b = Math.min(255, Math.max(0, v * 3 - 2) * 255);
+      }
+      d[p] = r; d[p + 1] = g; d[p + 2] = b; d[p + 3] = 255;
+    }
+  }
+  octx.putImageData(img, 0, 0);
+  ctx.imageSmoothingEnabled = true;
+  ctx.drawImage(off, 0, 0, W * S, 2 * H * S);
+  ctx.fillStyle = '#ffd24a';
+  for (const e of els) if (e.a > 0) for (const sgn of [-1, 1]) ctx.fillRect(e.x * S - 1, (H + sgn * (e.j + 0.5)) * S - 2, 3, 4);
+  ctx.strokeStyle = 'rgba(255,255,255,.25)'; ctx.setLineDash([4, 4]);
+  ctx.beginPath(); ctx.moveTo(0, H * S); ctx.lineTo(W * S, H * S); ctx.stroke(); ctx.setLineDash([]);
+  const fx = +$('fx').value * S, fy = H * S;
+  ctx.strokeStyle = '#4f4'; ctx.lineWidth = 1.5;
+  ctx.beginPath(); ctx.arc(fx, fy, 9, 0, 7); ctx.moveTo(fx - 14, fy); ctx.lineTo(fx + 14, fy); ctx.moveTo(fx, fy - 14); ctx.lineTo(fx, fy + 14); ctx.stroke();
+  ctx.lineWidth = 1;
+  renderAxial();
+}
+
+// peak energy along the axis (r = 0), x > muzzle
+function renderAxial() {
+  const aw = ax.width = W * S, ah = ax.height;
+  actx.fillStyle = '#000'; actx.fillRect(0, 0, aw, ah);
+  let m = 1e-9;
+  for (let x = BX1 + 3; x < W - SP; x++) m = Math.max(m, energy[x]);
+  actx.strokeStyle = '#fc4'; actx.beginPath();
+  for (let x = BX1 + 3; x < W - SP; x++) {
+    const y = ah - 6 - (ah - 14) * Math.sqrt(energy[x] / m);
+    x === BX1 + 3 ? actx.moveTo(x * S, y) : actx.lineTo(x * S, y);
+  }
+  actx.stroke();
+  const fx = +$('fx').value * S;
+  actx.strokeStyle = '#4f4'; actx.beginPath(); actx.moveTo(fx, 0); actx.lineTo(fx, ah); actx.stroke();
+  actx.fillStyle = '#999'; actx.font = '12px system-ui'; actx.fillText('on-axis peak amplitude (normalized)', 8, 14);
+}
+
+function refresh() {
+  const fx = +$('fx').value, p = design(fx), lam = C / p.f;
+  els = buildElements(fx);
+  $('fxv').textContent = fx;
+  $('info').textContent = `auto-tuned: λ = ${lam.toFixed(2)} cells, ${p.layers} layers × ${p.rings} rings, layer pitch ${p.gap}, front layer at the muzzle, ` +
+    `defocus phase ${p.defocus.toFixed(2)} rad | barrel Ø = ${(2 * R / lam).toFixed(1)} λ | focal distance from muzzle = ${(fx - BX1)} cells (${((fx - BX1) / lam).toFixed(1)} λ) | click the field to move the focus`;
+}
+$('fx').addEventListener('input', () => { refresh(); reset(); });
+cv.addEventListener('pointerdown', ev => {
+  const r = cv.getBoundingClientRect();
+  const x = Math.round((ev.clientX - r.left) / r.width * W);
+  $('fx').value = Math.max(+$('fx').min, Math.min(+$('fx').max, x)); refresh(); reset();
+});
+setInterval(() => {
+  const m = metrics;
+  $('metrics').textContent = m
+    ? `peak amp ${m.peak.toFixed(1)} @ x=${m.px} (target ${$('fx').value}) | axial FWHM ${m.axial.toFixed(1)} cells | lateral FWHM ${m.lateral.toFixed(1)} cells | first sidelobe ${m.side.toFixed(1)} dB`
+    : 'metrics: waiting for the first pulse to finish…';
+}, 300);
+refresh();
+
+function loop() {
+  for (let k = 0; k < 3; k++) step();
+  render($('view').value);
+  requestAnimationFrame(loop);
+}
+loop();
+</script>
+</body>
+</html>
