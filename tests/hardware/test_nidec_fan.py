@@ -686,14 +686,14 @@ def read_channel(chip: Path, channel: int) -> tuple[int, int, int]:
 def test_hardware_pwm_programs_the_channel_and_routes_the_pin(tmp_path: Path) -> None:
     pwm, chip, log = make_pwm(tmp_path)
     pwm.set_pin(13, 0.25)
-    assert read_channel(chip, 1) == (50_000, 12_500, 1)  # 20 kHz by default
+    assert read_channel(chip, 1) == (20_000, 5_000, 1)  # the fixed 50 kHz carrier
     assert log == ["gpio13:a0"]
     status = pwm.pin_status(13)
     assert status["mode"] == "pwm" and status["function"] == "PWM0_1" and status["channel"] == 1
-    assert status["frequency_hz"] == 20_000 and status["period_ns"] == 50_000
+    assert status["frequency_hz"] == 50_000 and status["period_ns"] == 20_000
     assert status["effective_fraction"] == 0.25 and status["error"] is None
     pwm.set_pin(13, 1.0)
-    assert read_channel(chip, 1) == (50_000, 50_000, 1)
+    assert read_channel(chip, 1) == (20_000, 20_000, 1)
     assert log == ["gpio13:a0"]  # already routed; no extra pinctrl call
 
 
@@ -705,18 +705,18 @@ def test_hardware_pwm_forces_a_zero_request_low_and_resumes_the_channel(tmp_path
     assert pwm.pin_status(13)["mode"] == "low" and pwm.pin_status(13)["effective_fraction"] == 0.0
     assert read_channel(chip, 1)[1] == 0
     pwm.set_pin(13, 0.4)
-    assert log[-1] == "gpio13:a0" and read_channel(chip, 1)[1] == 20_000
+    assert log[-1] == "gpio13:a0" and read_channel(chip, 1)[1] == 8_000
 
 
 def test_pins_sharing_a_channel_run_at_the_larger_request_but_stop_independently(tmp_path: Path) -> None:
     pwm, chip, log = make_pwm(tmp_path)
     pwm.set_pin(13, 0.3)
     pwm.set_pin(19, 0.8)
-    assert read_channel(chip, 1)[1] == 40_000  # the shared channel follows the larger demand
+    assert read_channel(chip, 1)[1] == 16_000  # the shared channel follows the larger demand
     assert pwm.pin_status(13)["shared_with"] == [19]
     assert pwm.pin_status(13)["effective_fraction"] == 0.8
     pwm.set_pin(19, 0.0)  # stopping one pin drops only that pin
-    assert log[-1] == "gpio19:low" and read_channel(chip, 1)[1] == 15_000
+    assert log[-1] == "gpio19:low" and read_channel(chip, 1)[1] == 6_000
     pwm.set_pin(13, 0.0)
     assert read_channel(chip, 1)[1] == 0 and pwm.pin_status(13)["mode"] == "low"
 
@@ -725,7 +725,7 @@ def test_independent_channels_keep_independent_duty(tmp_path: Path) -> None:
     pwm, chip, _ = make_pwm(tmp_path)
     pwm.set_pin(18, 0.2)  # channel 0
     pwm.set_pin(13, 0.9)  # channel 1
-    assert read_channel(chip, 0)[1] == 10_000 and read_channel(chip, 1)[1] == 45_000
+    assert read_channel(chip, 0)[1] == 4_000 and read_channel(chip, 1)[1] == 18_000
 
 
 def test_hardware_pwm_validates_pins_and_duty_and_reports_a_missing_peripheral(tmp_path: Path) -> None:
@@ -775,9 +775,9 @@ def test_hardware_pwm_fan_output_scales_duty_and_starts_at_full(tmp_path: Path) 
     pwm, chip, log = make_pwm(tmp_path)
     output = HardwarePwmFanOutput(19, pwm)
     assert output.driver == "linux_pwm_sysfs" and output.variable_speed is True
-    assert output.read_duty() == 255 and read_channel(chip, 1)[1] == 50_000
+    assert output.read_duty() == 255 and read_channel(chip, 1)[1] == 20_000
     assert output.set_duty(0) == 0 and log[-1] == "gpio19:low"
-    assert output.set_duty(51) == 51 and read_channel(chip, 1)[1] == 10_000
+    assert output.set_duty(51) == 51 and read_channel(chip, 1)[1] == 4_000
     with pytest.raises(ValueError):
         output.set_duty(256)
     output.close()

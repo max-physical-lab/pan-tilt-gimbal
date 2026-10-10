@@ -22,8 +22,10 @@ NIDEC_TACH_PULSES_PER_REVOLUTION = 1
 # Bench result: the fan's blue PWM input follows a 10 Hz open-drain PWM linearly and FG stays clean;
 # push-pull hardware PWM edges couple into FG.
 NIDEC_SPEED_CONTROL_MODES = ("pwm_wire", "on_off")
-# Fixed carrier of the Q2 MOSFET gate (Pi board fan) on the hardware PWM peripheral.
-FAN_PWM_HZ = 20000
+# Fixed carrier of the Q2 MOSFET gate (Pi board fan) on the hardware PWM peripheral. The PWM block
+# runs from a 50 MHz clock (20 ns per count), so 50 kHz is the highest carrier that still gives a
+# whole 1000-count (10-bit) period; it is far above hearing and the period is never rewritten at runtime.
+FAN_PWM_HZ = 50000
 HARDWARE_PWM_DRIVER = "bcm2835-pwm"
 GPIO_OPEN_DRAIN_FLAGS = 0x6
 TACH_WINDOW_SECONDS = 2.0
