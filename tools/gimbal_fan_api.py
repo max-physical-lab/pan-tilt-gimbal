@@ -19,6 +19,7 @@ from gimbalctl.hardware.cooling_api import COMMANDS, KINDS, CoolingHistory, appl
 from gimbalctl.hardware.fan import FanController, NidecFanController  # noqa: E402
 from gimbalctl.hardware.fan_constants import PWM_PERIOD_NS  # noqa: E402
 from gimbalctl.hardware.gpio import GpioError  # noqa: E402
+from gimbalctl.hardware.power_monitor import PowerMonitor, load_power_config  # noqa: E402
 from gimbalctl.service.release_identity import runtime_release_identity  # noqa: E402
 
 LISTENER_RETRY_SECONDS = 2.0
@@ -29,10 +30,12 @@ RUNTIME_IDENTITY = runtime_release_identity(
     artifact_paths=(
         ROOT / "src/gimbalctl/hardware/fan.py",
         ROOT / "src/gimbalctl/hardware/gpio.py",
+        ROOT / "src/gimbalctl/hardware/power_monitor.py",
         ROOT / "src/gimbalctl/service/release_identity.py",
         ROOT / "tools/gimbal_fan_failsafe.py",
         ROOT / "deploy/units/pan-tilt-gimbal-fan-api.service",
         ROOT / "deploy/config/gimbal-nidec-pwm-overlay.dts",
+        ROOT / "deploy/config/power-monitor.json",
     ),
 )
 
@@ -47,6 +50,13 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path.startswith("/api/cooling/"):
             self._get_cooling(path)
+            return
+        if path == "/api/power/status":
+            monitor = getattr(self.server, "power_monitor", None)
+            if monitor is None:
+                self._json(HTTPStatus.SERVICE_UNAVAILABLE, {"status": "error", "message": "power monitor unavailable"})
+                return
+            self._json(HTTPStatus.OK, {"status": "ok", "power": monitor.status()})
             return
         if path == "/api/nidec-fan/status":
             controller = getattr(self.server, "nidec_controller", None)
@@ -259,6 +269,7 @@ def main() -> int:
     controller = FanController(state_path=args.state_dir / "settings.json")
     nidec_controller = NidecFanController(state_path=args.state_dir / "nidec-settings.json")
     controller.nidec_controller = nidec_controller  # type: ignore[attr-defined]
+    controller.power_monitor = start_power_monitor()  # type: ignore[attr-defined]
     try:
         # Start local CPU-temperature control before waiting for the network-only
         # HTTP listener. The Tailscale address may not exist yet during boot.
@@ -275,8 +286,23 @@ def main() -> int:
     finally:
         for history in getattr(controller, "cooling_histories", {}).values():
             history.close()
+        power_monitor = getattr(controller, "power_monitor", None)
+        if power_monitor is not None:
+            power_monitor.close()
         nidec_controller.close()
         controller.close()
+
+
+def start_power_monitor() -> PowerMonitor | None:
+    """Power read-back is optional: a bad config or missing chip must never stop thermal control."""
+
+    try:
+        monitor = PowerMonitor(load_power_config())
+        monitor.start()
+        return monitor
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        print(f"[pan-tilt-gimbal-fan-api] power monitor disabled: {exc}", file=sys.stderr, flush=True)
+        return None
 
 
 def serve_with_retry(
@@ -296,6 +322,7 @@ def serve_with_retry(
             server.controller = controller  # type: ignore[attr-defined]
             server.nidec_controller = getattr(controller, "nidec_controller", None)  # type: ignore[attr-defined]
             server.cooling_histories = getattr(controller, "cooling_histories", {})  # type: ignore[attr-defined]
+            server.power_monitor = getattr(controller, "power_monitor", None)  # type: ignore[attr-defined]
             print(
                 f"Shared cooling API listening on http://{host}:{port}; "
                 "GPIO17/CAN are not used",

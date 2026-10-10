@@ -1,0 +1,10 @@
+{
+  "bus": 1,
+  "address": "0x40",
+  "shunt_ohm": 0.1,
+  "channels": [
+    {"id": "fan", "label": "Nidec 風扇", "invert": true},
+    {"id": "motor_1", "label": "馬達 1", "invert": false},
+    {"id": "motor_2", "label": "馬達 2", "invert": false}
+  ]
+}

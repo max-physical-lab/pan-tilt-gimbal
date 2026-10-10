@@ -97,6 +97,7 @@ RUNTIME_PATHS = (
     "web/system/labels.mjs",
     "web/system/link-card.mjs",
     "web/system/model.mjs",
+    "web/system/power-card.mjs",
     "web/system/page.mjs",
     "web/system/releases-card.mjs",
     "web/system/system.css",

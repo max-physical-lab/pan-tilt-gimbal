@@ -29,6 +29,7 @@ export function createSystemModel() {
     const [motor, host] = await Promise.allSettled(['motor', 'host'].map(kind => api.get(`/api/cooling/${kind}/status`)));
     return {motor: settled(motor)?.cooling ?? null, host: settled(host)?.cooling ?? null};
   }, 2000);
+  const power = createPoller(() => api.get('/api/power/status'), 1000);
   const verdict = createStore(null);
 
   function recompute() {
@@ -44,8 +45,8 @@ export function createSystemModel() {
   for (const source of [status.store, link.store, cooling.store, display]) source.subscribe(recompute);
 
   return {
-    status: status.store, link: link.store, releases: releases.store, cooling: cooling.store, display, verdict,
-    start() { for (const poller of [status, link, releases, cooling]) poller.start(); },
-    stop() { for (const poller of [status, link, releases, cooling]) poller.stop(); },
+    status: status.store, link: link.store, releases: releases.store, cooling: cooling.store, power: power.store, display, verdict,
+    start() { for (const poller of [status, link, releases, cooling, power]) poller.start(); },
+    stop() { for (const poller of [status, link, releases, cooling, power]) poller.stop(); },
   };
 }

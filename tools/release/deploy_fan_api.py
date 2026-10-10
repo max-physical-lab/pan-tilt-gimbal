@@ -62,6 +62,7 @@ ARTIFACT_PATHS = (
     "src/gimbalctl/hardware/fan_outputs.py",
     "src/gimbalctl/hardware/fan_sensors.py",
     "src/gimbalctl/hardware/fan_pins.py",
+    "src/gimbalctl/hardware/power_monitor.py",
     "src/gimbalctl/hardware/gpio.py",
     "src/gimbalctl/service/release_identity.py",
     "tools/gimbal_fan_api.py",
@@ -70,6 +71,7 @@ ARTIFACT_PATHS = (
     "deploy/units/pan-tilt-gimbal-fan-api.service",
     "deploy/config/gimbal-nidec-pwm-overlay.dts",
     "deploy/config/fan-pins.json",
+    "deploy/config/power-monitor.json",
 )
 PINS_RELATIVE_PATH = "deploy/config/fan-pins.json"
 PINS_MODULE_RELATIVE_PATH = "src/gimbalctl/hardware/fan_pins.py"

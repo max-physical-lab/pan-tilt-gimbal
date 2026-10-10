@@ -47,6 +47,7 @@ FAN_CONTROL_ARTIFACTS = (
     "src/gimbalctl/hardware/fan_outputs.py",
     "src/gimbalctl/hardware/fan_sensors.py",
     "src/gimbalctl/hardware/fan_pins.py",
+    "src/gimbalctl/hardware/power_monitor.py",
     "src/gimbalctl/hardware/gpio.py",
     "src/gimbalctl/service/release_identity.py",
     "tools/gimbal_fan_api.py",
@@ -55,6 +56,7 @@ FAN_CONTROL_ARTIFACTS = (
     "deploy/units/pan-tilt-gimbal-fan-api.service",
     "deploy/config/gimbal-nidec-pwm-overlay.dts",
     "deploy/config/fan-pins.json",
+    "deploy/config/power-monitor.json",
 )
 CONTROL_RUNTIME_ARTIFACTS = (
     "src/gimbalctl/__init__.py",
@@ -290,6 +292,7 @@ TAILNET_PANEL_RUNTIME_ARTIFACTS = (
     "web/system/labels.mjs",
     "web/system/link-card.mjs",
     "web/system/model.mjs",
+    "web/system/power-card.mjs",
     "web/system/page.mjs",
     "web/system/releases-card.mjs",
     "web/system/system.css",
@@ -369,7 +372,9 @@ FAN_PATHS = {
     "src/gimbalctl/hardware/fan_outputs.py",
     "src/gimbalctl/hardware/fan_sensors.py",
     "src/gimbalctl/hardware/fan_pins.py",
+    "src/gimbalctl/hardware/power_monitor.py",
     "deploy/config/fan-pins.json",
+    "deploy/config/power-monitor.json",
     "tools/gimbal_fan_api.py",
     FAN_CONTROL_ENGINE,
     "tools/gimbal_fan_failsafe.py",

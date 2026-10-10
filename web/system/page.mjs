@@ -4,6 +4,7 @@ import {mountEventsCard} from './events-card.mjs';
 import {mountHealthCard} from './health-card.mjs';
 import {mountLinkCard} from './link-card.mjs';
 import {createSystemModel} from './model.mjs';
+import {mountPowerCard} from './power-card.mjs';
 import {mountReleasesCard} from './releases-card.mjs';
 
 const DOT = {ok: 'open', warn: 'stale', bad: 'bad', idle: 'idle'};
@@ -14,18 +15,20 @@ export function mountSystemPage(root) {
   const pill = h('span', {class: 'pill'});
   const reasons = h('ul', {class: 'reasons'});
   const checks = h('section', {class: 'tiles checks'});
-  const cards = Object.fromEntries(['display', 'link', 'health', 'releases', 'events'].map(name => [name, h('section', {class: 'card'})]));
+  const cards = Object.fromEntries(['display', 'link', 'health', 'releases', 'power', 'events'].map(name => [name, h('section', {class: 'card'})]));
 
   root.append(
     h('header', {class: 'bar'}, h('h1', {}, '系統總覽'), pill), reasons, checks,
     h('div', {class: 'card-grid'}, cards.display, cards.link),
     h('div', {class: 'card-grid'}, cards.health, cards.releases),
+    cards.power,
     cards.events,
   );
   mountDisplayCard(cards.display, {model});
   mountLinkCard(cards.link, {model});
   mountHealthCard(cards.health, {model});
   mountReleasesCard(cards.releases, {model});
+  mountPowerCard(cards.power, {model});
   mountEventsCard(cards.events, {model});
 
   model.verdict.subscribe(verdict => {
