@@ -16,8 +16,6 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Callable
 
-from gimbalctl.hardware.fan_pins import NIDEC_SPEED_CONTROL
-from gimbalctl.hardware.fan_pins import hardware_pwm_pin
 from gimbalctl.hardware.gpio import GpioError, PinctrlLine
 
 from gimbalctl.hardware.fan_constants import (
@@ -544,14 +542,7 @@ class NidecFanController(FanController):
         output_error: str | None = None
         if output is None:
             try:
-                self._nidec_output = NidecFanOutput(
-                    power_gate=self._power_gate_line,
-                    speed_control=(
-                        "on_off"
-                        if NIDEC_SPEED_CONTROL == "gate_pwm" and hardware_pwm_pin(NIDEC_POWER_GPIO) is None
-                        else NIDEC_SPEED_CONTROL
-                    ),
-                )
+                self._nidec_output = NidecFanOutput(power_gate=self._power_gate_line)
                 selected_output: FanOutput = self._nidec_output
             except GpioError as exc:
                 output_error = str(exc)
@@ -598,13 +589,6 @@ class NidecFanController(FanController):
         self._tachometer.close()
         self._tachometer_b.close()
 
-    def set_gate_frequency(self, frequency_hz: int) -> dict[str, object]:
-        if self._nidec_output is None:
-            raise GpioError("Nidec output is unavailable")
-        with self._lock:
-            self._nidec_output.set_gate_frequency(frequency_hz)
-            return self.status()
-
     def set_manual_pwm_duty_ns(self, duty_ns: int) -> dict[str, object]:
         if isinstance(duty_ns, bool) or not isinstance(duty_ns, int) or not 0 <= duty_ns <= PWM_PERIOD_NS:
             raise ValueError(f"duty_ns must be an integer from 0 to {PWM_PERIOD_NS}")
@@ -616,10 +600,6 @@ class NidecFanController(FanController):
             self._manual_duty_percent = round(duty_ns * 100 / PWM_PERIOD_NS)
             self._requested_duty_percent = duty_ns * 100 / PWM_PERIOD_NS
             self._failsafe = False
-            if self._nidec_output is not None and self._speed_control() == "gate_pwm":
-                # Moving the slider means "run at this speed"; a stopped Q3
-                # would otherwise swallow the command silently.
-                self._nidec_output.set_power_enabled(True)
             self._apply_pwm_duty_ns_locked(duty_ns)
             self._last_updated_at = self._clock()
             return self.status()
@@ -671,8 +651,6 @@ class NidecFanController(FanController):
         status["speed_control"] = self._speed_control()
         if self._speed_control() == "pwm_wire":
             status["feedback"] = f"GPIO{NIDEC_PWM_GPIO} PWM read-back plus GPIO{NIDEC_TACH_GPIO}/GPIO{NIDEC_TACH_B_GPIO} Fan A/B tachometers"
-        elif self._speed_control() == "gate_pwm":
-            status["feedback"] = f"GPIO{NIDEC_POWER_GPIO} Q3 gate PWM command only; fan speed and RPM are not measured"
         else:
             status["feedback"] = f"GPIO{NIDEC_POWER_GPIO} Q3 gate read-back only; fan speed and RPM are not measured"
         status["manual_pwm_duty_ns"] = (
@@ -691,16 +669,6 @@ class NidecFanController(FanController):
         if isinstance(gate, dict) and isinstance(gate.get("enabled"), bool):
             if self._speed_control() == "on_off":
                 status["duty_percent"] = 100.0 if gate["enabled"] else 0.0
-            elif self._speed_control() == "gate_pwm":
-                # The PWM channel's effective duty is what Q3 really sees: a shared channel
-                # runs at the larger request, and a forced-low pin conducts nothing.
-                pwm = gate.get("pwm")
-                effective = pwm.get("effective_fraction") if isinstance(pwm, dict) else None
-                status["duty_percent"] = (
-                    round(float(effective) * 100, 6)
-                    if gate["enabled"] and isinstance(effective, (int, float))
-                    else 0.0
-                )
         applied_duty = status.get("duty_percent")
         status["enabled"] = (
             status["powered"]
@@ -710,9 +678,7 @@ class NidecFanController(FanController):
         )
         status["power_cutoff"] = f"GPIO{NIDEC_POWER_GPIO} Q3 opens the shared low-side motor-current return for both fans"
         status["duty_feedback"] = (
-            f"GPIO{NIDEC_POWER_GPIO} gate-PWM duty and thread state; no speed read-back"
-            if self._speed_control() == "gate_pwm"
-            else f"GPIO{NIDEC_PWM_GPIO} duty-cycle nanoseconds, gate state, and Fan A FG are read back separately"
+            f"GPIO{NIDEC_PWM_GPIO} duty-cycle nanoseconds, gate state, and Fan A FG are read back separately"
         )
         return status
 
@@ -743,7 +709,7 @@ class NidecFanController(FanController):
 
 
 # Motor cooling with no readable probe holds a low airflow instead of full speed.
-NIDEC_DEFAULT_SETTINGS = FanSettings(failsafe_duty_percent=20)
+NIDEC_DEFAULT_SETTINGS = FanSettings(failsafe_duty_percent=100)
 
 
 def _load_nidec_profile(path: Path) -> tuple[FanSettings, bool, str | None]:

@@ -67,11 +67,10 @@ Pi 的 GND 共地，否則 PWM 與 FG 都沒有共同參考。Q3 關閉時，風
 ## API
 
 - `GET /api/fan/status`、`POST /api/fan/mode`、`POST /api/fan/settings`：Pi 風扇。
-**目前以風扇自身 PWM 線調速（2026-10-06）：**`fan_pins.py` 的 `NIDEC_SPEED_CONTROL = "pwm_wire"`：藍線（GPIO19）以
+**以風扇自身 PWM 線調速（2026-10-06）：**藍線（GPIO19）以
 10 Hz 開漏軟體 PWM（`gimbal-nidec-pwm` overlay）調速，黃線（GPIO21）回讀 FG（上升緣、內部上拉、不去彈跳），
 `NIDEC_TACH_ENABLED = True`。先前「風扇 PWM 輸入無效、FG 只有雜訊」的診斷來自風扇與 Pi 沒有共地以及推挽
-PWM 邊緣串擾，不是風扇本身壞了；共地並改用低頻開漏 PWM 後曲線近乎線性。`"gate_pwm"`（Q3 閘極硬體 PWM）與
-`"on_off"` 仍可選，但 `gate_pwm` 會讓 deployer 另外寫入硬體 PWM 的 `pwm`／`pwm-2chan` overlay。
+PWM 邊緣串擾，不是風扇本身壞了；共地並改用低頻開漏 PWM 後曲線近乎線性。
 Q3（GPIO26，Pin 37）在 `pwm_wire` 下只作電源切斷閘。若風扇改為直接接穩定 12 V、不經 Q3，「停止」要靠
 速度拉桿拉到約 12% 以下（風扇不轉）。服務停止時 `ExecStopPost` 的 failsafe 把 PWM 線放開（全速）並導通 Q3。
 

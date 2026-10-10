@@ -59,7 +59,7 @@ def test_motor_view_lists_both_fans_and_hides_q3() -> None:
 def test_host_view_is_a_mosfet_without_tachometers() -> None:
     view = cooling_view("host", {"mode": "off", "driver": "gpio_on_off", "pin": 18})
     assert view["mode"] == "stop" and view["actuator"] == "mosfet_onoff" and view["fans"] == []
-    assert view["frequency_hz"] is None and view["frequency_choices_hz"] == []
+    assert view["frequency_hz"] is None
 
 
 def test_status_mode_duty_and_settings_route_to_the_right_controller() -> None:

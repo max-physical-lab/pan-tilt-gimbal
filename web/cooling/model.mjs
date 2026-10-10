@@ -69,7 +69,6 @@ export function createCoolingModel(kind, {base = '', api = createApi(base)} = {}
     stop() { stream?.close(); },
     setMode: mode => send('mode', {mode}),
     setDuty: sendDuty,
-    setFrequency: hz => send('frequency', {hz}),
     saveSettings: settings => send('settings', settings),
     newGroup() { group += 1; },
     clear() { samples.clear(); group = 0; },

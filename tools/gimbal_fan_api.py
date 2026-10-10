@@ -184,7 +184,6 @@ class Handler(BaseHTTPRequestHandler):
             "/api/nidec-fan/duty",
             "/api/nidec-fan/pwm",
             "/api/nidec-fan/power",
-            "/api/nidec-fan/gate-frequency",
             "/api/nidec-fan/settings",
         }:
             self._json(HTTPStatus.NOT_FOUND, {"status": "error", "message": "not found"})
@@ -220,11 +219,6 @@ class Handler(BaseHTTPRequestHandler):
                 if not isinstance(enabled, bool):
                     raise TypeError("enabled must be a JSON boolean")
                 fan = controller.set_power_enabled(enabled)
-            elif path == "/api/nidec-fan/gate-frequency":
-                hz = payload.get("hz")
-                if isinstance(hz, bool) or not isinstance(hz, int):
-                    raise TypeError("hz must be an integer number of hertz")
-                fan = controller.set_gate_frequency(hz)
             else:
                 fan = controller.update_settings(payload)
             self._json(HTTPStatus.OK, {"status": "ok", "fan": fan})

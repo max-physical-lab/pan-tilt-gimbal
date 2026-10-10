@@ -28,7 +28,7 @@ def main(argv: list[str] | None = None) -> int:
         outputs.append(("Pi board", default_fan_output))
     if args.all or args.nidec:
         # Plain Q3 on/off through pinctrl: a failsafe must not depend on the
-        # gate-PWM thread or hold a libgpiod line after it exits.
+        # PWM thread or hold a libgpiod line after it exits.
         outputs.append(("Nidec pair", lambda: NidecFanOutput(speed_control="on_off")))
 
     failed = False

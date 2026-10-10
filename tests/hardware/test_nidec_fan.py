@@ -213,7 +213,7 @@ def test_power_gate_command_preserves_pwm_and_takes_output_out_of_auto(tmp_path:
     )
     try:
         status = controller.set_mode("auto")
-        assert status["requested_duty_percent"] == 20  # no probe: the low failsafe airflow
+        assert status["requested_duty_percent"] == 100  # no probe: the failsafe runs the fans at full speed
         assert status["power_gate"]["enabled"] is True  # type: ignore[index]
         assert pwm.duty_ns == PWM_PERIOD_NS  # the 2 s startup kick still spins the fans at full first
 
@@ -728,21 +728,6 @@ def test_independent_channels_keep_independent_duty(tmp_path: Path) -> None:
     assert read_channel(chip, 0)[1] == 10_000 and read_channel(chip, 1)[1] == 45_000
 
 
-def test_hardware_pwm_frequency_menu_reprograms_every_active_channel(tmp_path: Path) -> None:
-    pwm, chip, _ = make_pwm(tmp_path)
-    pwm.set_pin(13, 0.5)
-    pwm.set_pin(18, 0.25)
-    pwm.set_frequency(1000)
-    assert read_channel(chip, 1) == (1_000_000, 500_000, 1)
-    assert read_channel(chip, 0) == (1_000_000, 250_000, 1)
-    pwm.set_frequency(25_000)
-    assert read_channel(chip, 1) == (40_000, 20_000, 1)
-    for bad in (100, 150, 30_000, True, 20_000.0, "20000"):
-        with pytest.raises(ValueError):
-            pwm.set_frequency(bad)  # type: ignore[arg-type]
-    assert pwm.frequency_hz == 25_000
-
-
 def test_hardware_pwm_validates_pins_and_duty_and_reports_a_missing_peripheral(tmp_path: Path) -> None:
     pwm, _, _ = make_pwm(tmp_path)
     for pin in (21, 26):
@@ -797,95 +782,6 @@ def test_hardware_pwm_fan_output_scales_duty_and_starts_at_full(tmp_path: Path) 
         output.set_duty(256)
     output.close()
     assert log[-1] == "gpio19:high"
-
-
-def _gate_pwm_controller(tmp_path: Path, *, other_fan: bool = False):
-    from gimbalctl.hardware.fan_outputs import HardwarePwmPin
-
-    pwm, chip, log = make_pwm(tmp_path)
-    events: list[str] = []
-    fake_pwm = FakePwm(events)
-    output = NidecFanOutput(
-        pwm=fake_pwm,  # type: ignore[arg-type]
-        power_gate=FakePowerGate(events, enabled=False),  # type: ignore[arg-type]
-        speed_control="gate_pwm",
-        gate_pwm=HardwarePwmPin(13, pwm),
-    )
-    controller = NidecFanController(
-        state_path=tmp_path / "missing-profile.json",
-        w1_root=tmp_path / "w1",
-        output=output,
-        tachometer=FakeTachometer(),  # type: ignore[arg-type]
-    )
-    return pwm, chip, log, fake_pwm, output, controller
-
-
-def test_gate_pwm_output_scales_speed_by_conduction_fraction(tmp_path: Path) -> None:
-    pwm, chip, log, fake_pwm, output, controller = _gate_pwm_controller(tmp_path)
-    try:
-        assert output.speed_control == "gate_pwm" and output.variable_speed is True
-        assert fake_pwm.duty == 255  # the fan's own PWM input stays released
-        status = controller.set_manual_pwm_duty_ns(PWM_PERIOD_NS // 4)
-        assert status["mode"] == "manual"
-        # moving the speed slider also runs the gate, so a stopped Q3 cannot swallow it
-        assert status["power_gate"]["enabled"] is True  # type: ignore[index]
-        assert status["duty_percent"] == 25.0
-        status = controller.set_power_enabled(False)
-        assert status["duty_percent"] == 0.0
-        status = controller.set_manual_pwm_duty_ns(PWM_PERIOD_NS // 4)
-        assert status["power_gate"]["enabled"] is True and status["duty_percent"] == 25.0  # type: ignore[index]
-        status = controller.set_power_enabled(True)
-        assert status["power_gate"]["enabled"] is True  # type: ignore[index]
-        assert status["duty_percent"] == 25.0 and status["pwm_duty_cycle_ns"] == PWM_PERIOD_NS // 4
-        assert read_channel(chip, 1) == (50_000, 12_500, 1)
-        assert status["control_capability"] == "variable_speed" and status["speed_control"] == "gate_pwm"
-        gate_pwm = status["power_gate"]["pwm"]  # type: ignore[index]
-        assert gate_pwm["function"] == "PWM0_1" and gate_pwm["frequency_hz"] == 20_000
-        assert "not measured" in status["feedback"]
-        assert fake_pwm.duty == 255 and fake_pwm.duty_ns == PWM_PERIOD_NS
-        status = controller.set_manual_pwm_duty_ns(PWM_PERIOD_NS)
-        assert status["duty_percent"] == 100.0
-        status = controller.set_power_enabled(False)
-        assert status["duty_percent"] == 0.0 and status["enabled"] is False
-        assert log[-1] == "gpio13:low"
-    finally:
-        controller.close()
-    assert log[-1] == "gpio13:high"  # closing the service leaves the fans on
-
-
-def test_shared_channel_reports_the_duty_q3_actually_receives(tmp_path: Path) -> None:
-    from gimbalctl.hardware.fan_outputs import HardwarePwmFanOutput
-
-    pwm, chip, log, _, _, controller = _gate_pwm_controller(tmp_path)
-    cpu = HardwarePwmFanOutput(19, pwm)
-    try:
-        controller.set_manual_pwm_duty_ns(PWM_PERIOD_NS // 4)
-        status = controller.set_power_enabled(True)
-        assert status["duty_percent"] == 100.0  # the CPU fan started at full on the same channel
-        cpu.set_duty(51)
-        status = controller.status()
-        assert status["duty_percent"] == 25.0 and status["power_gate"]["pwm"]["shared_with"] == [19]  # type: ignore[index]
-        cpu.set_duty(255)
-        assert controller.status()["duty_percent"] == 100.0
-    finally:
-        cpu.close()
-        controller.close()
-
-
-def test_gate_pwm_auto_failsafe_runs_full_and_frequency_follows_the_menu(tmp_path: Path) -> None:
-    pwm, chip, _, _, _, controller = _gate_pwm_controller(tmp_path)
-    try:
-        status = controller.set_mode("auto")  # no probes and no curve
-        assert status["failsafe"] is True
-        assert status["requested_duty_percent"] == 20 and status["duty_percent"] == 20.0
-        assert read_channel(chip, 1) == (50_000, 10_000, 1)
-        status = controller.set_gate_frequency(5000)
-        assert status["power_gate"]["pwm"]["frequency_hz"] == 5000  # type: ignore[index]
-        assert read_channel(chip, 1) == (200_000, 40_000, 1)
-        with pytest.raises(ValueError):
-            controller.set_gate_frequency(250)
-    finally:
-        controller.close()
 
 
 def test_w1_poll_is_paced_instead_of_reading_back_to_back(tmp_path: Path) -> None:

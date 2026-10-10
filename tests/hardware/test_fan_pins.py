@@ -97,8 +97,7 @@ def test_service_and_deployer_share_one_pwm_period(tmp_path: Path) -> None:
     deploy._set_pins(ROOT)
 
 
-def test_hardware_pwm_pins_map_to_channels_and_overlay_functions(monkeypatch: pytest.MonkeyPatch) -> None:
-    from gimbalctl.hardware import fan_pins
+def test_hardware_pwm_pins_map_to_channels_and_overlay_functions() -> None:
     from gimbalctl.hardware.fan_pins import HARDWARE_PWM_PINS, FanPins, hardware_pwm_overlay, hardware_pwm_pin
 
     assert hardware_pwm_pin(13) == (1, 0, 4) and hardware_pwm_pin(19) == (1, 5, 2)
@@ -108,13 +107,6 @@ def test_hardware_pwm_pins_map_to_channels_and_overlay_functions(monkeypatch: py
     assert (pins.cpu_fan, pins.nidec_pwm, pins.nidec_tach, pins.nidec_tach_b, pins.nidec_power_gate) == (18, 19, 21, 20, 26)
     # The Nidec fans take speed over their own open-drain PWM input; only the host fan's Q2 gate
     # (GPIO18) is routed to the PWM0 peripheral.
-    assert fan_pins.NIDEC_SPEED_CONTROL == "pwm_wire"
     assert hardware_pwm_overlay(pins) == ("pwm", {"pin": 18, "func": 2})
     assert hardware_pwm_overlay(FanPins(cpu_fan=19)) == ("pwm", {"pin": 19, "func": 2})
-    monkeypatch.setattr(fan_pins, "NIDEC_SPEED_CONTROL", "gate_pwm")
-    assert hardware_pwm_overlay(FanPins(nidec_power_gate=13, cpu_fan=19)) == (
-        "pwm-2chan",
-        {"pin": 13, "func": 4, "pin2": 19, "func2": 2},
-    )
     assert hardware_pwm_overlay(FanPins(nidec_power_gate=21, cpu_fan=26)) is None
-    assert hardware_pwm_overlay(FanPins(nidec_power_gate=18, cpu_fan=26)) == ("pwm", {"pin": 18, "func": 2})

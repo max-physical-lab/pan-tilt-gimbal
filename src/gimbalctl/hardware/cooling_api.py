@@ -15,14 +15,14 @@ from pathlib import Path
 from typing import Any, Callable
 
 from gimbalctl.hardware.fan import FanController
-from gimbalctl.hardware.fan_constants import NIDEC_GATE_PWM_HZ_CHOICES, NIDEC_PWM_GPIO, PWM_PERIOD_NS
+from gimbalctl.hardware.fan_constants import NIDEC_PWM_GPIO, PWM_PERIOD_NS
 from gimbalctl.hardware.fan_outputs import hardware_pwm
 
 KINDS = ("motor", "host")
 MOTOR_STALL_PERCENT = 12  # bench: the Nidec fans stop at or below ~10-12 % duty
 MODES = {"auto": "auto", "full": "on", "stop": "off"}
 MODE_NAMES = {"on": "full", "off": "stop"}
-COMMANDS = ("mode", "duty", "settings", "frequency")
+COMMANDS = ("mode", "duty", "settings")
 HISTORY_SECONDS = 3600.0
 HISTORY_INTERVAL_SECONDS = 0.5
 HISTORY_MAX_POINTS = 900
@@ -70,7 +70,7 @@ def cooling_view(kind: str, fan: dict[str, Any]) -> dict[str, Any]:
     if kind == "motor":
         view.update(
             actuator="pwm_wire", gpio=NIDEC_PWM_GPIO, frequency_hz=round(1e9 / PWM_PERIOD_NS, 3),
-            frequency_choices_hz=[], stall_percent=MOTOR_STALL_PERCENT,
+            stall_percent=MOTOR_STALL_PERCENT,
             fans=[_fan_view("A", fan.get("tachometer") or {}), _fan_view("B", fan.get("tachometer_b") or {})],
         )
         return view
@@ -78,7 +78,6 @@ def cooling_view(kind: str, fan: dict[str, Any]) -> dict[str, Any]:
     view.update(
         actuator="mosfet_pwm" if hardware else "mosfet_onoff", gpio=fan.get("pin"),
         frequency_hz=hardware_pwm().frequency_hz if hardware else None,
-        frequency_choices_hz=list(NIDEC_GATE_PWM_HZ_CHOICES) if hardware else [],
         stall_percent=None, fans=[],
     )
     return view
@@ -101,12 +100,6 @@ def apply_command(kind: str, action: str, controller: FanController, payload: di
         return controller.set_manual_duty(round(duty))
     if action == "settings":
         return controller.update_settings(payload)
-    if action == "frequency" and kind == "host":
-        hz = payload.get("hz")
-        if isinstance(hz, bool) or not isinstance(hz, int):
-            raise TypeError("hz must be an integer number of hertz")
-        hardware_pwm().set_frequency(hz)
-        return controller.status()
     raise LookupError("not found")
 
 

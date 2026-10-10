@@ -481,22 +481,6 @@ def test_release_tree_is_flushed_before_it_becomes_current(
     assert tree in synced and tree / "tools" in synced
 
 
-GATE_PWM_PINS = {
-    "cpu_fan": 19,
-    "nidec_pwm": 23,
-    "nidec_tach": 18,
-    "nidec_tach_b": 22,
-    "nidec_power_gate": 13,
-    "nidec_probes": 16,
-}
-
-
-def _use_gate_pwm_pins(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pins: dict[str, int] = GATE_PWM_PINS) -> None:
-    _write_release_pins(tmp_path / "release", pins)
-    deploy._set_pins(tmp_path / "release")
-    monkeypatch.setattr(deploy._PINS_MODULE, "NIDEC_SPEED_CONTROL", "gate_pwm")
-
-
 def test_shipped_wiring_routes_the_open_drain_pin_and_the_host_fan_gate(tmp_path: Path) -> None:
     config = tmp_path / "config.txt"
     config.write_text("dtparam=audio=on\n", encoding="utf-8")
@@ -510,30 +494,6 @@ def test_shipped_wiring_routes_the_open_drain_pin_and_the_host_fan_gate(tmp_path
     assert "dtoverlay=pwm,pin=18,func=2" in text
 
 
-def test_boot_config_routes_both_fan_pins_to_the_pwm_peripheral(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    _use_gate_pwm_pins(tmp_path, monkeypatch)
-    config = tmp_path / "config.txt"
-    config.write_text("dtparam=audio=on\n", encoding="utf-8")
-
-    deploy._append_boot_config(config, w1_already_configured=False)
-
-    text = config.read_text(encoding="utf-8")
-    assert "dtoverlay=pwm-2chan,pin=13,func=4,pin2=19,func2=2" in text
-    assert text.index("gimbal-nidec-pwm") < text.index("pwm-2chan") < text.index("w1-gpio")
-    assert deploy._config_contains_overlay_params(config, "pwm-2chan", {"pin": 13, "func": 4, "pin2": 19, "func2": 2})
-    assert not deploy._config_contains_overlay_params(config, "pwm-2chan", {"pin": 12})
-    assert not deploy._config_contains_overlay_params(config, "pwm", {"pin": 13})
-
-
-def test_one_hardware_fan_pin_uses_the_single_channel_overlay(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    _use_gate_pwm_pins(tmp_path, monkeypatch, {**SWAPPED, "nidec_power_gate": 13})
-    assert deploy._hardware_pwm_overlay() == ("pwm", {"pin": 13, "func": 4})
-    config = tmp_path / "config.txt"
-    config.write_text("", encoding="utf-8")
-    deploy._append_boot_config(config, w1_already_configured=False)
-    assert "dtoverlay=pwm,pin=13,func=4" in config.read_text(encoding="utf-8")
-
-
 def test_no_hardware_fan_pin_needs_no_pwm_overlay(tmp_path: Path) -> None:
     _write_release_pins(tmp_path, SWAPPED)
     deploy._set_pins(tmp_path)
@@ -545,24 +505,21 @@ def test_no_hardware_fan_pin_needs_no_pwm_overlay(tmp_path: Path) -> None:
     assert deploy._hardware_pwm_overlay_active() is True  # nothing is required
 
 
-def test_pwm_overlay_outside_the_managed_block_is_refused_and_the_stock_overlay_must_exist(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    _use_gate_pwm_pins(tmp_path, monkeypatch)
+def test_pwm_overlay_outside_the_managed_block_is_refused_and_the_stock_overlay_must_exist(tmp_path: Path) -> None:
     config = tmp_path / "boot" / "config.txt"
     overlays = tmp_path / "boot" / "overlays"
     overlays.mkdir(parents=True)
     config.write_text(
-        f"{deploy.CONFIG_BEGIN}\n[all]\ndtoverlay=pwm-2chan,pin=13,func=4,pin2=19,func2=2\n{deploy.CONFIG_END}\n",
+        f"{deploy.CONFIG_BEGIN}\n[all]\ndtoverlay=pwm,pin=18,func=2\n{deploy.CONFIG_END}\n",
         encoding="utf-8",
     )
     deploy._validate_config(config, overlays)  # the managed block is ours to rewrite
     config.write_text("dtoverlay=pwm,pin=18,func=2\n", encoding="utf-8")
     with pytest.raises(deploy.DeployError, match="pwm overlay outside"):
         deploy._validate_config(config, overlays)
-    with pytest.raises(deploy.DeployError, match="pwm-2chan overlay is not installed"):
+    with pytest.raises(deploy.DeployError, match="pwm overlay is not installed"):
         deploy._validate_hardware_pwm_overlay(overlays)
-    (overlays / "pwm-2chan.dtbo").write_bytes(b"dtbo")
+    (overlays / "pwm.dtbo").write_bytes(b"dtbo")
     deploy._validate_hardware_pwm_overlay(overlays)
 
 
