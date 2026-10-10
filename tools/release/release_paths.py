@@ -400,6 +400,7 @@ OBSERVER_PATHS = {
 LOCAL_PANEL_PATHS = {"deploy/config/com.chenliangyu.pan-tilt-gimbal-panel.plist"}
 TAILNET_PANEL_PATHS = set(TAILNET_PANEL_ARTIFACTS) | {TAILNET_PANEL_DEPLOYER}
 OPERATOR_TOOL_PATHS = {
+    "tools/phased_array_sim.html",
     "tools/diagnostics/__init__.py",
     "tools/reports/__init__.py",
     "tools/diagnostics/can_probe.py",
@@ -599,7 +600,7 @@ def component_for_path(path: str) -> str:
         return "documentation"
     if path.startswith("cad/"):
         return "cad-assets"
-    if path.startswith("experiments/"):
+    if path.startswith(("experiments/", "research_notes/")):
         return "experiment-evidence"
     if path in RETIRED_PATH_COMPONENTS:
         return RETIRED_PATH_COMPONENTS[path]
