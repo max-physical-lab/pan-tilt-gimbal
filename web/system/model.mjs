@@ -29,7 +29,7 @@ export function createSystemModel() {
     const [motor, host] = await Promise.allSettled(['motor', 'host'].map(kind => api.get(`/api/cooling/${kind}/status`)));
     return {motor: settled(motor)?.cooling ?? null, host: settled(host)?.cooling ?? null};
   }, 2000);
-  const power = createPoller(() => api.get('/api/power/status'), 1000);
+  const power = createPoller(() => api.get('/api/power-monitor/status'), 1000);
   const verdict = createStore(null);
 
   function recompute() {

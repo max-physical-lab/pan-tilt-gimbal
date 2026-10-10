@@ -51,7 +51,7 @@ class Handler(BaseHTTPRequestHandler):
         if path.startswith("/api/cooling/"):
             self._get_cooling(path)
             return
-        if path == "/api/power/status":
+        if path == "/api/power-monitor/status":
             monitor = getattr(self.server, "power_monitor", None)
             if monitor is None:
                 self._json(HTTPStatus.SERVICE_UNAVAILABLE, {"status": "error", "message": "power monitor unavailable"})

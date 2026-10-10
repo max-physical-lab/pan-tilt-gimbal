@@ -67,7 +67,7 @@ Pi 的 GND 共地，否則 PWM 與 FG 都沒有共同參考。Q3 關閉時，風
 ## API
 
 - `GET /api/fan/status`、`POST /api/fan/mode`、`POST /api/fan/settings`：Pi 風扇。
-- `GET /api/power/status`：INA3221（I²C1 0x40，三路高側分流）的電壓／電流／功率讀回。通道名稱、分流阻值與 IN+/IN− 接反的符號補正都在 `deploy/config/power-monitor.json`；取樣在獨立執行緒，晶片缺失或匯流排錯誤只回 `available:false` 與原因，不影響溫控。這是暫存器讀回，不是校正過的儀器。系統總覽頁的「電壓／電流／功率」卡片讀這個端點。
+- `GET /api/power-monitor/status`：INA3221（I²C1 0x40，三路高側分流）的電壓／電流／功率讀回。通道名稱、分流阻值與 IN+/IN− 接反的符號補正都在 `deploy/config/power-monitor.json`；取樣在獨立執行緒，晶片缺失或匯流排錯誤只回 `available:false` 與原因，不影響溫控。這是暫存器讀回，不是校正過的儀器。系統總覽頁的「電壓／電流／功率」卡片讀這個端點。
 **以風扇自身 PWM 線調速（2026-10-06）：**藍線（GPIO19）以
 10 Hz 開漏軟體 PWM（`gimbal-nidec-pwm` overlay）調速，黃線（GPIO21）回讀 FG（上升緣、內部上拉、不去彈跳），
 `NIDEC_TACH_ENABLED = True`。先前「風扇 PWM 輸入無效、FG 只有雜訊」的診斷來自風扇與 Pi 沒有共地以及推挽
