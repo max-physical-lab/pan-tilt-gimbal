@@ -534,6 +534,7 @@ class Observer(CaptureHandlerMixin, SamplingMixin):
                             "motor_commands": "none",
                         },
                     )
+                    self.sample_stream.note_discontinuity()
                     self._sample_loop(sensor)
                     sensor.restore()
                     sensor.i2c.close()

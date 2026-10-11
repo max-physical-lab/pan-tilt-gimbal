@@ -216,12 +216,16 @@ def test_settings_payloads_reject_unknown_keys_and_non_objects() -> None:
         PowerRateSettings.from_mapping([10])
 
 
-def test_800hz_needs_the_fast_bus_and_is_refused_at_100khz() -> None:
-    PowerRateSettings(read_hz=800).validate_for_bus(400_000)
+def test_800hz_needs_the_fast_bus_and_only_two_fast_channels() -> None:
+    fast = load_power_config(ROOT / CONFIG_RELATIVE_PATH).fast_count
+    assert fast == 2  # the motors; the fan channel is slow
+    PowerRateSettings(read_hz=800).validate_for_bus(400_000, fast)
     with pytest.raises(ValueError, match="I2C bus"):
-        PowerRateSettings(read_hz=800).validate_for_bus(100_000)
-    PowerRateSettings(read_hz=200).validate_for_bus(100_000)
-    assert PowerRateSettings(read_hz=800).occupancy(400_000) <= i2c_budget.INA3221_BUS_SHARE
+        PowerRateSettings(read_hz=800).validate_for_bus(100_000, fast)
+    with pytest.raises(ValueError, match="I2C bus"):
+        PowerRateSettings(read_hz=800).validate_for_bus(400_000, 3)  # all three would starve the IMU
+    PowerRateSettings(read_hz=200).validate_for_bus(100_000, fast)
+    assert PowerRateSettings(read_hz=800).occupancy(400_000, fast) <= i2c_budget.INA3221_BUS_SHARE
 
 
 def test_rate_persists_atomically_and_defaults_when_absent(tmp_path: Path) -> None:
@@ -317,3 +321,54 @@ def test_ina3221_register_access_is_self_addressed_rdwr_transfers(monkeypatch) -
     assert device.read_register(0x01) == -1520  # 0xFA10 as signed 16-bit
     assert transfers[0] == [(0x40, 0, 3, bytes((0x00, 0x70, 0x0F)))]
     assert transfers[1] == [(0x40, 0, 1, b"\x01"), (0x40, power_monitor.I2C_M_RD, 2, b"\xfa\x10")]
+
+
+def test_a_brief_stall_is_caught_up_but_a_long_one_reanchors_the_schedule() -> None:
+    class StallingDevice(FakeDevice):
+        def __init__(self) -> None:
+            super().__init__({0x01: raw(5), 0x02: raw(1000), 0x03: raw(5), 0x04: raw(1000), 0x05: raw(5), 0x06: raw(1000)})
+            self.cycle = 0
+
+        def read_register(self, register):
+            if register == 0x03:  # the first fast channel, read every cycle
+                self.cycle += 1
+                if self.cycle == 20:
+                    time.sleep(0.012)  # a few periods at 500 Hz: catch up
+                if self.cycle == 60:
+                    time.sleep(0.2)  # far beyond the catch-up limit: re-anchor
+            return super().read_register(register)
+
+    device = StallingDevice()
+    monitor = make_monitor(device, bus_hz=400_000, settings=PowerRateSettings(read_hz=200), interval=0.002)
+    monitor.start()
+    try:
+        wait_for(lambda: monitor.status()["sampling"]["cycles"] > 150, timeout=5)
+        sampling = monitor.status()["sampling"]
+    finally:
+        monitor.close()
+    assert sampling["late_cycles"] >= 1
+    assert sampling["missed_deadlines"] == 1
+
+
+def test_slow_channel_is_refreshed_at_the_slow_rate_while_fast_channels_are_read_every_cycle() -> None:
+    device = FakeDevice({})
+    monitor = make_monitor(device, bus_hz=400_000, settings=PowerRateSettings(read_hz=800), interval=0.002)
+    reads: list[int] = []
+    original = device.read_register
+    device.read_register = lambda register: (reads.append(register), original(register))[1]  # type: ignore[method-assign]
+    monitor.start()
+    try:
+        wait_for(lambda: monitor.status()["sampling"]["cycles"] > 100)
+        status = monitor.status()
+    finally:
+        monitor.close()
+    fan, motor_1, motor_2 = (reads.count(register) for register in (0x01, 0x03, 0x05))
+    assert motor_1 > 5 * fan > 0 and motor_2 > 5 * fan
+    assert [channel["id"] for channel in status["channels"]] == ["fan", "motor_1", "motor_2"]
+    assert status["channels"][0]["amps"] == 0.1  # the held slow value still reaches the status
+    assert status["rate"]["fast_channels"] == ["motor_1", "motor_2"]
+
+
+def test_config_marks_the_fan_channel_slow_and_defaults_the_rest_fast() -> None:
+    config = load_power_config(ROOT / CONFIG_RELATIVE_PATH)
+    assert [(c.id, c.fast) for c in config.channels] == [("fan", False), ("motor_1", True), ("motor_2", True)]

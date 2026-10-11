@@ -163,3 +163,18 @@ def test_http_sse_endpoint_streams_samples_and_exposes_read_only_health() -> Non
         server.server_close()
         thread.join(timeout=2)
         time.sleep(0.02)
+
+
+def test_a_declared_restart_does_not_count_as_lost_samples() -> None:
+    from gimbalctl.hardware.imu import ImuSample
+    from gimbalctl.hardware.imu_stream import ImuSampleBroadcaster
+
+    broadcaster = ImuSampleBroadcaster()
+    sample = lambda t: ImuSample(monotonic=t, gyro_dps=(0, 0, 0), accel_g=(0, 0, 1), gyro_monotonic=t, accel_monotonic=t)  # noqa: E731
+    broadcaster.publish(sample(1.0))
+    broadcaster.publish(sample(1.5))  # a real half-second hole
+    assert broadcaster.snapshot()["gyro_gap_estimate"] > 0
+    counted = broadcaster.snapshot()["gyro_gap_estimate"]
+    broadcaster.note_discontinuity()
+    broadcaster.publish(sample(3.0))  # after a deliberate restart
+    assert broadcaster.snapshot()["gyro_gap_estimate"] == counted

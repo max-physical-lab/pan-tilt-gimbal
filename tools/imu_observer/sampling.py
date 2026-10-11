@@ -63,7 +63,8 @@ class SamplingMixin:
     @staticmethod
     def _new_fifo_stats() -> dict[str, Any]:
         return {"sets": 0, "batches": 0, "overruns": 0, "max_backlog_sets": 0,
-                "max_batch_sets": 0, "late_batches": 0, "measured_odr_hz": None}
+                "max_batch_sets": 0, "late_batches": 0, "measured_odr_hz": None,
+                "max_loop_gap_ms": 0.0, "max_window_close_ms": 0.0}
 
     def get_settings(self) -> dict[str, Any]:
         return {"status": "ok", **self.rate_settings.as_dict(), "bus_clock_hz": self.bus_hz,
@@ -212,10 +213,13 @@ class SamplingMixin:
         clock = FifoClock(ODR_NOMINAL_HZ[settings.odr_hz])
         reducer = BoxcarReducer(settings.decimation)
         period = settings.batch_ms / 1000.0
+        sensor.reset_fifo()  # sets queued during start-up settling are old; time them from an empty FIFO
         stats = self._fifo_stats = self._new_fifo_stats()
-        next_read = next_housekeeping = time.monotonic()
+        next_read = next_housekeeping = previous_start = time.monotonic()
         while not self.stop_event.is_set() and not self.reconfigure_event.is_set():
             now = time.monotonic()
+            stats["max_loop_gap_ms"] = max(stats["max_loop_gap_ms"], round(1000 * (now - previous_start), 2))
+            previous_start = now
             if now >= next_housekeeping:
                 self._handle_capture_request()
                 self._close_orphaned_capture_if_needed()
@@ -241,6 +245,7 @@ class SamplingMixin:
                     self._ingest(sample)
             now = time.monotonic()
             self._close_window_if_due(now)
+            stats["max_window_close_ms"] = max(stats["max_window_close_ms"], round(1000 * (time.monotonic() - now), 2))
             next_read += period
             delay = next_read - now
             if delay > 0:

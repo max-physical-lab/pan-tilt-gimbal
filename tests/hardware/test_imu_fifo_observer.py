@@ -214,7 +214,7 @@ def test_fifo_overrun_resets_the_fifo_and_discards_a_partial_average(tmp_path) -
     )
     subscriber = instance.sample_stream.subscribe()
     instance._sample_loop(sensor)
-    assert sensor.resets == 1
+    assert sensor.resets == 2  # one flush when the loop starts, one for the overrun
     assert instance.rate_status()["fifo"]["overruns"] == 1
     assert subscriber.qsize() == 2  # decimation 2: the pre-overrun half average was dropped
 

@@ -133,6 +133,12 @@ class ImuSampleBroadcaster:
                     subscriber.dropped_samples = getattr(subscriber, "dropped_samples", 0) + 1  # type: ignore[attr-defined]
             return payload
 
+    def note_discontinuity(self) -> None:
+        """A deliberate sensor restart (rate change, re-init) is not lost data: do not count its gap."""
+        with self._lock:
+            self._last_gyro_at = None
+            self._last_accel_at = None
+
     def subscribe(self) -> queue.Queue[tuple[dict[str, Any], int]]:
         with self._lock:
             if len(self._subscribers) >= self.max_subscribers:

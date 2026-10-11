@@ -10,8 +10,9 @@ The sampler runs in its own thread and only reads: a missing chip or a bus error
 The read rate is an operator setting (``PowerRateSettings``). Each rate maps to a fixed
 averaging / conversion-time profile written to the chip so that it converts at least as fast as
 it is read; a faster read rate therefore trades current resolution for bandwidth. The INA3221
-has no register auto-increment, so every cycle reads the three shunt-current registers and the
-bus voltages are refreshed at a slower rate.
+has no register auto-increment and the controller allows one register read per transfer, so
+above 20 Hz only the channels marked ``fast`` in the config (the motors) are read every cycle;
+the others and all bus voltages are refreshed at 20 Hz and held in between.
 """
 
 from __future__ import annotations
@@ -42,7 +43,8 @@ SATURATED_COUNTS = 4090  # 13-bit shunt register full scale is +-4095 (+-163.8 m
 SAMPLE_INTERVAL_SECONDS = 0.5
 STALE_AFTER_SECONDS = 3.0
 ERROR_RETRY_SECONDS = 0.05
-BUS_REFRESH_HZ = i2c_budget.INA3221_SLOW_REGISTER_HZ
+CATCH_UP_PERIODS = 8  # a sampler this far behind stops catching up and re-anchors its schedule
+BUS_REFRESH_HZ = i2c_budget.INA3221_SLOW_REGISTER_HZ  # also the rate for channels not marked fast
 HISTORY_SAMPLES = 4096
 MAX_SAMPLES_REQUEST = 2048
 
@@ -87,13 +89,15 @@ class PowerRateSettings:
     def period_seconds(self) -> float:
         return 1.0 / self.read_hz
 
-    def occupancy(self, bus_hz: int) -> float:
-        return i2c_budget.ina3221_occupancy(self.read_hz, bus_hz)
+    def occupancy(self, bus_hz: int, fast_channels: int = 3) -> float:
+        return i2c_budget.ina3221_occupancy(self.read_hz, bus_hz, fast_channels)
 
-    def validate_for_bus(self, bus_hz: int) -> None:
-        i2c_budget.require_share("INA3221", self.occupancy(bus_hz), i2c_budget.INA3221_BUS_SHARE, bus_hz)
+    def validate_for_bus(self, bus_hz: int, fast_channels: int = 3) -> None:
+        i2c_budget.require_share(
+            "INA3221", self.occupancy(bus_hz, fast_channels), i2c_budget.INA3221_BUS_SHARE, bus_hz
+        )
 
-    def as_dict(self, bus_hz: int | None = None) -> dict[str, Any]:
+    def as_dict(self, bus_hz: int | None = None, fast_channels: int = 3) -> dict[str, Any]:
         document: dict[str, Any] = {
             "read_hz": self.read_hz,
             "config_word": f"0x{self.config_word:04x}",
@@ -101,7 +105,7 @@ class PowerRateSettings:
         }
         if bus_hz is not None:
             document["bus_clock_hz"] = bus_hz
-            document["bus_occupancy_estimate"] = round(self.occupancy(bus_hz), 3)
+            document["bus_occupancy_estimate"] = round(self.occupancy(bus_hz, fast_channels), 3)
         return document
 
     @classmethod
@@ -137,6 +141,7 @@ class ChannelConfig:
     id: str
     label: str
     invert: bool
+    fast: bool = True  # read every cycle above 20 Hz; a slow channel is refreshed at 20 Hz and held
 
 
 @dataclass(frozen=True)
@@ -146,13 +151,20 @@ class PowerConfig:
     shunt_ohm: float
     channels: tuple[ChannelConfig, ChannelConfig, ChannelConfig]
 
+    @property
+    def fast_count(self) -> int:
+        return sum(channel.fast for channel in self.channels)
+
 
 def load_power_config(path: Path | None = None) -> PowerConfig:
     path = path or Path(os.environ.get(CONFIG_ENV) or Path(__file__).resolve().parents[3] / CONFIG_RELATIVE_PATH)
     raw = json.loads(path.read_text(encoding="utf-8"))
     address = int(str(raw["address"]), 0)
     shunt_ohm = float(raw["shunt_ohm"])
-    channels = tuple(ChannelConfig(str(c["id"]), str(c["label"]), c.get("invert") is True) for c in raw["channels"])
+    channels = tuple(
+        ChannelConfig(str(c["id"]), str(c["label"]), c.get("invert") is True, c.get("fast") is not False)
+        for c in raw["channels"]
+    )
     if not 0x40 <= address <= 0x43:
         raise ValueError("address must be 0x40..0x43 (INA3221 A0 strap)")
     if not 0 < shunt_ohm <= 10:
@@ -193,7 +205,9 @@ class Ina3221:
 
     Every access is one I2C_RDWR transfer, so the register pointer and its data cannot be
     separated by another transaction on the shared bus, and no per-descriptor slave address is
-    needed (a plain write(2) without I2C_SLAVE would go to address 0 and be NACKed).
+    needed (a plain write(2) without I2C_SLAVE would go to address 0 and be NACKed). The bcm2835
+    controller accepts at most one write followed by one read per transfer, so a cycle that needs
+    several registers costs one transfer each.
     """
 
     def __init__(self, bus: int, address: int) -> None:
@@ -252,6 +266,7 @@ class PowerMonitor:
         self._cycles = 0
         self._repeats = 0
         self._missed = 0
+        self._late = 0
         self._read_seconds = 0.0
         self._started_at: float | None = None
         self._stop = threading.Event()
@@ -277,7 +292,7 @@ class PowerMonitor:
     def update_settings(self, payload: object) -> dict[str, Any]:
         """Validate, persist and apply a new read rate without restarting the sampler."""
         new = PowerRateSettings.from_mapping(payload)
-        new.validate_for_bus(self._bus_hz)
+        new.validate_for_bus(self._bus_hz, self._config.fast_count)
         with self._lock:
             if self._settings_path is not None:
                 save_power_rate(self._settings_path, new)
@@ -289,7 +304,11 @@ class PowerMonitor:
         return self.settings_view()
 
     def settings_view(self) -> dict[str, Any]:
-        return {**self._settings.as_dict(self._bus_hz), "supported_read_hz": sorted(RATE_PROFILES)}
+        return {
+            **self._settings.as_dict(self._bus_hz, self._config.fast_count),
+            "fast_channels": [channel.id for channel in self._config.channels if channel.fast],
+            "supported_read_hz": sorted(RATE_PROFILES),
+        }
 
     def channel_watts(self, ids: tuple[str, ...]) -> float:
         """Summed power of the named channels (never negative); raises ValueError when there is no fresh reading."""
@@ -311,7 +330,7 @@ class PowerMonitor:
 
     def _reset_statistics(self) -> None:
         self._intervals.clear()
-        self._cycles = self._repeats = self._missed = 0
+        self._cycles = self._repeats = self._missed = self._late = 0
         self._read_seconds = 0.0
         self._started_at = None
 
@@ -321,7 +340,8 @@ class PowerMonitor:
     def _run(self) -> None:
         device = None
         bus_raw: list[int] = []
-        next_bus_at = 0.0
+        shunts: list[int] = [0, 0, 0]
+        next_slow_at = 0.0
         previous_shunts: list[int] | None = None
         previous_at: float | None = None
         next_tick = self._clock()
@@ -330,16 +350,21 @@ class PowerMonitor:
                 if device is None:
                     device = self._device_factory(self._config.bus, self._config.address)
                     device.configure(self._settings.config_word)
-                    bus_raw, next_bus_at, previous_shunts, previous_at = [], 0.0, None, None
+                    bus_raw, next_slow_at, previous_shunts, previous_at = [], 0.0, None, None
                 with self._lock:
                     word, self._pending_word = self._pending_word, None
                 if word is not None:
                     device.configure(word)
                 started = self._clock()
-                shunts = [device.read_register(register) for register in REG_SHUNT]
-                if not bus_raw or started >= next_bus_at:
+                # At or below the slow rate every register is read every cycle.
+                slow_due = not bus_raw or started >= next_slow_at or self._period() >= 1.0 / BUS_REFRESH_HZ
+                shunts = list(shunts)
+                for index, register in enumerate(REG_SHUNT):
+                    if self._config.channels[index].fast or slow_due:
+                        shunts[index] = device.read_register(register)
+                if slow_due:
                     bus_raw = [device.read_register(register) for register in REG_BUS]
-                    next_bus_at = started + 1.0 / BUS_REFRESH_HZ
+                    next_slow_at = started + 1.0 / BUS_REFRESH_HZ
                 finished = self._clock()
                 with self._lock:
                     self._sample, self._error = (finished, shunts, list(bus_raw)), None
@@ -371,9 +396,14 @@ class PowerMonitor:
                 if self._stop.wait(delay):
                     break
             else:
+                # Behind schedule (typically waiting out an IMU FIFO burst on the shared bus): keep the
+                # schedule and catch up with back-to-back reads; only a long stall re-anchors it.
                 with self._lock:
-                    self._missed += 1
-                next_tick = self._clock()
+                    if -delay > CATCH_UP_PERIODS * self._period():
+                        self._missed += 1
+                        next_tick = self._clock()
+                    else:
+                        self._late += 1
                 if self._stop.is_set():
                     break
         if device is not None:
@@ -382,13 +412,14 @@ class PowerMonitor:
     def sampling_view(self) -> dict[str, Any]:
         with self._lock:
             intervals = sorted(self._intervals)
-            cycles, repeats, missed = self._cycles, self._repeats, self._missed
+            cycles, repeats, missed, late = self._cycles, self._repeats, self._missed, self._late
             read_seconds, started_at = self._read_seconds, self._started_at
             last = self._sample[0] if self._sample else None
         view: dict[str, Any] = {
             "target_hz": self._settings.read_hz,
             "cycles": cycles,
             "missed_deadlines": missed,
+            "late_cycles": late,
             "repeat_fraction": round(repeats / cycles, 4) if cycles else None,
             "mean_read_ms": round(1000 * read_seconds / cycles, 3) if cycles else None,
         }

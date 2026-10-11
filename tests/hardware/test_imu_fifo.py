@@ -125,3 +125,20 @@ def test_boxcar_averages_sets_into_one_anti_aliased_stream_sample() -> None:
     assert len(out2) == 1  # the two buffered sets complete a third average
     reducer.reset()
     assert reducer.push(sets[:3], times[:3]) == []
+
+
+def test_clock_never_stamps_a_set_after_the_read_that_returned_it_even_behind_a_backlog() -> None:
+    clock = FifoClock(ODR_NOMINAL_HZ[1660])
+    period = clock.period
+    read = 50.0
+    # A 0.2 s start-up backlog drained in capped chunks, then steady reads.
+    for _ in range(5):
+        read += 0.003
+        assert max(clock.stamp(read, 80)) <= read
+    produced_after = 0
+    for index in range(2000):
+        read += 0.005
+        produced_after += 8
+        stamps = clock.stamp(read, 8)
+        assert stamps[-1] <= read, index
+    assert clock.period == pytest.approx(period, rel=0.05)

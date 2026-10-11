@@ -195,6 +195,9 @@ class FifoClock:
             predicted = self._newest + new_sets * self._period
             limit = OFFSET_SLEW_PER_SET * self._period * new_sets
             newest = predicted + max(-limit, min(limit, target - predicted))
+        # Causality: a set cannot be newer than the read that returned it. A start-up backlog or a
+        # long stall can leave the slewed line ahead of the reads; clamp instead of reporting the future.
+        newest = min(newest, read_done)
         self._newest = newest
         times: list[float] = []
         floor = self._last_time
