@@ -1,12 +1,13 @@
 import {h} from '../ui/dom.mjs';
 import {button, mountTimeWindowControl, segmented, thin, timeAxis, timeWindow, withGaps} from '../ui/controls.mjs';
 import {drawChart, GROUP_COLORS} from '../ui/chart.mjs';
-import {probeLabel} from '../ui/format.mjs';
 
-export const probeColor = index => GROUP_COLORS[index % (GROUP_COLORS.length - 1)];
+const SIGNAL_COLOR = GROUP_COLORS[0];
 const PWM_COLOR = GROUP_COLORS[5];
 const MIN_TEMP_SPAN = 4; // °C: never magnify sensor quantisation noise into a mountain range
 const CURVE_REACH = 8; // °C: pull a curve threshold into the range only once the data is this close to it
+const MIN_POWER_SPAN = 5; // W: an idle motor must not turn measurement noise into a mountain range
+const POWER_REACH = 10; // W: pull a power threshold into the range only once the data is this close to it
 
 const GAP_SECONDS = 20; // longer than any normal sample spacing, shorter than a restart
 const pick = (samples, now, read) => withGaps(thin(samples, read), Math.max(GAP_SECONDS, timeWindow.get() / 40)).map(point => ({x: point.t - now, y: point.y}));
@@ -42,20 +43,34 @@ export function temperatureRange(points, settings) {
   return [lo, hi];
 }
 
+/** Power range from zero: fits the data, keeps a minimum span, and reaches a curve line only when the data is near it. */
+export function powerRange(points, settings) {
+  const values = points.filter(value => value != null);
+  let hi = Math.max(MIN_POWER_SPAN, ...values) * 1.1;
+  for (const key of ['start_watts', 'full_scale_watts']) {
+    const line = settings?.[key];
+    if (Number.isFinite(line) && line - hi <= POWER_REACH) hi = Math.max(hi, line * 1.1);
+  }
+  return [0, hi];
+}
+
+const SIGNALS = {
+  power: {label: '功率', axis: 'W', key: 'power', range: powerRange, lines: [['start_watts', '起轉'], ['full_scale_watts', '滿檔']]},
+  temperature: {label: '溫度', axis: '°C', key: 'temp', range: temperatureRange, lines: [['start_temperature_c', '起轉'], ['target_temperature_c', '全速']]},
+};
+export const signalOf = view => SIGNALS[view?.signal] || SIGNALS.temperature;
+
 const VIEWS = {
-  temp: {label: '溫度', needs: () => true, build(samples, now, view, ctx) {
-    // One line per probe; a probe that drops out leaves a gap until it answers again.
-    const ids = ctx.probeIds;
-    const series = ids.length
-      ? ids.map((id, index) => ({axis: 'left', color: probeColor(index), points: pick(samples, now, s => s.probes[id])}))
-      : [{axis: 'left', color: probeColor(0), points: pick(samples, now, s => s.temp)}];
+  signal: {label: '溫度', needs: () => true, build(samples, now, view, ctx) {
+    const signal = signalOf(view);
     const settings = view.settings || {};
-    const range = temperatureRange(series.flatMap(item => item.points.map(point => point.y)), settings);
-    const hlines = [['start_temperature_c', '起轉'], ['target_temperature_c', '全速']]
+    const series = [{axis: 'left', color: SIGNAL_COLOR, width: 2, points: pick(samples, now, s => s[signal.key])}];
+    const range = signal.range(series[0].points.map(point => point.y), settings);
+    const hlines = signal.lines
       .filter(([key]) => Number.isFinite(settings[key]) && settings[key] >= range[0] && settings[key] <= range[1])
-      .map(([key, label]) => ({axis: 'left', y: settings[key], color: PWM_COLOR, dash: [2, 4], label: `${label} ${settings[key]} °C`}));
+      .map(([key, label]) => ({axis: 'left', y: settings[key], color: PWM_COLOR, dash: [2, 4], label: `${label} ${settings[key]} ${signal.axis}`}));
     return [
-      {height: 230, spec: {series, hlines, axes: {x: xAxis(ctx.windowS, true), left: {label: '°C', range}}}},
+      {height: 230, spec: {series, hlines, axes: {x: xAxis(ctx.windowS, true), left: {label: signal.axis, range}}}},
       pwmPanel(samples, now, ctx.windowS),
     ];
   }},
@@ -80,52 +95,29 @@ const VIEWS = {
   }},
 };
 
-/** Legend for the temperature panel: one swatch per probe, dimmed while it is offline. */
-function probeLegend(root) {
-  const items = new Map();
-  return {
-    sync(ids, view) {
-      for (const [index, id] of ids.entries()) {
-        if (!items.has(id)) {
-          const entry = h('span', {}, h('i', {style: `background:${probeColor(index)}`}), probeLabel(id));
-          items.set(id, entry);
-          root.append(entry);
-        }
-        const probe = (view.probes || []).find(item => item.id === id);
-        items.get(id).classList.toggle('off', !probe?.available);
-      }
-    },
-    hide(hidden) { root.hidden = hidden; },
-  };
-}
-
 export function mountLive(root, model) {
-  let active = 'temp';
+  let active = 'signal';
   const views = segmented(Object.entries(VIEWS).map(([value, {label}]) => ({value, label})), value => { active = value; views.set(value); paint(); });
   views.set(active);
-  const legendRow = h('div', {class: 'probe-legend'});
-  const legendView = probeLegend(legendRow);
   const stack = h('div', {class: 'stack'});
   const windowControl = h('div');
   const toolbar = h('div', {class: 'row'}, views.el, button('換色', () => model.newGroup()), button('清空', () => model.clear()));
-  root.append(toolbar, windowControl, legendRow, stack);
+  root.append(toolbar, windowControl, stack);
   mountTimeWindowControl(windowControl);
   const canvases = [];
 
   function paint() {
     const view = model.view.get();
     if (!view) return;
-    if (!VIEWS[active].needs(view)) active = 'temp';
+    if (!VIEWS[active].needs(view)) active = 'signal';
     views.set(active);
     windowControl.hidden = active === 'xy'; // the scatter has no time axis
     const windowS = timeWindow.get();
     const samples = model.samples.items();
     const now = performance.now() / 1000;
     const recent = active === 'xy' ? samples : samples.filter(s => now - s.t <= windowS);
-    const ids = model.probeIds();
-    legendView.sync(ids, view);
-    legendView.hide(active !== 'temp' || ids.length === 0);
-    const panels = VIEWS[active].build(recent, now, view, {probeIds: ids, windowS});
+    views.setLabel('signal', signalOf(view).label);
+    const panels = VIEWS[active].build(recent, now, view, {windowS});
     while (canvases.length < panels.length) { const canvas = h('canvas', {class: 'chart'}); canvases.push(canvas); stack.append(canvas); }
     canvases.forEach((canvas, index) => {
       canvas.hidden = index >= panels.length;

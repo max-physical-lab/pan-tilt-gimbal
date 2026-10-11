@@ -1,11 +1,11 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="3200" height="2250" viewBox="0 0 3200 2250" role="img" aria-labelledby="title desc">
 <title id="title">Pan-Tilt Gimbal 全元件與全線路圖</title>
-<desc id="desc">單頁整合 Pi、電源、INA226、三組 MOSFET、兩台 SERVO42D、兩組風扇、兩個 DS18B20、TFT、IMU、CANable、相機、P900 與 MacBook 連線。</desc>
+<desc id="desc">單頁整合 Pi、電源、INA226、三組 MOSFET、兩台 SERVO42D、兩組風扇、TFT、IMU、CANable、相機、P900 與 MacBook 連線。</desc>
 <defs><style>
 *{box-sizing:border-box}text{font-family:"Noto Sans CJK TC","PingFang TC","Microsoft JhengHei",sans-serif;fill:#172033}
 .title{font-size:42px;font-weight:750}.subtitle{font-size:19px;fill:#526174}.section{font-size:24px;font-weight:700}.head{font-size:19px;font-weight:700}.body{font-size:17px}.small{font-size:15px;fill:#475569}.tiny{font-size:13px;fill:#526174}.pin{font-size:14px;font-weight:650}.tagtxt{font-size:14px;font-weight:700}
-.panel{fill:#fff;stroke:#bac6d4;stroke-width:2}.module{fill:#fff;stroke:#334155;stroke-width:2}.pwrBox{fill:#fff8e9;stroke:#a77e00;stroke-width:2}.senseBox{fill:#f7f3ff;stroke:#6554c0;stroke-width:2}.motorBox{fill:#fff3eb;stroke:#a9502c;stroke-width:2}.fanBox{fill:#fff0f8;stroke:#b33186;stroke-width:2}.tftBox{fill:#eef3ff;stroke:#2c63bf;stroke-width:2}.imuBox{fill:#ecf8f1;stroke:#20875b;stroke-width:2}.tempBox{fill:#ecfbfb;stroke:#087f8c;stroke-width:2}.dataBox{fill:#f8fafc;stroke:#64748b;stroke-width:2}.piHead{fill:#eef5fc;stroke:#6790bd;stroke-width:2}
-.wire{fill:none;stroke:#334155;stroke-width:3;stroke-linecap:round;stroke-linejoin:round}.p20{stroke:#d53f42}.p5{stroke:#a77e00}.p12{stroke:#d27920}.p33{stroke:#7b51b2}.gnd{stroke:#263445}.motor{stroke:#a9502c}.fan{stroke:#b33186}.tft{stroke:#2c63bf}.imu{stroke:#20875b}.temp{stroke:#087f8c}.canh{stroke:#dc7625}.canl{stroke:#259469}.usb{stroke:#344256}.data{stroke:#64748b;stroke-width:3.2}.load{stroke:#778293;stroke-dasharray:10 7}.netdash{stroke:#138d9a;stroke-dasharray:10 7}.net{fill:#f4f7fb;stroke:#8292a5;stroke-width:1.4}.term{fill:#fff;stroke:#334155;stroke-width:2}.dot{fill:#263445}.rule{stroke:#e3e9ef;stroke-width:1.2}
+.panel{fill:#fff;stroke:#bac6d4;stroke-width:2}.module{fill:#fff;stroke:#334155;stroke-width:2}.pwrBox{fill:#fff8e9;stroke:#a77e00;stroke-width:2}.senseBox{fill:#f7f3ff;stroke:#6554c0;stroke-width:2}.motorBox{fill:#fff3eb;stroke:#a9502c;stroke-width:2}.fanBox{fill:#fff0f8;stroke:#b33186;stroke-width:2}.tftBox{fill:#eef3ff;stroke:#2c63bf;stroke-width:2}.imuBox{fill:#ecf8f1;stroke:#20875b;stroke-width:2}.dataBox{fill:#f8fafc;stroke:#64748b;stroke-width:2}.piHead{fill:#eef5fc;stroke:#6790bd;stroke-width:2}
+.wire{fill:none;stroke:#334155;stroke-width:3;stroke-linecap:round;stroke-linejoin:round}.p20{stroke:#d53f42}.p5{stroke:#a77e00}.p12{stroke:#d27920}.p33{stroke:#7b51b2}.gnd{stroke:#263445}.motor{stroke:#a9502c}.fan{stroke:#b33186}.tft{stroke:#2c63bf}.imu{stroke:#20875b}.canh{stroke:#dc7625}.canl{stroke:#259469}.usb{stroke:#344256}.data{stroke:#64748b;stroke-width:3.2}.load{stroke:#778293;stroke-dasharray:10 7}.netdash{stroke:#138d9a;stroke-dasharray:10 7}.net{fill:#f4f7fb;stroke:#8292a5;stroke-width:1.4}.term{fill:#fff;stroke:#334155;stroke-width:2}.dot{fill:#263445}.rule{stroke:#e3e9ef;stroke-width:1.2}
 </style></defs>
 <rect width="3200" height="2250" fill="#f3f6fa"/>
 <text x="55" y="70" class="title">Pan-Tilt Gimbal｜全電子元件與線路總圖</text>
@@ -70,7 +70,7 @@
 <text x="715" y="378" class="head">有接線的實體腳位與用途</text>
 <path d="M1015 397 V1465" class="rule"/>
 <g class="pin">
-<rect x="715" y="403" width="60" height="28" rx="4" class="net"/><text x="745" y="422" text-anchor="middle">Pin 1</text><path d="M775 417 H812" class="wire p33"/><text x="824" y="422">+3V3（INA226、IMU、DS18B20、上拉）</text>
+<rect x="715" y="403" width="60" height="28" rx="4" class="net"/><text x="745" y="422" text-anchor="middle">Pin 1</text><path d="M775 417 H812" class="wire p33"/><text x="824" y="422">+3V3（INA226、IMU、上拉）</text>
 <rect x="715" y="447" width="60" height="28" rx="4" class="net"/><text x="745" y="466" text-anchor="middle">Pin 3</text><path d="M775 461 H812" class="wire imu"/><text x="824" y="466">GPIO2 / I2C1_SDA（IMU、INA226）</text>
 <rect x="715" y="491" width="60" height="28" rx="4" class="net"/><text x="745" y="510" text-anchor="middle">Pin 5</text><path d="M775 505 H812" class="wire imu"/><text x="824" y="510">GPIO3 / I2C1_SCL（IMU、INA226）</text>
 <rect x="715" y="535" width="60" height="28" rx="4" class="net"/><text x="745" y="554" text-anchor="middle">Pin 4</text><path d="M775 549 H812" class="wire p5"/><text x="824" y="554">+5V_PI（Pi 電源；與 3×3010 共用）</text>
@@ -80,7 +80,7 @@
 <rect x="715" y="711" width="60" height="28" rx="4" class="net"/><text x="745" y="730" text-anchor="middle">Pin 13</text><path d="M775 725 H812" class="wire imu"/><text x="824" y="730">GPIO27 ← IMU INT1</text>
 <rect x="715" y="755" width="60" height="28" rx="4" class="net"/><text x="745" y="774" text-anchor="middle">Pin 14</text><path d="M775 769 H812" class="wire gnd"/><text x="824" y="774">GND ← CANable GND</text>
 <rect x="715" y="799" width="60" height="28" rx="4" class="net"/><text x="745" y="818" text-anchor="middle">Pin 16</text><path d="M775 813 H812" class="wire fan"/><text x="824" y="818">GPIO23 ← Nidec A FG（上拉至 3V3）</text>
-<rect x="715" y="843" width="60" height="28" rx="4" class="net"/><text x="745" y="862" text-anchor="middle">Pin 17</text><path d="M775 857 H812" class="wire p33"/><text x="824" y="862">+3V3 → IMU、兩顆 DS18B20、FG/DQ 上拉</text>
+<rect x="715" y="843" width="60" height="28" rx="4" class="net"/><text x="745" y="862" text-anchor="middle">Pin 17</text><path d="M775 857 H812" class="wire p33"/><text x="824" y="862">+3V3 → IMU、FG 上拉</text>
 <rect x="715" y="887" width="60" height="28" rx="4" class="net"/><text x="745" y="906" text-anchor="middle">Pin 18</text><path d="M775 901 H812" class="wire tft"/><text x="824" y="906">GPIO24 → TFT DC</text>
 <rect x="715" y="931" width="60" height="28" rx="4" class="net"/><text x="745" y="950" text-anchor="middle">Pin 19</text><path d="M775 945 H812" class="wire tft"/><text x="824" y="950">GPIO10 → TFT SDA / MOSI</text>
 <rect x="715" y="975" width="60" height="28" rx="4" class="net"/><text x="745" y="994" text-anchor="middle">Pin 20</text><path d="M775 989 H812" class="wire gnd"/><text x="824" y="994">GND → IMU</text>
@@ -89,8 +89,8 @@
 <rect x="715" y="1107" width="60" height="28" rx="4" class="net"/><text x="745" y="1126" text-anchor="middle">Pin 23</text><path d="M775 1121 H812" class="wire tft"/><text x="824" y="1126">GPIO11 → TFT SCL / SCLK</text>
 <rect x="715" y="1151" width="60" height="28" rx="4" class="net"/><text x="745" y="1170" text-anchor="middle">Pin 24</text><path d="M775 1165 H812" class="wire tft"/><text x="824" y="1170">GPIO8 → TFT CS</text>
 <rect x="715" y="1195" width="60" height="28" rx="4" class="net"/><text x="745" y="1214" text-anchor="middle">Pin 25</text><path d="M775 1209 H812" class="wire gnd"/><text x="824" y="1214">GND → TFT</text>
-<rect x="715" y="1239" width="60" height="28" rx="4" class="net"/><text x="745" y="1258" text-anchor="middle">Pin 30</text><path d="M775 1253 H812" class="wire gnd"/><text x="824" y="1258">GND → 兩顆 DS18B20</text>
-<rect x="715" y="1283" width="60" height="28" rx="4" class="net"/><text x="745" y="1302" text-anchor="middle">Pin 32</text><path d="M775 1297 H812" class="wire temp"/><text x="824" y="1302">GPIO12 → 兩顆 DS18B20 DQ 共用匯流排</text>
+<rect x="715" y="1239" width="60" height="28" rx="4" class="net"/><text x="745" y="1258" text-anchor="middle">Pin 30</text><path d="M775 1253 H812" class="wire gnd"/><text x="824" y="1258">GND</text>
+<rect x="715" y="1283" width="60" height="28" rx="4" class="net"/><text x="745" y="1302" text-anchor="middle">Pin 32</text><text x="824" y="1302">未使用</text>
 <rect x="715" y="1327" width="60" height="28" rx="4" class="net"/><text x="745" y="1346" text-anchor="middle">Pin 37</text><path d="M775 1341 H812" class="wire fan"/><text x="824" y="1346">GPIO26 → Q2 3010 風扇 MOSFET IN</text>
 <rect x="715" y="1371" width="60" height="28" rx="4" class="net"/><text x="745" y="1390" text-anchor="middle">Pin 39</text><text x="824" y="1390">NC（空置）</text>
 <rect x="715" y="1415" width="60" height="28" rx="4" class="net"/><text x="745" y="1434" text-anchor="middle">Pin 40</text><path d="M775 1429 H812" class="wire fan"/><text x="824" y="1434">GPIO21 → Q3 Nidec 電源 MOSFET IN（開／關）</text>
@@ -145,14 +145,6 @@
 <text x="2000" y="1065" class="small">GND → Pin20</text><text x="2000" y="1105" class="small">VCC → Pin17 / +3V3</text><text x="2000" y="1145" class="small">SCL → Pin5 / GPIO3 / I2C1_SCL</text><text x="2000" y="1185" class="small">SDA → Pin3 / GPIO2 / I2C1_SDA</text><text x="2000" y="1225" class="small">INT1 → Pin13 / GPIO27</text>
 <path d="M2000 1280 H2445" class="wire imu"/><text x="2000" y="1320" class="tiny">I2C1 與 INA226 共用 SDA / SCL。</text>
 
-<rect x="2525" y="980" width="595" height="630" rx="10" class="tempBox"/>
-<text x="2550" y="1018" class="head">兩顆 DS18B20 溫度計並接</text>
-<rect x="2550" y="1050" width="245" height="150" rx="8" class="module tempBox"/>
-<text x="2672" y="1085" text-anchor="middle" class="body">DS18B20-A</text><text x="2570" y="1125" class="small">VDD → Pin17 / 3V3</text><text x="2570" y="1155" class="small">GND → Pin30</text><text x="2570" y="1185" class="small">DQ → Pin32</text>
-<rect x="2820" y="1050" width="275" height="150" rx="8" class="module tempBox"/>
-<text x="2957" y="1085" text-anchor="middle" class="body">DS18B20-B</text><text x="2840" y="1125" class="small">VDD → Pin17 / 3V3</text><text x="2840" y="1155" class="small">GND → Pin30</text><text x="2840" y="1185" class="small">DQ → Pin32</text>
-<path d="M2570 1250 H3065" class="wire temp"/><rect x="2725" y="1234" width="135" height="32" rx="5" class="module"/><path d="M2737 1250 l10 -8 10 16 10 -16 10 16 10 -16 10 16 10 -8" class="wire"/><text x="2570" y="1300" class="tiny">R1 4.7 kΩ：DQ 匯流排上拉至 Pin17 / +3V3</text>
-<text x="2550" y="1360" class="small">A、B 的 DQ 同接 GPIO12 / Pin32；</text><text x="2550" y="1390" class="small">VDD 同接 +3V3，GND 同接 Pin30。</text>
 
 <!-- USB, CAN, camera, P900 and host network -->
 <rect x="45" y="1680" width="3110" height="520" rx="16" class="panel"/>

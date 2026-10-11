@@ -4,13 +4,13 @@
 <defs><style>
 *{box-sizing:border-box}text{font-family:"Noto Sans CJK TC","PingFang TC","Microsoft JhengHei",sans-serif;fill:#172033}
 .title{font-size:42px;font-weight:750}.subtitle{font-size:18px;fill:#526174}.section{font-size:25px;font-weight:700}.head{font-size:18px;font-weight:700}.body{font-size:16px}.small{font-size:14px;fill:#526174}.tiny{font-size:12px;fill:#526174}.pin{font-size:12px;font-weight:650}.net{font-size:13px;font-weight:700}.tagtext{font-size:13px;font-weight:700}
-.panel{fill:#fff;stroke:#bac6d4;stroke-width:2}.box{fill:#fff;stroke:#334155;stroke-width:2}.suggested{fill:#fffaf0;stroke:#d29424;stroke-width:2;stroke-dasharray:8 6}.headerpin{fill:#edf3f9;stroke:#70869c;stroke-width:1.2}.nc{fill:#f3f4f6;stroke:#aab3bd}.wire{fill:none;stroke:#334155;stroke-width:3;stroke-linecap:round;stroke-linejoin:round}.w20{stroke:#d53f42}.w12{stroke:#d27920}.w5{stroke:#a77e00}.w33{stroke:#7b51b2}.gnd{stroke:#263445}.motor{stroke:#a9502c}.fan{stroke:#b33186}.tft{stroke:#2c63bf}.imu{stroke:#20875b}.temp{stroke:#087f8c}.canh{stroke:#dc7625}.canl{stroke:#259469}.usb{stroke:#344256}.data{stroke:#344256;stroke-width:3.2}.load{stroke:#778293;stroke-dasharray:10 8}.netdash{stroke:#138d9a;stroke-dasharray:9 7}.terminal{fill:#fff;stroke:#334155;stroke-width:2}.dot{fill:#263445}.tag{fill:#f4f7fb;stroke:#8292a5;stroke-width:1.4}.pwrTag{fill:#fff8e6;stroke:#a77e00}.p33Tag{fill:#f4effb;stroke:#7b51b2}.gndTag{fill:#f1f3f5;stroke:#46515d}.motorTag{fill:#fff3eb;stroke:#a9502c}.fanTag{fill:#fff0f8;stroke:#b33186}.tftTag{fill:#eef3ff;stroke:#2c63bf}.imuTag{fill:#ecf8f1;stroke:#20875b}.tempTag{fill:#ecfbfb;stroke:#087f8c}.canhTag{fill:#fff4e8;stroke:#dc7625}.canlTag{fill:#edf8f3;stroke:#259469}.powerHead{fill:#fff7eb;stroke:#edc47b}.piHead{fill:#eef5fc;stroke:#6790bd}.servoHead{fill:#fff3eb;stroke:#a9502c}.fanHead{fill:#fff0f8;stroke:#b33186}.tftHead{fill:#eef3ff;stroke:#2c63bf}.imuHead{fill:#ecf8f1;stroke:#20875b}.tempHead{fill:#ecfbfb;stroke:#087f8c}
+.panel{fill:#fff;stroke:#bac6d4;stroke-width:2}.box{fill:#fff;stroke:#334155;stroke-width:2}.suggested{fill:#fffaf0;stroke:#d29424;stroke-width:2;stroke-dasharray:8 6}.headerpin{fill:#edf3f9;stroke:#70869c;stroke-width:1.2}.nc{fill:#f3f4f6;stroke:#aab3bd}.wire{fill:none;stroke:#334155;stroke-width:3;stroke-linecap:round;stroke-linejoin:round}.w20{stroke:#d53f42}.w12{stroke:#d27920}.w5{stroke:#a77e00}.w33{stroke:#7b51b2}.gnd{stroke:#263445}.motor{stroke:#a9502c}.fan{stroke:#b33186}.tft{stroke:#2c63bf}.imu{stroke:#20875b}.canh{stroke:#dc7625}.canl{stroke:#259469}.usb{stroke:#344256}.data{stroke:#344256;stroke-width:3.2}.load{stroke:#778293;stroke-dasharray:10 8}.netdash{stroke:#138d9a;stroke-dasharray:9 7}.terminal{fill:#fff;stroke:#334155;stroke-width:2}.dot{fill:#263445}.tag{fill:#f4f7fb;stroke:#8292a5;stroke-width:1.4}.pwrTag{fill:#fff8e6;stroke:#a77e00}.p33Tag{fill:#f4effb;stroke:#7b51b2}.gndTag{fill:#f1f3f5;stroke:#46515d}.motorTag{fill:#fff3eb;stroke:#a9502c}.fanTag{fill:#fff0f8;stroke:#b33186}.tftTag{fill:#eef3ff;stroke:#2c63bf}.imuTag{fill:#ecf8f1;stroke:#20875b}.canhTag{fill:#fff4e8;stroke:#dc7625}.canlTag{fill:#edf8f3;stroke:#259469}.powerHead{fill:#fff7eb;stroke:#edc47b}.piHead{fill:#eef5fc;stroke:#6790bd}.servoHead{fill:#fff3eb;stroke:#a9502c}.fanHead{fill:#fff0f8;stroke:#b33186}.tftHead{fill:#eef3ff;stroke:#2c63bf}.imuHead{fill:#ecf8f1;stroke:#20875b}
 </style></defs>
 <rect width="2800" height="1800" fill="#f3f6fa"/>
 <text x="55" y="64" class="title">Pan-Tilt Gimbal｜全系統電子元件與線路總覽</text>
 <text x="57" y="101" class="subtitle">以整機方式查看電源、控制器、致動器、感測器與外部資料線；端子細節與每一腳位請搭配「完整外部電路圖」。</text>
 <rect x="55" y="118" width="2690" height="48" rx="9" fill="#fff8e9" stroke="#e7bd62" stroke-width="1.5"/>
-<text x="75" y="148" class="small">紅 +20V　橘 +12V_NIDEC　金 +5V_PI（Pi＋3×3010）　紫 +3.3V　黑 GND_SYS 共地　棕馬達　洋紅風扇控制　灰 LOAD−　藍 TFT　綠 IMU　青 DS18B20　橘/綠 CAN</text>
+<text x="75" y="148" class="small">紅 +20V　橘 +12V_NIDEC　金 +5V_PI（Pi＋3×3010）　紫 +3.3V　黑 GND_SYS 共地　棕馬達　洋紅風扇控制　灰 LOAD−　藍 TFT　綠 IMU　橘/綠 CAN</text>
 
 <!-- Power -->
 <rect x="45" y="185" width="735" height="820" rx="16" class="panel"/>
@@ -89,8 +89,8 @@
 <rect x="1195" y="700" width="38" height="22" rx="3" class="headerpin"/><text x="1214" y="715" text-anchor="middle">24</text><path d="M1233 711 H1263" class="wire tft"/><text x="1271" y="715" fill="#2c63bf">GPIO8 TFT_CS</text>
 <rect x="1195" y="728" width="38" height="22" rx="3" class="headerpin"/><text x="1214" y="743" text-anchor="middle">26</text>
 <rect x="1195" y="756" width="38" height="22" rx="3" class="headerpin"/><text x="1214" y="771" text-anchor="middle">28</text>
-<rect x="1195" y="784" width="38" height="22" rx="3" class="headerpin"/><text x="1214" y="799" text-anchor="middle">30</text><path d="M1233 795 H1263" class="wire gnd"/><text x="1271" y="799">GND / DS18B20</text>
-<rect x="1195" y="812" width="38" height="22" rx="3" class="headerpin"/><text x="1214" y="827" text-anchor="middle">32</text><path d="M1233 823 H1263" class="wire temp"/><text x="1271" y="827" fill="#087f8c">GPIO12 TEMP_DQ</text>
+<rect x="1195" y="784" width="38" height="22" rx="3" class="headerpin"/><text x="1214" y="799" text-anchor="middle">30</text><path d="M1233 795 H1263" class="wire gnd"/><text x="1271" y="799">GND</text>
+<rect x="1195" y="812" width="38" height="22" rx="3" class="headerpin"/><text x="1214" y="827" text-anchor="middle">32</text><text x="1271" y="827">未使用</text>
 <rect x="1195" y="840" width="38" height="22" rx="3" class="headerpin"/><text x="1214" y="855" text-anchor="middle">34</text>
 <rect x="1195" y="868" width="38" height="22" rx="3" class="headerpin"/><text x="1214" y="883" text-anchor="middle">36</text>
 <rect x="1195" y="896" width="38" height="22" rx="3" class="headerpin"/><text x="1214" y="911" text-anchor="middle">38</text>
@@ -137,9 +137,6 @@
 <rect x="1990" y="730" width="350" height="245" rx="10" class="box imuModule"/>
 <rect x="1990" y="730" width="350" height="42" rx="10" class="imuHead"/><text x="2015" y="758" class="head">LSM6DS3 IMU</text>
 <text x="2015" y="805" class="small">GND Pin20　｜　VCC Pin17 / 3V3</text><text x="2015" y="842" class="small">SCL Pin5 / GPIO3 / I2C1_SCL</text><text x="2015" y="879" class="small">SDA Pin3 / GPIO2 / I2C1_SDA</text><text x="2015" y="916" class="small">INT1 Pin13 / GPIO27</text>
-<rect x="2365" y="730" width="360" height="245" rx="10" class="box tempModule"/>
-<rect x="2365" y="730" width="360" height="42" rx="10" class="tempHead"/><text x="2390" y="758" class="head">2× DS18B20</text>
-<text x="2390" y="805" class="small">兩顆並接同一組線</text><text x="2390" y="842" class="small">GND Pin30　｜　VDD Pin17 / 3V3</text><text x="2390" y="879" class="small">DQ Pin32 / GPIO12</text><text x="2390" y="916" class="tiny">TEMP_DQ 上拉 R1 4.7 kΩ → +3V3</text>
 
 <!-- Wired data and CAN -->
 <rect x="45" y="1030" width="2710" height="705" rx="16" class="panel"/>

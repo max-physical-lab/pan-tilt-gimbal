@@ -13,11 +13,9 @@ FAN_GPIO = PINS.cpu_fan
 NIDEC_PWM_GPIO = PINS.nidec_pwm
 NIDEC_POWER_GPIO = PINS.nidec_power_gate
 NIDEC_TACH_GPIO = PINS.nidec_tach
-DS18B20_GPIO = PINS.nidec_probes
 DEFAULT_OUTPUT_MODE = "gpio_on_off"
 PWM_ROOT = Path("/sys/class/pwm")
 PWM_PERIOD_NS = NIDEC_PWM_PERIOD_NS
-W1_DEVICES_ROOT = Path("/sys/bus/w1/devices")
 NIDEC_TACH_PULSES_PER_REVOLUTION = 1
 # Bench result: the fan's blue PWM input follows a 10 Hz open-drain PWM linearly and FG stays clean;
 # push-pull hardware PWM edges couple into FG.

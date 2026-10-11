@@ -17,21 +17,18 @@ def _repository_pin_map() -> None:
 
 
 def _nidec_status(*, ready: bool, failsafe: bool, duty: float, gate_on: bool) -> dict:
-    readings = [
-        {"id": f"28-00000000000{index}", "available": ready, "temperature_c": 25.0 if ready else None}
-        for index in range(1, 3)
-    ]
+    """Nidec status as the power-driven loop reports it; ``ready`` means the motor power is readable."""
+
     return {
         "mode": "auto",
+        "signal": "power",
         "failsafe": failsafe,
         "requested_duty_percent": int(duty),
         "duty_percent": duty,
-        "temperature_available": ready,
+        "power_available": ready,
+        "power_w": 12.0 if ready else None,
         "automatic_profile_configured": ready,
-        "temperature_sensors": {
-            "count": 2,
-            "readings": readings,
-        },
+        "settings": {"failsafe_duty_percent": 100},
         "power_gate": {"gpio": deploy._pins().nidec_power_gate, "enabled": gate_on},
     }
 
@@ -73,7 +70,7 @@ def test_release_restarts_an_already_active_shared_fan_service() -> None:
     ]
 
 
-def test_boot_config_update_preserves_existing_managed_one_wire_overlay(tmp_path: Path) -> None:
+def test_boot_config_update_drops_the_retired_one_wire_line_from_the_managed_block(tmp_path: Path) -> None:
     config = tmp_path / "config.txt"
     config.write_text(
         "[all]\n"
@@ -85,14 +82,15 @@ def test_boot_config_update_preserves_existing_managed_one_wire_overlay(tmp_path
         encoding="utf-8",
     )
 
-    deploy._append_boot_config(config, w1_already_configured=True)
+    deploy._append_boot_config(config)
 
     updated = config.read_text(encoding="utf-8")
-    assert updated.count("dtoverlay=w1-gpio,gpiopin=16") == 1
-    assert deploy._config_contains_overlay(config, "w1-gpio")
+    assert "w1-gpio" not in updated
+    assert updated.count(deploy.CONFIG_BEGIN) == 1 and updated.count(deploy.CONFIG_END) == 1
+    assert deploy._config_contains_overlay(config, "gimbal-nidec-pwm", ("gpio", 19))
 
 
-def test_boot_config_update_does_not_duplicate_external_one_wire_overlay(tmp_path: Path) -> None:
+def test_boot_config_update_leaves_an_external_one_wire_overlay_alone(tmp_path: Path) -> None:
     config = tmp_path / "config.txt"
     config.write_text(
         "dtoverlay=w1-gpio,gpiopin=16\n"
@@ -103,36 +101,43 @@ def test_boot_config_update_does_not_duplicate_external_one_wire_overlay(tmp_pat
         encoding="utf-8",
     )
 
-    deploy._append_boot_config(config, w1_already_configured=True)
+    deploy._append_boot_config(config)
 
     updated = config.read_text(encoding="utf-8")
     assert updated.count("dtoverlay=w1-gpio,gpiopin=16") == 1
-    assert deploy._config_contains_overlay(config, "w1-gpio")
+    assert updated.startswith("dtoverlay=w1-gpio,gpiopin=16\n")
 
 
-def test_auto_control_accepts_the_missing_sensor_full_speed_failsafe() -> None:
+def test_auto_control_accepts_the_unreadable_power_full_speed_failsafe() -> None:
     status = _nidec_status(ready=False, failsafe=True, duty=100, gate_on=True)
 
     assert deploy._nidec_auto_control_is_safe(status)
     assert deploy._q3_tracks_required_output(status)
 
 
-def test_auto_control_accepts_a_valid_sensor_temperature_curve() -> None:
+def test_auto_control_accepts_a_valid_power_curve() -> None:
     status = _nidec_status(ready=True, failsafe=False, duty=45, gate_on=True)
 
     assert deploy._nidec_auto_control_is_safe(status)
     assert deploy._q3_tracks_required_output(status)
 
 
-def test_auto_control_rejects_missing_sensor_without_full_speed_failsafe() -> None:
+def test_auto_control_rejects_unreadable_power_without_full_speed_failsafe() -> None:
     status = _nidec_status(ready=False, failsafe=True, duty=55, gate_on=True)
 
     assert not deploy._nidec_auto_control_is_safe(status)
 
 
-def test_auto_control_rejects_ready_sensor_set_with_stale_temperature() -> None:
+def test_auto_control_ignores_retired_temperature_fields() -> None:
+    status = _nidec_status(ready=False, failsafe=False, duty=0, gate_on=False)
+    status.update(temperature_available=True, temperature_sensors={"readings": [{"available": True}]})
+
+    assert not deploy._nidec_auto_control_is_safe(status)
+
+
+def test_auto_control_rejects_a_stale_power_reading_outside_the_failsafe() -> None:
     status = _nidec_status(ready=True, failsafe=False, duty=0, gate_on=False)
-    status["temperature_available"] = False
+    status["power_available"] = False
 
     assert not deploy._nidec_auto_control_is_safe(status)
     assert deploy._q3_tracks_required_output(status)
@@ -202,16 +207,6 @@ def test_boot_loaded_nidec_overlay_is_detected_from_open_drain_pwm_chip(monkeypa
     assert not deploy._nidec_pwm_overlay_active()
 
 
-def test_boot_loaded_w1_gpio_overlay_is_detected_from_kernel_bus_master(monkeypatch) -> None:
-    monkeypatch.setattr(deploy, "_overlay_loaded", lambda name: False)
-    monkeypatch.setattr(deploy, "_w1_bus_master_present", lambda: True)
-
-    assert deploy._w1_gpio_overlay_active()
-
-    monkeypatch.setattr(deploy, "_w1_bus_master_present", lambda: False)
-    assert not deploy._w1_gpio_overlay_active()
-
-
 def _fake_dtc(monkeypatch, payload: bytes) -> None:
     def compile_overlay(args: list[str], *, timeout: float) -> SimpleNamespace:
         del timeout
@@ -252,7 +247,7 @@ def _write_release_pins(directory: Path, pins: dict[str, int]) -> None:
     (directory / "deploy" / "config" / "fan-pins.json").write_text(json.dumps(pins), encoding="utf-8")
 
 
-SWAPPED = {"cpu_fan": 26, "nidec_pwm": 23, "nidec_tach": 18, "nidec_tach_b": 22, "nidec_power_gate": 21, "nidec_probes": 12}
+SWAPPED = {"cpu_fan": 26, "nidec_pwm": 23, "nidec_tach": 18, "nidec_tach_b": 22, "nidec_power_gate": 21}
 
 
 def test_pins_come_from_the_release_and_invalid_maps_are_refused(tmp_path: Path) -> None:
@@ -266,46 +261,36 @@ def test_pins_come_from_the_release_and_invalid_maps_are_refused(tmp_path: Path)
 
 
 def test_boot_config_renders_overlay_parameters_from_the_pin_map(tmp_path: Path) -> None:
-    _write_release_pins(tmp_path / "release", {**SWAPPED, "nidec_probes": 16})
+    _write_release_pins(tmp_path / "release", SWAPPED)
     deploy._set_pins(tmp_path / "release")
     config = tmp_path / "config.txt"
     config.write_text(
-        f"{deploy.CONFIG_BEGIN}\n[all]\ndtoverlay=gimbal-nidec-pwm,gpio=18\ndtoverlay=w1-gpio,gpiopin=12\n{deploy.CONFIG_END}\n",
+        f"{deploy.CONFIG_BEGIN}\n[all]\ndtoverlay=gimbal-nidec-pwm,gpio=18\n{deploy.CONFIG_END}\n",
         encoding="utf-8",
     )
 
-    deploy._append_boot_config(config, w1_already_configured=True)
+    deploy._append_boot_config(config)
 
     text = config.read_text(encoding="utf-8")
     assert "dtoverlay=gimbal-nidec-pwm,gpio=23" in text
-    assert "dtoverlay=w1-gpio,gpiopin=16" in text
-    assert "gpiopin=12" not in text and "gpio=18" not in text
+    assert "gpio=18" not in text
     assert deploy._config_contains_overlay(config, "gimbal-nidec-pwm", ("gpio", 23))
     assert not deploy._config_contains_overlay(config, "gimbal-nidec-pwm", ("gpio", 18))
 
 
-def test_managed_one_wire_line_at_an_old_pin_does_not_block_a_pin_move(tmp_path: Path, monkeypatch) -> None:
-    _write_release_pins(tmp_path / "release", {**SWAPPED, "nidec_probes": 16})
-    deploy._set_pins(tmp_path / "release")
+def test_an_existing_one_wire_overlay_no_longer_blocks_validation(tmp_path: Path) -> None:
     config = tmp_path / "boot" / "config.txt"
     overlays = tmp_path / "boot" / "overlays"
     overlays.mkdir(parents=True)
-    config.write_text(
-        f"{deploy.CONFIG_BEGIN}\n[all]\ndtoverlay=w1-gpio,gpiopin=12\n{deploy.CONFIG_END}\n",
-        encoding="utf-8",
-    )
-    deploy._validate_config(config, overlays)  # managed block is ours to rewrite
-
     config.write_text("dtoverlay=w1-gpio,gpiopin=12\n", encoding="utf-8")
-    with pytest.raises(deploy.DeployError, match="GPIO16"):
-        deploy._validate_config(config, overlays)  # someone else's 1-Wire overlay is not
+
+    deploy._validate_config(config, overlays)  # the probes are gone; whoever else wants 1-Wire may keep it
 
 
 def test_pin_move_on_a_live_overlay_is_reported_as_pending_reboot(tmp_path: Path, monkeypatch) -> None:
     _write_release_pins(tmp_path, SWAPPED)
     deploy._set_pins(tmp_path)
     monkeypatch.setattr(deploy, "_active_pwm_pin", lambda: 18)
-    monkeypatch.setattr(deploy, "_active_w1_pin", lambda: 12)
 
     reasons = deploy._pending_reboot_reasons()
     assert len(reasons) == 1 and "GPIO18" in reasons[0] and "GPIO23" in reasons[0]
@@ -409,6 +394,7 @@ def test_rollback_snapshot_must_be_sealed_for_release_and_direct_backup_child(tm
                 "release_env": {"kind": "absent"},
                 "board_settings": {"kind": "absent"},
                 "nidec_settings": {"kind": "absent"},
+                "nidec_power_settings": {"kind": "absent"},
                 "nidec_overlay": {"kind": "absent"},
                 "current_link": {"kind": "absent"},
                 "fan_service_before": {},
@@ -419,7 +405,6 @@ def test_rollback_snapshot_must_be_sealed_for_release_and_direct_backup_child(tm
                 "cpu_settings_before": None,
                 "nidec_fan_status_before": None,
                 "nidec_overlay_loaded_before": False,
-                "w1_overlay_loaded_before": False,
                 "hardware_pwm_overlay_loaded_before": False,
             },
         },
@@ -455,7 +440,7 @@ def test_boot_config_and_overlay_are_flushed_before_and_after_the_rename(
     config = tmp_path / "config.txt"
     config.write_text("dtparam=spi=on\n", encoding="utf-8")
 
-    deploy._append_boot_config(config, w1_already_configured=True)
+    deploy._append_boot_config(config)
 
     assert config.read_text(encoding="utf-8").startswith("dtparam=spi=on")
     assert "dtoverlay=" in config.read_text(encoding="utf-8")
@@ -485,7 +470,7 @@ def test_shipped_wiring_routes_the_open_drain_pin_and_the_host_fan_gate(tmp_path
     config = tmp_path / "config.txt"
     config.write_text("dtparam=audio=on\n", encoding="utf-8")
 
-    deploy._append_boot_config(config, w1_already_configured=False)
+    deploy._append_boot_config(config)
 
     text = config.read_text(encoding="utf-8")
     assert deploy._hardware_pwm_overlay() == ("pwm", {"pin": 18, "func": 2})
@@ -500,7 +485,7 @@ def test_no_hardware_fan_pin_needs_no_pwm_overlay(tmp_path: Path) -> None:
     assert deploy._hardware_pwm_overlay() is None
     config = tmp_path / "config.txt"
     config.write_text("", encoding="utf-8")
-    deploy._append_boot_config(config, w1_already_configured=False)
+    deploy._append_boot_config(config)
     assert "pwm-2chan" not in config.read_text(encoding="utf-8")
     assert deploy._hardware_pwm_overlay_active() is True  # nothing is required
 

@@ -12,7 +12,6 @@ export function createCoolingModel(kind, {base = '', api = createApi(base)} = {}
   const error = createStore(null);
   const samples = createRing(SAMPLE_CAPACITY);
   let group = 0;
-  const probeOrder = [];
   let stream;
 
   /** Server-kept history: older points arrive with their age, so they land on this page's own clock. */
@@ -21,7 +20,7 @@ export function createCoolingModel(kind, {base = '', api = createApi(base)} = {}
       const history = await api.get(`${path('history')}?window=${SAMPLE_CAPACITY / 10}&max_points=900`);
       const now = performance.now() / 1000;
       for (const point of history.samples) {
-        samples.push({t: now - point.age, group: 0, duty: point.duty, requested: point.requested, temp: point.temp, probes: point.probes, fg: point.fg});
+        samples.push({t: now - point.age, group: 0, duty: point.duty, requested: point.requested, temp: point.temp, power: point.power, fg: point.fg});
       }
     } catch {
       // No history (older backend, or unreachable): the page simply starts filling from now.
@@ -33,14 +32,13 @@ export function createCoolingModel(kind, {base = '', api = createApi(base)} = {}
     const cooling = frame.cooling;
     error.set(null);
     view.set(cooling);
-    for (const probe of cooling.probes || []) if (!probeOrder.includes(probe.id)) probeOrder.push(probe.id);
     samples.push({
       t: performance.now() / 1000,
       group,
       duty: cooling.duty_percent,
       requested: cooling.requested_duty_percent,
       temp: cooling.temperature_c,
-      probes: Object.fromEntries((cooling.probes || []).map(probe => [probe.id, probe.temperature_c])),
+      power: cooling.power_w,
       fg: Object.fromEntries(cooling.fans.map(fan => [fan.id, fan.fg_hz])),
     });
     return undefined;
@@ -61,7 +59,6 @@ export function createCoolingModel(kind, {base = '', api = createApi(base)} = {}
 
   return {
     kind, view, link, error, samples,
-    probeIds: () => [...probeOrder], // first-seen order: a probe keeps its colour for the whole session
     async start() {
       await loadHistory();
       stream = openStream(base + path('stream'), {onMessage: ingest, onState: link.set});

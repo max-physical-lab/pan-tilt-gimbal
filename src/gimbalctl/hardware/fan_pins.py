@@ -73,7 +73,6 @@ class FanPins:
     nidec_tach: int = 21
     nidec_tach_b: int = 20
     nidec_power_gate: int = 26
-    nidec_probes: int = 16
 
     def as_dict(self) -> dict[str, int]:
         return asdict(self)

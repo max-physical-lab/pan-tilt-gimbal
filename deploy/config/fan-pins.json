@@ -3,6 +3,5 @@
   "nidec_pwm": 19,
   "nidec_tach": 21,
   "nidec_tach_b": 20,
-  "nidec_power_gate": 26,
-  "nidec_probes": 16
+  "nidec_power_gate": 26
 }

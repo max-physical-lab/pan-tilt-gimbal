@@ -521,7 +521,7 @@ def test_collaborators_only_reach_private_api_state_members_that_exist() -> None
 # and split a file when a new owner, reason to change or test boundary appears.
 REVIEW_LINE_THRESHOLD = 500
 REVIEWED_LARGE_MODULES = {
-    "tools/release/deploy_fan_api.py": 1780,
+    "tools/release/deploy_fan_api.py": 1720,
     "tools/release/deploy_control_runtime.py": 1740,
     "tools/release/deploy_camera_stream.py": 1570,
     "tools/gimbal_control_api.py": 1540,
@@ -535,9 +535,9 @@ REVIEWED_LARGE_MODULES = {
     "tools/release/release_manifest.py": 840,
     "src/gimbalctl/encoder/auto_return_capture.py": 800,
     "tools/release/release_apply.py": 800,
-    "src/gimbalctl/hardware/fan.py": 770,
+    "src/gimbalctl/hardware/fan.py": 540,
     "tools/gimbal_imu_observer.py": 670,
-    "src/gimbalctl/hardware/fan_outputs.py": 660,
+    "src/gimbalctl/hardware/fan_outputs.py": 580,
     "src/gimbalctl/encoder/stationary_capture.py": 650,
     "src/gimbalctl/phase1/archive/store.py": 620,
     "tools/release/release_paths.py": 610,

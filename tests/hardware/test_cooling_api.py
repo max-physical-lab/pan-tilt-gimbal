@@ -98,18 +98,16 @@ def test_stream_emits_server_sent_status_events() -> None:
         assert line.startswith("data: ") and json.loads(line[6:])["cooling"]["id"] == "host"
 
 
-def test_motor_view_lists_each_probe_and_blanks_the_unreadable_ones() -> None:
-    sensors = {"readings": [
-        {"id": "28-a", "temperature_c": 31.5, "available": True},
-        {"id": "28-b", "temperature_c": None, "available": False},
-    ]}
-    view = cooling_view("motor", {"mode": "auto", "temperature_sensors": sensors})
-    assert [(p["id"], p["available"], p["temperature_c"]) for p in view["probes"]] == [
-        ("28-a", True, 31.5), ("28-b", False, None),
-    ]
-    assert view["controlling_probe"] == "28-a"
-    host = cooling_view("host", {"mode": "off"})
-    assert host["probes"] == [] and host["controlling_probe"] is None
+def test_motor_view_reports_power_not_temperature_and_host_the_reverse() -> None:
+    motor = cooling_view("motor", {
+        "mode": "auto", "power_w": 18.4, "power_raw_w": 22.0, "power_available": True, "power_error": None,
+        "power_source": "INA3221 motor_1 + motor_2", "temperature_c": 99.0, "temperature_sensors": {"readings": [{"id": "28-a"}]},
+    })
+    assert motor["signal"] == "power" and motor["power_w"] == 18.4 and motor["power_raw_w"] == 22.0 and motor["power_available"] is True
+    assert not any(key.startswith("temperature") or key in {"probes", "controlling_probe", "over_target"} for key in motor)
+    host = cooling_view("host", {"mode": "off", "temperature_c": 41.5, "temperature_available": True, "power_w": 5.0})
+    assert host["signal"] == "temperature" and host["temperature_c"] == 41.5
+    assert "power_w" not in host and "probes" not in host and "controlling_probe" not in host
 
 
 class SteppedClock:
@@ -120,36 +118,33 @@ class SteppedClock:
         return self.now
 
 
-class ProbeController:
+class PowerController:
     def __init__(self) -> None:
-        self.temp = 30.0
+        self.watts = 30.0
 
     def status(self) -> dict:
         return {
-            "mode": "auto", "duty_percent": 10.0, "requested_duty_percent": 10, "temperature_c": self.temp,
-            "temperature_sensors": {"readings": [
-                {"id": "28-a", "temperature_c": self.temp, "available": True},
-                {"id": "28-b", "temperature_c": None, "available": False},
-            ]},
+            "mode": "auto", "duty_percent": 10.0, "requested_duty_percent": 10, "power_w": self.watts,
             "tachometer": {"available": True, "rpm": 600, "pulses_per_revolution": 1, "gpio": 21},
             "tachometer_b": {"available": False, "gpio": 20},
         }
 
 
-def test_history_records_ages_and_bucket_averages_per_probe_and_fan() -> None:
+def test_history_records_ages_and_bucket_averages_per_signal_and_fan() -> None:
     from gimbalctl.hardware.cooling_api import CoolingHistory
 
-    clock, controller = SteppedClock(), ProbeController()
+    clock, controller = SteppedClock(), PowerController()
     history = CoolingHistory("motor", controller, interval=0.5, seconds=100, clock=clock)
     for index in range(40):
-        controller.temp = 30.0 + index * 0.1
+        controller.watts = 30.0 + index * 0.1
         history.record()
         clock.now += 0.5
     snap = history.snapshot(window=20, max_points=4)
     assert len(snap["samples"]) <= 4 and snap["samples"][0]["age"] > snap["samples"][-1]["age"]  # oldest first
     first = snap["samples"][0]
-    assert first["probes"]["28-a"] is not None and first["probes"]["28-b"] is None  # a dead probe stays a gap
-    assert first["fg"]["A"] == 10.0 and first["fg"]["B"] is None
+    assert first["power"] is not None and first["temp"] is None  # a motor sample carries power, never temperature
+    assert "probes" not in first
+    assert first["fg"]["A"] == 10.0 and first["fg"]["B"] is None  # a fan with no tachometer stays a gap
     # the ring is bounded by its configured span, and old samples fall out of a short window
     assert len(history.snapshot(window=5, max_points=900)["samples"]) <= 11
 
@@ -165,7 +160,7 @@ def test_history_ring_is_bounded_and_a_failing_controller_leaves_a_gap() -> None
     history = CoolingHistory("motor", Broken(), interval=1, seconds=3, clock=clock)
     history.record()
     assert history.snapshot()["samples"] == []
-    ok = CoolingHistory("motor", ProbeController(), interval=1, seconds=3, clock=clock)
+    ok = CoolingHistory("motor", PowerController(), interval=1, seconds=3, clock=clock)
     for _ in range(10):
         ok.record()
         clock.now += 1
@@ -178,37 +173,37 @@ def test_history_survives_a_restart_through_the_disk_file(tmp_path) -> None:
     from gimbalctl.hardware.cooling_api import CoolingHistory
 
     path = tmp_path / "state" / "history.jsonl"
-    clock, controller = SteppedClock(), ProbeController()
+    clock, controller = SteppedClock(), PowerController()
     first = CoolingHistory("motor", controller, interval=0.5, seconds=3600, clock=clock, path=path)
     for index in range(60):  # 30 s of samples
-        controller.temp = 30.0 + index * 0.1
+        controller.watts = 30.0 + index * 0.1
         first.record()
         clock.now += 0.5
     first.close()  # the final flush on shutdown
     assert path.exists() and 1 <= len(path.read_text().splitlines()) <= 8  # thinned to 5 s points
 
     clock.now += 120  # the service is down for two minutes
-    second = CoolingHistory("motor", ProbeController(), interval=0.5, seconds=3600, clock=clock, path=path)
+    second = CoolingHistory("motor", PowerController(), interval=0.5, seconds=3600, clock=clock, path=path)
     restored = second.snapshot(window=3600, max_points=900)["samples"]
     assert restored and all(point["age"] >= 120 for point in restored)
-    assert restored[0]["probes"]["28-a"] is not None and restored[0]["probes"]["28-b"] is None
+    assert restored[0]["power"] is not None and "probes" not in restored[0]
     assert restored[0]["fg"]["A"] == 10.0
 
     # points older than the retained window are dropped on load
     clock.now += 7200
-    assert CoolingHistory("motor", ProbeController(), interval=0.5, seconds=3600, clock=clock, path=path).snapshot()["samples"] == []
+    assert CoolingHistory("motor", PowerController(), interval=0.5, seconds=3600, clock=clock, path=path).snapshot()["samples"] == []
 
     # a torn last line (power cut) and garbage lines cost only themselves
     with path.open("a", encoding="utf-8") as handle:
         handle.write('{"t": 1, "du')
-    assert isinstance(CoolingHistory("motor", ProbeController(), clock=clock, path=path).snapshot()["samples"], list)
+    assert isinstance(CoolingHistory("motor", PowerController(), clock=clock, path=path).snapshot()["samples"], list)
     _json.loads(path.read_text().splitlines()[0])
 
 
 def test_history_file_trims_itself_and_an_unwritable_path_never_raises(tmp_path) -> None:
     from gimbalctl.hardware.cooling_api import CoolingHistory
 
-    clock, controller = SteppedClock(), ProbeController()
+    clock, controller = SteppedClock(), PowerController()
     path = tmp_path / "h.jsonl"
     history = CoolingHistory("motor", controller, interval=1, seconds=60, clock=clock, path=path, flush_seconds=1)
     for _ in range(400):  # far more than the 60 s window holds at 5 s resolution

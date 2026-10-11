@@ -118,6 +118,7 @@ class PowerMonitor:
         self._sample: tuple[float, list[dict[str, Any]]] | None = None
         self._error: str | None = "no sample yet"
         self._stop = threading.Event()
+        self._first_result = threading.Event()  # set by the first sample or the first failure
         self._thread = threading.Thread(target=self._run, name="power-monitor", daemon=True)
 
     def start(self) -> None:
@@ -127,6 +128,21 @@ class PowerMonitor:
         self._stop.set()
         if self._thread.is_alive():
             self._thread.join(timeout=2)
+
+    def wait_first_sample(self, timeout: float) -> None:
+        """Let a consumer that must not act blind (the fan) wait for the first reading or the first failure."""
+        self._first_result.wait(timeout)
+
+    def channel_watts(self, ids: tuple[str, ...]) -> float:
+        """Summed power of the named channels (never negative); raises ValueError when there is no fresh reading."""
+        status = self.status()
+        if not status["available"]:
+            raise ValueError(f"motor power unavailable: {status['error']}")
+        by_id = {channel["id"]: channel for channel in status["channels"]}
+        missing = [name for name in ids if name not in by_id]
+        if missing:
+            raise ValueError(f"power channel(s) not configured: {', '.join(missing)}")
+        return max(0.0, sum(by_id[name]["watts"] for name in ids))
 
     def sample_once(self, device: Any) -> list[dict[str, Any]]:
         readings = []
@@ -152,6 +168,7 @@ class PowerMonitor:
                 if device is not None:
                     device.close()
                     device = None
+            self._first_result.set()
             if self._stop.wait(self._interval):
                 break
         if device is not None:

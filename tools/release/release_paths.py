@@ -45,6 +45,8 @@ FAN_CONTROL_ARTIFACTS = (
     "src/gimbalctl/hardware/fan.py",
     "src/gimbalctl/hardware/fan_constants.py",
     "src/gimbalctl/hardware/fan_outputs.py",
+    "src/gimbalctl/hardware/fan_loop.py",
+    "src/gimbalctl/hardware/fan_power.py",
     "src/gimbalctl/hardware/fan_sensors.py",
     "src/gimbalctl/hardware/fan_pins.py",
     "src/gimbalctl/hardware/power_monitor.py",
@@ -365,23 +367,15 @@ GIMBAL_API_PATHS = {
     "deploy/units/pan-tilt-gimbal-api.service",
     "deploy/units/pan-tilt-gimbal-api.service.d/90-control-facade.conf",
 }
-FAN_PATHS = {
-    "src/gimbalctl/hardware/cooling_api.py",
-    "src/gimbalctl/hardware/fan.py",
-    "src/gimbalctl/hardware/fan_constants.py",
-    "src/gimbalctl/hardware/fan_outputs.py",
-    "src/gimbalctl/hardware/fan_sensors.py",
-    "src/gimbalctl/hardware/fan_pins.py",
-    "src/gimbalctl/hardware/power_monitor.py",
-    "deploy/config/fan-pins.json",
-    "deploy/config/power-monitor.json",
-    "tools/gimbal_fan_api.py",
-    FAN_CONTROL_ENGINE,
-    "tools/gimbal_fan_failsafe.py",
-    "deploy/units/pan-tilt-gimbal-fan-api.service",
-    "deploy/config/gimbal-nidec-pwm-overlay.dts",
-    FAN_CONTROL_DEPLOYER,
+# The shared package markers, gpio.py and release_identity.py belong to other components.
+_FAN_SHARED_ARTIFACTS = {
+    "src/gimbalctl/__init__.py",
+    "src/gimbalctl/hardware/__init__.py",
+    "src/gimbalctl/service/__init__.py",
+    "src/gimbalctl/hardware/gpio.py",
+    "src/gimbalctl/service/release_identity.py",
 }
+FAN_PATHS = (set(FAN_CONTROL_ARTIFACTS) - _FAN_SHARED_ARTIFACTS) | {FAN_CONTROL_DEPLOYER}
 OBSERVER_PATHS = {
     "src/gimbalctl/hardware/imu.py",
     "src/gimbalctl/hardware/imu_stream.py",

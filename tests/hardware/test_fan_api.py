@@ -283,11 +283,11 @@ def test_fan_service_does_not_wait_for_network_or_tailscale_before_cooling() -> 
     assert "tailscaled.service" not in unit
 
 
-def test_main_starts_local_temperature_control_before_network_listener(monkeypatch) -> None:
+def test_main_starts_local_control_before_network_listener_and_retires_temperature_era_state(monkeypatch, tmp_path) -> None:
     events = []
 
     class Controller:
-        def __init__(self, *, state_path):
+        def __init__(self, *, state_path, power_source=None):
             events.append(("create", state_path))
 
         def start(self):
@@ -298,6 +298,11 @@ def test_main_starts_local_temperature_control_before_network_listener(monkeypat
 
     class NidecController(Controller):
         pass
+
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    for retired in ("nidec-settings.json", "cooling-history-motor.jsonl"):
+        (state_dir / retired).write_text("{}")
 
     def serve(controller, host, port):
         assert events[-1] == "start"
@@ -310,10 +315,12 @@ def test_main_starts_local_temperature_control_before_network_listener(monkeypat
     monkeypatch.setattr(
         sys,
         "argv",
-        ["gimbal_fan_api", "--host", "100.99.30.38", "--port", "8766"],
+        ["gimbal_fan_api", "--host", "100.99.30.38", "--port", "8766", "--state-dir", str(state_dir)],
     )
 
     assert gimbal_fan_api.main() == 0
+    assert not (state_dir / "nidec-settings.json").exists() and not (state_dir / "cooling-history-motor.jsonl").exists()
+    assert ("create", state_dir / "nidec-power.json") in events
     assert [event if isinstance(event, str) else event[0] for event in events] == [
         "create",
         "create",
@@ -385,3 +392,22 @@ def test_cooling_history_endpoint_serves_snapshots_and_rejects_bad_queries() -> 
         server.shutdown()
         thread.join(timeout=1)
         server.server_close()
+
+
+def test_motor_power_source_sums_the_motor_channels_and_is_blind_without_a_monitor() -> None:
+    class Monitor:
+        def channel_watts(self, ids):
+            assert ids == ("motor_1", "motor_2")
+            return 12.5
+
+        def wait_first_sample(self, timeout):
+            self.waited = timeout
+
+    monitor = Monitor()
+    source = gimbal_fan_api.MotorPowerSource(monitor)  # type: ignore[arg-type]
+    assert source() == 12.5
+    source.wait_first_sample(2.0)
+    assert monitor.waited == 2.0
+    with pytest.raises(ValueError, match="not running"):
+        gimbal_fan_api.MotorPowerSource(None)()
+    gimbal_fan_api.MotorPowerSource(None).wait_first_sample(1.0)

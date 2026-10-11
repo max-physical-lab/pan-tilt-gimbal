@@ -23,6 +23,8 @@ from gimbalctl.hardware.power_monitor import PowerMonitor, load_power_config  # 
 from gimbalctl.service.release_identity import runtime_release_identity  # noqa: E402
 
 LISTENER_RETRY_SECONDS = 2.0
+MOTOR_POWER_CHANNELS = ("motor_1", "motor_2")
+RETIRED_STATE_FILES = ("nidec-settings.json", "cooling-history-motor.jsonl")
 STREAM_INTERVAL_SECONDS = 0.1
 RUNTIME_IDENTITY = runtime_release_identity(
     Path(__file__),
@@ -266,10 +268,15 @@ def main() -> int:
     parser.add_argument("--state-dir", type=Path, default=Path("/var/lib/pan-tilt-gimbal-fan-api"))
     args = parser.parse_args()
 
+    for retired in RETIRED_STATE_FILES:  # temperature-era motor settings and history: not valid power data
+        (args.state_dir / retired).unlink(missing_ok=True)
     controller = FanController(state_path=args.state_dir / "settings.json")
-    nidec_controller = NidecFanController(state_path=args.state_dir / "nidec-settings.json")
+    power_monitor = start_power_monitor()
+    nidec_controller = NidecFanController(
+        power_source=MotorPowerSource(power_monitor), state_path=args.state_dir / "nidec-power.json"
+    )
     controller.nidec_controller = nidec_controller  # type: ignore[attr-defined]
-    controller.power_monitor = start_power_monitor()  # type: ignore[attr-defined]
+    controller.power_monitor = power_monitor  # type: ignore[attr-defined]
     try:
         # Start local CPU-temperature control before waiting for the network-only
         # HTTP listener. The Tailscale address may not exist yet during boot.
@@ -277,7 +284,7 @@ def main() -> int:
         nidec_controller.start()
         histories = {
             "host": CoolingHistory("host", controller, path=args.state_dir / "cooling-history-host.jsonl"),
-            "motor": CoolingHistory("motor", nidec_controller, path=args.state_dir / "cooling-history-motor.jsonl"),
+            "motor": CoolingHistory("motor", nidec_controller, path=args.state_dir / "cooling-history-motor-power.jsonl"),
         }
         controller.cooling_histories = histories  # type: ignore[attr-defined]
         for history in histories.values():
@@ -286,11 +293,26 @@ def main() -> int:
     finally:
         for history in getattr(controller, "cooling_histories", {}).values():
             history.close()
-        power_monitor = getattr(controller, "power_monitor", None)
-        if power_monitor is not None:
-            power_monitor.close()
         nidec_controller.close()
         controller.close()
+        if power_monitor is not None:
+            power_monitor.close()
+
+
+class MotorPowerSource:
+    """The summed motor_1 + motor_2 power, or a ValueError that tells the fan loop it is blind."""
+
+    def __init__(self, monitor: PowerMonitor | None) -> None:
+        self._monitor = monitor
+
+    def __call__(self) -> float:
+        if self._monitor is None:
+            raise ValueError("motor power monitor is not running")
+        return self._monitor.channel_watts(MOTOR_POWER_CHANNELS)
+
+    def wait_first_sample(self, timeout: float) -> None:
+        if self._monitor is not None:
+            self._monitor.wait_first_sample(timeout)
 
 
 def start_power_monitor() -> PowerMonitor | None:

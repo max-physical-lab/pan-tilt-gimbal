@@ -19,7 +19,7 @@ Lyra / Raspberry Pi
     │                                    └─ camera service ── Pi Camera Module（裝有模組時）
     ├─ HTTP API facade ── Unix socket ── 控制核心 ── CANable ── SERVO42D ID 1 / ID 2
     ├─ IMU observer ── I²C1 / LSM6DS3；約 52 Hz 樣本經 SSE 直送面板，健康摘要另每秒更新
-    ├─ 共用熱管理 API ── GPIO18 / Pi 風扇；GPIO19、20、21 / 兩顆 Nidec；GPIO16 / 兩支 DS18B20
+    ├─ 共用熱管理 API ── GPIO18 / Pi 風扇；GPIO19、20、21 / 兩顆 Nidec（依 INA3221 馬達功率調速）
     └─ TFT renderer ── SPI / 本機狀態畫面
 ```
 

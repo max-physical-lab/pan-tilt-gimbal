@@ -2,6 +2,7 @@
 const missing = value => value == null || Number.isNaN(value);
 export const fixed = (value, digits = 1, unit = '') => (missing(value) ? '—' : `${Number(value).toFixed(digits)}${unit}`);
 export const celsius = value => fixed(value, 1, ' °C');
+export const watts = value => fixed(value, 1, ' W');
 export const percent = (value, digits = 1) => fixed(value, digits, ' %');
 export const hertz = value => (missing(value) ? '—' : value >= 1000 ? fixed(value / 1000, 1, ' kHz') : fixed(value, value < 100 ? 1 : 0, ' Hz'));
 export const rpm = value => (missing(value) ? '—' : `${Math.round(value).toLocaleString('en-US')} rpm`);
@@ -15,4 +16,3 @@ export const duration = seconds => {
   return days ? `${days} 天 ${hours} 小時` : hours ? `${hours} 小時 ${minutes} 分` : `${minutes} 分 ${total % 60} 秒`;
 };
 export const ago = seconds => (missing(seconds) ? '—' : Number(seconds) < 2 ? '剛剛' : `${Math.round(Number(seconds))} 秒前`);
-export const probeLabel = id => `探針 ${String(id).slice(-4)}`;

@@ -136,3 +136,33 @@ def test_never_sampled_monitor_is_unavailable_not_zero() -> None:
     assert status["available"] is False
     assert status["channels"] == [] and status["total_watts"] is None
     assert status["error"]
+
+
+def test_channel_watts_sums_the_named_channels_and_refuses_when_blind() -> None:
+    monitor = make_monitor(FakeDevice({}))
+    with pytest.raises(ValueError, match="motor power unavailable"):
+        monitor.channel_watts(("motor_1", "motor_2"))  # never sampled: blind, not zero
+    monitor.start()
+    try:
+        wait_for(lambda: monitor.status()["available"])
+        channels = {c["id"]: c["watts"] for c in monitor.status()["channels"]}
+        assert monitor.channel_watts(("motor_1", "motor_2")) == pytest.approx(channels["motor_1"] + channels["motor_2"])
+        with pytest.raises(ValueError, match="not configured: motor_9"):
+            monitor.channel_watts(("motor_1", "motor_9"))
+    finally:
+        monitor.close()
+
+
+def test_wait_first_sample_returns_on_the_first_failure_too() -> None:
+    def broken(bus: int, address: int):
+        raise OSError("no such device")
+
+    monitor = PowerMonitor(load_power_config(ROOT / CONFIG_RELATIVE_PATH), device_factory=broken, interval=0.01)
+    monitor.start()
+    try:
+        started = time.monotonic()
+        monitor.wait_first_sample(5.0)
+        assert time.monotonic() - started < 1.0  # the failure is the first result; waiting for the timeout would delay the fan loop
+        assert monitor.status()["available"] is False
+    finally:
+        monitor.close()

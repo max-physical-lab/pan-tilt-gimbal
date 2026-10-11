@@ -87,6 +87,9 @@ def test_shared_fan_control_has_a_pinned_exact_release_closure() -> None:
     release_components.validate_component_map()
     assert release_components.COMPONENTS["fan-control"]["supported"] is True
     assert release_paths.component_for_path("tools/gimbal_fan_api.py") == "fan-control"
+    for path in ("src/gimbalctl/hardware/fan_loop.py", "src/gimbalctl/hardware/fan_power.py"):
+        assert release_paths.component_for_path(path) == "fan-control"
+    assert release_paths.component_for_path("src/gimbalctl/__init__.py") != "fan-control"
     assert release_paths.component_for_path(release_pins.FAN_CONTROL_ENGINE) == "fan-control"
     assert release_paths.component_for_path(release_pins.FAN_CONTROL_DEPLOYER) == "fan-control"
     assert release_paths.FAN_CONTROL_ARTIFACTS == fan_control_deploy.ARTIFACT_PATHS

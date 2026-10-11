@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import json
-import shutil
 from collections import deque
 from pathlib import Path
 from types import SimpleNamespace
@@ -17,8 +16,15 @@ from gimbalctl.hardware.fan_constants import (
     TACH_EVENT_BUFFER,
 )
 from gimbalctl.hardware.fan_outputs import NidecFanOutput
-from gimbalctl.hardware.fan_sensors import TachometerMonitor, W1TemperatureSource
+from gimbalctl.hardware.fan_sensors import TachometerMonitor
 from gimbalctl.hardware.gpio import GpioError, GpioState
+
+
+IDLE_WATTS = 6.0
+
+
+def blind() -> float:
+    raise ValueError("motor power unavailable: no sample yet")
 
 
 class FakePwm:
@@ -100,16 +106,6 @@ class FakeControllerOutput:
         return duty_ns
 
 
-def write_probe(root: Path, rom_id: str, temperature_c: float, *, crc: str = "YES") -> None:
-    device = root / rom_id
-    device.mkdir(parents=True)
-    millidegrees = round(temperature_c * 1000)
-    (device / "w1_slave").write_text(
-        f"aa bb cc : crc=5e {crc}\naa bb t={millidegrees}\n",
-        encoding="ascii",
-    )
-
-
 def test_q3_is_a_separate_power_cutoff_and_pwm_changes_speed() -> None:
     events: list[str] = []
     pwm = FakePwm(events)
@@ -169,7 +165,7 @@ def test_manual_pwm_and_power_gate_have_independent_controls(tmp_path: Path) -> 
     output.set_power_enabled(True)
     controller = NidecFanController(
         state_path=tmp_path / "missing-profile.json",
-        w1_root=tmp_path / "w1",
+        power_source=lambda: IDLE_WATTS,
         output=output,
         tachometer=FakeTachometer(),  # type: ignore[arg-type]
     )
@@ -207,15 +203,15 @@ def test_power_gate_command_preserves_pwm_and_takes_output_out_of_auto(tmp_path:
     output = NidecFanOutput(pwm=pwm, power_gate=gate, speed_control="pwm_wire")  # type: ignore[arg-type]
     controller = NidecFanController(
         state_path=tmp_path / "missing-profile.json",
-        w1_root=tmp_path / "w1",
+        power_source=blind,
         output=output,
         tachometer=FakeTachometer(),  # type: ignore[arg-type]
     )
     try:
         status = controller.set_mode("auto")
-        assert status["requested_duty_percent"] == 100  # no probe: the failsafe runs the fans at full speed
+        assert status["requested_duty_percent"] == 100  # no power reading: the failsafe runs the fans at full speed
         assert status["power_gate"]["enabled"] is True  # type: ignore[index]
-        assert pwm.duty_ns == PWM_PERIOD_NS  # no probe: the failsafe is full speed
+        assert pwm.duty_ns == PWM_PERIOD_NS  # no power reading: the failsafe is full speed
 
         events.clear()
         status = controller.set_power_enabled(False)
@@ -232,82 +228,11 @@ def test_power_gate_command_preserves_pwm_and_takes_output_out_of_auto(tmp_path:
         controller.close()
 
 
-def test_w1_source_uses_the_hottest_of_the_expected_probes(tmp_path: Path) -> None:
-    write_probe(tmp_path, "28-000000000001", 46.25)
-    write_probe(tmp_path, "28-000000000002", 52.5)
-    source = W1TemperatureSource(tmp_path)
-
-    assert source() == 52.5
-    status = source.status()
-    assert status["gpio"] == 16
-    assert status["count"] == 2
-    assert status["available_count"] == 2
-    assert [item["temperature_c"] for item in status["readings"]] == [46.25, 52.5]
-
-
-def test_w1_source_supports_a_single_probe(tmp_path: Path) -> None:
-    write_probe(tmp_path, "28-000000000001", 46.25)
-    source = W1TemperatureSource(tmp_path)
-
-    assert source() == 46.25
-    assert source.status()["count"] == 1
-    assert source.source == "ds18b20_gpio16"
-
-
-def test_w1_source_faults_only_when_no_probe_is_readable(tmp_path: Path) -> None:
-    source = W1TemperatureSource(tmp_path)
-    with pytest.raises(ValueError, match="no DS18B20 probe readable"):
-        source()
-    assert source.status()["count"] == 0
-
-    write_probe(tmp_path, "28-000000000001", 46.25, crc="NO")
-    with pytest.raises(ValueError, match="no DS18B20 probe readable"):
-        source()
-    assert source.status()["available_count"] == 0
-
-
-def test_w1_source_skips_a_failing_or_vanished_probe_and_resumes_when_it_returns(tmp_path: Path) -> None:
-    for index, temp in enumerate((30.0, 41.5, 38.0, 35.0), start=1):
-        write_probe(tmp_path, f"28-00000000000{index}", temp)
-    source = W1TemperatureSource(tmp_path)
-    assert source() == 41.5
-    assert source.status()["count"] == 4
-
-    probe = tmp_path / "28-000000000002"
-    saved = (probe / "w1_slave").read_text()
-    (probe / "w1_slave").write_text(saved.replace("YES", "NO"))
-    assert source() == 38.0
-    status = source.status()
-    assert status["available_count"] == 3
-    assert [item["available"] for item in status["readings"]] == [True, False, True, True]
-
-    shutil.rmtree(probe)
-    assert source() == 38.0
-    assert source.status()["count"] == 3
-
-    write_probe(tmp_path, "28-000000000002", 41.5)
-    assert source() == 41.5
-
-
-def test_w1_source_retries_a_transient_crc_failure(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    write_probe(tmp_path, "28-000000000001", 46.25, crc="NO")
-    probe = tmp_path / "28-000000000001" / "w1_slave"
-    good = probe.read_text(encoding="ascii").replace("NO", "YES")
-    reads = iter([probe.read_text(encoding="ascii"), good])
-    original = Path.read_text
-
-    def flaky(self: Path, *args: object, **kwargs: object) -> str:
-        return next(reads) if self == probe else original(self, *args, **kwargs)  # type: ignore[arg-type]
-
-    monkeypatch.setattr(Path, "read_text", flaky)
-    assert W1TemperatureSource(tmp_path)() == 46.25
-
-
-def test_nidec_auto_without_profile_or_sensors_requests_full_cooling(tmp_path: Path) -> None:
+def test_nidec_auto_without_a_power_reading_requests_full_cooling(tmp_path: Path) -> None:
     output = FakeControllerOutput()
     controller = NidecFanController(
-        state_path=tmp_path / "missing-profile.json",
-        w1_root=tmp_path / "w1",
+        state_path=tmp_path / "nidec-power.json",
+        power_source=blind,
         output=output,
         tachometer=FakeTachometer(),  # type: ignore[arg-type]
     )
@@ -319,32 +244,24 @@ def test_nidec_auto_without_profile_or_sensors_requests_full_cooling(tmp_path: P
 
     assert status["mode"] == "auto"
     assert status["failsafe"] is True
-    assert status["failsafe_reason"] == "temperature_curve_not_configured"
+    assert status["failsafe_reason"] == "power_unavailable"
     assert status["requested_duty_percent"] == 100
     assert output.duty == 255
-    assert status["temperature_available"] is False
+    assert status["power_available"] is False and status["power_w"] is None
+    assert "no sample yet" in status["power_error"]
+    assert not any(key.startswith("temperature") for key in status)
 
 
-def test_nidec_uses_saved_curve_with_the_probe_temperature(tmp_path: Path) -> None:
-    profile_path = tmp_path / "nidec-settings.json"
+def test_nidec_duty_follows_the_saved_curve_with_the_motor_power(tmp_path: Path) -> None:
+    profile_path = tmp_path / "nidec-power.json"
     profile_path.write_text(
-        json.dumps(
-            {
-                "start_temperature_c": 60,
-                "target_temperature_c": 90,
-                "minimum_duty_percent": 30,
-                "hysteresis_c": 2,
-            }
-        ),
+        json.dumps({"full_scale_watts": 40, "start_watts": 10, "minimum_duty_percent": 20, "maximum_duty_percent": 50}),
         encoding="utf-8",
     )
-    w1_root = tmp_path / "w1"
-    w1_root.mkdir()
-    write_probe(w1_root, "28-000000000001", 75)
     output = FakeControllerOutput()
     controller = NidecFanController(
         state_path=profile_path,
-        w1_root=w1_root,
+        power_source=lambda: 20.0,
         output=output,
         tachometer=FakeTachometer(),  # type: ignore[arg-type]
         startup_kick_seconds=0,
@@ -356,10 +273,118 @@ def test_nidec_uses_saved_curve_with_the_probe_temperature(tmp_path: Path) -> No
         controller.close()
 
     assert status["automatic_profile_configured"] is True
-    assert status["temperature_c"] == 75
-    assert status["requested_duty_percent"] == 65
+    assert status["power_w"] == 20.0 and status["power_raw_w"] == 20.0
+    assert status["requested_duty_percent"] == 25  # 50 % cap x 20 W / 40 W
     assert status["failsafe"] is False
-    assert output.duty == round(65 * 255 / 100)
+    assert output.duty == round(25 * 255 / 100)
+    assert status["settings"]["maximum_duty_percent"] == 50
+
+
+def _clocked_controller(tmp_path: Path, watts: list[float], now: list[float], **kwargs):
+    output = FakeControllerOutput()
+    controller = NidecFanController(
+        state_path=tmp_path / "nidec-power.json",
+        power_source=lambda: watts[0],
+        output=output,
+        tachometer=FakeTachometer(),  # type: ignore[arg-type]
+        clock=lambda: now[0],
+        startup_kick_seconds=0,
+        **kwargs,
+    )
+    return output, controller
+
+
+def test_nidec_fan_rises_fast_and_falls_slowly_with_motor_power(tmp_path: Path) -> None:
+    watts, now = [6.0], [100.0]
+    output, controller = _clocked_controller(tmp_path, watts, now)
+    try:
+        controller.set_mode("auto")
+        assert controller.status()["requested_duty_percent"] == 0  # holding torque only: fans stay off
+        watts[0] = 30.0
+        for _ in range(8):  # eight seconds at full motor power: the 3 s attack constant has mostly caught up
+            now[0] += 1.0
+            controller.set_mode("auto")
+        busy = controller.status()
+        assert busy["requested_duty_percent"] >= 40 and busy["power_w"] > 25
+        watts[0] = 6.0
+        for _ in range(5):  # five seconds idle: the 30 s release constant keeps the fans working
+            now[0] += 1.0
+            controller.set_mode("auto")
+        assert controller.status()["requested_duty_percent"] >= 30
+        for _ in range(180):
+            now[0] += 1.0
+            controller.set_mode("auto")
+        assert controller.status()["requested_duty_percent"] == 0
+    finally:
+        controller.close()
+
+
+def test_nidec_power_loss_falls_back_to_the_failsafe_only_after_the_reading_goes_stale(tmp_path: Path) -> None:
+    watts, now, alive = [20.0], [100.0], [True]
+
+    def source() -> float:
+        if not alive[0]:
+            raise ValueError("motor power unavailable: stale sample")
+        return watts[0]
+
+    output = FakeControllerOutput()
+    controller = NidecFanController(
+        state_path=tmp_path / "nidec-power.json", power_source=source, output=output,
+        tachometer=FakeTachometer(), clock=lambda: now[0], startup_kick_seconds=0,  # type: ignore[arg-type]
+    )
+    try:
+        controller.set_mode("auto")
+        held = controller.status()["requested_duty_percent"]
+        alive[0] = False
+        now[0] += 2.0  # one missed read is ridden through on the last good value
+        assert controller.set_mode("auto")["requested_duty_percent"] == held
+        now[0] += 2.0
+        status = controller.set_mode("auto")
+        assert status["failsafe"] is True and status["requested_duty_percent"] == 100
+    finally:
+        controller.close()
+
+
+def test_nidec_start_waits_for_the_power_monitor_instead_of_bursting_blind(tmp_path: Path) -> None:
+    waited: list[float] = []
+
+    class Source:
+        def __call__(self) -> float:
+            return 6.0 if waited else blind()
+
+        def wait_first_sample(self, timeout: float) -> None:
+            waited.append(timeout)
+
+    output = FakeControllerOutput()
+    controller = NidecFanController(
+        state_path=tmp_path / "nidec-power.json", power_source=Source(), output=output,
+        tachometer=FakeTachometer(), startup_kick_seconds=0,  # type: ignore[arg-type]
+    )
+    try:
+        controller.start()
+        assert waited and output.writes[0] == 0  # the first duty applied is the idle one, never the 100 % failsafe
+    finally:
+        controller.close()
+
+
+def test_nidec_settings_round_trip_and_reject_temperature_era_keys(tmp_path: Path) -> None:
+    state = tmp_path / "nidec-power.json"
+    output = FakeControllerOutput()
+    controller = NidecFanController(
+        state_path=state, power_source=lambda: IDLE_WATTS, output=output, tachometer=FakeTachometer(),  # type: ignore[arg-type]
+    )
+    try:
+        status = controller.update_settings({"full_scale_watts": 35, "maximum_duty_percent": 40})
+        assert status["settings"]["full_scale_watts"] == 35.0 and json.loads(state.read_text())["maximum_duty_percent"] == 40
+        with pytest.raises(ValueError, match="unknown fan setting"):
+            controller.update_settings({"start_temperature_c": 40})
+    finally:
+        controller.close()
+    reloaded = NidecFanController(
+        state_path=state, power_source=lambda: IDLE_WATTS, output=FakeControllerOutput(), tachometer=FakeTachometer(),  # type: ignore[arg-type]
+    )
+    assert reloaded.status()["settings"]["full_scale_watts"] == 35.0
+    reloaded.close()
 
 
 def test_tachometer_uses_one_pulse_per_revolution() -> None:
@@ -497,7 +522,7 @@ def _on_off_controller(tmp_path: Path, events: list[str], *, gate_on: bool = Fal
     output = NidecFanOutput(pwm=pwm, power_gate=gate, speed_control="on_off")  # type: ignore[arg-type]
     controller = NidecFanController(
         state_path=tmp_path / "missing-profile.json",
-        w1_root=tmp_path / "w1",
+        power_source=lambda: IDLE_WATTS,
         output=output,
         tachometer=FakeTachometer(),  # type: ignore[arg-type]
     )
@@ -541,46 +566,26 @@ def test_on_off_nidec_rejects_nanosecond_pwm_and_power_endpoint_switches_q3(tmp_
 
 def test_on_off_nidec_auto_switches_q3_with_the_curve(tmp_path: Path) -> None:
     events: list[str] = []
-    probes = tmp_path / "w1"
-    write_probe(probes, "28-000000000001", 30.0)
-    state = tmp_path / "nidec-settings.json"
-    state.write_text(
-        json.dumps(
-            {
-                "start_temperature_c": 40.0,
-                "target_temperature_c": 60.0,
-                "minimum_duty_percent": 45,
-                "hysteresis_c": 2.0,
-            }
-        ),
-        encoding="utf-8",
-    )
+    watts = [3.0]
+    state = tmp_path / "nidec-power.json"
+    state.write_text(json.dumps({"start_watts": 10.0, "full_scale_watts": 30.0, "attack_seconds": 0.2}), encoding="utf-8")
     pwm = FakePwm(events)
     gate = FakePowerGate(events, enabled=True)
+    now = [0.0]
     controller = NidecFanController(
         state_path=state,
-        w1_root=probes,
+        power_source=lambda: watts[0],
         output=NidecFanOutput(pwm=pwm, power_gate=gate, speed_control="on_off"),  # type: ignore[arg-type]
         tachometer=FakeTachometer(),  # type: ignore[arg-type]
+        clock=lambda: now[0],
         startup_kick_seconds=0.0,
     )
-    def wait_for_probe(celsius: float) -> None:
-        deadline = time.monotonic() + 3
-        while time.monotonic() < deadline:
-            if [r["temperature_c"] for r in controller._w1_source.status()["readings"]] == [celsius]:  # type: ignore[attr-defined]
-                return
-            time.sleep(0.01)
-        raise AssertionError("the background probe poll did not pick up the reading")
-
     try:
-        wait_for_probe(30.0)
         status = controller.set_mode("auto")
         assert gate.enabled is False and status["power_gate"]["enabled"] is False  # type: ignore[index]
-        (probes / "28-000000000001" / "w1_slave").write_text(
-            "aa bb cc : crc=5e YES\naa bb t=55000\n", encoding="ascii"
-        )
-        wait_for_probe(55.0)
-        status = controller.set_mode("auto")
+        watts[0] = 25.0
+        now[0] += 5.0
+        controller.set_mode("auto")
         assert gate.enabled is True and pwm.duty == 255
     finally:
         controller.close()
@@ -603,7 +608,7 @@ def test_each_fan_reports_its_own_tachometer(tmp_path: Path) -> None:
     assert NIDEC_TACH_GPIO != NIDEC_TACH_B_GPIO
     controller = NidecFanController(
         state_path=tmp_path / "missing-profile.json",
-        w1_root=tmp_path / "w1",
+        power_source=lambda: IDLE_WATTS,
         output=FakeControllerOutput(),  # type: ignore[arg-type]
         tachometer=Tach(NIDEC_TACH_GPIO, 4000),  # type: ignore[arg-type]
         tachometer_b=Tach(NIDEC_TACH_B_GPIO, 5200),  # type: ignore[arg-type]
@@ -620,7 +625,7 @@ def test_each_fan_reports_its_own_tachometer(tmp_path: Path) -> None:
 def test_injected_tachometer_leaves_the_second_fan_unmonitored(tmp_path: Path) -> None:
     controller = NidecFanController(
         state_path=tmp_path / "missing-profile.json",
-        w1_root=tmp_path / "w1",
+        power_source=lambda: IDLE_WATTS,
         output=FakeControllerOutput(),  # type: ignore[arg-type]
         tachometer=FakeTachometer(),  # type: ignore[arg-type]
     )
@@ -782,21 +787,3 @@ def test_hardware_pwm_fan_output_scales_duty_and_starts_at_full(tmp_path: Path) 
         output.set_duty(256)
     output.close()
     assert log[-1] == "gpio19:high"
-
-
-def test_w1_poll_is_paced_instead_of_reading_back_to_back(tmp_path: Path) -> None:
-    write_probe(tmp_path, "28-000000000001", 40.0)
-    source = W1TemperatureSource(tmp_path, poll=True, period=0.2)
-    samples: list[float] = []
-    original = source._sample
-
-    def counted() -> None:
-        samples.append(time.monotonic())
-        original()
-
-    source._sample = counted  # type: ignore[method-assign]
-    try:
-        time.sleep(1.1)
-    finally:
-        source.close()
-    assert 3 <= len(samples) <= 7  # ~5 cycles at 0.2 s; an unpaced loop would run thousands of times

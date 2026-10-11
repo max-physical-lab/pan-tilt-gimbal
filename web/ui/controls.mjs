@@ -15,6 +15,10 @@ export function segmented(options, onSelect) {
     setDisabled(disabled) {
       for (const button of buttons.values()) button.disabled = disabled;
     },
+    setLabel(value, label) {
+      const button = buttons.get(value);
+      if (button && button.textContent !== label) button.textContent = label;
+    },
   };
 }
 

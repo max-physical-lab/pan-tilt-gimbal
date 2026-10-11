@@ -329,7 +329,6 @@ FAN_CONTROL_RUNTIME_CHECKS = frozenset(
         "gpio17_physical_state_unchanged",
         "preserved_service_states_unchanged",
         "nidec_pwm_overlay_is_loaded_and_persistent",
-        "one_wire_overlay_is_persistent",
         "hardware_pwm_overlay_is_loaded_and_persistent",
         "reboot_was_not_performed",
     }
@@ -482,7 +481,7 @@ COMPONENTS: dict[str, dict[str, Any]] = {
         "reason": None,
     },
     "fan-control": {
-        "description": "Shared Pi and Nidec fan API, PWM, power gate, and temperature inputs",
+        "description": "Shared Pi and Nidec fan API, PWM, power gate, CPU temperature and motor power inputs",
         "host": LYRA_HOST,
         "target": LYRA_TARGET,
         "services": [

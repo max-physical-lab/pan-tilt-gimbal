@@ -45,38 +45,26 @@ def _fan_view(label: str, tach: dict[str, Any]) -> dict[str, Any]:
 
 
 def cooling_view(kind: str, fan: dict[str, Any]) -> dict[str, Any]:
+    """One page-ready view: the motor loop is driven by motor power, the host loop by CPU temperature."""
+
     keys = (
-        "duty_percent", "requested_duty_percent", "temperature_c", "temperature_available",
-        "temperature_source", "temperature_error", "over_target", "failsafe", "failsafe_reason",
-        "output_error", "settings", "automatic_profile_configured",
+        "duty_percent", "requested_duty_percent", "failsafe", "failsafe_reason", "output_error", "settings",
+        "automatic_profile_configured",
     )
     view: dict[str, Any] = {"id": kind, "mode": MODE_NAMES.get(fan.get("mode"), fan.get("mode"))}
     view.update({key: fan.get(key) for key in keys})
-    sensors = fan.get("temperature_sensors")
-    readings = sensors.get("readings") if isinstance(sensors, dict) else None
-    probes = [
-        {
-            "id": item["id"],
-            "available": item.get("available") is True,
-            "temperature_c": item.get("temperature_c") if item.get("available") is True else None,
-            "error": None if item.get("available") is True else item.get("error"),
-        }
-        for item in readings or []
-        if isinstance(item, dict) and "id" in item
-    ]
-    live = [probe for probe in probes if probe["available"]]
-    view["probes"] = probes
-    view["controlling_probe"] = max(live, key=lambda probe: probe["temperature_c"])["id"] if live else None
     if kind == "motor":
+        view.update({key: fan.get(key) for key in ("power_w", "power_raw_w", "power_available", "power_error", "power_source")})
         view.update(
-            actuator="pwm_wire", gpio=NIDEC_PWM_GPIO, frequency_hz=round(1e9 / PWM_PERIOD_NS, 3),
+            signal="power", actuator="pwm_wire", gpio=NIDEC_PWM_GPIO, frequency_hz=round(1e9 / PWM_PERIOD_NS, 3),
             stall_percent=MOTOR_STALL_PERCENT,
             fans=[_fan_view("A", fan.get("tachometer") or {}), _fan_view("B", fan.get("tachometer_b") or {})],
         )
         return view
+    view.update({key: fan.get(key) for key in ("temperature_c", "temperature_available", "temperature_source", "temperature_error", "over_target")})
     hardware = fan.get("driver") == "linux_pwm_sysfs"
     view.update(
-        actuator="mosfet_pwm" if hardware else "mosfet_onoff", gpio=fan.get("pin"),
+        signal="temperature", actuator="mosfet_pwm" if hardware else "mosfet_onoff", gpio=fan.get("pin"),
         frequency_hz=hardware_pwm().frequency_hz if hardware else None,
         stall_percent=None, fans=[],
     )
@@ -109,7 +97,7 @@ def _compact(view: dict[str, Any], at: float) -> dict[str, Any]:
         "duty": view.get("duty_percent"),
         "requested": view.get("requested_duty_percent"),
         "temp": view.get("temperature_c"),
-        "probes": {probe["id"]: probe["temperature_c"] for probe in view.get("probes") or []},
+        "power": view.get("power_w"),
         "fg": {fan["id"]: fan["fg_hz"] for fan in view.get("fans") or []},
     }
 
@@ -121,14 +109,13 @@ def _mean(values: list[Any]) -> float | None:
 
 def _average(group: list[dict[str, Any]]) -> dict[str, Any]:
     """Collapse samples into one point stamped with the newest member's time; a never-readable channel stays None."""
-    probe_ids = {key for sample in group for key in sample["probes"]}
     fan_ids = {key for sample in group for key in sample["fg"]}
     return {
         "t": group[-1]["t"],
         "duty": _mean([sample["duty"] for sample in group]),
         "requested": _mean([sample["requested"] for sample in group]),
         "temp": _mean([sample["temp"] for sample in group]),
-        "probes": {key: _mean([sample["probes"].get(key) for sample in group]) for key in sorted(probe_ids)},
+        "power": _mean([sample["power"] for sample in group]),
         "fg": {key: _mean([sample["fg"].get(key) for sample in group]) for key in sorted(fan_ids)},
     }
 
@@ -223,7 +210,7 @@ class CoolingHistory:
                 if 0 <= now - float(point["t"]) <= self._seconds:
                     self._samples.append({
                         "t": float(point["t"]), "duty": point.get("duty"), "requested": point.get("requested"),
-                        "temp": point.get("temp"), "probes": dict(point.get("probes") or {}), "fg": dict(point.get("fg") or {}),
+                        "temp": point.get("temp"), "power": point.get("power"), "fg": dict(point.get("fg") or {}),
                     })
             except (ValueError, KeyError, TypeError):
                 continue  # a torn last line after a hard power cut is expected

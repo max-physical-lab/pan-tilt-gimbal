@@ -10,7 +10,7 @@ from gimbalctl.hardware import fan_constants
 from tools.release import release_paths
 
 ROOT = Path(__file__).parents[2]
-VALID = {"cpu_fan": 26, "nidec_pwm": 18, "nidec_tach": 23, "nidec_tach_b": 22, "nidec_power_gate": 21, "nidec_probes": 12}
+VALID = {"cpu_fan": 26, "nidec_pwm": 18, "nidec_tach": 23, "nidec_tach_b": 22, "nidec_power_gate": 21}
 
 
 def test_shipped_pin_map_matches_wired_defaults() -> None:

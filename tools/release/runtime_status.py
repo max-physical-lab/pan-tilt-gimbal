@@ -315,6 +315,8 @@ COMPONENTS: dict[str, dict[str, Any]] = {
             "src/gimbalctl/hardware/fan.py",
             "src/gimbalctl/hardware/fan_constants.py",
             "src/gimbalctl/hardware/fan_outputs.py",
+            "src/gimbalctl/hardware/fan_loop.py",
+            "src/gimbalctl/hardware/fan_power.py",
             "src/gimbalctl/hardware/fan_sensors.py",
             "src/gimbalctl/hardware/fan_pins.py",
             "src/gimbalctl/hardware/power_monitor.py",
