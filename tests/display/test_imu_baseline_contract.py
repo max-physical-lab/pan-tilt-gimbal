@@ -126,3 +126,12 @@ def test_valid_baseline_without_gravity_is_reported_as_a_contract_break(tmp_path
     assert attitude["quality"] == "uncalibrated"
     assert attitude["reason"] == "baseline_gravity_missing"
     assert attitude["roll_degrees"] is None
+
+
+def test_chart_history_is_bucketed_once_per_refresh_window_not_every_collect(tmp_path) -> None:
+    collector = _collector(_write_observer_status(tmp_path, (0.0, 0.0, 1.0)))
+
+    first = collector.collect()["history"]
+    second = collector.collect()["history"]
+
+    assert second is first

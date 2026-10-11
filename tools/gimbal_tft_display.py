@@ -188,6 +188,7 @@ FBIOGET_FSCREENINFO = 0x4602
 FBIOBLANK = 0x4611
 FB_BLANK_UNBLANK = 0
 UNBLANK_CHECK_INTERVAL_S = 5.0
+HISTORY_BUCKET_REFRESH_SECONDS = 0.5
 
 
 def pack_channel(value: int, bitfield: _BitField) -> int:
@@ -1204,13 +1205,19 @@ class TelemetryCollector:
                 },
             }
         history_width = 166
-        history_output = {
-            key: [
-                {"minimum": bucket.minimum, "maximum": bucket.maximum, "gap": bucket.gap}
-                for bucket in history.buckets(history_width, end_monotonic=now)
-            ]
-            for key, history in getattr(self, "histories", {}).items()
-        }
+        cached = getattr(self, "_history_output", None)
+        if cached is not None and now - cached[0] < HISTORY_BUCKET_REFRESH_SECONDS:
+            history_output = cached[1]
+        else:
+            # The charts redraw once a second; bucketing 4 x 166 points every 100 ms was waste.
+            history_output = {
+                key: [
+                    {"minimum": bucket.minimum, "maximum": bucket.maximum, "gap": bucket.gap}
+                    for bucket in history.buckets(history_width, end_monotonic=now)
+                ]
+                for key, history in getattr(self, "histories", {}).items()
+            }
+            self._history_output = (now, history_output)
         return {
             "captured_at": datetime.now().astimezone().isoformat(timespec="seconds"),
             "clock": datetime.now().strftime("%H:%M:%S"),

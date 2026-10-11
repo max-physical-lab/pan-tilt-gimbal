@@ -92,7 +92,7 @@ class DisplayCompositor:
         previous_system = self.last_system_at
         previous_attitude = self.last_attitude_at
         previous_control = self.last_control_at
-        signatures = _region_signatures(snapshot)
+        signatures = _region_signatures(snapshot, include_system=system_due)
 
         if initial or force_full:
             draw_dashboard(self.canvas, snapshot, layout=self.layout, include_attitude=True)
@@ -181,7 +181,7 @@ def _freeze(value: object) -> object:
     return value
 
 
-def _region_signatures(snapshot: dict[str, object]) -> dict[str, object]:
+def _region_signatures(snapshot: dict[str, object], *, include_system: bool = True) -> dict[str, object]:
     axes = snapshot.get("axes") if isinstance(snapshot.get("axes"), dict) else {}
     displayed_axes = {
         node_id: {
@@ -202,10 +202,11 @@ def _region_signatures(snapshot: dict[str, object]) -> dict[str, object]:
         "fan": _freeze(tuple(snapshot.get(key) for key in (
             "fan_mode", "fan_driver", "fan_duty_percent", "fan_failsafe", "fan_output_error", "fan_over_target"
         ))),
+        # Freezing the chart history is the costliest part and is only read on a system refresh.
         "system": _freeze((
             tuple(host.get(key) for key in ("cpu_percent", "temperature_c", "memory_percent", "load_1m")),
             history,
-        )),
+        )) if include_system else None,
         "footer": _freeze(tuple(snapshot.get(key) for key in (
             "undervoltage", "fan_failsafe", "fan_output_error"
         )) + (attitude.get("quality"),)),

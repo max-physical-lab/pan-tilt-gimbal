@@ -151,3 +151,22 @@ def test_circles_paint_the_same_pixels_as_per_pixel_rectangles_and_damage_covers
     painted = {(px, py) for py in range(50) for px in range(60) if fast.rgb[(py * 60 + px) * 3] != 7}
     damaged = {(r.x + dx, r.y + dy) for r in fast.damage for dy in range(r.height) for dx in range(r.width)}
     assert painted <= damaged
+
+
+class _ExplodingHistory(dict):
+    def items(self):
+        raise AssertionError("chart history was frozen outside a system refresh")
+
+
+def test_chart_history_is_only_frozen_when_the_system_charts_are_due() -> None:
+    from gimbalctl.display.runtime import DisplayCompositor, default_snapshot
+
+    compositor = DisplayCompositor(system_refresh_seconds=1.0)
+    snapshot = default_snapshot()
+    compositor.update(snapshot, now_monotonic=0.0)
+    snapshot["history"] = _ExplodingHistory(cpu_percent=[1.0, 2.0])
+
+    compositor.update(snapshot, now_monotonic=0.5)  # not due: must not look at the history
+
+    with pytest.raises(AssertionError, match="frozen"):
+        compositor.update(snapshot, now_monotonic=1.5)
