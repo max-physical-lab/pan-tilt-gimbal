@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import datetime
 import math
+import re
 import time
+from typing import Any
 
 from gimbalctl.display.canvas import Canvas, Rect
 from gimbalctl.display.layout import DEFAULT_LAYOUT, ScreenLayout
@@ -211,6 +214,120 @@ def _region_signatures(snapshot: dict[str, object], *, include_system: bool = Tr
             "undervoltage", "fan_failsafe", "fan_output_error"
         )) + (attitude.get("quality"),)),
     }
+
+
+_NONZERO_TO_ONE = bytes(0 if value == 0 else 1 for value in range(256))
+_CHANGED_RUN = re.compile(b"\\x01+")
+
+
+def changed_rectangles(
+    previous: bytes | bytearray,
+    current: bytes | bytearray,
+    width: int,
+    height: int,
+    scan_regions: Iterable[tuple[int, int, int, int]] | None = None,
+) -> tuple[tuple[tuple[int, int, int, int], ...], int, int]:
+    """Compare declared canvas damage and merge exact changed pixel runs."""
+    expected = width * height * 3
+    if width <= 0 or height <= 0 or len(previous) != expected or len(current) != expected:
+        raise ValueError("RGB frame dimensions do not match the supplied buffers")
+    if scan_regions is not None:
+        regions = tuple(scan_regions)
+        if not regions:
+            return (), 0, 0
+    else:
+        regions = ((0, 0, width, height),)
+    prior = memoryview(previous)
+    latest = memoryview(current)
+    spans_by_row: list[list[tuple[int, int]]] = [[] for _ in range(height)]
+    for region in regions:
+        if len(region) != 4:
+            raise ValueError("scan regions must be x, y, width, height tuples")
+        x, y, region_width, region_height = region
+        left, top = max(0, x), max(0, y)
+        right, bottom = min(width, x + region_width), min(height, y + region_height)
+        if left >= right or top >= bottom:
+            continue
+        for row_index in range(top, bottom):
+            spans_by_row[row_index].append((left, right))
+
+    active: dict[tuple[int, int], list[int]] = {}
+    completed: list[tuple[int, int, int, int]] = []
+    changed_pixels = 0
+    compared_pixels = 0
+    for y in range(height):
+        spans = sorted(spans_by_row[y])
+        merged_spans: list[list[int]] = []
+        for left, right in spans:
+            if merged_spans and left <= merged_spans[-1][1]:
+                merged_spans[-1][1] = max(merged_spans[-1][1], right)
+            else:
+                merged_spans.append([left, right])
+        row_start = y * width * 3
+        runs: list[tuple[int, int]] = []
+        for span_start, span_end in merged_spans:
+            compared_pixels += span_end - span_start
+            first, last = row_start + span_start * 3, row_start + span_end * 3
+            before, after = bytes(prior[first:last]), bytes(latest[first:last])
+            if before == after:
+                continue
+            # A pixel changed when any of its three bytes differ: fold each pixel's XOR into
+            # its last byte, then read the changed pixels back as runs.
+            difference = int.from_bytes(before, "big") ^ int.from_bytes(after, "big")
+            folded = (difference | difference >> 8 | difference >> 16).to_bytes(len(before), "big")
+            for match in _CHANGED_RUN.finditer(folded[2::3].translate(_NONZERO_TO_ONE)):
+                runs.append((span_start + match.start(), span_start + match.end()))
+                changed_pixels += match.end() - match.start()
+        current_runs = set(runs)
+        for bounds in tuple(active):
+            if bounds not in current_runs:
+                x1, x2, y1, y2 = active.pop(bounds)
+                completed.append((x1, y1, x2 - x1, y2 - y1))
+        for x1, x2 in runs:
+            bounds = (x1, x2)
+            if bounds in active:
+                active[bounds][3] = y + 1
+            else:
+                active[bounds] = [x1, x2, y, y + 1]
+    for x1, x2, y1, y2 in active.values():
+        completed.append((x1, y1, x2 - x1, y2 - y1))
+    return tuple(sorted(completed, key=lambda rect: (rect[1], rect[0]))), changed_pixels, compared_pixels
+
+
+def render_attitude_ticks(
+    collector: Any,
+    compositor: DisplayCompositor,
+    writer: Any,
+    snapshot: dict[str, Any],
+    deadline: float,
+    stop_event: Any,
+    min_spacing: float,
+) -> int:
+    """Redraw only the attitude whenever IMU samples arrive until the next full collect.
+
+    Returns how many frames were written. A framebuffer error propagates so the caller can
+    drop the writer exactly as it does after a full-collect failure.
+    """
+    frames = 0
+    last_frame = 0.0
+    while not stop_event.is_set():
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or not collector.wait_for_imu_sample(remaining):
+            break
+        spare = min_spacing - (time.monotonic() - last_frame)
+        if spare > 0:
+            stop_event.wait(min(spare, max(0.0, deadline - time.monotonic())))
+        refreshed = collector.refresh_attitude(snapshot)
+        if refreshed is None:
+            break
+        composition = compositor.update(refreshed, now_monotonic=time.monotonic())
+        writer.write(
+            composition.rgb,
+            scan_regions=tuple((rect.x, rect.y, rect.width, rect.height) for rect in composition.damage),
+        )
+        frames += 1
+        last_frame = time.monotonic()
+    return frames
 
 
 class RegionUpdateTracker:

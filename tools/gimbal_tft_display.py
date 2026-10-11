@@ -32,8 +32,20 @@ from gimbalctl.display.canvas import Canvas
 from gimbalctl.display.attitude import RelativeAttitudeEstimator
 from gimbalctl.display.history import HistoryBuffer
 from gimbalctl.display.layout import ScreenLayout
-from gimbalctl.display.runtime import DisplayCompositor, RegionUpdateTracker, default_snapshot
-from gimbalctl.display.sources import ImuSseClient, PanRateTracker
+from gimbalctl.display.runtime import (
+    DisplayCompositor,
+    changed_rectangles,
+    RegionUpdateTracker,
+    default_snapshot,
+    render_attitude_ticks,
+)
+from gimbalctl.display.sources import (
+    ImuSseClient,
+    PanRateTracker,
+    process_imu_samples,
+    refreshed_attitude_snapshot,
+    wait_for_imu_sample,
+)
 from gimbalctl.display.widgets import draw_dashboard
 
 LOG = logging.getLogger("gimbal_tft_display")
@@ -189,6 +201,7 @@ FBIOBLANK = 0x4611
 FB_BLANK_UNBLANK = 0
 UNBLANK_CHECK_INTERVAL_S = 5.0
 HISTORY_BUCKET_REFRESH_SECONDS = 0.5
+ATTITUDE_MIN_INTERVAL_S = 0.02
 
 
 def pack_channel(value: int, bitfield: _BitField) -> int:
@@ -247,84 +260,6 @@ class FramebufferWriteResult:
     full_frame: bool
     elapsed_ms: float
     flush_bands: int = 0
-
-
-_NONZERO_TO_ONE = bytes(0 if value == 0 else 1 for value in range(256))
-_CHANGED_RUN = re.compile(b"\\x01+")
-
-
-def changed_rectangles(
-    previous: bytes | bytearray,
-    current: bytes | bytearray,
-    width: int,
-    height: int,
-    scan_regions: Iterable[tuple[int, int, int, int]] | None = None,
-) -> tuple[tuple[tuple[int, int, int, int], ...], int, int]:
-    """Compare declared canvas damage and merge exact changed pixel runs."""
-    expected = width * height * 3
-    if width <= 0 or height <= 0 or len(previous) != expected or len(current) != expected:
-        raise ValueError("RGB frame dimensions do not match the supplied buffers")
-    if scan_regions is not None:
-        regions = tuple(scan_regions)
-        if not regions:
-            return (), 0, 0
-    else:
-        regions = ((0, 0, width, height),)
-    prior = memoryview(previous)
-    latest = memoryview(current)
-    spans_by_row: list[list[tuple[int, int]]] = [[] for _ in range(height)]
-    for region in regions:
-        if len(region) != 4:
-            raise ValueError("scan regions must be x, y, width, height tuples")
-        x, y, region_width, region_height = region
-        left, top = max(0, x), max(0, y)
-        right, bottom = min(width, x + region_width), min(height, y + region_height)
-        if left >= right or top >= bottom:
-            continue
-        for row_index in range(top, bottom):
-            spans_by_row[row_index].append((left, right))
-
-    active: dict[tuple[int, int], list[int]] = {}
-    completed: list[tuple[int, int, int, int]] = []
-    changed_pixels = 0
-    compared_pixels = 0
-    for y in range(height):
-        spans = sorted(spans_by_row[y])
-        merged_spans: list[list[int]] = []
-        for left, right in spans:
-            if merged_spans and left <= merged_spans[-1][1]:
-                merged_spans[-1][1] = max(merged_spans[-1][1], right)
-            else:
-                merged_spans.append([left, right])
-        row_start = y * width * 3
-        runs: list[tuple[int, int]] = []
-        for span_start, span_end in merged_spans:
-            compared_pixels += span_end - span_start
-            first, last = row_start + span_start * 3, row_start + span_end * 3
-            before, after = bytes(prior[first:last]), bytes(latest[first:last])
-            if before == after:
-                continue
-            # A pixel changed when any of its three bytes differ: fold each pixel's XOR into
-            # its last byte, then read the changed pixels back as runs.
-            difference = int.from_bytes(before, "big") ^ int.from_bytes(after, "big")
-            folded = (difference | difference >> 8 | difference >> 16).to_bytes(len(before), "big")
-            for match in _CHANGED_RUN.finditer(folded[2::3].translate(_NONZERO_TO_ONE)):
-                runs.append((span_start + match.start(), span_start + match.end()))
-                changed_pixels += match.end() - match.start()
-        current_runs = set(runs)
-        for bounds in tuple(active):
-            if bounds not in current_runs:
-                x1, x2, y1, y2 = active.pop(bounds)
-                completed.append((x1, y1, x2 - x1, y2 - y1))
-        for x1, x2 in runs:
-            bounds = (x1, x2)
-            if bounds in active:
-                active[bounds][3] = y + 1
-            else:
-                active[bounds] = [x1, x2, y, y + 1]
-    for x1, x2, y1, y2 in active.values():
-        completed.append((x1, y1, x2 - x1, y2 - y1))
-    return tuple(sorted(completed, key=lambda rect: (rect[1], rect[0]))), changed_pixels, compared_pixels
 
 
 def flush_bands(
@@ -966,6 +901,20 @@ class TelemetryCollector:
         if not self.imu_stream.close():
             LOG.warning("IMU SSE reader did not stop before shutdown timeout")
 
+    def wait_for_imu_sample(self, timeout: float) -> bool:
+        return wait_for_imu_sample(self.imu_stream, timeout)
+
+    def refresh_attitude(self, snapshot: dict[str, Any]) -> dict[str, Any] | None:
+        """Fold newly arrived IMU samples into the last full snapshot's attitude only."""
+        stream, estimator = getattr(self, "imu_stream", None), getattr(self, "attitude_estimator", None)
+        if stream is None or estimator is None:
+            return None
+        process_imu_samples(
+            estimator, stream, getattr(self, "pan_rate_tracker", None),
+            pan_direction_verified=getattr(self, "pan_direction_verified", False),
+        )
+        return refreshed_attitude_snapshot(snapshot, estimator, stream)
+
     def collect(self) -> dict[str, Any]:
         now = time.monotonic()
         payload, receive_age, api_error = self.gimbal.snapshot()
@@ -1136,20 +1085,10 @@ class TelemetryCollector:
                 )
                 self._imu_reference_source = reference_source
                 self._imu_reference_value = reference_key
-            configured = estimator.pan_direction_sign in (-1, 1)
-            for imu_sample, received in stream.drain():
-                gyro_timestamp = imu_sample.get("gyro_monotonic")
-                rate, rate_fresh = tracker.current(float(gyro_timestamp)) if (
-                    tracker is not None and isinstance(gyro_timestamp, (int, float))
-                ) else (None, False)
-                estimator.process(
-                    imu_sample,
-                    received_monotonic=received,
-                    pan_rate_dps=rate,
-                    pan_direction_verified=(
-                        configured and getattr(self, "pan_direction_verified", False) and rate_fresh
-                    ),
-                )
+            process_imu_samples(
+                estimator, stream, tracker,
+                pan_direction_verified=getattr(self, "pan_direction_verified", False),
+            )
             attitude = estimator.snapshot(now)
             # A valid observer baseline without a usable gravity vector is a producer
             # contract break, not an ordinary "still calibrating" state.
@@ -1347,6 +1286,7 @@ def run_monitor(
     imu_status_path: Path,
     display_status_path: Path,
     imu_stream_url: str = IMU_STREAM_URL,
+    attitude_interval: float = ATTITUDE_MIN_INTERVAL_S,
 ) -> int:
     collector = TelemetryCollector(gimbal_url, fan_url, imu_status_path, imu_stream_url)
     stop_event = threading.Event()
@@ -1361,7 +1301,8 @@ def run_monitor(
     last_mirror_attempt_monotonic: float | None = None
     mirror_has_unpublished_changes = True
     mirror_metadata: dict[str, Any] | None = None
-    compositor = DisplayCompositor(attitude_refresh_seconds=interval)
+    compositor = DisplayCompositor(attitude_refresh_seconds=attitude_interval)
+    attitude_fast_frames = 0
     region_updates = RegionUpdateTracker()
     runtime_release = runtime_release_identity()
     writer: FramebufferWriter | None = None
@@ -1407,6 +1348,7 @@ def run_monitor(
                     "attitude_render_count": composition.attitude_refresh_count,
                     "control_render_count": composition.control_refresh_count,
                     "full_frame_write_count": full_frame_write_count,
+                    "attitude_fast_frame_count": attitude_fast_frames,
                     "unblank_count": unblank_count,
                     "attitude_refresh": composition.attitude_refresh,
                     "control_refresh": composition.control_refresh,
@@ -1470,7 +1412,17 @@ def run_monitor(
                 write_status_snapshot(display_status_path, snapshot)
             except OSError as error:
                 LOG.error("cannot write display snapshot: %s", error)
-            stop_event.wait(max(0.0, interval - (time.monotonic() - started)))
+            deadline = started + interval
+            if display.get("state") == "rendered" and writer is not None:
+                try:
+                    attitude_fast_frames += render_attitude_ticks(
+                        collector, compositor, writer, snapshot, deadline, stop_event, attitude_interval
+                    )
+                except (OSError, RuntimeError) as error:
+                    LOG.warning("attitude fast path stopped: %s", error)
+                    writer.close()
+                    writer = None
+            stop_event.wait(max(0.0, deadline - time.monotonic()))
     finally:
         if writer is not None:
             writer.close()
@@ -1523,6 +1475,10 @@ def main(argv: list[str] | None = None) -> int:
     monitor = subparsers.add_parser("monitor", help="continuously show read-only system telemetry")
     monitor.add_argument("--interval", type=float, default=1.0)
     monitor.add_argument("--device-hint", default="spi0.0")
+    monitor.add_argument(
+        "--attitude-interval", type=float, default=ATTITUDE_MIN_INTERVAL_S,
+        help="minimum seconds between attitude-only redraws between full collects",
+    )
     monitor.add_argument("--gimbal-url", default=GIMBAL_URL)
     monitor.add_argument("--fan-url", default=FAN_URL)
     monitor.add_argument("--imu-status", type=Path, default=IMU_STATUS_PATH)
@@ -1546,6 +1502,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "monitor":
         if args.interval < 0.05:
             parser.error("--interval must be at least 0.05 seconds")
+        if args.attitude_interval < 0.01:
+            parser.error("--attitude-interval must be at least 0.01 seconds")
         return run_monitor(
             args.interval,
             args.device_hint,
@@ -1554,6 +1512,7 @@ def main(argv: list[str] | None = None) -> int:
             args.imu_status,
             args.display_status,
             args.imu_stream_url,
+            args.attitude_interval,
         )
     try:
         wait_and_render(args.timeout, args.interval, args.device_hint)

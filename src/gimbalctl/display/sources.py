@@ -2,10 +2,70 @@
 
 from __future__ import annotations
 
+import time
+from typing import Any
+
 from gimbalctl.telemetry.imu_sse import ImuSseClient, ImuStreamStatus
 from gimbalctl.display.model import finite_number
 
-__all__ = ["ImuSseClient", "ImuStreamStatus", "PanRateTracker"]
+__all__ = [
+    "ImuSseClient", "ImuStreamStatus", "PanRateTracker",
+    "process_imu_samples", "refreshed_attitude_snapshot", "wait_for_imu_sample",
+]
+
+
+def process_imu_samples(estimator: Any, stream: Any, tracker: Any, *, pan_direction_verified: bool) -> None:
+    """Feed every queued IMU sample to the attitude estimator."""
+    configured = estimator.pan_direction_sign in (-1, 1)
+    for imu_sample, received in stream.drain():
+        gyro_timestamp = imu_sample.get("gyro_monotonic")
+        rate, rate_fresh = tracker.current(float(gyro_timestamp)) if (
+            tracker is not None and isinstance(gyro_timestamp, (int, float))
+        ) else (None, False)
+        estimator.process(
+            imu_sample,
+            received_monotonic=received,
+            pan_rate_dps=rate,
+            pan_direction_verified=configured and pan_direction_verified and rate_fresh,
+        )
+
+
+def wait_for_imu_sample(stream: Any, timeout: float) -> bool:
+    """Block until the stream has a queued sample (or the timeout passes)."""
+    queue_ = stream.samples
+    with queue_.mutex:
+        if not queue_.queue:
+            queue_.not_empty.wait(max(0.0, timeout))
+        return bool(queue_.queue)
+
+
+def refreshed_attitude_snapshot(snapshot: dict[str, Any], estimator: Any, stream: Any) -> dict[str, Any] | None:
+    """The snapshot with only its attitude brought up to date from the estimator.
+
+    None when the attitude is no longer in the state the snapshot described (quality changed),
+    so the next full collect reports it instead.
+    """
+    imu = snapshot.get("imu")
+    previous = imu.get("attitude") if isinstance(imu, dict) else None
+    if not isinstance(previous, dict):
+        return None
+    attitude = estimator.snapshot(time.monotonic())
+    if attitude.quality != previous.get("quality"):
+        return None
+    stream_status = stream.status()
+    updated = {
+        **previous,
+        "roll_degrees": attitude.roll_degrees,
+        "pitch_degrees": attitude.pitch_degrees,
+        "age_seconds": attitude.age_seconds,
+        "sample_rate_hz": attitude.rate_hz,
+        "sequence": attitude.sequence,
+        "dropped_samples": attitude.dropped_samples,
+        "received_samples": stream_status.received_samples,
+        "local_queue_drops": stream_status.dropped_local_samples,
+        "queue_depth": stream.samples.qsize(),
+    }
+    return {**snapshot, "imu": {**imu, "attitude": updated}}
 
 
 class PanRateTracker:

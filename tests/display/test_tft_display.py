@@ -551,7 +551,7 @@ def test_service_is_continuous_and_deployment_isolated_to_display(tmp_path) -> N
     assert "Restart=always" in service
     assert "RuntimeDirectoryPreserve=restart" in service
     assert "ReadWritePaths=/run/lock" in service
-    assert "monitor --interval 0.05" in service
+    assert "monitor --interval 0.1" in service
     assert "RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6" in service
     assert "systemd-analyze verify \"$unit_verify\"" in deploy
     assert 'unit_verify="${unit_tmp%/*}/pan-tilt-gimbal-tft-display-verify-$$.service"' in deploy

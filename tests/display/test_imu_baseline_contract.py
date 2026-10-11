@@ -6,6 +6,7 @@ import importlib.util
 import json
 import sys
 import time
+import pytest
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -135,3 +136,97 @@ def test_chart_history_is_bucketed_once_per_refresh_window_not_every_collect(tmp
     second = collector.collect()["history"]
 
     assert second is first
+
+
+def _sample(sequence: int, base: float, accel=(0.0, 0.0, 1.0)) -> dict:
+    return {
+        "source_id": "imu-a", "sequence": sequence, "dropped_before": 0,
+        "gyro_monotonic": base, "accel_monotonic": base,
+        "gyro_dps": (0.0, 0.0, 0.0), "accel_g": accel,
+    }
+
+
+def test_attitude_fast_path_reflects_new_samples_without_a_full_collect(tmp_path) -> None:
+    collector = _collector(_write_observer_status(tmp_path, (0.0, 0.0, 1.0)))
+    snapshot = collector.collect()
+    assert snapshot["imu"]["attitude"]["roll_degrees"] == pytest.approx(0.0, abs=1e-6)
+
+    now = time.monotonic()
+    collector.imu_stream.pending = [_sample(4, now, accel=(0.0, 0.5, 0.866))]  # tilted about 30 degrees
+    refreshed = collector.refresh_attitude(snapshot)
+
+    assert refreshed is not None
+    assert refreshed["imu"]["attitude"]["roll_degrees"] != snapshot["imu"]["attitude"]["roll_degrees"]
+    assert refreshed["imu"]["attitude"]["sequence"] == 4
+    assert refreshed["motor_power"] == snapshot["motor_power"] and refreshed["axes"] == snapshot["axes"]
+    assert snapshot["imu"]["attitude"]["sequence"] != 4, "the previous snapshot is not mutated"
+
+
+def test_attitude_fast_path_defers_to_a_full_collect_when_the_quality_changes(tmp_path) -> None:
+    collector = _collector(_write_observer_status(tmp_path, (0.0, 0.0, 1.0)))
+    snapshot = collector.collect()
+    snapshot["imu"]["attitude"]["quality"] = "uncalibrated"
+
+    assert collector.refresh_attitude(snapshot) is None
+
+
+def test_waiting_for_an_imu_sample_wakes_on_arrival_and_times_out_otherwise() -> None:
+    import queue
+    import threading
+
+    collector = object.__new__(display.TelemetryCollector)
+    collector.imu_stream = SimpleNamespace(samples=queue.Queue())
+
+    assert collector.wait_for_imu_sample(0.02) is False
+
+    threading.Timer(0.03, lambda: collector.imu_stream.samples.put(({}, 0.0))).start()
+    started = time.monotonic()
+    assert collector.wait_for_imu_sample(2.0) is True
+    assert time.monotonic() - started < 1.0
+
+
+def test_attitude_ticks_render_once_per_arrival_and_stop_at_the_deadline() -> None:
+    import threading
+    from gimbalctl.display.runtime import render_attitude_ticks
+
+    arrivals = [True, True, True]
+    writes = []
+
+    class Collector:
+        def wait_for_imu_sample(self, _timeout):
+            return arrivals.pop() if arrivals else False
+
+        def refresh_attitude(self, snapshot):
+            return snapshot
+
+    class Compositor:
+        def update(self, _snapshot, now_monotonic):
+            return SimpleNamespace(rgb=b"frame", damage=())
+
+    class Writer:
+        def write(self, rgb, scan_regions):
+            writes.append((rgb, scan_regions))
+
+    frames = render_attitude_ticks(
+        Collector(), Compositor(), Writer(), {}, time.monotonic() + 5.0, threading.Event(), 0.0
+    )
+
+    assert frames == 3 and len(writes) == 3
+
+
+def test_attitude_ticks_hand_back_to_the_full_collect_when_it_declines_to_refresh() -> None:
+    import threading
+    from gimbalctl.display.runtime import render_attitude_ticks
+
+    class Collector:
+        def wait_for_imu_sample(self, _timeout):
+            return True
+
+        def refresh_attitude(self, _snapshot):
+            return None
+
+    frames = render_attitude_ticks(
+        Collector(), SimpleNamespace(), SimpleNamespace(), {}, time.monotonic() + 5.0, threading.Event(), 0.0
+    )
+
+    assert frames == 0
