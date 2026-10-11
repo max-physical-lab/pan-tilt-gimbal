@@ -1,9 +1,10 @@
 """Analytic (Pan, Tilt) reference trajectories with exact velocity, acceleration and jerk.
 
 Axis 0 is Pan (azimuth) and axis 1 is Tilt (elevation), both in platform degrees relative to the start pose
-(sphere.py maps them to spherical theta/phi). Both axes rotate without end stops, so a reference may travel any angle (a 360 degree sweep is just a long move). Because every
-reference is a closed-form function of time, its derivatives are exact: the benchmark never differentiates
-the reference numerically, and a tracking error is never blamed on the reference's own quantisation.
+(sphere.py maps them to spherical theta/phi). Both axes rotate without end stops, so a reference may travel any
+angle (a 360 degree sweep is just a long move). Because every reference is a closed-form function of time, its
+derivatives are exact: the benchmark never differentiates the reference numerically, and a tracking error is
+never blamed on the reference's own quantisation.
 """
 
 from __future__ import annotations

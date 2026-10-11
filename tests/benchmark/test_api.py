@@ -37,6 +37,8 @@ class Fake:
         self.preview_blocked = 0  # answer this many previews with "blocked: not idle and settled"
         self.preview_missing_reference = False
         self.refuse_limits = 0  # answer this many limit changes with the "idle and settled" 409
+        self.stall_reads = 0  # hold this many GETs past the client's timeout (a runtime stuck behind a CAN timeout)
+        self.stall_posts = 0
         self.power: dict = {"power": {"available": True, "channels": [
             {"id": "motor_1", "watts": 3.0, "shunt_saturated": False}, {"id": "motor_2", "watts": 4.0, "shunt_saturated": False},
             {"id": "fan", "watts": 1.0, "shunt_saturated": False}]}}
@@ -52,13 +54,19 @@ def server():
 
         def _send(self, code: int, body: dict) -> None:
             data = json.dumps(body).encode()
-            self.send_response(code)
-            self.send_header("Content-Length", str(len(data)))
-            self.end_headers()
-            self.wfile.write(data)
+            try:
+                self.send_response(code)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+            except (BrokenPipeError, ConnectionResetError):
+                pass  # the client gave up on a stalled request
 
         def do_GET(self) -> None:  # noqa: N802
             fake.requests.append(("GET", self.path, None, None))
+            if fake.stall_reads > 0:
+                fake.stall_reads -= 1
+                time.sleep(0.6)
             if self.path == "/api/status":
                 self._send(200, {"gimbal": {"control_owner_instance_id": OWNER, "control_owner_time_unix_ms": int(time.time() * 1000)}})
             elif self.path.startswith("/api/motion/position/path/status"):
@@ -81,6 +89,9 @@ def server():
         def do_POST(self) -> None:  # noqa: N802
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             fake.requests.append(("POST", self.path, body, self.headers.get("Idempotency-Key")))
+            if fake.stall_posts > 0:
+                fake.stall_posts -= 1
+                time.sleep(0.6)
             if self.path == "/api/motion/limits" and fake.refuse_limits > 0:
                 fake.refuse_limits -= 1
                 self._send(409, {"reason": "limits can only change while the axis is idle and settled"})
@@ -167,3 +178,18 @@ def test_preview_shape_is_parsed_and_a_busy_planner_is_waited_for(server) -> Non
     fake.preview_missing_reference = True
     with pytest.raises(BenchmarkError, match="capture a position reference"):
         HttpGimbal(url, None).preview(10.0, 5.0, 4.0, 200)
+
+
+def test_a_stalled_read_is_repeated_but_a_stalled_command_never_is(server) -> None:
+    fake, url = server
+    gimbal = HttpGimbal(url, None, timeout=0.3)
+    fake.stall_reads = 2
+    assert gimbal.path_state() == "running" and gimbal.read_retries == 2
+    fake.stall_reads = 3
+    with pytest.raises(ApiError, match="timed out"):
+        gimbal.path_state()
+    fake.requests.clear()
+    fake.stall_posts = 1
+    with pytest.raises(ApiError):
+        gimbal.enable_axis(1)
+    assert [r[0] for r in fake.requests].count("POST") == 1  # one attempt: repeating a command could move the gimbal twice

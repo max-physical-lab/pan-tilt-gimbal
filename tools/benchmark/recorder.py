@@ -108,7 +108,10 @@ class Recorder:
 
     def close(self, **final: Any) -> Path:
         # client_minus_device_s: client clock minus the Pi's monotonic clock, from the freshest poll (error ~ row age).
-        self.update_meta(finished_unix=time.time(), counts=dict(self.counts), client_minus_device_s=self._offset, **final)
+        self.update_meta(
+            finished_unix=time.time(), counts=dict(self.counts), client_minus_device_s=self._offset,
+            api_read_retries=getattr(self.port, "read_retries", 0), **final,
+        )
         for handle in self._files.values():
             handle.flush()
             os.fsync(handle.fileno())

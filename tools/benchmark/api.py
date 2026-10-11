@@ -20,6 +20,7 @@ DEFAULT_CONTROL_URL = "http://100.99.30.38:8765"
 DEFAULT_POWER_URL = "http://100.99.30.38:8766"
 MUTATING_PREFIXES = ("/api/motor/", "/api/motion/", "/api/experiment/", "/api/power/")
 SETTLE_RETRY_SECONDS = 30.0
+READ_ATTEMPTS = 3  # a stalled read is retried twice: the API rings hold ~30 s of rows, so a late read loses nothing
 ROW_PAGE = 512  # a page is ~300 bytes a row and the Pi serialises it on the control thread's CPU: keep pages small
 
 
@@ -65,6 +66,7 @@ class HttpGimbal:
         self._timeout = timeout
         self._owner: str | None = None
         self._offset_ms: float | None = None
+        self.read_retries = 0  # GETs repeated after a transport failure; recorded in run.json
 
     # -- transport ---------------------------------------------------------------------------------------------
     def clock(self) -> float:
@@ -80,17 +82,21 @@ class HttpGimbal:
             headers["Idempotency-Key"] = self._mutation_key()
         request = Request(base + path, data=body, headers=headers, method="POST" if body is not None else "GET")
         started = time.monotonic()
-        try:
-            with urlopen(request, timeout=self._timeout) as response:
-                result = json.loads(response.read())
-        except HTTPError as exc:
+        for attempt in range(READ_ATTEMPTS if body is None else 1):  # only reads are repeated; a command is never sent twice
             try:
-                detail: Any = json.loads(exc.read())
-            except (ValueError, OSError):
-                detail = exc.reason
-            raise ApiError(path, exc.code, detail) from exc
-        except (URLError, OSError, TimeoutError, ValueError) as exc:
-            raise ApiError(path, None, exc) from exc
+                with urlopen(request, timeout=self._timeout) as response:
+                    result = json.loads(response.read())
+                break
+            except HTTPError as exc:
+                try:
+                    detail: Any = json.loads(exc.read())
+                except (ValueError, OSError):
+                    detail = exc.reason
+                raise ApiError(path, exc.code, detail) from exc
+            except (URLError, OSError, TimeoutError, ValueError) as exc:
+                if body is not None or attempt == READ_ATTEMPTS - 1:
+                    raise ApiError(path, None, exc) from exc
+                self.read_retries += 1  # the control runtime holds its lock through CAN timeouts, which stalls reads for seconds
         if path == "/api/status":
             self._remember_owner(result, elapsed_ms=(time.monotonic() - started) * 1000.0)
         return result
