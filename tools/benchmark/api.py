@@ -164,28 +164,33 @@ class HttpGimbal:
 
     # -- commands ----------------------------------------------------------------------------------------------
     def enable_axis(self, node: int) -> None:
-        self._post("/api/motor/enable", {"node_id": node, "enabled": True})
+        self._post_idempotent("/api/motor/enable", {"node_id": node, "enabled": True})
 
     def set_encoder_auto_return(self, node: int, period_ms: int) -> None:
-        self._post("/api/motor/encoder-auto-return", {"node_id": node, "period_ms": period_ms})
+        self._post_idempotent("/api/motor/encoder-auto-return", {"node_id": node, "period_ms": period_ms})
 
-    def _post_when_settled(self, path: str, payload: dict[str, Any], seconds: float = 15.0) -> None:
-        """Reference capture and limit changes are refused (409) until the axis is idle and settled: wait it out."""
+    def _post_idempotent(self, path: str, payload: dict[str, Any], seconds: float = 15.0) -> None:
+        """Setup commands that move nothing and mean the same when repeated (enable, streaming, reference, limits).
+
+        The API refuses them (409) until the axes are idle and settled, and a busy CAN bus sometimes leaves a servo
+        unanswered for one request (HTTP 400 CanTimeout); both are waited out instead of failing the run.
+        """
         deadline = time.monotonic() + seconds
         while True:
             try:
                 self._post(path, payload)
                 return
             except ApiError as exc:
-                if exc.status != 409 or time.monotonic() > deadline:
+                transient = exc.status == 409 or (exc.status in (400, 503) and "CanTimeout" in str(exc.body) + str(exc))
+                if not transient or time.monotonic() > deadline:
                     raise
                 time.sleep(0.5)
 
     def capture_reference(self, node: int) -> None:
-        self._post_when_settled("/api/motion/position/reference", {"node_id": node})
+        self._post_idempotent("/api/motion/position/reference", {"node_id": node})
 
     def set_limits(self, node: int, velocity_dps: float, acceleration_dps2: float, jerk_dps3: float) -> None:
-        self._post_when_settled("/api/motion/limits", {
+        self._post_idempotent("/api/motion/limits", {
             "node_id": node, "max_velocity_dps": velocity_dps,
             "max_acceleration_dps2": acceleration_dps2, "max_jerk_dps3": jerk_dps3,
         })

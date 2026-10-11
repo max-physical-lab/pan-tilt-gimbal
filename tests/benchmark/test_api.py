@@ -37,6 +37,8 @@ class Fake:
         self.preview_blocked = 0  # answer this many previews with "blocked: not idle and settled"
         self.preview_missing_reference = False
         self.refuse_limits = 0  # answer this many limit changes with the "idle and settled" 409
+        self.bad_reference = False
+        self.can_timeouts = 0  # answer this many reference captures with the 400 "no CAN response" the API gives a silent servo
         self.stall_reads = 0  # hold this many GETs past the client's timeout (a runtime stuck behind a CAN timeout)
         self.stall_posts = 0
         self.power: dict = {"power": {"available": True, "channels": [
@@ -92,7 +94,12 @@ def server():
             if fake.stall_posts > 0:
                 fake.stall_posts -= 1
                 time.sleep(0.6)
-            if self.path == "/api/motion/limits" and fake.refuse_limits > 0:
+            if self.path == "/api/motion/position/reference" and fake.bad_reference:
+                self._send(400, {"status": "error", "error": "ValueError", "message": "axis has no encoder reading"})
+            elif self.path == "/api/motion/position/reference" and fake.can_timeouts > 0:
+                fake.can_timeouts -= 1
+                self._send(400, {"status": "error", "error": "CanTimeout", "message": "no CAN response 0x3a from ID 0x002"})
+            elif self.path == "/api/motion/limits" and fake.refuse_limits > 0:
                 fake.refuse_limits -= 1
                 self._send(409, {"reason": "limits can only change while the axis is idle and settled"})
             elif self.path == "/api/motion/position/path" and body["action"] == "start" and fake.refuse_start > 0:
@@ -193,3 +200,16 @@ def test_a_stalled_read_is_repeated_but_a_stalled_command_never_is(server) -> No
     with pytest.raises(ApiError):
         gimbal.enable_axis(1)
     assert [r[0] for r in fake.requests].count("POST") == 1  # one attempt: repeating a command could move the gimbal twice
+
+
+def test_setup_commands_wait_out_a_silent_servo_but_other_errors_surface(server) -> None:
+    fake, url = server
+    gimbal = HttpGimbal(url, None)
+    fake.can_timeouts = 2
+    gimbal.capture_reference(2)
+    assert [r[1] for r in fake.requests if r[0] == "POST"].count("/api/motion/position/reference") == 3
+    fake.requests.clear()
+    fake.bad_reference = True
+    with pytest.raises(ApiError) as caught:  # anything other than a transient refusal is the caller's problem, at once
+        gimbal.capture_reference(2)
+    assert caught.value.status == 400 and [r[1] for r in fake.requests if r[0] == "POST"] == ["/api/motion/position/reference"]
