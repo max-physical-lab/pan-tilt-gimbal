@@ -21,10 +21,22 @@ PLAN = {
 }
 
 
+PREVIEW = {  # the preview's own shape: peaks live under axes[n].peaks, the minimum duration has a shorter name
+    "status": "ok", "duration_seconds": 2.5, "minimum_duration_seconds": 2.0,
+    "axes": {
+        "1": {"peaks": PLAN["planned_peaks_by_axis"]["1"], "limits": {}},
+        "2": {"peaks": PLAN["planned_peaks_by_axis"]["2"], "limits": {}},
+    },
+}
+
+
 class Fake:
     def __init__(self) -> None:
         self.requests: list[tuple[str, str, dict | None, str | None]] = []
         self.refuse_start = 0  # answer this many path starts with the "axes not settled" 409
+        self.preview_blocked = 0  # answer this many previews with "blocked: not idle and settled"
+        self.preview_missing_reference = False
+        self.refuse_limits = 0  # answer this many limit changes with the "idle and settled" 409
         self.power: dict = {"power": {"available": True, "channels": [
             {"id": "motor_1", "watts": 3.0, "shunt_saturated": False}, {"id": "motor_2", "watts": 4.0, "shunt_saturated": False},
             {"id": "fan", "watts": 1.0, "shunt_saturated": False}]}}
@@ -52,9 +64,15 @@ def server():
             elif self.path.startswith("/api/motion/position/path/status"):
                 self._send(200, {"path": {"state": "running"}})
             elif self.path.startswith("/api/motion/position/preview"):
-                self._send(200, PLAN)
+                if fake.preview_blocked > 0:
+                    fake.preview_blocked -= 1
+                    self._send(200, {"status": "blocked", "reason": "T_ref scaling requires both axes idle and settled"})
+                elif fake.preview_missing_reference:
+                    self._send(200, {"status": "blocked", "reason": "capture a position reference for axis 1 first"})
+                else:
+                    self._send(200, PREVIEW)
             elif "/trace" in self.path or "/encoder-trace" in self.path:
-                self._send(200, {"samples": [{"sequence": 7, "monotonic": 1.0}]})
+                self._send(200, {"samples": [{"sequence": 7, "monotonic": 1.0}], "latest_sequence": 99})
             elif self.path == "/api/power-monitor/status":
                 self._send(200, fake.power)
             else:
@@ -63,7 +81,10 @@ def server():
         def do_POST(self) -> None:  # noqa: N802
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             fake.requests.append(("POST", self.path, body, self.headers.get("Idempotency-Key")))
-            if self.path == "/api/motion/position/path" and body["action"] == "start" and fake.refuse_start > 0:
+            if self.path == "/api/motion/limits" and fake.refuse_limits > 0:
+                fake.refuse_limits -= 1
+                self._send(409, {"reason": "limits can only change while the axis is idle and settled"})
+            elif self.path == "/api/motion/position/path" and body["action"] == "start" and fake.refuse_start > 0:
                 fake.refuse_start -= 1
                 self._send(409, {"error": "active_t_ref_target_not_supported"})
             elif self.path == "/api/motion/position/path" and body["action"] == "start":
@@ -117,8 +138,8 @@ def test_trace_pages_respect_each_endpoints_row_cap(server) -> None:
     assert gimbal.command_rows(1, 5) == ([{"sequence": 7, "monotonic": 1.0}], 7)
     gimbal.encoder_rows(2, 0)
     paths = [r[1] for r in fake.requests]
-    assert "/api/motion/position/trace?axis=1&after_sequence=5&limit=2048" in paths  # the F5 trace rejects limit > 2048
-    assert "/api/motion/position/encoder-trace?axis=2&after_sequence=0&limit=4096" in paths
+    assert "/api/motion/position/trace?axis=1&after_sequence=5&limit=512" in paths  # the F5 trace rejects limit > 2048
+    assert "/api/motion/position/encoder-trace?axis=2&after_sequence=0&limit=512" in paths
 
 
 def test_power_reading_and_unreachable_server(server) -> None:
@@ -128,3 +149,28 @@ def test_power_reading_and_unreachable_server(server) -> None:
     assert HttpGimbal(url, None).power() is None
     with pytest.raises(BenchmarkError, match="failed"):
         HttpGimbal("http://127.0.0.1:1", None, timeout=0.5).status()
+
+
+def test_limit_changes_wait_for_the_axis_to_settle(server) -> None:
+    fake, url = server
+    fake.refuse_limits = 2
+    HttpGimbal(url, None).set_limits(1, 60.0, 300.0, 3000.0)
+    assert len([r for r in fake.requests if r[1] == "/api/motion/limits"]) == 3
+
+
+def test_preview_shape_is_parsed_and_a_busy_planner_is_waited_for(server) -> None:
+    fake, url = server
+    fake.preview_blocked = 2
+    plan = HttpGimbal(url, None).preview(10.0, 5.0, 4.0, 200)
+    assert plan.duration_s == 2.5 and plan.minimum_duration_s == 2.0 and plan.peaks[1] == (10.0, 20.0, 30.0)
+    assert len([r for r in fake.requests if "/preview" in r[1]]) == 3
+    fake.preview_missing_reference = True
+    with pytest.raises(BenchmarkError, match="capture a position reference"):
+        HttpGimbal(url, None).preview(10.0, 5.0, 4.0, 200)
+
+
+def test_trace_heads_read_each_rings_newest_sequence_without_downloading_rows(server) -> None:
+    fake, url = server
+    heads = HttpGimbal(url, None).trace_heads()
+    assert heads == {("enc", 1): 99, ("enc", 2): 99, ("cmd", 1): 99, ("cmd", 2): 99}
+    assert all(path.endswith("limit=1") for _, path, _, _ in fake.requests if "trace" in path)

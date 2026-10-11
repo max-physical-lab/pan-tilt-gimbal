@@ -25,9 +25,9 @@ from typing import Any
 from benchmark.port import AXES, GimbalPort
 
 RAW_FILES = ("events.jsonl", "encoder.jsonl", "commands.jsonl", "power.jsonl")
-POLL_SECONDS = 0.02
+POLL_SECONDS = 0.05  # 12 rows per axis per poll at 250 Hz; the API ring holds ~30 s, so there is ample slack
 POWER_SECONDS = 0.2
-GUARD_EVERY_POLLS = 10
+GUARD_EVERY_POLLS = 4
 
 
 class Recorder:
@@ -37,7 +37,7 @@ class Recorder:
         self.dir = Path(root) / self.run_id
         self.dir.mkdir(parents=True, exist_ok=False)  # never reuse a run directory
         self._files = {name: (self.dir / name).open("a", encoding="utf-8") for name in RAW_FILES}
-        self._cursor: dict[tuple[str, int], int] = {}
+        self._cursor: dict[tuple[str, int], int] = dict(port.trace_heads())  # skip history recorded before this run
         self._last_power = -1e9
         self._polls = 0
         self._offset: float | None = None  # min over polls of (client time - newest device row time)
@@ -89,19 +89,22 @@ class Recorder:
                 self._append("power.jsonl", {"t": reading.t, "watts": reading.motor_watts, "saturated": reading.saturated})
 
     def wait(self, seconds: float, *, guard=None) -> str | None:
-        """Sleep ``seconds`` while polling; returns the guard's abort reason if it fires."""
-        elapsed = 0.0
-        while elapsed < seconds - 1e-9:
-            step = min(POLL_SECONDS, seconds - elapsed)
-            self.port.sleep(step)
-            elapsed += step
+        """Sleep ``seconds`` of the port's clock while polling; returns the guard's abort reason if it fires.
+
+        The deadline is read from the clock, not counted in sleeps: a slow poll must not stretch the wait.
+        """
+        end = self.port.clock() + seconds
+        while True:
+            remaining = end - self.port.clock()
+            if remaining <= 1e-9:
+                return None
+            self.port.sleep(min(POLL_SECONDS, remaining))
             self.poll()
             self._polls += 1
             if guard is not None and self._polls % GUARD_EVERY_POLLS == 0:
                 reason = guard.check(self.port.power())
                 if reason:
                     return reason
-        return None
 
     def close(self, **final: Any) -> Path:
         # client_minus_device_s: client clock minus the Pi's monotonic clock, from the freshest poll (error ~ row age).

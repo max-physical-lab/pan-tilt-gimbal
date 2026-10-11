@@ -44,6 +44,7 @@ class MoveScore:
     jerk_cost: float
     time_efficiency: float
     planned_s: float
+    sphere: tuple[float, float] | None = None  # the (theta, phi) the target was given as
 
 
 @dataclass
@@ -149,7 +150,7 @@ def analyse_discrete(run: Run) -> Report:
             _nan_safe([r.rise_s for r in results], max), max(r.overshoot_deg for r in results),
             _nan_safe([r.settle_rms_mdeg for r in results], max), max(r.kinematics.jerk_rms_dps3 for r in results),
             sum(r.kinematics.jerk_cost for r in results), _nan_safe([r.time_efficiency for r in results], min),
-            planned[index]["planned_duration_s"],
+            planned[index]["planned_duration_s"], tuple(mark["target_sphere"]) if mark.get("target_sphere") else None,
         ))
     moves = report.moves
     finite = lambda name: [getattr(m, name) for m in moves if math.isfinite(getattr(m, name))]  # noqa: E731
@@ -243,10 +244,11 @@ def format_report(report: Report) -> str:
     for warning in report.warnings:
         lines.append(f"  ! {warning}")
     if report.kind == "discrete":
-        lines.append("  idx  start -> target (deg)             arrive s  eff   over deg  settle mdeg  jerk rms")
+        lines.append("  idx  theta   phi   pan/tilt start -> target (deg)       arrive s  eff   over deg  settle mdeg  jerk rms")
         for m in report.moves:
+            at = f"{m.sphere[0]:5.1f} {m.sphere[1]:5.1f}" if m.sphere else "    -     -"
             lines.append(
-                f"  {m.index:3d}  ({m.start[0]:7.1f},{m.start[1]:6.1f}) -> ({m.target[0]:7.1f},{m.target[1]:6.1f})  "
+                f"  {m.index:3d}  {at}  ({m.start[0]:7.1f},{m.start[1]:6.1f}) -> ({m.target[0]:7.1f},{m.target[1]:6.1f})  "
                 f"{m.arrival_s:7.2f}  {m.time_efficiency:4.2f}  {m.overshoot_deg:7.3f}  {m.settle_rms_mdeg:10.1f}  {m.jerk_rms_dps3:9.0f}{'' if m.arrived else '  NOT ARRIVED'}"
             )
     else:

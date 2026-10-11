@@ -1,7 +1,7 @@
-"""Analytic (theta, phi) reference trajectories with exact velocity, acceleration and jerk.
+"""Analytic (Pan, Tilt) reference trajectories with exact velocity, acceleration and jerk.
 
-``theta`` is Pan and ``phi`` is Tilt, both in platform degrees relative to the start pose. Both axes rotate
-without end stops, so a reference may travel any angle (a 360 degree sweep is just a long move). Because every
+Axis 0 is Pan (azimuth) and axis 1 is Tilt (elevation), both in platform degrees relative to the start pose
+(sphere.py maps them to spherical theta/phi). Both axes rotate without end stops, so a reference may travel any angle (a 360 degree sweep is just a long move). Because every
 reference is a closed-form function of time, its derivatives are exact: the benchmark never differentiates
 the reference numerically, and a tracking error is never blamed on the reference's own quantisation.
 """
@@ -14,11 +14,11 @@ from typing import Callable
 
 import numpy as np
 
-AXIS_NAMES = ("theta", "phi")
+AXIS_NAMES = ("pan", "tilt")
 
 @dataclass(frozen=True)
 class State:
-    """Reference samples; every array is (n, 2): columns theta (Pan) and phi (Tilt)."""
+    """Reference samples; every array is (n, 2): columns Pan and Tilt."""
 
     t: np.ndarray
     pos: np.ndarray  # degrees
@@ -29,7 +29,7 @@ class State:
 
 @dataclass(frozen=True)
 class Limits:
-    """Kinematic ceilings for generated references, per axis (theta, phi)."""
+    """Kinematic ceilings for generated references, per axis (Pan, Tilt)."""
 
     velocity_dps: tuple[float, float]
     acceleration_dps2: tuple[float, float]
@@ -123,12 +123,12 @@ def _zero(n: int) -> np.ndarray:
     return np.zeros((4, n))
 
 
-def _combine(duration: float, ramp: float, theta_terms, phi_terms) -> Callable[[np.ndarray], np.ndarray]:
+def _combine(duration: float, ramp: float, pan_terms, tilt_terms) -> Callable[[np.ndarray], np.ndarray]:
     def evaluate(t: np.ndarray) -> np.ndarray:
         envelope = _ramp_envelope(np.clip(t, 0.0, duration), duration, ramp)
         outside = (t < 0.0) | (t > duration)
         result = np.zeros((4, t.size, 2))
-        for axis, terms in enumerate((theta_terms, phi_terms)):
+        for axis, terms in enumerate((pan_terms, tilt_terms)):
             if terms:
                 signal = _leibniz(_sum_of_sines(np.clip(t, 0.0, duration), terms), envelope)
                 signal[:, outside] = 0.0
@@ -185,11 +185,11 @@ def rest_to_rest_tour(points: list[tuple[float, float]], limits: Limits, *, dwel
     return Reference("rest_to_rest_tour", total, evaluate, {"legs": legs, "points": [tuple(p) for p in points]})
 
 
-def lissajous(theta_amp: float, phi_amp: float, theta_hz: float, phi_hz: float, duration: float, *, phase: float = math.pi / 2, ramp: float = 1.0) -> Reference:
+def lissajous(pan_amp: float, tilt_amp: float, pan_hz: float, tilt_hz: float, duration: float, *, phase: float = math.pi / 2, ramp: float = 1.0) -> Reference:
     return Reference(
         "lissajous", duration,
-        _combine(duration, ramp, [(theta_amp, theta_hz, 0.0)], [(phi_amp, phi_hz, phase)]),
-        {"spec": {"kind": "lissajous", "theta_amp": theta_amp, "phi_amp": phi_amp, "theta_hz": theta_hz, "phi_hz": phi_hz,
+        _combine(duration, ramp, [(pan_amp, pan_hz, 0.0)], [(tilt_amp, tilt_hz, phase)]),
+        {"spec": {"kind": "lissajous", "pan_amp": pan_amp, "tilt_amp": tilt_amp, "pan_hz": pan_hz, "tilt_hz": tilt_hz,
                   "duration": duration, "phase": phase, "ramp": ramp}},
     )
 
@@ -312,7 +312,7 @@ def fit_to_limits(reference: Reference, limits: Limits, *, margin: float = 0.9) 
 
 
 _BUILDERS: dict[str, Callable[..., Reference]] = {
-    "lissajous": lambda **k: lissajous(k["theta_amp"], k["phi_amp"], k["theta_hz"], k["phi_hz"], k["duration"], phase=k["phase"], ramp=k["ramp"]),
+    "lissajous": lambda **k: lissajous(k["pan_amp"], k["tilt_amp"], k["pan_hz"], k["tilt_hz"], k["duration"], phase=k["phase"], ramp=k["ramp"]),
     "chirp": lambda **k: chirp(k["axis"], k["amplitude_deg"], k["f0_hz"], k["f1_hz"], k["duration"], ramp=k["ramp"]),
     "smooth_random": lambda **k: smooth_random(k["seed"], k["rms_deg"], k["f_max_hz"], k["duration"], components=k["components"], ramp=k["ramp"]),
     "constant_rate_rotation": lambda **k: constant_rate_rotation(k["axis"], k["rate_dps"], k["turns"], ramp_s=k["ramp_s"]),

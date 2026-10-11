@@ -14,16 +14,18 @@ from __future__ import annotations
 
 import argparse
 import json
+import signal
 import sys
 from pathlib import Path
 
 from benchmark.api import DEFAULT_CONTROL_URL, DEFAULT_POWER_URL, HttpGimbal
-from benchmark.discrete import random_suite, run_discrete, standard_suite
+from benchmark.discrete import actuator_poses, random_suite, run_discrete, standard_suite
 from benchmark.port import BenchmarkError
 from benchmark.report import analyse, compare, format_comparison, format_report
-from benchmark.safety import PROFILES, Envelope, full_rotation
+from benchmark.safety import PROFILES, Envelope
 from benchmark.session import load
 from benchmark.sim import SimGimbal
+from benchmark.sphere import Origin, check_sphere
 from benchmark.tracking import DEFAULT_CARROT_HZ, DEFAULT_LEAD_S, run_tracking, suite_envelope, tracking_suite
 from benchmark.trajectories import min_jerk_duration
 
@@ -38,11 +40,12 @@ def _parser() -> argparse.ArgumentParser:
     for name in ("plan", "run"):
         p = sub.add_parser(name)
         p.add_argument("kind", choices=("discrete", "tracking"))
-        p.add_argument("--profile", choices=sorted(PROFILES), default="gentle", help="motion envelope (default: gentle)")
+        p.add_argument("--profile", choices=sorted(PROFILES), default="gentle", help="how hard to drive; every profile covers the whole sphere (default: gentle)")
         p.add_argument("--suite", default=None, help="discrete: standard | random; tracking: standard | rotation")
         p.add_argument("--seed", type=int, default=1, help="seed for the random discrete suite / random tracking reference")
         p.add_argument("--targets", type=int, default=16, help="number of poses in the random discrete suite")
-        p.add_argument("--full-rotation", action="store_true", help="discrete: allow Pan a full turn either way")
+        p.add_argument("--origin-theta", type=float, default=90.0, help="discrete: polar angle (0..180) the gimbal points at when the run starts (default 90, horizontal)")
+        p.add_argument("--origin-phi", type=float, default=0.0, help="discrete: azimuth (0..360) the gimbal points at when the run starts (default 0, +x)")
         p.add_argument("--rate", type=int, default=200, choices=(100, 200, 300, 400, 500), help="planner update rate, Hz")
         p.add_argument("--repeats", type=int, default=1, help="discrete: repeat the suite this many times")
         p.add_argument("--carrot-hz", type=float, default=DEFAULT_CARROT_HZ, help="tracking: retarget rate")
@@ -69,11 +72,14 @@ def _parser() -> argparse.ArgumentParser:
 
 def _envelope(args: argparse.Namespace) -> Envelope:
     envelope = PROFILES[args.profile]
-    if args.kind == "discrete" and args.full_rotation:
-        envelope = full_rotation(envelope)
     if args.kind == "tracking":
         envelope = suite_envelope(args.suite or "standard", envelope)
     return envelope
+
+
+def _origin(args: argparse.Namespace) -> Origin:
+    check_sphere(args.origin_theta, args.origin_phi)
+    return Origin(args.origin_theta, args.origin_phi)
 
 
 def _discrete_suite(args: argparse.Namespace, envelope: Envelope):
@@ -87,17 +93,19 @@ def _discrete_suite(args: argparse.Namespace, envelope: Envelope):
 
 def _plan(args: argparse.Namespace) -> int:
     envelope = _envelope(args)
-    print(f"profile {envelope.name}: theta {envelope.theta_range_deg}, phi {envelope.phi_range_deg}, margin {envelope.margin:.0%}, "
+    print(f"profile {envelope.name}: pan {envelope.pan_range_deg}, tilt {envelope.tilt_range_deg}, margin {envelope.margin:.0%}, "
           f"limits v={envelope.limits.velocity_dps[0]:g} a={envelope.limits.acceleration_dps2[0]:g} j={envelope.limits.jerk_dps3[0]:g}")
     scaled = envelope.limits.__class__(*(tuple(v * envelope.margin for v in axis) for axis in (envelope.limits.velocity_dps, envelope.limits.acceleration_dps2, envelope.limits.jerk_dps3)))
     if args.kind == "discrete":
         suite = _discrete_suite(args, envelope)
+        origin = _origin(args)
         here, total = (0.0, 0.0), 0.0
-        for index, target in enumerate(suite.targets):
+        print(f"       theta   phi  ->   pan   tilt   (pointing from theta {origin.polar_deg:g}, phi {origin.azimuth_deg:g}; hops are Pan/Tilt degrees)")
+        for index, (sphere, target) in enumerate(zip(suite.targets, actuator_poses(suite, origin))):
             envelope.check_pose(*target)
             ideal = min_jerk_duration([abs(target[0] - here[0]), abs(target[1] - here[1])], scaled)
             total += ideal
-            print(f"  {index:2d}  ({here[0]:7.1f},{here[1]:6.1f}) -> ({target[0]:7.1f},{target[1]:6.1f})  ideal {ideal:5.2f} s")
+            print(f"  {index:2d}  {sphere[0]:6.1f} {sphere[1]:6.1f}  -> {target[0]:6.1f} {target[1]:6.1f}   ideal {ideal:5.2f} s")
             here = target
         print(f"{len(suite.targets)} hops, ideal motion time {total * args.repeats:.1f} s x {args.repeats} repeat(s) (+ settle dwell per hop)")
     else:
@@ -124,11 +132,11 @@ def _run(args: argparse.Namespace) -> int:
     port = _port(args)
     args.out.mkdir(parents=True, exist_ok=True)
     if args.execute:
-        print(f"MOVING THE REAL GIMBAL: profile {envelope.name}, theta {envelope.theta_range_deg}, phi {envelope.phi_range_deg}")
+        print(f"MOVING THE REAL GIMBAL: profile {envelope.name}, pan {envelope.pan_range_deg}, tilt {envelope.tilt_range_deg}")
     if args.kind == "discrete":
         directory = run_discrete(
             port, args.out, suite=_discrete_suite(args, envelope), envelope=envelope, rate_hz=args.rate, repeats=args.repeats,
-            encoder_period_ms=args.encoder_period_ms,
+            encoder_period_ms=args.encoder_period_ms, origin=_origin(args),
         )
     else:
         name = args.suite or "standard"
@@ -154,8 +162,15 @@ def _compare(args: argparse.Namespace) -> int:
     return 0
 
 
+def _stop_like_ctrl_c(signum, frame) -> None:  # noqa: ARG001
+    raise KeyboardInterrupt
+
+
 def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
+    # A background job inherits "ignore SIGINT" and a plain SIGTERM would skip the teardown: route both through it.
+    signal.signal(signal.SIGINT, signal.default_int_handler)
+    signal.signal(signal.SIGTERM, _stop_like_ctrl_c)
     try:
         return {"plan": _plan, "run": _run, "report": _report, "compare": _compare}[args.command](args)
     except BenchmarkError as exc:

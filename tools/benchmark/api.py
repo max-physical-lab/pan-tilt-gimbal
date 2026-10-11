@@ -14,12 +14,13 @@ from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
-from benchmark.port import BenchmarkError, PathPlan, PowerReading
+from benchmark.port import AXES, BenchmarkError, PathPlan, PowerReading
 
 DEFAULT_CONTROL_URL = "http://100.99.30.38:8765"
 DEFAULT_POWER_URL = "http://100.99.30.38:8766"
 MUTATING_PREFIXES = ("/api/motor/", "/api/motion/", "/api/experiment/", "/api/power/")
 SETTLE_RETRY_SECONDS = 30.0
+ROW_PAGE = 512  # a page is ~300 bytes a row and the Pi serialises it on the control thread's CPU: keep pages small
 
 
 class ApiError(BenchmarkError):
@@ -38,10 +39,12 @@ def _base36(value: int) -> str:
 
 
 def parse_plan(body: dict[str, Any]) -> PathPlan:
-    """Normalise a start/preview answer: the plan may sit at the top level or under ``path``."""
+    """Normalise a planner answer. A started path reports ``planned_peaks_by_axis``; a preview reports ``axes[n].peaks``."""
     plan = body.get("path") if isinstance(body.get("path"), dict) else body
     peaks_raw = plan.get("planned_peaks_by_axis")
-    if "duration_seconds" not in plan or not isinstance(peaks_raw, dict):
+    if not isinstance(peaks_raw, dict) and isinstance(plan.get("axes"), dict):
+        peaks_raw = {node: axis.get("peaks") for node, axis in plan["axes"].items() if isinstance(axis, dict)}
+    if "duration_seconds" not in plan or not isinstance(peaks_raw, dict) or not all(isinstance(v, dict) for v in peaks_raw.values()):
         raise BenchmarkError(f"planner answer has no duration/peaks: {str(body)[:300]}")
     peaks = {
         int(node): (
@@ -51,7 +54,8 @@ def parse_plan(body: dict[str, Any]) -> PathPlan:
         )
         for node, v in peaks_raw.items()
     }
-    return PathPlan(float(plan["duration_seconds"]), plan.get("minimum_duration_seconds_from_configured_limits"), peaks, plan)
+    minimum = plan.get("minimum_duration_seconds_from_configured_limits", plan.get("minimum_duration_seconds"))
+    return PathPlan(float(plan["duration_seconds"]), minimum, peaks, plan)
 
 
 class HttpGimbal:
@@ -130,11 +134,20 @@ class HttpGimbal:
         path = self._request(self._control, "/api/motion/position/path/status").get("path")
         return path.get("state") if isinstance(path, dict) else None
 
+    def trace_heads(self) -> dict[tuple[str, int], int]:
+        """Newest sequence of every trace ring, so a run starts after the history instead of downloading it."""
+        heads = {}
+        for stream, kind in (("enc", "encoder-trace"), ("cmd", "trace")):
+            for node in AXES:
+                body = self._request(self._control, f"/api/motion/position/{kind}?axis={node}&after_sequence={2**40}&limit=1")
+                heads[(stream, node)] = int(body.get("latest_sequence") or 0)
+        return heads
+
     def encoder_rows(self, node: int, after: int) -> tuple[list[dict[str, Any]], int]:
-        return self._rows("encoder-trace", node, after, 4096)
+        return self._rows("encoder-trace", node, after, ROW_PAGE)
 
     def command_rows(self, node: int, after: int) -> tuple[list[dict[str, Any]], int]:
-        return self._rows("trace", node, after, 2048)  # the F5 trace endpoint caps a page at 2048 rows
+        return self._rows("trace", node, after, ROW_PAGE)  # the F5 trace endpoint caps a page at 2048 rows
 
     def _rows(self, kind: str, node: int, after: int, limit: int) -> tuple[list[dict[str, Any]], int]:
         body = self._request(self._control, f"/api/motion/position/{kind}?axis={node}&after_sequence={after}&limit={limit}")
@@ -143,25 +156,39 @@ class HttpGimbal:
 
     def preview(self, pan: float, tilt: float, t_ref_s: float, rate_hz: int) -> PathPlan:
         query = f"pan={pan}&tilt={tilt}&t_ref={t_ref_s}&rate={rate_hz}&points=2"
-        return parse_plan(self._request(self._control, f"/api/motion/position/preview?{query}"))
+        deadline = time.monotonic() + SETTLE_RETRY_SECONDS
+        while True:  # the preview, like a start, is refused (HTTP 200, status "blocked") until both axes are idle and settled
+            body = self._request(self._control, f"/api/motion/position/preview?{query}")
+            if body.get("status") != "blocked":
+                return parse_plan(body)
+            if "idle and settled" not in str(body.get("reason")) or time.monotonic() > deadline:
+                raise BenchmarkError(f"preview refused: {body.get('reason')}")
+            time.sleep(0.3)
 
     # -- commands ----------------------------------------------------------------------------------------------
+    def enable_axis(self, node: int) -> None:
+        self._post("/api/motor/enable", {"node_id": node, "enabled": True})
+
     def set_encoder_auto_return(self, node: int, period_ms: int) -> None:
         self._post("/api/motor/encoder-auto-return", {"node_id": node, "period_ms": period_ms})
 
-    def capture_reference(self, node: int) -> None:
-        deadline = time.monotonic() + 15.0
+    def _post_when_settled(self, path: str, payload: dict[str, Any], seconds: float = 15.0) -> None:
+        """Reference capture and limit changes are refused (409) until the axis is idle and settled: wait it out."""
+        deadline = time.monotonic() + seconds
         while True:
             try:
-                self._post("/api/motion/position/reference", {"node_id": node})
+                self._post(path, payload)
                 return
             except ApiError as exc:
                 if exc.status != 409 or time.monotonic() > deadline:
                     raise
-                time.sleep(1.0)
+                time.sleep(0.5)
+
+    def capture_reference(self, node: int) -> None:
+        self._post_when_settled("/api/motion/position/reference", {"node_id": node})
 
     def set_limits(self, node: int, velocity_dps: float, acceleration_dps2: float, jerk_dps3: float) -> None:
-        self._post("/api/motion/limits", {
+        self._post_when_settled("/api/motion/limits", {
             "node_id": node, "max_velocity_dps": velocity_dps,
             "max_acceleration_dps2": acceleration_dps2, "max_jerk_dps3": jerk_dps3,
         })

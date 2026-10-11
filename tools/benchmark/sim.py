@@ -82,6 +82,7 @@ class SimGimbal:
 
     def __post_init__(self) -> None:
         self._ref = {1: False, 2: False}
+        self._enabled = {1: self.powered, 2: self.powered}
         self._limits: dict[int, tuple[float, float, float]] = {}
         self._auto_return = {1: 0, 2: 0}
         self._segments: list[_Segment] = []
@@ -135,7 +136,7 @@ class SimGimbal:
     def status(self) -> dict:
         return {
             "motor_power": {"enabled": self.powered}, "readiness": {"state": "ready" if self.powered else "off"},
-            "axes": [{"node_id": n, "online": self.powered, "can_enabled": self.powered, "collision": False} for n in AXES],
+            "axes": [{"node_id": n, "online": self.powered, "can_enabled": self._enabled[n], "collision": False} for n in AXES],
         }
 
     def power(self) -> PowerReading | None:
@@ -145,6 +146,9 @@ class SimGimbal:
         if self._segments:
             return "running"
         return "awaiting_encoder_settle" if self.now < self._settle_until else None
+
+    def trace_heads(self):
+        return {("enc", n): len(self._enc_rows[n]) for n in AXES} | {("cmd", n): len(self._cmd_rows[n]) for n in AXES}
 
     def encoder_rows(self, node: int, after: int):
         rows = self._enc_rows[node][after:after + 4096]
@@ -218,6 +222,9 @@ class SimGimbal:
             self._replan_to_rest(lambda duration: pose + vel * duration / 2.0)  # a constant-deceleration stop distance
 
     # -- configuration -----------------------------------------------------------------------------------------
+    def enable_axis(self, node: int) -> None:
+        self._enabled[node] = True
+
     def set_encoder_auto_return(self, node: int, period_ms: int) -> None:
         self._auto_return[node] = period_ms
 

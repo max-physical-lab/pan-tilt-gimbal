@@ -20,8 +20,9 @@ def test_profiles_are_ordered_by_aggression() -> None:
 
 
 def test_poses_outside_the_envelope_are_refused() -> None:
-    GENTLE.check_pose(59.0, -19.0)
-    for pose in ((61.0, 0.0), (0.0, 21.0), (-61.0, 0.0)):
+    GENTLE.check_pose(179.0, -89.0)
+    GENTLE.check_pose(-180.0, 90.0)  # the whole sphere (one Pan turn, pole to pole Tilt) is inside
+    for pose in ((181.0, 0.0), (0.0, 91.0), (-181.0, 0.0), (0.0, -90.5)):
         with pytest.raises(BenchmarkError, match="outside the 'gentle' envelope"):
             GENTLE.check_pose(*pose)
     assert full_rotation(GENTLE).contains(-359.0, 10.0) and not GENTLE.contains(-359.0, 10.0)
@@ -38,9 +39,9 @@ def test_planned_peaks_above_the_margin_are_refused() -> None:
 
 
 def test_references_are_checked_for_range_and_derivatives() -> None:
-    GENTLE.check_reference(tj.fit_to_limits(tj.lissajous(40.0, 15.0, 0.1, 0.15, 20.0), GENTLE.limits))
+    GENTLE.check_reference(tj.fit_to_limits(tj.lissajous(150.0, 80.0, 0.1, 0.15, 30.0), GENTLE.limits))
     with pytest.raises(BenchmarkError, match="range"):
-        GENTLE.check_reference(tj.lissajous(80.0, 5.0, 0.05, 0.05, 20.0))
+        GENTLE.check_reference(tj.lissajous(200.0, 5.0, 0.05, 0.05, 20.0))
     with pytest.raises(BenchmarkError, match="exceeds"):
         GENTLE.check_reference(tj.chirp(0, 10.0, 0.5, 5.0, 10.0))
 
@@ -49,9 +50,9 @@ def test_t_ref_for_envelope_lands_exactly_on_the_margin() -> None:
     sim = SimGimbal()
     for node in (1, 2):
         sim.capture_reference(node)
-    unit = sim.preview(40.0, 15.0, 5.0, 200)
+    unit = sim.preview(150.0, 60.0, 5.0, 200)
     t_ref = t_ref_for_envelope(unit, GENTLE, 5.0)
-    plan = sim.preview(40.0, 15.0, t_ref, 200)
+    plan = sim.preview(150.0, 60.0, t_ref, 200)
     GENTLE.check_peaks(plan)
     ratios = []
     for found, ceilings in zip(plan.peaks[1], (60.0, 300.0, 3000.0)):
@@ -89,3 +90,20 @@ def test_teardown_stops_motion_then_releases_and_silences_the_encoder() -> None:
     assert all(line.endswith("ok") for line in report), report
     assert sim.path_state() != "running" and not any(sim._ref.values()) and sim._auto_return == {1: 0, 2: 0}
     assert np.all(np.isfinite(sim._pose))
+
+
+def test_teardown_retries_a_release_the_api_refuses_while_the_axis_settles() -> None:
+    class Settling(SimGimbal):
+        refusals = 4
+
+        def release(self, node: int) -> None:
+            if self.refusals > 0:
+                self.refusals -= 1
+                raise BenchmarkError("HTTP 409: axis is settling")
+            super().release(node)
+
+    sim = Settling()
+    for node in (1, 2):
+        sim.capture_reference(node)
+    report = teardown(sim)
+    assert report[1] == "release axis 1: ok" and report[2] == "release axis 2: ok", report

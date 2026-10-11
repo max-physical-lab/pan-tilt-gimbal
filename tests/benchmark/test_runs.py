@@ -22,7 +22,7 @@ SHORT = tj.fit_to_limits(tj.lissajous(25.0, 8.0, 0.2, 0.3, 8.0), GENTLE.limits, 
 
 
 def _discrete(tmp_path, **sim):
-    suite = Suite("mini", [(10.0, 0.0), (-20.0, 6.0), (30.0, -8.0), (0.0, 0.0), (45.0, 12.0)], {"kind": "standard", "envelope": "gentle"})
+    suite = Suite("mini", [(80.0, 10.0), (94.0, 340.0), (98.0, 30.0), (90.0, 0.0), (78.0, 45.0)], {"kind": "standard", "envelope": "gentle"})
     return load(run_discrete(SimGimbal(**sim), tmp_path, suite=suite, envelope=GENTLE))
 
 
@@ -45,14 +45,15 @@ def test_zero_baseline_removes_the_encoders_arbitrary_frame(tmp_path) -> None:
     run = _discrete(tmp_path)
     t, x = run.enc[1]  # the raw counts carry a large arbitrary offset; the run's own rest pose is the zero
     assert abs(float(x[t < t[0] + 0.5].mean())) < 0.01
-    assert float(x[-1]) == pytest.approx(45.0, abs=0.02)  # the suite's last target
-    assert run.cmd[1][1][-1] == pytest.approx(45.0, abs=1e-6)
+    assert float(x[-1]) == pytest.approx(45.0, abs=0.02)  # the suite's last target: phi 45 is Pan +45
+    assert run.cmd[1][1][-1] == pytest.approx(45.0, abs=1e-3)
+    assert float(run.enc[2][1][-1]) == pytest.approx(12.0, abs=0.02)  # theta 78 is 12 degrees above the horizontal start
 
 
 def test_out_of_envelope_target_is_refused_before_anything_moves(tmp_path) -> None:
     sim = SimGimbal()
-    bad = Suite("bad", [(10.0, 0.0), (90.0, 0.0)], {"kind": "standard", "envelope": "gentle"})
-    with pytest.raises(BenchmarkError, match="outside the 'gentle' envelope"):
+    bad = Suite("bad", [(80.0, 10.0), (200.0, 0.0)], {"kind": "standard", "envelope": "gentle"})
+    with pytest.raises(BenchmarkError, match="outside"):
         run_discrete(sim, tmp_path, suite=bad, envelope=GENTLE)
     assert list(tmp_path.iterdir()) == [] and not any(sim._ref.values())
     with pytest.raises(BenchmarkError):

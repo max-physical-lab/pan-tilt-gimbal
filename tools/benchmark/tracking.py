@@ -1,4 +1,4 @@
-"""Benchmark 2 - continuous tracking: the gimbal follows an algorithm-generated (theta, phi) trajectory.
+"""Benchmark 2 - continuous tracking: the gimbal follows an algorithm-generated (Pan, Tilt) trajectory.
 
 The control API plans to stationary poses, so a time-parameterised reference is followed by streaming a
 "carrot": every ``1/carrot_hz`` seconds the runner retargets to ``R(t + lead)``. The planner replans from the
@@ -26,16 +26,16 @@ HOME = (0.0, 0.0)
 
 def tracking_suite(name: str, envelope: Envelope, seed: int = 1) -> list[Reference]:
     """Named reference sets, each slowed just enough to stay inside ``envelope`` (never faster than the drive allows)."""
-    theta = 0.8 * min(abs(envelope.theta_range_deg[0]), abs(envelope.theta_range_deg[1]))
-    phi = 0.8 * min(abs(envelope.phi_range_deg[0]), abs(envelope.phi_range_deg[1]))
+    pan = 0.8 * min(abs(envelope.pan_range_deg[0]), abs(envelope.pan_range_deg[1]))
+    tilt = 0.8 * min(abs(envelope.tilt_range_deg[0]), abs(envelope.tilt_range_deg[1]))
     margin = envelope.margin * 0.95  # the carrot leads the reference, so leave a little headroom
     raw: list[Reference]
     if name == "standard":
         raw = [
-            lissajous(theta, phi, 0.10, 0.15, 30.0),
-            chirp(0, min(theta, 15.0), 0.2, 2.0, 30.0),
-            chirp(1, min(phi, 8.0), 0.2, 2.0, 30.0),
-            _random_within(seed, theta, phi),
+            lissajous(pan, tilt, 0.10, 0.15, 30.0),
+            chirp(0, min(pan, 15.0), 0.2, 2.0, 30.0),
+            chirp(1, min(tilt, 8.0), 0.2, 2.0, 30.0),
+            _random_within(seed, pan, tilt),
         ]
     elif name == "rotation":
         raw = [constant_rate_rotation(0, 90.0, 1.0), constant_rate_rotation(1, 45.0, 1.0)]
@@ -44,11 +44,11 @@ def tracking_suite(name: str, envelope: Envelope, seed: int = 1) -> list[Referen
     return [fit_to_limits(ref, envelope.limits, margin=margin) for ref in raw]
 
 
-def _random_within(seed: int, theta_amp: float, phi_amp: float) -> Reference:
-    """Band-limited random motion scaled so its excursions just fit the (theta, phi) amplitudes (peaks are ~3x rms)."""
+def _random_within(seed: int, pan_amp: float, tilt_amp: float) -> Reference:
+    """Band-limited random motion scaled so its excursions just fit the (Pan, Tilt) amplitudes (peaks are ~3x rms)."""
     unit = smooth_random(seed, 1.0, 1.5, 30.0)
     peak = np.abs(unit.sample(50.0).pos).max(axis=0)
-    return smooth_random(seed, float(min(theta_amp / peak[0], phi_amp / peak[1])), 1.5, 30.0)
+    return smooth_random(seed, float(min(pan_amp / peak[0], tilt_amp / peak[1])), 1.5, 30.0)
 
 
 def suite_envelope(name: str, envelope: Envelope) -> Envelope:
@@ -56,7 +56,7 @@ def suite_envelope(name: str, envelope: Envelope) -> Envelope:
     if name != "rotation":
         return envelope
     widened = full_rotation(envelope)
-    return Envelope(widened.name, widened.limits, widened.theta_range_deg, (-360.0, 360.0), widened.max_total_power_w, widened.margin)
+    return Envelope(widened.name, widened.limits, widened.pan_range_deg, (-360.0, 360.0), widened.max_total_power_w, widened.margin)
 
 
 def _go_home(port: GimbalPort, recorder, guard, envelope: Envelope, here: tuple[float, float], rate_hz: int) -> None:
@@ -74,10 +74,10 @@ def _go_home(port: GimbalPort, recorder, guard, envelope: Envelope, here: tuple[
 def _initial_target(reference: Reference) -> tuple[float, float]:
     """A pose a little way along the reference, so a path exists for the first retarget to replace."""
     pose = reference(min(reference.duration, 1.0)).pos[0]
-    theta, phi = float(pose[0]), float(pose[1])
-    if math.hypot(theta, phi) < MIN_HOP_DEG:
-        theta += MIN_HOP_DEG
-    return theta, phi
+    pan, tilt = float(pose[0]), float(pose[1])
+    if math.hypot(pan, tilt) < MIN_HOP_DEG:
+        pan += MIN_HOP_DEG
+    return pan, tilt
 
 
 def _send(port: GimbalPort, recorder, envelope: Envelope, pose: tuple[float, float], *, index: int, tau: float, rate_hz: int) -> None:

@@ -19,13 +19,17 @@ def envelope_meta(envelope: Envelope) -> dict[str, Any]:
     limits = envelope.limits
     return {
         "name": envelope.name, "velocity_dps": limits.velocity_dps, "acceleration_dps2": limits.acceleration_dps2,
-        "jerk_dps3": limits.jerk_dps3, "theta_range_deg": envelope.theta_range_deg, "phi_range_deg": envelope.phi_range_deg,
+        "jerk_dps3": limits.jerk_dps3, "pan_range_deg": envelope.pan_range_deg, "tilt_range_deg": envelope.tilt_range_deg,
         "max_total_power_w": envelope.max_total_power_w, "margin": envelope.margin,
     }
 
 
 def configure(port: GimbalPort, envelope: Envelope, encoder_period_ms: int) -> None:
     """Stream the encoder, capture the zero pose and bound the planner to the envelope (so retargets cannot exceed it)."""
+    axes = {a.get("node_id"): a for a in port.status().get("axes", [])}
+    for node in AXES:
+        if not (axes.get(node) or {}).get("can_enabled"):
+            port.enable_axis(node)  # a restarted control service leaves the drivers un-enabled
     for node in AXES:
         port.set_encoder_auto_return(node, encoder_period_ms)
     for node in AXES:
