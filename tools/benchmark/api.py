@@ -12,12 +12,15 @@ import time
 import uuid
 from typing import Any
 from urllib.error import HTTPError, URLError
+from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
-from benchmark.port import BenchmarkError, PathPlan, PowerReading, SetupLost
+from benchmark.imu import SshImuStream
+from benchmark.port import BenchmarkError, PowerReading, SetupLost
 
 DEFAULT_CONTROL_URL = "http://100.99.30.38:8765"
 DEFAULT_POWER_URL = "http://100.99.30.38:8766"
+DEFAULT_SSH_USER = "chenliangyu"  # the IMU stream is loopback-only on the Pi, so it is read through ssh
 MUTATING_PREFIXES = ("/api/motor/", "/api/motion/", "/api/experiment/", "/api/power/")
 SETTLE_RETRY_SECONDS = 30.0
 ACK_RETRY_SECONDS = 8.0
@@ -40,30 +43,13 @@ def _base36(value: int) -> str:
     return out or "0"
 
 
-def parse_plan(body: dict[str, Any]) -> PathPlan:
-    """Normalise a planner answer. A started path reports ``planned_peaks_by_axis``; a preview reports ``axes[n].peaks``."""
-    plan = body.get("path") if isinstance(body.get("path"), dict) else body
-    peaks_raw = plan.get("planned_peaks_by_axis")
-    if not isinstance(peaks_raw, dict) and isinstance(plan.get("axes"), dict):
-        peaks_raw = {node: axis.get("peaks") for node, axis in plan["axes"].items() if isinstance(axis, dict)}
-    if "duration_seconds" not in plan or not isinstance(peaks_raw, dict) or not all(isinstance(v, dict) for v in peaks_raw.values()):
-        raise BenchmarkError(f"planner answer has no duration/peaks: {str(body)[:300]}")
-    peaks = {
-        int(node): (
-            float(v["velocity_degrees_per_second"]),
-            float(v["acceleration_degrees_per_second_squared"]),
-            float(v["jerk_degrees_per_second_cubed"]),
-        )
-        for node, v in peaks_raw.items()
-    }
-    minimum = plan.get("minimum_duration_seconds_from_configured_limits", plan.get("minimum_duration_seconds"))
-    return PathPlan(float(plan["duration_seconds"]), minimum, peaks, plan)
-
-
 class HttpGimbal:
     real_time = True  # the clock is wall time, so the recorder polls from a background thread
-    def __init__(self, control_url: str = DEFAULT_CONTROL_URL, power_url: str | None = DEFAULT_POWER_URL, *, timeout: float = 8.0) -> None:
+    def __init__(
+        self, control_url: str = DEFAULT_CONTROL_URL, power_url: str | None = DEFAULT_POWER_URL, *, timeout: float = 8.0, imu_ssh: str | None = None,
+    ) -> None:
         self._control = control_url.rstrip("/")
+        self._imu = SshImuStream(imu_ssh or f"{DEFAULT_SSH_USER}@{urlsplit(control_url).hostname}")
         self._power = power_url.rstrip("/") if power_url else None
         self._timeout = timeout
         self._owner: str | None = None
@@ -126,6 +112,13 @@ class HttpGimbal:
     def status(self) -> dict[str, Any]:
         return self._request(self._control, "/api/status")["gimbal"]
 
+    def motion_snapshot(self) -> dict[str, Any]:
+        """The position runtime's own snapshot (what its planner reads), from the status page."""
+        snapshot = self.status().get("motion_control")
+        if not isinstance(snapshot, dict) or "axes" not in snapshot:
+            raise BenchmarkError("the status page carries no motion_control snapshot")
+        return snapshot
+
     def power(self) -> PowerReading | None:
         if self._power is None:
             return None
@@ -153,17 +146,6 @@ class HttpGimbal:
         rows = body.get("samples", [])
         return rows, int(rows[-1]["sequence"]) if rows else after
 
-    def preview(self, pan: float, tilt: float, t_ref_s: float, rate_hz: int) -> PathPlan:
-        query = f"pan={pan}&tilt={tilt}&t_ref={t_ref_s}&rate={rate_hz}&points=2"
-        deadline = time.monotonic() + SETTLE_RETRY_SECONDS
-        while True:  # the preview, like a start, is refused (HTTP 200, status "blocked") until both axes are idle and settled
-            body = self._request(self._control, f"/api/motion/position/preview?{query}")
-            if body.get("status") != "blocked":
-                return parse_plan(body)
-            if "idle and settled" not in str(body.get("reason")) or time.monotonic() > deadline:
-                raise BenchmarkError(f"preview refused: {body.get('reason')}")
-            time.sleep(0.3)
-
     # -- commands ----------------------------------------------------------------------------------------------
     def enable_axis(self, node: int) -> None:
         self._post_idempotent("/api/motor/enable", {"node_id": node, "enabled": True})
@@ -172,7 +154,7 @@ class HttpGimbal:
         self._post_idempotent("/api/motor/encoder-auto-return", {"node_id": node, "period_ms": period_ms})
 
     def _post_idempotent(self, path: str, payload: dict[str, Any], seconds: float = 15.0) -> None:
-        """Setup commands that move nothing and mean the same when repeated (enable, streaming, reference, limits).
+        """Setup commands that move nothing and mean the same when repeated (enable, streaming, reference).
 
         The API refuses them (409) until the axes are idle and settled, and a busy CAN bus sometimes leaves a servo
         unanswered for one request (HTTP 400 CanTimeout); both are waited out instead of failing the run.
@@ -191,12 +173,6 @@ class HttpGimbal:
     def capture_reference(self, node: int) -> None:
         self._post_idempotent("/api/motion/position/reference", {"node_id": node})
 
-    def set_limits(self, node: int, velocity_dps: float, acceleration_dps2: float, jerk_dps3: float) -> None:
-        self._post_idempotent("/api/motion/limits", {
-            "node_id": node, "max_velocity_dps": velocity_dps,
-            "max_acceleration_dps2": acceleration_dps2, "max_jerk_dps3": jerk_dps3,
-        })
-
     def confirm_enabled(self) -> None:
         """Probe the CAN enable ack without moving: a path to the pose the axes already hold plans nothing
         ("already_at_target") but is refused, like any start, unless every axis's enable is confirmed.
@@ -209,7 +185,7 @@ class HttpGimbal:
                 raise SetupLost("an unanswered CAN request dropped an axis's enable ack during setup") from exc
             raise
 
-    def start_path(self, waypoints: list[tuple[float, float]], t_ref_s: float, rate_hz: int) -> PathPlan:
+    def start_path(self, waypoints: list[tuple[float, float]], t_ref_s: float, rate_hz: int) -> dict[str, Any]:
         body = {
             "action": "start", "t_ref_seconds": t_ref_s, "update_rate_hz": rate_hz,
             "waypoints": [{"pan_degrees": pan, "tilt_degrees": tilt} for pan, tilt in waypoints],
@@ -218,7 +194,7 @@ class HttpGimbal:
         ack_deadline = time.monotonic() + ACK_RETRY_SECONDS
         while True:  # a new path needs both axes idle *and settled*; wait for the previous one to finish settling
             try:
-                return parse_plan(self._post("/api/motion/position/path", body))
+                return self._post("/api/motion/position/path", body)
             except ApiError as exc:
                 settling = exc.status == 409 and "active_t_ref_target_not_supported" in str(exc.body)
                 # the runtime refuses a start while its enable cache has a hole (one unanswered CAN read); its telemetry sweep refills it
@@ -227,14 +203,18 @@ class HttpGimbal:
                     raise
                 time.sleep(0.2 if settling else 0.5)
 
-    def retarget(self, pan: float, tilt: float) -> None:
-        self._post("/api/motion/position/path", {
-            "action": "retarget_latest", "waypoints": [{"pan_degrees": pan, "tilt_degrees": tilt}],
-        })
-
     def cancel_path(self) -> None:
         self._post("/api/motion/position/path", {"action": "cancel"})
 
     def release(self, node: int) -> None:
         self._post("/api/motion/position/release", {"node_id": node})
 
+    # -- IMU (read over ssh: the Pi serves its IMU stream on loopback only) ----------------------------------------
+    def start_imu(self) -> None:
+        self._imu.start()
+
+    def stop_imu(self) -> None:
+        self._imu.stop()
+
+    def imu_rows(self, after: int) -> tuple[list[dict[str, Any]], int]:
+        return self._imu.rows(after)

@@ -1,5 +1,5 @@
-"""Offline smoothness benchmark: reference trajectories, metrics and A/B statistics for the Pan/Tilt gimbal.
+"""Gimbal motion benchmark: random points joined into one continuous path, flown with a single parameter (T_ref).
 
-Nothing here talks to the gimbal. The hardware runner feeds recorded encoder samples into these functions,
-so every metric can be developed and regression-tested without moving a motor.
+The run records the encoders, the commanded trajectory, the IMU and the motor power as time series and writes them to
+one JSON file. Nothing here scales motion except T_ref: there are no speed, acceleration or jerk settings.
 """

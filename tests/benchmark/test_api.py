@@ -8,35 +8,19 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
-from benchmark.api import ApiError, HttpGimbal, parse_plan
+from benchmark.api import ApiError, HttpGimbal
 from benchmark.port import BenchmarkError, SetupLost
 
 OWNER = "ab" * 16
-PLAN = {
-    "duration_seconds": 2.5, "minimum_duration_seconds_from_configured_limits": 2.0,
-    "planned_peaks_by_axis": {
-        "1": {"velocity_degrees_per_second": 10.0, "acceleration_degrees_per_second_squared": 20.0, "jerk_degrees_per_second_cubed": 30.0},
-        "2": {"velocity_degrees_per_second": 1.0, "acceleration_degrees_per_second_squared": 2.0, "jerk_degrees_per_second_cubed": 3.0},
-    },
-}
-
-
-PREVIEW = {  # the preview's own shape: peaks live under axes[n].peaks, the minimum duration has a shorter name
-    "status": "ok", "duration_seconds": 2.5, "minimum_duration_seconds": 2.0,
-    "axes": {
-        "1": {"peaks": PLAN["planned_peaks_by_axis"]["1"], "limits": {}},
-        "2": {"peaks": PLAN["planned_peaks_by_axis"]["2"], "limits": {}},
-    },
-}
+PLAN = {"duration_seconds": 2.5}
+MOTION = {"axes": {"1": {"state": "ready", "reference_captured": True}, "2": {"state": "ready", "reference_captured": True}}}
 
 
 class Fake:
     def __init__(self) -> None:
         self.requests: list[tuple[str, str, dict | None, str | None]] = []
         self.refuse_start = 0  # answer this many path starts with the "axes not settled" 409
-        self.preview_blocked = 0  # answer this many previews with "blocked: not idle and settled"
-        self.preview_missing_reference = False
-        self.refuse_limits = 0  # answer this many limit changes with the "idle and settled" 409
+        self.no_motion_snapshot = False
         self.unconfirmed_starts = 0  # answer this many path starts with "CAN enable must be confirmed"
         self.bad_reference = False
         self.can_timeouts = 0  # answer this many reference captures with the 400 "no CAN response" the API gives a silent servo
@@ -71,17 +55,10 @@ def server():
                 fake.stall_reads -= 1
                 time.sleep(0.6)
             if self.path == "/api/status":
-                self._send(200, {"gimbal": {"control_owner_instance_id": OWNER, "control_owner_time_unix_ms": int(time.time() * 1000)}})
+                gimbal = {"control_owner_instance_id": OWNER, "control_owner_time_unix_ms": int(time.time() * 1000)}
+                self._send(200, {"gimbal": gimbal if fake.no_motion_snapshot else gimbal | {"motion_control": MOTION}})
             elif self.path.startswith("/api/motion/position/path/status"):
                 self._send(200, {"path": {"state": "running"}})
-            elif self.path.startswith("/api/motion/position/preview"):
-                if fake.preview_blocked > 0:
-                    fake.preview_blocked -= 1
-                    self._send(200, {"status": "blocked", "reason": "T_ref scaling requires both axes idle and settled"})
-                elif fake.preview_missing_reference:
-                    self._send(200, {"status": "blocked", "reason": "capture a position reference for axis 1 first"})
-                else:
-                    self._send(200, PREVIEW)
             elif "/trace" in self.path or "/encoder-trace" in self.path:
                 self._send(200, {"samples": [{"sequence": 7, "monotonic": 1.0}], "latest_sequence": 99})
             elif self.path == "/api/power-monitor/status":
@@ -100,9 +77,6 @@ def server():
             elif self.path == "/api/motion/position/reference" and fake.can_timeouts > 0:
                 fake.can_timeouts -= 1
                 self._send(400, {"status": "error", "error": "CanTimeout", "message": "no CAN response 0x3a from ID 0x002"})
-            elif self.path == "/api/motion/limits" and fake.refuse_limits > 0:
-                fake.refuse_limits -= 1
-                self._send(409, {"reason": "limits can only change while the axis is idle and settled"})
             elif self.path == "/api/motion/position/path" and body["action"] == "start" and fake.unconfirmed_starts > 0:
                 fake.unconfirmed_starts -= 1
                 self._send(409, {"status": "blocked", "reason": "CAN enable must be confirmed for both axes"})
@@ -121,29 +95,22 @@ def server():
     httpd.server_close()
 
 
-def test_parse_plan_reads_peaks_from_either_nesting() -> None:
-    nested, flat = parse_plan({"path": PLAN}), parse_plan(PLAN)
-    assert nested.duration_s == flat.duration_s == 2.5 and nested.peaks[1] == (10.0, 20.0, 30.0) and nested.minimum_duration_s == 2.0
-    with pytest.raises(BenchmarkError, match="no duration/peaks"):
-        parse_plan({"path": {"duration_seconds": 1.0}})
-
-
 def test_every_mutation_carries_a_well_formed_idempotency_key(server) -> None:
     fake, url = server
     gimbal = HttpGimbal(url, None)
-    gimbal.set_limits(1, 60.0, 300.0, 3000.0)
+    gimbal.release(1)
     gimbal.cancel_path()
     keys = [key for method, _, _, key in fake.requests if method == "POST"]
     assert len(keys) == 2 and all(re.fullmatch(rf"{OWNER}\.[0-9a-z]+\.[0-9a-f]{{32}}", key) for key in keys) and keys[0] != keys[1]
-    assert fake.requests[1][2] == {"node_id": 1, "max_velocity_dps": 60.0, "max_acceleration_dps2": 300.0, "max_jerk_dps3": 3000.0}
+    assert fake.requests[1][2] == {"node_id": 1}
 
 
 def test_start_path_waits_out_the_not_settled_conflict_and_sends_the_documented_body(server) -> None:
     fake, url = server
     fake.refuse_start = 2
-    plan = HttpGimbal(url, None).start_path([(10.0, -5.0)], 4.0, 200)
+    response = HttpGimbal(url, None).start_path([(10.0, -5.0)], 4.0, 200)
     starts = [r for r in fake.requests if r[1] == "/api/motion/position/path"]
-    assert len(starts) == 3 and plan.duration_s == 2.5
+    assert len(starts) == 3 and response["path"]["duration_seconds"] == 2.5
     assert starts[-1][2] == {"action": "start", "t_ref_seconds": 4.0, "update_rate_hz": 200, "waypoints": [{"pan_degrees": 10.0, "tilt_degrees": -5.0}]}
 
 
@@ -151,8 +118,8 @@ def test_start_path_waits_for_a_missed_enable_ack_to_be_refilled(server, monkeyp
     fake, url = server
     monkeypatch.setattr("benchmark.api.time.sleep", lambda _s: None)
     fake.unconfirmed_starts = 3
-    plan = HttpGimbal(url, None).start_path([(10.0, -5.0)], 4.0, 200)
-    assert len([r for r in fake.requests if r[1] == "/api/motion/position/path"]) == 4 and plan.duration_s == 2.5
+    response = HttpGimbal(url, None).start_path([(10.0, -5.0)], 4.0, 200)
+    assert len([r for r in fake.requests if r[1] == "/api/motion/position/path"]) == 4 and response["path"]["duration_seconds"] == 2.5
     fake.unconfirmed_starts = 10**6  # an ack that never comes is the caller's problem once the grace period is over
     monkeypatch.setattr("benchmark.api.ACK_RETRY_SECONDS", -1.0)
     with pytest.raises(ApiError, match="CAN enable must be confirmed"):
@@ -185,22 +152,17 @@ def test_power_reading_and_unreachable_server(server) -> None:
         HttpGimbal("http://127.0.0.1:1", None, timeout=0.5).status()
 
 
-def test_limit_changes_wait_for_the_axis_to_settle(server) -> None:
+def test_motion_snapshot_is_the_runtimes_own_and_its_absence_is_an_error(server) -> None:
     fake, url = server
-    fake.refuse_limits = 2
-    HttpGimbal(url, None).set_limits(1, 60.0, 300.0, 3000.0)
-    assert len([r for r in fake.requests if r[1] == "/api/motion/limits"]) == 3
+    assert HttpGimbal(url, None).motion_snapshot() == MOTION
+    fake.no_motion_snapshot = True
+    with pytest.raises(BenchmarkError, match="no motion_control"):
+        HttpGimbal(url, None).motion_snapshot()
 
 
-def test_preview_shape_is_parsed_and_a_busy_planner_is_waited_for(server) -> None:
-    fake, url = server
-    fake.preview_blocked = 2
-    plan = HttpGimbal(url, None).preview(10.0, 5.0, 4.0, 200)
-    assert plan.duration_s == 2.5 and plan.minimum_duration_s == 2.0 and plan.peaks[1] == (10.0, 20.0, 30.0)
-    assert len([r for r in fake.requests if "/preview" in r[1]]) == 3
-    fake.preview_missing_reference = True
-    with pytest.raises(BenchmarkError, match="capture a position reference"):
-        HttpGimbal(url, None).preview(10.0, 5.0, 4.0, 200)
+def test_the_client_has_no_motion_limit_controls(server) -> None:
+    _, url = server
+    assert not [name for name in dir(HttpGimbal(url, None)) if "limit" in name.lower()]
 
 
 def test_a_stalled_read_is_repeated_but_a_stalled_command_never_is(server) -> None:
