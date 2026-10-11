@@ -8,6 +8,7 @@ import pytest
 
 from gimbalctl.hardware.fan import (
     DEFAULT_TARGET_TEMPERATURE_C,
+    STARTUP_KICK_DUTY_PERCENT,
     FanController,
     FanSettings,
     auto_duty_percent,
@@ -139,14 +140,34 @@ def test_controller_labels_pwm_readback_without_claiming_fan_rpm() -> None:
     assert controller.status()["feedback"] == "PWM duty read-back; fan RPM is not measured"
 
 
-def test_controller_start_requests_full_output_before_sampling() -> None:
-    output = FakePWMOutput()
-    controller = FanController(output, temperature_reader=lambda: 38.0)
-
+def test_controller_start_applies_the_first_sample_without_a_full_speed_burst() -> None:
+    cool = FakePWMOutput()
+    controller = FanController(cool, temperature_reader=lambda: 38.0)
     controller.start()
     try:
-        assert output.writes[0] == 255
+        assert cool.writes[0] == 0  # a cool Pi starts silent instead of at 100 %
         assert controller.status()["mode"] == "auto"
+    finally:
+        controller.close()
+
+    warm = FakePWMOutput()
+    controller = FanController(warm, temperature_reader=lambda: 42.5)
+    controller.start()
+    try:
+        # the break-away lift is a modest floor, never full speed
+        assert warm.writes[0] == round(STARTUP_KICK_DUTY_PERCENT * 255 / 100)
+    finally:
+        controller.close()
+
+    unreadable = FakePWMOutput()
+
+    def no_temperature() -> float:
+        raise OSError("no sensor")
+
+    controller = FanController(unreadable, temperature_reader=no_temperature)
+    controller.start()
+    try:
+        assert unreadable.writes[0] == 255  # no sample: the failsafe is full speed
     finally:
         controller.close()
 

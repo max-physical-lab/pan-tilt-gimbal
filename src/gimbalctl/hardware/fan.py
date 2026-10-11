@@ -38,6 +38,11 @@ DEFAULT_HYSTERESIS_C = 2.0
 SAMPLE_INTERVAL_SECONDS = 1.0
 TEMPERATURE_MAX_AGE_SECONDS = 3.0
 STARTUP_KICK_SECONDS = 1.0
+# A stopped fan can need more than its running duty to break away, so a start from rest is lifted to
+# at least this level for the kick window. It is a modest lift, not full speed: a 100% kick is the
+# audible burst on every boot, restart and stop->run.
+STARTUP_KICK_DUTY_PERCENT = 60
+NIDEC_STARTUP_KICK_DUTY_PERCENT = 30
 THERMAL_ROOT = Path("/sys/class/thermal")
 CPU_THERMAL_TYPES = {"cpu-thermal", "cpu_thermal"}
 NIDEC_TACH_ENABLED = True
@@ -189,6 +194,7 @@ class FanController:
         sample_interval: float = SAMPLE_INTERVAL_SECONDS,
         temperature_max_age: float = TEMPERATURE_MAX_AGE_SECONDS,
         startup_kick_seconds: float = STARTUP_KICK_SECONDS,
+        startup_kick_duty_percent: int = STARTUP_KICK_DUTY_PERCENT,
         cooling_target: str = "raspberry_pi_board",
         temperature_source: str = "pi_cpu_thermal_sensor",
         control_pin: int = FAN_GPIO,
@@ -212,6 +218,7 @@ class FanController:
         self._sample_interval = sample_interval
         self._temperature_max_age = temperature_max_age
         self._startup_kick_seconds = startup_kick_seconds
+        self._startup_kick_duty_percent = startup_kick_duty_percent
         self._cooling_target = cooling_target
         self._temperature_source = temperature_source
         self._control_pin = control_pin
@@ -240,13 +247,12 @@ class FanController:
         self._worker: threading.Thread | None = None
 
     def start(self) -> None:
-        """Start at full cooling, then apply Auto as soon as a fresh sample arrives."""
+        """Apply the first sample at once; with no fresh sample the failsafe duty applies."""
 
         with self._lock:
             if self._worker and self._worker.is_alive():
                 return
             self._kick_until = self._clock() + self._startup_kick_seconds
-            self._apply_duty_locked(255)
             self._sample_and_apply_locked()
             self._stop.clear()
             self._worker = threading.Thread(
@@ -440,7 +446,7 @@ class FanController:
         if requested > 0 and self._desired_duty == 0:
             self._kick_until = now + self._startup_kick_seconds
         if requested > 0 and now < self._kick_until:
-            requested = 100
+            requested = max(requested, self._startup_kick_duty_percent)
         self._requested_duty_percent = requested
         self._apply_duty_locked(round(requested * 255 / 100))
         self._last_updated_at = now
@@ -525,7 +531,8 @@ class NidecFanController(FanController):
         tachometer: TachometerMonitor | None = None,
         tachometer_b: TachometerMonitor | None = None,
         sample_interval: float = SAMPLE_INTERVAL_SECONDS,
-        startup_kick_seconds: float = 2.0,
+        startup_kick_seconds: float = 1.0,
+        startup_kick_duty_percent: int = NIDEC_STARTUP_KICK_DUTY_PERCENT,
     ) -> None:
         self._w1_source = W1TemperatureSource(w1_root, poll=True)
         self._tachometer = (
@@ -566,6 +573,7 @@ class NidecFanController(FanController):
             state_path=state_path,
             sample_interval=sample_interval,
             startup_kick_seconds=startup_kick_seconds,
+            startup_kick_duty_percent=startup_kick_duty_percent,
             cooling_target="gimbal_motor",
             temperature_source=self._w1_source.source,
             control_pin=NIDEC_PWM_GPIO,

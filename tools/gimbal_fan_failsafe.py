@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Leave the Pi cooling fan at full output if its API service stops."""
+"""Leave the Pi cooling fan at full output if its API service stops (but not on a reboot or power-off)."""
 
 from __future__ import annotations
 
 import argparse
+import subprocess
 import sys
 from pathlib import Path
 
@@ -12,6 +13,22 @@ sys.path.insert(0, str(ROOT / "src"))
 
 from gimbalctl.hardware.fan_outputs import NidecFanOutput, default_fan_output  # noqa: E402
 from gimbalctl.hardware.gpio import GpioError  # noqa: E402
+
+
+def system_is_shutting_down() -> bool:
+    """True while systemd is halting, powering off or rebooting.
+
+    The service stopping for a shutdown is not a fault: the pins reset on reboot, and forcing 100 %
+    for the last seconds is an audible burst that protects nothing. Any doubt means a normal stop.
+    """
+
+    try:
+        state = subprocess.run(
+            ["systemctl", "is-system-running"], capture_output=True, text=True, timeout=3, check=False
+        ).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return state == "stopping"
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -23,6 +40,9 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--nidec", action="store_true", help="apply full output to the Nidec fan pair")
     args = parser.parse_args([] if argv is None else argv)
+    if system_is_shutting_down():
+        print("[gimbal-fan-failsafe] system is shutting down; leaving the fans as they are", flush=True)
+        return 0
     outputs = []
     if args.all or not args.nidec:
         outputs.append(("Pi board", default_fan_output))

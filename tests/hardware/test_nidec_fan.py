@@ -215,7 +215,7 @@ def test_power_gate_command_preserves_pwm_and_takes_output_out_of_auto(tmp_path:
         status = controller.set_mode("auto")
         assert status["requested_duty_percent"] == 100  # no probe: the failsafe runs the fans at full speed
         assert status["power_gate"]["enabled"] is True  # type: ignore[index]
-        assert pwm.duty_ns == PWM_PERIOD_NS  # the 2 s startup kick still spins the fans at full first
+        assert pwm.duty_ns == PWM_PERIOD_NS  # no probe: the failsafe is full speed
 
         events.clear()
         status = controller.set_power_enabled(False)
