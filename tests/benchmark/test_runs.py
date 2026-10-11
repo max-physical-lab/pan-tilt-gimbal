@@ -19,6 +19,7 @@ from benchmark.tracking import run_tracking, tracking_suite
 
 GENTLE = PROFILES["gentle"]
 SHORT = tj.fit_to_limits(tj.lissajous(25.0, 8.0, 0.2, 0.3, 8.0), GENTLE.limits, margin=0.85)
+SLOW = tj.lissajous(5.0, 2.0, 0.1, 0.15, 8.0)  # moves less than MAX_RESTART_DEG between carrots, so a restart is not a lunge
 
 
 def _discrete(tmp_path, **sim):
@@ -73,8 +74,9 @@ def test_power_guard_aborts_stops_the_gimbal_and_still_seals_the_evidence(tmp_pa
 
 
 def test_tracking_run_measures_lag_and_reacts_to_ripple(tmp_path) -> None:
-    clean = analyse(load(run_tracking(SimGimbal(), tmp_path, references=[SHORT], envelope=GENTLE)))
-    rough = analyse(load(run_tracking(SimGimbal(ripple_deg=0.01), tmp_path, references=[SHORT], envelope=GENTLE)))
+    fast = {"carrot_hz": 20.0, "lead_s": 0.1}  # short lead: the follower trails the reference, which is what the lag metric is for
+    clean = analyse(load(run_tracking(SimGimbal(), tmp_path, references=[SHORT], envelope=GENTLE, **fast)))
+    rough = analyse(load(run_tracking(SimGimbal(ripple_deg=0.01), tmp_path, references=[SHORT], envelope=GENTLE, **fast)))
     assert clean.summary["tracks"] == 1 and 0.0 < clean.summary["lag_ms_median"] < 300.0
     assert clean.summary["raw_rms_mdeg_median"] > clean.summary["rms_mdeg_median"]  # un-aligned error includes the latency
     assert rough.summary["hp8_rms_mdeg_median"] > 3.0 * clean.summary["hp8_rms_mdeg_median"]
@@ -82,7 +84,7 @@ def test_tracking_run_measures_lag_and_reacts_to_ripple(tmp_path) -> None:
 
 
 def test_slow_carrots_that_let_the_path_end_are_restarted_and_counted(tmp_path) -> None:
-    run = load(run_tracking(SimGimbal(), tmp_path, references=[SHORT], envelope=GENTLE, carrot_hz=1.5))
+    run = load(run_tracking(SimGimbal(), tmp_path, references=[SLOW], envelope=GENTLE, carrot_hz=1.5))
     assert run.meta["outcome"] == "completed" and len(run.marks("path_restart")) > 0
 
 
@@ -146,3 +148,34 @@ def test_setup_is_repeated_when_a_can_request_drops_an_enable_ack(tmp_path) -> N
     stubborn.lost = 5
     with pytest.raises(BenchmarkError, match="dropped an axis's enable ack|lost its enable ack"):
         run_discrete(stubborn, tmp_path / "again", suite=suite, envelope=GENTLE)
+
+
+def test_refused_carrots_are_counted_and_do_not_end_the_run(tmp_path) -> None:
+    class Strict(SimGimbal):  # the planner cannot always replan from a state that sits on a limit
+        calls = 0
+
+        def retarget(self, pan, tilt):
+            self.calls += 1
+            if self.calls % 4 == 0:
+                raise BenchmarkError("/api/motion/position/path failed: HTTP 400: could not find a shared-time retarget within configured limits")
+            super().retarget(pan, tilt)
+
+    run = load(run_tracking(Strict(), tmp_path, references=[SLOW], envelope=GENTLE))
+    report = analyse(run)
+    assert run.meta["outcome"] == "completed" and len(run.marks("carrot_refused")) > 3
+    assert report.summary["carrots_refused"] == len(run.marks("carrot_refused")) and any("refused or restarted" in w for w in report.warnings)
+
+
+def test_default_carrots_follow_a_slow_reference_without_restarts_even_with_planning_latency(tmp_path) -> None:
+    run = load(run_tracking(SimGimbal(retarget_latency_s=0.15), tmp_path, references=[SHORT], envelope=GENTLE))
+    assert run.meta["outcome"] == "completed" and not run.marks("path_restart") and not run.marks("carrot_refused")
+
+
+def test_a_reference_that_ran_away_during_a_restart_aborts_instead_of_lunging(tmp_path) -> None:
+    class Ending(SimGimbal):  # every retarget finds the path already over
+        def retarget(self, pan, tilt):
+            raise BenchmarkError("sim: latest-wins requires a running coordinated path")
+
+    fast = tj.fit_to_limits(tj.lissajous(40.0, 8.0, 0.4, 0.3, 8.0), GENTLE.limits, margin=0.85)
+    with pytest.raises(Aborted, match="lunge"):
+        run_tracking(Ending(), tmp_path, references=[fast], envelope=GENTLE)

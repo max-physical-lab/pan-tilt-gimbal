@@ -205,7 +205,15 @@ def analyse_tracking(run: Run) -> Report:
         "rms_mdeg_median": pick("rms_mdeg"),
         "raw_rms_mdeg_median": pick("raw_rms_mdeg"),
         "max_mdeg_median": pick("max_mdeg"),
+        "carrots": float(len(run.marks("carrot"))),
+        "carrots_refused": float(len(run.marks("carrot_refused"))),  # the planner found no trajectory from its own state
+        "path_restarts": float(len(run.marks("path_restart"))),  # the previous path had ended: a ~3 s settle and a new start
     }
+    if run.marks("path_restart") or run.marks("carrot_refused"):
+        report.warnings.append(
+            f"the follower was refused or restarted: {len(run.marks('carrot_refused'))} carrots had no solution, "
+            f"{len(run.marks('path_restart'))} paths ended between carrots; tracking error includes those gaps"
+        )
     return report
 
 

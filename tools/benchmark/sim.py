@@ -77,6 +77,7 @@ class SimGimbal:
     ripple_deg: float = 0.0
     ripple_hz: float = 30.0
     powered: bool = True
+    retarget_latency_s: float = 0.0  # the real runtime spends ~150 ms planning each latest-wins retarget
     now: float = 1000.0
     log: list[str] = field(default_factory=list)
 
@@ -194,22 +195,29 @@ class SimGimbal:
         self._path_started = True
         return self._plan_of(self._segments)
 
-    def _replan_to_rest(self, goal_for) -> None:
-        """Shortest quintic from the current kinematic state to rest within the planner limits; ``goal_for(T)`` gives the rest pose."""
+    def _replan_to_rest(self, goal_for, *, strict: bool = True) -> None:
+        """Shortest quintic from the current kinematic state to rest within the planner limits; ``goal_for(T)`` gives the rest pose.
+
+        Like the real planner, a state it cannot leave within the limits has no solution (``strict``); a stop command
+        is not a plan and always succeeds.
+        """
         duration = MIN_REPLAN_S
-        for _ in range(200):
+        for _ in range(200 if strict else 1):
             segment = _quintic(self._pose, self._vel, self._acc, goal_for(duration), self.now, duration)
             peaks = segment.peaks()
             # A replan cannot undo the state it starts from, so the ceilings are never below the present velocity/acceleration.
-            if all(
+            if not strict or all(
                 np.all(peaks[node - 1] <= np.maximum(self._limits.get(node, (1e9,) * 3), (abs(self._vel[node - 1]), abs(self._acc[node - 1]), 0.0)))
                 for node in AXES
             ):
-                break
+                self._segments = [segment]
+                return
             duration *= 1.05
-        self._segments = [segment]
+        raise BenchmarkError("sim: could not find a shared-time retarget within configured limits")
 
     def retarget(self, pan, tilt) -> None:
+        if self.retarget_latency_s:
+            self.sleep(self.retarget_latency_s)
         if not self._segments:
             raise BenchmarkError("sim: latest-wins requires a running coordinated path")
         goal = np.array([pan, tilt], dtype=float)
@@ -218,7 +226,7 @@ class SimGimbal:
     def cancel_path(self) -> None:
         if self._segments:
             pose, vel = self._pose.copy(), self._vel.copy()
-            self._replan_to_rest(lambda duration: pose + vel * duration / 2.0)  # a constant-deceleration stop distance
+            self._replan_to_rest(lambda duration: pose + vel * duration / 2.0, strict=False)  # a constant-deceleration stop distance
 
     # -- configuration -----------------------------------------------------------------------------------------
     def enable_axis(self, node: int) -> None:

@@ -19,17 +19,22 @@ from benchmark.runner import DEFAULT_ENCODER_PERIOD_MS, Aborted, session, settle
 from benchmark.safety import Envelope, full_rotation
 from benchmark.trajectories import Reference, chirp, constant_rate_rotation, fit_to_limits, lissajous, smooth_random
 
+NO_SOLUTION_REASON = "shared-time retarget"  # the planner found no trajectory from the current state within its limits
 NO_PATH_REASON = "running coordinated path"  # the API's refusal of a retarget when the previous carrot's path has already ended
-DEFAULT_CARROT_HZ = 20.0
-DEFAULT_LEAD_S = 0.1
+DEFAULT_CARROT_HZ = 4.0  # a retarget costs the runtime ~150 ms of planning, so 4 Hz is about what it can absorb
+DEFAULT_LEAD_S = 0.5  # far enough ahead that the path to a carrot outlives the next retarget
 HOME = (0.0, 0.0)
+TRACK_MARGIN = 0.5  # references use at most this fraction of the limits: the planner needs headroom to replan from a moving state
+PAN_AMPLITUDE_DEG = 60.0
+TILT_AMPLITUDE_DEG = 30.0
+MAX_RESTART_DEG = 6.0  # a path that ended between carrots is restarted only if the reference has not run away from where it stopped (a ramp moves ~5 deg per carrot)
 
 
 def tracking_suite(name: str, envelope: Envelope, seed: int = 1) -> list[Reference]:
     """Named reference sets, each slowed just enough to stay inside ``envelope`` (never faster than the drive allows)."""
-    pan = 0.8 * min(abs(envelope.pan_range_deg[0]), abs(envelope.pan_range_deg[1]))
-    tilt = 0.8 * min(abs(envelope.tilt_range_deg[0]), abs(envelope.tilt_range_deg[1]))
-    margin = envelope.margin * 0.95  # the carrot leads the reference, so leave a little headroom
+    pan = min(PAN_AMPLITUDE_DEG, 0.8 * min(abs(envelope.pan_range_deg[0]), abs(envelope.pan_range_deg[1])))
+    tilt = min(TILT_AMPLITUDE_DEG, 0.8 * min(abs(envelope.tilt_range_deg[0]), abs(envelope.tilt_range_deg[1])))
+    margin = envelope.margin * TRACK_MARGIN
     raw: list[Reference]
     if name == "standard":
         raw = [
@@ -81,15 +86,29 @@ def _initial_target(reference: Reference) -> tuple[float, float]:
     return pan, tilt
 
 
-def _send(port: GimbalPort, recorder, envelope: Envelope, pose: tuple[float, float], *, index: int, tau: float, rate_hz: int) -> None:
-    """Retarget the active path to ``pose``; if the previous carrot was reached and the path ended, start a new one."""
+def _send(
+    port: GimbalPort, recorder, envelope: Envelope, pose: tuple[float, float], last: tuple[float, float], *, index: int, tau: float, rate_hz: int,
+) -> tuple[float, float]:
+    """Retarget the active path to ``pose``; returns the pose the gimbal is now heading for (``last`` if the carrot was refused).
+
+    If the previous carrot was reached and its path ended, a new path is started - but only when the reference has not run
+    away from where the gimbal stopped: a restart is a full stop and start, and lunging tens of degrees to catch up is the
+    kind of motion this benchmark must never provoke, so a larger gap ends the run instead.
+    """
     try:
         port.retarget(*pose)
     except BenchmarkError as exc:
+        if NO_SOLUTION_REASON in str(exc):
+            recorder.mark("carrot_refused", index=index, tau=tau)  # counted; the previous target stays in force and the next carrot tries again
+            return last
         if NO_PATH_REASON not in str(exc):
             raise
-        recorder.mark("path_restart", index=index, tau=tau)  # counted: it is a defect of the follower, not of the plant
+        gap = math.hypot(pose[0] - last[0], pose[1] - last[1])
+        recorder.mark("path_restart", index=index, tau=tau, gap_deg=gap)  # counted: it is a defect of the follower, not of the plant
+        if gap > MAX_RESTART_DEG:
+            raise Aborted(f"the path ended between carrots and the reference moved {gap:.1f} deg meanwhile; refusing to lunge after it") from exc
         port.start_path([pose], plan_hop(port, envelope, pose, rate_hz), rate_hz)
+    return pose
 
 
 def follow(
@@ -101,6 +120,7 @@ def follow(
     t_ref = plan_hop(port, envelope, target, rate_hz)
     recorder.mark("track_arm", index=index, spec=reference.meta.get("spec"), carrot_hz=carrot_hz, lead_s=lead_s, duration_s=reference.duration)
     port.start_path([target], t_ref, rate_hz)
+    last = target
     t0 = port.clock()
     recorder.mark("track_start", index=index, t0=t0)
     period = 1.0 / carrot_hz
@@ -117,11 +137,11 @@ def follow(
             break
         pose = reference(min(tau + lead_s, reference.duration)).pos[0]
         envelope.check_pose(float(pose[0]), float(pose[1]))
-        _send(port, recorder, envelope, (float(pose[0]), float(pose[1])), index=index, tau=tau, rate_hz=rate_hz)
+        last = _send(port, recorder, envelope, (float(pose[0]), float(pose[1])), last, index=index, tau=tau, rate_hz=rate_hz)
         recorder.mark("carrot", index=index, tau=tau, pan=float(pose[0]), tilt=float(pose[1]))
         count = max(count + 1, math.ceil((port.clock() - t0) / period))  # never queue a burst of late carrots
     final = reference(reference.duration).pos[0]
-    _send(port, recorder, envelope, (float(final[0]), float(final[1])), index=index, tau=port.clock() - t0, rate_hz=rate_hz)
+    _send(port, recorder, envelope, (float(final[0]), float(final[1])), last, index=index, tau=port.clock() - t0, rate_hz=rate_hz)
     recorder.mark("track_end", index=index, tau=port.clock() - t0)
     settle(port, recorder, guard)
 

@@ -33,8 +33,11 @@ def configure(port: GimbalPort, envelope: Envelope, encoder_period_ms: int) -> N
     for node in AXES:
         port.capture_reference(node)
     limits = envelope.limits
-    for node in AXES:
-        port.set_limits(node, limits.velocity_dps[node - 1], limits.acceleration_dps2[node - 1], limits.jerk_dps3[node - 1])
+    for node in AXES:  # margin-scaled: the planner replans at its limits, and a retarget from a state sitting on a limit has no solution
+        port.set_limits(
+            node, limits.velocity_dps[node - 1] * envelope.margin, limits.acceleration_dps2[node - 1] * envelope.margin,
+            limits.jerk_dps3[node - 1] * envelope.margin,
+        )
     port.confirm_enabled()  # the runtime refuses every path start without the enable ack, and refuses to enable while a reference is held
 
 

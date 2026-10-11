@@ -18,6 +18,7 @@ from benchmark.sphere import PAN_WINDOW_DEG, TILT_WINDOW_DEG
 from benchmark.trajectories import Limits, Reference, peaks
 
 SETTLE_TIMEOUT_S = 20.0
+RANGE_TOLERANCE_DEG = 1e-6  # float noise: a reference ending exactly on the range edge (one full turn) must not be refused for the last ulp
 
 
 @dataclass(frozen=True)
@@ -32,7 +33,8 @@ class Envelope:
     margin: float = 0.9  # a request may use at most this fraction of the limits
 
     def contains(self, pan: float, tilt: float) -> bool:
-        return self.pan_range_deg[0] <= pan <= self.pan_range_deg[1] and self.tilt_range_deg[0] <= tilt <= self.tilt_range_deg[1]
+        tol = RANGE_TOLERANCE_DEG
+        return self.pan_range_deg[0] - tol <= pan <= self.pan_range_deg[1] + tol and self.tilt_range_deg[0] - tol <= tilt <= self.tilt_range_deg[1] + tol
 
     def check_pose(self, pan: float, tilt: float) -> None:
         if not self.contains(pan, tilt):
@@ -49,7 +51,7 @@ class Envelope:
     def check_reference(self, reference: Reference) -> None:
         state = reference.sample(200.0)
         for axis, (lo, hi) in enumerate((self.pan_range_deg, self.tilt_range_deg)):
-            if state.pos[:, axis].min() < lo or state.pos[:, axis].max() > hi:
+            if state.pos[:, axis].min() < lo - RANGE_TOLERANCE_DEG or state.pos[:, axis].max() > hi + RANGE_TOLERANCE_DEG:
                 raise BenchmarkError(f"reference leaves the '{self.name}' {('pan', 'tilt')[axis]} range {lo:g}..{hi:g} deg")
         found = peaks(reference)
         for axis in range(2):
