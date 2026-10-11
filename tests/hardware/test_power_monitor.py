@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import time
 from pathlib import Path
 
@@ -287,3 +288,32 @@ def test_recent_samples_returns_a_bounded_window_of_shunt_counts() -> None:
     for bad in (0, 100000):
         with pytest.raises(ValueError):
             monitor.recent_samples(bad)
+
+
+def test_ina3221_register_access_is_self_addressed_rdwr_transfers(monkeypatch) -> None:
+    """The chip is addressed inside each transfer; a bare write(2) with no I2C_SLAVE would go to address 0."""
+    import ctypes
+
+    from gimbalctl.hardware import power_monitor
+
+    transfers: list[list[tuple[int, int, int, bytes]]] = []
+
+    class FakeLibc:
+        def ioctl(self, fd, request, pointer):
+            transfer = pointer._obj
+            messages = [transfer.messages[index] for index in range(transfer.count)]
+            for message in messages:
+                if message.flags & power_monitor.I2C_M_RD:
+                    message.buffer[0], message.buffer[1] = 0xFA, 0x10
+            transfers.append([(m.addr, m.flags, m.length, bytes(m.buffer[:m.length])) for m in messages])
+            assert request == power_monitor.I2C_RDWR
+            return transfer.count
+
+    monkeypatch.setattr(ctypes, "CDLL", lambda *_a, **_k: FakeLibc())
+    monkeypatch.setattr(os, "open", lambda *_a, **_k: 99)
+    monkeypatch.setattr(os, "close", lambda _fd: None)
+    device = power_monitor.Ina3221(1, 0x40)
+    device.configure(0x700F)
+    assert device.read_register(0x01) == -1520  # 0xFA10 as signed 16-bit
+    assert transfers[0] == [(0x40, 0, 3, bytes((0x00, 0x70, 0x0F)))]
+    assert transfers[1] == [(0x40, 0, 1, b"\x01"), (0x40, power_monitor.I2C_M_RD, 2, b"\xfa\x10")]

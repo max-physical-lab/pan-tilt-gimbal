@@ -191,8 +191,9 @@ class _Transfer(ctypes.Structure):
 class Ina3221:
     """Register access over /dev/i2c-N; registers are big-endian, so no SMBus byte swap is applied.
 
-    A read is one combined I2C_RDWR transfer (pointer write, repeated start, two data bytes), so
-    the pointer and the data cannot be separated by another transaction on the shared bus.
+    Every access is one I2C_RDWR transfer, so the register pointer and its data cannot be
+    separated by another transaction on the shared bus, and no per-descriptor slave address is
+    needed (a plain write(2) without I2C_SLAVE would go to address 0 and be NACKed).
     """
 
     def __init__(self, bus: int, address: int) -> None:
@@ -200,20 +201,23 @@ class Ina3221:
         self._libc = ctypes.CDLL(None, use_errno=True)
         self._fd = os.open(f"/dev/i2c-{bus}", os.O_RDWR | os.O_CLOEXEC)
 
+    def _transfer(self, messages: Any) -> None:
+        request = _Transfer(messages, len(messages))
+        if self._libc.ioctl(self._fd, I2C_RDWR, ctypes.byref(request)) != len(messages):
+            error = ctypes.get_errno()
+            raise OSError(error, os.strerror(error) if error else "short INA3221 transfer")
+
     def configure(self, word: int = CONFIG_AVG16) -> None:
-        os.write(self._fd, bytes((REG_CONFIG, word >> 8, word & 0xFF)))
+        payload = (ctypes.c_uint8 * 3)(REG_CONFIG, word >> 8, word & 0xFF)
+        self._transfer((_Message * 1)(_Message(self._address, 0, 3, payload)))
 
     def read_register(self, register: int) -> int:
         pointer = (ctypes.c_uint8 * 1)(register)
         data = (ctypes.c_uint8 * 2)()
-        messages = (_Message * 2)(
+        self._transfer((_Message * 2)(
             _Message(self._address, 0, 1, pointer),
             _Message(self._address, I2C_M_RD, 2, data),
-        )
-        request = _Transfer(messages, 2)
-        if self._libc.ioctl(self._fd, I2C_RDWR, ctypes.byref(request)) != 2:
-            error = ctypes.get_errno()
-            raise OSError(error, os.strerror(error) if error else "short INA3221 register read")
+        ))
         return int.from_bytes(bytes(data), "big", signed=True)
 
     def close(self) -> None:
