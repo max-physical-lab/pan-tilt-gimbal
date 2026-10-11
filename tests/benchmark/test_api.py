@@ -147,6 +147,18 @@ def test_start_path_waits_out_the_not_settled_conflict_and_sends_the_documented_
     assert starts[-1][2] == {"action": "start", "t_ref_seconds": 4.0, "update_rate_hz": 200, "waypoints": [{"pan_degrees": 10.0, "tilt_degrees": -5.0}]}
 
 
+def test_start_path_waits_for_a_missed_enable_ack_to_be_refilled(server, monkeypatch) -> None:
+    fake, url = server
+    monkeypatch.setattr("benchmark.api.time.sleep", lambda _s: None)
+    fake.unconfirmed_starts = 3
+    plan = HttpGimbal(url, None).start_path([(10.0, -5.0)], 4.0, 200)
+    assert len([r for r in fake.requests if r[1] == "/api/motion/position/path"]) == 4 and plan.duration_s == 2.5
+    fake.unconfirmed_starts = 10**6  # an ack that never comes is the caller's problem once the grace period is over
+    monkeypatch.setattr("benchmark.api.ACK_RETRY_SECONDS", -1.0)
+    with pytest.raises(ApiError, match="CAN enable must be confirmed"):
+        HttpGimbal(url, None).start_path([(10.0, -5.0)], 4.0, 200)
+
+
 def test_http_errors_surface_with_their_status(server) -> None:
     _, url = server
     with pytest.raises(ApiError) as caught:

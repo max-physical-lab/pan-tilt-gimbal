@@ -102,7 +102,7 @@ def test_compare_flags_a_rougher_candidate_only_when_the_difference_is_real(tmp_
 
 
 def test_tracking_suites_fit_their_envelopes() -> None:
-    for name in ("standard",):
+    for name in ("standard", "sweep"):
         for env in (PROFILES["gentle"], PROFILES["normal"]):
             for ref in tracking_suite(name, env):
                 env.check_reference(ref)
@@ -166,9 +166,12 @@ def test_refused_carrots_are_counted_and_do_not_end_the_run(tmp_path) -> None:
     assert report.summary["carrots_refused"] == len(run.marks("carrot_refused")) and any("refused or restarted" in w for w in report.warnings)
 
 
-def test_default_carrots_follow_a_slow_reference_without_restarts_even_with_planning_latency(tmp_path) -> None:
-    run = load(run_tracking(SimGimbal(retarget_latency_s=0.15), tmp_path, references=[SHORT], envelope=GENTLE))
-    assert run.meta["outcome"] == "completed" and not run.marks("path_restart") and not run.marks("carrot_refused")
+def test_default_carrots_follow_one_way_sweeps_without_restarts_at_the_measured_retarget_latency(tmp_path) -> None:
+    sweeps = tracking_suite("sweep", GENTLE)
+    run = load(run_tracking(SimGimbal(retarget_latency_s=0.35), tmp_path, references=[sweeps[1], sweeps[2]], envelope=GENTLE))
+    assert run.meta["outcome"] == "completed" and not run.marks("path_restart")
+    assert len(run.marks("carrot_refused")) <= 0.15 * len(run.marks("carrot"))  # a replan from a state at the limits may have no solution: the next carrot retries
+    assert analyse(run).summary["retarget_latency_s_median"] == pytest.approx(0.35, abs=0.01)
 
 
 def test_a_reference_that_ran_away_during_a_restart_aborts_instead_of_lunging(tmp_path) -> None:

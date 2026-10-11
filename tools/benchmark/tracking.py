@@ -14,26 +14,34 @@ from pathlib import Path
 import numpy as np
 
 from benchmark.discrete import MIN_HOP_DEG, plan_hop
-from benchmark.port import BenchmarkError, GimbalPort
-from benchmark.runner import DEFAULT_ENCODER_PERIOD_MS, Aborted, session, settle
+from benchmark.port import AXES, BenchmarkError, GimbalPort
+from benchmark.runner import DEFAULT_ENCODER_PERIOD_MS, Aborted, session, set_planner_limits, settle
 from benchmark.safety import Envelope, full_rotation
-from benchmark.trajectories import Reference, chirp, constant_rate_rotation, fit_to_limits, lissajous, smooth_random
+from benchmark.trajectories import Reference, chirp, constant_rate_rotation, fit_to_limits, lissajous, peaks, smooth_random
 
 NO_SOLUTION_REASON = "shared-time retarget"  # the planner found no trajectory from the current state within its limits
 NO_PATH_REASON = "running coordinated path"  # the API's refusal of a retarget when the previous carrot's path has already ended
-DEFAULT_CARROT_HZ = 4.0  # a retarget costs the runtime ~150 ms of planning, so 4 Hz is about what it can absorb
-DEFAULT_LEAD_S = 0.5  # far enough ahead that the path to a carrot outlives the next retarget
+DEFAULT_CARROT_HZ = 3.0  # one retarget costs the runtime 0.3-0.4 s (planning plus HTTP), so about 3 per second is all it can absorb
+DEFAULT_LEAD_S = 2.0  # far enough ahead that a path outlives a stalled retarget call (1-1.5 s happens); the planner caps keep the gimbal from sprinting after it
 HOME = (0.0, 0.0)
 TRACK_MARGIN = 0.5  # references use at most this fraction of the limits: the planner needs headroom to replan from a moving state
 PAN_AMPLITUDE_DEG = 60.0
 TILT_AMPLITUDE_DEG = 30.0
+LIMIT_HEADROOM = (1.25, 2.0, 2.0)  # planner velocity/acceleration/jerk ceilings relative to the reference's own peaks: enough to catch up and replan, too little to surge
+MIN_LIMIT_FRACTION = 0.25  # ... but never below this share of the envelope, so an axis the reference barely moves can still replan
+OPENING_S = 4.0  # the opening path crawls for at least this long, so it is still running when the first real carrot replaces it
 MAX_RESTART_DEG = 6.0  # a path that ended between carrots is restarted only if the reference has not run away from where it stopped (a ramp moves ~5 deg per carrot)
+
+
+DEFAULT_SUITE = "sweep"
 
 
 def tracking_suite(name: str, envelope: Envelope, seed: int = 1) -> list[Reference]:
     """Named reference sets, each slowed just enough to stay inside ``envelope`` (never faster than the drive allows)."""
     pan = min(PAN_AMPLITUDE_DEG, 0.8 * min(abs(envelope.pan_range_deg[0]), abs(envelope.pan_range_deg[1])))
     tilt = min(TILT_AMPLITUDE_DEG, 0.8 * min(abs(envelope.tilt_range_deg[0]), abs(envelope.tilt_range_deg[1])))
+    if name == "sweep":
+        pan, tilt = 2.5 * pan, 2.0 * tilt  # a sweep covers its range once, so it can use the whole of it
     margin = envelope.margin * TRACK_MARGIN
     raw: list[Reference]
     if name == "standard":
@@ -43,6 +51,9 @@ def tracking_suite(name: str, envelope: Envelope, seed: int = 1) -> list[Referen
             chirp(1, min(tilt, 8.0), 0.2, 2.0, 30.0),
             _random_within(seed, pan, tilt),
         ]
+    elif name == "sweep":  # one-way, so the follower never has to stop and reverse: the case the retarget API can serve smoothly
+        raw = [constant_rate_rotation(0, 30.0, pan / 360.0), constant_rate_rotation(0, 30.0, -pan / 360.0),
+               constant_rate_rotation(1, 12.0, tilt / 360.0), constant_rate_rotation(1, 12.0, -tilt / 360.0)]
     elif name == "rotation":
         raw = [constant_rate_rotation(0, 90.0, 1.0), constant_rate_rotation(1, 45.0, 1.0)]
     else:
@@ -77,13 +88,14 @@ def _go_home(port: GimbalPort, recorder, guard, envelope: Envelope, here: tuple[
     recorder.mark("home_end")
 
 
-def _initial_target(reference: Reference) -> tuple[float, float]:
-    """A pose a little way along the reference, so a path exists for the first retarget to replace."""
-    pose = reference(min(reference.duration, 1.0)).pos[0]
-    pan, tilt = float(pose[0]), float(pose[1])
-    if math.hypot(pan, tilt) < MIN_HOP_DEG:
-        pan += MIN_HOP_DEG
-    return pan, tilt
+def _initial_target(reference: Reference, lead_s: float) -> tuple[float, float]:
+    """The first carrot's pose (nudged off home if need be), so a path exists for the retargets that follow to replace."""
+    pan, tilt = (float(x) for x in reference(min(reference.duration, lead_s)).pos[0])
+    return (pan + MIN_HOP_DEG, tilt) if math.hypot(pan, tilt) < MIN_HOP_DEG else (pan, tilt)
+
+
+def _moves(pose: tuple[float, float], last: tuple[float, float]) -> bool:
+    return math.hypot(pose[0] - last[0], pose[1] - last[1]) >= MIN_HOP_DEG
 
 
 def _send(
@@ -95,6 +107,8 @@ def _send(
     away from where the gimbal stopped: a restart is a full stop and start, and lunging tens of degrees to catch up is the
     kind of motion this benchmark must never provoke, so a larger gap ends the run instead.
     """
+    if not _moves(pose, last):
+        return last  # a hop this small ends the running path within a fraction of a second; keep the one in flight
     try:
         port.retarget(*pose)
     except BenchmarkError as exc:
@@ -115,9 +129,15 @@ def follow(
     port: GimbalPort, recorder, guard, envelope: Envelope, reference: Reference, *, index: int, rate_hz: int, carrot_hz: float, lead_s: float,
 ) -> None:
     envelope.check_reference(reference)
-    target = _initial_target(reference)
+    found = peaks(reference)
+    for node in AXES:  # each retarget is a minimum-time move to rest: unbounded, it would sprint ahead of the reference and brake, over and over
+        i, scaled = node - 1, [c * envelope.margin for c in (envelope.limits.velocity_dps[node - 1], envelope.limits.acceleration_dps2[node - 1], envelope.limits.jerk_dps3[node - 1])]
+        needed = (found["velocity_dps"][i], found["acceleration_dps2"][i], found["jerk_dps3"][i])
+        caps = tuple(max(headroom * n, MIN_LIMIT_FRACTION * c) for headroom, n, c in zip(LIMIT_HEADROOM, needed, scaled))
+        set_planner_limits(port, envelope, node, caps)
+    target = _initial_target(reference, lead_s)
     envelope.check_pose(*target)
-    t_ref = plan_hop(port, envelope, target, rate_hz)
+    t_ref = max(plan_hop(port, envelope, target, rate_hz), 180.0 * OPENING_S / max(math.hypot(*target), MIN_HOP_DEG))  # duration = t_ref * distance / 180
     recorder.mark("track_arm", index=index, spec=reference.meta.get("spec"), carrot_hz=carrot_hz, lead_s=lead_s, duration_s=reference.duration)
     port.start_path([target], t_ref, rate_hz)
     last = target
@@ -137,8 +157,12 @@ def follow(
             break
         pose = reference(min(tau + lead_s, reference.duration)).pos[0]
         envelope.check_pose(float(pose[0]), float(pose[1]))
-        last = _send(port, recorder, envelope, (float(pose[0]), float(pose[1])), last, index=index, tau=tau, rate_hz=rate_hz)
-        recorder.mark("carrot", index=index, tau=tau, pan=float(pose[0]), tilt=float(pose[1]))
+        pose = (float(pose[0]), float(pose[1]))
+        sent = port.clock()
+        reached = _send(port, recorder, envelope, pose, last, index=index, tau=tau, rate_hz=rate_hz)
+        extra = {"latency_s": port.clock() - sent} if _moves(pose, last) else {}  # only a retarget that was actually sent has a latency
+        last = reached
+        recorder.mark("carrot", index=index, tau=tau, pan=pose[0], tilt=pose[1], **extra)
         count = max(count + 1, math.ceil((port.clock() - t0) / period))  # never queue a burst of late carrots
     final = reference(reference.duration).pos[0]
     _send(port, recorder, envelope, (float(final[0]), float(final[1])), last, index=index, tau=port.clock() - t0, rate_hz=rate_hz)

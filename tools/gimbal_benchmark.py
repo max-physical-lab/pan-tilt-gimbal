@@ -26,7 +26,7 @@ from benchmark.safety import PROFILES, Envelope
 from benchmark.session import load
 from benchmark.sim import SimGimbal
 from benchmark.sphere import Origin, check_sphere
-from benchmark.tracking import DEFAULT_CARROT_HZ, DEFAULT_LEAD_S, run_tracking, suite_envelope, tracking_suite
+from benchmark.tracking import DEFAULT_CARROT_HZ, DEFAULT_LEAD_S, DEFAULT_SUITE, run_tracking, suite_envelope, tracking_suite
 from benchmark.trajectories import min_jerk_duration
 
 DEFAULT_OUT = Path("benchmark_runs")
@@ -39,7 +39,7 @@ def _parser() -> argparse.ArgumentParser:
         p = sub.add_parser(name)
         p.add_argument("kind", choices=("discrete", "tracking"))
         p.add_argument("--profile", choices=sorted(PROFILES), default="gentle", help="how hard to drive; every profile covers the whole sphere (default: gentle)")
-        p.add_argument("--suite", default=None, help="discrete: standard | random; tracking: standard | rotation")
+        p.add_argument("--suite", default=None, help="discrete: standard | random; tracking: sweep (default) | standard (reversing references) | rotation")
         p.add_argument("--seed", type=int, default=1, help="seed for the random discrete suite / random tracking reference")
         p.add_argument("--targets", type=int, default=16, help="number of poses in the random discrete suite")
         p.add_argument("--origin-theta", type=float, default=90.0, help="discrete: polar angle (0..180) the gimbal points at when the run starts (default 90, horizontal)")
@@ -70,7 +70,7 @@ def _parser() -> argparse.ArgumentParser:
 def _envelope(args: argparse.Namespace) -> Envelope:
     envelope = PROFILES[args.profile]
     if args.kind == "tracking":
-        envelope = suite_envelope(args.suite or "standard", envelope)
+        envelope = suite_envelope(args.suite or DEFAULT_SUITE, envelope)
     return envelope
 
 
@@ -106,7 +106,7 @@ def _plan(args: argparse.Namespace) -> int:
             here = target
         print(f"{len(suite.targets)} hops, ideal motion time {total * args.repeats:.1f} s x {args.repeats} repeat(s) (+ settle dwell per hop)")
     else:
-        references = tracking_suite(args.suite or "standard", envelope, args.seed)
+        references = tracking_suite(args.suite or DEFAULT_SUITE, envelope, args.seed)
         for index, ref in enumerate(references):
             envelope.check_reference(ref)
             slowed = ref.meta.get("time_scale")
@@ -136,7 +136,7 @@ def _run(args: argparse.Namespace) -> int:
             encoder_period_ms=args.encoder_period_ms, origin=_origin(args),
         )
     else:
-        name = args.suite or "standard"
+        name = args.suite or DEFAULT_SUITE
         directory = run_tracking(
             port, args.out, references=tracking_suite(name, envelope, args.seed), envelope=envelope, rate_hz=args.rate,
             carrot_hz=args.carrot_hz, lead_s=args.lead, suite_name=name, encoder_period_ms=args.encoder_period_ms,

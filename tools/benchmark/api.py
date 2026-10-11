@@ -20,6 +20,7 @@ DEFAULT_CONTROL_URL = "http://100.99.30.38:8765"
 DEFAULT_POWER_URL = "http://100.99.30.38:8766"
 MUTATING_PREFIXES = ("/api/motor/", "/api/motion/", "/api/experiment/", "/api/power/")
 SETTLE_RETRY_SECONDS = 30.0
+ACK_RETRY_SECONDS = 8.0
 READ_ATTEMPTS = 3  # a stalled read is retried twice: the API rings hold ~30 s of rows, so a late read loses nothing
 ROW_PAGE = 512  # a page is ~300 bytes a row and the Pi serialises it on the control thread's CPU: keep pages small
 
@@ -214,14 +215,17 @@ class HttpGimbal:
             "waypoints": [{"pan_degrees": pan, "tilt_degrees": tilt} for pan, tilt in waypoints],
         }
         deadline = time.monotonic() + SETTLE_RETRY_SECONDS
+        ack_deadline = time.monotonic() + ACK_RETRY_SECONDS
         while True:  # a new path needs both axes idle *and settled*; wait for the previous one to finish settling
             try:
                 return parse_plan(self._post("/api/motion/position/path", body))
             except ApiError as exc:
-                waiting = exc.status == 409 and "active_t_ref_target_not_supported" in str(exc.body)
-                if not waiting or time.monotonic() > deadline:
+                settling = exc.status == 409 and "active_t_ref_target_not_supported" in str(exc.body)
+                # the runtime refuses a start while its enable cache has a hole (one unanswered CAN read); its telemetry sweep refills it
+                unacked = exc.status == 409 and "CAN enable must be confirmed" in str(exc.body)
+                if not (settling and time.monotonic() <= deadline) and not (unacked and time.monotonic() <= ack_deadline):
                     raise
-                time.sleep(0.2)
+                time.sleep(0.2 if settling else 0.5)
 
     def retarget(self, pan: float, tilt: float) -> None:
         self._post("/api/motion/position/path", {

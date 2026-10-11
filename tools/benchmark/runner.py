@@ -24,6 +24,16 @@ def envelope_meta(envelope: Envelope) -> dict[str, Any]:
     }
 
 
+def set_planner_limits(port: GimbalPort, envelope: Envelope, node: int, caps: tuple[float, float, float] | None = None) -> None:
+    """Bound the runtime planner to the envelope, or tighter (``caps``: velocity, acceleration, jerk).
+
+    Margin-scaled: a retarget from a state sitting on a limit has no solution.
+    """
+    i, limits = node - 1, envelope.limits
+    ceiling = (limits.velocity_dps[i] * envelope.margin, limits.acceleration_dps2[i] * envelope.margin, limits.jerk_dps3[i] * envelope.margin)
+    port.set_limits(node, *(ceiling if caps is None else tuple(min(c, k) for c, k in zip(ceiling, caps))))
+
+
 def configure(port: GimbalPort, envelope: Envelope, encoder_period_ms: int) -> None:
     """Stream the encoder, capture the zero pose and bound the planner to the envelope (so retargets cannot exceed it)."""
     for node in AXES:
@@ -32,12 +42,8 @@ def configure(port: GimbalPort, envelope: Envelope, encoder_period_ms: int) -> N
         port.set_encoder_auto_return(node, encoder_period_ms)
     for node in AXES:
         port.capture_reference(node)
-    limits = envelope.limits
-    for node in AXES:  # margin-scaled: the planner replans at its limits, and a retarget from a state sitting on a limit has no solution
-        port.set_limits(
-            node, limits.velocity_dps[node - 1] * envelope.margin, limits.acceleration_dps2[node - 1] * envelope.margin,
-            limits.jerk_dps3[node - 1] * envelope.margin,
-        )
+    for node in AXES:
+        set_planner_limits(port, envelope, node)
     port.confirm_enabled()  # the runtime refuses every path start without the enable ack, and refuses to enable while a reference is held
 
 

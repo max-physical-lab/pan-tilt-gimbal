@@ -179,6 +179,7 @@ def _unaligned_rms(reference, axis: int, t: np.ndarray, x: np.ndarray) -> float:
 def analyse_tracking(run: Run) -> Report:
     report = Report("tracking", run.meta["run_id"], list(run.warnings), _timing(run), _power(run))
     arms = {e["index"]: e for e in run.marks("track_arm")}
+    max_lag_s = max(0.25, float(run.meta.get("lead_s", 0.0)) + 1.0)  # the carrot leads the reference, so the gimbal may run that far ahead of it
     for mark in run.marks("track_start"):
         index = mark["index"]
         reference = from_spec(arms[index]["spec"])
@@ -192,7 +193,7 @@ def analyse_tracking(run: Run) -> Report:
             if window.sum() < 32:
                 report.warnings.append(f"track {index} axis {node}: too few encoder samples")
                 continue
-            result: TrackingResult = tracking(reference, axis, t[window] - t0, x[window], rate_hz=RATE_HZ)
+            result: TrackingResult = tracking(reference, axis, t[window] - t0, x[window], rate_hz=RATE_HZ, max_lag_s=max_lag_s)
             row["axes"][node] = {**asdict(result), "raw_rms_mdeg": _unaligned_rms(reference, axis, t[window] - t0, x[window])}
         report.tracks.append(row)
     flat = [a for track in report.tracks for a in track["axes"].values()]
@@ -209,6 +210,10 @@ def analyse_tracking(run: Run) -> Report:
         "carrots_refused": float(len(run.marks("carrot_refused"))),  # the planner found no trajectory from its own state
         "path_restarts": float(len(run.marks("path_restart"))),  # the previous path had ended: a ~3 s settle and a new start
     }
+    latencies = [m["latency_s"] for m in run.marks("carrot") if "latency_s" in m]
+    if latencies:  # how long each retarget call blocked the carrot loop: the runtime's planning time plus any CAN stalls
+        report.summary["retarget_latency_s_median"] = float(np.median(latencies))
+        report.summary["retarget_latency_s_max"] = float(np.max(latencies))
     if run.marks("path_restart") or run.marks("carrot_refused"):
         report.warnings.append(
             f"the follower was refused or restarted: {len(run.marks('carrot_refused'))} carrots had no solution, "
