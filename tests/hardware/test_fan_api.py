@@ -525,3 +525,21 @@ def test_a_too_soon_rate_change_is_a_409_with_the_reason() -> None:
         server.shutdown()
         server.server_close()
         thread.join(timeout=2)
+
+
+def test_a_saved_800hz_power_rate_survives_a_restart(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Startup must validate with the configured channel count, as the live settings path does."""
+    started: list[object] = []
+
+    class FakeMonitor:
+        def __init__(self, config, *, settings, settings_path, bus_hz) -> None:
+            started.append(settings)
+
+        def start(self) -> None:
+            pass
+
+    (tmp_path / gimbal_fan_api.POWER_RATE_FILE).write_text(json.dumps({"read_hz": 800}))
+    monkeypatch.setattr(gimbal_fan_api, "read_bus_clock_hz", lambda: 400_000)
+    monkeypatch.setattr(gimbal_fan_api, "PowerMonitor", FakeMonitor)
+    assert gimbal_fan_api.start_power_monitor(tmp_path) is not None
+    assert started[0].read_hz == 800

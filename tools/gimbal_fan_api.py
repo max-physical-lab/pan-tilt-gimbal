@@ -380,9 +380,12 @@ def start_power_monitor(state_dir: Path) -> PowerMonitor | None:
     rate_path = state_dir / POWER_RATE_FILE
     bus_hz = read_bus_clock_hz()
     try:
+        config = load_power_config()
         settings = load_power_rate(rate_path)
-        settings.validate_for_bus(bus_hz)
-    except (OSError, ValueError, TypeError) as exc:
+        # Same channel count the live update path validates with; the three-channel default would
+        # reject a saved 800 Hz that the running monitor accepts, resetting it on every restart.
+        settings.validate_for_bus(bus_hz, config.fast_count)
+    except (OSError, ValueError, KeyError, TypeError) as exc:
         # A corrupt file or a rate the current bus clock cannot carry (e.g. after a config.txt
         # rollback) falls back to the proven default instead of disabling the monitor.
         print(f"[pan-tilt-gimbal-fan-api] saved power rate unusable, using default: {exc}", file=sys.stderr, flush=True)
