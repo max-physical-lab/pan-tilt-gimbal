@@ -51,7 +51,7 @@ from gimbalctl.hardware.imu_stream import (  # noqa: E402
 )
 
 from gimbalctl.hardware.i2c_budget import read_bus_clock_hz  # noqa: E402
-from gimbalctl.hardware.imu_fifo import ImuRateSettings, load_rate_settings  # noqa: E402
+from gimbalctl.hardware.imu_fifo import STREAM_SETTINGS_FILE, ImuRateSettings, load_rate_settings  # noqa: E402
 from imu_observer.capture import CaptureHandlerMixin  # noqa: E402
 from imu_observer.i2c_driver import I2CDevice, LSM6DS3, _LIBC  # noqa: E402
 from imu_observer.observation_support import (  # noqa: E402
@@ -82,6 +82,8 @@ RUNTIME_ARTIFACT_PATHS = (
     SOURCE_ROOT / "gimbalctl" / "hardware" / "imu.py",
     SOURCE_ROOT / "gimbalctl" / "hardware" / "imu_fifo.py",
     SOURCE_ROOT / "gimbalctl" / "hardware" / "imu_stream.py",
+    SOURCE_ROOT / "gimbalctl" / "hardware" / "imu_timing.py",
+    SOURCE_ROOT / "gimbalctl" / "hardware" / "sensor_history.py",
     SOURCE_ROOT / "gimbalctl" / "service" / "release_identity.py",
     TOOLS_ROOT / "imu_observer" / "__init__.py",
     TOOLS_ROOT / "imu_observer" / "capture.py",
@@ -121,8 +123,10 @@ class Observer(CaptureHandlerMixin, SamplingMixin):
         self.stream_port = stream_port
         settings_path = settings_path or self.experiment_root.parent / "rate-settings.json"
         bus_hz = bus_hz or read_bus_clock_hz()
-        self.init_sampling(load_rate_settings(settings_path, ImuRateSettings()), settings_path, bus_hz)
-        self.sample_stream = ImuSampleBroadcaster()
+        stream_settings_path = settings_path.with_name(STREAM_SETTINGS_FILE)
+        rate_settings = load_rate_settings(settings_path, ImuRateSettings(), stream_path=stream_settings_path)
+        self.init_sampling(rate_settings, settings_path, bus_hz)
+        self.sample_stream = ImuSampleBroadcaster(stream_hz=rate_settings.stream_hz)
         self.stream_server = None
         self.stream_thread: threading.Thread | None = None
         self.stream_error: str | None = None
@@ -228,7 +232,7 @@ class Observer(CaptureHandlerMixin, SamplingMixin):
             self.previous_encoder = current_count
 
         if self.baseline_gyro is None or self.baseline_gravity is None:
-            candidate = _stationary_baseline(baseline_window, api_history)
+            candidate = _stationary_baseline(baseline_window, api_history, edge_samples=self._timing.edge_samples)
             if candidate is not None:
                 self.baseline_gyro, self.baseline_gravity = candidate
                 self.journal.append(
@@ -526,7 +530,8 @@ class Observer(CaptureHandlerMixin, SamplingMixin):
                                 "independent data-ready reads; configured accelerometer and gyro ODR=52Hz"
                                 if sensor.mode == "poll"
                                 else f"hardware FIFO drained every {self.rate_settings.batch_ms} ms at "
-                                     f"ODR={self.rate_settings.odr_hz}Hz, averaged to the 52Hz stream"
+                                     f"ODR={self.rate_settings.odr_hz}Hz, averaged to the "
+                                     f"{self.rate_settings.stream_hz}Hz stream"
                             ),
                             "rate_settings": self.rate_settings.as_dict(),
                             "startup_settle_seconds": SENSOR_STARTUP_SETTLE_SECONDS,
@@ -534,6 +539,7 @@ class Observer(CaptureHandlerMixin, SamplingMixin):
                             "motor_commands": "none",
                         },
                     )
+                    self.sample_stream.set_stream_rate(self.rate_settings.stream_hz)
                     self.sample_stream.note_discontinuity()
                     self._sample_loop(sensor)
                     sensor.restore()

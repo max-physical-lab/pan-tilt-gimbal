@@ -333,7 +333,7 @@ def test_a_brief_stall_is_caught_up_but_a_long_one_reanchors_the_schedule() -> N
             if register == 0x03:  # the first fast channel, read every cycle
                 self.cycle += 1
                 if self.cycle == 20:
-                    time.sleep(0.012)  # a few periods at 500 Hz: catch up
+                    time.sleep(0.008)  # four periods at 500 Hz, half the catch-up limit: catch up even on a loaded machine
                 if self.cycle == 60:
                     time.sleep(0.2)  # far beyond the catch-up limit: re-anchor
             return super().read_register(register)
@@ -372,3 +372,76 @@ def test_slow_channel_is_refreshed_at_the_slow_rate_while_fast_channels_are_read
 def test_config_marks_the_fan_channel_slow_and_defaults_the_rest_fast() -> None:
     config = load_power_config(ROOT / CONFIG_RELATIVE_PATH)
     assert [(c.id, c.fast) for c in config.channels] == [("fan", False), ("motor_1", True), ("motor_2", True)]
+
+
+# ---- chart history ---------------------------------------------------------------------------
+
+
+def test_history_reports_every_channel_with_watts_equal_to_volts_times_amps() -> None:
+    monitor = make_monitor(FakeDevice({}), interval=0.002)
+    monitor.start()
+    try:
+        wait_for(lambda: monitor.status()["sampling"]["cycles"] > 40)
+        amps = monitor.history(window=60, max_points=20, since=None, signal="amps")
+        watts = monitor.history(window=60, max_points=20, since=None, signal="watts")
+    finally:
+        monitor.close()
+    assert amps["channels"] == ["fan", "motor_1", "motor_2"] and amps["source_id"] == monitor.source_id
+    assert amps["series"]["fan"]["mean"][0] == pytest.approx(0.1)  # -250 counts, inverted wiring
+    assert amps["series"]["motor_1"]["mean"][0] == pytest.approx(0.04)
+    assert watts["series"]["motor_1"]["mean"][0] == pytest.approx(0.04 * 2400 * 8e-3)
+    assert amps["cursor"] == pytest.approx(amps["t"][-1], abs=0.01) and len(amps["t"]) <= 20
+    assert amps["series"]["fan"]["min"][0] <= amps["series"]["fan"]["mean"][0] <= amps["series"]["fan"]["max"][0]
+
+
+def test_history_cursor_returns_only_newer_rows() -> None:
+    monitor = make_monitor(FakeDevice({}), interval=0.002)
+    monitor.start()
+    try:
+        wait_for(lambda: monitor.status()["sampling"]["cycles"] > 20)
+        first = monitor.history(window=60, max_points=500, since=None, signal="amps")
+        wait_for(lambda: monitor.status()["sampling"]["cycles"] > len(first["t"]) + 20)
+        newer = monitor.history(window=60, max_points=500, since=first["cursor"], signal="amps")
+    finally:
+        monitor.close()
+    assert newer["t"] and newer["t"][0] > first["cursor"]
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [{"signal": "ohms"}, {"max_points": 0}, {"max_points": 5000}, {"window": 0}, {"window": 99999},
+     {"window": float("nan")}, {"since": float("inf")}],
+)
+def test_history_rejects_bad_requests(kwargs) -> None:
+    monitor = make_monitor(FakeDevice({}), interval=0.5)
+    request = {"window": 60, "max_points": 10, "since": None, "signal": "amps", **kwargs}
+    with pytest.raises(ValueError):
+        monitor.history(**request)
+
+
+def test_a_history_failure_is_counted_and_never_stops_the_sampler() -> None:
+    monitor = make_monitor(FakeDevice({}), interval=0.002)
+
+    def broken(*_args):
+        raise RuntimeError("history bug")
+
+    monitor._tiers.append = broken  # type: ignore[method-assign]
+    monitor.start()
+    try:
+        wait_for(lambda: monitor.status()["sampling"]["history_errors"] > 5)
+        cycles = monitor.status()["sampling"]["cycles"]
+        wait_for(lambda: monitor.status()["sampling"]["cycles"] > cycles + 10)
+        assert monitor.status()["available"]
+    finally:
+        monitor.close()
+
+
+def test_a_second_rate_change_inside_the_interval_is_refused() -> None:
+    now = [100.0]
+    monitor = make_monitor(FakeDevice({}), interval=0.5, clock=lambda: now[0])
+    assert monitor.update_settings({"read_hz": 10})["read_hz"] == 10
+    with pytest.raises(PermissionError, match="wait"):
+        monitor.update_settings({"read_hz": 50})
+    assert monitor.update_settings({"read_hz": 10})["read_hz"] == 10  # an unchanged request is never refused
+    now[0] += 2.5
+    assert monitor.update_settings({"read_hz": 50})["read_hz"] == 50

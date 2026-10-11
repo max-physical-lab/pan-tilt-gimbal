@@ -109,9 +109,9 @@
 
 ### 常駐 IMU 觀測
 
-- `pan-tilt-gimbal-imu-observer.service` 在 Pi 開機後獨立常駐，將 LSM6DS3 加速度計與陀螺儀的 ODR 設為操作者選定值（預設 52 Hz，可至 1660 Hz；設定持久化於 `/var/lib/pan-tilt-gimbal-imu-observer/rate-settings.json`），並唯讀取得 Pan encoder 狀態；它不連 CAN、不送馬達命令、不操作 GPIO17，也不依賴 Pi Camera Module。
+- `pan-tilt-gimbal-imu-observer.service` 在 Pi 開機後獨立常駐，將 LSM6DS3 加速度計與陀螺儀的 ODR 設為操作者選定值（預設 52 Hz，可至 1660 Hz；送往下游與網頁的串流率 `stream_hz` 另存於 `/var/lib/pan-tilt-gimbal-imu-observer/stream-settings.json`，預設 52 Hz，可選 104/208/416 Hz，且不得高於 ODR——獨立成檔是為了讓回滾到不認識 `stream_hz` 的舊版時自動回到 52 Hz，而不是因未知鍵崩潰；設定持久化於 `/var/lib/pan-tilt-gimbal-imu-observer/rate-settings.json`），並唯讀取得 Pan encoder 狀態；它不連 CAN、不送馬達命令、不操作 GPIO17，也不依賴 Pi Camera Module。
 - 即時狀態在 `/run/pan-tilt-gimbal-imu-observer/status.json`；事件與每分鐘健康摘要保存在 `/var/lib/pan-tilt-gimbal-imu-observer/events.jsonl`，服務輸出可用 `journalctl -u pan-tilt-gimbal-imu-observer` 查閱。事件日誌限制為最近 256 筆／4 MiB。
-- 感測器啟動後先等待 0.2 秒再納入判讀；依 ST 的獨立資料就緒旗標分別讀取陀螺儀與加速度計，不要求兩者旗標同時到達，也不讀取尚未更新的暫存值。52 Hz 模式下 observer 以約 104 Hz 輪詢；高於 52 Hz 時改讀 LSM6DS3 硬體 FIFO（每 `batch_ms` 一批，預設 5 ms），以時鐘模型重建每組時間戳，再以 boxcar 平均降採樣成 52 Hz 串流，因此 SSE、基線、分類與所有閘門維持 52 Hz 語意（狀態字串仍為 `sampling_52hz`）。FIFO 模式的 `rate.fifo` 欄位記錄實際組數、批次數、`overruns`（硬體 FIFO 溢位 = 真正掉樣）與量測 ODR；全速原始資料用 `POST /raw-capture`（observer loopback 端點）寫檔，不經 SSE。每秒狀態分別記錄兩種感測器實際收到的新資料頻率、最大取樣間隔、I²C 讀取耗時與資料年齡。若任一通道資料不足或過期，會明確降級，不能當成靜止。
+- 感測器啟動後先等待 0.2 秒再納入判讀；依 ST 的獨立資料就緒旗標分別讀取陀螺儀與加速度計，不要求兩者旗標同時到達，也不讀取尚未更新的暫存值。52 Hz 模式下 observer 以約 104 Hz 輪詢；高於 52 Hz 時改讀 LSM6DS3 硬體 FIFO（每 `batch_ms` 一批，預設 5 ms），以時鐘模型重建每組時間戳，再以 boxcar 平均降採樣成 `stream_hz` 串流（預設 52 Hz，因此預設下 SSE、基線、分類與所有閘門維持 52 Hz 語意；狀態字串 `sampling_52hz` 是歷史名稱，實際串流率看 `rate.stream_hz`；窗口大小、gap 門檻、基線與發布閘門的頻帶都由 `stream_hz` 推導，`stream_hz=52` 時維持原本的 45–58 Hz）；`GET /history` 供網頁曲線取用，設定變更在實驗或 raw capture 進行中或距上次變更不足 2 秒時回 409。FIFO 模式的 `rate.fifo` 欄位記錄實際組數、批次數、`overruns`（硬體 FIFO 溢位 = 真正掉樣）與量測 ODR；全速原始資料用 `POST /raw-capture`（observer loopback 端點）寫檔，不經 SSE。每秒狀態分別記錄兩種感測器實際收到的新資料頻率、最大取樣間隔、I²C 讀取耗時與資料年齡。若任一通道資料不足或過期，會明確降級，不能當成靜止。
 - 判讀是不同感測器的證據，不是動作原因：encoder 變化代表馬達回報的軸位置有變；IMU 變化而 encoder 不變，可能是支架／感測器被移動、震動，或 encoder 未涵蓋的 yaw，不能直接歸咎於人手或馬達。
 - 穩態基準只在 IMU 讀值連續、Pan encoder 在線且穩定時建立。較大的固定 gyro 平均值會標示為「偏移或持續旋轉無法區分」，不會誤報為正在移動；6 軸 IMU 沒有絕對 yaw 參考。
 - Encoder 移動事件會記錄觸發前後的原始計數、每秒讀值、速度／CAN／GPIO 控制狀態和事件淨位移；encoder 暫時離線時，事件保持未結束，直到資料恢復後才判斷停止，避免把「失去讀值」誤寫成「停止移動」。

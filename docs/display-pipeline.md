@@ -49,7 +49,7 @@
 
 - 馬達、encoder、保持狀態、供電控制腳狀態：讀既有 gimbal API。
 - 風扇模式與輸出命令：讀既有風扇 API；沒有 RPM 回授就不顯示實際 RPM。
-- IMU：讀既有 observer 的本機 SSE 串流（52Hz），不另開 I²C。估計器消化新樣本，但畫布採最新狀態，不排隊重播舊畫格。
+- IMU：讀既有 observer 的本機 SSE 串流（預設 52Hz；observer 的 `stream_hz` 可調至 104/208/416 Hz，TFT 不需改動，姿態時間常數以時間計）；不另開 I²C。估計器消化新樣本，但畫布採最新狀態，不排隊重播舊畫格。
 - CPU、溫度、記憶體與 load：從 Pi 本機 `/proc`／thermal sysfs 取樣，約 1Hz。
 - 主程序以 100ms 週期處理狀態；IMU SSE 樣本照來源速率持續送入估計器，但姿態區最多約 10Hz 檢查並且只在畫面可見資料改變時重畫。馬達／風扇與頁首只在畫面資料改變時重畫；系統歷史圖約 1Hz 更新。
 - renderer 會回報每區最後更新時間與單調時鐘年齡。framebuffer writer 只比較 renderer 標記的畫布損傷區域，再提交有變化的像素；`pixels_compared` 是使用者空間實際比較量，`changed_pixels`／`framebuffer_bytes_written` 是使用者空間寫入統計，都不是 SPI trace 或 LCD 實際傳輸量。沒有畫布損傷時不掃描畫面。

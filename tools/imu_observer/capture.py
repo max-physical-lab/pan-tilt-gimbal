@@ -230,7 +230,7 @@ class CaptureHandlerMixin:
             )
             self._capture_samples += 1
             self._capture_buffered_samples += 1
-            if self._capture_buffered_samples >= 52:
+            if self._capture_buffered_samples >= self._timing.capture_flush_samples:
                 self._capture_file.flush()
                 self._capture_buffered_samples = 0
                 self._write_capture_status("capturing")

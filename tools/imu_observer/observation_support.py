@@ -19,6 +19,7 @@ from imu_observer.config import (
     API_POLL_SECONDS,
     API_TIMEOUT_SECONDS,
     BASELINE_MIN_SAMPLES,
+    GRAVITY_EDGE_SAMPLES,
     BASELINE_WINDOW_SECONDS,
     JOURNAL_KEEP_RECORDS,
     JOURNAL_MAX_BYTES,
@@ -158,6 +159,8 @@ def _actuator_context(
 def _stationary_baseline(
     samples: list[ImuSample],
     api_history: list[dict[str, Any]],
+    *,
+    edge_samples: int = GRAVITY_EDGE_SAMPLES,
 ) -> tuple[tuple[float, float, float], tuple[float, float, float]] | None:
     gyro_samples = [sample for sample in samples if sample.gyro_dps is not None]
     accel_samples = [sample for sample in samples if sample.accel_g is not None]
@@ -179,7 +182,7 @@ def _stationary_baseline(
     # still reject hand-moved or vibrating platforms. Any window that saw the supply on,
     # or whose power state is unknown, keeps the strict encoder gate.
     if all(item["gimbal"].get("motor_power", {}).get("enabled") is False for item in recent_api):
-        return _imu_stationary_baseline(samples, gyro_samples, accel_samples)
+        return _imu_stationary_baseline(samples, gyro_samples, accel_samples, edge_samples)
     stationary_axes: dict[int, list[dict[str, Any]]] = {1: [], 2: []}
     for item in recent_api:
         gimbal = item["gimbal"]
@@ -201,13 +204,14 @@ def _stationary_baseline(
             return None
         if max(counts) - min(counts) > ENCODER_MOTION_COUNTS:
             return None
-    return _imu_stationary_baseline(samples, gyro_samples, accel_samples)
+    return _imu_stationary_baseline(samples, gyro_samples, accel_samples, edge_samples)
 
 
 def _imu_stationary_baseline(
     samples: list[ImuSample],
     gyro_samples: list[ImuSample],
     accel_samples: list[ImuSample],
+    edge_samples: int = GRAVITY_EDGE_SAMPLES,
 ) -> tuple[tuple[float, float, float], tuple[float, float, float]] | None:
     span = samples[-1].monotonic - samples[0].monotonic
     if span < BASELINE_WINDOW_SECONDS * 0.8:
@@ -219,11 +223,11 @@ def _imu_stationary_baseline(
     if max(gyro_sigma) > 1.5:
         return None
     gravity_start = mean_vector([
-        sample.accel_g for sample in accel_samples[: min(40, len(accel_samples))]
+        sample.accel_g for sample in accel_samples[: min(edge_samples, len(accel_samples))]
         if sample.accel_g is not None
     ])
     gravity_end = mean_vector([
-        sample.accel_g for sample in accel_samples[-min(40, len(accel_samples)):]
+        sample.accel_g for sample in accel_samples[-min(edge_samples, len(accel_samples)):]
         if sample.accel_g is not None
     ])
     tilt = angle_between_degrees(gravity_start, gravity_end)

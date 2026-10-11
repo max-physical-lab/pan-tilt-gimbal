@@ -1,0 +1,10 @@
+.sensors { gap: 14px; margin-top: 14px; }
+.sensors .card { margin-top: 0; }
+.sensors h2 { margin: 0; flex: 1 1 8em; align-self: center; }
+.sensors .row { align-items: center; }
+.sensors .v.small { flex: 2 1 12em; }
+.legend { display: flex; flex-wrap: wrap; gap: 6px 14px; }
+.legend-item { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; cursor: pointer; }
+.legend-item input { width: 16px; height: 16px; accent-color: var(--acc); }
+.swatch { display: inline-block; width: 22px; height: 0; border-radius: 1px; }
+select { font: inherit; padding: 8px; border: 1px solid var(--grid); border-radius: 8px; background: var(--bg); color: var(--fg); width: 100%; }

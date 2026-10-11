@@ -32,7 +32,7 @@ from urllib.request import Request, urlopen
 ROOT = Path(__file__).absolute().parents[1]
 SOURCE_ROOT = ROOT / "src"
 sys.path.insert(0, str(SOURCE_ROOT))
-from gimbalctl.panel.imu_stream import resolve_imu_stream_url  # noqa: E402
+from gimbalctl.panel.imu_stream import imu_observer_path, resolve_imu_stream_url  # noqa: E402
 from gimbalctl.panel.web_assets import load_web_assets  # noqa: E402
 from gimbalctl.service.release_identity import runtime_release_identity  # noqa: E402
 
@@ -582,6 +582,10 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/imu/stream":
             self._proxy_event_stream(self.server.imu_stream_url)  # type: ignore[attr-defined]
             return
+        observer_path = imu_observer_path("GET", path)
+        if observer_path is not None:
+            self._proxy("GET", self.server.imu_stream_url, observer_path)  # type: ignore[attr-defined]
+            return
         if path.startswith("/api/cooling/") and path.endswith("/stream"):
             self._proxy_event_stream(self.server.fan_url + path, "冷卻即時串流暫時無法連線")  # type: ignore[attr-defined]
             return
@@ -607,6 +611,10 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", "0")
             self.end_headers()
             self.close_connection = True
+            return
+        observer_path = imu_observer_path("POST", path)
+        if observer_path is not None:
+            self._proxy("POST", self.server.imu_stream_url, observer_path)  # type: ignore[attr-defined]
             return
         if path.startswith(("/api/fan/", "/api/nidec-fan/", "/api/cooling/", "/api/power-monitor/")):
             self._proxy("POST", self.server.fan_url)  # type: ignore[attr-defined]
@@ -677,10 +685,10 @@ class Handler(BaseHTTPRequestHandler):
                 return False
         return True
 
-    def _proxy(self, method: str, base_url: str) -> None:
+    def _proxy(self, method: str, base_url: str, upstream_path: str | None = None) -> None:
         parts = urlsplit(self.path)
         camera_power = self._camera_contract_enabled() and method == "POST" and parts.path == "/api/camera/power"
-        target = urlunsplit((urlsplit(base_url).scheme, urlsplit(base_url).netloc, parts.path, parts.query, ""))
+        target = urlunsplit((urlsplit(base_url).scheme, urlsplit(base_url).netloc, upstream_path or parts.path, parts.query, ""))
         length = int(self.headers.get("Content-Length", "0"))
         if length > 1_048_576:
             self._json(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {"status": "error", "message": "request too large"})

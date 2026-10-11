@@ -18,3 +18,18 @@ def resolve_imu_stream_url(observer_url: str) -> str:
     if path in {"", "/"}:
         path = "/stream"
     return urlunsplit((parts.scheme, parts.netloc, path, parts.query, ""))
+
+
+# The operator-facing `/api/imu/*` routes the panel forwards to the IMU observer's loopback control
+# server, with the path it serves them under. Anything else under `/api/imu/` (notably the raw-capture
+# control) is deliberately not proxied.
+OBSERVER_ROUTES = {
+    ("GET", "/api/imu/history"): "/history",
+    ("GET", "/api/imu/settings"): "/settings",
+    ("POST", "/api/imu/settings"): "/settings",
+}
+
+
+def imu_observer_path(method: str, path: str) -> str | None:
+    """The observer path for an allow-listed panel route, or None."""
+    return OBSERVER_ROUTES.get((method, path))

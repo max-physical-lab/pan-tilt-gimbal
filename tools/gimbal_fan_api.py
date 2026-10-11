@@ -41,6 +41,7 @@ RUNTIME_IDENTITY = runtime_release_identity(
         ROOT / "src/gimbalctl/hardware/gpio.py",
         ROOT / "src/gimbalctl/hardware/i2c_budget.py",
         ROOT / "src/gimbalctl/hardware/power_monitor.py",
+        ROOT / "src/gimbalctl/hardware/sensor_history.py",
         ROOT / "src/gimbalctl/service/release_identity.py",
         ROOT / "tools/gimbal_fan_failsafe.py",
         ROOT / "deploy/units/pan-tilt-gimbal-fan-api.service",
@@ -134,6 +135,19 @@ class Handler(BaseHTTPRequestHandler):
             self._json(HTTPStatus.OK, {"status": "ok", "power": monitor.status()})  # type: ignore[attr-defined]
         elif path == "/api/power-monitor/settings":
             self._json(HTTPStatus.OK, {"status": "ok", "settings": monitor.settings_view()})  # type: ignore[attr-defined]
+        elif path == "/api/power-monitor/history":
+            query = parse_qs(urlparse(self.path).query)
+            try:
+                since = query.get("since", [None])[0]
+                document = monitor.history(  # type: ignore[attr-defined]
+                    window=float(query.get("window", ["60"])[0]),
+                    max_points=int(query.get("max_points", ["600"])[0]),
+                    since=None if since is None else float(since),
+                    signal=query.get("signal", ["watts"])[0],
+                )
+                self._json(HTTPStatus.OK, {"status": "ok", **document})
+            except ValueError as exc:
+                self._json(HTTPStatus.BAD_REQUEST, {"status": "error", "message": str(exc)})
         elif path == "/api/power-monitor/samples":
             query = parse_qs(urlparse(self.path).query)
             try:
@@ -151,6 +165,8 @@ class Handler(BaseHTTPRequestHandler):
         try:
             settings = monitor.update_settings(self._read_object())  # type: ignore[attr-defined]
             self._json(HTTPStatus.OK, {"status": "ok", "settings": settings})
+        except PermissionError as exc:
+            self._json(HTTPStatus.CONFLICT, {"status": "error", "message": str(exc)})
         except (UnicodeDecodeError, json.JSONDecodeError, TypeError, ValueError) as exc:
             self._json(HTTPStatus.BAD_REQUEST, {"status": "error", "message": str(exc)})
         except OSError as exc:

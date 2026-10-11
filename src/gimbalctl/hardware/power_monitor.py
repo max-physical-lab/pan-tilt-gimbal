@@ -20,14 +20,20 @@ from __future__ import annotations
 import collections
 import ctypes
 import json
+import logging
+import math
 import os
 import threading
 import time
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
 from gimbalctl.hardware import i2c_budget
+from gimbalctl.hardware.sensor_history import TieredHistory
+
+LOGGER = logging.getLogger("pan-tilt-gimbal.power-monitor")
 
 CONFIG_ENV = "GIMBAL_POWER_MONITOR_FILE"
 CONFIG_RELATIVE_PATH = "deploy/config/power-monitor.json"
@@ -46,6 +52,11 @@ ERROR_RETRY_SECONDS = 0.05
 CATCH_UP_PERIODS = 8  # a sampler this far behind stops catching up and re-anchors its schedule
 BUS_REFRESH_HZ = i2c_budget.INA3221_SLOW_REGISTER_HZ  # also the rate for channels not marked fast
 HISTORY_SAMPLES = 4096
+HISTORY_FINE_ROWS = 50_000  # about a minute of full-rate rows at 800 Hz for the chart history
+HISTORY_SIGNALS = ("amps", "volts", "watts")
+MIN_SETTINGS_INTERVAL_SECONDS = 2.0
+MAX_HISTORY_POINTS = 1000
+HISTORY_WINDOW_SECONDS = 3600.0
 MAX_SAMPLES_REQUEST = 2048
 
 # read_hz -> CONFIG register word. Bit fields: channels 14..12, AVG 11..9, VBUS CT 8..6,
@@ -263,6 +274,15 @@ class PowerMonitor:
         self._pending_word: int | None = None
         self._history: collections.deque[tuple[float, int, int, int]] = collections.deque(maxlen=HISTORY_SAMPLES)
         self._intervals: collections.deque[float] = collections.deque(maxlen=HISTORY_SAMPLES)
+        self.source_id = uuid.uuid4().hex  # a new process means new monotonic times; clients must reload
+        self._tiers = TieredHistory(
+            [f"{channel.id}.{signal}" for channel in config.channels for signal in HISTORY_SIGNALS],
+            fine_rows=HISTORY_FINE_ROWS,
+        )
+        self._scales = [SHUNT_LSB_V / config.shunt_ohm * (-1 if channel.invert else 1) for channel in config.channels]
+        self._rate_epoch = 0
+        self._history_errors = 0
+        self._last_settings_change = -MIN_SETTINGS_INTERVAL_SECONDS
         self._cycles = 0
         self._repeats = 0
         self._missed = 0
@@ -294,13 +314,20 @@ class PowerMonitor:
         new = PowerRateSettings.from_mapping(payload)
         new.validate_for_bus(self._bus_hz, self._config.fast_count)
         with self._lock:
+            changed = new != self._settings
+            wait = self._last_settings_change + MIN_SETTINGS_INTERVAL_SECONDS - self._clock()
+            if changed and wait > 0:
+                raise PermissionError(f"read rate was just changed; wait {wait:.1f} s")
             if self._settings_path is not None:
                 save_power_rate(self._settings_path, new)
-            changed = new != self._settings
             self._settings = new
             if changed:
                 self._pending_word = new.config_word
                 self._reset_statistics()
+                self._rate_epoch += 1
+                self._last_settings_change = self._clock()
+        if changed:
+            LOGGER.info("power monitor read rate changed to %s Hz", new.read_hz)
         return self.settings_view()
 
     def settings_view(self) -> dict[str, Any]:
@@ -378,6 +405,7 @@ class PowerMonitor:
                     if previous_at is not None:
                         self._intervals.append(finished - previous_at)
                 previous_shunts, previous_at = shunts, finished
+                self._record(finished, shunts, bus_raw)
             except OSError as exc:
                 with self._lock:
                     self._error = f"INA3221 0x{self._config.address:02x} on i2c-{self._config.bus}: {exc}"
@@ -409,6 +437,53 @@ class PowerMonitor:
         if device is not None:
             device.close()
 
+    def _record(self, moment: float, shunts: list[int], bus_raw: list[int]) -> None:
+        """Feed the chart history. A failure here is counted and never stops the sampler or the fan control."""
+        try:
+            row: list[float] = []
+            for scale, shunt, bus in zip(self._scales, shunts, bus_raw):
+                amps = (shunt >> 3) * scale
+                volts = (bus >> 3) * BUS_LSB_V
+                row += (amps, volts, volts * amps)
+            self._tiers.append(moment, row)
+        except Exception:  # noqa: BLE001 - history is best effort
+            self._history_errors += 1
+
+    def history(self, *, window: float, max_points: int, since: float | None, signal: str) -> dict[str, Any]:
+        """Per-channel mean/min/max of `signal` over the window, newest data at the end.
+
+        `since` is a cursor: pass back the previous reply's `cursor` to receive only newer rows.
+        `volts` and `watts` use the most recent bus-voltage reading (it refreshes at 20 Hz), so a
+        fast-moving watts curve is current times a held voltage: an estimate, not a measurement.
+        """
+        if signal not in HISTORY_SIGNALS:
+            raise ValueError(f"signal must be one of {list(HISTORY_SIGNALS)}")
+        if not 1 <= max_points <= MAX_HISTORY_POINTS:
+            raise ValueError(f"max_points must be 1..{MAX_HISTORY_POINTS}")
+        if since is not None and not math.isfinite(since):
+            raise ValueError("since must be a finite time")
+        if not 0 < window <= HISTORY_WINDOW_SECONDS:
+            raise ValueError(f"window must be 0..{HISTORY_WINDOW_SECONDS:g} seconds")
+        ids = [channel.id for channel in self._config.channels]
+        read = self._tiers.read(window=window, max_points=max_points, since=since,
+                                columns=[f"{channel}.{signal}" for channel in ids])
+        times = read["t"]
+        return {
+            "source_id": self.source_id,
+            "server_monotonic": self._clock(),
+            "signal": signal,
+            "channels": ids,
+            "read_hz": self._settings.read_hz,
+            "rate_epoch": self._rate_epoch,
+            "tier": read["tier"],
+            "cursor": read["last_t"] if read["last_t"] is not None else since,
+            "t": times,
+            "series": {
+                channel: {key: read[key][f"{channel}.{signal}"] for key in ("mean", "min", "max")}
+                for channel in ids
+            },
+        }
+
     def sampling_view(self) -> dict[str, Any]:
         with self._lock:
             intervals = sorted(self._intervals)
@@ -422,6 +497,7 @@ class PowerMonitor:
             "late_cycles": late,
             "repeat_fraction": round(repeats / cycles, 4) if cycles else None,
             "mean_read_ms": round(1000 * read_seconds / cycles, 3) if cycles else None,
+            "history_errors": self._history_errors,
         }
         if len(intervals) >= 2 and last is not None and started_at is not None and last > started_at:
             view["achieved_hz"] = round((cycles - 1) / (last - started_at), 2)

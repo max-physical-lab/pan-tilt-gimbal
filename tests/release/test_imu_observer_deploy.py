@@ -250,3 +250,34 @@ def test_i2c_gate_allows_the_observer_and_the_fan_api_power_monitor_only(monkeyp
     assert not deploy._i2c_owned_by_known_sensor_services(None, "100")  # unreadable /proc is not a pass
     assert not deploy._i2c_owned_by_known_sensor_services({100}, "0")
     assert not deploy._i2c_owned_by_known_sensor_services({100}, None)
+
+
+@pytest.mark.parametrize("stream_hz", [52, 104, 208, 416])
+def test_the_deploy_gate_matches_the_observers_own_stream_timing(stream_hz: int) -> None:
+    from gimbalctl.hardware.imu_fifo import STREAM_HZ_CHOICES
+    from gimbalctl.hardware.imu_timing import StreamTiming
+
+    low, high, gap, probe = deploy._stream_gate({"rate": {"stream_hz": stream_hz}})
+    timing = StreamTiming(stream_hz)
+    assert (low, high) == pytest.approx(timing.gate_band_hz)
+    assert gap == pytest.approx(timing.gate_gap_seconds) and probe == timing.probe_samples
+    assert deploy.STREAM_HZ_CHOICES == STREAM_HZ_CHOICES
+
+
+@pytest.mark.parametrize("status", [{}, {"rate": {}}, {"rate": {"stream_hz": 100}}, {"rate": {"stream_hz": True}}, {"rate": "x"}])
+def test_a_status_without_a_valid_stream_rate_is_judged_at_the_52hz_contract(status) -> None:
+    assert deploy._stream_gate(status) == (45.0, 58.0, 1.5 / 52.0, 20)
+
+
+def test_a_faster_stream_is_fresh_in_its_own_band_and_stale_in_the_52hz_band(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(deploy.time, "monotonic", lambda: 100.0)
+    status = {
+        "state": "sampling_52hz",
+        "status_monotonic": 99.0,
+        "sample_age_seconds": 0.01,
+        "rate": {"stream_hz": 208},
+        "latest": {"metrics": {"gyro_sample_rate_hz": 211.0, "accel_sample_rate_hz": 210.0}},
+    }
+    assert deploy._sensor_is_fresh_at_52hz(status)
+    del status["rate"]
+    assert not deploy._sensor_is_fresh_at_52hz(status)  # an observer that reports nothing is held to 52 Hz

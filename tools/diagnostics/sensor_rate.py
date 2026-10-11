@@ -7,7 +7,7 @@ Each service validates a request against the real I2C bus clock and refuses what
 so a rejected change is reported here with the service's own reason and nothing is half applied.
 
     sensor_rate.py show
-    sensor_rate.py set imu --odr 1660 [--batch-ms 5]
+    sensor_rate.py set imu [--odr 1660] [--stream-hz 52] [--batch-ms 5]
     sensor_rate.py set power --hz 800
     sensor_rate.py preset max|default
     sensor_rate.py raw-capture --seconds 10 [--out DIR]
@@ -30,9 +30,11 @@ SSH_USER = "chenliangyu"
 FAN_API_PORT = 8766
 IMU_CONTROL = "http://127.0.0.1:8767"
 RAW_DIRECTORY = "/var/lib/pan-tilt-gimbal-imu-observer/raw"
+# Presets send the whole IMU triple so the result never depends on what was stored before; an
+# observer that predates stream_hz gets the same body without that key.
 PRESETS = {
-    "max": ({"odr_hz": 1660}, {"read_hz": 800}),
-    "default": ({"odr_hz": 52}, {"read_hz": 2}),
+    "max": ({"odr_hz": 1660, "stream_hz": 52, "batch_ms": 5}, {"read_hz": 800}),
+    "default": ({"odr_hz": 52, "stream_hz": 52, "batch_ms": 5}, {"read_hz": 2}),
 }
 
 
@@ -77,6 +79,13 @@ def power_call(host: str, path: str, body: object | None = None) -> dict:
         raise CliError(f"fan API unreachable: {exc.reason}") from None
 
 
+def imu_body_for(host: str, body: dict) -> dict:
+    """Drop `stream_hz` when the observer does not advertise it (an older release would answer 400)."""
+    if "stream_hz" in body and "supported_stream_hz" not in imu_call(host, "/settings"):
+        return {key: value for key, value in body.items() if key != "stream_hz"}
+    return body
+
+
 def show(host: str) -> dict:
     imu = imu_call(host, "/settings")
     power = power_call(host, "settings")["settings"]
@@ -119,7 +128,8 @@ def main(argv: list[str] | None = None) -> int:
     setter = commands.add_parser("set")
     targets = setter.add_subparsers(dest="target", required=True)
     imu = targets.add_parser("imu")
-    imu.add_argument("--odr", type=int, required=True, help="IMU output data rate in Hz")
+    imu.add_argument("--odr", type=int, help="IMU sensor output data rate in Hz")
+    imu.add_argument("--stream-hz", type=int, help="IMU delivery rate to SSE, analysis and the web charts")
     imu.add_argument("--batch-ms", type=int, help="FIFO drain period in milliseconds")
     power = targets.add_parser("power")
     power.add_argument("--hz", type=int, required=True, help="INA3221 read rate in Hz")
@@ -133,13 +143,17 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "show":
             result: object = show(args.host)
         elif args.command == "set" and args.target == "imu":
-            body = {"odr_hz": args.odr, **({"batch_ms": args.batch_ms} if args.batch_ms is not None else {})}
+            body = {key: value for key, value in (
+                ("odr_hz", args.odr), ("stream_hz", args.stream_hz), ("batch_ms", args.batch_ms),
+            ) if value is not None}
+            if not body:
+                parser.error("set imu needs at least one of --odr, --stream-hz, --batch-ms")
             result = imu_call(args.host, "/settings", body)
         elif args.command == "set":
             result = power_call(args.host, "settings", {"read_hz": args.hz})["settings"]
         elif args.command == "preset":
             imu_body, power_body = PRESETS[args.name]
-            result = {"imu": imu_call(args.host, "/settings", imu_body),
+            result = {"imu": imu_call(args.host, "/settings", imu_body_for(args.host, imu_body)),
                       "power": power_call(args.host, "settings", power_body)["settings"]}
         else:
             result = [str(path) for path in raw_capture(args.host, args.seconds, args.out)]

@@ -2,14 +2,16 @@
 
 Two read paths feed one downstream pipeline. The legacy polling loop (52 Hz) reads data-ready
 registers. The FIFO loop drains the sensor's hardware FIFO in short batches at up to 1.66 kHz,
-reconstructs per-sample times from the sample count, and averages sets down to a 52 Hz stream
-sample. Everything downstream (window summaries, SSE, experiment capture, release gates) keeps
-seeing the same 52 Hz samples; the full-rate sets are kept only in the short raw capture.
+reconstructs per-sample times from the sample count, and averages sets down to the operator-selected
+stream rate (`stream_hz`, default 52). Everything downstream (window summaries, SSE, experiment
+capture, release gates) sees that one stream; window sizes and thresholds follow it through
+`StreamTiming`. The full-rate sets are kept only in the short raw capture.
 """
 
 from __future__ import annotations
 
 import json
+import math
 import os
 import struct
 import threading
@@ -26,9 +28,13 @@ from gimbalctl.hardware.imu_fifo import (
     RAW_RECORD_HEADER,
     BoxcarReducer,
     FifoClock,
+    STREAM_HZ_CHOICES,
+    STREAM_SETTINGS_FILE,
     ImuRateSettings,
     save_rate_settings,
 )
+from gimbalctl.hardware.imu_timing import StreamTiming
+from gimbalctl.hardware.sensor_history import NAN, TieredHistory
 from imu_observer.config import BASELINE_WINDOW_SECONDS, RAW_CAPTURE_MAX_SECONDS
 
 POLL_SECONDS = 1.0 / (IMU_ODR_HZ * 2)
@@ -36,6 +42,14 @@ SUMMARY_PERIOD_SECONDS = 1.0
 HOUSEKEEPING_SECONDS = 0.05
 BASELINE_GYRO_RATE_AMBIGUITY_DPS = 3.0
 RAW_KEEP_FILES = 10
+HISTORY_FINE_ROWS = 26_000  # a minute of full stream rows at the highest delivery rate (416 Hz)
+HISTORY_SIGNALS = {"gyro": ("dps", slice(0, 3)), "accel": ("g", slice(3, 6))}
+HISTORY_AXES = ("x", "y", "z")
+HISTORY_COLUMNS = tuple(f"{signal}.{axis}" for signal in HISTORY_SIGNALS for axis in HISTORY_AXES)
+MAX_HISTORY_POINTS = 1000
+MAX_HISTORY_WINDOW_SECONDS = 3600.0
+MIN_SETTINGS_INTERVAL_SECONDS = 2.0  # a reconfigure restarts the sensor (about 0.2 s of no samples)
+EXPERIMENT_ACTIVE_STATES = {"preflight", "calibrating", "running", "stopping"}
 
 
 class SamplingMixin:
@@ -46,7 +60,12 @@ class SamplingMixin:
     def init_sampling(self, rate_settings: ImuRateSettings, settings_path: Path, bus_hz: int) -> None:
         self.rate_settings = rate_settings
         self.settings_path = settings_path
+        self.stream_settings_path = settings_path.with_name(STREAM_SETTINGS_FILE)
         self.bus_hz = bus_hz
+        self._timing = StreamTiming(rate_settings.stream_hz)
+        self._history = TieredHistory(HISTORY_COLUMNS, fine_rows=HISTORY_FINE_ROWS)
+        self._history_errors = 0
+        self._last_settings_change = -MIN_SETTINGS_INTERVAL_SECONDS
         self.reconfigure_event = threading.Event()
         self._control_lock = threading.Lock()
         self._raw_request: float | None = None
@@ -69,21 +88,84 @@ class SamplingMixin:
     def get_settings(self) -> dict[str, Any]:
         return {"status": "ok", **self.rate_settings.as_dict(), "bus_clock_hz": self.bus_hz,
                 "bus_occupancy_estimate": round(self.rate_settings.occupancy(self.bus_hz), 3),
-                "supported_odr_hz": sorted(ODR_NOMINAL_HZ)}
+                "supported_odr_hz": sorted(ODR_NOMINAL_HZ),
+                "supported_stream_hz": list(STREAM_HZ_CHOICES)}
 
-    def set_settings(self, payload: object) -> dict[str, Any]:
+    def _experiment_is_active(self) -> bool:
+        """True when the gimbal API reports a live experiment. An unreadable status does not block."""
+        latest, _history, _error = self.api.snapshot()
+        gimbal = latest.get("gimbal") if isinstance(latest, dict) else None
+        experiment = gimbal.get("experiment") if isinstance(gimbal, dict) else None
+        return isinstance(experiment, dict) and experiment.get("state") in EXPERIMENT_ACTIVE_STATES
+
+    def _refuse_if_busy(self) -> None:
         if self._capture_file is not None:
             raise PermissionError("an experiment capture is active; rates cannot change now")
+        if self._experiment_is_active():
+            raise PermissionError("an experiment is running; rates cannot change now")
+        with self._control_lock:
+            if self._raw_request is not None or self._raw_file is not None:
+                raise PermissionError("a raw capture is in progress; rates cannot change now")
+        wait = self._last_settings_change + MIN_SETTINGS_INTERVAL_SECONDS - time.monotonic()
+        if wait > 0:
+            raise PermissionError(f"rates were just changed; wait {wait:.1f} s")
+
+    def set_settings(self, payload: object) -> dict[str, Any]:
         new = ImuRateSettings.from_mapping(payload, base=self.rate_settings)
         new.validate_for_bus(self.bus_hz)
+        if new != self.rate_settings:
+            self._refuse_if_busy()
         with self._control_lock:
-            save_rate_settings(self.settings_path, new)
+            save_rate_settings(self.settings_path, new, stream_path=self.stream_settings_path)
             changed = new != self.rate_settings
             self.rate_settings = new
+            if changed:
+                self._last_settings_change = time.monotonic()
         if changed:
             self.journal.append("imu_rate_settings_changed", {**new.as_dict(), "bus_clock_hz": self.bus_hz})
             self.reconfigure_event.set()
         return self.get_settings()
+
+    def get_history(self, query: dict[str, str]) -> dict[str, Any]:
+        """Chart history of one signal (gyro or accel) for the web page; see `TieredHistory.read`."""
+        unknown = set(query) - {"window", "max_points", "since", "signal"}
+        if unknown:
+            raise ValueError(f"unknown parameter(s): {', '.join(sorted(unknown))}")
+        signal = query.get("signal", "gyro")
+        if signal not in HISTORY_SIGNALS:
+            raise ValueError(f"signal must be one of {list(HISTORY_SIGNALS)}")
+        try:
+            window = float(query.get("window", "60"))
+            max_points = int(query.get("max_points", "600"))
+            since = float(query["since"]) if "since" in query else None
+        except ValueError:
+            raise ValueError("window and since must be numbers and max_points an integer") from None
+        if not 0 < window <= MAX_HISTORY_WINDOW_SECONDS:
+            raise ValueError(f"window must be 0..{MAX_HISTORY_WINDOW_SECONDS:g} seconds")
+        if not 1 <= max_points <= MAX_HISTORY_POINTS:
+            raise ValueError(f"max_points must be 1..{MAX_HISTORY_POINTS}")
+        if since is not None and not math.isfinite(since):
+            raise ValueError("since must be a finite time")
+        unit, _columns = HISTORY_SIGNALS[signal]
+        names = [f"{signal}.{axis}" for axis in HISTORY_AXES]
+        read = self._history.read(window=window, max_points=max_points, since=since, columns=names)
+        return {
+            "status": "ok",
+            "source_id": self.sample_stream.source_id,
+            "server_monotonic": time.monotonic(),
+            "stream_hz": self.sample_stream.stream_hz,
+            "rate_epoch": self.sample_stream.rate_epoch,
+            "signal": signal,
+            "unit": unit,
+            "axes": list(HISTORY_AXES),
+            "tier": read["tier"],
+            "cursor": read["last_t"] if read["last_t"] is not None else since,
+            "t": read["t"],
+            "series": {
+                axis: {key: read[key][f"{signal}.{axis}"] for key in ("mean", "min", "max")}
+                for axis in HISTORY_AXES
+            },
+        }
 
     def start_raw_capture(self, payload: object) -> dict[str, Any]:
         if not isinstance(payload, dict) or set(payload) - {"seconds"}:
@@ -114,6 +196,7 @@ class SamplingMixin:
             "bus_occupancy_estimate": round(self.rate_settings.occupancy(self.bus_hz), 3),
             "fifo": stats,
             "process_cpu_percent": self._cpu_percent,
+            "history_errors": self._history_errors,
             "raw_capture": self.raw_capture_status(),
         }
 
@@ -121,12 +204,14 @@ class SamplingMixin:
 
     def _begin_windows(self) -> None:
         self._window_start = time.monotonic()
-        self._latest_1s: deque[ImuSample] = deque(maxlen=104)
-        self._baseline_window: deque[ImuSample] = deque(maxlen=520)
+        self._timing = StreamTiming(self.rate_settings.stream_hz)
+        self._latest_1s: deque[ImuSample] = deque(maxlen=self._timing.summary_window_samples)
+        self._baseline_window: deque[ImuSample] = deque(maxlen=self._timing.baseline_window_samples)
 
     def _ingest(self, sample: ImuSample) -> None:
         self.recent_raw.append(sample)
         self.sample_stream.publish(sample)
+        self._record_history(sample)
         self._capture_imu_sample(sample)
         self._latest_1s.append(sample)
         self._baseline_window.append(sample)
@@ -135,6 +220,15 @@ class SamplingMixin:
             self.last_gyro_sample_monotonic = sample.gyro_monotonic
         if sample.accel_monotonic is not None:
             self.last_accel_sample_monotonic = sample.accel_monotonic
+
+    def _record_history(self, sample: ImuSample) -> None:
+        """Best effort: a history failure is counted and never interrupts sampling."""
+        try:
+            gyro = sample.gyro_dps if sample.gyro_dps is not None else (NAN, NAN, NAN)
+            accel = sample.accel_g if sample.accel_g is not None else (NAN, NAN, NAN)
+            self._history.append(sample.monotonic, (*gyro, *accel))
+        except Exception:  # noqa: BLE001
+            self._history_errors += 1
 
     def _close_window_if_due(self, now: float) -> None:
         if now < self._window_start + SUMMARY_PERIOD_SECONDS:
@@ -180,7 +274,7 @@ class SamplingMixin:
         self._latest_1s.clear()
         self._baseline_window = deque(
             (item for item in self._baseline_window if now - item.monotonic <= BASELINE_WINDOW_SECONDS),
-            maxlen=520,
+            maxlen=self._timing.baseline_window_samples,
         )
         self._window_start = now
 

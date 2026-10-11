@@ -26,6 +26,14 @@ GPIO17_READBACK_MAX_BYTES = 512
 GPIO17_READBACK_TIMEOUT_SECONDS = 1.0
 IMU_MIN_SAMPLE_RATE_HZ = 45.0
 IMU_MAX_SAMPLE_RATE_HZ = 58.0
+# Acceptance band per delivery rate the observer reports in `rate.stream_hz`: the historical 52 Hz
+# band, and +-15% around the measured clock (nominal * 1.0133) for the faster rates. Mirrors
+# gimbalctl.hardware.imu_timing (a test keeps the two equal); no status means the 52 Hz contract.
+IMU_STREAM_BANDS = {
+    52: (IMU_MIN_SAMPLE_RATE_HZ, IMU_MAX_SAMPLE_RATE_HZ),
+    **{hz: (nominal * 1.0133 * 0.85, nominal * 1.0133 * 1.15)
+       for hz, nominal in ((104, 104.1667), (208, 208.3333), (416, 416.6667))},
+}
 IMU_MAX_SAMPLE_AGE_SECONDS = 0.15
 IMU_MAX_STATUS_AGE_SECONDS = 2.5
 COMPONENTS: dict[str, dict[str, Any]] = {
@@ -75,6 +83,14 @@ COMPONENTS: dict[str, dict[str, Any]] = {
             "web/motor/stop.mjs",
             "web/motor/trajectory-charts.mjs",
             "web/motor/trajectory-model.mjs",
+            "web/sensors.html",
+            "web/sensors/clock.mjs",
+            "web/sensors/imu-panel.mjs",
+            "web/sensors/page.mjs",
+            "web/sensors/power-panel.mjs",
+            "web/sensors/rate-controls.mjs",
+            "web/sensors/sensors.css",
+            "web/sensors/source.mjs",
             "web/shell.css",
             "web/shell.mjs",
             "web/system.html",
@@ -92,9 +108,12 @@ COMPONENTS: dict[str, dict[str, Any]] = {
             "web/system/verdict.mjs",
             "web/ui/chart.mjs",
             "web/ui/controls.mjs",
+            "web/ui/decimate.mjs",
             "web/ui/dom.mjs",
             "web/ui/format.mjs",
             "web/ui/legend.mjs",
+            "web/ui/live-chart.mjs",
+            "web/ui/ring.mjs",
             "web/ui/tile.mjs",
             "src/gimbalctl/panel/imu_stream.py",
             "src/gimbalctl/panel/web_assets.py",
@@ -290,6 +309,7 @@ COMPONENTS: dict[str, dict[str, Any]] = {
             "src/gimbalctl/motion/axis_calibration.py",
             "src/gimbalctl/hardware/i2c_budget.py", "src/gimbalctl/hardware/imu.py",
             "src/gimbalctl/hardware/imu_fifo.py", "src/gimbalctl/hardware/imu_stream.py",
+            "src/gimbalctl/hardware/imu_timing.py", "src/gimbalctl/hardware/sensor_history.py",
             "src/gimbalctl/service/release_identity.py",
             "tools/gimbal_imu_observer.py",
             "tools/imu_observer/__init__.py",
@@ -322,6 +342,7 @@ COMPONENTS: dict[str, dict[str, Any]] = {
             "src/gimbalctl/hardware/fan_pins.py",
             "src/gimbalctl/hardware/i2c_budget.py",
             "src/gimbalctl/hardware/power_monitor.py",
+            "src/gimbalctl/hardware/sensor_history.py",
             "src/gimbalctl/hardware/gpio.py",
             "src/gimbalctl/service/release_identity.py",
             "tools/gimbal_fan_api.py",
@@ -708,6 +729,9 @@ def _health(component: str, unit: dict[str, str]) -> dict[str, Any]:
             and math.isfinite(status_monotonic)
             else float("inf")
         )
+        rate = status.get("rate")
+        stream_hz = rate.get("stream_hz") if isinstance(rate, dict) else None
+        band_low, band_high = IMU_STREAM_BANDS.get(stream_hz if type(stream_hz) is int else 52, IMU_STREAM_BANDS[52])
         fresh = (
             state == "sampling_52hz"
             and isinstance(sample_age, (int, float))
@@ -718,11 +742,11 @@ def _health(component: str, unit: dict[str, str]) -> dict[str, Any]:
             and isinstance(gyro_rate, (int, float))
             and not isinstance(gyro_rate, bool)
             and math.isfinite(gyro_rate)
-            and IMU_MIN_SAMPLE_RATE_HZ <= gyro_rate <= IMU_MAX_SAMPLE_RATE_HZ
+            and band_low <= gyro_rate <= band_high
             and isinstance(accel_rate, (int, float))
             and not isinstance(accel_rate, bool)
             and math.isfinite(accel_rate)
-            and IMU_MIN_SAMPLE_RATE_HZ <= accel_rate <= IMU_MAX_SAMPLE_RATE_HZ
+            and band_low <= accel_rate <= band_high
         )
         healthy = fresh
         return {"healthy": healthy, "status": state or "unavailable", "fresh": fresh}

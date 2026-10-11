@@ -419,6 +419,7 @@ def test_motor_power_source_sums_the_motor_channels_and_is_blind_without_a_monit
 class FakePowerMonitor:
     def __init__(self) -> None:
         self.read_hz = 2
+        self.cooling_down = False
 
     def status(self) -> dict[str, object]:
         return {"available": True, "rate": self.settings_view()}
@@ -429,6 +430,8 @@ class FakePowerMonitor:
     def update_settings(self, payload: object) -> dict[str, object]:
         if not isinstance(payload, dict) or payload.get("read_hz") not in (2, 800):
             raise ValueError("read_hz must be one of [2, 800]")
+        if self.cooling_down:
+            raise PermissionError("read rate was just changed; wait 1.0 s")
         self.read_hz = payload["read_hz"]
         return self.settings_view()
 
@@ -436,6 +439,11 @@ class FakePowerMonitor:
         if count > 2048:
             raise ValueError("count must be 1..2048")
         return {"shunt_counts": [[1, 2, 3]] * min(count, 3)}
+
+    def history(self, *, window: float, max_points: int, since: float | None, signal: str) -> dict[str, object]:
+        if signal not in ("amps", "volts", "watts"):
+            raise ValueError("signal must be one of ['amps', 'volts', 'watts']")
+        return {"signal": signal, "window": window, "max_points": max_points, "since": since, "t": []}
 
 
 def _power_server(monitor: object | None):
@@ -488,3 +496,32 @@ def test_power_monitor_endpoints_report_unavailable_without_a_monitor() -> None:
         server.shutdown()
         thread.join(timeout=1)
         server.server_close()
+
+
+def test_power_monitor_history_endpoint_passes_the_query_and_reports_bad_requests() -> None:
+    server, thread = _power_server(FakePowerMonitor())
+    base = f"http://127.0.0.1:{server.server_port}/api/power-monitor"
+    try:
+        status, document = _request(f"{base}/history?window=30&max_points=100&since=12.5&signal=amps")
+        assert status == 200 and (document["window"], document["max_points"], document["since"]) == (30.0, 100, 12.5)
+        assert _request(f"{base}/history")[1]["signal"] == "watts"  # defaults
+        assert _request(f"{base}/history?signal=ohms")[0] == 400
+        assert _request(f"{base}/history?window=abc")[0] == 400
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+
+def test_a_too_soon_rate_change_is_a_409_with_the_reason() -> None:
+    monitor = FakePowerMonitor()
+    server, thread = _power_server(monitor)
+    base = f"http://127.0.0.1:{server.server_port}/api/power-monitor"
+    try:
+        monitor.cooling_down = True
+        status, document = _request(f"{base}/settings", {"read_hz": 800})
+        assert status == 409 and "wait" in document["message"]
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)

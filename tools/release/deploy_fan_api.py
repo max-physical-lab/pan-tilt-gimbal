@@ -68,6 +68,7 @@ ARTIFACT_PATHS = (
     "src/gimbalctl/hardware/fan_pins.py",
     "src/gimbalctl/hardware/i2c_budget.py",
     "src/gimbalctl/hardware/power_monitor.py",
+    "src/gimbalctl/hardware/sensor_history.py",
     "src/gimbalctl/hardware/gpio.py",
     "src/gimbalctl/service/release_identity.py",
     "tools/gimbal_fan_api.py",

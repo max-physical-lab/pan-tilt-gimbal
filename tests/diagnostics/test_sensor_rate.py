@@ -35,15 +35,46 @@ def test_a_refused_imu_request_reports_the_services_reason(monkeypatch) -> None:
 
 def test_preset_max_sets_both_devices_and_default_restores_the_legacy_rates(monkeypatch, capsys) -> None:
     calls: list[tuple[str, object]] = []
-    monkeypatch.setattr(sensor_rate, "imu_call", lambda host, path, body=None: calls.append(("imu", body)) or {"ok": 1})
+
+    def fake_imu(host, path, body=None):
+        calls.append(("imu", body))
+        return {"ok": 1, "supported_stream_hz": [52, 104]}
+
+    monkeypatch.setattr(sensor_rate, "imu_call", fake_imu)
     monkeypatch.setattr(
         sensor_rate, "power_call",
         lambda host, path, body=None: calls.append(("power", body)) or {"settings": {"read_hz": body["read_hz"]}},
     )
     assert sensor_rate.main(["preset", "max"]) == 0
     assert sensor_rate.main(["preset", "default"]) == 0
-    assert calls == [("imu", {"odr_hz": 1660}), ("power", {"read_hz": 800}),
-                     ("imu", {"odr_hz": 52}), ("power", {"read_hz": 2})]
+    sent = [item for item in calls if item[1] is not None]
+    assert sent == [("imu", {"odr_hz": 1660, "stream_hz": 52, "batch_ms": 5}), ("power", {"read_hz": 800}),
+                    ("imu", {"odr_hz": 52, "stream_hz": 52, "batch_ms": 5}), ("power", {"read_hz": 2})]
+    capsys.readouterr()
+
+
+def test_presets_omit_stream_hz_for_an_observer_that_predates_it(monkeypatch, capsys) -> None:
+    sent: list[object] = []
+
+    def old_observer(host, path, body=None):
+        if body is not None:
+            sent.append(body)
+        return {"ok": 1}
+
+    monkeypatch.setattr(sensor_rate, "imu_call", old_observer)
+    monkeypatch.setattr(sensor_rate, "power_call", lambda *_a, **_k: {"settings": {}})
+    assert sensor_rate.main(["preset", "max"]) == 0
+    assert sent == [{"odr_hz": 1660, "batch_ms": 5}]
+    capsys.readouterr()
+
+
+def test_set_imu_sends_only_the_given_keys_and_needs_at_least_one(monkeypatch, capsys) -> None:
+    sent: list[object] = []
+    monkeypatch.setattr(sensor_rate, "imu_call", lambda host, path, body=None: sent.append(body) or {"ok": 1})
+    assert sensor_rate.main(["set", "imu", "--stream-hz", "208"]) == 0
+    assert sent == [{"stream_hz": 208}]
+    with pytest.raises(SystemExit):
+        sensor_rate.main(["set", "imu"])
     capsys.readouterr()
 
 

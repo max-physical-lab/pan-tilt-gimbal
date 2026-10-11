@@ -3,7 +3,7 @@
  * series: {axis: 'left'|'right', color, points: [{x, y}], marker?: 'circle'|'square'|null}
  * axes:   {x: {label, range?}, left: {label, range?, zero?}, right?: {label, range?, zero?}}
  * A series draws a line when marker is null, otherwise markers only. Colours come from CSS tokens.
- * Optional: series {dash, width, over: {limit, color}} (segments beyond ±limit are redrawn in the
+ * Optional: series {band: true, alpha} draws a filled min–max envelope from points {x, lo, hi}; series {dash, width, over: {limit, color}} (segments beyond ±limit are redrawn in the
  * alert colour); axes.x.ticks/format override the x tick positions and labels; axes.x.hidden drops the x ticks/label (stacked panels); spec {hlines: [{axis, y, color, dash, label}], vlines: [{x, color, label}]}.
  */
 export const ALERT_COLOR = '#d62728';
@@ -24,7 +24,7 @@ function extent(series, axis, key, zero = false) {
   let hi = -Infinity;
   for (const s of series) {
     if (s.axis !== axis) continue;
-    for (const p of s.points) if (p[key] != null) { lo = Math.min(lo, p[key]); hi = Math.max(hi, p[key]); }
+    for (const p of s.points) for (const v of s.band && key === 'y' ? [p.lo, p.hi] : [p[key]]) if (v != null) { lo = Math.min(lo, v); hi = Math.max(hi, v); }
   }
   if (lo === Infinity) return [0, 1];
   if (zero) lo = Math.min(0, lo);
@@ -107,7 +107,28 @@ export function drawChart(canvas, spec) {
   ctx.restore();
 }
 
+/** Min–max envelope: s.band with points {x, lo, hi}, filled translucent; a null lo/hi breaks the band. */
+function drawBand(ctx, s, px, py) {
+  ctx.fillStyle = s.color;
+  ctx.globalAlpha = s.alpha ?? 0.22;
+  let run = [];
+  const flush = () => {
+    if (run.length > 1) {
+      ctx.beginPath();
+      run.forEach((p, index) => (index ? ctx.lineTo(px(p.x), py(s.axis, p.hi)) : ctx.moveTo(px(p.x), py(s.axis, p.hi))));
+      for (let index = run.length - 1; index >= 0; index -= 1) ctx.lineTo(px(run[index].x), py(s.axis, run[index].lo));
+      ctx.closePath();
+      ctx.fill();
+    }
+    run = [];
+  };
+  for (const p of s.points) { if (p.lo == null || p.hi == null) flush(); else run.push(p); }
+  flush();
+  ctx.globalAlpha = 1;
+}
+
 function drawSeries(ctx, s, px, py) {
+  if (s.band) { drawBand(ctx, s, px, py); return; }
   ctx.lineWidth = s.width || 1.6;
   ctx.strokeStyle = s.color;
   ctx.setLineDash(s.dash || []);

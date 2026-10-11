@@ -33,7 +33,12 @@ ODR_NOMINAL_HZ: dict[int, float] = {
 # Measured on the gimbal's part: the sensor clock runs this much above the datasheet nominal.
 ODR_CLOCK_RATIO = 1.0133
 POLL_ODR_HZ = 52  # the legacy data-ready polling mode; every faster rate uses the FIFO
-STREAM_NOMINAL_HZ = ODR_NOMINAL_HZ[POLL_ODR_HZ]
+DEFAULT_STREAM_HZ = 52
+STREAM_HZ_CHOICES = (52, 104, 208, 416)  # delivery rates operators may select; never below 52
+# Every ODR is the 1666.67 Hz base divided by a power of two, so ODR/stream is an exact integer that
+# is read from this table rather than from the rounded nominal frequencies.
+RATE_STEPS: dict[int, int] = {52: 1, 104: 2, 208: 4, 416: 8, 833: 16, 1660: 32}
+STREAM_SETTINGS_FILE = "stream-settings.json"
 SET_WORDS = 6
 SET_BYTES = 12
 MIN_BATCH_MS = 2
@@ -49,6 +54,7 @@ OFFSET_SLEW_PER_SET = 0.0005  # fraction of a set period the clock offset may mo
 class ImuRateSettings:
     odr_hz: int = POLL_ODR_HZ
     batch_ms: int = DEFAULT_BATCH_MS
+    stream_hz: int = DEFAULT_STREAM_HZ
 
     def __post_init__(self) -> None:
         if self.odr_hz not in ODR_CODES:
@@ -57,6 +63,12 @@ class ImuRateSettings:
             raise ValueError("batch_ms must be an integer")
         if not MIN_BATCH_MS <= self.batch_ms <= MAX_BATCH_MS:
             raise ValueError(f"batch_ms must be {MIN_BATCH_MS}..{MAX_BATCH_MS}")
+        if isinstance(self.stream_hz, bool) or not isinstance(self.stream_hz, int):
+            raise ValueError("stream_hz must be an integer")
+        if self.stream_hz not in STREAM_HZ_CHOICES:
+            raise ValueError(f"stream_hz must be one of {list(STREAM_HZ_CHOICES)}")
+        if self.stream_hz > self.odr_hz:
+            raise ValueError(f"stream_hz {self.stream_hz} cannot exceed odr_hz {self.odr_hz}; lower stream_hz too")
 
     @property
     def mode(self) -> str:
@@ -68,12 +80,17 @@ class ImuRateSettings:
 
     @property
     def decimation(self) -> int:
-        """Sets averaged into one 52 Hz stream sample (1 for the polling mode)."""
-        return max(1, round(ODR_NOMINAL_HZ[self.odr_hz] / STREAM_NOMINAL_HZ))
+        """Sets averaged into one stream sample (1 when the sensor already runs at the stream rate)."""
+        return RATE_STEPS[self.odr_hz] // RATE_STEPS[self.stream_hz]
 
     @property
     def effective_hz(self) -> float:
         return ODR_NOMINAL_HZ[self.odr_hz] * ODR_CLOCK_RATIO
+
+    @property
+    def stream_effective_hz(self) -> float:
+        """Measured delivery rate: the sensor clock runs slightly above its nominal ODR."""
+        return self.effective_hz / self.decimation
 
     def occupancy(self, bus_hz: int) -> float:
         if self.mode == "poll":
@@ -90,43 +107,80 @@ class ImuRateSettings:
             "odr_hz": self.odr_hz,
             "batch_ms": self.batch_ms,
             "mode": self.mode,
+            "stream_hz": self.stream_hz,
             "stream_decimation": self.decimation,
             "expected_odr_hz": round(self.effective_hz, 2),
+            "expected_stream_hz": round(self.stream_effective_hz, 2),
         }
 
     @classmethod
     def from_mapping(cls, raw: object, *, base: "ImuRateSettings | None" = None) -> "ImuRateSettings":
         if not isinstance(raw, dict):
             raise ValueError("settings must be a JSON object")
-        unknown = set(raw) - {"odr_hz", "batch_ms"}
+        unknown = set(raw) - {"odr_hz", "batch_ms", "stream_hz"}
         if unknown:
             raise ValueError(f"unknown setting(s): {', '.join(sorted(unknown))}")
         base = base or cls()
         odr = raw.get("odr_hz", base.odr_hz)
         if isinstance(odr, bool) or not isinstance(odr, int):
             raise ValueError("odr_hz must be an integer")
-        return cls(odr_hz=odr, batch_ms=raw.get("batch_ms", base.batch_ms))
+        return cls(
+            odr_hz=odr,
+            batch_ms=raw.get("batch_ms", base.batch_ms),
+            stream_hz=raw.get("stream_hz", base.stream_hz),
+        )
 
 
-def load_rate_settings(path: Path, default: ImuRateSettings | None = None) -> ImuRateSettings:
-    """Persisted settings, or the default when none were ever saved. A corrupt file is an error."""
+def load_rate_settings(
+    path: Path,
+    default: ImuRateSettings | None = None,
+    *,
+    stream_path: Path | None = None,
+) -> ImuRateSettings:
+    """Persisted settings, or the default when none were ever saved. A corrupt rate file is an error.
+
+    The sensor rate lives in `path` (the two keys older releases read, tolerated here if extra keys
+    appear) and the delivery rate in `stream_path`, a file older releases never open, so rolling back
+    to a release without `stream_hz` returns to 52 Hz instead of crash-looping on an unknown key. The
+    delivery rate is a safe lower-rate preference, so an unreadable or inconsistent stream file falls
+    back to the default rather than keeping the observer from starting.
+    """
     try:
         text = path.read_text(encoding="utf-8")
     except FileNotFoundError:
-        return default or ImuRateSettings()
-    return ImuRateSettings.from_mapping(json.loads(text))
+        base = default or ImuRateSettings()
+    else:
+        raw = json.loads(text)
+        if not isinstance(raw, dict):
+            raise ValueError("settings must be a JSON object")
+        base = ImuRateSettings.from_mapping({key: raw[key] for key in ("odr_hz", "batch_ms") if key in raw})
+    if stream_path is None:
+        return base
+    try:
+        stored = json.loads(stream_path.read_text(encoding="utf-8"))
+        return ImuRateSettings.from_mapping({"stream_hz": stored["stream_hz"]}, base=base)
+    except (OSError, ValueError, KeyError, TypeError):
+        return ImuRateSettings.from_mapping({"stream_hz": DEFAULT_STREAM_HZ}, base=base)
 
 
-def save_rate_settings(path: Path, settings: ImuRateSettings) -> None:
+def _write_json_atomic(path: Path, document: dict[str, object]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    payload = json.dumps({"odr_hz": settings.odr_hz, "batch_ms": settings.batch_ms}) + "\n"
     descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
-        handle.write(payload)
+        handle.write(json.dumps(document) + "\n")
         handle.flush()
         os.fsync(handle.fileno())
     temporary.replace(path)
+
+
+def save_rate_settings(path: Path, settings: ImuRateSettings, *, stream_path: Path | None = None) -> None:
+    """Persist both files; a crash between them is safe because an inconsistent pair loads as 52 Hz."""
+    if stream_path is not None and settings.stream_hz != DEFAULT_STREAM_HZ:
+        _write_json_atomic(stream_path, {"stream_hz": settings.stream_hz})
+    _write_json_atomic(path, {"odr_hz": settings.odr_hz, "batch_ms": settings.batch_ms})
+    if stream_path is not None and settings.stream_hz == DEFAULT_STREAM_HZ:
+        stream_path.unlink(missing_ok=True)
 
 
 def decode_fifo_sets(block: bytes) -> list[tuple[int, int, int, int, int, int]]:
@@ -293,7 +347,11 @@ __all__ = [
     "BoxcarReducer",
     "FifoClock",
     "ImuRateSettings",
+    "DEFAULT_STREAM_HZ",
     "ODR_CODES",
+    "RATE_STEPS",
+    "STREAM_HZ_CHOICES",
+    "STREAM_SETTINGS_FILE",
     "decode_fifo_sets",
     "load_rate_settings",
     "read_raw_capture",

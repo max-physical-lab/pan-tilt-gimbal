@@ -575,3 +575,11 @@ def test_status_table_suggests_the_installed_commit_as_plan_base(capsys) -> None
     )
 
     assert f"plan --base {'b' * 12} --component tft-status-deployer" in capsys.readouterr().out
+
+
+def test_the_helper_imu_band_matches_the_observers_own_stream_timing() -> None:
+    from gimbalctl.hardware.imu_timing import StreamTiming
+    from tools.release import runtime_status
+
+    for hz in (52, 104, 208, 416):
+        assert runtime_status.IMU_STREAM_BANDS[hz] == pytest.approx(StreamTiming(hz).gate_band_hz)

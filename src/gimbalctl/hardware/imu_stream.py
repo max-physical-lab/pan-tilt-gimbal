@@ -10,18 +10,19 @@ import queue
 import threading
 import time
 from typing import Any, Protocol
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 import uuid
 
-from gimbalctl.hardware.imu import IMU_SAMPLE_PERIOD_SECONDS, ImuSample
+from gimbalctl.hardware.imu import ImuSample
+from gimbalctl.hardware.imu_fifo import DEFAULT_STREAM_HZ, STREAM_HZ_CHOICES
+from gimbalctl.hardware.imu_timing import REFERENCE_STREAM_HZ, StreamTiming
 
 
 DEFAULT_STREAM_HOST = "127.0.0.1"
 DEFAULT_STREAM_PORT = 8767
-SUBSCRIBER_QUEUE_SIZE = 128
+SUBSCRIBER_QUEUE_SIZE = 128  # queued samples per subscriber at the 52 Hz reference rate; scales with stream_hz
 MAX_SUBSCRIBERS = 8
 SSE_HEARTBEAT_SECONDS = 10.0
-SAMPLE_GAP_FACTOR = 1.5
 MAX_CONTROL_BODY_BYTES = 1024
 
 
@@ -43,6 +44,8 @@ class StreamControl(Protocol):
 
     def raw_capture_status(self) -> dict[str, Any]: ...
 
+    def get_history(self, query: dict[str, str]) -> dict[str, Any]: ...
+
 
 class StreamUnavailable(RuntimeError):
     """The bounded live stream cannot accept another subscriber."""
@@ -54,6 +57,11 @@ class ImuSampleBroadcaster:
     Each browser subscriber has an independent bounded queue. A slow reader
     loses only its oldest queued samples; the sensor owner never waits for a
     network client, and the skipped sequence numbers make loss observable.
+
+    The stream rate is operator-selectable. Queue depth and the lost-sample estimate follow it, and
+    `rate_epoch` in every event lets a client notice that the rate changed under it. A subscriber
+    queue is allocated once at the largest depth (a `queue.Queue` cannot grow); the live limit that
+    decides when the oldest sample is dropped is what follows the rate.
     """
 
     def __init__(
@@ -62,17 +70,18 @@ class ImuSampleBroadcaster:
         queue_size: int = SUBSCRIBER_QUEUE_SIZE,
         max_subscribers: int = MAX_SUBSCRIBERS,
         source_id: str | None = None,
+        stream_hz: int = DEFAULT_STREAM_HZ,
     ) -> None:
         if queue_size < 1 or max_subscribers < 1:
             raise ValueError("stream limits must be positive")
         self.queue_size = queue_size
+        self._queue_capacity = queue_size * (max(STREAM_HZ_CHOICES) // REFERENCE_STREAM_HZ)
         self.max_subscribers = max_subscribers
         self.source_id = source_id or uuid.uuid4().hex
         self._lock = threading.Lock()
         self._subscribers: set[queue.Queue[tuple[dict[str, Any], int]]] = set()
-        self._rate_timestamps: deque[float] = deque(maxlen=104)
-        self._gyro_timestamps: deque[float] = deque(maxlen=104)
-        self._accel_timestamps: deque[float] = deque(maxlen=104)
+        self._rate_epoch = 0
+        self._apply_timing(StreamTiming(stream_hz))
         self._sequence = 0
         self._sample_count = 0
         self._last_sample_at: float | None = None
@@ -80,6 +89,33 @@ class ImuSampleBroadcaster:
         self._last_accel_at: float | None = None
         self._gyro_gap_estimate = 0
         self._accel_gap_estimate = 0
+
+    def _apply_timing(self, timing: StreamTiming) -> None:
+        """Size every rate-dependent structure for `timing`; the caller holds the lock or is constructing."""
+        self._timing = timing
+        self._queue_limit = max(1, self.queue_size * timing.stream_hz // REFERENCE_STREAM_HZ)
+        self._rate_timestamps = deque(maxlen=timing.rate_window_samples)
+        self._gyro_timestamps = deque(maxlen=timing.rate_window_samples)
+        self._accel_timestamps = deque(maxlen=timing.rate_window_samples)
+
+    @property
+    def stream_hz(self) -> int:
+        return self._timing.stream_hz
+
+    @property
+    def rate_epoch(self) -> int:
+        return self._rate_epoch
+
+    def set_stream_rate(self, stream_hz: int) -> None:
+        """Adopt a new delivery rate. The change is a deliberate discontinuity, not lost data."""
+        timing = StreamTiming(stream_hz)
+        with self._lock:
+            if timing == self._timing:
+                return
+            self._apply_timing(timing)
+            self._rate_epoch += 1
+            self._last_gyro_at = None
+            self._last_accel_at = None
 
     def publish(self, sample: ImuSample, *, timestamp_ms: float | None = None) -> dict[str, Any]:
         """Publish one actual sensor sample and return its wire payload."""
@@ -91,13 +127,13 @@ class ImuSampleBroadcaster:
             self._rate_timestamps.append(sample.monotonic)
             if sample.gyro_monotonic is not None:
                 self._gyro_gap_estimate += _estimate_missing_samples(
-                    self._last_gyro_at, sample.gyro_monotonic,
+                    self._last_gyro_at, sample.gyro_monotonic, self._timing,
                 )
                 self._last_gyro_at = sample.gyro_monotonic
                 self._gyro_timestamps.append(sample.gyro_monotonic)
             if sample.accel_monotonic is not None:
                 self._accel_gap_estimate += _estimate_missing_samples(
-                    self._last_accel_at, sample.accel_monotonic,
+                    self._last_accel_at, sample.accel_monotonic, self._timing,
                 )
                 self._last_accel_at = sample.accel_monotonic
                 self._accel_timestamps.append(sample.accel_monotonic)
@@ -116,10 +152,12 @@ class ImuSampleBroadcaster:
                 "accel_rate_hz": _observed_rate(self._accel_timestamps),
                 "gyro_gap_estimate": self._gyro_gap_estimate,
                 "accel_gap_estimate": self._accel_gap_estimate,
+                "stream_hz": self._timing.stream_hz,
+                "rate_epoch": self._rate_epoch,
             }
             for subscriber in tuple(self._subscribers):
                 dropped = 0
-                if subscriber.full():
+                if subscriber.qsize() >= self._queue_limit:
                     try:
                         subscriber.get_nowait()
                         dropped = 1
@@ -143,7 +181,7 @@ class ImuSampleBroadcaster:
         with self._lock:
             if len(self._subscribers) >= self.max_subscribers:
                 raise StreamUnavailable("subscriber_limit_reached")
-            subscriber: queue.Queue[tuple[dict[str, Any], int]] = queue.Queue(self.queue_size)
+            subscriber: queue.Queue[tuple[dict[str, Any], int]] = queue.Queue(self._queue_capacity)
             subscriber.dropped_samples = 0  # type: ignore[attr-defined]
             self._subscribers.add(subscriber)
             return subscriber
@@ -167,17 +205,19 @@ class ImuSampleBroadcaster:
                 "accel_gap_estimate": self._accel_gap_estimate,
                 "subscriber_count": len(self._subscribers),
                 "last_sample_monotonic": self._last_sample_at,
+                "stream_hz": self._timing.stream_hz,
+                "rate_epoch": self._rate_epoch,
             }
 
 
-def _estimate_missing_samples(previous: float | None, current: float) -> int:
-    """Estimate ODR slots overwritten before polling; never claim exact hardware loss."""
+def _estimate_missing_samples(previous: float | None, current: float, timing: StreamTiming) -> int:
+    """Estimate stream slots that never arrived; never claim exact hardware loss."""
     if previous is None:
         return 0
     elapsed = current - previous
-    if elapsed <= IMU_SAMPLE_PERIOD_SECONDS * SAMPLE_GAP_FACTOR:
+    if elapsed <= timing.gap_seconds:
         return 0
-    return max(1, round(elapsed / IMU_SAMPLE_PERIOD_SECONDS) - 1)
+    return max(1, round(elapsed / timing.period_seconds) - 1)
 
 
 def create_imu_stream_server(
@@ -239,6 +279,10 @@ def create_imu_stream_server(
 
         def do_GET(self) -> None:  # noqa: N802
             path = urlsplit(self.path).path
+            if control is not None and path == "/history":
+                query = {key: values[0] for key, values in parse_qs(urlsplit(self.path).query).items()}
+                self._control(control.get_history, query)
+                return
             if control is not None and path in ("/settings", "/raw-capture"):
                 self._control(control.get_settings if path == "/settings" else control.raw_capture_status)
                 return

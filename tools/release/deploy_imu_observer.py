@@ -46,10 +46,14 @@ STREAM_URL = "http://127.0.0.1:8767/stream"
 MAX_ARCHIVE_BYTES = 8 * 1024 * 1024
 MAX_ARTIFACT_BYTES = 2 * 1024 * 1024
 MAX_BUNDLE_BYTES = 6 * 1024 * 1024
-MIN_SAMPLE_RATE_HZ = 45.0
+MIN_SAMPLE_RATE_HZ = 45.0  # the 52 Hz stream band; faster streams derive theirs in `_stream_gate`
 MAX_SAMPLE_RATE_HZ = 58.0
 MAX_ALLOWED_SAMPLE_GAP_SECONDS = 1.5 / 52.0
 MIN_SSE_SAMPLES_PER_CHANNEL = 20
+STREAM_HZ_CHOICES = (52, 104, 208, 416)  # mirrors gimbalctl.hardware.imu_fifo.STREAM_HZ_CHOICES (tested)
+STREAM_NOMINAL_HZ = {52: 52.0833, 104: 104.1667, 208: 208.3333, 416: 416.6667}
+STREAM_CLOCK_RATIO = 1.0133
+STREAM_GATE_TOLERANCE = 0.15
 SSE_PROBE_TIMEOUT_SECONDS = 4.0
 HEALTH_TIMEOUT_SECONDS = 18.0
 HEALTH_POLL_SECONDS = 0.25
@@ -71,6 +75,8 @@ ARTIFACT_PATHS = (
     "src/gimbalctl/hardware/imu.py",
     "src/gimbalctl/hardware/imu_fifo.py",
     "src/gimbalctl/hardware/imu_stream.py",
+    "src/gimbalctl/hardware/imu_timing.py",
+    "src/gimbalctl/hardware/sensor_history.py",
     "src/gimbalctl/service/release_identity.py",
     "tools/gimbal_imu_observer.py",
     "tools/imu_observer/__init__.py",
@@ -358,7 +364,28 @@ def _sensor_rates(status: dict[str, Any]) -> tuple[float | None, float | None]:
     )
 
 
+def _stream_gate(status: dict[str, Any]) -> tuple[float, float, float, int]:
+    """Rate band, largest sample gap and probe length for the stream rate the observer reports.
+
+    The observer publishes `rate.stream_hz`; a release that predates it (or a status without a valid
+    value) is judged at the historical 52 Hz contract. Mirrors `gimbalctl.hardware.imu_timing`.
+    """
+    rate = status.get("rate")
+    reported = rate.get("stream_hz") if isinstance(rate, dict) else None
+    hz = reported if reported in STREAM_HZ_CHOICES and not isinstance(reported, bool) else 52
+    if hz == 52:
+        return MIN_SAMPLE_RATE_HZ, MAX_SAMPLE_RATE_HZ, MAX_ALLOWED_SAMPLE_GAP_SECONDS, MIN_SSE_SAMPLES_PER_CHANNEL
+    effective = STREAM_NOMINAL_HZ[hz] * STREAM_CLOCK_RATIO
+    return (
+        effective * (1.0 - STREAM_GATE_TOLERANCE),
+        effective * (1.0 + STREAM_GATE_TOLERANCE),
+        1.5 / effective,
+        hz,
+    )
+
+
 def _sensor_is_fresh_at_52hz(status: dict[str, Any]) -> bool:
+    low, high, _gap, _probe = _stream_gate(status)
     gyro_rate, accel_rate = _sensor_rates(status)
     sample_age = status.get("sample_age_seconds")
     status_age = time.monotonic() - status.get("status_monotonic", -1) if isinstance(status.get("status_monotonic"), (int, float)) else float("inf")
@@ -369,8 +396,8 @@ def _sensor_is_fresh_at_52hz(status: dict[str, Any]) -> bool:
         and status_age <= 2.5
         and gyro_rate is not None
         and accel_rate is not None
-        and MIN_SAMPLE_RATE_HZ <= gyro_rate <= MAX_SAMPLE_RATE_HZ
-        and MIN_SAMPLE_RATE_HZ <= accel_rate <= MAX_SAMPLE_RATE_HZ
+        and low <= gyro_rate <= high
+        and low <= accel_rate <= high
     )
 
 
@@ -707,7 +734,7 @@ def _listener_is_loopback() -> bool:
     return ok and state == "managed"
 
 
-def _probe_sse_rates() -> dict[str, Any]:
+def _probe_sse_rates(min_samples: int = MIN_SSE_SAMPLES_PER_CHANNEL) -> dict[str, Any]:
     connection = http.client.HTTPConnection("127.0.0.1", 8767, timeout=SSE_PROBE_TIMEOUT_SECONDS)
     gyro_times: list[float] = []
     accel_times: list[float] = []
@@ -735,8 +762,8 @@ def _probe_sse_rates() -> dict[str, Any]:
             }
         deadline = time.monotonic() + SSE_PROBE_TIMEOUT_SECONDS
         while time.monotonic() < deadline and (
-            len(gyro_times) < MIN_SSE_SAMPLES_PER_CHANNEL
-            or len(accel_times) < MIN_SSE_SAMPLES_PER_CHANNEL
+            len(gyro_times) < min_samples
+            or len(accel_times) < min_samples
         ):
             line = response.readline()
             if not line:
@@ -850,7 +877,8 @@ def _runtime_checks(
     gyro_rate, accel_rate = _sensor_rates(status)
     if not stream_health:
         stream_health = _http_json(STREAM_HEALTH_URL, timeout=1.0)
-    sse = _probe_sse_rates()
+    low, high, max_gap_allowed, probe_samples = _stream_gate(status)
+    sse = _probe_sse_rates(probe_samples)
     preserved_after = _service_snapshot()
     motor_power_after = _api_motor_power_state()
     current = _current_target()
@@ -869,23 +897,23 @@ def _runtime_checks(
         "process_release_matches": identity.get("component") == "imu-observer" and identity.get("release_id") == rid and identity.get("process_id") == int(observer.get("MainPID", "0") or 0),
         "loaded_artifact_hashes_match": all(loaded.get(path) == digest for path, digest in expected_artifacts.items()),
         "sensor_state_ready": status.get("state") == "sampling_52hz" and _sensor_is_fresh_at_52hz(status),
-        "gyro_sample_rate_is_52hz": gyro_rate is not None and MIN_SAMPLE_RATE_HZ <= gyro_rate <= MAX_SAMPLE_RATE_HZ,
-        "accel_sample_rate_is_52hz": accel_rate is not None and MIN_SAMPLE_RATE_HZ <= accel_rate <= MAX_SAMPLE_RATE_HZ,
+        "gyro_sample_rate_is_52hz": gyro_rate is not None and low <= gyro_rate <= high,
+        "accel_sample_rate_is_52hz": accel_rate is not None and low <= accel_rate <= high,
         "sensor_gap_within_one_period_tolerance": (
             isinstance(gyro_max_gap, (int, float))
             and isinstance(accel_max_gap, (int, float))
-            and 0 < gyro_max_gap <= MAX_ALLOWED_SAMPLE_GAP_SECONDS
-            and 0 < accel_max_gap <= MAX_ALLOWED_SAMPLE_GAP_SECONDS
+            and 0 < gyro_max_gap <= max_gap_allowed
+            and 0 < accel_max_gap <= max_gap_allowed
             and isinstance(sse.get("gyro_max_gap_seconds"), (int, float))
-            and 0 < sse["gyro_max_gap_seconds"] <= MAX_ALLOWED_SAMPLE_GAP_SECONDS
+            and 0 < sse["gyro_max_gap_seconds"] <= max_gap_allowed
             and isinstance(sse.get("accel_max_gap_seconds"), (int, float))
-            and 0 < sse["accel_max_gap_seconds"] <= MAX_ALLOWED_SAMPLE_GAP_SECONDS
+            and 0 < sse["accel_max_gap_seconds"] <= max_gap_allowed
         ),
         "sensor_gap_estimates_are_zero": sensor_gap_estimates_zero,
-        "gyro_sse_stream_is_52hz": sse.get("gyro_rate_hz") is not None and MIN_SAMPLE_RATE_HZ <= sse["gyro_rate_hz"] <= MAX_SAMPLE_RATE_HZ and sse.get("gyro_samples", 0) >= MIN_SSE_SAMPLES_PER_CHANNEL,
-        "accel_sse_stream_is_52hz": sse.get("accel_rate_hz") is not None and MIN_SAMPLE_RATE_HZ <= sse["accel_rate_hz"] <= MAX_SAMPLE_RATE_HZ and sse.get("accel_samples", 0) >= MIN_SSE_SAMPLES_PER_CHANNEL,
-        "gyro_sse_arrival_is_52hz": sse.get("gyro_arrival_rate_hz") is not None and MIN_SAMPLE_RATE_HZ <= sse["gyro_arrival_rate_hz"] <= MAX_SAMPLE_RATE_HZ,
-        "accel_sse_arrival_is_52hz": sse.get("accel_arrival_rate_hz") is not None and MIN_SAMPLE_RATE_HZ <= sse["accel_arrival_rate_hz"] <= MAX_SAMPLE_RATE_HZ,
+        "gyro_sse_stream_is_52hz": sse.get("gyro_rate_hz") is not None and low <= sse["gyro_rate_hz"] <= high and sse.get("gyro_samples", 0) >= probe_samples,
+        "accel_sse_stream_is_52hz": sse.get("accel_rate_hz") is not None and low <= sse["accel_rate_hz"] <= high and sse.get("accel_samples", 0) >= probe_samples,
+        "gyro_sse_arrival_is_52hz": sse.get("gyro_arrival_rate_hz") is not None and low <= sse["gyro_arrival_rate_hz"] <= high,
+        "accel_sse_arrival_is_52hz": sse.get("accel_arrival_rate_hz") is not None and low <= sse["accel_arrival_rate_hz"] <= high,
         "sse_stream_has_no_drops": sse.get("dropped") == 0 and sse.get("sequences_contiguous") is True,
         "stream_listener_is_loopback_only": listener_ok,
         "i2c_device_owned_only_by_known_sensor_services": _i2c_owned_by_known_sensor_services(i2c_owners, main_pid),
