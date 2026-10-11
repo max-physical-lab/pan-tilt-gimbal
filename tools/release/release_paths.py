@@ -405,6 +405,7 @@ OPERATOR_TOOL_PATHS = {
     "tools/reports/__init__.py",
     "tools/diagnostics/can_probe.py",
     "tools/diagnostics/sensor_rate.py",
+    "tools/diagnostics/tft_bus_probe.py",
     "tools/reports/encoder_log_report.py",
     "tools/diagnostics/imu_motion_test.py",
     "tools/diagnostics/imu_motion/__init__.py",
