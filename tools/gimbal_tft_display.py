@@ -1361,7 +1361,7 @@ def run_monitor(
     last_mirror_attempt_monotonic: float | None = None
     mirror_has_unpublished_changes = True
     mirror_metadata: dict[str, Any] | None = None
-    compositor = DisplayCompositor()
+    compositor = DisplayCompositor(attitude_refresh_seconds=interval)
     region_updates = RegionUpdateTracker()
     runtime_release = runtime_release_identity()
     writer: FramebufferWriter | None = None
