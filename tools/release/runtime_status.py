@@ -349,7 +349,18 @@ COMPONENTS: dict[str, dict[str, Any]] = {
         ),
         "health_kind": "camera",
     },
+    "tft-status": {
+        # Artifacts vary per release: the sealed record names its own file set, so none are listed here.
+        "unit": "pan-tilt-gimbal-tft-display.service",
+        "record_root": "/var/lib/pan-tilt-gimbal-tft-status",
+        "artifact_root": "/opt/pan-tilt-gimbal-tft-display/releases",
+        "status_file": "/run/pan-tilt-gimbal-tft-display/status.json",
+        "renderer_path": "tools/gimbal_tft_display.py",
+        "artifacts": (),
+        "health_kind": "tft",
+    },
 }
+TFT_MAX_STATUS_AGE_SECONDS = 10.0
 
 
 def _canonical(value: Any) -> bytes:
@@ -612,7 +623,7 @@ def _read_deployment_record(component: str, release_id: str | None) -> tuple[dic
     config = COMPONENTS[component]
     if component == "tailnet-panel" and release_id:
         return _read_protected_json(Path(config["record_root"]) / f"{release_id}.json")
-    if component == "fan-control" and release_id:
+    if component in {"fan-control", "tft-status"} and release_id:
         return _read_protected_json(Path(config["record_root"]) / f"{release_id}.json")
     if component == "camera-stream":
         return _read_protected_json(Path(config["record_file"]))
@@ -715,6 +726,13 @@ def _health(component: str, unit: dict[str, str]) -> dict[str, Any]:
         )
         healthy = fresh
         return {"healthy": healthy, "status": state or "unavailable", "fresh": fresh}
+    if kind == "tft":
+        try:
+            age = time.time() - Path(COMPONENTS[component]["status_file"]).stat().st_mtime
+        except OSError:
+            return {"healthy": False, "status": "no-status-file"}
+        healthy = 0 <= age <= TFT_MAX_STATUS_AGE_SECONDS
+        return {"healthy": healthy, "status": "ok" if healthy else "stale"}
     if kind == "camera":
         try:
             request = Request("http://127.0.0.1:8889/cam/", headers={"Connection": "close"})
@@ -748,11 +766,17 @@ def _component_status(component: str) -> dict[str, Any]:
                 current_target, active_id = resolved, process["release_id"]
         except OSError:
             pass
-    runtime_manifest, manifest_error = _read_manifest(component, current_target, process) if component != "camera-stream" else (None, None)
+    elif component == "tft-status" and re.fullmatch(r"[0-9a-f]{64}", process.get("release_id") or ""):
+        candidate = Path(config["artifact_root"]) / process["release_id"]
+        if candidate.is_dir():
+            current_target, active_id = candidate, process["release_id"]
+    has_manifest = component not in {"camera-stream", "tft-status"}
+    runtime_manifest, manifest_error = _read_manifest(component, current_target, process) if has_manifest else (None, None)
     record, record_error = _read_deployment_record(component, active_id or process.get("release_id"))
     metadata = record or runtime_manifest or {}
     release_id = metadata.get("release_id") if isinstance(metadata.get("release_id"), str) else active_id
-    source_commit = metadata.get("source_commit") if isinstance(metadata.get("source_commit"), str) else None
+    commit_field = "commit" if component == "tft-status" else "source_commit"
+    source_commit = metadata.get(commit_field) if isinstance(metadata.get(commit_field), str) else None
     hashes = _artifact_hashes(metadata, component, current_target)
     if component == "camera-stream" and not hashes:
         for relative, path in config["artifact_paths"].items():
@@ -810,6 +834,12 @@ def _component_status(component: str) -> dict[str, Any]:
     elif component == "fan-control":
         response = _http_json("http://100.99.30.38:8766/api/fan/release")
         process_identity = response.get("release") if isinstance(response.get("release"), dict) else None
+    elif component == "tft-status":
+        try:
+            status = json.loads(Path(config["status_file"]).read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            status = {}
+        process_identity = status.get("runtime_release") if isinstance(status, dict) and isinstance(status.get("runtime_release"), dict) else None
     process_release = process.get("release_id") or (process_identity or {}).get("release_id")
     raw_loaded = (process_identity or {}).get("artifacts", {})
     loaded = raw_loaded if isinstance(raw_loaded, dict) else {}
@@ -823,6 +853,18 @@ def _component_status(component: str) -> dict[str, Any]:
         for path, digest in hashes.items()
         if path != "deploy/units/pan-tilt-gimbal-panel.service"
     )
+    if component == "tft-status":
+        # The renderer reports its own file and package hashes, not one per artifact.
+        renderer = config["renderer_path"]
+        identity = process_identity or {}
+        if isinstance(identity.get("artifact_sha256"), str):
+            normalized = {renderer: identity["artifact_sha256"]}
+        runtime_hashes_match = bool(
+            hashes
+            and identity.get("release_id") == release_id
+            and identity.get("artifact_sha256") == hashes.get(renderer)
+            and (record or {}).get("display_package_sha256") == identity.get("package_artifact_sha256")
+        )
     files_match = bool(hashes)
     for relative, digest in hashes.items():
         if component == "camera-stream":

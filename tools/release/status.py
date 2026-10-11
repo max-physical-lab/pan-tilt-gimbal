@@ -20,7 +20,9 @@ LYRA_TARGET = "chenliangyu@100.99.30.38"
 RUNTIME_STATUS_HELPER = "tools/release/runtime_status.py"
 # Privileged status queries execute only this reviewed source payload. Updating
 # the helper requires a deliberate content-pin review in the same change.
-RUNTIME_STATUS_HELPER_SHA256 = "3dbdaf640baa5d4008d44958f897cc8ccf9889200da140c8b3e4aee006dfe260"
+RUNTIME_STATUS_HELPER_SHA256 = "ccf79493b92d2b7eae3cbd0bf9e366d5c15fc9cb6d940375a279e042794fdb3a"
+# Status component ids that the release planner names differently.
+PLAN_COMPONENT_IDS = {"tft-status": "tft-status-deployer"}
 STATUS_SCHEMA = "pan-tilt-gimbal.release-status.v1"
 REMOTE_SCHEMA = "pan-tilt-gimbal.runtime-status.v1"
 COMMIT_RE = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
@@ -251,6 +253,7 @@ def print_status_table(result: dict[str, Any], *, verbose: bool) -> None:
         "imu-observer": "imu-observer",
         "fan-control": "fan-control",
         "camera-stream": "camera-stream",
+        "tft-status": "tft-status",
     }
     print(f"Lyra 運行版本（目標 {result['target_commit'][:7]}；觀測 {result['observed_at_utc']}）")
     print(f"{'元件':<20} {'運行提交':<12} {'與目標距離':<32} {'程序／健康／一致性'}")
@@ -293,3 +296,16 @@ def print_status_table(result: dict[str, Any], *, verbose: bool) -> None:
                     f"  {difference['path']}: deployed={difference['deployed_sha256']} "
                     f"target={difference['target_sha256'] or 'missing'}"
                 )
+    behind = [
+        component for component in result["components"]
+        if isinstance(component.get("resolved_source_commit"), str)
+        and (component.get("distance") or {}).get("relation") == "behind"
+    ]
+    if behind:
+        print("重新發布時以已安裝提交為 base：")
+        for component in behind:
+            name = component["component"]
+            print(
+                f"  release-gimbal.sh plan --base {component['resolved_source_commit'][:12]} "
+                f"--component {PLAN_COMPONENT_IDS.get(name, name)}"
+            )

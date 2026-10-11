@@ -483,3 +483,95 @@ def test_old_manifest_verify_uses_its_pinned_git_snapshot_not_current_path_map(
     set_release(monkeypatch, "component_for_path", lambda _path: (_ for _ in ()).throw(release_helpers.ReleaseError("new path map")))
 
     release_manifest.revalidate_manifest(root, manifest, check_dirty=False, for_verify=True, git=git)
+
+
+def _tft_fixture(tmp_path: Path, monkeypatch, *, loaded_renderer: str | None = None, process_release: str | None = None):
+    """A TFT install shaped like the real one: a sealed record with `commit`, no `current` link."""
+    configs = copy.deepcopy(runtime_status.COMPONENTS)
+    tft = configs["tft-status"]
+    release_id = "a" * 64
+    release_root = tmp_path / "releases" / release_id
+    renderer = tft["renderer_path"]
+    hashes = {}
+    for relative in (renderer, "src/gimbalctl/display/canvas.py", "deploy/pan-tilt-gimbal-tft-display.service"):
+        path = release_root / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(("fixture:" + relative).encode())
+        hashes[relative] = hashlib.sha256(path.read_bytes()).hexdigest()
+    tft["artifact_root"] = str(tmp_path / "releases")
+    tft["record_root"] = str(tmp_path / "records")
+    record = {
+        "release_id": release_id,
+        "commit": "b" * 40,
+        "artifact_hashes": hashes,
+        "display_package_sha256": "d" * 64,
+    }
+    record["record_sha256"] = hashlib.sha256(runtime_status._canonical(record)).hexdigest()
+    status_file = tmp_path / "status.json"
+    status_file.write_text(json.dumps({"runtime_release": {
+        "release_id": release_id,
+        "artifact_sha256": loaded_renderer or hashes[renderer],
+        "package_artifact_sha256": "d" * 64,
+    }}))
+    tft["status_file"] = str(status_file)
+    monkeypatch.setattr(runtime_status, "COMPONENTS", configs)
+    monkeypatch.setattr(runtime_status, "_unit", lambda _unit: {
+        "LoadState": "loaded", "ActiveState": "active", "SubState": "running",
+        "MainPID": "123", "UnitFileState": "enabled", "ExecStart": "tft", "ActiveEnterTimestamp": "now",
+    })
+    monkeypatch.setattr(runtime_status, "_process", lambda _pid: {
+        "pid": 123, "started_at": "now", "exe": "/usr/bin/python3", "cmdline": [],
+        "release_id": process_release or release_id, "artifact_manifest": None,
+    })
+    monkeypatch.setattr(runtime_status, "_read_deployment_record", lambda *_args: (record, None))
+    monkeypatch.setattr(runtime_status, "_health", lambda *_args: {"healthy": True, "status": "ok"})
+    return release_id, hashes
+
+
+def test_tft_status_reads_the_commit_from_its_sealed_record(tmp_path: Path, monkeypatch) -> None:
+    release_id, hashes = _tft_fixture(tmp_path, monkeypatch)
+
+    status = runtime_status._component_status("tft-status")
+
+    assert status["release_id"] == release_id
+    assert status["source_commit"] == "b" * 40
+    assert status["source_proof"] == "sealed-release-record"
+    assert status["artifact_hashes"] == hashes
+    assert status["consistent"] is True
+
+
+def test_tft_status_flags_a_renderer_that_is_not_the_recorded_one(tmp_path: Path, monkeypatch) -> None:
+    _tft_fixture(tmp_path, monkeypatch, loaded_renderer="e" * 64)
+
+    status = runtime_status._component_status("tft-status")
+
+    assert status["consistency"]["loaded_artifacts_match_record"] is False
+    assert status["consistent"] is False
+
+
+def test_tft_status_flags_a_process_from_a_different_release(tmp_path: Path, monkeypatch) -> None:
+    _tft_fixture(tmp_path, monkeypatch, process_release="c" * 64)
+
+    status = runtime_status._component_status("tft-status")
+
+    assert status["consistent"] is False
+
+
+def test_status_table_suggests_the_installed_commit_as_plan_base(capsys) -> None:
+    component = {
+        "component": "tft-status",
+        "service": {"ActiveState": "active"},
+        "process": {"pid": 5},
+        "health": {"status": "ok"},
+        "consistent": True,
+        "running_commit": "b" * 40,
+        "resolved_source_commit": "b" * 40,
+        "distance": {"relation": "behind", "running_only": 0, "target_only": 3},
+        "distance_text": "落後 3 個提交",
+    }
+
+    release_status.print_status_table(
+        {"target_commit": "c" * 40, "observed_at_utc": "now", "components": [component]}, verbose=False
+    )
+
+    assert f"plan --base {'b' * 12} --component tft-status-deployer" in capsys.readouterr().out
