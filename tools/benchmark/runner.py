@@ -52,6 +52,7 @@ def session(
     outcome: dict[str, Any] = {"outcome": "completed"}
     try:
         configure(port, envelope, encoder_period_ms)
+        recorder.start(guard)  # after the reference capture: it empties the API's trace rings and restarts their sequences
         recorder.mark("reference_captured")
         reason = recorder.wait(BASELINE_SECONDS, guard=guard)
         if reason:
@@ -64,6 +65,7 @@ def session(
         raise
     finally:
         report = teardown(port)
+        recorder.stop()
         try:
             recorder.poll()
         except BenchmarkError as exc:

@@ -30,8 +30,6 @@ from benchmark.tracking import DEFAULT_CARROT_HZ, DEFAULT_LEAD_S, run_tracking, 
 from benchmark.trajectories import min_jerk_duration
 
 DEFAULT_OUT = Path("benchmark_runs")
-ON_DEVICE_CONTROL_URL = "http://127.0.0.1:8765"
-ON_DEVICE_POWER_URL = "http://127.0.0.1:8766"
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -57,7 +55,6 @@ def _parser() -> argparse.ArgumentParser:
     mode.add_argument("--execute", action="store_true", help="MOVE THE REAL GIMBAL")
     run.add_argument("--url", default=None, help=f"control API (default {DEFAULT_CONTROL_URL})")
     run.add_argument("--power-url", default=None, help=f"power monitor API (default {DEFAULT_POWER_URL}; 'none' disables)")
-    run.add_argument("--on-device", action="store_true", help="running on the Pi itself: use localhost and the Pi's own clock domain")
     run.add_argument("--out", type=Path, default=DEFAULT_OUT)
     run.add_argument("--ripple-mdeg", type=float, default=0.0, help="--simulate only: inject 30 Hz ripple, to see the metrics react")
     rep = sub.add_parser("report")
@@ -122,8 +119,8 @@ def _plan(args: argparse.Namespace) -> int:
 def _port(args: argparse.Namespace):
     if args.simulate:
         return SimGimbal(ripple_deg=args.ripple_mdeg / 1000.0)
-    control = args.url or (ON_DEVICE_CONTROL_URL if args.on_device else DEFAULT_CONTROL_URL)
-    power = args.power_url or (ON_DEVICE_POWER_URL if args.on_device else DEFAULT_POWER_URL)
+    control = args.url or DEFAULT_CONTROL_URL
+    power = args.power_url or DEFAULT_POWER_URL
     return HttpGimbal(control, None if power == "none" else power)
 
 

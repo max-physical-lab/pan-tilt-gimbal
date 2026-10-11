@@ -60,6 +60,7 @@ def parse_plan(body: dict[str, Any]) -> PathPlan:
 
 
 class HttpGimbal:
+    real_time = True  # the clock is wall time, so the recorder polls from a background thread
     def __init__(self, control_url: str = DEFAULT_CONTROL_URL, power_url: str | None = DEFAULT_POWER_URL, *, timeout: float = 8.0) -> None:
         self._control = control_url.rstrip("/")
         self._power = power_url.rstrip("/") if power_url else None

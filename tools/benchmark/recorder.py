@@ -17,6 +17,7 @@ import hashlib
 import json
 import os
 import platform
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -28,11 +29,28 @@ RAW_FILES = ("events.jsonl", "encoder.jsonl", "commands.jsonl", "power.jsonl")
 POLL_SECONDS = 0.05  # 12 rows per axis per poll at 250 Hz; the API ring holds ~30 s, so there is ample slack
 POWER_SECONDS = 0.2
 GUARD_EVERY_POLLS = 4
+WAIT_SLICE_SECONDS = 0.02
 
 
 class Recorder:
-    def __init__(self, port: GimbalPort, root: Path, *, kind: str, meta: dict[str, Any], run_id: str | None = None) -> None:
+    """Writes the raw evidence of one run.
+
+    On a real-time port (HTTP) the API is polled by a background thread, so a poll of a few hundred milliseconds never
+    delays the runner's own control calls (the carrot loop of the tracking benchmark runs at its own cadence). On a
+    virtual-time port (the simulator) time only advances inside ``wait``, so polling stays inline.
+    """
+
+    def __init__(
+        self, port: GimbalPort, root: Path, *, kind: str, meta: dict[str, Any], run_id: str | None = None, background: bool | None = None,
+    ) -> None:
         self.port = port
+        self._background = bool(getattr(port, "real_time", False)) if background is None else background
+        self._lock = threading.RLock()
+        self._thread: threading.Thread | None = None
+        self._stop = threading.Event()
+        self._failure: BaseException | None = None
+        self._abort: str | None = None
+        self._reading = None
         self.run_id = run_id or f"{time.strftime('%Y%m%dT%H%M%S')}-{kind}-{uuid.uuid4().hex[:8]}"
         self.dir = Path(root) / self.run_id
         self.dir.mkdir(parents=True, exist_ok=False)  # never reuse a run directory
@@ -52,15 +70,17 @@ class Recorder:
         (self.dir / "run.json").write_text(json.dumps(self.meta, indent=2, sort_keys=True, default=str) + "\n", encoding="utf-8")
 
     def _append(self, name: str, row: dict[str, Any]) -> None:
-        self._files[name].write(json.dumps(row, separators=(",", ":")) + "\n")
-        self.counts[name] += 1
+        with self._lock:
+            self._files[name].write(json.dumps(row, separators=(",", ":")) + "\n")
+            self.counts[name] += 1
 
     def mark(self, label: str, **fields: Any) -> None:
         self._append("events.jsonl", {"t": self.port.clock(), "label": label, **fields})
 
     def update_meta(self, **fields: Any) -> None:
-        self.meta.update(fields)
-        self._write_meta()
+        with self._lock:
+            self.meta.update(fields)
+            self._write_meta()
 
     def poll(self) -> None:
         """Pull whatever new rows the API has; call often enough that its 8192-row rings never overflow."""
@@ -86,18 +106,53 @@ class Recorder:
             self._last_power = now
             reading = self.port.power()
             if reading is not None:
+                self._reading = reading
                 self._append("power.jsonl", {"t": reading.t, "watts": reading.motor_watts, "saturated": reading.saturated})
 
+    def start(self, guard=None) -> None:
+        """Begin background polling (real-time ports only); the guard is then checked from the polling thread."""
+        if not self._background or self._thread is not None:
+            return
+        self._thread = threading.Thread(target=self._poll_forever, args=(guard,), name="benchmark-recorder", daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join()
+            self._thread = None
+
+    def _poll_forever(self, guard) -> None:
+        polls = 0
+        while not self._stop.is_set():
+            try:
+                self.poll()
+                polls += 1
+                if guard is not None and polls % GUARD_EVERY_POLLS == 0 and self._abort is None:
+                    self._abort = guard.check(self._reading)
+            except BaseException as exc:  # noqa: BLE001 - handed to the runner thread, which tears the run down
+                self._failure = exc
+                return
+            self._stop.wait(POLL_SECONDS)
+
     def wait(self, seconds: float, *, guard=None) -> str | None:
-        """Sleep ``seconds`` of the port's clock while polling; returns the guard's abort reason if it fires.
+        """Sleep ``seconds`` of the port's clock while recording; returns the guard's abort reason if it fires.
 
         The deadline is read from the clock, not counted in sleeps: a slow poll must not stretch the wait.
         """
         end = self.port.clock() + seconds
         while True:
+            if self._thread is not None:
+                if self._failure is not None:
+                    raise self._failure
+                if self._abort:
+                    return self._abort
             remaining = end - self.port.clock()
             if remaining <= 1e-9:
                 return None
+            if self._thread is not None:
+                self.port.sleep(min(WAIT_SLICE_SECONDS, remaining))
+                continue
             self.port.sleep(min(POLL_SECONDS, remaining))
             self.poll()
             self._polls += 1
@@ -107,6 +162,7 @@ class Recorder:
                     return reason
 
     def close(self, **final: Any) -> Path:
+        self.stop()
         # client_minus_device_s: client clock minus the Pi's monotonic clock, from the freshest poll (error ~ row age).
         self.update_meta(
             finished_unix=time.time(), counts=dict(self.counts), client_minus_device_s=self._offset,
