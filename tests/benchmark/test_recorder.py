@@ -17,6 +17,7 @@ def _recorded(tmp_path, seconds: float = 0.5):
         sim.capture_reference(node)
     recorder = Recorder(sim, tmp_path, kind="discrete", meta={"suite": "t"}, run_id="r1")
     recorder.mark("reference_captured")
+    sim.start_path([(1.0, 0.0)], 60.0, 200)  # the runtime traces 0x35 rows only once a path is running
     recorder.wait(seconds)
     return sim, recorder
 
@@ -61,9 +62,6 @@ class _GappyPort:
         self.now += 0.001
         return self.now
 
-    def trace_heads(self):
-        return {}
-
     def encoder_rows(self, node: int, after: int):
         rows = [{"sequence": q, "monotonic": self.now, "sample_kind": "raw_encoder_0x35_telemetry"} for q in (self._pages.pop(0) if self._pages else [])]
         return (rows, rows[-1]["sequence"]) if rows else ([], after)
@@ -90,14 +88,18 @@ def test_rows_dropped_by_the_api_ring_are_counted(tmp_path) -> None:
     recorder2.close()
 
 
-def test_a_run_starts_after_the_history_already_in_the_apis_rings(tmp_path) -> None:
+def test_capturing_the_reference_empties_the_rings_so_a_run_records_from_its_first_row(tmp_path) -> None:
     sim = SimGimbal()
     for node in (1, 2):
         sim.set_encoder_auto_return(node, 4)
-    sim.sleep(1.0)  # a second of rows exists before the run begins
-    old = len(sim._enc_rows[1])
+        sim.capture_reference(node)
+    sim.start_path([(1.0, 0.0)], 60.0, 200)
+    sim.sleep(2.0)  # an earlier run left rows in the rings
     recorder = Recorder(sim, tmp_path, kind="discrete", meta={}, run_id="h")
+    for node in (1, 2):
+        sim.capture_reference(node)  # restarts both rings' sequences at 1, as the real runtime does
+    sim.start_path([(1.0, 0.0)], 60.0, 200)
     recorder.wait(0.2)
     first = json.loads((recorder.dir / "encoder.jsonl").read_text().splitlines()[0])
-    assert first["sequence"] == old + 1
+    assert first["sequence"] == 1
     recorder.close()

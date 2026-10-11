@@ -89,6 +89,7 @@ class SimGimbal:
         self._settle_until = 0.0
         self._pose, self._vel, self._acc = np.zeros(2), np.zeros(2), np.zeros(2)
         self._plant = np.zeros(2)
+        self._path_started = False
         self._enc_rows: dict[int, list] = {1: [], 2: []}
         self._cmd_rows: dict[int, list] = {1: [], 2: []}
         self._next_enc = self._next_cmd = self.now
@@ -121,7 +122,7 @@ class SimGimbal:
         if self.now >= self._next_enc:
             self._next_enc += ENCODER_PERIOD_S
             for axis, node in enumerate(AXES):
-                if not self._auto_return[node]:
+                if not self._auto_return[node] or not self._path_started:  # the runtime traces 0x35 rows only from the first path on
                     continue
                 degrees = float(self._plant[axis]) + self.ripple_deg * math.sin(2 * math.pi * self.ripple_hz * self.now)
                 counts = round(degrees * GEAR_RATIO[node] / 360.0 * COUNTS_PER_MOTOR_REV) + RAW_OFFSET_COUNTS[node]
@@ -146,9 +147,6 @@ class SimGimbal:
         if self._segments:
             return "running"
         return "awaiting_encoder_settle" if self.now < self._settle_until else None
-
-    def trace_heads(self):
-        return {("enc", n): len(self._enc_rows[n]) for n in AXES} | {("cmd", n): len(self._cmd_rows[n]) for n in AXES}
 
     def encoder_rows(self, node: int, after: int):
         rows = self._enc_rows[node][after:after + 4096]
@@ -193,6 +191,7 @@ class SimGimbal:
             self.sleep(0.05)
             waited += 0.05
         self._segments = self._plan(waypoints, t_ref_s, self._pose)
+        self._path_started = True
         return self._plan_of(self._segments)
 
     def _replan_to_rest(self, goal_for) -> None:
@@ -231,6 +230,9 @@ class SimGimbal:
     def capture_reference(self, node: int) -> None:
         self._ref[node] = True
         self._pose[node - 1] = self._plant[node - 1] = 0.0
+        self._path_started = False
+        self._enc_rows[node].clear()  # like the real runtime, a new reference empties the trace rings and restarts their sequences
+        self._cmd_rows[node].clear()
 
     def set_limits(self, node: int, velocity_dps: float, acceleration_dps2: float, jerk_dps3: float) -> None:
         if not self._ref[node]:

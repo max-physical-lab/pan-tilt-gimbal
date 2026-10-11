@@ -14,7 +14,7 @@ from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
-from benchmark.port import AXES, BenchmarkError, PathPlan, PowerReading
+from benchmark.port import BenchmarkError, PathPlan, PowerReading
 
 DEFAULT_CONTROL_URL = "http://100.99.30.38:8765"
 DEFAULT_POWER_URL = "http://100.99.30.38:8766"
@@ -133,15 +133,6 @@ class HttpGimbal:
     def path_state(self) -> str | None:
         path = self._request(self._control, "/api/motion/position/path/status").get("path")
         return path.get("state") if isinstance(path, dict) else None
-
-    def trace_heads(self) -> dict[tuple[str, int], int]:
-        """Newest sequence of every trace ring, so a run starts after the history instead of downloading it."""
-        heads = {}
-        for stream, kind in (("enc", "encoder-trace"), ("cmd", "trace")):
-            for node in AXES:
-                body = self._request(self._control, f"/api/motion/position/{kind}?axis={node}&after_sequence={2**40}&limit=1")
-                heads[(stream, node)] = int(body.get("latest_sequence") or 0)
-        return heads
 
     def encoder_rows(self, node: int, after: int) -> tuple[list[dict[str, Any]], int]:
         return self._rows("encoder-trace", node, after, ROW_PAGE)

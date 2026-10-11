@@ -104,15 +104,18 @@ def _power(run: Run) -> PowerScore | None:
 
 
 def _onset(run: Run, previous_goal: tuple[float, float], after: float) -> float | None:
-    """Device time of the first commanded setpoint that departs from the previous goal."""
-    t1, x1 = run.cmd[1]
-    t2, x2 = run.cmd[2]
-    if t1.size == 0:
-        return None
-    n = min(t1.size, t2.size)
-    departed = (np.abs(x1[:n] - previous_goal[0]) > ONSET_DEG) | (np.abs(x2[:n] - previous_goal[1]) > ONSET_DEG)
-    candidates = np.nonzero(departed & (t1[:n] >= after))[0]
-    return float(t1[candidates[0]]) if candidates.size else None
+    """Device time of the first commanded setpoint, on either axis, that departs from the previous goal.
+
+    The two axes' command rows are separate rings (a stationary axis only logs keepalives), so each is searched on
+    its own clock instead of being paired by index.
+    """
+    departures = []
+    for axis, node in enumerate(AXES):
+        t, x = run.cmd[node]
+        later = np.nonzero((np.abs(x - previous_goal[axis]) > ONSET_DEG) & (t >= after))[0]
+        if later.size:
+            departures.append(float(t[later[0]]))
+    return min(departures) if departures else None
 
 
 def analyse_discrete(run: Run) -> Report:

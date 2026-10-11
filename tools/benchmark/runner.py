@@ -26,10 +26,8 @@ def envelope_meta(envelope: Envelope) -> dict[str, Any]:
 
 def configure(port: GimbalPort, envelope: Envelope, encoder_period_ms: int) -> None:
     """Stream the encoder, capture the zero pose and bound the planner to the envelope (so retargets cannot exceed it)."""
-    axes = {a.get("node_id"): a for a in port.status().get("axes", [])}
     for node in AXES:
-        if not (axes.get(node) or {}).get("can_enabled"):
-            port.enable_axis(node)  # a restarted control service leaves the drivers un-enabled
+        port.enable_axis(node)  # idempotent, and required even when status says enabled: a release or a service restart drops the ack
     for node in AXES:
         port.set_encoder_auto_return(node, encoder_period_ms)
     for node in AXES:
@@ -73,6 +71,23 @@ def session(
         recorder.close(teardown=report, **outcome)
 
 
+TRACKING_SETTLE_TOLERANCE_DEG = 0.35  # the control runtime's own "arrived" band: beyond it a path can never finish settling
+
+
+def _settle_hint(port: GimbalPort) -> str:
+    """Why a path is stuck settling: a steady tracking error means the drive's F5 frame disagrees with its encoder."""
+    try:
+        axes = (port.status().get("motion_control") or {}).get("axes") or {}
+    except BenchmarkError:
+        return ""
+    stuck = {int(n): a["tracking_error_degrees"] for n, a in axes.items() if abs(a.get("tracking_error_degrees") or 0.0) > TRACKING_SETTLE_TOLERANCE_DEG}
+    if not stuck:
+        return ""
+    detail = ", ".join(f"axis {n} {error:+.2f} deg" for n, error in sorted(stuck.items()))
+    return (f"; steady tracking error {detail} (limit {TRACKING_SETTLE_TOLERANCE_DEG} deg) - the servo drive's F5 coordinate has drifted from its encoder "
+            "(typically after aborted or released runs); cycle the motor supply (POST /api/power/motor off, then on) and rerun")
+
+
 def settle(port: GimbalPort, recorder: Recorder, guard: Guard) -> None:
     """Wait (recording) until the path has finished and both axes report settled, then dwell for the wobble tail."""
     reason: list[str] = []
@@ -86,7 +101,7 @@ def settle(port: GimbalPort, recorder: Recorder, guard: Guard) -> None:
     if reason:
         raise Aborted(reason[0])
     if not ok:
-        raise Aborted("path did not finish settling")
+        raise Aborted("path did not finish settling" + _settle_hint(port))
     reason_after = recorder.wait(SETTLE_DWELL_SECONDS, guard=guard)
     if reason_after:
         raise Aborted(reason_after)

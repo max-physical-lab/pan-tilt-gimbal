@@ -167,10 +167,3 @@ def test_preview_shape_is_parsed_and_a_busy_planner_is_waited_for(server) -> Non
     fake.preview_missing_reference = True
     with pytest.raises(BenchmarkError, match="capture a position reference"):
         HttpGimbal(url, None).preview(10.0, 5.0, 4.0, 200)
-
-
-def test_trace_heads_read_each_rings_newest_sequence_without_downloading_rows(server) -> None:
-    fake, url = server
-    heads = HttpGimbal(url, None).trace_heads()
-    assert heads == {("enc", 1): 99, ("enc", 2): 99, ("cmd", 1): 99, ("cmd", 2): 99}
-    assert all(path.endswith("limit=1") for _, path, _, _ in fake.requests if "trace" in path)

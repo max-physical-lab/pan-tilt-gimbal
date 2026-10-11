@@ -44,7 +44,7 @@ def test_discrete_run_is_sealed_clean_and_every_move_arrives(tmp_path) -> None:
 def test_zero_baseline_removes_the_encoders_arbitrary_frame(tmp_path) -> None:
     run = _discrete(tmp_path)
     t, x = run.enc[1]  # the raw counts carry a large arbitrary offset; the run's own rest pose is the zero
-    assert abs(float(x[t < t[0] + 0.5].mean())) < 0.01
+    assert abs(float(x[:5].mean())) < 0.01  # the opening rows, before the first departure, define the zero
     assert float(x[-1]) == pytest.approx(45.0, abs=0.02)  # the suite's last target: phi 45 is Pan +45
     assert run.cmd[1][1][-1] == pytest.approx(45.0, abs=1e-3)
     assert float(run.enc[2][1][-1]) == pytest.approx(12.0, abs=0.02)  # theta 78 is 12 degrees above the horizontal start
@@ -107,3 +107,23 @@ def test_tracking_suites_fit_their_envelopes() -> None:
                 assert math.isfinite(ref.duration)
     with pytest.raises(BenchmarkError, match="unknown tracking suite"):
         tracking_suite("nope", GENTLE)
+
+
+def test_a_stuck_settle_names_the_drive_frame_offset(tmp_path) -> None:
+    class Stuck(SimGimbal):  # the path never finishes settling and the runtime reports a steady Pan tracking error
+        stuck = False
+
+        def start_path(self, *args, **kwargs):
+            plan = super().start_path(*args, **kwargs)
+            self.stuck = True
+            return plan
+
+        def path_state(self):
+            return "awaiting_encoder_settle" if self.stuck else super().path_state()
+
+        def status(self):
+            return super().status() | {"motion_control": {"axes": {"1": {"tracking_error_degrees": -4.9}, "2": {"tracking_error_degrees": 0.02}}}}
+
+    suite = Suite("one", [(90.0, 10.0)], {"kind": "standard", "envelope": "gentle"})
+    with pytest.raises(Aborted, match=r"axis 1 -4.90 deg.*cycle the motor supply"):
+        run_discrete(Stuck(), tmp_path, suite=suite, envelope=GENTLE)

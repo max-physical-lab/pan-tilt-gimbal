@@ -37,7 +37,7 @@ class Recorder:
         self.dir = Path(root) / self.run_id
         self.dir.mkdir(parents=True, exist_ok=False)  # never reuse a run directory
         self._files = {name: (self.dir / name).open("a", encoding="utf-8") for name in RAW_FILES}
-        self._cursor: dict[tuple[str, int], int] = dict(port.trace_heads())  # skip history recorded before this run
+        self._cursor: dict[tuple[str, int], int] = {}  # from sequence 0: capturing the reference empties the API's rings, so nothing old is replayed
         self._last_power = -1e9
         self._polls = 0
         self._offset: float | None = None  # min over polls of (client time - newest device row time)

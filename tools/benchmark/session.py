@@ -14,6 +14,8 @@ from benchmark.recorder import verify_manifest
 
 MOTION_KIND = "raw_encoder_0x35_telemetry"
 MIN_SIGN_CORRELATION = 0.5
+DEPARTURE_DEG = 0.002  # the reference has left the captured pose once it is this far from it
+MIN_REST_ROWS = 5
 
 
 @dataclass
@@ -43,6 +45,11 @@ def _jsonl(path: Path) -> list[dict[str, Any]]:
     return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line]
 
 
+def _departure(commands: list[dict[str, Any]]) -> float | None:
+    moving = [r["monotonic"] for r in commands if abs(r["position_degrees"]) > DEPARTURE_DEG]
+    return min(moving) if moving else None
+
+
 def load(directory: Path | str, *, verify: bool = True) -> Run:
     directory = Path(directory)
     if verify:
@@ -61,7 +68,8 @@ def load(directory: Path | str, *, verify: bool = True) -> Run:
     if meta.get("outcome") != "completed":
         warnings.append(f"run outcome was {meta.get('outcome')!r}: {meta.get('reason')}")
 
-    first_motion = next((e["t"] for e in events if e["label"] in ("move_start", "home_start", "track_arm")), None)
+    commands = _jsonl(directory / "commands.jsonl")
+    departure = _departure(commands)  # device time the planned reference first leaves the captured pose
     enc: dict[int, tuple[np.ndarray, np.ndarray]] = {}
     for node in AXES:
         rows = [r for r in _jsonl(directory / "encoder.jsonl") if r["axis"] == node and r.get("sample_kind", MOTION_KIND) == MOTION_KIND]
@@ -74,14 +82,18 @@ def load(directory: Path | str, *, verify: bool = True) -> Run:
             warnings.append(f"axis {node}: encoder stream restarted mid-run; kept only generation {first}")
         t = np.array([r["monotonic"] for r in rows])
         degrees = np.array([r["raw_encoder_counts_0x35"] for r in rows], dtype=float) / COUNTS_PER_MOTOR_REV * 360.0 / GEAR_RATIO[node]
-        rest = (t <= (first_motion - offset) - 0.1) if first_motion is not None else np.ones(t.size, dtype=bool)
-        if rest.sum() < 5:
-            raise BenchmarkError(f"{directory.name}: axis {node} has no rest baseline before the first motion")
+        # The runtime records 0x35 rows only once a path is running, so the rest baseline is the stretch between the
+        # path start and the reference's first departure (the planner leaves a stationary pose smoothly).
+        rest = (t < departure) if departure is not None else np.ones(t.size, dtype=bool)
+        if rest.sum() < MIN_REST_ROWS:  # a very fast first move: the drive still lags the command, so the opening rows are at rest
+            if t.size < MIN_REST_ROWS:
+                raise BenchmarkError(f"{directory.name}: axis {node} has only {t.size} encoder rows")
+            rest = np.arange(t.size) < MIN_REST_ROWS
         enc[node] = (t, degrees - float(np.median(degrees[rest])))
 
     cmd: dict[int, tuple[np.ndarray, np.ndarray]] = {}
     for node in AXES:
-        rows = [r for r in _jsonl(directory / "commands.jsonl") if r["axis"] == node]
+        rows = [r for r in commands if r["axis"] == node]
         cmd[node] = (np.array([r["monotonic"] for r in rows]), np.array([r["position_degrees"] for r in rows]))
     for node in AXES:  # the encoder's sign convention is fixed by the commands it followed, not assumed
         t, x = enc[node]
