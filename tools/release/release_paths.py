@@ -524,7 +524,9 @@ RELEASE_TOOLING_PATHS = {
     "docs/gimbal-release.md",
 }
 TFT_DISPLAY_DEPLOYER_PATHS = {"deploy/installers/deploy-gimbal-tft-display.sh"}
-TFT_STATUS_DEPLOYER_PATHS = {"deploy/installers/deploy-gimbal-tft-status.sh"}
+# The legacy shell helper is refused by `apply` and never reaches Lyra; the pinned Python adapter
+# (TFT_STATUS_DEPLOYER) ships the renderer. Editing the helper cannot change deployed bytes.
+LEGACY_TFT_STATUS_HELPER_PATHS = {"deploy/installers/deploy-gimbal-tft-status.sh"}
 TFT_BACKLIGHT_DEPLOYER_PATHS = {"deploy/installers/deploy-gimbal-tft-backlight.sh"}
 RUNTIME_CONFIG_PATHS = {"pyproject.toml", "uv.lock"}
 REPOSITORY_METADATA_PATHS = {
@@ -559,8 +561,8 @@ def component_for_path(path: str) -> str:
         return "legacy-tft-migration"
     if path in TFT_DISPLAY_DEPLOYER_PATHS:
         return "tft-display-deployer"
-    if path in TFT_STATUS_DEPLOYER_PATHS:
-        return "tft-status-deployer"
+    if path in LEGACY_TFT_STATUS_HELPER_PATHS:
+        return "release-tooling"
     if path in TFT_BACKLIGHT_DEPLOYER_PATHS:
         return "tft-backlight-deployer"
     if path in CONTROL_RUNTIME_PATHS:

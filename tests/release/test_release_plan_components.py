@@ -45,7 +45,9 @@ def test_component_map_pins_migration_and_refuses_initial_tft_deployers():
     assert release_components.COMPONENTS["tft-status-deployer"]["supported"] is True
     for path, component_id in (
         ("deploy/installers/deploy-gimbal-tft-display.sh", "tft-display-deployer"),
-        ("deploy/installers/deploy-gimbal-tft-status.sh", "tft-status-deployer"),
+        ("deploy/installers/deploy-gimbal-tft-backlight.sh", "tft-backlight-deployer"),
+        # The refused legacy shell helper ships nothing, so it must not gate renderer releases.
+        ("deploy/installers/deploy-gimbal-tft-status.sh", "release-tooling"),
     ):
         assert release_paths.component_for_path(path) == component_id
     assert release_components.COMPONENTS["tft-display-deployer"]["supported"] is False
@@ -414,6 +416,24 @@ def test_tft_status_plan_pins_exact_files_and_preexisting_renderer_identity(
     altered_baseline = deepcopy(component)
     altered_baseline["expected_current_unit_sha256"] = "f" * 64
     assert release_adapters._release_id(altered_baseline, manifest["commit"]) != release_id
+
+
+def test_a_changed_legacy_shell_helper_does_not_block_the_renderer_release(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / release_components.REPOSITORY_NAME
+    root.mkdir()
+    git, adapter = make_tft_status_git()
+    git.files["deploy/installers/deploy-gimbal-tft-status.sh"] = ("100755", b"#!/bin/sh\n")
+    git.changes = [*git.changes, ("A", "deploy/installers/deploy-gimbal-tft-status.sh")]
+    set_release(monkeypatch, "APPROVED_TFT_STATUS_DEPLOYER_SHA256", hashlib.sha256(adapter).hexdigest())
+
+    manifest = release_manifest.build_manifest(root, "base", git=git, created_at_utc="2026-09-28T00:00:00Z")
+    component = release_preflight._tft_status_component(manifest)
+
+    assert component["refusal_reasons"] == []
+    assert component["apply_supported"] is True
+    assert "deploy/installers/deploy-gimbal-tft-status.sh" not in component["changed_paths"]
 
 
 def test_multi_component_commit_can_be_planned_as_separate_sealed_releases(
