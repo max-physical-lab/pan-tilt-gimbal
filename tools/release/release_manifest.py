@@ -180,6 +180,25 @@ def _selected_runtime_component(manifest: dict[str, Any]) -> dict[str, Any]:
     return next(item for item in manifest["components"] if item["id"] == selected_id)
 
 
+def _file_at_base(git: Any, base: str, path: str, component_id: str) -> tuple[str, bytes] | None:
+    """Read a file at the base commit even if the repository has since moved it.
+
+    The base describes what is installed, so its bytes must not depend on today's layout. A
+    path moved after the base is found under the retired location registered for the same
+    component and file name.
+    """
+    found = git.file_at(base, path)
+    if found is not None:
+        return found
+    name = Path(path).name
+    for old_path in sorted(RETIRED_PATH_COMPONENTS):
+        if RETIRED_PATH_COMPONENTS[old_path] == component_id and Path(old_path).name == name:
+            found = git.file_at(base, old_path)
+            if found is not None:
+                return found
+    return None
+
+
 def _component_supported(
     component_id: str,
     commit: str,
@@ -543,10 +562,10 @@ def build_manifest(
                     "mode": mode,
                     "sha256": hashlib.sha256(content).hexdigest(),
                 }
-            base_renderer = git.file_at(base, "tools/gimbal_tft_display.py")
+            base_renderer = _file_at_base(git, base, "tools/gimbal_tft_display.py", component_id)
             if base_renderer is not None:
                 expected_current_renderer_sha256 = hashlib.sha256(base_renderer[1]).hexdigest()
-            base_unit = git.file_at(base, "deploy/units/pan-tilt-gimbal-tft-display.service")
+            base_unit = _file_at_base(git, base, "deploy/units/pan-tilt-gimbal-tft-display.service", component_id)
             if base_unit is not None:
                 expected_current_unit_sha256 = hashlib.sha256(base_unit[1]).hexdigest()
         elif component_id == "gimbal-control-runtime":

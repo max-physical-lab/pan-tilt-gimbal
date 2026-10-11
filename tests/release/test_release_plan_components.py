@@ -418,6 +418,43 @@ def test_tft_status_plan_pins_exact_files_and_preexisting_renderer_identity(
     assert release_adapters._release_id(altered_baseline, manifest["commit"]) != release_id
 
 
+def test_installed_unit_hash_is_read_from_its_pre_move_location(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / release_components.REPOSITORY_NAME
+    root.mkdir()
+    git, adapter = make_tft_status_git()
+    git.base_files = {
+        "tools/gimbal_tft_display.py": ("100644", b"previous committed TFT renderer\n"),
+        "deploy/pan-tilt-gimbal-tft-display.service": ("100644", b"previous committed TFT unit\n"),
+    }
+    set_release(monkeypatch, "APPROVED_TFT_STATUS_DEPLOYER_SHA256", hashlib.sha256(adapter).hexdigest())
+
+    component = release_preflight._tft_status_component(
+        release_manifest.build_manifest(root, "base", git=git, created_at_utc="2026-09-28T00:00:00Z")
+    )
+
+    assert component["expected_current_unit_sha256"] == hashlib.sha256(b"previous committed TFT unit\n").hexdigest()
+    assert component["refusal_reasons"] == []
+
+
+def test_a_base_with_no_trace_of_the_unit_is_still_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / release_components.REPOSITORY_NAME
+    root.mkdir()
+    git, adapter = make_tft_status_git()
+    git.base_files = {"tools/gimbal_tft_display.py": ("100644", b"previous committed TFT renderer\n")}
+    set_release(monkeypatch, "APPROVED_TFT_STATUS_DEPLOYER_SHA256", hashlib.sha256(adapter).hexdigest())
+
+    component = release_preflight._tft_status_component(
+        release_manifest.build_manifest(root, "base", git=git, created_at_utc="2026-09-28T00:00:00Z")
+    )
+
+    assert component["apply_supported"] is False
+    assert any("unit hash" in reason for reason in component["refusal_reasons"])
+
+
 def test_a_changed_legacy_shell_helper_does_not_block_the_renderer_release(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
