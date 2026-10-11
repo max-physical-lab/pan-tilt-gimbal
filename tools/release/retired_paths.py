@@ -242,4 +242,12 @@ RETIRED_PATH_COMPONENTS: dict[str, str] = {
     "web/v2/ui/format.mjs": "tailnet-panel",
     "web/v2/ui/legend.mjs": "tailnet-panel",
     "web/v2/ui/tile.mjs": "tailnet-panel",
+    "tools/benchmark/discrete.py": "operator-tools",
+    "tools/benchmark/metrics.py": "operator-tools",
+    "tools/benchmark/recorder.py": "operator-tools",
+    "tools/benchmark/report.py": "operator-tools",
+    "tools/benchmark/session.py": "operator-tools",
+    "tools/benchmark/stats.py": "operator-tools",
+    "tools/benchmark/tracking.py": "operator-tools",
+    "tools/benchmark/trajectories.py": "operator-tools",
 }
