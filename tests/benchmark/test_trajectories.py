@@ -90,3 +90,22 @@ def test_smooth_random_is_reproducible_and_seed_dependent() -> None:
     a = tj.smooth_random(3, 2.0, 3.0, 5.0).sample(100)
     assert np.array_equal(a.pos, tj.smooth_random(3, 2.0, 3.0, 5.0).sample(100).pos)
     assert not np.array_equal(a.pos, tj.smooth_random(4, 2.0, 3.0, 5.0).sample(100).pos)
+
+
+def test_every_generated_reference_can_be_rebuilt_from_its_json_spec() -> None:
+    import json
+
+    originals = [
+        tj.lissajous(20.0, 10.0, 0.7, 1.1, 6.0),
+        tj.chirp(1, 5.0, 0.3, 5.0, 8.0),
+        tj.smooth_random(7, 3.0, 4.0, 6.0),
+        tj.constant_rate_rotation(0, -90.0, 1.0),
+        tj.time_scaled(tj.lissajous(20.0, 10.0, 0.7, 1.1, 6.0), 1.7),
+    ]
+    for original in originals:
+        rebuilt = tj.from_spec(json.loads(json.dumps(original.meta["spec"])))
+        grid = np.linspace(0.0, original.duration, 200)
+        assert rebuilt.duration == pytest.approx(original.duration)
+        assert np.allclose(rebuilt(grid).pos, original(grid).pos), original.name
+    with pytest.raises(ValueError):
+        tj.from_spec({"kind": "nope"})

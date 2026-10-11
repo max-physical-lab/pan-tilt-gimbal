@@ -111,3 +111,14 @@ def test_paired_bootstrap_separates_a_real_shift_from_noise() -> None:
 
 def test_runs_needed_grows_as_the_effect_shrinks() -> None:
     assert runs_needed(0.1, 0.2) > runs_needed(0.2, 0.2) >= 3
+
+
+def test_kinematics_of_a_settled_move_matches_the_analytic_jerk() -> None:
+    # A step-like window (flat, one septic move, flat) must not ring at its edges: this is how every discrete move is scored.
+    t = np.arange(0.0, 2.0, 0.005)
+    u = (t - 0.3) / 0.8
+    s = tj.smoothstep(u)
+    result = mt.kinematics(t, 60.0 * s[0])
+    analytic = 60.0 * s[3] / 0.8**3
+    assert result.peak_jerk_dps3 == pytest.approx(np.max(np.abs(analytic)), rel=0.02)
+    assert result.jerk_rms_dps3 == pytest.approx(float(np.sqrt(np.mean(analytic**2))), rel=0.02)

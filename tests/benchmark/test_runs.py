@@ -1,0 +1,108 @@
+from __future__ import annotations
+
+import dataclasses
+import json
+import math
+
+import pytest
+
+from benchmark import trajectories as tj
+from benchmark.discrete import Suite, check_suite, run_discrete, standard_suite
+from benchmark.port import BenchmarkError
+from benchmark.recorder import verify_manifest
+from benchmark.report import analyse, compare, format_comparison, format_report
+from benchmark.runner import Aborted
+from benchmark.safety import PROFILES
+from benchmark.session import load
+from benchmark.sim import SimGimbal
+from benchmark.tracking import run_tracking, tracking_suite
+
+GENTLE = PROFILES["gentle"]
+SHORT = tj.fit_to_limits(tj.lissajous(25.0, 8.0, 0.2, 0.3, 8.0), GENTLE.limits, margin=0.85)
+
+
+def _discrete(tmp_path, **sim):
+    suite = Suite("mini", [(10.0, 0.0), (-20.0, 6.0), (30.0, -8.0), (0.0, 0.0), (45.0, 12.0)], {"kind": "standard", "envelope": "gentle"})
+    return load(run_discrete(SimGimbal(**sim), tmp_path, suite=suite, envelope=GENTLE))
+
+
+def test_discrete_run_is_sealed_clean_and_every_move_arrives(tmp_path) -> None:
+    run = _discrete(tmp_path)
+    assert run.meta["outcome"] == "completed" and run.warnings == [] and verify_manifest(run.dir) == []
+    report = analyse(run)
+    assert report.summary["moves"] == 5 and report.summary["arrived_fraction"] == 1.0
+    assert 0.85 < report.summary["time_efficiency_median"] < 1.4  # the planner delivers the speed the envelope asked for
+    assert report.summary["overshoot_deg_median"] < 0.1
+    assert report.power is not None and report.power.suggested_fan_full_scale_w >= report.power.peak_w
+    for planned in run.marks("move_planned"):  # nothing was ever requested above the envelope margin
+        for node, (v, a, j) in planned["peaks"].items():
+            assert v <= 60.0 * 0.9 * 1.01 and a <= 300.0 * 0.9 * 1.01 and j <= 3000.0 * 0.9 * 1.01
+    text = format_report(report)
+    assert "NOT ARRIVED" not in text and "fan full-scale" in text
+
+
+def test_zero_baseline_removes_the_encoders_arbitrary_frame(tmp_path) -> None:
+    run = _discrete(tmp_path)
+    t, x = run.enc[1]  # the raw counts carry a large arbitrary offset; the run's own rest pose is the zero
+    assert abs(float(x[t < t[0] + 0.5].mean())) < 0.01
+    assert float(x[-1]) == pytest.approx(45.0, abs=0.02)  # the suite's last target
+    assert run.cmd[1][1][-1] == pytest.approx(45.0, abs=1e-6)
+
+
+def test_out_of_envelope_target_is_refused_before_anything_moves(tmp_path) -> None:
+    sim = SimGimbal()
+    bad = Suite("bad", [(10.0, 0.0), (90.0, 0.0)], {"kind": "standard", "envelope": "gentle"})
+    with pytest.raises(BenchmarkError, match="outside the 'gentle' envelope"):
+        run_discrete(sim, tmp_path, suite=bad, envelope=GENTLE)
+    assert list(tmp_path.iterdir()) == [] and not any(sim._ref.values())
+    with pytest.raises(BenchmarkError):
+        check_suite(bad, GENTLE)
+
+
+def test_power_guard_aborts_stops_the_gimbal_and_still_seals_the_evidence(tmp_path) -> None:
+    sim = SimGimbal()
+    tight = dataclasses.replace(GENTLE, max_total_power_w=5.0)  # the sim idles at 6 W
+    with pytest.raises(Aborted, match="power"):
+        run_discrete(sim, tmp_path, suite=standard_suite(tight), envelope=tight)
+    (directory,) = list(tmp_path.iterdir())
+    meta = json.loads((directory / "run.json").read_text())
+    assert meta["outcome"] == "aborted" and "guard" in meta["reason"]
+    assert verify_manifest(directory) == [] and not any(sim._ref.values()) and sim._auto_return == {1: 0, 2: 0}
+    assert any(json.loads(line)["label"] == "abort" for line in (directory / "events.jsonl").read_text().splitlines())
+
+
+def test_tracking_run_measures_lag_and_reacts_to_ripple(tmp_path) -> None:
+    clean = analyse(load(run_tracking(SimGimbal(), tmp_path, references=[SHORT], envelope=GENTLE)))
+    rough = analyse(load(run_tracking(SimGimbal(ripple_deg=0.01), tmp_path, references=[SHORT], envelope=GENTLE)))
+    assert clean.summary["tracks"] == 1 and 0.0 < clean.summary["lag_ms_median"] < 300.0
+    assert clean.summary["raw_rms_mdeg_median"] > clean.summary["rms_mdeg_median"]  # un-aligned error includes the latency
+    assert rough.summary["hp8_rms_mdeg_median"] > 3.0 * clean.summary["hp8_rms_mdeg_median"]
+    assert 5.0 < rough.summary["hp8_rms_mdeg_median"] < 9.0  # 10 mdeg amplitude sine -> 7.07 mdeg rms
+
+
+def test_slow_carrots_that_let_the_path_end_are_restarted_and_counted(tmp_path) -> None:
+    run = load(run_tracking(SimGimbal(), tmp_path, references=[SHORT], envelope=GENTLE, carrot_hz=1.5))
+    assert run.meta["outcome"] == "completed" and len(run.marks("path_restart")) > 0
+
+
+def test_compare_flags_a_rougher_candidate_only_when_the_difference_is_real(tmp_path) -> None:
+    a = analyse(_discrete(tmp_path / "a"))
+    b = analyse(_discrete(tmp_path / "b", ripple_deg=0.01))
+    same = analyse(_discrete(tmp_path / "c"))
+    rougher = compare(a, b)["settle_rms_mdeg"]
+    assert rougher is not None and rougher.significant and rougher.median_difference > 3.0
+    assert "B ROUGHER" in format_comparison(compare(a, b))
+    unchanged = compare(a, same)["settle_rms_mdeg"]
+    assert unchanged is not None and not unchanged.significant
+    with pytest.raises(BenchmarkError, match="cannot compare"):
+        compare(a, analyse(load(run_tracking(SimGimbal(), tmp_path / "t", references=[SHORT], envelope=GENTLE))))
+
+
+def test_tracking_suites_fit_their_envelopes() -> None:
+    for name in ("standard",):
+        for env in (PROFILES["gentle"], PROFILES["normal"]):
+            for ref in tracking_suite(name, env):
+                env.check_reference(ref)
+                assert math.isfinite(ref.duration)
+    with pytest.raises(BenchmarkError, match="unknown tracking suite"):
+        tracking_suite("nope", GENTLE)

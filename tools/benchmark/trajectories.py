@@ -189,7 +189,8 @@ def lissajous(theta_amp: float, phi_amp: float, theta_hz: float, phi_hz: float, 
     return Reference(
         "lissajous", duration,
         _combine(duration, ramp, [(theta_amp, theta_hz, 0.0)], [(phi_amp, phi_hz, phase)]),
-        {"theta_amp": theta_amp, "phi_amp": phi_amp, "theta_hz": theta_hz, "phi_hz": phi_hz},
+        {"spec": {"kind": "lissajous", "theta_amp": theta_amp, "phi_amp": phi_amp, "theta_hz": theta_hz, "phi_hz": phi_hz,
+                  "duration": duration, "phase": phase, "ramp": ramp}},
     )
 
 
@@ -213,7 +214,8 @@ def chirp(axis: int, amplitude_deg: float, f0_hz: float, f1_hz: float, duration:
         result = np.zeros((4, t.size, 2))
         result[:, :, axis] = signal
         return result
-    return Reference("chirp", duration, evaluate, {"axis": axis, "amplitude_deg": amplitude_deg, "f0_hz": f0_hz, "f1_hz": f1_hz})
+    return Reference("chirp", duration, evaluate, {"spec": {"kind": "chirp", "axis": axis, "amplitude_deg": amplitude_deg, "f0_hz": f0_hz, "f1_hz": f1_hz,
+                                                     "duration": duration, "ramp": ramp}})
 
 
 def smooth_random(seed: int, rms_deg: float, f_max_hz: float, duration: float, *, components: int = 24, ramp: float = 1.0) -> Reference:
@@ -226,7 +228,8 @@ def smooth_random(seed: int, rms_deg: float, f_max_hz: float, duration: float, *
         amps = weights / math.sqrt(np.sum(weights**2 / 2.0)) * rms_deg
         phases = rng.uniform(0.0, 2 * math.pi, components)
         axes_terms.append([(float(a), float(f), float(p)) for a, f, p in zip(amps, freqs, phases)])
-    return Reference("smooth_random", duration, _combine(duration, ramp, *axes_terms), {"seed": seed, "rms_deg": rms_deg, "f_max_hz": f_max_hz})
+    return Reference("smooth_random", duration, _combine(duration, ramp, *axes_terms), {"spec": {"kind": "smooth_random", "seed": seed, "rms_deg": rms_deg, "f_max_hz": f_max_hz,
+                                                                                                "duration": duration, "components": components, "ramp": ramp}})
 
 
 def constant_rate_rotation(axis: int, rate_dps: float, turns: float, *, ramp_s: float = 1.0) -> Reference:
@@ -251,7 +254,8 @@ def constant_rate_rotation(axis: int, rate_dps: float, turns: float, *, ramp_s: 
         result[:, (t < 0.0) | (t > duration), axis] = 0.0
         result[0, t > duration, axis] = rate * (cruise + ramp_s)
         return result
-    return Reference("constant_rate_rotation", duration, evaluate, {"axis": axis, "rate_dps": rate_dps, "turns": turns})
+    return Reference("constant_rate_rotation", duration, evaluate, {"spec": {"kind": "constant_rate_rotation", "axis": axis, "rate_dps": rate_dps,
+                                                                      "turns": turns, "ramp_s": ramp_s}})
 
 
 def _velocity_envelope(t: np.ndarray, duration: float, ramp: float) -> np.ndarray:
@@ -288,7 +292,9 @@ def time_scaled(reference: Reference, factor: float) -> Reference:
             inner[order] /= factor**order
         return inner
 
-    return Reference(reference.name, reference.duration * factor, evaluate, {**reference.meta, "time_scale": factor})
+    base = reference.meta.get("spec")
+    spec = {"kind": "time_scaled", "factor": factor, "base": base} if base is not None else None
+    return Reference(reference.name, reference.duration * factor, evaluate, {**reference.meta, "time_scale": factor, "spec": spec})
 
 
 def fit_to_limits(reference: Reference, limits: Limits, *, margin: float = 0.9) -> Reference:
@@ -303,3 +309,21 @@ def fit_to_limits(reference: Reference, limits: Limits, *, margin: float = 0.9) 
             (found["jerk_dps3"][axis] / (margin * limits.jerk_dps3[axis])) ** (1.0 / 3.0),
         )
     return reference if factor <= 1.0 else time_scaled(reference, factor)
+
+
+_BUILDERS: dict[str, Callable[..., Reference]] = {
+    "lissajous": lambda **k: lissajous(k["theta_amp"], k["phi_amp"], k["theta_hz"], k["phi_hz"], k["duration"], phase=k["phase"], ramp=k["ramp"]),
+    "chirp": lambda **k: chirp(k["axis"], k["amplitude_deg"], k["f0_hz"], k["f1_hz"], k["duration"], ramp=k["ramp"]),
+    "smooth_random": lambda **k: smooth_random(k["seed"], k["rms_deg"], k["f_max_hz"], k["duration"], components=k["components"], ramp=k["ramp"]),
+    "constant_rate_rotation": lambda **k: constant_rate_rotation(k["axis"], k["rate_dps"], k["turns"], ramp_s=k["ramp_s"]),
+}
+
+
+def from_spec(spec: dict) -> Reference:
+    """Rebuild a reference from the JSON spec stored in a run, so analysis never depends on saved samples."""
+    kind = spec["kind"]
+    if kind == "time_scaled":
+        return time_scaled(from_spec(spec["base"]), spec["factor"])
+    if kind not in _BUILDERS:
+        raise ValueError(f"unknown reference kind {kind!r}")
+    return _BUILDERS[kind](**{key: value for key, value in spec.items() if key != "kind"})

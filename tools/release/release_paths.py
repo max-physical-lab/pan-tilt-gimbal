@@ -420,7 +420,8 @@ OPERATOR_TOOL_PATHS = {
     "tools/reports/sweep_report.py",
     "tools/reports/motion_duration_study_report.py",
     "tools/reports/phase1_encoder_archive_report.py",
-    *(f"tools/benchmark/{name}.py" for name in ("__init__", "trajectories", "metrics", "stats")),
+    "tools/gimbal_benchmark.py",
+    *(f"tools/benchmark/{n}.py" for n in "__init__ trajectories metrics stats port api safety recorder runner discrete tracking session report sim".split()),
 }
 PHASE1_STUDY_SOURCE_PATHS = {
     "src/gimbalctl/phase1/application.py",

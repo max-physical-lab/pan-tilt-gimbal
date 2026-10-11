@@ -1,0 +1,130 @@
+from __future__ import annotations
+
+import json
+import re
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import pytest
+
+from benchmark.api import ApiError, HttpGimbal, parse_plan
+from benchmark.port import BenchmarkError
+
+OWNER = "ab" * 16
+PLAN = {
+    "duration_seconds": 2.5, "minimum_duration_seconds_from_configured_limits": 2.0,
+    "planned_peaks_by_axis": {
+        "1": {"velocity_degrees_per_second": 10.0, "acceleration_degrees_per_second_squared": 20.0, "jerk_degrees_per_second_cubed": 30.0},
+        "2": {"velocity_degrees_per_second": 1.0, "acceleration_degrees_per_second_squared": 2.0, "jerk_degrees_per_second_cubed": 3.0},
+    },
+}
+
+
+class Fake:
+    def __init__(self) -> None:
+        self.requests: list[tuple[str, str, dict | None, str | None]] = []
+        self.refuse_start = 0  # answer this many path starts with the "axes not settled" 409
+        self.power: dict = {"power": {"available": True, "channels": [
+            {"id": "motor_1", "watts": 3.0, "shunt_saturated": False}, {"id": "motor_2", "watts": 4.0, "shunt_saturated": False},
+            {"id": "fan", "watts": 1.0, "shunt_saturated": False}]}}
+
+
+@pytest.fixture()
+def server():
+    fake = Fake()
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args) -> None:  # silence
+            pass
+
+        def _send(self, code: int, body: dict) -> None:
+            data = json.dumps(body).encode()
+            self.send_response(code)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def do_GET(self) -> None:  # noqa: N802
+            fake.requests.append(("GET", self.path, None, None))
+            if self.path == "/api/status":
+                self._send(200, {"gimbal": {"control_owner_instance_id": OWNER, "control_owner_time_unix_ms": int(time.time() * 1000)}})
+            elif self.path.startswith("/api/motion/position/path/status"):
+                self._send(200, {"path": {"state": "running"}})
+            elif self.path.startswith("/api/motion/position/preview"):
+                self._send(200, PLAN)
+            elif "/trace" in self.path or "/encoder-trace" in self.path:
+                self._send(200, {"samples": [{"sequence": 7, "monotonic": 1.0}]})
+            elif self.path == "/api/power-monitor/status":
+                self._send(200, fake.power)
+            else:
+                self._send(404, {})
+
+        def do_POST(self) -> None:  # noqa: N802
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            fake.requests.append(("POST", self.path, body, self.headers.get("Idempotency-Key")))
+            if self.path == "/api/motion/position/path" and body["action"] == "start" and fake.refuse_start > 0:
+                fake.refuse_start -= 1
+                self._send(409, {"error": "active_t_ref_target_not_supported"})
+            elif self.path == "/api/motion/position/path" and body["action"] == "start":
+                self._send(200, {"path": PLAN})
+            else:
+                self._send(200, {"status": "ok"})
+
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    yield fake, f"http://127.0.0.1:{httpd.server_port}"
+    httpd.shutdown()
+    httpd.server_close()
+
+
+def test_parse_plan_reads_peaks_from_either_nesting() -> None:
+    nested, flat = parse_plan({"path": PLAN}), parse_plan(PLAN)
+    assert nested.duration_s == flat.duration_s == 2.5 and nested.peaks[1] == (10.0, 20.0, 30.0) and nested.minimum_duration_s == 2.0
+    with pytest.raises(BenchmarkError, match="no duration/peaks"):
+        parse_plan({"path": {"duration_seconds": 1.0}})
+
+
+def test_every_mutation_carries_a_well_formed_idempotency_key(server) -> None:
+    fake, url = server
+    gimbal = HttpGimbal(url, None)
+    gimbal.set_limits(1, 60.0, 300.0, 3000.0)
+    gimbal.cancel_path()
+    keys = [key for method, _, _, key in fake.requests if method == "POST"]
+    assert len(keys) == 2 and all(re.fullmatch(rf"{OWNER}\.[0-9a-z]+\.[0-9a-f]{{32}}", key) for key in keys) and keys[0] != keys[1]
+    assert fake.requests[1][2] == {"node_id": 1, "max_velocity_dps": 60.0, "max_acceleration_dps2": 300.0, "max_jerk_dps3": 3000.0}
+
+
+def test_start_path_waits_out_the_not_settled_conflict_and_sends_the_documented_body(server) -> None:
+    fake, url = server
+    fake.refuse_start = 2
+    plan = HttpGimbal(url, None).start_path([(10.0, -5.0)], 4.0, 200)
+    starts = [r for r in fake.requests if r[1] == "/api/motion/position/path"]
+    assert len(starts) == 3 and plan.duration_s == 2.5
+    assert starts[-1][2] == {"action": "start", "t_ref_seconds": 4.0, "update_rate_hz": 200, "waypoints": [{"pan_degrees": 10.0, "tilt_degrees": -5.0}]}
+
+
+def test_http_errors_surface_with_their_status(server) -> None:
+    _, url = server
+    with pytest.raises(ApiError) as caught:
+        HttpGimbal(url, None)._request(url, "/missing")
+    assert caught.value.status == 404
+
+
+def test_trace_pages_respect_each_endpoints_row_cap(server) -> None:
+    fake, url = server
+    gimbal = HttpGimbal(url, None)
+    assert gimbal.command_rows(1, 5) == ([{"sequence": 7, "monotonic": 1.0}], 7)
+    gimbal.encoder_rows(2, 0)
+    paths = [r[1] for r in fake.requests]
+    assert "/api/motion/position/trace?axis=1&after_sequence=5&limit=2048" in paths  # the F5 trace rejects limit > 2048
+    assert "/api/motion/position/encoder-trace?axis=2&after_sequence=0&limit=4096" in paths
+
+
+def test_power_reading_and_unreachable_server(server) -> None:
+    fake, url = server
+    reading = HttpGimbal(url, url).power()
+    assert reading is not None and reading.motor_watts == {1: 3.0, 2: 4.0} and reading.total_watts == 7.0 and not reading.saturated
+    assert HttpGimbal(url, None).power() is None
+    with pytest.raises(BenchmarkError, match="failed"):
+        HttpGimbal("http://127.0.0.1:1", None, timeout=0.5).status()

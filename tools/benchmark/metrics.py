@@ -47,11 +47,15 @@ def resample(t: np.ndarray, x: np.ndarray, rate_hz: float) -> tuple[np.ndarray, 
 
 
 def _spectral(x: np.ndarray, dt: float, transfer) -> np.ndarray:
-    """Apply a frequency response without edge leakage: remove the linear trend, reflect, FFT, restore the trend."""
+    """Apply a frequency response without edge leakage.
+
+    Remove the straight line joining the ends, extend the remainder by *odd* reflection (value and slope stay
+    continuous at both junctions, so a settled move or a drifting window does not ring), FFT, restore the line.
+    """
     n = x.size
     ramp = np.linspace(x[0], x[-1], n)
     body = x - ramp
-    extended = np.concatenate([body, body[::-1]])
+    extended = np.concatenate([body, -body[-2:0:-1]])  # odd about the end samples themselves (period 2n-2)
     spectrum = np.fft.rfft(extended)
     freqs = np.fft.rfftfreq(extended.size, dt)
     return np.fft.irfft(spectrum * transfer(freqs), extended.size)[:n], ramp
