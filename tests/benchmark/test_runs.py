@@ -36,6 +36,7 @@ def test_discrete_run_is_sealed_clean_and_every_move_arrives(tmp_path) -> None:
     assert report.summary["moves"] == 5 and report.summary["arrived_fraction"] == 1.0
     assert 0.85 < report.summary["time_efficiency_median"] < 1.4  # the planner delivers the speed the envelope asked for
     assert report.summary["overshoot_deg_median"] < 0.1
+    assert all(m.plan_hp8_mdeg < 3.0 and abs(m.plan_lag_ms - 30.0) < 25.0 for m in report.moves)  # scored against the planner's trajectory: the sim's drive lag only
     assert report.power is not None and report.power.suggested_fan_full_scale_w >= report.power.peak_w
     for planned in run.marks("move_planned"):  # nothing was ever requested above the envelope margin
         for node, (v, a, j) in planned["peaks"].items():
@@ -96,6 +97,7 @@ def test_compare_flags_a_rougher_candidate_only_when_the_difference_is_real(tmp_
     same = analyse(_discrete(tmp_path / "c"))
     rougher = compare(a, b)["settle_rms_mdeg"]
     assert rougher is not None and rougher.significant and rougher.median_difference > 3.0
+    assert analyse(_discrete(tmp_path / "d", ripple_deg=0.01)).summary["plan_hp8_mdeg_median"] > 3.0 * analyse(_discrete(tmp_path / "e")).summary["plan_hp8_mdeg_median"]
     assert "B ROUGHER" in format_comparison(compare(a, b))
     unchanged = compare(a, same)["settle_rms_mdeg"]
     assert unchanged is not None and not unchanged.significant
