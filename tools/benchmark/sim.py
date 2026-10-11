@@ -211,7 +211,7 @@ class SimGimbal:
 
     def retarget(self, pan, tilt) -> None:
         if not self._segments:
-            raise BenchmarkError("sim: retarget needs an active path")
+            raise BenchmarkError("sim: latest-wins requires a running coordinated path")
         goal = np.array([pan, tilt], dtype=float)
         self._replan_to_rest(lambda _duration: goal)
 

@@ -19,6 +19,7 @@ from benchmark.runner import DEFAULT_ENCODER_PERIOD_MS, Aborted, session, settle
 from benchmark.safety import Envelope, full_rotation
 from benchmark.trajectories import Reference, chirp, constant_rate_rotation, fit_to_limits, lissajous, smooth_random
 
+NO_PATH_REASON = "running coordinated path"  # the API's refusal of a retarget when the previous carrot's path has already ended
 DEFAULT_CARROT_HZ = 20.0
 DEFAULT_LEAD_S = 0.1
 HOME = (0.0, 0.0)
@@ -85,7 +86,7 @@ def _send(port: GimbalPort, recorder, envelope: Envelope, pose: tuple[float, flo
     try:
         port.retarget(*pose)
     except BenchmarkError as exc:
-        if "active" not in str(exc):
+        if NO_PATH_REASON not in str(exc):
             raise
         recorder.mark("path_restart", index=index, tau=tau)  # counted: it is a defect of the follower, not of the plant
         port.start_path([pose], plan_hop(port, envelope, pose, rate_hz), rate_hz)
