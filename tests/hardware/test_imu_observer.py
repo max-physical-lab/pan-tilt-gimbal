@@ -787,6 +787,55 @@ def test_baseline_rejects_tilt_encoder_drift_even_if_reported_speed_is_zero() ->
     assert observer._stationary_baseline(samples, history) is None
 
 
+def _unpowered(item: dict) -> dict:
+    """The API's view with the motor supply off: axes offline, no encoder evidence."""
+    item["gimbal"]["motor_power"] = {"enabled": False}
+    for axis in item["gimbal"]["axes"]:
+        axis.update(online=False, speed_rpm=0, encoder_cumulative_counts=None)
+    return item
+
+
+def test_baseline_forms_from_the_imu_alone_while_the_motor_supply_is_off() -> None:
+    now = time.monotonic()
+    samples = _imu_samples(start=now - 5.1)
+    history = [_unpowered(_api_sample(now - 4.5 + index * 0.75)) for index in range(7)]
+
+    baseline = observer._stationary_baseline(samples, history)
+
+    assert baseline is not None
+    assert baseline[1] == (0.0, 0.0, 1.0)
+
+
+def test_unpowered_baseline_still_rejects_a_platform_that_is_being_moved() -> None:
+    now = time.monotonic()
+    samples = _imu_samples(start=now - 5.1)
+    for index, sample in enumerate(samples):
+        samples[index] = observer.ImuSample(
+            monotonic=sample.monotonic,
+            gyro_dps=(40.0 if index % 2 else -40.0, 0.0, 0.0),
+            accel_g=sample.accel_g,
+            gyro_monotonic=sample.gyro_monotonic,
+            accel_monotonic=sample.accel_monotonic,
+        )
+    history = [_unpowered(_api_sample(now - 4.5 + index * 0.75)) for index in range(7)]
+
+    assert observer._stationary_baseline(samples, history) is None
+
+
+def test_baseline_keeps_the_encoder_gate_when_power_was_on_or_unknown() -> None:
+    now = time.monotonic()
+    samples = _imu_samples(start=now - 5.1)
+    mixed = [_api_sample(now - 4.5 + index * 0.75) for index in range(7)]
+    for item in mixed[:4]:
+        _unpowered(item)
+    unknown = [_unpowered(_api_sample(now - 4.5 + index * 0.75)) for index in range(7)]
+    for item in unknown:
+        del item["gimbal"]["motor_power"]
+
+    assert observer._stationary_baseline(samples, mixed) is None
+    assert observer._stationary_baseline(samples, unknown) is None
+
+
 def test_gimbal_freshness_adds_receive_delay_and_server_snapshot_age(monkeypatch) -> None:
     now = time.monotonic()
     observation = {

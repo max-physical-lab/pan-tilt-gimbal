@@ -174,6 +174,12 @@ def _stationary_baseline(
     ]
     if len(recent_api) < 4:
         return None
+    # With the motor supply off (GPIO17 low) no actuator can move the platform, so the
+    # axes are legitimately offline and have no encoder evidence. The IMU window checks
+    # still reject hand-moved or vibrating platforms. Any window that saw the supply on,
+    # or whose power state is unknown, keeps the strict encoder gate.
+    if all(item["gimbal"].get("motor_power", {}).get("enabled") is False for item in recent_api):
+        return _imu_stationary_baseline(samples, gyro_samples, accel_samples)
     stationary_axes: dict[int, list[dict[str, Any]]] = {1: [], 2: []}
     for item in recent_api:
         gimbal = item["gimbal"]
@@ -195,6 +201,14 @@ def _stationary_baseline(
             return None
         if max(counts) - min(counts) > ENCODER_MOTION_COUNTS:
             return None
+    return _imu_stationary_baseline(samples, gyro_samples, accel_samples)
+
+
+def _imu_stationary_baseline(
+    samples: list[ImuSample],
+    gyro_samples: list[ImuSample],
+    accel_samples: list[ImuSample],
+) -> tuple[tuple[float, float, float], tuple[float, float, float]] | None:
     span = samples[-1].monotonic - samples[0].monotonic
     if span < BASELINE_WINDOW_SECONDS * 0.8:
         return None
