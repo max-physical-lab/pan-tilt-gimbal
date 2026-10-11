@@ -239,3 +239,14 @@ def test_an_installed_release_is_judged_by_its_own_recorded_layout(tmp_path: Pat
     assert deploy._release_dropin(tmp_path / "unrecorded") == (
         tmp_path / "unrecorded" / "deploy" / "units" / "pan-tilt-gimbal-imu-observer-release.conf"
     )
+
+
+def test_i2c_gate_allows_the_observer_and_the_fan_api_power_monitor_only(monkeypatch) -> None:
+    monkeypatch.setattr(deploy, "_unit_properties", lambda unit: {"MainPID": "200"} if "fan-api" in unit else {})
+    assert deploy._i2c_owned_by_known_sensor_services({100}, "100")  # unprivileged view: fan descriptors are hidden
+    assert deploy._i2c_owned_by_known_sensor_services({100, 200}, "100")
+    assert not deploy._i2c_owned_by_known_sensor_services({100, 300}, "100")  # a foreign holder
+    assert not deploy._i2c_owned_by_known_sensor_services({200}, "100")  # the observer must hold it
+    assert not deploy._i2c_owned_by_known_sensor_services(None, "100")  # unreadable /proc is not a pass
+    assert not deploy._i2c_owned_by_known_sensor_services({100}, "0")
+    assert not deploy._i2c_owned_by_known_sensor_services({100}, None)

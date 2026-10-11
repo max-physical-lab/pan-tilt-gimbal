@@ -29,8 +29,9 @@ class FakeDevice:
         self.configured = False
         self.closed = False
 
-    def configure(self) -> None:
+    def configure(self, word: int | None = None) -> None:
         self.configured = True
+        self.words = [*getattr(self, 'words', []), word]
 
     def read_register(self, register: int) -> int:
         self.reads += 1
@@ -166,3 +167,123 @@ def test_wait_first_sample_returns_on_the_first_failure_too() -> None:
         assert monitor.status()["available"] is False
     finally:
         monitor.close()
+
+
+# ---- operator-adjustable read rate ------------------------------------------------------
+
+
+from gimbalctl.hardware import i2c_budget  # noqa: E402
+from gimbalctl.hardware.power_monitor import (  # noqa: E402
+    CONFIG_AVG16,
+    RATE_PROFILES,
+    PowerRateSettings,
+    conversion_cycle_seconds,
+    load_power_rate,
+    save_power_rate,
+)
+
+
+def test_two_hertz_profile_is_the_historical_sixteen_average_word() -> None:
+    assert RATE_PROFILES[2] == CONFIG_AVG16 == 0x7527
+    assert PowerRateSettings().config_word == 0x7527
+
+
+@pytest.mark.parametrize("read_hz", sorted(RATE_PROFILES))
+def test_every_profile_converts_faster_than_it_is_read(read_hz: int) -> None:
+    word = RATE_PROFILES[read_hz]
+    assert word & 0x7000 == 0x7000 and word & 0x7 == 0x7  # three channels, continuous
+    assert conversion_cycle_seconds(word) <= 0.9 / read_hz or read_hz == 2
+
+
+def test_the_800hz_profile_is_one_conversion_per_read_with_the_longest_fitting_shunt_time() -> None:
+    word = RATE_PROFILES[800]
+    assert (word >> 9) & 0x7 == 0  # no averaging
+    assert conversion_cycle_seconds(word) == pytest.approx(3 * (204 + 140) * 1e-6)
+    assert 1 / conversion_cycle_seconds(word) > 800
+
+
+@pytest.mark.parametrize("bad", [0, 1, 3, 801, -2, True, 2.0, "800"])
+def test_unlisted_read_rates_are_rejected(bad) -> None:
+    with pytest.raises(ValueError, match="read_hz"):
+        PowerRateSettings(read_hz=bad)  # type: ignore[arg-type]
+
+
+def test_settings_payloads_reject_unknown_keys_and_non_objects() -> None:
+    with pytest.raises(ValueError, match="unknown"):
+        PowerRateSettings.from_mapping({"read_hz": 10, "avg": 4})
+    with pytest.raises(TypeError):
+        PowerRateSettings.from_mapping([10])
+
+
+def test_800hz_needs_the_fast_bus_and_is_refused_at_100khz() -> None:
+    PowerRateSettings(read_hz=800).validate_for_bus(400_000)
+    with pytest.raises(ValueError, match="I2C bus"):
+        PowerRateSettings(read_hz=800).validate_for_bus(100_000)
+    PowerRateSettings(read_hz=200).validate_for_bus(100_000)
+    assert PowerRateSettings(read_hz=800).occupancy(400_000) <= i2c_budget.INA3221_BUS_SHARE
+
+
+def test_rate_persists_atomically_and_defaults_when_absent(tmp_path: Path) -> None:
+    path = tmp_path / "state" / "power-monitor-rate.json"
+    assert load_power_rate(path) == PowerRateSettings()
+    save_power_rate(path, PowerRateSettings(read_hz=200))
+    assert load_power_rate(path).read_hz == 200
+    assert oct(path.stat().st_mode & 0o777) == "0o600"
+    path.write_text("{", encoding="utf-8")
+    with pytest.raises(json.JSONDecodeError):
+        load_power_rate(path)
+
+
+def test_update_settings_reconfigures_the_chip_without_restarting_and_reports_sampling(tmp_path: Path) -> None:
+    device = FakeDevice({})
+    path = tmp_path / "rate.json"
+    monitor = make_monitor(device, settings_path=path, bus_hz=400_000, interval=0.002)
+    monitor.start()
+    try:
+        wait_for(lambda: monitor.status()["available"])
+        view = monitor.update_settings({"read_hz": 800})
+        assert view["read_hz"] == 800 and view["config_word"] == "0x700f"
+        wait_for(lambda: 0x700F in device.words)
+        assert load_power_rate(path).read_hz == 800
+        with pytest.raises(ValueError):
+            monitor.update_settings({"read_hz": 7})
+        assert monitor.settings.read_hz == 800  # a rejected request changes nothing
+        wait_for(lambda: monitor.status()["sampling"]["cycles"] > 20)
+        sampling = monitor.status()["sampling"]
+    finally:
+        monitor.close()
+    assert sampling["target_hz"] == 800 and sampling["missed_deadlines"] >= 0
+    assert device.words[0] == 0x7527 and device.words[-1] == 0x700F
+
+
+def test_bus_voltages_are_read_far_less_often_than_shunt_current() -> None:
+    device = FakeDevice({})
+    monitor = make_monitor(device, bus_hz=400_000, settings=PowerRateSettings(read_hz=800), interval=0.002)
+    reads: list[int] = []
+    original = device.read_register
+    device.read_register = lambda register: (reads.append(register), original(register))[1]  # type: ignore[method-assign]
+    monitor.start()
+    try:
+        wait_for(lambda: monitor.status()["sampling"]["cycles"] > 100)
+    finally:
+        monitor.close()
+    shunt = sum(1 for register in reads if register in (0x01, 0x03, 0x05))
+    bus = sum(1 for register in reads if register in (0x02, 0x04, 0x06))
+    assert shunt > 5 * bus > 0
+
+
+def test_recent_samples_returns_a_bounded_window_of_shunt_counts() -> None:
+    device = FakeDevice({})
+    monitor = make_monitor(device, interval=0.002)
+    monitor.start()
+    try:
+        wait_for(lambda: monitor.status()["sampling"]["cycles"] > 30)
+        window = monitor.recent_samples(10)
+    finally:
+        monitor.close()
+    assert len(window["shunt_counts"]) == len(window["time_monotonic"]) == 10
+    assert window["shunt_counts"][0] == [-250, 100, 50]
+    assert window["channels"] == ["fan", "motor_1", "motor_2"] and window["invert"] == [-1, 1, 1]
+    for bad in (0, 100000):
+        with pytest.raises(ValueError):
+            monitor.recent_samples(bad)

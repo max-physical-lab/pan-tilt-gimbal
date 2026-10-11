@@ -6,11 +6,18 @@ current sign of a channel whose IN+/IN- leads are swapped, so wiring slips never
 
 The sampler runs in its own thread and only reads: a missing chip or a bus error becomes
 ``available: false`` with the reason and never reaches the thermal control that hosts it.
+
+The read rate is an operator setting (``PowerRateSettings``). Each rate maps to a fixed
+averaging / conversion-time profile written to the chip so that it converts at least as fast as
+it is read; a faster read rate therefore trades current resolution for bandwidth. The INA3221
+has no register auto-increment, so every cycle reads the three shunt-current registers and the
+bus voltages are refreshed at a slower rate.
 """
 
 from __future__ import annotations
 
-import fcntl
+import collections
+import ctypes
 import json
 import os
 import threading
@@ -19,9 +26,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
+from gimbalctl.hardware import i2c_budget
+
 CONFIG_ENV = "GIMBAL_POWER_MONITOR_FILE"
 CONFIG_RELATIVE_PATH = "deploy/config/power-monitor.json"
-I2C_SLAVE = 0x0703
+I2C_RDWR = 0x0707
+I2C_M_RD = 0x0001
 REG_CONFIG = 0x00
 REG_SHUNT = (0x01, 0x03, 0x05)
 REG_BUS = (0x02, 0x04, 0x06)
@@ -31,6 +41,95 @@ BUS_LSB_V = 8e-3
 SATURATED_COUNTS = 4090  # 13-bit shunt register full scale is +-4095 (+-163.8 mV)
 SAMPLE_INTERVAL_SECONDS = 0.5
 STALE_AFTER_SECONDS = 3.0
+ERROR_RETRY_SECONDS = 0.05
+BUS_REFRESH_HZ = i2c_budget.INA3221_SLOW_REGISTER_HZ
+HISTORY_SAMPLES = 4096
+MAX_SAMPLES_REQUEST = 2048
+
+# read_hz -> CONFIG register word. Bit fields: channels 14..12, AVG 11..9, VBUS CT 8..6,
+# VSH CT 5..3, mode 2..0 (continuous shunt and bus). Each profile keeps the whole three-channel
+# conversion cycle under 90% of the read period (so every read sees fresh data) and then spends
+# the remaining time on the longest shunt integration for the best current resolution; 2 Hz is
+# the historical 16-average / 1.1 ms profile, kept bit-for-bit.
+RATE_PROFILES: dict[int, int] = {
+    2: CONFIG_AVG16,
+    10: 0x74E7,   # 16 avg, shunt 1.1 ms, bus 588 us: 81 ms cycle
+    50: 0x72A7,   # 4 avg, shunt 1.1 ms, bus 332 us: 17 ms cycle
+    200: 0x70A7,  # no averaging, shunt 1.1 ms, bus 332 us: 4.3 ms cycle
+    800: 0x700F,  # no averaging, shunt 204 us, bus 140 us: 1.03 ms cycle
+}
+DEFAULT_READ_HZ = 2
+_AVERAGES = (1, 4, 16, 64, 128, 256, 512, 1024)
+_CONVERSION_US = (140, 204, 332, 588, 1100, 2116, 4156, 8244)
+
+
+def conversion_cycle_seconds(word: int) -> float:
+    """Time for the chip to convert all three channels once under a CONFIG word."""
+    averages = _AVERAGES[(word >> 9) & 0x7]
+    bus_us = _CONVERSION_US[(word >> 6) & 0x7]
+    shunt_us = _CONVERSION_US[(word >> 3) & 0x7]
+    return 3 * averages * (bus_us + shunt_us) * 1e-6
+
+
+@dataclass(frozen=True)
+class PowerRateSettings:
+    read_hz: int = DEFAULT_READ_HZ
+
+    def __post_init__(self) -> None:
+        if isinstance(self.read_hz, bool) or not isinstance(self.read_hz, int) or self.read_hz not in RATE_PROFILES:
+            raise ValueError(f"read_hz must be one of {sorted(RATE_PROFILES)}")
+
+    @property
+    def config_word(self) -> int:
+        return RATE_PROFILES[self.read_hz]
+
+    @property
+    def period_seconds(self) -> float:
+        return 1.0 / self.read_hz
+
+    def occupancy(self, bus_hz: int) -> float:
+        return i2c_budget.ina3221_occupancy(self.read_hz, bus_hz)
+
+    def validate_for_bus(self, bus_hz: int) -> None:
+        i2c_budget.require_share("INA3221", self.occupancy(bus_hz), i2c_budget.INA3221_BUS_SHARE, bus_hz)
+
+    def as_dict(self, bus_hz: int | None = None) -> dict[str, Any]:
+        document: dict[str, Any] = {
+            "read_hz": self.read_hz,
+            "config_word": f"0x{self.config_word:04x}",
+            "chip_cycle_ms": round(conversion_cycle_seconds(self.config_word) * 1000, 3),
+        }
+        if bus_hz is not None:
+            document["bus_clock_hz"] = bus_hz
+            document["bus_occupancy_estimate"] = round(self.occupancy(bus_hz), 3)
+        return document
+
+    @classmethod
+    def from_mapping(cls, raw: object) -> "PowerRateSettings":
+        if not isinstance(raw, dict):
+            raise TypeError("settings must be a JSON object")
+        unknown = set(raw) - {"read_hz"}
+        if unknown:
+            raise ValueError(f"unknown setting(s): {', '.join(sorted(unknown))}")
+        return cls(read_hz=raw.get("read_hz", DEFAULT_READ_HZ))  # type: ignore[arg-type]
+
+
+def load_power_rate(path: Path) -> PowerRateSettings:
+    try:
+        return PowerRateSettings.from_mapping(json.loads(path.read_text(encoding="utf-8")))
+    except FileNotFoundError:
+        return PowerRateSettings()
+
+
+def save_power_rate(path: Path, settings: PowerRateSettings) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+        handle.write(json.dumps({"read_hz": settings.read_hz}) + "\n")
+        handle.flush()
+        os.fsync(handle.fileno())
+    temporary.replace(path)
 
 
 @dataclass(frozen=True)
@@ -76,26 +175,46 @@ def channel_reading(shunt_raw: int, bus_raw: int, shunt_ohm: float, invert: bool
     }
 
 
+class _Message(ctypes.Structure):
+    _fields_ = [
+        ("addr", ctypes.c_uint16),
+        ("flags", ctypes.c_uint16),
+        ("length", ctypes.c_uint16),
+        ("buffer", ctypes.POINTER(ctypes.c_uint8)),
+    ]
+
+
+class _Transfer(ctypes.Structure):
+    _fields_ = [("messages", ctypes.POINTER(_Message)), ("count", ctypes.c_uint32)]
+
+
 class Ina3221:
-    """Register access over /dev/i2c-N; registers are big-endian, so no SMBus byte swap is applied."""
+    """Register access over /dev/i2c-N; registers are big-endian, so no SMBus byte swap is applied.
+
+    A read is one combined I2C_RDWR transfer (pointer write, repeated start, two data bytes), so
+    the pointer and the data cannot be separated by another transaction on the shared bus.
+    """
 
     def __init__(self, bus: int, address: int) -> None:
-        self._fd = os.open(f"/dev/i2c-{bus}", os.O_RDWR)
-        try:
-            fcntl.ioctl(self._fd, I2C_SLAVE, address)
-        except OSError:
-            os.close(self._fd)
-            raise
+        self._address = address
+        self._libc = ctypes.CDLL(None, use_errno=True)
+        self._fd = os.open(f"/dev/i2c-{bus}", os.O_RDWR | os.O_CLOEXEC)
 
-    def configure(self) -> None:
-        os.write(self._fd, bytes((REG_CONFIG, CONFIG_AVG16 >> 8, CONFIG_AVG16 & 0xFF)))
+    def configure(self, word: int = CONFIG_AVG16) -> None:
+        os.write(self._fd, bytes((REG_CONFIG, word >> 8, word & 0xFF)))
 
     def read_register(self, register: int) -> int:
-        os.write(self._fd, bytes((register,)))
-        data = os.read(self._fd, 2)
-        if len(data) != 2:
-            raise OSError("short INA3221 register read")
-        return int.from_bytes(data, "big", signed=True)
+        pointer = (ctypes.c_uint8 * 1)(register)
+        data = (ctypes.c_uint8 * 2)()
+        messages = (_Message * 2)(
+            _Message(self._address, 0, 1, pointer),
+            _Message(self._address, I2C_M_RD, 2, data),
+        )
+        request = _Transfer(messages, 2)
+        if self._libc.ioctl(self._fd, I2C_RDWR, ctypes.byref(request)) != 2:
+            error = ctypes.get_errno()
+            raise OSError(error, os.strerror(error) if error else "short INA3221 register read")
+        return int.from_bytes(bytes(data), "big", signed=True)
 
     def close(self) -> None:
         os.close(self._fd)
@@ -108,18 +227,36 @@ class PowerMonitor:
         *,
         device_factory: Callable[[int, int], Any] = Ina3221,
         clock: Callable[[], float] = time.monotonic,
-        interval: float = SAMPLE_INTERVAL_SECONDS,
+        interval: float | None = None,
+        settings: PowerRateSettings | None = None,
+        settings_path: Path | None = None,
+        bus_hz: int | None = None,
     ) -> None:
         self._config = config
         self._device_factory = device_factory
         self._clock = clock
-        self._interval = interval
+        self._interval_override = interval  # tests drive the loop faster than any real rate
+        self._settings = settings or PowerRateSettings()
+        self._settings_path = settings_path
+        self._bus_hz = bus_hz or i2c_budget.read_bus_clock_hz()
         self._lock = threading.Lock()
-        self._sample: tuple[float, list[dict[str, Any]]] | None = None
+        self._sample: tuple[float, list[int], list[int]] | None = None
         self._error: str | None = "no sample yet"
+        self._pending_word: int | None = None
+        self._history: collections.deque[tuple[float, int, int, int]] = collections.deque(maxlen=HISTORY_SAMPLES)
+        self._intervals: collections.deque[float] = collections.deque(maxlen=HISTORY_SAMPLES)
+        self._cycles = 0
+        self._repeats = 0
+        self._missed = 0
+        self._read_seconds = 0.0
+        self._started_at: float | None = None
         self._stop = threading.Event()
         self._first_result = threading.Event()  # set by the first sample or the first failure
         self._thread = threading.Thread(target=self._run, name="power-monitor", daemon=True)
+
+    @property
+    def settings(self) -> PowerRateSettings:
+        return self._settings
 
     def start(self) -> None:
         self._thread.start()
@@ -133,6 +270,23 @@ class PowerMonitor:
         """Let a consumer that must not act blind (the fan) wait for the first reading or the first failure."""
         self._first_result.wait(timeout)
 
+    def update_settings(self, payload: object) -> dict[str, Any]:
+        """Validate, persist and apply a new read rate without restarting the sampler."""
+        new = PowerRateSettings.from_mapping(payload)
+        new.validate_for_bus(self._bus_hz)
+        with self._lock:
+            if self._settings_path is not None:
+                save_power_rate(self._settings_path, new)
+            changed = new != self._settings
+            self._settings = new
+            if changed:
+                self._pending_word = new.config_word
+                self._reset_statistics()
+        return self.settings_view()
+
+    def settings_view(self) -> dict[str, Any]:
+        return {**self._settings.as_dict(self._bus_hz), "supported_read_hz": sorted(RATE_PROFILES)}
+
     def channel_watts(self, ids: tuple[str, ...]) -> float:
         """Summed power of the named channels (never negative); raises ValueError when there is no fresh reading."""
         status = self.status()
@@ -144,42 +298,125 @@ class PowerMonitor:
             raise ValueError(f"power channel(s) not configured: {', '.join(missing)}")
         return max(0.0, sum(by_id[name]["watts"] for name in ids))
 
-    def sample_once(self, device: Any) -> list[dict[str, Any]]:
-        readings = []
-        for channel, shunt_reg, bus_reg in zip(self._config.channels, REG_SHUNT, REG_BUS):
-            shunt_raw = device.read_register(shunt_reg)
-            reading = channel_reading(shunt_raw, device.read_register(bus_reg), self._config.shunt_ohm, channel.invert)
-            readings.append({"id": channel.id, "label": channel.label, **reading})
-        return readings
+    def _readings(self, shunt_raw: list[int], bus_raw: list[int]) -> list[dict[str, Any]]:
+        return [
+            {"id": channel.id, "label": channel.label,
+             **channel_reading(shunt, bus, self._config.shunt_ohm, channel.invert)}
+            for channel, shunt, bus in zip(self._config.channels, shunt_raw, bus_raw)
+        ]
+
+    def _reset_statistics(self) -> None:
+        self._intervals.clear()
+        self._cycles = self._repeats = self._missed = 0
+        self._read_seconds = 0.0
+        self._started_at = None
+
+    def _period(self) -> float:
+        return self._interval_override if self._interval_override is not None else self._settings.period_seconds
 
     def _run(self) -> None:
         device = None
+        bus_raw: list[int] = []
+        next_bus_at = 0.0
+        previous_shunts: list[int] | None = None
+        previous_at: float | None = None
+        next_tick = self._clock()
         while True:
             try:
                 if device is None:
                     device = self._device_factory(self._config.bus, self._config.address)
-                    device.configure()
-                readings = self.sample_once(device)
+                    device.configure(self._settings.config_word)
+                    bus_raw, next_bus_at, previous_shunts, previous_at = [], 0.0, None, None
                 with self._lock:
-                    self._sample, self._error = (self._clock(), readings), None
+                    word, self._pending_word = self._pending_word, None
+                if word is not None:
+                    device.configure(word)
+                started = self._clock()
+                shunts = [device.read_register(register) for register in REG_SHUNT]
+                if not bus_raw or started >= next_bus_at:
+                    bus_raw = [device.read_register(register) for register in REG_BUS]
+                    next_bus_at = started + 1.0 / BUS_REFRESH_HZ
+                finished = self._clock()
+                with self._lock:
+                    self._sample, self._error = (finished, shunts, list(bus_raw)), None
+                    self._history.append((finished, *(value >> 3 for value in shunts)))
+                    if self._started_at is None:
+                        self._started_at = finished
+                    self._cycles += 1
+                    self._read_seconds += finished - started
+                    if previous_shunts is not None and shunts == previous_shunts:
+                        self._repeats += 1
+                    if previous_at is not None:
+                        self._intervals.append(finished - previous_at)
+                previous_shunts, previous_at = shunts, finished
             except OSError as exc:
                 with self._lock:
                     self._error = f"INA3221 0x{self._config.address:02x} on i2c-{self._config.bus}: {exc}"
                 if device is not None:
                     device.close()
                     device = None
+                self._first_result.set()
+                if self._stop.wait(max(self._period(), ERROR_RETRY_SECONDS)):
+                    break
+                next_tick = self._clock()
+                continue
             self._first_result.set()
-            if self._stop.wait(self._interval):
-                break
+            next_tick += self._period()
+            delay = next_tick - self._clock()
+            if delay > 0:
+                if self._stop.wait(delay):
+                    break
+            else:
+                with self._lock:
+                    self._missed += 1
+                next_tick = self._clock()
+                if self._stop.is_set():
+                    break
         if device is not None:
             device.close()
+
+    def sampling_view(self) -> dict[str, Any]:
+        with self._lock:
+            intervals = sorted(self._intervals)
+            cycles, repeats, missed = self._cycles, self._repeats, self._missed
+            read_seconds, started_at = self._read_seconds, self._started_at
+            last = self._sample[0] if self._sample else None
+        view: dict[str, Any] = {
+            "target_hz": self._settings.read_hz,
+            "cycles": cycles,
+            "missed_deadlines": missed,
+            "repeat_fraction": round(repeats / cycles, 4) if cycles else None,
+            "mean_read_ms": round(1000 * read_seconds / cycles, 3) if cycles else None,
+        }
+        if len(intervals) >= 2 and last is not None and started_at is not None and last > started_at:
+            view["achieved_hz"] = round((cycles - 1) / (last - started_at), 2)
+            view["interval_ms_p50"] = round(1000 * intervals[len(intervals) // 2], 3)
+            view["interval_ms_p99"] = round(1000 * intervals[int(len(intervals) * 0.99)], 3)
+            view["interval_ms_max"] = round(1000 * intervals[-1], 3)
+        return view
+
+    def recent_samples(self, count: int) -> dict[str, Any]:
+        """The newest shunt-current counts (all channels) with their read-completion times."""
+        if not 1 <= count <= MAX_SAMPLES_REQUEST:
+            raise ValueError(f"count must be 1..{MAX_SAMPLES_REQUEST}")
+        with self._lock:
+            rows = list(self._history)[-count:]
+        amps_per_count = SHUNT_LSB_V / self._config.shunt_ohm
+        signs = [-1 if channel.invert else 1 for channel in self._config.channels]
+        return {
+            "channels": [channel.id for channel in self._config.channels],
+            "amps_per_count": amps_per_count,
+            "invert": signs,
+            "time_monotonic": [row[0] for row in rows],
+            "shunt_counts": [list(row[1:]) for row in rows],
+        }
 
     def status(self) -> dict[str, Any]:
         with self._lock:
             sample, error = self._sample, self._error
         age = None if sample is None else round(self._clock() - sample[0], 3)
         fresh = sample is not None and age is not None and age <= STALE_AFTER_SECONDS and error is None
-        channels = sample[1] if fresh else []
+        channels = self._readings(sample[1], sample[2]) if fresh and sample is not None else []
         return {
             "available": fresh,
             "error": None if fresh else (error or "stale sample"),
@@ -189,4 +426,6 @@ class PowerMonitor:
             "channels": channels,
             "total_watts": round(sum(c["watts"] for c in channels), 3) if channels else None,
             "feedback": "INA3221 register read-back; not a calibrated instrument",
+            "rate": self.settings_view(),
+            "sampling": self.sampling_view(),
         }

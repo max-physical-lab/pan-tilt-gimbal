@@ -26,7 +26,6 @@ TOOLS_ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(SOURCE_ROOT))
 from gimbalctl.hardware import imu as imu_domain  # noqa: E402
 from gimbalctl.hardware.imu import (  # noqa: E402
-    IMU_ODR_HZ,
     ImuSample,
     classify_evidence,
     imu_channel_is_fresh,
@@ -51,8 +50,9 @@ from gimbalctl.hardware.imu_stream import (  # noqa: E402
     create_imu_stream_server,
 )
 
+from gimbalctl.hardware.i2c_budget import read_bus_clock_hz  # noqa: E402
+from gimbalctl.hardware.imu_fifo import ImuRateSettings, load_rate_settings  # noqa: E402
 from imu_observer.capture import CaptureHandlerMixin  # noqa: E402
-from imu_observer.config import BASELINE_WINDOW_SECONDS, IMU_CONFIGURATION  # noqa: E402
 from imu_observer.i2c_driver import I2CDevice, LSM6DS3, _LIBC  # noqa: E402
 from imu_observer.observation_support import (  # noqa: E402
     ApiStatusPoller,
@@ -62,19 +62,25 @@ from imu_observer.observation_support import (  # noqa: E402
     _pan,
     _stationary_baseline,
 )
+from imu_observer.sampling import (  # noqa: E402
+    BASELINE_GYRO_RATE_AMBIGUITY_DPS,
+    POLL_SECONDS,
+    SUMMARY_PERIOD_SECONDS,
+    SamplingMixin,
+)
 
 
-SAMPLE_POLL_SECONDS = 1.0 / (IMU_ODR_HZ * 2)
-SUMMARY_PERIOD_SECONDS = 1.0
+SAMPLE_POLL_SECONDS = POLL_SECONDS
 SENSOR_STARTUP_SETTLE_SECONDS = 0.2
-BASELINE_GYRO_RATE_AMBIGUITY_DPS = 3.0
 EVENT_QUIET_SECONDS = 2.0
 HEARTBEAT_SECONDS = 60.0
 RUNTIME_ARTIFACT_PATHS = (
     SOURCE_ROOT / "gimbalctl" / "__init__.py",
     SOURCE_ROOT / "gimbalctl" / "hardware" / "__init__.py",
     SOURCE_ROOT / "gimbalctl" / "service" / "__init__.py",
+    SOURCE_ROOT / "gimbalctl" / "hardware" / "i2c_budget.py",
     SOURCE_ROOT / "gimbalctl" / "hardware" / "imu.py",
+    SOURCE_ROOT / "gimbalctl" / "hardware" / "imu_fifo.py",
     SOURCE_ROOT / "gimbalctl" / "hardware" / "imu_stream.py",
     SOURCE_ROOT / "gimbalctl" / "service" / "release_identity.py",
     TOOLS_ROOT / "imu_observer" / "__init__.py",
@@ -82,6 +88,7 @@ RUNTIME_ARTIFACT_PATHS = (
     TOOLS_ROOT / "imu_observer" / "config.py",
     TOOLS_ROOT / "imu_observer" / "i2c_driver.py",
     TOOLS_ROOT / "imu_observer" / "observation_support.py",
+    TOOLS_ROOT / "imu_observer" / "sampling.py",
 )
 
 
@@ -89,7 +96,7 @@ _LIBC.ioctl.argtypes = [ctypes.c_int, ctypes.c_ulong, ctypes.c_void_p]
 _LIBC.ioctl.restype = ctypes.c_int
 
 
-class Observer(CaptureHandlerMixin):
+class Observer(CaptureHandlerMixin, SamplingMixin):
     def __init__(
         self,
         *,
@@ -101,6 +108,8 @@ class Observer(CaptureHandlerMixin):
         runtime_identity: dict[str, Any] | None = None,
         stream_host: str = DEFAULT_STREAM_HOST,
         stream_port: int = DEFAULT_STREAM_PORT,
+        settings_path: Path | None = None,
+        bus_hz: int | None = None,
     ) -> None:
         self.api_url = api_url
         self.journal = EventJournal(journal_path)
@@ -110,6 +119,9 @@ class Observer(CaptureHandlerMixin):
         self.runtime_identity = dict(runtime_identity or {})
         self.stream_host = stream_host
         self.stream_port = stream_port
+        settings_path = settings_path or self.experiment_root.parent / "rate-settings.json"
+        bus_hz = bus_hz or read_bus_clock_hz()
+        self.init_sampling(load_rate_settings(settings_path, ImuRateSettings()), settings_path, bus_hz)
         self.sample_stream = ImuSampleBroadcaster()
         self.stream_server = None
         self.stream_thread: threading.Thread | None = None
@@ -159,6 +171,7 @@ class Observer(CaptureHandlerMixin):
             **details,
             "status_monotonic": time.monotonic(),
             "runtime_release": self.runtime_identity,
+            "rate": self.rate_status(),
             "stream": {
                 **self.sample_stream.snapshot(),
                 "state": "listening" if self.stream_server is not None else "unavailable",
@@ -463,6 +476,7 @@ class Observer(CaptureHandlerMixin):
                 self.sample_stream,
                 host=self.stream_host,
                 port=self.stream_port,
+                control=self,
             )
             self.stream_thread = threading.Thread(
                 target=self.stream_server.serve_forever,
@@ -482,9 +496,10 @@ class Observer(CaptureHandlerMixin):
         try:
             while not self.stop_event.is_set():
                 try:
+                    self.reconfigure_event.clear()
                     i2c = I2CDevice()
                     try:
-                        sensor = LSM6DS3(i2c, self.runtime_dir)
+                        sensor = LSM6DS3(i2c, self.runtime_dir, self.rate_settings)
                     except Exception:
                         i2c.close()
                         raise
@@ -506,8 +521,14 @@ class Observer(CaptureHandlerMixin):
                         "imu_sensor_ready",
                         {
                             "who_am_i": f"0x{sensor.identity:02x}",
-                            "sensor_configuration": {f"0x{key:02x}": f"0x{value:02x}" for key, value in IMU_CONFIGURATION.items()},
-                            "sampling": "independent data-ready reads; configured accelerometer and gyro ODR=52Hz",
+                            "sensor_configuration": {f"0x{key:02x}": f"0x{value:02x}" for key, value in sensor.target_configuration().items()},
+                            "sampling": (
+                                "independent data-ready reads; configured accelerometer and gyro ODR=52Hz"
+                                if sensor.mode == "poll"
+                                else f"hardware FIFO drained every {self.rate_settings.batch_ms} ms at "
+                                     f"ODR={self.rate_settings.odr_hz}Hz, averaged to the 52Hz stream"
+                            ),
+                            "rate_settings": self.rate_settings.as_dict(),
                             "startup_settle_seconds": SENSOR_STARTUP_SETTLE_SECONDS,
                             "api_url": self.api_url,
                             "motor_commands": "none",
@@ -559,73 +580,6 @@ class Observer(CaptureHandlerMixin):
             self.sensor_state = "stopped"
             self._write_status({"state": "stopped", "motor_commands": "none", "gpio17": "untouched"})
 
-    def _sample_loop(self, sensor: LSM6DS3) -> None:
-        window_start = time.monotonic()
-        latest_1s: deque[ImuSample] = deque(maxlen=104)
-        baseline_window: deque[ImuSample] = deque(maxlen=520)
-        next_sample = time.monotonic()
-        while not self.stop_event.is_set():
-            self._handle_capture_request()
-            self._close_orphaned_capture_if_needed()
-            sample = sensor.read_sample()
-            now = time.monotonic()
-            if sample is not None:
-                self.recent_raw.append(sample)
-                self.sample_stream.publish(sample)
-                self._capture_imu_sample(sample)
-                latest_1s.append(sample)
-                baseline_window.append(sample)
-                self.last_sample_monotonic = sample.monotonic
-                if sample.gyro_monotonic is not None:
-                    self.last_gyro_sample_monotonic = sample.gyro_monotonic
-                if sample.accel_monotonic is not None:
-                    self.last_accel_sample_monotonic = sample.accel_monotonic
-            if now >= window_start + SUMMARY_PERIOD_SECONDS:
-                self._observe_window(now, list(latest_1s), list(baseline_window))
-                self._write_status({
-                    "state": self.sensor_state,
-                    "latest": self.latest_summary,
-                    "latest_classification": self.latest_classification,
-                    "baseline_valid": self.baseline_gyro is not None,
-                    "baseline_gyro_mean_dps_not_proven_bias": self.baseline_gyro,
-                    "yaw_reference_confidence": (
-                        "ambiguous_bias_or_steady_yaw"
-                        if self.baseline_gyro is not None
-                        and (vector_norm(self.baseline_gyro) or 0.0) > BASELINE_GYRO_RATE_AMBIGUITY_DPS
-                        else "low_rate_candidate_not_proven_bias"
-                        if self.baseline_gyro is not None
-                        else "unavailable"
-                    ),
-                    "sample_age_seconds": round(max(0.0, now - self.last_sample_monotonic), 3)
-                    if self.last_sample_monotonic is not None else None,
-                    "gyro_sample_age_seconds": round(max(0.0, now - self.last_gyro_sample_monotonic), 3)
-                    if self.last_gyro_sample_monotonic is not None else None,
-                    "accel_sample_age_seconds": round(max(0.0, now - self.last_accel_sample_monotonic), 3)
-                    if self.last_accel_sample_monotonic is not None else None,
-                    "imu_data_fresh": self.imu_data_fresh,
-                    "gyro_data_fresh": self.latest_summary.get("gyro_data_fresh") if self.latest_summary else None,
-                    "accel_data_fresh": self.latest_summary.get("accel_data_fresh") if self.latest_summary else None,
-                    "motor_commands": "none",
-                    "gpio17": "untouched",
-                    "stream": {
-                        **self.sample_stream.snapshot(),
-                        "state": "listening" if self.stream_server is not None else "unavailable",
-                        "error": self.stream_error,
-                    },
-                })
-                latest_1s.clear()
-                baseline_window = deque(
-                    (item for item in baseline_window if now - item.monotonic <= BASELINE_WINDOW_SECONDS),
-                    maxlen=520,
-                )
-                window_start = now
-            next_sample += SAMPLE_POLL_SECONDS
-            delay = next_sample - time.monotonic()
-            if delay > 0:
-                self.stop_event.wait(delay)
-            else:
-                next_sample = time.monotonic()
-
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
@@ -636,6 +590,7 @@ def main() -> int:
     parser.add_argument("--experiment-root", type=Path, default=Path("/var/lib/pan-tilt-gimbal-imu-observer/experiments"))
     parser.add_argument("--stream-host", default=DEFAULT_STREAM_HOST)
     parser.add_argument("--stream-port", type=int, default=DEFAULT_STREAM_PORT)
+    parser.add_argument("--settings-file", type=Path, default=None, help="persisted sensor rate settings")
     args = parser.parse_args()
     runtime_identity = runtime_release_identity(
         Path(__file__), component="imu-observer", artifact_paths=RUNTIME_ARTIFACT_PATHS
@@ -654,6 +609,7 @@ def main() -> int:
         runtime_identity=runtime_identity,
         stream_host=args.stream_host,
         stream_port=args.stream_port,
+        settings_path=args.settings_file,
     )
     signal.signal(signal.SIGTERM, observer.request_stop)
     signal.signal(signal.SIGINT, observer.request_stop)

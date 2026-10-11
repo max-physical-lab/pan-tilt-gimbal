@@ -411,3 +411,80 @@ def test_motor_power_source_sums_the_motor_channels_and_is_blind_without_a_monit
     with pytest.raises(ValueError, match="not running"):
         gimbal_fan_api.MotorPowerSource(None)()
     gimbal_fan_api.MotorPowerSource(None).wait_first_sample(1.0)
+
+
+# ---- power monitor settings and samples -------------------------------------------------
+
+
+class FakePowerMonitor:
+    def __init__(self) -> None:
+        self.read_hz = 2
+
+    def status(self) -> dict[str, object]:
+        return {"available": True, "rate": self.settings_view()}
+
+    def settings_view(self) -> dict[str, object]:
+        return {"read_hz": self.read_hz, "supported_read_hz": [2, 800]}
+
+    def update_settings(self, payload: object) -> dict[str, object]:
+        if not isinstance(payload, dict) or payload.get("read_hz") not in (2, 800):
+            raise ValueError("read_hz must be one of [2, 800]")
+        self.read_hz = payload["read_hz"]
+        return self.settings_view()
+
+    def recent_samples(self, count: int) -> dict[str, object]:
+        if count > 2048:
+            raise ValueError("count must be 1..2048")
+        return {"shunt_counts": [[1, 2, 3]] * min(count, 3)}
+
+
+def _power_server(monitor: object | None):
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server.controller = FakeFan()  # type: ignore[attr-defined]
+    server.nidec_controller = None  # type: ignore[attr-defined]
+    server.power_monitor = monitor  # type: ignore[attr-defined]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    return server, thread
+
+
+def _request(url: str, body: object | None = None) -> tuple[int, dict]:
+    data = None if body is None else json.dumps(body).encode()
+    try:
+        with urlopen(Request(url, data=data, method="GET" if data is None else "POST"), timeout=3) as response:
+            return response.status, json.loads(response.read())
+    except HTTPError as exc:
+        return exc.code, json.loads(exc.read())
+
+
+def test_power_monitor_rate_can_be_read_changed_and_rejected() -> None:
+    server, thread = _power_server(FakePowerMonitor())
+    base = f"http://127.0.0.1:{server.server_port}/api/power-monitor"
+    try:
+        assert _request(f"{base}/settings")[1]["settings"]["read_hz"] == 2
+        status, document = _request(f"{base}/settings", {"read_hz": 800})
+        assert status == 200 and document["settings"]["read_hz"] == 800
+        status, document = _request(f"{base}/settings", {"read_hz": 5})
+        assert status == 400 and "read_hz" in document["message"]
+        assert _request(f"{base}/status")[1]["power"]["rate"]["read_hz"] == 800
+        assert len(_request(f"{base}/samples?count=2")[1]["shunt_counts"]) == 2
+        assert _request(f"{base}/samples?count=99999")[0] == 400
+        assert _request(f"{base}/samples?count=abc")[0] == 400
+        assert _request(f"{base}/nothing")[0] == 404
+    finally:
+        server.shutdown()
+        thread.join(timeout=1)
+        server.server_close()
+
+
+def test_power_monitor_endpoints_report_unavailable_without_a_monitor() -> None:
+    server, thread = _power_server(None)
+    base = f"http://127.0.0.1:{server.server_port}/api/power-monitor"
+    try:
+        assert _request(f"{base}/settings")[0] == 503
+        assert _request(f"{base}/settings", {"read_hz": 2})[0] == 503
+        assert _request(f"{base}/status")[0] == 503
+    finally:
+        server.shutdown()
+        thread.join(timeout=1)
+        server.server_close()

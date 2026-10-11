@@ -529,3 +529,32 @@ def test_cpu_curve_comparison_ignores_the_separate_failsafe_preference() -> None
     assert old is not None and new == old
     assert deploy._cpu_settings({"settings": {**curve, "unexpected": 1}}) is None
     assert deploy._cpu_settings({"settings": {k: v for k, v in curve.items() if k != "hysteresis_c"}}) is None
+
+
+def test_boot_config_block_requests_the_fast_sensor_bus_once_and_idempotently(tmp_path: Path) -> None:
+    config = tmp_path / "config.txt"
+    config.write_text("dtparam=i2c_arm=on\n", encoding="utf-8")
+
+    deploy._append_boot_config(config)
+    first = config.read_text(encoding="utf-8")
+    deploy._append_boot_config(config)
+
+    assert config.read_text(encoding="utf-8") == first
+    assert first.startswith("dtparam=i2c_arm=on\n")  # the operator's own line is untouched, outside the block
+    lines = first.splitlines()
+    assert lines.count("dtparam=i2c_arm_baudrate=400000") == 1
+    begin, end = lines.index(deploy.CONFIG_BEGIN), lines.index(deploy.CONFIG_END)
+    assert begin < lines.index("dtparam=i2c_arm_baudrate=400000") < end
+
+
+def test_a_bus_clock_that_differs_from_the_request_is_reported_as_a_pending_reboot(tmp_path: Path, monkeypatch) -> None:
+    clock = tmp_path / "clock-frequency"
+    monkeypatch.setattr(deploy, "I2C_CLOCK_PROPERTY", clock)
+    clock.write_bytes((100_000).to_bytes(4, "big"))
+    assert deploy._pending_i2c_clock_reasons() == [
+        "I2C-1 clock is 100000 Hz; config.txt requests 400000 Hz"
+    ]
+    clock.write_bytes((400_000).to_bytes(4, "big"))
+    assert deploy._pending_i2c_clock_reasons() == []
+    clock.unlink()
+    assert "unknown" in deploy._pending_i2c_clock_reasons()[0]

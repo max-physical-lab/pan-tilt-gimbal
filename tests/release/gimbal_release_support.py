@@ -173,6 +173,7 @@ def make_imu_observer_git(*, dirty: set[str] | None = None) -> tuple[FakeGit, by
     files[release_pins.IMU_OBSERVER_DEPLOYER] = ("100755", deployer_bytes)
     changed_paths = {
         "src/gimbalctl/hardware/imu.py",
+        "src/gimbalctl/hardware/imu_fifo.py",
         "src/gimbalctl/hardware/imu_stream.py",
         "tools/gimbal_imu_observer.py",
         "tools/imu_observer/__init__.py",
@@ -180,6 +181,7 @@ def make_imu_observer_git(*, dirty: set[str] | None = None) -> tuple[FakeGit, by
         "tools/imu_observer/i2c_driver.py",
         "tools/imu_observer/observation_support.py",
         "tools/imu_observer/capture.py",
+        "tools/imu_observer/sampling.py",
         "tools/release/deploy_imu_observer.py",
         "deploy/units/pan-tilt-gimbal-imu-observer-release.conf",
         release_pins.IMU_OBSERVER_DEPLOYER,

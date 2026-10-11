@@ -9,7 +9,7 @@ import json
 import queue
 import threading
 import time
-from typing import Any
+from typing import Any, Protocol
 from urllib.parse import urlsplit
 import uuid
 
@@ -22,6 +22,7 @@ SUBSCRIBER_QUEUE_SIZE = 128
 MAX_SUBSCRIBERS = 8
 SSE_HEARTBEAT_SECONDS = 10.0
 SAMPLE_GAP_FACTOR = 1.5
+MAX_CONTROL_BODY_BYTES = 1024
 
 
 def _observed_rate(timestamps: deque[float]) -> float | None:
@@ -29,6 +30,18 @@ def _observed_rate(timestamps: deque[float]) -> float | None:
         return None
     span = timestamps[-1] - timestamps[0]
     return round((len(timestamps) - 1) / span, 2) if span > 0 else None
+
+
+class StreamControl(Protocol):
+    """Loopback operator controls served next to the read-only stream."""
+
+    def get_settings(self) -> dict[str, Any]: ...
+
+    def set_settings(self, payload: object) -> dict[str, Any]: ...
+
+    def start_raw_capture(self, payload: object) -> dict[str, Any]: ...
+
+    def raw_capture_status(self) -> dict[str, Any]: ...
 
 
 class StreamUnavailable(RuntimeError):
@@ -166,14 +179,63 @@ def create_imu_stream_server(
     *,
     host: str = DEFAULT_STREAM_HOST,
     port: int = DEFAULT_STREAM_PORT,
+    control: StreamControl | None = None,
 ) -> ThreadingHTTPServer:
-    """Create the loopback read-only health and SSE listener."""
+    """Create the loopback health and SSE listener; `control` adds the settings endpoints."""
 
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
+        def _send_json(self, status: HTTPStatus, document: dict[str, Any]) -> None:
+            body = json.dumps(document, separators=(",", ":")).encode()
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _read_object(self) -> object:
+            try:
+                length = int(self.headers.get("Content-Length", ""))
+            except ValueError:
+                raise ValueError("Content-Length is required") from None
+            if not 1 <= length <= MAX_CONTROL_BODY_BYTES:
+                raise ValueError("body must be 1..1024 bytes")
+            return json.loads(self.rfile.read(length))
+
+        def _control(self, action: Any, payload: object | None = None) -> None:
+            try:
+                document = action() if payload is None else action(payload)
+            except (ValueError, TypeError) as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"status": "error", "message": str(exc)})
+            except PermissionError as exc:
+                self._send_json(HTTPStatus.CONFLICT, {"status": "error", "message": str(exc)})
+            else:
+                self._send_json(HTTPStatus.OK, document)
+
+        def do_POST(self) -> None:  # noqa: N802
+            path = urlsplit(self.path).path
+            actions = {
+                "/settings": getattr(control, "set_settings", None),
+                "/raw-capture": getattr(control, "start_raw_capture", None),
+            }
+            action = actions.get(path)
+            if action is None:
+                self.send_error(HTTPStatus.NOT_FOUND)
+                return
+            try:
+                payload = self._read_object()
+            except (ValueError, json.JSONDecodeError) as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"status": "error", "message": str(exc)})
+                return
+            self._control(action, payload)
+
         def do_GET(self) -> None:  # noqa: N802
             path = urlsplit(self.path).path
+            if control is not None and path in ("/settings", "/raw-capture"):
+                self._control(control.get_settings if path == "/settings" else control.raw_capture_status)
+                return
             if path == "/healthz":
                 body = json.dumps(broadcaster.snapshot(), separators=(",", ":")).encode()
                 self.send_response(HTTPStatus.OK)

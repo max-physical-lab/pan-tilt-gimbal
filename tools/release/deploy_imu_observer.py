@@ -33,6 +33,7 @@ ADAPTER_VERSION = "2"
 TAILSCALE_IPV4 = "100.99.30.38"
 API_STATUS_URL = f"http://{TAILSCALE_IPV4}:8765/api/status"
 OBSERVER_UNIT = "pan-tilt-gimbal-imu-observer.service"
+FAN_API_UNIT = "pan-tilt-gimbal-fan-api.service"  # co-owns /dev/i2c-1 for the INA3221 power monitor
 RELEASE_ROOT = Path("/opt/pan-tilt-gimbal-imu-observer")
 RELEASES_ROOT = RELEASE_ROOT / "releases"
 CURRENT_LINK = RELEASE_ROOT / "current"
@@ -66,7 +67,9 @@ ARTIFACT_PATHS = (
     "src/gimbalctl/__init__.py",
     "src/gimbalctl/hardware/__init__.py",
     "src/gimbalctl/service/__init__.py",
+    "src/gimbalctl/hardware/i2c_budget.py",
     "src/gimbalctl/hardware/imu.py",
+    "src/gimbalctl/hardware/imu_fifo.py",
     "src/gimbalctl/hardware/imu_stream.py",
     "src/gimbalctl/service/release_identity.py",
     "tools/gimbal_imu_observer.py",
@@ -75,6 +78,7 @@ ARTIFACT_PATHS = (
     "tools/imu_observer/i2c_driver.py",
     "tools/imu_observer/observation_support.py",
     "tools/imu_observer/capture.py",
+    "tools/imu_observer/sampling.py",
     "tools/release/deploy_imu_observer.py",
     "deploy/units/pan-tilt-gimbal-imu-observer-release.conf",
 )
@@ -96,7 +100,7 @@ PREFLIGHT_CHECKS = frozenset(
         "tailscale_running",
         "observer_active_and_enabled",
         "sensor_is_fresh_at_52hz",
-        "i2c_device_owned_only_by_observer",
+        "i2c_device_owned_only_by_known_sensor_services",
         "motor_api_healthy",
         "motor_power_state_readable",
         "no_active_imu_capture",
@@ -129,7 +133,7 @@ RUNTIME_CHECKS = frozenset(
         "accel_sse_arrival_is_52hz",
         "sse_stream_has_no_drops",
         "stream_listener_is_loopback_only",
-        "i2c_device_owned_only_by_observer",
+        "i2c_device_owned_only_by_known_sensor_services",
         "observer_runtime_policy_is_expected",
         "release_tree_accessible_by_service",
         "other_service_processes_unchanged",
@@ -395,6 +399,19 @@ def _i2c_device_owners() -> set[int] | None:
     return owners
 
 
+def _i2c_owned_by_known_sensor_services(owners: set[int] | None, observer_pid: str | None) -> bool:
+    """The observer must hold the bus; the only other allowed holder is the fan API's power monitor.
+
+    A non-root caller cannot read the fan API's descriptors, so seeing only the observer is also
+    valid; any other process holding the bus fails the check either way.
+    """
+    if owners is None or not observer_pid or not observer_pid.isdecimal() or int(observer_pid) not in owners:
+        return False
+    fan_pid = _unit_properties(FAN_API_UNIT).get("MainPID", "0")
+    allowed = {int(observer_pid)} | ({int(fan_pid)} if fan_pid.isdecimal() and int(fan_pid) > 0 else set())
+    return owners <= allowed
+
+
 def _capture_is_idle() -> bool:
     try:
         request = json.loads(CAPTURE_REQUEST_PATH.read_text(encoding="utf-8"))
@@ -507,9 +524,7 @@ def _base_preflight(release_id: str) -> tuple[dict[str, bool], dict[str, Any]]:
         "tailscale_running": bool(tailscale_ip) and TAILSCALE_IPV4 in tailscale_ip,
         "observer_active_and_enabled": observer.get("ActiveState") == "active" and observer.get("UnitFileState") == "enabled",
         "sensor_is_fresh_at_52hz": _sensor_is_fresh_at_52hz(status),
-        "i2c_device_owned_only_by_observer": (
-            i2c_owners == {int(observer_pid)} if observer_pid and observer_pid.isdecimal() else False
-        ),
+        "i2c_device_owned_only_by_known_sensor_services": _i2c_owned_by_known_sensor_services(i2c_owners, observer_pid),
         "motor_api_healthy": api.get("status") == "ok",
         "motor_power_state_readable": isinstance(motor_power_enabled, bool),
         "no_active_imu_capture": _capture_is_idle(),
@@ -873,9 +888,7 @@ def _runtime_checks(
         "accel_sse_arrival_is_52hz": sse.get("accel_arrival_rate_hz") is not None and MIN_SAMPLE_RATE_HZ <= sse["accel_arrival_rate_hz"] <= MAX_SAMPLE_RATE_HZ,
         "sse_stream_has_no_drops": sse.get("dropped") == 0 and sse.get("sequences_contiguous") is True,
         "stream_listener_is_loopback_only": listener_ok,
-        "i2c_device_owned_only_by_observer": (
-            main_pid.isdecimal() and i2c_owners == {int(main_pid)}
-        ),
+        "i2c_device_owned_only_by_known_sensor_services": _i2c_owned_by_known_sensor_services(i2c_owners, main_pid),
         "observer_runtime_policy_is_expected": _observer_runtime_policy_is_expected(observer),
         "release_tree_accessible_by_service": (
             current is not None

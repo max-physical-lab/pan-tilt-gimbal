@@ -44,6 +44,9 @@ HARDWARE_PWM_OVERLAY_NAMES = ("pwm", "pwm-2chan")
 HARDWARE_PWM_DRIVER = "bcm2835-pwm"
 LEGACY_PWM_PERIOD_NS = 40_000  # releases before fan_pins.NIDEC_PWM_PERIOD_NS ran the PWM at 25 kHz
 OPEN_DRAIN_FLAGS = 0x6
+I2C_BUS_CLOCK_HZ = 400_000  # LSM6DS3's ceiling; the INA3221 and the Pi 4 controller accept it
+I2C_BAUDRATE_LINE = f"dtparam=i2c_arm_baudrate={I2C_BUS_CLOCK_HZ}"
+I2C_CLOCK_PROPERTY = Path("/sys/class/i2c-dev/i2c-1/device/of_node/clock-frequency")
 CONFIG_BEGIN = "# BEGIN Pan-Tilt Gimbal fan-control overlays"
 CONFIG_END = "# END Pan-Tilt Gimbal fan-control overlays"
 RUNTIME_ARTIFACTS_SCHEMA = "pan-tilt-gimbal.runtime-artifacts.v1"
@@ -63,6 +66,7 @@ ARTIFACT_PATHS = (
     "src/gimbalctl/hardware/fan_power.py",
     "src/gimbalctl/hardware/fan_sensors.py",
     "src/gimbalctl/hardware/fan_pins.py",
+    "src/gimbalctl/hardware/i2c_budget.py",
     "src/gimbalctl/hardware/power_monitor.py",
     "src/gimbalctl/hardware/gpio.py",
     "src/gimbalctl/service/release_identity.py",
@@ -787,7 +791,7 @@ def _preflight_state(
     )
     evidence["pwm_pin_chips"] = pwm_chips
     evidence["configured_pins"] = _pins().as_dict()
-    evidence["pending_reboot_reasons"] = _pending_reboot_reasons()
+    evidence["pending_reboot_reasons"] = [*_pending_reboot_reasons(), *_pending_i2c_clock_reasons()]
     listener = _run(["ss", "-ltnpH"], timeout=5)
     old_service = _unit_state("p900-fan-api.service")
     shared_service = _unit_state("pan-tilt-gimbal-fan-api.service")
@@ -861,6 +865,23 @@ def _pending_reboot_reasons() -> list[str]:
     if active_pwm is not None and active_pwm != _pins().nidec_pwm:
         reasons.append(f"Nidec PWM overlay is live on GPIO{active_pwm}; configured GPIO{_pins().nidec_pwm}")
     return reasons
+
+
+def _live_i2c_clock_hz() -> int | None:
+    try:
+        raw = I2C_CLOCK_PROPERTY.read_bytes()
+    except OSError:
+        return None
+    return int.from_bytes(raw, "big") if len(raw) == 4 else None
+
+
+def _pending_i2c_clock_reasons() -> list[str]:
+    """The bus clock is a boot-time device-tree property; a new value only applies after a reboot."""
+
+    live = _live_i2c_clock_hz()
+    if live == I2C_BUS_CLOCK_HZ:
+        return []
+    return [f"I2C-1 clock is {live if live is not None else 'unknown'} Hz; config.txt requests {I2C_BUS_CLOCK_HZ} Hz"]
 
 
 def _find_pwm_chip(gpio: int) -> Path | None:
@@ -1096,7 +1117,15 @@ def _append_boot_config(config: Path) -> None:
     # A floating PWM wire reads as 100 % to the fan's own pull-up, so the firmware drives it low from
     # power-on; the open-drain driver and the service take over once they start.
     # The block is rewritten whole, so a line an older release put in it (the retired 1-Wire overlay) is dropped here.
-    managed = [CONFIG_BEGIN, "[all]", f"gpio={pins.nidec_pwm}=op,dl", f"dtoverlay={OVERLAY_NAME},gpio={pins.nidec_pwm}"]
+    # The shared sensor bus clock lives here too: the INA3221 sampler is this component's, and the
+    # IMU FIFO reader shares the bus, so a rate the bus cannot carry is refused by the same budget.
+    managed = [
+        CONFIG_BEGIN,
+        "[all]",
+        I2C_BAUDRATE_LINE,
+        f"gpio={pins.nidec_pwm}=op,dl",
+        f"dtoverlay={OVERLAY_NAME},gpio={pins.nidec_pwm}",
+    ]
     hardware = _hardware_pwm_overlay()
     if hardware is not None:
         managed.append(_overlay_line(*hardware))
@@ -1572,7 +1601,13 @@ def _remote_apply(release_id: str, commit: str, hashes: dict[str, str], candidat
         evidence["new_nidec_overlay_loaded"] = new_overlay_added
         evidence["new_hardware_pwm_overlay_loaded"] = new_hardware_overlay_added
         evidence["overlay_file_replaced"] = overlay_file_replaced
+        reboot_reasons = [*reboot_reasons, *_pending_i2c_clock_reasons()]
         evidence["reboot_required_reasons"] = reboot_reasons
+        evidence["i2c_clock"] = {
+            "live_hz": _live_i2c_clock_hz(),
+            "configured_hz": I2C_BUS_CLOCK_HZ,
+            "config_line_present": I2C_BAUDRATE_LINE in config.read_text(encoding="utf-8").splitlines(),
+        }
         return {
             "status": "success",
             "passed": True,
