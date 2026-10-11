@@ -769,3 +769,83 @@ def test_ensure_unblanked_never_raises(tmp_path, monkeypatch) -> None:
 
     assert writer.ensure_unblanked() is False
     assert writer.previous == bytearray(b"stale")
+
+
+def _recording_writer(width: int = 240, height: int = 320):
+    class Mapping:
+        def __init__(self) -> None:
+            self.data = bytearray(width * height * 2)
+            self.flushes: list[tuple[int, int]] = []
+
+        def __setitem__(self, key, value) -> None:
+            self.data[key] = value
+
+        def flush(self, offset: int, length: int) -> None:
+            self.flushes.append((offset, length))
+
+    writer = display.FramebufferWriter.__new__(display.FramebufferWriter)
+    writer.var = display._FbVarInfo()
+    writer.var.xres, writer.var.yres, writer.var.bits_per_pixel = width, height, 16
+    writer.var.red.offset, writer.var.red.length = 11, 5
+    writer.var.green.offset, writer.var.green.length = 5, 6
+    writer.var.blue.offset, writer.var.blue.length = 0, 5
+    writer.fixed = display._FbFixInfo()
+    writer.fixed.line_length = width * 2
+    writer.fixed.smem_len = width * height * 2
+    writer.fixed.id = b"test"
+    writer.pixel_size = 2
+    writer.mapping = Mapping()
+    writer.previous = bytearray(width * height * 3)
+    return writer
+
+
+def test_flush_bands_keep_distant_rectangles_apart_and_merge_when_over_the_limit() -> None:
+    kwargs = {"line_length": 480, "pixel_size": 2, "x_offset": 0, "y_offset": 0, "page_size": 4096}
+    near = [(0, 80, 10, 4), (50, 82, 10, 4)]
+    far = (0, 250, 10, 4)
+
+    bands = display.flush_bands([*near, far], limit=6, **kwargs)
+    assert [len(group) for group, _first, _last in bands] == [2, 1]
+    assert bands[0][2] < bands[1][1]
+
+    merged = display.flush_bands([*near, far], limit=1, **kwargs)
+    assert len(merged) == 1 and len(merged[0][0]) == 3
+    assert merged[0][1] == bands[0][1] and merged[0][2] == bands[1][2]
+
+
+def test_writer_never_falls_back_to_a_full_frame_for_many_scattered_changes() -> None:
+    writer = _recording_writer()
+    frame = bytearray(writer.previous)
+    for index in range(80):  # more distinct runs than the old 48-rectangle full-frame limit
+        offset = ((index * 3) * 240 + (index * 2) % 200) * 3
+        frame[offset : offset + 3] = b"\xff\x00\x00"
+
+    result = writer.write(frame)
+
+    assert result.full_frame is False
+    assert result.pixels_written == 80
+    assert 1 <= result.flush_bands <= display.FramebufferWriter.MAX_FLUSH_BANDS
+    assert len(writer.mapping.flushes) == result.flush_bands
+
+
+def test_writer_flushes_header_and_attitude_changes_as_separate_bands() -> None:
+    writer = _recording_writer()
+    frame = bytearray(writer.previous)
+    for y in (5, 100):
+        offset = (y * 240 + 10) * 3
+        frame[offset : offset + 3] = b"\x00\xff\x00"
+
+    result = writer.write(frame)
+
+    assert result.flush_bands == 2
+    (first_offset, first_length), (second_offset, _second_length) = writer.mapping.flushes
+    assert first_offset + first_length <= second_offset
+
+
+def test_first_write_after_unblank_is_the_only_full_frame() -> None:
+    writer = _recording_writer()
+    writer.previous = None
+
+    result = writer.write(bytearray(240 * 320 * 3))
+
+    assert result.full_frame is True and result.pixels_written == 240 * 320

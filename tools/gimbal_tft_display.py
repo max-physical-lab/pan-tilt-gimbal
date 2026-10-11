@@ -245,6 +245,7 @@ class FramebufferWriteResult:
     unique_pages_touched: int
     full_frame: bool
     elapsed_ms: float
+    flush_bands: int = 0
 
 
 def changed_rectangles(
@@ -333,6 +334,42 @@ def changed_rectangles(
     return tuple(sorted(completed, key=lambda rect: (rect[1], rect[0]))), changed_pixels, compared_pixels
 
 
+def flush_bands(
+    rectangles: Iterable[tuple[int, int, int, int]],
+    *,
+    line_length: int,
+    pixel_size: int,
+    x_offset: int,
+    y_offset: int,
+    page_size: int,
+    limit: int,
+) -> list[tuple[tuple[tuple[int, int, int, int], ...], int, int]]:
+    """Group rectangles into independent framebuffer page bands, at most `limit` of them.
+
+    fbdev deferred I/O reports the first-to-last dirty page as one whole-width scanline range,
+    so rectangles that share or neighbour a page must flush together while distant ones must
+    not. When more than `limit` bands remain, the two closest are merged until the count fits,
+    trading a few extra scanlines for fewer SPI transactions.
+    """
+    spans: list[list] = []
+    for rect in sorted(rectangles, key=lambda item: item[1]):
+        x, y, width, height = rect
+        first = ((y + y_offset) * line_length + (x + x_offset) * pixel_size) // page_size
+        last = ((y + height - 1 + y_offset) * line_length + (x + x_offset + width) * pixel_size - 1) // page_size
+        if spans and first <= spans[-1][2] + 1:
+            spans[-1][0].append(rect)
+            spans[-1][2] = max(spans[-1][2], last)
+            spans[-1][1] = min(spans[-1][1], first)
+        else:
+            spans.append([[rect], first, last])
+    while len(spans) > max(1, limit):
+        gaps = [spans[index + 1][1] - spans[index][2] for index in range(len(spans) - 1)]
+        index = gaps.index(min(gaps))
+        spans[index] = [spans[index][0] + spans[index + 1][0], spans[index][1], max(spans[index][2], spans[index + 1][2])]
+        del spans[index + 1]
+    return [(tuple(group), first, last) for group, first, last in spans]
+
+
 def acquire_framebuffer_writer_lock(lock_path: Path = FRAMEBUFFER_LOCK_PATH) -> int:
     """Acquire the process-wide cooperative lock shared by every TFT writer entry point."""
     if not lock_path.parent.is_dir() or lock_path.parent.is_symlink():
@@ -384,8 +421,9 @@ def acquire_framebuffer_writer_lock(lock_path: Path = FRAMEBUFFER_LOCK_PATH) -> 
 class FramebufferWriter:
     """Keep one fbdev mapping and write only changed pixel rectangles."""
 
-    MAX_DIRTY_RECTS = 48
-    FULL_FRAME_THRESHOLD = 0.32
+    # The fbdev emulation flushes the bounding page range of everything dirtied since the last
+    # flush as whole-width scanlines, so unrelated regions are flushed in separate bands.
+    MAX_FLUSH_BANDS = 6
 
     def __init__(self, framebuffer: Path, *, lock_path: Path = FRAMEBUFFER_LOCK_PATH) -> None:
         self.path = framebuffer
@@ -486,16 +524,53 @@ class FramebufferWriter:
             rectangles, changed_pixels, compared_pixels = changed_rectangles(
                 self.previous, rgb, self.var.xres, self.var.yres, scan_regions
             )
-            full_frame = (
-                changed_pixels >= self.var.xres * self.var.yres * self.FULL_FRAME_THRESHOLD
-                or len(rectangles) > self.MAX_DIRTY_RECTS
-            )
-            if full_frame:
-                rectangles = ((0, 0, self.var.xres, self.var.yres),)
+            full_frame = False
         palette: dict[tuple[int, int, int], bytes] = {}
         pixels_written = 0
         touched_pages: set[int] = set()
         page_size = int(os.sysconf("SC_PAGE_SIZE"))
+        bands = flush_bands(
+            rectangles,
+            line_length=self.fixed.line_length,
+            pixel_size=self.pixel_size,
+            x_offset=self.var.xoffset,
+            y_offset=self.var.yoffset,
+            page_size=page_size,
+            limit=self.MAX_FLUSH_BANDS,
+        )
+        for band_rectangles, first_page, last_page in bands:
+            pixels_written += self._write_rectangles(
+                band_rectangles, rgb, palette, touched_pages, page_size
+            )
+            offset = first_page * page_size
+            length = min((last_page + 1) * page_size, self.fixed.smem_len) - offset
+            if length > 0:
+                self.mapping.flush(offset, length)
+        self.previous = rgb
+        return FramebufferWriteResult(
+            width=self.var.xres,
+            height=self.var.yres,
+            name=self.fixed.id.decode(errors="replace").rstrip("\0"),
+            dirty_rects=rectangles,
+            changed_pixels=changed_pixels,
+            compared_pixels=compared_pixels,
+            pixels_written=pixels_written,
+            bytes_written=pixels_written * self.pixel_size,
+            unique_pages_touched=len(touched_pages),
+            full_frame=full_frame,
+            elapsed_ms=round((time.monotonic() - started) * 1000, 3),
+            flush_bands=len(bands),
+        )
+
+    def _write_rectangles(
+        self,
+        rectangles: Iterable[tuple[int, int, int, int]],
+        rgb: bytearray,
+        palette: dict[tuple[int, int, int], bytes],
+        touched_pages: set[int],
+        page_size: int,
+    ) -> int:
+        pixels_written = 0
         for x, y, rect_width, rect_height in rectangles:
             pixels_written += rect_width * rect_height
             destination_x = (x + self.var.xoffset) * self.pixel_size
@@ -517,24 +592,7 @@ class FramebufferWriter:
                     first_page = destination // page_size
                     last_page = (destination + len(encoded) - 1) // page_size
                     touched_pages.update(range(first_page, last_page + 1))
-        for page in sorted(touched_pages):
-            offset = page * page_size
-            length = min(page_size, self.fixed.smem_len - offset)
-            self.mapping.flush(offset, length)
-        self.previous = rgb
-        return FramebufferWriteResult(
-            width=self.var.xres,
-            height=self.var.yres,
-            name=self.fixed.id.decode(errors="replace").rstrip("\0"),
-            dirty_rects=rectangles,
-            changed_pixels=changed_pixels,
-            compared_pixels=compared_pixels,
-            pixels_written=pixels_written,
-            bytes_written=pixels_written * self.pixel_size,
-            unique_pages_touched=len(touched_pages),
-            full_frame=full_frame,
-            elapsed_ms=round((time.monotonic() - started) * 1000, 3),
-        )
+        return pixels_written
 
 def find_tft_framebuffer(
     graphics_root: Path = Path("/sys/class/graphics"),
@@ -1362,6 +1420,7 @@ def run_monitor(
                     "framebuffer_bytes_written": framebuffer_write.bytes_written,
                     "unique_pages_touched": framebuffer_write.unique_pages_touched,
                     "full_frame_write": framebuffer_write.full_frame,
+                    "flush_bands": framebuffer_write.flush_bands,
                     "framebuffer_write_ms": framebuffer_write.elapsed_ms,
                     "dirty_pixel_percent": round(100.0 * framebuffer_write.changed_pixels / (width * height), 2),
                     "compared_pixel_percent": round(100.0 * framebuffer_write.compared_pixels / (width * height), 2),
