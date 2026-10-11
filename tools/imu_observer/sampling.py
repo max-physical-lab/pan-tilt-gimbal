@@ -150,6 +150,8 @@ class SamplingMixin:
             "latest_classification": self.latest_classification,
             "baseline_valid": self.baseline_gyro is not None,
             "baseline_gyro_mean_dps_not_proven_bias": self.baseline_gyro,
+            # The TFT attitude estimator takes its gravity reference from this status file.
+            "baseline_gravity_g": self.baseline_gravity,
             "yaw_reference_confidence": (
                 "ambiguous_bias_or_steady_yaw"
                 if self.baseline_gyro is not None

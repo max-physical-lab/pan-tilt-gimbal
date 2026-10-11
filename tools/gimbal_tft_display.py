@@ -1100,6 +1100,13 @@ class TelemetryCollector:
                     ),
                 )
             attitude = estimator.snapshot(now)
+            # A valid observer baseline without a usable gravity vector is a producer
+            # contract break, not an ordinary "still calibrating" state.
+            attitude_reason = (
+                "baseline_gravity_missing"
+                if baseline_valid and estimator.gravity_reference is None
+                else attitude.reason
+            )
             imu_error = imu_source_error(stream_status, observer_fresh, attitude.quality)
             imu_result = {
                 "fresh": attitude.quality in {"fresh", "degraded"},
@@ -1111,7 +1118,7 @@ class TelemetryCollector:
                     "roll_degrees": attitude.roll_degrees,
                     "pitch_degrees": attitude.pitch_degrees,
                     "quality": attitude.quality,
-                    "reason": attitude.reason,
+                    "reason": attitude_reason,
                     "age_seconds": attitude.age_seconds,
                     "sample_rate_hz": attitude.rate_hz,
                     "sequence": attitude.sequence,
