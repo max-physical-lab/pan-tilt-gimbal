@@ -7,7 +7,7 @@ import pytest
 
 from benchmark import trajectories as tj
 from benchmark.port import BenchmarkError, PathPlan, PowerReading
-from benchmark.safety import PROFILES, Guard, full_rotation, preflight, require_preflight, t_ref_for_envelope, teardown
+from benchmark.safety import PROFILES, Guard, preflight, require_preflight, t_ref_for_envelope, teardown
 from benchmark.sim import SimGimbal
 
 GENTLE = PROFILES["gentle"]
@@ -25,7 +25,7 @@ def test_poses_outside_the_envelope_are_refused() -> None:
     for pose in ((181.0, 0.0), (0.0, 91.0), (-181.0, 0.0), (0.0, -90.5)):
         with pytest.raises(BenchmarkError, match="outside the 'gentle' envelope"):
             GENTLE.check_pose(*pose)
-    assert full_rotation(GENTLE).contains(-359.0, 10.0) and not GENTLE.contains(-359.0, 10.0)
+    assert not GENTLE.contains(-359.0, 10.0)
 
 
 def test_planned_peaks_above_the_margin_are_refused() -> None:

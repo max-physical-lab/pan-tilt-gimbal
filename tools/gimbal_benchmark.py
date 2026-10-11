@@ -1,8 +1,12 @@
 #!/usr/bin/env python3
-"""Smoothness benchmark for the pan/tilt gimbal: discrete targets and continuous trajectory tracking.
+"""Smoothness benchmark for the pan/tilt gimbal.
 
-  plan    <discrete|tracking>   show what a run would ask for and check it against the envelope (moves nothing)
-  run     <discrete|tracking>   --simulate (virtual-time model, no hardware) or --execute (MOVES THE REAL GIMBAL)
+  discrete   rest-to-rest hops to spherical directions (theta, phi)
+  tracking   continuous curves over the sphere, flown as one runtime-planned path and scored against that plan
+  retarget   a moving target chased one retarget request at a time (a tracker in the loop)
+
+  plan    <kind>                show what a run would ask for and check it against the envelope (moves nothing)
+  run     <kind>                --simulate (virtual-time model, no hardware) or --execute (MOVES THE REAL GIMBAL)
   report  <run dir>             score a recorded run offline
   compare <run A> <run B>       paired statistics: is B smoother than A?
 
@@ -26,7 +30,9 @@ from benchmark.safety import PROFILES, Envelope
 from benchmark.session import load
 from benchmark.sim import SimGimbal
 from benchmark.sphere import Origin, check_sphere
-from benchmark.tracking import DEFAULT_CARROT_HZ, DEFAULT_LEAD_S, DEFAULT_SUITE, run_tracking, suite_envelope, tracking_suite
+from benchmark.curves import curve_suite
+from benchmark.retarget import DEFAULT_CARROT_HZ, DEFAULT_LEAD_S, DEFAULT_SUITE as RETARGET_SUITE, retarget_suite, run_retarget
+from benchmark.tracking import DEFAULT_SLOWDOWN, plan_flights, run_tracking
 from benchmark.trajectories import min_jerk_duration
 
 DEFAULT_OUT = Path("benchmark_runs")
@@ -37,17 +43,18 @@ def _parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
     for name in ("plan", "run"):
         p = sub.add_parser(name)
-        p.add_argument("kind", choices=("discrete", "tracking"))
+        p.add_argument("kind", choices=("discrete", "tracking", "retarget"))
         p.add_argument("--profile", choices=sorted(PROFILES), default="gentle", help="how hard to drive; every profile covers the whole sphere (default: gentle)")
         p.add_argument("--suite", default=None, help="discrete: standard | random; tracking: sweep (default) | standard (reversing references) | rotation")
         p.add_argument("--seed", type=int, default=1, help="seed for the random discrete suite / random tracking reference")
         p.add_argument("--targets", type=int, default=16, help="number of poses in the random discrete suite")
-        p.add_argument("--origin-theta", type=float, default=90.0, help="discrete: polar angle (0..180) the gimbal points at when the run starts (default 90, horizontal)")
-        p.add_argument("--origin-phi", type=float, default=0.0, help="discrete: azimuth (0..360) the gimbal points at when the run starts (default 0, +x)")
+        p.add_argument("--origin-theta", type=float, default=90.0, help="polar angle (0..180) the gimbal points at when the run starts (default 90, horizontal)")
+        p.add_argument("--origin-phi", type=float, default=0.0, help="azimuth (0..360) the gimbal points at when the run starts (default 0, +x)")
         p.add_argument("--rate", type=int, default=200, choices=(100, 200, 300, 400, 500), help="planner update rate, Hz")
         p.add_argument("--repeats", type=int, default=1, help="discrete: repeat the suite this many times")
-        p.add_argument("--carrot-hz", type=float, default=DEFAULT_CARROT_HZ, help="tracking: retarget rate")
-        p.add_argument("--lead", type=float, default=DEFAULT_LEAD_S, help="tracking: seconds the carrot leads the reference")
+        p.add_argument("--slowdown", type=float, default=DEFAULT_SLOWDOWN, help="tracking: fly each curve this many times slower than the envelope margin allows (>= 1)")
+        p.add_argument("--carrot-hz", type=float, default=DEFAULT_CARROT_HZ, help="retarget: retarget rate")
+        p.add_argument("--lead", type=float, default=DEFAULT_LEAD_S, help="retarget: seconds the carrot leads the reference")
         p.add_argument("--encoder-period-ms", type=int, default=4)
     run = sub.choices["run"]
     mode = run.add_mutually_exclusive_group(required=True)
@@ -68,10 +75,7 @@ def _parser() -> argparse.ArgumentParser:
 
 
 def _envelope(args: argparse.Namespace) -> Envelope:
-    envelope = PROFILES[args.profile]
-    if args.kind == "tracking":
-        envelope = suite_envelope(args.suite or DEFAULT_SUITE, envelope)
-    return envelope
+    return PROFILES[args.profile]
 
 
 def _origin(args: argparse.Namespace) -> Origin:
@@ -105,8 +109,18 @@ def _plan(args: argparse.Namespace) -> int:
             print(f"  {index:2d}  {sphere[0]:6.1f} {sphere[1]:6.1f}  -> {target[0]:6.1f} {target[1]:6.1f}   ideal {ideal:5.2f} s")
             here = target
         print(f"{len(suite.targets)} hops, ideal motion time {total * args.repeats:.1f} s x {args.repeats} repeat(s) (+ settle dwell per hop)")
+    elif args.kind == "tracking":
+        origin = _origin(args)
+        flights = plan_flights(envelope, curve_suite(args.suite or "standard", args.seed), origin, args.slowdown)
+        print("  idx  curve            waypoints  start (pan, tilt)  fastest s  planned s   peak v dps  peak a dps2  peak j dps3")
+        for index, flight in enumerate(flights):
+            plan = flight.plan
+            peak = [max(plan.peaks[node][k] for node in plan.peaks) for k in range(3)]
+            print(f"  {index:3d}  {flight.curve.name:16s} {len(plan.waypoints):9d}  ({flight.start[0]:7.1f},{flight.start[1]:6.1f})  {plan.fastest_s:9.1f}  {plan.duration_s:9.1f}  "
+                  f"{peak[0]:10.1f}  {peak[1]:11.0f}  {peak[2]:11.0f}")
+        print(f"{len(flights)} curves flown at {args.slowdown:g}x the shortest duration the envelope margin allows, {sum(f.plan.duration_s for f in flights):.0f} s of flight (+ approach hops)")
     else:
-        references = tracking_suite(args.suite or DEFAULT_SUITE, envelope, args.seed)
+        references = retarget_suite(args.suite or RETARGET_SUITE, envelope, args.seed)
         for index, ref in enumerate(references):
             envelope.check_reference(ref)
             slowed = ref.meta.get("time_scale")
@@ -135,10 +149,16 @@ def _run(args: argparse.Namespace) -> int:
             port, args.out, suite=_discrete_suite(args, envelope), envelope=envelope, rate_hz=args.rate, repeats=args.repeats,
             encoder_period_ms=args.encoder_period_ms, origin=_origin(args),
         )
-    else:
-        name = args.suite or DEFAULT_SUITE
+    elif args.kind == "tracking":
+        name = args.suite or "standard"
         directory = run_tracking(
-            port, args.out, references=tracking_suite(name, envelope, args.seed), envelope=envelope, rate_hz=args.rate,
+            port, args.out, curves=curve_suite(name, args.seed), envelope=envelope, origin=_origin(args), rate_hz=args.rate,
+            slowdown=args.slowdown, suite_name=name, encoder_period_ms=args.encoder_period_ms,
+        )
+    else:
+        name = args.suite or RETARGET_SUITE
+        directory = run_retarget(
+            port, args.out, references=retarget_suite(name, envelope, args.seed), envelope=envelope, rate_hz=args.rate,
             carrot_hz=args.carrot_hz, lead_s=args.lead, suite_name=name, encoder_period_ms=args.encoder_period_ms,
         )
     print(f"recorded {directory}")

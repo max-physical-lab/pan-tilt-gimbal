@@ -325,6 +325,10 @@ def from_spec(spec: dict) -> Reference:
     kind = spec["kind"]
     if kind == "time_scaled":
         return time_scaled(from_spec(spec["base"]), spec["factor"])
+    if kind == "planned_path":
+        from benchmark.planning import planned_reference  # the runtime's own planner; only loaded when a path run is analysed
+
+        return planned_reference(spec)
     if kind not in _BUILDERS:
         raise ValueError(f"unknown reference kind {kind!r}")
     return _BUILDERS[kind](**{key: value for key, value in spec.items() if key != "kind"})

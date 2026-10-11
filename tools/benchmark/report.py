@@ -176,15 +176,45 @@ def _unaligned_rms(reference, axis: int, t: np.ndarray, x: np.ndarray) -> float:
     return float(np.sqrt(np.mean((values[keep] - reference(grid[keep]).pos[:, axis]) ** 2))) * 1e3
 
 
+def _plan_departure_s(reference) -> float:
+    """When the plan first moves ``ONSET_DEG`` away from its start pose (seconds on the plan's own clock)."""
+    state = reference.sample(1000.0)
+    moved = np.flatnonzero(np.max(np.abs(state.pos - state.pos[0]), axis=1) > ONSET_DEG)
+    return float(state.t[moved[0]]) if moved.size else 0.0
+
+
+def _flight_t0(run: Run, arm: dict[str, Any], reference) -> float | None:
+    """Device time at which a planned path's own clock reads zero.
+
+    The request's round trip says when the path started only to within a fraction of a second, but the runtime's
+    command rows say exactly when the commanded pose left the start: that instant, less the plan's own departure
+    time, is the plan's zero. The remaining offset (the drive's latency) is what the lag metric reports.
+    """
+    start, armed = reference(0.0).pos[0], run.device_time(arm["t"])
+    left = []
+    for axis, node in enumerate(AXES):
+        times, commanded = run.cmd[node]
+        moved = (times >= armed) & (np.abs(commanded - start[axis]) > ONSET_DEG)
+        if moved.any():
+            left.append(float(times[moved][0]))
+    return min(left) - _plan_departure_s(reference) if left else None
+
+
 def analyse_tracking(run: Run) -> Report:
-    report = Report("tracking", run.meta["run_id"], list(run.warnings), _timing(run), _power(run))
+    report = Report(run.kind, run.meta["run_id"], list(run.warnings), _timing(run), _power(run))
     arms = {e["index"]: e for e in run.marks("track_arm")}
     max_lag_s = max(0.25, float(run.meta.get("lead_s", 0.0)) + 1.0)  # the carrot leads the reference, so the gimbal may run that far ahead of it
     for mark in run.marks("track_start"):
         index = mark["index"]
         reference = from_spec(arms[index]["spec"])
-        t0 = run.device_time(mark["t0"])
-        row: dict[str, Any] = {"index": index, "reference": reference.name, "duration_s": reference.duration, "axes": {}}
+        if reference.meta.get("planned"):
+            t0 = _flight_t0(run, arms[index], reference)
+            if t0 is None:
+                report.warnings.append(f"track {index}: the runtime's commands never left the start pose; no alignment possible")
+                continue
+        else:
+            t0 = run.device_time(mark["t0"])
+        row: dict[str, Any] = {"index": index, "reference": arms[index].get("name", reference.name), "duration_s": reference.duration, "axes": {}}
         for axis, node in enumerate(AXES):
             if float(np.ptp(reference.sample(100.0).pos[:, axis])) < MOVING_DEG:
                 continue
@@ -225,7 +255,7 @@ def analyse_tracking(run: Run) -> Report:
 def analyse(run: Run) -> Report:
     if run.kind == "discrete":
         return analyse_discrete(run)
-    if run.kind == "tracking":
+    if run.kind in ("tracking", "retarget"):
         return analyse_tracking(run)
     raise BenchmarkError(f"unknown run kind {run.kind!r}")
 
@@ -246,7 +276,7 @@ def _paired_values(report: Report) -> dict[str, dict[Any, float]]:
 def compare(a: Report, b: Report) -> dict[str, Comparison | None]:
     """Paired by move index (discrete) or by reference and axis (tracking); both runs must use the same suite."""
     if a.kind != b.kind:
-        raise BenchmarkError("cannot compare a discrete run with a tracking run")
+        raise BenchmarkError(f"cannot compare a {a.kind} run with a {b.kind} run")
     left, right = _paired_values(a), _paired_values(b)
     out: dict[str, Comparison | None] = {}
     for name in left:
@@ -268,11 +298,11 @@ def format_report(report: Report) -> str:
                 f"{m.arrival_s:7.2f}  {m.time_efficiency:4.2f}  {m.overshoot_deg:7.3f}  {m.settle_rms_mdeg:10.1f}  {m.jerk_rms_dps3:9.0f}{'' if m.arrived else '  NOT ARRIVED'}"
             )
     else:
-        lines.append("  track axis  lag ms   hp8 mdeg  10-40Hz mdeg  rms mdeg  raw rms mdeg  max mdeg")
+        lines.append("  track  curve            axis  lag ms   hp8 mdeg  10-40Hz mdeg  rms mdeg  raw rms mdeg  max mdeg")
         for t in report.tracks:
             for node, a in t["axes"].items():
                 lines.append(
-                    f"  {t['index']:5d} {node:4d}  {a['lag_ms']:6.1f}  {a['hp8_rms_mdeg']:8.2f}  {a['band10_40_rms_mdeg']:12.2f}  {a['rms_mdeg']:8.1f}  {a['raw_rms_mdeg']:12.1f}  {a['max_mdeg']:8.1f}"
+                    f"  {t['index']:5d}  {str(t['reference'])[:15]:15s} {node:4d}  {a['lag_ms']:6.1f}  {a['hp8_rms_mdeg']:8.2f}  {a['band10_40_rms_mdeg']:12.2f}  {a['rms_mdeg']:8.1f}  {a['raw_rms_mdeg']:12.1f}  {a['max_mdeg']:8.1f}"
                 )
     lines.append("  summary: " + ", ".join(f"{k}={v:.4g}" for k, v in report.summary.items()))
     jerk, floor = report.summary.get("jerk_rms_dps3_median"), report.summary.get("jerk_noise_floor_dps3")

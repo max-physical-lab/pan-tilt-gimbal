@@ -1,9 +1,10 @@
 """Virtual-time gimbal: lets every runner, the recorder and the analysis run end to end with no hardware.
 
-It models only what the benchmark observes: paths planned as septic rest-to-rest segments, retargets
-replanned as a quintic from the current kinematic state to a stationary pose (the real planner's contract),
-a first-order drive lag, 0x35 encoder quantisation in an unaligned raw frame, optional injected ripple (to
-prove the roughness metrics react), and motor power that grows with speed. Time advances only in ``sleep``.
+It models only what the benchmark observes: paths planned by the runtime's own coordinated planner (the same code
+the control API runs, so durations, peaks and trajectories match the real thing), retargets replanned as a
+quintic from the current kinematic state to a stationary pose (the real planner's contract), a first-order drive
+lag, 0x35 encoder quantisation in an unaligned raw frame, optional injected ripple (to prove the roughness metrics
+react), and motor power that grows with speed. Time advances only in ``sleep``.
 """
 
 from __future__ import annotations
@@ -12,6 +13,9 @@ import math
 from dataclasses import dataclass, field
 
 import numpy as np
+from gimbalctl.motion.coordinated_planner import CoordinatedWaypointPlanner
+from gimbalctl.motion.pointing_geometry import normalized_pan_tilt_curve_length_radians, path_duration_from_reference
+from gimbalctl.motion.value_types import AxisLimits
 
 from benchmark.port import AXES, COUNTS_PER_MOTOR_REV, GEAR_RATIO, BenchmarkError, PathPlan, PowerReading, SetupLost
 
@@ -20,7 +24,6 @@ COMMAND_PERIOD_S = 0.01
 STEP_S = 0.001
 SETTLE_S = 0.3
 RAW_OFFSET_COUNTS = {1: 123456, 2: -98765}
-SEPTIC = np.array([0.0, 0.0, 0.0, 0.0, 35.0, -84.0, 70.0, -20.0])  # smoothstep(u) coefficients
 MIN_REPLAN_S = 0.25  # shortest replanned move, so a carrot stream always finds an active path
 
 
@@ -52,13 +55,23 @@ class _Segment:
         return out
 
 
-def _septic(start: np.ndarray, goal: np.ndarray, t0: float, duration: float) -> _Segment:
-    coeffs = np.zeros((2, 8))
-    for axis in range(2):
-        scale = np.array([duration**-k for k in range(8)])
-        coeffs[axis] = SEPTIC * scale * (goal[axis] - start[axis])
-        coeffs[axis][0] += start[axis]
-    return _Segment(t0, duration, coeffs)
+@dataclass(frozen=True)
+class _Planned:
+    """A path planned by the runtime's own planner, started at ``t0``."""
+
+    t0: float
+    planner: CoordinatedWaypointPlanner
+
+    @property
+    def duration(self) -> float:
+        return self.planner.duration_seconds
+
+    def at(self, t: float) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        sample = self.planner.sample(min(max(t - self.t0, 0.0), self.duration))
+        return tuple(np.array([sample[node][k] for node in (1, 2)]) for k in range(3))  # type: ignore[return-value]
+
+    def peaks(self) -> np.ndarray:
+        return np.array([self.planner.planned_peaks[node] for node in (1, 2)])
 
 
 def _quintic(pos: np.ndarray, vel: np.ndarray, acc: np.ndarray, goal: np.ndarray, t0: float, duration: float) -> _Segment:
@@ -86,7 +99,7 @@ class SimGimbal:
         self._enabled = {1: self.powered, 2: self.powered}
         self._limits: dict[int, tuple[float, float, float]] = {}
         self._auto_return = {1: 0, 2: 0}
-        self._segments: list[_Segment] = []
+        self._segments: list[_Segment | _Planned] = []
         self._settle_until = 0.0
         self._pose, self._vel, self._acc = np.zeros(2), np.zeros(2), np.zeros(2)
         self._plant = np.zeros(2)
@@ -158,29 +171,30 @@ class SimGimbal:
         return rows, after + len(rows)
 
     # -- planning ----------------------------------------------------------------------------------------------
-    def _plan(self, waypoints, t_ref_s: float, origin: np.ndarray) -> list[_Segment]:
-        segments, clock, here = [], self.now, origin
-        for goal in waypoints:
-            goal = np.asarray(goal, dtype=float)
-            distance = float(np.hypot(*(goal - here)))
-            if distance < 1e-9:
-                continue
-            duration = t_ref_s * math.radians(distance) / math.pi
-            segments.append(_septic(here, goal, clock, duration))
-            clock += duration
-            here = goal
-        return segments
+    def _planner(self, waypoints, t_ref_s: float) -> CoordinatedWaypointPlanner | None:
+        """The runtime's planner for ``waypoints`` from the held pose at ``T_ref``; None if the pose is already the target."""
+        goals = [tuple(float(x) for x in waypoint) for waypoint in waypoints]
+        if all(math.hypot(g[0] - self._pose[0], g[1] - self._pose[1]) < 1e-9 for g in goals):
+            return None
+        defaults = (360.0, 5000.0, 60000.0)  # the hard profile, when a run has not configured limits
+        limits = {n: AxisLimits(*self._limits.get(n, defaults), -1e6, 1e6) for n in AXES}
+        start = {n: float(self._pose[n - 1]) for n in AXES}
+        destinations = [dict(zip(AXES, goal)) for goal in goals]
+        try:
+            planner = CoordinatedWaypointPlanner(limits, start, destinations)
+            length = normalized_pan_tilt_curve_length_radians(planner, pan_axis=1, tilt_axis=2)
+            return CoordinatedWaypointPlanner(limits, start, destinations, requested_duration_seconds=path_duration_from_reference(length, reference_time_seconds=t_ref_s))
+        except ValueError as exc:
+            raise BenchmarkError(f"sim: the planner refuses this path: {exc}") from exc
 
     @staticmethod
-    def _plan_of(segments: list[_Segment]) -> PathPlan:
-        peaks = np.zeros((2, 3))
-        for segment in segments:
-            peaks = np.maximum(peaks, segment.peaks())
-        duration = segments[-1].t0 + segments[-1].duration - segments[0].t0 if segments else 0.0
-        return PathPlan(duration, None, {n: tuple(float(x) for x in peaks[n - 1]) for n in AXES})
+    def _plan_of(planner: CoordinatedWaypointPlanner | None) -> PathPlan:
+        if planner is None:
+            return PathPlan(0.0, 0.0, {n: (0.0, 0.0, 0.0) for n in AXES})
+        return PathPlan(planner.duration_seconds, planner.minimum_duration_seconds, {n: tuple(planner.planned_peaks[n]) for n in AXES})
 
     def preview(self, pan, tilt, t_ref_s, rate_hz) -> PathPlan:
-        return self._plan_of(self._plan([(pan, tilt)], t_ref_s, self._pose))
+        return self._plan_of(self._planner([(pan, tilt)], t_ref_s))
 
     def start_path(self, waypoints, t_ref_s, rate_hz) -> PathPlan:
         if not all(self._ref.values()):
@@ -191,9 +205,10 @@ class SimGimbal:
                 raise BenchmarkError("sim: axes did not settle")
             self.sleep(0.05)
             waited += 0.05
-        self._segments = self._plan(waypoints, t_ref_s, self._pose)
+        planner = self._planner(waypoints, t_ref_s)
+        self._segments = [_Planned(self.now, planner)] if planner is not None else []
         self._path_started = True
-        return self._plan_of(self._segments)
+        return self._plan_of(planner)
 
     def _replan_to_rest(self, goal_for, *, strict: bool = True) -> None:
         """Shortest quintic from the current kinematic state to rest within the planner limits; ``goal_for(T)`` gives the rest pose.

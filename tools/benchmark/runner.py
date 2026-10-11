@@ -2,17 +2,21 @@
 
 from __future__ import annotations
 
+import math
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator
 
 from benchmark.port import AXES, BenchmarkError, GimbalPort, SetupLost
 from benchmark.recorder import Recorder
-from benchmark.safety import Envelope, Guard, require_preflight, teardown, wait_for_settle
+from benchmark.safety import Envelope, Guard, require_preflight, t_ref_for_envelope, teardown, wait_for_settle
 
 DEFAULT_ENCODER_PERIOD_MS = 4  # 250 Hz of 0x35 telemetry per axis
 BASELINE_SECONDS = 1.0
 SETTLE_DWELL_SECONDS = 0.6  # recording continues this long after a move so the settle wobble is captured
+UNIT_T_REF_S = 5.0  # preview duration used only to measure the peaks of a geometry
+MIN_HOP_DEG = 0.5  # too small to resolve against the encoder; an identical pose is not a move
+HOME = (0.0, 0.0)
 
 
 def envelope_meta(envelope: Envelope) -> dict[str, Any]:
@@ -25,12 +29,8 @@ def envelope_meta(envelope: Envelope) -> dict[str, Any]:
 
 
 def set_planner_limits(port: GimbalPort, envelope: Envelope, node: int, caps: tuple[float, float, float] | None = None) -> None:
-    """Bound the runtime planner to the envelope, or tighter (``caps``: velocity, acceleration, jerk).
-
-    Margin-scaled: a retarget from a state sitting on a limit has no solution.
-    """
-    i, limits = node - 1, envelope.limits
-    ceiling = (limits.velocity_dps[i] * envelope.margin, limits.acceleration_dps2[i] * envelope.margin, limits.jerk_dps3[i] * envelope.margin)
+    """Bound the runtime planner to the envelope (``Envelope.planner_limits``), or tighter (``caps``: velocity, acceleration, jerk)."""
+    ceiling = envelope.planner_limits(node)
     port.set_limits(node, *(ceiling if caps is None else tuple(min(c, k) for c, k in zip(ceiling, caps))))
 
 
@@ -128,3 +128,27 @@ def settle(port: GimbalPort, recorder: Recorder, guard: Guard) -> None:
     reason_after = recorder.wait(SETTLE_DWELL_SECONDS, guard=guard)
     if reason_after:
         raise Aborted(reason_after)
+
+
+def plan_hop(port: GimbalPort, envelope: Envelope, target: tuple[float, float], rate_hz: int) -> float:
+    """T_ref (seconds) for a hop from the current pose to ``target`` (Pan, Tilt) at the envelope margin, verified on the preview."""
+    unit = port.preview(target[0], target[1], UNIT_T_REF_S, rate_hz)
+    t_ref = t_ref_for_envelope(unit, envelope, UNIT_T_REF_S)
+    envelope.check_peaks(port.preview(target[0], target[1], t_ref, rate_hz))
+    return t_ref
+
+
+def hop(
+    port: GimbalPort, recorder: Recorder, guard: Guard, envelope: Envelope, here: tuple[float, float], target: tuple[float, float], rate_hz: int, label: str,
+) -> None:
+    """One rest-to-rest move at the envelope margin (``<label>_start`` / ``<label>_end`` marks); a hop too small to resolve is skipped."""
+    if math.hypot(target[0] - here[0], target[1] - here[1]) < MIN_HOP_DEG:
+        return
+    t_ref = plan_hop(port, envelope, target, rate_hz)
+    recorder.mark(f"{label}_start", start=here, target=target, t_ref_s=t_ref)
+    plan = port.start_path([target], t_ref, rate_hz)
+    reason = recorder.wait(plan.duration_s, guard=guard)
+    if reason:
+        raise Aborted(reason)
+    settle(port, recorder, guard)
+    recorder.mark(f"{label}_end")

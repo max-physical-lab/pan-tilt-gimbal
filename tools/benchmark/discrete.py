@@ -16,12 +16,10 @@ from pathlib import Path
 from typing import Any
 
 from benchmark.port import BenchmarkError, GimbalPort
-from benchmark.runner import DEFAULT_ENCODER_PERIOD_MS, Aborted, session, settle
-from benchmark.safety import Envelope, t_ref_for_envelope
+from benchmark.runner import DEFAULT_ENCODER_PERIOD_MS, MIN_HOP_DEG, Aborted, plan_hop, session, settle
+from benchmark.safety import Envelope
 from benchmark.sphere import Origin, to_actuator
 
-UNIT_T_REF_S = 5.0  # preview duration used only to measure the peaks of a geometry
-MIN_HOP_DEG = 0.5
 
 # (theta, phi) in degrees, from the nominal start pose (90, 0). Small corrections, mid-range hops, then the extremes of
 # both ranges: zenith (0) and nadir (180) for theta, and phi across the whole circle including its Pan-window seam.
@@ -73,14 +71,6 @@ def actuator_poses(suite: Suite, origin: Origin = Origin()) -> list[tuple[float,
 def check_suite(suite: Suite, envelope: Envelope, origin: Origin = Origin()) -> None:
     for pose in actuator_poses(suite, origin):
         envelope.check_pose(*pose)
-
-
-def plan_hop(port: GimbalPort, envelope: Envelope, target: tuple[float, float], rate_hz: int) -> float:
-    """T_ref (seconds) for a hop from the current pose to ``target`` (Pan, Tilt) at the envelope margin, verified on the preview."""
-    unit = port.preview(target[0], target[1], UNIT_T_REF_S, rate_hz)
-    t_ref = t_ref_for_envelope(unit, envelope, UNIT_T_REF_S)
-    envelope.check_peaks(port.preview(target[0], target[1], t_ref, rate_hz))
-    return t_ref
 
 
 def run_discrete(

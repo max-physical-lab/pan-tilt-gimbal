@@ -32,6 +32,14 @@ class Envelope:
     max_total_power_w: float = 60.0
     margin: float = 0.9  # a request may use at most this fraction of the limits
 
+    def planner_limits(self, node: int) -> tuple[float, float, float]:
+        """Velocity, acceleration and jerk limits a run configures on the runtime planner: the envelope's, times its margin.
+
+        Margin-scaled so the planner never plans at a limit (a retarget from a state sitting on one has no solution).
+        """
+        i, limits = node - 1, self.limits
+        return limits.velocity_dps[i] * self.margin, limits.acceleration_dps2[i] * self.margin, limits.jerk_dps3[i] * self.margin
+
     def contains(self, pan: float, tilt: float) -> bool:
         tol = RANGE_TOLERANCE_DEG
         return self.pan_range_deg[0] - tol <= pan <= self.pan_range_deg[1] + tol and self.tilt_range_deg[0] - tol <= tilt <= self.tilt_range_deg[1] + tol
@@ -70,11 +78,6 @@ PROFILES: dict[str, Envelope] = {
     "normal": Envelope("normal", Limits((180.0, 180.0), (1500.0, 1500.0), (15000.0, 15000.0)), FULL_PAN_DEG, FULL_TILT_DEG),
     "hard": Envelope("hard", Limits((360.0, 360.0), (5000.0, 5000.0), (60000.0, 60000.0)), FULL_PAN_DEG, FULL_TILT_DEG),
 }
-
-
-def full_rotation(envelope: Envelope) -> Envelope:
-    """Same limits, but Pan may travel a full turn either way (needs a free-spinning Pan cable path)."""
-    return Envelope(envelope.name + "+rotation", envelope.limits, (-360.0, 360.0), envelope.tilt_range_deg, envelope.max_total_power_w, envelope.margin)
 
 
 def preflight(port: GimbalPort) -> list[str]:
