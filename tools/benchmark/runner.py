@@ -6,7 +6,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator
 
-from benchmark.port import AXES, BenchmarkError, GimbalPort
+from benchmark.port import AXES, BenchmarkError, GimbalPort, SetupLost
 from benchmark.recorder import Recorder
 from benchmark.safety import Envelope, Guard, require_preflight, teardown, wait_for_settle
 
@@ -35,10 +35,14 @@ def configure(port: GimbalPort, envelope: Envelope, encoder_period_ms: int) -> N
     limits = envelope.limits
     for node in AXES:
         port.set_limits(node, limits.velocity_dps[node - 1], limits.acceleration_dps2[node - 1], limits.jerk_dps3[node - 1])
+    port.confirm_enabled()  # the runtime refuses every path start without the enable ack, and refuses to enable while a reference is held
 
 
 class Aborted(BenchmarkError):
     pass
+
+
+SETUP_ATTEMPTS = 3
 
 
 @contextmanager
@@ -51,7 +55,15 @@ def session(
     guard = Guard(port, envelope)
     outcome: dict[str, Any] = {"outcome": "completed"}
     try:
-        configure(port, envelope, encoder_period_ms)
+        for attempt in range(1, SETUP_ATTEMPTS + 1):
+            try:
+                configure(port, envelope, encoder_period_ms)
+                break
+            except SetupLost as exc:  # released axes can be enabled again; nothing has moved yet
+                if attempt == SETUP_ATTEMPTS:
+                    raise
+                recorder.mark("setup_retry", attempt=attempt, reason=str(exc))
+                teardown(port)
         recorder.start(guard)  # after the reference capture: it empties the API's trace rings and restarts their sequences
         recorder.mark("reference_captured")
         reason = recorder.wait(BASELINE_SECONDS, guard=guard)

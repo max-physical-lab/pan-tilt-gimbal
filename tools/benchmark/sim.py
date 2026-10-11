@@ -13,7 +13,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-from benchmark.port import AXES, COUNTS_PER_MOTOR_REV, GEAR_RATIO, BenchmarkError, PathPlan, PowerReading
+from benchmark.port import AXES, COUNTS_PER_MOTOR_REV, GEAR_RATIO, BenchmarkError, PathPlan, PowerReading, SetupLost
 
 ENCODER_PERIOD_S = 0.005
 COMMAND_PERIOD_S = 0.01
@@ -233,6 +233,10 @@ class SimGimbal:
         self._path_started = False
         self._enc_rows[node].clear()  # like the real runtime, a new reference empties the trace rings and restarts their sequences
         self._cmd_rows[node].clear()
+
+    def confirm_enabled(self) -> None:
+        if not all(self._enabled.values()):
+            raise SetupLost("sim: an axis lost its enable ack")
 
     def set_limits(self, node: int, velocity_dps: float, acceleration_dps2: float, jerk_dps3: float) -> None:
         if not self._ref[node]:

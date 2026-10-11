@@ -14,7 +14,7 @@ from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
-from benchmark.port import BenchmarkError, PathPlan, PowerReading
+from benchmark.port import BenchmarkError, PathPlan, PowerReading, SetupLost
 
 DEFAULT_CONTROL_URL = "http://100.99.30.38:8765"
 DEFAULT_POWER_URL = "http://100.99.30.38:8766"
@@ -195,6 +195,18 @@ class HttpGimbal:
             "node_id": node, "max_velocity_dps": velocity_dps,
             "max_acceleration_dps2": acceleration_dps2, "max_jerk_dps3": jerk_dps3,
         })
+
+    def confirm_enabled(self) -> None:
+        """Probe the CAN enable ack without moving: a path to the pose the axes already hold plans nothing
+        ("already_at_target") but is refused, like any start, unless every axis's enable is confirmed.
+        """
+        body = {"action": "start", "t_ref_seconds": 10.0, "update_rate_hz": 200, "waypoints": [{"pan_degrees": 0.0, "tilt_degrees": 0.0}]}
+        try:
+            self._post("/api/motion/position/path", body)
+        except ApiError as exc:
+            if exc.status == 409 and "CAN enable must be confirmed" in str(exc.body):
+                raise SetupLost("an unanswered CAN request dropped an axis's enable ack during setup") from exc
+            raise
 
     def start_path(self, waypoints: list[tuple[float, float]], t_ref_s: float, rate_hz: int) -> PathPlan:
         body = {

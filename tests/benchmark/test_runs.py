@@ -127,3 +127,22 @@ def test_a_stuck_settle_names_the_drive_frame_offset(tmp_path) -> None:
     suite = Suite("one", [(90.0, 10.0)], {"kind": "standard", "envelope": "gentle"})
     with pytest.raises(Aborted, match=r"axis 1 -4.90 deg.*cycle the motor supply"):
         run_discrete(Stuck(), tmp_path, suite=suite, envelope=GENTLE)
+
+
+def test_setup_is_repeated_when_a_can_request_drops_an_enable_ack(tmp_path) -> None:
+    class Flaky(SimGimbal):  # the first setup loses axis 2's ack, as an unanswered CAN request does on the real drive
+        lost = 1
+
+        def set_limits(self, node, *args):
+            super().set_limits(node, *args)
+            if node == 2 and self.lost:
+                self.lost -= 1
+                self._enabled[2] = False
+
+    suite = Suite("one", [(88.0, 10.0)], {"kind": "standard", "envelope": "gentle"})
+    run = load(run_discrete(Flaky(), tmp_path, suite=suite, envelope=GENTLE))
+    assert run.meta["outcome"] == "completed" and [e["attempt"] for e in run.marks("setup_retry")] == [1]
+    stubborn = Flaky()
+    stubborn.lost = 5
+    with pytest.raises(BenchmarkError, match="dropped an axis's enable ack|lost its enable ack"):
+        run_discrete(stubborn, tmp_path / "again", suite=suite, envelope=GENTLE)

@@ -9,7 +9,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import pytest
 
 from benchmark.api import ApiError, HttpGimbal, parse_plan
-from benchmark.port import BenchmarkError
+from benchmark.port import BenchmarkError, SetupLost
 
 OWNER = "ab" * 16
 PLAN = {
@@ -37,6 +37,7 @@ class Fake:
         self.preview_blocked = 0  # answer this many previews with "blocked: not idle and settled"
         self.preview_missing_reference = False
         self.refuse_limits = 0  # answer this many limit changes with the "idle and settled" 409
+        self.unconfirmed_starts = 0  # answer this many path starts with "CAN enable must be confirmed"
         self.bad_reference = False
         self.can_timeouts = 0  # answer this many reference captures with the 400 "no CAN response" the API gives a silent servo
         self.stall_reads = 0  # hold this many GETs past the client's timeout (a runtime stuck behind a CAN timeout)
@@ -102,6 +103,9 @@ def server():
             elif self.path == "/api/motion/limits" and fake.refuse_limits > 0:
                 fake.refuse_limits -= 1
                 self._send(409, {"reason": "limits can only change while the axis is idle and settled"})
+            elif self.path == "/api/motion/position/path" and body["action"] == "start" and fake.unconfirmed_starts > 0:
+                fake.unconfirmed_starts -= 1
+                self._send(409, {"status": "blocked", "reason": "CAN enable must be confirmed for both axes"})
             elif self.path == "/api/motion/position/path" and body["action"] == "start" and fake.refuse_start > 0:
                 fake.refuse_start -= 1
                 self._send(409, {"error": "active_t_ref_target_not_supported"})
@@ -213,3 +217,14 @@ def test_setup_commands_wait_out_a_silent_servo_but_other_errors_surface(server)
     with pytest.raises(ApiError) as caught:  # anything other than a transient refusal is the caller's problem, at once
         gimbal.capture_reference(2)
     assert caught.value.status == 400 and [r[1] for r in fake.requests if r[0] == "POST"] == ["/api/motion/position/reference"]
+
+
+def test_confirm_enabled_probes_with_a_path_that_plans_nothing_and_names_a_lost_ack(server) -> None:
+    fake, url = server
+    gimbal = HttpGimbal(url, None)
+    gimbal.confirm_enabled()
+    probe = [r for r in fake.requests if r[0] == "POST"][-1][2]
+    assert probe["action"] == "start" and probe["waypoints"] == [{"pan_degrees": 0.0, "tilt_degrees": 0.0}]
+    fake.unconfirmed_starts = 1
+    with pytest.raises(SetupLost, match="enable ack"):
+        gimbal.confirm_enabled()
