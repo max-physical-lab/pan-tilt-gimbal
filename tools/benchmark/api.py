@@ -16,7 +16,7 @@ from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
 from benchmark.imu import SshImuStream
-from benchmark.port import BenchmarkError, PowerReading, SetupLost
+from benchmark.port import BenchmarkError, CanCounters, PowerReading, SetupLost
 
 DEFAULT_CONTROL_URL = "http://100.99.30.38:8765"
 DEFAULT_POWER_URL = "http://100.99.30.38:8766"
@@ -24,6 +24,7 @@ DEFAULT_SSH_USER = "chenliangyu"  # the IMU stream is loopback-only on the Pi, s
 MUTATING_PREFIXES = ("/api/motor/", "/api/motion/", "/api/experiment/", "/api/power/")
 SETTLE_RETRY_SECONDS = 30.0
 ACK_RETRY_SECONDS = 8.0
+START_TIMEOUT_SECONDS = 60.0  # the runtime plans the whole path before it answers a start: seconds for a dozen waypoints on the Pi
 READ_ATTEMPTS = 3  # a stalled read is retried twice: the API rings hold ~30 s of rows, so a late read loses nothing
 ROW_PAGE = 512  # a page is ~300 bytes a row and the Pi serialises it on the control thread's CPU: keep pages small
 
@@ -63,7 +64,7 @@ class HttpGimbal:
     def sleep(self, seconds: float) -> None:
         time.sleep(seconds)
 
-    def _request(self, base: str, path: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+    def _request(self, base: str, path: str, payload: dict[str, Any] | None = None, *, timeout: float | None = None) -> dict[str, Any]:
         body = None if payload is None else json.dumps(payload).encode()
         headers = {"Content-Type": "application/json"} if body is not None else {}
         if body is not None and base == self._control and path.startswith(MUTATING_PREFIXES):
@@ -72,7 +73,7 @@ class HttpGimbal:
         started = time.monotonic()
         for attempt in range(READ_ATTEMPTS if body is None else 1):  # only reads are repeated; a command is never sent twice
             try:
-                with urlopen(request, timeout=self._timeout) as response:
+                with urlopen(request, timeout=timeout or self._timeout) as response:
                     result = json.loads(response.read())
                 break
             except HTTPError as exc:
@@ -105,8 +106,8 @@ class HttpGimbal:
         stamp = round(time.time() * 1000.0 + self._offset_ms)
         return f"{self._owner}.{_base36(stamp)}.{uuid.uuid4().hex}"
 
-    def _post(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
-        return self._request(self._control, path, payload)
+    def _post(self, path: str, payload: dict[str, Any], *, timeout: float | None = None) -> dict[str, Any]:
+        return self._request(self._control, path, payload, timeout=timeout)
 
     # -- reads -------------------------------------------------------------------------------------------------
     def status(self) -> dict[str, Any]:
@@ -130,6 +131,19 @@ class HttpGimbal:
             return None
         watts = {int(c["id"].split("_")[1]): float(c["watts"]) for c in power["channels"] if c["id"].startswith("motor_")}
         return PowerReading(self.clock(), watts, any(c.get("shunt_saturated") for c in power["channels"]))
+
+    def can_counters(self) -> CanCounters | None:
+        """Frame counters of the CAN owner; None when a (secondary) read fails or the runtime does not publish them."""
+        started = self.clock()
+        try:
+            status = self.status()
+            pacer, receive = status["can_transport"]["f5_pacer"], status["encoder_feedback"]["receive"]
+            return CanCounters(
+                (started + self.clock()) / 2.0, int(pacer["frames_sent"]), int(pacer["relayed_writes"]),
+                int(receive["received_frames"]), int(receive["unrelated_frames"]),
+            )
+        except (ApiError, KeyError, TypeError, ValueError):
+            return None
 
     def path_state(self) -> str | None:
         path = self._request(self._control, "/api/motion/position/path/status").get("path")
@@ -194,7 +208,7 @@ class HttpGimbal:
         ack_deadline = time.monotonic() + ACK_RETRY_SECONDS
         while True:  # a new path needs both axes idle *and settled*; wait for the previous one to finish settling
             try:
-                return self._post("/api/motion/position/path", body)
+                return self._post("/api/motion/position/path", body, timeout=START_TIMEOUT_SECONDS)
             except ApiError as exc:
                 settling = exc.status == 409 and "active_t_ref_target_not_supported" in str(exc.body)
                 # the runtime refuses a start while its enable cache has a hole (one unanswered CAN read); its telemetry sweep refills it

@@ -13,6 +13,10 @@ from benchmark.port import BenchmarkError, SetupLost
 
 OWNER = "ab" * 16
 PLAN = {"duration_seconds": 2.5}
+COUNTERS = {
+    "can_transport": {"f5_pacer": {"frames_sent": 1000, "relayed_writes": 40}},
+    "encoder_feedback": {"receive": {"received_frames": 5000, "unrelated_frames": 7}},
+}
 MOTION = {"axes": {"1": {"state": "ready", "reference_captured": True}, "2": {"state": "ready", "reference_captured": True}}}
 
 
@@ -21,6 +25,7 @@ class Fake:
         self.requests: list[tuple[str, str, dict | None, str | None]] = []
         self.refuse_start = 0  # answer this many path starts with the "axes not settled" 409
         self.no_motion_snapshot = False
+        self.counters: dict = COUNTERS
         self.unconfirmed_starts = 0  # answer this many path starts with "CAN enable must be confirmed"
         self.bad_reference = False
         self.can_timeouts = 0  # answer this many reference captures with the 400 "no CAN response" the API gives a silent servo
@@ -56,7 +61,7 @@ def server():
                 time.sleep(0.6)
             if self.path == "/api/status":
                 gimbal = {"control_owner_instance_id": OWNER, "control_owner_time_unix_ms": int(time.time() * 1000)}
-                self._send(200, {"gimbal": gimbal if fake.no_motion_snapshot else gimbal | {"motion_control": MOTION}})
+                self._send(200, {"gimbal": gimbal if fake.no_motion_snapshot else gimbal | {"motion_control": MOTION} | fake.counters})
             elif self.path.startswith("/api/motion/position/path/status"):
                 self._send(200, {"path": {"state": "running"}})
             elif "/trace" in self.path or "/encoder-trace" in self.path:
@@ -202,3 +207,23 @@ def test_confirm_enabled_probes_with_a_path_that_plans_nothing_and_names_a_lost_
     fake.unconfirmed_starts = 1
     with pytest.raises(SetupLost, match="enable ack"):
         gimbal.confirm_enabled()
+
+
+def test_can_counters_come_from_the_status_page_and_a_missing_one_is_not_fatal(server) -> None:
+    fake, url = server
+    gimbal = HttpGimbal(url, None)
+    reading = gimbal.can_counters()
+    assert (reading.f5_stream_frames, reading.relayed_frames, reading.rx_frames, reading.rx_unrelated) == (1000, 40, 5000, 7)
+    fake.counters = {"can_transport": {}}  # an older runtime without the counters: the observation is secondary
+    assert gimbal.can_counters() is None
+    assert HttpGimbal("http://127.0.0.1:1", None, timeout=0.3).can_counters() is None
+
+
+def test_a_path_start_may_take_far_longer_than_an_ordinary_request(server, monkeypatch) -> None:
+    fake, url = server
+    fake.stall_posts = 1  # the runtime plans the whole path before it answers: 0.6 s here is "long" against a 0.3 s read timeout
+    gimbal = HttpGimbal(url, None, timeout=0.3)
+    with pytest.raises(ApiError):
+        gimbal.enable_axis(1)  # an ordinary command gives up on the stall ...
+    fake.stall_posts = 1
+    assert gimbal.start_path([(10.0, -5.0)], 4.0, 200)["path"]["duration_seconds"] == 2.5  # ... a path start waits for it

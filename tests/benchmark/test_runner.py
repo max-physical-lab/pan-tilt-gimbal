@@ -5,7 +5,7 @@ import json
 import pytest
 
 from benchmark.port import AXES, BenchmarkError
-from benchmark.runner import BASELINE_SECONDS, DWELL_SECONDS, SCHEMA, UPDATE_RATE_HZ, run_benchmark
+from benchmark.runner import BASELINE_SECONDS, DEFAULT_AUTO_RETURN_HZ, DEFAULT_F5_HZ, DWELL_SECONDS, SCHEMA, auto_return_period_ms, run_benchmark
 from benchmark.sim import SimGimbal
 
 
@@ -32,7 +32,7 @@ def test_a_run_records_the_plan_and_every_time_series(tmp_path) -> None:
     assert record["clock"]["client_minus_device_s"] == pytest.approx(0.0, abs=0.05)
     first, last = (e["t"] for e in record["events"] if e["label"] in ("reference_captured", "dwell_end"))
     assert last - first >= BASELINE_SECONDS + duration + DWELL_SECONDS
-    assert record["settings"]["update_rate_hz"] == UPDATE_RATE_HZ and all(line.endswith("ok") for line in record["teardown"])
+    assert record["settings"]["update_rate_hz"] == DEFAULT_F5_HZ and record["settings"]["auto_return_hz"] == DEFAULT_AUTO_RETURN_HZ and all(line.endswith("ok") for line in record["teardown"])
 
 
 def test_t_ref_alone_scales_the_motion_in_time(tmp_path) -> None:
@@ -111,3 +111,36 @@ def test_preflight_blocks_an_unpowered_gimbal(tmp_path) -> None:
     with pytest.raises(BenchmarkError, match="preflight failed.*motor power"):
         run_benchmark(SimGimbal(powered=False), tmp_path / "x.json", t_ref_s=5.0, points=3)
     assert AXES and not list(tmp_path.iterdir())
+
+
+def test_the_two_traffic_settings_reach_the_gimbal_and_the_record(tmp_path) -> None:
+    sim = SimGimbal()
+    out = tmp_path / "run.json"
+    run_benchmark(sim, out, t_ref_s=6.0, points=3, f5_hz=100, auto_return_hz=125)
+    record = json.loads(out.read_text())
+    assert record["settings"]["update_rate_hz"] == 100 and record["settings"]["encoder_period_ms"] == 8 and record["settings"]["auto_return_hz"] == 125.0
+    rows = record["commands"]["1"]
+    path_rows = [r for r in rows if r.get("path_id")]
+    assert len(path_rows) / (path_rows[-1]["monotonic"] - path_rows[0]["monotonic"]) == pytest.approx(100.0, rel=0.02)
+    encoder = record["encoder"]["1"]
+    assert len(encoder) / (encoder[-1]["monotonic"] - encoder[0]["monotonic"]) == pytest.approx(125.0, rel=0.02)
+    assert record["path_response"]["path"]["duration_seconds"] == pytest.approx(record["plan"]["duration_seconds"])
+
+
+@pytest.mark.parametrize("hz, period", [(250, 4), (1000, 1), (500, 2), (200, 5), (125, 8), (333.3, 3), (50, 20)])
+def test_auto_return_frequencies_the_servo_can_produce(hz, period) -> None:
+    assert auto_return_period_ms(hz) == period
+
+
+@pytest.mark.parametrize("hz", [0, -5, 300, 1500, 270, float("nan"), float("inf")])
+def test_auto_return_frequencies_it_cannot_are_refused_not_rounded(hz) -> None:
+    with pytest.raises(BenchmarkError, match="auto-return frequency"):
+        auto_return_period_ms(hz)
+
+
+def test_unsupported_f5_rates_and_bad_settings_are_refused_before_anything_moves(tmp_path) -> None:
+    sim = SimGimbal()
+    for kwargs in ({"f5_hz": 250}, {"f5_hz": 1000}, {"f5_hz": 0}, {"auto_return_hz": 300.0}):
+        with pytest.raises(BenchmarkError):
+            run_benchmark(sim, tmp_path / "x.json", t_ref_s=5.0, points=3, **kwargs)
+    assert not any(sim._ref.values()) and not list(tmp_path.iterdir())

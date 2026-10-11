@@ -11,6 +11,7 @@ through CAN timeouts) never delays the runner. On a virtual-time port (the simul
 from __future__ import annotations
 
 import threading
+from dataclasses import asdict
 from typing import Any
 
 from benchmark.port import AXES, GimbalPort
@@ -42,6 +43,7 @@ class Capture:
         self.commands: dict[int, list[dict[str, Any]]] = {n: [] for n in AXES}
         self.imu: list[dict[str, Any]] = []
         self.power: list[dict[str, Any]] = []
+        self.can_counters: list[dict[str, Any]] = []
         self.gap_rows = {"encoder": 0, "commands": 0}
         self.skipped_rows = {"encoder_other_kind": 0}
 
@@ -78,6 +80,16 @@ class Capture:
             if reading is not None:
                 self._reading = reading
                 self.power.append({"t": reading.t, "watts": {str(n): w for n, w in reading.motor_watts.items()}, "saturated": reading.saturated})
+
+    def sample_counters(self) -> None:
+        """Read the CAN owner's frame counters now.
+
+        Only at calm moments, never on a schedule: they come from the ~85 kB status page, which the runtime serves from a
+        cache that lags by up to a second, so only totals over long windows mean anything, and polling it loads the Pi.
+        """
+        reading = self.port.can_counters()
+        if reading is not None:
+            self.can_counters.append(asdict(reading))
 
     def start(self) -> None:
         """Begin background polling (real-time ports only); the guard is then checked from the polling thread."""
@@ -145,10 +157,11 @@ class Capture:
             "commands": {str(n): rows for n, rows in self.commands.items()},
             "imu": self.imu,
             "power": self.power,
+            "can_counters": sorted(self.can_counters, key=lambda c: c["t"]),
             "counts": {
                 "encoder": {str(n): len(rows) for n, rows in self.encoder.items()},
                 "commands": {str(n): len(rows) for n, rows in self.commands.items()},
-                "imu": len(self.imu), "power": len(self.power),
+                "imu": len(self.imu), "power": len(self.power), "can_counters": len(self.can_counters),
                 "gap_rows": dict(self.gap_rows), "skipped_rows": dict(self.skipped_rows),
             },
         }

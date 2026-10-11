@@ -18,11 +18,11 @@ from gimbalctl.motion.coordinated_planner import CoordinatedWaypointPlanner
 from gimbalctl.motion.operator_path import plan_operator_t_ref_path
 from gimbalctl.motion.value_types import AxisLimits
 
-from benchmark.port import AXES, COUNTS_PER_MOTOR_REV, GEAR_RATIO, BenchmarkError, PowerReading, SetupLost
+from benchmark.port import AXES, COUNTS_PER_MOTOR_REV, GEAR_RATIO, BenchmarkError, CanCounters, PowerReading, SetupLost
 
-ENCODER_PERIOD_S = 0.004
-COMMAND_PERIOD_S = 0.005
 IMU_PERIOD_S = 1.0 / 52.8
+HOLD_PERIOD_S = 0.5  # the runtime re-sends the last target this often once the path has ended
+HOLD_FOR_S = 2.0
 STEP_S = 0.001
 SETTLE_S = 0.3
 RAW_OFFSET_COUNTS = {1: 123456, 2: -98765}
@@ -42,7 +42,8 @@ class SimGimbal:
     def __post_init__(self) -> None:
         self._ref = {1: False, 2: False}
         self._enabled = {1: self.powered, 2: self.powered}
-        self._auto_return = {1: 0, 2: 0}
+        self._auto_return = {1: 0, 2: 0}  # period in ms per axis, 0 = off
+        self._command_period_s = 0.005
         self._planner: CoordinatedWaypointPlanner | None = None
         self._t0 = 0.0
         self._settle_until = 0.0
@@ -54,6 +55,8 @@ class SimGimbal:
         self._cmd_rows: dict[int, list] = {1: [], 2: []}
         self._imu_rows: list[dict[str, Any]] = []
         self._next_enc = self._next_cmd = self._next_imu = self.now
+        self._hold_until = self._next_hold = 0.0
+        self._f5_frames = self._relayed_frames = self._rx_frames = 0  # modelled bus traffic: every F5 is acknowledged by a reply frame
         self._power = PowerReading(self.now, {1: 2.0, 2: 4.0})
 
     # -- time --------------------------------------------------------------------------------------------------
@@ -75,19 +78,24 @@ class SimGimbal:
             if elapsed >= self._planner.duration_seconds:
                 self._planner = None
                 self._settle_until = self.now + SETTLE_S
+                self._hold_until, self._next_hold = self.now + HOLD_FOR_S, self.now + HOLD_PERIOD_S
         self._plant += (self._pose - self._plant) * (1.0 - math.exp(-dt / self.drive_lag_s))
         if self.now >= self._next_cmd:
-            self._next_cmd += COMMAND_PERIOD_S
+            self._next_cmd += self._command_period_s
             if self._planner is not None:
-                for axis, node in enumerate(AXES):
-                    self._cmd_rows[node].append({"sequence": len(self._cmd_rows[node]) + 1, "monotonic": self.now, "position_degrees": float(self._pose[axis])})
+                progress = (self.now - self._t0) / self._planner.duration_seconds
+                self._command("sim-path", progress)
+        if self.now >= self._next_hold and self.now <= self._hold_until and self._planner is None:
+            self._next_hold += HOLD_PERIOD_S
+            self._command(None, None, hold=True)
         if self.now >= self._next_enc:
-            self._next_enc += ENCODER_PERIOD_S
+            self._next_enc += min((ms for ms in self._auto_return.values() if ms), default=4) / 1000.0
             for axis, node in enumerate(AXES):
                 if not self._auto_return[node] or not self._path_started:  # the runtime traces 0x35 rows only from the first path on
                     continue
                 degrees = float(self._plant[axis]) + self.ripple_deg * math.sin(2 * math.pi * self.ripple_hz * self.now)
                 counts = round(degrees * GEAR_RATIO[node] / 360.0 * COUNTS_PER_MOTOR_REV) + RAW_OFFSET_COUNTS[node]
+                self._rx_frames += 1
                 self._enc_rows[node].append({
                     "sequence": len(self._enc_rows[node]) + 1, "sample_kind": "raw_encoder_0x35_telemetry", "status": "ok",
                     "monotonic": self.now, "raw_encoder_counts_0x35": counts, "stream_generation": 1,
@@ -101,6 +109,19 @@ class SimGimbal:
             })
         speed = np.abs(self._vel)
         self._power = PowerReading(self.now, {n: 2.0 * n + 0.01 * speed[n - 1] for n in AXES})
+
+    def _command(self, path_id: str | None, progress: float | None, *, hold: bool = False) -> None:
+        if hold:
+            self._relayed_frames += len(AXES)
+        else:
+            self._f5_frames += len(AXES)
+        self._rx_frames += len(AXES)
+        for axis, node in enumerate(AXES):
+            row = {
+                "sequence": len(self._cmd_rows[node]) + 1, "monotonic": self.now, "position_degrees": float(self._pose[axis]),
+                "path_id": path_id, "path_progress_normalized": progress,
+            }
+            self._cmd_rows[node].append(row | {"hold": True} if hold else row)
 
     # -- reads -------------------------------------------------------------------------------------------------
     def status(self) -> dict:
@@ -121,6 +142,9 @@ class SimGimbal:
 
     def power(self) -> PowerReading | None:
         return self._power
+
+    def can_counters(self) -> CanCounters | None:
+        return CanCounters(self.now, self._f5_frames, self._relayed_frames, self._rx_frames, 0)
 
     def path_state(self) -> str | None:
         if self._planner is not None:
@@ -162,6 +186,7 @@ class SimGimbal:
             return {"status": scale.status, "reason": scale.reason}
         limits = {n: _limits(snapshot["axes"][str(n)]) for n in AXES}
         start = {n: float(self._pose[n - 1]) for n in AXES}
+        self._command_period_s = 1.0 / rate_hz
         self._planner = CoordinatedWaypointPlanner(limits, start, maps, requested_duration_seconds=scale.requested_duration_seconds)
         self._t0 = self.now
         self._path_started = True
