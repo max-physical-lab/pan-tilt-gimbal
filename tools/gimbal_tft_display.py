@@ -248,6 +248,10 @@ class FramebufferWriteResult:
     flush_bands: int = 0
 
 
+_NONZERO_TO_ONE = bytes(0 if value == 0 else 1 for value in range(256))
+_CHANGED_RUN = re.compile(b"\\x01+")
+
+
 def changed_rectangles(
     previous: bytes | bytearray,
     current: bytes | bytearray,
@@ -295,29 +299,17 @@ def changed_rectangles(
         runs: list[tuple[int, int]] = []
         for span_start, span_end in merged_spans:
             compared_pixels += span_end - span_start
-            x = span_start
-            while x < span_end:
-                offset = row_start + x * 3
-                if (
-                    prior[offset] == latest[offset]
-                    and prior[offset + 1] == latest[offset + 1]
-                    and prior[offset + 2] == latest[offset + 2]
-                ):
-                    x += 1
-                    continue
-                start = x
-                x += 1
-                while x < span_end:
-                    offset = row_start + x * 3
-                    if (
-                        prior[offset] == latest[offset]
-                        and prior[offset + 1] == latest[offset + 1]
-                        and prior[offset + 2] == latest[offset + 2]
-                    ):
-                        break
-                    x += 1
-                runs.append((start, x))
-                changed_pixels += x - start
+            first, last = row_start + span_start * 3, row_start + span_end * 3
+            before, after = bytes(prior[first:last]), bytes(latest[first:last])
+            if before == after:
+                continue
+            # A pixel changed when any of its three bytes differ: fold each pixel's XOR into
+            # its last byte, then read the changed pixels back as runs.
+            difference = int.from_bytes(before, "big") ^ int.from_bytes(after, "big")
+            folded = (difference | difference >> 8 | difference >> 16).to_bytes(len(before), "big")
+            for match in _CHANGED_RUN.finditer(folded[2::3].translate(_NONZERO_TO_ONE)):
+                runs.append((span_start + match.start(), span_start + match.end()))
+                changed_pixels += match.end() - match.start()
         current_runs = set(runs)
         for bounds in tuple(active):
             if bounds not in current_runs:

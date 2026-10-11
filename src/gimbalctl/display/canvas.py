@@ -87,6 +87,25 @@ FONT_5X7: dict[str, tuple[str, ...]] = {
 }
 
 
+def _glyph_runs(glyph: tuple[str, ...]) -> tuple[tuple[int, int, int], ...]:
+    """Horizontal runs of lit pixels as (row, first column, length)."""
+    runs = []
+    for row_index, row in enumerate(glyph):
+        column = 0
+        while column < len(row):
+            if row[column] != "1":
+                column += 1
+                continue
+            start = column
+            while column < len(row) and row[column] == "1":
+                column += 1
+            runs.append((row_index, start, column - start))
+    return tuple(runs)
+
+
+_GLYPH_RUNS = {char: _glyph_runs(glyph) for char, glyph in FONT_5X7.items()}
+
+
 class Canvas:
     def __init__(self, width: int, height: int, background: Color = (7, 11, 20)) -> None:
         if width <= 0 or height <= 0:
@@ -101,6 +120,14 @@ class Canvas:
             return
         merged = rect
         retained = self.damage
+        for existing in retained:
+            if (
+                existing.x <= rect.x
+                and existing.y <= rect.y
+                and rect.right <= existing.right
+                and rect.bottom <= existing.bottom
+            ):
+                return
         while True:
             remaining: list[Rect] = []
             overlaps = False
@@ -120,33 +147,32 @@ class Canvas:
                 break
         self.damage = [*retained, merged]
 
+    def _fill(self, x: int, y: int, width: int, height: int, color: Color) -> Rect | None:
+        """Paint the clipped rectangle without recording damage; returns what was painted."""
+        x1, y1 = max(0, x), max(0, y)
+        x2, y2 = min(self.width, x + width), min(self.height, y + height)
+        if x1 >= x2 or y1 >= y2:
+            return None
+        row = bytes(color) * (x2 - x1)
+        rgb, stride = self.rgb, self.width * 3
+        start = y1 * stride + x1 * 3
+        for _ in range(y1, y2):
+            rgb[start : start + len(row)] = row
+            start += stride
+        return Rect(x1, y1, x2 - x1, y2 - y1)
+
     def rectangle(self, x: int, y: int, width: int, height: int, color: Color) -> None:
-        rect = Rect(x, y, width, height).clipped(self.width, self.height)
-        if rect is None:
-            return
-        row = bytes(color) * rect.width
-        for current_y in range(rect.y, rect.bottom):
-            start = (current_y * self.width + rect.x) * 3
-            self.rgb[start : start + len(row)] = row
-        self._record(rect)
+        self._record(self._fill(x, y, width, height, color))
 
     def text(self, x: int, y: int, value: str, color: Color, scale: int = 1) -> None:
         if scale < 1:
             raise ValueError("text scale must be positive")
         cursor = x
         for char in value.upper():
-            glyph = FONT_5X7.get(char)
-            if glyph is not None:
-                for row_index, row in enumerate(glyph):
-                    for column_index, on in enumerate(row):
-                        if on == "1":
-                            self.rectangle(
-                                cursor + column_index * scale,
-                                y + row_index * scale,
-                                scale,
-                                scale,
-                                color,
-                            )
+            for row_index, column, length in _GLYPH_RUNS.get(char, ()):
+                self.rectangle(
+                    cursor + column * scale, y + row_index * scale, length * scale, scale, color
+                )
             cursor += 6 * scale
 
     def line(self, x1: int, y1: int, x2: int, y2: int, color: Color) -> None:
@@ -154,11 +180,17 @@ class Canvas:
         if clipped is None:
             return
         x1, y1, x2, y2 = clipped
+        self._record(
+            Rect(min(x1, x2), min(y1, y2), abs(x2 - x1) + 1, abs(y2 - y1) + 1).clipped(self.width, self.height)
+        )
+        pixel = bytes(color)
+        rgb, width = self.rgb, self.width
         dx, sx = abs(x2 - x1), 1 if x1 < x2 else -1
         dy, sy = -abs(y2 - y1), 1 if y1 < y2 else -1
         error = dx + dy
         while True:
-            self.rectangle(x1, y1, 1, 1, color)
+            offset = (y1 * width + x1) * 3
+            rgb[offset : offset + 3] = pixel
             if x1 == x2 and y1 == y2:
                 break
             doubled = 2 * error
@@ -198,19 +230,25 @@ class Canvas:
     def circle(self, cx: int, cy: int, radius: int, color: Color) -> None:
         if radius < 0:
             raise ValueError("circle radius cannot be negative")
+        pixel = bytes(color)
+        rgb, width, height = self.rgb, self.width, self.height
         x, y, error = radius, 0, 1 - radius
         while x >= y:
             for px, py in (
                 (cx + x, cy + y), (cx + y, cy + x), (cx - y, cy + x), (cx - x, cy + y),
                 (cx - x, cy - y), (cx - y, cy - x), (cx + y, cy - x), (cx + x, cy - y),
             ):
-                self.rectangle(px, py, 1, 1, color)
+                if 0 <= px < width and 0 <= py < height:
+                    offset = (py * width + px) * 3
+                    rgb[offset : offset + 3] = pixel
             y += 1
             if error < 0:
                 error += 2 * y + 1
             else:
                 x -= 1
                 error += 2 * (y - x) + 1
+        # The outline is one connected ring, so its per-pixel damage always merged to this box.
+        self._record(Rect(cx - radius, cy - radius, 2 * radius + 1, 2 * radius + 1).clipped(width, height))
 
     def rule(self, y: int, color: Color = (41, 54, 76)) -> None:
         self.rectangle(8, y, self.width - 16, 1, color)
