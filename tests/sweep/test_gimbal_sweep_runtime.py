@@ -629,3 +629,11 @@ def test_f5_position_pilot_renews_short_lease_while_waiting_for_encoder(
     assert max(right - left for left, right in zip(active_renewals, active_renewals[1:])) < 0.1
     pilot = json.loads((session_dir / "pilot" / "f5-position-pilot.json").read_text())
     assert pilot["state"] == "passed"
+
+
+def test_the_recorded_observer_rate_comes_from_the_preflight_and_defaults_to_52() -> None:
+    from gimbalctl.sweep.runtime_cells import _observer_stream_hz
+
+    assert _observer_stream_hz({"imu_stream_hz": 208}) == 208
+    assert [_observer_stream_hz({"imu_stream_hz": value}) for value in (None, 0, True, "208")] == [52, 52, 52, 52]
+    assert _observer_stream_hz({}) == 52

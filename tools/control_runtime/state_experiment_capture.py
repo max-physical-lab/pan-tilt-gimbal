@@ -142,6 +142,7 @@ class ApiStateExperimentCaptureMixin:
             "motor_power_enabled": power.logical_on,
             "imu_state": imu.get("state"),
             "imu_sample_age_seconds": imu.get("sample_age_seconds"),
+            "imu_stream_hz": imu.get("stream_hz"),
             "health_age_seconds": health.get("age_seconds"),
             "undervoltage_now": health.get("undervoltage_now"),
             "throttled_now": health.get("throttled_now"),

@@ -108,6 +108,7 @@ POWER_TRANSITION_EVENTS = frozenset({
 })
 IMU_OBSERVER_STATUS_PATH = Path("/run/pan-tilt-gimbal-imu-observer/status.json")
 IMU_OBSERVER_STATUS_MAX_BYTES = 32 * 1024
+IMU_STREAM_HZ_CHOICES = (52, 104, 208, 416)  # mirrors gimbalctl.hardware.imu_fifo.STREAM_HZ_CHOICES; a test keeps them equal
 IMU_OBSERVER_STATUS_STALE_SECONDS = 3.0
 IMU_EXPERIMENT_CAPTURE_REQUEST_PATH = Path("/run/pan-tilt-gimbal-imu-observer/experiment-capture-request.json")
 IMU_EXPERIMENT_CAPTURE_STATUS_PATH = Path("/run/pan-tilt-gimbal-imu-observer/experiment-capture-status.json")

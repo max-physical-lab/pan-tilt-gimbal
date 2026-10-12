@@ -244,3 +244,12 @@ def test_csv_escapes_spreadsheet_formula_like_error_text(tmp_path: Path) -> None
     with (output / "gimbal-sine-matrix-runs.csv").open(encoding="utf-8", newline="") as stream:
         rows = list(csv.DictReader(stream))
     assert rows[0]["error"].startswith("' =HYPERLINK")
+
+
+def test_report_states_the_observer_rate_recorded_in_the_archived_runs() -> None:
+    from reports.sweep_report import imu_rate_hz
+
+    recorded = [{"hardware_configuration": {"imu_model_and_odr": "LSM6DS3; configured observer sampling about 208 Hz"}}]
+    assert imu_rate_hz(recorded) == 208
+    assert imu_rate_hz([{}, {"hardware_configuration": {"imu_model_and_odr": "unparseable"}}]) == 52
+    assert imu_rate_hz([]) == 52  # archives from before the setting existed were 52 Hz

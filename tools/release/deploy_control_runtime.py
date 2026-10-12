@@ -205,6 +205,10 @@ TARGET_HOST = "Lyra"
 TAILNET_IP = "100.99.30.38"
 ADAPTER_VERSION = "5"
 API_URL = "http://100.99.30.38:8765/api/status"
+# Acceptance band per IMU observer stream rate (the API reports it as `imu.stream_hz`): the historical
+# 45-60 Hz at 52 Hz, +-15% around nominal * 1.0133 for the faster rates; a test keeps it equal to
+# gimbalctl.hardware.imu_timing. A status that reports no valid rate is held to the 52 Hz band.
+IMU_STREAM_BANDS = {52: (45.0, 60.0), **{hz: (nominal * 1.0133 * 0.85, nominal * 1.0133 * 1.15) for hz, nominal in ((104, 104.1667), (208, 208.3333), (416, 416.6667))}}
 ROOT = Path("/home/chenliangyu/pan-tilt-gimbal")
 RELEASES = ROOT / "releases"
 CURRENT = ROOT / "current"
@@ -380,10 +384,12 @@ def imu_observer_ready(payload):
         return False
     latest = imu.get("latest") if isinstance(imu.get("latest"), dict) else {}
     metrics = latest.get("metrics") if isinstance(latest.get("metrics"), dict) else {}
+    stream_hz = imu.get("stream_hz")
+    low, high = IMU_STREAM_BANDS.get(stream_hz if type(stream_hz) is int else 52, IMU_STREAM_BANDS[52])
     return all(
         isinstance(metrics.get(key), (int, float))
         and not isinstance(metrics.get(key), bool)
-        and 45.0 <= metrics[key] <= 60.0
+        and low <= metrics[key] <= high
         for key in ("gyro_sample_rate_hz", "accel_sample_rate_hz")
     )
 

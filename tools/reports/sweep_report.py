@@ -331,12 +331,13 @@ def render_svg(final: dict[str, Any], runs: list[dict[str, Any]]) -> str:
     top = 98
     height = top + len(AMPLITUDES_DEG) * group_height + 46
     escaped_state = html.escape(str(final.get("state", "unknown")))
+    imu_hz = imu_rate_hz(runs)
     elements = [
         f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}">',
         '<rect width="100%" height="100%" fill="#f7f8fb"/>',
         '<style>text{font-family:Arial,"Noto Sans CJK TC",sans-serif;fill:#182238}.small{font-size:12px}.tiny{font-size:10px}.title{font-size:24px;font-weight:700}.section{font-size:18px;font-weight:700}.metric{font-size:14px;font-weight:700}</style>',
         '<text x="24" y="34" class="title">Pan 雲台正弦追蹤：更新率 × ω × 振幅</text>',
-        f'<text x="24" y="58" class="small">封存狀態：{escaped_state}　有效 run：{sum(run["outcome"] == "valid" for run in runs)}/96　IMU：LSM6DS3 約 52 Hz（不是高頻振動量測）</text>',
+        f'<text x="24" y="58" class="small">封存狀態：{escaped_state}　有效 run：{sum(run["outcome"] == "valid" for run in runs)}/96　IMU：LSM6DS3 約 {imu_hz} Hz（不是高頻振動量測）</text>',
         '<text x="24" y="79" class="small">色彩只比較本次有效結果；綠=較佳、紅=較差；相位藍=負、橘=正，顏色越深代表絕對值越大；灰=無有效值。括號為有效次數/2。</text>',
     ]
     metric_specs = [
@@ -429,6 +430,17 @@ CSV_FIELDS = (
 )
 
 
+def imu_rate_hz(runs: list[dict[str, Any]]) -> int:
+    """Observer stream rate recorded in the archived runs; archives that predate the setting were 52 Hz."""
+    for run in runs:
+        configuration = run.get("hardware_configuration")
+        text = configuration.get("imu_model_and_odr") if isinstance(configuration, dict) else None
+        match = re.search(r"about (\d+) Hz", text) if isinstance(text, str) else None
+        if match:
+            return int(match.group(1))
+    return 52
+
+
 def write_report(
     session_dir: Path,
     output_dir: Path,
@@ -495,7 +507,7 @@ def write_report(
         "notes": [
             "Only outcome=valid runs contribute to cell averages.",
             "Internal checksums establish archive self-consistency, not authenticity; an out-of-band manifest digest is required for external tamper evidence.",
-            "IMU sample frequency is about 52 Hz and cannot characterize high-frequency structural vibration.",
+            f"IMU sample frequency is about {imu_rate_hz(runs)} Hz and cannot characterize high-frequency structural vibration.",
         ],
     }
     (output / "report.json").write_text(

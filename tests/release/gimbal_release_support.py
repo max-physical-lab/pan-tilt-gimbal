@@ -29,9 +29,11 @@ def _load_control_runtime_remote_helpers(*names: str) -> dict:
     selected = [
         node
         for node in tree.body
-        if isinstance(node, ast.FunctionDef) and node.name in names
+        if (isinstance(node, ast.FunctionDef) and node.name in names)
+        # Module-level IMU_* tables the selected helpers read (e.g. the stream-rate acceptance bands).
+        or (isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id.startswith("IMU_") for t in node.targets))
     ]
-    assert {node.name for node in selected} == set(names)
+    assert {node.name for node in selected if isinstance(node, ast.FunctionDef)} == set(names)
     namespace = {"re": re}
     module = ast.Module(body=selected, type_ignores=[])
     exec(compile(module, "<control-runtime-remote-helpers>", "exec"), namespace)

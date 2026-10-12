@@ -59,3 +59,18 @@ def test_imu_status_reports_missing_and_malformed_files_as_unavailable(tmp_path:
     assert malformed["state"] == "unavailable"
     assert malformed["fresh"] is False
     assert malformed["error"] == "status_file_unreadable:JSONDecodeError"
+
+
+def test_imu_status_passes_through_only_a_whitelisted_stream_rate(tmp_path: Path) -> None:
+    from gimbalctl.hardware.imu_fifo import STREAM_HZ_CHOICES
+    from control_runtime.state_constants import IMU_STREAM_HZ_CHOICES
+
+    assert IMU_STREAM_HZ_CHOICES == STREAM_HZ_CHOICES
+    status_file = tmp_path / "status.json"
+    for reported, expected in ((208, 208), (100, None), (True, None), ("208", None), (None, None)):
+        payload = _status_payload(100.0)
+        payload["rate"] = {"stream_hz": reported}
+        status_file.write_text(json.dumps(payload), encoding="utf-8")
+        assert _read_imu_observer_status(status_file, now_monotonic=101.0)["stream_hz"] == expected
+    status_file.write_text(json.dumps(_status_payload(100.0)), encoding="utf-8")
+    assert _read_imu_observer_status(status_file, now_monotonic=101.0)["stream_hz"] is None

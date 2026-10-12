@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from control_runtime.state_constants import (
+    IMU_STREAM_HZ_CHOICES,
     IMU_OBSERVER_STATUS_MAX_BYTES,
     IMU_OBSERVER_STATUS_PATH,
     IMU_OBSERVER_STATUS_STALE_SECONDS,
@@ -154,6 +155,10 @@ def _read_imu_observer_status(
     status_age = max(0.0, now - status_monotonic)
     state = source.get("state") if isinstance(source.get("state"), str) else "unknown"
     fresh = state == "sampling_52hz" and status_age <= IMU_OBSERVER_STATUS_STALE_SECONDS
+    rate = source.get("rate")
+    stream_hz = rate.get("stream_hz") if isinstance(rate, dict) else None
+    # The observer's delivery rate; anything outside its whitelist is dropped so consumers fall back to 52 Hz.
+    stream_hz = stream_hz if type(stream_hz) is int and stream_hz in IMU_STREAM_HZ_CHOICES else None
     latest = source.get("latest")
     if not isinstance(latest, dict):
         latest = None
@@ -166,6 +171,7 @@ def _read_imu_observer_status(
     return {
         "state": state,
         "fresh": fresh,
+        "stream_hz": stream_hz,
         "imu_data_fresh": fresh and source.get("imu_data_fresh") is True,
         "gyro_data_fresh": fresh and source.get("gyro_data_fresh") is True,
         "accel_data_fresh": fresh and source.get("accel_data_fresh") is True,

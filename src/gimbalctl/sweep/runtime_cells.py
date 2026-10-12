@@ -42,6 +42,12 @@ from gimbalctl.sweep.runtime_records import (
 from gimbalctl.sweep.runtime_signal import _estimate_stationary_baseline, _projected_gyro_rate, _quantile
 
 
+def _observer_stream_hz(state: dict[str, Any]) -> int:
+    """The IMU observer's delivery rate recorded in the preflight, 52 Hz (its default) when unreported."""
+    value = state.get("imu_stream_hz")
+    return value if type(value) is int and value > 0 else 52
+
+
 class SineSweepCellExecutionMixin:
     """Sensor data capture and measurement cell execution loop."""
 
@@ -216,7 +222,7 @@ class SineSweepCellExecutionMixin:
                 "f5_speed_limit_rpm": position_speed_limit_rpm,
                 "f5_acceleration_parameter": F5_ACCELERATION,
                 "motor_power_enabled_at_preflight": state.get("motor_power_enabled"),
-                "imu_model_and_odr": "LSM6DS3; configured observer sampling about 52 Hz",
+                "imu_model_and_odr": f"LSM6DS3; configured observer sampling about {_observer_stream_hz(state)} Hz",
                 "servo_microstep_and_mode_readback": "not exposed by preflight; must remain unchanged and be recorded externally",
                 "observed_preflight": state,
             },

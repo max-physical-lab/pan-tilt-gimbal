@@ -463,6 +463,27 @@ def test_control_runtime_requires_fresh_52hz_imu_after_service_restart() -> None
     assert not remote["imu_observer_ready"](payload)
 
 
+def test_control_runtime_imu_gate_follows_the_reported_stream_rate() -> None:
+    from gimbalctl.hardware.imu_timing import StreamTiming
+
+    remote = _load_control_runtime_remote_helpers("api_gimbal", "imu_observer_ready")
+    bands = remote["IMU_STREAM_BANDS"]
+    for hz in (104, 208, 416):
+        assert bands[hz] == pytest.approx(StreamTiming(hz).gate_band_hz)
+    assert bands[52] == (45.0, 60.0)
+
+    def payload(stream_hz, rate):
+        imu = {"state": "sampling_52hz", "fresh": True, "latest": {"metrics": {"gyro_sample_rate_hz": rate, "accel_sample_rate_hz": rate}}}
+        if stream_hz is not None:
+            imu["stream_hz"] = stream_hz
+        return {"gimbal": {"imu": imu}}
+
+    assert remote["imu_observer_ready"](payload(208, 211.0))
+    assert not remote["imu_observer_ready"](payload(None, 211.0))  # an unreported rate is held to 52 Hz
+    assert not remote["imu_observer_ready"](payload(208, 53.0))
+    assert not remote["imu_observer_ready"](payload(7, 211.0))
+
+
 def test_imu_observer_release_gate_matches_all_adapter_runtime_checks() -> None:
     assert release_components.IMU_OBSERVER_RUNTIME_CHECKS == imu_observer_deploy.RUNTIME_CHECKS
     assert release_components.IMU_OBSERVER_PREFLIGHT_CHECKS == imu_observer_deploy.PREFLIGHT_CHECKS
