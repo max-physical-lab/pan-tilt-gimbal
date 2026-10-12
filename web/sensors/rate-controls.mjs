@@ -52,6 +52,11 @@ export function mountRateControls(root, api) {
       ? `IMU ${a.odr_hz} Hz（串流 ${a.stream_hz ?? 52} Hz，匯流排 ${percent(a.bus_occupancy_estimate)}）　功率 ${p.rate.read_hz} Hz`
         + `（實測 ${sampling?.achieved_hz ?? '—'} Hz，匯流排 ${percent(p.rate.bus_occupancy_estimate)}）　I²C ${(a.bus_clock_hz / 1000).toFixed(0)} kHz`
       : '讀取中…';
+    // Measured with the fans at full speed: 52/104 Hz keep the activity classification quiet; 208 Hz trips it
+    // in about a third of the windows and 416 Hz in all of them.
+    if (a && Number(imuStream.value) >= 208) {
+      summary.textContent += '　⚠ 串流 ≥ 208 Hz 時，風扇全速的振動會被判成 IMU 活動；做實驗與分類請用 ≤ 104 Hz。';
+    }
   }
 
   async function submit() {
