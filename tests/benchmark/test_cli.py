@@ -8,7 +8,8 @@ import gimbal_benchmark as cli
 
 
 def test_the_two_inputs_and_an_explicit_mode_are_required() -> None:
-    for argv in ([], ["run"], ["run", "--t-ref", "5", "--simulate"], ["run", "--points", "5", "--simulate"], ["run", "--t-ref", "5", "--points", "5"]):
+    for argv in ([], ["run"], ["run", "--t-ref", "5", "--simulate"], ["run", "--points", "5", "--simulate"], ["run", "--t-ref", "5", "--points", "5"],
+                 ["run", "--t-ref", "5", "--points", "5", "--curve", "spiral", "--simulate"], ["run", "--t-ref", "5", "--curve", "loop", "--simulate"]):
         with pytest.raises(SystemExit) as caught:
             cli.main(argv)
         assert caught.value.code == 2
@@ -17,7 +18,7 @@ def test_the_two_inputs_and_an_explicit_mode_are_required() -> None:
 def test_the_cli_exposes_no_motion_limit_options() -> None:
     run = cli._parser()._subparsers._group_actions[0].choices["run"]
     options = {option for action in run._actions for option in action.option_strings}
-    assert options == {"-h", "--help", "--t-ref", "--points", "--simulate", "--execute", "--seed", "--out", "--url", "--power-url", "--imu-ssh", "--no-analyze", "--auto-return-hz", "--f5-hz"}
+    assert options == {"-h", "--help", "--t-ref", "--points", "--curve", "--simulate", "--execute", "--seed", "--out", "--url", "--power-url", "--imu-ssh", "--no-analyze", "--auto-return-hz", "--f5-hz"}
 
 
 def test_a_simulated_run_goes_from_parameters_to_graphs(tmp_path, capsys) -> None:
@@ -29,6 +30,12 @@ def test_a_simulated_run_goes_from_parameters_to_graphs(tmp_path, capsys) -> Non
     assert record["outcome"] == "completed" and record["inputs"] == {"t_ref_s": 5.0, "points": 4}
     out = capsys.readouterr().out
     assert "recorded" in out and "tracking:" in out and "-trajectory.png" in out
+
+
+def test_a_simulated_curve_run_names_its_files_after_the_curve(tmp_path, capsys) -> None:
+    assert cli.main(["run", "--t-ref", "3", "--curve", "spiral", "--simulate", "--out", str(tmp_path)]) == 0
+    assert any(p.name.endswith("-tref3-spiral.json") for p in tmp_path.iterdir())
+    assert "curve spiral" in capsys.readouterr().out
 
 
 def test_an_explicit_json_path_is_used_as_is_and_analysis_can_be_skipped(tmp_path) -> None:

@@ -55,15 +55,17 @@ def plot_trajectory(record: dict[str, Any], analysis: Analysis, path: Path) -> P
             ax.plot(np.concatenate([[x_lo], s["plan_t"], [x_hi]]), np.concatenate([[plan_pos[0]], plan_pos, [plan_pos[-1]]]),
                     "-", color=COLORS[node], lw=2.0, label=f"{name} plan")
             ax.plot(s["enc_t"][node], s["enc_deg"][node], "--", color=COLORS[node], lw=1.3, dashes=(4, 2.2), label=f"{name} encoder")
-        for index, knot in enumerate(s["knots"][1:], start=1):
-            ax.axvline(knot, color="0.75", lw=0.7, ls=":", zorder=0)
-            ax.text(knot, 1.005, str(index), transform=ax.get_xaxis_transform(), ha="center", va="bottom", fontsize=9, color="0.4")
-        ax.text(0.0, 1.045, "waypoint reached:", transform=ax.get_xaxis_transform(), ha="left", va="bottom", fontsize=9, color="0.4")
+        run, tracking = summary["run"], summary["tracking"]
+        if not run.get("curve"):  # a continuous curve has dozens of waypoints that are not stops: marking them would only hide the data
+            for index, knot in enumerate(s["knots"][1:], start=1):
+                ax.axvline(knot, color="0.75", lw=0.7, ls=":", zorder=0)
+                ax.text(knot, 1.005, str(index), transform=ax.get_xaxis_transform(), ha="center", va="bottom", fontsize=9, color="0.4")
+            ax.text(0.0, 1.045, "waypoint reached:", transform=ax.get_xaxis_transform(), ha="left", va="bottom", fontsize=9, color="0.4")
         ax.set_ylabel("angle relative to captured pose (deg)")
         ax.legend(ncol=2, loc="center right", bbox_to_anchor=(0.995, 0.38), fontsize=10, framealpha=0.9)
-        run, tracking = summary["run"], summary["tracking"]
+        stimulus = f"curve {run['curve']}" if run.get("curve") else f"{run['points']} random points (seed {run['seed']})"
         ax.set_title(
-            rf"Discrete benchmark: {_t_ref(record)}, {run['points']} random points (seed {run['seed']}), planned path {run['path_duration_s']:.2f} s"
+            rf"{'Continuous' if run.get('curve') else 'Discrete'} benchmark: {_t_ref(record)}, {stimulus}, planned path {run['path_duration_s']:.2f} s"
             "\n"
             "peak planned speed " + ", ".join(f"{AXIS_NAMES[n]} {v:.0f}" for n, v in run["peak_planned_velocity_dps"].items()) + " deg/s; "
             "encoder vs plan RMS over the path: " + ", ".join(f"{AXIS_NAMES[n]} {tracking[n]['rms_deg']:.1f}{DEG}" for n in AXIS_NAMES),

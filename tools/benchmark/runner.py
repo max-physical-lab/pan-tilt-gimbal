@@ -20,6 +20,7 @@ from typing import Any
 from gimbalctl.motion.runtime_model import SUPPORTED_POSITION_UPDATE_RATES_HZ
 
 from benchmark.capture import Capture
+from benchmark.curves import curve_points
 from benchmark.plan import plan_path
 from benchmark.points import random_points
 from benchmark.port import AXES, COUNTS_PER_MOTOR_REV, GEAR_RATIO, BenchmarkError, GimbalPort, SetupLost
@@ -29,6 +30,7 @@ from benchmark.safety import (
 from benchmark.sphere import Origin
 
 SCHEMA = "gimbal-benchmark/discrete/4"
+CURVE_SCHEMA = "gimbal-benchmark/continuous/1"
 DEFAULT_F5_HZ = 200  # F5 position writes per second per axis while a path runs (the runtime's update rate)
 DEFAULT_AUTO_RETURN_HZ = 250  # 0x35 encoder frames per second per axis
 CAN_BITRATE_BPS = 500_000
@@ -118,10 +120,10 @@ def _identity() -> dict[str, Any]:
 
 
 def run_benchmark(
-    port: GimbalPort, out: Path, *, t_ref_s: float, points: int, seed: int = 1, origin: Origin = Origin(),
-    f5_hz: int = DEFAULT_F5_HZ, auto_return_hz: float = DEFAULT_AUTO_RETURN_HZ,
+    port: GimbalPort, out: Path, *, t_ref_s: float, points: int | None = None, curve: str | None = None, seed: int = 1,
+    origin: Origin = Origin(), f5_hz: int = DEFAULT_F5_HZ, auto_return_hz: float = DEFAULT_AUTO_RETURN_HZ,
 ) -> Path:
-    """Fly ``points`` random directions as one path at ``t_ref_s`` and write the JSON record to ``out`` (returns its path).
+    """Fly ``points`` random directions, or the named continuous ``curve``, as one path at ``t_ref_s`` and write the JSON record to ``out`` (returns its path).
 
     The record is written for every exit, completed or aborted, after the motion is stopped and the drive released.
     """
@@ -130,10 +132,13 @@ def run_benchmark(
     period_ms = auto_return_period_ms(auto_return_hz)
     f5_hz = check_f5_hz(f5_hz)
     check_bus_traffic(port, period_ms)
-    targets = random_points(points, seed, origin)
+    if (points is None) == (curve is None):
+        raise BenchmarkError("give exactly one of points (random directions) or curve (a continuous path)")
+    targets = random_points(points, seed, origin) if curve is None else curve_points(curve, seed, origin)
     return fly_path(
-        port, out, schema=SCHEMA, waypoints=[(p.pan_deg, p.tilt_deg) for p in targets], t_ref_s=t_ref_s, f5_hz=f5_hz, period_ms=period_ms,
-        inputs={"t_ref_s": t_ref_s, "points": points}, settings={"seed": seed, "origin": asdict(origin)}, points=[asdict(p) for p in targets],
+        port, out, schema=SCHEMA if curve is None else CURVE_SCHEMA, waypoints=[(p.pan_deg, p.tilt_deg) for p in targets], t_ref_s=t_ref_s,
+        f5_hz=f5_hz, period_ms=period_ms, inputs={"t_ref_s": t_ref_s, "points": len(targets)} | ({} if curve is None else {"curve": curve}),
+        settings={"seed": seed, "origin": asdict(origin)}, points=[asdict(p) for p in targets],
     )
 
 

@@ -17,7 +17,7 @@ import numpy as np
 from benchmark import canload, health
 from benchmark.port import BenchmarkError
 
-SCHEMA_PREFIX = "gimbal-benchmark/discrete/"
+SCHEMA_PREFIXES = ("gimbal-benchmark/discrete/", "gimbal-benchmark/continuous/")
 AXIS_NAMES = {"1": "Pan", "2": "Tilt"}
 REST_GUARD_S = 0.05  # encoder rows earlier than this before the path start form the rest baseline
 SETTLE_BAND_DEG = 0.35  # the control runtime's own "arrived" band
@@ -44,8 +44,8 @@ def load(path: Path) -> dict[str, Any]:
     except (OSError, ValueError) as exc:
         raise BenchmarkError(f"cannot read {path}: {exc}") from exc
     schema = str(record.get("schema", "")) if isinstance(record, dict) else ""
-    if not schema.startswith(SCHEMA_PREFIX):
-        raise BenchmarkError(f"{path} is not a discrete benchmark record (schema {schema!r})")
+    if not schema.startswith(SCHEMA_PREFIXES):
+        raise BenchmarkError(f"{path} is not a benchmark run record (schema {schema!r})")
     return record
 
 
@@ -271,7 +271,7 @@ def analyze(record: dict[str, Any]) -> Analysis:
         }
     marks = {e["label"]: e["t"] for e in record.get("events", [])}
     start_latency = marks["path_started"] - marks["path_request"] if {"path_started", "path_request"} <= marks.keys() else None
-    hops = _hops(record, t0, duration, plan, series)
+    hops = None if record["inputs"].get("curve") else _hops(record, t0, duration, plan, series)  # a continuous curve has no hops: its waypoints are not stops
     validity = health.assess(record, duration, series["enc_t"])
     can = canload.analyze(record, t0, duration, series)
     series["can"] = None if can is None else can[1]
@@ -279,7 +279,7 @@ def analyze(record: dict[str, Any]) -> Analysis:
         "run": {
             "run_id": record.get("run_id"), "outcome": record.get("outcome"), "reason": record.get("reason"),
             "valid": validity["valid"], "problems": validity["problems"], "encoder_last_row_s": validity["encoder_last_row_s"],
-            "t_ref_s": record["inputs"]["t_ref_s"], "points": record["inputs"]["points"], "seed": record["settings"]["seed"],
+            "t_ref_s": record["inputs"]["t_ref_s"], "points": record["inputs"]["points"], "curve": record["inputs"].get("curve"), "seed": record["settings"]["seed"],
             "start_request_latency_s": _round(start_latency, 2), "path_duration_s": _round(duration, 4), "path_length_rad": _round(plan["time_scaling"]["path_length_radians"], 4),
             "peak_planned_velocity_dps": {n: _round(plan["axes"][n]["peaks"]["velocity_degrees_per_second"], 1) for n in AXIS_NAMES},
             "f5_update_rate_hz": record["settings"]["update_rate_hz"], "encoder_period_ms": record["settings"]["encoder_period_ms"],
@@ -345,11 +345,17 @@ def _health_text(health: dict[str, Any] | None) -> str:
     return f"{health['failed_writes']} of {health['rows_checked']} FAILED{stale}, first at {first['at_s']} s: {first['status']} {first['type']} {first['message']} ({cost})"
 
 
+def _stimulus(run: dict[str, Any]) -> str:
+    if run.get("curve"):
+        return f"curve {run['curve']} ({run['points']} waypoints, seed {run['seed']})"
+    return f"{run['points']} points (seed {run['seed']})"
+
+
 def format_summary(summary: dict[str, Any]) -> str:
     run = summary["run"]
     lines = [f"INVALID RUN: {problem}" for problem in run.get("problems", [])]
     lines += [
-        f"run {run['run_id']}: {run['outcome']}; T_ref {run['t_ref_s']:g} s, {run['points']} points (seed {run['seed']}), F5 {run['f5_update_rate_hz']} Hz, "
+        f"run {run['run_id']}: {run['outcome']}; T_ref {run['t_ref_s']:g} s, {_stimulus(run)}, F5 {run['f5_update_rate_hz']} Hz, "
         f"auto-return {run['auto_return_hz']:g} Hz, planned path {run['path_duration_s']:.2f} s (start request answered after {run['start_request_latency_s']} s) "
         f"({run['path_length_rad']:.2f} rad), peak planned speed "
         + ", ".join(f"{AXIS_NAMES[n]} {v:g} deg/s" for n, v in run["peak_planned_velocity_dps"].items()),

@@ -6,7 +6,7 @@ import json
 import numpy as np
 import pytest
 
-from benchmark.analysis import SCHEMA_PREFIX, analyze, format_summary, load, slope_rate
+from benchmark.analysis import SCHEMA_PREFIXES, analyze, format_summary, load, slope_rate
 from benchmark.port import BenchmarkError
 
 
@@ -68,7 +68,7 @@ def test_slope_rate_is_robust_to_jitter_and_blank_across_a_gap() -> None:
 def test_unusable_records_are_refused_with_the_reason(tmp_path, sim_record, sim_record_path) -> None:
     other = tmp_path / "other.json"
     other.write_text(json.dumps({"schema": "something/else"}))
-    with pytest.raises(BenchmarkError, match="not a discrete benchmark record"):
+    with pytest.raises(BenchmarkError, match="not a benchmark run record"):
         load(other)
     with pytest.raises(BenchmarkError, match="cannot read"):
         load(tmp_path / "missing.json")
@@ -80,7 +80,7 @@ def test_unusable_records_are_refused_with_the_reason(tmp_path, sim_record, sim_
         never_started["commands"][node] = [row for row in never_started["commands"][node] if not row.get("path_id")]
     with pytest.raises(BenchmarkError, match="no F5 rows of the path"):
         analyze(never_started)
-    assert sim_record["schema"].startswith(SCHEMA_PREFIX) and load(sim_record_path)["run_id"] == sim_record["run_id"]
+    assert sim_record["schema"].startswith(SCHEMA_PREFIXES) and load(sim_record_path)["run_id"] == sim_record["run_id"]
 
 
 def test_the_can_bus_occupation_of_the_simulated_run_matches_its_traffic(sim_analysis) -> None:

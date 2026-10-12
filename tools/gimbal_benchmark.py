@@ -3,6 +3,7 @@
 
   gimbal_benchmark.py run --t-ref 8 --points 12 --simulate      virtual-time model, no hardware
   gimbal_benchmark.py run --t-ref 8 --points 12 --execute       MOVES THE REAL GIMBAL
+  gimbal_benchmark.py run --t-ref 4 --curve spiral --simulate   one continuous curve (spiral | figure8 | wander) instead of random points
   gimbal_benchmark.py analyze benchmark_runs/<record>.json      redo the analysis and graphs of a recorded run
   gimbal_benchmark.py soak --seconds 30 --f5-hz 500 --auto-return-hz 250 --execute
                                                                 the CAN bus under a chosen F5/encoder load, on a path that
@@ -11,6 +12,7 @@
 Two inputs shape the motion and nothing else does:
   --t-ref   seconds a half turn (pi rad on the unit sphere) takes: the control runtime's target-position time scale
   --points  how many random directions to visit, one after another, with no pause between them
+            (or --curve NAME: one smooth curve through 32 waypoints; the other input is then T_ref alone)
 
 Two settings control the traffic on the CAN bus, not the motion:
   --auto-return-hz  how often each servo streams its encoder (0x35); the servo repeats every whole millisecond, so 1000/n Hz
@@ -42,6 +44,7 @@ from pathlib import Path
 
 from benchmark.analysis import analyze, format_summary, load
 from benchmark.api import DEFAULT_CONTROL_URL, DEFAULT_POWER_URL, HttpGimbal
+from benchmark.curves import CURVES
 from benchmark.plots import plot_all
 from benchmark.points import MAX_POINTS
 from benchmark.port import BenchmarkError
@@ -57,7 +60,9 @@ def _parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
     run = sub.add_parser("run", help="fly a run and analyse it", description="Fly random points back to back as one T_ref path and record everything.")
     run.add_argument("--t-ref", type=float, required=True, metavar="SECONDS", help="time scale: seconds for a half turn (pi rad) of path")
-    run.add_argument("--points", type=int, required=True, metavar="N", help=f"number of random points to visit (1..{MAX_POINTS})")
+    stimulus = run.add_mutually_exclusive_group(required=True)
+    stimulus.add_argument("--points", type=int, metavar="N", help=f"number of random points to visit (1..{MAX_POINTS})")
+    stimulus.add_argument("--curve", choices=CURVES, help="fly one continuous curve instead: no stop between its waypoints")
     mode = run.add_mutually_exclusive_group(required=True)
     mode.add_argument("--simulate", action="store_true", help="use the virtual-time model (no hardware)")
     mode.add_argument("--execute", action="store_true", help="MOVE THE REAL GIMBAL")
@@ -91,10 +96,10 @@ def _parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _output(path: Path, t_ref: float, points: int) -> Path:
+def _output(path: Path, t_ref: float, stimulus: str) -> Path:
     if path.suffix == ".json":
         return path
-    return path / f"gimbal-benchmark-{time.strftime('%Y%m%dT%H%M%S')}-tref{t_ref:g}-n{points}.json"
+    return path / f"gimbal-benchmark-{time.strftime('%Y%m%dT%H%M%S')}-tref{t_ref:g}-{stimulus}.json"
 
 
 def _analyse(record_path: Path, out_dir: Path | None, *, plots: bool, plots_required: bool) -> dict:
@@ -123,10 +128,10 @@ def _run(args: argparse.Namespace) -> int:
         port = SimGimbal()
     else:
         port = HttpGimbal(args.url, None if args.power_url == "none" else args.power_url, imu_ssh=args.imu_ssh)
-        print(f"MOVING THE REAL GIMBAL: {args.points} random points, T_ref {args.t_ref:g} s, F5 {args.f5_hz} Hz, auto-return {args.auto_return_hz:g} Hz")
+        print(f"MOVING THE REAL GIMBAL: {f'curve {args.curve}' if args.curve else f'{args.points} random points'}, T_ref {args.t_ref:g} s, F5 {args.f5_hz} Hz, auto-return {args.auto_return_hz:g} Hz")
     try:
         out = run_benchmark(
-            port, _output(args.out, args.t_ref, args.points), t_ref_s=args.t_ref, points=args.points, seed=args.seed,
+            port, _output(args.out, args.t_ref, args.curve or f"n{args.points}"), t_ref_s=args.t_ref, points=args.points, curve=args.curve, seed=args.seed,
             f5_hz=args.f5_hz, auto_return_hz=args.auto_return_hz,
         )
     except BenchmarkError as exc:
