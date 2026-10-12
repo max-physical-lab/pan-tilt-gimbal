@@ -353,21 +353,22 @@ class ApiStatePositionReferenceMixin:
         self,
         node_id: int,
         period_ms: int,
+        allow_unsafe_period: bool = False,
     ) -> tuple[HTTPStatus, dict[str, Any]]:
-        """Configure one axis's 0x35 stream through the existing CAN owner."""
+        """Configure one axis's 0x35 stream through the existing CAN owner; ``allow_unsafe_period`` lifts the 4 ms floor for a deliberate bus-failure reproduction."""
 
         if isinstance(node_id, bool) or not isinstance(node_id, int):
             raise ValueError("node_id must be the integer 1 or 2")
         _validate_axis(node_id)
-        if isinstance(period_ms, bool) or not isinstance(period_ms, int):
-            raise ValueError("period_ms must be an integer from 0 to 65535; zero disables auto-return")
-        if not 0 <= period_ms <= 0xFFFF:
+        if isinstance(period_ms, bool) or not isinstance(period_ms, int) or not 0 <= period_ms <= 0xFFFF:
             raise ValueError("period_ms must be an integer from 0 to 65535; zero disables auto-return")
         if 0 < period_ms < ENCODER_AUTO_RETURN_MIN_PERIOD_MS:
-            raise ValueError(
-                f"period_ms {period_ms} would make the servo's 0x35 frames collide with the F5 frames on their shared CAN ID; "
-                f"use 0 (off) or at least {ENCODER_AUTO_RETURN_MIN_PERIOD_MS}"
-            )
+            if allow_unsafe_period is not True:
+                raise ValueError(
+                    f"period_ms {period_ms} would make the servo's 0x35 frames collide with the F5 frames on their shared CAN ID; "
+                    f"use 0 (off) or at least {ENCODER_AUTO_RETURN_MIN_PERIOD_MS}"
+                )
+            self._record_event("encoder_auto_return_unsafe_period", source="encoder_auto_return_api", reason="allow_unsafe_period", details={"node_id": node_id, "period_ms": period_ms})
 
         with self._motor_command_gate:
             if self.stationary_capture_reserved():

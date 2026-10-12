@@ -81,6 +81,19 @@ def test_the_real_gimbal_refuses_the_dangerous_rate_unless_the_operator_insists(
     assert json.loads((tmp_path / "ok.json").read_text())["settings"]["allow_unsafe_auto_return"] is True
 
 
+def test_the_unsafe_flag_reaches_the_port_only_when_it_was_given(tmp_path) -> None:
+    asked: list[tuple[int, int, bool]] = []
+
+    class Spy(SimGimbal):
+        def set_encoder_auto_return(self, node: int, period_ms: int, allow_unsafe: bool = False) -> None:
+            asked.append((node, period_ms, allow_unsafe))
+            super().set_encoder_auto_return(node, period_ms, allow_unsafe)
+
+    run_soak(Spy(), tmp_path / "a.json", seconds=6.0, f5_hz=200, auto_return_hz=250.0)
+    run_soak(Spy(), tmp_path / "b.json", seconds=6.0, f5_hz=500, auto_return_hz=500.0, allow_unsafe_auto_return=True)
+    assert {a for a in asked if a[1] == 4} == {(1, 4, False), (2, 4, False)} and {a for a in asked if a[1] == 2} == {(1, 2, True), (2, 2, True)}
+
+
 def test_analyze_judges_a_soak_record(tmp_path, capsys) -> None:
     _soak(tmp_path, "--seconds", "6", "--f5-hz", "200", "--auto-return-hz", "250")
     capsys.readouterr()

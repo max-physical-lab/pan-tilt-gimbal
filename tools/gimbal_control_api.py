@@ -1129,11 +1129,12 @@ class Handler(BaseHTTPRequestHandler):
                             "message": "stationary Encoder capture owns CAN polling",
                         })
                         return
-                if set(payload) != {"node_id", "period_ms"}:
-                    raise ValueError("payload must contain exactly node_id and period_ms")
+                if not {"node_id", "period_ms"} <= set(payload) <= {"node_id", "period_ms", "allow_unsafe_period"}:
+                    raise ValueError("payload must contain node_id and period_ms, and may add allow_unsafe_period")
                 status, result = self.state.set_encoder_auto_return(
                     payload["node_id"],
                     payload["period_ms"],
+                    payload.get("allow_unsafe_period", False),
                 )
                 self._json(status, result)
                 return

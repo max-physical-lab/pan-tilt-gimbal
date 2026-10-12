@@ -198,6 +198,15 @@ def test_setup_commands_wait_out_a_silent_servo_but_other_errors_surface(server)
     assert caught.value.status == 400 and [r[1] for r in fake.requests if r[0] == "POST"] == ["/api/motion/position/reference"]
 
 
+def test_the_unsafe_period_flag_is_sent_only_when_the_operator_asked_for_it(server) -> None:
+    fake, url = server
+    gimbal = HttpGimbal(url, None)
+    gimbal.set_encoder_auto_return(1, 4)
+    gimbal.set_encoder_auto_return(2, 2, allow_unsafe=True)
+    bodies = [r[2] for r in fake.requests if r[1] == "/api/motor/encoder-auto-return"]
+    assert bodies == [{"node_id": 1, "period_ms": 4}, {"node_id": 2, "period_ms": 2, "allow_unsafe_period": True}]
+
+
 def test_confirm_enabled_probes_with_a_path_that_plans_nothing_and_names_a_lost_ack(server) -> None:
     fake, url = server
     gimbal = HttpGimbal(url, None)

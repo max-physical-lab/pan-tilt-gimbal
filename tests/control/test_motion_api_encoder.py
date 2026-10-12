@@ -112,6 +112,47 @@ def test_encoder_auto_return_api_rejects_invalid_axis_and_period(payload: bytes)
         thread.join(timeout=2)
 
 
+def _post_auto_return(api: ApiState, payload: bytes) -> tuple[int, dict]:
+    server, thread, base_url = _serve_api(api)
+    try:
+        request = Request(f"{base_url}/api/motor/encoder-auto-return", data=payload, headers=_mutation_headers(), method="POST")
+        try:
+            with urlopen(request, timeout=2) as response:
+                return response.status, json.load(response)
+        except HTTPError as error:
+            with error:
+                return error.code, json.loads(error.read())
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+
+def test_an_explicit_override_lifts_the_collision_floor_and_leaves_a_trace() -> None:
+    api, calls = _fake_auto_return_api()
+    events: list[tuple] = []
+    api._record_event = lambda *args, **kwargs: events.append((args, kwargs))
+    status, _ = _post_auto_return(api, b'{"node_id":1,"period_ms":2,"allow_unsafe_period":true}')
+    assert status == HTTPStatus.OK and calls == [(1, 2)]
+    assert events[0][0] == ("encoder_auto_return_unsafe_period",) and events[0][1]["details"] == {"node_id": 1, "period_ms": 2}
+
+
+@pytest.mark.parametrize("payload", [b'{"node_id":1,"period_ms":2,"allow_unsafe_period":"yes"}', b'{"node_id":1,"period_ms":2,"allow_unsafe_period":1}',
+                                     b'{"node_id":1,"period_ms":2,"allow_unsafe_period":false}', b'{"node_id":1,"period_ms":20,"extra":true}'])
+def test_only_a_literal_true_lifts_the_floor_and_unknown_keys_are_refused(payload: bytes) -> None:
+    api, calls = _fake_auto_return_api()
+    status, _ = _post_auto_return(api, payload)
+    assert status == HTTPStatus.BAD_REQUEST and calls == []
+
+
+def test_the_override_is_not_needed_and_not_recorded_for_a_safe_period() -> None:
+    api, calls = _fake_auto_return_api()
+    events: list[tuple] = []
+    api._record_event = lambda *args, **kwargs: events.append((args, kwargs))
+    status, _ = _post_auto_return(api, b'{"node_id":2,"period_ms":4,"allow_unsafe_period":true}')
+    assert status == HTTPStatus.OK and calls == [(2, 4)] and all(e[0] != ("encoder_auto_return_unsafe_period",) for e in events)
+
+
 def test_explicit_motor_power_on_reconciles_auto_return_through_existing_owner() -> None:
     class FakeBus:
         def __init__(self) -> None:

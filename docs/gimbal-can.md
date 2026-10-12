@@ -97,7 +97,7 @@ repo 定義兩種互相獨立的馬達控制：
   runtime 要等路徑結束才發現，之後只有重開 Pi 救得回來。碰撞是最可能的機制，但 SLCAN 讀不到 TEC，
   尚無直接觀測。對應規則：
   - `POST /api/motor/encoder-auto-return` 拒絕 `period_ms` 1–3（`0` 關閉、至少 4 ms 才可啟用）；
-    benchmark 在真機上同樣拒絕。`tools/gimbal_benchmark.py soak` 可用 `--allow-unsafe-auto-return` 刻意重現。
+    benchmark 在真機上同樣拒絕。刻意重現故障時，`tools/gimbal_benchmark.py soak --allow-unsafe-auto-return` 會在請求加上 `allow_unsafe_period: true`，runtime 才放行並記事件 `encoder_auto_return_unsafe_period`。
   - 軌跡運行中，已啟用 auto-return 的軸若 0.25 s 沒有任何 `0x35` 樣本，控制迴圈停止並讓兩軸 fault
     （事件 `can_rx_silent`），不再飛到路徑結束。只判斷軌跡中的軸：規劃終點後的 settle 階段，
     runtime 只在需要時追蹤樣本，列可能停頓 1–2 s。
@@ -163,7 +163,7 @@ RX dispatcher、Encoder feedback、TX scheduler 與 owner 的 monotonic deadline
 {"node_id": 1, "period_ms": 20}
 ```
 
-`node_id` 僅接受軸 1 或 2；`period_ms` 是 0 或 4 到 65535 的整數（1–3 ms 會與主機 F5 在同一個 CAN ID 上碰撞，見上方「同 ID 單一發話者原則」）。正值透過既有 `EncoderFeedback.configure_auto_return()` 發送 SERVO42D `0x01` 設定 `0x35` 主動回傳，`0` 表示要求停用。API 先確認沒有研究 session、規劃位置移動或速度租約，且 GPIO17 馬達供電已開；BUS 忙碌或互鎖不符合會回報 conflict/busy，不執行設定。成功回覆表示驅動器已確認設定命令，不代表已收到指定頻率的 encoder 資料。
+`node_id` 僅接受軸 1 或 2；`period_ms` 是 0 或 4 到 65535 的整數（1–3 ms 會與主機 F5 在同一個 CAN ID 上碰撞，見上方「同 ID 單一發話者原則」；請求可選加 `allow_unsafe_period: true` 才放行，僅供刻意重現故障）。正值透過既有 `EncoderFeedback.configure_auto_return()` 發送 SERVO42D `0x01` 設定 `0x35` 主動回傳，`0` 表示要求停用。API 先確認沒有研究 session、規劃位置移動或速度租約，且 GPIO17 馬達供電已開；BUS 忙碌或互鎖不符合會回報 conflict/busy，不執行設定。成功回覆表示驅動器已確認設定命令，不代表已收到指定頻率的 encoder 資料。
 
 操作結果中的 `rx_measurement` 只根據實際收到、且被分類為 `auto_return` 的 `0x35` frame 計算：
 

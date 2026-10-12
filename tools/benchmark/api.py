@@ -166,8 +166,8 @@ class HttpGimbal:
     def enable_axis(self, node: int) -> None:
         self._post_idempotent("/api/motor/enable", {"node_id": node, "enabled": True})
 
-    def set_encoder_auto_return(self, node: int, period_ms: int) -> None:
-        self._post_idempotent("/api/motor/encoder-auto-return", {"node_id": node, "period_ms": period_ms})
+    def set_encoder_auto_return(self, node: int, period_ms: int, allow_unsafe: bool = False) -> None:
+        self._post_idempotent("/api/motor/encoder-auto-return", {"node_id": node, "period_ms": period_ms} | ({"allow_unsafe_period": True} if allow_unsafe else {}))
 
     def _post_idempotent(self, path: str, payload: dict[str, Any], seconds: float = 15.0) -> None:
         """Setup commands that move nothing and mean the same when repeated (enable, streaming, reference).

@@ -225,7 +225,7 @@ class SimGimbal:
     def enable_axis(self, node: int) -> None:
         self._enabled[node] = True
 
-    def set_encoder_auto_return(self, node: int, period_ms: int) -> None:
+    def set_encoder_auto_return(self, node: int, period_ms: int, allow_unsafe: bool = False) -> None:
         if self._bus_dead():
             raise BenchmarkError("sim: HTTP 503: drive reconcile is backing off after an unanswered attempt")
         self._auto_return[node] = period_ms

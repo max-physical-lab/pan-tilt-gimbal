@@ -77,21 +77,21 @@ def check_bus_traffic(port: GimbalPort, period_ms: int) -> None:
         )
 
 
-def configure(port: GimbalPort, period_ms: int) -> None:
+def configure(port: GimbalPort, period_ms: int, allow_unsafe: bool = False) -> None:
     """Stream the encoder and capture the reference pose (the origin every waypoint is relative to)."""
     for node in AXES:
         port.enable_axis(node)  # idempotent, and required even when status says enabled: a release or a service restart drops the ack
     for node in AXES:
-        port.set_encoder_auto_return(node, period_ms)
+        port.set_encoder_auto_return(node, period_ms, allow_unsafe)
     for node in AXES:
         port.capture_reference(node)
     port.confirm_enabled()  # the runtime refuses every path start without the enable ack, and refuses to enable while a reference is held
 
 
-def _setup(port: GimbalPort, period_ms: int, notes: list[str]) -> None:
+def _setup(port: GimbalPort, period_ms: int, notes: list[str], allow_unsafe: bool = False) -> None:
     for attempt in range(1, SETUP_ATTEMPTS + 1):
         try:
-            configure(port, period_ms)
+            configure(port, period_ms, allow_unsafe)
             return
         except SetupLost as exc:  # released axes can be enabled again; nothing has moved yet
             if attempt == SETUP_ATTEMPTS:
@@ -144,7 +144,7 @@ def run_benchmark(
 
 def fly_path(
     port: GimbalPort, out: Path, *, schema: str, waypoints: list[tuple[float, float]], t_ref_s: float | Callable[[dict[str, Any]], float],
-    f5_hz: int, period_ms: int, inputs: dict[str, Any], settings: dict[str, Any], points: list[dict[str, Any]],
+    f5_hz: int, period_ms: int, inputs: dict[str, Any], settings: dict[str, Any], points: list[dict[str, Any]], allow_unsafe_period: bool = False,
 ) -> Path:
     """Run one recorded path: set up, fly, tear down, write ``out``. ``t_ref_s`` may be a function of the captured motion snapshot.
 
@@ -161,7 +161,7 @@ def fly_path(
     failure: BaseException | None = None
     try:
         port.start_imu()  # fails loudly while nothing has moved: a run without IMU data is not a run
-        _setup(port, period_ms, notes)
+        _setup(port, period_ms, notes, allow_unsafe_period)
         capture.mark("reference_captured")
         snapshot = port.motion_snapshot()
         t_ref = t_ref_s(snapshot) if callable(t_ref_s) else t_ref_s

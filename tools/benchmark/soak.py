@@ -53,6 +53,7 @@ def run_soak(
     return fly_path(
         port, out, schema=SCHEMA, waypoints=WAYPOINTS, t_ref_s=_t_ref_for(seconds, f5_hz), f5_hz=f5_hz, period_ms=period_ms,
         inputs={"seconds": seconds, "amplitude_deg": AMPLITUDE_DEG}, settings={"allow_unsafe_auto_return": allow_unsafe_auto_return}, points=[],
+        allow_unsafe_period=allow_unsafe_auto_return,
     )
 
 
