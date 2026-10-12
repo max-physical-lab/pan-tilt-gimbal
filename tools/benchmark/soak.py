@@ -28,6 +28,7 @@ WAYPOINTS = [(AMPLITUDE_DEG, AMPLITUDE_DEG), (0.0, 0.0)]
 MIN_SECONDS, MAX_SECONDS = 5.0, 600.0
 GAP_FAIL_S = 0.1  # a healthy stream never pauses this long (its longest gap is about 30 ms)
 RATE_TOLERANCE = 0.05
+F5_DELIVERY_MIN = 0.97  # the pacer's frame counter must show this share of the frames the path needs (real runs: 98.9-100 %)
 AXIS_NAMES = {"1": "Pan", "2": "Tilt"}
 
 
@@ -53,7 +54,7 @@ def run_soak(
     return fly_path(
         port, out, schema=SCHEMA, waypoints=WAYPOINTS, t_ref_s=_t_ref_for(seconds, f5_hz), f5_hz=f5_hz, period_ms=period_ms,
         inputs={"seconds": seconds, "amplitude_deg": AMPLITUDE_DEG}, settings={"allow_unsafe_auto_return": allow_unsafe_auto_return}, points=[],
-        allow_unsafe_period=allow_unsafe_auto_return,
+        allow_unsafe_period=allow_unsafe_auto_return, commands=False,  # the F5 stream is judged from the runtime's frame counter, not from 400 kB/s of trace rows
     )
 
 
@@ -62,13 +63,16 @@ def is_soak(record: Any) -> bool:
 
 
 def analyze_soak(record: dict[str, Any]) -> dict[str, Any]:
-    """Per-second delivery of both streams, the bus counters, and a verdict with the reasons for a failure."""
+    """Per-second delivery of the encoder stream, the F5 and received-frame counters, and a verdict with the reasons for a failure."""
     duration = float(record["plan"]["duration_seconds"]) if record.get("plan") else 0.0
+    marks = {e["label"]: e["t"] for e in record.get("events", [])}
+    offset = (record.get("clock") or {}).get("client_minus_device_s")
+    recorded = record["settings"].get("commands_recorded", True)  # records from before the soak stopped fetching F5 trace rows carry them
     f5_starts = [float(x["monotonic"]) for node in AXIS_NAMES for x in record["commands"][node] if x.get("path_id")]
-    if not f5_starts:
-        return {"verdict": "fail", "problems": ["the run stopped before the F5 stream started"], "run": _run_block(record, duration)}
-    t0 = min(f5_starts)
     expected_hz = record["settings"]["auto_return_hz"] or None  # without auto-return the runtime polls on its own timer and keeps no encoder rows
+    if "path_started" not in marks or (recorded and not f5_starts) or (expected_hz and offset is None):
+        return {"verdict": "fail", "problems": ["the run stopped before the F5 stream started"], "run": _run_block(record, duration)}
+    t0 = min(f5_starts) if recorded and f5_starts else (marks["path_started"] - offset if offset is not None else 0.0)  # with no rows at all there is no clock offset and none is needed
     problems: list[str] = []
     if record.get("outcome") != "completed":
         problems.append(f"run {record.get('outcome')}: {record.get('reason')}")
@@ -83,11 +87,11 @@ def analyze_soak(record: dict[str, Any]) -> dict[str, Any]:
         f5 = np.array([float(x["monotonic"]) for x in record["commands"][node] if x.get("path_id")], float) - t0
         gaps = np.diff(enc) if len(enc) > 1 else np.array([])
         per_second = [
-            {"t": s, "f5": int(((f5 >= s) & (f5 < s + 1)).sum()), "encoder": int(((enc >= s) & (enc < s + 1)).sum())} for s in range(seconds)
+            {"t": s, "encoder": int(((enc >= s) & (enc < s + 1)).sum()), **({"f5": int(((f5 >= s) & (f5 < s + 1)).sum())} if recorded else {})} for s in range(seconds)
         ]
         rate = len(enc) / duration if duration else 0.0
         axes[node] = {
-            "name": name, "f5_rows": int(len(f5)), "encoder_rows": int(len(enc)), "encoder_rate_hz": round(rate, 2),
+            "name": name, "f5_rows": int(len(f5)) if recorded else None, "encoder_rows": int(len(enc)), "encoder_rate_hz": round(rate, 2),
             "max_gap_ms": round(float(gaps.max()) * 1000.0, 2) if len(gaps) else None,
             "gaps_over_limit": int((gaps > GAP_FAIL_S).sum()), "per_second": per_second,
             "sources": _sources(rows),
@@ -98,7 +102,7 @@ def analyze_soak(record: dict[str, Any]) -> dict[str, Any]:
             problems.append(f"{name}: {axes[node]['gaps_over_limit']} encoder gaps over {GAP_FAIL_S * 1000:g} ms (max {axes[node]['max_gap_ms']} ms)")
         if expected_hz and abs(rate - expected_hz) > expected_hz * RATE_TOLERANCE:
             problems.append(f"{name}: encoder rate {rate:.1f} Hz against the {expected_hz:g} Hz asked for")
-        failed = sum(1 for x in record["commands"][node] if x.get("write_status") not in (None, "success"))
+        failed = sum(1 for x in record["commands"][node] if x.get("write_status") not in (None, "success")) if recorded else None
         axes[node]["failed_f5_writes"] = failed
         if failed:
             problems.append(f"{name}: {failed} F5 writes failed")
@@ -106,8 +110,15 @@ def analyze_soak(record: dict[str, Any]) -> dict[str, Any]:
     for key in ("rx_errors", "rx_invalid", "adapter_bell"):
         if bus and bus[key]:
             problems.append(f"the bus counters moved: {key} +{bus[key]}")
+    wanted = len(AXIS_NAMES) * record["settings"]["update_rate_hz"] * duration  # F5 frames the pacer must send over the path
+    if bus is None:
+        problems.append("the runtime's frame counters were not read: the F5 stream cannot be checked")
+    elif bus["f5_stream_frames"] < F5_DELIVERY_MIN * wanted:
+        problems.append(f"the pacer sent {bus['f5_stream_frames']} F5 frames, {100.0 * bus['f5_stream_frames'] / wanted:.1f} % of the {wanted:.0f} the path needs")
     rx = None if expected_hz else _rx_stalls(record)
-    if rx is not None and (rx["rx_frames"] <= 0 or rx["max_stall_s"] > health.RX_SILENCE_SECONDS):
+    if not expected_hz and (rx is None or rx["reads"] < duration / 3.0):
+        problems.append("the received-frame counter was read too rarely to tell whether the bus stayed alive")  # a verdict nobody could check is not a pass
+    elif rx is not None and (rx["rx_frames"] <= 0 or rx["max_stall_s"] > health.RX_SILENCE_SECONDS):
         problems.append(f"the runtime's received-frame counter moved by {rx['rx_frames']} and stood still for up to {rx['max_stall_s']} s")
     return {
         "verdict": "fail" if problems else "pass", "problems": problems, "run": _run_block(record, duration),
@@ -138,7 +149,7 @@ def _rx_stalls(record: dict[str, Any]) -> dict[str, float] | None:
         longest = max(longest, stall)
     span = reads[-1]["t"] - reads[0]["t"]
     frames = reads[-1]["rx_frames"] - reads[0]["rx_frames"]
-    return {"rx_frames": frames, "rx_hz": round(frames / span, 1) if span > 0 else 0.0, "max_stall_s": round(longest, 2)}
+    return {"reads": len(reads), "rx_frames": frames, "rx_hz": round(frames / span, 1) if span > 0 else 0.0, "max_stall_s": round(longest, 2)}
 
 
 def _bus_counters(record: dict[str, Any]) -> dict[str, int] | None:
@@ -168,7 +179,9 @@ def format_soak(summary: dict[str, Any]) -> str:
     lines += [f"  PROBLEM: {problem}" for problem in summary["problems"]]
     for node, ax in summary.get("axes", {}).items():
         encoder = f"encoder rows {ax['encoder_rows']} ({ax['encoder_rate_hz']} Hz, sources {ax['sources']}), max gap {ax['max_gap_ms']} ms" if run["auto_return_hz"] else "no encoder rows kept"
-        lines.append(f"  {ax['name']:4s} F5 rows {ax['f5_rows']}, {encoder}, failed F5 writes {ax['failed_f5_writes']}")
+        f5 = f"F5 rows {ax['f5_rows']}, " if ax["f5_rows"] is not None else ""
+        failed = f", failed F5 writes {ax['failed_f5_writes']}" if ax["failed_f5_writes"] is not None else ""
+        lines.append(f"  {ax['name']:4s} {f5}{encoder}{failed}")
     if summary.get("rx"):
         lines.append("  runtime received frames: " + ", ".join(f"{k} {v}" for k, v in summary["rx"].items()))
     if summary.get("bus"):

@@ -27,9 +27,13 @@ ENCODER_KIND = "raw_encoder_0x35_telemetry"  # 0x31 settle rows live in another 
 
 
 class Capture:
-    def __init__(self, port: GimbalPort, guard: Guard | None = None, *, liveness: str = "rows") -> None:
-        """``liveness`` is how a dead bus is told while the path runs: the encoder rows (auto-return on) or the received-frame counter (``"rx"``, auto-return off)."""
-        self.port, self._guard, self._liveness = port, guard, liveness
+    def __init__(self, port: GimbalPort, guard: Guard | None = None, *, liveness: str = "rows", commands: bool = True) -> None:
+        """``liveness`` is how a dead bus is told while the path runs: the encoder rows (auto-return on) or the received-frame counter (``"rx"``, auto-return off).
+
+        ``commands=False`` leaves the F5 trace unfetched: at 500 Hz it is about 400 kB/s of JSON the Pi must build, which starved the
+        polling (a 60 s soak lost two thirds of its rows and never read the frame counter) and loaded the very thing under test.
+        """
+        self.port, self._guard, self._liveness, self._commands = port, guard, liveness, commands
         self._rx_checked, self._rx_value, self._rx_changed, self._rx_armed = -1e9, None, 0.0, 0.0
         self._background = bool(getattr(port, "real_time", False))
         self._thread: threading.Thread | None = None
@@ -63,7 +67,8 @@ class Capture:
     def poll(self) -> None:
         """Pull whatever new rows the sources have; called often enough that the API's 8192-row rings never overflow."""
         for node in AXES:
-            for stream, fetch, sink in (("encoder", self.port.encoder_rows, self.encoder[node]), ("commands", self.port.command_rows, self.commands[node])):
+            streams = [("encoder", self.port.encoder_rows, self.encoder[node])] + ([("commands", self.port.command_rows, self.commands[node])] if self._commands else [])
+            for stream, fetch, sink in streams:
                 before, previous = self.port.clock(), self._cursor.get((stream, node), 0)
                 rows, latest = fetch(node, previous)
                 appended = 0

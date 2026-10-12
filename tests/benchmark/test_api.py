@@ -198,6 +198,13 @@ def test_setup_commands_wait_out_a_silent_servo_but_other_errors_surface(server)
     assert caught.value.status == 400 and [r[1] for r in fake.requests if r[0] == "POST"] == ["/api/motion/position/reference"]
 
 
+def test_the_enable_probe_waits_out_axes_that_are_not_settled_yet(server) -> None:
+    fake, url = server
+    fake.refuse_start = 2  # the runtime answers the first two path starts with the 'not settled' 409
+    HttpGimbal(url, None).confirm_enabled()
+    assert [r[1] for r in fake.requests if r[0] == "POST"].count("/api/motion/position/path") == 3
+
+
 def test_the_unsafe_period_flag_is_sent_only_when_the_operator_asked_for_it(server) -> None:
     fake, url = server
     gimbal = HttpGimbal(url, None)

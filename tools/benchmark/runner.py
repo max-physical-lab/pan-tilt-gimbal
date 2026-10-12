@@ -145,6 +145,7 @@ def run_benchmark(
 def fly_path(
     port: GimbalPort, out: Path, *, schema: str, waypoints: list[tuple[float, float]], t_ref_s: float | Callable[[dict[str, Any]], float],
     f5_hz: int, period_ms: int, inputs: dict[str, Any], settings: dict[str, Any], points: list[dict[str, Any]], allow_unsafe_period: bool = False,
+    commands: bool = True,
 ) -> Path:
     """Run one recorded path: set up, fly, tear down, write ``out``. ``t_ref_s`` may be a function of the captured motion snapshot.
 
@@ -153,7 +154,7 @@ def fly_path(
     require_preflight(port)
     run_id = f"{time.strftime('%Y%m%dT%H%M%S')}-{uuid.uuid4().hex[:8]}"
     started = time.time()
-    capture = Capture(port, Guard(port), liveness="rx" if period_ms == 0 else "rows")
+    capture = Capture(port, Guard(port), liveness="rx" if period_ms == 0 else "rows", commands=commands)
     notes: list[str] = []
     result: dict[str, Any] = {"outcome": "completed"}
     plan: dict[str, Any] | None = None
@@ -211,7 +212,7 @@ def fly_path(
             "inputs": inputs,
             "settings": {
                 "update_rate_hz": f5_hz, "encoder_period_ms": period_ms, "auto_return_hz": 1000.0 / period_ms if period_ms else 0.0,
-                "can_bitrate_bps": CAN_BITRATE_BPS, "baseline_s": BASELINE_SECONDS, "dwell_s": DWELL_SECONDS, **settings,
+                "can_bitrate_bps": CAN_BITRATE_BPS, "baseline_s": BASELINE_SECONDS, "dwell_s": DWELL_SECONDS, "commands_recorded": commands, **settings,
             },
             "encoder_model": {"counts_per_motor_rev": COUNTS_PER_MOTOR_REV, "gear_ratio": {str(n): GEAR_RATIO[n] for n in AXES}},
             "software": _identity(), "api_read_retries": getattr(port, "read_retries", 0), "notes": notes, "teardown": report,

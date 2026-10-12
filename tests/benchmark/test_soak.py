@@ -24,9 +24,24 @@ def test_a_soak_streams_both_rates_for_the_asked_time_and_passes(tmp_path, capsy
     assert record["inputs"]["amplitude_deg"] == AMPLITUDE_DEG and record["inputs"]["t_ref_s"] > 1000.0
     for ax in summary["axes"].values():
         assert ax["encoder_rate_hz"] == pytest.approx(250.0, rel=0.02) and ax["max_gap_ms"] < 10.0
-        assert ax["f5_rows"] == pytest.approx(8 * 500, rel=0.02) and len(ax["per_second"]) == 8
-        assert all(sec["f5"] == pytest.approx(500, abs=3) and sec["encoder"] == pytest.approx(250, abs=3) for sec in ax["per_second"][:-1])
+        assert ax["f5_rows"] is None and len(ax["per_second"]) == 8  # the F5 trace is not fetched: the pacer's frame counter vouches for the stream
+        assert all(sec["encoder"] == pytest.approx(250, abs=3) for sec in ax["per_second"][:-1])
+    assert record["counts"]["commands"] == {"1": 0, "2": 0} and summary["bus"]["f5_stream_frames"] == pytest.approx(2 * 8 * 500, rel=0.02)
     assert "PASS" in capsys.readouterr().out
+
+
+def test_a_pacer_that_sent_too_few_frames_fails_the_soak_even_though_nothing_else_complains(tmp_path) -> None:
+    _, record, _ = _soak(tmp_path, "--seconds", "6", "--f5-hz", "500", "--auto-return-hz", "250")
+    record["can_counters"][-1]["f5_stream_frames"] = record["can_counters"][0]["f5_stream_frames"] + 3000  # half of the 6000 needed
+    summary = analyze_soak(record)
+    assert summary["verdict"] == "fail" and any("F5 frames" in problem for problem in summary["problems"])
+
+
+def test_a_soak_whose_frame_counter_was_barely_read_cannot_pass_without_auto_return(tmp_path) -> None:
+    _, record, _ = _soak(tmp_path, "--seconds", "9", "--f5-hz", "500")
+    record["can_counters"] = record["can_counters"][:2]
+    summary = analyze_soak(record)
+    assert summary["verdict"] == "fail" and any("read too rarely" in problem for problem in summary["problems"])
 
 
 def test_without_auto_return_the_soak_judges_the_received_frames_because_the_runtime_keeps_no_rows(tmp_path) -> None:
