@@ -443,8 +443,8 @@ def test_child_writes_each_slot_with_its_polls_in_one_os_write_and_counts_them_a
     handle = F5Pacer(tty.child.fileno())
     handle.start()
     try:
-        start = time.monotonic_ns() + 200 * MS  # generous: a loaded machine must not make the first slot late
-        slots = [slot(1 + 4 * index, start + index * 5 * MS, 10 * index) for index in range(6)]
+        start = time.monotonic_ns() + 200 * MS  # a macOS child wakes from a long sleep up to ~10 ms late: slots this far apart never share a write
+        slots = [slot(1 + 4 * index, start + index * 50 * MS, 10 * index) for index in range(6)]
         handle.schedule([frame for one in slots for frame in one][:12])
         handle.schedule([frame for one in slots for frame in one][12:])
         expected = [b"".join(frame.payload for frame in one) for one in slots]
