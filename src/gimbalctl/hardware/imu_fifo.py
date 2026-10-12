@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Sequence
 
 from gimbalctl.hardware import i2c_budget
-from gimbalctl.hardware.imu import ACCEL_G_PER_LSB, GYRO_DPS_PER_LSB, ImuSample
+from gimbalctl.hardware.imu import GYRO_DPS_PER_LSB, ImuSample
 
 # CTRL1_XL / CTRL2_G ODR_x[3:0] code and FIFO_CTRL5 ODR_FIFO[3:0] share one table on the LSM6DS3.
 ODR_CODES: dict[int, int] = {52: 0x3, 104: 0x4, 208: 0x5, 416: 0x6, 833: 0x7, 1660: 0x8}
@@ -32,6 +32,11 @@ ODR_NOMINAL_HZ: dict[int, float] = {
 }
 # Measured on the gimbal's part: the sensor clock runs this much above the datasheet nominal.
 ODR_CLOCK_RATIO = 1.0133
+# FIFO mode runs the accelerometer at +-8 g (CTRL1_XL FS_XL = 0b11). At +-2 g the 100-400 Hz vibration of the
+# fans at full speed clips the gravity axis (peaks beyond 2 g), which shifts the averaged value by ~0.3 g and
+# reads as IMU activity; the part's low-ODR polling mode filters that before the converter and is unaffected.
+FIFO_ACCEL_FS_BITS = 0x0C
+FIFO_ACCEL_G_PER_LSB = 0.000244
 POLL_ODR_HZ = 52  # the legacy data-ready polling mode; every faster rate uses the FIFO
 DEFAULT_STREAM_HZ = 52
 STREAM_HZ_CHOICES = (52, 104, 208, 416)  # delivery rates operators may select; never below 52
@@ -308,7 +313,7 @@ class BoxcarReducer:
         return ImuSample(
             monotonic=moment,
             gyro_dps=tuple(value * GYRO_DPS_PER_LSB for value in mean[:3]),
-            accel_g=tuple(value * ACCEL_G_PER_LSB for value in mean[3:]),
+            accel_g=tuple(value * FIFO_ACCEL_G_PER_LSB for value in mean[3:]),
             gyro_monotonic=moment,
             accel_monotonic=moment,
             i2c_read_seconds=read_seconds,

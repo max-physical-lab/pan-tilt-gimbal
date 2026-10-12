@@ -14,7 +14,7 @@ import pytest
 TOOLS = Path(__file__).parents[2] / "tools"
 sys.path.insert(0, str(TOOLS))
 
-from gimbalctl.hardware.imu_fifo import ImuRateSettings, read_raw_capture  # noqa: E402
+from gimbalctl.hardware.imu_fifo import FIFO_ACCEL_FS_BITS, FIFO_ACCEL_G_PER_LSB, ImuRateSettings, read_raw_capture  # noqa: E402
 from gimbalctl.hardware.imu_stream import create_imu_stream_server  # noqa: E402
 from imu_observer.config import (  # noqa: E402
     CTRL1_XL,
@@ -76,7 +76,8 @@ def _fifo_sensor(tmp_path: Path, odr: int = 1660) -> tuple[LSM6DS3, FakeFifoI2C]
 def test_fifo_configure_sets_rate_then_enables_continuous_fifo_last(tmp_path) -> None:
     sensor, i2c = _fifo_sensor(tmp_path)
     sensor.configure()
-    assert i2c.registers[CTRL1_XL] == i2c.registers[CTRL2_G] == 0x80
+    assert i2c.registers[CTRL2_G] == 0x80
+    assert i2c.registers[CTRL1_XL] == 0x80 | FIFO_ACCEL_FS_BITS == 0x8C  # +-8 g: fan vibration clips the +-2 g range
     assert i2c.registers[CTRL3_C] == 0x44
     assert i2c.registers[FIFO_CTRL3] == 0x09 and i2c.registers[FIFO_CTRL4] == 0
     assert i2c.registers[FIFO_CTRL5] == (0x8 << 3) | 0b110
@@ -202,7 +203,7 @@ def test_fifo_loop_reduces_full_rate_sets_to_the_52hz_stream(tmp_path) -> None:
     received = [subscriber.get_nowait()[0] for _ in range(subscriber.qsize())]
     assert len(received) == 4  # 128 sets / 32 per stream sample
     assert received[0]["gyro_dps"][0] == pytest.approx(100 * 0.00875)
-    assert received[0]["accel_g"][2] == pytest.approx(16384 * 0.000061)
+    assert received[0]["accel_g"][2] == pytest.approx(16384 * FIFO_ACCEL_G_PER_LSB)
     assert instance.rate_status()["fifo"]["sets"] == 128
 
 

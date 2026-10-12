@@ -23,6 +23,7 @@ from typing import Any
 
 from gimbalctl.hardware.imu import IMU_ODR_HZ, ImuSample, vector_norm
 from gimbalctl.hardware.imu_fifo import (
+    FIFO_ACCEL_G_PER_LSB,
     ODR_NOMINAL_HZ,
     RAW_FLAG_GAP_BEFORE,
     RAW_RECORD_HEADER,
@@ -413,7 +414,7 @@ class SamplingMixin:
                     "odr_hz": self.rate_settings.odr_hz,
                     "set_period_seconds": period,
                     "gyro_dps_per_lsb": 0.00875,
-                    "accel_g_per_lsb": 0.000061,
+                    "accel_g_per_lsb": FIFO_ACCEL_G_PER_LSB if self.rate_settings.mode == "fifo" else 0.000061,
                     "sets": sets,
                     "fifo_overruns_total": self._fifo_stats["overruns"],
                 }) + "\n", encoding="utf-8")

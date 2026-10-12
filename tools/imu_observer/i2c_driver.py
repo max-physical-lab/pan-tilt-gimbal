@@ -13,7 +13,7 @@ from typing import Any
 from dataclasses import dataclass
 
 from gimbalctl.hardware.imu import ImuSample, decode_ready_sample
-from gimbalctl.hardware.imu_fifo import ImuRateSettings, decode_fifo_sets, sets_in
+from gimbalctl.hardware.imu_fifo import FIFO_ACCEL_FS_BITS, ImuRateSettings, decode_fifo_sets, sets_in
 from imu_observer.config import (
     CTRL1_XL,
     CTRL2_G,
@@ -138,7 +138,7 @@ class LSM6DS3:
             return dict(IMU_CONFIGURATION)
         return {
             CTRL3_C: IMU_CONFIGURATION[CTRL3_C],
-            CTRL1_XL: odr,
+            CTRL1_XL: odr | FIFO_ACCEL_FS_BITS,
             CTRL2_G: odr,
             FIFO_CTRL3: FIFO_NO_DECIMATION,
             FIFO_CTRL4: 0x00,
