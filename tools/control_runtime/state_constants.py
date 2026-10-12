@@ -68,6 +68,11 @@ CAN_RX_SILENCE_SECONDS = 0.25
 # the same bit time corrupt each other's data field; at a free-running 2 ms period against 500 Hz F5 the adapter lost the bus
 # (2026-10-12). Below this period the runtime does not enable auto-return.
 ENCODER_AUTO_RETURN_MIN_PERIOD_MS = 4
+# Slot polling (path field ``encoder_poll_hz``): the host asks for the encoder with the F5 frames, so the servos never talk
+# unasked. Measured soft-poll round trips (2026-10-12): p50 ~1.4 ms, p99 ~6 ms, so against 2 ms slots (500 Hz) a reply can
+# land after the next F5; one poll per 2-4 slots is the realistic ceiling there. Below 50 Hz the polling gains nothing over
+# the 20 ms timer poll it replaces.
+ENCODER_POLL_MIN_HZ = 50
 CAN_RX_CHECK_INTERVAL_SECONDS = 0.02
 # A forced recycle needs no drive acknowledgement, so drives that stay silent (unpowered, unwired) would
 # trigger one every few seconds: each further forced recycle waits twice as long, up to this.

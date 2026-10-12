@@ -53,8 +53,9 @@ class FakeState:
         self.calls.append(("motion_path_snapshot",))
         return {"status": "ok", "path": {"state": "running"}}
 
-    def set_planned_t_ref_path(self, waypoints, *, t_ref_seconds, update_rate_hz):
+    def set_planned_t_ref_path(self, waypoints, *, t_ref_seconds, update_rate_hz, encoder_poll_hz=None):
         self.calls.append(("motion_t_ref_path", waypoints, t_ref_seconds, update_rate_hz))
+        self.encoder_poll_hz = encoder_poll_hz
         return self.t_ref_result
 
     def set_latest_planned_pose(self, waypoints):
@@ -282,6 +283,23 @@ def test_motion_path_core_preserves_t_ref_conflict_and_routes_latest_target_to_o
         ("motion_dispatch", "/api/motion/position/path", 1),
         ("motion_stop", 1),
     ]
+
+
+def test_motion_path_start_forwards_a_valid_encoder_poll_rate_and_refuses_the_rest_before_the_state() -> None:
+    state = FakeState()
+    state.t_ref_result = {"status": "accepted", "path": {"state": "running"}}
+    operations = core.ControlOperations(state, {})
+    path = {"action": "start", "waypoints": [{"pan_degrees": 10, "tilt_degrees": -20}], "t_ref_seconds": 2.5, "update_rate_hz": 200}
+
+    assert operations("motion.path", {**path, "encoder_poll_hz": 100}, "motion-path-poll-01").http_status == HTTPStatus.OK
+    assert state.encoder_poll_hz == 100
+    assert operations("motion.path", {**path, "encoder_poll_hz": None}, "motion-path-poll-02").http_status == HTTPStatus.OK
+    assert state.encoder_poll_hz is None
+    calls_before = len(state.calls)
+    for bad in (True, 100.0, "100", 30, 400, 150):  # not an int, below the floor, above the rate, not a divisor
+        reply = operations("motion.path", {**path, "encoder_poll_hz": bad}, f"motion-path-bad-{bad!r}")
+        assert reply.http_status == HTTPStatus.BAD_REQUEST and "encoder_poll_hz" in reply.body["message"], bad
+    assert len(state.calls) == calls_before
 
 
 def test_motion_path_snapshot_is_an_allowlisted_read_operation() -> None:

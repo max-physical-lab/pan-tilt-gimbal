@@ -6,6 +6,7 @@ import errno
 import os
 from typing import Any
 
+from control_runtime.encoder_poll_grid import FeedbackSlotPolls
 from control_runtime.state_constants import F5_PACER_ENV
 from gimbalctl.can.bus import SlcanBus
 from gimbalctl.can.f5_pacer import F5Pacer
@@ -14,6 +15,8 @@ from gimbalctl.can.f5_pacer_protocol import F5PacerError
 
 class ApiStateF5StreamMixin:
     """F5 pacer lifecycle and paced stream management."""
+
+    _slot_polls: FeedbackSlotPolls | None = None  # created with the first path that polls on the grid
 
     def _start_f5_pacer(self, bus: SlcanBus) -> F5Pacer | None:
         """Spawn the F5 pacer child that becomes the bus's sole writer."""
@@ -56,6 +59,20 @@ class ApiStateF5StreamMixin:
                 reason="bus_dropped_with_frames_queued",
                 details={"nodes": sorted(orphaned)},
             )
+
+    def _set_slot_polling(self, every: int | None) -> None:
+        """Poll the encoders on every ``every``-th grid slot of the path just accepted (None: on the 20 ms timer instead).
+
+        The caller holds the position setpoint gate and has just had the runtime accept the path, so the stream cannot have
+        disarmed itself for an idle runtime in between (``PacedF5Stream.reset_grid`` takes the same gate).
+        """
+
+        if every is None:
+            self._f5_stream.disarm_slot_polls()
+            return
+        if self._slot_polls is None:
+            self._slot_polls = FeedbackSlotPolls(self.current_can_owner)
+        self._f5_stream.arm_slot_polls(self._slot_polls, every=every)
 
     def _fence_f5_stream(self) -> frozenset[int]:
         """Drop every queued paced F5 frame; return the nodes that had any."""

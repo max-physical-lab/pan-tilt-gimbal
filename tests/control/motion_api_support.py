@@ -263,6 +263,7 @@ class LoopPacer:
         self.hold = False
         self.fail_schedule: Exception | None = None
         self.running = True
+        self.on_emit = None  # called with each frame the stand-in "writes", in wire order (a servo answering a poll)
 
     def schedule(self, frames: list[StreamFrame]) -> None:
         if self.fail_schedule is not None:
@@ -276,7 +277,7 @@ class LoopPacer:
             self.fences.append(node_id)
             dropped = [frame for frame in self.pending if node_id is None or frame.node_id == node_id]
             self.pending = [frame for frame in self.pending if frame not in dropped]
-            self.fenced.extend(FrameReceipt(f.frame_id, f.node_id, STATUS_FENCED, 0, 0) for f in dropped)
+            self.fenced.extend(FrameReceipt(f.frame_id, f.node_id, STATUS_FENCED, 0, 0, kind=f.kind) for f in dropped)
 
     def drain_receipts(self) -> list[FrameReceipt]:
         now = time.monotonic_ns()
@@ -286,8 +287,11 @@ class LoopPacer:
                 return receipts
             due = [frame for frame in self.pending if frame.deadline_ns <= now]
             self.pending = [frame for frame in self.pending if frame.deadline_ns > now]
+        if self.on_emit is not None:
+            for frame in due:
+                self.on_emit(frame)
         return receipts + [
-            FrameReceipt(f.frame_id, f.node_id, STATUS_SENT, f.deadline_ns + 10_000, f.deadline_ns + 40_000)
+            FrameReceipt(f.frame_id, f.node_id, STATUS_SENT, f.deadline_ns + 10_000, f.deadline_ns + 40_000, kind=f.kind)
             for f in due
         ]
 

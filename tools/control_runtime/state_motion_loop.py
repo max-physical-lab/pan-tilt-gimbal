@@ -18,13 +18,13 @@ from control_runtime.state_constants import (
     POSITION_SPEED_FEEDBACK_TIMEOUT_SECONDS,
     SPEED_ACCELERATION,
 )
+from control_runtime.encoder_poll_grid import poll_on_timer
 from control_runtime.state_helpers import _next_due_position_speed_axis
 from gimbalctl.can.bus import SlcanBus
 from gimbalctl.can.errors import CanTimeout, GimbalCanError
 from gimbalctl.can.f5_pacer_stream import F5_PACER_REFILL_SECONDS
 from gimbalctl.can.owner_runtime import (
     CanOwnerRuntime,
-    encoder_poll_write_budget_seconds,
     read_raw_encoder_observation,
     send_position_setpoint,
 )
@@ -334,46 +334,9 @@ class ApiStateMotionLoopMixin:
                     feedback_axes = set(self.motion_runtime.axes_in_trajectory())
                     feedback_axes.update(awaiting_feedback)
 
-                    # Poll after the newest F5 writes. 0x35 requests have one
-                    # in-flight slot per axis. Poll writes are low priority and
-                    # receive only a fraction of the slack before the next F5.
-                    # If the budget is exhausted, skip/coalesce the query.
+                    # Timer polls after the newest F5 writes (axes the pacer polls on its grid are skipped by the feedback).
                     if owner is not None and owner.bus is bus and owner.running and feedback_axes:
-                        poll_budget_started_at = time.monotonic()
-                        seconds_until_next_tick = max(
-                            0.0,
-                            next_deadline + period_seconds - poll_budget_started_at,
-                        )
-                        poll_write_budget = encoder_poll_write_budget_seconds(
-                            motion_period_seconds=period_seconds,
-                            seconds_until_next_tick=seconds_until_next_tick,
-                            due_axis_count=len(feedback_axes),
-                        )
-                        if poll_write_budget > 0:
-                            poll_batch_deadline = (
-                                poll_budget_started_at + poll_write_budget * len(feedback_axes)
-                            )
-                            for node_id in sorted(feedback_axes):
-                                axis_deadline = min(
-                                    poll_batch_deadline,
-                                    time.monotonic() + min(
-                                        EXPERIMENT_CAN_WRITE_TIMEOUT,
-                                        poll_write_budget,
-                                    ),
-                                )
-                                try:
-                                    owner.request_encoder_poll_if_due(
-                                        node_id,
-                                        interval_seconds=ENCODER_FEEDBACK_POLL_INTERVAL_SECONDS,
-                                        write_timeout=min(
-                                            EXPERIMENT_CAN_WRITE_TIMEOUT,
-                                            poll_write_budget,
-                                        ),
-                                        deadline_monotonic=axis_deadline,
-                                    )
-                                except (GimbalCanError, OSError, TimeoutError, ValueError):
-                                    # F5 remains authoritative; polling is best effort.
-                                    continue
+                        poll_on_timer(owner, feedback_axes, period_seconds=period_seconds, next_deadline=next_deadline)
 
                     # Service the previous 0x32 request without waiting. The
                     # trajectory writer must never spend a 50 ms response

@@ -348,6 +348,7 @@ class PlannedMotionTelemetryMixin:
                 "source": sample.source,
                 "source_sequence": sample.sequence,
                 "stream_generation": stream_generation,
+                **sample.poll_trace_fields(),
                 "position_metrics_available": False,
                 "planner_feedback": False,
                 "encoder_velocity_degrees_per_second": (

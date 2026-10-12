@@ -179,15 +179,14 @@ class ControlOperations:
                     )
                 waypoints = state_helpers._parse_motion_waypoints(payload.get("waypoints"))
                 t_ref_seconds = state_helpers._parse_t_ref_seconds(payload.get("t_ref_seconds"))
-                update_rate_hz = payload.get("update_rate_hz")
-                if isinstance(update_rate_hz, bool) or not isinstance(update_rate_hz, int):
-                    raise ValueError("update_rate_hz must be an integer")
+                update_rate_hz, encoder_poll_hz = state_helpers._parse_path_rates(payload)
 
                 def action() -> dict[str, Any]:
                     return state.set_planned_t_ref_path(
                         waypoints,
                         t_ref_seconds=t_ref_seconds,
                         update_rate_hz=update_rate_hz,
+                        encoder_poll_hz=encoder_poll_hz,
                     )
 
             elif action_name == "retarget_latest":

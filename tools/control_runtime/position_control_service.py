@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from typing import Any, Protocol
 
 from gimbalctl.motion.operator_path import preview_operator_t_ref_path, start_operator_t_ref_path
+from control_runtime.encoder_poll_grid import poll_every_slots
 from control_runtime.speed_lease_registry import SpeedLeaseRegistry
 
 
@@ -67,6 +68,8 @@ class PositionControlServicePorts:
     set_t_ref_diagnostics: Callable[[dict[str, Any] | None], None]
     refresh_settled_feedback: Callable[[], None]
     axes: tuple[int, ...]
+    # Poll the encoders on every n-th F5 slot of the path just accepted (None: from the 20 ms timer); runs under the setpoint gate.
+    set_slot_polling: Callable[[int | None], None]
 
 
 class PositionControlService:
@@ -196,8 +199,10 @@ class PositionControlService:
         t_ref_seconds: float,
         update_rate_hz: int,
         experiment_session_id: str | None = None,
+        encoder_poll_hz: int | None = None,
     ) -> dict[str, Any]:
         ports = self._ports
+        poll_every = None if encoder_poll_hz is None else poll_every_slots(encoder_poll_hz, update_rate_hz)
         with ports.motor_command_gate:
             if ports.power_off_in_progress():
                 return {"status": "blocked", "reason": "motor_power_off_transition_in_progress"}
@@ -218,6 +223,9 @@ class PositionControlService:
                     t_ref_seconds=t_ref_seconds,
                     update_rate_hz=update_rate_hz,
                 )
+                if result.get("status") == "accepted":
+                    # Also clears the previous path's polling when this one asks for none.
+                    ports.set_slot_polling(poll_every)
             if result.get("status") == "blocked":
                 if "active targets cannot be retimed" in str(result.get("reason", "")):
                     result = {
@@ -232,6 +240,8 @@ class PositionControlService:
                         "available_action": "retarget_latest",
                     }
                 return result
+            # Echoed so that a client can tell a runtime that polls on the grid from one that ignores the field.
+            result = {**result, "encoder_poll_hz": encoder_poll_hz}
             path = result.get("path")
             if isinstance(path, dict):
                 ports.set_t_ref_diagnostics(dict(path))

@@ -146,6 +146,7 @@ ARTIFACT_PATHS = (
     "src/gimbalctl/encoder/auto_return_capture.py",
     "tools/control_runtime/can_bus_session.py",
     "tools/control_runtime/encoder_capture_coordinator.py",
+    "tools/control_runtime/encoder_poll_grid.py",
     "tools/control_runtime/speed_lease_registry.py",
     "tools/control_runtime/position_control_service.py",
     "tools/control_runtime/position_command_writer.py",

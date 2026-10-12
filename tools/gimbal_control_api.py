@@ -90,6 +90,7 @@ from control_runtime.state_helpers import (  # noqa: E402
     _fan_payload,
     _is_control_mutation_path,
     _parse_motion_waypoints,
+    _parse_path_rates,
     _parse_t_ref_seconds,
     _validate_axis,
     set_camera_power,
@@ -241,6 +242,7 @@ CONTROL_RUNTIME_ARTIFACT_PATHS = (
     ROOT / "src" / "gimbalctl" / "encoder" / "auto_return_capture.py",
     ROOT / "tools" / "control_runtime" / "can_bus_session.py",
     ROOT / "tools" / "control_runtime" / "encoder_capture_coordinator.py",
+    ROOT / "tools" / "control_runtime" / "encoder_poll_grid.py",
     ROOT / "tools" / "control_runtime" / "speed_lease_registry.py",
     ROOT / "tools" / "control_runtime" / "position_control_service.py",
     ROOT / "tools" / "control_runtime" / "position_command_writer.py",
@@ -1294,15 +1296,14 @@ class Handler(BaseHTTPRequestHandler):
                             "experiment_session_id is not accepted by the operator path API"
                         )
                     t_ref_seconds = _parse_t_ref_seconds(payload.get("t_ref_seconds"))
-                    update_rate_hz = payload.get("update_rate_hz")
-                    if isinstance(update_rate_hz, bool) or not isinstance(update_rate_hz, int):
-                        raise ValueError("update_rate_hz must be an integer")
+                    update_rate_hz, encoder_poll_hz = _parse_path_rates(payload)
 
                     def command() -> dict[str, Any]:
                         return self.state.set_planned_t_ref_path(
                             waypoints,
                             t_ref_seconds=t_ref_seconds,
                             update_rate_hz=update_rate_hz,
+                            encoder_poll_hz=encoder_poll_hz,
                         )
 
                 elif action_name == "retarget_latest":

@@ -15,6 +15,7 @@ from control_runtime.state_constants import (
     STATUS_REFRESH_INTERVAL,
     _CAMERA_STATUS_CACHE,
 )
+from control_runtime.encoder_poll_grid import poll_every_slots
 from gimbalctl.hardware.gpio import GpioState
 from gimbalctl.motion.axis_calibration import motor_rpm_to_platform_degrees_per_second, platform_scale_payload
 
@@ -133,6 +134,18 @@ def _parse_t_ref_seconds(raw_value: object) -> float:
     if not math.isfinite(value) or value <= 0.0:
         raise ValueError("t_ref_seconds must be a finite positive number")
     return value
+
+
+def _parse_path_rates(payload: dict[str, Any]) -> tuple[int, int | None]:
+    """``update_rate_hz`` and the optional ``encoder_poll_hz`` (absent or null: no slot polling) of a path start."""
+
+    update_rate_hz = payload.get("update_rate_hz")
+    if isinstance(update_rate_hz, bool) or not isinstance(update_rate_hz, int):
+        raise ValueError("update_rate_hz must be an integer")
+    encoder_poll_hz = payload.get("encoder_poll_hz")
+    if encoder_poll_hz is not None:
+        poll_every_slots(encoder_poll_hz, update_rate_hz)
+    return update_rate_hz, encoder_poll_hz
 
 
 def camera_status() -> dict[str, Any]:

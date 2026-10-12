@@ -4,7 +4,14 @@ import threading
 
 import pytest
 
-from gimbalctl.can.f5_pacer_constants import F5_PACER_PLAN_AHEAD_SECONDS, STATUS_ERROR, STATUS_FENCED, STATUS_SENT
+from gimbalctl.can.f5_pacer_constants import (
+    F5_PACER_PLAN_AHEAD_SECONDS,
+    KIND_F5,
+    KIND_POLL,
+    STATUS_ERROR,
+    STATUS_FENCED,
+    STATUS_SENT,
+)
 from gimbalctl.can.f5_pacer_protocol import F5PacerError, FrameReceipt, StreamFrame
 from gimbalctl.can.f5_pacer_stream import PacedF5Stream, encode_setpoint
 from gimbalctl.can.codec import absolute_motion_command, parse_slcan
@@ -31,7 +38,7 @@ class FakePacer:
     def fence(self, node_id: int | None) -> None:
         self.fences.append(node_id)
         dropped = [frame for frame in self.scheduled if node_id is None or frame.node_id == node_id]
-        self.receipts.extend(FrameReceipt(f.frame_id, f.node_id, STATUS_FENCED, 0, 0) for f in dropped)
+        self.receipts.extend(FrameReceipt(f.frame_id, f.node_id, STATUS_FENCED, 0, 0, kind=f.kind) for f in dropped)
         self.scheduled = [frame for frame in self.scheduled if frame not in dropped]
 
     def emit_until(self, now_ns: int, *, status: int = STATUS_SENT) -> list[StreamFrame]:
@@ -41,7 +48,7 @@ class FakePacer:
             started = frame.deadline_ns + 20_000
             self.receipts.append(
                 FrameReceipt(frame.frame_id, frame.node_id, status, started, started + 30_000,
-                             0 if status == STATUS_SENT else 5)
+                             0 if status == STATUS_SENT else 5, kind=frame.kind)
             )
         return due
 
@@ -305,3 +312,177 @@ def test_frames_due_soon_are_sent_before_the_rest_of_the_horizon_is_planned() ->
     assert len(batches) > 1 and len(batches[0]) == 1
     deadlines = [deadline for batch in batches for deadline in batch]
     assert deadlines == sorted(deadlines) and len(set(deadlines)) == len(deadlines)
+
+
+# -- slot polling -------------------------------------------------------------------------------------------------------
+
+QUERY = b"t00122A2\r"
+
+
+class FakePollPort:
+    def __init__(self) -> None:
+        self.reserved: list[tuple[int, int, int, int]] = []  # handle, node, wire deadline, next F5 deadline
+        self.confirmed: list[tuple[int, int]] = []
+        self.cancelled: list[tuple[int, bool]] = []
+        self.refused_nodes: set[int] = set()
+        self.raising_nodes: set[int] = set()
+
+    def reserve(self, node_id: int, *, wire_deadline_ns: int, next_f5_deadline_ns: int):
+        if node_id in self.raising_nodes:
+            raise RuntimeError("feedback service is not running")
+        if node_id in self.refused_nodes:
+            return None
+        handle = len(self.reserved)
+        self.reserved.append((handle, node_id, wire_deadline_ns, next_f5_deadline_ns))
+        return handle, QUERY
+
+    def confirm(self, handle: int, write_started_ns: int) -> None:
+        self.confirmed.append((handle, write_started_ns))
+
+    def cancel(self, handle: int, *, error: bool) -> None:
+        self.cancelled.append((handle, error))
+
+
+def polling_stream(every: int, **kwargs):
+    runtime, stream, pacer, clock = make_stream(**kwargs)
+    port = FakePollPort()
+    stream.arm_slot_polls(port, every=every)
+    return runtime, stream, pacer, clock, port
+
+
+def by_deadline(frames: list[StreamFrame]) -> dict[int, list[StreamFrame]]:
+    slots: dict[int, list[StreamFrame]] = {}
+    for frame in frames:
+        slots.setdefault(frame.deadline_ns, []).append(frame)
+    return slots
+
+
+def test_every_nth_slot_carries_one_poll_per_axis_behind_the_slots_f5_frames() -> None:
+    _runtime, stream, pacer, _clock, port = polling_stream(every=2)
+    stream.plan(period_seconds=PERIOD)
+    slots = by_deadline(pacer.scheduled)
+    for index, deadline in enumerate(sorted(slots)):
+        kinds = [(frame.kind, frame.node_id) for frame in slots[deadline]]
+        expected = [(KIND_F5, 1), (KIND_F5, 2)] + ([(KIND_POLL, 1), (KIND_POLL, 2)] if index % 2 == 0 else [])
+        assert kinds == expected, (index, kinds)  # submission order is wire order: every F5 first, then the queries
+    assert {frame.payload for frame in pacer.scheduled if frame.kind == KIND_POLL} == {QUERY}
+    assert all(wire == deadline and following == deadline + PERIOD_NS for _h, _n, wire, following in port.reserved
+               for deadline in [wire])
+    assert stream.poll_counts == {"planned": len(port.reserved), "skipped": 0, "errors": 0}
+    # Polls leave in the write of the F5 frames they follow: they never hold the drain barrier.
+    assert stream.inflight_nodes == frozenset({1, 2})
+    f5_only = [frame for frame in pacer.scheduled if frame.kind == KIND_F5]
+    pacer.scheduled = f5_only
+    pacer.emit_until(max(frame.deadline_ns for frame in f5_only))
+    stream.collect_receipts()
+    assert not stream.has_inflight()
+
+
+def test_without_arming_no_poll_is_planned() -> None:
+    _runtime, stream, pacer, _clock = make_stream()
+    stream.plan(period_seconds=PERIOD)
+    assert {frame.kind for frame in pacer.scheduled} == {KIND_F5}
+    assert not stream.slot_polling and stream.poll_counts == {"planned": 0, "skipped": 0, "errors": 0}
+
+
+def test_poll_receipts_settle_tickets_and_are_never_f5_failures() -> None:
+    runtime, stream, pacer, _clock, port = polling_stream(every=1, axes=(1,))
+    stream.plan(period_seconds=PERIOD)
+    polls = [frame for frame in pacer.scheduled if frame.kind == KIND_POLL]
+    sent, fenced = polls[0], polls[1:3]
+    pacer.scheduled = [sent, *fenced]  # only these three queries are still queued in the pacer
+    pacer.emit_until(sent.deadline_ns)
+    assert stream.collect_receipts() == []
+    assert port.confirmed == [(0, sent.deadline_ns + 20_000)]  # the pacer's real write time, not the deadline
+    pacer.fence(1)
+    assert stream.collect_receipts() == []
+    assert port.cancelled == [(1, False), (2, False)]  # never on the wire: no error, no quarantine
+    assert runtime.snapshot()["axes"]["1"]["f5_write_error_count"] == 0
+
+
+def test_a_failed_poll_write_cancels_the_ticket_as_an_error_without_failing_the_stream() -> None:
+    _runtime, stream, pacer, _clock, port = polling_stream(every=1, axes=(1,))
+    stream.plan(period_seconds=PERIOD)
+    first = min(frame.deadline_ns for frame in pacer.scheduled)
+    pacer.scheduled = [frame for frame in pacer.scheduled if frame.kind == KIND_POLL and frame.deadline_ns == first]
+    pacer.emit_until(first, status=STATUS_ERROR)
+    assert stream.collect_receipts() == []  # a poll is not an F5 failure: the next F5 write fails (and faults) on its own
+    assert port.cancelled == [(0, True)]
+
+
+def test_a_refused_or_failing_reservation_skips_only_that_poll() -> None:
+    _runtime, stream, pacer, _clock, port = polling_stream(every=1)
+    port.refused_nodes.add(1)
+    port.raising_nodes.add(2)
+    planned = stream.plan(period_seconds=PERIOD)
+    f5 = [frame for frame in pacer.scheduled if frame.kind == KIND_F5]
+    assert len(f5) == len(planned) > 0  # every F5 frame of every slot was scheduled regardless
+    assert not [frame for frame in pacer.scheduled if frame.kind == KIND_POLL]
+    slots = len(by_deadline(f5))
+    assert stream.poll_counts == {"planned": 0, "skipped": slots, "errors": slots}
+    assert stream.inflight_nodes == frozenset({1, 2})
+
+
+def test_fencing_the_axes_cancels_the_polls_queued_with_their_frames() -> None:
+    _runtime, stream, pacer, _clock, port = polling_stream(every=2)
+    stream.plan(period_seconds=PERIOD)
+    queued = len(port.reserved)
+    stream.fence_all()
+    stream.collect_receipts()
+    assert sorted(handle for handle, error in port.cancelled) == list(range(queued)) and not any(e for _h, e in port.cancelled)
+    assert not stream.has_inflight()
+    assert not stream._inflight_polls
+
+
+def test_rebinding_cancels_polls_the_lost_pacer_still_held() -> None:
+    _runtime, stream, _pacer, _clock, port = polling_stream(every=2)
+    stream.plan(period_seconds=PERIOD)
+    queued = len(port.reserved)
+    assert queued > 0
+    stream.bind(FakePacer())
+    assert sorted(handle for handle, _error in port.cancelled) == list(range(queued))
+
+
+def test_polls_that_never_got_a_receipt_are_dropped_quietly_not_held_forever() -> None:
+    _runtime, stream, pacer, clock, port = polling_stream(every=2)
+    stream.plan(period_seconds=PERIOD)
+    queued = len(port.reserved)
+    first_f5_receipts = [frame for frame in pacer.scheduled if frame.kind == KIND_F5]
+    pacer.scheduled = first_f5_receipts
+    pacer.emit_until(max(frame.deadline_ns for frame in first_f5_receipts))
+    clock.now_ns += 1_500 * MS
+    stream.collect_receipts()  # the F5 receipts all arrived; the polls' did not
+    assert sorted(handle for handle, _error in port.cancelled) == list(range(queued))
+    assert all(error for _handle, error in port.cancelled)
+
+
+def test_the_poll_cadence_follows_the_grid_across_a_stall() -> None:
+    _runtime, stream, pacer, clock, _port = polling_stream(every=4, axes=(1,))
+    stream.plan(period_seconds=PERIOD)
+    anchor = min(frame.deadline_ns for frame in pacer.scheduled)
+    clock.now_ns += 150 * MS
+    pacer.scheduled.clear()
+    stream.plan(period_seconds=PERIOD)
+    for deadline in (frame.deadline_ns for frame in pacer.scheduled if frame.kind == KIND_POLL):
+        assert (deadline - anchor) % (4 * PERIOD_NS) == 0
+
+
+def test_polling_ends_with_the_trajectory_and_cannot_outlive_an_idle_runtime() -> None:
+    runtime, stream, _pacer, clock, _port = polling_stream(every=2, axes=(1,))
+    stream.plan(period_seconds=PERIOD)
+    assert stream.slot_polling
+    while runtime.has_trajectory_in_progress():
+        runtime.step(PERIOD, now=clock.now_ns / 1e9)
+    stream.plan(period_seconds=PERIOD)
+    assert not stream.slot_polling
+    # Arming belongs right after the runtime accepted a path (under the gate); one armed for an idle runtime is dropped.
+    stream.arm_slot_polls(FakePollPort(), every=1)
+    stream.reset_grid()
+    assert not stream.slot_polling
+
+
+def test_arming_needs_a_whole_number_of_slots() -> None:
+    _runtime, stream, _pacer, _clock = make_stream()
+    for bad in (0, -1, True, 1.5):
+        with pytest.raises(ValueError):
+            stream.arm_slot_polls(FakePollPort(), every=bad)  # type: ignore[arg-type]

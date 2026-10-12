@@ -134,9 +134,6 @@ class ApiStatePositionReferenceMixin:
             finally:
                 self.io_lock.release()
 
-    def _position_control_can_enabled_snapshot(self) -> dict[int, bool | None]:
-        return self.can_enabled_snapshot()
-
     def can_enabled_snapshot(self) -> dict[int, bool | None]:
         with self._can_enabled_lock:
             return dict(self._can_enabled_cache)
@@ -163,7 +160,7 @@ class ApiStatePositionReferenceMixin:
                 experiment_gate=self._experiment_lock,
                 power_is_on=lambda: self.motor_power.read().logical_on,
                 power_off_in_progress=lambda: getattr(self, "_power_off_in_progress", False),
-                can_enabled_snapshot=self._position_control_can_enabled_snapshot,
+                can_enabled_snapshot=self.can_enabled_snapshot,
                 experiment_owner=lambda: (
                     self._experiment_session_id,
                     self._experiment_motion_mode,
@@ -175,6 +172,7 @@ class ApiStatePositionReferenceMixin:
                 set_t_ref_diagnostics=self._set_t_ref_path_diagnostics,
                 refresh_settled_feedback=self._refresh_settled_axis_feedback,
                 axes=tuple(AXES),
+                set_slot_polling=self._set_slot_polling,
             )
         )
 
@@ -253,12 +251,14 @@ class ApiStatePositionReferenceMixin:
         t_ref_seconds: float,
         update_rate_hz: int,
         experiment_session_id: str | None = None,
+        encoder_poll_hz: int | None = None,
     ) -> dict[str, Any]:
         return self.position_control_service.set_planned_t_ref_path(
             waypoints,
             t_ref_seconds=t_ref_seconds,
             update_rate_hz=update_rate_hz,
             experiment_session_id=experiment_session_id,
+            encoder_poll_hz=encoder_poll_hz,
         )
 
     def set_planned_position_update_rate(self, update_rate_hz: int) -> dict[str, Any]:

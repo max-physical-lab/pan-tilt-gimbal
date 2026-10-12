@@ -268,9 +268,7 @@ class GimbalFacade:
                             "experiment_session_id is not accepted by the operator path API"
                         )
                     waypoints = state_helpers._parse_motion_waypoints(payload.get("waypoints"))
-                    update_rate_hz = payload.get("update_rate_hz")
-                    if isinstance(update_rate_hz, bool) or not isinstance(update_rate_hz, int):
-                        raise ValueError("update_rate_hz must be an integer")
+                    update_rate_hz, encoder_poll_hz = state_helpers._parse_path_rates(payload)
                     control_payload = {
                         "action": "start",
                         "waypoints": [
@@ -280,6 +278,8 @@ class GimbalFacade:
                         "t_ref_seconds": state_helpers._parse_t_ref_seconds(payload.get("t_ref_seconds")),
                         "update_rate_hz": update_rate_hz,
                     }
+                    if encoder_poll_hz is not None:
+                        control_payload["encoder_poll_hz"] = encoder_poll_hz
                 elif action == "retarget_latest":
                     if "t_ref_seconds" in payload:
                         raise ValueError(

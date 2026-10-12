@@ -87,6 +87,7 @@ def make_service(*, power_on: bool = True, enabled: dict[int, bool | None] | Non
             set_t_ref_diagnostics=lambda value: state.__setitem__("diagnostics", value),
             refresh_settled_feedback=lambda: events.append("refresh_settled"),
             axes=(1, 2),
+            set_slot_polling=lambda every: events.append(f"slot_polling:{every}"),
         )
     )
     state["speed_lease_registry"] = lease_registry
@@ -228,3 +229,32 @@ def test_path_status_preserves_t_ref_diagnostics_and_already_at_target_shape() -
         "path": state["diagnostics"],
         "motion": {"coordinated_path": {"state": "idle"}, "axes": {}},
     }
+
+
+def test_t_ref_path_arms_slot_polling_inside_the_setpoint_gate_and_only_for_an_accepted_path(monkeypatch: pytest.MonkeyPatch) -> None:
+    service, _runtime, _state, events = make_service()
+    results = {"status": "accepted"}
+
+    monkeypatch.setattr(module, "start_operator_t_ref_path", lambda *_a, **_k: {**results, "path": {}})
+    path = {"t_ref_seconds": 2.0, "update_rate_hz": 200}
+    accepted = service.set_planned_t_ref_path([{1: 10.0, 2: 20.0}], **path, encoder_poll_hz=50)
+    assert accepted["encoder_poll_hz"] == 50  # echoed: a client can tell a runtime that took the field from one that ignored it
+    assert events[events.index("slot_polling:4") - 1] == "position:enter"  # 200 Hz / 50 Hz = every 4th slot
+    assert events[events.index("slot_polling:4") + 1] == "position:exit"
+
+    assert service.set_planned_t_ref_path([{1: 10.0, 2: 20.0}], **path)["encoder_poll_hz"] is None
+    assert events.count("slot_polling:None") == 1  # a path without polling clears the previous path's
+
+    events.clear()
+    for status in ("blocked", "already_at_target"):
+        results["status"] = status
+        service.set_planned_t_ref_path([{1: 10.0, 2: 20.0}], **path, encoder_poll_hz=100)
+    assert not any(event.startswith("slot_polling") for event in events)  # no trajectory, nothing to poll
+
+
+def test_t_ref_path_refuses_an_encoder_poll_rate_that_does_not_fit_the_grid_before_any_effect() -> None:
+    service, _runtime, _state, events = make_service()
+    for bad in (25, 150, 400, True, 100.0):
+        with pytest.raises(ValueError, match="encoder_poll_hz"):
+            service.set_planned_t_ref_path([{1: 10.0, 2: 20.0}], t_ref_seconds=2.0, update_rate_hz=200, encoder_poll_hz=bad)  # type: ignore[arg-type]
+    assert events == []

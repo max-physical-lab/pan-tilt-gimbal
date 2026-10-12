@@ -335,6 +335,20 @@ def test_pose_path_facade_uses_status_and_mutation_rpc_allowlist() -> None:
     assert client.calls[3][2] == "path-cancel-0001"
 
 
+def test_path_start_facade_forwards_encoder_poll_hz_and_refuses_a_bad_one_before_the_rpc() -> None:
+    client = FakeRpcClient({"http_status": 200, "body": {"status": "accepted"}, "runtime": {}})
+    facade = facade_module.GimbalFacade(client, {})
+    path = {"action": "start", "waypoints": [{"pan_degrees": 10, "tilt_degrees": -20}], "t_ref_seconds": 2.0, "update_rate_hz": 200}
+
+    assert facade.post("/api/motion/position/path", {**path, "encoder_poll_hz": 100}, "path-poll-00001", "100.64.0.8").status == HTTPStatus.OK
+    assert client.calls[-1][1]["encoder_poll_hz"] == 100
+    calls_before = len(client.calls)
+    for bad in (150, 25, 400, True, "100"):
+        reply = facade.post("/api/motion/position/path", {**path, "encoder_poll_hz": bad}, f"path-poll-bad-{bad!r}", "100.64.0.8")
+        assert reply.status == HTTPStatus.BAD_REQUEST and "encoder_poll_hz" in reply.body["message"], bad
+    assert len(client.calls) == calls_before
+
+
 def test_pose_path_facade_rejects_cancel_payload_fields_other_than_action() -> None:
     client = FakeRpcClient()
     facade = facade_module.GimbalFacade(client, {})
@@ -373,6 +387,7 @@ def test_real_facade_rpc_core_path_supports_t_ref_conflict_and_latest_wins_runti
     )
     state._speed_trace = _noop_speed_trace()
     state.motion_runtime = PlannedMotionRuntime()
+    state._f5_stream = facade_module.api.PacedF5Stream(state.motion_runtime, state._position_setpoint_gate)
     state._t_ref_path_diagnostics = None
     state.motor_power = SimpleNamespace(read=lambda: SimpleNamespace(logical_on=True))
     state.speed_claims = []
@@ -437,11 +452,14 @@ def test_real_facade_rpc_core_path_supports_t_ref_conflict_and_latest_wins_runti
                     "waypoints": [{"pan_degrees": 12, "tilt_degrees": 18}],
                     "t_ref_seconds": 2.0,
                     "update_rate_hz": 200,
+                    "encoder_poll_hz": 100,
                 },
                 "tref-path-integration-start",
             )
             assert start_status == HTTPStatus.OK
             assert started["status"] == "accepted"
+            assert started["encoder_poll_hz"] == 100  # the runtime says it took the field
+            assert state._f5_stream.slot_polling  # armed under the same admission that accepted the path
             assert state.motion_runtime.snapshot()["coordinated_path"]["state"] == "running"
 
             conflict_status, conflict = post_path(

@@ -20,7 +20,7 @@ LYRA_TARGET = "chenliangyu@100.99.30.38"
 RUNTIME_STATUS_HELPER = "tools/release/runtime_status.py"
 # Privileged status queries execute only this reviewed source payload. Updating
 # the helper requires a deliberate content-pin review in the same change.
-RUNTIME_STATUS_HELPER_SHA256 = "5da0811a69dc86b8cf94f1f29142fbae93a66ab5402dd834653a044e793c7d9d"
+RUNTIME_STATUS_HELPER_SHA256 = "c2f27bf930121f283c4954447dbe880d5e2ce2e1a0733374fd6d262d7c4d0401"
 # Status component ids that the release planner names differently.
 PLAN_COMPONENT_IDS = {"tft-status": "tft-status-deployer"}
 STATUS_SCHEMA = "pan-tilt-gimbal.release-status.v1"

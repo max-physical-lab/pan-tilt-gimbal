@@ -13,7 +13,7 @@ from control_runtime import state_constants
 from gimbalctl.can.errors import GimbalCanError
 
 
-def _owner(*, ages: dict[int, float], state: str = "enabled", bus=None):
+def _owner(*, ages: dict[int, float], state: str = "enabled", bus=None, slot_silence: dict[int, float] | None = None):
     now = time.monotonic()
     samples = {node: SimpleNamespace(received_at_monotonic=now - age, sequence=1) for node, age in ages.items()}
     feedback = SimpleNamespace(
@@ -21,6 +21,7 @@ def _owner(*, ages: dict[int, float], state: str = "enabled", bus=None):
         latest=lambda node_id: samples.get(node_id),
         node_to_axis={1: 1, 2: 2},
         samples=lambda *_args, **_kwargs: (),
+        slot_poll_silence=lambda node_id, _now: (slot_silence or {}).get(node_id),
     )
     return SimpleNamespace(
         encoder_feedback=feedback, bus=bus, running=True,
@@ -48,6 +49,21 @@ def test_a_silent_enabled_stream_faults_the_trajectory_and_arms_the_recycle() ->
     name, kwargs = api.events[-1]
     assert name == "can_rx_silent" and set(kwargs["details"]["silent_seconds"]) == {1}
     assert api._can_failure_streak >= state_constants.CAN_RECOVERY_FAILURES  # the next status sweep may replace the bus
+
+
+def test_a_grid_polled_axis_whose_queries_get_no_reply_faults_the_trajectory() -> None:
+    """With auto-return off (the point of grid polling) the stream is silent by design: only unanswered queries count."""
+
+    api = _streaming_api()
+    quiet = {"ages": {1: 5.0, 2: 5.0}, "state": "disabled"}  # old samples are normal between slot polls of a slow poll rate
+    api._check_can_rx_alive(_owner(**quiet, slot_silence={1: 0.012, 2: 0.012}))
+    assert api.events == []
+    api._can_rx_checked_at = 0.0
+    with pytest.raises(GimbalCanError, match="node 2"):
+        api._check_can_rx_alive(_owner(**quiet, slot_silence={1: 0.012, 2: 0.6}))
+    name, kwargs = api.events[-1]
+    assert name == "can_rx_silent" and set(kwargs["details"]["silent_seconds"]) == {2}
+    assert api._can_failure_streak >= state_constants.CAN_RECOVERY_FAILURES
 
 
 @pytest.mark.parametrize("state", ["disabled", "unknown", "uncertain"])

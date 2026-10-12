@@ -622,6 +622,7 @@ def test_control_runtime_artifact_closure_covers_api_imports_and_runtime_identit
         "tools/control_runtime/control_event_journal.py",
         "tools/control_runtime/speed_motion_trace.py",
         "tools/control_runtime/encoder_capture_coordinator.py",
+        "tools/control_runtime/encoder_poll_grid.py",
         "tools/control_runtime/speed_lease_registry.py",
         "tools/control_runtime/position_control_service.py",
         "tools/gimbal_control_api.py",

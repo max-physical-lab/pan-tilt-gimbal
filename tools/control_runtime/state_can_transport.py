@@ -88,7 +88,11 @@ class ApiStateCanTransportMixin:
                 "channel": channel,
                 "resolved_channel": resolved_channel,
                 "exclusive_claimed": bool(bus and getattr(bus, "exclusive_claimed", False)),
-                "f5_pacer": {"state": "inline"} if pacer is None else pacer.status(),
+                "f5_pacer": (
+                    {"state": "inline"}
+                    if pacer is None
+                    else {**pacer.status(), "slot_polls": dict(self._f5_stream.poll_counts)}
+                ),
             }
 
     def _note_adapter_bells(self, bus: Any, now: float) -> None:
@@ -112,7 +116,9 @@ class ApiStateCanTransportMixin:
         The F5 writes of a dead bus keep succeeding (they only reach the adapter's serial buffer) and the status sweep is
         suspended during motion, so without this the gimbal flies open loop until the path ends. Raises GimbalCanError,
         which the control loop turns into a stop of the streaming axes. Only axes in their trajectory are judged: the
-        settle phase after it legitimately pauses its rows.
+        settle phase after it legitimately pauses its rows. An axis the pacer polls on its grid is silent when queries
+        went out and nothing came back for that long (a poll the pacer never wrote does not count); an auto-return axis,
+        when its stream stopped.
         """
 
         now = time.monotonic()
@@ -124,11 +130,12 @@ class ApiStateCanTransportMixin:
         states = feedback.auto_return_states()
         silent: dict[int, float] = {}
         for node_id in self.motion_runtime.axes_in_trajectory():
+            age = feedback.slot_poll_silence(node_id, now)
             sample = feedback.latest(node_id)
-            if sample is not None and states.get(feedback.node_to_axis[node_id]) == "enabled":
+            if age is None and sample is not None and states.get(feedback.node_to_axis[node_id]) == "enabled":
                 age = now - sample.received_at_monotonic
-                if age > CAN_RX_SILENCE_SECONDS:
-                    silent[node_id] = round(age, 3)
+            if age is not None and age > CAN_RX_SILENCE_SECONDS:
+                silent[node_id] = round(age, 3)
         if not silent:
             return
         with self._transport_lock:

@@ -137,3 +137,14 @@ def test_can_transport_health_recovers_after_a_valid_axis_reply() -> None:
     assert payload["state"] == "ready"
     assert payload["failure_streak"] == 0
     assert payload["f5_pacer"] == {"state": "inline"}
+
+
+def test_can_transport_payload_adds_the_streams_poll_counters_to_the_pacers_status() -> None:
+    state = bare_state()
+    state._can_session.current_pacer = lambda: SimpleNamespace(status=lambda: {"state": "running", "polls_sent": 7})
+    state._f5_stream = SimpleNamespace(poll_counts={"planned": 9, "skipped": 2, "errors": 0})
+    assert state._can_transport_payload()["f5_pacer"] == {
+        "state": "running",
+        "polls_sent": 7,  # the child's count of queries it wrote ...
+        "slot_polls": {"planned": 9, "skipped": 2, "errors": 0},  # ... and what the stream scheduled or could not reserve
+    }

@@ -20,6 +20,13 @@ Axes with frames still queued are "draining": the loop must not start
 end-point readback, keepalive holds or idle handling for them until their
 last receipt arrived, because the drive is still receiving the path's last
 frames.
+
+Slot polling (``arm_slot_polls``): on every ``every``-th grid slot the stream also schedules one encoder query per axis
+that has an F5 frame in the slot, with the slot's deadline and submitted after all of the slot's F5 frames, so the pacer
+writes ``[F5 n1][F5 n2][poll n1][poll n2]`` in one write and the servos answer only when asked. The query is a ticket
+reserved through ``SlotPollPort`` at planning time; the pacer's receipt then confirms it (wire time) or cancels it (fenced,
+or the write failed). A refused reservation skips that poll only: polling never holds back, delays or fails an F5 frame,
+and polls are not in the drain barrier (they leave in the write of the F5 frames they follow).
 """
 
 from __future__ import annotations
@@ -35,7 +42,9 @@ from typing import Protocol
 from gimbalctl.can.f5_pacer_constants import (
     F5_PACER_FIRST_FRAME_MARGIN_SECONDS,
     F5_PACER_PLAN_AHEAD_SECONDS,
+    F5_PACER_POLL_OFFSET_NS,
     F5_PACER_REPLY_GRACE_SECONDS,
+    KIND_POLL,
     STATUS_FENCED,
     STATUS_SENT,
 )
@@ -66,6 +75,17 @@ class PacerPort(Protocol):
     def fence(self, node_id: int | None) -> None: ...
 
     def drain_receipts(self) -> list[FrameReceipt]: ...
+
+
+class SlotPollPort(Protocol):
+    """Where the stream gets the encoder queries it schedules with a slot's F5 frames, and tells what became of them."""
+
+    def reserve(self, node_id: int, *, wire_deadline_ns: int, next_f5_deadline_ns: int) -> tuple[object, bytes] | None:
+        """An opaque handle and the SLCAN bytes of the query, or None when this slot's poll is to be skipped."""
+
+    def confirm(self, handle: object, write_started_ns: int) -> None: ...
+
+    def cancel(self, handle: object, *, error: bool) -> None: ...
 
 
 def encode_setpoint(setpoint: PositionSetpoint) -> bytes:
@@ -106,10 +126,32 @@ class PacedF5Stream:
         # so its frames can never overtake the previous stream's tail.
         self._last_deadline_ns: int | None = None
         self.missed_slots = 0
+        # Slot polling: one query per axis on every ``_poll_every``-th slot (0: off), see the module docstring.
+        self._poll_port: SlotPollPort | None = None
+        self._poll_every = 0
+        self._slot_index = 0
+        self._inflight_polls: dict[int, tuple[object, int]] = {}  # frame id -> (port handle, deadline ns), oldest first
+        self.poll_counts = {"planned": 0, "skipped": 0, "errors": 0}
 
     @property
     def bound(self) -> bool:
         return self._pacer is not None
+
+    @property
+    def slot_polling(self) -> bool:
+        return self._poll_every > 0
+
+    def arm_slot_polls(self, port: SlotPollPort, *, every: int) -> None:
+        """Poll on every ``every``-th slot of the streams planned from now on (the caller holds the setpoint gate)."""
+
+        if isinstance(every, bool) or not isinstance(every, int) or every < 1:
+            raise ValueError("slot polling needs a whole number of slots per poll")
+        self._poll_port, self._poll_every, self._slot_index = port, every, 0
+
+    def disarm_slot_polls(self) -> None:
+        """Stop scheduling polls; those already scheduled still leave and their receipts are still settled."""
+
+        self._poll_every = 0
 
     @property
     def inflight_nodes(self) -> frozenset[int]:
@@ -131,6 +173,7 @@ class PacedF5Stream:
         orphaned = self.inflight_nodes
         self._pacer = pacer
         self._inflight.clear()
+        self._cancel_polls(error=False)  # the old pacer's queries are gone with it: no reply is owed
         self._next_deadline_ns = None
         self._last_deadline_ns = None
         return orphaned
@@ -147,6 +190,9 @@ class PacedF5Stream:
             return []
         failures: list[FrameReceipt] = []
         for receipt in self._pacer.drain_receipts():
+            if receipt.kind == KIND_POLL:
+                self._settle_poll(receipt)
+                continue
             entry = self._inflight.pop(receipt.frame_id, None)
             if entry is None:
                 continue
@@ -187,7 +233,41 @@ class PacedF5Stream:
         oldest_ns = min((deadline for _setpoint, deadline in self._inflight.values()), default=None)
         if oldest_ns is not None and self._clock_ns() - oldest_ns > self._overdue_ns:
             raise F5PacerError(errno.ETIMEDOUT, "F5 pacer receipt is overdue")
+        self._cancel_polls(error=True, older_than_ns=self._clock_ns() - self._overdue_ns)
         return failures
+
+    def _settle_poll(self, receipt: FrameReceipt) -> None:
+        """What the pacer did with a poll becomes its ticket's fate; never an error of the F5 stream."""
+
+        held = self._inflight_polls.pop(receipt.frame_id, None)
+        if held is None or self._poll_port is None:
+            return
+        try:
+            if receipt.status == STATUS_SENT:
+                self._poll_port.confirm(held[0], receipt.write_started_ns)
+            else:
+                self._poll_port.cancel(held[0], error=receipt.status != STATUS_FENCED)
+        except Exception:  # polling is best effort and must not fault the F5 stream
+            self.poll_counts["errors"] += 1
+
+    def _cancel_polls(self, *, error: bool, older_than_ns: int | None = None) -> None:
+        """Cancel tickets of polls that will get no receipt (all of them, or those scheduled before ``older_than_ns``)."""
+
+        polls = self._inflight_polls
+        while polls:
+            frame_id, (_handle, deadline_ns) = next(iter(polls.items()))
+            if older_than_ns is not None and deadline_ns >= older_than_ns:
+                return
+            self._release_poll(frame_id, error=error)
+
+    def _release_poll(self, frame_id: int, *, error: bool) -> None:
+        held = self._inflight_polls.pop(frame_id, None)
+        if held is None or self._poll_port is None:
+            return
+        try:
+            self._poll_port.cancel(held[0], error=error)
+        except Exception:  # see _settle_poll
+            self.poll_counts["errors"] += 1
 
     def fence_inactive_axes(self) -> frozenset[int]:
         """Fence queued frames of axes that left every streaming state."""
@@ -221,6 +301,16 @@ class PacedF5Stream:
         """
 
         self._next_deadline_ns = None
+        self._disarm_polls_if_idle()
+
+    def _disarm_polls_if_idle(self) -> None:
+        """A path's polling ends with its streaming. The gate orders this against ``arm_slot_polls``, which runs under it
+        right after the runtime accepted a path: either the path is already in progress here, or the arming follows."""
+
+        if self._poll_every:
+            with self._gate:
+                if not self._runtime.has_trajectory_in_progress():
+                    self._poll_every = 0
 
     def plan(self, *, period_seconds: float) -> list[PositionSetpoint]:
         """Plan and submit every grid deadline inside the horizon."""
@@ -230,6 +320,7 @@ class PacedF5Stream:
         if not self._runtime.has_trajectory_in_progress():
             # A new stream (path start, endpoint correction) re-anchors.
             self._next_deadline_ns = None
+            self._disarm_polls_if_idle()
             return []
         period_ns = round(period_seconds * 1e9)
         now_ns = self._clock_ns()
@@ -237,12 +328,14 @@ class PacedF5Stream:
         step_ns = period_ns
         if self._next_deadline_ns is None:
             self._next_deadline_ns = earliest_ns
+            self._slot_index = 0
             if self._last_deadline_ns is not None:
                 self._next_deadline_ns = max(earliest_ns, self._last_deadline_ns + period_ns)
         elif self._next_deadline_ns < earliest_ns:
             # The loop stalled past the horizon: these grid slots are gone.
             missed = math.ceil((earliest_ns - self._next_deadline_ns) / period_ns)
             self._next_deadline_ns += missed * period_ns
+            self._slot_index += missed  # the poll cadence follows the grid, not the slots that were planned
             step_ns = (missed + 1) * period_ns
             self.missed_slots += missed
             self._runtime.note_missed_deadline(missed)
@@ -261,6 +354,9 @@ class PacedF5Stream:
                     frame_id = next(self._frame_ids)
                     self._inflight[frame_id] = (setpoint, deadline_ns)
                     pending.append(StreamFrame(frame_id, setpoint.node_id, deadline_ns, encode_setpoint(setpoint)))
+                if self._poll_every and self._slot_index % self._poll_every == 0:
+                    pending.extend(self._plan_slot_polls(setpoints, deadline_ns, period_ns))
+                self._slot_index += 1
                 planned.extend(setpoints)
                 self._next_deadline_ns = deadline_ns + period_ns
                 step_ns = period_ns
@@ -275,8 +371,35 @@ class PacedF5Stream:
             # them from the drain barrier.
             for frame in pending:
                 self._inflight.pop(frame.frame_id, None)
+                self._release_poll(frame.frame_id, error=False)
             raise
         return planned
+
+    def _plan_slot_polls(self, setpoints: list[PositionSetpoint], deadline_ns: int, period_ns: int) -> list[StreamFrame]:
+        """The slot's polls: one per axis with an F5 frame in it, after all F5 frames. Never raises, never delays an F5."""
+
+        port = self._poll_port
+        wire_ns = deadline_ns + F5_PACER_POLL_OFFSET_NS
+        polls: list[StreamFrame] = []
+        for setpoint in setpoints:
+            try:
+                reserved = (
+                    None
+                    if port is None
+                    else port.reserve(setpoint.node_id, wire_deadline_ns=wire_ns, next_f5_deadline_ns=deadline_ns + period_ns)
+                )
+            except Exception:  # a poll that cannot be reserved is skipped; the slot's F5 frames go out regardless
+                self.poll_counts["errors"] += 1
+                continue
+            if reserved is None:
+                self.poll_counts["skipped"] += 1
+                continue
+            handle, payload = reserved
+            frame_id = next(self._frame_ids)
+            self._inflight_polls[frame_id] = (handle, deadline_ns)
+            self.poll_counts["planned"] += 1
+            polls.append(StreamFrame(frame_id, setpoint.node_id, wire_ns, payload, KIND_POLL))
+        return polls
 
     def _submit(self, frames: list[StreamFrame]) -> None:
         assert self._pacer is not None

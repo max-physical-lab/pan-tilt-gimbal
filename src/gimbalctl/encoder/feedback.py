@@ -25,6 +25,7 @@ from gimbalctl.encoder.feedback_models import (
     EncoderSample,
     FeedbackMetrics,
     PollTicket,
+    SlotPollState,
 )
 from gimbalctl.encoder.feedback_polling import EncoderFeedbackPollMixin, _PendingPoll
 
@@ -59,6 +60,7 @@ class _AxisState:
     auto_return_last_sample_monotonic: float | None = None
     auto_return_periods: deque[float] = field(default_factory=lambda: deque(maxlen=1024))
     last_error: str | None = None
+    slot: SlotPollState = field(default_factory=SlotPollState)  # encoder_poll_hz: polls the pacer writes
 
 
 class EncoderFeedback(EncoderFeedbackPollMixin, EncoderFeedbackAutoReturnMixin):
@@ -382,6 +384,7 @@ class EncoderFeedback(EncoderFeedbackPollMixin, EncoderFeedbackAutoReturnMixin):
                         else None
                     ),
                     last_error=state.last_error,
+                    **state.slot.metric_fields(now),
                 )
         return FeedbackMetrics(receive=self.dispatcher.metrics(), axes=axis_metrics)
 
@@ -401,6 +404,7 @@ class EncoderFeedback(EncoderFeedbackPollMixin, EncoderFeedbackAutoReturnMixin):
             state = self._axis_state[axis]
             self._expire_poll_locked(state, received_at)
             ticket: PollTicket | None = None
+            outstanding = 0
             if state.auto_return_state in {"unknown", "uncertain"}:
                 # A 0x35 frame in these states can be a stale auto-return
                 # frame. Never consume a polling ticket or report its source
@@ -410,6 +414,13 @@ class EncoderFeedback(EncoderFeedbackPollMixin, EncoderFeedbackAutoReturnMixin):
                 source = "unknown"
             elif state.auto_return_state == "enabled":
                 source = "auto_return"
+            elif state.slot.polls:
+                ticket, outstanding = self._claim_slot_poll_locked(state, received_at)
+                if ticket is None:
+                    source = "unsolicited"  # none of the slot polls was on the wire yet: this frame answers none of them
+                else:
+                    state.poll_responses += 1
+                    source = "poll"
             elif state.pending_poll is not None:
                 ticket = state.pending_poll.ticket
                 state.pending_poll = None
@@ -449,12 +460,16 @@ class EncoderFeedback(EncoderFeedbackPollMixin, EncoderFeedbackAutoReturnMixin):
                     poll_requested_at_monotonic_ns=(
                         ticket.requested_at_monotonic_ns if ticket else None
                     ),
+                    poll_next_f5_deadline_ns=ticket.next_f5_deadline_ns if ticket else None,
+                    poll_outstanding=outstanding,
                 )
             )
             state.last_sample_monotonic = received_at
+            state.slot.unanswered_since = None
             state.last_error = None
 
     def _expire_poll_locked(self, state: _AxisState, now: float) -> None:
+        self._expire_slot_polls_locked(state, now)
         pending = state.pending_poll
         if pending is None:
             return
