@@ -141,6 +141,8 @@ class HttpGimbal:
             return CanCounters(
                 (started + self.clock()) / 2.0, int(pacer["frames_sent"]), int(pacer["relayed_writes"]),
                 int(receive["received_frames"]), int(receive["unrelated_frames"]),
+                int(receive.get("receive_errors") or 0), int(receive.get("invalid_frames") or 0),
+                int((status["encoder_feedback"].get("adapter") or {}).get("bell") or 0),
             )
         except (ApiError, KeyError, TypeError, ValueError):
             return None

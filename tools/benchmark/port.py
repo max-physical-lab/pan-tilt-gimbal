@@ -46,6 +46,9 @@ class CanCounters:
     relayed_frames: int  # every other write the owner relayed to the pacer (polls, holds, setup)
     rx_frames: int  # every frame received from the bus
     rx_unrelated: int  # received frames nobody asked for
+    rx_errors: int = 0  # reads of the adapter that failed
+    rx_invalid: int = 0  # received lines that were not a valid frame
+    adapter_bell: int = 0  # BELLs the SLCAN adapter sent: it rejected something
 
 
 class GimbalPort(Protocol):

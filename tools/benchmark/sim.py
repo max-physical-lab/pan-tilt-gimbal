@@ -10,6 +10,7 @@ a gyro/accelerometer stream, optional injected ripple, and motor power that grow
 from __future__ import annotations
 
 import math
+from bisect import bisect_right
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -24,6 +25,7 @@ IMU_PERIOD_S = 1.0 / 52.8
 HOLD_PERIOD_S = 0.5  # the runtime re-sends the last target this often once the path has ended
 HOLD_FOR_S = 2.0
 STEP_S = 0.001
+POLL_PERIOD_MS = 20  # the runtime's own encoder poll while no auto-return is configured
 SETTLE_S = 0.3
 RAW_OFFSET_COUNTS = {1: 123456, 2: -98765}
 GYRO_BIAS_DPS = (2.0, -5.6, -2.9)
@@ -36,6 +38,8 @@ class SimGimbal:
     ripple_deg: float = 0.0
     ripple_hz: float = 30.0
     powered: bool = True
+    bus_dies_at_s: float | None = None  # seconds into the path after which no 0x35 frame arrives any more; F5 writes keep "succeeding", as on the real bus
+    stream_ends_with_path: bool = False  # like the runtime, which traces 0x35 rows only while an axis moves or settles
     now: float = 1000.0
     log: list[str] = field(default_factory=list)
 
@@ -52,11 +56,12 @@ class SimGimbal:
         self._path_started = False
         self._imu_on = False
         self._enc_rows: dict[int, list] = {1: [], 2: []}
+        self._enc_counted = {1: 0, 2: 0}  # the receiver numbers every 0x35 frame it gets, traced or not, and never restarts
         self._cmd_rows: dict[int, list] = {1: [], 2: []}
         self._imu_rows: list[dict[str, Any]] = []
         self._next_enc = self._next_cmd = self._next_imu = self.now
         self._hold_until = self._next_hold = 0.0
-        self._f5_frames = self._relayed_frames = self._rx_frames = 0  # modelled bus traffic: every F5 is acknowledged by a reply frame
+        self._f5_frames = self._relayed_frames = self._rx_frames = 0  # modelled bus traffic: the servos answer no F5, so the received frames are the 0x35 stream
         self._power = PowerReading(self.now, {1: 2.0, 2: 4.0})
 
     # -- time --------------------------------------------------------------------------------------------------
@@ -83,22 +88,27 @@ class SimGimbal:
         if self.now >= self._next_cmd:
             self._next_cmd += self._command_period_s
             if self._planner is not None:
-                progress = (self.now - self._t0) / self._planner.duration_seconds
-                self._command("sim-path", progress)
+                elapsed = self.now - self._t0
+                self._command("sim-path", elapsed / self._planner.duration_seconds, segment=self._segment(elapsed))
         if self.now >= self._next_hold and self.now <= self._hold_until and self._planner is None:
             self._next_hold += HOLD_PERIOD_S
             self._command(None, None, hold=True)
         if self.now >= self._next_enc:
-            self._next_enc += min((ms for ms in self._auto_return.values() if ms), default=4) / 1000.0
+            streaming = any(self._auto_return.values())  # without auto-return the runtime polls each axis on its own 20 ms timer
+            self._next_enc += min((ms for ms in self._auto_return.values() if ms), default=POLL_PERIOD_MS) / 1000.0
             for axis, node in enumerate(AXES):
-                if not self._auto_return[node] or not self._path_started:  # the runtime traces 0x35 rows only from the first path on
+                if (streaming and not self._auto_return[node]) or self._bus_dead() or self._stream_ended():
+                    continue
+                self._enc_counted[node] += 1
+                if not self._path_started:  # the runtime traces 0x35 rows only from the first path on
                     continue
                 degrees = float(self._plant[axis]) + self.ripple_deg * math.sin(2 * math.pi * self.ripple_hz * self.now)
                 counts = round(degrees * GEAR_RATIO[node] / 360.0 * COUNTS_PER_MOTOR_REV) + RAW_OFFSET_COUNTS[node]
                 self._rx_frames += 1
                 self._enc_rows[node].append({
                     "sequence": len(self._enc_rows[node]) + 1, "sample_kind": "raw_encoder_0x35_telemetry", "status": "ok",
-                    "monotonic": self.now, "raw_encoder_counts_0x35": counts, "stream_generation": 1,
+                    "monotonic": self.now, "raw_encoder_counts_0x35": counts, "source_sequence": self._enc_counted[node], "stream_generation": 1,
+                    "source": "auto_return" if streaming else "poll",
                 })
         if self._imu_on and self.now >= self._next_imu:
             self._next_imu += IMU_PERIOD_S
@@ -110,16 +120,28 @@ class SimGimbal:
         speed = np.abs(self._vel)
         self._power = PowerReading(self.now, {n: 2.0 * n + 0.01 * speed[n - 1] for n in AXES})
 
-    def _command(self, path_id: str | None, progress: float | None, *, hold: bool = False) -> None:
+    def _bus_dead(self) -> bool:
+        return self.bus_dies_at_s is not None and self._path_started and self.now >= self._t0 + self.bus_dies_at_s
+
+    def _stream_ended(self) -> bool:
+        return self.stream_ends_with_path and self._path_started and self._planner is None and self.now >= self._settle_until
+
+    def _segment(self, elapsed: float) -> tuple[int, int]:
+        """The runtime's own labelling: the index of the planner segment holding ``elapsed`` and the segment count."""
+        bounds = np.cumsum(self._planner.segment_durations).tolist()
+        return min(len(bounds) - 1, bisect_right(bounds, elapsed)), len(bounds)
+
+    def _command(self, path_id: str | None, progress: float | None, *, hold: bool = False, segment: tuple[int, int] | None = None) -> None:
         if hold:
             self._relayed_frames += len(AXES)
         else:
             self._f5_frames += len(AXES)
-        self._rx_frames += len(AXES)
         for axis, node in enumerate(AXES):
             row = {
                 "sequence": len(self._cmd_rows[node]) + 1, "monotonic": self.now, "position_degrees": float(self._pose[axis]),
-                "path_id": path_id, "path_progress_normalized": progress,
+                "path_id": path_id, "path_progress_normalized": progress, "can_write_duration_ms": 0.05,
+                "path_segment_index": None if segment is None else segment[0], "path_segment_count": None if segment is None else segment[1],
+                "write_status": "success", "write_error_type": None, "write_error_message": None, "stale_generation_at_completion": False,
             }
             self._cmd_rows[node].append(row | {"hold": True} if hold else row)
 
@@ -149,6 +171,8 @@ class SimGimbal:
     def path_state(self) -> str | None:
         if self._planner is not None:
             return "running"
+        if self._bus_dead():  # like the runtime, which notices only once the path is over
+            return "fault"
         return "awaiting_encoder_settle" if self.now < self._settle_until else None
 
     def encoder_rows(self, node: int, after: int):
@@ -202,6 +226,8 @@ class SimGimbal:
         self._enabled[node] = True
 
     def set_encoder_auto_return(self, node: int, period_ms: int) -> None:
+        if self._bus_dead():
+            raise BenchmarkError("sim: HTTP 503: drive reconcile is backing off after an unanswered attempt")
         self._auto_return[node] = period_ms
 
     def capture_reference(self, node: int) -> None:
@@ -218,6 +244,8 @@ class SimGimbal:
     def release(self, node: int) -> None:
         if self._planner is not None:
             raise BenchmarkError("sim: axis still moving")
+        if self._bus_dead():
+            raise BenchmarkError("sim: HTTP 409: axis is in fault")
         self._ref[node] = False
 
 

@@ -25,12 +25,13 @@ def test_occupation_is_the_recorded_frames_times_their_lengths() -> None:
     summary, out = analyze(record, path_start := 2.0, duration, {k: {n: v - path_start for n, v in d.items()} for k, d in series.items()})
     assert path_start == 2.0
     path, rest = summary["path"], summary["rest"]
-    assert path["nominal_pct_mean"] == pytest.approx((400 * 111 + 400 * 71 + 500 * 111) / BITRATE_BPS * 100.0, rel=0.01)
-    assert path["worst_case_pct_mean"] == pytest.approx((400 * 135 + 400 * 85 + 500 * 135) / BITRATE_BPS * 100.0, rel=0.01)
-    assert path["nominal_pct_mean_by_frame"] == pytest.approx({"f5_write": 8.88, "f5_reply": 5.68, "auto_return": 11.1}, rel=0.01)
-    assert path["frames_per_s"] == pytest.approx({"f5_write": 400.0, "f5_reply": 400.0, "auto_return": 500.0}, rel=0.01)
+    assert path["nominal_pct_mean"] == pytest.approx((400 * 111 + 500 * 111) / BITRATE_BPS * 100.0, rel=0.01)
+    assert path["worst_case_pct_mean"] == pytest.approx((400 * 135 + 500 * 135) / BITRATE_BPS * 100.0, rel=0.01)
+    assert path["nominal_pct_mean_by_frame"] == pytest.approx({"f5_write": 8.88, "auto_return": 11.1}, rel=0.01)
+    assert path["frames_per_s"] == pytest.approx({"f5_write": 400.0, "auto_return": 500.0}, rel=0.01)
     assert rest["nominal_pct_mean"] == pytest.approx(500 * 111 / BITRATE_BPS * 100.0, rel=0.01) and rest["frames_per_s"]["f5_write"] == 0.0
-    assert np.all(out["total_worst"] >= out["total_nominal"]) and summary["window_s"] == WINDOW_S and summary["f5_replies_are_modelled"]
+    assert np.all(out["total_worst"] >= out["total_nominal"]) and summary["window_s"] == WINDOW_S
+    assert "f5_reply" not in summary["model_data_bytes"]  # the servos answer no F5 (response mode none): there is nothing to model
 
 
 def test_the_traffic_settings_move_the_occupation_the_way_the_frame_rates_say() -> None:
@@ -39,7 +40,7 @@ def test_the_traffic_settings_move_the_occupation_the_way_the_frame_rates_say() 
         return analyze(record, 0.0, duration, series)[0]["path"]["nominal_pct_mean"]
 
     base = occupation(200.0, 250.0)
-    assert occupation(400.0, 250.0) - base == pytest.approx(400 * (111 + 71) / BITRATE_BPS * 100.0, rel=0.03)  # 200 Hz more F5 on two axes
+    assert occupation(400.0, 250.0) - base == pytest.approx(400 * 111 / BITRATE_BPS * 100.0, rel=0.03)  # 200 Hz more F5 on two axes
     assert occupation(200.0, 500.0) - base == pytest.approx(500 * 111 / BITRATE_BPS * 100.0, rel=0.03)  # 250 Hz more auto-return on two axes
 
 

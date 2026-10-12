@@ -4,6 +4,9 @@
   gimbal_benchmark.py run --t-ref 8 --points 12 --simulate      virtual-time model, no hardware
   gimbal_benchmark.py run --t-ref 8 --points 12 --execute       MOVES THE REAL GIMBAL
   gimbal_benchmark.py analyze benchmark_runs/<record>.json      redo the analysis and graphs of a recorded run
+  gimbal_benchmark.py soak --seconds 30 --f5-hz 500 --auto-return-hz 250 --execute
+                                                                the CAN bus under a chosen F5/encoder load, on a path that
+                                                                barely moves (0.1 deg out and back); judges the bus, not the motion
 
 Two inputs shape the motion and nothing else does:
   --t-ref   seconds a half turn (pi rad on the unit sphere) takes: the control runtime's target-position time scale
@@ -12,10 +15,14 @@ Two inputs shape the motion and nothing else does:
 Two settings control the traffic on the CAN bus, not the motion:
   --auto-return-hz  how often each servo streams its encoder (0x35); the servo repeats every whole millisecond, so 1000/n Hz
   --f5-hz           how often the Pi writes an F5 position target per axis while a path runs (100, 200, 300, 400, 500)
-and the record observes the bus occupation (share of 500 kbit/s) from the Pi's frame counters.
+and the record observes the bus occupation (share of 500 kbit/s) from the Pi's frame counters. A real run refuses an
+auto-return faster than 250 Hz: below a 4 ms period the servo's frames collide with the F5 frames on the shared CAN ID.
 
 The points are joined into one path by the control runtime's own planner (the same code its target-position mode
 runs), so there is no speed, acceleration or jerk setting here.
+
+Exit codes: 0 the run completed and its data is valid; 2 refused before anything moved; 3 the run aborted or its data is
+invalid (the record and, where possible, its analysis are still written); 130 interrupted.
 
 Pipeline, one stem per run (<out>/gimbal-benchmark-<time>-tref<T>-n<N>):
   <stem>.json                    the record: plan plus the complete encoder, F5 command, IMU and motor-power series
@@ -40,6 +47,7 @@ from benchmark.points import MAX_POINTS
 from benchmark.port import BenchmarkError
 from benchmark.runner import DEFAULT_AUTO_RETURN_HZ, DEFAULT_F5_HZ, run_benchmark
 from benchmark.sim import SimGimbal
+from benchmark.soak import MAX_SECONDS, MIN_SECONDS, analyze_soak, format_soak, is_soak, run_soak
 
 DEFAULT_OUT = Path("benchmark_runs")
 
@@ -61,6 +69,21 @@ def _parser() -> argparse.ArgumentParser:
     run.add_argument("--power-url", default=DEFAULT_POWER_URL, help="power monitor API ('none' disables)")
     run.add_argument("--imu-ssh", default=None, metavar="USER@HOST", help="ssh target that can reach the Pi's loopback IMU stream (default: the control host)")
     run.add_argument("--no-analyze", action="store_true", help="stop after writing the record")
+    soak = sub.add_parser(
+        "soak", help="load the CAN bus with F5 and encoder traffic and judge it",
+        description="Stream F5 at --f5-hz and the encoder at --auto-return-hz over a path that moves 0.1 deg, for --seconds, and report whether the bus carried it.",
+    )
+    soak.add_argument("--seconds", type=float, required=True, metavar="SECONDS", help=f"soak time, {MIN_SECONDS:g}..{MAX_SECONDS:g}")
+    soak_mode = soak.add_mutually_exclusive_group(required=True)
+    soak_mode.add_argument("--simulate", action="store_true", help="use the virtual-time model (no hardware)")
+    soak_mode.add_argument("--execute", action="store_true", help="MOVE THE REAL GIMBAL (0.1 deg)")
+    soak.add_argument("--f5-hz", type=int, default=DEFAULT_F5_HZ, metavar="HZ", help="F5 update frequency per axis: 100, 200, 300, 400 or 500")
+    soak.add_argument("--auto-return-hz", type=float, default=0.0, metavar="HZ", help="encoder auto-return frequency per axis, 1000/n Hz; 0 (default) leaves the runtime's own polling")
+    soak.add_argument("--allow-unsafe-auto-return", action="store_true", help="accept an auto-return faster than 250 Hz (it took the real bus down on 2026-10-12)")
+    soak.add_argument("--out", type=Path, default=DEFAULT_OUT, help="output .json file, or a directory (default: benchmark_runs/)")
+    soak.add_argument("--url", default=DEFAULT_CONTROL_URL, help="control API")
+    soak.add_argument("--power-url", default=DEFAULT_POWER_URL, help="power monitor API ('none' disables)")
+    soak.add_argument("--imu-ssh", default=None, metavar="USER@HOST", help="ssh target that can reach the Pi's loopback IMU stream (default: the control host)")
     ana = sub.add_parser("analyze", help="metrics and graphs of a recorded run")
     ana.add_argument("record", type=Path, help="a record written by `run`")
     ana.add_argument("--out", type=Path, default=None, help="directory for the analysis files (default: next to the record)")
@@ -74,7 +97,7 @@ def _output(path: Path, t_ref: float, points: int) -> Path:
     return path / f"gimbal-benchmark-{time.strftime('%Y%m%dT%H%M%S')}-tref{t_ref:g}-n{points}.json"
 
 
-def _analyse(record_path: Path, out_dir: Path | None, *, plots: bool, plots_required: bool) -> None:
+def _analyse(record_path: Path, out_dir: Path | None, *, plots: bool, plots_required: bool) -> dict:
     record = load(record_path)
     analysis = analyze(record)
     stem = (out_dir or record_path.parent) / record_path.stem
@@ -84,7 +107,7 @@ def _analyse(record_path: Path, out_dir: Path | None, *, plots: bool, plots_requ
     print(format_summary(analysis.summary))
     print(f"wrote {metrics}")
     if not plots:
-        return
+        return analysis.summary
     try:
         for figure in plot_all(record, analysis, stem):
             print(f"wrote {figure}")
@@ -92,6 +115,7 @@ def _analyse(record_path: Path, out_dir: Path | None, *, plots: bool, plots_requ
         if plots_required:
             raise
         print(f"graphs skipped: {exc}", file=sys.stderr)
+    return analysis.summary
 
 
 def _run(args: argparse.Namespace) -> int:
@@ -100,19 +124,79 @@ def _run(args: argparse.Namespace) -> int:
     else:
         port = HttpGimbal(args.url, None if args.power_url == "none" else args.power_url, imu_ssh=args.imu_ssh)
         print(f"MOVING THE REAL GIMBAL: {args.points} random points, T_ref {args.t_ref:g} s, F5 {args.f5_hz} Hz, auto-return {args.auto_return_hz:g} Hz")
-    out = run_benchmark(
-        port, _output(args.out, args.t_ref, args.points), t_ref_s=args.t_ref, points=args.points, seed=args.seed,
-        f5_hz=args.f5_hz, auto_return_hz=args.auto_return_hz,
-    )
+    try:
+        out = run_benchmark(
+            port, _output(args.out, args.t_ref, args.points), t_ref_s=args.t_ref, points=args.points, seed=args.seed,
+            f5_hz=args.f5_hz, auto_return_hz=args.auto_return_hz,
+        )
+    except BenchmarkError as exc:
+        record = getattr(exc, "record_path", None)
+        if record is None:
+            raise  # refused before anything moved: there is no record
+        print(f"aborted: {exc}", file=sys.stderr)
+        print(f"recorded {record} ({record.stat().st_size / 1e6:.1f} MB) - the run did not complete", file=sys.stderr)
+        if not args.no_analyze:
+            try:
+                _analyse(record, None, plots=True, plots_required=False)
+            except BenchmarkError as inner:
+                print(f"analysis skipped: {inner}", file=sys.stderr)
+        return 3
     print(f"recorded {out} ({out.stat().st_size / 1e6:.1f} MB)")
-    if not args.no_analyze:
-        _analyse(out, None, plots=True, plots_required=False)  # the record is safe on disk: missing graphs must not fail the run
-    return 0
+    if args.no_analyze:
+        return 0
+    summary = _analyse(out, None, plots=True, plots_required=False)  # the record is safe on disk: missing graphs must not fail the run
+    return 0 if summary["run"]["valid"] else 3
+
+
+def _soak_output(path: Path, args: argparse.Namespace) -> Path:
+    if path.suffix == ".json":
+        return path
+    return path / f"gimbal-soak-{time.strftime('%Y%m%dT%H%M%S')}-f5-{args.f5_hz}-ar-{args.auto_return_hz:g}.json"
+
+
+def _judge_soak(record_path: Path, out_dir: Path | None = None) -> int:
+    try:
+        record = json.loads(record_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise BenchmarkError(f"cannot read {record_path}: {exc}") from exc
+    summary = analyze_soak(record)
+    target = (out_dir or record_path.parent) / (record_path.stem + ".analysis.json")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+    print(format_soak(summary))
+    print(f"wrote {target}")
+    return 0 if summary["verdict"] == "pass" else 3
+
+
+def _soak(args: argparse.Namespace) -> int:
+    if args.simulate:
+        port = SimGimbal()
+    else:
+        port = HttpGimbal(args.url, None if args.power_url == "none" else args.power_url, imu_ssh=args.imu_ssh)
+        print(f"MOVING THE REAL GIMBAL by 0.1 deg: {args.seconds:g} s, F5 {args.f5_hz} Hz, auto-return {args.auto_return_hz:g} Hz")
+    target = _soak_output(args.out, args)
+    try:
+        out = run_soak(port, target, seconds=args.seconds, f5_hz=args.f5_hz, auto_return_hz=args.auto_return_hz, allow_unsafe_auto_return=args.allow_unsafe_auto_return)
+    except BenchmarkError as exc:
+        record = getattr(exc, "record_path", None)
+        if record is None:
+            raise
+        print(f"aborted: {exc}", file=sys.stderr)
+        print(f"recorded {record} ({record.stat().st_size / 1e6:.1f} MB) - the soak did not complete", file=sys.stderr)
+        _judge_soak(record)
+        return 3
+    print(f"recorded {out} ({out.stat().st_size / 1e6:.1f} MB)")
+    return _judge_soak(out)
 
 
 def _analyze(args: argparse.Namespace) -> int:
-    _analyse(args.record, args.out, plots=not args.no_plots, plots_required=True)
-    return 0
+    try:
+        if is_soak(json.loads(args.record.read_text(encoding="utf-8"))):
+            return _judge_soak(args.record, args.out)
+    except (OSError, ValueError):
+        pass  # unreadable: load() below says why
+    summary = _analyse(args.record, args.out, plots=not args.no_plots, plots_required=True)
+    return 0 if summary["run"]["valid"] else 3
 
 
 def _stop_like_ctrl_c(signum, frame) -> None:  # noqa: ARG001
@@ -125,7 +209,7 @@ def main(argv: list[str] | None = None) -> int:
     signal.signal(signal.SIGINT, signal.default_int_handler)
     signal.signal(signal.SIGTERM, _stop_like_ctrl_c)
     try:
-        return {"run": _run, "analyze": _analyze}[args.command](args)
+        return {"run": _run, "soak": _soak, "analyze": _analyze}[args.command](args)
     except BenchmarkError as exc:
         print(f"refused: {exc}", file=sys.stderr)
         return 2

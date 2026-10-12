@@ -91,9 +91,7 @@ def plot_trajectory(record: dict[str, Any], analysis: Analysis, path: Path) -> P
             cx = axes[2]
             bus = summary["can_bus"]
             names = list(can["nominal"])
-            parts = cx.stackplot(can["t"], *[can["nominal"][n] for n in names], colors=["#7b3294", "#c2a5cf", "#2a9d4a"], alpha=0.85, labels=[canload.LABELS[n] for n in names])
-            parts[1].set_hatch("////")  # the part that is modelled, not observed
-            parts[1].set_edgecolor("white")
+            cx.stackplot(can["t"], *[can["nominal"][n] for n in names], colors=["#7b3294", "#2a9d4a"], alpha=0.85, labels=[canload.LABELS[n] for n in names])
             cx.plot(can["t"], can["total_worst"], "--", color="0.2", lw=1.2, label="total, worst-case bit stuffing")
             cx.axvspan(0, duration, color="0.92", zorder=0)
             cx.set_ylim(0, max(can["total_worst"].max() * 1.45, 5.0))
@@ -104,7 +102,7 @@ def plot_trajectory(record: dict[str, Any], analysis: Analysis, path: Path) -> P
                 r"Encoder rate: slope of row index against time over 25 consecutive rows ($\approx$ 0.1 s).")
         if can:
             note += "\n" + (f"CAN occupation: recorded F5 and encoder frames over {canload.WINDOW_S * 1000:g} ms windows times their MKS frame lengths.\n"
-                             "Hatched: F5 status replies, assumed one per F5. Polling and setup traffic not included. The bus itself cannot be tapped.")
+                             "The servos send no F5 replies (response mode none). Polling and setup traffic not included. The bus itself cannot be tapped.")
         fig.text(0.075, 0.012, note, fontsize=9.5, color="0.3")
         fig.subplots_adjust(left=0.075, right=0.985, top=0.9 if can else 0.88, bottom=0.125 if can else 0.1)
         fig.savefig(path)

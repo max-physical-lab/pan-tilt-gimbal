@@ -14,8 +14,9 @@ import threading
 from dataclasses import asdict
 from typing import Any
 
-from benchmark.port import AXES, GimbalPort
-from benchmark.safety import Guard
+from benchmark import health
+from benchmark.port import AXES, BenchmarkError, GimbalPort
+from benchmark.safety import ACTIVE_PATH_STATES, FAULT_PATH_STATES, Guard
 
 POLL_SECONDS = 0.05  # ~12 encoder rows per axis per poll at 250 Hz; the API rings hold ~30 s, so there is ample slack
 POWER_SECONDS = 0.2
@@ -38,6 +39,10 @@ class Capture:
         self._offset: float | None = None  # min over polls of (client time - newest device row time)
         self._cursor: dict[tuple[str, int], int] = {}  # from sequence 0: capturing the reference empties the API's rings
         self._imu_cursor = 0
+        self._watching = False
+        self._armed_device_s: float | None = None
+        self._silent: dict[int, dict[str, Any]] = {}  # axis -> the first time its encoder stream was found silent
+        self._confirmed = False
         self.events: list[dict[str, Any]] = []
         self.encoder: dict[int, list[dict[str, Any]]] = {n: [] for n in AXES}
         self.commands: dict[int, list[dict[str, Any]]] = {n: [] for n in AXES}
@@ -71,6 +76,8 @@ class Capture:
                         self.skipped_rows["encoder_other_kind"] += 1
                         continue
                     sink.append(row)
+                if stream == "encoder":
+                    self._note_silence(node, midpoint)
         rows, self._imu_cursor = self.port.imu_rows(self._imu_cursor)
         self.imu.extend(rows)
         now = self.port.clock()
@@ -80,6 +87,50 @@ class Capture:
             if reading is not None:
                 self._reading = reading
                 self.power.append({"t": reading.t, "watts": {str(n): w for n, w in reading.motor_watts.items()}, "saturated": reading.saturated})
+
+    # -- liveness of the encoder stream ------------------------------------------------------------------------
+    def watch(self, on: bool) -> None:
+        """Judge the encoder streams' liveness from now on (the trajectory is running), or stop judging it.
+
+        The runner switches the watch off at the planned end of the path: afterwards the runtime traces rows only while it
+        settles, and those rows may legitimately pause.
+        """
+        self._armed_device_s = None if self._offset is None or not on else self.port.clock() - self._offset
+        self._watching = on
+
+    @property
+    def bus_dead(self) -> bool:
+        return self._confirmed
+
+    def _note_silence(self, node: int, midpoint: float) -> None:
+        rows = self.encoder[node]
+        if not self._watching or self._offset is None or node in self._silent:
+            return
+        if self._armed_device_s is None:
+            self._armed_device_s = midpoint - self._offset  # the offset was unknown when the watch began
+        newest = max(float(rows[-1]["monotonic"]) if rows else self._armed_device_s, self._armed_device_s)  # a stalled start is not silence
+        quiet = (midpoint - self._offset) - newest
+        if quiet > health.SILENCE_SECONDS:
+            self._silent[node] = {"node": node, "silent_s": round(quiet, 3), "last_row_device_s": newest}
+
+    def stream_failure(self) -> str | None:
+        """Why the run must stop: an encoder stream went silent while the runtime still reports an active (or faulted) path.
+
+        A stream that falls silent because the path has ended is not a failure, so the runtime is asked before aborting.
+        """
+        if not self._silent:
+            return None
+        if not self._confirmed:
+            try:
+                state = self.port.path_state()
+            except BenchmarkError:
+                return None  # cannot tell now; the next poll asks again
+            if state not in ACTIVE_PATH_STATES and state not in FAULT_PATH_STATES:
+                self._silent.clear()
+                self._watching = False
+                return None
+            self._confirmed = True
+        return health.describe(list(self._silent.values()))
 
     def sample_counters(self) -> None:
         """Read the CAN owner's frame counters now.
@@ -110,6 +161,8 @@ class Capture:
             try:
                 self.poll()
                 polls += 1
+                if self._abort is None:
+                    self._abort = self.stream_failure()
                 if self._guard is not None and polls % GUARD_EVERY_POLLS == 0 and self._abort is None:
                     self._abort = self._guard.check(self._reading)
             except BaseException as exc:  # noqa: BLE001 - handed to the runner thread, which tears the run down
@@ -138,6 +191,8 @@ class Capture:
             self.port.sleep(min(POLL_SECONDS, remaining))
             self.poll()
             self._polls += 1
+            if reason := self.stream_failure():
+                return reason
             if self._guard is not None and self._polls % GUARD_EVERY_POLLS == 0:
                 reason = self._guard.check(self.port.power())
                 if reason:
@@ -157,6 +212,7 @@ class Capture:
             "commands": {str(n): rows for n, rows in self.commands.items()},
             "imu": self.imu,
             "power": self.power,
+            "health": {"stream_silent": list(self._silent.values()) if self._confirmed else []},
             "can_counters": sorted(self.can_counters, key=lambda c: c["t"]),
             "counts": {
                 "encoder": {str(n): len(rows) for n, rows in self.encoder.items()},

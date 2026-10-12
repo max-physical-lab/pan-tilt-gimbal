@@ -9,11 +9,12 @@ from __future__ import annotations
 
 from benchmark.port import AXES, BenchmarkError, GimbalPort, PowerReading
 
-ACTIVE_PATH_STATES = ("running", "accepted", "awaiting_encoder_settle")
-FAULT_PATH_STATES = ("faulted", "failed", "error")
+ACTIVE_PATH_STATES = ("running", "accepted", "stopping", "awaiting_encoder_settle")
+FAULT_PATH_STATES = ("fault", "faulted", "failed", "error")  # the runtime itself reports "fault"
 SETTLE_TIMEOUT_S = 20.0
 POWER_ABORT_W = 60.0  # twice the motor supply's observed peak: a stalled or shorted drive, not a fast move
 TEARDOWN_RETRY_SECONDS = 15.0
+DEAD_BUS_RETRY_SECONDS = 3.0  # on a dead bus every request fails the same way, so waiting longer only delays the report
 TRACKING_SETTLE_TOLERANCE_DEG = 0.35  # the control runtime's own "arrived" band: beyond it a path can never finish settling
 
 
@@ -79,11 +80,11 @@ def settle_hint(port: GimbalPort) -> str:
             "(typically after aborted or released runs); cycle the motor supply (POST /api/power/motor off, then on) and rerun")
 
 
-def teardown(port: GimbalPort) -> list[str]:
+def teardown(port: GimbalPort, *, retry_seconds: float = TEARDOWN_RETRY_SECONDS) -> list[str]:
     """Best effort, in order: cancel the path, let it stop, release both axes, stop encoder streaming.
 
     The API refuses a release (and a streaming change) until the axis has finished settling, so those two
-    steps are retried for up to ``TEARDOWN_RETRY_SECONDS`` instead of being left half done.
+    steps are retried for up to ``retry_seconds`` instead of being left half done.
     """
     report: list[str] = []
 
@@ -95,7 +96,7 @@ def teardown(port: GimbalPort) -> list[str]:
                 report.append(f"{label}: ok")
                 return
             except BenchmarkError as exc:
-                if not patient or waited >= TEARDOWN_RETRY_SECONDS:
+                if not patient or waited >= retry_seconds:
                     report.append(f"{label}: {exc}")
                     return
                 port.sleep(0.5)

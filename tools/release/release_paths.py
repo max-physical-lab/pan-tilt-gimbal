@@ -438,7 +438,7 @@ OPERATOR_TOOL_PATHS = {
     "tools/reports/motion_duration_study_report.py",
     "tools/reports/phase1_encoder_archive_report.py",
     "tools/gimbal_benchmark.py",
-    *(f"tools/benchmark/{n}.py" for n in "__init__ port api imu points plan capture safety runner sphere sim analysis plots canload".split()),
+    *(f"tools/benchmark/{n}.py" for n in "__init__ port api imu points plan capture safety runner sphere sim analysis plots canload health soak".split()),
 }
 PHASE1_STUDY_SOURCE_PATHS = {
     "src/gimbalctl/phase1/application.py",

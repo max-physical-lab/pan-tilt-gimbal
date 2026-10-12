@@ -13,6 +13,7 @@ import platform
 import time
 import uuid
 from dataclasses import asdict
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -22,14 +23,17 @@ from benchmark.capture import Capture
 from benchmark.plan import plan_path
 from benchmark.points import random_points
 from benchmark.port import AXES, COUNTS_PER_MOTOR_REV, GEAR_RATIO, BenchmarkError, GimbalPort, SetupLost
-from benchmark.safety import ACTIVE_PATH_STATES, SETTLE_TIMEOUT_S, Guard, require_preflight, settle_hint, teardown
+from benchmark.safety import (
+    ACTIVE_PATH_STATES, DEAD_BUS_RETRY_SECONDS, FAULT_PATH_STATES, SETTLE_TIMEOUT_S, TEARDOWN_RETRY_SECONDS, Guard, require_preflight, settle_hint, teardown,
+)
 from benchmark.sphere import Origin
 
-SCHEMA = "gimbal-benchmark/discrete/3"
+SCHEMA = "gimbal-benchmark/discrete/4"
 DEFAULT_F5_HZ = 200  # F5 position writes per second per axis while a path runs (the runtime's update rate)
 DEFAULT_AUTO_RETURN_HZ = 250  # 0x35 encoder frames per second per axis
 CAN_BITRATE_BPS = 500_000
 AUTO_RETURN_TOLERANCE = 0.005
+MIN_AUTO_RETURN_PERIOD_MS = 4  # see check_bus_traffic
 BASELINE_SECONDS = 1.0  # rest before departure, for the encoder/IMU zero
 DWELL_SECONDS = 1.0  # recording continues this long after arrival so the settle tail is captured
 SETUP_ATTEMPTS = 3
@@ -56,6 +60,21 @@ def check_f5_hz(hz: int) -> int:
     return int(hz)
 
 
+def check_bus_traffic(port: GimbalPort, period_ms: int) -> None:
+    """Refuse a streaming rate that killed the real bus; the simulator carries no bus and accepts any rate.
+
+    The servo's 0x35 frames and the Pi's F5 frames share one CAN ID (the node address). Two talkers starting on the same ID
+    in the same bit time corrupt each other's data field and count a transmit error each; with both running at fixed,
+    nearly equal rates the collisions come in long runs. At a 2 ms auto-return period (500 Hz) with F5 at 500 Hz the adapter
+    lost the bus 1.25 s into a path on 2026-10-12 and only a Pi reboot brought it back.
+    """
+    if getattr(port, "real_time", False) and 0 < period_ms < MIN_AUTO_RETURN_PERIOD_MS:
+        raise BenchmarkError(
+            f"auto-return period {period_ms} ms ({1000.0 / period_ms:g} Hz) is refused on the real gimbal: below {MIN_AUTO_RETURN_PERIOD_MS} ms "
+            "(250 Hz) it collides with the F5 frames on the shared CAN ID and has taken the bus down (2026-10-12)"
+        )
+
+
 def configure(port: GimbalPort, period_ms: int) -> None:
     """Stream the encoder and capture the reference pose (the origin every waypoint is relative to)."""
     for node in AXES:
@@ -79,12 +98,15 @@ def _setup(port: GimbalPort, period_ms: int, notes: list[str]) -> None:
             teardown(port)
 
 
-def _wait_idle(port: GimbalPort, capture: Capture) -> None:
-    """Record until the runtime reports no active path (it also covers the encoder settle), or fail loudly."""
+def _wait_idle(port: GimbalPort, capture: Capture) -> str | None:
+    """Record until the runtime reports no active path (it also covers the encoder settle), or fail loudly; returns the state it ended in."""
     deadline = port.clock() + SETTLE_TIMEOUT_S
     while port.clock() < deadline:
-        if port.path_state() not in ACTIVE_PATH_STATES:
-            return
+        state = port.path_state()
+        if state not in ACTIVE_PATH_STATES:
+            if state in FAULT_PATH_STATES:
+                raise Aborted(f"the path ended in state '{state}'")
+            return state
         reason = capture.wait(0.05)
         if reason:
             raise Aborted(reason)
@@ -107,10 +129,23 @@ def run_benchmark(
         raise BenchmarkError(f"t_ref must be a positive number of seconds, got {t_ref_s!r}")
     period_ms = auto_return_period_ms(auto_return_hz)
     f5_hz = check_f5_hz(f5_hz)
+    check_bus_traffic(port, period_ms)
     targets = random_points(points, seed, origin)
-    waypoints = [(p.pan_deg, p.tilt_deg) for p in targets]
-    require_preflight(port)
+    return fly_path(
+        port, out, schema=SCHEMA, waypoints=[(p.pan_deg, p.tilt_deg) for p in targets], t_ref_s=t_ref_s, f5_hz=f5_hz, period_ms=period_ms,
+        inputs={"t_ref_s": t_ref_s, "points": points}, settings={"seed": seed, "origin": asdict(origin)}, points=[asdict(p) for p in targets],
+    )
 
+
+def fly_path(
+    port: GimbalPort, out: Path, *, schema: str, waypoints: list[tuple[float, float]], t_ref_s: float | Callable[[dict[str, Any]], float],
+    f5_hz: int, period_ms: int, inputs: dict[str, Any], settings: dict[str, Any], points: list[dict[str, Any]],
+) -> Path:
+    """Run one recorded path: set up, fly, tear down, write ``out``. ``t_ref_s`` may be a function of the captured motion snapshot.
+
+    Shared by the benchmark and the bus soak, which differ only in the path they ask for and in what they conclude from the record.
+    """
+    require_preflight(port)
     run_id = f"{time.strftime('%Y%m%dT%H%M%S')}-{uuid.uuid4().hex[:8]}"
     started = time.time()
     capture = Capture(port, Guard(port))
@@ -118,38 +153,48 @@ def run_benchmark(
     result: dict[str, Any] = {"outcome": "completed"}
     plan: dict[str, Any] | None = None
     response: dict[str, Any] | None = None
+    failure: BaseException | None = None
     try:
         port.start_imu()  # fails loudly while nothing has moved: a run without IMU data is not a run
         _setup(port, period_ms, notes)
         capture.mark("reference_captured")
-        plan = plan_path(port.motion_snapshot(), waypoints, t_ref_s, f5_hz)
+        snapshot = port.motion_snapshot()
+        t_ref = t_ref_s(snapshot) if callable(t_ref_s) else t_ref_s
+        inputs = inputs | {"t_ref_s": t_ref}
+        plan = plan_path(snapshot, waypoints, t_ref, f5_hz)
         capture.start()  # after the reference capture: it empties the API's trace rings and restarts their sequences
         capture.sample_counters()
         if reason := capture.wait(BASELINE_SECONDS):
             raise Aborted(reason)
         capture.sample_counters()
-        capture.mark("path_request", t_ref_s=t_ref_s, points=points)
-        response = port.start_path(waypoints, t_ref_s, f5_hz)
+        capture.mark("path_request", t_ref_s=t_ref, points=len(waypoints))
+        response = port.start_path(waypoints, t_ref, f5_hz)
         if response.get("status") in ("blocked", "already_at_target"):
             raise BenchmarkError(f"the runtime did not start the path: {json.dumps(response, default=str)[:400]}")
         capture.mark("path_started")
+        capture.watch(True)  # from here the encoder streams must keep running until the planned end of the path
         duration = float(((response.get("path") or {}).get("duration_seconds")) or plan["duration_seconds"])
         if reason := capture.wait(duration):
             raise Aborted(reason)
+        capture.watch(False)  # judged only while the trajectory runs: afterwards the runtime traces rows only while it settles (seen: pauses of 1.3-1.9 s)
         capture.mark("path_end_expected")
-        _wait_idle(port, capture)
+        idle_state = _wait_idle(port, capture)
         capture.sample_counters()
-        capture.mark("path_idle")
+        capture.mark("path_idle", state=idle_state)
         if reason := capture.wait(DWELL_SECONDS):
             raise Aborted(reason)
         capture.sample_counters()
         capture.mark("dwell_end")
     except BaseException as exc:  # noqa: BLE001 - record the reason for every exit, including Ctrl-C, then re-raise
+        failure = exc
         result = {"outcome": "aborted", "reason": f"{type(exc).__name__}: {exc}"}
         capture.mark("abort", reason=result["reason"])
         raise
     finally:
-        report = teardown(port)
+        capture.watch(False)
+        report = teardown(port, retry_seconds=DEAD_BUS_RETRY_SECONDS if capture.bus_dead else TEARDOWN_RETRY_SECONDS)
+        if capture.bus_dead:
+            notes.append("the CAN bus stopped answering during the run: restart pan-tilt-gimbal-api (reopens the adapter), and reboot the Pi if that is not enough")
         capture.stop()
         try:
             capture.poll()
@@ -157,18 +202,19 @@ def run_benchmark(
             report.append(f"final poll: {exc}")
         port.stop_imu()
         _write(out, {
-            "schema": SCHEMA, "run_id": run_id, "started_unix": started, "finished_unix": time.time(), **result,
-            "inputs": {"t_ref_s": t_ref_s, "points": points},
+            "schema": schema, "run_id": run_id, "started_unix": started, "finished_unix": time.time(), **result,
+            "inputs": inputs,
             "settings": {
-                "seed": seed, "update_rate_hz": f5_hz, "encoder_period_ms": period_ms, "auto_return_hz": 1000.0 / period_ms,
-                "can_bitrate_bps": CAN_BITRATE_BPS,
-                "baseline_s": BASELINE_SECONDS, "dwell_s": DWELL_SECONDS, "origin": asdict(origin),
+                "update_rate_hz": f5_hz, "encoder_period_ms": period_ms, "auto_return_hz": 1000.0 / period_ms if period_ms else 0.0,
+                "can_bitrate_bps": CAN_BITRATE_BPS, "baseline_s": BASELINE_SECONDS, "dwell_s": DWELL_SECONDS, **settings,
             },
             "encoder_model": {"counts_per_motor_rev": COUNTS_PER_MOTOR_REV, "gear_ratio": {str(n): GEAR_RATIO[n] for n in AXES}},
             "software": _identity(), "api_read_retries": getattr(port, "read_retries", 0), "notes": notes, "teardown": report,
-            "points": [asdict(p) for p in targets], "plan": plan, "path_response": response,
+            "points": points, "plan": plan, "path_response": response,
             **capture.data(),
         })
+        if failure is not None:
+            failure.record_path = out  # type: ignore[attr-defined]  # the caller prints where the data of an aborted run is
     return out
 
 

@@ -214,6 +214,9 @@ def test_can_counters_come_from_the_status_page_and_a_missing_one_is_not_fatal(s
     gimbal = HttpGimbal(url, None)
     reading = gimbal.can_counters()
     assert (reading.f5_stream_frames, reading.relayed_frames, reading.rx_frames, reading.rx_unrelated) == (1000, 40, 5000, 7)
+    assert (reading.rx_errors, reading.rx_invalid, reading.adapter_bell) == (0, 0, 0)  # a runtime that does not publish the error counters reads as none
+    fake.counters = {"can_transport": COUNTERS["can_transport"], "encoder_feedback": {"receive": {"received_frames": 6, "unrelated_frames": 0, "receive_errors": 3, "invalid_frames": 2}, "adapter": {"bell": 4}}}
+    assert (gimbal.can_counters().rx_errors, gimbal.can_counters().rx_invalid, gimbal.can_counters().adapter_bell) == (3, 2, 4)
     fake.counters = {"can_transport": {}}  # an older runtime without the counters: the observation is secondary
     assert gimbal.can_counters() is None
     assert HttpGimbal("http://127.0.0.1:1", None, timeout=0.3).can_counters() is None
