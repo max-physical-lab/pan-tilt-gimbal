@@ -110,6 +110,13 @@ def teardown(port: GimbalPort, *, retry_seconds: float = TEARDOWN_RETRY_SECONDS)
         except BenchmarkError:
             break
         port.sleep(0.05)
+    try:
+        faulted = port.path_state() in FAULT_PATH_STATES
+    except BenchmarkError:
+        faulted = False
+    if faulted:  # the runtime refuses to release a faulted axis until the motor supply is cycled, so waiting for it only delays the report (35 s seen)
+        retry_seconds = min(retry_seconds, DEAD_BUS_RETRY_SECONDS)
+        report.append("path state is a fault: cycle the motor supply (POST /api/power/motor off, then on) before the next run")
     for node in AXES:
         attempt(f"release axis {node}", lambda node=node: port.release(node), patient=True)
     for node in AXES:

@@ -137,9 +137,9 @@ class HttpGimbal:
         started = self.clock()
         try:
             status = self.status()
-            pacer, receive = status["can_transport"]["f5_pacer"], status["encoder_feedback"]["receive"]
+            pacer, receive = status["can_transport"].get("f5_pacer") or {}, status["encoder_feedback"]["receive"]  # a fresh owner has no pacer until its first path
             return CanCounters(
-                (started + self.clock()) / 2.0, int(pacer["frames_sent"]), int(pacer["relayed_writes"]),
+                (started + self.clock()) / 2.0, int(pacer.get("frames_sent") or 0), int(pacer.get("relayed_writes") or 0),
                 int(receive["received_frames"]), int(receive["unrelated_frames"]),
                 int(receive.get("receive_errors") or 0), int(receive.get("invalid_frames") or 0),
                 int((status["encoder_feedback"].get("adapter") or {}).get("bell") or 0),

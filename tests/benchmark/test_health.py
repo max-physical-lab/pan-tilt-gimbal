@@ -41,6 +41,23 @@ def test_a_dead_bus_does_not_hold_the_teardown_for_a_minute(tmp_path) -> None:
     assert any("release axis 1" in line and "fault" in line for line in record["teardown"])
 
 
+def test_a_faulted_path_state_does_not_hold_the_teardown_on_releases_that_cannot_succeed() -> None:
+    class Faulted(SimGimbal):
+        def path_state(self) -> str:
+            return "fault"
+
+        def release(self, node: int) -> None:
+            raise BenchmarkError("HTTP 409: position controller fault must be resolved before release")
+
+    sim = Faulted()
+    started = sim.now
+    from benchmark.safety import teardown
+
+    report = teardown(sim)
+    assert sim.now - started < 20.0  # two patient releases of 15 s each took 35 s on the real gimbal
+    assert any("cycle the motor supply" in line for line in report) and any("release axis 1" in line and "409" in line for line in report)
+
+
 def test_a_stream_that_ends_with_the_path_is_not_a_dead_bus(tmp_path) -> None:
     out = tmp_path / "quiet.json"
     run_benchmark(SimGimbal(stream_ends_with_path=True), out, t_ref_s=6.0, points=4, seed=3)
