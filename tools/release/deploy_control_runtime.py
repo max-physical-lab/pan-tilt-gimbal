@@ -21,6 +21,7 @@ import re
 import shlex
 import subprocess
 import tarfile
+import zlib
 from typing import Any
 
 
@@ -1676,8 +1677,9 @@ def invoke_remote(mode: str, release_id: str, commit: str, hashes: dict[str, str
         arguments = [mode, release_id, commit, *(f"{path}={hashes[path]}" for path in artifact_paths)]
         if backup:
             arguments.extend(("--backup", backup))
-    encoded = base64.b64encode(REMOTE_SOURCE.encode("utf-8")).decode("ascii")
-    bootstrap = f"import base64;exec(compile(base64.b64decode('{encoded}'),'<gimbal-control-runtime-release>','exec'))"
+    # compressed: the whole command line is one argument to the remote shell, capped at 128 KiB, and the plain base64 source grew to within 600 bytes of it
+    encoded = base64.b64encode(zlib.compress(REMOTE_SOURCE.encode("utf-8"), 9)).decode("ascii")
+    bootstrap = f"import base64,zlib;exec(compile(zlib.decompress(base64.b64decode('{encoded}')),'<gimbal-control-runtime-release>','exec'))"
     remote = "python3 -c " + shlex.quote(bootstrap) + " " + " ".join(shlex.quote(value) for value in arguments)
     payload = bundle_from_git(commit, hashes) if mode == "apply" else b""
     try:
