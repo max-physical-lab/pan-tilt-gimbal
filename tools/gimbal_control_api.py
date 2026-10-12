@@ -1463,6 +1463,9 @@ class Handler(BaseHTTPRequestHandler):
             shutil.copyfileobj(source, self.wfile, length=1024 * 1024)
 
     def log_message(self, format: str, *args: object) -> None:
+        # Successful GETs are polled several times a second and were over 85 % of the journal; keep every other request and notice.
+        if format == '"%s" %s %s' and str(args[0]).startswith(("GET ", "HEAD ")) and str(args[1]).startswith(("1", "2", "3")):
+            return
         request_id = getattr(self, "_active_request_id", "-")
         sys.stderr.write(f"[gimbal-api] {request_id} {format % args}\n")
 

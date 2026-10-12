@@ -914,6 +914,9 @@ class Handler(BaseHTTPRequestHandler):
         self._bytes(status, "application/json; charset=utf-8", json.dumps(payload, ensure_ascii=False).encode("utf-8"))
 
     def log_message(self, format: str, *args: object) -> None:
+        # Successful GETs are polled several times a second and were over 85 % of the journal; keep every other request and notice.
+        if format == '"%s" %s %s' and str(args[0]).startswith(("GET ", "HEAD ")) and str(args[1]).startswith(("1", "2", "3")):
+            return
         sys.stderr.write(f"[pan-tilt-gimbal-panel] {format % args}\n")
 
 
