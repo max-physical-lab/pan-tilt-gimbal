@@ -91,6 +91,11 @@ F5 的寫出時刻改由獨立子程序負責，與 API 的 GIL 脫鉤：
 - 控制迴圈每趟把 `F5_PACER_PLAN_AHEAD_SECONDS`（50 ms）內的精確格點全部規劃好：在每個格點以 `step(period, now=deadline)` 推進 runtime，送出帶 deadline 的幀。runtime 的前饋模型與路徑時鐘因此與驅動器實際收到的完全一致；迴圈本身的醒來抖動不再影響線上時序，也不再 spin。迴圈停頓超過 horizon 時，格點重新錨定，跳過的格點計為 missed deadline。新串流從 now＋1 ms 起算，但不早於上一串流最後一幀之後一格，所以不會插隊到舊串流尾端之前。串流被斷電或 fault 截斷、迴圈轉為 idle 時，錨點會清掉，下一段路徑不會把停機期間算成「漏掉的格點」去追。4 ms 內到期的幀規劃完就立即送出，不等整個 horizon 規劃完；這在 Pi 上避免起始幀晚到。paced 迴圈至少每 12.5 ms（horizon／4）補一次佇列，不受更新率影響（100 Hz 時 10 ms 的週期不夠）。
 - 已排入的幀是軌跡的過去式，stop、cancel、retarget 和新路徑都不丟棄它們，變更從下一個規劃格點生效，命令軌跡保持連續。代價是 stop／retarget 相對 inline 多最多一個 horizon（50 ms）的延遲。只有 fence 會丟棄已排入的幀：軸 fault／離開串流狀態、GPIO17 斷電、迴圈例外，以及任何非唯讀的 relay 寫入。
 - 子程序是 bus 唯一的寫入者。`SlcanBus.send` 把其他所有幀（0x35 輪詢、0x32、hold、F6 停止、0x01 設定…）relay 給子程序，並同步等待回覆。opcode 不是 0x00、0x01、0x30–0x3F 的 relay 寫入，會先 fence 該節點的佇列；CAN ID 0 則 fence 全部。所以停止、停用或歸零之後，不會再出現較舊的串流目標，線上順序是單一全序。
+- 佇列有兩種排程幀：F5 與 POLL（`KIND_POLL`，隨 schedule 與 receipt 往返）。帶 `encoder_poll_hz` 的路徑讓串流在每 N 個格點，
+  把每軸一個 `0x35` 查詢排在該格點所有 F5 之後、使用同一個 deadline，所以子程序一次 `os.write` 送出 `[F5 n1][F5 n2][poll n1][poll n2]`，
+  servo 只在被問時回覆，auto-return 可在路徑期間保持關閉。POLL 永遠不閘控、延遲或讓 F5 失敗：保留不到 ticket 就略過那一次輪詢，
+  POLL 的 receipt 只決定它 ticket 的下場（確認或取消），不進 F5 write attempt、emission lateness 或 `frames_*`，也不在排空屏障內。
+  fence 一視同仁丟掉兩種幀。細節與計數見 [`gimbal-can.md`](gimbal-can.md)「在 F5 格點上輪詢 Encoder」。
 - 子程序的 TX receipt（deadline、實際寫出起訖 ns）依寫出順序轉成 runtime 的 write attempt，`timing_source="can_tx_receipt"`，attempt 起點取 deadline。被 fence 的幀不產生 attempt。處理 receipt 時若 generation 已改變，該筆記為 `stale_generation_at_completion`；這是合法狀態，因為寫入發生在變更之前。
 - 排空屏障：某軸還有幀在佇列中時，不做 endpoint 讀回、keepalive hold，也不判為 idle。runtime 會比線上提早最多一個 horizon 進入 settling，此時驅動器還在接收路徑最後幾幀。
 - 子程序寫入失敗後會進入 failed 狀態，佇列中所有幀回報 ERROR，之後所有請求都被拒。父程序將此視為 CAN 寫入失敗（`F5PacerError` 是 `OSError` 子類），沿用既有路徑：fail 串流中的軸、逐軸送 F6 0（若 bus 已被 drop，F6 在重開的 bus 上直接寫出，不等新的子程序）。子程序死亡，或任何已排入的幀超過 1 s（`F5_PACER_REPLY_GRACE_SECONDS`）仍沒有 receipt，也走同一條失敗路徑，不會讓排空屏障無限期卡住 settling。請求的回覆寬限同為 1 s：Lyra 上觀察到 API 程序有 50–60 ms 的 GC／GIL 停頓，太短的寬限會把健康的子程序誤殺；逾時的 relay 寫入由子程序自己拒寫，所以晚到的回覆仍然正確。

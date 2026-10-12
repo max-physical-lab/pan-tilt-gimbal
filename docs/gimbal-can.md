@@ -109,6 +109,9 @@ repo 定義兩種互相獨立的馬達控制：
     （`\a`，不帶 CR），舊的接收端因此丟掉緊接其後的真實幀。現在 BELL 被計數並剝除，轉接器回覆的
     `V`/`F` 行記入 `gimbal.encoder_feedback.adapter`（運動中也即時更新）；BELL 變多會記錄事件
     `can_adapter_bell`（每秒最多一筆）。`F` 是否被這顆 CANable2 韌體支援尚未確認，回 BELL 即代表不支援。
+  - 要讓主機成為路徑期間唯一的發話者（不靠限制 auto-return 速率），路徑啟動時帶 `encoder_poll_hz`：
+    auto-return 保持關閉，由 F5 pacer 隨 F5 格點送 `0x35` 查詢，servo 只在被問時回覆。
+    見下方「在 F5 格點上輪詢 Encoder」。
 
 repo 提供 `pan-tilt-gimbal-gpio-safe-off.service`，預期在開機時把 GPIO17 設為低電位；unit
 只宣告它排在 API 前，Pi 上是否已啟用、是否確實先執行，必須從當下 systemd 狀態確認。
@@ -147,7 +150,7 @@ SIGTERM 會進入與 KeyboardInterrupt 相同的收尾路徑。關閉一開始�
 
 repo 內的 `pan-tilt-gimbal-api.service` 與 `pan-tilt-gimbal-control.service` 範本都設為 `TimeoutStopSec=90`，為上述 75 秒的保守明確等待留出至少 15 秒餘裕。API 範本目前啟動 facade，control 範本目前啟動 split core；支援的 monolithic release 也可能由 API service 執行同一份 `ApiState.close()`。兩份範本的設定只說明 repo 交付的停止期限，不證明 Lyra 現在安裝或運行哪個 owner／unit。這兩個 unit 檔目前不在受支援 control-runtime release 的精確 artifact closure 內，且 API component 的 apply 不受支援；本次 unit 變更只更新 repo source，不能經目前 release 流程部署。90 秒也不是硬上限：systemd 到期強制終止，或 lock、在途 CAN transaction、HTTP worker drain 超時，都不代表 clean close。GPIO17 低時則記錄並保留 `unknown` 後釋放 RX／bus，不聲稱裝置設定已確認停用。重試期限用完仍沒有 ACK，shutdown 結果是不確定。自動回傳頻率受驅動器、CAN 仲裁和其他同 ID 回覆影響，設定週期不等於實際收到週期。
 
-現有 monolithic `ApiState.bus_session()` 會在同一個 `SlcanBus` 上組裝並管理 `CanOwnerRuntime`、單一 `CanRxDispatcher`、`EncoderFeedback` 和有界 TX 入口；沒有第二個序列埠讀取者。唯一的額外程序是 F5 定時子程序（`src/gimbalctl/can/f5_pacer.py`）：它繼承同一個 tty fd，只負責寫入；附掛期間是唯一的寫入者，`SlcanBus.send` 會把每一幀 relay 給它。非唯讀 opcode（0x00、0x01、0x30–0x3F 以外）會先 fence 該節點已排入的串流幀。子程序在 `drop()` 中先於 owner 與 bus 關閉，因為它持有 fd 的期間 flock 不會釋放，bus 無法重開。設計與失效語意見 [`gimbal-motion-control-design.md`](gimbal-motion-control-design.md)。無子程序時（`GIMBAL_F5_PACER=0` 或啟動失敗），每個位置 tick 先發最新 F5，再記錄前一筆已收 Encoder 快照，最後才盡力排下一筆 0x35 輪詢；有子程序時，F5 已提前排入，迴圈每趟只做遙測與輪詢。輪詢遇到 TX 忙碌會立即丟棄；輪詢寫入預算最多佔該 tick 週期 10%，並且不超過距下一 tick 餘裕的一半；每軸最多一筆輪詢待回覆。預算不足時不發 query。SLCAN 的 TX lock 等待和實際寫入共用 caller timeout。此快照是可追溯 telemetry，沒有回饋到 trajectory planner，不能稱作閉迴路控制。RX 執行緒持續分派 0x35，狀態與原始實驗讀值保留實收 UTC／monotonic 時間、序號、來源和 age。F5 和輪詢寫入耗時由 TX snapshot 分開統計。
+現有 monolithic `ApiState.bus_session()` 會在同一個 `SlcanBus` 上組裝並管理 `CanOwnerRuntime`、單一 `CanRxDispatcher`、`EncoderFeedback` 和有界 TX 入口；沒有第二個序列埠讀取者。唯一的額外程序是 F5 定時子程序（`src/gimbalctl/can/f5_pacer.py`）：它繼承同一個 tty fd，只負責寫入；附掛期間是唯一的寫入者，`SlcanBus.send` 會把每一幀 relay 給它。非唯讀 opcode（0x00、0x01、0x30–0x3F 以外）會先 fence 該節點已排入的串流幀。子程序在 `drop()` 中先於 owner 與 bus 關閉，因為它持有 fd 的期間 flock 不會釋放，bus 無法重開。設計與失效語意見 [`gimbal-motion-control-design.md`](gimbal-motion-control-design.md)。無子程序時（`GIMBAL_F5_PACER=0` 或啟動失敗），每個位置 tick 先發最新 F5，再記錄前一筆已收 Encoder 快照，最後才盡力排下一筆 0x35 輪詢；有子程序時，F5 已提前排入，迴圈每趟只做遙測與輪詢（路徑帶 `encoder_poll_hz` 時，輪詢改由 pacer 隨 F5 寫出，迴圈不再用 timer 輪詢該路徑的軸）。timer 輪詢遇到 TX 忙碌會立即丟棄；輪詢寫入預算最多佔該 tick 週期 10%，並且不超過距下一 tick 餘裕的一半；每軸最多一筆輪詢待回覆。預算不足時不發 query。SLCAN 的 TX lock 等待和實際寫入共用 caller timeout。此快照是可追溯 telemetry，沒有回饋到 trajectory planner，不能稱作閉迴路控制。RX 執行緒持續分派 0x35，狀態與原始實驗讀值保留實收 UTC／monotonic 時間、序號、來源和 age。F5 和輪詢寫入耗時由 TX snapshot 分開統計。
 
 RX dispatcher、Encoder feedback、TX scheduler 與 owner 的 monotonic deadline 使用同一個可注入時鐘邊界；正式運行預設仍是系統 monotonic clock。這讓 deadline、回覆隔離窗、late-response 判定及寫入時間戳能在離線測試中以可控時間重現。執行緒的 condition wait 與邏輯 deadline 分開；測試可注入推進假時鐘的 waiter，無回覆 timeout 和 quarantine 到期仍會確定結束。被隔離的 response key 不會再送交任何訂閱者，隔離到期後才恢復分派；這不增加 SERVO42D 回覆的交易序號，也不改變實機協定。
 
@@ -173,6 +176,54 @@ RX dispatcher、Encoder feedback、TX scheduler 與 owner 的 monotonic deadline
 - `disabled`：已確認停用設定；這不表示所有已在 CAN 上傳送的 frame 都已消失。
 
 `measured_rate_hz`、`mean_period_seconds` 和 `latest_age_seconds` 都是由接收時間戳計算的實測值；設定的 `period_ms` 不會被當成實際頻率。完整軸別樣本與 RX 統計仍可從 `/api/status` 的 `gimbal.encoder_feedback.axes` 查看。此端點只可操作被既有 monolithic owner 管理的 bus，不會開新 CAN 讀取者或第二個控制 owner。
+
+### 在 F5 格點上輪詢 Encoder（`encoder_poll_hz`）
+
+目的：同 ID 單一發話者原則下，auto-return 讓 servo 自己決定何時送 `0x35`，只能靠壓低速率（至少 4 ms）減少
+與主機 F5 同時起送的機會。slot polling 改由主機要資料：auto-return 保持關閉（`period_ms` 0），servo 只在被問時回覆，
+匯流排上主機是路徑期間唯一主動發話者。
+
+- API：`POST /api/motion/position/path` 的 `action: "start"` 可選帶 `encoder_poll_hz`。必須是整數、不小於 50（低於 50 Hz
+  不比 20 ms timer 輪詢好）、不大於 `update_rate_hz`，且整除 `update_rate_hz`（每 `update_rate_hz / encoder_poll_hz` 個
+  F5 格點輪詢一次；不合格回 400）。缺省或 `null` 表示不變：路徑期間仍由控制迴圈以 20 ms timer 輪詢。接受的回應會回
+  `encoder_poll_hz`（沒帶時為 `null`），client 可據此分辨「已採用」與「舊 runtime 忽略了欄位」（benchmark 在動作前先用
+  不產生位移的探測路徑確認這個回聲）。
+- pacer 的 POLL 幀種類：pacer 佇列有 F5 與 POLL 兩種排程幀，同一 deadline 的幀以一次 `os.write` 寫出，串流把一個
+  poll 格點排成 `[F5 n1][F5 n2][poll n1][poll n2]`，所以查詢緊跟在該格點的 F5 之後，不另外搶時序。fence 把兩種幀
+  一起丟棄；TX receipt 帶幀種類，POLL 的 receipt 不會成為 F5 的 write attempt，也不會讓 F5 串流報錯。
+  `can_transport.f5_pacer` 的 `frames_*` 與 emission lateness 仍然只算 F5（benchmark 以它核對 F5 筆數）；POLL 另有
+  `polls_scheduled`／`polls_sent`／`polls_fenced`／`polls_failed`，以及串流端的 `slot_polls`（`planned`／`skipped`／`errors`）。
+  wire 格式在排程項與 receipt 各多一個種類位元組，父子程序同版部署，測試釘住確切位元組。
+- ticket 生命週期（`EncoderFeedback`）：串流在規劃格點時（最多領先 wire 50 ms）透過 port 保留一張 ticket
+  （`reserve_poll`）；pacer 實際寫出後的 receipt 以真實寫入時間確認（`confirm_poll_sent`，僅在回覆尚未認領前修正請求時間），
+  被 fence 則取消且不算錯誤，寫入失敗則取消並計為 request error（`cancel_poll`）。每軸可同時有多張 slot ticket
+  （上限 64），依 wire 順序排列；servo 依序回覆，所以回覆歸屬於「到達時已在線上的最舊一張」。回覆到達時還有更早的
+  ticket 未回覆者計入 `poll_ambiguous_replies`（遺失一個回覆會讓配對位移一格，這個計數讓它可見）。ticket 超過
+  25 ms 回覆窗仍無回覆計為 `poll_timeouts`。timer 輪詢與 slot 輪詢不會同時作用在同一軸：slot 輪詢進行中 timer 讓路，
+  最後一張 slot ticket 的 wire 時間後再讓 30 ms 才交還；`encoder_feedback.axes.<n>.poll_mode` 顯示 `slot` 或 `timer`。
+- 互鎖只跳過輪詢，永遠不閘控 F5：auto-return 不是 `disabled`、關閉 auto-return 後的 drain 窗內、回覆隔離窗內、owner
+  不在運行、保留鎖被占用超過 0.5 ms 時，該格點的查詢被略過並計入 `slot_polls.skipped`／`poll_slots_skipped`，F5 照常寫出。
+  因此對仍開著 auto-return 的軸帶 `encoder_poll_hz` 不會得到 poll 樣本（benchmark 先把 `period_ms` 設 0）。
+  輪詢不在排空屏障內（它們隨前面的 F5 同一次寫出）。
+- 啟動與收尾：runtime 接受路徑後，在 `position_setpoint_gate` 內啟用格點輪詢；沒帶 `encoder_poll_hz` 的新路徑會清掉前一條
+  的設定。串流 reset／idle／fault／fence 時停用（停用前在同一個 gate 內重新確認沒有軌跡在進行）。
+- RX watchdog：原本只判 auto-return 軸，現在也判 slot 輪詢的軸。查詢已經由 pacer 寫出（receipt 確認過，沒寫出的不算）
+  而該軸在軌跡進行中 0.25 s 沒有任何回覆，記事件 `can_rx_silent`、讓路徑 fault，並走和死 auto-return 串流相同的
+  強制 recycle（`CanBusSessionService.drop(force=True)`）。軌跡結束後的 settle 階段不判。
+- 回覆是一般的 encoder 樣本（`source: "poll"`），settle 判定、TFT、面板與 trace 都照舊使用。motion encoder trace 的 row
+  另加 `poll_rtt_ms`（查詢實際寫出到 RX 收到）、`reply_to_next_f5_margin_ms`（回覆比該軸下一個 F5 deadline 早收到多久；
+  負值表示回覆在下一個 F5 該寫出之後才被看到），以及僅在不只一張 ticket 待回時才有的 `poll_outstanding`。兩者都用主機
+  收到的時間，包含 USB 與執行緒延遲，所以真實往返至多、真實餘裕至少是這些值。row 刻意保持輕量：F5 trace 在 500 Hz 約
+  400 kB/s，會餓死輪詢，不要再往 poll row 加欄位。
+- 已知與未知：2026-10-12 量到的軟體輪詢往返是 p50 約 1.4 ms、p99 約 6 ms（含主機端）；F5 500 Hz 單獨 60 s、
+  F5 500 Hz ＋ auto-return 4 ms 180 s 都安全，auto-return 2 ms 搭配 F5 500 Hz 會讓匯流排死掉。**slot polling 本身
+  尚未在 Lyra 上實測**：2 ms 格點上回覆可能落在下一個 F5 之後，所以 500 Hz 下建議每 2–4 格輪詢一次，benchmark 在真機上
+  預設最高 250 Hz（這是依往返分布做的假設，不是量到的安全邊界）。實機 soak、`reply_to_next_f5_margin_ms` 分布與
+  `polls_*`／`poll_timeouts` 計數要在第一次驗證時觀察，見 `tools/gimbal_benchmark.py`。
+- benchmark：`tools/gimbal_benchmark.py run|soak --encoder-hz N|auto`（與 `--auto-return-hz` 互斥）。真機上超過 250 Hz 被拒
+  （soak 的 `--allow-unsafe-auto-return` 可放行），不是 `F5/n`（n 為整數、至少 50 Hz）的值在任何動作前被拒。record 記
+  `settings.encoder_poll_hz`，分析報告每軸往返與餘裕分布、`polls_*` 計數差、回覆晚於下一個 F5 的筆數；soak 在查詢未寫出
+  或無回覆比例超過 2 % 時判失敗。匯流排占用模型把 poll 查詢（2 資料位元組）與回覆（8 位元組）分成兩類，舊 record 不變。
 
 ### Motor-control HTTP mutation 去重
 
