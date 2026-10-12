@@ -277,7 +277,8 @@ class BoxcarReducer:
         self._first_time = 0.0
 
     def reset(self) -> None:
-        self._sums = [0] * SET_WORDS
+        # Zero in place: `push` holds a reference to this list across an emit that resets mid-batch.
+        self._sums[:] = [0] * SET_WORDS
         self._count = 0
 
     def push(

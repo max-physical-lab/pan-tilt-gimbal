@@ -127,6 +127,20 @@ def test_boxcar_averages_sets_into_one_anti_aliased_stream_sample() -> None:
     assert reducer.push(sets[:3], times[:3]) == []
 
 
+@pytest.mark.parametrize("factor,batch", [(4, 8), (8, 38), (32, 8), (32, 38), (2, 7)])
+def test_every_boxcar_average_of_a_constant_input_is_that_constant_whatever_the_batching(factor: int, batch: int) -> None:
+    """An emit mid-batch must not leave later sets of the same batch in a discarded accumulator."""
+    reducer = BoxcarReducer(factor)
+    constant = (1000, -2000, 300, 40, -16384, 5)
+    out = []
+    moment = 0.0
+    for _ in range(40):
+        out += reducer.push([constant] * batch, [moment + i for i in range(batch)])
+        moment += batch
+    assert len(out) == 40 * batch // factor
+    assert all((s.gyro_raw, s.accel_raw) == (constant[:3], constant[3:]) for s in out)
+
+
 def test_clock_never_stamps_a_set_after_the_read_that_returned_it_even_behind_a_backlog() -> None:
     clock = FifoClock(ODR_NOMINAL_HZ[1660])
     period = clock.period
