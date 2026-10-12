@@ -9,7 +9,7 @@ import pytest
 from gimbalctl.hardware.imu_fifo import (
     ODR_CODES,
     ODR_NOMINAL_HZ,
-    BoxcarReducer,
+    TriangleReducer,
     FifoClock,
     ImuRateSettings,
     decode_fifo_sets,
@@ -111,34 +111,51 @@ def test_clock_timestamps_stay_strictly_increasing_across_a_reset() -> None:
     assert clock.stamp(10.2, 0) == []
 
 
-def test_boxcar_averages_sets_into_one_anti_aliased_stream_sample() -> None:
-    reducer = BoxcarReducer(4)
-    sets = [(100 + i, -100, 0, 0, 0, 16384 + i) for i in range(10)]
-    times = [float(i) for i in range(10)]
+def test_triangle_reducer_stamps_each_output_at_its_peak_weight_set() -> None:
+    reducer = TriangleReducer(4)
+    sets = [(i, -100, 0, 0, 0, 16384) for i in range(14)]
+    times = [float(i) for i in range(14)]
     out = reducer.push(sets, times, read_seconds=0.002)
-    assert len(out) == 2  # 8 of 10 sets consumed; two remain buffered
-    assert out[0].monotonic == pytest.approx(1.5)
-    assert out[0].gyro_raw == (102, -100, 0) and out[0].accel_raw == (0, 0, 16386)
-    assert out[0].gyro_dps[0] == pytest.approx(101.5 * 0.00875)
-    assert out[0].i2c_read_seconds == 0.002
-    out2 = reducer.push(sets[:2], times[:2])
-    assert len(out2) == 1  # the two buffered sets complete a third average
+    assert len(out) == 2  # 12 of 14 sets consumed; the first block only primes the window; two remain buffered
+    # A linear input comes out at the window's centre, the last set of a block (3 and 7).
+    assert [o.monotonic for o in out] == [3.0, 7.0]
+    assert out[0].gyro_dps[0] == pytest.approx(3.0 * 0.00875)
+    assert out[1].gyro_dps[0] == pytest.approx(7.0 * 0.00875)
+    assert out[0].gyro_raw == (3, -100, 0) and out[0].i2c_read_seconds == 0.002
+    assert len(reducer.push(sets[:2], times[:2])) == 1  # the buffered sets complete the next block
     reducer.reset()
-    assert reducer.push(sets[:3], times[:3]) == []
+    assert reducer.push(sets[:7], times[:7]) == []
 
 
-@pytest.mark.parametrize("factor,batch", [(4, 8), (8, 38), (32, 8), (32, 38), (2, 7)])
-def test_every_boxcar_average_of_a_constant_input_is_that_constant_whatever_the_batching(factor: int, batch: int) -> None:
-    """An emit mid-batch must not leave later sets of the same batch in a discarded accumulator."""
-    reducer = BoxcarReducer(factor)
+@pytest.mark.parametrize("factor,batch", [(4, 8), (8, 38), (32, 8), (32, 38), (2, 7), (1, 5)])
+def test_every_triangle_average_of_a_constant_input_is_that_constant_whatever_the_batching(factor: int, batch: int) -> None:
+    """The weights sum to one and a mid-batch emit must not strand later sets of the same batch."""
+    reducer = TriangleReducer(factor)
     constant = (1000, -2000, 300, 40, -16384, 5)
     out = []
     moment = 0.0
     for _ in range(40):
         out += reducer.push([constant] * batch, [moment + i for i in range(batch)])
         moment += batch
-    assert len(out) == 40 * batch // factor
+    assert len(out) == 40 * batch // factor - 1
     assert all((s.gyro_raw, s.accel_raw) == (constant[:3], constant[3:]) for s in out)
+
+
+def test_triangle_reducer_removes_a_tone_at_the_output_rate_that_a_boxcar_only_attenuates() -> None:
+    import math
+
+    factor = 8
+    def tone(cycles_per_block: float) -> list[float]:
+        reducer = TriangleReducer(factor)
+        sets = [(round(20000 * math.cos(2 * math.pi * cycles_per_block * i / factor)), 0, 0, 0, 0, 0) for i in range(factor * 60)]
+        return [abs(o.gyro_raw[0]) for o in reducer.push(sets, [float(i) for i in range(len(sets))])]
+
+    assert max(tone(1.0)) <= 2  # exactly one cycle per output period: a null of both stages
+    assert max(tone(2.0)) <= 2
+    assert max(tone(0.0)) == 20000  # DC passes unchanged
+    near_null = max(tone(1.1))
+    boxcar_gain = abs(math.sin(math.pi * 1.1) / (factor * math.sin(math.pi * 1.1 / factor)))
+    assert near_null < 20000 * boxcar_gain * 0.5  # second stage squares the attenuation
 
 
 def test_clock_never_stamps_a_set_after_the_read_that_returned_it_even_behind_a_backlog() -> None:

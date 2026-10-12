@@ -270,21 +270,28 @@ class FifoClock:
         return times
 
 
-class BoxcarReducer:
-    """Average every `factor` consecutive sets into one anti-aliased stream sample."""
+class TriangleReducer:
+    """Decimate by `factor` with a triangular window two blocks long (two cascaded boxcars).
+
+    A plain boxcar has only a 13 dB first sidelobe, so strong vibration (the fans at full speed put
+    over 1 g near 200 Hz on the sensor) aliases into the stream; the triangular window has roughly
+    twice the stopband attenuation in dB at the same passband width. Every output is a weighted mean
+    of the 2*factor-1 sets whose peak weight is the last set of a block, which is the time stamped on
+    it, so it appears one output period after that time. The first block yields nothing.
+    """
 
     def __init__(self, factor: int) -> None:
         if factor < 1:
             raise ValueError("factor must be positive")
         self._factor = factor
-        self._sums = [0] * SET_WORDS
-        self._count = 0
-        self._first_time = 0.0
+        self.reset()
 
     def reset(self) -> None:
-        # Zero in place: `push` holds a reference to this list across an emit that resets mid-batch.
-        self._sums[:] = [0] * SET_WORDS
-        self._count = 0
+        self._finishing = [0] * SET_WORDS  # output of the previous block: its ramp-up plus this block's ramp-down
+        self._starting = [0] * SET_WORDS  # output of this block: its ramp-up so far
+        self._position = 0
+        self._blocks = 0
+        self._peak_time = 0.0  # time of the last set of the previous block
 
     def push(
         self,
@@ -294,22 +301,29 @@ class BoxcarReducer:
         read_seconds: float = 0.0,
     ) -> list[ImuSample]:
         out: list[ImuSample] = []
-        sums = self._sums
+        factor = self._factor
         for values, moment in zip(sets, times):
-            if self._count == 0:
-                self._first_time = moment
+            position = self._position
+            rise, fall = position + 1, factor - 1 - position
+            finishing, starting = self._finishing, self._starting
             for axis in range(SET_WORDS):
-                sums[axis] += values[axis]
-            self._count += 1
-            if self._count == self._factor:
-                out.append(self._emit((self._first_time + moment) / 2.0, read_seconds))
+                value = values[axis]
+                starting[axis] += rise * value
+                finishing[axis] += fall * value
+            self._position = position + 1
+            if self._position == factor:
+                if self._blocks:
+                    out.append(self._emit(self._peak_time, read_seconds))
+                self._peak_time = moment
+                self._finishing, self._starting = self._starting, [0] * SET_WORDS
+                self._position = 0
+                self._blocks += 1
         return out
 
     def _emit(self, moment: float, read_seconds: float) -> ImuSample:
-        count = self._count
-        mean = [total / count for total in self._sums]
+        norm = self._factor * self._factor
+        mean = [total / norm for total in self._finishing]
         raw = tuple(round(value) for value in mean)
-        self.reset()
         return ImuSample(
             monotonic=moment,
             gyro_dps=tuple(value * GYRO_DPS_PER_LSB for value in mean[:3]),
@@ -350,7 +364,7 @@ def sets_in(diff_words: int) -> int:
 
 
 __all__ = [
-    "BoxcarReducer",
+    "TriangleReducer",
     "FifoClock",
     "ImuRateSettings",
     "DEFAULT_STREAM_HZ",

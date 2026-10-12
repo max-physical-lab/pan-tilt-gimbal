@@ -172,7 +172,7 @@ def test_a_faster_stream_reduces_by_the_smaller_ratio(tmp_path) -> None:
     sensor = ScriptedFifoSensor(instance, settings, [_batch(8) for _ in range(16)])
     subscriber = instance.sample_stream.subscribe()
     instance._sample_loop(sensor)
-    assert subscriber.qsize() == 16  # 128 sets / 8 per stream sample
+    assert subscriber.qsize() == 15  # 128 sets / 8 per block = 16 blocks; the first only primes the triangular window
     assert instance._baseline_window.maxlen == 2080 and instance._latest_1s.maxlen == 416
 
 

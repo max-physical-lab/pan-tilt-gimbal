@@ -201,7 +201,7 @@ def test_fifo_loop_reduces_full_rate_sets_to_the_52hz_stream(tmp_path) -> None:
     subscriber = instance.sample_stream.subscribe()
     instance._sample_loop(sensor)
     received = [subscriber.get_nowait()[0] for _ in range(subscriber.qsize())]
-    assert len(received) == 4  # 128 sets / 32 per stream sample
+    assert len(received) == 3  # 128 sets / 32 per block = 4 blocks; the first only primes the triangular window
     assert received[0]["gyro_dps"][0] == pytest.approx(100 * 0.00875)
     assert received[0]["accel_g"][2] == pytest.approx(16384 * FIFO_ACCEL_G_PER_LSB)
     assert instance.rate_status()["fifo"]["sets"] == 128
@@ -217,7 +217,7 @@ def test_fifo_overrun_resets_the_fifo_and_discards_a_partial_average(tmp_path) -
     instance._sample_loop(sensor)
     assert sensor.resets == 2  # one flush when the loop starts, one for the overrun
     assert instance.rate_status()["fifo"]["overruns"] == 1
-    assert subscriber.qsize() == 2  # decimation 2: the pre-overrun half average was dropped
+    assert subscriber.qsize() == 1  # 4 sets after the reset = 2 blocks of 2: one output; the pre-overrun set was dropped
 
 
 def test_reconfigure_request_ends_the_loop_for_a_clean_sensor_restart(tmp_path) -> None:

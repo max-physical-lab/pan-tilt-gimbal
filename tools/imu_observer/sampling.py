@@ -27,10 +27,10 @@ from gimbalctl.hardware.imu_fifo import (
     ODR_NOMINAL_HZ,
     RAW_FLAG_GAP_BEFORE,
     RAW_RECORD_HEADER,
-    BoxcarReducer,
     FifoClock,
     STREAM_HZ_CHOICES,
     STREAM_SETTINGS_FILE,
+    TriangleReducer,
     ImuRateSettings,
     save_rate_settings,
 )
@@ -308,7 +308,7 @@ class SamplingMixin:
     def _fifo_loop(self, sensor: Any) -> None:
         settings: ImuRateSettings = sensor.settings
         clock = FifoClock(ODR_NOMINAL_HZ[settings.odr_hz])
-        reducer = BoxcarReducer(settings.decimation)
+        reducer = TriangleReducer(settings.decimation)
         period = settings.batch_ms / 1000.0
         sensor.reset_fifo()  # sets queued during start-up settling are old; time them from an empty FIFO
         stats = self._fifo_stats = self._new_fifo_stats()
