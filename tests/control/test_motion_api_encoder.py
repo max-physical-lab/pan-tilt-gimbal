@@ -86,7 +86,10 @@ def test_encoder_auto_return_api_refuses_other_motion_interlocks(interlock: str)
 
 @pytest.mark.parametrize(
     "payload",
-    [b'{"node_id":3,"period_ms":20}', b'{"node_id":1,"period_ms":65536}', b'{"node_id":true,"period_ms":20}'],
+    [
+        b'{"node_id":3,"period_ms":20}', b'{"node_id":1,"period_ms":65536}', b'{"node_id":true,"period_ms":20}',
+        b'{"node_id":1,"period_ms":1}', b'{"node_id":2,"period_ms":2}', b'{"node_id":1,"period_ms":3}',  # collides with F5 on the shared CAN ID
+    ],
 )
 def test_encoder_auto_return_api_rejects_invalid_axis_and_period(payload: bytes) -> None:
     api, calls = _fake_auto_return_api()

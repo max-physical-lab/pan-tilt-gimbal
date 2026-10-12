@@ -322,6 +322,7 @@ class ApiStateMotionLoopMixin:
                             axes_before_tick,
                             observed_at_monotonic=now,
                         )
+                        self._check_can_rx_alive(owner)
                         self._ingest_position_encoder_telemetry(
                             owner,
                             axes_before_tick,
@@ -559,7 +560,7 @@ class ApiStateMotionLoopMixin:
                                 write_timeout=EXPERIMENT_CAN_WRITE_TIMEOUT,
                             )
                     except (GimbalCanError, OSError, TimeoutError, ValueError):
-                        self._drop_bus()
+                        self._drop_dead_bus(swallow=True)
                 self._mark_can_failure(error)
                 self._record_event(
                     "planned_position_fault",

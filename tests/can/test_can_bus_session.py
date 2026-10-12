@@ -198,7 +198,10 @@ def test_only_oserror_from_session_body_drops_owner_and_bus(
         with service.session():
             raise OSError("transport lost")
 
-    assert harness.calls.index(("owner_close", True)) < harness.calls.index(("bus_close", harness.bus))
+    # a failed bus cannot carry the 0x01 disable, so the owner closes without waiting for its acknowledgement
+    assert harness.calls.index(("auto_return_unknown", harness.owner)) < harness.calls.index(("owner_close", False))
+    assert harness.calls.index(("owner_close", False)) < harness.calls.index(("bus_close", harness.bus))
+    assert [event[0] for event in harness.events] == ["can_bus_recycle_forced"]
     assert service.current_owner() is None
     assert service.current_bus() is None
     assert harness.drop_count == 1
@@ -280,6 +283,64 @@ def test_failed_powered_owner_close_retains_bus_and_owner_for_safe_retry(
     assert service.current_bus() is harness.bus
     assert harness.drop_count == 0
     assert not any(call[0] == "bus_close" for call in harness.calls)
+
+
+def test_a_dead_bus_is_reopened_even_though_no_drive_can_acknowledge_the_disable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """2026-10-12: the polite close needed an ACK over the dead bus, so the tty was never reopened."""
+
+    harness = Harness(motor_power_on=True)
+    service = harness.service(monkeypatch)
+    now = [100.0]
+    service._clock = lambda: now[0]
+
+    def close(*, auto_return_disable_required: bool) -> None:
+        harness.calls.append(("owner_close", auto_return_disable_required))
+        if auto_return_disable_required:
+            raise AutoReturnCleanupError("no CAN response 0x01 from ID 0x001")
+        harness.owner.running = False
+
+    harness.owner.close = close
+
+    def unanswered() -> None:
+        raise OSError("disable ACK missing")
+
+    harness.owner.reconcile_auto_return_disabled = unanswered
+    with pytest.raises(OSError):
+        with service.session():
+            pass
+    assert service._reconcile_retry_after > now[0]  # the dead bus put reconciling into back-off
+
+    with pytest.raises(AutoReturnCleanupError):
+        service.drop()
+    assert service.current_bus() is harness.bus  # the polite drop keeps the dead tty open
+
+    service.drop(force=True)
+    assert service.current_bus() is None and service.current_owner() is None
+    assert harness.calls.index(("owner_close", False)) < harness.calls.index(("bus_close", harness.bus))
+    assert service._reconcile_retry_after == 0.0  # the next owner may reconcile at once
+    assert [event[0] for event in harness.events] == ["can_bus_recycle_forced"]
+    assert harness.events[0][3]["auto_return_state"] == "unknown"
+
+    harness.owner.reconcile_auto_return_disabled = lambda: harness.calls.append(("reconcile_ok", harness.owner))
+    with service.session():
+        pass
+    assert harness.calls.count(("bus_enter", harness.bus)) == 2 and ("reconcile_ok", harness.owner) in harness.calls
+
+
+def test_forcing_with_the_motor_supply_off_is_the_ordinary_power_off_drop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    harness = Harness(motor_power_on=False)
+    service = harness.service(monkeypatch)
+    with service.session():
+        pass
+
+    service.drop(force=True)
+
+    assert [event[0] for event in harness.events] == ["encoder_auto_return_state_unknown"]
+    assert ("owner_close", False) in harness.calls
 
 
 def test_unanswered_reconcile_backs_off_so_sweeps_fail_fast_then_retry(

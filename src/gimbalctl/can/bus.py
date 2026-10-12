@@ -26,7 +26,7 @@ import time
 from typing import Callable
 
 from gimbalctl.can.bus_commands import SlcanBusDeviceControlMixin, SlcanBusMotionMixin
-from gimbalctl.can.bus_io import SlcanBusFrameIOMixin, SlcanBusReadbackMixin
+from gimbalctl.can.bus_io import AdapterTelemetry, SlcanBusFrameIOMixin, SlcanBusReadbackMixin
 from gimbalctl.can.bus_readers import SlcanBusEncoderReadersMixin, SlcanBusSpeedReaderMixin, SlcanBusSystemReadersMixin
 from gimbalctl.can.errors import CanReceiveOwnershipError, GimbalCanError
 from gimbalctl.can.frames import CAN_BITRATE_COMMANDS, DEFAULT_CAN_BITRATE, DEFAULT_CAN_CHANNEL, DEFAULT_SERIAL_BAUD
@@ -57,6 +57,11 @@ def find_canable_channel() -> str:
     )
 
 
+# Asked once after the channel is open: the firmware version ("V") and the status flags ("F"). An adapter that does not know
+# a command answers with a BELL, which is counted, so the probe doubles as a check of what the firmware supports.
+ADAPTER_PROBES = ("V", "F")
+
+
 class SlcanBus(
     SlcanBusFrameIOMixin,
     SlcanBusReadbackMixin,
@@ -79,6 +84,7 @@ class SlcanBus(
         self.serial_baud = serial_baud
         self.can_bitrate = can_bitrate
         self._fd: int | None = None
+        self.adapter = AdapterTelemetry()
         self._rx = bytearray()
         self._exclusive_claimed = False
         self._protocol_access_claimed = False
@@ -124,6 +130,8 @@ class SlcanBus(
             self._slcan_command(CAN_BITRATE_COMMANDS[self.can_bitrate])
             self._slcan_command("O")
             self._flush_input()
+            for probe in ADAPTER_PROBES:  # the replies are read, with every other line, by whoever owns RX
+                self._slcan_command(probe)
         except Exception:
             self.close()
             raise

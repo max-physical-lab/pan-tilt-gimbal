@@ -9,6 +9,9 @@ from typing import Any
 
 from control_runtime.state_constants import (
     CAN_COMMAND_TIMEOUT,
+    CAN_RECYCLE_BACKOFF_MAX_SECONDS,
+    CAN_RX_CHECK_INTERVAL_SECONDS,
+    CAN_RX_SILENCE_SECONDS,
     CAN_RECOVERY_FAILURES,
     CAN_RECYCLE_RETRY_BACKOFF_SECONDS,
     CAN_STATUS_TIMEOUT,
@@ -18,7 +21,6 @@ from control_runtime.state_helpers import _validate_axis
 from gimbalctl.can.bus import SlcanBus
 from gimbalctl.can.errors import GimbalCanError
 from gimbalctl.can.owner_runtime import CanOwnerRuntime
-from gimbalctl.encoder.feedback_models import AutoReturnCleanupError
 
 
 class ApiStateCanTransportMixin:
@@ -33,6 +35,18 @@ class ApiStateCanTransportMixin:
 
     def _drop_bus(self) -> None:
         self._can_session.drop()
+
+    def _drop_dead_bus(self, *, swallow: bool = False) -> None:
+        """Drop a bus that failed, without waiting for the drives to confirm the auto-return disable.
+
+        ``swallow`` keeps a caller that must not die (the motion loop) alive when even the forced drop fails.
+        """
+
+        try:
+            self._can_session.drop(force=True)
+        except (GimbalCanError, OSError):
+            if not swallow:
+                raise
 
     def current_can_owner(self) -> CanOwnerRuntime | None:
         """Expose the live owner to typed in-process control collaborators."""
@@ -77,6 +91,59 @@ class ApiStateCanTransportMixin:
                 "f5_pacer": {"state": "inline"} if pacer is None else pacer.status(),
             }
 
+    def _note_adapter_bells(self, bus: Any, now: float) -> None:
+        """Record, at most once a second, that the adapter answered something with a BELL (it rejected a command)."""
+
+        adapter = getattr(bus, "adapter", None)
+        seen = getattr(self, "_can_adapter_bell_seen", 0)
+        if adapter is None or adapter.bell <= seen or now < getattr(self, "_can_adapter_event_at", 0.0) + 1.0:
+            return
+        self._can_adapter_bell_seen, self._can_adapter_event_at = adapter.bell, now
+        self._record_event(
+            "can_adapter_bell",
+            source="transport",
+            reason="adapter_answered_with_bell",
+            details={"bell_total": adapter.bell, "new": adapter.bell - seen, "adapter": adapter.snapshot()},
+        )
+
+    def _check_can_rx_alive(self, owner: CanOwnerRuntime) -> None:
+        """Fault a running trajectory whose enabled encoder stream went silent.
+
+        The F5 writes of a dead bus keep succeeding (they only reach the adapter's serial buffer) and the status sweep is
+        suspended during motion, so without this the gimbal flies open loop until the path ends. Raises GimbalCanError,
+        which the control loop turns into a stop of the streaming axes. Only axes in their trajectory are judged: the
+        settle phase after it legitimately pauses its rows.
+        """
+
+        now = time.monotonic()
+        if now < getattr(self, "_can_rx_checked_at", 0.0) + CAN_RX_CHECK_INTERVAL_SECONDS:
+            return
+        self._can_rx_checked_at = now
+        self._note_adapter_bells(owner.bus, now)
+        feedback = owner.encoder_feedback
+        states = feedback.auto_return_states()
+        silent: dict[int, float] = {}
+        for node_id in self.motion_runtime.axes_in_trajectory():
+            sample = feedback.latest(node_id)
+            if sample is not None and states.get(feedback.node_to_axis[node_id]) == "enabled":
+                age = now - sample.received_at_monotonic
+                if age > CAN_RX_SILENCE_SECONDS:
+                    silent[node_id] = round(age, 3)
+        if not silent:
+            return
+        with self._transport_lock:
+            self._can_failure_streak = max(self._can_failure_streak, CAN_RECOVERY_FAILURES)  # the next sweep may recycle the bus
+        self._record_event(
+            "can_rx_silent",
+            source="position_controller",
+            reason="encoder_stream_silent_during_motion",
+            details={"silent_seconds": silent, "threshold_seconds": CAN_RX_SILENCE_SECONDS},
+        )
+        raise GimbalCanError(
+            "CAN receive path silent while the trajectory runs: no encoder frame for "
+            + ", ".join(f"{age:.2f} s on node {node_id}" for node_id, age in sorted(silent.items()))
+        )
+
     def _mark_can_success(self) -> None:
         changed = False
         with self._transport_lock:
@@ -85,6 +152,7 @@ class ApiStateCanTransportMixin:
             self._can_last_success_at = time.monotonic()
             self._can_last_error = None
             self._can_failure_streak = 0
+            self._can_recycle_backoff = CAN_RECYCLE_RETRY_BACKOFF_SECONDS
         if changed:
             self._record_event(
                 "can_transport_ready",
@@ -181,21 +249,25 @@ class ApiStateCanTransportMixin:
                     if self._experiment_session_id is not None:
                         return
                 try:
-                    self._drop_bus()
-                except AutoReturnCleanupError as error:
-                    # The drive cannot acknowledge the 0x01 disable (not booted, unpowered or
-                    # unwired). The owner keeps RX for a later reconcile, so this attempt is
-                    # spent: failures must accumulate again before the next recycle.
+                    self._drop_dead_bus()
+                except (GimbalCanError, OSError) as error:
+                    # Not even the forced drop worked, so the tty stays as it is: this attempt is spent and
+                    # failures must accumulate again before the next recycle.
                     self._record_event(
                         "can_bus_recycle_deferred",
                         source="transport",
-                        reason="auto_return_disable_unconfirmed",
-                        details={"error": str(error), "owner_retained": True},
+                        reason="forced_drop_failed",
+                        details={"error": f"{type(error).__name__}: {error}", "owner_retained": True},
                     )
                     with self._transport_lock:
                         self._can_failure_streak = 0
                     self._can_recycle_retry_after = time.monotonic() + CAN_RECYCLE_RETRY_BACKOFF_SECONDS
                     return
+                # Silent drives (unpowered, unwired) would otherwise be recycled every few seconds: each recycle waits
+                # twice as long as the last until an axis answers again.
+                backoff = getattr(self, "_can_recycle_backoff", CAN_RECYCLE_RETRY_BACKOFF_SECONDS)
+                self._can_recycle_retry_after = time.monotonic() + backoff
+                self._can_recycle_backoff = min(backoff * 2.0, CAN_RECYCLE_BACKOFF_MAX_SECONDS)
         with self._transport_lock:
             self._can_transport_state = "recovering"
             self._can_failure_streak = 0

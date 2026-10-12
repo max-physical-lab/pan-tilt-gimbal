@@ -90,6 +90,25 @@ repo 定義兩種互相獨立的馬達控制：
   只有 `tools/diagnostics/can_probe.py move` 會先讀 `0x8C`，不回覆時改以前後 Encoder 讀數判定。
   換新驅動器或恢復原廠設定後需在 CAN owner 停止時重設：
   `tools/diagnostics/can_probe.py set-response --node-id <1|2> --mode none --execute`（會讀回確認）。
+- 同 ID 單一發話者原則：SERVO42D 的回覆、主動回傳（`0x35` auto-return）與主機命令全用同一個 CAN ID
+  （節點位址），仲裁分不出誰先，同時起送就在資料段碰撞。F5 回覆已由 `0x8C none` 關掉；剩下會與主機
+  F5 搶線的是 auto-return。2026-10-12 以 F5 500 Hz ＋ auto-return 2 ms 跑路徑，路徑開始後 1.25 s
+  兩軸編碼器同時停止，F5 寫入仍全數回報 `success`（只代表位元組進了 cdc-acm 緩衝，不是匯流排確認），
+  runtime 要等路徑結束才發現，之後只有重開 Pi 救得回來。碰撞是最可能的機制，但 SLCAN 讀不到 TEC，
+  尚無直接觀測。對應規則：
+  - `POST /api/motor/encoder-auto-return` 拒絕 `period_ms` 1–3（`0` 關閉、至少 4 ms 才可啟用）；
+    benchmark 在真機上同樣拒絕。`tools/gimbal_benchmark.py soak` 可用 `--allow-unsafe-auto-return` 刻意重現。
+  - 軌跡運行中，已啟用 auto-return 的軸若 0.25 s 沒有任何 `0x35` 樣本，控制迴圈停止並讓兩軸 fault
+    （事件 `can_rx_silent`），不再飛到路徑結束。只判斷軌跡中的軸：規劃終點後的 settle 階段，
+    runtime 只在需要時追蹤樣本，列可能停頓 1–2 s。
+  - 匯流排判死（連續失敗且沒有軸在線）或寫入 `OSError` 後，recycle 不再等驅動器確認關閉 auto-return
+    （死匯流排上收不到，舊流程因此永遠不重開 tty），改為強制關閉並把軸的 auto-return 狀態記為 `unknown`，
+    下一個 owner 會先 reconcile 再送任何輪詢；事件 `can_bus_recycle_forced`。強制 recycle 的間隔
+    10 s 起每次加倍至 120 s，有軸回應後重算。強制 recycle 能否解除轉接器的 bus-off 閂鎖尚未在實機證實。
+  - 開啟匯流排後送一次 `V`（版本）與 `F`（狀態旗標）；SLCAN 轉接器對無法處理的命令回單獨的 BELL
+    （`\a`，不帶 CR），舊的接收端因此丟掉緊接其後的真實幀。現在 BELL 被計數並剝除，轉接器回覆的
+    `V`/`F` 行記入 `gimbal.encoder_feedback.adapter`（運動中也即時更新）；BELL 變多會記錄事件
+    `can_adapter_bell`（每秒最多一筆）。`F` 是否被這顆 CANable2 韌體支援尚未確認，回 BELL 即代表不支援。
 
 repo 提供 `pan-tilt-gimbal-gpio-safe-off.service`，預期在開機時把 GPIO17 設為低電位；unit
 只宣告它排在 API 前，Pi 上是否已啟用、是否確實先執行，必須從當下 systemd 狀態確認。
@@ -144,7 +163,7 @@ RX dispatcher、Encoder feedback、TX scheduler 與 owner 的 monotonic deadline
 {"node_id": 1, "period_ms": 20}
 ```
 
-`node_id` 僅接受軸 1 或 2；`period_ms` 是 0 到 65535 的整數。正值透過既有 `EncoderFeedback.configure_auto_return()` 發送 SERVO42D `0x01` 設定 `0x35` 主動回傳，`0` 表示要求停用。API 先確認沒有研究 session、規劃位置移動或速度租約，且 GPIO17 馬達供電已開；BUS 忙碌或互鎖不符合會回報 conflict/busy，不執行設定。成功回覆表示驅動器已確認設定命令，不代表已收到指定頻率的 encoder 資料。
+`node_id` 僅接受軸 1 或 2；`period_ms` 是 0 或 4 到 65535 的整數（1–3 ms 會與主機 F5 在同一個 CAN ID 上碰撞，見上方「同 ID 單一發話者原則」）。正值透過既有 `EncoderFeedback.configure_auto_return()` 發送 SERVO42D `0x01` 設定 `0x35` 主動回傳，`0` 表示要求停用。API 先確認沒有研究 session、規劃位置移動或速度租約，且 GPIO17 馬達供電已開；BUS 忙碌或互鎖不符合會回報 conflict/busy，不執行設定。成功回覆表示驅動器已確認設定命令，不代表已收到指定頻率的 encoder 資料。
 
 操作結果中的 `rx_measurement` 只根據實際收到、且被分類為 `auto_return` 的 `0x35` frame 計算：
 
@@ -209,7 +228,7 @@ Pi 端不是把瀏覽器的每一次滑桿事件直接當成永久速度命令�
 
 每個速度命令都有單調遞增的 command sequence；API 回應及 `/api/status` 會顯示最後命令、
 最後成功 0x32 回讀、連續失敗、延遲與 HTTP request ID。事件同時寫入 systemd journal、
-記憶體 ring，以及 `/home/chenliangyu/pan-tilt-gimbal/var/gimbal-events.jsonl`，因此 API 重啟後
+記憶體 ring，以及 journal 檔（預設 `var/gimbal-events.jsonl`，由環境變數 `GIMBAL_EVENT_JOURNAL` 指定；Lyra 上的 API 單元指向 `/var/lib/pan-tilt-gimbal-imu-observer/gimbal-events.jsonl`，上限 4 MiB、保留最近 256 筆），因此 API 重啟後
 仍可從 `/api/events` 還原最近的斷電因果鏈。GPIO17 HIGH 只代表控制腳電位，不代表 20V
 已到達 SERVO42D；只有看到 CAN 回應才會標記 control path confirmed，實際電壓仍須萬用電表量測。
 

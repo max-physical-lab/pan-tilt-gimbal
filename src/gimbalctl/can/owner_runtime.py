@@ -432,9 +432,11 @@ class CanOwnerRuntime:
             axes[str(axis)] = {**asdict(axis_metrics), "latest": latest_payload}
             axes[str(axis)]["motion_tick_latest"] = self.motion_tick_snapshot(axis_metrics.node_id)
             axes[str(axis)]["motion_tick_dropped"] = self._motion_tick_dropped[axis_metrics.node_id]
+        adapter = getattr(self.bus, "adapter", None)
         return {
             "state": "running" if self.running else "stopped",
             "receive": asdict(metrics.receive),
+            "adapter": None if adapter is None else adapter.snapshot(),
             "axes": axes,
             "tx": asdict(self.tx.snapshot()),
         }

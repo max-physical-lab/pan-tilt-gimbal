@@ -12,6 +12,40 @@ from gimbalctl.can.codec import decode_encoder, decode_speed, encode_slcan, mks_
 from gimbalctl.can.errors import CanProtocolError, CanReceiveOwnershipError
 from gimbalctl.can.frames import CanFrame, EncoderReading, SpeedReading
 
+BELL = b"\x07"
+ADAPTER_REPLY_HEADS = frozenset({b"V", b"v", b"N", b"F"})  # answers to the version, serial number and status-flag probes
+
+
+class AdapterTelemetry:
+    """What the SLCAN adapter says besides CAN frames, so that a failure that is otherwise silent leaves a trace.
+
+    A Lawicel adapter answers a rejected command with a lone BELL and a probe with a line of its own. The BELL has no
+    carriage return of its own, so it used to swallow the next real frame (the line then began with it and was dropped).
+    Counters are written by the single receiving thread and read for status without a lock.
+    """
+
+    def __init__(self) -> None:
+        self.bell = 0
+        self.unknown_lines = 0
+        self.replies: dict[str, str] = {}
+        self.last_bell_monotonic: float | None = None
+
+    def note_bell(self, count: int) -> None:
+        self.bell += count
+        self.last_bell_monotonic = time.monotonic()
+
+    def note_reply(self, line: bytes) -> None:
+        self.replies[chr(line[0])] = line.decode("ascii", "replace")[:40]
+
+    def snapshot(self) -> dict[str, object]:
+        last = self.last_bell_monotonic
+        return {
+            "bell": self.bell,
+            "unknown_lines": self.unknown_lines,
+            "replies": dict(self.replies),
+            "last_bell_age_seconds": None if last is None else round(max(0.0, time.monotonic() - last), 3),
+        }
+
 
 class SlcanBusFrameIOMixin:
     """Send and receive CAN frames with ownership tracking."""
@@ -76,11 +110,20 @@ class SlcanBusFrameIOMixin:
                     line, _, remainder = self._rx.partition(b"\r")
                     self._rx = bytearray(remainder)
                     line = bytes(line)
+                    if line[:1] == BELL:
+                        bare = line.lstrip(BELL)
+                        self.adapter.note_bell(len(line) - len(bare))
+                        line = bare
                     if not line:
                         continue
-                    if line[:1] not in {b"t", b"T"}:
+                    head = line[:1]
+                    if head in ADAPTER_REPLY_HEADS:
+                        self.adapter.note_reply(line)
                         continue
-                    if line[:1] == b"T":
+                    if head == b"T":
+                        continue  # extended-ID frames are not part of the MKS protocol
+                    if head != b"t":
+                        self.adapter.unknown_lines += 1
                         continue
                     try:
                         return replace(

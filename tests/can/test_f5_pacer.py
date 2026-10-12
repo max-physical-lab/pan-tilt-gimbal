@@ -407,7 +407,7 @@ def test_bus_routes_every_write_through_the_pacer_and_reopens_after_it_closes() 
     bus = SlcanBus(name, serial_baud=PORTABLE_BAUD)
     try:
         bus.__enter__()
-        assert tap.lines(3) == [b"C", b"S6", b"O"]
+        assert tap.lines(5) == [b"C", b"S6", b"O", b"V", b"F"]  # setup, then the identity and status probes
         handle = F5Pacer(bus.fileno())
         handle.start()
         try:

@@ -5,6 +5,7 @@ from __future__ import annotations
 import signal
 import sys
 import threading
+import types
 from pathlib import Path
 
 import gimbal_control_api as control_api_module
@@ -168,7 +169,7 @@ def test_status_loop_survives_a_failing_bus_recycle(monkeypatch, failure) -> Non
     assert api._status_payload is not None, "the loop kept publishing snapshots"
 
 
-def test_failed_recycle_consumes_its_attempt_instead_of_retrying_every_refresh() -> None:
+def _recycling_api(drop):
     api = object.__new__(ApiState)
     api._transport_lock = threading.Lock()
     api._can_failure_streak = state_constants.CAN_RECOVERY_FAILURES
@@ -178,50 +179,79 @@ def test_failed_recycle_consumes_its_attempt_instead_of_retrying_every_refresh()
     api._experiment_session_id = None
     api._experiment_motion_mode = None
     api.io_lock = threading.Lock()
-    events = []
-    api._record_event = lambda name, **kwargs: events.append(name)
+    api.events = []
+    api._record_event = lambda name, **kwargs: api.events.append((name, kwargs))
+    api._can_session = types.SimpleNamespace(drop=drop)
+    return api
+
+
+PAYLOAD = {"motor_power": {"enabled": True}, "axes": [{"online": False}]}
+
+
+def test_a_recycle_replaces_the_bus_without_waiting_for_drive_acknowledgements() -> None:
     drops = []
+    api = _recycling_api(lambda *, force=False: drops.append(force))
+    api._recycle_bus_if_needed(PAYLOAD)
 
-    def drop_bus():
-        drops.append(1)
-        raise AutoReturnCleanupError("disable ACK unconfirmed")
-
-    api._drop_bus = drop_bus
-    payload = {"motor_power": {"enabled": True}, "axes": [{"online": False}]}
-    api._recycle_bus_if_needed(payload)
-    api._recycle_bus_if_needed(payload)
-
-    assert drops == [1], "one failed attempt resets the streak; the next needs fresh failures"
-    assert api._can_failure_streak == 0
-    assert "can_bus_recycle_deferred" in events
+    assert drops == [True], "the dead bus cannot carry the 0x01 disable ACK the polite close waits for (2026-10-12)"
+    assert api._can_transport_state == "recovering" and api._can_failure_streak == 0
 
 
-def test_failed_recycle_backs_off_before_the_next_attempt(monkeypatch) -> None:
-    api = object.__new__(ApiState)
-    api._transport_lock = threading.Lock()
-    api._can_failure_streak = state_constants.CAN_RECOVERY_FAILURES
-    api._can_transport_state = "degraded"
-    api._motor_command_gate = threading.Lock()
-    api._experiment_lock = threading.Lock()
-    api._experiment_session_id = None
-    api._experiment_motion_mode = None
-    api.io_lock = threading.Lock()
-    api._record_event = lambda *_args, **_kwargs: None
+def test_recycles_back_off_twice_as_long_each_time_until_an_axis_answers(monkeypatch) -> None:
     drops = []
-
-    def drop_bus():
-        drops.append(1)
-        raise AutoReturnCleanupError("disable ACK unconfirmed")
-
-    api._drop_bus = drop_bus
-    payload = {"motor_power": {"enabled": True}, "axes": [{"online": False}]}
+    api = _recycling_api(lambda *, force=False: drops.append(force))
     clock = [1000.0]
     monkeypatch.setattr(control_api_module.time, "monotonic", lambda: clock[0])
-    api._recycle_bus_if_needed(payload)
+    waits = []
+    for _ in range(6):
+        api._can_failure_streak = state_constants.CAN_RECOVERY_FAILURES
+        before = len(drops)
+        api._recycle_bus_if_needed(PAYLOAD)
+        assert len(drops) == before + 1
+        waits.append(api._can_recycle_retry_after - clock[0])
+        api._can_failure_streak = state_constants.CAN_RECOVERY_FAILURES
+        api._recycle_bus_if_needed(PAYLOAD)
+        assert len(drops) == before + 1, "inside the back-off window the recycle is not repeated"
+        clock[0] = api._can_recycle_retry_after + 0.1
+    base, cap = state_constants.CAN_RECYCLE_RETRY_BACKOFF_SECONDS, state_constants.CAN_RECYCLE_BACKOFF_MAX_SECONDS
+    assert waits == pytest.approx([min(base * 2**i, cap) for i in range(6)]) and waits[-1] == pytest.approx(cap)
+
+    api._mark_can_success()
     api._can_failure_streak = state_constants.CAN_RECOVERY_FAILURES
-    api._recycle_bus_if_needed(payload)
-    assert drops == [1], "inside the backoff window the recycle is not retried"
+    api._recycle_bus_if_needed(PAYLOAD)
+    assert api._can_recycle_retry_after - clock[0] == pytest.approx(base), "an answering axis restarts the schedule"
+
+
+def test_a_failed_forced_drop_consumes_its_attempt_instead_of_retrying_every_refresh(monkeypatch) -> None:
+    drops = []
+
+    def drop(*, force=False):
+        drops.append(force)
+        raise OSError("tty close failed")
+
+    api = _recycling_api(drop)
+    clock = [1000.0]
+    monkeypatch.setattr(control_api_module.time, "monotonic", lambda: clock[0])
+    api._recycle_bus_if_needed(PAYLOAD)
+    api._can_failure_streak = state_constants.CAN_RECOVERY_FAILURES
+    api._recycle_bus_if_needed(PAYLOAD)
+
+    assert drops == [True], "inside the back-off window the recycle is not retried"
+    assert api._can_failure_streak == state_constants.CAN_RECOVERY_FAILURES
+    assert [name for name, _ in api.events] == ["can_bus_recycle_deferred"]
+    assert api.events[0][1]["reason"] == "forced_drop_failed"
     clock[0] += state_constants.CAN_RECYCLE_RETRY_BACKOFF_SECONDS + 1
-    api._can_failure_streak = state_constants.CAN_RECOVERY_FAILURES
-    api._recycle_bus_if_needed(payload)
-    assert drops == [1, 1]
+    api._recycle_bus_if_needed(PAYLOAD)
+    assert drops == [True, True]
+
+
+def test_the_motion_loop_survives_a_bus_that_cannot_even_be_dropped() -> None:
+    """An exception escaping the loop's failure handler would end the only thread that moves the gimbal."""
+
+    def refuse(*, force=False):
+        raise OSError("tty close failed")
+
+    api = _recycling_api(refuse)
+    api._drop_dead_bus(swallow=True)
+    with pytest.raises(OSError, match="tty close failed"):
+        api._drop_dead_bus()

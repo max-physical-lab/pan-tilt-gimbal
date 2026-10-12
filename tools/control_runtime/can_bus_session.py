@@ -160,11 +160,17 @@ class CanBusSessionService:
         try:
             yield bus
         except OSError:
-            self.drop()
+            self.drop(force=True)
             raise
 
-    def drop(self) -> None:
-        """Close the owner before its bus, preserving RX if cleanup fails."""
+    def drop(self, *, force: bool = False) -> None:
+        """Close the owner before its bus, preserving RX if cleanup fails.
+
+        ``force`` is for a bus that failed. Such a bus cannot carry the 0x01 disable the polite close waits for (that
+        wait costs seconds and, when no drive answers, keeps the dead tty open for good), so it closes without the
+        acknowledgement and marks the drives' stream state unknown: the next owner reconciles it before any poll.
+        It also clears the reconcile back-off, because that owner must be allowed to try at once.
+        """
 
         bus = self._bus
         if bus is None:
@@ -190,11 +196,21 @@ class CanBusSessionService:
                     reason="motor_power_gpio17_is_off_at_owner_close",
                     details={"auto_return_state": "unknown", "gpio17_enabled": False},
                 )
-            owner.close(auto_return_disable_required=power_is_on)
+            elif force:
+                owner.encoder_feedback.mark_auto_return_unknown()
+                self._ports.record_event(
+                    "can_bus_recycle_forced",
+                    source="can_bus_session",
+                    reason="bus_failed_closed_without_auto_return_ack",
+                    details={"auto_return_state": "unknown", "gpio17_enabled": True},
+                )
+            owner.close(auto_return_disable_required=power_is_on and not force)
 
         # Do not clear either reference until owner close succeeds. In
         # particular, AutoReturnCleanupError means RX must remain available.
         self._owner = None
         self._bus = None
+        if force:
+            self._reconcile_retry_after = 0.0
         bus.close()
         self._ports.mark_transport_recovering()

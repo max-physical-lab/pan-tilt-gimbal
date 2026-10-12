@@ -134,7 +134,7 @@ def test_slcan_clients_take_exclusive_lock_before_tty_configuration(monkeypatch)
     try:
         first.__enter__()
         first_commands = [command for owner, command in configured if owner == id(first)]
-        assert first_commands == ["C", CAN_BITRATE_COMMANDS[first.can_bitrate], "O"]
+        assert first_commands == ["C", CAN_BITRATE_COMMANDS[first.can_bitrate], "O", "V", "F"]
 
         with pytest.raises(GimbalCanError, match="locked by another gimbal process"):
             second.__enter__()

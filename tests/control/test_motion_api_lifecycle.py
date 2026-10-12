@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import threading
+import types
 import time
 from types import SimpleNamespace
 
@@ -218,7 +219,7 @@ def test_can_recycle_is_fenced_with_admission_and_deferred_during_workflow() -> 
     api._can_transport_state = "degraded"
     api.io_lock = threading.Lock()
     api._record_event = lambda name, **kwargs: events.append((name, kwargs))
-    api._drop_bus = lambda: drops.append("drop")
+    api._can_session = types.SimpleNamespace(drop=lambda *, force=False: drops.append(("drop", force)))
     payload = {
         "motor_power": {"enabled": True},
         "axes": [
@@ -247,7 +248,7 @@ def test_can_recycle_is_fenced_with_admission_and_deferred_during_workflow() -> 
         api._experiment_motion_mode = None
     ApiState._recycle_bus_if_needed(api, payload)
 
-    assert drops == ["drop"]
+    assert drops == [("drop", True)]  # a recycle never waits for drive acknowledgements over the bus it is replacing
     assert api._can_failure_streak == 0
 
 

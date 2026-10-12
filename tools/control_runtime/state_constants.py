@@ -60,6 +60,18 @@ STATUS_FAILSAFE_STREAK = 5
 CAN_RECOVERY_FAILURES = 3
 # After a recycle that could not confirm the drive's 0x01 disable, wait before trying again.
 CAN_RECYCLE_RETRY_BACKOFF_SECONDS = 10.0
+# While a trajectory runs, an enabled encoder auto-return stream that delivers nothing for this long means the receive
+# path is dead (healthy runs never pause beyond ~30 ms). 2026-10-12: the bus died 1.25 s into a path and nothing noticed
+# until the path ended.
+CAN_RX_SILENCE_SECONDS = 0.25
+# The servo's 0x35 frames and the Pi's F5 frames share one CAN ID (the node address). Two talkers that start on the same ID in
+# the same bit time corrupt each other's data field; at a free-running 2 ms period against 500 Hz F5 the adapter lost the bus
+# (2026-10-12). Below this period the runtime does not enable auto-return.
+ENCODER_AUTO_RETURN_MIN_PERIOD_MS = 4
+CAN_RX_CHECK_INTERVAL_SECONDS = 0.02
+# A forced recycle needs no drive acknowledgement, so drives that stay silent (unpowered, unwired) would
+# trigger one every few seconds: each further forced recycle waits twice as long, up to this.
+CAN_RECYCLE_BACKOFF_MAX_SECONDS = 120.0
 STATUS_LOCK_WAIT = 0.01
 # F6 is intentionally one-way. A separate 0x32 readback verifies the latest
 # value, but a single missed read must not cut a healthy physical supply.

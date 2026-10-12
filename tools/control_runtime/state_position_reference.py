@@ -11,6 +11,7 @@ from control_runtime.state_constants import (
     AXES,
     CAN_COMMAND_TIMEOUT,
     CAN_STATUS_TIMEOUT,
+    ENCODER_AUTO_RETURN_MIN_PERIOD_MS,
     POSITION_ENCODER_TIMEOUT_RETRIES,
 )
 from control_runtime.state_helpers import _validate_axis
@@ -362,6 +363,11 @@ class ApiStatePositionReferenceMixin:
             raise ValueError("period_ms must be an integer from 0 to 65535; zero disables auto-return")
         if not 0 <= period_ms <= 0xFFFF:
             raise ValueError("period_ms must be an integer from 0 to 65535; zero disables auto-return")
+        if 0 < period_ms < ENCODER_AUTO_RETURN_MIN_PERIOD_MS:
+            raise ValueError(
+                f"period_ms {period_ms} would make the servo's 0x35 frames collide with the F5 frames on their shared CAN ID; "
+                f"use 0 (off) or at least {ENCODER_AUTO_RETURN_MIN_PERIOD_MS}"
+            )
 
         with self._motor_command_gate:
             if self.stationary_capture_reserved():
