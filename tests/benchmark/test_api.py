@@ -31,6 +31,7 @@ class Fake:
         self.can_timeouts = 0  # answer this many reference captures with the 400 "no CAN response" the API gives a silent servo
         self.stall_reads = 0  # hold this many GETs past the client's timeout (a runtime stuck behind a CAN timeout)
         self.stall_posts = 0
+        self.echo_poll = True  # a runtime that knows slot polling echoes encoder_poll_hz; an older one ignores the field
         self.power: dict = {"power": {"available": True, "channels": [
             {"id": "motor_1", "watts": 3.0, "shunt_saturated": False}, {"id": "motor_2", "watts": 4.0, "shunt_saturated": False},
             {"id": "fan", "watts": 1.0, "shunt_saturated": False}]}}
@@ -89,7 +90,7 @@ def server():
                 fake.refuse_start -= 1
                 self._send(409, {"error": "active_t_ref_target_not_supported"})
             elif self.path == "/api/motion/position/path" and body["action"] == "start":
-                self._send(200, {"path": PLAN})
+                self._send(200, {"path": PLAN} | ({"encoder_poll_hz": body.get("encoder_poll_hz")} if fake.echo_poll else {}))
             else:
                 self._send(200, {"status": "ok"})
 
@@ -246,3 +247,37 @@ def test_a_path_start_may_take_far_longer_than_an_ordinary_request(server, monke
         gimbal.enable_axis(1)  # an ordinary command gives up on the stall ...
     fake.stall_posts = 1
     assert gimbal.start_path([(10.0, -5.0)], 4.0, 200)["path"]["duration_seconds"] == 2.5  # ... a path start waits for it
+
+
+def test_the_polling_rate_is_sent_with_the_path_only_when_asked_for(server) -> None:
+    fake, url = server
+    gimbal = HttpGimbal(url, None)
+    gimbal.start_path([(10.0, -5.0)], 4.0, 500)
+    assert "encoder_poll_hz" not in [r for r in fake.requests if r[1] == "/api/motion/position/path"][-1][2]
+    response = gimbal.start_path([(10.0, -5.0)], 4.0, 500, encoder_poll_hz=250)
+    assert [r for r in fake.requests if r[1] == "/api/motion/position/path"][-1][2]["encoder_poll_hz"] == 250 and response["encoder_poll_hz"] == 250
+
+
+def test_the_enable_probe_asks_the_runtime_to_take_the_polling_rate_and_refuses_one_that_ignores_it(server) -> None:
+    fake, url = server
+    gimbal = HttpGimbal(url, None)
+    gimbal.confirm_enabled(rate_hz=500, encoder_poll_hz=250)
+    probe = [r for r in fake.requests if r[1] == "/api/motion/position/path"][-1][2]
+    assert probe["update_rate_hz"] == 500 and probe["encoder_poll_hz"] == 250
+    gimbal.confirm_enabled()
+    assert "encoder_poll_hz" not in [r for r in fake.requests if r[1] == "/api/motion/position/path"][-1][2]  # a run without polling probes as it always did
+    fake.echo_poll = False
+    with pytest.raises(BenchmarkError, match="predates slot polling"):
+        gimbal.confirm_enabled(rate_hz=500, encoder_poll_hz=250)
+    gimbal.confirm_enabled(rate_hz=500)  # without a polling rate there is nothing to echo
+
+
+def test_the_slot_poll_counters_are_read_from_the_pacer_and_the_feedback_axes(server) -> None:
+    fake, url = server
+    fake.counters = {
+        "can_transport": {"f5_pacer": {"frames_sent": 1000, "relayed_writes": 40, "polls_scheduled": 520, "polls_sent": 500, "polls_fenced": 15, "polls_failed": 2, "slot_polls": {"skipped": 4, "errors": 1}}},
+        "encoder_feedback": {"receive": {"received_frames": 5000, "unrelated_frames": 7}, "axes": {"1": {"poll_timeouts": 3, "poll_ambiguous_replies": 1}, "2": {"poll_timeouts": 2, "poll_ambiguous_replies": 0}}},
+    }
+    reading = HttpGimbal(url, None).can_counters()
+    assert (reading.polls_scheduled, reading.polls_sent, reading.polls_fenced, reading.polls_failed) == (520, 500, 15, 2)
+    assert (reading.poll_slots_skipped, reading.poll_timeouts, reading.poll_ambiguous_replies) == (5, 5, 1)

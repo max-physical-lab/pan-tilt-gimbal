@@ -3,8 +3,10 @@
 The path is planned by the control runtime's own code (``plan_operator_t_ref_path`` and the coordinated planner it
 drives), so durations and trajectories match what the real runtime would fly. Around that it models only what the
 benchmark observes: a first-order drive lag, 0x35 encoder quantisation in an unaligned raw frame, F5 command rows,
-a gyro/accelerometer stream, optional injected ripple, and motor power that grows with speed. Time advances only in
-``sleep``.
+a gyro/accelerometer stream, optional injected ripple, and motor power that grows with speed. A path started with
+``encoder_poll_hz`` is polled on its F5 grid: every ``update_rate_hz / encoder_poll_hz``-th F5 slot sends one query per
+axis and the reply comes back after a log-normal round trip (median 1.4 ms, p99 about 6 ms, the measured soft-poll
+figures), as an encoder row of source ``poll``. Time advances only in ``sleep``.
 """
 
 from __future__ import annotations
@@ -26,6 +28,9 @@ HOLD_PERIOD_S = 0.5  # the runtime re-sends the last target this often once the 
 HOLD_FOR_S = 2.0
 STEP_S = 0.001
 POLL_PERIOD_MS = 20  # the runtime's own encoder poll while no auto-return is configured
+POLL_RTT_MEDIAN_MS = 1.4  # round trip of a slot poll as measured on the Pi: median ...
+POLL_RTT_SIGMA = 0.626  # ... and log-normal spread putting p99 at about 6 ms
+POLL_RTT_CAP_MS = 12.0
 SETTLE_S = 0.3
 RAW_OFFSET_COUNTS = {1: 123456, 2: -98765}
 GYRO_BIAS_DPS = (2.0, -5.6, -2.9)
@@ -42,6 +47,9 @@ class SimGimbal:
     stream_ends_with_path: bool = False  # like the runtime, which traces 0x35 rows only while an axis moves or settles
     now: float = 1000.0
     log: list[str] = field(default_factory=list)
+    poll_loss_every: int = 0  # every n-th slot poll reply never arrives (0: none)
+    supports_slot_polling: bool = True  # False: a runtime that predates encoder_poll_hz, which ignores the field
+    seed: int = 7
 
     def __post_init__(self) -> None:
         self._ref = {1: False, 2: False}
@@ -63,6 +71,11 @@ class SimGimbal:
         self._hold_until = self._next_hold = 0.0
         self._f5_frames = self._relayed_frames = self._rx_frames = 0  # modelled bus traffic: the servos answer no F5, so the received frames are the 0x35 stream
         self._power = PowerReading(self.now, {1: 2.0, 2: 4.0})
+        self._rng = np.random.default_rng(self.seed)
+        self._poll_every = 0  # F5 slots between two slot polls of the running path (0: not polling on the grid)
+        self._slot = 0
+        self._poll_pending: list[tuple[float, int, float, float]] = []  # (reply due, node, query time, next F5 due)
+        self._polls_sent = self._poll_replies = self._poll_timeouts = 0
 
     # -- time --------------------------------------------------------------------------------------------------
     def clock(self) -> float:
@@ -85,6 +98,7 @@ class SimGimbal:
                 self._settle_until = self.now + SETTLE_S
                 self._hold_until, self._next_hold = self.now + HOLD_FOR_S, self.now + HOLD_PERIOD_S
         self._plant += (self._pose - self._plant) * (1.0 - math.exp(-dt / self.drive_lag_s))
+        self._deliver_poll_replies()
         if self.now >= self._next_cmd:
             self._next_cmd += self._command_period_s
             if self._planner is not None:
@@ -96,8 +110,9 @@ class SimGimbal:
         if self.now >= self._next_enc:
             streaming = any(self._auto_return.values())  # without auto-return the runtime polls each axis on its own 20 ms timer
             self._next_enc += min((ms for ms in self._auto_return.values() if ms), default=POLL_PERIOD_MS) / 1000.0
+            on_grid = bool(self._poll_every) and self._planner is not None  # the timer yields to the slot polls while they run
             for axis, node in enumerate(AXES):
-                if (streaming and not self._auto_return[node]) or self._bus_dead() or self._stream_ended():
+                if on_grid or (streaming and not self._auto_return[node]) or self._bus_dead() or self._stream_ended():
                     continue
                 self._enc_counted[node] += 1
                 if not self._path_started:  # the runtime traces 0x35 rows only from the first path on
@@ -123,6 +138,37 @@ class SimGimbal:
         speed = np.abs(self._vel)
         self._power = PowerReading(self.now, {n: 2.0 * n + 0.01 * speed[n - 1] for n in AXES})
 
+    def _deliver_poll_replies(self) -> None:
+        due = sorted(x for x in self._poll_pending if x[0] <= self.now)
+        if not due:
+            return
+        self._poll_pending = [x for x in self._poll_pending if x[0] > self.now]
+        for at, node, requested, next_f5 in due:
+            self._poll_replies += 1
+            lost = self.poll_loss_every and self._poll_replies % self.poll_loss_every == 0
+            if lost or self._bus_dead():
+                self._poll_timeouts += 1
+                continue
+            self._enc_counted[node] += 1
+            self._rx_frames += 1
+            degrees = float(self._plant[node - 1]) + self.ripple_deg * math.sin(2 * math.pi * self.ripple_hz * at)
+            counts = round(degrees * GEAR_RATIO[node] / 360.0 * COUNTS_PER_MOTOR_REV) + RAW_OFFSET_COUNTS[node]
+            self._enc_rows[node].append({
+                "sequence": len(self._enc_rows[node]) + 1, "sample_kind": "raw_encoder_0x35_telemetry", "status": "ok",
+                "monotonic": at, "raw_encoder_counts_0x35": counts, "source_sequence": self._enc_counted[node], "stream_generation": 1,
+                "source": "poll", "poll_rtt_ms": round((at - requested) * 1000.0, 3), "reply_to_next_f5_margin_ms": round((next_f5 - at) * 1000.0, 3),
+            })
+
+    def _schedule_slot_polls(self) -> None:
+        """The pacer writes one query per axis with this F5 slot; each is answered after its own round trip."""
+        self._slot += 1
+        if self._slot % self._poll_every:
+            return
+        for node in AXES:
+            rtt_ms = min(POLL_RTT_CAP_MS, float(self._rng.lognormal(math.log(POLL_RTT_MEDIAN_MS), POLL_RTT_SIGMA)))
+            self._poll_pending.append((self.now + rtt_ms / 1000.0, node, self.now, self.now + self._command_period_s))
+        self._polls_sent += len(AXES)
+
     def _bus_dead(self) -> bool:
         return self.bus_dies_at_s is not None and self._path_started and self.now >= self._t0 + self.bus_dies_at_s
 
@@ -147,6 +193,8 @@ class SimGimbal:
                 "write_status": "success", "write_error_type": None, "write_error_message": None, "stale_generation_at_completion": False,
             }
             self._cmd_rows[node].append(row | {"hold": True} if hold else row)
+        if self._poll_every and not hold:
+            self._schedule_slot_polls()
 
     # -- reads -------------------------------------------------------------------------------------------------
     def status(self) -> dict:
@@ -169,7 +217,10 @@ class SimGimbal:
         return self._power
 
     def can_counters(self) -> CanCounters | None:
-        return CanCounters(self.now, self._f5_frames, self._relayed_frames, self._rx_frames, 0)
+        return CanCounters(
+            self.now, self._f5_frames, self._relayed_frames, self._rx_frames, 0,
+            polls_scheduled=self._polls_sent, polls_sent=self._polls_sent, poll_timeouts=self._poll_timeouts,
+        )
 
     def path_state(self) -> str | None:
         if self._planner is not None:
@@ -197,7 +248,7 @@ class SimGimbal:
         return rows, after + len(rows)
 
     # -- commands ----------------------------------------------------------------------------------------------
-    def start_path(self, waypoints, t_ref_s, rate_hz) -> dict[str, Any]:
+    def start_path(self, waypoints, t_ref_s, rate_hz, encoder_poll_hz=None) -> dict[str, Any]:
         if not all(self._ref.values()):
             raise BenchmarkError("sim: position reference not captured")
         waited = 0.0
@@ -214,10 +265,16 @@ class SimGimbal:
         limits = {n: _limits(snapshot["axes"][str(n)]) for n in AXES}
         start = {n: float(self._pose[n - 1]) for n in AXES}
         self._command_period_s = 1.0 / rate_hz
+        self._poll_every = 0
+        if encoder_poll_hz and self.supports_slot_polling:
+            if not 50 <= encoder_poll_hz <= rate_hz or rate_hz % encoder_poll_hz:
+                return {"status": "invalid", "reason": f"sim: encoder_poll_hz {encoder_poll_hz} must divide update_rate_hz {rate_hz} and be at least 50"}
+            self._poll_every, self._slot = rate_hz // encoder_poll_hz, 0
         self._planner = CoordinatedWaypointPlanner(limits, start, maps, requested_duration_seconds=scale.requested_duration_seconds)
         self._t0 = self.now
         self._path_started = True
-        return {"status": "started", "path": {"state": "running", "duration_seconds": self._planner.duration_seconds, "waypoint_count": len(waypoints)}}
+        started: dict[str, Any] = {"status": "started", "path": {"state": "running", "duration_seconds": self._planner.duration_seconds, "waypoint_count": len(waypoints)}}
+        return started | ({"encoder_poll_hz": encoder_poll_hz} if self.supports_slot_polling else {})
 
     def cancel_path(self) -> None:
         if self._planner is not None:  # a stop is not a plan: hold where the drive is
@@ -238,9 +295,12 @@ class SimGimbal:
         self._pose[node - 1] = self._plant[node - 1] = 0.0
         self._path_started = False
         self._enc_rows[node].clear()  # like the real runtime, a new reference empties the trace rings and restarts their sequences
+        self._poll_pending = [x for x in self._poll_pending if x[1] != node]
         self._cmd_rows[node].clear()
 
-    def confirm_enabled(self) -> None:
+    def confirm_enabled(self, rate_hz: int | None = None, encoder_poll_hz: int | None = None) -> None:
+        if encoder_poll_hz and not self.supports_slot_polling:
+            raise BenchmarkError("sim: the control runtime did not take encoder_poll_hz: it predates slot polling")
         if not all(self._enabled.values()):
             raise SetupLost("sim: an axis lost its enable ack")
 

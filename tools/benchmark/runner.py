@@ -2,6 +2,9 @@
 
 Inputs are T_ref and the number of points. Nothing else shapes the motion: no speed, acceleration or jerk setting is
 read or written, so the gimbal moves exactly as the control runtime's target-position mode does for that path.
+
+The encoder is sampled one of two ways: the servos stream it themselves (auto-return, ``auto_return_hz``) or the host asks
+for it with the F5 frames of the pacer's grid (``encoder_hz``: slot polling, auto-return off, so the host is the only talker).
 """
 
 from __future__ import annotations
@@ -29,13 +32,18 @@ from benchmark.safety import (
 )
 from benchmark.sphere import Origin
 
-SCHEMA = "gimbal-benchmark/discrete/4"
-CURVE_SCHEMA = "gimbal-benchmark/continuous/1"
+SCHEMA = "gimbal-benchmark/discrete/5"
+CURVE_SCHEMA = "gimbal-benchmark/continuous/2"
 DEFAULT_F5_HZ = 200  # F5 position writes per second per axis while a path runs (the runtime's update rate)
 DEFAULT_AUTO_RETURN_HZ = 250  # 0x35 encoder frames per second per axis
 CAN_BITRATE_BPS = 500_000
 AUTO_RETURN_TOLERANCE = 0.005
 MIN_AUTO_RETURN_PERIOD_MS = 4  # see check_bus_traffic
+# Slot polling: the runtime accepts 50 Hz up to the F5 rate (a whole number of grid slots per poll). The soft-poll round trip
+# measured on 2026-10-12 is p50 ~1.4 ms and p99 ~6 ms, so a reply lands after the next F5 frame once in a while at 500 Hz (2 ms
+# slots); 250 Hz is therefore the default and the most a real run takes without the operator insisting (nothing above it was measured).
+MIN_ENCODER_HZ = 50
+DEFAULT_MAX_ENCODER_HZ = 250
 BASELINE_SECONDS = 1.0  # rest before departure, for the encoder/IMU zero
 DWELL_SECONDS = 1.0  # recording continues this long after arrival so the settle tail is captured
 SETUP_ATTEMPTS = 3
@@ -62,6 +70,34 @@ def check_f5_hz(hz: int) -> int:
     return int(hz)
 
 
+def encoder_hz_choices(f5_hz: int) -> list[int]:
+    """The polling rates the pacer can keep on a ``f5_hz`` grid: one poll every whole number of slots, 50 Hz and up."""
+    return [hz for hz in range(MIN_ENCODER_HZ, f5_hz + 1) if f5_hz % hz == 0]
+
+
+def default_encoder_hz(f5_hz: int) -> int:
+    """The fastest valid polling rate that stays within the measured range (``DEFAULT_MAX_ENCODER_HZ``)."""
+    return max((hz for hz in encoder_hz_choices(f5_hz) if hz <= DEFAULT_MAX_ENCODER_HZ), default=MIN_ENCODER_HZ)
+
+
+def check_encoder_hz(hz: int, f5_hz: int, *, port: GimbalPort | None = None, allow_unsafe: bool = False) -> int:
+    """Refuse a polling rate the runtime would refuse (so nothing moves first), and one above the measured range on the real gimbal."""
+    if isinstance(hz, bool) or not isinstance(hz, int):
+        raise BenchmarkError(f"encoder frequency {hz!r} Hz must be a whole number")
+    choices = encoder_hz_choices(f5_hz)
+    if hz not in choices:
+        raise BenchmarkError(
+            f"encoder frequency {hz} Hz is not available at F5 {f5_hz} Hz: the pacer polls on every n-th slot of the F5 grid, so it is F5/n Hz "
+            f"and at least {MIN_ENCODER_HZ} Hz; choose one of {', '.join(map(str, choices))}"
+        )
+    if getattr(port, "real_time", False) and hz > DEFAULT_MAX_ENCODER_HZ and not allow_unsafe:
+        raise BenchmarkError(
+            f"encoder frequency {hz} Hz is refused on the real gimbal: soft-poll round trips measured p50 1.4 ms / p99 6 ms, so above "
+            f"{DEFAULT_MAX_ENCODER_HZ} Hz some replies land after the next F5 frame, and nothing faster has been measured (the soak's --allow-unsafe-auto-return lifts the cap)"
+        )
+    return hz
+
+
 def check_bus_traffic(port: GimbalPort, period_ms: int) -> None:
     """Refuse a streaming rate that killed the real bus; the simulator carries no bus and accepts any rate.
 
@@ -77,21 +113,24 @@ def check_bus_traffic(port: GimbalPort, period_ms: int) -> None:
         )
 
 
-def configure(port: GimbalPort, period_ms: int, allow_unsafe: bool = False) -> None:
-    """Stream the encoder and capture the reference pose (the origin every waypoint is relative to)."""
+def configure(port: GimbalPort, period_ms: int, allow_unsafe: bool = False, probe: dict[str, int] | None = None) -> None:
+    """Stream the encoder and capture the reference pose (the origin every waypoint is relative to).
+
+    ``probe`` is what the enable probe is told about the path to come (the F5 rate and the polling rate): with it the runtime must confirm that it takes the polling field.
+    """
     for node in AXES:
         port.enable_axis(node)  # idempotent, and required even when status says enabled: a release or a service restart drops the ack
     for node in AXES:
-        port.set_encoder_auto_return(node, period_ms, allow_unsafe)
+        port.set_encoder_auto_return(node, period_ms, allow_unsafe)  # period 0 switches it off: with slot polling the host is the only talker
     for node in AXES:
         port.capture_reference(node)
-    port.confirm_enabled()  # the runtime refuses every path start without the enable ack, and refuses to enable while a reference is held
+    port.confirm_enabled(**(probe or {}))  # the runtime refuses every path start without the enable ack, and refuses to enable while a reference is held
 
 
-def _setup(port: GimbalPort, period_ms: int, notes: list[str], allow_unsafe: bool = False) -> None:
+def _setup(port: GimbalPort, period_ms: int, notes: list[str], allow_unsafe: bool = False, probe: dict[str, int] | None = None) -> None:
     for attempt in range(1, SETUP_ATTEMPTS + 1):
         try:
-            configure(port, period_ms, allow_unsafe)
+            configure(port, period_ms, allow_unsafe, probe)
             return
         except SetupLost as exc:  # released axes can be enabled again; nothing has moved yet
             if attempt == SETUP_ATTEMPTS:
@@ -121,16 +160,24 @@ def _identity() -> dict[str, Any]:
 
 def run_benchmark(
     port: GimbalPort, out: Path, *, t_ref_s: float, points: int | None = None, curve: str | None = None, seed: int = 1,
-    origin: Origin = Origin(), f5_hz: int = DEFAULT_F5_HZ, auto_return_hz: float = DEFAULT_AUTO_RETURN_HZ,
+    origin: Origin = Origin(), f5_hz: int = DEFAULT_F5_HZ, auto_return_hz: float | None = None, encoder_hz: int | None = None,
 ) -> Path:
     """Fly ``points`` random directions, or the named continuous ``curve``, as one path at ``t_ref_s`` and write the JSON record to ``out`` (returns its path).
 
-    The record is written for every exit, completed or aborted, after the motion is stopped and the drive released.
+    The encoder is streamed by the servos at ``auto_return_hz`` (default 250 Hz) or, with ``encoder_hz``, asked for by the host
+    on the F5 grid with auto-return off; never both. The record is written for every exit, completed or aborted, after the
+    motion is stopped and the drive released.
     """
     if not t_ref_s > 0.0:
         raise BenchmarkError(f"t_ref must be a positive number of seconds, got {t_ref_s!r}")
-    period_ms = auto_return_period_ms(auto_return_hz)
     f5_hz = check_f5_hz(f5_hz)
+    if encoder_hz is not None:
+        if auto_return_hz:
+            raise BenchmarkError("the encoder is either streamed by the servos (--auto-return-hz) or polled by the host (--encoder-hz), not both: that is what slot polling is for")
+        encoder_hz = check_encoder_hz(encoder_hz, f5_hz, port=port)
+        period_ms = 0
+    else:
+        period_ms = auto_return_period_ms(DEFAULT_AUTO_RETURN_HZ if auto_return_hz is None else auto_return_hz)
     check_bus_traffic(port, period_ms)
     if (points is None) == (curve is None):
         raise BenchmarkError("give exactly one of points (random directions) or curve (a continuous path)")
@@ -138,23 +185,25 @@ def run_benchmark(
     return fly_path(
         port, out, schema=SCHEMA if curve is None else CURVE_SCHEMA, waypoints=[(p.pan_deg, p.tilt_deg) for p in targets], t_ref_s=t_ref_s,
         f5_hz=f5_hz, period_ms=period_ms, inputs={"t_ref_s": t_ref_s, "points": len(targets)} | ({} if curve is None else {"curve": curve}),
-        settings={"seed": seed, "origin": asdict(origin)}, points=[asdict(p) for p in targets],
+        settings={"seed": seed, "origin": asdict(origin)}, points=[asdict(p) for p in targets], encoder_hz=encoder_hz or None,
     )
 
 
 def fly_path(
     port: GimbalPort, out: Path, *, schema: str, waypoints: list[tuple[float, float]], t_ref_s: float | Callable[[dict[str, Any]], float],
     f5_hz: int, period_ms: int, inputs: dict[str, Any], settings: dict[str, Any], points: list[dict[str, Any]], allow_unsafe_period: bool = False,
-    commands: bool = True,
+    commands: bool = True, encoder_hz: int | None = None,
 ) -> Path:
     """Run one recorded path: set up, fly, tear down, write ``out``. ``t_ref_s`` may be a function of the captured motion snapshot.
 
     Shared by the benchmark and the bus soak, which differ only in the path they ask for and in what they conclude from the record.
+    ``encoder_hz`` (with ``period_ms`` 0) asks the runtime to poll the encoders on its F5 grid; the poll replies are the encoder rows.
     """
     require_preflight(port)
     run_id = f"{time.strftime('%Y%m%dT%H%M%S')}-{uuid.uuid4().hex[:8]}"
     started = time.time()
-    capture = Capture(port, Guard(port), liveness="rx" if period_ms == 0 else "rows", commands=commands)
+    polling = {"encoder_poll_hz": encoder_hz} if encoder_hz else {}
+    capture = Capture(port, Guard(port), liveness="rx" if period_ms == 0 and not encoder_hz else "rows", commands=commands)
     notes: list[str] = []
     result: dict[str, Any] = {"outcome": "completed"}
     plan: dict[str, Any] | None = None
@@ -162,7 +211,7 @@ def fly_path(
     failure: BaseException | None = None
     try:
         port.start_imu()  # fails loudly while nothing has moved: a run without IMU data is not a run
-        _setup(port, period_ms, notes, allow_unsafe_period)
+        _setup(port, period_ms, notes, allow_unsafe_period, {"rate_hz": f5_hz, **polling} if polling else None)
         capture.mark("reference_captured")
         snapshot = port.motion_snapshot()
         t_ref = t_ref_s(snapshot) if callable(t_ref_s) else t_ref_s
@@ -174,9 +223,11 @@ def fly_path(
             raise Aborted(reason)
         capture.sample_counters()
         capture.mark("path_request", t_ref_s=t_ref, points=len(waypoints))
-        response = port.start_path(waypoints, t_ref, f5_hz)
+        response = port.start_path(waypoints, t_ref, f5_hz, **polling)
         if response.get("status") in ("blocked", "already_at_target"):
             raise BenchmarkError(f"the runtime did not start the path: {json.dumps(response, default=str)[:400]}")
+        if encoder_hz and response.get("encoder_poll_hz") != encoder_hz:  # the probe vouched for this runtime; a different answer now is not a path to fly blind
+            raise BenchmarkError(f"the runtime accepted the path without encoder_poll_hz {encoder_hz} (it answered {response.get('encoder_poll_hz')!r}): no encoder samples will arrive")
         capture.mark("path_started")
         capture.watch(True)  # from here the encoder streams must keep running until the planned end of the path
         duration = float(((response.get("path") or {}).get("duration_seconds")) or plan["duration_seconds"])
@@ -211,7 +262,7 @@ def fly_path(
             "schema": schema, "run_id": run_id, "started_unix": started, "finished_unix": time.time(), **result,
             "inputs": inputs,
             "settings": {
-                "update_rate_hz": f5_hz, "encoder_period_ms": period_ms, "auto_return_hz": 1000.0 / period_ms if period_ms else 0.0,
+                "update_rate_hz": f5_hz, "encoder_period_ms": period_ms, "auto_return_hz": 1000.0 / period_ms if period_ms else 0.0, "encoder_poll_hz": encoder_hz,
                 "can_bitrate_bps": CAN_BITRATE_BPS, "baseline_s": BASELINE_SECONDS, "dwell_s": DWELL_SECONDS, "commands_recorded": commands, **settings,
             },
             "encoder_model": {"counts_per_motor_rev": COUNTS_PER_MOTOR_REV, "gear_ratio": {str(n): GEAR_RATIO[n] for n in AXES}},

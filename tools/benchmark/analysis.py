@@ -119,10 +119,18 @@ def _skips(counter: tuple[np.ndarray, np.ndarray] | None) -> tuple[np.ndarray, i
     return np.where(same & (step > 1), step - 1, 0), int((same & (step <= 0)).sum())
 
 
-def _intervals(t: np.ndarray, skipped: np.ndarray | None = None) -> tuple[np.ndarray, dict[str, Any]]:
+def _scales(record: dict[str, Any]) -> tuple[float, float, float]:
+    """(interval limit in us, gap in s, rate window span in s): the constants, stretched where the host polls the encoder slower than they assume."""
+    hz = (record.get("settings") or {}).get("encoder_poll_hz")
+    if not hz:
+        return INTERVAL_LIMIT_US, GAP_S, RATE_SPAN_LIMIT_S
+    return max(INTERVAL_LIMIT_US, 3e6 / hz), max(GAP_S, 2.5 / hz), max(RATE_SPAN_LIMIT_S, 4.0 * RATE_ROWS / hz)
+
+
+def _intervals(t: np.ndarray, skipped: np.ndarray | None = None, limit_us: float = INTERVAL_LIMIT_US, gap_s: float = GAP_S) -> tuple[np.ndarray, dict[str, Any]]:
     d = np.diff(t) * 1e6
-    core = d[d < INTERVAL_LIMIT_US]
-    gap_at = np.flatnonzero(d > GAP_S * 1e6)
+    core = d[d < limit_us]
+    gap_at = np.flatnonzero(d > gap_s * 1e6)
     gaps = [{"at_s": _round(t[i]), "ms": _round(d[i] / 1000.0, 2)} | ({} if skipped is None else {"missing_frames": int(skipped[i])}) for i in gap_at[:MAX_GAPS]]
     return d, {
         "intervals": int(len(d)),
@@ -130,8 +138,8 @@ def _intervals(t: np.ndarray, skipped: np.ndarray | None = None) -> tuple[np.nda
         "mean_us": _round(core.mean(), 1), "median_us": _round(np.median(core), 1), "std_us": _round(core.std(), 1),
         "p01_us": _round(np.percentile(core, 1), 1), "p99_us": _round(np.percentile(core, 99), 1),
         "burst_fraction": _round((d < BURST_US).mean(), 4),
-        "beyond_limit": int((d >= INTERVAL_LIMIT_US).sum()), "max_ms": _round(d.max() / 1000.0, 2),
-        "gaps_over_20ms": gaps, "gap_count": int(len(gap_at)),
+        "beyond_limit": int((d >= limit_us).sum()), "max_ms": _round(d.max() / 1000.0, 2),
+        "gaps_over_20ms": gaps, "gap_count": int(len(gap_at)), "gap_threshold_ms": round(gap_s * 1000.0, 1),  # 20 ms unless the host polls slower than that
         # no skipped number across a gap: every frame reached the receiver, just late (a stall, then a burst); skipped numbers: frames it counted but never recorded
         "gaps_delivered_late": None if skipped is None else int((skipped[gap_at] == 0).sum()),
         "gaps_with_missing_frames": None if skipped is None else int((skipped[gap_at] > 0).sum()),
@@ -218,8 +226,9 @@ def analyze(record: dict[str, Any]) -> Analysis:
     t0 = _path_start(record, duration)
     plan_t = np.array(plan["time"], float)
     model = record["encoder_model"]
+    limit_us, gap_s, span_s = _scales(record)
     series: dict[str, Any] = {
-        "t0": t0, "duration": duration, "plan_t": plan_t, "knots": list(plan["waypoint_times_s"]),
+        "t0": t0, "duration": duration, "interval_limit_us": limit_us, "plan_t": plan_t, "knots": list(plan["waypoint_times_s"]),
         "plan_pos": {}, "enc_t": {}, "enc_deg": {}, "enc_rate": {}, "enc_intervals_us": {}, "cmd_t": {}, "cmd_hold": {}, "f5_rate": {},
     }
     tracking: dict[str, Any] = {}
@@ -244,10 +253,10 @@ def analyze(record: dict[str, Any]) -> Analysis:
             sign = 1.0 if np.corrcoef(raw[window], fit[window])[0, 1] >= 0 else -1.0
         ang = sign * raw
         series["enc_t"][node], series["enc_deg"][node] = t, ang
-        series["enc_rate"][node] = slope_rate(t)
+        series["enc_rate"][node] = slope_rate(t, max_span=span_s)
         tracking[node] = {"name": name, "encoder_sign": int(sign), "rest_rows": int(rest_rows.sum()), **_tracking(t, ang, plan_t, plan_pos, duration)}
         skips = _skips(_counter(rows, "source_sequence", "stream_generation"))
-        series["enc_intervals_us"][node], encoder[node] = _intervals(t, None if skips is None else skips[0])
+        series["enc_intervals_us"][node], encoder[node] = _intervals(t, None if skips is None else skips[0], limit_us, gap_s)
         encoder[node]["name"] = name
         encoder[node]["sequence"] = None if skips is None else _sequence_loss(len(rows), *skips)
 
@@ -283,12 +292,65 @@ def analyze(record: dict[str, Any]) -> Analysis:
             "start_request_latency_s": _round(start_latency, 2), "path_duration_s": _round(duration, 4), "path_length_rad": _round(plan["time_scaling"]["path_length_radians"], 4),
             "peak_planned_velocity_dps": {n: _round(plan["axes"][n]["peaks"]["velocity_degrees_per_second"], 1) for n in AXIS_NAMES},
             "f5_update_rate_hz": record["settings"]["update_rate_hz"], "encoder_period_ms": record["settings"]["encoder_period_ms"],
-            "auto_return_hz": record["settings"].get("auto_return_hz", 1000.0 / record["settings"]["encoder_period_ms"]),
+            "auto_return_hz": record["settings"].get("auto_return_hz", 1000.0 / record["settings"]["encoder_period_ms"] if record["settings"]["encoder_period_ms"] else 0.0),
+            "encoder_poll_hz": record["settings"].get("encoder_poll_hz"),
         },
-        "tracking": tracking, "hops": hops, "f5": f5, "encoder_intervals": encoder,
+        "tracking": tracking, "hops": hops, "f5": f5, "encoder_intervals": encoder, "polling": poll_summary(record),
         "can_bus": None if can is None else can[0], "imu": _imu(record, t0), "power": _power(record, t0, duration), "clock": record.get("clock", {}).get("client_minus_device_s"),
     }
     return Analysis(summary, series)
+
+
+POLL_COUNTERS = ("polls_scheduled", "polls_sent", "polls_fenced", "polls_failed", "poll_slots_skipped", "poll_timeouts", "poll_ambiguous_replies")
+
+
+def _spread(values: np.ndarray, **named: float) -> dict[str, float | None] | None:
+    return None if not len(values) else {name: _round(np.percentile(values, q), 3) for name, q in named.items()}
+
+
+def poll_summary(record: dict[str, Any]) -> dict[str, Any] | None:
+    """What slot polling did over the run (None for a record whose encoder the host did not poll).
+
+    Per axis: the round trip of each query (``poll_rtt_ms``), the margin by which its reply was seen ahead of the axis's next
+    F5 frame (negative: only after that frame was due, so the reply competed with it for the bus) and the replies that could
+    not be attributed to one query. Overall: the pacer's and the feedback service's own counters, as the delta over the run.
+    """
+    hz = (record.get("settings") or {}).get("encoder_poll_hz")
+    if not hz:
+        return None
+    axes: dict[str, Any] = {}
+    for node, name in AXIS_NAMES.items():
+        rows = [x for x in (record.get("encoder") or {}).get(node, []) if x.get("poll_rtt_ms") is not None]
+        rtt = np.array([x["poll_rtt_ms"] for x in rows], float)
+        margin = np.array([x["reply_to_next_f5_margin_ms"] for x in rows if x.get("reply_to_next_f5_margin_ms") is not None], float)
+        axes[node] = {
+            "name": name, "replies": len(rows),
+            "rtt_ms": _spread(rtt, p50=50, p99=99, max=100), "margin_ms": _spread(margin, min=0, p01=1, p50=50),
+            "replies_after_next_f5": int((margin < 0).sum()), "ambiguous_replies": sum(1 for x in rows if (x.get("poll_outstanding") or 0) > 1),
+        }
+    reads = record.get("can_counters") or []
+    counters = None
+    if len(reads) >= 2 and "polls_sent" in reads[-1]:
+        counters = {key: int(reads[-1].get(key, 0) - reads[0].get(key, 0)) for key in POLL_COUNTERS}
+    return {"encoder_poll_hz": hz, "axes": axes, "counters": counters}
+
+
+def format_polling(polling: dict[str, Any]) -> list[str]:
+    lines = []
+    c = polling["counters"]
+    if c:
+        lines.append(
+            f"slot polling {polling['encoder_poll_hz']} Hz: queries scheduled {c['polls_scheduled']}, written {c['polls_sent']}, fenced {c['polls_fenced']}, failed {c['polls_failed']}, "
+            f"slots without a query {c['poll_slots_skipped']}; unanswered {c['poll_timeouts']}, replies not attributable to one query {c['poll_ambiguous_replies']}"
+        )
+    for ax in polling["axes"].values():
+        r, m = ax["rtt_ms"], ax["margin_ms"]
+        lines.append(
+            f"     {ax['name']:4s} poll replies {ax['replies']}: round trip " + ("none" if r is None else f"p50 {r['p50']} ms, p99 {r['p99']} ms, max {r['max']} ms")
+            + "; reply seen before the next F5 by " + ("none" if m is None else f"min {m['min']} ms (p1 {m['p01']}, median {m['p50']})")
+            + f", after it for {ax['replies_after_next_f5']}, ambiguous {ax['ambiguous_replies']}"
+        )
+    return lines
 
 
 def _imu(record: dict[str, Any], t0: float) -> dict[str, Any] | None:
@@ -351,12 +413,16 @@ def _stimulus(run: dict[str, Any]) -> str:
     return f"{run['points']} points (seed {run['seed']})"
 
 
+def _encoder_mode(run: dict[str, Any]) -> str:
+    return f"slot polling {run['encoder_poll_hz']} Hz (auto-return off)" if run.get("encoder_poll_hz") else f"auto-return {run['auto_return_hz']:g} Hz"
+
+
 def format_summary(summary: dict[str, Any]) -> str:
     run = summary["run"]
     lines = [f"INVALID RUN: {problem}" for problem in run.get("problems", [])]
     lines += [
         f"run {run['run_id']}: {run['outcome']}; T_ref {run['t_ref_s']:g} s, {_stimulus(run)}, F5 {run['f5_update_rate_hz']} Hz, "
-        f"auto-return {run['auto_return_hz']:g} Hz, planned path {run['path_duration_s']:.2f} s (start request answered after {run['start_request_latency_s']} s) "
+        f"{_encoder_mode(run)}, planned path {run['path_duration_s']:.2f} s (start request answered after {run['start_request_latency_s']} s) "
         f"({run['path_length_rad']:.2f} rad), peak planned speed "
         + ", ".join(f"{AXIS_NAMES[n]} {v:g} deg/s" for n, v in run["peak_planned_velocity_dps"].items()),
     ]
@@ -372,10 +438,12 @@ def format_summary(summary: dict[str, Any]) -> str:
         )
         lines.append(
             f"     encoder: {e['intervals']} intervals, mean {e['mean_us']} us, median {e['median_us']} us, std {e['std_us']} us, "
-            f"p1..p99 {e['p01_us']}..{e['p99_us']} us, {e['burst_fraction']:.1%} back to back, {e['gap_count']} gaps over 20 ms (max {e['max_ms']} ms)"
+            f"p1..p99 {e['p01_us']}..{e['p99_us']} us, {e['burst_fraction']:.1%} back to back, {e['gap_count']} gaps over {e['gap_threshold_ms']:g} ms (max {e['max_ms']} ms)"
         )
         lines.append(f"     encoder frames: {_sequence_text(e['sequence'])}" + (f"; gaps: {e['gaps_delivered_late']} delivered late (counter unbroken), {e['gaps_with_missing_frames']} with frames missing" if e["gap_count"] and e["sequence"] else ""))
         lines.append(f"     F5 writes: {_health_text(f['write_health'])}")
+    if summary.get("polling"):
+        lines += format_polling(summary["polling"])
     hops = summary.get("hops")
     if hops:
         check = hops["edge_vs_plan_knot_max_ms"]
@@ -395,14 +463,15 @@ def format_summary(summary: dict[str, Any]) -> str:
                 by = w["nominal_pct_mean_by_frame"]
                 lines.append(
                     f"CAN bus ({label}): {w['nominal_pct_mean']}% of {bus['bitrate_bps'] // 1000} kbit/s over {bus['window_s'] * 1000:g} ms windows (peak {w['nominal_pct_peak']}%); "
-                    f"worst-case stuffing {w['worst_case_pct_mean']}% (peak {w['worst_case_pct_peak']}%); by frame: F5 write {by['f5_write']}%, "
-                    f"encoder auto-return {by['auto_return']}%"
+                    f"worst-case stuffing {w['worst_case_pct_mean']}% (peak {w['worst_case_pct_peak']}%); by frame: "
+                    + ", ".join(f"{canload.LABELS[name]} {pct}%" for name, pct in by.items())
                 )
         check = bus.get("counter_check")
         if check:
             lines.append(
                 f"counter check: runtime F5 counter {check['f5_stream_frames_counter']} vs {check['f5_path_rows']} F5 path rows; "
                 f"other writes counter {check['relayed_frames_counter']} (hold rows {check['hold_rows']})"
+                + (f"; encoder queries scheduled {check['polls_scheduled_counter']}, written {check['polls_sent_counter']}, fenced {check['polls_fenced_counter']}" if "polls_sent_counter" in check else "")
                 + (f"; adapter read errors {check['rx_errors_counter']}, invalid lines {check['rx_invalid_counter']}, BELLs {check['adapter_bell_counter']}" if check["rx_errors_counter"] or check["rx_invalid_counter"] or check["adapter_bell_counter"] else "")
             )
     if summary["imu"]:

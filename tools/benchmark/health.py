@@ -39,8 +39,9 @@ def assess(record: dict[str, Any], duration_s: float, enc_t: dict[str, np.ndarra
     if live:
         problems.append(describe(live))
     last: dict[str, float | None] = {}
-    if (record.get("settings") or {}).get("encoder_period_ms") == 0:
-        return {"valid": not problems, "problems": problems, "encoder_last_row_s": last}  # auto-return off: the runtime keeps no encoder rows to judge
+    settings = record.get("settings") or {}
+    if settings.get("encoder_period_ms") == 0 and not settings.get("encoder_poll_hz"):
+        return {"valid": not problems, "problems": problems, "encoder_last_row_s": last}  # auto-return off and nothing polling: the runtime keeps no encoder rows to judge
     for node, t in enc_t.items():
         last[node] = float(t[-1]) if len(t) else None
         if last[node] is None:

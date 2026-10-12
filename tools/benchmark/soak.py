@@ -5,8 +5,10 @@ requested time (T_ref is solved from the planner's own path length), so the F5 s
 the gimbal practically standing still. It goes through the same API, pacer and encoder trace as a benchmark run, so what
 it exercises is the production path and nothing about the bus has to be re-implemented here.
 
-The auto-return rate is the experiment: 0 leaves the servos to the runtime's own 50 Hz polling. Rates that took the bus
-down are refused unless ``allow_unsafe_auto_return`` says the operator wants to reproduce that.
+The encoder traffic is the experiment: ``auto_return_hz`` 0 (the default) leaves the servos to the runtime's own 50 Hz
+polling; a rate has the servos stream the encoder; ``encoder_hz`` has the host ask for it on the F5 grid with auto-return
+off (slot polling, the host the only talker). Rates that took the bus down are refused unless ``allow_unsafe_auto_return``
+says the operator wants to reproduce that (it also lifts the cap on ``encoder_hz``).
 """
 
 from __future__ import annotations
@@ -18,17 +20,20 @@ from typing import Any
 import numpy as np
 
 from benchmark import health
+from benchmark.analysis import format_polling, poll_summary
 from benchmark.plan import plan_path
 from benchmark.port import BenchmarkError, GimbalPort
-from benchmark.runner import DEFAULT_F5_HZ, auto_return_period_ms, check_bus_traffic, check_f5_hz, fly_path
+from benchmark.runner import DEFAULT_F5_HZ, auto_return_period_ms, check_bus_traffic, check_encoder_hz, check_f5_hz, fly_path
 
-SCHEMA = "gimbal-benchmark/soak/1"
+SCHEMA = "gimbal-benchmark/soak/2"
+SCHEMA_PREFIX = "gimbal-benchmark/soak/"
 AMPLITUDE_DEG = 0.1
 WAYPOINTS = [(AMPLITUDE_DEG, AMPLITUDE_DEG), (0.0, 0.0)]
 MIN_SECONDS, MAX_SECONDS = 5.0, 600.0
 GAP_FAIL_S = 0.1  # a healthy stream never pauses this long (its longest gap is about 30 ms)
 RATE_TOLERANCE = 0.05
 F5_DELIVERY_MIN = 0.97  # the pacer's frame counter must show this share of the frames the path needs (real runs: 98.9-100 %)
+POLL_LOSS_MAX = 0.02  # share of the queries the pacer wrote that may go unanswered before the soak fails
 AXIS_NAMES = {"1": "Pan", "2": "Tilt"}
 
 
@@ -43,11 +48,16 @@ def _t_ref_for(seconds: float, f5_hz: int):
 
 def run_soak(
     port: GimbalPort, out: Path, *, seconds: float, f5_hz: int = DEFAULT_F5_HZ, auto_return_hz: float = 0.0, allow_unsafe_auto_return: bool = False,
+    encoder_hz: int | None = None,
 ) -> Path:
     """Run the soak and write its record to ``out`` (same record layout as a benchmark run, schema ``SCHEMA``)."""
     if not MIN_SECONDS <= seconds <= MAX_SECONDS:
         raise BenchmarkError(f"soak time must be between {MIN_SECONDS:g} and {MAX_SECONDS:g} seconds, got {seconds!r}")
     f5_hz = check_f5_hz(f5_hz)
+    if encoder_hz is not None and auto_return_hz:
+        raise BenchmarkError("the encoder is either streamed by the servos (--auto-return-hz) or polled by the host (--encoder-hz), not both: that is what slot polling is for")
+    if encoder_hz is not None:
+        encoder_hz = check_encoder_hz(encoder_hz, f5_hz, port=port, allow_unsafe=allow_unsafe_auto_return)
     period_ms = auto_return_period_ms(auto_return_hz) if auto_return_hz else 0
     if not allow_unsafe_auto_return:
         check_bus_traffic(port, period_ms)
@@ -55,11 +65,12 @@ def run_soak(
         port, out, schema=SCHEMA, waypoints=WAYPOINTS, t_ref_s=_t_ref_for(seconds, f5_hz), f5_hz=f5_hz, period_ms=period_ms,
         inputs={"seconds": seconds, "amplitude_deg": AMPLITUDE_DEG}, settings={"allow_unsafe_auto_return": allow_unsafe_auto_return}, points=[],
         allow_unsafe_period=allow_unsafe_auto_return, commands=False,  # the F5 stream is judged from the runtime's frame counter, not from 400 kB/s of trace rows
+        encoder_hz=encoder_hz or None,
     )
 
 
 def is_soak(record: Any) -> bool:
-    return isinstance(record, dict) and str(record.get("schema", "")) == SCHEMA
+    return isinstance(record, dict) and str(record.get("schema", "")).startswith(SCHEMA_PREFIX)
 
 
 def analyze_soak(record: dict[str, Any]) -> dict[str, Any]:
@@ -69,7 +80,8 @@ def analyze_soak(record: dict[str, Any]) -> dict[str, Any]:
     offset = (record.get("clock") or {}).get("client_minus_device_s")
     recorded = record["settings"].get("commands_recorded", True)  # records from before the soak stopped fetching F5 trace rows carry them
     f5_starts = [float(x["monotonic"]) for node in AXIS_NAMES for x in record["commands"][node] if x.get("path_id")]
-    expected_hz = record["settings"]["auto_return_hz"] or None  # without auto-return the runtime polls on its own timer and keeps no encoder rows
+    # without auto-return and without slot polling the runtime polls on its own timer and keeps no encoder rows
+    expected_hz = record["settings"]["auto_return_hz"] or record["settings"].get("encoder_poll_hz") or None
     if "path_started" not in marks or (recorded and not f5_starts) or (expected_hz and offset is None):
         return {"verdict": "fail", "problems": ["the run stopped before the F5 stream started"], "run": _run_block(record, duration)}
     t0 = min(f5_starts) if recorded and f5_starts else (marks["path_started"] - offset if offset is not None else 0.0)  # with no rows at all there is no clock offset and none is needed
@@ -110,6 +122,8 @@ def analyze_soak(record: dict[str, Any]) -> dict[str, Any]:
     for key in ("rx_errors", "rx_invalid", "adapter_bell"):
         if bus and bus[key]:
             problems.append(f"the bus counters moved: {key} +{bus[key]}")
+    polling = poll_summary(record)
+    problems += _poll_problems(polling)
     wanted = len(AXIS_NAMES) * record["settings"]["update_rate_hz"] * duration  # F5 frames the pacer must send over the path
     if bus is None:
         problems.append("the runtime's frame counters were not read: the F5 stream cannot be checked")
@@ -122,8 +136,23 @@ def analyze_soak(record: dict[str, Any]) -> dict[str, Any]:
         problems.append(f"the runtime's received-frame counter moved by {rx['rx_frames']} and stood still for up to {rx['max_stall_s']} s")
     return {
         "verdict": "fail" if problems else "pass", "problems": problems, "run": _run_block(record, duration),
-        "axes": axes, "bus": bus, "rx": rx, "health": record.get("health"), "notes": record.get("notes"),
+        "axes": axes, "bus": bus, "rx": rx, "polling": polling, "health": record.get("health"), "notes": record.get("notes"),
     }
+
+
+def _poll_problems(polling: dict[str, Any] | None) -> list[str]:
+    """What the slot polls' own counters say is wrong: queries the pacer could not write, queries nobody answered, none written at all."""
+    counters = (polling or {}).get("counters")
+    if not counters:
+        return []
+    problems: list[str] = []
+    if counters["polls_sent"] <= 0:
+        problems.append("the pacer wrote no encoder query")
+    if counters["polls_failed"]:
+        problems.append(f"the pacer failed to write {counters['polls_failed']} encoder queries")
+    if counters["polls_sent"] and counters["poll_timeouts"] > POLL_LOSS_MAX * counters["polls_sent"]:
+        problems.append(f"{counters['poll_timeouts']} of {counters['polls_sent']} encoder queries got no reply within the window ({100.0 * counters['poll_timeouts'] / counters['polls_sent']:.1f} %, limit {POLL_LOSS_MAX:.0%})")
+    return problems
 
 
 def _sources(rows: list[dict[str, Any]]) -> dict[str, int]:
@@ -169,19 +198,23 @@ def _run_block(record: dict[str, Any], duration: float) -> dict[str, Any]:
     return {
         "run_id": record.get("run_id"), "outcome": record.get("outcome"), "seconds": record["inputs"].get("seconds"), "path_duration_s": round(duration, 3),
         "f5_hz": settings["update_rate_hz"], "auto_return_hz": settings["auto_return_hz"], "allow_unsafe_auto_return": settings.get("allow_unsafe_auto_return"),
+        "encoder_poll_hz": settings.get("encoder_poll_hz"),
     }
 
 
 def format_soak(summary: dict[str, Any]) -> str:
     run = summary["run"]
-    mode = f"auto-return {run['auto_return_hz']:g} Hz" if run["auto_return_hz"] else "runtime polling (auto-return off)"
+    rows_kept = bool(run["auto_return_hz"] or run.get("encoder_poll_hz"))
+    mode = f"auto-return {run['auto_return_hz']:g} Hz" if run["auto_return_hz"] else f"slot polling {run['encoder_poll_hz']} Hz (auto-return off)" if run.get("encoder_poll_hz") else "runtime polling (auto-return off)"
     lines = [f"soak {run['run_id']}: {summary['verdict'].upper()}; {run['path_duration_s']} s at F5 {run['f5_hz']} Hz, {mode}"]
     lines += [f"  PROBLEM: {problem}" for problem in summary["problems"]]
     for node, ax in summary.get("axes", {}).items():
-        encoder = f"encoder rows {ax['encoder_rows']} ({ax['encoder_rate_hz']} Hz, sources {ax['sources']}), max gap {ax['max_gap_ms']} ms" if run["auto_return_hz"] else "no encoder rows kept"
+        encoder = f"encoder rows {ax['encoder_rows']} ({ax['encoder_rate_hz']} Hz, sources {ax['sources']}), max gap {ax['max_gap_ms']} ms" if rows_kept else "no encoder rows kept"
         f5 = f"F5 rows {ax['f5_rows']}, " if ax["f5_rows"] is not None else ""
         failed = f", failed F5 writes {ax['failed_f5_writes']}" if ax["failed_f5_writes"] is not None else ""
         lines.append(f"  {ax['name']:4s} {f5}{encoder}{failed}")
+    if summary.get("polling"):
+        lines += ["  " + line for line in format_polling(summary["polling"])]
     if summary.get("rx"):
         lines.append("  runtime received frames: " + ", ".join(f"{k} {v}" for k, v in summary["rx"].items()))
     if summary.get("bus"):

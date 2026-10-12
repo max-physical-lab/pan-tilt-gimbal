@@ -138,11 +138,15 @@ class HttpGimbal:
         try:
             status = self.status()
             pacer, receive = status["can_transport"].get("f5_pacer") or {}, status["encoder_feedback"]["receive"]  # a fresh owner has no pacer until its first path
+            slot, axes = pacer.get("slot_polls") or {}, (status["encoder_feedback"].get("axes") or {}).values()  # absent on a runtime that predates slot polling
             return CanCounters(
                 (started + self.clock()) / 2.0, int(pacer.get("frames_sent") or 0), int(pacer.get("relayed_writes") or 0),
                 int(receive["received_frames"]), int(receive["unrelated_frames"]),
                 int(receive.get("receive_errors") or 0), int(receive.get("invalid_frames") or 0),
                 int((status["encoder_feedback"].get("adapter") or {}).get("bell") or 0),
+                int(pacer.get("polls_scheduled") or 0), int(pacer.get("polls_sent") or 0), int(pacer.get("polls_fenced") or 0), int(pacer.get("polls_failed") or 0),
+                int(slot.get("skipped") or 0) + int(slot.get("errors") or 0),  # slots that carried no query: refused (or failed) at reservation
+                sum(int(axis.get("poll_timeouts") or 0) for axis in axes), sum(int(axis.get("poll_ambiguous_replies") or 0) for axis in axes),
             )
         except (ApiError, KeyError, TypeError, ValueError):
             return None
@@ -189,15 +193,24 @@ class HttpGimbal:
     def capture_reference(self, node: int) -> None:
         self._post_idempotent("/api/motion/position/reference", {"node_id": node})
 
-    def confirm_enabled(self) -> None:
+    def confirm_enabled(self, rate_hz: int | None = None, encoder_poll_hz: int | None = None) -> None:
         """Probe the CAN enable ack without moving: a path to the pose the axes already hold plans nothing
         ("already_at_target") but is refused, like any start, unless every axis's enable is confirmed.
+
+        With ``encoder_poll_hz`` the probe carries it too and the runtime must echo it: a runtime that predates slot polling
+        ignores the field and would fly the real path with no encoder samples at all, so that is found out here, before anything moves.
         """
-        body = {"action": "start", "t_ref_seconds": 10.0, "update_rate_hz": 200, "waypoints": [{"pan_degrees": 0.0, "tilt_degrees": 0.0}]}
+        body = {"action": "start", "t_ref_seconds": 10.0, "update_rate_hz": rate_hz or 200, "waypoints": [{"pan_degrees": 0.0, "tilt_degrees": 0.0}]}
+        if encoder_poll_hz:
+            body["encoder_poll_hz"] = encoder_poll_hz
         deadline = time.monotonic() + SETTLE_RETRY_SECONDS
         while True:
             try:
-                self._post("/api/motion/position/path", body)
+                reply = self._post("/api/motion/position/path", body)
+                if encoder_poll_hz and reply.get("encoder_poll_hz") != encoder_poll_hz:
+                    raise BenchmarkError(
+                        f"the control runtime did not take encoder_poll_hz {encoder_poll_hz} (it answered {reply.get('encoder_poll_hz')!r}): it predates slot polling, release the control-runtime component first"
+                    )
                 return
             except ApiError as exc:
                 if exc.status == 409 and "CAN enable must be confirmed" in str(exc.body):
@@ -206,11 +219,11 @@ class HttpGimbal:
                     raise  # right after a reference capture the axes are not yet settled: that is waited out, like at a real start
                 time.sleep(0.2)
 
-    def start_path(self, waypoints: list[tuple[float, float]], t_ref_s: float, rate_hz: int) -> dict[str, Any]:
+    def start_path(self, waypoints: list[tuple[float, float]], t_ref_s: float, rate_hz: int, encoder_poll_hz: int | None = None) -> dict[str, Any]:
         body = {
             "action": "start", "t_ref_seconds": t_ref_s, "update_rate_hz": rate_hz,
             "waypoints": [{"pan_degrees": pan, "tilt_degrees": tilt} for pan, tilt in waypoints],
-        }
+        } | ({"encoder_poll_hz": encoder_poll_hz} if encoder_poll_hz else {})
         deadline = time.monotonic() + SETTLE_RETRY_SECONDS
         ack_deadline = time.monotonic() + ACK_RETRY_SECONDS
         while True:  # a new path needs both axes idle *and settled*; wait for the previous one to finish settling
