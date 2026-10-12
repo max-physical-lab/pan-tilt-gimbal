@@ -31,6 +31,10 @@ F5_PACER_REPLY_GRACE_SECONDS = 1.0
 # Upper bound for one complete write in the child (same budget as the API's
 # synchronous CAN writes).
 F5_PACER_WRITE_TIMEOUT_SECONDS = 0.02
+# Slot polling (encoder_poll_hz): the encoder query of a slot is submitted with the slot's F5 frames and this much
+# later than their deadline. 0 keeps it in the same os.write, right behind the slot's F5 frames; a positive offset
+# moves it into its own later write (the knob for shifting a servo's reply away from the next F5 frame).
+F5_PACER_POLL_OFFSET_NS = 0
 F5_PACER_LATENESS_WINDOW = 2048
 F5_PACER_MODULE = "gimbalctl.can.f5_pacer"
 _CLOSED_REASON = "pacer closed"
@@ -51,6 +55,12 @@ STATUS_NAMES = {
     STATUS_EXPIRED: "expired",
 }
 
+# What a scheduled frame is. Both leave the child the same way; the parent keeps their counters, tickets and
+# receipts apart: ``frames_*`` count F5 only, a poll has its own ``polls_*``.
+KIND_F5 = 0
+KIND_POLL = 1
+FRAME_KINDS = frozenset({KIND_F5, KIND_POLL})
+
 MSG_SCHEDULE = 1
 MSG_WRITE = 2
 MSG_FENCE = 3
@@ -62,12 +72,12 @@ MSG_REPLY = 103
 _LENGTH = struct.Struct("<I")
 _TYPE = struct.Struct("<B")
 _SCHEDULE_HEADER = struct.Struct("<BH")
-_SCHEDULE_ENTRY = struct.Struct("<QBqB")
+_SCHEDULE_ENTRY = struct.Struct("<QBBqB")  # frame id, node id, kind, deadline ns, payload length
 _WRITE = struct.Struct("<BQBqB")
 _FENCE = struct.Struct("<BQB")
 _SHUTDOWN = struct.Struct("<BQ")
 _HELLO = struct.Struct("<Biiii")
 _RECEIPTS_HEADER = struct.Struct("<BH")
-_RECEIPT = struct.Struct("<QBBqqi")
+_RECEIPT = struct.Struct("<QBBqqiB")  # frame id, node id, status, write start ns, write end ns, errno, kind
 _REPLY = struct.Struct("<BQBqqi")
 _MAX_MESSAGE_BYTES = 1 << 16

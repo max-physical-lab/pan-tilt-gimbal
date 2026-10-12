@@ -8,6 +8,8 @@ from dataclasses import dataclass
 from gimbalctl.can.f5_pacer_constants import (
     FENCE_ALL,
     FENCE_NONE,
+    FRAME_KINDS,
+    KIND_F5,
     MSG_FENCE,
     MSG_HELLO,
     MSG_RECEIPTS,
@@ -41,6 +43,7 @@ class StreamFrame:
     node_id: int
     deadline_ns: int
     payload: bytes
+    kind: int = KIND_F5
 
 
 @dataclass(frozen=True, slots=True)
@@ -51,6 +54,7 @@ class FrameReceipt:
     write_started_ns: int
     write_completed_ns: int
     error: int = 0
+    kind: int = KIND_F5
 
     @property
     def status_name(self) -> str:
@@ -89,10 +93,10 @@ def encode_schedule(frames: Sequence[StreamFrame]) -> bytes:
         raise ValueError("a schedule message carries 1 to 65535 frames")
     parts = [_SCHEDULE_HEADER.pack(MSG_SCHEDULE, len(frames))]
     for frame in frames:
-        if not 1 <= frame.node_id < FENCE_ALL or len(frame.payload) > 0xFF:
+        if not 1 <= frame.node_id < FENCE_ALL or len(frame.payload) > 0xFF or frame.kind not in FRAME_KINDS:
             raise ValueError("invalid stream frame")
         parts.append(
-            _SCHEDULE_ENTRY.pack(frame.frame_id, frame.node_id, frame.deadline_ns, len(frame.payload))
+            _SCHEDULE_ENTRY.pack(frame.frame_id, frame.node_id, frame.kind, frame.deadline_ns, len(frame.payload))
         )
         parts.append(frame.payload)
     return _pack(b"".join(parts))
@@ -127,6 +131,7 @@ def encode_receipts(receipts: Sequence[FrameReceipt]) -> bytes:
                 receipt.write_started_ns,
                 receipt.write_completed_ns,
                 receipt.error,
+                receipt.kind,
             )
         )
     return _pack(b"".join(parts))
@@ -171,13 +176,15 @@ def decode_schedule(body: bytes) -> list[StreamFrame]:
     offset = _SCHEDULE_HEADER.size
     frames: list[StreamFrame] = []
     for _ in range(count):
-        frame_id, node_id, deadline_ns, length = _SCHEDULE_ENTRY.unpack_from(body, offset)
+        frame_id, node_id, kind, deadline_ns, length = _SCHEDULE_ENTRY.unpack_from(body, offset)
         offset += _SCHEDULE_ENTRY.size
         payload = body[offset:offset + length]
         if len(payload) != length:
             raise ValueError("truncated stream frame")
         offset += length
-        frames.append(StreamFrame(frame_id, node_id, deadline_ns, payload))
+        if kind not in FRAME_KINDS:
+            raise ValueError(f"unknown stream frame kind {kind}")
+        frames.append(StreamFrame(frame_id, node_id, deadline_ns, payload, kind))
     if offset != len(body):
         raise ValueError("trailing bytes in schedule message")
     return frames

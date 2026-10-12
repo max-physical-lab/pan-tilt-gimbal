@@ -25,6 +25,12 @@ is never followed by an older streamed target. Queued frames are otherwise never
 discarded: a planner stop or retarget takes effect with the next planned tick,
 after the frames already queued, keeping the commanded motion continuous.
 
+A scheduled frame is either an F5 setpoint or a slot poll (``KIND_POLL``): the encoder query that rides with a slot's F5
+frames, under the same deadline and behind them, so the servos answer only when the host asks and the host stays the only
+active talker (no free-running 0x35 auto-return on the same CAN ID). The child treats both alike - one queue, one write per
+deadline, fenced together - and reports each with its kind; the parent counts them apart (``frames_*`` stay F5 only,
+``polls_*`` are the polls) and the stream (``f5_pacer_stream``) owns their tickets.
+
 Only the standard library is imported here; the child starts with
 ``python3 -m gimbalctl.can.f5_pacer`` and must not pay for the motion stack.
 """
@@ -56,6 +62,7 @@ from gimbalctl.can.f5_pacer_constants import (
     F5_PACER_STOP_TIMEOUT_SECONDS,
     FENCE_ALL,
     FENCE_NONE,
+    KIND_POLL,
     MSG_HELLO,
     MSG_RECEIPTS,
     MSG_REPLY,
@@ -107,6 +114,9 @@ class _Pending:
         self.reply: WriteReply | None = None
 
 
+_POLL_COUNTER = {STATUS_SENT: "polls_sent", STATUS_FENCED: "polls_fenced"}
+
+
 def _percentile(sorted_values: Sequence[int], fraction: float) -> int:
     index = min(len(sorted_values) - 1, max(0, math.ceil(fraction * len(sorted_values)) - 1))
     return sorted_values[index]
@@ -150,6 +160,11 @@ class F5Pacer:
             "frames_sent": 0,
             "frames_fenced": 0,
             "frames_failed": 0,
+            # Slot polls (encoder queries riding with the F5 frames); frames_* above count F5 frames only.
+            "polls_scheduled": 0,
+            "polls_sent": 0,
+            "polls_fenced": 0,
+            "polls_failed": 0,
             "relayed_writes": 0,
             "relayed_fencing_writes": 0,
             "relayed_expired": 0,
@@ -222,6 +237,9 @@ class F5Pacer:
             receipts = decode_receipts(body)
             with self._state_lock:
                 for receipt in receipts:
+                    if receipt.kind == KIND_POLL:
+                        self._counts[_POLL_COUNTER.get(receipt.status, "polls_failed")] += 1
+                        continue
                     deadline = self._deadlines.pop(receipt.frame_id, None)
                     if receipt.status == STATUS_SENT:
                         self._counts["frames_sent"] += 1
@@ -281,10 +299,15 @@ class F5Pacer:
         if not frames:
             return
         self._require_running()
+        polls = 0
         with self._state_lock:
             for frame in frames:
-                self._deadlines[frame.frame_id] = frame.deadline_ns
-            self._counts["frames_scheduled"] += len(frames)
+                if frame.kind == KIND_POLL:
+                    polls += 1
+                else:
+                    self._deadlines[frame.frame_id] = frame.deadline_ns
+            self._counts["frames_scheduled"] += len(frames) - polls
+            self._counts["polls_scheduled"] += polls
         self._send(encode_schedule(frames))
 
     def _request(self, message_for: Callable[[int], bytes], wait_seconds: float) -> WriteReply:

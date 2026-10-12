@@ -55,7 +55,7 @@ class PacerCore:
 
     def _receipt(self, frame: StreamFrame, status: int, started: int = 0, completed: int = 0) -> FrameReceipt:
         error = (self.failed_errno or errno.EIO) if status == STATUS_ERROR else 0
-        return FrameReceipt(frame.frame_id, frame.node_id, status, started, completed, error)
+        return FrameReceipt(frame.frame_id, frame.node_id, status, started, completed, error, frame.kind)
 
     def schedule(self, frames: Iterable[StreamFrame]) -> list[FrameReceipt]:
         if self.failed_errno is not None:
