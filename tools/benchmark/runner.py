@@ -153,7 +153,7 @@ def fly_path(
     require_preflight(port)
     run_id = f"{time.strftime('%Y%m%dT%H%M%S')}-{uuid.uuid4().hex[:8]}"
     started = time.time()
-    capture = Capture(port, Guard(port))
+    capture = Capture(port, Guard(port), liveness="rx" if period_ms == 0 else "rows")
     notes: list[str] = []
     result: dict[str, Any] = {"outcome": "completed"}
     plan: dict[str, Any] | None = None

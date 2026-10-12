@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import json
 
+import numpy as np
 import pytest
 
 import gimbal_benchmark as cli
+from benchmark import health
 from benchmark.port import BenchmarkError
 from benchmark.sim import SimGimbal
 from benchmark.soak import AMPLITUDE_DEG, SCHEMA, analyze_soak, run_soak
@@ -27,11 +29,27 @@ def test_a_soak_streams_both_rates_for_the_asked_time_and_passes(tmp_path, capsy
     assert "PASS" in capsys.readouterr().out
 
 
-def test_without_auto_return_the_runtime_polls_and_the_soak_judges_that_too(tmp_path) -> None:
+def test_without_auto_return_the_soak_judges_the_received_frames_because_the_runtime_keeps_no_rows(tmp_path) -> None:
     code, record, summary = _soak(tmp_path, "--seconds", "6", "--f5-hz", "500")
     assert code == 0 and summary["verdict"] == "pass", summary["problems"]
     assert record["settings"]["encoder_period_ms"] == 0 and record["settings"]["auto_return_hz"] == 0.0
-    assert summary["axes"]["1"]["sources"] == {"poll": summary["axes"]["1"]["encoder_rows"]} and summary["axes"]["1"]["encoder_rate_hz"] == pytest.approx(50.0, rel=0.05)
+    assert summary["axes"]["1"]["encoder_rows"] == 0 and summary["rx"]["rx_hz"] > 50 and summary["rx"]["max_stall_s"] <= 1.0
+    assert record["health"]["stream_silent"] == [] and health.assess(record, 6.0, {"1": np.array([]), "2": np.array([])})["valid"] is True  # no rows is not a failure here
+
+
+def test_a_bus_that_dies_without_auto_return_is_found_through_the_frame_counter(tmp_path, capsys) -> None:
+    sim_cli = cli.SimGimbal
+    cli.SimGimbal = lambda: SimGimbal(bus_dies_at_s=4.0)
+    try:
+        code = cli.main(["soak", "--simulate", "--seconds", "20", "--f5-hz", "500", "--out", str(tmp_path / "soak.json")])
+    finally:
+        cli.SimGimbal = sim_cli
+    record = json.loads((tmp_path / "soak.json").read_text())
+    assert code == 3 and record["outcome"] == "aborted" and record["health"]["stream_silent"][0]["stream"] == "rx_frames"
+    started = next(e["t"] for e in record["events"] if e["label"] == "path_started")
+    stopped = next(e["t"] for e in record["events"] if e["label"] == "abort")
+    assert 4.0 + 3.0 <= stopped - started <= 4.0 + 3.0 + 2.5  # three quiet seconds, read once a second
+    assert "received no CAN frame" in capsys.readouterr().out
 
 
 def test_a_bus_that_dies_during_the_soak_fails_it_and_says_when(tmp_path, capsys) -> None:

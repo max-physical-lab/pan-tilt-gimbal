@@ -102,6 +102,9 @@ class SimGimbal:
                 self._enc_counted[node] += 1
                 if not self._path_started:  # the runtime traces 0x35 rows only from the first path on
                     continue
+                if not streaming:  # the runtime's own polls are received frames but leave no trace rows (seen on the real runtime)
+                    self._rx_frames += 1
+                    continue
                 degrees = float(self._plant[axis]) + self.ripple_deg * math.sin(2 * math.pi * self.ripple_hz * self.now)
                 counts = round(degrees * GEAR_RATIO[node] / 360.0 * COUNTS_PER_MOTOR_REV) + RAW_OFFSET_COUNTS[node]
                 self._rx_frames += 1

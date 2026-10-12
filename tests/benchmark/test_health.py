@@ -45,13 +45,28 @@ def test_a_stream_that_ends_with_the_path_is_not_a_dead_bus(tmp_path) -> None:
     out = tmp_path / "quiet.json"
     run_benchmark(SimGimbal(stream_ends_with_path=True), out, t_ref_s=6.0, points=4, seed=3)
     record = json.loads(out.read_text())
-    assert record["outcome"] == "completed" and record["health"] == {"stream_silent": []}
+    assert record["outcome"] == "completed" and record["health"]["stream_silent"] == []
     assert analyze(record).summary["run"]["valid"] is True
+
+
+def test_polling_that_runs_behind_a_live_stream_is_not_a_dead_bus(tmp_path) -> None:
+    """2026-10-12: the soak was aborted at 11 s because the newest fetched row was 2.5 s old; the stream was alive, the polling was behind."""
+
+    class Behind(SimGimbal):
+        def encoder_rows(self, node: int, after: int):
+            rows = self._enc_rows[node][after:after + 5]  # far fewer rows per poll than the stream makes: always something to fetch, always old
+            return rows, after + len(rows)
+
+    out = tmp_path / "behind.json"
+    run_benchmark(Behind(), out, t_ref_s=6.0, points=4, seed=3)
+    record = json.loads(out.read_text())
+    assert record["outcome"] == "completed" and record["health"]["stream_silent"] == []
+    assert max(record["health"]["max_row_age_s"].values()) > health.SILENCE_SECONDS  # the lag is reported, not mistaken for silence
 
 
 def test_a_good_run_is_valid(sim_record, sim_analysis) -> None:
     run = sim_analysis.summary["run"]
-    assert run["valid"] is True and run["problems"] == [] and sim_record["health"] == {"stream_silent": []}
+    assert run["valid"] is True and run["problems"] == [] and sim_record["health"]["stream_silent"] == []
     assert not format_summary(sim_analysis.summary).startswith("INVALID RUN")
 
 

@@ -20,14 +20,17 @@ from benchmark.safety import ACTIVE_PATH_STATES, FAULT_PATH_STATES, Guard
 
 POLL_SECONDS = 0.05  # ~12 encoder rows per axis per poll at 250 Hz; the API rings hold ~30 s, so there is ample slack
 POWER_SECONDS = 0.2
+RX_SAMPLE_SECONDS = 1.0
 GUARD_EVERY_POLLS = 4
 WAIT_SLICE_SECONDS = 0.02
 ENCODER_KIND = "raw_encoder_0x35_telemetry"  # 0x31 settle rows live in another coordinate frame and are not motion samples
 
 
 class Capture:
-    def __init__(self, port: GimbalPort, guard: Guard | None = None) -> None:
-        self.port, self._guard = port, guard
+    def __init__(self, port: GimbalPort, guard: Guard | None = None, *, liveness: str = "rows") -> None:
+        """``liveness`` is how a dead bus is told while the path runs: the encoder rows (auto-return on) or the received-frame counter (``"rx"``, auto-return off)."""
+        self.port, self._guard, self._liveness = port, guard, liveness
+        self._rx_checked, self._rx_value, self._rx_changed, self._rx_armed = -1e9, None, 0.0, 0.0
         self._background = bool(getattr(port, "real_time", False))
         self._thread: threading.Thread | None = None
         self._stop = threading.Event()
@@ -42,6 +45,7 @@ class Capture:
         self._watching = False
         self._armed_device_s: float | None = None
         self._silent: dict[int, dict[str, Any]] = {}  # axis -> the first time its encoder stream was found silent
+        self._max_row_age: dict[int, float] = {}  # axis -> the oldest the newest fetched encoder row ever was when it arrived (how far behind the polling ran)
         self._confirmed = False
         self.events: list[dict[str, Any]] = []
         self.encoder: dict[int, list[dict[str, Any]]] = {n: [] for n in AXES}
@@ -62,6 +66,7 @@ class Capture:
             for stream, fetch, sink in (("encoder", self.port.encoder_rows, self.encoder[node]), ("commands", self.port.command_rows, self.commands[node])):
                 before, previous = self.port.clock(), self._cursor.get((stream, node), 0)
                 rows, latest = fetch(node, previous)
+                appended = 0
                 midpoint = (before + self.port.clock()) / 2.0
                 self._cursor[(stream, node)] = latest
                 if rows and isinstance(rows[-1].get("monotonic"), (int, float)):
@@ -76,11 +81,17 @@ class Capture:
                         self.skipped_rows["encoder_other_kind"] += 1
                         continue
                     sink.append(row)
-                if stream == "encoder":
-                    self._note_silence(node, midpoint)
+                    appended += 1
+                if stream == "encoder" and self._liveness == "rows":
+                    if appended and self._offset is not None:
+                        age = midpoint - self._offset - float(sink[-1]["monotonic"])
+                        self._max_row_age[node] = round(max(self._max_row_age.get(node, 0.0), age), 3)
+                    self._note_silence(node, midpoint, caught_up=not appended)
         rows, self._imu_cursor = self.port.imu_rows(self._imu_cursor)
         self.imu.extend(rows)
         now = self.port.clock()
+        if self._liveness == "rx":
+            self._watch_rx(now)
         if now - self._last_power >= POWER_SECONDS:
             self._last_power = now
             reading = self.port.power()
@@ -96,15 +107,35 @@ class Capture:
         settles, and those rows may legitimately pause.
         """
         self._armed_device_s = None if self._offset is None or not on else self.port.clock() - self._offset
+        self._rx_armed = self.port.clock()
         self._watching = on
 
     @property
     def bus_dead(self) -> bool:
         return self._confirmed
 
-    def _note_silence(self, node: int, midpoint: float) -> None:
+    def _watch_rx(self, now: float) -> None:
+        """Auto-return off: the runtime keeps no encoder rows, so a dead bus shows as a received-frame counter that stops moving."""
+        if now - self._rx_checked < RX_SAMPLE_SECONDS:
+            return
+        self._rx_checked = now
+        reading = self.port.can_counters()
+        if reading is None:
+            return
+        self.can_counters.append(asdict(reading))
+        if reading.rx_frames != self._rx_value:
+            self._rx_value, self._rx_changed = reading.rx_frames, now
+        elif self._watching and 0 not in self._silent and (quiet := now - max(self._rx_changed, self._rx_armed)) > health.RX_SILENCE_SECONDS:
+            self._silent[0] = {"node": 0, "stream": "rx_frames", "silent_s": round(quiet, 3)}
+
+    def _note_silence(self, node: int, midpoint: float, *, caught_up: bool) -> None:
+        """Record an axis whose newest 0x35 row is more than a quarter second old *and* whose latest fetch returned nothing new.
+
+        A fetch that returns rows proves the stream is alive however old they are: the polling can run behind the stream
+        (seen on 2026-10-12, 2.5 s behind a healthy 250 Hz stream) and a row's age then says how far behind, not that it stopped.
+        """
         rows = self.encoder[node]
-        if not self._watching or self._offset is None or node in self._silent:
+        if not caught_up or not self._watching or self._offset is None or node in self._silent:
             return
         if self._armed_device_s is None:
             self._armed_device_s = midpoint - self._offset  # the offset was unknown when the watch began
@@ -212,7 +243,7 @@ class Capture:
             "commands": {str(n): rows for n, rows in self.commands.items()},
             "imu": self.imu,
             "power": self.power,
-            "health": {"stream_silent": list(self._silent.values()) if self._confirmed else []},
+            "health": {"stream_silent": list(self._silent.values()) if self._confirmed else [], "max_row_age_s": {str(n): v for n, v in self._max_row_age.items()}},
             "can_counters": sorted(self.can_counters, key=lambda c: c["t"]),
             "counts": {
                 "encoder": {str(n): len(rows) for n, rows in self.encoder.items()},

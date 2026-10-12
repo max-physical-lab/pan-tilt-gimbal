@@ -16,9 +16,12 @@ from typing import Any
 import numpy as np
 
 SILENCE_SECONDS = 0.25
+RX_SILENCE_SECONDS = 3.0  # with auto-return off there are no rows to watch: the runtime's received-frame counter (read about once a second, from a cache that lags up to a second) must keep moving
 
 
 def describe(silent: list[dict[str, Any]]) -> str:
+    if any(x.get("stream") == "rx_frames" for x in silent):
+        return f"the runtime received no CAN frame for {max(x['silent_s'] for x in silent):.1f} s while the path was running: the CAN bus is probably dead"
     axes = ", ".join(f"axis {x['node']} for {x['silent_s']:.2f} s" for x in silent)
     return f"encoder stream silent while the path was running ({axes}): the CAN bus is probably dead"
 
@@ -36,6 +39,8 @@ def assess(record: dict[str, Any], duration_s: float, enc_t: dict[str, np.ndarra
     if live:
         problems.append(describe(live))
     last: dict[str, float | None] = {}
+    if (record.get("settings") or {}).get("encoder_period_ms") == 0:
+        return {"valid": not problems, "problems": problems, "encoder_last_row_s": last}  # auto-return off: the runtime keeps no encoder rows to judge
     for node, t in enc_t.items():
         last[node] = float(t[-1]) if len(t) else None
         if last[node] is None:
