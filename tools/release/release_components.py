@@ -6,6 +6,7 @@ import re
 from typing import Any
 if __package__:
     from .release_helpers import ReleaseError, _service
+    from .release_host_journal import HOST_JOURNAL_COMPONENT
     from .release_paths import (
         CAMERA_STREAM_ARTIFACTS,
         CONTROL_RUNTIME_ARTIFACTS,
@@ -43,6 +44,7 @@ if __package__:
     )
 else:
     from release_helpers import ReleaseError, _service
+    from release_host_journal import HOST_JOURNAL_COMPONENT
     from release_paths import (
         CAMERA_STREAM_ARTIFACTS,
         CONTROL_RUNTIME_ARTIFACTS,
@@ -511,6 +513,7 @@ COMPONENTS: dict[str, dict[str, Any]] = {
         "supported": True,
         "reason": None,
     },
+    "host-journal": HOST_JOURNAL_COMPONENT,
     "gpio-safety": {
         "description": "GPIO17 safety guard",
         "host": LYRA_HOST,
@@ -735,6 +738,7 @@ COMPONENT_HOST_ALLOWLIST = {
     "imu-observer": LYRA_HOST,
     "fan-control": LYRA_HOST,
     "camera-stream": LYRA_HOST,
+    "host-journal": LYRA_HOST,
     "gpio-safety": LYRA_HOST,
     "network-watchdog": LYRA_HOST,
     "tailscale-watchdog": LYRA_HOST,
@@ -782,6 +786,7 @@ SERVICE_ACTION_ALLOWLIST: dict[str, frozenset[tuple[str, str]]] = {
         }
     ),
     "camera-stream": frozenset({("pan-tilt-gimbal-camera.service", "install-disabled")}),
+    "host-journal": frozenset({("systemd-journald.service", "restart")}),
     "gpio-safety": frozenset({("p900-gpio-safe-off.service", "never-restart")}),
     "network-watchdog": frozenset(
         {
@@ -824,6 +829,7 @@ ROLLBACK_COMPONENT_LABELS = {
     "imu-observer": "IMU observer",
     "tft-status-deployer": "TFT status",
     "camera-stream": "Camera stream",
+    "host-journal": "Host journal",
     "fan-control": "shared fan control",
 }
 

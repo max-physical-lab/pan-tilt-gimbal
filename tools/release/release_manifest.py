@@ -8,10 +8,6 @@ import tomllib
 from pathlib import Path
 from typing import Any, Callable
 if __package__:
-    from .retired_paths import RETIRED_PATH_COMPONENTS
-else:
-    from retired_paths import RETIRED_PATH_COMPONENTS
-if __package__:
     from .release_components import (
         COMPONENTS,
         COMPONENT_ANCILLARY_SERVICE_EFFECTS,
@@ -22,6 +18,7 @@ if __package__:
     from .release_firmware import firmware_bytes_from_source
     from .release_git import GitRepository, _artifact_record, _file_record
     from .release_helpers import ReleaseError, _canonical_json, _manifest_digest, _now_utc
+    from .release_host_journal import HOST_JOURNAL_PATHS, host_journal_records, host_journal_refusals
     from .release_paths import (
         CAMERA_STREAM_ARTIFACTS,
         CONTROL_RUNTIME_ARTIFACTS,
@@ -58,6 +55,7 @@ if __package__:
         TAILNET_PANEL_DEPLOYER,
         TFT_STATUS_DEPLOYER,
     )
+    from .retired_paths import RETIRED_PATH_COMPONENTS
 else:
     from release_components import (
         COMPONENTS,
@@ -69,6 +67,7 @@ else:
     from release_firmware import firmware_bytes_from_source
     from release_git import GitRepository, _artifact_record, _file_record
     from release_helpers import ReleaseError, _canonical_json, _manifest_digest, _now_utc
+    from release_host_journal import HOST_JOURNAL_PATHS, host_journal_records, host_journal_refusals
     from release_paths import (
         CAMERA_STREAM_ARTIFACTS,
         CONTROL_RUNTIME_ARTIFACTS,
@@ -105,6 +104,7 @@ else:
         TAILNET_PANEL_DEPLOYER,
         TFT_STATUS_DEPLOYER,
     )
+    from retired_paths import RETIRED_PATH_COMPONENTS
 
 
 def _seal_manifest(manifest: dict[str, Any]) -> dict[str, Any]:
@@ -372,6 +372,10 @@ def _component_supported(
         allowed_paths = set(CAMERA_STREAM_ARTIFACTS) | {CAMERA_STREAM_DEPLOYER, CAMERA_STREAM_ENGINE}
         if not changed_paths.issubset(allowed_paths):
             reasons.append("The camera-stream release contains paths outside its reviewed runtime closure.")
+    elif component_id == "host-journal":
+        reasons += host_journal_refusals(
+            commit, head_at_plan, changed, artifacts, deployer, adapter_engine_record, closure_changes()
+        )
     return not reasons, reasons
 
 
@@ -614,6 +618,10 @@ def build_manifest(
                     "mode": mode,
                     "sha256": hashlib.sha256(content).hexdigest(),
                 }
+        elif component_id == "host-journal":
+            artifact_records, deployer_record, adapter_engine_record = host_journal_records(
+                git, commit, dirty.intersection(candidate_paths | HOST_JOURNAL_PATHS)
+            )
 
         supported, refusal_reasons = _component_supported(
             component_id,
@@ -651,13 +659,13 @@ def build_manifest(
                 "expected_current_renderer_sha256": expected_current_renderer_sha256,
                 "expected_current_unit_sha256": expected_current_unit_sha256,
                 "transfer_artifacts": artifact_records
-                if component_id in {"legacy-tft-migration", "gimbal-control-runtime", "tailnet-panel", "imu-observer", "camera-stream", "fan-control", "tft-status-deployer"}
+                if component_id in {"legacy-tft-migration", "gimbal-control-runtime", "tailnet-panel", "imu-observer", "camera-stream", "fan-control", "tft-status-deployer", "host-journal"}
                 else [],
                 "apply_supported": supported,
                 "refusal_reasons": refusal_reasons,
                 "introduced_by": spec.get("introduced_by"),
             }
-        if component_id in {"gimbal-control-runtime", "camera-stream", "fan-control"}:
+        if component_id in {"gimbal-control-runtime", "camera-stream", "fan-control", "host-journal"}:
             component_record["adapter_engine"] = adapter_engine_record
         component_records.append(component_record)
 

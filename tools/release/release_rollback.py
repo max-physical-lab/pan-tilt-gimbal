@@ -22,6 +22,8 @@ if __package__:
         ROLLBACK_COMPONENT_LABELS,
     )
     from .release_helpers import ReleaseError, _decode, _now_utc, _record_digest
+    from .release_host_journal import HOST_JOURNAL_BACKUP_ROOT, HOST_JOURNAL_SAFETY_RECEIPTS
+    from .release_host_journal_ops import check_host_journal_rollback_output, host_journal_rollback_command
     from .release_pins import (
         APPROVED_CONTROL_RUNTIME_DEPLOYER_SHA256,
         APPROVED_CONTROL_RUNTIME_ENGINE_SHA256,
@@ -47,6 +49,8 @@ else:
         ROLLBACK_COMPONENT_LABELS,
     )
     from release_helpers import ReleaseError, _decode, _now_utc, _record_digest
+    from release_host_journal import HOST_JOURNAL_BACKUP_ROOT, HOST_JOURNAL_SAFETY_RECEIPTS
+    from release_host_journal_ops import check_host_journal_rollback_output, host_journal_rollback_command
     from release_pins import (
         APPROVED_CONTROL_RUNTIME_DEPLOYER_SHA256,
         APPROVED_CONTROL_RUNTIME_ENGINE_SHA256,
@@ -146,7 +150,7 @@ def _validate_success_receipt(receipt: dict[str, Any]) -> None:
     if receipt.get("status") != "success":
         raise ReleaseError("Rollback requires a successful, verified release receipt.")
     component_ids = receipt.get("component_ids")
-    if component_ids not in (["legacy-tft-migration"], ["gimbal-control-runtime"], ["tailnet-panel"], ["imu-observer"], ["camera-stream"], ["fan-control"], ["tft-status-deployer"]):
+    if component_ids not in [[component] for component in ROLLBACK_COMPONENT_LABELS]:
         raise ReleaseError("Rollback is supported only for component_ids naming one approved Lyra runtime component.")
     component_id = component_ids[0]
     if component_id == "gimbal-control-runtime" and "selection_sha256" in receipt:
@@ -228,6 +232,8 @@ def _validate_success_receipt(receipt: dict[str, Any]) -> None:
         if component_id == "tft-status-deployer"
         else "/var/backups/pan-tilt-gimbal-camera-stream"
         if component_id == "camera-stream"
+        else HOST_JOURNAL_BACKUP_ROOT
+        if component_id == "host-journal"
         else "/var/backups/pan-tilt-gimbal-panel"
     )
     backup_suffix = r"\.json" if component_id == "gimbal-control-runtime" else ""
@@ -244,7 +250,7 @@ def _validate_success_receipt(receipt: dict[str, Any]) -> None:
     ):
         raise ReleaseError("Release receipt does not identify a valid known migration backup.")
     safety = receipt.get("safety_receipts")
-    expected_safety = {
+    expected_safety = HOST_JOURNAL_SAFETY_RECEIPTS if component_id == "host-journal" else {
         "api_service_unchanged": True,
         "control_service_unchanged": True,
         "other_services_unchanged": True,
@@ -361,6 +367,8 @@ def rollback_release(receipt_path: Path, *, root: Path | None = None) -> dict[st
                 "--backup",
                 receipt_value["backup"]["directory"],
             ]
+        elif component_id == "host-journal":
+            command = host_journal_rollback_command(repository_root, receipt_value)
         elif component_id == "fan-control":
             wrapper_path = repository_root / FAN_CONTROL_DEPLOYER
             engine_path = repository_root / FAN_CONTROL_ENGINE
@@ -502,6 +510,8 @@ def rollback_release(receipt_path: Path, *, root: Path | None = None) -> dict[st
                 or rollback_result.get("can_or_motor_commands_sent") is not False
             ):
                 raise ReleaseError("Camera-stream rollback output was ambiguous; receipt was not changed.")
+        elif component_id == "host-journal":
+            check_host_journal_rollback_output(completed.stdout, receipt_value)
         elif component_id == "fan-control":
             try:
                 rollback_result = json.loads(_decode(completed.stdout))

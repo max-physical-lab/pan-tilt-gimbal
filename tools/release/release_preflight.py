@@ -17,6 +17,7 @@ if __package__:
         TFT_STATUS_PREFLIGHT_CHECKS,
     )
     from .release_helpers import ReleaseError, _now_utc, _record_digest
+    from .release_host_journal import HOST_JOURNAL_PREFLIGHT_CHECKS
     from .release_manifest import _read_json, _selected_runtime_component, _validate_runtime_selection
     from .release_pins import LYRA_HOST, LYRA_TARGET, MAX_PREFLIGHT_AGE
 else:
@@ -31,6 +32,7 @@ else:
         TFT_STATUS_PREFLIGHT_CHECKS,
     )
     from release_helpers import ReleaseError, _now_utc, _record_digest
+    from release_host_journal import HOST_JOURNAL_PREFLIGHT_CHECKS
     from release_manifest import _read_json, _selected_runtime_component, _validate_runtime_selection
     from release_pins import LYRA_HOST, LYRA_TARGET, MAX_PREFLIGHT_AGE
 
@@ -75,6 +77,7 @@ def _load_preflight(path: Path, manifest: dict[str, Any], *, now: datetime | Non
         "imu-observer": IMU_OBSERVER_PREFLIGHT_CHECKS,
         "tft-status-deployer": TFT_STATUS_PREFLIGHT_CHECKS,
         "camera-stream": CAMERA_STREAM_PREFLIGHT_CHECKS,
+        "host-journal": HOST_JOURNAL_PREFLIGHT_CHECKS,
     }.get(component_id)
     if (
         expected_checks is None
@@ -125,6 +128,13 @@ def _camera_stream_component(manifest: dict[str, Any]) -> dict[str, Any]:
     matches = [component for component in manifest["components"] if component["id"] == "camera-stream"]
     if len(matches) != 1:
         raise ReleaseError("This operation requires exactly one camera-stream component.")
+    return matches[0]
+
+
+def _host_journal_component(manifest: dict[str, Any]) -> dict[str, Any]:
+    matches = [component for component in manifest["components"] if component["id"] == "host-journal"]
+    if len(matches) != 1:
+        raise ReleaseError("This operation requires exactly one host-journal component.")
     return matches[0]
 
 
@@ -248,6 +258,29 @@ def _camera_stream_preflight_receipt(manifest: dict[str, Any], remote: dict[str,
         "component_id": "camera-stream",
         "passed": remote.get("passed") is True
         and set(checks) == CAMERA_STREAM_PREFLIGHT_CHECKS
+        and all(value is True for value in checks.values()),
+        "checks": checks,
+        "state": remote.get("state", {}),
+    }
+    receipt["preflight_sha256"] = _record_digest(receipt, "preflight_sha256")
+    return receipt
+
+
+def _host_journal_preflight_receipt(manifest: dict[str, Any], remote: dict[str, Any]) -> dict[str, Any]:
+    checks = remote.get("checks")
+    if not isinstance(checks, dict):
+        raise ReleaseError("Lyra host-journal preflight returned no checks.")
+    receipt = {
+        "schema": PREFLIGHT_SCHEMA,
+        "manifest_sha256": manifest["manifest_sha256"],
+        "selection_sha256": manifest["runtime_selection"]["selection_sha256"],
+        "ancillary_service_effects": _selected_runtime_component(manifest)["ancillary_service_effects"],
+        "created_at_utc": _now_utc(),
+        "host": LYRA_HOST,
+        "target": LYRA_TARGET,
+        "component_id": "host-journal",
+        "passed": remote.get("passed") is True
+        and set(checks) == HOST_JOURNAL_PREFLIGHT_CHECKS
         and all(value is True for value in checks.values()),
         "checks": checks,
         "state": remote.get("state", {}),

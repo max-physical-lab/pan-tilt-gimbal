@@ -4,11 +4,8 @@ from __future__ import annotations
 
 from pathlib import PurePosixPath
 if __package__:
-    from .retired_paths import RETIRED_PATH_COMPONENTS
-else:
-    from retired_paths import RETIRED_PATH_COMPONENTS
-if __package__:
     from .release_helpers import ReleaseError
+    from .release_host_journal import HOST_JOURNAL_PATHS
     from .release_pins import (
         CAMERA_STREAM_DEPLOYER,
         CAMERA_STREAM_ENGINE,
@@ -21,8 +18,10 @@ if __package__:
         TAILNET_PANEL_DEPLOYER,
         TFT_STATUS_DEPLOYER,
     )
+    from .retired_paths import RETIRED_PATH_COMPONENTS
 else:
     from release_helpers import ReleaseError
+    from release_host_journal import HOST_JOURNAL_PATHS
     from release_pins import (
         CAMERA_STREAM_DEPLOYER,
         CAMERA_STREAM_ENGINE,
@@ -35,6 +34,7 @@ else:
         TAILNET_PANEL_DEPLOYER,
         TFT_STATUS_DEPLOYER,
     )
+    from retired_paths import RETIRED_PATH_COMPONENTS
 
 
 FAN_CONTROL_ARTIFACTS = (
@@ -512,6 +512,8 @@ RELEASE_TOOLING_PATHS = {
     "tools/release/release_firmware.py",
     "tools/release/release_git.py",
     "tools/release/release_helpers.py",
+    "tools/release/release_host_journal.py",
+    "tools/release/release_host_journal_ops.py",
     "tools/release/release_manifest.py",
     "tools/release/release_paths.py",
     "tools/release/release_pins.py",
@@ -598,6 +600,8 @@ def component_for_path(path: str) -> str:
         return "tailscale-watchdog"
     if path in CAMERA_PATHS:
         return "camera-stream"
+    if path in HOST_JOURNAL_PATHS:
+        return "host-journal"
     if path in TAILNET_PANEL_PATHS:
         return "tailnet-panel"
     if path in LOCAL_PANEL_PATHS:

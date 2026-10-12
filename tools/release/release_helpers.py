@@ -5,7 +5,9 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import tempfile
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 if __package__:
     from .release_pins import LYRA_HOST
@@ -45,3 +47,29 @@ def _decode(data: bytes) -> str:
 
 def _print_json(value: Any) -> None:
     print(json.dumps(value, indent=2, sort_keys=True, ensure_ascii=False))
+
+
+def _atomic_write_new(path: Path, content: bytes, mode: int = 0o600) -> None:
+    if not path.parent.is_dir():
+        raise ReleaseError(f"Receipt parent directory does not exist: {path.parent}")
+    descriptor = -1
+    temporary_path: str | None = None
+    try:
+        descriptor, temporary_path = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+        os.fchmod(descriptor, mode)
+        with os.fdopen(descriptor, "wb") as stream:
+            descriptor = -1
+            stream.write(content)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.link(temporary_path, path)
+    except OSError as error:
+        raise ReleaseError(f"Refusing to overwrite or incompletely write receipt {path}: {error}") from error
+    finally:
+        if descriptor >= 0:
+            os.close(descriptor)
+        if temporary_path is not None:
+            try:
+                os.unlink(temporary_path)
+            except FileNotFoundError:
+                pass

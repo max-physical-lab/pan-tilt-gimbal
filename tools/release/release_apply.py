@@ -6,7 +6,6 @@ import json
 import os
 import re
 import subprocess
-import tempfile
 from pathlib import Path
 from typing import Any
 if __package__:
@@ -35,7 +34,8 @@ if __package__:
         TFT_STATUS_RUNTIME_CHECKS,
     )
     from .release_git import GitRepository
-    from .release_helpers import ReleaseError, _decode, _now_utc, _record_digest
+    from .release_helpers import ReleaseError, _atomic_write_new, _decode, _now_utc, _record_digest
+    from .release_host_journal_ops import _apply_host_journal_release
     from .release_manifest import _runtime_components_for_operation, _validate_runtime_selection, revalidate_manifest
     from .release_paths import (
         CAMERA_STREAM_ARTIFACTS,
@@ -88,7 +88,8 @@ else:
         TFT_STATUS_RUNTIME_CHECKS,
     )
     from release_git import GitRepository
-    from release_helpers import ReleaseError, _decode, _now_utc, _record_digest
+    from release_helpers import ReleaseError, _atomic_write_new, _decode, _now_utc, _record_digest
+    from release_host_journal_ops import _apply_host_journal_release
     from release_manifest import _runtime_components_for_operation, _validate_runtime_selection, revalidate_manifest
     from release_paths import (
         CAMERA_STREAM_ARTIFACTS,
@@ -115,32 +116,6 @@ else:
         _tailnet_panel_component,
         _tft_status_component,
     )
-
-
-def _atomic_write_new(path: Path, content: bytes, mode: int = 0o600) -> None:
-    if not path.parent.is_dir():
-        raise ReleaseError(f"Receipt parent directory does not exist: {path.parent}")
-    descriptor = -1
-    temporary_path: str | None = None
-    try:
-        descriptor, temporary_path = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
-        os.fchmod(descriptor, mode)
-        with os.fdopen(descriptor, "wb") as stream:
-            descriptor = -1
-            stream.write(content)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.link(temporary_path, path)
-    except OSError as error:
-        raise ReleaseError(f"Refusing to overwrite or incompletely write receipt {path}: {error}") from error
-    finally:
-        if descriptor >= 0:
-            os.close(descriptor)
-        if temporary_path is not None:
-            try:
-                os.unlink(temporary_path)
-            except FileNotFoundError:
-                pass
 
 
 def _apply_tailnet_panel_release(
@@ -715,6 +690,8 @@ def apply_release(
         return _apply_tft_status_release(root, manifest, preflight_path, receipt_path)
     if len(runtime_components) == 1 and runtime_components[0]["id"] == "camera-stream":
         return _apply_camera_stream_release(root, manifest, preflight_path, receipt_path)
+    if len(runtime_components) == 1 and runtime_components[0]["id"] == "host-journal":
+        return _apply_host_journal_release(root, manifest, preflight_path, receipt_path)
     component = _migration_component(manifest)
     if not component["apply_supported"]:
         raise ReleaseError("Apply is not supported: " + "; ".join(component["refusal_reasons"]))

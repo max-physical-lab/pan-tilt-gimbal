@@ -11,6 +11,7 @@ from typing import Any
 if __package__:
     from .release_git import GitRepository
     from .release_helpers import ReleaseError, _decode
+    from .release_host_journal import HOST_JOURNAL_ARTIFACTS
     from .release_paths import (
         CAMERA_STREAM_ARTIFACTS,
         CONTROL_RUNTIME_ARTIFACTS,
@@ -45,6 +46,7 @@ if __package__:
 else:
     from release_git import GitRepository
     from release_helpers import ReleaseError, _decode
+    from release_host_journal import HOST_JOURNAL_ARTIFACTS
     from release_paths import (
         CAMERA_STREAM_ARTIFACTS,
         CONTROL_RUNTIME_ARTIFACTS,
@@ -118,6 +120,10 @@ def _release_id(component: dict[str, Any], commit: str) -> str:
         if set(files) != set(CAMERA_STREAM_ARTIFACTS):
             raise ReleaseError("Camera-stream transfer set differs from the reviewed exact artifact list.")
         paths = CAMERA_STREAM_ARTIFACTS
+    elif component.get("id") == "host-journal":
+        if set(files) != set(HOST_JOURNAL_ARTIFACTS):
+            raise ReleaseError("Host-journal transfer set differs from the reviewed exact artifact list.")
+        paths = HOST_JOURNAL_ARTIFACTS
     else:
         raise ReleaseError("No release identity algorithm is registered for this component.")
     for path in paths:

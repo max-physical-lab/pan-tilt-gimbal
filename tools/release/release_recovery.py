@@ -10,8 +10,7 @@ from pathlib import Path
 from typing import Any
 if __package__:
     from .release_adapters import _run_control_runtime_adapter
-    from .release_apply import _atomic_write_new
-    from .release_helpers import ReleaseError, _now_utc, _record_digest
+    from .release_helpers import ReleaseError, _atomic_write_new, _now_utc, _record_digest
     from .release_manifest import _runtime_components_for_operation, load_manifest, revalidate_manifest
     from .release_paths import CONTROL_RUNTIME_ARTIFACTS
     from .release_pins import (
@@ -22,8 +21,7 @@ if __package__:
     )
 else:
     from release_adapters import _run_control_runtime_adapter
-    from release_apply import _atomic_write_new
-    from release_helpers import ReleaseError, _now_utc, _record_digest
+    from release_helpers import ReleaseError, _atomic_write_new, _now_utc, _record_digest
     from release_manifest import _runtime_components_for_operation, load_manifest, revalidate_manifest
     from release_paths import CONTROL_RUNTIME_ARTIFACTS
     from release_pins import (

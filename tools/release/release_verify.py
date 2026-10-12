@@ -16,6 +16,7 @@ if __package__:
     )
     from .release_git import GitRepository
     from .release_helpers import ReleaseError
+    from .release_host_journal_ops import _run_host_journal_adapter
     from .release_manifest import _runtime_components_for_operation, revalidate_manifest
     from .release_pins import LYRA_HOST, LYRA_TARGET
     from .release_preflight import (
@@ -25,6 +26,8 @@ if __package__:
         _control_runtime_preflight_receipt,
         _fan_control_component,
         _fan_control_preflight_receipt,
+        _host_journal_component,
+        _host_journal_preflight_receipt,
         _imu_observer_component,
         _imu_observer_preflight_receipt,
         _migration_component,
@@ -47,6 +50,7 @@ else:
     )
     from release_git import GitRepository
     from release_helpers import ReleaseError
+    from release_host_journal_ops import _run_host_journal_adapter
     from release_manifest import _runtime_components_for_operation, revalidate_manifest
     from release_pins import LYRA_HOST, LYRA_TARGET
     from release_preflight import (
@@ -56,6 +60,8 @@ else:
         _control_runtime_preflight_receipt,
         _fan_control_component,
         _fan_control_preflight_receipt,
+        _host_journal_component,
+        _host_journal_preflight_receipt,
         _imu_observer_component,
         _imu_observer_preflight_receipt,
         _migration_component,
@@ -89,6 +95,7 @@ def verify_release(root: Path, manifest: dict[str, Any], *, preflight: bool = Fa
             "imu-observer",
             "tft-status-deployer",
             "camera-stream",
+            "host-journal",
         }:
             raise ReleaseError("Preflight requires exactly one supported Lyra runtime component.")
         if GitRepository(root).head() != manifest["commit"]:
@@ -104,6 +111,8 @@ def verify_release(root: Path, manifest: dict[str, Any], *, preflight: bool = Fa
             if runtime_components[0]["id"] == "tailnet-panel"
             else _camera_stream_component(manifest)
             if runtime_components[0]["id"] == "camera-stream"
+            else _host_journal_component(manifest)
+            if runtime_components[0]["id"] == "host-journal"
             else _imu_observer_component(manifest)
             if runtime_components[0]["id"] == "imu-observer"
             else _tft_status_component(manifest)
@@ -125,6 +134,9 @@ def verify_release(root: Path, manifest: dict[str, Any], *, preflight: bool = Fa
         elif component["id"] == "camera-stream":
             remote = _run_camera_stream_adapter(root, "preflight", component, manifest["commit"])
             result = _camera_stream_preflight_receipt(manifest, remote)
+        elif component["id"] == "host-journal":
+            remote = _run_host_journal_adapter(root, "preflight", component, manifest["commit"])
+            result = _host_journal_preflight_receipt(manifest, remote)
         else:
             if component["id"] == "tailnet-panel":
                 remote = _run_tailnet_panel_adapter(root, "preflight", component, manifest["commit"])
@@ -246,6 +258,19 @@ def verify_release(root: Path, manifest: dict[str, Any], *, preflight: bool = Fa
             }
         elif component["id"] == "camera-stream":
             remote = _run_camera_stream_adapter(root, "verify", component, manifest["commit"])
+            report = {
+                "id": component["id"],
+                "host": component["host"],
+                "expected_release_identity": _release_id(component, manifest["commit"]),
+                "source_commit": manifest["commit"],
+                "passed": remote.get("passed") is True,
+                "checks": remote.get("checks", {}),
+                "state": remote.get("state", {}),
+                "backup_directory": remote.get("backup_directory"),
+                "rollback_supported": remote.get("rollback_supported") is True,
+            }
+        elif component["id"] == "host-journal":
+            remote = _run_host_journal_adapter(root, "verify", component, manifest["commit"])
             report = {
                 "id": component["id"],
                 "host": component["host"],
