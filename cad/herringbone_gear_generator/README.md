@@ -36,7 +36,7 @@ m_n = m_t × cos(helix_angle)
 ## 生成 28:168
 
 ```bash
-cd /Users/chenliangyu/project/pan-tilt-gimbal/cad/herringbone_gear_generator
+cd /Users/chenliangyu/project/max-physical-lab/pan-tilt-gimbal/cad/herringbone_gear_generator
 uv sync --python 3.13
 uv run herringbone-gear \
   --center-distance 97.25 \

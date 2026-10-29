@@ -29,8 +29,8 @@
 - Android `UNPROCESSED` 音源規範：除固定增益外不得有 AGC／高通／回音消除；100 Hz–7 kHz 須 ±10 dB 平坦、1 kHz@90 dB SPL THD <1% — [Android CDD 5.11](https://android.googlesource.com/platform/compatibility/cdd/+/refs/tags/android-wear-p-preview-2/5_multimedia/5_11_unprocessed-audio.md)；但有使用者回報部分機型並未真正未處理、訊號偏低，而 `VOICE_RECOGNITION` 被 CDD 要求關閉 OEM AGC — [audiotool 討論串](https://groups.google.com/g/audiotool-discussion-group/c/oJfrnBWwK2w)
 - iPhone「語音備忘錄」預設壓縮，可在設定→語音備忘錄→音訊品質切到「無損」（ALAC） — [wccftech](https://wccftech.com/how-to-record-voice-memos-in-lossless-audio-quality-on-iphone-and-ipad/)
 - Sensor Logger App 可選無損音訊、並用 NTP 對時使時戳達毫秒級（相對 UTC） — [Sensor Logger Help](https://www.tszheichoi.com/sensorloggerhelp)
-- SERVO42D 迴路：力矩環 20 kHz、速度環／位置環 10 kHz；馬達步距 1.8° — [02-specs-and-modes.md](/Users/chenliangyu/project/pan-tilt-gimbal/docs/servo42d/02-specs-and-modes.md)；[12-errors-recovery.md](/Users/chenliangyu/project/pan-tilt-gimbal/docs/servo42d/12-errors-recovery.md)  **[V-repo]**
-- Pi 散熱風扇有 API：`POST /api/nidec-fan/mode`（auto/full/stop）與手動 `duty` — [pi-board-cooling.md](/Users/chenliangyu/project/pan-tilt-gimbal/docs/pi-board-cooling.md) **[V-repo]**
+- SERVO42D 迴路：力矩環 20 kHz、速度環／位置環 10 kHz；馬達步距 1.8° — [02-specs-and-modes.md](/Users/chenliangyu/project/max-physical-lab/pan-tilt-gimbal/docs/servo42d/02-specs-and-modes.md)；[12-errors-recovery.md](/Users/chenliangyu/project/max-physical-lab/pan-tilt-gimbal/docs/servo42d/12-errors-recovery.md)  **[V-repo]**
+- Pi 散熱風扇有 API：`POST /api/nidec-fan/mode`（auto/full/stop）與手動 `duty` — [pi-board-cooling.md](/Users/chenliangyu/project/max-physical-lab/pan-tilt-gimbal/docs/pi-board-cooling.md) **[V-repo]**
 - `audio_analyze.py --selftest`（合成訊號：背景＋加速／等速／減速三段已知雜訊與 100/200/500 Hz 純音，44.1 k 立體 int32 另測）**[V-meas]**：
   - 校準偏移（94 dB@1 kHz）預期 123.03 / 實得 123.03；A 加權曲線 100/1k/4k/8k Hz 與 IEC 表差 ≤0.05 dB
   - 動作起訖偵測誤差 0 ms（合成為陡峭階躍；真實漸進起動誤差會更大，見 Gaps）
@@ -68,10 +68,10 @@
 現行 LSM6DS3 設定（52 Hz ODR、±245 dps、±2 g、輪詢）看不到 10–40 Hz 漣波且會混疊，並且對 Pan 路徑（約 400°/s 規劃峰值）會滿量程飽和；最便宜的升級是同一顆 LSM6DS3 改用 FIFO＋833 Hz～1.66 kHz ODR＋±1000 dps，無需新硬體。要量 Tilt 負載需另一顆跟隨 Tilt 的感測器（外加 ADXL355／ICM-42688 或手機）。
 
 ### Cited Findings
-- 現況設定：`CTRL1_XL=0x30`（52 Hz、±2 g）、`CTRL2_G=0x30`（52 Hz、±245 dps）、`CTRL3_C=0x44`；host 以 `1/(2×ODR)` ≈9.6 ms 輪詢狀態暫存器 — [tools/gimbal_imu_observer.py:72-80](/Users/chenliangyu/project/pan-tilt-gimbal/tools/gimbal_imu_observer.py) **[V-repo]**
-- 換算：陀螺儀 0.00875 dps/LSB、加速度 0.061 mg/LSB、`IMU_ODR_HZ=52` — [src/gimbalctl/imu.py:15-19](/Users/chenliangyu/project/pan-tilt-gimbal/src/gimbalctl/imu.py) **[V-repo]**；16-bit×0.00875 ⇒ 滿量程約 ±286 dps（算術）
-- LSM6DS3 固定在 Pan 平台、不隨 Tilt 負載運動；INT1(GPIO27) 未接入取樣；52 Hz 無法辨認 >26 Hz — [gimbal-motion-control-design.md §IMU](/Users/chenliangyu/project/pan-tilt-gimbal/docs/gimbal-motion-control-design.md) **[V-repo]**
-- 低速調查時實測 IMU 約 42 Hz，主要頻率 16.7 Hz 已近取樣上限 — [gimbal-low-speed-jitter-investigation.md](/Users/chenliangyu/project/pan-tilt-gimbal/docs/gimbal-low-speed-jitter-investigation.md) **[V-repo]**
+- 現況設定：`CTRL1_XL=0x30`（52 Hz、±2 g）、`CTRL2_G=0x30`（52 Hz、±245 dps）、`CTRL3_C=0x44`；host 以 `1/(2×ODR)` ≈9.6 ms 輪詢狀態暫存器 — [tools/gimbal_imu_observer.py:72-80](/Users/chenliangyu/project/max-physical-lab/pan-tilt-gimbal/tools/gimbal_imu_observer.py) **[V-repo]**
+- 換算：陀螺儀 0.00875 dps/LSB、加速度 0.061 mg/LSB、`IMU_ODR_HZ=52` — [src/gimbalctl/imu.py:15-19](/Users/chenliangyu/project/max-physical-lab/pan-tilt-gimbal/src/gimbalctl/imu.py) **[V-repo]**；16-bit×0.00875 ⇒ 滿量程約 ±286 dps（算術）
+- LSM6DS3 固定在 Pan 平台、不隨 Tilt 負載運動；INT1(GPIO27) 未接入取樣；52 Hz 無法辨認 >26 Hz — [gimbal-motion-control-design.md §IMU](/Users/chenliangyu/project/max-physical-lab/pan-tilt-gimbal/docs/gimbal-motion-control-design.md) **[V-repo]**
+- 低速調查時實測 IMU 約 42 Hz，主要頻率 16.7 Hz 已近取樣上限 — [gimbal-low-speed-jitter-investigation.md](/Users/chenliangyu/project/max-physical-lab/pan-tilt-gimbal/docs/gimbal-low-speed-jitter-investigation.md) **[V-repo]**
 - LSM6DS3 資料表（DocID026899 Rev 7）：ODR 13 Hz…6.66 kHz；加速度類比抗混疊頻寬——ODR 104–13 Hz 為 50 Hz、208 Hz→100 Hz、416→200 Hz、833–1.66 kHz→400 Hz（高效能模式）；加速度噪音密度 90 µg/√Hz（±2 g、104 Hz）、陀螺儀 7 mdps/√Hz；陀螺儀滿量程 ±125/245/500/1000/2000 dps；I²C 快速模式 400 kHz；FIFO 至 8 kB — [LSM6DS3 datasheet（Seeed 轉載）](https://files.seeedstudio.com/wiki/Grove-6-Axis_AccelerometerAndGyroscope/res/LSM6DS3TR.pdf)
 - ADXL355：噪音密度 25 µg/√Hz（±2 g）、靈敏度 256,000 LSB/g（±2 g）、ODR 至 4 kHz（LPF 角頻 ODR/4）、SPI 100 kHz–10 MHz、FIFO 96 筆、I²C 至 3.4 MHz — [ADXL354/355 datasheet](https://strawberry-linux.com/pub/ADXL354_355.pdf)；官方頁 [Analog Devices](https://www.analog.com/media/en/technical-documentation/data-sheets/adxl354_adxl355.pdf)
 - ICM-42688-P：陀螺儀噪音 2.8 mdps/√Hz、加速度 70 µg/√Hz、ODR 至 32 kHz、24 MHz SPI、2 kB FIFO、I²C/I3C（搜尋摘要；TDK 資料表 403 無法讀全文）— [TDK 資料表](https://product.tdk.com/system/files/dam/doc/product/sensor/mortion-inertial/imu/data_sheet/ds-000347-icm-42688-p-v1.6.pdf)
@@ -79,7 +79,7 @@
 - Android 12+ 每個感測器預設上限 200 Hz，超過需 `HIGH_SAMPLING_RATE_SENSORS`（一般權限，免使用者同意）；部分廠商不遵守上限 — [Expo Sensors 文件](https://docs.expo.dev/versions/latest/sdk/sensors/)
 - Sensor Logger：iOS/Android 可調取樣但「實際取樣率取決於 OS 與硬體，無直接控制」，須檢視輸出自行確認；CSV 時間欄為 Unix epoch 奈秒 — [Sensor Logger Help](https://www.tszheichoi.com/sensorloggerhelp)
 - Pi + ADXL355/ADXL345 SPI 驅動與以 DATA_RDY 腳取樣之現成實作：[PiADXL355](https://github.com/kamerozdmr/PiADXL355)、[adxl345spi（至 3200 Hz）](https://github.com/nagimov/adxl345spi)
-- 相機為 IMX708 Wide（Pi Camera Module 3 廣角）live stream — [camera-stream.md](/Users/chenliangyu/project/pan-tilt-gimbal/docs/camera-stream.md) **[V-repo]**
+- 相機為 IMX708 Wide（Pi Camera Module 3 廣角）live stream — [camera-stream.md](/Users/chenliangyu/project/max-physical-lab/pan-tilt-gimbal/docs/camera-stream.md) **[V-repo]**
 - 本次實測：prodcheck 類 Pan 40° 路徑，由 F5 指令位置微分得規劃峰值速度約 396–405 dps（`peak_dps`）— `drive_metrics.py` 對 `raw_NOPOLL2.json` **[V-meas]**；即超過 ±245 dps 設定與 ±286 dps 位元上限
 
 ### Inferences
@@ -113,11 +113,11 @@
 
 ### Cited Findings
 - `prodcheck.py` 現行指標：0x35 auto-return（`AR_MS` 預設 5 ms）以**索引線性時基** `dt=AR_MS` 對位置差分得速度；10–40 Hz 帶 RMS 除以路徑峰值速度（≤5 Hz 平滑後）為 `ripple_10_40_pct`；近停頓＝|v|<0.25×平滑速度且 |平滑速度|>0.3×峰值；F5 間隔取自 trace 的 `write_started_monotonic_seconds`；`on_grid_pct` 為 |gap−period|≤0.25 ms 比例 — [prodcheck.py](/private/tmp/claude-501/-Users-chenliangyu-project-pan-tilt-gimbal/4bf60e14-be66-4aa3-8f5e-e11340499e09/scratchpad/prodcheck.py) **[V-repo/scratch]**
-- 0x35 靜止 auto-return 梯度：5 ms 設定→200.49/201.01 Hz（Pan/Tilt），間隔 P95 6.9 ms、max 17.9 ms；2 ms→501/503 Hz，P95 5.4 ms、max 21.7 ms；1 ms→1003 Hz，相鄰中位數 0.20 ms 但 P95 4.95 ms、max 18.6 ms（突發）；時間戳為宿主 monotonic，非硬體時戳 — [auto-return-period-ladder-20261004.md](/Users/chenliangyu/project/pan-tilt-gimbal/experiments/research/auto-return-period-ladder-20261004.md) **[V-repo]**
-- `sequence` 為軟體接收序號，缺號不等於 CAN 遺失；且 0x35 回覆無交易序號 — [phase1_study_encoder_metrics.py](/Users/chenliangyu/project/pan-tilt-gimbal/src/gimbalctl/phase1_study_encoder_metrics.py)；[gimbal-can.md §Encoder](/Users/chenliangyu/project/pan-tilt-gimbal/docs/gimbal-can.md) **[V-repo]**
-- 0x35 於 F5 動態負載下的實際收樣率與 CAN 頻寬「尚未驗證」；0x35 不受 0x92 影響，與 0x31 無已知偏移，故只可用於相鄰計數斜率，不計位置誤差或判停穩 — [gimbal-can.md](/Users/chenliangyu/project/pan-tilt-gimbal/docs/gimbal-can.md) **[V-repo]**
-- F5 前饋設計：acc=0、前置取 max(2 週期, 30 ms)；未規律的幀間隔造成驅動器掉速；以 API 實際間隔（p90 3.4 ms、max 8.9 ms）重播，10 ms 前置 10–40 Hz 頓挫 2.9%、20 ms 前置 0.27%；pacer 子程序在 FIFO 下 2 ms deadline 最大延遲 19 µs — [gimbal-motion-control-design.md §F5](/Users/chenliangyu/project/pan-tilt-gimbal/docs/gimbal-motion-control-design.md) **[V-repo]**
-- Phase-1 時序門檻：實際平均頻率 ≥90% 目標、成功寫入間隔 p95 ≤1.5×週期、late 比例 ≤1%；Encoder 收樣率 ≥80% 目標、age p95 ≤2 週期、無 >3 週期連續缺口；動態最大跟隨誤差 ≤max(0.35°, 10% 最大偏移) — [gimbal-motion-phase1-study.md](/Users/chenliangyu/project/pan-tilt-gimbal/docs/gimbal-motion-phase1-study.md) **[V-repo]**
+- 0x35 靜止 auto-return 梯度：5 ms 設定→200.49/201.01 Hz（Pan/Tilt），間隔 P95 6.9 ms、max 17.9 ms；2 ms→501/503 Hz，P95 5.4 ms、max 21.7 ms；1 ms→1003 Hz，相鄰中位數 0.20 ms 但 P95 4.95 ms、max 18.6 ms（突發）；時間戳為宿主 monotonic，非硬體時戳 — [auto-return-period-ladder-20261004.md](/Users/chenliangyu/project/max-physical-lab/pan-tilt-gimbal/experiments/research/auto-return-period-ladder-20261004.md) **[V-repo]**
+- `sequence` 為軟體接收序號，缺號不等於 CAN 遺失；且 0x35 回覆無交易序號 — [phase1_study_encoder_metrics.py](/Users/chenliangyu/project/max-physical-lab/pan-tilt-gimbal/src/gimbalctl/phase1_study_encoder_metrics.py)；[gimbal-can.md §Encoder](/Users/chenliangyu/project/max-physical-lab/pan-tilt-gimbal/docs/gimbal-can.md) **[V-repo]**
+- 0x35 於 F5 動態負載下的實際收樣率與 CAN 頻寬「尚未驗證」；0x35 不受 0x92 影響，與 0x31 無已知偏移，故只可用於相鄰計數斜率，不計位置誤差或判停穩 — [gimbal-can.md](/Users/chenliangyu/project/max-physical-lab/pan-tilt-gimbal/docs/gimbal-can.md) **[V-repo]**
+- F5 前饋設計：acc=0、前置取 max(2 週期, 30 ms)；未規律的幀間隔造成驅動器掉速；以 API 實際間隔（p90 3.4 ms、max 8.9 ms）重播，10 ms 前置 10–40 Hz 頓挫 2.9%、20 ms 前置 0.27%；pacer 子程序在 FIFO 下 2 ms deadline 最大延遲 19 µs — [gimbal-motion-control-design.md §F5](/Users/chenliangyu/project/max-physical-lab/pan-tilt-gimbal/docs/gimbal-motion-control-design.md) **[V-repo]**
+- Phase-1 時序門檻：實際平均頻率 ≥90% 目標、成功寫入間隔 p95 ≤1.5×週期、late 比例 ≤1%；Encoder 收樣率 ≥80% 目標、age p95 ≤2 週期、無 >3 週期連續缺口；動態最大跟隨誤差 ≤max(0.35°, 10% 最大偏移) — [gimbal-motion-phase1-study.md](/Users/chenliangyu/project/max-physical-lab/pan-tilt-gimbal/docs/gimbal-motion-phase1-study.md) **[V-repo]**
 - **[V-meas]**（`drive_metrics.py` 對 `raw_{POLL,NOPOLL,POLL2,NOPOLL2}.json`，Pan 40°／Tilt 180° T_ref 0.5 s 路徑，各 12 條×2 軸，宿主 2026-10-09 09:46–09:56；當時部署版本未記錄於檔案）：
   - 5 ms 時基：recv 時間跨度與 `(n−1)×5 ms` 的差，Pan 幾乎都 <6 ms（時基可用，flagged 僅 1/48），Tilt 為 −5…+32 ms，**12/48 條被標 `timebase_suspect`（>12.5 ms）**，而軟體序號全程連續——證實序號連續不能證明沒掉幀（Tilt 缺 2–6 個 5 ms 幀）
   - 單條路徑 `dt_max` 8–22 ms；5 ms 流的 bunch 比例（Pan，dt<1 ms）0–4%
@@ -155,8 +155,8 @@
 ### Cited Findings
 - Wilcoxon 符號秩檢定用於配對（相依）樣本，Mann–Whitney 用於獨立樣本；Hodges–Lehmann 為成對差之中位數，對離群與重複值穩健，其 CI 為建議搭配之效應量 — [Geyer 5102 notes](https://www.stat.umn.edu/geyer/s06/5102/notes/rank.pdf)；[CAMIS 非參數點估計](https://psiaims.github.io/CAMIS/R/nparestimate.html)
 - SciPy 提供 `scipy.stats.bootstrap` 求統計量雙邊 bootstrap CI — [SciPy bootstrap](https://docs.scipy.org/doc/scipy/reference/generated/scipy.stats.bootstrap.html)
-- Sine-sweep 規格已採用「固定種子隨機排列」以降低溫度／負載／時序偏誤，且 2 次重複僅屬探索性、不宣稱顯著 — [gimbal-sine-sweep-protocol.md](/Users/chenliangyu/project/pan-tilt-gimbal/docs/gimbal-sine-sweep-protocol.md) **[V-repo]**
-- Phase-1 流程：每組移動結束後 settle、釋放並讀回 `enabled=false`，下一組重新 enable 並擷取新 reference — [gimbal-motion-phase1-study.md](/Users/chenliangyu/project/pan-tilt-gimbal/docs/gimbal-motion-phase1-study.md) **[V-repo]**
+- Sine-sweep 規格已採用「固定種子隨機排列」以降低溫度／負載／時序偏誤，且 2 次重複僅屬探索性、不宣稱顯著 — [gimbal-sine-sweep-protocol.md](/Users/chenliangyu/project/max-physical-lab/pan-tilt-gimbal/docs/gimbal-sine-sweep-protocol.md) **[V-repo]**
+- Phase-1 流程：每組移動結束後 settle、釋放並讀回 `enabled=false`，下一組重新 enable 並擷取新 reference — [gimbal-motion-phase1-study.md](/Users/chenliangyu/project/max-physical-lab/pan-tilt-gimbal/docs/gimbal-motion-phase1-study.md) **[V-repo]**
 - **[V-meas]** 母體（Pan，10-08/10-09 的 NOPOLL2/POLL2/diag/paced20 之 `ripple_10_40_pct`，n=46）：median 2.20、p75 2.66、p90 4.30、max 8.17、>4% 占 13%；Tilt n=46：median 2.25、p75 4.25、p90 4.88、>4% 占 28%；偶／奇路徑（往／返；另含 POLL/NOPOLL 共 5 個 run，n=30/30）中位數差不顯著（Pan 2.49 vs 2.54，p=0.80；Tilt 2.21 vs 3.38，p=0.58）
 - **[V-meas]** `ab_stats.py power`（以該經驗分布重抽樣，α=0.05 雙尾，各 1500 次）功效（Mann–Whitney；Fisher 為離群率檢定）：
 
@@ -193,12 +193,12 @@
 repo 已有嚴謹的歸檔、完整性（SHA-256）、Phase-1 時序／回讀驗收與 sine 矩陣規格，但**完全沒有麥克風量測、高頻振動量測、位置域殘差與 A/B 統計**；L1/L2 的原始資料與雜湊歸檔可直接重用，音訊與 L3 需新增並以 session ID 對齊。
 
 ### Cited Findings
-- `gimbal-sine-sweep-protocol.md`：Pan 固定頻率正弦矩陣（A∈{5,15,30}°、ω∈{0.5,1,2,4} rad/s、更新率 50/100/200/500 Hz，96 run 隨機排列）；軟體限位、停止門檻、`commands.jsonl`／`imu.jsonl`／`encoder.jsonl`／`summary.json`／`SHA256SUMS` 證據包；結果語意：「要求 500 Hz≠實際 500 Hz」、「IMU 訊號變小不單獨證明更順」；IMU 約 52 Hz 對 0.5–4 rad/s 基波足夠但看不到 Nyquist 以上機構振動 — [gimbal-sine-sweep-protocol.md](/Users/chenliangyu/project/pan-tilt-gimbal/docs/gimbal-sine-sweep-protocol.md) **[V-repo]**
-- `gimbal-low-speed-jitter-investigation.md`：`SR_vFOC`→`SR_CLOSE` 在 5 RPM 固定速度下 Encoder 速度波動由 22.8% 降至 5.4%／2.6%，IMU RMS 5.3→1.9/1.7°/s；同時指出獨立馬達軸量測尚缺 — [gimbal-low-speed-jitter-investigation.md](/Users/chenliangyu/project/pan-tilt-gimbal/docs/gimbal-low-speed-jitter-investigation.md) **[V-repo]**
-- `gimbal-motion-phase1-study.md`＋`src/gimbalctl/phase1_study_*`（encoder_metrics／rate_qualification／archive／sealing 等 28 個模組，另有 2 個 phase1_candidate_*）：rate 資格（100/200/500 Hz）與 `T_ref` 搜尋、append-only 歸檔、SHA256 封存、輸出純函式的間隔／序號缺口／計數斜率／poll 往返延遲 — [phase1_study_encoder_metrics.py](/Users/chenliangyu/project/pan-tilt-gimbal/src/gimbalctl/phase1_study_encoder_metrics.py)；[phase1 研究規程](/Users/chenliangyu/project/pan-tilt-gimbal/docs/gimbal-motion-phase1-study.md) **[V-repo]**
-- `tools/gimbal_position_experiment_report.py`：驗證 manifest 後輸出報告，其 `evidence_limits` 明文「此來源不含麥克風或高頻振動量測」，且「position trace 為 Pi 規劃的 F5 setpoint，非編碼器運動樣本」 — [gimbal_position_experiment_report.py](/Users/chenliangyu/project/pan-tilt-gimbal/tools/gimbal_position_experiment_report.py) **[V-repo]**
+- `gimbal-sine-sweep-protocol.md`：Pan 固定頻率正弦矩陣（A∈{5,15,30}°、ω∈{0.5,1,2,4} rad/s、更新率 50/100/200/500 Hz，96 run 隨機排列）；軟體限位、停止門檻、`commands.jsonl`／`imu.jsonl`／`encoder.jsonl`／`summary.json`／`SHA256SUMS` 證據包；結果語意：「要求 500 Hz≠實際 500 Hz」、「IMU 訊號變小不單獨證明更順」；IMU 約 52 Hz 對 0.5–4 rad/s 基波足夠但看不到 Nyquist 以上機構振動 — [gimbal-sine-sweep-protocol.md](/Users/chenliangyu/project/max-physical-lab/pan-tilt-gimbal/docs/gimbal-sine-sweep-protocol.md) **[V-repo]**
+- `gimbal-low-speed-jitter-investigation.md`：`SR_vFOC`→`SR_CLOSE` 在 5 RPM 固定速度下 Encoder 速度波動由 22.8% 降至 5.4%／2.6%，IMU RMS 5.3→1.9/1.7°/s；同時指出獨立馬達軸量測尚缺 — [gimbal-low-speed-jitter-investigation.md](/Users/chenliangyu/project/max-physical-lab/pan-tilt-gimbal/docs/gimbal-low-speed-jitter-investigation.md) **[V-repo]**
+- `gimbal-motion-phase1-study.md`＋`src/gimbalctl/phase1_study_*`（encoder_metrics／rate_qualification／archive／sealing 等 28 個模組，另有 2 個 phase1_candidate_*）：rate 資格（100/200/500 Hz）與 `T_ref` 搜尋、append-only 歸檔、SHA256 封存、輸出純函式的間隔／序號缺口／計數斜率／poll 往返延遲 — [phase1_study_encoder_metrics.py](/Users/chenliangyu/project/max-physical-lab/pan-tilt-gimbal/src/gimbalctl/phase1_study_encoder_metrics.py)；[phase1 研究規程](/Users/chenliangyu/project/max-physical-lab/pan-tilt-gimbal/docs/gimbal-motion-phase1-study.md) **[V-repo]**
+- `tools/gimbal_position_experiment_report.py`：驗證 manifest 後輸出報告，其 `evidence_limits` 明文「此來源不含麥克風或高頻振動量測」，且「position trace 為 Pi 規劃的 F5 setpoint，非編碼器運動樣本」 — [gimbal_position_experiment_report.py](/Users/chenliangyu/project/max-physical-lab/pan-tilt-gimbal/tools/gimbal_position_experiment_report.py) **[V-repo]**
 - 既有 ad-hoc 量測 `prodcheck.py`：走 operator path API（`POST /api/motion/position/path`，`t_ref_seconds`、`update_rate_hz`），抓 F5 trace 與 `encoder-trace`（`raw_encoder_0x35_telemetry`）並寫出 `raw_*.json` — [prodcheck.py](/private/tmp/claude-501/-Users-chenliangyu-project-pan-tilt-gimbal/4bf60e14-be66-4aa3-8f5e-e11340499e09/scratchpad/prodcheck.py) **[V-repo/scratch]**
-- 0x35 輪詢預算：輪詢寫入最多占 tick 週期 10%、auto-return 與輪詢互斥（ACK 啟用後才計 auto_return）— [gimbal-can.md](/Users/chenliangyu/project/pan-tilt-gimbal/docs/gimbal-can.md) **[V-repo]**
+- 0x35 輪詢預算：輪詢寫入最多占 tick 週期 10%、auto-return 與輪詢互斥（ACK 啟用後才計 auto_return）— [gimbal-can.md](/Users/chenliangyu/project/max-physical-lab/pan-tilt-gimbal/docs/gimbal-can.md) **[V-repo]**
 
 ### Inferences
 **[REC] 重用／新增對照**
@@ -219,8 +219,8 @@ repo 已有嚴謹的歸檔、完整性（SHA-256）、Phase-1 時序／回讀驗
 一次 session ＝ 同步錄 L4 音訊＋L3 IMU＋L2 0x35＋L1 F5 trace，以隨機 AB/BA 區塊交錯 30 條路徑／條件，路徑切成 accel／cruise／decel 三段；先過 L1 閘門再解讀 L2，再看 L4 與 L3；最終以「主指標 CI 不含 0 且改善 ≥ 門檻」宣告有效。以下門檻都是由本次實測基線導出的**建議值**，待首批 baseline session 後鎖定。
 
 ### Cited Findings
-- 現有 sine 規格已明定「不執行歸零、停止要以速度與穩定 Encoder 確認、GPIO17 供電不由實驗改變」等安全前提；任何新實驗沿用 — [gimbal-sine-sweep-protocol.md](/Users/chenliangyu/project/pan-tilt-gimbal/docs/gimbal-sine-sweep-protocol.md) **[V-repo]**
-- 自動研究前需操作者監督的 torque-release canary；機構／線材淨空需新檢查 — [gimbal-motion-phase1-study.md](/Users/chenliangyu/project/pan-tilt-gimbal/docs/gimbal-motion-phase1-study.md) **[V-repo]**
+- 現有 sine 規格已明定「不執行歸零、停止要以速度與穩定 Encoder 確認、GPIO17 供電不由實驗改變」等安全前提；任何新實驗沿用 — [gimbal-sine-sweep-protocol.md](/Users/chenliangyu/project/max-physical-lab/pan-tilt-gimbal/docs/gimbal-sine-sweep-protocol.md) **[V-repo]**
+- 自動研究前需操作者監督的 torque-release canary；機構／線材淨空需新檢查 — [gimbal-motion-phase1-study.md](/Users/chenliangyu/project/max-physical-lab/pan-tilt-gimbal/docs/gimbal-motion-phase1-study.md) **[V-repo]**
 - 其餘事實見 Q1–Q5。
 
 ### Inferences

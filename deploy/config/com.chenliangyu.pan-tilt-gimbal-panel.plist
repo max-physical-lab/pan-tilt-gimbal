@@ -12,7 +12,7 @@
     <string>--python</string>
     <string>3.13</string>
     <string>python</string>
-    <string>/Users/chenliangyu/project/pan-tilt-gimbal/tools/gimbal_panel.py</string>
+    <string>/Users/chenliangyu/project/max-physical-lab/pan-tilt-gimbal/tools/gimbal_panel.py</string>
     <string>--host</string>
     <string>127.0.0.1</string>
     <string>--port</string>
@@ -21,7 +21,7 @@
     <string>http://100.99.30.38:8765</string>
   </array>
   <key>WorkingDirectory</key>
-  <string>/Users/chenliangyu/project/pan-tilt-gimbal</string>
+  <string>/Users/chenliangyu/project/max-physical-lab/pan-tilt-gimbal</string>
   <key>RunAtLoad</key>
   <true/>
   <key>KeepAlive</key>

@@ -22,11 +22,11 @@
 - PMSM 電磁力以轉子轉頻的 6 的倍數出現（6、12、18…階）；對特定噪音階次做諧波電流注入，實驗上振動與聲級最多降 29 dB 與 27 dB（僅讀到搜尋摘錄，未能開啟全文）。 — [Polimi, Harmonic Current Injection](https://re.public.polimi.it/bitstream/11311/1289291/1/Numerical_Modeling_of_PMSM_Noise_Reduction_by_Harmonic_Current_Injection.pdf)
 - stealthChop（電壓模式）相對 spreadCycle（逐週期電流調節）：逐週期電流調節的微小抖動會造成嘶嘶/啾啾聲（磁致伸縮），電壓模式在低速可降約 10 dB；spreadCycle 在快速加速時的轉矩漣波控制較優（僅讀到搜尋摘錄，頁面抓取逾時）。 — [ADI/Trinamic AN-015](https://www.analog.com/en/resources/app-notes/an-015.html)
 - S 曲線（限制 jerk）相對梯形速度曲線可減少可聞噪音與振動（僅定性，無頻譜量化）。 — [Zaber](https://www.zaber.com/articles/jerk-control)
-- SERVO42D 三環結構：位置環（10 kHz，Kp/Ki/Kd → 目標速度）→ 速度環（10 kHz，Kv → 目標電流）→ 轉矩環（20 kHz → PWM）。 — [手冊 07-pid-tuning.md](/Users/chenliangyu/project/pan-tilt-gimbal/docs/servo42d/07-pid-tuning.md)、[02-specs-and-modes.md](/Users/chenliangyu/project/pan-tilt-gimbal/docs/servo42d/02-specs-and-modes.md)
-- SERVO42D 的 SR_CLOSE/CR_CLOSE 工作電流固定為 Ma；vFOC 為自適應（上限 Ma）；保持電流百分比（0x9B）僅 OPEN/CLOSE 有效，vFOC 無效。 — [手冊 02](/Users/chenliangyu/project/pan-tilt-gimbal/docs/servo42d/02-specs-and-modes.md)、[04](/Users/chenliangyu/project/pan-tilt-gimbal/docs/servo42d/04-config-commands.md)；[MKS RS485 V1.0.4 §Part3](https://cdck-file-uploads-europe1.s3.dualstack.eu-west-1.amazonaws.com/arduino/original/4X/7/c/a/7caec4ccbb32958a71405265190a30e0b9c3e590.pdf)
-- 本專案 2026-09-27 實測：Pan 5 rpm 定速，SR_vFOC 速度標準差 1.145 RPM（22.8%）、SR_CLOSE 0.275/0.132 RPM（5.4%/2.6%）；社群 issue 也有人回報 SR_vFOC/CR_vFOC 在 ~0.5 RPM cogging、改 Closed 模式可緩解（無原廠回覆）。 — [專案實測 gimbal-low-speed-jitter-investigation.md](/Users/chenliangyu/project/pan-tilt-gimbal/docs/gimbal-low-speed-jitter-investigation.md)、[Makerbase issue #16](https://github.com/makerbase-motor/MKS-SERVO42D-57D/issues/16)
+- SERVO42D 三環結構：位置環（10 kHz，Kp/Ki/Kd → 目標速度）→ 速度環（10 kHz，Kv → 目標電流）→ 轉矩環（20 kHz → PWM）。 — [手冊 07-pid-tuning.md](/Users/chenliangyu/project/max-physical-lab/pan-tilt-gimbal/docs/servo42d/07-pid-tuning.md)、[02-specs-and-modes.md](/Users/chenliangyu/project/max-physical-lab/pan-tilt-gimbal/docs/servo42d/02-specs-and-modes.md)
+- SERVO42D 的 SR_CLOSE/CR_CLOSE 工作電流固定為 Ma；vFOC 為自適應（上限 Ma）；保持電流百分比（0x9B）僅 OPEN/CLOSE 有效，vFOC 無效。 — [手冊 02](/Users/chenliangyu/project/max-physical-lab/pan-tilt-gimbal/docs/servo42d/02-specs-and-modes.md)、[04](/Users/chenliangyu/project/max-physical-lab/pan-tilt-gimbal/docs/servo42d/04-config-commands.md)；[MKS RS485 V1.0.4 §Part3](https://cdck-file-uploads-europe1.s3.dualstack.eu-west-1.amazonaws.com/arduino/original/4X/7/c/a/7caec4ccbb32958a71405265190a30e0b9c3e590.pdf)
+- 本專案 2026-09-27 實測：Pan 5 rpm 定速，SR_vFOC 速度標準差 1.145 RPM（22.8%）、SR_CLOSE 0.275/0.132 RPM（5.4%/2.6%）；社群 issue 也有人回報 SR_vFOC/CR_vFOC 在 ~0.5 RPM cogging、改 Closed 模式可緩解（無原廠回覆）。 — [專案實測 gimbal-low-speed-jitter-investigation.md](/Users/chenliangyu/project/max-physical-lab/pan-tilt-gimbal/docs/gimbal-low-speed-jitter-investigation.md)、[Makerbase issue #16](https://github.com/makerbase-motor/MKS-SERVO42D-57D/issues/16)
 - 小型步進馬達參考值（17HS4401）：轉子慣量 54 g·cm²、定位（detent）轉矩 2.2 N·cm、保持轉矩 40 N·cm；不同賣家對慣量有 45/47/54 g·cm² 差異。 — [samm 17HS4401 規格](https://market.samm.com/17hs4401-nema17-step-motor-en)
-- 手冊：MPlyer（0x89）預設開啟，啟用內部 256 細分，可降低低速的振動與噪音；RS485 手冊也註明「CR_CLOSE 比 CR_vFOC 更適合 3D 列印」。 — [手冊 04](/Users/chenliangyu/project/pan-tilt-gimbal/docs/servo42d/04-config-commands.md)、[MKS RS485 V1.0.4](https://cdck-file-uploads-europe1.s3.dualstack.eu-west-1.amazonaws.com/arduino/original/4X/7/c/a/7caec4ccbb32958a71405265190a30e0b9c3e590.pdf)
+- 手冊：MPlyer（0x89）預設開啟，啟用內部 256 細分，可降低低速的振動與噪音；RS485 手冊也註明「CR_CLOSE 比 CR_vFOC 更適合 3D 列印」。 — [手冊 04](/Users/chenliangyu/project/max-physical-lab/pan-tilt-gimbal/docs/servo42d/04-config-commands.md)、[MKS RS485 V1.0.4](https://cdck-file-uploads-europe1.s3.dualstack.eu-west-1.amazonaws.com/arduino/original/4X/7/c/a/7caec4ccbb32958a71405265190a30e0b9c3e590.pdf)
 
 ### Inferences
 - **「加速響、定速靜」的三個候選，可獨立成立也可疊加**：
@@ -53,9 +53,9 @@
 - 命令更新以離散間隔進行時，位置命令是階梯，與理想直線的差是鋸齒波（1 ms 更新、600 in/min 時階高 0.01 in、頻率 1000 Hz）。 — [control.com「Update Times」](https://control.com/forums/threads/update-times.129/)（僅讀到搜尋摘錄，頁面 403）
 - 循環同步位置模式中，當伺服環更新快於匯流排週期，驅動器需要定義插補時間，對主站目標值做線性插補。 — [Motion Control Tips, CSP](https://www.motioncontroltips.com/what-is-cyclic-synchronous-control-position-velocity-torque)
 - 檢索摘錄聲稱「2 ms 更新、10 m/s² 加速度時速度命令的階梯造成在 segment 重複率（2 ms 週期為 500 Hz）激發的振動」；來源頁面（industrialmonitordirect 的 Sercos 插補文章）403，**未能親自驗證**，僅作旁證。
-- 專案實測：F5 速度欄位 = |目標 − 驅動器內部參考|/前置時間（整數量化，acc=0），500 Hz 時 10–40 Hz 速度頓挫約 2%（Pan）/3–5%（Tilt），原始漣波 12–16%；前置 <10 ms 時幀稍晚到就會掉速（10 ms 前置 2.9%，20 ms 0.27%）。 — [專案實測 gimbal-motion-control-design.md §F5 串流](/Users/chenliangyu/project/pan-tilt-gimbal/docs/gimbal-motion-control-design.md)、[f5_feedforward.py docstring](/Users/chenliangyu/project/pan-tilt-gimbal/src/gimbalctl/f5_feedforward.py)
-- 專案觀測能力：IMU 為 52 Hz 取樣（Nyquist 26 Hz），無法觀察 >26 Hz 的訊號；現有量測不含聲學或高頻振動頻譜。 — [專案實測 gimbal-motion-control-design.md](/Users/chenliangyu/project/pan-tilt-gimbal/docs/gimbal-motion-control-design.md)
-- 速度欄位語意：整數；實際 RPM = field × 16 / subdivision（16/32/64 細分時 field = RPM）。 — [手冊 02](/Users/chenliangyu/project/pan-tilt-gimbal/docs/servo42d/02-specs-and-modes.md)
+- 專案實測：F5 速度欄位 = |目標 − 驅動器內部參考|/前置時間（整數量化，acc=0），500 Hz 時 10–40 Hz 速度頓挫約 2%（Pan）/3–5%（Tilt），原始漣波 12–16%；前置 <10 ms 時幀稍晚到就會掉速（10 ms 前置 2.9%，20 ms 0.27%）。 — [專案實測 gimbal-motion-control-design.md §F5 串流](/Users/chenliangyu/project/max-physical-lab/pan-tilt-gimbal/docs/gimbal-motion-control-design.md)、[f5_feedforward.py docstring](/Users/chenliangyu/project/max-physical-lab/pan-tilt-gimbal/src/gimbalctl/f5_feedforward.py)
+- 專案觀測能力：IMU 為 52 Hz 取樣（Nyquist 26 Hz），無法觀察 >26 Hz 的訊號；現有量測不含聲學或高頻振動頻譜。 — [專案實測 gimbal-motion-control-design.md](/Users/chenliangyu/project/max-physical-lab/pan-tilt-gimbal/docs/gimbal-motion-control-design.md)
+- 速度欄位語意：整數；實際 RPM = field × 16 / subdivision（16/32/64 細分時 field = RPM）。 — [手冊 02](/Users/chenliangyu/project/max-physical-lab/pan-tilt-gimbal/docs/servo42d/02-specs-and-modes.md)
 
 ### Inferences
 - **頻譜推導**：階梯速度 v(t) 的加速度 a(t) = ΔV·Σδ(t−nT)；傅立葉：ΔV/T·[1 + 2Σcos(2πk·fs·t)]。令 ā = ΔV/T（平均加速度），第 k 條譜線加速度振幅 = 2ā，**對所有 k 相同**（至驅動器/轉子的低通為止）。速度鋸齒第 k 次諧波振幅 = ΔV/(πk)（7 rpm 階高 → 基頻 2.23 rpm 峰值）。
@@ -79,13 +79,13 @@
 手冊明載：acc=0 無斜坡、直接以設定速度運行；acc≠0 時每 (256−acc)×50 µs 速度 ±1 RPM。對你的階梯（每幀 ±7 rpm），acc≥251 才能追上峰值加速度 3500 rpm/s，acc=251 的斜坡寬度約 1.75 ms，≈ 幀週期，理論上把譜線抑制 ~17 dB；但專案實測 acc=255 + 前饋仍會卡，表示 F5 的 acc 邏輯與串流有未知交互，不能直接採用。
 
 ### Cited Findings
-- F5（0xF5）絕對座標運動：`[F5, speed_hi, speed_lo, acc, absAxis(int24), CRC]`，speed 0–3000 RPM，acc 0–255，須先設零點，**支援即時更新：運動中可再送 F5 立即改變速度與目標**。 — [手冊 05-motion-commands.md](/Users/chenliangyu/project/pan-tilt-gimbal/docs/servo42d/05-motion-commands.md)
-- F4 為相對座標、F6 為連續速度（`[F6, dir|speed_hi, speed_lo, acc, CRC]`，bit7 方向）；FD/FE 為脈衝相對/絕對。 — [手冊 05](/Users/chenliangyu/project/pan-tilt-gimbal/docs/servo42d/05-motion-commands.md)
-- 加速度：範圍 0–255；acc=0 = 無斜坡、立即變速；斜坡 `t2−t1 = (256−acc)×50 µs`，每步速度 ±1 RPM（`Vt2 = Vt1 ± 1`）；acc 越大加減速越快。 — [手冊 02](/Users/chenliangyu/project/pan-tilt-gimbal/docs/servo42d/02-specs-and-modes.md)；[MKS RS485 V1.0.4 §6.1](https://cdck-file-uploads-europe1.s3.dualstack.eu-west-1.amazonaws.com/arduino/original/4X/7/c/a/7caec4ccbb32958a71405265190a30e0b9c3e590.pdf)（範例 acc=236, speed=3000，約 1 RPM/ms）
-- 停止：acc≠0 減速停止，acc=0 立即停止（>1000 RPM 不建議）。 — [手冊 05](/Users/chenliangyu/project/pan-tilt-gimbal/docs/servo42d/05-motion-commands.md)
+- F5（0xF5）絕對座標運動：`[F5, speed_hi, speed_lo, acc, absAxis(int24), CRC]`，speed 0–3000 RPM，acc 0–255，須先設零點，**支援即時更新：運動中可再送 F5 立即改變速度與目標**。 — [手冊 05-motion-commands.md](/Users/chenliangyu/project/max-physical-lab/pan-tilt-gimbal/docs/servo42d/05-motion-commands.md)
+- F4 為相對座標、F6 為連續速度（`[F6, dir|speed_hi, speed_lo, acc, CRC]`，bit7 方向）；FD/FE 為脈衝相對/絕對。 — [手冊 05](/Users/chenliangyu/project/max-physical-lab/pan-tilt-gimbal/docs/servo42d/05-motion-commands.md)
+- 加速度：範圍 0–255；acc=0 = 無斜坡、立即變速；斜坡 `t2−t1 = (256−acc)×50 µs`，每步速度 ±1 RPM（`Vt2 = Vt1 ± 1`）；acc 越大加減速越快。 — [手冊 02](/Users/chenliangyu/project/max-physical-lab/pan-tilt-gimbal/docs/servo42d/02-specs-and-modes.md)；[MKS RS485 V1.0.4 §6.1](https://cdck-file-uploads-europe1.s3.dualstack.eu-west-1.amazonaws.com/arduino/original/4X/7/c/a/7caec4ccbb32958a71405265190a30e0b9c3e590.pdf)（範例 acc=236, speed=3000，約 1 RPM/ms）
+- 停止：acc≠0 減速停止，acc=0 立即停止（>1000 RPM 不建議）。 — [手冊 05](/Users/chenliangyu/project/max-physical-lab/pan-tilt-gimbal/docs/servo42d/05-motion-commands.md)
 - RS485 手冊 F5 條目（position mode 4）：「此模式 axis 誤差約 +15，建議以 64 細分執行」；F5 運動時依「設定的加速度與速度」到達座標。 — [MKS RS485 V1.0.4 §6.9](https://cdck-file-uploads-europe1.s3.dualstack.eu-west-1.amazonaws.com/arduino/original/4X/7/c/a/7caec4ccbb32958a71405265190a30e0b9c3e590.pdf)（CAN V1.0.9 轉錄無此註記，未驗證是否適用 CAN 版）
 - 社群 issue #23：方向反轉時 F6 的 acc 被忽略，以最大加速度反向（RS485 範例，未回覆）；issue #33：F6 在 SR_vFOC/Close 累積「位置債」，負載消失後會衝刺補回（V1.0.9，未回覆）。 — [issue #23](https://github.com/makerbase-motor/MKS-SERVO42D-57D/issues/23)、[issue #33](https://github.com/makerbase-motor/MKS-SERVO42D-57D/issues/33)
-- 專案實測：acc=255 搭配前饋仍會卡（驅動器斜坡邏輯與串流衝突），acc=0 為必要條件；舊做法 acc≠0 時，只要煞車距離超過一 tick 的前置量就提早減速。 — [專案實測 gimbal-motion-control-design.md、f5_feedforward.py](/Users/chenliangyu/project/pan-tilt-gimbal/docs/gimbal-motion-control-design.md)
+- 專案實測：acc=255 搭配前饋仍會卡（驅動器斜坡邏輯與串流衝突），acc=0 為必要條件；舊做法 acc≠0 時，只要煞車距離超過一 tick 的前置量就提早減速。 — [專案實測 gimbal-motion-control-design.md、f5_feedforward.py](/Users/chenliangyu/project/max-physical-lab/pan-tilt-gimbal/docs/gimbal-motion-control-design.md)
 
 ### Inferences
 - **acc 對斜率對照（由手冊公式算）**：1 RPM / [(256−acc)·50 µs] → acc=255: 20000 rpm/s（7 rpm 階爬升 0.35 ms）；254: 10000（0.7 ms）；253: 6667（1.05 ms）；252: 5000（1.4 ms）；251: 4000（1.75 ms）；250: 3333（2.1 ms，追不上 3500 rpm/s 峰值，會落後）；240: 1250；200: 357；1: 78 rpm/s。
@@ -105,17 +105,17 @@
 最直接的靜音旋鈕：`0x83` 工作電流（SR_CLOSE 下固定輸出 Ma，負載輕時調低最有效）、`0x9B` 保持電流百分比、`0x82` 模式（SR_CLOSE vs SR_vFOC）、`0x89` 插補（預設開，保持開）、`0x84` 細分。PID（`0x96/0x97`）可降噪但官方警告危險，且 V1.0.9 有「寫入回報成功但讀回未變」的 issue，必須讀回驗證。官方沒有給任何「靜音建議值」。
 
 ### Cited Findings
-- `0x82` 工作模式：0x00 CR_OPEN, 0x01 CR_CLOSE, 0x02 CR_vFOC（預設）, 0x03 SR_OPEN, 0x04 SR_CLOSE, 0x05 SR_vFOC；匯流排命令僅 SR_* 有效；最大轉速 OPEN 400 / CLOSE 1500 / vFOC 3000 RPM。 — [手冊 04](/Users/chenliangyu/project/pan-tilt-gimbal/docs/servo42d/04-config-commands.md)、[02](/Users/chenliangyu/project/pan-tilt-gimbal/docs/servo42d/02-specs-and-modes.md)
-- `0x83` 工作電流：DLC=4 `[83, hi, lo, CRC]` 存入 flash；DLC=5 `[83, hi, lo, 00, CRC]` 不存（回應 status=2）；範圍 42D 0–3000 mA；不要直接設最大電流。選單檔位 200 mA 為階，預設 1600 mA（42D）。 — [手冊 04](/Users/chenliangyu/project/pan-tilt-gimbal/docs/servo42d/04-config-commands.md)、[MKS RS485 V1.0.4 §Part3](https://cdck-file-uploads-europe1.s3.dualstack.eu-west-1.amazonaws.com/arduino/original/4X/7/c/a/7caec4ccbb32958a71405265190a30e0b9c3e590.pdf)
-- `0x9B` 保持電流：`[9B, ratio, CRC]`，0x00=10% … 0x08=90%，預設 50%；僅 OPEN/CLOSE 有效、vFOC 無效。 — [手冊 04](/Users/chenliangyu/project/pan-tilt-gimbal/docs/servo42d/04-config-commands.md)
-- `0x84` 細分：`[84, micstep, CRC]`，1–256，建議 2 的冪（2/4/16/32/64）；選單預設 16；speed 欄位以 16/32/64 細分校正。 — [手冊 04](/Users/chenliangyu/project/pan-tilt-gimbal/docs/servo42d/04-config-commands.md)、[05](/Users/chenliangyu/project/pan-tilt-gimbal/docs/servo42d/05-motion-commands.md)
-- `0x89` 細分插補（MPlyer）：`[89, enable, CRC]`，預設啟用；內部 256 細分插補，降低低速振動與噪音。 — [手冊 04](/Users/chenliangyu/project/pan-tilt-gimbal/docs/servo42d/04-config-commands.md)
-- `0x85` EN 腳位：0=低有效（預設）、1=高有效、2=Hold（永遠使能）；僅脈衝介面的硬體腳位；匯流排模式用 `0xF3` 使能。 — [手冊 04](/Users/chenliangyu/project/pan-tilt-gimbal/docs/servo42d/04-config-commands.md)、[00-index](/Users/chenliangyu/project/pan-tilt-gimbal/docs/servo42d/00-index.md)
-- `0x96` vFOC PID：`[96,00,Kp,Ki]`、`[96,01,Kd,Kv]`，預設 Kp 220/Ki 100/Kd 270/Kv 320，範圍 0–1024；`0x97` CLOSE PID：Kp 200/Ki 80/Kd 250/Kv 300；讀回為 `[00,96,00]` `[00,96,01]`（CLOSE 用 97）。手冊警告「出廠已調校，調整須極度小心，以免損壞馬達」。 — [手冊 07](/Users/chenliangyu/project/pan-tilt-gimbal/docs/servo42d/07-pid-tuning.md)
+- `0x82` 工作模式：0x00 CR_OPEN, 0x01 CR_CLOSE, 0x02 CR_vFOC（預設）, 0x03 SR_OPEN, 0x04 SR_CLOSE, 0x05 SR_vFOC；匯流排命令僅 SR_* 有效；最大轉速 OPEN 400 / CLOSE 1500 / vFOC 3000 RPM。 — [手冊 04](/Users/chenliangyu/project/max-physical-lab/pan-tilt-gimbal/docs/servo42d/04-config-commands.md)、[02](/Users/chenliangyu/project/max-physical-lab/pan-tilt-gimbal/docs/servo42d/02-specs-and-modes.md)
+- `0x83` 工作電流：DLC=4 `[83, hi, lo, CRC]` 存入 flash；DLC=5 `[83, hi, lo, 00, CRC]` 不存（回應 status=2）；範圍 42D 0–3000 mA；不要直接設最大電流。選單檔位 200 mA 為階，預設 1600 mA（42D）。 — [手冊 04](/Users/chenliangyu/project/max-physical-lab/pan-tilt-gimbal/docs/servo42d/04-config-commands.md)、[MKS RS485 V1.0.4 §Part3](https://cdck-file-uploads-europe1.s3.dualstack.eu-west-1.amazonaws.com/arduino/original/4X/7/c/a/7caec4ccbb32958a71405265190a30e0b9c3e590.pdf)
+- `0x9B` 保持電流：`[9B, ratio, CRC]`，0x00=10% … 0x08=90%，預設 50%；僅 OPEN/CLOSE 有效、vFOC 無效。 — [手冊 04](/Users/chenliangyu/project/max-physical-lab/pan-tilt-gimbal/docs/servo42d/04-config-commands.md)
+- `0x84` 細分：`[84, micstep, CRC]`，1–256，建議 2 的冪（2/4/16/32/64）；選單預設 16；speed 欄位以 16/32/64 細分校正。 — [手冊 04](/Users/chenliangyu/project/max-physical-lab/pan-tilt-gimbal/docs/servo42d/04-config-commands.md)、[05](/Users/chenliangyu/project/max-physical-lab/pan-tilt-gimbal/docs/servo42d/05-motion-commands.md)
+- `0x89` 細分插補（MPlyer）：`[89, enable, CRC]`，預設啟用；內部 256 細分插補，降低低速振動與噪音。 — [手冊 04](/Users/chenliangyu/project/max-physical-lab/pan-tilt-gimbal/docs/servo42d/04-config-commands.md)
+- `0x85` EN 腳位：0=低有效（預設）、1=高有效、2=Hold（永遠使能）；僅脈衝介面的硬體腳位；匯流排模式用 `0xF3` 使能。 — [手冊 04](/Users/chenliangyu/project/max-physical-lab/pan-tilt-gimbal/docs/servo42d/04-config-commands.md)、[00-index](/Users/chenliangyu/project/max-physical-lab/pan-tilt-gimbal/docs/servo42d/00-index.md)
+- `0x96` vFOC PID：`[96,00,Kp,Ki]`、`[96,01,Kd,Kv]`，預設 Kp 220/Ki 100/Kd 270/Kv 320，範圍 0–1024；`0x97` CLOSE PID：Kp 200/Ki 80/Kd 250/Kv 300；讀回為 `[00,96,00]` `[00,96,01]`（CLOSE 用 97）。手冊警告「出廠已調校，調整須極度小心，以免損壞馬達」。 — [手冊 07](/Users/chenliangyu/project/max-physical-lab/pan-tilt-gimbal/docs/servo42d/07-pid-tuning.md)
 - Issue #41（2026-09-27）：V1.0.9、SR_vFOC 下寫 `96 00 00 6E 00 64`（Kp=110）回報成功，讀回仍為 220，重啟後也一樣；無回覆。Issue #26：使用者想為不同負載質量調 PID 與韌體升級，無回覆。 — [issue #41](https://github.com/makerbase-motor/MKS-SERVO42D-57D/issues/41)、[issue #26](https://github.com/makerbase-motor/MKS-SERVO42D-57D/issues/26)
-- `0x8C` 從機回應：XX=0 完全不回；XX=1,YY=0 只回起始/失敗；XX=1,YY=1（預設）加完成回應。`0x8A` CAN 位元率：0=125K, 1=250K, 2=500K（預設）, 3=1M。 — [手冊 04](/Users/chenliangyu/project/pan-tilt-gimbal/docs/servo42d/04-config-commands.md)
+- `0x8C` 從機回應：XX=0 完全不回；XX=1,YY=0 只回起始/失敗；XX=1,YY=1（預設）加完成回應。`0x8A` CAN 位元率：0=125K, 1=250K, 2=500K（預設）, 3=1M。 — [手冊 04](/Users/chenliangyu/project/max-physical-lab/pan-tilt-gimbal/docs/servo42d/04-config-commands.md)
 - 韌體版本記錄 V1.0.0–V1.0.9（2025-11），含 PID 設定功能；無任何版本說明提到降噪（僅讀到 README 摘要）。 — [MKS-SERVO42D-57D repo](https://github.com/makerbase-motor/MKS-SERVO42D-57D)
-- 0x82 設定與 0x83（存檔形式）寫入即持久化（42D 文檔組無獨立 SAVE）；專案 2026-09-27 未做斷電驗證。 — [手冊 04](/Users/chenliangyu/project/pan-tilt-gimbal/docs/servo42d/04-config-commands.md)、[專案 jitter 調查](/Users/chenliangyu/project/pan-tilt-gimbal/docs/gimbal-low-speed-jitter-investigation.md)
+- 0x82 設定與 0x83（存檔形式）寫入即持久化（42D 文檔組無獨立 SAVE）；專案 2026-09-27 未做斷電驗證。 — [手冊 04](/Users/chenliangyu/project/max-physical-lab/pan-tilt-gimbal/docs/servo42d/04-config-commands.md)、[專案 jitter 調查](/Users/chenliangyu/project/max-physical-lab/pan-tilt-gimbal/docs/gimbal-low-speed-jitter-investigation.md)
 
 ### Inferences
 - **「Ke」「response」「Kp Ki Kd」在 SERVO42D 對應**：手冊沒有 Ke 或獨立「response」旋鈕；等價物為位置環 Kp/Ki/Kd 與速度環 Kv（`0x96/0x97`）。位置環輸出是目標速度、速度環輸出是目標電流，因此 Kv 越大 → 量化與命令階躍被放大成電流尖峰越大（Machine Design 的「速度環 P 增益放大解析度噪音」）；Kd 過大 → 抖動（PMD）。若要試，先用 `0x97` 小步降 Kd 與 Kv（例如各 −20%），**每次寫入後必須讀回比對**（issue #41）；`0x96` 在 vFOC 的寫入可能無效。
@@ -141,7 +141,7 @@
 - 降低 D 項與 P 增益、使用加速/保持兩組參數、調整取樣時間、biquad 陷波、死區濾波、降低電流環增益、提高 PWM 頻率、確認電流過零平滑、換成機械更硬的連結。 — [PMD](https://info.pmdcorp.com/hubfs/Resources/Articles%20and%20Papers/Servo-Motor-Noise-and-How-To-Solve-It-PMDCorp.pdf)
 - 提高細分可把步頻推到共振之上，阻尼器可吸收共振；低衰減漣波的電流調節與 30–50 kHz 斬波可降低電氣噪音，TI 稱最多約 10 dB。 — [TI SLVAES8A](https://www.ti.com/lit/pdf/slvaes8)
 - 提高回授解析度、濾波、降低增益是處理速度環量化噪音的三種方法。 — [Machine Design](https://www.machinedesign.com/automation-iiot/article/21834628/tuning-out-noise)
-- 專案已驗證：F5 前饋 + acc=0 + 前置 ≥30 ms + 獨立 SCHED_FIFO pacer，把 500 Hz 的 10–40 Hz 頓挫降到 2–5%；前置 20 ms 的重播測試與規律幀相同。 — [專案實測 gimbal-motion-control-design.md](/Users/chenliangyu/project/pan-tilt-gimbal/docs/gimbal-motion-control-design.md)
+- 專案已驗證：F5 前饋 + acc=0 + 前置 ≥30 ms + 獨立 SCHED_FIFO pacer，把 500 Hz 的 10–40 Hz 頓挫降到 2–5%；前置 20 ms 的重播測試與規律幀相同。 — [專案實測 gimbal-motion-control-design.md](/Users/chenliangyu/project/max-physical-lab/pan-tilt-gimbal/docs/gimbal-motion-control-design.md)
 
 ### Inferences
 依預期效益/成本排序（皆為推論）：
