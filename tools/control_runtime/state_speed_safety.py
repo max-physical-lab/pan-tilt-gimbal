@@ -271,6 +271,7 @@ class ApiStateSpeedSafetyMixin:
             else:
                 health.verification_failure_streak += 1
                 streak = health.verification_failure_streak
+            health.unverified_commands += 1
             health.verification_state = "unverified"
             health.last_error = error
             write_streak = health.write_failure_streak
@@ -307,8 +308,8 @@ class ApiStateSpeedSafetyMixin:
     ) -> None:
         with self._motion_health_lock:
             health = self._motion_health[node_id]
-            recovered = health.verification_state == "unverified"
-            previous_failure_streak = health.verification_failure_streak
+            previous_failures = health.unverified_commands
+            health.unverified_commands = 0
             health.last_verified_speed_rpm = readback_rpm
             health.last_verified_at = time.monotonic()
             health.verification_failure_streak = 0
@@ -318,7 +319,7 @@ class ApiStateSpeedSafetyMixin:
             health.last_command_latency_ms = round(
                 (health.last_verified_at - started_at) * 1000.0, 1
             )
-        if recovered:
+        if previous_failures:
             self._record_event(
                 "speed_command_recovered",
                 source="transport",
@@ -329,7 +330,7 @@ class ApiStateSpeedSafetyMixin:
                     "requested_speed_rpm": requested_speed_rpm,
                     "speed_readback_rpm": readback_rpm,
                     "verification_attempts": verification_attempts,
-                    "previous_failure_streak": previous_failure_streak,
+                    "previous_failure_streak": previous_failures,
                 },
             )
 
@@ -429,6 +430,7 @@ class ApiStateSpeedSafetyMixin:
                             health.last_verified_at = time.monotonic()
                             health.verification_failure_streak = 0
                             health.write_failure_streak = 0
+                            health.unverified_commands = 0
                             health.verification_state = "stopped_verified"
                             health.last_error = None
                     self._mark_can_success()

@@ -73,6 +73,8 @@ class MotionHealth:
     last_verified_at: float = 0.0
     verification_failure_streak: int = 0
     write_failure_streak: int = 0
+    # speed_command_unverified rows since the drive last answered; the state below is overwritten by each new command.
+    unverified_commands: int = 0
     verification_state: str = "idle"
     last_error: str | None = None
     last_command_latency_ms: float | None = None
