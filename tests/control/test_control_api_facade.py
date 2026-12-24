@@ -67,7 +67,8 @@ class FakeRpcClient:
         self.error = error
         self.calls = []
 
-    def call(self, operation, payload, *, request_id):
+    def call(self, operation, payload, *, request_id, timeout=None):
+        self.timeout = timeout
         self.calls.append((operation, payload, request_id))
         if self.error:
             raise self.error
@@ -146,7 +147,7 @@ def test_motor_speed_route_passes_exact_request_identity_once() -> None:
 
     reply = facade.post(
         "/api/motor/speed",
-        {"node_id": "1", "speed_rpm": "125"},
+        {"node_id": "1", "speed_rpm": "125", "wait_seconds": 2},
         "speed-req-abc",
         "100.64.0.8",
     )
@@ -159,6 +160,7 @@ def test_motor_speed_route_passes_exact_request_identity_once() -> None:
                 "node_id": 1,
                 "client": "100.64.0.8",
                 "angular_velocity_rad_s": pytest.approx(125 * 2 * 3.141592653589793 / 360),
+                "wait_seconds": 2.0,
             },
             "speed-req-abc",
         )
@@ -171,7 +173,7 @@ def test_motor_speed_route_passes_canonical_platform_rate_unchanged() -> None:
 
     reply = facade.post(
         "/api/motor/speed",
-        {"node_id": 2, "angular_velocity_rad_s": -0.25},
+        {"node_id": 2, "angular_velocity_rad_s": -0.25, "wait_seconds": 1.5},
         "speed-req-rads-01",
         None,
     )
@@ -182,6 +184,7 @@ def test_motor_speed_route_passes_canonical_platform_rate_unchanged() -> None:
     assert payload["angular_velocity_rad_s"] == -0.25
     assert payload["node_id"] == 2
     assert request_id == "speed-req-rads-01"
+    assert payload["wait_seconds"] == client.timeout == 1.5, "the facade must not give up before its sender does"
 
 
 @pytest.mark.parametrize(
@@ -195,9 +198,9 @@ def test_motor_speed_route_passes_canonical_platform_rate_unchanged() -> None:
         ),
         (
             "/api/motion/position/target",
-            {"node_id": 2, "target_degrees": 45.5},
+            {"node_id": 2, "target_degrees": 45.5, "wait_seconds": 2.0},
             "motion.target",
-            {"node_id": 2, "target_degrees": 45.5},
+            {"node_id": 2, "target_degrees": 45.5, "wait_seconds": 2.0},
         ),
         (
             "/api/motion/position/stop",
@@ -249,6 +252,7 @@ def test_pose_path_facade_uses_status_and_mutation_rpc_allowlist() -> None:
         "/api/motion/position/path",
         {
             "action": "start",
+            "wait_seconds": 2,
             "waypoints": [{"pan_degrees": 10, "tilt_degrees": -20}],
             "t_ref_seconds": 2.0,
             "update_rate_hz": 200,
@@ -260,6 +264,7 @@ def test_pose_path_facade_uses_status_and_mutation_rpc_allowlist() -> None:
         "/api/motion/position/path",
         {
             "action": "retarget_latest",
+            "wait_seconds": 2,
             "waypoints": [{"pan_degrees": -5, "tilt_degrees": 8}],
         },
         "path-retarget-01",
@@ -280,6 +285,7 @@ def test_pose_path_facade_uses_status_and_mutation_rpc_allowlist() -> None:
             "motion.path",
             {
                 "action": "start",
+                "wait_seconds": 2,
                 "waypoints": [{"pan_degrees": 10.0, "tilt_degrees": -20.0}],
                 "t_ref_seconds": 2.0,
                 "update_rate_hz": 200,
@@ -289,6 +295,7 @@ def test_pose_path_facade_uses_status_and_mutation_rpc_allowlist() -> None:
             "motion.path",
             {
                 "action": "retarget_latest",
+                "wait_seconds": 2,
                 "waypoints": [{"pan_degrees": -5.0, "tilt_degrees": 8.0}],
             },
         ),
@@ -302,7 +309,7 @@ def test_pose_path_facade_uses_status_and_mutation_rpc_allowlist() -> None:
 def test_path_start_facade_forwards_encoder_poll_hz_and_refuses_a_bad_one_before_the_rpc() -> None:
     client = FakeRpcClient({"http_status": 200, "body": {"status": "accepted"}, "runtime": {}})
     facade = facade_module.GimbalFacade(client, {})
-    path = {"action": "start", "waypoints": [{"pan_degrees": 10, "tilt_degrees": -20}], "t_ref_seconds": 2.0, "update_rate_hz": 200}
+    path = {"action": "start", "wait_seconds": 2, "waypoints": [{"pan_degrees": 10, "tilt_degrees": -20}], "t_ref_seconds": 2.0, "update_rate_hz": 200}
 
     assert facade.post("/api/motion/position/path", {**path, "encoder_poll_hz": 100}, "path-poll-00001", "100.64.0.8").status == HTTPStatus.OK
     assert client.calls[-1][1]["encoder_poll_hz"] == 100
@@ -401,6 +408,7 @@ def test_real_facade_rpc_core_path_supports_t_ref_conflict_and_latest_wins_runti
             idle_retarget_status, idle_retarget = post_path(
                 {
                     "action": "retarget_latest",
+                    "wait_seconds": 2,
                     "waypoints": [{"pan_degrees": -8, "tilt_degrees": 6}],
                 },
                 "tref-path-integration-idle-retarget",
@@ -413,6 +421,7 @@ def test_real_facade_rpc_core_path_supports_t_ref_conflict_and_latest_wins_runti
             start_status, started = post_path(
                 {
                     "action": "start",
+                    "wait_seconds": 2,
                     "waypoints": [{"pan_degrees": 12, "tilt_degrees": 18}],
                     "t_ref_seconds": 2.0,
                     "update_rate_hz": 200,
@@ -429,6 +438,7 @@ def test_real_facade_rpc_core_path_supports_t_ref_conflict_and_latest_wins_runti
             conflict_status, conflict = post_path(
                 {
                     "action": "start",
+                    "wait_seconds": 2,
                     "waypoints": [{"pan_degrees": -12, "tilt_degrees": 5}],
                     "t_ref_seconds": 1.0,
                     "update_rate_hz": 200,
@@ -444,6 +454,7 @@ def test_real_facade_rpc_core_path_supports_t_ref_conflict_and_latest_wins_runti
             retarget_status, retargeted = post_path(
                 {
                     "action": "retarget_latest",
+                    "wait_seconds": 2,
                     "waypoints": [{"pan_degrees": -8, "tilt_degrees": 6}],
                 },
                 "tref-path-integration-retarget",
@@ -751,7 +762,7 @@ def test_http_retry_returns_first_rpc_result_and_conflicting_payload_never_repla
         def post_speed(speed_rpm: int):
             request = Request(
                 url,
-                data=json.dumps({"node_id": 1, "speed_rpm": speed_rpm}).encode(),
+                data=json.dumps({"node_id": 1, "speed_rpm": speed_rpm, "wait_seconds": 2}).encode(),
                 headers={"Content-Type": "application/json", "Idempotency-Key": key},
                 method="POST",
             )

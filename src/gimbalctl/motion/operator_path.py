@@ -77,6 +77,7 @@ class CoordinatedMotionRuntimePort(Protocol):
         destinations: Sequence[Mapping[int, float]],
         *,
         requested_duration_seconds: float | None = None,
+        start_by: float | None = None,
     ) -> dict[str, Any]: ...
 
 
@@ -276,6 +277,7 @@ def start_operator_t_ref_path(
     *,
     t_ref_seconds: float,
     update_rate_hz: int,
+    start_by: float | None = None,
 ) -> dict[str, Any]:
     """Apply a T_ref scale through the narrow coordinated-motion runtime port."""
 
@@ -327,6 +329,7 @@ def start_operator_t_ref_path(
         result = runtime.set_waypoints(
             waypoints,
             requested_duration_seconds=requested_duration,
+            start_by=start_by,
         )
     except ValueError as exc:
         if (

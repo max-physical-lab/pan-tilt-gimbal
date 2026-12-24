@@ -21,6 +21,8 @@ sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT / "tools"))
 
 from gimbalctl.service.control_rpc import RpcReply, UnixJsonRpcServer  # noqa: E402
+from gimbalctl.motion.value_types import CommandRefused  # noqa: E402
+from gimbalctl.service.mutation_idempotency import request_deadline  # noqa: E402
 from gimbalctl.service.release_identity import runtime_release_identity  # noqa: E402
 import gimbal_control_api as api  # noqa: E402
 from control_runtime import state_constants  # noqa: E402
@@ -123,6 +125,8 @@ class ControlOperations:
         try:
             status, body = self._dispatch(operation, payload, request_id)
             return RpcReply(int(status), body)
+        except CommandRefused as error:
+            return RpcReply(int(HTTPStatus.CONFLICT), error.body())
         except (KeyError, TypeError, ValueError, api.GimbalCanError, api.GpioError, OSError, api.SweepRuntimeError) as error:
             return RpcReply(
                 int(HTTPStatus.BAD_REQUEST),
@@ -180,6 +184,7 @@ class ControlOperations:
                 waypoints = state_helpers._parse_motion_waypoints(payload.get("waypoints"))
                 t_ref_seconds = state_helpers._parse_t_ref_seconds(payload.get("t_ref_seconds"))
                 update_rate_hz, encoder_poll_hz = state_helpers._parse_path_rates(payload)
+                start_by = request_deadline(request_id, payload)
 
                 def action() -> dict[str, Any]:
                     return state.set_planned_t_ref_path(
@@ -187,6 +192,7 @@ class ControlOperations:
                         t_ref_seconds=t_ref_seconds,
                         update_rate_hz=update_rate_hz,
                         encoder_poll_hz=encoder_poll_hz,
+                        start_by=start_by,
                     )
 
             elif action_name == "retarget_latest":
@@ -208,9 +214,10 @@ class ControlOperations:
                     raise ValueError(
                         "retarget_latest requires exactly one coupled Pan/Tilt pose"
                     )
+                start_by = request_deadline(request_id, payload)
 
                 def action() -> dict[str, Any]:
-                    return state.set_latest_planned_pose(waypoints)
+                    return state.set_latest_planned_pose(waypoints, start_by=start_by)
 
             elif action_name == "cancel":
                 if set(payload) != {"action"}:
@@ -255,6 +262,7 @@ class ControlOperations:
                 requested_rate = _required_number(payload, "angular_velocity_rad_s")
                 command = api.platform_rad_s_to_f6(node_id, requested_rate)
                 speed_rpm = command.motor_rpm
+                start_by = request_deadline(request_id, payload) if speed_rpm != 0 else None
 
                 def command_speed() -> dict[str, Any]:
                     return state.set_platform_angular_velocity_rad_s(
@@ -263,13 +271,15 @@ class ControlOperations:
                         request_id=request_id,
                         client=client_name,
                         f6_command=command,
+                        start_by=start_by,
                     )
             else:
                 speed_rpm = _required_int(payload, "speed_rpm")
+                start_by = request_deadline(request_id, payload) if speed_rpm != 0 else None
 
                 def command_speed() -> dict[str, Any]:
                     return state.set_speed(
-                        node_id, speed_rpm, request_id=request_id, client=client_name
+                        node_id, speed_rpm, request_id=request_id, client=client_name, start_by=start_by
                     )
 
             status, result = state.dispatch_motor_command(
@@ -357,9 +367,10 @@ class ControlOperations:
             elif operation == "motion.target":
                 path = "/api/motion/position/target"
                 target = _required_number(payload, "target_degrees")
+                start_by = request_deadline(request_id, payload)
 
                 def action() -> dict[str, Any]:
-                    return state.set_planned_position_target(node_id, target)
+                    return state.set_planned_position_target(node_id, target, start_by=start_by)
 
             elif operation == "motion.stop":
                 path = "/api/motion/position/stop"

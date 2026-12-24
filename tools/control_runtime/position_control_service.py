@@ -18,7 +18,7 @@ from control_runtime.speed_lease_registry import SpeedLeaseRegistry
 
 
 class MotionRuntimePort(Protocol):
-    def set_target(self, node_id: int, target_degrees: float) -> dict[str, Any]: ...
+    def set_target(self, node_id: int, target_degrees: float, *, start_by: float | None = None) -> dict[str, Any]: ...
 
     def set_waypoints(
         self,
@@ -27,9 +27,12 @@ class MotionRuntimePort(Protocol):
         requested_duration_seconds: float | None = None,
         allow_retarget: bool = True,
         requested_by: str | None = None,
+        start_by: float | None = None,
     ) -> dict[str, Any]: ...
 
-    def retarget_latest_pose(self, pose: Mapping[int, float], *, requested_by: str | None = None) -> dict[str, Any]: ...
+    def retarget_latest_pose(
+        self, pose: Mapping[int, float], *, requested_by: str | None = None, start_by: float | None = None
+    ) -> dict[str, Any]: ...
 
     def snapshot(self) -> dict[str, Any]: ...
 
@@ -80,7 +83,9 @@ class PositionControlService:
     def __init__(self, ports: PositionControlServicePorts) -> None:
         self._ports = ports
 
-    def set_planned_position_target(self, node_id: int, target_degrees: float) -> dict[str, Any]:
+    def set_planned_position_target(
+        self, node_id: int, target_degrees: float, *, start_by: float | None = None
+    ) -> dict[str, Any]:
         ports = self._ports
         _validate_axis(node_id, ports.axes)
         with ports.motor_command_gate:
@@ -99,7 +104,7 @@ class PositionControlService:
                     "reason": "CAN enable is not confirmed",
                 }
             with ports.position_setpoint_gate:
-                result = ports.motion_runtime.set_target(node_id, target_degrees)
+                result = ports.motion_runtime.set_target(node_id, target_degrees, start_by=start_by)
             ports.record_event(
                 "planned_position_target_accepted",
                 source="operator_panel",
@@ -113,6 +118,7 @@ class PositionControlService:
         waypoints: list[dict[int, float]],
         *,
         require_active_retarget: bool = False,
+        start_by: float | None = None,
     ) -> dict[str, Any]:
         """Start a synchronized, endpoint-stopped path through Pan/Tilt targets."""
 
@@ -135,10 +141,12 @@ class PositionControlService:
                         raise ValueError(
                             "latest-wins requires one static Pan/Tilt target and no absolute duration"
                         )
-                    result = ports.motion_runtime.retarget_latest_pose(waypoints[0], requested_by="operator_panel")
+                    result = ports.motion_runtime.retarget_latest_pose(
+                        waypoints[0], requested_by="operator_panel", start_by=start_by
+                    )
                 else:
                     result = ports.motion_runtime.set_waypoints(
-                        waypoints, allow_retarget=True, requested_by="operator_panel"
+                        waypoints, allow_retarget=True, requested_by="operator_panel", start_by=start_by
                     )
                 if result.get("status") == "accepted":
                     ports.set_t_ref_diagnostics(None)
@@ -165,12 +173,14 @@ class PositionControlService:
             details=result.get("path", {}),
         )
 
-    def set_latest_planned_pose(self, waypoints: list[dict[int, float]]) -> dict[str, Any]:
+    def set_latest_planned_pose(
+        self, waypoints: list[dict[int, float]], *, start_by: float | None = None
+    ) -> dict[str, Any]:
         """Replace the active coupled pose target without applying a time scale."""
 
         if len(waypoints) != 1:
             raise ValueError("retarget_latest requires exactly one coupled Pan/Tilt pose")
-        result = self.set_planned_waypoints(waypoints, require_active_retarget=True)
+        result = self.set_planned_waypoints(waypoints, require_active_retarget=True, start_by=start_by)
         if result.get("status") == "accepted":
             result = {
                 **result,
@@ -211,6 +221,7 @@ class PositionControlService:
         update_rate_hz: int,
         experiment_session_id: str | None = None,
         encoder_poll_hz: int | None = None,
+        start_by: float | None = None,
     ) -> dict[str, Any]:
         ports = self._ports
         poll_every = None if encoder_poll_hz is None else poll_every_slots(encoder_poll_hz, update_rate_hz)
@@ -233,6 +244,7 @@ class PositionControlService:
                     waypoints,
                     t_ref_seconds=t_ref_seconds,
                     update_rate_hz=update_rate_hz,
+                    start_by=start_by,
                 )
                 if result.get("status") == "accepted":
                     # Also clears the previous path's polling when this one asks for none.

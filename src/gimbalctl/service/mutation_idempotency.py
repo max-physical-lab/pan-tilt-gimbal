@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
 import threading
 import time
@@ -26,6 +27,7 @@ IDEMPOTENCY_CACHE_TTL_SECONDS = 16 * 60.0
 IDEMPOTENCY_INFLIGHT_WAIT_SECONDS = 30.0
 IDEMPOTENCY_MAX_KEY_AGE_MS = 15 * 60 * 1000
 IDEMPOTENCY_MAX_FUTURE_SKEW_MS = 2 * 60 * 1000
+MAX_REQUEST_WAIT_SECONDS = 60.0  # refuses milliseconds sent as seconds, which would switch the deadline off
 IDEMPOTENCY_SEEN_BUCKET_MS = 5 * 60 * 1000
 IDEMPOTENCY_SEEN_BUCKETS = 5
 IDEMPOTENCY_SEEN_FILTER_BITS_PER_BUCKET = 2 * 1024 * 1024 * 8
@@ -130,6 +132,31 @@ def validate_idempotency_key(key: object) -> str:
     if not isinstance(key, str) or not REQUEST_ID_PATTERN.fullmatch(key):
         raise ValueError("Idempotency-Key must contain 8-128 safe characters")
     return key
+
+
+def request_wait_seconds(payload: dict[str, Any]) -> float:
+    """How long the sender of a command that can start motion waits for the answer."""
+
+    wait = payload.get("wait_seconds")
+    if isinstance(wait, bool) or not isinstance(wait, (int, float)) or not math.isfinite(wait) or not 0 < wait <= MAX_REQUEST_WAIT_SECONDS:
+        raise ValueError(
+            f"wait_seconds must say how long the sender waits for the answer: above 0, at most {MAX_REQUEST_WAIT_SECONDS:g}"
+        )
+    return float(wait)
+
+
+def request_deadline(request_id: str, payload: dict[str, Any]) -> float:
+    """The moment on this process's monotonic clock at which the sender gives the request up.
+
+    The time already spent on the way comes from the stamp in the mutation key, which senders take from this
+    process's own clock; a stamp from the future counts as sent just now.
+    """
+
+    wait = request_wait_seconds(payload)
+    parsed = _parse_mutation_request_id(request_id)
+    if parsed is None:
+        raise ValueError("a command that can start motion needs a mutation key with its timestamp")
+    return time.monotonic() + wait - max(0.0, time.time() - parsed[1] / 1000.0)
 
 
 def canonical_request_fingerprint(

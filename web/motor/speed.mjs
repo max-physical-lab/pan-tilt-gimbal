@@ -104,7 +104,7 @@ export function createSpeedController({model, isBlocked, onTarget, onReset}) {
     try {
       const request = model.call(heartbeat ? '/api/motor/speed/heartbeat' : '/api/motor/speed', {
         method: 'POST',
-        body: JSON.stringify({node_id: id, angular_velocity_rad_s: value, ...(heartbeat ? {lease_generation: state.leaseGeneration} : {})}),
+        body: JSON.stringify({node_id: id, angular_velocity_rad_s: value, ...(heartbeat ? {lease_generation: state.leaseGeneration} : value === 0 ? {} : {wait_seconds: COMMAND_TIMEOUT_MS / 1000})}),
       }, COMMAND_TIMEOUT_MS);
       state.inFlightRequest = request;
       const result = await request;

@@ -64,12 +64,13 @@ def test_operator_t_ref_path_is_one_coupled_request_and_reports_scale_diagnostic
     original_set_waypoints = api.motion_runtime.set_waypoints
     calls: list[tuple[list[dict[int, float]], float | None]] = []
 
-    def record_set_waypoints(destinations, *, requested_duration_seconds=None, now=None):
+    def record_set_waypoints(destinations, *, requested_duration_seconds=None, now=None, start_by=None):
         calls.append((destinations, requested_duration_seconds))
         return original_set_waypoints(
             destinations,
             requested_duration_seconds=requested_duration_seconds,
             now=now,
+            start_by=start_by,
         )
 
     api.motion_runtime.set_waypoints = record_set_waypoints
@@ -80,6 +81,7 @@ def test_operator_t_ref_path_is_one_coupled_request_and_reports_scale_diagnostic
             data=json.dumps(
                 {
                     "action": "start",
+                    "wait_seconds": 2,
                     "waypoints": [{"pan_degrees": 10, "tilt_degrees": 20}],
                     "t_ref_seconds": 0.2,
                     "update_rate_hz": 500,
@@ -146,6 +148,7 @@ def test_operator_active_t_ref_start_returns_409_with_latest_action_contract() -
             data=json.dumps(
                 {
                     "action": "start",
+                    "wait_seconds": 2,
                     "waypoints": [{"pan_degrees": 15, "tilt_degrees": 20}],
                     "t_ref_seconds": 1.0,
                     "update_rate_hz": 200,
@@ -163,6 +166,7 @@ def test_operator_active_t_ref_start_returns_409_with_latest_action_contract() -
             data=json.dumps(
                 {
                     "action": "start",
+                    "wait_seconds": 2,
                     "waypoints": [{"pan_degrees": -15, "tilt_degrees": 5}],
                     "t_ref_seconds": 1.0,
                     "update_rate_hz": 200,
@@ -197,6 +201,7 @@ def test_operator_latest_pose_action_replaces_active_coupled_target_without_t_re
             data=json.dumps(
                 {
                     "action": "retarget_latest",
+                    "wait_seconds": 2,
                     "waypoints": [{"pan_degrees": -15, "tilt_degrees": 5}],
                 }
             ).encode(),
@@ -231,6 +236,7 @@ def test_operator_latest_pose_action_rejects_t_ref_instead_of_ignoring_it() -> N
             data=json.dumps(
                 {
                     "action": "retarget_latest",
+                    "wait_seconds": 2,
                     "waypoints": [{"pan_degrees": 10, "tilt_degrees": 20}],
                     "t_ref_seconds": 0.5,
                 }
@@ -309,6 +315,7 @@ def test_operator_path_endpoint_rejects_invalid_scale_rate_and_research_duration
     try:
         payload = {
             "action": "start",
+            "wait_seconds": 2,
             "waypoints": [{"pan_degrees": 5, "tilt_degrees": 5}],
             "update_rate_hz": 500,
             **overrides,
@@ -341,6 +348,7 @@ def test_operator_path_is_blocked_during_experiment_without_moving_axes() -> Non
             data=json.dumps(
                 {
                     "action": "start",
+                    "wait_seconds": 2,
                     "waypoints": [{"pan_degrees": 5, "tilt_degrees": 5}],
                     "t_ref_seconds": 1,
                     "update_rate_hz": 500,
@@ -510,6 +518,7 @@ def test_operator_t_ref_uses_fresh_settled_software_pose_as_path_origin() -> Non
             destinations: list[dict[int, float]],
             *,
             requested_duration_seconds: float,
+            start_by: float | None = None,
         ) -> dict[str, object]:
             self.calls.append((destinations, requested_duration_seconds))
             return {

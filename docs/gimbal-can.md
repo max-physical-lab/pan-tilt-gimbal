@@ -237,8 +237,12 @@ RX dispatcher、Encoder feedback、TX scheduler 與 owner 的 monotonic deadline
 
 CLI 呼叫者要先取 status、用 owner epoch 和 status 時鐘偏移生成 key，再送一次 POST；不要重試成新 key。`tools/diagnostics/imu_motion_test.py` 已遵循此 key 格式並對控制命令產生唯一 nonce。面板與 API 共用同一 owner-bound 規則。這些欄位與 gate 必須同一版部署，避免只更新客戶端或只更新 server。
 
+### 送出者等多久：`wait_seconds`
+
+會讓雲台開始移動的命令（`/api/motion/position/path` 的 `start` 與 `retarget_latest`、`/api/motion/position/target`、`/api/motor/speed` 的非零速度）必須帶 `wait_seconds`：送出者等這個回應的秒數（大於 0、最多 60），通常就是 client 自己的 HTTP timeout。缺少或不合格回 400。期限由控制核心換算到自己的 monotonic clock，在途時間由 `Idempotency-Key` 的時間戳扣除；規劃完成後、裝入路徑或寫出 F6 之前才比對，過期回 409（`reason: "request_expired_before_start"`），不移動任何軸，也不影響進行中的路徑。停止、取消與零速沒有期限，遲到仍執行。
+
 F6 單軸速度 API 的正式命令單位是帶正負號的平台角速度 `angular_velocity_rad_s`。例如
-`POST /api/motor/speed` 接受 `{"node_id":1,"angular_velocity_rad_s":0.5}`；心跳使用相同速率
+`POST /api/motor/speed` 接受 `{"node_id":1,"angular_velocity_rad_s":0.5,"wait_seconds":2.5}`；心跳使用相同速率
 和 `lease_generation`。舊版 `speed_rpm` 輸入仍可用，但只作相容入口，服務會立即換算成平台
 rad/s。Pan／Tilt 分別按已確認的 6:1／4:1 齒輪比轉成馬達軸 RPM。
 

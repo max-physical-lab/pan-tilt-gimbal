@@ -29,6 +29,7 @@ from gimbalctl.service.control_rpc import (  # noqa: E402
     UnixJsonRpcClient,
     validate_idempotency_key,
 )
+from gimbalctl.service.mutation_idempotency import request_wait_seconds  # noqa: E402
 from gimbalctl.service.release_identity import runtime_release_identity  # noqa: E402
 import gimbal_control_api as api  # noqa: E402
 import gimbal_camera_host  # noqa: E402
@@ -56,7 +57,10 @@ class GimbalFacade:
 
     def _call(self, operation: str, payload: dict[str, Any], request_id: str) -> HttpReply:
         try:
-            response = self.rpc_client.call(operation, payload, request_id=request_id)
+            # Wait as long as the sender does; without a stated wait the client's own default applies.
+            response = self.rpc_client.call(
+                operation, payload, request_id=request_id, timeout=payload.get("wait_seconds")
+            )
         except ControlRpcNotSent as error:
             return HttpReply(
                 HTTPStatus.SERVICE_UNAVAILABLE,
@@ -218,6 +222,8 @@ class GimbalFacade:
                             control_payload["node_id"], legacy_rpm
                         )
                     )
+                if control_payload["angular_velocity_rad_s"] != 0:
+                    control_payload["wait_seconds"] = request_wait_seconds(payload)
                 operation = "motor.speed"
             elif path == "/api/motor/speed/heartbeat":
                 control_payload = {
@@ -277,6 +283,7 @@ class GimbalFacade:
                         ],
                         "t_ref_seconds": state_helpers._parse_t_ref_seconds(payload.get("t_ref_seconds")),
                         "update_rate_hz": update_rate_hz,
+                        "wait_seconds": request_wait_seconds(payload),
                     }
                     if encoder_poll_hz is not None:
                         control_payload["encoder_poll_hz"] = encoder_poll_hz
@@ -309,6 +316,7 @@ class GimbalFacade:
                         "waypoints": [
                             {"pan_degrees": waypoints[0][1], "tilt_degrees": waypoints[0][2]}
                         ],
+                        "wait_seconds": request_wait_seconds(payload),
                     }
                 elif action == "cancel":
                     if set(payload) != {"action"}:
@@ -323,6 +331,7 @@ class GimbalFacade:
                 control_payload = {
                     "node_id": int(payload.get("node_id")),
                     "target_degrees": self._required_number(payload, "target_degrees"),
+                    "wait_seconds": request_wait_seconds(payload),
                 }
                 operation = "motion.target"
             elif path == "/api/motion/position/stop":

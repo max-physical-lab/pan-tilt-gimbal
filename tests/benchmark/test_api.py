@@ -126,7 +126,7 @@ def test_start_path_waits_out_the_not_settled_conflict_and_sends_the_documented_
     response = HttpGimbal(url, None).start_path([(10.0, -5.0)], 4.0, 200)
     starts = [r for r in fake.requests if r[1] == "/api/motion/position/path"]
     assert len(starts) == 3 and response["path"]["duration_seconds"] == 2.5
-    assert starts[-1][2] == {"action": "start", "t_ref_seconds": 4.0, "update_rate_hz": 200, "waypoints": [{"pan_degrees": 10.0, "tilt_degrees": -5.0}]}
+    assert starts[-1][2] == {"action": "start", "t_ref_seconds": 4.0, "update_rate_hz": 200, "wait_seconds": 60.0, "waypoints": [{"pan_degrees": 10.0, "tilt_degrees": -5.0}]}
 
 
 def test_start_path_waits_for_a_missed_enable_ack_to_be_refilled(server, monkeypatch) -> None:

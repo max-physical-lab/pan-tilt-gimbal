@@ -27,7 +27,7 @@ sys.path.insert(0, str(ROOT / "src"))
 
 from gimbalctl.can.bus import SlcanBus, find_canable_channel  # noqa: E402
 from gimbalctl.can.errors import GimbalCanError  # noqa: E402
-from gimbalctl.service.mutation_idempotency import MutationIdempotencyGate, validate_idempotency_key  # noqa: E402
+from gimbalctl.service.mutation_idempotency import MutationIdempotencyGate, request_deadline, validate_idempotency_key  # noqa: E402
 from gimbalctl.can.f5_pacer_stream import PacedF5Stream  # noqa: E402
 from gimbalctl.service.status_response_cache import StatusResponseCache  # noqa: E402
 from gimbalctl.encoder.velocity import EncoderVelocityEstimator, EncoderVelocityTracker  # noqa: E402
@@ -60,6 +60,7 @@ from gimbalctl.sweep.runtime_records import SweepRuntimeError  # noqa: E402
 from gimbalctl.motion.studies.speed_ladder_archive import MotionSpeedLadderArchiveReader  # noqa: E402
 from gimbalctl.motion.studies.duration_archive import MotionDurationStudyArchiveReader  # noqa: E402
 from gimbalctl.motion.runtime import PlannedMotionRuntime  # noqa: E402
+from gimbalctl.motion.value_types import CommandRefused  # noqa: E402
 from gimbalctl.service.release_identity import runtime_release_identity  # noqa: E402
 import gimbal_camera_host  # noqa: E402
 from control_runtime.control_event_journal import ControlEventJournal  # noqa: E402
@@ -637,6 +638,7 @@ class ApiState(
         client: str | None = None,
         acceleration: int = SPEED_ACCELERATION,
         f6_command: F6SpeedCommand | None = None,
+        start_by: float | None = None,
     ) -> dict[str, Any]:
         """Set an F6 speed using the public platform-side rad/s unit."""
         command = f6_command or platform_rad_s_to_f6(node_id, angular_velocity_rad_s)
@@ -663,6 +665,7 @@ class ApiState(
                     request_id=request_id,
                     client=client,
                     acceleration=acceleration,
+                    start_by=start_by,
                 )
         except (GimbalCanError, GpioError, OSError, ValueError) as exc:
             self._speed_trace.record_command(
@@ -1173,6 +1176,11 @@ class Handler(BaseHTTPRequestHandler):
                         canonical_rate = motor_rpm_to_platform_rad_s(node_id, speed_rpm)
                         f6_command = platform_rad_s_to_f6(node_id, canonical_rate)
                         speed_rpm = f6_command.motor_rpm
+                start_by = (
+                    request_deadline(self._active_request_id, payload)
+                    if path == "/api/motor/speed" and speed_rpm != 0
+                    else None
+                )
 
                 def command() -> dict[str, Any]:
                     if path == "/api/motor/speed":
@@ -1183,6 +1191,7 @@ class Handler(BaseHTTPRequestHandler):
                                 request_id=self._active_request_id,
                                 client=client,
                                 f6_command=f6_command,
+                                start_by=start_by,
                             )
                         raise ValueError("speed request was not normalized")
                     if path == "/api/motor/speed/heartbeat":
@@ -1255,8 +1264,9 @@ class Handler(BaseHTTPRequestHandler):
                     target_value = payload.get("target_degrees")
                     if isinstance(target_value, bool) or not isinstance(target_value, (int, float)):
                         raise ValueError("target_degrees must be a number")
+                    start_by = request_deadline(self._active_request_id, payload)
                     def action() -> dict[str, Any]:
-                        return self.state.set_planned_position_target(node_id, float(target_value))
+                        return self.state.set_planned_position_target(node_id, float(target_value), start_by=start_by)
                 elif path == "/api/motion/position/stop":
                     def action() -> dict[str, Any]:
                         return self.state.stop_planned_position(node_id)
@@ -1292,6 +1302,7 @@ class Handler(BaseHTTPRequestHandler):
                         )
                     t_ref_seconds = _parse_t_ref_seconds(payload.get("t_ref_seconds"))
                     update_rate_hz, encoder_poll_hz = _parse_path_rates(payload)
+                    start_by = request_deadline(self._active_request_id, payload)
 
                     def command() -> dict[str, Any]:
                         return self.state.set_planned_t_ref_path(
@@ -1299,6 +1310,7 @@ class Handler(BaseHTTPRequestHandler):
                             t_ref_seconds=t_ref_seconds,
                             update_rate_hz=update_rate_hz,
                             encoder_poll_hz=encoder_poll_hz,
+                            start_by=start_by,
                         )
 
                 elif action_name == "retarget_latest":
@@ -1325,9 +1337,10 @@ class Handler(BaseHTTPRequestHandler):
                         raise ValueError(
                             "retarget_latest requires exactly one coupled Pan/Tilt pose"
                         )
+                    start_by = request_deadline(self._active_request_id, payload)
 
                     def command() -> dict[str, Any]:
-                        return self.state.set_latest_planned_pose(waypoints)
+                        return self.state.set_latest_planned_pose(waypoints, start_by=start_by)
 
                 elif action_name == "cancel":
                     if set(payload) != {"action"}:
@@ -1371,6 +1384,8 @@ class Handler(BaseHTTPRequestHandler):
             if path not in {"/api/motor/speed", "/api/motor/speed/heartbeat"}:
                 self.state.request_status_refresh()
             self._json(HTTPStatus.OK, result)
+        except CommandRefused as exc:
+            self._json(HTTPStatus.CONFLICT, exc.body())
         except (KeyError, TypeError, ValueError, GimbalCanError, GpioError, OSError, SweepRuntimeError) as exc:
             self._json(
                 HTTPStatus.BAD_REQUEST,

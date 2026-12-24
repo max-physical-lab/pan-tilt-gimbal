@@ -5,7 +5,8 @@ import {poseGates} from './pose-gates.mjs';
 
 // Both axes share one model: no angle bound around the captured pose (Pan has a slip ring).
 const REFERENCE_BOUNDS = {1: {minimum_angle_deg: null, maximum_angle_deg: null}, 2: {minimum_angle_deg: null, maximum_angle_deg: null}};
-const post = (model, path, body) => model.call(path, {method: 'POST', body: JSON.stringify(body)});
+const PATH_WAIT_MS = 8000; // the panel's proxy gives an answer up after 8 s, so waiting longer here would only hide that
+const post = (model, path, body, timeoutMs) => model.call(path, {method: 'POST', body: JSON.stringify(body)}, timeoutMs);
 
 /**
  * Mode B: capture a reference pose, then fly to a target at a chosen speed scale (1/T_ref) and
@@ -95,7 +96,7 @@ export function createPoseController({model, speed}) {
   const sendPath = ({what, label, request, success, check}) => model.run(async () => {
     const snapshot = requireReady(what);
     check(snapshot, poseGates(snapshot, false));
-    const result = await post(model, '/api/motion/position/path', request);
+    const result = await post(model, '/api/motion/position/path', {...request, wait_seconds: PATH_WAIT_MS / 1000}, PATH_WAIT_MS);
     if (result.status === 'blocked') throw new Error(`控制服務未接受${label}：${result.reason || '請查看診斷狀態。'}`);
   }, success);
 

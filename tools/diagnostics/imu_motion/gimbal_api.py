@@ -87,7 +87,7 @@ class GimbalApi:
         return result["gimbal"]
 
     def speed(self, speed_rpm: int) -> dict[str, Any]:
-        result = self._request("/api/motor/speed", {"node_id": NODE_ID, "speed_rpm": speed_rpm})
+        result = self._request("/api/motor/speed", {"node_id": NODE_ID, "speed_rpm": speed_rpm, "wait_seconds": self.timeout})
         if result.get("status") != "ok" or result.get("verification") != "verified":
             raise RuntimeError(f"speed command not verified: {result}")
         return result

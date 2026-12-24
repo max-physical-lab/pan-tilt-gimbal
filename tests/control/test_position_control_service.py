@@ -28,15 +28,15 @@ class FakeMotionRuntime:
         self.target_result: dict[str, Any] = {"status": "ready", "target_degrees": 10.0}
         self.path_result: dict[str, Any] = {"status": "accepted", "path": {"waypoints": []}}
 
-    def set_target(self, node_id: int, target_degrees: float) -> dict[str, Any]:
+    def set_target(self, node_id: int, target_degrees: float, *, start_by: float | None = None) -> dict[str, Any]:
         self.events.append(f"runtime:set_target:{node_id}:{target_degrees}")
         return dict(self.target_result)
 
-    def set_waypoints(self, waypoints, *, requested_duration_seconds=None, allow_retarget=True, requested_by=None):
+    def set_waypoints(self, waypoints, *, requested_duration_seconds=None, allow_retarget=True, requested_by=None, start_by=None):
         self.events.append("runtime:set_waypoints")
         return dict(self.path_result)
 
-    def retarget_latest_pose(self, pose: Mapping[int, float], *, requested_by: str | None = None) -> dict[str, Any]:
+    def retarget_latest_pose(self, pose: Mapping[int, float], *, requested_by: str | None = None, start_by: float | None = None) -> dict[str, Any]:
         self.events.append("runtime:retarget_latest_pose")
         return {"status": "accepted", "path": {"waypoints": [dict(pose)]}}
 

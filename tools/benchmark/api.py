@@ -213,7 +213,7 @@ class HttpGimbal:
         With ``encoder_poll_hz`` the probe carries it too and the runtime must echo it: a runtime that predates slot polling
         ignores the field and would fly the real path with no encoder samples at all, so that is found out here, before anything moves.
         """
-        body = {"action": "start", "t_ref_seconds": 10.0, "update_rate_hz": rate_hz or 200, "waypoints": [{"pan_degrees": 0.0, "tilt_degrees": 0.0}]}
+        body = {"action": "start", "t_ref_seconds": 10.0, "update_rate_hz": rate_hz or 200, "wait_seconds": self._timeout, "waypoints": [{"pan_degrees": 0.0, "tilt_degrees": 0.0}]}
         if encoder_poll_hz:
             body["encoder_poll_hz"] = encoder_poll_hz
         deadline = time.monotonic() + SETTLE_RETRY_SECONDS
@@ -234,7 +234,7 @@ class HttpGimbal:
 
     def start_path(self, waypoints: list[tuple[float, float]], t_ref_s: float, rate_hz: int, encoder_poll_hz: int | None = None) -> dict[str, Any]:
         body = {
-            "action": "start", "t_ref_seconds": t_ref_s, "update_rate_hz": rate_hz,
+            "action": "start", "t_ref_seconds": t_ref_s, "update_rate_hz": rate_hz, "wait_seconds": START_TIMEOUT_SECONDS,
             "waypoints": [{"pan_degrees": pan, "tilt_degrees": tilt} for pan, tilt in waypoints],
         } | ({"encoder_poll_hz": encoder_poll_hz} if encoder_poll_hz else {})
         deadline = time.monotonic() + SETTLE_RETRY_SECONDS

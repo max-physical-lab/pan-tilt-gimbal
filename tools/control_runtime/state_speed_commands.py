@@ -14,6 +14,7 @@ from control_runtime.state_constants import (
 from control_runtime.state_helpers import _validate_axis
 from gimbalctl.can.errors import GimbalCanError
 from gimbalctl.motion.axis_calibration import motor_rpm_to_platform_degrees_per_second
+from gimbalctl.motion.value_types import refuse_expired
 from gimbalctl.motion.speed_units import F6SpeedCommand, motor_rpm_to_platform_rad_s, platform_rad_s_to_f6
 
 
@@ -28,6 +29,7 @@ class ApiStateSpeedCommandsMixin:
         request_id: str | None = None,
         client: str | None = None,
         acceleration: int = SPEED_ACCELERATION,
+        start_by: float | None = None,
     ) -> dict[str, Any]:
         """Compatibility entry point for callers that still provide motor RPM."""
         if isinstance(speed_rpm, bool) or not isinstance(speed_rpm, int):
@@ -39,6 +41,7 @@ class ApiStateSpeedCommandsMixin:
             request_id=request_id,
             client=client,
             acceleration=acceleration,
+            start_by=start_by,
         )
 
     def _set_speed(
@@ -50,6 +53,7 @@ class ApiStateSpeedCommandsMixin:
         request_id: str | None = None,
         client: str | None = None,
         acceleration: int = SPEED_ACCELERATION,
+        start_by: float | None = None,
     ) -> dict[str, Any]:
         _validate_axis(node_id)
         if requested_angular_velocity_rad_s is None:
@@ -135,6 +139,7 @@ class ApiStateSpeedCommandsMixin:
                             "requested_speed_rpm": speed_rpm,
                             "reason": "a newer speed command is pending",
                         }
+                    refuse_expired(start_by)
                     write_started_at = time.monotonic()
                     try:
                         bus.send_speed(

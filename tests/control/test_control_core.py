@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+from functools import cache
 import importlib.util
 from http import HTTPStatus
 from pathlib import Path
 import sys
 
+from control.motion_api_support import _mutation_headers
 from gimbalctl.service.control_rpc import MUTATING_OPERATIONS, RpcReply
 
 
@@ -14,6 +16,11 @@ assert SPEC is not None and SPEC.loader is not None
 core = importlib.util.module_from_spec(SPEC)
 sys.modules[SPEC.name] = core
 SPEC.loader.exec_module(core)
+
+
+@cache
+def control_key(_name):
+    return _mutation_headers()["Idempotency-Key"]
 
 
 class FakeState:
@@ -37,7 +44,7 @@ class FakeState:
         self.calls.append(("motion_reference", node_id, kwargs))
         return {"status": "ok"}
 
-    def set_planned_position_target(self, node_id, target_degrees):
+    def set_planned_position_target(self, node_id, target_degrees, *, start_by):
         self.calls.append(("motion_target", node_id, target_degrees))
         return {"status": "accepted"}
 
@@ -53,16 +60,16 @@ class FakeState:
         self.calls.append(("motion_path_snapshot",))
         return {"status": "ok", "path": {"state": "running"}}
 
-    def set_planned_t_ref_path(self, waypoints, *, t_ref_seconds, update_rate_hz, encoder_poll_hz=None):
+    def set_planned_t_ref_path(self, waypoints, *, t_ref_seconds, update_rate_hz, encoder_poll_hz=None, start_by):
         self.calls.append(("motion_t_ref_path", waypoints, t_ref_seconds, update_rate_hz))
         self.encoder_poll_hz = encoder_poll_hz
         return self.t_ref_result
 
-    def set_latest_planned_pose(self, waypoints):
+    def set_latest_planned_pose(self, waypoints, *, start_by):
         self.calls.append(("motion_latest_pose", waypoints))
         return {"status": "accepted", "path": {"supersedes_active_path": True}}
 
-    def set_speed(self, node_id, speed_rpm, *, request_id=None, client=None):
+    def set_speed(self, node_id, speed_rpm, *, request_id=None, client=None, start_by):
         self.calls.append(("speed", node_id, speed_rpm, request_id, client))
         return {"status": "ok", "requested_speed_rpm": speed_rpm}
 
@@ -70,7 +77,7 @@ class FakeState:
         self.calls.append(("heartbeat", node_id, speed_rpm, generation))
         return {"status": "renewed"}
 
-    def set_platform_angular_velocity_rad_s(self, node_id, rate, *, request_id=None, client=None, f6_command=None):
+    def set_platform_angular_velocity_rad_s(self, node_id, rate, *, request_id=None, client=None, f6_command=None, start_by):
         self.calls.append(("speed_rate", node_id, rate, request_id, client, f6_command.motor_rpm))
         return {"status": "ok", "requested_angular_velocity_rad_s": rate}
 
@@ -146,14 +153,14 @@ def test_speed_uses_existing_experiment_arbitration_and_request_attribution() ->
 
     response = operations(
         "motor.speed",
-        {"node_id": 2, "speed_rpm": -90, "client": "127.0.0.1"},
-        "speed-req-123",
+        {"node_id": 2, "speed_rpm": -90, "wait_seconds": 2, "client": "127.0.0.1"},
+        control_key("speed-req-123"),
     )
 
     assert response.http_status == HTTPStatus.OK
     assert state.calls == [
         ("dispatch", "/api/motor/speed", 2, -90),
-        ("speed", 2, -90, "speed-req-123", "127.0.0.1"),
+        ("speed", 2, -90, control_key("speed-req-123"), "127.0.0.1"),
     ]
 
 
@@ -181,14 +188,14 @@ def test_canonical_speed_rpc_keeps_platform_rad_s_through_dispatch() -> None:
 
     response = operations(
         "motor.speed",
-        {"node_id": 1, "angular_velocity_rad_s": rate, "client": "panel"},
-        "speed-rate-001",
+        {"node_id": 1, "angular_velocity_rad_s": rate, "wait_seconds": 2, "client": "panel"},
+        control_key("speed-rate-001"),
     )
 
     assert response.http_status == HTTPStatus.OK
     assert state.calls == [
         ("dispatch", "/api/motor/speed", 1, 10),
-        ("speed_rate", 1, rate, "speed-rate-001", "panel", 10),
+        ("speed_rate", 1, rate, control_key("speed-rate-001"), "panel", 10),
     ]
 
 
@@ -242,19 +249,21 @@ def test_motion_path_core_preserves_t_ref_conflict_and_routes_latest_target_to_o
         "motion.path",
         {
             "action": "start",
+            "wait_seconds": 2,
             "waypoints": [{"pan_degrees": 10, "tilt_degrees": -20}],
             "t_ref_seconds": 2.5,
             "update_rate_hz": 200,
         },
-        "motion-path-tref-01",
+        control_key("motion-path-tref-01"),
     )
     retargeted = operations(
         "motion.path",
         {
             "action": "retarget_latest",
+            "wait_seconds": 2,
             "waypoints": [{"pan_degrees": -8, "tilt_degrees": 6}],
         },
-        "motion-path-new-01",
+        control_key("motion-path-new-01"),
     )
     cancelled = operations("motion.path", {"action": "cancel"}, "motion-path-cancel-1")
 
@@ -289,15 +298,15 @@ def test_motion_path_start_forwards_a_valid_encoder_poll_rate_and_refuses_the_re
     state = FakeState()
     state.t_ref_result = {"status": "accepted", "path": {"state": "running"}}
     operations = core.ControlOperations(state, {})
-    path = {"action": "start", "waypoints": [{"pan_degrees": 10, "tilt_degrees": -20}], "t_ref_seconds": 2.5, "update_rate_hz": 200}
+    path = {"action": "start", "wait_seconds": 2, "waypoints": [{"pan_degrees": 10, "tilt_degrees": -20}], "t_ref_seconds": 2.5, "update_rate_hz": 200}
 
-    assert operations("motion.path", {**path, "encoder_poll_hz": 100}, "motion-path-poll-01").http_status == HTTPStatus.OK
+    assert operations("motion.path", {**path, "encoder_poll_hz": 100}, control_key("motion-path-poll-01")).http_status == HTTPStatus.OK
     assert state.encoder_poll_hz == 100
-    assert operations("motion.path", {**path, "encoder_poll_hz": None}, "motion-path-poll-02").http_status == HTTPStatus.OK
+    assert operations("motion.path", {**path, "encoder_poll_hz": None}, control_key("motion-path-poll-02")).http_status == HTTPStatus.OK
     assert state.encoder_poll_hz is None
     calls_before = len(state.calls)
     for bad in (True, 100.0, "100", 30, 400, 150):  # not an int, below the floor, above the rate, not a divisor
-        reply = operations("motion.path", {**path, "encoder_poll_hz": bad}, f"motion-path-bad-{bad!r}")
+        reply = operations("motion.path", {**path, "encoder_poll_hz": bad}, control_key(f"motion-path-bad-{bad!r}"))
         assert reply.http_status == HTTPStatus.BAD_REQUEST and "encoder_poll_hz" in reply.body["message"], bad
     assert len(state.calls) == calls_before
 

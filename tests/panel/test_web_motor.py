@@ -88,7 +88,7 @@ const resets = [];
 const speed = createSpeedController({{model, isBlocked: () => blocked, onTarget() {{}}, onReset: id => resets.push(id)}});
 assert.equal(speed.command(1, 0.5), true);
 await sleep(120);
-assert.deepEqual(calls[0], ['/api/motor/speed', {{node_id: 1, angular_velocity_rad_s: 0.5}}]);
+assert.deepEqual(calls[0], ['/api/motor/speed', {{node_id: 1, angular_velocity_rad_s: 0.5, wait_seconds: 2.5}}]);
 await sleep(600);
 const beat = calls.find(([path]) => path.endsWith('/heartbeat'));
 assert.deepEqual(beat[1], {{node_id: 1, angular_velocity_rad_s: 0.5, lease_generation: 7}});

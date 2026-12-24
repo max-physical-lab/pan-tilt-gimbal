@@ -225,8 +225,10 @@ class ApiStatePositionReferenceMixin:
     def _set_t_ref_path_diagnostics(self, diagnostics: dict[str, Any] | None) -> None:
         self._t_ref_path_diagnostics = diagnostics
 
-    def set_planned_position_target(self, node_id: int, target_degrees: float) -> dict[str, Any]:
-        return self.position_control_service.set_planned_position_target(node_id, target_degrees)
+    def set_planned_position_target(
+        self, node_id: int, target_degrees: float, *, start_by: float | None = None
+    ) -> dict[str, Any]:
+        return self.position_control_service.set_planned_position_target(node_id, target_degrees, start_by=start_by)
 
     def set_planned_waypoints(
         self,
@@ -239,8 +241,10 @@ class ApiStatePositionReferenceMixin:
             require_active_retarget=require_active_retarget,
         )
 
-    def set_latest_planned_pose(self, waypoints: list[dict[int, float]]) -> dict[str, Any]:
-        return self.position_control_service.set_latest_planned_pose(waypoints)
+    def set_latest_planned_pose(
+        self, waypoints: list[dict[int, float]], *, start_by: float | None = None
+    ) -> dict[str, Any]:
+        return self.position_control_service.set_latest_planned_pose(waypoints, start_by=start_by)
 
     def motion_path_status_snapshot(self) -> dict[str, Any]:
         return self.position_control_service.motion_path_status_snapshot()
@@ -253,6 +257,7 @@ class ApiStatePositionReferenceMixin:
         update_rate_hz: int,
         experiment_session_id: str | None = None,
         encoder_poll_hz: int | None = None,
+        start_by: float | None = None,
     ) -> dict[str, Any]:
         return self.position_control_service.set_planned_t_ref_path(
             waypoints,
@@ -260,6 +265,7 @@ class ApiStatePositionReferenceMixin:
             update_rate_hz=update_rate_hz,
             experiment_session_id=experiment_session_id,
             encoder_poll_hz=encoder_poll_hz,
+            start_by=start_by,
         )
 
     def set_planned_position_update_rate(self, update_rate_hz: int) -> dict[str, Any]:

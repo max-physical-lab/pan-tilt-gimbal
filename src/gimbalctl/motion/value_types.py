@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import time
 from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import StrEnum
@@ -79,6 +80,26 @@ class MotionIntent:
             raise ValueError("valid_for_seconds must be between 0.05 and 10")
         if self.mode is MotionMode.STOP and self.target != 0:
             raise ValueError("stop intent target must be zero")
+
+class CommandRefused(ValueError):
+    """A well-formed command that its sender may no longer give; it changed nothing."""
+
+    def __init__(self, reason: str, message: str) -> None:
+        super().__init__(message)
+        self.reason = reason
+
+    def body(self) -> dict[str, str]:
+        return {"status": "blocked", "reason": self.reason, "message": str(self)}
+
+
+def refuse_expired(start_by: float | None) -> None:
+    """Call right before a command takes effect; ``None`` is a command from inside this process."""
+
+    if start_by is not None and time.monotonic() >= start_by:
+        raise CommandRefused(
+            "request_expired_before_start", "the sender stopped waiting before this command could start; nothing was moved"
+        )
+
 
 class IntentMailbox:
     """Per-axis ordered command ingress; networking never becomes the clock."""

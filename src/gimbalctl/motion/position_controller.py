@@ -21,7 +21,7 @@ from gimbalctl.motion.coordinated_path_planning import (
     plan_coordinated_waypoints,
     plan_latest_wins_retarget,
 )
-from gimbalctl.motion.value_types import MotionMode, MotionReference, PathEnd
+from gimbalctl.motion.value_types import MotionMode, MotionReference, PathEnd, refuse_expired
 from gimbalctl.motion.position_feedback import (
     POSITION_SETTLE_VELOCITY_EPSILON_DPS,
     POSITION_TRACKING_REQUIRED_SAMPLES,
@@ -157,6 +157,7 @@ class PositionController:
         update_rate_hz: int,
         requested_duration_seconds: float | None = None,
         now: float,
+        start_by: float | None = None,
     ) -> dict[str, Any]:
         """Validate and commit a route from the current settled Pan/Tilt pose."""
 
@@ -169,6 +170,7 @@ class PositionController:
             requested_duration_seconds=requested_duration_seconds,
             minimum_samples_per_segment=MIN_REQUESTED_PATH_SAMPLES_PER_SEGMENT,
         )
+        refuse_expired(start_by)  # planning takes seconds for a long path
         self._commit_plan(axes, plan, kind="coordinated_waypoint_path", now=now)
         summary = dict(plan.summary)
         summary["path_id"] = self._path_id
@@ -230,6 +232,7 @@ class PositionController:
         *,
         now: float,
         requested_by: str | None,
+        start_by: float | None = None,
     ) -> dict[str, Any]:
         """Replace the active coupled path from its current kinematic state."""
 
@@ -239,7 +242,7 @@ class PositionController:
                 "reason": "latest-wins requires a running coordinated path",
             }
         return self.replace_active_path(
-            axes, [destination], requested_duration_seconds=None, now=now, requested_by=requested_by
+            axes, [destination], requested_duration_seconds=None, now=now, requested_by=requested_by, start_by=start_by
         )
 
     def replace_active_path(
@@ -250,6 +253,7 @@ class PositionController:
         requested_duration_seconds: float | None,
         now: float,
         requested_by: str | None,
+        start_by: float | None = None,
     ) -> dict[str, Any]:
         """Apply the existing latest-wins policy to one active static target."""
 
@@ -261,6 +265,7 @@ class PositionController:
             destinations,
             requested_duration_seconds=requested_duration_seconds,
         )
+        refuse_expired(start_by)
         self._end_path(axes, "stopped", "superseded_by_new_path", now=now, ended_by=requested_by)
         self._commit_plan(axes, plan, kind="coordinated_latest_wins_retarget", now=now)
         summary = dict(plan.summary)
