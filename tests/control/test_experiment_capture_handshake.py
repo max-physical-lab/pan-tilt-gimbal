@@ -9,6 +9,7 @@ from pathlib import Path
 from gimbal_control_api import ApiState
 from gimbal_imu_observer import ImuSample, Observer
 from control_runtime import state_experiment_capture
+from waiting import polls
 
 
 def test_api_and_observer_complete_request_id_bound_capture_handshake(
@@ -56,8 +57,7 @@ def test_api_and_observer_complete_request_id_bound_capture_handshake(
 
         worker = threading.Thread(target=request)
         worker.start()
-        deadline = time.monotonic() + 1.0
-        while time.monotonic() < deadline:
+        for _ in polls(1.0):
             try:
                 request_payload = json.loads(request_path.read_text(encoding="utf-8"))
             except (OSError, json.JSONDecodeError):
@@ -65,7 +65,6 @@ def test_api_and_observer_complete_request_id_bound_capture_handshake(
             if isinstance(request_payload, dict) and request_payload.get("action") == action:
                 observer._handle_capture_request()
                 break
-            time.sleep(0.001)
         worker.join(timeout=1.5)
         assert not worker.is_alive(), f"API did not finish the {action} request"
         assert errors == []

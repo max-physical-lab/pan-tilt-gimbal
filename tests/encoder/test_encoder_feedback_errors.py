@@ -6,12 +6,13 @@ import threading
 import time
 
 import pytest
-from encoder.encoder_feedback_support import FakeCanBus, FakeMonotonicClock, _reply, _wait_for
+from encoder.encoder_feedback_support import FakeCanBus, FakeMonotonicClock, _reply
 from gimbalctl.can.codec import mks_command
 from gimbalctl.can.errors import CanProtocolError, CanTimeout
 from gimbalctl.can.frames import CanFrame
 from gimbalctl.can.rx_dispatcher import CanRxDispatcher
 from gimbalctl.encoder.feedback import EncoderFeedback
+from waiting import wait_until
 
 
 def test_delayed_transaction_ack_is_dropped_and_retry_waits_for_quarantine() -> None:
@@ -57,8 +58,8 @@ def test_delayed_transaction_ack_is_dropped_and_retry_waits_for_quarantine() -> 
             dispatcher.request_many(request, expected_code=0x3A, timeout=0.05)
         assert len(bus.sent) == 1
 
-        _wait_for(lambda: dispatcher.metrics().quarantined_frames == 1)
-        _wait_for(lambda: dispatcher.metrics().active_quarantines == 0, timeout=0.2)
+        wait_until(lambda: dispatcher.metrics().quarantined_frames == 1)
+        wait_until(lambda: dispatcher.metrics().active_quarantines == 0, timeout=0.2)
         reply = dispatcher.request_many(request, expected_code=0x3A, timeout=0.1)
         assert reply[0].data[0] == 0x3A
         assert len(bus.sent) == 2
@@ -172,17 +173,12 @@ def test_delayed_oneway_readback_is_not_assigned_to_retry() -> None:
         assert dispatcher.poll_speed_readback(1) is None
         with pytest.raises(CanTimeout, match="quarantined"):
             dispatcher.start_readback(1, expected_code=0x32, write_timeout=0.02)
-        _wait_for(lambda: dispatcher.metrics().quarantined_frames == 1)
+        wait_until(lambda: dispatcher.metrics().quarantined_frames == 1)
         assert dispatcher.poll_speed_readback(1) is None
 
-        _wait_for(lambda: dispatcher.metrics().active_quarantines == 0, timeout=0.2)
+        wait_until(lambda: dispatcher.metrics().active_quarantines == 0, timeout=0.2)
         dispatcher.start_readback(1, expected_code=0x32, write_timeout=0.02)
-        reading = None
-        deadline = time.monotonic() + 0.1
-        while reading is None and time.monotonic() < deadline:
-            reading = dispatcher.poll_speed_readback(1)
-            time.sleep(0.001)
-        assert reading is not None and reading.rpm == 0
+        assert wait_until(lambda: dispatcher.poll_speed_readback(1)).rpm == 0
         assert len(bus.sent) == 2
     finally:
         dispatcher.close()
@@ -212,15 +208,15 @@ def test_semantically_malformed_oneway_reply_enters_quarantine() -> None:
     dispatcher.start()
     try:
         dispatcher.start_readback(1, expected_code=0x32, write_timeout=0.02)
-        _wait_for(lambda: dispatcher._frame_inboxes[(1, 0x32)])
+        wait_until(lambda: dispatcher._frame_inboxes[(1, 0x32)])
         with pytest.raises(CanProtocolError, match="speed response must be 4 bytes"):
             dispatcher.poll_speed_readback(1)
         with pytest.raises(CanTimeout, match="quarantined"):
             dispatcher.start_readback(1, expected_code=0x32, write_timeout=0.02)
 
-        _wait_for(lambda: dispatcher.metrics().active_quarantines == 0, timeout=0.2)
+        wait_until(lambda: dispatcher.metrics().active_quarantines == 0, timeout=0.2)
         dispatcher.start_readback(1, expected_code=0x32, write_timeout=0.02)
-        _wait_for(lambda: dispatcher._frame_inboxes[(1, 0x32)])
+        wait_until(lambda: dispatcher._frame_inboxes[(1, 0x32)])
         reading = dispatcher.poll_speed_readback(1)
         assert reading is not None and reading.rpm == 0
         assert len(bus.sent) == 2

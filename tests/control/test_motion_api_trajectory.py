@@ -24,6 +24,7 @@ from control_runtime import state_constants, state_motion_loop
 from gimbalctl.can.f5_pacer_constants import F5_PACER_PLAN_AHEAD_SECONDS
 from gimbalctl.can.f5_pacer_protocol import F5PacerError
 from gimbalctl.can.tx_scheduler import PositionWriteReceipt
+from waiting import wait_until
 
 
 @pytest.mark.parametrize("mutation", ["retarget", "stop"])
@@ -364,10 +365,7 @@ def test_paced_loop_holds_endpoint_readback_until_the_last_frame_left(monkeypatc
     loop = threading.Thread(target=api._motion_control_loop, daemon=True)
     loop.start()
     try:
-        deadline = time.monotonic() + 5
-        while api.motion_runtime.has_trajectory_in_progress() and time.monotonic() < deadline:
-            time.sleep(0.002)
-        assert not api.motion_runtime.has_trajectory_in_progress()
+        wait_until(lambda: not api.motion_runtime.has_trajectory_in_progress(), timeout=5)
         time.sleep(0.15)
         # The planner finished, but its last frames are still queued for the drive.
         assert pacer.pending and holds == [] and captures == []
@@ -391,13 +389,9 @@ def test_paced_loop_fences_queued_frames_when_motor_power_drops() -> None:
     loop = threading.Thread(target=api._motion_control_loop, daemon=True)
     loop.start()
     try:
-        deadline = time.monotonic() + 5
-        while not pacer.pending and time.monotonic() < deadline:
-            time.sleep(0.002)
-        assert pacer.pending
+        wait_until(lambda: pacer.pending, timeout=5)
         api._motion_motor_power_state = lambda **_kwargs: (False, "GPIO17 motor power became unavailable")
-        while pacer.fences != [None] and time.monotonic() < deadline:
-            time.sleep(0.002)
+        wait_until(lambda: pacer.fences == [None], timeout=5)
         time.sleep(0.1)
     finally:
         api._motion_control_stop.set()

@@ -20,6 +20,7 @@ from gimbalctl.phase1.evidence.session import (
     Phase1StudyEvidenceError,
     Phase1StudyEvidenceSession,
 )
+from waiting import wait_until
 
 
 def _sample(axis: int, sequence: int) -> EncoderSample:
@@ -525,12 +526,7 @@ def test_capture_queue_overflow_produces_partial_archive_and_failure_reason(
         session.start()
         assert writer_started.wait(timeout=1.0)
         feedback.publish(1, 50)
-        deadline = time.monotonic() + 1.0
-        while time.monotonic() < deadline:
-            if session.snapshot().reasons:
-                break
-            time.sleep(0.002)
-        assert session.snapshot().reasons
+        wait_until(lambda: session.snapshot().reasons)
     finally:
         release_writer.set()
 

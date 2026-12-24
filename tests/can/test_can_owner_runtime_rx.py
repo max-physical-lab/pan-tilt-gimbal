@@ -10,13 +10,13 @@ from can.can_owner_runtime_support import (
     FakeCanBus,
     _encoder_reply,
     _mark_disable_acknowledged_for_poll_test,
-    _wait_until,
 )
 from gimbal_control_api import ApiState
 from gimbalctl.can.owner_runtime import CanOwnerRuntime
 from gimbalctl.can.tx_scheduler import PositionSetpoint
 from gimbalctl.encoder.velocity import EncoderVelocityEstimator, EncoderVelocityTracker
 from gimbalctl.motion.runtime import PlannedMotionRuntime
+from waiting import wait_until
 
 
 def test_rx_receives_0x35_while_f5_write_is_blocked_and_records_timestamps() -> None:
@@ -54,7 +54,7 @@ def test_rx_receives_0x35_while_f5_write_is_blocked_and_records_timestamps() -> 
 
         # Simulate the drive replying while the serial TX call is still in progress.
         bus.frames.put(_encoder_reply(1, 987_654))
-        _wait_until(lambda: owner.encoder_feedback.latest(1) is not None)
+        wait_until(lambda: owner.encoder_feedback.latest(1) is not None)
         sample = owner.encoder_feedback.latest(1)
         assert sample is not None
         assert sample.raw_counts == 987_654
@@ -147,7 +147,7 @@ def test_motion_tick_records_previous_encoder_snapshot_before_planner_feedback()
     _mark_disable_acknowledged_for_poll_test(owner)
     try:
         bus.frames.put(_encoder_reply(1, 765_432))
-        _wait_until(lambda: owner.encoder_feedback.latest(1) is not None)
+        wait_until(lambda: owner.encoder_feedback.latest(1) is not None)
         sample = owner.encoder_feedback.latest(1)
         assert sample is not None
 
@@ -199,7 +199,7 @@ def test_monolithic_motion_ingest_records_owner_sample_once_with_rx_time(source:
                 write_timeout=0.02,
             ) is not None
         bus.frames.put(_encoder_reply(1, 987_654))
-        _wait_until(
+        wait_until(
             lambda: owner.encoder_feedback.latest(1) is not None
             and owner.encoder_feedback.latest(1).source == source
         )

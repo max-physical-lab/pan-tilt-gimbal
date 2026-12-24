@@ -3,12 +3,10 @@ from __future__ import annotations
 import importlib.util
 import hashlib
 import json
-from contextlib import contextmanager
 from http import HTTPStatus
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 import sys
-import tempfile
 import threading
 import time
 from types import SimpleNamespace
@@ -23,9 +21,9 @@ from gimbalctl.service.control_rpc import (
     ControlRpcTimeout,
     RpcReply,
     UnixJsonRpcClient,
-    UnixJsonRpcServer,
 )
 from gimbalctl.motion.runtime import PlannedMotionRuntime
+from control.control_rpc_support import running_rpc_server
 
 
 TEST_OWNER_ID = "d" * 32
@@ -57,40 +55,6 @@ assert SPEC is not None and SPEC.loader is not None
 facade_module = importlib.util.module_from_spec(SPEC)
 sys.modules[SPEC.name] = facade_module
 SPEC.loader.exec_module(facade_module)
-
-
-@contextmanager
-def running_rpc_server(handler):
-    # The OS temp root keeps the Unix socket path below AF_UNIX limits.
-    run_dir = Path(tempfile.mkdtemp(prefix="g-rpc-", dir="/tmp"))
-    run_dir.chmod(0o750)
-    socket_path = run_dir / "control.sock"
-    server = UnixJsonRpcServer(
-        socket_path,
-        handler,
-        runtime_identity={"process_instance_id": TEST_OWNER_ID},
-    )
-    errors = []
-
-    def serve():
-        try:
-            server.serve_forever()
-        except BaseException as error:  # surfaced in the main test thread below
-            errors.append(error)
-
-    try:
-        thread = threading.Thread(target=serve, daemon=True)
-        thread.start()
-        deadline = time.monotonic() + 2
-        while not socket_path.exists() and not errors and time.monotonic() < deadline:
-            time.sleep(0.005)
-        assert socket_path.exists(), f"RPC socket did not start: {errors}"
-        yield socket_path
-    finally:
-        server.shutdown()
-        thread.join(timeout=2)
-        assert not thread.is_alive()
-        run_dir.rmdir()
 
 
 class FakeRpcClient:
@@ -408,7 +372,7 @@ def test_real_facade_rpc_core_path_supports_t_ref_conflict_and_latest_wins_runti
         )
 
     operations = core_module.ControlOperations(state, {"process_instance_id": TEST_OWNER_ID})
-    with running_rpc_server(operations) as socket_path:
+    with running_rpc_server(operations, owner_id=TEST_OWNER_ID) as (socket_path, _):
         http_server = ThreadingHTTPServer(("127.0.0.1", 0), facade_module.Handler)
         http_server.facade = facade_module.GimbalFacade(UnixJsonRpcClient(socket_path), {})
         http_thread = threading.Thread(target=http_server.serve_forever, daemon=True)
@@ -776,7 +740,7 @@ def test_http_retry_returns_first_rpc_result_and_conflicting_payload_never_repla
         control_actions.append((operation, payload, request_id))
         return RpcReply(202, {"status": "accepted", "sequence": len(control_actions)})
 
-    with running_rpc_server(control_handler) as socket_path:
+    with running_rpc_server(control_handler, owner_id=TEST_OWNER_ID) as (socket_path, _):
         http_server = ThreadingHTTPServer(("127.0.0.1", 0), facade_module.Handler)
         http_server.facade = facade_module.GimbalFacade(UnixJsonRpcClient(socket_path), {})
         http_thread = threading.Thread(target=http_server.serve_forever, daemon=True)

@@ -18,6 +18,7 @@ from gimbalctl.hardware.fan_constants import (
 from gimbalctl.hardware.fan_outputs import NidecFanOutput
 from gimbalctl.hardware.fan_sensors import TachometerMonitor
 from gimbalctl.hardware.gpio import GpioError, GpioState
+from waiting import wait_until
 
 
 IDLE_WATTS = 6.0
@@ -444,11 +445,8 @@ def test_tachometer_requests_libgpiod_line_settings_and_reports_live_state(monke
     monitor = TachometerMonitor()
     try:
         monitor.start()
-        deadline = time.monotonic() + 1.0
+        wait_until(lambda: monitor.status()["pulse_count_2s"] >= 2)
         status = monitor.status()
-        while status["pulse_count_2s"] < 2 and time.monotonic() < deadline:
-            time.sleep(0.005)
-            status = monitor.status()
     finally:
         monitor.close()
 
@@ -502,11 +500,8 @@ def test_tachometer_reports_unexpected_worker_exception(monkeypatch) -> None:
     monitor = TachometerMonitor()
     try:
         monitor.start()
-        deadline = time.monotonic() + 1.0
+        wait_until(lambda: monitor.status()["error"])
         status = monitor.status()
-        while status["error"] is None and time.monotonic() < deadline:
-            time.sleep(0.005)
-            status = monitor.status()
     finally:
         monitor.close()
 

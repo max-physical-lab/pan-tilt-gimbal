@@ -20,6 +20,7 @@ from gimbalctl.motion.coordinated_planner import CoordinatedWaypointPlanner
 from gimbalctl.motion.runtime import PlannedMotionRuntime
 from gimbalctl.motion.value_types import AxisLimits
 from gimbalctl.service.mutation_idempotency import MutationIdempotencyGate
+from waiting import wait_until
 
 
 TEST_CONTROL_OWNER_ID = "0123456789abcdef0123456789abcdef"
@@ -321,11 +322,8 @@ def _paced_api(pacer: LoopPacer) -> ApiState:
 def _run_loop_until(api: ApiState, condition, *, timeout: float = 5.0) -> None:
     loop = threading.Thread(target=api._motion_control_loop, daemon=True)
     loop.start()
-    deadline = time.monotonic() + timeout
     try:
-        while not condition() and time.monotonic() < deadline:
-            time.sleep(0.002)
-        assert condition(), "control loop did not reach the expected state"
+        wait_until(condition, timeout)
     finally:
         api._motion_control_stop.set()
         loop.join(timeout=5)

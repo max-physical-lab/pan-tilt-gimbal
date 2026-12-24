@@ -339,6 +339,14 @@ def test_the_enable_probe_asks_the_runtime_to_take_the_polling_rate_and_refuses_
     gimbal.confirm_enabled(rate_hz=500)  # without a polling rate there is nothing to echo
 
 
+def test_a_counter_reading_covers_the_whole_request_it_came_from(server) -> None:
+    _, url = server
+    gimbal = HttpGimbal(url, None)
+    gimbal.clock = iter([10.0, 13.0]).__next__  # when the request was sent, and when its answer was there
+    reading = gimbal.can_counters()
+    assert (reading.t - reading.t_error_s, reading.t + reading.t_error_s) == (10.0, 13.0)
+
+
 def test_the_slot_poll_counters_are_read_from_the_pacer_and_the_feedback_axes(server) -> None:
     fake, url = server
     fake.counters = {

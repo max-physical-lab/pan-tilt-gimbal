@@ -1,13 +1,13 @@
 from __future__ import annotations
 
 import threading
-import time
 
 import pytest
 
 from gimbalctl.hardware.imu_stream import ImuSampleBroadcaster, create_imu_stream_server
 from gimbalctl.panel.imu_stream import resolve_imu_stream_url
 from gimbalctl.telemetry.imu_sse import DEFAULT_IMU_STREAM_URL, ImuSseClient
+from waiting import wait_until
 
 
 @pytest.mark.parametrize(
@@ -43,11 +43,8 @@ def test_origin_url_resolves_to_live_observer_stream() -> None:
     client = ImuSseClient(resolve_imu_stream_url(f"http://127.0.0.1:{server.server_port}"))
     try:
         client.start()
-        deadline = time.monotonic() + 2
-        while not client.status().connected and time.monotonic() < deadline:
-            time.sleep(0.01)
+        wait_until(lambda: client.status().connected)
         status = client.status()
-        assert status.connected
         assert status.error is None
         assert broadcaster.snapshot()["subscriber_count"] == 1
     finally:

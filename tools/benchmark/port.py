@@ -41,7 +41,7 @@ class PowerReading:
 class CanCounters:
     """Cumulative frame counters of the Pi's CAN owner, read from the status page (the bus itself cannot be tapped)."""
 
-    t: float  # client clock at the middle of the read
+    t: float  # client clock at the middle of the request
     f5_stream_frames: int  # frames the F5 pacer wrote from the planned stream
     relayed_frames: int  # every other write the owner relayed to the pacer (polls, holds, setup)
     rx_frames: int  # every frame received from the bus
@@ -62,6 +62,7 @@ class CanCounters:
     # a runtime that reads them for each page; an older one serves a status snapshot it does not refresh while a path runs.
     # None when the page did not say (taken as fresh).
     pacer_age_s: float | None = None
+    t_error_s: float = 0.0  # half the request: the runtime answered at some moment within this of t
 
 
 class GimbalPort(Protocol):

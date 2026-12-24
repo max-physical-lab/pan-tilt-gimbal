@@ -6,6 +6,7 @@ import time
 from pathlib import Path
 
 import pytest
+from waiting import wait_until
 
 from gimbalctl.hardware.power_monitor import (
     CONFIG_RELATIVE_PATH,
@@ -91,19 +92,12 @@ def make_monitor(device: FakeDevice, **kwargs) -> PowerMonitor:
     return PowerMonitor(load_power_config(ROOT / CONFIG_RELATIVE_PATH), device_factory=lambda bus, address: device, **kwargs)
 
 
-def wait_for(predicate, timeout: float = 2.0) -> None:
-    deadline = time.monotonic() + timeout
-    while not predicate():
-        assert time.monotonic() < deadline, "timed out"
-        time.sleep(0.01)
-
-
 def test_status_reports_all_channels_and_total() -> None:
     device = FakeDevice({})
     monitor = make_monitor(device, interval=0.01)
     monitor.start()
     try:
-        wait_for(lambda: monitor.status()["available"])
+        wait_until(lambda: monitor.status()["available"])
         status = monitor.status()
     finally:
         monitor.close()
@@ -126,8 +120,8 @@ def test_bus_error_becomes_unavailable_with_reason_and_recovers() -> None:
         device.registers = {0x01: 0, 0x02: raw(625), 0x03: 0, 0x04: raw(625), 0x05: 0, 0x06: raw(625)}
     monitor.start()
     try:
-        wait_for(lambda: not devices)  # first device failed and was replaced
-        wait_for(lambda: monitor.status()["available"])
+        wait_until(lambda: not devices)  # first device failed and was replaced
+        wait_until(lambda: monitor.status()["available"])
     finally:
         monitor.close()
 
@@ -146,7 +140,7 @@ def test_channel_watts_sums_the_named_channels_and_refuses_when_blind() -> None:
         monitor.channel_watts(("motor_1", "motor_2"))  # never sampled: blind, not zero
     monitor.start()
     try:
-        wait_for(lambda: monitor.status()["available"])
+        wait_until(lambda: monitor.status()["available"])
         channels = {c["id"]: c["watts"] for c in monitor.status()["channels"]}
         assert monitor.channel_watts(("motor_1", "motor_2")) == pytest.approx(channels["motor_1"] + channels["motor_2"])
         with pytest.raises(ValueError, match="not configured: motor_9"):
@@ -245,15 +239,15 @@ def test_update_settings_reconfigures_the_chip_without_restarting_and_reports_sa
     monitor = make_monitor(device, settings_path=path, bus_hz=400_000, interval=0.002)
     monitor.start()
     try:
-        wait_for(lambda: monitor.status()["available"])
+        wait_until(lambda: monitor.status()["available"])
         view = monitor.update_settings({"read_hz": 800})
         assert view["read_hz"] == 800 and view["config_word"] == "0x700f"
-        wait_for(lambda: 0x700F in device.words)
+        wait_until(lambda: 0x700F in device.words)
         assert load_power_rate(path).read_hz == 800
         with pytest.raises(ValueError):
             monitor.update_settings({"read_hz": 7})
         assert monitor.settings.read_hz == 800  # a rejected request changes nothing
-        wait_for(lambda: monitor.status()["sampling"]["cycles"] > 20)
+        wait_until(lambda: monitor.status()["sampling"]["cycles"] > 20)
         sampling = monitor.status()["sampling"]
     finally:
         monitor.close()
@@ -269,7 +263,7 @@ def test_bus_voltages_are_read_far_less_often_than_shunt_current() -> None:
     device.read_register = lambda register: (reads.append(register), original(register))[1]  # type: ignore[method-assign]
     monitor.start()
     try:
-        wait_for(lambda: monitor.status()["sampling"]["cycles"] > 100)
+        wait_until(lambda: monitor.status()["sampling"]["cycles"] > 100)
     finally:
         monitor.close()
     shunt = sum(1 for register in reads if register in (0x01, 0x03, 0x05))
@@ -282,7 +276,7 @@ def test_recent_samples_returns_a_bounded_window_of_shunt_counts() -> None:
     monitor = make_monitor(device, interval=0.002)
     monitor.start()
     try:
-        wait_for(lambda: monitor.status()["sampling"]["cycles"] > 30)
+        wait_until(lambda: monitor.status()["sampling"]["cycles"] > 30)
         window = monitor.recent_samples(10)
     finally:
         monitor.close()
@@ -342,7 +336,7 @@ def test_a_brief_stall_is_caught_up_but_a_long_one_reanchors_the_schedule() -> N
     monitor = make_monitor(device, bus_hz=400_000, settings=PowerRateSettings(read_hz=200), interval=0.002)
     monitor.start()
     try:
-        wait_for(lambda: monitor.status()["sampling"]["cycles"] > 150, timeout=5)
+        wait_until(lambda: monitor.status()["sampling"]["cycles"] > 150, timeout=5)
         sampling = monitor.status()["sampling"]
     finally:
         monitor.close()
@@ -358,7 +352,7 @@ def test_slow_channel_is_refreshed_at_the_slow_rate_while_fast_channels_are_read
     device.read_register = lambda register: (reads.append(register), original(register))[1]  # type: ignore[method-assign]
     monitor.start()
     try:
-        wait_for(lambda: monitor.status()["sampling"]["cycles"] > 100)
+        wait_until(lambda: monitor.status()["sampling"]["cycles"] > 100)
         status = monitor.status()
     finally:
         monitor.close()
@@ -381,7 +375,7 @@ def test_history_reports_every_channel_with_watts_equal_to_volts_times_amps() ->
     monitor = make_monitor(FakeDevice({}), interval=0.002)
     monitor.start()
     try:
-        wait_for(lambda: monitor.status()["sampling"]["cycles"] > 40)
+        wait_until(lambda: monitor.status()["sampling"]["cycles"] > 40)
         amps = monitor.history(window=60, max_points=20, since=None, signal="amps")
         watts = monitor.history(window=60, max_points=20, since=None, signal="watts")
     finally:
@@ -398,9 +392,9 @@ def test_history_cursor_returns_only_newer_rows() -> None:
     monitor = make_monitor(FakeDevice({}), interval=0.002)
     monitor.start()
     try:
-        wait_for(lambda: monitor.status()["sampling"]["cycles"] > 20)
+        wait_until(lambda: monitor.status()["sampling"]["cycles"] > 20)
         first = monitor.history(window=60, max_points=500, since=None, signal="amps")
-        wait_for(lambda: monitor.status()["sampling"]["cycles"] > len(first["t"]) + 20)
+        wait_until(lambda: monitor.status()["sampling"]["cycles"] > len(first["t"]) + 20)
         newer = monitor.history(window=60, max_points=500, since=first["cursor"], signal="amps")
     finally:
         monitor.close()
@@ -428,9 +422,9 @@ def test_a_history_failure_is_counted_and_never_stops_the_sampler() -> None:
     monitor._tiers.append = broken  # type: ignore[method-assign]
     monitor.start()
     try:
-        wait_for(lambda: monitor.status()["sampling"]["history_errors"] > 5)
+        wait_until(lambda: monitor.status()["sampling"]["history_errors"] > 5)
         cycles = monitor.status()["sampling"]["cycles"]
-        wait_for(lambda: monitor.status()["sampling"]["cycles"] > cycles + 10)
+        wait_until(lambda: monitor.status()["sampling"]["cycles"] > cycles + 10)
         assert monitor.status()["available"]
     finally:
         monitor.close()

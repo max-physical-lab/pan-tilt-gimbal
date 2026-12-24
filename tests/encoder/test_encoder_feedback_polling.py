@@ -10,12 +10,12 @@ from encoder.encoder_feedback_support import (
     FakeCanBus,
     _encoder_reply,
     _mark_disable_acknowledged_for_poll_test,
-    _wait_for,
 )
 from gimbalctl.can.codec import decode_raw_encoder
 from gimbalctl.can.errors import CanProtocolError
 from gimbalctl.can.frames import CanFrame
 from gimbalctl.encoder.feedback import EncoderFeedback
+from waiting import wait_until
 
 
 def test_polling_tracks_latest_samples_rate_and_backpressure() -> None:
@@ -28,7 +28,7 @@ def test_polling_tracks_latest_samples_rate_and_backpressure() -> None:
         assert first is not None
         assert feedback.request_poll(1) is None
         assert feedback.request_poll_attempt(1).reason == "response_pending"
-        _wait_for(lambda: feedback.latest(1) is not None)
+        wait_until(lambda: feedback.latest(1) is not None)
         first_sample = feedback.latest(1)
         assert first_sample is not None
         assert first_sample.source == "poll"
@@ -38,10 +38,10 @@ def test_polling_tracks_latest_samples_rate_and_backpressure() -> None:
 
         second = feedback.request_poll(1)
         assert second is not None
-        _wait_for(lambda: feedback.latest(1).sequence == 2)
+        wait_until(lambda: feedback.latest(1).sequence == 2)
         third = feedback.request_poll(1)
         assert third is not None
-        _wait_for(lambda: feedback.latest(1).sequence == 3)
+        wait_until(lambda: feedback.latest(1).sequence == 3)
 
         retained = feedback.samples(1)
         assert [sample.sequence for sample in retained] == [2, 3]
@@ -231,11 +231,11 @@ def test_timed_out_poll_is_quarantined_against_late_response() -> None:
     try:
         timed_out_ticket = feedback.request_poll(1)
         assert timed_out_ticket is not None
-        _wait_for(lambda: feedback.metrics().axes[1].poll_timeouts == 1)
+        wait_until(lambda: feedback.metrics().axes[1].poll_timeouts == 1)
         assert feedback.request_poll(1) is None
 
         bus.frames.put(_encoder_reply(1, 123))
-        _wait_for(lambda: feedback.latest(1) is not None)
+        wait_until(lambda: feedback.latest(1) is not None)
         late_sample = feedback.latest(1)
         assert late_sample.source == "late_poll_response"
         assert late_sample.request_sequence is None
@@ -253,7 +253,7 @@ def test_dispatcher_rejects_corrupt_encoder_frames_and_counts_them() -> None:
         valid = _encoder_reply(1, 123)
         invalid = CanFrame(1, valid.data[:-1] + bytes((valid.data[-1] ^ 0x01,)))
         bus.frames.put(invalid)
-        _wait_for(lambda: feedback.metrics().receive.invalid_frames == 1)
+        wait_until(lambda: feedback.metrics().receive.invalid_frames == 1)
         assert feedback.latest(1) is None
         with pytest.raises(CanProtocolError, match="checksum mismatch"):
             decode_raw_encoder(invalid)

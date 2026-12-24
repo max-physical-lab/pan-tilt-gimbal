@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import queue
 import threading
-import time
 
 from gimbalctl.can.errors import CanReceiveOwnershipError
 from gimbalctl.can.frames import CanFrame
@@ -105,15 +104,6 @@ class FakeCanBus:
             return self.frames.get(timeout=timeout)
         except queue.Empty:
             return None
-
-
-def _wait_for(predicate, timeout: float = 0.5) -> None:
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        if predicate():
-            return
-        time.sleep(0.002)
-    assert predicate(), "condition did not become true before deadline"
 
 
 def _mark_disable_acknowledged_for_poll_test(feedback: EncoderFeedback) -> None:

@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import queue
 import threading
-import time
 
 from gimbalctl.can.errors import CanReceiveOwnershipError
 from gimbalctl.can.frames import CanFrame
 from gimbalctl.can.owner_runtime import CanOwnerRuntime
+from waiting import wait_until
 
 
 def _encoder_reply(node_id: int, raw_counts: int) -> CanFrame:
@@ -118,15 +118,6 @@ def _mark_disable_acknowledged_for_poll_test(owner: CanOwnerRuntime) -> None:
     owner.bus.send_deadlines.clear()
 
 
-def _wait_until(predicate, *, timeout: float = 1.0) -> None:
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        if predicate():
-            return
-        time.sleep(0.001)
-    raise AssertionError("condition did not become true before deadline")
-
-
 def _auto_return_ack(node_id: int, parameter_code: int = 0x35) -> CanFrame:
     payload = bytes((0x01, parameter_code, 0x01))
     return CanFrame(node_id, payload + bytes(((node_id + sum(payload)) & 0xFF,)))
@@ -175,12 +166,6 @@ class DelayedRecoveryBus(FakeCanBus):
 
 
 def _wait_for_tx_waiters(owner: CanOwnerRuntime, *, positions: int, auto_return: int) -> None:
-    deadline = time.monotonic() + 0.5
-    while time.monotonic() < deadline:
-        if (
-            owner.tx._position_waiters == positions
-            and owner.tx._auto_return_waiters == auto_return
-        ):
-            return
-        time.sleep(0.001)
-    raise AssertionError("TX scheduler waiters did not reach the expected state")
+    wait_until(
+        lambda: owner.tx._position_waiters == positions and owner.tx._auto_return_waiters == auto_return
+    )

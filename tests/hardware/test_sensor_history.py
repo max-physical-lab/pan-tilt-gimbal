@@ -2,11 +2,11 @@ from __future__ import annotations
 
 import math
 import threading
-import time
 
 import pytest
 
 from gimbalctl.hardware.sensor_history import TieredHistory
+from waiting import polls
 
 
 def _fill(history: TieredHistory, seconds: float, hz: float, start: float = 1000.0, value=lambda t: t) -> float:
@@ -90,8 +90,7 @@ def test_a_read_during_heavy_appending_returns_consistent_rows() -> None:
     thread = threading.Thread(target=writer)
     thread.start()
     try:
-        deadline = time.monotonic() + 0.3
-        while time.monotonic() < deadline:
+        for _ in polls(0.3):
             result = history.read(window=60, max_points=200)
             times = result["t"]
             assert times == sorted(times)

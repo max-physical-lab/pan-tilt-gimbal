@@ -21,6 +21,7 @@ from gimbalctl.can.owner_runtime import (
     read_raw_encoder_observation,
     send_position_setpoint,
 )
+from waiting import wait_until
 
 
 def test_blocked_f5_is_not_bypassed_by_waiting_auto_return_write() -> None:
@@ -84,10 +85,7 @@ def test_f5_can_write_while_auto_return_waits_for_acknowledgement() -> None:
         )
     )
     config.start()
-    deadline = time.monotonic() + 0.5
-    while time.monotonic() < deadline and "0x01" not in bus.write_log:
-        time.sleep(0.001)
-    assert "0x01" in bus.write_log
+    wait_until(lambda: "0x01" in bus.write_log)
     try:
         owner.send_latest_position(
             node_id=1,

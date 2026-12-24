@@ -10,7 +10,6 @@ import socket
 import sys
 import termios
 import time
-from collections.abc import Iterator
 from contextlib import suppress
 from types import SimpleNamespace
 
@@ -45,23 +44,11 @@ from gimbalctl.can.bus import SlcanBus
 from gimbalctl.can.codec import absolute_motion_command, encode_slcan, mks_command, parse_slcan, speed_command
 from gimbalctl.can.frames import CanFrame
 from gimbalctl.can import f5_pacer_runner
+from waiting import polls
 
 # macOS has no B460800; the pty ignores the rate either way.
 PORTABLE_BAUD = 230400 if sys.platform == "darwin" else 460800
 MS = 1_000_000
-POLL_SECONDS = 0.002
-
-
-def polls(timeout: float) -> Iterator[None]:
-    """Pace a wait and end it after ``timeout`` seconds of polling, counted in polls instead of wall-clock time.
-
-    The job queue SIGSTOPs a whole test for up to minutes when its machine runs short of memory. A wall-clock deadline
-    passes meanwhile, and the wait would end before the child could act again.
-    """
-
-    for _ in range(round(timeout / POLL_SECONDS)):
-        yield
-        time.sleep(POLL_SECONDS)
 
 
 def f5_payload(node_id: int, counts: int) -> bytes:
@@ -394,7 +381,7 @@ def test_a_stop_of_the_whole_test_does_not_use_up_a_wait(monkeypatch, pipe_tty: 
             os.write(pipe_tty.write_fd, b"x\r")
             datagrams.child.send(b"x\r")
 
-    monkeypatch.setattr(sys.modules[__name__], "time", SimpleNamespace(monotonic=lambda: now[0], sleep=sleep))
+    monkeypatch.setattr("waiting.time", SimpleNamespace(monotonic=lambda: now[0], sleep=sleep))
     try:
         if wait == "receipts":
             assert _receipts_until(SimpleNamespace(drain_receipts=lambda: arrived[:]), 1) == [receipt]

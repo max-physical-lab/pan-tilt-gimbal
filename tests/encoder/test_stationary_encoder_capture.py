@@ -15,6 +15,7 @@ from gimbalctl.encoder.stationary_capture import (
     StationaryEncoderCaptureService,
     StationaryEncoderCaptureSession,
 )
+from waiting import wait_until
 
 
 class _Feedback:
@@ -133,21 +134,12 @@ def _service(tmp_path, owner_ref, *, ready=True):
     )
 
 
-def _wait_until(predicate, timeout=2.0):
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        if predicate():
-            return
-        time.sleep(0.002)
-    assert predicate()
-
-
 def test_stationary_capture_polls_existing_owner_and_seals_raw_frames(tmp_path) -> None:
     owner = _Owner()
     service = _service(tmp_path, [owner])
     started = service.start(poll_interval_ms=20)
     assert started.state == "capturing"
-    _wait_until(lambda: all(count >= 2 for count in owner.polls.values()))
+    wait_until(lambda: all(count >= 2 for count in owner.polls.values()))
     captured = service.finalize()
 
     assert captured.state == "completed"
@@ -194,7 +186,7 @@ def test_stationary_capture_archives_each_ticket_and_categorized_skip(tmp_path) 
     owner = CategorizedOwner()
     service = _service(tmp_path, [owner])
     started = service.start(poll_interval_ms=20)
-    _wait_until(lambda: all(count >= 2 for count in owner.polls.values()))
+    wait_until(lambda: all(count >= 2 for count in owner.polls.values()))
     result = service.finalize()
 
     assert result.poll_attempt_outcomes == {
@@ -229,7 +221,7 @@ def test_stationary_capture_keeps_exact_microsecond_interval_in_session_evidence
 
     assert started.poll_interval_us == 12_500
     assert started.poll_interval_ms is None
-    _wait_until(lambda: all(count >= 1 for count in owner.polls.values()))
+    wait_until(lambda: all(count >= 1 for count in owner.polls.values()))
     result = service.finalize()
 
     assert result.poll_interval_us == 12_500
@@ -274,7 +266,7 @@ def test_stationary_capture_exports_deadline_misses_without_catch_up_polling(tmp
     )
     started = session.start()
 
-    _wait_until(lambda: sum(session.status().poll_deadline_misses.values()) > 0)
+    wait_until(lambda: sum(session.status().poll_deadline_misses.values()) > 0)
     result = session.finalize()
 
     assert sum(owner.polls.values()) == 1
@@ -334,7 +326,7 @@ def test_failed_capture_with_unsealed_evidence_still_blocks_new_session(tmp_path
     owner = _FailingOwner()
     service = _service(tmp_path, [owner])
     started = service.start(poll_interval_ms=20)
-    _wait_until(lambda: service.status().state == "failed")
+    wait_until(lambda: service.status().state == "failed")
     failed = service.status()
 
     assert failed.evidence is not None
@@ -354,9 +346,9 @@ def test_owner_replacement_stops_polling_and_seals_partial_archive(tmp_path) -> 
     owners = [first]
     service = _service(tmp_path, owners)
     started = service.start(poll_interval_ms=20)
-    _wait_until(lambda: first.polls[1] > 0)
+    wait_until(lambda: first.polls[1] > 0)
     owners[0] = replacement
-    _wait_until(lambda: service.status().state == "failed")
+    wait_until(lambda: service.status().state == "failed")
     failed = service.finalize()
 
     assert failed.owner_identity_stable is False
@@ -372,7 +364,7 @@ def test_poll_scheduler_failure_cannot_be_finalized_as_complete(tmp_path) -> Non
     owner = _FailingOwner()
     service = _service(tmp_path, [owner])
     started = service.start(poll_interval_ms=20)
-    _wait_until(lambda: service.status().state == "failed")
+    wait_until(lambda: service.status().state == "failed")
 
     result = service.finalize()
 
@@ -478,7 +470,7 @@ def test_service_shutdown_cancellation_records_shutdown_reason(tmp_path) -> None
     owner = _Owner()
     service = _service(tmp_path, [owner])
     started = service.start(poll_interval_ms=20)
-    _wait_until(lambda: all(count >= 1 for count in owner.polls.values()))
+    wait_until(lambda: all(count >= 1 for count in owner.polls.values()))
 
     service.request_cancel_for_shutdown()
     result = service.cancel()

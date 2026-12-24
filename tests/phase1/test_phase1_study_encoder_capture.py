@@ -3,7 +3,6 @@ from __future__ import annotations
 from collections import deque
 import json
 import threading
-import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Mapping
@@ -19,6 +18,7 @@ from gimbalctl.phase1.archive.store import (
     Phase1StudyArchive,
 )
 from gimbalctl.phase1.encoder.capture import Phase1StudyEncoderCapture
+from waiting import wait_until
 
 
 def _sample(*, axis: int, sequence: int, received_at: float) -> EncoderSample:
@@ -102,15 +102,6 @@ def _capture(feedback: _FakeFeedback, archive: Phase1StudyArchive) -> Phase1Stud
 
 def _read_records(path: Path) -> list[dict[str, object]]:
     return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
-
-
-def _wait_for(predicate, *, timeout: float = 2.0) -> None:
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        if predicate():
-            return
-        time.sleep(0.002)
-    assert predicate()
 
 
 def test_capture_drains_over_200_hz_samples_in_global_receive_time_order(tmp_path: Path) -> None:
@@ -215,7 +206,7 @@ def test_queue_rejection_is_incomplete_and_persisted_when_queue_recovers(
     capture = _capture(feedback, archive)
 
     capture.start(after_sequence_by_axis={1: 0, 2: 0})
-    _wait_for(lambda: any(reason.startswith("archive append failed:") for reason in capture.result().incomplete_reasons))
+    wait_until(lambda: any(reason.startswith("archive append failed:") for reason in capture.result().incomplete_reasons))
     result = capture.close()
     manifest = archive.finalize(state="partial", reason="encoder capture reported an archive queue failure")
 
@@ -244,7 +235,7 @@ def test_writer_failure_stops_capture_and_reports_unarchivable_loss(tmp_path: Pa
     capture = _capture(feedback, archive)
 
     capture.start(after_sequence_by_axis={1: 0, 2: 0})
-    _wait_for(lambda: capture.result().fatal_error is not None)
+    wait_until(lambda: capture.result().fatal_error is not None)
     result = capture.close()
     manifest = archive.finalize(state="partial", reason="encoder capture detected archive writer failure")
 

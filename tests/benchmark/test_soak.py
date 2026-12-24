@@ -66,6 +66,15 @@ _FULL = [_reading(t, min(max(0, t - 1), 6) * 1000) for t in range(10)]
         pytest.param(_FULL[-2:], "cannot_verify", "fail", id="only-the-two-reads-after-the-path"),
         pytest.param([_reading(t, 0) for t in range(10)], "insufficient", "fail", id="nothing-sent"),
         pytest.param([_reading(t, min(t, 6) * 1000) for t in range(10)], "insufficient", "fail", id="first-second-sent-before-the-start"),
+        # a request that spans the start or the planned end places its count on neither side of it
+        pytest.param([_reading(0, 0), _reading(1.05, 0, t_error_s=0.1), _reading(7, 6000)], "cannot_verify", "fail", id="first-inside-may-predate-the-start"),
+        pytest.param([_reading(1, 0), _reading(6.95, 6000, t_error_s=0.1), _reading(9, 6000)], "cannot_verify", "fail", id="last-inside-may-follow-the-end"),
+        pytest.param([_reading(0, 0), _reading(0.95, 200, t_error_s=0.1), _reading(7, 6000)], "cannot_verify", "fail", id="last-before-may-follow-the-start"),
+        pytest.param([_reading(1, 0), _reading(7.05, 5800, t_error_s=0.1), _reading(9, 6000)], "cannot_verify", "fail", id="first-after-may-predate-the-end"),
+        pytest.param(
+            [_reading(0, 0), _reading(1.1, 0, t_error_s=0.05), _reading(6.9, 5900, t_error_s=0.05), _reading(9, 6000)],
+            "sufficient", "pass", id="reads-that-lie-wholly-inside-the-path-count",
+        ),
     ],
 )
 def test_only_frames_the_readings_place_inside_the_path_count_for_it(readings, delivery, verdict) -> None:

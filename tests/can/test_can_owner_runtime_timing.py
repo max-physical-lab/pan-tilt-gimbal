@@ -15,10 +15,10 @@ from can.can_owner_runtime_support import (
     _mark_disable_acknowledged_for_poll_test,
     _position_reply,
     _wait_for_tx_waiters,
-    _wait_until,
 )
 from gimbalctl.can.frames import CanFrame
 from gimbalctl.can.owner_runtime import CanOwnerRuntime
+from waiting import wait_until
 
 
 def test_owner_shares_injected_clock_across_tx_deadline_rx_quarantine_and_encoder_age() -> None:
@@ -90,7 +90,7 @@ def test_synchronous_can_read_frames_retain_dispatcher_request_and_receive_times
     thread = threading.Thread(target=request)
     thread.start()
     try:
-        _wait_until(lambda: bool(bus.sent))
+        wait_until(lambda: bool(bus.sent))
         clock.advance(0.125)
         bus.frames.put(_position_reply(1, 123_456))
         result = response.get(timeout=1.0)

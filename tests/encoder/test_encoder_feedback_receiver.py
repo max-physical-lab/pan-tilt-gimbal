@@ -7,12 +7,13 @@ import threading
 import time
 
 import pytest
-from encoder.encoder_feedback_support import FakeCanBus, _reply, _wait_for
+from encoder.encoder_feedback_support import FakeCanBus, _reply
 from gimbalctl.can import bus_io
 from gimbalctl.can.codec import encode_slcan, mks_command
 from gimbalctl.can.errors import CanReceiveOwnershipError, GimbalCanError
 from gimbalctl.can.frames import CanFrame
 from gimbalctl.encoder.feedback import EncoderFeedback
+from waiting import wait_until
 
 
 def test_unconfirmed_disable_keeps_rx_owned_and_can_be_retried() -> None:
@@ -40,7 +41,7 @@ def test_sync_request_api_routes_through_dispatcher_and_preserves_readback_api()
             1, expected_code=0x32, write_timeout=0.02
         )
         assert requested_at > 0
-        _wait_for(lambda: feedback.dispatcher.poll_speed_readback(1) is not None)
+        wait_until(lambda: feedback.dispatcher.poll_speed_readback(1) is not None)
 
         reply = feedback.dispatcher.request_many(
             CanFrame(1, mks_command(1, 0x3A)), expected_code=0x3A, timeout=0.1
@@ -89,20 +90,10 @@ def test_only_one_receive_owner_can_read_and_sync_bus_api_routes_to_it(monkeypat
             bus.receive(0)
 
         bus.start_speed_readback(1, write_timeout=0.02)
-        speed_readback = None
-        deadline = time.monotonic() + 0.1
-        while speed_readback is None and time.monotonic() < deadline:
-            speed_readback = bus.poll_speed_readback(1)
-            time.sleep(0.001)
-        assert speed_readback is not None and speed_readback.rpm == 0
+        assert wait_until(lambda: bus.poll_speed_readback(1)).rpm == 0
 
         bus.start_encoder_readback(1, write_timeout=0.02)
-        encoder_readback = None
-        deadline = time.monotonic() + 0.1
-        while encoder_readback is None and time.monotonic() < deadline:
-            encoder_readback = bus.poll_encoder_readback(1)
-            time.sleep(0.001)
-        assert encoder_readback is not None and encoder_readback.axis == 0
+        assert wait_until(lambda: bus.poll_encoder_readback(1)).axis == 0
 
         speed = bus.read_speed(1, timeout=0.1, collect_window=0)
         assert speed.rpm == 0

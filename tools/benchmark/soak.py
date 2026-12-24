@@ -142,10 +142,10 @@ def analyze_soak(record: dict[str, Any]) -> dict[str, Any]:
 def _f5_delivery(record: dict[str, Any], wanted: float) -> dict[str, Any]:
     """What the pacer's cumulative frame counter proves about the F5 frames sent between the path's start and planned end.
 
-    A reading shows the counter as it stood ``pacer_age_s`` before its query time ``t``: an older runtime serves
-    it from a stale snapshot (a reading without that age is taken as fresh). Frames counted between a reading dated at or after the start
-    and one at or before the end were sent inside the path (``lower``); frames counted between the last reading at or
-    before the start and the first at or after the end may have been (``upper``). An ``upper`` short of the need fails the
+    A reading shows the counter as it stood ``pacer_age_s`` before its query time ``t``, give or take ``t_error_s``: an older
+    runtime serves it from a stale snapshot (a reading without that age is taken as fresh). Frames counted between a reading taken
+    surely at or after the start and one surely at or before the end were sent inside the path (``lower``); frames counted between the
+    last reading surely at or before the start and the first surely at or after the end may have been (``upper``). An ``upper`` short of the need fails the
     path and a ``lower`` that reaches it passes. In between, frames no reading places before, inside or after the path
     would decide, so delivery cannot be verified, and an unverified stream fails the soak.
     """
@@ -154,28 +154,29 @@ def _f5_delivery(record: dict[str, Any], wanted: float) -> dict[str, Any]:
     need = F5_DELIVERY_MIN * wanted
     result: dict[str, Any] = {"verdict": "cannot_verify", "wanted": round(wanted), "lower": None, "upper": None, "inside_s": None, "reason": None}
     reads = sorted(
-        (float(c["t"]) - float(c.get("pacer_age_s") or 0.0), int(c["f5_stream_frames"]), c.get("pacer_age_s") is not None)
+        (float(c["t"]) - float(c.get("pacer_age_s") or 0.0), float(c.get("t_error_s") or 0.0), int(c["f5_stream_frames"]), c.get("pacer_age_s") is not None)
         for c in record.get("can_counters") or []
     )
+    earliest, latest = [t - error for t, error, *_ in reads], [t + error for t, error, *_ in reads]
     if start is None or end is None or not reads:
         why = "the run marks no path start and planned end to place the frame counter in" if reads else "the runtime's frame counters were not read"
         return result | {"reason": f"the F5 stream cannot be verified: {why}"}
-    before = [i for i, (t, *_) in enumerate(reads) if t <= start]
-    after = [i for i, (t, *_) in enumerate(reads) if t >= end]
-    first_in = next((i for i, (t, *_) in enumerate(reads) if t >= start), len(reads))
-    last_in = max((i for i, (t, *_) in enumerate(reads) if t <= end), default=-1)
-    bracket = [frames for _, frames, _ in reads[before[-1] if before else 0:after[0] + 1 if after else len(reads)]]
+    before = [i for i, t in enumerate(latest) if t <= start]
+    after = [i for i, t in enumerate(earliest) if t >= end]
+    first_in = next((i for i, t in enumerate(earliest) if t >= start), len(reads))
+    last_in = max((i for i, t in enumerate(latest) if t <= end), default=-1)
+    bracket = [frames for _, _, frames, _ in reads[before[-1] if before else 0:after[0] + 1 if after else len(reads)]]
     if any(later < earlier for earlier, later in zip(bracket, bracket[1:])):
         return result | {"reason": "the F5 stream cannot be verified: the pacer's frame counter went backwards around the path (the CAN owner restarted)"}
     if before and after:
-        result["upper"] = reads[after[0]][1] - reads[before[-1]][1]
+        result["upper"] = reads[after[0]][2] - reads[before[-1]][2]
     if first_in <= last_in:
-        result["lower"] = reads[last_in][1] - reads[first_in][1]
-        result["inside_s"] = [round(reads[first_in][0] - start, 3), round(reads[last_in][0] - start, 3)]
+        result["lower"] = reads[last_in][2] - reads[first_in][2]
+        result["inside_s"] = [round(earliest[first_in] - start, 3), round(latest[last_in] - start, 3)]
     lower, upper = result["lower"], result["upper"]
     if upper is not None and upper < need:
-        lead, lag = start - reads[before[-1]][0], reads[after[0]][0] - end
-        undated = "" if reads[after[0]][2] else "; taken as the counter at their query time: the record does not say how old each counter snapshot was"
+        lead, lag = start - latest[before[-1]], earliest[after[0]] - end
+        undated = "" if reads[after[0]][3] else "; taken as the counter at their query time: the record does not say how old each counter snapshot was"
         return result | {"verdict": "insufficient", "reason": (
             f"the pacer sent at most {upper} F5 frames during the path, {100.0 * upper / wanted:.1f} % of the {wanted:.0f} it needs "
             f"(counted between readings dated {lead:.2f} s before its start and {lag:.2f} s after its planned end{undated})"

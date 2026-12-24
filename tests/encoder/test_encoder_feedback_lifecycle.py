@@ -8,12 +8,12 @@ from encoder.encoder_feedback_support import (
     _encoder_reply,
     _mark_disable_acknowledged_for_poll_test,
     _reply,
-    _wait_for,
 )
 from gimbalctl.can.codec import auto_return_command, decode_auto_return_ack
 from gimbalctl.can.errors import CanProtocolError, CanTimeout
 from gimbalctl.can.frames import AutoReturnAckStatus, CanFrame
 from gimbalctl.encoder.feedback import EncoderFeedback
+from waiting import wait_until
 
 
 def test_auto_return_command_and_ack_protocol() -> None:
@@ -53,7 +53,7 @@ def test_startup_unknown_blocks_polling_and_does_not_claim_encoder_source() -> N
         assert bus.sent == []
 
         bus.frames.put(_encoder_reply(1, 123))
-        _wait_for(lambda: feedback.latest(1) is not None)
+        wait_until(lambda: feedback.latest(1) is not None)
         sample = feedback.latest(1)
         assert sample is not None
         assert sample.source == "unknown"
@@ -75,7 +75,7 @@ def test_power_cycle_invalidates_state_and_discards_any_poll_ticket() -> None:
         assert ticket is not None
         feedback.mark_auto_return_unknown()
         bus.frames.put(_encoder_reply(1, 456))
-        _wait_for(lambda: feedback.latest(1) is not None)
+        wait_until(lambda: feedback.latest(1) is not None)
         sample = feedback.latest(1)
         assert sample is not None and sample.source == "unknown"
         metrics = feedback.metrics().axes[1]
