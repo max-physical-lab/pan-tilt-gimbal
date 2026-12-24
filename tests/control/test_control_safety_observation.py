@@ -7,7 +7,7 @@ from contextlib import contextmanager
 from types import SimpleNamespace
 
 import pytest
-from control.control_safety_support import bare_state, speed_state_with_fake_bus
+from control.control_safety_support import bare_state, claimed, speed_state_with_fake_bus
 from control_runtime.state_constants import (
     AXES,
     OFFLINE_AXIS_PROBE_TIMEOUT,
@@ -145,7 +145,7 @@ def test_repeated_speed_readback_loss_attempts_stop_but_keeps_power_on() -> None
     stops: list[dict[str, object]] = []
     state._stop_and_hold_power = lambda *args, **kwargs: stops.append(kwargs) or (False, {})
 
-    results = [state._set_speed(1, 120) for _ in range(SPEED_VERIFY_FAILURE_LIMIT)]
+    results = [state._set_speed(1, 120, operator_claim=claimed(state)) for _ in range(SPEED_VERIFY_FAILURE_LIMIT)]
 
     assert [result["status"] for result in results[:-1]] == ["degraded"] * (SPEED_VERIFY_FAILURE_LIMIT - 1)
     assert results[-1]["status"] == "speed_verification_stop_unconfirmed"
@@ -171,7 +171,7 @@ def test_threshold_prefers_verified_stop_and_keeps_power_on() -> None:
             return SimpleNamespace(rpm=0)
 
     state = speed_state_with_fake_bus(LossThenZero())
-    result = [state._set_speed(1, 120) for _ in range(SPEED_VERIFY_FAILURE_LIMIT)][-1]
+    result = [state._set_speed(1, 120, operator_claim=claimed(state)) for _ in range(SPEED_VERIFY_FAILURE_LIMIT)][-1]
 
     assert result["status"] == "speed_verification_stopped"
     assert result["recovery"] == "verified_zero_motor_power_kept_on"

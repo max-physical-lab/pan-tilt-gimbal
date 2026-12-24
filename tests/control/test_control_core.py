@@ -69,7 +69,7 @@ class FakeState:
         self.calls.append(("motion_latest_pose", waypoints))
         return {"status": "accepted", "path": {"supersedes_active_path": True}}
 
-    def set_speed(self, node_id, speed_rpm, *, request_id=None, client=None, start_by):
+    def set_speed(self, node_id, speed_rpm, *, request_id=None, client=None, start_by, operator_claim):
         self.calls.append(("speed", node_id, speed_rpm, request_id, client))
         return {"status": "ok", "requested_speed_rpm": speed_rpm}
 
@@ -77,7 +77,7 @@ class FakeState:
         self.calls.append(("heartbeat", node_id, speed_rpm, generation))
         return {"status": "renewed"}
 
-    def set_platform_angular_velocity_rad_s(self, node_id, rate, *, request_id=None, client=None, f6_command=None, start_by):
+    def set_platform_angular_velocity_rad_s(self, node_id, rate, *, request_id=None, client=None, f6_command=None, start_by, operator_claim):
         self.calls.append(("speed_rate", node_id, rate, request_id, client, f6_command.motor_rpm))
         return {"status": "ok", "requested_angular_velocity_rad_s": rate}
 

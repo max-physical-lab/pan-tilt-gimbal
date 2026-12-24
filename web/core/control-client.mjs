@@ -145,7 +145,7 @@ export function createGimbalControlApiClient({fetchImpl = (...args) => fetch(...
             : legacyControlMutation && outcomeUnknown
               ? '；舊版控制服務沒有防重送保護，請先讀取現況，不要盲目重送。'
               : outcomeUnknown ? '；操作結果未確認，請先讀取目前狀態，再決定是否重試。' : '';
-        throw new Error(`${data.message || data.error || `HTTP ${response.status}`}${explanation}`);
+        throw Object.assign(new Error(`${data.message || data.error || `HTTP ${response.status}`}${explanation}`), {reason: data.reason});
       }
       if (protectedControlMutation) pendingMutationKeys.delete(fingerprint);
       return data;
@@ -182,10 +182,10 @@ export function createGimbalControlApiClient({fetchImpl = (...args) => fetch(...
         emergencyStopKeys.set(nodeId, key);
         headers['Idempotency-Key'] = key;
       }
-      fetchImpl('/api/motor/speed', {
+      fetchImpl('/api/motor/stop', {
         method: 'POST',
         headers,
-        body: JSON.stringify({node_id: nodeId, speed_rpm: 0}),
+        body: JSON.stringify({node_id: nodeId}),
         keepalive: true,
         credentials: 'same-origin',
       }).catch(() => {});

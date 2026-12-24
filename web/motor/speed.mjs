@@ -4,17 +4,20 @@ import {gearRatio, sliderToRadS} from './speed-math.mjs';
 const HEARTBEAT_MS = 500;
 const MIN_INTERVAL_MS = 50;
 const COMMAND_TIMEOUT_MS = 2500;
+const NOT_OPERATOR = new Set(['not_axis_operator', 'operator_claim_changed']);
 
 const blankState = () => ({
   desired: null, timer: null, inFlight: false, inFlightRequest: null, inFlightValue: null,
   heartbeatTimer: null, leaseGeneration: null, leaseSpeed: null, lastCommandStartedAt: null,
-  commandRevision: 0, suppressNextFlush: false, lastCommandAt: 0,
+  commandRevision: 0, operatorClaim: null, suppressNextFlush: false, lastCommandAt: 0,
 });
 
 /**
  * Mode A: per-axis angular-rate commands under a server lease. A command goes out at most every
  * 50 ms, only the newest value queues behind one in flight, and a 500 ms heartbeat renews the
- * lease; the server expiring or superseding it zeroes the intent here.
+ * lease; the server expiring or superseding it zeroes the intent here. The first rate claims the
+ * axis from whoever the last status page named; losing it drops the intent without a stop, which
+ * would halt the operator who took over. Moving the slider again claims it back.
  */
 export function createSpeedController({model, isBlocked, onTarget, onReset}) {
   const states = new Map(AXIS_IDS.map(id => [id, blankState()]));
@@ -36,6 +39,7 @@ export function createSpeedController({model, isBlocked, onTarget, onReset}) {
     state.timer = null;
     state.leaseSpeed = null;
     state.leaseGeneration = null;
+    state.operatorClaim = null;
     stopHeartbeat(id);
     onReset(id);
     onTarget(id, 0);
@@ -90,6 +94,22 @@ export function createSpeedController({model, isBlocked, onTarget, onReset}) {
     } else dropLease(id, state);
   }
 
+  const post = (path, body) => model.call(path, {method: 'POST', body: JSON.stringify(body)}, COMMAND_TIMEOUT_MS);
+
+  /** Send one rate; a rate that starts motion says who sends it and until when it is worth starting. */
+  async function sendRate(id, state, rate) {
+    const command = {node_id: id, angular_velocity_rad_s: rate};
+    if (rate === 0) return post('/api/motor/speed', command);
+    const wait = {wait_seconds: COMMAND_TIMEOUT_MS / 1000};
+    if (!state.operatorClaim) {
+      const replaces = model.snapshot.get().leases?.[id]?.operator_claim ?? null;
+      const {operator_claim: claim} = await post('/api/motor/speed/claim', {node_id: id, replaces, ...wait});
+      if (Number(state.desired) === 0) return {}; // stopped while the claim was on its way
+      state.operatorClaim = claim;
+    }
+    return post('/api/motor/speed', {...command, ...wait, operator_claim: state.operatorClaim});
+  }
+
   async function flush(id, heartbeat = false) {
     const state = states.get(id);
     if (isBlocked(id)) return revoke(id);
@@ -102,10 +122,9 @@ export function createSpeedController({model, isBlocked, onTarget, onReset}) {
     const revisionAtStart = state.commandRevision;
     const leaseAtStart = state.leaseGeneration;
     try {
-      const request = model.call(heartbeat ? '/api/motor/speed/heartbeat' : '/api/motor/speed', {
-        method: 'POST',
-        body: JSON.stringify({node_id: id, angular_velocity_rad_s: value, ...(heartbeat ? {lease_generation: state.leaseGeneration} : value === 0 ? {} : {wait_seconds: COMMAND_TIMEOUT_MS / 1000})}),
-      }, COMMAND_TIMEOUT_MS);
+      const request = heartbeat
+        ? post('/api/motor/speed/heartbeat', {node_id: id, angular_velocity_rad_s: value, lease_generation: state.leaseGeneration})
+        : sendRate(id, state, value);
       state.inFlightRequest = request;
       const result = await request;
       const current = heartbeat
@@ -113,7 +132,10 @@ export function createSpeedController({model, isBlocked, onTarget, onReset}) {
         : state.commandRevision === revisionAtStart && state.desired === value;
       if (current) (heartbeat ? applyHeartbeat : applyCommand)(id, state, value, result);
     } catch (error) {
-      if (!heartbeat) model.show(error.message || '速度控制暫時無回應', 'error');
+      if (NOT_OPERATOR.has(error.reason)) {
+        revoke(id);
+        model.show('此軸已由其他操作者接手或已被停止；重新操作滑桿即可接手', 'warning');
+      } else if (!heartbeat) model.show(error.message || '速度控制暫時無回應', 'error');
     } finally {
       state.inFlight = false;
       state.inFlightRequest = null;

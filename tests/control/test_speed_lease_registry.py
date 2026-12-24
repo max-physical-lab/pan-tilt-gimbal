@@ -54,11 +54,13 @@ def test_expired_axes_and_safety_payload_use_one_snapshot_time() -> None:
             "active": True,
             "remaining_seconds": 1.0,
             "last_command_age_seconds": 0.5,
+            "operator_claim": None,
         },
         "2": {
             "active": False,
             "remaining_seconds": 0.0,
             "last_command_age_seconds": None,
+            "operator_claim": None,
         },
     }
 

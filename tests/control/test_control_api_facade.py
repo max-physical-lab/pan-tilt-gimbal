@@ -147,7 +147,7 @@ def test_motor_speed_route_passes_exact_request_identity_once() -> None:
 
     reply = facade.post(
         "/api/motor/speed",
-        {"node_id": "1", "speed_rpm": "125", "wait_seconds": 2},
+        {"node_id": "1", "speed_rpm": "125", "wait_seconds": 2, "operator_claim": "c1"},
         "speed-req-abc",
         "100.64.0.8",
     )
@@ -161,6 +161,7 @@ def test_motor_speed_route_passes_exact_request_identity_once() -> None:
                 "client": "100.64.0.8",
                 "angular_velocity_rad_s": pytest.approx(125 * 2 * 3.141592653589793 / 360),
                 "wait_seconds": 2.0,
+                "operator_claim": "c1",
             },
             "speed-req-abc",
         )
@@ -201,6 +202,12 @@ def test_motor_speed_route_passes_canonical_platform_rate_unchanged() -> None:
             {"node_id": 2, "target_degrees": 45.5, "wait_seconds": 2.0},
             "motion.target",
             {"node_id": 2, "target_degrees": 45.5, "wait_seconds": 2.0},
+        ),
+        (
+            "/api/motor/speed/claim",
+            {"node_id": 1, "replaces": None, "wait_seconds": 2.0},
+            "motor.speed_claim",
+            {"node_id": 1, "replaces": None, "wait_seconds": 2.0},
         ),
         (
             "/api/motion/position/stop",

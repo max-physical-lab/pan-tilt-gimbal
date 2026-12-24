@@ -81,14 +81,15 @@ const {{createSpeedController}} = await load('speed.mjs');
 const calls = [];
 let blocked = false;
 const model = {{
-  snapshot: {{get: () => ({{axes: {{}}}})}}, show() {{}}, api: {{clearEmergencyStopKey() {{}}}},
-  call: async (path, options) => {{ calls.push([path, JSON.parse(options.body)]); return {{status: 'ok', lease_generation: 7}}; }},
+  snapshot: {{get: () => ({{axes: {{}}, leases: {{1: {{operator_claim: 'theirs'}}}}}})}}, show() {{}}, api: {{clearEmergencyStopKey() {{}}}},
+  call: async (path, options) => {{ calls.push([path, JSON.parse(options.body)]); return path.endsWith('/claim') ? {{status: 'ok', operator_claim: 'mine'}} : {{status: 'ok', lease_generation: 7}}; }},
 }};
 const resets = [];
 const speed = createSpeedController({{model, isBlocked: () => blocked, onTarget() {{}}, onReset: id => resets.push(id)}});
 assert.equal(speed.command(1, 0.5), true);
 await sleep(120);
-assert.deepEqual(calls[0], ['/api/motor/speed', {{node_id: 1, angular_velocity_rad_s: 0.5, wait_seconds: 2.5}}]);
+assert.deepEqual(calls[0], ['/api/motor/speed/claim', {{node_id: 1, replaces: 'theirs', wait_seconds: 2.5}}]);
+assert.deepEqual(calls[1], ['/api/motor/speed', {{node_id: 1, angular_velocity_rad_s: 0.5, wait_seconds: 2.5, operator_claim: 'mine'}}]);
 await sleep(600);
 const beat = calls.find(([path]) => path.endsWith('/heartbeat'));
 assert.deepEqual(beat[1], {{node_id: 1, angular_velocity_rad_s: 0.5, lease_generation: 7}});
@@ -99,6 +100,48 @@ const sent = calls.length;
 await sleep(700);
 assert.equal(calls.length, sent, 'no heartbeat after the intent is revoked');
 speed.revoke(1);
+
+// losing the axis: the intent goes, no stop is sent (it would halt the new operator), the next rate claims again
+{{
+  const sent = [];
+  const notices = [];
+  let lost = false;
+  const shared = {{...model, show: text => notices.push(text), call: async (path, options) => {{
+    sent.push([path, JSON.parse(options.body)]);
+    if (path.endsWith('/claim')) {{ lost = false; return {{operator_claim: 'mine'}}; }}
+    if (lost) throw Object.assign(new Error('refused'), {{reason: 'not_axis_operator'}});
+    return {{status: 'ok', lease_generation: 7}};
+  }}}};
+  const mine = createSpeedController({{model: shared, isBlocked: () => false, onTarget() {{}}, onReset() {{}}}});
+  mine.command(1, 0.5);
+  await sleep(100);
+  mine.command(1, 0.6);
+  await sleep(100);
+  assert.equal(sent.filter(([path]) => path.endsWith('/claim')).length, 1, 'one claim serves the whole gesture');
+  lost = true;
+  mine.command(1, 0.7);
+  await sleep(700);
+  assert.equal(sent.length, 4, 'nothing follows the refused rate');
+  assert.equal(mine.hasIntent(1), false);
+  assert.match(notices.at(-1), /其他操作者/);
+  mine.command(1, 0.2);
+  await sleep(100);
+  assert.deepEqual(sent.slice(4).map(([path]) => path), ['/api/motor/speed/claim', '/api/motor/speed']);
+  mine.revoke(1);
+}}
+// a stop while the claim is on its way: the rate behind it is never sent
+{{
+  const sent = [];
+  let answer;
+  const slow = {{...model, call: path => {{ sent.push(path); return new Promise(resolve => {{ answer = resolve; }}); }}}};
+  const mine = createSpeedController({{model: slow, isBlocked: () => false, onTarget() {{}}, onReset() {{}}}});
+  mine.command(1, 0.5);
+  await sleep(50);
+  mine.revoke(1);
+  answer({{operator_claim: 'mine'}});
+  await sleep(100);
+  assert.deepEqual(sent, ['/api/motor/speed/claim']);
+}}
 
 // diagnosis: the wedged encoder service and a silent bus are named, and a healthy page says nothing
 const {{diagnose, readinessReason}} = await load('diagnose.mjs');

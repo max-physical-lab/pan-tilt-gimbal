@@ -14,7 +14,7 @@ from control_runtime.state_constants import (
 from control_runtime.state_helpers import _validate_axis
 from gimbalctl.can.errors import GimbalCanError
 from gimbalctl.motion.axis_calibration import motor_rpm_to_platform_degrees_per_second
-from gimbalctl.motion.value_types import refuse_expired
+from gimbalctl.motion.value_types import CommandRefused, refuse_expired
 from gimbalctl.motion.speed_units import F6SpeedCommand, motor_rpm_to_platform_rad_s, platform_rad_s_to_f6
 
 
@@ -30,6 +30,7 @@ class ApiStateSpeedCommandsMixin:
         client: str | None = None,
         acceleration: int = SPEED_ACCELERATION,
         start_by: float | None = None,
+        operator_claim: str | None = None,
     ) -> dict[str, Any]:
         """Compatibility entry point for callers that still provide motor RPM."""
         if isinstance(speed_rpm, bool) or not isinstance(speed_rpm, int):
@@ -42,7 +43,22 @@ class ApiStateSpeedCommandsMixin:
             client=client,
             acceleration=acceleration,
             start_by=start_by,
+            operator_claim=operator_claim,
         )
+
+    def claim_speed_operator(
+        self, node_id: int, *, replaces: str | None, start_by: float | None = None
+    ) -> dict[str, Any]:
+        """Hand the axis to a new operator, who names the claim they saw on the status page."""
+
+        _validate_axis(node_id)
+        refuse_expired(start_by)
+        claim = self.speed_lease_registry.take_over(node_id, replaces)
+        if claim is None:
+            raise CommandRefused(
+                "operator_claim_changed", "the axis has changed hands since this claim was made; read the status and claim again"
+            )
+        return {"status": "ok", "node_id": node_id, "operator_claim": claim}
 
     def _set_speed(
         self,
@@ -54,6 +70,7 @@ class ApiStateSpeedCommandsMixin:
         client: str | None = None,
         acceleration: int = SPEED_ACCELERATION,
         start_by: float | None = None,
+        operator_claim: str | None = None,
     ) -> dict[str, Any]:
         _validate_axis(node_id)
         if requested_angular_velocity_rad_s is None:
@@ -76,6 +93,10 @@ class ApiStateSpeedCommandsMixin:
                 "requested_speed_rpm": speed_rpm,
                 "reason": "motor_power_gpio17_is_off",
             }
+        if speed_rpm != 0 and not self.speed_lease_registry.is_operator(node_id, operator_claim):
+            raise CommandRefused(
+                "not_axis_operator", "another operator took this axis over or it was stopped; claim it before commanding a speed"
+            )
         generation = self._claim_speed(node_id)
         with self._can_enabled_lock:
             can_enabled = self._can_enabled_cache[node_id]
@@ -403,4 +424,5 @@ class ApiStateSpeedCommandsMixin:
         }
 
     def stop(self, node_id: int) -> dict[str, Any]:
+        self.speed_lease_registry.end_claim(node_id)  # a speed still on its way must not start the axis again
         return self.set_speed(node_id, 0)

@@ -639,6 +639,7 @@ class ApiState(
         acceleration: int = SPEED_ACCELERATION,
         f6_command: F6SpeedCommand | None = None,
         start_by: float | None = None,
+        operator_claim: str | None = None,
     ) -> dict[str, Any]:
         """Set an F6 speed using the public platform-side rad/s unit."""
         command = f6_command or platform_rad_s_to_f6(node_id, angular_velocity_rad_s)
@@ -666,6 +667,7 @@ class ApiState(
                     client=client,
                     acceleration=acceleration,
                     start_by=start_by,
+                    operator_claim=operator_claim,
                 )
         except (GimbalCanError, GpioError, OSError, ValueError) as exc:
             self._speed_trace.record_command(
@@ -1154,6 +1156,7 @@ class Handler(BaseHTTPRequestHandler):
                         raise ValueError("action must be 'start' or 'cancel'")
             elif path in {
                 "/api/motor/speed",
+                "/api/motor/speed/claim",
                 "/api/motor/speed/heartbeat",
                 "/api/motor/stop",
                 "/api/motor/zero",
@@ -1178,7 +1181,7 @@ class Handler(BaseHTTPRequestHandler):
                         speed_rpm = f6_command.motor_rpm
                 start_by = (
                     request_deadline(self._active_request_id, payload)
-                    if path == "/api/motor/speed" and speed_rpm != 0
+                    if path == "/api/motor/speed/claim" or (path == "/api/motor/speed" and speed_rpm != 0)
                     else None
                 )
 
@@ -1192,8 +1195,11 @@ class Handler(BaseHTTPRequestHandler):
                                 client=client,
                                 f6_command=f6_command,
                                 start_by=start_by,
+                                operator_claim=payload.get("operator_claim"),
                             )
                         raise ValueError("speed request was not normalized")
+                    if path == "/api/motor/speed/claim":
+                        return self.state.claim_speed_operator(node_id, replaces=payload["replaces"], start_by=start_by)
                     if path == "/api/motor/speed/heartbeat":
                         if canonical_rate is not None:
                             return self.state.renew_platform_speed_lease_rad_s(

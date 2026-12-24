@@ -10,7 +10,8 @@ import math
 import threading
 import time
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from uuid import uuid4
 
 
 @dataclass(frozen=True)
@@ -23,6 +24,8 @@ class SpeedLease:
     expires_at: float = 0.0
     heartbeat_at: float = 0.0
     last_command_at: float = 0.0
+    # Who may command a speed; None after anything but its holder took the axis over or stopped it.
+    operator_claim: str | None = None
 
 
 class SpeedLeaseRegistry:
@@ -53,16 +56,30 @@ class SpeedLeaseRegistry:
         with self._lock:
             state = self._require(axis)
             generation = state.generation + 1
-            self._axes[axis] = SpeedLease(
-                generation=generation,
-                angular_velocity_rad_s=state.angular_velocity_rad_s,
-                speed_rpm=state.speed_rpm,
-                expires_at=state.expires_at,
-                heartbeat_at=state.heartbeat_at,
-                last_command_at=state.last_command_at,
-            )
+            self._axes[axis] = replace(state, generation=generation)
             return generation
 
+    def take_over(self, axis: int, replaces: str | None) -> str | None:
+        """Give the axis to a new operator and return their claim; None when ``replaces`` is not the claim it has.
+
+        The new generation silences the previous operator's heartbeat, so their motion ends with its lease.
+        """
+
+        with self._lock:
+            state = self._require(axis)
+            if state.operator_claim != replaces:
+                return None
+            claim = uuid4().hex
+            self._axes[axis] = replace(state, generation=state.generation + 1, operator_claim=claim)
+            return claim
+
+    def end_claim(self, axis: int) -> None:
+        with self._lock:
+            self._axes[axis] = replace(self._require(axis), operator_claim=None)
+
+    def is_operator(self, axis: int, claim: str | None) -> bool:
+        with self._lock:
+            return claim is not None and self._require(axis).operator_claim == claim
 
     def supersede_many_with_zero(
         self, axes: Iterable[int], *, now: float | None = None
@@ -113,6 +130,7 @@ class SpeedLeaseRegistry:
                 else 0.0,
                 heartbeat_at=state.heartbeat_at,
                 last_command_at=now,
+                operator_claim=state.operator_claim,
             )
 
     def clear(self, axes: Iterable[int]) -> None:
@@ -157,6 +175,7 @@ class SpeedLeaseRegistry:
                         if not state.last_command_at
                         else round(max(0.0, now - state.last_command_at), 3)
                     ),
+                    "operator_claim": state.operator_claim,
                 }
                 for axis, state in self._axes.items()
             }
@@ -189,14 +208,7 @@ class SpeedLeaseRegistry:
             if state.expires_at <= now:
                 return "expired", 0.0
             expires_at = now + self._lease_seconds
-            self._axes[axis] = SpeedLease(
-                generation=state.generation,
-                angular_velocity_rad_s=state.angular_velocity_rad_s,
-                speed_rpm=state.speed_rpm,
-                expires_at=expires_at,
-                heartbeat_at=now,
-                last_command_at=state.last_command_at,
-            )
+            self._axes[axis] = replace(state, expires_at=expires_at, heartbeat_at=now)
             return "renewed", expires_at - now
 
     def snapshot(self, axis: int) -> SpeedLease:

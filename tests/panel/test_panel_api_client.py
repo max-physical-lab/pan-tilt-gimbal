@@ -65,7 +65,7 @@ def test_api_client_preserves_owner_interlock_retry_and_emergency_stop_contracts
       assert.equal(typeof result._client_rtt_ms, 'number');
 
       client.emergencyStopAll();
-      assert.deepEqual(calls.slice(-2).map(({path}) => path), ['/api/motor/speed', '/api/motor/speed']);
+      assert.deepEqual(calls.slice(-2).map(({path}) => path), ['/api/motor/stop', '/api/motor/stop']);
       assert.ok(calls.at(-2).options.keepalive);
       assert.equal(calls.at(-2).options.credentials, 'same-origin');
       assert.match(calls.at(-2).options.headers['Idempotency-Key'], new RegExp(`^${owner}\\.`));

@@ -42,6 +42,7 @@ MAX_RESPONSE_BYTES = 1024 * 1024
 MUTATING_OPERATIONS = frozenset(
     {
         "motor.speed",
+        "motor.speed_claim",
         "motor.speed_heartbeat",
         "motor.stop",
         "motor.zero",

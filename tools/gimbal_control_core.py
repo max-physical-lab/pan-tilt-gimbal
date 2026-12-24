@@ -272,6 +272,7 @@ class ControlOperations:
                         client=client_name,
                         f6_command=command,
                         start_by=start_by,
+                        operator_claim=payload.get("operator_claim"),
                     )
             else:
                 speed_rpm = _required_int(payload, "speed_rpm")
@@ -279,13 +280,23 @@ class ControlOperations:
 
                 def command_speed() -> dict[str, Any]:
                     return state.set_speed(
-                        node_id, speed_rpm, request_id=request_id, client=client_name, start_by=start_by
+                        node_id, speed_rpm, request_id=request_id, client=client_name, start_by=start_by,
+                        operator_claim=payload.get("operator_claim"),
                     )
 
             status, result = state.dispatch_motor_command(
                 "/api/motor/speed", node_id, command_speed, speed_rpm=speed_rpm
             )
             return status, result
+        if operation == "motor.speed_claim":
+            node_id = _required_int(payload, "node_id")
+            replaces = payload["replaces"]
+            start_by = request_deadline(request_id, payload)
+            return state.dispatch_motor_command(
+                "/api/motor/speed/claim",
+                node_id,
+                lambda: state.claim_speed_operator(node_id, replaces=replaces, start_by=start_by),
+            )
         if operation == "motor.speed_heartbeat":
             node_id = _required_int(payload, "node_id")
             generation = _required_int(payload, "lease_generation")

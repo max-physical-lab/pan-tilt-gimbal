@@ -19,6 +19,7 @@ class GimbalApi:
         self.timeout = timeout
         self.control_owner_id: str | None = None
         self.control_owner_server_clock_offset_ms: float | None = None
+        self.operator_claim: str | None = None
 
     @staticmethod
     def _base36(value: int) -> str:
@@ -87,10 +88,22 @@ class GimbalApi:
         return result["gimbal"]
 
     def speed(self, speed_rpm: int) -> dict[str, Any]:
-        result = self._request("/api/motor/speed", {"node_id": NODE_ID, "speed_rpm": speed_rpm, "wait_seconds": self.timeout})
+        command = {"node_id": NODE_ID, "speed_rpm": speed_rpm, "wait_seconds": self.timeout}
+        if speed_rpm != 0:
+            if self.operator_claim is None:
+                self.operator_claim = self._claim_axis()
+            command["operator_claim"] = self.operator_claim
+        result = self._request("/api/motor/speed", command)
         if result.get("status") != "ok" or result.get("verification") != "verified":
             raise RuntimeError(f"speed command not verified: {result}")
         return result
+
+    def _claim_axis(self) -> str:
+        """Become the axis's operator; a run that loses the axis afterwards fails instead of taking it back."""
+
+        held = self.status()["safety"]["axes"][str(NODE_ID)]["operator_claim"]
+        claim = {"node_id": NODE_ID, "replaces": held, "wait_seconds": self.timeout}
+        return self._request("/api/motor/speed/claim", claim)["operator_claim"]
 
     def heartbeat(self, speed_rpm: int, lease_generation: int) -> dict[str, Any]:
         result = self._request(

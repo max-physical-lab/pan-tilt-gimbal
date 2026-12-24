@@ -525,7 +525,7 @@ REVIEWED_LARGE_MODULES = {
     "tools/release/deploy_control_runtime.py": 1745,
     "tools/release/deploy_camera_stream.py": 1570,
     "tools/release/deploy_host_journal.py": 1060,
-    "tools/gimbal_control_api.py": 1550,
+    "tools/gimbal_control_api.py": 1560,
     "tools/gimbal_tft_display.py": 1570,
     "tools/release/deploy_tft_status.py": 1480,
     "tools/release/deploy_tailnet_panel.py": 1420,

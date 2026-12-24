@@ -166,9 +166,10 @@ def test_motion_test_mutations_use_live_owner_epoch_and_server_time(monkeypatch)
                 "gimbal": {
                     "control_owner_instance_id": "a" * 32,
                     "control_owner_time_unix_ms": time.time_ns() // 1_000_000,
+                    "safety": {"axes": {"1": {"operator_claim": "someone-else"}}},
                 }
             })
-        return FakeResponse({"status": "ok", "verification": "verified"})
+        return FakeResponse({"status": "ok", "verification": "verified", "operator_claim": "mine"})
 
     monkeypatch.setattr(gimbal_api, "urlopen", fake_urlopen)
 
@@ -176,8 +177,11 @@ def test_motion_test_mutations_use_live_owner_epoch_and_server_time(monkeypatch)
 
     assert [request.full_url for request in requests] == [
         "http://example.invalid/api/status",
+        "http://example.invalid/api/motor/speed/claim",
         "http://example.invalid/api/motor/speed",
     ]
+    assert json.loads(requests[1].data)["replaces"] == "someone-else"
+    assert json.loads(requests[2].data)["operator_claim"] == "mine"
     key = requests[1].get_header("Idempotency-key")
     assert key is not None
     assert re.fullmatch(r"[a-f0-9]{32}\.[0-9a-z]{8,12}\.[a-f0-9]{32}", key)

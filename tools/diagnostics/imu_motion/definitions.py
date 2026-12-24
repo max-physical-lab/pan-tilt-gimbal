@@ -9,6 +9,7 @@ NODE_ID = 1
 MUTATING_API_PATHS = frozenset(
     {
         "/api/motor/speed",
+        "/api/motor/speed/claim",
         "/api/motor/speed/heartbeat",
         "/api/motor/stop",
         "/api/motor/zero",

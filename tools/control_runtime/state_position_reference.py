@@ -76,6 +76,7 @@ class ApiStatePositionReferenceMixin:
                 result["measured_speed_rpm"] = int(speed.rpm)
                 self._claim_speed(node_id)
                 self._set_speed_lease(node_id, 0)
+                self.speed_lease_registry.end_claim(node_id)
             finally:
                 self.io_lock.release()
         self._record_event(

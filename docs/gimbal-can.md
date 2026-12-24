@@ -242,7 +242,7 @@ CLI 呼叫者要先取 status、用 owner epoch 和 status 時鐘偏移生成 ke
 會讓雲台開始移動的命令（`/api/motion/position/path` 的 `start` 與 `retarget_latest`、`/api/motion/position/target`、`/api/motor/speed` 的非零速度）必須帶 `wait_seconds`：送出者等這個回應的秒數（大於 0、最多 60），通常就是 client 自己的 HTTP timeout。缺少或不合格回 400。期限由控制核心換算到自己的 monotonic clock，在途時間由 `Idempotency-Key` 的時間戳扣除；規劃完成後、裝入路徑或寫出 F6 之前才比對，過期回 409（`reason: "request_expired_before_start"`），不移動任何軸，也不影響進行中的路徑。停止、取消與零速沒有期限，遲到仍執行。
 
 F6 單軸速度 API 的正式命令單位是帶正負號的平台角速度 `angular_velocity_rad_s`。例如
-`POST /api/motor/speed` 接受 `{"node_id":1,"angular_velocity_rad_s":0.5,"wait_seconds":2.5}`；心跳使用相同速率
+`POST /api/motor/speed` 接受 `{"node_id":1,"angular_velocity_rad_s":0.5,"wait_seconds":2.5,"operator_claim":"…"}`（見下方「每軸一位速度操作者」）；心跳使用相同速率
 和 `lease_generation`。舊版 `speed_rpm` 輸入仍可用，但只作相容入口，服務會立即換算成平台
 rad/s。Pan／Tilt 分別按已確認的 6:1／4:1 齒輪比轉成馬達軸 RPM。
 
@@ -280,6 +280,15 @@ Pi 端不是把瀏覽器的每一次滑桿事件直接當成永久速度命令�
 不是持續運轉的永久授權。這個設計是把 ESP32 專案的 heartbeat/failsafe 原則轉成適合
  Linux + SLCAN 的單一 bus owner：Pi 的 HTTP 執行緒不各自開 CAN；watchdog 只有 CAN 停止／
  放鬆權，沒有自動物理斷電權。物理斷電只由人工確認的 `/api/power/motor` 操作觸發。
+
+#### 每軸一位速度操作者：`operator_claim`
+
+非零速度必須帶 `operator_claim`：這一軸目前操作者的身分。取得方式是 `POST /api/motor/speed/claim`，內容 `{"node_id":1,"replaces":<狀態頁 gimbal.safety.axes 的 operator_claim，沒有則 null>,"wait_seconds":2.5}`，回應給出新的 `operator_claim`。
+
+- 接手是獨立動作，且必須指名它取代誰；軸已換手時回 409（`operator_claim_changed`），所以遲到的接手搶不回來。
+- 不是目前操作者的非零速度回 409（`not_axis_operator`），不寫 CAN、不動目前租約。前一位操作者的心跳在換手後回 `stale`，其運動隨租約結束。
+- `/api/motor/stop`、擷取位置參考、開始雙軸路徑、關閉馬達電源都會結束該軸的 claim；之後要轉動須重新取得。操作者自己送零速不會。
+- 零速與停止任何人都能送，不需要 claim。claim 只區分操作者，不是密碼：狀態頁公開目前的值。
 
 每個速度命令都有單調遞增的 command sequence；API 回應及 `/api/status` 會顯示最後命令、
 最後成功 0x32 回讀、連續失敗、延遲與 HTTP request ID。事件同時寫入 systemd journal、

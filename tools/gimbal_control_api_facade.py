@@ -224,7 +224,15 @@ class GimbalFacade:
                     )
                 if control_payload["angular_velocity_rad_s"] != 0:
                     control_payload["wait_seconds"] = request_wait_seconds(payload)
+                    control_payload["operator_claim"] = payload.get("operator_claim")
                 operation = "motor.speed"
+            elif path == "/api/motor/speed/claim":
+                control_payload = {
+                    "node_id": int(payload.get("node_id")),
+                    "replaces": payload["replaces"],
+                    "wait_seconds": request_wait_seconds(payload),
+                }
+                operation = "motor.speed_claim"
             elif path == "/api/motor/speed/heartbeat":
                 control_payload = {
                     "node_id": int(payload.get("node_id")),

@@ -86,6 +86,14 @@ def bare_state() -> ApiState:
     return state
 
 
+def claimed(state: ApiState, axis: int = 1) -> str:
+    """Make the test the axis's operator, whoever held it before."""
+
+    claim = state.speed_lease_registry.take_over(axis, state.speed_lease_registry.snapshot(axis).operator_claim)
+    assert claim is not None
+    return claim
+
+
 def speed_state_with_fake_bus(bus: object) -> ApiState:
     state = bare_state()
     state.io_lock = threading.Lock()

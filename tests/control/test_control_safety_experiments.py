@@ -5,7 +5,7 @@ from __future__ import annotations
 from types import SimpleNamespace
 
 import pytest
-from control.control_safety_support import speed_state_with_fake_bus
+from control.control_safety_support import claimed, speed_state_with_fake_bus
 from control_runtime.state_constants import SPEED_VERIFY_ATTEMPTS
 
 
@@ -187,12 +187,12 @@ def test_one_lost_speed_readback_does_not_cut_motor_power() -> None:
 
     bus = ReadbackFailsOnce()
     state = speed_state_with_fake_bus(bus)
-    result = state._set_speed(1, 120)
+    result = state._set_speed(1, 120, operator_claim=claimed(state))
 
     assert result["status"] == "degraded"
     assert result["verification"] == "unverified"
     assert state._motion_health[1].verification_failure_streak == 1
     assert state._active_speed_nodes()
-    recovered = state._set_speed(1, 120)
+    recovered = state._set_speed(1, 120, operator_claim=claimed(state))
     assert recovered["status"] == "ok"
     assert state._motion_health[1].verification_failure_streak == 0

@@ -60,7 +60,8 @@ fresh host readback documented in [the release guide](gimbal-release.md).
 
 `SpeedLeaseRegistry` owns each axis's speed-command generation, requested
 platform angular velocity in rad/s, quantized F6 motor-RPM field, lease expiry,
-heartbeat time, and last-command time. A heartbeat must match generation,
+heartbeat time, last-command time, and the claim of the one operator who may
+command a speed. A heartbeat must match generation,
 requested rate, and F6 field exactly. It is a thread-safe state owner only: it
 never sends F6/CAN commands and does not decide API admission, fault handling,
 or stop policy. `ApiState` remains the composition root and keeps command

@@ -11,7 +11,7 @@ from urllib.request import Request, urlopen
 
 import gimbal_control_core as core
 import pytest
-from control.control_safety_support import speed_state_with_fake_bus
+from control.control_safety_support import claimed, speed_state_with_fake_bus
 from control.motion_api_support import (
     TEST_CONTROL_OWNER_ID,
     LoopPacer,
@@ -134,7 +134,7 @@ def test_a_speed_that_waited_too_long_for_the_bus_is_not_written_but_a_stop_is(s
         sender.join(timeout=30)
         return result[0]
 
-    status, body = send_behind_a_busy_bus({"node_id": 1, "speed_rpm": 12, "wait_seconds": 0.2})
+    status, body = send_behind_a_busy_bus({"node_id": 1, "speed_rpm": 12, "wait_seconds": 0.2, "operator_claim": claimed(state)})
     assert (status, body.get("reason"), writes) == (409, EXPIRED, [])
     assert send_behind_a_busy_bus({"node_id": 1, "speed_rpm": 0})[0] == 200
     assert writes == [0]
