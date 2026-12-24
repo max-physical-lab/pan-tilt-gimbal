@@ -71,7 +71,7 @@ export function createStopController({model, speed}) {
 
   /**
    * Page hidden or closing: revoke every intent and, only if this page had commanded motion,
-   * send keep-alive zero-speed requests. Sending them blindly would add failed writes (each one
+   * send keep-alive stop requests. Sending them blindly would add failed writes (each one
    * counts toward the controller's escalation threshold) while a degraded link cannot honour them.
    */
   function emergencyStopAll() {

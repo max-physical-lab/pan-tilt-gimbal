@@ -143,6 +143,27 @@ speed.revoke(1);
   await sleep(100);
   assert.deepEqual(sent, ['/api/motor/speed/claim']);
 }}
+// a slider released before the claim is answered: the axis stays this page's, so the next press moves it
+{{
+  const sent = [];
+  let answer;
+  const slow = {{...model, call: (path, options) => {{
+    sent.push([path, JSON.parse(options.body)]);
+    return path.endsWith('/claim') ? new Promise(resolve => {{ answer = resolve; }}) : Promise.resolve({{status: 'ok', lease_generation: 7}});
+  }}}};
+  const mine = createSpeedController({{model: slow, isBlocked: () => false, onTarget() {{}}, onReset() {{}}}});
+  mine.command(1, 0.5);
+  await sleep(50);
+  mine.command(1, 0);
+  answer({{operator_claim: 'mine'}});
+  await sleep(100);
+  mine.command(1, 0.2);
+  await sleep(100);
+  assert.deepEqual(sent.map(([path, body]) => [path, body.angular_velocity_rad_s, body.operator_claim]), [
+    ['/api/motor/speed/claim', undefined, undefined], ['/api/motor/speed', 0, undefined], ['/api/motor/speed', 0.2, 'mine'],
+  ]);
+  mine.revoke(1);
+}}
 
 // the page's age counts from when the server built it, not from when it was served
 const {{buildSnapshot}} = await load('snapshot.mjs');

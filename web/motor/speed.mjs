@@ -104,8 +104,9 @@ export function createSpeedController({model, isBlocked, onTarget, onReset}) {
     if (!state.operatorClaim) {
       const replaces = model.snapshot.get().leases?.[id]?.operator_claim ?? null;
       const {operator_claim: claim} = await post('/api/motor/speed/claim', {node_id: id, replaces, ...wait});
-      if (Number(state.desired) === 0) return {}; // stopped while the claim was on its way
-      state.operatorClaim = claim;
+      const zeroed = Number(state.desired) === 0; // while the claim was on its way
+      if (!(zeroed && state.suppressNextFlush)) state.operatorClaim = claim; // a stop ends the claim, a released slider keeps it
+      if (zeroed) return {};
     }
     return post('/api/motor/speed', {...command, ...wait, operator_claim: state.operatorClaim});
   }
