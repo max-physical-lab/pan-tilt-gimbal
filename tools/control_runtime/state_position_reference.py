@@ -167,6 +167,7 @@ class ApiStatePositionReferenceMixin:
                 ),
                 speed_lease_registry=self.speed_lease_registry,
                 record_event=self._record_event,
+                record_path_ends=self._record_path_ends,
                 request_status_refresh=self.request_status_refresh,
                 get_t_ref_diagnostics=lambda: self._t_ref_path_diagnostics,
                 set_t_ref_diagnostics=self._set_t_ref_path_diagnostics,
@@ -282,11 +283,11 @@ class ApiStatePositionReferenceMixin:
             waypoints, t_ref_seconds=t_ref_seconds, update_rate_hz=update_rate_hz, points=points
         )
 
-    def stop_planned_position(self, node_id: int) -> dict[str, Any]:
-        return self.position_control_service.stop_planned_position(node_id)
+    def stop_planned_position(self, node_id: int, *, source: str = "operator_panel") -> dict[str, Any]:
+        return self.position_control_service.stop_planned_position(node_id, source=source)
 
-    def release_position_reference(self, node_id: int) -> dict[str, Any]:
-        return self.position_control_service.release_position_reference(node_id)
+    def release_position_reference(self, node_id: int, *, source: str = "operator_panel") -> dict[str, Any]:
+        return self.position_control_service.release_position_reference(node_id, source=source)
 
     def _update_encoder_velocity(
         self,

@@ -131,10 +131,10 @@ class MonolithicCanOwnerAdapter:
         return bool(self._api.motion_runtime.has_reference(axis))
 
     def request_stop(self, axis: int) -> JsonMapping:
-        return self._api.stop_planned_position(axis)
+        return self._api.stop_planned_position(axis, source=self._lease_mode)
 
     def release_position_reference(self, axis: int) -> JsonMapping:
-        return self._api.release_position_reference(axis)
+        return self._api.release_position_reference(axis, source=self._lease_mode)
 
     def set_can_enabled(self, axis: int, enabled: bool) -> JsonMapping:
         return self._api.set_can_enable(axis, enabled)

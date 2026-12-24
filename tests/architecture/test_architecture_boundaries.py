@@ -552,7 +552,7 @@ REVIEWED_LARGE_MODULES = {
     "src/gimbalctl/phase1/evidence/window.py": 560,
     "src/gimbalctl/sweep/runtime_cells.py": 556,
     "tools/control_runtime/state_speed_safety.py": 550,
-    "src/gimbalctl/motion/position_controller.py": 540,
+    "src/gimbalctl/motion/position_controller.py": 605,
     "tools/reports/sweep_report.py": 543,
     "tools/control_runtime/state_position_reference.py": 530,
     "src/gimbalctl/can/owner_runtime.py": 520,

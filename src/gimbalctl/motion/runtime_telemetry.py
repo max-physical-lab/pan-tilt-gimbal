@@ -146,7 +146,7 @@ class PlannedMotionTelemetryMixin:
                     feedback_sample["endpoint_correction_error_degrees"] = round(
                         error_degrees, 6
                     )
-            self._position_controller.advance_feedback_settle_barrier(self._axes)
+            self._position_controller.advance_feedback_settle_barrier(self._axes, now=now)
             return self._snapshot_axis(state, now)
 
     def record_motion_encoder_readback(

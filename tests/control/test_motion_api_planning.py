@@ -498,6 +498,10 @@ def test_operator_t_ref_uses_fresh_settled_software_pose_as_path_origin() -> Non
             }
 
         @staticmethod
+        def take_path_ends() -> list[object]:
+            return []
+
+        @staticmethod
         def set_update_rate(rate: int) -> dict[str, int]:
             return {"requested_update_rate_hz": rate}
 

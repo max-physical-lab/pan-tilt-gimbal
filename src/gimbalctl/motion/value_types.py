@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import StrEnum
 
@@ -115,3 +116,16 @@ class MotionReference:
     stale_transition: bool
     trajectory_duration_seconds: float
     trajectory_remaining_seconds: float
+
+@dataclass(frozen=True)
+class PathEnd:
+    """How one coordinated path ended. The field names are those of its row in the event file."""
+
+    path_id: str
+    axes: tuple[int, ...]
+    outcome: str  # reached, stopped, faulted or power_off
+    reason: str
+    ended_by: str | None  # who asked for the end; None when nobody did or it is not known
+    error: str | None
+    final_encoder_position_deg: Mapping[int, float]  # only the axes read back standing still
+    elapsed_seconds: float

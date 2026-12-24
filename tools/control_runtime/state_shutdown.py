@@ -74,10 +74,12 @@ class ApiStateShutdownMixin:
                         details={"worker_retained": True, "can_owner_close_deferred": True},
                     )
             self.experiment_runtime.close(timeout=API_SHUTDOWN_RUNTIME_CLOSE_TIMEOUT_SECONDS)
+            path_id = None
             for node_id in AXES:
                 if self.motion_runtime.has_active_motion(node_id):
                     with self._position_setpoint_gate:
-                        self.motion_runtime.request_stop(node_id)
+                        stop = self.motion_runtime.request_stop(node_id, requested_by="service_shutdown")
+                    path_id = stop.get("path_id")
             settle_deadline = time.monotonic() + API_SHUTDOWN_PLANNED_MOTION_SETTLE_TIMEOUT_SECONDS
             while self.motion_runtime.has_active_motion() and time.monotonic() < settle_deadline:
                 time.sleep(0.01)
@@ -87,6 +89,7 @@ class ApiStateShutdownMixin:
                     source="service_shutdown",
                     reason="planned_stop_did_not_reach_encoder_confirmed_settle_before_timeout",
                     details={
+                        "path_id": path_id,
                         "timeout_seconds": API_SHUTDOWN_PLANNED_MOTION_SETTLE_TIMEOUT_SECONDS,
                         "motor_power_cut": False,
                     },
@@ -109,6 +112,8 @@ class ApiStateShutdownMixin:
             self._safety_thread.join(timeout=safety_join_timeout)
             self._motor_power_thread.join(timeout=motor_power_join_timeout)
             self._motion_control_thread.join(timeout=motion_control_join_timeout)
+            with self._motor_command_gate:
+                self._record_path_ends()
             self._speed_trace.join(motion_trace_join_timeout)
             self._status_thread.join(timeout=status_join_timeout)
             self._health_thread.join(timeout=health_join_timeout)

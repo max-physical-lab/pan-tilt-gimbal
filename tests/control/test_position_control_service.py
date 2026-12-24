@@ -32,11 +32,11 @@ class FakeMotionRuntime:
         self.events.append(f"runtime:set_target:{node_id}:{target_degrees}")
         return dict(self.target_result)
 
-    def set_waypoints(self, waypoints, *, requested_duration_seconds=None, allow_retarget=True):
+    def set_waypoints(self, waypoints, *, requested_duration_seconds=None, allow_retarget=True, requested_by=None):
         self.events.append("runtime:set_waypoints")
         return dict(self.path_result)
 
-    def retarget_latest_pose(self, pose: Mapping[int, float]) -> dict[str, Any]:
+    def retarget_latest_pose(self, pose: Mapping[int, float], *, requested_by: str | None = None) -> dict[str, Any]:
         self.events.append("runtime:retarget_latest_pose")
         return {"status": "accepted", "path": {"waypoints": [dict(pose)]}}
 
@@ -46,11 +46,11 @@ class FakeMotionRuntime:
     def set_update_rate(self, update_rate_hz: int) -> dict[str, Any]:
         return {"requested_update_rate_hz": update_rate_hz}
 
-    def request_stop(self, node_id: int) -> dict[str, Any]:
+    def request_stop(self, node_id: int, *, requested_by: str | None = None) -> dict[str, Any]:
         self.events.append(f"runtime:stop:{node_id}")
         return {"node_id": node_id, "state": "stopping"}
 
-    def release_reference(self, node_id: int) -> dict[str, Any]:
+    def release_reference(self, node_id: int, *, requested_by: str | None = None) -> dict[str, Any]:
         self.events.append(f"runtime:release:{node_id}")
         return {"node_id": node_id, "state": "speed_control"}
 
@@ -82,6 +82,7 @@ def make_service(*, power_on: bool = True, enabled: dict[int, bool | None] | Non
             experiment_owner=lambda: state["experiment"],
             speed_lease_registry=lease_registry,
             record_event=record_event,
+            record_path_ends=lambda: events.append("path_ends"),
             request_status_refresh=lambda: events.append("refresh"),
             get_t_ref_diagnostics=lambda: state["diagnostics"],
             set_t_ref_diagnostics=lambda value: state.__setitem__("diagnostics", value),
@@ -139,7 +140,8 @@ def test_waypoint_and_latest_pose_admission_preserve_experiment_and_lease_policy
     accepted = service.set_latest_planned_pose([{1: 10.0, 2: 20.0}])
     assert accepted["status"] == "accepted"
     assert accepted["control"]["mode"] == "latest_wins_static_pose"
-    assert events[-3:] == ["motor:exit", "event:planned_waypoint_path_accepted", "refresh"]
+    # The start row is written under the motor gate, so a waiting power-off cannot write the path's end row first.
+    assert events[-4:] == ["path_ends", "event:planned_waypoint_path_accepted", "motor:exit", "refresh"]
     assert [state["speed_lease_registry"].snapshot(axis).generation for axis in (1, 2)] == [1, 1]
     assert all(state["speed_lease_registry"].snapshot(axis).expires_at == 0 for axis in (1, 2))
     with pytest.raises(ValueError, match="exactly one"):
@@ -170,7 +172,8 @@ def test_t_ref_path_translation_and_diagnostics(monkeypatch: pytest.MonkeyPatch)
     )
     assert result["status"] == "accepted"
     assert state["diagnostics"] == result["path"]
-    assert events[-3:] == ["motor:exit", "event:planned_waypoint_path_accepted", "refresh"]
+    # The start row is written under the motor gate, so a waiting power-off cannot write the path's end row first.
+    assert events[-4:] == ["path_ends", "event:planned_waypoint_path_accepted", "motor:exit", "refresh"]
 
 
 def test_stop_and_reference_release_use_position_gate_and_journal_after_mutation() -> None:

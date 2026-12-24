@@ -284,6 +284,23 @@ Pi 端不是把瀏覽器的每一次滑桿事件直接當成永久速度命令�
 `planned_position_release_refused`，只有真的解除才記 `planned_position_reference_released`。GPIO17 HIGH 只代表控制腳電位，不代表 20V
 已到達 SERVO42D；只有看到 CAN 回應才會標記 control path confirmed，實際電壓仍須萬用電表量測。
 
+每一列都有 `process_instance_id`：寫下該列的程序身分，每次啟動都不同，`service_started` 列即宣告新的身分。一條雙軸路徑恰有兩列，以 `path_id` 相連：
+
+- 起始列 `planned_waypoint_path_accepted`，`details.path_id` 為路徑身分。
+- 結束列 `planned_path_ended`，每條路徑只寫一次，先於手動關閉馬達電源的 `motor_power_off` 列；起始列必定先於結束列。
+
+| 結束列欄位 | 內容 |
+|---|---|
+| `reason` | 原因，例如 `endpoint_confirmed_by_encoder`、`stop_requested`、`superseded_by_new_path`、`released_before_endpoint_was_confirmed`、`motor_power_off`；錯誤時與同一次的 `planned_position_fault` 列相同，單軸自行進入錯誤而沒有該列時為 `axis_faulted` |
+| `details.path_id`、`details.axes` | 路徑身分與它管轄的軸 |
+| `details.outcome` | `reached`、`stopped`、`faulted` 或 `power_off`；對應面板 `path.state` 的 `complete`、`cancelled`、`fault`、`power_off` |
+| `details.ended_by` | 要求結束者：`operator_panel`（任何 HTTP／RPC 客戶端）、`phase1_study`、`phase1_candidate`、`service_shutdown`、`api`（手動關閉馬達電源）；無人要求或不知道時為 `null` |
+| `details.error` | 錯誤文字，沒有則為 `null` |
+| `details.final_encoder_position_deg` | 每軸相對參考點的最後 `0x31` 角度；只列出停止後確實讀到靜止位置的軸，未知的軸不出現，不寫 0 |
+| `details.elapsed_seconds` | 從受理路徑到判定結束的秒數 |
+
+錯誤、停止與解除參考的列在 `details.path_id` 標明所屬路徑，不屬於任何路徑（例如單軸目標）時為 `null`。重啟後，起始列的 `process_instance_id` 不是目前程序、又沒有結束列的路徑，結果就是**未知**，不得當作完成；關機時未能確認停止的路徑也刻意不寫結束列。
+
 Lyra 的 systemd journal 經 `host-journal` 發布元件改為持久化（來源 `deploy/config/pan-tilt-gimbal-journald.conf`，裝為 `/etc/systemd/journald.conf.d/50-pan-tilt-gimbal.conf`），日誌存於 `/var/log/journal/<machine-id>/`，重開機或斷電後仍在；總量上限 200 MiB、單檔 16 MiB、至少保留 4 GiB 空間、最多保留 14 天，先到的限制生效。`chenliangyu` 屬 `adm` 群組，不需 sudo 即可讀：`journalctl --list-boots` 列出各次開機，`journalctl -b -1` 看上一次開機，`journalctl -b -1 -u pan-tilt-gimbal-api.service` 限單一服務，`journalctl --disk-usage` 看占用。只有發布之後的日誌會保留；回復只刪除 drop-in 並重啟 journald，已寫入的日誌檔不會被刪。
 
 注意：`0x30` 的 carry 與 `0x35` 的多圈值都是 SERVO42D MCU 的軟體累計，不是可跨斷電

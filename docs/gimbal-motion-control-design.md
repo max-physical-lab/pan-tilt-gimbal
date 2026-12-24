@@ -25,7 +25,7 @@
 
 網頁／物件辨識不當控制時鐘；Lyra 上的 Pi 控制程序才是唯一運動協調者和 CAN 擁有者。Pi 使用一般 Linux，應以量測過的軟即時週期運行，而不是宣稱硬即時；SERVO42D 內部 FOC／電流與速度控制迴路繼續負責快速馬達閉迴路。
 
-程式邊界上，`PlannedMotionRuntime` 保留舊 API；它持有唯一 lock、每軸 `AxisPositionState`、Encoder／速度讀回 trace、F5 setpoint 換算和公開 snapshot。`position_controller.py` 只持有雙軸路徑的六項狀態，透過 runtime 傳入的既有軸物件協調 waypoint admission、latest-wins、tick、共同取消、feedback settle barrier、fault 和 release，不複製軸狀態或 lock。`coordinated_path_planning.py` 負責無狀態的路徑 admission、座標可表示性驗證與 planner 建立；`axis_position_state.py` 保留單軸參考、目標、停止、到位與解除參考轉移。CAN 寫入仍只由唯一 API CAN owner 執行。
+程式邊界上，`PlannedMotionRuntime` 保留舊 API；它持有唯一 lock、每軸 `AxisPositionState`、Encoder／速度讀回 trace、F5 setpoint 換算和公開 snapshot。`position_controller.py` 只持有雙軸路徑的狀態，並對每條路徑判定唯一一次的結束（`value_types.PathEnd`，由控制 API 寫成事件列，見 [`gimbal-can.md`](gimbal-can.md)），透過 runtime 傳入的既有軸物件協調 waypoint admission、latest-wins、tick、共同取消、feedback settle barrier、fault 和 release，不複製軸狀態或 lock。`coordinated_path_planning.py` 負責無狀態的路徑 admission、座標可表示性驗證與 planner 建立；`axis_position_state.py` 保留單軸參考、目標、停止、到位與解除參考轉移。CAN 寫入仍只由唯一 API CAN owner 執行。
 
 ## Runtime 狀態摘要契約
 

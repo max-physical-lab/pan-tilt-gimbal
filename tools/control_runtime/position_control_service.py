@@ -26,17 +26,18 @@ class MotionRuntimePort(Protocol):
         *,
         requested_duration_seconds: float | None = None,
         allow_retarget: bool = True,
+        requested_by: str | None = None,
     ) -> dict[str, Any]: ...
 
-    def retarget_latest_pose(self, pose: Mapping[int, float]) -> dict[str, Any]: ...
+    def retarget_latest_pose(self, pose: Mapping[int, float], *, requested_by: str | None = None) -> dict[str, Any]: ...
 
     def snapshot(self) -> dict[str, Any]: ...
 
     def set_update_rate(self, update_rate_hz: int) -> dict[str, Any]: ...
 
-    def request_stop(self, node_id: int) -> dict[str, Any]: ...
+    def request_stop(self, node_id: int, *, requested_by: str | None = None) -> dict[str, Any]: ...
 
-    def release_reference(self, node_id: int) -> dict[str, Any]: ...
+    def release_reference(self, node_id: int, *, requested_by: str | None = None) -> dict[str, Any]: ...
 
     def set_axis_limits(self, node_id: int, **limits: float) -> dict[str, Any]: ...
 
@@ -63,6 +64,7 @@ class PositionControlServicePorts:
     experiment_owner: Callable[[], tuple[str | None, str | None]]
     speed_lease_registry: SpeedLeaseRegistry
     record_event: Callable[..., Any]
+    record_path_ends: Callable[[], None]
     request_status_refresh: Callable[[], None]
     get_t_ref_diagnostics: Callable[[], dict[str, Any] | None]
     set_t_ref_diagnostics: Callable[[dict[str, Any] | None], None]
@@ -133,26 +135,35 @@ class PositionControlService:
                         raise ValueError(
                             "latest-wins requires one static Pan/Tilt target and no absolute duration"
                         )
-                    result = ports.motion_runtime.retarget_latest_pose(waypoints[0])
+                    result = ports.motion_runtime.retarget_latest_pose(waypoints[0], requested_by="operator_panel")
                 else:
-                    result = ports.motion_runtime.set_waypoints(waypoints, allow_retarget=True)
+                    result = ports.motion_runtime.set_waypoints(
+                        waypoints, allow_retarget=True, requested_by="operator_panel"
+                    )
                 if result.get("status") == "accepted":
                     ports.set_t_ref_diagnostics(None)
                 if result.get("status") == "blocked":
                     return result
             ports.speed_lease_registry.supersede_many_with_zero(ports.axes)
-        ports.record_event(
-            "planned_waypoint_path_accepted",
-            source="operator_panel",
-            reason=(
+            self._record_path_start(
                 "coordinated_latest_wins_pose_retarget_accepted"
                 if require_active_retarget
-                else "coordinated_jerk_limited_path_accepted"
-            ),
-            details=result.get("path", {}),
-        )
+                else "coordinated_jerk_limited_path_accepted",
+                result,
+            )
         ports.request_status_refresh()
         return result
+
+    def _record_path_start(self, reason: str, result: Mapping[str, Any]) -> None:
+        """Write the start row under the motor gate: every end row is written under it too, so none comes first."""
+
+        self._ports.record_path_ends()  # the path this one replaced, before the loop has to write it in mid-motion
+        self._ports.record_event(
+            "planned_waypoint_path_accepted",
+            source="operator_panel",
+            reason=reason,
+            details=result.get("path", {}),
+        )
 
     def set_latest_planned_pose(self, waypoints: list[dict[int, float]]) -> dict[str, Any]:
         """Replace the active coupled pose target without applying a time scale."""
@@ -255,12 +266,7 @@ class PositionControlService:
                 ports.request_status_refresh()
                 return result
             ports.speed_lease_registry.supersede_many_with_zero(ports.axes)
-        ports.record_event(
-            "planned_waypoint_path_accepted",
-            source="operator_panel",
-            reason="captured_reference_t_ref_scaled_path_accepted",
-            details=result.get("path", {}),
-        )
+            self._record_path_start("captured_reference_t_ref_scaled_path_accepted", result)
         ports.request_status_refresh()
         return result
 
@@ -285,28 +291,28 @@ class PositionControlService:
         ports.request_status_refresh()
         return {"status": "ok", **result}
 
-    def stop_planned_position(self, node_id: int) -> dict[str, Any]:
+    def stop_planned_position(self, node_id: int, *, source: str = "operator_panel") -> dict[str, Any]:
         ports = self._ports
         _validate_axis(node_id, ports.axes)
         with ports.position_setpoint_gate:
-            result = ports.motion_runtime.request_stop(node_id)
+            result = ports.motion_runtime.request_stop(node_id, requested_by=source)
         ports.record_event(
             "planned_position_stop_requested",
-            source="operator_panel",
+            source=source,
             reason="jerk_limited_stop_requested",
-            details={"node_id": node_id, **result},
+            details={"node_id": node_id, "path_id": None, **result},
         )
         return {"status": "stopping", "motion": result}
 
-    def release_position_reference(self, node_id: int) -> dict[str, Any]:
+    def release_position_reference(self, node_id: int, *, source: str = "operator_panel") -> dict[str, Any]:
         ports = self._ports
         _validate_axis(node_id, ports.axes)
         with ports.position_setpoint_gate:
-            result = ports.motion_runtime.release_reference(node_id)
+            result = ports.motion_runtime.release_reference(node_id, requested_by=source)
         refused = result.get("released") is False
         ports.record_event(
             "planned_position_release_refused" if refused else "planned_position_reference_released",
-            source="operator_panel",
+            source=source,
             reason="axis_not_settled" if refused else "returned_axis_to_speed_control_mode",
             details={"node_id": node_id, **result},
         )

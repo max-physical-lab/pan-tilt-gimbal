@@ -73,14 +73,14 @@ class _State:
         self._experiment_session_id = "phase1-test"
         self._experiment_motion_mode = "phase1_candidate"
 
-    def stop_planned_position(self, axis):
+    def stop_planned_position(self, axis, *, source):
         self.stop_calls.append(axis)
         response = self.stop_responses.pop(0)
         if isinstance(response, Exception):
             raise response
         return response
 
-    def release_position_reference(self, axis):
+    def release_position_reference(self, axis, *, source):
         return {"status": "ok"}
 
     def set_can_enable(self, axis, enabled):
@@ -492,7 +492,7 @@ def test_archive_start_failure_never_starts_motion(monkeypatch):
             self.motion_runtime.references.add(axis)
             return {"status": "ok"}
 
-        def release_position_reference(self, axis):
+        def release_position_reference(self, axis, *, source):
             self.motion_runtime.references.remove(axis)
             return {"status": "ok"}
 
@@ -582,7 +582,7 @@ def test_reference_startup_failure_and_unconfirmed_disable_retain_exclusive_leas
             self.motion_runtime.references.add(axis)
             return {"status": "ok"}
 
-        def release_position_reference(self, axis):
+        def release_position_reference(self, axis, *, source):
             self.motion_runtime.references.discard(axis)
             return {"status": "ok"}
 

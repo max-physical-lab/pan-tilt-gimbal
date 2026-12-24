@@ -173,6 +173,7 @@ class PlannedMotionReferenceManagementMixin:
         requested_duration_seconds: float | None = None,
         allow_retarget: bool = True,
         now: float | None = None,
+        requested_by: str | None = None,
     ) -> dict[str, Any]:
         """Plan and start one synchronized route through exact Pan/Tilt points."""
 
@@ -189,6 +190,8 @@ class PlannedMotionReferenceManagementMixin:
                     self._axes,
                     destinations,
                     requested_duration_seconds=requested_duration_seconds,
+                    now=now,
+                    requested_by=requested_by,
                 )
             else:
                 path = self._position_controller.start(
@@ -196,6 +199,7 @@ class PlannedMotionReferenceManagementMixin:
                     destinations,
                     update_rate_hz=self._update_rate_hz,
                     requested_duration_seconds=requested_duration_seconds,
+                    now=now,
                 )
                 result = {"status": "accepted", "path": path}
             if result.get("status") == "accepted":
@@ -207,6 +211,7 @@ class PlannedMotionReferenceManagementMixin:
         destination: Mapping[int, float],
         *,
         now: float | None = None,
+        requested_by: str | None = None,
     ) -> dict[str, Any]:
         """Replace the active coupled path, rejecting idle and settle states."""
 
@@ -214,12 +219,16 @@ class PlannedMotionReferenceManagementMixin:
         if not math.isfinite(now):
             raise ValueError("motion time must be finite monotonic time")
         with self._lock:
-            result = self._position_controller.retarget_latest_pose(self._axes, destination)
+            result = self._position_controller.retarget_latest_pose(
+                self._axes, destination, now=now, requested_by=requested_by
+            )
             if result.get("status") == "accepted":
                 result["motion"] = self.snapshot(now=now)
             return result
 
-    def request_stop(self, node_id: int, *, now: float | None = None) -> dict[str, Any]:
+    def request_stop(
+        self, node_id: int, *, now: float | None = None, requested_by: str | None = None
+    ) -> dict[str, Any]:
         self._axis(node_id)
         now = time.monotonic() if now is None else now
         if not math.isfinite(now):
@@ -229,10 +238,12 @@ class PlannedMotionReferenceManagementMixin:
                 node_id,
                 self._axes,
                 now=now,
+                requested_by=requested_by,
             )
             if path_axes is not None:
                 return {
                     "coordinated_stop": True,
+                    "path_id": self._axes[node_id].path_id,
                     "axes": {
                         str(path_axis): self._snapshot_axis(self._axes[path_axis], now)
                         for path_axis in path_axes
@@ -254,13 +265,16 @@ class PlannedMotionReferenceManagementMixin:
     def _stationary_settle_can_be_released(state: _AxisMotionState, now: float) -> bool:
         return stationary_settle_can_be_released(state, now)
 
-    def release_reference(self, node_id: int, *, now: float | None = None) -> dict[str, Any]:
+    def release_reference(
+        self, node_id: int, *, now: float | None = None, requested_by: str | None = None
+    ) -> dict[str, Any]:
         self._axis(node_id)
         now = time.monotonic() if now is None else now
         if not math.isfinite(now):
             raise ValueError("motion time must be finite monotonic time")
         with self._lock:
             state = self._axes[node_id]
+            path_id = state.path_id
             if (
                 self._position_controller.owns_axis(node_id)
                 and not self._position_controller.release_barrier_satisfied(
@@ -268,15 +282,15 @@ class PlannedMotionReferenceManagementMixin:
                     now=now,
                 )
             ):
-                return {"released": False, **self._snapshot_axis(state, now)}
+                return {"released": False, "path_id": path_id, **self._snapshot_axis(state, now)}
             if state.state in {"moving", "stopping"} or (
                 state.state == "settling"
                 and not self._stationary_settle_can_be_released(state, now)
             ):
-                return {"released": False, **self._snapshot_axis(state, now)}
+                return {"released": False, "path_id": path_id, **self._snapshot_axis(state, now)}
             if state.state == "fault":
                 raise ValueError("position controller fault must be resolved before release")
-            self._position_controller.on_axis_released(node_id)
+            self._position_controller.on_axis_released(node_id, self._axes, now=now, requested_by=requested_by)
             state.release_reference()
             self._f5_followers[node_id].reset()
-            return {"released": True, **self._snapshot_axis(state, now)}
+            return {"released": True, "path_id": path_id, **self._snapshot_axis(state, now)}

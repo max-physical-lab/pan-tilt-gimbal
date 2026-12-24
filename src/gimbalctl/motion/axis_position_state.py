@@ -66,9 +66,17 @@ class AxisPositionState:
     endpoint_correction_count: int = 0
     endpoint_correction_attempts: int = 0
     endpoint_correction_last_error_degrees: float | None = None
+    path_id: str | None = None  # the coordinated path that last moved this axis from its reference
+    settle_position_deg: float | None = None
 
     def __post_init__(self) -> None:
         self.f5_speed_command_scale = self.profile.f5_speed_command_scale
+
+    @property
+    def still_position_deg(self) -> float | None:
+        """The last 0x31 position, if it was read standing still and no motion was commanded since."""
+
+        return self.settle_position_deg if self.stationary_feedback_samples else None
 
     def capture_reference(
         self,
@@ -104,6 +112,7 @@ class AxisPositionState:
         self.endpoint_correction_count = 0
         self.endpoint_correction_attempts = 0
         self.endpoint_correction_last_error_degrees = None
+        self.path_id = None
         self.planned_profile = None
         self.planner = JerkLimitedAxisPlanner(
             limits,
@@ -149,6 +158,7 @@ class AxisPositionState:
             received_at=now,
         )
         self.state = "moving"
+        self.path_id = None
         self.target_deg = target_deg
         self.planned_profile = self.planner.profile_summary()
         self.speed_trace.reset_observed_peak()
@@ -189,6 +199,7 @@ class AxisPositionState:
     def begin_coordinated_path(
         self,
         *,
+        path_id: str,
         target_deg: float,
         moving: bool,
         planned_profile: dict[str, Any],
@@ -199,6 +210,7 @@ class AxisPositionState:
 
         self.generation += 1
         self.intent_sequence += 1
+        self.path_id = path_id
         self.target_deg = target_deg
         self.state = "moving" if moving else "settled"
         self.write_error = None
@@ -367,6 +379,7 @@ class AxisPositionState:
         self.tracking_speed_dps = feedback.speed_degrees_per_second
         self.stationary_feedback_samples = feedback.stationary_feedback_samples
         self.last_feedback_at = now
+        self.settle_position_deg = feedback.relative_position_degrees
         self.tracking_samples = feedback.tracking_samples
         if feedback.tracking_tolerance_met:
             if feedback.tracking_samples_sufficient and not coordinated_path_active:
@@ -437,6 +450,7 @@ class AxisPositionState:
         """Return this axis to speed mode after the runtime's release gate."""
 
         self.generation += 1
+        self.path_id = None
         self.planner = None
         self.reference_coordinate_counts = None
         self.limits = self.profile.limits
@@ -466,6 +480,7 @@ class AxisPositionState:
         """Clear live position state while retaining historical command traces."""
 
         self.generation += 1
+        self.path_id = None
         self.planner = None
         self.reference_coordinate_counts = None
         self.limits = self.profile.limits

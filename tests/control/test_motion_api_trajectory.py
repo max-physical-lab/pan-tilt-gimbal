@@ -405,7 +405,10 @@ def test_paced_loop_fences_queued_frames_when_motor_power_drops() -> None:
     assert not loop.is_alive()
     assert pacer.fences == [None] and pacer.pending == []
     assert {api.motion_runtime.state_for_axis(node_id) for node_id in (1, 2)} == {"fault"}
-    assert events == [("planned_position_fault", "motor_power_unavailable_during_motion")]
+    assert events == [
+        ("planned_position_fault", "motor_power_unavailable_during_motion"),
+        ("planned_path_ended", "motor_power_unavailable_during_motion"),
+    ]
     assert not api._f5_stream.has_inflight()
     # The next stream anchors afresh instead of "catching up" since the cut.
     assert api._f5_stream._next_deadline_ns is None

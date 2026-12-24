@@ -3,7 +3,12 @@
 from __future__ import annotations
 
 import pytest
-from motion.motion_runtime_support import _confirm_settled, _referenced_runtime, _run_to_endpoint
+from motion.motion_runtime_support import (
+    _confirm_settled,
+    _force_axis_f5_coordinate_out_of_range,
+    _referenced_runtime,
+    _run_to_endpoint,
+)
 from gimbalctl.motion.runtime import PlannedMotionRuntime
 from gimbalctl.motion.runtime_model import POSITION_F5_ACCELERATION, POSITION_UPDATE_PERIOD_SECONDS, PositionSetpoint
 from gimbalctl.motion.send_trace import PositionWriteAttempt
@@ -671,3 +676,118 @@ def test_a_new_reference_forgets_the_path_flown_from_the_old_one() -> None:
     assert runtime.snapshot()["coordinated_path"]["state"] == "fault"
     runtime.capture_reference(1, coordinate_counts=0, speed_rpm=0, now=0.2)
     assert runtime.snapshot()["coordinated_path"] is None
+
+
+def test_a_path_gets_one_end_whatever_happens_to_it_afterwards() -> None:
+    runtime = _referenced_runtime()
+    path_id = runtime.set_waypoints([{1: 10.0, 2: 5.0}], now=1.0)["path"]["path_id"]
+    coordinates, now = _run_to_endpoint(runtime, now=1.0)
+    assert runtime.take_path_ends() == [] and not runtime.has_path_ends  # the endpoint is not confirmed yet
+    now = _confirm_settled(runtime, coordinates, now=now)
+    assert runtime.has_path_ends
+
+    runtime.request_stop(1, now=now)
+    runtime.fail(1, "drive did not answer", now=now)
+    runtime.deactivate_all(ended_by="api", now=now)
+    (end,) = runtime.take_path_ends()
+    assert (end.path_id, end.axes, end.outcome, end.reason) == (path_id, (1, 2), "reached", "endpoint_confirmed_by_encoder")
+    assert (end.ended_by, end.error) == (None, None)
+    assert end.final_encoder_position_deg == {1: pytest.approx(10.0, abs=0.05), 2: pytest.approx(5.0, abs=0.05)}
+    assert end.elapsed_seconds == pytest.approx(now - 1.0, abs=0.3)  # the barrier closes within these readbacks
+    assert runtime.take_path_ends() == []
+
+
+def test_the_first_thing_that_ends_a_path_is_the_one_on_record() -> None:
+    runtime = _referenced_runtime()
+    runtime.set_waypoints([{1: 10.0, 2: 5.0}], now=0.0)
+    runtime.step(0.01, now=0.01)
+    runtime.request_stop(1, now=0.02, requested_by="operator_panel")
+    assert not runtime.has_path_ends  # asked to stop, not standing yet
+    for node_id in (1, 2):  # the loop faults a path one axis at a time
+        runtime.fail(node_id, "drive did not answer", reason="can_position_update_failed", now=0.03)
+    runtime.request_stop(1, now=0.04, requested_by="operator_panel")
+    runtime.deactivate_all(ended_by="api", now=0.05)
+    (end,) = runtime.take_path_ends()
+    assert (end.outcome, end.reason, end.error) == ("faulted", "can_position_update_failed", "drive did not answer")
+    assert (end.elapsed_seconds, end.final_encoder_position_deg) == (0.03, {})
+
+
+def test_an_axis_that_faults_by_itself_ends_the_path_while_the_other_still_moves(monkeypatch: pytest.MonkeyPatch) -> None:
+    runtime = _referenced_runtime()
+    path_id = runtime.set_waypoints([{1: 10.0, 2: 5.0}], now=0.0)["path"]["path_id"]
+    _force_axis_f5_coordinate_out_of_range(monkeypatch, 1)
+    runtime.step(0.01, now=0.01)
+    assert (runtime.state_for_axis(1), runtime.state_for_axis(2)) == ("fault", "moving")
+    (end,) = runtime.take_path_ends()
+    assert (end.path_id, end.outcome, end.reason) == (path_id, "faulted", "axis_faulted")
+    assert "24-bit" in (end.error or "")
+    assert runtime.snapshot()["coordinated_path"]["state"] == "fault"
+
+
+def test_an_axis_that_faults_while_the_path_stops_ends_the_path(monkeypatch: pytest.MonkeyPatch) -> None:
+    runtime = _referenced_runtime()
+    runtime.set_waypoints([{1: 10.0, 2: 5.0}], now=0.0)
+    for tick in range(1, 60):
+        runtime.step(0.01, now=tick * 0.01)
+    runtime.request_stop(1, now=0.6)
+    _force_axis_f5_coordinate_out_of_range(monkeypatch, 2)
+    runtime.step(0.01, now=0.61)
+    assert (runtime.state_for_axis(1), runtime.state_for_axis(2)) == ("stopping", "fault")
+    (end,) = runtime.take_path_ends()
+    assert (end.outcome, end.reason) == ("faulted", "axis_faulted")
+
+
+def test_a_refused_replacement_leaves_the_running_path_open() -> None:
+    runtime = _referenced_runtime()
+    path_id = runtime.set_waypoints([{1: 10.0, 2: 5.0}], now=0.0)["path"]["path_id"]
+    runtime.step(0.01, now=0.01)
+    with pytest.raises(ValueError):
+        runtime.retarget_latest_pose({1: 500.0, 2: 5.0}, now=0.02)
+    assert not runtime.has_path_ends
+    assert runtime.snapshot()["coordinated_path"]["path_id"] == path_id
+
+
+def test_a_release_before_the_endpoint_was_confirmed_is_a_stop_not_an_arrival() -> None:
+    runtime = _referenced_runtime()
+    path_id = runtime.set_waypoints([{1: 10.0, 2: 5.0}], now=0.0)["path"]["path_id"]
+    coordinates, now = _run_to_endpoint(runtime, now=0.0)
+    short = {node_id: round(counts * 0.7) for node_id, counts in coordinates.items()}  # standing still, far from the target
+    now = _confirm_settled(runtime, short, now=now)
+    assert not runtime.has_path_ends
+
+    released = runtime.release_reference(1, now=now, requested_by="operator_panel")
+    assert (released["released"], released["path_id"]) == (True, path_id)
+    assert runtime.release_reference(2, now=now)["path_id"] == path_id
+    (end,) = runtime.take_path_ends()
+    assert (end.outcome, end.reason, end.ended_by) == ("stopped", "released_before_endpoint_was_confirmed", "operator_panel")
+    assert end.final_encoder_position_deg == {1: pytest.approx(7.0, abs=0.05), 2: pytest.approx(3.5, abs=0.05)}
+    assert runtime.snapshot()["coordinated_path"]["state"] == "cancelled"
+
+
+def test_a_stop_or_release_names_only_the_path_that_moved_the_axis() -> None:
+    runtime = _referenced_runtime()
+    path_id = runtime.set_waypoints([{1: 10.0, 2: 5.0}], now=0.0)["path"]["path_id"]
+    assert runtime.request_stop(1, now=0.0)["path_id"] == path_id
+    assert runtime.fail(2, "drive did not answer", now=0.1) == path_id
+    runtime.deactivate_all(now=0.2)
+    runtime.capture_reference(1, coordinate_counts=0, speed_rpm=0, now=0.3)
+    runtime.set_target(1, 1.0, now=0.3)
+    assert "path_id" not in runtime.request_stop(1, now=0.4)
+    assert runtime.release_reference(1, now=0.4)["path_id"] is None
+    assert runtime.fail(1, "drive did not answer", now=0.5) is None
+
+
+@pytest.mark.parametrize(
+    ("readbacks", "known"),
+    [(0, {}), (1, {}), (2, {1: pytest.approx(10.0, abs=0.05)})],  # one readback alone cannot show that the axis stands still
+)
+def test_the_final_position_is_only_what_the_encoder_read_standing_still(readbacks: int, known: dict[int, object]) -> None:
+    runtime = _referenced_runtime()
+    runtime.set_waypoints([{1: 10.0, 2: 5.0}], now=0.0)
+    coordinates, now = _run_to_endpoint(runtime, now=0.0)
+    for _ in range(readbacks):  # pan alone answers, so the path stays open
+        now += 0.1
+        runtime.update_feedback(1, coordinate_counts=coordinates[1], speed_rpm=0, now=now)
+    runtime.deactivate_all(now=now)
+    (end,) = runtime.take_path_ends()
+    assert (end.outcome, end.final_encoder_position_deg) == ("power_off", known)

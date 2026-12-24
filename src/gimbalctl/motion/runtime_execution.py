@@ -73,6 +73,7 @@ class PlannedMotionMotionExecutionMixin:
                     self._axes,
                     setpoint_axes=setpoint_axes,
                 )
+                self._position_controller.end_if_faulted(self._axes, now=now)
                 return outputs
 
             for state in self._axes.values():
@@ -104,6 +105,7 @@ class PlannedMotionMotionExecutionMixin:
                 )
                 if self._reference_is_settled(reference):
                     state.mark_trajectory_settling(reference)
+            self._position_controller.end_if_faulted(self._axes, now=now)
         return outputs
 
     def _f5_stream_command(

@@ -89,6 +89,7 @@ def test_settle_feedback_and_endpoint_correction_own_state_and_generation() -> N
 def test_zero_displacement_path_cancel_invalidates_hold_generation() -> None:
     state = _ready_axis()
     state.begin_coordinated_path(
+        path_id="path",
         target_deg=0.0,
         moving=False,
         planned_profile={"kind": "test"},

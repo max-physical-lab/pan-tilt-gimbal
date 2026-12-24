@@ -21,7 +21,7 @@ from gimbalctl.motion.coordinated_path_planning import (
     plan_coordinated_waypoints,
     plan_latest_wins_retarget,
 )
-from gimbalctl.motion.value_types import MotionMode, MotionReference
+from gimbalctl.motion.value_types import MotionMode, MotionReference, PathEnd
 from gimbalctl.motion.position_feedback import (
     POSITION_SETTLE_VELOCITY_EPSILON_DPS,
     POSITION_TRACKING_REQUIRED_SAMPLES,
@@ -32,6 +32,7 @@ POSITION_SETTLE_ACCELERATION_EPSILON_DPS2 = 0.05
 POSITION_SETTLE_JERK_EPSILON_DPS3 = 0.5
 POSITION_STOPPED_FEEDBACK_MAX_AGE_SECONDS = 0.5
 MIN_REQUESTED_PATH_SAMPLES_PER_SEGMENT = 5
+PATH_STATE_BY_OUTCOME = {"reached": "complete", "stopped": "cancelled", "faulted": "fault", "power_off": "power_off"}
 
 
 @dataclass(frozen=True, slots=True)
@@ -102,6 +103,10 @@ class PositionController:
         self._waypoint_terminal_state = "complete"
         self._path_id: str | None = None
         self._segment_boundary_times: tuple[float, ...] = ()
+        self._path_started_at: float | None = None  # None: the last path already has its end
+        self._stop_requested = False
+        self._stop_requested_by: str | None = None
+        self.path_ends: list[PathEnd] = []  # decided, not yet collected by the runtime
 
     @property
     def owns_path(self) -> bool:
@@ -114,6 +119,36 @@ class PositionController:
     def owns_axis(self, node_id: int) -> bool:
         return node_id in (self._coordinated_path_axes or ())
 
+    def _end_path(
+        self, axes: Mapping[int, AxisPositionState], outcome: str, reason: str,
+        *, now: float, ended_by: str | None = None, error: str | None = None,
+    ) -> None:
+        """Decide how the running path ended; a path that has its end keeps it."""
+
+        if self._path_started_at is None:
+            return
+        assert self._path_id is not None and self._coordinated_path_axes is not None
+        positions = {node_id: axes[node_id].still_position_deg for node_id in self._coordinated_path_axes}
+        self.path_ends.append(PathEnd(
+            path_id=self._path_id,
+            axes=self._coordinated_path_axes,
+            outcome=outcome,
+            reason=reason,
+            ended_by=ended_by,
+            error=error,
+            final_encoder_position_deg={node_id: round(at, 6) for node_id, at in positions.items() if at is not None},
+            elapsed_seconds=round(max(0.0, now - self._path_started_at), 6),
+        ))
+        self._path_started_at = None
+        self._waypoint_terminal_state = PATH_STATE_BY_OUTCOME[outcome]
+
+    def end_if_faulted(self, axes: Mapping[int, AxisPositionState], *, now: float) -> None:
+        """One axis failing by itself ends the path, even while the other axis still moves."""
+
+        for node_id in self._coordinated_path_axes or ():
+            if axes[node_id].state == "fault":
+                self._end_path(axes, "faulted", "axis_faulted", now=now, error=axes[node_id].write_error)
+
     def start(
         self,
         axes: Mapping[int, AxisPositionState],
@@ -121,6 +156,7 @@ class PositionController:
         *,
         update_rate_hz: int,
         requested_duration_seconds: float | None = None,
+        now: float,
     ) -> dict[str, Any]:
         """Validate and commit a route from the current settled Pan/Tilt pose."""
 
@@ -133,7 +169,7 @@ class PositionController:
             requested_duration_seconds=requested_duration_seconds,
             minimum_samples_per_segment=MIN_REQUESTED_PATH_SAMPLES_PER_SEGMENT,
         )
-        self._commit_plan(axes, plan, kind="coordinated_waypoint_path")
+        self._commit_plan(axes, plan, kind="coordinated_waypoint_path", now=now)
         summary = dict(plan.summary)
         summary["path_id"] = self._path_id
         return summary
@@ -144,6 +180,7 @@ class PositionController:
         plan: CoordinatedPathPlan,
         *,
         kind: str,
+        now: float,
     ) -> None:
         """Atomically install a validated plan and initialize both axis states."""
 
@@ -151,6 +188,8 @@ class PositionController:
         self._waypoint_elapsed_seconds = 0.0
         self._waypoint_summary = dict(plan.summary)
         self._path_id = uuid4().hex
+        self._path_started_at = now
+        self._stop_requested = False
         segment_durations = getattr(plan.planner, "segment_durations", ())
         boundary_times: list[float] = []
         elapsed = 0.0
@@ -159,7 +198,6 @@ class PositionController:
             boundary_times.append(elapsed)
         self._segment_boundary_times = tuple(boundary_times)
         self._waypoint_summary["path_id"] = self._path_id
-        self._waypoint_terminal_state = "complete"
         self._coordinated_path_axes = plan.selected_axes
         self._coordinated_path_moving_axes = plan.moving_axes
         for node_id in plan.selected_axes:
@@ -177,6 +215,7 @@ class PositionController:
                 "kind": kind,
             }
             state.begin_coordinated_path(
+                path_id=self._path_id,
                 target_deg=plan.targets[node_id],
                 moving=node_id in plan.moving_axes,
                 planned_profile=planned_profile,
@@ -188,6 +227,9 @@ class PositionController:
         self,
         axes: Mapping[int, AxisPositionState],
         destination: Mapping[int, float],
+        *,
+        now: float,
+        requested_by: str | None,
     ) -> dict[str, Any]:
         """Replace the active coupled path from its current kinematic state."""
 
@@ -196,7 +238,9 @@ class PositionController:
                 "status": "blocked",
                 "reason": "latest-wins requires a running coordinated path",
             }
-        return self._replace_active_path(axes, [destination], requested_duration_seconds=None)
+        return self.replace_active_path(
+            axes, [destination], requested_duration_seconds=None, now=now, requested_by=requested_by
+        )
 
     def replace_active_path(
         self,
@@ -204,22 +248,11 @@ class PositionController:
         destinations: Sequence[Mapping[int, float]],
         *,
         requested_duration_seconds: float | None,
+        now: float,
+        requested_by: str | None,
     ) -> dict[str, Any]:
         """Apply the existing latest-wins policy to one active static target."""
 
-        return self._replace_active_path(
-            axes,
-            destinations,
-            requested_duration_seconds=requested_duration_seconds,
-        )
-
-    def _replace_active_path(
-        self,
-        axes: Mapping[int, AxisPositionState],
-        destinations: Sequence[Mapping[int, float]],
-        *,
-        requested_duration_seconds: float | None,
-    ) -> dict[str, Any]:
         plan = plan_latest_wins_retarget(
             axes,
             self._coordinated_path_axes or (),
@@ -228,7 +261,8 @@ class PositionController:
             destinations,
             requested_duration_seconds=requested_duration_seconds,
         )
-        self._commit_plan(axes, plan, kind="coordinated_latest_wins_retarget")
+        self._end_path(axes, "stopped", "superseded_by_new_path", now=now, ended_by=requested_by)
+        self._commit_plan(axes, plan, kind="coordinated_latest_wins_retarget", now=now)
         summary = dict(plan.summary)
         summary["path_id"] = self._path_id
         return {"status": "accepted", "path": summary}
@@ -239,6 +273,7 @@ class PositionController:
         axes: Mapping[int, AxisPositionState],
         *,
         now: float,
+        requested_by: str | None,
     ) -> tuple[int, ...] | None:
         """Invalidate and smoothly stop both axes if this node belongs to a path."""
 
@@ -249,7 +284,7 @@ class PositionController:
         correction_restarted_after_cancel = any(
             axes[path_axis].state == "moving" for path_axis in path_axes
         )
-        if self._waypoint_terminal_state == "cancelled" and not correction_restarted_after_cancel:
+        if self._stop_requested and not correction_restarted_after_cancel:
             return path_axes
         for path_axis in path_axes:
             state = axes[path_axis]
@@ -300,7 +335,9 @@ class PositionController:
                 state.invalidate_coordinated_cancel(position)
         self._waypoint_planner = None
         self._waypoint_elapsed_seconds = 0.0
-        self._waypoint_terminal_state = "cancelled"
+        self._stop_requested = True
+        self._stop_requested_by = requested_by
+        self.end_if_faulted(axes, now=now)
         return path_axes
 
     def advance(
@@ -446,6 +483,8 @@ class PositionController:
     def advance_feedback_settle_barrier(
         self,
         axes: Mapping[int, AxisPositionState],
+        *,
+        now: float,
     ) -> None:
         """Complete shared path ownership after every axis has stable feedback."""
 
@@ -459,15 +498,28 @@ class PositionController:
             return
         for path_axis in path_axes:
             axes[path_axis].mark_coordinated_settled()
+        if self._stop_requested:
+            self._end_path(axes, "stopped", "stop_requested", now=now, ended_by=self._stop_requested_by)
+        else:
+            self._end_path(axes, "reached", "endpoint_confirmed_by_encoder", now=now)
         self._coordinated_path_axes = None
         self._coordinated_path_moving_axes = None
 
-    def on_axis_released(self, node_id: int) -> None:
+    def on_axis_released(
+        self,
+        node_id: int,
+        axes: Mapping[int, AxisPositionState],
+        *,
+        now: float,
+        requested_by: str | None,
+    ) -> None:
         """Drop a released axis from path ownership after the shared settle barrier."""
 
         path_axes = self._coordinated_path_axes
         if path_axes is None or node_id not in path_axes:
             return
+        # At rest, but the endpoint was never confirmed: that is a stop, not an arrival.
+        self._end_path(axes, "stopped", "released_before_endpoint_was_confirmed", now=now, ended_by=requested_by)
         remaining = tuple(axis for axis in path_axes if axis != node_id)
         self._coordinated_path_axes = remaining or None
         if not remaining:
@@ -475,9 +527,21 @@ class PositionController:
             self._waypoint_planner = None
             self._waypoint_elapsed_seconds = 0.0
 
-    def fail(self, node_id: int, axes: Mapping[int, AxisPositionState], error: str) -> None:
-        """Clear path generation and fault its owned axes as one operation."""
+    def fail(
+        self,
+        node_id: int,
+        axes: Mapping[int, AxisPositionState],
+        error: str,
+        *,
+        outcome: str,
+        reason: str,
+        now: float,
+    ) -> str | None:
+        """Clear path generation and fault its owned axes as one operation; returns the path this belongs to."""
 
+        path_id = self._path_id if self.owns_axis(node_id) else None
+        if path_id is not None:
+            self._end_path(axes, outcome, reason, now=now, error=error)
         affected = (
             self._coordinated_path_axes
             if self._coordinated_path_axes is not None
@@ -488,13 +552,12 @@ class PositionController:
         self._waypoint_elapsed_seconds = 0.0
         for affected_axis in affected:
             axes[affected_axis].fail(error)
+        return path_id
 
-    def deactivate(self, axes: Mapping[int, AxisPositionState]) -> None:
+    def deactivate(self, axes: Mapping[int, AxisPositionState], *, now: float, ended_by: str | None) -> None:
         """Drop the route because the motor power goes off; the summary keeps how the path ended."""
 
-        if self._coordinated_path_axes is not None:
-            faulted = any(axes[axis].state == "fault" for axis in self._coordinated_path_axes)
-            self._waypoint_terminal_state = "fault" if faulted else "power_off"
+        self._end_path(axes, "power_off", "motor_power_off", now=now, ended_by=ended_by)
         self._waypoint_planner = None
         self._coordinated_path_axes = None
         self._coordinated_path_moving_axes = None
@@ -521,15 +584,13 @@ class PositionController:
             for axis in path_axes
         )
         path_state = (
-            "fault"
-            if path_faulted
+            self._waypoint_terminal_state
+            if path_faulted or not path_axes
             else "running"
             if self._waypoint_planner is not None
             else "stopping"
-            if path_axes and path_stopping
+            if path_stopping
             else "awaiting_encoder_settle"
-            if path_axes
-            else self._waypoint_terminal_state
         )
         summary.update(
             {

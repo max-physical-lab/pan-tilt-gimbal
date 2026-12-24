@@ -156,7 +156,8 @@ class ApiStatePowerMixin:
         motion_runtime = getattr(self, "motion_runtime", None)
         if motion_runtime is not None:
             with self._position_setpoint_gate:
-                motion_runtime.deactivate_all()
+                motion_runtime.deactivate_all(ended_by="api")
+            self._record_path_ends()
 
     def _clear_can_enabled_cache(self) -> None:
         with self._can_enabled_lock:

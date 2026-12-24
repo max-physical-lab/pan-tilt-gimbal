@@ -16,6 +16,7 @@ from gimbalctl.motion.runtime_model import (
 )
 from gimbalctl.motion.send_trace import PositionWriteAttempt, distribution, samples_after
 from gimbalctl.motion.snapshot import MotionAxisSnapshotV1, MotionStatusSnapshotV1
+from gimbalctl.motion.value_types import PathEnd
 
 
 class PlannedMotionDiagnosticsMixin:
@@ -224,18 +225,43 @@ class PlannedMotionDiagnosticsMixin:
             if state.state in {"moving", "stopping"}:
                 state.command_metrics.record_write_error()
 
-    def fail(self, node_id: int, error: str) -> None:
-        self._axis(node_id)
-        with self._lock:
-            self._position_controller.fail(node_id, self._axes, error)
+    def fail(
+        self,
+        node_id: int,
+        error: str,
+        *,
+        outcome: str = "faulted",
+        reason: str = "axis_faulted",
+        now: float | None = None,
+    ) -> str | None:
+        """Fault an axis and the path it is on; returns that path's id."""
 
-    def deactivate_all(self) -> None:
+        self._axis(node_id)
+        now = time.monotonic() if now is None else now
+        with self._lock:
+            return self._position_controller.fail(
+                node_id, self._axes, error, outcome=outcome, reason=reason, now=now
+            )
+
+    def deactivate_all(self, *, ended_by: str | None = None, now: float | None = None) -> None:
         """Invalidate queued setpoints before a manual supply/drive transition."""
 
+        now = time.monotonic() if now is None else now
         with self._lock:
-            self._position_controller.deactivate(self._axes)
+            self._position_controller.deactivate(self._axes, now=now, ended_by=ended_by)
             for state in self._axes.values():
                 state.deactivate()
+
+    @property
+    def has_path_ends(self) -> bool:
+        return bool(self._position_controller.path_ends)
+
+    def take_path_ends(self) -> list[PathEnd]:
+        """Hand over how paths ended since the last call, oldest first; each end is given out once."""
+
+        with self._lock:
+            ends, self._position_controller.path_ends = self._position_controller.path_ends, []
+            return ends
 
     def has_active_motion(self, node_id: int | None = None) -> bool:
         with self._lock:

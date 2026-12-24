@@ -94,7 +94,7 @@ def test_manual_power_off_cuts_gpio_when_can_io_lock_is_stuck(monkeypatch) -> No
     api.io_lock = threading.Lock()
     api._clear_speed_leases = lambda **_kwargs: None
     api._publish_motor_power_observation = lambda _gpio: None
-    api.motion_runtime = SimpleNamespace(deactivate_all=lambda: None)
+    api.motion_runtime = SimpleNamespace(deactivate_all=lambda **_kwargs: None, take_path_ends=lambda: [])
     api._motor_power_service = api._build_motor_power_service()
     api.io_lock.acquire()
     monkeypatch.setattr(state_constants, "POWER_CUT_IO_LOCK_TIMEOUT", 0.01)

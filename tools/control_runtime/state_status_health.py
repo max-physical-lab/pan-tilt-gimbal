@@ -36,6 +36,7 @@ from control_runtime.state_helpers import (
 )
 from gimbalctl.can.errors import GimbalCanError
 from gimbalctl.hardware.gpio import GpioError, GpioState
+from gimbalctl.service.release_identity import PROCESS_INSTANCE_ID
 
 
 class ApiStateStatusHealthMixin:
@@ -74,6 +75,7 @@ class ApiStateStatusHealthMixin:
                 "sequence": sequence,
                 "timestamp": datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
                 "monotonic": round(time.monotonic(), 6),
+                "process_instance_id": PROCESS_INSTANCE_ID,
                 "event": event,
                 "source": source,
                 "reason": reason,
