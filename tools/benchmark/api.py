@@ -115,15 +115,11 @@ class HttpGimbal:
         return self._request(self._control, "/api/status")["gimbal"]
 
     def release_identity(self) -> dict[str, Any]:
-        """What each runtime process was started from (``RELEASE_FIELDS``), by process: the control core and the API facade."""
-        page = self._request(self._control, "/api/diagnostics/release")
-        found: dict[str, Any] = {}
-        for name in ("control_core", "facade"):
-            identity = page.get(name)
-            if not isinstance(identity, dict) or not identity.get("release_id"):
-                raise BenchmarkError(f"the control API names no {name} release: a record that cannot say which runtime flew it is not comparable")
-            found[name] = {field: identity.get(field) for field in RELEASE_FIELDS}
-        return found
+        """What the runtime process was started from (``RELEASE_FIELDS``), from the status page."""
+        identity = self.status().get("runtime_release")
+        if not isinstance(identity, dict) or not identity.get("release_id"):
+            raise BenchmarkError("the status page names no runtime release: a record that cannot say which runtime flew it is not comparable")
+        return {field: identity.get(field) for field in RELEASE_FIELDS}
 
     def motion_snapshot(self) -> dict[str, Any]:
         """The position runtime's own snapshot (what its planner reads), from the status page."""

@@ -30,7 +30,6 @@ def client(folder: Path = REPOSITORY) -> dict[str, Any]:
 def describe(software: dict[str, Any] | None) -> str:
     """One line for a report; what the record does not hold (an older one, or a run that ended before the runtime answered) is "unknown"."""
     software = software or {}
-    runtime = software.get("runtime") or {}
-    core, facade = (((runtime.get(name) or {}).get("release_id") or "unknown")[:SHOWN] for name in ("control_core", "facade"))
+    release = (software.get("runtime") or {}).get("release_id") or "unknown"
     edited = " (edited)" if software.get("dirty") else ""
-    return f"client commit {(software.get('commit') or 'unknown')[:SHOWN]}{edited}; runtime core {core}, facade {facade}"
+    return f"client commit {(software.get('commit') or 'unknown')[:SHOWN]}{edited}; runtime release {release[:SHOWN]}"

@@ -4,12 +4,18 @@ import json
 import re
 import threading
 import time
+from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from types import SimpleNamespace
 
 import pytest
 
 from benchmark.api import ApiError, HttpGimbal
 from benchmark.port import BenchmarkError, SetupLost
+from control.motion_api_support import _serve_api, bare_api
+from control_runtime import state_helpers
+from gimbalctl.service.mutation_idempotency import MutationIdempotencyGate
+from gimbalctl.service.status_response_cache import StatusResponseCache
 
 OWNER = "ab" * 16
 PLAN = {"duration_seconds": 2.5}
@@ -30,7 +36,7 @@ class Fake:
         self.counters: dict = COUNTERS
         self.unconfirmed_starts = 0  # answer this many path starts with "CAN enable must be confirmed"
         self.bad_reference = False
-        self.release: dict = {"status": "ok", "facade": IDENTITY | {"component": "facade"}, "control_core": IDENTITY | {"component": "core"}}
+        self.release: dict | None = IDENTITY
         self.can_timeouts = 0  # answer this many reference captures with the 400 "no CAN response" the API gives a silent servo
         self.stall_reads = 0  # hold this many GETs past the client's timeout (a runtime stuck behind a CAN timeout)
         self.stall_posts = 0
@@ -64,14 +70,12 @@ def server():
                 fake.stall_reads -= 1
                 time.sleep(0.6)
             if self.path == "/api/status":
-                gimbal = {"control_owner_instance_id": OWNER, "control_owner_time_unix_ms": int(time.time() * 1000)}
+                gimbal = {"control_owner_instance_id": OWNER, "control_owner_time_unix_ms": int(time.time() * 1000), "runtime_release": fake.release}
                 self._send(200, {"gimbal": gimbal if fake.no_motion_snapshot else gimbal | {"motion_control": MOTION} | fake.counters})
             elif self.path.startswith("/api/motion/position/path/status"):
                 self._send(200, {"path": {"state": "running"}})
             elif "/trace" in self.path or "/encoder-trace" in self.path:
                 self._send(200, {"samples": [{"sequence": 7, "monotonic": 1.0}], "latest_sequence": 99})
-            elif self.path == "/api/diagnostics/release":
-                self._send(200 if fake.release else 404, fake.release)
             elif self.path == "/api/power-monitor/status":
                 self._send(200, fake.power)
             else:
@@ -249,16 +253,57 @@ def test_can_counters_come_from_the_status_page_and_a_missing_one_is_not_fatal(s
     assert HttpGimbal("http://127.0.0.1:1", None, timeout=0.3).can_counters() is None
 
 
-def test_the_runtime_release_names_both_processes_and_a_runtime_that_cannot_say_is_an_error(server) -> None:
+@pytest.mark.parametrize("release", [None, {}, IDENTITY | {"release_id": None}])
+def test_a_runtime_that_cannot_name_its_release_is_an_error(server, release) -> None:
     fake, url = server
-    kept = {k: IDENTITY[k] for k in ("release_id", "artifact_sha256", "process_started_at", "process_instance_id")}
-    assert HttpGimbal(url, None).release_identity() == {"control_core": kept, "facade": kept}
-    fake.release = {"status": "ok", "facade": IDENTITY, "control_core": None}
-    with pytest.raises(BenchmarkError, match="names no control_core release"):
+    fake.release = release
+    with pytest.raises(BenchmarkError, match="names no runtime release"):
         HttpGimbal(url, None).release_identity()
-    fake.release = {}
-    with pytest.raises(ApiError):
-        HttpGimbal(url, None).release_identity()
+
+
+@pytest.fixture()
+def installed(monkeypatch):
+    """The control API that the release tooling installs, behind its real handler; only what would talk to CAN or the host is replaced."""
+    api = bare_api()
+    api.runtime_identity = IDENTITY
+    api._mutation_idempotency = MutationIdempotencyGate(OWNER)
+    api._status_lock, api._status_payload, api._status_updated_at = threading.Lock(), {}, 0.0
+    api.experiment_runtime = SimpleNamespace(snapshot=dict)
+    for part in ("system_health_snapshot", "observability_snapshot", "_can_transport_payload"):
+        setattr(api, part, dict)
+    api._encoder_feedback_payload = lambda: {"receive": {"received_frames": 5, "unrelated_frames": 0}}
+    api._status_response_cache = StatusResponseCache(api._build_status_response, ttl_seconds=0.0)
+    monkeypatch.setattr(state_helpers, "camera_status", dict)
+    api._active_speed_nodes = lambda: []
+    api.request_status_refresh = lambda: None
+    api.set_can_enable = lambda node, enabled: {"node_id": node, "enabled": enabled}
+    api.set_encoder_auto_return = lambda node, period_ms, _allow_unsafe: (HTTPStatus.OK, {"node_id": node, "period_ms": period_ms})
+    api.capture_position_reference = lambda node, **_limits: api.motion_runtime.capture_reference(node, coordinate_counts=0, speed_rpm=0)
+    httpd, thread, url = _serve_api(api)
+    yield url
+    httpd.shutdown()
+    httpd.server_close()
+    thread.join(timeout=2)
+
+
+def test_the_installed_control_api_names_its_release_and_serves_every_route_a_run_uses(installed) -> None:
+    gimbal = HttpGimbal(installed, None)
+    assert gimbal.release_identity() == {
+        "release_id": "r7", "artifact_sha256": "c" * 64, "process_started_at": "2026-10-12T03:00:00Z", "process_instance_id": OWNER,
+    }
+    for node in (1, 2):
+        gimbal.enable_axis(node)
+        gimbal.set_encoder_auto_return(node, 0)
+        gimbal.capture_reference(node)
+    assert gimbal.motion_snapshot()["axes"]["1"]["reference_captured"]
+    assert gimbal.can_counters().rx_frames == 5
+    gimbal.confirm_enabled(200, 100)
+    assert gimbal.start_path([(3.0, 2.0)], 5.0, 200, 100)["status"] == "accepted"
+    assert gimbal.path_state() == "running"
+    assert gimbal.encoder_rows(1, 0) == gimbal.command_rows(1, 0) == ([], 0)
+    gimbal.cancel_path()
+    with pytest.raises(ApiError, match="409"):  # the axis has not come to rest: the route answers, and refuses
+        gimbal.release(1)
 
 
 def test_a_path_start_may_take_far_longer_than_an_ordinary_request(server, monkeypatch) -> None:
