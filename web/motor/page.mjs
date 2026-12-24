@@ -72,6 +72,7 @@ export function mountMotorPage(root) {
         trajectory.request(values, {ready});
       },
       beforeMove: () => trajectory.beginRun(),
+      moveStarted: () => trajectory.started(model.snapshot.get()),
       moveFailed: () => { trajectory.abortRun(); lastParams = ''; },
       retargeted: () => trajectory.note('已替換為新目標：規劃曲線是原目標的規劃，實測曲線是實際走過的軌跡。'),
     },

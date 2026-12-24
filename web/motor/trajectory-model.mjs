@@ -7,7 +7,7 @@ const TRACE_POLL_MS = 250;
 const MAX_SAMPLES = 4000;
 const PRE_START_SLACK_S = 0.2;
 const TRACE_TIMEOUT_MS = 3000;
-const FINISHED = new Set(['settled', 'complete', 'already_at_target']);
+const FINISHED = new Set(['settled', 'complete', 'cancelled', 'already_at_target']);
 const query = params => `pan=${params.pan}&tilt=${params.tilt}&t_ref=${params.tRef}&rate=${params.rate}&points=400`;
 
 const emptyState = () => ({preview: null, error: null, note: null, phase: 'idle', plan: null, measured: {}, cursor: null});
@@ -28,6 +28,7 @@ export function createTrajectoryModel({model}) {
   let t0 = null;
   let baseline = 0;
   let last = null;
+  let startAnswered = false;
 
   const get = path => model.call(path, {}, TRACE_TIMEOUT_MS);
 
@@ -84,9 +85,16 @@ export function createTrajectoryModel({model}) {
     const encoder = await Promise.all(AXIS_IDS.map(id => get(`/api/motion/position/encoder-trace?axis=${id}&after_sequence=999999999&limit=1`).catch(() => null)));
     cursors = Object.fromEntries(AXIS_IDS.map((id, index) => [id, encoder[index]?.latest_sequence ?? 0]));
     t0 = null;
+    startAnswered = false;
     patch({phase: 'running', plan: preview, measured: {}, cursor: 0, note: null});
     poll = setInterval(() => pollOnce().catch(() => {}), TRACE_POLL_MS);
     return true;
+  }
+
+  /** The start was accepted and `snapshot` was read after that: from here on the path state is this run's. */
+  function started(snapshot) {
+    startAnswered = true;
+    observe(snapshot);
   }
 
   function endRun(phase) {
@@ -99,9 +107,9 @@ export function createTrajectoryModel({model}) {
     patch({phase: 'idle', plan: null, measured: {}, cursor: null});
   }
 
-  /** Follow the controller's path state: a finished or stopped path ends collection. */
+  /** Follow the controller's path state: a finished or stopped path ends collection. Until the start is answered it is the previous path's. */
   function observe(snapshot) {
-    if (state.get().phase !== 'running') return;
+    if (state.get().phase !== 'running' || !startAnswered) return;
     const pathState = snapshot.path?.state;
     const settled = AXIS_IDS.every(id => ['settled', 'ready'].includes(snapshot.motion[id]?.state));
     if (FINISHED.has(pathState) || (pathState == null && settled && t0 != null)) endRun('done');
@@ -123,5 +131,5 @@ export function createTrajectoryModel({model}) {
     state.set(emptyState());
   }
 
-  return {state, request, refresh, note, beginRun, abortRun, observe, clear};
+  return {state, request, refresh, note, beginRun, started, abortRun, observe, clear};
 }

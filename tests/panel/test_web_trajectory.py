@@ -90,7 +90,11 @@ await sleep(500);
 assert.equal(calls.filter(url => url.includes('/preview')).length, 1, 'the plan is frozen while running');
 assert.equal(traj.state.get().plan, planned);
 assert.ok(traj.state.get().measured[1].t.length >= 2, 'measured samples are collected relative to the path start');
-traj.observe({{path: {{state: 'settled'}}, motion: {{1: {{state: 'settled'}}, 2: {{state: 'settled'}}}}}});
+const rest = {{1: {{state: 'settled'}}, 2: {{state: 'settled'}}}};
+const moving = {{1: {{state: 'moving'}}, 2: {{state: 'moving'}}}};
+traj.started({{path: {{state: 'running'}}, motion: moving}});
+assert.equal(traj.state.get().phase, 'running');
+traj.observe({{path: {{state: 'settled'}}, motion: rest}});
 await sleep(100);
 assert.equal(traj.state.get().phase, 'done');
 traj.request({{pan: 7, tilt: 2, tRef: 3, rate: 100}});
@@ -98,9 +102,53 @@ await sleep(450);
 assert.equal(traj.state.get().phase, 'idle', 'editing after a finished run returns to live preview');
 assert.deepEqual(traj.state.get().measured, {{}});
 assert.equal(await traj.beginRun(), true);
+traj.started({{path: {{state: 'running'}}, motion: moving}});
 traj.observe({{path: {{state: 'power_off'}}, motion: {{1: {{state: 'speed'}}, 2: {{state: 'speed'}}}}}});
 await sleep(100);
 assert.equal(traj.state.get().phase, 'fault', 'a path the power-off ended is not collected any longer');
+
+// every way a path can end ends the run and its trace requests; what the previous path left behind does not
+for (const [ending, phase] of [['complete', 'done'], ['cancelled', 'done'], ['already_at_target', 'done'], ['fault', 'fault'], ['power_off', 'fault']]) {{
+  traj.request({{pan: 7, tilt: 2, tRef: 3, rate: 100}});
+  await sleep(300);
+  assert.equal(await traj.beginRun(), true);
+  traj.observe({{path: {{state: ending}}, motion: rest}});
+  await sleep(50);
+  assert.equal(traj.state.get().phase, 'running', `the previous path's ${{ending}} ended a run that has not started`);
+  if (ending !== 'already_at_target') traj.started({{path: {{state: 'running'}}, motion: moving}});
+  else traj.started({{path: {{state: ending}}, motion: rest}});
+  traj.observe({{path: {{state: ending}}, motion: rest}});
+  await sleep(100);
+  assert.equal(traj.state.get().phase, phase, ending);
+  const asked = calls.length;
+  await sleep(600);
+  assert.equal(calls.length, asked, `${{ending}}: still asking for the trace`);
+}}
+// the start button: the run begins before the start is sent, and is told how it was answered
+{{
+  const element = () => ({{style: {{}}, dataset: {{}}, options: [], children: [], listeners: {{}}, classList: {{add() {{}}, toggle() {{}}}},
+    append(...nodes) {{ this.children.push(...nodes); }}, replaceChildren(...nodes) {{ this.children = nodes; }}, setAttribute() {{}}, removeAttribute() {{}},
+    addEventListener(name, listener) {{ this.listeners[name] = listener; }}}});
+  globalThis.document = {{createElement: element, createTextNode: text => ({{text}})}};
+  globalThis.Node = class {{}};
+  const {{createStore}} = await import('file://{MOTOR}/../core/store.mjs');
+  const {{buildSnapshot}} = await load('snapshot.mjs');
+  const {{mountPosePanel}} = await load('pose-panel.mjs');
+  const order = [];
+  let accepted = true;
+  const root = element();
+  mountPosePanel(root, {{
+    model: {{snapshot: createStore(buildSnapshot({{}})), busy: createStore(false)}}, mode: createStore('pose'),
+    pose: {{move: async () => {{ order.push('move'); return accepted; }}}},
+    hooks: {{beforeMove: async () => order.push('begin'), moveStarted: () => order.push('started'), moveFailed: () => order.push('failed')}},
+  }});
+  const all = node => [node, ...(node.children || []).flatMap(all)];
+  const press = all(root).filter(node => node.listeners?.click)[1].listeners.click;
+  await press();
+  accepted = false;
+  await press();
+  assert.deepEqual(order, ['begin', 'move', 'started', 'begin', 'move', 'failed']);
+}}
 console.log('ok');
 process.exit(0);
 """

@@ -9,7 +9,7 @@ const field = (label, input) => h('label', {}, h('span', {class: 'l'}, label), i
 /** Mode B panel: target angles, the speed scale (1/T_ref), the update rate, and the path buttons. */
 /**
  * hooks: onParams(values, ready) when the plan inputs change; beforeMove() -> Promise<boolean> to
- * freeze the preview; moveFailed(); retargeted().
+ * freeze the preview; moveStarted() once the start is accepted and read back; moveFailed(); retargeted().
  */
 export function mountPosePanel(root, {model, pose, mode, hooks = {}}) {
   const pan = numberInput({step: 0.1}, 0);
@@ -23,7 +23,8 @@ export function mountPosePanel(root, {model, pose, mode, hooks = {}}) {
   const capture = button('擷取參考位置', () => pose.capture());
   const move = button('開始', async () => {
     await hooks.beforeMove?.();
-    if (!(await pose.move(values()))) hooks.moveFailed?.();
+    if (await pose.move(values())) hooks.moveStarted?.();
+    else hooks.moveFailed?.();
   }, {class: 'primary'});
   const retarget = button('替換目標', async () => {
     if (await pose.retarget(values())) hooks.retargeted?.();
