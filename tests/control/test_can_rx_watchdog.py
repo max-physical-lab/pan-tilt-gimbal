@@ -9,7 +9,7 @@ from types import SimpleNamespace
 
 import pytest
 from control.motion_api_support import LoopPacer, _paced_api, _run_loop_until
-from control_runtime import state_constants
+from control_runtime import state_can_transport, state_constants
 from gimbalctl.can.errors import GimbalCanError
 
 
@@ -120,3 +120,38 @@ def test_an_adapter_bell_is_recorded_once_a_second_not_per_frame() -> None:
     api._can_rx_checked_at = 0.0
     api._check_can_rx_alive(owner)
     assert [(kw["details"]["bell_total"], kw["details"]["new"]) for _, kw in api.events] == [(3, 3), (9, 6)]
+
+
+def _owner_at(now: float, ages: dict[int, float]):
+    """An owner whose newest auto-return sample of each axis is ``ages[node]`` old on a frozen clock that reads ``now``."""
+    samples = {node: SimpleNamespace(received_at_monotonic=now - age, sequence=1) for node, age in ages.items()}
+    feedback = SimpleNamespace(
+        auto_return_states=lambda: {1: "enabled", 2: "enabled"}, latest=samples.get, node_to_axis={1: 1, 2: 2},
+        slot_poll_silence=lambda _node_id, _now: None,
+    )
+    return SimpleNamespace(encoder_feedback=feedback, bus=None)
+
+
+@pytest.mark.parametrize("stale_node", [1, 2], ids=["pan-stale", "tilt-stale"])
+@pytest.mark.parametrize(("age_ms", "trips"), [(249, False), (250, False), (251, True)])
+def test_each_axis_trips_on_its_own_age_strictly_past_the_threshold(monkeypatch, stale_node, age_ms, trips) -> None:
+    """Only an age strictly greater than CAN_RX_SILENCE_SECONDS trips, and only for the stale axis while the other stays 4 ms fresh."""
+
+    assert state_constants.CAN_RX_SILENCE_SECONDS == 0.25
+    now = 1024.0  # 1024 - 0.25 is exact in binary, so the 250 ms case sits on the threshold, not a rounding step beside it
+    monkeypatch.setattr(state_can_transport, "time", SimpleNamespace(monotonic=lambda: now))
+    api = _streaming_api()
+    assert sorted(api.motion_runtime.axes_in_trajectory()) == [1, 2]
+    api._can_rx_checked_at = now - 1.0  # the last check was a second ago: this one is due
+    fresh_node = 3 - stale_node
+    owner = _owner_at(now, {stale_node: age_ms / 1000.0, fresh_node: 0.004})
+    if trips:
+        with pytest.raises(GimbalCanError, match=f"node {stale_node}") as raised:
+            api._check_can_rx_alive(owner)
+        assert f"node {fresh_node}" not in str(raised.value)
+        assert [(name, kw["details"]["silent_seconds"]) for name, kw in api.events] == [("can_rx_silent", {stale_node: 0.251})]
+        assert api._can_failure_streak >= state_constants.CAN_RECOVERY_FAILURES
+    else:
+        api._check_can_rx_alive(owner)
+        assert api.events == [] and api._can_failure_streak == 0
+    assert api._can_rx_checked_at == now  # the check ran on this frozen clock instead of being skipped by its rate limit
