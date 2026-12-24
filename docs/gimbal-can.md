@@ -280,7 +280,8 @@ Pi 端不是把瀏覽器的每一次滑桿事件直接當成永久速度命令�
 每個速度命令都有單調遞增的 command sequence；API 回應及 `/api/status` 會顯示最後命令、
 最後成功 0x32 回讀、連續失敗、延遲與 HTTP request ID。事件同時寫入 systemd journal、
 記憶體 ring，以及 journal 檔（預設 `var/gimbal-events.jsonl`，由環境變數 `GIMBAL_EVENT_JOURNAL` 指定；Lyra 上由 `pan-tilt-gimbal-control.service` 指向 `/var/lib/pan-tilt-gimbal-control/gimbal-events.jsonl`，上限 4 MiB、保留最近 256 筆），因此 API 重啟後
-仍可從 `/api/events` 還原最近的斷電因果鏈。GPIO17 HIGH 只代表控制腳電位，不代表 20V
+仍可從 `/api/events` 還原最近的斷電因果鏈。解除位置參考被拒絕（軸尚未停穩）時記為
+`planned_position_release_refused`，只有真的解除才記 `planned_position_reference_released`。GPIO17 HIGH 只代表控制腳電位，不代表 20V
 已到達 SERVO42D；只有看到 CAN 回應才會標記 control path confirmed，實際電壓仍須萬用電表量測。
 
 Lyra 的 systemd journal 經 `host-journal` 發布元件改為持久化（來源 `deploy/config/pan-tilt-gimbal-journald.conf`，裝為 `/etc/systemd/journald.conf.d/50-pan-tilt-gimbal.conf`），日誌存於 `/var/log/journal/<machine-id>/`，重開機或斷電後仍在；總量上限 200 MiB、單檔 16 MiB、至少保留 4 GiB 空間、最多保留 14 天，先到的限制生效。`chenliangyu` 屬 `adm` 群組，不需 sudo 即可讀：`journalctl --list-boots` 列出各次開機，`journalctl -b -1` 看上一次開機，`journalctl -b -1 -u pan-tilt-gimbal-api.service` 限單一服務，`journalctl --disk-usage` 看占用。只有發布之後的日誌會保留；回復只刪除 drop-in 並重啟 journald，已寫入的日誌檔不會被刪。

@@ -303,10 +303,11 @@ class PositionControlService:
         _validate_axis(node_id, ports.axes)
         with ports.position_setpoint_gate:
             result = ports.motion_runtime.release_reference(node_id)
+        refused = result.get("released") is False
         ports.record_event(
-            "planned_position_reference_released",
+            "planned_position_release_refused" if refused else "planned_position_reference_released",
             source="operator_panel",
-            reason="returned_axis_to_speed_control_mode",
+            reason="axis_not_settled" if refused else "returned_axis_to_speed_control_mode",
             details={"node_id": node_id, **result},
         )
         return {"status": "ok", "motion": result}
