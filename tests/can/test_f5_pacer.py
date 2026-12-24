@@ -10,6 +10,9 @@ import socket
 import sys
 import termios
 import time
+from collections.abc import Iterator
+from contextlib import suppress
+from types import SimpleNamespace
 
 import pytest
 
@@ -46,6 +49,19 @@ from gimbalctl.can import f5_pacer_runner
 # macOS has no B460800; the pty ignores the rate either way.
 PORTABLE_BAUD = 230400 if sys.platform == "darwin" else 460800
 MS = 1_000_000
+POLL_SECONDS = 0.002
+
+
+def polls(timeout: float) -> Iterator[None]:
+    """Pace a wait and end it after ``timeout`` seconds of polling, counted in polls instead of wall-clock time.
+
+    The job queue SIGSTOPs a whole test for up to minutes when its machine runs short of memory. A wall-clock deadline
+    passes meanwhile, and the wait would end before the child could act again.
+    """
+
+    for _ in range(round(timeout / POLL_SECONDS)):
+        yield
+        time.sleep(POLL_SECONDS)
 
 
 def f5_payload(node_id: int, counts: int) -> bytes:
@@ -320,14 +336,11 @@ class PipeTty:
         self.data = bytearray()
 
     def read_until(self, size: int, timeout: float = 2.0) -> bytes:
-        deadline = time.monotonic() + timeout
-        while len(self.data) < size and time.monotonic() < deadline:
-            try:
-                chunk = os.read(self.read_fd, 4096)
-            except BlockingIOError:
-                time.sleep(0.001)
-                continue
-            self.data.extend(chunk)
+        for _ in polls(timeout):
+            with suppress(BlockingIOError):
+                self.data.extend(os.read(self.read_fd, 4096))
+            if len(self.data) >= size:
+                break
         return bytes(self.data)
 
     def close(self) -> None:
@@ -357,12 +370,42 @@ def pacer(pipe_tty: PipeTty):
 
 
 def _receipts_until(pacer: F5Pacer, count: int, timeout: float = 2.0) -> list[FrameReceipt]:
-    deadline = time.monotonic() + timeout
     receipts: list[FrameReceipt] = []
-    while len(receipts) < count and time.monotonic() < deadline:
+    for _ in polls(timeout):
         receipts.extend(pacer.drain_receipts())
-        time.sleep(0.002)
+        if len(receipts) >= count:
+            break
     return receipts
+
+
+@pytest.mark.parametrize("wait", ["receipts", "pipe", "datagrams", "pty"])
+def test_a_stop_of_the_whole_test_does_not_use_up_a_wait(monkeypatch, pipe_tty: PipeTty, wait: str) -> None:
+    """The job queue may SIGSTOP a test and its children; what the child does once they continue must still be seen."""
+
+    receipt = FrameReceipt(2, 2, STATUS_SENT, 0, 0)
+    arrived: list[FrameReceipt] = []
+    datagrams = DatagramTty()
+    now = [0.0]
+
+    def sleep(_seconds: float) -> None:
+        if not now[0]:  # stopped in the first sleep; the child acts right after both continue
+            now[0] = 60.0
+            arrived.append(receipt)
+            os.write(pipe_tty.write_fd, b"x\r")
+            datagrams.child.send(b"x\r")
+
+    monkeypatch.setattr(sys.modules[__name__], "time", SimpleNamespace(monotonic=lambda: now[0], sleep=sleep))
+    try:
+        if wait == "receipts":
+            assert _receipts_until(SimpleNamespace(drain_receipts=lambda: arrived[:]), 1) == [receipt]
+        elif wait == "pipe":
+            assert pipe_tty.read_until(2) == b"x\r"
+        elif wait == "datagrams":
+            assert datagrams.datagrams(1) == [b"x\r"]
+        else:
+            assert PtyMaster(pipe_tty.read_fd).lines(1) == [b"x"]
+    finally:
+        datagrams.close()
 
 
 def test_child_reports_its_scheduling_class(pacer: F5Pacer) -> None:
@@ -425,12 +468,12 @@ class DatagramTty:
 
     def datagrams(self, count: int, timeout: float = 5.0) -> list[bytes]:
         got: list[bytes] = []
-        deadline = time.monotonic() + timeout
-        while len(got) < count and time.monotonic() < deadline:
-            try:
-                got.append(self.host.recv(65536))
-            except BlockingIOError:
-                time.sleep(0.001)
+        for _ in polls(timeout):
+            with suppress(BlockingIOError):
+                while len(got) < count:
+                    got.append(self.host.recv(65536))
+            if len(got) >= count:
+                break
         return got
 
     def close(self) -> None:
@@ -537,9 +580,9 @@ def test_dead_child_turns_every_write_into_a_transport_error(pacer: F5Pacer) -> 
     assert pacer._process is not None
     pacer._process.kill()
     pacer._process.wait(timeout=2)
-    deadline = time.monotonic() + 2
-    while pacer.status()["state"] != "failed" and time.monotonic() < deadline:
-        time.sleep(0.005)
+    for _ in polls(2.0):
+        if pacer.status()["state"] == "failed":
+            break
     assert pacer.status()["state"] == "failed"
     with pytest.raises(F5PacerError):
         pacer.relay(b"t0011F6\r", 1, 0xF6, time.monotonic() + 2.0)
@@ -564,12 +607,11 @@ class PtyMaster:
         self.buffer = bytearray()
 
     def lines(self, count: int, timeout: float = 2.0) -> list[bytes]:
-        deadline = time.monotonic() + timeout
-        while self.buffer.count(b"\r") < count and time.monotonic() < deadline:
-            try:
+        for _ in polls(timeout):
+            if self.buffer.count(b"\r") >= count:
+                break
+            with suppress(OSError):
                 self.buffer.extend(os.read(self.fd, 4096))
-            except (BlockingIOError, OSError):
-                time.sleep(0.001)
         *complete, rest = bytes(self.buffer).split(b"\r")
         taken = complete[:count]
         consumed = sum(len(line) + 1 for line in taken)
