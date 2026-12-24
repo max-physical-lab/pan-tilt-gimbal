@@ -13,13 +13,13 @@
 <text x="62" y="68" class="title">Pan-Tilt Gimbal｜完整外部電路圖</text>
 <text x="64" y="105" class="subtitle">以元件端子、電源軌和實際電路節點表示；相同網名在電氣上相連。只畫外部接頭，不展開 SERVO42D 或馬達內部。</text>
 <rect x="60" y="126" width="2280" height="48" rx="9" fill="#fff8e9" stroke="#e7bd62" stroke-width="1.5"/>
-<text x="80" y="156" class="small">Pi 由 Pin 4 / 6 供電；Pin 39 空置；Pin 40 控制 Nidec 開／關、Pin 12 控制轉速；Nidec 使用 XL4015 轉換出的 12V。</text>
-<text x="64" y="194" class="tiny">紅 +20V　橘 +12V_NIDEC　金 +5V_PI（Pi＋3 顆 3010）　紫 +3.3V　靛藍 INA226／I²C　黑 GND_SYS 共地　橘/綠 CAN-H/L　灰虛線 LOAD−　青虛線網路備選</text>
+<text x="80" y="156" class="small">Pi 由 Pin 4 / 6 供電；Pin 39 空置；Pin 12 控制 3010 風扇、Pin 35 控制 Nidec 轉速；Nidec 使用 XL4015 轉換出的 12V。</text>
+<text x="64" y="194" class="tiny">紅 +20V　橘 +12V_NIDEC　金 +5V_PI（Pi＋3 顆 3010）　紫 +3.3V　靛藍 INA3221／I²C　黑 GND_SYS 共地　橘/綠 CAN-H/L　灰虛線 LOAD−　青虛線網路備選</text>
 
 <!-- Power and low-side circuit -->
 <rect x="50" y="210" width="2300" height="690" rx="16" class="panel"/>
 <text x="82" y="252" class="section">1｜主電源、正極總開關與降壓支路</text>
-<text x="84" y="280" class="small">PD 觸發板輸出 20V，SW1 切換正線；INA226 量整機輸入；XL4005 供 5V，XL4015 將 20V 降至 Nidec 用 12V。</text>
+<text x="84" y="280" class="small">PD 觸發板輸出 20V，SW1 切換正線；INA3221 量風扇與兩顆馬達支路；XL4005 供 5V，XL4015 將 20V 降至 Nidec 用 12V。</text>
 
 <!-- USB-C PD source and trigger -->
 <rect x="82" y="372" width="190" height="132" rx="10" class="module"/>
@@ -31,17 +31,14 @@
 <text x="496" y="382" text-anchor="middle" class="compname">J1　PD 觸發板</text>
 <text x="496" y="408" text-anchor="middle" class="small">USB-C 輸入／端子台輸出</text>
 <circle cx="322" cy="438" r="5" class="terminal"/><text x="342" y="444" class="pintext">USB-C</text>
-<circle cx="670" cy="438" r="5" class="terminal"/><path d="M670 438 H683 M713 438 H715 V410" class="wire p20"/><circle cx="683" cy="438" r="4.5" class="terminal"/><circle cx="713" cy="438" r="4.5" class="terminal"/><path d="M683 438 L708 423" class="wire p20"/>
-<path d="M715 410 V400 M715 360 V350 M715 400 V392 L707 384 L723 376 L707 368 L723 360 L715 350" class="wire p20"/>
-<rect x="700" y="360" width="30" height="40" rx="3" class="resistor"/><text x="735" y="385" class="tiny">RSH1 5mΩ／10A</text>
-<path d="M715 350 V320" class="wire p20"/>
+<circle cx="670" cy="438" r="5" class="terminal"/><path d="M670 438 H683 M713 438 H715 V320" class="wire p20"/><circle cx="683" cy="438" r="4.5" class="terminal"/><circle cx="713" cy="438" r="4.5" class="terminal"/><path d="M683 438 L708 423" class="wire p20"/>
 <circle cx="670" cy="520" r="5" class="terminal"/><path d="M670 520 H700 V862" class="wire gnd"/>
 <text x="555" y="433" class="pintext">+20V_PD</text><text x="560" y="515" class="pintext">GND_SYS（共地）</text><text x="678" y="468" class="tiny">SW1 實體總開關</text><text x="678" y="487" class="tiny">切 +20V 正線</text>
 
 <!-- Common supply rails -->
 <path d="M715 320 H2280" class="wire p20"/>
 <circle cx="715" cy="320" r="6" class="dot"/>
-<text x="2070" y="306" class="body" fill="#b82d34">+20V_BUS（RSH1 後；全機供電軌）</text>
+<text x="2070" y="306" class="body" fill="#b82d34">+20V_BUS（SW1 後；全機供電軌）</text>
 <path d="M700 862 H2280" class="wire gnd"/>
 <circle cx="700" cy="862" r="6" class="dot"/>
 <text x="2110" y="850" class="body">GND_SYS（所有支路共地；不經 SW1）</text>
@@ -78,21 +75,17 @@
 <circle cx="1470" cy="485" r="5" class="terminal"/><path d="M1470 485 H1480" class="wire p12"/><rect x="1480" y="467" width="150" height="36" rx="7" class="nettag pwrTag"/><text x="1555" y="491" text-anchor="middle" class="tagtxt">+12V_NIDEC</text>
 <text x="1150" y="580" class="tiny">VOUT+ 調整為 12V；非隔離，共地</text>
 
-<!-- INA226 system monitor: external high-side shunt and shared I2C1 bus -->
+<!-- INA3221 monitor: three on-board high-side shunts on the shared I2C1 bus -->
 <rect x="285" y="620" width="430" height="195" rx="10" class="module" style="fill:#f8f6ff;stroke:#6554c0;stroke-width:2.2"/>
-<text x="500" y="650" text-anchor="middle" class="compname" style="fill:#5145a8">U5　INA226 整機電壓／電流監測</text>
-<text x="500" y="675" text-anchor="middle" class="tiny">高側量測；RSH1 串在 +20V 正線</text>
-<path d="M715 410 H735 V700 H715" class="wire sig" style="stroke:#6554c0;stroke-width:2.4"/>
-<path d="M715 350 H747 V730 H715" class="wire sig" style="stroke:#0891b2;stroke-width:2.4"/>
-<circle cx="715" cy="410" r="5" class="dot"/><circle cx="715" cy="350" r="5" class="dot"/>
-<circle cx="715" cy="700" r="4.5" class="terminal"/><text x="690" y="705" text-anchor="end" class="tiny">IN+</text>
-<circle cx="715" cy="730" r="4.5" class="terminal"/><text x="690" y="735" text-anchor="end" class="tiny">IN−</text>
-<circle cx="715" cy="760" r="4.5" class="terminal"/><text x="690" y="765" text-anchor="end" class="tiny">VBUS</text><path d="M715 760 H735" class="wire p20"/><rect x="735" y="746" width="145" height="28" rx="6" class="nettag"/><text x="807" y="766" text-anchor="middle" class="tagtxt">+20V_BUS</text>
+<text x="500" y="650" text-anchor="middle" class="compname" style="fill:#5145a8">U5　INA3221（0x40，0.1 Ω ×3）</text>
+<text x="500" y="675" text-anchor="middle" class="tiny">三路高側分流，各串在該路正線</text>
+<circle cx="715" cy="700" r="4.5" class="terminal"/><text x="690" y="705" text-anchor="end" class="tiny">CH1 Nidec 風扇</text><path d="M715 700 H735" class="wire p20"/><rect x="735" y="687" width="145" height="26" rx="6" class="nettag"/><text x="807" y="705" text-anchor="middle" class="tagtxt">Nidec 正線</text>
+<circle cx="715" cy="730" r="4.5" class="terminal"/><text x="690" y="735" text-anchor="end" class="tiny">CH2 馬達 1</text><path d="M715 730 H735" class="wire p20"/><rect x="735" y="717" width="145" height="26" rx="6" class="nettag"/><text x="807" y="735" text-anchor="middle" class="tagtxt">馬達 1 V+</text>
+<circle cx="715" cy="760" r="4.5" class="terminal"/><text x="690" y="765" text-anchor="end" class="tiny">CH3 馬達 2</text><path d="M715 760 H735" class="wire p20"/><rect x="735" y="747" width="145" height="26" rx="6" class="nettag"/><text x="807" y="765" text-anchor="middle" class="tagtxt">馬達 2 V+</text>
 <circle cx="285" cy="700" r="4.5" class="terminal"/><path d="M255 700 H285" class="wire p33"/><rect x="145" y="686" width="110" height="28" rx="6" class="nettag p33Tag"/><text x="200" y="706" text-anchor="middle" class="tagtxt">+3V3</text><text x="300" y="705" class="tiny">VCC</text>
 <circle cx="285" cy="730" r="4.5" class="terminal"/><path d="M255 730 H285" class="wire gnd"/><rect x="155" y="716" width="100" height="28" rx="6" class="nettag gndTag"/><text x="205" y="736" text-anchor="middle" class="tagtxt">GND</text><text x="300" y="735" class="tiny">GND</text>
 <circle cx="285" cy="760" r="4.5" class="terminal"/><path d="M255 760 H285" class="wire sig" style="stroke:#6554c0"/><rect x="115" y="746" width="140" height="28" rx="6" class="nettag" style="fill:#f5f2ff;stroke:#6554c0"/><text x="185" y="766" text-anchor="middle" class="tagtxt">I2C1_SDA</text>
 <circle cx="285" cy="790" r="4.5" class="terminal"/><path d="M255 790 H285" class="wire sig" style="stroke:#6554c0"/><rect x="115" y="776" width="140" height="28" rx="6" class="nettag" style="fill:#f5f2ff;stroke:#6554c0"/><text x="185" y="796" text-anchor="middle" class="tagtxt">I2C1_SCL</text>
-<circle cx="715" cy="700" r="5" class="dot"/><circle cx="715" cy="730" r="5" class="dot"/>
 
 <!-- External SERVO42D ports only -->
 <path d="M1570 320 V466 H1580" class="wire p20"/><circle cx="1570" cy="320" r="5" class="dot"/><circle cx="1580" cy="466" r="5" class="dot"/>
@@ -100,7 +93,7 @@
 <text x="1765" y="414" text-anchor="middle" class="compname">SERVO42D-A 電源端子</text>
 <text x="1765" y="438" text-anchor="middle" class="tiny">只表示外部端子</text>
 <path d="M1610 466 H1580 M1610 510 H1568 M1610 565 H1570 M1610 605 H1570" class="wire"/>
-<circle cx="1610" cy="466" r="5" class="terminal"/><text x="1630" y="472" class="pintext">V+ / +20V_BUS</text>
+<circle cx="1610" cy="466" r="5" class="terminal"/><text x="1630" y="472" class="pintext">V+ ← +20V_BUS（經 U5）</text>
 <circle cx="1610" cy="510" r="5" class="terminal"/><path d="M1568 510 H1372" class="wire load"/><rect x="1262" y="493" width="110" height="34" rx="7" class="nettag"/><text x="1317" y="515" text-anchor="middle" class="tagtxt">LOAD−</text><text x="1630" y="516" class="pintext">V−</text>
 <circle cx="1610" cy="565" r="5" class="terminal"/><path d="M1570 565 H1390" class="wire canh"/><rect x="1285" y="548" width="105" height="34" rx="7" class="nettag"/><text x="1337" y="570" text-anchor="middle" class="tagtxt">CAN_H</text><text x="1630" y="571" class="pintext">CAN-H</text>
 <circle cx="1610" cy="605" r="5" class="terminal"/><path d="M1570 605 H1390" class="wire canl"/><rect x="1285" y="588" width="105" height="34" rx="7" class="nettag"/><text x="1337" y="610" text-anchor="middle" class="tagtxt">CAN_L</text><text x="1630" y="611" class="pintext">CAN-L</text>
@@ -110,7 +103,7 @@
 <text x="2100" y="414" text-anchor="middle" class="compname">SERVO42D-B 電源端子</text>
 <text x="2100" y="438" text-anchor="middle" class="tiny">只表示外部端子</text>
 <path d="M1945 466 H1915 M1945 510 H1903 M1945 565 H1910 M1945 605 H1910" class="wire"/>
-<circle cx="1945" cy="466" r="5" class="terminal"/><text x="1965" y="472" class="pintext">V+ / +20V_BUS</text>
+<circle cx="1945" cy="466" r="5" class="terminal"/><text x="1965" y="472" class="pintext">V+ ← +20V_BUS（經 U5）</text>
 <circle cx="1945" cy="510" r="5" class="terminal"/><path d="M1903 510 H1758" class="wire load"/><rect x="1648" y="493" width="110" height="34" rx="7" class="nettag"/><text x="1703" y="515" text-anchor="middle" class="tagtxt">LOAD−</text><text x="1965" y="516" class="pintext">V−</text>
 <circle cx="1945" cy="565" r="5" class="terminal"/><path d="M1910 565 H1780" class="wire canh"/><rect x="1675" y="548" width="105" height="34" rx="7" class="nettag"/><text x="1727" y="570" text-anchor="middle" class="tagtxt">CAN_H</text><text x="1965" y="571" class="pintext">CAN-H</text>
 <circle cx="1945" cy="605" r="5" class="terminal"/><path d="M1910 605 H1780" class="wire canl"/><rect x="1675" y="588" width="105" height="34" rx="7" class="nettag"/><text x="1727" y="610" text-anchor="middle" class="tagtxt">CAN_L</text><text x="1965" y="611" class="pintext">CAN-L</text>
@@ -122,13 +115,13 @@
 <circle cx="1500" cy="746" r="5" class="terminal"/><text x="1520" y="752" class="pintext">PWM / IN</text>
 <path d="M1500 802 H1390" class="wire gnd"/><circle cx="1500" cy="802" r="5" class="terminal"/><text x="1520" y="808" class="pintext">GND</text><rect x="1268" y="784" width="122" height="36" rx="7" class="nettag"/><text x="1329" y="807" text-anchor="middle" class="tagtxt">GND_SYS</text>
 <path d="M2070 776 H2224" class="wire load"/><circle cx="2070" cy="776" r="5" class="terminal"/><rect x="2138" y="759" width="112" height="34" rx="7" class="nettag"/><text x="2194" y="781" text-anchor="middle" class="tagtxt">LOAD−</text>
-<text x="82" y="840" class="tiny">RSH1 在電源正線；PSU−／Pi GND 不經分流器。U4 的 I2C1_SDA／SCL 與 LSM6DS3 共用 Pi Pin 3／5。</text>
-<text x="82" y="888" class="tiny">SW1 位於 +20V 正線；J1−、Pi、U2、U3、INA226 與 Q1/Q2/Q3 GND 均接 GND_SYS 共地。</text>
+<text x="82" y="840" class="tiny">CH1 的 IN+／IN− 反接，由軟體補正。I2C1 與 LSM6DS3 共用 Pi Pin 3／5。</text>
+<text x="82" y="888" class="tiny">SW1 位於 +20V 正線；J1−、Pi、U2、U3、INA3221 與 Q1/Q2 GND 均接 GND_SYS 共地。</text>
 
 <!-- GPIO connector and low voltage peripheral circuits -->
 <rect x="50" y="920" width="2300" height="930" rx="16" class="panel"/>
 <text x="82" y="962" class="section">2｜Raspberry Pi 4B 40-pin 接頭與低壓周邊電路</text>
-<text x="84" y="988" class="small">周邊顏色：TFT 藍、IMU 綠、溫度青、風扇洋紅、馬達棕；同名網路標籤表示相連。</text>
+<text x="84" y="988" class="small">周邊顏色：TFT 藍、IMU 綠、風扇洋紅、馬達棕；同名網路標籤表示相連。</text>
 <rect x="80" y="1005" width="650" height="820" rx="10" fill="#fbfdff" stroke="#c6d1de" stroke-width="1.5"/>
 <text x="105" y="1034" class="compname">J8　Raspberry Pi 4B GPIO</text>
 <path d="M385 1050 V1800" class="rule"/>
@@ -137,9 +130,9 @@
 <rect x="100" y="1111" width="38" height="24" rx="3" class="pinbox"/><text x="119" y="1128" text-anchor="middle" class="pinno">5</text><path d="M138 1123 H176" class="wire imu"/><text x="184" y="1128" class="pinnet imu-label">GPIO3 / I2C1_SCL</text><rect x="410" y="1111" width="38" height="24" rx="3" class="pinbox"/><text x="429" y="1128" text-anchor="middle" class="pinno">6</text><path d="M448 1123 H486" class="wire gnd"/><text x="494" y="1128" class="pinnet gnd-label">GND</text>
 <rect x="100" y="1145" width="38" height="24" rx="3" class="pinbox"/><text x="119" y="1162" text-anchor="middle" class="pinno">7</text><rect x="410" y="1145" width="38" height="24" rx="3" class="pinbox"/><text x="429" y="1162" text-anchor="middle" class="pinno">8</text>
 <rect x="100" y="1179" width="38" height="24" rx="3" class="pinbox nc"/><text x="119" y="1196" text-anchor="middle" class="pinno">9</text><text x="148" y="1196" class="ncText">NC</text><rect x="410" y="1179" width="38" height="24" rx="3" class="pinbox"/><text x="429" y="1196" text-anchor="middle" class="pinno">10</text>
-<rect x="100" y="1213" width="38" height="24" rx="3" class="pinbox"/><text x="119" y="1230" text-anchor="middle" class="pinno">11</text><path d="M138 1225 H176" class="wire motor"/><text x="184" y="1230" class="pinnet motor-label">GPIO17 / MOTOR_GATE</text><rect x="410" y="1213" width="38" height="24" rx="3" class="pinbox"/><text x="429" y="1230" text-anchor="middle" class="pinno">12</text><path d="M448 1225 H486" class="wire fan"/><text x="494" y="1230" class="pinnet fan-label">GPIO18 / FAN_PWM</text>
+<rect x="100" y="1213" width="38" height="24" rx="3" class="pinbox"/><text x="119" y="1230" text-anchor="middle" class="pinno">11</text><path d="M138 1225 H176" class="wire motor"/><text x="184" y="1230" class="pinnet motor-label">GPIO17 / MOTOR_GATE</text><rect x="410" y="1213" width="38" height="24" rx="3" class="pinbox"/><text x="429" y="1230" text-anchor="middle" class="pinno">12</text><path d="M448 1225 H486" class="wire fan"/><text x="494" y="1230" class="pinnet fan-label">GPIO18 / CPU_FAN</text>
 <rect x="100" y="1247" width="38" height="24" rx="3" class="pinbox"/><text x="119" y="1264" text-anchor="middle" class="pinno">13</text><path d="M138 1259 H176" class="wire imu"/><text x="184" y="1264" class="pinnet imu-label">GPIO27 / IMU_INT1</text><rect x="410" y="1247" width="38" height="24" rx="3" class="pinbox"/><text x="429" y="1264" text-anchor="middle" class="pinno">14</text><path d="M448 1259 H486" class="wire gnd"/><text x="494" y="1264" class="pinnet gnd-label">GND / CAN</text>
-<rect x="100" y="1281" width="38" height="24" rx="3" class="pinbox"/><text x="119" y="1298" text-anchor="middle" class="pinno">15</text><rect x="410" y="1281" width="38" height="24" rx="3" class="pinbox"/><text x="429" y="1298" text-anchor="middle" class="pinno">16</text><path d="M448 1293 H486" class="wire fan"/><text x="494" y="1298" class="pinnet fan-label">GPIO23 / FAN_FG</text>
+<rect x="100" y="1281" width="38" height="24" rx="3" class="pinbox"/><text x="119" y="1298" text-anchor="middle" class="pinno">15</text><rect x="410" y="1281" width="38" height="24" rx="3" class="pinbox"/><text x="429" y="1298" text-anchor="middle" class="pinno">16</text>
 <rect x="100" y="1315" width="38" height="24" rx="3" class="pinbox"/><text x="119" y="1332" text-anchor="middle" class="pinno">17</text><path d="M138 1327 H176" class="wire p33"/><text x="184" y="1332" class="pinnet pwr-label">+3V3</text><rect x="410" y="1315" width="38" height="24" rx="3" class="pinbox"/><text x="429" y="1332" text-anchor="middle" class="pinno">18</text><path d="M448 1327 H486" class="wire tft"/><text x="494" y="1332" class="pinnet tft-label">GPIO24 / TFT_DC</text>
 <rect x="100" y="1349" width="38" height="24" rx="3" class="pinbox"/><text x="119" y="1366" text-anchor="middle" class="pinno">19</text><path d="M138 1361 H176" class="wire tft"/><text x="184" y="1366" class="pinnet tft-label">GPIO10 / TFT_MOSI</text><rect x="410" y="1349" width="38" height="24" rx="3" class="pinbox"/><text x="429" y="1366" text-anchor="middle" class="pinno">20</text><path d="M448 1361 H486" class="wire gnd"/><text x="494" y="1366" class="pinnet gnd-label">GND</text>
 <rect x="100" y="1383" width="38" height="24" rx="3" class="pinbox"/><text x="119" y="1400" text-anchor="middle" class="pinno">21</text><path d="M138 1395 H176" class="wire tft"/><text x="184" y="1400" class="pinnet tft-label">GPIO9 / TFT_BL</text><rect x="410" y="1383" width="38" height="24" rx="3" class="pinbox"/><text x="429" y="1400" text-anchor="middle" class="pinno">22</text><path d="M448 1395 H486" class="wire tft"/><text x="494" y="1400" class="pinnet tft-label">GPIO25 / TFT_RES</text>
@@ -149,9 +142,9 @@
 <rect x="100" y="1519" width="38" height="24" rx="3" class="pinbox"/><text x="119" y="1536" text-anchor="middle" class="pinno">29</text><rect x="410" y="1519" width="38" height="24" rx="3" class="pinbox"/><text x="429" y="1536" text-anchor="middle" class="pinno">30</text><path d="M448 1531 H486" class="wire gnd"/><text x="494" y="1536" class="pinnet gnd-label">GND</text>
 <rect x="100" y="1553" width="38" height="24" rx="3" class="pinbox"/><text x="119" y="1570" text-anchor="middle" class="pinno">31</text><rect x="410" y="1553" width="38" height="24" rx="3" class="pinbox"/><text x="429" y="1570" text-anchor="middle" class="pinno">32</text><text x="494" y="1570" class="pinnet">未使用</text>
 <rect x="100" y="1587" width="38" height="24" rx="3" class="pinbox"/><text x="119" y="1604" text-anchor="middle" class="pinno">33</text><rect x="410" y="1587" width="38" height="24" rx="3" class="pinbox"/><text x="429" y="1604" text-anchor="middle" class="pinno">34</text>
-<rect x="100" y="1621" width="38" height="24" rx="3" class="pinbox"/><text x="119" y="1638" text-anchor="middle" class="pinno">35</text><rect x="410" y="1621" width="38" height="24" rx="3" class="pinbox"/><text x="429" y="1638" text-anchor="middle" class="pinno">36</text>
-<rect x="100" y="1655" width="38" height="24" rx="3" class="pinbox"/><text x="119" y="1672" text-anchor="middle" class="pinno">37</text><path d="M138 1667 H176" class="wire fan"/><text x="184" y="1672" class="pinnet fan-label">GPIO26 / FAN5_CTRL</text><rect x="410" y="1655" width="38" height="24" rx="3" class="pinbox"/><text x="429" y="1672" text-anchor="middle" class="pinno">38</text>
-<rect x="100" y="1689" width="38" height="24" rx="3" class="pinbox nc"/><text x="119" y="1706" text-anchor="middle" class="pinno">39</text><text x="148" y="1706" class="ncText">NC</text><rect x="410" y="1689" width="38" height="24" rx="3" class="pinbox"/><text x="429" y="1706" text-anchor="middle" class="pinno">40</text><path d="M448 1701 H486" class="wire fan"/><text x="494" y="1706" class="pinnet fan-label">GPIO21 / NIDEC_ON</text>
+<rect x="100" y="1621" width="38" height="24" rx="3" class="pinbox"/><text x="119" y="1638" text-anchor="middle" class="pinno">35</text><path d="M138 1633 H176" class="wire fan"/><text x="184" y="1638" class="pinnet fan-label">GPIO19 / NIDEC_PWM</text><rect x="410" y="1621" width="38" height="24" rx="3" class="pinbox"/><text x="429" y="1638" text-anchor="middle" class="pinno">36</text>
+<rect x="100" y="1655" width="38" height="24" rx="3" class="pinbox"/><text x="119" y="1672" text-anchor="middle" class="pinno">37</text><path d="M138 1667 H176" class="wire fan"/><text x="184" y="1672" class="pinnet fan-label">GPIO26 / NIDEC_GATE</text><rect x="410" y="1655" width="38" height="24" rx="3" class="pinbox"/><text x="429" y="1672" text-anchor="middle" class="pinno">38</text><path d="M448 1667 H486" class="wire fan"/><text x="494" y="1672" class="pinnet fan-label">GPIO20 / NIDEC_FG_B</text>
+<rect x="100" y="1689" width="38" height="24" rx="3" class="pinbox nc"/><text x="119" y="1706" text-anchor="middle" class="pinno">39</text><text x="148" y="1706" class="ncText">NC</text><rect x="410" y="1689" width="38" height="24" rx="3" class="pinbox"/><text x="429" y="1706" text-anchor="middle" class="pinno">40</text><path d="M448 1701 H486" class="wire fan"/><text x="494" y="1706" class="pinnet fan-label">GPIO21 / NIDEC_FG_A</text>
 
 <!-- Peripheral connectors and electrical net labels -->
 <g class="tftGroup">
@@ -189,24 +182,24 @@
 <path d="M1646 1538 H1875" class="wire p5"/><path d="M1646 1560 H1875" class="wire load"/><text x="1865" y="1534" text-anchor="end" class="tiny">+5V_PI</text><text x="1865" y="1576" text-anchor="end" class="tiny">FAN5_LOAD</text>
 <rect x="1540" y="1605" width="345" height="170" rx="9" class="module fanModule"/>
 <text x="1560" y="1638" class="compname">Q2｜3010 風扇低側 MOSFET</text>
-<text x="1560" y="1672" class="small">IN ← Pin 37 / GPIO26</text>
+<text x="1560" y="1672" class="small">IN ← Pin 12 / GPIO18</text>
 <text x="1560" y="1706" class="small">GND → GND_SYS 共地</text>
 <text x="1560" y="1740" class="small">LOAD ← 三顆風扇負極</text>
 
 <rect x="1920" y="1335" width="390" height="480" rx="10" class="module fanModule"/>
 <text x="1940" y="1372" class="compname">J5-A / B｜Nidec ×2</text>
-<text x="1940" y="1398" class="tiny">四線；電源開關與轉速 PWM 分開</text>
+<text x="1940" y="1398" class="tiny">四線；PWM 為 10 Hz 開漏，兩顆共用</text>
 <rect x="1940" y="1410" width="350" height="88" rx="8" class="module fanModule"/>
-<text x="1955" y="1438" class="small">Q3 MOSFET：IN ← Pin 40 / GPIO21（開／關）</text>
-<text x="1955" y="1466" class="tiny">GND → GND_SYS　｜　LOAD → 風扇負極</text>
+<text x="1955" y="1438" class="small">Q3（預留）：IN ← Pin 37 / GPIO26</text>
+<text x="1955" y="1466" class="tiny">紀錄為未裝配；裝上後 LOAD 接風扇負極</text>
 <rect x="1940" y="1510" width="350" height="124" rx="8" class="module fanModule"/>
 <text x="1955" y="1535" class="small">Nidec A　+12V → +12V_NIDEC</text>
-<text x="1955" y="1564" class="small">GND → Q3 LOAD　｜　PWM → Pin 12</text>
-<text x="1955" y="1593" class="tiny">FG → Pin 16；R2 4.7 kΩ 上拉至 +3V3</text>
+<text x="1955" y="1564" class="small">GND → GND_SYS　｜　PWM → Pin 35</text>
+<text x="1955" y="1593" class="tiny">FG → Pin 40 / GPIO21（Pi 內部上拉）</text>
 <rect x="1940" y="1646" width="350" height="124" rx="8" class="module fanModule"/>
 <text x="1955" y="1671" class="small">Nidec B　+12V → +12V_NIDEC</text>
-<text x="1955" y="1700" class="small">GND → Q3 LOAD　｜　PWM → Pin 12</text>
-<text x="1955" y="1729" class="tiny">FG 線未接（NC）</text>
+<text x="1955" y="1700" class="small">GND → GND_SYS　｜　PWM → Pin 35</text>
+<text x="1955" y="1729" class="tiny">FG → Pin 38 / GPIO20（Pi 內部上拉）</text>
 </g>
 
 <!-- CAN interface: actual external terminals, no driver internals -->
@@ -271,8 +264,8 @@
 <rect x="1760" y="2710" width="490" height="140" rx="9" fill="#fff8e9" stroke="#e7bd62" stroke-width="1.5"/>
 <text x="1785" y="2745" class="small">不接：</text>
 <text x="1785" y="2775" class="small">Pi USB-C 電源孔</text>
-<text x="1785" y="2805" class="small">Pin 9、39：NC；Pin 40：Nidec 電源開／關</text>
+<text x="1785" y="2805" class="small">Pin 9、39：NC；Pin 37：Q3 預留</text>
 <text x="1785" y="2835" class="small">總開關只切 +20V 正線；MOSFET GND → GND_SYS</text>
-<text x="64" y="2940" class="tiny">U5 INA226：RSH1 串在 +20V 正線；VCC→Pi Pin 1（3V3）、GND→GND_SYS、SDA→Pin 3、SCL→Pin 5。</text>
-<text x="64" y="2970" class="tiny">SW1 串接於 +20V_PD 正線（SW1 → RSH1 → +20V_BUS）；所有地線維持 GND_SYS 共地。本圖依目前確認接法更新，未作現場電氣核驗。</text>
+<text x="64" y="2940" class="tiny">U5 INA3221：CH2、CH3 串在 +20V_BUS 到兩台 SERVO42D V+ 之間；VCC→Pi Pin 1（3V3）、GND→GND_SYS、SDA→Pin 3、SCL→Pin 5。</text>
+<text x="64" y="2970" class="tiny">SW1 串接於 +20V_PD 正線（SW1 → +20V_BUS）；所有地線維持 GND_SYS 共地。腳位與通道依 deploy/config 的 fan-pins.json、power-monitor.json，未作現場電氣核驗。</text>
 </svg>

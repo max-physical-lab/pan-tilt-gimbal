@@ -31,6 +31,7 @@
 - **完整外部電路圖**：[`wiring/wiring-schematic.svg`](wiring/wiring-schematic.svg)／[`wiring/wiring-schematic.png`](wiring/wiring-schematic.png)（逐端子供電、三組 MOSFET、CAN、GPIO 周邊及外部資料連接）。
 - **彩色全系統總覽**：[`wiring/wiring-overview.svg`](wiring/wiring-overview.svg)／[`wiring/wiring-overview.png`](wiring/wiring-overview.png)（以顏色區分電源、控制、感測器與資料線）。
 - **所有元件與線路大集合圖**：[`wiring/wiring-all-components.svg`](wiring/wiring-all-components.svg)／[`wiring/wiring-all-components.png`](wiring/wiring-all-components.png)（單頁整合完整接線、Pi 實體腳位、電源支路與外部連線）。
+- 改 SVG 後在 `docs/wiring/` 重產同名 PNG：`rsvg-convert <名稱>.svg -o <名稱>.png`；腳位與量測通道以 `deploy/config/fan-pins.json`、`power-monitor.json` 為準，由 `tests/hardware/test_wiring_diagrams.py` 比對。
 - **第一次接手／改專案名稱**：本頁 → [`gimbal-vocabulary.md`](gimbal-vocabulary.md) → 根目錄 [`README.md`](../README.md)。
 - **滑桿、操作狀態、資料新鮮度或畫面文案**：[`gimbal-panel.md`](gimbal-panel.md)；操作意圖不能把目標命令冒充成實際回讀。
 - **CAN、馬達使能、Encoder、速度或安全停止**：[`gimbal-can.md`](gimbal-can.md) → [`servo42d/00-index.md`](servo42d/00-index.md)。操作前先確認目前 CAN owner；不能在 owner 尚持有裝置時另開 probe。
