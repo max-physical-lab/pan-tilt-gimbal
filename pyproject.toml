@@ -34,3 +34,7 @@ extend-exclude = ["cad/herringbone_gear_generator"]
 
 [tool.ruff.lint]
 select = ["E4", "E7", "E9", "F"]
+
+[tool.ruff.lint.per-file-ignores]
+# Research records keep the text that produced their published numbers: check them for errors (E9, F), not style.
+"research_notes/**" = ["E4", "E7"]
