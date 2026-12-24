@@ -397,12 +397,7 @@ class ApiState(
         self._motor_power_observation_error: str | None = None
         self._event_lock = threading.Lock()
         self._last_power_transition: dict[str, Any] | None = None
-        event_journal_path = Path(
-            os.environ.get(
-                "GIMBAL_EVENT_JOURNAL",
-                os.environ.get("Pan-Tilt Gimbal_EVENT_JOURNAL", str(EVENT_JOURNAL_PATH)),
-            )
-        )
+        event_journal_path = Path(os.environ.get("GIMBAL_EVENT_JOURNAL", str(EVENT_JOURNAL_PATH)))
         self._event_journal = ControlEventJournal(
             event_journal_path,
             history_limit=EVENT_HISTORY_LIMIT,
