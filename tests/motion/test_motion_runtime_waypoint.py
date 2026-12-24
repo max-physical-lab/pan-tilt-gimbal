@@ -420,3 +420,48 @@ def test_stopping_one_axis_during_coordinated_route_stops_both_axes() -> None:
     assert runtime.state_for_axis(2) == "stopping"
     setpoints = runtime.step(0.01, now=0.22)
     assert {point.node_id for point in setpoints} == {1, 2}
+
+
+def test_a_single_axis_path_stopped_from_its_still_axis_stays_open_without_that_axis_feedback() -> None:
+    """Stopping the still Tilt stops the path; Pan settling alone must not finish it while Tilt never reports where it stands."""
+
+    runtime = PlannedMotionRuntime()
+    for node_id in (1, 2):
+        runtime.capture_reference(
+            node_id,
+            coordinate_counts=0,
+            speed_rpm=0,
+            minimum_angle_deg=-60,
+            maximum_angle_deg=60,
+            now=0.0,
+        )
+    runtime.set_waypoints([{1: 40.0, 2: 0.0}], now=0.0)
+    now = 0.0
+    for _ in range(20):
+        now += 0.01
+        runtime.step(0.01, now=now)
+    runtime.request_stop(2, now=now)
+    assert (runtime.state_for_axis(1), runtime.state_for_axis(2)) == ("stopping", "settling")
+
+    pan_target = None
+    for _ in range(20_000):
+        now += runtime.update_period_seconds
+        for setpoint in runtime.step(runtime.update_period_seconds, now=now):
+            assert setpoint.node_id == 1
+            pan_target = setpoint.target_coordinate_counts
+        if runtime.state_for_axis(1) == "settling":
+            break
+    assert pan_target is not None and runtime.state_for_axis(1) == "settling"
+    for index in range(4):
+        runtime.update_feedback(1, coordinate_counts=pan_target, speed_rpm=0, now=now + 0.1 * (index + 1))
+    now += 0.4
+    for _ in range(1000):  # ten more seconds, still nothing from Tilt
+        now += 0.01
+        runtime.step(0.01, now=now)
+    assert (runtime.state_for_axis(1), runtime.state_for_axis(2)) == ("settling", "settling")  # Pan waits at the shared settle barrier
+    assert runtime.snapshot()["coordinated_path"]["state"] == "awaiting_encoder_settle"
+    assert runtime.has_active_motion()
+
+    for index in range(4):  # the control: Tilt's own stillness is what closes the path
+        runtime.update_feedback(2, coordinate_counts=0, speed_rpm=0, now=now + 0.1 * (index + 1))
+    assert runtime.snapshot()["coordinated_path"]["state"] == "cancelled"
