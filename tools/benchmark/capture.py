@@ -171,8 +171,9 @@ class Capture:
     def sample_counters(self) -> None:
         """Read the CAN owner's frame counters now.
 
-        Only at calm moments, never on a schedule: they come from the ~85 kB status page, which the runtime serves from a
-        cache that lags by up to a second, so only totals over long windows mean anything, and polling it loads the Pi.
+        At the run's phase boundaries, never on a schedule: they come from the ~85 kB status page and polling it loads the
+        Pi. The soak counts only frames its readings place inside the path, so the runner reads right after the start and
+        right before the planned end too. The pacer counters on that page are a snapshot (``pacer_age_s`` dates it).
         """
         reading = self.port.can_counters()
         if reading is not None:

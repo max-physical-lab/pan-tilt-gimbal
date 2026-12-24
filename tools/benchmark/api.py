@@ -139,6 +139,7 @@ class HttpGimbal:
             status = self.status()
             pacer, receive = status["can_transport"].get("f5_pacer") or {}, status["encoder_feedback"]["receive"]  # a fresh owner has no pacer until its first path
             slot, axes = pacer.get("slot_polls") or {}, (status["encoder_feedback"].get("axes") or {}).values()  # absent on a runtime that predates slot polling
+            age = status.get("status_age_seconds")  # the snapshot carrying can_transport; encoder_feedback is built per request
             return CanCounters(
                 (started + self.clock()) / 2.0, int(pacer.get("frames_sent") or 0), int(pacer.get("relayed_writes") or 0),
                 int(receive["received_frames"]), int(receive["unrelated_frames"]),
@@ -147,6 +148,7 @@ class HttpGimbal:
                 int(pacer.get("polls_scheduled") or 0), int(pacer.get("polls_sent") or 0), int(pacer.get("polls_fenced") or 0), int(pacer.get("polls_failed") or 0),
                 int(slot.get("skipped") or 0) + int(slot.get("errors") or 0),  # slots that carried no query: refused (or failed) at reservation
                 sum(int(axis.get("poll_timeouts") or 0) for axis in axes), sum(int(axis.get("poll_ambiguous_replies") or 0) for axis in axes),
+                pacer_age_s=float(age) if isinstance(age, (int, float)) and not isinstance(age, bool) else None,
             )
         except (ApiError, KeyError, TypeError, ValueError):
             return None

@@ -125,10 +125,9 @@ def analyze_soak(record: dict[str, Any]) -> dict[str, Any]:
     polling = poll_summary(record)
     problems += _poll_problems(polling)
     wanted = len(AXIS_NAMES) * record["settings"]["update_rate_hz"] * duration  # F5 frames the pacer must send over the path
-    if bus is None:
-        problems.append("the runtime's frame counters were not read: the F5 stream cannot be checked")
-    elif bus["f5_stream_frames"] < F5_DELIVERY_MIN * wanted:
-        problems.append(f"the pacer sent {bus['f5_stream_frames']} F5 frames, {100.0 * bus['f5_stream_frames'] / wanted:.1f} % of the {wanted:.0f} the path needs")
+    f5 = _f5_delivery(record, wanted)
+    if f5["reason"]:
+        problems.append(f5["reason"])
     rx = None if expected_hz else _rx_stalls(record)
     if not expected_hz and (rx is None or rx["reads"] < duration / 3.0):
         problems.append("the received-frame counter was read too rarely to tell whether the bus stayed alive")  # a verdict nobody could check is not a pass
@@ -136,8 +135,61 @@ def analyze_soak(record: dict[str, Any]) -> dict[str, Any]:
         problems.append(f"the runtime's received-frame counter moved by {rx['rx_frames']} and stood still for up to {rx['max_stall_s']} s")
     return {
         "verdict": "fail" if problems else "pass", "problems": problems, "run": _run_block(record, duration),
-        "axes": axes, "bus": bus, "rx": rx, "polling": polling, "health": record.get("health"), "notes": record.get("notes"),
+        "axes": axes, "f5": f5, "bus": bus, "rx": rx, "polling": polling, "health": record.get("health"), "notes": record.get("notes"),
     }
+
+
+def _f5_delivery(record: dict[str, Any], wanted: float) -> dict[str, Any]:
+    """What the pacer's cumulative frame counter proves about the F5 frames sent between the path's start and planned end.
+
+    A reading shows the counter as it stood ``pacer_age_s`` before its query time ``t``: the status page serves it from a
+    snapshot (a reading without that age is taken as fresh). Frames counted between a reading dated at or after the start
+    and one at or before the end were sent inside the path (``lower``); frames counted between the last reading at or
+    before the start and the first at or after the end may have been (``upper``). An ``upper`` short of the need fails the
+    path and a ``lower`` that reaches it passes. In between, frames no reading places before, inside or after the path
+    would decide, so delivery cannot be verified, and an unverified stream fails the soak.
+    """
+    marks = {e["label"]: e["t"] for e in record.get("events", [])}
+    start, end = marks.get("path_started"), marks.get("path_end_expected")
+    need = F5_DELIVERY_MIN * wanted
+    result: dict[str, Any] = {"verdict": "cannot_verify", "wanted": round(wanted), "lower": None, "upper": None, "inside_s": None, "reason": None}
+    reads = sorted(
+        (float(c["t"]) - float(c.get("pacer_age_s") or 0.0), int(c["f5_stream_frames"]), c.get("pacer_age_s") is not None)
+        for c in record.get("can_counters") or []
+    )
+    if start is None or end is None or not reads:
+        why = "the run marks no path start and planned end to place the frame counter in" if reads else "the runtime's frame counters were not read"
+        return result | {"reason": f"the F5 stream cannot be verified: {why}"}
+    before = [i for i, (t, *_) in enumerate(reads) if t <= start]
+    after = [i for i, (t, *_) in enumerate(reads) if t >= end]
+    first_in = next((i for i, (t, *_) in enumerate(reads) if t >= start), len(reads))
+    last_in = max((i for i, (t, *_) in enumerate(reads) if t <= end), default=-1)
+    bracket = [frames for _, frames, _ in reads[before[-1] if before else 0:after[0] + 1 if after else len(reads)]]
+    if any(later < earlier for earlier, later in zip(bracket, bracket[1:])):
+        return result | {"reason": "the F5 stream cannot be verified: the pacer's frame counter went backwards around the path (the CAN owner restarted)"}
+    if before and after:
+        result["upper"] = reads[after[0]][1] - reads[before[-1]][1]
+    if first_in <= last_in:
+        result["lower"] = reads[last_in][1] - reads[first_in][1]
+        result["inside_s"] = [round(reads[first_in][0] - start, 3), round(reads[last_in][0] - start, 3)]
+    lower, upper = result["lower"], result["upper"]
+    if upper is not None and upper < need:
+        lead, lag = start - reads[before[-1]][0], reads[after[0]][0] - end
+        undated = "" if reads[after[0]][2] else "; taken as the counter at their query time: the record does not say how old each counter snapshot was"
+        return result | {"verdict": "insufficient", "reason": (
+            f"the pacer sent at most {upper} F5 frames during the path, {100.0 * upper / wanted:.1f} % of the {wanted:.0f} it needs "
+            f"(counted between readings dated {lead:.2f} s before its start and {lag:.2f} s after its planned end{undated})"
+        )}
+    if lower is not None and lower >= need:
+        return result | {"verdict": "sufficient"}
+    if not before or not after:
+        why = f"no frame-counter reading is dated {'before the path start' if not before else 'after its planned end'}"
+    elif lower is None:
+        why = f"no frame-counter reading is dated inside the path; up to {upper} F5 frames were counted around it, and none can be placed inside"
+    else:
+        why = (f"readings dated {result['inside_s'][0]:.2f}-{result['inside_s'][1]:.2f} s into the {end - start:.2f} s path place only {lower} of the "
+               f"{need:.0f} F5 frames needed inside it; up to {upper} were counted around it, and the rest may fall before its start or after its end")
+    return result | {"reason": f"the F5 stream cannot be verified: {why}"}
 
 
 def _poll_problems(polling: dict[str, Any] | None) -> list[str]:
@@ -217,6 +269,9 @@ def format_soak(summary: dict[str, Any]) -> str:
         lines += ["  " + line for line in format_polling(summary["polling"])]
     if summary.get("rx"):
         lines.append("  runtime received frames: " + ", ".join(f"{k} {v}" for k, v in summary["rx"].items()))
+    if summary.get("f5"):
+        f5 = summary["f5"]
+        lines.append(f"  F5 frames over the path: {f5['verdict']}; placed inside {f5['lower']}, at most {f5['upper']}, of the {f5['wanted']} planned")
     if summary.get("bus"):
-        lines.append("  bus counters over the run: " + ", ".join(f"{k} {v}" for k, v in summary["bus"].items()))
+        lines.append("  bus counters over the whole capture: " + ", ".join(f"{k} {v}" for k, v in summary["bus"].items()))
     return "\n".join(lines)

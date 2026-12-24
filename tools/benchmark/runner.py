@@ -230,10 +230,12 @@ def fly_path(
             raise BenchmarkError(f"the runtime accepted the path without encoder_poll_hz {encoder_hz} (it answered {response.get('encoder_poll_hz')!r}): no encoder samples will arrive")
         capture.mark("path_started")
         capture.watch(True)  # from here the encoder streams must keep running until the planned end of the path
+        capture.sample_counters()  # dated inside the path: frames counted from here on were sent during it
         duration = float(((response.get("path") or {}).get("duration_seconds")) or plan["duration_seconds"])
         if reason := capture.wait(duration):
             raise Aborted(reason)
         capture.watch(False)  # judged only while the trajectory runs: afterwards the runtime traces rows only while it settles (seen: pauses of 1.3-1.9 s)
+        capture.sample_counters()  # still inside the path, before its planned end is marked
         capture.mark("path_end_expected")
         idle_state = _wait_idle(port, capture)
         capture.sample_counters()

@@ -32,9 +32,72 @@ def test_a_soak_streams_both_rates_for_the_asked_time_and_passes(tmp_path, capsy
 
 def test_a_pacer_that_sent_too_few_frames_fails_the_soak_even_though_nothing_else_complains(tmp_path) -> None:
     _, record, _ = _soak(tmp_path, "--seconds", "6", "--f5-hz", "500", "--auto-return-hz", "250")
-    record["can_counters"][-1]["f5_stream_frames"] = record["can_counters"][0]["f5_stream_frames"] + 3000  # half of the 6000 needed
+    first = record["can_counters"][0]["f5_stream_frames"]
+    for read in record["can_counters"]:
+        read["f5_stream_frames"] = first + (read["f5_stream_frames"] - first) // 2  # half of the 6000 needed, at every reading
     summary = analyze_soak(record)
-    assert summary["verdict"] == "fail" and any("F5 frames" in problem for problem in summary["problems"])
+    assert summary["verdict"] == "fail" and summary["f5"]["verdict"] == "insufficient"
+    assert summary["f5"]["upper"] == pytest.approx(3000, abs=5)
+    assert any(f"at most {summary['f5']['upper']} F5 frames" in problem for problem in summary["problems"]), summary["problems"]
+
+
+def _counter_record(readings: list[dict]) -> dict:
+    """A soak record with frame-counter readings only: the path runs from t=1 to t=7 at 2 x 500 Hz, so it needs 6,000 F5 frames."""
+    empty = {"1": [], "2": []}
+    return {
+        "plan": {"duration_seconds": 6}, "inputs": {"seconds": 6}, "outcome": "completed",
+        "events": [{"label": "path_started", "t": 1}, {"label": "path_end_expected", "t": 7}],
+        "commands": empty, "encoder": empty, "can_counters": readings,
+        "settings": {"commands_recorded": False, "update_rate_hz": 500, "auto_return_hz": 0},
+    }
+
+
+def _reading(t: float, frames: int, **extra) -> dict:
+    return {"t": t, "f5_stream_frames": frames, "rx_frames": 100 * t, **extra}
+
+
+_FULL = [_reading(t, min(max(0, t - 1), 6) * 1000) for t in range(10)]
+
+
+@pytest.mark.parametrize(
+    ("readings", "delivery", "verdict"),
+    [  # job 46549: counted on receipt at once, one counter, no reset; the received-frame counter keeps moving
+        pytest.param(_FULL, "sufficient", "pass", id="whole-path-delivered"),
+        pytest.param(_FULL[-2:], "cannot_verify", "fail", id="only-the-two-reads-after-the-path"),
+        pytest.param([_reading(t, 0) for t in range(10)], "insufficient", "fail", id="nothing-sent"),
+        pytest.param([_reading(t, min(t, 6) * 1000) for t in range(10)], "insufficient", "fail", id="first-second-sent-before-the-start"),
+    ],
+)
+def test_only_frames_the_readings_place_inside_the_path_count_for_it(readings, delivery, verdict) -> None:
+    summary = analyze_soak(_counter_record(readings))
+    assert summary["verdict"] == verdict, summary["problems"]
+    assert summary["f5"]["verdict"] == delivery, summary["f5"]
+
+
+def test_a_soak_whose_counter_was_never_read_before_the_path_says_it_cannot_tell_instead_of_none_sent() -> None:
+    problems = analyze_soak(_counter_record(_FULL[-2:]))["problems"]
+    assert any("F5 stream cannot be verified" in problem and "before the path start" in problem for problem in problems), problems
+    assert not any("sent 0" in problem for problem in problems)
+
+
+def test_a_stale_counter_snapshot_dates_the_reading_by_its_age_not_by_the_query() -> None:
+    """The status page serves the pacer counter from a snapshot the runtime does not refresh while a path runs (seen
+    2026-10-12: 55 reads inside a 60 s path all at the value of its first 50 ms). Its age dates it: no reading then proves
+    the path short, and none proves it delivered."""
+    readings = [_reading(0, 0, pacer_age_s=0.2), _reading(1, 0, pacer_age_s=0.3)]
+    readings += [_reading(t, 50, pacer_age_s=t - 1.05) for t in range(2, 9)]  # the snapshot taken 50 ms into the path
+    readings += [_reading(9, 6050, pacer_age_s=0.4)]
+    summary = analyze_soak(_counter_record(readings))
+    assert (summary["f5"]["verdict"], summary["f5"]["upper"]) == ("cannot_verify", 6050), summary["f5"]
+    face_value = analyze_soak(_counter_record([{k: v for k, v in r.items() if k != "pacer_age_s"} for r in readings]))
+    assert face_value["f5"]["verdict"] == "insufficient"  # the same values read as fresh say the path sent at most 50
+    assert any("at most 50 F5 frames" in p and "does not say how old" in p for p in face_value["problems"]), face_value["problems"]
+
+
+def test_a_counter_that_went_backwards_inside_the_bracket_cannot_be_attributed() -> None:
+    readings = [_reading(0, 9000), _reading(1, 9000), _reading(4, 0), _reading(7, 3000), _reading(8, 3000)]  # the owner restarted mid-path
+    summary = analyze_soak(_counter_record(readings))
+    assert summary["f5"]["verdict"] == "cannot_verify" and any("went backwards" in problem for problem in summary["problems"])
 
 
 def test_a_soak_whose_frame_counter_was_barely_read_cannot_pass_without_auto_return(tmp_path) -> None:
