@@ -89,8 +89,8 @@ class FakeCanBus:
         del node_id, speed_rpm, acceleration, counts, write_timeout
         self.write_log.append("F5")
         self.position_write_started.set()
-        if self.block_position_write and not self.allow_position_write.wait(timeout=1.0):
-            raise TimeoutError("test did not release the F5 write")
+        if self.block_position_write:
+            wait_until(self.allow_position_write.is_set)
 
 
 class FakeMonotonicClock:

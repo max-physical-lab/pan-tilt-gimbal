@@ -25,6 +25,7 @@ from gimbalctl.can.errors import CanTimeout
 from gimbalctl.hardware.gpio import GpioState
 from gimbalctl.motion.feedback_cycle import MotionReadbackCycleStatus
 from gimbalctl.service.release_identity import PROCESS_INSTANCE_ID
+from waiting import join
 
 ENDED = "planned_path_ended"
 STARTED = "planned_waypoint_path_accepted"
@@ -258,7 +259,7 @@ def test_a_power_off_right_behind_a_start_cannot_write_the_end_row_first(tmp_pat
     api._record_event = record_with_a_power_off_waiting
     api.position_control_service = api._build_position_control_service()
     path_id = _fly(api)
-    power_off.join(timeout=5)
+    join(power_off)
     assert not power_off.is_alive()
     assert [row["event"] for row in _rows(events)] == [STARTED, ENDED, "motor_power_off"]
     assert _rows(events, ENDED)[0]["details"]["path_id"] == path_id

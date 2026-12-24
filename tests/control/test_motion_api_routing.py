@@ -13,6 +13,7 @@ from urllib.request import Request, urlopen
 import pytest
 from control.motion_api_support import _capture_both_position_references, _mutation_headers, _serve_api, bare_api
 from gimbalctl.motion.runtime import PlannedMotionRuntime
+from waiting import LONGER_THAN_A_STOP, join
 
 
 def test_invalid_trace_query_returns_400_instead_of_service_unavailable() -> None:
@@ -20,7 +21,7 @@ def test_invalid_trace_query_returns_400_instead_of_service_unavailable() -> Non
     server, thread, base_url = _serve_api(state)
     try:
         with pytest.raises(HTTPError) as error:
-            urlopen(f"{base_url}/api/motion/position/speed-trace?axis=not-an-axis", timeout=2)
+            urlopen(f"{base_url}/api/motion/position/speed-trace?axis=not-an-axis", timeout=LONGER_THAN_A_STOP)
         assert error.value.code == 400
         payload = json.loads(error.value.read())
         assert payload["error"] == "ValueError"
@@ -28,7 +29,7 @@ def test_invalid_trace_query_returns_400_instead_of_service_unavailable() -> Non
     finally:
         server.shutdown()
         server.server_close()
-        thread.join(timeout=2)
+        join(thread)
 
 
 def test_motor_subdivision_diagnostic_route_returns_axis_readback() -> None:
@@ -41,14 +42,14 @@ def test_motor_subdivision_diagnostic_route_returns_axis_readback() -> None:
     )
     server, thread, base_url = _serve_api(state)
     try:
-        with urlopen(f"{base_url}/api/diagnostics/motor-subdivision?axis=2", timeout=2) as response:
+        with urlopen(f"{base_url}/api/diagnostics/motor-subdivision?axis=2", timeout=LONGER_THAN_A_STOP) as response:
             payload = json.loads(response.read())
         assert payload["node_id"] == 2
         assert payload["motor_subdivision"] == 12
     finally:
         server.shutdown()
         server.server_close()
-        thread.join(timeout=2)
+        join(thread)
 
 
 @pytest.mark.parametrize("study", ("motion-speed-ladder", "motion-duration-study"))
@@ -70,20 +71,20 @@ def test_retired_study_routes_return_gone_and_cannot_start_or_cancel_motion(stud
                         method="POST",
                     )
                     with pytest.raises(HTTPError) as error:
-                        urlopen(request, timeout=2)
+                        urlopen(request, timeout=LONGER_THAN_A_STOP)
                     assert error.value.code == HTTPStatus.GONE
                     body = json.loads(error.value.read())
                     assert body["error"] == "study_retired"
                     assert body["replacement"] == "/api/experiment/phase1-rate-study"
             with pytest.raises(HTTPError) as error:
-                urlopen(f"{base_url}{route}", timeout=2)
+                urlopen(f"{base_url}{route}", timeout=LONGER_THAN_A_STOP)
             assert error.value.code == HTTPStatus.GONE
             assert json.loads(error.value.read())["error"] == "study_retired"
         assert calls == []
     finally:
         server.shutdown()
         server.server_close()
-        thread.join(timeout=2)
+        join(thread)
 
 
 def test_duration_study_manifest_and_artifact_routes_remain_read_only(tmp_path: Path) -> None:
@@ -104,25 +105,25 @@ def test_duration_study_manifest_and_artifact_routes_remain_read_only(tmp_path: 
     try:
         with urlopen(
             f"{base_url}/api/experiment/motion-duration-study/manifest?session_id={session_id}",
-            timeout=2,
+            timeout=LONGER_THAN_A_STOP,
         ) as response:
             assert json.load(response)["manifest"] == manifest
         with urlopen(
             f"{base_url}/api/experiment/motion-duration-study/artifact?session_id={session_id}&path=summary.json",
-            timeout=2,
+            timeout=LONGER_THAN_A_STOP,
         ) as response:
             assert response.read() == b'{"historical": true}\n'
         with pytest.raises(HTTPError) as error:
             urlopen(
                 f"{base_url}/api/experiment/motion-duration-study/artifact?session_id={session_id}&path=other.json",
-                timeout=2,
+                timeout=LONGER_THAN_A_STOP,
             )
         assert error.value.code == HTTPStatus.NOT_FOUND
         assert not hasattr(state, "motion_duration_study_runtime")
     finally:
         server.shutdown()
         server.server_close()
-        thread.join(timeout=2)
+        join(thread)
 
 
 def test_speed_ladder_manifest_and_artifact_routes_remain_read_only(tmp_path: Path) -> None:
@@ -143,19 +144,19 @@ def test_speed_ladder_manifest_and_artifact_routes_remain_read_only(tmp_path: Pa
     try:
         with urlopen(
             f"{base_url}/api/experiment/motion-speed-ladder/manifest?session_id={session_id}",
-            timeout=2,
+            timeout=LONGER_THAN_A_STOP,
         ) as response:
             assert json.load(response)["manifest"] == manifest
         with urlopen(
             f"{base_url}/api/experiment/motion-speed-ladder/artifact?session_id={session_id}&path=summary.json",
-            timeout=2,
+            timeout=LONGER_THAN_A_STOP,
         ) as response:
             assert response.read() == b'{"historical": true}\n'
         assert not hasattr(state, "motion_speed_ladder_runtime")
     finally:
         server.shutdown()
         server.server_close()
-        thread.join(timeout=2)
+        join(thread)
 
 
 def test_limits_and_preview_routes_expose_the_runtime_and_apply_panel_changes() -> None:
@@ -163,7 +164,7 @@ def test_limits_and_preview_routes_expose_the_runtime_and_apply_panel_changes() 
     _capture_both_position_references(api)
     server, thread, base_url = _serve_api(api)
     try:
-        with urlopen(f"{base_url}/api/motion/limits", timeout=2) as response:
+        with urlopen(f"{base_url}/api/motion/limits", timeout=LONGER_THAN_A_STOP) as response:
             overview = json.load(response)
         pan = overview["axes"]["1"]
         assert pan["editable"] is True and pan["current"]["max_velocity_dps"] == 15.0
@@ -175,10 +176,10 @@ def test_limits_and_preview_routes_expose_the_runtime_and_apply_panel_changes() 
             headers=_mutation_headers(),
             method="POST",
         )
-        with urlopen(request, timeout=2) as response:
+        with urlopen(request, timeout=LONGER_THAN_A_STOP) as response:
             changed = json.load(response)
         assert changed["status"] == "ok" and changed["max_acceleration_dps2"] == 60.0
-        with urlopen(f"{base_url}/api/motion/limits", timeout=2) as response:
+        with urlopen(f"{base_url}/api/motion/limits", timeout=LONGER_THAN_A_STOP) as response:
             assert json.load(response)["axes"]["1"]["current"]["max_jerk_dps3"] == 300.0
 
         too_high = Request(
@@ -188,18 +189,18 @@ def test_limits_and_preview_routes_expose_the_runtime_and_apply_panel_changes() 
             method="POST",
         )
         with pytest.raises(HTTPError) as rejected:
-            urlopen(too_high, timeout=2)
+            urlopen(too_high, timeout=LONGER_THAN_A_STOP)
         assert rejected.value.code in {400, 409}
 
-        with urlopen(f"{base_url}/api/motion/position/preview?pan=30&tilt=20&t_ref=60&rate=100&points=120", timeout=2) as response:
+        with urlopen(f"{base_url}/api/motion/position/preview?pan=30&tilt=20&t_ref=60&rate=100&points=120", timeout=LONGER_THAN_A_STOP) as response:
             preview = json.load(response)
         assert preview["status"] == "ok" and len(preview["time"]) == 120
         assert preview["axes"]["1"]["limits"]["max_acceleration_dps2"] == 60.0, "the preview uses the live limits"
         assert preview["axes"]["1"]["position"][-1] == pytest.approx(30.0, abs=1e-5)
         with pytest.raises(HTTPError) as bad:
-            urlopen(f"{base_url}/api/motion/position/preview?pan=30&tilt=20&t_ref=60&rate=250", timeout=2)
+            urlopen(f"{base_url}/api/motion/position/preview?pan=30&tilt=20&t_ref=60&rate=250", timeout=LONGER_THAN_A_STOP)
         assert bad.value.code == 400
     finally:
         server.shutdown()
-        thread.join(timeout=2)
+        join(thread)
         server.server_close()

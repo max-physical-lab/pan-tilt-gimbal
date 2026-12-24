@@ -13,7 +13,7 @@ from gimbalctl.can.codec import encode_slcan, mks_command
 from gimbalctl.can.errors import CanReceiveOwnershipError, GimbalCanError
 from gimbalctl.can.frames import CanFrame
 from gimbalctl.encoder.feedback import EncoderFeedback
-from waiting import wait_until
+from waiting import join, wait_until
 
 
 def test_unconfirmed_disable_keeps_rx_owned_and_can_be_retried() -> None:
@@ -131,8 +131,7 @@ def test_slcan_owner_mutation_waits_for_inflight_receive(monkeypatch, mutation: 
         del write_fds, error_fds, timeout
         assert read_fds == [7]
         select_entered.set()
-        if not allow_read.wait(1):
-            raise AssertionError("test did not release the simulated SLCAN read")
+        wait_until(allow_read.is_set)
         return [7], [], []
 
     monkeypatch.setattr(bus_io.select, "select", blocking_select)
@@ -142,7 +141,7 @@ def test_slcan_owner_mutation_waits_for_inflight_receive(monkeypatch, mutation: 
         target=lambda: result.append(bus.receive(0.5, owner=owner if mutation == "release" else None))
     )
     receiver.start()
-    assert select_entered.wait(0.5)
+    wait_until(select_entered.is_set)
 
     def mutate_owner() -> None:
         mutation_started.set()
@@ -154,13 +153,13 @@ def test_slcan_owner_mutation_waits_for_inflight_receive(monkeypatch, mutation: 
 
     mutator = threading.Thread(target=mutate_owner)
     mutator.start()
-    assert mutation_started.wait(0.5)
+    wait_until(mutation_started.is_set)
     time.sleep(0.01)
     assert not mutation_finished.is_set()
 
     allow_read.set()
-    receiver.join(timeout=0.5)
-    mutator.join(timeout=0.5)
+    join(receiver)
+    join(mutator)
     assert not receiver.is_alive()
     assert not mutator.is_alive()
     assert result == [frame]

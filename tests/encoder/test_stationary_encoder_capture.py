@@ -15,7 +15,7 @@ from gimbalctl.encoder.stationary_capture import (
     StationaryEncoderCaptureService,
     StationaryEncoderCaptureSession,
 )
-from waiting import wait_until
+from waiting import join, wait_until
 
 
 class _Feedback:
@@ -446,19 +446,19 @@ def test_emergency_cancel_wins_when_requested_before_atomic_seal_decision(tmp_pa
 
     def pause_before_decision(outcome):
         decision_entered.set()
-        assert allow_decision.wait(timeout=2)
+        wait_until(allow_decision.is_set)
         return decide(outcome)
 
     monkeypatch.setattr(session, "_decide_finish_outcome", pause_before_decision)
     result = []
     finalizer = threading.Thread(target=lambda: result.append(service.finalize()))
     finalizer.start()
-    assert decision_entered.wait(timeout=2)
+    wait_until(decision_entered.is_set)
 
     request = service.request_cancel_for_control_stop()
     assert request.state == "finalizing"
     allow_decision.set()
-    finalizer.join(timeout=3)
+    join(finalizer)
 
     assert not finalizer.is_alive()
     assert result[0].finalization is not None

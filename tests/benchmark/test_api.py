@@ -16,6 +16,7 @@ from control.motion_api_support import _serve_api, bare_api
 from control_runtime import state_helpers
 from gimbalctl.service.mutation_idempotency import MutationIdempotencyGate
 from gimbalctl.service.status_response_cache import StatusResponseCache
+from waiting import join
 
 OWNER = "ab" * 16
 PLAN = {"duration_seconds": 2.5}
@@ -284,7 +285,7 @@ def installed(monkeypatch, request):
     yield url
     httpd.shutdown()
     httpd.server_close()
-    thread.join(timeout=2)
+    join(thread)
 
 
 def test_the_installed_control_api_names_its_release_and_serves_every_route_a_run_uses(installed) -> None:

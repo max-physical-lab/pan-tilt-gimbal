@@ -24,6 +24,7 @@ from gimbalctl.hardware.imu_stream import ImuSampleBroadcaster, create_imu_strea
 from gimbalctl.hardware.imu_timing import StreamTiming  # noqa: E402
 
 from test_imu_fifo_observer import ScriptedFifoSensor, _batch, _observer  # noqa: E402
+from waiting import LONGER_THAN_A_STOP, join
 
 
 # ---- settings -----------------------------------------------------------------------------
@@ -191,14 +192,14 @@ def control_server(tmp_path):
     yield instance, f"http://127.0.0.1:{server.server_address[1]}"
     server.shutdown()
     server.server_close()
-    thread.join(timeout=2)
+    join(thread)
 
 
 def _call(url: str, body: object | None = None):
     data = None if body is None else json.dumps(body).encode()
     request = Request(url, data=data, method="GET" if data is None else "POST")
     try:
-        with urlopen(request, timeout=3) as response:
+        with urlopen(request, timeout=LONGER_THAN_A_STOP) as response:
             return response.status, json.loads(response.read())
     except HTTPError as exc:
         return exc.code, json.loads(exc.read())

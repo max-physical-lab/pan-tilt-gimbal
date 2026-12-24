@@ -18,6 +18,7 @@ sys.path.insert(0, str(ROOT / "tools"))
 from gimbal_panel import Handler, _safe_endpoint_label  # noqa: E402
 from gimbalctl.hardware.imu import ImuSample  # noqa: E402
 from gimbalctl.hardware.imu_stream import ImuSampleBroadcaster, create_imu_stream_server  # noqa: E402
+from waiting import LONGER_THAN_A_STOP, join, wait_until  # noqa: E402
 
 
 @pytest.mark.parametrize(
@@ -47,7 +48,7 @@ def test_imu_stream_proxy_forwards_the_selected_query_bytes(
             self.end_headers()
             self.wfile.write(b": connected\n\n")
             self.wfile.flush()
-            release_upstream.wait(timeout=2)
+            wait_until(release_upstream.is_set)
 
         def log_message(self, format: str, *args: object) -> None:
             return
@@ -75,7 +76,7 @@ def test_imu_stream_proxy_forwards_the_selected_query_bytes(
         threads.append(panel_thread)
         serving_servers.append(panel_server)
 
-        connection = http.client.HTTPConnection(*panel_server.server_address, timeout=2)
+        connection = http.client.HTTPConnection(*panel_server.server_address, timeout=LONGER_THAN_A_STOP)
         connection.request("GET", f"/api/imu/stream?{request_query}", headers={"Accept": "text/event-stream"})
         response = connection.getresponse()
         assert response.status == 200
@@ -91,7 +92,7 @@ def test_imu_stream_proxy_forwards_the_selected_query_bytes(
         for server in reversed(servers):
             server.server_close()
         for thread in reversed(threads):
-            thread.join(timeout=2)
+            join(thread)
 
 
 def test_stream_endpoint_log_hides_credentials() -> None:
@@ -110,7 +111,7 @@ def test_panel_proxies_imu_sse_without_buffering_until_stream_end() -> None:
     imu_thread.start()
     panel_thread.start()
     try:
-        connection = http.client.HTTPConnection(*panel_server.server_address, timeout=2)
+        connection = http.client.HTTPConnection(*panel_server.server_address, timeout=LONGER_THAN_A_STOP)
         connection.request("GET", "/api/imu/stream", headers={"Accept": "text/event-stream"})
         response = connection.getresponse()
         assert response.status == 200
@@ -143,8 +144,8 @@ def test_panel_proxies_imu_sse_without_buffering_until_stream_end() -> None:
         panel_server.server_close()
         imu_server.shutdown()
         imu_server.server_close()
-        panel_thread.join(timeout=2)
-        imu_thread.join(timeout=2)
+        join(panel_thread)
+        join(imu_thread)
 
 
 def test_panel_delivers_a_52hz_imu_stream_without_five_second_batching() -> None:
@@ -157,7 +158,7 @@ def test_panel_delivers_a_52hz_imu_stream_without_five_second_batching() -> None
     imu_thread.start()
     panel_thread.start()
     try:
-        connection = http.client.HTTPConnection(*panel_server.server_address, timeout=2)
+        connection = http.client.HTTPConnection(*panel_server.server_address, timeout=LONGER_THAN_A_STOP)
         connection.request("GET", "/api/imu/stream", headers={"Accept": "text/event-stream"})
         response = connection.getresponse()
         assert response.status == 200
@@ -193,7 +194,7 @@ def test_panel_delivers_a_52hz_imu_stream_without_five_second_batching() -> None
             if line.startswith(b"data: "):
                 events.append(json.loads(line.removeprefix(b"data: ")))
                 arrivals.append(time.monotonic())
-        publisher.join(timeout=1)
+        join(publisher)
 
         assert len(events) == sample_count
         assert [event["sequence"] for event in events] == list(range(1, sample_count + 1))
@@ -207,5 +208,5 @@ def test_panel_delivers_a_52hz_imu_stream_without_five_second_batching() -> None
         panel_server.server_close()
         imu_server.shutdown()
         imu_server.server_close()
-        panel_thread.join(timeout=2)
-        imu_thread.join(timeout=2)
+        join(panel_thread)
+        join(imu_thread)

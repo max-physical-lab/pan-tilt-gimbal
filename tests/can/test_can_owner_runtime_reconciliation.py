@@ -13,6 +13,7 @@ from gimbal_control_api import ApiState
 from gimbalctl.can.errors import CanTimeout
 from gimbalctl.can.frames import CanFrame
 from gimbalctl.can.owner_runtime import CanOwnerRuntime
+from waiting import join, wait_until
 
 
 def test_reconciliation_retries_after_quarantine_and_holds_global_poll_barrier(monkeypatch) -> None:
@@ -28,14 +29,14 @@ def test_reconciliation_retries_after_quarantine_and_holds_global_poll_barrier(m
     worker = threading.Thread(target=_capture_exception, args=(owner.reconcile_auto_return_disabled, failure))
     worker.start()
     try:
-        assert bus.node2_config_sent.wait(timeout=2.5)
+        wait_until(bus.node2_config_sent.is_set, 2.5)
         assert owner.encoder_feedback.metrics().axes[1].auto_return_state == "disabled"
         assert owner.encoder_feedback.metrics().axes[2].auto_return_state == "uncertain"
         skipped = owner.request_encoder_poll_attempt(1, write_timeout=0.01)
         assert skipped.reason == "auto_return_reconciliation_incomplete"
         assert not any(frame.data[0] == 0x35 for frame in bus.sent)
         bus.release_node2_ack.set()
-        worker.join(timeout=1.0)
+        join(worker)
         assert not worker.is_alive()
         assert not failure
         assert bus.node1_config_count == 2
@@ -50,7 +51,7 @@ def test_reconciliation_retries_after_quarantine_and_holds_global_poll_barrier(m
         bus.release_node2_ack.set()
         for timer in bus.timers:
             timer.cancel()
-        worker.join(timeout=0.5)
+        join(worker)
         owner.close()
 
 

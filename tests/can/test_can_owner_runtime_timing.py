@@ -18,7 +18,7 @@ from can.can_owner_runtime_support import (
 )
 from gimbalctl.can.frames import CanFrame
 from gimbalctl.can.owner_runtime import CanOwnerRuntime
-from waiting import wait_until
+from waiting import LONGER_THAN_A_STOP, join, wait_until
 
 
 def test_owner_shares_injected_clock_across_tx_deadline_rx_quarantine_and_encoder_age() -> None:
@@ -93,13 +93,13 @@ def test_synchronous_can_read_frames_retain_dispatcher_request_and_receive_times
         wait_until(lambda: bool(bus.sent))
         clock.advance(0.125)
         bus.frames.put(_position_reply(1, 123_456))
-        result = response.get(timeout=1.0)
+        result = response.get(timeout=LONGER_THAN_A_STOP)
         assert isinstance(result, list)
         assert len(result) == 1
         assert result[0].request_started_at_monotonic == pytest.approx(25.0)
         assert result[0].received_at_monotonic == pytest.approx(25.125)
     finally:
-        thread.join(timeout=1.0)
+        join(thread)
         owner.close(auto_return_disable_required=False)
 
 
@@ -120,7 +120,7 @@ def test_auto_return_write_slot_timeout_preserves_uncertain_state_and_quarantine
     config.start()
     started_at = time.monotonic()
     try:
-        config.join(timeout=0.5)
+        join(config)
     finally:
         owner.tx._write_lock.release()
         with owner.tx._write_condition:
@@ -195,7 +195,7 @@ def test_auto_return_transport_honors_original_deadline_after_delayed_slot_relea
         owner.tx._write_lock.release()
         with owner.tx._write_condition:
             owner.tx._write_condition.notify_all()
-    config.join(timeout=0.5)
+    join(config)
     try:
         elapsed = time.monotonic() - started_at
         assert not config.is_alive()

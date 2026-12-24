@@ -11,6 +11,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import pytest
 
 from tools import gimbal_panel
+from waiting import LONGER_THAN_A_STOP, join
 
 
 class CountingUpstream(ThreadingHTTPServer):
@@ -72,12 +73,12 @@ def running_panel():
         panel.server_close()
         upstream.server_close()
         for thread in threads:
-            thread.join(2)
+            join(thread)
 
 
 def test_proxied_requests_reuse_one_upstream_connection_and_clients_get_gzip_and_304() -> None:
     with running_panel() as (panel, upstream):
-        connection = HTTPConnection("127.0.0.1", panel.server_port, timeout=3)
+        connection = HTTPConnection("127.0.0.1", panel.server_port, timeout=LONGER_THAN_A_STOP)
         for _ in range(5):
             connection.request("GET", "/api/status", headers={"Accept-Encoding": "gzip"})
             response = connection.getresponse()
@@ -104,7 +105,7 @@ def test_static_assets_are_compressed_and_revalidated() -> None:
     body = gimbal_panel.WEB_ASSETS[asset_path].body
     assert len(body) >= 1024
     with running_panel() as (panel, _upstream):
-        connection = HTTPConnection("127.0.0.1", panel.server_port, timeout=3)
+        connection = HTTPConnection("127.0.0.1", panel.server_port, timeout=LONGER_THAN_A_STOP)
         connection.request("GET", asset_path, headers={"Accept-Encoding": "gzip"})
         first = connection.getresponse()
         raw = first.read()
@@ -145,5 +146,5 @@ def test_a_stale_kept_connection_is_retried_for_get_but_not_for_post() -> None:
     finally:
         upstream.shutdown()
         upstream.server_close()
-        thread.join(2)
+        join(thread)
     assert HTTPStatus(200)

@@ -26,7 +26,7 @@ from gimbalctl.service.control_rpc import (
     validate_idempotency_key,
 )
 from control.control_rpc_support import TEST_OWNER_ID, running_rpc_server
-from waiting import polls
+from waiting import LONGER_THAN_A_STOP, join, polls, wait_until
 
 
 TEST_TIMESTAMP_MS = time.time_ns() // 1_000_000
@@ -51,7 +51,7 @@ def test_rpc_socket_is_private_and_response_carries_runtime_identity(tmp_path: P
     with running_rpc_server(lambda *_: RpcReply(200, {"status": "ok"})) as (path, _):
         assert stat.S_IMODE(path.stat().st_mode) == 0o600
         assert stat.S_IMODE(path.parent.stat().st_mode) == 0o750
-        response = UnixJsonRpcClient(path).call("health.snapshot", request_id="health-0001")
+        response = UnixJsonRpcClient(path, default_timeout=LONGER_THAN_A_STOP).call("health.snapshot", request_id="health-0001")
 
     assert response["http_status"] == 200
     assert response["runtime"] == {"release_id": "test-release", "process_instance_id": TEST_OWNER_ID}
@@ -68,7 +68,7 @@ def test_the_first_call_is_answered_even_when_the_server_is_slow_to_listen(monke
     calls = []
     with running_rpc_server(lambda *args: calls.append(args) or RpcReply(200, {"status": "ok"})) as (path, _):
         assert calls == []  # finding out that the server listens is no call
-        assert UnixJsonRpcClient(path).call("health.snapshot", request_id="health-0001")["http_status"] == 200
+        assert UnixJsonRpcClient(path, default_timeout=LONGER_THAN_A_STOP).call("health.snapshot", request_id="health-0001")["http_status"] == 200
     assert len(calls) == 1
 
 
@@ -80,7 +80,7 @@ def test_duplicate_mutating_request_returns_cached_result_without_second_action(
         return RpcReply(202, {"status": "accepted", "sequence": len(calls)})
 
     with running_rpc_server(handler) as (path, _):
-        client = UnixJsonRpcClient(path)
+        client = UnixJsonRpcClient(path, default_timeout=LONGER_THAN_A_STOP)
         first = client.call("motor.speed", {"axis": 1, "rpm": 12}, request_id=bound_id("speed-req-001"))
         second = client.call("motor.speed", {"axis": 1, "rpm": 12}, request_id=bound_id("speed-req-001"))
 
@@ -98,7 +98,7 @@ def test_seen_mutation_is_not_replayed_after_response_cache_is_evicted() -> None
 
     key = bound_id("evicted-key-0001")
     with running_rpc_server(handler) as (path, server):
-        client = UnixJsonRpcClient(path)
+        client = UnixJsonRpcClient(path, default_timeout=LONGER_THAN_A_STOP)
         first = client.call("motor.stop", {"axis": 1}, request_id=key)
         server._cache.clear()
         retry = client.call("motor.stop", {"axis": 1}, request_id=key)
@@ -122,9 +122,9 @@ def test_mutation_key_from_previous_core_instance_is_rejected_after_restart() ->
 
     stale_key = bound_id("restarted-core-key", owner=old_owner)
     with running_rpc_server(handler, owner_id=old_owner) as (path, _server):
-        first = UnixJsonRpcClient(path).call("motor.stop", {"axis": 1}, request_id=stale_key)
+        first = UnixJsonRpcClient(path, default_timeout=LONGER_THAN_A_STOP).call("motor.stop", {"axis": 1}, request_id=stale_key)
     with running_rpc_server(handler, owner_id=new_owner) as (path, _server):
-        retry = UnixJsonRpcClient(path).call("motor.stop", {"axis": 1}, request_id=stale_key)
+        retry = UnixJsonRpcClient(path, default_timeout=LONGER_THAN_A_STOP).call("motor.stop", {"axis": 1}, request_id=stale_key)
 
     assert first["http_status"] == 200
     assert retry["http_status"] == 409
@@ -147,7 +147,7 @@ def test_seen_filter_false_positive_fails_closed_without_running_mutation() -> N
         return RpcReply(200, {"status": "ok"})
 
     with running_rpc_server(handler, seen_filter=seen_filter) as (path, _server):
-        response = UnixJsonRpcClient(path).call("motor.enable", {"axis": 1, "enabled": True}, request_id=key)
+        response = UnixJsonRpcClient(path, default_timeout=LONGER_THAN_A_STOP).call("motor.enable", {"axis": 1, "enabled": True}, request_id=key)
 
     assert response["http_status"] == 409
     assert response["body"]["status"] == "unknown"
@@ -162,7 +162,7 @@ def test_expired_mutation_key_is_rejected_without_running_action() -> None:
     )
 
     with running_rpc_server(lambda *args: calls.append(args) or RpcReply(200, {"status": "ok"})) as (path, _):
-        response = UnixJsonRpcClient(path).call("motor.stop", {"axis": 1}, request_id=key)
+        response = UnixJsonRpcClient(path, default_timeout=LONGER_THAN_A_STOP).call("motor.stop", {"axis": 1}, request_id=key)
 
     assert response["http_status"] == 409
     assert response["body"]["error"] == "expired_mutation_key"
@@ -178,7 +178,7 @@ def test_far_future_mutation_key_is_rejected_without_running_action() -> None:
     )
 
     with running_rpc_server(lambda *args: calls.append(args) or RpcReply(200, {"status": "ok"})) as (path, _):
-        response = UnixJsonRpcClient(path).call("motor.stop", {"axis": 1}, request_id=key)
+        response = UnixJsonRpcClient(path, default_timeout=LONGER_THAN_A_STOP).call("motor.stop", {"axis": 1}, request_id=key)
 
     assert response["http_status"] == 400
     assert "too far in the future" in response["body"]["message"]
@@ -193,7 +193,7 @@ def test_reusing_idempotency_key_for_conflicting_payload_is_rejected(tmp_path: P
         return RpcReply(200, {"status": "ok"})
 
     with running_rpc_server(handler) as (path, _):
-        client = UnixJsonRpcClient(path)
+        client = UnixJsonRpcClient(path, default_timeout=LONGER_THAN_A_STOP)
         client.call("motor.speed", {"axis": 1, "rpm": 12}, request_id=bound_id("speed-req-002"))
         response = client.call("motor.speed", {"axis": 1, "rpm": 30}, request_id=bound_id("speed-req-002"))
 
@@ -210,7 +210,7 @@ def test_reusing_idempotency_key_for_different_operation_is_rejected(tmp_path: P
         return RpcReply(200, {"status": "ok"})
 
     with running_rpc_server(handler) as (path, _):
-        client = UnixJsonRpcClient(path)
+        client = UnixJsonRpcClient(path, default_timeout=LONGER_THAN_A_STOP)
         client.call("motor.speed", {"axis": 1, "rpm": 12}, request_id=bound_id("shared-key-001"))
         response = client.call("motor.stop", {"axis": 1}, request_id=bound_id("shared-key-001"))
 
@@ -227,11 +227,11 @@ def test_concurrent_duplicate_waits_for_and_returns_first_result(tmp_path: Path)
     def handler(operation, payload, request_id):
         calls.append(request_id)
         entered.set()
-        assert finish.wait(timeout=2)
+        wait_until(finish.is_set)
         return RpcReply(200, {"status": "stopped"})
 
     with running_rpc_server(handler) as (path, _):
-        client = UnixJsonRpcClient(path)
+        client = UnixJsonRpcClient(path, default_timeout=LONGER_THAN_A_STOP)
         first_response = []
         first_thread = threading.Thread(
             target=lambda: first_response.append(
@@ -240,7 +240,7 @@ def test_concurrent_duplicate_waits_for_and_returns_first_result(tmp_path: Path)
             daemon=True,
         )
         first_thread.start()
-        assert entered.wait(timeout=2)
+        wait_until(entered.is_set)
         duplicate_response = []
         duplicate_thread = threading.Thread(
             target=lambda: duplicate_response.append(
@@ -251,8 +251,8 @@ def test_concurrent_duplicate_waits_for_and_returns_first_result(tmp_path: Path)
         duplicate_thread.start()
         time.sleep(0.05)
         finish.set()
-        first_thread.join(timeout=2)
-        duplicate_thread.join(timeout=2)
+        join(first_thread)
+        join(duplicate_thread)
 
     assert not duplicate_thread.is_alive()
     assert duplicate_response[0] == first_response[0]
@@ -269,18 +269,18 @@ def test_client_timeout_marks_mutation_outcome_unknown_and_never_retries(tmp_pat
     def handler(operation, payload, request_id):
         calls.append((operation, payload))
         entered.set()
-        assert finish.wait(timeout=2)
+        wait_until(finish.is_set)
         action_finished.set()
         return RpcReply(200, {"status": "ok"})
 
     with running_rpc_server(handler) as (path, _):
-        client = UnixJsonRpcClient(path)
+        client = UnixJsonRpcClient(path, default_timeout=LONGER_THAN_A_STOP)
         with pytest.raises(ControlRpcTimeout) as error:
             client.call("motor.enable", {"axis": 1, "enabled": True}, request_id=bound_id("enable-req-01"), timeout=0.05)
         assert error.value.may_have_run is True
-        assert entered.wait(timeout=1)
+        wait_until(entered.is_set)
         finish.set()
-        assert action_finished.wait(timeout=1)
+        wait_until(action_finished.is_set)
 
         # A caller may explicitly reconcile using the same id; the client itself
         # did not repeat the action after the timeout.

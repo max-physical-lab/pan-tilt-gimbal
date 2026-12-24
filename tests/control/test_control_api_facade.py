@@ -24,6 +24,7 @@ from gimbalctl.service.control_rpc import (
 )
 from gimbalctl.motion.runtime import PlannedMotionRuntime
 from control.control_rpc_support import running_rpc_server
+from waiting import LONGER_THAN_A_STOP, join
 
 
 TEST_OWNER_ID = "d" * 32
@@ -388,7 +389,7 @@ def test_real_facade_rpc_core_path_supports_t_ref_conflict_and_latest_wins_runti
     operations = core_module.ControlOperations(state, {"process_instance_id": TEST_OWNER_ID})
     with running_rpc_server(operations, owner_id=TEST_OWNER_ID) as (socket_path, _):
         http_server = ThreadingHTTPServer(("127.0.0.1", 0), facade_module.Handler)
-        http_server.facade = facade_module.GimbalFacade(UnixJsonRpcClient(socket_path), {})
+        http_server.facade = facade_module.GimbalFacade(UnixJsonRpcClient(socket_path, default_timeout=LONGER_THAN_A_STOP), {})
         http_thread = threading.Thread(target=http_server.serve_forever, daemon=True)
         http_thread.start()
         base_url = f"http://127.0.0.1:{http_server.server_port}"
@@ -401,13 +402,13 @@ def test_real_facade_rpc_core_path_supports_t_ref_conflict_and_latest_wins_runti
                 method="POST",
             )
             try:
-                with urlopen(request, timeout=3) as response:
+                with urlopen(request, timeout=LONGER_THAN_A_STOP) as response:
                     return response.status, json.loads(response.read())
             except HTTPError as error:
                 return error.code, json.loads(error.read())
 
         try:
-            with urlopen(f"{base_url}/api/motion/position/path/status", timeout=3) as response:
+            with urlopen(f"{base_url}/api/motion/position/path/status", timeout=LONGER_THAN_A_STOP) as response:
                 status = json.loads(response.read())
             assert status["capabilities"]["latest_pose_retarget"] is True
             assert status["capabilities"]["t_ref_active_retargeting"] is False
@@ -485,7 +486,7 @@ def test_real_facade_rpc_core_path_supports_t_ref_conflict_and_latest_wins_runti
         finally:
             http_server.shutdown()
             http_server.server_close()
-            http_thread.join(timeout=2)
+            join(http_thread)
             assert not http_thread.is_alive()
 
 
@@ -646,7 +647,7 @@ def test_real_http_handler_preserves_json_status_and_request_id_header() -> None
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
-        with urlopen(f"http://127.0.0.1:{server.server_port}/api/status", timeout=2) as response:
+        with urlopen(f"http://127.0.0.1:{server.server_port}/api/status", timeout=LONGER_THAN_A_STOP) as response:
             payload = json.loads(response.read())
             assert response.status == 200
             assert response.headers["Content-Type"] == "application/json; charset=utf-8"
@@ -655,7 +656,7 @@ def test_real_http_handler_preserves_json_status_and_request_id_header() -> None
     finally:
         server.shutdown()
         server.server_close()
-        thread.join(timeout=2)
+        join(thread)
         assert not thread.is_alive()
 
 
@@ -673,7 +674,7 @@ def test_real_http_handler_forwards_idempotency_key_unchanged_to_rpc() -> None:
         method="POST",
     )
     try:
-        with urlopen(request, timeout=2) as response:
+        with urlopen(request, timeout=LONGER_THAN_A_STOP) as response:
             body = json.loads(response.read())
             assert response.status == 200
             assert response.headers["X-Request-ID"] == key
@@ -681,7 +682,7 @@ def test_real_http_handler_forwards_idempotency_key_unchanged_to_rpc() -> None:
     finally:
         server.shutdown()
         server.server_close()
-        thread.join(timeout=2)
+        join(thread)
         assert not thread.is_alive()
 
     assert client.calls == [("motor.stop", {"node_id": 1}, key)]
@@ -701,14 +702,14 @@ def test_real_http_handler_rejects_invalid_idempotency_key_before_rpc() -> None:
     )
     try:
         with pytest.raises(HTTPError) as error:
-            urlopen(request, timeout=2)
+            urlopen(request, timeout=LONGER_THAN_A_STOP)
         assert error.value.code == HTTPStatus.BAD_REQUEST
         body = json.loads(error.value.read())
         assert "Idempotency-Key" in body["message"]
     finally:
         server.shutdown()
         server.server_close()
-        thread.join(timeout=2)
+        join(thread)
         assert not thread.is_alive()
 
     assert client.calls == []
@@ -739,14 +740,14 @@ def test_real_http_handler_requires_idempotency_key_before_mutation() -> None:
     )
     try:
         with pytest.raises(HTTPError) as error:
-            urlopen(request, timeout=2)
+            urlopen(request, timeout=LONGER_THAN_A_STOP)
         assert error.value.code == HTTPStatus.PRECONDITION_REQUIRED
         body = json.loads(error.value.read())
         assert "Idempotency-Key" in body["message"]
     finally:
         server.shutdown()
         server.server_close()
-        thread.join(timeout=2)
+        join(thread)
         assert not thread.is_alive()
     assert client.calls == []
 
@@ -760,7 +761,7 @@ def test_http_retry_returns_first_rpc_result_and_conflicting_payload_never_repla
 
     with running_rpc_server(control_handler, owner_id=TEST_OWNER_ID) as (socket_path, _):
         http_server = ThreadingHTTPServer(("127.0.0.1", 0), facade_module.Handler)
-        http_server.facade = facade_module.GimbalFacade(UnixJsonRpcClient(socket_path), {})
+        http_server.facade = facade_module.GimbalFacade(UnixJsonRpcClient(socket_path, default_timeout=LONGER_THAN_A_STOP), {})
         http_thread = threading.Thread(target=http_server.serve_forever, daemon=True)
         http_thread.start()
         key = control_key("speed-retry-integration-01")
@@ -774,7 +775,7 @@ def test_http_retry_returns_first_rpc_result_and_conflicting_payload_never_repla
                 method="POST",
             )
             try:
-                with urlopen(request, timeout=3) as response:
+                with urlopen(request, timeout=LONGER_THAN_A_STOP) as response:
                     return response.status, json.loads(response.read())
             except HTTPError as error:
                 return error.code, json.loads(error.read())
@@ -786,7 +787,7 @@ def test_http_retry_returns_first_rpc_result_and_conflicting_payload_never_repla
         finally:
             http_server.shutdown()
             http_server.server_close()
-            http_thread.join(timeout=2)
+            join(http_thread)
             assert not http_thread.is_alive()
 
     assert first_status == replay_status == HTTPStatus.ACCEPTED

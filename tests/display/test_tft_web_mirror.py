@@ -27,6 +27,7 @@ sys.path.insert(0, str(ROOT / "tools"))
 from gimbal_panel import Handler  # noqa: E402
 from tools.release import deploy_tft_status as deploy  # noqa: E402
 from tools.release import release_paths  # noqa: E402
+from waiting import LONGER_THAN_A_STOP, join  # noqa: E402
 
 
 _SPEC = importlib.util.spec_from_file_location("gimbal_tft_display_mirror_test", ROOT / "tools" / "gimbal_tft_display.py")
@@ -787,7 +788,7 @@ def panel_server(tmp_path: Path):
     finally:
         server.shutdown()
         server.server_close()
-        thread.join(timeout=2)
+        join(thread)
 
 
 def test_panel_serves_frame_with_cache_busting_and_runtime_headers(panel_server) -> None:
@@ -807,7 +808,7 @@ def test_panel_serves_frame_with_cache_busting_and_runtime_headers(panel_server)
 
 def test_panel_returns_not_modified_for_a_matching_frame_etag(panel_server) -> None:
     server, expected, _status_path = panel_server
-    connection = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=2)
+    connection = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=LONGER_THAN_A_STOP)
     connection.request("GET", "/api/display/frame")
     first = connection.getresponse()
     etag = first.getheader("ETag")
@@ -832,7 +833,7 @@ def test_panel_returns_not_modified_for_a_matching_frame_etag(panel_server) -> N
 def test_panel_uses_weak_comparison_for_get_if_none_match(panel_server) -> None:
     server, expected, _status_path = panel_server
     etag = f'"{hashlib.sha256(expected).hexdigest()}"'
-    connection = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=2)
+    connection = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=LONGER_THAN_A_STOP)
 
     connection.request("GET", "/api/display/frame", headers={"If-None-Match": f'"other", W/{etag}'})
     response = connection.getresponse()
@@ -872,7 +873,7 @@ def test_panel_refuses_to_serve_stale_framebuffer_snapshot(panel_server) -> None
 
 def test_panel_rejects_unknown_methods_for_read_only_mirror(panel_server) -> None:
     server, _expected, _status_path = panel_server
-    connection = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=2)
+    connection = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=LONGER_THAN_A_STOP)
     connection.request("POST", "/api/display/frame", body=b"{}", headers={"Content-Type": "application/json"})
     response = connection.getresponse()
     try:

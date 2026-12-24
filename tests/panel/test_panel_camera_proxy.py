@@ -12,6 +12,7 @@ from urllib.request import Request, urlopen
 import pytest
 
 from tools import gimbal_panel
+from waiting import LONGER_THAN_A_STOP, join
 
 
 @contextmanager
@@ -36,13 +37,13 @@ def running_panel(upstream_handler: type[BaseHTTPRequestHandler]):
         upstream.shutdown()
         panel.server_close()
         upstream.server_close()
-        panel_thread.join(timeout=2)
-        upstream_thread.join(timeout=2)
+        join(panel_thread)
+        join(upstream_thread)
 
 
 def get_json(url: str) -> tuple[int, dict]:
     try:
-        with urlopen(url, timeout=2) as response:
+        with urlopen(url, timeout=LONGER_THAN_A_STOP) as response:
             return response.status, json.load(response)
     except HTTPError as error:
         return error.code, json.load(error)
@@ -127,7 +128,7 @@ def test_camera_start_is_rejected_when_unavailable_but_malformed_requests_are_40
         url = f"http://127.0.0.1:{panel.server_port}/api/camera/power"
         malformed = Request(url, data=b'{"enabled":"yes"}', method="POST", headers={"Content-Type": "application/json"})
         with pytest.raises(HTTPError) as malformed_error:
-            urlopen(malformed, timeout=2)
+            urlopen(malformed, timeout=LONGER_THAN_A_STOP)
         try:
             assert malformed_error.value.code == 400
             assert json.load(malformed_error.value)["error"] == "invalid_camera_request"
@@ -136,7 +137,7 @@ def test_camera_start_is_rejected_when_unavailable_but_malformed_requests_are_40
 
         request = Request(url, data=b'{"enabled":true}', method="POST", headers={"Content-Type": "application/json"})
         with pytest.raises(HTTPError) as unavailable_error:
-            urlopen(request, timeout=2)
+            urlopen(request, timeout=LONGER_THAN_A_STOP)
         try:
             assert unavailable_error.value.code == 503
             assert json.load(unavailable_error.value)["reason"] == "service_not_installed"
@@ -174,7 +175,7 @@ def test_camera_stop_is_forwarded_even_when_camera_readiness_is_unavailable(monk
             method="POST",
             headers={"Content-Type": "application/json"},
         )
-        with urlopen(request, timeout=2) as response:
+        with urlopen(request, timeout=LONGER_THAN_A_STOP) as response:
             payload = json.load(response)
 
     assert response.status == 200
@@ -208,7 +209,7 @@ def test_camera_start_failure_is_translated_to_safe_503_message(monkeypatch: pyt
             headers={"Content-Type": "application/json"},
         )
         with pytest.raises(HTTPError) as failure:
-            urlopen(request, timeout=2)
+            urlopen(request, timeout=LONGER_THAN_A_STOP)
 
     payload = json.load(failure.value)
     failure.value.close()
@@ -350,7 +351,7 @@ def test_camera_stream_readiness_failure_gets_specific_safe_error(monkeypatch: p
             headers={"Content-Type": "application/json"},
         )
         with pytest.raises(HTTPError) as failure:
-            urlopen(request, timeout=2)
+            urlopen(request, timeout=LONGER_THAN_A_STOP)
 
     payload = json.load(failure.value)
     failure.value.close()
@@ -385,7 +386,7 @@ def test_available_camera_power_request_preserves_success_response(monkeypatch: 
             method="POST",
             headers={"Content-Type": "application/json"},
         )
-        with urlopen(request, timeout=2) as response:
+        with urlopen(request, timeout=LONGER_THAN_A_STOP) as response:
             payload = json.load(response)
 
     assert response.status == 200

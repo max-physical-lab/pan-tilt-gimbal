@@ -9,7 +9,7 @@ from pathlib import Path
 from gimbal_control_api import ApiState
 from gimbal_imu_observer import ImuSample, Observer
 from control_runtime import state_experiment_capture
-from waiting import polls
+from waiting import join, polls
 
 
 def test_api_and_observer_complete_request_id_bound_capture_handshake(
@@ -65,7 +65,7 @@ def test_api_and_observer_complete_request_id_bound_capture_handshake(
             if isinstance(request_payload, dict) and request_payload.get("action") == action:
                 observer._handle_capture_request()
                 break
-        worker.join(timeout=1.5)
+        join(worker)
         assert not worker.is_alive(), f"API did not finish the {action} request"
         assert errors == []
         assert len(result) == 1

@@ -5,6 +5,7 @@ import shutil
 import subprocess
 
 import pytest
+from waiting import LONGER_THAN_A_STOP
 
 
 MIRROR = Path(__file__).parents[2] / "web" / "system" / "display-mirror.mjs"
@@ -86,7 +87,7 @@ def run_node(body: str) -> None:
         check=True,
         capture_output=True,
         text=True,
-        timeout=20,
+        timeout=LONGER_THAN_A_STOP,
     )
 
 

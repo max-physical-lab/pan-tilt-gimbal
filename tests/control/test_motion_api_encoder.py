@@ -17,6 +17,7 @@ from control.motion_api_support import FakeCanSession, _fake_auto_return_api, _m
 from gimbal_control_api import ApiState
 from gimbalctl.can.frames import CanFrame
 from gimbalctl.hardware.gpio import GpioState
+from waiting import LONGER_THAN_A_STOP, join
 
 
 def test_encoder_auto_return_api_reports_measured_rx_and_interlocks() -> None:
@@ -29,7 +30,7 @@ def test_encoder_auto_return_api_reports_measured_rx_and_interlocks() -> None:
             headers=_mutation_headers(),
             method="POST",
         )
-        with urlopen(request, timeout=2) as response:
+        with urlopen(request, timeout=LONGER_THAN_A_STOP) as response:
             configured = json.load(response)
             assert response.status == HTTPStatus.OK
         assert calls == [(1, 20)]
@@ -45,14 +46,14 @@ def test_encoder_auto_return_api_reports_measured_rx_and_interlocks() -> None:
             method="POST",
         )
         with pytest.raises(HTTPError) as error:
-            urlopen(blocked_request, timeout=2)
+            urlopen(blocked_request, timeout=LONGER_THAN_A_STOP)
         assert error.value.code == HTTPStatus.CONFLICT
         assert json.loads(error.value.read())["reason"] == "a CAN experiment owns the control channel"
         assert calls == [(1, 20)]
     finally:
         server.shutdown()
         server.server_close()
-        thread.join(timeout=2)
+        join(thread)
 
 
 @pytest.mark.parametrize("interlock", ["motion", "speed_lease", "power_off"])
@@ -74,14 +75,14 @@ def test_encoder_auto_return_api_refuses_other_motion_interlocks(interlock: str)
             method="POST",
         )
         with pytest.raises(HTTPError) as error:
-            urlopen(request, timeout=2)
+            urlopen(request, timeout=LONGER_THAN_A_STOP)
         assert error.value.code == HTTPStatus.CONFLICT
         assert json.loads(error.value.read())["status"] == "blocked"
         assert calls == []
     finally:
         server.shutdown()
         server.server_close()
-        thread.join(timeout=2)
+        join(thread)
 
 
 @pytest.mark.parametrize(
@@ -102,14 +103,14 @@ def test_encoder_auto_return_api_rejects_invalid_axis_and_period(payload: bytes)
             method="POST",
         )
         with pytest.raises(HTTPError) as error:
-            urlopen(request, timeout=2)
+            urlopen(request, timeout=LONGER_THAN_A_STOP)
         with error.value:
             assert error.value.code == HTTPStatus.BAD_REQUEST
         assert calls == []
     finally:
         server.shutdown()
         server.server_close()
-        thread.join(timeout=2)
+        join(thread)
 
 
 def _post_auto_return(api: ApiState, payload: bytes) -> tuple[int, dict]:
@@ -117,7 +118,7 @@ def _post_auto_return(api: ApiState, payload: bytes) -> tuple[int, dict]:
     try:
         request = Request(f"{base_url}/api/motor/encoder-auto-return", data=payload, headers=_mutation_headers(), method="POST")
         try:
-            with urlopen(request, timeout=2) as response:
+            with urlopen(request, timeout=LONGER_THAN_A_STOP) as response:
                 return response.status, json.load(response)
         except HTTPError as error:
             with error:
@@ -125,7 +126,7 @@ def _post_auto_return(api: ApiState, payload: bytes) -> tuple[int, dict]:
     finally:
         server.shutdown()
         server.server_close()
-        thread.join(timeout=2)
+        join(thread)
 
 
 def test_an_explicit_override_lifts_the_collision_floor_and_leaves_a_trace() -> None:

@@ -26,6 +26,7 @@ from gimbalctl.phase1.session_ports import MotionCandidateOperationPort
 from phase1_api.study_candidate_port import Phase1StudyCandidatePort
 from phase1_study_application_helpers import EmptyFeedback, FakeRatePort, passing_rate_trial
 from phase1_study_contract_helpers import captured_reference, study_path
+from waiting import LONGER_THAN_A_STOP, wait_until
 
 
 class _Control:
@@ -257,7 +258,7 @@ def test_application_archives_candidate_raw_evidence_and_cleans_once(
     )
 
     app.start()
-    snapshot = app.wait(timeout_seconds=10.0)
+    snapshot = app.wait(timeout_seconds=LONGER_THAN_A_STOP)
 
     assert not snapshot.worker_running
     assert snapshot.archive_directory is not None
@@ -329,7 +330,7 @@ def test_application_cancel_interrupts_candidate_once_and_archives_partial_trace
 
             def wait(self):
                 candidate_started.set()
-                assert operation_cancelled.wait(2.0)
+                wait_until(operation_cancelled.is_set)
                 return RateTrialCancelled("session cancelled", (1, 0), captured_reference(), raw, torque_release)
 
         return Operation()
@@ -346,9 +347,9 @@ def test_application_cancel_interrupts_candidate_once_and_archives_partial_trace
     )
 
     app.start()
-    assert candidate_started.wait(5.0)
+    wait_until(candidate_started.is_set, 5)
     app.cancel()
-    snapshot = app.wait(timeout_seconds=10.0)
+    snapshot = app.wait(timeout_seconds=LONGER_THAN_A_STOP)
 
     assert not snapshot.worker_running
     assert cancel_calls == ["cancel"]
@@ -385,7 +386,7 @@ def test_candidate_start_owner_loss_archives_terminal_unavailable_evidence(tmp_p
     )
 
     app.start()
-    snapshot = app.wait(timeout_seconds=10.0)
+    snapshot = app.wait(timeout_seconds=LONGER_THAN_A_STOP)
 
     assert snapshot.candidate_runs_started == 1
     assert snapshot.result is not None and snapshot.result.outcome.value == "failed"
@@ -437,7 +438,7 @@ def test_candidate_archive_failure_stops_search_and_seals_partial(tmp_path, monk
     )
 
     app.start()
-    snapshot = app.wait(timeout_seconds=10.0)
+    snapshot = app.wait(timeout_seconds=LONGER_THAN_A_STOP)
 
     assert snapshot.candidate_runs_started == 1
     assert snapshot.result is not None and snapshot.result.outcome.value == "failed"

@@ -8,6 +8,7 @@ from urllib.request import urlopen
 import pytest
 
 from tools import gimbal_camera_stream_supervisor as supervisor
+from waiting import LONGER_THAN_A_STOP, join
 
 
 def test_readiness_check_probes_tailnet_media_socket(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -49,18 +50,18 @@ def test_loopback_readiness_endpoint_reflects_stream_health(monkeypatch: pytest.
     address = f"http://127.0.0.1:{server.server_port}"
     try:
         with pytest.raises(HTTPError) as not_ready:
-            urlopen(address + "/cam/", timeout=2)
+            urlopen(address + "/cam/", timeout=LONGER_THAN_A_STOP)
         try:
             assert not_ready.value.code == 503
         finally:
             not_ready.value.close()
 
         readiness[0] = True
-        with urlopen(address + "/cam/", timeout=2) as response:
+        with urlopen(address + "/cam/", timeout=LONGER_THAN_A_STOP) as response:
             assert response.status == 204
 
         with pytest.raises(HTTPError) as wrong_path:
-            urlopen(address + "/", timeout=2)
+            urlopen(address + "/", timeout=LONGER_THAN_A_STOP)
         try:
             assert wrong_path.value.code == 404
         finally:
@@ -69,4 +70,4 @@ def test_loopback_readiness_endpoint_reflects_stream_health(monkeypatch: pytest.
     finally:
         server.shutdown()
         server.server_close()
-        thread.join(timeout=2)
+        join(thread)

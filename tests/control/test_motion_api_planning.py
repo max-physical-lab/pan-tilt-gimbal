@@ -17,6 +17,7 @@ from control.motion_api_support import (
     _serve_api,
     bare_api,
 )
+from waiting import LONGER_THAN_A_STOP, join
 
 
 def test_api_starts_path_under_one_owner_and_clears_both_speed_leases() -> None:
@@ -90,7 +91,7 @@ def test_operator_t_ref_path_is_one_coupled_request_and_reports_scale_diagnostic
             headers=_mutation_headers(),
             method="POST",
         )
-        with urlopen(request, timeout=2) as response:
+        with urlopen(request, timeout=LONGER_THAN_A_STOP) as response:
             result = json.load(response)
             assert response.status == 200
 
@@ -122,7 +123,7 @@ def test_operator_t_ref_path_is_one_coupled_request_and_reports_scale_diagnostic
         )
         assert result["path"]["time_scaling"]["requested_duration_below_planner_minimum"] is True
 
-        with urlopen(f"{base_url}/api/motion/position/path/status", timeout=2) as response:
+        with urlopen(f"{base_url}/api/motion/position/path/status", timeout=LONGER_THAN_A_STOP) as response:
             status = json.load(response)
         assert status["capabilities"]["t_ref_path_scaling"] is True
         assert status["capabilities"]["latest_pose_retarget"] is True
@@ -134,7 +135,7 @@ def test_operator_t_ref_path_is_one_coupled_request_and_reports_scale_diagnostic
         assert status["path"]["time_scaling"]["duration_is_requested_scale_not_an_achieved_or_safe_time"] is True
     finally:
         server.shutdown()
-        thread.join(timeout=2)
+        join(thread)
         server.server_close()
 
 
@@ -157,7 +158,7 @@ def test_operator_active_t_ref_start_returns_409_with_latest_action_contract() -
             headers=_mutation_headers(),
             method="POST",
         )
-        with urlopen(first_request, timeout=2) as response:
+        with urlopen(first_request, timeout=LONGER_THAN_A_STOP) as response:
             assert response.status == 200
         assert api.motion_runtime.has_active_motion()
 
@@ -176,7 +177,7 @@ def test_operator_active_t_ref_start_returns_409_with_latest_action_contract() -
             method="POST",
         )
         with pytest.raises(HTTPError) as error:
-            urlopen(replacement_request, timeout=2)
+            urlopen(replacement_request, timeout=LONGER_THAN_A_STOP)
         payload = json.loads(error.value.read())
         assert error.value.code == 409
         assert payload["error"] == "active_t_ref_target_not_supported"
@@ -185,7 +186,7 @@ def test_operator_active_t_ref_start_returns_409_with_latest_action_contract() -
         assert api.motion_runtime.snapshot()["axes"]["1"]["target_degrees"] == pytest.approx(15)
     finally:
         server.shutdown()
-        thread.join(timeout=2)
+        join(thread)
         server.server_close()
 
 
@@ -208,7 +209,7 @@ def test_operator_latest_pose_action_replaces_active_coupled_target_without_t_re
             headers=_mutation_headers(),
             method="POST",
         )
-        with urlopen(request, timeout=2) as response:
+        with urlopen(request, timeout=LONGER_THAN_A_STOP) as response:
             payload = json.load(response)
             assert response.status == 200
         assert payload["status"] == "accepted"
@@ -222,7 +223,7 @@ def test_operator_latest_pose_action_replaces_active_coupled_target_without_t_re
         assert payload["path"]["waypoints"] == [{"1": -15.0, "2": 5.0}]
     finally:
         server.shutdown()
-        thread.join(timeout=2)
+        join(thread)
         server.server_close()
 
 
@@ -245,14 +246,14 @@ def test_operator_latest_pose_action_rejects_t_ref_instead_of_ignoring_it() -> N
             method="POST",
         )
         with pytest.raises(HTTPError) as error:
-            urlopen(request, timeout=2)
+            urlopen(request, timeout=LONGER_THAN_A_STOP)
         payload = json.loads(error.value.read())
         assert error.value.code == 400
         assert "does not apply t_ref_seconds" in payload["message"]
         assert not api.motion_runtime.has_active_motion()
     finally:
         server.shutdown()
-        thread.join(timeout=2)
+        join(thread)
         server.server_close()
 
 
@@ -275,7 +276,7 @@ def test_operator_path_cancel_rejects_additional_fields_without_cancelling() -> 
             method="POST",
         )
         with pytest.raises(HTTPError) as error:
-            urlopen(request, timeout=2)
+            urlopen(request, timeout=LONGER_THAN_A_STOP)
         payload = json.loads(error.value.read())
         assert error.value.code == HTTPStatus.BAD_REQUEST
         assert "cancel accepts only the action field" in payload["message"]
@@ -283,7 +284,7 @@ def test_operator_path_cancel_rejects_additional_fields_without_cancelling() -> 
         assert api.motion_runtime.has_active_motion()
     finally:
         server.shutdown()
-        thread.join(timeout=2)
+        join(thread)
         server.server_close()
 
 
@@ -327,13 +328,13 @@ def test_operator_path_endpoint_rejects_invalid_scale_rate_and_research_duration
             method="POST",
         )
         with pytest.raises(HTTPError) as error:
-            urlopen(request, timeout=2)
+            urlopen(request, timeout=LONGER_THAN_A_STOP)
         assert error.value.code == 400
         assert message in json.loads(error.value.read())["message"]
         assert not api.motion_runtime.has_active_motion()
     finally:
         server.shutdown()
-        thread.join(timeout=2)
+        join(thread)
         server.server_close()
 
 
@@ -358,14 +359,14 @@ def test_operator_path_is_blocked_during_experiment_without_moving_axes() -> Non
             method="POST",
         )
         with pytest.raises(HTTPError) as error:
-            urlopen(request, timeout=2)
+            urlopen(request, timeout=LONGER_THAN_A_STOP)
         assert error.value.code == 409
         assert "experiment owns" in json.loads(error.value.read())["message"]
         assert not api.motion_runtime.has_active_motion()
         assert api.speed_claims == []
     finally:
         server.shutdown()
-        thread.join(timeout=2)
+        join(thread)
         server.server_close()
 
 
@@ -388,13 +389,13 @@ def test_operator_t_ref_path_handles_no_motion_without_zero_duration_planner() -
 
     server, thread, base_url = _serve_api(api)
     try:
-        with urlopen(f"{base_url}/api/motion/position/path/status", timeout=2) as response:
+        with urlopen(f"{base_url}/api/motion/position/path/status", timeout=LONGER_THAN_A_STOP) as response:
             status = json.load(response)
         assert status["capabilities"]["t_ref_path_scaling"] is True
         assert status["path"]["state"] == "already_at_target"
     finally:
         server.shutdown()
-        thread.join(timeout=2)
+        join(thread)
         server.server_close()
 
 

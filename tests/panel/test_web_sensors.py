@@ -5,6 +5,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
+from waiting import LONGER_THAN_A_STOP
 
 WEB = Path(__file__).parents[2] / "web"
 
@@ -106,5 +107,5 @@ console.log('ok');
 def test_sensor_chart_logic_and_history_source(tmp_path: Path) -> None:
     script = tmp_path / "check.mjs"
     script.write_text(SCRIPT, encoding="utf-8")
-    result = subprocess.run(["node", str(script)], capture_output=True, text=True, timeout=30, check=False)
+    result = subprocess.run(["node", str(script)], capture_output=True, text=True, timeout=LONGER_THAN_A_STOP, check=False)
     assert result.returncode == 0 and result.stdout.strip().endswith("ok"), result.stdout + result.stderr

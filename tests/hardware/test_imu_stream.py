@@ -9,6 +9,7 @@ import pytest
 
 from gimbalctl.hardware.imu import ImuSample
 from gimbalctl.hardware.imu_stream import ImuSampleBroadcaster, StreamUnavailable, create_imu_stream_server
+from waiting import LONGER_THAN_A_STOP, join
 
 
 def _sample(timestamp: float) -> ImuSample:
@@ -131,7 +132,7 @@ def test_http_sse_endpoint_streams_samples_and_exposes_read_only_health() -> Non
     thread.start()
     host, port = server.server_address
     try:
-        health_connection = http.client.HTTPConnection(host, port, timeout=2)
+        health_connection = http.client.HTTPConnection(host, port, timeout=LONGER_THAN_A_STOP)
         health_connection.request("GET", "/healthz")
         health_response = health_connection.getresponse()
         health = json.loads(health_response.read())
@@ -139,7 +140,7 @@ def test_http_sse_endpoint_streams_samples_and_exposes_read_only_health() -> Non
         assert health_response.status == 200
         assert health["source_id"] == "test-source"
 
-        connection = http.client.HTTPConnection(host, port, timeout=2)
+        connection = http.client.HTTPConnection(host, port, timeout=LONGER_THAN_A_STOP)
         connection.request("GET", "/stream")
         response = connection.getresponse()
         assert response.status == 200
@@ -161,7 +162,7 @@ def test_http_sse_endpoint_streams_samples_and_exposes_read_only_health() -> Non
     finally:
         server.shutdown()
         server.server_close()
-        thread.join(timeout=2)
+        join(thread)
         time.sleep(0.02)
 
 

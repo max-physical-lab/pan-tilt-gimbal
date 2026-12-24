@@ -10,7 +10,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from gimbalctl.service.control_rpc import RpcHandler, UnixJsonRpcServer
-from waiting import wait_until
+from waiting import join, wait_until
 
 TEST_OWNER_ID = "a" * 32
 
@@ -51,6 +51,6 @@ def running_rpc_server(
         yield server.socket_path, server
     finally:
         server.shutdown()
-        thread.join(timeout=10)  # shutdown waits for in-flight handler threads; a loaded host needs more than 2 s
+        join(thread)  # shutdown waits for in-flight handler threads; a loaded host needs more than 2 s
         assert not thread.is_alive()
         run_dir.rmdir()

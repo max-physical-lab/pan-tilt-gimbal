@@ -20,7 +20,7 @@ from gimbalctl.phase1.evidence.session import (
     Phase1StudyEvidenceError,
     Phase1StudyEvidenceSession,
 )
-from waiting import wait_until
+from waiting import join, wait_until
 
 
 def _sample(axis: int, sequence: int) -> EncoderSample:
@@ -62,7 +62,7 @@ class _Feedback:
         self.calls += 1
         if self.block_after_calls is not None and self.calls >= self.block_after_calls:
             self.blocked.set()
-            self.unblock.wait(timeout=2.0)
+            wait_until(self.unblock.is_set)
         with self._lock:
             return tuple(
                 EncoderAxisSampleWindow(
@@ -380,7 +380,7 @@ def test_capture_close_timeout_leaves_archive_open_for_retry(tmp_path) -> None:
         capture_close_timeout_seconds=0.01,
     )
     session.start()
-    assert feedback.blocked.wait(timeout=1.0)
+    wait_until(feedback.blocked.is_set)
 
     with pytest.raises(TimeoutError, match="did not stop"):
         session.finish(session_outcome="cancelled", cleanup_confirmed=True)
@@ -515,8 +515,7 @@ def test_capture_queue_overflow_produces_partial_archive_and_failure_reason(
 
     def blocked_write(fd: int, data: bytes) -> None:
         writer_started.set()
-        if not release_writer.wait(timeout=2.0):
-            raise TimeoutError("test writer did not resume")
+        wait_until(release_writer.is_set)
         original_write(fd, data)
 
     monkeypatch.setattr(archive_module, "_write_data_line", blocked_write)
@@ -524,7 +523,7 @@ def test_capture_queue_overflow_produces_partial_archive_and_failure_reason(
     session = _session(tmp_path, lambda: feedback, queue_capacity=1)
     try:
         session.start()
-        assert writer_started.wait(timeout=1.0)
+        wait_until(writer_started.is_set)
         feedback.publish(1, 50)
         wait_until(lambda: session.snapshot().reasons)
     finally:
@@ -546,8 +545,7 @@ def test_archive_writer_timeout_remains_retryable_without_manifest(tmp_path, mon
 
     def blocked_write(fd: int, data: bytes) -> None:
         writer_started.set()
-        if not release_writer.wait(timeout=2.0):
-            raise TimeoutError("test archive writer did not resume")
+        wait_until(release_writer.is_set)
         original_write(fd, data)
 
     monkeypatch.setattr(archive_module, "_write_data_line", blocked_write)
@@ -559,7 +557,7 @@ def test_archive_writer_timeout_remains_retryable_without_manifest(tmp_path, mon
     )
     try:
         session.start()
-        assert writer_started.wait(timeout=1.0)
+        wait_until(writer_started.is_set)
         feedback.publish(1)
         first = session.finish(session_outcome="fastest_reproducible_t_ref", cleanup_confirmed=True)
         assert first.sealed is False
@@ -669,15 +667,15 @@ def test_finish_waits_for_capture_start_before_sealing(tmp_path) -> None:
     start_thread = threading.Thread(target=start)
     start_thread.start()
     try:
-        assert feedback.blocked.wait(timeout=1.0)
+        wait_until(feedback.blocked.is_set)
         finish_thread.start()
-        assert lifecycle_lock.second_attempt.wait(timeout=1.0)
+        wait_until(lifecycle_lock.second_attempt.is_set)
         assert not finish_done.wait(timeout=0.02)
     finally:
         feedback.unblock.set()
-        start_thread.join(timeout=2.0)
+        join(start_thread)
         if finish_thread.ident is not None:
-            finish_thread.join(timeout=2.0)
+            join(finish_thread)
         if session.workers_running and not start_thread.is_alive():
             session.finish(session_outcome="cancelled", cleanup_confirmed=True)
 

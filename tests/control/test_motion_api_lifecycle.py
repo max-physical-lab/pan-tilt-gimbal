@@ -11,6 +11,7 @@ import gimbal_control_api as control_api_module
 from control_runtime import state_constants
 from gimbal_control_api import ApiState
 from gimbalctl.encoder.feedback_models import AutoReturnCleanupError
+from waiting import join, wait_until
 
 
 def test_api_close_cancels_capture_before_dropping_owner_and_retains_owner_if_worker_lives() -> None:
@@ -45,7 +46,7 @@ def test_api_close_cancels_capture_before_dropping_owner_and_retains_owner_if_wo
         def cancel(self):
             calls.append(("cancel", True))
             finalize_started.set()
-            assert finalize_release.wait(timeout=2)
+            wait_until(finalize_release.is_set)
             workers_running.clear()
             return SimpleNamespace(as_dict=lambda: {
                 "state": "cancelled",
@@ -98,18 +99,18 @@ def test_api_close_cancels_capture_before_dropping_owner_and_retains_owner_if_wo
     api.close()
 
     assert calls[0] == ("request_cancel", {})
-    assert finalize_started.wait(timeout=1)
+    wait_until(finalize_started.is_set)
     assert calls[-1][0] == "stationary_capture_shutdown_owner_close_deferred"
     assert not any(name == "drop_bus" for name, _ in calls)
     reaper = api._can_owner_close_reaper
     assert reaper is not None and reaper.is_alive()
     finalize_release.set()
-    assert bus_dropped.wait(timeout=1)
+    wait_until(bus_dropped.is_set)
     finalizer = api._stationary_capture_finalize_thread
     assert finalizer is not None
-    finalizer.join(timeout=1)
+    join(finalizer)
     assert not finalizer.is_alive()
-    reaper.join(timeout=1)
+    join(reaper)
     assert not reaper.is_alive()
     assert [name for name, _ in calls].count("drop_bus") == 1
 
@@ -236,7 +237,7 @@ def test_can_recycle_is_fenced_with_admission_and_deferred_during_workflow() -> 
         with api._experiment_lock:
             api._experiment_session_id = "phase1-test-session"
             api._experiment_motion_mode = "phase1_study"
-    worker.join(timeout=1)
+    join(worker)
 
     assert not worker.is_alive()
     assert drops == []

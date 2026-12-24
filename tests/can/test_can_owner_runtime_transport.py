@@ -21,7 +21,7 @@ from gimbalctl.can.owner_runtime import (
     read_raw_encoder_observation,
     send_position_setpoint,
 )
-from waiting import wait_until
+from waiting import join, wait_until
 
 
 def test_blocked_f5_is_not_bypassed_by_waiting_auto_return_write() -> None:
@@ -61,8 +61,8 @@ def test_blocked_f5_is_not_bypassed_by_waiting_auto_return_write() -> None:
         owner.tx._write_lock.release()
         with owner.tx._write_condition:
             owner.tx._write_condition.notify_all()
-    config.join(timeout=1)
-    position.join(timeout=1)
+    join(config)
+    join(position)
     try:
         assert not config.is_alive() and not position.is_alive()
         assert config_errors == [] and position_errors == []
@@ -97,13 +97,13 @@ def test_f5_can_write_while_auto_return_waits_for_acknowledgement() -> None:
         assert bus.write_log == ["0x01", "F5"]
         payload = bytes((0x01, 0x35, 0x01))
         bus.frames.put(CanFrame(1, payload + bytes(((1 + sum(payload)) & 0xFF,))))
-        config.join(timeout=1)
+        join(config)
         assert not config.is_alive()
         assert config_result == []
     finally:
         bus.auto_return_ack_enabled = True
         if config.is_alive():
-            config.join(timeout=1)
+            join(config)
         owner.close()
 
 
@@ -167,7 +167,7 @@ def test_feedback_condition_contention_expires_poll_before_transport_write() -> 
             )
             poller.start()
             poller.join(timeout=0.05)
-        poller.join(timeout=0.5)
+        join(poller)
 
         assert not poller.is_alive()
         assert result == [None]
@@ -201,7 +201,7 @@ def test_owner_poll_lock_wait_consumes_the_callers_deadline() -> None:
         time.sleep(0.005)
     finally:
         owner._poll_lock.release()
-    poller.join(timeout=0.5)
+    join(poller)
     try:
         assert not poller.is_alive()
         assert result and result[0] is not None
@@ -231,7 +231,7 @@ def test_owner_poll_lock_contention_drops_expired_poll_without_transport_write()
         poller.join(timeout=0.05)
     finally:
         owner._poll_lock.release()
-    poller.join(timeout=0.5)
+    join(poller)
     try:
         assert not poller.is_alive()
         assert result == [None]

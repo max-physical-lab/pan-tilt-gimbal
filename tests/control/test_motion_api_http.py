@@ -11,6 +11,7 @@ from urllib.request import Request, urlopen
 
 import pytest
 from control.motion_api_support import _mutation_headers, _serve_api
+from waiting import LONGER_THAN_A_STOP, join
 
 
 def test_stationary_encoder_capture_http_lifecycle_and_mutation_replay() -> None:
@@ -59,10 +60,10 @@ def test_stationary_encoder_capture_http_lifecycle_and_mutation_replay() -> None
             headers=_mutation_headers(),
             method="POST",
         )
-        with urlopen(start, timeout=2) as response:
+        with urlopen(start, timeout=LONGER_THAN_A_STOP) as response:
             assert json.load(response)["capture"]["state"] == "capturing"
 
-        with urlopen(f"{base_url}/api/experiment/encoder-poll-capture/status", timeout=2) as response:
+        with urlopen(f"{base_url}/api/experiment/encoder-poll-capture/status", timeout=LONGER_THAN_A_STOP) as response:
             assert json.load(response)["capture"]["session_id"] == "stationary-1"
 
         final_headers = _mutation_headers()
@@ -72,7 +73,7 @@ def test_stationary_encoder_capture_http_lifecycle_and_mutation_replay() -> None
             headers=final_headers,
             method="POST",
         )
-        with urlopen(final_request, timeout=2) as response:
+        with urlopen(final_request, timeout=LONGER_THAN_A_STOP) as response:
             assert json.load(response)["capture"]["finalization"]["sealed"] is True
         replay = Request(
             f"{base_url}/api/experiment/encoder-poll-capture",
@@ -80,7 +81,7 @@ def test_stationary_encoder_capture_http_lifecycle_and_mutation_replay() -> None
             headers=final_headers,
             method="POST",
         )
-        with urlopen(replay, timeout=2) as response:
+        with urlopen(replay, timeout=LONGER_THAN_A_STOP) as response:
             assert json.load(response)["capture"]["state"] == "completed"
         microsecond_start = Request(
             f"{base_url}/api/experiment/encoder-poll-capture",
@@ -88,7 +89,7 @@ def test_stationary_encoder_capture_http_lifecycle_and_mutation_replay() -> None
             headers=_mutation_headers(),
             method="POST",
         )
-        with urlopen(microsecond_start, timeout=2) as response:
+        with urlopen(microsecond_start, timeout=LONGER_THAN_A_STOP) as response:
             capture = json.load(response)["capture"]
             assert capture["poll_interval_us"] == 12_500
             assert capture["poll_interval_ms"] is None
@@ -99,7 +100,7 @@ def test_stationary_encoder_capture_http_lifecycle_and_mutation_replay() -> None
         ]
     finally:
         server.shutdown()
-        thread.join(timeout=2)
+        join(thread)
         server.server_close()
 
 
@@ -141,9 +142,9 @@ def test_auto_return_capture_http_lifecycle_and_mutation_replay() -> None:
             headers=_mutation_headers(),
             method="POST",
         )
-        with urlopen(start, timeout=2) as response:
+        with urlopen(start, timeout=LONGER_THAN_A_STOP) as response:
             assert json.load(response)["capture"]["state"] == "capturing"
-        with urlopen(f"{base_url}/api/experiment/encoder-auto-return-capture/status", timeout=2) as response:
+        with urlopen(f"{base_url}/api/experiment/encoder-auto-return-capture/status", timeout=LONGER_THAN_A_STOP) as response:
             assert json.load(response)["capture"]["session_id"] == "auto-1"
 
         headers = _mutation_headers()
@@ -153,7 +154,7 @@ def test_auto_return_capture_http_lifecycle_and_mutation_replay() -> None:
             headers=headers,
             method="POST",
         )
-        with urlopen(request, timeout=2) as response:
+        with urlopen(request, timeout=LONGER_THAN_A_STOP) as response:
             assert json.load(response)["capture"]["finalization"]["sealed"] is True
         replay = Request(
             f"{base_url}/api/experiment/encoder-auto-return-capture",
@@ -161,12 +162,12 @@ def test_auto_return_capture_http_lifecycle_and_mutation_replay() -> None:
             headers=headers,
             method="POST",
         )
-        with urlopen(replay, timeout=2) as response:
+        with urlopen(replay, timeout=LONGER_THAN_A_STOP) as response:
             assert json.load(response)["capture"]["state"] == "completed"
         assert calls == [("start", 50), ("finalize", None)]
     finally:
         server.shutdown()
-        thread.join(timeout=2)
+        join(thread)
         server.server_close()
 
 
@@ -188,10 +189,10 @@ def test_control_mutation_requires_valid_owner_key_and_replays_result() -> None:
             method="POST",
         )
         with pytest.raises(HTTPError) as error:
-            urlopen(missing_key, timeout=2)
+            urlopen(missing_key, timeout=LONGER_THAN_A_STOP)
         assert error.value.code == HTTPStatus.PRECONDITION_REQUIRED
 
-        duplicate_key_connection = HTTPConnection("127.0.0.1", server.server_port, timeout=2)
+        duplicate_key_connection = HTTPConnection("127.0.0.1", server.server_port, timeout=LONGER_THAN_A_STOP)
         body = b'{"node_id":1}'
         duplicate_key_connection.putrequest("POST", "/api/motor/stop")
         duplicate_key_connection.putheader("Content-Type", "application/json")
@@ -211,7 +212,7 @@ def test_control_mutation_requires_valid_owner_key_and_replays_result() -> None:
             method="POST",
         )
         with pytest.raises(HTTPError) as error:
-            urlopen(stale_request, timeout=2)
+            urlopen(stale_request, timeout=LONGER_THAN_A_STOP)
         assert error.value.code == HTTPStatus.CONFLICT
         assert json.loads(error.value.read())["error"] == "stale_control_owner"
 
@@ -222,10 +223,10 @@ def test_control_mutation_requires_valid_owner_key_and_replays_result() -> None:
             headers=headers,
             method="POST",
         )
-        with urlopen(first_request, timeout=2) as response:
+        with urlopen(first_request, timeout=LONGER_THAN_A_STOP) as response:
             first = json.load(response)
             assert response.status == HTTPStatus.OK
-        with urlopen(first_request, timeout=2) as response:
+        with urlopen(first_request, timeout=LONGER_THAN_A_STOP) as response:
             replay = json.load(response)
             assert response.status == HTTPStatus.OK
         assert replay == first
@@ -238,14 +239,14 @@ def test_control_mutation_requires_valid_owner_key_and_replays_result() -> None:
             method="POST",
         )
         with pytest.raises(HTTPError) as error:
-            urlopen(conflicting_request, timeout=2)
+            urlopen(conflicting_request, timeout=LONGER_THAN_A_STOP)
         with error.value:
             assert error.value.code == HTTPStatus.CONFLICT
         assert calls == [1]
     finally:
         server.shutdown()
         server.server_close()
-        thread.join(timeout=2)
+        join(thread)
 
 
 def test_motor_power_mutation_uses_owner_key_gate() -> None:
@@ -265,7 +266,7 @@ def test_motor_power_mutation_uses_owner_key_gate() -> None:
             headers=_mutation_headers(),
             method="POST",
         )
-        with urlopen(request, timeout=2) as response:
+        with urlopen(request, timeout=LONGER_THAN_A_STOP) as response:
             payload = json.load(response)
             assert response.status == HTTPStatus.OK
         assert payload["enabled"] is False
@@ -273,4 +274,4 @@ def test_motor_power_mutation_uses_owner_key_gate() -> None:
     finally:
         server.shutdown()
         server.server_close()
-        thread.join(timeout=2)
+        join(thread)

@@ -5,6 +5,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
+from waiting import LONGER_THAN_A_STOP
 
 WEB = Path(__file__).parents[2] / "web"
 
@@ -56,5 +57,5 @@ assert.deepEqual(seen, ['no-cache', 'no-store']);
 
 @pytest.mark.skipif(shutil.which("node") is None, reason="node is required for the web module tests")
 def test_polling_pauses_in_hidden_tabs_and_gets_revalidate() -> None:
-    result = subprocess.run(["node", "--input-type=module", "-e", SCRIPT], capture_output=True, text=True, timeout=30)
+    result = subprocess.run(["node", "--input-type=module", "-e", SCRIPT], capture_output=True, text=True, timeout=LONGER_THAN_A_STOP)
     assert result.returncode == 0, result.stderr

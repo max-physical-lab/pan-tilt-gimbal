@@ -44,7 +44,7 @@ from gimbalctl.can.bus import SlcanBus
 from gimbalctl.can.codec import absolute_motion_command, encode_slcan, mks_command, parse_slcan, speed_command
 from gimbalctl.can.frames import CanFrame
 from gimbalctl.can import f5_pacer_runner
-from waiting import polls
+from waiting import LONGER_THAN_A_STOP, polls
 
 # macOS has no B460800; the pty ignores the rate either way.
 PORTABLE_BAUD = 230400 if sys.platform == "darwin" else 460800
@@ -549,7 +549,7 @@ def test_child_exits_when_its_parent_disappears(pipe_tty: PipeTty) -> None:
     process = handle._process
     assert process is not None and handle._socket is not None
     handle._socket.shutdown(2)
-    assert process.wait(timeout=2) == 0
+    assert process.wait(timeout=LONGER_THAN_A_STOP) == 0
     handle.close()
 
 
@@ -566,7 +566,7 @@ def test_child_ignores_sigterm_until_the_api_closes_it(pacer: F5Pacer, pipe_tty:
 def test_dead_child_turns_every_write_into_a_transport_error(pacer: F5Pacer) -> None:
     assert pacer._process is not None
     pacer._process.kill()
-    pacer._process.wait(timeout=2)
+    pacer._process.wait(timeout=LONGER_THAN_A_STOP)
     for _ in polls(2.0):
         if pacer.status()["state"] == "failed":
             break

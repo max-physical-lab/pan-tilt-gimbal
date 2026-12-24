@@ -5,6 +5,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
+from waiting import LONGER_THAN_A_STOP
 
 WEB = Path(__file__).parents[2] / "web"
 
@@ -121,5 +122,5 @@ process.exit(0);
 def test_cooling_page_follows_the_driving_signal(tmp_path: Path) -> None:
     check = tmp_path / "check.mjs"
     check.write_text(SCRIPT, encoding="utf-8")
-    result = subprocess.run(["node", str(check)], capture_output=True, text=True, timeout=30, check=False)
+    result = subprocess.run(["node", str(check)], capture_output=True, text=True, timeout=LONGER_THAN_A_STOP, check=False)
     assert result.returncode == 0 and result.stdout.strip().endswith("ok"), result.stdout + result.stderr

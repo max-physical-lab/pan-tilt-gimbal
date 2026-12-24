@@ -16,7 +16,7 @@ from gimbalctl.can.owner_runtime import CanOwnerRuntime
 from gimbalctl.can.tx_scheduler import PositionSetpoint
 from gimbalctl.encoder.velocity import EncoderVelocityEstimator, EncoderVelocityTracker
 from gimbalctl.motion.runtime import PlannedMotionRuntime
-from waiting import wait_until
+from waiting import join, wait_until
 
 
 def test_rx_receives_0x35_while_f5_write_is_blocked_and_records_timestamps() -> None:
@@ -50,7 +50,7 @@ def test_rx_receives_0x35_while_f5_write_is_blocked_and_records_timestamps() -> 
             )
         )
         writer.start()
-        assert bus.position_write_started.wait(timeout=1.0)
+        wait_until(bus.position_write_started.is_set)
 
         # Simulate the drive replying while the serial TX call is still in progress.
         bus.frames.put(_encoder_reply(1, 987_654))
@@ -65,7 +65,7 @@ def test_rx_receives_0x35_while_f5_write_is_blocked_and_records_timestamps() -> 
         assert writer.is_alive(), "F5 test write should still be blocked while RX records the reply"
 
         bus.allow_position_write.set()
-        writer.join(timeout=1.0)
+        join(writer)
         assert not writer.is_alive()
         assert len(write_result) == 1
         receipt = write_result[0]

@@ -14,6 +14,7 @@ import pytest
 from control.motion_api_support import _mutation_headers, _serve_api, bare_api
 from control_runtime import state_motion_loop
 from gimbalctl.can.frames import CanFrame
+from waiting import LONGER_THAN_A_STOP, join, wait_until
 
 
 def test_position_feedback_cycle_uses_single_api_owner_and_source_timestamps() -> None:
@@ -118,7 +119,7 @@ def test_emergency_stop_passes_while_capture_archive_finalization_is_blocked() -
 
         def cancel(self):
             archive_started.set()
-            assert archive_release.wait(timeout=2)
+            wait_until(archive_release.is_set)
             return SimpleNamespace(as_dict=lambda: {
                 "state": "cancelled",
                 "evidence": {"workers_running": False, "poll_worker_running": False},
@@ -133,7 +134,7 @@ def test_emergency_stop_passes_while_capture_archive_finalization_is_blocked() -
 
     api.stationary_encoder_capture = CaptureService()
     api._invalidate_stationary_capture_for_emergency_stop()
-    assert archive_started.wait(timeout=1)
+    wait_until(archive_started.is_set)
 
     status, stopped = api.dispatch_motor_command(
         "/api/motor/stop", 1,
@@ -147,7 +148,7 @@ def test_emergency_stop_passes_while_capture_archive_finalization_is_blocked() -
     archive_release.set()
     finalizer = api._stationary_capture_finalize_thread
     assert finalizer is not None
-    finalizer.join(timeout=1)
+    join(finalizer)
     assert not finalizer.is_alive()
     assert api._stationary_encoder_capture_reserved is False
 
@@ -190,7 +191,7 @@ def test_emergency_stop_continues_when_capture_invalidation_raises() -> None:
     assert calls[0] == ("invalidate", {})
     assert calls[1] == ("stop", {})
     assert api._stationary_capture_finalize_thread is not None
-    api._stationary_capture_finalize_thread.join(timeout=1)
+    join(api._stationary_capture_finalize_thread)
     assert calls[2][0] == "stationary_capture_cancel_request_failed"
 
 
@@ -227,7 +228,7 @@ def test_planned_position_emergency_stop_continues_when_capture_invalidation_rai
     assert result == {"status": "stopped"}
     assert calls[0] == ("stop", {})
     assert api._stationary_capture_finalize_thread is not None
-    api._stationary_capture_finalize_thread.join(timeout=1)
+    join(api._stationary_capture_finalize_thread)
     assert calls[1][0] == "stationary_capture_cancel_request_failed"
 
 
@@ -261,12 +262,12 @@ def test_stationary_capture_reservation_blocks_all_motion_experiment_starts() ->
                 method="POST",
             )
             with pytest.raises(HTTPError) as error:
-                urlopen(request, timeout=2)
+                urlopen(request, timeout=LONGER_THAN_A_STOP)
             assert error.value.code == HTTPStatus.CONFLICT
             assert json.loads(error.value.read())["message"] == "stationary Encoder capture owns CAN polling"
         assert len(guard_calls) == len(starts)
         assert calls == []
     finally:
         server.shutdown()
-        thread.join(timeout=2)
+        join(thread)
         server.server_close()

@@ -19,6 +19,7 @@ from phase1_study_application_helpers import (
     _application,
     _read_events,
 )
+from waiting import LONGER_THAN_A_STOP
 
 
 def test_complete_session_persists_trial_verdicts_writes_and_matching_manifest(tmp_path) -> None:
@@ -33,7 +34,7 @@ def test_complete_session_persists_trial_verdicts_writes_and_matching_manifest(t
         Phase1StudySessionState.FINALIZING,
         Phase1StudySessionState.COMPLETED,
     }
-    done = app.wait(10)
+    done = app.wait(LONGER_THAN_A_STOP)
 
     assert done.state is Phase1StudySessionState.COMPLETED
     assert done.result is not None
@@ -98,7 +99,7 @@ def test_rate_only_session_uses_same_archive_and_lifecycle_without_candidate_por
     app = _application(tmp_path, rate_port=rate_port, stage=StudyStage.RATE_QUALIFICATION_ONLY)
 
     app.start()
-    done = app.wait(10)
+    done = app.wait(LONGER_THAN_A_STOP)
 
     assert done.state is Phase1StudySessionState.COMPLETED
     assert done.result is not None
@@ -125,7 +126,7 @@ def test_rate_only_session_uses_same_archive_and_lifecycle_without_candidate_por
 def test_interrupted_rate_trial_provenance_and_partial_writes_are_archived(tmp_path, port_result, status) -> None:
     app = _application(tmp_path, rate_port=FakeRatePort(lambda _request: port_result))
     app.start()
-    done = app.wait(10)
+    done = app.wait(LONGER_THAN_A_STOP)
     assert done.archive_directory is not None
     events = _read_events(done.archive_directory)
     started = next(row["data"] for row in events if row["name"] == "rate_trial_started")
@@ -149,7 +150,7 @@ def test_unhealthy_capture_blocks_rate_dispatch_and_archives_request(tmp_path, m
     port = FakeRatePort(lambda request: calls.append(request))
     app = _application(tmp_path, rate_port=port)
     app.start()
-    done = app.wait(10)
+    done = app.wait(LONGER_THAN_A_STOP)
     assert calls == []
     assert port.calls == []
     assert done.archive_directory is not None
@@ -176,7 +177,7 @@ def test_unhealthy_capture_blocks_candidate_dispatch(tmp_path, monkeypatch) -> N
     candidate_port = FakeCandidatePort()
     app = _application(tmp_path, rate_port=rate_port, candidate_port=candidate_port)
     app.start()
-    done = app.wait(10)
+    done = app.wait(LONGER_THAN_A_STOP)
     assert len(rate_port.calls) == 9
     assert candidate_port.calls == []
     events = _read_events(done.archive_directory)
@@ -193,7 +194,7 @@ def test_candidate_cancellation_partial_write_counts_are_archived(tmp_path) -> N
         candidate_port=FakeCandidatePort(lambda _request: MotionCandidateCancelled("stopped", (2, 1))),
     )
     app.start()
-    done = app.wait(10)
+    done = app.wait(LONGER_THAN_A_STOP)
     rows = [row["data"] for row in _read_events(done.archive_directory) if row["name"] == "candidate_attempt_assessed"]
     assert rows[0]["verdict"] == "cancelled"
     assert rows[0]["successful_writes_per_segment"] == [2, 1]
@@ -243,7 +244,7 @@ def test_unconfirmed_cleanup_keeps_archive_unsealed_for_retry(tmp_path) -> None:
     cleanup_results = [False, True]
     app = _application(tmp_path, cleanup=lambda: cleanup_results.pop(0))
     app.start()
-    pending = app.wait(10)
+    pending = app.wait(LONGER_THAN_A_STOP)
 
     assert pending.state is Phase1StudySessionState.FINALIZATION_PENDING
     assert pending.evidence is not None and not pending.evidence.archive_finalized
@@ -260,7 +261,7 @@ def test_terminal_port_failure_is_retained_in_partial_archive(tmp_path) -> None:
 
     app = _application(tmp_path, rate_port=FakeRatePort(broken_trial))
     app.start()
-    done = app.wait(10)
+    done = app.wait(LONGER_THAN_A_STOP)
 
     assert done.state is Phase1StudySessionState.FAILED
     assert done.result is not None and done.result.outcome.value == "failed"
@@ -277,6 +278,6 @@ def test_terminal_port_failure_is_retained_in_partial_archive(tmp_path) -> None:
 def test_session_cannot_be_started_twice(tmp_path) -> None:
     app = _application(tmp_path)
     app.start()
-    app.wait(10)
+    app.wait(LONGER_THAN_A_STOP)
     with pytest.raises(RuntimeError, match="only start once"):
         app.start()

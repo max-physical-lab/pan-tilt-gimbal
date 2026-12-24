@@ -7,7 +7,7 @@ import pytest
 from gimbalctl.hardware.imu_stream import ImuSampleBroadcaster, create_imu_stream_server
 from gimbalctl.panel.imu_stream import resolve_imu_stream_url
 from gimbalctl.telemetry.imu_sse import DEFAULT_IMU_STREAM_URL, ImuSseClient
-from waiting import wait_until
+from waiting import join, wait_until
 
 
 @pytest.mark.parametrize(
@@ -51,4 +51,4 @@ def test_origin_url_resolves_to_live_observer_stream() -> None:
         assert client.close()
         server.shutdown()
         server.server_close()
-        thread.join(timeout=2)
+        join(thread)

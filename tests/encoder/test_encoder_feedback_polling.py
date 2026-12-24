@@ -15,7 +15,7 @@ from gimbalctl.can.codec import decode_raw_encoder
 from gimbalctl.can.errors import CanProtocolError
 from gimbalctl.can.frames import CanFrame
 from gimbalctl.encoder.feedback import EncoderFeedback
-from waiting import wait_until
+from waiting import join, wait_until
 
 
 def test_polling_tracks_latest_samples_rate_and_backpressure() -> None:
@@ -186,7 +186,7 @@ def test_unsent_poll_cancellation_survives_feedback_condition_contention() -> No
         holder = threading.Thread(target=hold_condition)
         holder_threads.append(holder)
         holder.start()
-        assert holder_acquired.wait(timeout=0.1)
+        wait_until(holder_acquired.is_set)
         raise TimeoutError("write deadline expired before any CAN bytes were sent")
 
     bus.send = fail_before_write_with_condition_held  # type: ignore[method-assign]
@@ -195,7 +195,7 @@ def test_unsent_poll_cancellation_survives_feedback_condition_contention() -> No
             feedback.request_poll(1, write_timeout=0.1)
         release_holder.set()
         for holder in holder_threads:
-            holder.join(timeout=0.5)
+            join(holder)
             assert not holder.is_alive()
         with feedback._condition:
             state = feedback._axis_state[1]
@@ -212,7 +212,7 @@ def test_unsent_poll_cancellation_survives_feedback_condition_contention() -> No
     finally:
         release_holder.set()
         for holder in holder_threads:
-            holder.join(timeout=0.5)
+            join(holder)
         bus.send = original_send
         feedback.close()
 

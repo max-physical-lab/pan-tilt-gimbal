@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 
 from test_web_motor import LOADER, MOTOR
+from waiting import LONGER_THAN_A_STOP
 
 # Pure logic behind the three trajectory charts and the limits panel, run under node.
 SCRIPT = f"""
@@ -160,6 +161,6 @@ def test_trajectory_logic(tmp_path: Path) -> None:
     (tmp_path / "check.mjs").write_text(SCRIPT, encoding="utf-8")
     result = subprocess.run(
         ["node", "--import", str(tmp_path / "loader.mjs"), str(tmp_path / "check.mjs")],
-        capture_output=True, text=True, timeout=30, check=False,
+        capture_output=True, text=True, timeout=LONGER_THAN_A_STOP, check=False,
     )
     assert result.returncode == 0 and result.stdout.strip() == "ok", result.stdout + result.stderr

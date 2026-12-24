@@ -17,6 +17,7 @@ from gimbalctl.phase1.archive.store import (
     ClockAnchor,
     Phase1StudyArchive,
 )
+from waiting import join, wait_until
 
 
 def _anchor() -> ClockAnchor:
@@ -68,8 +69,7 @@ def test_queue_saturation_is_fail_closed_and_allows_safety_stop_event(
 
     def blocked_write(fd: int, data: bytes) -> None:
         started.set()
-        if not release.wait(timeout=5):
-            raise TimeoutError("test writer was not released")
+        wait_until(release.is_set, 5)
         original_write(fd, data)
 
     monkeypatch.setattr(archive_module, "_write_data_line", blocked_write)
@@ -77,7 +77,7 @@ def test_queue_saturation_is_fail_closed_and_allows_safety_stop_event(
     try:
         archive = Phase1StudyArchive.create(tmp_path, session_id="bounded", anchor=_anchor(), queue_capacity=1)
         archive.append_event("writing", monotonic_ns=10_000_000_001, data={})
-        assert started.wait(timeout=2)
+        wait_until(started.is_set)
         archive.append_sample("queued", monotonic_ns=10_000_000_002, data={})
         with pytest.raises(ArchiveQueueFull, match="queue is full"):
             archive.append_event("overflow", monotonic_ns=10_000_000_003, data={})
@@ -144,8 +144,7 @@ def test_backpressure_deadline_preserves_partial_rows_and_marks_loss(
 
     def blocked_write(fd: int, data: bytes) -> None:
         started.set()
-        if not release.wait(timeout=5):
-            raise TimeoutError("test writer was not released")
+        wait_until(release.is_set, 5)
         original_write(fd, data)
 
     monkeypatch.setattr(archive_module, "_write_data_line", blocked_write)
@@ -157,7 +156,7 @@ def test_backpressure_deadline_preserves_partial_rows_and_marks_loss(
             "raw", monotonic_ns=10_000_000_001, data={"row": 1},
             deadline_monotonic=time.monotonic() + 2,
         )
-        assert started.wait(timeout=2)
+        wait_until(started.is_set)
         archive.append_sample_with_backpressure(
             "raw", monotonic_ns=10_000_000_002, data={"row": 2},
             deadline_monotonic=time.monotonic() + 2,
@@ -188,7 +187,7 @@ def test_writer_error_is_synchronous_and_leaves_partial_manifest(
 
     archive = Phase1StudyArchive.create(tmp_path, session_id="failed", anchor=_anchor())
     archive.append_event("start", monotonic_ns=10_000_000_001, data={})
-    archive._worker.join(timeout=2)
+    join(archive._worker)
     assert not archive._worker.is_alive()
     with pytest.raises(ArchiveWriteError, match="writer has failed"):
         archive.append_sample("later", monotonic_ns=10_000_000_002, data={})
@@ -221,8 +220,7 @@ def test_finalize_timeout_keeps_writer_open_for_same_policy_retry(
 
     def blocked_write(fd: int, data: bytes) -> None:
         started.set()
-        if not release.wait(timeout=5):
-            raise TimeoutError("test writer was not released")
+        wait_until(release.is_set, 5)
         original_write(fd, data)
 
     monkeypatch.setattr(archive_module, "_write_data_line", blocked_write)
@@ -235,7 +233,7 @@ def test_finalize_timeout_keeps_writer_open_for_same_policy_retry(
             queue_capacity=1,
         )
         archive.append_event("writing", monotonic_ns=10_000_000_001, data={})
-        assert started.wait(timeout=2)
+        wait_until(started.is_set)
         archive.append_sample("queued", monotonic_ns=10_000_000_002, data={})
 
         with pytest.raises(TimeoutError, match="queue did not drain"):

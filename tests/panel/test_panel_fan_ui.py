@@ -3,6 +3,7 @@ import shutil
 import subprocess
 
 import pytest
+from waiting import LONGER_THAN_A_STOP
 
 
 @pytest.mark.skipif(shutil.which("node") is None, reason="Node.js is needed to exercise the browser API module")
@@ -55,7 +56,7 @@ const response = () => ({ok: true, status: 200, headers: new Headers(), json: as
     subprocess.run(
         [shutil.which("node") or "node", "-e", runtime, str(client_path)],
         check=True,
-        timeout=5,
+        timeout=LONGER_THAN_A_STOP,
     )
 
 

@@ -12,6 +12,7 @@ from control_runtime import state_constants, state_power
 from control_runtime.state_helpers import _next_due_position_speed_axis
 from gimbal_control_api import ApiState
 from gimbalctl.hardware.gpio import GpioState
+from waiting import join, wait_until
 
 
 def test_stationary_capture_reservation_serializes_against_gpio_power_mutation() -> None:
@@ -24,9 +25,9 @@ def test_stationary_capture_reservation_serializes_against_gpio_power_mutation()
     ))
     with api._motor_command_gate:
         worker.start()
-        assert attempted.wait(timeout=1)
+        wait_until(attempted.is_set)
         api._stationary_encoder_capture_reserved = True
-    worker.join(timeout=1)
+    join(worker)
 
     assert not worker.is_alive()
     assert results[0]["status"] == "capture_owns_can"
@@ -53,7 +54,7 @@ def test_manual_power_off_releases_command_gate_while_phase1_cleanup_runs() -> N
 
             worker = threading.Thread(target=cleanup_needs_can_gate)
             worker.start()
-            worker.join(timeout=1)
+            join(worker)
             assert not worker.is_alive(), "power-off waited while holding CAN command gate"
             return {"session_id": "phase1-rate-test", "session": {"worker_running": False}}
 

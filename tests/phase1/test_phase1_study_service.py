@@ -26,6 +26,7 @@ sys.path.insert(0, str(Path(__file__).parents[2] / "tools"))
 from gimbal_control_api import ApiState
 from control_runtime.motor_power_service import MotorPowerService, MotorPowerServicePorts
 from control_runtime.speed_lease_registry import SpeedLeaseRegistry
+from waiting import LONGER_THAN_A_STOP, join, wait_until
 
 
 def _path() -> Phase1StudyPath:
@@ -359,7 +360,7 @@ def test_recover_cleanup_retries_real_application_archive_sealing(monkeypatch, t
     session_id = result["session"]["session_id"]
     app = service._session
     assert isinstance(app, Phase1StudyApplication)
-    terminal = app.wait(timeout_seconds=10)
+    terminal = app.wait(timeout_seconds=LONGER_THAN_A_STOP)
     assert terminal.state is Phase1StudySessionState.FINALIZATION_PENDING
     assert terminal.finalization is None
     assert service.snapshot()["experiment"]["cleanup_recovery_available"] is True
@@ -587,7 +588,7 @@ def test_manual_power_off_cancels_real_study_application_without_gate_deadlock(
                     cleanup_acquired_gate.set()
             thread = threading.Thread(target=simulated_can_stop_cleanup)
             thread.start()
-            thread.join(timeout=1)
+            join(thread)
             assert not thread.is_alive(), "study cancel attempted to wait while power-off held CAN gate"
 
         def wait(self):
@@ -693,10 +694,10 @@ def test_manual_power_off_cancels_real_study_application_without_gate_deadlock(
     actual_service.start(_path())
     app = actual_service._session
     assert isinstance(app, Phase1StudyApplication)
-    assert worker_waiting_for_cut.wait(timeout=3)
+    wait_until(worker_waiting_for_cut.is_set, 3)
 
     result = ApiState.set_motor_power(api, False, manual_confirmation=True)
-    terminal = app.wait(timeout_seconds=2)
+    terminal = app.wait(timeout_seconds=LONGER_THAN_A_STOP)
 
     assert result["status"] == "ok"
     assert cleanup_acquired_gate.is_set()

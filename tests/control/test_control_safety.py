@@ -25,6 +25,7 @@ from gimbalctl.motion.axis_calibration import (  # noqa: E402
 )
 
 from control.control_safety_support import bare_state  # noqa: E402
+from waiting import join, wait_until
 
 
 def test_web_speed_ceiling_matches_servo42d_command_ceiling() -> None:
@@ -61,7 +62,7 @@ def test_pan_experiment_arbitration_is_atomic_and_still_allows_tilt_stop() -> No
 
     def manual_pan_command() -> dict[str, str]:
         entered.set()
-        assert release.wait(1.0)
+        wait_until(release.is_set)
         return {"status": "sent"}
 
     command_thread = threading.Thread(
@@ -70,7 +71,7 @@ def test_pan_experiment_arbitration_is_atomic_and_still_allows_tilt_stop() -> No
         )
     )
     command_thread.start()
-    assert entered.wait(1.0)
+    wait_until(entered.is_set)
 
     claim_done = threading.Event()
 
@@ -82,8 +83,8 @@ def test_pan_experiment_arbitration_is_atomic_and_still_allows_tilt_stop() -> No
     claim_thread.start()
     assert not claim_done.wait(0.05)
     release.set()
-    command_thread.join(timeout=1.0)
-    claim_thread.join(timeout=1.0)
+    join(command_thread)
+    join(claim_thread)
     assert not command_thread.is_alive() and not claim_thread.is_alive()
     assert action_result == [(HTTPStatus.OK, {"status": "sent"})]
 

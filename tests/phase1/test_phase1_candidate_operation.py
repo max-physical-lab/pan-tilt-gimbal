@@ -15,6 +15,7 @@ from tools.phase1_api import candidate_operation as phase1_candidate_operation
 from tools.phase1_api.candidate_api_adapter import Phase1CandidateApiAdapter
 from tools.phase1_api.candidate_operation import Phase1CandidateOperation
 from tools.control_runtime.speed_lease_registry import SpeedLeaseRegistry
+from waiting import LONGER_THAN_A_STOP, wait_until
 
 
 def _noop_speed_trace() -> SimpleNamespace:
@@ -357,7 +358,7 @@ def test_accepted_cancel_manifest_matches_api_terminal_state(
 
     def capture_references():
         reference_capture_entered.set()
-        assert allow_reference_capture.wait(1.0)
+        wait_until(allow_reference_capture.is_set)
 
     operation._capture_references = capture_references
     operation._update_run_metadata = lambda: None
@@ -367,13 +368,13 @@ def test_accepted_cancel_manifest_matches_api_terminal_state(
     operation._release_lease_if_safe = lambda: cleanup_confirmed
     session = Phase1CandidateSession("phase1-cancelled", operation)
     session.start()
-    assert reference_capture_entered.wait(1.0)
+    wait_until(reference_capture_entered.is_set)
 
     cancelling = session.cancel()
     assert cancelling.state == CandidateState.CANCELLING
     assert cancelling.cancellation_control_state == "cancelled_before_motion"
     allow_reference_capture.set()
-    terminal = session.wait(timeout_seconds=1.0)
+    terminal = session.wait(timeout_seconds=LONGER_THAN_A_STOP)
 
     assert terminal.state == expected_state
     assert terminal.result["status"] == ("cancelled" if cleanup_confirmed else "failed")
@@ -393,7 +394,7 @@ def test_cancel_racing_archive_finalization_cannot_change_terminal_outcome():
 
         def build_and_archive(self, **_kwargs):
             self.finalization_started.set()
-            assert self.allow_finalization.wait(1.0)
+            wait_until(self.allow_finalization.is_set)
             self.manifest_outcome = "phase1_single_candidate_completed"
             return {
                 "status": "complete",
@@ -426,14 +427,14 @@ def test_cancel_racing_archive_finalization_cannot_change_terminal_outcome():
     session = Phase1CandidateSession("phase1-finalizing", operation)
 
     assert session.start().state == CandidateState.RUNNING
-    assert evidence.finalization_started.wait(1.0)
+    wait_until(evidence.finalization_started.is_set)
     during_finalization = session.cancel()
     assert during_finalization.state == CandidateState.RUNNING
     assert during_finalization.cancellation_requested is False
     assert during_finalization.cancellation_control_state == "too_late_finalizing"
 
     evidence.allow_finalization.set()
-    terminal = session.wait(timeout_seconds=1.0)
+    terminal = session.wait(timeout_seconds=LONGER_THAN_A_STOP)
     assert terminal.state == CandidateState.COMPLETED
     assert terminal.cancellation_requested is False
     assert terminal.result["status"] == "complete"

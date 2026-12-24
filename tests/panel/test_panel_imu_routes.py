@@ -13,6 +13,7 @@ from gimbal_panel import Handler as PanelHandler
 from test_panel_fan_proxy import UpstreamHandler, running_server
 
 from gimbalctl.panel.imu_stream import imu_observer_path
+from waiting import LONGER_THAN_A_STOP
 
 
 class RefusingObserver(BaseHTTPRequestHandler):
@@ -31,7 +32,7 @@ class RefusingObserver(BaseHTTPRequestHandler):
 def _call(url: str, body: bytes | None = None):
     request = Request(url, body, {"Content-Type": "application/json"} if body else {}, method="POST" if body else "GET")
     try:
-        with urlopen(request, timeout=2) as response:
+        with urlopen(request, timeout=LONGER_THAN_A_STOP) as response:
             return response.status, json.load(response)
     except HTTPError as exc:
         return exc.code, json.load(exc)

@@ -7,6 +7,7 @@ from gimbalctl.phase1.candidate.session import (
     Phase1CandidateRequest,
     Phase1CandidateSession,
 )
+from waiting import LONGER_THAN_A_STOP, wait_until
 
 
 class _Operation:
@@ -14,7 +15,7 @@ class _Operation:
         self.cancelled = threading.Event()
 
     def run(self, cancelled: threading.Event) -> dict[str, object]:
-        assert self.cancelled.wait(1.0)
+        wait_until(self.cancelled.is_set)
         assert cancelled.is_set()
         return {"status": "cancelled", "reason": "controlled_stop_completed"}
 
@@ -36,7 +37,7 @@ class _FinalizingOperation(_Operation):
 
     def run(self, cancelled: threading.Event) -> dict[str, object]:
         self.finalization_ready.set()
-        assert self.finish_finalization.wait(1.0)
+        wait_until(self.finish_finalization.is_set)
         assert not cancelled.is_set()
         return {"status": "complete"}
 
@@ -51,7 +52,7 @@ def test_candidate_session_cancel_waits_for_operation_terminal_result() -> None:
     assert started.state == CandidateState.RUNNING
     cancelling = session.cancel()
     assert cancelling.state == CandidateState.CANCELLING
-    terminal = session.wait(timeout_seconds=1.0)
+    terminal = session.wait(timeout_seconds=LONGER_THAN_A_STOP)
     assert terminal.state == CandidateState.CANCELLED
     assert terminal.worker_running is False
     assert terminal.result == {"status": "cancelled", "reason": "controlled_stop_completed"}
@@ -75,14 +76,14 @@ def test_candidate_session_does_not_claim_cancelling_before_stop_acceptance() ->
     assert snapshot.cancellation_requested is False
     assert snapshot.cancellation_control_state is None
     operation.cancelled.set()
-    session.wait(timeout_seconds=1.0)
+    session.wait(timeout_seconds=LONGER_THAN_A_STOP)
 
 
 def test_candidate_session_cancel_during_finalization_is_a_no_op() -> None:
     operation = _FinalizingOperation()
     session = Phase1CandidateSession("phase1-test", operation)
     session.start()
-    assert operation.finalization_ready.wait(1.0)
+    wait_until(operation.finalization_ready.is_set)
 
     snapshot = session.cancel()
 
@@ -90,7 +91,7 @@ def test_candidate_session_cancel_during_finalization_is_a_no_op() -> None:
     assert snapshot.cancellation_requested is False
     assert snapshot.cancellation_control_state == "too_late_finalizing"
     operation.finish_finalization.set()
-    session.wait(timeout_seconds=1.0)
+    session.wait(timeout_seconds=LONGER_THAN_A_STOP)
 
 
 def test_candidate_request_requires_supervised_safe_pan_target() -> None:

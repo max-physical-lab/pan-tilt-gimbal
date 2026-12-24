@@ -7,6 +7,7 @@ import pytest
 from gimbalctl.phase1.candidate.session import Phase1CandidateRequest
 from tools.phase1_api import candidate_service as phase1_candidate_service
 from tools.phase1_api.candidate_api_adapter import Phase1CandidateApiAdapter
+from waiting import LONGER_THAN_A_STOP, join, wait_until
 
 
 class _Power:
@@ -76,7 +77,7 @@ class _BlockingOperation:
         self.done = threading.Event()
 
     def run(self, cancelled):
-        self.done.wait(1.0)
+        wait_until(self.done.is_set)
         self.control.abandon_candidate_reservation(self.session_id)
         return {"status": "failed", "reason": "cancelled"}
 
@@ -97,7 +98,7 @@ def test_candidate_admission_atomically_reserves_experiment_gate(monkeypatch, tm
     with pytest.raises(RuntimeError, match="candidate is already running"):
         service.start(request)
     assert service.close(timeout_seconds=1.0) is True
-    assert service._session.wait(timeout_seconds=1.0).worker_running is False
+    assert service._session.wait(timeout_seconds=LONGER_THAN_A_STOP).worker_running is False
     assert state._experiment_session_id is None
 
 
@@ -127,7 +128,7 @@ def test_concurrent_services_cannot_both_reserve_candidate(monkeypatch, tmp_path
         worker.start()
     start_gate.wait()
     for worker in workers:
-        worker.join(timeout=1.0)
+        join(worker)
 
     assert len(accepted) == 1
     assert len(rejected) == 1

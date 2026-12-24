@@ -17,6 +17,7 @@ from control_runtime import state_diagnostics, state_helpers, state_motion_loop,
 from gimbal_control_api import ApiState
 from gimbalctl.hardware.gpio import GpioState
 from gimbalctl.motion.runtime import PlannedMotionRuntime
+from waiting import LONGER_THAN_A_STOP, join
 
 
 def test_status_snapshot_exposes_owner_epoch_and_clock(monkeypatch) -> None:
@@ -49,7 +50,7 @@ def test_status_snapshot_exposes_owner_epoch_and_clock(monkeypatch) -> None:
     monkeypatch.setattr(state_helpers, "camera_status", lambda: {})
     server, thread, base_url = _serve_api(api)
     try:
-        with urlopen(f"{base_url}/api/status", timeout=2) as response:
+        with urlopen(f"{base_url}/api/status", timeout=LONGER_THAN_A_STOP) as response:
             payload = json.load(response)
         assert payload["gimbal"]["control_owner_instance_id"] == TEST_CONTROL_OWNER_ID
         assert payload["gimbal"]["control_owner_time_unix_ms"] == snapshot["control_owner_time_unix_ms"]
@@ -59,7 +60,7 @@ def test_status_snapshot_exposes_owner_epoch_and_clock(monkeypatch) -> None:
     finally:
         server.shutdown()
         server.server_close()
-        thread.join(timeout=2)
+        join(thread)
 
 
 def test_the_status_page_reads_the_pacer_counters_afresh_while_a_path_holds_off_the_sweep(monkeypatch) -> None:
@@ -198,7 +199,7 @@ def test_status_is_built_once_for_many_pollers_and_served_with_etag_and_gzip(mon
     server, thread, base_url = _serve_api(api)
     try:
         host, port = base_url.removeprefix("http://").split(":")
-        connection = HTTPConnection(host, int(port), timeout=3)
+        connection = HTTPConnection(host, int(port), timeout=LONGER_THAN_A_STOP)
         # Several requests reuse one TCP connection (keep-alive).
         connection.request("GET", "/api/status", headers={"Accept-Encoding": "gzip"})
         first = connection.getresponse()
@@ -221,7 +222,7 @@ def test_status_is_built_once_for_many_pollers_and_served_with_etag_and_gzip(mon
         connection.close()
     finally:
         server.shutdown()
-        thread.join(2)
+        join(thread)
         server.server_close()
 
 

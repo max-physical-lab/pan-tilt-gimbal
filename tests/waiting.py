@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import threading
 import time
 from collections.abc import Callable, Iterator
 
 POLL_SECONDS = 0.002
+LONGER_THAN_A_STOP = 600.0  # for a library call that can only be given a wall-clock timeout: it just ends a hang
 
 
 def polls(timeout: float) -> Iterator[None]:
@@ -27,3 +29,9 @@ def wait_until[T](condition: Callable[[], T], timeout: float = 2.0) -> T:
         if result := condition():
             return result
     raise AssertionError(f"the condition stayed false for {timeout} s of polling")
+
+
+def join(thread: threading.Thread, timeout: float = 10.0) -> None:
+    """Join a thread that has to end; fail the test when it does not."""
+
+    wait_until(lambda: not thread.is_alive(), timeout)

@@ -16,6 +16,7 @@ import pytest
 import gimbal_fan_api
 from gimbalctl.hardware.fan_constants import PWM_PERIOD_NS
 from gimbal_fan_api import Handler, serve_with_retry
+from waiting import LONGER_THAN_A_STOP, join
 
 
 @contextmanager
@@ -29,7 +30,7 @@ def running_server(controller: object, nidec_controller: object | None = None) -
         yield f"http://127.0.0.1:{server.server_port}"
     finally:
         server.shutdown()
-        thread.join(timeout=1)
+        join(thread)
         server.server_close()
 
 
@@ -108,13 +109,13 @@ def post(base_url: str, path: str, payload: object) -> dict[str, object]:
         headers={"Content-Type": "application/json"},
         method="POST",
     )
-    with urlopen(request, timeout=2) as response:
+    with urlopen(request, timeout=LONGER_THAN_A_STOP) as response:
         return json.load(response)
 
 
 def test_status_returns_current_pi_cooling_controller_state() -> None:
     with running_server(FakeFan()) as base_url, urlopen(
-        f"{base_url}/api/fan/status", timeout=2
+        f"{base_url}/api/fan/status", timeout=LONGER_THAN_A_STOP
     ) as response:
         payload = json.load(response)
 
@@ -126,7 +127,7 @@ def test_status_returns_current_pi_cooling_controller_state() -> None:
 
 def test_release_endpoint_reports_the_loaded_fan_runtime_artifacts() -> None:
     with running_server(FakeFan()) as base_url, urlopen(
-        f"{base_url}/api/fan/release", timeout=2
+        f"{base_url}/api/fan/release", timeout=LONGER_THAN_A_STOP
     ) as response:
         release = json.load(response)["release"]
 
@@ -171,7 +172,7 @@ def test_legacy_power_endpoint_maps_to_manual_modes() -> None:
 def test_nidec_endpoints_report_status_and_map_power_cutoff_modes() -> None:
     fan = FakeNidecFan()
     with running_server(FakeFan(), fan) as base_url:
-        with urlopen(f"{base_url}/api/nidec-fan/status", timeout=2) as response:
+        with urlopen(f"{base_url}/api/nidec-fan/status", timeout=LONGER_THAN_A_STOP) as response:
             status = json.load(response)
         full = post(base_url, "/api/nidec-fan/mode", {"mode": "full"})
         stopped = post(base_url, "/api/nidec-fan/mode", {"mode": "stop"})
@@ -214,7 +215,7 @@ def test_nidec_independent_control_endpoints_validate_input(
             method="POST",
         )
         try:
-            urlopen(request, timeout=2)
+            urlopen(request, timeout=LONGER_THAN_A_STOP)
         except HTTPError as exc:
             assert exc.code == 400
             assert message in json.load(exc)["message"]
@@ -232,7 +233,7 @@ def test_nidec_manual_duty_rejects_values_outside_integer_percent(duty: object) 
             method="POST",
         )
         try:
-            urlopen(request, timeout=2)
+            urlopen(request, timeout=LONGER_THAN_A_STOP)
         except HTTPError as exc:
             assert exc.code == 400
             assert "integer from 0 to 100" in json.load(exc)["message"]
@@ -352,7 +353,7 @@ def test_invalid_commands_are_rejected(
             method="POST",
         )
         try:
-            urlopen(request, timeout=2)
+            urlopen(request, timeout=LONGER_THAN_A_STOP)
         except HTTPError as exc:
             assert exc.code == 400
             assert message in json.load(exc)["message"]
@@ -390,7 +391,7 @@ def test_cooling_history_endpoint_serves_snapshots_and_rejects_bad_queries() -> 
         assert bad.value.code == 400
     finally:
         server.shutdown()
-        thread.join(timeout=1)
+        join(thread)
         server.server_close()
 
 
@@ -459,7 +460,7 @@ def _power_server(monitor: object | None):
 def _request(url: str, body: object | None = None) -> tuple[int, dict]:
     data = None if body is None else json.dumps(body).encode()
     try:
-        with urlopen(Request(url, data=data, method="GET" if data is None else "POST"), timeout=3) as response:
+        with urlopen(Request(url, data=data, method="GET" if data is None else "POST"), timeout=LONGER_THAN_A_STOP) as response:
             return response.status, json.loads(response.read())
     except HTTPError as exc:
         return exc.code, json.loads(exc.read())
@@ -481,7 +482,7 @@ def test_power_monitor_rate_can_be_read_changed_and_rejected() -> None:
         assert _request(f"{base}/nothing")[0] == 404
     finally:
         server.shutdown()
-        thread.join(timeout=1)
+        join(thread)
         server.server_close()
 
 
@@ -494,7 +495,7 @@ def test_power_monitor_endpoints_report_unavailable_without_a_monitor() -> None:
         assert _request(f"{base}/status")[0] == 503
     finally:
         server.shutdown()
-        thread.join(timeout=1)
+        join(thread)
         server.server_close()
 
 
@@ -510,7 +511,7 @@ def test_power_monitor_history_endpoint_passes_the_query_and_reports_bad_request
     finally:
         server.shutdown()
         server.server_close()
-        thread.join(timeout=2)
+        join(thread)
 
 
 def test_a_too_soon_rate_change_is_a_409_with_the_reason() -> None:
@@ -524,7 +525,7 @@ def test_a_too_soon_rate_change_is_a_409_with_the_reason() -> None:
     finally:
         server.shutdown()
         server.server_close()
-        thread.join(timeout=2)
+        join(thread)
 
 
 def test_a_saved_800hz_power_rate_survives_a_restart(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:

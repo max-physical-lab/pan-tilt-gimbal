@@ -24,7 +24,7 @@ from control_runtime import state_constants, state_motion_loop
 from gimbalctl.can.f5_pacer_constants import F5_PACER_PLAN_AHEAD_SECONDS
 from gimbalctl.can.f5_pacer_protocol import F5PacerError
 from gimbalctl.can.tx_scheduler import PositionWriteReceipt
-from waiting import wait_until
+from waiting import join, wait_until
 
 
 @pytest.mark.parametrize("mutation", ["retarget", "stop"])
@@ -46,8 +46,7 @@ def test_position_setpoint_write_serializes_generation_change(mutation: str) -> 
     class BlockingBus:
         def send_absolute_position(self, _node_id: int, **_kwargs: object) -> None:
             can_write_started.set()
-            if not finish_can_write.wait(timeout=2):
-                raise AssertionError("test did not release the blocked CAN write")
+            wait_until(finish_can_write.is_set)
 
     bus = BlockingBus()
     writer = threading.Thread(
@@ -55,7 +54,7 @@ def test_position_setpoint_write_serializes_generation_change(mutation: str) -> 
         daemon=True,
     )
     writer.start()
-    assert can_write_started.wait(timeout=1)
+    wait_until(can_write_started.is_set)
 
     def mutate_generation() -> None:
         if mutation == "retarget":
@@ -67,12 +66,12 @@ def test_position_setpoint_write_serializes_generation_change(mutation: str) -> 
 
     mutator = threading.Thread(target=mutate_generation, daemon=True)
     mutator.start()
-    assert gate.contended.wait(timeout=1), "generation mutation never reached the write gate"
+    wait_until(gate.contended.is_set)
     assert not mutation_finished.is_set()
 
     finish_can_write.set()
-    writer.join(timeout=2)
-    mutator.join(timeout=2)
+    join(writer)
+    join(mutator)
     assert not writer.is_alive()
     assert not mutator.is_alive()
     assert write_results == [True]
@@ -218,8 +217,7 @@ def test_two_axis_trajectory_tick_finishes_both_old_writes_before_retarget() -> 
             if node_id == 1:
                 add_event("pan_write_started")
                 first_write_started.set()
-                if not finish_first_write.wait(timeout=2):
-                    raise AssertionError("test did not release the blocked Pan write")
+                wait_until(finish_first_write.is_set)
                 add_event("pan_write_finished")
             else:
                 add_event("tilt_write_finished")
@@ -230,7 +228,7 @@ def test_two_axis_trajectory_tick_finishes_both_old_writes_before_retarget() -> 
         daemon=True,
     )
     writer.start()
-    assert first_write_started.wait(timeout=1)
+    wait_until(first_write_started.is_set)
 
     def retarget() -> None:
         result = api.set_latest_planned_pose([{1: -10.0, 2: 5.0}])
@@ -240,11 +238,11 @@ def test_two_axis_trajectory_tick_finishes_both_old_writes_before_retarget() -> 
 
     mutator = threading.Thread(target=retarget, daemon=True)
     mutator.start()
-    assert gate.contended.wait(timeout=1), "retarget never reached the trajectory write gate"
+    wait_until(gate.contended.is_set)
     assert not mutation_finished.is_set()
     finish_first_write.set()
-    writer.join(timeout=2)
-    mutator.join(timeout=2)
+    join(writer)
+    join(mutator)
 
     assert not writer.is_alive()
     assert not mutator.is_alive()
@@ -298,7 +296,7 @@ def test_control_loop_writes_the_planned_tick_before_planning_the_next() -> None
     api._write_position_setpoints = write
     loop = threading.Thread(target=api._motion_control_loop, daemon=True)
     loop.start()
-    loop.join(timeout=5)
+    join(loop)
     assert not loop.is_alive()
 
     # Tick 1 has nothing prepared, so it plans for now and writes at once.
@@ -370,10 +368,10 @@ def test_paced_loop_holds_endpoint_readback_until_the_last_frame_left(monkeypatc
         # The planner finished, but its last frames are still queued for the drive.
         assert pacer.pending and holds == [] and captures == []
         pacer.hold = False
-        loop.join(timeout=5)
+        join(loop)
     finally:
         api._motion_control_stop.set()
-        loop.join(timeout=5)
+        join(loop)
     assert not loop.is_alive()
     assert captures and set(captures) == {0}
     assert holds == []
@@ -395,7 +393,7 @@ def test_paced_loop_fences_queued_frames_when_motor_power_drops() -> None:
         time.sleep(0.1)
     finally:
         api._motion_control_stop.set()
-        loop.join(timeout=5)
+        join(loop)
     assert not loop.is_alive()
     assert pacer.fences == [None] and pacer.pending == []
     assert {api.motion_runtime.state_for_axis(node_id) for node_id in (1, 2)} == {"fault"}

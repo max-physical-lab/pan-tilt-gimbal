@@ -9,6 +9,7 @@ from types import SimpleNamespace
 import pytest
 from control.motion_api_support import _preflight_api_with_fake_owner, bare_api
 from control_runtime.state_helpers import _parse_motion_waypoints
+from waiting import join, wait_until
 
 
 def test_motion_waypoint_payload_requires_finite_pan_and_tilt_pairs() -> None:
@@ -218,7 +219,7 @@ def test_stationary_encoder_capture_reserves_commands_and_emergency_stop_invalid
             assert not api._motor_command_gate._is_owned()
             calls.append(("finalize", {"cancel": True, "emergency_stop": False}))
             finalize_started.set()
-            assert finalize_release.wait(timeout=2)
+            wait_until(finalize_release.is_set)
             return SimpleNamespace(as_dict=lambda: {
                 "state": "cancelled",
                 "evidence": {"workers_running": False, "poll_worker_running": False},
@@ -250,13 +251,13 @@ def test_stationary_encoder_capture_reserves_commands_and_emergency_stop_invalid
     assert status == HTTPStatus.OK
     assert stopped["status"] == "stopped"
     assert calls[:2] == [("invalidate_request", None), ("stop", {})]
-    assert finalize_started.wait(timeout=1)
+    wait_until(finalize_started.is_set)
     assert calls[0][0] == "invalidate_request"
     assert calls[1] == ("stop", {})
     assert not finalize_release.is_set()
     finalize_release.set()
     assert api._stationary_capture_finalize_thread is not None
-    api._stationary_capture_finalize_thread.join(timeout=1)
+    join(api._stationary_capture_finalize_thread)
     assert not api._stationary_capture_finalize_thread.is_alive()
     assert calls[-1] == ("finalize", {"cancel": True, "emergency_stop": False})
 

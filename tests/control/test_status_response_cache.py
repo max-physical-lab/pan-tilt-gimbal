@@ -5,6 +5,7 @@ import json
 import threading
 
 from gimbalctl.service.status_response_cache import StatusResponseCache
+from waiting import join, wait_until
 
 
 class Clock:
@@ -72,7 +73,7 @@ def test_concurrent_readers_share_one_build() -> None:
 
     def build():
         builds.append(1)
-        gate.wait(2)
+        wait_until(gate.is_set)
         return {"n": 1}, b"{}"
 
     cache = StatusResponseCache(build, ttl_seconds=10.0, clock=clock)
@@ -82,7 +83,7 @@ def test_concurrent_readers_share_one_build() -> None:
         thread.start()
     gate.set()
     for thread in threads:
-        thread.join(5)
+        join(thread)
     assert len(builds) == 1 and len({id(item) for item in results}) == 1 and len(results) == 8
 
 

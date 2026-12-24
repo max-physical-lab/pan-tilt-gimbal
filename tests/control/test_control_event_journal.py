@@ -5,6 +5,7 @@ import threading
 from pathlib import Path
 
 from control_runtime.control_event_journal import ControlEventJournal
+from waiting import join
 
 
 def _record(sequence: int, *, marker: str = "event") -> dict[str, object]:
@@ -86,7 +87,7 @@ def test_concurrent_append_sequence_matches_memory_and_jsonl_order(tmp_path: Pat
     for worker in workers:
         worker.start()
     for worker in workers:
-        worker.join(timeout=5)
+        join(worker)
         assert not worker.is_alive()
 
     sequence, events = journal.snapshot(256)

@@ -9,6 +9,7 @@ from tools.control_runtime.encoder_capture_coordinator import (
     EncoderCaptureCoordinator,
     EncoderCaptureCoordinatorPorts,
 )
+from waiting import join, wait_until
 
 
 class Gate:
@@ -83,7 +84,7 @@ class Capture:
         if self.finish_started is not None:
             self.finish_started.set()
         if self.finish_continue is not None:
-            assert self.finish_continue.wait(timeout=2)
+            wait_until(self.finish_continue.is_set)
         self.payload = {
             "state": state,
             "evidence": {"workers_running": False, "poll_worker_running": False},
@@ -273,12 +274,12 @@ def test_cancel_finalizes_without_holding_motor_command_gate(kind: str) -> None:
         kwargs={"cancel": True},
     )
     worker.start()
-    assert capture.finish_started.wait(timeout=1)
+    wait_until(capture.finish_started.is_set)
     with gate:
         pass
     assert coordinator.is_reserved() is True
     capture.finish_continue.set()
-    worker.join(timeout=1)
+    join(worker)
     assert not worker.is_alive()
     assert coordinator.is_reserved() is False
 
@@ -308,13 +309,13 @@ def test_emergency_cancel_request_precedes_background_finalize_and_gate_is_free(
 
     coordinator.request_cancel_for_stop(source="emergency_stop")
     assert polling.calls[:2] == ["start", "request_cancel"]
-    assert polling.finish_started.wait(timeout=1)
+    wait_until(polling.finish_started.is_set)
     with gate:
         pass
     polling.finish_continue.set()
     finalizer = coordinator.finalizer_thread
     assert finalizer is not None
-    finalizer.join(timeout=1)
+    join(finalizer)
     assert not finalizer.is_alive()
     assert coordinator.is_reserved() is False
 
@@ -328,7 +329,7 @@ def test_capture_request_cancel_failure_is_reported_and_still_finalized() -> Non
     coordinator.request_cancel_for_stop(source="emergency_stop")
     finalizer = coordinator.finalizer_thread
     assert finalizer is not None
-    finalizer.join(timeout=1)
+    join(finalizer)
     assert not finalizer.is_alive()
     assert coordinator.is_reserved() is False
     assert any(name == "stationary_capture_cancel_request_failed" for name, _ in events)
@@ -343,7 +344,7 @@ def test_finalize_failure_event_preserves_capture_status_and_owner_retention() -
     coordinator.request_cancel_for_stop(source="emergency_stop")
     finalizer = coordinator.finalizer_thread
     assert finalizer is not None
-    finalizer.join(timeout=1)
+    join(finalizer)
     assert not finalizer.is_alive()
     assert coordinator.is_reserved() is True
 

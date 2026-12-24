@@ -20,7 +20,7 @@ from gimbalctl.motion.coordinated_planner import CoordinatedWaypointPlanner
 from gimbalctl.motion.runtime import PlannedMotionRuntime
 from gimbalctl.motion.value_types import AxisLimits
 from gimbalctl.service.mutation_idempotency import MutationIdempotencyGate
-from waiting import wait_until
+from waiting import join, wait_until
 
 
 TEST_CONTROL_OWNER_ID = "0123456789abcdef0123456789abcdef"
@@ -326,7 +326,7 @@ def _run_loop_until(api: ApiState, condition, *, timeout: float = 5.0) -> None:
         wait_until(condition, timeout)
     finally:
         api._motion_control_stop.set()
-        loop.join(timeout=5)
+        join(loop)
     assert not loop.is_alive()
 
 

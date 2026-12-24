@@ -24,7 +24,7 @@ from control.motion_api_support import (
 )
 from gimbalctl.motion import position_controller
 from gimbalctl.service.mutation_idempotency import request_deadline
-from waiting import POLL_SECONDS
+from waiting import LONGER_THAN_A_STOP, POLL_SECONDS, join
 
 EXPIRED = "request_expired_before_start"
 POSE = [{"pan_degrees": 10, "tilt_degrees": 20}]
@@ -35,13 +35,13 @@ RETARGET = {"action": "retarget_latest", "waypoints": POSE}
 def _post(api, path: str, body: dict[str, object], headers: dict[str, str] | None = None) -> tuple[int, dict]:
     server, thread, base_url = _serve_api(api)
     try:
-        with urlopen(Request(base_url + path, json.dumps(body).encode(), headers or _mutation_headers()), timeout=30) as reply:
+        with urlopen(Request(base_url + path, json.dumps(body).encode(), headers or _mutation_headers()), timeout=LONGER_THAN_A_STOP) as reply:
             return reply.status, json.load(reply)
     except HTTPError as error:
         return error.code, json.load(error)
     finally:
         server.shutdown()
-        thread.join(timeout=30)
+        join(thread)
         server.server_close()
 
 
@@ -103,7 +103,7 @@ def test_a_target_that_waited_too_long_for_the_command_gate_does_not_move(send) 
     sender.start()
     time.sleep(0.5)
     api._motor_command_gate.release()
-    sender.join(timeout=30)
+    join(sender)
 
     assert [(status, body.get("reason")) for status, body in result] == [(409, EXPIRED)]
     assert not api.motion_runtime.has_active_motion()
@@ -131,7 +131,7 @@ def test_a_speed_that_waited_too_long_for_the_bus_is_not_written_but_a_stop_is(s
         sender.start()
         time.sleep(0.5)
         state.io_lock.release()
-        sender.join(timeout=30)
+        join(sender)
         return result[0]
 
     status, body = send_behind_a_busy_bus({"node_id": 1, "speed_rpm": 12, "wait_seconds": 0.2, "operator_claim": claimed(state)})

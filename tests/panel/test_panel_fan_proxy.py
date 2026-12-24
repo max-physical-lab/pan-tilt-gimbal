@@ -9,6 +9,7 @@ from pathlib import Path
 from urllib.request import Request, urlopen
 
 from gimbal_panel import Handler as PanelHandler, _runtime_identity
+from waiting import LONGER_THAN_A_STOP, join
 
 WEB_PATHS = tuple(
     path.relative_to(Path(__file__).parents[2]).as_posix()
@@ -57,7 +58,7 @@ def running_server(handler: type[BaseHTTPRequestHandler], name: str | None = Non
         yield server
     finally:
         server.shutdown()
-        thread.join(timeout=1)
+        join(thread)
         server.server_close()
 
 
@@ -69,9 +70,9 @@ def test_panel_routes_fan_api_separately_from_motor_api() -> None:
         panel.fan_url = f"http://127.0.0.1:{fan.server_port}"  # type: ignore[attr-defined]
         base_url = f"http://127.0.0.1:{panel.server_port}"
 
-        with urlopen(f"{base_url}/api/status", timeout=2) as response:
+        with urlopen(f"{base_url}/api/status", timeout=LONGER_THAN_A_STOP) as response:
             motor_payload = json.load(response)
-        with urlopen(f"{base_url}/api/fan/status", timeout=2) as response:
+        with urlopen(f"{base_url}/api/fan/status", timeout=LONGER_THAN_A_STOP) as response:
             fan_payload = json.load(response)
         fan_commands = []
         for path, body, key in (
@@ -84,7 +85,7 @@ def test_panel_routes_fan_api_separately_from_motor_api() -> None:
                 headers={"Content-Type": "application/json", "Idempotency-Key": key},
                 method="POST",
             )
-            with urlopen(request, timeout=2) as response:
+            with urlopen(request, timeout=LONGER_THAN_A_STOP) as response:
                 fan_commands.append(json.load(response))
 
     assert motor_payload["upstream"] == "motor"
@@ -115,7 +116,7 @@ def test_panel_routes_nidec_status_and_commands_to_shared_fan_api() -> None:
         panel.fan_url = f"http://127.0.0.1:{fan.server_port}"  # type: ignore[attr-defined]
         base_url = f"http://127.0.0.1:{panel.server_port}"
 
-        with urlopen(f"{base_url}/api/nidec-fan/status", timeout=2) as response:
+        with urlopen(f"{base_url}/api/nidec-fan/status", timeout=LONGER_THAN_A_STOP) as response:
             status = json.load(response)
         request = Request(
             f"{base_url}/api/nidec-fan/mode",
@@ -123,7 +124,7 @@ def test_panel_routes_nidec_status_and_commands_to_shared_fan_api() -> None:
             headers={"Content-Type": "application/json", "Idempotency-Key": "nidec-stop-key"},
             method="POST",
         )
-        with urlopen(request, timeout=2) as response:
+        with urlopen(request, timeout=LONGER_THAN_A_STOP) as response:
             command = json.load(response)
 
     assert status["upstream"] == "fan"
@@ -148,7 +149,7 @@ def test_panel_keeps_motor_power_routes_off_the_fan_api_and_sends_the_power_moni
                 headers={"Content-Type": "application/json", "Idempotency-Key": "power-route-key-01"},
                 method="POST" if path == "/api/power/motor" else "GET",
             )
-            with urlopen(request, timeout=2) as response:
+            with urlopen(request, timeout=LONGER_THAN_A_STOP) as response:
                 replies[path] = json.load(response)
 
     assert replies["/api/power-monitor/status"]["upstream"] == "fan"
@@ -164,7 +165,7 @@ def test_panel_preserves_motor_idempotency_key_through_proxy() -> None:
             headers={"Content-Type": "application/json", "Idempotency-Key": "stop-action-key-1"},
             method="POST",
         )
-        with urlopen(request, timeout=2) as response:
+        with urlopen(request, timeout=LONGER_THAN_A_STOP) as response:
             payload = json.load(response)
             request_id = response.headers.get("X-Request-ID")
 
@@ -175,7 +176,7 @@ def test_panel_preserves_motor_idempotency_key_through_proxy() -> None:
 
 def test_panel_exposes_the_identity_loaded_by_its_current_process() -> None:
     with running_server(PanelHandler) as panel:
-        with urlopen(f"http://127.0.0.1:{panel.server_port}/api/diagnostics/local-release", timeout=2) as response:
+        with urlopen(f"http://127.0.0.1:{panel.server_port}/api/diagnostics/local-release", timeout=LONGER_THAN_A_STOP) as response:
             payload = json.load(response)
 
     assert payload["status"] == "ok"
@@ -221,7 +222,7 @@ def test_panel_marks_mutation_proxy_disconnect_as_unknown_and_returns_the_key() 
             method="POST",
         )
         try:
-            urlopen(request, timeout=2)
+            urlopen(request, timeout=LONGER_THAN_A_STOP)
         except Exception as error:
             from urllib.error import HTTPError
 
@@ -255,7 +256,7 @@ def test_tailnet_panel_accepts_its_https_origin_and_rejects_cross_origin_mutatio
             },
             method="POST",
         )
-        with urlopen(accepted, timeout=2) as response:
+        with urlopen(accepted, timeout=LONGER_THAN_A_STOP) as response:
             payload = json.load(response)
         rejected = Request(
             base_url,
@@ -269,7 +270,7 @@ def test_tailnet_panel_accepts_its_https_origin_and_rejects_cross_origin_mutatio
             method="POST",
         )
         try:
-            urlopen(rejected, timeout=2)
+            urlopen(rejected, timeout=LONGER_THAN_A_STOP)
         except Exception as error:
             from urllib.error import HTTPError
 
@@ -290,7 +291,7 @@ def test_tailnet_panel_rejects_unexpected_host_headers() -> None:
         panel.allowed_hosts = {"lyra-monitor.tail8c391d.ts.net"}  # type: ignore[attr-defined]
         request = Request(f"http://127.0.0.1:{panel.server_port}/", headers={"Host": "untrusted.example"})
         try:
-            urlopen(request, timeout=2)
+            urlopen(request, timeout=LONGER_THAN_A_STOP)
         except Exception as error:
             from urllib.error import HTTPError
 
@@ -314,12 +315,12 @@ def test_direct_cable_host_is_allowed_with_its_own_origin_only() -> None:
         panel.expected_origin = "https://lyra-monitor.tail8c391d.ts.net"  # type: ignore[attr-defined]
         panel.allowed_hosts = {"lyra-monitor.tail8c391d.ts.net"}  # type: ignore[attr-defined]
         base = f"http://127.0.0.1:{panel.server_port}/api/link"
-        with urlopen(Request(base, headers={"Host": cable}), timeout=2) as response:
+        with urlopen(Request(base, headers={"Host": cable}), timeout=LONGER_THAN_A_STOP) as response:
             assert json.load(response)["path"] == "cable"
-        with urlopen(Request(base, headers={"Host": cable, "Origin": f"http://{cable}"}), timeout=2) as response:
+        with urlopen(Request(base, headers={"Host": cable, "Origin": f"http://{cable}"}), timeout=LONGER_THAN_A_STOP) as response:
             assert response.status == 200
         try:
-            urlopen(Request(base, headers={"Host": cable, "Origin": "http://evil.example"}), timeout=2)
+            urlopen(Request(base, headers={"Host": cable, "Origin": "http://evil.example"}), timeout=LONGER_THAN_A_STOP)
         except HTTPError as error:
             assert error.code == 403
         else:

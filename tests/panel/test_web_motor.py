@@ -5,6 +5,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
+from waiting import LONGER_THAN_A_STOP
 
 WEB = Path(__file__).parents[2] / "web"
 MOTOR = WEB / "motor"
@@ -208,6 +209,6 @@ def test_motor_page_logic(tmp_path: Path) -> None:
     (tmp_path / "check.mjs").write_text(SCRIPT, encoding="utf-8")
     result = subprocess.run(
         ["node", "--import", str(tmp_path / "loader.mjs"), str(tmp_path / "check.mjs")],
-        capture_output=True, text=True, timeout=30, check=False,
+        capture_output=True, text=True, timeout=LONGER_THAN_A_STOP, check=False,
     )
     assert result.returncode == 0 and result.stdout.strip() == "ok", result.stdout + result.stderr

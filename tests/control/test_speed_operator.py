@@ -15,6 +15,7 @@ import pytest
 from control.control_safety_support import speed_state_with_fake_bus
 from control.motion_api_support import TEST_CONTROL_OWNER_ID, _capture_both_position_references, _mutation_headers, _serve_api
 from gimbalctl.service.control_rpc import RPC_SCHEMA, UnixJsonRpcServer
+from waiting import LONGER_THAN_A_STOP
 
 OPERATIONS = {"/api/motor/speed": "motor.speed", "/api/motor/speed/claim": "motor.speed_claim",
               "/api/motor/speed/heartbeat": "motor.speed_heartbeat", "/api/motor/stop": "motor.stop"}
@@ -54,7 +55,7 @@ class HttpAxis(Axis):
     def send(self, path: str, body: dict, key: str | None = None) -> dict:
         headers = _mutation_headers() | ({"Idempotency-Key": key} if key else {})
         try:
-            with urlopen(Request(self.url + path, json.dumps({"node_id": 1, **body}).encode(), headers), timeout=30) as reply:
+            with urlopen(Request(self.url + path, json.dumps({"node_id": 1, **body}).encode(), headers), timeout=LONGER_THAN_A_STOP) as reply:
                 return {"http": reply.status, **json.load(reply)}
         except HTTPError as error:
             return {"http": error.code, **json.load(error)}

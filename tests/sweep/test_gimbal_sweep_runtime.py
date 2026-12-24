@@ -12,6 +12,7 @@ from gimbalctl.sweep.runtime_records import SweepRuntimeError
 from gimbalctl.sweep import runtime_limits
 from gimbalctl.sweep import runtime_motion
 from gimbalctl.sweep import runtime_setup
+from waiting import join
 
 
 def _runtime(
@@ -67,7 +68,7 @@ def test_runtime_archives_preflight_failure_without_sending_motor_commands(tmp_p
     started = runtime.start(20260927)
     assert started["state"] == "preflight"
     assert runtime._thread is not None
-    runtime._thread.join(timeout=3.0)
+    join(runtime._thread)
     assert not runtime._thread.is_alive()
 
     final = runtime.snapshot()
@@ -437,7 +438,7 @@ def test_event_journal_failure_does_not_skip_final_archive_or_final_state(tmp_pa
     runtime._append_event = fail_state_event
     started = runtime.start(11)
     assert runtime._thread is not None
-    runtime._thread.join(timeout=3.0)
+    join(runtime._thread)
     assert not runtime._thread.is_alive()
 
     final = runtime.snapshot()
@@ -464,7 +465,7 @@ def test_lease_clear_failure_is_visible_and_marks_session_failed(tmp_path: Path)
     runtime.renew_lease = fail_clear
     runtime.start(12)
     assert runtime._thread is not None
-    runtime._thread.join(timeout=3.0)
+    join(runtime._thread)
     assert not runtime._thread.is_alive()
 
     final = runtime.snapshot()
