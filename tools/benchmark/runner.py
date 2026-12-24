@@ -12,7 +12,6 @@ from __future__ import annotations
 import json
 import math
 import os
-import platform
 import time
 import uuid
 from dataclasses import asdict
@@ -22,6 +21,7 @@ from typing import Any
 
 from gimbalctl.motion.runtime_model import SUPPORTED_POSITION_UPDATE_RATES_HZ
 
+from benchmark import identity
 from benchmark.capture import Capture
 from benchmark.curves import curve_points
 from benchmark.plan import plan_path
@@ -154,10 +154,6 @@ def _wait_idle(port: GimbalPort, capture: Capture) -> str | None:
     raise Aborted("path did not finish settling" + settle_hint(port))
 
 
-def _identity() -> dict[str, Any]:
-    return {"python": platform.python_version(), "host": platform.node()}
-
-
 def run_benchmark(
     port: GimbalPort, out: Path, *, t_ref_s: float, points: int | None = None, curve: str | None = None, seed: int = 1,
     origin: Origin = Origin(), f5_hz: int = DEFAULT_F5_HZ, auto_return_hz: float | None = None, encoder_hz: int | None = None,
@@ -209,7 +205,9 @@ def fly_path(
     plan: dict[str, Any] | None = None
     response: dict[str, Any] | None = None
     failure: BaseException | None = None
+    software: dict[str, Any] = identity.client() | {"runtime": None}
     try:
+        software["runtime"] = port.release_identity()
         port.start_imu()  # fails loudly while nothing has moved: a run without IMU data is not a run
         _setup(port, period_ms, notes, allow_unsafe_period, {"rate_hz": f5_hz, **polling} if polling else None)
         capture.mark("reference_captured")
@@ -268,7 +266,7 @@ def fly_path(
                 "can_bitrate_bps": CAN_BITRATE_BPS, "baseline_s": BASELINE_SECONDS, "dwell_s": DWELL_SECONDS, "commands_recorded": commands, **settings,
             },
             "encoder_model": {"counts_per_motor_rev": COUNTS_PER_MOTOR_REV, "gear_ratio": {str(n): GEAR_RATIO[n] for n in AXES}},
-            "software": _identity(), "api_read_retries": getattr(port, "read_retries", 0), "notes": notes, "teardown": report,
+            "software": software, "api_read_retries": getattr(port, "read_retries", 0), "notes": notes, "teardown": report,
             "points": points, "plan": plan, "path_response": response,
             **capture.data(),
         })

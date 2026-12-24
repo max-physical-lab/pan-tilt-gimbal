@@ -26,6 +26,7 @@ SETTLE_RETRY_SECONDS = 120.0  # a 30 s soak was seen to leave the runtime refusi
 ACK_RETRY_SECONDS = 8.0
 START_TIMEOUT_SECONDS = 60.0  # the runtime plans the whole path before it answers a start: seconds for a dozen waypoints on the Pi
 READ_ATTEMPTS = 3  # a stalled read is retried twice: the API rings hold ~30 s of rows, so a late read loses nothing
+RELEASE_FIELDS = ("release_id", "artifact_sha256", "process_started_at", "process_instance_id")
 ROW_PAGE = 512  # a page is ~300 bytes a row and the Pi serialises it on the control thread's CPU: keep pages small
 
 
@@ -112,6 +113,17 @@ class HttpGimbal:
     # -- reads -------------------------------------------------------------------------------------------------
     def status(self) -> dict[str, Any]:
         return self._request(self._control, "/api/status")["gimbal"]
+
+    def release_identity(self) -> dict[str, Any]:
+        """What each runtime process was started from (``RELEASE_FIELDS``), by process: the control core and the API facade."""
+        page = self._request(self._control, "/api/diagnostics/release")
+        found: dict[str, Any] = {}
+        for name in ("control_core", "facade"):
+            identity = page.get(name)
+            if not isinstance(identity, dict) or not identity.get("release_id"):
+                raise BenchmarkError(f"the control API names no {name} release: a record that cannot say which runtime flew it is not comparable")
+            found[name] = {field: identity.get(field) for field in RELEASE_FIELDS}
+        return found
 
     def motion_snapshot(self) -> dict[str, Any]:
         """The position runtime's own snapshot (what its planner reads), from the status page."""

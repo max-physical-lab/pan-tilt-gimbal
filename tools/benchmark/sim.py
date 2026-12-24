@@ -197,6 +197,9 @@ class SimGimbal:
             self._schedule_slot_polls()
 
     # -- reads -------------------------------------------------------------------------------------------------
+    def release_identity(self) -> dict[str, Any]:
+        return {"control_core": {"release_id": "simulated"}, "facade": {"release_id": "simulated"}}
+
     def status(self) -> dict:
         return {
             "motor_power": {"enabled": self.powered}, "readiness": {"state": "ready" if self.powered else "off"},

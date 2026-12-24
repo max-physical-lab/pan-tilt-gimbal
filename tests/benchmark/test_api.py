@@ -13,6 +13,8 @@ from benchmark.port import BenchmarkError, SetupLost
 
 OWNER = "ab" * 16
 PLAN = {"duration_seconds": 2.5}
+IDENTITY = {"release_id": "r7", "artifact_sha256": "c" * 64, "process_started_at": "2026-10-12T03:00:00Z", "process_instance_id": OWNER,
+            "process_id": 9, "artifact": "/x.py", "artifacts": {"/x.py": "c" * 64}}
 COUNTERS = {
     "can_transport": {"f5_pacer": {"frames_sent": 1000, "relayed_writes": 40}},
     "encoder_feedback": {"receive": {"received_frames": 5000, "unrelated_frames": 7}},
@@ -28,6 +30,7 @@ class Fake:
         self.counters: dict = COUNTERS
         self.unconfirmed_starts = 0  # answer this many path starts with "CAN enable must be confirmed"
         self.bad_reference = False
+        self.release: dict = {"status": "ok", "facade": IDENTITY | {"component": "facade"}, "control_core": IDENTITY | {"component": "core"}}
         self.can_timeouts = 0  # answer this many reference captures with the 400 "no CAN response" the API gives a silent servo
         self.stall_reads = 0  # hold this many GETs past the client's timeout (a runtime stuck behind a CAN timeout)
         self.stall_posts = 0
@@ -67,6 +70,8 @@ def server():
                 self._send(200, {"path": {"state": "running"}})
             elif "/trace" in self.path or "/encoder-trace" in self.path:
                 self._send(200, {"samples": [{"sequence": 7, "monotonic": 1.0}], "latest_sequence": 99})
+            elif self.path == "/api/diagnostics/release":
+                self._send(200 if fake.release else 404, fake.release)
             elif self.path == "/api/power-monitor/status":
                 self._send(200, fake.power)
             else:
@@ -242,6 +247,18 @@ def test_can_counters_come_from_the_status_page_and_a_missing_one_is_not_fatal(s
     fake.counters = {"can_transport": {}}  # an older runtime without the counters: the observation is secondary
     assert gimbal.can_counters() is None
     assert HttpGimbal("http://127.0.0.1:1", None, timeout=0.3).can_counters() is None
+
+
+def test_the_runtime_release_names_both_processes_and_a_runtime_that_cannot_say_is_an_error(server) -> None:
+    fake, url = server
+    kept = {k: IDENTITY[k] for k in ("release_id", "artifact_sha256", "process_started_at", "process_instance_id")}
+    assert HttpGimbal(url, None).release_identity() == {"control_core": kept, "facade": kept}
+    fake.release = {"status": "ok", "facade": IDENTITY, "control_core": None}
+    with pytest.raises(BenchmarkError, match="names no control_core release"):
+        HttpGimbal(url, None).release_identity()
+    fake.release = {}
+    with pytest.raises(ApiError):
+        HttpGimbal(url, None).release_identity()
 
 
 def test_a_path_start_may_take_far_longer_than_an_ordinary_request(server, monkeypatch) -> None:

@@ -14,7 +14,7 @@ from typing import Any
 
 import numpy as np
 
-from benchmark import canload, health
+from benchmark import canload, health, identity
 from benchmark.port import BenchmarkError
 
 SCHEMA_PREFIXES = ("gimbal-benchmark/discrete/", "gimbal-benchmark/continuous/")
@@ -286,7 +286,7 @@ def analyze(record: dict[str, Any]) -> Analysis:
     series["can"] = None if can is None else can[1]
     summary = {
         "run": {
-            "run_id": record.get("run_id"), "outcome": record.get("outcome"), "reason": record.get("reason"),
+            "run_id": record.get("run_id"), "software": record.get("software"), "outcome": record.get("outcome"), "reason": record.get("reason"),
             "valid": validity["valid"], "problems": validity["problems"], "encoder_last_row_s": validity["encoder_last_row_s"],
             "t_ref_s": record["inputs"]["t_ref_s"], "points": record["inputs"]["points"], "curve": record["inputs"].get("curve"), "seed": record["settings"]["seed"],
             "start_request_latency_s": _round(start_latency, 2), "path_duration_s": _round(duration, 4), "path_length_rad": _round(plan["time_scaling"]["path_length_radians"], 4),
@@ -425,6 +425,7 @@ def format_summary(summary: dict[str, Any]) -> str:
         f"{_encoder_mode(run)}, planned path {run['path_duration_s']:.2f} s (start request answered after {run['start_request_latency_s']} s) "
         f"({run['path_length_rad']:.2f} rad), peak planned speed "
         + ", ".join(f"{AXIS_NAMES[n]} {v:g} deg/s" for n, v in run["peak_planned_velocity_dps"].items()),
+        f"flown by {identity.describe(run['software'])}",
     ]
     for node, name in AXIS_NAMES.items():
         k, f, e = summary["tracking"][node], summary["f5"][node], summary["encoder_intervals"][node]

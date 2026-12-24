@@ -19,7 +19,7 @@ from typing import Any
 
 import numpy as np
 
-from benchmark import health
+from benchmark import health, identity
 from benchmark.analysis import format_polling, poll_summary
 from benchmark.plan import plan_path
 from benchmark.port import BenchmarkError, GimbalPort
@@ -248,7 +248,7 @@ def _bus_counters(record: dict[str, Any]) -> dict[str, int] | None:
 def _run_block(record: dict[str, Any], duration: float) -> dict[str, Any]:
     settings = record["settings"]
     return {
-        "run_id": record.get("run_id"), "outcome": record.get("outcome"), "seconds": record["inputs"].get("seconds"), "path_duration_s": round(duration, 3),
+        "run_id": record.get("run_id"), "software": record.get("software"), "outcome": record.get("outcome"), "seconds": record["inputs"].get("seconds"), "path_duration_s": round(duration, 3),
         "f5_hz": settings["update_rate_hz"], "auto_return_hz": settings["auto_return_hz"], "allow_unsafe_auto_return": settings.get("allow_unsafe_auto_return"),
         "encoder_poll_hz": settings.get("encoder_poll_hz"),
     }
@@ -258,7 +258,7 @@ def format_soak(summary: dict[str, Any]) -> str:
     run = summary["run"]
     rows_kept = bool(run["auto_return_hz"] or run.get("encoder_poll_hz"))
     mode = f"auto-return {run['auto_return_hz']:g} Hz" if run["auto_return_hz"] else f"slot polling {run['encoder_poll_hz']} Hz (auto-return off)" if run.get("encoder_poll_hz") else "runtime polling (auto-return off)"
-    lines = [f"soak {run['run_id']}: {summary['verdict'].upper()}; {run['path_duration_s']} s at F5 {run['f5_hz']} Hz, {mode}"]
+    lines = [f"soak {run['run_id']}: {summary['verdict'].upper()}; {run['path_duration_s']} s at F5 {run['f5_hz']} Hz, {mode}", f"  flown by {identity.describe(run['software'])}"]
     lines += [f"  PROBLEM: {problem}" for problem in summary["problems"]]
     for node, ax in summary.get("axes", {}).items():
         encoder = f"encoder rows {ax['encoder_rows']} ({ax['encoder_rate_hz']} Hz, sources {ax['sources']}), max gap {ax['max_gap_ms']} ms" if rows_kept else "no encoder rows kept"
