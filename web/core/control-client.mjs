@@ -58,7 +58,7 @@ export function createGimbalControlApiClient({fetchImpl = (...args) => fetch(...
     legacyControlApiConfirmed = data?.status === 'ok' && Boolean(gimbal) && !hasOwnerIdentity;
     const owner = gimbal?.control_owner_instance_id;
     controlOwnerInstanceId = CONTROL_OWNER_ID_PATTERN.test(owner || '') ? owner : null;
-    const serverTime = Number(data?.gimbal?.control_owner_time_unix_ms);
+    const serverTime = Number(data?.gimbal?.control_owner_time_unix_ms) + (data?._response_age_ms || 0);
     const roundTripMs = Number(data?._client_rtt_ms);
     if (controlOwnerInstanceId && Number.isFinite(serverTime) && Number.isFinite(roundTripMs)) {
       // Use the request midpoint so response latency does not bias keys forward.
@@ -124,6 +124,7 @@ export function createGimbalControlApiClient({fetchImpl = (...args) => fetch(...
       const data = await response.json();
       responseHandled = true;
       data._client_rtt_ms = Math.round((performance.now() - startedAt) * 10) / 10;
+      data._response_age_ms = 1000 * (Number(response.headers.get('X-Response-Age-Seconds')) || 0);
       if (!response.ok) {
         const outcomeUnknown = data.outcome_unknown === true || data.status === 'pending';
         if (protectedControlMutation) {

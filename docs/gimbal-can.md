@@ -235,7 +235,7 @@ RX dispatcher、Encoder feedback、TX scheduler 與 owner 的 monotonic deadline
 
 缺少 header 回 `428`；key 格式錯誤或 timestamp 超出有效視窗回 400/409；舊 owner epoch 回 `409 stale_control_owner`。相同 key、路徑與 payload 會重播首個 HTTP status/body，不會再執行一次 CAN/馬達動作；相同 key 配不同路徑或 payload 回 409。重播 key 不可在 timeout 後換成新動作：先讀取 `/api/status` 核對結果，再用新 epoch 時鐘和 nonce 發起新操作。`/api/power/fan` 與 `/api/camera/power` 屬獨立服務契約，不使用 gimbal motor-owner epoch。
 
-CLI 呼叫者要先取 status、用 owner epoch 和 status 時鐘偏移生成 key，再送一次 POST；不要重試成新 key。`tools/diagnostics/imu_motion_test.py` 已遵循此 key 格式並對控制命令產生唯一 nonce。面板與 API 共用同一 owner-bound 規則。這些欄位與 gate 必須同一版部署，避免只更新客戶端或只更新 server。
+CLI 呼叫者要先取 status、用 owner epoch 和 status 時鐘偏移生成 key，再送一次 POST；不要重試成新 key。狀態頁由所有讀取者共用、最多 1 秒，內容（含時鐘與各種 `age_seconds`）停在建立當時；回應標頭 `X-Response-Age-Seconds` 是它送出時已過的秒數，換算時鐘或資料年齡時要加上。`tools/diagnostics/imu_motion_test.py` 已遵循此 key 格式並對控制命令產生唯一 nonce。面板與 API 共用同一 owner-bound 規則。這些欄位與 gate 必須同一版部署，避免只更新客戶端或只更新 server。
 
 ### 送出者等多久：`wait_seconds`
 

@@ -248,6 +248,8 @@ def _runtime_identity(component: str) -> dict[str, object]:
 
 
 
+RESPONSE_AGE_HEADER = "X-Response-Age-Seconds"  # the control API's: how old the shared status page is
+
 # Point-to-point Ethernet between the operator Mac (192.168.77.1) and Lyra (192.168.77.2).
 DIRECT_CABLE_NETWORK = ipaddress.ip_network("192.168.77.0/29")
 # Plain-HTTP listener bound to Lyra's cable address only (see gimbal-direct-panel.socket).
@@ -746,6 +748,7 @@ class Handler(BaseHTTPRequestHandler):
                 location=upstream_headers.get("Location"),
                 request_id=upstream_headers.get("X-Request-ID"),
                 revalidate=method == "GET" and parts.path.startswith("/api/"),
+                response_age=upstream_headers.get(RESPONSE_AGE_HEADER),
             )
         except HTTPError as exc:
             error_body = exc.read()
@@ -873,6 +876,7 @@ class Handler(BaseHTTPRequestHandler):
         location: str | None = None,
         request_id: str | None = None,
         revalidate: bool = False,
+        response_age: str | None = None,
     ) -> None:
         """Send a response; ``revalidate`` adds an ETag so a repeat GET is a 304."""
 
@@ -884,6 +888,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_header("ETag", etag)
                 self.send_header("Cache-Control", "no-cache")
                 self.send_header("Content-Length", "0")
+                if response_age:
+                    self.send_header(RESPONSE_AGE_HEADER, response_age)
                 self.end_headers()
                 return
         encoded = False
@@ -907,6 +913,8 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Location", location)
         if request_id:
             self.send_header("X-Request-ID", request_id)
+        if response_age:
+            self.send_header(RESPONSE_AGE_HEADER, response_age)
         self.end_headers()
         self.wfile.write(body)
 

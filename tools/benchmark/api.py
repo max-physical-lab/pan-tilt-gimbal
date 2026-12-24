@@ -27,6 +27,7 @@ ACK_RETRY_SECONDS = 8.0
 START_TIMEOUT_SECONDS = 60.0  # the runtime plans the whole path before it answers a start: seconds for a dozen waypoints on the Pi
 READ_ATTEMPTS = 3  # a stalled read is retried twice: the API rings hold ~30 s of rows, so a late read loses nothing
 RELEASE_FIELDS = ("release_id", "artifact_sha256", "process_started_at", "process_instance_id")
+RESPONSE_AGE_HEADER = "X-Response-Age-Seconds"  # how long ago the shared status page was built; absent on an older runtime
 ROW_PAGE = 512  # a page is ~300 bytes a row and the Pi serialises it on the control thread's CPU: keep pages small
 
 
@@ -76,6 +77,7 @@ class HttpGimbal:
             try:
                 with urlopen(request, timeout=timeout or self._timeout) as response:
                     result = json.loads(response.read())
+                    page_age = float(response.headers.get(RESPONSE_AGE_HEADER) or 0.0)
                 break
             except HTTPError as exc:
                 try:
@@ -88,6 +90,7 @@ class HttpGimbal:
                     raise ApiError(path, None, exc) from exc
                 self.read_retries += 1  # the control runtime holds its lock through CAN timeouts, which stalls reads for seconds
         if path == "/api/status":
+            result["_page_age_s"] = page_age
             self._remember_owner(result, elapsed_ms=(time.monotonic() - started) * 1000.0)
         return result
 
@@ -97,7 +100,7 @@ class HttpGimbal:
         server_ms = gimbal.get("control_owner_time_unix_ms") if isinstance(gimbal, dict) else None
         if isinstance(owner, str) and re.fullmatch(r"[a-f0-9]{32}", owner) and isinstance(server_ms, (int, float)):
             self._owner = owner
-            self._offset_ms = float(server_ms) - (time.time() * 1000.0 - elapsed_ms / 2.0)
+            self._offset_ms = float(server_ms) + result["_page_age_s"] * 1000.0 - (time.time() * 1000.0 - elapsed_ms / 2.0)
 
     def _mutation_key(self) -> str:
         if self._owner is None:
@@ -144,7 +147,8 @@ class HttpGimbal:
         """Frame counters of the CAN owner; None when a (secondary) read fails or the runtime does not publish them."""
         started = self.clock()
         try:
-            status = self.status()
+            page = self._request(self._control, "/api/status")
+            status = page["gimbal"]
             transport = status["can_transport"]
             pacer, receive = transport.get("f5_pacer") or {}, status["encoder_feedback"]["receive"]  # a fresh owner has no pacer until its first path
             slot, axes = pacer.get("slot_polls") or {}, (status["encoder_feedback"].get("axes") or {}).values()  # absent on a runtime that predates slot polling
@@ -158,7 +162,7 @@ class HttpGimbal:
                 int(pacer.get("polls_scheduled") or 0), int(pacer.get("polls_sent") or 0), int(pacer.get("polls_fenced") or 0), int(pacer.get("polls_failed") or 0),
                 int(slot.get("skipped") or 0) + int(slot.get("errors") or 0),  # slots that carried no query: refused (or failed) at reservation
                 sum(int(axis.get("poll_timeouts") or 0) for axis in axes), sum(int(axis.get("poll_ambiguous_replies") or 0) for axis in axes),
-                pacer_age_s=float(age) if isinstance(age, (int, float)) and not isinstance(age, bool) else None,
+                pacer_age_s=float(age) + page["_page_age_s"] if isinstance(age, (int, float)) and not isinstance(age, bool) else None,
                 t_error_s=(ended - started) / 2.0,
             )
         except (ApiError, KeyError, TypeError, ValueError):

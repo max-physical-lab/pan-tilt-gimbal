@@ -20,6 +20,9 @@ from typing import Generic, TypeVar
 
 T = TypeVar("T")
 
+# How long ago the served page was built. The body is shared by its readers, so its own ages and clock stand still.
+RESPONSE_AGE_HEADER = "X-Response-Age-Seconds"
+
 
 @dataclass(frozen=True, slots=True)
 class CachedResponse(Generic[T]):

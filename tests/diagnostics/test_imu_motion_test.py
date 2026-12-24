@@ -147,6 +147,8 @@ def test_motion_test_mutations_use_live_owner_epoch_and_server_time(monkeypatch)
     requests = []
 
     class FakeResponse:
+        headers = {"X-Response-Age-Seconds": "0.900"}
+
         def __init__(self, payload):
             self.payload = payload
 
@@ -185,6 +187,7 @@ def test_motion_test_mutations_use_live_owner_epoch_and_server_time(monkeypatch)
     key = requests[1].get_header("Idempotency-key")
     assert key is not None
     assert re.fullmatch(r"[a-f0-9]{32}\.[0-9a-z]{8,12}\.[a-f0-9]{32}", key)
+    assert int(key.split(".")[1], 36) - time.time() * 1000 > 500, "the page's clock was read 0.9 s before it was served"
 
 
 def test_one_rpm_signed_encoder_readback_counts_as_near_zero_only_with_encoder_quiet_check() -> None:

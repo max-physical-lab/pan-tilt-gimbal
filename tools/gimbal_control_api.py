@@ -29,7 +29,7 @@ from gimbalctl.can.bus import SlcanBus, find_canable_channel  # noqa: E402
 from gimbalctl.can.errors import GimbalCanError  # noqa: E402
 from gimbalctl.service.mutation_idempotency import MutationIdempotencyGate, request_deadline, validate_idempotency_key  # noqa: E402
 from gimbalctl.can.f5_pacer_stream import PacedF5Stream  # noqa: E402
-from gimbalctl.service.status_response_cache import StatusResponseCache  # noqa: E402
+from gimbalctl.service.status_response_cache import RESPONSE_AGE_HEADER, StatusResponseCache  # noqa: E402
 from gimbalctl.encoder.velocity import EncoderVelocityEstimator, EncoderVelocityTracker  # noqa: E402
 from gimbalctl.encoder.feedback_models import AutoReturnCleanupError  # noqa: E402
 from gimbalctl.encoder.stationary_capture import StationaryEncoderCaptureService  # noqa: E402
@@ -1446,6 +1446,7 @@ class Handler(BaseHTTPRequestHandler):
         if request_id:
             self.send_header("X-Request-ID", request_id)
         self.send_header("ETag", etag)
+        self.send_header(RESPONSE_AGE_HEADER, f"{time.monotonic() - cached.built_at:.3f}")
         self.send_header("Vary", "Accept-Encoding")
         self.send_header("Cache-Control", "no-cache")
         self.send_header("Content-Length", str(len(body)))

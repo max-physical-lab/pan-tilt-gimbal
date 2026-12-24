@@ -143,6 +143,13 @@ speed.revoke(1);
   assert.deepEqual(sent, ['/api/motor/speed/claim']);
 }}
 
+// the page's age counts from when the server built it, not from when it was served
+const {{buildSnapshot}} = await load('snapshot.mjs');
+const served = age => buildSnapshot({{receivedAtMs: 1000, status: {{_client_rtt_ms: 0, _response_age_ms: age, gimbal: {{status_age_seconds: 2}}}}}});
+assert.equal(served(0).fresh, true);
+assert.equal(served(900).ageSeconds, 2.9);
+assert.equal(served(900).fresh, false);
+
 // diagnosis: the wedged encoder service and a silent bus are named, and a healthy page says nothing
 const {{diagnose, readinessReason}} = await load('diagnose.mjs');
 const healthy = {{available: true, fresh: true, powerOn: true, readiness: {{}}, transport: {{state: 'ready'}}}};

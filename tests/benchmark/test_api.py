@@ -262,17 +262,18 @@ def test_a_runtime_that_cannot_name_its_release_is_an_error(server, release) -> 
 
 
 @pytest.fixture()
-def installed(monkeypatch):
+def installed(monkeypatch, request):
     """The control API that the release tooling installs, behind its real handler; only what would talk to CAN or the host is replaced."""
     api = bare_api()
     api.runtime_identity = IDENTITY
     api._mutation_idempotency = MutationIdempotencyGate(OWNER)
     api._status_lock, api._status_payload, api._status_updated_at = threading.Lock(), {}, 0.0
     api.experiment_runtime = SimpleNamespace(snapshot=dict)
-    for part in ("system_health_snapshot", "observability_snapshot", "_can_transport_payload"):
+    for part in ("system_health_snapshot", "observability_snapshot"):
         setattr(api, part, dict)
+    api._can_transport_payload = lambda: {"f5_pacer": {"frames_sent": round(time.monotonic() * 1000)}}  # 1000 frames a second
     api._encoder_feedback_payload = lambda: {"receive": {"received_frames": 5, "unrelated_frames": 0}}
-    api._status_response_cache = StatusResponseCache(api._build_status_response, ttl_seconds=0.0)
+    api._status_response_cache = StatusResponseCache(api._build_status_response, ttl_seconds=getattr(request, "param", 0.0))
     monkeypatch.setattr(state_helpers, "camera_status", dict)
     api._active_speed_nodes = lambda: []
     api.request_status_refresh = lambda: None
@@ -356,3 +357,16 @@ def test_the_slot_poll_counters_are_read_from_the_pacer_and_the_feedback_axes(se
     reading = HttpGimbal(url, None).can_counters()
     assert (reading.polls_scheduled, reading.polls_sent, reading.polls_fenced, reading.polls_failed) == (520, 500, 15, 2)
     assert (reading.poll_slots_skipped, reading.poll_timeouts, reading.poll_ambiguous_replies) == (5, 5, 1)
+
+
+@pytest.mark.parametrize("installed", [1.0], indirect=True)  # the lifetime the runtime gives its shared status page
+def test_a_shared_status_page_is_dated_by_when_it_was_built(installed) -> None:
+    HttpGimbal(installed, None).status()  # another poller has the page built
+    time.sleep(0.7)
+
+    gimbal = HttpGimbal(installed, None)
+    reading = gimbal.can_counters()
+
+    counted_at = reading.f5_stream_frames / 1000
+    assert abs(reading.t - reading.pacer_age_s - counted_at) < reading.t_error_s + 0.2
+    assert abs(gimbal._offset_ms) < 200, "both ends of this test share one clock"

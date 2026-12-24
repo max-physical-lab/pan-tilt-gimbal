@@ -38,7 +38,7 @@ class GimbalApi:
         timestamp_ms = round(time.time_ns() / 1_000_000 + self.control_owner_server_clock_offset_ms)
         return f"{self.control_owner_id}.{self._base36(timestamp_ms)}.{uuid.uuid4().hex}"
 
-    def _record_status_clock(self, result: dict[str, Any], elapsed_ms: float) -> None:
+    def _record_status_clock(self, result: dict[str, Any], elapsed_ms: float, page_age_ms: float) -> None:
         gimbal = result.get("gimbal")
         if not isinstance(gimbal, dict):
             self.control_owner_id = None
@@ -56,7 +56,7 @@ class GimbalApi:
             self.control_owner_server_clock_offset_ms = None
             return
         self.control_owner_id = owner_id
-        self.control_owner_server_clock_offset_ms = server_time_ms - (
+        self.control_owner_server_clock_offset_ms = server_time_ms + page_age_ms - (
             time.time_ns() / 1_000_000 - max(0.0, elapsed_ms) / 2
         )
 
@@ -75,12 +75,13 @@ class GimbalApi:
         try:
             with urlopen(request, timeout=self.timeout) as response:
                 result = json.loads(response.read())
+                page_age_ms = float(response.headers.get("X-Response-Age-Seconds") or 0.0) * 1000.0
         except (OSError, URLError, TimeoutError) as exc:
             raise RuntimeError(f"gimbal API {path} failed: {exc}") from exc
         elapsed_ms = (time.monotonic() - started) * 1000.0
         result["_client_elapsed_ms"] = elapsed_ms
         if path == "/api/status":
-            self._record_status_clock(result, elapsed_ms)
+            self._record_status_clock(result, elapsed_ms, page_age_ms)
         return result
 
     def status(self) -> dict[str, Any]:

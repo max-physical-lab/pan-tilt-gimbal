@@ -530,7 +530,7 @@ REVIEWED_LARGE_MODULES = {
     "tools/release/deploy_tft_status.py": 1480,
     "tools/release/deploy_tailnet_panel.py": 1420,
     "tools/release/deploy_imu_observer.py": 1360,
-    "tools/gimbal_panel.py": 965,
+    "tools/gimbal_panel.py": 975,
     "tools/release/release_components.py": 905,
     "tools/release/runtime_status.py": 960,
     "tools/release/release_manifest.py": 865,

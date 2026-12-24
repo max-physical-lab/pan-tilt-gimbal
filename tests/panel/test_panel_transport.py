@@ -32,6 +32,7 @@ class UpstreamHandler(BaseHTTPRequestHandler):
         self.server.requests.append(("GET", self.path))  # type: ignore[attr-defined]
         body = json.dumps({"status": "ok", "gimbal": {"pad": "x" * 5000}}).encode()
         self.send_response(200)
+        self.send_header("X-Response-Age-Seconds", "0.700")
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
@@ -82,12 +83,14 @@ def test_proxied_requests_reuse_one_upstream_connection_and_clients_get_gzip_and
             response = connection.getresponse()
             raw = response.read()
             assert response.status == 200 and response.getheader("Content-Encoding") == "gzip"
+            assert response.getheader("X-Response-Age-Seconds") == "0.700"
             assert json.loads(gzip.decompress(raw))["status"] == "ok" and len(raw) < 500
         assert len(upstream.requests) == 5 and upstream.connections == 1
         etag = response.getheader("ETag")
         connection.request("GET", "/api/status", headers={"If-None-Match": etag})
         revalidated = connection.getresponse()
         assert revalidated.status == 304 and revalidated.read() == b""
+        assert revalidated.getheader("X-Response-Age-Seconds") == "0.700"
         # A POST uses the same kept upstream connection and is never replayed.
         connection.request("POST", "/api/motion/limits", body=b"{}", headers={"Content-Type": "application/json"})
         assert connection.getresponse().read() == b'{"status":"ok"}'

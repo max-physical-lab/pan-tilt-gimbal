@@ -20,7 +20,8 @@ export function buildSnapshot({status, path, receivedAtMs}) {
   const gimbal = status?.gimbal;
   if (!gimbal) return UNAVAILABLE;
   const reportedAge = finite(gimbal.status_age_seconds);
-  const ageSeconds = controlStatusAgeSecondsAtResponse(reportedAge, finite(status._client_rtt_ms), receivedAtMs, receivedAtMs);
+  const servedAge = reportedAge == null ? null : reportedAge + (status._response_age_ms || 0) / 1000;
+  const ageSeconds = controlStatusAgeSecondsAtResponse(servedAge, finite(status._client_rtt_ms), receivedAtMs, receivedAtMs);
   const byId = list => Object.fromEntries((list || []).map(item => [Number(item.node_id), item]));
   const motionAxes = gimbal.motion_control?.axes || {};
   return {

@@ -76,6 +76,15 @@ def test_api_client_preserves_owner_interlock_retry_and_emergency_stop_contracts
       client.emergencyStopAll();
       assert.notEqual(calls.at(-2).options.headers['Idempotency-Key'], stopKey);
 
+      // a status page from the shared cache: its clock stood still since it was built
+      responses.push({...response({status: 'ok', gimbal: {control_owner_instance_id: owner, control_owner_time_unix_ms: Date.now() - 900}}),
+        headers: new Headers({'X-Response-Age-Seconds': '0.900'})});
+      client.observeStatus(await client.call('/api/status'));
+      responses.push(response({status: 'ok'}));
+      await client.call('/api/motor/zero', {method: 'POST', body: '{"node_id":1}'});
+      const stamp = parseInt(calls.at(-1).options.headers.get('Idempotency-Key').split('.')[1], 36);
+      assert.ok(Math.abs(stamp - Date.now()) < 500, `stamped ${stamp - Date.now()} ms off`);
+
       const legacy = createGimbalControlApiClient({fetchImpl: async () => response({status: 'ok'})});
       legacy.observeStatus({status: 'ok', gimbal: {}});
       await legacy.call('/api/motor/stop', {method: 'POST', body: '{}'});
