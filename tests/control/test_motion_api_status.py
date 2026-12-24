@@ -11,8 +11,9 @@ from urllib.request import urlopen
 
 import gimbal_control_api as control_api_module
 import pytest
+from control.control_safety_support import bare_state
 from control.motion_api_support import TEST_CONTROL_OWNER_ID, _serve_api, _status_api, bare_api
-from control_runtime import state_diagnostics, state_helpers, state_motion_loop
+from control_runtime import state_diagnostics, state_helpers, state_motion_loop, state_status_health
 from gimbal_control_api import ApiState
 from gimbalctl.hardware.gpio import GpioState
 from gimbalctl.motion.runtime import PlannedMotionRuntime
@@ -32,6 +33,7 @@ def test_status_snapshot_exposes_owner_epoch_and_clock(monkeypatch) -> None:
         snapshot=lambda: expected_motion_snapshot,
     )
     api._encoder_feedback_payload = lambda: {}
+    api._can_transport_payload = lambda: {}
     api.runtime_identity = {"process_instance_id": TEST_CONTROL_OWNER_ID}
     monkeypatch.setattr(state_diagnostics, "_read_imu_observer_status", lambda: {})
 
@@ -58,6 +60,33 @@ def test_status_snapshot_exposes_owner_epoch_and_clock(monkeypatch) -> None:
         server.shutdown()
         server.server_close()
         thread.join(timeout=2)
+
+
+def test_the_status_page_reads_the_pacer_counters_afresh_while_a_path_holds_off_the_sweep(monkeypatch) -> None:
+    """The sweep that refreshes the status snapshot pauses while a path runs (#3); the in-memory pacer counters must not."""
+
+    api = bare_state()
+    sent = {"frames_sent": 40}
+    api._can_session.current_pacer = lambda: SimpleNamespace(status=lambda: {"state": "running", **sent})
+    api._f5_stream = SimpleNamespace(poll_counts={"planned": 0, "skipped": 0, "errors": 0})
+    api._status_lock = threading.Lock()
+    api._status_payload = {"status_refreshing": False, "can_transport": api._can_transport_payload()}  # the sweep before the path
+    api._status_updated_at = time.monotonic() - 3.0
+    api.motion_runtime = SimpleNamespace(has_active_motion=lambda: True, snapshot=lambda: {})
+    api.system_health_snapshot = lambda: {}
+    api.observability_snapshot = lambda: {}
+    api.experiment_runtime = SimpleNamespace(snapshot=lambda: {})
+    api._encoder_feedback_payload = lambda: {}
+    api.runtime_identity = None
+    monkeypatch.setattr(state_status_health, "_read_imu_observer_status", lambda: {})
+
+    sent["frames_sent"] = 1540  # 1.5 s of a two-axis 500 Hz stream later
+    api._refresh_status_once()  # the path holds the bus, so the sweep keeps the last snapshot
+    page = api.status_snapshot()
+
+    assert page["status_age_seconds"] >= 3.0
+    assert page["can_transport"]["f5_pacer"]["frames_sent"] == 1540
+    assert page["can_transport"]["age_seconds"] == 0.0  # read for this page, unlike the snapshot around it
 
 
 @pytest.mark.parametrize(

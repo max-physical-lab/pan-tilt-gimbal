@@ -137,9 +137,10 @@ class HttpGimbal:
         started = self.clock()
         try:
             status = self.status()
-            pacer, receive = status["can_transport"].get("f5_pacer") or {}, status["encoder_feedback"]["receive"]  # a fresh owner has no pacer until its first path
+            transport = status["can_transport"]
+            pacer, receive = transport.get("f5_pacer") or {}, status["encoder_feedback"]["receive"]  # a fresh owner has no pacer until its first path
             slot, axes = pacer.get("slot_polls") or {}, (status["encoder_feedback"].get("axes") or {}).values()  # absent on a runtime that predates slot polling
-            age = status.get("status_age_seconds")  # the snapshot carrying can_transport; encoder_feedback is built per request
+            age = transport.get("age_seconds", status.get("status_age_seconds"))  # an older runtime serves can_transport from its status snapshot
             return CanCounters(
                 (started + self.clock()) / 2.0, int(pacer.get("frames_sent") or 0), int(pacer.get("relayed_writes") or 0),
                 int(receive["received_frames"]), int(receive["unrelated_frames"]),

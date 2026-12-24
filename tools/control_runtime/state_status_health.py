@@ -270,6 +270,9 @@ class ApiStateStatusHealthMixin:
             payload["experiment"] = self.experiment_runtime.snapshot()
             payload["motion_control"] = self.motion_runtime.snapshot()
             payload["encoder_feedback"] = self._encoder_feedback_payload()
+            # In-memory counts, read for this page: the sweep behind the snapshot pauses while a path runs, and
+            # status_age_seconds dates only that sweep.
+            payload["can_transport"] = {**self._can_transport_payload(), "age_seconds": 0.0}
             payload["runtime_release"] = getattr(self, "runtime_identity", None)
             identity = payload["runtime_release"]
             payload["control_owner_instance_id"] = (

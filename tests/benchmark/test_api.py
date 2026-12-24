@@ -235,6 +235,8 @@ def test_can_counters_come_from_the_status_page_and_a_missing_one_is_not_fatal(s
     assert reading.pacer_age_s is None  # nor the age of the snapshot that carries the pacer counters
     fake.counters = COUNTERS | {"status_age_seconds": 2.5}
     assert gimbal.can_counters().pacer_age_s == 2.5
+    fake.counters = COUNTERS | {"status_age_seconds": 2.5, "can_transport": COUNTERS["can_transport"] | {"age_seconds": 0.0}}
+    assert gimbal.can_counters().pacer_age_s == 0.0  # a runtime that reads the counters for each page dates them itself
     fake.counters = {"can_transport": COUNTERS["can_transport"], "encoder_feedback": {"receive": {"received_frames": 6, "unrelated_frames": 0, "receive_errors": 3, "invalid_frames": 2}, "adapter": {"bell": 4}}}
     assert (gimbal.can_counters().rx_errors, gimbal.can_counters().rx_invalid, gimbal.can_counters().adapter_bell) == (3, 2, 4)
     fake.counters = {"can_transport": {}}  # an older runtime without the counters: the observation is secondary

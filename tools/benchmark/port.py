@@ -58,8 +58,9 @@ class CanCounters:
     poll_slots_skipped: int = 0
     poll_timeouts: int = 0
     poll_ambiguous_replies: int = 0
-    # The pacer's counters (f5_stream_frames, relayed_frames, polls_* and poll_slots_skipped) come from a status snapshot the
-    # runtime does not refresh while a path runs: how old it was when served. None when the page did not say (taken as fresh).
+    # The pacer's counters (f5_stream_frames, relayed_frames, polls_* and poll_slots_skipped) were this old when served: 0 on
+    # a runtime that reads them for each page; an older one serves a status snapshot it does not refresh while a path runs.
+    # None when the page did not say (taken as fresh).
     pacer_age_s: float | None = None
 
 

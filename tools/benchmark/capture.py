@@ -173,7 +173,7 @@ class Capture:
 
         At the run's phase boundaries, never on a schedule: they come from the ~85 kB status page and polling it loads the
         Pi. The soak counts only frames its readings place inside the path, so the runner reads right after the start and
-        right before the planned end too. The pacer counters on that page are a snapshot (``pacer_age_s`` dates it).
+        right before the planned end too. ``pacer_age_s`` says how old the pacer counters on that page were.
         """
         reading = self.port.can_counters()
         if reading is not None:

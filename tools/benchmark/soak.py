@@ -142,8 +142,8 @@ def analyze_soak(record: dict[str, Any]) -> dict[str, Any]:
 def _f5_delivery(record: dict[str, Any], wanted: float) -> dict[str, Any]:
     """What the pacer's cumulative frame counter proves about the F5 frames sent between the path's start and planned end.
 
-    A reading shows the counter as it stood ``pacer_age_s`` before its query time ``t``: the status page serves it from a
-    snapshot (a reading without that age is taken as fresh). Frames counted between a reading dated at or after the start
+    A reading shows the counter as it stood ``pacer_age_s`` before its query time ``t``: an older runtime serves
+    it from a stale snapshot (a reading without that age is taken as fresh). Frames counted between a reading dated at or after the start
     and one at or before the end were sent inside the path (``lower``); frames counted between the last reading at or
     before the start and the first at or after the end may have been (``upper``). An ``upper`` short of the need fails the
     path and a ``lower`` that reaches it passes. In between, frames no reading places before, inside or after the path
