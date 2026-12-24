@@ -133,17 +133,19 @@ class StubPort:
 def test_the_guard_knows_the_runtimes_own_fault_state() -> None:
     assert "fault" in FAULT_PATH_STATES and "stopping" in ACTIVE_PATH_STATES
     assert "fault" in (Guard(StubPort("fault")).check() or "")
+    assert "power_off" in (Guard(StubPort("power_off")).check() or "")
     assert Guard(StubPort("complete")).check() is None
     assert preflight(StubPort("stopping")) == ["a planned path is already active"]
 
 
-def test_a_path_that_ends_in_fault_is_an_abort_not_a_finished_run(tmp_path) -> None:
+@pytest.mark.parametrize("end", ["fault", "power_off"])
+def test_a_path_that_fails_is_an_abort_not_a_finished_run(tmp_path, end) -> None:
     class Faulting(SimGimbal):
         def path_state(self):
             state = super().path_state()
-            return "fault" if state == "awaiting_encoder_settle" else state
+            return end if state == "awaiting_encoder_settle" else state
 
-    with pytest.raises(Aborted, match="fault"):
+    with pytest.raises(Aborted, match=end):
         run_benchmark(Faulting(), tmp_path / "f.json", t_ref_s=6.0, points=3, seed=3)
     assert json.loads((tmp_path / "f.json").read_text())["outcome"] == "aborted"
 

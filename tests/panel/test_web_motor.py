@@ -72,6 +72,9 @@ assert.equal(poseGates({{...ready, fresh: false}}, false).canMove, false);
 assert.equal(poseGates({{...ready, path: {{state: 'running'}}}}, false).canMove, false);
 assert.equal(poseGates({{...ready, path: {{state: 'running'}}}}, false).canRetarget, true);
 assert.equal(poseGates({{...ready, path: {{state: 'fault'}}}}, false).faulted, true);
+const recovered = poseGates({{...base, path: {{state: 'fault'}}}}, false);
+assert.equal(recovered.faulted, false, 'a motor power cycle clears the fault with the references; the old path still says how it ended');
+assert.equal(recovered.canCapture, true);
 
 // speed controller: lease + heartbeat, then a stop lock revokes intent and silences the axis
 const {{createSpeedController}} = await load('speed.mjs');

@@ -7,7 +7,7 @@ from contextlib import nullcontext
 from types import SimpleNamespace
 
 import pytest
-from control.motion_api_support import FakeCanSession, bare_api
+from control.motion_api_support import FakeCanSession, _capture_both_position_references, bare_api
 from control_runtime import state_constants, state_power
 from control_runtime.state_helpers import _next_due_position_speed_axis
 from gimbal_control_api import ApiState
@@ -276,3 +276,30 @@ def test_motor_power_observation_time_starts_after_gpio_read(
 
     assert api._motor_power_observed_at == 10.2
     assert api._motion_motor_power_state(now=10.2) == (True, None)
+
+
+@pytest.mark.parametrize(("faulted", "expected"), [(True, "fault"), (False, "power_off")])
+def test_manual_power_off_does_not_turn_an_unfinished_path_into_a_complete_one(faulted: bool, expected: str) -> None:
+    api = bare_api()
+    gpio = {"on": True}
+    api.motor_power = SimpleNamespace(
+        read=lambda: SimpleNamespace(logical_on=gpio["on"]),
+        set=lambda enabled: (
+            gpio.__setitem__("on", enabled)
+            or GpioState(pin=17, physical_level=int(enabled), logical_on=enabled, raw="fake")
+        ),
+    )
+    api._publish_motor_power_observation = lambda _gpio: None
+    api._clear_motion_sample_window = lambda: None
+    api._best_effort_power_cut_can_cleanup = lambda: ([], None)
+    api._motor_power_service = api._build_motor_power_service()
+    _capture_both_position_references(api)
+    path_id = api.set_planned_waypoints([{1: 10.0, 2: 5.0}])["path"]["path_id"]
+    if faulted:
+        api.motion_runtime.fail(1, "drive did not answer")
+
+    assert api.set_motor_power(False, manual_confirmation=True)["status"] == "ok"
+
+    assert gpio["on"] is False
+    path = api.motion_path_status_snapshot()["path"]
+    assert (path["path_id"], path["state"]) == (path_id, expected)

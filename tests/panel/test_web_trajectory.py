@@ -97,6 +97,10 @@ traj.request({{pan: 7, tilt: 2, tRef: 3, rate: 100}});
 await sleep(450);
 assert.equal(traj.state.get().phase, 'idle', 'editing after a finished run returns to live preview');
 assert.deepEqual(traj.state.get().measured, {{}});
+assert.equal(await traj.beginRun(), true);
+traj.observe({{path: {{state: 'power_off'}}, motion: {{1: {{state: 'speed'}}, 2: {{state: 'speed'}}}}}});
+await sleep(100);
+assert.equal(traj.state.get().phase, 'fault', 'a path the power-off ended is not collected any longer');
 console.log('ok');
 process.exit(0);
 """

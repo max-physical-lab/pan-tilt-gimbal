@@ -81,3 +81,26 @@ def _referenced_runtime() -> PlannedMotionRuntime:
             now=0.0,
         )
     return runtime
+
+
+def _run_to_endpoint(runtime: PlannedMotionRuntime, *, now: float) -> tuple[dict[int, int], float]:
+    """Step until both axes wait for their settle feedback; returns the last commanded coordinates and the time."""
+
+    commanded = {node_id: 0 for node_id in (1, 2)}
+    for _ in range(20_000):
+        now += runtime.update_period_seconds
+        for setpoint in runtime.step(runtime.update_period_seconds, now=now):
+            commanded[setpoint.node_id] = setpoint.target_coordinate_counts
+        if all(runtime.state_for_axis(node_id) == "settling" for node_id in (1, 2)):
+            return commanded, now
+    raise AssertionError("the path never reached its endpoint")
+
+
+def _confirm_settled(runtime: PlannedMotionRuntime, coordinates: dict[int, int], *, now: float) -> float:
+    """Feed the still 0x31 readbacks that close a path at ``coordinates``."""
+
+    for _ in range(4):
+        now += 0.1
+        for node_id, counts in coordinates.items():
+            runtime.update_feedback(node_id, coordinate_counts=counts, speed_rpm=0, now=now)
+    return now

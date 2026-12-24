@@ -14,7 +14,8 @@ export function poseGates(snapshot, busy) {
   const pathState = snapshot.path?.state;
   const active = ACTIVE_PATH.has(pathState);
   const retargetable = pathState === 'running';
-  const faulted = FAULT.has(String(pathState || '').toLowerCase())
+  // A motor power cycle clears a fault together with the references; the path keeps saying how it ended.
+  const faulted = (referenced.length > 0 && FAULT.has(String(pathState || '').toLowerCase()))
     || AXIS_IDS.some(id => FAULT.has(String(motion[id]?.state || '').toLowerCase()));
   const axesReady = every(snapshot, (m, axis) => axis.online === true && axis.can_enabled === true);
   const motionReady = every(snapshot, m => m.reference_captured === true && SAFE.has(m.state));

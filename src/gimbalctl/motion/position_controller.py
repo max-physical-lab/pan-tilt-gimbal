@@ -489,16 +489,21 @@ class PositionController:
         for affected_axis in affected:
             axes[affected_axis].fail(error)
 
-    def deactivate(self) -> None:
-        """Forget the route when runtime invalidates all position references."""
+    def deactivate(self, axes: Mapping[int, AxisPositionState]) -> None:
+        """Drop the route because the motor power goes off; the summary keeps how the path ended."""
 
+        if self._coordinated_path_axes is not None:
+            faulted = any(axes[axis].state == "fault" for axis in self._coordinated_path_axes)
+            self._waypoint_terminal_state = "fault" if faulted else "power_off"
         self._waypoint_planner = None
         self._coordinated_path_axes = None
         self._coordinated_path_moving_axes = None
-        self._waypoint_elapsed_seconds = 0.0
-        self._waypoint_terminal_state = "complete"
         self._path_id = None
         self._segment_boundary_times = ()
+
+    def forget_ended_path(self) -> None:
+        """Stop reporting the last path: a new reference starts a new coordinate frame."""
+        self._waypoint_summary = None
 
     def snapshot(self, axis_snapshots: Mapping[str, Mapping[str, Any]]) -> dict[str, Any] | None:
         """Build the path-status portion of the runtime's existing snapshot."""

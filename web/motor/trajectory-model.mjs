@@ -105,7 +105,7 @@ export function createTrajectoryModel({model}) {
     const pathState = snapshot.path?.state;
     const settled = AXIS_IDS.every(id => ['settled', 'ready'].includes(snapshot.motion[id]?.state));
     if (FINISHED.has(pathState) || (pathState == null && settled && t0 != null)) endRun('done');
-    else if (['fault', 'failed', 'error'].includes(pathState)) endRun('fault');
+    else if (['fault', 'failed', 'error', 'power_off'].includes(pathState)) endRun('fault');
   }
 
   /** Re-plan with the last parameters (used after the limits changed). */

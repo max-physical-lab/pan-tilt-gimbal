@@ -86,7 +86,7 @@
 - 位置規劃 API 接受單軸絕對目標與雙軸連續路徑。路徑最多 64 個 Pan/Tilt waypoint；起點與終點停穩，中間點共用時間軸連續通過，只有軸反向時該軸會在該點停下。Pi 依每軸速度、加速度、jerk 與位置範圍規劃，並用 Encoder 與轉速回讀確認到位。
 - Pi 預設以 100 Hz 產生 F5 絕對位置更新；閒置時可透過 API 設定 100 至 2000 Hz 的指定級距。1000 Hz 以上是新的研究候選，尚未經實機資格驗證，設定值不代表實際達成率。API 記錄實際 F5 寫入間隔、CAN 寫入耗時、忙碌 tick 與 missed deadline；運動期間以非阻塞方式輪詢 10 Hz 的 `0x32` 速度回讀，最長等待 250 ms，並記錄成功或逾時樣本的 CAN 往返時間，不會因此中斷位置命令。終點仍以同步 Encoder 和速度回讀確認到位；驅動器速度樣本不是 Encoder 速度的連續高頻量測。
 - 若終點讀回確認速度為零、但 Encoder 殘差仍大於 0.35°，控制器會從最新 Encoder 位置重新規劃最多兩次、每次最多 1° 的修正；修正後仍無法停穩就受控失敗。研究使用相同的 0.35° 位置停穩門檻，並另外保留每次實際誤差供分析。
-- 路徑 API：`POST /api/motion/position/path` 開始路徑或要求同步平滑停止，`GET /api/motion/position/path/status` 讀進度；`POST /api/motion/position/update-rate` 設定閒置更新率；`GET /api/motion/position/speed-trace?axis=1|2` 取得速度回讀 trace。這些操作不出現在控制面板。
+- 路徑 API：`POST /api/motion/position/path` 開始路徑或要求同步平滑停止，`GET /api/motion/position/path/status` 讀進度（路徑結束後 `path.state` 只會是 `complete`、`cancelled`、`fault` 或 `power_off`，定下後不因關閉馬達電源而改寫；擷取新參考點後 `path` 為 `null`）；`POST /api/motion/position/update-rate` 設定閒置更新率；`GET /api/motion/position/speed-trace?axis=1|2` 取得速度回讀 trace。這些操作不出現在控制面板。
 - 控制面板提供每軸靜態目標位置操作，但不提供研究 session 啟動或進度 UI。Phase 1 研究由操作者呼叫 `POST /api/experiment/phase1-rate-study`（舊 `motion-duration-study` 已退役，回 `410 Gone`）；完整實驗流程見 [`gimbal-motion-phase1-study.md`](gimbal-motion-phase1-study.md)。
 - 馬達內部位置迴路依 F5 追蹤軌跡，Encoder 到位讀值是馬達軸量測再依齒輪比換算；它不量測影像穩定，也不能消除齒隙。IMU 約 52 Hz，取樣率不足以評估高於 26 Hz 的振動。
 - 位置參考建立後，速度命令、歸零、CAN 使能切換會被擋下，直到動作結束並明確「回到速度控制」。兩模式不會同時向同一軸送命令；停止按鈕在路徑執行時要求雙軸一起平滑減速。

@@ -115,6 +115,7 @@ class PlannedMotionReferenceManagementMixin:
                 )
 
             self._f5_followers[node_id].reset()
+            self._position_controller.forget_ended_path()
             state.capture_reference(
                 coordinate_counts=coordinate_counts,
                 motor_subdivision=motor_subdivision,

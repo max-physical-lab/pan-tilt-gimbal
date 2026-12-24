@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import pytest
+from motion.motion_runtime_support import _confirm_settled, _referenced_runtime, _run_to_endpoint
 from gimbalctl.motion.runtime import PlannedMotionRuntime
 from gimbalctl.motion.runtime_model import POSITION_F5_ACCELERATION, POSITION_UPDATE_PERIOD_SECONDS, PositionSetpoint
 from gimbalctl.motion.send_trace import PositionWriteAttempt
@@ -618,3 +619,55 @@ def test_motion_snapshot_and_position_trace_schema_order_remain_compatible() -> 
         "monotonic",
         "error",
     )
+
+
+@pytest.mark.parametrize(
+    ("before_power_off", "shown_before", "shown_after"),
+    [
+        ("completed", "complete", "complete"),
+        ("cancelled", "cancelled", "cancelled"),
+        ("faulted", "fault", "fault"),
+        ("running", "running", "power_off"),
+        ("stopping", "stopping", "power_off"),
+        ("settling", "awaiting_encoder_settle", "power_off"),
+    ],
+)
+def test_a_power_off_keeps_the_end_a_path_had_and_ends_an_unfinished_one(
+    before_power_off: str, shown_before: str, shown_after: str
+) -> None:
+    runtime = _referenced_runtime()
+    path_id = runtime.set_waypoints([{1: 10.0, 2: 5.0}], now=0.0)["path"]["path_id"]
+    now = 0.0
+    for _ in range(20):
+        now += runtime.update_period_seconds
+        runtime.step(runtime.update_period_seconds, now=now)
+    if before_power_off == "faulted":
+        runtime.fail(1, "drive did not answer")
+    if before_power_off in {"cancelled", "stopping"}:
+        runtime.request_stop(1, now=now)
+    if before_power_off in {"completed", "cancelled", "settling"}:
+        coordinates, now = _run_to_endpoint(runtime, now=now)
+        if before_power_off != "settling":
+            _confirm_settled(runtime, coordinates, now=now)
+    before = runtime.snapshot()["coordinated_path"]
+    assert before["state"] == shown_before
+
+    for _ in range(2):  # a second power-off finds the same path, already ended
+        runtime.deactivate_all()
+        after = runtime.snapshot()["coordinated_path"]
+        assert after == before | {"state": shown_after}
+        assert after["path_id"] == path_id
+
+
+def test_a_new_reference_forgets_the_path_flown_from_the_old_one() -> None:
+    runtime = _referenced_runtime()
+    runtime.set_waypoints([{1: 10.0, 2: 5.0}], now=0.0)
+    runtime.fail(1, "drive did not answer")
+    with pytest.raises(ValueError, match="cannot capture"):
+        runtime.capture_reference(1, coordinate_counts=0, speed_rpm=0, now=0.1)
+    assert runtime.snapshot()["coordinated_path"]["state"] == "fault"
+
+    runtime.deactivate_all()
+    assert runtime.snapshot()["coordinated_path"]["state"] == "fault"
+    runtime.capture_reference(1, coordinate_counts=0, speed_rpm=0, now=0.2)
+    assert runtime.snapshot()["coordinated_path"] is None

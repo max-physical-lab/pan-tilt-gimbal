@@ -233,7 +233,7 @@ class PlannedMotionDiagnosticsMixin:
         """Invalidate queued setpoints before a manual supply/drive transition."""
 
         with self._lock:
-            self._position_controller.deactivate()
+            self._position_controller.deactivate(self._axes)
             for state in self._axes.values():
                 state.deactivate()
 
