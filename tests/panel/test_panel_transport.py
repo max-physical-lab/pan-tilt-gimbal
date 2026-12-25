@@ -4,19 +4,18 @@ import gzip
 import json
 import threading
 from contextlib import contextmanager
-from http import HTTPStatus
 from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
 from tools import gimbal_panel
-from waiting import LONGER_THAN_A_STOP, join
+from waiting import LONGER_THAN_A_STOP, join, wait_until
 
 
 class CountingUpstream(ThreadingHTTPServer):
     def __init__(self) -> None:
-        self.connections = 0
+        self.connections = self.closed = 0
         self.requests: list[tuple[str, str]] = []
         super().__init__(("127.0.0.1", 0), UpstreamHandler)
 
@@ -24,6 +23,10 @@ class CountingUpstream(ThreadingHTTPServer):
         request = super().get_request()
         self.connections += 1
         return request
+
+    def shutdown_request(self, request):
+        super().shutdown_request(request)
+        self.closed += 1
 
 
 class UpstreamHandler(BaseHTTPRequestHandler):
@@ -95,8 +98,9 @@ def test_proxied_requests_reuse_one_upstream_connection_and_clients_get_gzip_and
         connection.request("POST", "/api/motion/limits", body=b"{}", headers={"Content-Type": "application/json"})
         assert connection.getresponse().read() == b'{"status":"ok"}'
         assert [method for method, _ in upstream.requests].count("POST") == 1
-        assert upstream.connections == 1
+        assert upstream.connections == 1 and upstream.closed == 0
         connection.close()
+        wait_until(lambda: upstream.closed == 1)  # the browser left: its upstream connection goes with it
 
 
 def test_static_assets_are_compressed_and_revalidated() -> None:
@@ -134,16 +138,16 @@ def test_a_stale_kept_connection_is_retried_for_get_but_not_for_post() -> None:
         assert pool.request("GET", base + "/b", None, {}, 2)[0] == 200
         assert upstream.connections == 2
         # The server drops the kept connection; GET retries transparently.
-        for connection, _ in pool._local.connections.values():
+        for connection, _ in pool._connections.values():
             connection.sock.close()
         assert pool.request("GET", base + "/c", None, {}, 2)[0] == 200
-        for connection, _ in pool._local.connections.values():
+        for connection, _ in pool._connections.values():
             connection.sock.close()
         with pytest.raises(OSError):
             pool.request("POST", base + "/d", b"{}", {"Content-Type": "application/json"}, 2)
         assert ("POST", "/d") not in upstream.requests
     finally:
+        pool.close()
         upstream.shutdown()
         upstream.server_close()
         join(thread)
-    assert HTTPStatus(200)

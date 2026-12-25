@@ -15,7 +15,6 @@ import re
 import stat
 import struct
 import sys
-import threading
 import time
 import ipaddress
 from http import HTTPStatus
@@ -239,7 +238,7 @@ def _gzip_bytes(body: bytes) -> bytes:
 
 
 class UpstreamPool:
-    """Keep-alive connections to the Pi services, one set per proxy thread.
+    """One browser connection's keep-alive connections to the Pi services, closed with it.
 
     ``urlopen`` opened a new TCP connection for every proxied request. A kept
     connection is dropped after ``UPSTREAM_IDLE_SECONDS`` (the API closes idle
@@ -248,16 +247,19 @@ class UpstreamPool:
     """
 
     def __init__(self, clock=time.monotonic) -> None:
-        self._local = threading.local()
+        self._connections: dict[tuple[str, str], tuple[http.client.HTTPConnection, float]] = {}
         self._clock = clock
+
+    def close(self) -> None:
+        for connection, _used_at in self._connections.values():
+            connection.close()
 
     def request(self, method: str, target: str, body: bytes | None, headers: dict[str, str], timeout: float):
         parts = urlsplit(target)
         key = (parts.scheme, parts.netloc)
-        connections = self._local.__dict__.setdefault("connections", {})
         path = parts.path + (f"?{parts.query}" if parts.query else "")
         for attempt in (0, 1):
-            entry = connections.pop(key, None)
+            entry = self._connections.pop(key, None)
             reused = False
             if entry is not None and self._clock() - entry[1] < UPSTREAM_IDLE_SECONDS:
                 connection, reused = entry[0], True
@@ -283,17 +285,22 @@ class UpstreamPool:
             if response.will_close:
                 connection.close()
             else:
-                connections[key] = (connection, self._clock())
+                self._connections[key] = (connection, self._clock())
             return response.status, response.headers, data
         raise OSError("upstream request failed")  # pragma: no cover - loop always returns or raises
-
-
-UPSTREAM = UpstreamPool()
 
 
 class Handler(BaseHTTPRequestHandler):
     server_version = "Pan-Tilt GimbalPanel/0.1"
     protocol_version = "HTTP/1.1"
+
+    def setup(self) -> None:
+        super().setup()
+        self.upstream = UpstreamPool()
+
+    def finish(self) -> None:
+        self.upstream.close()
+        super().finish()
 
     def do_GET(self) -> None:  # noqa: N802
         if not self._request_allowed(mutation=False):
@@ -445,7 +452,7 @@ class Handler(BaseHTTPRequestHandler):
                 request_headers[header] = value
         try:
             proxy_timeout = 25 if method == "POST" and parts.path == "/api/camera/power" else 8  # the answer waits for the stream
-            upstream_status, upstream_headers, response_body = UPSTREAM.request(
+            upstream_status, upstream_headers, response_body = self.upstream.request(
                 method, target, body, request_headers, proxy_timeout
             )
             self._bytes(
