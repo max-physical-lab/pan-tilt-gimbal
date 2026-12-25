@@ -86,6 +86,7 @@ def test_operator_t_ref_path_is_one_coupled_request_and_reports_scale_diagnostic
                     "waypoints": [{"pan_degrees": 10, "tilt_degrees": 20}],
                     "t_ref_seconds": 0.2,
                     "update_rate_hz": 500,
+                    "encoder_poll_hz": 100,
                 }
             ).encode(),
             headers=_mutation_headers(),
@@ -99,6 +100,7 @@ def test_operator_t_ref_path_is_one_coupled_request_and_reports_scale_diagnostic
         assert calls[0][0] == [{1: 10.0, 2: 20.0}]
         assert calls[0][1] == pytest.approx(expected_duration)
         assert result["path"]["duration_seconds"] == pytest.approx(expected_duration)
+        assert result["encoder_poll_hz"] == 100
         elapsed = 0.0
         for progress in (0.13, 0.37, 0.64, 0.91):
             next_elapsed = expected_duration * progress
@@ -296,6 +298,7 @@ def test_operator_path_cancel_rejects_additional_fields_without_cancelling() -> 
         ({"t_ref_seconds": True}, "t_ref_seconds"),
         ({"t_ref_seconds": 1, "update_rate_hz": 501}, "update_rate_hz"),
         ({"t_ref_seconds": 1, "update_rate_hz": True}, "update_rate_hz"),
+        ({"t_ref_seconds": 1, "encoder_poll_hz": 150}, "encoder_poll_hz"),
         (
             {
                 "t_ref_seconds": 1,

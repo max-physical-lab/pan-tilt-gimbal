@@ -62,7 +62,7 @@ from gimbalctl.motion.studies.duration_archive import MotionDurationStudyArchive
 from gimbalctl.motion.runtime import PlannedMotionRuntime  # noqa: E402
 from gimbalctl.motion.value_types import CommandRefused  # noqa: E402
 from gimbalctl.service.release_identity import runtime_release_identity  # noqa: E402
-import gimbal_camera_host  # noqa: E402
+from gimbal_camera_host import CAMERA_STATUS_CACHE, set_camera_power  # noqa: E402
 from control_runtime.control_event_journal import ControlEventJournal  # noqa: E402
 
 from control_runtime.state_can_transport import ApiStateCanTransportMixin  # noqa: E402
@@ -80,7 +80,6 @@ from control_runtime.state_constants import (  # noqa: E402
     MOTOR_POWER_GPIO,
     SPEED_ACCELERATION,
     SPEED_LEASE_SECONDS,
-    _CAMERA_STATUS_CACHE,
 )
 from control_runtime.state_diagnostics import _read_system_health  # noqa: E402
 from control_runtime.state_experiment_capture import ApiStateExperimentCaptureMixin  # noqa: E402
@@ -94,7 +93,6 @@ from control_runtime.state_helpers import (  # noqa: E402
     _parse_path_rates,
     _parse_t_ref_seconds,
     _validate_axis,
-    set_camera_power,
 )
 from control_runtime.state_motion_loop import ApiStateMotionLoopMixin  # noqa: E402
 from control_runtime.state_motor_status import ApiStateMotorStatusMixin  # noqa: E402
@@ -165,7 +163,7 @@ class ApiState(
     ApiStateShutdownMixin,
     ApiStateMotorStatusMixin,
 ):
-    def __init__(self, *, channel: str | None = None, safe_start: bool = True) -> None:
+    def __init__(self, *, channel: str | None = None) -> None:
         self.runtime_identity = runtime_release_identity()
         self._mutation_idempotency = MutationIdempotencyGate(
             self.runtime_identity["process_instance_id"]
@@ -346,15 +344,7 @@ class ApiState(
         )
         # Startup recovery can publish a stop-tail trace; initialize its
         # synchronization primitives and worker handles before invoking it.
-        if safe_start:
-            self._safe_stop_on_start()
-        else:
-            self._record_event(
-                "control_owner_handoff_started",
-                source="startup_guard",
-                reason="preflighted_one_time_handoff_without_motor_commands",
-                details={"gpio17_changed": False, "can_command_sent": False},
-            )
+        self._safe_stop_on_start()
         self._safety_thread.start()
         self._motor_power_thread.start()
         self._motion_control_thread.start()
@@ -597,9 +587,6 @@ class ApiState(
             "reason": "fan_control_is_owned_by_gimbal_fan_api",
             "meaning": "use the separate Pi board-cooling fan API",
         }
-
-
-CameraStatusCache = gimbal_camera_host.CameraStatusCache
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -869,25 +856,14 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         self._active_request_id = idempotency_key
-        gate = getattr(self.state, "_mutation_idempotency", None)
-        if gate is None:
-            self._json(
-                HTTPStatus.SERVICE_UNAVAILABLE,
-                {"status": "error", "message": "mutation idempotency gate is unavailable"},
-            )
-            return
+        gate = self.state._mutation_idempotency
         try:
-            decision = gate.begin(
-                idempotency_key,
-                path,
-                payload,
-                lambda status, body: {"http_status": status, "body": body},
-            )
+            decision = gate.begin(idempotency_key, path, payload)
         except (TypeError, ValueError) as error:
             self._json(HTTPStatus.BAD_REQUEST, {"status": "error", "error": type(error).__name__, "message": str(error)})
             return
         if decision.response is not None:
-            self._write_cached_mutation_response(decision.response)
+            self._json(HTTPStatus(decision.response["http_status"]), decision.response["body"])
             return
 
         claim = decision.claim
@@ -915,17 +891,6 @@ class Handler(BaseHTTPRequestHandler):
         response = {"http_status": int(status), "body": body}
         gate.finish(claim, response)
         original_json(status, body)
-
-    def _write_cached_mutation_response(self, response: Any) -> None:
-        if not isinstance(response, dict) or not isinstance(response.get("body"), dict):
-            self._json(HTTPStatus.BAD_GATEWAY, {"status": "error", "message": "cached mutation response is invalid"})
-            return
-        try:
-            status = HTTPStatus(response["http_status"])
-        except (KeyError, TypeError, ValueError):
-            self._json(HTTPStatus.BAD_GATEWAY, {"status": "error", "message": "cached mutation status is invalid"})
-            return
-        self._json(status, response["body"])
 
     @staticmethod
     def _resolve_idempotency_key(headers: Any) -> str:
@@ -995,14 +960,11 @@ class Handler(BaseHTTPRequestHandler):
                 "/api/motor/enable",
             }:
                 node_id = int(payload.get("node_id"))
-                canonical_rate = None
                 speed_rpm = None
                 if path in {"/api/motor/speed", "/api/motor/speed/heartbeat"}:
                     if "angular_velocity_rad_s" in payload:
                         if "speed_rpm" in payload:
-                            raise ValueError(
-                                "send angular_velocity_rad_s or legacy speed_rpm, not both"
-                        )
+                            raise ValueError("send angular_velocity_rad_s or speed_rpm, not both")
                         canonical_rate = payload["angular_velocity_rad_s"]
                         f6_command = platform_rad_s_to_f6(node_id, canonical_rate)
                         speed_rpm = f6_command.motor_rpm
@@ -1019,28 +981,24 @@ class Handler(BaseHTTPRequestHandler):
 
                 def command() -> dict[str, Any]:
                     if path == "/api/motor/speed":
-                        if canonical_rate is not None:
-                            return self.state.set_platform_angular_velocity_rad_s(
-                                node_id,
-                                canonical_rate,
-                                request_id=self._active_request_id,
-                                client=client,
-                                f6_command=f6_command,
-                                start_by=start_by,
-                                operator_claim=payload.get("operator_claim"),
-                            )
-                        raise ValueError("speed request was not normalized")
+                        return self.state.set_platform_angular_velocity_rad_s(
+                            node_id,
+                            canonical_rate,
+                            request_id=self._active_request_id,
+                            client=client,
+                            f6_command=f6_command,
+                            start_by=start_by,
+                            operator_claim=payload.get("operator_claim"),
+                        )
                     if path == "/api/motor/speed/claim":
                         return self.state.claim_speed_operator(node_id, replaces=payload["replaces"], start_by=start_by)
                     if path == "/api/motor/speed/heartbeat":
-                        if canonical_rate is not None:
-                            return self.state.renew_platform_speed_lease_rad_s(
-                                node_id,
-                                canonical_rate,
-                                int(payload.get("lease_generation")),
-                                f6_command=f6_command,
-                            )
-                        raise ValueError("heartbeat request was not normalized")
+                        return self.state.renew_platform_speed_lease_rad_s(
+                            node_id,
+                            canonical_rate,
+                            int(payload.get("lease_generation")),
+                            f6_command=f6_command,
+                        )
                     if path == "/api/motor/stop":
                         return self.state.stop(node_id)
                     if path == "/api/motor/zero":
@@ -1333,7 +1291,7 @@ def _close_state_with_auto_return_retry(
     timeout: float = API_SHUTDOWN_AUTO_RETURN_RETRY_SECONDS,
     retry_interval: float = API_SHUTDOWN_AUTO_RETURN_RETRY_INTERVAL_SECONDS,
 ) -> None:
-    """Retry acknowledged 0x01 disable while the legacy owner still has RX."""
+    """Retry acknowledged 0x01 disable while the CAN owner still has RX."""
 
     # Runtime/worker shutdown is intentionally allowed to take longer than the
     # CAN-owner retry window. Start that window only after the first full close
@@ -1365,7 +1323,7 @@ def main() -> int:
     sys.setswitchinterval(GIL_SWITCH_INTERVAL_SECONDS)
     server = ThreadingHTTPServer((args.host, args.port), Handler)
     server.state = ApiState(channel=args.channel)  # type: ignore[attr-defined]
-    _CAMERA_STATUS_CACHE.start()
+    CAMERA_STATUS_CACHE.start()
     print(f"SERVO42D gimbal API listening on http://{args.host}:{args.port}", flush=True)
     previous_sigterm_handler = signal.signal(signal.SIGTERM, _handle_sigterm)
     try:
@@ -1377,7 +1335,7 @@ def main() -> int:
             _close_state_with_auto_return_retry(server.state)  # type: ignore[attr-defined]
         finally:
             server.server_close()
-            _CAMERA_STATUS_CACHE.close()
+            CAMERA_STATUS_CACHE.close()
             signal.signal(signal.SIGTERM, previous_sigterm_handler)
     return 0
 

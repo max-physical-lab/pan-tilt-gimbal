@@ -42,7 +42,7 @@ def test_motor_api_does_not_claim_live_fan_state_or_control_ownership() -> None:
     assert fan["control_owner"] == "pan-tilt-gimbal-fan-api"
 
 
-def test_legacy_motor_api_fan_command_is_blocked_without_claiming_success() -> None:
+def test_motor_api_fan_command_is_blocked_without_claiming_success() -> None:
     result = bare_state().set_fan(False)
 
     assert result["status"] == "blocked"

@@ -16,7 +16,7 @@ class MotionReadbackCycleStatus(StrEnum):
 class MotionFeedbackCycle:
     """One per-axis owner read cycle with independently timestamped replies.
 
-    The encoder and speed replies are correlated because the same monolithic
+    The encoder and speed replies are correlated because the same CAN
     owner issued both requests under its serialized CAN control transaction.
     Receive timestamps originate at the dispatcher, not at a later snapshot.
     A partial/failed record retains whichever response was actually observed.

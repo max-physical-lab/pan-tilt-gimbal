@@ -42,7 +42,12 @@ def test_api_client_preserves_owner_interlock_retry_and_emergency_stop_contracts
 
       responses.push(response({status: 'ok'}));
       await client.call('/api/camera/power', {method: 'POST', body: '{"enabled":true}'});
-      assert.match(calls.at(-1).options.headers.get('Idempotency-Key'), /^camera\./);
+      assert.equal(calls.at(-1).options.headers.get('Idempotency-Key'), null);
+
+      client.observeStatus({status: 'ok', _client_rtt_ms: 20, gimbal: {control_owner_instance_id: 'a'.repeat(32)}});
+      client.emergencyStopAll();
+      await assert.rejects(client.call('/api/motor/stop', {method: 'POST', body: '{}'}), /控制服務狀態尚未就緒/);
+      assert.equal(calls.length, 1, 'an owner without its clock cannot stamp a key');
 
       const owner = 'a'.repeat(32);
       client.observeStatus({
@@ -85,10 +90,12 @@ def test_api_client_preserves_owner_interlock_retry_and_emergency_stop_contracts
       const stamp = parseInt(calls.at(-1).options.headers.get('Idempotency-Key').split('.')[1], 36);
       assert.ok(Math.abs(stamp - Date.now()) < 500, `stamped ${stamp - Date.now()} ms off`);
 
-      const legacy = createGimbalControlApiClient({fetchImpl: async () => response({status: 'ok'})});
-      legacy.observeStatus({status: 'ok', gimbal: {}});
-      await legacy.call('/api/motor/stop', {method: 'POST', body: '{}'});
-      legacy.emergencyStopAll();
+      const restarted = 'b'.repeat(32);
+      responses.push(response({error: 'stale_control_owner', retry_requires_new_key: true, control_owner_instance_id: restarted}, 409));
+      await assert.rejects(client.call('/api/motor/zero', {method: 'POST', body: '{"node_id":1}'}), /再次操作會建立新識別碼/);
+      responses.push(response({status: 'ok'}));
+      await client.call('/api/motor/zero', {method: 'POST', body: '{"node_id":1}'});
+      assert.match(calls.at(-1).options.headers.get('Idempotency-Key'), new RegExp(`^${restarted}\\.`));
     """
     result = subprocess.run(
         [shutil.which("node") or "node", "--input-type=module", "-e", script, str(CLIENT)],

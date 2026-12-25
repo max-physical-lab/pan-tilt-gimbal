@@ -88,7 +88,7 @@ class ApiStatePositionReferenceMixin:
         return {"status": "ok", "motion": result}
 
     def read_motor_subdivision(self, node_id: int) -> dict[str, Any]:
-        """Read subdivision through the monolithic CAN owner while the drive is relaxed."""
+        """Read subdivision through the CAN owner while the drive is relaxed."""
 
         _validate_axis(node_id)
         if not self.motor_power.read().logical_on:
@@ -437,7 +437,7 @@ class ApiStatePositionReferenceMixin:
                             return HTTPStatus.SERVICE_UNAVAILABLE, {
                                 "status": "error",
                                 "node_id": node_id,
-                                "reason": "monolithic_can_owner_not_running",
+                                "reason": "can_owner_not_running",
                                 "outcome_unknown": False,
                             }
                         try:

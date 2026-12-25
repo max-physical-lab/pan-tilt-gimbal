@@ -13,7 +13,7 @@ import gimbal_control_api as control_api_module
 import pytest
 from control.control_safety_support import bare_state
 from control.motion_api_support import TEST_CONTROL_OWNER_ID, _serve_api, _status_api, bare_api
-from control_runtime import state_diagnostics, state_helpers, state_motion_loop, state_status_health
+from control_runtime import state_diagnostics, state_motion_loop, state_status_health
 from gimbal_control_api import ApiState
 from gimbalctl.hardware.gpio import GpioState
 from gimbalctl.motion.runtime import PlannedMotionRuntime
@@ -47,7 +47,6 @@ def test_status_snapshot_exposes_owner_epoch_and_clock(monkeypatch) -> None:
 
     api.status_snapshot = lambda: dict(snapshot)
     api._status_response_cache = control_api_module.StatusResponseCache(api._build_status_response, ttl_seconds=0.0)
-    monkeypatch.setattr(state_helpers, "camera_status", lambda: {})
     server, thread, base_url = _serve_api(api)
     try:
         with urlopen(f"{base_url}/api/status", timeout=LONGER_THAN_A_STOP) as response:
@@ -195,7 +194,7 @@ def test_status_is_built_once_for_many_pollers_and_served_with_etag_and_gzip(mon
     import gzip
     from http.client import HTTPConnection
 
-    api, builds = _status_api(monkeypatch)
+    api, builds = _status_api()
     server, thread, base_url = _serve_api(api)
     try:
         host, port = base_url.removeprefix("http://").split(":")
@@ -227,7 +226,7 @@ def test_status_is_built_once_for_many_pollers_and_served_with_etag_and_gzip(mon
 
 
 def test_events_and_mutations_invalidate_the_shared_status(monkeypatch) -> None:
-    api, builds = _status_api(monkeypatch, pad=10)
+    api, builds = _status_api(pad=10)
     api.status_response()
     api.status_response()
     assert len(builds) == 1
@@ -239,7 +238,7 @@ def test_events_and_mutations_invalidate_the_shared_status(monkeypatch) -> None:
 def test_a_published_status_sweep_and_the_post_mutation_placeholder_both_invalidate_the_cache(monkeypatch) -> None:
     import threading
 
-    api, builds = _status_api(monkeypatch, pad=10)
+    api, builds = _status_api(pad=10)
     api._status_lock = threading.Lock()
     api._status_wakeup = threading.Event()
     api._initial_status = lambda: {"status_refreshing": True}

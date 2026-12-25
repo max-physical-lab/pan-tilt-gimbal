@@ -38,9 +38,29 @@ def test_camera_host_adapter_has_no_can_imports() -> None:
     assert not any("motor" in name.casefold() for name in imported)
 
 
+@pytest.mark.parametrize(
+    ("answer", "state"),
+    [
+        ("LoadState=loaded\nActiveState=inactive\n", "inactive"),
+        ("LoadState=loaded\nActiveState=active\n", "active"),
+        ("LoadState=loaded\nActiveState=failed\n", "failed"),
+        ("LoadState=not-found\nActiveState=inactive\n", "not-found"),
+        ("", "error: no answer"),
+    ],
+)
+def test_a_missing_camera_service_is_not_reported_as_switched_off(monkeypatch: pytest.MonkeyPatch, answer: str, state: str) -> None:
+    monkeypatch.setattr(
+        camera_host.subprocess,
+        "run",
+        lambda command, **_kwargs: subprocess.CompletedProcess(command, 0, answer, "no answer\n"),
+    )
+    assert camera_host._camera_service_state() == state
+
+
 def test_camera_power_starts_service_waits_for_stream_and_refreshes_status(monkeypatch: pytest.MonkeyPatch) -> None:
     commands: list[list[str]] = []
     cache = FakeCache(enabled=True)
+    monkeypatch.setattr(camera_host, "CAMERA_STATUS_CACHE", cache)
 
     def run(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
         commands.append(command)
@@ -50,7 +70,7 @@ def test_camera_power_starts_service_waits_for_stream_and_refreshes_status(monke
     monkeypatch.setattr(camera_host.subprocess, "run", run)
     monkeypatch.setattr(camera_host, "_wait_camera_stream_ready", lambda: ready.append(True))
 
-    result = camera_host.set_camera_power(True, status_cache=cache)  # type: ignore[arg-type]
+    result = camera_host.set_camera_power(True)
 
     assert commands == [["/usr/bin/sudo", "-n", "/usr/bin/systemctl", "start", camera_host.CAMERA_SERVICE]]
     assert ready == [True]
@@ -62,6 +82,7 @@ def test_camera_power_starts_service_waits_for_stream_and_refreshes_status(monke
 def test_camera_power_stops_service_without_waiting_for_stream(monkeypatch: pytest.MonkeyPatch) -> None:
     commands: list[list[str]] = []
     cache = FakeCache(enabled=False)
+    monkeypatch.setattr(camera_host, "CAMERA_STATUS_CACHE", cache)
     monkeypatch.setattr(
         camera_host.subprocess,
         "run",
@@ -69,7 +90,7 @@ def test_camera_power_stops_service_without_waiting_for_stream(monkeypatch: pyte
     )
     monkeypatch.setattr(camera_host, "_wait_camera_stream_ready", lambda: pytest.fail("stop must not wait for stream"))
 
-    result = camera_host.set_camera_power(False, status_cache=cache)  # type: ignore[arg-type]
+    result = camera_host.set_camera_power(False)
 
     assert commands == [["/usr/bin/sudo", "-n", "/usr/bin/systemctl", "stop", camera_host.CAMERA_SERVICE]]
     assert cache.refresh_calls == 1
@@ -81,6 +102,7 @@ def test_camera_start_readiness_failure_stops_service_and_preserves_error(
 ) -> None:
     commands: list[list[str]] = []
     cache = FakeCache(enabled=False)
+    monkeypatch.setattr(camera_host, "CAMERA_STATUS_CACHE", cache)
     monkeypatch.setattr(
         camera_host.subprocess,
         "run",
@@ -93,7 +115,7 @@ def test_camera_start_readiness_failure_stops_service_and_preserves_error(
     )
 
     with pytest.raises(camera_host.GpioError, match="stream not ready") as error:
-        camera_host.set_camera_power(True, status_cache=cache)  # type: ignore[arg-type]
+        camera_host.set_camera_power(True)
 
     assert type(error.value).__name__ == "GpioError"
     assert commands == [

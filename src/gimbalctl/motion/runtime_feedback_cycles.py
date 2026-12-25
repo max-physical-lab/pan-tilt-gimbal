@@ -56,5 +56,5 @@ class PlannedMotionFeedbackCycleMixin:
                 "latest_read_cycle_id": self._feedback_cycle_sequence[node_id],
                 "dropped_cycles": max(0, first_available - 1),
                 "cycles": [row.as_dict() for row in selected],
-                "sample_source": "single monolithic CAN owner; fresh SERVO42D 0x31 and 0x32 transactions",
+                "sample_source": "single CAN owner; fresh SERVO42D 0x31 and 0x32 transactions",
             }

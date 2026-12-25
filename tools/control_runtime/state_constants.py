@@ -4,8 +4,6 @@ from __future__ import annotations
 
 from pathlib import Path
 
-import gimbal_camera_host
-
 
 AXES = {
     1: {"node_id": 1, "name": "Pan / 水平"},
@@ -122,4 +120,3 @@ EXPERIMENT_CAN_WRITE_TIMEOUT = 0.020
 EXPERIMENT_CAN_READ_TIMEOUT = 0.020
 EXPERIMENT_CAPTURE_COMMAND_TIMEOUT = 3.0
 EXPERIMENT_CAPTURE_POLL_SECONDS = 0.010
-_CAMERA_STATUS_CACHE = gimbal_camera_host.CAMERA_STATUS_CACHE

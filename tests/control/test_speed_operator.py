@@ -4,25 +4,19 @@ from __future__ import annotations
 
 import json
 import time
-from io import BytesIO
-from pathlib import Path
 from types import SimpleNamespace
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
-import gimbal_control_core as core
 import pytest
 from control.control_safety_support import speed_state_with_fake_bus
-from control.motion_api_support import TEST_CONTROL_OWNER_ID, _capture_both_position_references, _mutation_headers, _serve_api
-from gimbalctl.service.control_rpc import RPC_SCHEMA, UnixJsonRpcServer
+from control.motion_api_support import _capture_both_position_references, _mutation_headers, _serve_api
+from gimbalctl.motion.speed_units import motor_rpm_to_platform_rad_s
 from waiting import LONGER_THAN_A_STOP
-
-OPERATIONS = {"/api/motor/speed": "motor.speed", "/api/motor/speed/claim": "motor.speed_claim",
-              "/api/motor/speed/heartbeat": "motor.speed_heartbeat", "/api/motor/stop": "motor.stop"}
 
 
 class Axis:
-    """Axis 1 behind a real boundary, idempotency gate included, with a bus that counts the speeds written to it."""
+    """Axis 1 behind the real HTTP handler, idempotency gate included, with a bus that counts the speeds written to it."""
 
     def __init__(self) -> None:
         self.writes: list[int] = []
@@ -33,24 +27,19 @@ class Axis:
         self.state._record_event = lambda *_args, **_kwargs: None
         self.state.invalidate_status_response = self.state.request_status_refresh = lambda: None
         self.state.position_control_service = self.state._build_position_control_service()
+        self.server, _thread, self.url = _serve_api(self.state)
 
     def claim(self, replaces: str | None, key: str | None = None, wait: float = 30) -> dict:
         return self.send("/api/motor/speed/claim", {"replaces": replaces, "wait_seconds": wait}, key)
 
     def speed(self, claim: str | None, rpm: int = 12, key: str | None = None) -> dict:
-        return self.send("/api/motor/speed", {"speed_rpm": rpm, "wait_seconds": 30, "operator_claim": claim}, key)
+        return self.send("/api/motor/speed", {**rate(rpm), "wait_seconds": 30, "operator_claim": claim}, key)
 
     def heartbeat(self, generation: int) -> str:
-        return self.send("/api/motor/speed/heartbeat", {"speed_rpm": 12, "lease_generation": generation})["status"]
+        return self.send("/api/motor/speed/heartbeat", {**rate(12), "lease_generation": generation})["status"]
 
     def held(self) -> str | None:
         return self.state._speed_safety_payload()["axes"]["1"]["operator_claim"]
-
-
-class HttpAxis(Axis):
-    def __init__(self) -> None:
-        super().__init__()
-        self.server, _thread, self.url = _serve_api(self.state)
 
     def send(self, path: str, body: dict, key: str | None = None) -> dict:
         headers = _mutation_headers() | ({"Idempotency-Key": key} if key else {})
@@ -65,30 +54,17 @@ class HttpAxis(Axis):
         self.server.server_close()
 
 
-class RpcAxis(Axis):
-    def __init__(self) -> None:
-        super().__init__()
-        identity = {"process_instance_id": TEST_CONTROL_OWNER_ID}
-        self.server = UnixJsonRpcServer(Path("/nonexistent"), core.ControlOperations(self.state, identity), runtime_identity=identity)
-
-    def send(self, path: str, body: dict, key: str | None = None) -> dict:
-        request = {"schema": RPC_SCHEMA, "request_id": key or new_key(), "operation": OPERATIONS[path], "payload": {"node_id": 1, **body}}
-        out = BytesIO()
-        self.server._handle_connection(BytesIO(json.dumps(request).encode() + b"\n"), out)
-        reply = json.loads(out.getvalue())
-        return {"http": reply["http_status"], **reply["body"]}
-
-    def close(self) -> None:
-        pass
+def rate(motor_rpm: int) -> dict[str, float]:
+    return {"angular_velocity_rad_s": motor_rpm_to_platform_rad_s(1, motor_rpm)}
 
 
 def new_key() -> str:
     return _mutation_headers()["Idempotency-Key"]
 
 
-@pytest.fixture(params=[HttpAxis, RpcAxis])
-def axis(request: pytest.FixtureRequest):
-    axis = request.param()
+@pytest.fixture()
+def axis():
+    axis = Axis()
     yield axis
     axis.close()
 
@@ -145,6 +121,12 @@ def test_an_operator_keeps_the_axis_through_their_own_zero_speed(axis) -> None:
     a = axis.claim(None)["operator_claim"]
     assert [axis.speed(a, rpm)["status"] for rpm in (12, 0, -7)] == ["ok"] * 3
     assert axis.writes == [12, 0, 7]
+
+
+def test_a_speed_in_two_units_at_once_writes_nothing(axis) -> None:
+    a = axis.claim(None)["operator_claim"]
+    both = axis.send("/api/motor/speed", {**rate(12), "speed_rpm": 12, "wait_seconds": 30, "operator_claim": a})
+    assert both["http"] == 400 and axis.writes == []
 
 
 def _stop(axis) -> None:

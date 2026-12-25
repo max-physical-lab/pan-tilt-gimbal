@@ -1,6 +1,6 @@
 """Deadline-exact CAN transmission from a dedicated child process.
 
-The monolithic API streams SERVO42D 0xF5 targets from a Python thread that
+The control API streams SERVO42D 0xF5 targets from a Python thread that
 shares one GIL with the HTTP, status and CAN RX threads. On Lyra
 (2026-10-07/08) its 500 Hz frames left at 2, 4 or 6 ms intervals (p90 3.9 ms,
 max 9 ms): the loop skipped whole ticks. The drive holds each speed field until

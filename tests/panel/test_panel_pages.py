@@ -5,7 +5,7 @@ import re
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from urllib.error import HTTPError
-from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
+from urllib.request import Request, urlopen
 
 import pytest
 
@@ -59,22 +59,6 @@ def test_the_system_overview_is_the_home_page() -> None:
             with urlopen(base + path, timeout=LONGER_THAN_A_STOP) as response:
                 assert response.headers["Content-Type"].startswith("text/html")
                 assert response.read() == expected
-
-
-def test_bookmarked_v2_urls_redirect_to_the_current_paths() -> None:
-    class NoFollow(HTTPRedirectHandler):
-        def redirect_request(self, *args, **kwargs):  # noqa: ANN002, ANN003
-            return None
-
-    with running_server(PanelHandler) as panel:
-        base = f"http://127.0.0.1:{panel.server_port}"
-        with pytest.raises(HTTPError) as error:
-            build_opener(NoFollow).open(base + "/v2/motor.html", timeout=LONGER_THAN_A_STOP)
-        assert error.value.code == 308
-        assert error.value.headers["Location"] == "/motor.html"
-        with pytest.raises(HTTPError) as missing:
-            urlopen(base + "/v2/nothing.html", timeout=LONGER_THAN_A_STOP)
-        assert missing.value.code == 404
 
 
 def test_cooling_api_and_stream_go_to_the_fan_service() -> None:

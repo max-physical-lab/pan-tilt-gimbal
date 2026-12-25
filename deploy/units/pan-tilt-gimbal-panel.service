@@ -10,7 +10,7 @@ Type=simple
 User=chenliangyu
 WorkingDirectory=/opt/pan-tilt-gimbal/current
 Environment=PYTHONUNBUFFERED=1
-ExecStart=/usr/bin/python3 /opt/pan-tilt-gimbal/current/tools/gimbal_panel.py --host 127.0.0.1 --port 8787 --pi-url http://100.99.30.38:8765 --fan-url http://100.99.30.38:8766 --camera-url http://100.99.30.38:8889 --host-camera --expected-origin https://lyra-monitor.tail8c391d.ts.net --expected-host lyra-monitor.tail8c391d.ts.net --expected-host lyra-monitor.tail8c391d.ts.net:443 --expected-host 127.0.0.1:8787 --expected-host localhost:8787
+ExecStart=/usr/bin/python3 /opt/pan-tilt-gimbal/current/tools/gimbal_panel.py --host 127.0.0.1 --port 8787 --pi-url http://100.99.30.38:8765 --fan-url http://100.99.30.38:8766 --camera-url http://100.99.30.38:8889 --expected-origin https://lyra-monitor.tail8c391d.ts.net --expected-host lyra-monitor.tail8c391d.ts.net --expected-host lyra-monitor.tail8c391d.ts.net:443 --expected-host 127.0.0.1:8787 --expected-host localhost:8787
 Restart=on-failure
 RestartSec=2
 TimeoutStartSec=15

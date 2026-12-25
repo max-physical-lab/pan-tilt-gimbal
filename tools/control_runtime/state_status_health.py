@@ -32,8 +32,8 @@ from control_runtime.state_helpers import (
     _power_off_axis,
     _readiness_payload,
     _status_refreshing_snapshot,
-    camera_status,
 )
+from gimbal_camera_host import camera_status
 from gimbalctl.can.errors import GimbalCanError
 from gimbalctl.hardware.gpio import GpioError, GpioState
 from gimbalctl.service.release_identity import PROCESS_INSTANCE_ID

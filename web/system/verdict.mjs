@@ -54,7 +54,7 @@ function peripheralChecks(gimbal, display, cooling) {
   return [
     check('display', 'Pi 螢幕', display === 'live' ? 'ok' : display === 'waiting' ? 'idle' : 'warn', {live: '即時', stale: '暫時中斷', error: '無畫面', waiting: '等待中'}[display] || '未知'),
     check('imu', 'IMU', imu?.fresh === true ? 'ok' : 'warn', imu?.fresh === true ? '即時' : '資料延遲'),
-    check('camera', '鏡頭', camera.enabled ? 'ok' : 'idle', camera.enabled ? '開啟' : camera.available === false ? '無法使用' : '關閉'),
+    check('camera', '鏡頭', camera.enabled ? 'ok' : 'idle', camera.enabled ? '開啟' : ['inactive', 'failed'].includes(camera.state) ? '關閉' : '無法使用'),
     check('fans', '散熱風扇', fanLevel, fans.map(([name, value]) => `${name === 'motor' ? '馬達' : '主機'} ${value ? (value.failsafe ? '保護中' : `${Math.round(value.duty_percent ?? 0)} %`) : '—'}`).join(' · ')),
   ];
 }

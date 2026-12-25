@@ -9,8 +9,10 @@ from types import SimpleNamespace
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
+import gimbal_control_api as control_api_module
 import pytest
 from control.motion_api_support import _mutation_headers, _serve_api
+from gimbalctl.hardware.gpio import GpioError
 from waiting import LONGER_THAN_A_STOP, join
 
 
@@ -243,6 +245,32 @@ def test_control_mutation_requires_valid_owner_key_and_replays_result() -> None:
         with error.value:
             assert error.value.code == HTTPStatus.CONFLICT
         assert calls == [1]
+    finally:
+        server.shutdown()
+        server.server_close()
+        join(thread)
+
+
+def test_camera_power_needs_no_key_and_names_the_failure(monkeypatch) -> None:
+    calls: list[bool] = []
+
+    def set_camera_power(enabled: bool) -> dict[str, object]:
+        calls.append(enabled)
+        if enabled:
+            raise GpioError("camera service start failed")
+        return {"status": "ok"}
+
+    monkeypatch.setattr(control_api_module, "set_camera_power", set_camera_power)
+    state = SimpleNamespace(request_status_refresh=lambda: None, invalidate_status_response=lambda: None)
+    server, thread, base_url = _serve_api(state)
+    try:
+        with urlopen(Request(f"{base_url}/api/camera/power", data=b'{"enabled":false}'), timeout=LONGER_THAN_A_STOP) as response:
+            assert json.load(response) == {"status": "ok"}
+        with pytest.raises(HTTPError) as error:
+            urlopen(Request(f"{base_url}/api/camera/power", data=b'{"enabled":true}'), timeout=LONGER_THAN_A_STOP)
+        assert error.value.code == HTTPStatus.BAD_REQUEST
+        assert json.load(error.value) == {"status": "error", "error": "GpioError", "message": "camera service start failed"}
+        assert calls == [False, True]
     finally:
         server.shutdown()
         server.server_close()

@@ -5,7 +5,6 @@ from __future__ import annotations
 import time
 from types import SimpleNamespace
 
-import gimbal_control_api as control_api_module
 from control.control_safety_support import bare_state
 from control_runtime import state_constants
 from control_runtime.state_constants import (
@@ -14,6 +13,9 @@ from control_runtime.state_constants import (
     SPEED_VERIFY_STALE_SECONDS,
     STATUS_FAILSAFE_STREAK,
 )
+from gimbalctl.motion.speed_units import motor_rpm_to_platform_rad_s
+
+RATE = motor_rpm_to_platform_rad_s(1, 12)
 
 
 def test_speed_lease_expires_without_heartbeat() -> None:
@@ -27,7 +29,7 @@ def test_speed_lease_expires_without_heartbeat() -> None:
         1,
         12,
         now=time.monotonic() - state_constants.SPEED_LEASE_SECONDS - 0.001,
-        angular_velocity_rad_s=control_api_module.motor_rpm_to_platform_rad_s(1, 12),
+        angular_velocity_rad_s=RATE,
     )
     assert state._active_speed_nodes() == []
     assert state._speed_safety_payload()["axes"]["1"]["remaining_seconds"] == 0.0
@@ -43,11 +45,11 @@ def test_live_speed_heartbeat_renews_lease_without_a_new_can_command() -> None:
         1,
         12,
         now=previous_deadline - state_constants.SPEED_LEASE_SECONDS,
-        angular_velocity_rad_s=control_api_module.motor_rpm_to_platform_rad_s(1, 12),
+        angular_velocity_rad_s=RATE,
     )
     last_command_at = state.speed_lease_registry.snapshot(1).last_command_at
 
-    result = state.renew_speed_lease(1, 12, generation)
+    result = state.renew_platform_speed_lease_rad_s(1, RATE, generation)
 
     assert result["status"] == "renewed"
     assert result["can_command_sent"] is False
@@ -66,10 +68,10 @@ def test_speed_heartbeat_cannot_revive_expired_lease() -> None:
         1,
         12,
         now=time.monotonic() - state_constants.SPEED_LEASE_SECONDS - 0.001,
-        angular_velocity_rad_s=control_api_module.motor_rpm_to_platform_rad_s(1, 12),
+        angular_velocity_rad_s=RATE,
     )
 
-    result = state.renew_speed_lease(1, 12, generation)
+    result = state.renew_platform_speed_lease_rad_s(1, RATE, generation)
 
     assert result["status"] == "expired"
     assert state.speed_lease_registry.snapshot(1).expires_at < time.monotonic()
@@ -81,9 +83,9 @@ def test_speed_heartbeat_rejects_stale_generation_and_wrong_target() -> None:
     state._set_speed_lease(1, 12)
     state._claim_speed(1)
 
-    stale = state.renew_speed_lease(1, 12, generation)
-    wrong_target = state.renew_speed_lease(
-        1, 13, state.speed_lease_registry.snapshot(1).generation
+    stale = state.renew_platform_speed_lease_rad_s(1, RATE, generation)
+    wrong_target = state.renew_platform_speed_lease_rad_s(
+        1, motor_rpm_to_platform_rad_s(1, 13), state.speed_lease_registry.snapshot(1).generation
     )
 
     assert stale["status"] == "stale"
@@ -100,7 +102,7 @@ def test_speed_heartbeat_is_blocked_when_motor_power_is_off() -> None:
         read=lambda: SimpleNamespace(logical_on=False)
     )
 
-    result = state.renew_speed_lease(1, 12, generation)
+    result = state.renew_platform_speed_lease_rad_s(1, RATE, generation)
 
     assert result["status"] == "blocked"
     assert result["reason"] == "motor_power_gpio17_is_off"

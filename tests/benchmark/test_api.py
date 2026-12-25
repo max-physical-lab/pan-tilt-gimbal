@@ -13,7 +13,6 @@ import pytest
 from benchmark.api import ApiError, HttpGimbal
 from benchmark.port import BenchmarkError, SetupLost
 from control.motion_api_support import _serve_api, bare_api
-from control_runtime import state_helpers
 from gimbalctl.service.mutation_idempotency import MutationIdempotencyGate
 from gimbalctl.service.status_response_cache import StatusResponseCache
 from waiting import join
@@ -262,7 +261,7 @@ def test_a_runtime_that_cannot_name_its_release_is_an_error(server, release) -> 
 
 
 @pytest.fixture()
-def installed(monkeypatch, request):
+def installed(request):
     """The control API that the release tooling installs, behind its real handler; only what would talk to CAN or the host is replaced."""
     api = bare_api()
     api.runtime_identity = IDENTITY
@@ -274,7 +273,6 @@ def installed(monkeypatch, request):
     api._can_transport_payload = lambda: {"f5_pacer": {"frames_sent": round(time.monotonic() * 1000)}}  # 1000 frames a second
     api._encoder_feedback_payload = lambda: {"receive": {"received_frames": 5, "unrelated_frames": 0}}
     api._status_response_cache = StatusResponseCache(api._build_status_response, ttl_seconds=getattr(request, "param", 0.0))
-    monkeypatch.setattr(state_helpers, "camera_status", dict)
     api._active_speed_nodes = lambda: []
     api.request_status_refresh = lambda: None
     api.set_can_enable = lambda node, enabled: {"node_id": node, "enabled": enabled}

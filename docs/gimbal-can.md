@@ -6,14 +6,12 @@
 ## 連線狀態與 CAN 擁有者
 
 本文件不保存「目前在線／離線」結論；CAN、馬達電源與服務狀態會改變。日常狀態使用 Lyra
-當下的唯讀 `GET /api/status`，確認資料新鮮度；若運行的是 split API，也核對 control-owner
-身分。舊版單體回應未必有該欄位，須先辨識實際 API 版本。CAN 500 kbit/s、SLCAN 460800 baud
+當下的唯讀 `GET /api/status`，確認資料新鮮度。CAN 500 kbit/s、SLCAN 460800 baud
 是程式設定，不證明現場目前值；驅動器工作模式也不能只靠網頁或磁碟設定宣稱已讀回。
 
-split 架構下，`pan-tilt-gimbal-control.service` 是 CAN owner；舊版單體 API 仍可能持有
-CANable。以當下程序與服務讀回為準。`tools/diagnostics/can_probe.py` 會直接開啟 SLCAN 序列埠，不能與
-API／控制核心同時執行。一般狀態確認不需要另開 probe；直接診斷時先停止唯一 CAN owner，
-再讓單一診斷程序取得裝置。
+`pan-tilt-gimbal-api.service` 執行 `tools/gimbal_control_api.py`，是唯一的 CAN owner。
+`tools/diagnostics/can_probe.py` 會直接開啟 SLCAN 序列埠，不能與它同時執行。一般狀態確認不需要另開
+probe；直接診斷時先停止控制服務，再讓單一診斷程序取得裝置。
 
 ## 讀取狀態
 
@@ -150,7 +148,7 @@ SIGTERM 會進入與 KeyboardInterrupt 相同的收尾路徑。關閉一開始�
 
 `pan-tilt-gimbal-api.service` 設為 `TimeoutStopSec=90`，為上述 75 秒的保守明確等待留出 15 秒餘裕。90 秒也不是硬上限：systemd 到期強制終止，或 lock、在途 CAN transaction、HTTP worker drain 超時，都不代表 clean close。GPIO17 低時則記錄並保留 `unknown` 後釋放 RX／bus，不聲稱裝置設定已確認停用。重試期限用完仍沒有 ACK，shutdown 結果是不確定。自動回傳頻率受驅動器、CAN 仲裁和其他同 ID 回覆影響，設定週期不等於實際收到週期。
 
-現有 monolithic `ApiState.bus_session()` 會在同一個 `SlcanBus` 上組裝並管理 `CanOwnerRuntime`、單一 `CanRxDispatcher`、`EncoderFeedback` 和有界 TX 入口；沒有第二個序列埠讀取者。唯一的額外程序是 F5 定時子程序（`src/gimbalctl/can/f5_pacer.py`）：它繼承同一個 tty fd，只負責寫入；附掛期間是唯一的寫入者，`SlcanBus.send` 會把每一幀 relay 給它。非唯讀 opcode（0x00、0x01、0x30–0x3F 以外）會先 fence 該節點已排入的串流幀。子程序在 `drop()` 中先於 owner 與 bus 關閉，因為它持有 fd 的期間 flock 不會釋放，bus 無法重開。設計與失效語意見 [`gimbal-motion-control-design.md`](gimbal-motion-control-design.md)。無子程序時（`GIMBAL_F5_PACER=0` 或啟動失敗），每個位置 tick 先發最新 F5，再記錄前一筆已收 Encoder 快照，最後才盡力排下一筆 0x35 輪詢；有子程序時，F5 已提前排入，迴圈每趟只做遙測與輪詢（路徑帶 `encoder_poll_hz` 時，輪詢改由 pacer 隨 F5 寫出，迴圈不再用 timer 輪詢該路徑的軸）。timer 輪詢遇到 TX 忙碌會立即丟棄；輪詢寫入預算最多佔該 tick 週期 10%，並且不超過距下一 tick 餘裕的一半；每軸最多一筆輪詢待回覆。預算不足時不發 query。SLCAN 的 TX lock 等待和實際寫入共用 caller timeout。此快照是可追溯 telemetry，沒有回饋到 trajectory planner，不能稱作閉迴路控制。RX 執行緒持續分派 0x35，狀態與原始實驗讀值保留實收 UTC／monotonic 時間、序號、來源和 age。F5 和輪詢寫入耗時由 TX snapshot 分開統計。
+`ApiState.bus_session()` 會在同一個 `SlcanBus` 上組裝並管理 `CanOwnerRuntime`、單一 `CanRxDispatcher`、`EncoderFeedback` 和有界 TX 入口；沒有第二個序列埠讀取者。唯一的額外程序是 F5 定時子程序（`src/gimbalctl/can/f5_pacer.py`）：它繼承同一個 tty fd，只負責寫入；附掛期間是唯一的寫入者，`SlcanBus.send` 會把每一幀 relay 給它。非唯讀 opcode（0x00、0x01、0x30–0x3F 以外）會先 fence 該節點已排入的串流幀。子程序在 `drop()` 中先於 owner 與 bus 關閉，因為它持有 fd 的期間 flock 不會釋放，bus 無法重開。設計與失效語意見 [`gimbal-motion-control-design.md`](gimbal-motion-control-design.md)。無子程序時（`GIMBAL_F5_PACER=0` 或啟動失敗），每個位置 tick 先發最新 F5，再記錄前一筆已收 Encoder 快照，最後才盡力排下一筆 0x35 輪詢；有子程序時，F5 已提前排入，迴圈每趟只做遙測與輪詢（路徑帶 `encoder_poll_hz` 時，輪詢改由 pacer 隨 F5 寫出，迴圈不再用 timer 輪詢該路徑的軸）。timer 輪詢遇到 TX 忙碌會立即丟棄；輪詢寫入預算最多佔該 tick 週期 10%，並且不超過距下一 tick 餘裕的一半；每軸最多一筆輪詢待回覆。預算不足時不發 query。SLCAN 的 TX lock 等待和實際寫入共用 caller timeout。此快照是可追溯 telemetry，沒有回饋到 trajectory planner，不能稱作閉迴路控制。RX 執行緒持續分派 0x35，狀態與原始實驗讀值保留實收 UTC／monotonic 時間、序號、來源和 age。F5 和輪詢寫入耗時由 TX snapshot 分開統計。
 
 RX dispatcher、Encoder feedback、TX scheduler 與 owner 的 monotonic deadline 使用同一個可注入時鐘邊界；正式運行預設仍是系統 monotonic clock。這讓 deadline、回覆隔離窗、late-response 判定及寫入時間戳能在離線測試中以可控時間重現。執行緒的 condition wait 與邏輯 deadline 分開；測試可注入推進假時鐘的 waiter，無回覆 timeout 和 quarantine 到期仍會確定結束。被隔離的 response key 不會再送交任何訂閱者，隔離到期後才恢復分派；這不增加 SERVO42D 回覆的交易序號，也不改變實機協定。
 
@@ -160,7 +158,7 @@ RX dispatcher、Encoder feedback、TX scheduler 與 owner 的 monotonic deadline
 
 ### Auto-return 操作 API 與實際回讀
 
-唯一 legacy monolithic CAN owner 提供 `POST /api/motor/encoder-auto-return`：
+唯一的 CAN owner 提供 `POST /api/motor/encoder-auto-return`：
 
 ```json
 {"node_id": 1, "period_ms": 20}
@@ -175,7 +173,7 @@ RX dispatcher、Encoder feedback、TX scheduler 與 owner 的 monotonic deadline
 - `measured`：至少有兩筆資料，可報告實收平均週期與頻率。
 - `disabled`：已確認停用設定；這不表示所有已在 CAN 上傳送的 frame 都已消失。
 
-`measured_rate_hz`、`mean_period_seconds` 和 `latest_age_seconds` 都是由接收時間戳計算的實測值；設定的 `period_ms` 不會被當成實際頻率。完整軸別樣本與 RX 統計仍可從 `/api/status` 的 `gimbal.encoder_feedback.axes` 查看。此端點只可操作被既有 monolithic owner 管理的 bus，不會開新 CAN 讀取者或第二個控制 owner。
+`measured_rate_hz`、`mean_period_seconds` 和 `latest_age_seconds` 都是由接收時間戳計算的實測值；設定的 `period_ms` 不會被當成實際頻率。完整軸別樣本與 RX 統計仍可從 `/api/status` 的 `gimbal.encoder_feedback.axes` 查看。此端點只操作既有 owner 管理的 bus，不會開新 CAN 讀取者或第二個控制 owner。
 
 ### 在 F5 格點上輪詢 Encoder（`encoder_poll_hz`）
 
@@ -233,17 +231,17 @@ RX dispatcher、Encoder feedback、TX scheduler 與 owner 的 monotonic deadline
 <control_owner_instance_id>.<base36_unix_milliseconds>.<unique_nonce>
 ```
 
-缺少 header 回 `428`；key 格式錯誤或 timestamp 超出有效視窗回 400/409；舊 owner epoch 回 `409 stale_control_owner`。相同 key、路徑與 payload 會重播首個 HTTP status/body，不會再執行一次 CAN/馬達動作；相同 key 配不同路徑或 payload 回 409。重播 key 不可在 timeout 後換成新動作：先讀取 `/api/status` 核對結果，再用新 epoch 時鐘和 nonce 發起新操作。`/api/power/fan` 與 `/api/camera/power` 屬獨立服務契約，不使用 gimbal motor-owner epoch。
+缺少 header 回 `428`；key 格式錯誤或 timestamp 超出有效視窗回 400/409；舊 owner epoch 回 `409 stale_control_owner`。相同 key、路徑與 payload 會重播首個 HTTP status/body，不會再執行一次 CAN/馬達動作；相同 key 配不同路徑或 payload 回 409。重播 key 不可在 timeout 後換成新動作：先讀取 `/api/status` 核對結果，再用新 epoch 時鐘和 nonce 發起新操作。`/api/power/fan` 與 `/api/camera/power` 不動馬達，不需要 key。
 
 CLI 呼叫者要先取 status、用 owner epoch 和 status 時鐘偏移生成 key，再送一次 POST；不要重試成新 key。狀態頁由所有讀取者共用、最多 1 秒，內容（含時鐘與各種 `age_seconds`）停在建立當時；回應標頭 `X-Response-Age-Seconds` 是它送出時已過的秒數，換算時鐘或資料年齡時要加上。`tools/diagnostics/imu_motion_test.py` 已遵循此 key 格式並對控制命令產生唯一 nonce。面板與 API 共用同一 owner-bound 規則。這些欄位與 gate 必須同一版部署，避免只更新客戶端或只更新 server。
 
 ### 送出者等多久：`wait_seconds`
 
-會讓雲台開始移動的命令（`/api/motion/position/path` 的 `start` 與 `retarget_latest`、`/api/motion/position/target`、`/api/motor/speed` 的非零速度）必須帶 `wait_seconds`：送出者等這個回應的秒數（大於 0、最多 60），通常就是 client 自己的 HTTP timeout。缺少或不合格回 400。期限由控制核心換算到自己的 monotonic clock，在途時間由 `Idempotency-Key` 的時間戳扣除；規劃完成後、裝入路徑或寫出 F6 之前才比對，過期回 409（`reason: "request_expired_before_start"`），不移動任何軸，也不影響進行中的路徑。停止、取消與零速沒有期限，遲到仍執行。
+會讓雲台開始移動的命令（`/api/motion/position/path` 的 `start` 與 `retarget_latest`、`/api/motion/position/target`、`/api/motor/speed` 的非零速度）必須帶 `wait_seconds`：送出者等這個回應的秒數（大於 0、最多 60），通常就是 client 自己的 HTTP timeout。缺少或不合格回 400。期限由控制程序換算到自己的 monotonic clock，在途時間由 `Idempotency-Key` 的時間戳扣除；規劃完成後、裝入路徑或寫出 F6 之前才比對，過期回 409（`reason: "request_expired_before_start"`），不移動任何軸，也不影響進行中的路徑。停止、取消與零速沒有期限，遲到仍執行。
 
 F6 單軸速度 API 的正式命令單位是帶正負號的平台角速度 `angular_velocity_rad_s`。例如
 `POST /api/motor/speed` 接受 `{"node_id":1,"angular_velocity_rad_s":0.5,"wait_seconds":2.5,"operator_claim":"…"}`（見下方「每軸一位速度操作者」）；心跳使用相同速率
-和 `lease_generation`。舊版 `speed_rpm` 輸入仍可用，但只作相容入口，服務會立即換算成平台
+和 `lease_generation`。也可改送整數馬達轉速 `speed_rpm`（兩者擇一），服務會立即換算成平台
 rad/s。Pan／Tilt 分別按已確認的 6:1／4:1 齒輪比轉成馬達軸 RPM。
 
 SERVO42D F6 只能接收整數 RPM，最大欄位為 3000 RPM；目前應用命令上限仍是 1500 motor RPM。

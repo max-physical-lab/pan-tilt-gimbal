@@ -1,6 +1,6 @@
 """Coordinate explicit GPIO17 motor-power transitions.
 
-This application service sequences the existing GPIO and monolithic CAN owner;
+This application service sequences the existing GPIO and CAN owner;
 it never creates or replaces a CAN owner. Hardware-specific CAN commands remain
 behind the injected ports so the transition policy can be tested independently.
 """

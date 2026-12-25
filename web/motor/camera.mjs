@@ -1,10 +1,7 @@
 import {h} from '../ui/dom.mjs';
 import {button} from '../ui/controls.mjs';
 
-const UNAVAILABLE = {
-  mediamtx_missing: '串流程式不存在', mediamtx_version_unsupported: '串流版本不相容',
-  tailnet_address_mismatch: 'Tailnet 位址不符', service_not_loaded: '服務未載入', service_state_unknown: '狀態無法確認',
-};
+const STATES = {active: '開啟', inactive: '關閉', failed: '啟動失敗', 'not-found': '尚未部署'};
 const RETRY_MS = 1500;
 
 /** Live view (the panel's /cam proxy) with an on/off switch; the frame loads only while the camera is on. */
@@ -41,13 +38,11 @@ export function mountCamera(root, {model}) {
 
   model.snapshot.subscribe(snapshot => {
     const camera = snapshot.camera || {};
-    const available = camera.available !== false;
-    const reason = typeof camera.reason === 'string' ? camera.reason : camera.enabled ? 'camera_running' : 'camera_stopped';
-    enabled = available && camera.enabled === true;
-    pill.textContent = enabled ? '開啟' : !available ? UNAVAILABLE[reason] || '目前無法使用' : camera.state === 'failed' ? '啟動失敗' : '關閉';
+    enabled = camera.enabled === true;
+    pill.textContent = STATES[camera.state] || '狀態無法確認';
     pill.dataset.state = enabled ? 'open' : 'stale';
     toggle.textContent = enabled ? '關閉鏡頭' : '開啟鏡頭';
-    toggle.disabled = model.busy.get() || !available;
+    toggle.disabled = model.busy.get() || !['active', 'inactive', 'failed'].includes(camera.state);
     frame.hidden = !enabled;
     placeholder.hidden = enabled;
     if (enabled && !live) {

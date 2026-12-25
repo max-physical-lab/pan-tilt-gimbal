@@ -170,7 +170,7 @@ def test_motion_tick_records_previous_encoder_snapshot_before_planner_feedback()
 
 
 @pytest.mark.parametrize("source", ["poll", "auto_return"])
-def test_monolithic_motion_ingest_records_owner_sample_once_with_rx_time(source: str) -> None:
+def test_motion_ingest_records_owner_sample_once_with_rx_time(source: str) -> None:
     bus = FakeCanBus()
     owner = CanOwnerRuntime(bus, receive_timeout=0.002)
     owner.start()

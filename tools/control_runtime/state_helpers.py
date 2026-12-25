@@ -7,13 +7,11 @@ from collections import deque
 from dataclasses import dataclass, field
 from typing import Any
 
-import gimbal_camera_host
 from control_runtime.state_constants import (
     AXES,
     CONTROL_MUTATION_PATHS,
     CONTROL_MUTATION_PATH_PREFIXES,
     STATUS_REFRESH_INTERVAL,
-    _CAMERA_STATUS_CACHE,
 )
 from control_runtime.encoder_poll_grid import poll_every_slots
 from gimbalctl.hardware.gpio import GpioState
@@ -148,14 +146,6 @@ def _parse_path_rates(payload: dict[str, Any]) -> tuple[int, int | None]:
     if encoder_poll_hz is not None:
         poll_every_slots(encoder_poll_hz, update_rate_hz)
     return update_rate_hz, encoder_poll_hz
-
-
-def camera_status() -> dict[str, Any]:
-    return gimbal_camera_host.camera_status(status_cache=_CAMERA_STATUS_CACHE)
-
-
-def set_camera_power(enabled: bool) -> dict[str, Any]:
-    return gimbal_camera_host.set_camera_power(enabled, status_cache=_CAMERA_STATUS_CACHE)
 
 
 def _gpio_payload(state: GpioState) -> dict[str, Any]:

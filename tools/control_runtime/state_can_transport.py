@@ -28,7 +28,7 @@ class ApiStateCanTransportMixin:
 
     @contextmanager
     def bus_session(self):
-        """Compatibility context for the one serialized monolithic CAN session."""
+        """The one serialized CAN session."""
 
         with self._can_session.session() as bus:
             yield bus

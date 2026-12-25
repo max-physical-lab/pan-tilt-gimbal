@@ -9,12 +9,9 @@ import functools
 import gzip
 import hashlib
 import http.client
-import io
 import json
 import os
 import re
-import shutil
-import subprocess
 import stat
 import struct
 import sys
@@ -24,7 +21,7 @@ import ipaddress
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.error import HTTPError, URLError
+from urllib.error import URLError
 from urllib.parse import urlsplit, urlunsplit
 from urllib.request import Request, urlopen
 
@@ -43,107 +40,6 @@ DISPLAY_FRAME_MAX_BYTES = 512 * 1024
 DISPLAY_STATUS_MAX_BYTES = 256 * 1024
 DISPLAY_MIRROR_READ_ATTEMPTS = 3
 DISPLAY_MIRROR_RETRY_DELAY_SECONDS = 0.002
-CAMERA_UNIT = "pan-tilt-gimbal-camera.service"
-CAMERA_MEDIAMTX_PATH = Path("/usr/local/bin/mediamtx")
-CAMERA_MEDIAMTX_VERSION = "v1.21.0"
-CAMERA_TAILSCALE_IPV4 = "100.99.30.38"
-CAMERA_REASON_MESSAGES = {
-    "mediamtx_missing": "串流服務程式不存在",
-    "mediamtx_version_unsupported": "串流服務版本不相容",
-    "tailnet_address_mismatch": "相機網路位址與 Tailnet 不一致",
-    "service_not_loaded": "相機服務尚未載入",
-    "service_state_unknown": "目前無法確認相機服務狀態",
-}
-
-
-def _camera_service_state() -> dict[str, str]:
-    try:
-        result = subprocess.run(
-            [
-                "/usr/bin/systemctl", "show", CAMERA_UNIT,
-                "-p", "LoadState", "-p", "ActiveState", "--no-pager",
-            ],
-            capture_output=True,
-            text=True,
-            timeout=2,
-            check=False,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return {"load": "unknown", "active": "unknown"}
-    values = {}
-    for line in result.stdout.splitlines():
-        key, separator, value = line.partition("=")
-        if separator:
-            values[key] = value
-    if result.returncode:
-        return {"load": "unknown", "active": "unknown"}
-    return {
-        "load": values.get("LoadState", "unknown"),
-        "active": values.get("ActiveState", "unknown"),
-    }
-
-
-def _camera_runtime_status() -> dict[str, object]:
-    """Expose stable camera readiness reasons without coupling to the CAN owner."""
-    if not CAMERA_MEDIAMTX_PATH.is_file():
-        return {"available": False, "enabled": False, "state": "unavailable", "reason": "mediamtx_missing"}
-    try:
-        version = subprocess.run(
-            [str(CAMERA_MEDIAMTX_PATH), "--version"],
-            capture_output=True,
-            text=True,
-            timeout=2,
-            check=False,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        version = None
-    if version is None or version.returncode or (version.stdout or version.stderr).strip() != CAMERA_MEDIAMTX_VERSION:
-        return {"available": False, "enabled": False, "state": "unavailable", "reason": "mediamtx_version_unsupported"}
-    tailscale = shutil.which("tailscale")
-    if not tailscale:
-        return {"available": False, "enabled": False, "state": "unavailable", "reason": "tailnet_address_mismatch"}
-    try:
-        address = subprocess.run([tailscale, "ip", "-4"], capture_output=True, text=True, timeout=2, check=False)
-    except (OSError, subprocess.TimeoutExpired):
-        address = None
-    if address is None or address.returncode or address.stdout.strip() != CAMERA_TAILSCALE_IPV4:
-        return {"available": False, "enabled": False, "state": "unavailable", "reason": "tailnet_address_mismatch"}
-    service = _camera_service_state()
-    if service["load"] != "loaded":
-        return {"available": False, "enabled": False, "state": "unavailable", "reason": "service_not_loaded"}
-    active = service["active"]
-    if active == "active":
-        return {"available": True, "enabled": True, "state": "active", "reason": "camera_running"}
-    if active == "failed":
-        return {"available": True, "enabled": False, "state": "failed", "reason": "service_failed"}
-    if active == "inactive":
-        return {"available": True, "enabled": False, "state": "inactive", "reason": "camera_stopped"}
-    return {"available": False, "enabled": False, "state": "unavailable", "reason": "service_state_unknown"}
-
-
-# /api/status is polled every 0.7 s, and the full camera readiness check forks
-# mediamtx, tailscale and systemctl (about 95 ms, with 1 s stalls on a loaded Pi).
-# Camera readiness changes on human timescales, so share one result between polls.
-CAMERA_STATUS_CACHE_SECONDS = 3.0
-_camera_status_cache: tuple[float, dict[str, object]] | None = None
-_camera_status_lock = threading.Lock()
-
-
-def _camera_runtime_status_cached() -> dict[str, object]:
-    global _camera_status_cache
-    with _camera_status_lock:
-        now = time.monotonic()
-        if _camera_status_cache is not None and now - _camera_status_cache[0] < CAMERA_STATUS_CACHE_SECONDS:
-            return dict(_camera_status_cache[1])
-        status = _camera_runtime_status()
-        _camera_status_cache = (time.monotonic(), status)
-        return dict(status)
-
-
-def _invalidate_camera_status_cache() -> None:
-    global _camera_status_cache
-    with _camera_status_lock:
-        _camera_status_cache = None
 
 
 RESPONSE_AGE_HEADER = "X-Response-Age-Seconds"  # the control API's: how old the shared status page is
@@ -399,50 +295,6 @@ class Handler(BaseHTTPRequestHandler):
     server_version = "Pan-Tilt GimbalPanel/0.1"
     protocol_version = "HTTP/1.1"
 
-    @property
-    def pi_url(self) -> str:
-        return self.server.pi_url  # type: ignore[attr-defined]
-
-    def _camera_contract_enabled(self) -> bool:
-        return bool(getattr(self.server, "camera_contract_enabled", False))
-
-    def _camera_status_response(self, body: bytes) -> bytes:
-        try:
-            payload = json.loads(body.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError):
-            return body
-        if not isinstance(payload, dict):
-            return body
-        if not isinstance(payload.get("gimbal"), dict):
-            payload["gimbal"] = {}
-        camera = payload["gimbal"].get("camera")
-        if not isinstance(camera, dict):
-            camera = {}
-            payload["gimbal"]["camera"] = camera
-        camera.update(_camera_runtime_status_cached())
-        return json.dumps(payload, ensure_ascii=False).encode("utf-8")
-
-    def _camera_power_error(self, enabled: bool, upstream_body: bytes, request_id: str | None) -> None:
-        detail = upstream_body.decode("utf-8", "replace").lower()
-        if "did not become ready" in detail or ("stream" in detail and "ready" in detail):
-            reason = "camera_stream_not_ready"
-            message = "相機服務已啟動，但即時畫面沒有就緒；服務已停止，請查看診斷與歷史。"
-        elif enabled:
-            reason = "camera_start_failed"
-            message = "相機啟動失敗，請確認鏡頭連接並查看診斷與歷史中的服務記錄。"
-        else:
-            reason = "camera_stop_failed"
-            message = "相機未能正常關閉，請重新讀取狀態並查看服務記錄。"
-        self._bytes(
-            HTTPStatus.SERVICE_UNAVAILABLE,
-            "application/json; charset=utf-8",
-            json.dumps(
-                {"status": "error", "error": reason, "reason": reason, "message": message},
-                ensure_ascii=False,
-            ).encode("utf-8"),
-            request_id=request_id,
-        )
-
     def do_GET(self) -> None:  # noqa: N802
         if not self._request_allowed(mutation=False):
             return
@@ -452,9 +304,6 @@ class Handler(BaseHTTPRequestHandler):
         if path in WEB_ASSETS:
             asset = WEB_ASSETS[path]
             self._bytes(HTTPStatus.OK, asset.content_type, asset.body, revalidate=True)
-            return
-        if path.startswith("/v2/") and path.removeprefix("/v2") in WEB_ASSETS:
-            self._bytes(HTTPStatus.PERMANENT_REDIRECT, "text/plain; charset=utf-8", b"", location=path.removeprefix("/v2"))
             return
         if path == "/api/display/frame":
             self._display_frame()
@@ -583,58 +432,22 @@ class Handler(BaseHTTPRequestHandler):
 
     def _proxy(self, method: str, base_url: str, upstream_path: str | None = None) -> None:
         parts = urlsplit(self.path)
-        camera_power = self._camera_contract_enabled() and method == "POST" and parts.path == "/api/camera/power"
         target = urlunsplit((urlsplit(base_url).scheme, urlsplit(base_url).netloc, upstream_path or parts.path, parts.query, ""))
         length = int(self.headers.get("Content-Length", "0"))
         if length > 1_048_576:
             self._json(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {"status": "error", "message": "request too large"})
             return
         body = self.rfile.read(length) if length else None
-        camera_enabled: bool | None = None
-        if camera_power:
-            try:
-                payload = json.loads(body.decode("utf-8") if body else "{}")
-            except (UnicodeDecodeError, json.JSONDecodeError):
-                self._json(
-                    HTTPStatus.BAD_REQUEST,
-                    {"status": "error", "error": "invalid_camera_request", "reason": "invalid_request", "message": "請求內容必須是有效 JSON"},
-                )
-                return
-            if not isinstance(payload, dict) or not isinstance(payload.get("enabled"), bool):
-                self._json(
-                    HTTPStatus.BAD_REQUEST,
-                    {"status": "error", "error": "invalid_camera_request", "reason": "invalid_request", "message": "enabled 必須是 JSON 布林值"},
-                )
-                return
-            camera_enabled = payload["enabled"]
-            _invalidate_camera_status_cache()  # a camera power change must be visible in the next status
-            camera_state = _camera_runtime_status()
-            if camera_enabled and camera_state.get("available") is not True:
-                reason = str(camera_state.get("reason", "camera_unavailable"))
-                self._json(
-                    HTTPStatus.SERVICE_UNAVAILABLE,
-                    {
-                        "status": "error",
-                        "error": reason,
-                        "reason": reason,
-                        "message": CAMERA_REASON_MESSAGES.get(reason, "相機服務目前無法使用"),
-                    },
-                )
-                return
         request_headers = {}
         for header in ("Content-Type", "Accept", "User-Agent", "If-None-Match", "Idempotency-Key"):
             value = self.headers.get(header)
             if value:
                 request_headers[header] = value
         try:
-            proxy_timeout = 25 if camera_power else 8
+            proxy_timeout = 25 if method == "POST" and parts.path == "/api/camera/power" else 8  # the answer waits for the stream
             upstream_status, upstream_headers, response_body = UPSTREAM.request(
                 method, target, body, request_headers, proxy_timeout
             )
-            if upstream_status >= 400:
-                raise HTTPError(target, upstream_status, "", upstream_headers, io.BytesIO(response_body))
-            if self._camera_contract_enabled() and method == "GET" and parts.path == "/api/status":
-                response_body = self._camera_status_response(response_body)
             self._bytes(
                 HTTPStatus(upstream_status),
                 upstream_headers.get("Content-Type", "application/octet-stream"),
@@ -644,31 +457,7 @@ class Handler(BaseHTTPRequestHandler):
                 revalidate=method == "GET" and parts.path.startswith("/api/"),
                 response_age=upstream_headers.get(RESPONSE_AGE_HEADER),
             )
-        except HTTPError as exc:
-            error_body = exc.read()
-            request_id = exc.headers.get("X-Request-ID")
-            if camera_power and camera_enabled is not None:
-                self._camera_power_error(camera_enabled, error_body, request_id)
-                return
-            self._bytes(
-                HTTPStatus(exc.code),
-                exc.headers.get("Content-Type", "application/json; charset=utf-8"),
-                error_body,
-                location=exc.headers.get("Location"),
-                request_id=request_id,
-            )
         except (OSError, URLError, TimeoutError) as exc:
-            if camera_power:
-                payload = {
-                    "status": "error",
-                    "error": "camera_request_outcome_unknown",
-                    "reason": "camera_request_outcome_unknown",
-                    "message": "相機操作連線中斷，結果尚未確認；請先重新讀取相機狀態。",
-                    "request_id": self.headers.get("Idempotency-Key"),
-                    "outcome_unknown": True,
-                }
-                self._json(HTTPStatus.BAD_GATEWAY, payload)
-                return
             if method == "GET" and urlsplit(self.path).path.startswith("/cam"):
                 self._camera_unavailable()
                 return
@@ -833,7 +622,6 @@ def main() -> int:
         default="http://127.0.0.1:8767",
         help="IMU observer origin or explicit SSE endpoint (defaults to the loopback observer on port 8767)",
     )
-    parser.add_argument("--host-camera", action="store_true", help="this host runs the camera service: read its state here and allow its switch")
     parser.add_argument("--expected-origin", default=None)
     parser.add_argument("--expected-host", action="append", default=[])
     args = parser.parse_args()
@@ -844,7 +632,6 @@ def main() -> int:
     server.imu_stream_url = resolve_imu_stream_url(args.imu_url)  # type: ignore[attr-defined]
     server.display_status_path = DISPLAY_STATUS_PATH  # type: ignore[attr-defined]
     server.display_frame_path = DISPLAY_FRAME_PATH  # type: ignore[attr-defined]
-    server.camera_contract_enabled = args.host_camera  # type: ignore[attr-defined]
     server.expected_origin = args.expected_origin  # type: ignore[attr-defined]
     server.allowed_hosts = {value.lower() for value in args.expected_host}  # type: ignore[attr-defined]
     server.runtime_identity = runtime_release_identity()  # type: ignore[attr-defined]

@@ -64,7 +64,6 @@ def running_panel():
     panel.pi_url = panel.fan_url = panel.camera_url = panel.imu_url = f"http://127.0.0.1:{upstream.server_port}"
     panel.expected_origin = None
     panel.allowed_hosts = set()
-    panel.camera_contract_enabled = False
     try:
         yield panel, upstream
     finally:

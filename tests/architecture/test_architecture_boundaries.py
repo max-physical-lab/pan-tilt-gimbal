@@ -501,8 +501,7 @@ def test_collaborators_only_reach_private_api_state_members_that_exist() -> None
             defined.add(node.attr)
     missing = []
     for path in ROOT.joinpath("tools").glob("*.py"):
-        # The facade/core bind ``api`` to the module, not an ApiState instance.
-        if path.name in {"gimbal_control_api.py", "gimbal_control_api_facade.py", "gimbal_control_core.py"}:
+        if path.name == "gimbal_control_api.py":
             continue
         for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
             if not (isinstance(node, ast.Attribute) and node.attr.startswith("_")):
@@ -523,7 +522,7 @@ REVIEW_LINE_THRESHOLD = 500
 REVIEWED_LARGE_MODULES = {
     "tools/gimbal_control_api.py": 1400,
     "tools/gimbal_tft_display.py": 1460,
-    "tools/gimbal_panel.py": 880,
+    "tools/gimbal_panel.py": 680,
     "src/gimbalctl/encoder/auto_return_capture.py": 800,
     "src/gimbalctl/hardware/fan.py": 540,
     "tools/gimbal_imu_observer.py": 620,

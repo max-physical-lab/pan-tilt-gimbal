@@ -21,31 +21,6 @@ from gimbalctl.motion.speed_units import F6SpeedCommand, motor_rpm_to_platform_r
 class ApiStateSpeedCommandsMixin:
     """Speed command dispatch and lease renewal."""
 
-    def set_speed(
-        self,
-        node_id: int,
-        speed_rpm: int,
-        *,
-        request_id: str | None = None,
-        client: str | None = None,
-        acceleration: int = SPEED_ACCELERATION,
-        start_by: float | None = None,
-        operator_claim: str | None = None,
-    ) -> dict[str, Any]:
-        """Compatibility entry point for callers that still provide motor RPM."""
-        if isinstance(speed_rpm, bool) or not isinstance(speed_rpm, int):
-            raise ValueError("legacy speed_rpm must be an integer")
-        rate = motor_rpm_to_platform_rad_s(node_id, speed_rpm)
-        return self.set_platform_angular_velocity_rad_s(
-            node_id,
-            rate,
-            request_id=request_id,
-            client=client,
-            acceleration=acceleration,
-            start_by=start_by,
-            operator_claim=operator_claim,
-        )
-
     def claim_speed_operator(
         self, node_id: int, *, replaces: str | None, start_by: float | None = None
     ) -> dict[str, Any]:
@@ -343,16 +318,6 @@ class ApiStateSpeedCommandsMixin:
             "request_id": request_id,
         }
 
-    def renew_speed_lease(
-        self,
-        node_id: int,
-        speed_rpm: int,
-        lease_generation: int,
-    ) -> dict[str, Any]:
-        """Compatibility heartbeat for a legacy motor-RPM caller."""
-        rate = motor_rpm_to_platform_rad_s(node_id, speed_rpm)
-        return self.renew_platform_speed_lease_rad_s(node_id, rate, lease_generation)
-
     def renew_platform_speed_lease_rad_s(
         self,
         node_id: int,
@@ -425,4 +390,4 @@ class ApiStateSpeedCommandsMixin:
 
     def stop(self, node_id: int) -> dict[str, Any]:
         self.speed_lease_registry.end_claim(node_id)  # a speed still on its way must not start the axis again
-        return self.set_speed(node_id, 0)
+        return self.set_platform_angular_velocity_rad_s(node_id, 0.0)

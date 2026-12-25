@@ -12,7 +12,7 @@ from threading import Thread
 from types import SimpleNamespace
 
 import gimbal_control_api as control_api_module
-from control_runtime import state_constants, state_helpers
+from control_runtime import state_constants
 from gimbal_control_api import ApiState, Handler
 from gimbalctl.can.f5_pacer_constants import STATUS_FENCED, STATUS_SENT
 from gimbalctl.can.f5_pacer_protocol import FrameReceipt, StreamFrame
@@ -51,8 +51,8 @@ class FakeCanSession:
         self.bus = None
 
 
-def _mutation_headers(owner_id: str = TEST_CONTROL_OWNER_ID) -> dict[str, str]:
-    timestamp_ms = time.time_ns() // 1_000_000
+def _mutation_headers(owner_id: str = TEST_CONTROL_OWNER_ID, *, shifted_ms: int = 0) -> dict[str, str]:
+    timestamp_ms = time.time_ns() // 1_000_000 + shifted_ms
     digits = "0123456789abcdefghijklmnopqrstuvwxyz"
     encoded = ""
     while timestamp_ms:
@@ -406,7 +406,7 @@ def _status_loop_api(recycle):
     return api, iterations
 
 
-def _status_api(monkeypatch, pad: int = 4000):
+def _status_api(pad: int = 4000):
     api = object.__new__(ApiState)
     builds: list[int] = []
 
@@ -416,5 +416,4 @@ def _status_api(monkeypatch, pad: int = 4000):
 
     api.status_snapshot = snapshot
     api._status_response_cache = control_api_module.StatusResponseCache(api._build_status_response, ttl_seconds=60.0)
-    monkeypatch.setattr(state_helpers, "camera_status", lambda: {})
     return api, builds

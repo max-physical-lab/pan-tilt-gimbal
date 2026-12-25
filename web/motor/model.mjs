@@ -1,4 +1,4 @@
-import {createControlApi} from '../core/control-api.mjs';
+import {createGimbalControlApiClient} from '../core/control-client.mjs';
 import {createStore} from '../core/store.mjs';
 import {createControlStatusRefreshCoordinator} from './pose-controls.mjs';
 import {buildSnapshot, withAge} from './snapshot.mjs';
@@ -14,7 +14,7 @@ const STATUS_TIMEOUT_MS = 2500;
  * no confirmation shown until that read has landed.
  */
 export function createMotorModel() {
-  const api = createControlApi();
+  const api = createGimbalControlApiClient();
   const snapshot = createStore(buildSnapshot({}));
   const busy = createStore(false);
   const notice = createStore(null);

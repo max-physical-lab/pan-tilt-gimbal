@@ -23,7 +23,7 @@ def capture_motion_feedback_cycle(
 ) -> tuple[Any, Any, MotionFeedbackCycle]:
     """Read one fresh 0x31/0x32 pair and retain explicit incomplete attempts.
 
-    ``bus`` is injected from the active monolithic owner context. This helper
+    ``bus`` is injected from the active CAN owner context. This helper
     never opens a transport, creates an owner, sends motion, or changes axis
     state. The caller feeds a complete cycle to ``update_feedback`` so the
     controller and the evidence traces share exactly the same cycle identity.

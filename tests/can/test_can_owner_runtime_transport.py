@@ -258,7 +258,7 @@ def test_expired_deadline_is_not_replaced_with_a_fresh_write_timeout() -> None:
         owner.close()
 
 
-def test_monolithic_api_bus_session_composes_exactly_one_can_owner() -> None:
+def test_bus_session_composes_exactly_one_can_owner() -> None:
     bus = FakeCanBus()
     state = object.__new__(ApiState)
     state.channel = "fake"

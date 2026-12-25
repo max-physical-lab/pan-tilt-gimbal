@@ -1,4 +1,4 @@
-"""Position-command write boundary used by the monolithic API.
+"""Position-command write boundary used by the control API.
 
 The API owns scheduling and serialization: callers must hold its
 ``_position_setpoint_gate`` while invoking :meth:`write_batch`.  This module

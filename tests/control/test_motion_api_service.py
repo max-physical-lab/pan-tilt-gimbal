@@ -50,7 +50,7 @@ def test_api_main_routes_sigterm_through_cleanup_and_restores_handler(monkeypatc
 
     monkeypatch.setattr(control_api_module, "ThreadingHTTPServer", FakeServer)
     monkeypatch.setattr(control_api_module, "ApiState", lambda **_kwargs: FakeState())
-    monkeypatch.setattr(control_api_module, "_CAMERA_STATUS_CACHE", FakeCameraCache())
+    monkeypatch.setattr(control_api_module, "CAMERA_STATUS_CACHE", FakeCameraCache())
     monkeypatch.setattr(control_api_module.signal, "signal", fake_signal)
     monkeypatch.setattr(sys, "argv", ["gimbal_control_api", "--port", "0"])
 

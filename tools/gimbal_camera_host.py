@@ -27,7 +27,7 @@ CAMERA_READY_POLL_INTERVAL = 0.25
 def _camera_service_state() -> str:
     try:
         result = subprocess.run(
-            ["/usr/bin/systemctl", "is-active", CAMERA_SERVICE],
+            ["/usr/bin/systemctl", "show", CAMERA_SERVICE, "--property=LoadState,ActiveState"],
             capture_output=True,
             text=True,
             timeout=2,
@@ -35,7 +35,10 @@ def _camera_service_state() -> str:
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         return f"error: {exc}"
-    return (result.stdout or result.stderr).strip() or "inactive"
+    unit = dict(line.split("=", 1) for line in result.stdout.splitlines() if "=" in line)
+    if unit.get("LoadState") == "loaded":
+        return unit["ActiveState"]
+    return unit.get("LoadState") or f"error: {result.stderr.strip()}"  # "not-found": the unit is not installed
 
 
 class CameraStatusCache:
@@ -108,8 +111,8 @@ class CameraStatusCache:
 CAMERA_STATUS_CACHE = CameraStatusCache()
 
 
-def camera_status(*, status_cache: CameraStatusCache = CAMERA_STATUS_CACHE) -> dict[str, Any]:
-    return status_cache.snapshot()
+def camera_status() -> dict[str, Any]:
+    return CAMERA_STATUS_CACHE.snapshot()
 
 
 def _camera_stream_ready() -> bool:
@@ -133,11 +136,7 @@ def _wait_camera_stream_ready() -> None:
     )
 
 
-def set_camera_power(
-    enabled: bool,
-    *,
-    status_cache: CameraStatusCache = CAMERA_STATUS_CACHE,
-) -> dict[str, Any]:
+def set_camera_power(enabled: bool) -> dict[str, Any]:
     action = "start" if enabled else "stop"
     try:
         result = subprocess.run(
@@ -164,7 +163,7 @@ def set_camera_power(
                 check=False,
             )
             raise
-    state = status_cache.refresh()
+    state = CAMERA_STATUS_CACHE.refresh()
     if state["enabled"] is not enabled:
         raise GpioError(f"camera service did not reach the requested state: {state['state']}")
     return {"status": "ok", "camera": state, "meaning": "live camera only; recording disabled"}

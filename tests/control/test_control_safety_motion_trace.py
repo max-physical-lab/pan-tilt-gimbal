@@ -9,6 +9,7 @@ import pytest
 from control.control_safety_support import claimed, speed_state_with_fake_bus
 from control_runtime.state_constants import MOTION_TRACE_READ_ERROR_BACKOFF_SECONDS
 from gimbalctl.motion.axis_calibration import TILT_GEAR_REDUCTION_RATIO
+from gimbalctl.motion.speed_units import motor_rpm_to_platform_rad_s
 
 
 def test_speed_command_reports_web_to_pi_can_path_timings() -> None:
@@ -43,7 +44,9 @@ def test_speed_command_trace_correlates_requested_and_driver_speed() -> None:
             return SimpleNamespace(rpm=42)
 
     state = speed_state_with_fake_bus(TraceBus())
-    result = state.set_speed(1, 40, operator_claim=claimed(state), request_id="req-test-motion", client="127.0.0.1")
+    result = state.set_platform_angular_velocity_rad_s(
+        1, motor_rpm_to_platform_rad_s(1, 40), operator_claim=claimed(state), request_id="req-test-motion", client="127.0.0.1"
+    )
     trace = state.motion_trace_snapshot(node_id=1)
     command = trace["samples"][-1]
 
@@ -75,7 +78,9 @@ def test_tilt_speed_command_reports_platform_conversion() -> None:
             return SimpleNamespace(rpm=42)
 
     state = speed_state_with_fake_bus(TraceBus())
-    result = state.set_speed(2, 40, operator_claim=claimed(state, 2), request_id="req-tilt", client="127.0.0.1")
+    result = state.set_platform_angular_velocity_rad_s(
+        2, motor_rpm_to_platform_rad_s(2, 40), operator_claim=claimed(state, 2), request_id="req-tilt", client="127.0.0.1"
+    )
     trace = state.motion_trace_snapshot(node_id=2)
     command = trace["samples"][-1]
 
