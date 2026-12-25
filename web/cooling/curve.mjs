@@ -28,7 +28,6 @@ const HINT = {
 
 /** Auto-mode settings; the fields follow the signal that drives the fan (motor power or CPU temperature). */
 export function mountCurve(root, model) {
-  const banner = h('div', {class: 'notice', hidden: true}, '自動曲線尚未設定：自動模式會維持全速，儲存下方設定即啟用。');
   const form = h('div', {class: 'fields'});
   const hint = h('div', {class: 'l'});
   let fields = [];
@@ -38,7 +37,7 @@ export function mountCurve(root, model) {
     model.saveSettings(Object.fromEntries(fields.map(([key]) => [key, Number(inputs[key].value)])));
     dirty = false;
   });
-  root.append(banner, form, hint, apply);
+  root.append(form, hint, apply);
 
   /** Rebuild the form only when the signal changes (the first view, in practice). */
   function build(signal) {
@@ -57,7 +56,6 @@ export function mountCurve(root, model) {
   model.view.subscribe(view => {
     if (!view?.settings) return;
     if (built !== view.signal) { built = view.signal; build(view.signal); }
-    banner.hidden = view.signal === 'power' || view.automatic_profile_configured !== false;
     if (dirty) return;
     for (const [key] of fields) {
       if (document.activeElement !== inputs[key]) inputs[key].value = view.settings[key];

@@ -360,6 +360,8 @@ def test_fan_manual_modes_are_not_rendered_with_duplicate_state_words() -> None:
 
     assert "FAN OFF" in captured
     assert "FAN OFF OFF" not in captured
+    by_hand = rendered_texts({"fan_mode": "manual", "fan_driver": "linux_pwm_sysfs", "fan_duty_percent": 30, "axes": {}, "imu": {}, "host": {}})
+    assert "FAN MAN PWM 30%" in [text for text, _color in by_hand]
 
 
 def test_fan_percent_requires_a_verified_pwm_driver() -> None:

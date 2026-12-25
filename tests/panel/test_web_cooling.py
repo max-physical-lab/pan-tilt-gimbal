@@ -40,12 +40,11 @@ const fans = [{{id: 'A', available: true, fg_hz: 50, rpm: 1500}}, {{id: 'B', ava
 const motor = {{
   signal: 'power', mode: 'auto', duty_percent: 30, requested_duty_percent: 30, failsafe: false, fans,
   power_w: 12.34, power_raw_w: 14, power_available: true, power_error: null, power_source: 'ina3221',
-  automatic_profile_configured: false,
   settings: {{full_scale_watts: 60, start_watts: 4, hysteresis_watts: 1, minimum_duty_percent: 15, maximum_duty_percent: 45, attack_seconds: 1, release_seconds: 20, failsafe_duty_percent: 20}},
 }};
 const host = {{
   signal: 'temperature', mode: 'auto', duty_percent: 40, requested_duty_percent: 40, failsafe: true, failsafe_reason: 'cpu_temperature_unavailable', fans: [],
-  temperature_c: 51.2, temperature_available: true, temperature_source: 'cpu', automatic_profile_configured: false,
+  temperature_c: 51.2, temperature_available: true, temperature_source: 'cpu',
   settings: {{start_temperature_c: 45, target_temperature_c: 60, minimum_duty_percent: 20, hysteresis_c: 2, failsafe_duty_percent: 60}},
 }};
 
@@ -68,22 +67,20 @@ tiles = root.children.map(tile => tile.textContent);
 assert.match(tiles[0], /控溫溫度51\\.2 °C/);
 assert.match(tiles[2], /無可用溫度，保護輸出 60 %/);
 
-// settings card: fields and hint follow the signal; the unconfigured-curve banner is host-only
+// settings card: fields and hint follow the signal
 const card = new El('section');
 const saved = [];
 const curveModel = {{view: createStore(null), saveSettings: values => saved.push(values)}};
 mountCurve(card, curveModel);
-const [banner, form, hint, apply] = card.children;
+const [form, hint, apply] = card.children;
 curveModel.view.set(motor);
 assert.equal(form.all('input').length, 8);
-assert.equal(banner.hidden, true, 'no curve banner for motor');
 assert.match(form.textContent, /滿檔功率 W.*起轉功率 W.*遲滯 W.*最高 PWM %.*功率上升平滑 秒.*功率下降平滑 秒.*讀不到功率時風扇 %/);
 assert.match(hint.textContent, /最高 PWM × 馬達功率 ÷ 滿檔功率/);
 apply.listeners.click[0]();
 assert.deepEqual(saved[0], {{full_scale_watts: 60, start_watts: 4, hysteresis_watts: 1, minimum_duty_percent: 15, maximum_duty_percent: 45, attack_seconds: 1, release_seconds: 20, failsafe_duty_percent: 20}});
 curveModel.view.set(host);
 assert.equal(form.all('input').length, 5);
-assert.equal(banner.hidden, false, 'host keeps the unconfigured-curve banner');
 assert.match(form.textContent, /起轉溫度 °C.*全速溫度 °C/);
 
 // model: the history and stream samples carry power and no probes

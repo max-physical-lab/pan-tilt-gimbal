@@ -189,13 +189,14 @@ def draw_fan(canvas: Canvas, snapshot: dict[str, object], layout: ScreenLayout =
     over_target = snapshot.get("fan_over_target") is True
     if error:
         label = "FAN ERR"
-    elif mode in {"auto", "on", "off"}:
+    elif mode in {"auto", "on", "off", "manual"}:
+        name = "MAN" if mode == "manual" else mode.upper()
         output_known = driver in {"gpio_on_off", "linux_pwm_sysfs"}
         output = "ON" if output_known and duty is not None and duty > 0 else "OFF" if output_known and duty == 0 else "--"
         if driver == "linux_pwm_sysfs" and duty is not None:
-            label = f"FAN AUTO PWM {duty:.0f}%" if mode == "auto" else f"FAN ON PWM {duty:.0f}%" if mode == "on" else f"FAN OFF PWM {duty:.0f}%"
+            label = f"FAN {name} PWM {duty:.0f}%"
         else:
-            label = "FAN ON" if mode == "on" else "FAN OFF" if mode == "off" else f"FAN AUTO {output}"
+            label = f"FAN {name}" if mode in {"on", "off"} else f"FAN {name} {output}"
     else:
         label = "FAN --"
     if failsafe:

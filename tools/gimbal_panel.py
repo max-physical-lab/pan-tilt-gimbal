@@ -341,7 +341,7 @@ class Handler(BaseHTTPRequestHandler):
         if path.startswith("/api/cooling/") and path.endswith("/stream"):
             self._proxy_event_stream(self.server.fan_url + path, "冷卻即時串流暫時無法連線")  # type: ignore[attr-defined]
             return
-        if path.startswith(("/api/fan/", "/api/nidec-fan/", "/api/cooling/", "/api/power-monitor/")):
+        if path.startswith(("/api/fan/", "/api/cooling/", "/api/power-monitor/")):
             self._proxy("GET", self.server.fan_url)  # type: ignore[attr-defined]
             return
         if path.startswith("/api/"):
@@ -368,7 +368,7 @@ class Handler(BaseHTTPRequestHandler):
         if observer_path is not None:
             self._proxy("POST", self.server.imu_stream_url, observer_path)  # type: ignore[attr-defined]
             return
-        if path.startswith(("/api/fan/", "/api/nidec-fan/", "/api/cooling/", "/api/power-monitor/")):
+        if path.startswith(("/api/fan/", "/api/cooling/", "/api/power-monitor/")):
             self._proxy("POST", self.server.fan_url)  # type: ignore[attr-defined]
             return
         if path.startswith("/api/"):

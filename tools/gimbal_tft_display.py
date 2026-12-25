@@ -825,7 +825,7 @@ class TelemetryCollector:
             and fan_age <= 3.0
         )
         fan = fan_data if fan_fresh else {}
-        fan_mode = fan.get("mode") if fan.get("mode") in {"auto", "on", "off"} else None
+        fan_mode = fan.get("mode") if fan.get("mode") in {"auto", "on", "off", "manual"} else None
         fan_duty_percent = fan.get("duty_percent")
         if isinstance(fan_duty_percent, bool) or not isinstance(fan_duty_percent, (int, float)):
             fan_duty_percent = None
