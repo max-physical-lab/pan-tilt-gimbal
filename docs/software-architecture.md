@@ -20,6 +20,9 @@ runs: a key of an earlier process, a stale key or a changed payload is refused, 
 answer again. Commands that can start motion also say how long their sender waits, and are refused after that. The
 rules are in [gimbal-can.md](gimbal-can.md); the browser's side is `web/core/control-client.mjs` alone.
 
+Every planned path is one job in `jobs.jsonl`, on disk before its first setpoint; `/api/jobs` answers from that file what
+became of it, also after a restart.
+
 ## Dependency direction
 
 `src/gimbalctl/` holds domain logic, hardware adapters and protocols. It does not import `tools/` (the executables),

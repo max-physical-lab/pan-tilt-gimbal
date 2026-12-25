@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import time
+from collections.abc import Callable
 from typing import Any
 
 from gimbalctl.motion.axis_profiles import F5_SPEED_PARAMETER_BASE_SUBDIVISION
@@ -16,7 +17,7 @@ from gimbalctl.motion.runtime_model import (
 )
 from gimbalctl.motion.send_trace import PositionWriteAttempt, distribution, samples_after
 from gimbalctl.motion.snapshot import MotionAxisSnapshotV1, MotionStatusSnapshotV1
-from gimbalctl.motion.value_types import PathEnd
+from gimbalctl.motion.value_types import JobEnd
 
 
 class PlannedMotionDiagnosticsMixin:
@@ -230,7 +231,6 @@ class PlannedMotionDiagnosticsMixin:
         node_id: int,
         error: str,
         *,
-        outcome: str = "faulted",
         reason: str = "axis_faulted",
         now: float | None = None,
     ) -> str | None:
@@ -239,9 +239,7 @@ class PlannedMotionDiagnosticsMixin:
         self._axis(node_id)
         now = time.monotonic() if now is None else now
         with self._lock:
-            return self._position_controller.fail(
-                node_id, self._axes, error, outcome=outcome, reason=reason, now=now
-            )
+            return self._position_controller.fail(node_id, self._axes, error, reason=reason, now=now)
 
     def deactivate_all(self, *, ended_by: str | None = None, now: float | None = None) -> None:
         """Invalidate queued setpoints before a manual supply/drive transition."""
@@ -252,16 +250,10 @@ class PlannedMotionDiagnosticsMixin:
             for state in self._axes.values():
                 state.deactivate()
 
-    @property
-    def has_path_ends(self) -> bool:
-        return bool(self._position_controller.path_ends)
+    def on_job_end(self, tell: Callable[[JobEnd], None]) -> None:
+        """Have every path's end told once, the moment it is decided; ``tell`` must not block."""
 
-    def take_path_ends(self) -> list[PathEnd]:
-        """Hand over how paths ended since the last call, oldest first; each end is given out once."""
-
-        with self._lock:
-            ends, self._position_controller.path_ends = self._position_controller.path_ends, []
-            return ends
+        self._position_controller.on_job_end = tell
 
     def has_active_motion(self, node_id: int | None = None) -> bool:
         with self._lock:

@@ -21,14 +21,15 @@ def _ready_axis() -> AxisPositionState:
     return state
 
 
-def test_capture_target_advance_and_stop_are_axis_owned_transitions() -> None:
+def test_capture_brake_advance_and_stop_are_axis_owned_transitions() -> None:
     state = _ready_axis()
     assert state.state == "ready"
     assert state.generation == 1
     assert state.reference_coordinate_counts == 0
 
-    state.accept_target(4.0, now=2.0)
-    assert state.state == "moving"
+    state.invalidate_command()
+    state.start_stop_planner(initial_state=(0.0, 4.0, 0.0, 0.0), now=2.0)
+    assert state.state == "stopping"
     assert state.generation == 2
     assert state.intent_sequence == 1
     stale_generation = state.generation

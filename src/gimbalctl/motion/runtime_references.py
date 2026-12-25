@@ -6,12 +6,13 @@ import math
 import time
 from collections.abc import Mapping, Sequence
 from typing import Any
+from uuid import uuid4
 
 from gimbalctl.motion.axis_profiles import F5_SPEED_PARAMETER_BASE_SUBDIVISION, MotionAxisProfile, _f5_speed_limit_rpm
 from gimbalctl.motion.position_controller import stationary_settle_can_be_released
 from gimbalctl.motion.position_feedback import F6_RPM_TO_COORDINATE_DIRECTION as F6_RPM_TO_COORDINATE_DIRECTION
 from gimbalctl.motion.runtime_model import _AxisMotionState
-from gimbalctl.motion.value_types import AxisLimits, refuse_expired
+from gimbalctl.motion.value_types import AxisLimits, MotionJob
 
 
 class PlannedMotionReferenceManagementMixin:
@@ -134,51 +135,18 @@ class PlannedMotionReferenceManagementMixin:
             raise ValueError("captured F5 coordinate leaves no usable Tilt rotation range")
         return limits
 
-    def set_target(
-        self,
-        node_id: int,
-        target_deg: float,
-        *,
-        now: float | None = None,
-        start_by: float | None = None,
-    ) -> dict[str, Any]:
-        self._axis(node_id)
-        if isinstance(target_deg, bool) or not isinstance(target_deg, (int, float)):
-            raise ValueError("target_degrees must be a number")
-        target = float(target_deg)
-        if not math.isfinite(target):
-            raise ValueError("target_degrees must be finite")
-        now = time.monotonic() if now is None else now
-        if not math.isfinite(now):
-            raise ValueError("motion time must be finite monotonic time")
-
-        with self._lock:
-            if self._position_controller.owns_path:
-                raise ValueError("a coordinated waypoint path owns both planned-position axes")
-            state = self._axes[node_id]
-            if state.planner is None or state.reference_coordinate_counts is None:
-                raise ValueError("capture the current position reference first")
-            if state.state in {"stopping", "settling"}:
-                raise ValueError("axis is still settling; wait for the planned move to finish")
-            if state.state == "fault":
-                raise ValueError("position controller is faulted; inspect CAN state before retrying")
-            assert state.limits is not None
-            state.limits.validate_angle(target)
-            refuse_expired(start_by)
-            state.accept_target(target, now=now)
-            return self._snapshot_axis(state, now)
-
     def set_waypoints(
         self,
         destinations: Sequence[Mapping[int, float]],
         *,
         requested_duration_seconds: float | None = None,
         now: float | None = None,
-        requested_by: str | None = None,
+        job: MotionJob | None = None,
         start_by: float | None = None,
     ) -> dict[str, Any]:
-        """Plan and start one synchronized route through exact Pan/Tilt points."""
+        """Plan and start one synchronized route through exact Pan/Tilt points; without a job it gets one of its own."""
 
+        job = job or MotionJob(uuid4().hex, {})
         now = time.monotonic() if now is None else now
         if not math.isfinite(now):
             raise ValueError("motion time must be finite monotonic time")
@@ -189,7 +157,7 @@ class PlannedMotionReferenceManagementMixin:
                     destinations,
                     requested_duration_seconds=requested_duration_seconds,
                     now=now,
-                    requested_by=requested_by,
+                    job=job,
                     start_by=start_by,
                 )
             else:
@@ -199,6 +167,7 @@ class PlannedMotionReferenceManagementMixin:
                     update_rate_hz=self._update_rate_hz,
                     requested_duration_seconds=requested_duration_seconds,
                     now=now,
+                    job=job,
                     start_by=start_by,
                 )
                 result = {"status": "accepted", "path": path}
@@ -211,7 +180,7 @@ class PlannedMotionReferenceManagementMixin:
         destination: Mapping[int, float],
         *,
         now: float | None = None,
-        requested_by: str | None = None,
+        job: MotionJob,
         start_by: float | None = None,
     ) -> dict[str, Any]:
         """Replace the active coupled path, rejecting idle and settle states."""
@@ -221,7 +190,7 @@ class PlannedMotionReferenceManagementMixin:
             raise ValueError("motion time must be finite monotonic time")
         with self._lock:
             result = self._position_controller.retarget_latest_pose(
-                self._axes, destination, now=now, requested_by=requested_by, start_by=start_by
+                self._axes, destination, now=now, job=job, start_by=start_by
             )
             if result.get("status") == "accepted":
                 result["motion"] = self.snapshot(now=now)

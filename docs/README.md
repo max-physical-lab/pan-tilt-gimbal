@@ -33,6 +33,7 @@
 - **第一次接手／改專案名稱**：本頁 → [`gimbal-vocabulary.md`](gimbal-vocabulary.md) → 根目錄 [`README.md`](../README.md)。
 - **滑桿、操作狀態、資料新鮮度或畫面文案**：[`gimbal-panel.md`](gimbal-panel.md)；操作意圖不能把目標命令冒充成實際回讀。
 - **CAN、馬達使能、Encoder、速度或安全停止**：[`gimbal-can.md`](gimbal-can.md) → [`servo42d/00-index.md`](servo42d/00-index.md)。操作前先確認目前 CAN owner；不能在 owner 尚持有裝置時另開 probe。
+- **某條路徑後來怎麼了（重啟後也查得到）**：`GET /api/jobs`，紀錄在 `jobs.jsonl`，欄位見 [`gimbal-can.md`](gimbal-can.md)。
 - **IMU 去底座晃動／閉迴路控制**：先讀 [`gimbal-motion-control-design.md`](gimbal-motion-control-design.md)，區分已實作觀測、離線設計與實機驗收。
 - **風扇、自動溫控或 PWM**：[`pi-board-cooling.md`](pi-board-cooling.md)。不可把 GPIO 輸出狀態當成風扇轉速或溫度保證。
 - **螢幕、SPI、BL 或開機設定**：[`st7789-display.md`](st7789-display.md)；發布／回復走 [`gimbal-release.md`](gimbal-release.md)。

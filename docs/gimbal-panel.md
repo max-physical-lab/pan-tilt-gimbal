@@ -82,12 +82,12 @@
 
 ### 位置規劃 API
 
-- 速度滑桿保留原有單軸 F6「按住才轉」操作。單軸角度模式與雙軸路徑都由 Pi 本機規劃器執行；瀏覽器送目標，不當控制時鐘。
+- 速度滑桿保留原有單軸 F6「按住才轉」操作。雙軸路徑由 Pi 本機規劃器執行；瀏覽器送目標，不當控制時鐘。
 - 操作者先為兩軸分別擷取目前 `0x31` Encoder 位置作為相對 0° 參考；不尋找原點、不送 `0x92`。Pan／Tilt 的動態限制可各自設定，未設定時沿用 15°/s、20°/s²、80°/s³；Pan 與 Tilt 同一套模型（Pan 可無限旋轉）：皆無預設角度包絡，僅受 F5 signed 24-bit 座標限制（Pan 6:1 約 ±30719°、Tilt 4:1 約 ±46079°）。位置範圍是軟體限制，不是實體限位或碰撞感測器。
-- 位置規劃 API 接受單軸絕對目標與雙軸連續路徑。路徑最多 64 個 Pan/Tilt waypoint；起點與終點停穩，中間點共用時間軸連續通過，只有軸反向時該軸會在該點停下。Pi 依每軸速度、加速度、jerk 與位置範圍規劃，並用 Encoder 與轉速回讀確認到位。
-- Pi 預設以 100 Hz 產生 F5 絕對位置更新；閒置時可透過 API 設定 100 至 2000 Hz 的指定級距。1000 Hz 以上尚未經實機驗證，設定值不代表實際達成率。API 記錄實際 F5 寫入間隔、CAN 寫入耗時、忙碌 tick 與 missed deadline；運動期間以非阻塞方式輪詢 10 Hz 的 `0x32` 速度回讀，最長等待 250 ms，並記錄成功或逾時樣本的 CAN 往返時間，不會因此中斷位置命令。終點仍以同步 Encoder 和速度回讀確認到位；驅動器速度樣本不是 Encoder 速度的連續高頻量測。
+- 位置規劃 API 接受雙軸連續路徑，最多 64 個 Pan/Tilt waypoint；起點與終點停穩，中間點共用時間軸連續通過，只有軸反向時該軸會在該點停下。Pi 依每軸速度、加速度、jerk 與位置範圍規劃，並用 Encoder 與轉速回讀確認到位。
+- Pi 預設以 100 Hz 產生 F5 絕對位置更新；每條路徑以 `update_rate_hz` 指定 100 至 2000 Hz 的級距。1000 Hz 以上尚未經實機驗證，設定值不代表實際達成率。API 記錄實際 F5 寫入間隔、CAN 寫入耗時、忙碌 tick 與 missed deadline；運動期間以非阻塞方式輪詢 10 Hz 的 `0x32` 速度回讀，最長等待 250 ms，並記錄成功或逾時樣本的 CAN 往返時間，不會因此中斷位置命令。終點仍以同步 Encoder 和速度回讀確認到位；驅動器速度樣本不是 Encoder 速度的連續高頻量測。
 - 若終點讀回確認速度為零、但 Encoder 殘差仍大於 0.35°，控制器會從最新 Encoder 位置重新規劃最多兩次、每次最多 1° 的修正；修正後仍無法停穩就受控失敗。
-- 路徑 API：`POST /api/motion/position/path` 開始路徑或要求同步平滑停止，`GET /api/motion/position/path/status` 讀進度（路徑結束後 `path.state` 只會是 `complete`、`cancelled`、`fault` 或 `power_off`，定下後不因關閉馬達電源而改寫；擷取新參考點後 `path` 為 `null`）；`POST /api/motion/position/update-rate` 設定閒置更新率；`GET /api/motion/position/speed-trace?axis=1|2` 取得速度回讀 trace。這些操作不出現在控制面板。
+- 路徑 API：`POST /api/motion/position/path` 開始路徑或要求同步平滑停止，`GET /api/motion/position/path/status` 讀進度（路徑結束後 `path.state` 只會是 `complete`、`cancelled` 或 `fault`，定下後不因關閉馬達電源而改寫；擷取新參考點後 `path` 為 `null`）；`GET /api/motion/position/speed-trace?axis=1|2` 取得速度回讀 trace。這些操作不出現在控制面板。
 - 控制面板提供每軸靜態目標位置操作。
 - 馬達內部位置迴路依 F5 追蹤軌跡，Encoder 到位讀值是馬達軸量測再依齒輪比換算；它不量測影像穩定，也不能消除齒隙。IMU 約 52 Hz，取樣率不足以評估高於 26 Hz 的振動。
 - 位置參考建立後，速度命令、歸零、CAN 使能切換會被擋下，直到動作結束並明確「回到速度控制」。兩模式不會同時向同一軸送命令；停止按鈕在路徑執行時要求雙軸一起平滑減速。

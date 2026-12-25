@@ -148,15 +148,13 @@ def test_f5_coordinate_tick_fault_preserves_error_and_generation(
         runtime.capture_reference(
             node_id,
             coordinate_counts=0,
-            speed_rpm=0,
+            speed_rpm=0 if coordinated else 4,
             minimum_angle_deg=-30,
             maximum_angle_deg=30,
             now=0.0,
         )
     if coordinated:
         runtime.set_waypoints([{1: 10.0, 2: 10.0}], now=0.0)
-    else:
-        runtime.set_target(1, 10.0, now=0.0)
     generation = runtime._axes[1].generation
     _force_axis_f5_coordinate_out_of_range(monkeypatch, node_id=1)
 

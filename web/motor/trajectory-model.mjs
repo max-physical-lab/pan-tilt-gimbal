@@ -7,7 +7,7 @@ const TRACE_POLL_MS = 250;
 const MAX_SAMPLES = 4000;
 const PRE_START_SLACK_S = 0.2;
 const TRACE_TIMEOUT_MS = 3000;
-const FINISHED = new Set(['settled', 'complete', 'cancelled', 'already_at_target']);
+const FINISHED = new Set(['settled', 'complete', 'cancelled']);
 const query = params => `pan=${params.pan}&tilt=${params.tilt}&t_ref=${params.tRef}&rate=${params.rate}&points=400`;
 
 const emptyState = () => ({preview: null, error: null, note: null, phase: 'idle', plan: null, measured: {}, cursor: null});
@@ -112,8 +112,8 @@ export function createTrajectoryModel({model}) {
     if (state.get().phase !== 'running' || !startAnswered) return;
     const pathState = snapshot.path?.state;
     const settled = AXIS_IDS.every(id => ['settled', 'ready'].includes(snapshot.motion[id]?.state));
-    if (FINISHED.has(pathState) || (pathState == null && settled && t0 != null)) endRun('done');
-    else if (['fault', 'failed', 'error', 'power_off'].includes(pathState)) endRun('fault');
+    if (FINISHED.has(pathState) || (pathState == null && settled)) endRun('done');
+    else if (['fault', 'failed', 'error'].includes(pathState)) endRun('fault');
   }
 
   /** Re-plan with the last parameters (used after the limits changed). */

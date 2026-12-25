@@ -7,7 +7,7 @@ import time
 from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import StrEnum
-
+from typing import Any
 
 
 class MotionMode(StrEnum):
@@ -87,9 +87,11 @@ class CommandRefused(ValueError):
     def __init__(self, reason: str, message: str) -> None:
         super().__init__(message)
         self.reason = reason
+        self.job: str | None = None  # set once the command had a job id
 
     def body(self) -> dict[str, str]:
-        return {"status": "blocked", "reason": self.reason, "message": str(self)}
+        job = {} if self.job is None else {"job": self.job}
+        return {"status": "blocked", "reason": self.reason, "message": str(self), **job}
 
 
 def refuse_expired(start_by: float | None) -> None:
@@ -99,6 +101,26 @@ def refuse_expired(start_by: float | None) -> None:
         raise CommandRefused(
             "request_expired_before_start", "the sender stopped waiting before this command could start; nothing was moved"
         )
+
+
+@dataclass(eq=False)
+class MotionJob:
+    """One planned path on its way from its sender to its start."""
+
+    id: str
+    by: Mapping[str, Any]
+    overtaken_by: str | None = None  # what came in after it and wins
+    started: bool = False
+
+
+def refuse_late(job: MotionJob, start_by: float | None) -> None:
+    """Call right before a job takes effect: something newer may have come in, or its sender may have left."""
+
+    if job.overtaken_by is not None:
+        raise CommandRefused(
+            "overtaken_before_start", f"{job.overtaken_by} came in before this command could start; nothing was moved for it"
+        )
+    refuse_expired(start_by)
 
 
 class IntentMailbox:
@@ -139,14 +161,14 @@ class MotionReference:
     trajectory_remaining_seconds: float
 
 @dataclass(frozen=True)
-class PathEnd:
-    """How one coordinated path ended. The field names are those of its row in the event file."""
+class JobEnd:
+    """How one planned path ended; the job journal keeps it."""
 
-    path_id: str
-    axes: tuple[int, ...]
-    outcome: str  # reached, stopped, faulted or power_off
-    reason: str
-    ended_by: str | None  # who asked for the end; None when nobody did or it is not known
-    error: str | None
-    final_encoder_position_deg: Mapping[int, float]  # only the axes read back standing still
-    elapsed_seconds: float
+    job: str
+    outcome: str  # done, short or stale, see position_feedback.path_outcome
+    stopped: bool  # a Stop, or a release before its endpoint was confirmed, ended it
+    why: str | None  # what ended it, None when its endpoint was confirmed
+    ended_by: Mapping[str, Any] | None  # who asked for the end; None when nobody did or it is not known
+    replaced_by: str | None  # the job that took over from it
+    pose: Mapping[int, float | None]
+    run_t: float

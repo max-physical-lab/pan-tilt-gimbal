@@ -8,7 +8,7 @@ from contextlib import nullcontext
 from types import SimpleNamespace
 
 import pytest
-from control.motion_api_support import LoopPacer, _paced_api, _run_loop_until
+from control.motion_api_support import LoopPacer, _paced_api, _run_loop_until, a_job
 from encoder.encoder_feedback_support import FakeCanBus, _encoder_reply, _mark_disable_acknowledged_for_poll_test
 from gimbalctl.can.f5_pacer_constants import KIND_F5, KIND_POLL
 from gimbalctl.encoder.feedback import EncoderFeedback
@@ -59,7 +59,7 @@ def polled_api(*, silent_nodes: frozenset[int] = frozenset()):
 
 def start_path(api, *, encoder_poll_hz: int | None, t_ref_seconds: float = 4.0):
     return api.set_planned_t_ref_path(
-        [{1: 20.0, 2: 10.0}], t_ref_seconds=t_ref_seconds, update_rate_hz=200, encoder_poll_hz=encoder_poll_hz
+        [{1: 20.0, 2: 10.0}], t_ref_seconds=t_ref_seconds, update_rate_hz=200, encoder_poll_hz=encoder_poll_hz, job=a_job()
     )
 
 

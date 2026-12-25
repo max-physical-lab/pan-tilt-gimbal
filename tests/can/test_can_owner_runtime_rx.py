@@ -15,7 +15,7 @@ from gimbal_control_api import ApiState
 from gimbalctl.can.owner_runtime import CanOwnerRuntime
 from gimbalctl.can.tx_scheduler import PositionSetpoint
 from gimbalctl.encoder.velocity import EncoderVelocityEstimator, EncoderVelocityTracker
-from gimbalctl.motion.runtime import PlannedMotionRuntime
+from motion.motion_runtime_support import _referenced_runtime
 from waiting import join, wait_until
 
 
@@ -176,17 +176,9 @@ def test_motion_ingest_records_owner_sample_once_with_rx_time(source: str) -> No
     owner.start()
     _mark_disable_acknowledged_for_poll_test(owner)
     api = object.__new__(ApiState)
-    api.motion_runtime = PlannedMotionRuntime()
+    api.motion_runtime = _referenced_runtime()
     api._position_setpoint_gate = threading.Lock()
-    api.motion_runtime.capture_reference(
-        1,
-        coordinate_counts=10_000,
-        speed_rpm=0,
-        minimum_angle_deg=-30,
-        maximum_angle_deg=30,
-        now=0.0,
-    )
-    api.motion_runtime.set_target(1, 10.0, now=0.0)
+    api.motion_runtime.set_waypoints([{1: 10.0, 2: 0.0}], now=0.0)
     api.motion_runtime.step(0.01, now=0.01)
     cursors = {1: 0, 2: 0}
     try:

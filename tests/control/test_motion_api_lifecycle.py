@@ -19,9 +19,10 @@ def test_shutdown_stops_the_workers_once_and_retries_only_the_owner_close(monkey
     api = object.__new__(ApiState)
     calls: list[str] = []
     api._shutdown_workers_stopped = False
-    api.motion_runtime = SimpleNamespace(has_active_motion=lambda *_args: False, take_path_ends=lambda: [])
+    api.motion_runtime = SimpleNamespace(has_active_motion=lambda *_args: False)
     api.speed_lease_registry = SpeedLeaseRegistry((1, 2), lease_seconds=1.5)
-    api._motor_command_gate = threading.RLock()
+    api.position_control_service = SimpleNamespace(overtake=lambda _what: None)
+    api.job_journal = SimpleNamespace(close=lambda: calls.append("jobs"))
     api.io_lock = threading.Lock()
     api._status_wakeup = threading.Event()
     for name in ("safety", "motor_power", "motion_control", "status", "health"):
@@ -40,7 +41,7 @@ def test_shutdown_stops_the_workers_once_and_retries_only_the_owner_close(monkey
 
     control_api_module._close_state_with_auto_return_retry(api, timeout=2.5, retry_interval=0.0)
 
-    assert calls == ["safety", "motor_power", "motion_control", "speed_trace", "status", "health", "drop", "drop"]
+    assert calls == ["safety", "motor_power", "motion_control", "jobs", "speed_trace", "status", "health", "drop", "drop"]
 
 
 def test_shutdown_does_not_retry_an_owner_close_that_failed_for_another_reason() -> None:

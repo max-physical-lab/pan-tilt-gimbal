@@ -102,23 +102,18 @@ traj.request({{pan: 7, tilt: 2, tRef: 3, rate: 100}});
 await sleep(450);
 assert.equal(traj.state.get().phase, 'idle', 'editing after a finished run returns to live preview');
 assert.deepEqual(traj.state.get().measured, {{}});
-assert.equal(await traj.beginRun(), true);
-traj.started({{path: {{state: 'running'}}, motion: moving}});
-traj.observe({{path: {{state: 'power_off'}}, motion: {{1: {{state: 'speed'}}, 2: {{state: 'speed'}}}}}});
-await sleep(100);
-assert.equal(traj.state.get().phase, 'fault', 'a path the power-off ended is not collected any longer');
 
-// every way a path can end ends the run and its trace requests; what the previous path left behind does not
-for (const [ending, phase] of [['complete', 'done'], ['cancelled', 'done'], ['already_at_target', 'done'], ['fault', 'fault'], ['power_off', 'fault']]) {{
+// every way a path can end ends the run and its trace requests, as does a start that found the axes at their target (no path);
+// what the previous path left behind does not
+for (const [ending, phase] of [['complete', 'done'], ['cancelled', 'done'], [null, 'done'], ['fault', 'fault']]) {{
   traj.request({{pan: 7, tilt: 2, tRef: 3, rate: 100}});
   await sleep(300);
   assert.equal(await traj.beginRun(), true);
-  traj.observe({{path: {{state: ending}}, motion: rest}});
+  traj.observe({{path: ending && {{state: ending}}, motion: rest}});
   await sleep(50);
   assert.equal(traj.state.get().phase, 'running', `the previous path's ${{ending}} ended a run that has not started`);
-  if (ending !== 'already_at_target') traj.started({{path: {{state: 'running'}}, motion: moving}});
-  else traj.started({{path: {{state: ending}}, motion: rest}});
-  traj.observe({{path: {{state: ending}}, motion: rest}});
+  if (ending) traj.started({{path: {{state: 'running'}}, motion: moving}});
+  traj.started({{path: ending && {{state: ending}}, motion: rest}});
   await sleep(100);
   assert.equal(traj.state.get().phase, phase, ending);
   const asked = calls.length;

@@ -26,12 +26,11 @@ def test_settling_tolerance_accepts_or_corrects_static_encoder_residual(
     runtime.capture_reference(
         1,
         coordinate_counts=30,
-        speed_rpm=0,
+        speed_rpm=10,
         minimum_angle_deg=-60,
         maximum_angle_deg=60,
         now=0.0,
     )
-    runtime.set_target(1, -4.5, now=0.0)
 
     now = 0.0
     for _ in range(2_000):
@@ -70,12 +69,11 @@ def test_endpoint_correction_replans_from_encoder_and_settles_on_target() -> Non
     runtime.capture_reference(
         1,
         coordinate_counts=30,
-        speed_rpm=0,
+        speed_rpm=10,
         minimum_angle_deg=-60,
         maximum_angle_deg=60,
         now=0.0,
     )
-    runtime.set_target(1, -4.5, now=0.0)
 
     now = 0.0
     for _ in range(2_000):
@@ -130,12 +128,11 @@ def test_stationary_out_of_tolerance_axis_corrects_before_reference_release() ->
     runtime.capture_reference(
         1,
         coordinate_counts=30,
-        speed_rpm=0,
+        speed_rpm=10,
         minimum_angle_deg=-60,
         maximum_angle_deg=60,
         now=0.0,
     )
-    runtime.set_target(1, -4.5, now=0.0)
 
     now = 0.0
     for _ in range(2_000):

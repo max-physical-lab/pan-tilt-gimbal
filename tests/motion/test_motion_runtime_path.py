@@ -10,22 +10,20 @@ from motion.motion_runtime_support import (
     _run_to_endpoint,
 )
 from gimbalctl.motion.runtime import PlannedMotionRuntime
-from gimbalctl.motion.runtime_model import POSITION_F5_ACCELERATION, POSITION_UPDATE_PERIOD_SECONDS, PositionSetpoint
+from gimbalctl.motion.runtime_model import POSITION_F5_ACCELERATION, PositionSetpoint
 from gimbalctl.motion.send_trace import PositionWriteAttempt
-from gimbalctl.motion.value_types import MotionMode
+from gimbalctl.motion.value_types import JobEnd, MotionJob, MotionMode
+
+
+def _job_ends(runtime: PlannedMotionRuntime) -> list[JobEnd]:
+    ends: list[JobEnd] = []
+    runtime.on_job_end(ends.append)
+    return ends
 
 
 def test_busy_ticks_count_as_deadline_misses_without_double_counting_due_slots() -> None:
-    runtime = PlannedMotionRuntime()
-    runtime.capture_reference(
-        1,
-        coordinate_counts=0,
-        speed_rpm=0,
-        minimum_angle_deg=-30,
-        maximum_angle_deg=30,
-        now=0.0,
-    )
-    runtime.set_target(1, 10.0, now=0.0)
+    runtime = _referenced_runtime()
+    runtime.set_waypoints([{1: 10.0, 2: 0.0}], now=0.0)
 
     runtime.note_scheduled_tick()
     runtime.note_busy_tick()
@@ -112,29 +110,20 @@ def test_command_metrics_reset_on_reference_and_survive_release_or_deactivation(
 
 
 def test_encoder_trace_returns_settling_readbacks_with_sequences() -> None:
-    runtime = PlannedMotionRuntime()
-    runtime.capture_reference(
-        1,
-        coordinate_counts=10_000,
-        speed_rpm=0,
-        minimum_angle_deg=-30,
-        maximum_angle_deg=30,
-        now=0.0,
-    )
-    runtime.set_target(1, 0.0, now=0.0)
-    setpoint = runtime.step(0.01, now=0.01)[0]
-    runtime.mark_sent(setpoint, sent_at=0.01)
+    runtime = _referenced_runtime()
+    runtime.set_waypoints([{1: 10.0, 2: 0.0}], now=0.0)
+    coordinates, now = _run_to_endpoint(runtime, now=0.0)
     runtime.record_motion_encoder_readback_error(
         1,
         error="CanTimeout: delayed settle read",
-        now=0.05,
+        now=now + 0.05,
     )
     for index in range(3):
         state = runtime.update_feedback(
             1,
-            coordinate_counts=setpoint.target_coordinate_counts,
+            coordinate_counts=coordinates[1],
             speed_rpm=0,
-            now=0.1 + index * 0.1,
+            now=now + 0.1 + index * 0.1,
         )
         if index == 0:
             assert state["stationary_feedback_samples"] == 0
@@ -162,106 +151,10 @@ def test_encoder_trace_returns_settling_readbacks_with_sequences() -> None:
     )
 
 
-def test_target_path_is_jerk_limited_and_requires_encoder_confirmation() -> None:
-    runtime = PlannedMotionRuntime()
-    runtime.capture_reference(
-        2,
-        coordinate_counts=123_456,
-        speed_rpm=0,
-        minimum_angle_deg=-30,
-        maximum_angle_deg=30,
-        now=0.0,
-    )
-    runtime.set_target(2, 10.0, now=0.0)
-
-    final_setpoint = None
-    now = 0.0
-    for _ in range(5000):
-        now += 0.005
-        setpoints = runtime.step(0.005, now=now)
-        if setpoints:
-            final_setpoint = setpoints[-1]
-        if runtime.state_for_axis(2) == "settling":
-            break
-
-    assert final_setpoint is not None
-    assert final_setpoint.target_coordinate_counts == 123_456 + round(10 * 16384 * 4 / 360)
-    assert final_setpoint.acceleration == POSITION_F5_ACCELERATION
-    assert runtime.state_for_axis(2) == "settling"
-    assert runtime.has_active_motion(2)
-    hold_setpoint = runtime.hold_setpoint(2)
-    assert hold_setpoint is not None
-    assert hold_setpoint.target_coordinate_counts == final_setpoint.target_coordinate_counts
-    assert hold_setpoint.acceleration == 2
-
-    for index in range(3):
-        state = runtime.update_feedback(
-            2,
-            coordinate_counts=final_setpoint.target_coordinate_counts,
-            speed_rpm=0,
-            now=now + 0.1 * (index + 1),
-        )
-    assert state["state"] == "settled"
-    assert state["tracking_error_degrees"] == 0.0
-    assert not runtime.has_active_motion(2)
-
-    released = runtime.release_reference(2, now=now + 0.4)
-    assert released["released"] is True
-    assert released["mode"] == "speed"
-
-
-def test_short_pan_s_curve_after_long_move_reaches_encoder_settling() -> None:
-    runtime = PlannedMotionRuntime()
-    runtime.capture_reference(
-        1,
-        coordinate_counts=100_000,
-        speed_rpm=0,
-        minimum_angle_deg=-60,
-        maximum_angle_deg=60,
-        now=0.0,
-    )
-
-    def complete_move(target_deg: float, now: float) -> float:
-        runtime.set_target(1, target_deg, now=now)
-        setpoint = None
-        for index in range(5_000):
-            now += POSITION_UPDATE_PERIOD_SECONDS
-            setpoints = runtime.step(POSITION_UPDATE_PERIOD_SECONDS, now=now)
-            if setpoints:
-                setpoint = setpoints[-1]
-            if runtime.state_for_axis(1) == "settling":
-                break
-        assert runtime.state_for_axis(1) == "settling"
-        assert setpoint is not None
-        for index in range(3):
-            state = runtime.update_feedback(
-                1,
-                coordinate_counts=setpoint.target_coordinate_counts,
-                speed_rpm=0,
-                now=now + 0.1 * (index + 1),
-            )
-        assert state["state"] == "settled"
-        return now + 0.3
-
-    now = complete_move(30.8, 0.0)
-    now = complete_move(39.2, now)
-
-    assert runtime.state_for_axis(1) == "settled"
-
-
 def test_encoder_feedback_window_waits_until_all_axis_trajectories_finish() -> None:
     runtime = PlannedMotionRuntime()
-    runtime.capture_reference(
-        1,
-        coordinate_counts=0,
-        speed_rpm=0,
-        minimum_angle_deg=-60,
-        maximum_angle_deg=60,
-        now=0.0,
-    )
-    runtime.capture_reference(2, coordinate_counts=0, speed_rpm=0, now=0.0)
-    runtime.set_target(1, 1.0, now=0.0)
-    runtime.set_target(2, 20.0, now=0.0)
+    for node_id, speed_rpm in ((1, 4), (2, 8)):  # each axis brakes on its own from the speed it had
+        runtime.capture_reference(node_id, coordinate_counts=0, speed_rpm=speed_rpm, now=0.0)
 
     pan_waiting_for_feedback = False
     now = 0.0
@@ -269,7 +162,7 @@ def test_encoder_feedback_window_waits_until_all_axis_trajectories_finish() -> N
         now += 0.01
         runtime.step(0.01, now=now)
         states = runtime.snapshot(now=now)["axes"]
-        if states["1"]["state"] == "settling" and states["2"]["state"] == "moving":
+        if states["1"]["state"] == "settling" and states["2"]["state"] == "stopping":
             pan_waiting_for_feedback = True
             assert runtime.has_trajectory_in_progress()
         if not runtime.has_trajectory_in_progress():
@@ -282,16 +175,8 @@ def test_encoder_feedback_window_waits_until_all_axis_trajectories_finish() -> N
 
 
 def test_f5_trace_preserves_command_timing_and_detects_cursor_gaps() -> None:
-    runtime = PlannedMotionRuntime()
-    runtime.capture_reference(
-        1,
-        coordinate_counts=100_000,
-        speed_rpm=0,
-        minimum_angle_deg=-30,
-        maximum_angle_deg=30,
-        now=1.0,
-    )
-    runtime.set_target(1, 10.0, now=1.0)
+    runtime = _referenced_runtime()
+    runtime.set_waypoints([{1: 10.0, 2: 0.0}], now=1.0)
     setpoint = runtime.step(0.005, now=1.005)[0]
     runtime.mark_sent(setpoint, sent_at=1.005)
 
@@ -330,10 +215,6 @@ def test_f5_trace_preserves_command_timing_and_detects_cursor_gaps() -> None:
         "mode": "angle",
     }
     assert sample["write_status"] == "success"
-    assert sample["path_id"] is None
-    assert sample["path_progress_normalized"] is None
-    assert sample["path_segment_index"] is None
-    assert sample["path_segment_count"] is None
     assert runtime.trace_snapshot(1, after_sequence=1)["samples"] == []
 
     axis = runtime.snapshot(now=1.005)["axes"]["1"]
@@ -345,16 +226,8 @@ def test_f5_trace_preserves_command_timing_and_detects_cursor_gaps() -> None:
 
 
 def test_motion_snapshot_can_cadence_uses_receipt_completion_not_attempt_end() -> None:
-    runtime = PlannedMotionRuntime()
-    runtime.capture_reference(
-        1,
-        coordinate_counts=100_000,
-        speed_rpm=0,
-        minimum_angle_deg=-30,
-        maximum_angle_deg=30,
-        now=1.0,
-    )
-    runtime.set_target(1, 10.0, now=1.0)
+    runtime = _referenced_runtime()
+    runtime.set_waypoints([{1: 10.0, 2: 0.0}], now=1.0)
     setpoint = runtime.step(0.01, now=1.01)[0]
 
     for attempt_end, wire_start, wire_end in (
@@ -464,16 +337,8 @@ def test_retarget_assigns_a_new_path_identity_and_resets_segment_progress() -> N
 
 
 def test_motion_snapshot_and_position_trace_schema_order_remain_compatible() -> None:
-    runtime = PlannedMotionRuntime()
-    runtime.capture_reference(
-        1,
-        coordinate_counts=10_000,
-        speed_rpm=0,
-        minimum_angle_deg=-30,
-        maximum_angle_deg=30,
-        now=1.0,
-    )
-    runtime.set_target(1, 1.0, now=1.0)
+    runtime = _referenced_runtime()
+    runtime.set_waypoints([{1: 1.0, 2: 0.0}], now=1.0)
     setpoint = runtime.step(0.01, now=1.01)[0]
     runtime.mark_sent(setpoint, sent_at=1.01, write_duration_ms=0.25)
     runtime.record_speed_readback_error(
@@ -632,9 +497,9 @@ def test_motion_snapshot_and_position_trace_schema_order_remain_compatible() -> 
         ("completed", "complete", "complete"),
         ("cancelled", "cancelled", "cancelled"),
         ("faulted", "fault", "fault"),
-        ("running", "running", "power_off"),
-        ("stopping", "stopping", "power_off"),
-        ("settling", "awaiting_encoder_settle", "power_off"),
+        ("running", "running", "fault"),
+        ("stopping", "stopping", "fault"),
+        ("settling", "awaiting_encoder_settle", "fault"),
     ],
 )
 def test_a_power_off_keeps_the_end_a_path_had_and_ends_an_unfinished_one(
@@ -680,52 +545,54 @@ def test_a_new_reference_forgets_the_path_flown_from_the_old_one() -> None:
 
 def test_a_path_gets_one_end_whatever_happens_to_it_afterwards() -> None:
     runtime = _referenced_runtime()
+    ends = _job_ends(runtime)
     path_id = runtime.set_waypoints([{1: 10.0, 2: 5.0}], now=1.0)["path"]["path_id"]
     coordinates, now = _run_to_endpoint(runtime, now=1.0)
-    assert runtime.take_path_ends() == [] and not runtime.has_path_ends  # the endpoint is not confirmed yet
+    assert ends == []  # the endpoint is not confirmed yet
     now = _confirm_settled(runtime, coordinates, now=now)
-    assert runtime.has_path_ends
+    assert len(ends) == 1
 
     runtime.request_stop(1, now=now)
     runtime.fail(1, "drive did not answer", now=now)
     runtime.deactivate_all(ended_by="api", now=now)
-    (end,) = runtime.take_path_ends()
-    assert (end.path_id, end.axes, end.outcome, end.reason) == (path_id, (1, 2), "reached", "endpoint_confirmed_by_encoder")
-    assert (end.ended_by, end.error) == (None, None)
-    assert end.final_encoder_position_deg == {1: pytest.approx(10.0, abs=0.05), 2: pytest.approx(5.0, abs=0.05)}
-    assert end.elapsed_seconds == pytest.approx(now - 1.0, abs=0.3)  # the barrier closes within these readbacks
-    assert runtime.take_path_ends() == []
+    (end,) = ends
+    assert (end.job, end.outcome, end.stopped, end.why, end.ended_by, end.replaced_by) == (path_id, "done", False, None, None, None)
+    assert end.pose == {1: pytest.approx(10.0, abs=0.05), 2: pytest.approx(5.0, abs=0.05)}
+    assert end.run_t == pytest.approx(now - 1.0, abs=0.3)  # the barrier closes within these readbacks
 
 
 def test_the_first_thing_that_ends_a_path_is_the_one_on_record() -> None:
     runtime = _referenced_runtime()
+    ends = _job_ends(runtime)
     runtime.set_waypoints([{1: 10.0, 2: 5.0}], now=0.0)
     runtime.step(0.01, now=0.01)
     runtime.request_stop(1, now=0.02, requested_by="operator_panel")
-    assert not runtime.has_path_ends  # asked to stop, not standing yet
+    assert ends == []  # asked to stop, not standing yet
     for node_id in (1, 2):  # the loop faults a path one axis at a time
         runtime.fail(node_id, "drive did not answer", reason="can_position_update_failed", now=0.03)
     runtime.request_stop(1, now=0.04, requested_by="operator_panel")
     runtime.deactivate_all(ended_by="api", now=0.05)
-    (end,) = runtime.take_path_ends()
-    assert (end.outcome, end.reason, end.error) == ("faulted", "can_position_update_failed", "drive did not answer")
-    assert (end.elapsed_seconds, end.final_encoder_position_deg) == (0.03, {})
+    (end,) = ends
+    assert (end.outcome, end.stopped, end.why) == ("stale", False, "can_position_update_failed: drive did not answer")
+    assert (end.run_t, end.pose) == (0.03, {1: None, 2: None})
 
 
 def test_an_axis_that_faults_by_itself_ends_the_path_while_the_other_still_moves(monkeypatch: pytest.MonkeyPatch) -> None:
     runtime = _referenced_runtime()
+    ends = _job_ends(runtime)
     path_id = runtime.set_waypoints([{1: 10.0, 2: 5.0}], now=0.0)["path"]["path_id"]
     _force_axis_f5_coordinate_out_of_range(monkeypatch, 1)
     runtime.step(0.01, now=0.01)
     assert (runtime.state_for_axis(1), runtime.state_for_axis(2)) == ("fault", "moving")
-    (end,) = runtime.take_path_ends()
-    assert (end.path_id, end.outcome, end.reason) == (path_id, "faulted", "axis_faulted")
-    assert "24-bit" in (end.error or "")
+    (end,) = ends
+    assert (end.job, end.outcome) == (path_id, "stale")
+    assert (end.why or "").startswith("axis_faulted: ") and "24-bit" in (end.why or "")
     assert runtime.snapshot()["coordinated_path"]["state"] == "fault"
 
 
 def test_an_axis_that_faults_while_the_path_stops_ends_the_path(monkeypatch: pytest.MonkeyPatch) -> None:
     runtime = _referenced_runtime()
+    ends = _job_ends(runtime)
     runtime.set_waypoints([{1: 10.0, 2: 5.0}], now=0.0)
     for tick in range(1, 60):
         runtime.step(0.01, now=tick * 0.01)
@@ -733,34 +600,37 @@ def test_an_axis_that_faults_while_the_path_stops_ends_the_path(monkeypatch: pyt
     _force_axis_f5_coordinate_out_of_range(monkeypatch, 2)
     runtime.step(0.01, now=0.61)
     assert (runtime.state_for_axis(1), runtime.state_for_axis(2)) == ("stopping", "fault")
-    (end,) = runtime.take_path_ends()
-    assert (end.outcome, end.reason) == ("faulted", "axis_faulted")
+    (end,) = ends
+    assert (end.why or "").startswith("axis_faulted: ") and not end.stopped
 
 
 def test_a_refused_replacement_leaves_the_running_path_open() -> None:
     runtime = _referenced_runtime()
+    ends = _job_ends(runtime)
     path_id = runtime.set_waypoints([{1: 10.0, 2: 5.0}], now=0.0)["path"]["path_id"]
     runtime.step(0.01, now=0.01)
     with pytest.raises(ValueError):
-        runtime.retarget_latest_pose({1: 500.0, 2: 5.0}, now=0.02)
-    assert not runtime.has_path_ends
+        runtime.retarget_latest_pose({1: 500.0, 2: 5.0}, now=0.02, job=MotionJob("late", {}))
+    assert ends == []
     assert runtime.snapshot()["coordinated_path"]["path_id"] == path_id
 
 
 def test_a_release_before_the_endpoint_was_confirmed_is_a_stop_not_an_arrival() -> None:
     runtime = _referenced_runtime()
+    ends = _job_ends(runtime)
     path_id = runtime.set_waypoints([{1: 10.0, 2: 5.0}], now=0.0)["path"]["path_id"]
     coordinates, now = _run_to_endpoint(runtime, now=0.0)
     short = {node_id: round(counts * 0.7) for node_id, counts in coordinates.items()}  # standing still, far from the target
     now = _confirm_settled(runtime, short, now=now)
-    assert not runtime.has_path_ends
+    assert ends == []
 
     released = runtime.release_reference(1, now=now, requested_by="operator_panel")
     assert (released["released"], released["path_id"]) == (True, path_id)
     assert runtime.release_reference(2, now=now)["path_id"] == path_id
-    (end,) = runtime.take_path_ends()
-    assert (end.outcome, end.reason, end.ended_by) == ("stopped", "released_before_endpoint_was_confirmed", "operator_panel")
-    assert end.final_encoder_position_deg == {1: pytest.approx(7.0, abs=0.05), 2: pytest.approx(3.5, abs=0.05)}
+    (end,) = ends
+    assert (end.outcome, end.stopped, end.why) == ("short", True, "released_before_endpoint_was_confirmed")
+    assert end.ended_by == {"role": "operator_panel"}
+    assert end.pose == {1: pytest.approx(7.0, abs=0.05), 2: pytest.approx(3.5, abs=0.05)}
     assert runtime.snapshot()["coordinated_path"]["state"] == "cancelled"
 
 
@@ -770,24 +640,29 @@ def test_a_stop_or_release_names_only_the_path_that_moved_the_axis() -> None:
     assert runtime.request_stop(1, now=0.0)["path_id"] == path_id
     assert runtime.fail(2, "drive did not answer", now=0.1) == path_id
     runtime.deactivate_all(now=0.2)
-    runtime.capture_reference(1, coordinate_counts=0, speed_rpm=0, now=0.3)
-    runtime.set_target(1, 1.0, now=0.3)
+    runtime.capture_reference(1, coordinate_counts=0, speed_rpm=4, now=0.3)
     assert "path_id" not in runtime.request_stop(1, now=0.4)
     assert runtime.release_reference(1, now=0.4)["path_id"] is None
     assert runtime.fail(1, "drive did not answer", now=0.5) is None
 
 
 @pytest.mark.parametrize(
-    ("readbacks", "known"),
-    [(0, {}), (1, {}), (2, {1: pytest.approx(10.0, abs=0.05)})],  # one readback alone cannot show that the axis stands still
+    ("readbacks", "age", "pan"),
+    [
+        (0, 0.0, None),
+        (1, 0.0, None),  # one readback alone cannot show that the axis stands still
+        (2, 0.0, pytest.approx(10.0, abs=0.05)),
+        (2, 0.6, None),  # read too long before the end
+    ],
 )
-def test_the_final_position_is_only_what_the_encoder_read_standing_still(readbacks: int, known: dict[int, object]) -> None:
+def test_an_end_without_a_fresh_readback_of_both_axes_is_stale_never_done(readbacks: int, age: float, pan: object) -> None:
     runtime = _referenced_runtime()
+    ends = _job_ends(runtime)
     runtime.set_waypoints([{1: 10.0, 2: 5.0}], now=0.0)
     coordinates, now = _run_to_endpoint(runtime, now=0.0)
     for _ in range(readbacks):  # pan alone answers, so the path stays open
         now += 0.1
         runtime.update_feedback(1, coordinate_counts=coordinates[1], speed_rpm=0, now=now)
-    runtime.deactivate_all(now=now)
-    (end,) = runtime.take_path_ends()
-    assert (end.outcome, end.final_encoder_position_deg) == ("power_off", known)
+    runtime.deactivate_all(now=now + age)
+    (end,) = ends
+    assert (end.outcome, end.why, end.pose) == ("stale", "motor_power_off", {1: pan, 2: None})

@@ -7,6 +7,9 @@ import pytest
 
 from tools.control_runtime import position_control_service as module
 from tools.control_runtime.speed_lease_registry import SpeedLeaseRegistry
+from gimbalctl.motion.value_types import MotionJob
+
+JOB = MotionJob("job", {"role": "test"})
 
 
 class RecordingLock:
@@ -25,18 +28,13 @@ class RecordingLock:
 class FakeMotionRuntime:
     def __init__(self, events: list[str]) -> None:
         self.events = events
-        self.target_result: dict[str, Any] = {"status": "ready", "target_degrees": 10.0}
         self.path_result: dict[str, Any] = {"status": "accepted", "path": {"waypoints": []}}
 
-    def set_target(self, node_id: int, target_degrees: float, *, start_by: float | None = None) -> dict[str, Any]:
-        self.events.append(f"runtime:set_target:{node_id}:{target_degrees}")
-        return dict(self.target_result)
-
-    def set_waypoints(self, waypoints, *, requested_duration_seconds=None, requested_by=None, start_by=None):
+    def set_waypoints(self, waypoints, *, requested_duration_seconds=None, job=None, start_by=None):
         self.events.append("runtime:set_waypoints")
         return dict(self.path_result)
 
-    def retarget_latest_pose(self, pose: Mapping[int, float], *, requested_by: str | None = None, start_by: float | None = None) -> dict[str, Any]:
+    def retarget_latest_pose(self, pose: Mapping[int, float], *, job: MotionJob | None = None, start_by: float | None = None) -> dict[str, Any]:
         self.events.append("runtime:retarget_latest_pose")
         return {"status": "accepted", "path": {"waypoints": [dict(pose)]}}
 
@@ -61,7 +59,6 @@ def make_service(*, power_on: bool = True, enabled: dict[int, bool | None] | Non
     state: dict[str, Any] = {
         "power_on": power_on,
         "enabled": enabled or {1: True, 2: True},
-        "diagnostics": None,
     }
     lease_registry = SpeedLeaseRegistry((1, 2), lease_seconds=1.5)
 
@@ -77,10 +74,8 @@ def make_service(*, power_on: bool = True, enabled: dict[int, bool | None] | Non
             can_enabled_snapshot=lambda: dict(state["enabled"]),
             speed_lease_registry=lease_registry,
             record_event=record_event,
-            record_path_ends=lambda: events.append("path_ends"),
+            jobs=None,  # only run_job() writes to it
             request_status_refresh=lambda: events.append("refresh"),
-            get_t_ref_diagnostics=lambda: state["diagnostics"],
-            set_t_ref_diagnostics=lambda value: state.__setitem__("diagnostics", value),
             refresh_settled_feedback=lambda: events.append("refresh_settled"),
             axes=(1, 2),
             set_slot_polling=lambda every: events.append(f"slot_polling:{every}"),
@@ -90,44 +85,21 @@ def make_service(*, power_on: bool = True, enabled: dict[int, bool | None] | Non
     return service, runtime, state, events
 
 
-def test_single_axis_target_admission_blocks_without_effects_then_records_success() -> None:
-    service, runtime, state, events = make_service(power_on=False)
-    blocked = service.set_planned_position_target(1, 12.0)
-    assert blocked == {
-        "status": "blocked",
-        "node_id": 1,
-        "reason": "motor_power_gpio17_is_off",
-    }
-    assert not any(item.startswith("runtime:") or item.startswith("event:") for item in events)
-
-    state["power_on"] = True
-    state["enabled"][1] = None
-    assert service.set_planned_position_target(1, 12.0)["status"] == "blocked"
-    state["enabled"][1] = True
-    accepted = service.set_planned_position_target(1, 12.0)
-    assert accepted == {"status": "accepted", "motion": runtime.target_result}
-    assert events[-4:] == [
-        "runtime:set_target:1:12.0",
-        "position:exit",
-        "event:planned_position_target_accepted",
-        "motor:exit",
-    ]
-
-
 def test_waypoint_and_latest_pose_admission_preserve_enable_and_lease_policy() -> None:
-    service, _runtime, state, events = make_service()
+    service, _runtime, state, events = make_service(power_on=False)
+    assert service.set_planned_waypoints([{1: 10.0, 2: 20.0}], job=JOB)["reason"] == "motor_power_gpio17_is_off"
+    state["power_on"] = True
     state["enabled"][2] = False
-    assert service.set_planned_waypoints([{1: 10.0, 2: 20.0}])["status"] == "blocked"
+    assert service.set_planned_waypoints([{1: 10.0, 2: 20.0}], job=JOB)["status"] == "blocked"
     state["enabled"][2] = True
-    accepted = service.set_latest_planned_pose([{1: 10.0, 2: 20.0}])
+    accepted = service.set_latest_planned_pose([{1: 10.0, 2: 20.0}], job=JOB)
     assert accepted["status"] == "accepted"
     assert accepted["control"]["mode"] == "latest_wins_static_pose"
-    # The start row is written under the motor gate, so a waiting power-off cannot write the path's end row first.
-    assert events[-4:] == ["path_ends", "event:planned_waypoint_path_accepted", "motor:exit", "refresh"]
+    assert events[-3:] == ["position:exit", "motor:exit", "refresh"]
     assert [state["speed_lease_registry"].snapshot(axis).generation for axis in (1, 2)] == [1, 1]
     assert all(state["speed_lease_registry"].snapshot(axis).expires_at == 0 for axis in (1, 2))
     with pytest.raises(ValueError, match="exactly one"):
-        service.set_latest_planned_pose([{}, {}])
+        service.set_latest_planned_pose([{}, {}], job=JOB)
 
 
 def test_t_ref_path_translation_and_diagnostics(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -138,24 +110,21 @@ def test_t_ref_path_translation_and_diagnostics(monkeypatch: pytest.MonkeyPatch)
 
     monkeypatch.setattr(module, "start_operator_t_ref_path", blocked)
     result = service.set_planned_t_ref_path(
-        [{1: 10.0, 2: 20.0}], t_ref_seconds=2.0, update_rate_hz=200
+        [{1: 10.0, 2: 20.0}], t_ref_seconds=2.0, update_rate_hz=200, job=JOB
     )
     assert result["error"] == "active_t_ref_target_not_supported"
     assert result["available_action"] == "retarget_latest"
     assert "did not replace the moving target" in result["message"]
-    assert state["diagnostics"] is None
 
     def accepted(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
         return {"status": "accepted", "path": {"time_scaling": {"t_ref": 2.0}}}
 
     monkeypatch.setattr(module, "start_operator_t_ref_path", accepted)
     result = service.set_planned_t_ref_path(
-        [{1: 10.0, 2: 20.0}], t_ref_seconds=2.0, update_rate_hz=200
+        [{1: 10.0, 2: 20.0}], t_ref_seconds=2.0, update_rate_hz=200, job=JOB
     )
     assert result["status"] == "accepted"
-    assert state["diagnostics"] == result["path"]
-    # The start row is written under the motor gate, so a waiting power-off cannot write the path's end row first.
-    assert events[-4:] == ["path_ends", "event:planned_waypoint_path_accepted", "motor:exit", "refresh"]
+    assert events[-3:] == ["position:exit", "motor:exit", "refresh"]
 
 
 def test_stop_and_reference_release_use_position_gate_and_journal_after_mutation() -> None:
@@ -182,58 +151,24 @@ def test_stop_and_reference_release_use_position_gate_and_journal_after_mutation
     ]
 
 
-def test_update_rate_validation_returns_existing_blocked_contract() -> None:
-    service, runtime, _state, events = make_service()
-
-    def reject(_update_rate_hz: int) -> dict[str, Any]:
-        raise ValueError("update rate must be supported")
-
-    runtime.set_update_rate = reject  # type: ignore[method-assign]
-    assert service.set_planned_position_update_rate(1) == {
-        "status": "blocked",
-        "reason": "update rate must be supported",
-    }
-    assert "event:planned_position_update_rate_changed" not in events
-    assert "refresh" not in events
-
-
-def test_path_status_preserves_t_ref_diagnostics_and_already_at_target_shape() -> None:
-    service, _runtime, state, _events = make_service()
-    state["diagnostics"] = {
-        "state": "already_at_target",
-        "time_scaling": {"requested_t_ref_seconds": 2.5},
-    }
-    snapshot = service.motion_path_status_snapshot()
-    assert snapshot == {
-        "status": "ok",
-        "capabilities": {
-            "t_ref_path_scaling": True,
-            "latest_pose_retarget": True,
-            "t_ref_active_retargeting": False,
-        },
-        "path": state["diagnostics"],
-        "motion": {"coordinated_path": {"state": "idle"}, "axes": {}},
-    }
-
-
 def test_t_ref_path_arms_slot_polling_inside_the_setpoint_gate_and_only_for_an_accepted_path(monkeypatch: pytest.MonkeyPatch) -> None:
     service, _runtime, _state, events = make_service()
     results = {"status": "accepted"}
 
     monkeypatch.setattr(module, "start_operator_t_ref_path", lambda *_a, **_k: {**results, "path": {}})
     path = {"t_ref_seconds": 2.0, "update_rate_hz": 200}
-    accepted = service.set_planned_t_ref_path([{1: 10.0, 2: 20.0}], **path, encoder_poll_hz=50)
+    accepted = service.set_planned_t_ref_path([{1: 10.0, 2: 20.0}], **path, encoder_poll_hz=50, job=JOB)
     assert accepted["encoder_poll_hz"] == 50  # echoed: a client can tell a runtime that took the field from one that ignored it
     assert events[events.index("slot_polling:4") - 1] == "position:enter"  # 200 Hz / 50 Hz = every 4th slot
     assert events[events.index("slot_polling:4") + 1] == "position:exit"
 
-    assert service.set_planned_t_ref_path([{1: 10.0, 2: 20.0}], **path)["encoder_poll_hz"] is None
+    assert service.set_planned_t_ref_path([{1: 10.0, 2: 20.0}], **path, job=JOB)["encoder_poll_hz"] is None
     assert events.count("slot_polling:None") == 1  # a path without polling clears the previous path's
 
     events.clear()
     for status in ("blocked", "already_at_target"):
         results["status"] = status
-        service.set_planned_t_ref_path([{1: 10.0, 2: 20.0}], **path, encoder_poll_hz=100)
+        service.set_planned_t_ref_path([{1: 10.0, 2: 20.0}], **path, encoder_poll_hz=100, job=JOB)
     assert not any(event.startswith("slot_polling") for event in events)  # no trajectory, nothing to poll
 
 
@@ -241,5 +176,5 @@ def test_t_ref_path_refuses_an_encoder_poll_rate_that_does_not_fit_the_grid_befo
     service, _runtime, _state, events = make_service()
     for bad in (25, 150, 400, True, 100.0):
         with pytest.raises(ValueError, match="encoder_poll_hz"):
-            service.set_planned_t_ref_path([{1: 10.0, 2: 20.0}], t_ref_seconds=2.0, update_rate_hz=200, encoder_poll_hz=bad)  # type: ignore[arg-type]
+            service.set_planned_t_ref_path([{1: 10.0, 2: 20.0}], t_ref_seconds=2.0, update_rate_hz=200, encoder_poll_hz=bad, job=JOB)  # type: ignore[arg-type]
     assert events == []

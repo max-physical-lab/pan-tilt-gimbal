@@ -19,6 +19,7 @@ from control.motion_api_support import (
     _paced_api,
     _run_loop_until,
     _serve_api,
+    a_job,
     bare_api,
 )
 from gimbalctl.motion import position_controller
@@ -26,7 +27,7 @@ from gimbalctl.service.mutation_idempotency import request_deadline
 from waiting import LONGER_THAN_A_STOP, POLL_SECONDS, join
 
 EXPIRED = "request_expired_before_start"
-PATH, TARGET, SPEED = "/api/motion/position/path", "/api/motion/position/target", "/api/motor/speed"
+PATH, SPEED = "/api/motion/position/path", "/api/motor/speed"
 POSE = [{"pan_degrees": 10, "tilt_degrees": 20}]
 START = {"action": "start", "waypoints": POSE, "t_ref_seconds": 1.0, "update_rate_hz": 200}
 RETARGET = {"action": "retarget_latest", "waypoints": POSE}
@@ -70,7 +71,7 @@ def test_a_path_planned_past_its_senders_wait_writes_no_setpoint(monkeypatch: py
 def test_a_late_replacement_leaves_the_running_path_alone(monkeypatch: pytest.MonkeyPatch) -> None:
     api = bare_api()
     _capture_both_position_references(api)
-    running = api.set_planned_waypoints([{1: 15.0, 2: 20.0}])["path"]["path_id"]
+    running = api.set_planned_waypoints([{1: 15.0, 2: 20.0}], job=a_job())["path"]["path_id"]
     _slow(monkeypatch, "plan_latest_wins_retarget", 0.3)
 
     status, body = _post(api, PATH, {**RETARGET, "wait_seconds": 0.2})
@@ -79,13 +80,13 @@ def test_a_late_replacement_leaves_the_running_path_alone(monkeypatch: pytest.Mo
     assert api.motion_runtime.snapshot()["coordinated_path"]["path_id"] == running
 
 
-def test_a_target_that_waited_too_long_for_the_command_gate_does_not_move() -> None:
+def test_a_path_that_waited_too_long_for_the_command_gate_does_not_move() -> None:
     api = bare_api()
     _capture_both_position_references(api)
     api._motor_command_gate.acquire()
     result: list[tuple[int, dict]] = []
     sender = threading.Thread(
-        target=lambda: result.append(_post(api, TARGET, {"node_id": 1, "target_degrees": 5, "wait_seconds": 0.2}))
+        target=lambda: result.append(_post(api, PATH, {**START, "wait_seconds": 0.2}))
     )
     sender.start()
     time.sleep(0.5)
@@ -146,19 +147,9 @@ def test_a_command_that_can_start_motion_must_say_how_long_its_sender_waits(wait
     api = bare_api()
     _capture_both_position_references(api)
     stated = {} if wait is None else {"wait_seconds": wait}
-    for path, body in (
-        (PATH, START), (PATH, RETARGET), (TARGET, {"node_id": 1, "target_degrees": 5}), (SPEED, {"node_id": 1, "speed_rpm": 12}),
-    ):
+    for path, body in ((PATH, START), (PATH, RETARGET), (SPEED, {"node_id": 1, "speed_rpm": 12})):
         status, reply = _post(api, path, {**body, **stated})
         assert status == 400 and "wait_seconds" in reply["message"], path
-    assert not api.motion_runtime.has_active_motion()
-
-
-def test_a_target_angle_must_be_a_number() -> None:
-    api = bare_api()
-    _capture_both_position_references(api)
-    status, reply = _post(api, TARGET, {"node_id": 2, "target_degrees": True, "wait_seconds": 2})
-    assert status == 400 and "target_degrees" in reply["message"]
     assert not api.motion_runtime.has_active_motion()
 
 

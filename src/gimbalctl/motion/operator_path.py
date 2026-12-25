@@ -8,8 +8,8 @@ from dataclasses import dataclass
 from typing import Any, Literal, Protocol
 
 from gimbalctl.motion.coordinated_planner import CoordinatedWaypointPlanner
-from gimbalctl.motion.value_types import AxisLimits
-from gimbalctl.motion.runtime import POSITION_STOPPED_FEEDBACK_MAX_AGE_SECONDS
+from gimbalctl.motion.value_types import AxisLimits, MotionJob
+from gimbalctl.motion.position_feedback import POSITION_STOPPED_FEEDBACK_MAX_AGE_SECONDS
 from gimbalctl.motion.runtime_model import SUPPORTED_POSITION_UPDATE_RATES_HZ
 from gimbalctl.motion.pointing_geometry import (
     normalized_pan_tilt_curve_length_radians,
@@ -70,6 +70,7 @@ class CoordinatedMotionRuntimePort(Protocol):
         destinations: Sequence[Mapping[int, float]],
         *,
         requested_duration_seconds: float | None = None,
+        job: MotionJob,
         start_by: float | None = None,
     ) -> dict[str, Any]: ...
 
@@ -244,6 +245,7 @@ def start_operator_t_ref_path(
     *,
     t_ref_seconds: float,
     update_rate_hz: int,
+    job: MotionJob,
     start_by: float | None = None,
 ) -> dict[str, Any]:
     """Apply a T_ref scale through the narrow coordinated-motion runtime port."""
@@ -272,15 +274,13 @@ def start_operator_t_ref_path(
             update_result = runtime.set_update_rate(update_rate_hz)
         except ValueError as exc:
             return {"status": "blocked", "reason": str(exc)}
-        path = {
-            "state": "already_at_target",
-            "duration_seconds": 0.0,
-            "waypoint_count": len(waypoints),
-            "time_scaling": scale.diagnostics(update_rate_hz=update_rate_hz),
-        }
         return {
             "status": "already_at_target",
-            "path": path,
+            "path": {
+                "duration_seconds": 0.0,
+                "waypoint_count": len(waypoints),
+                "time_scaling": scale.diagnostics(update_rate_hz=update_rate_hz),
+            },
             "requested_update_rate_hz": update_result["requested_update_rate_hz"],
         }
 
@@ -296,6 +296,7 @@ def start_operator_t_ref_path(
         result = runtime.set_waypoints(
             waypoints,
             requested_duration_seconds=requested_duration,
+            job=job,
             start_by=start_by,
         )
     except ValueError as exc:

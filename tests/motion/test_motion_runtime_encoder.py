@@ -5,21 +5,12 @@ from __future__ import annotations
 import math
 
 import pytest
-from gimbalctl.motion.runtime import PlannedMotionRuntime
-from motion.motion_runtime_support import _raw_encoder_sample
+from motion.motion_runtime_support import _raw_encoder_sample, _referenced_runtime, _run_to_endpoint
 
 
 def test_raw_encoder_telemetry_preserves_rx_metadata_and_rejects_duplicate_or_reordered_samples() -> None:
-    runtime = PlannedMotionRuntime()
-    runtime.capture_reference(
-        1,
-        coordinate_counts=10_000,
-        speed_rpm=0,
-        minimum_angle_deg=-30,
-        maximum_angle_deg=30,
-        now=0.0,
-    )
-    runtime.set_target(1, 10.0, now=0.0)
+    runtime = _referenced_runtime()
+    runtime.set_waypoints([{1: 10.0, 2: 0.0}], now=0.0)
     runtime.step(0.01, now=0.01)
     counts_per_degree = runtime._axes[1].profile.position_counts_per_platform_degree
     first_count = 20_000
@@ -113,16 +104,8 @@ def test_raw_encoder_telemetry_preserves_rx_metadata_and_rejects_duplicate_or_re
 
 
 def test_raw_encoder_telemetry_reports_receive_observation_times_and_backlog_age() -> None:
-    runtime = PlannedMotionRuntime()
-    runtime.capture_reference(
-        1,
-        coordinate_counts=10_000,
-        speed_rpm=0,
-        minimum_angle_deg=-30,
-        maximum_angle_deg=30,
-        now=0.0,
-    )
-    runtime.set_target(1, 5.0, now=0.0)
+    runtime = _referenced_runtime()
+    runtime.set_waypoints([{1: 5.0, 2: 0.0}], now=0.0)
     runtime.step(0.01, now=0.01)
 
     result = runtime.record_motion_encoder_telemetry(
@@ -150,16 +133,8 @@ def test_raw_encoder_telemetry_reports_receive_observation_times_and_backlog_age
 
 @pytest.mark.parametrize("source", ["poll", "auto_return"])
 def test_poll_and_auto_return_samples_share_raw_encoder_velocity_semantics(source: str) -> None:
-    runtime = PlannedMotionRuntime()
-    runtime.capture_reference(
-        1,
-        coordinate_counts=10_000,
-        speed_rpm=0,
-        minimum_angle_deg=-30,
-        maximum_angle_deg=30,
-        now=0.0,
-    )
-    runtime.set_target(1, 5.0, now=0.0)
+    runtime = _referenced_runtime()
+    runtime.set_waypoints([{1: 5.0, 2: 0.0}], now=0.0)
     runtime.step(0.01, now=0.01)
     counts_per_degree = runtime._axes[1].profile.position_counts_per_platform_degree
 
@@ -190,34 +165,25 @@ def test_poll_and_auto_return_samples_share_raw_encoder_velocity_semantics(sourc
 
 
 def test_settle_stationarity_uses_immediately_previous_trace_row_after_read_error() -> None:
-    runtime = PlannedMotionRuntime()
-    runtime.capture_reference(
-        1,
-        coordinate_counts=10_000,
-        speed_rpm=0,
-        minimum_angle_deg=-30,
-        maximum_angle_deg=30,
-        now=0.0,
-    )
-    runtime.set_target(1, 0.0, now=0.0)
-    setpoint = runtime.step(0.01, now=0.01)[0]
-    runtime.mark_sent(setpoint, sent_at=0.01)
+    runtime = _referenced_runtime()
+    runtime.set_waypoints([{1: 10.0, 2: 0.0}], now=0.0)
+    coordinates, now = _run_to_endpoint(runtime, now=0.0)
     runtime.record_motion_encoder_readback(
         1,
-        coordinate_counts=setpoint.target_coordinate_counts,
-        now=0.04,
+        coordinate_counts=coordinates[1],
+        now=now + 0.04,
     )
     runtime.record_motion_encoder_readback_error(
         1,
         error="CanTimeout: intervening encoder sample missed",
-        now=0.05,
+        now=now + 0.05,
     )
 
     state = runtime.update_feedback(
         1,
-        coordinate_counts=setpoint.target_coordinate_counts,
+        coordinate_counts=coordinates[1],
         speed_rpm=0,
-        now=0.1,
+        now=now + 0.1,
     )
 
     assert state["stationary_feedback_samples"] == 0
@@ -231,16 +197,8 @@ def test_settle_stationarity_uses_immediately_previous_trace_row_after_read_erro
 
 
 def test_motion_encoder_trace_derives_continuous_velocity_and_preserves_errors() -> None:
-    runtime = PlannedMotionRuntime()
-    runtime.capture_reference(
-        1,
-        coordinate_counts=0,
-        speed_rpm=0,
-        minimum_angle_deg=-30,
-        maximum_angle_deg=30,
-        now=0.0,
-    )
-    runtime.set_target(1, 10.0, now=0.0)
+    runtime = _referenced_runtime()
+    runtime.set_waypoints([{1: 10.0, 2: 0.0}], now=0.0)
     runtime.step(0.01, now=0.01)
     first = runtime.record_motion_encoder_readback(
         1,

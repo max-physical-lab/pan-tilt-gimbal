@@ -17,7 +17,8 @@ from control_runtime.state_constants import (
 from control_runtime.state_helpers import _validate_axis
 from gimbalctl.can.errors import CanProtocolError, CanTimeout, GimbalCanError
 from gimbalctl.hardware.gpio import GpioError
-from gimbalctl.motion.position_controller import POSITION_STOPPED_FEEDBACK_MAX_AGE_SECONDS
+from gimbalctl.motion.position_feedback import POSITION_STOPPED_FEEDBACK_MAX_AGE_SECONDS
+from gimbalctl.motion.value_types import MotionJob
 
 
 class ApiStatePositionReferenceMixin:
@@ -62,6 +63,7 @@ class ApiStatePositionReferenceMixin:
                     speed = bus.read_speed(node_id, timeout=CAN_STATUS_TIMEOUT)
                     subdivision = bus.read_subdivision(node_id, timeout=CAN_STATUS_TIMEOUT)
                 self._set_can_enabled(node_id, True)
+                self.position_control_service.overtake("a new position reference")
                 with self._position_setpoint_gate:
                     result = self.motion_runtime.capture_reference(
                         node_id,
@@ -148,10 +150,8 @@ class ApiStatePositionReferenceMixin:
                 can_enabled_snapshot=self.can_enabled_snapshot,
                 speed_lease_registry=self.speed_lease_registry,
                 record_event=self._record_event,
-                record_path_ends=self._record_path_ends,
+                jobs=self.job_journal,
                 request_status_refresh=self.request_status_refresh,
-                get_t_ref_diagnostics=lambda: self._t_ref_path_diagnostics,
-                set_t_ref_diagnostics=self._set_t_ref_path_diagnostics,
                 refresh_settled_feedback=self._refresh_settled_axis_feedback,
                 axes=tuple(AXES),
                 set_slot_polling=self._set_slot_polling,
@@ -197,29 +197,23 @@ class ApiStatePositionReferenceMixin:
         finally:
             self.io_lock.release()
 
-    def _set_t_ref_path_diagnostics(self, diagnostics: dict[str, Any] | None) -> None:
-        self._t_ref_path_diagnostics = diagnostics
-
-    def set_planned_position_target(
-        self, node_id: int, target_degrees: float, *, start_by: float | None = None
-    ) -> dict[str, Any]:
-        return self.position_control_service.set_planned_position_target(node_id, target_degrees, start_by=start_by)
-
     def set_planned_waypoints(
         self,
         waypoints: list[dict[int, float]],
         *,
+        job: MotionJob,
         require_active_retarget: bool = False,
     ) -> dict[str, Any]:
         return self.position_control_service.set_planned_waypoints(
             waypoints,
+            job=job,
             require_active_retarget=require_active_retarget,
         )
 
     def set_latest_planned_pose(
-        self, waypoints: list[dict[int, float]], *, start_by: float | None = None
+        self, waypoints: list[dict[int, float]], *, job: MotionJob, start_by: float | None = None
     ) -> dict[str, Any]:
-        return self.position_control_service.set_latest_planned_pose(waypoints, start_by=start_by)
+        return self.position_control_service.set_latest_planned_pose(waypoints, job=job, start_by=start_by)
 
     def motion_path_status_snapshot(self) -> dict[str, Any]:
         return self.position_control_service.motion_path_status_snapshot()
@@ -230,6 +224,7 @@ class ApiStatePositionReferenceMixin:
         *,
         t_ref_seconds: float,
         update_rate_hz: int,
+        job: MotionJob,
         encoder_poll_hz: int | None = None,
         start_by: float | None = None,
     ) -> dict[str, Any]:
@@ -237,12 +232,10 @@ class ApiStatePositionReferenceMixin:
             waypoints,
             t_ref_seconds=t_ref_seconds,
             update_rate_hz=update_rate_hz,
+            job=job,
             encoder_poll_hz=encoder_poll_hz,
             start_by=start_by,
         )
-
-    def set_planned_position_update_rate(self, update_rate_hz: int) -> dict[str, Any]:
-        return self.position_control_service.set_planned_position_update_rate(update_rate_hz)
 
     def motion_limits_snapshot(self) -> dict[str, Any]:
         return self.position_control_service.motion_limits_snapshot()

@@ -25,7 +25,7 @@
 
 網頁／物件辨識不當控制時鐘；Lyra 上的 Pi 控制程序才是唯一運動協調者和 CAN 擁有者。Pi 使用一般 Linux，應以量測過的軟即時週期運行，而不是宣稱硬即時；SERVO42D 內部 FOC／電流與速度控制迴路繼續負責快速馬達閉迴路。
 
-程式邊界上，`PlannedMotionRuntime` 保留舊 API；它持有唯一 lock、每軸 `AxisPositionState`、Encoder／速度讀回 trace、F5 setpoint 換算和公開 snapshot。`position_controller.py` 只持有雙軸路徑的狀態，並對每條路徑判定唯一一次的結束（`value_types.PathEnd`，由控制 API 寫成事件列，見 [`gimbal-can.md`](gimbal-can.md)），透過 runtime 傳入的既有軸物件協調 waypoint admission、latest-wins、tick、共同取消、feedback settle barrier、fault 和 release，不複製軸狀態或 lock。`coordinated_path_planning.py` 負責無狀態的路徑 admission、座標可表示性驗證與 planner 建立；`axis_position_state.py` 保留單軸參考、目標、停止、到位與解除參考轉移。CAN 寫入仍只由唯一 API CAN owner 執行。
+程式邊界上，`PlannedMotionRuntime` 保留舊 API；它持有唯一 lock、每軸 `AxisPositionState`、Encoder／速度讀回 trace、F5 setpoint 換算和公開 snapshot。`position_controller.py` 只持有雙軸路徑的狀態，並對每條路徑判定唯一一次的結束（`value_types.JobEnd`，由控制 API 寫進 `jobs.jsonl`，見 [`gimbal-can.md`](gimbal-can.md)），透過 runtime 傳入的既有軸物件協調 waypoint admission、latest-wins、tick、共同取消、feedback settle barrier、fault 和 release，不複製軸狀態或 lock。`coordinated_path_planning.py` 負責無狀態的路徑 admission、座標可表示性驗證與 planner 建立；`axis_position_state.py` 保留單軸參考、目標、停止、到位與解除參考轉移。CAN 寫入仍只由唯一 API CAN owner 執行。
 
 ## Runtime 狀態摘要契約
 
@@ -50,7 +50,7 @@
 
 對固定的起點 `A`、終點 `B` 與曲線形狀 `p`，位置參考寫成 `q(t) = A + (B − A) p(t/T)`。速度、加速度與 jerk 上限決定所需時間尺度 `T`；短距離動作可能在到達終點前就必須減速，因此不能把速度 cap 當成實際峰值。每次比較需同時列出路徑時間、規劃峰值、cap 是否達到，以及可取得的馬達或 Encoder 讀回。
 
-單軸 rest-to-rest 沿用七段式 jerk-limited S 曲線。雙軸多點路徑固定使用 waypoint 位置幾何，以共用時間軸穿過每個目標點；Pan、Tilt 各自的速度、加速度、jerk 和位置包絡共同決定時間縮放。中間點若某軸反向，該軸速度會降至零；只有路徑起點與終點要求兩軸都停穩。此法針對已選定的路徑形狀做時間縮放，不宣稱對所有可能路徑幾何作全域最短時間最佳化。
+單軸的減速停止與端點修正沿用七段式 jerk-limited S 曲線。雙軸多點路徑固定使用 waypoint 位置幾何，以共用時間軸穿過每個目標點；Pan、Tilt 各自的速度、加速度、jerk 和位置包絡共同決定時間縮放。中間點若某軸反向，該軸速度會降至零；只有路徑起點與終點要求兩軸都停穩。此法針對已選定的路徑形狀做時間縮放，不宣稱對所有可能路徑幾何作全域最短時間最佳化。
 
 規劃峰值由軌跡離散取樣計算；雙軸路徑再留 0.2% 時間尺度餘裕。這些數字是規劃器輸出，不是機械量測值。面板的「cap 已達」表示規劃峰值至少為 cap 的 90%，不代表硬體已實際達到該速度。
 
@@ -150,8 +150,8 @@ LSM6DS3 預設仍是 52 Hz 觀測，可由操作者切到硬體 FIFO 最高 1660
 - F5 速度欄位與 `0x32` 速度讀回以整數馬達 RPM 表示。
 - 位置迴圈保留 100 Hz 預設，閒置時可選 100／200／500 Hz；它量測每軸 F5 寫入間隔、F5 CAN 寫入耗時、排程 tick、忙碌 tick、missed deadline，另以 10 Hz 的 `0x32` 讀回紀錄驅動器速度。200／500 Hz 是可選的排程目標，尚無本分支實機結果。
 - 路徑請求另須帶 `wait_seconds`（送出者願意等多久，見 [`gimbal-can.md`](gimbal-can.md)）；規劃完才發現已過期就不啟動。
-- `POST /api/motion/position/path` 的 operator start request 為 `{action:"start", waypoints:[{pan_degrees, tilt_degrees}], t_ref_seconds, update_rate_hz}`；服務以兩軸 settled software reference pose 和 unwrapped 目標座標計算單位球座標路徑長 `L`，按 `T_ref × L / π` 將時間尺度交給既有協調 planner。response/status 的 `time_scaling` 診斷包含 `L`、requested duration、planner configured-limit minimum 及兩者比較；requested duration 不是安全時間，也不是實機到位時間。
-- 完全相同的 motor coordinates 回傳 `already_at_target`，不建立零時長 planner；若單位球路徑長為零但 motor coordinates 變動（例如球極純 Pan 旋轉），回傳明確 blocked 原因，不套用替代尺度。`GET /api/motion/position/path/status` 回傳 `capabilities.t_ref_path_scaling`，並附規劃與進度；`POST` 的 `action:"cancel"` 保留既有 payload。`POST /api/motion/position/update-rate` 設閒置更新率；`GET /api/motion/position/speed-trace?axis=1|2` 讀回 `0x32` 速度樣本。F6 單軸操作保持原樣。
+- `POST /api/motion/position/path` 的 operator start request 為 `{action:"start", waypoints:[{pan_degrees, tilt_degrees}], t_ref_seconds, update_rate_hz}`；服務以兩軸 settled software reference pose 和 unwrapped 目標座標計算單位球座標路徑長 `L`，按 `T_ref × L / π` 將時間尺度交給既有協調 planner。response 的 `time_scaling` 診斷包含 `L`、requested duration、planner configured-limit minimum 及兩者比較；requested duration 不是安全時間，也不是實機到位時間。
+- 完全相同的 motor coordinates 回傳 `already_at_target`，不建立零時長 planner；若單位球路徑長為零但 motor coordinates 變動（例如球極純 Pan 旋轉），回傳明確 blocked 原因，不套用替代尺度。`GET /api/motion/position/path/status` 回傳 `capabilities.t_ref_path_scaling`，並附規劃與進度；`POST` 的 `action:"cancel"` 保留既有 payload。`GET /api/motion/position/speed-trace?axis=1|2` 讀回 `0x32` 速度樣本。F6 單軸操作保持原樣。
 - 更新率與速度上限分開控制。變更 100／200／500 Hz 不會改變 Pan／Tilt 的速度 cap；提高速度 cap 也不會自動提高命令更新率。
 
 ### 實機操作備註（F5 定時子程序）

@@ -64,12 +64,11 @@ def test_speed_zero_is_arbitrated_to_planned_stop_and_nonzero_speed_is_blocked()
     state.motion_runtime.capture_reference(
         1,
         coordinate_counts=0,
-        speed_rpm=0,
+        speed_rpm=4,
         minimum_angle_deg=-30,
         maximum_angle_deg=30,
         now=1.0,
     )
-    state.motion_runtime.set_target(1, 10, now=1.0)
     sent: list[bool] = []
 
     stop_status, stop = state.dispatch_motor_command(

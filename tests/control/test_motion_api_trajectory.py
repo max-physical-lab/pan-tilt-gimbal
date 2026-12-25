@@ -17,6 +17,7 @@ from control.motion_api_support import (
     _capture_both_position_references,
     _paced_api,
     _run_loop_until,
+    a_job,
     bare_api,
 )
 from control_runtime import state_constants, state_motion_loop
@@ -57,7 +58,7 @@ def test_position_setpoint_write_serializes_generation_change(mutation: str) -> 
 
     def mutate_generation() -> None:
         if mutation == "retarget":
-            result = api.set_latest_planned_pose([{1: -10.0, 2: 5.0}])
+            result = api.set_latest_planned_pose([{1: -10.0, 2: 5.0}], job=a_job())
         else:
             result = api.stop_planned_position(1)
         mutation_results.append(result)
@@ -230,7 +231,7 @@ def test_two_axis_trajectory_tick_finishes_both_old_writes_before_retarget() -> 
     wait_until(first_write_started.is_set)
 
     def retarget() -> None:
-        result = api.set_latest_planned_pose([{1: -10.0, 2: 5.0}])
+        result = api.set_latest_planned_pose([{1: -10.0, 2: 5.0}], job=a_job())
         assert result["status"] == "accepted"
         add_event("retarget_accepted")
         mutation_finished.set()
@@ -375,7 +376,11 @@ def test_paced_loop_holds_endpoint_readback_until_the_last_frame_left() -> None:
     assert holds == []
 
 
-def test_paced_loop_fences_queued_frames_when_motor_power_drops() -> None:
+@pytest.mark.parametrize(
+    ("reading", "reason"),
+    [(False, "motor_power_unavailable_during_motion"), (None, "motor_power_observation_unavailable_during_motion")],
+)
+def test_paced_loop_fences_queued_frames_when_motor_power_drops(reading: bool | None, reason: str) -> None:
     pacer = LoopPacer()
     pacer.hold = True
     api = _paced_api(pacer)
@@ -386,7 +391,7 @@ def test_paced_loop_fences_queued_frames_when_motor_power_drops() -> None:
     loop.start()
     try:
         wait_until(lambda: pacer.pending, timeout=5)
-        api._motion_motor_power_state = lambda **_kwargs: (False, "GPIO17 motor power became unavailable")
+        api._motion_motor_power_state = lambda **_kwargs: (reading, "GPIO17 motor power became unavailable")
         wait_until(lambda: pacer.fences == [None], timeout=5)
         time.sleep(0.1)
     finally:
@@ -395,10 +400,7 @@ def test_paced_loop_fences_queued_frames_when_motor_power_drops() -> None:
     assert not loop.is_alive()
     assert pacer.fences == [None] and pacer.pending == []
     assert {api.motion_runtime.state_for_axis(node_id) for node_id in (1, 2)} == {"fault"}
-    assert events == [
-        ("planned_position_fault", "motor_power_unavailable_during_motion"),
-        ("planned_path_ended", "motor_power_unavailable_during_motion"),
-    ]
+    assert events == [("planned_position_fault", reason)]
     assert not api._f5_stream.has_inflight()
     # The next stream anchors afresh instead of "catching up" since the cut.
     assert api._f5_stream._next_deadline_ns is None

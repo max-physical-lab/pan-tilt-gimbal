@@ -3,22 +3,27 @@
 from __future__ import annotations
 
 import math
+import shutil
+import tempfile
 import threading
 import time
 import uuid
+import weakref
 from contextlib import nullcontext
 from http.server import ThreadingHTTPServer
+from pathlib import Path
 from threading import Thread
 from types import SimpleNamespace
 
 import gimbal_control_api as control_api_module
 from control_runtime import state_constants
+from control_runtime.control_event_journal import JobJournal
 from gimbal_control_api import ApiState, Handler
 from gimbalctl.can.f5_pacer_constants import STATUS_FENCED, STATUS_SENT
 from gimbalctl.can.f5_pacer_protocol import FrameReceipt, StreamFrame
 from gimbalctl.motion.coordinated_planner import CoordinatedWaypointPlanner
 from gimbalctl.motion.runtime import PlannedMotionRuntime
-from gimbalctl.motion.value_types import AxisLimits
+from gimbalctl.motion.value_types import AxisLimits, MotionJob
 from gimbalctl.service.mutation_idempotency import MutationIdempotencyGate
 from waiting import join, wait_until
 
@@ -64,8 +69,17 @@ def _mutation_headers(owner_id: str = TEST_CONTROL_OWNER_ID, *, shifted_ms: int 
     }
 
 
+def a_job() -> MotionJob:
+    """A job for a test that starts a path below the job record; no row is written for it."""
+
+    return MotionJob(uuid.uuid4().hex, {"role": "test"})
+
+
 def bare_api() -> ApiState:
     api = object.__new__(ApiState)
+    directory = tempfile.mkdtemp()
+    weakref.finalize(api, shutil.rmtree, directory, ignore_errors=True)
+    api.job_journal = JobJournal(Path(directory) / "jobs.jsonl", "this-process")
     api._motor_command_gate = threading.RLock()
     api._position_setpoint_gate = threading.RLock()
     api._can_session = FakeCanSession()
@@ -76,6 +90,7 @@ def bare_api() -> ApiState:
         lease_seconds=state_constants.SPEED_LEASE_SECONDS,
     )
     api.motion_runtime = PlannedMotionRuntime()
+    api.motion_runtime.on_job_end(api.job_journal.ended)
     api._f5_stream = control_api_module.PacedF5Stream(api.motion_runtime, api._position_setpoint_gate)
     api._position_command_writer = control_api_module.PositionCommandWriter(
         is_current=lambda setpoint: api.motion_runtime.is_current(setpoint),
@@ -93,7 +108,6 @@ def bare_api() -> ApiState:
         ),
         monotonic_ns=lambda: control_api_module.time.monotonic_ns(),
     )
-    api._t_ref_path_diagnostics = None
     api.motor_power = SimpleNamespace(read=lambda: SimpleNamespace(logical_on=True))
     api.io_lock = threading.Lock()
     api.bus_session = lambda: nullcontext()

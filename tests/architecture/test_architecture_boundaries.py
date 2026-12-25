@@ -306,12 +306,10 @@ def test_position_admission_is_owned_by_narrow_service_and_api_keeps_composition
     )
 
     delegated_methods = {
-        "set_planned_position_target",
         "set_planned_waypoints",
         "set_latest_planned_pose",
         "motion_path_status_snapshot",
         "set_planned_t_ref_path",
-        "set_planned_position_update_rate",
         "stop_planned_position",
         "release_position_reference",
     }

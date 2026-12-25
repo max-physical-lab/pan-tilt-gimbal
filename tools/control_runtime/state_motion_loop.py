@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import time
 from contextlib import contextmanager
-from dataclasses import asdict
 from typing import Any
 
 from control_runtime.state_constants import (
@@ -150,12 +149,6 @@ class ApiStateMotionLoopMixin:
         prepared_setpoints: list[Any] | None = None
         feedback_failing_since: dict[int, float] = {}
         while not self._motion_control_stop.is_set():
-            # Never wait for the gate here: a command holding it must not delay setpoints. The next pass tries again.
-            if self.motion_runtime.has_path_ends and self._motor_command_gate.acquire(blocking=False):
-                try:
-                    self._record_path_ends()
-                finally:
-                    self._motor_command_gate.release()
             period_seconds = self.motion_runtime.update_period_seconds
             owner = self.current_can_owner()
             if owner is not last_encoder_owner:
@@ -243,10 +236,10 @@ class ApiStateMotionLoopMixin:
                     # planned for powered drives.
                     self._fence_f5_stream()
                     failed_axes = [node_id for node_id in AXES if self.motion_runtime.has_active_motion(node_id)]
-                    outcome, reason = (
-                        ("power_off", "motor_power_unavailable_during_motion")
+                    reason = (
+                        "motor_power_unavailable_during_motion"
                         if motor_power_on is False
-                        else ("faulted", "motor_power_observation_unavailable_during_motion")
+                        else "motor_power_observation_unavailable_during_motion"
                     )
                     path_id = None
                     for node_id in failed_axes:
@@ -254,7 +247,6 @@ class ApiStateMotionLoopMixin:
                             path_id = self.motion_runtime.fail(
                                 node_id,
                                 motor_power_error or "GPIO17 motor power became unavailable",
-                                outcome=outcome,
                                 reason=reason,
                             )
                     if not failed_axes:
@@ -533,18 +525,6 @@ class ApiStateMotionLoopMixin:
                 if not paced:
                     self.motion_runtime.note_missed_deadline(skipped)
                 next_deadline += skipped * pass_period
-
-    def _record_path_ends(self) -> None:
-        """Write one row per path that ended; the caller holds the motor gate, as the start row's writer does."""
-
-        for end in self.motion_runtime.take_path_ends():
-            details = asdict(end)
-            self._record_event(
-                "planned_path_ended",
-                source="position_controller",
-                reason=details.pop("reason"),
-                details=details,
-            )
 
     @contextmanager
     def _control_command(self):

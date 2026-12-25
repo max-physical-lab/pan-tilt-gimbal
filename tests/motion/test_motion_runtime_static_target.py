@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 from gimbalctl.motion.runtime import PlannedMotionRuntime
-from motion.motion_runtime_support import _assert_retarget_preserves_current_kinematics
+from motion.motion_runtime_support import _assert_retarget_preserves_current_kinematics, _referenced_runtime
 
 
 def test_coordinated_static_target_is_latest_wins_with_continuity_and_limits() -> None:
@@ -192,17 +192,9 @@ def test_speed_handoff_uses_measured_motor_direction_and_planned_stop() -> None:
 
 
 def test_target_outside_captured_range_is_rejected() -> None:
-    runtime = PlannedMotionRuntime()
-    runtime.capture_reference(
-        1,
-        coordinate_counts=0,
-        speed_rpm=0,
-        minimum_angle_deg=-10,
-        maximum_angle_deg=20,
-        now=1.0,
-    )
+    runtime = _referenced_runtime()
     with pytest.raises(ValueError, match="outside the configured soft limits"):
-        runtime.set_target(1, 21.0, now=1.1)
+        runtime.set_waypoints([{1: 91.0, 2: 0.0}], now=1.1)
 
 
 def test_speed_trace_preserves_read_errors_without_counting_them_as_motion() -> None:

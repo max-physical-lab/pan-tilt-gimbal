@@ -40,10 +40,10 @@ from gimbalctl.motion.speed_units import (  # noqa: E402
 )
 from gimbalctl.hardware.gpio import GpioError, GpioState, PinctrlLine  # noqa: E402
 from gimbalctl.motion.runtime import PlannedMotionRuntime  # noqa: E402
-from gimbalctl.motion.value_types import CommandRefused  # noqa: E402
+from gimbalctl.motion.value_types import CommandRefused, MotionJob  # noqa: E402
 from gimbalctl.service.release_identity import runtime_release_identity  # noqa: E402
 from gimbal_camera_host import CAMERA_STATUS_CACHE, set_camera_power  # noqa: E402
-from control_runtime.control_event_journal import ControlEventJournal  # noqa: E402
+from control_runtime.control_event_journal import DEFAULT_LIST_LENGTH, ControlEventJournal, JobJournal  # noqa: E402
 
 from control_runtime.state_can_transport import ApiStateCanTransportMixin  # noqa: E402
 from control_runtime.state_constants import (  # noqa: E402
@@ -154,7 +154,6 @@ class ApiState(
             ),
             monotonic_ns=lambda: time.monotonic_ns(),
         )
-        self._t_ref_path_diagnostics: dict[str, Any] | None = None
         self._position_speed_feedback_at = {node_id: 0.0 for node_id in AXES}
         self._last_position_speed_feedback_axis: int | None = None
         self._can_enabled_cache: dict[int, bool | None] = {node_id: None for node_id in AXES}
@@ -189,6 +188,10 @@ class ApiState(
             history_limit=EVENT_HISTORY_LIMIT,
             max_bytes=EVENT_JOURNAL_MAX_BYTES,
         )
+        self.job_journal = JobJournal(
+            event_journal_path.with_name("jobs.jsonl"), self.runtime_identity["process_instance_id"]
+        )
+        self.motion_runtime.on_job_end(self.job_journal.ended)
         self._restore_last_power_transition()
         self._status_lock = threading.Lock()
         self._status_wakeup = threading.Event()
@@ -547,6 +550,14 @@ class Handler(BaseHTTPRequestHandler):
                 raw_limit = query.get("limit", [str(EVENT_STATUS_LIMIT)])[0]
                 self._json(HTTPStatus.OK, {"status": "ok", **self.state.events_snapshot(int(raw_limit))})
                 return
+            if path == "/api/jobs":
+                count = parse_qs(urlparse(self.path).query).get("n", [DEFAULT_LIST_LENGTH])[0]
+                self._json(HTTPStatus.OK, {"status": "ok", **self.state.job_journal.recent(int(count))})
+                return
+            if path.startswith("/api/jobs/"):
+                record = self.state.job_journal.record(path.removeprefix("/api/jobs/"))
+                self._json(HTTPStatus.NOT_FOUND if record["status"] == "not_found" else HTTPStatus.OK, record)
+                return
             self._json(HTTPStatus.NOT_FOUND, {"status": "error", "message": "not found"})
         except ValueError as exc:
             self._json(
@@ -748,7 +759,6 @@ class Handler(BaseHTTPRequestHandler):
                 return
             elif path in {
                 "/api/motion/position/reference",
-                "/api/motion/position/target",
                 "/api/motion/position/stop",
                 "/api/motion/position/release",
             }:
@@ -770,13 +780,6 @@ class Handler(BaseHTTPRequestHandler):
                             minimum_angle_deg=None if minimum_value is None else float(minimum_value),
                             maximum_angle_deg=None if maximum_value is None else float(maximum_value),
                         )
-                elif path == "/api/motion/position/target":
-                    target_value = payload.get("target_degrees")
-                    if isinstance(target_value, bool) or not isinstance(target_value, (int, float)):
-                        raise ValueError("target_degrees must be a number")
-                    start_by = request_deadline(self._active_request_id, payload)
-                    def action() -> dict[str, Any]:
-                        return self.state.set_planned_position_target(node_id, float(target_value), start_by=start_by)
                 elif path == "/api/motion/position/stop":
                     def action() -> dict[str, Any]:
                         return self.state.stop_planned_position(node_id)
@@ -786,34 +789,19 @@ class Handler(BaseHTTPRequestHandler):
                 status, result = self.state.dispatch_motion_command(path, node_id, action)
                 self._json(status, result)
                 return
-            elif path == "/api/motion/position/update-rate":
-                value = payload.get("update_rate_hz")
-                if isinstance(value, bool) or not isinstance(value, int):
-                    raise ValueError("update_rate_hz must be an integer")
-                result = self.state.set_planned_position_update_rate(value)
-                status = (
-                    HTTPStatus.OK
-                    if result.get("status") == "ok"
-                    else HTTPStatus.CONFLICT
-                )
-                self._json(status, result)
-                return
             elif path == "/api/motion/position/path":
                 action_name = payload.get("action")
                 if action_name == "start":
                     waypoints = _parse_motion_waypoints(payload.get("waypoints"))
                     t_ref_seconds = _parse_t_ref_seconds(payload.get("t_ref_seconds"))
                     update_rate_hz, encoder_poll_hz = _parse_path_rates(payload)
+                    asked = {
+                        "t_ref_seconds": t_ref_seconds, "update_rate_hz": update_rate_hz, "encoder_poll_hz": encoder_poll_hz,
+                    }
                     start_by = request_deadline(self._active_request_id, payload)
 
-                    def command() -> dict[str, Any]:
-                        return self.state.set_planned_t_ref_path(
-                            waypoints,
-                            t_ref_seconds=t_ref_seconds,
-                            update_rate_hz=update_rate_hz,
-                            encoder_poll_hz=encoder_poll_hz,
-                            start_by=start_by,
-                        )
+                    def command(job: MotionJob) -> dict[str, Any]:
+                        return self.state.set_planned_t_ref_path(waypoints, **asked, job=job, start_by=start_by)
 
                 elif action_name == "retarget_latest":
                     if "t_ref_seconds" in payload:
@@ -822,37 +810,34 @@ class Handler(BaseHTTPRequestHandler):
                             "when both axes are idle, or omit T_ref to replace the active target"
                         )
                     if "update_rate_hz" in payload:
-                        raise ValueError(
-                            "retarget_latest uses the currently selected update rate; "
-                            "change it separately via /api/motion/position/update-rate"
-                        )
+                        raise ValueError("retarget_latest keeps the update rate of the path it replaces")
                     waypoints = _parse_motion_waypoints(payload.get("waypoints"))
                     if len(waypoints) != 1:
                         raise ValueError(
                             "retarget_latest requires exactly one coupled Pan/Tilt pose"
                         )
+                    asked = {}
                     start_by = request_deadline(self._active_request_id, payload)
 
-                    def command() -> dict[str, Any]:
-                        return self.state.set_latest_planned_pose(waypoints, start_by=start_by)
+                    def command(job: MotionJob) -> dict[str, Any]:
+                        return self.state.set_latest_planned_pose(waypoints, job=job, start_by=start_by)
 
                 elif action_name == "cancel":
                     if set(payload) != {"action"}:
                         raise ValueError("cancel accepts only the action field")
-
-                    def command() -> dict[str, Any]:
-                        return self.state.stop_planned_position(1)
-
+                    self._json(*self.state.dispatch_motion_command(path, 1, lambda: self.state.stop_planned_position(1)))
+                    return
                 else:
                     raise ValueError(
                         "action must be 'start', 'retarget_latest', or 'cancel'"
                     )
-                status, result = self.state.dispatch_motion_command(
-                    path,
-                    1,
-                    command,
-                )
-                self._json(status, result)
+                self._json(*self.state.position_control_service.run_job(
+                    waypoints,
+                    lambda job: self.state.dispatch_motion_command(path, 1, lambda: command(job)),
+                    by={"role": "operator_panel", "client": client},
+                    action=action_name,
+                    **asked,
+                ))
                 return
             elif path == "/api/power/motor":
                 enabled = self._required_bool(payload, "enabled")

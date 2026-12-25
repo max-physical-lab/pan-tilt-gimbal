@@ -10,7 +10,7 @@ from __future__ import annotations
 from benchmark.port import AXES, BenchmarkError, GimbalPort, PowerReading
 
 ACTIVE_PATH_STATES = ("running", "accepted", "stopping", "awaiting_encoder_settle")
-FAULT_PATH_STATES = ("fault", "faulted", "failed", "error", "power_off")  # the runtime itself reports "fault", and "power_off" for a path the motor power-off cut short
+FAULT_PATH_STATES = ("fault", "faulted", "failed", "error")  # the runtime itself reports "fault"
 SETTLE_TIMEOUT_S = 20.0
 POWER_ABORT_W = 60.0  # twice the motor supply's observed peak: a stalled or shorted drive, not a fast move
 TEARDOWN_RETRY_SECONDS = 15.0

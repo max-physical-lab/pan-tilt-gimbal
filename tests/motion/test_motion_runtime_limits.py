@@ -142,8 +142,7 @@ def test_pan_targets_wrap_freely_past_a_full_turn_like_tilt() -> None:
             node_id, coordinate_counts=0, speed_rpm=0, minimum_angle_deg=None, maximum_angle_deg=None, now=0.0
         )
     # 450 degrees on Pan is one and a quarter turns of continuous rotation.
-    result = runtime.set_target(1, 450.0, now=0.0)
-    assert result["state"] == "moving" and result["mode"] == "planned_position"
+    assert runtime.set_waypoints([{1: 450.0, 2: 0.0}], now=0.0)["status"] == "accepted"
     # The only bound left is the signed 24-bit F5 coordinate range (about 85 platform turns each way).
     span = runtime.snapshot()["axes"]["1"]["position_range_degrees"]
     assert span["minimum"] < -30_000 and span["maximum"] > 30_000

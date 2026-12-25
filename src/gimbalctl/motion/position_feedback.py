@@ -7,6 +7,7 @@ consumes caller-selected sample values and returns immutable calculations only.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 
 
@@ -15,6 +16,16 @@ POSITION_SETTLE_VELOCITY_EPSILON_DPS = 0.01
 POSITION_TRACKING_SETTLE_TOLERANCE_DEGREES = 0.35
 POSITION_TRACKING_SPEED_TOLERANCE_DPS = 0.25
 POSITION_TRACKING_REQUIRED_SAMPLES = 3
+POSITION_STOPPED_FEEDBACK_MAX_AGE_SECONDS = 0.5
+
+
+def path_outcome(target: Mapping[int, float], pose: Mapping[int, float | None]) -> str:
+    """done: every axis was read back at its target; short: one was read back elsewhere; stale: one was not read back."""
+
+    misses = [None if at is None else abs(at - target[node_id]) for node_id, at in pose.items()]
+    if None in misses:
+        return "stale"
+    return "done" if max(misses) <= POSITION_TRACKING_SETTLE_TOLERANCE_DEGREES else "short"
 
 
 @dataclass(frozen=True)

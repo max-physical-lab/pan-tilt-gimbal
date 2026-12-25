@@ -129,6 +129,7 @@ def test_cancel_invalidates_zero_displacement_axis_endpoint_correction_setpoints
     pan_hold = runtime.hold_setpoint(1)
     tilt_hold = runtime.hold_setpoint(2)
     assert pan_hold is not None and tilt_hold is not None
+    assert pan_hold.acceleration == 2
     for index in range(4):
         now += 0.1
         runtime.update_feedback(

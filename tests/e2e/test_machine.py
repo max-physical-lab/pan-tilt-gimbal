@@ -37,7 +37,7 @@ class Refused(Exception):
 
     def __init__(self, status: int, body: dict[str, Any]) -> None:
         super().__init__(f"HTTP {status}: {body}")
-        self.status = status
+        self.status, self.body = status, body
 
 
 class Machine:
@@ -48,6 +48,7 @@ class Machine:
         power = folder / "motor-power"
         power.write_text("0\n")
         self.drives = Drives(power)
+        self.jobs = folder / "jobs.jsonl"
         self.process: subprocess.Popen[bytes] | None = None
         self._environment = {name: value for name, value in os.environ.items() if not name.startswith("GIMBAL_")} | {
             "PATH": f"{HERE / 'bin'}:{os.environ['PATH']}",
@@ -128,12 +129,12 @@ class Machine:
             t_ref_seconds=t_ref_seconds, update_rate_hz=UPDATE_RATE_HZ, wait_seconds=60, **options,
         )["path"]
 
-    def path_end(self) -> str:
-        """Wait for the path to end and return the state it ended in."""
+    def told(self, path: dict[str, Any]) -> dict[str, Any]:
+        """What became of a path, by its record, as soon as that no longer calls it running."""
 
-        def ended() -> str | None:
-            state = self.get("/api/motion/position/path/status")["path"]["state"]
-            return state if state in ("complete", "cancelled", "fault", "power_off") else None
+        def ended() -> dict[str, Any] | None:
+            record = self.get(f"/api/jobs/{path['path_id']}")
+            return record if record["status"] != "running" else None
 
         return wait_until(ended, timeout=15.0)
 
@@ -194,7 +195,13 @@ def test_a_path_reaches_its_target_on_evenly_spaced_commands(machine: Machine) -
     machine.power_on()
     path = machine.start_path(60.0, -30.0, t_ref_seconds=3.0)
 
-    assert machine.path_end() == "complete"
+    record = machine.told(path)
+    assert (record["outcome"], record["stopped"], record["target"]) == ("done", False, [{"pan": 60.0, "tilt": -30.0}])
+    assert record["by"] == {"role": "operator_panel", "client": "127.0.0.1"}
+    asked, end = record["evidence"]
+    assert set(asked) == {"job", "boot", "kind", "t", "by", "target", "digest", "event"}
+    assert end["pose"] == {"pan": pytest.approx(60.0, abs=0.05), "tilt": pytest.approx(-30.0, abs=0.05)}
+    assert end["run_t"] > 0.9 * path["duration_seconds"] and "why" not in end
     machine.holds_still(seconds=0.5)
     assert machine.degrees(PAN) == pytest.approx(60.0, abs=0.05)
     assert machine.degrees(TILT) == pytest.approx(-30.0, abs=0.05)
@@ -208,15 +215,95 @@ def test_a_path_reaches_its_target_on_evenly_spaced_commands(machine: Machine) -
 
 def test_stop_ends_a_path_where_the_axes_are_and_keeps_holding_them(machine: Machine) -> None:
     machine.power_on()
-    machine.start_path(180.0, -90.0, t_ref_seconds=6.0)
+    path = machine.start_path(180.0, -90.0, t_ref_seconds=6.0)
     wait_until(lambda: machine.degrees(PAN) > 5, timeout=10.0)
 
     for node in AXES:  # as the page's stop button does
         machine.post("/api/motor/stop", node_id=node)
 
-    assert machine.path_end() == "cancelled"
+    record = machine.told(path)
+    end = record["evidence"][-1]
+    assert (record["outcome"], record["stopped"], end["why"], end["ended_by"]) == (
+        "short", True, "stop_requested", {"role": "operator_panel"},
+    )
     machine.holds_still(seconds=1.0)
     assert 5 < machine.degrees(PAN) < 90
+    assert end["pose"]["pan"] == pytest.approx(machine.degrees(PAN), abs=0.05)
+
+
+def _power_goes_off(machine: Machine) -> None:
+    machine.post("/api/power/motor", enabled=False, manual_confirmation=True)
+
+
+def _service_dies(machine: Machine) -> None:
+    machine.process.kill()
+    machine.process.wait()
+    machine.start()
+
+
+@pytest.mark.parametrize(("happens", "status", "last"), [
+    (_power_goes_off, "ended", {"outcome": "stale", "stopped": False, "why": "motor_power_off"}),
+    (_service_dies, "unknown", {"event": "intent"}),
+])
+def test_a_path_that_lost_its_power_or_its_service_is_not_told_as_done(
+    machine: Machine, happens: Any, status: str, last: dict[str, Any]
+) -> None:
+    machine.power_on()
+    path = machine.start_path(60.0, -30.0, t_ref_seconds=3.0)
+    wait_until(lambda: machine.degrees(PAN) > 5, timeout=10.0)
+
+    happens(machine)
+
+    record = machine.told(path)
+    assert record["status"] == status and last.items() <= record["evidence"][-1].items()
+
+
+def test_a_path_taken_over_names_its_successor_and_each_has_its_own_end(machine: Machine) -> None:
+    machine.power_on()
+    first = machine.start_path(60.0, -30.0, t_ref_seconds=3.0)
+    wait_until(lambda: machine.degrees(PAN) > 5, timeout=10.0)
+    second = machine.post(
+        "/api/motion/position/path", action="retarget_latest", waypoints=[{"pan_degrees": 10.0, "tilt_degrees": 5.0}], wait_seconds=60,
+    )
+
+    taken, arrived = machine.told(first), machine.told(second["path"])
+    assert (arrived["outcome"], arrived["target"]) == ("done", [{"pan": 10.0, "tilt": 5.0}])
+    assert (taken["outcome"], taken["stopped"], taken["target"]) == ("stale", False, [{"pan": 60.0, "tilt": -30.0}])
+    end = taken["evidence"][-1]
+    assert (end["why"], end["ended_by"], end["replaced_by"]) == ("superseded_by_new_path", arrived["by"], second["job"])
+    listed = machine.get("/api/jobs?n=2")
+    assert [record["job"] for record in listed["jobs"]] == [second["job"], first["path_id"]]
+    with pytest.raises(HTTPError, match="404"):
+        machine.get("/api/jobs/never-given")
+
+
+def test_a_path_that_cannot_be_recorded_does_not_start(machine: Machine) -> None:
+    machine.jobs.mkdir()
+    machine.power_on()
+    for node in AXES:
+        machine.when_settled("/api/motion/position/reference", node_id=node)
+    with pytest.raises(Refused, match="job_journal_unsaved") as refused:
+        machine.post(
+            "/api/motion/position/path", action="start", waypoints=[{"pan_degrees": 60.0, "tilt_degrees": -30.0}],
+            t_ref_seconds=3.0, update_rate_hz=UPDATE_RATE_HZ, wait_seconds=60,
+        )
+    assert machine.get(f"/api/jobs/{refused.value.body['job']}")["status"] == "not_sent"
+    assert [frame for node in AXES for frame in machine.sent_to_move(node)] == []
+
+
+def test_a_release_is_refused_while_a_path_moves_the_axis(machine: Machine) -> None:
+    machine.power_on()
+    path = machine.start_path(60.0, -30.0, t_ref_seconds=3.0)
+    with pytest.raises(Refused, match="409"):
+        machine.post("/api/motion/position/release", node_id=PAN)
+    machine.told(path)
+    machine.when_settled("/api/motion/position/release", node_id=PAN)
+
+    rows = [row for row in machine.get("/api/events")["events"] if "release" in row["event"]]
+    assert [(row["event"], row["details"]["path_id"]) for row in sorted(rows, key=lambda row: row["sequence"])] == [
+        ("planned_position_release_refused", path["path_id"]),
+        ("planned_position_reference_released", path["path_id"]),
+    ]
 
 
 def test_a_speed_lasts_as_long_as_its_heartbeats(machine: Machine) -> None:
@@ -264,12 +351,14 @@ def test_only_the_operator_who_holds_the_axis_commands_its_speed(machine: Machin
 @pytest.mark.parametrize(("asked_by", "noticed_within"), [({"encoder_poll_hz": 100}, 1.0), ({}, 1.5)], ids=["grid", "timer"])
 def test_a_drive_that_falls_silent_ends_the_path_for_both_axes(machine: Machine, asked_by: dict[str, int], noticed_within: float) -> None:
     machine.power_on()
-    machine.start_path(180.0, 90.0, t_ref_seconds=6.0, **asked_by)
+    path = machine.start_path(180.0, 90.0, t_ref_seconds=6.0, **asked_by)
     wait_until(lambda: machine.degrees(PAN) > 5, timeout=10.0)
 
     machine.drives.axes[TILT].silent, silent_at = True, time.monotonic()
 
-    assert machine.path_end() == "fault"
+    record = machine.told(path)
+    assert (record["outcome"], record["stopped"]) == ("stale", False)
+    assert record["evidence"][-1]["why"].startswith("can_position_update_failed: ")
     wait_until(lambda: machine.drives.now(PAN).rpm == 0)
     machine.holds_still(seconds=0.5)
     for node in AXES:
@@ -281,7 +370,7 @@ def test_a_drive_that_falls_silent_ends_the_path_for_both_axes(machine: Machine,
 def test_stopping_the_service_stops_the_motors(machine: Machine, motion: str) -> None:
     machine.power_on()
     if motion == "path":
-        machine.start_path(180.0, 90.0, t_ref_seconds=6.0)
+        path = machine.start_path(180.0, 90.0, t_ref_seconds=6.0)
     else:
         for node in AXES:
             machine.speed(node, 1.0, machine.claim(node))
@@ -294,6 +383,10 @@ def test_stopping_the_service_stops_the_motors(machine: Machine, motion: str) ->
     wait_until(lambda: all(machine.drives.now(node).rpm == 0 for node in AXES))
     machine.holds_still(seconds=0.2)
     assert abs(machine.degrees(PAN)) < 90  # the path was cut short, not waited for
+    if motion == "path":
+        machine.start()
+        record = machine.told(path)
+        assert (record["outcome"], record["stopped"], record["evidence"][-1]["ended_by"]) == ("short", True, {"role": "service_shutdown"})
 
 
 def test_a_service_started_after_a_crash_stops_the_motors_it_finds_turning(machine: Machine) -> None:

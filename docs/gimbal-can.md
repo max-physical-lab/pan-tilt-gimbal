@@ -239,7 +239,7 @@ CLI 呼叫者要先取 status、用 owner epoch 和 status 時鐘偏移生成 ke
 
 ### 送出者等多久：`wait_seconds`
 
-會讓雲台開始移動的命令（`/api/motion/position/path` 的 `start` 與 `retarget_latest`、`/api/motion/position/target`、`/api/motor/speed` 的非零速度）必須帶 `wait_seconds`：送出者等這個回應的秒數（大於 0、最多 60），通常就是 client 自己的 HTTP timeout。缺少或不合格回 400。期限由控制程序換算到自己的 monotonic clock，在途時間由 `Idempotency-Key` 的時間戳扣除；規劃完成後、裝入路徑或寫出 F6 之前才比對，過期回 409（`reason: "request_expired_before_start"`），不移動任何軸，也不影響進行中的路徑。停止、取消與零速沒有期限，遲到仍執行。
+會讓雲台開始移動的命令（`/api/motion/position/path` 的 `start` 與 `retarget_latest`、`/api/motor/speed` 的非零速度）必須帶 `wait_seconds`：送出者等這個回應的秒數（大於 0、最多 60），通常就是 client 自己的 HTTP timeout。缺少或不合格回 400。期限由控制程序換算到自己的 monotonic clock，在途時間由 `Idempotency-Key` 的時間戳扣除；規劃完成後、裝入路徑或寫出 F6 之前才比對，過期回 409（`reason: "request_expired_before_start"`），不移動任何軸，也不影響進行中的路徑。停止、取消與零速沒有期限，遲到仍執行。
 
 F6 單軸速度 API 的正式命令單位是帶正負號的平台角速度 `angular_velocity_rad_s`。例如
 `POST /api/motor/speed` 接受 `{"node_id":1,"angular_velocity_rad_s":0.5,"wait_seconds":2.5,"operator_claim":"…"}`（見下方「每軸一位速度操作者」）；心跳使用相同速率
@@ -299,22 +299,32 @@ Pi 端不是把瀏覽器的每一次滑桿事件直接當成永久速度命令�
 `planned_position_release_refused`，只有真的解除才記 `planned_position_reference_released`。GPIO17 HIGH 只代表控制腳電位，不代表 20V
 已到達 SERVO42D；只有看到 CAN 回應才會標記 control path confirmed，實際電壓仍須萬用電表量測。
 
-每一列都有 `process_instance_id`：寫下該列的程序身分，每次啟動都不同，`service_started` 列即宣告新的身分。一條雙軸路徑恰有兩列，以 `path_id` 相連：
+每一列都有 `process_instance_id`：寫下該列的程序身分，每次啟動都不同，`service_started` 列即宣告新的身分。錯誤、停止與解除參考的列在 `details.path_id` 標明所屬路徑，不屬於任何路徑時為 `null`。
 
-- 起始列 `planned_waypoint_path_accepted`，`details.path_id` 為路徑身分。
-- 結束列 `planned_path_ended`，每條路徑只寫一次，先於手動關閉馬達電源的 `motor_power_off` 列；起始列必定先於結束列。
+雙軸路徑的下落只記在 journal 檔旁的 `jobs.jsonl`，journal 不重複寫。每個 `start` 或 `retarget_latest` 是一件 job，回應的 `job` 是它的編號（也是 `path_id`）。
+`GET /api/jobs/<job>` 查一件（查無此件回 404），`GET /api/jobs?n=10` 由新到舊列出；查詢不動雲台、不寫 CAN，任何狀態都能用，重啟後照樣能答。
 
-| 結束列欄位 | 內容 |
+| `status` | 意思 |
 |---|---|
-| `reason` | 原因，例如 `endpoint_confirmed_by_encoder`、`stop_requested`、`superseded_by_new_path`、`released_before_endpoint_was_confirmed`、`motor_power_off`；錯誤時與同一次的 `planned_position_fault` 列相同，單軸自行進入錯誤而沒有該列時為 `axis_faulted` |
-| `details.path_id`、`details.axes` | 路徑身分與它管轄的軸 |
-| `details.outcome` | `reached`、`stopped`、`faulted` 或 `power_off`；對應面板 `path.state` 的 `complete`、`cancelled`、`fault`、`power_off` |
-| `details.ended_by` | 要求結束者：`operator_panel`（任何 HTTP／RPC 客戶端）、`service_shutdown`、`api`（手動關閉馬達電源）；無人要求或不知道時為 `null` |
-| `details.error` | 錯誤文字，沒有則為 `null` |
-| `details.final_encoder_position_deg` | 每軸相對參考點的最後 `0x31` 角度；只列出停止後確實讀到靜止位置的軸，未知的軸不出現，不寫 0 |
-| `details.elapsed_seconds` | 從受理路徑到判定結束的秒數 |
+| `running` | 已受理，還沒有結果 |
+| `ended` | 有結果：`outcome` 為 `done`（兩軸都讀回在目標 0.35° 內）、`short`（讀回但不在目標）或 `stale`（結束時沒有新的讀回，位置不明） |
+| `not_sent` | 沒有開始，原因在 `reason`；什麼都沒動，或已在目標（`already_at_target`） |
+| `unknown` | 先前的程序受理後沒有留下結果，可能動過，不得當作完成；關機時未能確認停止的路徑也是如此 |
+| `not_found` | 沒有這個編號；`journal` 說明檔案從何時記起 |
 
-錯誤、停止與解除參考的列在 `details.path_id` 標明所屬路徑，不屬於任何路徑（例如單軸目標）時為 `null`。重啟後，起始列的 `process_instance_id` 不是目前程序、又沒有結束列的路徑，結果就是**未知**，不得當作完成；關機時未能確認停止的路徑也刻意不寫結束列。
+一件 job 有兩列，`event` 為 `intent`，之後是 `refused` 或 `outcome`。`intent` 列寫入磁碟（fsync）之後才送出第一個 F5；2 秒內寫不進去就回 409（`job_journal_unsaved`），不移動任何軸。
+存檔期間收到的停止或較新命令優先，該件不開始（`overtaken_before_start`）。取得編號之前就被拒絕的命令（例如格式錯誤）刻意不留列。
+
+| 欄位 | 內容 |
+|---|---|
+| `job`、`boot`、`kind`、`t` | 編號、寫下該列的程序身分、`path`、Unix 秒 |
+| `by` | 送出者：`role` 與 `client` 位址；經控制面板送來時是面板的位址 |
+| `target`、`digest` | 各目標點的 `pan`／`tilt` 角度；整個請求參數的 SHA-256，相同請求相同 |
+| `outcome`、`pose`、`run_t` | 判定、結束時 `0x31` 讀回的各軸角度（不明為 `null`）、從開始到結束的秒數 |
+| `stopped`、`why` | 是否由停止結束；結束原因，例如 `stop_requested`、`superseded_by_new_path`、`motor_power_off`，正常到位則沒有 `why` |
+| `ended_by`、`replaced_by` | 誰要求結束（不知道為 `null`）；取代它的 job |
+
+磁碟拒收的結果仍由本程序回答，該列標 `unsaved` 與原因，磁碟恢復後隨下一次寫入補上；程序在那之前結束，該件就成為 `unknown`。
 
 Lyra 的 systemd journal 是持久化的（來源 `deploy/config/pan-tilt-gimbal-journald.conf`，裝為 `/etc/systemd/journald.conf.d/50-pan-tilt-gimbal.conf`），日誌存於 `/var/log/journal/<machine-id>/`，重開機或斷電後仍在；總量上限 200 MiB、單檔 16 MiB、至少保留 4 GiB 空間、最多保留 14 天，先到的限制生效。`chenliangyu` 屬 `adm` 群組，不需 sudo 即可讀：`journalctl --list-boots` 列出各次開機，`journalctl -b -1` 看上一次開機，`journalctl -b -1 -u pan-tilt-gimbal-api.service` 限單一服務，`journalctl --disk-usage` 看占用。改這份設定要重開機才生效。
 

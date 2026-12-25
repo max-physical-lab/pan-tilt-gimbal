@@ -8,29 +8,32 @@ in their existing owners.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from http import HTTPStatus
+from threading import Lock
 from typing import Any, Protocol
+from uuid import uuid4
 
 from gimbalctl.motion.operator_path import preview_operator_t_ref_path, start_operator_t_ref_path
+from gimbalctl.motion.value_types import CommandRefused, MotionJob
+from control_runtime.control_event_journal import JobJournal
 from control_runtime.encoder_poll_grid import poll_every_slots
 from control_runtime.speed_lease_registry import SpeedLeaseRegistry
 
 
 class MotionRuntimePort(Protocol):
-    def set_target(self, node_id: int, target_degrees: float, *, start_by: float | None = None) -> dict[str, Any]: ...
-
     def set_waypoints(
         self,
         waypoints: list[dict[int, float]],
         *,
         requested_duration_seconds: float | None = None,
-        requested_by: str | None = None,
+        job: MotionJob,
         start_by: float | None = None,
     ) -> dict[str, Any]: ...
 
     def retarget_latest_pose(
-        self, pose: Mapping[int, float], *, requested_by: str | None = None, start_by: float | None = None
+        self, pose: Mapping[int, float], *, job: MotionJob, start_by: float | None = None
     ) -> dict[str, Any]: ...
 
     def snapshot(self) -> dict[str, Any]: ...
@@ -63,10 +66,8 @@ class PositionControlServicePorts:
     can_enabled_snapshot: Callable[[], Mapping[int, bool | None]]
     speed_lease_registry: SpeedLeaseRegistry
     record_event: Callable[..., Any]
-    record_path_ends: Callable[[], None]
+    jobs: JobJournal
     request_status_refresh: Callable[[], None]
-    get_t_ref_diagnostics: Callable[[], dict[str, Any] | None]
-    set_t_ref_diagnostics: Callable[[dict[str, Any] | None], None]
     refresh_settled_feedback: Callable[[], None]
     axes: tuple[int, ...]
     # Poll the encoders on every n-th F5 slot of the path just accepted (None: from the 20 ms timer); runs under the setpoint gate.
@@ -78,35 +79,51 @@ class PositionControlService:
 
     def __init__(self, ports: PositionControlServicePorts) -> None:
         self._ports = ports
+        self._newest: MotionJob | None = None
+        self._newest_lock = Lock()
 
-    def set_planned_position_target(
-        self, node_id: int, target_degrees: float, *, start_by: float | None = None
-    ) -> dict[str, Any]:
-        ports = self._ports
-        _validate_axis(node_id, ports.axes)
-        with ports.motor_command_gate:
-            if not ports.power_is_on():
-                return {"status": "blocked", "node_id": node_id, "reason": "motor_power_gpio17_is_off"}
-            if ports.can_enabled_snapshot().get(node_id) is not True:
-                return {
-                    "status": "blocked",
-                    "node_id": node_id,
-                    "reason": "CAN enable is not confirmed",
-                }
-            with ports.position_setpoint_gate:
-                result = ports.motion_runtime.set_target(node_id, target_degrees, start_by=start_by)
-            ports.record_event(
-                "planned_position_target_accepted",
-                source="operator_panel",
-                reason="jerk_limited_absolute_target_accepted",
-                details={"node_id": node_id, **result},
-            )
-            return {"status": "accepted", "motion": result}
+    def run_job(
+        self,
+        target: Sequence[Mapping[int, float]],
+        command: Callable[[MotionJob], tuple[HTTPStatus, dict[str, Any]]],
+        *,
+        by: Mapping[str, Any],
+        **asked: Any,
+    ) -> tuple[HTTPStatus, dict[str, Any]]:
+        """Save a path's intent, then run ``command(job)``; the job is refused unless the command starts it.
+
+        Call it holding no gate: a Stop must not wait for the disk."""
+
+        job = MotionJob(uuid4().hex, by)
+        self.overtake("a newer command", job)
+        reason = None
+        try:
+            self._ports.jobs.intent(job, target, asked)
+            status, reply = command(job)
+            reason = reply.get("reason") or reply.get("message") or reply.get("status")
+            return status, {**reply, "job": job.id}
+        except Exception as error:
+            reason = str(error)
+            if isinstance(error, CommandRefused):
+                error.job = job.id
+            raise
+        finally:
+            if not job.started:
+                self._ports.jobs.refused(job, str(reason))
+
+    def overtake(self, what: str, newest: MotionJob | None = None) -> None:
+        """What just came in wins over the job before it, if that one has not started yet."""
+
+        with self._newest_lock:
+            if self._newest is not None:
+                self._newest.overtaken_by = what
+            self._newest = newest
 
     def set_planned_waypoints(
         self,
         waypoints: list[dict[int, float]],
         *,
+        job: MotionJob,
         require_active_retarget: bool = False,
         start_by: float | None = None,
     ) -> dict[str, Any]:
@@ -126,45 +143,26 @@ class PositionControlService:
                             "latest-wins requires one static Pan/Tilt target and no absolute duration"
                         )
                     result = ports.motion_runtime.retarget_latest_pose(
-                        waypoints[0], requested_by="operator_panel", start_by=start_by
+                        waypoints[0], job=job, start_by=start_by
                     )
                 else:
                     result = ports.motion_runtime.set_waypoints(
-                        waypoints, requested_by="operator_panel", start_by=start_by
+                        waypoints, job=job, start_by=start_by
                     )
-                if result.get("status") == "accepted":
-                    ports.set_t_ref_diagnostics(None)
                 if result.get("status") == "blocked":
                     return result
             ports.speed_lease_registry.supersede_many_with_zero(ports.axes)
-            self._record_path_start(
-                "coordinated_latest_wins_pose_retarget_accepted"
-                if require_active_retarget
-                else "coordinated_jerk_limited_path_accepted",
-                result,
-            )
         ports.request_status_refresh()
         return result
 
-    def _record_path_start(self, reason: str, result: Mapping[str, Any]) -> None:
-        """Write the start row under the motor gate: every end row is written under it too, so none comes first."""
-
-        self._ports.record_path_ends()  # the path this one replaced, before the loop has to write it in mid-motion
-        self._ports.record_event(
-            "planned_waypoint_path_accepted",
-            source="operator_panel",
-            reason=reason,
-            details=result.get("path", {}),
-        )
-
     def set_latest_planned_pose(
-        self, waypoints: list[dict[int, float]], *, start_by: float | None = None
+        self, waypoints: list[dict[int, float]], *, job: MotionJob, start_by: float | None = None
     ) -> dict[str, Any]:
         """Replace the active coupled pose target without applying a time scale."""
 
         if len(waypoints) != 1:
             raise ValueError("retarget_latest requires exactly one coupled Pan/Tilt pose")
-        result = self.set_planned_waypoints(waypoints, require_active_retarget=True, start_by=start_by)
+        result = self.set_planned_waypoints(waypoints, job=job, require_active_retarget=True, start_by=start_by)
         if result.get("status") == "accepted":
             result = {
                 **result,
@@ -179,13 +177,6 @@ class PositionControlService:
 
     def motion_path_status_snapshot(self) -> dict[str, Any]:
         motion = self._ports.motion_runtime.snapshot()
-        coordinated_path = motion["coordinated_path"]
-        time_scaling_path = self._ports.get_t_ref_diagnostics()
-        if isinstance(time_scaling_path, dict) and time_scaling_path.get("state") == "already_at_target":
-            coordinated_path = dict(time_scaling_path)
-        elif isinstance(coordinated_path, dict) and isinstance(time_scaling_path, dict):
-            coordinated_path = dict(coordinated_path)
-            coordinated_path["time_scaling"] = dict(time_scaling_path.get("time_scaling", {}))
         return {
             "status": "ok",
             "capabilities": {
@@ -193,7 +184,7 @@ class PositionControlService:
                 "latest_pose_retarget": True,
                 "t_ref_active_retargeting": False,
             },
-            "path": coordinated_path,
+            "path": motion["coordinated_path"],
             "motion": motion,
         }
 
@@ -203,6 +194,7 @@ class PositionControlService:
         *,
         t_ref_seconds: float,
         update_rate_hz: int,
+        job: MotionJob,
         encoder_poll_hz: int | None = None,
         start_by: float | None = None,
     ) -> dict[str, Any]:
@@ -221,6 +213,7 @@ class PositionControlService:
                     waypoints,
                     t_ref_seconds=t_ref_seconds,
                     update_rate_hz=update_rate_hz,
+                    job=job,
                     start_by=start_by,
                 )
                 if result.get("status") == "accepted":
@@ -242,43 +235,15 @@ class PositionControlService:
                 return result
             # Echoed so that a client can tell a runtime that polls on the grid from one that ignores the field.
             result = {**result, "encoder_poll_hz": encoder_poll_hz}
-            path = result.get("path")
-            if isinstance(path, dict):
-                ports.set_t_ref_diagnostics(dict(path))
-            if result.get("status") == "already_at_target":
-                ports.record_event(
-                    "planned_waypoint_path_already_at_target",
-                    source="operator_panel",
-                    reason="t_ref_scaled_coupled_path_has_no_motor_coordinate_motion",
-                    details=path if isinstance(path, dict) else {},
-                )
-                ports.request_status_refresh()
-                return result
-            ports.speed_lease_registry.supersede_many_with_zero(ports.axes)
-            self._record_path_start("captured_reference_t_ref_scaled_path_accepted", result)
+            if result.get("status") != "already_at_target":
+                ports.speed_lease_registry.supersede_many_with_zero(ports.axes)
         ports.request_status_refresh()
         return result
-
-    def set_planned_position_update_rate(self, update_rate_hz: int) -> dict[str, Any]:
-        ports = self._ports
-        with ports.motor_command_gate:
-            try:
-                with ports.position_setpoint_gate:
-                    result = ports.motion_runtime.set_update_rate(update_rate_hz)
-            except ValueError as exc:
-                return {"status": "blocked", "reason": str(exc)}
-        ports.record_event(
-            "planned_position_update_rate_changed",
-            source="operator_panel",
-            reason="idle_update_rate_selected_for_measurement",
-            details=result,
-        )
-        ports.request_status_refresh()
-        return {"status": "ok", **result}
 
     def stop_planned_position(self, node_id: int) -> dict[str, Any]:
         ports = self._ports
         _validate_axis(node_id, ports.axes)
+        self.overtake("a Stop")
         with ports.position_setpoint_gate:
             result = ports.motion_runtime.request_stop(node_id, requested_by="operator_panel")
         ports.record_event(

@@ -20,6 +20,7 @@ from gimbalctl.motion.send_trace import (
     SpeedReadbackTrace,
 )
 from gimbalctl.motion.position_feedback import (
+    POSITION_STOPPED_FEEDBACK_MAX_AGE_SECONDS,
     POSITION_TRACKING_REQUIRED_SAMPLES,
     POSITION_TRACKING_SETTLE_TOLERANCE_DEGREES,
     SettleFeedbackResult,
@@ -67,15 +68,16 @@ class AxisPositionState:
     endpoint_correction_last_error_degrees: float | None = None
     path_id: str | None = None  # the coordinated path that last moved this axis from its reference
     settle_position_deg: float | None = None
+    settle_read_at: float = 0.0
 
     def __post_init__(self) -> None:
         self.f5_speed_command_scale = self.profile.f5_speed_command_scale
 
-    @property
-    def still_position_deg(self) -> float | None:
-        """The last 0x31 position, if it was read standing still and no motion was commanded since."""
+    def read_position_deg(self, now: float) -> float | None:
+        """Where 0x31 read the axis standing still, unless that read is old or the axis was commanded since."""
 
-        return self.settle_position_deg if self.stationary_feedback_samples else None
+        fresh = now - self.settle_read_at <= POSITION_STOPPED_FEEDBACK_MAX_AGE_SECONDS
+        return self.settle_position_deg if self.stationary_feedback_samples and fresh else None
 
     def capture_reference(
         self,
@@ -137,35 +139,6 @@ class AxisPositionState:
         self.state = "stopping"
         self.planned_profile = self.planner.profile_summary()
         self.last_reference = None
-
-    def accept_target(self, target_deg: float, *, now: float) -> None:
-        """Start a validated static target on this axis."""
-
-        assert self.planner is not None
-        self.intent_sequence += 1
-        self.generation += 1
-        self.planner.apply(
-            MotionIntent(
-                self.profile.node_id,
-                self.intent_sequence,
-                "operator-panel",
-                MotionMode.ANGLE,
-                target_deg,
-                10.0,
-            ),
-            received_at=now,
-        )
-        self.state = "moving"
-        self.path_id = None
-        self.target_deg = target_deg
-        self.planned_profile = self.planner.profile_summary()
-        self.speed_trace.reset_observed_peak()
-        self.write_error = None
-        self.tracking_error_degrees = None
-        self.tracking_speed_dps = None
-        self.tracking_samples = 0
-        self.stationary_feedback_samples = 0
-        self.endpoint_correction_attempts = 0
 
     def configure_velocity_cap(
         self,
@@ -378,6 +351,7 @@ class AxisPositionState:
         self.stationary_feedback_samples = feedback.stationary_feedback_samples
         self.last_feedback_at = now
         self.settle_position_deg = feedback.relative_position_degrees
+        self.settle_read_at = now
         self.tracking_samples = feedback.tracking_samples
         if feedback.tracking_tolerance_met:
             if feedback.tracking_samples_sufficient and not coordinated_path_active:

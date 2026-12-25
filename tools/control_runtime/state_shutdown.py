@@ -18,6 +18,7 @@ class ApiStateShutdownMixin:
         """Stop motion, then the workers, then the CAN owner; an ``AutoReturnCleanupError`` leaves the owner open for a retry."""
 
         if not self._shutdown_workers_stopped:
+            self.position_control_service.overtake("the shutdown")
             path_id = None
             for node_id in AXES:
                 if self.motion_runtime.has_active_motion(node_id):
@@ -59,8 +60,7 @@ class ApiStateShutdownMixin:
             self._safety_thread.join(timeout=safety_join_timeout)
             self._motor_power_thread.join(timeout=motor_power_join_timeout)
             self._motion_control_thread.join(timeout=motion_control_join_timeout)
-            with self._motor_command_gate:
-                self._record_path_ends()
+            self.job_journal.close()
             self._speed_trace.join(motion_trace_join_timeout)
             self._status_thread.join(timeout=status_join_timeout)
             self._health_thread.join(timeout=health_join_timeout)

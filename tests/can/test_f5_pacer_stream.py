@@ -16,6 +16,7 @@ from gimbalctl.can.f5_pacer_protocol import F5PacerError, FrameReceipt, StreamFr
 from gimbalctl.can.f5_pacer_stream import PacedF5Stream, encode_setpoint
 from gimbalctl.can.codec import absolute_motion_command, parse_slcan
 from gimbalctl.motion.runtime import PlannedMotionRuntime
+from motion.motion_runtime_support import _confirm_settled
 
 MS = 1_000_000
 PERIOD = 0.002
@@ -67,11 +68,11 @@ class Clock:
 
 def moving_runtime(*, now: float, axes: tuple[int, ...] = (1, 2)) -> PlannedMotionRuntime:
     runtime = PlannedMotionRuntime(update_rate_hz=500)
-    for node_id in axes:
+    for node_id in (1, 2):
         runtime.capture_reference(
             node_id, coordinate_counts=0, speed_rpm=0, minimum_angle_deg=-60, maximum_angle_deg=60, now=now
         )
-        runtime.set_target(node_id, 10.0, now=now)
+    runtime.set_waypoints([{node_id: 10.0 if node_id in axes else 0.0 for node_id in (1, 2)}], now=now)
     return runtime
 
 
@@ -174,7 +175,12 @@ def test_error_receipts_are_recorded_and_returned() -> None:
 
 
 def test_failed_axis_is_fenced_and_the_other_keeps_streaming() -> None:
-    runtime, stream, pacer, _clock = make_stream()
+    runtime, stream, pacer, clock = make_stream()
+    runtime.deactivate_all(now=clock.now_ns / 1e9)
+    for node_id in (1, 2):  # each axis brakes on its own from the speed it had
+        runtime.capture_reference(
+            node_id, coordinate_counts=0, speed_rpm=8, minimum_angle_deg=-60, maximum_angle_deg=60, now=clock.now_ns / 1e9
+        )
     stream.plan(period_seconds=PERIOD)
     runtime.fail(2, "drive fault")
     assert stream.fence_inactive_axes() == frozenset({2})
@@ -185,9 +191,6 @@ def test_failed_axis_is_fenced_and_the_other_keeps_streaming() -> None:
 
 def test_a_new_stream_never_overtakes_the_previous_streams_tail() -> None:
     runtime, stream, pacer, clock = make_stream(axes=(1,))
-    runtime.capture_reference(
-        2, coordinate_counts=0, speed_rpm=0, minimum_angle_deg=-60, maximum_angle_deg=60, now=clock.now_ns / 1e9
-    )
     stream.plan(period_seconds=PERIOD)
     tail = max(frame.deadline_ns for frame in pacer.scheduled)
     # The planner's time runs a horizon ahead of the wire, so axis 1 can leave
@@ -196,7 +199,8 @@ def test_a_new_stream_never_overtakes_the_previous_streams_tail() -> None:
         runtime.step(PERIOD, now=clock.now_ns / 1e9)
     assert stream.plan(period_seconds=PERIOD) == []
     before = len(pacer.scheduled)
-    runtime.set_target(2, 5.0, now=clock.now_ns / 1e9)
+    held = {node_id: runtime.hold_setpoint(node_id).target_coordinate_counts for node_id in (1, 2)}
+    runtime.set_waypoints([{1: 10.0, 2: 5.0}], now=_confirm_settled(runtime, held, now=clock.now_ns / 1e9))
     stream.plan(period_seconds=PERIOD)
     # The queued tail still fills the horizon; the next pass continues after it.
     assert len(pacer.scheduled) == before

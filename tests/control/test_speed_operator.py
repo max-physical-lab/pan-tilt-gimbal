@@ -10,7 +10,7 @@ from urllib.request import Request, urlopen
 
 import pytest
 from control.control_safety_support import speed_state_with_fake_bus
-from control.motion_api_support import _capture_both_position_references, _mutation_headers, _serve_api
+from control.motion_api_support import _capture_both_position_references, _mutation_headers, _serve_api, a_job
 from gimbalctl.motion.speed_units import motor_rpm_to_platform_rad_s
 from waiting import LONGER_THAN_A_STOP
 
@@ -146,7 +146,7 @@ def _position_reference(axis) -> None:
 
 def _path(axis) -> None:
     _capture_both_position_references(axis.state)
-    assert axis.state.set_planned_waypoints([{1: 5.0, 2: 5.0}])["status"] == "accepted"
+    assert axis.state.set_planned_waypoints([{1: 5.0, 2: 5.0}], job=a_job())["status"] == "accepted"
     axis.state.motion_runtime.deactivate_all(ended_by="test")
 
 

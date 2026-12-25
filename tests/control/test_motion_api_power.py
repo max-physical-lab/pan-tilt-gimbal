@@ -7,7 +7,7 @@ from contextlib import nullcontext
 from types import SimpleNamespace
 
 import pytest
-from control.motion_api_support import FakeCanSession, _capture_both_position_references, bare_api
+from control.motion_api_support import FakeCanSession, _capture_both_position_references, a_job, bare_api
 from control_runtime import state_constants, state_power
 from control_runtime.state_helpers import _next_due_position_speed_axis
 from gimbal_control_api import ApiState
@@ -27,7 +27,7 @@ def test_manual_power_off_cuts_gpio_when_can_io_lock_is_stuck(monkeypatch) -> No
     api.io_lock = threading.Lock()
     api._clear_speed_leases = lambda **_kwargs: None
     api._publish_motor_power_observation = lambda _gpio: None
-    api.motion_runtime = SimpleNamespace(deactivate_all=lambda **_kwargs: None, take_path_ends=lambda: [])
+    api.motion_runtime = SimpleNamespace(deactivate_all=lambda **_kwargs: None)
     api._motor_power_service = api._build_motor_power_service()
     api.io_lock.acquire()
     monkeypatch.setattr(state_constants, "POWER_CUT_IO_LOCK_TIMEOUT", 0.01)
@@ -209,8 +209,8 @@ def test_motor_power_observation_time_starts_after_gpio_read(
     assert api._motion_motor_power_state(now=10.2) == (True, None)
 
 
-@pytest.mark.parametrize(("faulted", "expected"), [(True, "fault"), (False, "power_off")])
-def test_manual_power_off_does_not_turn_an_unfinished_path_into_a_complete_one(faulted: bool, expected: str) -> None:
+@pytest.mark.parametrize("faulted", [True, False])
+def test_manual_power_off_does_not_turn_an_unfinished_path_into_a_complete_one(faulted: bool) -> None:
     api = bare_api()
     gpio = {"on": True}
     api.motor_power = SimpleNamespace(
@@ -225,7 +225,7 @@ def test_manual_power_off_does_not_turn_an_unfinished_path_into_a_complete_one(f
     api._best_effort_power_cut_can_cleanup = lambda: ([], None)
     api._motor_power_service = api._build_motor_power_service()
     _capture_both_position_references(api)
-    path_id = api.set_planned_waypoints([{1: 10.0, 2: 5.0}])["path"]["path_id"]
+    path_id = api.set_planned_waypoints([{1: 10.0, 2: 5.0}], job=a_job())["path"]["path_id"]
     if faulted:
         api.motion_runtime.fail(1, "drive did not answer")
 
@@ -233,4 +233,4 @@ def test_manual_power_off_does_not_turn_an_unfinished_path_into_a_complete_one(f
 
     assert gpio["on"] is False
     path = api.motion_path_status_snapshot()["path"]
-    assert (path["path_id"], path["state"]) == (path_id, expected)
+    assert (path["path_id"], path["state"]) == (path_id, "fault")

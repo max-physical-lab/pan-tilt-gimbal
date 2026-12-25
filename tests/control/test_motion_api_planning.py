@@ -15,6 +15,7 @@ from control.motion_api_support import (
     _mutation_headers,
     _planner_from_motion_snapshot,
     _serve_api,
+    a_job,
     bare_api,
 )
 from control_runtime.state_helpers import _parse_motion_waypoints
@@ -55,19 +56,11 @@ def test_api_starts_path_under_one_owner_and_clears_both_speed_leases() -> None:
             now=0.0,
         )
 
-    result = api.set_planned_waypoints([{1: 10.0, 2: 20.0}])
+    result = api.set_planned_waypoints([{1: 10.0, 2: 20.0}], job=a_job())
     assert result["status"] == "accepted"
     assert [api.speed_lease_registry.snapshot(axis).generation for axis in (1, 2)] == [1, 1]
     assert all(api.speed_lease_registry.snapshot(axis).expires_at == 0 for axis in (1, 2))
     assert api.motion_runtime.has_active_motion()
-
-
-def test_api_selects_update_rate_without_changing_f6_speed_path() -> None:
-    api = bare_api()
-    result = api.set_planned_position_update_rate(200)
-    assert result["status"] == "ok"
-    assert result["requested_update_rate_hz"] == 200
-    assert result["applies_to"] == "planned-position F5 update loop only"
 
 
 def test_operator_t_ref_path_is_one_coupled_request_and_reports_scale_diagnostics() -> None:
@@ -80,12 +73,13 @@ def test_operator_t_ref_path_is_one_coupled_request_and_reports_scale_diagnostic
     original_set_waypoints = api.motion_runtime.set_waypoints
     calls: list[tuple[list[dict[int, float]], float | None]] = []
 
-    def record_set_waypoints(destinations, *, requested_duration_seconds=None, now=None, start_by=None):
+    def record_set_waypoints(destinations, *, requested_duration_seconds=None, now=None, job=None, start_by=None):
         calls.append((destinations, requested_duration_seconds))
         return original_set_waypoints(
             destinations,
             requested_duration_seconds=requested_duration_seconds,
             now=now,
+            job=job,
             start_by=start_by,
         )
 
@@ -132,24 +126,22 @@ def test_operator_t_ref_path_is_one_coupled_request_and_reports_scale_diagnostic
         assert [api.speed_lease_registry.snapshot(axis).generation for axis in (1, 2)] == [1, 1]
         assert api.motion_runtime.has_active_motion()
         assert result["path"]["state"] == "running"
-        assert result["path"]["time_scaling"]["requested_duration_seconds"] == pytest.approx(
-            expected_duration
-        )
-        assert result["path"]["time_scaling"]["planner_minimum_duration_seconds_from_configured_limits"] == pytest.approx(
+        scaling = result["path"]["time_scaling"]
+        assert scaling["metric"] == "normalized_coordinated_planner_curve_length_radians"
+        assert scaling["path_length_radians"] == pytest.approx(expected_length, rel=1e-8)
+        assert scaling["duration_is_requested_scale_not_an_achieved_or_safe_time"] is True
+        assert scaling["requested_duration_seconds"] == pytest.approx(expected_duration)
+        assert scaling["planner_minimum_duration_seconds_from_configured_limits"] == pytest.approx(
             result["path"]["minimum_duration_seconds_from_configured_limits"]
         )
-        assert result["path"]["time_scaling"]["requested_duration_below_planner_minimum"] is True
+        assert scaling["requested_duration_below_planner_minimum"] is True
 
         with urlopen(f"{base_url}/api/motion/position/path/status", timeout=LONGER_THAN_A_STOP) as response:
             status = json.load(response)
         assert status["capabilities"]["t_ref_path_scaling"] is True
         assert status["capabilities"]["latest_pose_retarget"] is True
         assert status["capabilities"]["t_ref_active_retargeting"] is False
-        assert status["path"]["time_scaling"]["metric"] == "normalized_coordinated_planner_curve_length_radians"
-        assert status["path"]["time_scaling"]["path_length_radians"] == pytest.approx(
-            expected_length, rel=1e-8
-        )
-        assert status["path"]["time_scaling"]["duration_is_requested_scale_not_an_achieved_or_safe_time"] is True
+        assert status["path"]["path_id"] == result["job"]
     finally:
         server.shutdown()
         join(thread)
@@ -210,7 +202,7 @@ def test_operator_active_t_ref_start_returns_409_with_latest_action_contract() -
 def test_operator_latest_pose_action_replaces_active_coupled_target_without_t_ref() -> None:
     api = bare_api()
     _capture_both_position_references(api)
-    initial = api.set_planned_waypoints([{1: 15.0, 2: 20.0}])
+    initial = api.set_planned_waypoints([{1: 15.0, 2: 20.0}], job=a_job())
     assert initial["status"] == "accepted"
     server, thread, base_url = _serve_api(api)
     try:
@@ -281,6 +273,7 @@ def test_operator_path_cancel_rejects_additional_fields_without_cancelling() -> 
         [{1: 10.0, 2: 15.0}],
         t_ref_seconds=2.0,
         update_rate_hz=200,
+        job=a_job(),
     )
     assert started["status"] == "accepted"
     active_path = api.motion_runtime.snapshot()["coordinated_path"]
@@ -356,6 +349,7 @@ def test_operator_t_ref_path_handles_no_motion_without_zero_duration_planner() -
         [{1: 0.0, 2: 0.0}],
         t_ref_seconds=1.0,
         update_rate_hz=200,
+        job=a_job(),
     )
 
     assert result["status"] == "already_at_target"
@@ -364,17 +358,6 @@ def test_operator_t_ref_path_handles_no_motion_without_zero_duration_planner() -
     assert not api.motion_runtime.has_active_motion()
     assert api.motion_runtime.snapshot()["requested_update_rate_hz"] == 200
     assert api.speed_claims == []
-
-    server, thread, base_url = _serve_api(api)
-    try:
-        with urlopen(f"{base_url}/api/motion/position/path/status", timeout=LONGER_THAN_A_STOP) as response:
-            status = json.load(response)
-        assert status["capabilities"]["t_ref_path_scaling"] is True
-        assert status["path"]["state"] == "already_at_target"
-    finally:
-        server.shutdown()
-        join(thread)
-        server.server_close()
 
 
 def test_operator_t_ref_path_rejects_zero_sphere_length_motor_motion_without_fallback() -> None:
@@ -425,6 +408,7 @@ def test_operator_t_ref_path_rejects_zero_sphere_length_motor_motion_without_fal
         [{1: 360.0, 2: 90.0}],
         t_ref_seconds=1.0,
         update_rate_hz=500,
+        job=a_job(),
     )
 
     assert result["status"] == "blocked"
@@ -441,6 +425,7 @@ def test_operator_t_ref_duration_preserves_tilt_winding() -> None:
         [{1: 0.0, 2: 360.0}],
         t_ref_seconds=0.5,
         update_rate_hz=500,
+        job=a_job(),
     )
 
     assert result["status"] == "accepted"
@@ -485,10 +470,6 @@ def test_operator_t_ref_uses_fresh_settled_software_pose_as_path_origin() -> Non
             }
 
         @staticmethod
-        def take_path_ends() -> list[object]:
-            return []
-
-        @staticmethod
         def set_update_rate(rate: int) -> dict[str, int]:
             return {"requested_update_rate_hz": rate}
 
@@ -497,6 +478,7 @@ def test_operator_t_ref_uses_fresh_settled_software_pose_as_path_origin() -> Non
             destinations: list[dict[int, float]],
             *,
             requested_duration_seconds: float,
+            job: object,
             start_by: float | None = None,
         ) -> dict[str, object]:
             self.calls.append((destinations, requested_duration_seconds))
@@ -514,6 +496,7 @@ def test_operator_t_ref_uses_fresh_settled_software_pose_as_path_origin() -> Non
         [{1: 50.0, 2: 40.0}],
         t_ref_seconds=2.0,
         update_rate_hz=500,
+        job=a_job(),
     )
 
     expected_length = _independent_normalized_curve_length(
@@ -566,6 +549,7 @@ def test_operator_t_ref_path_rejects_stale_settled_encoder_feedback() -> None:
         [{1: 11.0, 2: 1.0}],
         t_ref_seconds=1.0,
         update_rate_hz=500,
+        job=a_job(),
     )
 
     assert result["status"] == "blocked"
@@ -581,6 +565,7 @@ def test_operator_t_ref_adapter_explicitly_rejects_retiming_an_active_target() -
         [{1: 20.0, 2: 15.0}],
         t_ref_seconds=2.0,
         update_rate_hz=500,
+        job=a_job(),
     )
     assert started["status"] == "accepted"
     api.motion_runtime.step(0.01, now=0.01)
@@ -590,6 +575,7 @@ def test_operator_t_ref_adapter_explicitly_rejects_retiming_an_active_target() -
         [{1: -10.0, 2: 5.0}],
         t_ref_seconds=1.0,
         update_rate_hz=200,
+        job=a_job(),
     )
 
     assert blocked["status"] == "blocked"
