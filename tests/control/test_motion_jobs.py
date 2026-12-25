@@ -36,11 +36,15 @@ def api() -> ApiState:
 
 
 def _start(api: ApiState, pan: float = 3.0, once_saved: Callable[[], None] = lambda: None) -> str:
-    points, asked = [{1: pan, 2: 2.0}], {"t_ref_seconds": 30.0, "update_rate_hz": 500}
+    """Start a path, or replace the running one."""
+
+    points, asked, send = [{1: pan, 2: 2.0}], {"t_ref_seconds": 30.0, "update_rate_hz": 500}, api.set_planned_t_ref_path
+    if api.motion_runtime.has_active_motion():
+        asked, send = {"replaces": api.motion_runtime.snapshot()["coordinated_path"]["path_id"]}, api.set_latest_planned_pose
 
     def command(job: MotionJob) -> tuple[HTTPStatus, dict[str, Any]]:
         once_saved()
-        return api.dispatch_motion_command(PATH, 1, lambda: api.set_planned_t_ref_path(points, **asked, job=job))
+        return api.dispatch_motion_command(PATH, 1, lambda: send(points, **asked, job=job))
 
     status, reply = api.position_control_service.run_job(points, command, by={"role": "test"}, **asked)
     assert status == HTTPStatus.OK, reply
@@ -143,18 +147,27 @@ def _start_another(api: ApiState) -> threading.Thread:
         wait_until(lambda: api.job_journal.recent(2)["jobs"][1]["status"] == "not_sent")
 
     sender = threading.Thread(target=lambda: _start(api, pan=-3.0, once_saved=the_older_is_answered), daemon=True)
+    jobs = api.job_journal.recent(1)["journal"]["jobs"]
     sender.start()
-    wait_until(lambda: api.job_journal.recent(2)["journal"]["jobs"] == 2)
+    wait_until(lambda: api.job_journal.recent(1)["journal"]["jobs"] == jobs + 1)
     return sender
 
 
 @pytest.mark.parametrize(
-    ("newer", "send"),
-    [("a Stop", _stop), ("a newer command", _start_another), ("a new position reference", _capture), ("the shutdown", _shut_down)],
+    ("moving", "newer", "send"),
+    [
+        (False, "a Stop", _stop),
+        (False, "a newer command", _start_another),
+        (True, "a newer command", _start_another),  # both replace the path that runs
+        (False, "a new position reference", _capture),
+        (False, "the shutdown", _shut_down),
+    ],
 )
 def test_what_comes_in_while_an_intent_is_being_saved_wins(
-    api: ApiState, monkeypatch: pytest.MonkeyPatch, newer: str, send: Any
+    api: ApiState, monkeypatch: pytest.MonkeyPatch, moving: bool, newer: str, send: Any
 ) -> None:
+    if moving:
+        _start(api)
     monkeypatch.setattr(control_event_journal, "INTENT_WAIT_SECONDS", LONGER_THAN_A_STOP)
     saving, disk_answers = threading.Event(), threading.Event()
     fsync = os.fsync

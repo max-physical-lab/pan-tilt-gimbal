@@ -822,7 +822,7 @@ class Handler(BaseHTTPRequestHandler):
                             "retarget_latest requires replaces: the job id of the running path, "
                             "given as path.path_id by GET /api/motion/position/path/status"
                         )
-                    asked = {}
+                    asked = {"replaces": replaces}
                     start_by = request_deadline(self._active_request_id, payload)
 
                     def command(job: MotionJob) -> dict[str, Any]:

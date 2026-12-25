@@ -93,6 +93,24 @@ def test_a_replacement_of_a_path_that_was_already_replaced_changes_nothing() -> 
     assert api.motion_runtime.snapshot()["coordinated_path"] == running
 
 
+def test_a_replacement_of_a_path_that_ended_does_not_cancel_the_start_being_saved(monkeypatch: pytest.MonkeyPatch) -> None:
+    api = bare_api()
+    _capture_both_position_references(api)
+    save = api.job_journal.intent
+    late: list[tuple[int, dict]] = []
+
+    def save_after_a_late_replacement(*row: object) -> None:
+        monkeypatch.setattr(api.job_journal, "intent", save)
+        late.append(_post(api, PATH, {**RETARGET, "wait_seconds": 30}))
+        save(*row)
+
+    monkeypatch.setattr(api.job_journal, "intent", save_after_a_late_replacement)
+    status, body = _post(api, PATH, {**START, "wait_seconds": 30})
+
+    assert [late[0][0], status] == [409, 200], (late, body)
+    assert api.motion_runtime.snapshot()["coordinated_path"]["path_id"] == body["job"]
+
+
 def test_a_path_that_waited_too_long_for_the_command_gate_does_not_move() -> None:
     api = bare_api()
     _capture_both_position_references(api)

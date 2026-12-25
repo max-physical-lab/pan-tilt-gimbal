@@ -88,6 +88,7 @@ class PositionControlService:
         command: Callable[[MotionJob], tuple[HTTPStatus, dict[str, Any]]],
         *,
         by: Mapping[str, Any],
+        replaces: str | None = None,
         **asked: Any,
     ) -> tuple[HTTPStatus, dict[str, Any]]:
         """Save a path's intent, then run ``command(job)``; the job is refused unless the command starts it.
@@ -95,7 +96,9 @@ class PositionControlService:
         Call it holding no gate: a Stop must not wait for the disk."""
 
         job = MotionJob(uuid4().hex, by)
-        self.overtake("a newer command", job)
+        # A job that replaces a path which is not running will be refused, so nothing has to give way to it.
+        if replaces is None or replaces == self._running_path_id():
+            self.overtake("a newer command", job)
         reason = None
         try:
             self._ports.jobs.intent(job, target, asked)
@@ -110,6 +113,10 @@ class PositionControlService:
         finally:
             if not job.started:
                 self._ports.jobs.refused(job, str(reason))
+
+    def _running_path_id(self) -> str | None:
+        path = self._ports.motion_runtime.snapshot()["coordinated_path"]
+        return path["path_id"] if path and path["state"] == "running" else None
 
     def overtake(self, what: str, newest: MotionJob | None = None) -> None:
         """What just came in wins over the job before it, if that one has not started yet."""
