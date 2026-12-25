@@ -21,6 +21,10 @@ SLOT_POLL_REPLY_WINDOW_SECONDS = 0.025
 SLOT_POLL_PIPELINE_MAX = 64
 # Timer polls stand aside this long after the latest slot poll was due.
 SLOT_POLL_HANDOFF_SECONDS = 0.03
+# An unanswered timer poll holds its axis for the reply window and as long again (0.5 s in all): two in a row are a silent
+# drive, one is a lost frame. Polls further apart than the pause belong to different paths.
+TIMER_POLLS_UNANSWERED = 2
+TIMER_POLL_PAUSE_SECONDS = 1.0
 
 
 class AutoReturnCleanupError(GimbalCanError):

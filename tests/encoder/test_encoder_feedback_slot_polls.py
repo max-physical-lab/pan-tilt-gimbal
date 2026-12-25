@@ -146,30 +146,46 @@ def test_the_slot_pipeline_is_bounded(feedback) -> None:
 
 def test_silence_is_counted_from_the_first_confirmed_poll_nobody_answered(feedback) -> None:
     now = feedback.clock.now
-    assert feedback.slot_poll_silence(1, now) is None
+    assert feedback.poll_silence(1, now) is None
     attempt, wire = reserve(feedback, 1.0)
-    assert feedback.slot_poll_silence(1, now + 0.01) is None  # reserved, not known to be on the wire
+    assert feedback.poll_silence(1, now + 0.01) is None  # reserved, not known to be on the wire
     feedback.confirm_poll_sent(attempt.ticket, wire + 40_000)
-    assert feedback.slot_poll_silence(1, now) is None  # not yet due
+    assert feedback.poll_silence(1, now) is None  # not yet due
     for _ in range(14):  # a poll every 5 ms for 70 ms, none answered; each expires 25 ms after it was due
         feedback.clock.advance(0.005)
         again, again_wire = reserve(feedback, 1.0)
         feedback.confirm_poll_sent(again.ticket, again_wire + 40_000)
-    silence = feedback.slot_poll_silence(1, feedback.clock.now + 0.002)
+    silence = feedback.poll_silence(1, feedback.clock.now + 0.002)
     assert silence == pytest.approx(0.072 - 0.00104, abs=0.0005)  # counted from the first query, not the oldest live ticket
     reply(feedback, 1, at_offset_ms=3.0)
-    assert feedback.slot_poll_silence(1, feedback.clock.now + 0.05) is None  # any frame from the axis ends the silence
+    assert feedback.poll_silence(1, feedback.clock.now + 0.05) is None  # any frame from the axis ends the silence
 
 
 def test_silence_of_a_finished_path_is_not_charged_to_the_next_one(feedback) -> None:
     attempt, wire = reserve(feedback, 1.0)
     feedback.confirm_poll_sent(attempt.ticket, wire)
     feedback.clock.advance(1.0)  # the path ended with its last query unanswered; nothing is polled for a second
-    assert feedback.slot_poll_silence(1, feedback.clock.now) is None
+    assert feedback.poll_silence(1, feedback.clock.now) is None
     again, again_wire = reserve(feedback, 1.0)
     assert again.ticket is not None
     feedback.confirm_poll_sent(again.ticket, again_wire)
-    assert feedback.slot_poll_silence(1, feedback.clock.now + 0.01) == pytest.approx(0.009, abs=0.001)
+    assert feedback.poll_silence(1, feedback.clock.now + 0.01) == pytest.approx(0.009, abs=0.001)
+
+
+def test_timer_polls_count_as_silence_when_two_in_a_row_get_no_reply(feedback) -> None:
+    def ask_in_vain() -> None:
+        assert feedback.reserve_poll(1).ticket is not None
+        feedback.clock.advance(0.26)  # no reply inside the window: the axis is then held for as long again
+        silences.append(feedback.poll_silence(1, feedback.clock.now))
+        feedback.clock.advance(0.26)
+
+    silences: list[float | None] = []
+    ask_in_vain()
+    ask_in_vain()
+    assert silences == [None, pytest.approx(0.78)]  # one lost frame is no silence
+    feedback.clock.advance(1.0)
+    ask_in_vain()
+    assert silences[-1] is None  # another path: it starts counting anew
 
 
 def test_poll_mode_reports_who_is_polling(feedback) -> None:

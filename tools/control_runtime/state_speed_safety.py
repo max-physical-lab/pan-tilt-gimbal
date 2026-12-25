@@ -16,13 +16,15 @@ from control_runtime.state_constants import (
     MOTION_TRACE_STOP_TAIL_SECONDS,
     SPEED_ACCELERATION,
     SPEED_LEASE_SECONDS,
+    SPEED_RAMP_SECONDS_PER_RPM,
     SPEED_VERIFY_ATTEMPTS,
     SPEED_VERIFY_FAILURE_LIMIT,
     SPEED_VERIFY_STALE_SECONDS,
     SPEED_WATCHDOG_INTERVAL,
     STOP_VERIFY_ATTEMPTS,
+    STOP_VERIFY_INTERVAL_SECONDS,
 )
-from control_runtime.state_helpers import MotionHealth, _validate_axis
+from control_runtime.state_helpers import MotionHealth, _slows_down, _validate_axis
 from gimbalctl.can.bus import SlcanBus
 from gimbalctl.can.errors import GimbalCanError
 from gimbalctl.can.frames import DEFAULT_ENCODER_COUNTS_PER_REVOLUTION
@@ -360,15 +362,14 @@ class ApiStateSpeedSafetyMixin:
         return bool(node_ids)
 
     def _stop_nodes_and_verify(self, node_ids: list[int]) -> tuple[bool, dict[str, Any]]:
-        """Stop nodes with one-way F6 and verify zero through independent 0x32 reads.
+        """Stop nodes with one-way F6 and verify through independent 0x32 reads that each stands or slows down on its ramp.
 
-        The reference ESP32 implementation deliberately does not wait for an
-        F6 ACK: the response uses the same CAN ID and can collide with the
-        next speed frame.  The old Pi watchdog used the ACK path for a stop,
-        which turned a harmless missing ACK into a physical power cut.
+        The ramp from a high speed takes seconds and the caller holds the command gate: it is told how long the ramp still
+        takes (``standing_in_seconds``). No F6 ACK is awaited: it has the CAN ID of the next speed frame and can collide.
         """
 
         last_error: str | None = None
+        first: dict[int, tuple[float, int]] = {}
         for attempt in range(1, STOP_VERIFY_ATTEMPTS + 1):
             try:
                 with self.io_lock:
@@ -380,34 +381,35 @@ class ApiStateSpeedSafetyMixin:
                                 clockwise=False,
                                 acceleration=SPEED_ACCELERATION,
                             )
-                        readbacks = {
-                            node_id: self._read_speed_with_retries(bus, node_id)[0]
-                            for node_id in node_ids
-                        }
-                nonzero = {
-                    node_id: reading.rpm
-                    for node_id, reading in readbacks.items()
-                    if reading.rpm != 0
-                }
-                if not nonzero:
+                        rpm = {}
+                        for node_id in node_ids:
+                            rpm[node_id] = self._read_speed_with_retries(bus, node_id)[0].rpm
+                            first.setdefault(node_id, (time.monotonic(), rpm[node_id]))
+                now = time.monotonic()
+                ignored = {node_id: speed for node_id, speed in rpm.items() if speed and not _slows_down(first[node_id], (now, speed))}
+                if not ignored:
                     for node_id in node_ids:
                         self._set_speed_lease(node_id, 0)
                         with self._motion_health_lock:
                             health = self._motion_health[node_id]
-                            health.last_verified_speed_rpm = 0
-                            health.last_verified_at = time.monotonic()
+                            health.last_verified_speed_rpm = rpm[node_id]
+                            health.last_verified_at = now
                             health.verification_failure_streak = 0
                             health.write_failure_streak = 0
                             health.unverified_commands = 0
                             health.verification_state = "stopped_verified"
                             health.last_error = None
                     self._mark_can_success()
-                    return True, {"attempts": attempt, "readbacks_rpm": {str(k): v.rpm for k, v in readbacks.items()}}
-                last_error = f"nonzero speed readback: {nonzero}"
+                    return True, {
+                        "attempts": attempt,
+                        "readbacks_rpm": {str(node_id): speed for node_id, speed in rpm.items()},
+                        "standing_in_seconds": round(max(map(abs, rpm.values())) * SPEED_RAMP_SECONDS_PER_RPM, 3),
+                    }
+                last_error = f"the speed does not fall: {ignored}"
             except (GimbalCanError, OSError) as exc:
                 last_error = f"{type(exc).__name__}: {exc}"
             if attempt < STOP_VERIFY_ATTEMPTS:
-                time.sleep(0.03)
+                time.sleep(STOP_VERIFY_INTERVAL_SECONDS)
         return False, {"attempts": STOP_VERIFY_ATTEMPTS, "error": last_error or "stop verification failed"}
 
     def _stop_and_hold_power(

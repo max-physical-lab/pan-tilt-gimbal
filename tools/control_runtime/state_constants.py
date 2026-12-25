@@ -22,6 +22,8 @@ CONTROL_MUTATION_PATHS = frozenset({"/api/power/motor"})
 # or load have been validated at this speed.
 MAX_SPEED_RPM = 1500
 SPEED_ACCELERATION = 64
+# The manual's ramp at that acceleration (docs/servo42d/02-specs-and-modes.md): 57 rpm take 0.55 s to stop.
+SPEED_RAMP_SECONDS_PER_RPM = (256 - SPEED_ACCELERATION) * 50e-6
 POWER_CUT_CAN_TIMEOUT = 0.25
 POWER_CUT_IO_LOCK_TIMEOUT = 0.5
 CAN_STATUS_TIMEOUT = 0.25
@@ -81,6 +83,7 @@ SPEED_VERIFY_ATTEMPTS = 2
 SPEED_VERIFY_FAILURE_LIMIT = 4
 SPEED_VERIFY_STALE_SECONDS = 3.0
 STOP_VERIFY_ATTEMPTS = 3
+STOP_VERIFY_INTERVAL_SECONDS = 0.06
 # Physical LR7843 power is deliberately manual-only.  Automatic recovery may
 # stop/relax a drive and record an unresolved condition, but it must never
 # change GPIO17.  This is a policy constant so the contract is visible in

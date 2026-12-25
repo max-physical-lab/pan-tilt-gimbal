@@ -28,6 +28,8 @@ from gimbalctl.encoder.feedback_models import (
     SLOT_POLL_HANDOFF_SECONDS,
     SLOT_POLL_PIPELINE_MAX,
     SLOT_POLL_REPLY_WINDOW_SECONDS,
+    TIMER_POLL_PAUSE_SECONDS,
+    TIMER_POLLS_UNANSWERED,
     PollAttempt,
     PollTicket,
 )
@@ -179,6 +181,9 @@ class EncoderFeedbackPollMixin:
             if state.pending_poll is not None:
                 state.backpressure_events += 1
                 return PollAttempt(attempted_at_ns, reason="response_pending"), None
+            if now > state.timer_reserved_at + TIMER_POLL_PAUSE_SECONDS:
+                state.timer_unanswered = 0  # a new stretch of polling: the last path's silence is not this one's
+            state.timer_reserved_at = now
             state.poll_sequence += 1
             ticket = PollTicket(
                 node_id,
@@ -234,8 +239,11 @@ class EncoderFeedbackPollMixin:
         finally:
             self._condition.release()
 
-    def slot_poll_silence(self, node_id: int, now: float) -> float | None:
-        """Seconds a slot-polled axis has been sent queries without sending anything back; None when it is not in that state.
+    def poll_silence(self, node_id: int, now: float) -> float | None:
+        """Seconds a polled axis has been sent queries without sending anything back; None when it is not in that state.
+
+        Timer polls go out one at a time and yield to the F5 frames, so a single lost reply already leaves a long gap: they
+        count once ``TIMER_POLLS_UNANSWERED`` of them in a row got no reply.
 
         The receive-path watchdog judges this: an axis whose queries go out and whose bus stays silent has a dead receive path
         or a stuck drive, whichever the F5 writes (which only reach the adapter's buffer) claim.
@@ -243,9 +251,12 @@ class EncoderFeedbackPollMixin:
 
         with self._condition:
             state = self._axis_state[self._axis_for_node(node_id)]
-            self._expire_slot_polls_locked(state, now)
+            self._expire_poll_locked(state, now)
             slot = state.slot
-            since = slot.unanswered_since if slot.polls or now < slot.hold_until else None
+            if slot.polls or now < slot.hold_until:
+                since = slot.unanswered_since
+            else:
+                since = state.timer_unanswered_since if state.timer_unanswered >= TIMER_POLLS_UNANSWERED else None
         return None if since is None or now <= since else now - since
 
     def _poll_refusal_locked(self, state, now: float) -> tuple[str, str | None] | None:

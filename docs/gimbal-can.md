@@ -206,8 +206,9 @@ RX dispatcher、Encoder feedback、TX scheduler 與 owner 的 monotonic deadline
   輪詢不在排空屏障內（它們隨前面的 F5 同一次寫出）。
 - 啟動與收尾：runtime 接受路徑後，在 `position_setpoint_gate` 內啟用格點輪詢；沒帶 `encoder_poll_hz` 的新路徑會清掉前一條
   的設定。串流 reset／idle／fault／fence 時停用（停用前在同一個 gate 內重新確認沒有軌跡在進行）。
-- RX watchdog：原本只判 auto-return 軸，現在也判 slot 輪詢的軸。查詢已經由 pacer 寫出（receipt 確認過，沒寫出的不算）
-  而該軸在軌跡進行中 0.25 s 沒有任何回覆，記事件 `can_rx_silent`、讓路徑 fault，並走和死 auto-return 串流相同的
+- RX watchdog 判三種來源：auto-return、slot 輪詢、timer 輪詢。slot 查詢已經由 pacer 寫出（receipt 確認過，沒寫出的不算）
+  而該軸在軌跡進行中 0.25 s 沒有任何回覆，或 timer 輪詢連續 2 次沒有回覆（兩次輪詢相隔超過 1 s 就重新計數），
+  就記事件 `can_rx_silent`、讓路徑 fault，並走和死 auto-return 串流相同的
   強制 recycle（`CanBusSessionService.drop(force=True)`）。軌跡結束後的 settle 階段不判。
 - 回覆是一般的 encoder 樣本（`source: "poll"`），settle 判定、TFT、面板與 trace 都照舊使用。motion encoder trace 的 row
   另加 `poll_rtt_ms`（查詢實際寫出到 RX 收到）、`reply_to_next_f5_margin_ms`（回覆比該軸下一個 F5 deadline 早收到多久；
@@ -272,6 +273,8 @@ Pi 端不是把瀏覽器的每一次滑桿事件直接當成永久速度命令�
 - 單次或短暫 `0x32` 讀值遺失只進入 `degraded`，保留 GPIO17 並累計每軸失敗次數；
   連續失敗達門檻後仍先嘗試驗證停止，停止也失敗時回報
   `motion_safety_stop_unconfirmed`，不自動切電。
+- 停止的確認依驅動器自己的減速斜坡（加速度參數 64：每 1 rpm 需 9.6 ms，57 rpm 約 0.55 s）：兩次讀值之間速度
+  有照斜坡下降就算確認，不要求當下已靜止；服務重新啟動時，等斜坡走完才放開力矩。
 - 狀態 watchdog 的「全軸離線」同樣必須同時滿足連續失敗、運動證據已過期，且驗證停止失敗，
   不會把一次狀態輪詢遺失直接當成斷電理由；即使全部條件成立，也只記錄未確認並保持供電。
 

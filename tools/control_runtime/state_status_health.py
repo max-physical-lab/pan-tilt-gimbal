@@ -178,6 +178,7 @@ class ApiStateStatusHealthMixin:
         if not self.motor_power.read().logical_on:
             return
         can_safe, stop_details = self._stop_nodes_and_verify(list(AXES))
+        time.sleep(stop_details.get("standing_in_seconds", 0.0))  # a drive that loses its torque no longer brakes
         try:
             with self.io_lock:
                 with self.bus_session() as bus:

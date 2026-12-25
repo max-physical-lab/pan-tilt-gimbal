@@ -11,6 +11,7 @@ from control_runtime.state_constants import (
     AXES,
     CONTROL_MUTATION_PATHS,
     CONTROL_MUTATION_PATH_PREFIXES,
+    SPEED_RAMP_SECONDS_PER_RPM,
     STATUS_REFRESH_INTERVAL,
 )
 from control_runtime.encoder_poll_grid import poll_every_slots
@@ -146,6 +147,12 @@ def _parse_path_rates(payload: dict[str, Any]) -> tuple[int, int | None]:
     if encoder_poll_hz is not None:
         poll_every_slots(encoder_poll_hz, update_rate_hz)
     return update_rate_hz, encoder_poll_hz
+
+
+def _slows_down(first: tuple[float, int], now: tuple[float, int]) -> bool:
+    """Two (time, rpm) readings after a stop: did the speed fall by at least half of what the drive's ramp takes off?"""
+
+    return abs(first[1]) - abs(now[1]) > (now[0] - first[0]) / SPEED_RAMP_SECONDS_PER_RPM / 2
 
 
 def _gpio_payload(state: GpioState) -> dict[str, Any]:

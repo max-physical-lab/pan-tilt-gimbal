@@ -21,7 +21,7 @@ def _owner(*, ages: dict[int, float], state: str = "enabled", bus=None, slot_sil
         latest=lambda node_id: samples.get(node_id),
         node_to_axis={1: 1, 2: 2},
         samples=lambda *_args, **_kwargs: (),
-        slot_poll_silence=lambda node_id, _now: (slot_silence or {}).get(node_id),
+        poll_silence=lambda node_id, _now: (slot_silence or {}).get(node_id),
     )
     return SimpleNamespace(
         encoder_feedback=feedback, bus=bus, running=True,
@@ -127,7 +127,7 @@ def _owner_at(now: float, ages: dict[int, float]):
     samples = {node: SimpleNamespace(received_at_monotonic=now - age, sequence=1) for node, age in ages.items()}
     feedback = SimpleNamespace(
         auto_return_states=lambda: {1: "enabled", 2: "enabled"}, latest=samples.get, node_to_axis={1: 1, 2: 2},
-        slot_poll_silence=lambda _node_id, _now: None,
+        poll_silence=lambda _node_id, _now: None,
     )
     return SimpleNamespace(encoder_feedback=feedback, bus=None)
 

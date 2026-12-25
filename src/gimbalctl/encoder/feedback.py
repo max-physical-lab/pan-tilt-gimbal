@@ -60,6 +60,9 @@ class _AxisState:
     auto_return_periods: deque[float] = field(default_factory=lambda: deque(maxlen=1024))
     last_error: str | None = None
     slot: SlotPollState = field(default_factory=SlotPollState)  # encoder_poll_hz: polls the pacer writes
+    timer_reserved_at: float = 0.0  # the newest timer poll
+    timer_unanswered: int = 0  # timer polls in a row that timed out since the axis last sent anything
+    timer_unanswered_since: float = 0.0  # when the first of them was asked
 
 
 class EncoderFeedback(EncoderFeedbackPollMixin, EncoderFeedbackAutoReturnMixin):
@@ -417,6 +420,7 @@ class EncoderFeedback(EncoderFeedbackPollMixin, EncoderFeedbackAutoReturnMixin):
             )
             state.last_sample_monotonic = received_at
             state.slot.unanswered_since = None
+            state.timer_unanswered = 0
             state.last_error = None
 
     def _expire_poll_locked(self, state: _AxisState, now: float) -> None:
@@ -431,6 +435,9 @@ class EncoderFeedback(EncoderFeedbackPollMixin, EncoderFeedbackAutoReturnMixin):
         if now - pending.ticket.requested_at_monotonic < self.poll_response_timeout:
             return
         state.pending_poll = None
+        if not state.timer_unanswered:
+            state.timer_unanswered_since = pending.ticket.requested_at_monotonic
+        state.timer_unanswered += 1
         state.poll_timeouts += 1
         state.request_errors += 1
         state.poll_quarantine_until = now + self.poll_response_timeout

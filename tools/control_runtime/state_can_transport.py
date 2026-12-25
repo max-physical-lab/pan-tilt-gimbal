@@ -116,9 +116,9 @@ class ApiStateCanTransportMixin:
         The F5 writes of a dead bus keep succeeding (they only reach the adapter's serial buffer) and the status sweep is
         suspended during motion, so without this the gimbal flies open loop until the path ends. Raises GimbalCanError,
         which the control loop turns into a stop of the streaming axes. Only axes in their trajectory are judged: the
-        settle phase after it legitimately pauses its rows. An axis the pacer polls on its grid is silent when queries
-        went out and nothing came back for that long (a poll the pacer never wrote does not count); an auto-return axis,
-        when its stream stopped.
+        settle phase after it legitimately pauses its rows. A polled axis is silent when queries went out and
+        nothing came back for that long (a poll that was never written does not count); an auto-return axis, when its
+        stream stopped.
         """
 
         now = time.monotonic()
@@ -130,7 +130,7 @@ class ApiStateCanTransportMixin:
         states = feedback.auto_return_states()
         silent: dict[int, float] = {}
         for node_id in self.motion_runtime.axes_in_trajectory():
-            age = feedback.slot_poll_silence(node_id, now)
+            age = feedback.poll_silence(node_id, now)
             sample = feedback.latest(node_id)
             if age is None and sample is not None and states.get(feedback.node_to_axis[node_id]) == "enabled":
                 age = now - sample.received_at_monotonic

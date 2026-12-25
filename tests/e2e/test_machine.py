@@ -150,6 +150,12 @@ class Machine:
         turns = (self.drives.now(node).counts - START_COUNTS) / COUNTS_PER_TURN
         return turns * 360 / MOTOR_TURNS_PER_AXIS_TURN[node]
 
+    def events(self, *names: str) -> list[str]:
+        """The names of the journal's events so far, of those asked for."""
+
+        lines = (self._folder / "events.jsonl").read_text().splitlines()
+        return [name for name in (json.loads(line)["event"] for line in lines) if name in names]
+
     def sent_to_move(self, node: int, *, since: float = 0.0) -> list[Heard]:
         return [frame for frame in self.drives.heard if frame.node == node and frame.moves and frame.at >= since]
 
@@ -227,6 +233,7 @@ def test_a_speed_lasts_as_long_as_its_heartbeats(machine: Machine) -> None:
     stop = next(frame for frame in machine.drives.heard if frame.at > last_beat and frame.data[0] == 0xF6)
     assert stop.at - last_beat < LEASE_SECONDS + 0.5
     machine.holds_still(seconds=0.5)
+    assert machine.events("motion_safety_stop_confirmed", "motion_safety_stop_unconfirmed") == ["motion_safety_stop_confirmed"]
 
 
 def test_a_command_sent_twice_acts_once_and_a_late_one_never(machine: Machine) -> None:
@@ -254,9 +261,10 @@ def test_only_the_operator_who_holds_the_axis_commands_its_speed(machine: Machin
     assert len(machine.sent_to_move(PAN)) == 1
 
 
-def test_a_drive_that_falls_silent_ends_the_path_for_both_axes(machine: Machine) -> None:
+@pytest.mark.parametrize(("asked_by", "noticed_within"), [({"encoder_poll_hz": 100}, 1.0), ({}, 1.5)], ids=["grid", "timer"])
+def test_a_drive_that_falls_silent_ends_the_path_for_both_axes(machine: Machine, asked_by: dict[str, int], noticed_within: float) -> None:
     machine.power_on()
-    machine.start_path(180.0, 90.0, t_ref_seconds=6.0, encoder_poll_hz=100)
+    machine.start_path(180.0, 90.0, t_ref_seconds=6.0, **asked_by)
     wait_until(lambda: machine.degrees(PAN) > 5, timeout=10.0)
 
     machine.drives.axes[TILT].silent, silent_at = True, time.monotonic()
@@ -265,7 +273,7 @@ def test_a_drive_that_falls_silent_ends_the_path_for_both_axes(machine: Machine)
     wait_until(lambda: machine.drives.now(PAN).rpm == 0)
     machine.holds_still(seconds=0.5)
     for node in AXES:
-        assert machine.sent_to_move(node)[-1].at - silent_at < 1.0  # the path had four more seconds to go
+        assert machine.sent_to_move(node)[-1].at - silent_at < noticed_within  # the path had four more seconds to go
     assert [axis["online"] for axis in machine.status()["axes"]] == [True, False]
 
 
@@ -301,6 +309,9 @@ def test_a_service_started_after_a_crash_stops_the_motors_it_finds_turning(machi
 
     for node in AXES:
         wait_until(lambda: machine.drives.now(node).rpm == 0)
-        assert [frame for frame in machine.drives.heard if frame.at > restarted and frame.data[0] == 0xF6 and frame.node == node]
+        heard = [frame for frame in machine.drives.heard if frame.at > restarted and frame.node == node]
+        stopped = next(frame.at for frame in heard if frame.data[0] == 0xF6)
+        released = next(frame.at for frame in heard if frame.data[:2] == b"\xf3\x00")
+        assert released - stopped > 38 * 192 * 50e-6  # the drive's own ramp: it brakes as long as it has torque
         assert machine.sent_to_move(node, since=restarted) == []
         assert machine.drives.now(node).powered
