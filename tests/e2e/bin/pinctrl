@@ -1,0 +1,11 @@
+#!/bin/sh
+# Raspberry Pi pinctrl for one output pin: its level lives in the file $BENCH_POWER_FILE, which the simulated drives read as
+# their supply. The rename keeps a reader from seeing the file empty, which would be a power cut.
+case "$1 $3 $4" in
+"get  ") ;;
+"set op dh") echo 1 >"$BENCH_POWER_FILE.new" && mv "$BENCH_POWER_FILE.new" "$BENCH_POWER_FILE" ;;
+"set op dl") echo 0 >"$BENCH_POWER_FILE.new" && mv "$BENCH_POWER_FILE.new" "$BENCH_POWER_FILE" ;;
+*) echo "pinctrl stand-in: unexpected arguments: $*" >&2 && exit 1 ;;
+esac
+read -r level <"$BENCH_POWER_FILE"
+if [ "$level" = 1 ]; then echo "$2: op dh pn | hi // GPIO$2 = output"; else echo "$2: op dl pn | lo // GPIO$2 = output"; fi

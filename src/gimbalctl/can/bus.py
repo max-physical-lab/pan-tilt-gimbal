@@ -20,6 +20,7 @@ import glob
 import errno
 import fcntl
 import os
+import sys
 import threading
 import termios
 import time
@@ -201,7 +202,8 @@ class SlcanBus(
     def _configure_serial(self) -> None:
         self._require_open()
         attrs = termios.tcgetattr(self._fd)
-        baud = getattr(termios, f"B{self.serial_baud}", None)
+        # macOS names no speed above 230400, but its speeds are plain numbers.
+        baud = getattr(termios, f"B{self.serial_baud}", self.serial_baud if sys.platform == "darwin" else None)
         if baud is None:
             raise ValueError(f"unsupported host serial baud: {self.serial_baud}")
         attrs[0] = 0

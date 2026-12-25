@@ -1,0 +1,255 @@
+"""The control service as a real process, driven over HTTP, against two simulated drives on a pseudo terminal.
+
+Only outside behaviour counts here: what the service answers, and what the drives heard and did.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import socket
+import subprocess
+import sys
+import time
+import uuid
+from collections.abc import Iterator
+from pathlib import Path
+from typing import Any
+from urllib.error import HTTPError, URLError
+from urllib.request import Request, urlopen
+
+import pytest
+
+from tests.e2e.drives import COUNTS_PER_TURN, START_COUNTS, Drives, Heard
+from tests.waiting import polls, wait_until
+
+HERE = Path(__file__).parent
+SERVICE = HERE.parents[1] / "tools" / "gimbal_control_api.py"
+PAN, TILT = AXES = 1, 2
+MOTOR_TURNS_PER_AXIS_TURN = {PAN: 6, TILT: 4}
+UPDATE_RATE_HZ = 200
+LEASE_SECONDS = 1.5
+
+
+class Refused(Exception):
+    """The service answered with an HTTP error."""
+
+    def __init__(self, status: int, body: dict[str, Any]) -> None:
+        super().__init__(f"HTTP {status}: {body}")
+        self.status, self.body = status, body
+
+
+class Machine:
+    """The bench: drives, their supply switch, and the service that is started against them."""
+
+    def __init__(self, folder: Path) -> None:
+        self._folder = folder
+        power = folder / "motor-power"
+        power.write_text("0\n")
+        self.drives = Drives(power)
+        self.process: subprocess.Popen[bytes] | None = None
+        self._environment = {name: value for name, value in os.environ.items() if not name.startswith("GIMBAL_")} | {
+            "PATH": f"{HERE / 'bin'}:{os.environ['PATH']}",
+            "BENCH_POWER_FILE": str(power),
+            "GIMBAL_EVENT_JOURNAL": str(folder / "events.jsonl"),
+        }
+
+    def start(self) -> None:
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            port = probe.getsockname()[1]
+        self._url = f"http://127.0.0.1:{port}"
+        with (self._folder / "service.log").open("ab") as log:
+            self.process = subprocess.Popen(
+                [sys.executable, str(SERVICE), "--port", str(port), "--channel", self.drives.channel],
+                env=self._environment, cwd=self._folder, stdout=log, stderr=log,
+            )
+        wait_until(self._answers, timeout=20.0)
+        self.owner = self.status()["control_owner_instance_id"]
+
+    def _answers(self) -> bool:
+        assert self.process.poll() is None, (self._folder / "service.log").read_text()
+        try:
+            return bool(self.get("/api/status"))
+        except URLError:
+            return False
+
+    def close(self) -> None:
+        if self.process and self.process.poll() is None:
+            self.process.kill()
+            self.process.wait()
+        self.drives.close()
+
+    def get(self, path: str) -> dict[str, Any]:
+        with urlopen(self._url + path, timeout=10) as response:
+            return json.load(response)
+
+    def status(self) -> dict[str, Any]:
+        return self.get("/api/status")["gimbal"]
+
+    def key(self, *, age_seconds: float = 0.0) -> str:
+        return f"{self.owner}.{_base36(round((time.time() - age_seconds) * 1000))}.{uuid.uuid4().hex}"
+
+    def post(self, path: str, key: str | None = None, **body: Any) -> dict[str, Any]:
+        request = Request(self._url + path, json.dumps(body).encode(), {"Content-Type": "application/json", "Idempotency-Key": key or self.key()})
+        try:
+            with urlopen(request, timeout=20) as response:
+                return json.load(response)
+        except HTTPError as error:
+            with error:
+                raise Refused(error.code, json.load(error)) from None
+
+    def when_settled(self, path: str, **body: Any) -> dict[str, Any]:
+        """Send a command that is refused until the service has seen both axes stand still, as the benchmark does."""
+
+        def send() -> dict[str, Any] | None:
+            try:
+                return self.post(path, **body)
+            except Refused as refused:
+                if refused.status != 409:
+                    raise
+                return None
+
+        return wait_until(send, timeout=10.0)
+
+    def power_on(self) -> None:
+        self.start()
+        self.post("/api/power/motor", enabled=True)
+        for node in AXES:
+            self.post("/api/motor/enable", node_id=node, enabled=True)
+
+    def start_path(self, pan: float, tilt: float, *, t_ref_seconds: float) -> dict[str, Any]:
+        """Reference both axes where they stand and start a path from there."""
+
+        for node in AXES:
+            self.when_settled("/api/motion/position/reference", node_id=node)
+        return self.when_settled(
+            "/api/motion/position/path", action="start", waypoints=[{"pan_degrees": pan, "tilt_degrees": tilt}],
+            t_ref_seconds=t_ref_seconds, update_rate_hz=UPDATE_RATE_HZ, wait_seconds=10,
+        )["path"]
+
+    def path_end(self) -> str:
+        """Wait for the path to end and return the state it ended in."""
+
+        def ended() -> str | None:
+            state = self.get("/api/motion/position/path/status")["path"]["state"]
+            return state if state in ("complete", "cancelled", "fault") else None
+
+        return wait_until(ended, timeout=15.0)
+
+    def claim(self, node: int, *, replaces: str | None = None) -> str:
+        return self.post("/api/motor/speed/claim", node_id=node, replaces=replaces, wait_seconds=5)["operator_claim"]
+
+    def speed(self, node: int, rad_s: float, claim: str | None, *, key: str | None = None) -> dict[str, Any]:
+        operator = {"operator_claim": claim} if claim else {}
+        return self.post("/api/motor/speed", key, node_id=node, angular_velocity_rad_s=rad_s, wait_seconds=5, **operator)
+
+    def degrees(self, node: int) -> float:
+        """How far the axis has turned since the bench was built, on the output side."""
+
+        turns = (self.drives.now(node).counts - START_COUNTS) / COUNTS_PER_TURN
+        return turns * 360 / MOTOR_TURNS_PER_AXIS_TURN[node]
+
+    def sent_to_move(self, node: int, *, since: float = 0.0) -> list[Heard]:
+        return [frame for frame in self.drives.heard if frame.node == node and frame.moves and frame.at >= since]
+
+    def holds_still(self, *, seconds: float) -> None:
+        """Both drives stand, enabled and powered, and nothing asks them to move."""
+
+        since, stands = time.monotonic(), {node: self.degrees(node) for node in AXES}
+        for _ in polls(seconds):
+            pass
+        for node in AXES:
+            drive = self.drives.now(node)
+            assert (drive.rpm, drive.enabled, drive.powered) == (0, True, True)
+            assert self.degrees(node) == stands[node]
+            assert self.sent_to_move(node, since=since) == []
+
+
+def _base36(value: int) -> str:
+    digits = ""
+    while value:
+        value, rest = divmod(value, 36)
+        digits = "0123456789abcdefghijklmnopqrstuvwxyz"[rest] + digits
+    return digits
+
+
+@pytest.fixture
+def machine(tmp_path: Path) -> Iterator[Machine]:
+    machine = Machine(tmp_path)
+    try:
+        yield machine
+    finally:
+        machine.close()
+    assert machine.drives.rejected == []
+
+
+def test_a_path_reaches_its_target_on_evenly_spaced_commands(machine: Machine) -> None:
+    machine.power_on()
+    path = machine.start_path(60.0, -30.0, t_ref_seconds=3.0)
+
+    assert machine.path_end() == "complete"
+    machine.holds_still(seconds=0.5)
+    assert machine.degrees(PAN) == pytest.approx(60.0, abs=0.05)
+    assert machine.degrees(TILT) == pytest.approx(-30.0, abs=0.05)
+    for node in AXES:
+        times = [frame.at for frame in machine.sent_to_move(node)]
+        gaps = sorted(later - earlier for earlier, later in zip(times, times[1:]))
+        assert sum(gaps) == pytest.approx(path["duration_seconds"], rel=0.2)  # the slow ends move less than a count at a time
+        assert len(gaps) == pytest.approx(sum(gaps) * UPDATE_RATE_HZ, rel=0.05)
+        assert gaps[len(gaps) // 2] == pytest.approx(1 / UPDATE_RATE_HZ, rel=0.2)
+
+
+def test_stop_ends_a_path_where_the_axes_are_and_keeps_holding_them(machine: Machine) -> None:
+    machine.power_on()
+    machine.start_path(180.0, -90.0, t_ref_seconds=6.0)
+    wait_until(lambda: machine.degrees(PAN) > 5, timeout=10.0)
+
+    for node in AXES:  # as the page's stop button does
+        machine.post("/api/motor/stop", node_id=node)
+
+    assert machine.path_end() == "cancelled"
+    machine.holds_still(seconds=1.0)
+    assert 5 < machine.degrees(PAN) < 90
+
+
+def test_a_speed_lasts_as_long_as_its_heartbeats(machine: Machine) -> None:
+    machine.power_on()
+    lease = machine.speed(PAN, 1.0, machine.claim(PAN))["lease_generation"]
+    turning = machine.sent_to_move(PAN)[0]
+    while time.monotonic() < turning.at + LEASE_SECONDS + 1:
+        for _ in polls(0.3):
+            pass
+        last_beat = time.monotonic()
+        machine.post("/api/motor/speed/heartbeat", node_id=PAN, angular_velocity_rad_s=1.0, lease_generation=lease)
+    assert machine.drives.now(PAN).rpm == 57  # 1 rad/s at the axis, behind the 6:1 gear
+
+    wait_until(lambda: machine.drives.now(PAN).rpm == 0, timeout=5.0)
+    stop = next(frame for frame in machine.drives.heard if frame.at > last_beat and frame.data[0] == 0xF6)
+    assert stop.at - last_beat < LEASE_SECONDS + 0.5
+    machine.holds_still(seconds=0.5)
+
+
+def test_a_command_sent_twice_acts_once_and_a_late_one_never(machine: Machine) -> None:
+    machine.power_on()
+    claim, key = machine.claim(PAN), machine.key()
+
+    assert machine.speed(PAN, 1.0, claim, key=key) == machine.speed(PAN, 1.0, claim, key=key)
+    with pytest.raises(Refused, match="expired_mutation_key"):
+        machine.speed(PAN, 2.0, claim, key=machine.key(age_seconds=1000))
+
+    assert len(machine.sent_to_move(PAN)) == 1
+
+
+def test_only_the_operator_who_holds_the_axis_commands_its_speed(machine: Machine) -> None:
+    machine.power_on()
+    first = machine.claim(PAN)
+    machine.speed(PAN, 1.0, first)
+
+    with pytest.raises(Refused, match="not_axis_operator"):
+        machine.speed(PAN, -1.0, None)
+    machine.claim(PAN, replaces=first)
+    with pytest.raises(Refused, match="not_axis_operator"):
+        machine.speed(PAN, -1.0, first)
+
+    assert len(machine.sent_to_move(PAN)) == 1
