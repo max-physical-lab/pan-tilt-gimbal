@@ -115,7 +115,7 @@ def test_motion_trace_encoder_speed_uses_real_sample_interval() -> None:
     assert measured["encoder_delta_counts"] == 100
     assert measured["encoder_rpm"] == pytest.approx(
         100 * 60 / 16384 / (measured["sample_gap_ms"] / 1000),
-        rel=0.001,
+        rel=0.002,  # the gap is reported to 0.1 ms, up to 0.1 % of these 50 ms
     )
 
 
