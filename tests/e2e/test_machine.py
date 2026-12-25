@@ -263,7 +263,7 @@ def test_a_path_taken_over_names_its_successor_and_each_has_its_own_end(machine:
     first = machine.start_path(60.0, -30.0, t_ref_seconds=3.0)
     wait_until(lambda: machine.degrees(PAN) > 5, timeout=10.0)
     second = machine.post(
-        "/api/motion/position/path", action="retarget_latest", waypoints=[{"pan_degrees": 10.0, "tilt_degrees": 5.0}], wait_seconds=60,
+        "/api/motion/position/path", action="retarget_latest", replaces=first["path_id"], waypoints=[{"pan_degrees": 10.0, "tilt_degrees": 5.0}], wait_seconds=60,
     )
 
     taken, arrived = machine.told(first), machine.told(second["path"])

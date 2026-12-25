@@ -81,8 +81,9 @@ def test_pose_request_payloads_status_labels_and_refresh_coordination() -> None:
         t_ref_seconds: 2.4,
         update_rate_hz: 500,
       });
-      assert.deepEqual(buildLatestPoseRetargetRequest({panDegrees: 8, tiltDegrees: -17}), {
+      assert.deepEqual(buildLatestPoseRetargetRequest({panDegrees: 8, tiltDegrees: -17, replaces: 'a'}), {
         action: 'retarget_latest',
+        replaces: 'a',
         waypoints: [{pan_degrees: 8, tilt_degrees: -17}],
       });
 

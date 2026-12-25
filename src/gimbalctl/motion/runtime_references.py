@@ -152,33 +152,23 @@ class PlannedMotionReferenceManagementMixin:
             raise ValueError("motion time must be finite monotonic time")
         with self._lock:
             if self._position_controller.owns_path:
-                result = self._position_controller.replace_active_path(
-                    self._axes,
-                    destinations,
-                    requested_duration_seconds=requested_duration_seconds,
-                    now=now,
-                    job=job,
-                    start_by=start_by,
-                )
-            else:
-                path = self._position_controller.start(
-                    self._axes,
-                    destinations,
-                    update_rate_hz=self._update_rate_hz,
-                    requested_duration_seconds=requested_duration_seconds,
-                    now=now,
-                    job=job,
-                    start_by=start_by,
-                )
-                result = {"status": "accepted", "path": path}
-            if result.get("status") == "accepted":
-                result["motion"] = self.snapshot(now=now)
-            return result
+                return {"status": "blocked", "reason": "a coordinated path already owns both planned-position axes"}
+            path = self._position_controller.start(
+                self._axes,
+                destinations,
+                update_rate_hz=self._update_rate_hz,
+                requested_duration_seconds=requested_duration_seconds,
+                now=now,
+                job=job,
+                start_by=start_by,
+            )
+            return {"status": "accepted", "path": path, "motion": self.snapshot(now=now)}
 
     def retarget_latest_pose(
         self,
         destination: Mapping[int, float],
         *,
+        replaces: str,
         now: float | None = None,
         job: MotionJob,
         start_by: float | None = None,
@@ -190,7 +180,7 @@ class PlannedMotionReferenceManagementMixin:
             raise ValueError("motion time must be finite monotonic time")
         with self._lock:
             result = self._position_controller.retarget_latest_pose(
-                self._axes, destination, now=now, job=job, start_by=start_by
+                self._axes, destination, replaces=replaces, now=now, job=job, start_by=start_by
             )
             if result.get("status") == "accepted":
                 result["motion"] = self.snapshot(now=now)

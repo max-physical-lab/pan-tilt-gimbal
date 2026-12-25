@@ -87,7 +87,7 @@ export function createGimbalControlApiClient({fetchImpl = (...args) => fetch(...
           : controlMutation && outcomeUnknown
             ? `；結果未確認，先讀取目前狀態。識別碼 ${requestId}；重做相同操作會沿用此識別碼。`
             : outcomeUnknown ? '；操作結果未確認，請先讀取目前狀態，再決定是否重試。' : '';
-        throw Object.assign(new Error(`${data.message || data.error || `HTTP ${response.status}`}${explanation}`), {reason: data.reason});
+        throw Object.assign(new Error(`${data.message || data.error || data.reason || `HTTP ${response.status}`}${explanation}`), {reason: data.reason});
       }
       if (controlMutation) pendingMutationKeys.delete(fingerprint);
       return data;

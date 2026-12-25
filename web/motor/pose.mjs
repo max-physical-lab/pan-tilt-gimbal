@@ -93,11 +93,10 @@ export function createPoseController({model, speed}) {
   }
 
   /** Send a path request after re-checking readiness against the newest snapshot (busy ignored: we are the busy one). */
-  const sendPath = ({what, label, request, success, check}) => model.run(async () => {
+  const sendPath = ({what, request, success, check}) => model.run(async () => {
     const snapshot = requireReady(what);
     check(snapshot, poseGates(snapshot, false));
-    const result = await post(model, '/api/motion/position/path', {...request, wait_seconds: PATH_WAIT_MS / 1000}, PATH_WAIT_MS);
-    if (result.status === 'blocked') throw new Error(`控制服務未接受${label}：${result.reason || '請查看診斷狀態。'}`);
+    await post(model, '/api/motion/position/path', {...request, wait_seconds: PATH_WAIT_MS / 1000}, PATH_WAIT_MS);
   }, success);
 
   return {
@@ -106,7 +105,7 @@ export function createPoseController({model, speed}) {
     capture,
     release,
     move({pan, tilt, tRef, rate}) {
-      return sendPath({what: '未送出移動命令', label: '姿態路徑', request: buildPosePathRequest({panDegrees: pan, tiltDegrees: tilt, tRefSeconds: tRef, updateRateHz: rate}), success: '雙軸姿態目標已交由 Pi 規劃器處理', check: (snapshot, gate) => {
+      return sendPath({what: '未送出移動命令', request: buildPosePathRequest({panDegrees: pan, tiltDegrees: tilt, tRefSeconds: tRef, updateRateHz: rate}), success: '雙軸姿態目標已交由 Pi 規劃器處理', check: (snapshot, gate) => {
         if (snapshot.capabilities.t_ref_path_scaling !== true) throw new Error('控制服務尚未確認支援 T_ref 姿態路徑，未送出移動命令。');
         if (!gate.captured) throw new Error('請先擷取兩軸位置參考點。');
         if (!gate.canMove) throw new Error('姿態路徑或軸狀態尚未就緒／已故障；未送出移動命令。');
@@ -115,7 +114,7 @@ export function createPoseController({model, speed}) {
       }});
     },
     retarget({pan, tilt}) {
-      return sendPath({what: '未送出替換目標', label: '替換目標', request: buildLatestPoseRetargetRequest({panDegrees: pan, tiltDegrees: tilt}), success: '已替換為最新雙軸目標；新軌跡未套用 T_ref', check: (snapshot, gate) => {
+      return sendPath({what: '未送出替換目標', request: buildLatestPoseRetargetRequest({panDegrees: pan, tiltDegrees: tilt, replaces: model.snapshot.get().path?.path_id}), success: '已替換為最新雙軸目標；新軌跡未套用 T_ref', check: (snapshot, gate) => {
         if (!gate.canRetarget) throw new Error('只有雙軸姿態路徑執行中才能替換目標；若路徑已停穩，請重新開始。');
         checkTargets({pan, tilt});
       }});

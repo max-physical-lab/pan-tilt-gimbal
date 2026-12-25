@@ -318,6 +318,8 @@ def start_operator_t_ref_path(
             }
         raise
 
+    if result.get("status") == "blocked":
+        return result
     path = result.get("path")
     if not isinstance(path, dict):
         raise RuntimeError("coordinated planner did not return path diagnostics")

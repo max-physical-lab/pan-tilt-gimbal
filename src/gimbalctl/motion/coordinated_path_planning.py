@@ -106,32 +106,18 @@ def plan_coordinated_waypoints(
 def plan_latest_wins_retarget(
     axes: Mapping[int, AxisPositionState],
     path_axes: tuple[int, ...],
-    planner: PathPlanner | None,
+    planner: PathPlanner,
     elapsed_seconds: float,
-    destinations: Sequence[Mapping[int, float]],
-    *,
-    requested_duration_seconds: float | None = None,
+    destination: Mapping[int, float],
 ) -> CoordinatedPathPlan:
     """Build one C3-continuous replacement from the active path sample."""
 
-    if planner is None:
-        raise ValueError("a coordinated path is waiting for feedback or stopping")
-    if requested_duration_seconds is not None:
-        raise ValueError(
-            "active path retarget does not accept an absolute requested duration; "
-            "the new target is planned from the current kinematic state"
-        )
-    if not isinstance(destinations, Sequence) or isinstance(destinations, (str, bytes)):
-        raise ValueError("destinations must be a sequence of waypoint maps")
-    if len(destinations) != 1:
-        raise ValueError("active path latest-wins accepts one static Pan/Tilt target")
     selected_axes = tuple(sorted(axes))
     if path_axes != selected_axes or any(
         axes[axis].state not in {"moving", "settled"}
         for axis in selected_axes
     ):
         raise ValueError("active path latest-wins requires both axes in a running coordinated path")
-    destination = destinations[0]
     if not isinstance(destination, Mapping) or set(destination) != set(selected_axes):
         raise ValueError("latest-wins target must contain exactly Pan and Tilt")
 

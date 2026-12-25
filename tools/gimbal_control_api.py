@@ -816,11 +816,17 @@ class Handler(BaseHTTPRequestHandler):
                         raise ValueError(
                             "retarget_latest requires exactly one coupled Pan/Tilt pose"
                         )
+                    replaces = payload.get("replaces")
+                    if not isinstance(replaces, str) or not replaces:
+                        raise ValueError(
+                            "retarget_latest requires replaces: the job id of the running path, "
+                            "given as path.path_id by GET /api/motion/position/path/status"
+                        )
                     asked = {}
                     start_by = request_deadline(self._active_request_id, payload)
 
                     def command(job: MotionJob) -> dict[str, Any]:
-                        return self.state.set_latest_planned_pose(waypoints, job=job, start_by=start_by)
+                        return self.state.set_latest_planned_pose(waypoints, replaces=replaces, job=job, start_by=start_by)
 
                 elif action_name == "cancel":
                     if set(payload) != {"action"}:

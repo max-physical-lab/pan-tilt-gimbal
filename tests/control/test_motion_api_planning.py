@@ -211,6 +211,7 @@ def test_operator_latest_pose_action_replaces_active_coupled_target_without_t_re
             data=json.dumps(
                 {
                     "action": "retarget_latest",
+                    "replaces": initial["path"]["path_id"],
                     "wait_seconds": 2,
                     "waypoints": [{"pan_degrees": -15, "tilt_degrees": 5}],
                 }

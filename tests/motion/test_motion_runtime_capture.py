@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 from gimbalctl.motion.runtime import PlannedMotionRuntime
-from motion.motion_runtime_support import _force_axis_f5_coordinate_out_of_range
+from motion.motion_runtime_support import _force_axis_f5_coordinate_out_of_range, _retarget
 
 
 def test_capture_uses_axis_specific_scales_and_bounded_relative_limits() -> None:
@@ -131,7 +131,7 @@ def test_latest_wins_coordinate_admission_preserves_error_and_active_path(
         ValueError,
         match="latest-wins target for axis 1 exceeds the signed 24-bit F5 coordinate range",
     ):
-        runtime.set_waypoints([{1: 15.0, 2: 12.0}], now=0.1)
+        _retarget(runtime, {1: 15.0, 2: 12.0}, now=0.1)
 
     assert runtime.snapshot(now=0.1)["coordinated_path"] == active_path
     assert {node_id: runtime._axes[node_id].generation for node_id in (1, 2)} == generations

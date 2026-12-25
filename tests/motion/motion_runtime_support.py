@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+from uuid import uuid4
+
 import pytest
 from gimbalctl.can.frames import CanFrame
 from gimbalctl.encoder.feedback_models import EncoderSample
 from gimbalctl.motion.runtime import PlannedMotionRuntime
 from gimbalctl.motion.runtime_model import MotionAxisProfile
+from gimbalctl.motion.value_types import MotionJob
 
 
 def _raw_encoder_sample(
@@ -104,3 +107,8 @@ def _confirm_settled(runtime: PlannedMotionRuntime, coordinates: dict[int, int],
         for node_id, counts in coordinates.items():
             runtime.update_feedback(node_id, coordinate_counts=counts, speed_rpm=0, now=now)
     return now
+
+
+def _retarget(runtime: PlannedMotionRuntime, destination: dict[int, float], *, now: float) -> dict:
+    running = runtime.snapshot(now=now)["coordinated_path"]["path_id"]
+    return runtime.retarget_latest_pose(destination, replaces=running, now=now, job=MotionJob(uuid4().hex, {}))

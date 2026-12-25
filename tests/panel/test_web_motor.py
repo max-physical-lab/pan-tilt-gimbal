@@ -71,7 +71,7 @@ assert.equal(poseGates(ready, false).canMove, true);
 assert.equal(poseGates(ready, true).canMove, false, 'busy locks everything');
 assert.equal(poseGates({{...ready, fresh: false}}, false).canMove, false);
 assert.equal(poseGates({{...ready, path: {{state: 'running'}}}}, false).canMove, false);
-assert.equal(poseGates({{...ready, path: {{state: 'running'}}}}, false).canRetarget, true);
+assert.equal(poseGates({{...ready, path: {{state: 'running', path_id: 'a'}}}}, false).canRetarget, true);
 assert.equal(poseGates({{...ready, path: {{state: 'fault'}}}}, false).faulted, true);
 const recovered = poseGates({{...base, path: {{state: 'fault'}}}}, false);
 assert.equal(recovered.faulted, false, 'a motor power cycle clears the fault with the references; the old path still says how it ended');

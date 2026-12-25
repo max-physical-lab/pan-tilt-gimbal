@@ -113,9 +113,10 @@ export function buildPosePathRequest({ panDegrees, tiltDegrees, tRefSeconds, upd
   };
 }
 
-export function buildLatestPoseRetargetRequest({ panDegrees, tiltDegrees }) {
+export function buildLatestPoseRetargetRequest({ panDegrees, tiltDegrees, replaces }) {
   return {
     action: 'retarget_latest',
+    replaces,
     waypoints: [{pan_degrees: panDegrees, tilt_degrees: tiltDegrees}],
   };
 }

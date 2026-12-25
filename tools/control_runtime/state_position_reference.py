@@ -202,18 +202,13 @@ class ApiStatePositionReferenceMixin:
         waypoints: list[dict[int, float]],
         *,
         job: MotionJob,
-        require_active_retarget: bool = False,
     ) -> dict[str, Any]:
-        return self.position_control_service.set_planned_waypoints(
-            waypoints,
-            job=job,
-            require_active_retarget=require_active_retarget,
-        )
+        return self.position_control_service.set_planned_waypoints(waypoints, job=job)
 
     def set_latest_planned_pose(
-        self, waypoints: list[dict[int, float]], *, job: MotionJob, start_by: float | None = None
+        self, waypoints: list[dict[int, float]], *, replaces: str, job: MotionJob, start_by: float | None = None
     ) -> dict[str, Any]:
-        return self.position_control_service.set_latest_planned_pose(waypoints, job=job, start_by=start_by)
+        return self.position_control_service.set_latest_planned_pose(waypoints, replaces=replaces, job=job, start_by=start_by)
 
     def motion_path_status_snapshot(self) -> dict[str, Any]:
         return self.position_control_service.motion_path_status_snapshot()

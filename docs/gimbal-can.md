@@ -301,7 +301,7 @@ Pi 端不是把瀏覽器的每一次滑桿事件直接當成永久速度命令�
 
 每一列都有 `process_instance_id`：寫下該列的程序身分，每次啟動都不同，`service_started` 列即宣告新的身分。錯誤、停止與解除參考的列在 `details.path_id` 標明所屬路徑，不屬於任何路徑時為 `null`。
 
-雙軸路徑的下落只記在 journal 檔旁的 `jobs.jsonl`，journal 不重複寫。每個 `start` 或 `retarget_latest` 是一件 job，回應的 `job` 是它的編號（也是 `path_id`）。
+雙軸路徑的下落只記在 journal 檔旁的 `jobs.jsonl`，journal 不重複寫。每個 `start` 或 `retarget_latest` 是一件 job，回應的 `job` 是它的編號（也是 `path_id`）。`retarget_latest` 必須帶 `replaces`：要取代的那件 job 的編號（`GET /api/motion/position/path/status` 的 `path.path_id`）；正在跑的是別件時回 409 與 `running_job`，不改任何東西。
 `GET /api/jobs/<job>` 查一件（查無此件回 404），`GET /api/jobs?n=10` 由新到舊列出；查詢不動雲台、不寫 CAN，任何狀態都能用，重啟後照樣能答。
 
 | `status` | 意思 |

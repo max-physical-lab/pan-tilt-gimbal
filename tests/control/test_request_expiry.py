@@ -30,7 +30,7 @@ EXPIRED = "request_expired_before_start"
 PATH, SPEED = "/api/motion/position/path", "/api/motor/speed"
 POSE = [{"pan_degrees": 10, "tilt_degrees": 20}]
 START = {"action": "start", "waypoints": POSE, "t_ref_seconds": 1.0, "update_rate_hz": 200}
-RETARGET = {"action": "retarget_latest", "waypoints": POSE}
+RETARGET = {"action": "retarget_latest", "waypoints": POSE, "replaces": "a"}
 
 
 def _post(api, path: str, body: dict[str, object], headers: dict[str, str] | None = None) -> tuple[int, dict]:
@@ -74,10 +74,23 @@ def test_a_late_replacement_leaves_the_running_path_alone(monkeypatch: pytest.Mo
     running = api.set_planned_waypoints([{1: 15.0, 2: 20.0}], job=a_job())["path"]["path_id"]
     _slow(monkeypatch, "plan_latest_wins_retarget", 0.3)
 
-    status, body = _post(api, PATH, {**RETARGET, "wait_seconds": 0.2})
+    status, body = _post(api, PATH, {**RETARGET, "replaces": running, "wait_seconds": 0.2})
 
     assert (status, body.get("reason")) == (409, EXPIRED)
     assert api.motion_runtime.snapshot()["coordinated_path"]["path_id"] == running
+
+
+def test_a_replacement_of_a_path_that_was_already_replaced_changes_nothing() -> None:
+    api = bare_api()
+    _capture_both_position_references(api)
+    first = api.set_planned_waypoints([{1: 15.0, 2: 20.0}], job=a_job())["path"]["path_id"]
+    second = api.set_latest_planned_pose([{1: -15.0, 2: 5.0}], replaces=first, job=a_job())["path"]["path_id"]
+    running = api.motion_runtime.snapshot()["coordinated_path"]
+
+    status, body = _post(api, PATH, {**RETARGET, "replaces": first, "wait_seconds": 30})
+
+    assert (status, body.get("running_job")) == (409, second)
+    assert api.motion_runtime.snapshot()["coordinated_path"] == running
 
 
 def test_a_path_that_waited_too_long_for_the_command_gate_does_not_move() -> None:

@@ -34,12 +34,12 @@ class FakeMotionRuntime:
         self.events.append("runtime:set_waypoints")
         return dict(self.path_result)
 
-    def retarget_latest_pose(self, pose: Mapping[int, float], *, job: MotionJob | None = None, start_by: float | None = None) -> dict[str, Any]:
+    def retarget_latest_pose(self, pose: Mapping[int, float], *, replaces: str, job: MotionJob | None = None, start_by: float | None = None) -> dict[str, Any]:
         self.events.append("runtime:retarget_latest_pose")
         return {"status": "accepted", "path": {"waypoints": [dict(pose)]}}
 
     def snapshot(self) -> dict[str, Any]:
-        return {"coordinated_path": {"state": "idle"}, "axes": {}}
+        return {"coordinated_path": {"state": "running", "path_id": "a"}, "axes": {}}
 
     def set_update_rate(self, update_rate_hz: int) -> dict[str, Any]:
         return {"requested_update_rate_hz": update_rate_hz}
@@ -92,14 +92,14 @@ def test_waypoint_and_latest_pose_admission_preserve_enable_and_lease_policy() -
     state["enabled"][2] = False
     assert service.set_planned_waypoints([{1: 10.0, 2: 20.0}], job=JOB)["status"] == "blocked"
     state["enabled"][2] = True
-    accepted = service.set_latest_planned_pose([{1: 10.0, 2: 20.0}], job=JOB)
+    accepted = service.set_latest_planned_pose([{1: 10.0, 2: 20.0}], replaces="a", job=JOB)
     assert accepted["status"] == "accepted"
     assert accepted["control"]["mode"] == "latest_wins_static_pose"
     assert events[-3:] == ["position:exit", "motor:exit", "refresh"]
     assert [state["speed_lease_registry"].snapshot(axis).generation for axis in (1, 2)] == [1, 1]
     assert all(state["speed_lease_registry"].snapshot(axis).expires_at == 0 for axis in (1, 2))
     with pytest.raises(ValueError, match="exactly one"):
-        service.set_latest_planned_pose([{}, {}], job=JOB)
+        service.set_latest_planned_pose([{}, {}], replaces="a", job=JOB)
 
 
 def test_t_ref_path_translation_and_diagnostics(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -113,7 +113,7 @@ def test_t_ref_path_translation_and_diagnostics(monkeypatch: pytest.MonkeyPatch)
         [{1: 10.0, 2: 20.0}], t_ref_seconds=2.0, update_rate_hz=200, job=JOB
     )
     assert result["error"] == "active_t_ref_target_not_supported"
-    assert result["available_action"] == "retarget_latest"
+    assert (result["available_action"], result["replaces"]) == ("retarget_latest", "a")
     assert "did not replace the moving target" in result["message"]
 
     def accepted(*_args: Any, **_kwargs: Any) -> dict[str, Any]:

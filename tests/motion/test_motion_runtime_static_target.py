@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 from gimbalctl.motion.runtime import PlannedMotionRuntime
-from motion.motion_runtime_support import _assert_retarget_preserves_current_kinematics, _referenced_runtime
+from motion.motion_runtime_support import _assert_retarget_preserves_current_kinematics, _referenced_runtime, _retarget
 
 
 def test_coordinated_static_target_is_latest_wins_with_continuity_and_limits() -> None:
@@ -31,7 +31,7 @@ def test_coordinated_static_target_is_latest_wins_with_continuity_and_limits() -
     before_first_retarget = runtime.snapshot(now=now)
 
     first_target = [{1: -10.0, 2: 35.0}]
-    replaced = runtime.set_waypoints(first_target, now=now)
+    replaced = _retarget(runtime, first_target[0], now=now)
     assert replaced["status"] == "accepted"
     assert replaced["path"]["supersedes_active_path"] is True
     assert replaced["path"]["superseded_target"] == {"1": 30.0, "2": 25.0}
@@ -45,7 +45,7 @@ def test_coordinated_static_target_is_latest_wins_with_continuity_and_limits() -
         runtime.step(runtime.update_period_seconds, now=now)
     before_second_retarget = runtime.snapshot(now=now)
     latest_target = [{1: 12.0, 2: -15.0}]
-    latest = runtime.set_waypoints(latest_target, now=now)
+    latest = _retarget(runtime, latest_target[0], now=now)
     assert latest["path"]["superseded_target"] == {"1": -10.0, "2": 35.0}
     assert latest["path"]["waypoints"] == [{1: 12.0, 2: -15.0}]
     _assert_retarget_preserves_current_kinematics(
@@ -77,7 +77,7 @@ def test_coordinated_static_target_is_latest_wins_with_continuity_and_limits() -
     assert runtime.snapshot(now=now)["coordinated_path"]["state"] == "awaiting_encoder_settle"
 
 
-def test_active_latest_wins_rejects_queued_routes_duration_and_soft_limit_failure_atomically() -> None:
+def test_active_latest_wins_rejects_a_soft_limit_failure_atomically() -> None:
     runtime = PlannedMotionRuntime()
     for node_id in (1, 2):
         runtime.capture_reference(
@@ -93,14 +93,8 @@ def test_active_latest_wins_rejects_queued_routes_duration_and_soft_limit_failur
         runtime.step(0.01, now=(index + 1) * 0.01)
     active_path = runtime.snapshot(now=0.2)["coordinated_path"]
 
-    with pytest.raises(ValueError, match="one static Pan/Tilt target"):
-        runtime.set_waypoints([{1: 10.0, 2: 5.0}, {1: 0.0, 2: 0.0}], now=0.2)
-    with pytest.raises(ValueError, match="absolute requested duration"):
-        runtime.set_waypoints(
-            [{1: 10.0, 2: 5.0}], requested_duration_seconds=1.0, now=0.2
-        )
     with pytest.raises(ValueError, match="outside the configured soft limits"):
-        runtime.set_waypoints([{1: 61.0, 2: 5.0}], now=0.2)
+        _retarget(runtime, {1: 61.0, 2: 5.0}, now=0.2)
 
     assert runtime.snapshot(now=0.2)["coordinated_path"] == active_path
     assert active_path["waypoints"] == [{1: 20.0, 2: 10.0}]
@@ -122,7 +116,7 @@ def test_active_retarget_can_be_cancelled_as_one_coordinated_stop() -> None:
     for _ in range(100):
         now += runtime.update_period_seconds
         runtime.step(runtime.update_period_seconds, now=now)
-    runtime.set_waypoints([{1: -20.0, 2: -10.0}], now=now)
+    _retarget(runtime, {1: -20.0, 2: -10.0}, now=now)
     for _ in range(10):
         now += runtime.update_period_seconds
         runtime.step(runtime.update_period_seconds, now=now)

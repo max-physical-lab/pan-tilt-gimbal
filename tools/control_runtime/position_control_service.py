@@ -33,7 +33,7 @@ class MotionRuntimePort(Protocol):
     ) -> dict[str, Any]: ...
 
     def retarget_latest_pose(
-        self, pose: Mapping[int, float], *, job: MotionJob, start_by: float | None = None
+        self, pose: Mapping[int, float], *, replaces: str, job: MotionJob, start_by: float | None = None
     ) -> dict[str, Any]: ...
 
     def snapshot(self) -> dict[str, Any]: ...
@@ -124,10 +124,10 @@ class PositionControlService:
         waypoints: list[dict[int, float]],
         *,
         job: MotionJob,
-        require_active_retarget: bool = False,
+        replaces: str | None = None,
         start_by: float | None = None,
     ) -> dict[str, Any]:
-        """Start a synchronized, endpoint-stopped path through Pan/Tilt targets."""
+        """Start a path through Pan/Tilt targets, or with ``replaces`` retarget the running path of that job."""
 
         ports = self._ports
         with ports.motor_command_gate:
@@ -137,17 +137,13 @@ class PositionControlService:
             if any(enabled.get(axis) is not True for axis in ports.axes):
                 return {"status": "blocked", "reason": "CAN enable must be confirmed for both axes"}
             with ports.position_setpoint_gate:
-                if require_active_retarget:
-                    if len(waypoints) != 1:
-                        raise ValueError(
-                            "latest-wins requires one static Pan/Tilt target and no absolute duration"
-                        )
-                    result = ports.motion_runtime.retarget_latest_pose(
-                        waypoints[0], job=job, start_by=start_by
-                    )
-                else:
+                if replaces is None:
                     result = ports.motion_runtime.set_waypoints(
                         waypoints, job=job, start_by=start_by
+                    )
+                else:
+                    result = ports.motion_runtime.retarget_latest_pose(
+                        waypoints[0], replaces=replaces, job=job, start_by=start_by
                     )
                 if result.get("status") == "blocked":
                     return result
@@ -156,13 +152,13 @@ class PositionControlService:
         return result
 
     def set_latest_planned_pose(
-        self, waypoints: list[dict[int, float]], *, job: MotionJob, start_by: float | None = None
+        self, waypoints: list[dict[int, float]], *, replaces: str, job: MotionJob, start_by: float | None = None
     ) -> dict[str, Any]:
         """Replace the active coupled pose target without applying a time scale."""
 
         if len(waypoints) != 1:
             raise ValueError("retarget_latest requires exactly one coupled Pan/Tilt pose")
-        result = self.set_planned_waypoints(waypoints, job=job, require_active_retarget=True, start_by=start_by)
+        result = self.set_planned_waypoints(waypoints, job=job, replaces=replaces, start_by=start_by)
         if result.get("status") == "accepted":
             result = {
                 **result,
@@ -220,17 +216,20 @@ class PositionControlService:
                     # Also clears the previous path's polling when this one asks for none.
                     ports.set_slot_polling(poll_every)
             if result.get("status") == "blocked":
-                if "active targets cannot be retimed" in str(result.get("reason", "")):
+                retimed = "active targets cannot be retimed" in str(result.get("reason", ""))
+                path = ports.motion_runtime.snapshot()["coordinated_path"] if retimed else None
+                if path and path["state"] == "running":
                     result = {
                         **result,
                         "error": "active_t_ref_target_not_supported",
                         "message": (
                             "T_ref only scales a path started from idle. This request did not "
                             "replace the moving target. To replace it, send action=retarget_latest "
-                            "with one Pan/Tilt pose; that action uses the shortest feasible profile "
-                            "under the configured limits and does not apply T_ref."
+                            f"with replaces={path['path_id']} and one Pan/Tilt pose; that action uses the "
+                            "shortest feasible profile under the configured limits and does not apply T_ref."
                         ),
                         "available_action": "retarget_latest",
+                        "replaces": path["path_id"],
                     }
                 return result
             # Echoed so that a client can tell a runtime that polls on the grid from one that ignores the field.

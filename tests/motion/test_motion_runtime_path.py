@@ -7,6 +7,7 @@ from motion.motion_runtime_support import (
     _confirm_settled,
     _force_axis_f5_coordinate_out_of_range,
     _referenced_runtime,
+    _retarget,
     _run_to_endpoint,
 )
 from gimbalctl.motion.runtime import PlannedMotionRuntime
@@ -320,7 +321,7 @@ def test_retarget_assigns_a_new_path_identity_and_resets_segment_progress() -> N
         )
     first = runtime.set_waypoints([{1: 20.0, 2: 10.0}], now=0.0)
     runtime.step(0.01, now=0.01)
-    retargeted = runtime.set_waypoints([{1: -10.0, 2: 5.0}], now=0.01)
+    retargeted = _retarget(runtime, {1: -10.0, 2: 5.0}, now=0.01)
     next_setpoint = runtime.step(0.01, now=0.02)[0]
     retargeted_duration = retargeted["path"]["duration_seconds"]
     path_snapshot = runtime.snapshot(now=0.02)["coordinated_path"]
@@ -610,7 +611,7 @@ def test_a_refused_replacement_leaves_the_running_path_open() -> None:
     path_id = runtime.set_waypoints([{1: 10.0, 2: 5.0}], now=0.0)["path"]["path_id"]
     runtime.step(0.01, now=0.01)
     with pytest.raises(ValueError):
-        runtime.retarget_latest_pose({1: 500.0, 2: 5.0}, now=0.02, job=MotionJob("late", {}))
+        runtime.retarget_latest_pose({1: 500.0, 2: 5.0}, replaces=path_id, now=0.02, job=MotionJob("late", {}))
     assert ends == []
     assert runtime.snapshot()["coordinated_path"]["path_id"] == path_id
 

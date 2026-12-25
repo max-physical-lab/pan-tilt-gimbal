@@ -162,8 +162,6 @@ class PositionController:
     ) -> dict[str, Any]:
         """Validate and commit a route from the current settled Pan/Tilt pose."""
 
-        if self.owns_path:
-            raise ValueError("a coordinated path already owns both planned-position axes")
         plan = plan_coordinated_waypoints(
             axes,
             destinations,
@@ -234,40 +232,30 @@ class PositionController:
         axes: Mapping[int, AxisPositionState],
         destination: Mapping[int, float],
         *,
+        replaces: str,
         now: float,
         job: MotionJob,
         start_by: float | None = None,
     ) -> dict[str, Any]:
-        """Replace the active coupled path from its current kinematic state."""
+        """Replace the running path of job ``replaces`` from its current kinematic state."""
 
         if self._coordinated_path_axes is None or self._waypoint_planner is None:
             return {
                 "status": "blocked",
                 "reason": "latest-wins requires a running coordinated path",
             }
-        return self.replace_active_path(
-            axes, [destination], requested_duration_seconds=None, now=now, job=job, start_by=start_by
-        )
-
-    def replace_active_path(
-        self,
-        axes: Mapping[int, AxisPositionState],
-        destinations: Sequence[Mapping[int, float]],
-        *,
-        requested_duration_seconds: float | None,
-        now: float,
-        job: MotionJob,
-        start_by: float | None = None,
-    ) -> dict[str, Any]:
-        """Apply the existing latest-wins policy to one active static target."""
-
+        if replaces != self._path_id:
+            return {
+                "status": "blocked",
+                "reason": f"job {self._path_id} is running, not {replaces}; nothing changed",
+                "running_job": self._path_id,
+            }
         plan = plan_latest_wins_retarget(
             axes,
-            self._coordinated_path_axes or (),
+            self._coordinated_path_axes,
             self._waypoint_planner,
             self._waypoint_elapsed_seconds,
-            destinations,
-            requested_duration_seconds=requested_duration_seconds,
+            destination,
         )
         refuse_late(job, start_by)
         self._end_path(axes, "superseded_by_new_path", now=now, replaced_by=job)

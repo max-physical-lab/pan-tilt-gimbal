@@ -58,7 +58,7 @@ def test_position_setpoint_write_serializes_generation_change(mutation: str) -> 
 
     def mutate_generation() -> None:
         if mutation == "retarget":
-            result = api.set_latest_planned_pose([{1: -10.0, 2: 5.0}], job=a_job())
+            result = api.set_latest_planned_pose([{1: -10.0, 2: 5.0}], replaces=api.motion_runtime.snapshot()["coordinated_path"]["path_id"], job=a_job())
         else:
             result = api.stop_planned_position(1)
         mutation_results.append(result)
@@ -85,7 +85,7 @@ def test_stale_position_setpoint_is_skipped_without_creating_an_attempt() -> Non
     _capture_both_position_references(api)
     api.motion_runtime.set_waypoints([{1: 20.0, 2: 10.0}])
     stale_setpoint = api.motion_runtime.step(0.01)[0]
-    api.motion_runtime.set_waypoints([{1: -10.0, 2: 5.0}])
+    api.set_latest_planned_pose([{1: -10.0, 2: 5.0}], replaces=stale_setpoint.path_id, job=a_job())
     attempted_nodes: set[int] = set()
 
     def unexpected_write(*_args: object, **_kwargs: object) -> None:
@@ -231,7 +231,7 @@ def test_two_axis_trajectory_tick_finishes_both_old_writes_before_retarget() -> 
     wait_until(first_write_started.is_set)
 
     def retarget() -> None:
-        result = api.set_latest_planned_pose([{1: -10.0, 2: 5.0}], job=a_job())
+        result = api.set_latest_planned_pose([{1: -10.0, 2: 5.0}], replaces=api.motion_runtime.snapshot()["coordinated_path"]["path_id"], job=a_job())
         assert result["status"] == "accepted"
         add_event("retarget_accepted")
         mutation_finished.set()
