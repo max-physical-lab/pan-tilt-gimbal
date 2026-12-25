@@ -57,7 +57,6 @@ HISTORY_SIGNALS = ("amps", "volts", "watts")
 MIN_SETTINGS_INTERVAL_SECONDS = 2.0
 MAX_HISTORY_POINTS = 1000
 HISTORY_WINDOW_SECONDS = 3600.0
-MAX_SAMPLES_REQUEST = 2048
 
 # read_hz -> CONFIG register word. Bit fields: channels 14..12, AVG 11..9, VBUS CT 8..6,
 # VSH CT 5..3, mode 2..0 (continuous shunt and bus). Each profile keeps the whole three-channel
@@ -272,7 +271,6 @@ class PowerMonitor:
         self._sample: tuple[float, list[int], list[int]] | None = None
         self._error: str | None = "no sample yet"
         self._pending_word: int | None = None
-        self._history: collections.deque[tuple[float, int, int, int]] = collections.deque(maxlen=HISTORY_SAMPLES)
         self._intervals: collections.deque[float] = collections.deque(maxlen=HISTORY_SAMPLES)
         self.source_id = uuid.uuid4().hex  # a new process means new monotonic times; clients must reload
         self._tiers = TieredHistory(
@@ -395,7 +393,6 @@ class PowerMonitor:
                 finished = self._clock()
                 with self._lock:
                     self._sample, self._error = (finished, shunts, list(bus_raw)), None
-                    self._history.append((finished, *(value >> 3 for value in shunts)))
                     if self._started_at is None:
                         self._started_at = finished
                     self._cycles += 1
@@ -505,22 +502,6 @@ class PowerMonitor:
             view["interval_ms_p99"] = round(1000 * intervals[int(len(intervals) * 0.99)], 3)
             view["interval_ms_max"] = round(1000 * intervals[-1], 3)
         return view
-
-    def recent_samples(self, count: int) -> dict[str, Any]:
-        """The newest shunt-current counts (all channels) with their read-completion times."""
-        if not 1 <= count <= MAX_SAMPLES_REQUEST:
-            raise ValueError(f"count must be 1..{MAX_SAMPLES_REQUEST}")
-        with self._lock:
-            rows = list(self._history)[-count:]
-        amps_per_count = SHUNT_LSB_V / self._config.shunt_ohm
-        signs = [-1 if channel.invert else 1 for channel in self._config.channels]
-        return {
-            "channels": [channel.id for channel in self._config.channels],
-            "amps_per_count": amps_per_count,
-            "invert": signs,
-            "time_monotonic": [row[0] for row in rows],
-            "shunt_counts": [list(row[1:]) for row in rows],
-        }
 
     def status(self) -> dict[str, Any]:
         with self._lock:

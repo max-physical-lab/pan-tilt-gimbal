@@ -15,8 +15,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from gimbalctl.hardware.fan import FanController
-from gimbalctl.hardware.fan_constants import NIDEC_PWM_GPIO, PWM_PERIOD_NS
-from gimbalctl.hardware.fan_outputs import hardware_pwm
+from gimbalctl.hardware.fan_outputs import FAN_PWM_HZ, NIDEC_PWM_GPIO, PWM_PERIOD_NS
 
 KINDS = ("motor", "host")
 MOTOR_STALL_PERCENT = 12  # bench: the Nidec fans stop at or below ~10-12 % duty
@@ -49,7 +48,6 @@ def cooling_view(kind: str, fan: dict[str, Any]) -> dict[str, Any]:
 
     keys = (
         "duty_percent", "requested_duty_percent", "failsafe", "failsafe_reason", "output_error", "settings",
-        "automatic_profile_configured",
     )
     view: dict[str, Any] = {"id": kind, "mode": MODE_NAMES.get(fan.get("mode"), fan.get("mode"))}
     view.update({key: fan.get(key) for key in keys})
@@ -65,7 +63,7 @@ def cooling_view(kind: str, fan: dict[str, Any]) -> dict[str, Any]:
     hardware = fan.get("driver") == "linux_pwm_sysfs"
     view.update(
         signal="temperature", actuator="mosfet_pwm" if hardware else "mosfet_onoff", gpio=fan.get("pin"),
-        frequency_hz=hardware_pwm().frequency_hz if hardware else None,
+        frequency_hz=FAN_PWM_HZ if hardware else None,
         stall_percent=None, fans=[],
     )
     return view

@@ -10,7 +10,6 @@ import fcntl
 import hashlib
 import json
 import logging
-import math
 import mmap
 import os
 from pathlib import Path
@@ -30,15 +29,13 @@ from urllib.request import Request, urlopen
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from gimbalctl.display.canvas import Canvas  # noqa: E402
 from gimbalctl.display.attitude import RelativeAttitudeEstimator  # noqa: E402
 from gimbalctl.display.history import HistoryBuffer  # noqa: E402
-from gimbalctl.display.layout import ScreenLayout  # noqa: E402
+from gimbalctl.display.layout import DEFAULT_LAYOUT  # noqa: E402
 from gimbalctl.display.runtime import (  # noqa: E402
     DisplayCompositor,
     changed_rectangles,
     RegionUpdateTracker,
-    default_snapshot,
     render_attitude_ticks,
 )
 from gimbalctl.display.sources import (  # noqa: E402
@@ -48,24 +45,13 @@ from gimbalctl.display.sources import (  # noqa: E402
     refreshed_attitude_snapshot,
     wait_for_imu_sample,
 )
-from gimbalctl.display.widgets import draw_dashboard  # noqa: E402
 from gimbalctl.service.release_identity import runtime_release_identity  # noqa: E402
 
 LOG = logging.getLogger("gimbal_tft_display")
 CPU_THERMAL_TYPES = {"cpu-thermal", "cpu_thermal"}
 FIRMWARE_MAGIC = b"MIPI DBI\0\0\0\0\0\0\0"
 FIRMWARE_VERSION = 1
-WIDTH = 240
-HEIGHT = 320
-PIXEL_BYTES = 5
-BACKGROUND = (7, 11, 20)
-PANEL = (16, 24, 39)
-FOREGROUND = (224, 233, 248)
-SECONDARY = (139, 154, 180)
-ACCENT = (105, 225, 194)
-WARNING = (255, 190, 86)
-ERROR = (255, 111, 124)
-RULE = (41, 54, 76)
+WIDTH, HEIGHT = DEFAULT_LAYOUT.width, DEFAULT_LAYOUT.height
 GIMBAL_URL = "http://100.99.30.38:8765/api/status"
 FAN_URL = "http://100.99.30.38:8766/api/fan/status"
 IMU_STATUS_PATH = Path("/run/pan-tilt-gimbal-imu-observer/status.json")
@@ -114,38 +100,6 @@ def encode_firmware(commands: Iterable[tuple[int, bytes]] = INIT_COMMANDS) -> by
     if len(encoded) == len(FIRMWARE_MAGIC) + 1:
         raise ValueError("at least one panel command is required")
     return bytes(encoded)
-
-
-def _motor_angle(value: Any) -> str:
-    if not isinstance(value, (int, float)) or not math.isfinite(value):
-        return "--"
-    magnitude = abs(value)
-    if magnitude < 1000:
-        return f"{value:+.1f}"
-    if magnitude < 100_000:
-        return f"{value:+.0f}"
-    if magnitude < 1_000_000:
-        return f"{value / 1000:+.1f}K"
-    return f"{value / 1_000_000:+.1f}M"
-
-
-def _axis_data(snapshot: dict[str, Any], node_id: int) -> dict[str, Any] | None:
-    axis = snapshot.get("axes", {}).get(str(node_id))
-    return axis if isinstance(axis, dict) and axis.get("online") is True else None
-
-
-def draw_status_frame(snapshot: dict[str, Any], width: int = WIDTH, height: int = HEIGHT) -> bytearray:
-    """Compose one display frame from normalized, read-only telemetry."""
-    if width <= 0 or height <= 0:
-        raise ValueError("frame dimensions must be positive")
-    canvas = Canvas(width, height)
-    draw_dashboard(canvas, snapshot, layout=ScreenLayout(width, height))
-    return canvas.rgb
-
-
-def make_rgb_frame(width: int = WIDTH, height: int = HEIGHT) -> bytearray:
-    """Create an offline-safe status frame for boot and diagnostics."""
-    return draw_status_frame(default_snapshot(), width, height)
 
 
 class _BitField(ctypes.Structure):
@@ -212,22 +166,8 @@ def pack_pixel(rgb: tuple[int, int, int], var: _FbVarInfo) -> bytes:
     return packed.to_bytes(size, byteorder="little")
 
 
-def unpack_pixel(pixel: bytes, var: _FbVarInfo) -> tuple[int, int, int]:
-    """Decode one native little-endian framebuffer pixel to RGB888."""
-    packed = int.from_bytes(pixel, byteorder="little")
-    channels = []
-    for field in (var.red, var.green, var.blue):
-        if field.length == 0:
-            channels.append(0)
-            continue
-        maximum = (1 << field.length) - 1
-        value = (packed >> field.offset) & maximum
-        channels.append((value * 255 + maximum // 2) // maximum)
-    return channels[0], channels[1], channels[2]
-
-
 def validate_framebuffer_pixel_layout(var: _FbVarInfo) -> None:
-    """Reject bit layouts the evidence reader/writer cannot faithfully decode."""
+    """Reject bit layouts the writer cannot faithfully encode."""
     for name in ("red", "green", "blue"):
         field = getattr(var, name)
         if field.length <= 0 or field.offset + field.length > var.bits_per_pixel or field.msb_right:
@@ -423,12 +363,12 @@ class FramebufferWriter:
 
     def write(
         self,
-        frame: bytes | bytearray | None = None,
+        frame: bytes | bytearray,
         *,
         scan_regions: Iterable[tuple[int, int, int, int]] | None = None,
     ) -> FramebufferWriteResult:
         started = time.monotonic()
-        rgb = make_rgb_frame(self.var.xres, self.var.yres) if frame is None else bytearray(frame)
+        rgb = bytearray(frame)
         if len(rgb) != self.var.xres * self.var.yres * 3:
             raise RuntimeError("RGB frame length does not match the visible framebuffer mode")
         if self.previous is None:
@@ -531,77 +471,6 @@ def find_tft_framebuffer(
         if framebuffer.exists():
             return framebuffer
     raise FileNotFoundError(f"no framebuffer associated with SPI device {device_hint}")
-
-
-def render_framebuffer(framebuffer: Path, frame: bytes | bytearray | None = None) -> tuple[int, int, str]:
-    """Write one status frame using the same bounded dirty-region path as live mode."""
-    with FramebufferWriter(framebuffer) as writer:
-        result = writer.write(frame)
-    return result.width, result.height, result.name
-
-
-def _validate_visible_framebuffer(var: _FbVarInfo, fixed: _FbFixInfo) -> int:
-    if (var.xres, var.yres) != (WIDTH, HEIGHT):
-        raise RuntimeError(
-            f"unexpected TFT framebuffer mode {var.xres}x{var.yres}; expected {WIDTH}x{HEIGHT}"
-        )
-    pixel_size = (var.bits_per_pixel + 7) // 8
-    if pixel_size not in (2, 3, 4):
-        raise RuntimeError(f"unsupported framebuffer pixel depth: {var.bits_per_pixel}")
-    validate_framebuffer_pixel_layout(var)
-    if fixed.line_length < (var.xoffset + var.xres) * pixel_size:
-        raise RuntimeError("framebuffer line stride is smaller than the visible display width")
-    last_byte = (var.yoffset + var.yres - 1) * fixed.line_length + (var.xoffset + var.xres) * pixel_size
-    if fixed.smem_len < last_byte or fixed.smem_len > 64 * 1024 * 1024:
-        raise RuntimeError("framebuffer memory length is invalid for its reported mode")
-    return pixel_size
-
-
-def _read_visible_framebuffer_rgb(
-    mapped: mmap.mmap,
-    var: _FbVarInfo,
-    fixed: _FbFixInfo,
-) -> bytearray:
-    """Decode the visible fbdev memory, respecting offsets, stride, and native channels."""
-    pixel_size = _validate_visible_framebuffer(var, fixed)
-    rgb = bytearray(var.xres * var.yres * 3)
-    for y in range(var.yres):
-        source_row = (y + var.yoffset) * fixed.line_length + var.xoffset * pixel_size
-        output_row = y * var.xres * 3
-        for x in range(var.xres):
-            start = source_row + x * pixel_size
-            red, green, blue = unpack_pixel(mapped[start : start + pixel_size], var)
-            target = output_row + x * 3
-            rgb[target : target + 3] = bytes((red, green, blue))
-    return rgb
-
-
-def capture_framebuffer_ppm(framebuffer: Path) -> bytes:
-    """Read the visible TFT framebuffer into an uncompressed PPM evidence image."""
-    fd = os.open(framebuffer, os.O_RDONLY | os.O_CLOEXEC)
-    try:
-        var = _FbVarInfo()
-        fixed = _FbFixInfo()
-        fcntl.ioctl(fd, FBIOGET_VSCREENINFO, var, True)
-        fcntl.ioctl(fd, FBIOGET_FSCREENINFO, fixed, True)
-        _validate_visible_framebuffer(var, fixed)
-        with mmap.mmap(fd, fixed.smem_len, access=mmap.ACCESS_READ) as mapped:
-            rgb = _read_visible_framebuffer_rgb(mapped, var, fixed)
-        return f"P6\n{var.xres} {var.yres}\n255\n".encode("ascii") + bytes(rgb)
-    finally:
-        os.close(fd)
-
-
-def write_framebuffer_capture(framebuffer: Path, output: Path) -> None:
-    payload = capture_framebuffer_ppm(framebuffer)
-    output.parent.mkdir(parents=True, exist_ok=True)
-    temporary = output.with_name(f".{output.name}.{os.getpid()}.tmp")
-    try:
-        temporary.write_bytes(payload)
-        os.chmod(temporary, 0o640)
-        os.replace(temporary, output)
-    finally:
-        temporary.unlink(missing_ok=True)
 
 
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
@@ -740,10 +609,6 @@ class JsonPoller:
             age = max(0.0, time.monotonic() - self.received) if self.received is not None else None
             return self.payload, age, self.error
 
-    def sampled_monotonic(self) -> float | None:
-        with self.lock:
-            return self.received
-
     def close(self) -> None:
         self.stop_event.set()
         if self.thread.is_alive():
@@ -866,11 +731,12 @@ class TelemetryCollector:
         self.imu_stream.start()
         configured_pan_sign = os.environ.get("GIMBAL_PAN_DIRECTION_SIGN")
         pan_sign = int(configured_pan_sign) if configured_pan_sign in {"-1", "1"} else None
-        pan_direction_verified = os.environ.get("GIMBAL_PAN_DIRECTION_VERIFIED") == "1"
+        self.pan_direction_verified = os.environ.get("GIMBAL_PAN_DIRECTION_VERIFIED") == "1"
         self.attitude_estimator = RelativeAttitudeEstimator(pan_direction_sign=pan_sign)
-        self.pan_direction_verified = pan_direction_verified
         self.pan_rate_tracker = PanRateTracker()
         self._imu_reference_source: str | None = None
+        self._imu_reference_value: tuple | None = None
+        self._history_output: tuple[float, dict[str, Any]] | None = None
         self._last_pan_sample_monotonic: float | None = None
         self._host_sample_monotonic: float | None = None
         self._host_sample: dict[str, Any] = {}
@@ -892,16 +758,16 @@ class TelemetryCollector:
     def wait_for_imu_sample(self, timeout: float) -> bool:
         return wait_for_imu_sample(self.imu_stream, timeout)
 
+    def _fold_imu_samples(self) -> None:
+        process_imu_samples(
+            self.attitude_estimator, self.imu_stream, self.pan_rate_tracker,
+            pan_direction_verified=self.pan_direction_verified,
+        )
+
     def refresh_attitude(self, snapshot: dict[str, Any]) -> dict[str, Any] | None:
         """Fold newly arrived IMU samples into the last full snapshot's attitude only."""
-        stream, estimator = getattr(self, "imu_stream", None), getattr(self, "attitude_estimator", None)
-        if stream is None or estimator is None:
-            return None
-        process_imu_samples(
-            estimator, stream, getattr(self, "pan_rate_tracker", None),
-            pan_direction_verified=getattr(self, "pan_direction_verified", False),
-        )
-        return refreshed_attitude_snapshot(snapshot, estimator, stream)
+        self._fold_imu_samples()
+        return refreshed_attitude_snapshot(snapshot, self.attitude_estimator, self.imu_stream)
 
     def collect(self) -> dict[str, Any]:
         now = time.monotonic()
@@ -945,16 +811,10 @@ class TelemetryCollector:
             can = gimbal.get("can_transport")
             can_state = can.get("state") if isinstance(can, dict) else None
             pan_axis = next((axis for axis in axes.values() if axis.get("node_id") == 1), None)
-            pan_tracker = getattr(self, "pan_rate_tracker", None)
-            if pan_tracker is not None and isinstance(pan_axis, dict) and isinstance(api_sample_monotonic, (int, float)):
-                last_pan_sample = getattr(self, "_last_pan_sample_monotonic", None)
-                if (
-                    last_pan_sample is None
-                    or api_sample_monotonic - last_pan_sample >= 0.05
-                ):
-                    pan_tracker.update(
-                        pan_axis.get("platform_angle_degrees"), api_sample_monotonic
-                    )
+            if isinstance(pan_axis, dict) and isinstance(api_sample_monotonic, (int, float)):
+                last = self._last_pan_sample_monotonic
+                if last is None or api_sample_monotonic - last >= 0.05:
+                    self.pan_rate_tracker.update(pan_axis.get("platform_angle_degrees"), api_sample_monotonic)
                     self._last_pan_sample_monotonic = api_sample_monotonic
 
         fan_doc, fan_age, fan_error = self.fan.snapshot()
@@ -964,35 +824,14 @@ class TelemetryCollector:
             and isinstance(fan_age, (int, float))
             and fan_age <= 3.0
         )
-        fan_mode = fan_data.get("mode") if fan_fresh else None
-        fan_driver = fan_data.get("driver") if fan_fresh else None
-        fan_duty_percent = fan_data.get("duty_percent") if fan_fresh else None
-        fan_failsafe = fan_data.get("failsafe") is True if fan_fresh else None
-        fan_over_target = fan_data.get("over_target") is True if fan_fresh else None
-        legacy_gpio_fan = (
-            fan_fresh
-            and fan_data.get("mode") == "gpio_controlled"
-            and fan_data.get("software_controlled") is True
-        )
-        if legacy_gpio_fan:
-            # Older Lyra service exposes a verified digital GPIO switch only.
-            # Report the level truthfully; never render it as PWM capability.
-            fan_mode = "gpio"
-            fan_driver = "gpio_on_off"
-            enabled = fan_data.get("enabled")
-            fan_duty_percent = 100.0 if enabled is True else 0.0 if enabled is False else None
-            fan_failsafe = False
-            fan_over_target = False
-        fan_output_error = (
-            fan_fresh and (
-                fan_data.get("output_configured") is not True
-                or bool(fan_data.get("output_error"))
-            )
-        ) if fan_fresh else None
-        if fan_mode not in {"auto", "on", "off", "gpio"}:
-            fan_mode = None
+        fan = fan_data if fan_fresh else {}
+        fan_mode = fan.get("mode") if fan.get("mode") in {"auto", "on", "off"} else None
+        fan_duty_percent = fan.get("duty_percent")
         if isinstance(fan_duty_percent, bool) or not isinstance(fan_duty_percent, (int, float)):
             fan_duty_percent = None
+        fan_output_error = (
+            fan.get("output_configured") is not True or bool(fan.get("output_error"))
+        ) if fan_fresh else None
         try:
             imu_doc = json.loads(self.imu_status_path.read_text(encoding="utf-8"))
         except (OSError, ValueError, json.JSONDecodeError):
@@ -1013,126 +852,88 @@ class TelemetryCollector:
             and recorded_age >= 0
             else None
         )
-        imu_fresh = (
-            isinstance(latest, dict)
-            and imu_doc.get("state") == "sampling_52hz"
-            and latest.get("gyro_data_fresh") is True
-            and latest.get("accel_data_fresh") is True
-            and isinstance(imu_age, (int, float))
-            and imu_age <= SOURCE_MAX_AGE_SECONDS
-        )
-        imu_error = "unavailable"
         observer_fresh = (
             isinstance(latest, dict)
             and imu_doc.get("state") == "sampling_52hz"
             and isinstance(imu_age, (int, float))
             and imu_age <= SOURCE_MAX_AGE_SECONDS
         )
+        imu_fresh = (
+            observer_fresh
+            and latest.get("gyro_data_fresh") is True
+            and latest.get("accel_data_fresh") is True
+        )
         metrics = latest.get("metrics", {}) if isinstance(latest, dict) else {}
         system = health if health_fresh else {}
-        if not hasattr(self, "_host_sample_monotonic"):
-            self._host_sample_monotonic = None
-            self._host_sample = {}
         if self._host_sample_monotonic is None or now - self._host_sample_monotonic >= 1.0:
             self._host_sample = self.host.sample()
             self._host_sample_monotonic = now
-            history_store = getattr(self, "histories", None)
-            if history_store is None:
-                self.histories = history_store = {
-                    key: HistoryBuffer(120, 180)
-                    for key in ("cpu_percent", "temperature_c", "memory_percent", "load_1m")
-                }
-            for key, history in history_store.items():
+            for key, history in self.histories.items():
                 history.append(now, self._host_sample.get(key))
         host = self._host_sample
 
-        stream = getattr(self, "imu_stream", None)
-        estimator = getattr(self, "attitude_estimator", None)
-        tracker = getattr(self, "pan_rate_tracker", None)
-        stream_status = stream.status() if stream is not None else None
-        if estimator is not None and stream is not None:
-            observer_stream = imu_doc.get("stream") if isinstance(imu_doc.get("stream"), dict) else {}
-            baseline_valid = imu_doc.get("baseline_valid") is True and observer_fresh
-            reference_source = stream_status.source_id if stream_status else None
-            reference_value = imu_doc.get("baseline_gravity_g") if baseline_valid else None
-            reference_key = tuple(reference_value) if isinstance(reference_value, list) else None
-            reference_changed = reference_key != getattr(self, "_imu_reference_value", None)
-            if not baseline_valid:
-                if estimator.gravity_reference is not None:
-                    estimator.set_reference(None, None)
-                self._imu_reference_source = None
-                self._imu_reference_value = None
-            elif reference_source and (
-                reference_source != getattr(self, "_imu_reference_source", None)
-                or estimator.gravity_reference is None
-                or reference_changed
-            ):
-                estimator.set_reference(
-                    reference_value,
-                    None,
-                )
-                self._imu_reference_source = reference_source
-                self._imu_reference_value = reference_key
-            process_imu_samples(
-                estimator, stream, tracker,
-                pan_direction_verified=getattr(self, "pan_direction_verified", False),
-            )
-            attitude = estimator.snapshot(now)
-            # A valid observer baseline without a usable gravity vector is a producer
-            # contract break, not an ordinary "still calibrating" state.
-            attitude_reason = (
-                "baseline_gravity_missing"
-                if baseline_valid and estimator.gravity_reference is None
-                else attitude.reason
-            )
-            imu_error = imu_source_error(stream_status, observer_fresh, attitude.quality)
-            imu_result = {
-                "fresh": attitude.quality in {"fresh", "degraded"},
-                "observer_fresh": observer_fresh,
-                "baseline_valid": baseline_valid,
-                "metrics": metrics if imu_fresh else {},
-                "classification": latest.get("classification") if observer_fresh and isinstance(latest, dict) else None,
-                "attitude": {
-                    "roll_degrees": attitude.roll_degrees,
-                    "pitch_degrees": attitude.pitch_degrees,
-                    "quality": attitude.quality,
-                    "reason": attitude_reason,
-                    "age_seconds": attitude.age_seconds,
-                    "sample_rate_hz": attitude.rate_hz,
-                    "sequence": attitude.sequence,
-                    "dropped_samples": attitude.dropped_samples,
-                    "local_queue_drops": stream_status.dropped_local_samples if stream_status else 0,
-                    "received_samples": stream_status.received_samples if stream_status else 0,
-                    "queue_depth": stream.samples.qsize(),
-                    "stream_connected": stream_status.connected if stream_status else False,
-                    "stream_reconnects": stream_status.reconnects if stream_status else 0,
-                    "stream_error": stream_status.error if stream_status else "unavailable",
-                    "observer_stream_sequence": observer_stream.get("sequence"),
-                    "observer_stream_gyro_rate_hz": observer_stream.get("gyro_rate_hz"),
-                    "observer_stream_accel_rate_hz": observer_stream.get("accel_rate_hz"),
-                    "observer_stream_gyro_gap_estimate": observer_stream.get("gyro_gap_estimate"),
-                    "observer_stream_accel_gap_estimate": observer_stream.get("accel_gap_estimate"),
-                    "pan_compensated": attitude.pan_compensated,
-                    "gyro_bias_applied": False,
-                },
-            }
-        else:
-            imu_error = imu_source_error(None, observer_fresh, "unavailable")
-            imu_result = {
-                "fresh": imu_fresh,
-                "observer_fresh": imu_fresh,
-                "baseline_valid": bool(imu_doc.get("baseline_valid")) if imu_fresh else False,
-                "metrics": metrics if imu_fresh else {},
-                "classification": latest.get("classification") if imu_fresh and isinstance(latest, dict) else None,
-                "attitude": {
-                    "roll_degrees": None,
-                    "pitch_degrees": None,
-                    "quality": "unavailable",
-                    "reason": "stream_not_started",
-                },
-            }
+        stream_status = self.imu_stream.status()
+        observer_stream = imu_doc.get("stream") if isinstance(imu_doc.get("stream"), dict) else {}
+        baseline_valid = imu_doc.get("baseline_valid") is True and observer_fresh
+        reference_source = stream_status.source_id
+        reference_value = imu_doc.get("baseline_gravity_g") if baseline_valid else None
+        reference_key = tuple(reference_value) if isinstance(reference_value, list) else None
+        estimator = self.attitude_estimator
+        if not baseline_valid:
+            if estimator.gravity_reference is not None:
+                estimator.set_reference(None, None)
+            self._imu_reference_source = None
+            self._imu_reference_value = None
+        elif reference_source and (
+            reference_source != self._imu_reference_source
+            or estimator.gravity_reference is None
+            or reference_key != self._imu_reference_value
+        ):
+            estimator.set_reference(reference_value, None)
+            self._imu_reference_source = reference_source
+            self._imu_reference_value = reference_key
+        self._fold_imu_samples()
+        attitude = estimator.snapshot(now)
+        # A valid observer baseline without a usable gravity vector is a producer
+        # contract break, not an ordinary "still calibrating" state.
+        attitude_reason = (
+            "baseline_gravity_missing"
+            if baseline_valid and estimator.gravity_reference is None
+            else attitude.reason
+        )
+        imu_error = imu_source_error(stream_status, observer_fresh, attitude.quality)
+        imu_result = {
+            "fresh": attitude.quality in {"fresh", "degraded"},
+            "observer_fresh": observer_fresh,
+            "baseline_valid": baseline_valid,
+            "metrics": metrics if imu_fresh else {},
+            "classification": latest.get("classification") if observer_fresh else None,
+            "attitude": {
+                "roll_degrees": attitude.roll_degrees,
+                "pitch_degrees": attitude.pitch_degrees,
+                "quality": attitude.quality,
+                "reason": attitude_reason,
+                "age_seconds": attitude.age_seconds,
+                "sample_rate_hz": attitude.rate_hz,
+                "sequence": attitude.sequence,
+                "dropped_samples": attitude.dropped_samples,
+                "local_queue_drops": stream_status.dropped_local_samples,
+                "received_samples": stream_status.received_samples,
+                "queue_depth": self.imu_stream.samples.qsize(),
+                "stream_connected": stream_status.connected,
+                "stream_reconnects": stream_status.reconnects,
+                "stream_error": stream_status.error,
+                "observer_stream_sequence": observer_stream.get("sequence"),
+                "observer_stream_gyro_rate_hz": observer_stream.get("gyro_rate_hz"),
+                "observer_stream_accel_rate_hz": observer_stream.get("accel_rate_hz"),
+                "observer_stream_gyro_gap_estimate": observer_stream.get("gyro_gap_estimate"),
+                "observer_stream_accel_gap_estimate": observer_stream.get("accel_gap_estimate"),
+                "pan_compensated": attitude.pan_compensated,
+                "gyro_bias_applied": False,
+            },
+        }
         history_width = 166
-        cached = getattr(self, "_history_output", None)
+        cached = self._history_output
         if cached is not None and now - cached[0] < HISTORY_BUCKET_REFRESH_SECONDS:
             history_output = cached[1]
         else:
@@ -1142,7 +943,7 @@ class TelemetryCollector:
                     {"minimum": bucket.minimum, "maximum": bucket.maximum, "gap": bucket.gap}
                     for bucket in history.buckets(history_width, end_monotonic=now)
                 ]
-                for key, history in getattr(self, "histories", {}).items()
+                for key, history in self.histories.items()
             }
             self._history_output = (now, history_output)
         return {
@@ -1152,11 +953,11 @@ class TelemetryCollector:
             "can_state": can_state if isinstance(can_state, str) else None,
             "axes": axes,
             "fan_mode": fan_mode,
-            "fan_driver": fan_driver,
+            "fan_driver": fan.get("driver"),
             "fan_duty_percent": fan_duty_percent,
-            "fan_failsafe": fan_failsafe,
+            "fan_failsafe": fan.get("failsafe") is True if fan_fresh else None,
             "fan_output_error": fan_output_error,
-            "fan_over_target": fan_over_target,
+            "fan_over_target": fan.get("over_target") is True if fan_fresh else None,
             "imu": imu_result,
             "host": host,
             "history": history_output,
@@ -1197,17 +998,8 @@ def write_status_snapshot(path: Path, payload: dict[str, Any]) -> None:
         temporary.unlink(missing_ok=True)
 
 
-def run_monitor(
-    interval: float,
-    device_hint: str,
-    gimbal_url: str,
-    fan_url: str,
-    imu_status_path: Path,
-    display_status_path: Path,
-    imu_stream_url: str = IMU_STREAM_URL,
-    attitude_interval: float = ATTITUDE_MIN_INTERVAL_S,
-) -> int:
-    collector = TelemetryCollector(gimbal_url, fan_url, imu_status_path, imu_stream_url)
+def run_monitor(interval: float, device_hint: str) -> int:
+    collector = TelemetryCollector()
     stop_event = threading.Event()
     old_handlers = {}
     for signum in (signal.SIGTERM, signal.SIGINT):
@@ -1220,7 +1012,7 @@ def run_monitor(
     last_mirror_attempt_monotonic: float | None = None
     mirror_has_unpublished_changes = True
     mirror_metadata: dict[str, Any] | None = None
-    compositor = DisplayCompositor(attitude_refresh_seconds=attitude_interval)
+    compositor = DisplayCompositor(attitude_refresh_seconds=ATTITUDE_MIN_INTERVAL_S)
     attitude_fast_frames = 0
     region_updates = RegionUpdateTracker()
     runtime_release = runtime_release_identity()
@@ -1328,14 +1120,14 @@ def run_monitor(
                     last_error = message
             snapshot["display"] = display
             try:
-                write_status_snapshot(display_status_path, snapshot)
+                write_status_snapshot(DISPLAY_STATUS_PATH, snapshot)
             except OSError as error:
                 LOG.error("cannot write display snapshot: %s", error)
             deadline = started + interval
             if display.get("state") == "rendered" and writer is not None:
                 try:
                     attitude_fast_frames += render_attitude_ticks(
-                        collector, compositor, writer, snapshot, deadline, stop_event, attitude_interval
+                        collector, compositor, writer, snapshot, deadline, stop_event, ATTITUDE_MIN_INTERVAL_S
                     )
                 except (OSError, RuntimeError) as error:
                     LOG.warning("attitude fast path stopped: %s", error)
@@ -1349,21 +1141,6 @@ def run_monitor(
         for signum, previous in old_handlers.items():
             signal.signal(signum, previous)
     return 0
-
-
-def wait_and_render(timeout: float, interval: float, device_hint: str) -> None:
-    deadline = time.monotonic() + timeout
-    last_error: OSError | None = None
-    while time.monotonic() < deadline:
-        try:
-            framebuffer = find_tft_framebuffer(device_hint=device_hint)
-            width, height, name = render_framebuffer(framebuffer)
-            LOG.info("rendered status frame to %s (%s, %dx%d)", framebuffer, name or "DRM fbdev", width, height)
-            return
-        except (OSError, RuntimeError) as error:
-            last_error = error if isinstance(error, OSError) else OSError(str(error))
-            time.sleep(interval)
-    raise RuntimeError(f"TFT framebuffer did not become usable within {timeout:g}s: {last_error}")
 
 
 def build_init_file(path: Path) -> None:
@@ -1383,27 +1160,9 @@ def main(argv: list[str] | None = None) -> int:
     subparsers = parser.add_subparsers(dest="command", required=True)
     build = subparsers.add_parser("build-init", help="write kernel MIPI DBI panel init firmware")
     build.add_argument("output", type=Path)
-    capture = subparsers.add_parser("capture", help="capture the current TFT framebuffer as a PPM image")
-    capture.add_argument("--output", type=Path, required=True)
-    capture.add_argument("--device-hint", default="spi0.0")
-    render = subparsers.add_parser("render", help="paint one offline-safe frame on the ST7789 framebuffer")
-    render.add_argument("--timeout", type=float, default=45.0)
-    render.add_argument("--interval", type=float, default=1.0)
-    render.add_argument("--device-hint", default="spi0.0")
-    render.add_argument("--log-level", choices=("DEBUG", "INFO", "WARNING", "ERROR"), default="INFO")
     monitor = subparsers.add_parser("monitor", help="continuously show read-only system telemetry")
     monitor.add_argument("--interval", type=float, default=1.0)
     monitor.add_argument("--device-hint", default="spi0.0")
-    monitor.add_argument(
-        "--attitude-interval", type=float, default=ATTITUDE_MIN_INTERVAL_S,
-        help="minimum seconds between attitude-only redraws between full collects",
-    )
-    monitor.add_argument("--gimbal-url", default=GIMBAL_URL)
-    monitor.add_argument("--fan-url", default=FAN_URL)
-    monitor.add_argument("--imu-status", type=Path, default=IMU_STATUS_PATH)
-    monitor.add_argument("--imu-stream-url", default=IMU_STREAM_URL)
-    monitor.add_argument("--display-status", type=Path, default=DISPLAY_STATUS_PATH)
-    monitor.add_argument("--log-level", choices=("DEBUG", "INFO", "WARNING", "ERROR"), default="INFO")
     args = parser.parse_args(argv)
 
     if args.command == "build-init":
@@ -1411,34 +1170,10 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Wrote {len(encode_firmware())} bytes of ST7789 initialization firmware to {args.output}")
         return 0
 
-    if args.command == "capture":
-        framebuffer = find_tft_framebuffer(device_hint=args.device_hint)
-        write_framebuffer_capture(framebuffer, args.output)
-        print(f"Captured {framebuffer} to {args.output}")
-        return 0
-
-    logging.basicConfig(level=getattr(logging, args.log_level), format="%(levelname)s: %(message)s")
-    if args.command == "monitor":
-        if args.interval < 0.05:
-            parser.error("--interval must be at least 0.05 seconds")
-        if args.attitude_interval < 0.01:
-            parser.error("--attitude-interval must be at least 0.01 seconds")
-        return run_monitor(
-            args.interval,
-            args.device_hint,
-            args.gimbal_url,
-            args.fan_url,
-            args.imu_status,
-            args.display_status,
-            args.imu_stream_url,
-            args.attitude_interval,
-        )
-    try:
-        wait_and_render(args.timeout, args.interval, args.device_hint)
-    except (OSError, RuntimeError) as error:
-        LOG.error("%s", error)
-        return 1
-    return 0
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
+    if args.interval < 0.05:
+        parser.error("--interval must be at least 0.05 seconds")
+    return run_monitor(args.interval, args.device_hint)
 
 
 if __name__ == "__main__":

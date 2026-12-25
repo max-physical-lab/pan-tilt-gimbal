@@ -2,7 +2,10 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 import gimbal_fan_failsafe
+from gimbalctl.hardware import fan_outputs
 from gimbalctl.hardware.gpio import GpioError
 
 
@@ -16,10 +19,11 @@ def test_failsafe_requests_full_cooling(monkeypatch, capsys) -> None:
             return duty
 
     monkeypatch.setattr(gimbal_fan_failsafe, "default_fan_output", Output)
+    monkeypatch.setattr(gimbal_fan_failsafe, "nidec_full_output", lambda: requested.append(255) or 255)
 
     assert gimbal_fan_failsafe.main() == 0
-    assert requested == [255]
-    assert "255" in capsys.readouterr().out
+    assert requested == [255, 255]  # both fan groups
+    assert "Nidec pair: output=255" in capsys.readouterr().out
 
 
 def test_failsafe_reports_unavailable_driver(monkeypatch, capsys) -> None:
@@ -29,9 +33,33 @@ def test_failsafe_reports_unavailable_driver(monkeypatch, capsys) -> None:
             raise GpioError("PWM driver unavailable")
 
     monkeypatch.setattr(gimbal_fan_failsafe, "default_fan_output", Output)
+    monkeypatch.setattr(gimbal_fan_failsafe, "nidec_full_output", lambda: 255)
 
     assert gimbal_fan_failsafe.main() == 1
-    assert "PWM driver unavailable" in capsys.readouterr().err
+    out = capsys.readouterr()
+    assert "PWM driver unavailable" in out.err
+    assert "Nidec pair: output=255" in out.out  # one group failing does not skip the other
+
+
+def test_nidec_failsafe_powers_the_fans_even_without_the_pwm_driver(monkeypatch) -> None:
+    switched: list[bool] = []
+
+    class Gate:
+        def __init__(self, pin: int) -> None:
+            pass
+
+        def set(self, enabled: bool):
+            switched.append(enabled)
+            return type("State", (), {"logical_on": enabled})()
+
+    def no_driver(**kwargs):
+        raise GpioError("pwm-gpio overlay missing")
+
+    monkeypatch.setattr(fan_outputs, "PinctrlLine", Gate)
+    monkeypatch.setattr(fan_outputs, "PwmSysfsOutput", no_driver)
+    with pytest.raises(GpioError, match="overlay"):
+        fan_outputs.nidec_full_output()
+    assert switched == [True]
 
 
 def test_failsafe_leaves_the_fans_alone_during_shutdown(monkeypatch, capsys) -> None:
@@ -42,7 +70,7 @@ def test_failsafe_leaves_the_fans_alone_during_shutdown(monkeypatch, capsys) -> 
     monkeypatch.setattr(gimbal_fan_failsafe, "default_fan_output", Output)
     monkeypatch.setattr(gimbal_fan_failsafe, "system_is_shutting_down", lambda: True)
 
-    assert gimbal_fan_failsafe.main(["--all"]) == 0
+    assert gimbal_fan_failsafe.main() == 0
     assert "shutting down" in capsys.readouterr().out
 
 
@@ -69,10 +97,9 @@ def test_systemd_runs_full_cooling_failsafe_when_api_stops() -> None:
         Path(__file__).parents[2] / "deploy" / "units" / "pan-tilt-gimbal-fan-api.service"
     ).read_text(encoding="utf-8")
 
-    assert "ExecStopPost=/usr/bin/python3 /opt/pan-tilt-gimbal/current/tools/gimbal_fan_failsafe.py --all" in service
+    assert "ExecStopPost=/usr/bin/python3 /opt/pan-tilt-gimbal/current/tools/gimbal_fan_failsafe.py\n" in service
     assert "PrivateDevices=true" not in service
     assert "SupplementaryGroups=gpio" in service
-    assert "Environment=GIMBAL_FAN_OUTPUT=hardware_pwm" in service
     assert "User=root" in service
     assert "CapabilityBoundingSet=" in service
     assert "RestrictAddressFamilies=AF_INET AF_UNIX" in service

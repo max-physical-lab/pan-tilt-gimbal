@@ -43,7 +43,7 @@ def test_swapping_pwm_and_tach_pins_is_a_one_line_config_change(tmp_path: Path) 
     path = tmp_path / "pins.json"
     path.write_text(json.dumps({**VALID, "nidec_pwm": 23, "nidec_tach": 18}))
     code = (
-        "from gimbalctl.hardware import fan;"
+        "from gimbalctl.hardware import fan_outputs as fan;"
         "print(fan.NIDEC_PWM_GPIO, fan.NIDEC_TACH_GPIO, fan.NIDEC_POWER_GPIO)"
     )
     result = subprocess.run(

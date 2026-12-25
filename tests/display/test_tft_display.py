@@ -11,12 +11,52 @@ import time
 
 import pytest
 
+from gimbalctl.display.canvas import Canvas
+from gimbalctl.display.widgets import ERROR, draw_dashboard
+
 _MODULE_PATH = Path(__file__).parents[2] / "tools" / "gimbal_tft_display.py"
 _SPEC = importlib.util.spec_from_file_location("gimbal_tft_display", _MODULE_PATH)
 assert _SPEC is not None and _SPEC.loader is not None
 display = importlib.util.module_from_spec(_SPEC)
 sys.modules[_SPEC.name] = display
 _SPEC.loader.exec_module(display)
+
+
+def rendered_texts(snapshot: dict) -> list[tuple[str, tuple]]:
+    """Every (text, colour) the dashboard draws for one snapshot."""
+    captured = []
+
+    class RecordingCanvas(Canvas):
+        def text(self, x, y, text, color, scale=1):
+            captured.append((text, color))
+            super().text(x, y, text, color, scale)
+
+    draw_dashboard(RecordingCanvas(display.WIDTH, display.HEIGHT), snapshot)
+    return captured
+
+
+def bare_collector() -> "display.TelemetryCollector":
+    """A collector without pollers, threads or a real IMU stream."""
+    collector = object.__new__(display.TelemetryCollector)
+    collector.imu_stream = SimpleNamespace(
+        status=lambda: SimpleNamespace(
+            source_id=None, connected=False, error=None,
+            dropped_local_samples=0, received_samples=0, reconnects=0,
+        ),
+        drain=lambda: [],
+        samples=SimpleNamespace(qsize=lambda: 0),
+    )
+    collector.attitude_estimator = display.RelativeAttitudeEstimator()
+    collector.pan_rate_tracker = display.PanRateTracker()
+    collector.pan_direction_verified = False
+    collector._imu_reference_source = None
+    collector._imu_reference_value = None
+    collector._history_output = None
+    collector._last_pan_sample_monotonic = None
+    collector._host_sample_monotonic = None
+    collector._host_sample = {}
+    collector.histories = {}
+    return collector
 
 
 def parse_commands(firmware: bytes) -> list[tuple[int, bytes]]:
@@ -99,48 +139,8 @@ def test_init_encoder_rejects_invalid_commands() -> None:
         display.encode_firmware(())
 
 
-def test_status_frame_is_centered_and_uses_only_expected_colors() -> None:
-    frame = display.make_rgb_frame()
-    assert len(frame) == display.WIDTH * display.HEIGHT * 3
-    colors = {tuple(frame[i : i + 3]) for i in range(0, len(frame), 3)}
-    assert display.BACKGROUND in colors
-    assert display.PANEL in colors
-    assert display.FOREGROUND in colors
-    assert display.ACCENT in colors
-    assert display.WARNING in colors
-    assert tuple(frame[0:3]) == display.PANEL
-
-
-def test_offline_axis_values_are_unavailable_not_zero() -> None:
-    snapshot = {
-        "clock": "12:34:56",
-        "motor_power": None,
-        "can_state": None,
-        "fan_mode": None,
-        "fan_duty_percent": None,
-        "fan_failsafe": False,
-        "fan_output_error": False,
-        "fan_over_target": False,
-        "axes": {"1": {"online": False, "encoder_cumulative_degrees": 0.0}},
-        "imu": {"fresh": False},
-        "host": {},
-        "ages": {},
-    }
-    assert display._axis_data(snapshot, 1) is None
-    frame = display.draw_status_frame(snapshot)
-    assert len(frame) == display.WIDTH * display.HEIGHT * 3
-
-
-def test_status_labels_gpio_outputs_and_unavailable_axes_explicitly(monkeypatch) -> None:
-    captured = []
-
-    class RecordingCanvas(display.Canvas):
-        def text(self, x, y, text, color, scale=1):
-            captured.append(text)
-            super().text(x, y, text, color, scale)
-
-    monkeypatch.setattr(display, "Canvas", RecordingCanvas)
-    display.draw_status_frame({
+def test_status_labels_gpio_outputs_and_unavailable_axes_explicitly() -> None:
+    captured = rendered_texts({
         "clock": "12:34:56",
         "motor_power": True,
         "can_state": "ready",
@@ -155,19 +155,13 @@ def test_status_labels_gpio_outputs_and_unavailable_axes_explicitly(monkeypatch)
         "host": {},
         "ages": {},
     })
+    captured = [text for text, _color in captured]
 
     assert "MOT EN ON" in captured and "CAN OK" in captured
     assert "FAN AUTO PWM 45%!" in captured
     assert "TILT" in captured
     assert "BASE TILT" in captured
     assert "12:34" in captured
-
-
-def test_multi_turn_angle_format_stays_compact_and_rejects_nonfinite_values() -> None:
-    assert display._motor_angle(-212.123) == "-212.1"
-    assert display._motor_angle(2345.6) == "+2346"
-    assert display._motor_angle(123456.0) == "+123.5K"
-    assert display._motor_angle(float("nan")) == "--"
 
 
 def test_frame_diff_scans_only_merged_canvas_damage_regions() -> None:
@@ -215,16 +209,8 @@ def test_host_sampler_finds_cpu_sensor_by_type_not_zone_number(tmp_path) -> None
     assert sampler.sample()["temperature_c"] == 42.1
 
 
-def test_fan_failsafe_is_carried_to_tft_as_a_warning(tmp_path, monkeypatch) -> None:
-    captured = []
-
-    class RecordingCanvas(display.Canvas):
-        def text(self, x, y, text, color, scale=1):
-            captured.append((text, color))
-            super().text(x, y, text, color, scale)
-
-    monkeypatch.setattr(display, "Canvas", RecordingCanvas)
-    display.draw_status_frame({
+def test_fan_failsafe_is_carried_to_tft_as_a_warning(tmp_path) -> None:
+    captured = rendered_texts({
         "motor_power": None,
         "can_state": None,
         "fan_mode": "auto",
@@ -237,19 +223,11 @@ def test_fan_failsafe_is_carried_to_tft_as_a_warning(tmp_path, monkeypatch) -> N
         "ages": {},
     })
 
-    assert any("FAN AUTO PWM 100%!" in text and color == display.ERROR for text, color in captured)
+    assert any("FAN AUTO PWM 100%!" in text and color == ERROR for text, color in captured)
 
 
-def test_fan_output_failure_is_not_rendered_as_a_valid_duty(tmp_path, monkeypatch) -> None:
-    captured = []
-
-    class RecordingCanvas(display.Canvas):
-        def text(self, x, y, text, color, scale=1):
-            captured.append((text, color))
-            super().text(x, y, text, color, scale)
-
-    monkeypatch.setattr(display, "Canvas", RecordingCanvas)
-    display.draw_status_frame({
+def test_fan_output_failure_is_not_rendered_as_a_valid_duty(tmp_path) -> None:
+    captured = rendered_texts({
         "motor_power": None,
         "can_state": None,
         "fan_mode": "auto",
@@ -263,7 +241,7 @@ def test_fan_output_failure_is_not_rendered_as_a_valid_duty(tmp_path, monkeypatc
         "ages": {},
     })
 
-    assert any("FAN ERR" in text and color == display.ERROR for text, color in captured)
+    assert any("FAN ERR" in text and color == ERROR for text, color in captured)
 
 
 def test_imu_error_reports_stream_failure_even_when_observer_status_is_fresh() -> None:
@@ -314,7 +292,7 @@ def test_live_snapshot_uses_fresh_motor_fan_imu_and_health_data(tmp_path) -> Non
         }),
         encoding="utf-8",
     )
-    collector = object.__new__(display.TelemetryCollector)
+    collector = bare_collector()
     collector.gimbal = Source(
         {
             "status": "ok",
@@ -353,59 +331,8 @@ def test_live_snapshot_uses_fresh_motor_fan_imu_and_health_data(tmp_path) -> Non
     assert snapshot["undervoltage"] is False
 
 
-def test_legacy_gpio_fan_is_not_mislabeled_as_pwm_or_output_error(tmp_path, monkeypatch) -> None:
-    class Source:
-        def __init__(self, payload):
-            self.payload = payload
-
-        def snapshot(self):
-            return self.payload, 0.1, None
-
-    imu_path = tmp_path / "imu.json"
-    imu_path.write_text("{}\n", encoding="utf-8")
-    collector = object.__new__(display.TelemetryCollector)
-    collector.gimbal = Source({"status": "ok", "gimbal": {}})
-    collector.fan = Source({
-        "status": "ok",
-        "fan": {
-            "enabled": True,
-            "mode": "gpio_controlled",
-            "software_controlled": True,
-            "output_configured": True,
-        },
-    })
-    collector.imu_status_path = imu_path
-    collector.host = type("Host", (), {"sample": lambda self: {}})()
-
-    snapshot = collector.collect()
-    captured = []
-
-    class RecordingCanvas(display.Canvas):
-        def text(self, x, y, text, color, scale=1):
-            captured.append((text, color))
-            super().text(x, y, text, color, scale)
-
-    monkeypatch.setattr(display, "Canvas", RecordingCanvas)
-    display.draw_status_frame(snapshot)
-
-    assert snapshot["fan_mode"] == "gpio"
-    assert snapshot["fan_driver"] == "gpio_on_off"
-    assert snapshot["fan_duty_percent"] == 100.0
-    assert snapshot["fan_output_error"] is False
-    assert any("FAN GPIO ON" in text for text, _color in captured)
-    assert not any("FAN AUTO" in text or "FAN ERR" in text for text, _color in captured)
-
-
-def test_digital_auto_fan_is_shown_as_gpio_state_not_pwm_percent(monkeypatch) -> None:
-    captured = []
-
-    class RecordingCanvas(display.Canvas):
-        def text(self, x, y, text, color, scale=1):
-            captured.append(text)
-            super().text(x, y, text, color, scale)
-
-    monkeypatch.setattr(display, "Canvas", RecordingCanvas)
-    display.draw_status_frame({
+def test_digital_auto_fan_is_shown_as_gpio_state_not_pwm_percent() -> None:
+    captured = rendered_texts({
         "clock": "12:34:56",
         "motor_power": True,
         "can_state": "ready",
@@ -417,43 +344,30 @@ def test_digital_auto_fan_is_shown_as_gpio_state_not_pwm_percent(monkeypatch) ->
         "host": {},
         "ages": {},
     })
+    captured = [text for text, _color in captured]
 
     assert "MOT EN ON" in captured and "CAN OK" in captured
     assert "FAN AUTO ON" in captured
     assert not any("100%" in line for line in captured)
 
 
-def test_fan_manual_modes_are_not_rendered_with_duplicate_state_words(monkeypatch) -> None:
-    captured = []
-
-    class RecordingCanvas(display.Canvas):
-        def text(self, x, y, text, color, scale=1):
-            captured.append(text)
-            super().text(x, y, text, color, scale)
-
-    monkeypatch.setattr(display, "Canvas", RecordingCanvas)
-    display.draw_status_frame({
+def test_fan_manual_modes_are_not_rendered_with_duplicate_state_words() -> None:
+    captured = rendered_texts({
         "fan_mode": "off", "fan_driver": "gpio_on_off", "fan_duty_percent": 0,
         "axes": {}, "imu": {"attitude": {"quality": "fresh"}}, "host": {},
     })
+    captured = [text for text, _color in captured]
 
     assert "FAN OFF" in captured
     assert "FAN OFF OFF" not in captured
 
 
-def test_fan_percent_requires_a_verified_pwm_driver(monkeypatch) -> None:
-    captured = []
-
-    class RecordingCanvas(display.Canvas):
-        def text(self, x, y, text, color, scale=1):
-            captured.append(text)
-            super().text(x, y, text, color, scale)
-
-    monkeypatch.setattr(display, "Canvas", RecordingCanvas)
-    display.draw_status_frame({
+def test_fan_percent_requires_a_verified_pwm_driver() -> None:
+    captured = rendered_texts({
         "fan_mode": "auto", "fan_driver": "unknown", "fan_duty_percent": 45,
         "axes": {}, "imu": {"attitude": {"quality": "fresh"}}, "host": {},
     })
+    captured = [text for text, _color in captured]
 
     assert "FAN AUTO --" in captured
     assert not any("45%" in line for line in captured)
@@ -480,7 +394,7 @@ def test_stale_sources_do_not_present_old_values_as_live(tmp_path) -> None:
         encoding="utf-8",
     )
     os.utime(imu_path, (time.time() + 10_000, time.time() + 10_000))
-    collector = object.__new__(display.TelemetryCollector)
+    collector = bare_collector()
     collector.gimbal = Source(
         {
             "status": "ok",
@@ -529,113 +443,6 @@ def test_rgb565_channel_packing() -> None:
     assert display.pack_pixel((255, 0, 0), var) == struct.pack("<H", 0xF800)
     assert display.pack_pixel((0, 255, 0), var) == struct.pack("<H", 0x07E0)
     assert display.pack_pixel((0, 0, 255), var) == struct.pack("<H", 0x001F)
-    assert display.unpack_pixel(struct.pack("<H", 0xF800), var) == (255, 0, 0)
-    assert display.unpack_pixel(struct.pack("<H", 0x07E0), var) == (0, 255, 0)
-    assert display.unpack_pixel(struct.pack("<H", 0x001F), var) == (0, 0, 255)
-
-
-def test_framebuffer_capture_decoder_reads_rgb565_visible_area_with_offsets() -> None:
-    var = display._FbVarInfo()
-    var.xres, var.yres = display.WIDTH, display.HEIGHT
-    var.xoffset, var.yoffset = 1, 1
-    var.bits_per_pixel = 16
-    for name, offset, length in (("red", 11, 5), ("green", 5, 6), ("blue", 0, 5)):
-        field = getattr(var, name)
-        field.offset, field.length, field.msb_right = offset, length, 0
-    fixed = display._FbFixInfo()
-    fixed.line_length = (display.WIDTH + 2) * 2
-    fixed.smem_len = (display.HEIGHT + 2) * fixed.line_length
-    framebuffer = bytearray(struct.pack("<H", 0xF800) * (fixed.smem_len // 2))
-    first_visible = fixed.line_length + var.xoffset * 2
-    last_visible = (var.yoffset + var.yres - 1) * fixed.line_length + (var.xoffset + var.xres - 1) * 2
-    framebuffer[first_visible : first_visible + 2] = struct.pack("<H", 0x07E0)
-    framebuffer[last_visible : last_visible + 2] = struct.pack("<H", 0x001F)
-
-    pixels = display._read_visible_framebuffer_rgb(framebuffer, var, fixed)
-
-    assert pixels[:3] == bytes((0, 255, 0))
-    assert pixels[-3:] == bytes((0, 0, 255))
-
-
-def test_framebuffer_capture_reads_rgb565_visible_area_without_writing(tmp_path, monkeypatch) -> None:
-    framebuffer = tmp_path / "fb0"
-    framebuffer.write_bytes(b"fake framebuffer")
-    pixel_values = (0xF800, 0x07E0, 0x001F)
-    pixels = b"".join(struct.pack("<H", pixel_values[x % 3]) for y in range(display.HEIGHT) for x in range(display.WIDTH))
-    observed = {"access": None}
-    access_read = display.mmap.ACCESS_READ
-
-    class FakeMapping:
-        def __init__(self, content):
-            self.content = content
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *_args):
-            return None
-
-        def __getitem__(self, key):
-            return self.content[key]
-
-    def fake_ioctl(_fd, request, info, _mutate):
-        if request == display.FBIOGET_VSCREENINFO:
-            info.xres = display.WIDTH
-            info.yres = display.HEIGHT
-            info.bits_per_pixel = 16
-            for name, offset, length in (("red", 11, 5), ("green", 5, 6), ("blue", 0, 5)):
-                field = getattr(info, name)
-                field.offset = offset
-                field.length = length
-                field.msb_right = 0
-        elif request == display.FBIOGET_FSCREENINFO:
-            info.line_length = display.WIDTH * 2
-            info.smem_len = len(pixels)
-
-    def fake_mmap(_fd, _length, *, access):
-        observed["access"] = access
-        return FakeMapping(pixels)
-
-    monkeypatch.setattr(display.fcntl, "ioctl", fake_ioctl)
-    monkeypatch.setattr(
-        display,
-        "mmap",
-        SimpleNamespace(mmap=fake_mmap, ACCESS_READ=access_read),
-    )
-
-    image = display.capture_framebuffer_ppm(framebuffer)
-
-    header = b"P6\n240 320\n255\n"
-    assert image.startswith(header)
-    assert image[len(header) : len(header) + 9] == bytes((255, 0, 0, 0, 255, 0, 0, 0, 255))
-    assert observed["access"] == access_read
-    assert framebuffer.read_bytes() == b"fake framebuffer"
-
-
-def test_framebuffer_capture_rejects_unsupported_channel_layout(tmp_path, monkeypatch) -> None:
-    framebuffer = tmp_path / "fb0"
-    framebuffer.write_bytes(b"fake framebuffer")
-
-    def fake_ioctl(_fd, request, info, _mutate):
-        if request == display.FBIOGET_VSCREENINFO:
-            info.xres = display.WIDTH
-            info.yres = display.HEIGHT
-            info.bits_per_pixel = 16
-            for name, offset, length, msb_right in (
-                ("red", 11, 5, 0), ("green", 5, 6, 0), ("blue", 0, 5, 1)
-            ):
-                field = getattr(info, name)
-                field.offset = offset
-                field.length = length
-                field.msb_right = msb_right
-        elif request == display.FBIOGET_FSCREENINFO:
-            info.line_length = display.WIDTH * 2
-            info.smem_len = display.WIDTH * display.HEIGHT * 2
-
-    monkeypatch.setattr(display.fcntl, "ioctl", fake_ioctl)
-
-    with pytest.raises(RuntimeError, match="unsupported framebuffer blue channel layout"):
-        display.capture_framebuffer_ppm(framebuffer)
 
 
 def test_xrgb8888_channel_packing() -> None:

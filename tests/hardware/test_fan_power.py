@@ -4,7 +4,7 @@ import math
 
 import pytest
 
-from gimbalctl.hardware.fan_power import PowerFanSettings, PowerSmoother, power_duty_percent
+from gimbalctl.hardware.fan_curves import PowerFanSettings, PowerSmoother, power_duty_percent
 
 
 def test_defaults_are_inside_their_own_limits() -> None:

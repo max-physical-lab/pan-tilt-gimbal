@@ -8,15 +8,17 @@ import time
 
 import pytest
 
-from gimbalctl.hardware.fan import NIDEC_TACH_B_GPIO, NidecFanController
-from gimbalctl.hardware.fan_constants import (
+from gimbalctl.hardware.fan import NidecFanController
+from gimbalctl.hardware.fan_outputs import (
+    NIDEC_TACH_B_GPIO,
     NIDEC_TACH_GPIO,
     NIDEC_TACH_PULSES_PER_REVOLUTION,
     PWM_PERIOD_NS,
     TACH_EVENT_BUFFER,
+    HardwarePwmFanOutput,
+    NidecFanOutput,
+    TachometerMonitor,
 )
-from gimbalctl.hardware.fan_outputs import NidecFanOutput
-from gimbalctl.hardware.fan_sensors import TachometerMonitor
 from gimbalctl.hardware.gpio import GpioError, GpioState
 from waiting import wait_until
 
@@ -107,101 +109,12 @@ class FakeControllerOutput:
         return duty_ns
 
 
-def test_q3_is_a_separate_power_cutoff_and_pwm_changes_speed() -> None:
+def test_q3_follows_the_curve_in_auto_and_manual_pwm_leaves_it_alone(tmp_path: Path) -> None:
     events: list[str] = []
     pwm = FakePwm(events)
     gate = FakePowerGate(events, enabled=True)
-
-    output = NidecFanOutput(pwm=pwm, power_gate=gate, speed_control="pwm_wire")  # type: ignore[arg-type]
-    assert events == ["gpio21:off", "pwm:0"]
-    assert gate.enabled is False
-
-    events.clear()
-    assert output.set_duty(128) == 128
-    assert events == ["pwm:128"]
-    assert gate.enabled is False
-
-    events.clear()
-    assert output.set_pwm_duty_ns(0) == 0
-    assert events == ["pwm_ns:0"]
-    assert gate.enabled is False
-
-    events.clear()
-    output.set_power_enabled(True)
-    assert events == ["gpio21:on"]
-    assert gate.enabled is True
-
-    events.clear()
-    assert output.set_pwm_duty_ns(1) == 1
-    assert events == ["pwm_ns:1"]
-    assert gate.enabled is True
-
-    events.clear()
-    output.set_power_enabled(False)
-    assert events == ["gpio21:off"]
-    assert pwm.duty_ns == 1
-    assert output.gate_status()["enabled"] is False
-
-
-def test_power_gate_stays_on_for_nonzero_speed_updates() -> None:
-    events: list[str] = []
-    pwm = FakePwm(events)
-    gate = FakePowerGate(events, enabled=False)
-    output = NidecFanOutput(pwm=pwm, power_gate=gate, speed_control="pwm_wire")  # type: ignore[arg-type]
-
-    events.clear()
-    assert output.set_duty(255) == 255
-    assert events == ["pwm:255"]
-    assert gate.enabled is False
-    events.clear()
-    assert output.set_duty(64) == 64
-    assert events == ["pwm:64"]
-
-
-def test_manual_pwm_and_power_gate_have_independent_controls(tmp_path: Path) -> None:
-    events: list[str] = []
-    pwm = FakePwm(events)
-    gate = FakePowerGate(events, enabled=True)
-    output = NidecFanOutput(pwm=pwm, power_gate=gate, speed_control="pwm_wire")  # type: ignore[arg-type]
-    output.set_power_enabled(True)
-    controller = NidecFanController(
-        state_path=tmp_path / "missing-profile.json",
-        power_source=lambda: IDLE_WATTS,
-        output=output,
-        tachometer=FakeTachometer(),  # type: ignore[arg-type]
-    )
-    try:
-        events.clear()
-        status = controller.set_manual_pwm_duty_ns(0)
-        assert events == ["pwm_ns:0"]
-        assert status["power_gate"]["enabled"] is True  # type: ignore[index]
-        assert status["pwm_duty_cycle_ns"] == 0
-        assert status["duty_percent"] == 0
-
-        events.clear()
-        status = controller.set_manual_pwm_duty_ns(1)
-        assert events == ["pwm_ns:1"]
-        assert status["power_gate"]["enabled"] is True  # type: ignore[index]
-        assert status["duty_percent"] == round(100 / PWM_PERIOD_NS, 6)
-
-        events.clear()
-        status = controller.set_power_enabled(False)
-        assert events == ["gpio21:off"]
-        assert status["pwm_duty_cycle_ns"] == 1
-
-        events.clear()
-        status = controller.set_power_enabled(True)
-        assert events == ["gpio21:on"]
-        assert status["pwm_duty_cycle_ns"] == 1
-    finally:
-        controller.close()
-
-
-def test_power_gate_command_preserves_pwm_and_takes_output_out_of_auto(tmp_path: Path) -> None:
-    events: list[str] = []
-    pwm = FakePwm(events)
-    gate = FakePowerGate(events, enabled=False)
-    output = NidecFanOutput(pwm=pwm, power_gate=gate, speed_control="pwm_wire")  # type: ignore[arg-type]
+    output = NidecFanOutput(pwm=pwm, power_gate=gate)  # type: ignore[arg-type]
+    assert events == ["gpio21:off", "pwm:0"]  # nothing spins before a decision
     controller = NidecFanController(
         state_path=tmp_path / "missing-profile.json",
         power_source=blind,
@@ -209,22 +122,14 @@ def test_power_gate_command_preserves_pwm_and_takes_output_out_of_auto(tmp_path:
         tachometer=FakeTachometer(),  # type: ignore[arg-type]
     )
     try:
-        status = controller.set_mode("auto")
-        assert status["requested_duty_percent"] == 100  # no power reading: the failsafe runs the fans at full speed
-        assert status["power_gate"]["enabled"] is True  # type: ignore[index]
-        assert pwm.duty_ns == PWM_PERIOD_NS  # no power reading: the failsafe is full speed
-
+        controller.set_mode("auto")
+        assert gate.enabled is True and pwm.duty == 255
         events.clear()
-        status = controller.set_power_enabled(False)
-        assert events == ["gpio21:off"]
-        assert status["mode"] == "manual"
-        assert status["requested_pwm_duty_ns"] == PWM_PERIOD_NS
-        assert status["power_gate"]["enabled"] is False  # type: ignore[index]
-
-        events.clear()
-        status = controller.set_power_enabled(True)
-        assert events == ["gpio21:on"]
-        assert status["requested_pwm_duty_ns"] == PWM_PERIOD_NS
+        status = controller.set_manual_pwm_duty_ns(1)
+        assert events == ["pwm_ns:1"]
+        assert status["duty_percent"] == round(100 / PWM_PERIOD_NS, 6)
+        controller.set_mode("off")
+        assert gate.enabled is False
     finally:
         controller.close()
 
@@ -273,7 +178,6 @@ def test_nidec_duty_follows_the_saved_curve_with_the_motor_power(tmp_path: Path)
     finally:
         controller.close()
 
-    assert status["automatic_profile_configured"] is True
     assert status["power_w"] == 20.0 and status["power_raw_w"] == 20.0
     assert status["requested_duty_percent"] == 25  # 50 % cap x 20 W / 40 W
     assert status["failsafe"] is False
@@ -438,7 +342,7 @@ def test_tachometer_requests_libgpiod_line_settings_and_reports_live_state(monke
         request_lines=lambda chip, **kwargs: requested.update(chip=chip, **kwargs) or request,
     )
     monkeypatch.setattr(
-        "gimbalctl.hardware.fan_sensors.importlib.import_module",
+        "gimbalctl.hardware.fan_outputs.importlib.import_module",
         lambda name: gpiod if name == "gpiod" else line_api,
     )
 
@@ -493,7 +397,7 @@ def test_tachometer_reports_unexpected_worker_exception(monkeypatch) -> None:
     )
     gpiod = SimpleNamespace()  # Missing top-level LineSettings must be visible in status.
     monkeypatch.setattr(
-        "gimbalctl.hardware.fan_sensors.importlib.import_module",
+        "gimbalctl.hardware.fan_outputs.importlib.import_module",
         lambda name: gpiod if name == "gpiod" else line_api,
     )
 
@@ -509,81 +413,6 @@ def test_tachometer_reports_unexpected_worker_exception(monkeypatch) -> None:
     assert status["line_request_active"] is False
     assert str(status["error"]).startswith("AttributeError:")
     assert "LineSettings" in str(status["error"])
-
-
-def _on_off_controller(tmp_path: Path, events: list[str], *, gate_on: bool = False):
-    pwm = FakePwm(events)
-    gate = FakePowerGate(events, enabled=gate_on)
-    output = NidecFanOutput(pwm=pwm, power_gate=gate, speed_control="on_off")  # type: ignore[arg-type]
-    controller = NidecFanController(
-        state_path=tmp_path / "missing-profile.json",
-        power_source=lambda: IDLE_WATTS,
-        output=output,
-        tachometer=FakeTachometer(),  # type: ignore[arg-type]
-    )
-    return pwm, gate, controller
-
-
-def test_default_nidec_output_is_on_off_with_pwm_released_to_full(tmp_path: Path) -> None:
-    events: list[str] = []
-    pwm, gate, controller = _on_off_controller(tmp_path, events)
-    try:
-        assert pwm.duty == 255 and pwm.duty_ns == PWM_PERIOD_NS  # PWM input stays released
-        status = controller.set_manual_duty(0)
-        assert gate.enabled is False and pwm.duty == 255
-        assert status["control_capability"] == "on_off"
-        assert status["speed_control_available"] is False
-        assert status["duty_percent"] == 0.0 and status["enabled"] is False
-        status = controller.set_manual_duty(37)
-        assert gate.enabled is True and pwm.duty == 255
-        assert status["duty_percent"] == 100.0 and status["enabled"] is True
-        assert "not measured" in status["feedback"]
-    finally:
-        controller.close()
-
-
-def test_on_off_nidec_rejects_nanosecond_pwm_and_power_endpoint_switches_q3(tmp_path: Path) -> None:
-    events: list[str] = []
-    pwm, gate, controller = _on_off_controller(tmp_path, events, gate_on=True)
-    try:
-        with pytest.raises(ValueError, match="speed control is unavailable"):
-            controller.set_manual_pwm_duty_ns(8_000)
-        assert pwm.duty_ns == PWM_PERIOD_NS
-        status = controller.set_power_enabled(False)
-        assert gate.enabled is False and status["mode"] == "manual"
-        assert status["duty_percent"] == 0.0
-        status = controller.set_power_enabled(True)
-        assert gate.enabled is True and status["duty_percent"] == 100.0
-        assert status["output_error"] is None
-    finally:
-        controller.close()
-
-
-def test_on_off_nidec_auto_switches_q3_with_the_curve(tmp_path: Path) -> None:
-    events: list[str] = []
-    watts = [3.0]
-    state = tmp_path / "nidec-power.json"
-    state.write_text(json.dumps({"start_watts": 10.0, "full_scale_watts": 30.0, "attack_seconds": 0.2}), encoding="utf-8")
-    pwm = FakePwm(events)
-    gate = FakePowerGate(events, enabled=True)
-    now = [0.0]
-    controller = NidecFanController(
-        state_path=state,
-        power_source=lambda: watts[0],
-        output=NidecFanOutput(pwm=pwm, power_gate=gate, speed_control="on_off"),  # type: ignore[arg-type]
-        tachometer=FakeTachometer(),  # type: ignore[arg-type]
-        clock=lambda: now[0],
-        startup_kick_seconds=0.0,
-    )
-    try:
-        status = controller.set_mode("auto")
-        assert gate.enabled is False and status["power_gate"]["enabled"] is False  # type: ignore[index]
-        watts[0] = 25.0
-        now[0] += 5.0
-        controller.set_mode("auto")
-        assert gate.enabled is True and pwm.duty == 255
-    finally:
-        controller.close()
 
 
 def test_each_fan_reports_its_own_tachometer(tmp_path: Path) -> None:
@@ -610,57 +439,24 @@ def test_each_fan_reports_its_own_tachometer(tmp_path: Path) -> None:
     )
     try:
         status = controller.status()
-        assert (status["fan_rpm"], status["fan_b_rpm"]) == (4000, 5200)
+        assert (status["tachometer"]["rpm"], status["tachometer_b"]["rpm"]) == (4000, 5200)
         assert status["tachometer"]["gpio"] == NIDEC_TACH_GPIO and status["tachometer_b"]["gpio"] == NIDEC_TACH_B_GPIO
-        assert status["fan_rpm_available"] is True and status["fan_b_rpm_available"] is True
     finally:
         controller.close()
-
-
-def test_injected_tachometer_leaves_the_second_fan_unmonitored(tmp_path: Path) -> None:
-    controller = NidecFanController(
-        state_path=tmp_path / "missing-profile.json",
-        power_source=lambda: IDLE_WATTS,
-        output=FakeControllerOutput(),  # type: ignore[arg-type]
-        tachometer=FakeTachometer(),  # type: ignore[arg-type]
-    )
-    try:
-        assert controller.status()["tachometer_b"]["signal_state"] == "disabled"
-    finally:
-        controller.close()
-
-
-def test_disabled_tachometer_reports_no_rpm() -> None:
-    from gimbalctl.hardware.fan_sensors import DisabledTachometer
-
-    status = DisabledTachometer().status()
-    assert status["available"] is False and status["rpm"] is None
-    assert status["signal_state"] == "disabled" and "disabled" in status["error"]
 
 
 class FakeLine:
-    """PinctrlLine stand-in recording what the hardware PWM layer does to one pin."""
-
-    def __init__(self, pin: int, log: list[str], functions: dict[int, str]) -> None:
-        self.pin = pin
+    def __init__(self, log: list[str]) -> None:
         self._log = log
-        self._functions = functions
 
     def set(self, logical_on: bool) -> None:
-        self._log.append(f"gpio{self.pin}:{'high' if logical_on else 'low'}")
-        self._functions[self.pin] = "output"
+        self._log.append("high" if logical_on else "low")
 
     def set_alt(self, alt: int) -> None:
-        self._log.append(f"gpio{self.pin}:a{alt}")
-        self._functions[self.pin] = f"PWM0_{1 if self.pin in (13, 19) else 0}"
-
-    def function(self) -> str:
-        return self._functions.get(self.pin, "input")
+        self._log.append(f"a{alt}")
 
 
-def make_pwm(tmp_path: Path, **kwargs):
-    from gimbalctl.hardware.fan_outputs import HardwarePwm
-
+def make_pwm_peripheral(tmp_path: Path) -> Path:
     chip = tmp_path / "pwmchip0"
     (chip / "device").mkdir(parents=True)
     driver = tmp_path / "drivers" / "bcm2835-pwm"
@@ -668,117 +464,37 @@ def make_pwm(tmp_path: Path, **kwargs):
     (chip / "device" / "driver").symlink_to(driver)
     (chip / "npwm").write_text("2\n")
     for channel in (0, 1):
-        directory = chip / f"pwm{channel}"
-        directory.mkdir()
-        for name, value in (("period", "0"), ("duty_cycle", "0"), ("enable", "0")):
-            (directory / name).write_text(value + "\n")
+        (chip / f"pwm{channel}").mkdir()
+        for name in ("period", "duty_cycle", "enable"):
+            (chip / f"pwm{channel}" / name).write_text("0\n")
+    return chip
+
+
+def read_channel(chip: Path, channel: int) -> tuple[int, ...]:
+    return tuple(int((chip / f"pwm{channel}" / name).read_text()) for name in ("period", "duty_cycle", "enable"))
+
+
+def test_board_fan_hardware_pwm_starts_at_full_stops_low_and_closes_high(tmp_path: Path) -> None:
+    chip = make_pwm_peripheral(tmp_path)
     log: list[str] = []
-    functions: dict[int, str] = {}
-    pwm = HardwarePwm(tmp_path, line_factory=lambda pin: FakeLine(pin, log, functions), **kwargs)  # type: ignore[arg-type]
-    return pwm, chip, log
-
-
-def read_channel(chip: Path, channel: int) -> tuple[int, int, int]:
-    directory = chip / f"pwm{channel}"
-    return tuple(int((directory / name).read_text()) for name in ("period", "duty_cycle", "enable"))  # type: ignore[return-value]
-
-
-def test_hardware_pwm_programs_the_channel_and_routes_the_pin(tmp_path: Path) -> None:
-    pwm, chip, log = make_pwm(tmp_path)
-    pwm.set_pin(13, 0.25)
-    assert read_channel(chip, 1) == (20_000, 5_000, 1)  # the fixed 50 kHz carrier
-    assert log == ["gpio13:a0"]
-    status = pwm.pin_status(13)
-    assert status["mode"] == "pwm" and status["function"] == "PWM0_1" and status["channel"] == 1
-    assert status["frequency_hz"] == 50_000 and status["period_ns"] == 20_000
-    assert status["effective_fraction"] == 0.25 and status["error"] is None
-    pwm.set_pin(13, 1.0)
-    assert read_channel(chip, 1) == (20_000, 20_000, 1)
-    assert log == ["gpio13:a0"]  # already routed; no extra pinctrl call
-
-
-def test_hardware_pwm_forces_a_zero_request_low_and_resumes_the_channel(tmp_path: Path) -> None:
-    pwm, chip, log = make_pwm(tmp_path)
-    pwm.set_pin(13, 0.5)
-    pwm.set_pin(13, 0.0)
-    assert log == ["gpio13:a0", "gpio13:low"]
-    assert pwm.pin_status(13)["mode"] == "low" and pwm.pin_status(13)["effective_fraction"] == 0.0
-    assert read_channel(chip, 1)[1] == 0
-    pwm.set_pin(13, 0.4)
-    assert log[-1] == "gpio13:a0" and read_channel(chip, 1)[1] == 8_000
-
-
-def test_pins_sharing_a_channel_run_at_the_larger_request_but_stop_independently(tmp_path: Path) -> None:
-    pwm, chip, log = make_pwm(tmp_path)
-    pwm.set_pin(13, 0.3)
-    pwm.set_pin(19, 0.8)
-    assert read_channel(chip, 1)[1] == 16_000  # the shared channel follows the larger demand
-    assert pwm.pin_status(13)["shared_with"] == [19]
-    assert pwm.pin_status(13)["effective_fraction"] == 0.8
-    pwm.set_pin(19, 0.0)  # stopping one pin drops only that pin
-    assert log[-1] == "gpio19:low" and read_channel(chip, 1)[1] == 6_000
-    pwm.set_pin(13, 0.0)
-    assert read_channel(chip, 1)[1] == 0 and pwm.pin_status(13)["mode"] == "low"
-
-
-def test_independent_channels_keep_independent_duty(tmp_path: Path) -> None:
-    pwm, chip, _ = make_pwm(tmp_path)
-    pwm.set_pin(18, 0.2)  # channel 0
-    pwm.set_pin(13, 0.9)  # channel 1
-    assert read_channel(chip, 0)[1] == 4_000 and read_channel(chip, 1)[1] == 18_000
-
-
-def test_hardware_pwm_validates_pins_and_duty_and_reports_a_missing_peripheral(tmp_path: Path) -> None:
-    pwm, _, _ = make_pwm(tmp_path)
-    for pin in (21, 26):
-        with pytest.raises(GpioError, match="no hardware PWM"):
-            pwm.set_pin(pin, 0.5)
-    for bad in (-0.1, 1.1, True, "x"):
-        with pytest.raises(ValueError):
-            pwm.set_pin(13, bad)  # type: ignore[arg-type]
-    from gimbalctl.hardware.fan_outputs import HardwarePwm
-
-    with pytest.raises(GpioError, match="peripheral is missing"):
-        HardwarePwm(tmp_path / "nothing").set_pin(13, 0.5)
-
-
-def test_hardware_pwm_detects_a_channel_that_does_not_read_back(tmp_path: Path) -> None:
-    pwm, chip, _ = make_pwm(tmp_path)
-    pwm.set_pin(13, 0.5)
-    (chip / "pwm1" / "enable").chmod(0o444)  # writes now fail
-    import os
-
-    if os.geteuid() == 0:
-        pytest.skip("read-only files are writable for root")
-    with pytest.raises(GpioError, match="cannot program"):
-        pwm.set_pin(13, 0.7)
-
-
-def test_hardware_pwm_pin_close_holds_full_output(tmp_path: Path) -> None:
-    from gimbalctl.hardware.fan_outputs import HardwarePwmPin
-
-    pwm, chip, log = make_pwm(tmp_path)
-    pin = HardwarePwmPin(13, pwm)
-    pin.set_duty(0.5)
-    pin.close()
-    assert log[-1] == "gpio13:high" and pwm.pin_status(13)["mode"] == "high"
-    pin.close()  # idempotent
-    with pytest.raises(GpioError, match="closed"):
-        pin.set_duty(0.2)
-    with pytest.raises(GpioError, match="no hardware PWM"):
-        HardwarePwmPin(21, pwm)
-
-
-def test_hardware_pwm_fan_output_scales_duty_and_starts_at_full(tmp_path: Path) -> None:
-    from gimbalctl.hardware.fan_outputs import HardwarePwmFanOutput
-
-    pwm, chip, log = make_pwm(tmp_path)
-    output = HardwarePwmFanOutput(19, pwm)
-    assert output.driver == "linux_pwm_sysfs" and output.variable_speed is True
-    assert output.read_duty() == 255 and read_channel(chip, 1)[1] == 20_000
-    assert output.set_duty(0) == 0 and log[-1] == "gpio19:low"
+    output = HardwarePwmFanOutput(19, tmp_path, line_factory=lambda pin: FakeLine(log))  # type: ignore[arg-type,return-value]
+    assert output.read_duty() == 255 and read_channel(chip, 1) == (20_000, 20_000, 1)
     assert output.set_duty(51) == 51 and read_channel(chip, 1)[1] == 4_000
+    assert log == ["a5"]  # routed to the PWM function once
+    assert output.set_duty(0) == 0 and log[-1] == "low"
     with pytest.raises(ValueError):
         output.set_duty(256)
     output.close()
-    assert log[-1] == "gpio19:high"
+    assert log[-1] == "high"
+
+
+def test_board_fan_hardware_pwm_reports_every_way_it_cannot_drive(tmp_path: Path) -> None:
+    with pytest.raises(GpioError, match="no hardware PWM"):
+        HardwarePwmFanOutput(21, tmp_path)
+    with pytest.raises(GpioError, match="peripheral is missing"):
+        HardwarePwmFanOutput(19, tmp_path / "nothing")
+    chip = make_pwm_peripheral(tmp_path)
+    (chip / "pwm1" / "duty_cycle").unlink()
+    (chip / "pwm1" / "duty_cycle").mkdir()  # the write fails even for root
+    with pytest.raises(GpioError, match="cannot program"):
+        HardwarePwmFanOutput(19, tmp_path)

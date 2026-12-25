@@ -1,8 +1,8 @@
 # 共用熱管理與風扇控制
 
 `pan-tilt-gimbal-fan-api.service` 是 Pi 主機板散熱與 Nidec 馬達散熱共用的控制服務。兩者
-共用同一個控制迴圈核心（`fan_loop.py`：模式、手動、啟動助推、保護、設定持久化），但控制訊號
-不同：Pi 風扇看 CPU 溫度，Nidec 馬達風扇看馬達實測功率（`fan_power.py`）。各自有獨立的
+共用同一個控制迴圈核心（`fan.py`：模式、手動、啟動助推、保護、設定持久化），但控制訊號
+不同：Pi 風扇看 CPU 溫度，Nidec 馬達風扇看馬達實測功率（曲線在 `fan_curves.py`）。各自有獨立的
 GPIO 輸出與持久化設定。它不操作 GPIO17、馬達電源、CAN 或馬達命令。
 
 ## Pi 主機板風扇
@@ -52,14 +52,12 @@ Pi 的 GND 共地，否則 PWM 與 FG 都沒有共同參考。Q3 關閉時，風
   `failsafe_duty_percent`（預設 100%，可設 20–100）並導通 Q3；狀態回報 `failsafe: true`、
   `failsafe_reason: "power_unavailable"`、`power_available: false`。服務啟動時先等 INA3221 的第一筆讀值
   （最多 5 s）才決定第一個占空比，不會盲目起跳。
-- 設定欄位（`POST /api/nidec-fan/settings`，可只送部分欄位）：`full_scale_watts`（2–200）、
+- 設定欄位（`POST /api/cooling/motor/settings`，可只送部分欄位）：`full_scale_watts`（2–200）、
   `start_watts`（0–100）、`hysteresis_watts`（0.1–10）、`minimum_duty_percent`（13–90）、
   `maximum_duty_percent`（20–100）、`attack_seconds`（0.2–60）、`release_seconds`（1–600）、
   `failsafe_duty_percent`（20–100）。限制：`full_scale_watts` 至少比 `start_watts` 高 1 W、
   `hysteresis_watts` 不得大於 `start_watts`、最低占空比不得高於上限。設定保存在
   `/var/lib/pan-tilt-gimbal-fan-api/nidec-power.json`；馬達散熱歷史在 `cooling-history-motor-power.jsonl`。
-- 退役：溫度時代的 `nidec-settings.json` 與 `cooling-history-motor.jsonl` 在服務啟動時刪除（單位與資料
-  不能沿用）。GPIO16 的 1-Wire overlay 與 4.7 kΩ 上拉不再使用。
 
 韌體讀值分開呈現要求 PWM、核心 PWM sysfs 回讀、GPIO26 Q3 狀態及風扇 A 的 FG 轉速。GPIO
 與 PWM 的數位讀回只證明軟體輸出狀態；各風扇只有自己的 FG 腳（A：GPIO21、B：GPIO20）有新鮮脈衝時才顯示實測 RPM。兩顆風扇
@@ -85,22 +83,19 @@ Pi 的 GND 共地，否則 PWM 與 FG 都沒有共同參考。Q3 關閉時，風
 
 ## API
 
-- `GET /api/fan/status`、`POST /api/fan/mode`、`POST /api/fan/settings`：Pi 風扇。
+- `GET /api/fan/status`：Pi 風扇（控制程序與 TFT 讀這個端點）。
 - `GET /api/power-monitor/status`：INA3221（I²C1 0x40，三路高側分流）的電壓／電流／功率讀回。通道名稱、分流阻值與 IN+/IN− 接反的符號補正都在 `deploy/config/power-monitor.json`；取樣在獨立執行緒（速率 2／10／50／200／800 Hz，預設 2 Hz；800 Hz 時只有馬達通道每週期讀取，匯流排電壓與風扇通道以 20 Hz 慢速更新；實測 800 Hz 約達 775–784 Hz，與 IMU 1660 Hz 並行）。`POST /api/power-monitor/settings` 調整並持久化到 `power-monitor-rate.json`，I²C 時脈不足時由服務拒絕並說明。`GET /api/power-monitor/history?window=&max_points=&since=&signal=amps|volts|watts` 回傳各通道的 mean／min／max 桶（三層：原速約 1 分鐘、10 Hz 10 分鐘、1 Hz 1 小時；寫入時聚合、讀取時鎖外降採樣，不拖慢取樣執行緒），並附 `source_id`、`server_monotonic` 與以時間為準的 `cursor`；瓦數是電流乘上最近一次（20 Hz）匯流排電壓，屬估計。設定變更距上次不足 2 秒回 409。網頁 `/sensors.html` 以這個端點畫曲線。晶片缺失或匯流排錯誤只回 `available:false` 與原因，不影響 Pi 風扇的溫控；馬達風扇則因讀不到功率進入全速保護。這是暫存器讀回，不是校正過的儀器。系統總覽頁的「電壓／電流／功率」卡片讀這個端點。
 **以風扇自身 PWM 線調速（2026-10-06）：**藍線（GPIO19）以
 10 Hz 開漏軟體 PWM（`gimbal-nidec-pwm` overlay）調速，黃線（GPIO21）回讀 FG（上升緣、內部上拉、不去彈跳），
-`NIDEC_TACH_ENABLED = True`。先前「風扇 PWM 輸入無效、FG 只有雜訊」的診斷來自風扇與 Pi 沒有共地以及推挽
+先前「風扇 PWM 輸入無效、FG 只有雜訊」的診斷來自風扇與 Pi 沒有共地以及推挽
 PWM 邊緣串擾，不是風扇本身壞了；共地並改用低頻開漏 PWM 後曲線近乎線性。
 Q3（GPIO26，Pin 37）在 `pwm_wire` 下只作電源切斷閘。若風扇改為直接接穩定 12 V、不經 Q3，「停止」要靠
 速度拉桿拉到約 12% 以下（風扇不轉）。服務停止時 `ExecStopPost` 的 failsafe 把 PWM 線放開（全速）並導通 Q3。
 
-- `GET /api/nidec-fan/status`：功率（`power_w` 平滑值、`power_raw_w` 原始值、`power_available`、`power_error`、`power_source`）、曲線設定、要求／回讀 PWM、Q3 與 FG RPM 狀態。`GET /api/cooling/motor/status`（`signal: "power"`）與 `/api/cooling/host/status`（`signal: "temperature"`）是面板用的整理視圖。
-- `POST /api/nidec-fan/mode`：`auto`、`full` 或 `stop`；`stop` 會把 PWM 歸零並關閉 Q3。
-- `POST /api/nidec-fan/duty`：`{"duty_percent":0..100}` 相容的整數百分比手動 PWM；不更動 Q3。
-- `POST /api/nidec-fan/pwm`：`{"duty_ns":0..100000000}` 直接設定 GPIO19 的 PWM 高電位脈寬，整數奈秒步進；不更動 Q3。
-- `POST /api/nidec-fan/power`：`{"enabled":true|false}` 獨立切換 GPIO26/Q3；不更動 PWM。直接控制 Q3 會將風扇控制切到手動，保留當前 PWM 並避免自動模式在下一個取樣週期改回閘門狀態。
-- 狀態回報 `pwm_period_ns`、`pwm_duty_cycle_ns`、`pwm_sysfs_resolution_ns` 與 `power_gate`，分開表示設定值和讀回值。
-- `POST /api/nidec-fan/settings`：儲存 Nidec 功率曲線（欄位見上）。
+- `GET /api/cooling/{motor|host}/status`、`/stream`、`/history`：`motor` 是 Nidec 風扇（`signal: "power"`），`host` 是 Pi 風扇（`signal: "temperature"`）。
+- `POST /api/cooling/{motor|host}/mode`：`{"mode":"auto|full|stop"}`；馬達風扇 `stop` 會把 PWM 歸零並關閉 Q3。
+- `POST /api/cooling/{motor|host}/duty`：`{"duty_percent":0..100}` 手動占空比；不更動 Q3。
+- `POST /api/cooling/{motor|host}/settings`：儲存自動曲線（馬達曲線欄位見上）。
 - `GET /api/fan/release`：目前程序的 release ID 與載入檔案雜湊。
 
 服務先啟動本機控制迴圈（Pi 看 CPU 溫度、Nidec 看馬達功率），再等待綁定 Tailnet API 位址；網路暫時不可用不會停止控制迴圈。

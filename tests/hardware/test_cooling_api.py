@@ -7,7 +7,7 @@ from urllib.request import Request, urlopen
 import pytest
 
 from gimbalctl.hardware.cooling_api import cooling_view
-from gimbalctl.hardware.fan_constants import PWM_PERIOD_NS
+from gimbalctl.hardware.fan_outputs import PWM_PERIOD_NS
 from test_fan_api import running_server
 
 

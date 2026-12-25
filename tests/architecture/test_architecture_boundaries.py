@@ -481,12 +481,12 @@ def test_collaborators_only_reach_private_api_state_members_that_exist() -> None
 REVIEW_LINE_THRESHOLD = 500
 REVIEWED_LARGE_MODULES = {
     "tools/gimbal_control_api.py": 1050,
-    "tools/gimbal_tft_display.py": 1460,
+    "tools/gimbal_tft_display.py": 1190,
     "tools/gimbal_panel.py": 680,
-    "src/gimbalctl/hardware/fan.py": 540,
-    "tools/gimbal_imu_observer.py": 610,
+    "src/gimbalctl/hardware/fan.py": 520,
+    "tools/gimbal_imu_observer.py": 575,
     "src/gimbalctl/hardware/fan_outputs.py": 580,
-    "src/gimbalctl/hardware/power_monitor.py": 545,
+    "src/gimbalctl/hardware/power_monitor.py": 525,
     "tools/control_runtime/state_motion_loop.py": 560,
     "src/gimbalctl/can/rx_dispatcher.py": 565,
     "src/gimbalctl/motion/send_trace.py": 560,

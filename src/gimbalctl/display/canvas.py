@@ -6,6 +6,8 @@ from dataclasses import dataclass
 
 
 Color = tuple[int, int, int]
+BACKGROUND: Color = (7, 11, 20)
+RULE: Color = (41, 54, 76)
 
 
 @dataclass(frozen=True, slots=True)
@@ -107,7 +109,7 @@ _GLYPH_RUNS = {char: _glyph_runs(glyph) for char, glyph in FONT_5X7.items()}
 
 
 class Canvas:
-    def __init__(self, width: int, height: int, background: Color = (7, 11, 20)) -> None:
+    def __init__(self, width: int, height: int, background: Color = BACKGROUND) -> None:
         if width <= 0 or height <= 0:
             raise ValueError("canvas dimensions must be positive")
         self.width = width
@@ -250,7 +252,7 @@ class Canvas:
         # The outline is one connected ring, so its per-pixel damage always merged to this box.
         self._record(Rect(cx - radius, cy - radius, 2 * radius + 1, 2 * radius + 1).clipped(width, height))
 
-    def rule(self, y: int, color: Color = (41, 54, 76)) -> None:
+    def rule(self, y: int, color: Color = RULE) -> None:
         self.rectangle(8, y, self.width - 16, 1, color)
 
     def take_damage(self) -> tuple[Rect, ...]:

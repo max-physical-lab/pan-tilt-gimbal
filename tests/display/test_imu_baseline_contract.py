@@ -99,6 +99,14 @@ def _collector(status_path: Path) -> display.TelemetryCollector:
     collector.attitude_estimator = RelativeAttitudeEstimator()
     collector.pan_rate_tracker = PanRateTracker()
     collector.imu_stream = _Stream(samples)
+    collector.pan_direction_verified = False
+    collector._imu_reference_source = None
+    collector._imu_reference_value = None
+    collector._history_output = None
+    collector._last_pan_sample_monotonic = None
+    collector._host_sample_monotonic = None
+    collector._host_sample = {}
+    collector.histories = {}
     return collector
 
 

@@ -1,29 +1,39 @@
-"""Fan output drivers: sysfs PWM, GPIO on/off, hardware PWM and the Nidec output."""
+"""Fan hardware: pin and PWM constants, the output drivers and the tachometer."""
 
 from __future__ import annotations
 
-import os
+import importlib
 import struct
 import threading
 import time
+from collections import deque
+from datetime import timedelta
 from pathlib import Path
 from typing import Callable, Protocol
 
-from gimbalctl.hardware.fan_constants import (
-    DEFAULT_OUTPUT_MODE,
-    FAN_GPIO,
-    FAN_PWM_HZ,
-    GPIO_OPEN_DRAIN_FLAGS,
-    HARDWARE_PWM_DRIVER,
-    NIDEC_POWER_GPIO,
-    NIDEC_PWM_GPIO,
-    NIDEC_SPEED_CONTROL_MODES,
-    PWM_PERIOD_NS,
-    PWM_ROOT,
-    _HARDWARE_PWM_LOCK,
-)
-from gimbalctl.hardware.fan_pins import hardware_pwm_pin
+from gimbalctl.hardware.fan_pins import NIDEC_PWM_PERIOD_NS, hardware_pwm_pin, load_fan_pins
 from gimbalctl.hardware.gpio import GpioError, PinctrlLine
+
+
+PINS = load_fan_pins()
+FAN_GPIO = PINS.cpu_fan
+NIDEC_PWM_GPIO = PINS.nidec_pwm
+NIDEC_POWER_GPIO = PINS.nidec_power_gate
+NIDEC_TACH_GPIO = PINS.nidec_tach
+NIDEC_TACH_B_GPIO = PINS.nidec_tach_b
+PWM_ROOT = Path("/sys/class/pwm")
+PWM_PERIOD_NS = NIDEC_PWM_PERIOD_NS
+NIDEC_TACH_PULSES_PER_REVOLUTION = 1
+# Bench result: the fan's blue PWM input follows a 10 Hz open-drain PWM linearly and FG stays clean;
+# push-pull hardware PWM edges couple into FG.
+# Fixed carrier of the Q2 MOSFET gate (Pi board fan) on the hardware PWM peripheral. The PWM block
+# runs from a 50 MHz clock (20 ns per count), so 50 kHz is the highest carrier that still gives a
+# whole 1000-count (10-bit) period; it is far above hearing and the period is never rewritten at runtime.
+FAN_PWM_HZ = 50000
+HARDWARE_PWM_DRIVER = "bcm2835-pwm"
+GPIO_OPEN_DRAIN_FLAGS = 0x6
+TACH_WINDOW_SECONDS = 2.0
+TACH_EVENT_BUFFER = 4096  # the 16-event kernel default overflows near 600 Hz and halves the reading
 
 
 class FanOutput(Protocol):
@@ -33,7 +43,7 @@ class FanOutput(Protocol):
 
 
 class PwmSysfsOutput:
-    """Drive the GPIO PWM through the kernel PWM sysfs interface."""
+    """The Nidec fans' open-drain control wire, driven through the kernel PWM sysfs interface."""
 
     driver = "linux_pwm_sysfs"
     variable_speed = True
@@ -43,9 +53,8 @@ class PwmSysfsOutput:
         pwm_root: Path = PWM_ROOT,
         period_ns: int = PWM_PERIOD_NS,
         *,
-        gpio: int = FAN_GPIO,
-        initial_duty: int = 255,
-        require_open_drain: bool = False,
+        gpio: int = NIDEC_PWM_GPIO,
+        initial_duty: int = 0,
     ) -> None:
         if isinstance(period_ns, bool) or not isinstance(period_ns, int) or period_ns <= 0:
             raise ValueError("PWM period must be a positive integer")
@@ -56,9 +65,7 @@ class PwmSysfsOutput:
         self._gpio = gpio
         self._period_ns = period_ns
         self._initial_duty = initial_duty
-        self._chip = self._find_chip(
-            pwm_root, gpio=gpio, require_open_drain=require_open_drain
-        )
+        self._chip = self._find_chip(pwm_root, gpio=gpio)
         self._pwm_dir = self._chip / "pwm0"
         self._export_if_needed()
         self._duty_path = self._pwm_dir / "duty_cycle"
@@ -69,9 +76,7 @@ class PwmSysfsOutput:
         self._configure_initial()
 
     @staticmethod
-    def _find_chip(
-        root: Path, *, gpio: int = FAN_GPIO, require_open_drain: bool = False
-    ) -> Path:
+    def _find_chip(root: Path, *, gpio: int) -> Path:
         matches = []
         for chip in sorted(root.glob("pwmchip*")):
             try:
@@ -98,7 +103,7 @@ class PwmSysfsOutput:
                 )
             _, gpio_offset, gpio_flags = struct.unpack(">III", gpio_specifier)
             if gpio_offset == gpio:
-                if require_open_drain and gpio_flags != GPIO_OPEN_DRAIN_FLAGS:
+                if gpio_flags != GPIO_OPEN_DRAIN_FLAGS:
                     raise GpioError(
                         f"GPIO{gpio} PWM is not configured as open drain; "
                         "install the dedicated Nidec PWM overlay"
@@ -206,7 +211,7 @@ class PwmSysfsOutput:
 
 
 class GpioOnOffOutput:
-    f"""Drive the existing GPIO{FAN_GPIO} fan switch without pretending it is PWM."""
+    """Drive the Pi board fan switch without pretending it is PWM."""
 
     driver = "gpio_on_off"
     variable_speed = False
@@ -233,96 +238,62 @@ class GpioOnOffOutput:
             return 255 if self._line.read().logical_on else 0
 
 
-class HardwarePwm:
-    """Owner of the Pi 4's PWM0 peripheral for every fan pin.
+class HardwarePwmFanOutput:
+    """Pi board fan on the Pi 4's PWM0 peripheral; closing leaves it at full output.
 
-    The pins on one channel (GPIO12/18 or GPIO13/19) carry the same waveform, so a
-    shared channel runs at the largest duty any of its pins asks for. A pin that
-    asks for zero is forced low through ``pinctrl`` instead, which stops it
-    independently of the channel. The carrier frequency is the fixed ``FAN_PWM_HZ``.
+    Zero duty forces the pin low through ``pinctrl``, which stops the fan independently of the channel.
     """
+
+    driver = "linux_pwm_sysfs"
+    variable_speed = True
 
     def __init__(
         self,
+        pin: int = FAN_GPIO,
         pwm_root: Path = PWM_ROOT,
         *,
         line_factory: Callable[[int], PinctrlLine] = PinctrlLine,
     ) -> None:
+        spec = hardware_pwm_pin(pin)
+        if spec is None:
+            raise GpioError(f"GPIO{pin} has no hardware PWM")
+        self.pin = pin
+        self._channel, self._alt = spec
         self._root = pwm_root
         self._line_factory = line_factory
-        self._frequency_hz = FAN_PWM_HZ
-        self._lock = threading.RLock()
+        self._lock = threading.Lock()
         self._chip: Path | None = None
-        self._claims: dict[int, dict[int, float]] = {}
-        self._pin_mode: dict[int, str] = {}
+        self._pin_mode: str | None = None
+        self._duty = 255
+        self.set_duty(255)
 
-    @property
-    def frequency_hz(self) -> int:
-        return self._frequency_hz
-
-    def set_pin(self, pin: int, fraction: float) -> None:
-        spec = hardware_pwm_pin(pin)
-        if spec is None:
-            raise GpioError(f"GPIO{pin} has no hardware PWM")
-        if isinstance(fraction, bool) or not isinstance(fraction, (int, float)) or not 0.0 <= float(fraction) <= 1.0:
-            raise ValueError("PWM duty must be between 0 and 1")
-        channel, alt = spec
+    def set_duty(self, duty: int) -> int:
+        if isinstance(duty, bool) or not isinstance(duty, int) or not 0 <= duty <= 255:
+            raise ValueError("fan output must be an integer from 0 to 255")
         with self._lock:
-            claims = self._claims.setdefault(channel, {})
-            if fraction <= 0.0:
-                claims.pop(pin, None)
-                self._apply_channel_locked(channel)
-                if self._pin_mode.get(pin) != "low":
-                    self._line_factory(pin).set(False)
-                    self._pin_mode[pin] = "low"
-                return
-            claims[pin] = float(fraction)
-            self._apply_channel_locked(channel)
-            if self._pin_mode.get(pin) != "pwm":
-                self._line_factory(pin).set_alt(alt)
-                self._pin_mode[pin] = "pwm"
+            self._program(duty / 255)
+            mode = "pwm" if duty else "low"
+            if self._pin_mode != mode:
+                line = self._line_factory(self.pin)
+                if duty:
+                    line.set_alt(self._alt)
+                else:
+                    line.set(False)
+                self._pin_mode = mode
+            self._duty = duty
+            return duty
 
-    def hold_full(self, pin: int) -> None:
+    def read_duty(self) -> int:
+        with self._lock:
+            return self._duty
+
+    def close(self) -> None:
         """Leave the pin driven high through ``pinctrl``, which keeps the fan at full output."""
 
-        spec = hardware_pwm_pin(pin)
-        if spec is None:
-            raise GpioError(f"GPIO{pin} has no hardware PWM")
         with self._lock:
-            self._claims.setdefault(spec[0], {}).pop(pin, None)
-            self._line_factory(pin).set(True)
-            self._pin_mode[pin] = "high"
-            self._apply_channel_locked(spec[0])
-
-    def pin_status(self, pin: int) -> dict[str, object]:
-        spec = hardware_pwm_pin(pin)
-        if spec is None:
-            raise GpioError(f"GPIO{pin} has no hardware PWM")
-        channel = spec[0]
-        with self._lock:
-            claims = dict(self._claims.get(channel, {}))
-            mode = self._pin_mode.get(pin)
-            status: dict[str, object] = {
-                "pin": pin,
-                "channel": channel,
-                "method": "hardware_pwm",
-                "mode": mode,
-                "frequency_hz": self._frequency_hz,
-                "requested_fraction": claims.get(pin, 0.0),
-                "effective_fraction": max(claims.values(), default=0.0) if mode == "pwm" else (1.0 if mode == "high" else 0.0),
-                "shared_with": sorted(other for other in claims if other != pin),
-                "error": None,
-            }
-            try:
-                status["function"] = self._line_factory(pin).function()
-                if self._chip is not None:
-                    directory = self._chip / f"pwm{channel}"
-                    status["period_ns"] = int((directory / "period").read_text(encoding="ascii").strip())
-                    status["duty_ns"] = int((directory / "duty_cycle").read_text(encoding="ascii").strip())
-                    status["enabled"] = int((directory / "enable").read_text(encoding="ascii").strip())
-            except (GpioError, OSError, ValueError) as exc:
-                status["error"] = str(exc)
-            return status
+            self._line_factory(self.pin).set(True)
+            self._pin_mode = "high"
+            self._program(0.0)
 
     def _find_chip(self) -> Path:
         if self._chip is not None:
@@ -338,7 +309,8 @@ class HardwarePwm:
                 return chip
         raise GpioError("the hardware PWM peripheral is missing; verify the pwm overlay in config.txt")
 
-    def _channel_dir(self, channel: int) -> Path:
+    def _channel_dir(self) -> Path:
+        channel = self._channel
         chip = self._find_chip()
         directory = chip / f"pwm{channel}"
         if not directory.exists():
@@ -354,10 +326,10 @@ class HardwarePwm:
                 raise GpioError(f"hardware PWM channel {channel} did not appear after export")
         return directory
 
-    def _apply_channel_locked(self, channel: int) -> None:
-        directory = self._channel_dir(channel)
-        fraction = max(self._claims.get(channel, {}).values(), default=0.0)
-        period = round(1_000_000_000 / self._frequency_hz)
+    def _program(self, fraction: float) -> None:
+        channel = self._channel
+        directory = self._channel_dir()
+        period = round(1_000_000_000 / FAN_PWM_HZ)
         duty = round(period * fraction)
         try:
             try:
@@ -381,106 +353,18 @@ class HardwarePwm:
             raise GpioError(f"hardware PWM channel {channel} read back {actual}, expected {(period, duty, 1)}")
 
 
-_HARDWARE_PWM: HardwarePwm | None = None
-
-
-def hardware_pwm() -> HardwarePwm:
-    """The process-wide PWM0 owner shared by the CPU fan and the Nidec Q3 gate."""
-
-    global _HARDWARE_PWM
-    with _HARDWARE_PWM_LOCK:
-        if _HARDWARE_PWM is None:
-            _HARDWARE_PWM = HardwarePwm()
-        return _HARDWARE_PWM
-
-
-class HardwarePwmPin:
-    """One fan pin on the shared PWM0 peripheral; closing leaves it at full output."""
-
-    def __init__(self, pin: int, pwm: HardwarePwm | None = None) -> None:
-        if hardware_pwm_pin(pin) is None:
-            raise GpioError(f"GPIO{pin} has no hardware PWM")
-        self.pin = pin
-        self._pwm = pwm if pwm is not None else hardware_pwm()
-        self._closed = False
-
-    def set_duty(self, fraction: float) -> None:
-        if self._closed:
-            raise GpioError(f"GPIO{self.pin} hardware PWM is closed")
-        self._pwm.set_pin(self.pin, fraction)
-
-    def status(self) -> dict[str, object]:
-        return self._pwm.pin_status(self.pin)
-
-    def close(self) -> None:
-        if self._closed:
-            return
-        self._closed = True
-        self._pwm.hold_full(self.pin)
-
-
-class HardwarePwmFanOutput:
-    f"""Pi board fan on GPIO{FAN_GPIO}, driven by the hardware PWM peripheral."""
+class NidecFanOutput:
+    """The fans' 10 Hz open-drain PWM input plus the Q3 power cutoff for both Nidec fans, gated separately."""
 
     driver = "linux_pwm_sysfs"
     variable_speed = True
 
-    def __init__(self, pin: int = FAN_GPIO, pwm: HardwarePwm | None = None) -> None:
-        self._pin = HardwarePwmPin(pin, pwm)
-        self._duty = 255
-        self._lock = threading.Lock()
-        self._pin.set_duty(1.0)
-
-    def set_duty(self, duty: int) -> int:
-        if isinstance(duty, bool) or not isinstance(duty, int) or not 0 <= duty <= 255:
-            raise ValueError("fan output must be an integer from 0 to 255")
-        with self._lock:
-            self._pin.set_duty(duty / 255)
-            self._duty = duty
-            return duty
-
-    def read_duty(self) -> int:
-        with self._lock:
-            return self._duty
-
-    def close(self) -> None:
-        self._pin.close()
-
-
-class NidecFanOutput:
-    f"""Speed control plus GPIO{NIDEC_POWER_GPIO}'s fan-power cutoff for both Nidec fans.
-
-    ``pwm_wire`` drives the fans' 10 Hz open-drain PWM input and gates Q3 separately;
-    ``on_off`` only switches Q3 and leaves the PWM input released (full speed).
-    """
-
-    driver = "linux_pwm_sysfs"
-
-    def __init__(
-        self,
-        pwm: FanOutput | None = None,
-        power_gate: PinctrlLine | None = None,
-        *,
-        speed_control: str = "pwm_wire",
-    ) -> None:
-        if speed_control not in NIDEC_SPEED_CONTROL_MODES:
-            raise ValueError(f"speed_control must be one of: {', '.join(NIDEC_SPEED_CONTROL_MODES)}")
-        self.speed_control = speed_control
-        self.variable_speed = speed_control != "on_off"
+    def __init__(self, pwm: FanOutput | None = None, power_gate: PinctrlLine | None = None) -> None:
         self._power_gate = power_gate if power_gate is not None else PinctrlLine(NIDEC_POWER_GPIO)
         self._lock = threading.RLock()
         self._set_power(False)
-        self._pwm = (
-            pwm
-            if pwm is not None
-            else PwmSysfsOutput(
-                gpio=NIDEC_PWM_GPIO,
-                initial_duty=0,
-                require_open_drain=True,
-            )
-        )
-        # Only "pwm_wire" uses the fan's PWM input; otherwise it stays released (full speed).
-        self._pwm.set_duty(0 if speed_control == "pwm_wire" else 255)
+        self._pwm = pwm if pwm is not None else PwmSysfsOutput()
+        self._pwm.set_duty(0)
 
     def _set_power(self, enabled: bool) -> None:
         state = self._power_gate.set(enabled)
@@ -492,17 +376,12 @@ class NidecFanOutput:
         if isinstance(duty, bool) or not isinstance(duty, int) or not 0 <= duty <= 255:
             raise ValueError("Nidec PWM duty must be an integer from 0 to 255")
         with self._lock:
-            if self.speed_control == "on_off":
-                self._set_power(duty > 0)
-                return 255 if duty > 0 else 0
             return self._pwm.set_duty(duty)
 
     def set_pwm_duty_ns(self, duty_ns: int) -> int:
         if isinstance(duty_ns, bool) or not isinstance(duty_ns, int) or not 0 <= duty_ns <= PWM_PERIOD_NS:
             raise ValueError(f"Nidec PWM duty must be an integer from 0 to {PWM_PERIOD_NS} ns")
         with self._lock:
-            if self.speed_control == "on_off":
-                raise GpioError("Nidec speed control is unavailable; the fans only switch on and off")
             setter = getattr(self._pwm, "set_duty_ns", None)
             if setter is None:
                 raise GpioError("Nidec PWM backend does not support nanosecond duty control")
@@ -523,24 +402,15 @@ class NidecFanOutput:
 
     def read_duty(self) -> int:
         with self._lock:
-            if self.speed_control == "on_off":
-                return 255 if self._power_gate.read().logical_on else 0
             return self._pwm.read_duty()
 
-    def gate_status(self) -> dict[str, object]:
-        try:
-            state = self._power_gate.read()
-        except GpioError as exc:
-            return {"gpio": NIDEC_POWER_GPIO, "enabled": None, "error": str(exc)}
-        return {
-            "gpio": NIDEC_POWER_GPIO,
-            "enabled": state.logical_on,
-            "physical_level": state.physical_level,
-            "role": f"Q3 GPIO{NIDEC_POWER_GPIO} low-side power cutoff for both Nidec fans",
-        }
 
-    def close(self) -> None:
-        return None
+def nidec_full_output() -> int:
+    """Failsafe: close Q3 first, then release the PWM wire (full speed), so a missing PWM driver still cools."""
+
+    if not PinctrlLine(NIDEC_POWER_GPIO).set(True).logical_on:
+        raise GpioError(f"GPIO{NIDEC_POWER_GPIO} Nidec power gate did not read back on")
+    return PwmSysfsOutput(initial_duty=255).read_duty()
 
 
 class _UnavailableOutput:
@@ -558,21 +428,151 @@ class _UnavailableOutput:
         raise GpioError(self.reason)
 
 
-def default_fan_output(mode: str | None = None) -> FanOutput:
-    """Use the hardware PWM when the fan pin has it, else the verified digital switch."""
+def default_fan_output() -> FanOutput:
+    """The Pi board fan: hardware PWM, or a truthful on/off switch without the PWM peripheral."""
 
-    selected = mode if mode is not None else os.environ.get(
-        "GIMBAL_FAN_OUTPUT",
-        "hardware_pwm" if hardware_pwm_pin(FAN_GPIO) is not None else DEFAULT_OUTPUT_MODE,
-    )
-    if selected == "hardware_pwm":
-        try:
-            return HardwarePwmFanOutput()
-        except GpioError:
-            # Without the PWM peripheral the fan still gets a truthful on/off switch.
-            return GpioOnOffOutput()
-    if selected == "gpio_on_off":
+    try:
+        return HardwarePwmFanOutput()
+    except GpioError:
         return GpioOnOffOutput()
-    if selected == "pwm_sysfs":
-        return PwmSysfsOutput()
-    raise GpioError(f"unsupported Pi fan output mode: {selected!r}")
+
+
+class TachometerMonitor:
+    """Count a fan's FG falling edges through the installed libgpiod v2 bindings."""
+
+    def __init__(
+        self,
+        *,
+        chip: str = "/dev/gpiochip0",
+        line: int = NIDEC_TACH_GPIO,
+        pulses_per_revolution: int = NIDEC_TACH_PULSES_PER_REVOLUTION,
+    ) -> None:
+        if isinstance(pulses_per_revolution, bool) or pulses_per_revolution <= 0:
+            raise ValueError("tach pulses per revolution must be positive")
+        self._chip = chip
+        self._line = line
+        self._pulses_per_revolution = pulses_per_revolution
+        self._events: deque[float] = deque(maxlen=5000)
+        self._error: str | None = None
+        self._stop = threading.Event()
+        self._lock = threading.Lock()
+        self._request: object | None = None
+        self._worker: threading.Thread | None = None
+
+    def start(self) -> None:
+        if self._worker and self._worker.is_alive():
+            return
+        self._stop.clear()
+        self._worker = threading.Thread(target=self._run, name="nidec-tachometer", daemon=True)
+        self._worker.start()
+
+    def close(self) -> None:
+        self._stop.set()
+        if self._worker and self._worker is not threading.current_thread():
+            self._worker.join(timeout=2.0)
+
+    def status(self, *, now: float | None = None) -> dict[str, object]:
+        current = time.monotonic() if now is None else now
+        with self._lock:
+            events = [event for event in self._events if current - event <= TACH_WINDOW_SECONDS]
+            error = self._error
+            request = self._request
+            worker = self._worker
+        age = round(max(0.0, current - events[-1]), 3) if events else None
+        fresh = len(events) >= 2 and age is not None and age <= 1.5
+        rpm = None
+        if fresh:
+            frequency = (len(events) - 1) / (events[-1] - events[0])
+            rpm = round(frequency * 60 / self._pulses_per_revolution)
+        signal_level = None
+        signal_level_name = None
+        signal_level_error = None
+        if request is not None:
+            try:
+                value = request.get_value(self._line)
+                value_name = getattr(value, "name", str(value).rsplit(".", 1)[-1])
+                if value_name == "ACTIVE":
+                    signal_level = 1
+                    signal_level_name = "HIGH"
+                elif value_name == "INACTIVE":
+                    signal_level = 0
+                    signal_level_name = "LOW"
+                else:
+                    signal_level_error = f"unexpected GPIO value {value!r}"
+            except Exception as exc:
+                signal_level_error = f"{type(exc).__name__}: {exc}"
+        if error is not None:
+            signal_state = "monitor_error"
+        elif not worker or not worker.is_alive():
+            signal_state = "worker_stopped"
+        elif request is None:
+            signal_state = "line_not_acquired"
+        elif fresh:
+            signal_state = "pulses_detected"
+        elif events:
+            signal_state = "pulses_stale"
+        elif signal_level == 1:
+            signal_state = "high_without_falling_edges"
+        elif signal_level == 0:
+            signal_state = "low_without_falling_edges"
+        else:
+            signal_state = "signal_level_unavailable"
+        return {
+            "gpio": self._line,
+            "available": fresh,
+            "rpm": rpm,
+            "pulse_count_2s": len(events),
+            "measurement_window_seconds": TACH_WINDOW_SECONDS,
+            "pulses_per_revolution": self._pulses_per_revolution,
+            "age_seconds": age,
+            "error": error,
+            "worker_alive": bool(worker and worker.is_alive()),
+            "line_request_active": request is not None,
+            "signal_level": signal_level,
+            "signal_level_name": signal_level_name,
+            "signal_level_error": signal_level_error,
+            "signal_state": signal_state,
+        }
+
+    def _run(self) -> None:
+        while not self._stop.is_set():
+            request: object | None = None
+            try:
+                gpiod = importlib.import_module("gpiod")
+                line_api = importlib.import_module("gpiod.line")
+                # libgpiod 2.x exports LineSettings at the package root;
+                # direction, edge, bias, and clock enums live in gpiod.line.
+                settings = gpiod.LineSettings(
+                    direction=line_api.Direction.INPUT,
+                    edge_detection=line_api.Edge.FALLING,
+                    bias=line_api.Bias.PULL_UP,
+                    event_clock=line_api.Clock.MONOTONIC,
+                )
+                request = gpiod.request_lines(
+                    self._chip,
+                    consumer=f"pan-tilt-gimbal-nidec-tach-gpio{self._line}",
+                    config={self._line: settings},
+                    event_buffer_size=TACH_EVENT_BUFFER,
+                )
+                with self._lock:
+                    self._request = request
+                    self._error = None
+                while not self._stop.is_set():
+                    if request.wait_edge_events(timeout=timedelta(seconds=0.025)):
+                        for event in request.read_edge_events():
+                            with self._lock:
+                                self._events.append(event.timestamp_ns / 1_000_000_000)
+            except Exception as exc:
+                with self._lock:
+                    self._error = f"{type(exc).__name__}: {exc}"
+            finally:
+                if request is not None:
+                    try:
+                        request.release()
+                    except Exception as exc:
+                        with self._lock:
+                            self._error = f"{type(exc).__name__}: {exc}"
+                    with self._lock:
+                        if self._request is request:
+                            self._request = None
+            self._stop.wait(1.0)

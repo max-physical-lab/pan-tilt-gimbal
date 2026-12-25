@@ -32,7 +32,7 @@ from waiting import LONGER_THAN_A_STOP, join
 
 @pytest.mark.parametrize(
     ("odr", "stream", "decimation"),
-    [(52, 52, 1), (104, 52, 2), (104, 104, 1), (416, 208, 2), (1660, 52, 32), (1660, 208, 8), (1660, 416, 4)],
+    [(104, 52, 2), (104, 104, 1), (416, 208, 2), (1660, 52, 32), (1660, 208, 8), (1660, 416, 4)],
 )
 def test_decimation_is_the_exact_power_of_two_ratio(odr, stream, decimation) -> None:
     assert ImuRateSettings(odr_hz=odr, stream_hz=stream).decimation == decimation

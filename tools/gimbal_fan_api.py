@@ -17,7 +17,6 @@ sys.path.insert(0, str(ROOT / "src"))
 
 from gimbalctl.hardware.cooling_api import COMMANDS, KINDS, CoolingHistory, apply_command, cooling_view  # noqa: E402
 from gimbalctl.hardware.fan import FanController, NidecFanController  # noqa: E402
-from gimbalctl.hardware.fan_constants import PWM_PERIOD_NS  # noqa: E402
 from gimbalctl.hardware.gpio import GpioError  # noqa: E402
 from gimbalctl.hardware.i2c_budget import read_bus_clock_hz  # noqa: E402
 from gimbalctl.hardware.power_monitor import (  # noqa: E402
@@ -30,7 +29,6 @@ from gimbalctl.service.release_identity import runtime_release_identity  # noqa:
 
 LISTENER_RETRY_SECONDS = 2.0
 MOTOR_POWER_CHANNELS = ("motor_1", "motor_2")
-RETIRED_STATE_FILES = ("nidec-settings.json", "cooling-history-motor.jsonl")
 POWER_RATE_FILE = "power-monitor-rate.json"
 STREAM_INTERVAL_SECONDS = 0.1
 RUNTIME_IDENTITY = runtime_release_identity()
@@ -50,16 +48,6 @@ class Handler(BaseHTTPRequestHandler):
         if path.startswith("/api/power-monitor/"):
             self._get_power_monitor(path)
             return
-        if path == "/api/nidec-fan/status":
-            controller = getattr(self.server, "nidec_controller", None)
-            if controller is None:
-                self._json(HTTPStatus.SERVICE_UNAVAILABLE, {"status": "error", "message": "Nidec controller unavailable"})
-                return
-            try:
-                self._json(HTTPStatus.OK, {"status": "ok", "fan": controller.status()})
-            except GpioError as exc:
-                self._json(HTTPStatus.SERVICE_UNAVAILABLE, {"status": "error", "message": str(exc)})
-            return
         if path == "/api/fan/status":
             try:
                 self._json(
@@ -77,34 +65,10 @@ class Handler(BaseHTTPRequestHandler):
         if path.startswith("/api/cooling/"):
             self._post_cooling(path)
             return
-        if path.startswith("/api/nidec-fan/"):
-            self._post_nidec(path)
-            return
         if path == "/api/power-monitor/settings":
             self._post_power_monitor_settings()
             return
-        if path not in {"/api/fan/mode", "/api/fan/settings", "/api/fan/power"}:
-            self._json(HTTPStatus.NOT_FOUND, {"status": "error", "message": "not found"})
-            return
-        try:
-            payload = self._read_object()
-            if path == "/api/fan/mode":
-                mode = payload.get("mode")
-                if not isinstance(mode, str):
-                    raise TypeError("mode must be a string: auto, on, or off")
-                fan = self.server.controller.set_mode(mode)  # type: ignore[attr-defined]
-            elif path == "/api/fan/settings":
-                fan = self.server.controller.update_settings(payload)  # type: ignore[attr-defined]
-            else:
-                enabled = payload.get("enabled")
-                if not isinstance(enabled, bool):
-                    raise TypeError("enabled must be a JSON boolean")
-                fan = self.server.controller.set_enabled(enabled)  # type: ignore[attr-defined]
-            self._json(HTTPStatus.OK, {"status": "ok", "fan": fan})
-        except (UnicodeDecodeError, json.JSONDecodeError, TypeError, ValueError) as exc:
-            self._json(HTTPStatus.BAD_REQUEST, {"status": "error", "message": str(exc)})
-        except GpioError as exc:
-            self._json(HTTPStatus.SERVICE_UNAVAILABLE, {"status": "error", "message": str(exc)})
+        self._json(HTTPStatus.NOT_FOUND, {"status": "error", "message": "not found"})
 
     def _power_monitor(self) -> object | None:
         monitor = getattr(self.server, "power_monitor", None)
@@ -131,13 +95,6 @@ class Handler(BaseHTTPRequestHandler):
                     signal=query.get("signal", ["watts"])[0],
                 )
                 self._json(HTTPStatus.OK, {"status": "ok", **document})
-            except ValueError as exc:
-                self._json(HTTPStatus.BAD_REQUEST, {"status": "error", "message": str(exc)})
-        elif path == "/api/power-monitor/samples":
-            query = parse_qs(urlparse(self.path).query)
-            try:
-                count = int(query.get("count", ["512"])[0])
-                self._json(HTTPStatus.OK, {"status": "ok", **monitor.recent_samples(count)})  # type: ignore[attr-defined]
             except ValueError as exc:
                 self._json(HTTPStatus.BAD_REQUEST, {"status": "error", "message": str(exc)})
         else:
@@ -230,59 +187,6 @@ class Handler(BaseHTTPRequestHandler):
         except GpioError as exc:
             self._json(HTTPStatus.SERVICE_UNAVAILABLE, {"status": "error", "message": str(exc)})
 
-    def _post_nidec(self, path: str) -> None:
-        controller = getattr(self.server, "nidec_controller", None)
-        if controller is None:
-            self._json(HTTPStatus.SERVICE_UNAVAILABLE, {"status": "error", "message": "Nidec controller unavailable"})
-            return
-        if path not in {
-            "/api/nidec-fan/mode",
-            "/api/nidec-fan/duty",
-            "/api/nidec-fan/pwm",
-            "/api/nidec-fan/power",
-            "/api/nidec-fan/settings",
-        }:
-            self._json(HTTPStatus.NOT_FOUND, {"status": "error", "message": "not found"})
-            return
-        try:
-            payload = self._read_object()
-            if path == "/api/nidec-fan/mode":
-                mode = payload.get("mode")
-                if mode == "auto":
-                    fan = controller.set_mode("auto")
-                elif mode == "full":
-                    fan = controller.set_mode("on")
-                elif mode == "stop":
-                    fan = controller.set_mode("off")
-                else:
-                    raise ValueError("mode must be one of: auto, full, stop")
-            elif path == "/api/nidec-fan/duty":
-                duty = payload.get("duty_percent")
-                if isinstance(duty, bool) or not isinstance(duty, int):
-                    raise TypeError("duty_percent must be an integer from 0 to 100")
-                if not 0 <= duty <= 100:
-                    raise ValueError("duty_percent must be an integer from 0 to 100")
-                fan = controller.set_manual_duty(duty)
-            elif path == "/api/nidec-fan/pwm":
-                duty_ns = payload.get("duty_ns")
-                if isinstance(duty_ns, bool) or not isinstance(duty_ns, int):
-                    raise TypeError("duty_ns must be an integer number of nanoseconds")
-                if not 0 <= duty_ns <= PWM_PERIOD_NS:
-                    raise ValueError(f"duty_ns must be between 0 and {PWM_PERIOD_NS}")
-                fan = controller.set_manual_pwm_duty_ns(duty_ns)
-            elif path == "/api/nidec-fan/power":
-                enabled = payload.get("enabled")
-                if not isinstance(enabled, bool):
-                    raise TypeError("enabled must be a JSON boolean")
-                fan = controller.set_power_enabled(enabled)
-            else:
-                fan = controller.update_settings(payload)
-            self._json(HTTPStatus.OK, {"status": "ok", "fan": fan})
-        except (UnicodeDecodeError, json.JSONDecodeError, TypeError, ValueError) as exc:
-            self._json(HTTPStatus.BAD_REQUEST, {"status": "error", "message": str(exc)})
-        except GpioError as exc:
-            self._json(HTTPStatus.SERVICE_UNAVAILABLE, {"status": "error", "message": str(exc)})
-
     def _read_object(self) -> dict[str, object]:
         length = int(self.headers.get("Content-Length", "0"))
         if length <= 0 or length > 1024:
@@ -315,8 +219,6 @@ def main() -> int:
     parser.add_argument("--state-dir", type=Path, default=Path("/var/lib/pan-tilt-gimbal-fan-api"))
     args = parser.parse_args()
 
-    for retired in RETIRED_STATE_FILES:  # temperature-era motor settings and history: not valid power data
-        (args.state_dir / retired).unlink(missing_ok=True)
     controller = FanController(state_path=args.state_dir / "settings.json")
     power_monitor = start_power_monitor(args.state_dir)
     nidec_controller = NidecFanController(

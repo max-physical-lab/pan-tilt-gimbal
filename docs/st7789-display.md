@@ -102,10 +102,6 @@ IMU 新鮮度用同次原子狀態檔中的 monotonic 時戳計算，不依賴�
 狀態檔的 `runtime_release` 會回報程序啟動時所在發布的 `commit`、`process_id`、
 `process_instance_id` 與服務啟動時間 `process_started_at`。
 
-`tools/gimbal_tft_display.py capture --device-hint spi0.0 --output <檔案.ppm>` 以唯讀方式
-擷取該 SPI framebuffer。要取得完整的單一畫格，先停止 renderer 再擷取。PPM 仍只代表 framebuffer 內容，
-不是對 LCD 實際發光狀態的光學量測。
-
 更新方式見 [`gimbal-release.md`](gimbal-release.md)。
 
 renderer 產生 RGB 畫布後，會將同一份畫布寫入 framebuffer 並原子更新為

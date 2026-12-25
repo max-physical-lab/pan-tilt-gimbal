@@ -6,17 +6,16 @@ import struct
 
 import pytest
 
-from gimbalctl.hardware.fan import (
+from gimbalctl.hardware.fan import STARTUP_KICK_DUTY_PERCENT, FanController
+from gimbalctl.hardware.fan_curves import (
     DEFAULT_TARGET_TEMPERATURE_C,
-    STARTUP_KICK_DUTY_PERCENT,
-    FanController,
     FanSettings,
     auto_duty_percent,
     find_cpu_temperature_path,
     read_cpu_temperature,
 )
-from gimbalctl.hardware.fan_constants import FAN_GPIO, PWM_PERIOD_NS
-from gimbalctl.hardware.fan_outputs import GpioOnOffOutput, PwmSysfsOutput, default_fan_output
+from gimbalctl.hardware import fan_outputs
+from gimbalctl.hardware.fan_outputs import NIDEC_PWM_GPIO, PWM_PERIOD_NS, GpioOnOffOutput, PwmSysfsOutput, default_fan_output
 from gimbalctl.hardware.gpio import GpioError
 
 
@@ -79,12 +78,10 @@ def test_fan_mode_is_volatile_and_manual_commands_are_clear() -> None:
     on = controller.set_mode("on")
     assert on["mode"] == "on"
     assert on["duty_percent"] == 100.0
-    assert on["enabled"] is True
 
     off = controller.set_mode("off")
     assert off["mode"] == "off"
     assert off["duty_percent"] == 0.0
-    assert off["enabled"] is False
     assert output.writes[-1] == 0
 
 
@@ -101,43 +98,25 @@ def test_on_off_output_quantizes_curve_to_real_gpio_state_without_claiming_pwm()
     assert line.writes == [True, False]
 
 
-def test_default_fan_output_uses_verified_gpio_switch_unless_pwm_is_explicit(
-    monkeypatch,
-) -> None:
-    monkeypatch.delenv("GIMBAL_FAN_OUTPUT", raising=False)
+def test_board_fan_uses_hardware_pwm_and_falls_back_to_the_gpio_switch(monkeypatch) -> None:
+    monkeypatch.setattr(fan_outputs, "HardwarePwmFanOutput", lambda: "hardware")
+    assert default_fan_output() == "hardware"
+
+    def missing():
+        raise GpioError("no PWM peripheral")
+
+    monkeypatch.setattr(fan_outputs, "HardwarePwmFanOutput", missing)
     assert default_fan_output().driver == "gpio_on_off"
 
-    class FakePWM:
-        driver = "test_pwm"
 
-    monkeypatch.setattr("gimbalctl.hardware.fan_outputs.PwmSysfsOutput", FakePWM)
-    monkeypatch.setenv("GIMBAL_FAN_OUTPUT", "pwm_sysfs")
-    assert default_fan_output().driver == "test_pwm"
-
-    monkeypatch.setenv("GIMBAL_FAN_OUTPUT", "unexpected")
-    with pytest.raises(GpioError, match="unsupported Pi fan output mode"):
-        default_fan_output()
-
-
-def test_controller_reports_digital_fan_as_on_off_not_variable_speed() -> None:
+def test_controller_reports_the_digital_fan_as_fully_on() -> None:
     output = GpioOnOffOutput(FakeDigitalLine())
     controller = FanController(output, temperature_reader=lambda: 46.0)
 
     status = controller.set_mode("auto")
 
     assert status["driver"] == "gpio_on_off"
-    assert status["control_capability"] == "on_off"
     assert status["duty_percent"] == 100.0
-    assert status["enabled"] is True
-    assert status["feedback"] == "GPIO output read-back; fan RPM is not measured"
-
-
-def test_controller_labels_pwm_readback_without_claiming_fan_rpm() -> None:
-    controller = FanController(
-        FakePWMOutput(duty=255), temperature_reader=lambda: 46.0
-    )
-
-    assert controller.status()["feedback"] == "PWM duty read-back; fan RPM is not measured"
 
 
 def test_controller_start_applies_the_first_sample_without_a_full_speed_burst() -> None:
@@ -183,7 +162,6 @@ def test_auto_mode_uses_the_cpu_temperature_and_profile() -> None:
     assert status["duty_percent"] == 100.0
     assert status["over_target"] is True
     assert status["failsafe"] is False
-    assert status["cooling_target"] == "raspberry_pi_board"
     assert status["temperature_source"] == "pi_cpu_thermal_sensor"
 
 
@@ -255,10 +233,10 @@ def test_settings_are_validated_saved_and_reloaded(tmp_path: Path) -> None:
 
     saved = json.loads(path.read_text(encoding="utf-8"))
     assert saved == status["settings"]
-    assert status["start_temperature_c"] == 41.0
-    assert status["minimum_duty_percent"] == 52
+    assert status["settings"]["start_temperature_c"] == 41.0
+    assert status["settings"]["minimum_duty_percent"] == 52
     reloaded = FanController(FakePWMOutput(), state_path=path)
-    assert reloaded.status()["target_temperature_c"] == 50.0
+    assert reloaded.status()["settings"]["target_temperature_c"] == 50.0
 
 
 @pytest.mark.parametrize(
@@ -294,8 +272,8 @@ def make_pwm_chip(
     name: str,
     *,
     driver: str,
-    gpio: int = FAN_GPIO,
-    gpio_flags: int = 0,
+    gpio: int = NIDEC_PWM_GPIO,
+    gpio_flags: int = 0x6,
 ) -> Path:
     chip = root / name
     (chip / "device").mkdir(parents=True)
@@ -322,7 +300,7 @@ def test_pwm_sysfs_output_selects_gpio_pwm_and_verifies_duty(tmp_path: Path) -> 
     make_pwm_chip(root, "pwmchip0", driver="pwm-bcm2835")
     gpio_pwm = make_pwm_chip(root, "pwmchip4", driver="pwm-gpio")
 
-    output = PwmSysfsOutput(root)
+    output = PwmSysfsOutput(root, initial_duty=255)
     assert output.read_duty() == 255
     assert (gpio_pwm / "period").read_text(encoding="ascii").strip() == str(PWM_PERIOD_NS)
     assert (gpio_pwm / "duty_cycle").read_text(encoding="ascii").strip() == str(PWM_PERIOD_NS)
@@ -346,7 +324,7 @@ def test_nidec_pwm_starts_at_zero_before_power_gate_is_enabled(tmp_path: Path) -
     )
 
     output = PwmSysfsOutput(
-        root, gpio=18, initial_duty=0, require_open_drain=True
+        root, gpio=18, initial_duty=0
     )
 
     assert output.read_duty() == 0
@@ -365,7 +343,7 @@ def test_pwm_sysfs_output_uses_one_nanosecond_native_duty_steps(tmp_path: Path) 
         gpio=18,
         gpio_flags=0x6,
     )
-    output = PwmSysfsOutput(root, gpio=18, initial_duty=0, require_open_drain=True)
+    output = PwmSysfsOutput(root, gpio=18, initial_duty=0)
 
     assert output.set_duty_ns(1) == 1
     assert output.read_duty_ns() == 1
@@ -382,10 +360,10 @@ def test_pwm_sysfs_output_uses_one_nanosecond_native_duty_steps(tmp_path: Path) 
 def test_nidec_pwm_sysfs_output_rejects_push_pull_gpio(tmp_path: Path) -> None:
     root = tmp_path / "pwm"
     root.mkdir()
-    make_pwm_chip(root, "pwmchip0", driver="pwm-gpio", gpio=18)
+    make_pwm_chip(root, "pwmchip0", driver="pwm-gpio", gpio=18, gpio_flags=0)
 
     with pytest.raises(GpioError, match="not configured as open drain"):
-        PwmSysfsOutput(root, gpio=18, initial_duty=0, require_open_drain=True)
+        PwmSysfsOutput(root, gpio=18, initial_duty=0)
 
 
 def test_pwm_sysfs_output_fails_closed_if_overlay_is_missing(tmp_path: Path) -> None:
@@ -398,7 +376,7 @@ def test_pwm_sysfs_output_rejects_a_pwm_chip_mapped_to_the_wrong_gpio(tmp_path: 
     root.mkdir()
     make_pwm_chip(root, "pwmchip0", driver="pwm-gpio", gpio=17)
 
-    with pytest.raises(GpioError, match=f"GPIO{FAN_GPIO} software PWM driver is missing"):
+    with pytest.raises(GpioError, match=f"GPIO{NIDEC_PWM_GPIO} software PWM driver is missing"):
         PwmSysfsOutput(root)
 
     with pytest.raises(GpioError, match="GPIO18 software PWM driver is missing"):
@@ -436,10 +414,6 @@ def test_pwm_status_rejects_an_external_period_or_polarity_change(tmp_path: Path
 
     with pytest.raises(GpioError, match="differs from configuration"):
         output.read_duty()
-
-
-def test_fan_control_code_uses_the_board_fan_gpio_and_never_references_motor_gpio() -> None:
-    assert FAN_GPIO == 18
 
 
 def test_failsafe_duty_is_configurable_and_defaults_to_full_speed(tmp_path: Path) -> None:

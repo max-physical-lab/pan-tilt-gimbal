@@ -271,23 +271,6 @@ def test_bus_voltages_are_read_far_less_often_than_shunt_current() -> None:
     assert shunt > 5 * bus > 0
 
 
-def test_recent_samples_returns_a_bounded_window_of_shunt_counts() -> None:
-    device = FakeDevice({})
-    monitor = make_monitor(device, interval=0.002)
-    monitor.start()
-    try:
-        wait_until(lambda: monitor.status()["sampling"]["cycles"] > 30)
-        window = monitor.recent_samples(10)
-    finally:
-        monitor.close()
-    assert len(window["shunt_counts"]) == len(window["time_monotonic"]) == 10
-    assert window["shunt_counts"][0] == [-250, 100, 50]
-    assert window["channels"] == ["fan", "motor_1", "motor_2"] and window["invert"] == [-1, 1, 1]
-    for bad in (0, 100000):
-        with pytest.raises(ValueError):
-            monitor.recent_samples(bad)
-
-
 def test_ina3221_register_access_is_self_addressed_rdwr_transfers(monkeypatch) -> None:
     """The chip is addressed inside each transfer; a bare write(2) with no I2C_SLAVE would go to address 0."""
     import ctypes

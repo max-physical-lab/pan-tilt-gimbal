@@ -14,7 +14,6 @@ from urllib.request import Request, urlopen
 import pytest
 
 import gimbal_fan_api
-from gimbalctl.hardware.fan_constants import PWM_PERIOD_NS
 from gimbal_fan_api import Handler, serve_with_retry
 from waiting import LONGER_THAN_A_STOP, join
 
@@ -35,82 +34,8 @@ def running_server(controller: object, nidec_controller: object | None = None) -
 
 
 class FakeFan:
-    def __init__(self) -> None:
-        self.mode = "auto"
-        self.settings: dict[str, object] = {"target_temperature_c": 50.0}
-
     def status(self) -> dict[str, object]:
-        return {"pin": 26, "mode": self.mode, "duty_percent": 100.0}
-
-    def set_mode(self, mode: str) -> dict[str, object]:
-        if mode not in {"auto", "on", "off"}:
-            raise ValueError("mode must be one of: auto, on, off")
-        self.mode = mode
-        return self.status()
-
-    def set_enabled(self, enabled: bool) -> dict[str, object]:
-        return self.set_mode("on" if enabled else "off")
-
-    def update_settings(self, payload: dict[str, object]) -> dict[str, object]:
-        self.settings.update(payload)
-        return self.status()
-
-
-class FakeNidecFan:
-    def __init__(self) -> None:
-        self.mode = "auto"
-        self.duty = 100
-        self.duty_ns = PWM_PERIOD_NS
-        self.power_enabled = True
-
-    def status(self) -> dict[str, object]:
-        return {
-            "pin": 18,
-            "mode": self.mode,
-            "requested_duty_percent": self.duty,
-            "requested_pwm_duty_ns": self.duty_ns,
-            "power_enabled": self.power_enabled,
-        }
-
-    def set_mode(self, mode: str) -> dict[str, object]:
-        self.mode = "on" if mode == "on" else mode
-        self.duty = 100 if mode in {"on", "auto"} else 0 if mode == "off" else self.duty
-        self.duty_ns = self.duty * 400
-        if mode == "off":
-            self.power_enabled = False
-        elif mode in {"on", "auto"}:
-            self.power_enabled = True
-        return self.status()
-
-    def set_manual_duty(self, duty: int) -> dict[str, object]:
-        self.mode = "manual"
-        self.duty = duty
-        self.duty_ns = duty * 400
-        return self.status()
-
-    def set_manual_pwm_duty_ns(self, duty_ns: int) -> dict[str, object]:
-        self.mode = "manual"
-        self.duty_ns = duty_ns
-        self.duty = round(duty_ns / 400)
-        return self.status()
-
-    def set_power_enabled(self, enabled: bool) -> dict[str, object]:
-        self.power_enabled = enabled
-        return self.status()
-
-    def update_settings(self, payload: dict[str, object]) -> dict[str, object]:
-        return {**self.status(), "settings": payload}
-
-
-def post(base_url: str, path: str, payload: object) -> dict[str, object]:
-    request = Request(
-        f"{base_url}{path}",
-        data=json.dumps(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
-        method="POST",
-    )
-    with urlopen(request, timeout=LONGER_THAN_A_STOP) as response:
-        return json.load(response)
+        return {"pin": 26, "mode": "auto", "duty_percent": 100.0}
 
 
 def test_status_returns_current_pi_cooling_controller_state() -> None:
@@ -132,109 +57,6 @@ def test_release_endpoint_names_the_running_process() -> None:
         page = json.load(response)
 
     assert page["status"] == "ok" and page["release"]["process_id"] == os.getpid()
-
-
-def test_mode_endpoint_supports_auto_on_off() -> None:
-    fan = FakeFan()
-    with running_server(fan) as base_url:
-        payload = post(base_url, "/api/fan/mode", {"mode": "on"})
-        assert payload["fan"]["mode"] == "on"
-        payload = post(base_url, "/api/fan/mode", {"mode": "off"})
-        assert payload["fan"]["mode"] == "off"
-        payload = post(base_url, "/api/fan/mode", {"mode": "auto"})
-        assert payload["fan"]["mode"] == "auto"
-
-
-def test_settings_endpoint_passes_profile_to_controller() -> None:
-    fan = FakeFan()
-    with running_server(fan) as base_url:
-        payload = post(
-            base_url,
-            "/api/fan/settings",
-            {"target_temperature_c": 52.0},
-        )
-
-    assert payload["status"] == "ok"
-    assert fan.settings["target_temperature_c"] == 52.0
-
-
-def test_legacy_power_endpoint_maps_to_manual_modes() -> None:
-    fan = FakeFan()
-    with running_server(fan) as base_url:
-        assert post(base_url, "/api/fan/power", {"enabled": True})["fan"]["mode"] == "on"
-        assert post(base_url, "/api/fan/power", {"enabled": False})["fan"]["mode"] == "off"
-
-
-def test_nidec_endpoints_report_status_and_map_power_cutoff_modes() -> None:
-    fan = FakeNidecFan()
-    with running_server(FakeFan(), fan) as base_url:
-        with urlopen(f"{base_url}/api/nidec-fan/status", timeout=LONGER_THAN_A_STOP) as response:
-            status = json.load(response)
-        full = post(base_url, "/api/nidec-fan/mode", {"mode": "full"})
-        stopped = post(base_url, "/api/nidec-fan/mode", {"mode": "stop"})
-        manual = post(base_url, "/api/nidec-fan/duty", {"duty_percent": 37})
-        gate_on = post(base_url, "/api/nidec-fan/power", {"enabled": True})
-        fine_pwm = post(base_url, "/api/nidec-fan/pwm", {"duty_ns": 1})
-        gate_off = post(base_url, "/api/nidec-fan/power", {"enabled": False})
-        automatic = post(base_url, "/api/nidec-fan/mode", {"mode": "auto"})
-
-    assert status["fan"]["pin"] == 18
-    assert full["fan"]["mode"] == "on"
-    assert full["fan"]["requested_duty_percent"] == 100
-    assert stopped["fan"]["mode"] == "off"
-    assert stopped["fan"]["requested_duty_percent"] == 0
-    assert manual["fan"]["requested_duty_percent"] == 37
-    assert gate_on["fan"]["power_enabled"] is True
-    assert fine_pwm["fan"]["requested_pwm_duty_ns"] == 1
-    assert fine_pwm["fan"]["power_enabled"] is True
-    assert gate_off["fan"]["requested_pwm_duty_ns"] == 1
-    assert gate_off["fan"]["power_enabled"] is False
-    assert automatic["fan"]["mode"] == "auto"
-
-
-@pytest.mark.parametrize(
-    ("path", "payload", "message"),
-    [
-        ("/api/nidec-fan/pwm", {"duty_ns": True}, "duty_ns must be an integer"),
-        ("/api/nidec-fan/pwm", {"duty_ns": PWM_PERIOD_NS + 1}, f"between 0 and {PWM_PERIOD_NS}"),
-        ("/api/nidec-fan/power", {"enabled": 1}, "JSON boolean"),
-    ],
-)
-def test_nidec_independent_control_endpoints_validate_input(
-    path: str, payload: dict[str, object], message: str
-) -> None:
-    with running_server(FakeFan(), FakeNidecFan()) as base_url:
-        request = Request(
-            f"{base_url}{path}",
-            data=json.dumps(payload).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-        try:
-            urlopen(request, timeout=LONGER_THAN_A_STOP)
-        except HTTPError as exc:
-            assert exc.code == 400
-            assert message in json.load(exc)["message"]
-        else:
-            raise AssertionError("invalid Nidec control value was accepted")
-
-
-@pytest.mark.parametrize("duty", [True, -1, 101, 1.5, "50"])
-def test_nidec_manual_duty_rejects_values_outside_integer_percent(duty: object) -> None:
-    with running_server(FakeFan(), FakeNidecFan()) as base_url:
-        request = Request(
-            f"{base_url}/api/nidec-fan/duty",
-            data=json.dumps({"duty_percent": duty}).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-        try:
-            urlopen(request, timeout=LONGER_THAN_A_STOP)
-        except HTTPError as exc:
-            assert exc.code == 400
-            assert "integer from 0 to 100" in json.load(exc)["message"]
-        else:
-            raise AssertionError("invalid Nidec duty was accepted")
 
 
 def test_listener_retries_address_errors_without_stopping_temperature_control() -> None:
@@ -280,7 +102,7 @@ def test_fan_service_does_not_wait_for_network_or_tailscale_before_cooling() -> 
     assert "tailscaled.service" not in unit
 
 
-def test_main_starts_local_control_before_network_listener_and_retires_temperature_era_state(monkeypatch, tmp_path) -> None:
+def test_main_starts_local_control_before_network_listener(monkeypatch, tmp_path) -> None:
     events = []
 
     class Controller:
@@ -298,8 +120,6 @@ def test_main_starts_local_control_before_network_listener_and_retires_temperatu
 
     state_dir = tmp_path / "state"
     state_dir.mkdir()
-    for retired in ("nidec-settings.json", "cooling-history-motor.jsonl"):
-        (state_dir / retired).write_text("{}")
 
     def serve(controller, host, port):
         assert events[-1] == "start"
@@ -316,7 +136,6 @@ def test_main_starts_local_control_before_network_listener_and_retires_temperatu
     )
 
     assert gimbal_fan_api.main() == 0
-    assert not (state_dir / "nidec-settings.json").exists() and not (state_dir / "cooling-history-motor.jsonl").exists()
     assert ("create", state_dir / "nidec-power.json") in events
     assert [event if isinstance(event, str) else event[0] for event in events] == [
         "create",
@@ -329,34 +148,6 @@ def test_main_starts_local_control_before_network_listener_and_retires_temperatu
     ]
 
 
-@pytest.mark.parametrize(
-    ("path", "payload", "message"),
-    [
-        ("/api/fan/mode", {"mode": "turbo"}, "auto, on, off"),
-        ("/api/fan/mode", {"mode": 1}, "mode must be a string"),
-        ("/api/fan/power", {"enabled": "true"}, "JSON boolean"),
-        ("/api/fan/settings", ["not", "an", "object"], "JSON object"),
-    ],
-)
-def test_invalid_commands_are_rejected(
-    path: str, payload: object, message: str
-) -> None:
-    with running_server(FakeFan()) as base_url:
-        request = Request(
-            f"{base_url}{path}",
-            data=json.dumps(payload).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-        try:
-            urlopen(request, timeout=LONGER_THAN_A_STOP)
-        except HTTPError as exc:
-            assert exc.code == 400
-            assert message in json.load(exc)["message"]
-        else:
-            raise AssertionError("invalid fan command was accepted")
-
-
 def test_cooling_history_endpoint_serves_snapshots_and_rejects_bad_queries() -> None:
     from gimbalctl.hardware.cooling_api import CoolingHistory
 
@@ -367,7 +158,7 @@ def test_cooling_history_endpoint_serves_snapshots_and_rejects_bad_queries() -> 
     host = FakeFan()
     server_history = CoolingHistory("host", Stub(), interval=1)
     server_history.record()
-    with running_server(host, FakeNidecFan()) as base:
+    with running_server(host) as base:
         # the handler reads histories from its server; running_server has none, so it answers unavailable
         with pytest.raises(HTTPError) as unavailable:
             urlopen(base + "/api/cooling/host/history")
@@ -432,11 +223,6 @@ class FakePowerMonitor:
         self.read_hz = payload["read_hz"]
         return self.settings_view()
 
-    def recent_samples(self, count: int) -> dict[str, object]:
-        if count > 2048:
-            raise ValueError("count must be 1..2048")
-        return {"shunt_counts": [[1, 2, 3]] * min(count, 3)}
-
     def history(self, *, window: float, max_points: int, since: float | None, signal: str) -> dict[str, object]:
         if signal not in ("amps", "volts", "watts"):
             raise ValueError("signal must be one of ['amps', 'volts', 'watts']")
@@ -472,9 +258,6 @@ def test_power_monitor_rate_can_be_read_changed_and_rejected() -> None:
         status, document = _request(f"{base}/settings", {"read_hz": 5})
         assert status == 400 and "read_hz" in document["message"]
         assert _request(f"{base}/status")[1]["power"]["rate"]["read_hz"] == 800
-        assert len(_request(f"{base}/samples?count=2")[1]["shunt_counts"]) == 2
-        assert _request(f"{base}/samples?count=99999")[0] == 400
-        assert _request(f"{base}/samples?count=abc")[0] == 400
         assert _request(f"{base}/nothing")[0] == 404
     finally:
         server.shutdown()

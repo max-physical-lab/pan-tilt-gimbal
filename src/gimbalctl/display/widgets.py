@@ -4,20 +4,18 @@ from __future__ import annotations
 
 import math
 
-from gimbalctl.display.canvas import Canvas, Rect
+from gimbalctl.display.canvas import BACKGROUND, Canvas, Rect, RULE
 from gimbalctl.display.history import HistoryBucket
 from gimbalctl.display.layout import DEFAULT_LAYOUT, ScreenLayout
 from gimbalctl.display.scaling import DisplayRange, robust_display_range
 
 
-BACKGROUND = (7, 11, 20)
 PANEL = (16, 24, 39)
 FOREGROUND = (224, 233, 248)
 SECONDARY = (139, 154, 180)
 ACCENT = (105, 225, 194)
 WARNING = (255, 190, 86)
 ERROR = (255, 111, 124)
-RULE = (41, 54, 76)
 GLYPH_ADVANCE = 6  # 5x7 font advance at scale 1
 
 
@@ -191,8 +189,6 @@ def draw_fan(canvas: Canvas, snapshot: dict[str, object], layout: ScreenLayout =
     over_target = snapshot.get("fan_over_target") is True
     if error:
         label = "FAN ERR"
-    elif mode == "gpio":
-        label = "FAN GPIO ON" if duty == 100 else "FAN GPIO OFF" if duty == 0 else "FAN GPIO --"
     elif mode in {"auto", "on", "off"}:
         output_known = driver in {"gpio_on_off", "linux_pwm_sysfs"}
         output = "ON" if output_known and duty is not None and duty > 0 else "OFF" if output_known and duty == 0 else "--"
