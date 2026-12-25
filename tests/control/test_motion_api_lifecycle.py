@@ -60,6 +60,7 @@ def test_api_close_cancels_capture_before_dropping_owner_and_retains_owner_if_wo
     )
     api.experiment_runtime = SimpleNamespace(close=lambda **_kwargs: None)
     api.motion_runtime = SimpleNamespace(has_active_motion=lambda *_args: False, take_path_ends=lambda: [])
+    api.speed_lease_registry = control_api_module.SpeedLeaseRegistry((1, 2), lease_seconds=1.5)
     api._record_event = lambda name, **kwargs: calls.append((name, kwargs))
     api._motor_command_gate = threading.RLock()
     api._position_setpoint_gate = threading.RLock()

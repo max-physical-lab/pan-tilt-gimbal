@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import os
+import signal
 import socket
 import subprocess
 import sys
@@ -268,6 +269,23 @@ def test_a_drive_that_falls_silent_ends_the_path_for_both_axes(machine: Machine)
     for node in AXES:
         assert machine.sent_to_move(node)[-1].at - silent_at < 1.0  # the path had four more seconds to go
     assert [axis["online"] for axis in machine.status()["axes"]] == [True, False]
+
+
+@pytest.mark.parametrize("motion", ["path", "speed"])
+def test_stopping_the_service_stops_the_motors(machine: Machine, motion: str) -> None:
+    machine.power_on()
+    if motion == "path":
+        machine.start_path(180.0, 90.0, t_ref_seconds=6.0)
+    else:
+        for node in AXES:
+            machine.speed(node, 1.0, machine.claim(node))
+    wait_until(lambda: all(abs(machine.degrees(node)) > 5 for node in AXES), timeout=10.0)
+
+    machine.process.send_signal(signal.SIGTERM)
+
+    assert machine.process.wait(timeout=20) == 0  # with both drives answering, far inside the 90 s systemd allows
+    wait_until(lambda: all(machine.drives.now(node).rpm == 0 for node in AXES))
+    machine.holds_still(seconds=0.2)
 
 
 def test_a_service_started_after_a_crash_stops_the_motors_it_finds_turning(machine: Machine) -> None:

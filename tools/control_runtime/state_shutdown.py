@@ -80,6 +80,9 @@ class ApiStateShutdownMixin:
                     with self._position_setpoint_gate:
                         stop = self.motion_runtime.request_stop(node_id, requested_by="service_shutdown")
                     path_id = stop.get("path_id")
+            turning = [node_id for node_id in AXES if self.speed_lease_registry.snapshot(node_id).expires_at]
+            if turning:  # nobody is left to expire the lease, and the drive would hold the speed for good
+                self._stop_and_hold_power(turning, source="service_shutdown", reason="service_shutdown", details={})
             settle_deadline = time.monotonic() + API_SHUTDOWN_PLANNED_MOTION_SETTLE_TIMEOUT_SECONDS
             while self.motion_runtime.has_active_motion() and time.monotonic() < settle_deadline:
                 time.sleep(0.01)
