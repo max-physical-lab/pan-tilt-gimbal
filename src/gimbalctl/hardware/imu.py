@@ -1,4 +1,4 @@
-"""Hardware-independent IMU sample decoding and motion classification.
+"""Hardware-independent IMU sample type and motion classification.
 
 This module contains the reusable domain logic for LSM6DS3 observations. It
 deliberately has no I2C, GPIO, CAN, filesystem, or network dependencies so it
@@ -14,9 +14,6 @@ from typing import Any
 
 
 GYRO_DPS_PER_LSB = 0.00875
-ACCEL_G_PER_LSB = 0.000061
-IMU_ODR_HZ = 52
-IMU_SAMPLE_PERIOD_SECONDS = 1.0 / IMU_ODR_HZ
 ENCODER_MOTION_COUNTS = 3
 GYRO_ACTIVITY_DPS = 2.0
 TILT_ACTIVITY_DEGREES = 3.0
@@ -38,59 +35,6 @@ class ImuSample:
     i2c_read_seconds: float = 0.0
     gyro_raw: tuple[int, int, int] | None = None
     accel_raw: tuple[int, int, int] | None = None
-
-
-def _signed_word(low: int, high: int) -> int:
-    value = low | (high << 8)
-    return value - 65536 if value & 0x8000 else value
-
-
-def _decode_raw_vector(block: bytes, label: str) -> tuple[int, int, int]:
-    if len(block) != 6:
-        raise ValueError(f"expected 6 bytes for {label}, got {len(block)}")
-    return tuple(_signed_word(block[index], block[index + 1]) for index in range(0, 6, 2))
-
-
-def decode_ready_sample(
-    status: int,
-    gyro_block: bytes | None,
-    accel_block: bytes | None,
-    *,
-    gyro_monotonic: float | None,
-    accel_monotonic: float | None,
-    i2c_read_seconds: float = 0.0,
-) -> ImuSample | None:
-    """Decode only channels whose independent data-ready flag was set."""
-    gyro_ready = bool(status & 0x02)
-    accel_ready = bool(status & 0x01)
-    if not gyro_ready and not accel_ready:
-        if gyro_block is not None or accel_block is not None:
-            raise ValueError("output bytes supplied while no sensor data-ready flag was set")
-        return None
-    if gyro_ready != (gyro_block is not None):
-        raise ValueError("gyro data block does not match GDA flag")
-    if accel_ready != (accel_block is not None):
-        raise ValueError("accelerometer data block does not match XLDA flag")
-    if gyro_ready != (gyro_monotonic is not None):
-        raise ValueError("gyro timestamp does not match GDA flag")
-    if accel_ready != (accel_monotonic is not None):
-        raise ValueError("accelerometer timestamp does not match XLDA flag")
-
-    gyro_raw = _decode_raw_vector(gyro_block, "gyro") if gyro_block is not None else None
-    accel_raw = _decode_raw_vector(accel_block, "accelerometer") if accel_block is not None else None
-    gyro = tuple(value * GYRO_DPS_PER_LSB for value in gyro_raw) if gyro_raw is not None else None
-    accel = tuple(value * ACCEL_G_PER_LSB for value in accel_raw) if accel_raw is not None else None
-    channel_times = [value for value in (gyro_monotonic, accel_monotonic) if value is not None]
-    return ImuSample(
-        monotonic=max(channel_times),
-        gyro_dps=gyro,
-        accel_g=accel,
-        gyro_monotonic=gyro_monotonic,
-        accel_monotonic=accel_monotonic,
-        i2c_read_seconds=i2c_read_seconds,
-        gyro_raw=gyro_raw,
-        accel_raw=accel_raw,
-    )
 
 
 def mean_vector(vectors: list[tuple[float, float, float]]) -> tuple[float, float, float] | None:
@@ -331,7 +275,6 @@ def imu_channel_is_fresh(
 
 
 __all__ = [
-    "ACCEL_G_PER_LSB",
     "ACCEL_ACTIVITY_G",
     "ENCODER_MOTION_COUNTS",
     "GYRO_ACTIVITY_DPS",
@@ -343,7 +286,6 @@ __all__ = [
     "ImuSample",
     "angle_between_degrees",
     "classify_evidence",
-    "decode_ready_sample",
     "imu_channel_is_fresh",
     "mean_vector",
     "perpendicular_component",

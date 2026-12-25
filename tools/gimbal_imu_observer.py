@@ -3,14 +3,13 @@
 
 This process owns only the LSM6DS3 I2C sensor and performs GET requests to the
 gimbal API for encoder context. It never opens CAN, writes motor commands, or
-changes GPIO. The sensor is sampled at its configured 52 Hz output rate; only
+changes GPIO. The sensor FIFO is averaged down to the stream rate; only
 motion transitions and a low-rate health heartbeat are persisted.
 """
 
 from __future__ import annotations
 
 import argparse
-import ctypes
 import json
 import signal
 import sys
@@ -23,7 +22,6 @@ from typing import Any
 
 SOURCE_ROOT = Path(__file__).resolve().parents[1] / "src"
 sys.path.insert(0, str(SOURCE_ROOT))
-from gimbalctl.hardware import imu as imu_domain  # noqa: E402
 from gimbalctl.hardware.imu import (  # noqa: E402
     ImuSample,
     classify_evidence,
@@ -32,15 +30,6 @@ from gimbalctl.hardware.imu import (  # noqa: E402
     vector_norm,
 )
 
-# Keep the historical observer module constants importable while the shared
-# domain implementation now lives in gimbalctl.hardware.imu.
-ACCEL_ACTIVITY_G = imu_domain.ACCEL_ACTIVITY_G
-ACCEL_G_PER_LSB = imu_domain.ACCEL_G_PER_LSB
-GYRO_ACTIVITY_DPS = imu_domain.GYRO_ACTIVITY_DPS
-GYRO_DPS_PER_LSB = imu_domain.GYRO_DPS_PER_LSB
-MAX_SAMPLE_AGE_SECONDS = imu_domain.MAX_SAMPLE_AGE_SECONDS
-MIN_FRESH_SAMPLES_PER_WINDOW = imu_domain.MIN_FRESH_SAMPLES_PER_WINDOW
-UNBASELINED_GYRO_VARIATION_DPS = imu_domain.UNBASELINED_GYRO_VARIATION_DPS
 from gimbalctl.service.release_identity import runtime_release_identity  # noqa: E402
 from gimbalctl.hardware.imu_stream import (  # noqa: E402
     DEFAULT_STREAM_HOST,
@@ -51,7 +40,7 @@ from gimbalctl.hardware.imu_stream import (  # noqa: E402
 
 from gimbalctl.hardware.i2c_budget import read_bus_clock_hz  # noqa: E402
 from gimbalctl.hardware.imu_fifo import STREAM_SETTINGS_FILE, ImuRateSettings, load_rate_settings  # noqa: E402
-from imu_observer.i2c_driver import I2CDevice, LSM6DS3, _LIBC  # noqa: E402
+from imu_observer.i2c_driver import I2CDevice, LSM6DS3  # noqa: E402
 from imu_observer.observation_support import (  # noqa: E402
     ApiStatusPoller,
     EventJournal,
@@ -62,20 +51,16 @@ from imu_observer.observation_support import (  # noqa: E402
 )
 from imu_observer.sampling import (  # noqa: E402
     BASELINE_GYRO_RATE_AMBIGUITY_DPS,
-    POLL_SECONDS,
     SUMMARY_PERIOD_SECONDS,
     SamplingMixin,
 )
 
 
-SAMPLE_POLL_SECONDS = POLL_SECONDS
 SENSOR_STARTUP_SETTLE_SECONDS = 0.2
 EVENT_QUIET_SECONDS = 2.0
 HEARTBEAT_SECONDS = 60.0
 
 
-_LIBC.ioctl.argtypes = [ctypes.c_int, ctypes.c_ulong, ctypes.c_void_p]
-_LIBC.ioctl.restype = ctypes.c_int
 
 
 class Observer(SamplingMixin):
@@ -494,11 +479,9 @@ class Observer(SamplingMixin):
                             "who_am_i": f"0x{sensor.identity:02x}",
                             "sensor_configuration": {f"0x{key:02x}": f"0x{value:02x}" for key, value in sensor.target_configuration().items()},
                             "sampling": (
-                                "independent data-ready reads; configured accelerometer and gyro ODR=52Hz"
-                                if sensor.mode == "poll"
-                                else f"hardware FIFO drained every {self.rate_settings.batch_ms} ms at "
-                                     f"ODR={self.rate_settings.odr_hz}Hz, averaged to the "
-                                     f"{self.rate_settings.stream_hz}Hz stream"
+                                f"hardware FIFO drained every {self.rate_settings.batch_ms} ms at "
+                                f"ODR={self.rate_settings.odr_hz}Hz, averaged to the "
+                                f"{self.rate_settings.stream_hz}Hz stream"
                             ),
                             "rate_settings": self.rate_settings.as_dict(),
                             "startup_settle_seconds": SENSOR_STARTUP_SETTLE_SECONDS,

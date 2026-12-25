@@ -61,12 +61,6 @@ def imu_fifo_occupancy(odr_hz: float, batch_ms: float, bus_hz: int) -> float:
     return _seconds(payload_bits + batches_per_second * per_batch_bits, bus_hz, 2 * batches_per_second)
 
 
-def imu_poll_occupancy(odr_hz: float, bus_hz: int) -> float:
-    """Fraction of the bus the legacy status-plus-data polling loop needs at 2x oversampling."""
-    bits = 2 * odr_hz * register_read_bits(1) + odr_hz * 2 * register_read_bits(6)
-    return _seconds(bits, bus_hz, 4 * odr_hz)
-
-
 def ina3221_occupancy(read_hz: float, bus_hz: int, fast_channels: int = 3) -> float:
     """Fraction of the bus needed: `fast_channels` shunt registers per cycle, everything else slowly.
 

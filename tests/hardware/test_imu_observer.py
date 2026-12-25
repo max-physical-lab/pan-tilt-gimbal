@@ -21,56 +21,26 @@ sys.modules[_SPEC.name] = observer
 _SPEC.loader.exec_module(observer)
 
 # noqa: E402 imports below depend on sys.path setup
-from gimbalctl.hardware.imu import decode_ready_sample  # noqa: E402
 from imu_observer import observation_support  # noqa: E402
 from imu_observer.config import (  # noqa: E402
-    CTRL1_XL,
-    CTRL2_G,
-    CTRL3_C,
     I2C_ADDRESS,
     I2C_M_RD,
     I2C_RDWR,
-    IMU_CONFIGURATION,
     JOURNAL_KEEP_RECORDS,
     JOURNAL_MAX_BYTES,
-    OUTX_L_G,
-    OUTX_L_XL,
-    STATUS_REGISTER,
-    WHO_AM_I_LSM6DS3,
-    WHO_AM_I_REGISTER,
 )
-from imu_observer.i2c_driver import I2CDevice, I2CRdwrData, LSM6DS3, _LIBC  # noqa: E402
+from imu_observer.i2c_driver import I2CDevice, I2CRdwrData, _LIBC  # noqa: E402
 
 # Re-export constants and classes from moved modules for test compatibility
 observer.I2C_ADDRESS = I2C_ADDRESS
 observer.I2C_RDWR = I2C_RDWR
 observer.I2C_M_RD = I2C_M_RD
-observer.STATUS_REGISTER = STATUS_REGISTER
-observer.OUTX_L_G = OUTX_L_G
-observer.OUTX_L_XL = OUTX_L_XL
-observer.CTRL1_XL = CTRL1_XL
-observer.CTRL2_G = CTRL2_G
-observer.CTRL3_C = CTRL3_C
-observer.WHO_AM_I_REGISTER = WHO_AM_I_REGISTER
-observer.WHO_AM_I_LSM6DS3 = WHO_AM_I_LSM6DS3
-observer.IMU_CONFIGURATION = IMU_CONFIGURATION
 observer.JOURNAL_MAX_BYTES = JOURNAL_MAX_BYTES
 observer.JOURNAL_KEEP_RECORDS = JOURNAL_KEEP_RECORDS
 observer.I2CDevice = I2CDevice
 observer.I2CRdwrData = I2CRdwrData
-observer.LSM6DS3 = LSM6DS3
 observer._LIBC = _LIBC
-observer.decode_ready_sample = decode_ready_sample
 observer.EventJournal = observation_support.EventJournal
-
-
-def _sensor_block(words: list[int]) -> bytes:
-    block = bytearray(6)
-    for index, value in enumerate(words):
-        unsigned = value & 0xFFFF
-        block[index * 2] = unsigned & 0xFF
-        block[index * 2 + 1] = unsigned >> 8
-    return bytes(block)
 
 
 def _imu_samples(*, start: float, duration: float = 5.1, gyro=(0.2, -0.1, 8.0)) -> list[observer.ImuSample]:
@@ -137,42 +107,6 @@ def test_observer_status_includes_the_process_release_identity(tmp_path: Path) -
     payload = json.loads((runtime_dir / "status.json").read_text(encoding="utf-8"))
     assert payload["runtime_release"] == identity
     assert payload["state"] == "sampling_52hz"
-
-
-def test_decode_ready_sample_keeps_gyro_and_accel_data_independent() -> None:
-    sample = observer.decode_ready_sample(
-        0x02,
-        _sensor_block([100, -200, 32767]),
-        None,
-        gyro_monotonic=12.5,
-        accel_monotonic=None,
-        i2c_read_seconds=0.002,
-    )
-    assert sample is not None
-    assert sample.monotonic == 12.5
-    assert sample.gyro_dps == pytest.approx((0.875, -1.75, 32767 * observer.GYRO_DPS_PER_LSB))
-    assert sample.gyro_raw == (100, -200, 32767)
-    assert sample.accel_g is None
-    assert sample.accel_raw is None
-    assert sample.i2c_read_seconds == 0.002
-    accel = observer.decode_ready_sample(
-        0x01,
-        None,
-        _sensor_block([-16384, 0, 16384]),
-        gyro_monotonic=None,
-        accel_monotonic=13.0,
-    )
-    assert accel is not None
-    assert accel.gyro_dps is None
-    assert accel.accel_g == pytest.approx((-16384 * observer.ACCEL_G_PER_LSB, 0.0, 16384 * observer.ACCEL_G_PER_LSB))
-    assert accel.accel_raw == (-16384, 0, 16384)
-    assert observer.decode_ready_sample(
-        0,
-        None,
-        None,
-        gyro_monotonic=None,
-        accel_monotonic=None,
-    ) is None
 
 
 def test_window_summary_reports_real_sample_rate_and_gaps() -> None:
@@ -274,119 +208,14 @@ def test_i2c_read_registers_builds_combined_read_transfer(monkeypatch) -> None:
         ).contents
         assert request.count == 2
         assert request.messages[0].length == 1
-        assert request.messages[0].buffer[0] == observer.STATUS_REGISTER
+        assert request.messages[0].buffer[0] == 0x1E
         assert request.messages[1].flags == observer.I2C_M_RD
         for index, value in enumerate(range(16)):
             request.messages[1].buffer[index] = value
         return 2
 
     monkeypatch.setattr(observer._LIBC, "ioctl", fake_ioctl)
-    assert device.read_registers(observer.STATUS_REGISTER, 16) == bytes(range(16))
-
-
-@pytest.mark.parametrize(
-    ("status", "expected_registers"),
-    [
-        (0x02, [observer.STATUS_REGISTER, observer.OUTX_L_G]),
-        (0x01, [observer.STATUS_REGISTER, observer.OUTX_L_XL]),
-        (0x03, [observer.STATUS_REGISTER, observer.OUTX_L_G, observer.OUTX_L_XL]),
-        (0x00, [observer.STATUS_REGISTER]),
-    ],
-)
-def test_sensor_reads_only_channels_whose_data_ready_flags_are_set(status, expected_registers) -> None:
-    class FakeI2C:
-        def __init__(self) -> None:
-            self.registers_read: list[int] = []
-
-        def read_registers(self, register: int, length: int) -> bytes:
-            self.registers_read.append(register)
-            if register == observer.STATUS_REGISTER:
-                return bytes([status])
-            return bytes(6)
-
-    i2c = FakeI2C()
-    sensor = object.__new__(observer.LSM6DS3)
-    sensor.i2c = i2c
-
-    result = sensor.read_sample()
-
-    assert i2c.registers_read == expected_registers
-    assert (result is not None) == bool(status & 0x03)
-
-
-def test_observer_broadcasts_each_52hz_sensor_sample_without_five_second_aggregation(tmp_path: Path) -> None:
-    assert observer.SAMPLE_POLL_SECONDS == pytest.approx(1 / 104)
-    instance = observer.Observer(
-        api_url="http://unused.invalid",
-        journal_path=tmp_path / "events.jsonl",
-        runtime_dir=tmp_path / "runtime",
-        status_path=tmp_path / "runtime" / "status.json",
-    )
-    instance._observe_window = lambda *_args: None
-    instance._write_status = lambda _details: None
-
-    class TimedSensor:
-        def __init__(self) -> None:
-            self.sample_count = 0
-            self.next_ready_at = time.monotonic()
-
-        def read_sample(self) -> observer.ImuSample | None:
-            now = time.monotonic()
-            if now < self.next_ready_at:
-                return None
-            self.sample_count += 1
-            self.next_ready_at += 1 / 52
-            if self.sample_count >= 52:
-                instance.stop_event.set()
-            return observer.ImuSample(
-                monotonic=now,
-                gyro_dps=(1.0, 2.0, 3.0),
-                accel_g=(0.0, 0.0, 1.0),
-                gyro_monotonic=now,
-                accel_monotonic=now,
-            )
-
-    subscriber = instance.sample_stream.subscribe()
-    instance._sample_loop(TimedSensor())
-    received = [subscriber.get_nowait()[0] for _ in range(subscriber.qsize())]
-
-    assert len(received) == 52
-    assert [sample["sequence"] for sample in received] == list(range(1, 53))
-    assert 48 <= received[-1]["observed_rate_hz"] <= 56
-
-
-def test_sensor_configuration_is_restored_on_clean_exit(tmp_path: Path) -> None:
-    class FakeI2C:
-        def __init__(self) -> None:
-            self.registers = {
-                observer.WHO_AM_I_REGISTER: observer.WHO_AM_I_LSM6DS3,
-                observer.CTRL1_XL: 0,
-                observer.CTRL2_G: 0,
-                observer.CTRL3_C: 0,
-            }
-
-        def read_registers(self, register: int, length: int) -> bytes:
-            return bytes(self.registers[register + offset] for offset in range(length))
-
-        def write_register(self, register: int, value: int) -> None:
-            self.registers[register] = value
-
-    i2c = FakeI2C()
-    sensor = observer.LSM6DS3(i2c, tmp_path / "runtime")
-
-    sensor.configure()
-    assert sensor.configured
-    assert {register: i2c.registers[register] for register in observer.IMU_CONFIGURATION} == observer.IMU_CONFIGURATION
-    assert sensor.state_path.exists()
-
-    sensor.restore()
-    assert not sensor.configured
-    assert {register: i2c.registers[register] for register in observer.IMU_CONFIGURATION} == {
-        observer.CTRL1_XL: 0,
-        observer.CTRL2_G: 0,
-        observer.CTRL3_C: 0,
-    }
-    assert not sensor.state_path.exists()
+    assert device.read_registers(0x1E, 16) == bytes(range(16))
 
 
 def test_service_is_isolated_from_the_can_bus_and_gpio() -> None:

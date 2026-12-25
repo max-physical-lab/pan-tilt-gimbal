@@ -28,12 +28,6 @@ def test_full_rate_imu_and_power_monitor_fit_together_only_at_400khz() -> None:
     assert i2c_budget.ina3221_occupancy(800, 400_000, fast_channels=3) > i2c_budget.INA3221_BUS_SHARE
 
 
-def test_legacy_polling_at_52hz_fits_the_default_bus() -> None:
-    settings = ImuRateSettings()
-    settings.validate_for_bus(100_000)
-    assert 0.10 < settings.occupancy(100_000) < 0.17  # matches the ~14% measured before this change
-
-
 def test_register_read_cost_is_address_pointer_and_data_bytes() -> None:
     assert i2c_budget.register_read_bits(2) == 9 * 5 + 2
     assert i2c_budget.register_read_bits(0) == 9 * 3 + 2

@@ -12,12 +12,12 @@ from typing import Any
 
 from dataclasses import dataclass
 
-from gimbalctl.hardware.imu import ImuSample, decode_ready_sample
 from gimbalctl.hardware.imu_fifo import FIFO_ACCEL_FS_BITS, ImuRateSettings, decode_fifo_sets, sets_in
 from imu_observer.config import (
     CTRL1_XL,
     CTRL2_G,
     CTRL3_C,
+    CTRL3_C_VALUE,
     FIFO_CTRL3,
     FIFO_CTRL4,
     FIFO_CTRL5,
@@ -33,10 +33,6 @@ from imu_observer.config import (
     I2C_ADDRESS,
     I2C_M_RD,
     I2C_RDWR,
-    IMU_CONFIGURATION,
-    OUTX_L_G,
-    OUTX_L_XL,
-    STATUS_REGISTER,
     WHO_AM_I_LSM6DS3,
     WHO_AM_I_REGISTER,
 )
@@ -56,6 +52,8 @@ class I2CRdwrData(ctypes.Structure):
 
 
 _LIBC = ctypes.CDLL(None, use_errno=True)
+_LIBC.ioctl.argtypes = [ctypes.c_int, ctypes.c_ulong, ctypes.c_void_p]
+_LIBC.ioctl.restype = ctypes.c_int
 
 
 class I2CDevice:
@@ -122,22 +120,13 @@ class LSM6DS3:
         self.identity: int | None = None
         self.configured = False
 
-    @property
-    def mode(self) -> str:
-        return self.settings.mode
-
-    def _tracked_registers(self) -> tuple[int, ...]:
-        return (*IMU_CONFIGURATION, *FIFO_REGISTERS) if self.mode == "fifo" else tuple(IMU_CONFIGURATION)
-
     def fifo_enable_value(self) -> int:
         return (self.settings.odr_code << 3) | FIFO_MODE_CONTINUOUS
 
     def target_configuration(self) -> dict[int, int]:
         odr = self.settings.odr_code << 4
-        if self.mode == "poll":
-            return dict(IMU_CONFIGURATION)
         return {
-            CTRL3_C: IMU_CONFIGURATION[CTRL3_C],
+            CTRL3_C: CTRL3_C_VALUE,
             CTRL1_XL: odr | FIFO_ACCEL_FS_BITS,
             CTRL2_G: odr,
             FIFO_CTRL3: FIFO_NO_DECIMATION,
@@ -149,7 +138,7 @@ class LSM6DS3:
         if self.identity != WHO_AM_I_LSM6DS3:
             raise RuntimeError(f"unexpected LSM6DS3 WHO_AM_I: 0x{self.identity:02x}")
         self.runtime_dir.mkdir(parents=True, exist_ok=True)
-        tracked = self._tracked_registers()
+        tracked = (CTRL1_XL, CTRL2_G, CTRL3_C, *FIFO_REGISTERS)
         if self.state_path.exists():
             saved = json.loads(self.state_path.read_text(encoding="utf-8"))
             if saved.get("who_am_i") != WHO_AM_I_LSM6DS3:
@@ -186,16 +175,14 @@ class LSM6DS3:
 
     def _apply_configuration(self) -> None:
         target = self.target_configuration()
-        if self.mode == "fifo":
-            # Bypass first: it empties the FIFO and clears a stale overrun flag.
-            self.i2c.write_register(FIFO_CTRL5, 0x00)
+        # Bypass first: it empties the FIFO and clears a stale overrun flag.
+        self.i2c.write_register(FIFO_CTRL5, 0x00)
         # Enable block-data-update and address auto-increment before the data rate.
         order = [CTRL3_C] + [register for register in target if register != CTRL3_C]
         for register in order:
             self.i2c.write_register(register, target[register])
-        if self.mode == "fifo":
-            target[FIFO_CTRL5] = self.fifo_enable_value()
-            self.i2c.write_register(FIFO_CTRL5, target[FIFO_CTRL5])
+        target[FIFO_CTRL5] = self.fifo_enable_value()
+        self.i2c.write_register(FIFO_CTRL5, target[FIFO_CTRL5])
         actual = {register: self.i2c.read_registers(register, 1)[0] for register in target}
         if actual != target:
             raise RuntimeError(f"IMU configuration readback mismatch: {actual}")
@@ -218,23 +205,6 @@ class LSM6DS3:
         block = self.i2c.read_registers(FIFO_DATA_OUT_L, count * 12)
         done = time.monotonic()
         return FifoBatch(decode_fifo_sets(block), done, done - started, False, available - count)
-
-    def read_sample(self) -> ImuSample | None:
-        started = time.monotonic()
-        status = self.i2c.read_registers(STATUS_REGISTER, 1)[0]
-        gyro_block = self.i2c.read_registers(OUTX_L_G, 6) if status & 0x02 else None
-        gyro_time = time.monotonic() if gyro_block is not None else None
-        accel_block = self.i2c.read_registers(OUTX_L_XL, 6) if status & 0x01 else None
-        accel_time = time.monotonic() if accel_block is not None else None
-        finished = time.monotonic()
-        return decode_ready_sample(
-            status,
-            gyro_block,
-            accel_block,
-            gyro_monotonic=gyro_time,
-            accel_monotonic=accel_time,
-            i2c_read_seconds=finished - started,
-        )
 
     def restore(self) -> None:
         if not self.original_registers:

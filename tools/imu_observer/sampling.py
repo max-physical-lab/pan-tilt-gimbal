@@ -1,7 +1,6 @@
 """Sensor sampling loops, rate settings and raw capture for the IMU observer.
 
-Two read paths feed one downstream pipeline. The legacy polling loop (52 Hz) reads data-ready
-registers. The FIFO loop drains the sensor's hardware FIFO in short batches at up to 1.66 kHz,
+The loop drains the sensor's hardware FIFO in short batches at up to 1.66 kHz,
 reconstructs per-sample times from the sample count, and averages sets down to the operator-selected
 stream rate (`stream_hz`, default 52). Everything downstream (window summaries, SSE, release
 gates) sees that one stream; window sizes and thresholds follow it through `StreamTiming`.
@@ -21,9 +20,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from gimbalctl.hardware.imu import IMU_ODR_HZ, ImuSample, vector_norm
+from gimbalctl.hardware.imu import ImuSample, vector_norm
 from gimbalctl.hardware.imu_fifo import (
     FIFO_ACCEL_G_PER_LSB,
+    ODR_CODES,
     ODR_NOMINAL_HZ,
     RAW_FLAG_GAP_BEFORE,
     RAW_RECORD_HEADER,
@@ -38,7 +38,6 @@ from gimbalctl.hardware.imu_timing import StreamTiming
 from gimbalctl.hardware.sensor_history import NAN, TieredHistory
 from imu_observer.config import BASELINE_WINDOW_SECONDS, RAW_CAPTURE_MAX_SECONDS
 
-POLL_SECONDS = 1.0 / (IMU_ODR_HZ * 2)
 SUMMARY_PERIOD_SECONDS = 1.0
 HOUSEKEEPING_SECONDS = 0.05
 BASELINE_GYRO_RATE_AMBIGUITY_DPS = 3.0
@@ -88,7 +87,7 @@ class SamplingMixin:
     def get_settings(self) -> dict[str, Any]:
         return {"status": "ok", **self.rate_settings.as_dict(), "bus_clock_hz": self.bus_hz,
                 "bus_occupancy_estimate": round(self.rate_settings.occupancy(self.bus_hz), 3),
-                "supported_odr_hz": sorted(ODR_NOMINAL_HZ),
+                "supported_odr_hz": sorted(ODR_CODES),
                 "supported_stream_hz": list(STREAM_HZ_CHOICES)}
 
     def _refuse_if_busy(self) -> None:
@@ -164,8 +163,6 @@ class SamplingMixin:
             raise ValueError("seconds must be a number")
         if not 0.5 <= seconds <= RAW_CAPTURE_MAX_SECONDS:
             raise ValueError(f"seconds must be 0.5..{RAW_CAPTURE_MAX_SECONDS}")
-        if self.rate_settings.mode != "fifo":
-            raise ValueError("raw capture needs a FIFO rate (odr_hz >= 104)")
         with self._control_lock:
             if self._raw_request is not None or self._raw_file is not None:
                 raise PermissionError("a raw capture is already running")
@@ -266,31 +263,10 @@ class SamplingMixin:
         )
         self._window_start = now
 
-    # --- loops --------------------------------------------------------------------------
+    # --- loop ---------------------------------------------------------------------------
 
     def _sample_loop(self, sensor: Any) -> None:
         self._begin_windows()
-        if getattr(sensor, "mode", "poll") == "fifo":
-            self._fifo_loop(sensor)
-        else:
-            self._poll_loop(sensor)
-
-    def _poll_loop(self, sensor: Any) -> None:
-        next_sample = time.monotonic()
-        while not self.stop_event.is_set() and not self.reconfigure_event.is_set():
-            sample = sensor.read_sample()
-            now = time.monotonic()
-            if sample is not None:
-                self._ingest(sample)
-            self._close_window_if_due(now)
-            next_sample += POLL_SECONDS
-            delay = next_sample - time.monotonic()
-            if delay > 0:
-                self.stop_event.wait(delay)
-            else:
-                next_sample = time.monotonic()
-
-    def _fifo_loop(self, sensor: Any) -> None:
         settings: ImuRateSettings = sensor.settings
         clock = FifoClock(ODR_NOMINAL_HZ[settings.odr_hz])
         reducer = TriangleReducer(settings.decimation)
@@ -394,7 +370,7 @@ class SamplingMixin:
                     "odr_hz": self.rate_settings.odr_hz,
                     "set_period_seconds": period,
                     "gyro_dps_per_lsb": 0.00875,
-                    "accel_g_per_lsb": FIFO_ACCEL_G_PER_LSB if self.rate_settings.mode == "fifo" else 0.000061,
+                    "accel_g_per_lsb": FIFO_ACCEL_G_PER_LSB,
                     "sets": sets,
                     "fifo_overruns_total": self._fifo_stats["overruns"],
                 }) + "\n", encoding="utf-8")

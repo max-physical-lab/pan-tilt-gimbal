@@ -20,16 +20,16 @@ from gimbalctl.hardware.imu_fifo import (
 
 
 @pytest.mark.parametrize(
-    ("odr", "code", "mode", "decimation"),
-    [(52, 0x3, "poll", 1), (104, 0x4, "fifo", 2), (416, 0x6, "fifo", 8), (1660, 0x8, "fifo", 32)],
+    ("odr", "code", "decimation"),
+    [(104, 0x4, 2), (416, 0x6, 8), (1660, 0x8, 32)],
 )
-def test_settings_map_to_sensor_codes_and_stream_decimation(odr, code, mode, decimation) -> None:
+def test_settings_map_to_sensor_codes_and_stream_decimation(odr, code, decimation) -> None:
     settings = ImuRateSettings(odr_hz=odr)
-    assert (settings.odr_code, settings.mode, settings.decimation) == (code, mode, decimation)
+    assert (settings.odr_code, settings.decimation) == (code, decimation)
     assert ODR_CODES[odr] == code
 
 
-@pytest.mark.parametrize("bad", [0, 51, 53, 3330, -1, True])
+@pytest.mark.parametrize("bad", [0, 52, 53, 3330, -1, True])
 def test_settings_reject_values_outside_the_whitelist(bad) -> None:
     with pytest.raises(ValueError):
         ImuRateSettings.from_mapping({"odr_hz": bad})
@@ -61,6 +61,12 @@ def test_settings_persist_atomically_and_default_when_absent(tmp_path) -> None:
     path.write_text("{not json", encoding="utf-8")
     with pytest.raises(json.JSONDecodeError):
         load_rate_settings(path)
+
+
+def test_a_saved_rate_that_no_longer_exists_loads_as_the_default(tmp_path) -> None:
+    path = tmp_path / "rate-settings.json"
+    path.write_text('{"odr_hz": 52, "batch_ms": 8}', encoding="utf-8")
+    assert load_rate_settings(path) == ImuRateSettings(batch_ms=8)
 
 
 def test_fifo_blocks_decode_to_whole_signed_sets() -> None:

@@ -19,8 +19,6 @@ EDGE_SECONDS = 40 / REFERENCE_STREAM_HZ  # gravity start/end averaging span of t
 GAP_FACTOR = 1.5  # a sample interval beyond this many periods counts as missed samples
 GATE_TOLERANCE = 0.15
 REFERENCE_BAND_HZ = (45.0, 58.0)  # the release gates' historical 52 Hz acceptance band, kept exactly
-MIN_PROBE_SAMPLES = 20
-RECENT_RAW_SAMPLES = 104  # journal event payload size; deliberately independent of the stream rate
 
 
 @dataclass(frozen=True)
@@ -62,16 +60,6 @@ class StreamTiming:
         return round(EDGE_SECONDS * self.stream_hz)
 
     @property
-    def probe_samples(self) -> int:
-        """Samples a release probe should read: the historical 20 at 52 Hz, a full second otherwise."""
-        return MIN_PROBE_SAMPLES if self.stream_hz == REFERENCE_STREAM_HZ else self.stream_hz
-
-    @property
-    def gate_gap_seconds(self) -> float:
-        """Largest tolerated sample gap; the 52 Hz value is the gates' historical 1.5 / 52."""
-        return GAP_FACTOR / REFERENCE_STREAM_HZ if self.stream_hz == REFERENCE_STREAM_HZ else self.gap_seconds
-
-    @property
     def gate_band_hz(self) -> tuple[float, float]:
         if self.stream_hz == REFERENCE_STREAM_HZ:
             return REFERENCE_BAND_HZ
@@ -86,4 +74,4 @@ class StreamTiming:
         }
 
 
-__all__ = ["RECENT_RAW_SAMPLES", "REFERENCE_STREAM_HZ", "StreamTiming"]
+__all__ = ["REFERENCE_STREAM_HZ", "StreamTiming"]

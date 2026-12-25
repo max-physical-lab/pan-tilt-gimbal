@@ -21,7 +21,7 @@ from gimbalctl.hardware import i2c_budget
 from gimbalctl.hardware.imu import GYRO_DPS_PER_LSB, ImuSample
 
 # CTRL1_XL / CTRL2_G ODR_x[3:0] code and FIFO_CTRL5 ODR_FIFO[3:0] share one table on the LSM6DS3.
-ODR_CODES: dict[int, int] = {52: 0x3, 104: 0x4, 208: 0x5, 416: 0x6, 833: 0x7, 1660: 0x8}
+ODR_CODES: dict[int, int] = {104: 0x4, 208: 0x5, 416: 0x6, 833: 0x7, 1660: 0x8}
 ODR_NOMINAL_HZ: dict[int, float] = {
     52: 52.0833,
     104: 104.1667,
@@ -32,12 +32,12 @@ ODR_NOMINAL_HZ: dict[int, float] = {
 }
 # Measured on the gimbal's part: the sensor clock runs this much above the datasheet nominal.
 ODR_CLOCK_RATIO = 1.0133
-# FIFO mode runs the accelerometer at +-8 g (CTRL1_XL FS_XL = 0b11). At +-2 g the 100-400 Hz vibration of the
+# The accelerometer runs at +-8 g (CTRL1_XL FS_XL = 0b11). At +-2 g the 100-400 Hz vibration of the
 # fans at full speed clips the gravity axis (peaks beyond 2 g), which shifts the averaged value by ~0.3 g and
-# reads as IMU activity; the part's low-ODR polling mode filters that before the converter and is unaffected.
+# reads as IMU activity.
 FIFO_ACCEL_FS_BITS = 0x0C
 FIFO_ACCEL_G_PER_LSB = 0.000244
-POLL_ODR_HZ = 52  # the legacy data-ready polling mode; every faster rate uses the FIFO
+RETIRED_ODR_HZ = 52  # may still be saved on the Pi; loading it must not stop the observer
 DEFAULT_STREAM_HZ = 52
 STREAM_HZ_CHOICES = (52, 104, 208, 416)  # delivery rates operators may select; never below 52
 # Every ODR is the 1666.67 Hz base divided by a power of two, so ODR/stream is an exact integer that
@@ -57,7 +57,7 @@ OFFSET_SLEW_PER_SET = 0.0005  # fraction of a set period the clock offset may mo
 
 @dataclass(frozen=True)
 class ImuRateSettings:
-    odr_hz: int = POLL_ODR_HZ
+    odr_hz: int = 1660
     batch_ms: int = DEFAULT_BATCH_MS
     stream_hz: int = DEFAULT_STREAM_HZ
 
@@ -74,10 +74,6 @@ class ImuRateSettings:
             raise ValueError(f"stream_hz must be one of {list(STREAM_HZ_CHOICES)}")
         if self.stream_hz > self.odr_hz:
             raise ValueError(f"stream_hz {self.stream_hz} cannot exceed odr_hz {self.odr_hz}; lower stream_hz too")
-
-    @property
-    def mode(self) -> str:
-        return "poll" if self.odr_hz == POLL_ODR_HZ else "fifo"
 
     @property
     def odr_code(self) -> int:
@@ -98,8 +94,6 @@ class ImuRateSettings:
         return self.effective_hz / self.decimation
 
     def occupancy(self, bus_hz: int) -> float:
-        if self.mode == "poll":
-            return i2c_budget.imu_poll_occupancy(self.odr_hz, bus_hz)
         return i2c_budget.imu_fifo_occupancy(self.effective_hz, self.batch_ms, bus_hz)
 
     def validate_for_bus(self, bus_hz: int) -> None:
@@ -111,7 +105,6 @@ class ImuRateSettings:
         return {
             "odr_hz": self.odr_hz,
             "batch_ms": self.batch_ms,
-            "mode": self.mode,
             "stream_hz": self.stream_hz,
             "stream_decimation": self.decimation,
             "expected_odr_hz": round(self.effective_hz, 2),
@@ -158,7 +151,10 @@ def load_rate_settings(
         raw = json.loads(text)
         if not isinstance(raw, dict):
             raise ValueError("settings must be a JSON object")
-        base = ImuRateSettings.from_mapping({key: raw[key] for key in ("odr_hz", "batch_ms") if key in raw})
+        stored = {key: raw[key] for key in ("odr_hz", "batch_ms") if key in raw}
+        if stored.get("odr_hz") == RETIRED_ODR_HZ:
+            del stored["odr_hz"]
+        base = ImuRateSettings.from_mapping(stored)
     if stream_path is None:
         return base
     try:
@@ -336,28 +332,6 @@ class TriangleReducer:
         )
 
 
-def read_raw_capture(path: Path) -> tuple[list[float], list[tuple[int, int, int, int, int, int]], int]:
-    """Full-rate sets and their reconstructed times from a raw capture file, plus its gap count."""
-    data = path.read_bytes()
-    times: list[float] = []
-    sets: list[tuple[int, int, int, int, int, int]] = []
-    gaps = 0
-    offset = 0
-    while offset < len(data):
-        if offset + RAW_RECORD_HEADER.size > len(data):
-            raise ValueError("truncated raw capture header")
-        first, count, flags, period = RAW_RECORD_HEADER.unpack_from(data, offset)
-        offset += RAW_RECORD_HEADER.size
-        body = data[offset:offset + count * SET_BYTES]
-        if len(body) != count * SET_BYTES:
-            raise ValueError("truncated raw capture record")
-        offset += count * SET_BYTES
-        gaps += 1 if flags & RAW_FLAG_GAP_BEFORE else 0
-        times.extend(first + index * period for index in range(count))
-        sets.extend(decode_fifo_sets(body))
-    return times, sets, gaps
-
-
 def sets_in(diff_words: int) -> int:
     """Whole sets available for a FIFO word count; a trailing partial set stays for the next read."""
     return diff_words // SET_WORDS
@@ -374,7 +348,6 @@ __all__ = [
     "STREAM_SETTINGS_FILE",
     "decode_fifo_sets",
     "load_rate_settings",
-    "read_raw_capture",
     "save_rate_settings",
     "sets_in",
 ]

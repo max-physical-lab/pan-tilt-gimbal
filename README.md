@@ -18,7 +18,7 @@ Lyra / Raspberry Pi
     │                                    ├─ Pi fan API
     │                                    └─ camera service ── Pi Camera Module（裝有模組時）
     ├─ 控制程序（HTTP API，唯一的 CAN 擁有者）── CANable ── SERVO42D ID 1 / ID 2
-    ├─ IMU observer ── I²C1 / LSM6DS3；感測器可選 52 Hz 輪詢或至 1.66 kHz 硬體 FIFO 取樣，下游一律收 52 Hz 降採樣樣本經 SSE 直送面板，健康摘要另每秒更新
+    ├─ IMU observer ── I²C1 / LSM6DS3；感測器以硬體 FIFO 取樣（預設 1.66 kHz），下游一律收 52 Hz 降採樣樣本經 SSE 直送面板，健康摘要另每秒更新
     ├─ 共用熱管理 API ── GPIO18 / Pi 風扇；GPIO19、20、21 / 兩顆 Nidec（依 INA3221 馬達功率調速）
     └─ TFT renderer ── SPI / 本機狀態畫面
 ```

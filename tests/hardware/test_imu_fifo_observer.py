@@ -14,7 +14,7 @@ import pytest
 TOOLS = Path(__file__).parents[2] / "tools"
 sys.path.insert(0, str(TOOLS))
 
-from gimbalctl.hardware.imu_fifo import FIFO_ACCEL_FS_BITS, FIFO_ACCEL_G_PER_LSB, ImuRateSettings, read_raw_capture  # noqa: E402
+from gimbalctl.hardware.imu_fifo import FIFO_ACCEL_FS_BITS, FIFO_ACCEL_G_PER_LSB, RAW_RECORD_HEADER, ImuRateSettings  # noqa: E402
 from gimbalctl.hardware.imu_stream import create_imu_stream_server  # noqa: E402
 from imu_observer.config import (  # noqa: E402
     CTRL1_XL,
@@ -137,14 +137,6 @@ def test_overrun_is_reported_without_reading_stale_data_and_reset_clears_it(tmp_
     assert not i2c.overrun and i2c.registers[FIFO_CTRL5] != 0
 
 
-def test_polling_mode_never_touches_fifo_registers(tmp_path) -> None:
-    i2c = FakeFifoI2C()
-    sensor = LSM6DS3(i2c, tmp_path / "runtime")
-    sensor.configure()
-    assert not {register for register, _ in i2c.writes} & set(FIFO_REGISTERS)
-    assert sensor.mode == "poll" and i2c.registers[CTRL1_XL] == 0x30
-
-
 # ---- observer loop, settings endpoint, raw capture --------------------------------------
 
 
@@ -164,8 +156,6 @@ def _observer(tmp_path: Path, **overrides) -> observer.Observer:
 
 
 class ScriptedFifoSensor:
-    mode = "fifo"
-
     def __init__(self, instance: observer.Observer, settings: ImuRateSettings, batches) -> None:
         self.settings = settings
         self.instance = instance
@@ -237,18 +227,21 @@ def test_raw_capture_writes_full_rate_sets_and_marks_gaps(tmp_path) -> None:
     status = instance.raw_capture_status()
     assert status["state"] == "complete" and status["sets"] == 40
     path = Path(status["path"])
-    times, sets, gaps = read_raw_capture(path)
-    assert len(sets) == len(times) == 40 and gaps == 2  # the open and the overrun
-    assert {item[0] for item in sets} == {7, 9}
+    data, offset, values, gaps = path.read_bytes(), 0, [], 0
+    while offset < len(data):
+        _first, count, flags, _period = RAW_RECORD_HEADER.unpack_from(data, offset)
+        offset += RAW_RECORD_HEADER.size
+        values += [struct.unpack_from("<h", data, offset + 12 * index)[0] for index in range(count)]
+        offset += 12 * count
+        gaps += flags & 1
+    assert len(values) == 40 and gaps == 2  # the open and the overrun
+    assert set(values) == {7, 9}
     sidecar = json.loads(path.with_suffix(".json").read_text(encoding="utf-8"))
     assert sidecar["sets"] == 40 and sidecar["odr_hz"] == 416
 
 
 def test_raw_capture_validates_requests(tmp_path) -> None:
     instance = _observer(tmp_path)
-    with pytest.raises(ValueError, match="FIFO"):
-        instance.start_raw_capture({"seconds": 5})
-    instance.rate_settings = ImuRateSettings(odr_hz=1660)
     for bad in ({"seconds": 0}, {"seconds": 61}, {"seconds": True}, {"s": 3}, [], {"seconds": 5, "x": 1}):
         with pytest.raises(ValueError):
             instance.start_raw_capture(bad)
@@ -282,25 +275,57 @@ def _call(url: str, body: object | None = None):
 def test_settings_endpoint_validates_persists_and_requests_a_sensor_restart(control_server) -> None:
     instance, base = control_server
     status, document = _call(f"{base}/settings")
-    assert status == 200 and document["odr_hz"] == 52 and 1660 in document["supported_odr_hz"]
-    status, document = _call(f"{base}/settings", {"odr_hz": 1660})
-    assert status == 200 and document["mode"] == "fifo" and document["bus_occupancy_estimate"] < 0.55
+    assert status == 200 and document["odr_hz"] == 1660 and 104 in document["supported_odr_hz"]
+    status, document = _call(f"{base}/settings", {"odr_hz": 416})
+    assert status == 200 and document["bus_occupancy_estimate"] < 0.55
     assert instance.reconfigure_event.is_set()
-    assert json.loads(instance.settings_path.read_text(encoding="utf-8"))["odr_hz"] == 1660
+    assert json.loads(instance.settings_path.read_text(encoding="utf-8"))["odr_hz"] == 416
     assert _call(f"{base}/settings", {"odr_hz": 1000})[0] == 400
     assert _call(f"{base}/settings", {"odr_hz": 104, "extra": 1})[0] == 400
-    assert instance.rate_settings.odr_hz == 1660  # rejected requests changed nothing
+    assert instance.rate_settings.odr_hz == 416  # rejected requests changed nothing
 
 
 def test_settings_endpoint_refuses_rates_the_bus_cannot_carry(control_server) -> None:
     instance, base = control_server
     instance.bus_hz = 100_000
-    status, document = _call(f"{base}/settings", {"odr_hz": 1660})
+    status, document = _call(f"{base}/settings", {"odr_hz": 833})
     assert status == 400 and "I2C bus" in document["message"]
-    assert instance.rate_settings.odr_hz == 52
+    assert instance.rate_settings.odr_hz == 1660
 
 
 def test_unchanged_settings_do_not_restart_the_sensor(control_server) -> None:
     instance, base = control_server
-    assert _call(f"{base}/settings", {"odr_hz": 52})[0] == 200
+    assert _call(f"{base}/settings", {"odr_hz": 1660})[0] == 200
     assert not instance.reconfigure_event.is_set()
+
+
+def test_a_lost_sensor_is_reported_unavailable_and_sampled_again_when_it_returns(tmp_path, monkeypatch) -> None:
+    instance = _observer(tmp_path, stream_port=0)
+    states: list[str] = []
+    instance._write_status = lambda details: states.append(details["state"])
+    instance.api.start = lambda: None
+    instance.api.thread = threading.Thread(target=lambda: None)
+    instance.api.thread.start()
+    monkeypatch.setattr(instance.stop_event, "wait", lambda _timeout=None: instance.stop_event.is_set())
+    attempts: list[int] = []
+
+    class Bus:
+        def close(self) -> None:
+            pass
+
+    def open_sensor(i2c, _runtime, settings):
+        attempts.append(1)
+        if len(attempts) == 1:
+            raise OSError("sensor gone")
+        sensor = ScriptedFifoSensor(instance, settings, [_batch(64)])
+        sensor.i2c, sensor.identity = i2c, WHO_AM_I_LSM6DS3
+        sensor.configure = sensor.restore = lambda: None
+        sensor.target_configuration = dict
+        return sensor
+
+    monkeypatch.setattr(observer, "I2CDevice", Bus)
+    monkeypatch.setattr(observer, "LSM6DS3", open_sensor)
+    assert instance.run() == 0
+    assert len(attempts) == 2
+    assert states.index("unavailable") < states.index("warming_up") < states.index("stopped")
+    assert instance.sensor_state == "stopped" and instance.last_sample_monotonic is not None

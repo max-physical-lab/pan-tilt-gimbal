@@ -101,13 +101,12 @@ def test_the_reference_rate_reproduces_the_original_constants() -> None:
     assert (timing.rate_window_samples, timing.summary_window_samples) == (104, 104)
     assert (timing.baseline_window_samples, timing.edge_samples) == (520, 40)
     assert timing.gate_band_hz == (45.0, 58.0)
-    assert timing.probe_samples == 20 and timing.gate_gap_seconds == 1.5 / 52
 
 
 def test_faster_streams_scale_every_count_with_the_rate() -> None:
     timing = StreamTiming(208)
     assert (timing.rate_window_samples, timing.baseline_window_samples) == (416, 2080)
-    assert (timing.edge_samples, timing.probe_samples) == (160, 208)
+    assert timing.edge_samples == 160
     low, high = timing.gate_band_hz
     assert low == pytest.approx(211.1 * 0.85, rel=1e-3) and high == pytest.approx(211.1 * 1.15, rel=1e-3)
     assert timing.gap_seconds == pytest.approx(1.5 / 211.1, rel=1e-3)

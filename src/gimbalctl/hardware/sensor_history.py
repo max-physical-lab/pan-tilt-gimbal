@@ -160,10 +160,6 @@ class TieredHistory:
         self._coarse.append((moment, rows, *mean, *low, *high))
         self._coarse_acc.reset()
 
-    def latest_time(self) -> float | None:
-        with self._lock:
-            return self._fine.time_at(self._fine.size - 1) if self._fine.size else None
-
     def read(
         self,
         *,
