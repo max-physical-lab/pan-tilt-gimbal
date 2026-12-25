@@ -444,12 +444,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
-    package_files = sorted((ROOT / "src" / "gimbalctl").glob("*.py"))
-    runtime_identity = runtime_release_identity(
-        Path(__file__),
-        component="gimbal-api-facade",
-        artifact_paths=[Path(api.__file__), Path(gimbal_camera_host.__file__), *package_files],
-    )
+    runtime_identity = runtime_release_identity()
     server = ThreadingHTTPServer((args.host, args.port), Handler)
     server.facade = GimbalFacade(UnixJsonRpcClient(args.socket), runtime_identity)  # type: ignore[attr-defined]
     print(

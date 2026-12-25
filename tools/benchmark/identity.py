@@ -1,4 +1,4 @@
-"""Which code flew a run: the client's git commit and the runtime's release, kept in every record so that two runs can be compared.
+"""Which code flew a run: the client's git commit and the runtime's, kept in every record so that two runs can be compared.
 
 Standard library only.
 """
@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any
 
 REPOSITORY = Path(__file__).resolve().parents[2]
-SHOWN = 12  # characters of a commit or release id that are printed; the record keeps all of them
+SHOWN = 12  # characters of a commit that are printed; the record keeps all of them
 
 
 def _git(folder: Path, *args: str) -> str | None:
@@ -30,6 +30,7 @@ def client(folder: Path = REPOSITORY) -> dict[str, Any]:
 def describe(software: dict[str, Any] | None) -> str:
     """One line for a report; what the record does not hold (an older one, or a run that ended before the runtime answered) is "unknown"."""
     software = software or {}
-    release = (software.get("runtime") or {}).get("release_id") or "unknown"
+    runtime = software.get("runtime") or {}
+    release = runtime.get("commit") or runtime.get("release_id") or "unknown"  # records older than deploy/deploy.py name a release id
     edited = " (edited)" if software.get("dirty") else ""
-    return f"client commit {(software.get('commit') or 'unknown')[:SHOWN]}{edited}; runtime release {release[:SHOWN]}"
+    return f"client commit {(software.get('commit') or 'unknown')[:SHOWN]}{edited}; runtime commit {release[:SHOWN]}"

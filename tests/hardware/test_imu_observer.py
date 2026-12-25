@@ -126,9 +126,7 @@ def _api_sample(
 def test_observer_status_includes_the_process_release_identity(tmp_path: Path) -> None:
     runtime_dir = tmp_path / "runtime"
     identity = {
-        "release_id": "a" * 64,
-        "component": "imu-observer",
-        "artifact_sha256": "b" * 64,
+        "commit": "a" * 40,
         "process_started_at": "2026-09-28T00:00:00Z",
     }
     instance = observer.Observer(
@@ -549,19 +547,13 @@ def test_sensor_configuration_is_restored_on_clean_exit(tmp_path: Path) -> None:
     assert not sensor.state_path.exists()
 
 
-def test_deployment_isolated_from_motor_api_and_gpio() -> None:
+def test_service_is_isolated_from_the_can_bus_and_gpio() -> None:
     repo_root = Path(__file__).parents[2]
     service = (repo_root / "deploy" / "units" / "pan-tilt-gimbal-imu-observer.service").read_text(encoding="utf-8")
-    deploy = (repo_root / "deploy" / "installers" / "deploy-gimbal-imu-observer.sh").read_text(encoding="utf-8")
 
-    assert "/home/chenliangyu/pan-tilt-gimbal/current/tools/gimbal_imu_observer.py" in service
     assert "/dev/i2c-1" in service
     assert "GPIO" not in service.upper()
     assert "CAN" not in service.upper()
-    assert "Refusing legacy observer deployment" in deploy
-    assert "exit 64" in deploy
-    assert "systemctl" not in deploy
-    assert "pinctrl set" not in deploy
 
 
 def test_constant_large_gyro_offset_is_not_itself_motion() -> None:
@@ -922,13 +914,3 @@ def test_journal_retention_is_bounded_by_bytes_and_record_count(tmp_path: Path, 
     assert [json.loads(line)["details"]["index"] for line in lines] == sorted(
         json.loads(line)["details"]["index"] for line in lines
     )
-
-
-def test_observer_deployment_uses_atomic_runtime_and_never_cuts_gpio17() -> None:
-    repo_root = Path(__file__).parents[2]
-    deploy = (repo_root / "deploy" / "installers" / "deploy-gimbal-imu-observer.sh").read_text(encoding="utf-8")
-
-    assert "Refusing legacy observer deployment" in deploy
-    assert "exit 64" in deploy
-    assert "systemctl" not in deploy
-    assert "pinctrl" not in deploy

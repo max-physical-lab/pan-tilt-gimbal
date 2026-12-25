@@ -22,7 +22,6 @@ from pathlib import Path
 from typing import Any
 
 SOURCE_ROOT = Path(__file__).resolve().parents[1] / "src"
-TOOLS_ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(SOURCE_ROOT))
 from gimbalctl.hardware import imu as imu_domain  # noqa: E402
 from gimbalctl.hardware.imu import (  # noqa: E402
@@ -74,24 +73,6 @@ SAMPLE_POLL_SECONDS = POLL_SECONDS
 SENSOR_STARTUP_SETTLE_SECONDS = 0.2
 EVENT_QUIET_SECONDS = 2.0
 HEARTBEAT_SECONDS = 60.0
-RUNTIME_ARTIFACT_PATHS = (
-    SOURCE_ROOT / "gimbalctl" / "__init__.py",
-    SOURCE_ROOT / "gimbalctl" / "hardware" / "__init__.py",
-    SOURCE_ROOT / "gimbalctl" / "service" / "__init__.py",
-    SOURCE_ROOT / "gimbalctl" / "hardware" / "i2c_budget.py",
-    SOURCE_ROOT / "gimbalctl" / "hardware" / "imu.py",
-    SOURCE_ROOT / "gimbalctl" / "hardware" / "imu_fifo.py",
-    SOURCE_ROOT / "gimbalctl" / "hardware" / "imu_stream.py",
-    SOURCE_ROOT / "gimbalctl" / "hardware" / "imu_timing.py",
-    SOURCE_ROOT / "gimbalctl" / "hardware" / "sensor_history.py",
-    SOURCE_ROOT / "gimbalctl" / "service" / "release_identity.py",
-    TOOLS_ROOT / "imu_observer" / "__init__.py",
-    TOOLS_ROOT / "imu_observer" / "capture.py",
-    TOOLS_ROOT / "imu_observer" / "config.py",
-    TOOLS_ROOT / "imu_observer" / "i2c_driver.py",
-    TOOLS_ROOT / "imu_observer" / "observation_support.py",
-    TOOLS_ROOT / "imu_observer" / "sampling.py",
-)
 
 
 _LIBC.ioctl.argtypes = [ctypes.c_int, ctypes.c_ulong, ctypes.c_void_p]
@@ -599,9 +580,7 @@ def main() -> int:
     parser.add_argument("--stream-port", type=int, default=DEFAULT_STREAM_PORT)
     parser.add_argument("--settings-file", type=Path, default=None, help="persisted sensor rate settings")
     args = parser.parse_args()
-    runtime_identity = runtime_release_identity(
-        Path(__file__), component="imu-observer", artifact_paths=RUNTIME_ARTIFACT_PATHS
-    )
+    runtime_identity = runtime_release_identity()
     print(
         "Pan-Tilt Gimbal IMU observer "
         f"runtime={json.dumps(runtime_identity, sort_keys=True, separators=(',', ':'))}",

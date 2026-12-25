@@ -41,17 +41,14 @@ def test_pages_modules_and_styles_are_served_and_traversal_is_refused() -> None:
             assert error.value.code == 404
 
 
-def test_every_web_asset_is_served_unchanged_and_pinned_in_the_runtime_identity() -> None:
+def test_every_web_asset_is_served_unchanged() -> None:
     with running_server(PanelHandler) as panel:
         base = f"http://127.0.0.1:{panel.server_port}"
-        with urlopen(base + "/api/diagnostics/local-release", timeout=LONGER_THAN_A_STOP) as response:
-            artifacts = json.load(response)["release"]["artifacts"]
         assets = [path for path in sorted(WEB.rglob("*")) if path.is_file() and path.suffix in {".html", ".mjs", ".css"}]
         assert assets
         for path in assets:
             with urlopen(base + "/" + path.relative_to(WEB).as_posix(), timeout=LONGER_THAN_A_STOP) as response:
                 assert response.read() == path.read_bytes(), path
-            assert artifacts[str(path.resolve())], path
 
 
 def test_the_system_overview_is_the_home_page() -> None:

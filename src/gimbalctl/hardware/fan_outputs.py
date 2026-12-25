@@ -266,7 +266,7 @@ class HardwarePwm:
             raise GpioError(f"GPIO{pin} has no hardware PWM")
         if isinstance(fraction, bool) or not isinstance(fraction, (int, float)) or not 0.0 <= float(fraction) <= 1.0:
             raise ValueError("PWM duty must be between 0 and 1")
-        channel, alt, _ = spec
+        channel, alt = spec
         with self._lock:
             claims = self._claims.setdefault(channel, {})
             if fraction <= 0.0:

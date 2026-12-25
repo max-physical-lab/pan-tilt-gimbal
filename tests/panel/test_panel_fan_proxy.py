@@ -1,21 +1,15 @@
 from __future__ import annotations
 
 import json
+import os
 import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from pathlib import Path
 from urllib.request import Request, urlopen
 
-from gimbal_panel import Handler as PanelHandler, _runtime_identity
+from gimbal_panel import Handler as PanelHandler
 from waiting import LONGER_THAN_A_STOP, join
-
-WEB_PATHS = tuple(
-    path.relative_to(Path(__file__).parents[2]).as_posix()
-    for path in sorted((Path(__file__).parents[2] / "web").rglob("*"))
-    if path.suffix in {".html", ".mjs", ".css"} and path.is_file()
-)
 
 
 class UpstreamHandler(BaseHTTPRequestHandler):
@@ -181,35 +175,7 @@ def test_panel_exposes_the_identity_loaded_by_its_current_process() -> None:
 
     assert payload["status"] == "ok"
     identity = payload["release"]
-    assert identity["component"] == "local-panel"
-    assert identity["process_id"] > 0
-    assert identity["artifacts"][str((Path(__file__).parents[2] / "web" / "system.html").resolve())]
-    assert identity["artifacts"][str((Path(__file__).parents[2] / "web" / "motor" / "pose-controls.mjs").resolve())]
-    assert identity["artifacts"][str((Path(__file__).parents[2] / "web" / "motor" / "interlocks.mjs").resolve())]
-    assert identity["artifacts"][str((Path(__file__).parents[2] / "web" / "motor" / "stop-requests.mjs").resolve())]
-    assert identity["artifacts"][str((Path(__file__).parents[2] / "web" / "core" / "control-client.mjs").resolve())]
-
-
-def test_tailnet_runtime_identity_covers_the_exact_deployed_source_set() -> None:
-    identity = _runtime_identity("tailnet-panel")
-
-    assert identity["component"] == "tailnet-panel"
-    expected_paths = {
-        Path(__file__).parents[2] / "tools" / "gimbal_panel.py",
-        Path(__file__).parents[2] / "tools" / "release" / "deploy_tailnet_panel.py",
-        Path(__file__).parents[2] / "src" / "gimbalctl" / "service" / "release_identity.py",
-        Path(__file__).parents[2] / "src" / "gimbalctl" / "__init__.py",
-        Path(__file__).parents[2] / "web" / "motor" / "pose-controls.mjs",
-        Path(__file__).parents[2] / "web" / "motor" / "interlocks.mjs",
-        Path(__file__).parents[2] / "web" / "motor" / "stop-requests.mjs",
-        Path(__file__).parents[2] / "web" / "core" / "control-client.mjs",
-        Path(__file__).parents[2] / "web" / "system" / "display-mirror.mjs",
-        Path(__file__).parents[2] / "src" / "gimbalctl" / "panel" / "imu_stream.py",
-        Path(__file__).parents[2] / "src" / "gimbalctl" / "panel" / "web_assets.py",
-        *(Path(__file__).parents[2] / relative for relative in WEB_PATHS),
-    }
-    assert set(identity["artifacts"]) == {str(path.resolve()) for path in expected_paths}
-
+    assert identity["commit"] == "dev" and identity["process_id"] == os.getpid()
 
 
 def test_panel_marks_mutation_proxy_disconnect_as_unknown_and_returns_the_key() -> None:

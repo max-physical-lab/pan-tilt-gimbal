@@ -66,14 +66,14 @@ def test_camera_status_proxy_adds_availability_and_reason(monkeypatch: pytest.Mo
     monkeypatch.setattr(
         gimbal_panel,
         "_camera_runtime_status",
-        lambda: {"available": False, "enabled": False, "state": "unavailable", "reason": "service_not_installed"},
+        lambda: {"available": False, "enabled": False, "state": "unavailable", "reason": "service_not_loaded"},
     )
     with running_panel(Upstream) as (panel, _upstream):
         status, payload = get_json(f"http://127.0.0.1:{panel.server_port}/api/status")
 
     assert status == 200
     assert payload["gimbal"]["camera"]["available"] is False
-    assert payload["gimbal"]["camera"]["reason"] == "service_not_installed"
+    assert payload["gimbal"]["camera"]["reason"] == "service_not_loaded"
     assert payload["gimbal"]["camera"]["state"] == "unavailable"
 
 
@@ -95,14 +95,14 @@ def test_camera_status_proxy_creates_unavailable_camera_when_api_field_is_missin
     monkeypatch.setattr(
         gimbal_panel,
         "_camera_runtime_status",
-        lambda: {"available": False, "enabled": False, "state": "unavailable", "reason": "service_not_installed"},
+        lambda: {"available": False, "enabled": False, "state": "unavailable", "reason": "service_not_loaded"},
     )
     with running_panel(Upstream) as (panel, _upstream):
         status, payload = get_json(f"http://127.0.0.1:{panel.server_port}/api/status")
 
     assert status == 200
     assert payload["gimbal"]["camera"]["available"] is False
-    assert payload["gimbal"]["camera"]["reason"] == "service_not_installed"
+    assert payload["gimbal"]["camera"]["reason"] == "service_not_loaded"
 
 
 def test_camera_start_is_rejected_when_unavailable_but_malformed_requests_are_400(
@@ -122,7 +122,7 @@ def test_camera_start_is_rejected_when_unavailable_but_malformed_requests_are_40
     monkeypatch.setattr(
         gimbal_panel,
         "_camera_runtime_status",
-        lambda: {"available": False, "enabled": False, "state": "unavailable", "reason": "service_not_installed"},
+        lambda: {"available": False, "enabled": False, "state": "unavailable", "reason": "service_not_loaded"},
     )
     with running_panel(Upstream) as (panel, _upstream):
         url = f"http://127.0.0.1:{panel.server_port}/api/camera/power"
@@ -140,7 +140,7 @@ def test_camera_start_is_rejected_when_unavailable_but_malformed_requests_are_40
             urlopen(request, timeout=LONGER_THAN_A_STOP)
         try:
             assert unavailable_error.value.code == 503
-            assert json.load(unavailable_error.value)["reason"] == "service_not_installed"
+            assert json.load(unavailable_error.value)["reason"] == "service_not_loaded"
         finally:
             unavailable_error.value.close()
         assert Upstream.requests == 0
@@ -166,7 +166,7 @@ def test_camera_stop_is_forwarded_even_when_camera_readiness_is_unavailable(monk
     monkeypatch.setattr(
         gimbal_panel,
         "_camera_runtime_status",
-        lambda: {"available": False, "enabled": False, "state": "unavailable", "reason": "configuration_invalid"},
+        lambda: {"available": False, "enabled": False, "state": "unavailable", "reason": "service_state_unknown"},
     )
     with running_panel(Upstream) as (panel, _upstream):
         request = Request(
@@ -218,46 +218,13 @@ def test_camera_start_failure_is_translated_to_safe_503_message(monkeypatch: pyt
     assert "private path" not in payload["message"]
 
 
-def test_camera_runtime_status_reports_missing_service_and_configuration(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    unit = tmp_path / "pan-tilt-gimbal-camera.service"
-    config = tmp_path / "mediamtx-camera.yml"
-    supervisor = tmp_path / "pan-tilt-gimbal-camera-stream-supervisor.py"
-    monkeypatch.setattr(gimbal_panel, "CAMERA_UNIT_PATH", unit)
-    monkeypatch.setattr(gimbal_panel, "CAMERA_CONFIG_PATH", config)
-    monkeypatch.setattr(gimbal_panel, "CAMERA_SUPERVISOR_PATH", supervisor)
-
-    status = gimbal_panel._camera_runtime_status()
-    assert status["available"] is False
-    assert status["reason"] == "service_not_installed"
-
-    unit.write_text("[Service]\n", encoding="utf-8")
-    status = gimbal_panel._camera_runtime_status()
-    assert status["available"] is False
-    assert status["reason"] == "config_missing"
-
-    config.write_text("present", encoding="utf-8")
-    status = gimbal_panel._camera_runtime_status()
-    assert status["available"] is False
-    assert status["reason"] == "supervisor_missing"
-
-
 def test_camera_runtime_status_requires_supported_mediamtx_version(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    unit = tmp_path / "pan-tilt-gimbal-camera.service"
-    config = tmp_path / "mediamtx-camera.yml"
-    supervisor = tmp_path / "pan-tilt-gimbal-camera-stream-supervisor.py"
     mediamtx = tmp_path / "mediamtx"
-    unit.write_text("[Service]\n", encoding="utf-8")
-    config.write_bytes(b"present")
-    supervisor.write_bytes((Path(__file__).parents[2] / "tools/gimbal_camera_stream_supervisor.py").read_bytes())
     mediamtx.touch()
-    monkeypatch.setattr(gimbal_panel, "CAMERA_UNIT_PATH", unit)
-    monkeypatch.setattr(gimbal_panel, "CAMERA_CONFIG_PATH", config)
-    monkeypatch.setattr(gimbal_panel, "CAMERA_SUPERVISOR_PATH", supervisor)
     monkeypatch.setattr(gimbal_panel, "CAMERA_MEDIAMTX_PATH", mediamtx)
     monkeypatch.setattr(gimbal_panel, "shutil", SimpleNamespace(which=lambda _name: "/usr/bin/tailscale"))
-    monkeypatch.setattr(gimbal_panel, "_camera_deployment_files_valid", lambda: True)
 
     def fake_run(args, **_kwargs):
         if args[0] == str(mediamtx):
@@ -286,21 +253,10 @@ def test_camera_runtime_status_distinguishes_installed_camera_service_states(
     expected_state: str,
     expected_reason: str,
 ) -> None:
-    root = Path(__file__).parents[2]
-    unit = tmp_path / "pan-tilt-gimbal-camera.service"
-    config = tmp_path / "mediamtx-camera.yml"
-    supervisor = tmp_path / "pan-tilt-gimbal-camera-stream-supervisor.py"
     mediamtx = tmp_path / "mediamtx"
-    unit.write_bytes((root / "deploy/units/pan-tilt-gimbal-camera.service").read_bytes())
-    config.write_bytes((root / "deploy/config/pan-tilt-gimbal-camera-mediamtx.yml").read_bytes())
-    supervisor.write_bytes((root / "tools/gimbal_camera_stream_supervisor.py").read_bytes())
     mediamtx.touch()
-    monkeypatch.setattr(gimbal_panel, "CAMERA_UNIT_PATH", unit)
-    monkeypatch.setattr(gimbal_panel, "CAMERA_CONFIG_PATH", config)
-    monkeypatch.setattr(gimbal_panel, "CAMERA_SUPERVISOR_PATH", supervisor)
     monkeypatch.setattr(gimbal_panel, "CAMERA_MEDIAMTX_PATH", mediamtx)
     monkeypatch.setattr(gimbal_panel, "shutil", SimpleNamespace(which=lambda _name: "/usr/bin/tailscale"))
-    monkeypatch.setattr(gimbal_panel, "_camera_deployment_files_valid", lambda: True)
 
     def fake_run(args, **_kwargs):
         if args[0] == str(mediamtx):
@@ -310,7 +266,7 @@ def test_camera_runtime_status_distinguishes_installed_camera_service_states(
         if args[0] == "/usr/bin/systemctl":
             return SimpleNamespace(
                 returncode=0,
-                stdout=f"LoadState=loaded\nActiveState={active}\nFragmentPath={unit}\nDropInPaths=\n",
+                stdout=f"LoadState=loaded\nActiveState={active}\n",
                 stderr="",
             )
         raise AssertionError(f"unexpected runtime probe: {args}")

@@ -1,12 +1,11 @@
 #!/usr/bin/env python3
 """Run MediaMTX and provide its legacy API readiness probe on loopback only."""
 
-# Managed by the manifest-bound camera-stream release adapter.
-
 from __future__ import annotations
 
 from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 import signal
 import subprocess
 import threading
@@ -14,7 +13,7 @@ import threading
 
 TAILSCALE_IPV4 = "100.99.30.38"
 MEDIAMTX = "/usr/local/bin/mediamtx"
-CONFIG = "/etc/pan-tilt-gimbal/mediamtx-camera.yml"
+CONFIG = Path(__file__).resolve().parents[1] / "deploy" / "config" / "pan-tilt-gimbal-camera-mediamtx.yml"
 READINESS_PORT = 8889
 READY_PATH = "/cam/"
 

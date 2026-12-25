@@ -44,8 +44,8 @@ def test_a_run_and_a_soak_record_the_client_and_the_runtime_and_print_them(tmp_p
     assert len(records) == 2
     for record in records:
         assert set(record["software"]) == {"python", "host", "commit", "dirty", "runtime"}
-        assert record["software"]["runtime"] == {"release_id": "simulated"}
-    assert capsys.readouterr().out.count("runtime release simulated") == 2
+        assert record["software"]["runtime"] == {"commit": "simulated"}
+    assert capsys.readouterr().out.count("runtime commit simulated") == 2
 
 
 def test_a_runtime_that_cannot_name_its_release_stops_the_run_before_anything_moves(tmp_path) -> None:
@@ -62,7 +62,8 @@ def test_a_runtime_that_cannot_name_its_release_stops_the_run_before_anything_mo
 
 
 def test_a_record_from_before_the_versions_were_kept_prints_them_as_unknown() -> None:
-    assert identity.describe({"python": "3.13.5", "host": "h"}) == "client commit unknown; runtime release unknown"
-    assert identity.describe(None) == "client commit unknown; runtime release unknown"
-    named = {"commit": "a" * 40, "dirty": True, "runtime": {"release_id": "b" * 64}}
-    assert identity.describe(named) == f"client commit {'a' * 12} (edited); runtime release {'b' * 12}"
+    assert identity.describe({"python": "3.13.5", "host": "h"}) == "client commit unknown; runtime commit unknown"
+    assert identity.describe(None) == "client commit unknown; runtime commit unknown"
+    for field in ("commit", "release_id"):  # what a runtime calls it now, and in the records of before
+        named = {"commit": "a" * 40, "dirty": True, "runtime": {field: "b" * 40}}
+        assert identity.describe(named) == f"client commit {'a' * 12} (edited); runtime commit {'b' * 12}"

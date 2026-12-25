@@ -113,8 +113,8 @@ repo 定義兩種互相獨立的馬達控制：
     auto-return 保持關閉，由 F5 pacer 隨 F5 格點送 `0x35` 查詢，servo 只在被問時回覆。
     見下方「在 F5 格點上輪詢 Encoder」。
 
-repo 提供 `pan-tilt-gimbal-gpio-safe-off.service`，預期在開機時把 GPIO17 設為低電位；unit
-只宣告它排在 API 前，Pi 上是否已啟用、是否確實先執行，必須從當下 systemd 狀態確認。
+repo 提供 `pan-tilt-gimbal-gpio-safe-off.service`，在開機時把 GPIO17 設為低電位；API 的 unit
+要求它先完成才啟動。Pi 上是否已啟用、是否確實先執行，必須從當下 systemd 狀態確認。
 這個馬達安全腳本不改變風扇控制。獨立 fan service 在來源設定中啟動自動散熱迴圈，停止時
 嘗試全速；不重啟馬達 API、不送 CAN 命令。不要從 unit 檔存在推定服務已啟用。
 這裡假設 LR7843 模組是高電位有效；若實物模組的 Gate 極性或接法不同，必須先
@@ -148,7 +148,7 @@ GPIO17 讀回為低時，API 可正常啟動或關閉，不會為了 reconcile �
 
 SIGTERM 會進入與 KeyboardInterrupt 相同的收尾路徑。關閉一開始就要求 stationary Encoder capture 停止輪詢，並在背景封存；capture 收尾和 runtime／worker shutdown 並行，不會把最多約 20 秒的封存時間加到停止期限。GPIO17 高時，owner 關閉會先為所有非 `disabled` 軸送出停用命令並等 ACK；若失敗，保留 RX、bus 和 owner 參照，重試總窗口最多 2.5 秒。保守 shutdown 預算為：三個 runtime close 各最多 15 秒、planned-motion settle 最多 15 秒、worker joins 合計最多 7.5 秒、首次兩軸 disable／ACK 最多按 3 秒計、重試窗口 2.5 秒，以及最後一次在途 close 預留最多 1.9 秒並向上取整為 2 秒，合計 75 秒。CAN owner reaper 也從 shutdown 起算 75 秒；capture worker 未結束時不會拆 owner 或 bus。這為 repo unit 設定的 90 秒 `TimeoutStopSec` 保留至少 15 秒餘裕，還不含持鎖中的請求、CAN transaction 和 HTTP worker drain。
 
-repo 內的 `pan-tilt-gimbal-api.service` 與 `pan-tilt-gimbal-control.service` 範本都設為 `TimeoutStopSec=90`，為上述 75 秒的保守明確等待留出至少 15 秒餘裕。API 範本目前啟動 facade，control 範本目前啟動 split core；支援的 monolithic release 也可能由 API service 執行同一份 `ApiState.close()`。兩份範本的設定只說明 repo 交付的停止期限，不證明 Lyra 現在安裝或運行哪個 owner／unit。這兩個 unit 檔目前不在受支援 control-runtime release 的精確 artifact closure 內，且 API component 的 apply 不受支援；本次 unit 變更只更新 repo source，不能經目前 release 流程部署。90 秒也不是硬上限：systemd 到期強制終止，或 lock、在途 CAN transaction、HTTP worker drain 超時，都不代表 clean close。GPIO17 低時則記錄並保留 `unknown` 後釋放 RX／bus，不聲稱裝置設定已確認停用。重試期限用完仍沒有 ACK，shutdown 結果是不確定。自動回傳頻率受驅動器、CAN 仲裁和其他同 ID 回覆影響，設定週期不等於實際收到週期。
+`pan-tilt-gimbal-api.service` 設為 `TimeoutStopSec=90`，為上述 75 秒的保守明確等待留出 15 秒餘裕。90 秒也不是硬上限：systemd 到期強制終止，或 lock、在途 CAN transaction、HTTP worker drain 超時，都不代表 clean close。GPIO17 低時則記錄並保留 `unknown` 後釋放 RX／bus，不聲稱裝置設定已確認停用。重試期限用完仍沒有 ACK，shutdown 結果是不確定。自動回傳頻率受驅動器、CAN 仲裁和其他同 ID 回覆影響，設定週期不等於實際收到週期。
 
 現有 monolithic `ApiState.bus_session()` 會在同一個 `SlcanBus` 上組裝並管理 `CanOwnerRuntime`、單一 `CanRxDispatcher`、`EncoderFeedback` 和有界 TX 入口；沒有第二個序列埠讀取者。唯一的額外程序是 F5 定時子程序（`src/gimbalctl/can/f5_pacer.py`）：它繼承同一個 tty fd，只負責寫入；附掛期間是唯一的寫入者，`SlcanBus.send` 會把每一幀 relay 給它。非唯讀 opcode（0x00、0x01、0x30–0x3F 以外）會先 fence 該節點已排入的串流幀。子程序在 `drop()` 中先於 owner 與 bus 關閉，因為它持有 fd 的期間 flock 不會釋放，bus 無法重開。設計與失效語意見 [`gimbal-motion-control-design.md`](gimbal-motion-control-design.md)。無子程序時（`GIMBAL_F5_PACER=0` 或啟動失敗），每個位置 tick 先發最新 F5，再記錄前一筆已收 Encoder 快照，最後才盡力排下一筆 0x35 輪詢；有子程序時，F5 已提前排入，迴圈每趟只做遙測與輪詢（路徑帶 `encoder_poll_hz` 時，輪詢改由 pacer 隨 F5 寫出，迴圈不再用 timer 輪詢該路徑的軸）。timer 輪詢遇到 TX 忙碌會立即丟棄；輪詢寫入預算最多佔該 tick 週期 10%，並且不超過距下一 tick 餘裕的一半；每軸最多一筆輪詢待回覆。預算不足時不發 query。SLCAN 的 TX lock 等待和實際寫入共用 caller timeout。此快照是可追溯 telemetry，沒有回饋到 trajectory planner，不能稱作閉迴路控制。RX 執行緒持續分派 0x35，狀態與原始實驗讀值保留實收 UTC／monotonic 時間、序號、來源和 age。F5 和輪詢寫入耗時由 TX snapshot 分開統計。
 
@@ -292,7 +292,7 @@ Pi 端不是把瀏覽器的每一次滑桿事件直接當成永久速度命令�
 
 每個速度命令都有單調遞增的 command sequence；API 回應及 `/api/status` 會顯示最後命令、
 最後成功 0x32 回讀、連續失敗、延遲與 HTTP request ID。事件同時寫入 systemd journal、
-記憶體 ring，以及 journal 檔（預設 `var/gimbal-events.jsonl`，由環境變數 `GIMBAL_EVENT_JOURNAL` 指定；Lyra 上由 `pan-tilt-gimbal-control.service` 指向 `/var/lib/pan-tilt-gimbal-control/gimbal-events.jsonl`，上限 4 MiB、保留最近 256 筆），因此 API 重啟後
+記憶體 ring，以及 journal 檔（預設 `var/gimbal-events.jsonl`，由環境變數 `GIMBAL_EVENT_JOURNAL` 指定；Lyra 上由 `pan-tilt-gimbal-api.service` 指向 `/var/lib/pan-tilt-gimbal-imu-observer/gimbal-events.jsonl`，上限 4 MiB、保留最近 256 筆），因此 API 重啟後
 仍可從 `/api/events` 還原最近的斷電因果鏈。解除位置參考被拒絕（軸尚未停穩）時記為
 `planned_position_release_refused`，只有真的解除才記 `planned_position_reference_released`。GPIO17 HIGH 只代表控制腳電位，不代表 20V
 已到達 SERVO42D；只有看到 CAN 回應才會標記 control path confirmed，實際電壓仍須萬用電表量測。
@@ -314,7 +314,7 @@ Pi 端不是把瀏覽器的每一次滑桿事件直接當成永久速度命令�
 
 錯誤、停止與解除參考的列在 `details.path_id` 標明所屬路徑，不屬於任何路徑（例如單軸目標）時為 `null`。重啟後，起始列的 `process_instance_id` 不是目前程序、又沒有結束列的路徑，結果就是**未知**，不得當作完成；關機時未能確認停止的路徑也刻意不寫結束列。
 
-Lyra 的 systemd journal 經 `host-journal` 發布元件改為持久化（來源 `deploy/config/pan-tilt-gimbal-journald.conf`，裝為 `/etc/systemd/journald.conf.d/50-pan-tilt-gimbal.conf`），日誌存於 `/var/log/journal/<machine-id>/`，重開機或斷電後仍在；總量上限 200 MiB、單檔 16 MiB、至少保留 4 GiB 空間、最多保留 14 天，先到的限制生效。`chenliangyu` 屬 `adm` 群組，不需 sudo 即可讀：`journalctl --list-boots` 列出各次開機，`journalctl -b -1` 看上一次開機，`journalctl -b -1 -u pan-tilt-gimbal-api.service` 限單一服務，`journalctl --disk-usage` 看占用。只有發布之後的日誌會保留；回復只刪除 drop-in 並重啟 journald，已寫入的日誌檔不會被刪。
+Lyra 的 systemd journal 是持久化的（來源 `deploy/config/pan-tilt-gimbal-journald.conf`，裝為 `/etc/systemd/journald.conf.d/50-pan-tilt-gimbal.conf`），日誌存於 `/var/log/journal/<machine-id>/`，重開機或斷電後仍在；總量上限 200 MiB、單檔 16 MiB、至少保留 4 GiB 空間、最多保留 14 天，先到的限制生效。`chenliangyu` 屬 `adm` 群組，不需 sudo 即可讀：`journalctl --list-boots` 列出各次開機，`journalctl -b -1` 看上一次開機，`journalctl -b -1 -u pan-tilt-gimbal-api.service` 限單一服務，`journalctl --disk-usage` 看占用。改這份設定要重開機才生效。
 
 注意：`0x30` 的 carry 與 `0x35` 的多圈值都是 SERVO42D MCU 的軟體累計，不是可跨斷電
 保證保存的機械絕對角度。若系統必須在 Pi／馬達斷電後知道相機平台的真實多圈位置，還需要

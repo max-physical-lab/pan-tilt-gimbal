@@ -6,8 +6,8 @@ import struct
 
 
 # Below the kernel's threaded IRQ handlers (SCHED_FIFO 50), so USB completion
-# and timer interrupts still preempt the pacer. The control-runtime release
-# drop-in grants exactly this value as LimitRTPRIO.
+# and timer interrupts still preempt the pacer. pan-tilt-gimbal-api.service
+# grants exactly this value as LimitRTPRIO.
 F5_PACER_SCHED_PRIORITY = 30
 # How far ahead the API plans stream frames: the longest API stall the stream
 # absorbs without a missed slot, and the extra latency of a planner stop or

@@ -20,8 +20,7 @@ from waiting import join
 
 OWNER = "ab" * 16
 PLAN = {"duration_seconds": 2.5}
-IDENTITY = {"release_id": "r7", "artifact_sha256": "c" * 64, "process_started_at": "2026-10-12T03:00:00Z", "process_instance_id": OWNER,
-            "process_id": 9, "artifact": "/x.py", "artifacts": {"/x.py": "c" * 64}}
+IDENTITY = {"commit": "c" * 40, "process_started_at": "2026-10-12T03:00:00Z", "process_instance_id": OWNER, "process_id": 9}
 COUNTERS = {
     "can_transport": {"f5_pacer": {"frames_sent": 1000, "relayed_writes": 40}},
     "encoder_feedback": {"receive": {"received_frames": 5000, "unrelated_frames": 7}},
@@ -254,7 +253,7 @@ def test_can_counters_come_from_the_status_page_and_a_missing_one_is_not_fatal(s
     assert HttpGimbal("http://127.0.0.1:1", None, timeout=0.3).can_counters() is None
 
 
-@pytest.mark.parametrize("release", [None, {}, IDENTITY | {"release_id": None}])
+@pytest.mark.parametrize("release", [None, {}, IDENTITY | {"commit": None}])
 def test_a_runtime_that_cannot_name_its_release_is_an_error(server, release) -> None:
     fake, url = server
     fake.release = release
@@ -291,7 +290,7 @@ def installed(monkeypatch, request):
 def test_the_installed_control_api_names_its_release_and_serves_every_route_a_run_uses(installed) -> None:
     gimbal = HttpGimbal(installed, None)
     assert gimbal.release_identity() == {
-        "release_id": "r7", "artifact_sha256": "c" * 64, "process_started_at": "2026-10-12T03:00:00Z", "process_instance_id": OWNER,
+        "commit": "c" * 40, "process_started_at": "2026-10-12T03:00:00Z", "process_instance_id": OWNER,
     }
     for node in (1, 2):
         gimbal.enable_axis(node)

@@ -29,19 +29,13 @@ from urllib.parse import urlsplit, urlunsplit
 from urllib.request import Request, urlopen
 
 
-ROOT = Path(__file__).absolute().parents[1]
-SOURCE_ROOT = ROOT / "src"
-sys.path.insert(0, str(SOURCE_ROOT))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from gimbalctl.panel.imu_stream import imu_observer_path, resolve_imu_stream_url  # noqa: E402
 from gimbalctl.panel.web_assets import load_web_assets  # noqa: E402
 from gimbalctl.service.release_identity import runtime_release_identity  # noqa: E402
 
 WEB_ASSETS = load_web_assets()
 HOME_PAGE = "/system.html"
-RELEASE_IDENTITY_PATH = SOURCE_ROOT / "gimbalctl" / "service" / "release_identity.py"
-IMU_STREAM_PATH = SOURCE_ROOT / "gimbalctl" / "panel" / "imu_stream.py"
-WEB_ASSETS_PATH = SOURCE_ROOT / "gimbalctl" / "panel" / "web_assets.py"
-PACKAGE_INIT_PATH = SOURCE_ROOT / "gimbalctl" / "__init__.py"
 DISPLAY_STATUS_PATH = Path("/run/pan-tilt-gimbal-tft-display/status.json")
 DISPLAY_FRAME_PATH = Path("/run/pan-tilt-gimbal-tft-display/frame.png")
 DISPLAY_FRAME_MAX_AGE_SECONDS = 5.0
@@ -49,33 +43,14 @@ DISPLAY_FRAME_MAX_BYTES = 512 * 1024
 DISPLAY_STATUS_MAX_BYTES = 256 * 1024
 DISPLAY_MIRROR_READ_ATTEMPTS = 3
 DISPLAY_MIRROR_RETRY_DELAY_SECONDS = 0.002
-TAILNET_DEPLOYMENT_HELPER_PATH = ROOT / "tools" / "release" / "deploy_tailnet_panel.py"
 CAMERA_UNIT = "pan-tilt-gimbal-camera.service"
-CAMERA_UNIT_PATH = Path("/etc/systemd/system") / CAMERA_UNIT
-CAMERA_CONFIG_PATH = Path("/etc/pan-tilt-gimbal/mediamtx-camera.yml")
-CAMERA_SUPERVISOR_PATH = Path("/usr/local/libexec/pan-tilt-gimbal-camera-stream-supervisor.py")
 CAMERA_MEDIAMTX_PATH = Path("/usr/local/bin/mediamtx")
 CAMERA_MEDIAMTX_VERSION = "v1.21.0"
 CAMERA_TAILSCALE_IPV4 = "100.99.30.38"
-CAMERA_ARTIFACT_HASHES = {
-    CAMERA_UNIT_PATH: "75067761645fdbb8d8bb98a9e1f7585d07673329cf8513554bfd6a9fed33cf9d",
-    CAMERA_CONFIG_PATH: "11883365060f6c073555a60f3e0cc531a37dd3701d2d4946353ec9743c7de1af",
-    CAMERA_SUPERVISOR_PATH: "40a33ea992e738e29f4095035e338cafc141efee500f567e8147fadd589f5e9d",
-}
-CAMERA_BINDINGS = {
-    "webrtcAddress": f"{CAMERA_TAILSCALE_IPV4}:8889",
-    "webrtcLocalUDPAddress": f"{CAMERA_TAILSCALE_IPV4}:8189",
-    "webrtcLocalTCPAddress": f"{CAMERA_TAILSCALE_IPV4}:8189",
-    "webrtcIPsFromInterfaces": "false",
-}
 CAMERA_REASON_MESSAGES = {
-    "service_not_installed": "相機服務尚未部署",
-    "config_missing": "相機設定尚未安裝",
-    "supervisor_missing": "相機就緒探針尚未安裝",
     "mediamtx_missing": "串流服務程式不存在",
     "mediamtx_version_unsupported": "串流服務版本不相容",
     "tailnet_address_mismatch": "相機網路位址與 Tailnet 不一致",
-    "configuration_invalid": "相機設定不完整或未限制在 Tailnet",
     "service_not_loaded": "相機服務尚未載入",
     "service_state_unknown": "目前無法確認相機服務狀態",
 }
@@ -86,7 +61,7 @@ def _camera_service_state() -> dict[str, str]:
         result = subprocess.run(
             [
                 "/usr/bin/systemctl", "show", CAMERA_UNIT,
-                "-p", "LoadState", "-p", "ActiveState", "-p", "FragmentPath", "-p", "DropInPaths", "--no-pager",
+                "-p", "LoadState", "-p", "ActiveState", "--no-pager",
             ],
             capture_output=True,
             text=True,
@@ -94,70 +69,22 @@ def _camera_service_state() -> dict[str, str]:
             check=False,
         )
     except (OSError, subprocess.TimeoutExpired):
-        return {"load": "unknown", "active": "unknown", "fragment": "", "dropins": ""}
+        return {"load": "unknown", "active": "unknown"}
     values = {}
     for line in result.stdout.splitlines():
         key, separator, value = line.partition("=")
         if separator:
             values[key] = value
     if result.returncode:
-        return {"load": "unknown", "active": "unknown", "fragment": "", "dropins": ""}
+        return {"load": "unknown", "active": "unknown"}
     return {
         "load": values.get("LoadState", "unknown"),
         "active": values.get("ActiveState", "unknown"),
-        "fragment": values.get("FragmentPath", ""),
-        "dropins": values.get("DropInPaths", ""),
     }
-
-
-def _camera_deployment_files_valid() -> bool:
-    expected_modes = {
-        CAMERA_UNIT_PATH: 0o644,
-        CAMERA_CONFIG_PATH: 0o644,
-        CAMERA_SUPERVISOR_PATH: 0o755,
-    }
-    for path, mode in expected_modes.items():
-        try:
-            parent_info = path.parent.lstat()
-            info = path.lstat()
-            content_hash = hashlib.sha256(path.read_bytes()).hexdigest()
-        except OSError:
-            return False
-        if (
-            not stat.S_ISDIR(parent_info.st_mode)
-            or stat.S_ISLNK(parent_info.st_mode)
-            or parent_info.st_uid != 0
-            or stat.S_IMODE(parent_info.st_mode) != 0o755
-            or not stat.S_ISREG(info.st_mode)
-            or stat.S_ISLNK(info.st_mode)
-            or info.st_uid != 0
-            or info.st_nlink != 1
-            or stat.S_IMODE(info.st_mode) != mode
-            or content_hash != CAMERA_ARTIFACT_HASHES[path]
-        ):
-            return False
-    return True
-
-
-def _camera_config_valid(config: bytes) -> bool:
-    text = config.decode("utf-8", "replace")
-    for key, expected in CAMERA_BINDINGS.items():
-        match = re.search(rf"(?m)^\s*{re.escape(key)}:\s*([^#\n]+?)\s*$", text)
-        if not match or match.group(1).strip().strip("\"'") != expected:
-            return False
-    if not re.search(r"(?m)^\s*webrtc:\s*true\s*$", text) or "0.0.0.0" in text or "::" in text:
-        return False
-    return not re.search(r"(?mi)^\s*(?:record|recordPath|recordFormat|recordDeleteAfter)\s*:", text)
 
 
 def _camera_runtime_status() -> dict[str, object]:
     """Expose stable camera readiness reasons without coupling to the CAN owner."""
-    if not CAMERA_UNIT_PATH.is_file():
-        return {"available": False, "enabled": False, "state": "unavailable", "reason": "service_not_installed"}
-    if not CAMERA_CONFIG_PATH.is_file():
-        return {"available": False, "enabled": False, "state": "unavailable", "reason": "config_missing"}
-    if not CAMERA_SUPERVISOR_PATH.is_file():
-        return {"available": False, "enabled": False, "state": "unavailable", "reason": "supervisor_missing"}
     if not CAMERA_MEDIAMTX_PATH.is_file():
         return {"available": False, "enabled": False, "state": "unavailable", "reason": "mediamtx_missing"}
     try:
@@ -181,23 +108,7 @@ def _camera_runtime_status() -> dict[str, object]:
         address = None
     if address is None or address.returncode or address.stdout.strip() != CAMERA_TAILSCALE_IPV4:
         return {"available": False, "enabled": False, "state": "unavailable", "reason": "tailnet_address_mismatch"}
-    try:
-        unit = CAMERA_UNIT_PATH.read_text(encoding="utf-8")
-        config = CAMERA_CONFIG_PATH.read_bytes()
-    except OSError:
-        return {"available": False, "enabled": False, "state": "unavailable", "reason": "configuration_invalid"}
-    if (
-        not _camera_deployment_files_valid()
-        or
-        "User=mediamtx" not in unit
-        or "Group=video" not in unit
-        or "ExecStart=/usr/bin/python3 /usr/local/libexec/pan-tilt-gimbal-camera-stream-supervisor.py" not in unit
-        or not _camera_config_valid(config)
-    ):
-        return {"available": False, "enabled": False, "state": "unavailable", "reason": "configuration_invalid"}
     service = _camera_service_state()
-    if service["fragment"] != str(CAMERA_UNIT_PATH) or service["dropins"].strip():
-        return {"available": False, "enabled": False, "state": "unavailable", "reason": "configuration_invalid"}
     if service["load"] != "loaded":
         return {"available": False, "enabled": False, "state": "unavailable", "reason": "service_not_loaded"}
     active = service["active"]
@@ -233,19 +144,6 @@ def _invalidate_camera_status_cache() -> None:
     global _camera_status_cache
     with _camera_status_lock:
         _camera_status_cache = None
-
-
-def _runtime_identity(component: str) -> dict[str, object]:
-    artifacts = [RELEASE_IDENTITY_PATH, PACKAGE_INIT_PATH, IMU_STREAM_PATH, WEB_ASSETS_PATH]
-    if component == "tailnet-panel":
-        artifacts.append(TAILNET_DEPLOYMENT_HELPER_PATH)
-    return runtime_release_identity(
-        Path(__file__),
-        component=component,
-        artifact_paths=artifacts,
-        loaded_artifacts={asset.path: asset.body for asset in WEB_ASSETS.values()},
-    )
-
 
 
 RESPONSE_AGE_HEADER = "X-Response-Age-Seconds"  # the control API's: how old the shared status page is
@@ -314,7 +212,6 @@ def _read_regular_file(path: Path, maximum_bytes: int) -> bytes:
 def _display_mirror_fields(status: object) -> dict[str, object]:
     display = status.get("display") if isinstance(status, dict) else None
     mirror = display.get("mirror") if isinstance(display, dict) else None
-    runtime = status.get("runtime_release") if isinstance(status, dict) else None
     if not isinstance(display, dict) or not isinstance(mirror, dict):
         raise ValueError("TFT mirror metadata is unavailable")
     sequence = mirror.get("sequence")
@@ -336,14 +233,12 @@ def _display_mirror_fields(status: object) -> dict[str, object]:
     for stamp in (rendered_at, heartbeat_at):
         if datetime.fromisoformat(stamp).tzinfo is None:
             raise ValueError("TFT mirror timestamp has no timezone")
-    release_id = runtime.get("release_id") if isinstance(runtime, dict) else None
     return {
         "sequence": sequence,
         "sha256": digest,
         "rendered_at": rendered_at,
         "heartbeat_at": heartbeat_at,
         "source": "renderer-output",
-        "release_id": release_id if isinstance(release_id, str) else "unknown",
         "heartbeat_monotonic_ns": mirror.get("heartbeat_monotonic_ns"),
     }
 
@@ -364,7 +259,7 @@ def load_display_mirror(
     """Read a matching, recent renderer-output preview without TFT device access.
 
     The renderer replaces frame and status separately, so a frame is accepted
-    only when the digest, sequence and release identity agree before and after
+    only when the digest and sequence agree before and after
     the image read. Brief skew is retried; anything else maps to a stable reason.
     """
     reason = "not_ready"
@@ -382,7 +277,7 @@ def load_display_mirror(
                 reason = "syncing"
             else:
                 confirmed = _display_mirror_fields(json.loads(_read_regular_file(status_path, DISPLAY_STATUS_MAX_BYTES)))
-                if any(confirmed[key] != initial[key] for key in ("sequence", "sha256", "source", "release_id")):
+                if any(confirmed[key] != initial[key] for key in ("sequence", "sha256", "source")):
                     reason = "syncing"
                 elif not _display_mirror_is_fresh(
                     confirmed["heartbeat_monotonic_ns"], now_monotonic_ns=now_monotonic_ns
@@ -395,7 +290,6 @@ def load_display_mirror(
                         "heartbeat_at": str(confirmed["heartbeat_at"]),
                         "sha256": str(confirmed["sha256"]),
                         "source": str(confirmed["source"]),
-                        "release_id": str(confirmed["release_id"]),
                     }
         except (ValueError, TypeError, json.JSONDecodeError):
             raise DisplayMirrorUnavailable("invalid") from None
@@ -578,7 +472,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/diagnostics/local-release":
             identity = getattr(self.server, "runtime_identity", None)
             if identity is None:
-                identity = _runtime_identity("local-panel")
+                identity = runtime_release_identity()
             self._json(HTTPStatus.OK, {"status": "ok", "release": identity})
             return
         if path == "/api/imu/stream":
@@ -851,7 +745,6 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("X-Display-Rendered-At", metadata["rendered_at"])
         self.send_header("X-Display-Heartbeat-At", metadata["heartbeat_at"])
         self.send_header("X-Display-Source", metadata["source"])
-        self.send_header("X-Display-Release-ID", metadata["release_id"])
         self.end_headers()
         if not not_modified:
             self.wfile.write(image)
@@ -940,7 +833,7 @@ def main() -> int:
         default="http://127.0.0.1:8767",
         help="IMU observer origin or explicit SSE endpoint (defaults to the loopback observer on port 8767)",
     )
-    parser.add_argument("--component", choices=("local-panel", "tailnet-panel"), default=os.environ.get("GIMBAL_PANEL_COMPONENT", "local-panel"))
+    parser.add_argument("--host-camera", action="store_true", help="this host runs the camera service: read its state here and allow its switch")
     parser.add_argument("--expected-origin", default=None)
     parser.add_argument("--expected-host", action="append", default=[])
     args = parser.parse_args()
@@ -951,10 +844,10 @@ def main() -> int:
     server.imu_stream_url = resolve_imu_stream_url(args.imu_url)  # type: ignore[attr-defined]
     server.display_status_path = DISPLAY_STATUS_PATH  # type: ignore[attr-defined]
     server.display_frame_path = DISPLAY_FRAME_PATH  # type: ignore[attr-defined]
-    server.camera_contract_enabled = args.component == "tailnet-panel"  # type: ignore[attr-defined]
+    server.camera_contract_enabled = args.host_camera  # type: ignore[attr-defined]
     server.expected_origin = args.expected_origin  # type: ignore[attr-defined]
     server.allowed_hosts = {value.lower() for value in args.expected_host}  # type: ignore[attr-defined]
-    server.runtime_identity = _runtime_identity(args.component)  # type: ignore[attr-defined]
+    server.runtime_identity = runtime_release_identity()  # type: ignore[attr-defined]
     print(
         f"gimbal panel: http://{args.host}:{args.port} -> {server.pi_url}; fan {server.fan_url}; camera {server.camera_url}; imu {_safe_endpoint_label(server.imu_stream_url)} "
         f"runtime={json.dumps(server.runtime_identity, sort_keys=True, separators=(',', ':'))}",

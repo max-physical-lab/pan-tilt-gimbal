@@ -2,10 +2,8 @@ import {h} from '../ui/dom.mjs';
 import {button} from '../ui/controls.mjs';
 
 const UNAVAILABLE = {
-  service_not_installed: '尚未部署', config_missing: '缺少設定', supervisor_missing: '就緒探針不存在',
   mediamtx_missing: '串流程式不存在', mediamtx_version_unsupported: '串流版本不相容',
-  tailnet_address_mismatch: 'Tailnet 位址不符', configuration_invalid: '設定不完整',
-  service_not_loaded: '服務未載入', service_state_unknown: '狀態無法確認',
+  tailnet_address_mismatch: 'Tailnet 位址不符', service_not_loaded: '服務未載入', service_state_unknown: '狀態無法確認',
 };
 const RETRY_MS = 1500;
 

@@ -1,8 +1,7 @@
 """Single source of truth for the fan subsystem's BCM GPIO assignment.
 
-``deploy/config/fan-pins.json`` is shipped inside each fan-control release. The service,
-the release deployer, and the boot overlay parameters all derive their pin
-numbers from it, so moving a signal to another GPIO is a one-line edit.
+The services derive their pin numbers from ``deploy/config/fan-pins.json``. The two PWM
+pins also stand in ``deploy/config/gimbal-fan-boot.txt``, which the firmware reads at boot.
 """
 
 from __future__ import annotations
@@ -32,34 +31,23 @@ RESERVED_GPIO = {
 }
 
 
-# Raspberry Pi 4 hardware PWM: BCM GPIO -> (PWM0 channel, ALT function, `func=` value of the
-# stock pwm/pwm-2chan overlays). GPIO12 and GPIO18 share channel 0, GPIO13 and GPIO19 channel 1;
+# Raspberry Pi 4 hardware PWM: BCM GPIO -> (PWM0 channel, ALT function). GPIO12 and GPIO18 share channel 0, GPIO13 and GPIO19 channel 1;
 # pins on one channel always carry the same waveform.
-HARDWARE_PWM_PINS: dict[int, tuple[int, int, int]] = {
-    12: (0, 0, 4),
-    13: (1, 0, 4),
-    18: (0, 5, 2),
-    19: (1, 5, 2),
+HARDWARE_PWM_PINS: dict[int, tuple[int, int]] = {
+    12: (0, 0),
+    13: (1, 0),
+    18: (0, 5),
+    19: (1, 5),
 }
 
 
-def hardware_pwm_pin(pin: int) -> tuple[int, int, int] | None:
+def hardware_pwm_pin(pin: int) -> tuple[int, int] | None:
     return HARDWARE_PWM_PINS.get(pin)
 
 
 # Period of the open-drain PWM on the Nidec fans' control wire: 10 Hz tracks the duty linearly and
-# keeps the FG line free of PWM crosstalk (bench result). The release deployer verifies the live
-# chip against this value.
+# keeps the FG line free of PWM crosstalk (bench result).
 NIDEC_PWM_PERIOD_NS = 100_000_000
-
-
-def hardware_pwm_overlay(pins: "FanPins") -> tuple[str, dict[str, int]] | None:
-    """Stock overlay name and parameters that route the Pi board fan pin to the PWM0 peripheral."""
-
-    spec = HARDWARE_PWM_PINS.get(pins.cpu_fan)
-    if spec is None:
-        return None
-    return "pwm", {"pin": pins.cpu_fan, "func": spec[2]}
 
 
 class PinConfigError(ValueError):

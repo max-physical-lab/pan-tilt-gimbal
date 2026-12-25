@@ -71,3 +71,13 @@ def test_loopback_readiness_endpoint_reflects_stream_health(monkeypatch: pytest.
         server.shutdown()
         server.server_close()
         join(thread)
+
+
+def test_the_stream_is_never_recorded_binds_to_the_tailnet_only_and_stays_off_at_boot() -> None:
+    lines = [line.split("#")[0].strip() for line in supervisor.CONFIG.read_text(encoding="utf-8").splitlines()]
+    settings = dict(line.split(": ", 1) for line in lines if ": " in line)
+    assert not [line for line in lines if line.lower().startswith("record")]
+    assert {settings[f"webrtc{name}"].split(":")[0] for name in ("Address", "LocalUDPAddress", "LocalTCPAddress")} == {supervisor.TAILSCALE_IPV4}
+    assert settings["webrtcIPsFromInterfaces"] == "false"
+    unit = supervisor.CONFIG.parents[1] / "units" / "pan-tilt-gimbal-camera.service"
+    assert "[Install]" not in unit.read_text(encoding="utf-8")

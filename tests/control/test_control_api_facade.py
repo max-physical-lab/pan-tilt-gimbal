@@ -38,7 +38,6 @@ def _noop_speed_trace() -> SimpleNamespace:
     )
 
 
-
 def control_key(value: str) -> str:
     timestamp_ms = time.time_ns() // 1_000_000
     timestamp = ""
@@ -101,7 +100,6 @@ def test_status_route_keeps_public_shape_and_adds_camera_without_recording(monke
 
 def test_facade_starts_and_closes_its_camera_status_cache(monkeypatch, capsys) -> None:
     events: list[str] = []
-    identity_arguments: dict[str, object] = {}
 
     class FakeCache:
         def start(self) -> None:
@@ -121,24 +119,13 @@ def test_facade_starts_and_closes_its_camera_status_cache(monkeypatch, capsys) -
         def server_close(self) -> None:
             events.append("server_close")
 
-    def runtime_identity(main_file, *, component, artifact_paths):
-        identity_arguments.update(
-            main_file=main_file,
-            component=component,
-            artifact_paths=artifact_paths,
-        )
-        return {"release_id": "facade-test"}
-
     monkeypatch.setattr(facade_module, "ThreadingHTTPServer", FakeServer)
     monkeypatch.setattr(facade_module.gimbal_camera_host, "CAMERA_STATUS_CACHE", FakeCache())
-    monkeypatch.setattr(facade_module, "runtime_release_identity", runtime_identity)
     monkeypatch.setattr(facade_module.sys, "argv", ["gimbal_control_api_facade", "--port", "0"])
 
     assert facade_module.main() == 0
 
     assert events == ["camera_start", "serve", "server_close", "camera_close"]
-    assert identity_arguments["component"] == "gimbal-api-facade"
-    assert Path(facade_module.gimbal_camera_host.__file__) in identity_arguments["artifact_paths"]
     capsys.readouterr()
 
 

@@ -2,7 +2,6 @@
 Description=Non-actuating Pan-Tilt Gimbal IMU and encoder observer
 Requires=pan-tilt-gimbal-api.service
 After=network-online.target tailscaled.service pan-tilt-gimbal-api.service
-Conflicts=p900-imu-observer.service
 Wants=network-online.target
 ConditionPathExists=/dev/i2c-1
 
@@ -11,14 +10,17 @@ Type=simple
 User=chenliangyu
 Group=chenliangyu
 SupplementaryGroups=i2c
-WorkingDirectory=/home/chenliangyu/pan-tilt-gimbal/current
+WorkingDirectory=/opt/pan-tilt-gimbal/current
 Environment=PYTHONUNBUFFERED=1
-EnvironmentFile=-/etc/pan-tilt-gimbal/imu-observer-release.env
-ExecStart=/usr/bin/python3 /home/chenliangyu/pan-tilt-gimbal/current/tools/gimbal_imu_observer.py --api-url http://100.99.30.38:8765/api/status --journal /var/lib/pan-tilt-gimbal-imu-observer/events.jsonl --runtime-dir /run/pan-tilt-gimbal-imu-observer --status-file /run/pan-tilt-gimbal-imu-observer/status.json --experiment-root /var/lib/pan-tilt-gimbal-imu-observer/experiments
+ExecStart=/usr/bin/python3 /opt/pan-tilt-gimbal/current/tools/gimbal_imu_observer.py --api-url http://100.99.30.38:8765/api/status --journal /var/lib/pan-tilt-gimbal-imu-observer/events.jsonl --runtime-dir /run/pan-tilt-gimbal-imu-observer --status-file /run/pan-tilt-gimbal-imu-observer/status.json --experiment-root /var/lib/pan-tilt-gimbal-imu-observer/experiments --stream-host 127.0.0.1 --stream-port 8767
 Restart=on-failure
 RestartSec=3s
 TimeoutStopSec=12s
-ReadWritePaths=/run/pan-tilt-gimbal-imu-observer /var/lib/pan-tilt-gimbal-imu-observer
+RuntimeDirectory=pan-tilt-gimbal-imu-observer
+RuntimeDirectoryMode=0750
+RuntimeDirectoryPreserve=restart
+StateDirectory=pan-tilt-gimbal-imu-observer
+StateDirectoryMode=0750
 UMask=0077
 NoNewPrivileges=true
 PrivateTmp=true

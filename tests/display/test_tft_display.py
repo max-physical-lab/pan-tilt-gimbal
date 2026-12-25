@@ -3,7 +3,6 @@ from __future__ import annotations
 import json
 import struct
 import importlib.util
-import hashlib
 import os
 from types import SimpleNamespace
 from pathlib import Path
@@ -110,29 +109,6 @@ def test_status_frame_is_centered_and_uses_only_expected_colors() -> None:
     assert display.ACCENT in colors
     assert display.WARNING in colors
     assert tuple(frame[0:3]) == display.PANEL
-
-
-def test_runtime_release_identity_is_computed_by_the_running_process(monkeypatch) -> None:
-    monkeypatch.setenv("GIMBAL_RELEASE_ID", "release-test-123")
-    expected_hash = hashlib.sha256(Path(display.__file__).read_bytes()).hexdigest()
-    monkeypatch.setenv("GIMBAL_RELEASE_ARTIFACT_SHA256", expected_hash)
-
-    identity = display.runtime_release_identity()
-
-    assert identity["release_id"] == "release-test-123"
-    assert identity["artifact"] == Path(display.__file__).name
-    assert identity["artifact_sha256"] == expected_hash
-    assert identity["expected_artifact_sha256"] == expected_hash
-    assert len(identity["package_artifact_sha256"]) == 64
-    assert identity["expected_package_artifact_sha256"] is None
-    assert isinstance(identity["process_started_at"], str)
-
-
-def test_runtime_release_identity_fails_closed_on_artifact_hash_mismatch(monkeypatch) -> None:
-    monkeypatch.setenv("GIMBAL_RELEASE_ARTIFACT_SHA256", "0" * 64)
-
-    with pytest.raises(RuntimeError, match="TFT release artifact hash mismatch"):
-        display.runtime_release_identity()
 
 
 def test_offline_axis_values_are_unavailable_not_zero() -> None:
@@ -288,13 +264,6 @@ def test_fan_output_failure_is_not_rendered_as_a_valid_duty(tmp_path, monkeypatc
     })
 
     assert any("FAN ERR" in text and color == display.ERROR for text, color in captured)
-
-
-def test_runtime_release_identity_fails_closed_on_package_hash_mismatch(monkeypatch) -> None:
-    monkeypatch.setenv("GIMBAL_RELEASE_PACKAGE_SHA256", "0" * 64)
-
-    with pytest.raises(RuntimeError, match="TFT display package hash mismatch"):
-        display.runtime_release_identity()
 
 
 def test_imu_error_reports_stream_failure_even_when_observer_status_is_fresh() -> None:
@@ -542,26 +511,13 @@ def test_stale_sources_do_not_present_old_values_as_live(tmp_path) -> None:
     assert snapshot["tailscale"] is None
 
 
-def test_service_is_continuous_and_deployment_isolated_to_display(tmp_path) -> None:
-    repo_root = Path(__file__).parents[2]
-    service = (repo_root / "deploy" / "units" / "pan-tilt-gimbal-tft-display.service").read_text(encoding="utf-8")
-    deploy = (repo_root / "deploy" / "installers" / "deploy-gimbal-tft-status.sh").read_text(encoding="utf-8")
+def test_service_is_continuous() -> None:
+    service = (Path(__file__).parents[2] / "deploy" / "units" / "pan-tilt-gimbal-tft-display.service").read_text(encoding="utf-8")
 
     assert "Type=simple" in service
     assert "Restart=always" in service
-    assert "RuntimeDirectoryPreserve=restart" in service
-    assert "ReadWritePaths=/run/lock" in service
     assert "monitor --interval 0.1" in service
     assert "RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6" in service
-    assert "systemd-analyze verify \"$unit_verify\"" in deploy
-    assert 'unit_verify="${unit_tmp%/*}/pan-tilt-gimbal-tft-display-verify-$$.service"' in deploy
-    assert '*/spi0.0|*/spi0.0/*)' in deploy
-    assert "GPIO17_UNCHANGED" in deploy and "FAN_API_UNCHANGED" in deploy
-    assert '"baseline_valid":true' not in deploy
-    assert '"source_errors":{"api":null,"fan":null,"imu":null}' not in deploy
-    assert "pinctrl get 26" not in deploy
-    assert "systemctl restart pan-tilt-gimbal-api.service" not in deploy
-    assert "systemctl restart pan-tilt-gimbal-imu-observer.service" not in deploy
 
 
 def test_rgb565_channel_packing() -> None:

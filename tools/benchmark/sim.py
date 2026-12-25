@@ -198,7 +198,7 @@ class SimGimbal:
 
     # -- reads -------------------------------------------------------------------------------------------------
     def release_identity(self) -> dict[str, Any]:
-        return {"release_id": "simulated"}
+        return {"commit": "simulated"}
 
     def status(self) -> dict:
         return {

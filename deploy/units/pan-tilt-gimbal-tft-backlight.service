@@ -5,7 +5,7 @@ Before=multi-user.target
 
 [Service]
 Type=oneshot
-ExecStart=/usr/local/sbin/pan-tilt-gimbal-tft-backlight-on
+ExecStart=/bin/sh /opt/pan-tilt-gimbal/current/deploy/host-scripts/pan-tilt-gimbal-tft-backlight-on.sh
 RemainAfterExit=yes
 
 [Install]

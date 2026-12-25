@@ -4,7 +4,7 @@ Before=pan-tilt-gimbal-api.service
 
 [Service]
 Type=oneshot
-ExecStart=/usr/local/sbin/pan-tilt-gimbal-gpio-safe-off
+ExecStart=/bin/sh /opt/pan-tilt-gimbal/current/deploy/host-scripts/pan-tilt-gimbal-gpio-safe-off.sh
 RemainAfterExit=yes
 
 [Install]

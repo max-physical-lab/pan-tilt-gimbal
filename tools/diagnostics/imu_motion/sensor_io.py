@@ -51,16 +51,11 @@ class ImuStream:
         try:
             time.sleep(0.15)
             remote_stream_code = r"""
-import importlib.util, json, signal, sys, time
+import json, signal, sys, time
 from pathlib import Path
 
-path = "/usr/local/libexec/pan-tilt-gimbal-imu-observer.py"
-spec = importlib.util.spec_from_file_location("gimbal_imu_observer_stream", path)
-if spec is None or spec.loader is None:
-    raise RuntimeError("cannot load the deployed IMU reader")
-module = importlib.util.module_from_spec(spec)
-sys.modules[spec.name] = module
-spec.loader.exec_module(module)
+sys.path.insert(0, "/opt/pan-tilt-gimbal/current/tools")
+import gimbal_imu_observer as module
 device = module.I2CDevice()
 sensor = module.LSM6DS3(device, Path("/run/pan-tilt-gimbal-imu-observer"))
 running = True

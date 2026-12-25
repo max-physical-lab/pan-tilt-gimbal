@@ -18,9 +18,8 @@
 | 運動規劃、Encoder feedback 與位置座標 | `src/gimbalctl/motion/value_types.py`、`src/gimbalctl/motion/axis_planner.py`、`src/gimbalctl/motion/coordinated_planner.py`、`src/gimbalctl/motion/coordinated_path_planning.py`、`src/gimbalctl/motion/runtime.py`、`src/gimbalctl/motion/position_controller.py`、`src/gimbalctl/motion/axis_position_state.py`、`src/gimbalctl/motion/axis_profiles.py`、`src/gimbalctl/motion/position_feedback.py`、`src/gimbalctl/motion/position_coordinates.py`、`src/gimbalctl/motion/snapshot.py` | 純軌跡數學與協調路徑 admission/latest-wins 規劃、Pi-local runtime facade（持有唯一 lock、軸狀態、讀回／trace 與 snapshot）、只擁有雙軸路徑生命週期的 controller、單軸位置狀態轉移、不可變軸設定、純 Encoder feedback 計算、獨立 platform-degree／F5 coordinate 數學，以及既有 motion status dict 的 V1 TypedDict 契約；F5 representability 不等同機械安全範圍 | [`gimbal-motion-control-design.md`](gimbal-motion-control-design.md) |
 | 實驗／資料 | `src/gimbalctl/sweep/analysis.py`、`src/gimbalctl/sweep/runtime.py`、`src/gimbalctl/motion/studies/speed_ladder_archive.py`、`tools/reports/sweep_report.py`、`tools/reports/encoder_log_report.py`、`tools/reports/phase1_encoder_archive_report.py` | Lyra 實驗 runtime；本機 `experiments/` 保存不可覆寫原始證據；歷史 speed-ladder manifest/artifact 由唯讀 reader 提供，舊 Encoder snapshot 與 Phase 1 full-frame archive 報表皆離線唯讀，分別解析各自 schema | [`gimbal-sine-sweep-protocol.md`](gimbal-sine-sweep-protocol.md)、[`history/gimbal-low-speed-jitter-investigation.md`](history/gimbal-low-speed-jitter-investigation.md) |
 | 開機安全／網路復原 | `deploy/units/pan-tilt-gimbal-gpio-safe-off.service`、`deploy/host-scripts/`、`deploy/units/*watchdog*`、`tools/gimbal_control_start_guard.py` | Lyra；各 unit 的啟用與執行狀態需現場核對 | [`gimbal-can.md`](gimbal-can.md)、[`gimbal-release.md`](gimbal-release.md) |
-| 系統日誌 | `deploy/config/pan-tilt-gimbal-journald.conf`、`tools/release/deploy_host_journal.py` | Lyra；journald 持久化 drop-in，僅經 `host-journal` 發布元件安裝與回復，只重啟 journald | [`gimbal-can.md`](gimbal-can.md)、[`gimbal-release.md`](gimbal-release.md) |
-| 發布／回復 | `tools/release/gimbal_release.py`、`tools/release/release_*.py`、`deploy/release-gimbal.sh` | 發布清單、元件 allowlist、遠端收據與專用驗收；release_*.py 各司其職（清單建構、應用、驗證、回復等） | [`gimbal-release.md`](gimbal-release.md) |
-| 發布狀態比較 | `tools/release/status.py`、`tools/release/status_identity.py`、`tools/release/runtime_status.py` | 唯讀 SSH 狀態查詢、Git 來源比對與舊紀錄身份解析；不代替元件 verifier | [`gimbal-release.md`](gimbal-release.md) |
+| 系統日誌 | `deploy/config/pan-tilt-gimbal-journald.conf` | Lyra；journald 持久化 drop-in，重開機後生效 | [`gimbal-can.md`](gimbal-can.md) |
+| 發布／回復 | `deploy/deploy.py`、`deploy/units/`、`deploy/config/`、`src/gimbalctl/service/release_identity.py` | 一次把一個 commit 送上 Lyra、切換所有服務並逐一讀回；失敗時自動放回原樣；`status` 比對各服務運行的 commit | [`gimbal-release.md`](gimbal-release.md) |
 | 機構 CAD | `cad/assets/`、`cad/herringbone_gear_generator/` | 與 Pi runtime 分離 | [`../cad/README.md`](../cad/README.md) |
 
 這張表描述 repo 的程式責任與預期資源邊界，不是即時服務清單。實際服務名稱、版本、PID、CAN 擁有者及開機設定必須從主機當下讀回；新程式已存在、systemd unit 已安裝或 API 可連線，單獨都不足以證明整個版本已運行。
@@ -37,16 +36,16 @@
 - **CAN、馬達使能、Encoder、速度或安全停止**：[`gimbal-can.md`](gimbal-can.md) → [`servo42d/00-index.md`](servo42d/00-index.md)。操作前先確認目前 CAN owner；不能在 owner 尚持有裝置時另開 probe。
 - **IMU 去底座晃動／閉迴路控制**：先讀 [`gimbal-motion-control-design.md`](gimbal-motion-control-design.md) 和 [`gimbal-sine-sweep-protocol.md`](gimbal-sine-sweep-protocol.md)，區分已實作觀測、離線設計與實機驗收。
 - **風扇、自動溫控或 PWM**：[`pi-board-cooling.md`](pi-board-cooling.md)。不可把 GPIO 輸出狀態當成風扇轉速或溫度保證。
-- **螢幕、SPI、BL、開機設定或品牌遷移**：[`st7789-display.md`](st7789-display.md)；發布／回復走 [`gimbal-release.md`](gimbal-release.md)。
-- **新發布、查運行版本或回復**：[`gimbal-release.md`](gimbal-release.md)。發布收據、程序回報、檔案雜湊和冷開機持久性是不同證據。
+- **螢幕、SPI、BL 或開機設定**：[`st7789-display.md`](st7789-display.md)；發布／回復走 [`gimbal-release.md`](gimbal-release.md)。
+- **新發布、查運行版本或回復**：[`gimbal-release.md`](gimbal-release.md)。各服務自己回報的 commit 與健康才是證據；冷開機後能否起來要另外確認。
 - **分析實驗**：先讀 protocol，再讀調查報告；檢查 `experiments/` 的原始 run 與雜湊，不可只依賴 SVG／CSV 摘要。`tools/reports/encoder_log_report.py` 讀取 gimbal-sweep latest-snapshot JSONL；`tools/reports/phase1_encoder_archive_report.py` 讀取 Phase 1 manifest.v1 的完整封存樣本及 gap events。兩者的頻率都描述軟體封存觀測，sequence/gap 也不是裝置計數器或 CAN 線上丟包證據。
 
 ## Runtime 真相與發布
 
 1. 先看本機 `git status --short --branch` 及 `git status --short --ignored`，確認目前分支、使用者修改與本機證據。
-2. 要判斷實機狀態時，使用該子系統當下的唯讀狀態／發布 verifier，記錄觀測時間；不可引用文件中的「目前」、上次截圖、repo HEAD 或 service unit 內容當成即時讀值。
-3. 程式元件修改後，以同一來源完成測試與發布清單；純文件整理不觸發服務部署。`deploy/release-gimbal.sh` 目前不是萬用部署器：只對列入 allowlist 且有正式 adapter 的元件套用。它拒絕的元件不可用舊腳本繞過；必要時把 adapter、回復與驗證一併納入實作。
-4. 控制核心／CAN 擁有者更新，與 API 外殼、螢幕、風扇等元件更新不同。只重啟受影響服務；確實需要交接時依發布流程驗證所有權與狀態。使用者已授權 agent 自主停相關服務，不要把停服務本身當成必須再次請示的阻礙。
+2. 要判斷實機狀態時，使用該子系統當下的唯讀狀態或 `deploy/deploy.py status`，記錄觀測時間；不可引用文件中的「目前」、上次截圖、repo HEAD 或 service unit 內容當成即時讀值。
+3. 程式修改後，先測試、併入 `main`，再用 `deploy/deploy.py push` 發布同一個 commit；純文件整理不觸發部署。不要手動改 Lyra 上的檔案。
+4. 發布會一起重啟所有服務，包括 CAN 擁有者，所以馬達有電或仍在動作時會被拒絕。使用者已授權 agent 自主停相關服務，不要把停服務本身當成必須再次請示的阻礙。
 5. 收尾回報分開寫：程式測試、套用結果、目前運行版本、服務健康、硬體讀回，以及尚未驗證的開機持久性。不要把其中一項當成全部。
 
 ## 本機資料與歷史報告

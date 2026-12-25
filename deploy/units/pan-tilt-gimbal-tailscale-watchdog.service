@@ -5,4 +5,4 @@ Wants=tailscaled.service NetworkManager.service
 
 [Service]
 Type=oneshot
-ExecStart=/usr/local/sbin/pan-tilt-gimbal-tailscale-watchdog
+ExecStart=/bin/sh /opt/pan-tilt-gimbal/current/deploy/host-scripts/pan-tilt-gimbal-tailscale-watchdog.sh

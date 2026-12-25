@@ -1,38 +1,34 @@
 [Unit]
-Description=Pan-Tilt Gimbal HTTP API facade
-Requires=pan-tilt-gimbal-control.service
-After=network-online.target tailscaled.service pan-tilt-gimbal-control.service
+Description=Pan-Tilt Gimbal control API and single CAN owner
+Requires=pan-tilt-gimbal-gpio-safe-off.service
+After=network-online.target tailscaled.service pan-tilt-gimbal-gpio-safe-off.service dev-ttyACM0.device
 Wants=network-online.target
+ConditionPathExists=/dev/serial/by-id/usb-Openlight_Labs_CANable2_b158aa7_github.com_normaldotcom_canable2.git_2064337C3630-if00
 StartLimitIntervalSec=60
 StartLimitBurst=5
 
 [Service]
 Type=simple
 User=chenliangyu
-WorkingDirectory=/home/chenliangyu/pan-tilt-gimbal/current
+SupplementaryGroups=dialout gpio
+WorkingDirectory=/opt/pan-tilt-gimbal/current
 Environment=PYTHONUNBUFFERED=1
-Environment=GIMBAL_CONTROL_RPC_SOCKET=/run/pan-tilt-gimbal-control/control.sock
-EnvironmentFile=-/etc/pan-tilt-gimbal/control-facade-release.env
-ExecStartPre=/usr/bin/test -s /home/chenliangyu/pan-tilt-gimbal/current/tools/gimbal_control_api_facade.py
-ExecStart=/usr/bin/python3 /home/chenliangyu/pan-tilt-gimbal/current/tools/gimbal_control_api_facade.py --host 100.99.30.38 --port 8765 --socket /run/pan-tilt-gimbal-control/control.sock
+Environment=GIMBAL_EVENT_JOURNAL=/var/lib/pan-tilt-gimbal-imu-observer/gimbal-events.jsonl
+StateDirectory=pan-tilt-gimbal-imu-observer
+StateDirectoryMode=0750
+ExecStart=/usr/bin/python3 /opt/pan-tilt-gimbal/current/tools/gimbal_control_api.py --host 100.99.30.38 --port 8765 --channel /dev/serial/by-id/usb-Openlight_Labs_CANable2_b158aa7_github.com_normaldotcom_canable2.git_2064337C3630-if00
 Restart=on-failure
 RestartSec=3
 TimeoutStartSec=15
 TimeoutStopSec=90
+# The F5 pacer child asks for SCHED_FIFO, and must not outlive the API.
+LimitRTPRIO=30
+KillMode=control-group
+# No option here may imply NoNewPrivileges: the camera switch runs `sudo -n systemctl`.
 PrivateTmp=true
-PrivateDevices=yes
-DevicePolicy=closed
-ProtectSystem=strict
+ProtectSystem=full
 ProtectHome=read-only
-ProtectKernelTunables=true
-ProtectKernelModules=true
 ProtectControlGroups=true
-ProtectClock=true
-RestrictSUIDSGID=true
-LockPersonality=true
-MemoryDenyWriteExecute=true
-RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
-UMask=0027
 
 [Install]
 WantedBy=multi-user.target

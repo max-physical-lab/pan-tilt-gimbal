@@ -28,25 +28,28 @@ from collections.abc import Iterable
 from typing import Any
 from urllib.request import Request, urlopen
 
-from gimbalctl.display.canvas import Canvas
-from gimbalctl.display.attitude import RelativeAttitudeEstimator
-from gimbalctl.display.history import HistoryBuffer
-from gimbalctl.display.layout import ScreenLayout
-from gimbalctl.display.runtime import (
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
+from gimbalctl.display.canvas import Canvas  # noqa: E402
+from gimbalctl.display.attitude import RelativeAttitudeEstimator  # noqa: E402
+from gimbalctl.display.history import HistoryBuffer  # noqa: E402
+from gimbalctl.display.layout import ScreenLayout  # noqa: E402
+from gimbalctl.display.runtime import (  # noqa: E402
     DisplayCompositor,
     changed_rectangles,
     RegionUpdateTracker,
     default_snapshot,
     render_attitude_ticks,
 )
-from gimbalctl.display.sources import (
+from gimbalctl.display.sources import (  # noqa: E402
     ImuSseClient,
     PanRateTracker,
     process_imu_samples,
     refreshed_attitude_snapshot,
     wait_for_imu_sample,
 )
-from gimbalctl.display.widgets import draw_dashboard
+from gimbalctl.display.widgets import draw_dashboard  # noqa: E402
+from gimbalctl.service.release_identity import runtime_release_identity  # noqa: E402
 
 LOG = logging.getLogger("gimbal_tft_display")
 CPU_THERMAL_TYPES = {"cpu-thermal", "cpu_thermal"}
@@ -76,21 +79,6 @@ DISPLAY_FRAME_PATH = Path("/run/pan-tilt-gimbal-tft-display/frame.png")
 FRAMEBUFFER_SERVICE_USER = "chenliangyu"
 FRAMEBUFFER_LOCK_PATH = Path("/run/lock/pan-tilt-gimbal-tft-display-framebuffer.lock")
 SOURCE_MAX_AGE_SECONDS = 2.5
-DISPLAY_PACKAGE_MODULES = (
-    ("gimbalctl", "src/gimbalctl/__init__.py"),
-    ("gimbalctl.telemetry", "src/gimbalctl/telemetry/__init__.py"),
-    ("gimbalctl.telemetry.imu_sse", "src/gimbalctl/telemetry/imu_sse.py"),
-    ("gimbalctl.display", "src/gimbalctl/display/__init__.py"),
-    ("gimbalctl.display.attitude", "src/gimbalctl/display/attitude.py"),
-    ("gimbalctl.display.canvas", "src/gimbalctl/display/canvas.py"),
-    ("gimbalctl.display.history", "src/gimbalctl/display/history.py"),
-    ("gimbalctl.display.layout", "src/gimbalctl/display/layout.py"),
-    ("gimbalctl.display.model", "src/gimbalctl/display/model.py"),
-    ("gimbalctl.display.runtime", "src/gimbalctl/display/runtime.py"),
-    ("gimbalctl.display.scaling", "src/gimbalctl/display/scaling.py"),
-    ("gimbalctl.display.sources", "src/gimbalctl/display/sources.py"),
-    ("gimbalctl.display.widgets", "src/gimbalctl/display/widgets.py"),
-)
 
 # The generic ST7789 init sequence used by Adafruit's 240x320 driver.
 # The display board is identified as ST7789, 240x320, 4-line SPI.
@@ -1207,75 +1195,6 @@ def write_status_snapshot(path: Path, payload: dict[str, Any]) -> None:
         os.replace(temporary, path)
     finally:
         temporary.unlink(missing_ok=True)
-
-
-def runtime_release_identity() -> dict[str, Any]:
-    """Capture a checked source identity and the kernel's process start time."""
-    source_path = Path(__file__)
-    try:
-        with source_path.open("rb") as source_file:
-            source_hash = hashlib.file_digest(source_file, "sha256").hexdigest()
-    except OSError as error:
-        source_hash = None
-        LOG.warning("cannot hash the running TFT entrypoint: %s", error)
-    expected_hash = os.environ.get("GIMBAL_RELEASE_ARTIFACT_SHA256") or None
-    if expected_hash and source_hash != expected_hash:
-        raise RuntimeError(
-            "TFT release artifact hash mismatch: "
-            f"expected {expected_hash}, loaded entrypoint is {source_hash}"
-        )
-    package = sys.modules.get("gimbalctl")
-    package_path = getattr(package, "__file__", None)
-    if not isinstance(package_path, str):
-        raise RuntimeError("TFT display package origin is unavailable")
-    package_root = Path(package_path).resolve().parent.parent
-    package_digest = hashlib.sha256()
-    for module_name, artifact_path in DISPLAY_PACKAGE_MODULES:
-        module = sys.modules.get(module_name)
-        module_path = getattr(module, "__file__", None)
-        if not isinstance(module_path, str):
-            raise RuntimeError(f"TFT display package module is not loaded: {module_name}")
-        resolved_path = Path(module_path).resolve()
-        expected_path = (package_root / Path(artifact_path).relative_to("src")).resolve()
-        if resolved_path != expected_path:
-            raise RuntimeError(f"TFT display package module came from an unexpected path: {module_name}")
-        try:
-            with resolved_path.open("rb") as source_file:
-                module_hash = hashlib.file_digest(source_file, "sha256").hexdigest()
-        except OSError as error:
-            raise RuntimeError(f"cannot hash TFT display package module: {module_name}") from error
-        package_digest.update(f"{artifact_path}={module_hash}\n".encode("ascii"))
-    package_hash = package_digest.hexdigest()
-    expected_package_hash = os.environ.get("GIMBAL_RELEASE_PACKAGE_SHA256") or None
-    if expected_package_hash and (
-        not re.fullmatch(r"[0-9a-f]{64}", expected_package_hash)
-        or package_hash != expected_package_hash
-    ):
-        raise RuntimeError(
-            "TFT display package hash mismatch: "
-            f"expected {expected_package_hash}, loaded package is {package_hash}"
-        )
-    process_started_at = datetime.now().astimezone().isoformat(timespec="seconds")
-    try:
-        # /proc/self/stat field 22 is the process start tick count since boot.
-        # Use it instead of the time this helper happens to be called.
-        stat_fields = Path("/proc/self/stat").read_text(encoding="ascii").rsplit(")", 1)[1].split()
-        start_ticks = int(stat_fields[19])
-        uptime_seconds = float(Path("/proc/uptime").read_text(encoding="ascii").split()[0])
-        clock_ticks = os.sysconf("SC_CLK_TCK")
-        started_epoch = time.time() - uptime_seconds + start_ticks / clock_ticks
-        process_started_at = datetime.fromtimestamp(started_epoch).astimezone().isoformat(timespec="seconds")
-    except (OSError, IndexError, ValueError, ZeroDivisionError):
-        LOG.warning("cannot read the kernel process start time; using identity capture time")
-    return {
-        "release_id": os.environ.get("GIMBAL_RELEASE_ID") or None,
-        "artifact": source_path.name,
-        "artifact_sha256": source_hash,
-        "expected_artifact_sha256": expected_hash,
-        "package_artifact_sha256": package_hash,
-        "expected_package_artifact_sha256": expected_package_hash,
-        "process_started_at": process_started_at,
-    }
 
 
 def run_monitor(

@@ -9,7 +9,7 @@ GPIO 輸出與持久化設定。它不操作 GPIO17、馬達電源、CAN 或馬�
 
 - GPIO18（實體 Pin 12）控制三顆 3010 風扇的 Q2 開／關輸出。
 - 自動模式讀 Pi CPU 溫度；沿用實機目前讀回的設定：60°C 開始、70°C 全速、回差 5°C、最低
-  轉速 45%。正式發布會把這組既有設定遷移到共用服務，不會改變目前 CPU 風扇的觸發點。
+  轉速 45%。
 - CPU 溫度失效時自動要求全速。服務停止時，systemd 的停止後保護也會要求全速。
 - 設定保存在 `/var/lib/pan-tilt-gimbal-fan-api/settings.json`，模式在服務重啟後回到自動。
 
@@ -59,9 +59,7 @@ Pi 的 GND 共地，否則 PWM 與 FG 都沒有共同參考。Q3 關閉時，風
   `hysteresis_watts` 不得大於 `start_watts`、最低占空比不得高於上限。設定保存在
   `/var/lib/pan-tilt-gimbal-fan-api/nidec-power.json`；馬達散熱歷史在 `cooling-history-motor-power.jsonl`。
 - 退役：溫度時代的 `nidec-settings.json` 與 `cooling-history-motor.jsonl` 在服務啟動時刪除（單位與資料
-  不能沿用）。發布器會在回滾快照中保留舊的 `nidec-settings.json`，回滾到舊版時還原。GPIO16 的 1-Wire
-  overlay 與 4.7 kΩ 上拉不再使用；發布器重寫 `config.txt` 的管理區塊時不再寫入 `w1-gpio` 那一行，
-  舊版寫入的會在新版發布後的下一次開機移除（已載入的 overlay 要等重開機才卸載，不影響風扇控制）。
+  不能沿用）。GPIO16 的 1-Wire overlay 與 4.7 kΩ 上拉不再使用。
 
 韌體讀值分開呈現要求 PWM、核心 PWM sysfs 回讀、GPIO26 Q3 狀態及風扇 A 的 FG 轉速。GPIO
 與 PWM 的數位讀回只證明軟體輸出狀態；各風扇只有自己的 FG 腳（A：GPIO21、B：GPIO20）有新鮮脈衝時才顯示實測 RPM。兩顆風扇
@@ -71,19 +69,19 @@ Pi 的 GND 共地，否則 PWM 與 FG 都沒有共同參考。Q3 關閉時，風
 
 ## 更換腳位
 
-風扇子系統的所有 BCM GPIO 只在 `deploy/config/fan-pins.json` 宣告一次（`cpu_fan`、`nidec_pwm`、
-`nidec_tach`、`nidec_tach_b`、`nidec_power_gate`）。服務（`src/gimbalctl/hardware/fan_pins.py` 驗證後匯入 `fan.py`）、
-`gimbal-nidec-pwm` overlay 的 `gpio=` 參數，以及發布器的各項檢查，全都由它推導。
+風扇子系統的所有 BCM GPIO 在 `deploy/config/fan-pins.json` 宣告（`cpu_fan`、`nidec_pwm`、
+`nidec_tach`、`nidec_tach_b`、`nidec_power_gate`）。服務由它推導腳位
+（`src/gimbalctl/hardware/fan_pins.py` 驗證後匯入 `fan.py`）。兩個 PWM 腳另外寫在
+`deploy/config/gimbal-fan-boot.txt`，即 `config.txt` 裡由發布工具管理的區塊；兩份檔案由測試比對。
 驗證會拒絕重複腳位，以及已被其他裝置佔用的腳位（IMU I²C／INT1、TFT SPI／DC／RES／背光、馬達電源 GPIO17）。
 
-改法：編輯該檔、commit，走一般 `fan-control` 發布流程。
+改法：編輯設定、commit、併入 `main`、發布。
 
-- **`nidec_tach`、`nidec_power_gate`、`cpu_fan`：**服務重啟即生效，不需重開機。
-- **`nidec_pwm`：**由開機時套用的 overlay 決定。發布器會寫入新的 `config.txt` 參數與
-  overlay，但即時核心上的 overlay 仍在舊腳位，所以回報 `reboot_required: true`。重開機前服務處於全速保護
-  （PWM 輸出未就緒、Q3 導通），之後重新執行 `verify` 才會用嚴格檢查確認新腳位。發布器不會自行重開機。
-
-互換 PWM 與 FG 腳位的例子：把 `nidec_pwm` 與 `nidec_tach` 對調、發布、重開機、`verify`。
+- **`nidec_tach`、`nidec_tach_b`、`nidec_power_gate`：**發布後即生效，不需重開機。
+- **`nidec_pwm`、`cpu_fan`：**由開機時套用的 overlay 決定，要同時改 `gimbal-fan-boot.txt`：`nidec_pwm` 改
+  `gpio=<腳>=op,dl` 與 `dtoverlay=gimbal-nidec-pwm,gpio=<腳>`；`cpu_fan` 改 `dtoverlay=pwm,pin=<腳>,func=<n>`
+  （GPIO18／19 為 `func=2`，GPIO12／13 為 `func=4`）。發布後工具會回報 `REBOOT NEEDED`，不會自行重開機；
+  重開機前服務處於全速保護（PWM 輸出未就緒、Q3 導通）。
 
 ## API
 

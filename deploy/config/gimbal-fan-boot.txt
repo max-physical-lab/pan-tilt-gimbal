@@ -1,0 +1,7 @@
+# BEGIN Pan-Tilt Gimbal fan-control overlays
+[all]
+dtparam=i2c_arm_baudrate=400000
+gpio=19=op,dl
+dtoverlay=gimbal-nidec-pwm,gpio=19
+dtoverlay=pwm,pin=18,func=2
+# END Pan-Tilt Gimbal fan-control overlays

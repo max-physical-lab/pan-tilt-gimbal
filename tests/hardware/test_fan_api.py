@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import json
-import hashlib
+import os
 import sys
 import threading
 from collections.abc import Iterator
@@ -125,17 +125,13 @@ def test_status_returns_current_pi_cooling_controller_state() -> None:
     }
 
 
-def test_release_endpoint_reports_the_loaded_fan_runtime_artifacts() -> None:
+def test_release_endpoint_names_the_running_process() -> None:
     with running_server(FakeFan()) as base_url, urlopen(
         f"{base_url}/api/fan/release", timeout=LONGER_THAN_A_STOP
     ) as response:
-        release = json.load(response)["release"]
+        page = json.load(response)
 
-    service_path = Path(__file__).parents[2] / "deploy" / "units" / "pan-tilt-gimbal-fan-api.service"
-    service_digest = hashlib.sha256(service_path.read_bytes()).hexdigest()
-    assert release["component"] == "fan-control"
-    assert release["process_id"] > 0
-    assert release["artifacts"][str(service_path.resolve())] == service_digest
+    assert page["status"] == "ok" and page["release"]["process_id"] == os.getpid()
 
 
 def test_mode_endpoint_supports_auto_on_off() -> None:

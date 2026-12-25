@@ -114,39 +114,23 @@ def test_shutdown_retry_window_starts_after_slow_initial_cleanup(monkeypatch) ->
     assert now[0] >= 10.25
 
 
-def test_control_service_templates_allow_the_explicit_shutdown_wait_budget() -> None:
+def test_the_api_unit_has_time_to_stop_and_what_the_can_owner_and_the_camera_switch_need() -> None:
     root = Path(__file__).parents[2]
-    units = (
-        root / "deploy" / "units" / "pan-tilt-gimbal-api.service",
-        root / "deploy" / "units" / "pan-tilt-gimbal-control.service",
-    )
-
-    def stop_timeout_seconds(path: Path) -> int:
-        values = [
-            line.partition("=")[2]
-            for line in path.read_text(encoding="utf-8").splitlines()
-            if line.startswith("TimeoutStopSec=")
-        ]
-        assert len(values) == 1
-        return int(values[0])
+    unit = (root / "deploy" / "units" / "pan-tilt-gimbal-api.service").read_text(encoding="utf-8")
+    settings = dict(line.split("=", 1) for line in unit.splitlines() if "=" in line and not line.startswith("#"))
 
     assert control_api_module.API_SHUTDOWN_EXPLICIT_WAIT_BUDGET_SECONDS == 75.0
-    assert all(stop_timeout_seconds(unit) == 90 for unit in units)
-    assert all(
-        stop_timeout_seconds(unit) > control_api_module.API_SHUTDOWN_EXPLICIT_WAIT_BUDGET_SECONDS
-        for unit in units
-    )
-    assert all(
-        stop_timeout_seconds(unit) - control_api_module.API_SHUTDOWN_EXPLICIT_WAIT_BUDGET_SECONDS >= 15
-        for unit in units
-    )
+    assert settings["TimeoutStopSec"] == "90"
     docs = (root / "docs" / "gimbal-can.md").read_text(encoding="utf-8")
-    assert "TimeoutStopSec=90" in docs
-    assert "75 秒" in docs
-    assert "不證明 Lyra 現在安裝或運行哪個 owner／unit" in docs
-    release_docs = (root / "docs" / "gimbal-release.md").read_text(encoding="utf-8")
-    assert "outside the control-runtime adapter's exact artifact closure" in release_docs
-    assert "the API component's apply path is refused" in release_docs
+    assert "TimeoutStopSec=90" in docs and "75 秒" in docs
+    assert settings["LimitRTPRIO"] == "30" and settings["KillMode"] == "control-group"
+    assert set(settings["SupplementaryGroups"].split()) == {"dialout", "gpio"}
+    # Each of these makes systemd set NoNewPrivileges for a service that does not run as root, and sudo then refuses.
+    assert not settings.keys() & {
+        "NoNewPrivileges", "PrivateDevices", "ProtectKernelTunables", "ProtectKernelModules", "ProtectKernelLogs", "ProtectClock",
+        "ProtectHostname", "RestrictSUIDSGID", "LockPersonality", "MemoryDenyWriteExecute", "RestrictAddressFamilies",
+        "RestrictNamespaces", "RestrictRealtime", "SystemCallFilter", "SystemCallArchitectures", "DynamicUser",
+    }
 
 
 @pytest.mark.parametrize("failure", [AutoReturnCleanupError("disable ACK unconfirmed"), RuntimeError("unexpected")])

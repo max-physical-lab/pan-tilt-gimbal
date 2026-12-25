@@ -424,12 +424,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
-    package_files = sorted((ROOT / "src" / "gimbalctl").glob("*.py"))
-    runtime_identity = runtime_release_identity(
-        Path(__file__),
-        component="gimbal-control-core",
-        artifact_paths=[Path(api.__file__), *package_files, Path(__file__).with_name("gimbal_control_start_guard.py")],
-    )
+    runtime_identity = runtime_release_identity()
     handoff = consume_control_handoff(args.handoff_credential, args.handoff_required_credential)
     state = api.ApiState(channel=args.channel, safe_start=not handoff)
     operations = ControlOperations(state, runtime_identity)

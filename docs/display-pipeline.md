@@ -14,7 +14,7 @@
 
 單一 renderer 是應用程式層的唯一畫面作者。所有本專案 renderer 入口共用 `/run/lock/pan-tilt-gimbal-tft-display-framebuffer.lock`，不依賴監控服務先啟動或其 RuntimeDirectory 尚存在；因此單次診斷繪圖也能使用同一把鎖。鎖檔位於 volatile `/run`，主機重開後自然消失，不寫入 SD 卡。服務的 status／PNG 仍放在自己的 RuntimeDirectory，僅在 systemd restart 期間保留。這是合作式 advisory lock，不會阻止不遵守協議的其他程式直接開啟 framebuffer；因此部署仍須檢查當下可寫程序，並解除 framebuffer console 綁定。若其他程式可能覆蓋畫面，應修正裝置權限／服務擁有權，而不是額外輪詢 `/dev/fb*` 假裝讀到了 LCD 實際輸出。
 
-發布前會確認 framebuffer console 已解除綁定，並掃描 `/proc/*/fd`，要求當下唯一以可寫模式開啟面板 framebuffer 的程序就是 TFT renderer；這是發布時點的檢查，不是核心層永久獨佔保證。`fbcon=map:1` 只在 `/proc/fb` 證明 ST7789 是唯一的 `fb0` 時才安全；否則發布拒絕，避免核心把 console 導向另一個 framebuffer 或 TFT。部署會安全備份並原子加入此參數，讓下次開機不把唯一的 `fb0` 交給 framebuffer console；這不會令目前這次開機即時改變，也不會自動重開機。收據分開標示目前 console 綁定、開機參數是否已保存，以及是否仍待重開驗證。若出現另一個 framebuffer writer、console 綁定或設定衝突，部署會拒絕套用。
+面板 framebuffer 的唯一寫入者應該是 TFT renderer，console 不得綁定它；要核對時掃描 `/proc/*/fd`，確認只有 renderer 以可寫模式開啟。`fbcon=map:1` 只在 `/proc/fb` 證明 ST7789 是唯一的 `fb0` 時才安全，否則核心會把 console 導向另一個 framebuffer 或 TFT。它在下一次開機才生效。
 
 網頁用途是遠端快速看同一套狀態畫面，不是影片。畫面中變動最快的姿態區約每秒更新 9 次，因此預覽上限設為 10Hz，避免鏡像頻率明顯落後於實際顯示；靜止時仍以 1Hz 心跳維持新鮮度，ETag 讓未變畫面不重傳。這是狀態畫面鏡像，不是 52Hz IMU 資料串流；沒有證據顯示 WebSocket／WebRTC 或 52Hz 畫面推送能改善操作判斷，因此不引入額外常駐連線、播放器或新服務。
 
@@ -31,7 +31,7 @@
 | `src/gimbalctl/display/runtime.py` | 分區更新排程、共用畫布與重畫區診斷 | 不擁有外部設備 |
 | `tools/gimbal_panel.py`, `src/gimbalctl/panel/web_assets.py`, `web/system/display-mirror.mjs`, `web/system.html` 及其他頁面 | 面板驗證 renderer-output PNG、同源 HTTP；web_assets 由 gimbal_panel 啟動時載入；瀏覽器模組 (display-mirror.mjs, display-card.mjs) 管理預覽資源 | 不開 framebuffer／SPI，不回寫 Pi 顯示器 |
 
-一般變更要同步維護對應模組、測試與本文件；部署時 TFT release 必須包含 renderer 直接匯入的完整 `src/gimbalctl/display/` 模組集合，並由執行程序回報模組來源與整體雜湊。
+一般變更要同步維護對應模組、測試與本文件。
 
 ## TFT 畫面資訊層級
 
@@ -66,12 +66,10 @@
 
 預覽只經面板既有的同源服務提供；面板不取得 `/dev/fb*` 權限、不開第二個 listener，也不直接暴露 Lyra 本機服務到 LAN 或公網。
 
-發布依賴順序是先部署並驗證 TFT renderer，再部署網站面板。面板預檢要求 Lyra 上已有新鮮、雜湊一致的 renderer-output；面板部署後再以實際 HTTP endpoint 驗證 PNG。任一階段不通過，就不宣告網站鏡像完成。
-
 ## 修改與驗收
 
 - 純邏輯測試：`uv run pytest -q tests/display/test_display_attitude.py tests/display/test_tft_display.py tests/display/test_tft_web_mirror.py`。
 - 全專案品質檢查：`uv run pytest -q`、`uv run ruff check .`、`git diff --check`。
 - 預覽測試要涵蓋：只接受 renderer-output 來源、PNG 雜湊／尺寸、原子一致性、ETag 304、新畫面合併節流、靜止畫面的 1 秒心跳不重寫 PNG、過期拒絕、瀏覽器前景／背景輪詢。人工 framebuffer 擷取另行測試，不作為網站預覽來源。
-- 實機發布另確認正在跑的 renderer 入口與所有 display module 雜湊、framebuffer 仍屬於 `spi0.0` 且為 240×320、renderer-output 的 frame sequence 持續前進、靜止時 `pixels_compared` 接近零且姿態更新時僅比較姿態損傷區、其他服務與 GPIO 狀態不變。
+- 發布後另確認 framebuffer 仍屬於 `spi0.0` 且為 240×320、renderer-output 的 frame sequence 持續前進、靜止時 `pixels_compared` 接近零且姿態更新時僅比較姿態損傷區、其他服務與 GPIO 狀態不變。
 - 程序健康、framebuffer 擷取、預覽 PNG 都不能單獨證明 LCD 實際發光；實體畫面仍要另外目視確認。若現場結果與預覽不同，先比對 framebuffer 擷取，再檢查核心／SPI／面板／背光路徑，不要把網頁預覽標成「硬體回讀」。

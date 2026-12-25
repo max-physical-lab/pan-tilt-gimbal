@@ -120,9 +120,9 @@ def test_observability_records_causal_event_and_power_state() -> None:
     assert state.observability_snapshot()["last_power_transition"]["sequence"] == event["sequence"]
 
 
-def test_the_can_guide_names_the_event_journal_the_control_unit_writes() -> None:
+def test_the_can_guide_names_the_event_journal_the_api_unit_writes() -> None:
     root = Path(__file__).parents[2]
-    unit = (root / "deploy" / "units" / "pan-tilt-gimbal-control.service").read_text(encoding="utf-8")
+    unit = (root / "deploy" / "units" / "pan-tilt-gimbal-api.service").read_text(encoding="utf-8")
     (journal,) = [line.split("=", 2)[2] for line in unit.splitlines() if line.startswith("Environment=GIMBAL_EVENT_JOURNAL=")]
     guide = (root / "docs" / "gimbal-can.md").read_text(encoding="utf-8")
     assert re.findall(r"/var/lib/[\w./-]+/gimbal-events\.jsonl", guide) == [journal]

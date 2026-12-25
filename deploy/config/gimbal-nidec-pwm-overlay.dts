@@ -1,7 +1,7 @@
 // Software PWM for the two Nidec fans, with the control pin held open-drain.
 // GPIO_OPEN_DRAIN is GPIO_SINGLE_ENDED | GPIO_LINE_OPEN_DRAIN (0x2 | 0x4).
 // The control pin defaults to GPIO19 and is moved with `dtoverlay=gimbal-nidec-pwm,gpio=N`;
-// the deployer renders that parameter from deploy/config/fan-pins.json.
+// deploy/config/gimbal-fan-boot.txt passes that parameter.
 
 /dts-v1/;
 /plugin/;

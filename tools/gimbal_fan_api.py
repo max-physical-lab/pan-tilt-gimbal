@@ -33,22 +33,7 @@ MOTOR_POWER_CHANNELS = ("motor_1", "motor_2")
 RETIRED_STATE_FILES = ("nidec-settings.json", "cooling-history-motor.jsonl")
 POWER_RATE_FILE = "power-monitor-rate.json"
 STREAM_INTERVAL_SECONDS = 0.1
-RUNTIME_IDENTITY = runtime_release_identity(
-    Path(__file__),
-    component="fan-control",
-    artifact_paths=(
-        ROOT / "src/gimbalctl/hardware/fan.py",
-        ROOT / "src/gimbalctl/hardware/gpio.py",
-        ROOT / "src/gimbalctl/hardware/i2c_budget.py",
-        ROOT / "src/gimbalctl/hardware/power_monitor.py",
-        ROOT / "src/gimbalctl/hardware/sensor_history.py",
-        ROOT / "src/gimbalctl/service/release_identity.py",
-        ROOT / "tools/gimbal_fan_failsafe.py",
-        ROOT / "deploy/units/pan-tilt-gimbal-fan-api.service",
-        ROOT / "deploy/config/gimbal-nidec-pwm-overlay.dts",
-        ROOT / "deploy/config/power-monitor.json",
-    ),
-)
+RUNTIME_IDENTITY = runtime_release_identity()
 
 
 class Handler(BaseHTTPRequestHandler):

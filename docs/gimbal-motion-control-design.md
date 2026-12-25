@@ -166,7 +166,6 @@ LSM6DS3 預設仍是 52 Hz 觀測，可由操作者切到硬體 FIFO 最高 1660
 ### 實機操作備註（F5 定時子程序）
 
 - 驅動器在 `enable` 後會短暫自行回位；立刻擷取 position reference 會抓到移動中的座標，軸停在 `settling` 並反覆出現 `no CAN response 0x31/0x32`。`enable` 後等約 5 s 再擷取。
-- 同一個 commit 的 release 目錄已存在時（例如 rollback 後想重新部署），`verify --preflight` 的 `release_destination_is_unused` 會失敗；需要新的 commit 才能重新部署。
 
 ### 狀態讀取與網頁延遲（`status_response_cache.py`）
 

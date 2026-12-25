@@ -1,8 +1,8 @@
 """INA3221 three-channel voltage / current / power monitor on the shared I2C1 bus.
 
-``deploy/config/power-monitor.json`` is shipped inside each fan-control release and names the
-bus, the address, the on-board shunt value and what each channel measures. ``invert`` flips the
-current sign of a channel whose IN+/IN- leads are swapped, so wiring slips never reach the pages.
+``deploy/config/power-monitor.json`` names the bus, the address, the on-board shunt value and
+what each channel measures. ``invert`` flips the current sign of a channel whose IN+/IN- leads
+are swapped, so wiring slips never reach the pages.
 
 The sampler runs in its own thread and only reads: a missing chip or a bus error becomes
 ``available: false`` with the reason and never reaches the thermal control that hosts it.

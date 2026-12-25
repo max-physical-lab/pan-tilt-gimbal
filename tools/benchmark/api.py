@@ -26,7 +26,7 @@ SETTLE_RETRY_SECONDS = 120.0  # a 30 s soak was seen to leave the runtime refusi
 ACK_RETRY_SECONDS = 8.0
 START_TIMEOUT_SECONDS = 60.0  # the runtime plans the whole path before it answers a start: seconds for a dozen waypoints on the Pi
 READ_ATTEMPTS = 3  # a stalled read is retried twice: the API rings hold ~30 s of rows, so a late read loses nothing
-RELEASE_FIELDS = ("release_id", "artifact_sha256", "process_started_at", "process_instance_id")
+RELEASE_FIELDS = ("commit", "process_started_at", "process_instance_id")
 RESPONSE_AGE_HEADER = "X-Response-Age-Seconds"  # how long ago the shared status page was built; absent on an older runtime
 ROW_PAGE = 512  # a page is ~300 bytes a row and the Pi serialises it on the control thread's CPU: keep pages small
 
@@ -120,7 +120,7 @@ class HttpGimbal:
     def release_identity(self) -> dict[str, Any]:
         """What the runtime process was started from (``RELEASE_FIELDS``), from the status page."""
         identity = self.status().get("runtime_release")
-        if not isinstance(identity, dict) or not identity.get("release_id"):
+        if not isinstance(identity, dict) or not identity.get("commit"):
             raise BenchmarkError("the status page names no runtime release: a record that cannot say which runtime flew it is not comparable")
         return {field: identity.get(field) for field in RELEASE_FIELDS}
 

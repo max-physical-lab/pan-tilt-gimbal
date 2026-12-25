@@ -1,7 +1,6 @@
 [Unit]
 Description=Shared Pan-Tilt Gimbal thermal fan controller (Pi and Nidec)
-After=local-fs.target systemd-modules-load.service p900-fan-api.service
-Conflicts=p900-fan-api.service
+After=local-fs.target systemd-modules-load.service
 
 [Service]
 Type=simple
@@ -9,12 +8,10 @@ User=root
 SupplementaryGroups=gpio
 StateDirectory=pan-tilt-gimbal-fan-api
 StateDirectoryMode=0700
-WorkingDirectory=/opt/pan-tilt-gimbal-fan-api/current
-EnvironmentFile=/var/lib/pan-tilt-gimbal-fan-api/release.env
+WorkingDirectory=/opt/pan-tilt-gimbal/current
 Environment=GIMBAL_FAN_OUTPUT=hardware_pwm
-ExecStartPre=/usr/bin/test -s /opt/pan-tilt-gimbal-fan-api/current/tools/gimbal_fan_api.py
-ExecStart=/usr/bin/python3 /opt/pan-tilt-gimbal-fan-api/current/tools/gimbal_fan_api.py --host 100.99.30.38 --port 8766 --state-dir /var/lib/pan-tilt-gimbal-fan-api
-ExecStopPost=/usr/bin/python3 /opt/pan-tilt-gimbal-fan-api/current/tools/gimbal_fan_failsafe.py --all
+ExecStart=/usr/bin/python3 /opt/pan-tilt-gimbal/current/tools/gimbal_fan_api.py --host 100.99.30.38 --port 8766 --state-dir /var/lib/pan-tilt-gimbal-fan-api
+ExecStopPost=/usr/bin/python3 /opt/pan-tilt-gimbal/current/tools/gimbal_fan_failsafe.py --all
 Restart=on-failure
 RestartSec=1
 TimeoutStartSec=10

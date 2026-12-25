@@ -1,5 +1,4 @@
 # Camera-module live view for pan-tilt-gimbal.
-# Managed by the manifest-bound camera-stream release adapter.
 # Deliberately contains no record/recordPath/recordDeleteAfter settings and no
 # MediaMTX API.  The only exposed product is the WebRTC live path `cam`.
 
