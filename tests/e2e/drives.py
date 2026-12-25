@@ -2,7 +2,7 @@
 
 Written from docs/servo42d and docs/gimbal-can.md, not from the service's codec, so that the two check each other. It has
 what the service uses on this machine: motion commands are not answered (0x8C none), and the adapter answers neither V nor F.
-Bus timing, load and motor torque are not simulated.
+Bus timing and load are not simulated; a motor that loses its torque stands still at once.
 """
 
 from __future__ import annotations
@@ -21,9 +21,7 @@ COUNTS_PER_SECOND_PER_RPM = COUNTS_PER_TURN / 60
 START_COUNTS = 5000.0  # some turn and angle that is not zero
 PHYSICS_STEP_SECONDS = 0.001
 INSTANT_RPM_PER_SECOND = 1e9
-LENGTHS = {
-    0x00: 3, 0x01: 5, 0x30: 2, 0x31: 2, 0x32: 2, 0x35: 2, 0x39: 2, 0x3A: 2, 0x92: 2, 0xF3: 3, 0xF4: 8, 0xF5: 8, 0xF6: 5,
-}
+LENGTHS = {0x00: 3, 0x01: 5, 0x30: 2, 0x31: 2, 0x32: 2, 0x35: 2, 0x39: 2, 0x3A: 2, 0x92: 2, 0xF3: 3, 0xF5: 8, 0xF6: 5}
 PARAMETERS = {0x84: b"\x10", 0x8C: b"\x00\x00"}  # 16 microsteps; motion commands are not answered
 STANDING_COUNTS = 3  # rounding of a held target, about 0.01 degrees at the output
 
@@ -89,14 +87,16 @@ class Drive:
         speed = int.from_bytes(data[1:3], "big")
         if data[0] == 0xF6:
             return speed & 0x0FFF != 0
-        target = self.zero + int.from_bytes(data[4:7], "big", signed=True)
-        return data[0] == 0xF5 and speed != 0 and abs(target - self.counts) > STANDING_COUNTS
+        return data[0] == 0xF5 and speed != 0 and abs(self._target(data) - self.counts) > STANDING_COUNTS
+
+    def _target(self, data: bytes) -> float:
+        return self.zero + int.from_bytes(data[4:7], "big", signed=True)
 
     def obey(self, data: bytes, now: float) -> bytes | None:
         """Carry out one command and return the answer's bytes before the checksum."""
 
         code = data[0]
-        if code in (0xF4, 0xF5, 0xF6):
+        if code in (0xF5, 0xF6):
             self._move(code, data)
             return None
         if code == 0x00:
@@ -127,8 +127,7 @@ class Drive:
         elif speed == 0:
             self._goal_counts, self._goal_rpm = None, 0.0
         else:
-            start = self.zero if code == 0xF5 else self.counts
-            self._goal_counts, self._goal_rpm = start + int.from_bytes(data[4:7], "big", signed=True), speed
+            self._goal_counts, self._goal_rpm = self._target(data), speed
 
     def read(self, code: int) -> bytes:
         counts = round(self.counts)

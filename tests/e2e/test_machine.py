@@ -60,16 +60,15 @@ class Machine:
             probe.bind(("127.0.0.1", 0))
             port = probe.getsockname()[1]
         self._url = f"http://127.0.0.1:{port}"
-        with (self._folder / "service.log").open("ab") as log:
-            self.process = subprocess.Popen(
-                [sys.executable, str(SERVICE), "--port", str(port), "--channel", self.drives.channel],
-                env=self._environment, cwd=self._folder, stdout=log, stderr=log,
-            )
+        self.process = subprocess.Popen(  # its log goes where pytest shows it when the test fails
+            [sys.executable, str(SERVICE), "--port", str(port), "--channel", self.drives.channel],
+            env=self._environment, cwd=self._folder,
+        )
         wait_until(self._answers, timeout=20.0)
         self.owner = self.status()["control_owner_instance_id"]
 
     def _answers(self) -> bool:
-        assert self.process.poll() is None, (self._folder / "service.log").read_text()
+        assert self.process.poll() is None, "the service ended while it was starting"
         try:
             return bool(self.get("/api/status"))
         except URLError:
@@ -286,6 +285,7 @@ def test_stopping_the_service_stops_the_motors(machine: Machine, motion: str) ->
     assert machine.process.wait(timeout=20) == 0  # with both drives answering, far inside the 90 s systemd allows
     wait_until(lambda: all(machine.drives.now(node).rpm == 0 for node in AXES))
     machine.holds_still(seconds=0.2)
+    assert abs(machine.degrees(PAN)) < 90  # the path was cut short, not waited for
 
 
 def test_a_service_started_after_a_crash_stops_the_motors_it_finds_turning(machine: Machine) -> None:
