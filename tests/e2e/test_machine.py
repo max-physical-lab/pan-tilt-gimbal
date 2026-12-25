@@ -118,14 +118,14 @@ class Machine:
         for node in AXES:
             self.post("/api/motor/enable", node_id=node, enabled=True)
 
-    def start_path(self, pan: float, tilt: float, *, t_ref_seconds: float) -> dict[str, Any]:
+    def start_path(self, pan: float, tilt: float, *, t_ref_seconds: float, **options: Any) -> dict[str, Any]:
         """Reference both axes where they stand and start a path from there."""
 
         for node in AXES:
             self.when_settled("/api/motion/position/reference", node_id=node)
         return self.when_settled(
             "/api/motion/position/path", action="start", waypoints=[{"pan_degrees": pan, "tilt_degrees": tilt}],
-            t_ref_seconds=t_ref_seconds, update_rate_hz=UPDATE_RATE_HZ, wait_seconds=10,
+            t_ref_seconds=t_ref_seconds, update_rate_hz=UPDATE_RATE_HZ, wait_seconds=10, **options,
         )["path"]
 
     def path_end(self) -> str:
@@ -133,7 +133,7 @@ class Machine:
 
         def ended() -> str | None:
             state = self.get("/api/motion/position/path/status")["path"]["state"]
-            return state if state in ("complete", "cancelled", "fault") else None
+            return state if state in ("complete", "cancelled", "fault", "power_off") else None
 
         return wait_until(ended, timeout=15.0)
 
@@ -253,3 +253,36 @@ def test_only_the_operator_who_holds_the_axis_commands_its_speed(machine: Machin
         machine.speed(PAN, -1.0, first)
 
     assert len(machine.sent_to_move(PAN)) == 1
+
+
+def test_a_drive_that_falls_silent_ends_the_path_for_both_axes(machine: Machine) -> None:
+    machine.power_on()
+    machine.start_path(180.0, 90.0, t_ref_seconds=6.0, encoder_poll_hz=100)
+    wait_until(lambda: machine.degrees(PAN) > 5, timeout=10.0)
+
+    machine.drives.axes[TILT].silent, silent_at = True, time.monotonic()
+
+    assert machine.path_end() == "fault"
+    wait_until(lambda: machine.drives.now(PAN).rpm == 0)
+    machine.holds_still(seconds=0.5)
+    for node in AXES:
+        assert machine.sent_to_move(node)[-1].at - silent_at < 1.0  # the path had four more seconds to go
+    assert [axis["online"] for axis in machine.status()["axes"]] == [True, False]
+
+
+def test_a_service_started_after_a_crash_stops_the_motors_it_finds_turning(machine: Machine) -> None:
+    machine.power_on()
+    for node in AXES:
+        machine.speed(node, 1.0, machine.claim(node))
+    machine.process.kill()
+    machine.process.wait()
+    wait_until(lambda: machine.drives.now(PAN).rpm == 57 and machine.drives.now(TILT).rpm == 38)
+
+    restarted = time.monotonic()
+    machine.start()
+
+    for node in AXES:
+        wait_until(lambda: machine.drives.now(node).rpm == 0)
+        assert [frame for frame in machine.drives.heard if frame.at > restarted and frame.data[0] == 0xF6 and frame.node == node]
+        assert machine.sent_to_move(node, since=restarted) == []
+        assert machine.drives.now(node).powered
